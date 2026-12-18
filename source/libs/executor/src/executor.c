@@ -1454,7 +1454,18 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
     blockIndex += 1;
 
     current += p->info.rows;
-    currentBytes += (int64_t)blockDataGetSize(p);
+    size_t blockBytes = blockDataGetSize(p);
+    if (blockBytes == SIZE_MAX) {
+      code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      lino = __LINE__;
+      goto _end;
+    }
+    if (blockBytes >= (size_t)bytesThreshold) {
+      currentBytes = bytesThreshold;
+    } else {
+      int64_t delta = (int64_t)blockBytes;
+      currentBytes = currentBytes >= bytesThreshold - delta ? bytesThreshold : currentBytes + delta;
+    }
     QUERY_CHECK_CONDITION((p->info.rows > 0 || isEog), code, lino, _end, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
 
     if (directAlignScan) {
@@ -3460,7 +3471,9 @@ static int32_t stateWinSpillOldest(SStateWinPendingRows* pPending) {
   }
   int32_t columns = taosArrayGetSize(pOldest->pBlock->pDataBlock);
   size_t schemaBytes = sizeof(columns) + (size_t)columns * sizeof(SColumnInfo);
-  size_t serialized = schemaBytes + blockDataGetBufSize(pOldest->pBlock);
+  size_t blockBytes = blockDataGetBufSize(pOldest->pBlock);
+  if (blockBytes == SIZE_MAX || schemaBytes > SIZE_MAX - blockBytes) return TSDB_CODE_OUT_OF_RANGE;
+  size_t serialized = schemaBytes + blockBytes;
   if (serialized > INT32_MAX || serialized > INT64_MAX - pPending->spillDataEnd ||
       pPending->spillCount > INT64_MAX / sizeof(SStateWinSpillEntry)) return TSDB_CODE_OUT_OF_RANGE;
   char* pBuffer = taosMemoryMalloc(serialized);

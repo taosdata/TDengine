@@ -553,10 +553,9 @@ static int32_t doAddToBuf(SSDataBlock* pDataBlock, SSortHandle* pHandle) {
     // the page (still marked in use, so it could never be evicted) and left its
     // id in pPageIdList, where a later pass would read a page that was never
     // written.
-    int32_t size = blockDataGetSize(p) + sizeof(int32_t) +
-                   taosArrayGetSize(p->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-    if (size > getBufPageSize(pHandle->pBuf)) {
-      qError("sort failed at: %s:%d, block size:%d exceeds page size:%d", __func__, __LINE__, size,
+    size_t size = blockDataGetBufSize(p);
+    if (size == SIZE_MAX || size > (size_t)getBufPageSize(pHandle->pBuf)) {
+      qError("sort failed at: %s:%d, block size:%" PRIzu " exceeds page size:%d", __func__, __LINE__, size,
              getBufPageSize(pHandle->pBuf));
       blockDataDestroy(p);
       taosArrayDestroy(pPageIdList);
@@ -1329,12 +1328,10 @@ static int32_t doSortForEachGroup(SSortHandle* pHandle, int32_t sortTimes, int32
 
       // Measure before taking a page so an oversized block cannot leave an
       // unwritten page id in pPageIdList for the next pass to decode.
-      int32_t size =
-          blockDataGetSize(pDataBlock) + sizeof(int32_t) +
-          taosArrayGetSize(pDataBlock->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-      if (size > getBufPageSize(pHandle->pBuf)) {
+      size_t size = blockDataGetBufSize(pDataBlock);
+      if (size == SIZE_MAX || size > (size_t)getBufPageSize(pHandle->pBuf)) {
         code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
-        qError("sort failed at: %s:%d, block size:%d exceeds page size:%d", __func__, __LINE__, size,
+        qError("sort failed at: %s:%d, block size:%" PRIzu " exceeds page size:%d", __func__, __LINE__, size,
                getBufPageSize(pHandle->pBuf));
         goto _err;
       }
@@ -2198,10 +2195,9 @@ static int32_t appendDataBlockToPageBuf(SSortHandle* pHandle, SSDataBlock* blk, 
   // Same ordering rule as doAddToBuf: reject an oversized block before a page
   // is taken, otherwise the page stays in use forever and its id stays in aPgId
   // pointing at a page that was never written.
-  int32_t size = blockDataGetSize(blk) + sizeof(int32_t) +
-                 taosArrayGetSize(blk->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-  if (size > getBufPageSize(pHandle->pBuf)) {
-    qError("sort failed at: %s:%d, block size:%d exceeds page size:%d", __func__, __LINE__, size,
+  size_t size = blockDataGetBufSize(blk);
+  if (size == SIZE_MAX || size > (size_t)getBufPageSize(pHandle->pBuf)) {
+    qError("sort failed at: %s:%d, block size:%" PRIzu " exceeds page size:%d", __func__, __LINE__, size,
            getBufPageSize(pHandle->pBuf));
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
@@ -2495,11 +2491,10 @@ static int32_t sortBlocksToExtSource(SSortHandle* pHandle, SArray* aBlk, SArray*
       goto _error;
     }
 
+    // The completed page is validated once in appendDataBlockToPageBuf().
+    // Re-walking every variable-length row here would make page construction
+    // quadratic.
     blkPgSz += bufInc;
-    if (blkPgSz != blockDataGetSize(pHandle->pDataBlock) + pageHeaderSize) {
-      qError("sort failed at: %s:%d", __func__, __LINE__);
-      goto _error;
-    }
 
     ++nRows;
 
@@ -2752,7 +2747,7 @@ static void freeHelp(void* param) {
 }
 
 static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
-  int32_t          szSort = 0;
+  size_t           szSort = 0;
   int32_t          code = 0;
   int32_t          lino = 0;
   size_t           nSrc = taosArrayGetSize(pHandle->pOrderedSource);
@@ -2867,7 +2862,25 @@ static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
     }
 
     if (pBlk != NULL) {
-      szSort += blockDataGetSize(pBlk);
+      size_t blockSize = blockDataGetSize(pBlk);
+      if (blockSize == SIZE_MAX) {
+        if (bExtractedBlock) {
+          blockDataDestroy(pBlk);
+        }
+        code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        lino = __LINE__;
+        goto _err;
+      }
+      if (blockSize > SIZE_MAX - szSort) {
+        if (bExtractedBlock) {
+          blockDataDestroy(pBlk);
+        }
+        terrno = TSDB_CODE_OUT_OF_BUFFER;
+        code = terrno;
+        lino = __LINE__;
+        goto _err;
+      }
+      szSort += blockSize;
       void* ppBlk = tSimpleHashGet(mUidBlk, &pBlk->info.id.uid, sizeof(pBlk->info.id.uid));
       if (ppBlk != NULL) {
         SSDataBlock* tBlk = *(SSDataBlock**)(ppBlk);
@@ -3005,6 +3018,64 @@ static void freeSortSource(void* p) {
   taosMemoryFreeClear(*pSource);
 }
 
+// Estimate the occupied sort buffer by column metadata only. Shared variable
+// payloads are stored once in pDataBlock, while fixed columns share one bitmap
+// sized by the merged row count.
+static size_t getSortBlockOccupiedSize(const SSDataBlock* pBlock) {
+  if (pBlock == NULL || pBlock->pDataBlock == NULL || pBlock->info.rows <= 0) {
+    return 0;
+  }
+  if (pBlock->info.rows > INT32_MAX) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return SIZE_MAX;
+  }
+
+  const size_t rows = (size_t)pBlock->info.rows;
+  const size_t bitmapLen = BitmapLen(rows);
+  const size_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
+  size_t       total = 0;
+  for (size_t i = 0; i < numOfCols; ++i) {
+    const SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
+    if (pCol == NULL) continue;
+
+    size_t colSize = 0;
+    if (IS_VAR_DATA_TYPE(pCol->info.type)) {
+      if (rows > SIZE_MAX / sizeof(int32_t) ||
+          pCol->varmeta.length > SIZE_MAX - rows * sizeof(int32_t)) {
+        terrno = TSDB_CODE_OUT_OF_BUFFER;
+        return SIZE_MAX;
+      }
+      colSize = pCol->varmeta.length + rows * sizeof(int32_t);
+    } else {
+      if (pCol->info.bytes < 0) {
+        terrno = TSDB_CODE_INVALID_PARA;
+        return SIZE_MAX;
+      }
+      size_t payloadLen = 0;
+      if (pCol->info.type != TSDB_DATA_TYPE_NULL) {
+        const size_t width = (size_t)pCol->info.bytes;
+        if (width > 0 && rows > SIZE_MAX / width) {
+          terrno = TSDB_CODE_OUT_OF_BUFFER;
+          return SIZE_MAX;
+        }
+        payloadLen = width * rows;
+      }
+      if (payloadLen > SIZE_MAX - bitmapLen) {
+        terrno = TSDB_CODE_OUT_OF_BUFFER;
+        return SIZE_MAX;
+      }
+      colSize = payloadLen + bitmapLen;
+    }
+
+    if (colSize > SIZE_MAX - total) {
+      terrno = TSDB_CODE_OUT_OF_BUFFER;
+      return SIZE_MAX;
+    }
+    total += colSize;
+  }
+  return total;
+}
+
 static int32_t createBlocksQuickSortInitialSources(SSortHandle* pHandle) {
   int32_t       code = 0;
   int32_t       lino = 0;
@@ -3044,7 +3115,11 @@ static int32_t createBlocksQuickSortInitialSources(SSortHandle* pHandle) {
     code = blockDataMerge(pHandle->pDataBlock, pBlock);
     QUERY_CHECK_CODE(code, lino, _end);
 
-    size_t size = blockDataGetSize(pHandle->pDataBlock);
+    size_t size = getSortBlockOccupiedSize(pHandle->pDataBlock);
+    if (size == SIZE_MAX) {
+      code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_BUFFER;
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
     if (size > sortBufSize) {
       // Perform the in-memory sort and then flush data in the buffer into disk.
       int64_t st = taosGetTimestampUs();
@@ -3060,7 +3135,11 @@ static int32_t createBlocksQuickSortInitialSources(SSortHandle* pHandle) {
   }
 
   if (pHandle->pDataBlock != NULL && pHandle->pDataBlock->info.rows > 0) {
-    size_t size = blockDataGetSize(pHandle->pDataBlock);
+    size_t size = getSortBlockOccupiedSize(pHandle->pDataBlock);
+    if (size == SIZE_MAX) {
+      code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_BUFFER;
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
 
     // Perform the in-memory sort and then flush data in the buffer into disk.
     int64_t st = taosGetTimestampUs();

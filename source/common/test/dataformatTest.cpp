@@ -1227,6 +1227,19 @@ TEST_F(BoundedBlockDecoderTest, SelectsTimestampRangeWithoutDecodingPastTheBlock
             TSDB_CODE_SUCCESS);
   EXPECT_EQ(end, encoded.data() + blockLen);
   EXPECT_EQ(decoded->info.rows, 0);
+
+  const size_t serializedSize = blockDataGetBufSize(decoded);
+  ASSERT_NE(SIZE_MAX, serializedSize);
+  EXPECT_EQ(sizeof(uint32_t) + 3 * (sizeof(int32_t) + 2 * sizeof(uint8_t)), serializedSize);
+  std::vector<char> serialized(serializedSize + 16, static_cast<char>(0x5A));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataToBuf(serialized.data(), decoded));
+  for (size_t i = serializedSize; i < serialized.size(); ++i) {
+    EXPECT_EQ(static_cast<char>(0x5A), serialized[i]);
+  }
+  int32_t variableLen = -1;
+  memcpy(&variableLen, serialized.data() + serializedSize - sizeof(variableLen), sizeof(variableLen));
+  EXPECT_EQ(0, variableLen);
+
   EXPECT_EQ(blockSpecialDecodeLaterPartBounded(decoded, encoded.data(), encoded.size(), -1, 10, 12, nullptr),
             TSDB_CODE_INVALID_MSG);
   EXPECT_EQ(blockSpecialDecodeLaterPartBounded(decoded, encoded.data(), encoded.size(), 1, 10, 12, nullptr),

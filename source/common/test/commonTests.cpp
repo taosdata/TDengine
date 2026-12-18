@@ -36,6 +36,7 @@
 #include "taos.h"
 #include "tcommon.h"
 #include "tdatablock.h"
+#include "tdataformat.h"
 #include "tdef.h"
 #include "dmRepair.h"
 #include "tmisce.h"
@@ -695,9 +696,17 @@ TEST(ScanPhaseTest, InternalCodecRejectsInvalidPhases) {
   ASSERT_EQ(createScanPhaseTestBlock(kReservedPhase, source.put()),
             TSDB_CODE_SUCCESS);
 
+  const int32_t regularSize = blockGetEncodeSize(source.get());
+  ASSERT_GT(regularSize, 0);
+  std::vector<char> regular(regularSize);
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(blockEncode(source.get(), regular.data(), regular.size(), 1), -1);
+  EXPECT_EQ(terrno, TSDB_CODE_INVALID_PARA);
+
   int32_t encodedSize = blockGetInternalEncodeSize(source.get());
   ASSERT_GT(encodedSize, 0);
   std::vector<char> encoded(encodedSize);
+  terrno = TSDB_CODE_SUCCESS;
   EXPECT_EQ(blockEncodeInternal(source.get(), encoded.data(), encoded.size(),
                                 1),
             -1);
@@ -2413,11 +2422,270 @@ TEST(testCase, blockEncodeAsRowsWithReassignedInvalidVarOffset) {
   source->info.rows = numOfRows;
 
   EXPECT_EQ(blockGetEncodeSizeOfRows(source.get(), 0, numOfRows - 1), -1);
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(-1, blockGetEncodeSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(SIZE_MAX, blockDataGetSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
 
   std::vector<char> encoded(1024);
   int32_t           encodedLen = 0;
   EXPECT_NE(blockEncodeAsRows(source.get(), encoded.data(), encoded.size(), 2, 0, numOfRows - 1, &encodedLen),
             TSDB_CODE_SUCCESS);
+  std::vector<char> compact(1024);
+  EXPECT_EQ(blockDataToBuf(compact.data(), source.get()), TSDB_CODE_INVALID_PARA);
+
+  strings->varmeta.offset[2] = -2;
+  EXPECT_EQ(blockGetEncodeSizeOfRows(source.get(), 0, numOfRows - 1), -1);
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(-1, blockGetEncodeSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(SIZE_MAX, blockDataGetSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+  EXPECT_EQ(blockDataToBuf(compact.data(), source.get()), TSDB_CODE_INVALID_PARA);
+}
+
+TEST(testCase, RejectsUnrepresentableSharedBlobColumnLength) {
+  constexpr int32_t kNumOfRows = 4096;
+  constexpr int32_t kRecordLen = 512 * 1024;
+
+  DataBlockGuard source;
+  ASSERT_EQ(createDataBlock(source.put()), TSDB_CODE_SUCCESS);
+  SColumnInfoData blobCol = createColumnInfoData(TSDB_DATA_TYPE_BLOB, 0, 1);
+  ASSERT_EQ(blockDataAppendColInfo(source.get(), &blobCol), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(source.get(), kNumOfRows), TSDB_CODE_SUCCESS);
+
+  auto* blob = (SColumnInfoData*)taosArrayGet(source->pDataBlock, 0);
+  ASSERT_NE(blob, nullptr);
+  std::vector<char> value(kRecordLen);
+  BlobDataLenT      payloadLen = kRecordLen - BLOBSTR_HEADER_SIZE;
+  memcpy(value.data(), &payloadLen, sizeof(payloadLen));
+  ASSERT_EQ(colDataCopyNItems(blob, 0, value.data(), kNumOfRows, false), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(blob->reassigned);
+  source->info.rows = kNumOfRows;
+
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(SIZE_MAX, blockDataGetSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_OUT_OF_BUFFER, terrno);
+  EXPECT_EQ(SIZE_MAX, blockDataGetBufSize(source.get()));
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(-1, blockGetEncodeSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_OUT_OF_BUFFER, terrno);
+
+  std::vector<char> small(64, 0x5A);
+  EXPECT_EQ(blockDataToBuf(small.data(), source.get()), TSDB_CODE_OUT_OF_BUFFER);
+}
+
+TEST(testCase, RejectsInvalidOffsetsInNonSharedVariableColumn) {
+  DataBlockGuard source;
+  ASSERT_EQ(createDataBlock(source.put()), TSDB_CODE_SUCCESS);
+  SColumnInfoData varCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  ASSERT_EQ(blockDataAppendColInfo(source.get(), &varCol), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(source.get(), 1), TSDB_CODE_SUCCESS);
+
+  auto* strings = (SColumnInfoData*)taosArrayGet(source->pDataBlock, 0);
+  ASSERT_NE(strings, nullptr);
+  char value[32] = {0};
+  STR_TO_VARSTR(value, "x")
+  ASSERT_EQ(colDataSetVal(strings, 0, value, false), TSDB_CODE_SUCCESS);
+  ASSERT_FALSE(strings->reassigned);
+  source->info.rows = 1;
+  ASSERT_EQ(3U, strings->varmeta.length);
+
+  std::vector<char> compact(1024);
+  for (int32_t invalidOffset : {-2, static_cast<int32_t>(strings->varmeta.length)}) {
+    strings->varmeta.offset[0] = invalidOffset;
+    terrno = TSDB_CODE_SUCCESS;
+    EXPECT_EQ(SIZE_MAX, blockDataGetSize(source.get()));
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+    EXPECT_EQ(SIZE_MAX, blockDataGetBufSize(source.get()));
+    terrno = TSDB_CODE_SUCCESS;
+    EXPECT_EQ(-1, blockGetEncodeSize(source.get()));
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA, blockDataToBuf(compact.data(), source.get()));
+  }
+
+  strings->varmeta.offset[0] = -1;
+  EXPECT_GT(blockGetEncodeSize(source.get()), 0);
+  strings->varmeta.offset[0] = 0;
+  strings->varmeta.length = 0;
+  EXPECT_GT(blockGetEncodeSize(source.get()), 0);
+}
+
+TEST(testCase, RejectsInvalidOffsetsInEmptyVariableColumn) {
+  DataBlockGuard source;
+  ASSERT_EQ(createDataBlock(source.put()), TSDB_CODE_SUCCESS);
+  SColumnInfoData varCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  ASSERT_EQ(blockDataAppendColInfo(source.get(), &varCol), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(source.get(), 1), TSDB_CODE_SUCCESS);
+
+  auto* strings = (SColumnInfoData*)taosArrayGet(source->pDataBlock, 0);
+  ASSERT_NE(strings, nullptr);
+  ASSERT_EQ(strings->pData, nullptr);
+  ASSERT_NE(strings->varmeta.offset, nullptr);
+  ASSERT_EQ(strings->varmeta.length, 0U);
+  source->info.rows = 1;
+
+  std::vector<char> compact(1024);
+  for (int32_t invalidOffset : {-2, 1}) {
+    strings->varmeta.offset[0] = invalidOffset;
+    terrno = TSDB_CODE_SUCCESS;
+    EXPECT_EQ(SIZE_MAX, blockDataGetSize(source.get()));
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+    EXPECT_EQ(SIZE_MAX, blockDataGetBufSize(source.get()));
+    terrno = TSDB_CODE_SUCCESS;
+    EXPECT_EQ(-1, blockGetEncodeSize(source.get()));
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA, blockDataToBuf(compact.data(), source.get()));
+  }
+
+  strings->varmeta.offset[0] = -1;
+  EXPECT_GT(blockGetEncodeSize(source.get()), 0);
+  strings->varmeta.offset[0] = 0;
+  EXPECT_GT(blockGetEncodeSize(source.get()), 0);
+}
+
+TEST(testCase, TruncatingSharedVarColumnPreservesRetainedPayload) {
+  for (bool keepFirst : {true, false}) {
+    SCOPED_TRACE(keepFirst ? "keep first row" : "shrink trailing rows");
+
+    DataBlockGuard source;
+    ASSERT_EQ(createDataBlock(source.put()), TSDB_CODE_SUCCESS);
+    SColumnInfoData varCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+    ASSERT_EQ(blockDataAppendColInfo(source.get(), &varCol), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(blockDataEnsureCapacity(source.get(), 2), TSDB_CODE_SUCCESS);
+
+    auto* strings = (SColumnInfoData*)taosArrayGet(source->pDataBlock, 0);
+    ASSERT_NE(strings, nullptr);
+    char value[32] = {0};
+    STR_TO_VARSTR(value, "x")
+    ASSERT_EQ(colDataCopyNItems(strings, 0, value, 2, false), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(strings->reassigned);
+    ASSERT_EQ(strings->varmeta.length, 3U);
+    source->info.rows = 2;
+
+    if (keepFirst) {
+      blockDataKeepFirstNRows(source.get(), 1);
+    } else {
+      blockDataShrinkNRows(source.get(), 1);
+    }
+    ASSERT_EQ(source->info.rows, 1);
+    EXPECT_EQ(strings->varmeta.length, 3U);
+
+    size_t bufSize = blockDataGetBufSize(source.get());
+    ASSERT_NE(SIZE_MAX, bufSize);
+    std::vector<char> buf(bufSize + 8, 0x5A);
+    ASSERT_EQ(blockDataToBuf(buf.data(), source.get()), TSDB_CODE_SUCCESS);
+    for (size_t i = bufSize; i < buf.size(); ++i) {
+      EXPECT_EQ(0x5A, static_cast<unsigned char>(buf[i])) << "byte " << i;
+    }
+
+    DataBlockGuard restored;
+    ASSERT_EQ(createOneDataBlock(source.get(), false, restored.put()), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(blockDataFromBufBounded(restored.get(), buf.data(), static_cast<int32_t>(bufSize)),
+              TSDB_CODE_SUCCESS);
+    ASSERT_EQ(restored->info.rows, 1);
+    auto* restoredStrings = (SColumnInfoData*)taosArrayGet(restored->pDataBlock, 0);
+    ASSERT_NE(restoredStrings, nullptr);
+    const char* actual = colDataGetData(restoredStrings, 0);
+    ASSERT_NE(actual, nullptr);
+    ASSERT_EQ(varDataLen(actual), 1);
+    EXPECT_EQ(memcmp(varDataVal(actual), "x", 1), 0);
+  }
+}
+
+TEST(testCase, RejectsInvalidJsonTagFlagsInEncodeSize) {
+  DataBlockGuard source;
+  ASSERT_EQ(createDataBlock(source.put()), TSDB_CODE_SUCCESS);
+  SColumnInfoData jsonCol = createColumnInfoData(TSDB_DATA_TYPE_JSON, sizeof(STag), 1);
+  ASSERT_EQ(blockDataAppendColInfo(source.get(), &jsonCol), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(source.get(), 1), TSDB_CODE_SUCCESS);
+
+  auto* json = (SColumnInfoData*)taosArrayGet(source->pDataBlock, 0);
+  ASSERT_NE(json, nullptr);
+  STag tag = {};
+  tag.flags = TD_TAG_JSON;
+  tag.len = (int16_t)sizeof(STag);
+  tag.nTag = 0;
+  ASSERT_EQ(colDataSetVal(json, 0, (const char*)&tag, false), TSDB_CODE_SUCCESS);
+  source->info.rows = 1;
+  EXPECT_GT(blockDataGetSize(source.get()), 0);
+  EXPECT_GT(blockGetEncodeSize(source.get()), 0);
+
+  tag.flags = TD_TAG_JSON | 0x01;
+  ASSERT_EQ(colDataSetVal(json, 0, (const char*)&tag, false), TSDB_CODE_SUCCESS);
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(SIZE_MAX, blockDataGetSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(-1, blockGetEncodeSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+  std::vector<char> compact(1024);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, blockDataToBuf(compact.data(), source.get()));
+}
+
+TEST(testCase, RejectsSharedBlobValueOverDecoderLimit) {
+  constexpr int32_t kNumOfRows = 2;
+  constexpr int32_t kInvalidLength = TSDB_MAX_BLOB_LEN + 1;
+
+  DataBlockGuard source;
+  ASSERT_EQ(createDataBlock(source.put()), TSDB_CODE_SUCCESS);
+  SColumnInfoData blobCol = createColumnInfoData(TSDB_DATA_TYPE_BLOB, 0, 1);
+  ASSERT_EQ(blockDataAppendColInfo(source.get(), &blobCol), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(source.get(), kNumOfRows), TSDB_CODE_SUCCESS);
+
+  auto* blob = (SColumnInfoData*)taosArrayGet(source->pDataBlock, 0);
+  ASSERT_NE(blob, nullptr);
+  std::vector<char> value(kInvalidLength);
+  BlobDataLenT      payloadLen = kInvalidLength - BLOBSTR_HEADER_SIZE;
+  memcpy(value.data(), &payloadLen, sizeof(payloadLen));
+  ASSERT_EQ(colDataCopyNItems(blob, 0, value.data(), kNumOfRows, false), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(blob->reassigned);
+  source->info.rows = kNumOfRows;
+
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(SIZE_MAX, blockDataGetSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+  EXPECT_EQ(SIZE_MAX, blockDataGetBufSize(source.get()));
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(-1, blockGetEncodeSize(source.get()));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+  std::vector<char> small(1024);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, blockDataToBuf(small.data(), source.get()));
+
+  payloadLen = TSDB_MAX_BLOB_LEN - BLOBSTR_HEADER_SIZE;
+  memcpy(blob->pData, &payloadLen, sizeof(payloadLen));
+  blob->varmeta.length = TSDB_MAX_BLOB_LEN;
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_GT(blockDataGetSize(source.get()), 0);
+  EXPECT_GT(blockGetEncodeSize(source.get()), 0);
+}
+
+TEST(testCase, RegularBlockCodecAlignsRowLimitWithBoundedDecoder) {
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  SColumnInfoData nullCol = createColumnInfoData(TSDB_DATA_TYPE_NULL, 0, 1);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &nullCol), TSDB_CODE_SUCCESS);
+
+  block->info.rows = INT32_MAX - 7;
+  EXPECT_GT(blockGetEncodeSize(block.get()), 0);
+
+  block->info.rows = INT32_MAX - 6;
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(-1, blockGetEncodeSize(block.get()));
+  EXPECT_EQ(TSDB_CODE_OUT_OF_BUFFER, terrno);
+
+  std::vector<char> small(64);
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(-1, blockEncode(block.get(), small.data(), small.size(), 1));
+  EXPECT_EQ(TSDB_CODE_OUT_OF_BUFFER, terrno);
+
+  block->info.rows = INT32_MAX;
+  EXPECT_EQ(BitmapLen((size_t)INT32_MAX), blockDataGetSize(block.get()));
+  EXPECT_EQ(sizeof(uint32_t) + sizeof(int32_t) + 2 * sizeof(uint8_t) + BitmapLen((size_t)INT32_MAX),
+            blockDataGetBufSize(block.get()));
 }
 
 void check_tm(const STm* tm, int32_t y, int32_t mon, int32_t d, int32_t h, int32_t m, int32_t s, int64_t fsec) {

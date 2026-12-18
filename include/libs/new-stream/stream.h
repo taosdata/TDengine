@@ -166,6 +166,7 @@ typedef struct SStreamRunnerFetchAbort {
   int64_t taskId;
   int64_t seriousId;
   int32_t execId;
+  bool    queued;  // Linked in the runner pending-abort queue.
   TD_DLIST_NODE(SStreamRunnerFetchAbort);
 } SStreamRunnerFetchAbort;
 
@@ -426,6 +427,7 @@ void    streamCleanup(void);
 // streamInit(), so callers that touch gStreamMgmt must check this first.
 bool    streamMgmtInited(void);
 int32_t streamAcquireTask(int64_t streamId, int64_t taskId, SStreamTask** ppTask, void** ppAddr);
+bool    streamTaskExists(int64_t streamId, int64_t taskId);
 void    streamReleaseTask(void* taskAddr);
 int32_t streamAcquireTriggerTask(int64_t streamId, SStreamTask** ppTask, void** ppAddr);
 void    streamHandleTaskError(int64_t streamId, int64_t taskId, int32_t errCode);

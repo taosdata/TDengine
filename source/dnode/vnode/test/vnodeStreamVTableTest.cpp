@@ -45,6 +45,7 @@
 #include "streamReader.h"
 #include "stub.h"
 #include "tarray.h"
+#include "tdatablock.h"
 #include "thash.h"
 #include "tudf.h"
 #include "vnodeInt.h"
@@ -1387,7 +1388,9 @@ namespace {
 SStreamTriggerReaderInfo *gPullReaderInfo = nullptr;
 int32_t gPullResponseCode = TSDB_CODE_SUCCESS;
 int32_t gPullResponseCount = 0;
+int32_t gPullResponseContLen = 0;
 std::vector<char> gPullResponseBody;
+constexpr int32_t kMaxTestResponseBytes = 16 * 1024 * 1024;
 
 bool readyForStreamRead(int64_t) { return true; }
 
@@ -1428,6 +1431,15 @@ int32_t dispatchPull(SVnode *vnode, SSTriggerPullRequestUnion &request, bool leg
 
 int32_t failBuildVTableList(SStreamTriggerReaderInfo *) {
   return TSDB_CODE_OUT_OF_MEMORY;
+}
+
+int32_t failWalResponseBlockEncode(const SSDataBlock *, char *, size_t, int32_t) {
+  terrno = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  return -1;
+}
+
+int32_t nearOverflowWalResponseBlockEncodeSize(const SSDataBlock *block) {
+  return block != nullptr && block->info.rows > 0 ? INT32_MAX - 512 : 0;
 }
 
 class VnodeStreamSetTableTest : public ::testing::Test {
@@ -2011,16 +2023,17 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
   }
 
   void request(int32_t type, std::initializer_list<int64_t> versions, int32_t expectedCode,
-               std::initializer_list<int64_t> expectedVersions) {
+               const std::vector<int64_t> &expectedVersions,
+               const std::vector<int64_t> &rangeUids = {101LL, 102LL}) {
     SSTriggerPullRequestUnion req = {};
     req.base.type = static_cast<decltype(req.base.type)>(type);
     req.base.streamId = task_.task.streamId;
     req.base.readerTaskId = task_.task.taskId;
     req.walDataNewReq.versions = taosArrayInit(versions.size(), sizeof(int64_t));
     for (int64_t ver : versions) ASSERT_NE(nullptr, taosArrayPush(req.walDataNewReq.versions, &ver));
-    req.walDataNewReq.ranges = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+    req.walDataNewReq.ranges = tSimpleHashInit(rangeUids.size(), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
     const int64_t range[] = {INT64_MIN, INT64_MAX};
-    for (int64_t uid : {101LL, 102LL}) {
+    for (int64_t uid : rangeUids) {
       ASSERT_EQ(0, tSimpleHashPut(req.walDataNewReq.ranges, &uid, sizeof(uid), range, sizeof(range)));
     }
     int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &req.base);
@@ -2035,6 +2048,7 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
     msg.contLen = content.size();
     response_.clear();
     gPullResponseCount = 0;
+    gPullResponseContLen = 0;
     const int32_t code = vnodeProcessStreamReaderMsg(&vnode_, &msg, nullptr);
     ASSERT_EQ(expectedCode == TSDB_CODE_STREAM_NO_DATA ? 0 : expectedCode, code);
     ASSERT_EQ(1, gPullResponseCount);
@@ -2080,8 +2094,11 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
 
   static void captureResponse(SRpcMsg *response) {
     gPullResponseCode = response->code;
+    gPullResponseContLen = response->contLen;
     ++gPullResponseCount;
-    if (response->contLen > 0) {
+    if (response->contLen > kMaxTestResponseBytes) {
+      ADD_FAILURE() << "unexpected oversized test response: " << response->contLen;
+    } else if (response->contLen > 0) {
       auto *data = static_cast<char *>(response->pCont);
       active_->response_.assign(data, data + response->contLen);
     }
@@ -3859,6 +3876,54 @@ TEST_F(VnodeStreamWalRecoveryTest, RetainedVersionsRemainReadable) {
   append(1, 102);
   request(STRIGGER_PULL_WAL_DATA_NEW, {0, 1}, 0, {0, 1});
   request(STRIGGER_PULL_WAL_CALC_DATA_NEW, {1, 0}, 0, {0, 1});
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, WalDataBlockEncodeFailureIsReportedNotSentAsLength) {
+  append(0);
+  stub_.set(blockEncode, failWalResponseBlockEncode);
+  for (int32_t type : {static_cast<int32_t>(STRIGGER_PULL_WAL_DATA_NEW),
+                       static_cast<int32_t>(STRIGGER_PULL_WAL_CALC_DATA_NEW)}) {
+    SCOPED_TRACE(type);
+    request(type, {0}, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR, {});
+    EXPECT_EQ(0, gPullResponseContLen);
+    EXPECT_TRUE(response_.empty());
+  }
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, WalDataResponseCumulativeOverflowRemainsRetryable) {
+  constexpr int32_t kTableCount = 40;
+  std::vector<int64_t> rangeUids;
+  SSubmitReq2 submit{};
+  submit.aSubmitTbData = taosArrayInit(kTableCount, sizeof(SSubmitTbData));
+  ASSERT_NE(nullptr, submit.aSubmitTbData);
+  for (int32_t i = 0; i < kTableCount; ++i) {
+    const int64_t uid = 201 + i;
+    rangeUids.push_back(uid);
+    int64_t key[2] = {0, uid};
+    ASSERT_EQ(0, tSimpleHashPut(reader_.uidHashTrigger, key, sizeof(key), &columns_, sizeof(columns_)));
+    ASSERT_EQ(0, tSimpleHashPut(reader_.uidHashCalc, key, sizeof(key), &columns_, sizeof(columns_)));
+    ASSERT_EQ(0, taosHashPut(reader_.triggerTableSchemaMapVTable, &uid, sizeof(uid), &schema_, sizeof(schema_)));
+    addSubmitTable(submit, 0, uid, {0});
+  }
+  appendSubmitRequest(0, submit);
+
+  stub_.set(blockGetEncodeSize, nearOverflowWalResponseBlockEncodeSize);
+  for (int32_t type : {static_cast<int32_t>(STRIGGER_PULL_WAL_DATA_NEW),
+                       static_cast<int32_t>(STRIGGER_PULL_WAL_CALC_DATA_NEW)}) {
+    SCOPED_TRACE(type);
+    request(type, {0}, TSDB_CODE_OUT_OF_BUFFER, {}, rangeUids);
+    EXPECT_EQ(0, gPullResponseContLen);
+    EXPECT_TRUE(response_.empty());
+  }
+  stub_.reset(blockGetEncodeSize);
+
+  const std::vector<int64_t> expectedVersions(kTableCount, 0);
+  for (int32_t type : {static_cast<int32_t>(STRIGGER_PULL_WAL_DATA_NEW),
+                       static_cast<int32_t>(STRIGGER_PULL_WAL_CALC_DATA_NEW)}) {
+    SCOPED_TRACE(type);
+    request(type, {0}, 0, expectedVersions, rangeUids);
+    EXPECT_GT(gPullResponseContLen, 0);
+  }
 }
 
 TEST_F(VnodeStreamWalRecoveryTest, ExpiredVersionsDoNotFailTriggerOrCalcReader) {
