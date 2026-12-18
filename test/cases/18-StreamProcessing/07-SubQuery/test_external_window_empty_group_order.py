@@ -56,6 +56,7 @@ class TestExternalWindowEmptyGroupOrder:
                         value = 0 if meter % 3 == 0 else voltage
                         ts = self.BASE + day * self.DAY + hour * 3600000
                         rows.append(f"({ts},{value},60)")
+                rows.append(f"({self.BASE + 3 * self.DAY},0,0)")
                 tdSql.execute(f"insert into {db}.m{meter} values " + " ".join(rows))
 
             tdSql.query(
