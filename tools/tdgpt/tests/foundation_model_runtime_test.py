@@ -31,7 +31,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from lib.tsfm.mgmt import foundation_model, foundation_util, response_event
+from lib.tsfm.mgmt import foundation_model, foundation_state, foundation_util, response_event
 from lib.tsfm.mgmt.foundation_models_db import (
     AsyncOperation,
     FoundationModel,
@@ -234,7 +234,7 @@ def _task_state(status, done=0, total=100, kind="runtime", name="tsfm_runtime"):
 def _sse_events(dao, seen_states, task_states):
     """Drive the SSE emitter once and return the decoded payloads."""
     with patch.object(
-        response_event, "_read_resource_task_states", return_value=task_states
+        response_event, "read_resource_task_states", return_value=task_states
     ):
         events = list(
             response_event._emit_operation_status_updates(
@@ -683,7 +683,7 @@ class TestTaskStateReadFrequency:
         ]
 
         with patch.object(
-            response_event, "_read_resource_task_states", return_value=task_states
+            response_event, "read_resource_task_states", return_value=task_states
         ) as read_states:
             events = list(
                 response_event._emit_operation_status_updates(
@@ -708,7 +708,7 @@ class TestTaskStateReadFrequency:
         with patch.object(response_event, "get_resource_dir", return_value=tmp_path), patch.object(
             response_event.AppLogger, "warning"
         ) as warning:
-            assert response_event._read_resource_task_states() == []
+            assert response_event.read_resource_task_states() == []
 
         warning.assert_not_called()
 
@@ -757,7 +757,7 @@ class TestModelStartPhase:
 
         with patch.object(
             response_event,
-            "_read_resource_task_states",
+            "read_resource_task_states",
             return_value=[self._installed_state()],
         ):
             body = foundation_model.do_build_operation_response(op)
@@ -981,7 +981,7 @@ class TestRuntimeStateIsolation:
             status="running",
         ))
 
-        foundation_model._complete_async_operation(
+        foundation_state.complete_async_operation(
             "download-tsfm_runtime-done", "tsfm_runtime", "download", "completed"
         )
 
