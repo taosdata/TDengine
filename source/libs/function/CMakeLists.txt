@@ -45,6 +45,7 @@ target_link_libraries(
     PRIVATE scalar
     PRIVATE geometry
     PRIVATE decimal
+    PRIVATE wideInteger
     PRIVATE crypt
     PUBLIC transport
 )

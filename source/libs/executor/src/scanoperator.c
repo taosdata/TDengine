@@ -967,7 +967,10 @@ static bool alignSeedTracksId(const STableScanPhysiNode* node, col_id_t id, bool
   SNode* expr = NULL;
   FOREACH(expr, node->pAlignCols) {
     const SColumnNode* col = (const SColumnNode*)expr;
-    if (col->colId == id && (col->alignMethod == ALIGN_METHOD_PREV) == prev) return true;
+    if (col->colId == id) {
+      if (col->alignMethod == ALIGN_METHOD_LINEAR) return true;
+      if ((col->alignMethod == ALIGN_METHOD_PREV) == prev) return true;
+    }
   }
   const SArray* ids = prev ? node->pAlignSeedPrevCols : node->pAlignSeedNextCols;
   for (int32_t i = 0; i < taosArrayGetSize(ids); ++i) {
@@ -5576,7 +5579,7 @@ static int32_t flushTableScanAlignPhase(SOperatorInfo* op, SSDataBlock** ready) 
   return alignStageFlushNext(info->pAlignStage, ready);
 }
 
-static int32_t doTableScanAlignNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
+static int32_t doTableScanAlignNextImpl(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
   STableScanInfo* pInfo = pOperator->info;
   SExecTaskInfo*  pTaskInfo = pOperator->pTaskInfo;
   int32_t         code = TSDB_CODE_SUCCESS;
@@ -5648,6 +5651,16 @@ static int32_t doTableScanAlignNext(SOperatorInfo* pOperator, SSDataBlock** ppRe
     *ppRes = pReady;
     return TSDB_CODE_SUCCESS;
   }
+}
+
+static int32_t doTableScanAlignNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
+  int32_t code = doTableScanAlignNextImpl(pOperator, ppRes);
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
+    pOperator->pTaskInfo->code = code;
+    T_LONG_JMP(pOperator->pTaskInfo->env, code);
+  }
+  return code;
 }
 
 int32_t doTableScanNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
