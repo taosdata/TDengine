@@ -295,19 +295,40 @@ TEST(ReplayRounds, CycleIsSpanPlusOneMillisecond) {
   EXPECT_EQ(replayRoundCycleUs(4459805000LL), 4459805000LL + REPLAY_ROUND_GAP_US);
 }
 
-TEST(ReplayRounds, ShiftAnchorsFirstRoundAndAdvances) {
-  const int64_t start = INT64_C(1797350400000000); /* 2026-12-16 00:00:00+08:00 */
-  const int64_t dataMin = INT64_C(1796457600500000);
-  const int64_t span = INT64_C(4459805000);
-  /* Round 0 puts the earliest write exactly on the requested instant. */
-  EXPECT_EQ(dataMin + replayRoundShiftUs(start, dataMin, span, 0), start);
+TEST(ReplayRounds, ShiftAnchorsWallOriginAndAdvances) {
+  const int64_t start = INT64_C(1797350400000000);        /* 2026-12-16 00:00:00+08:00 */
+  const int64_t wallOrigin = INT64_C(1797216748977000);   /* recorded wall clock at origin */
+  const int64_t timelineSpan = INT64_C(8973899000);       /* recorded event span: 2h29m34s */
+  const int64_t shift0 = replayRoundShiftUs(start, wallOrigin, timelineSpan, 0);
+  /* The recorded timeline origin maps exactly onto the requested instant. */
+  EXPECT_EQ(wallOrigin + shift0, start);
+  /* A real-time sample and a 93-day-old backfilled sample written at the same moment
+   * keep the offsets they had relative to that write instant. */
+  const int64_t realtimeTs = wallOrigin + INT64_C(30000000); /* +30 s */
+  const int64_t backfillTs = wallOrigin - INT64_C(93) * kOneDayUs;
+  EXPECT_EQ(realtimeTs + shift0, start + INT64_C(30000000));
+  EXPECT_EQ(backfillTs + shift0, start - INT64_C(93) * kOneDayUs);
   /* Round r starts one full cycle after round r-1 starts. */
-  const int64_t cycle = replayRoundCycleUs(span);
-  EXPECT_EQ(dataMin + replayRoundShiftUs(start, dataMin, span, 1) - start, cycle);
-  EXPECT_EQ(dataMin + replayRoundShiftUs(start, dataMin, span, 2) - start, 2 * cycle);
-  /* Two rounds therefore cover [start, start+span] and [start+cycle, start+cycle+span]
-   * with no shared boundary instant. */
-  EXPECT_GT(start + cycle, start + span);
+  const int64_t cycle = replayRoundCycleUs(timelineSpan);
+  EXPECT_EQ(wallOrigin + replayRoundShiftUs(start, wallOrigin, timelineSpan, 1) - start, cycle);
+  EXPECT_EQ(wallOrigin + replayRoundShiftUs(start, wallOrigin, timelineSpan, 2) - start, 2 * cycle);
+  /* Two rounds therefore cover [start, start+timelineSpan] and
+   * [start+cycle, start+cycle+timelineSpan] with no shared boundary instant. */
+  EXPECT_GT(start + cycle, start + timelineSpan);
+}
+
+TEST(ReplayRounds, BackfillSpanCanOverlapAcrossRounds) {
+  const int64_t start = INT64_C(1797350400000000);
+  const int64_t wallOrigin = INT64_C(1797216748977000);
+  const int64_t timelineSpan = INT64_C(8973899000);
+  const int64_t cycle = replayRoundCycleUs(timelineSpan);
+  /* The timeline step only separates real-time data. A recording whose backfilled
+   * timestamps are spaced by exactly one round step can reuse a round-1 timestamp
+   * in round 2; keep the limitation documented in the user guide. */
+  const int64_t firstTs = wallOrigin - INT64_C(93) * kOneDayUs;
+  const int64_t secondTs = firstTs + cycle;
+  EXPECT_EQ(secondTs + replayRoundShiftUs(start, wallOrigin, timelineSpan, 0),
+            firstTs + replayRoundShiftUs(start, wallOrigin, timelineSpan, 1));
 }
 
 /* ------------------------------------------------------- session-wide probe */

@@ -860,6 +860,46 @@ static int32_t replayNormalizeTimeline(SReplaySession *session) {
   for (int32_t i = 0; i < session->eventCount; ++i) {
     if (session->events[i].haveMonoNs) session->events[i].monoNs -= origin;
   }
+
+  /*
+   * Recorded wall clock at the timeline origin: wallNs minus the normalized monoNs
+   * is the same instant for every event on the shared clock domain. When no event
+   * carries a usable wall clock, fall back to the segment header's process start
+   * (startWall + (origin - startMono)). --start-time anchors on this instant so a
+   * write keeps the offset it had between its data timestamp and the wall clock at
+   * the moment it was recorded (data_ts - write_wall_ts).
+   */
+  const int64_t wallMinNs = INT64_C(946684800000000000); /* 2000-01-01 UTC */
+  int64_t       maxOffsetNs = 0;
+  int64_t       wallOriginNs = 0;
+  bool          haveWallOrigin = false;
+  for (int32_t i = 0; i < session->eventCount; ++i) {
+    const SReplayEvent *e = &session->events[i];
+    if (!e->haveMonoNs) continue;
+    if (e->monoNs > maxOffsetNs) maxOffsetNs = e->monoNs;
+    if (!haveWallOrigin && e->wallNs >= wallMinNs) {
+      int64_t candidate = e->wallNs - e->monoNs;
+      if (candidate >= wallMinNs) {
+        wallOriginNs = candidate;
+        haveWallOrigin = true;
+      }
+    }
+  }
+  if (!haveWallOrigin) {
+    for (int32_t i = 0; i < session->sessionCount && !haveWallOrigin; ++i) {
+      int64_t startWall = session->processStartWallNsBySession[i];
+      int64_t startMono = session->processStartMonoNsBySession[i];
+      if (startWall < wallMinNs || startMono <= 0 || origin < startMono) continue;
+      int64_t candidate = startWall + (origin - startMono);
+      if (candidate >= wallMinNs) {
+        wallOriginNs = candidate;
+        haveWallOrigin = true;
+      }
+    }
+  }
+  session->timelineSpanUs = maxOffsetNs / 1000;
+  session->haveWallOrigin = haveWallOrigin;
+  session->wallOriginUs = haveWallOrigin ? wallOriginNs / 1000 : 0;
   return 0;
 }
 
