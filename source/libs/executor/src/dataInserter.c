@@ -1095,6 +1095,13 @@ int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHa
     SValue  sv = (SValue){.type = TSDB_DATA_TYPE_VARCHAR, .nData = varDataLen(data), .pData = varDataVal(data)};
     SColVal cv = COL_VAL_VALUE(0, sv);
 
+    if (sv.nData <= 0 || (int32_t)sv.nData >= TSDB_TABLE_NAME_LEN) {
+      terrno = TSDB_CODE_INVALID_MSG;
+      qError("insert into stable invalid tbname length:%d", (int32_t)sv.nData);
+      tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
+      goto _end;
+    }
+
     char tbFullName[TSDB_TABLE_FNAME_LEN];
     char tableName[TSDB_TABLE_FNAME_LEN];
     memcpy(tableName, sv.pData, sv.nData);
