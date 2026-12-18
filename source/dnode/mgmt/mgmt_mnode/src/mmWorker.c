@@ -92,6 +92,94 @@ static void mmProcessRpcMsg(SQueueInfo *pInfo, SRpcMsg *pMsg) {
   taosFreeQitem(pMsg);
 }
 
+typedef struct {
+  FMndXnodeWrite writeFp;
+  void          *arg;
+  TdThreadMutex  mutex;
+  TdThreadCond   ready;
+  bool           done;
+  int32_t        code;
+} SMmXnodeWrite;
+
+static void mmFinishXnodeWrite(SMmXnodeWrite *write, int32_t code) {
+  (void)taosThreadMutexLock(&write->mutex);
+  write->code = code;
+  write->done = true;
+  (void)taosThreadCondSignal(&write->ready);
+  (void)taosThreadMutexUnlock(&write->mutex);
+}
+
+static void mmCancelXnodeWrite(void *item) {
+  mmFinishXnodeWrite(*(SMmXnodeWrite **)item, TSDB_CODE_MNODE_STOPPED);
+}
+
+static void mmProcessXnodeWrite(SQueueInfo *pInfo, void *item) {
+  SMnodeMgmt    *pMgmt = pInfo->ahandle;
+  SMmXnodeWrite *write = *(SMmXnodeWrite **)item;
+  taosFreeQitem(item);
+  terrno = 0;
+  mmFinishXnodeWrite(write, write->writeFp(pMgmt->pMnode, write->arg));
+}
+
+static int32_t mmWaitXnodeWrite(SMmXnodeWrite *write) {
+  int32_t code = 0;
+  while (!write->done) {
+    if (code == 0) {
+      code = taosThreadCondWait(&write->ready, &write->mutex);
+      if (code != 0) dError("failed to wait for xnode write notification since %s", tstrerror(code));
+    } else {
+      (void)taosThreadMutexUnlock(&write->mutex);
+      taosMsleep(1);
+      (void)taosThreadMutexLock(&write->mutex);
+    }
+  }
+  return write->code;
+}
+
+int32_t mmRunXnodeWrite(void *mgmt, FMndXnodeWrite writeFp, void *arg) {
+  SMnodeMgmt *pMgmt = mgmt;
+  if (pMgmt == NULL || writeFp == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t code = mmAcquire(pMgmt);
+  if (code != 0) return code;
+
+  SQWorkerPool   *pool = pMgmt->writeWorker.pool;
+  SMmXnodeWrite   write = {.writeFp = writeFp, .arg = arg};
+  SMmXnodeWrite **item = NULL;
+  if (pMgmt->xnodeWriteQueue == NULL || pool == NULL || pool->num != 1 || pool->max != 1) {
+    dError("cannot delegate xnode write without a single mnode-write worker");
+    code = TSDB_CODE_INTERNAL_ERROR;
+    goto _OVER;
+  }
+  if (taosThreadEqual(taosThreadSelf(), pool->workers[0].thread)) {
+    dError("refusing recursive xnode write on mnode-write worker");
+    code = TSDB_CODE_INTERNAL_ERROR;
+    goto _OVER;
+  }
+  code = taosAllocateQitem(sizeof(*item), DEF_QITEM, 0, (void **)&item);
+  if (code != 0) goto _OVER;
+  code = taosThreadMutexInit(&write.mutex, NULL);
+  if (code != 0) goto _OVER;
+  code = taosThreadCondInit(&write.ready, NULL);
+  if (code != 0) goto _DESTROY_MUTEX;
+  code = taosThreadMutexLock(&write.mutex);
+  if (code != 0) goto _DESTROY_COND;
+  *item = &write;
+  code = taosWriteQitem(pMgmt->xnodeWriteQueue, item);
+  if (code == 0) {
+    item = NULL;
+    code = mmWaitXnodeWrite(&write);
+  }
+  (void)taosThreadMutexUnlock(&write.mutex);
+_DESTROY_COND:
+  (void)taosThreadCondDestroy(&write.ready);
+_DESTROY_MUTEX:
+  (void)taosThreadMutexDestroy(&write.mutex);
+_OVER:
+  taosFreeQitem(item);
+  mmRelease(pMgmt);
+  TAOS_RETURN(code);
+}
+
 static void mmProcessSyncMsg(SQueueInfo *pInfo, SRpcMsg *pMsg) {
   SMnodeMgmt *pMgmt = pInfo->ahandle;
   pMsg->info.node = pMgmt->pMnode;
@@ -582,11 +670,18 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .fp = (FItem)mmProcessRpcMsg,
       .param = pMgmt,
   };
+  if (wCfg.min != 1 || wCfg.max != 1) {
+    dError("mnode-write requires exactly one worker, min:%d max:%d", wCfg.min, wCfg.max);
+    return TSDB_CODE_INTERNAL_ERROR;
+  }
   if ((code = tSingleWorkerInit(&pMgmt->writeWorker, &wCfg)) != 0) {
     dError("failed to start mnode-write worker since %s", tstrerror(code));
     return code;
   }
   taosQueueSetFreeFp(pMgmt->writeWorker.queue, mmFreeRpcQitem);
+  pMgmt->xnodeWriteQueue = tQWorkerAllocQueue(pMgmt->writeWorker.pool, pMgmt, mmProcessXnodeWrite);
+  if (pMgmt->xnodeWriteQueue == NULL) return terrno;
+  taosQueueSetFreeFp(pMgmt->xnodeWriteQueue, mmCancelXnodeWrite);
 
   SSingleWorkerCfg xnodeCallCfg = {
       .min = 1,
@@ -691,7 +786,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
 }
 
 void mmStopWorker(SMnodeMgmt *pMgmt) {
-  while (pMgmt->refCount > 0) taosMsleep(10);
+  while (atomic_load_32(&pMgmt->refCount) > 0) taosMsleep(10);
 
   tSingleWorkerCleanup(&pMgmt->queryWorker);
   tSingleWorkerCleanup(&pMgmt->mqueryWorker);
@@ -700,6 +795,13 @@ void mmStopWorker(SMnodeMgmt *pMgmt) {
   tSingleWorkerCleanup(&pMgmt->statusWorker);
   tSingleWorkerCleanup(&pMgmt->xnodeCallWorker);
   tSingleWorkerCleanup(&pMgmt->xnodeTaskCheckWorker);
+  if (pMgmt->xnodeWriteQueue != NULL) {
+    SQWorkerPool *pool = pMgmt->writeWorker.pool;
+    while (!taosQueueEmpty(pMgmt->xnodeWriteQueue)) taosMsleep(10);
+    taosRemoveFromQset(pool->qset, pMgmt->xnodeWriteQueue);
+    tQWorkerFreeQueue(pool, pMgmt->xnodeWriteQueue);
+    pMgmt->xnodeWriteQueue = NULL;
+  }
   tSingleWorkerCleanup(&pMgmt->writeWorker);
   tSingleWorkerCleanup(&pMgmt->arbWorker);
   tSingleWorkerCleanup(&pMgmt->syncWorker);

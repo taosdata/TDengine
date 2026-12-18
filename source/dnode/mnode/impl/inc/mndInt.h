@@ -229,6 +229,7 @@ typedef struct SMnode {
   MndMsgFp       msgFp[TDMT_MAX];
   MndMsgFpExt    msgFpExt[TDMT_MAX];
   SMsgCb         msgCb;
+  FRunXnodeWrite runXnodeWrite;
   int64_t        ipWhiteVer;
   int64_t        timeWhiteVer;
   int64_t        xnodeRdbTargetVersion;

@@ -978,6 +978,7 @@ static int32_t mndExecSteps(SMnode *pMnode) {
 
 static void mndSetOptions(SMnode *pMnode, const SMnodeOpt *pOption) {
   pMnode->msgCb = pOption->msgCb;
+  pMnode->runXnodeWrite = pOption->runXnodeWrite;
   pMnode->selfDnodeId = pOption->dnodeId;
   pMnode->syncMgmt.selfIndex = pOption->selfIndex;
   pMnode->syncMgmt.numOfReplicas = pOption->numOfReplicas;
