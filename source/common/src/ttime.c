@@ -744,6 +744,19 @@ int64_t convertTimeAlignBound(int64_t ts, int8_t from, int8_t to, bool upper) {
   return base;
 }
 
+int64_t convertVtableScanBound(int64_t ts, uint8_t vtablePrecision, uint8_t sourcePrecision, bool upper) {
+  if (ts == TSKEY_MIN || ts == TSKEY_MAX || vtablePrecision > TSDB_TIME_PRECISION_NANO ||
+      sourcePrecision > TSDB_TIME_PRECISION_NANO || vtablePrecision == sourcePrecision) {
+    return ts;
+  }
+  if (vtablePrecision < sourcePrecision) {
+    // A finer source truncates into the virtual-table tick. Cover the complete
+    // source interval that maps to this inclusive virtual bound.
+    return convertTimeAlignBound(ts, (int8_t)vtablePrecision, (int8_t)sourcePrecision, upper);
+  }
+  return convertTimePrecision(ts, vtablePrecision, sourcePrecision);
+}
+
 int32_t makeTimestampKey(int64_t ts, int32_t precision, STimestampKey* key) {
   if (NULL == key || precision < TSDB_TIME_PRECISION_MILLI || precision > TSDB_TIME_PRECISION_NANO) {
     return TSDB_CODE_INVALID_PARA;

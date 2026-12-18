@@ -38,7 +38,7 @@ void    stRunnerKillAllExecs(SStreamRunnerTask* pTask);
 int32_t stRunnerTaskExecute(SStreamRunnerTask* pTask, SSTriggerCalcRequest* pReq, int64_t requestStartMonoUs);
 int32_t stRunnerTaskExecuteResumable(SStreamRunnerTask* pTask, SSTriggerCalcRequest* pReq, int64_t requestStartMonoUs,
                                      SStreamResultWait* wait);
-/** Releases an idle grouped continuation after its fetch response cannot be encoded. */
+/** Aborts a grouped continuation after its fetch response cannot be encoded. */
 int32_t stRunnerTaskAbortFetch(SStreamRunnerTask* pTask, int32_t execId);
 int32_t stRunnerFetchDataFromCache(SStreamCacheReadInfo* pInfo, bool* finished);
 int32_t stRemoveStreamCacheReadScope(const SStreamCacheReadInfo* pInfo);

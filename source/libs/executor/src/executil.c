@@ -5782,6 +5782,89 @@ int32_t resetQueryTableDataCond(SQueryTableDataCond* pCond, STableScanPhysiNode*
   return code;
 }
 
+static int32_t mapVtableLastScanColIds(SArray* pColArray, const SQueryTableDataCond* pCond,
+                                       SArray* pIds, SArray** ppMapped) {
+  *ppMapped = NULL;
+  if (NULL == pIds || 0 == taosArrayGetSize(pIds)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SArray* mapped = taosArrayInit(taosArrayGetSize(pIds), sizeof(int16_t));
+  if (NULL == mapped) {
+    return terrno;
+  }
+
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pIds); ++i) {
+    const int16_t* pVtbColId = (const int16_t*)taosArrayGet(pIds, i);
+    if (NULL == pVtbColId) {
+      taosArrayDestroy(mapped);
+      return TSDB_CODE_NOT_FOUND;
+    }
+
+    col_id_t orgColId = -1;
+    for (int32_t j = 0; j < (int32_t)taosArrayGetSize(pColArray); ++j) {
+      const SColIdPair* pPair = (const SColIdPair*)taosArrayGet(pColArray, j);
+      if (NULL != pPair && pPair->vtbColId == *pVtbColId) {
+        orgColId = pPair->orgColId;
+        break;
+      }
+    }
+    if (orgColId < 0) {
+      taosArrayDestroy(mapped);
+      return TSDB_CODE_NOT_FOUND;
+    }
+
+    bool found = false;
+    for (int32_t j = 0; j < pCond->numOfCols; ++j) {
+      if (pCond->colList[j].colId == orgColId) {
+        int16_t cid = (int16_t)orgColId;
+        if (NULL == taosArrayPush(mapped, &cid)) {
+          taosArrayDestroy(mapped);
+          return terrno;
+        }
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      taosArrayDestroy(mapped);
+      return TSDB_CODE_NOT_FOUND;
+    }
+  }
+
+  taosArraySort(mapped, compareInt16Val);
+  taosArrayRemoveDuplicate(mapped, compareInt16Val, NULL);
+  *ppMapped = mapped;
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool vtableLastScanInputColsMapped(const SQueryTableDataCond* pOrgCond,
+                                          const SQueryTableDataCond* pCond,
+                                          SArray* pColArray) {
+  for (int32_t i = 0; i < pOrgCond->numOfCols; ++i) {
+    col_id_t vtbColId = pOrgCond->colList[i].colId;
+    if (vtbColId == PRIMARYKEY_TIMESTAMP_COL_ID) continue;
+    col_id_t orgColId = -1;
+    for (int32_t j = 0; j < (int32_t)taosArrayGetSize(pColArray); ++j) {
+      const SColIdPair* pPair = (const SColIdPair*)taosArrayGet(pColArray, j);
+      if (NULL != pPair && pPair->vtbColId == vtbColId) {
+        orgColId = pPair->orgColId;
+        break;
+      }
+    }
+    if (orgColId < 0) return false;
+    bool found = false;
+    for (int32_t j = 0; j < pCond->numOfCols; ++j) {
+      if (pCond->colList[j].colId == orgColId) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
 int32_t initQueryTableDataCondWithColArray(SQueryTableDataCond* pCond, SQueryTableDataCond* pOrgCond,
                                            const SReadHandle* readHandle, SArray* colArray) {
   int32_t code = TSDB_CODE_SUCCESS;
@@ -5789,6 +5872,9 @@ int32_t initQueryTableDataCondWithColArray(SQueryTableDataCond* pCond, SQueryTab
   int32_t numOfMappedCols = 0;
   int32_t numOfSkippedCols = 0;
   int32_t numOfCandidates = (int32_t)taosArrayGetSize(colArray);
+
+  clearLastScanColumns(pCond);
+  pCond->lastScanType = LAST_SCAN_NONE;
 
   // colArray carries every column mapped by the dynamic scan parameter, which can be a
   // superset of the columns this operator's own plan requests (pOrgCond). Only the
@@ -5880,9 +5966,48 @@ int32_t initQueryTableDataCondWithColArray(SQueryTableDataCond* pCond, SQueryTab
            numOfCandidates, numOfSkippedCols);
   }
 
+  if (pOrgCond->lastScanType >= LAST_SCAN_LAST_ONLY &&
+      pOrgCond->lastScanType <= LAST_SCAN_LAST_ROW_ONLY &&
+      pOrgCond->allowLastScanTail && pCond->order == TSDB_ORDER_DESC &&
+      pCond->type == TIMEWINDOW_RANGE_CONTAINED) {
+    bool hasDataCol = false;
+    for (int32_t i = 0; i < pCond->numOfCols; ++i) {
+      if (pCond->colList[i].colId != PRIMARYKEY_TIMESTAMP_COL_ID && !pCond->colList[i].pk) {
+        hasDataCol = true;
+        break;
+      }
+    }
+    // LAST_ONLY/LAST_ROW_ONLY may not carry explicit input id lists. Every
+    // requested physical column still has to map before tail pruning is safe.
+    if (hasDataCol && vtableLastScanInputColsMapped(pOrgCond, pCond, colArray)) {
+      SArray* pLastIds = NULL;
+      SArray* pFilterIds = NULL;
+      int32_t mapCode = mapVtableLastScanColIds(colArray, pCond, pOrgCond->pLastInputColIds, &pLastIds);
+      if (TSDB_CODE_SUCCESS == mapCode) {
+        mapCode = mapVtableLastScanColIds(colArray, pCond, pOrgCond->pFilterInputColIds, &pFilterIds);
+      }
+      if (TSDB_CODE_SUCCESS == mapCode) {
+        pCond->lastScanType = pOrgCond->lastScanType;
+        pCond->allowLastScanTail = true;
+        pCond->pLastInputColIds = pLastIds;
+        pCond->pFilterInputColIds = pFilterIds;
+      } else {
+        taosArrayDestroy(pLastIds);
+        taosArrayDestroy(pFilterIds);
+        if (TSDB_CODE_NOT_FOUND != mapCode) {
+          code = mapCode;
+          lino = __LINE__;
+          goto _return;
+        }
+      }
+    }
+  }
+
   return code;
 _return:
   qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  clearLastScanColumns(pCond);
+  pCond->lastScanType = LAST_SCAN_NONE;
   taosMemoryFreeClear(pCond->colList);
   taosMemoryFreeClear(pCond->pSlotList);
   pCond->numOfCols = 0;

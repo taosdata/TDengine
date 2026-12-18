@@ -955,7 +955,11 @@ static int32_t buildShowVariablesRsp(SArray* pVars, SRetrieveTableRsp** pRsp) {
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1114,7 +1118,11 @@ static int32_t buildRetriveTableRspForCompactDb(SCompactDbRsp* pCompactDb, SRetr
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1269,7 +1277,11 @@ static int32_t buildRetriveTableRspForScanDb(SScanDbRsp* pScanDb, SRetrieveTable
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1440,7 +1452,11 @@ static int32_t buildTableRspForCreateToken(SCreateTokenRsp* pResp, SRetrieveTabl
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1582,7 +1598,11 @@ static int32_t buildTableRspForCreateTotpSecret(SCreateTotpSecretRsp* pResp, SRe
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {

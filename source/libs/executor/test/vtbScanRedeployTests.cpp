@@ -17,10 +17,12 @@
 
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
+#include <vector>
 
 #include "alignstage.h"
 #include "functionMgt.h"
@@ -35,6 +37,7 @@
 #include "query.h"
 #include "querytask.h"
 #include "streamMsg.h"
+#include "systable.h"
 #include "../../test/scopedTempDir.h"
 #include "taoserror.h"
 #include "tarray.h"
@@ -52,9 +55,18 @@ extern "C" int32_t virtualScanTestLoadNextBlock(SOperatorInfo *pOperator, bool c
 extern "C" int32_t virtualScanTestLoadNextParamBlock(SOperatorInfo *pOperator, bool canBorrow, int32_t *pOutputSlotIds,
                                                      int32_t numOutputSlotIds, SSDataBlock **ppBlock);
 extern "C" int32_t virtualScanTestMergeStableRows(SSortHandle *sort, int32_t outputTsSlot, SSDataBlock *output,
-                                                  SArray *refGroups, bool switchChild);
+                                                  SArray *refGroups, bool switchChild, int32_t outputOrder);
 extern "C" int32_t virtualScanTestReleaseSourceAtLimit(SOperatorInfo *pSource, SSDataBlock *pOutput,
                                                        bool *pReachedEof);
+extern "C" int32_t virtualScanTestResolveSourceSlot(bool pruned, int32_t index, int32_t carriedSlot);
+extern "C" bool virtualScanTestColumnCompatible(int8_t dstType, int32_t dstBytes, int32_t dstPrecision,
+                                                int32_t dstScale, int8_t srcType, int32_t srcBytes,
+                                                int32_t srcPrecision, int32_t srcScale);
+extern "C" int32_t virtualScanTestMergeColumn(int32_t blockId, int32_t columnIndex, int32_t carriedSlot,
+                                              int8_t sourceType, int32_t sourceBytes, int32_t value, int32_t destCount,
+                                              const int8_t *destTypes, int32_t mapCount, const int32_t *mapKeys,
+                                              const int32_t *mapTargetOffsets, const int32_t *mapTargetCounts,
+                                              const int32_t *mapTargets, int32_t *outValues, int32_t *outMismatches);
 
 namespace {
 
@@ -170,21 +182,25 @@ bool initVgSets(RedeployCheckHarness *h, std::initializer_list<int32_t> exist, s
 
 }  // namespace
 
-TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSources) {
+static void checkTimeAlignDependencies(bool legacy) {
   // Feed the actual metadata resolver one root row and, for a local first hop, one virtual-table edge.
   struct Source {
     SSDataBlock *block = nullptr;
     bool         indirect = false;
     bool         tag = false;
+    const char  *middleCol = nullptr;
+    const char  *localRef = nullptr;
     int          reads = 0;
     ~Source() { blockDataDestroy(block); }
   } source;
+  source.middleCol = legacy ? "val" : "sensor.val";
+  source.localRef = legacy ? "db.middle.val" : "db.middle.sensor.val";
   ASSERT_EQ(0, createDataBlock(&source.block));
   const int8_t types[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR,
                           TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_BIGINT,  TSDB_DATA_TYPE_INT,
                           TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_INT,     TSDB_DATA_TYPE_INT,
-                          TSDB_DATA_TYPE_INT};
-  for (int16_t i = 0; i < 10; ++i) {
+                          TSDB_DATA_TYPE_INT,     TSDB_DATA_TYPE_TINYINT};
+  for (int16_t i = 0; i < (legacy ? 10 : 11); ++i) {
     auto col = createColumnInfoData(types[i], types[i] == TSDB_DATA_TYPE_VARCHAR ? 128 : TYPE_BYTES[types[i]], i + 1);
     ASSERT_EQ(0, blockDataAppendColInfo(source.block, &col));
   }
@@ -204,17 +220,19 @@ TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSour
       auto *lookup = static_cast<const SStreamVtbRefReq *>(taosArrayGet(reqs, 0));
       EXPECT_STREQ("pressure", lookup->virtualColName);
       EXPECT_STREQ("middle", lookup->req.tbName);
+      EXPECT_STREQ(src->middleCol, lookup->req.colName);
     }
     freeOperatorParam(param, OP_GET_PARAM);
+    const int8_t sourceType = root && src->indirect ? VCTB_SOURCE_LOCAL : VCTB_SOURCE_EXTERNAL;
     const char *names[] = {root ? "input" : "middle",
                            "vst",
                            "db",
-                           root ? (src->tag ? "" : "pressure") : "val",
+                           root ? (src->tag ? "" : "pressure") : src->middleCol,
                            nullptr,
                            nullptr,
-                           root && src->indirect ? "db.middle.val" : "external.db.readings.v"};
+                           sourceType == VCTB_SOURCE_LOCAL ? src->localRef : "external.db.readings.v"};
     blockDataCleanup(src->block);
-    for (int i = 0; i < 10; ++i) {
+    for (size_t i = 0; i < taosArrayGetSize(src->block->pDataBlock); ++i) {
       auto   *col = static_cast<SColumnInfoData *>(taosArrayGet(src->block->pDataBlock, i));
       int64_t uid = 1;
       int32_t number = i == 5 ? 2 : (i == 9 ? static_cast<int32_t>(src->tag) : 1);
@@ -222,6 +240,8 @@ TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSour
         char var[128] = {};
         STR_TO_VARSTR(var, names[i]);
         EXPECT_EQ(0, colDataSetVal(col, 0, var, false));
+      } else if (i == 10) {
+        EXPECT_EQ(0, colDataSetVal(col, 0, reinterpret_cast<const char *>(&sourceType), false));
       } else {
         EXPECT_EQ(0, colDataSetVal(col, 0, i == 4 ? reinterpret_cast<char *>(&uid) : reinterpret_cast<char *>(&number),
                                    false));
@@ -286,6 +306,14 @@ TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSour
   }
 }
 
+TEST(VtbTimeAlignDependencyTest, ChecksOnlyPlannedRootsBeforeOpeningExternalSources) {
+  checkTimeAlignDependencies(true);
+}
+
+TEST(VtbTimeAlignDependencyTest, FollowsDottedLocalColumnBeforeRejectingExternalLeaf) {
+  checkTimeAlignDependencies(false);
+}
+
 TEST(VtbSourceBorrowTest, BorrowsExclusiveSourceAndCopiesSharedSource) {
   std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> first(makeVirtualSourceBlock(10), blockDataDestroy);
   std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> second(makeVirtualSourceBlock(20), blockDataDestroy);
@@ -332,6 +360,61 @@ TEST(VtbSourceBorrowTest, BorrowsExclusiveSourceAndCopiesSharedSource) {
   ASSERT_NE(nullFlagCopy, nullptr);
   ASSERT_NE(nullFlagCopy, second.get());
   std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> ownedNullFlagCopy(nullFlagCopy, blockDataDestroy);
+}
+
+TEST(VtbSourceBorrowTest, ParamScanMovesOnlyThePrimaryTimestampOnACopy) {
+  SSDataBlock *raw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&raw));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> source(raw, blockDataDestroy);
+  // The source projects the event first. The primary key belongs to virtual slot zero.
+  for (int16_t slot : {1, 0}) {
+    auto col = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), slot);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(raw, &col));
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(raw, 1));
+  raw->info.rows = 1;
+  auto column = [](SSDataBlock *block, int index) {
+    return static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, index));
+  };
+  int64_t key = 1000;
+  int64_t event = 42;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(column(raw, 1), 0, reinterpret_cast<char *>(&key), false));
+  SOperatorInfo op = {};
+  op.info = raw;
+  op.fpSet.getNextExtFn = returnParamVirtualSourceBlock;
+
+  for (bool missing : {false, true}) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(column(raw, 0), 0, reinterpret_cast<char *>(&event), missing));
+    column(raw, 0)->hasNull = missing;
+    SSDataBlock *result = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestLoadNextParamBlock(&op, true, nullptr, 0, &result));
+    ASSERT_NE(result, nullptr);
+    ASSERT_NE(result, raw);
+    std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> copy(result, blockDataDestroy);
+    EXPECT_EQ(1, column(raw, 0)->info.slotId);
+    EXPECT_EQ(0, column(result, 0)->info.slotId);
+    EXPECT_EQ(key, *reinterpret_cast<int64_t *>(colDataGetData(column(result, 0), 0)));
+    EXPECT_EQ(1, column(result, 1)->info.slotId);
+    EXPECT_EQ(missing, colDataIsNull_s(column(result, 1), 0));
+    if (!missing) {
+      EXPECT_EQ(event, *reinterpret_cast<int64_t *>(colDataGetData(column(result, 1), 0)));
+    }
+  }
+
+  // With child-plan slot IDs, only the explicit mapping identifies the key.
+  column(raw, 1)->info.slotId = 2;
+  SSDataBlock *mapped = nullptr;
+  ASSERT_EQ(TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR, virtualScanTestLoadNextParamBlock(&op, true, nullptr, 0, &mapped));
+  ASSERT_EQ(mapped, nullptr);
+  int32_t slots[] = {3, 0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, virtualScanTestLoadNextParamBlock(&op, true, slots, 2, &mapped));
+  ASSERT_NE(mapped, nullptr);
+  ASSERT_NE(mapped, raw);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> mappedCopy(mapped, blockDataDestroy);
+  EXPECT_EQ(0, column(mapped, 0)->info.slotId);
+  EXPECT_EQ(key, *reinterpret_cast<int64_t *>(colDataGetData(column(mapped, 0), 0)));
+  EXPECT_EQ(3, column(mapped, 1)->info.slotId);
+  EXPECT_TRUE(colDataIsNull_s(column(mapped, 1), 0));
 }
 
 TEST(VtbSourceBorrowTest, ParamScanPreservesMappedSourceAndLimitOwnership) {
@@ -497,7 +580,8 @@ static void checkStableTimestampMerge(StableInput layout) {
     return TSDB_CODE_SUCCESS;
   }, nullptr, nullptr);
   ASSERT_EQ(0, tsortOpen(handle));
-  ASSERT_EQ(0, virtualScanTestMergeStableRows(handle, 1, output.get(), groups.get(), layout == StableInput::NextChild));
+  ASSERT_EQ(0, virtualScanTestMergeStableRows(handle, 1, output.get(), groups.get(),
+                                              layout == StableInput::NextChild, TSDB_ORDER_ASC));
   ASSERT_EQ(2, output->info.rows);
   auto *outSecondary = static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 0));
   auto *outPrimary = static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 1));
@@ -533,6 +617,69 @@ TEST(VtbStableMergeTest, SharedTimestampIgnoresPrecisionInSlotLookup) {
 
 TEST(VtbStableMergeTest, NextChildDoesNotInheritSharedSlots) {
   checkStableTimestampMerge(StableInput::NextChild);
+}
+
+TEST(VtbStableMergeTest, DescendingSameTimestampKeepsNewestNonNullValuePerColumn) {
+  VirtualScanSortTempDir directory;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, directory.code);
+
+  SSDataBlock *rawInput = nullptr;
+  ASSERT_EQ(0, createDataBlock(&rawInput));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> input(rawInput, blockDataDestroy);
+  SColumnInfoData tsColumn = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1);
+  tsColumn.info.slotId = 0;
+  ASSERT_EQ(0, blockDataAppendColInfo(input.get(), &tsColumn));
+  SColumnInfoData valueColumn = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 2);
+  valueColumn.info.slotId = 1;
+  ASSERT_EQ(0, blockDataAppendColInfo(input.get(), &valueColumn));
+  ASSERT_EQ(0, blockDataEnsureCapacity(input.get(), 2));
+  auto *timestamps = static_cast<SColumnInfoData *>(taosArrayGet(input->pDataBlock, 0));
+  auto *values = static_cast<SColumnInfoData *>(taosArrayGet(input->pDataBlock, 1));
+  int64_t timestamp = 1000;
+  // DESC precision collapse: the newer source row arrives first and its value
+  // must win over the older source row at the same virtual timestamp.
+  int32_t newerValue = 200;
+  int32_t olderValue = 100;
+  ASSERT_EQ(0, colDataSetVal(timestamps, 0, reinterpret_cast<char *>(&timestamp), false));
+  ASSERT_EQ(0, colDataSetVal(values, 0, reinterpret_cast<char *>(&newerValue), false));
+  ASSERT_EQ(0, colDataSetVal(timestamps, 1, reinterpret_cast<char *>(&timestamp), false));
+  ASSERT_EQ(0, colDataSetVal(values, 1, reinterpret_cast<char *>(&olderValue), false));
+  input->info.rows = 2;
+
+  SSDataBlock *rawOutput = nullptr;
+  ASSERT_EQ(0, createOneDataBlock(input.get(), false, &rawOutput));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> output(rawOutput, blockDataDestroy);
+  ASSERT_EQ(0, blockDataEnsureCapacity(output.get(), 2));
+
+  using ArrayPtr = std::unique_ptr<SArray, decltype(&taosArrayDestroy)>;
+  ArrayPtr keys(taosArrayInit(1, sizeof(SBlockOrderInfo)), taosArrayDestroy);
+  ASSERT_NE(nullptr, keys.get());
+  SBlockOrderInfo order{};
+  order.order = TSDB_ORDER_DESC;
+  order.slotId = 0;
+  ASSERT_NE(nullptr, taosArrayPush(keys.get(), &order));
+  SSortHandle *handle = nullptr;
+  ASSERT_EQ(0, tsortCreateSortHandle(keys.get(), SORT_MULTISOURCE_TS_MERGE, 1024, 2, input.get(), "vtb-desc-merge",
+                                     0, 0, 0, &handle));
+  std::unique_ptr<SSortHandle, decltype(&tsortDestroySortHandle)> sort(handle, tsortDestroySortHandle);
+  SSDataBlock *next = input.get();
+  auto *source = static_cast<SSortSource *>(taosMemoryCalloc(1, sizeof(SSortSource)));
+  ASSERT_NE(nullptr, source);
+  source->param = &next;
+  source->onlyRef = true;
+  ASSERT_EQ(0, tsortAddSource(handle, source));
+  tsortSetFetchRawDataFp(handle, [](void *param, SSDataBlock **block) -> int32_t {
+    auto **pending = static_cast<SSDataBlock **>(param);
+    *block = *pending;
+    *pending = nullptr;
+    return TSDB_CODE_SUCCESS;
+  }, nullptr, nullptr);
+  ASSERT_EQ(0, tsortOpen(handle));
+  ASSERT_EQ(0, virtualScanTestMergeStableRows(handle, 0, output.get(), nullptr, false, TSDB_ORDER_DESC));
+  ASSERT_EQ(1, output->info.rows);
+  auto *outValue = static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 1));
+  ASSERT_FALSE(colDataIsNull_s(outValue, 0));
+  EXPECT_EQ(newerValue, *reinterpret_cast<int32_t *>(colDataGetData(outValue, 0)));
 }
 
 class VtbTimeAlignLifetimeTest : public testing::TestWithParam<bool> {
@@ -814,4 +961,155 @@ TEST(TimeAlignBoundaryStage, SeedsCarryValuesWithoutPublishingBoundaryRows) {
       EXPECT_EQ(nullptr, ready);
     }
   }
+}
+
+TEST(VtbScanSourceSlotTest, PrunedScanUsesCarriedSlotRegardlessOfOutputWidth) {
+  // Full-layout schedules keep position == vtable slot id whatever the column
+  // metadata says (the carried slot is not consulted at all).
+  EXPECT_EQ(3, virtualScanTestResolveSourceSlot(false, 3, 42));
+  EXPECT_EQ(3, virtualScanTestResolveSourceSlot(false, 3, -1));
+  // A pruned scan trusts any positive carried slot. It is a vtable slot id
+  // (a dataSlotMap key), so it may be larger than the number of output
+  // columns when the projection is sparse.
+  EXPECT_EQ(3, virtualScanTestResolveSourceSlot(true, 1, 3));
+  EXPECT_EQ(500, virtualScanTestResolveSourceSlot(true, 1, 500));
+  EXPECT_EQ(0, virtualScanTestResolveSourceSlot(true, 0, 9));
+  // Non-positive carriers mean "no slot information": use the source
+  // position. Type/identity are decided by the dataSlotMap target.
+  EXPECT_EQ(1, virtualScanTestResolveSourceSlot(true, 1, 0));
+  EXPECT_EQ(1, virtualScanTestResolveSourceSlot(true, 1, -2));
+}
+
+TEST(VtbScanSourceSlotTest, CompatibleCheckUsesTypeAwareWidthRules) {
+  // Variable-length source columns carry the source table's defined width
+  // while the destination uses the vtable width; a mismatch must not drop the
+  // whole column.
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_VARCHAR, 1024, 0, 0, TSDB_DATA_TYPE_VARCHAR, 64, 0, 0));
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_VARCHAR, 64, 0, 0, TSDB_DATA_TYPE_VARCHAR, 1024, 0, 0));
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_NCHAR, 1024, 0, 0, TSDB_DATA_TYPE_NCHAR, 64, 0, 0));
+
+  // Fixed-length widths still have to match.
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_INT, 8, 0, 0, TSDB_DATA_TYPE_INT, 4, 0, 0));
+
+  // Decimals compare precision/scale even when type and bytes agree.
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL64, 8, 18, 2, TSDB_DATA_TYPE_DECIMAL64, 8, 18, 2));
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL64, 8, 18, 2, TSDB_DATA_TYPE_DECIMAL64, 8, 18, 3));
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL64, 8, 18, 2, TSDB_DATA_TYPE_DECIMAL64, 8, 10, 2));
+
+  // The 128-bit DECIMAL variant follows the same precision/scale rule.
+  EXPECT_TRUE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL, 16, 38, 4, TSDB_DATA_TYPE_DECIMAL, 16, 38, 4));
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL, 16, 38, 4, TSDB_DATA_TYPE_DECIMAL, 16, 38, 5));
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_DECIMAL, 16, 38, 4, TSDB_DATA_TYPE_DECIMAL, 16, 20, 4));
+
+  // Different element types are never compatible.
+  EXPECT_FALSE(virtualScanTestColumnCompatible(TSDB_DATA_TYPE_INT, 4, 0, 0, TSDB_DATA_TYPE_DOUBLE, 8, 0, 0));
+}
+
+namespace {
+// Runs one source column through the real dataSlotMap path with a single map
+// entry spec (key -> target offsets) and reports destination values.
+int32_t mergeOneColumn(int32_t blockId, int32_t columnIndex, int32_t carriedSlot, int8_t sourceType,
+                       int32_t sourceBytes, int32_t value, int32_t destCount, const int8_t *destTypes,
+                       std::initializer_list<int32_t> keys, std::initializer_list<int32_t> counts,
+                       std::initializer_list<int32_t> targets, int32_t *out, int32_t *mismatches) {
+  std::vector<int32_t> keyVec(keys);
+  std::vector<int32_t> countVec(counts);
+  std::vector<int32_t> targetVec(targets);
+  std::vector<int32_t> offsets(keyVec.size(), 0);
+  for (size_t i = 1; i < offsets.size(); ++i) offsets[i] = offsets[i - 1] + countVec[i - 1];
+  return virtualScanTestMergeColumn(blockId, columnIndex, carriedSlot, sourceType, sourceBytes, value, destCount,
+                                    destTypes, (int32_t)keyVec.size(), keyVec.data(), offsets.data(),
+                                    countVec.data(), targetVec.data(), out, mismatches);
+}
+}  // namespace
+
+TEST(VtbScanSourceSlotTest, PrunedMergeUsesRealDataSlotMapTargets) {
+  const int8_t types[6] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT,
+                           TSDB_DATA_TYPE_INT,       TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT};
+  int32_t      out[6] = {0};
+  int32_t      mismatches = 0;
+
+  // The carried slot is a dataSlotMap key (3) whose real destination is index
+  // 1, not index 3: the value must land in the mapped target only.
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 3, TSDB_DATA_TYPE_INT, 4, 42, 6, types, {3}, {1}, {1}, out, &mismatches));
+  EXPECT_EQ(42, out[1]);
+  EXPECT_EQ(0, out[0]);
+  EXPECT_EQ(0, out[2]);
+  EXPECT_EQ(0, out[3]);
+  EXPECT_EQ(0, mismatches);
+
+  // Same-type column whose key maps to a farther target still follows the map.
+  std::fill(out, out + 6, 0);
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 5, TSDB_DATA_TYPE_INT, 4, 7, 6, types, {5}, {1}, {2}, out, &mismatches));
+  EXPECT_EQ(7, out[2]);
+  EXPECT_EQ(0, out[1]);
+
+  // One key with several compatible targets dispatches the value to each.
+  std::fill(out, out + 6, 0);
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 2, TSDB_DATA_TYPE_INT, 4, 9, 6, types, {2}, {2}, {1, 3}, out, &mismatches));
+  EXPECT_EQ(0, out[0]);
+  EXPECT_EQ(9, out[1]);
+  EXPECT_EQ(0, out[2]);
+  EXPECT_EQ(9, out[3]);
+}
+
+TEST(VtbScanSourceSlotTest, PrunedMergeDropsMismatchedTargetsAndFallsBack) {
+  const int8_t types[6] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_DOUBLE,
+                           TSDB_DATA_TYPE_INT,       TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT};
+  int32_t      out[6] = {0};
+  int32_t      mismatches = 0;
+
+  // Type mismatch: the map target is DOUBLE while the source is INT. The value
+  // is dropped and counted instead of being written into the wrong column.
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 2, TSDB_DATA_TYPE_INT, 4, 42, 6, types, {2}, {1}, {2}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
+  EXPECT_EQ(1, mismatches);
+
+  // Carried key 3 maps to target 2 (DOUBLE) while the source is INT; the
+  // carried slot's own destination 3 (INT) must stay untouched as well. This
+  // is the case that distinguishes "validate the real target" from the old
+  // "validate pOut[lookupSlot]" defect.
+  std::fill(out, out + 6, 0);
+  mismatches = 0;
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 3, TSDB_DATA_TYPE_INT, 4, 42, 6, types, {3}, {1}, {2}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
+  EXPECT_EQ(1, mismatches);
+
+  // Width mismatch for the same type is also refused.
+  mismatches = 0;
+  const int8_t intOnly[6] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT,
+                             TSDB_DATA_TYPE_INT,       TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT};
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 2, TSDB_DATA_TYPE_INT, 8, 42, 6, intOnly, {2}, {1}, {1}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
+  EXPECT_EQ(1, mismatches);
+
+  // Map miss for a valid carried slot is authoritative: there is no
+  // positional fallback (that could overwrite a same-type column), so the
+  // value is dropped and the caller sees NOT_FOUND.
+  mismatches = 0;
+  std::fill(out, out + 6, 0);
+  ASSERT_EQ(TSDB_CODE_NOT_FOUND,
+            mergeOneColumn(7, 1, 4, TSDB_DATA_TYPE_INT, 4, 42, 6, intOnly, {1}, {1}, {3}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
+  EXPECT_EQ(0, mismatches);
+
+  // Sparse projection: the carried vtable slot id (500) is larger than the
+  // number of output columns (3); the map lookup must still use it.
+  const int8_t sparse[3] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT};
+  int32_t      sparseOut[3] = {0};
+  mismatches = 0;
+  ASSERT_EQ(0, mergeOneColumn(7, 1, 500, TSDB_DATA_TYPE_INT, 4, 42, 3, sparse, {500}, {1}, {2}, sparseOut,
+                              &mismatches));
+  EXPECT_EQ(0, sparseOut[0]);
+  EXPECT_EQ(0, sparseOut[1]);
+  EXPECT_EQ(42, sparseOut[2]);
+  EXPECT_EQ(0, mismatches);
+
+  // No mapping for either the carried slot or the position: the caller is
+  // told, nothing is written.
+  std::fill(out, out + 6, 0);
+  mismatches = 0;
+  ASSERT_EQ(TSDB_CODE_NOT_FOUND,
+            mergeOneColumn(7, 1, 4, TSDB_DATA_TYPE_INT, 4, 42, 6, intOnly, {5}, {1}, {0}, out, &mismatches));
+  for (int32_t i = 0; i < 6; ++i) EXPECT_EQ(0, out[i]) << i;
 }

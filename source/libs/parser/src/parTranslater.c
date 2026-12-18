@@ -15388,16 +15388,15 @@ static int32_t buildTextTableBlockBuf(STranslateContext* pCxt, STextTableNode* p
     pTextTable->isSortedByTs = (rowCount <= 1);
   }
 
-  // Serialize to binary with length-prefix format.
-  // blockDataToBuf writes: sizeof(uint32_t)[numRows] + for each col: colMeta + sizeof(int32_t)[dataLen] + colData.
-  // blockDataGetSize returns sum(colDataGetFullLength) = sum(colMeta + colDataGetLength).
-  // So blockDataToBuf total = sizeof(uint32_t) + blockDataGetSize +
-  // numCols * (sizeof(int32_t) + 2 * sizeof(uint8_t)).
-  int32_t numCols       = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
-  size_t  actualBufSize = sizeof(uint32_t) + blockDataGetSize(pBlock) +
-                          (size_t)numCols * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-  int32_t totalBufLen   = (int32_t)(sizeof(uint32_t) + actualBufSize);
-  uint8_t* pBuf = taosMemoryMalloc(totalBufLen);
+  // Serialize to binary with length-prefix format. blockDataGetBufSize returns
+  // exactly the bytes blockDataToBuf writes for the serialized block body.
+  size_t  actualBufSize = blockDataGetBufSize(pBlock);
+  if (actualBufSize == SIZE_MAX || actualBufSize > (size_t)INT32_MAX - sizeof(uint32_t)) {
+    blockDataDestroy(pBlock);
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  int32_t  totalBufLen = (int32_t)(sizeof(uint32_t) + actualBufSize);
+  uint8_t* pBuf        = taosMemoryMalloc(totalBufLen);
   if (NULL == pBuf) { blockDataDestroy(pBlock); return TSDB_CODE_OUT_OF_MEMORY; }
 
   *(uint32_t*)pBuf = (uint32_t)actualBufSize;  // store exact bytes blockDataToBuf will write
@@ -15886,11 +15885,12 @@ static int32_t buildFileTableBlockBuf(STranslateContext* pCxt, SFileTableNode* p
 
   /* Serialize to pBlockBuf (same format as STextTableNode) */
   {
-    int32_t  numCols       = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
-    size_t   actualBufSize = sizeof(uint32_t) + blockDataGetSize(pBlock) +
-                             (size_t)numCols * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-    int32_t  totalBufLen   = (int32_t)(sizeof(uint32_t) + actualBufSize);
-    uint8_t* pBuf          = taosMemoryMalloc(totalBufLen);
+    size_t  actualBufSize = blockDataGetBufSize(pBlock);
+    if (actualBufSize == SIZE_MAX || actualBufSize > (size_t)INT32_MAX - sizeof(uint32_t)) {
+      PAR_ERR_JRET(TSDB_CODE_OUT_OF_RANGE);
+    }
+    int32_t  totalBufLen = (int32_t)(sizeof(uint32_t) + actualBufSize);
+    uint8_t* pBuf        = taosMemoryMalloc(totalBufLen);
     if (!pBuf) PAR_ERR_JRET(TSDB_CODE_OUT_OF_MEMORY);
 
     *(uint32_t*)pBuf = (uint32_t)actualBufSize;
@@ -18629,6 +18629,8 @@ static int32_t resolveInsertProjectionLiterals(STranslateContext* pCxt, SSelectS
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t checkAnomalyWindowSelectList(STranslateContext* pCxt, SSelectStmt* pSelect);
+
 static int32_t translateSelectList(STranslateContext* pCxt, SSelectStmt* pSelect) {
   int32_t code = TSDB_CODE_SUCCESS;
   pCxt->currClause = SQL_CLAUSE_SELECT;
@@ -18666,6 +18668,11 @@ static int32_t translateSelectList(STranslateContext* pCxt, SSelectStmt* pSelect
   }
   if (TSDB_CODE_SUCCESS == code) {
     pSelect->windowScalarMode = checkWindowProjectionMode(pSelect);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = checkAnomalyWindowSelectList(pCxt, pSelect);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
     code = checkExprListForGroupBy(pCxt, pSelect, pSelect->pProjectionList);
   }
   if (NULL == pSelect->pProjectionList || 0 >= pSelect->pProjectionList->length) {
@@ -20825,6 +20832,122 @@ static int32_t translateAnomalyWindow(STranslateContext* pCxt, SSelectStmt* pSel
   }
 
   return code;
+}
+
+typedef struct {
+  STranslateContext* pCxt;
+  SSelectStmt*       pSelect;
+  int32_t            errCode;
+  bool               hasWindowFunc;
+} SAnomalyWindowSelectCxt;
+
+static bool isAnomalyWindowSelectFuncAllowed(const SFunctionNode* pFunc) {
+  int32_t funcId = pFunc->funcId;
+  return fmIsWindowPseudoColumnFunc(funcId) || fmIsAnalysisPseudoColumnFunc(funcId) ||
+         fmIsPlaceHolderFunc(funcId) || fmIsGroupKeyFunc(funcId) ||
+         fmisSelectGroupConstValueFunc(funcId) || fmIsSelectValueFunc(funcId) ||
+         fmIsScanPseudoColumnFunc(funcId);
+}
+
+static bool isAnomalyWindowTagColumnRewritten(SSelectStmt* pSelect, SColumnNode* pCol) {
+  if (fromSingleTable(pSelect->pFromTable)) {
+    return true;
+  }
+  SNode* pGroupNode = NULL;
+  FOREACH(pGroupNode, pSelect->pGroupByList) {
+    if (isTbnameFuction(getGroupByNode(pGroupNode))) {
+      return true;
+    }
+  }
+  if (NULL != pSelect->pPartitionByList) {
+    if (hasTbnameFunction(pSelect->pPartitionByList)) {
+      return true;
+    }
+    SNode* pKey = NULL;
+    FOREACH(pKey, pSelect->pPartitionByList) {
+      if (nodesEqualNode(pKey, (SNode*)pCol)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static EDealRes checkAnomalyWindowSelectNode(SNode* pNode, void* pContext) {
+  SAnomalyWindowSelectCxt* pCtx = (SAnomalyWindowSelectCxt*)pContext;
+
+  if (QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    if (fmIsAggFunc(pFunc->funcId)) {
+      pCtx->hasWindowFunc = true;
+      return DEAL_RES_IGNORE_CHILD;
+    }
+    if (fmIsWindowPseudoColumnFunc(pFunc->funcId)) {
+      pCtx->hasWindowFunc = true;
+      return DEAL_RES_IGNORE_CHILD;
+    }
+    if (isAnomalyWindowSelectFuncAllowed(pFunc)) {
+      return DEAL_RES_IGNORE_CHILD;
+    }
+    if (fmIsScalarFunc(pFunc->funcId)) {
+      // Scalar functions over aggregate results are evaluated by the upper projection;
+      // keep walking their arguments to reject any raw column reference.
+      return DEAL_RES_CONTINUE;
+    }
+    pCtx->errCode = generateSyntaxErrMsgExt(&pCtx->pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                            "Function '%s' is not supported in ANOMALY_WINDOW select list",
+                                            pFunc->functionName);
+    return DEAL_RES_END;
+  }
+
+  if (QUERY_NODE_COLUMN == nodeType(pNode)) {
+    SColumnNode* pCol = (SColumnNode*)pNode;
+    // These tag columns are rewritten to _group_const_value/_group_key by checkExprListForGroupBy().
+    if (COLUMN_TYPE_TAG == pCol->colType && isAnomalyWindowTagColumnRewritten(pCtx->pSelect, pCol)) {
+      return DEAL_RES_CONTINUE;
+    }
+    if (COLUMN_TYPE_COLUMN == pCol->colType || COLUMN_TYPE_TAG == pCol->colType) {
+      pCtx->errCode = generateSyntaxErrMsgExt(
+          &pCtx->pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+          "Non-aggregate column '%s' is not supported in ANOMALY_WINDOW select list", pCol->colName);
+      return DEAL_RES_END;
+    }
+  }
+
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t checkAnomalyWindowSelectList(STranslateContext* pCxt, SSelectStmt* pSelect) {
+  if (NULL == pSelect->pWindow || QUERY_NODE_ANOMALY_WINDOW != nodeType(pSelect->pWindow)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (WINDOW_MODE_SCALAR == pSelect->windowMode) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_OPTR_USAGE,
+                                   "ANOMALY_WINDOW does not support SCALAR mode");
+  }
+
+  SAnomalyWindowSelectCxt cxt = {.pCxt = pCxt,
+                                 .pSelect = pSelect,
+                                 .errCode = TSDB_CODE_SUCCESS,
+                                 .hasWindowFunc = false};
+  nodesWalkExprs(pSelect->pProjectionList, checkAnomalyWindowSelectNode, &cxt);
+  if (TSDB_CODE_SUCCESS != cxt.errCode) {
+    return cxt.errCode;
+  }
+
+  if (pSelect->hasScalarExpr || pSelect->windowScalarMode) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                   "ANOMALY_WINDOW does not support window projection mode");
+  }
+
+  if (!cxt.hasWindowFunc) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                   "Select list without aggregate function or window pseudo column "
+                                   "is not supported in ANOMALY_WINDOW select list");
+  }
+
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t translatePeriodWindow(STranslateContext* pCxt, SSelectStmt* pSelect) {
@@ -28565,6 +28688,7 @@ static int32_t buildCreateTagIndexReq(STranslateContext* pCxt, SCreateIndexStmt*
     SColumnNode* p = (SColumnNode*)pNode;
     memcpy(pReq->colName, p->colName, sizeof(p->colName));
   }
+  pReq->igExists = pStmt->ignoreExists ? 1 : 0;
 
   // impl later
   return TSDB_CODE_SUCCESS;
@@ -34447,8 +34571,8 @@ static int32_t scaleStreamOutput(SNode** query, uint8_t precision) {
 
 // Build calculate part in create stream request
 static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamStmt* pStmt, SNodeList* pTriggerPartition,
-                                        SSelectStmt* pTriggerSelect, SNode* pTriggerWindow, SNode** ppNotifyCond,
-                                        SCMCreateStreamReq* pReq, SNodeList** ppResultCols) {
+                                        SSelectStmt* pTriggerSelect, SNode* pTriggerWindow, bool isNestedWindow,
+                                        SNode** ppNotifyCond, SCMCreateStreamReq* pReq, SNodeList** ppResultCols) {
   int32_t     code = TSDB_CODE_SUCCESS;
   SQueryPlan* calcPlan = NULL;
   SPlanContext calcCxt = {0};
@@ -34529,9 +34653,11 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
       .streamCxt.pTriggerTable = getStreamTriggerBaseNode(((SStreamTriggerNode*)pStmt->pTrigger)->pTrigerTable),
       .streamCxt.pTriggerPartitionList = pTriggerPartition,
       .streamCxt.triggerWinType = nodeType(pTriggerWindow),
+      .streamCxt.isNestedWindow = isNestedWindow,
       .streamCxt.calcScanPlanArray = pScanPlanArray,
       .streamCxt.triggerScanList = NULL,
       .streamCxt.hasNotify = taosArrayGetSize(pReq->pNotifyAddrUrls) > 0 || pReq->notifyPersist != 0,
+      .streamCxt.hasOutputTable = pStmt->targetDbName[0] != '\0' || pStmt->targetTabName[0] != '\0',
       .streamCxt.hasForceOutput = taosArrayGetSize(pReq->forceOutCols) > 0,
       .charsetCxt = pCxt->pParseCxt->charsetCxt};
 
@@ -36391,8 +36517,8 @@ static int32_t buildCreateStreamReq(STranslateContext* pCxt, SCreateStreamStmt* 
   PAR_ERR_JRET(createStreamReqBuildTriggerOptions(pCxt, pStmt, pTriggerOptions, pReq, pTriggerSelect));
   parserDebug("buildCreateStreamReq step: TriggerOptions done");
   PAR_ERR_JRET(createStreamReqBuildCalc(pCxt, pStmt, pTrigger->pPartitionList, pTriggerSelect,
-                                        pNested == NULL ? pTriggerWindow : pNested->pLeafWindow, &pNotifyCond, pReq,
-                                        ppResultCols));
+                                        pNested == NULL ? pTriggerWindow : pNested->pLeafWindow, pNested != NULL,
+                                        &pNotifyCond, pReq, ppResultCols));
   parserDebug("buildCreateStreamReq step: Calc done");
   // Collect external source refs after both trigger and calculation translation.
   {

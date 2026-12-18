@@ -1064,6 +1064,9 @@ Provides references between virtual-subtable columns and source-table columns, i
 | 8   | `vgroup_id`   | INT          | `vgroup` ID |
 | 9   | `ref_version` | INT          | ref_version |
 | 10  | `col_type`    | INT          | col_type |
+| 11  | `source_type` | TINYINT      | 0 for a local or absent reference, 1 for an external reference without a schema, 2 for an external reference with a schema |
+
+Before a rolling upgrade from a version without `source_type`, pause queries on virtual supertables and any streams that depend on them. If a new query plan requests this column from an older node, the executor may misidentify the source and the query may fail or return incorrect results. After upgrading all server nodes and affected clients, reconnect and verify the query results before resuming these workloads.
 
 ## INS_VIRTUAL_TABLES_REFERENCING
 

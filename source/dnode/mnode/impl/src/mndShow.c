@@ -497,7 +497,11 @@ static int32_t mndProcessRetrieveSysTableReq(SRpcMsg *pReq) {
     TAOS_RETURN(TSDB_CODE_MND_XNODE_DSN_PROTECTION_FAILED);
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size = sizeof(SRetrieveMetaTableRsp) + sizeof(int32_t) + sizeof(SSysTableSchema) * pShow->pMeta->numOfColumns +
          dataEncodeBufSize;
 

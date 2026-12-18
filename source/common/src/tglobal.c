@@ -502,6 +502,13 @@ int64_t tsStreamVcColsCacheSize = 2LL * 1024 * 1024 * 1024;
 // entirely (serve and commit both fall back to a full scan).
 bool    tsStreamVcColsCache = true;
 
+// Master switch of vnode-level sharing for resolved vtable colMap/tagMap entries
+// across stream trigger readers. Default false keeps per-reader private copies.
+bool    tsStreamVtResolveShare = true;
+// Upper bound (bytes) of the shared vtable resolve payload cache across the whole
+// dnode. 0 disables sharing.
+int64_t tsStreamVtResolveShareSize = 512LL * 1024 * 1024;
+
 int32_t tsBypassFlag = 0;
 
 
@@ -621,6 +628,13 @@ int32_t tsStreamBatchRequestWaitMs = 5000;     // ms, default 5s
 int32_t tsStreamNotifyWorkerNum = 4;           // async notify worker threads per snode
 int32_t tsStreamNotifyBatchIntervalMs = 5;       // ms, coalesce window before worker drains a queue
 int32_t tsStreamNotifyParamPoolSize = 10 * 1024;  // KB, default 10MB async notify pending-item obj pool
+// 0: stream calc/trigger vtable scans keep the full virtual-table column layout;
+// 1 (default): scan only the columns the plan references plus ts.
+// This is a CREATE STREAM-time switch evaluated by the client library that
+// builds and persists the plan: an already-created stream keeps its layout and
+// must be recreated to change it. Registered as CFG_DYN_NONE: ALTER DNODE/LOCAL
+// are rejected; only the startup config or TAOS_STREAM_VTABLE_SCAN_PRUNE works.
+int32_t tsStreamVtableScanPrune = 1;
 
 bool    tsShowFullCreateTableColumn = 0;  // 0: show full create table, 1: show only table name and db name
 
@@ -1038,6 +1052,8 @@ static int32_t taosAddSystemCfg(SConfig *pCfg) {
                   CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "enableCoreFile", tsEnableCoreFile, CFG_SCOPE_BOTH, CFG_DYN_BOTH_LAZY,
                                CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamVtableScanPrune", tsStreamVtableScanPrune, 0, 1, CFG_SCOPE_BOTH,
+                                CFG_DYN_NONE, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddFloat(pCfg, "numOfCores", tsNumOfCores, 1, 100000, CFG_SCOPE_BOTH, CFG_DYN_BOTH_LAZY,
                                 CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
 
@@ -1057,6 +1073,10 @@ static int32_t taosAddSystemCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "streamVcColsCache", tsStreamVcColsCache, CFG_SCOPE_SERVER,
                                CFG_DYN_ENT_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt64(pCfg, "streamVcColsCacheSize", tsStreamVcColsCacheSize, 0, INT64_MAX,
+                                CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddBool(pCfg, "streamVtResolveShare", tsStreamVtResolveShare, CFG_SCOPE_SERVER,
+                               CFG_DYN_ENT_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt64(pCfg, "streamVtResolveShareSize", tsStreamVtResolveShareSize, 0, INT64_MAX,
                                 CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
 
   TAOS_CHECK_RETURN(cfgAddInt64(pCfg, "openMax", tsOpenMax, 0, INT64_MAX, CFG_SCOPE_BOTH, CFG_DYN_NONE,
@@ -2105,6 +2125,12 @@ static int32_t taosSetSystemCfg(SConfig *pCfg) {
   tsEnableCoreFile = pItem->bval;
   taosSetCoreDump(tsEnableCoreFile);
 
+  // Read by both the client (CREATE STREAM plans are built in the client
+  // library) and the server. This is a startup configuration / environment
+  // switch (CFG_DYN_NONE); ALTER does not change it at runtime.
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamVtableScanPrune");
+  tsStreamVtableScanPrune = pItem->i32;
+
   // todo
   tsVersion = 30000000;
 
@@ -2394,6 +2420,12 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamVcColsCacheSize");
   tsStreamVcColsCacheSize = pItem->i64;
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamVtResolveShare");
+  tsStreamVtResolveShare = pItem->bval;
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamVtResolveShareSize");
+  tsStreamVtResolveShareSize = pItem->i64;
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "slowLogExceptDb");
   TAOS_CHECK_RETURN(taosCheckCfgStrValueLen(pItem->name, pItem->str, TSDB_DB_NAME_LEN));
@@ -3851,6 +3883,8 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
                                          {"metaEntryCacheSize", &tsMetaEntryCacheSize},
                                          {"streamVcColsCache", &tsStreamVcColsCache},
                                          {"streamVcColsCacheSize", &tsStreamVcColsCacheSize},
+                                         {"streamVtResolveShare", &tsStreamVtResolveShare},
+                                         {"streamVtResolveShareSize", &tsStreamVtResolveShareSize},
                                          {"mqRebalanceInterval", &tsMqRebalanceInterval},
                                          {"numOfLogLines", &tsNumOfLogLines},
                                          {"queryRspPolicy", &tsQueryRspPolicy},

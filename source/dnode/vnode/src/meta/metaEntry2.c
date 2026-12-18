@@ -2717,6 +2717,7 @@ int32_t metaDropOrphanedEntry(SMeta *pMeta, tb_uid_t uid, const SMetaEntry *pOld
   metaULock(pMeta);
   if (vcColsDropGen != 0) {
     stStreamVcColsCacheCleanupSuid(vgId, uid, vcColsDropGen);
+    stStreamVtResolveCacheCleanupSuid(vgId, uid, vcColsDropGen);
   }
 
   if (code == 0) {
@@ -3447,6 +3448,7 @@ static int32_t metaHandleSuperTableDrop(SMeta *pMeta, const SMetaEntry *pEntry) 
   metaULock(pMeta);
   if (vcColsDropGen != 0) {
     stStreamVcColsCacheCleanupSuid(TD_VID(pMeta->pVnode), pOldEntry->uid, vcColsDropGen);
+    stStreamVtResolveCacheCleanupSuid(TD_VID(pMeta->pVnode), pOldEntry->uid, vcColsDropGen);
   }
   if (code) {
     metaErr(TD_VID(pMeta->pVnode), code);

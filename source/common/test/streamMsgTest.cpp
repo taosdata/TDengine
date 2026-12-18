@@ -25,6 +25,7 @@
 #include "libs/nodes/querynodes.h"
 #include "tdatablock.h"
 #include "tjson.h"
+#include "tsimplehash.h"
 
 extern "C" {
 int32_t tEncodeSStmTaskDeploy(SEncoder*, const SStmTaskDeploy*);
@@ -281,6 +282,93 @@ TEST(StreamMsgTest, WalHistoryValidationAcknowledgmentIsOptional) {
     EXPECT_EQ(100, dst.ver);
     taosArrayDestroy(dst.groupInfos);
   }
+}
+
+TEST(StreamMsgTest, WalDataResponseRejectsBlockSizeOverflow) {
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData columns[] = {
+      createColumnInfoData(TSDB_DATA_TYPE_BOOL, 1, 1),
+      createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 2),
+      createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 272, 3),
+      createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 4),
+  };
+  for (size_t i = 0; i < sizeof(columns) / sizeof(columns[0]); ++i) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &columns[i]));
+  }
+  block->info.rows = 0x17fc485bLL;
+
+  SSTriggerWalNewRsp rsp = {};
+  rsp.dataBlock = block;
+  rsp.ver = 42;
+  EXPECT_EQ(-1, blockGetEncodeSize(block));
+  EXPECT_EQ(TSDB_CODE_OUT_OF_BUFFER, tSerializeSStreamWalDataResponse(nullptr, 0, &rsp));
+  blockDataDestroy(block);
+}
+
+TEST(StreamMsgTest, WalDataResponseRejectsCumulativeSizeOverflow) {
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &column));
+  block->info.rows = 264305616LL;
+
+  const int32_t blockSize = blockGetEncodeSize(block);
+  ASSERT_GT(blockSize, 0);
+  ASSERT_LT(blockSize, INT32_MAX);
+
+  SSTriggerWalNewRsp rsp = {};
+  rsp.dataBlock = block;
+  rsp.ver = 42;
+  EXPECT_GT(tSerializeSStreamWalDataResponse(nullptr, 0, &rsp), 0);
+
+  const int64_t fixedBytes = sizeof(int32_t) + sizeof(int8_t) + sizeof(uint32_t) + sizeof(int32_t) +
+                             3 * sizeof(int8_t) + 2 * sizeof(int64_t);
+  const int64_t entryBytes = sizeof(int64_t) + sizeof(uint64_t) + 2 * sizeof(int32_t);
+  const int64_t availableForEntries = (int64_t)INT32_MAX - blockSize - fixedBytes;
+  ASSERT_GE(availableForEntries, 0);
+  const int32_t entryCount = (int32_t)(availableForEntries / entryBytes) + 1;
+  ASSERT_GT(entryCount, 0);
+  ASSERT_LE(entryCount, 100);
+
+  SSHashObj* indexHash = tSimpleHashInit(entryCount + 1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(nullptr, indexHash);
+  for (int64_t uid = 1; uid <= entryCount; ++uid) {
+    SStreamWalDataSlice slice = {};
+    slice.uid = uid;
+    slice.gId = (uint64_t)uid;
+    slice.numRows = 1;
+    EXPECT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(indexHash, &uid, sizeof(uid), &slice, sizeof(slice)));
+  }
+  rsp.indexHash = indexHash;
+
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(TSDB_CODE_OUT_OF_BUFFER, tSerializeSStreamWalDataResponse(nullptr, 0, &rsp));
+  tSimpleHashCleanup(indexHash);
+  blockDataDestroy(block);
+}
+
+TEST(StreamMsgTest, BlockEncodeSizeRejectsInvalidRowCount) {
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &column));
+
+  block->info.rows = (int64_t)INT32_MAX + 1;
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(-1, blockGetEncodeSize(block));
+  EXPECT_EQ(TSDB_CODE_OUT_OF_BUFFER, terrno);
+  EXPECT_EQ(SIZE_MAX, blockDataGetBufSize(block));
+
+  block->info.rows = -1;
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(-1, blockGetEncodeSize(block));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
+  EXPECT_EQ(SIZE_MAX, blockDataGetBufSize(block));
+
+  block->info.rows = 0;
+  EXPECT_GT(blockGetEncodeSize(block), 0);
+  blockDataDestroy(block);
 }
 
 TEST(StreamMsgTest, WalMetaRequestStrictReplayFlagIsOptional) {
@@ -1789,4 +1877,69 @@ TEST(StreamMsgTest, CreateRequestRejectsExplicitInvalidCharset) {
   dst = {};
   EXPECT_EQ(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(root.get(), &dst));
   EXPECT_STREQ("", dst.charset);
+}
+
+TEST(StreamMsgTest, TriggerCalcRequestCarriesVtableRetryProgress) {
+  SArray* params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(params, nullptr);
+  for (int32_t i = 0; i < 2; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = i * 1000;
+    param.wend = (i + 1) * 1000;
+    param.notifyType = 1;
+    ASSERT_NE(taosArrayPush(params, &param), nullptr);
+  }
+
+  SSTriggerCalcRequest src = {};
+  src.streamId = 1;
+  src.runnerTaskId = 2;
+  src.sessionId = 3;
+  src.triggerType = STREAM_TRIGGER_SLIDING;
+  src.gid = 4;
+  src.params = params;
+
+  const int32_t initialLen = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(initialLen, 0);
+  src.vtableCompletedWins = 1;
+  const int32_t progressLen = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(progressLen, initialLen);
+
+  std::vector<uint8_t> bytes(progressLen);
+  ASSERT_EQ(progressLen, tSerializeSTriggerCalcRequest(bytes.data(), progressLen, &src));
+  SSTriggerCalcRequest decoded = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcRequest(bytes.data(), progressLen, &decoded));
+  EXPECT_EQ(1, decoded.vtableCompletedWins);
+
+  src.vtableCompletedWins = 3;
+  EXPECT_LT(tSerializeSTriggerCalcRequest(nullptr, 0, &src), 0);
+  src.vtableCompletedWins = -1;
+  EXPECT_LT(tSerializeSTriggerCalcRequest(nullptr, 0, &src), 0);
+
+  tDestroySTriggerCalcRequest(&decoded);
+  tDestroySTriggerCalcRequest(&src);
+}
+
+TEST(StreamMsgTest, TriggerCalcResponseCarriesVtableRetryProgress) {
+  SSTriggerCalcResponse empty = {};
+  EXPECT_EQ(0, tSerializeSTriggerCalcResponse(nullptr, 0, &empty));
+  SSTriggerCalcResponse decoded = {};
+  decoded.vtableCompletedWins = 9;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcResponse(nullptr, 0, &decoded));
+  EXPECT_EQ(0, decoded.vtableCompletedWins);
+
+  SSTriggerCalcResponse src = {};
+  src.vtableCompletedWins = 7;
+  const int32_t         len = tSerializeSTriggerCalcResponse(nullptr, 0, &src);
+  ASSERT_GT(len, 0);
+  std::vector<uint8_t> bytes(len);
+  ASSERT_EQ(len, tSerializeSTriggerCalcResponse(bytes.data(), len, &src));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcResponse(bytes.data(), len, &decoded));
+  EXPECT_EQ(7, decoded.vtableCompletedWins);
+
+  EXPECT_NE(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcResponse(bytes.data(), len - 1, &decoded));
+  EXPECT_EQ(0, decoded.vtableCompletedWins);
+  src.vtableCompletedWins = -1;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tSerializeSTriggerCalcResponse(nullptr, 0, &src));
+  src.vtableCompletedWins = STREAM_CALC_REQ_MAX_WIN_NUM + 1;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tSerializeSTriggerCalcResponse(nullptr, 0, &src));
 }

@@ -71,6 +71,16 @@ bool streamCacheEvictInactiveGroup(SStreamTriggerReaderInfo *reader, int64_t uid
 int32_t streamCacheCommitResolved(SStreamTriggerReaderInfo *reader, int32_t fullScanTableCount, SArray *cids,
                                   SArray *tagCids, SSHashObj **ppUid2Result);
 
+// Sample the current vtable generation (and vnode floor / revalidation callback)
+// before resolving, then intern resolved colMap/tagMap payloads into the vnode
+// sharing registry when tsStreamVtResolveShare is enabled. Must be called without
+// holding metadata lock, reader->vtbCache->lock, or reader->lock.
+void streamVtResolveSampleGen(SVnode *pVnode, const SStreamTriggerReaderInfo *pReader, int64_t *pSuid,
+                              int64_t *pVtableGen, int64_t *pGenFloor, int64_t (**ppGetRegGen)(void *, int64_t));
+void streamVtResolveShareUidMap(SVnode *pVnode, const SStreamTriggerReaderInfo *pReader, int64_t suid,
+                                int64_t vtableGen, int64_t genFloor, int64_t (*getRegGen)(void *, int64_t),
+                                const SArray *reqColCids, const SArray *reqTagCids, SSHashObj *uid2Result);
+
 // Drive multi-hop resolution of vtable column/tag refs on the triggering vnode.
 // Each batch is grouped by target vgId and dispatched via one RPC per vg group.
 // Resolution is seeded in bounded batches: a batch closes at
@@ -205,6 +215,27 @@ bool vnodeIsVirtualSuperTable(void *pVnode, int64_t suid, int64_t txnId);
 // its test binary. Keep this block in sync with the implementations in
 // vnodeStreamVTable.c (search for the same names there).
 // ---------------------------------------------------------------------------
+
+typedef struct SStreamResolveFailureTargetTestStats {
+  int32_t failureCount;
+  int32_t targetCount;
+  int32_t failureTargetIdx[3];
+  int32_t targetNextHash[3];
+  int32_t dbLen[3];
+  int32_t tableLen[3];
+  int32_t colLen[3];
+  bool    failureMatchesWork[3];
+  bool    packedCompact[3];
+  char    refDb[3][TSDB_DB_NAME_LEN];
+  char    refTable[3][TSDB_TABLE_NAME_LEN];
+  char    refCol[3][TSDB_COL_NAME_LEN];
+} SStreamResolveFailureTargetTestStats;
+
+// Exercise the real failure-target dedup path with three source items ("same",
+// "uniq", "same"). When forceSameHash is true all names use the same hash key
+// so the collision chain and exact name matching are exercised as well.
+int32_t streamTestResolveFailureTargets(int32_t code, bool forceSameHash,
+                                        SStreamResolveFailureTargetTestStats *pStats);
 
 // Work item used by the Phase-1 batch resolve path.
 typedef struct SResolveWorkItem {

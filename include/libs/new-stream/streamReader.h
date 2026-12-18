@@ -38,7 +38,9 @@ extern "C" {
 // kind=COL: chain ends at a physical table column.
 // kind=TAG: chain ends at a child table tag value (carried by STagValue elsewhere).
 typedef struct SColResolveItem {
+  int64_t physicalUid;  // Zero when the peer does not supply a physical identity.
   bool    hasRef;
+  bool    preserveOnly;  // Copied prior binding kept only as a physical-UID baseline; do not publish it.
   int8_t  refType;
   char    refSourceName[TSDB_EXT_SOURCE_NAME_LEN];
   char    refSchemaName[TSDB_EXT_SOURCE_SCHEMA_LEN];
@@ -56,9 +58,28 @@ typedef struct STagValue {
   char*    pData;  // owned; NULL means SQL NULL, non-NULL with nLen=0 means empty string
 } STagValue;
 
+typedef struct SStreamVtResolvePayload {
+  SSHashObj *colMap;       // IMMUTABLE after publish: key col_id_t -> SColResolveItem*
+  SSHashObj *tagMap;       // IMMUTABLE after publish: key col_id_t -> STagValue*
+  int32_t    refCount;     // atomic: registry ref + reader SVTableResolveResult refs
+  int64_t    bytes;        // accounted deep byte footprint against tsStreamVtResolveShareSize
+  int64_t    vtableGen;    // metadata generation at capture
+  uint64_t   contentHash;  // order-independent hash over (colMap, tagMap)
+} SStreamVtResolvePayload;
+
+typedef struct SStreamVtResolveShareStats {
+  int64_t totalBytes;
+  int64_t budgetBytes;
+  int64_t entryCount;
+  int64_t hits;
+  int64_t misses;
+  int64_t evictions;
+} SStreamVtResolveShareStats;
+
 typedef struct SVTableResolveResult {
-  SSHashObj *colMap;    // key: virtual col cid (col_id_t), value: SColResolveItem*
-  SSHashObj *tagMap;    // key: virtual tag cid (col_id_t), value: STagValue*
+  SSHashObj               *colMap;   // key: virtual col cid (col_id_t), value: SColResolveItem* (borrowed if pShared != NULL)
+  SSHashObj               *tagMap;   // key: virtual tag cid (col_id_t), value: STagValue* (borrowed if pShared != NULL)
+  SStreamVtResolvePayload *pShared;  // non-NULL when colMap/tagMap are shared via the vnode resolve registry
   uint32_t   validatedPartitionSlot;  // one-based index of the validated reader table-list entry
   bool       skipGroupMapping;        // no registered ROLLUP prefix, or retired while resolving
   char*      groupTableName;  // owned root name for a grouping expression combining tbname and tags
@@ -85,7 +106,14 @@ typedef struct SStreamVTableInfoCache {
   // ROLLUP candidates, including children with no cached column mapping.
   SArray     *uidSlice;       // SArray<int64_t>: snapshot of uids to scan
   int32_t     sliceCursor;
+  int32_t     terminalError;  // sticky physical-identity/missing-source error until the reader cache is rebuilt
   bool        valid;
+  // Throttled deep byte estimate of the resolved payloads, refreshed at most
+  // once per sampling interval so reader pulls do not rescan wide caches.
+  // Published atomically (estimate before timestamp); the hot read path takes
+  // no lock. See stReaderTaskGetVtbCacheMemoryEstimate.
+  int64_t     bytesEstimate;
+  int64_t     bytesSampledAtUs;
 } SStreamVTableInfoCache;
 
 int32_t streamVTableInfoCacheInit   (SStreamVTableInfoCache *pCache);
@@ -94,6 +122,37 @@ void    streamVTableResolveResultDestroy(void *pRes);
 // Release one tblRefCache entry (tagData + nextRef.tagCondJson). Single
 // definition shared by the reader cache and the call-private resolver cache.
 void    streamTblRefCacheItemFree(void *param);
+
+// Vnode-level sharing registry for immutable resolved vtable colMap/tagMap
+// payloads (controlled by tsStreamVtResolveShare / tsStreamVtResolveShareSize).
+// Keyed by (vgId, suid, vtableGen, fingerprint, uid). Callers must NOT hold
+// metadata lock, reader->vtbCache->lock, or reader->lock when calling Intern*,
+// CleanupVg, or CleanupSuid. Unref is lock-free.
+int64_t stStreamVtResolveEstimatePayloadBytes(const SSHashObj *colMap, const SSHashObj *tagMap);
+// Test-only helper: takes pCache->lock internally, so callers must not hold it.
+int64_t stStreamVtResolveEstimateCacheDeepBytes(const SStreamVTableInfoCache *pCache, int64_t *pSharedBytes,
+                                                int64_t *pPrivateBytes);
+void    stStreamVtResolveComputeTagFilterFingerprint(const SNode *pTagCond, const SNode *pTagIndexCond,
+                                                     uint64_t out[2]);
+void    stStreamVtResolveComputeRequestFingerprint(const uint64_t tagFilterFp[2], const SArray *reqColCids,
+                                                   const SArray *reqTagCids, bool includeOwn, bool requireLocal,
+                                                   uint64_t out[2]);
+bool    stStreamVtResolveCacheInternChecked(int32_t vgId, int64_t suid, const uint64_t fingerprint[2],
+                                            int64_t vtableGen, int64_t generationFloor, int64_t uid,
+                                            SVTableResolveResult *pRes, void *pVnode,
+                                            int64_t (*getRegisteredGeneration)(void *, int64_t));
+// Test-only helper; production callers use stStreamVtResolveCacheInternChecked.
+bool    stStreamVtResolveCacheIntern(int32_t vgId, int64_t suid, const uint64_t fingerprint[2], int64_t vtableGen,
+                                     int64_t uid, SVTableResolveResult *pRes);
+void    stStreamVtResolvePayloadUnref(SStreamVtResolvePayload *pPayload);
+void    stStreamVtResolveCacheCleanupVg(int32_t vgId);
+void    stStreamVtResolveCacheCleanupSuid(int32_t vgId, int64_t suid, int64_t dropGen);
+// Drop registry-held references when sharing is disabled. Payloads still
+// pinned by readers stay valid through their own reference counts.
+void    stStreamVtResolveCacheReleaseWhenDisabled(void);
+void    stStreamVtResolveCacheClearAll(void);
+int64_t stStreamVtResolveCacheGetTotalBytes(void);
+void    stStreamVtResolveCacheGetStats(SStreamVtResolveShareStats *pStats);
 
 // Cached full result of the ins_virtual_child_columns (vc_cols) sys scan for a
 // virtual-table stream reader. The scan walks the whole vnode meta B-tree, so
@@ -342,8 +401,10 @@ typedef struct SStreamTriggerReaderInfo {
   StreamTableListInfo        vSetTableList;
 
   SStreamVTableInfoCache *vtbCache;
-  int64_t      idleWalMetaSinceUs;
-  SRWLatch     walMetaBlockLock;
+  int64_t                 idleWalMetaSinceUs;
+  SRWLatch                walMetaBlockLock;
+  uint64_t                tagFilterFingerprint[2];
+  bool                    tagFilterFingerprintValid;
 
 } SStreamTriggerReaderInfo;
 
@@ -357,6 +418,32 @@ size_t  stDiscardUnusedBufferPages(void* ptr, size_t size);
 bool    stDiscardUnusedBufferPagesEx(void* ptr, size_t size, size_t* pResidentBytes);
 
 bool    stReaderTaskGetShallowMemoryEstimate(const SStreamReaderTask *pTask, int64_t *pBytes);
+// Deep byte estimate of the per-reader vtable column-ref cache (uid2Result
+// colMap/tagMap payloads plus the hash-table level memory already reported by
+// the shallow estimate). Do NOT add this gauge to the shallow estimate: the
+// vtable hash-table memory is counted in both. Returns false when the task has
+// no vtable cache.
+bool    stReaderTaskGetVtbCacheMemoryEstimate(const SStreamReaderTask *pTask, int64_t *pBytes);
+
+// Static plan footprint of a stream reader, sampled once at deploy time so the
+// period log can attribute the duplicated calcScanPlan string, the cloned AST
+// and the scanned column count that the shallow estimate deliberately omits.
+typedef struct SStreamReaderPlanFootprint {
+  int64_t planStringBytes;    // exact: strlen(calcScanPlan) + 1
+  int64_t astNodeCount;       // number of serialized SNode objects in the plan
+  int64_t astBytesEstimate;   // estimated in-memory bytes of the cloned AST
+  int64_t scanCols;           // data columns in the plan's table scan
+} SStreamReaderPlanFootprint;
+
+// Count serialized SNode objects in a plan JSON string (keys named "NodeType").
+int64_t stReaderCountPlanJsonNodes(const char *pPlanJson);
+// Estimate the in-memory bytes of a cloned AST from its JSON payload size plus
+// a per-node struct overhead.
+int64_t stReaderEstimateAstBytes(int64_t jsonBytes, int64_t nodeCount);
+// Data columns enumerated by the table scan at the root of a decoded calc plan.
+int64_t stReaderPlanScanCols(const SSubplan *pAst);
+// Accumulate one plan's footprint into pTotal (both inputs may be NULL/empty).
+void    stReaderPlanFootprintAdd(SStreamReaderPlanFootprint *pTotal, const SSubplan *pAst, const char *pPlanJson);
 
 typedef struct SStreamReaderFetchState {
   bool     enabled;

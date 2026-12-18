@@ -1038,8 +1038,8 @@ _MODEL_START_GRACE_SECONDS = 30
 _LOCAL_RESOURCE_FIELDS = ("service_status", "deployed_at")
 
 
-def _local_model_state(exec_timeout):
-    """Return the CLI's local per-model view, keyed by model name.
+def _local_inventory(exec_timeout):
+    """Return the local inventory, or None if it could not be read.
 
     `resource list` is the local counterpart of `resource check`: it reports what
     is installed here -- `service_status` from the pid files, `deployed_at` from
@@ -1047,18 +1047,12 @@ def _local_model_state(exec_timeout):
     through the CLI for the same reason `_runtime_model_download_blocker` is: the
     resource layout and the state schema belong to tdgpt/script, and this module
     is a separate deployment unit that cannot import them.
-
-    Returns:
-        dict: Model name -> local entry. Empty when the view cannot be read: the
-            caller still has the repository listing to return, so a failure here
-            degrades the response rather than failing it -- unlike get_model_info,
-            where the local view *is* the answer and a failure is an error.
     """
     try:
         taosanodectl = foundation_util.get_taosanodectl_cmd()
     except FileNotFoundError as exc:
         AppLogger.warning("Cannot read the local resource view: %s", exc)
-        return {}
+        return None
 
     cmd = taosanodectl + ["resource", "list", "--format", "json"]
     foundation_util.log_invocation("local resource view request", cmd=" ".join(cmd))
@@ -1067,10 +1061,10 @@ def _local_model_state(exec_timeout):
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=exec_timeout)
     except subprocess.TimeoutExpired:
         AppLogger.warning("Local resource view timed out (>%ss)", exec_timeout)
-        return {}
+        return None
     except (OSError, subprocess.SubprocessError) as exc:
         AppLogger.warning("Local resource view failed: %s", exc)
-        return {}
+        return None
 
     if result.returncode != 0:
         AppLogger.warning(
@@ -1078,7 +1072,7 @@ def _local_model_state(exec_timeout):
             result.returncode,
             (result.stderr or "").strip()[:500],
         )
-        return {}
+        return None
 
     try:
         payload = json.loads(result.stdout)
@@ -1086,40 +1080,80 @@ def _local_model_state(exec_timeout):
         AppLogger.warning(
             "Cannot parse the local resource view: %s", (result.stdout or "")[:200]
         )
-        return {}
+        return None
 
     models = payload.get("models") if isinstance(payload, dict) else None
     if not isinstance(models, list):
-        return {}
+        return None
 
+    return payload
+
+
+def _runtime_version(runtime):
+    """Older TSFM manifests encode the package version only in the runtime ID."""
+    if runtime.get("version"):
+        return runtime["version"]
+    runtime_id = runtime.get("runtime_id")
+    if isinstance(runtime_id, str) and runtime_id.startswith("tsfm-runtime-"):
+        return runtime_id.removeprefix("tsfm-runtime-") or None
+    return None
+
+
+def _installed_runtime(inventory):
+    """The CLI includes the runtime only after validating its local installation."""
+    runtime = inventory.get("runtime")
+    runtime_id = runtime.get("runtime_id") if isinstance(runtime, dict) else None
+    if not isinstance(runtime_id, str) or not runtime_id:
+        return None
     return {
-        entry["name"]: entry
-        for entry in models
-        if isinstance(entry, dict) and entry.get("name")
+        "kind": "runtime",
+        "name": RUNTIME_RESOURCE_NAME,
+        "state": "installed",
+        "version": _runtime_version(runtime),
+        # The local manifest does not carry the archive's size or digest.
+        "size": None,
+        "digest": None,
     }
 
 
-def _merge_local_resource_state(resources, exec_timeout):
-    """Copy this host's service state and deploy time into a repository listing.
+def _installed_resources(inventory):
+    """Project only public listing fields from the CLI's validated local resources."""
+    runtime = _installed_runtime(inventory)
+    resources = [runtime] if runtime else []
+    fields = (
+        "name", "model_id", "model_version", "version", "digest", "size", "note",
+        "operation_status", "bytes_done", "bytes_total", *_LOCAL_RESOURCE_FIELDS,
+    )
+    for model in inventory["models"]:
+        if not isinstance(model, dict) or not model.get("name") or model.get("install_status") != "installed":
+            continue
+        entry = {key: model[key] for key in fields if key in model}
+        resources.append({"kind": "model", "state": "installed", **entry})
+    return resources
 
-    The list endpoint answers "what can I install, and what do I already have?",
-    so its entries come from the release manifest; a client rendering that list
-    also needs to know whether each model is running and when it was deployed.
-    Those two facts exist only locally, so they are merged in here.
 
-    An entry the local view does not know keeps neither field: the model is not
-    installed on this host, which `state` already reports, and reporting a
-    "stopped" service for a model that has no local record would be a statement
-    about nothing. The shared runtime is skipped for the same kind of reason --
-    it has no worker process, so it has no service state to report.
+def _merge_local_resource_state(resources, inventory, *, default_catalog):
+    """Merge local worker facts and distinguish runtime readiness from release drift.
+
+    A different target or a failed transfer can coexist with a validated runtime.
+    Explicit catalog queries keep the CLI's target state for diagnostics.
     """
-    local = _local_model_state(exec_timeout)
-    if not local:
-        return
+    local = {
+        entry["name"]: entry
+        for entry in inventory["models"]
+        if isinstance(entry, dict) and entry.get("name")
+    }
 
     enriched = 0
     for resource in resources:
-        if not isinstance(resource, dict) or resource.get("kind") == "runtime":
+        if resource.get("kind") == "runtime":
+            if default_catalog and resource.get("state") in ("outdated", "failed"):
+                installed = _installed_runtime(inventory)
+                if installed:
+                    # Preserve the target error, but its byte counts belong to the failed transfer.
+                    resource.pop("bytes_done", None)
+                    resource.pop("bytes_total", None)
+                    resource.update(installed)
             continue
         entry = local.get(resource.get("name"))
         if not entry:
@@ -1178,12 +1212,9 @@ def _runtime_model_state(resource, latest_op, cli_inflight):
 
     The settled values are translated into the closed set `model_state` uses,
     because that set is what a client keys its allowed actions on: `installed` is
-    `idle` (present, nothing running), while `missing`, `failed` and `outdated`
-    are `missing` -- the last two mean "nothing usable is installed here", since
-    an `outdated` directory is not the current release (it failed validation or
-    its digest does not match). The CLI's own wording is not lost: `state` still
-    carries it, which is what tells a client to replace rather than simply
-    install. A value this version does not know is logged and read as `idle`, so
+    `idle` (present, nothing running). After local reconciliation, `missing`,
+    `failed` and `outdated` map to `missing` for the requested resource.
+    A value this version does not know is logged and read as `idle`, so
     a client that acts on the entry keeps a way forward.
 
     A delete is reported by the operation row above (``deleting``); the CLI
@@ -1241,12 +1272,9 @@ def _runtime_model_state(resource, latest_op, cli_inflight):
         )
         return "idle"
 
-    # `failed` is a finished apply that left nothing usable, exactly like a
-    # failed model download. `outdated` is the same answer for a different
-    # reason: the directory exists but it is not the current release -- it failed
-    # validation or its digest does not match -- so nothing here is safe to act
-    # on. `state` keeps that distinction; `model_state` only says what can be
-    # done, which is to install the release.
+    # The default listing has already reconciled a validated local runtime.
+    # Remaining failed or outdated entries have no confirmed usable installation or
+    # describe an explicitly requested release that is absent on this host.
     if state in ("missing", "failed", "outdated"):
         return "missing"
 
@@ -1264,6 +1292,96 @@ def _runtime_model_state(resource, latest_op, cli_inflight):
     return "idle"
 
 
+def _check_resource_catalog(cmd, timeout):
+    """Return the catalog or the HTTP error to preserve when no fallback is possible."""
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, ({"status": "error", "message": f"Resource check timeout (exceeded {timeout} seconds)"}, 504)
+    if result.returncode:
+        reason = result.stderr or "Resource check failed"
+        return None, ({"status": "error", "message": f"Resource check failed: {reason}"}, 500)
+    try:
+        payload = json.loads(result.stdout)
+        resources = payload.get("resources") if isinstance(payload, dict) else None
+        if not isinstance(resources, list) or not all(isinstance(item, dict) and item.get("name") for item in resources):
+            raise ValueError("expected an array of named resources")
+    except ValueError as exc:
+        return None, ({
+            "status": "error",
+            "message": f"Failed to parse resource check output: {exc}",
+            "raw_output": result.stdout[:500],
+        }, 500)
+    return payload, None
+
+
+def _populate_resource_listing(resources, local_only):
+    """Register discovered models and overlay the operation state for both sources."""
+    dao = get_dao()
+    for resource in resources:
+        if resource.get("kind") != "model":
+            continue
+        model_name = resource["name"]
+        existing = dao.get_model(model_name)
+        if existing and local_only:
+            # Local metadata can be incomplete. Start and stop reconcile the
+            # cached flags from live workers and installed files before use.
+            continue
+        size_gb = (resource.get("size") or 0) / (1024**3)
+        downloaded = resource.get("state") == "installed"
+        if existing:
+            dao.update_model(
+                model_name,
+                model_id=resource.get("model_id", existing.model_id),
+                package=model_name,
+                size_gb=size_gb,
+                downloaded=downloaded,
+            )
+        else:
+            new_model = FoundationModel(
+                name=model_name,
+                model_id=resource.get("model_id") or "",
+                package=model_name,
+                type="forecast",
+                description=resource.get("note", ""),
+                size_gb=size_gb,
+                downloaded=downloaded,
+            )
+            if not dao.create_model(new_model, if_absent=True):
+                raise RuntimeError(f"Cannot register model '{model_name}'")
+
+    # Scan the CLI task directory once for the entire listing.
+    cli_inflight = set(_cli_inflight_downloads())
+
+    # Overlay operation_status from SQLite (authoritative) over task file status
+    for resource in resources:
+        resource.pop("task_status", None)
+
+        model_name = resource.get("name", "")
+        latest_op = dao.get_latest_operation(model_name)
+        if latest_op and not (resource.get("state") == "missing" and latest_op.status == "completed"):
+            resource["operation_status"] = latest_op.status
+
+        # A queued download is already in progress from the client's perspective.
+        if resource.get("state") == "missing" and resource.get("operation_status") == TaskStatus.QUEUED.value:
+            resource["state"] = "downloading"
+
+        # The shared runtime has no row in the models table, so
+        # reading model_state from one would answer "missing" for a
+        # runtime that is installed. Derive it from the records that
+        # do describe the runtime instead.
+        if resource.get("kind") == "runtime":
+            resource["model_state"] = _runtime_model_state(resource, latest_op, cli_inflight)
+        else:
+            db_model = dao.get_model(model_name)
+            state = db_model.model_state if db_model else "missing"
+            if (local_only and db_model and resource.get("service_status") in ("running", "stopped")
+                    and model_name not in cli_inflight and not (latest_op and latest_op.status in _INFLIGHT_STATUSES)):
+                running = resource["service_status"] == "running"
+                state = _settled_state_from_workers(db_model, running, downloaded=True) or state
+            resource["model_state"] = state
+
+
 def list_all_tsfm(request):
     """Get list of available models from resource repository via taosanodectl.
 
@@ -1279,7 +1397,8 @@ def list_all_tsfm(request):
         - kind: "model" or "runtime"
         - name: model name
         - model_id: model identifier
-        - version: resource version
+        - version: resource version. The default listing reports the validated
+          local runtime's version. Query /runtime for upgrade information.
         - state: "installed", "missing", etc.
         - size: size in bytes
         - note: description
@@ -1293,6 +1412,9 @@ def list_all_tsfm(request):
           table; the shared runtime has no row there, so its value is derived
           from its in-flight operation and from `state` (see
           _runtime_model_state).
+
+    On default catalog failure, data.catalog_available is false and only locally
+    validated resources are returned. Explicit catalog queries report the error.
 
     This provides a real-time view of available resources from the repository,
     with the two local-only fields (service_status, deployed_at) merged in so a
@@ -1339,123 +1461,29 @@ def list_all_tsfm(request):
             request.remote_addr,
         )
 
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=exec_timeout)
+        # Leave room for the local CLI call inside the management proxy's 60s timeout.
+        default_catalog = "release" not in request.args and "resource_base_url" not in request.args
+        list_timeout = min(exec_timeout, 20) if default_catalog else exec_timeout
+        resources_data, catalog_error = _check_resource_catalog(cmd, list_timeout)
+        if catalog_error:
+            AppLogger.warning("%s, ip:%s", catalog_error[0]["message"], request.remote_addr)
+            if not default_catalog:
+                return catalog_error
 
-        if result.returncode == 0:
-            try:
-                # Parse JSON output from taosanodectl
-                resources_data = json.loads(result.stdout)
-                AppLogger.info(
-                    "Resource check successful: %d resources found, ip:%s",
-                    len(resources_data.get("resources", [])),
-                    request.remote_addr,
-                )
+        inventory = _local_inventory(list_timeout)
+        if catalog_error:
+            if inventory is None:
+                return catalog_error
+            resources_data = {
+                "release": release,
+                "catalog_available": False,
+                "resources": _installed_resources(inventory),
+            }
+        elif inventory is not None:
+            _merge_local_resource_state(resources_data["resources"], inventory, default_catalog=default_catalog)
 
-                # Sync repository data into database
-                resources = resources_data.get("resources", [])
-                models_from_repo = [r for r in resources if r.get("kind") == "model"]
-                dao = get_dao()
-
-                for repo_model in models_from_repo:
-                    model_name = repo_model.get("name")
-                    size_bytes = repo_model.get("size", 0)
-                    size_gb = size_bytes / (1024**3) if size_bytes else 0
-                    downloaded = repo_model.get("state") == "installed"
-
-                    existing = dao.get_model(model_name)
-                    if existing:
-                        dao.update_model(
-                            model_name,
-                            model_id=repo_model.get("model_id", existing.model_id),
-                            package=repo_model.get("name", existing.package),
-                            size_gb=size_gb,
-                            downloaded=downloaded,
-                        )
-                    else:
-                        new_model = FoundationModel(
-                            name=model_name,
-                            model_id=repo_model.get("model_id", ""),
-                            package=repo_model.get("name", ""),
-                            type="forecast",
-                            description=repo_model.get("note", ""),
-                            size_gb=size_gb,
-                            downloaded=downloaded,
-                        )
-                        dao.create_model(new_model)
-                        AppLogger.info(
-                            "Added new model to catalog: %s from repository, ip:%s",
-                            model_name,
-                            request.remote_addr,
-                        )
-
-                # The repository listing says what the release offers, not what
-                # this host has running or when it deployed it: merge those two
-                # local facts in before the operation status overlay.
-                _merge_local_resource_state(resources, exec_timeout)
-
-                # One scan per request: the CLI task files answer "is an apply
-                # running?" for every resource below, so the directory is walked
-                # and parsed once instead of once per entry.
-                cli_inflight = set(_cli_inflight_downloads())
-
-                # Overlay operation_status from SQLite (authoritative) over task file status
-                for resource in resources_data.get("resources", []):
-                    if "task_status" in resource:
-                        # The transient phase is this service's to report, not the
-                        # repository's. `state` carries the same value (resource
-                        # check copies it there), which is why the runtime's
-                        # model_state ignores a phase that no live task file
-                        # backs -- see _runtime_model_state.
-                        del resource["task_status"]
-
-                    model_name = resource.get("name", "")
-                    latest_op = dao.get_latest_operation(model_name)
-                    if latest_op:
-                        if resource.get("state") == "missing" and latest_op.status == "completed":
-                            pass
-                        else:
-                            resource["operation_status"] = latest_op.status
-
-                    # let the frontend know that a queued downloading is inprogress for a missing model
-                    if resource.get("state") == "missing" and resource.get("operation_status") == TaskStatus.QUEUED.value:
-                        resource["state"] = "downloading"
-
-                    # The shared runtime has no row in the models table, so
-                    # reading model_state from one would answer "missing" for a
-                    # runtime that is installed. Derive it from the records that
-                    # do describe the runtime instead.
-                    if resource.get("kind") == "runtime":
-                        resource["model_state"] = _runtime_model_state(resource, latest_op, cli_inflight)
-                    else:
-                        db_model = dao.get_model(model_name)
-                        resource["model_state"] = db_model.model_state if db_model else "missing"
-
-                return {
-                    "status": "success",
-                    "data": resources_data,
-                }, 200
-            except json.JSONDecodeError as e:
-                AppLogger.error("Failed to parse resource check output: %s, ip:%s", str(e), request.remote_addr)
-                return {
-                    "status": "error",
-                    "message": f"Failed to parse resource check output: {e!s}",
-                    "raw_output": result.stdout[:500],  # First 500 chars for debugging
-                }, 500
-        else:
-            error_msg = result.stderr or "Resource check failed"
-            AppLogger.error("Resource check failed: %s, ip:%s", error_msg, request.remote_addr)
-
-            return {
-                "status": "error",
-                "message": f"Resource check failed: {error_msg}",
-            }, 500
-
-    except subprocess.TimeoutExpired:
-        AppLogger.error("Resource check timeout (>%ds), ip:%s", exec_timeout, request.remote_addr)
-        return {
-            "status": "error",
-            "message": f"Resource check timeout (exceeded {exec_timeout} seconds)",
-        }, 504
+        _populate_resource_listing(resources_data["resources"], local_only=bool(catalog_error))
+        return {"status": "success", "data": resources_data}, 200
     except Exception as e:
         AppLogger.error("Error checking available models: %s, ip:%s", str(e), request.remote_addr)
         return {
@@ -1918,7 +1946,11 @@ def get_foundation_runtime(request):
     options = ["--resource-base-url", base_url]
     if release:
         options.extend(["--release", release])
-    return _runtime_upgrade_cli("runtime-status", RUNTIME_RESOURCE_NAME, options)
+    body, status = _runtime_upgrade_cli("runtime-status", RUNTIME_RESOURCE_NAME, options)
+    installed = body.get("data", {}).get("installed")
+    if isinstance(installed, dict):
+        installed["version"] = _runtime_version(installed)
+    return body, status
 
 
 def runtime_maintenance_guard():

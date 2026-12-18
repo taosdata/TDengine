@@ -989,7 +989,7 @@ int32_t schHandleTaskRetry(SSchJob *pJob, SSchTask *pTask) {
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t schSetAddrsFromNodeList(SSchJob *pJob, SSchTask *pTask) {
+static int32_t schSetAddrsFromNodeListImpl(SSchJob *pJob, SSchTask *pTask, uint32_t (*randFp)(void)) {
   int32_t addNum = 0;
   int32_t nodeNum = 0;
 
@@ -1013,7 +1013,7 @@ int32_t schSetAddrsFromNodeList(SSchJob *pJob, SSchTask *pTask) {
       }
 
       if (schTaskAllowFollowerRead(pJob, pTask) && pAddr->epSet.numOfEps > 1) {
-        pAddr->epSet.inUse = taosRand() % pAddr->epSet.numOfEps;
+        pAddr->epSet.inUse = randFp() % pAddr->epSet.numOfEps;
         SCH_TASK_DLOG("randomly selected replica endpoint:%d/%d for follower read", pAddr->epSet.inUse,
                       pAddr->epSet.numOfEps);
       }
@@ -1034,7 +1034,11 @@ int32_t schSetAddrsFromNodeList(SSchJob *pJob, SSchTask *pTask) {
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t schSetTaskCandidateAddrs(SSchJob *pJob, SSchTask *pTask) {
+int32_t schSetAddrsFromNodeList(SSchJob *pJob, SSchTask *pTask) {
+  return schSetAddrsFromNodeListImpl(pJob, pTask, taosRand);
+}
+
+int32_t schSetTaskCandidateAddrsImpl(SSchJob *pJob, SSchTask *pTask, uint32_t (*randFp)(void)) {
   if (NULL != pTask->candidateAddrs) {
     return TSDB_CODE_SUCCESS;
   }
@@ -1060,7 +1064,7 @@ int32_t schSetTaskCandidateAddrs(SSchJob *pJob, SSchTask *pTask) {
       SCH_ERR_RET(TSDB_CODE_SCH_INTERNAL_ERROR);
     }
     if (schTaskAllowFollowerRead(pJob, pTask) && pAddr->epSet.numOfEps > 1) {
-      pAddr->epSet.inUse = taosRand() % pAddr->epSet.numOfEps;
+      pAddr->epSet.inUse = randFp() % pAddr->epSet.numOfEps;
       SCH_TASK_DLOG("randomly selected replica endpoint:%d/%d for follower read", pAddr->epSet.inUse,
                     pAddr->epSet.numOfEps);
     }
@@ -1073,10 +1077,14 @@ int32_t schSetTaskCandidateAddrs(SSchJob *pJob, SSchTask *pTask) {
     SCH_ERR_RET(TSDB_CODE_SCH_INTERNAL_ERROR);
   }
 
-  SCH_ERR_RET(schSetAddrsFromNodeList(pJob, pTask));
+  SCH_ERR_RET(schSetAddrsFromNodeListImpl(pJob, pTask, randFp));
 
-  pTask->candidateIdx = taosRand() % taosArrayGetSize(pTask->candidateAddrs);
+  pTask->candidateIdx = randFp() % taosArrayGetSize(pTask->candidateAddrs);
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t schSetTaskCandidateAddrs(SSchJob *pJob, SSchTask *pTask) {
+  return schSetTaskCandidateAddrsImpl(pJob, pTask, taosRand);
 }
 
 #if 0

@@ -251,6 +251,43 @@ TEST_F(ParserStreamTest, AnomalyWindowPlaceholderQualifiedColumn) {
       TSDB_CODE_PAR_TABLE_NOT_EXIST);
 }
 
+TEST_F(ParserStreamTest, AnomalyWindowSelectList) {
+  useDb("0", "stream_triggerdb");
+
+  const std::string from = " FROM stream_triggerdb.meters ANOMALY_WINDOW(c1, 'algo=iqr')";
+
+  run("SELECT count(*), sum(c1), _wstart, _wend, _wduration, _anomalymark" + from);
+  run("SELECT sum(c1) + 1" + from);
+  run("SELECT sum(abs(c1))" + from);
+  run("SELECT abs(sum(c1))" + from);
+  run("SELECT cast(sum(c1) AS BIGINT)" + from);
+  run("SELECT tbname, count(*) FROM stream_triggerdb.meters PARTITION BY tbname "
+      "ANOMALY_WINDOW(c1, 'algo=iqr')");
+  run("SELECT tbname, count(*) FROM stream_triggerdb.meters_0 "
+      "ANOMALY_WINDOW(c1, 'algo=iqr')");
+  run("SELECT location, count(*) FROM stream_triggerdb.meters_0 "
+      "ANOMALY_WINDOW(c1, 'algo=iqr')");
+  run("SELECT location, count(*) FROM stream_triggerdb.meters PARTITION BY tbname "
+      "ANOMALY_WINDOW(c1, 'algo=iqr')");
+  runClonedAst("SELECT abs(sum(c1))" + from);
+  runClonedAst("SELECT count(*)" + from);
+
+  run("SELECT c1" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT c1 + 1" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT abs(c1)" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT cast(c1 AS BIGINT)" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT abs(c1), count(*)" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT sum(c1), abs(c2)" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT abs(sum(c1) + c2)" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT diff(c1)" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT 1" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT abs(1)" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT location FROM stream_triggerdb.meters_0 "
+      "ANOMALY_WINDOW(c1, 'algo=iqr')", TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT SCALAR _wstart" + from, TSDB_CODE_PAR_INVALID_OPTR_USAGE);
+  runClonedAst("SELECT abs(c1)" + from, TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+}
+
 TEST_F(ParserStreamTest, PlaceholderQualifierDoesNotCaptureQuotedAlias) {
   const std::string prefix =
       "create stream stream_streamdb.s_quoted interval(1h) "

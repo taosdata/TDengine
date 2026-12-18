@@ -1529,6 +1529,9 @@ int32_t msmBuildTriggerDeployInfo(SMnode* pMnode, SStmStatus* pInfo, SStmTaskDep
   pMsg->pNotifyAddrUrls = pInfo->pCreate->pNotifyAddrUrls;
   pMsg->notifyEventTypes = pStream->pCreate->notifyEventTypes;
   pMsg->addOptions = pStream->pCreate->addOptions;
+  if (pStream->pCreate->tsmaId != 0) {
+    BIT_FLAG_SET_MASK(pMsg->addOptions, STREAM_OPTION_TSMA);
+  }
   pMsg->notifyHistory = pStream->pCreate->notifyHistory;
   if (BIT_FLAG_TEST_MASK(pMsg->addOptions, STREAM_OPTION_TIME_ALIGN) != (pStream->pCreate->pTimeAlign != NULL)) {
     TAOS_CHECK_EXIT(TSDB_CODE_INVALID_PARA);

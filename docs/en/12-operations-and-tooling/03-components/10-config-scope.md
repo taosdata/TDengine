@@ -51,6 +51,8 @@ This document compares the configuration parameters of taosd (server-side) and t
 | stableTagFilterCache | taosd | Whether to cache tag equal condition filter results.  It will not become invalid due to adding or deleting child tables or updating the tag values or modifying super table tags. |
 | streamVcColsCache | taosd | Whether to cache the column-reference scan result used by virtual super table stream calculations |
 | streamVcColsCacheSize | taosd | Memory limit for cached column-reference scan results used by virtual super table stream calculations |
+| streamVtResolveShare | taosd | Whether to share resolved vtable column/tag maps across virtual super table stream readers within a vnode |
+| streamVtResolveShareSize | taosd | Memory limit for shared vtable resolve results used by virtual super table stream calculations |
 | queryRspPolicy | taosd | Query response strategy |
 | queryUseMemoryPool | taosd | Whether query will use memory pool to manage memory |
 | minReservedMemorySize | taosd | The minimum reserved system available memory size |
