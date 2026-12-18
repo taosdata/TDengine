@@ -78,4 +78,4 @@ For license rejection, expiry, or quota-exceeded messages, record the complete m
 
 Find supported sources in the [Connector selection matrix](../03-data-ingestion/01-connector-matrix.md), and check that the actual source version and operating system meet the execution requirements. For migration across TDengine versions, alarm events, third-party SDKs, and special data types, follow the specific guides.
 
-For DM8 ingestion, confirm the accompanying delivery first. For preparation, conditional configuration, and verification, see [DM8](../03-data-ingestion/05-databases/04-dm8.md). File imports and backup/restore files are not interchangeable merely because they share a file extension.
+File imports and backup/restore files are not interchangeable merely because they share a file extension.
