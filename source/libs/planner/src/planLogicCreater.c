@@ -1195,9 +1195,13 @@ static SNode* makeAlignTinyIntValue(int8_t value) {
 // spanUnit and the monotonic flag are TINYINT values; tzName is the session
 // timezone name (only used by calendar units n/y); mono tells fill_next that
 // the input timestamps are non-decreasing, enabling early range resolution.
+// LINEAR always carries the six-argument form: spanUnit 0 means no duration
+// limit, while the timestamp argument is still needed as the interpolation axis.
 static int32_t appendAlignSpanParams(SFunctionNode* pFunc, SNode* pTimeAxis, const SAlignOutCol* pOut,
                                      const char* tzName, bool mono) {
-  if (pOut == NULL || !pOut->hasSpan) return TSDB_CODE_SUCCESS;
+  if (pOut == NULL) return TSDB_CODE_SUCCESS;
+  bool linear = pOut->method == ALIGN_METHOD_LINEAR;
+  if (!pOut->hasSpan && !linear) return TSDB_CODE_SUCCESS;
   if (pTimeAxis == NULL) return TSDB_CODE_PAR_INVALID_COLUMNS_NUM;
 
   SNode*  pNode = NULL;
@@ -1209,7 +1213,8 @@ static int32_t appendAlignSpanParams(SFunctionNode* pFunc, SNode* pTimeAxis, con
     return code;
   }
 
-  code = nodesMakeValueNodeFromInt64(pOut->spanValue, &pNode);
+  bool    hasSpan = pOut->hasSpan;
+  code = nodesMakeValueNodeFromInt64(hasSpan ? pOut->spanValue : 0, &pNode);
   if (TSDB_CODE_SUCCESS != code) return code;
   code = nodesListMakeStrictAppend(&pFunc->pParameterList, pNode);
   if (TSDB_CODE_SUCCESS != code) {
@@ -1217,7 +1222,7 @@ static int32_t appendAlignSpanParams(SFunctionNode* pFunc, SNode* pTimeAxis, con
     return code;
   }
 
-  pNode = makeAlignTinyIntValue((int8_t)pOut->spanUnit);
+  pNode = makeAlignTinyIntValue(hasSpan ? (int8_t)pOut->spanUnit : 0);
   if (pNode == NULL) return terrno;
   code = nodesListMakeStrictAppend(&pFunc->pParameterList, pNode);
   if (TSDB_CODE_SUCCESS != code) {
@@ -1298,7 +1303,7 @@ static int32_t createTimeAlignProjectLogicNode(SLogicPlanContext* pCxt, SSelectS
   SNode* pTimeAxis = pPrimTs;
   for (int32_t i = 0; i < (int32_t)taosArrayGetSize((SArray*)pAlignCols); ++i) {
     const SAlignOutCol* pOut = taosArrayGet((SArray*)pAlignCols, i);
-    if (!viewInput && pOut->hasSpan) {
+    if (!viewInput && (pOut->hasSpan || pOut->method == ALIGN_METHOD_LINEAR)) {
       needTimeAxis = true;
       break;
     }
@@ -1359,8 +1364,13 @@ static int32_t createTimeAlignProjectLogicNode(SLogicPlanContext* pCxt, SSelectS
 
     SFunctionNode* pFunc = NULL;
     PLAN_ERR_JRET(nodesMakeNode(QUERY_NODE_FUNCTION, (SNode**)&pFunc));
-    tstrncpy(pFunc->functionName,
-             (pOut->method == ALIGN_METHOD_NEXT) ? "fill_next" : "fill_forward", TSDB_FUNC_NAME_LEN);
+    const char* pFuncName = "fill_forward";
+    if (pOut->method == ALIGN_METHOD_NEXT) {
+      pFuncName = "fill_next";
+    } else if (pOut->method == ALIGN_METHOD_LINEAR) {
+      pFuncName = "fill_linear";
+    }
+    tstrncpy(pFunc->functionName, pFuncName, TSDB_FUNC_NAME_LEN);
     PLAN_ERR_JRET(nodesListMakeStrictAppend(&pFunc->pParameterList, (SNode*)pParam));
     PLAN_ERR_JRET(appendAlignSpanParams(pFunc, pTimeAxis, viewInput ? NULL : pOut, pCxt->pPlanCxt->timezoneName,
                                         false));

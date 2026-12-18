@@ -56,6 +56,7 @@ var createList = []string{
 
 type Reporter struct {
 	username        string
+	token           string
 	password        string
 	host            string
 	port            int
@@ -70,6 +71,7 @@ type Reporter struct {
 func NewReporter(conf *config.Config) *Reporter {
 	r := &Reporter{
 		username:        conf.TDengine.Username,
+		token:           conf.TDengine.Token,
 		password:        conf.TDengine.Password,
 		host:            conf.TDengine.Host,
 		port:            conf.TDengine.Port,
@@ -83,11 +85,11 @@ func NewReporter(conf *config.Config) *Reporter {
 
 func (r *Reporter) Init(c gin.IRouter) {
 	r.createDatabase()
-	writeConn, err := db.NewMonitoringConnector(r.username, r.password, r.host, r.port, r.dbname, r.usessl)
+	writeConn, err := db.NewMonitoringConnectorWithToken(r.username, r.password, r.token, r.host, r.port, r.dbname, r.usessl)
 	if err != nil {
 		panic(err)
 	}
-	queryConn, err := db.NewMonitoringConnector(r.username, r.password, r.host, r.port, "", r.usessl)
+	queryConn, err := db.NewMonitoringConnectorWithToken(r.username, r.password, r.token, r.host, r.port, "", r.usessl)
 	if err != nil {
 		r.closeConn(writeConn)
 		panic(err)
@@ -107,7 +109,7 @@ func (r *Reporter) Init(c gin.IRouter) {
 }
 
 func (r *Reporter) getConn() *db.Connector {
-	conn, err := db.NewConnectorWithRetryForever(r.username, r.password, r.host, r.port, r.usessl)
+	conn, err := db.NewConnectorWithDbAndTokenWithRetryForever(r.username, r.password, r.token, r.host, r.port, "", r.usessl)
 	if err != nil {
 		qid := util.GetQidOwn(config.Conf.InstanceID)
 

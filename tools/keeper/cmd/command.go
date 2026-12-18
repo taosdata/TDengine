@@ -46,6 +46,7 @@ type Command struct {
 	conn     *db.Connector
 	username string
 	password string
+	token    string
 	url      *url.URL
 }
 
@@ -67,10 +68,15 @@ func NewCommand(conf *config.Config) *Command {
 		},
 	}
 
-	conn, err := db.NewConnectorWithDb(conf.TDengine.Username, conf.TDengine.Password, conf.TDengine.Host, conf.TDengine.Port, conf.Metrics.Database.Name, conf.TDengine.Usessl)
+	conn, err := db.NewConnectorWithDbAndToken(conf.TDengine.Username, conf.TDengine.Password, conf.TDengine.Token, conf.TDengine.Host, conf.TDengine.Port, conf.Metrics.Database.Name, conf.TDengine.Usessl)
 	if err != nil {
 		logger.Errorf("init db connect error, msg:%s", err)
 		panic(err)
+	}
+
+	scheme := "http"
+	if conf.TDengine.Usessl {
+		scheme = "https"
 	}
 
 	return &Command{
@@ -78,8 +84,9 @@ func NewCommand(conf *config.Config) *Command {
 		conn:     conn,
 		username: conf.TDengine.Username,
 		password: conf.TDengine.Password,
+		token:    conf.TDengine.Token,
 		url: &url.URL{
-			Scheme:   "http",
+			Scheme:   scheme,
 			Host:     fmt.Sprintf("%s:%d", conf.TDengine.Host, conf.TDengine.Port),
 			Path:     "/influxdb/v1/write",
 			RawQuery: fmt.Sprintf("db=%s&precision=ms", conf.Metrics.Database.Name),
@@ -87,38 +94,37 @@ func NewCommand(conf *config.Config) *Command {
 	}
 }
 
-func (cmd *Command) Process(conf *config.Config) {
+func (cmd *Command) Process(conf *config.Config) error {
 	if len(conf.Transfer) > 0 && len(conf.Drop) > 0 {
 		logger.Errorf("transfer and drop can't be set at the same time")
-		return
+		return nil
 	}
 
 	if len(conf.Transfer) > 0 && conf.Transfer != "old_taosd_metric" {
 		logger.Errorf("transfer only support old_taosd_metric")
-		return
+		return nil
 	}
 
 	if conf.Transfer == "old_taosd_metric" {
-		cmd.ProcessTransfer(conf)
-		return
+		return cmd.ProcessTransfer(conf)
 	}
 
 	if len(conf.Drop) > 0 && conf.Drop != "old_taosd_metric_stables" {
 		logger.Errorf("drop only support old_taosd_metric_stables")
-		return
+		return nil
 	}
 
 	if conf.Drop == "old_taosd_metric_stables" {
-		cmd.ProcessDrop(conf)
-		return
+		return cmd.ProcessDrop(conf)
 	}
+	return nil
 }
 
-func (cmd *Command) ProcessTransfer(conf *config.Config) {
+func (cmd *Command) ProcessTransfer(conf *config.Config) error {
 	fromTime, err := time.Parse(time.RFC3339, conf.FromTime)
 	if err != nil {
 		logger.Errorf("parse fromTime error, msg:%s", err)
-		return
+		return nil
 	}
 	cmd.fromTime = fromTime
 
@@ -136,12 +142,18 @@ func (cmd *Command) ProcessTransfer(conf *config.Config) {
 	}
 	wg := sync.WaitGroup{}
 	wg.Add(len(funcs))
+	var firstFailure sync.Once
+	var transferErr error
 
 	for i := range funcs {
 		index := i
 		err := pool.GoroutinePool.Submit(func() {
 			defer wg.Done()
-			funcs[index]()
+			err := funcs[index]()
+			_, writeFailed := err.(transferWriteError)
+			if cmd.token != "" && (writeFailed || db.IsTokenAuthFailure(err)) {
+				firstFailure.Do(func() { transferErr = err })
+			}
 		})
 
 		if err != nil {
@@ -150,7 +162,11 @@ func (cmd *Command) ProcessTransfer(conf *config.Config) {
 	}
 
 	wg.Wait()
+	if transferErr != nil {
+		return transferErr
+	}
 	logger.Info("transfer all old taosd metric success!!")
+	return nil
 }
 
 func (cmd *Command) TransferTaosdClusterInfo() error {
@@ -207,7 +223,7 @@ func (cmd *Command) TransferTaosdVnodesInfo() error {
 	return cmd.TransferTableToDst(sql, dstTable, 4)
 }
 
-func (cmd *Command) ProcessDrop(conf *config.Config) {
+func (cmd *Command) ProcessDrop(conf *config.Config) error {
 	var dropStableList = []string{
 		"log_dir",
 		"dnodes_info",
@@ -233,15 +249,23 @@ func (cmd *Command) ProcessDrop(conf *config.Config) {
 	for _, stable := range dropStableList {
 		if _, err := cmd.conn.Exec(ctx, "DROP STABLE IF EXISTS "+stable, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
 			logger.Errorf("drop stable %s, error:%s", stable, err)
+			if cmd.token != "" && db.IsTokenAuthFailure(err) {
+				return err
+			}
 			panic(err)
 		}
 	}
 	logger.Info("drop old taosd metric stables success!!")
+	return nil
 }
 
-func (cmd *Command) TransferDataToDest(data *db.Data, dstTable string, tagNum int) {
+// transferWriteError distinguishes a failed schemaless write from the SQL
+// read and DDL errors reported by the same transfer worker.
+type transferWriteError struct{ error }
+
+func (cmd *Command) TransferDataToDest(data *db.Data, dstTable string, tagNum int) error {
 	if len(data.Data) < 1 {
-		return
+		return nil
 	}
 
 	var buf bytes.Buffer
@@ -303,26 +327,31 @@ func (cmd *Command) TransferDataToDest(data *db.Data, dstTable string, tagNum in
 		buf.WriteString("\n")
 
 		if buf.Len() >= MAX_SQL_LEN {
-			if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-				logger.Tracef("buf:%v", buf.String())
-			}
-			if err := cmd.lineWriteBody(&buf); err != nil {
-				logger.Errorf("insert data error, msg:%s", err)
-				panic(err)
+			if err := cmd.writeTransferBatch(&buf); err != nil {
+				return err
 			}
 			buf.Reset()
 		}
 	}
 
 	if buf.Len() > 0 {
-		if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
-			logger.Tracef("buf:%v", buf.String())
-		}
-		if err := cmd.lineWriteBody(&buf); err != nil {
-			logger.Errorf("insert data error, msg:%s", err)
+		return cmd.writeTransferBatch(&buf)
+	}
+	return nil
+}
+
+func (cmd *Command) writeTransferBatch(buf *bytes.Buffer) error {
+	if logger.Logger.IsLevelEnabled(logrus.TraceLevel) {
+		logger.Tracef("buf:%v", buf.String())
+	}
+	if err := cmd.lineWriteBody(buf); err != nil {
+		logger.Errorf("insert data error, msg:%s", err)
+		if cmd.token == "" {
 			panic(err)
 		}
+		return transferWriteError{err}
 	}
+	return nil
 }
 
 // cluster_info
@@ -434,8 +463,9 @@ func (cmd *Command) TransferTableToDst(sql string, dstTable string, tagNum int) 
 			return err
 		}
 
-		// transfer data to new table, only this table need use insert statement
-		cmd.TransferDataToDest(data, dstTable, tagNum)
+		if err := cmd.TransferDataToDest(data, dstTable, tagNum); err != nil {
+			return err
+		}
 	}
 
 	logger.Info("transfer stable " + dstTable + " success!!")
@@ -456,10 +486,11 @@ func (cmd *Command) lineWriteBody(buf *bytes.Buffer) error {
 		Header:     header,
 		Host:       cmd.url.Host,
 	}
-	req.SetBasicAuth(cmd.username, cmd.password)
+	db.SetRequestAuth(req, cmd.username, cmd.password, cmd.token)
 
 	req.Body = io.NopCloser(buf)
 	resp, err := cmd.client.Do(req)
+	err = db.RedactBearerToken(err, cmd.token)
 	if err != nil {
 		logger.Errorf("writing metrics exception, msg:%s", err)
 		return err
@@ -468,7 +499,7 @@ func (cmd *Command) lineWriteBody(buf *bytes.Buffer) error {
 
 	if resp.StatusCode != http.StatusNoContent {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("unexpected status code %d:body:%s", resp.StatusCode, string(body))
+		return db.RedactBearerToken(fmt.Errorf("unexpected status code %d:body:%s", resp.StatusCode, string(body)), cmd.token)
 	}
 	return nil
 }

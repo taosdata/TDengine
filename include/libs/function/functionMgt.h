@@ -390,7 +390,10 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_FQ_TIME_BUCKET = 4500,
   // TIME_ALIGN forward fill (NEXT); not user-facing, injected by the planner.
   FUNCTION_TYPE_FILL_NEXT = 4600,
-  FUNCTION_TYPE_LOG2 = 4601,
+  // TIME_ALIGN linear interpolation (LINEAR); not user-facing, injected by the planner.
+  FUNCTION_TYPE_FILL_LINEAR = 4601,
+  // 4601 is FILL_LINEAR. LOG2 moves to the unused slot after BIN.
+  FUNCTION_TYPE_LOG2 = 4702,
   FUNCTION_TYPE_LOG10 = 4700,
   // Explicit ID keeps every pre-existing function ID stable; parser golden
   // plans embed those IDs and must not change when a new function is added.

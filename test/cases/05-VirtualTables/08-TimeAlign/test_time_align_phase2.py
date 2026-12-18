@@ -1435,20 +1435,19 @@ class TestTimeAlignPhase2:
         assert view_plan.count("Projection") == real_plan.count("Projection") + 1, \
             f"real plan:\n{real_plan}\nview plan:\n{view_plan}"
 
-    def test_next_hold_limit(self):
-        """A NEXT gap larger than the held-row limit fails the query.
+    def test_next_large_gap(self):
+        """A NEXT gap over one million rows has no fixed held-row cap.
 
         The first row has a value and every later row is NULL, so NEXT keeps
-        the whole table pending.  Once the stage exceeds its row cap the query
-        must fail with an out-of-memory error instead of growing without
-        bound.
+        the whole table pending until the input ends.  Without a fixed row cap
+        the query succeeds and returns one non-NULL NEXT value.
 
         Catalog:
             - VirtualTable
 
         Since: v3.5.0.0
 
-        Labels: virtual, time_align, phase2, memory, negative, ci
+        Labels: virtual, time_align, phase2, memory, ci
         """
         table = "t_biggap"
         tdSql.execute(f"drop table if exists {table}")
@@ -1466,9 +1465,13 @@ class TestTimeAlignPhase2:
         tdSql.query(f"select count(*) from {table}")
         tdSql.checkData(0, 0, rows)
         tdSql.execute(f"create view v_biggap as select ts, v from {table}")
-        tdSql.error(
-            "select ts, v_n from table(time_align(table v_biggap, TRUE, 'v:NEXT:_n'))",
-            0x80000102)
+        tdSql.query(
+            "select count(*), count(v_n) from table(time_align(table v_biggap, TRUE, 'v:NEXT:_n'))"
+        )
+        tdSql.checkRows(1)
+        assert tdSql.queryCols == 2
+        tdSql.checkData(0, 0, rows)
+        tdSql.checkData(0, 1, 1)
         tdSql.execute("drop view if exists v_biggap")
         tdSql.execute(f"drop table {table}")
 
@@ -1490,7 +1493,7 @@ class TestTimeAlignPhase2:
         """
         tdSql.error("select * from table(time_align(table st, 'site:NEXT:_a'))", PAR_INVALID_COLUMN)
         tdSql.error("select * from table(time_align(table t, 'ts:NEXT:_a'))", PAR_INVALID_COLUMN)
-        tdSql.error("select * from table(time_align(table t, 'v:LINEAR:_a'))", PAR_NOT_ALLOWED_FUNC)
+        tdSql.error("select * from table(time_align(table t, 'v:LINER:_a'))", PAR_NOT_ALLOWED_FUNC)
         tdSql.error("select v from table(time_align(table t, 'w:PREV:_p'))", PAR_INVALID_COLUMN)
         tdSql.error("select w from table(time_align(table vw, 'v:PREV:_p'))", PAR_INVALID_COLUMN)
         # A view's timestamp column is not emitted unless a definition names it

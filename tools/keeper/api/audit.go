@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -47,18 +48,21 @@ const MAX_DETAIL_LEN = 50000
 const maxEscapedDetailLen = 65531
 
 type Audit struct {
-	username  string
-	password  string
-	host      string
-	port      int
-	usessl    bool
-	conn      *db.Connector
-	db        string
-	dbOptions map[string]interface{}
-	token     string
+	username    string
+	password    string
+	host        string
+	port        int
+	usessl      bool
+	globalToken string
+	defaultDB   string
+	dbOptions   map[string]interface{}
 
-	inited bool
-	mu     sync.Mutex
+	initMu         sync.Mutex
+	cacheMu        sync.RWMutex
+	defaultDBReady bool
+	conn           *db.Connector
+	connDB         string
+	connToken      string
 }
 
 type AuditInfo struct {
@@ -91,13 +95,14 @@ type AuditInfoOld struct {
 
 func NewAudit(cfg *config.Config) *Audit {
 	audit := Audit{
-		username:  cfg.TDengine.Username,
-		password:  cfg.TDengine.Password,
-		host:      cfg.TDengine.Host,
-		port:      cfg.TDengine.Port,
-		usessl:    cfg.TDengine.Usessl,
-		db:        getAuditDBName(cfg),
-		dbOptions: cfg.Audit.Database.Options,
+		username:    cfg.TDengine.Username,
+		password:    cfg.TDengine.Password,
+		host:        cfg.TDengine.Host,
+		port:        cfg.TDengine.Port,
+		usessl:      cfg.TDengine.Usessl,
+		globalToken: cfg.TDengine.Token,
+		defaultDB:   getAuditDBName(cfg),
+		dbOptions:   cfg.Audit.Database.Options,
 	}
 	return &audit
 }
@@ -123,10 +128,11 @@ func (a *Audit) handleBatchFunc() gin.HandlerFunc {
 			logrus.Fields{config.ReqIDKey: qid},
 		)
 
-		if !a.prepareConnectionAndTable(c, auditLogger) {
+		conn, ok := a.prepareConnectionAndTable(c, auditLogger)
+		if !ok {
 			return
 		}
-		if a.conn == nil {
+		if conn == nil {
 			auditLogger.Error("no connection")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "no connection"})
 			return
@@ -158,7 +164,7 @@ func (a *Audit) handleBatchFunc() gin.HandlerFunc {
 			return
 		}
 
-		if err := handleBatchRecord(auditArray.Records, a.conn, qid); err != nil {
+		if err := handleBatchRecord(auditArray.Records, conn, qid); err != nil {
 			auditLogger.Errorf("process records error, error:%s", err)
 			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("process records error. %s", err)})
 			return
@@ -175,10 +181,11 @@ func (a *Audit) handleFunc() gin.HandlerFunc {
 			logrus.Fields{config.ReqIDKey: qid},
 		)
 
-		if !a.prepareConnectionAndTable(c, auditLogger) {
+		conn, ok := a.prepareConnectionAndTable(c, auditLogger)
+		if !ok {
 			return
 		}
-		if a.conn == nil {
+		if conn == nil {
 			auditLogger.Error("no connection")
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "no connection"})
 			return
@@ -221,7 +228,7 @@ func (a *Audit) handleFunc() gin.HandlerFunc {
 			sql = parseSqlOld(audit)
 		}
 
-		if _, err = a.conn.Exec(context.Background(), sql, qid); err != nil {
+		if _, err = conn.Exec(context.Background(), sql, qid); err != nil {
 			auditLogger.Errorf("save audit data error, sql:%s, error:%s", sql, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("save audit data error: %s", err)})
 			return
@@ -235,63 +242,82 @@ func (a *Audit) handleFunc() gin.HandlerFunc {
 // name here fails the request with a clear 400 instead of a confusing
 // connect error.
 var validAuditDBName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var errInvalidAuditColumnLength = errors.New("failed to get client_address column length")
 
-func (a *Audit) prepareConnectionAndTable(c *gin.Context, logger *logrus.Entry) bool {
-	db := c.Query("db")
-	token := c.Query("token")
-
-	isDefault := db == ""
-	if isDefault {
-		db = getAuditDBName(config.Conf)
-	} else if !validAuditDBName.MatchString(db) {
-		logger.Errorf("invalid audit db name: %q", db)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid db name"})
-		return false
+func (a *Audit) prepareConnectionAndTable(c *gin.Context, logger *logrus.Entry) (*db.Connector, bool) {
+	params, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid audit query"})
+		return nil, false
+	}
+	database := params.Get("db")
+	token := params.Get("token")
+	if token == "" {
+		token = a.globalToken
+	}
+	if err := db.ValidateBearerToken(token); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return nil, false
 	}
 
-	logger.Tracef("prepare audit connection for db: %s, token is empty: %v", db, token == "")
+	isDefault := database == ""
+	if isDefault {
+		database = a.defaultDB
+	} else if !validAuditDBName.MatchString(database) {
+		logger.Errorf("invalid audit db name: %q", database)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid db name"})
+		return nil, false
+	}
 
-	if !a.inited || db != a.db || token != a.token {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if !a.inited || db != a.db || token != a.token {
-			logger.Infof("create audit connection for db: %s", db)
+	if conn := a.cachedConnector(database, token, isDefault); conn != nil {
+		return conn, true
+	}
 
-			// Mark the cache unusable before rebuilding. The (db, token) pair
-			// is what the guard above treats as "what a.conn is", so without
-			// this a failed switch would look like a cache hit on the next
-			// identical request, which would then be written through the
-			// previous connection, into the previous database.
-			//
-			// The previous connector is deliberately left open rather than
-			// closed here: a concurrent request may already have read it into
-			// a local (the handlers do not hold a.mu while they write), and
-			// closing it would fail that request or hand it a nil. inited==false
-			// is what keeps it from being handed out again — it is only set
-			// back to true once a build for this key has succeeded.
-			a.inited = false
-			a.db = db
-			a.token = token
+	// The initialization lock serializes cache writers while DDL runs.
+	a.initMu.Lock()
+	defer a.initMu.Unlock()
+	if conn := a.cachedConnector(database, token, isDefault); conn != nil {
+		return conn, true
+	}
 
-			if isDefault {
-				if err := a.createDatabase(); err != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("create database error: %s", err)})
-					return false
-				}
-			}
-
-			if err := a.createConnect(); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("create connect error: %s", err)})
-				return false
-			}
-			if err := a.createSTable(); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("create stable error: %s", err)})
-				return false
-			}
-			a.inited = true
+	ctx := c.Request.Context()
+	if isDefault && !a.defaultDBReady {
+		if err := a.createDatabase(ctx); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("create database error: %s", err)})
+			return nil, false
+		}
+		a.cacheMu.Lock()
+		a.defaultDBReady = true
+		a.cacheMu.Unlock()
+		if conn := a.cachedConnector(database, token, isDefault); conn != nil {
+			return conn, true
 		}
 	}
-	return true
+
+	logger.Infof("create audit connection for db: %s", database)
+	conn, err := db.NewConnectorWithDbAndToken(a.username, a.password, token, a.host, a.port, database, a.usessl)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("create connect error: %s", err)})
+		return nil, false
+	}
+	if err := a.createSTable(ctx, conn); err != nil {
+		closeConn(conn)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("create stable error: %s", err)})
+		return nil, false
+	}
+	a.cacheMu.Lock()
+	a.conn, a.connDB, a.connToken = conn, database, token
+	a.cacheMu.Unlock()
+	return conn, true
+}
+
+func (a *Audit) cachedConnector(database, token string, isDefault bool) *db.Connector {
+	a.cacheMu.RLock()
+	defer a.cacheMu.RUnlock()
+	if (isDefault && !a.defaultDBReady) || a.connDB != database || a.connToken != token {
+		return nil
+	}
+	return a.conn
 }
 
 // handleDetails truncates details to the column width and escapes it for a
@@ -431,38 +457,22 @@ func getTableNameOld(audit AuditInfoOld) string {
 	return fmt.Sprintf("t_operations_%s", util.ToValidTableName(audit.ClusterID))
 }
 
-func (a *Audit) createConnect() error {
-	conn, err := db.NewConnectorWithDbAndTokenWithRetryForever(a.username, a.password, a.token, a.host, a.port, a.db, a.usessl)
+func (a *Audit) createDatabase(ctx context.Context) error {
+	conn, err := db.NewConnectorWithDbAndToken(a.username, a.password, a.globalToken, a.host, a.port, "", a.usessl)
 	if err != nil {
-		auditLogger.Errorf("create connect error, msg:%s", err)
 		return err
 	}
-	a.conn = conn
-	return nil
-}
+	defer closeConn(conn)
 
-func (a *Audit) createDatabase() error {
-	conn, err := db.NewConnectorWithRetryForever(a.username, a.password, a.host, a.port, a.usessl)
-	if err != nil {
-		auditLogger.Errorf("connect to database error, msg:%s", err)
-		return fmt.Errorf("connect to database error, msg:%s", err)
-	}
-	defer func() { _ = conn.Close() }()
 	sql := a.createDBSql()
 	auditLogger.Infof("create database, sql:%s", sql)
-	_, err = conn.ExecWithRetryForever(context.Background(), sql, util.GetQidOwn(config.Conf.InstanceID))
-	if err != nil {
-		auditLogger.Errorf("create database error, msg:%s", err)
-		return err
-	}
-	return nil
+	_, err = conn.ExecWithRetryForever(ctx, sql, util.GetQidOwn(config.Conf.InstanceID))
+	return err
 }
-
-var errNoConnection = errors.New("no connection")
 
 func (a *Audit) createDBSql() string {
 	var buf bytes.Buffer
-	buf.WriteString(fmt.Sprintf("create database if not exists %s precision 'ns' ", a.db))
+	buf.WriteString(fmt.Sprintf("create database if not exists %s precision 'ns' ", a.defaultDB))
 
 	for k, v := range a.dbOptions {
 		buf.WriteString(k)
@@ -478,27 +488,27 @@ func (a *Audit) createDBSql() string {
 	return buf.String()
 }
 
-func (a *Audit) createSTable() error {
-	if a.conn == nil {
-		auditLogger.Errorf("create stable operations error, msg:%v", errNoConnection)
-		return errNoConnection
-	}
+func (a *Audit) createSTable(ctx context.Context, conn *db.Connector) error {
 	createTableSql := "create stable if not exists operations " +
 		"(ts timestamp, user_name varchar(25), operation varchar(20), db varchar(65), " +
 		"resource varchar(193), client_address varchar(64), details varchar(50000), " +
 		"affected_rows bigint unsigned, `duration` double) " +
 		"tags (cluster_id varchar(64))"
-	_, err := a.conn.ExecWithRetryForever(context.Background(), createTableSql, util.GetQidOwn(config.Conf.InstanceID))
+	qid := util.GetQidOwn(config.Conf.InstanceID)
+	_, err := conn.ExecWithRetryForever(ctx, createTableSql, qid)
 	if err != nil {
 		auditLogger.Errorf("create stable operations error, msg:%s", err)
 		return err
 	}
-	return a.alterSTable()
+	return conn.RetryWithContext(ctx, qid, errInvalidAuditColumnLength, func() error {
+		// A failed response can still mean that an ALTER applied.
+		return a.alterSTable(ctx, conn)
+	})
 }
 
-func (a *Audit) alterSTable() error {
+func (a *Audit) alterSTable(ctx context.Context, conn *db.Connector) error {
 	checkSql := "desc operations"
-	result, err := a.conn.QueryWithRetryForever(context.Background(), checkSql, util.GetQidOwn(config.Conf.InstanceID))
+	result, err := conn.Query(ctx, checkSql, util.GetQidOwn(config.Conf.InstanceID))
 	if err != nil {
 		auditLogger.Errorf("desc stable operations error, msg:%v", err)
 		return err
@@ -517,7 +527,7 @@ func (a *Audit) alterSTable() error {
 				}
 			} else {
 				auditLogger.Errorf("unexpected type for client_address length: %T", row[2])
-				return fmt.Errorf("failed to get client_address column length")
+				return errInvalidAuditColumnLength
 			}
 		case "affected_rows":
 			needAlterAffectedRows = false
@@ -528,7 +538,7 @@ func (a *Audit) alterSTable() error {
 
 	execAlter := func(sql, msg string) error {
 		auditLogger.Info(msg)
-		_, err := a.conn.ExecWithRetryForever(context.Background(), sql, util.GetQidOwn(config.Conf.InstanceID))
+		_, err := conn.Exec(ctx, sql, util.GetQidOwn(config.Conf.InstanceID))
 		if err != nil {
 			auditLogger.Errorf("alter stable operations error, sql:%s, msg:%s", sql, err)
 			return err

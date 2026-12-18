@@ -16399,8 +16399,8 @@ static int32_t parseTimeAlignDuration(STranslateContext* pCxt, const char* pStar
 }
 
 // Parse one method segment.  Accepted forms: empty (default PREV), PREV, NEXT,
-// PREV(duration), NEXT(duration).  The parentheses are part of the method
-// segment and do not add a column-definition segment.
+// LINEAR, PREV(duration), NEXT(duration), LINEAR(duration).  The parentheses
+// are part of the method segment and do not add a column-definition segment.
 static int32_t parseTimeAlignMethod(STranslateContext* pCxt, const char* token, STimeAlignMethod* pResult) {
   pResult->method = ALIGN_METHOD_PREV;
   pResult->hasSpan = false;
@@ -16447,6 +16447,12 @@ static int32_t parseTimeAlignMethod(STranslateContext* pCxt, const char* token, 
                                      "Stream TIME_ALIGN supports PREV only");
     }
     pResult->method = ALIGN_METHOD_NEXT;
+  } else if (nameLen == 6 && 0 == strncasecmp(token, "LINEAR", 6)) {
+    if (inStreamTriggerClause(pCxt) || inStreamCalcClause(pCxt)) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_TRIGGER,
+                                     "Stream TIME_ALIGN supports PREV only");
+    }
+    pResult->method = ALIGN_METHOD_LINEAR;
   } else {
     return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
                                    "TIME_ALIGN: unknown method '%s'", token);
@@ -16692,6 +16698,10 @@ static int32_t buildTimeAlignCols(STranslateContext* pCxt, const STableMeta* pMe
     }
     STimeAlignMethod alignMethod = {0};
     PAR_ERR_JRET(parseTimeAlignMethod(pCxt, method, &alignMethod));
+    if (alignMethod.method == ALIGN_METHOD_LINEAR && rowOrder) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                     "TIME_ALIGN: LINEAR is not supported without a primary timestamp");
+    }
     if (strchr(suffix, ':') != NULL || strchr(suffix, ';') != NULL) {
       return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
                                      "TIME_ALIGN: suffix must not contain ':' or ';'");
@@ -16863,6 +16873,10 @@ static int32_t buildTimeAlignColsForTempTable(STranslateContext* pCxt, SNodeList
     }
     STimeAlignMethod alignMethod = {0};
     PAR_ERR_JRET(parseTimeAlignMethod(pCxt, method, &alignMethod));
+    if (alignMethod.method == ALIGN_METHOD_LINEAR) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_ALLOWED_FUNC,
+                                     "TIME_ALIGN: LINEAR is not supported for view input");
+    }
     if (strchr(suffix, ':') != NULL || strchr(suffix, ';') != NULL) {
       return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
                                      "TIME_ALIGN: suffix must not contain ':' or ';'");

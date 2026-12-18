@@ -16,6 +16,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -77,4 +78,31 @@ func TestInitTDengine_SkipVerifyFromEnv(t *testing.T) {
 	initTDengine()
 
 	assert.Equal(t, false, viper.GetBool("tdengine.skipVerify"))
+}
+
+func TestInitTDengine_BearerTokenPrecedence(t *testing.T) {
+	oldFlags := pflag.CommandLine
+	t.Cleanup(func() {
+		pflag.CommandLine = oldFlags
+		viper.Reset()
+	})
+	viper.Reset()
+	pflag.CommandLine = pflag.NewFlagSet("test", pflag.ExitOnError)
+	initTDengine()
+	assert.NoError(t, viper.BindPFlags(pflag.CommandLine))
+	t.Setenv("TAOS_KEEPER_TDENGINE_TOKEN", "")
+	assert.Empty(t, viper.GetString("tdengine.token"))
+
+	viper.SetConfigType("toml")
+	assert.NoError(t, viper.ReadConfig(strings.NewReader("[tdengine]\ntoken = \"file-token\"\n")))
+	assert.Equal(t, "file-token", viper.GetString("tdengine.token"))
+	t.Setenv("TAOS_KEEPER_TDENGINE_TOKEN", "env-token")
+	assert.Equal(t, "env-token", viper.GetString("tdengine.token"))
+	assert.NoError(t, pflag.CommandLine.Parse([]string{"--tdengine.token=flag-token"}))
+	assert.Equal(t, "flag-token", viper.GetString("tdengine.token"))
+	var cfg Config
+	assert.NoError(t, viper.Unmarshal(&cfg))
+	assert.Contains(t, fmt.Sprintf("%+v", &cfg), "[REDACTED]")
+	assert.NotContains(t, fmt.Sprintf("%+v", &cfg), "flag-token")
+	assert.NotContains(t, fmt.Sprintf("%#v", cfg.TDengine), "flag-token")
 }

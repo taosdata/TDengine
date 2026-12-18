@@ -1033,7 +1033,8 @@ static int32_t doIngroupLimitOffset(SLimitInfo* pLimitInfo, uint64_t groupId, SS
 static bool projectExprIsFillFunc(const SExprInfo* pExpr) {
   if (pExpr == NULL || pExpr->pExpr == NULL || QUERY_NODE_FUNCTION != pExpr->pExpr->nodeType) return false;
   const char* name = pExpr->pExpr->_function.functionName;
-  return strcmp(name, "fill_forward") == 0 || strcmp(name, "fill_next") == 0;
+  return strcmp(name, "fill_forward") == 0 || strcmp(name, "fill_next") == 0 ||
+         strcmp(name, "fill_linear") == 0;
 }
 
 // TIME_ALIGN projection host: all non-fill projections are pass-through
@@ -1116,18 +1117,27 @@ static int32_t createProjectAlignHost(SProjectOperatorInfo* pInfo, SExprInfo* pE
     pCol->type.bytes = pExpr->base.resSchema.bytes;
     pCol->type.precision = pExpr->base.resSchema.precision;
     pCol->type.scale = pExpr->base.resSchema.scale;
-    pCol->method = (strcmp(pExpr->pExpr->_function.functionName, "fill_next") == 0) ? ALIGN_METHOD_NEXT
-                                                                                   : ALIGN_METHOD_PREV;
+    const char* funcName = pExpr->pExpr->_function.functionName;
+    bool        isLinear = strcmp(funcName, "fill_linear") == 0;
+    if (isLinear) {
+      pCol->method = ALIGN_METHOD_LINEAR;
+    } else if (strcmp(funcName, "fill_next") == 0) {
+      pCol->method = ALIGN_METHOD_NEXT;
+    } else {
+      pCol->method = ALIGN_METHOD_PREV;
+    }
     tstrncpy(pCol->name, pExpr->base.resSchema.name, TSDB_COL_NAME_LEN);
 
-    // Optional time-range parameter: the planner appended
-    // (ts, spanValue, spanUnit, tzName, mono) to the fill expression.
+    // Time-range parameter: the planner appended
+    // (ts, spanValue, spanUnit, tzName, mono) to the fill expression.  LINEAR
+    // always carries it (spanUnit 0 = no duration limit); for PREV/NEXT it is
+    // present only with a duration.
     if (pExpr->base.numOfParams == 6 && pExpr->base.pParam[1].type == FUNC_PARAM_TYPE_COLUMN &&
         pExpr->base.pParam[1].pCol != NULL && pExpr->base.pParam[2].type == FUNC_PARAM_TYPE_VALUE &&
         pExpr->base.pParam[3].type == FUNC_PARAM_TYPE_VALUE) {
-      pCol->hasSpan = true;
       pCol->spanValue = pExpr->base.pParam[2].param.i;
       pCol->spanUnit = (int8_t)pExpr->base.pParam[3].param.i;
+      pCol->hasSpan = isLinear ? (pCol->spanUnit != 0) : true;
 
       if (!spanFound) {
         spanFound = true;

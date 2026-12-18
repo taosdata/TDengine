@@ -47,7 +47,17 @@ func Init() (*http.Server, func()) {
 
 	if len(conf.Transfer) > 0 || len(conf.Drop) > 0 {
 		cmd := cmd.NewCommand(conf)
-		cmd.Process(conf)
+		if err := cmd.Process(conf); err != nil {
+			if conf.Drop != "" {
+				logger.Errorf("drop old taosd metric stables failed: %v", err)
+			} else {
+				logger.Errorf("transfer old taosd metric failed: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			log.Close(ctx)
+			cancel()
+			os.Exit(1)
+		}
 		os.Exit(0)
 		return nil, nil
 	}
