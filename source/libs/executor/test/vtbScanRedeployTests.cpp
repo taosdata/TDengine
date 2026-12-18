@@ -55,7 +55,7 @@ extern "C" int32_t virtualScanTestLoadNextBlock(SOperatorInfo *pOperator, bool c
 extern "C" int32_t virtualScanTestLoadNextParamBlock(SOperatorInfo *pOperator, bool canBorrow, int32_t *pOutputSlotIds,
                                                      int32_t numOutputSlotIds, SSDataBlock **ppBlock);
 extern "C" int32_t virtualScanTestMergeStableRows(SSortHandle *sort, int32_t outputTsSlot, SSDataBlock *output,
-                                                  SArray *refGroups, bool switchChild);
+                                                  SArray *refGroups, bool switchChild, int32_t outputOrder);
 extern "C" int32_t virtualScanTestReleaseSourceAtLimit(SOperatorInfo *pSource, SSDataBlock *pOutput,
                                                        bool *pReachedEof);
 extern "C" int32_t virtualScanTestResolveSourceSlot(bool pruned, int32_t index, int32_t carriedSlot);
@@ -580,7 +580,8 @@ static void checkStableTimestampMerge(StableInput layout) {
     return TSDB_CODE_SUCCESS;
   }, nullptr, nullptr);
   ASSERT_EQ(0, tsortOpen(handle));
-  ASSERT_EQ(0, virtualScanTestMergeStableRows(handle, 1, output.get(), groups.get(), layout == StableInput::NextChild));
+  ASSERT_EQ(0, virtualScanTestMergeStableRows(handle, 1, output.get(), groups.get(),
+                                              layout == StableInput::NextChild, TSDB_ORDER_ASC));
   ASSERT_EQ(2, output->info.rows);
   auto *outSecondary = static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 0));
   auto *outPrimary = static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 1));
@@ -616,6 +617,69 @@ TEST(VtbStableMergeTest, SharedTimestampIgnoresPrecisionInSlotLookup) {
 
 TEST(VtbStableMergeTest, NextChildDoesNotInheritSharedSlots) {
   checkStableTimestampMerge(StableInput::NextChild);
+}
+
+TEST(VtbStableMergeTest, DescendingSameTimestampKeepsNewestNonNullValuePerColumn) {
+  VirtualScanSortTempDir directory;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, directory.code);
+
+  SSDataBlock *rawInput = nullptr;
+  ASSERT_EQ(0, createDataBlock(&rawInput));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> input(rawInput, blockDataDestroy);
+  SColumnInfoData tsColumn = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1);
+  tsColumn.info.slotId = 0;
+  ASSERT_EQ(0, blockDataAppendColInfo(input.get(), &tsColumn));
+  SColumnInfoData valueColumn = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 2);
+  valueColumn.info.slotId = 1;
+  ASSERT_EQ(0, blockDataAppendColInfo(input.get(), &valueColumn));
+  ASSERT_EQ(0, blockDataEnsureCapacity(input.get(), 2));
+  auto *timestamps = static_cast<SColumnInfoData *>(taosArrayGet(input->pDataBlock, 0));
+  auto *values = static_cast<SColumnInfoData *>(taosArrayGet(input->pDataBlock, 1));
+  int64_t timestamp = 1000;
+  // DESC precision collapse: the newer source row arrives first and its value
+  // must win over the older source row at the same virtual timestamp.
+  int32_t newerValue = 200;
+  int32_t olderValue = 100;
+  ASSERT_EQ(0, colDataSetVal(timestamps, 0, reinterpret_cast<char *>(&timestamp), false));
+  ASSERT_EQ(0, colDataSetVal(values, 0, reinterpret_cast<char *>(&newerValue), false));
+  ASSERT_EQ(0, colDataSetVal(timestamps, 1, reinterpret_cast<char *>(&timestamp), false));
+  ASSERT_EQ(0, colDataSetVal(values, 1, reinterpret_cast<char *>(&olderValue), false));
+  input->info.rows = 2;
+
+  SSDataBlock *rawOutput = nullptr;
+  ASSERT_EQ(0, createOneDataBlock(input.get(), false, &rawOutput));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> output(rawOutput, blockDataDestroy);
+  ASSERT_EQ(0, blockDataEnsureCapacity(output.get(), 2));
+
+  using ArrayPtr = std::unique_ptr<SArray, decltype(&taosArrayDestroy)>;
+  ArrayPtr keys(taosArrayInit(1, sizeof(SBlockOrderInfo)), taosArrayDestroy);
+  ASSERT_NE(nullptr, keys.get());
+  SBlockOrderInfo order{};
+  order.order = TSDB_ORDER_DESC;
+  order.slotId = 0;
+  ASSERT_NE(nullptr, taosArrayPush(keys.get(), &order));
+  SSortHandle *handle = nullptr;
+  ASSERT_EQ(0, tsortCreateSortHandle(keys.get(), SORT_MULTISOURCE_TS_MERGE, 1024, 2, input.get(), "vtb-desc-merge",
+                                     0, 0, 0, &handle));
+  std::unique_ptr<SSortHandle, decltype(&tsortDestroySortHandle)> sort(handle, tsortDestroySortHandle);
+  SSDataBlock *next = input.get();
+  auto *source = static_cast<SSortSource *>(taosMemoryCalloc(1, sizeof(SSortSource)));
+  ASSERT_NE(nullptr, source);
+  source->param = &next;
+  source->onlyRef = true;
+  ASSERT_EQ(0, tsortAddSource(handle, source));
+  tsortSetFetchRawDataFp(handle, [](void *param, SSDataBlock **block) -> int32_t {
+    auto **pending = static_cast<SSDataBlock **>(param);
+    *block = *pending;
+    *pending = nullptr;
+    return TSDB_CODE_SUCCESS;
+  }, nullptr, nullptr);
+  ASSERT_EQ(0, tsortOpen(handle));
+  ASSERT_EQ(0, virtualScanTestMergeStableRows(handle, 0, output.get(), nullptr, false, TSDB_ORDER_DESC));
+  ASSERT_EQ(1, output->info.rows);
+  auto *outValue = static_cast<SColumnInfoData *>(taosArrayGet(output->pDataBlock, 1));
+  ASSERT_FALSE(colDataIsNull_s(outValue, 0));
+  EXPECT_EQ(newerValue, *reinterpret_cast<int32_t *>(colDataGetData(outValue, 0)));
 }
 
 class VtbTimeAlignLifetimeTest : public testing::TestWithParam<bool> {

@@ -2906,6 +2906,14 @@ static void setVtableScanPrecisions(STableScanInfo* pInfo, const SOrgTbInfo* pOr
   pInfo->outputTsPrecision = pOrgTbInfo->dstPrecision;
 }
 
+static void disableVtableLastTailForPrecisionCollapse(STableScanInfo* pInfo) {
+  if (pInfo->srcPrecision > pInfo->vtablePrecision ||
+      pInfo->srcPrecision > TSDB_TIME_PRECISION_NANO) {
+    pInfo->base.cond.lastScanType = LAST_SCAN_NONE;
+    pInfo->base.cond.allowLastScanTail = false;
+  }
+}
+
 static bool vtableScanNeedsColumn(const SOperatorInfo* pOperator, col_id_t colId) {
   const STableScanInfo* pInfo = pOperator->info;
   // Only batch virtual-stable scans save the template columns in orgCond.
@@ -2963,6 +2971,24 @@ static void convertVtableScanWindow(STableScanInfo* info, bool aligned) {
   if (window->ekey != TSKEY_MIN && window->ekey != TSKEY_MAX) {
     window->ekey = aligned ? convertTimeAlignBound(window->ekey, from, to, true)
                            : convertVtableScanBound(window->ekey, from, to, true);
+  }
+}
+
+static void advanceVtableContinuationWindow(STableScanInfo* pInfo, const STimeWindow* prev, bool aligned) {
+  bool desc = pInfo->base.cond.order == TSDB_ORDER_DESC;
+  if (desc) {
+    pInfo->base.cond.twindows.ekey = prev->ekey == TSKEY_MIN ? TSKEY_MIN : prev->ekey - 1;
+  } else {
+    pInfo->base.cond.twindows.skey = prev->ekey == TSKEY_MAX ? TSKEY_MAX : prev->ekey + 1;
+  }
+  if (aligned) {
+    convertVtableScanWindow(pInfo, true);
+  } else if (pInfo->srcPrecision <= TSDB_TIME_PRECISION_NANO && pInfo->vtablePrecision <= TSDB_TIME_PRECISION_NANO &&
+             pInfo->srcPrecision != pInfo->vtablePrecision) {
+    int64_t* pBound = desc ? &pInfo->base.cond.twindows.ekey : &pInfo->base.cond.twindows.skey;
+    if (TSKEY_MIN != *pBound && TSKEY_MAX != *pBound) {
+      *pBound = convertVtableScanBound(*pBound, pInfo->vtablePrecision, pInfo->srcPrecision, desc);
+    }
   }
 }
 
@@ -3242,6 +3268,7 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
   const STableScanPhysiNode* scan = pOperator->pPhyNode;
   bool                       streamAlign = scan->alignSourceRange && pTaskInfo->pStreamRuntimeInfo;
   setVtableScanPrecisions(pInfo, pOrgTbInfo);
+  disableVtableLastTailForPrecisionCollapse(pInfo);
   if (pTaskInfo->pStreamRuntimeInfo && !streamAlign && scan->scanSeq[0] + scan->scanSeq[1] == 1) {
     if (isNewTable) {
       // A live rebind can invalidate the precision checked when FIRST was
@@ -3802,6 +3829,7 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
     QUERY_CHECK_CODE(code, lino, _return);
   }
   setVtableScanPrecisions(pInfo, pOrgTbInfo);
+  disableVtableLastTailForPrecisionCollapse(pInfo);
   void** reader = taosHashGet(pInfo->readerCache, &pUid, sizeof(pUid));
   bool continueCachedReader = false;
   if (state && state->phase != ALIGN_BEFORE_SEED) {
@@ -3821,25 +3849,10 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
       pInfo->base.cond.twindows = savedReaderState.window;
       continueCachedReader = true;
     } else {
-      pInfo->base.cond.twindows.skey = pParam->window.ekey == TSKEY_MAX ? TSKEY_MAX : pParam->window.ekey + 1;
-      if (pInfo->srcPrecision <= TSDB_TIME_PRECISION_NANO &&
-          pInfo->vtablePrecision <= TSDB_TIME_PRECISION_NANO &&
-          pInfo->srcPrecision != pInfo->vtablePrecision &&
-          TSKEY_MIN != pInfo->base.cond.twindows.skey && TSKEY_MAX != pInfo->base.cond.twindows.skey) {
-        pInfo->base.cond.twindows.skey =
-            convertVtableScanBound(pInfo->base.cond.twindows.skey, pInfo->vtablePrecision, pInfo->srcPrecision, false);
-      }
+      advanceVtableContinuationWindow(pInfo, &pParam->window, false);
     }
   } else {
-    pInfo->base.cond.twindows.skey = pParam->window.ekey == TSKEY_MAX ? TSKEY_MAX : pParam->window.ekey + 1;
-    if (streamAlign) {
-      convertVtableScanWindow(pInfo, true);
-    } else if (pInfo->srcPrecision <= TSDB_TIME_PRECISION_NANO && pInfo->vtablePrecision <= TSDB_TIME_PRECISION_NANO &&
-               pInfo->srcPrecision != pInfo->vtablePrecision && TSKEY_MIN != pInfo->base.cond.twindows.skey &&
-               TSKEY_MAX != pInfo->base.cond.twindows.skey) {
-      pInfo->base.cond.twindows.skey =
-          convertVtableScanBound(pInfo->base.cond.twindows.skey, pInfo->vtablePrecision, pInfo->srcPrecision, false);
-    }
+    advanceVtableContinuationWindow(pInfo, &pParam->window, streamAlign);
   }
   if (continueCachedReader) {
     pInfo->scanTimes = savedReaderState.scanTimes;
