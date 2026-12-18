@@ -62,6 +62,7 @@ Usage of taoskeeper:
       --tdengine.password string                     TDengine server's password. Env "TAOS_KEEPER_TDENGINE_PASSWORD" (default "taosdata")
       --tdengine.port int                            TDengine REST server(taosAdapter)'s port. Env "TAOS_KEEPER_TDENGINE_PORT" (default 6041)
       --tdengine.skipVerify                          Skip TDengine server TLS certificate verification, default true for compatibility. Set false to verify the server certificate. Env "TAOS_KEEPER_TDENGINE_SKIPVERIFY" (default true)
+      --tdengine.token string                        TDengine token. Env "TAOS_KEEPER_TDENGINE_TOKEN"
       --tdengine.username string                     TDengine server's username. Env "TAOS_KEEPER_TDENGINE_USERNAME" (default "root")
       --tdengine.usessl                              TDengine server use ssl or not. Env "TAOS_KEEPER_TDENGINE_USESSL"
       --transfer string                              run taoskeeper in command mode, only support old_taosd_metric. transfer old metrics data to new tables and exit
@@ -75,10 +76,10 @@ If no configuration file is specified, taosKeeper will use the default configura
 If neither a taosKeeper configuration file is specified nor does `/etc/taos/taoskeeper.toml` exist, the default configuration will be used.
 
 :::note
-If the password of the database user configured here is changed, update `[tdengine]` `username` and
-`password` (or the `--tdengine.username` / `--tdengine.password` command-line options) and restart taosKeeper.
-Otherwise taosKeeper cannot write monitoring data and the Explorer monitoring page shows missing data. For the
-full checklist, see [Password Change Impact and Remediation](../../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md).
+If taosKeeper uses a username and password, update the credentials in the configuration source it uses after
+changing the database user's password, then restart taosKeeper. If it keeps using the old password, taosKeeper
+cannot write monitoring data and the Explorer monitoring page shows missing data. For the full checklist, see
+[Password Change Impact and Remediation](../../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md).
 :::
 
 Below is an example of the configuration file:
@@ -103,6 +104,8 @@ host = "127.0.0.1"
 port = 6041
 username = "root"
 password = "taosdata"
+# TDengine Enterprise token. Leave empty to use username and password.
+token = ""
 usessl = false
 
 # Skip TDengine server TLS certificate verification when usessl is true.
@@ -112,13 +115,6 @@ usessl = false
 # SSL_CERT_FILE/SSL_CERT_DIR to the CA file), otherwise connections will fail
 # with x509 errors when the server uses a self-signed or internal-CA certificate.
 skipVerify = true
-
-:::note
-If the password of the database user configured here is changed, update `[tdengine]` `username` and
-`password` (or the `--tdengine.username` / `--tdengine.password` command-line options) and restart taosKeeper.
-Otherwise taosKeeper cannot write monitoring data and the Explorer monitoring page shows missing data. For the
-full checklist, see [Password Change Impact and Remediation](../../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md).
-:::
 
 [metrics]
 # Metrics prefix in metrics names.
@@ -181,6 +177,8 @@ monitorFqdn localhost # FQDN for taoskeeper service
 For details on TDengine monitoring configuration, please refer to: [TDengine Monitoring Configuration](../02-operations/05-monitor.md).
 
 Enterprise Edition taosKeeper can also receive audit logs reported by `taosd` (separate from monitoring metrics written to the `log` database). The configuration sections are `[audit]` / `[audit.database]` (default database name `audit`; older docs used `auditDB` for `audit.database.name`). For the full persistence path, `auditSaveInSelf`, operation levels, and table schema, see [Audit and Compliance](../../11-security-guide/07-audit-and-compliance.md).
+
+For audit writes, taosKeeper uses the request token if present. Otherwise, it uses the token configured in `[tdengine]`. If both tokens are empty, it uses the configured username and password.
 
 <Tabs>
 <TabItem label="Linux" value="linux">
