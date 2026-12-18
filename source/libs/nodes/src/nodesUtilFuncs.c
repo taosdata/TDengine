@@ -5060,7 +5060,70 @@ int32_t nodesSetValueNodeValueExt(SValueNode* pNode, void* value, bool* needFree
   return TSDB_CODE_SUCCESS;
 }
 
+static char* nodesBinaryDatumToSql(const SValueNode* pNode) {
+  int8_t type = pNode->node.resType.type;
+  bool blob = IS_STR_DATA_BLOB(type);
+  int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+  int32_t capacity = pNode->node.resType.bytes;
+  int32_t limit = blob ? TSDB_MAX_BLOB_LEN : TSDB_MAX_BINARY_LEN;
+  if (pNode->datum.p == NULL || capacity < header || capacity > limit || IS_VAL_UNSET(pNode->flag)) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  uint32_t len = blob ? blobDataLen(pNode->datum.p) : varDataLen(pNode->datum.p);
+  if (len > (uint32_t)(capacity - header) || (type == TSDB_DATA_TYPE_NCHAR && len % TSDB_NCHAR_SIZE != 0)) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+
+  const unsigned char* data = (const unsigned char*)(blob ? blobDataVal(pNode->datum.p)
+                                                          : varDataVal(pNode->datum.p));
+  char* converted = NULL;
+  if (type == TSDB_DATA_TYPE_NCHAR) {
+    converted = taosMemoryCalloc(1, (size_t)len + 1);
+    if (converted == NULL) return NULL;
+    int32_t convertedLen = taosUcs4ToMbs((TdUcs4*)data, len, converted, pNode->charsetCxt);
+    if (convertedLen < 0) {
+      taosMemoryFree(converted);
+      return NULL;
+    }
+    data = (const unsigned char*)converted;
+    len = convertedLen;
+  }
+
+  const char* prefix = type == TSDB_DATA_TYPE_VARBINARY ? "X'" : "CAST(X'";
+  char suffix[64] = "'";
+  if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR) {
+    int32_t width = capacity - header;
+    if (type == TSDB_DATA_TYPE_NCHAR) width /= TSDB_NCHAR_SIZE;
+    (void)snprintf(suffix, sizeof(suffix), "' AS %s(%d))",
+                   type == TSDB_DATA_TYPE_NCHAR ? "NCHAR" : "VARCHAR", TMAX(width, 1));
+  } else if (blob) {
+    (void)snprintf(suffix, sizeof(suffix), "' AS %s)",
+                   type == TSDB_DATA_TYPE_BLOB ? "BLOB" : "MEDIUMBLOB");
+  }
+
+  size_t prefixLen = strlen(prefix);
+  size_t suffixLen = strlen(suffix);
+  size_t size = prefixLen + (size_t)len * 2 + suffixLen + 1;
+  char* result = taosMemoryMalloc(size);
+  if (result != NULL) {
+    memcpy(result, prefix, prefixLen);
+    int32_t code = taosHexEncode(data, result + prefixLen, len, len * 2 + 1);
+    if (code != TSDB_CODE_SUCCESS) {
+      taosMemoryFree(result);
+      result = NULL;
+      terrno = code;
+    } else {
+      memcpy(result + prefixLen + (size_t)len * 2, suffix, suffixLen + 1);
+    }
+  }
+  taosMemoryFree(converted);
+  return result;
+}
+
 char* nodesGetStrValueFromNode(SValueNode* pNode) {
+  if (nodesIsBinaryLiteralDatum(pNode)) return nodesBinaryDatumToSql(pNode);
   switch (pNode->node.resType.type) {
     case TSDB_DATA_TYPE_NULL: {
       return tstrdup("NULL");
@@ -5888,6 +5951,24 @@ bool nodesExprHasCorrelation(SNode* pNode) {
   return found;
 }
 
+static EDealRes hasBinaryLiteral(SNode* pNode, void* pContext) {
+  if ((nodeType(pNode) == QUERY_NODE_VALUE &&
+       (((SValueNode*)pNode)->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT))) ||
+      (nodeType(pNode) == QUERY_NODE_OPERATOR &&
+        (((SOperatorNode*)pNode)->flag &
+         (OPERATOR_FLAG_BINARY_LITERAL_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_RESULT)))) {
+    *(bool*)pContext = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+bool nodesExprHasBinaryLiteral(SNode* pNode) {
+  bool found = false;
+  nodesWalkExpr(pNode, hasBinaryLiteral, &found);
+  return found;
+}
+
 bool nodesExprsHasCorrelation(SNodeList* pList) {
   bool found = false;
   nodesWalkExprs(pList, hasCorrelation, &found);
@@ -6013,6 +6094,7 @@ int32_t nodesValueNodeToVariant(const SValueNode* pNode, SVariant* pVal) {
       memcpy(pVal->pz, pNode->datum.p, pVal->nLen);
       break;
     case TSDB_DATA_TYPE_BLOB:
+    case TSDB_DATA_TYPE_MEDIUMBLOB:
       // Keep the BLOBSTR_HEADER_SIZE prefix.  Consumers read the length out of the buffer
       // itself (colDataSetVal -> getDataLen -> blobDataTLen), so storing the bare payload
       // here made them interpret the payload's first 4 bytes as a length and copy from a

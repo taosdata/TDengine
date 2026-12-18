@@ -1025,6 +1025,40 @@ static int32_t submitReqToMsg(int32_t vgId, SSubmitReq2* pReq, void** pData, int
   return code;
 }
 
+static bool inserterSchemaHasBlob(const STSchema* pSchema) {
+  for (int32_t i = 0; i < pSchema->numOfCols; ++i) {
+    if (IS_STR_DATA_BLOB(pSchema->columns[i].type)) return true;
+  }
+  return false;
+}
+
+static int32_t inserterAppendBlobValue(SArray* pVals, const SColumnInfoData* pData, const STColumn* pColumn,
+                                       int32_t row) {
+  if (pData->info.type != pColumn->type) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  SColVal value = COL_VAL_NULL(pColumn->colId, pColumn->type);
+  if (!colDataIsNull_s(pData, row)) {
+    void* data = colDataGetVarData(pData, row);
+    SValue datum = {.type = pColumn->type, .nData = blobDataLen(data), .pData = blobDataVal(data)};
+    value = COL_VAL_VALUE(pColumn->colId, datum);
+  }
+  return taosArrayPush(pVals, &value) == NULL ? terrno : TSDB_CODE_SUCCESS;
+}
+
+static int32_t inserterBuildRow(SArray* pVals, const STSchema* pSchema, SSubmitTbData* pData, bool hasBlob) {
+  SRow* pRow = NULL;
+  SRowBuildScanInfo sinfo = {.hasBlob = hasBlob, .scanType = ROW_BUILD_UPDATE};
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (hasBlob) {
+    if (pData->pBlobSet == NULL) code = tBlobSetCreate(1024, 0, &pData->pBlobSet);
+    if (code == TSDB_CODE_SUCCESS) code = tRowBuildWithBlob(pVals, pSchema, &pRow, pData->pBlobSet, &sinfo);
+  } else {
+    code = tRowBuild(pVals, pSchema, &pRow, &sinfo);
+  }
+  if (code == TSDB_CODE_SUCCESS && taosArrayPush(pData->aRowP, &pRow) == NULL) code = terrno;
+  if (code != TSDB_CODE_SUCCESS) taosMemoryFree(pRow);
+  return code;
+}
+
 int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHash, const SSDataBlock* pDataBlock,
                                    const STSchema* pTSchema, int64_t uid, int32_t vgId, tb_uid_t suid) {
   SArray* pVals = NULL;
@@ -1036,6 +1070,7 @@ int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHa
 
   int32_t colNum = taosArrayGetSize(pDataBlock->pDataBlock);
   int32_t rows = pDataBlock->info.rows;
+  bool hasBlob = inserterSchemaHasBlob(pTSchema);
 
   if (!pTagVals && !(pTagVals = taosArrayInit(colNum, sizeof(STagVal)))) {
     goto _end;
@@ -1313,8 +1348,15 @@ int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHa
           break;
         }
         case TSDB_DATA_TYPE_BLOB:
+        case TSDB_DATA_TYPE_MEDIUMBLOB: {
+          terrno = inserterAppendBlobValue(pVals, pColInfoData, pCol, j);
+          if (terrno != TSDB_CODE_SUCCESS) {
+            tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
+            goto _end;
+          }
+          break;
+        }
         case TSDB_DATA_TYPE_JSON:
-        case TSDB_DATA_TYPE_MEDIUMBLOB:
           qError("the column type %" PRIi16 " is defined but not implemented yet", pColInfoData->info.type);
           terrno = TSDB_CODE_APP_ERROR;
           tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
@@ -1362,18 +1404,14 @@ int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHa
       }
     }
 
-    SRow* pRow = NULL;
-    SRowBuildScanInfo sinfo = {0};
-    if ((terrno = tRowBuild(pVals, pTSchema, &pRow, &sinfo)) < 0) {
-      tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
-      goto _end;
-    }
-    if (NULL == taosArrayPush(tbData.aRowP, &pRow)) {
+    terrno = inserterBuildRow(pVals, pTSchema, &tbData, hasBlob);
+    if (terrno != TSDB_CODE_SUCCESS) {
       tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
       goto _end;
     }
 
     if (NULL == taosArrayPush(pReq->aSubmitTbData, &tbData)) {
+      tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
       goto _end;
     }
   }
@@ -1391,6 +1429,7 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
   SArray*      pVals = NULL;
   SArray*      pTagVals = NULL;
   SArray*      pTagNames = NULL;
+  SSubmitTbData tbData = {0};
   int32_t      numOfBlks = 0;
   char*        tableName = NULL;
   int32_t      code = 0, lino = 0;
@@ -1410,7 +1449,6 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
   int32_t colNum = taosArrayGetSize(pDataBlock->pDataBlock);
   int32_t rows = pDataBlock->info.rows;
 
-  SSubmitTbData tbData = {0};
   if (!(tbData.aRowP = taosArrayInit(rows, sizeof(SRow*)))) {
     goto _end;
   }
@@ -1419,19 +1457,18 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
   tbData.sver = pTSchema->version;
 
   if (!pVals && !(pVals = taosArrayInit(colNum, sizeof(SColVal)))) {
-    taosArrayDestroy(tbData.aRowP);
     goto _end;
   }
 
   if (pInserter->isStbInserter) {
     if (!pTagVals && !(pTagVals = taosArrayInit(colNum, sizeof(STagVal)))) {
-      taosArrayDestroy(tbData.aRowP);
       goto _end;
     }
   }
 
   int64_t lastTs = TSKEY_MIN;
   bool    needSortMerge = false;
+  bool    hasBlob = inserterSchemaHasBlob(pTSchema);
 
   for (int32_t j = 0; j < rows; ++j) {  // iterate by row
     taosArrayClear(pVals);
@@ -1636,7 +1673,11 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
           break;
         }
         case TSDB_DATA_TYPE_BLOB:
-        case TSDB_DATA_TYPE_MEDIUMBLOB:
+        case TSDB_DATA_TYPE_MEDIUMBLOB: {
+          terrno = inserterAppendBlobValue(pVals, pColInfoData, pCol, j);
+          if (terrno != TSDB_CODE_SUCCESS) goto _end;
+          break;
+        }
         case TSDB_DATA_TYPE_JSON:
           qError("the column type %" PRIi16 " is defined but not implemented yet", pColInfoData->info.type);
           terrno = TSDB_CODE_APP_ERROR;
@@ -1680,27 +1721,24 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
       }
     }
 
-    SRow*             pRow = NULL;
-    SRowBuildScanInfo sinfo = {0};
-    if ((terrno = tRowBuild(pVals, pTSchema, &pRow, &sinfo)) < 0) {
-      tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
-      goto _end;
-    }
-    if (NULL == taosArrayPush(tbData.aRowP, &pRow)) {
-      goto _end;
-    }
+    terrno = inserterBuildRow(pVals, pTSchema, &tbData, hasBlob);
+    if (terrno != TSDB_CODE_SUCCESS) goto _end;
   }
 
   if (needSortMerge) {
-    if ((tRowSort(tbData.aRowP) != TSDB_CODE_SUCCESS) ||
-        (terrno = tRowMerge(tbData.aRowP, (STSchema*)pTSchema, KEEP_CONSISTENCY, NULL)) != 0) {
-      goto _end;
+    terrno = hasBlob ? tRowSortWithBlob(tbData.aRowP, (STSchema*)pTSchema, tbData.pBlobSet)
+                     : tRowSort(tbData.aRowP);
+    if (terrno == TSDB_CODE_SUCCESS) {
+      terrno = hasBlob ? tRowMergeWithBlob(tbData.aRowP, (STSchema*)pTSchema, tbData.pBlobSet, KEEP_CONSISTENCY, NULL)
+                       : tRowMerge(tbData.aRowP, (STSchema*)pTSchema, KEEP_CONSISTENCY, NULL);
     }
+    if (terrno != TSDB_CODE_SUCCESS) goto _end;
   }
 
   if (NULL == taosArrayPush(pReq->aSubmitTbData, &tbData)) {
     goto _end;
   }
+  memset(&tbData, 0, sizeof(tbData));
 
 _end:
 
@@ -1711,6 +1749,7 @@ _end:
   taosArrayDestroy(pVals);
 
   if (terrno != 0) {
+    tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
     *ppReq = NULL;
     if (pReq) {
       tDestroySubmitReq(pReq, TSDB_MSG_FLG_ENCODE);

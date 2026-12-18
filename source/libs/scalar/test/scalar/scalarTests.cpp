@@ -830,6 +830,39 @@ TEST(constantTest, ncharComparisonKeepsLiteralUntouched) {
   nodesDestroyNode(rewritten);
 }
 
+TEST(constantTest, binaryLiteralNumericComparisonEvaluatesPerRow) {
+  int32_t inputs[] = {0, 1, 2};
+  uint64_t literal = 1;
+  SSDataBlock *block = NULL;
+  SNode *left = NULL, *right = NULL, *op = NULL;
+  ASSERT_EQ(scltMakeColumnNode(&left, &block, TSDB_DATA_TYPE_INT, sizeof(int32_t), 3, inputs), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&right, TSDB_DATA_TYPE_UBIGINT, &literal), TSDB_CODE_SUCCESS);
+  ((SValueNode *)right)->flag |= VALUE_FLAG_BINARY_LITERAL;
+  ((SValueNode *)right)->translate = true;
+  ASSERT_EQ(scltMakeOpNode(&op, OP_TYPE_EQUAL, TSDB_DATA_TYPE_BOOL, left, right), TSDB_CODE_SUCCESS);
+
+  SNode *rewritten = NULL;
+  ASSERT_EQ(scalarCalculateConstants(op, &rewritten), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(TSDB_DATA_TYPE_UBIGINT, ((SValueNode *)((SOperatorNode *)rewritten)->pRight)->node.resType.type);
+
+  SArray *blocks = taosArrayInit(1, POINTER_BYTES);
+  ASSERT_NE(blocks, nullptr);
+  ASSERT_NE(taosArrayPush(blocks, &block), nullptr);
+  SColumnInfo colInfo = createColumnInfo(1, TSDB_DATA_TYPE_BOOL, sizeof(bool));
+  int16_t dataBlockId = 0, slotId = 0;
+  ASSERT_EQ(scltAppendReservedSlot(blocks, &dataBlockId, &slotId, true, 3, &colInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeTargetNode(&rewritten, dataBlockId, slotId, rewritten), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculate(rewritten, blocks, NULL, NULL), TSDB_CODE_SUCCESS);
+
+  SSDataBlock *resultBlock = *(SSDataBlock **)taosArrayGetLast(blocks);
+  SColumnInfoData *result = (SColumnInfoData *)taosArrayGetLast(resultBlock->pDataBlock);
+  EXPECT_FALSE(*(bool *)colDataGetData(result, 0));
+  EXPECT_TRUE(*(bool *)colDataGetData(result, 1));
+  EXPECT_FALSE(*(bool *)colDataGetData(result, 2));
+  taosArrayDestroyEx(blocks, scltFreeDataBlock);
+  nodesDestroyNode(rewritten);
+}
+
 TEST(constantTest, pureNcharComparisonStillFolds) {
   char ncharValue[VARSTR_HEADER_SIZE + TSDB_NCHAR_SIZE] = {0};
   varDataSetLen(ncharValue, TSDB_NCHAR_SIZE);

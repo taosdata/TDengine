@@ -24,6 +24,8 @@
 #include "thash.h"
 #include <stdarg.h>
 
+enum { EXPLAIN_BINARY_LITERAL_MAX_LENGTH = 4096 };
+
 static int32_t nodesSqlAppend(char* buf, int32_t bufSize, int32_t* len, const char* fmt, ...) {
   if (NULL == buf || NULL == len || *len < 0 || *len >= bufSize) return TSDB_CODE_OUT_OF_BUFFER;
   va_list args;
@@ -35,7 +37,8 @@ static int32_t nodesSqlAppend(char* buf, int32_t bufSize, int32_t* len, const ch
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *len, bool longFormat);
+static int32_t nodesNodeToSQLInternal(SNode *pNode, char *buf, int32_t bufSize, int32_t *len, bool longFormat,
+                                      bool explain);
 
 const char *operatorTypeStr(EOperatorType type) {
   switch (type) {
@@ -151,7 +154,7 @@ const char *logicConditionTypeStr(ELogicConditionType type) {
   return "UNKNOWN";
 }
 
-static int32_t sqlWindowBoundToSQL(SSqlWindowBound *pBound, char *buf, int32_t bufSize, int32_t *len) {
+static int32_t sqlWindowBoundToSQL(SSqlWindowBound *pBound, char *buf, int32_t bufSize, int32_t *len, bool explain) {
   switch (pBound->boundType) {
     case WINDOW_BOUND_UNBOUNDED_PRECEDING:
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "UNBOUNDED PRECEDING"));
@@ -160,7 +163,7 @@ static int32_t sqlWindowBoundToSQL(SSqlWindowBound *pBound, char *buf, int32_t b
       if (NULL == pBound->pOffset) {
         return TSDB_CODE_FAILED;
       }
-      NODES_ERR_RET(nodesNodeToSQLFormat(pBound->pOffset, buf, bufSize, len, true));
+      NODES_ERR_RET(nodesNodeToSQLInternal(pBound->pOffset, buf, bufSize, len, true, explain));
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " PRECEDING"));
       return TSDB_CODE_SUCCESS;
     case WINDOW_BOUND_CURRENT_ROW:
@@ -170,7 +173,7 @@ static int32_t sqlWindowBoundToSQL(SSqlWindowBound *pBound, char *buf, int32_t b
       if (NULL == pBound->pOffset) {
         return TSDB_CODE_FAILED;
       }
-      NODES_ERR_RET(nodesNodeToSQLFormat(pBound->pOffset, buf, bufSize, len, true));
+      NODES_ERR_RET(nodesNodeToSQLInternal(pBound->pOffset, buf, bufSize, len, true, explain));
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " FOLLOWING"));
       return TSDB_CODE_SUCCESS;
     case WINDOW_BOUND_UNBOUNDED_FOLLOWING:
@@ -187,6 +190,15 @@ int32_t nodesNodeToSQL(SNode *pNode, char *buf, int32_t bufSize, int32_t *len) {
 }
 
 int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *len, bool longFormat) {
+  return nodesNodeToSQLInternal(pNode, buf, bufSize, len, longFormat, false);
+}
+
+int32_t nodesNodeToExplainSQL(SNode *pNode, char *buf, int32_t bufSize, int32_t *len) {
+  return nodesNodeToSQLInternal(pNode, buf, bufSize, len, false, true);
+}
+
+static int32_t nodesNodeToSQLInternal(SNode *pNode, char *buf, int32_t bufSize, int32_t *len, bool longFormat,
+                                      bool explain) {
   if (NULL == pNode || NULL == buf || NULL == len || *len < 0 || *len >= bufSize) {
     return TSDB_CODE_OUT_OF_BUFFER;
   }
@@ -250,6 +262,7 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
       SValueNode *colNode = (SValueNode *)pNode;
       char       *t = nodesGetStrValueFromNode(colNode);
       if (NULL == t) {
+        if (nodesIsBinaryLiteralDatum(colNode)) return terrno;
         // NULL type value (e.g. ELSE NULL in CASE WHEN)
         NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "NULL"));
         return TSDB_CODE_SUCCESS;
@@ -257,7 +270,10 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
 
       int32_t tlen = strlen(t);
       int32_t code = TSDB_CODE_SUCCESS;
-      if (longFormat) {
+      if (explain && nodesIsBinaryLiteralDatum(colNode) && tlen > EXPLAIN_BINARY_LITERAL_MAX_LENGTH) {
+        code = nodesSqlAppend(buf, bufSize, len, "%.*s... [binary literal truncated]",
+                              EXPLAIN_BINARY_LITERAL_MAX_LENGTH, t);
+      } else if (longFormat || nodesIsBinaryLiteralDatum(colNode)) {
         code = nodesSqlAppend(buf, bufSize, len, "%s", t);
       } else {
         if (tlen > 32) {
@@ -275,7 +291,7 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
       if (OP_TYPE_BIT_NOT == pOpNode->opType && NULL == pOpNode->pRight) {
         NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "(~"));
         if (pOpNode->pLeft) {
-          NODES_ERR_RET(nodesNodeToSQLFormat(pOpNode->pLeft, buf, bufSize, len, true));
+          NODES_ERR_RET(nodesNodeToSQLInternal(pOpNode->pLeft, buf, bufSize, len, true, explain));
         }
         NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, ")"));
         return TSDB_CODE_SUCCESS;
@@ -283,13 +299,13 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
 
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "("));
       if (pOpNode->pLeft) {
-        NODES_ERR_RET(nodesNodeToSQLFormat(pOpNode->pLeft, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(pOpNode->pLeft, buf, bufSize, len, true, explain));
       }
 
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " %s ", operatorTypeStrEx(pOpNode->opType, pOpNode->flag & OPERATOR_FLAG_NEGATIVE_OP)));
 
       if (pOpNode->pRight) {
-        NODES_ERR_RET(nodesNodeToSQLFormat(pOpNode->pRight, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(pOpNode->pRight, buf, bufSize, len, true, explain));
       }
 
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, ")"));
@@ -322,7 +338,7 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
           if (!firstExpr) {
             NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, ", "));
           }
-          NODES_ERR_RET(nodesNodeToSQLFormat(node, buf, bufSize, len, true));
+          NODES_ERR_RET(nodesNodeToSQLInternal(node, buf, bufSize, len, true, explain));
           firstExpr = false;
         }
         first = false;
@@ -337,7 +353,7 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
           if (!firstExpr) {
             NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, ", "));
           }
-          NODES_ERR_RET(nodesNodeToSQLFormat(node, buf, bufSize, len, true));
+          NODES_ERR_RET(nodesNodeToSQLInternal(node, buf, bufSize, len, true, explain));
           firstExpr = false;
         }
         first = false;
@@ -346,7 +362,7 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
         if (!first) {
           NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " "));
         }
-        NODES_ERR_RET(nodesNodeToSQLFormat(pWin->pFrame, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(pWin->pFrame, buf, bufSize, len, true, explain));
       }
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, ")"));
       return TSDB_CODE_SUCCESS;
@@ -355,15 +371,15 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
       SWindowFrameNode *pFrame = (SWindowFrameNode *)pNode;
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "%s BETWEEN ",
                        WINDOW_FRAME_UNIT_RANGE == pFrame->frameUnit ? "RANGE" : "ROWS"));
-      NODES_ERR_RET(sqlWindowBoundToSQL(&pFrame->start, buf, bufSize, len));
+      NODES_ERR_RET(sqlWindowBoundToSQL(&pFrame->start, buf, bufSize, len, explain));
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " AND "));
-      NODES_ERR_RET(sqlWindowBoundToSQL(&pFrame->end, buf, bufSize, len));
+      NODES_ERR_RET(sqlWindowBoundToSQL(&pFrame->end, buf, bufSize, len, explain));
       return TSDB_CODE_SUCCESS;
     }
     case QUERY_NODE_SQL_NAMED_WINDOW: {
       SNamedWindowNode *pWin = (SNamedWindowNode *)pNode;
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "%s AS ", pWin->windowName));
-      NODES_ERR_RET(nodesNodeToSQLFormat(pWin->pSpec, buf, bufSize, len, true));
+      NODES_ERR_RET(nodesNodeToSQLInternal(pWin->pSpec, buf, bufSize, len, true, explain));
       return TSDB_CODE_SUCCESS;
     }
     case QUERY_NODE_LOGIC_CONDITION: {
@@ -381,7 +397,7 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
         if (!first) {
           NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " %s ", logicConditionTypeStr(pLogicNode->condType)));
         }
-        NODES_ERR_RET(nodesNodeToSQLFormat(node, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(node, buf, bufSize, len, true, explain));
         first = false;
       }
 
@@ -400,14 +416,14 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
         if (!first) {
           NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, ", "));
         }
-        NODES_ERR_RET(nodesNodeToSQLFormat(node, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(node, buf, bufSize, len, true, explain));
         first = false;
       }
 
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, ")"));
       if (NULL != pFuncNode->pOver) {
         NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " OVER "));
-        NODES_ERR_RET(nodesNodeToSQLFormat(pFuncNode->pOver, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(pFuncNode->pOver, buf, bufSize, len, true, explain));
       }
 
       return TSDB_CODE_SUCCESS;
@@ -430,7 +446,7 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
             }
           }
         }
-        NODES_ERR_RET(nodesNodeToSQLFormat(node, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(node, buf, bufSize, len, true, explain));
         first = false;
       }
 
@@ -466,9 +482,9 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
     case QUERY_NODE_WHEN_THEN: {
       SWhenThenNode *pWhenThen = (SWhenThenNode *)pNode;
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "WHEN "));
-      NODES_ERR_RET(nodesNodeToSQLFormat(pWhenThen->pWhen, buf, bufSize, len, true));
+      NODES_ERR_RET(nodesNodeToSQLInternal(pWhenThen->pWhen, buf, bufSize, len, true, explain));
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " THEN "));
-      NODES_ERR_RET(nodesNodeToSQLFormat(pWhenThen->pThen, buf, bufSize, len, true));
+      NODES_ERR_RET(nodesNodeToSQLInternal(pWhenThen->pThen, buf, bufSize, len, true, explain));
       return TSDB_CODE_SUCCESS;
     }
     case QUERY_NODE_CASE_WHEN: {
@@ -476,16 +492,16 @@ int32_t nodesNodeToSQLFormat(SNode *pNode, char *buf, int32_t bufSize, int32_t *
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "CASE"));
       if (pCaseWhen->pCase) {
         NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " "));
-        NODES_ERR_RET(nodesNodeToSQLFormat(pCaseWhen->pCase, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(pCaseWhen->pCase, buf, bufSize, len, true, explain));
       }
       SNode *pWhenThen = NULL;
       FOREACH(pWhenThen, pCaseWhen->pWhenThenList) {
         NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " "));
-        NODES_ERR_RET(nodesNodeToSQLFormat(pWhenThen, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(pWhenThen, buf, bufSize, len, true, explain));
       }
       if (pCaseWhen->pElse) {
         NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " ELSE "));
-        NODES_ERR_RET(nodesNodeToSQLFormat(pCaseWhen->pElse, buf, bufSize, len, true));
+        NODES_ERR_RET(nodesNodeToSQLInternal(pCaseWhen->pElse, buf, bufSize, len, true, explain));
       }
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, " END"));
       return TSDB_CODE_SUCCESS;

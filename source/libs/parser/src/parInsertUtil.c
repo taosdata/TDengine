@@ -32,10 +32,14 @@
 
 int32_t insBuildNcharConvErrMsg(SMsgBuf *pMsgBuf, const char *source,
                                 const void *charsetCxt) {
+  int32_t code = terrno;
   char buf[512] = {0};
   (void)snprintf(buf, sizeof(buf), "VARCHAR->NCHAR conversion failed, "
                  "charset:%s", taosConvCharset(charsetCxt));
-  return buildSyntaxErrMsg(pMsgBuf, buf, source);
+  (void)buildSyntaxErrMsg(pMsgBuf, buf, source);
+  return code == TAOS_SYSTEM_ERROR(EILSEQ) || code == TAOS_SYSTEM_ERROR(EINVAL)
+             ? TSDB_CODE_CHARSET_CONVERT_ERROR
+             : code;
 }
 
 static char* tableNameGetPosition(SToken* pToken, char target) {

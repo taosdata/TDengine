@@ -896,6 +896,41 @@ TEST(osStringTests, truncatedPrefixResetsDecoderForStrictConversion) {
   EXPECT_EQ(output, 0x41u);
 }
 
+TEST(osStringTests, validatePrefixHandlesStatefulAndBufferedCharsets) {
+  ConvCacheGuard guard;
+  void* charset = taosConvInit("ISO-2022-JP");
+  if (charset == nullptr) {
+    GTEST_SKIP() << "ISO-2022-JP is not supported by this iconv";
+  }
+  const char input[] = "\x1b$B\x24\x22\x1b(B";
+  int32_t prefix = -1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosMbsValidatePrefix(input, sizeof(input) - 1, 5, charset, &prefix));
+  EXPECT_EQ(5, prefix);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosMbsValidatePrefix(input, sizeof(input) - 1, 7, charset, &prefix));
+  EXPECT_EQ(5, prefix);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosMbsValidatePrefix(input, sizeof(input) - 1, 8, charset, &prefix));
+  EXPECT_EQ(8, prefix);
+
+  charset = taosConvInit("WINDOWS-1258");
+  if (charset == nullptr) {
+    GTEST_SKIP() << "WINDOWS-1258 is not supported by this iconv";
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosMbsValidatePrefix("AB", 2, 1, charset, &prefix));
+  EXPECT_EQ(1, prefix);
+  charset = taosConvInit("UTF-8");
+  ASSERT_NE(nullptr, charset);
+  const char utf8[] = "A\xe4\xb8\xad";
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosMbsValidatePrefix(utf8, sizeof(utf8) - 1, 3, charset, &prefix));
+  EXPECT_EQ(1, prefix);
+  EXPECT_EQ(TSDB_CODE_CHARSET_CONVERT_ERROR, taosMbsValidatePrefix("A\xff", 2, 1, charset, &prefix));
+  const std::string longInput = std::string(512, 'a') + "\xe4\xb8\xad";
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosMbsValidatePrefix(longInput.data(), longInput.size(), 514, charset, &prefix));
+  EXPECT_EQ(512, prefix);
+  const std::string invalidTail = std::string(512, 'a') + "\xff";
+  EXPECT_EQ(TSDB_CODE_CHARSET_CONVERT_ERROR,
+            taosMbsValidatePrefix(invalidTail.data(), invalidTail.size(), 1, charset, &prefix));
+}
+
 TEST(osStringTests, strictDecoderResetsStateAcrossThreads) {
   ConvCacheGuard guard;
   void* charset = taosConvInit("ISO-2022-JP");

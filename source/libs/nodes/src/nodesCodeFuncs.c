@@ -15,6 +15,7 @@
 
 #include "cJSON.h"
 #include "cmdnodes.h"
+#include "decimal.h"
 #include "nodes.h"
 #include "nodesUtil.h"
 #include "plannodes.h"
@@ -8819,9 +8820,106 @@ static const char* jkValueUnit = "Unit";
 static const char* jkValueDatum = "Datum";
 static const char* jkValueCharsetName = "CharsetName";
 
+static int32_t binaryDatumToJson(const SValueNode* pNode, SJson* pJson) {
+  bool blob = IS_STR_DATA_BLOB(pNode->node.resType.type);
+  int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+  int32_t limit = blob ? TSDB_MAX_BLOB_LEN : TSDB_MAX_BINARY_LEN;
+  int32_t capacity = pNode->node.resType.bytes;
+  if (pNode->datum.p == NULL || capacity < header || capacity > limit || IS_VAL_UNSET(pNode->flag)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  uint32_t len = blob ? blobDataLen(pNode->datum.p) : varDataLen(pNode->datum.p);
+  if (len > (uint32_t)(capacity - header) ||
+      (pNode->node.resType.type == TSDB_DATA_TYPE_NCHAR && len % TSDB_NCHAR_SIZE != 0)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  char* hex = taosMemoryCalloc(1, (size_t)len * 2 + 1);
+  if (hex == NULL) return terrno;
+  const unsigned char* data = (const unsigned char*)(blob ? blobDataVal(pNode->datum.p)
+                                                            : varDataVal(pNode->datum.p));
+  int32_t code = taosHexEncode(data, hex, len, len * 2 + 1);
+  if (code == TSDB_CODE_SUCCESS) code = tjsonAddStringToObject(pJson, jkValueDatum, hex);
+  taosMemoryFree(hex);
+  return code;
+}
+
+static int32_t jsonToBinaryDatum(const SJson* pJson, SValueNode* pNode) {
+  if (!nodesIsBinaryLiteralDatum(pNode) || IS_VAL_UNSET(pNode->flag)) return TSDB_CODE_INVALID_JSON_FORMAT;
+  bool blob = IS_STR_DATA_BLOB(pNode->node.resType.type);
+  int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+  int32_t limit = blob ? TSDB_MAX_BLOB_LEN : TSDB_MAX_BINARY_LEN;
+  int32_t capacity = pNode->node.resType.bytes;
+  const char* hex = tjsonGetStringPointer(pJson, jkValueDatum);
+  if (capacity < header || capacity > limit || hex == NULL) return TSDB_CODE_INVALID_JSON_FORMAT;
+  size_t hexLen = strlen(hex);
+  if ((hexLen & 1) != 0 || hexLen / 2 > (size_t)(capacity - header) ||
+      (pNode->node.resType.type == TSDB_DATA_TYPE_NCHAR && (hexLen / 2) % TSDB_NCHAR_SIZE != 0)) {
+    return TSDB_CODE_INVALID_JSON_FORMAT;
+  }
+  for (size_t i = 0; i < hexLen; ++i) {
+    if (!((hex[i] >= '0' && hex[i] <= '9') || (hex[i] >= 'a' && hex[i] <= 'f'))) {
+      return TSDB_CODE_INVALID_JSON_FORMAT;
+    }
+  }
+  int32_t len = hexLen / 2;
+  pNode->datum.p = taosMemoryCalloc(1, (size_t)capacity + 1);
+  if (pNode->datum.p == NULL) return terrno;
+  if (blob) {
+    blobDataSetLen(pNode->datum.p, len);
+  } else {
+    varDataSetLen(pNode->datum.p, len);
+  }
+  if (len == 0) return TSDB_CODE_SUCCESS;
+  return taosHexDecode(hex, blob ? blobDataVal(pNode->datum.p) : varDataVal(pNode->datum.p), len);
+}
+
+static int32_t decimalLiteralDatumToJson(const SValueNode* pNode, SJson* pJson) {
+  int8_t type = pNode->node.resType.type;
+  int32_t len = type == TSDB_DATA_TYPE_DECIMAL64 ? DECIMAL64_BYTES : DECIMAL128_BYTES;
+  if (pNode->node.resType.bytes != len || IS_VAL_UNSET(pNode->flag) ||
+      (type == TSDB_DATA_TYPE_DECIMAL && pNode->datum.p == NULL)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  Decimal128 encoded = {0};
+  const void* value = type == TSDB_DATA_TYPE_DECIMAL64 ? (const void*)&pNode->datum.i : (const void*)pNode->datum.p;
+  encodeDecimal(value, type, &encoded);
+  char hex[DECIMAL128_BYTES * 2 + 1] = {0};
+  int32_t code = taosHexEncode((const unsigned char*)&encoded, hex, len, sizeof(hex));
+  return code == TSDB_CODE_SUCCESS ? tjsonAddStringToObject(pJson, jkValueDatum, hex) : code;
+}
+
+static int32_t jsonToDecimalLiteralDatum(const SJson* pJson, SValueNode* pNode) {
+  int8_t type = pNode->node.resType.type;
+  int32_t len = type == TSDB_DATA_TYPE_DECIMAL64 ? DECIMAL64_BYTES : DECIMAL128_BYTES;
+  const char* hex = tjsonGetStringPointer(pJson, jkValueDatum);
+  if (!nodesIsBinaryLiteralDecimal(pNode) || IS_VAL_UNSET(pNode->flag) ||
+      pNode->node.resType.bytes != len || hex == NULL || strlen(hex) != (size_t)len * 2) {
+    return TSDB_CODE_INVALID_JSON_FORMAT;
+  }
+  for (int32_t i = 0; i < len * 2; ++i) {
+    if (!((hex[i] >= '0' && hex[i] <= '9') || (hex[i] >= 'a' && hex[i] <= 'f'))) {
+      return TSDB_CODE_INVALID_JSON_FORMAT;
+    }
+  }
+  Decimal128 encoded = {0};
+  int32_t code = taosHexDecode(hex, (char*)&encoded, len);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (type == TSDB_DATA_TYPE_DECIMAL64) {
+    decodeDecimal(&encoded, type, &pNode->datum.i);
+    pNode->typeData = pNode->datum.i;
+  } else {
+    pNode->datum.p = taosMemoryCalloc(1, len);
+    if (pNode->datum.p == NULL) return terrno;
+    decodeDecimal(&encoded, type, pNode->datum.p);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t datumToJson(const void* pObj, SJson* pJson) {
   const SValueNode* pNode = (const SValueNode*)pObj;
 
+  if (nodesIsBinaryLiteralDatum(pNode)) return binaryDatumToJson(pNode, pJson);
+  if (nodesIsBinaryLiteralDecimal(pNode)) return decimalLiteralDatumToJson(pNode, pJson);
   int32_t code = TSDB_CODE_SUCCESS;
   switch (pNode->node.resType.type) {
     case TSDB_DATA_TYPE_NULL:
@@ -9069,7 +9167,7 @@ static int32_t jsonToDatum(const SJson* pJson, void* pObj) {
   return code;
 }
 
-static int32_t jsonToValueNode(const SJson* pJson, void* pObj) {
+static int32_t jsonToValueNodeImpl(const SJson* pJson, void* pObj, bool binaryDatum) {
   SValueNode* pNode = (SValueNode*)pObj;
 
   int32_t code = jsonToExprNode(pJson, pObj);
@@ -9096,13 +9194,21 @@ static int32_t jsonToValueNode(const SJson* pJson, void* pObj) {
     code = tjsonGetTinyIntValue(pJson, jkValueUnit, &pNode->unit);
   }
   if (TSDB_CODE_SUCCESS == code && pNode->translate && !pNode->isNull) {
-    code = jsonToDatum(pJson, pNode);
+    code = binaryDatum ? (nodesIsBinaryLiteralDecimal(pNode) ? jsonToDecimalLiteralDatum(pJson, pNode)
+                                                              : jsonToBinaryDatum(pJson, pNode))
+                       : jsonToDatum(pJson, pNode);
+  } else if (TSDB_CODE_SUCCESS == code && binaryDatum) {
+    code = TSDB_CODE_INVALID_JSON_FORMAT;
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToCharsetCxt(pJson, jkValueCharsetName, &pNode->charsetCxt);
   }
 
   return code;
+}
+
+static int32_t jsonToValueNode(const SJson* pJson, void* pObj) {
+  return jsonToValueNodeImpl(pJson, pObj, false);
 }
 
 
@@ -16430,6 +16536,7 @@ static int32_t jsonToSpecificNode(const SJson* pJson, void* pObj) {
 
 static const char* jkNodeType = "NodeType";
 static const char* jkNodeName = "Name";
+static const char* jkBinaryLiteralValueNode = "BinaryLiteralValue";
 
 static int32_t jsonToNodeType(const SJson* pJson, int32_t* pType) {
   int32_t code = tjsonGetIntValue(pJson, jkNodeType, pType);
@@ -16494,6 +16601,14 @@ static int32_t jsonToNodeType(const SJson* pJson, int32_t* pType) {
 
 static int32_t nodeToJson(const void* pObj, SJson* pJson) {
   const SNode* pNode = (const SNode*)pObj;
+  if (pNode->type == QUERY_NODE_VALUE &&
+      (nodesIsBinaryLiteralDatum((const SValueNode*)pNode) ||
+       nodesIsBinaryLiteralDecimal((const SValueNode*)pNode))) {
+    int32_t code = tjsonAddIntegerToObject(pJson, jkNodeType, QUERY_NODE_BINARY_LITERAL_VALUE_WIRE);
+    if (code == TSDB_CODE_SUCCESS) code = tjsonAddStringToObject(pJson, jkNodeName, jkBinaryLiteralValueNode);
+    if (code == TSDB_CODE_SUCCESS) code = tjsonAddObject(pJson, jkBinaryLiteralValueNode, valueNodeToJson, pNode);
+    return code;
+  }
 
   int32_t code = tjsonAddIntegerToObject(pJson, jkNodeType, pNode->type);
   if (TSDB_CODE_SUCCESS == code) {
@@ -16534,6 +16649,22 @@ static int32_t jsonToNode(const SJson* pJson, void* pObj) {
 static int32_t makeNodeByJson(const SJson* pJson, SNode** pNode) {
   int32_t val = 0;
   int32_t code = jsonToNodeType(pJson, &val);
+  if (code == TSDB_CODE_SUCCESS && val == QUERY_NODE_BINARY_LITERAL_VALUE_WIRE) {
+    const char* name = tjsonGetStringPointer(pJson, jkNodeName);
+    const SJson* value = tjsonGetObjectItem(pJson, jkBinaryLiteralValueNode);
+    if (name == NULL || strcmp(name, jkBinaryLiteralValueNode) != 0 || !cJSON_IsObject(value)) {
+      return TSDB_CODE_INVALID_JSON_FORMAT;
+    }
+    code = nodesMakeNode(QUERY_NODE_VALUE, pNode);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = jsonToValueNodeImpl(value, *pNode, true);
+      if (code != TSDB_CODE_SUCCESS) {
+        nodesDestroyNode(*pNode);
+        *pNode = NULL;
+      }
+    }
+    return code;
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = nodesMakeNode(val, pNode);
     if (NULL == *pNode) {

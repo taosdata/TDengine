@@ -4004,11 +4004,11 @@ class TestDatatypeColumnValues:
 
             tdSql.execute(f"create table st_nchar_8 using mt_nchar tags(+0x01)")
             tdSql.query(f"show tags from st_nchar_8")
-            tdSql.checkData(0, 5, "+0x01")
+            tdSql.checkData(0, 5, "1")
 
             tdSql.execute(f"create table st_nchar_9 using mt_nchar tags(-0b01)")
             tdSql.query(f"show tags from st_nchar_9")
-            tdSql.checkData(0, 5, "-0b01")
+            tdSql.checkData(0, 5, "-1")
 
             tdSql.execute(f"create table st_nchar_10 using mt_nchar tags(-0.1e-10)")
             tdSql.query(f"show tags from st_nchar_10")
@@ -4071,11 +4071,11 @@ class TestDatatypeColumnValues:
 
             tdSql.execute(f"insert into st_nchar_8 values(now, +0x01)")
             tdSql.query(f"select * from st_nchar_8")
-            tdSql.checkData(0, 1, "+0x01")
+            tdSql.checkData(0, 1, "1")
 
             tdSql.execute(f"insert into st_nchar_9 values(now, -0b01)")
             tdSql.query(f"select * from st_nchar_9")
-            tdSql.checkData(0, 1, "-0b01")
+            tdSql.checkData(0, 1, "-1")
 
             tdSql.execute(f"insert into st_nchar_10 values(now, -0.1e-10)")
             tdSql.query(f"select * from st_nchar_10")
@@ -4180,19 +4180,19 @@ class TestDatatypeColumnValues:
                 f"insert into st_nchar_8 using mt_nchar tags(+0x01) values(now, +0x01)"
             )
             tdSql.query(f"show tags from st_nchar_8")
-            tdSql.checkData(0, 5, "+0x01")
+            tdSql.checkData(0, 5, "1")
 
             tdSql.query(f"select * from st_nchar_8")
-            tdSql.checkData(0, 1, "+0x01")
+            tdSql.checkData(0, 1, "1")
 
             tdSql.execute(
                 f"insert into st_nchar_9 using mt_nchar tags(-0b01) values(now, -0b01)"
             )
             tdSql.query(f"show tags from st_nchar_9")
-            tdSql.checkData(0, 5, "-0b01")
+            tdSql.checkData(0, 5, "-1")
 
             tdSql.query(f"select * from st_nchar_9")
-            tdSql.checkData(0, 1, "-0b01")
+            tdSql.checkData(0, 1, "-1")
 
             tdSql.execute(
                 f"insert into st_nchar_10 using mt_nchar tags(-0.1e-10) values(now, -0.1e-10)"
@@ -4285,11 +4285,11 @@ class TestDatatypeColumnValues:
 
             tdSql.execute(f"alter table st_nchar_8  set tag tagname=+0x01")
             tdSql.query(f"show tags from st_nchar_8")
-            tdSql.checkData(0, 5, "+0x01")
+            tdSql.checkData(0, 5, "1")
 
             tdSql.execute(f"alter table st_nchar_9  set tag tagname=-0b01")
             tdSql.query(f"show tags from st_nchar_9")
-            tdSql.checkData(0, 5, "-0b01")
+            tdSql.checkData(0, 5, "-1")
 
             tdSql.execute(f"alter table st_nchar_10  set tag tagname=-0.1e-10")
             tdSql.query(f"show tags from st_nchar_10")

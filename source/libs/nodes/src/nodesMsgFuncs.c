@@ -654,15 +654,6 @@ static int32_t tlvDecodeDynObjFromTlv(STlv* pTlv, FMakeObject makeFunc, FToObjec
   return code;
 }
 
-static int32_t tlvDecodeDynObj(STlvDecoder* pDecoder, FMakeObject makeFunc, FToObject toFunc, void** pObj) {
-  STlv*   pTlv = NULL;
-  int32_t code = tlvGetNextTlv(pDecoder, &pTlv);
-  if (TSDB_CODE_SUCCESS == code) {
-    code = NULL == pTlv ? TSDB_CODE_INVALID_MSG_LEN : tlvDecodeDynObjFromTlv(pTlv, makeFunc, toFunc, pObj);
-  }
-  return code;
-}
-
 enum { DATA_TYPE_CODE_TYPE = 1, DATA_TYPE_CODE_PRECISION, DATA_TYPE_CODE_SCALE, DATA_TYPE_CODE_BYTES };
 
 static int32_t dataTypeInlineToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -1100,6 +1091,9 @@ static int32_t datumToMsg(const void* pObj, STlvEncoder* pEncoder) {
     case TSDB_DATA_TYPE_DECIMAL64:
       code = tlvEncodeI64(pEncoder, VALUE_CODE_DATUM, pNode->datum.i);
       break;
+    case TSDB_DATA_TYPE_MEDIUMBLOB:
+      if (!nodesIsBinaryLiteralDatum(pNode)) break;
+      // fall through
     case TSDB_DATA_TYPE_BLOB:
       if (pNode->datum.p) {
         code = tlvEncodeBinary(pEncoder, VALUE_CODE_DATUM, pNode->datum.p, blobDataTLen(pNode->datum.p));
@@ -1265,6 +1259,9 @@ static int32_t msgToDatum(STlv* pTlv, void* pObj) {
       code = tlvDecodeI64(pTlv, &pNode->datum.i);
       *(int64_t*)&pNode->typeData = pNode->datum.i;
       break;
+    case TSDB_DATA_TYPE_MEDIUMBLOB:
+      if (!nodesIsBinaryLiteralDatum(pNode)) break;
+      // fall through
     case TSDB_DATA_TYPE_BLOB:
       if (pNode->node.resType.bytes < 0 || pNode->node.resType.bytes > TSDB_MAX_BLOB_LEN ||
           pTlv->len < BLOBSTR_HEADER_SIZE || pTlv->len > pNode->node.resType.bytes + BLOBSTR_HEADER_SIZE) {
@@ -1333,6 +1330,9 @@ static int32_t msgToValueNode(STlvDecoder* pDecoder, void* pObj) {
     }
   }
 
+  if (code == TSDB_CODE_SUCCESS && nodesIsBinaryLiteralDecimal(pNode) && !hasDatum) {
+    return TSDB_CODE_INVALID_MSG;
+  }
   return code;
 }
 
@@ -9930,14 +9930,76 @@ static int32_t msgToSpecificNode(STlvDecoder* pDecoder, void* pObj) {
 }
 
 static int32_t nodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  if (nodeType(pObj) == QUERY_NODE_VALUE && nodesIsBinaryLiteralDecimal((const SValueNode*)pObj)) {
+    const SValueNode* value = (const SValueNode*)pObj;
+    int8_t type = value->node.resType.type;
+    int32_t bytes = type == TSDB_DATA_TYPE_DECIMAL64 ? DECIMAL64_BYTES : DECIMAL128_BYTES;
+    if (IS_VAL_UNSET(value->flag) || value->node.resType.bytes != bytes ||
+        (type == TSDB_DATA_TYPE_DECIMAL && value->datum.p == NULL)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    return tlvEncodeObj(pEncoder, QUERY_NODE_BINARY_LITERAL_VALUE_WIRE, specificNodeToMsg, pObj);
+  }
+  if (nodeType(pObj) == QUERY_NODE_VALUE && nodesIsBinaryLiteralDatum((const SValueNode*)pObj)) {
+    const SValueNode* value = (const SValueNode*)pObj;
+    bool blob = IS_STR_DATA_BLOB(value->node.resType.type);
+    int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+    int32_t limit = blob ? TSDB_MAX_BLOB_LEN : TSDB_MAX_BINARY_LEN;
+    int32_t capacity = value->node.resType.bytes;
+    if (value->datum.p == NULL || capacity < header || capacity > limit || IS_VAL_UNSET(value->flag)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    uint32_t len = blob ? blobDataLen(value->datum.p) : varDataLen(value->datum.p);
+    if (len > (uint32_t)(capacity - header) ||
+        (value->node.resType.type == TSDB_DATA_TYPE_NCHAR && len % TSDB_NCHAR_SIZE != 0)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    return tlvEncodeObj(pEncoder, QUERY_NODE_BINARY_LITERAL_VALUE_WIRE, specificNodeToMsg, pObj);
+  }
   return tlvEncodeObj(pEncoder, nodeType(pObj), specificNodeToMsg, pObj);
+}
+
+static int32_t makeWireNode(int16_t type, SNode** pNode) {
+  return nodesMakeNode(type == QUERY_NODE_BINARY_LITERAL_VALUE_WIRE ? QUERY_NODE_VALUE : type, pNode);
 }
 
 static int32_t msgToNode(STlvDecoder* pDecoder, void** pObj) {
   static threadlocal int32_t depth = 0;
   if (depth >= 64) return TSDB_CODE_INVALID_MSG_LEN;
   ++depth;
-  int32_t code = tlvDecodeDynObj(pDecoder, (FMakeObject)nodesMakeNode, msgToSpecificNode, pObj);
+  STlv* pTlv = NULL;
+  int32_t code = tlvGetNextTlv(pDecoder, &pTlv);
+  if (code == TSDB_CODE_SUCCESS && pTlv == NULL) code = TSDB_CODE_INVALID_MSG_LEN;
+  if (code == TSDB_CODE_SUCCESS) {
+    code = tlvDecodeDynObjFromTlv(pTlv, makeWireNode, msgToSpecificNode, pObj);
+  }
+  if (code == TSDB_CODE_SUCCESS && pTlv->type == QUERY_NODE_BINARY_LITERAL_VALUE_WIRE) {
+    SValueNode* value = (SValueNode*)*pObj;
+    if (nodesIsBinaryLiteralDecimal(value)) {
+      int8_t type = value->node.resType.type;
+      int32_t bytes = type == TSDB_DATA_TYPE_DECIMAL64 ? DECIMAL64_BYTES : DECIMAL128_BYTES;
+      if (IS_VAL_UNSET(value->flag) || value->node.resType.bytes != bytes ||
+          (type == TSDB_DATA_TYPE_DECIMAL && value->datum.p == NULL)) {
+        code = TSDB_CODE_INVALID_MSG;
+      }
+    } else if (!nodesIsBinaryLiteralDatum(value) || IS_VAL_UNSET(value->flag) || value->datum.p == NULL) {
+      code = TSDB_CODE_INVALID_MSG;
+    } else {
+      bool blob = IS_STR_DATA_BLOB(value->node.resType.type);
+      int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+      int32_t limit = blob ? TSDB_MAX_BLOB_LEN : TSDB_MAX_BINARY_LEN;
+      int32_t capacity = value->node.resType.bytes;
+      uint32_t len = blob ? blobDataLen(value->datum.p) : varDataLen(value->datum.p);
+      if (capacity < header || capacity > limit || len > (uint32_t)(capacity - header) ||
+          (value->node.resType.type == TSDB_DATA_TYPE_NCHAR && len % TSDB_NCHAR_SIZE != 0)) {
+        code = TSDB_CODE_INVALID_MSG_LEN;
+      }
+    }
+  }
+  if (code != TSDB_CODE_SUCCESS && pTlv != NULL && pTlv->type == QUERY_NODE_BINARY_LITERAL_VALUE_WIRE) {
+    nodesDestroyNode(*pObj);
+    *pObj = NULL;
+  }
   --depth;
   return code;
 }

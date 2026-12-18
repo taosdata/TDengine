@@ -347,6 +347,7 @@ typedef struct SHashParam {
   bool             isNegativeOp;
   bool             timestampKey;
   bool             timestampCompare;
+  bool             binaryLiteralCompare;
   SHashObj        *pHashFilter;
   SHashObj        *pHashFilterOthers;
   int32_t          filterValueType;

@@ -744,6 +744,21 @@ TEST_F(Influx18PushdownTest, OrRejectsTimeAndMixedColumnRoles) {
                                    operation(OP_TYPE_LOWER_THAN, column("time", TSDB_DATA_TYPE_TIMESTAMP), integer(10)))));
 }
 
+TEST_F(Influx18PushdownTest, BinaryLiteralAndFoldedResultStayLocal) {
+  for (int32_t flag : {VALUE_FLAG_BINARY_LITERAL, VALUE_FLAG_BINARY_LITERAL_RESULT}) {
+    SNode* value = integer(7);
+    ASSERT_NE(nullptr, value);
+    ((SValueNode*)value)->flag |= flag;
+    EXPECT_FALSE(pushable(operation(OP_TYPE_EQUAL, column("i"), value)));
+
+    value = integer(7);
+    ASSERT_NE(nullptr, value);
+    ((SValueNode*)value)->flag |= flag;
+    EXPECT_FALSE(pushable(disjunction(operation(OP_TYPE_EQUAL, column("i"), integer(1)),
+                                     operation(OP_TYPE_EQUAL, column("i"), value))));
+  }
+}
+
 TEST_F(Influx18PushdownTest, ArithmeticRequiresFloatingOperandsAndNonzeroLiteralDivisor) {
   EXPECT_FALSE(pushable(operation(OP_TYPE_GREATER_THAN,
       operation(OP_TYPE_ADD, column("i"), integer(1)), integer(3))));

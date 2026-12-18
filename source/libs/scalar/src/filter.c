@@ -5422,7 +5422,7 @@ EDealRes fltReviseRewriter(SNode **pNode, void *pContext) {
 
   if (QUERY_NODE_OPERATOR == nodeType(*pNode)) {
     SOperatorNode *node = (SOperatorNode *)*pNode;
-    if (node->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) {
+    if (node->flag & (OPERATOR_FLAG_TIMESTAMP_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_COMPARE)) {
       stat->scalarMode = true;
       if (QUERY_NODE_VALUE == nodeType(node->pLeft) && QUERY_NODE_COLUMN == nodeType(node->pRight)) {
         fltSwapComparisonOperands(node);
@@ -5892,6 +5892,7 @@ static bool fltSclIsCollectableNode(SNode *pNode) {
   }
 
   SOperatorNode *pOper = (SOperatorNode *)pNode;
+  if (pOper->flag & OPERATOR_FLAG_BINARY_LITERAL_COMPARE) return false;
   if ((pOper->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) &&
       (QUERY_NODE_COLUMN != nodeType(pOper->pLeft) || QUERY_NODE_VALUE != nodeType(pOper->pRight) ||
        pOper->opType == OP_TYPE_IN || pOper->opType == OP_TYPE_NOT_IN)) return false;
@@ -6133,7 +6134,7 @@ done:
 }
 
 static int32_t fltRemoteLeafPoints(SOperatorNode *op, bool negate, SFltRemoteBuild *build, SFltSclRangeExpr *expr) {
-  if (op->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) return TSDB_CODE_SUCCESS;
+  if (op->flag & (OPERATOR_FLAG_TIMESTAMP_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_COMPARE)) return TSDB_CODE_SUCCESS;
   SColumnNode *col = (SColumnNode *)op->pLeft;
   SFltSclOperator range = {.colNode = col, .type = negate ? fltNegateCompare(op->opType) : op->opType};
   if (range.type == OP_TYPE_IS_NULL || range.type == OP_TYPE_IS_NOT_NULL) {
