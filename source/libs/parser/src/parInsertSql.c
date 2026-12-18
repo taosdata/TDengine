@@ -15,6 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <ctype.h>
+
 #include "crypt.h"
 #include "decimal.h"
 #include "geosWrapper.h"
@@ -59,6 +61,7 @@ typedef struct SInsertParseContext {
   bool           forceUpdate;
   bool           needTableTagVal;
   bool           needRequest;  // whether or not request server
+  bool           fromFile;
   // bool           isStmtBind;   // whether is stmt bind
   uint8_t stmtTbNameFlag;
   SSHashObj* pParsedValues;  // <cid, SColVal> for stmt bind col
@@ -1519,8 +1522,108 @@ _error:
   return TSDB_CODE_SUCCESS;
 }
 
+static bool isBinaryLiteralToken(const SToken* pToken) {
+  return pToken->type == TK_NK_BIN || pToken->type == TK_NK_HEX ||
+         pToken->type == TK_NK_BIT_LITERAL || pToken->type == TK_NK_HEX_LITERAL;
+}
+
+int32_t checkFileValueToken(const SToken* pToken, SMsgBuf* pMsgBuf) {
+  if (pToken->type == TK_NK_BIT_LITERAL || pToken->type == TK_NK_HEX_LITERAL ||
+      (isBinaryLiteralToken(pToken) && pToken->n > 1 && (pToken->z[0] == '+' || pToken->z[0] == '-') &&
+       isspace((unsigned char)pToken->z[1]))) {
+    return buildSyntaxErrMsg(pMsgBuf, "invalid data or symbol", pToken->z);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool isBinaryLiteralNumericTarget(int8_t type) {
+  return IS_NUMERIC_TYPE(type) || type == TSDB_DATA_TYPE_BOOL || type == TSDB_DATA_TYPE_TIMESTAMP;
+}
+
+static int32_t binaryLiteralNumericToken(const SToken* pToken, SToken* pNumeric, char* buf, size_t size) {
+  bool     negative = pToken->z[0] == '-';
+  uint32_t offset = negative || pToken->z[0] == '+';
+  while (offset < pToken->n && isspace((unsigned char)pToken->z[offset])) ++offset;
+  uint64_t value = 0;
+  int32_t  code = binaryLiteralToUInt64(pToken->z + offset, pToken->n - offset, &value);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (negative && value > (uint64_t)INT64_MAX + 1) return TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+
+  int32_t len = snprintf(buf, size, "%s%" PRIu64, negative ? "-" : "", value);
+  if (len < 0 || (size_t)len >= size) return TSDB_CODE_APP_ERROR;
+  *pNumeric = (SToken){.z = buf, .n = len, .type = TK_NK_INTEGER};
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t insParseBinaryLiteralBytes(const SToken* pToken, const SSchema* pSchema, SMsgBuf* pMsgBuf,
+                                   void* charsetCxt, uint8_t** ppData, uint32_t* pLen) {
+  if (pToken->z[0] == '+' || pToken->z[0] == '-') {
+    return buildSyntaxErrMsg(pMsgBuf, "invalid binary literal", pToken->z);
+  }
+
+  uint8_t* data = NULL;
+  uint32_t len = 0;
+  int32_t code = decodeBinaryLiteral(pToken->z, pToken->n, &data, &len);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  int8_t type = pSchema->type;
+  if (IS_STR_DATA_BLOB(type)) {
+    if (len > TSDB_MAX_BLOB_LEN - BLOBSTR_HEADER_SIZE) {
+      code = TSDB_CODE_BLOB_VALUE_TOO_LONG;
+    }
+  } else if (type != TSDB_DATA_TYPE_NCHAR && len > pSchema->bytes - VARSTR_HEADER_SIZE) {
+    code = TSDB_CODE_PAR_VALUE_TOO_LONG;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(data);
+    if (code == TSDB_CODE_BLOB_VALUE_TOO_LONG) {
+      return pMsgBuf->buf == NULL ? code : generateSyntaxErrMsgExt(pMsgBuf, code, "%s", tstrerror(code));
+    }
+    return generateSyntaxErrMsg(pMsgBuf, code, pSchema->name);
+  }
+
+  if ((type == TSDB_DATA_TYPE_BINARY || type == TSDB_DATA_TYPE_NCHAR) && len > 0) {
+    int64_t capacity = (int64_t)len * TSDB_NCHAR_SIZE;
+    if (type == TSDB_DATA_TYPE_NCHAR && capacity > pSchema->bytes - VARSTR_HEADER_SIZE) {
+      capacity = pSchema->bytes - VARSTR_HEADER_SIZE;
+    }
+    if (capacity <= 0 || capacity > INT32_MAX) {
+      taosMemoryFree(data);
+      return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+    uint8_t* converted = taosMemoryMalloc(capacity);
+    if (converted == NULL) {
+      taosMemoryFree(data);
+      return terrno;
+    }
+    int32_t convertedLen = 0;
+    if (!taosMbsToUcs4((char*)data, len, (TdUcs4*)converted, capacity, &convertedLen, charsetCxt)) {
+      code = terrno;
+      taosMemoryFree(converted);
+      taosMemoryFree(data);
+      if (code == TAOS_SYSTEM_ERROR(E2BIG)) {
+        return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+      }
+      if (code == TAOS_SYSTEM_ERROR(EILSEQ) || code == TAOS_SYSTEM_ERROR(EINVAL)) {
+        return TSDB_CODE_CHARSET_CONVERT_ERROR;
+      }
+      return code;
+    }
+    if (type == TSDB_DATA_TYPE_NCHAR) {
+      taosMemoryFree(data);
+      data = converted;
+      len = convertedLen;
+    } else {
+      taosMemoryFree(converted);
+    }
+  }
+  *ppData = data;
+  *pLen = len;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t parseTagToken(const char** end, SToken* pToken, SSchema* pSchema, int16_t timePrec, STagVal* val,
-                             SMsgBuf* pMsgBuf, timezone_t tz, void* charsetCxt) {
+                             SMsgBuf* pMsgBuf, timezone_t tz, void* charsetCxt, bool fromFile) {
   int64_t  iv;
   uint64_t uv;
   char*    endptr = NULL;
@@ -1538,6 +1641,24 @@ static int32_t parseTagToken(const char** end, SToken* pToken, SSchema* pSchema,
 
   val->cid = pSchema->colId;
   val->type = pSchema->type;
+
+  if (!fromFile && isBinaryLiteralToken(pToken)) {
+    if (isBinaryLiteralNumericTarget(pSchema->type) || pToken->z[0] == '+' || pToken->z[0] == '-') {
+      if (IS_DECIMAL_TYPE(pSchema->type)) return TSDB_CODE_PAR_WRONG_VALUE_TYPE;
+      char numericBuf[32];
+      SToken numeric = {0};
+      code = binaryLiteralNumericToken(pToken, &numeric, numericBuf, sizeof(numericBuf));
+      if (code != TSDB_CODE_SUCCESS) return code;
+      return parseTagToken(end, &numeric, pSchema, timePrec, val, pMsgBuf, tz, charsetCxt, false);
+    }
+    if (pSchema->type == TSDB_DATA_TYPE_BINARY || pSchema->type == TSDB_DATA_TYPE_NCHAR ||
+        pSchema->type == TSDB_DATA_TYPE_VARBINARY) {
+      return insParseBinaryLiteralBytes(pToken, pSchema, pMsgBuf, charsetCxt, &val->pData, &val->nData);
+    }
+    if (!IS_STR_DATA_BLOB(pSchema->type)) {
+      return buildSyntaxErrMsg(pMsgBuf, "invalid binary literal target", pToken->z);
+    }
+  }
 
   switch (pSchema->type) {
     case TSDB_DATA_TYPE_BOOL: {
@@ -1780,7 +1901,7 @@ static int32_t parseBoundTagsClause(SInsertParseContext* pCxt, SVnodeModifyOpStm
 }
 
 int32_t parseTagValue(SMsgBuf* pMsgBuf, const char** pSql, uint8_t precision, SSchema* pTagSchema, SToken* pToken,
-                      SArray* pTagName, SArray* pTagVals, STag** pTag, timezone_t tz, void* charsetCxt) {
+                      SArray* pTagName, SArray* pTagVals, STag** pTag, timezone_t tz, void* charsetCxt, bool fromFile) {
   bool isNull = isNullValue(pTagSchema->type, pToken);
   if (!isNull && pTagName) {
     int32_t code = insTagNameAppend(pTagName, pTagSchema->name, pTagSchema->colId);
@@ -1788,6 +1909,9 @@ int32_t parseTagValue(SMsgBuf* pMsgBuf, const char** pSql, uint8_t precision, SS
   }
 
   if (pTagSchema->type == TSDB_DATA_TYPE_JSON) {
+    if (!fromFile && isBinaryLiteralToken(pToken)) {
+      return buildSyntaxErrMsg(pMsgBuf, "invalid json data", pToken->z);
+    }
     if (pToken->n > (TSDB_MAX_JSON_TAG_LEN - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE) {
       return buildSyntaxErrMsg(pMsgBuf, "json string too long than 4095", pToken->z);
     }
@@ -1802,7 +1926,7 @@ int32_t parseTagValue(SMsgBuf* pMsgBuf, const char** pSql, uint8_t precision, SS
   if (isNull) return 0;
 
   STagVal val = {0};
-  int32_t code = parseTagToken(pSql, pToken, pTagSchema, precision, &val, pMsgBuf, tz, charsetCxt);
+  int32_t code = parseTagToken(pSql, pToken, pTagSchema, precision, &val, pMsgBuf, tz, charsetCxt, fromFile);
   if (TSDB_CODE_SUCCESS == code) {
     if (NULL == taosArrayPush(pTagVals, &val)) {
       code = terrno;
@@ -1854,6 +1978,7 @@ int32_t checkAndTrimValue(SToken* pToken, char* tmpTokenBuf, SMsgBuf* pMsgBuf, i
   if ((pToken->type != TK_NOW && pToken->type != TK_TODAY && pToken->type != TK_NK_INTEGER &&
        pToken->type != TK_NK_STRING && pToken->type != TK_NK_FLOAT && pToken->type != TK_NK_BOOL &&
        pToken->type != TK_NULL && pToken->type != TK_NK_HEX && pToken->type != TK_NK_OCT && pToken->type != TK_NK_BIN &&
+       pToken->type != TK_NK_BIT_LITERAL && pToken->type != TK_NK_HEX_LITERAL &&
        pToken->type != TK_NK_VARIABLE &&
        pToken->type != TK_FROM_BASE64 && pToken->type != TK_TO_BASE64 &&
        pToken->type != TK_MD5 && pToken->type != TK_SHA && pToken->type != TK_SHA1 && pToken->type != TK_SHA2 &&
@@ -2052,7 +2177,7 @@ static int32_t parseTagsClauseImpl(SInsertParseContext* pCxt, SVnodeModifyOpStmt
     }
     if (TSDB_CODE_SUCCESS == code) {
       code = parseTagValue(&pCxt->msg, &pStmt->pSql, precision, pTagSchema, &token, pTagName, pTagVals, &pTag,
-                           pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt);
+                           pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt, false);
     }
     if (pCxt->pComCxt->stmtBindVersion == 2) {
       pTagsIndex[numOfTags++] = pCxt->tags.pColIndex[i];
@@ -2855,6 +2980,23 @@ static int32_t parseSchemaClauseTop(SInsertParseContext* pCxt, SVnodeModifyOpStm
 
 static int32_t parseValueTokenImpl(SInsertParseContext* pCxt, const char** pSql, SToken* pToken, SSchema* pSchema,
                                    const SSchemaExt* pExtSchema, int16_t timePrec, SColVal* pVal) {
+  if (!pCxt->fromFile && isBinaryLiteralToken(pToken)) {
+    if (isBinaryLiteralNumericTarget(pSchema->type) || pToken->z[0] == '+' || pToken->z[0] == '-') {
+      char numericBuf[32];
+      SToken numeric = {0};
+      int32_t code = binaryLiteralNumericToken(pToken, &numeric, numericBuf, sizeof(numericBuf));
+      if (code != TSDB_CODE_SUCCESS) return code;
+      return parseValueTokenImpl(pCxt, pSql, &numeric, pSchema, pExtSchema, timePrec, pVal);
+    }
+    if (pSchema->type == TSDB_DATA_TYPE_BINARY || pSchema->type == TSDB_DATA_TYPE_NCHAR ||
+        pSchema->type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(pSchema->type)) {
+      int32_t code = insParseBinaryLiteralBytes(pToken, pSchema, &pCxt->msg, pCxt->pComCxt->charsetCxt,
+                                               &pVal->value.pData, &pVal->value.nData);
+      if (code == TSDB_CODE_SUCCESS) pVal->flag = CV_FLAG_VALUE;
+      return code;
+    }
+    return buildSyntaxErrMsg(&pCxt->msg, "invalid binary literal target", pToken->z);
+  }
   switch (pSchema->type) {
     case TSDB_DATA_TYPE_BOOL: {
       if ((pToken->type == TK_NK_BOOL || pToken->type == TK_NK_STRING) && (pToken->n != 0)) {
@@ -3217,7 +3359,7 @@ static int32_t processCtbTagsAfterCtbName(SInsertParseContext* pCxt, SVnodeModif
       if (code == TSDB_CODE_SUCCESS) {
         code = parseTagValue(&pCxt->msg, NULL, precision, pTagSchema, pTagToken, pStbRowsCxt->aTagNames,
                              pStbRowsCxt->aTagVals, &pStbRowsCxt->pTag, pCxt->pComCxt->timezone,
-                             pCxt->pComCxt->charsetCxt);
+                             pCxt->pComCxt->charsetCxt, pCxt->fromFile);
       }
     }
     if (code == TSDB_CODE_SUCCESS && !pStbRowsCxt->isJsonTag) {
@@ -3250,6 +3392,10 @@ static int32_t doGetStbRowValues(SInsertParseContext* pCxt, SVnodeModifyOpStmt* 
     const char* pTmpSql = *ppSql;
     bool        ignoreComma = false;
     NEXT_TOKEN_WITH_PREV_EXT(*ppSql, *pToken, &ignoreComma);
+
+    if (pCxt->fromFile && (code = checkFileValueToken(pToken, &pCxt->msg)) != TSDB_CODE_SUCCESS) {
+      break;
+    }
 
     if (ignoreComma) {
       code = buildSyntaxErrMsg(&pCxt->msg, "invalid data or symbol", pTmpSql);
@@ -3391,7 +3537,8 @@ static int32_t doGetStbRowValues(SInsertParseContext* pCxt, SVnodeModifyOpStmt* 
           if (code == TSDB_CODE_SUCCESS) {
             code = parseTagValue(&pCxt->msg, ppSql, precision, (SSchema*)pTagSchema, pToken,
                                  pCxt->tags.parseredTags->STagNames, pCxt->tags.parseredTags->pTagVals,
-                                 &pStbRowsCxt->pTag, pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt);
+                                 &pStbRowsCxt->pTag, pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt,
+                                 pCxt->fromFile);
           }
 
           pCxt->tags.parseredTags->pTagIndex[pCxt->tags.parseredTags->numOfTags++] = pCols->pColIndex[i] - numOfCols;
@@ -3436,7 +3583,8 @@ static int32_t doGetStbRowValues(SInsertParseContext* pCxt, SVnodeModifyOpStmt* 
             }
             if (code == TSDB_CODE_SUCCESS) {
               code = parseTagValue(&pCxt->msg, ppSql, precision, (SSchema*)pTagSchema, pToken, pTagNames, pTagVals,
-                                   &pStbRowsCxt->pTag, pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt);
+                                   &pStbRowsCxt->pTag, pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt,
+                                   pCxt->fromFile);
             }
           }
         } else if (pCols->pColIndex[i] == tbnameIdx) {
@@ -3775,6 +3923,9 @@ static int parseOneRow(SInsertParseContext* pCxt, const char** pSql, STableDataC
     const char* pOrigSql = *pSql;
     bool        ignoreComma = false;
     NEXT_TOKEN_WITH_PREV_EXT(*pSql, *pToken, &ignoreComma);
+    if (csvMode && (code = checkFileValueToken(pToken, &pCxt->msg)) != TSDB_CODE_SUCCESS) {
+      break;
+    }
     if (ignoreComma) {
       code = buildSyntaxErrMsg(&pCxt->msg, "invalid data or symbol", pOrigSql);
       break;
@@ -4237,7 +4388,9 @@ static int32_t parseDataFromFileImpl(SInsertParseContext* pCxt, SVnodeModifyOpSt
     }
   }
   int32_t numOfRows = 0;
+  pCxt->fromFile = true;
   int32_t code = parseCsvFile(pCxt, pStmt, rowsDataCxt, &numOfRows);
+  pCxt->fromFile = false;
   if (TSDB_CODE_SUCCESS == code) {
     pStmt->totalRowsNum += numOfRows;
     pStmt->totalTbNum += 1;

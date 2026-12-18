@@ -56,6 +56,7 @@ typedef struct STranslateContext {
   bool                     hasVolatileFunc;  // query/statement contains a volatile function (e.g. SLEEP)
   bool                     stableQuery;
   bool                     inInsertQuery;  // translating the SELECT of INSERT INTO ... SELECT
+  SInsertStmt*             pInsertTarget;  // borrowed while translating the INSERT query
   bool                     showRewrite;
   bool                     withOpt;
   SNode*                   pPrevRoot;

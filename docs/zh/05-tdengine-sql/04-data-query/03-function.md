@@ -825,7 +825,7 @@ OCT(N)
 **与 MySQL 8.0 的兼容性差异**
 
 - 返回类型：MySQL 返回当前字符集下的字符串，TDengine 返回 `VARCHAR`。内容恒为 ASCII 八进制数字，无字符集歧义。
-- 二进制参数：MySQL 会把 `VARBINARY`、`BLOB` 按字符串到数值的规则解析后取八进制，TDengine 在翻译期直接拒绝。需要该行为时，`BLOB`、`MEDIUMBLOB` 可先显式 `CAST(... AS VARCHAR)`；`VARBINARY` 不能作为 `CAST` 的输入，无此替代路径。
+- 二进制参数：MySQL 会把 `VARBINARY`、`BLOB` 按字符串到数值的规则解析后取八进制，TDengine 在翻译期直接拒绝。需要该行为时，`BLOB`、`MEDIUMBLOB` 可先显式 `CAST(... AS VARCHAR)`；`VARBINARY` 列和绑定参数不能作为 `CAST` 的输入，二进制和十六进制字面量除外。
 - 浮点特殊值与越界值：NaN、正负无穷以及四舍五入后超出 64 位整数范围的值在 TDengine 返回 NULL，MySQL 的结果随版本和转换规则变化。
 - 文本参数：TDengine 不产生逐行告警，整数部分溢出时饱和到有符号 64 位边界；MySQL 按无符号 64 位及其告警规则处理。
 - TIMESTAMP：两端都使用 `+0` 的 `YYYYMMDDHHMMSS` 数值上下文；MySQL `DATETIME` 支持公元 1000～9999 年，TDengine 的 `TIMESTAMP` 范围由引擎定义。无法解析的时间文本作字面量时在 `CAST` 阶段报错，作列值在运行期转换失败时按 0（epoch）处理而不报错，此时 `OCT` 返回该 0 值对应的八进制结果。
@@ -2916,7 +2916,7 @@ CAST(expr AS type_name)
 
 **返回结果类型**：CAST 中指定的类型（type_name)。
 
-**适用数据类型**：输入参数 expr 的类型可以是除 JSON 和 VARBINARY 外的所有类型。如果 type_name 为 VARBINARY，则 expr 只能是 VARCHAR 类型。
+**适用数据类型**：输入参数 expr 的类型可以是除 JSON 和 VARBINARY 外的所有类型；二进制和十六进制字面量是例外，可直接作为输入。如果 type_name 为 VARBINARY，则 expr 可以是 VARCHAR 或这两类字面量。VARBINARY 列和绑定参数仍不能作为输入。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
@@ -2925,6 +2925,7 @@ CAST(expr AS type_name)
 **使用说明**
 
 - 对于不能支持的类型转换会直接报错。
+- 二进制或十六进制字面量转数值时按大端无符号整数解释，超过 64 个有效位报 `0x0224`；转 `VARCHAR(n)` 时按连接字符集校验，非法字节报 `0x014B`；转 `NCHAR(n)` 时按连接字符集解码，非法字节报 `0x3251`。转 `VARBINARY(n)` 或 `BLOB` 时复制原始字节，超过目标长度报错。
 - 对于类型支持但某些值无法正确转换的情况，对应的转换后的值以转换函数输出为准。目前可能遇到的几种情况：
   - 字符串类型转换数值类型时可能出现的无效字符情况，例如 "a" 可能转为 0，但不会报错。
   - 转换到数值类型时，数值大于 type_name 可表示的范围时，则会溢出，但不会报错。

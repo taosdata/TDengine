@@ -624,6 +624,10 @@ void sclFreeParamList(SScalarParam *param, int32_t paramNum) {
 }
 
 void sclDowngradeValueType(SValueNode *valueNode) {
+  if ((valueNode->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT)) &&
+      valueNode->node.resType.type == TSDB_DATA_TYPE_UBIGINT) {
+    return;
+  }
   switch (valueNode->node.resType.type) {
     case TSDB_DATA_TYPE_BIGINT: {
       int8_t i8 = valueNode->datum.i;
@@ -885,6 +889,46 @@ int32_t sclInitParam(SNode *node, SScalarParam *param, SScalarCtx *ctx, int32_t 
       }
       STypeMod typeMod = 0;
       SNode   *nodeItem = NULL;
+      if (ctx->type.binaryLiteralCompare) {
+        param->hashParam.pHashFilter = taosHashInit(256, MurmurHash3_32, true, false);
+        if (param->hashParam.pHashFilter == NULL) SCL_ERR_RET(terrno);
+        param->colAlloced = true;
+        param->hashParam.hasNull = nodeList->node.hasNull;
+        FOREACH(nodeItem, nodeList->pNodeList) {
+          SValueNode *valueNode = (SValueNode *)nodeItem;
+          if (valueNode->isNull || valueNode->node.resType.type == TSDB_DATA_TYPE_NULL) {
+            param->hashParam.hasNull = true;
+            continue;
+          }
+          char *key = NULL;
+          int32_t len = 0;
+          int32_t valueType = valueNode->node.resType.type;
+          const void *value = nodesGetValueFromNode(valueNode);
+          SScalarParam converted = {0};
+          if (type == TSDB_DATA_TYPE_NCHAR && valueType == TSDB_DATA_TYPE_VARCHAR) {
+            SDataType target = {.type = TSDB_DATA_TYPE_NCHAR,
+                                .bytes = valueNode->node.resType.bytes * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE};
+            SCL_ERR_RET(sclCreateColumnInfoData(&target, 1, &converted));
+            int8_t overflow = 0;
+            int32_t code = sclConvertValueToSclParam(valueNode, &converted, &overflow);
+            if (code != TSDB_CODE_SUCCESS || overflow) {
+              sclFreeParam(&converted);
+              SCL_ERR_RET(code != TSDB_CODE_SUCCESS ? code : TSDB_CODE_SCALAR_CONVERT_ERROR);
+            }
+            value = colDataGetData(converted.columnData, 0);
+            valueType = TSDB_DATA_TYPE_NCHAR;
+          }
+          int32_t code = sclBinaryCompareKey(value, valueType, &key, &len);
+          sclFreeParam(&converted);
+          if (code != TSDB_CODE_SUCCESS) SCL_ERR_RET(code);
+          code = taosHashPut(param->hashParam.pHashFilter, key, len, NULL, 0);
+          taosMemoryFree(key);
+          if (code != TSDB_CODE_SUCCESS) SCL_ERR_RET(code);
+        }
+        SCL_ERR_RET(taosHashPut(ctx->pRes, &node, POINTER_BYTES, param, sizeof(*param)));
+        param->colAlloced = false;
+        break;
+      }
       if (ctx->type.timestampKey && type == TSDB_DATA_TYPE_TIMESTAMP) {
         param->hashParam.pHashFilter = taosHashInit(256, MurmurHash3_32, true, false);
         if (NULL == param->hashParam.pHashFilter) return terrno;
@@ -1695,6 +1739,7 @@ int32_t sclSetOperatorValueType(SOperatorNode *node, SScalarCtx *ctx) {
   ctx->type.timestampKey = (node->opType == OP_TYPE_IN || node->opType == OP_TYPE_NOT_IN) &&
                            0 != (node->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE);
   ctx->type.opResType = node->node.resType.type;
+  ctx->type.binaryLiteralCompare = 0 != (node->flag & OPERATOR_FLAG_BINARY_LITERAL_COMPARE);
   SCL_ERR_RET(sclGetNodeType(node->pLeft, ctx, &(ctx->type.selfType), &ctx->type.selfTypeMod));
   SCL_ERR_RET(sclGetNodeType(node->pRight, ctx, &(ctx->type.peerType), &ctx->type.peerTypeMod));
   SCL_RET(TSDB_CODE_SUCCESS);
@@ -1791,13 +1836,17 @@ static int32_t sclCompareCaseWhen(SNode *caseNode, SScalarParam *caseParam,
   SScalarParam *right = whenParam;
   int32_t       code = TSDB_CODE_SUCCESS;
 
-  if (caseNode != NULL && nodeType(caseNode) == QUERY_NODE_VALUE &&
+  bool caseLiteral = nodesIsByteBinaryLiteral(caseNode);
+  bool whenLiteral = nodesIsByteBinaryLiteral(whenNode);
+  comp->hashParam.binaryLiteralCompare = caseLiteral || whenLiteral;
+
+  if (!comp->hashParam.binaryLiteralCompare && caseNode != NULL && nodeType(caseNode) == QUERY_NODE_VALUE &&
       ((SValueNode *)caseNode)->node.resType.type ==
           TSDB_DATA_TYPE_VARCHAR &&
       GET_PARAM_TYPE(whenParam) == TSDB_DATA_TYPE_NCHAR) {
     SCL_ERR_JRET(sclConvertVarcharParamToNchar(caseParam, &caseNchar));
     left = &caseNchar;
-  } else if (whenNode != NULL && nodeType(whenNode) == QUERY_NODE_VALUE &&
+  } else if (!comp->hashParam.binaryLiteralCompare && whenNode != NULL && nodeType(whenNode) == QUERY_NODE_VALUE &&
              ((SValueNode *)whenNode)->node.resType.type ==
                  TSDB_DATA_TYPE_VARCHAR &&
              GET_PARAM_TYPE(caseParam) == TSDB_DATA_TYPE_NCHAR) {
@@ -2549,7 +2598,7 @@ static int32_t sclCalcStreamExtWinOffset(SOperatorNode *node, SScalarParam *para
 // behavior remains unchanged.
 static int32_t sclConvertOpParamsNchar(SOperatorNode *node,
                                        SScalarParam *params, int32_t paramNum) {
-  if (!nodesIsComparisonOp(node) || paramNum < 2) {
+  if (!nodesIsComparisonOp(node) || paramNum < 2 || (node->flag & OPERATOR_FLAG_BINARY_LITERAL_COMPARE)) {
     return TSDB_CODE_SUCCESS;
   }
   if (node->pLeft && SCL_IS_VAR_VALUE_NODE(node->pLeft) && node->pRight &&
@@ -2618,6 +2667,7 @@ int32_t sclExecOperator(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *outp
 
   output->hashParam.isNegativeOp = node->flag & OPERATOR_FLAG_NEGATIVE_OP;
   output->hashParam.timestampCompare = 0 != (node->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE);
+  output->hashParam.binaryLiteralCompare = 0 != (node->flag & OPERATOR_FLAG_BINARY_LITERAL_COMPARE);
 
   terrno = TSDB_CODE_SUCCESS;
   SCL_ERR_JRET(OperatorFn(pLeft, pRight, output, TSDB_ORDER_ASC));
@@ -2761,6 +2811,7 @@ EDealRes sclRewriteNullInOptr(SNode **pNode, SScalarCtx *ctx, EOperatorType opTy
   }
 
   res->translate = true;
+  if (nodesExprHasBinaryLiteral(*pNode)) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
   res->node.resType = pExpr->resType;
   tstrncpy(res->node.aliasName, pExpr->aliasName, sizeof(res->node.aliasName));
   tstrncpy(res->node.userAlias, pExpr->userAlias, sizeof(res->node.userAlias));
@@ -2969,6 +3020,8 @@ EDealRes sclRewriteFunction(SNode **pNode, SScalarCtx *ctx) {
     }
   }
 
+  // Function evaluation may consume its parameter nodes.
+  bool fromBinaryLiteral = nodesExprHasBinaryLiteral(*pNode);
   SScalarParam output = {0};
 
   ctx->code = sclExecFunction(node, ctx, &output);
@@ -2986,6 +3039,7 @@ EDealRes sclRewriteFunction(SNode **pNode, SScalarCtx *ctx) {
   }
 
   res->translate = true;
+  if (fromBinaryLiteral) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
 
   if (srcTable) {
     tstrncpy(res->node.srcTable, srcTable, TSDB_TABLE_NAME_LEN);
@@ -3084,6 +3138,7 @@ EDealRes sclRewriteLogic(SNode **pNode, SScalarCtx *ctx) {
     }
   }
 
+  bool fromBinaryLiteral = nodesExprHasBinaryLiteral(*pNode);
   SScalarParam output = {0};
   ctx->code = sclExecLogic(node, ctx, &output);
   if (ctx->code) {
@@ -3106,6 +3161,7 @@ EDealRes sclRewriteLogic(SNode **pNode, SScalarCtx *ctx) {
 
   res->node.resType = node->node.resType;
   res->translate = true;
+  if (fromBinaryLiteral) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
 
   tstrncpy(res->node.aliasName, node->node.aliasName, TSDB_COL_NAME_LEN);
   if (colDataIsNull_s(output.columnData, 0)) {
@@ -3152,6 +3208,7 @@ EDealRes sclRewriteOperator(SNode **pNode, SScalarCtx *ctx) {
     bool           firstNull = true;
     WHERE_EACH(tnode, listNode->pNodeList) {
       if (SCL_IS_NULL_VALUE_NODE(tnode)) {
+        if (nodesExprHasBinaryLiteral(tnode)) node->flag |= OPERATOR_FLAG_BINARY_LITERAL_RESULT;
         listNode->node.hasNull = true;        
         ERASE_NODE(listNode->pNodeList);
         continue;
@@ -3169,6 +3226,7 @@ EDealRes sclRewriteOperator(SNode **pNode, SScalarCtx *ctx) {
     return sclRewriteNonConstOperator(pNode, ctx);
   }
 
+  bool fromBinaryLiteral = nodesExprHasBinaryLiteral(*pNode);
   SScalarParam output = {0};
   ctx->code = sclExecOperator(node, ctx, &output);
   if (ctx->code) {
@@ -3192,6 +3250,7 @@ EDealRes sclRewriteOperator(SNode **pNode, SScalarCtx *ctx) {
   }
 
   res->translate = true;
+  if (fromBinaryLiteral) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
 
   if (srcTable) {
     tstrncpy(res->node.srcTable, srcTable, TSDB_TABLE_NAME_LEN);
@@ -3248,6 +3307,7 @@ EDealRes sclRewriteCaseWhen(SNode **pNode, SScalarCtx *ctx) {
     }
   }
 
+  bool fromBinaryLiteral = nodesExprHasBinaryLiteral(*pNode);
   SScalarParam output = {0};
   ctx->code = sclExecCaseWhen(node, ctx, &output);
   if (ctx->code) {
@@ -3264,6 +3324,7 @@ EDealRes sclRewriteCaseWhen(SNode **pNode, SScalarCtx *ctx) {
   }
 
   res->translate = true;
+  if (fromBinaryLiteral) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
 
   tstrncpy(res->node.aliasName, node->node.aliasName, TSDB_COL_NAME_LEN);
   res->node.resType = node->node.resType;

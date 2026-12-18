@@ -3052,6 +3052,110 @@ static int32_t vectorCompareTimestampPrecision(SScalarParam* pLeft, SScalarParam
   return TSDB_CODE_SUCCESS;
 }
 
+static uint8_t binaryCompareByte(const char *data, int32_t type, int32_t offset) {
+  if (type != TSDB_DATA_TYPE_NCHAR) return (uint8_t)data[offset];
+  uint32_t codepoint = 0;
+  memcpy(&codepoint, data + (offset & ~3), sizeof(codepoint));
+  return (uint8_t)(codepoint >> ((offset & 3) * 8));
+}
+
+int32_t sclBinaryCompareKey(const void *value, int32_t type, char **key, int32_t *length) {
+  if (value == NULL || (type != TSDB_DATA_TYPE_VARCHAR && type != TSDB_DATA_TYPE_NCHAR &&
+                        type != TSDB_DATA_TYPE_VARBINARY)) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  int32_t bytes = varDataLen(value);
+  if (bytes < 0 || (type == TSDB_DATA_TYPE_NCHAR && bytes % sizeof(uint32_t) != 0)) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  const char *data = varDataVal(value);
+  char *result = taosMemoryMalloc((size_t)bytes + 1);
+  if (result == NULL) return terrno;
+  result[0] = 0;
+  for (int32_t i = 0; i < bytes; ++i) result[i + 1] = binaryCompareByte(data, type, i);
+  *key = result;
+  *length = bytes + 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t vectorBinaryLiteralIn(SScalarParam *left, SScalarParam *right, SScalarParam *out,
+                                     int32_t startIndex, int32_t numOfRows, int32_t optr) {
+  int32_t start = startIndex < 0 ? 0 : startIndex;
+  int32_t end = startIndex < 0 ? left->numOfRows : start + numOfRows;
+  if (startIndex < 0) out->numOfRows = end;
+  for (int32_t row = start; row < end; ++row) {
+    int32_t index = left->numOfRows == 1 ? 0 : row;
+    if (IS_HELPER_NULL(left->columnData, index)) {
+      colDataSetNULL(out->columnData, row);
+      continue;
+    }
+    char *key = NULL;
+    int32_t len = 0;
+    SCL_ERR_RET(sclBinaryCompareKey(colDataGetData(left->columnData, index), GET_PARAM_TYPE(left), &key, &len));
+    bool matched = taosHashGet(right->hashParam.pHashFilter, key, len) != NULL;
+    taosMemoryFree(key);
+    if (!matched && right->hashParam.hasNull) {
+      colDataSetNULL(out->columnData, row);
+      continue;
+    }
+    bool result = optr == OP_TYPE_IN ? matched : !matched;
+    if (out->hashParam.isNegativeOp) result = !result;
+    colDataSetInt8(out->columnData, row, (int8_t *)&result);
+    out->numOfQualified += result;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t vectorCompareBinaryLiteral(SScalarParam *left, SScalarParam *right, SScalarParam *out,
+                                          int32_t startIndex, int32_t numOfRows, int32_t optr) {
+  int32_t start = startIndex < 0 ? 0 : startIndex;
+  int32_t end = startIndex < 0 ? TMAX(left->numOfRows, right->numOfRows) : start + numOfRows;
+  if (startIndex < 0) out->numOfRows = end;
+  for (int32_t row = start; row < end; ++row) {
+    int32_t li = left->numOfRows == 1 ? 0 : row;
+    int32_t ri = right->numOfRows == 1 ? 0 : row;
+    if (IS_HELPER_NULL(left->columnData, li) || IS_HELPER_NULL(right->columnData, ri)) {
+      colDataSetNULL(out->columnData, row);
+      continue;
+    }
+    int32_t lt = GET_PARAM_TYPE(left), rt = GET_PARAM_TYPE(right);
+    if (IS_STR_DATA_BLOB(lt) || IS_STR_DATA_BLOB(rt)) {
+      return TSDB_CODE_BLOB_OP_NOT_SUPPORTED;
+    }
+    char *lv = colDataGetData(left->columnData, li), *rv = colDataGetData(right->columnData, ri);
+    int32_t ll = varDataLen(lv);
+    int32_t rl = varDataLen(rv);
+    if (ll < 0 || rl < 0 || (lt == TSDB_DATA_TYPE_NCHAR && ll % sizeof(uint32_t) != 0) ||
+        (rt == TSDB_DATA_TYPE_NCHAR && rl % sizeof(uint32_t) != 0)) {
+      return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+    const char *lb = varDataVal(lv);
+    const char *rb = varDataVal(rv);
+    int32_t cmp = 0;
+    for (int32_t i = 0; i < TMIN(ll, rl); ++i) {
+      uint8_t a = binaryCompareByte(lb, lt, i), b = binaryCompareByte(rb, rt, i);
+      if (a != b) {
+        cmp = a < b ? -1 : 1;
+        break;
+      }
+    }
+    if (cmp == 0) cmp = (ll > rl) - (ll < rl);
+    bool result = false;
+    switch (optr) {
+      case OP_TYPE_EQUAL: result = cmp == 0; break;
+      case OP_TYPE_NOT_EQUAL: result = cmp != 0; break;
+      case OP_TYPE_GREATER_THAN: result = cmp > 0; break;
+      case OP_TYPE_GREATER_EQUAL: result = cmp >= 0; break;
+      case OP_TYPE_LOWER_THAN: result = cmp < 0; break;
+      case OP_TYPE_LOWER_EQUAL: result = cmp <= 0; break;
+      default: return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+    colDataSetInt8(out->columnData, row, (int8_t *)&result);
+    out->numOfQualified += result;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t vectorCompareImpl(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t startIndex,
                           int32_t numOfRows, int32_t optr) {
   SScalarParam   pLeftOut = {0};
@@ -3066,6 +3170,13 @@ int32_t vectorCompareImpl(SScalarParam *pLeft, SScalarParam *pRight, SScalarPara
     pOut->numOfRows = 0;
     pOut->numOfQualified = 0;
     return TSDB_CODE_SUCCESS;
+  }
+
+  if (pOut->hashParam.binaryLiteralCompare) {
+    if (optr == OP_TYPE_IN || optr == OP_TYPE_NOT_IN) {
+      return vectorBinaryLiteralIn(pLeft, pRight, pOut, startIndex, numOfRows, optr);
+    }
+    return vectorCompareBinaryLiteral(pLeft, pRight, pOut, startIndex, numOfRows, optr);
   }
 
   if (pOut->hashParam.timestampCompare && !pRight->hashParam.hasHashParam &&

@@ -3742,18 +3742,21 @@ int32_t shaFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
 int32_t sha2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   SColumnInfoData *pInputData = pInput->columnData;
   SColumnInfoData *pOutputData = pOutput->columnData;
+  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
   int32_t          bufLen = TMAX(SHA2_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, pInputData->info.bytes);
   char            *pOutputBuf = taosMemoryMalloc(bufLen);
   if (!pOutputBuf) {
     qError("sha2 function alloc memory failed");
     return terrno;
   }
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData, i)) {
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t inputIdx = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t digestIdx = pInput[1].numOfRows == 1 ? 0 : i;
+    if (colDataIsNull_s(pInputData, inputIdx) || colDataIsNull_s(pInput[1].columnData, digestIdx)) {
       colDataSetNULL(pOutputData, i);
       continue;
     }
-    char *input = colDataGetData(pInput[0].columnData, i);
+    char *input = colDataGetData(pInput[0].columnData, inputIdx);
     if (bufLen < varDataLen(input) + VARSTR_HEADER_SIZE) {
       bufLen = varDataLen(input) + VARSTR_HEADER_SIZE;
       // realloc failure leaves the original pOutputBuf intact; free it before bailing.
@@ -3769,7 +3772,6 @@ int32_t sha2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
     (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
 
     uint32_t digestLen = SHA512_DIGEST_SIZE;
-    int32_t  digestIdx = (pInput[1].numOfRows == 1) ? 0 : i;
     GET_TYPED_DATA(digestLen, uint32_t, GET_PARAM_TYPE(&pInput[1]), colDataGetData(pInput[1].columnData, digestIdx),
                    typeGetTypeModFromColInfo(&pInput[1].columnData->info));
 
@@ -3781,7 +3783,7 @@ int32_t sha2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
       SCL_ERR_RET(code);
     }
   }
-  pOutput->numOfRows = pInput->numOfRows;
+  pOutput->numOfRows = numOfRows;
   taosMemoryFree(pOutputBuf);
   return TSDB_CODE_SUCCESS;
 }
@@ -4616,409 +4618,120 @@ _return:
   return code;
 }
 
-int32_t aesFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int32_t          code = TSDB_CODE_SUCCESS;
-  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
-  SColumnInfoData *pOutputData = pOutput[0].columnData;
-  SColumnInfoData *pInputData[1];
-  char            *iv = NULL;
-
-  pInputData[0] = pInput[0].columnData;
-  if (GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NULL) {
-    colDataSetNNULL(pOutputData, 0, numOfRows);
-    pOutput->numOfRows = numOfRows;
-    return TSDB_CODE_SUCCESS;
+static int32_t sclCryptFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput,
+                                bool sm4, bool decrypt) {
+  int32_t numOfRows = 0;
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(numOfRows, pInput[i].numOfRows);
   }
-  if (!IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
-      !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
-      (inputNum > 2 && !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[2])))) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
-  }
-  if (inputNum > 2) {
-    char *ivVar = colDataGetData(pInput[2].columnData, 0);
-    if (ivVar == NULL || varDataLen(ivVar) != TAOS_AES_BLOCK_LEN) {
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-    iv = varDataVal(ivVar);
-  }
-
-  char   *keyVar = colDataGetData(pInput[1].columnData, 0);
-  int32_t keylen = varDataLen(keyVar);
-  int32_t keypaddedlen = taes_encrypt_len(keylen);
-  if (keypaddedlen == 0) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-  if (!pKeyPaddingBuf) {
-    qError("aes function alloc memory failed");
-    return terrno;
-  }
-  (void)memcpy(pKeyPaddingBuf, varDataVal(keyVar), keylen);
-
-  int32_t bufLen = TMAX(pInputData[0]->info.bytes, VARSTR_HEADER_SIZE);
-  uint32_t initialOutputLen = taes_encrypt_len(bufLen);
-  if (initialOutputLen == 0) {
-    taosMemoryFree(pKeyPaddingBuf);
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pOutputBuf = taosMemoryMalloc(initialOutputLen + VARSTR_HEADER_SIZE);
-  if (!pOutputBuf) {
-    qError("aes function alloc memory failed");
-    return terrno;
-  }
-
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData[0], i)) {
-      colDataSetNULL(pOutputData, i);
-      continue;
-    }
-
-    char *input = colDataGetData(pInput[0].columnData, i);
-    // The output buffer is sized by the declared column width; a virtual table column may
-    // carry a value wider than declared (full source value by design) -- grow it per row;
-    // the in-place encryption pads up to taes_encrypt_len of the actual length.
-    if (bufLen < varDataLen(input)) {
-      bufLen = varDataLen(input);
-      uint32_t outputLen = taes_encrypt_len(bufLen);
-      if (outputLen == 0) {
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-      }
-      char *tmp = taosMemoryRealloc(pOutputBuf, outputLen + VARSTR_HEADER_SIZE);
-      if (!tmp) {
-        // realloc failure leaves the original pOutputBuf intact; free both before bailing.
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        qError("aes function alloc memory failed");
-        return terrno;
-      }
-      pOutputBuf = tmp;
-    }
-    char *output = pOutputBuf;
-    (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
-    int32_t len = taosAesEncrypt(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input), iv);
-    if (len < 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-
-    varDataSetLen(output, len);
-    int32_t code = colDataSetVal(pOutputData, i, output, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      SCL_ERR_RET(code);
-    }
-  }
-
-  pOutput->numOfRows = pInput->numOfRows;
-
-  taosMemoryFree(pOutputBuf);
-  taosMemoryFree(pKeyPaddingBuf);
-  return TSDB_CODE_SUCCESS;
-}
-
-int32_t aesDeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  if (inputNum < 2 || inputNum > 4) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
-  }
-
-  int32_t          code = TSDB_CODE_SUCCESS;
-  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
-  SColumnInfoData *pOutputData = pOutput[0].columnData;
-  SColumnInfoData *pInputData[1];
-  char            *iv = NULL;
-  char            *ivVar = NULL;
-  bool             legacyIv = false;
-
-  if (inputNum == 4) {
+  bool legacyIv = false;
+  if (!sm4 && decrypt && inputNum == 4) {
     if (GET_PARAM_TYPE(&pInput[3]) != TSDB_DATA_TYPE_VARCHAR || pInput[3].numOfRows != 1) {
       return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
     }
+    if (colDataIsNull_s(pInput[3].columnData, 0)) return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
     char *mode = colDataGetData(pInput[3].columnData, 0);
-    if (mode == NULL) {
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
     if (varDataLen(mode) == 6 && strncasecmp(varDataVal(mode), "legacy", 6) == 0) {
       legacyIv = true;
     } else if (varDataLen(mode) != 3 || strncasecmp(varDataVal(mode), "raw", 3) != 0) {
       return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
     }
   }
-
-  pInputData[0] = pInput[0].columnData;
-  if (GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NULL) {
-    colDataSetNNULL(pOutputData, 0, numOfRows);
-    pOutput->numOfRows = numOfRows;
-    return TSDB_CODE_SUCCESS;
-  }
-  if (!IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
-      !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
-      (inputNum > 2 && !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[2])))) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
-  }
-  if (inputNum > 2) {
-    ivVar = colDataGetData(pInput[2].columnData, 0);
-    if (ivVar == NULL || varDataLen(ivVar) != TAOS_AES_BLOCK_LEN) {
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+  int32_t dataParams = sm4 ? 2 : TMIN(inputNum, 3);
+  for (int32_t i = 0; i < dataParams; ++i) {
+    int8_t type = GET_PARAM_TYPE(&pInput[i]);
+    if (type == TSDB_DATA_TYPE_NULL) {
+      colDataSetNNULL(pOutput->columnData, 0, numOfRows);
+      pOutput->numOfRows = numOfRows;
+      return TSDB_CODE_SUCCESS;
     }
-    iv = varDataVal(ivVar);
+    if (!IS_VAR_DATA_TYPE(type)) return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
   }
 
-  char   *keyVar = colDataGetData(pInput[1].columnData, 0);
-  int32_t keylen = varDataLen(keyVar);
-  int32_t keypaddedlen = taes_encrypt_len(keylen);
-  if (keypaddedlen == 0) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-  if (!pKeyPaddingBuf) {
-    qError("aes function alloc memory failed");
-    return terrno;
-  }
-  (void)memcpy(pKeyPaddingBuf, varDataVal(keyVar), keylen);
-
-  int32_t bufLen = TMAX(pInputData[0]->info.bytes, VARSTR_HEADER_SIZE);
-  char   *pOutputBuf = taosMemoryMalloc(bufLen);
-  if (!pOutputBuf) {
-    qError("aes function alloc memory failed");
-    return terrno;
-  }
-
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData[0], i)) {
-      colDataSetNULL(pOutputData, i);
+  int32_t code = TSDB_CODE_SUCCESS;
+  uint32_t capacity = 0;
+  char *buffer = NULL;
+  for (int32_t row = 0; row < numOfRows; ++row) {
+    char *values[3] = {NULL};
+    bool isNull = false;
+    for (int32_t i = 0; i < dataParams; ++i) {
+      int32_t sourceRow = pInput[i].numOfRows == 1 ? 0 : row;
+      if (colDataIsNull_s(pInput[i].columnData, sourceRow)) {
+        isNull = true;
+        break;
+      }
+      values[i] = colDataGetData(pInput[i].columnData, sourceRow);
+    }
+    if (isNull) {
+      colDataSetNULL(pOutput->columnData, row);
       continue;
     }
-
-    char *input = colDataGetData(pInput[0].columnData, i);
-    if (varDataLen(input) <= 0 || varDataLen(input) % TAOS_AES_BLOCK_LEN != 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+    int32_t inputLength = varDataLen(values[0]);
+    int32_t keyLength = varDataLen(values[1]);
+    int32_t blockLength = sm4 ? TAOS_SM4_BLOCK_LEN : TAOS_AES_BLOCK_LEN;
+    if (keyLength == 0 || (decrypt && (inputLength == 0 || inputLength % blockLength != 0)) ||
+        (dataParams == 3 && varDataLen(values[2]) != TAOS_AES_BLOCK_LEN)) {
+      code = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+      goto done;
     }
-    if (bufLen < varDataLen(input) + VARSTR_HEADER_SIZE) {
-      bufLen = varDataLen(input) + VARSTR_HEADER_SIZE;
-      // realloc failure leaves the original pOutputBuf intact; free both before bailing.
-      char *tmp = taosMemoryRealloc(pOutputBuf, bufLen);
-      if (!tmp) {
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        qError("aes function alloc memory failed");
-        return terrno;
+    uint32_t outputLength = decrypt ? (uint32_t)inputLength
+                                    : (sm4 ? tsm4_encrypt_len(inputLength) : taes_encrypt_len(inputLength));
+    if (outputLength == 0 || outputLength > TSDB_MAX_BINARY_LEN - VARSTR_HEADER_SIZE) {
+      code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+      goto done;
+    }
+    if (outputLength > capacity) {
+      char *newBuffer = taosMemoryRealloc(buffer, outputLength + VARSTR_HEADER_SIZE);
+      if (newBuffer == NULL) {
+        code = terrno;
+        goto done;
       }
-      pOutputBuf = tmp;
+      buffer = newBuffer;
+      capacity = outputLength;
     }
-
-    char *output = pOutputBuf;
-    (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
-    int32_t len = legacyIv
-                      ? taosAesDecryptLegacyVarDataIv(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input), ivVar)
-                      : taosAesDecrypt(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input), iv);
-    if (len < 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+    memcpy(varDataVal(buffer), varDataVal(values[0]), inputLength);
+    char *key = varDataVal(values[1]);
+    char *iv = dataParams == 3 ? varDataVal(values[2]) : NULL;
+    int32_t length;
+    if (sm4) {
+      length = decrypt ? taosSm4Decrypt(key, keyLength, varDataVal(buffer), inputLength)
+                       : taosSm4Encrypt(key, keyLength, varDataVal(buffer), inputLength);
+    } else if (!decrypt) {
+      length = taosAesEncrypt(key, keyLength, varDataVal(buffer), inputLength, iv);
+    } else if (legacyIv) {
+      length = taosAesDecryptLegacyVarDataIv(key, keyLength, varDataVal(buffer), inputLength, values[2]);
+    } else {
+      length = taosAesDecrypt(key, keyLength, varDataVal(buffer), inputLength, iv);
     }
-
-    varDataSetLen(output, len);
-    int32_t code = colDataSetVal(pOutputData, i, output, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      SCL_ERR_RET(code);
+    if (length < 0) {
+      code = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+      goto done;
     }
+    varDataSetLen(buffer, length);
+    code = colDataSetVal(pOutput->columnData, row, buffer, false);
+    if (code != TSDB_CODE_SUCCESS) goto done;
   }
+  pOutput->numOfRows = numOfRows;
+done:
+  taosMemoryFree(buffer);
+  return code;
+}
 
-  pOutput->numOfRows = pInput->numOfRows;
+int32_t aesFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return sclCryptFunction(pInput, inputNum, pOutput, false, false);
+}
 
-  taosMemoryFree(pOutputBuf);
-  taosMemoryFree(pKeyPaddingBuf);
-  return TSDB_CODE_SUCCESS;
+int32_t aesDeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  if (inputNum < 2 || inputNum > 4) return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+  return sclCryptFunction(pInput, inputNum, pOutput, false, true);
 }
 
 int32_t sm4Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int32_t          code = TSDB_CODE_SUCCESS;
-  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
-  SColumnInfoData *pOutputData = pOutput[0].columnData;
-  SColumnInfoData *pInputData[1];
-
-  pInputData[0] = pInput[0].columnData;
-  if (GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NULL) {
-    colDataSetNNULL(pOutputData, 0, numOfRows);
-    pOutput->numOfRows = numOfRows;
-    return TSDB_CODE_SUCCESS;
-  }
-  if (!IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
-      !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[1]))) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
-  }
-
-  char   *keyVar = colDataGetData(pInput[1].columnData, 0);
-  int32_t keylen = varDataLen(keyVar);
-  int32_t keypaddedlen = tsm4_encrypt_len(keylen);
-  if (keypaddedlen == 0) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-  if (!pKeyPaddingBuf) {
-    qError("sm4 function alloc memory failed");
-    return terrno;
-  }
-  (void)memcpy(pKeyPaddingBuf, varDataVal(keyVar), keylen);
-
-  int32_t bufLen = TMAX(pInputData[0]->info.bytes, VARSTR_HEADER_SIZE);
-  uint32_t initialOutputLen = tsm4_encrypt_len(bufLen);
-  if (initialOutputLen == 0) {
-    taosMemoryFree(pKeyPaddingBuf);
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pOutputBuf = taosMemoryMalloc(initialOutputLen + VARSTR_HEADER_SIZE);
-  if (!pOutputBuf) {
-    qError("sm4 function alloc memory failed");
-    return terrno;
-  }
-
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData[0], i)) {
-      colDataSetNULL(pOutputData, i);
-      continue;
-    }
-
-    char *input = colDataGetData(pInput[0].columnData, i);
-    // The output buffer is sized by the declared column width; a virtual table column may
-    // carry a value wider than declared (full source value by design) -- grow it per row;
-    // the in-place encryption pads up to tsm4_encrypt_len of the actual length.
-    if (bufLen < varDataLen(input)) {
-      bufLen = varDataLen(input);
-      uint32_t outputLen = tsm4_encrypt_len(bufLen);
-      if (outputLen == 0) {
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-      }
-      char *tmp = taosMemoryRealloc(pOutputBuf, outputLen + VARSTR_HEADER_SIZE);
-      if (!tmp) {
-        // realloc failure leaves the original pOutputBuf intact; free both before bailing.
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        qError("sm4 function alloc memory failed");
-        return terrno;
-      }
-      pOutputBuf = tmp;
-    }
-    char *output = pOutputBuf;
-    (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
-    int32_t len = taosSm4Encrypt(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input));
-    if (len < 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-
-    varDataSetLen(output, len);
-    int32_t code = colDataSetVal(pOutputData, i, output, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      SCL_ERR_RET(code);
-    }
-  }
-
-  pOutput->numOfRows = pInput->numOfRows;
-
-  taosMemoryFree(pOutputBuf);
-  taosMemoryFree(pKeyPaddingBuf);
-  return TSDB_CODE_SUCCESS;
+  return sclCryptFunction(pInput, inputNum, pOutput, true, false);
 }
 
 int32_t sm4DeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int32_t          code = TSDB_CODE_SUCCESS;
-  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
-  SColumnInfoData *pOutputData = pOutput[0].columnData;
-  SColumnInfoData *pInputData[1];
-
-  pInputData[0] = pInput[0].columnData;
-  if (GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NULL) {
-    colDataSetNNULL(pOutputData, 0, numOfRows);
-    pOutput->numOfRows = numOfRows;
-    return TSDB_CODE_SUCCESS;
-  }
-  if (!IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
-      !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[1]))) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
-  }
-
-  char   *keyVar = colDataGetData(pInput[1].columnData, 0);
-  int32_t keylen = varDataLen(keyVar);
-  int32_t keypaddedlen = tsm4_encrypt_len(keylen);
-  if (keypaddedlen == 0) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-  if (!pKeyPaddingBuf) {
-    qError("sm4 function alloc memory failed");
-    return terrno;
-  }
-  (void)memcpy(pKeyPaddingBuf, varDataVal(keyVar), keylen);
-
-  int32_t bufLen = TMAX(pInputData[0]->info.bytes, VARSTR_HEADER_SIZE);
-  char   *pOutputBuf = taosMemoryMalloc(bufLen);
-  if (!pOutputBuf) {
-    qError("sm4 function alloc memory failed");
-    return terrno;
-  }
-
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData[0], i)) {
-      colDataSetNULL(pOutputData, i);
-      continue;
-    }
-
-    char *input = colDataGetData(pInput[0].columnData, i);
-    if (varDataLen(input) <= 0 || varDataLen(input) % TAOS_SM4_BLOCK_LEN != 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-    if (bufLen < varDataLen(input) + VARSTR_HEADER_SIZE) {
-      bufLen = varDataLen(input) + VARSTR_HEADER_SIZE;
-      // realloc failure leaves the original pOutputBuf intact; free both before bailing.
-      char *tmp = taosMemoryRealloc(pOutputBuf, bufLen);
-      if (!tmp) {
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        qError("sm4 function alloc memory failed");
-        return terrno;
-      }
-      pOutputBuf = tmp;
-    }
-
-    char *output = pOutputBuf;
-    (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
-    int32_t len = taosSm4Decrypt(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input));
-    if (len < 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-
-    varDataSetLen(output, len);
-    int32_t code = colDataSetVal(pOutputData, i, output, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      SCL_ERR_RET(code);
-    }
-  }
-
-  pOutput->numOfRows = pInput->numOfRows;
-
-  taosMemoryFree(pOutputBuf);
-  taosMemoryFree(pKeyPaddingBuf);
-  return TSDB_CODE_SUCCESS;
+  return sclCryptFunction(pInput, inputNum, pOutput, true, true);
 }
 
 int32_t substrIdxFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {

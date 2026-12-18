@@ -160,6 +160,9 @@ bool    taosMbsToUcs4(const char *mbs, size_t mbs_len, TdUcs4 *ucs4, int32_t ucs
 bool    taosMbsToUcs4Prefix(const char *mbs, size_t mbsLength, char *ucs4,
                             int32_t ucs4Capacity, int32_t *len,
                             void *charsetCxt);
+// Validate the full input and optionally locate a complete prefix within maxBytes.
+int32_t taosMbsValidatePrefix(const char *string, int32_t length, int32_t maxBytes,
+                              void *charsetCxt, int32_t *prefixBytes);
 // Mark character boundaries in a caller-owned length + 1 byte buffer.
 int32_t taosMbsCharBoundaries(const char *string, int32_t length,
                               void *charsetCxt, uint8_t *boundaries);

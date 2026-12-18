@@ -844,6 +844,25 @@ _err:
   return NULL;
 }
 
+SNode* markBinaryLiteralValue(SNode* pNode, int32_t flags) {
+  if (pNode != NULL) {
+    ((SValueNode*)pNode)->flag |= VALUE_FLAG_BINARY_LITERAL | flags;
+  }
+  return pNode;
+}
+
+SNode* createBinaryLiteralValueNode(SAstCreateContext* pCxt, const SToken* pLiteral) {
+  return markBinaryLiteralValue(createValueNode(pCxt, TSDB_DATA_TYPE_VARBINARY, pLiteral), 0);
+}
+
+SNode* markUnaryPlusBinaryLiteral(SNode* pNode) {
+  if (pNode != NULL && QUERY_NODE_VALUE == nodeType(pNode) &&
+      (((SValueNode*)pNode)->flag & VALUE_FLAG_BINARY_LITERAL)) {
+    ((SValueNode*)pNode)->flag |= VALUE_FLAG_BINARY_LITERAL_NUMERIC;
+  }
+  return pNode;
+}
+
 SNode* createNullValueNode(SAstCreateContext* pCxt) {
   CHECK_PARSER_STATUS(pCxt);
   SValueNode* val = NULL;
@@ -1650,7 +1669,8 @@ _err:
 
 SNode* createOperatorNode(SAstCreateContext* pCxt, EOperatorType type, SNode* pLeft, SNode* pRight) {
   CHECK_PARSER_STATUS(pCxt);
-  if (OP_TYPE_MINUS == type && QUERY_NODE_VALUE == nodeType(pLeft)) {
+  if (OP_TYPE_MINUS == type && QUERY_NODE_VALUE == nodeType(pLeft) &&
+      !(((SValueNode*)pLeft)->flag & VALUE_FLAG_BINARY_LITERAL)) {
     SValueNode* pVal = (SValueNode*)pLeft;
     char*       pNewLiteral = taosMemoryCalloc(1, strlen(pVal->literal) + 2);
     if (!pNewLiteral) {

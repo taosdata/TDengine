@@ -1310,7 +1310,8 @@ int32_t validateBuiltinFuncParams(SFunctionNode* pFunc, char* pErrBuf, int32_t l
   return validateParam(pFunc, pErrBuf, len);
 }
 
-int32_t validateBuiltinFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t numOfParams) {
+static int32_t validateBuiltinFuncInputTypesImpl(int32_t funcId, const int8_t* pTypes, int8_t* pResolved,
+                                                 int32_t numOfParams) {
   if (funcId < 0 || funcId >= funcMgtBuiltinsNum || numOfParams < 0 ||
       (numOfParams > 0 && pTypes == NULL)) {
     return TSDB_CODE_QRY_INVALID_INPUT;
@@ -1324,10 +1325,16 @@ int32_t validateBuiltinFuncInputTypes(int32_t funcId, const int8_t* pTypes, int3
     return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
   }
   if (pParameters->paramInfoPattern == 0) {
+    if (pResolved != NULL) {
+      for (int32_t i = 0; i < numOfParams; ++i) {
+        pResolved[i] = pTypes[i] == TSDB_DATA_TYPE_MAX ? TSDB_DATA_TYPE_VARBINARY : pTypes[i];
+      }
+    }
     return TSDB_CODE_SUCCESS;
   }
   for (int32_t i = 0; i < numOfParams; ++i) {
-    if (pTypes[i] < TSDB_DATA_TYPE_NULL || pTypes[i] >= TSDB_DATA_TYPE_MAX) {
+    if (pTypes[i] < TSDB_DATA_TYPE_NULL || pTypes[i] > TSDB_DATA_TYPE_MAX ||
+        (pTypes[i] == TSDB_DATA_TYPE_MAX && pResolved == NULL)) {
       return TSDB_CODE_QRY_INVALID_INPUT;
     }
   }
@@ -1354,17 +1361,32 @@ int32_t validateBuiltinFuncInputTypes(int32_t funcId, const int8_t* pTypes, int3
         break;
       }
 
-      SDataType type = {.type = pTypes[paramIndex - 1]};
+      bool binaryLiteral = pResolved != NULL && pTypes[paramIndex - 1] == TSDB_DATA_TYPE_MAX;
+      SDataType type = {.type = binaryLiteral ? TSDB_DATA_TYPE_VARBINARY : pTypes[paramIndex - 1]};
+      if (binaryLiteral && !paramSupportDataType(&type, pPattern[paramInfoIndex].validDataType)) {
+        type.type = TSDB_DATA_TYPE_UBIGINT;
+      }
       if (!paramSupportDataType(&type, pPattern[paramInfoIndex].validDataType)) {
         matches = false;
         break;
       }
+      if (pResolved != NULL) pResolved[paramIndex - 1] = type.type;
     }
     if (matches) {
       return TSDB_CODE_SUCCESS;
     }
   }
   return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+}
+
+int32_t validateBuiltinFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t numOfParams) {
+  return validateBuiltinFuncInputTypesImpl(funcId, pTypes, NULL, numOfParams);
+}
+
+int32_t fmResolveBinaryLiteralInputTypes(int32_t funcId, const int8_t* pTypes, int8_t* pResolved,
+                                         int32_t numOfParams) {
+  if (numOfParams > 0 && pResolved == NULL) return TSDB_CODE_QRY_INVALID_INPUT;
+  return validateBuiltinFuncInputTypesImpl(funcId, pTypes, pResolved, numOfParams);
 }
 
 // There is only one parameter of numeric type, and the return type is parameter type
@@ -1628,8 +1650,8 @@ static int32_t translateHex(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   }
   /* NCHAR holds UCS-4; UTF-8 never needs more bytes per code point than UCS-4. */
   int64_t outputLength = (int64_t)inputBytes * 2 + VARSTR_HEADER_SIZE;
-  if (outputLength > TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE) {
-    outputLength = TSDB_MAX_FIELD_LEN + VARSTR_HEADER_SIZE;
+  if (outputLength > TSDB_MAX_FIELD_LEN) {
+    outputLength = TSDB_MAX_FIELD_LEN;
   }
 
   pFunc->node.resType = (SDataType){.bytes = (int32_t)outputLength, .type = TSDB_DATA_TYPE_VARCHAR};
@@ -2890,7 +2912,10 @@ static int32_t translateCast(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
 
   SExprNode* pPara0 = (SExprNode*)nodesListGetNode(pFunc->pParameterList, 0);
   uint8_t    para0Type = pPara0->resType.type;
-  if (TSDB_DATA_TYPE_VARBINARY == para0Type) {
+  bool pendingBinaryLiteral = nodeType(pPara0) == QUERY_NODE_VALUE &&
+                              (((SValueNode*)pPara0)->flag & VALUE_FLAG_BINARY_LITERAL) &&
+                              !((SValueNode*)pPara0)->translate && ((SValueNode*)pPara0)->placeholderNo == 0;
+  if (TSDB_DATA_TYPE_VARBINARY == para0Type && !pendingBinaryLiteral) {
     return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
   }
 

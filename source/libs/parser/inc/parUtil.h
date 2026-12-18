@@ -159,10 +159,21 @@ SExtSourceInfo* extSourceInfoDup(const SExtSourceInfo* pInfo);
 int32_t getTableTypeFromTableNode(SNode *pTable);
 
 int32_t trimString(const char* src, int32_t len, char* dst, int32_t dlen);
+/*
+ * Decode a complete binary or hexadecimal SQL literal from a length-bounded buffer.
+ * On success, the caller owns *ppBytes (also non-NULL for an empty literal) and
+ * must free it with taosMemoryFree. On failure, both outputs are reset when
+ * their pointers are valid. The input and both output pointers are required.
+ */
+int32_t decodeBinaryLiteral(const char* pLiteral, uint32_t literalLen, uint8_t** ppBytes, uint32_t* pByteLen);
+// Decode as a big-endian unsigned integer, ignoring leading zero bytes.
+// On failure, *pValue is reset when pValue is non-NULL.
+int32_t binaryLiteralToUInt64(const char* pLiteral, uint32_t literalLen, uint64_t* pValue);
 int32_t getVnodeSysTableTargetName(int32_t acctId, const char* pCurrDb, SNode* pWhere, SName* pName);
 int32_t checkAndTrimValue(SToken* pToken, char* tmpTokenBuf, SMsgBuf* pMsgBuf, int8_t type);
+int32_t checkFileValueToken(const SToken* pToken, SMsgBuf* pMsgBuf);
 int32_t parseTagValue(SMsgBuf* pMsgBuf, const char** pSql, uint8_t precision, SSchema* pTagSchema, SToken* pToken,
-                      SArray* pTagName, SArray* pTagVals, STag** pTag, timezone_t tz, void *charsetCxt);
+                      SArray* pTagName, SArray* pTagVals, STag** pTag, timezone_t tz, void *charsetCxt, bool fromFile);
 int32_t parseTbnameToken(SMsgBuf* pMsgBuf, char* tname, SToken* pToken, bool* pFoundCtbName);
 
 int32_t buildCatalogReq(SParseMetaCache* pMetaCache, SCatalogReq* pCatalogReq);
