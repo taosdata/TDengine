@@ -588,6 +588,28 @@ static FORCE_INLINE bool isTimeUnitChar(char c) { return (tokenCharClass[(uint8_
 // isDigitChar should be a little faster than `isdigit` from ctype.h.
 static FORCE_INLINE bool isDigitChar(char c) { return ((unsigned)(c) - '0') < 10; }
 
+static bool isHexDigitChar(char c) {
+  return isDigitChar(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static uint32_t getQuotedBinaryLiteral(const char* z, uint32_t* tokenId) {
+  bool     binary = z[0] == 'b' || z[0] == 'B';
+  uint32_t i = 2;
+  while (z[i] != '\0' && z[i] != '\'') {
+    if (binary ? (z[i] != '0' && z[i] != '1') : !isHexDigitChar(z[i])) {
+      *tokenId = TK_NK_ILLEGAL;
+      return 0;
+    }
+    ++i;
+  }
+  if (z[i] != '\'' || (!binary && (i - 2) % 2 != 0)) {
+    *tokenId = TK_NK_ILLEGAL;
+    return 0;
+  }
+  *tokenId = binary ? TK_NK_BIT_LITERAL : TK_NK_HEX_LITERAL;
+  return i + 1;
+}
+
 static void* keywordHashTable = NULL;
 
 static int32_t doInitKeywordsTable(void) {
@@ -634,6 +656,9 @@ static int32_t tKeywordCode(const char* z, int n) {
  */
 uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
   uint32_t i;
+  if ((z[0] == 'b' || z[0] == 'B' || z[0] == 'x' || z[0] == 'X') && z[1] == '\'') {
+    return getQuotedBinaryLiteral(z, tokenId);
+  }
   switch (*z) {
     case ' ':
     case '\t':
@@ -850,17 +875,17 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
         for (i = 2; (z[i] == '0' || z[i] == '1'); ++i) {
         }
 
-        if (i == 2) {
+        if (i == 2 || (z[i] & 0x80) != 0 || isIdChar(z[i])) {
           break;
         }
 
         return i;
       } else if (next == 'x' || next == 'X') {  // hex number
         *tokenId = TK_NK_HEX;
-        for (i = 2; isxdigit(z[i]) != 0; ++i) {
+        for (i = 2; isHexDigitChar(z[i]); ++i) {
         }
 
-        if (i == 2) {
+        if (i == 2 || (z[i] & 0x80) != 0 || isIdChar(z[i])) {
           break;
         }
 
@@ -1042,7 +1067,17 @@ SToken tStrGetToken(const char* str, int32_t* i, bool isPrevOptr, bool* pIgnoreC
     // support parse the -/+number format
     if ((isPrevOptr) && (t0.type == TK_NK_MINUS || t0.type == TK_NK_PLUS)) {
       len = tGetToken(&str[*i + t0.n], &type, NULL);
-      if (type == TK_NK_INTEGER || type == TK_NK_FLOAT || type == TK_NK_BIN || type == TK_NK_HEX) {
+      if (type == TK_NK_SPACE) {
+        int32_t gap = len;
+        len = tGetToken(&str[*i + t0.n + gap], &type, NULL);
+        if (type == TK_NK_BIN || type == TK_NK_HEX || type == TK_NK_BIT_LITERAL || type == TK_NK_HEX_LITERAL) {
+          len += gap;
+        } else {
+          type = TK_NK_SPACE;
+        }
+      }
+      if (type == TK_NK_INTEGER || type == TK_NK_FLOAT || type == TK_NK_BIN || type == TK_NK_HEX ||
+          type == TK_NK_BIT_LITERAL || type == TK_NK_HEX_LITERAL) {
         t0.type = type;
         t0.n += len;
       }

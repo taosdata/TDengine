@@ -207,6 +207,9 @@ SNode*     createPlaceHolderColumnNode(SAstCreateContext* pCxt, SNode* pColId);
 SNode*     createColumnNode(SAstCreateContext* pCxt, SToken* pTableAlias, SToken* pColumnName);
 SNode*     createColumnNodeExt(SAstCreateContext* pCxt, SToken* pTableAlias, SToken* pColumnName, int8_t type);
 SNode*     createValueNode(SAstCreateContext* pCxt, int32_t dataType, const SToken* pLiteral);
+SNode*     createBinaryLiteralValueNode(SAstCreateContext* pCxt, const SToken* pLiteral);
+SNode*     markBinaryLiteralValue(SNode* pNode, int32_t flags);
+SNode*     markUnaryPlusBinaryLiteral(SNode* pNode);
 SNode*     createNullValueNode(SAstCreateContext* pCxt);
 SNode*     createRawValueNode(SAstCreateContext* pCxt, int32_t dataType, const SToken* pLiteral, SNode* pNode);
 SNode*     createRawValueNodeExt(SAstCreateContext* pCxt, int32_t dataType, const SToken* pLiteral, SNode* pLeft,

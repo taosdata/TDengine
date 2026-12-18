@@ -281,11 +281,16 @@ class TestBetweenAnd:
 
         tdLog.printNoPrefix("==========step11:query HEX/OCT/BIN type")
 
-        tdSql.error(f"select * from {dbname}.t1 where c6 between 0x7f and 0x80")      # check filter HEX
-        tdSql.error(f"select * from {dbname}.t1 where c6 between 0b1 and 0b11111")    # check filter BIN
-        tdSql.error(f"select * from {dbname}.t1 where c6 between 0b1 and 0x80")
-        tdSql.error(f"select * from {dbname}.t1 where c6=0b1")
-        tdSql.error(f"select * from {dbname}.t1 where c6=0x1")
+        tdSql.query(f"select * from {dbname}.t1 where c6 between 0x7f and 0x80")
+        tdSql.checkRows(1)
+        tdSql.query(f"select * from {dbname}.t1 where c6 between 0b1 and 0b11111")
+        tdSql.checkRows(rows - 1)
+        tdSql.query(f"select * from {dbname}.t1 where c6 between 0b1 and 0x80")
+        tdSql.checkRows(rows)
+        tdSql.query(f"select * from {dbname}.t1 where c6=0b1")
+        tdSql.checkRows(1)
+        tdSql.query(f"select * from {dbname}.t1 where c6=0x1")
+        tdSql.checkRows(1)
         # 八进制数据会按照十进制数据进行判定
         tdSql.query(f"select * from {dbname}.t1 where c6 between 01 and 0200")        # check filter OCT
         tdSql.checkRows(rows)

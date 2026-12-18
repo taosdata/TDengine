@@ -1047,6 +1047,39 @@ static int32_t scanPathOptimize(SOptimizeContext* pCxt, SLogicSubplan* pSubplan)
   return optVisitNodes(pCxt, pSubplan->pNode, scanPathOptimizeNode);
 }
 
+static int32_t pdcKeepBinaryLiteralPrimaryConditions(SNode** ppPrimary, SNode** ppLocal) {
+  SNode* primary = *ppPrimary;
+  if (NULL == primary || !nodesExprHasBinaryLiteral(primary)) return TSDB_CODE_SUCCESS;
+  if (nodeType(primary) != QUERY_NODE_LOGIC_CONDITION ||
+      ((SLogicConditionNode*)primary)->condType != LOGIC_COND_TYPE_AND) {
+    return nodesMergeNode(ppLocal, ppPrimary);
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  SNode* safe = NULL;
+  SNode* local = NULL;
+  SNode* child = NULL;
+  FOREACH(child, ((SLogicConditionNode*)primary)->pParameterList) {
+    SNode* copy = NULL;
+    code = nodesCloneNode(child, &copy);
+    if (code != TSDB_CODE_SUCCESS) break;
+    code = nodesMergeNode(nodesExprHasBinaryLiteral(child) ? &local : &safe, &copy);
+    if (code != TSDB_CODE_SUCCESS) {
+      nodesDestroyNode(copy);
+      break;
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS) code = nodesMergeNode(ppLocal, &local);
+  if (code == TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(primary);
+    *ppPrimary = safe;
+    safe = NULL;
+  }
+  nodesDestroyNode(safe);
+  nodesDestroyNode(local);
+  return code;
+}
+
 
 /*
  * Split a primary-key condition into local timerange pushdown and residual
@@ -1531,8 +1564,10 @@ static int32_t pdcSplitTagCondForVstb(SNode** ppTagCond, SNode** ppSysTagCond, S
 static int32_t pdcStreamAlignRange(SOptimizeContext* cxt, SVirtualScanLogicNode* vscan, SNode* condition) {
   SNode*  copy = NULL;
   SNode*  primary = NULL;
+  SNode*  local = NULL;
   int32_t code = nodesCloneNode(condition, &copy);
   if (!code) code = filterPartitionCond(&copy, &primary, NULL, NULL, NULL);
+  if (!code) code = pdcKeepBinaryLiteralPrimaryConditions(&primary, &local);
   SNode* child = NULL;
   FOREACH(child, vscan->node.pChildren) {
     if (code || nodeType(child) != QUERY_NODE_LOGIC_PLAN_SCAN) continue;
@@ -1565,6 +1600,7 @@ static int32_t pdcStreamAlignRange(SOptimizeContext* cxt, SVirtualScanLogicNode*
   }
   nodesDestroyNode(copy);
   nodesDestroyNode(primary);
+  nodesDestroyNode(local);
   return code;
 }
 
@@ -1646,6 +1682,7 @@ static int32_t pdcDealVirtualSuperTableScan(SOptimizeContext* pCxt, SDynQueryCtr
                                       "pdcDealVirtualSuperTableScan get invalid sys scan logic node from vtable scan node"));
   }
 
+  PLAN_ERR_JRET(pdcKeepBinaryLiteralPrimaryConditions(&pPrimaryKeyCond, &pOtherCond));
   if (NULL != pPrimaryKeyCond) {
     if (alignPresent) {
       uint8_t mode = ALIGN_SEED_NONE;
@@ -5548,6 +5585,7 @@ static int32_t pdcDealVirtualTable(SOptimizeContext* pCxt, SVirtualScanLogicNode
   TAOS_SET_OBJ_ALIGNED(&timeRange, TSWINDOW_INITIALIZER);
 
   PLAN_ERR_JRET(filterPartitionCond(&pVScan->node.pConditions, &pPrimaryKeyCond, &pTagIndexCond, &pTagCond, &pOtherCond));
+  PLAN_ERR_JRET(pdcKeepBinaryLiteralPrimaryConditions(&pPrimaryKeyCond, &pOtherCond));
   if (NULL == pPrimaryKeyCond) {
     goto _return1;
   }
@@ -21070,7 +21108,7 @@ static bool fqInflux18Predicate(SNode* pExpr, SScanLogicNode* pScan,
   }
   if (QUERY_NODE_OPERATOR != nodeType(pExpr)) return false;
   SOperatorNode* pOp = (SOperatorNode*)pExpr;
-  if (pOp->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) return false;
+  if (pOp->flag & (OPERATOR_FLAG_TIMESTAMP_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_COMPARE)) return false;
   if (!fqOpIsPushable(pOp->opType, pCap->dialect, pOverlay) ||
       capDisabled(pCap, pOverlay, EXT_DEMOTE_KIND_OP, &pOp->opType)) return false;
   SNode* pLeft = pOp->pLeft;
@@ -21138,6 +21176,7 @@ static bool fqInflux18Aggregate(const SFunctionNode* pFunc, SScanLogicNode* pSca
 bool planFqInflux18ExprIsPushable(SNode* pExpr, SScanLogicNode* pScan,
                                      const SExtSourceCapability* pCap, const SExtCapSessionOverlay* pOverlay) {
   if (NULL == pExpr) return true;
+  if (nodesExprHasBinaryLiteral(pExpr)) return false;
   if (NULL == pCap || EXT_SQL_DIALECT_INFLUXDB_1_8 != pCap->dialect) return false;
   switch (nodeType(pExpr)) {
     case QUERY_NODE_COLUMN:
@@ -21158,11 +21197,33 @@ static bool fqConditionIsPushable(SNode* pExpr, SScanLogicNode* pScan,
                                    const SExtSourceCapability* pCap,
                                    const SExtCapSessionOverlay* pOverlay, const SPlanContext* pPlanCxt) {
   if (NULL == pExpr) return true;
+  if (nodesExprHasBinaryLiteral(pExpr)) return false;
   if (NULL != pCap && EXT_SQL_DIALECT_INFLUXDB_1_8 == pCap->dialect) {
     uint8_t roles = 0;
     return fqInflux18Predicate(pExpr, pScan, pCap, pOverlay, false, &roles);
   }
   return fqExprIsPushable(pExpr, pScan, pCap, pOverlay, pPlanCxt);
+}
+
+static int32_t fqClonePushableConjuncts(SNode* pExpr, SScanLogicNode* pScan,
+                                        const SExtSourceCapability* pCap,
+                                        const SExtCapSessionOverlay* pOverlay, const SPlanContext* pPlanCxt,
+                                        SNode** ppPushable) {
+  if (NULL == pExpr) return TSDB_CODE_SUCCESS;
+  if (nodeType(pExpr) == QUERY_NODE_LOGIC_CONDITION &&
+      ((SLogicConditionNode*)pExpr)->condType == LOGIC_COND_TYPE_AND) {
+    SNode* child = NULL;
+    FOREACH(child, ((SLogicConditionNode*)pExpr)->pParameterList) {
+      PLAN_ERR_RET(fqClonePushableConjuncts(child, pScan, pCap, pOverlay, pPlanCxt, ppPushable));
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+  if (!fqConditionIsPushable(pExpr, pScan, pCap, pOverlay, pPlanCxt)) return TSDB_CODE_SUCCESS;
+  SNode* copy = NULL;
+  int32_t code = nodesCloneNode(pExpr, &copy);
+  if (code == TSDB_CODE_SUCCESS) code = nodesMergeNode(ppPushable, &copy);
+  nodesDestroyNode(copy);
+  return code;
 }
 
 static bool fqInflux18ChainHasTags(const SLogicNode* pRoot) {
@@ -23280,8 +23341,9 @@ static bool fqShouldKeepAnalyzeInfluxScalarAggLocal(const SFunctionNode* pFunc, 
 static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSourceCapability* pCap,
                              const SExtCapSessionOverlay* pOverlay, const SPlanContext* pPlanCxt) {
   if (pExpr == NULL) return true;
+  if (nodesExprHasBinaryLiteral(pExpr)) return false;
   if (nodeType(pExpr) == QUERY_NODE_OPERATOR &&
-      (((SOperatorNode*)pExpr)->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE)) return false;
+      (((SOperatorNode*)pExpr)->flag & (OPERATOR_FLAG_TIMESTAMP_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_COMPARE))) return false;
   if (NULL != pCap && EXT_SQL_DIALECT_INFLUXDB_1_8 == pCap->dialect) {
     int8_t type = ((SExprNode*)pExpr)->resType.type;
     if (type > 0 && capDisabled(pCap, pOverlay, EXT_DEMOTE_KIND_TYPE, &type)) return false;
@@ -24931,6 +24993,19 @@ static int32_t fqHarvestParentJoinWhereForRemoteSubtree(SLogicNode* pBoundaryRoo
   if (NULL != pChosen) {
     bool pushable = fqClauseGateOpen(EXT_CLAUSE_FILTER, pCap, pOverlay) &&
                     fqConditionIsPushable(pChosen, pBoundaryScan, pCap, pOverlay, pPlanCxt);
+    if (!pushable && fqClauseGateOpen(EXT_CLAUSE_FILTER, pCap, pOverlay) &&
+        nodesExprHasBinaryLiteral(pChosen)) {
+      SNode* safe = NULL;
+      code = fqClonePushableConjuncts(pChosen, pBoundaryScan, pCap, pOverlay, pPlanCxt, &safe);
+      if (code != TSDB_CODE_SUCCESS) {
+        nodesDestroyNode(safe);
+        goto _cleanup;
+      }
+      nodesDestroyNode(*ppChosen);
+      *ppChosen = safe;
+      pChosen = safe;
+      pushable = NULL != safe;
+    }
     planDebug("FQ-joinWhereHarvest: parentJoin=%p boundary=%p leg=%s chosenPushable=%d remoteRootHasCondBefore=%d",
               pJoin, pBoundaryRoot, isLeftLeg ? "left" : "right", (int)pushable,
               NULL != pRemoteSubtree->pConditions);
@@ -24956,6 +25031,7 @@ static int32_t fqHarvestParentJoinWhereForRemoteSubtree(SLogicNode* pBoundaryRoo
     }
   }
 
+_cleanup:
   nodesDestroyNode(pJoinWhere);
   nodesDestroyNode(pOnCond);
   nodesDestroyNode(pLeftChildCond);
@@ -26472,6 +26548,35 @@ _error:
     code = TSDB_CODE_PLAN_INTERNAL_ERROR;
   }
   planError("FQ-vtb-filter: split declared filter failed, code=0x%x", code);
+  return code;
+}
+
+static int32_t fqPushIndependentBinaryConjuncts(SScanLogicNode* pScan, const SExtSourceCapability* pCap,
+                                                 const SExtCapSessionOverlay* pOverlay,
+                                                 const SPlanContext* pPlanCxt) {
+  SNode* condition = pScan->node.pConditions;
+  if (NULL == condition || NULL != pScan->pRemoteLogicPlan ||
+      !nodesExprHasBinaryLiteral(condition) || !fqClauseGateOpen(EXT_CLAUSE_FILTER, pCap, pOverlay)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SNode* safe = NULL;
+  int32_t code = fqClonePushableConjuncts(condition, pScan, pCap, pOverlay, pPlanCxt, &safe);
+  if (code != TSDB_CODE_SUCCESS || NULL == safe) {
+    nodesDestroyNode(safe);
+    return code;
+  }
+  code = fqAppendLocalFilterCols(pScan, condition);
+  SScanLogicNode* leaf = NULL;
+  if (code == TSDB_CODE_SUCCESS) code = fqCloneScanAsLeaf(pScan, &leaf);
+  if (code == TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(leaf->node.pConditions);
+    leaf->node.pConditions = safe;
+    safe = NULL;
+    NODES_DESTORY_NODE(leaf->node.pLimit);
+    NODES_DESTORY_NODE(leaf->node.pSlimit);
+    pScan->pRemoteLogicPlan = (SNode*)leaf;
+  }
+  nodesDestroyNode(safe);
   return code;
 }
 
@@ -29260,6 +29365,11 @@ static int32_t fqPushdownScan(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubpl
       pBoundary = fqInflux18TrimBoundary(pScan, pBoundary);
     }
 
+    if (NULL == pBoundary) {
+      code = fqPushIndependentBinaryConjuncts(pScan, pCxt->pExtCapability,
+                                               pCxt->pSessionOverlay, pCxt->pPlanCxt);
+      if (code != TSDB_CODE_SUCCESS) goto _cleanup;
+    }
     // Track whether a Sort is in the pushable subtree (controls pk ORDER BY below).
     for (SLogicNode* pNd = pBoundary; pNd != NULL && pNd != (SLogicNode*)pScan;
          pNd = fqFirstChild(pNd)) {
@@ -29273,7 +29383,7 @@ static int32_t fqPushdownScan(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubpl
     if (pBoundary && findLeafScanCount(pBoundary) > 1) *pRescan = true;
     code = fqCommitPushChain(pCxt, pScan, pLogicSubplan, pBoundary);
     if (TSDB_CODE_SUCCESS != code) goto _cleanup;
-    ranCollectCommit = true;
+    ranCollectCommit = NULL != pBoundary;
   }
 
   if (ranCollectCommit &&

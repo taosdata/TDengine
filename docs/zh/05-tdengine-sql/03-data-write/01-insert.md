@@ -56,7 +56,7 @@ INSERT INTO stb_name (tbname, field1_name, ...) subquery
 
 `VALUES` 中的值可以是：
 
-- 常量：数值（含十六进制 `0x10`、二进制 `0b1010`）、`TRUE` / `FALSE`、用单引号括住的字符串，以及 `NULL`。
+- 常量：数值、二进制或十六进制字面量（如 `0b1010`、`0x10`）、`TRUE` / `FALSE`、用单引号括住的字符串，以及 `NULL`。字面量写入时按目标类型解释，详见 [常量](../01-datatype.md#常量)。
 - 时间：`NOW`、`TODAY`、时间字符串或长整型时间戳，以及与时间单位的加减，例如 `NOW + 1s`、`TODAY - 1d`。
 - 函数：`TO_BASE64`、`FROM_BASE64`、`MD5`、`SHA`、`SHA1`、`SHA2`、`AES_ENCRYPT`、`AES_DECRYPT`、`SM4_ENCRYPT`、`SM4_DECRYPT`，函数说明见 [函数](../04-data-query/03-function.md)。
 

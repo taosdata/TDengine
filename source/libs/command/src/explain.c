@@ -616,7 +616,7 @@ static int32_t qExplainAppendFilterRow(SExplainCtx *ctx, int32_t level,
 
   EXPLAIN_ROW_NEW(level + 1, EXPLAIN_FILTER_FORMAT);
   EXPLAIN_ROW_APPEND(EXPLAIN_FILTER_CONDITIONS_FORMAT);
-  QRY_ERR_RET(nodesNodeToSQL(pConditions, tbuf + VARSTR_HEADER_SIZE,
+  QRY_ERR_RET(nodesNodeToExplainSQL(pConditions, tbuf + VARSTR_HEADER_SIZE,
                              TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
   if (pFilterEfficiency != NULL) {
     EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
@@ -655,7 +655,7 @@ static int32_t qExplainAppendTimeKeyRow(SExplainCtx* ctx, int32_t level,
     if (QUERY_NODE_TARGET == nodeType(pExpr)) {
       pExpr = ((STargetNode*)pExpr)->pExpr;
     }
-    QRY_ERR_RET(nodesNodeToSQL(pExpr, key, sizeof(key), &length));
+    QRY_ERR_RET(nodesNodeToExplainSQL(pExpr, key, sizeof(key), &length));
   }
   if (length <= 0) return TSDB_CODE_SUCCESS;
   if (length >= sizeof(key)) return TSDB_CODE_OUT_OF_RANGE;
@@ -1119,7 +1119,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         if (qExplainCouldApplyTagIndex(pTagIndexCond)) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_TAG_INDEX_FORMAT);
           EXPLAIN_ROW_APPEND(EXPLAIN_FILTER_CONDITIONS_FORMAT);
-          QRY_ERR_RET(nodesNodeToSQL(pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
+          QRY_ERR_RET(nodesNodeToExplainSQL(pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
                                      TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
@@ -1417,7 +1417,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
 
         if (pTblScanNode->pPrimaryCond) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_PRIMARY_FILTER_FORMAT);
-          QRY_ERR_RET(nodesNodeToSQL(pTblScanNode->pPrimaryCond, tbuf + VARSTR_HEADER_SIZE,
+          QRY_ERR_RET(nodesNodeToExplainSQL(pTblScanNode->pPrimaryCond, tbuf + VARSTR_HEADER_SIZE,
                                      TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
@@ -1427,7 +1427,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         if (qExplainCouldApplyTagIndex(pTagIndexCond)) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_TAG_INDEX_FORMAT);
           EXPLAIN_ROW_APPEND(EXPLAIN_FILTER_CONDITIONS_FORMAT);
-          QRY_ERR_RET(nodesNodeToSQL(pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
+          QRY_ERR_RET(nodesNodeToExplainSQL(pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
                                      TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
@@ -1607,7 +1607,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
 
         if (NULL != pJoinNode->pPrimKeyCond) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_PRIM_CONDITIONS_FORMAT);
-          QRY_ERR_RET(nodesNodeToSQL(pJoinNode->pPrimKeyCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
+          QRY_ERR_RET(nodesNodeToExplainSQL(pJoinNode->pPrimKeyCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
         }
@@ -1635,7 +1635,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         if (NULL != pJoinNode->pFullOnCond) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_ON_CONDITIONS_FORMAT);
           QRY_ERR_RET(
-                nodesNodeToSQL(pJoinNode->pFullOnCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
+                nodesNodeToExplainSQL(pJoinNode->pFullOnCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
         }
@@ -1643,7 +1643,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         if (NULL != pJoinNode->pColOnCond) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_COL_ON_CONDITIONS_FORMAT);
           QRY_ERR_RET(
-                nodesNodeToSQL(pJoinNode->pColOnCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
+                nodesNodeToExplainSQL(pJoinNode->pColOnCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
         }
@@ -2072,9 +2072,14 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
               EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
             }
             SValueNode *tValue = (SValueNode *)tNode;
-            char       *value = nodesGetStrValueFromNode(tValue);
-            EXPLAIN_ROW_APPEND(EXPLAIN_STRING_TYPE_FORMAT, value);
-            taosMemoryFree(value);
+            if (nodesIsBinaryLiteralDatum(tValue)) {
+              QRY_ERR_RET(nodesNodeToExplainSQL(tNode, tbuf + VARSTR_HEADER_SIZE,
+                                                TSDB_EXPLAIN_RESULT_ROW_SIZE - VARSTR_HEADER_SIZE, &tlen));
+            } else {
+              char *value = nodesGetStrValueFromNode(tValue);
+              EXPLAIN_ROW_APPEND(EXPLAIN_STRING_TYPE_FORMAT, value);
+              taosMemoryFree(value);
+            }
             ++i;
           }
 
@@ -2395,7 +2400,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         if (qExplainCouldApplyTagIndex(pTagIndexCond)) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_TAG_INDEX_FORMAT);
           EXPLAIN_ROW_APPEND(EXPLAIN_FILTER_CONDITIONS_FORMAT);
-          QRY_ERR_RET(nodesNodeToSQL(pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
+          QRY_ERR_RET(nodesNodeToExplainSQL(pTagIndexCond, tbuf + VARSTR_HEADER_SIZE,
                                      TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           EXPLAIN_ROW_END();
           QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
@@ -2621,9 +2626,14 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
               EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
             }
             SValueNode *tValue = (SValueNode *)tNode;
-            char       *value = nodesGetStrValueFromNode(tValue);
-            EXPLAIN_ROW_APPEND(EXPLAIN_STRING_TYPE_FORMAT, value);
-            taosMemoryFree(value);
+            if (nodesIsBinaryLiteralDatum(tValue)) {
+              QRY_ERR_RET(nodesNodeToExplainSQL(tNode, tbuf + VARSTR_HEADER_SIZE,
+                                                TSDB_EXPLAIN_RESULT_ROW_SIZE - VARSTR_HEADER_SIZE, &tlen));
+            } else {
+              char *value = nodesGetStrValueFromNode(tValue);
+              EXPLAIN_ROW_APPEND(EXPLAIN_STRING_TYPE_FORMAT, value);
+              taosMemoryFree(value);
+            }
             ++i;
           }
 
@@ -2662,13 +2672,13 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
 
       if (verbose) {
         EXPLAIN_ROW_NEW(level + 1, EXPLAIN_EVENT_START_FORMAT);
-        QRY_ERR_RET(nodesNodeToSQL(pEventNode->pStartCond, tbuf + VARSTR_HEADER_SIZE,
+        QRY_ERR_RET(nodesNodeToExplainSQL(pEventNode->pStartCond, tbuf + VARSTR_HEADER_SIZE,
                                     TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
         EXPLAIN_ROW_END();
         QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
 
         EXPLAIN_ROW_NEW(level + 1, EXPLAIN_EVENT_END_FORMAT);
-        QRY_ERR_RET(nodesNodeToSQL(pEventNode->pEndCond, tbuf + VARSTR_HEADER_SIZE,
+        QRY_ERR_RET(nodesNodeToExplainSQL(pEventNode->pEndCond, tbuf + VARSTR_HEADER_SIZE,
                                     TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
         EXPLAIN_ROW_END();
         QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
@@ -2717,7 +2727,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
 
         if (pJoinNode->node.pConditions) {
           EXPLAIN_ROW_NEW(level + 1, EXPLAIN_FILTER_FORMAT);
-          QRY_ERR_RET(nodesNodeToSQL(pJoinNode->node.pConditions, tbuf + VARSTR_HEADER_SIZE,
+          QRY_ERR_RET(nodesNodeToExplainSQL(pJoinNode->node.pConditions, tbuf + VARSTR_HEADER_SIZE,
                                      TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
 
           EXPLAIN_ROW_END();
@@ -2728,7 +2738,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         EXPLAIN_ROW_NEW(level + 1, EXPLAIN_ON_CONDITIONS_FORMAT);
         if (pJoinNode->pPrimKeyCond) {
           QRY_ERR_RET(
-              nodesNodeToSQL(pJoinNode->pPrimKeyCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
+              nodesNodeToExplainSQL(pJoinNode->pPrimKeyCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           conditionsGot = true;
         }
         if (pJoinNode->pColEqCond) {
@@ -2736,7 +2746,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
             EXPLAIN_ROW_APPEND(" AND ");
           }
           QRY_ERR_RET(
-              nodesNodeToSQL(pJoinNode->pColEqCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
+              nodesNodeToExplainSQL(pJoinNode->pColEqCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           conditionsGot = true;
         }
         if (pJoinNode->pTagEqCond) {
@@ -2744,14 +2754,14 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
             EXPLAIN_ROW_APPEND(" AND ");
           }
           QRY_ERR_RET(
-              nodesNodeToSQL(pJoinNode->pTagEqCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
+              nodesNodeToExplainSQL(pJoinNode->pTagEqCond, tbuf + VARSTR_HEADER_SIZE, TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
           conditionsGot = true;
         }
         if (pJoinNode->pFullOnCond) {
           if (conditionsGot) {
             EXPLAIN_ROW_APPEND(" AND ");
           }
-          QRY_ERR_RET(nodesNodeToSQL(pJoinNode->pFullOnCond, tbuf + VARSTR_HEADER_SIZE,
+          QRY_ERR_RET(nodesNodeToExplainSQL(pJoinNode->pFullOnCond, tbuf + VARSTR_HEADER_SIZE,
                                      TSDB_EXPLAIN_RESULT_ROW_SIZE, &tlen));
         }
         EXPLAIN_ROW_END();

@@ -1233,6 +1233,8 @@ typedef enum ENodeType {
 
   // xnode undrain (appended to preserve existing enum numeric values)
   QUERY_NODE_UNDRAIN_XNODE_STMT,
+  // Wire discriminator for binary-safe literal values, not an in-memory node type.
+  QUERY_NODE_BINARY_LITERAL_VALUE_WIRE,
 } ENodeType;
 
 typedef struct {

@@ -867,7 +867,7 @@ OCT(N)
 **Differences from MySQL 8.0**:
 
 - Return type: MySQL returns a string in the current character set, while TDengine returns `VARCHAR`. The content always consists of ASCII octal digits, so there is no character set ambiguity.
-- Binary arguments: MySQL parses `VARBINARY` and `BLOB` with the string-to-number rules before converting them to octal, while TDengine rejects them at translation time. If you need that behavior, `BLOB` and `MEDIUMBLOB` can first go through an explicit `CAST(... AS VARCHAR)`; `VARBINARY` is not accepted as `CAST` input, so no such workaround exists for it.
+- Binary arguments: MySQL parses `VARBINARY` and `BLOB` with the string-to-number rules before converting them to octal, while TDengine rejects them at translation time. If you need that behavior, `BLOB` and `MEDIUMBLOB` can first go through an explicit `CAST(... AS VARCHAR)`. `VARBINARY` columns and bound parameters are not accepted as `CAST` input; binary and hexadecimal literals are an exception.
 - Floating-point special values and out-of-range values: NaN, positive or negative infinity, and values outside the 64-bit integer range after rounding return NULL in TDengine, while the MySQL result varies with the version and the conversion rules.
 - Text arguments: TDengine raises no per-row warning and saturates the integer part at the signed 64-bit boundary on overflow, while MySQL uses the unsigned 64-bit range and its own warning rules.
 - TIMESTAMP: both sides use the `+0` `YYYYMMDDHHMMSS` numeric context; MySQL `DATETIME` supports years 1000 to 9999, while the range of the TDengine `TIMESTAMP` type is defined by the engine. A time text that cannot be parsed reports an error at the `CAST` stage when it is a literal, but converts to 0 (the epoch) without an error when a column value fails at run time, in which case `OCT` returns the octal form of that 0 value.
@@ -2691,7 +2691,7 @@ CAST(expr AS type_name)
 
 **Return Type**: The type specified in CAST (`type_name`).
 
-**Applicable Data Types**: The type of input parameter `expr` can be any type except JSON and VARBINARY. If `type_name` is VARBINARY, then `expr` must be of VARCHAR type.
+**Applicable Data Types**: The input `expr` can be any type except JSON and VARBINARY, with an exception for binary and hexadecimal literals. When `type_name` is VARBINARY, `expr` can be VARCHAR or one of these literals. VARBINARY columns and bound parameters remain unsupported as inputs.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
@@ -2700,6 +2700,7 @@ CAST(expr AS type_name)
 **Usage Notes**:
 
 - Unsupported type conversions will result in an error.
+- Binary or hexadecimal literals cast to numeric types are interpreted as big-endian unsigned integers; more than 64 significant bits returns `0x0224`. Casting to `VARCHAR(n)` validates the connection charset and returns `0x014B` for invalid bytes; casting to `NCHAR(n)` decodes using that charset and returns `0x3251` for invalid bytes. Casting to `VARBINARY(n)` or `BLOB` copies raw bytes and reports an error if they exceed the target length.
 - For supported types, if some values cannot be correctly converted, the output of the conversion function will prevail. Current possible scenarios include:
         1) Invalid character situations when converting string types to numeric types, e.g., "a" might convert to 0, but will not throw an error.
         2) When converting to numeric types, if the value exceeds the range that `type_name` can represent, it will overflow, but will not throw an error.
