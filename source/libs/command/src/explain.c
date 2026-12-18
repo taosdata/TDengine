@@ -720,41 +720,214 @@ static char* qExplainGetScanDataLoad(STableScanPhysiNode* pScan) {
   return "unknown";
 }
 
-static EDealRes qExplainVerifyIndex(SNode* pNode, void* pContext) {
-  if (NULL == pNode) {
-    return DEAL_RES_CONTINUE;
+// Must mirror the traversal semantics in indexFilter.c: AND needs at least one
+// indexable child, OR needs every child indexable, and unsupported branches fall back.
+static bool qExplainIsNullValueNode(const SValueNode* pVal) {
+  if (pVal == NULL) {
+    return true;
   }
+  return pVal->isNull || pVal->node.resType.type == TSDB_DATA_TYPE_NULL;
+}
 
-  switch (nodeType(pNode)) {
-    case QUERY_NODE_COLUMN:
-    case QUERY_NODE_VALUE:
-    case QUERY_NODE_LOGIC_CONDITION:
-    case QUERY_NODE_NODE_LIST:
-      break;
-    case QUERY_NODE_OPERATOR: {
-      SOperatorNode* pOp = (SOperatorNode*)pNode;
-      if ((pOp->opType >= OP_TYPE_GREATER_THAN && pOp->opType <= OP_TYPE_EQUAL) || (OP_TYPE_IN == pOp->opType)) {
-        break;
-      }
-      // fall through
+static bool qExplainIsStringType(int8_t type) {
+  return type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_BINARY ||
+         type == TSDB_DATA_TYPE_VARBINARY || type == TSDB_DATA_TYPE_NCHAR;
+}
+
+static bool qExplainIsTagColumnNode(const SNode* pNode) {
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_COLUMN) {
+    return false;
+  }
+  const SColumnNode* pCol = (const SColumnNode*)pNode;
+  if (pCol->colType != COLUMN_TYPE_TAG || !pCol->hasIndex) {
+    return false;
+  }
+  int8_t type = pCol->node.resType.type;
+  return type != TSDB_DATA_TYPE_JSON && type != TSDB_DATA_TYPE_GEOMETRY;
+}
+
+static bool qExplainIsJsonPathNode(const SNode* pNode) {
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_OPERATOR) {
+    return false;
+  }
+  const SOperatorNode* pOp = (const SOperatorNode*)pNode;
+  if (pOp->opType != OP_TYPE_JSON_GET_VALUE || pOp->pLeft == NULL || pOp->pRight == NULL) {
+    return false;
+  }
+  if (nodeType(pOp->pLeft) != QUERY_NODE_COLUMN || nodeType(pOp->pRight) != QUERY_NODE_VALUE) {
+    return false;
+  }
+  const SColumnNode* pCol = (const SColumnNode*)pOp->pLeft;
+  if (pCol->colType != COLUMN_TYPE_TAG || !pCol->hasIndex) {
+    return false;
+  }
+  const char* key = ((const SValueNode*)pOp->pRight)->literal;
+  if (key == NULL || strlen(key) >= TSDB_COL_NAME_LEN * 2 + 4) {
+    return false;
+  }
+  return true;
+}
+
+static bool qExplainValueCompatibleForCmp(int8_t colType, int8_t valType) {
+  if (colType == TSDB_DATA_TYPE_FLOAT || colType == TSDB_DATA_TYPE_GEOMETRY ||
+      colType == TSDB_DATA_TYPE_JSON) {
+    return false;
+  }
+  if (IS_VAR_DATA_TYPE(colType)) {
+    if (!qExplainIsStringType(colType) || !qExplainIsStringType(valType)) {
+      return false;
     }
-    default:
-      *(bool*)pContext = false;
-      return DEAL_RES_END;
+    if (colType == TSDB_DATA_TYPE_NCHAR) {
+      return valType == TSDB_DATA_TYPE_NCHAR || valType == TSDB_DATA_TYPE_VARCHAR;
+    }
+    return valType != TSDB_DATA_TYPE_NCHAR;
   }
+  if (IS_NUMERIC_TYPE(colType)) {
+    if (IS_SIGNED_NUMERIC_TYPE(colType) && IS_SIGNED_NUMERIC_TYPE(valType)) {
+      return colType >= valType;
+    }
+    return false;
+  }
+  return colType == valType;
+}
 
-  return DEAL_RES_CONTINUE;
+static bool qExplainInValueCompatible(int8_t colType, int8_t valType) {
+  if (colType == TSDB_DATA_TYPE_FLOAT || colType == TSDB_DATA_TYPE_GEOMETRY ||
+      colType == TSDB_DATA_TYPE_JSON) {
+    return false;
+  }
+  if (valType == TSDB_DATA_TYPE_GEOMETRY || valType == TSDB_DATA_TYPE_JSON ||
+      valType == TSDB_DATA_TYPE_NULL) {
+    return false;
+  }
+  if (IS_VAR_DATA_TYPE(colType)) {
+    if (!qExplainIsStringType(colType) || !qExplainIsStringType(valType)) {
+      return false;
+    }
+    if (colType == TSDB_DATA_TYPE_NCHAR) {
+      return valType == TSDB_DATA_TYPE_NCHAR || valType == TSDB_DATA_TYPE_VARCHAR;
+    }
+    return valType != TSDB_DATA_TYPE_NCHAR;
+  }
+  if (IS_NUMERIC_TYPE(colType)) {
+    bool leftOk = IS_SIGNED_NUMERIC_TYPE(colType) || IS_UNSIGNED_NUMERIC_TYPE(colType) ||
+                  colType == TSDB_DATA_TYPE_DOUBLE;
+    if (!leftOk) {
+      return false;
+    }
+    return IS_SIGNED_NUMERIC_TYPE(valType) || IS_UNSIGNED_NUMERIC_TYPE(valType) ||
+           valType == TSDB_DATA_TYPE_DOUBLE || valType == TSDB_DATA_TYPE_VARCHAR ||
+           valType == TSDB_DATA_TYPE_BINARY || valType == TSDB_DATA_TYPE_VARBINARY;
+  }
+  return valType == colType;
+}
+
+static bool qExplainTagIndexOperSupported(const SOperatorNode* pOp) {
+  if (pOp == NULL || pOp->pLeft == NULL) {
+    return false;
+  }
+  switch (pOp->opType) {
+    case OP_TYPE_GREATER_THAN:
+    case OP_TYPE_GREATER_EQUAL:
+    case OP_TYPE_LOWER_THAN:
+    case OP_TYPE_LOWER_EQUAL:
+    case OP_TYPE_EQUAL: {
+      if (qExplainIsJsonPathNode(pOp->pLeft)) {
+        return pOp->pRight != NULL && nodeType(pOp->pRight) == QUERY_NODE_VALUE &&
+               !qExplainIsNullValueNode((const SValueNode*)pOp->pRight);
+      }
+      if (qExplainIsTagColumnNode(pOp->pLeft) && pOp->pRight != NULL &&
+          nodeType(pOp->pRight) == QUERY_NODE_VALUE) {
+        const SValueNode* pVal = (const SValueNode*)pOp->pRight;
+        if (qExplainIsNullValueNode(pVal)) {
+          return false;
+        }
+        return qExplainValueCompatibleForCmp(((const SColumnNode*)pOp->pLeft)->node.resType.type,
+                                             pVal->node.resType.type);
+      }
+      if (nodeType(pOp->pLeft) == QUERY_NODE_VALUE && pOp->pRight != NULL &&
+          qExplainIsTagColumnNode(pOp->pRight)) {
+        const SValueNode* pVal = (const SValueNode*)pOp->pLeft;
+        if (qExplainIsNullValueNode(pVal)) {
+          return false;
+        }
+        return qExplainValueCompatibleForCmp(((const SColumnNode*)pOp->pRight)->node.resType.type,
+                                             pVal->node.resType.type);
+      }
+      return false;
+    }
+    case OP_TYPE_IN: {
+      if (!qExplainIsTagColumnNode(pOp->pLeft) || pOp->pRight == NULL ||
+          nodeType(pOp->pRight) != QUERY_NODE_NODE_LIST) {
+        return false;
+      }
+      int8_t colType = ((const SColumnNode*)pOp->pLeft)->node.resType.type;
+      const SNodeListNode* pList = (const SNodeListNode*)pOp->pRight;
+      if (pList->pNodeList == NULL || LIST_LENGTH(pList->pNodeList) <= 0) {
+        return false;
+      }
+      SNode* pItem = NULL;
+      bool   hasNonNull = false;
+      FOREACH(pItem, pList->pNodeList) {
+        if (pItem == NULL || nodeType(pItem) != QUERY_NODE_VALUE) {
+          return false;
+        }
+        const SValueNode* pVal = (const SValueNode*)pItem;
+        if (qExplainIsNullValueNode(pVal)) {
+          continue;
+        }
+        if (!qExplainInValueCompatible(colType, pVal->node.resType.type)) {
+          return false;
+        }
+        hasNonNull = true;
+      }
+      return hasNonNull;
+    }
+    case OP_TYPE_IS_NULL:
+    case OP_TYPE_IS_NOT_NULL:
+      return qExplainIsTagColumnNode(pOp->pLeft);
+    case OP_TYPE_JSON_CONTAINS:
+      return qExplainIsJsonPathNode(pOp->pLeft) && pOp->pRight != NULL &&
+             nodeType(pOp->pRight) == QUERY_NODE_VALUE &&
+             !qExplainIsNullValueNode((const SValueNode*)pOp->pRight);
+    default:
+      return false;
+  }
 }
 
 static bool qExplainCouldApplyTagIndex(SNode* pTagIndexCond) {
   if (NULL == pTagIndexCond) {
     return false;
   }
-
-  bool couldApply = true;
-  nodesWalkExpr(pTagIndexCond, qExplainVerifyIndex, &couldApply);
-
-  return couldApply;
+  if (nodeType(pTagIndexCond) == QUERY_NODE_LOGIC_CONDITION) {
+    const SLogicConditionNode* pLogic = (const SLogicConditionNode*)pTagIndexCond;
+    if (pLogic->pParameterList == NULL || LIST_LENGTH(pLogic->pParameterList) <= 0) {
+      return false;
+    }
+    if (pLogic->condType == LOGIC_COND_TYPE_AND) {
+      SNode* pChild = NULL;
+      FOREACH(pChild, pLogic->pParameterList) {
+        if (qExplainCouldApplyTagIndex(pChild)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (pLogic->condType == LOGIC_COND_TYPE_OR) {
+      SNode* pChild = NULL;
+      FOREACH(pChild, pLogic->pParameterList) {
+        if (!qExplainCouldApplyTagIndex(pChild)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+  if (nodeType(pTagIndexCond) == QUERY_NODE_OPERATOR) {
+    return qExplainTagIndexOperSupported((const SOperatorNode*)pTagIndexCond);
+  }
+  return false;
 }
 
 static SNode* qExplainScanTagIndexCond(const SScanPhysiNode* pScan, SSubplan* pPlan) {

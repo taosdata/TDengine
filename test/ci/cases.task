@@ -976,6 +976,10 @@
 ,,y,.,CASE_TIMEOUT=3600 ./ci/pytest.sh pytest cases/15-TagIndices/test_index_overflow.py --timeout=3600
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_perf.py
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_basic.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_operators.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_operators_boundary.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_operators_stability.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_operators_perf.py
 # 16-Views
 ,,y,.,./ci/pytest.sh pytest cases/16-Views/test_view_basic.py
 ,,y,.,./ci/pytest.sh pytest cases/16-Views/test_view_cache.py
