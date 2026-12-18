@@ -278,7 +278,7 @@ class TestTimeAlignExtSource:
             PAR_SYNTAX_ERROR)
 
         # Definition and visibility errors on the external Projection.
-        tdSql.error(f"select * from table(time_align(table {qualified}, 'voltage:LINEAR:_x'))",
+        tdSql.error(f"select * from table(time_align(table {qualified}, 'voltage:LINER:_x'))",
                     PAR_NOT_ALLOWED_FUNC)
         tdSql.error(f"select * from table(time_align(table {qualified}, 'nocol:PREV:_x'))",
                     PAR_INVALID_COLUMN)
@@ -288,6 +288,267 @@ class TestTimeAlignExtSource:
                     PAR_INVALID_COLUMN)
         tdSql.error(f"select ts from table(time_align(table {qualified}, 'voltage:PREV:_p')) "
                     f"where current > 1", PAR_INVALID_COLUMN)
+
+    def test_external_linear(self):
+        """LINEAR interpolation on primary-key external tables and vtables.
+
+        The external table's primary timestamp is the linear time axis; remote
+        numeric/DECIMAL types interpolate like local columns while VARCHAR NULL
+        rows stay NULL.  Duration bounds both endpoints, outer WHERE does not
+        truncate remote input, and the virtual table over the external source
+        follows the same rules.  An external table without a primary key and a
+        view reject LINEAR as unsupported.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: virtual, time_align, linear, ext_source, negative, ci
+        """
+        qualified = f"{self.SOURCE}.public.t_ext"
+        tdSql.execute(f"use {self.VTABLE_DB}")
+
+        tdSql.query(f"select ts from {qualified} order by ts")
+        ts_vals = [self._ts_ms(row[0]) for row in tdSql.queryResult]
+        tdSql.checkRows(4)
+        assert tdSql.queryCols == 1
+        assert ts_vals == sorted(ts_vals)
+        assert ts_vals == [
+            self._ts_ms(datetime.fromisoformat(value))
+            for value in (
+                "2024-01-01 00:00:00",
+                "2024-01-01 00:00:01",
+                "2024-01-01 00:00:02",
+                "2024-01-01 00:00:04",
+            )
+        ], ts_vals
+
+        def check_rows(sql, expected):
+            tdSql.query(sql)
+            tdSql.checkRows(len(expected))
+            width = len(expected[0])
+            for row in expected:
+                assert len(row) == width, f"{sql}: ragged expected rows"
+            assert tdSql.queryCols == width, (
+                f"{sql}: expected {width} columns, got {tdSql.queryCols}"
+            )
+            for row_index, row in enumerate(expected):
+                for col_index, value in enumerate(row):
+                    got = tdSql.queryResult[row_index][col_index]
+                    if isinstance(got, datetime):
+                        got = self._ts_ms(got)
+                    if value is None:
+                        assert got is None, (
+                            f"{sql}: row {row_index} col {col_index}: {got!r} != None"
+                        )
+                    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                        assert got is not None and abs(float(got) - float(value)) <= 1e-6, (
+                            f"{sql}: row {row_index} col {col_index}: {got!r} != {value!r}"
+                        )
+                    else:
+                        assert got == value, (
+                            f"{sql}: row {row_index} col {col_index}: {got!r} != {value!r}"
+                        )
+
+        # t_ext: ts 0,1,2,4; voltage 1,NULL,3,5; current 10,20,NULL,50.
+        check_rows(
+            f"select ts, voltage_l, current_l from table(time_align(table "
+            f"{qualified}, 'voltage:LINEAR:_l;current:LINEAR:_l')) order by ts",
+            [
+                [ts_vals[0], 1.0, 10.0],
+                [ts_vals[1], 2.0, 20.0],
+                [ts_vals[2], 3.0, 30.0],
+                [ts_vals[3], 5.0, 50.0],
+            ],
+        )
+
+        # DECIMAL metric: ts 0=10.50, ts 1=NULL, ts 2=20.50, ts 4=NULL.
+        tdSql.query(
+            f"select metric_l from table(time_align(table {qualified}, "
+            f"'metric:LINEAR:_l')) order by ts"
+        )
+        tdSql.checkRows(4)
+        assert tdSql.queryCols == 1
+        metric_expected = [10.5, 15.5, 20.5, None]
+        for row_index, value in enumerate(metric_expected):
+            got = tdSql.queryResult[row_index][0]
+            if value is None:
+                assert got is None
+            else:
+                assert abs(float(got) - value) <= 1e-6, f"metric_l row {row_index}: {got!r}"
+
+        # VARCHAR note: 'aa', NULL, '', 'bb'; NULL rows are not interpolated.
+        tdSql.query(
+            f"select note_l from table(time_align(table {qualified}, "
+            f"'note:LINEAR:_l')) order by ts"
+        )
+        tdSql.checkRows(4)
+        assert tdSql.queryCols == 1
+        for row_index, value in enumerate(["aa", None, "", "bb"]):
+            assert tdSql.queryResult[row_index][0] == value, (
+                f"note_l row {row_index}: {tdSql.queryResult[row_index][0]!r} != {value!r}"
+            )
+
+        # Duration is a closed two-sided bound on the external Projection.
+        check_rows(
+            f"select ts, voltage_l from table(time_align(table {qualified}, "
+            f"'voltage:LINEAR(1s):_l')) order by ts",
+            [
+                [ts_vals[0], 1.0],
+                [ts_vals[1], 2.0],
+                [ts_vals[2], 3.0],
+                [ts_vals[3], 5.0],
+            ],
+        )
+        check_rows(
+            f"select ts, voltage_l from table(time_align(table {qualified}, "
+            f"'voltage:LINEAR(0s):_l')) order by ts",
+            [
+                [ts_vals[0], 1.0],
+                [ts_vals[1], None],
+                [ts_vals[2], 3.0],
+                [ts_vals[3], 5.0],
+            ],
+        )
+        check_rows(
+            f"select ts, current_l from table(time_align(table {qualified}, "
+            f"'current:LINEAR(2s):_l')) order by ts",
+            [
+                [ts_vals[0], 10.0],
+                [ts_vals[1], 20.0],
+                [ts_vals[2], 30.0],
+                [ts_vals[3], 50.0],
+            ],
+        )
+        # ts 2 is 1s after ts 1 and 2s before ts 4: successor distance 2s
+        # exceeds LINEAR(1s), so the row stays NULL.
+        check_rows(
+            f"select ts, current_l from table(time_align(table {qualified}, "
+            f"'current:LINEAR(1s):_l')) order by ts",
+            [
+                [ts_vals[0], 10.0],
+                [ts_vals[1], 20.0],
+                [ts_vals[2], None],
+                [ts_vals[3], 50.0],
+            ],
+        )
+        # Outer WHERE keeps the full remote interpolation input.
+        # External timestamps are carried in microsecond precision, so use a
+        # timestamp literal rather than the millisecond epoch from ts_vals.
+        check_rows(
+            f"select ts, voltage_l from table(time_align(table {qualified}, "
+            f"'voltage:LINEAR(1s):_l')) where ts = '2024-01-01 00:00:01'",
+            [[ts_vals[1], 2.0]],
+        )
+        check_rows(
+            f"select ts, voltage_l from table(time_align(table {qualified}, "
+            f"'voltage:LINEAR:_l')) where voltage_l = 2 order by ts",
+            [[ts_vals[1], 2.0]],
+        )
+
+        # Raw vs aligned aggregates with output_raw=TRUE.
+        tdSql.query(
+            f"select count(*), count(voltage), count(voltage_l), sum(voltage), "
+            f"sum(voltage_l) from table(time_align(table {qualified}, TRUE, "
+            f"'voltage:LINEAR:_l'))"
+        )
+        tdSql.checkRows(1)
+        assert tdSql.queryCols == 5
+        for col_index, value in enumerate([4, 3, 4, 9.0, 11.0]):
+            got = tdSql.queryResult[0][col_index]
+            assert abs(float(got) - float(value)) <= 1e-6, (
+                f"aggregate col {col_index}: {got!r} != {value!r}"
+            )
+
+        # INTERVAL windows over the aligned remote column.
+        groups = {}
+        for tv, val in zip(ts_vals, [1.0, 2.0, 3.0, 5.0]):
+            start = self._window_start(tv, 2000)
+            groups.setdefault(start, [0, 0.0])
+            groups[start][0] += 1
+            groups[start][1] += val
+        check_rows(
+            f"select _wstart, count(*), sum(voltage_l) from table(time_align(table "
+            f"{qualified}, 'voltage:LINEAR:_l')) interval(2s) order by _wstart",
+            [[start, cnt, total] for start, (cnt, total) in sorted(groups.items())],
+        )
+
+        # The align barrier keeps an explicit Projection above FederatedScan.
+        tdSql.query(
+            f"explain select ts, voltage_l from table(time_align(table {qualified}, "
+            f"'voltage:LINEAR:_l'))"
+        )
+        assert tdSql.queryRows > 0 and tdSql.queryCols > 0
+        plan = "\n".join(str(row[0]) for row in tdSql.queryResult)
+        assert plan.strip()
+        assert "Projection" in plan and "Federated Scan" in plan, plan
+
+        # Virtual table backed by the external source.
+        tdSql.query(
+            "select ts, voltage_l, current_l from table(time_align(table vt_ext, "
+            "'voltage:LINEAR:_l;current:LINEAR:_l')) order by ts"
+        )
+        tdSql.checkRows(4)
+        assert tdSql.queryCols == 3
+        vt_expected = [
+            (ts_vals[0], 1.0, 10.0),
+            (ts_vals[1], 2.0, 20.0),
+            (ts_vals[2], 3.0, 30.0),
+            (ts_vals[3], 5.0, 50.0),
+        ]
+        for row_index, (row_ts, voltage, current) in enumerate(vt_expected):
+            assert self._ts_ms(tdSql.queryResult[row_index][0]) == row_ts
+            assert abs(float(tdSql.queryResult[row_index][1]) - voltage) <= 1e-6
+            assert abs(float(tdSql.queryResult[row_index][2]) - current) <= 1e-6
+        check_rows(
+            "select ts, current_l from table(time_align(table vt_ext, "
+            "'current:LINEAR(1s):_l')) order by ts",
+            [
+                [ts_vals[0], 10.0],
+                [ts_vals[1], 20.0],
+                [ts_vals[2], None],
+                [ts_vals[3], 50.0],
+            ],
+        )
+
+        # An external table without a primary key rejects LINEAR.
+        ExtSrcEnv.pg_exec(self.REMOTE_DB, [
+            "DROP TABLE IF EXISTS t_nopk_lin",
+            "CREATE TABLE t_nopk_lin (ts timestamp(3), voltage double precision)",
+            "INSERT INTO t_nopk_lin VALUES "
+            "('2024-01-01 00:00:00', 1), ('2024-01-01 00:00:02', NULL), "
+            "('2024-01-01 00:00:04', 3)",
+        ])
+        try:
+            tdSql.error(
+                f"select * from table(time_align(table {self.SOURCE}.public.t_nopk_lin, "
+                f"'voltage:LINEAR:_l'))",
+                PAR_NOT_ALLOWED_FUNC,
+            )
+            tdSql.error(
+                f"select * from table(time_align(table {self.SOURCE}.public.t_nopk_lin, "
+                f"'voltage:LINEAR(2s):_l'))",
+                PAR_NOT_ALLOWED_FUNC,
+            )
+        finally:
+            ExtSrcEnv.pg_exec(self.REMOTE_DB, ["DROP TABLE IF EXISTS t_nopk_lin"])
+
+        # A view over the external table also has no primary timestamp.
+        tdSql.execute("drop view if exists v_ext_linear")
+        tdSql.execute(f"create view v_ext_linear as select ts, voltage from {qualified}")
+        try:
+            tdSql.error(
+                "select * from table(time_align(table v_ext_linear, 'voltage:LINEAR:_l'))",
+                PAR_NOT_ALLOWED_FUNC,
+            )
+            tdSql.error(
+                "select * from table(time_align(table v_ext_linear, TRUE, "
+                "'voltage:LINEAR(1s):_l'))",
+                PAR_NOT_ALLOWED_FUNC,
+            )
+        finally:
+            tdSql.execute("drop view if exists v_ext_linear")
 
     def test_default_alignment(self):
         """PREV aligns remote columns exactly like local sources.
