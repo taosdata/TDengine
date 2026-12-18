@@ -5,161 +5,108 @@ sidebar_label: Add Machine Learning Models to TDgpt
 
 Machine and deep learning models generally require a sufficiently large training dataset to achieve good prediction performance. The training process consumes time and computational resources and often requires regular retraining and model updates based on new input data. TDgpt has built-in support for the PyTorch and Keras machine learning libraries, allowing any model developed with Torch or Keras to be seamlessly integrated and executed within the TDgpt framework.
 
-This document describes how to add trained machine or deep learning models to TDgpt.
+This document describes how to add a trained machine or deep learning model to TDgpt as a custom algorithm.
 
-## Prepare the Model
+## Overview
 
-Save your model to the `/usr/local/taos/taosanode/model/` directory on the anode. If there are multiple files in your model, you can make a subdirectory for them. As an example, the following procedure adds an autoencoder-based anomaly detection model developed in Keras to TDgpt:
+Custom algorithms are deployed to the Anode's `custom_algo_dir` directory, which defaults to `/var/lib/taos/taosanode/custom`. Each algorithm type has its own subdirectory:
 
-The name of the model in TDgpt is `sample_ad_model`.
-For the code used to train the model, see [train_ad_model.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/misc/train_ad_model.py).
-For the data used to train the model, see the [art_daily_small_noise dataset](https://raw.githubusercontent.com/numenta/NAB/master/data/artificialNoAnomaly/art_daily_small_noise.csv) from NAB.
-The trained model consists of two files, which can be downloaded from [our GitHub repository](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/model/sample-ad-autoencoder/).
+| Type | Directory | Base class |
+| --- | --- | --- |
+| Anomaly detection | `custom/ad/` | `AbstractAnomalyDetectionService` |
+| Forecast | `custom/fc/` | `AbstractForecastService` |
+| Classification | `custom/classification/` | `AbstractClassificationService` |
+| Regression | `custom/regression/` | `AbstractRegressionService` |
 
-```bash
-sample-ad-autoencoder.keras: The model file in keras format
-sample-ad-autoencoder.info: Additional parameters for the model in joblib format
-```
+## Prepare the Model Files
 
-## Save the Model
-
-The `sample-ad-autoencoder` subdirectory is created in `/usr/local/taos/taosanode/model/`, and both model files are saved to the subdirectory. The `model` directory structure is as follows:
+Save your trained model files to the Anode's model directory, `/usr/local/taos/taosanode/model/` by default. Create a subdirectory for each model to keep files organized:
 
 ```bash
-.
-└── model
-    └── sample-ad-autoencoder
-        ├── sample-ad-autoencoder.keras
-        └── sample-ad-autoencoder.info
+/usr/local/taos/taosanode/model/
+└── my-model/
+    ├── my-model.keras      # or .pt / .pkl / any format your loader accepts
+    └── my-model.info       # optional: normalization stats, thresholds, etc.
 ```
 
-## Load the Model into TDgpt
+## Write an Adapter
 
-Add Python adapter code under `taosanalytics/algo/ad/` to load the model. For reference, copy [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/misc/autoencoder.py) to that directory. Restart the Anode and run `UPDATE ALL ANODES`; the model then appears in `SHOW ANODES FULL`.
-
-The logic that you need to implement for your models is described as follows:
+Create a Python file that subclasses the appropriate TDgpt base class. Place it in the corresponding subdirectory under `custom/`. The following skeleton shows the required interface for an anomaly detection model:
 
 ```python
-class _AutoEncoderDetectionService(AbstractAnomalyDetectionService):
-    name = 'sample_ad_model'  # the name of your model as displayed by the SHOW statement
-    desc = "sample anomaly detection model based on auto encoder"
+import os
+import joblib
+import numpy as np
+from lib.base import AbstractAnomalyDetectionService
+from lib.conf import Configure
+from lib.errors import failed_load_model_except
+from lib.taosanalytics.model_cache import ModelFileManager
+
+class _MyModelDetectionService(AbstractAnomalyDetectionService):
+    name = "my_model"   # the name that appears in SHOW ANODES FULL
+    desc  = "my anomaly detection model"
 
     def __init__(self):
         super().__init__()
-
-        self.table_name = None
-        self.mean = None
-        self.std = None
-        self.threshold = None
-        self.time_interval = None
         self.model = None
-
-        # the directory in which the model files are stored. if you move your model files, you must update this value.
-        self.dir = 'sample-ad-autoencoder'  
-
-        self.root_path = conf.get_model_directory()
-
-        self.root_path = self.root_path + f'/{self.dir}/'
-
-        # check whether the specified directory exists
-        if not os.path.exists(self.root_path):
-            app_logger.log_inst.error(
-                "%s ad algorithm failed to locate default module directory:"
-                "%s, not active", self.__class__.__name__, self.root_path)
-        else:
-            app_logger.log_inst.info("%s ad algorithm root path is: %s", self.__class__.__name__,
-                                     self.root_path)
+        # Register the model file with the cache manager so it is loaded once
+        # and reused across requests.
+        ModelFileManager.get_instance().load_model_file(
+            self.name,
+            os.path.join(Configure.get_instance().get_model_directory(),
+                         "my-model/my-model"),
+            _MyModelDetectionService.do_load_model,
+            self.name,
+        )
 
     def execute(self):
-        """anomaly detection function"""
         if self.input_is_empty():
             return []
-
         if self.model is None:
-            raise FileNotFoundError("not load autoencoder model yet, or load model failed")
-
-        # initialize input data for anomaly detection
-        array_2d = np.reshape(self.list, (len(self.list), 1))
-        df = pd.DataFrame(array_2d)
-
-        # use z-score to normalize the data
-        normalized_list = (df - self.mean.value) / self.std.value
-        seq = create_sequences(normalized_list.values, self.time_interval)
-
-        # perform model inference
-        pred_list = self.model.predict(seq)
-
-        # calculate MAE loss
-        mae_loss = np.mean(np.abs(pred_list - seq), axis=1)
-        mae = mae_loss.reshape((-1))
-
-        # set values greater than threshold as anomalies
-        anomalies = mae > self.threshold
-
-        # data i is an anomaly if samples [(i - timesteps + 1) to (i)] are anomalies
-        ad_indices = []
-        for data_idx in range(self.time_interval - 1,
-                              len(normalized_list) - self.time_interval + 1):
-            if np.all(anomalies[data_idx - self.time_interval + 1: data_idx]):
-                ad_indices.append(data_idx)
-
-        # transform results to meet output requirements and support analytics
-        return [-1 if i in ad_indices else 1 for i in range(len(self.list))]
+            failed_load_model_except(self.name)
+        # Run inference and return a list: 1 = normal, -1 = anomaly
+        raise NotImplementedError("implement inference here")
 
     def set_params(self, params):
-        """load model in this function, to be called in executor"""
-        if "model" not in params:
-            raise ValueError("model needs to be specified")
+        info = ModelFileManager.get_instance().get_model(self.name)
+        self.model = info["model"]
 
-        name = params['model']
+    def get_params(self):
+        return {}
 
-        # concatenate full path of model and info files
-        module_file_path = f'{self.root_path}/{name}.keras'
-        module_info_path = f'{self.root_path}/{name}.info'
-
-        app_logger.log_inst.info("try to load module:%s", module_file_path)
-
-        # use keras api to load keras format file
-        if os.path.exists(module_file_path):
-            self.model = keras.models.load_model(module_file_path)
-        else:
-            app_logger.log_inst.error("failed to load autoencoder model file: %s", module_file_path)
-            raise FileNotFoundError(f"{module_file_path} not found")
-
-        # load info file
-        if os.path.exists(module_info_path):
-            info = joblib.load(module_info_path)
-        else:
-            app_logger.log_inst.error("failed to load autoencoder model info file: %s", module_info_path)
-            raise FileNotFoundError(f"{module_info_path} not found")
-
-        # initialize additional model inference information to an object
-        if info is not None:
-            self.mean = info["mean"]
-            self.std = info["std"]
-            self.threshold = info["threshold"]
-            self.time_interval = info["timesteps"]
-
-            app_logger.log_inst.info(
-                "load ac module success, mean: %f, std: %f, threshold: %f, time_interval: %d",
-                self.mean[0], self.std[0], self.threshold, self.time_interval
-            )
-        else:
-            app_logger.log_inst.error("failed to load %s model", name)
-            raise RuntimeError(f"failed to load model {name}")
+    @classmethod
+    def do_load_model(cls, path):
+        # Return (model_info_dict, creation_time_str).  ModelFileManager
+        # stores the dict verbatim; set_params() retrieves it via
+        # get_model() and reads info["model"] to get the loaded object.
+        raise NotImplementedError("implement model loading here")
 ```
+
+For forecast, classification, or regression models, subclass `AbstractForecastService`, `AbstractClassificationService`, or `AbstractRegressionService` respectively, and implement the corresponding `execute()` signature.
+
+## Deploy with the AI Skill
+
+TDgpt ships an AI skill at `skills/tdgpt-custom-algorithm/` (installed to `<install_dir>/skills/`, source at `tools/tdgpt/skills/`). Point your AI tool at that skill's `SKILL.md` to have it check dependencies, copy files, restart the Anode, and verify registration automatically.
+
+Alternatively, deploy manually:
+
+1. Copy the adapter file to `custom/ad/` (or the directory for your algorithm type).
+2. Copy model files to `/usr/local/taos/taosanode/model/my-model/`.
+3. Restart taosanode and run `UPDATE ALL ANODES`.
+4. Run `SHOW ANODES FULL` to confirm the algorithm appears in the list.
 
 ## Use the Model in SQL
 
-After placing the adapter and model files, restart taosanode and run `UPDATE ALL ANODES`. Use `SHOW ANODES FULL` to confirm that the model is loaded.
-
-- Set the `algo` parameter in your queries to `sample_ad_model`  to instruct TDgpt to use the new algorithm.
-- Also set the `model` parameter to `sample-ad-autoencoder` to load your pretrained model.
-
 ```sql
---- Detect anomalies in the `foo` table using the `sample_ad_model` algorithm and `sample-ad-autoencoder` model.
-SELECT
-  _wstart,
-  COUNT(*)
-FROM foo anomaly_window(val, 'algo=sample_ad_model,model=sample-ad-autoencoder');
+SELECT _wstart, COUNT(*)
+FROM foo
+ANOMALY_WINDOW(val, 'algo=my_model');
 ```
+
+Pass any extra parameters your `set_params()` reads through the options string, for example `algo=my_model,model=my-model`.
+
+## Notes
+
+- There is no hot reload. The Anode must be restarted before a newly deployed adapter takes effect.
+- Built-in algorithms ship with TDgpt and cannot be overridden by placing files under `custom/`.
+- Models that need their own virtual environment or process isolation use the dynamic model path; see the dynamic model documentation for details.
