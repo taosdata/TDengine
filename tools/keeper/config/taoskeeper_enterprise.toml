@@ -32,6 +32,9 @@ host = "127.0.0.1"
 port = 6041
 username = "root"
 password = "taosdata"
+# Set a TDengine token. A nonempty token takes precedence over username and password.
+# The service also accepts TAOS_KEEPER_TDENGINE_TOKEN. Restart after changing the token.
+token = ""
 usessl = false
 # Skip TDengine server TLS certificate verification when usessl is true.
 # Default is true for compatibility; set to false to verify the server certificate.
