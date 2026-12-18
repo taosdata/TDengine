@@ -226,6 +226,17 @@ int32_t streamAcquireTask(int64_t streamId, int64_t taskId, SStreamTask** ppTask
   return TSDB_CODE_SUCCESS;
 }
 
+bool streamTaskExists(int64_t streamId, int64_t taskId) {
+  if (gStreamMgmt.taskMap == NULL) return false;
+
+  int64_t      key[2] = {streamId, taskId};
+  SStreamTask** task = taosHashAcquire(gStreamMgmt.taskMap, key, sizeof(key));
+  if (task == NULL) return false;
+
+  taosHashRelease(gStreamMgmt.taskMap, task);
+  return true;
+}
+
 void streamReleaseTask(void* taskAddr) {
   if (NULL == taskAddr) {
     return;

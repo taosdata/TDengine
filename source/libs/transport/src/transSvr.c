@@ -1470,6 +1470,10 @@ static void uvOnPipeWriteCb(uv_write_t* req, int status) {
 static int32_t uvPrepareSendData(SSvrRespMsg* smsg, uv_buf_t* wb) {
   SSvrConn*  pConn = smsg->pConn;
   STransMsg* pMsg = &smsg->msg;
+  if (pMsg->contLen < 0 || pMsg->contLen >= TRANS_MSG_LIMIT) {
+    tError("%s conn:%p, invalid response contLen:%d", transLabel(pConn->pInst), pConn, pMsg->contLen);
+    return TSDB_CODE_INVALID_MSG;
+  }
   if (pMsg->pCont == 0) {
     pMsg->pCont = (void*)rpcMallocCont(0);
     if (pMsg->pCont == NULL) {
@@ -1506,6 +1510,11 @@ static int32_t uvPrepareSendData(SSvrRespMsg* smsg, uv_buf_t* wb) {
       pInst->compressSize != -1 && pInst->compressSize < pMsg->contLen) {
     len = transCompressMsg(pMsg->pCont, pMsg->contLen) + sizeof(STransMsgHead);
     pHead->msgLen = (int32_t)htonl((uint32_t)len);
+  }
+  if (!transFrameLenValid(len)) {
+    tError("%s conn:%p, invalid response frame len:%d, contLen:%d, limit:%d", transLabel(pInst), pConn, len,
+           pMsg->contLen, (int32_t)TRANS_MSG_LIMIT);
+    return TSDB_CODE_INVALID_MSG;
   }
 
   STraceId* trace = &pMsg->info.traceId;
@@ -1544,6 +1553,7 @@ static int32_t uvBuildToSendData(SSvrConn* pConn, uv_buf_t** ppBuf, int32_t* buf
     uv_buf_t     wb;
     code = uvPrepareSendData(pMsg, &wb);
     if (code != 0) {
+      destroySmsg(pMsg);
       return code;
     }
     pWb[count] = wb;

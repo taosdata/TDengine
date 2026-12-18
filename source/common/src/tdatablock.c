@@ -24,6 +24,9 @@
 
 #define MALLOC_ALIGN_BYTES 32
 #define BLOCK_RECYCLE_MIN_ROWS 100000
+// blockEncode() writes an int32 row count and BitmapLen() rounds with +7.
+// Keep regular encoding within the row limit accepted by the bounded decoder.
+#define BLOCK_CODEC_MAX_ROWS (INT32_MAX - 7)
 
 static SSDataBlock*     gBlockRecycleHead = NULL;
 static volatile int64_t gBlockRecycleCurrentTime = 0;
@@ -312,13 +315,142 @@ int32_t colDataGetRowLength(const SColumnInfoData* pColumnInfoData, int32_t rowI
   // }
 }
 
-int32_t colDataGetFullLength(const SColumnInfoData* pColumnInfoData, int32_t numOfRows) {
-  if (IS_VAR_DATA_TYPE(pColumnInfoData->info.type)) {
-    return colDataGetLength(pColumnInfoData, numOfRows) + sizeof(int32_t) * numOfRows;
-  } else {
-    return ((pColumnInfoData->info.type == TSDB_DATA_TYPE_NULL) ? 0 : pColumnInfoData->info.bytes * numOfRows) +
-           BitmapLen(numOfRows);
+static int64_t blockDataVarRecordLen(int8_t colType, const char* pRec, int64_t avail);
+
+static int32_t colDataGetPayloadLength(const SColumnInfoData* pColumnInfoData,
+                                       int32_t numOfRows, size_t* pLength) {
+  *pLength = 0;
+  if (pColumnInfoData == NULL || numOfRows < 0) {
+    return TSDB_CODE_INVALID_PARA;
   }
+  if (numOfRows == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (IS_VAR_DATA_TYPE(pColumnInfoData->info.type)) {
+    if (pColumnInfoData->pData == NULL) {
+      if (pColumnInfoData->varmeta.length > (uint32_t)INT32_MAX) {
+        return TSDB_CODE_OUT_OF_BUFFER;
+      }
+      if (pColumnInfoData->varmeta.offset != NULL) {
+        for (int32_t row = 0; row < numOfRows; ++row) {
+          int32_t offset = pColumnInfoData->varmeta.offset[row];
+          if (offset == -1) {
+            continue;
+          }
+          if (pColumnInfoData->varmeta.length == 0 && offset == 0) {
+            continue;
+          }
+          return TSDB_CODE_INVALID_PARA;
+        }
+      }
+      *pLength = pColumnInfoData->varmeta.length;
+      return TSDB_CODE_SUCCESS;
+    }
+    if (!pColumnInfoData->reassigned && pColumnInfoData->varmeta.length > (uint32_t)INT32_MAX) {
+      return TSDB_CODE_OUT_OF_BUFFER;
+    }
+    if (pColumnInfoData->varmeta.offset == NULL) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+
+    bool    reassigned = pColumnInfoData->reassigned;
+    size_t  total = 0;
+    bool    hasLast = false;
+    int32_t lastOffset = 0;
+    int64_t lastLength = 0;
+    for (int32_t row = 0; row < numOfRows; ++row) {
+      int32_t offset = pColumnInfoData->varmeta.offset[row];
+      if (offset == -1) {
+        continue;
+      }
+      // The decoder normalizes zero offsets in an empty variable column to NULL.
+      if (!reassigned && pColumnInfoData->varmeta.length == 0 && offset == 0) {
+        continue;
+      }
+      if (offset < 0 || (uint32_t)offset >= pColumnInfoData->varmeta.length) {
+        return TSDB_CODE_INVALID_PARA;
+      }
+
+      int64_t colLength = 0;
+      if (hasLast && offset == lastOffset) {
+        colLength = lastLength;
+      } else {
+        int64_t available = (int64_t)pColumnInfoData->varmeta.length - offset;
+        colLength = blockDataVarRecordLen(pColumnInfoData->info.type,
+                                          pColumnInfoData->pData + offset, available);
+        if (colLength <= 0 || colLength > available) {
+          return TSDB_CODE_INVALID_PARA;
+        }
+        if (IS_STR_DATA_BLOB(pColumnInfoData->info.type) && colLength > TSDB_MAX_BLOB_LEN) {
+          return TSDB_CODE_INVALID_PARA;
+        }
+        hasLast = true;
+        lastOffset = offset;
+        lastLength = colLength;
+      }
+      if (reassigned) {
+        if ((uint64_t)colLength > (uint64_t)INT32_MAX - total) {
+          return TSDB_CODE_OUT_OF_BUFFER;
+        }
+        total += (size_t)colLength;
+      }
+    }
+
+    *pLength = reassigned ? total : pColumnInfoData->varmeta.length;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pColumnInfoData->info.type == TSDB_DATA_TYPE_NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pColumnInfoData->info.bytes < 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  const size_t rows = (size_t)numOfRows;
+  const size_t width = (size_t)pColumnInfoData->info.bytes;
+  if (width > 0 && rows > SIZE_MAX / width) {
+    return TSDB_CODE_OUT_OF_BUFFER;
+  }
+  const size_t length = width * rows;
+  if (length > (size_t)INT32_MAX) {
+    return TSDB_CODE_OUT_OF_BUFFER;
+  }
+
+  *pLength = length;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Returns the serialized column size, or SIZE_MAX with terrno set on failure.
+size_t colDataGetFullLength(const SColumnInfoData* pColumnInfoData, int32_t numOfRows) {
+  if (pColumnInfoData == NULL || numOfRows <= 0) {
+    return 0;
+  }
+
+  size_t  payloadLen = 0;
+  int32_t code = colDataGetPayloadLength(pColumnInfoData, numOfRows, &payloadLen);
+  if (code != TSDB_CODE_SUCCESS) {
+    terrno = code;
+    return SIZE_MAX;
+  }
+
+  const size_t rows = (size_t)numOfRows;
+  if (IS_VAR_DATA_TYPE(pColumnInfoData->info.type)) {
+    if (rows > SIZE_MAX / sizeof(int32_t) ||
+        payloadLen > SIZE_MAX - sizeof(int32_t) * rows) {
+      terrno = TSDB_CODE_OUT_OF_BUFFER;
+      return SIZE_MAX;
+    }
+    return payloadLen + sizeof(int32_t) * rows;
+  }
+
+  const size_t bitmapLen = BitmapLen(rows);
+  if (payloadLen > SIZE_MAX - bitmapLen) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return SIZE_MAX;
+  }
+  return payloadLen + bitmapLen;
 }
 
 int32_t getJsonValueLen(const char* data) {
@@ -1473,6 +1605,55 @@ _exit:
   return code;
 }
 
+// Shared variable columns reference payloads directly and are not compacted when rows are cut.
+// Recompute the retained payload extent instead of using the first removed row's offset.
+static void colDataRecalcReassignedVarLength(SColumnInfoData* pCol, size_t numOfRows) {
+  if (!pCol->reassigned || pCol->pData == NULL || pCol->varmeta.offset == NULL) {
+    return;
+  }
+
+  uint32_t oldLength = pCol->varmeta.length;
+  if (oldLength == 0) {
+    return;
+  }
+
+  int64_t newLength = 0;
+  bool    hasLast = false;
+  int32_t lastOffset = 0;
+  int64_t lastRecordLen = 0;
+  for (size_t row = 0; row < numOfRows; ++row) {
+    int32_t offset = pCol->varmeta.offset[row];
+    if (offset == -1) {
+      continue;
+    }
+
+    int64_t recordLen = 0;
+    if (hasLast && offset == lastOffset) {
+      recordLen = lastRecordLen;
+    } else {
+      if (offset < 0 || (uint32_t)offset >= oldLength) {
+        return;
+      }
+
+      int64_t available = (int64_t)oldLength - offset;
+      recordLen = blockDataVarRecordLen(pCol->info.type, pCol->pData + offset, available);
+      if (recordLen <= 0 || recordLen > available) {
+        return;
+      }
+      hasLast = true;
+      lastOffset = offset;
+      lastRecordLen = recordLen;
+    }
+
+    int64_t end = (int64_t)offset + recordLen;
+    if (end > newLength) {
+      newLength = end;
+    }
+  }
+
+  pCol->varmeta.length = (uint32_t)newLength;
+}
+
 void blockDataShrinkNRows(SSDataBlock* pBlock, int32_t numOfRows) {
   if (numOfRows == 0) {
     return;
@@ -1491,7 +1672,11 @@ void blockDataShrinkNRows(SSDataBlock* pBlock, int32_t numOfRows) {
     }
 
     if (IS_VAR_DATA_TYPE(pCol->info.type)) {
-      pCol->varmeta.length = pCol->varmeta.offset[pBlock->info.rows - numOfRows];
+      if (pCol->reassigned) {
+        colDataRecalcReassignedVarLength(pCol, (size_t)(pBlock->info.rows - numOfRows));
+      } else {
+        pCol->varmeta.length = pCol->varmeta.offset[pBlock->info.rows - numOfRows];
+      }
       memset(pCol->varmeta.offset + pBlock->info.rows - numOfRows, 0, sizeof(*pCol->varmeta.offset) * numOfRows);
     } else {
       int32_t i = pBlock->info.rows - numOfRows;
@@ -1517,15 +1702,32 @@ void blockDataShrinkNRows(SSDataBlock* pBlock, int32_t numOfRows) {
 }
 
 size_t blockDataGetSize(const SSDataBlock* pBlock) {
+  if (pBlock == NULL || pBlock->pDataBlock == NULL || pBlock->info.rows <= 0) {
+    return 0;
+  }
+  if (pBlock->info.rows > INT32_MAX) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return SIZE_MAX;
+  }
+
+  const int32_t numOfRows = (int32_t)pBlock->info.rows;
   size_t total = 0;
   size_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
-  for (int32_t i = 0; i < numOfCols; ++i) {
+  for (size_t i = 0; i < numOfCols; ++i) {
     SColumnInfoData* pColInfoData = taosArrayGet(pBlock->pDataBlock, i);
     if (pColInfoData == NULL) {
       continue;
     }
 
-    total += colDataGetFullLength(pColInfoData, pBlock->info.rows);
+    size_t colSize = colDataGetFullLength(pColInfoData, numOfRows);
+    if (colSize == SIZE_MAX) {
+      return SIZE_MAX;
+    }
+    if (colSize > SIZE_MAX - total) {
+      terrno = TSDB_CODE_OUT_OF_BUFFER;
+      return SIZE_MAX;
+    }
+    total += colSize;
   }
 
   return total;
@@ -1729,9 +1931,27 @@ int32_t blockDataExtractBlock(SSDataBlock* pBlock, int32_t startIndex, int32_t r
 // per column precision(1) + scale(1), the meta and data counted by
 // blockDataGetSize, and a 4-byte length. Keep in sync with the layout.
 size_t blockDataGetBufSize(const SSDataBlock* pBlock) {
+  if (pBlock == NULL || pBlock->pDataBlock == NULL || pBlock->info.rows < 0) {
+    return SIZE_MAX;
+  }
+
   size_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
-  return sizeof(uint32_t) + blockDataGetSize(pBlock) +
-         numOfCols * (sizeof(int32_t) + 2 * sizeof(uint8_t));
+  size_t dataSize = blockDataGetSize(pBlock);
+  const size_t colMetaSize = sizeof(int32_t) + 2 * sizeof(uint8_t);
+  if (dataSize == SIZE_MAX) {
+    return SIZE_MAX;
+  }
+  if (numOfCols > (SIZE_MAX - sizeof(uint32_t)) / colMetaSize) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return SIZE_MAX;
+  }
+
+  size_t overhead = sizeof(uint32_t) + numOfCols * colMetaSize;
+  if (dataSize > SIZE_MAX - overhead) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return SIZE_MAX;
+  }
+  return overhead + dataSize;
 }
 
 /**
@@ -1746,12 +1966,18 @@ size_t blockDataGetBufSize(const SSDataBlock* pBlock) {
  * @return
  */
 int32_t blockDataToBuf(char* buf, const SSDataBlock* pBlock) {
+  if (buf == NULL || pBlock == NULL || pBlock->pDataBlock == NULL || pBlock->info.rows < 0 ||
+      pBlock->info.rows > INT32_MAX) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
   // write the number of rows
   uint32_t rows = pBlock->info.rows;
   memcpy(buf, &rows, sizeof(rows));
 
   size_t  numOfCols = taosArrayGetSize(pBlock->pDataBlock);
   int32_t numOfRows = pBlock->info.rows;
+  size_t  numOfRowsSz = (size_t)numOfRows;
 
   char* pStart = buf + sizeof(uint32_t);
 
@@ -1761,19 +1987,30 @@ int32_t blockDataToBuf(char* buf, const SSDataBlock* pBlock) {
       continue;
     }
 
+    size_t  payloadLen = 0;
+    int32_t code = colDataGetPayloadLength(pCol, numOfRows, &payloadLen);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+
     *pStart++ = pCol->info.precision;
     *pStart++ = pCol->info.scale;
 
     char* encodedOffsets = pStart;
     if (IS_VAR_DATA_TYPE(pCol->info.type)) {
-      memcpy(pStart, pCol->varmeta.offset, numOfRows * sizeof(int32_t));
-      pStart += numOfRows * sizeof(int32_t);
+      if (numOfRowsSz > 0) {
+        memcpy(pStart, pCol->varmeta.offset, numOfRowsSz * sizeof(int32_t));
+      }
+      pStart += numOfRowsSz * sizeof(int32_t);
     } else {
-      memcpy(pStart, pCol->nullbitmap, BitmapLen(numOfRows));
-      pStart += BitmapLen(pBlock->info.rows);
+      size_t bitmapLen = BitmapLen(numOfRowsSz);
+      if (bitmapLen > 0) {
+        memcpy(pStart, pCol->nullbitmap, bitmapLen);
+      }
+      pStart += bitmapLen;
     }
 
-    uint32_t dataSize = colDataGetLength(pCol, numOfRows);
+    uint32_t dataSize = (uint32_t)payloadLen;
 
     memcpy(pStart, &dataSize, sizeof(dataSize));
     pStart += sizeof(int32_t);
@@ -1782,7 +2019,7 @@ int32_t blockDataToBuf(char* buf, const SSDataBlock* pBlock) {
       char* payload = pStart;
       for (int32_t row = 0; row < numOfRows; ++row) {
         int32_t offset = pCol->varmeta.offset[row];
-        if (offset < 0) {
+        if (offset == -1) {
           continue;
         }
 
@@ -1814,10 +2051,7 @@ int32_t blockDataToBuf(char* buf, const SSDataBlock* pBlock) {
 }
 
 // Returns the total serialized length of one var-type record, or a
-// non-positive value when the record header cannot be read within avail
-// bytes or the JSON type byte is invalid. Only the header bounds are
-// checked here; the length rules for JSON and varchar are owned by
-// calcStrBytesByType (getJsonValueLen returns 0 for an invalid JSON type).
+// non-positive value when the record cannot be read within avail bytes.
 static int64_t blockDataVarRecordLen(int8_t colType, const char* pRec,
                                      int64_t avail) {
   if (IS_STR_DATA_BLOB(colType)) {
@@ -1834,26 +2068,12 @@ static int64_t blockDataVarRecordLen(int8_t colType, const char* pRec,
     return (int64_t)BLOBSTR_HEADER_SIZE + length;
   }
   if (colType == TSDB_DATA_TYPE_JSON) {
-    if (avail < (int64_t)CHAR_BYTES) {
+    size_t recordLen = 0;
+    if (avail <= 0 ||
+        !blockDataValidateVariableValue(colType, pRec, (size_t)avail, &recordLen)) {
       return -1;
     }
-    if (*pRec == TSDB_DATA_TYPE_NCHAR &&
-        avail < (int64_t)(CHAR_BYTES + VARSTR_HEADER_SIZE)) {
-      return -1;
-    }
-    if (*pRec != TSDB_DATA_TYPE_NULL && *pRec != TSDB_DATA_TYPE_NCHAR &&
-        *pRec != TSDB_DATA_TYPE_DOUBLE && *pRec != TSDB_DATA_TYPE_BOOL &&
-        avail < (int64_t)sizeof(STag)) {
-      return -1;
-    }
-    if (avail >= (int64_t)sizeof(STag) && tTagIsJson(pRec)) {
-      const STag *pTag = (const STag *)pRec;
-      if (pTag->len < (int32_t)sizeof(STag) || pTag->len > avail ||
-          !tTagValidateJson(pTag, (int32_t)avail)) {
-        return -1;
-      }
-      return pTag->len;
-    }
+    return (int64_t)recordLen;
   } else if (avail < (int64_t)VARSTR_HEADER_SIZE) {
     return -1;
   }
@@ -4681,7 +4901,9 @@ int32_t blockDataTrimFirstRowsCompact(SSDataBlock* pBlock, size_t n) {
 static void colDataKeepFirstNRows(SColumnInfoData* pColInfoData, size_t n, size_t total) {
   if (n >= total || n == 0) return;
   if (IS_VAR_DATA_TYPE(pColInfoData->info.type)) {
-    if (pColInfoData->varmeta.length != 0) {
+    if (pColInfoData->reassigned) {
+      colDataRecalcReassignedVarLength(pColInfoData, n);
+    } else if (pColInfoData->varmeta.length != 0) {
       int32_t newLen = pColInfoData->varmeta.offset[n];
       if (-1 == newLen) {
         for (int i = n - 1; i >= 0; --i) {
@@ -5732,6 +5954,11 @@ static int32_t blockCheckSize(int64_t blockSize) {
 }
 // return length of encoded data, return -1 if failed
 int32_t blockEncodeImpl(const SSDataBlock* pBlock, char* data, size_t dataBuflen, int32_t numOfCols, bool internal) {
+  if (pBlock != NULL && pBlock->info.rows > BLOCK_CODEC_MAX_ROWS) {
+    uError("block rows:%" PRId64 " exceeds encoded row limit:%d", pBlock->info.rows, BLOCK_CODEC_MAX_ROWS);
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return -1;
+  }
   int32_t code = blockDataCheck(pBlock);
   if (code != TSDB_CODE_SUCCESS) {
     terrno = code;
@@ -5820,7 +6047,7 @@ int32_t blockEncodeImpl(const SSDataBlock* pBlock, char* data, size_t dataBuflen
         memcpy(data, pColRes->varmeta.offset, metaSize);
       }
     } else {
-      metaSize = BitmapLen(numOfRows);
+      metaSize = BitmapLen((size_t)numOfRows);
       if (dataLen + metaSize > dataBuflen) goto _exit;
       memcpy(data, pColRes->nullbitmap, metaSize);
     }
@@ -6341,7 +6568,7 @@ static int32_t blockValidateEncoding(const SSDataBlock* pBlock, const char* pDat
   if (!blockDecodeReadBounded(pData, blockLen, &offset, &numOfRows, sizeof(numOfRows)) ||
       !blockDecodeReadBounded(pData, blockLen, &offset, &numOfCols, sizeof(numOfCols)) ||
       !blockDecodeSkipBounded(blockLen, &offset, sizeof(int32_t) + sizeof(uint64_t)) || numOfRows <= 0 ||
-      numOfRows > INT32_MAX - 7 || numOfCols < 0) {
+      numOfRows > BLOCK_CODEC_MAX_ROWS || numOfCols < 0) {
     return blockDecodeInvalidMessage();
   }
 
@@ -6736,12 +6963,36 @@ int32_t trimDataBlock(SSDataBlock* pBlock, int32_t totalRows, const bool* pBoolL
   return code;
 }
 
+static int32_t blockGetEncodeSizeImpl(const SSDataBlock* pBlock, bool internal) {
+  if (pBlock == NULL || pBlock->pDataBlock == NULL || pBlock->info.rows < 0) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return -1;
+  }
+  if (pBlock->info.rows > BLOCK_CODEC_MAX_ROWS) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return -1;
+  }
+
+  const size_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
+  const size_t metaSize =
+      internal ? blockDataGetSerialMetaSizeInternal(numOfCols) : blockDataGetSerialMetaSize(numOfCols);
+  const size_t dataSize = blockDataGetSize(pBlock);
+  if (dataSize == SIZE_MAX) {
+    return -1;
+  }
+  if (metaSize > INT32_MAX || dataSize > (size_t)INT32_MAX - metaSize) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return -1;
+  }
+  return (int32_t)(metaSize + dataSize);
+}
+
 int32_t blockGetEncodeSize(const SSDataBlock* pBlock) {
-  return blockDataGetSerialMetaSize(taosArrayGetSize(pBlock->pDataBlock)) + blockDataGetSize(pBlock);
+  return blockGetEncodeSizeImpl(pBlock, false);
 }
 
 int32_t blockGetInternalEncodeSize(const SSDataBlock* pBlock) {
-  return blockDataGetSerialMetaSizeInternal(taosArrayGetSize(pBlock->pDataBlock)) + blockDataGetSize(pBlock);
+  return blockGetEncodeSizeImpl(pBlock, true);
 }
 
 
@@ -7071,8 +7322,11 @@ static bool colDataSharedSpan(const SColumnInfoData* pColInfoData, int32_t start
 
   for (int32_t row = startIndex; row <= endIndex; ++row) {
     int32_t offset = pColInfoData->varmeta.offset[row];
-    if (offset < 0) {
+    if (offset == -1) {
       continue;  // null value of var type
+    }
+    if (offset < 0) {
+      return false;
     }
 
     if ((int64_t)offset >= (int64_t)pColInfoData->varmeta.length) {
@@ -7164,8 +7418,13 @@ static int32_t colDataMeasureVarRows(const SColumnInfoData* pCol, int32_t start,
   int64_t total = 0;
   for (int32_t row = start; row <= end; ++row) {
     int32_t offset = pCol->varmeta.offset[row];
-    if (offset < 0) {
+    if (offset == -1) {
       continue;  // null value of var type
+    }
+    if (offset < 0) {
+      uError("invalid var data offset:%d, length:%u, row:%d, colType:%d",
+             offset, pCol->varmeta.length, row, pCol->info.type);
+      return TSDB_CODE_INVALID_PARA;
     }
 
     int64_t available = (int64_t)pCol->varmeta.length - offset;

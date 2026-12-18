@@ -768,7 +768,12 @@ int32_t buildMoveAlignWindowInMem(SAlignGrpMgr* pAlignGrpMgr, SSDataBlock* pBloc
   size_t  numOfCols = taosArrayGetSize(pBlock->pDataBlock);
 
   size_t             dataEncodeBufSize = sizeof(SSlidingWindowInMem) + sizeof(SMoveWindowInfo);
-  size_t             moveSize = blockGetEncodeSize(pBlock);
+  int32_t            encodedSize = blockGetEncodeSize(pBlock);
+  if (encodedSize < 0) {
+    code = terrno;
+    goto _end;
+  }
+  size_t             moveSize = (size_t)encodedSize;
   SAlignBlocksInMem* pAlignBlockInfo = NULL;
   code = getEnoughBuffWindow(pAlignGrpMgr, dataEncodeBufSize, &pAlignBlockInfo);
   QUERY_CHECK_CODE(code, lino, _end);

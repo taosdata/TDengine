@@ -218,6 +218,31 @@ TEST(TransCompressTest, RejectsInvalidOriginalLength) {
   taosMemoryFree(msg);
 }
 
+TEST(TransFrameLengthTest, IncludesHeaderAndMatchesReceiverLimit) {
+  EXPECT_TRUE(transFrameLenValid((int32_t)sizeof(STransMsgHead)));
+  EXPECT_TRUE(transFrameLenValid((int32_t)TRANS_MSG_LIMIT - 1));
+  EXPECT_FALSE(transFrameLenValid((int32_t)TRANS_MSG_LIMIT));
+  EXPECT_FALSE(transFrameLenValid(0));
+
+  STransMsgHead head = {};
+  head.version = TRANS_VER;
+  head.msgLen = htonl((uint32_t)TRANS_MSG_LIMIT - 1);
+  SConnBuffer buf = {};
+  buf.buf = (char *)&head;
+  buf.len = sizeof(head);
+  buf.cap = sizeof(head);
+  buf.left = -1;
+  EXPECT_FALSE(transReadComplete(&buf));
+  EXPECT_FALSE(buf.invalid);
+  EXPECT_EQ((int32_t)TRANS_MSG_LIMIT - 1, buf.total);
+
+  head.msgLen = htonl((uint32_t)TRANS_MSG_LIMIT);
+  buf.left = -1;
+  buf.invalid = 0;
+  EXPECT_TRUE(transReadComplete(&buf));
+  EXPECT_TRUE(buf.invalid);
+}
+
 namespace {
 // Content length shared by the compression tests.
 constexpr int32_t kTestContLen = 4096;

@@ -251,6 +251,11 @@ typedef enum { ConnNormal, ConnAcquire, ConnRelease, ConnBroken, ConnInPool } Co
 #define transContLenFromMsg(msgLen)  (msgLen - sizeof(STransMsgHead));
 #define transIsReq(type)             (type & 1U)
 
+static inline bool transFrameLenValid(int32_t msgLen) {
+  return msgLen >= (int32_t)sizeof(STransMsgHead) &&
+         msgLen < (int32_t)TRANS_MSG_LIMIT;
+}
+
 #define transLabel(trans) ((STrans*)trans)->label
 #ifdef TD_ASTRA_RPC
 typedef struct SConnBuffer {

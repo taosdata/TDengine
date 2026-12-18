@@ -2852,6 +2852,98 @@ TEST(execUtilTest, LongJumpReleasesTaskOwnerForRunnerAndReader) {
   }
 }
 
+namespace {
+
+struct InvalidSizeBatchFetch {
+  SSDataBlock* invalid;
+  SSDataBlock* valid;
+  int32_t      calls;
+};
+
+int32_t invalidSizeBatchNext(SOperatorInfo* op, SSDataBlock** result) {
+  auto* fetch = static_cast<InvalidSizeBatchFetch*>(op->info);
+  ++fetch->calls;
+  if (fetch->calls == 1) {
+    *result = fetch->invalid;
+  } else if (fetch->calls == 2) {
+    *result = fetch->valid;
+  } else {
+    *result = nullptr;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+}  // namespace
+
+TEST(ExecUtilTest, InvalidBlockSizeFailsBatchWithoutReadingNextBlock) {
+  SSDataBlock* invalidRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&invalidRaw));
+  ScopedDataBlock invalid(invalidRaw, blockDataDestroy);
+  SColumnInfoData jsonCol =
+      createColumnInfoData(TSDB_DATA_TYPE_JSON, sizeof(STag), 1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(invalid.get(), &jsonCol));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(invalid.get(), 1));
+  auto* pJson =
+      static_cast<SColumnInfoData*>(taosArrayGet(invalid->pDataBlock, 0));
+  alignas(int32_t) char tagBuf[sizeof(STag)] = {};
+  auto*                pTag = reinterpret_cast<STag*>(tagBuf);
+  pTag->flags = TD_TAG_JSON | 0x01;
+  pTag->len = static_cast<int16_t>(sizeof(STag));
+  pTag->nTag = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(pJson, 0, tagBuf, false));
+  invalid->info.rows = 1;
+  invalid->info.dataLoad = true;
+
+  SSDataBlock* validRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&validRaw));
+  ScopedDataBlock valid(validRaw, blockDataDestroy);
+  SColumnInfoData intCol =
+      createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(valid.get(), &intCol));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(valid.get(), 1));
+  auto* pInt =
+      static_cast<SColumnInfoData*>(taosArrayGet(valid->pDataBlock, 0));
+  int32_t value = 7;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(pInt, 0, reinterpret_cast<const char*>(&value), false));
+  valid->info.rows = 1;
+  valid->info.dataLoad = true;
+
+  SExecTaskInfo      task = {};
+  SSubplan           subplan = {};
+  SStreamRuntimeInfo runtime = {};
+  SOperatorInfo      root = {};
+  InvalidSizeBatchFetch fetch = {invalid.get(), valid.get(), 0};
+  subplan.rowsThreshold = QUERY_EXEC_FETCH_MAX_ROWS;
+  subplan.dynamicRowThreshold = false;
+  task.pSubplan = &subplan;
+  task.pStreamRuntimeInfo = &runtime;
+  task.pRoot = &root;
+  root.pTaskInfo = &task;
+  root.info = &fetch;
+  root.fpSet = createOperatorFpSet(
+      nullptr, invalidSizeBatchNext, nullptr, nullptr, nullptr, nullptr,
+      nullptr, nullptr);
+  task.pResultBlockList = taosArrayInit(2, POINTER_BYTES);
+  ASSERT_NE(nullptr, task.pResultBlockList);
+  SArray* results = taosArrayInit(2, POINTER_BYTES);
+  ASSERT_NE(nullptr, results);
+
+  uint64_t elapsed = 0;
+  bool     hasMore = false;
+  int32_t  code =
+      qExecTaskOpt(&task, results, &elapsed, &hasMore, nullptr, false);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, code);
+  EXPECT_EQ(1, fetch.calls);
+  EXPECT_EQ(0U, taosArrayGetSize(results));
+  EXPECT_FALSE(hasMore);
+
+  qCleanExecTaskBlockBuf(&task);
+  taosArrayDestroy(task.pResultBlockList);
+  taosArrayDestroy(results);
+}
+
 TEST(BitDurationInterpCacheTest, SavesNewestValueFromDescendingPrevBlock) {
   SSDataBlock* rawBlock = nullptr;
   ASSERT_EQ(createDataBlock(&rawBlock), TSDB_CODE_SUCCESS);
@@ -22503,9 +22595,15 @@ void setInternalBlockInt32(std::vector<uint8_t> *pBlock, size_t offset, int32_t 
   memcpy(pBlock->data() + offset, &value, sizeof(value));
 }
 
+constexpr size_t kSingleColumnOffsetsOffset =
+    sizeof(int32_t) * 5 + sizeof(uint64_t) + sizeof(int8_t) + sizeof(int32_t) + sizeof(int32_t);
+
+size_t singleColumnPayloadOffset(size_t rows) { return kSingleColumnOffsetsOffset + rows * sizeof(int32_t); }
+
 std::vector<uint8_t> makeInternalSingleColumnBlock(int8_t type, int32_t bytes,
                                                    const std::vector<std::vector<uint8_t>> &values,
-                                                   uint8_t precision = 0, uint8_t scale = 0) {
+                                                   uint8_t precision = 0, uint8_t scale = 0,
+                                                   bool validateSize = true) {
   SSDataBlock *pBlock = nullptr;
   if (values.empty() || values.size() > INT32_MAX || createDataBlock(&pBlock) != TSDB_CODE_SUCCESS) return {};
 
@@ -22536,14 +22634,28 @@ std::vector<uint8_t> makeInternalSingleColumnBlock(int8_t type, int32_t bytes,
   pBlock->info.dataLoad = 1;
   pBlock->info.id.groupId = 101;
   pBlock->info.id.baseGId = 101;
-  const int32_t encodedLen = blockGetInternalEncodeSize(pBlock);
-  if (encodedLen <= 0) {
-    blockDataDestroy(pBlock);
-    return {};
+  std::vector<uint8_t> encoded;
+  if (validateSize) {
+    const int32_t encodedLen = blockGetInternalEncodeSize(pBlock);
+    if (encodedLen <= 0) {
+      blockDataDestroy(pBlock);
+      return {};
+    }
+    encoded.resize(static_cast<size_t>(encodedLen));
+  } else {
+    // Build deliberately malformed decoder inputs without first sending them
+    // through blockGetInternalEncodeSize(), which validates variable records.
+    if (!IS_VAR_DATA_TYPE(type)) {
+      blockDataDestroy(pBlock);
+      return {};
+    }
+    const size_t encodedLen = singleColumnPayloadOffset(values.size()) + pColumn->varmeta.length + sizeof(bool) +
+                              sizeof(uint8_t) + sizeof(uint64_t) + sizeof(int16_t);
+    encoded.resize(encodedLen);
   }
 
-  std::vector<uint8_t> encoded(encodedLen);
-  if (blockEncodeInternal(pBlock, reinterpret_cast<char *>(encoded.data()), encoded.size(), 1) != encodedLen) {
+  if (blockEncodeInternal(pBlock, reinterpret_cast<char *>(encoded.data()), encoded.size(), 1) !=
+      static_cast<int32_t>(encoded.size())) {
     encoded.clear();
   }
   blockDataDestroy(pBlock);
@@ -22689,8 +22801,10 @@ std::vector<uint8_t> makeJsonTagValue(const std::vector<JsonTagTestValue> &value
   return encoded;
 }
 
-std::vector<uint8_t> wrapJsonTagInInternalBlock(const std::vector<uint8_t> &tag) {
-  return makeInternalSingleColumnBlock(TSDB_DATA_TYPE_JSON, TYPE_BYTES[TSDB_DATA_TYPE_JSON], {tag});
+std::vector<uint8_t> wrapJsonTagInInternalBlock(const std::vector<uint8_t> &tag,
+                                                bool validateSize = true) {
+  return makeInternalSingleColumnBlock(TSDB_DATA_TYPE_JSON, TYPE_BYTES[TSDB_DATA_TYPE_JSON], {tag},
+                                       0, 0, validateSize);
 }
 
 std::vector<uint8_t> makeJsonTagWithRawFixedEntry(const std::string &key, int8_t type, size_t valueLen) {
@@ -22759,11 +22873,6 @@ int32_t decodeInternalBlockWithEmptySchema(const std::vector<uint8_t> &encoded) 
   blockDataDestroy(pDecoded);
   return code;
 }
-
-constexpr size_t kSingleColumnOffsetsOffset =
-    sizeof(int32_t) * 5 + sizeof(uint64_t) + sizeof(int8_t) + sizeof(int32_t) + sizeof(int32_t);
-
-size_t singleColumnPayloadOffset(size_t rows) { return kSingleColumnOffsetsOffset + rows * sizeof(int32_t); }
 
 }  // namespace
 
@@ -23066,7 +23175,7 @@ TEST(BoundedInternalBlockDecoderTest, RejectsUnsupportedSelfConsistentJsonTagEnt
     SCOPED_TRACE(item.first);
     const std::vector<uint8_t> &tag = item.second;
     ASSERT_FALSE(tag.empty());
-    auto block = wrapJsonTagInInternalBlock(tag);
+    auto block = wrapJsonTagInInternalBlock(tag, false);
     ASSERT_FALSE(block.empty());
     EXPECT_EQ(decodeInternalBlockWithEmptySchema(block), TSDB_CODE_INVALID_MSG);
   }
@@ -23115,7 +23224,7 @@ TEST(BoundedInternalBlockDecoderTest, RejectsMalformedJsonTagIndexes) {
   for (const auto &item : malformed) {
     SCOPED_TRACE(item.first);
     const std::vector<uint8_t> &tag = item.second;
-    auto                        block = wrapJsonTagInInternalBlock(tag);
+    auto                        block = wrapJsonTagInInternalBlock(tag, false);
     ASSERT_FALSE(block.empty());
     EXPECT_EQ(decodeInternalBlockWithEmptySchema(block), TSDB_CODE_INVALID_MSG);
   }
@@ -23168,7 +23277,7 @@ TEST(BoundedInternalBlockDecoderTest, RejectsMalformedJsonTagEntries) {
   for (const auto &item : malformed) {
     SCOPED_TRACE(item.first);
     const std::vector<uint8_t> &tag = item.second;
-    auto                        block = wrapJsonTagInInternalBlock(tag);
+    auto                        block = wrapJsonTagInInternalBlock(tag, false);
     ASSERT_FALSE(block.empty());
     EXPECT_EQ(decodeInternalBlockWithEmptySchema(block), TSDB_CODE_INVALID_MSG);
   }
@@ -23718,6 +23827,157 @@ TEST_F(UnmaterializedSortColumnTest, PreservesNullsAcrossExternalSort) {
   SSortExecInfo info = tsortGetSortExecInfo(handle);
   EXPECT_GT(info.writeBytes, 0);
   EXPECT_GT(info.readBytes, 0);
+}
+
+TEST(SingleSourceSortBudgetTest, SharedLongValueStaysInMemory) {
+  constexpr int32_t kRows = 1024;
+  constexpr int32_t kValueLen = 5120;
+  constexpr int32_t kPageSize = 4096;
+  constexpr int32_t kPageCount = 1024;
+
+  SSDataBlock *input = nullptr;
+  ASSERT_EQ(createDataBlock(&input), TSDB_CODE_SUCCESS);
+  SColumnInfoData key = createColumnInfoData(TSDB_DATA_TYPE_INT, INT_BYTES, 1);
+  SColumnInfoData value = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, VARSTR_HEADER_SIZE, 2);
+  ASSERT_EQ(blockDataAppendColInfo(input, &key), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(input, &value), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(input, kRows), TSDB_CODE_SUCCESS);
+
+  auto *pKey = static_cast<SColumnInfoData *>(taosArrayGet(input->pDataBlock, 0));
+  auto *pValue = static_cast<SColumnInfoData *>(taosArrayGet(input->pDataBlock, 1));
+  ASSERT_NE(pKey, nullptr);
+  ASSERT_NE(pValue, nullptr);
+  for (int32_t row = 0; row < kRows; ++row) {
+    int32_t number = kRows - row;
+    ASSERT_EQ(colDataSetVal(pKey, row, reinterpret_cast<char *>(&number), false), TSDB_CODE_SUCCESS);
+  }
+  std::vector<char> shared(VARSTR_HEADER_SIZE + kValueLen, 'x');
+  VarDataLenT       payloadLen = kValueLen;
+  memcpy(shared.data(), &payloadLen, sizeof(payloadLen));
+  ASSERT_EQ(colDataCopyNItems(pValue, 0, shared.data(), kRows, false), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(pValue->reassigned);
+  input->info.rows = kRows;
+
+  SArray *orders = taosArrayInit(1, sizeof(SBlockOrderInfo));
+  ASSERT_NE(orders, nullptr);
+  SBlockOrderInfo order = {};
+  order.order = TSDB_ORDER_ASC;
+  order.slotId = 0;
+  ASSERT_NE(taosArrayPush(orders, &order), nullptr);
+
+  SSortHandle *handle = nullptr;
+  ASSERT_EQ(tsortCreateSortHandle(orders, SORT_SINGLESOURCE_SORT, kPageSize, kPageCount, nullptr,
+                                  "shared-long-sort", 0, 0, 0, &handle),
+            TSDB_CODE_SUCCESS);
+  tsortSetFetchRawDataFp(handle, [](void *param, SSDataBlock **result) -> int32_t {
+    auto **pending = static_cast<SSDataBlock **>(param);
+    *result = *pending;
+    *pending = nullptr;
+    return TSDB_CODE_SUCCESS;
+  }, nullptr, nullptr);
+  SSDataBlock *pending = input;
+  auto *source = static_cast<SSortSource *>(taosMemoryCalloc(1, sizeof(SSortSource)));
+  ASSERT_NE(source, nullptr);
+  source->param = &pending;
+  source->onlyRef = true;
+  ASSERT_EQ(tsortAddSource(handle, source), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsortOpen(handle), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(tsortGetSortExecInfo(handle).sortMethod, SORT_QSORT_T);
+  EXPECT_EQ(tsortGetSortExecInfo(handle).writeBytes, 0);
+
+  for (int32_t expected = 1; expected <= kRows; ++expected) {
+    STupleHandle *tuple = nullptr;
+    ASSERT_EQ(tsortNextTuple(handle, &tuple), TSDB_CODE_SUCCESS);
+    ASSERT_NE(tuple, nullptr);
+    void *valuePtr = nullptr;
+    tsortGetValue(tuple, 0, &valuePtr);
+    ASSERT_NE(valuePtr, nullptr);
+    EXPECT_EQ(*static_cast<int32_t *>(valuePtr), expected);
+    tsortGetValue(tuple, 1, &valuePtr);
+    ASSERT_NE(valuePtr, nullptr);
+    EXPECT_EQ(varDataLen(valuePtr), kValueLen);
+    EXPECT_EQ(memcmp(varDataVal(valuePtr), shared.data() + VARSTR_HEADER_SIZE, kValueLen), 0);
+  }
+  STupleHandle *tuple = nullptr;
+  ASSERT_EQ(tsortNextTuple(handle, &tuple), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(tuple, nullptr);
+
+  tsortDestroySortHandle(handle);
+  taosArrayDestroy(orders);
+  blockDataDestroy(input);
+}
+
+TEST(SingleSourceSortBudgetTest, SmallFixedBlocksUseMergedBitmapSize) {
+  constexpr int32_t kBlocks = 110;
+
+  SSDataBlock *schema = nullptr;
+  ASSERT_EQ(createDataBlock(&schema), TSDB_CODE_SUCCESS);
+  SColumnInfoData key = createColumnInfoData(TSDB_DATA_TYPE_INT, INT_BYTES, 1);
+  ASSERT_EQ(blockDataAppendColInfo(schema, &key), TSDB_CODE_SUCCESS);
+
+  std::vector<SSDataBlock *> blocks;
+  blocks.reserve(kBlocks);
+  for (int32_t i = 0; i < kBlocks; ++i) {
+    SSDataBlock *input = nullptr;
+    ASSERT_EQ(createDataBlock(&input), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(blockDataAppendColInfo(input, &key), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(blockDataEnsureCapacity(input, 1), TSDB_CODE_SUCCESS);
+    auto *pKey = static_cast<SColumnInfoData *>(taosArrayGet(input->pDataBlock, 0));
+    ASSERT_NE(pKey, nullptr);
+    int32_t number = kBlocks - i;
+    ASSERT_EQ(colDataSetVal(pKey, 0, reinterpret_cast<char *>(&number), false), TSDB_CODE_SUCCESS);
+    input->info.rows = 1;
+    blocks.push_back(input);
+  }
+
+  SArray *orders = taosArrayInit(1, sizeof(SBlockOrderInfo));
+  ASSERT_NE(orders, nullptr);
+  SBlockOrderInfo order = {};
+  order.order = TSDB_ORDER_ASC;
+  order.slotId = 0;
+  ASSERT_NE(taosArrayPush(orders, &order), nullptr);
+
+  SSortHandle *handle = nullptr;
+  ASSERT_EQ(tsortCreateSortHandle(orders, SORT_SINGLESOURCE_SORT, 256, 2, schema,
+                                  "small-fixed-sort", 0, 0, 0, &handle),
+            TSDB_CODE_SUCCESS);
+  struct FetchState {
+    std::vector<SSDataBlock *> *blocks;
+    size_t                      next;
+  } fetch = {&blocks, 0};
+  tsortSetFetchRawDataFp(handle, [](void *param, SSDataBlock **result) -> int32_t {
+    auto *state = static_cast<FetchState *>(param);
+    *result = state->next < state->blocks->size() ? (*state->blocks)[state->next++] : nullptr;
+    return TSDB_CODE_SUCCESS;
+  }, nullptr, nullptr);
+  auto *source = static_cast<SSortSource *>(taosMemoryCalloc(1, sizeof(SSortSource)));
+  ASSERT_NE(source, nullptr);
+  source->param = &fetch;
+  source->onlyRef = true;
+  ASSERT_EQ(tsortAddSource(handle, source), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsortOpen(handle), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(tsortGetSortExecInfo(handle).sortMethod, SORT_QSORT_T);
+  EXPECT_EQ(tsortGetSortExecInfo(handle).writeBytes, 0);
+
+  for (int32_t expected = 1; expected <= kBlocks; ++expected) {
+    STupleHandle *tuple = nullptr;
+    ASSERT_EQ(tsortNextTuple(handle, &tuple), TSDB_CODE_SUCCESS);
+    ASSERT_NE(tuple, nullptr);
+    void *valuePtr = nullptr;
+    tsortGetValue(tuple, 0, &valuePtr);
+    ASSERT_NE(valuePtr, nullptr);
+    EXPECT_EQ(*static_cast<int32_t *>(valuePtr), expected);
+  }
+  STupleHandle *tuple = nullptr;
+  ASSERT_EQ(tsortNextTuple(handle, &tuple), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(tuple, nullptr);
+
+  tsortDestroySortHandle(handle);
+  taosArrayDestroy(orders);
+  blockDataDestroy(schema);
+  for (SSDataBlock *block : blocks) {
+    blockDataDestroy(block);
+  }
 }
 
 TEST(SortTupleBoundaryTest, RejectsOverflowedSchemaLengthBeforeAllocatingTuple) {
@@ -31043,6 +31303,14 @@ int32_t dimensionCopyFailure(const SSDataBlock *, bool, SSDataBlock **) { return
 int32_t dimensionViewsFailure(const SStreamContextPolicy *, const SStreamAncestorContext *, SArray **) {
   return TSDB_CODE_OUT_OF_MEMORY;
 }
+
+SSDataBlock* gDimensionInvalidBlock = nullptr;
+int32_t      gDimensionInvalidExecCalls = 0;
+int32_t dimensionInvalidSizeExec(qTaskInfo_t, SSDataBlock **block, uint64_t *) {
+  ++gDimensionInvalidExecCalls;
+  *block = gDimensionInvalidExecCalls == 1 ? gDimensionInvalidBlock : nullptr;
+  return TSDB_CODE_SUCCESS;
+}
 }  // namespace
 
 class StreamReaderFetchReceiveTest : public StreamRunnerContextSendTest {
@@ -31760,6 +32028,36 @@ TEST_F(StreamReaderFetchReceiveTest, DimensionBatchOneOversizedBlock) {
   EXPECT_GE(blockDataGetSize(dimensionScript.buffer), 65 * 1024 * 1024);
   EXPECT_EQ(1, dimensionScript.scans);
   ExpectDimensionResponse({{101, false}}, false);
+}
+
+TEST_F(StreamReaderFetchReceiveTest, DimensionBatchRejectsInvalidBlockSizeBeforeNextGroup) {
+  DimensionSetup({101, 202});
+  SSDataBlock* invalidRaw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&invalidRaw));
+  ScopedDataBlock invalid(invalidRaw, blockDataDestroy);
+  SColumnInfoData jsonCol =
+      createColumnInfoData(TSDB_DATA_TYPE_JSON, sizeof(STag), 1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(invalid.get(), &jsonCol));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(invalid.get(), 1));
+  auto* pJson =
+      static_cast<SColumnInfoData*>(taosArrayGet(invalid->pDataBlock, 0));
+  alignas(int32_t) char tagBuf[sizeof(STag)] = {};
+  auto*                pTag = reinterpret_cast<STag*>(tagBuf);
+  pTag->flags = TD_TAG_JSON | 0x01;
+  pTag->len = static_cast<int16_t>(sizeof(STag));
+  pTag->nTag = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(pJson, 0, tagBuf, false));
+  invalid->info.rows = 1;
+  invalid->info.dataLoad = true;
+
+  gDimensionInvalidBlock = invalid.get();
+  gDimensionInvalidExecCalls = 0;
+  probe.set(qExecTask, dimensionInvalidSizeExec);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, Send(&request));
+  EXPECT_EQ(1, gDimensionInvalidExecCalls);
+  EXPECT_EQ(0, dimensionScript.lookups[202]);
+  gDimensionInvalidBlock = nullptr;
 }
 
 TEST_F(StreamReaderFetchReceiveTest, DimensionBatchContinuesInsideGroupAndDrainsFinalEof) {
@@ -35865,6 +36163,42 @@ TEST(SortSpillSecurityTest, RowIdFileRoundTripAcrossReadBlocks) {
 
 namespace {
 
+SSDataBlock* makeJsonSortBlock(uint64_t uid, int64_t ts, int8_t jsonFlags) {
+  SSDataBlock* block = nullptr;
+  if (createDataBlock(&block) != TSDB_CODE_SUCCESS) {
+    return nullptr;
+  }
+
+  SColumnInfoData tsCol =
+      createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1);
+  SColumnInfoData jsonCol =
+      createColumnInfoData(TSDB_DATA_TYPE_JSON, sizeof(STag), 2);
+  if (blockDataAppendColInfo(block, &tsCol) != TSDB_CODE_SUCCESS ||
+      blockDataAppendColInfo(block, &jsonCol) != TSDB_CODE_SUCCESS ||
+      blockDataEnsureCapacity(block, 1) != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(block);
+    return nullptr;
+  }
+
+  auto* pTs = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  auto* pJson = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+  alignas(int32_t) char tagBuf[sizeof(STag)] = {};
+  auto*                pTag = reinterpret_cast<STag*>(tagBuf);
+  pTag->flags = jsonFlags;
+  pTag->len = static_cast<int16_t>(sizeof(STag));
+  pTag->nTag = 0;
+  if (colDataSetVal(pTs, 0, reinterpret_cast<const char*>(&ts), false) != TSDB_CODE_SUCCESS ||
+      colDataSetVal(pJson, 0, tagBuf, false) != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(block);
+    return nullptr;
+  }
+
+  block->info.rows = 1;
+  block->info.dataLoad = true;
+  block->info.id.uid = uid;
+  return block;
+}
+
 // One scripted input block of the merge-limit fetch tests: rows of one table,
 // ts ordered in the scan direction, with an observable payload value.
 struct SMergeLimitFetchBlock {
@@ -36196,6 +36530,57 @@ TEST(SortMergeLimitTest, BudgetAboveHeapCapKeepsAllRows) {
       EXPECT_EQ(limited[i], unlimited[i]) << "row " << i;
     }
   }
+}
+
+TEST(SortMergeLimitTest, RejectsInvalidSourceBlockSize) {
+  ExecutorTempDirGuard tempDir;
+  ASSERT_EQ(tempDir.code, TSDB_CODE_SUCCESS);
+
+  SMergeLimitFetchCtx ctx;
+  ScopedDataBlock valid(makeJsonSortBlock(1, 1, TD_TAG_JSON), blockDataDestroy);
+  ScopedDataBlock invalid(makeJsonSortBlock(2, 2, TD_TAG_JSON | 0x01), blockDataDestroy);
+  ASSERT_NE(nullptr, valid.get());
+  ASSERT_NE(nullptr, invalid.get());
+  ctx.blocks.push_back(valid.release());
+  ctx.blocks.push_back(invalid.release());
+
+  struct Cleanup {
+    SArray*              orders = nullptr;
+    SSortHandle*         handle = nullptr;
+    SMergeLimitFetchCtx* ctx = nullptr;
+    ~Cleanup() {
+      if (handle != nullptr) tsortDestroySortHandle(handle);
+      if (orders != nullptr) taosArrayDestroy(orders);
+      if (ctx != nullptr) destroyMergeLimitFetchCtx(ctx);
+    }
+  } cleanup;
+  cleanup.ctx = &ctx;
+
+  cleanup.orders = taosArrayInit(1, sizeof(SBlockOrderInfo));
+  ASSERT_NE(nullptr, cleanup.orders);
+  SBlockOrderInfo order = {};
+  order.order = TSDB_ORDER_ASC;
+  order.slotId = 0;
+  order.compFn =
+      reinterpret_cast<void*>(getKeyComparFunc(TSDB_DATA_TYPE_TIMESTAMP, TSDB_ORDER_ASC));
+  ASSERT_NE(nullptr, taosArrayPush(cleanup.orders, &order));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tsortCreateSortHandle(cleanup.orders, SORT_BLOCK_TS_MERGE, 4096, 4, ctx.blocks[0],
+                                  "invalid-source-size", 0, 0, 0, &cleanup.handle));
+  tsortSetFetchRawDataFp(cleanup.handle, mergeLimitTestFetch, nullptr, nullptr);
+  auto* source = static_cast<SSortSource*>(taosMemoryCalloc(1, sizeof(SSortSource)));
+  ASSERT_NE(nullptr, source);
+  source->param = &ctx;
+  source->onlyRef = true;
+  if (tsortAddSource(cleanup.handle, source) != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(source);
+    FAIL() << "failed to add sort source";
+  }
+
+  terrno = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsortOpen(cleanup.handle));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, terrno);
 }
 
 }  // namespace
