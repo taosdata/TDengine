@@ -93,6 +93,12 @@ if [ -d "${top_dir}/skills" ]; then
   find "${install_dir}/skills" -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete 2>/dev/null || :
 fi
 
+# Documentation files
+if [ -d "${top_dir}/doc" ]; then
+  mkdir -p "${install_dir}/doc"
+  cp -R "${top_dir}/doc/." "${install_dir}/doc/"
+fi
+
 if [ -f "${cfg_dir}/${serverName}.service" ]; then
   cp ${cfg_dir}/${serverName}.service ${install_dir}/cfg || :
 fi

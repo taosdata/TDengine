@@ -1282,6 +1282,7 @@ bool stmStSeekMin(FStmSt* sws, FstBoundWithData* min) {
     if (inclusize) {
       s->trans -= 1;
       TAOS_UNUSED(taosArrayPop(sws->inp));
+      startWithStateValueDestroy(autState);
     } else {
       FstNode*      n = s->node;
       uint64_t      trans = s->trans;
@@ -1290,13 +1291,14 @@ bool stmStSeekMin(FStmSt* sws, FstBoundWithData* min) {
       FstStreamState s = {
           .node = fstGetNode(sws->fst, trn.addr), .trans = 0, .out = {.null = false, .out = out}, .autState = autState};
       if (taosArrayPush(sws->stack, &s) == NULL) {
+        startWithStateValueDestroy(autState);
         return false;
       }
       return true;
     }
     return false;
   }
-
+  startWithStateValueDestroy(autState);
   return false;
 }
 FStmStRslt* stmStNextWith(FStmSt* sws, streamCallback__fn callback) {
@@ -1316,10 +1318,12 @@ FStmStRslt* stmStNextWith(FStmSt* sws, streamCallback__fn callback) {
     void* start = automFuncs[aut->type].start(aut);
     if (automFuncs[aut->type].isMatch(aut, start)) {
       FStmStRslt* result = swsResultCreate(&empty, output, callback == NULL ? NULL : callback(start));
+      startWithStateValueDestroy(start);
       fstSliceDestroy(&empty);
       if (result == NULL) goto oom;
       return result;
     }
+    startWithStateValueDestroy(start);
     fstSliceDestroy(&empty);
   }
 
@@ -1396,6 +1400,7 @@ void fstStreamStateDestroy(void* s) {
   }
   FstStreamState* ss = (FstStreamState*)s;
   fstNodeDestroy(ss->node);
+  startWithStateValueDestroy(ss->autState);
 }
 
 FStmBuilder* stmBuilderCreate(Fst* fst, FAutoCtx* aut) {

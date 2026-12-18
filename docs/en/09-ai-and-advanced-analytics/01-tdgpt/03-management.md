@@ -189,12 +189,11 @@ taos> SHOW anodes FULL;
            1 | anomaly-detection          | shesd                          | 
            1 | anomaly-detection          | ksigma                         | 
            1 | anomaly-detection          | iqr                            | 
-           1 | anomaly-detection          | sample_ad_model                | 
            1 | forecast                   | arima                          | 
            1 | forecast                   | holtwinters                    | 
            1 | forecast                   | tdtsfm_1                       | 
            1 | forecast                   | timemoe-fc                     | 
-Query OK, 10 row(s) in set
+Query OK, 9 row(s) in set
 ```
 
 The actual list depends on the models loaded by the Anode. Common built-in models include:
