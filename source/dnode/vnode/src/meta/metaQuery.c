@@ -2713,11 +2713,16 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
 
   int32_t nTagData = 0;
   void   *tagData = NULL;
+  bool    nullMatch = (param->matchType == SMETA_FLT_MATCH_IS_NULL ||
+                       param->matchType == SMETA_FLT_MATCH_IS_NOT_NULL);
+  int     expectedNull = (param->matchType == SMETA_FLT_MATCH_IS_NULL) ? 1 : 0;
 
-  if (param->val == NULL) {
-    metaError("vgId:%d, failed to filter NULL data", TD_VID(pMeta->pVnode));
-    goto END;
-  } else {
+  if (!nullMatch) {
+    if (param->val == NULL) {
+      metaError("vgId:%d, failed to filter NULL data", TD_VID(pMeta->pVnode));
+      code = TSDB_CODE_INVALID_PARA;
+      goto END;
+    }
     if (IS_VAR_DATA_TYPE(param->type)) {
       // NCHAR probe constants are converted to UCS-4 by index execution before
       // parameter initialization; the tag-index key uses the same encoding.
@@ -2727,11 +2732,17 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
       tagData = param->val;
       nTagData = tDataTypes[param->type].bytes;
     }
+    TAOS_CHECK_GOTO(metaCreateTagIdxKey(pCursor->suid, pCursor->cid, tagData, nTagData, pCursor->type,
+                                        param->reverse ? INT64_MAX : INT64_MIN, &pKey, &nKey),
+                    NULL, END);
+  } else {
+    // NULL entries carry isNull=1 and sort before non-NULL entries of the same tag. Seek to the start of that range
+    // and walk forward: IS NULL stops at the first non-NULL entry, IS NOT NULL skips the NULL entries.
+    int32_t probeLen = IS_VAR_DATA_TYPE(param->type) ? 0 : tDataTypes[param->type].bytes;
+    TAOS_CHECK_GOTO(metaCreateTagIdxKey(pCursor->suid, pCursor->cid, NULL, probeLen, pCursor->type, INT64_MIN,
+                                        &pKey, &nKey),
+                    NULL, END);
   }
-
-  TAOS_CHECK_GOTO(metaCreateTagIdxKey(pCursor->suid, pCursor->cid, tagData, nTagData, pCursor->type,
-                                      param->reverse ? INT64_MAX : INT64_MIN, &pKey, &nKey),
-                  NULL, END);
 
   int cmp = 0;
   TAOS_CHECK_GOTO(tdbTbcMoveTo(pCursor->pCur, pKey, nKey, &cmp), 0, END);
@@ -2761,6 +2772,20 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
     if (p == NULL) break;
 
     if (p->type != pCursor->type || p->suid != pCursor->suid || p->cid != pCursor->cid) {
+      if (nullMatch) {
+        // tdbTbcMoveTo() may leave the cursor at the key immediately before the lower bound. Walk forward
+        // while the current key still sorts before the target tag group; stop once it is past that group.
+        bool before = (p->suid < pCursor->suid) ||
+                      (p->suid == pCursor->suid && p->cid < pCursor->cid) ||
+                      (p->suid == pCursor->suid && p->cid == pCursor->cid && p->type < pCursor->type);
+        if (!before) break;
+        valid = tdbTbcMoveToNext(pCursor->pCur);
+        if (valid < 0) {
+          code = valid;
+          break;
+        }
+        continue;
+      }
       if (found == true) break;  //
       if (diffCidCount > TRY_ERROR_LIMIT) break;
       diffCidCount++;
@@ -2772,6 +2797,41 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
       } else {
         continue;
       }
+    }
+
+    if (nullMatch) {
+      if (p->isNull != expectedNull) {
+        // NULL keys sort before non-NULL keys: for IS NULL this ends the NULL range; for IS NOT NULL skip them.
+        if (param->matchType == SMETA_FLT_MATCH_IS_NULL) break;
+      } else {
+        tb_uid_t tuid = 0;
+        if (IS_VAR_DATA_TYPE(p->type)) {
+          tuid = *(tb_uid_t *)(p->data + varDataTLen(p->data));
+        } else {
+          tuid = *(tb_uid_t *)(p->data + tDataTypes[p->type].bytes);
+        }
+        if (taosArrayPush(pUids, &tuid) == NULL) {
+          TAOS_CHECK_GOTO(terrno, NULL, END);
+        }
+      }
+      valid = tdbTbcMoveToNext(pCursor->pCur);
+      if (valid < 0) {
+        code = valid;
+        break;
+      }
+      continue;
+    }
+
+    if (p->isNull) {
+      // NULL values never satisfy a comparison. In a reverse scan they are the last keys of the tag group
+      // (NULL sorts before every non-NULL value), so the scan is done; in a forward scan just skip them.
+      if (param->reverse) break;
+      valid = tdbTbcMoveToNext(pCursor->pCur);
+      if (valid < 0) {
+        code = valid;
+        break;
+      }
+      continue;
     }
 
     terrno = TSDB_CODE_SUCCESS;
