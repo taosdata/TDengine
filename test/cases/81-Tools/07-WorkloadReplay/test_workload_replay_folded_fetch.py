@@ -147,11 +147,12 @@ class TestWorkloadReplayFoldedFetch:
 
     def _replay_to_target(self, session, *extra, timeout=900):
         cmd = [self.replay, "replay", "--input", session,
-               "--target-host", self.host, "--target-port", str(self.port), *extra]
+               "-h", self.host, "-P", str(self.port), *extra]
         env = os.environ.copy()
         env["TAOSREPLAY_USER_PASSWORD"] = f"{self.user}={self.password}"
         try:
-            p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env)
+            p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env,
+                               cwd=self._new_dir())
         except subprocess.TimeoutExpired as exc:
             pytest.fail(f"taosreplay timed out after {timeout}s: {exc}")
         return (p.returncode,

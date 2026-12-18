@@ -9,7 +9,6 @@
       "sampleSha256": "baab5a6893d04ebcbad52116661bb0fea41049b27dc4ee5c218bb25729190c68",
       "sampleHint": "A .wlr captured from an empty instance, so it contains the CREATE DATABASE / CREATE STABLE / CREATE VTABLE statements needed to rebuild the schema on replay.",
       "timeScale": 10,
-      "allowAsyncOverlap": true,
       "minExecutedRatio": 0.9,
       "maxCountMismatches": 0,
       "maxApiErrorRatio": 0.05
@@ -22,7 +21,6 @@
       "sampleHint": "A .wlr captured while the E2E suite ran against an already-provisioned instance. It carries no schema DDL, so the bootstrap scenario has to run first.",
       "bootstrap": "idmp-lifecycle",
       "timeScale": 500,
-      "allowAsyncOverlap": true,
       "allowIncomplete": true,
       "minExecutedRatio": 0.98,
       "maxCountMismatchRatio": 0.02,
