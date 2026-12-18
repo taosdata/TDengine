@@ -597,6 +597,7 @@ typedef struct SPlaceHolderTableNode {
 typedef enum EAlignMethod {
   ALIGN_METHOD_PREV = 1,
   ALIGN_METHOD_NEXT = 2,
+  ALIGN_METHOD_LINEAR = 3,
 } EAlignMethod;
 
 typedef struct SAlignOutCol {

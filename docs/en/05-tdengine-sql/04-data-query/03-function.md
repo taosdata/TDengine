@@ -5763,7 +5763,7 @@ column_def:
   column_name [':' [method]] [':' suffix]
 
 method:
-  (PREV | NEXT) ['(' duration ')']
+  (PREV | NEXT | LINEAR) ['(' duration ')']
 
 duration:
   non_negative_integer time_unit
@@ -5774,15 +5774,15 @@ time_unit:
 
 **Function Classification**: Table function.
 
-**Function Description**: `TIME_ALIGN` is a table function that fills NULL values for one, several, or all columns of an input table (virtual tables, non-virtual tables, and views). It currently supports forward and backward filling, optionally outputs the original columns, optionally adds a suffix to the filled column names, and optionally limits the time distance to the source value used for interpolation.
+**Function Description**: `TIME_ALIGN` is a table function that fills NULL values for one, several, or all columns of an input table (virtual tables, non-virtual tables, and views). It supports forward (`PREV`), backward (`NEXT`), and linear (`LINEAR`) interpolation, optionally outputs the original columns, optionally adds a suffix to the filled column names, and optionally limits the time distance to the source value used for interpolation.
 
-**Version**: `v3.4.3.12`.
+**Version**: `v3.4.3.12`; the `LINEAR` method is supported starting from `v3.4.4.8`.
 
 **Return Data Type**: Row set.
 
 **Nested Subquery Support**: Can be used as the `FROM` table source of a subquery.
 
-**Applicable to**: Basic tables, subtables, supertables, virtual tables, virtual subtables, virtual supertables, external tables, and views.
+**Applicable to**: Basic tables, subtables, supertables, virtual tables, virtual subtables, virtual supertables, external tables, and views (`LINEAR` is not available for views or external tables without a primary key).
 
 #### Parameters
 
@@ -5827,7 +5827,7 @@ column_def:
 | `col:PREV(duration)` | `PREV`, with time range | Empty | `col:PREV(duration):` |
 | `col:METHOD(duration):suffix` | `METHOD`, with time range | `suffix` | Same as left |
 
-- `METHOD` can be only `PREV` or `NEXT`, case-insensitive.
+- `METHOD` can be `PREV`, `NEXT`, or `LINEAR`, case-insensitive. `LINEAR` applies only to table input and is not supported for view input or external tables without a primary key.
 - An omitted method defaults to `PREV`; an omitted suffix is empty.
 - To specify only a suffix, use `::`, for example `*::_a`. Writing `*:_a` treats `_a` as the method name and reports an error.
 - `col` can be a column name or `*`. For table input, `*` expands to all data columns and excludes the primary timestamp column and tag columns. For view input, `*` expands to all view output columns, including timestamp and tag columns. An external table without a primary key is treated as view input, so `*` expands to all of its output columns. `*` can appear multiple times and can coexist with other column definitions.
@@ -5857,6 +5857,8 @@ For table input, for each output row (let its timestamp be t) and each aligned c
 
 - `PREV`: returns the non-`NULL` value with the largest timestamp less than or equal to t in the same series. If there is no candidate, returns `NULL`.
 - `NEXT`: returns the non-`NULL` value with the smallest timestamp greater than or equal to t in the same series. If there is no candidate, returns `NULL`.
+- `LINEAR`: uses the nearest non-`NULL` value before the current row `(t1, v1)` and the nearest non-`NULL` value after it `(t2, v2)` in the same series. When both endpoints exist, `t1 != t2`, and the current row timestamp `t` lies strictly between `t1` and `t2`, returns `v = v1 + (v2 - v1) * (t - t1) / (t2 - t1)`; if either endpoint is missing (for example, only predecessor data or only successor data exists, or the series has no non-`NULL` values), the current row lies outside the endpoints, or the interval is degenerate, returns `NULL`.
+- `LINEAR` interpolates only numeric columns (integer, unsigned integer, floating-point, `DECIMAL`/`DECIMAL64`) and `TIMESTAMP` data columns. `BOOL`, variable-length, binary, string, geometry, and `BLOB` types are not linearly interpolated: non-`NULL` values are returned unchanged and `NULL` remains `NULL`. The output column type matches the source column.
 - If the current row has a non-`NULL` value for the column, that value is returned directly without alignment.
 - A source `NULL` is treated as no value and skipped. The row itself remains in the output row set.
 - Alignment is performed independently per series and never propagates values across series. A supertable is divided into series by subtable, a virtual supertable by virtual subtable, and a tagged basic table by tag combination.
@@ -5864,18 +5866,20 @@ For table input, for each output row (let its timestamp be t) and each aligned c
 
 #### Time Range Parameter
 
-The method can carry an optional time range parameter, written as `PREV(duration)` or `NEXT(duration)`. It takes effect for table input as described below; it does not take effect for view input or an external table without a primary key, as described in "View Input".
+The method can carry an optional time range parameter, written as `PREV(duration)`, `NEXT(duration)`, or `LINEAR(duration)`. It takes effect for table input as described below; it does not take effect for view input or an external table without a primary key, as described in "View Input" (these inputs also do not support `LINEAR`).
 
 - `duration` is a non-negative integer followed by a time unit. Supported units are `b` (nanosecond), `u` (microsecond), `a` (millisecond), `s` (second), `m` (minute), `h` (hour), `d` (day), `w` (week), `n` (month), `q` (quarter), and `y` (year), case-insensitive.
 - Negative values, fractions, compound durations, and omitted units are not supported. For example, `PREV(8)`, `PREV(-8s)`, `PREV(1.5s)`, `PREV(8x)`, `PREV()`, and `PREV(8s,1h)` all report errors.
-- `PREV(0s)` and `NEXT(0s)` are valid and accept only candidates at the same timestamp.
+- `PREV(0s)`, `NEXT(0s)`, and `LINEAR(0s)` are valid. With `LINEAR(0s)`, the target timestamp must lie strictly between two endpoints, so no `NULL` row is interpolated; non-`NULL` values on the current row are still returned unchanged.
+- `LINEAR(duration)` requires both the predecessor distance `t - t1` and the successor distance `t2 - t` to be no greater than `duration` (closed interval; equality is accepted). If either side exceeds the range, `NULL` is returned and farther candidates are not used. For calendar units `n`, `q`, and `y`, the predecessor side uses endpoint timestamp `t1` as the base and the successor side uses current row timestamp `t` as the base.
 - Omitting the parentheses means the time distance is unlimited.
 - The time range applies only to `NULL` rows that need alignment. A row with a non-`NULL` value returns that value directly.
 - The distance is checked as a closed interval: a candidate whose distance equals `duration` is still used.
 - Only the nearest candidate is considered. If the nearest candidate is outside the range, `NULL` is returned and farther candidates are not used.
 - Fixed units `b`, `u`, `a`, `s`, `m`, `h`, `d`, and `w` are converted using the precision of the input timeline. If a unit is smaller than the timeline precision, the converted value is rounded at that precision and may become 0.
 - Calendar units `n`, `q`, and `y` advance by calendar rules, with `q` treated as 3 months. `PREV` uses the candidate value's timestamp as the base, and `NEXT` uses the current row's timestamp as the base.
-- Each column definition carries its own time range. The same source column can define different directions and ranges at the same time.
+- The query result time range is independent of the interpolation range: an outer `WHERE` or query time range does not change endpoint selection or `duration` checks.
+- Each column definition carries its own time range and interpolation method. The same source column can define different directions, methods, and ranges at the same time.
 
 #### Row Set
 
@@ -5897,9 +5901,9 @@ Table input:
 
 #### View Input
 
-A view does not distinguish column types. Every output column can be used as an aligned column, including `TIMESTAMP` and tag columns. `TIME_ALIGN` interpolates in the view output row order and does not reorder by timestamp or primary-key columns.
+A view does not distinguish column types. Every output column can be used as an aligned column, including `TIMESTAMP` and tag columns. `TIME_ALIGN` interpolates in the view output row order and does not reorder by timestamp or primary-key columns. View input does not support the `LINEAR` method; using `LINEAR` reports an error.
 
-An external table without a primary key follows the same rules as view input: a `TIMESTAMP` column is not required, interpolation follows the external scan output row order, and the time range parameter is ignored.
+An external table without a primary key follows the same rules as view input: a `TIMESTAMP` column is not required, interpolation follows the external scan output row order, and the time range parameter is ignored. Such input also does not support the `LINEAR` method; using `LINEAR` reports an error.
 
 - `PREV` uses the previous output row (skipping `NULL`), and `NEXT` uses the next output row (skipping `NULL`). A timestamp-descending view output is also processed in that descending row order, with no direction compensation.
 - When `output_raw=TRUE`, all view output columns (including tag columns) are output first in view output order, followed by the aligned columns.
@@ -5908,7 +5912,7 @@ An external table without a primary key follows the same rules as view input: a 
 - If the view declares `PARTITION BY` or `GROUP BY` and the view itself has no `ORDER BY` or `DISTINCT`, each group is an independent series, and `PREV` and `NEXT` do not take values across groups.
 - If the view itself has `ORDER BY` or `DISTINCT`, the entire view output is treated as one series.
 - If the view has no grouping, the entire output is treated as one series.
-- The time range parameter has no effect for view input (ignored).
+- View input supports only `PREV` and `NEXT`; the time range parameter has no effect for `PREV`/`NEXT` with view input (ignored).
 
 #### Interaction with Query Clauses
 
@@ -5922,8 +5926,8 @@ An external table without a primary key follows the same rules as view input: a 
 
 #### Descending Order and Composite Primary Keys
 
-- For table input, when a query outputs rows in descending timestamp order (for example, `ORDER BY ts DESC`), the `PREV` and `NEXT` values are the same as in the ascending query; only the output row order differs.
-- For table input with a composite primary key, ascending scans are ordered by timestamp and then by the composite primary key. For multiple rows at the same timestamp, `PREV` uses the row earlier in primary-key order and `NEXT` uses the row later in primary-key order. In descending scans this order is reversed together with the timestamp, while the timestamp semantics above are preserved.
+- For table input, when a query outputs rows in descending timestamp order (for example, `ORDER BY ts DESC`), the `PREV`, `NEXT`, and `LINEAR` values are the same as in the ascending query; only the output row order differs.
+- For table input with a composite primary key, ascending scans are ordered by timestamp and then by the composite primary key. For multiple rows at the same timestamp, `PREV` uses the row earlier in primary-key order and `NEXT` uses the row later in primary-key order. In descending scans this order is reversed together with the timestamp, while the timestamp semantics above are preserved. `LINEAR` also requires the target row timestamp to lie strictly between the two endpoint timestamps; rows sharing the same timestamp do not interpolate each other.
 - A virtual table reference to a composite-primary-key source is restricted by the engine and cannot reference such a source.
 
 #### Supported Inputs and Limitations
@@ -5934,18 +5938,19 @@ Supported inputs:
 - Virtual tables, virtual subtables, and virtual supertables.
 - External tables.
 - Views.
+- `LINEAR` supports basic tables, subtables, supertables, virtual tables, virtual subtables, virtual supertables, and external tables with a primary key; it does not support views or external tables without a primary key.
 
 Limitations:
 
 - Except for an external table without a primary key, table input must have exactly one primary timestamp column (when a composite primary key is used, only one primary-key column can be a timestamp).
-- An external table without a primary key follows view input: a `TIMESTAMP` column is not required, interpolation follows output row order, and the time range parameter is ignored. An external table with a primary key follows table input.
-- View input does not distinguish column types and does not require a `TIMESTAMP` column. The time range parameter is ignored.
+- An external table without a primary key follows view input: a `TIMESTAMP` column is not required, interpolation follows output row order, the time range parameter is ignored, and `LINEAR` is not supported. An external table with a primary key follows table input and supports `PREV`, `NEXT`, and `LINEAR`.
+- View input does not distinguish column types and does not require a `TIMESTAMP` column. The time range parameter is ignored, and the `LINEAR` method is not supported.
 - System tables, streams, and topics cannot be used as input.
 - For table input, tag columns and the primary timestamp column cannot be used as aligned columns. For view input and an external table without a primary key, every output column can be used as an aligned column.
 - A virtual table cannot reference a composite-primary-key source, so such a source can use time alignment only through a basic table or supertable.
-- For stream triggers, local virtual tables support `PREV` and `PREV(duration)`. A calculation query can specify TIME_ALIGN independently. See [stream syntax](../../07-stream-processing/01-syntax.md).
+- For stream triggers, local virtual tables support `PREV` and `PREV(duration)`. A calculation query can specify `TIME_ALIGN` independently, but `TIME_ALIGN` in stream computation does not currently support `LINEAR` (using `LINEAR` in a stream statement reports an unsupported-method error); `LINEAR` is supported at query time. See [stream syntax](../../07-stream-processing/01-syntax.md).
 - The following positions are not supported: `INSERT INTO ... SELECT`, `CREATE TOPIC`, column references in `CREATE VTABLE` or `ALTER VTABLE`, `DELETE`, and `CREATE TABLE ... AS`.
-- The default column definition `*:PREV:` references many columns. To reduce scanned columns, explicitly provide column definitions containing only the required columns.
+- The default column definition `*:PREV:` (as well as `*` rules such as `*:LINEAR:`) references many columns. To reduce scanned columns, explicitly provide column definitions containing only the required columns.
 
 #### Privileges
 
@@ -6025,6 +6030,33 @@ SELECT
   voltage_p
 FROM TABLE (TIME_ALIGN(meters, 'voltage:PREV:_p')) t
 ORDER BY ts DESC;
+
+-- Linear interpolation: uses the nearest non-NULL values before and after the row;
+-- can be mixed with PREV/NEXT; leading/trailing gaps or one-sided data return NULL
+SELECT
+  ts,
+  current_l,
+  voltage_p
+FROM TABLE (TIME_ALIGN(meters, 'current:LINEAR:_l;voltage:PREV:_p')) t
+ORDER BY ts;
+
+-- LINEAR(duration): interpolates only when both endpoint distances are within 10 seconds;
+-- the outer WHERE only filters output and does not change the interpolation input or endpoints
+SELECT
+  ts,
+  current_l
+FROM TABLE (TIME_ALIGN(meters, 'current:LINEAR(10s):_l')) t
+WHERE ts >= '2026-01-01 10:05:00'
+  AND ts <= '2026-01-01 10:08:00'
+ORDER BY ts;
+
+-- Output both original columns and linear-interpolated columns
+SELECT
+  ts,
+  current,
+  current_l
+FROM TABLE (TIME_ALIGN(meters, TRUE, 'current:LINEAR:_l')) t
+ORDER BY ts;
 ```
 
 ## System and Metadata Functions

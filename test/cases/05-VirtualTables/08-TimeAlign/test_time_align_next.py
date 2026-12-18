@@ -306,4 +306,4 @@ class TestTimeAlignNext:
         """
         tdSql.error("select * from table(time_align(table vs, 'site:NEXT:_a'))", 0x80002602)
         tdSql.error("select * from table(time_align(table vt_seq, 'ts:NEXT:_a'))", 0x80002602)
-        tdSql.error("select * from table(time_align(table vt_seq, 'v:LINEAR:_a'))", 0x8000264F)
+        tdSql.error("select * from table(time_align(table vt_seq, 'v:LINER:_a'))", 0x8000264F)
