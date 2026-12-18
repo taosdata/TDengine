@@ -2259,6 +2259,558 @@ taos> SELECT UPPER('tdengine');
 Query OK, 1 row(s) in set
 ```
 
+### SPACE
+
+```sql
+SPACE(N)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回由 `N` 个空格组成的字符串。
+
+**返回结果类型**：`VARCHAR`。
+
+**适用数据类型**：`N` 为整数类型，支持 TINYINT、SMALLINT、INT、BIGINT 及其无符号类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `N` 为 0 或负数时返回空串。
+- `N` 为 NULL 时返回 NULL。
+- 结果超过单列最大长度（65517 字节）时报错，不静默截断。
+- 如果已存在名为 `SPACE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LENGTH(SPACE(3));
+ length(space(3)) |
+===================
+                3 |
+Query OK, 1 row(s) in set
+```
+
+### REVERSE
+
+```sql
+REVERSE(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：按字符反转字符串，返回反转后的字符串。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR 类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回 NULL，空串返回空串。
+- 按字符（非字节）反转，多字节字符整体反转，不会产生乱码。
+- VARCHAR 的字符边界按连接字符集切分，与 `LEFT`、`RIGHT`、`LOCATE` 一致；输入含非法编码序列时报编码转换错误。
+- 如果已存在名为 `REVERSE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT REVERSE('abc');
+ reverse('abc') |
+=================
+ cba            |
+Query OK, 1 row(s) in set
+
+taos> SELECT REVERSE('太平洋');
+ reverse('太平洋') |
+====================
+ 洋平太             |
+Query OK, 1 row(s) in set
+```
+
+### QUOTE
+
+```sql
+QUOTE(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：用单引号包裹字符串，并转义特殊字符，使结果可直接用作 SQL 字符串字面量。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR 类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回不带引号的四个字符 `NULL`，这是 `QUOTE` 唯一不返回 NULL 值的 NULL 输入，与 MySQL 一致。
+- 空串返回两个单引号 `''`。
+- 转义规则：反斜杠 `\` 转为 `\\`，单引号 `'` 转为 `\'`，ASCII NUL（0x00）转为 `\0`，Control+Z（0x1A）转为 `\Z`；其他字符（含多字节字符）原样输出。
+- 转义按字符进行：VARCHAR 按连接字符集切分字符，多字节字符的 trail byte 即使与 `\`、`'` 的字节相同也不会被误转义。
+- VARCHAR 结果最坏为 `2 × 字节数 + 2` 字节，NCHAR 结果最坏为 `2 × 字符数 + 2` 个字符（NCHAR 每字符 4 字节、最多 16379 字符），超过单列最大长度时报错。
+- 如果已存在名为 `QUOTE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT QUOTE('it''s');
+ quote('it''s') |
+=================
+ 'it\'s'        |
+Query OK, 1 row(s) in set
+```
+
+### MID
+
+```sql
+MID(str, pos)
+MID(str, pos, len)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：`SUBSTRING(str, pos, len)` 的同义词，返回从位置 `pos` 开始、长度为 `len` 的子串。行为与 `SUBSTRING` 一致，`str` 同样可以是 BLOB 类型。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR、NCHAR 或 BLOB）。
+
+**适用数据类型**：`str` 为 VARCHAR、NCHAR 或 BLOB；`pos`、`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 行为与 `SUBSTRING` 一致：`pos` 从 1 开始，为负数时从末尾倒数；省略 `len` 时取到末尾。
+- 任一参数为 NULL 时返回 NULL。
+- 对 VARCHAR 与 NCHAR 输入，位置和长度按字符计，多字节字符不会被截断到半个字符。
+- 对 BLOB 输入，位置和长度按字节计，返回 BLOB 类型；BLOB 为 NULL 时返回 NULL，为空时返回空值。
+- BLOB 列上的 `MID` 表达式不能用于 `GROUP BY`，与 `SUBSTRING`、`SUBSTR` 相同。
+- 如果已存在名为 `MID` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT MID('Quadratically', 5, 6);
+ mid('Quadratically',5,6) |
+===========================
+ ratica                   |
+Query OK, 1 row(s) in set
+```
+
+### RPAD
+
+```sql
+RPAD(str, len, padstr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：用 `padstr` 在右侧填充 `str`，使结果长度为 `len` 个字符。
+
+**返回结果类型**：`str` 与 `padstr` 均为 VARCHAR 时返回 VARCHAR，否则返回 NCHAR（VARCHAR 一侧会转换为 NCHAR）。
+
+**适用数据类型**：`str`、`padstr` 为 VARCHAR 或 NCHAR；`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 超过 `len` 个字符时截断为 `len` 个字符，多字节字符不会截断到半个字符。
+- `len` 为 0 时返回空串；`len` 为负数时返回 NULL。
+- `padstr` 为空且需要填充时原样返回 `str`（与 MySQL 9.7 一致；MySQL 8.0.46 返回空串）；不需要填充（`str` 长度不小于 `len`）时只按 `len` 截断。
+- 任一参数为 NULL 时返回 NULL。
+- 结果超过单列最大长度时报错，不静默截断。
+- 如果已存在名为 `RPAD` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT RPAD('hi', 5, '?');
+ rpad('hi',5,'?') |
+===================
+ hi???            |
+Query OK, 1 row(s) in set
+```
+
+### LPAD
+
+```sql
+LPAD(str, len, padstr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：用 `padstr` 在左侧填充 `str`，使结果长度为 `len` 个字符。
+
+**返回结果类型**：`str` 与 `padstr` 均为 VARCHAR 时返回 VARCHAR，否则返回 NCHAR（VARCHAR 一侧会转换为 NCHAR）。
+
+**适用数据类型**：`str`、`padstr` 为 VARCHAR 或 NCHAR；`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 超过 `len` 个字符时截断为 `len` 个字符，多字节字符不会截断到半个字符。
+- `len` 为 0 时返回空串；`len` 为负数时返回 NULL。
+- `padstr` 为空且需要填充时原样返回 `str`（与 MySQL 9.7 一致；MySQL 8.0.46 返回空串）；不需要填充（`str` 长度不小于 `len`）时只按 `len` 截断。
+- 任一参数为 NULL 时返回 NULL。
+- 结果超过单列最大长度时报错，不静默截断。
+- 如果已存在名为 `LPAD` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LPAD('hi', 5, '?');
+ lpad('hi',5,'?') |
+===================
+ ???hi            |
+Query OK, 1 row(s) in set
+```
+
+### LOCATE
+
+```sql
+LOCATE(substr, str)
+LOCATE(substr, str, pos)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `substr` 在 `str` 中从 `pos` 开始首次出现的位置，位置从 1 开始；未找到返回 0。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：`substr`、`str` 为 VARCHAR 或 NCHAR；`pos` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 任一参数为 NULL 时返回 NULL。
+- `pos` 小于 1 时返回 0；`pos` 省略时等同于 1。
+- `substr` 为空串时：`1 ≤ pos ≤ 字符数 + 1` 返回 `pos`，`pos` 更大返回 0。
+- 位置按字符计，多字节字符按一个字符计算；比较区分大小写。
+- `substr` 与 `str` 类型不同时，`substr` 先转换为 `str` 的类型再比较，与 `POSITION` 一致；NCHAR 转 VARCHAR 时，若 `substr` 含连接字符集无法表示的字符，返回编码转换错误。
+- 不带 `pos` 的结果与 `POSITION(substr IN str)` 一致。
+- 如果已存在名为 `LOCATE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LOCATE('bar', 'foobarbar');
+ locate('bar','foobarbar') |
+============================
+                         4 |
+Query OK, 1 row(s) in set
+```
+
+### RIGHT
+
+```sql
+RIGHT(str, len)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `str` 最右侧 `len` 个字符。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR；`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `len` 为 0 或负数时返回空串。
+- `len` 大于字符数时返回整个字符串。
+- `str` 为 NULL 时返回 NULL。
+- 按字符计，多字节字符不会被截断到半个字符。
+- `RIGHT` 是 JOIN 关键字，作为函数名时必须写成 `RIGHT(str, len)` 形式，不能用作未转义的列名或表名。
+- 如果已存在名为 `RIGHT` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT RIGHT('foobarbar', 4);
+ right('foobarbar',4) |
+=======================
+ rbar                 |
+Query OK, 1 row(s) in set
+```
+
+### LEFT
+
+```sql
+LEFT(str, len)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `str` 最左侧 `len` 个字符。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR；`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `len` 为 0 或负数时返回空串。
+- `len` 大于字符数时返回整个字符串。
+- `str` 为 NULL 时返回 NULL。
+- 按字符计，多字节字符不会被截断到半个字符。
+- `LEFT` 是 JOIN 关键字，作为函数名时必须写成 `LEFT(str, len)` 形式，不能用作未转义的列名或表名。
+- 如果已存在名为 `LEFT` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LEFT('foobarbar', 5);
+ left('foobarbar',5) |
+======================
+ fooba               |
+Query OK, 1 row(s) in set
+```
+
+### UCASE
+
+```sql
+UCASE(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：`UPPER(str)` 的同义词，将字符串转换为全大写字母。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回 NULL。
+- 结果与 `UPPER(str)` 完全一致。
+- 如果已存在名为 `UCASE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT UCASE('Hello');
+ ucase('Hello') |
+=================
+ HELLO          |
+Query OK, 1 row(s) in set
+```
+
+### LCASE
+
+```sql
+LCASE(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：`LOWER(str)` 的同义词，将字符串转换为全小写字母。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回 NULL。
+- 结果与 `LOWER(str)` 完全一致。
+- 如果已存在名为 `LCASE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LCASE('Hello');
+ lcase('Hello') |
+=================
+ hello          |
+Query OK, 1 row(s) in set
+```
+
+### INSTR
+
+```sql
+INSTR(str, substr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `substr` 在 `str` 中首次出现的位置，位置从 1 开始；未找到返回 0。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：`str`、`substr` 为 VARCHAR 或 NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 任一参数为 NULL 时返回 NULL。
+- `substr` 为空串时返回 1。
+- 位置按字符计，多字节字符按一个字符计算；比较区分大小写。
+- `substr` 与 `str` 类型不同时，`substr` 先转换为 `str` 的类型再比较；NCHAR 转 VARCHAR 时，若 `substr` 含连接字符集无法表示的字符，返回编码转换错误。
+- 结果与 `POSITION(substr IN str)` 一致。
+- 如果已存在名为 `INSTR` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT INSTR('foobarbar', 'bar');
+ instr('foobarbar','bar') |
+===========================
+                        4 |
+Query OK, 1 row(s) in set
+```
+
+### INSERT
+
+```sql
+INSERT(str, pos, len, newstr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：将 `str` 从位置 `pos` 开始、长度为 `len` 的子串替换为 `newstr`。
+
+**返回结果类型**：`str` 与 `newstr` 均为 VARCHAR 时返回 VARCHAR，否则返回 NCHAR（VARCHAR 一侧转换为 NCHAR）。
+
+**适用数据类型**：`str`、`newstr` 为 VARCHAR 或 NCHAR；`pos`、`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `pos` 从 1 开始；`pos` 小于 1 或大于字符串长度时原样返回 `str`。
+- `len` 超出剩余字符数时替换到字符串末尾；`len` 为 0 时直接在 `pos` 处插入 `newstr`。
+- 任一参数为 NULL 时返回 NULL。
+- 位置和长度按字符计，多字节字符不会被拆开。
+- 结果超过单列最大长度时报错。
+- `INSERT` 是关键字，作为函数名时必须写成 `INSERT(...)` 形式；`INSERT INTO` 语句不受影响。
+- 如果已存在名为 `INSERT` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT INSERT('Quadratic', 3, 4, 'What');
+ insert('Quadratic',3,4,'What') |
+=================================
+ QuWhattic                      |
+Query OK, 1 row(s) in set
+```
+
+### FIELD
+
+```sql
+FIELD(str, str1, str2, ...)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `str` 在后续参数列表中首次出现的位置，位置从 1 开始；未找到或 `str` 为 NULL 时返回 0。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：所有参数支持数值、DECIMAL、VARCHAR、NCHAR 和 NULL 类型；参数个数为 2 至 64 个。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回 0；后续参数中的 NULL 不参与匹配。
+- 数值与数值（含无符号整数、DECIMAL）按精确值比较，不会丢失精度；字符串与数值混合时统一按 DOUBLE 比较（与 MySQL 一致），超过 2^53 的整数可能因舍入而被判为相等。
+- 字符串之间按字节精确比较，区分大小写和重音，相当于 MySQL 的 `_bin` 排序规则；VARCHAR 与 NCHAR 混合时先转换为 NCHAR 再比较。
+- 参数个数超过 64 时报参数个数错误。
+- 如果已存在名为 `FIELD` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT FIELD('Bb', 'Aa', 'Bb', 'Cc');
+ field('Bb','Aa','Bb','Cc') |
+=============================
+                          2 |
+Query OK, 1 row(s) in set
+```
+
+### ELT
+
+```sql
+ELT(N, str1, str2, ...)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回第 `N` 个字符串；`N` 小于 1 或大于字符串个数时返回 NULL。
+
+**返回结果类型**：VARCHAR 或 NCHAR；参数中同时含有 VARCHAR 与 NCHAR 时结果为 NCHAR。
+
+**适用数据类型**：`N` 为整数类型；`str1`、`str2` 等为 VARCHAR 或 NCHAR；参数个数为 2 至 64 个。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `N` 为 NULL、小于 1 或大于字符串个数时返回 NULL。
+- `N` 按行计算，可来自列或表达式。
+- 参数个数超过 64 时报参数个数错误。
+- 如果已存在名为 `ELT` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT ELT(2, 'Aa', 'Bb', 'Cc');
+ elt(2,'Aa','Bb','Cc') |
+========================
+ Bb                    |
+Query OK, 1 row(s) in set
+```
+
 ## 数据安全与编解码
 
 数据安全与编解码函数均为 **标量函数**。

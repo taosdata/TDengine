@@ -2701,6 +2701,11 @@ function_expression(A) ::=
 function_expression(A) ::=
   substr_func(B) NK_LP expr_or_subquery(C) FROM expr_or_subquery(D) FOR expr_or_subquery(E) NK_RP(F). { A = createRawExprNodeExt(pCxt, &B, &F, createSubstrFunctionNodeExt(pCxt, releaseRawExprNode(pCxt, C), releaseRawExprNode(pCxt, D), releaseRawExprNode(pCxt, E))); }
 function_expression(A) ::= REPLACE(B) NK_LP expression_list(C) NK_RP(D).                              { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
+/* LEFT and RIGHT are join keywords, INSERT is a statement keyword; they are accepted as function
+ * names only when directly followed by '(', which never happens in their keyword positions. */
+function_expression(A) ::= LEFT(B) NK_LP expression_list(C) NK_RP(D).                                { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
+function_expression(A) ::= RIGHT(B) NK_LP expression_list(C) NK_RP(D).                               { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
+function_expression(A) ::= INSERT(B) NK_LP expression_list(C) NK_RP(D).                              { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= literal_func(B).                                                           { A = B; }
 function_expression(A) ::= LOCALTIME(B).                                                              { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 function_expression(A) ::= LOCALTIMESTAMP(B).                                                         { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }

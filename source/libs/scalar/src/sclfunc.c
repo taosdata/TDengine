@@ -2017,7 +2017,9 @@ static int32_t convNcharToVarchar(char *input, char **output, int32_t inputLen, 
   }
   *outputLen = taosUcs4ToMbs((TdUcs4 *)input, inputLen, *output, charsetCxt);
   if (*outputLen < 0) {
-    taosMemoryFree(*output);
+    // Clear the pointer so a caller that frees its conversion buffer on every exit path does not
+    // free it twice.
+    taosMemoryFreeClear(*output);
     return TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR;
   }
   return TSDB_CODE_SUCCESS;
@@ -5628,6 +5630,1298 @@ int32_t repeatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
     for (int32_t offset = 0; offset < resultLen; offset += inputLen) {
       memcpy(varDataVal(outputBuf) + offset, varDataVal(orgStr), inputLen);
     }
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+/* --------------------- MySQL compatible string functions --------------------- */
+
+/* VARSTR_HEADER_SIZE is a sizeof expression, so the limit is cast explicitly: comparing a signed
+ * length against an unsigned limit would turn a negative value into a huge one. */
+#define SCL_MAX_STR_PAYLOAD ((int32_t)(TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE))
+
+// Reusable buffer for the character start flags of one value.  A function allocates it lazily and
+// keeps it for the whole call, so the per-row work never allocates memory.
+typedef struct {
+  uint8_t *buf;
+  int32_t  cap;
+} SStrScratch;
+
+static void strScratchFree(SStrScratch *pScratch) {
+  taosMemoryFreeClear(pScratch->buf);
+  pScratch->cap = 0;
+}
+
+// Character layout of one VARCHAR/NCHAR value.  When every character has the same width (NCHAR, or
+// plain ASCII in an ASCII compatible charset) offsets are computed arithmetically and no boundary
+// table is built; otherwise boundaries points into an SStrScratch and stays valid until that
+// scratch buffer is used for another value.
+typedef struct {
+  int32_t  bytes;
+  int32_t  chars;
+  int32_t  unit;        // bytes per character for fixed width values, 0 when boundaries is used
+  uint8_t *boundaries;  // bytes + 1 flags, set at the byte offset where each character starts
+} SStrLayout;
+
+// Case insensitive ASCII prefix test.  The length is a compiled-in constant, so no strlen runs per
+// candidate and a shorter name simply stops at its terminator.
+#define SCL_STR_STARTS_WITH(name, literal) (strncasecmp((name), (literal), sizeof(literal) - 1) == 0)
+
+// Charsets in which a byte below 0x80 is always a complete single-byte ASCII character: their
+// multi-byte sequences only start with a byte of 0x80 or above.  Stateful encodings (ISO-2022-*) and
+// ASCII incompatible ones (UTF-7, UTF-16, UTF-32) are not listed, so they keep using iconv.
+// Dispatch on the first letter, so a call performs one comparison (three at most) instead of testing
+// every prefix.  This runs once per function call, not per row.
+static bool strCharsetAsciiCompatible(void *charsetCxt) {
+  const char *name = taosConvCharset(charsetCxt);
+  if (name == NULL) {
+    return false;
+  }
+
+  // Canonical names are upper case, but both spellings are labelled so the dispatch stays
+  // locale independent without mutating the character first.
+  switch ((unsigned char)name[0]) {
+    case 'A':
+    case 'a':
+      return SCL_STR_STARTS_WITH(name, "ASCII");
+    case 'B':
+    case 'b':
+      return SCL_STR_STARTS_WITH(name, "BIG5");
+    case 'C':
+    case 'c':
+      return SCL_STR_STARTS_WITH(name, "CP936");
+    case 'E':
+    case 'e':
+      return SCL_STR_STARTS_WITH(name, "EUC-CN");
+    case 'G':
+    case 'g':
+      return SCL_STR_STARTS_WITH(name, "GBK") || SCL_STR_STARTS_WITH(name, "GB18030") ||
+             SCL_STR_STARTS_WITH(name, "GB2312");
+    case 'I':
+    case 'i':
+      return SCL_STR_STARTS_WITH(name, "ISO-8859") || SCL_STR_STARTS_WITH(name, "ISO8859");
+    case 'L':
+    case 'l':
+      return SCL_STR_STARTS_WITH(name, "LATIN");
+    case 'U':
+    case 'u':
+      return SCL_STR_STARTS_WITH(name, "UTF-8") || SCL_STR_STARTS_WITH(name, "US-ASCII") ||
+             SCL_STR_STARTS_WITH(name, "UTF8");
+    default:
+      return false;
+  }
+}
+
+// Computes the character layout of a value.  VARCHAR characters are split in the connection charset
+// (the same boundaries CHAR_LENGTH uses); NCHAR characters are 4-byte units.  asciiCompatible is the
+// result of strCharsetAsciiCompatible(charsetCxt), evaluated once per function call.
+static int32_t strLayoutInit(const char *payload, int32_t bytes, bool isNchar, bool asciiCompatible,
+                             void *charsetCxt, SStrScratch *pScratch, SStrLayout *pLayout) {
+  pLayout->bytes = TMAX(bytes, 0);
+  pLayout->boundaries = NULL;
+  if (isNchar) {
+    pLayout->unit = TSDB_NCHAR_SIZE;
+    pLayout->chars = pLayout->bytes / TSDB_NCHAR_SIZE;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  bytes = pLayout->bytes;
+  if (bytes == 0) {
+    // An empty value has no characters in any charset: no boundary table, no iconv call.
+    pLayout->unit = 1;
+    pLayout->chars = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (asciiCompatible) {
+    int32_t i = 0;
+    while (i < bytes && (uint8_t)payload[i] < 0x80) {
+      ++i;
+    }
+    if (i == bytes) {
+      pLayout->unit = 1;
+      pLayout->chars = bytes;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  if (pScratch->cap < bytes + 1) {
+    int32_t  cap = TMAX(bytes + 1, pScratch->cap * 2);
+    uint8_t *buf = taosMemoryRealloc(pScratch->buf, cap);
+    if (buf == NULL) {
+      return terrno;
+    }
+    pScratch->buf = buf;
+    pScratch->cap = cap;
+  }
+  SCL_ERR_RET(taosMbsCharBoundaries(payload, bytes, charsetCxt, pScratch->buf));
+
+  int32_t count = 0;
+  for (int32_t i = 0; i < bytes; ++i) {
+    count += pScratch->buf[i];
+  }
+  pLayout->unit = 0;
+  pLayout->chars = count;
+  pLayout->boundaries = pScratch->buf;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Byte offset of the index-th (0 based) character, clamped to the value length so that an index
+// beyond the last character never reads past the end.
+static int32_t strLayoutOffset(const SStrLayout *pLayout, int32_t index) {
+  if (index <= 0 || pLayout->bytes <= 0) {
+    return 0;
+  }
+  if (pLayout->unit > 0) {
+    return (int32_t)TMIN((int64_t)index * pLayout->unit, (int64_t)pLayout->bytes);
+  }
+  int32_t seen = 0;
+  for (int32_t i = 0; i < pLayout->bytes; ++i) {
+    if (pLayout->boundaries[i]) {
+      if (seen == index) {
+        return i;
+      }
+      seen++;
+    }
+  }
+  return pLayout->bytes;
+}
+
+// Byte offset of the character that follows the one starting at pos.
+static int32_t strLayoutNext(const SStrLayout *pLayout, int32_t pos) {
+  if (pLayout->unit > 0) {
+    return pos + pLayout->unit;
+  }
+  do {
+    pos++;
+  } while (pos < pLayout->bytes && !pLayout->boundaries[pos]);
+  return pos;
+}
+
+// Byte offset of the character that ends at end (exclusive), i.e. the start of the previous one.
+static int32_t strLayoutPrev(const SStrLayout *pLayout, int32_t end) {
+  if (pLayout->unit > 0) {
+    return TMAX(end - pLayout->unit, 0);
+  }
+  int32_t start = end - 1;
+  while (start > 0 && !pLayout->boundaries[start]) {
+    start--;
+  }
+  return start;
+}
+
+static TdUcs4 strGetUcs4(const char *payload, int32_t offset) {
+  TdUcs4 value = 0;
+  memcpy(&value, payload + offset, TSDB_NCHAR_SIZE);
+  return value;
+}
+
+static void strPutUcs4(char *payload, int32_t offset, TdUcs4 value) {
+  memcpy(payload + offset, &value, TSDB_NCHAR_SIZE);
+}
+
+// Reads an integer parameter as a signed 64 bit value.  Unsigned values above INT64_MAX are
+// saturated so that the range checks always see an out-of-range value.
+static void strGetParamInt(SColumnInfoData *pCol, int32_t row, int8_t type, int64_t *pValue) {
+  char *data = colDataGetData(pCol, row);
+  if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+    uint64_t value = 0;
+    GET_TYPED_DATA(value, uint64_t, type, data, typeGetTypeModFromColInfo(&pCol->info));
+    *pValue = value > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)value;
+  } else {
+    GET_TYPED_DATA(*pValue, int64_t, type, data, typeGetTypeModFromColInfo(&pCol->info));
+  }
+}
+
+int32_t spaceFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pCounts = pInput[0].columnData;
+  int32_t          numOfRows = pInput[0].numOfRows;
+  bool             hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0]));
+  char            *outputBuf = NULL;
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    if (hasNullType || colDataIsNull_s(pCounts, i)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int8_t   type = GET_PARAM_TYPE(&pInput[0]);
+    uint64_t spaceCount = 0;
+    if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+      GET_TYPED_DATA(spaceCount, uint64_t, type, colDataGetData(pCounts, i),
+                     typeGetTypeModFromColInfo(&pCounts->info));
+      if (spaceCount > (uint64_t)SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+    } else {
+      int64_t signedCount = 0;
+      GET_TYPED_DATA(signedCount, int64_t, type, colDataGetData(pCounts, i),
+                     typeGetTypeModFromColInfo(&pCounts->info));
+      if (signedCount > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      spaceCount = signedCount > 0 ? (uint64_t)signedCount : 0;
+    }
+
+    varDataSetLen(outputBuf, (VarDataLenT)spaceCount);
+    if (spaceCount > 0) {
+      memset(varDataVal(outputBuf), ' ', (size_t)spaceCount);
+    }
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+int32_t reverseFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  int32_t          numOfRows = pInput[0].numOfRows;
+  bool             hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0]));
+  bool             isNchar = GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool             asciiCompatible = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  char            *outputBuf = NULL;
+  SStrScratch      scratch = {0};
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    if (hasNullType || colDataIsNull_s(pStrings, i)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    char   *data = colDataGetData(pStrings, i);
+    char   *payload = varDataVal(data);
+    int32_t bytes = varDataLen(data);
+    char   *out = varDataVal(outputBuf);
+
+    if (isNchar) {
+      int32_t units = bytes / TSDB_NCHAR_SIZE;
+      for (int32_t k = 0; k < units; ++k) {
+        memcpy(out + k * TSDB_NCHAR_SIZE, payload + (units - 1 - k) * TSDB_NCHAR_SIZE, TSDB_NCHAR_SIZE);
+      }
+      // A malformed NCHAR value may carry trailing partial bytes; keep them at the end.
+      int32_t tail = bytes - units * TSDB_NCHAR_SIZE;
+      if (tail > 0) {
+        memcpy(out + units * TSDB_NCHAR_SIZE, payload + units * TSDB_NCHAR_SIZE, tail);
+      }
+    } else {
+      // Split the VARCHAR value on real character boundaries in the connection
+      // charset, like LEFT/RIGHT/LOCATE, instead of assuming UTF-8 continuation
+      // bytes.  A GBK/GB18030 trail byte may look like a leading byte otherwise.
+      SStrLayout layout = {0};
+      SCL_ERR_JRET(strLayoutInit(payload, bytes, false, asciiCompatible, pInput[0].charsetCxt, &scratch, &layout));
+      int32_t outPos = 0;
+      int32_t end = bytes;
+      while (end > 0) {
+        int32_t start = strLayoutPrev(&layout, end);
+        int32_t charBytes = end - start;
+        memcpy(out + outPos, payload + start, charBytes);
+        outPos += charBytes;
+        end = start;
+      }
+    }
+
+    varDataSetLen(outputBuf, (VarDataLenT)bytes);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  strScratchFree(&scratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+int32_t quoteFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  int32_t          numOfRows = pInput[0].numOfRows;
+  bool             hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0]));
+  bool             isNchar = GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool             asciiCompatible = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  char            *outputBuf = NULL;
+  SStrScratch      scratch = {0};
+
+  if (numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    char *out = varDataVal(outputBuf);
+
+    if (hasNullType || colDataIsNull_s(pStrings, i)) {
+      // MySQL returns the unquoted four character string NULL for a NULL input.
+      if (isNchar) {
+        strPutUcs4(out, 0, (TdUcs4)'N');
+        strPutUcs4(out, TSDB_NCHAR_SIZE, (TdUcs4)'U');
+        strPutUcs4(out, 2 * TSDB_NCHAR_SIZE, (TdUcs4)'L');
+        strPutUcs4(out, 3 * TSDB_NCHAR_SIZE, (TdUcs4)'L');
+        varDataSetLen(outputBuf, 4 * TSDB_NCHAR_SIZE);
+      } else {
+        memcpy(out, "NULL", 4);
+        varDataSetLen(outputBuf, 4);
+      }
+      SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+      continue;
+    }
+
+    char   *data = colDataGetData(pStrings, i);
+    char   *payload = varDataVal(data);
+    int32_t bytes = varDataLen(data);
+    int32_t pos = 0;
+
+    if (isNchar) {
+      int32_t chars = bytes / TSDB_NCHAR_SIZE;
+      strPutUcs4(out, pos, (TdUcs4)'\'');
+      pos += TSDB_NCHAR_SIZE;
+      for (int32_t k = 0; k < chars; ++k) {
+        TdUcs4 c = strGetUcs4(payload, k * TSDB_NCHAR_SIZE);
+        TdUcs4 esc = 0;
+        switch (c) {
+          case '\\': esc = '\\'; break;
+          case '\'': esc = '\''; break;
+          case 0x00: esc = '0'; break;
+          case 0x1A: esc = 'Z'; break;
+          default: break;
+        }
+        int32_t need = esc != 0 ? 2 : 1;
+        if (pos + (need + 1) * TSDB_NCHAR_SIZE > SCL_MAX_STR_PAYLOAD) {
+          code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+          goto _return;
+        }
+        if (esc != 0) {
+          strPutUcs4(out, pos, (TdUcs4)'\\');
+          pos += TSDB_NCHAR_SIZE;
+          strPutUcs4(out, pos, esc);
+        } else {
+          strPutUcs4(out, pos, c);
+        }
+        pos += TSDB_NCHAR_SIZE;
+      }
+    } else {
+      // Escape by character in the connection charset, not by byte: in GBK/GB18030
+      // a double-byte character's trail byte can be 0x5C, 0x27 or 0x1A and must not
+      // be treated as a special ASCII character.
+      SStrLayout layout = {0};
+      SCL_ERR_JRET(strLayoutInit(payload, bytes, false, asciiCompatible, pInput[0].charsetCxt, &scratch, &layout));
+      out[pos++] = '\'';
+      int32_t k = 0;
+      while (k < bytes) {
+        int32_t next = strLayoutNext(&layout, k);
+        int32_t charBytes = next - k;
+        char    esc = 0;
+        if (charBytes == 1) {
+          unsigned char c = (unsigned char)payload[k];
+          switch (c) {
+            case '\\': esc = '\\'; break;
+            case '\'': esc = '\''; break;
+            case 0x00: esc = '0'; break;
+            case 0x1A: esc = 'Z'; break;
+            default: break;
+          }
+        }
+        int32_t need = esc != 0 ? 2 : charBytes;
+        if (pos + need + 1 > SCL_MAX_STR_PAYLOAD) {
+          code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+          goto _return;
+        }
+        if (esc != 0) {
+          out[pos++] = '\\';
+          out[pos++] = esc;
+        } else {
+          memcpy(out + pos, payload + k, charBytes);
+          pos += charBytes;
+        }
+        k = next;
+      }
+    }
+
+    if (isNchar) {
+      strPutUcs4(out, pos, (TdUcs4)'\'');
+      pos += TSDB_NCHAR_SIZE;
+    } else {
+      out[pos++] = '\'';
+    }
+    varDataSetLen(outputBuf, (VarDataLenT)pos);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  strScratchFree(&scratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+// Shared implementation of RPAD (padRight) and LPAD (!padRight).
+static int32_t padFunctionImpl(SScalarParam *pInput, SScalarParam *pOutput, bool padRight) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  SColumnInfoData *pLengths = pInput[1].columnData;
+  SColumnInfoData *pPads = pInput[2].columnData;
+  int32_t          numOfRows = TMAX(TMAX(pInput[0].numOfRows, pInput[1].numOfRows), pInput[2].numOfRows);
+  bool             hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
+                                 IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
+                                 IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[2]));
+  bool isNchar = GET_PARAM_TYPE(&pOutput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool strAscii = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  bool padAscii = !isNchar && strCharsetAsciiCompatible(pInput[2].charsetCxt);
+  char *outputBuf = NULL;
+  // Conversion buffers are owned here and released on every exit path through _return.
+  char       *convStr = NULL;
+  char       *convPad = NULL;
+  SStrScratch strScratch = {0};
+  SStrScratch padScratch = {0};
+  // padstr is usually a constant: its conversion and layout are kept until the pad row changes.
+  int32_t     cachedPadRow = -1;
+  char       *pad = NULL;
+  int32_t     padBytes = 0;
+  SStrLayout  padLayout = {0};
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t strRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t lenRow = pInput[1].numOfRows == 1 ? 0 : i;
+    int32_t padRow = pInput[2].numOfRows == 1 ? 0 : i;
+    if (hasNullType || colDataIsNull_s(pStrings, strRow) || colDataIsNull_s(pLengths, lenRow) ||
+        colDataIsNull_s(pPads, padRow)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t padLen = 0;
+    strGetParamInt(pLengths, lenRow, GET_PARAM_TYPE(&pInput[1]), &padLen);
+    if (padLen < 0) {
+      // MySQL returns NULL for a negative target length.
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    if (padLen > SCL_MAX_STR_PAYLOAD) {
+      code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+      goto _return;
+    }
+
+    if (padLen == 0) {
+      // The result is the empty string whatever str and padstr are: skip conversions and layouts.
+      varDataSetLen(outputBuf, 0);
+      SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+      continue;
+    }
+
+    // The result is NCHAR only when one of the inputs is NCHAR, so only VARCHAR to NCHAR
+    // conversions are required here.
+    if (padRow != cachedPadRow) {
+      cachedPadRow = -1;
+      taosMemoryFreeClear(convPad);
+      char *padData = colDataGetData(pPads, padRow);
+      pad = varDataVal(padData);
+      padBytes = varDataLen(padData);
+      if (isNchar && GET_PARAM_TYPE(&pInput[2]) == TSDB_DATA_TYPE_VARCHAR) {
+        SCL_ERR_JRET(convBetweenNcharAndVarchar(pad, &convPad, padBytes, &padBytes, TSDB_DATA_TYPE_NCHAR,
+                                                pInput[2].charsetCxt));
+        pad = convPad;
+      }
+      SCL_ERR_JRET(strLayoutInit(pad, padBytes, isNchar, padAscii, pInput[2].charsetCxt, &padScratch, &padLayout));
+      cachedPadRow = padRow;
+    }
+
+    char   *strData = colDataGetData(pStrings, strRow);
+    char   *str = varDataVal(strData);
+    int32_t strBytes = varDataLen(strData);
+    taosMemoryFreeClear(convStr);
+    if (isNchar && GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_VARCHAR) {
+      SCL_ERR_JRET(convBetweenNcharAndVarchar(str, &convStr, strBytes, &strBytes, TSDB_DATA_TYPE_NCHAR,
+                                              pInput[0].charsetCxt));
+      str = convStr;
+    }
+
+    SStrLayout strLayout = {0};
+    SCL_ERR_JRET(strLayoutInit(str, strBytes, isNchar, strAscii, pInput[0].charsetCxt, &strScratch, &strLayout));
+    int32_t strChars = strLayout.chars;
+    int32_t padChars = padLayout.chars;
+    char   *out = varDataVal(outputBuf);
+    int32_t outPos = 0;
+
+    if (strChars >= padLen) {
+      // Both RPAD and LPAD keep the leftmost len characters when the value is too long.
+      outPos = strLayoutOffset(&strLayout, (int32_t)padLen);
+      // A VARCHAR converted to NCHAR may need up to 4x bytes, so check the converted size.
+      if (outPos > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      memcpy(out, str, outPos);
+    } else if (padChars == 0) {
+      // Padding is required but padstr is empty.  MySQL 9.7.4 returns str unchanged (8.0.46 returns the empty
+      // string, 8.0.0/8.0.11 returned NULL); follow the latest behavior.
+      if (strBytes > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      memcpy(out, str, strBytes);
+      outPos = strBytes;
+    } else {
+      int32_t fillChars = (int32_t)padLen - strChars;
+      int32_t cycles = fillChars / padChars;
+      int32_t remainder = fillChars % padChars;
+      int32_t remainderBytes = strLayoutOffset(&padLayout, remainder);
+      int64_t total = (int64_t)strBytes + (int64_t)cycles * padBytes + remainderBytes;
+      if (total > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+
+      if (padRight) {
+        memcpy(out, str, strBytes);
+        outPos = strBytes;
+      }
+      for (int32_t c = 0; c < cycles; ++c) {
+        memcpy(out + outPos, pad, padBytes);
+        outPos += padBytes;
+      }
+      memcpy(out + outPos, pad, remainderBytes);
+      outPos += remainderBytes;
+      if (!padRight) {
+        memcpy(out + outPos, str, strBytes);
+        outPos += strBytes;
+      }
+    }
+
+    varDataSetLen(outputBuf, (VarDataLenT)outPos);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(convStr);
+  taosMemoryFree(convPad);
+  strScratchFree(&strScratch);
+  strScratchFree(&padScratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+int32_t rpadFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return padFunctionImpl(pInput, pOutput, true);
+}
+
+int32_t lpadFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return padFunctionImpl(pInput, pOutput, false);
+}
+
+int32_t locateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pSubs = pInput[0].columnData;
+  SColumnInfoData *pStrings = pInput[1].columnData;
+  SColumnInfoData *pPositions = inputNum == 3 ? pInput[2].columnData : NULL;
+  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
+  if (inputNum == 3) {
+    numOfRows = TMAX(numOfRows, pInput[2].numOfRows);
+  }
+  bool hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
+                     IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
+                     (inputNum == 3 && IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[2])));
+  bool isNchar = GET_PARAM_TYPE(&pInput[1]) == TSDB_DATA_TYPE_NCHAR;
+  // The haystack is pInput[1]; its charset context decides the character boundaries.
+  bool        strAscii = !isNchar && strCharsetAsciiCompatible(pInput[1].charsetCxt);
+  SStrScratch scratch = {0};
+  // The needle is usually a constant: its conversion is kept until the needle row changes.
+  int32_t     cachedSubRow = -1;
+  char       *convSub = NULL;
+  char       *sub = NULL;
+  int32_t     subBytes = 0;
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t subRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t strRow = pInput[1].numOfRows == 1 ? 0 : i;
+    int32_t posRow = (inputNum == 3 && pInput[2].numOfRows != 1) ? i : 0;
+    if (hasNullType || colDataIsNull_s(pSubs, subRow) || colDataIsNull_s(pStrings, strRow) ||
+        (inputNum == 3 && colDataIsNull_s(pPositions, posRow))) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t startPos = 1;
+    if (inputNum == 3) {
+      strGetParamInt(pPositions, posRow, GET_PARAM_TYPE(&pInput[2]), &startPos);
+    }
+
+    int64_t    result = 0;
+    char      *strData = colDataGetData(pStrings, strRow);
+    char      *str = varDataVal(strData);
+    int32_t    strBytes = varDataLen(strData);
+    SStrLayout layout = {0};
+    SCL_ERR_JRET(strLayoutInit(str, strBytes, isNchar, strAscii, pInput[1].charsetCxt, &scratch, &layout));
+
+    if (startPos < 1 || startPos > (int64_t)layout.chars + 1) {
+      colDataSetInt64(pOutput->columnData, i, &result);
+      continue;
+    }
+
+    if (subRow != cachedSubRow) {
+      cachedSubRow = -1;
+      taosMemoryFreeClear(convSub);
+      char *subData = colDataGetData(pSubs, subRow);
+      sub = varDataVal(subData);
+      subBytes = varDataLen(subData);
+      if (GET_PARAM_TYPE(&pInput[1]) != GET_PARAM_TYPE(&pInput[0])) {
+        SCL_ERR_JRET(convBetweenNcharAndVarchar(sub, &convSub, subBytes, &subBytes, GET_PARAM_TYPE(&pInput[1]),
+                                                pInput[0].charsetCxt));
+        sub = convSub;
+      }
+      cachedSubRow = subRow;
+    }
+
+    if (subBytes == 0) {
+      // An empty needle is found at every character boundary, including the end of the string.
+      result = startPos;
+    } else {
+      int32_t charIdx = (int32_t)startPos - 1;
+      int32_t bytePos = strLayoutOffset(&layout, charIdx);
+      if (layout.unit == 1) {
+        // One byte per character: every byte offset is a character boundary, so jump from one
+        // occurrence of the needle's first byte to the next instead of comparing at each position.
+        int32_t last = strBytes - subBytes;
+        while (bytePos <= last) {
+          const char *hit = memchr(str + bytePos, sub[0], (size_t)(last - bytePos + 1));
+          if (hit == NULL) {
+            break;
+          }
+          int32_t hitPos = (int32_t)(hit - str);
+          if (memcmp(hit, sub, subBytes) == 0) {
+            result = hitPos + 1;
+            break;
+          }
+          bytePos = hitPos + 1;
+        }
+      } else {
+        while (bytePos < strBytes && bytePos + subBytes <= strBytes) {
+          if (memcmp(str + bytePos, sub, subBytes) == 0) {
+            result = charIdx + 1;
+            break;
+          }
+          // Advance to the next character boundary of the connection charset.
+          bytePos = strLayoutNext(&layout, bytePos);
+          charIdx++;
+        }
+      }
+    }
+
+    colDataSetInt64(pOutput->columnData, i, &result);
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(convSub);
+  strScratchFree(&scratch);
+  return code;
+}
+
+// Shared implementation of LEFT (isLeft) and RIGHT (!isLeft).
+static int32_t leftRightImpl(SScalarParam *pInput, SScalarParam *pOutput, bool isLeft) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  SColumnInfoData *pLengths = pInput[1].columnData;
+  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
+  bool             hasNullType =
+      IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) || IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1]));
+  bool        isNchar = GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool        asciiCompatible = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  char       *outputBuf = NULL;
+  SStrScratch scratch = {0};
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t strRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t lenRow = pInput[1].numOfRows == 1 ? 0 : i;
+    if (hasNullType || colDataIsNull_s(pStrings, strRow) || colDataIsNull_s(pLengths, lenRow)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t subLen = 0;
+    strGetParamInt(pLengths, lenRow, GET_PARAM_TYPE(&pInput[1]), &subLen);
+
+    char   *strData = colDataGetData(pStrings, strRow);
+    char   *str = varDataVal(strData);
+    int32_t strBytes = varDataLen(strData);
+    int32_t outPos = 0;
+    int32_t outStart = 0;
+
+    if (subLen > 0) {
+      SStrLayout layout = {0};
+      SCL_ERR_JRET(strLayoutInit(str, strBytes, isNchar, asciiCompatible, pInput[0].charsetCxt, &scratch, &layout));
+      int32_t strChars = layout.chars;
+      if (subLen >= strChars) {
+        outStart = 0;
+        outPos = strBytes;
+      } else if (isLeft) {
+        outStart = 0;
+        outPos = strLayoutOffset(&layout, (int32_t)subLen);
+      } else {
+        outStart = strLayoutOffset(&layout, strChars - (int32_t)subLen);
+        outPos = strBytes - outStart;
+      }
+    }
+
+    memcpy(varDataVal(outputBuf), str + outStart, outPos);
+    varDataSetLen(outputBuf, (VarDataLenT)outPos);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  strScratchFree(&scratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+int32_t leftFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return leftRightImpl(pInput, pOutput, true);
+}
+
+int32_t rightFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return leftRightImpl(pInput, pOutput, false);
+}
+
+// INSTR(str, substr): 1-based character position of the first occurrence of substr in str, 0 if not found,
+// 1 for an empty substr, NULL if any argument is NULL.  Implemented on its own (not through POSITION) so the
+// two functions cannot be confused; the character matching itself is shared through findPosChars.
+int32_t instrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  SColumnInfoData *pStrData = pInput[0].columnData;
+  SColumnInfoData *pSubData = pInput[1].columnData;
+  SColumnInfoData *pOutData = pOutput[0].columnData;
+  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
+  int32_t          strType = GET_PARAM_TYPE(&pInput[0]);
+  int32_t          subType = GET_PARAM_TYPE(&pInput[1]);
+
+  if (IS_NULL_TYPE(strType) || IS_NULL_TYPE(subType)) {
+    colDataSetNNULL(pOutData, 0, numOfRows);
+    pOutput->numOfRows = numOfRows;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t strIdx = (pInput[0].numOfRows == 1) ? 0 : i;
+    int32_t subIdx = (pInput[1].numOfRows == 1) ? 0 : i;
+    if (colDataIsNull_s(pStrData, strIdx) || colDataIsNull_s(pSubData, subIdx)) {
+      colDataSetNULL(pOutData, i);
+      continue;
+    }
+
+    char   *pStr = colDataGetData(pStrData, strIdx);
+    char   *pSub = colDataGetData(pSubData, subIdx);
+    int64_t pos = 0;
+    if (varDataLen(pSub) == 0) {
+      pos = 1;
+      colDataSetInt64(pOutData, i, &pos);
+      continue;
+    }
+
+    char   *subVal = varDataVal(pSub);
+    int32_t subLen = varDataLen(pSub);
+    bool    needFreeSub = false;
+    if (strType != subType) {
+      // Bring substr to the type of str before comparing characters.
+      SCL_ERR_RET(convBetweenNcharAndVarchar(varDataVal(pSub), &subVal, varDataLen(pSub), &subLen, strType,
+                                             pInput->charsetCxt));
+      needFreeSub = true;
+    }
+
+    pos = findPosChars(varDataVal(pStr), subVal, varDataLen(pStr), subLen, strType == TSDB_DATA_TYPE_NCHAR,
+                       pInput->charsetCxt);
+    if (needFreeSub) {
+      taosMemoryFree(subVal);
+    }
+    if (pos < 0) return (int32_t)pos;
+    colDataSetInt64(pOutData, i, &pos);
+  }
+
+  pOutput->numOfRows = numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t insertFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  SColumnInfoData *pPositions = pInput[1].columnData;
+  SColumnInfoData *pLengths = pInput[2].columnData;
+  SColumnInfoData *pNews = pInput[3].columnData;
+  int32_t          numOfRows = TMAX(TMAX(pInput[0].numOfRows, pInput[1].numOfRows),
+                                    TMAX(pInput[2].numOfRows, pInput[3].numOfRows));
+  bool hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) || IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
+                     IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[2])) || IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[3]));
+  bool isNchar = GET_PARAM_TYPE(&pOutput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool strAscii = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  char *outputBuf = NULL;
+  // Conversion buffers are owned here and released on every exit path through _return.
+  char       *convStr = NULL;
+  char       *convNew = NULL;
+  SStrScratch scratch = {0};
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t strRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t posRow = pInput[1].numOfRows == 1 ? 0 : i;
+    int32_t lenRow = pInput[2].numOfRows == 1 ? 0 : i;
+    int32_t newRow = pInput[3].numOfRows == 1 ? 0 : i;
+    if (hasNullType || colDataIsNull_s(pStrings, strRow) || colDataIsNull_s(pPositions, posRow) ||
+        colDataIsNull_s(pLengths, lenRow) || colDataIsNull_s(pNews, newRow)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t pos = 0;
+    int64_t subLen = 0;
+    strGetParamInt(pPositions, posRow, GET_PARAM_TYPE(&pInput[1]), &pos);
+    strGetParamInt(pLengths, lenRow, GET_PARAM_TYPE(&pInput[2]), &subLen);
+
+    char   *strData = colDataGetData(pStrings, strRow);
+    char   *newData = colDataGetData(pNews, newRow);
+    char   *str = varDataVal(strData);
+    char   *newStr = varDataVal(newData);
+    int32_t strBytes = varDataLen(strData);
+    int32_t newBytes = varDataLen(newData);
+    taosMemoryFreeClear(convStr);
+    taosMemoryFreeClear(convNew);
+
+    if (isNchar && GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_VARCHAR) {
+      SCL_ERR_JRET(convBetweenNcharAndVarchar(str, &convStr, strBytes, &strBytes, TSDB_DATA_TYPE_NCHAR,
+                                              pInput[0].charsetCxt));
+      str = convStr;
+    }
+    if (isNchar && GET_PARAM_TYPE(&pInput[3]) == TSDB_DATA_TYPE_VARCHAR) {
+      SCL_ERR_JRET(convBetweenNcharAndVarchar(newStr, &convNew, newBytes, &newBytes, TSDB_DATA_TYPE_NCHAR,
+                                              pInput[3].charsetCxt));
+      newStr = convNew;
+    }
+
+    SStrLayout layout = {0};
+    SCL_ERR_JRET(strLayoutInit(str, strBytes, isNchar, strAscii, pInput[0].charsetCxt, &scratch, &layout));
+    int32_t strChars = layout.chars;
+    int32_t outStart = 0;
+    int32_t outEnd = strBytes;
+    int32_t outPos = 0;
+    char   *out = varDataVal(outputBuf);
+
+    if (pos >= 1 && pos <= strChars) {
+      int32_t startChar = (int32_t)pos - 1;
+      int32_t endChar = strChars;
+      // Compare against the remaining characters first so a huge len cannot overflow int64.
+      if (subLen >= 0 && subLen < (int64_t)(strChars - startChar)) {
+        endChar = startChar + (int32_t)subLen;
+      }
+      outStart = strLayoutOffset(&layout, startChar);
+      outEnd = strLayoutOffset(&layout, endChar);
+
+      int64_t total = (int64_t)outStart + newBytes + (strBytes - outEnd);
+      if (total > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      memcpy(out, str, outStart);
+      outPos = outStart;
+      memcpy(out + outPos, newStr, newBytes);
+      outPos += newBytes;
+      memcpy(out + outPos, str + outEnd, strBytes - outEnd);
+      outPos += strBytes - outEnd;
+    } else {
+      // A position outside the value leaves it untouched.
+      if (strBytes > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      memcpy(out, str, strBytes);
+      outPos = strBytes;
+    }
+
+    varDataSetLen(outputBuf, (VarDataLenT)outPos);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(convStr);
+  taosMemoryFree(convNew);
+  strScratchFree(&scratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+// Reads one FIELD/ELT string argument as a double.  Strings that cannot be converted are treated as
+// zero, matching the CAST rules MySQL applies in a numeric comparison.
+static double fieldStringToDouble(char *payload, int32_t bytes, bool isNchar, char *scratch,
+                                  int32_t scratchSize, void *charsetCxt) {
+  if (isNchar) {
+    char   *mbs = NULL;
+    int32_t mbsLen = 0;
+    if (convBetweenNcharAndVarchar(payload, &mbs, bytes, &mbsLen, TSDB_DATA_TYPE_VARCHAR, charsetCxt) !=
+        TSDB_CODE_SUCCESS) {
+      return 0;
+    }
+    if (mbsLen > scratchSize) {
+      mbsLen = scratchSize;
+    }
+    memcpy(scratch, mbs, mbsLen);
+    taosMemoryFree(mbs);
+    scratch[mbsLen] = '\0';
+    return taosStr2Double(scratch, NULL);
+  }
+
+  int32_t len = TMIN(bytes, scratchSize);
+  memcpy(scratch, payload, len);
+  scratch[len] = '\0';
+  return taosStr2Double(scratch, NULL);
+}
+
+// Reads one FIELD/ELT argument as a double for the mixed numeric/string comparison mode.
+static double fieldValueToDoubleForCompare(SColumnInfoData *pCol, int32_t row, int8_t type, char *scratch,
+                                           void *charsetCxt) {
+  char *data = colDataGetData(pCol, row);
+  if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR) {
+    return fieldStringToDouble(varDataVal(data), varDataLen(data), type == TSDB_DATA_TYPE_NCHAR, scratch,
+                               SCL_MAX_STR_PAYLOAD, charsetCxt);
+  }
+
+  double value = 0;
+  GET_TYPED_DATA(value, double, type, data, typeGetTypeModFromColInfo(&pCol->info));
+  return value;
+}
+
+// Compares two string arguments of possibly different character types.
+static bool fieldStringsEqual(int8_t leftType, char *leftData, int8_t rightType, char *rightData,
+                              void *charsetCxt) {
+  char   *left = varDataVal(leftData);
+  char   *right = varDataVal(rightData);
+  int32_t leftLen = varDataLen(leftData);
+  int32_t rightLen = varDataLen(rightData);
+
+  if (leftType == rightType) {
+    return leftLen == rightLen && memcmp(left, right, leftLen) == 0;
+  }
+
+  // Mixed VARCHAR/NCHAR comparison is carried out on NCHAR values.
+  char   *conv = NULL;
+  int32_t convLen = 0;
+  char   *other = right;
+  int32_t otherLen = rightLen;
+  if (leftType == TSDB_DATA_TYPE_NCHAR) {
+    if (convBetweenNcharAndVarchar(right, &conv, rightLen, &convLen, TSDB_DATA_TYPE_NCHAR, charsetCxt) !=
+        TSDB_CODE_SUCCESS) {
+      return false;
+    }
+    other = conv;
+    otherLen = convLen;
+    bool equal = leftLen == otherLen && memcmp(left, other, leftLen) == 0;
+    taosMemoryFree(conv);
+    return equal;
+  }
+
+  if (convBetweenNcharAndVarchar(left, &conv, leftLen, &convLen, TSDB_DATA_TYPE_NCHAR, charsetCxt) !=
+      TSDB_CODE_SUCCESS) {
+    return false;
+  }
+  bool equal = convLen == otherLen && memcmp(conv, other, convLen) == 0;
+  taosMemoryFree(conv);
+  return equal;
+}
+
+// Exact equality of two integer arguments of any signedness. A negative signed value never equals an
+// unsigned one, so the comparison does not wrap around and does not go through double.
+static bool fieldIntegersEqual(int8_t leftType, char *leftData, int8_t rightType, char *rightData) {
+  bool     leftUnsigned = IS_UNSIGNED_NUMERIC_TYPE(leftType);
+  bool     rightUnsigned = IS_UNSIGNED_NUMERIC_TYPE(rightType);
+  int64_t  leftSigned = 0, rightSigned = 0;
+  uint64_t leftUnsignedVal = 0, rightUnsignedVal = 0;
+
+  if (leftUnsigned) {
+    GET_TYPED_DATA(leftUnsignedVal, uint64_t, leftType, leftData, 0);
+  } else {
+    GET_TYPED_DATA(leftSigned, int64_t, leftType, leftData, 0);
+  }
+  if (rightUnsigned) {
+    GET_TYPED_DATA(rightUnsignedVal, uint64_t, rightType, rightData, 0);
+  } else {
+    GET_TYPED_DATA(rightSigned, int64_t, rightType, rightData, 0);
+  }
+
+  if (leftUnsigned && rightUnsigned) {
+    return leftUnsignedVal == rightUnsignedVal;
+  }
+  if (!leftUnsigned && !rightUnsigned) {
+    return leftSigned == rightSigned;
+  }
+  int64_t  s = leftUnsigned ? rightSigned : leftSigned;
+  uint64_t u = leftUnsigned ? leftUnsignedVal : rightUnsignedVal;
+  return s >= 0 && (uint64_t)s == u;
+}
+
+// Builds a DECIMAL compare context for one FIELD argument. DECIMAL arguments are used in place; integer
+// arguments are widened into *tmp as a scale-0 Decimal128, which is exact for every 64-bit integer.
+static void fieldMakeDecimalCtx(SColumnInfoData *pCol, int32_t row, int8_t type, Decimal128 *tmp,
+                                SDecimalCompareCtx *ctx) {
+  char *data = colDataGetData(pCol, row);
+  if (IS_DECIMAL_TYPE(type)) {
+    ctx->pData = data;
+    ctx->type = type;
+    ctx->typeMod = typeGetTypeModFromColInfo(&pCol->info);
+    return;
+  }
+
+  if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+    uint64_t u = 0;
+    GET_TYPED_DATA(u, uint64_t, type, data, 0);
+    makeDecimal128(tmp, 0, u);
+  } else {
+    int64_t s = 0;
+    GET_TYPED_DATA(s, int64_t, type, data, 0);
+    makeDecimal128(tmp, s < 0 ? -1 : 0, (uint64_t)s);
+  }
+  ctx->pData = tmp;
+  ctx->type = TSDB_DATA_TYPE_DECIMAL;
+  ctx->typeMod = decimalCalcTypeMod(TSDB_DECIMAL_MAX_PRECISION, 0);
+}
+
+int32_t fieldFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t numOfRows = 0;
+  bool    hasString = false;
+  bool    hasNumeric = false;
+  bool    hasDecimal = false;
+  bool    hasFloat = false;
+  bool    anyUnsigned = false;
+  bool    anySigned = false;
+
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(numOfRows, pInput[i].numOfRows);
+    int8_t type = GET_PARAM_TYPE(&pInput[i]);
+    if (IS_NULL_TYPE(type)) {
+      continue;
+    }
+    if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR) {
+      hasString = true;
+    } else if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+      hasNumeric = true;
+      anyUnsigned = true;
+    } else {
+      hasNumeric = true;
+      anySigned = true;
+      if (IS_DECIMAL_TYPE(type)) {
+        hasDecimal = true;
+      } else if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+        hasFloat = true;
+      }
+    }
+  }
+
+  // Comparison type aggregation follows MySQL:
+  //   0: string comparison
+  //   1: signed integer
+  //   2: unsigned integer
+  //   3: double (any string mixed with numbers, or any FLOAT/DOUBLE)
+  //   4: exact DECIMAL (integers and DECIMALs only, at least one DECIMAL)
+  //   5: exact integer, signed and unsigned mixed (no wrap-around, no precision loss above 2^53)
+  int32_t mode = 0;
+  if (hasString && hasNumeric) {
+    mode = 3;
+  } else if (hasString) {
+    mode = 0;
+  } else if (hasFloat) {
+    mode = 3;
+  } else if (hasDecimal) {
+    mode = 4;
+  } else if (anyUnsigned && anySigned) {
+    mode = 5;
+  } else if (anyUnsigned) {
+    mode = 2;
+  } else {
+    mode = 1;
+  }
+
+  char *scratch = NULL;
+  if (mode == 3 && hasString) {
+    scratch = taosMemoryMalloc(TSDB_MAX_FIELD_LEN + 1);
+    if (scratch == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t firstRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int64_t result = 0;
+
+    bool firstNull = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
+                     colDataIsNull_s(pInput[0].columnData, firstRow);
+    if (!firstNull) {
+      for (int32_t j = 1; j < inputNum; ++j) {
+        int32_t row = pInput[j].numOfRows == 1 ? 0 : i;
+        if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[j])) || colDataIsNull_s(pInput[j].columnData, row)) {
+          continue;
+        }
+
+        bool equal = false;
+        if (mode == 0) {
+          equal = fieldStringsEqual(GET_PARAM_TYPE(&pInput[0]), colDataGetData(pInput[0].columnData, firstRow),
+                                    GET_PARAM_TYPE(&pInput[j]), colDataGetData(pInput[j].columnData, row),
+                                    pInput[0].charsetCxt);
+        } else if (mode == 3) {
+          int8_t firstType = GET_PARAM_TYPE(&pInput[0]);
+          int8_t otherType = GET_PARAM_TYPE(&pInput[j]);
+          double firstVal = fieldValueToDoubleForCompare(pInput[0].columnData, firstRow, firstType, scratch,
+                                                         pInput[0].charsetCxt);
+          double otherVal = fieldValueToDoubleForCompare(pInput[j].columnData, row, otherType, scratch,
+                                                         pInput[j].charsetCxt);
+          equal = (firstVal == otherVal);
+        } else if (mode == 4) {
+          Decimal128         firstDec = DECIMAL128_ZERO;
+          Decimal128         otherDec = DECIMAL128_ZERO;
+          SDecimalCompareCtx firstCtx = {0};
+          SDecimalCompareCtx otherCtx = {0};
+          fieldMakeDecimalCtx(pInput[0].columnData, firstRow, GET_PARAM_TYPE(&pInput[0]), &firstDec, &firstCtx);
+          fieldMakeDecimalCtx(pInput[j].columnData, row, GET_PARAM_TYPE(&pInput[j]), &otherDec, &otherCtx);
+          equal = decimalCompare(OP_TYPE_EQUAL, &firstCtx, &otherCtx);
+        } else if (mode == 5) {
+          equal = fieldIntegersEqual(GET_PARAM_TYPE(&pInput[0]), colDataGetData(pInput[0].columnData, firstRow),
+                                     GET_PARAM_TYPE(&pInput[j]), colDataGetData(pInput[j].columnData, row));
+        } else {
+          char *firstData = colDataGetData(pInput[0].columnData, firstRow);
+          char *otherData = colDataGetData(pInput[j].columnData, row);
+          if (mode == 1) {
+            int64_t firstVal = 0;
+            int64_t otherVal = 0;
+            GET_TYPED_DATA(firstVal, int64_t, GET_PARAM_TYPE(&pInput[0]), firstData,
+                           typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+            GET_TYPED_DATA(otherVal, int64_t, GET_PARAM_TYPE(&pInput[j]), otherData,
+                           typeGetTypeModFromColInfo(&pInput[j].columnData->info));
+            equal = (firstVal == otherVal);
+          } else {
+            uint64_t firstVal = 0;
+            uint64_t otherVal = 0;
+            GET_TYPED_DATA(firstVal, uint64_t, GET_PARAM_TYPE(&pInput[0]), firstData,
+                           typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+            GET_TYPED_DATA(otherVal, uint64_t, GET_PARAM_TYPE(&pInput[j]), otherData,
+                           typeGetTypeModFromColInfo(&pInput[j].columnData->info));
+            equal = (firstVal == otherVal);
+          }
+        }
+
+        if (equal) {
+          result = j;
+          break;
+        }
+      }
+    }
+
+    colDataSetInt64(pOutput->columnData, i, &result);
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(scratch);
+  return code;
+}
+
+int32_t eltFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t numOfRows = 0;
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(numOfRows, pInput[i].numOfRows);
+  }
+
+  bool    isNchar = GET_PARAM_TYPE(&pOutput[0]) == TSDB_DATA_TYPE_NCHAR;
+  int32_t numOfStrings = inputNum - 1;
+  char   *outputBuf = NULL;
+  if (numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t idxRow = pInput[0].numOfRows == 1 ? 0 : i;
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) || colDataIsNull_s(pInput[0].columnData, idxRow)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t idx = 0;
+    strGetParamInt(pInput[0].columnData, idxRow, GET_PARAM_TYPE(&pInput[0]), &idx);
+    if (idx < 1 || idx > numOfStrings) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int32_t pick = (int32_t)idx;
+    int32_t row = pInput[pick].numOfRows == 1 ? 0 : i;
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[pick])) || colDataIsNull_s(pInput[pick].columnData, row)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    char   *data = colDataGetData(pInput[pick].columnData, row);
+    char   *payload = varDataVal(data);
+    int32_t bytes = varDataLen(data);
+    char   *conv = NULL;
+    if (GET_PARAM_TYPE(&pInput[pick]) != GET_PARAM_TYPE(&pOutput[0])) {
+      SCL_ERR_JRET(convBetweenNcharAndVarchar(payload, &conv, bytes, &bytes, GET_PARAM_TYPE(&pOutput[0]),
+                                              pInput[pick].charsetCxt));
+      payload = conv;
+    }
+
+    if (bytes > SCL_MAX_STR_PAYLOAD) {
+      taosMemoryFree(conv);
+      code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+      goto _return;
+    }
+    varDataSetLen(outputBuf, (VarDataLenT)bytes);
+    memcpy(varDataVal(outputBuf), payload, bytes);
+    taosMemoryFree(conv);
     SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
   }
 

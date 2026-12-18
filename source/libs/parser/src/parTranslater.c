@@ -10326,7 +10326,7 @@ static EDealRes checkGroupByExprForBlobFunc(SNode* pNode, void* pContext) {
 
   // Check for substr and cast functions with BLOB parameters
   if ((0 == strcasecmp(pFunc->functionName, "substr") || 0 == strcasecmp(pFunc->functionName, "substring") ||
-       0 == strcasecmp(pFunc->functionName, "cast")) &&
+       0 == strcasecmp(pFunc->functionName, "mid") || 0 == strcasecmp(pFunc->functionName, "cast")) &&
       hasBlobParameter(pFunc)) {
     pCxt->errCode = generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN,
                                          "%s function does not support BLOB type in GROUP BY", pFunc->functionName);

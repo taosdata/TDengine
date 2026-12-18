@@ -384,7 +384,7 @@ class TestFunPercentile:
         tdSql.checkEqual(tdSql.queryResult[0][0], value)
 
     def function_check_ntb(self):
-        tdSql.execute(f'create database {self.dbname}')
+        tdSql.execute(f'create database {self.dbname} keep 36500')
         tdSql.execute(self.setsql.set_create_normaltable_sql(self.ntbname,self.column_dict))
         intData,floatData = self.insert_data(self.column_dict,self.ntbname,self.rowNum)
         for k,v in self.column_dict.items():
@@ -417,7 +417,7 @@ class TestFunPercentile:
         tdSql.execute(f'drop database {self.dbname}')
 
     def function_check_ctb(self):
-        tdSql.execute(f'create database {self.dbname}')
+        tdSql.execute(f'create database {self.dbname} keep 36500')
         tdSql.execute(self.setsql.set_create_stable_sql(self.stbname,self.column_dict,self.tag_dict))
         for i in range(self.tbnum):
             tdSql.execute(f"create table {self.stbname}_{i} using {self.stbname} tags({self.tag_values[0]})")
@@ -472,7 +472,7 @@ class TestFunPercentile:
         print("do percentile ......................... [passed]\n")
 
     def do_percentile_with_count_on_empty_table(self):
-        tdSql.execute("create database if not exists percentile_empty_regression")
+        tdSql.execute("create database if not exists percentile_empty_regression keep 36500")
         tdSql.execute("create table percentile_empty_regression.t_empty (ts timestamp, v int)")
         tdSql.query("select count(*), percentile(v, 50) from percentile_empty_regression.t_empty")
         tdSql.checkRows(1)
