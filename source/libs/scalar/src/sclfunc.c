@@ -8637,7 +8637,8 @@ int32_t weekofyearFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam 
 }
 
 int32_t atanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  return doScalarFunctionUnique(pInput, inputNum, pOutput, atan);
+  return inputNum == 1 ? doScalarFunctionUnique(pInput, inputNum, pOutput, atan)
+                       : doScalarFunctionUnique2(pInput, inputNum, pOutput, atan2);
 }
 
 int32_t sinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {

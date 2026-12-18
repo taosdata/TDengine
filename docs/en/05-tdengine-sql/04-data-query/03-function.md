@@ -201,11 +201,13 @@ ASIN(expr)
 
 ```sql
 ATAN(expr)
+ATAN(y, x)
+ATAN2(y, x)
 ```
 
 **Function Classification**: Scalar function.
 
-**Function Description**: Gets the arctangent of the specified field.
+**Function Description**: The single-argument form returns the arctangent of `expr`. The two-argument forms return the arctangent of `y/x`, using the signs of `y` and `x` to determine the quadrant. Results are in radians. If either argument is NULL, the result is NULL. If `x` is 0 and `y` is nonzero, the result is positive or negative π/2. If both arguments are 0, the result is 0.
 
 **Return Type**: DOUBLE.
 
