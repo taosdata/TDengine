@@ -677,9 +677,11 @@ SArray* failStatsArrayDup(const SArray* src, __array_item_dup_fn_t fn) {
   sttStub->set(taosArrayDup, failStatsArrayDup);
   return out;
 }
-int        sttCacheLookups = 0;
+const STsdb* sttStatsTsdb = nullptr;
+int          sttCacheLookups = 0;
 LRUHandle* countedSttCacheLookup(SLRUCache* cache, const void* key, size_t len) {
-  ++sttCacheLookups;
+  // Both caches use the same LRU API. Count only lookups of the statistics cache.
+  if (cache != sttStatsTsdb->scanBlockCache) ++sttCacheLookups;
   sttStub->reset(taosLRUCacheLookup);
   LRUHandle* out = taosLRUCacheLookup(cache, key, len);
   sttStub->set(taosLRUCacheLookup, countedSttCacheLookup);
@@ -699,15 +701,21 @@ void countedPublicationDelete(const void* key, size_t keyLen, void* value, void*
 LRUStatus failRealSttCacheInsertion(SLRUCache* cache, const void* key, size_t keyLen, void* value, size_t charge,
                                     _taos_lru_deleter_t deleter, _taos_lru_overwriter_t overwriter, LRUHandle** handle,
                                     LRUPriority priority, void* ud) {
-  EXPECT_EQ(6, arrayDupCalls);  // The independent statistics copy was fully constructed before insertion.
-  publicationDeleter = deleter;
+  const bool injectFailure = cache != sttStatsTsdb->scanBlockCache;
   sttStub->reset(taosLRUCacheInsert);
-  sttStub->set(taosMemCalloc, failLruEntryAllocation);
-  LRUStatus result =
-      taosLRUCacheInsert(cache, key, keyLen, value, charge, countedPublicationDelete, overwriter, handle, priority, ud);
-  sttStub->reset(taosMemCalloc);
+  if (injectFailure) {
+    EXPECT_EQ(6, arrayDupCalls);  // The independent statistics copy was fully constructed before insertion.
+    tsdbDebug("injecting STT statistics cache entry allocation failure, vgId:%d", TD_VID(sttStatsTsdb->pVnode));
+    publicationDeleter = deleter;
+    sttStub->set(taosMemCalloc, failLruEntryAllocation);
+    deleter = countedPublicationDelete;
+  }
+  LRUStatus result = taosLRUCacheInsert(cache, key, keyLen, value, charge, deleter, overwriter, handle, priority, ud);
+  if (injectFailure) {
+    sttStub->reset(taosMemCalloc);
+    EXPECT_EQ(TAOS_LRU_STATUS_FAIL, result);
+  }
   sttStub->set(taosLRUCacheInsert, failRealSttCacheInsertion);
-  EXPECT_EQ(TAOS_LRU_STATUS_FAIL, result);
   return result;
 }
 int   pkAllocCalls = 0, failPkAllocAt = 0;
@@ -797,6 +805,10 @@ class TsdbReaderGroupSwitchTest : public ::testing::TestWithParam<std::tuple<Pat
   }
   void TearDown() override {
     tsdbReaderClose2(reader_);
+    if (tsdb_.scanBlockCache != nullptr) {
+      taosLRUCacheCleanup(tsdb_.scanBlockCache);
+      tsdb_.scanBlockCache = nullptr;
+    }
     tsdbMemTableDestroy(snap_.pMem, false);
     tsdbMemTableDestroy(snap_.pIMem, false);
     for (void* p : allocations) taosMemoryFree(p);
@@ -2294,6 +2306,7 @@ class TsdbSttStatsTest : public TsdbSttPreparationTest {
     tsdbReaderClose2(reader_);
     reader_ = nullptr;
     TsdbSttPreparationTest::TearDown();
+    sttStatsTsdb = nullptr;
   }
   void SetUp() override {
     TsdbSttPreparationTest::SetUp();
@@ -2301,6 +2314,7 @@ class TsdbSttStatsTest : public TsdbSttPreparationTest {
     vnode_.config.vgId = nextVgId++;  // Distinct disk fixtures must not share a global cache identity.
   }
   void observe() {
+    sttStatsTsdb = &tsdb_;
     sttDataReads = sttPhysicalReads = sttStatistics = sttCacheLookups = 0;
     stub_.set(taosLRUCacheLookup, countedSttCacheLookup);
     stub_.set(tsdbReadFileToBuffer, countedSttPhysicalRead);

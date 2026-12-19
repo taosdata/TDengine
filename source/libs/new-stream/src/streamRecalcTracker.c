@@ -20,9 +20,13 @@
 #include "os.h"
 #include "taoserror.h"
 #include "thash.h"
+#include "tlog.h"
 
 #define STREAM_RECALC_MAX_TERMINAL_JOBS 100
 #define STREAM_RECALC_RETIRED_BUCKET_COUNT 256
+#define STREAM_RECALC_ATTEMPT_STEP_TAG (UINT64_C(1) << 63)
+#define STREAM_RECALC_STEP_SEQUENCE_BITS 31
+#define STREAM_RECALC_STEP_MAX_SEQUENCE INT32_MAX
 
 typedef struct SStreamWideUInt {
   uint64_t hi;
@@ -30,7 +34,6 @@ typedef struct SStreamWideUInt {
 } SStreamWideUInt;
 
 typedef struct SStreamRecalcGroupProgress {
-  int64_t gid;
   TSKEY   committedThrough;
   TSKEY   progressEnd;
 } SStreamRecalcGroupProgress;
@@ -46,7 +49,7 @@ typedef enum EStreamRecalcAttemptStatus {
   STREAM_RECALC_ATTEMPT_PREPARED = 0,
   STREAM_RECALC_ATTEMPT_RUNNING,
   STREAM_RECALC_ATTEMPT_DRAINING_FAILED,
-  STREAM_RECALC_ATTEMPT_BACKOFF,
+  STREAM_RECALC_ATTEMPT_BACKOFF,  // Reserved for compatibility with older enum values.
   STREAM_RECALC_ATTEMPT_STATUS_EXHAUSTED,
   STREAM_RECALC_ATTEMPT_SUCCEEDED,
 } EStreamRecalcAttemptStatus;
@@ -54,23 +57,15 @@ typedef enum EStreamRecalcAttemptStatus {
 typedef struct SStreamRecalcRetiredAttempt {
   uint64_t                            chainId;
   uint32_t                            executionOrdinal;
+  uint32_t                            issuedSteps;
   struct SStreamRecalcRetiredAttempt *pNext;
 } SStreamRecalcRetiredAttempt;
-
-typedef struct SStreamRecalcRetiredStep {
-  uint64_t                         stepId;
-  uint64_t                         chainId;
-  uint32_t                         executionOrdinal;
-  struct SStreamRecalcRetiredStep *pNext;
-} SStreamRecalcRetiredStep;
 
 struct SStreamRecalcAttemptState {
   uint64_t                     chainId;
   uint32_t                     executionOrdinal;
   EStreamRecalcAttemptStatus   status;
   int32_t                      firstErrorCode;
-  int32_t                      retryDisplayErrorCode;
-  uint64_t                     retryDisplaySequence;
   bool                         registrationClosed;
   int64_t                      gid;
   SStreamProgressRange         scanRange;
@@ -87,7 +82,10 @@ typedef struct SStreamRecalcJob {
   uint64_t             generation;
   SStreamProgressRange requestedRange;
   SArray              *pGroups;
-  int32_t              progressPct;
+  SSHashObj           *pGroupIndex;
+  SStreamWideUInt      totalWork;
+  SStreamWideUInt      completedWork;
+  int32_t              progressTenths;
   EStreamRecalcStatus  status;
   int64_t              terminalAtMs;
   uint64_t             terminalAttemptChainId;
@@ -111,7 +109,6 @@ typedef struct SStreamRecalcStep {
   bool                       failed;
   SStreamRecalcAttemptState *pAttempt;
   uint32_t                   attemptExecutionOrdinal;
-  SStreamRecalcRetiredStep  *pRetired;
 } SStreamRecalcStep;
 
 struct SStreamRecalcTracker {
@@ -124,10 +121,8 @@ struct SStreamRecalcTracker {
   uint64_t                     nextJobGeneration;
   uint64_t                     nextStepId;
   uint64_t                     nextChainId;
-  uint64_t                     nextRetryDisplaySequence;
   SStreamRecalcAttemptState   *pAttempts;
   SStreamRecalcRetiredAttempt *pRetiredAttempts[STREAM_RECALC_RETIRED_BUCKET_COUNT];
-  SStreamRecalcRetiredStep    *pRetiredSteps[STREAM_RECALC_RETIRED_BUCKET_COUNT];
   int64_t                      activeJobCount;
   bool                         historyInitialized;
   bool                         historyEnabled;
@@ -156,17 +151,34 @@ static void stWideAdd(SStreamWideUInt *pValue, uint64_t delta) {
 
 static bool stWideIsZero(SStreamWideUInt value) { return value.hi == 0 && value.lo == 0; }
 
+static void stWideSubtract(SStreamWideUInt *pValue, uint64_t delta) {
+  if (pValue->lo < delta) --pValue->hi;
+  pValue->lo -= delta;
+}
+
+static int32_t stWideCompare(SStreamWideUInt lhs, SStreamWideUInt rhs) {
+  if (lhs.hi != rhs.hi) return lhs.hi < rhs.hi ? -1 : 1;
+  if (lhs.lo == rhs.lo) return 0;
+  return lhs.lo < rhs.lo ? -1 : 1;
+}
+
 #if defined(__SIZEOF_INT128__) && !defined(STREAM_RECALC_FORCE_WIDE_FALLBACK)
-static int32_t stWidePercent(SStreamWideUInt completed, SStreamWideUInt total) {
+static int32_t stWideRatio(SStreamWideUInt completed, SStreamWideUInt total, uint32_t scale) {
   unsigned __int128 completedValue = ((unsigned __int128)completed.hi << 64) | completed.lo;
   unsigned __int128 totalValue = ((unsigned __int128)total.hi << 64) | total.lo;
-  unsigned __int128 quotient = totalValue / 100;
-  uint32_t          remainder = (uint32_t)(totalValue % 100);
-  for (int32_t pct = 99; pct > 0; --pct) {
-    unsigned __int128 threshold = quotient * (uint32_t)pct + (remainder * (uint32_t)pct + 99) / 100;
-    if (completedValue >= threshold) return pct;
+  unsigned __int128 quotient = totalValue / scale;
+  uint32_t          remainder = (uint32_t)(totalValue % scale);
+  uint32_t          low = 0, high = scale;
+  while (low < high) {
+    uint32_t units = low + (high - low + 1) / 2;
+    unsigned __int128 threshold = quotient * units + (remainder * units + scale - 1) / scale;
+    if (completedValue >= threshold) {
+      low = units;
+    } else {
+      high = units - 1;
+    }
   }
-  return 0;
+  return low;
 }
 #else
 static SStreamWideUInt stWideMultiplySmall(SStreamWideUInt value, uint32_t multiplier) {
@@ -176,12 +188,6 @@ static SStreamWideUInt stWideMultiplySmall(SStreamWideUInt value, uint32_t multi
   uint64_t low = lowProduct + shiftedHigh;
   uint64_t carry = (highProduct >> 32) + (low < lowProduct ? 1 : 0);
   return (SStreamWideUInt){.hi = value.hi * multiplier + carry, .lo = low};
-}
-
-static int32_t stWideCompare(SStreamWideUInt lhs, SStreamWideUInt rhs) {
-  if (lhs.hi != rhs.hi) return lhs.hi < rhs.hi ? -1 : 1;
-  if (lhs.lo == rhs.lo) return 0;
-  return lhs.lo < rhs.lo ? -1 : 1;
 }
 
 static SStreamWideUInt stWideDivideSmall(SStreamWideUInt value, uint32_t divisor, uint32_t *pRemainder) {
@@ -198,21 +204,27 @@ static SStreamWideUInt stWideDivideSmall(SStreamWideUInt value, uint32_t divisor
   return quotient;
 }
 
-static int32_t stWidePercent(SStreamWideUInt completed, SStreamWideUInt total) {
+static int32_t stWideRatio(SStreamWideUInt completed, SStreamWideUInt total, uint32_t scale) {
   uint32_t        remainder = 0;
-  SStreamWideUInt quotient = stWideDivideSmall(total, 100, &remainder);
-  for (int32_t pct = 99; pct > 0; --pct) {
-    SStreamWideUInt threshold = stWideMultiplySmall(quotient, (uint32_t)pct);
-    stWideAdd(&threshold, (remainder * (uint32_t)pct + 99) / 100);
-    if (stWideCompare(completed, threshold) >= 0) return pct;
+  SStreamWideUInt quotient = stWideDivideSmall(total, scale, &remainder);
+  uint32_t        low = 0, high = scale;
+  while (low < high) {
+    uint32_t units = low + (high - low + 1) / 2;
+    SStreamWideUInt threshold = stWideMultiplySmall(quotient, units);
+    stWideAdd(&threshold, (remainder * units + scale - 1) / scale);
+    if (stWideCompare(completed, threshold) >= 0) {
+      low = units;
+    } else {
+      high = units - 1;
+    }
   }
-  return 0;
+  return low;
 }
 #endif
 
 static int32_t stProgressPercent(SStreamWideUInt completed, SStreamWideUInt total, bool finished) {
   if (stWideIsZero(total) || finished) return 100;
-  int32_t pct = stWidePercent(completed, total);
+  int32_t pct = stWideRatio(completed, total, 100);
   return pct < 99 ? pct : 99;
 }
 
@@ -236,7 +248,7 @@ static SStreamRecalcJob *stGetJob(SStreamRecalcTracker *pTracker, int64_t recalc
   return ppJob == NULL ? NULL : *ppJob;
 }
 
-static SStreamRecalcAttemptState *stGetAttempt(SStreamRecalcTracker *pTracker, uint64_t chainId) {
+static SStreamRecalcAttemptState *stGetAttempt(const SStreamRecalcTracker *pTracker, uint64_t chainId) {
   SStreamRecalcAttemptState *pAttempt = pTracker->pAttempts;
   while (pAttempt != NULL && pAttempt->chainId != chainId) {
     pAttempt = pAttempt->pNext;
@@ -254,12 +266,14 @@ static const SStreamRecalcRetiredAttempt *stGetRetiredAttempt(const SStreamRecal
   return pRetired;
 }
 
-static const SStreamRecalcRetiredStep *stGetRetiredStep(const SStreamRecalcTracker *pTracker, uint64_t stepId) {
-  const SStreamRecalcRetiredStep *pRetired = pTracker->pRetiredSteps[stRecalcRetiredBucket(stepId)];
-  while (pRetired != NULL && pRetired->stepId != stepId) {
-    pRetired = pRetired->pNext;
-  }
-  return pRetired;
+static uint64_t stMakeAttemptStepId(uint64_t chainId, uint32_t sequence) {
+  return STREAM_RECALC_ATTEMPT_STEP_TAG | (chainId << STREAM_RECALC_STEP_SEQUENCE_BITS) | sequence;
+}
+
+static bool stAttemptStepWasIssued(const SStreamRecalcRetiredAttempt *pRecord, uint32_t ordinal, uint64_t stepId) {
+  const uint32_t sequence = stepId & STREAM_RECALC_STEP_MAX_SEQUENCE;
+  return pRecord != NULL && ordinal == pRecord->executionOrdinal && sequence != 0 &&
+         sequence <= pRecord->issuedSteps && stepId == stMakeAttemptStepId(pRecord->chainId, sequence);
 }
 
 static bool stRecalcAttemptMatches(const SStreamRecalcAttemptState *pAttempt, SStreamRecalcAttemptRef ref) {
@@ -318,38 +332,57 @@ static SStreamRecalcStep *stGetStep(SStreamRecalcTracker *pTracker, uint64_t ste
 }
 
 static int32_t stMissingStepCode(const SStreamRecalcTracker *pTracker, uint64_t stepId) {
+  if (stepId & STREAM_RECALC_ATTEMPT_STEP_TAG) {
+    const uint64_t chainId = (stepId & ~STREAM_RECALC_ATTEMPT_STEP_TAG) >> STREAM_RECALC_STEP_SEQUENCE_BITS;
+    const SStreamRecalcAttemptState *pAttempt = stGetAttempt(pTracker, chainId);
+    const SStreamRecalcRetiredAttempt *pRecord =
+        pAttempt == NULL ? stGetRetiredAttempt(pTracker, chainId) : pAttempt->pRetired;
+    return pRecord != NULL && stAttemptStepWasIssued(pRecord, pRecord->executionOrdinal, stepId)
+               ? TSDB_CODE_SUCCESS
+               : TSDB_CODE_NOT_FOUND;
+  }
   return stepId != 0 && stepId < pTracker->nextStepId ? TSDB_CODE_SUCCESS : TSDB_CODE_NOT_FOUND;
 }
 
 static SStreamRecalcGroupProgress *stGetGroupProgress(SStreamRecalcJob *pJob, int64_t gid) {
-  for (size_t i = 0; i < taosArrayGetSize(pJob->pGroups); ++i) {
-    SStreamRecalcGroupProgress *pGroup = taosArrayGet(pJob->pGroups, i);
-    if (pGroup->gid == gid) return pGroup;
+  if (pJob->pGroupIndex == NULL) return NULL;
+  size_t *pIndex = tSimpleHashGet(pJob->pGroupIndex, &gid, sizeof(gid));
+  return pIndex == NULL ? NULL : taosArrayGet(pJob->pGroups, *pIndex);
+}
+
+static void stUpdateGroupProgress(SStreamRecalcJob *pJob, SStreamRecalcGroupProgress *pGroup, TSKEY through, TSKEY end) {
+  const TSKEY start = pJob->requestedRange.start;
+  const TSKEY oldThrough = TMIN(pGroup->committedThrough, pGroup->progressEnd);
+  const TSKEY newThrough = TMIN(through, end);
+  if (end > pGroup->progressEnd) {
+    stWideAdd(&pJob->totalWork, stRangeLength((SStreamProgressRange){pGroup->progressEnd, end}));
+  } else {
+    stWideSubtract(&pJob->totalWork, stRangeLength((SStreamProgressRange){end, pGroup->progressEnd}));
   }
-  return NULL;
+  if (newThrough > oldThrough) {
+    stWideAdd(&pJob->completedWork, stRangeLength((SStreamProgressRange){TMAX(start, oldThrough), newThrough}));
+  } else {
+    stWideSubtract(&pJob->completedWork, stRangeLength((SStreamProgressRange){TMAX(start, newThrough), oldThrough}));
+  }
+  pGroup->committedThrough = through;
+  pGroup->progressEnd = end;
 }
 
 static void stRefreshJobProgress(SStreamRecalcTracker *pTracker, SStreamRecalcJob *pJob) {
-  SStreamWideUInt total = {0};
-  SStreamWideUInt completed = {0};
-  bool            finished = true;
-
-  for (size_t i = 0; i < taosArrayGetSize(pJob->pGroups); ++i) {
-    const SStreamRecalcGroupProgress *pGroup = taosArrayGet(pJob->pGroups, i);
-    const uint64_t rangeLength = stRangeLength((SStreamProgressRange){pJob->requestedRange.start, pGroup->progressEnd});
-    stWideAdd(&total, rangeLength);
-    TSKEY completedThrough = pGroup->committedThrough;
-    if (completedThrough < pJob->requestedRange.start) completedThrough = pJob->requestedRange.start;
-    if (completedThrough > pGroup->progressEnd) completedThrough = pGroup->progressEnd;
-    stWideAdd(&completed, stRangeLength((SStreamProgressRange){pJob->requestedRange.start, completedThrough}));
-    if (rangeLength != 0 && pGroup->committedThrough < pGroup->progressEnd) finished = false;
-  }
-
-  int32_t progressPct = stProgressPercent(completed, total, finished);
-  if (progressPct > pJob->progressPct) pJob->progressPct = progressPct;
-  if (finished && pJob->status == STREAM_RECALC_STATUS_RUNNING && stJobAllRequiredChainsSucceeded(pTracker, pJob) &&
-      stRecalcStatusCanTransition(pJob->status, STREAM_RECALC_STATUS_FINISHED)) {
+  if (pJob->status != STREAM_RECALC_STATUS_RUNNING) return;
+  int32_t progress = 0;
+  if (stWideCompare(pJob->completedWork, pJob->totalWork) == 0 && stJobAllRequiredChainsSucceeded(pTracker, pJob)) {
+    progress = STREAM_RECALC_PROGRESS_FULL;
     pJob->status = STREAM_RECALC_STATUS_FINISHED;
+    stRecordJobTerminal(pTracker, pJob);
+  } else if (!stWideIsZero(pJob->totalWork)) {
+    int32_t halfTenths = stWideRatio(pJob->completedWork, pJob->totalWork, 2 * STREAM_RECALC_PROGRESS_FULL);
+    progress = TMIN((halfTenths + 1) / 2, STREAM_RECALC_PROGRESS_FULL - 1);
+  }
+  if (progress > pJob->progressTenths) {
+    pJob->progressTenths = progress;
+    uDebug("recalc progress advanced, recalcId:%" PRIx64 ", progressTenths:%d, status:%d",
+           pJob->recalcId, progress, pJob->status);
   }
 }
 
@@ -370,13 +403,9 @@ static void stAdvanceJob(SStreamRecalcTracker *pTracker, SStreamRecalcJob *pJob,
   if (intersectionEnd > pJob->requestedRange.end) intersectionEnd = pJob->requestedRange.end;
   if (intersectionEnd > intersectionStart && intersectionStart <= pGroup->committedThrough &&
       intersectionEnd > pGroup->committedThrough) {
-    pGroup->committedThrough = intersectionEnd;
+    stUpdateGroupProgress(pJob, pGroup, intersectionEnd, pGroup->progressEnd);
   }
-  EStreamRecalcStatus previousStatus = pJob->status;
   stRefreshJobProgress(pTracker, pJob);
-  if (previousStatus != pJob->status && pJob->status == STREAM_RECALC_STATUS_FINISHED) {
-    stRecordJobTerminal(pTracker, pJob);
-  }
 }
 
 static bool stStepCanCommit(const SStreamRecalcStep *pStep) {
@@ -398,18 +427,8 @@ static void stUnlinkAttemptStep(SStreamRecalcStep *pStep) {
   }
 }
 
-static void stRetainRetiredStepLocked(SStreamRecalcTracker *pTracker, SStreamRecalcStep *pStep) {
-  SStreamRecalcRetiredStep *pRetired = pStep->pRetired;
-  if (pRetired == NULL) return;
-  uint32_t bucket = stRecalcRetiredBucket(pRetired->stepId);
-  pRetired->pNext = pTracker->pRetiredSteps[bucket];
-  pTracker->pRetiredSteps[bucket] = pRetired;
-  pStep->pRetired = NULL;
-}
-
 static void stRetireStep(SStreamRecalcTracker *pTracker, SStreamRecalcStep *pStep) {
   if (taosHashRemove(pTracker->pSteps, &pStep->stepId, sizeof(pStep->stepId)) == TSDB_CODE_SUCCESS) {
-    stRetainRetiredStepLocked(pTracker, pStep);
     stUnlinkAttemptStep(pStep);
     stDestroyStep(pStep);
   }
@@ -434,6 +453,7 @@ static void stCommitStep(SStreamRecalcTracker *pTracker, SStreamRecalcStep *pSte
 
 static void stDestroyJob(SStreamRecalcJob *pJob) {
   if (pJob == NULL) return;
+  tSimpleHashCleanup(pJob->pGroupIndex);
   taosArrayDestroy(pJob->pGroups);
   taosMemoryFree(pJob);
 }
@@ -445,7 +465,6 @@ static void stDestroyStep(SStreamRecalcStep *pStep) {
   taosArrayDestroy(pStep->pCompletedReaderTokens);
   taosArrayDestroy(pStep->pRunnerTokens);
   taosArrayDestroy(pStep->pCompletedRunnerTokens);
-  taosMemoryFree(pStep->pRetired);
   taosMemoryFree(pStep);
 }
 
@@ -500,12 +519,6 @@ static void stDestroyRetiredMetadata(SStreamRecalcTracker *pTracker) {
       SStreamRecalcRetiredAttempt *pNext = pAttempt->pNext;
       taosMemoryFree(pAttempt);
       pAttempt = pNext;
-    }
-    SStreamRecalcRetiredStep *pStep = pTracker->pRetiredSteps[bucket];
-    while (pStep != NULL) {
-      SStreamRecalcRetiredStep *pNext = pStep->pNext;
-      taosMemoryFree(pStep);
-      pStep = pNext;
     }
   }
 }
@@ -597,19 +610,37 @@ int32_t stRecalcTrackerRegisterJob(SStreamRecalcTracker *pTracker, int64_t recal
   }
 
   if (pGroupIds != NULL) {
-    for (size_t i = 0; i < taosArrayGetSize(pGroupIds); ++i) {
-      const int64_t             *pGid = taosArrayGet(pGroupIds, i);
-      SStreamRecalcGroupProgress group = {
-          .gid = *pGid, .committedThrough = requestedRange.start, .progressEnd = requestedRange.end};
-      if (taosArrayPush(pJob->pGroups, &group) == NULL) {
+    size_t groupCount = taosArrayGetSize(pGroupIds);
+    if (groupCount > 0) {
+      pJob->pGroupIndex = tSimpleHashInit(groupCount, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+      if (pJob->pGroupIndex == NULL) {
         code = terrno;
         stDestroyJob(pJob);
         goto _exit;
       }
     }
+    uint64_t groupWork = stRangeLength(requestedRange);
+    for (size_t i = 0; i < groupCount; ++i) {
+      const int64_t *pGid = taosArrayGet(pGroupIds, i);
+      if (stGetGroupProgress(pJob, *pGid) != NULL) continue;
+      SStreamRecalcGroupProgress group = {
+          .committedThrough = requestedRange.start, .progressEnd = requestedRange.end};
+      size_t index = taosArrayGetSize(pJob->pGroups);
+      code = tSimpleHashPut(pJob->pGroupIndex, pGid, sizeof(*pGid), &index, sizeof(index));
+      if (code != TSDB_CODE_SUCCESS) {
+        stDestroyJob(pJob);
+        goto _exit;
+      }
+      if (taosArrayPush(pJob->pGroups, &group) == NULL) {
+        code = terrno;
+        stDestroyJob(pJob);
+        goto _exit;
+      }
+      stWideAdd(&pJob->totalWork, groupWork);
+    }
   }
-  stRefreshJobProgress(pTracker, pJob);
-  if (pJob->progressPct == 100) {
+  if (stWideIsZero(pJob->totalWork)) {
+    pJob->progressTenths = STREAM_RECALC_PROGRESS_FULL;
     pJob->status = STREAM_RECALC_STATUS_FINISHED;
     pJob->terminalAtMs = taosGetTimestampMs();
   }
@@ -793,7 +824,6 @@ int32_t stRecalcTrackerPrepareNoDataGroups(SStreamRecalcTracker *pTracker, int64
   if (pGroupIds == NULL || taosArrayGetSize(pGroupIds) == 0) return TSDB_CODE_SUCCESS;
 
   int32_t                    code = TSDB_CODE_SUCCESS;
-  SSHashObj                 *pGroupIndex = NULL;
   SStreamRecalcNoDataGroups *pGroups = NULL;
   taosWLockLatch(&pTracker->lock);
   SStreamRecalcJob *pJob = stGetJob(pTracker, recalcId);
@@ -812,29 +842,15 @@ int32_t stRecalcTrackerPrepareNoDataGroups(SStreamRecalcTracker *pTracker, int64
     code = terrno;
     goto _exit;
   }
-  pGroupIndex = tSimpleHashInit(taosArrayGetSize(pJob->pGroups), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
-  if (pGroupIndex == NULL) {
-    code = terrno;
-    goto _exit;
-  }
-  for (size_t i = 0; i < taosArrayGetSize(pJob->pGroups); ++i) {
-    SStreamRecalcGroupProgress *pGroup = taosArrayGet(pJob->pGroups, i);
-    code = tSimpleHashPut(pGroupIndex, &pGroup->gid, sizeof(pGroup->gid), &pGroup, sizeof(pGroup));
-    if (code != TSDB_CODE_SUCCESS) goto _exit;
-  }
   for (size_t i = 0; i < taosArrayGetSize(pGroupIds); ++i) {
-    const int64_t               *pGid = taosArrayGet(pGroupIds, i);
-    SStreamRecalcGroupProgress **ppGroup = tSimpleHashGet(pGroupIndex, pGid, sizeof(*pGid));
-    if (ppGroup == NULL || taosArrayPush(pGroups->pGroups, ppGroup) == NULL) {
-      code = ppGroup == NULL ? TSDB_CODE_INVALID_MSG : terrno;
+    const int64_t *pGid = taosArrayGet(pGroupIds, i);
+    SStreamRecalcGroupProgress *pGroup = stGetGroupProgress(pJob, *pGid);
+    if (pGroup == NULL || taosArrayPush(pGroups->pGroups, &pGroup) == NULL) {
+      code = pGroup == NULL ? TSDB_CODE_INVALID_MSG : terrno;
       goto _exit;
     }
   }
 
-  for (size_t i = 0; i < taosArrayGetSize(pGroups->pGroups); ++i) {
-    SStreamRecalcGroupProgress **ppGroup = taosArrayGet(pGroups->pGroups, i);
-    (*ppGroup)->progressEnd = requestedRange.start;
-  }
   pGroups->recalcId = recalcId;
   pGroups->generation = pJob->generation;
   pGroups->requestedRange = requestedRange;
@@ -842,7 +858,6 @@ int32_t stRecalcTrackerPrepareNoDataGroups(SStreamRecalcTracker *pTracker, int64
   pGroups = NULL;
 
 _exit:
-  tSimpleHashCleanup(pGroupIndex);
   stRecalcTrackerDestroyNoDataGroups(&pGroups);
   taosWUnLockLatch(&pTracker->lock);
   return code;
@@ -861,7 +876,6 @@ int32_t stRecalcTrackerCommitNoDataGroups(SStreamRecalcTracker *pTracker, const 
     goto _exit;
   }
 
-  EStreamRecalcStatus previousStatus = pJob->status;
   if (pJob->status == STREAM_RECALC_STATUS_PENDING &&
       stRecalcStatusCanTransition(pJob->status, STREAM_RECALC_STATUS_RUNNING)) {
     pJob->status = STREAM_RECALC_STATUS_RUNNING;
@@ -869,14 +883,10 @@ int32_t stRecalcTrackerCommitNoDataGroups(SStreamRecalcTracker *pTracker, const 
   if (pJob->status == STREAM_RECALC_STATUS_RUNNING) {
     for (size_t i = 0; i < taosArrayGetSize(pGroups->pGroups); ++i) {
       SStreamRecalcGroupProgress **ppGroup = taosArrayGet(pGroups->pGroups, i);
-      if ((*ppGroup)->committedThrough < pGroups->requestedRange.start) {
-        (*ppGroup)->committedThrough = pGroups->requestedRange.start;
-      }
+      TSKEY end = pGroups->requestedRange.end == TSKEY_MAX ? pGroups->requestedRange.start : (*ppGroup)->progressEnd;
+      stUpdateGroupProgress(pJob, *ppGroup, TMAX(end, (*ppGroup)->committedThrough), end);
     }
     stRefreshJobProgress(pTracker, pJob);
-    if (previousStatus != pJob->status && pJob->status == STREAM_RECALC_STATUS_FINISHED) {
-      stRecordJobTerminal(pTracker, pJob);
-    }
   }
 
 _exit:
@@ -943,7 +953,7 @@ int32_t stRecalcTrackerActivateAttempt(SStreamRecalcTracker *pTracker, SStreamRe
 
   int32_t code = TSDB_CODE_SUCCESS;
   taosWLockLatch(&pTracker->lock);
-  if (pTracker->nextChainId == UINT64_MAX) {
+  if (pTracker->nextChainId > UINT32_MAX) {
     code = TSDB_CODE_OUT_OF_RANGE;
     goto _exit;
   }
@@ -984,7 +994,7 @@ int32_t stRecalcTrackerActivateAttempt(SStreamRecalcTracker *pTracker, SStreamRe
       // FROM without TO scans only through this group's captured stream progress. Keep the original range
       // for contributor identity and snapshots; retries reuse the same attempt and progress end.
       SStreamRecalcGroupProgress *pGroup = stGetGroupProgress(pJob, gid);
-      pGroup->progressEnd = TMAX(pJob->requestedRange.start, scanRange.end);
+      stUpdateGroupProgress(pJob, pGroup, pGroup->committedThrough, TMAX(pJob->requestedRange.start, scanRange.end));
       stRefreshJobProgress(pTracker, pJob);
     }
   }
@@ -1015,30 +1025,23 @@ static int32_t stValidateStepContributorsLocked(SStreamRecalcTracker            
 
 static int32_t stCreateStepLocked(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptState *pAttempt, int64_t gid,
                                   SStreamProgressRange stepRange, const SArray *pContributors, uint64_t *pStepId) {
-  if (pTracker->nextStepId == UINT64_MAX) return TSDB_CODE_OUT_OF_RANGE;
+  uint64_t stepId = pTracker->nextStepId;
   if (pAttempt != NULL) {
+    if (pAttempt->pRetired->issuedSteps == STREAM_RECALC_STEP_MAX_SEQUENCE) return TSDB_CODE_OUT_OF_RANGE;
+    stepId = stMakeAttemptStepId(pAttempt->chainId, pAttempt->pRetired->issuedSteps + 1);
     int32_t code = taosArrayEnsureCap(pAttempt->pSteps, taosArrayGetSize(pAttempt->pSteps) + 1);
     if (code != TSDB_CODE_SUCCESS) return code;
+  } else if (stepId >= STREAM_RECALC_ATTEMPT_STEP_TAG) {
+    return TSDB_CODE_OUT_OF_RANGE;
   }
 
   SStreamRecalcStep *pStep = taosMemoryCalloc(1, sizeof(*pStep));
   if (pStep == NULL) return terrno;
-  pStep->stepId = pTracker->nextStepId;
+  pStep->stepId = stepId;
   pStep->gid = gid;
   pStep->stepRange = stepRange;
   pStep->pAttempt = pAttempt;
   pStep->attemptExecutionOrdinal = pAttempt == NULL ? 0 : pAttempt->executionOrdinal;
-  if (pAttempt != NULL) {
-    pStep->pRetired = taosMemoryCalloc(1, sizeof(*pStep->pRetired));
-    if (pStep->pRetired == NULL) {
-      int32_t code = terrno;
-      stDestroyStep(pStep);
-      return code;
-    }
-    pStep->pRetired->stepId = pStep->stepId;
-    pStep->pRetired->chainId = pAttempt->chainId;
-    pStep->pRetired->executionOrdinal = pAttempt->executionOrdinal;
-  }
   pStep->pContributors =
       pContributors == NULL ? taosArrayInit(0, sizeof(SStreamRecalcContributor)) : taosArrayDup(pContributors, NULL);
   pStep->pReaderTokens = taosArrayInit(0, sizeof(uint64_t));
@@ -1063,7 +1066,14 @@ static int32_t stCreateStepLocked(SStreamRecalcTracker *pTracker, SStreamRecalcA
     }
     return code;
   }
-  *pStepId = pTracker->nextStepId++;
+  if (pAttempt != NULL) {
+    ++pAttempt->pRetired->issuedSteps;
+    uTrace("registered recalc step, chainId:%" PRIu64 ", ordinal:%u, stepId:%" PRIu64,
+           pAttempt->chainId, pAttempt->executionOrdinal, stepId);
+  } else {
+    ++pTracker->nextStepId;
+  }
+  *pStepId = stepId;
   for (size_t i = 0; i < taosArrayGetSize(pStep->pContributors); ++i) {
     const SStreamRecalcContributor *pContributor = taosArrayGet(pStep->pContributors, i);
     SStreamRecalcJob               *pJob = stGetJob(pTracker, pContributor->recalcId);
@@ -1227,9 +1237,7 @@ static SStreamRecalcStep *stGetAttemptStepLocked(SStreamRecalcTracker *pTracker,
                                                  uint64_t stepId, int32_t *pCode) {
   SStreamRecalcStep *pStep = stGetStep(pTracker, stepId);
   if (pStep == NULL) {
-    const SStreamRecalcRetiredStep *pRetired = stGetRetiredStep(pTracker, stepId);
-    *pCode = pRetired != NULL && pRetired->chainId == pAttempt->chainId &&
-                     pRetired->executionOrdinal == pAttempt->executionOrdinal
+    *pCode = stAttemptStepWasIssued(pAttempt->pRetired, pAttempt->executionOrdinal, stepId)
                  ? TSDB_CODE_SUCCESS
                  : TSDB_CODE_INVALID_STATE;
     return NULL;
@@ -1251,9 +1259,10 @@ static int32_t stValidateLateAttemptStepLocked(SStreamRecalcTracker *pTracker, S
                ? TSDB_CODE_SUCCESS
                : TSDB_CODE_INVALID_STATE;
   }
-  const SStreamRecalcRetiredStep *pRetired = stGetRetiredStep(pTracker, stepId);
-  return pRetired != NULL && pRetired->chainId == attempt.chainId &&
-                 pRetired->executionOrdinal == attempt.executionOrdinal
+  const SStreamRecalcAttemptState *pAttempt = stGetAttempt(pTracker, attempt.chainId);
+  const SStreamRecalcRetiredAttempt *pRecord =
+      pAttempt == NULL ? stGetRetiredAttempt(pTracker, attempt.chainId) : pAttempt->pRetired;
+  return stAttemptStepWasIssued(pRecord, attempt.executionOrdinal, stepId)
              ? TSDB_CODE_SUCCESS
              : TSDB_CODE_INVALID_STATE;
 }
@@ -1302,12 +1311,19 @@ static void stFinishAttemptJobsLocked(SStreamRecalcTracker *pTracker, SStreamRec
   for (size_t i = 0; i < taosArrayGetSize(pAttempt->pContributors); ++i) {
     const SStreamRecalcContributor *pContributor = taosArrayGet(pAttempt->pContributors, i);
     SStreamRecalcJob               *pJob = stGetJob(pTracker, pContributor->recalcId);
-    if (pJob == NULL || pJob->generation != pContributor->jobToken || pJob->status != STREAM_RECALC_STATUS_RUNNING ||
-        pJob->progressPct != 100 || !stJobAllRequiredChainsSucceeded(pTracker, pJob)) {
+    if (pJob == NULL || pJob->generation != pContributor->jobToken || pJob->status != STREAM_RECALC_STATUS_RUNNING) {
       continue;
     }
-    pJob->status = STREAM_RECALC_STATUS_FINISHED;
-    stRecordJobTerminal(pTracker, pJob);
+    if (pJob->requestedRange.end != TSKEY_MAX && pAttempt->scanRange.end < pJob->requestedRange.end) {
+      // The successful scan confirms no work beyond the captured end. Preserve any gap inside the scan.
+      SStreamProgressRange tail = {pAttempt->scanRange.end, pJob->requestedRange.end};
+      uDebug("recalc attempt succeeded, recalcId:%" PRId64 ", chainId:%" PRIu64 ", gid:%" PRId64
+             ", settling tail [%" PRId64 ", %" PRId64 ")",
+             pJob->recalcId, pAttempt->chainId, pAttempt->gid, tail.start, tail.end);
+      stAdvanceJob(pTracker, pJob, pAttempt->gid, tail, pContributor->requestedRange);
+      continue;
+    }
+    stRefreshJobProgress(pTracker, pJob);
   }
 }
 
@@ -1319,17 +1335,9 @@ static void stRecalcBuildAttemptOutcomeLocked(SStreamRecalcTracker *pTracker, SS
   pOutcome->attempt.chainId = pAttempt->chainId;
   pOutcome->attempt.executionOrdinal = pAttempt->executionOrdinal;
   pOutcome->errorCode = pAttempt->firstErrorCode;
-  pOutcome->decision = pAttempt->executionOrdinal < STREAM_RECALC_MAX_ATTEMPT_ORDINAL ? STREAM_RECALC_ATTEMPT_RETRY
-                                                                                      : STREAM_RECALC_ATTEMPT_EXHAUSTED;
-  if (pOutcome->decision == STREAM_RECALC_ATTEMPT_RETRY) {
-    pAttempt->retryDisplayErrorCode = pAttempt->firstErrorCode;
-    if (pTracker->nextRetryDisplaySequence != UINT64_MAX) ++pTracker->nextRetryDisplaySequence;
-    pAttempt->retryDisplaySequence = pTracker->nextRetryDisplaySequence;
-    pAttempt->status = STREAM_RECALC_ATTEMPT_BACKOFF;
-  } else {
-    pAttempt->status = STREAM_RECALC_ATTEMPT_STATUS_EXHAUSTED;
-    stFailAttemptJobsLocked(pTracker, pAttempt);
-  }
+  pOutcome->decision = STREAM_RECALC_ATTEMPT_EXHAUSTED;
+  pAttempt->status = STREAM_RECALC_ATTEMPT_STATUS_EXHAUSTED;
+  stFailAttemptJobsLocked(pTracker, pAttempt);
 }
 
 static void stRecordAttemptFailureLocked(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptState *pAttempt,
@@ -1407,6 +1415,25 @@ static int32_t stAddAttemptToken(SStreamRecalcTracker *pTracker, SStreamRecalcAt
   }
 
 _exit:
+  taosWUnLockLatch(&pTracker->lock);
+  return code;
+}
+
+int32_t stRecalcTrackerSetAttemptStepEnd(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptRef attempt,
+                                         uint64_t stepId, TSKEY end) {
+  if (pTracker == NULL || attempt.chainId == 0 || stepId == 0) return TSDB_CODE_INVALID_PARA;
+
+  taosWLockLatch(&pTracker->lock);
+  int32_t                   code = TSDB_CODE_INVALID_STATE;
+  SStreamRecalcAttemptState *pAttempt = stGetAttempt(pTracker, attempt.chainId);
+  if (stRecalcAttemptMatches(pAttempt, attempt) && pAttempt->status == STREAM_RECALC_ATTEMPT_RUNNING) {
+    SStreamRecalcStep *pStep = stGetAttemptStepLocked(pTracker, pAttempt, stepId, &code);
+    if (pStep != NULL && !pStep->triggerDone) {
+      pStep->stepRange.end = TMAX(pStep->stepRange.start, end);
+    } else {
+      code = TSDB_CODE_INVALID_STATE;
+    }
+  }
   taosWUnLockLatch(&pTracker->lock);
   return code;
 }
@@ -1557,27 +1584,6 @@ int32_t stRecalcTrackerRecordAttemptFailure(SStreamRecalcTracker *pTracker, SStr
   return code;
 }
 
-int32_t stRecalcTrackerStartRetry(SStreamRecalcTracker *pTracker, uint64_t chainId, SStreamRecalcAttemptRef *pRef) {
-  if (pRef != NULL) *pRef = (SStreamRecalcAttemptRef){0};
-  if (pTracker == NULL || chainId == 0 || pRef == NULL) return TSDB_CODE_INVALID_PARA;
-
-  int32_t code = TSDB_CODE_SUCCESS;
-  taosWLockLatch(&pTracker->lock);
-  SStreamRecalcAttemptState *pAttempt = stGetAttempt(pTracker, chainId);
-  if (pAttempt == NULL || pAttempt->status != STREAM_RECALC_ATTEMPT_BACKOFF ||
-      pAttempt->executionOrdinal >= STREAM_RECALC_MAX_ATTEMPT_ORDINAL || !stRecalcAttemptBarrierEmpty(pAttempt)) {
-    code = TSDB_CODE_INVALID_STATE;
-  } else {
-    ++pAttempt->executionOrdinal;
-    pAttempt->firstErrorCode = TSDB_CODE_SUCCESS;
-    pAttempt->registrationClosed = false;
-    pAttempt->status = STREAM_RECALC_ATTEMPT_RUNNING;
-    *pRef = (SStreamRecalcAttemptRef){.chainId = chainId, .executionOrdinal = pAttempt->executionOrdinal};
-  }
-  taosWUnLockLatch(&pTracker->lock);
-  return code;
-}
-
 int32_t stRecalcTrackerCompleteAttempt(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptRef attempt,
                                        SStreamRecalcAttemptOutcome *pOutcome) {
   if (pOutcome != NULL) *pOutcome = (SStreamRecalcAttemptOutcome){0};
@@ -1601,7 +1607,6 @@ int32_t stRecalcTrackerCompleteAttempt(SStreamRecalcTracker *pTracker, SStreamRe
     goto _exit;
   }
   pAttempt->registrationClosed = true;
-  pAttempt->retryDisplayErrorCode = TSDB_CODE_SUCCESS;
   pAttempt->status = STREAM_RECALC_ATTEMPT_SUCCEEDED;
   stFinishAttemptJobsLocked(pTracker, pAttempt);
 
@@ -1736,6 +1741,18 @@ int32_t stRecalcTrackerCommitHistoryThrough(SStreamRecalcTracker *pTracker, TSKE
   return code;
 }
 
+static SStreamRecalcSnapshot stBuildRecalcSnapshot(const SStreamRecalcJob *pJob) {
+  return (SStreamRecalcSnapshot){
+      .recalcId = pJob->recalcId,
+      .start = pJob->requestedRange.start,
+      .end = pJob->requestedRange.end,
+      .progressPct = pJob->progressTenths / STREAM_RECALC_PROGRESS_SCALE,
+      .progressTenths = pJob->progressTenths,
+      .status = pJob->status,
+      .finishTimeMs = pJob->terminalAtMs,
+  };
+}
+
 int32_t stRecalcTrackerCopySnapshot(SStreamRecalcTracker *pTracker, bool *pHistoryValid, int32_t *pHistoryProgressPct,
                                     SArray **ppRecalculates) {
   if (pHistoryValid != NULL) *pHistoryValid = false;
@@ -1756,13 +1773,7 @@ int32_t stRecalcTrackerCopySnapshot(SStreamRecalcTracker *pTracker, bool *pHisto
   SStreamRecalcJob **ppJob = taosHashIterate(pTracker->pJobs, NULL);
   while (ppJob != NULL) {
     const SStreamRecalcJob *pJob = *ppJob;
-    SStreamRecalcSnapshot   snapshot = {
-          .recalcId = pJob->recalcId,
-          .start = pJob->requestedRange.start,
-          .end = pJob->requestedRange.end,
-          .progressPct = pJob->progressPct,
-          .status = pJob->status,
-    };
+    SStreamRecalcSnapshot   snapshot = stBuildRecalcSnapshot(pJob);
     if (taosArrayPush(pSnapshots, &snapshot) == NULL) {
       code = terrno;
       taosHashCancelIterate(pTracker->pJobs, ppJob);
@@ -1780,28 +1791,6 @@ _exit:
   taosRUnLockLatch(&pTracker->lock);
   taosArrayDestroy(pSnapshots);
   return code;
-}
-
-static const SStreamRecalcAttemptState *stFindDisplayAttemptLocked(const SStreamRecalcTracker *pTracker,
-                                                                   const SStreamRecalcJob     *pJob) {
-  if (pJob->status != STREAM_RECALC_STATUS_RUNNING) return NULL;
-
-  const SStreamRecalcAttemptState *pDisplay = NULL;
-  const SStreamRecalcAttemptState *pAttempt = pTracker->pAttempts;
-  while (pAttempt != NULL) {
-    bool displayable = pAttempt->retryDisplayErrorCode != TSDB_CODE_SUCCESS &&
-                       (pAttempt->status == STREAM_RECALC_ATTEMPT_RUNNING ||
-                        pAttempt->status == STREAM_RECALC_ATTEMPT_DRAINING_FAILED ||
-                        pAttempt->status == STREAM_RECALC_ATTEMPT_BACKOFF);
-    if (displayable && stAttemptContributesToJob(pAttempt, pJob) &&
-        (pDisplay == NULL || pAttempt->retryDisplaySequence > pDisplay->retryDisplaySequence ||
-         (pAttempt->retryDisplaySequence == pDisplay->retryDisplaySequence &&
-          pAttempt->executionOrdinal > pDisplay->executionOrdinal))) {
-      pDisplay = pAttempt;
-    }
-    pAttempt = pAttempt->pNext;
-  }
-  return pDisplay;
 }
 
 static void stDestroyRecalcDetail(void *pValue) {
@@ -1836,30 +1825,17 @@ int32_t stRecalcTrackerCopySnapshotWithDetails(SStreamRecalcTracker *pTracker, b
   SStreamRecalcJob **ppJob = taosHashIterate(pTracker->pJobs, NULL);
   while (ppJob != NULL) {
     const SStreamRecalcJob *pJob = *ppJob;
-    SStreamRecalcSnapshot   snapshot = {
-          .recalcId = pJob->recalcId,
-          .start = pJob->requestedRange.start,
-          .end = pJob->requestedRange.end,
-          .progressPct = pJob->progressPct,
-          .status = pJob->status,
-    };
+    SStreamRecalcSnapshot   snapshot = stBuildRecalcSnapshot(pJob);
     if (taosArrayPush(pSnapshots, &snapshot) == NULL) {
       code = terrno;
       taosHashCancelIterate(pTracker->pJobs, ppJob);
       goto _exit;
     }
 
-    const bool exhausted = pJob->status == STREAM_RECALC_STATUS_FAILED && pJob->terminalAttemptChainId != 0;
-    const SStreamRecalcAttemptState *pDisplayAttempt = stFindDisplayAttemptLocked(pTracker, pJob);
-    if (exhausted || pDisplayAttempt != NULL) {
-      int32_t errorCode = exhausted ? pJob->terminalErrorCode : pDisplayAttempt->retryDisplayErrorCode;
-      int32_t retryOrdinal = exhausted ? STREAM_RECALC_MAX_ATTEMPT_ORDINAL : (int32_t)pDisplayAttempt->executionOrdinal;
-      if (!exhausted && pDisplayAttempt->status == STREAM_RECALC_ATTEMPT_BACKOFF) {
-        ++retryOrdinal;
-      }
+    if (pJob->status == STREAM_RECALC_STATUS_FAILED && pJob->terminalAttemptChainId != 0) {
+      int32_t errorCode = pJob->terminalErrorCode;
       SStreamRecalcDetail detail = {
           .recalcId = pJob->recalcId,
-          .retryOrdinal = retryOrdinal,
           .errorCode = errorCode,
           .errorText = taosStrdup(tstrerror(errorCode)),
       };
@@ -1889,14 +1865,7 @@ _exit:
 
 static SStreamRecalcDebugSnapshot stBuildDebugSnapshot(const SStreamRecalcJob *pJob) {
   return (SStreamRecalcDebugSnapshot){
-      .snapshot =
-          {
-              .recalcId = pJob->recalcId,
-              .start = pJob->requestedRange.start,
-              .end = pJob->requestedRange.end,
-              .progressPct = pJob->progressPct,
-              .status = pJob->status,
-          },
+      .snapshot = stBuildRecalcSnapshot(pJob),
       .fixedGroupCount = (int32_t)taosArrayGetSize(pJob->pGroups),
       .terminalAtMs = pJob->terminalAtMs,
   };

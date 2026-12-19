@@ -230,6 +230,7 @@ typedef struct SExchangeOperatorBasicParam {
   SArray*               batchOrgTbInfo; // SArray<SOrgTbInfo>
   SArray*               tagList;
   SArray*               sysScanReqs; // SArray<SSysTableScanVtbRefReq>
+  bool                  streamVtableRootLookup;
   STimeWindow           window;
   SDownstreamSourceNode newDeployedSrc; // used with isNewDeployed
   /* notify scan params */
@@ -273,6 +274,7 @@ typedef struct SExchangeInfo {
   int32_t    streamFetchPending;
   int32_t    streamFetchStopCode;  // Async stop survives the Runner clearing the task error before reset.
   bool       streamFetchEligible;
+  bool       projectVtableFetchWindow;
   bool       streamFetchActive;
   bool       streamFetchWaiting;
   bool       streamFetchDiscardResults;  // The terminal consumer will not read more blocks from this round.
@@ -545,6 +547,7 @@ typedef struct STableScanInfo {
   uint8_t         srcPrecision;        // source DB precision for virtual table scan; UINT8_MAX = unknown
   uint8_t         outputTsPrecision;  // cross-precision: convert TIMESTAMP cols to this precision at scan output; UINT8_MAX = no conversion
   SHashObj*       readerCache;
+  void*           pHistoryBlock;
   SHashObj*       pVtableReaderStates;  // source uid -> physical window and scan progress of the cached reader
   uint64_t        activeVtableReaderUid;  // source uid whose progress is currently reflected in this operator
   bool            newReader;

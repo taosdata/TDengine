@@ -16,6 +16,7 @@
  */
 
 #include "cmdnodes.h"
+#include "execBlockSpool.h"
 #include "executorInt.h"
 #include "filter.h"
 #include "functionMgt.h"
@@ -29,6 +30,8 @@
 #define EXT_WIN_RESULT_ROW_CHUNK_BYTES (4 * 1024 * 1024)
 #define EXT_WIN_RESULT_ROW_RETAIN_BYTES (8 * 1024 * 1024)
 #define EXT_WIN_OUTPUT_BLOCKS_INIT_CAPACITY 40
+#define EXT_WIN_RESULT_CACHE_BYTES (8 * 1024 * 1024)
+#define EXT_WIN_RESULT_CACHE_PAGE_BYTES 4096
 #define EXT_WIN_BROADCAST_INMEM_BYTES (10 * 1024 * 1024)
 #define EXT_WIN_TYPE_STR(_isMAExtW) ((_isMAExtW) ? "mergeAligned" : "")
 
@@ -249,6 +252,11 @@ typedef struct SExternalWindowOperator {
   SListNode*         pLastBlkNode; 
   SSDataBlock*       pTmpBlock;
   SSDataBlock*       pProjTmpBlock;  // scratch output for projection or sequence functions
+  size_t                    resultCacheLimit;
+  size_t                    resultCacheBytes;
+  SExecBlockSpool*           pResultSpool;
+  SArray*                   pResultSpoolDirectories;
+  int32_t                   resultSpoolReadIndex;
   
   // for agg
   SAggSupporter      aggSup;
@@ -1198,6 +1206,18 @@ static void extWinDestroyBlkNode(SExternalWindowOperator* pInfo, SListNode* pNod
   pInfo->stat.resBlockDestroyed++;
 }
 
+static void extWinDestroyResultSpoolDirectory(void* pValue) {
+  execBlockSpoolDirectoryDestroy(*(SExecBlockSpoolDirectory**)pValue);
+}
+
+static void extWinClearResultSpool(SExternalWindowOperator* pExtW) {
+  taosArrayDestroyEx(pExtW->pResultSpoolDirectories, extWinDestroyResultSpoolDirectory);
+  execBlockSpoolDestroy(pExtW->pResultSpool);
+  pExtW->pResultSpoolDirectories = NULL;
+  pExtW->pResultSpool = NULL;
+  pExtW->resultSpoolReadIndex = 0;
+  pExtW->resultCacheBytes = 0;
+}
 
 // Invoked by destroyOperator() before cleanupExprSupp(), the only point where both the expression
 // supp and the result rows are still valid. Doing this from the closeFn below is too late: the supp
@@ -1258,6 +1278,7 @@ static void destroyExternalWindowOperatorInfo(void* param) {
   cleanupBasicInfo(&pInfo->binfo);
 
   taosArrayDestroyEx(pInfo->pOutputBlocks, extWinDestroyBlockList);
+  extWinClearResultSpool(pInfo);
   colDataDestroy(&pInfo->twAggSup.timeWindowData);
   taosArrayDestroy(pInfo->pWinRowIdx);
   
@@ -3347,6 +3368,13 @@ static int32_t resetExternalWindowOperator(SOperatorInfo* pOperator) {
     ppRuntimeIdx = &pTaskInfo->pStreamRuntimeInfo->funcInfo.pStreamBlkWinIdx;
   }
   extWinRecycleOutputBlkNode(pExtW, ppRuntimeIdx, &pExtW->pLastBlkNode);
+  if (pExtW->resultCacheLimit != 0) {
+    taosArrayClearEx(pExtW->pOutputBlocks, extWinDestroyBlockList);
+    while (listNEles(pExtW->pFreeBlocks) > 0) {
+      extWinDestroyBlkNode(pExtW, tdListPopHead(pExtW->pFreeBlocks));
+    }
+    extWinClearResultSpool(pExtW);
+  }
   extWinClearGroupRegistry(pExtW);
   extWinLogAndResetRequestStat(pExtW, pTaskInfo->id.str);
 #if defined(BUILD_TEST)
@@ -5313,6 +5341,62 @@ _exit:
 }
 
 
+static int32_t extWinSpillResultList(SExternalWindowOperator* pExtW, int32_t winIdx, SList* pList) {
+  while (listNEles(pList) > 0) {
+    SListNode* node = listHead(pList);
+    SSDataBlock* block = *(SSDataBlock**)node->data;
+    if (block->info.rows > 0) {
+      SExecBlockSpoolDirectory* empty = NULL;
+      while (taosArrayGetSize(pExtW->pResultSpoolDirectories) <= (size_t)winIdx) {
+        if (taosArrayPush(pExtW->pResultSpoolDirectories, &empty) == NULL) return terrno;
+      }
+      SExecBlockSpoolDirectory** dir = taosArrayGet(pExtW->pResultSpoolDirectories, winIdx);
+      if (*dir == NULL) TAOS_CHECK_RETURN(execBlockSpoolDirectoryCreate(dir));
+      TAOS_CHECK_RETURN(execBlockSpoolAppend(pExtW->pResultSpool, *dir, block));
+    }
+    extWinDestroyBlkNode(pExtW, tdListPopHead(pList));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static size_t extWinResultNodeBytes(const SListNode* node) {
+  const SSDataBlock* block = *(SSDataBlock* const*)node->data;
+  const SArray* indices = *((SArray* const*)node->data + 1);
+  size_t blockBytes = blockDataGetMemorySize(block);
+  size_t overhead = sizeof(*node) + 2 * POINTER_BYTES + sizeof(*indices) + indices->capacity * sizeof(int64_t);
+  return blockBytes <= SIZE_MAX - overhead ? blockBytes + overhead : SIZE_MAX;
+}
+
+static int32_t extWinAccountResultCache(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW,
+                                        const SExtWinTimeWindow* pWin, const SExtWinBlockSnapshot* pSnapshot,
+                                        size_t previousBytes) {
+  if (pExtW->pResultSpool != NULL) return extWinSpillResultList(pExtW, pWin->resWinIdx, pSnapshot->pList);
+
+  size_t blockBytes = extWinResultNodeBytes(pSnapshot->pNode);
+  size_t growth = blockBytes > previousBytes ? blockBytes - previousBytes : 0;
+  if (growth <= pExtW->resultCacheLimit - pExtW->resultCacheBytes) {
+    pExtW->resultCacheBytes += growth;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  qDebug("%s external window result cache reached limit, buffered:%zu limit:%zu",
+         GET_TASKID(pOperator->pTaskInfo), pExtW->resultCacheBytes, pExtW->resultCacheLimit);
+  pExtW->pResultSpoolDirectories = taosArrayInit(taosArrayGetSize(pExtW->pOutputBlocks), POINTER_BYTES);
+  if (pExtW->pResultSpoolDirectories == NULL) return terrno;
+  if (pExtW->pWinRowIdx == NULL) {
+    pExtW->pWinRowIdx = taosArrayInit(1, sizeof(int64_t));
+    if (pExtW->pWinRowIdx == NULL) return terrno;
+  }
+  TAOS_CHECK_RETURN(execBlockSpoolCreate(EXT_WIN_RESULT_CACHE_PAGE_BYTES, pExtW->resultCacheLimit,
+                                        pOperator->pTaskInfo->id.str, tsTempDir, &pExtW->pResultSpool));
+  for (int32_t winIdx = 0; winIdx < taosArrayGetSize(pExtW->pOutputBlocks); ++winIdx) {
+    SList* list = taosArrayGetP(pExtW->pOutputBlocks, winIdx);
+    if (list != NULL) TAOS_CHECK_RETURN(extWinSpillResultList(pExtW, winIdx, list));
+  }
+  pExtW->resultCacheBytes = 0;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t extWinIndefRowsDo(SOperatorInfo* pOperator, SSDataBlock* pInputBlock, int32_t startPos, int32_t rows, SExtWinTimeWindow* pWin) {
   SExternalWindowOperator* pExtW = pOperator->info;
   SSDataBlock*             pResBlock = NULL;
@@ -5321,6 +5405,15 @@ static int32_t extWinIndefRowsDo(SOperatorInfo* pOperator, SSDataBlock* pInputBl
   int64_t                  rowsBefore = 0;
   int32_t                  overlapCol = -1;
   int32_t                  code = TSDB_CODE_SUCCESS, lino = 0;
+  bool                     cacheResults = pExtW->resultCacheLimit != 0;
+  SListNode*               previousNode = NULL;
+  size_t                   previousBytes = 0;
+
+  if (cacheResults && pExtW->pResultSpool == NULL && pWin->resWinIdx >= 0) {
+    SList* list = taosArrayGetP(pExtW->pOutputBlocks, pWin->resWinIdx);
+    if (list != NULL) previousNode = listTail(list);
+    if (previousNode != NULL) previousBytes = extWinResultNodeBytes(previousNode);
+  }
   
   TAOS_CHECK_EXIT(extWinGetSetWinResBlockBuf(pOperator, rows, pWin, &pResBlock, &pIdx));
 
@@ -5376,6 +5469,10 @@ static int32_t extWinIndefRowsDo(SOperatorInfo* pOperator, SSDataBlock* pInputBl
 
   TAOS_CHECK_EXIT(extWinAppendWinIdx(pOperator->pTaskInfo, pIdx, pResBlock, extWinGetCurWinIdx(pOperator),
                                      (int32_t)(pResBlock->info.rows - rowsBefore)));
+  if (cacheResults) {
+    TAOS_CHECK_EXIT(extWinAccountResultCache(pOperator, pExtW, pWin, &snapshot,
+                                            snapshot.pNode == previousNode ? previousBytes : 0));
+  }
 
 _exit:
 
@@ -5456,6 +5553,35 @@ _exit:
   return code;
 }
 
+static int32_t extWinNextSpooledResult(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW,
+                                       const SExtWinTimeWindow* pWin, SSDataBlock** ppRes, bool* pWindowDone) {
+  *pWindowDone = true;
+  *ppRes = NULL;
+  if (pWin->resWinIdx < 0 || (size_t)pWin->resWinIdx >= taosArrayGetSize(pExtW->pResultSpoolDirectories)) {
+    qTrace("%s window has no spooled result, index:%d", GET_TASKID(pOperator->pTaskInfo), pWin->resWinIdx);
+    return TSDB_CODE_SUCCESS;
+  }
+  SExecBlockSpoolDirectory** dir = taosArrayGet(pExtW->pResultSpoolDirectories, pWin->resWinIdx);
+  if (dir == NULL || *dir == NULL) return TSDB_CODE_SUCCESS;
+
+  TAOS_CHECK_RETURN(execBlockSpoolRead(pExtW->pResultSpool, *dir, pExtW->resultSpoolReadIndex, ppRes));
+  *pWindowDone = ++pExtW->resultSpoolReadIndex == execBlockSpoolDirectorySize(*dir);
+  if (*pWindowDone) {
+    int32_t code = execBlockSpoolRecycle(pExtW->pResultSpool, *dir);
+    execBlockSpoolDirectoryDestroy(*dir);
+    *dir = NULL;
+    pExtW->resultSpoolReadIndex = 0;
+    TAOS_CHECK_RETURN(code);
+  }
+
+  taosArrayClear(pExtW->pWinRowIdx);
+  int32_t winIdx = pExtW->pTGrpCtx->pCCtx->outWinIdx;
+  TAOS_CHECK_RETURN(extWinAppendWinIdx(pOperator->pTaskInfo, pExtW->pWinRowIdx, *ppRes, winIdx,
+                                      (int32_t)(*ppRes)->info.rows));
+  pOperator->pTaskInfo->pStreamRuntimeInfo->funcInfo.pStreamBlkWinIdx = pExtW->pWinRowIdx;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t extWinNonAggOutputSingleGrpRes(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW, SSDataBlock** ppRes) {
   SExtWinCalcGrpCtx*  pCCtx = pExtW->pTGrpCtx->pCCtx;
   int32_t         numOfWin = taosArrayGetSize(pCCtx->pWins);
@@ -5491,17 +5617,25 @@ static int32_t extWinNonAggOutputSingleGrpRes(SOperatorInfo* pOperator, SExterna
     }
 
     pCCtx->outWinLastIdx = pWin->resWinIdx;
-    SList* pList = taosArrayGetP(pExtW->pOutputBlocks, pWin->resWinIdx);
-    if (listNEles(pList) <= 0) {
+    bool windowDone = true;
+    if (pExtW->pResultSpool != NULL) {
+      TAOS_CHECK_EXIT(extWinNextSpooledResult(pOperator, pExtW, pWin, &pRes, &windowDone));
+    } else {
+      SList* pList = taosArrayGetP(pExtW->pOutputBlocks, pWin->resWinIdx);
+      SListNode* pNode = pList == NULL ? NULL : tdListPopHead(pList);
+      if (pNode != NULL) {
+        pRes = *(SSDataBlock**)pNode->data;
+        pOperator->pTaskInfo->pStreamRuntimeInfo->funcInfo.pStreamBlkWinIdx =
+            *(SArray**)((SArray**)pNode->data + 1);
+        pExtW->pLastBlkNode = pNode;
+      }
+      windowDone = pList == NULL || listNEles(pList) <= 0;
+    }
+    if (pRes == NULL) {
       ++pCCtx->outWinIdx;
       extWinIncCurWinOutIdx(pOperator);
       continue;
     }
-
-    SListNode* pNode = tdListPopHead(pList);
-    pRes = *(SSDataBlock**)pNode->data;
-    pOperator->pTaskInfo->pStreamRuntimeInfo->funcInfo.pStreamBlkWinIdx = *(SArray**)((SArray**)pNode->data + 1);
-    pExtW->pLastBlkNode = pNode;
     if (pExtW->mode == EEXT_MODE_INDEFR_FUNC && pExtW->projSupp.pExprInfo != NULL) {
       SResultRow* pRow = extWinGetResultRowByIdx(pExtW, pWin->resWinIdx, pExtW->aggSup.resultRowSize);
       if (extWinRowHasSourceData(pRow)) {
@@ -5509,7 +5643,7 @@ static int32_t extWinNonAggOutputSingleGrpRes(SOperatorInfo* pOperator, SExterna
       }
     }
 
-    if (listNEles(pList) <= 0) {
+    if (windowDone) {
       pCCtx->outWinIdx++;
       extWinIncCurWinOutIdx(pOperator);
     }
@@ -6638,7 +6772,7 @@ _exit:
 static void extWinFreeResultRow(SExternalWindowOperator* pExtW) {
   SExtWinResultRows* pRows = &pExtW->resultRows;
   if (pRows->resRowAllcNum * pExtW->aggSup.resultRowSize >= 1048576) {
-    if (pExtW->mode == EEXT_MODE_AGG && pRows->resRowsSize > 1 && pRows->pResultRows[1] != NULL) {
+    if (pRows->resRowsSize > 1 && pRows->pResultRows[1] != NULL) {
       extWinCleanupResultRowsStateFrom(pExtW, pRows->resRowSize);
     }
     int32_t i = 1;
@@ -6662,7 +6796,7 @@ static void extWinTestCleanupResultRowCtx(SqlFunctionCtx* pCtx) {
   }
 }
 
-int32_t extWinTestProbeResultRowCtxRelease(bool atEof, int32_t* pCleanupCalls, bool* pContextUnbound) {
+int32_t extWinTestProbeResultRowCtxRelease(bool aggregate, bool atEof, int32_t* pCleanupCalls, bool* pContextUnbound) {
   if (pCleanupCalls == NULL || pContextUnbound == NULL) return TSDB_CODE_INVALID_PARA;
 
   SExternalWindowOperator extWin = {0};
@@ -6672,7 +6806,7 @@ int32_t extWinTestProbeResultRowCtxRelease(bool atEof, int32_t* pCleanupCalls, b
   SOperatorInfo           operatorInfo = {0};
   SExprSupp*              pSupp = &operatorInfo.exprSupp;
   int32_t                 cleanupCalls = 0;
-  extWin.mode = EEXT_MODE_AGG;
+  extWin.mode = aggregate ? EEXT_MODE_AGG : EEXT_MODE_INDEFR_FUNC;
   extWin.aggSup.resultRowSize = atEof ? 8192 : 9 * 1024 * 1024;
   extWin.pTGrpCtx = &triggerCtx;
   extWin.pOperator = &operatorInfo;
@@ -6690,7 +6824,7 @@ int32_t extWinTestProbeResultRowCtxRelease(bool atEof, int32_t* pCleanupCalls, b
 
   int32_t code = extWinInitResRows(&extWin, &taskInfo);
   if (code != TSDB_CODE_SUCCESS) goto _exit;
-  int32_t rowCount = atEof ? 513 : 1;
+  int32_t rowCount = atEof ? extWin.resultRows.resRowSize + 1 : 1;
   for (int32_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
     SResultRow* pRow = NULL;
     code = extWinGetResultRow(&taskInfo, &extWin, rowIndex, extWin.aggSup.resultRowSize, &pRow);
@@ -8817,6 +8951,11 @@ static int32_t extWinNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
         }
         setOperatorCompleted(pOperator);
         extWinFreeResultRow(pExtW);
+        if (pExtW->pResultSpool != NULL) {
+          qDebug("%s external window result spill completed, bytes:%" PRId64,
+                 GET_TASKID(pTaskInfo), execBlockSpoolSpillBytes(pExtW->pResultSpool));
+          extWinClearResultSpool(pExtW);
+        }
       }
     } else {
       TAOS_CHECK_EXIT(extWinAggOutputRes(pOperator, ppRes));
@@ -8972,6 +9111,20 @@ int32_t extWinTestGetBroadcastBenchmarkState(SOperatorInfo* pOperator, bool* pCo
   *pStageCapacityPeak = pExtW->stat.broadcastStageCapacityPeak;
   *pPages = pExtW->pBroadcastPool == NULL ? 0 : winInputPoolTestGetRegisteredPageCount(pExtW->pBroadcastPool);
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t extWinTestSetResultCacheLimit(SOperatorInfo* pOperator, size_t limit) {
+  SExternalWindowOperator* pExtW = extWinGetCoreInfo(pOperator);
+  if (pExtW == NULL || pExtW->resultCacheLimit == 0 || limit < 2 * EXT_WIN_RESULT_CACHE_PAGE_BYTES) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  pExtW->resultCacheLimit = limit;
+  return TSDB_CODE_SUCCESS;
+}
+
+int64_t extWinTestResultSpillBytes(SOperatorInfo* pOperator) {
+  SExternalWindowOperator* pExtW = extWinGetCoreInfo(pOperator);
+  return execBlockSpoolSpillBytes(pExtW->pResultSpool);
 }
 
 int32_t extWinTestGetBroadcastRegisteredPageCount(SOperatorInfo* pOperator, int32_t* pRegisteredPages) {
@@ -9358,6 +9511,7 @@ int32_t createExternalWindowOperator(SOperatorInfo* pDownstream, SPhysiNode* pNo
     QUERY_CHECK_CODE(code, lino, _error);
   } else {
     size_t  keyBufSize = sizeof(int64_t) + sizeof(int64_t) + POINTER_BYTES;
+    bool    canSpillResults = true;
     
     if (pPhynode->window.pExprs != NULL) {
       int32_t    num = 0;
@@ -9388,8 +9542,12 @@ int32_t createExternalWindowOperator(SOperatorInfo* pDownstream, SPhysiNode* pNo
     }
     pOperator->exprSupp.hasWindowOrGroup = false;
     for (int32_t i = 0; i < numOfExpr; ++i) {
-      if (fmGetFuncTypeFromId(pOperator->exprSupp.pCtx[i].functionId) == FUNCTION_TYPE_LEAD) {
+      EFunctionType type = fmGetFuncTypeFromId(pOperator->exprSupp.pCtx[i].functionId);
+      if (type == FUNCTION_TYPE_LEAD) {
         pExtW->hasLeadFunc = true;
+      }
+      if (type == FUNCTION_TYPE_LEAD || type == FUNCTION_TYPE_FILL_NEXT) {
+        canSpillResults = false;
       }
     }
     
@@ -9406,6 +9564,10 @@ int32_t createExternalWindowOperator(SOperatorInfo* pDownstream, SPhysiNode* pNo
 
     pExtW->pFreeBlocks = tdListNew(POINTER_BYTES * 2);
     QUERY_CHECK_NULL(pExtW->pFreeBlocks, code, lino, _error, terrno);  
+    if (isInStream && canSpillResults && pExtW->inputMode == EXT_WIN_INPUT_WINDOW_BOUND &&
+        pExtW->fillMode == FILL_MODE_NONE && !pExtW->calcWithPartition) {
+      pExtW->resultCacheLimit = EXT_WIN_RESULT_CACHE_BYTES;
+    }
   }
 
   pExtW->timeRangeExpr = (STimeRangeNode*)pPhynode->pTimeRange;

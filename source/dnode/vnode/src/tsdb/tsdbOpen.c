@@ -136,6 +136,9 @@ void tsdbClose(STsdb **pTsdb) {
 
     tsdbCloseFS(&(*pTsdb)->pFS);
     tsdbCloseCache(*pTsdb);
+    if (pdb->scanBlockCache != NULL) {
+      taosLRUCacheCleanup(pdb->scanBlockCache);
+    }
 #ifdef TD_ENTERPRISE
     tsdbCloseCompMonitor(*pTsdb);
 #endif

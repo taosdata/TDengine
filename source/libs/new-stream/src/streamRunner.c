@@ -3267,7 +3267,12 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
       break;
     }
     if (frame->finished && code == TSDB_CODE_SUCCESS) {
+      SStreamRuntimeInfo* pRuntime = &pExec->runtimeInfo;
+      pRuntime->keepVtableRootRefsOnReset =
+          pTask->topTask && !pReq->isMultiGroupCalc && !pRuntime->funcInfo.withExternalWindow &&
+          pRuntime->funcInfo.curOutIdx < frame->winNum;
       code = stRunnerResetTaskExec(pTask, pExec, true);
+      pRuntime->keepVtableRootRefsOnReset = false;
       if (code != 0) {
         ST_TASK_ELOG("failed to reset task exec, code:%s", tstrerror(code));
         break;

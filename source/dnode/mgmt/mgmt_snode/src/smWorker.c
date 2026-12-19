@@ -327,6 +327,10 @@ static int32_t smDispatchStreamTriggerRsp(struct SDispatchWorkerPool *pPool, voi
     sessionId = pAhandle->sessionId;
   }
 
+  if (sessionId >= STREAM_TRIGGER_FIRST_RECALC_SESSIONID &&
+      sessionId < STREAM_TRIGGER_FIRST_RECALC_SESSIONID + STREAM_TRIGGER_RECALC_SESSIONS) {
+    sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+  }
   int64_t  buf[] = {streamId, taskId, sessionId};
   uint32_t hashVal = MurmurHash3_32((const char *)buf, sizeof(buf));
   *pWorkerIdx = hashVal % tsNumOfStreamTriggerThreads;

@@ -153,6 +153,9 @@ typedef struct SSysTableScanInfo {
   // next name index for the multi-call continuation when a block fills up.
   int32_t             nameListIdx;
 
+  // Next qualified virtual child UID for stream metadata pushdown.
+  int32_t             streamVcColsUidIdx;
+
   // Pre-lookup schema skip (cursor entryFilter): 0 off, 1 columns, 2 tags. When
   // set, children of a physical super table whose schema cannot satisfy the
   // extracted col_*/tag_* units are skipped before their table.db read.
@@ -2410,6 +2413,210 @@ static int32_t ensureVcColsInputCapacity(SOperatorInfo* pOperator, SSDataBlock* 
   return blockDataEnsureCapacity(pBlock, rows);
 }
 
+bool sysTableScanHasStreamRootUid(const SReadHandle* pHandle, const SScanPhysiNode* pScan) {
+  return pHandle->streamRtInfo != NULL && pHandle->vnode != NULL && pHandle->uid != 0 &&
+         pScan->virtualStableScan && pScan->suid != 0 && pScan->tableName.type == TSDB_TABLE_NAME_T &&
+         strncasecmp(tNameGetTableName(&pScan->tableName), TSDB_INS_TABLE_VC_COLS, TSDB_TABLE_FNAME_LEN) == 0;
+}
+
+void setSysTableScanStreamUid(SOperatorInfo* pOperator, int64_t uid) {
+  SSysTableScanInfo* pInfo = pOperator->info;
+  if (pInfo->readHandle.streamRtInfo != NULL) pInfo->readHandle.uid = uid;
+}
+
+static int32_t sysTableScanStreamVcColsByUid(SOperatorInfo* pOperator, const char* dbname, SSDataBlock* pBlock,
+                                            tb_uid_t uid, int32_t* pRows) {
+  SExecTaskInfo* pTask = pOperator->pTaskInfo;
+  SStorageAPI* pAPI = &pTask->storageAPI;
+  SSysTableScanInfo* pInfo = pOperator->info;
+  const SSystemTableScanPhysiNode* pScan = pOperator->pPhyNode;
+  SMetaReader reader = {0};
+  pAPI->metaReaderFn.initReader(&reader, pInfo->readHandle.vnode, META_READER_LOCK, &pAPI->metaFn,
+                                pInfo->readHandle.txnId);
+  int32_t code = pAPI->metaReaderFn.getTableEntryByUid(&reader, uid);
+  if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+    code = TSDB_CODE_SUCCESS;
+    goto done;
+  }
+  if (code != TSDB_CODE_SUCCESS || reader.me.type != TSDB_VIRTUAL_CHILD_TABLE ||
+      reader.me.ctbEntry.suid != pScan->scan.suid ||
+      (pInfo->pSubTableListInfo != NULL && !virtualChildTableNeedCollect(pInfo->pSubTableListInfo, uid))) {
+    goto done;
+  }
+
+  char tableName[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
+  char stableName[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
+  char typeName[TSDB_TABLE_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
+  STR_TO_VARSTR(tableName, reader.me.name);
+  STR_TO_VARSTR(typeName, "VIRTUAL_CHILD_TABLE");
+  int64_t suid = reader.me.ctbEntry.suid;
+  SSchemaWrapper* pSchema = NULL;
+  SColRefWrapper* pRefs = &reader.me.colRef;
+  bool skip = false;
+  code = sysTableScanUserVcColsResolveVChildSchema(pInfo, pTask, pAPI, suid, stableName, &pSchema, &skip);
+  if (code != TSDB_CODE_SUCCESS || skip) goto done;
+  code = sysTxnAlignColRef(pInfo, suid, pSchema, &pRefs);
+  if (code != TSDB_CODE_SUCCESS) goto done;
+
+  const SVChildOwnSchema* pOwn = &reader.me.own;
+  code = ensureVcColsInputCapacity(pOperator, pBlock, 0, pSchema->nCols + pRefs->nTagRefs + pOwn->nOwnCols);
+  if (code != TSDB_CODE_SUCCESS) goto done;
+  code = sysTableUserColsFillOneVirtualTableCols(pInfo, dbname, pRows, pBlock, tableName, stableName, pSchema,
+                                                 typeName, pRefs, pOwn, uid, pTask->id.vgId);
+
+done:
+  pAPI->metaReaderFn.clearReader(&reader);
+  if (code == TSDB_CODE_SUCCESS) {
+    pBlock->info.rows = *pRows;
+  }
+  qDebug("%s vc_cols stream lookup, uid:%" PRIu64 ", rows:%d, code:%d", GET_TASKID(pTask), uid, *pRows, code);
+  return code;
+}
+
+static bool sysTableScanCanUseStreamUidPushdown(const SSysTableScanInfo* pInfo,
+                                                const SSystemTableScanPhysiNode* pScanNode) {
+  return pInfo->pSubTableListInfo != NULL && pInfo->pSubTableListInfo->pTableList != NULL &&
+         pInfo->pSubTableListInfo->idInfo.suid != 0 && pInfo->pVtbRefReqs == NULL &&
+         pInfo->readHandle.streamRtInfo != NULL && pInfo->readHandle.vnode != NULL && pInfo->readHandle.txnId == 0 &&
+         pInfo->req.filterTb[0] == 0 && pScanNode->scan.virtualStableScan &&
+         !sysTableScanHasStreamRootUid(&pInfo->readHandle, &pScanNode->scan);
+}
+
+static void sysTableScanBuildUidCacheFingerprint(tb_uid_t uid, uint64_t fingerprint[2]) {
+  fingerprint[0] = uid;
+  fingerprint[1] = UINT64_MAX;
+}
+
+static int32_t sysTableScanStreamVcColsByUidCached(SOperatorInfo* pOperator, const char* dbname, tb_uid_t uid,
+                                                  SSDataBlock* pBlock) {
+  SSysTableScanInfo* pInfo = pOperator->info;
+  SExecTaskInfo*     pTaskInfo = pOperator->pTaskInfo;
+  SStorageAPI*       pAPI = &pTaskInfo->storageAPI;
+  int32_t            rows = 0;
+
+  // The cache key is independent of any column predicates used while filling the block.
+  if (pInfo->cond.nUnits > 0 || pAPI->metaFn.getVtableGen == NULL) {
+    return sysTableScanStreamVcColsByUid(pOperator, dbname, pBlock, uid, &rows);
+  }
+
+  const int64_t suid = pInfo->pSubTableListInfo->idInfo.suid;
+  const int64_t vtableGen = sysTableScanVtableSuidGen(pInfo, pAPI, suid);
+  if (vtableGen == 0) {
+    return sysTableScanStreamVcColsByUid(pOperator, dbname, pBlock, uid, &rows);
+  }
+
+  uint64_t fingerprint[2] = {0};
+  sysTableScanBuildUidCacheFingerprint(uid, fingerprint);
+  SStreamVcColsCache* pCache = sysTableScanAcquireVcColsCache(
+      &pAPI->metaFn, pInfo->readHandle.vnode, pTaskInfo->id.vgId, suid, fingerprint, vtableGen);
+  if (pCache == NULL) {
+    return sysTableScanStreamVcColsByUid(pOperator, dbname, pBlock, uid, &rows);
+  }
+
+  uint64_t generation = stStreamVcColsCacheGetGeneration(pCache);
+  bool finished = false;
+  int32_t code = stStreamVcColsCacheReadBlock(pCache, vtableGen, 0, pBlock, &generation, &finished);
+  if (code == TSDB_CODE_SUCCESS) {
+    qDebug("%s vc_cols uid cache hit, uid:%" PRIu64 ", rows:%" PRId64, GET_TASKID(pTaskInfo), uid,
+           (int64_t)pBlock->info.rows);
+    stStreamVcColsCacheUnref(pCache);
+    return code;
+  }
+  if (code != TSDB_CODE_NOT_FOUND) {
+    qWarn("vc_cols uid cache read failed, uid:%" PRIu64 ", suid:%" PRId64 ", code:%d; falling back to metadata",
+          uid, suid, code);
+    blockDataCleanup(pBlock);
+  }
+
+  code = sysTableScanStreamVcColsByUid(pOperator, dbname, pBlock, uid, &rows);
+  if (code == TSDB_CODE_SUCCESS && rows > 0) {
+    int64_t reservedBytes = blockDataGetMemorySize(pBlock);
+    if (stStreamVcColsCacheTryReserve(reservedBytes)) {
+      SSDataBlock* pCopy = NULL;
+      SArray*      pBlocks = taosArrayInit(1, POINTER_BYTES);
+      if (pBlocks != NULL && createOneDataBlock(pBlock, true, &pCopy) == TSDB_CODE_SUCCESS && pCopy != NULL) {
+        int64_t copyBytes = blockDataGetMemorySize(pCopy);
+        if (copyBytes <= reservedBytes && taosArrayPush(pBlocks, &pCopy) != NULL) {
+          stStreamVcColsCacheRelease(reservedBytes - copyBytes);
+          stStreamVcColsCacheCommit(pCache, pBlocks, generation, copyBytes);
+          pBlocks = NULL;
+          pCopy = NULL;
+          reservedBytes = 0;
+        }
+      }
+      blockDataDestroy(pCopy);
+      taosArrayDestroy(pBlocks);
+      stStreamVcColsCacheRelease(reservedBytes);
+    }
+  }
+  stStreamVcColsCacheUnref(pCache);
+  return code;
+}
+
+static SSDataBlock* sysTableScanUserVcColsByUidList(SOperatorInfo* pOperator) {
+  SSysTableScanInfo* pInfo = pOperator->info;
+  SExecTaskInfo*     pTaskInfo = pOperator->pTaskInfo;
+  SSDataBlock*       pBatch = NULL;
+  SSDataBlock*       pChild = NULL;
+  char               dbname[TSDB_DB_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
+  int32_t            lino = 0;
+  size_t             numUids = taosArrayGetSize(pInfo->pSubTableListInfo->pTableList);
+  int32_t            code = doExtractDbName(dbname, pInfo, &pTaskInfo->storageAPI);
+  QUERY_CHECK_CODE(code, lino, _end);
+
+  blockDataCleanup(pInfo->pRes);
+  if (pInfo->streamVcColsUidIdx >= numUids) {
+    setOperatorCompleted(pOperator);
+    return NULL;
+  }
+
+  // The metadata writer and UID cache both use the full system table column layout.
+  pChild = buildInfoSchemaTableMetaBlock(TSDB_INS_TABLE_VC_COLS);
+  QUERY_CHECK_NULL(pChild, code, lino, _end, terrno);
+  code = createOneDataBlock(pChild, false, &pBatch);
+  QUERY_CHECK_CODE(code, lino, _end);
+
+  while (pInfo->streamVcColsUidIdx < numUids) {
+    const STableKeyInfo* key = tableListGetInfo(pInfo->pSubTableListInfo, pInfo->streamVcColsUidIdx++);
+    if (key == NULL) continue;
+    blockDataCleanup(pChild);
+    code = sysTableScanStreamVcColsByUidCached(pOperator, dbname, key->uid, pChild);
+    QUERY_CHECK_CODE(code, lino, _end);
+    if (pChild->info.rows > 0) {
+      code = ensureVcColsInputCapacity(pOperator, pBatch, pBatch->info.rows, pChild->info.rows);
+      QUERY_CHECK_CODE(code, lino, _end);
+      code = blockDataMerge(pBatch, pChild);
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
+    if (pBatch->info.rows >= pOperator->resultInfo.capacity) {
+      code = relocateAndFilterSysTagsScanResultRet(pInfo, pBatch->info.rows, pBatch, pOperator->exprSupp.pFilterInfo);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (pInfo->pRes->info.rows > 0) break;
+    }
+  }
+
+  if (pBatch->info.rows > 0) {
+    code = relocateAndFilterSysTagsScanResultRet(pInfo, pBatch->info.rows, pBatch, pOperator->exprSupp.pFilterInfo);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
+  if (pInfo->streamVcColsUidIdx >= numUids) {
+    setOperatorCompleted(pOperator);
+  }
+  pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
+  qDebug("stream vc_cols uid pushdown, task:%s, processed:%d, rows:%" PRId64 ", batchCapacity:%u",
+         GET_TASKID(pTaskInfo), pInfo->streamVcColsUidIdx, pInfo->pRes->info.rows, pBatch->info.capacity);
+
+_end:
+  blockDataDestroy(pChild);
+  blockDataDestroy(pBatch);
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+    pTaskInfo->code = code;
+    T_LONG_JMP(pTaskInfo->env, code);
+  }
+  return pInfo->pRes->info.rows > 0 ? pInfo->pRes : NULL;
+}
+
 static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            lino = 0;
@@ -2429,9 +2636,15 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
     return sysTableScanUserVcColsByReqs(pOperator);
   }
 
+  const SSystemTableScanPhysiNode* pScanNode = pOperator->pPhyNode;
+  if (sysTableScanCanUseStreamUidPushdown(pInfo, pScanNode)) {
+    return sysTableScanUserVcColsByUidList(pOperator);
+  }
+
   blockDataCleanup(pInfo->pRes);
 
-  {
+  const bool singleChild = sysTableScanHasStreamRootUid(&pInfo->readHandle, &pScanNode->scan);
+  if (!singleChild) {
     bool        cacheFinished = false;
     SSDataBlock* pCached = sysTableScanUserVcColsTryServeFromCache(pOperator, pInfo, pTaskInfo, pAPI,
                                                                    &cacheFinished, &code, &lino);
@@ -2454,7 +2667,6 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
-  SSystemTableScanPhysiNode* pScanNode = (SSystemTableScanPhysiNode*)pOperator->pPhyNode;
   // An empty child list only proves emptiness for a batch virtual-stable scan.
   // Normal virtual tables and stream readers resolve their sources separately.
   if (pScanNode->scan.virtualStableScan && pTaskInfo->execModel == OPTR_EXEC_MODEL_BATCH &&
@@ -2474,6 +2686,17 @@ static SSDataBlock* sysTableScanUserVcCols(SOperatorInfo* pOperator) {
     pInfo->loadInfo.totalRows = 0;
     setOperatorCompleted(pOperator);
     return NULL;
+  }
+
+  if (singleChild) {
+    code = sysTableScanStreamVcColsByUid(pOperator, dbname, pDataBlock, pInfo->readHandle.uid, &numOfRows);
+    QUERY_CHECK_CODE(code, lino, _end);
+    code = relocateAndFilterSysTagsScanResultRet(pInfo, numOfRows, pDataBlock, pOperator->exprSupp.pFilterInfo);
+    QUERY_CHECK_CODE(code, lino, _end);
+    blockDataDestroy(pDataBlock);
+    setOperatorCompleted(pOperator);
+    pInfo->loadInfo.totalRows += pInfo->pRes->info.rows;
+    return pInfo->pRes->info.rows > 0 ? pInfo->pRes : NULL;
   }
 
   // optimize when sql like where table_name='tablename' and xxx.
@@ -11251,26 +11474,35 @@ static int32_t resetSysTableScanOperState(SOperatorInfo* pOper) {
   pInfo->nStbFetch = 0;
   pInfo->nRowsBuilt = 0;
   pInfo->nameListIdx = 0;
+  pInfo->streamVcColsUidIdx = 0;
 
   if (pScanPhyNode->scan.virtualStableScan) {
     SExecTaskInfo* pTaskInfo = pOper->pTaskInfo;
     tableListDestroy(pInfo->pSubTableListInfo);
-    pInfo->pSubTableListInfo = tableListCreate();
-    if (!pInfo->pSubTableListInfo) {
-      pTaskInfo->code = terrno;
-      qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
-      return terrno;
-    }
+    pInfo->pSubTableListInfo = NULL;
+    if (sysTableScanHasStreamRootUid(&pInfo->readHandle, &pScanPhyNode->scan)) {
+      qDebug("%s skipped child enumeration for vc_cols, uid:%" PRIu64 ", suid:%" PRIu64,
+             GET_TASKID(pTaskInfo), pInfo->readHandle.uid, pScanPhyNode->scan.suid);
+    } else {
+      pInfo->pSubTableListInfo = tableListCreate();
+      if (!pInfo->pSubTableListInfo) {
+        pTaskInfo->code = terrno;
+        qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
+        return terrno;
+      }
 
-    bool savedDynamicOp = pScanPhyNode->scan.node.dynamicOp;
-    pScanPhyNode->scan.node.dynamicOp = false;
-    int32_t code = createScanTableListInfo((SScanPhysiNode*)pScanPhyNode, NULL, false, &pInfo->readHandle,
-                                           pInfo->pSubTableListInfo, NULL, NULL, pTaskInfo, NULL);
-    pScanPhyNode->scan.node.dynamicOp = savedDynamicOp;
-    if (code != TSDB_CODE_SUCCESS) {
-      pTaskInfo->code = code;
-      tableListDestroy(pInfo->pSubTableListInfo);
-      return code;
+      bool savedDynamicOp = pScanPhyNode->scan.node.dynamicOp;
+      pScanPhyNode->scan.node.dynamicOp = false;
+      int32_t code = createScanTableListInfo((SScanPhysiNode*)pScanPhyNode, NULL, false, &pInfo->readHandle,
+                                             pInfo->pSubTableListInfo, pScanPhyNode->scan.pTagCond,
+                                             pScanPhyNode->scan.pTagIndexCond, pTaskInfo, NULL);
+      pScanPhyNode->scan.node.dynamicOp = savedDynamicOp;
+      if (code != TSDB_CODE_SUCCESS) {
+        pTaskInfo->code = code;
+        tableListDestroy(pInfo->pSubTableListInfo);
+        pInfo->pSubTableListInfo = NULL;
+        return code;
+      }
     }
   }
 

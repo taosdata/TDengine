@@ -319,6 +319,7 @@ typedef struct SQueryTableDataCond {
   int64_t      endVersion;
   bool         notLoadData;  // response the actual data, not only the rows in the attribute of info.row of ssdatablock
   bool         cacheSttStatis;
+  bool         cacheLogicalScan;
   bool         mainFirst;  // scan external windows in MAIN/NEXT/PREV order
   ELastScanType lastScanType;
   bool          allowLastScanTail;

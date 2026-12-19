@@ -180,6 +180,7 @@ typedef struct SSourceDataInfo {
   SArray*             batchOrgTbInfo; // SArray<SOrgTbInfo>
   SArray*             tagList;
   SArray*             sysScanReqs; // SArray<SSysTableScanVtbRefReq>
+  bool                streamVtableRootLookup;
   EExchangeSourceType type;
   bool                isNewParam;
   STimeWindow         window;
@@ -1825,6 +1826,30 @@ static bool streamFetchSourcesEligible(const SExchangeInfo* exchange, const SExe
   return eligible;
 }
 
+static bool streamFetchPlanUsesAlignment(const SPhysiNode* plan) {
+  switch (nodeType(plan)) {
+    case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
+      if (((const SProjectPhysiNode*)plan)->timeAlignProject) return true;
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+      if (LIST_LENGTH(((const SVirtualScanPhysiNode*)plan)->pAlignCols) > 0) return true;
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN: {
+      const STableScanPhysiNode* scan = (const STableScanPhysiNode*)plan;
+      if (scan->alignSourceRange || scan->alignSeedMode) return true;
+      break;
+    }
+    default:
+      break;
+  }
+  SNode* child = NULL;
+  FOREACH(child, plan->pChildren) {
+    if (streamFetchPlanUsesAlignment((const SPhysiNode*)child)) return true;
+  }
+  return false;
+}
+
 int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNode, SExecTaskInfo* pTaskInfo,
                                    SOperatorInfo** pOptrInfo) {
   QRY_PARAM_CHECK(pOptrInfo);
@@ -1867,6 +1892,9 @@ int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNo
   }
   pInfo->pTransporter = pTransporter;
   pInfo->streamFetchEligible = streamFetchSourcesEligible(pInfo, pTaskInfo);
+  const SSubplan* subplan = pTaskInfo->pSubplan;
+  pInfo->projectVtableFetchWindow = IS_STREAM_MODE(pTaskInfo) && subplan != NULL && subplan->pNode != NULL &&
+                                   !streamFetchPlanUsesAlignment(subplan->pNode);
 
   setOperatorInfo(pOperator, "ExchangeOperator", QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, false, OP_NOT_OPENED, pInfo,
                   pTaskInfo);
@@ -2862,7 +2890,7 @@ static void setStreamFetchResetMode(SResFetchReq* pReq, bool* pFetchSent, const 
 }
 
 static int32_t serializeStreamFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, int32_t msgType,
-                                       bool needStreamRtInfo, bool needStreamGrpInfo) {
+                                       bool needStreamRtInfo, bool needStreamGrpInfo, bool projectVtableWindow) {
   const SStreamRuntimeFuncInfo* pInfo = pReq->pStRtFuncInfo;
   if (msgType == TDMT_STREAM_FETCH_FROM_RUNNER && !pReq->reset && pInfo != NULL && pInfo->isMultiGroupCalc) {
     // The runner retains the batch and nested context until EOF. Keep the grouped
@@ -2883,13 +2911,53 @@ static int32_t serializeStreamFetchReq(void* buf, int32_t bufLen, SResFetchReq* 
     request.pStRtFuncInfo = &continuation;
     return tSerializeSResFetchReq(buf, bufLen, &request, false, false);
   }
+  const SOperatorParam* op = pReq->pOpParam;
+  if (msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL &&
+      pInfo->sessionId >= STREAM_TRIGGER_HISTORY_SESSIONID && !pInfo->isMultiGroupCalc &&
+      !pReq->reset && op == NULL && !pReq->phase2Rescan && !pReq->readerGroupMode &&
+      !pReq->readerDimensionBatch && pReq->readerFetchId == 0 && pReq->pContextFrames == NULL &&
+      pInfo->pContextPolicy == NULL && pInfo->pAncestorContext == NULL &&
+      !(pInfo->addOptions & STREAM_OPTION_NESTED_WINDOW_PLAN)) {
+    if (buf != NULL) {
+      qTrace("continued history reader fetch, task:%" PRIu64 ", group:%" PRId64 ", window:%d",
+             pReq->taskId, pInfo->groupId, pInfo->curIdx);
+    }
+    return tSerializeSResFetchReq(buf, bufLen, pReq, false, needStreamGrpInfo);
+  }
+  if (msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL &&
+      pInfo->sessionId >= STREAM_TRIGGER_HISTORY_SESSIONID && pInfo->triggerType == STREAM_TRIGGER_SLIDING &&
+      !pInfo->isMultiGroupCalc && !pInfo->withExternalWindow && !pReq->phase2Rescan &&
+      pInfo->pContextPolicy == NULL && pInfo->pAncestorContext == NULL &&
+      !(pInfo->addOptions & (STREAM_OPTION_TIME_ALIGN | STREAM_OPTION_NESTED_WINDOW_PLAN)) &&
+      taosArrayGetSize(pInfo->pStreamPesudoFuncVals) > 1) {
+    const STableScanOperatorParam* scan =
+        op != NULL && op->opType == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN ? op->value : NULL;
+    if ((op != NULL && op->opType == QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN) ||
+        (projectVtableWindow && ((op == NULL && !pReq->reset) ||
+         (scan != NULL && scan->paramType == DYN_TYPE_SCAN_PARAM && scan->dynType == DYN_TYPE_VSTB_SINGLE_SCAN)))) {
+      SSTriggerCalcParam* window = taosArrayGet(pInfo->pStreamPesudoFuncVals, pInfo->curIdx);
+      if (window == NULL) return TSDB_CODE_INVALID_PARA;
+      SArray params = {.size = 1, .capacity = 1, .elemSize = sizeof(*window), .pData = window};
+      SStreamRuntimeFuncInfo runtime = *pInfo;
+      runtime.pStreamPesudoFuncVals = &params;
+      runtime.curIdx = 0;
+      SResFetchReq request = *pReq;
+      request.pStRtFuncInfo = &runtime;
+      if (buf != NULL) {
+        qTrace("projected history reader fetch, task:%" PRIu64 ", group:%" PRId64 ", window:%d, reset:%d",
+               pReq->taskId, pInfo->groupId, pInfo->curIdx, pReq->reset);
+      }
+      return tSerializeSResFetchReq(buf, bufLen, &request, true, needStreamGrpInfo);
+    }
+  }
   return tSerializeSResFetchReq(buf, bufLen, pReq, needStreamRtInfo, needStreamGrpInfo);
 }
 
 #if defined(BUILD_TEST)
 int32_t exchangeTestSerializeStreamFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, int32_t msgType,
-                                            bool needStreamRtInfo, bool needStreamGrpInfo) {
-  return serializeStreamFetchReq(buf, bufLen, pReq, msgType, needStreamRtInfo, needStreamGrpInfo);
+                                            bool needStreamRtInfo, bool needStreamGrpInfo, const SPhysiNode* plan) {
+  return serializeStreamFetchReq(buf, bufLen, pReq, msgType, needStreamRtInfo, needStreamGrpInfo,
+                                 plan != NULL && !streamFetchPlanUsesAlignment(plan));
 }
 
 void exchangeTestSetStreamFetchResetMode(SResFetchReq* pReq, bool* pFetchSent, const SStreamRuntimeInfo* pRuntime) {
@@ -3167,6 +3235,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         break;
       }
       case EX_SRC_TYPE_VSTB_SYS_SCAN: {
+        req.dynTbname = pDataInfo->streamVtableRootLookup;
         if (pDataInfo->sysScanReqs) {
           code = buildSysTableScanOperatorParamForExchange(&req.pOpParam, pDataInfo->sysScanReqs);
           clearVtbScanDataInfo(pDataInfo);
@@ -3314,7 +3383,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         return code;
       }
     } else {
-      msgSize = serializeStreamFetchReq(NULL, 0, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo);
+      const bool projectVtableWindow = pExchangeInfo->projectVtableFetchWindow && isVstbScan(pDataInfo);
+      msgSize = serializeStreamFetchReq(NULL, 0, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo,
+                                        projectVtableWindow);
       if (msgSize < 0) {
         pTaskInfo->code = msgSize;
         qError("%s failed to measure fetch msg size, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
@@ -3336,7 +3407,8 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         return pTaskInfo->code;
       }
 
-      msgSize = serializeStreamFetchReq(msg, msgSize, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo);
+      msgSize = serializeStreamFetchReq(msg, msgSize, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo,
+                                        projectVtableWindow);
       if (msgSize < 0) {
         pTaskInfo->code = msgSize;
         qError("%s failed to serialize fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
@@ -5114,6 +5186,7 @@ static int32_t loadSysScanReqsFromBasicParam(SSourceDataInfo* pDataInfo, SExchan
 
   taosArrayDestroy(pDataInfo->sysScanReqs);
   pDataInfo->sysScanReqs = NULL;
+  pDataInfo->streamVtableRootLookup = pBasicParam->streamVtableRootLookup;
 
   if (pBasicParam->sysScanReqs != NULL) {
     pDataInfo->sysScanReqs = taosArrayDup(pBasicParam->sysScanReqs, NULL);

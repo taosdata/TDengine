@@ -1073,6 +1073,10 @@ typedef SStreamTask SStmTaskStatusMsg;
 #define STREAM_HB_READER_DEPLOY_EPOCH_MAGIC UINT32_C(0x52444550)  // RDEP
 #define STREAM_HB_READER_RUNTIME_MAGIC      UINT32_C(0x5252554E)  // RRUN
 #define STREAM_HB_SCHEMA_ACK_MAGIC         UINT32_C(0x5341434B)  // SACK
+#define STREAM_HB_RECALC_PROGRESS_MAGIC    UINT32_C(0x52435047)
+#define STREAM_HB_RECALC_FINISH_TIME_MAGIC UINT32_C(0x52434654)
+#define STREAM_RECALC_PROGRESS_SCALE       10
+#define STREAM_RECALC_PROGRESS_FULL        (100 * STREAM_RECALC_PROGRESS_SCALE)
 
 typedef enum EStreamTaskMetric {
   STREAM_METRIC_PHYSICAL_INPUT = 1ULL << 0,
@@ -1130,6 +1134,8 @@ typedef struct SStreamRecalcSnapshot {
   TSKEY               end;
   int32_t             progressPct;
   EStreamRecalcStatus status;
+  int32_t             progressTenths;
+  int64_t             finishTimeMs;
 } SStreamRecalcSnapshot;
 
 typedef struct SStreamTaskMetricsEntry {
@@ -1529,6 +1535,8 @@ typedef enum ESTriggerPullType {
 
 #define STREAM_TRIGGER_REALTIME_SESSIONID 1
 #define STREAM_TRIGGER_HISTORY_SESSIONID  2
+#define STREAM_TRIGGER_FIRST_RECALC_SESSIONID 3
+#define STREAM_TRIGGER_RECALC_SESSIONS 4
 
 typedef struct SSTriggerPullRequest {
   ESTriggerPullType type;
@@ -1613,6 +1621,7 @@ typedef struct SSTriggerFirstTsRequest {
   int64_t              startTime;
   int64_t              ver;
   uint64_t             roundId;
+  SArray*              uids;
 } SSTriggerFirstTsRequest;
 
 typedef struct SSTriggerTsdbMetaRequest {
@@ -2174,6 +2183,7 @@ typedef enum ESTriggerCtrlType {
   STRIGGER_CTRL_READER_INFO = 6,
   STRIGGER_CTRL_READER_BOUND = 7,
   STRIGGER_CTRL_HISTORY_PULL_RETRY = 8,
+  STRIGGER_CTRL_HISTORY_WAKE = 9,
 } ESTriggerCtrlType;
 
 typedef enum {
