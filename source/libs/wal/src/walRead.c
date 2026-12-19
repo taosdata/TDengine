@@ -292,7 +292,7 @@ int32_t walSkipFetchBody(SWalReader *pRead) {
   wDebug("vgId:%d, skip:%" PRId64 ", first index:%" PRId64 ", commit index:%" PRId64 ", last index:%" PRId64
          ", applied index:%" PRId64 ", reader:0x%" PRIx64,
          pRead->pWal->cfg.vgId, pRead->pHead->head.version, pRead->pWal->vers.firstVer, pRead->pWal->vers.commitVer,
-         pRead->pWal->vers.lastVer, pRead->pWal->vers.appliedVer, pRead->readerId);
+         pRead->pWal->vers.lastVer, walGetAppliedVer(pRead->pWal), pRead->readerId);
 
   int32_t plainBodyLen = pRead->pHead->head.bodyLen;
   int32_t cryptedBodyLen = plainBodyLen;
@@ -329,7 +329,7 @@ int32_t walFetchBody(SWalReader *pRead) {
 
   wDebug("vgId:%d, fetch body:%" PRId64 ", first index:%" PRId64 ", commit index:%" PRId64 ", last index:%" PRId64
          ", applied index:%" PRId64 ", reader:0x%" PRIx64,
-         vgId, ver, pVer->firstVer, pVer->commitVer, pVer->lastVer, pVer->appliedVer, id);
+         vgId, ver, pVer->firstVer, pVer->commitVer, pVer->lastVer, atomic_load_64(&pVer->appliedVer), id);
 
   int32_t plainBodyLen = pReadHead->bodyLen;
   int32_t cryptedBodyLen = plainBodyLen;

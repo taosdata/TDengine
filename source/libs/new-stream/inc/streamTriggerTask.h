@@ -142,7 +142,6 @@ typedef struct {
   bool                              handled;
 } SSTriggerNestedPseudoAttempt;
 
-#define STREAM_MANUAL_RECALC_RETRY_BACKOFF_MS 100
 
 // #define SKIP_SEND_CALC_REQUEST
 
@@ -1105,7 +1104,10 @@ typedef struct SSTriggerTsdbProgress {
   SSTriggerPullRequestUnion pullReq;
   SArray                   *reqCids;     // SArray<col_id_t>
   SArray                   *metaUids;
+  SSHashObj                *pSourceGroups;
   SArray                   *pMetadatas;  // SArray<SSDataBlock*>
+  bool                      metaHasMore;
+  bool                      triggerDataHasMore;
   int64_t                   version;
   bool                      timeAlignBound;
   int64_t                   timeAlignStagedVersion;
@@ -1177,6 +1179,10 @@ typedef struct SSTriggerHistoryContext {
   bool                 pendingToFinish;
   SArray              *pContributors;  // SArray<SStreamRecalcContributor>
   struct SSTriggerRecalcRequest *pManualRecalcRequest;
+  SSHashObj                     *pManualRecalcGroups;
+  int32_t                        manualBatchReaderCount;
+  int32_t                        manualBatchError;
+  bool                           manualBatchRunnerFailurePending;
   int64_t              derivativeLogEpoch;
   uint64_t             progressStepId;
   uint64_t             nextProgressRequestToken;
@@ -1190,6 +1196,8 @@ typedef struct SSTriggerHistoryContext {
   bool                         timeAlignReady;
   bool                         timeAlignRestart;
   STimeWindow                  timeAlignOriginalScan;
+  int32_t                      timeAlignBoundaryRetries;
+  int64_t                      timeAlignBoundaryRetryAt;
   bool                         timeAlignRepair;
   SSTriggerTimeAlignValidation timeAlignValidation;
   struct STriggerResultChecks *resultChecks;  // pending destination checks owned by this session
@@ -1275,7 +1283,7 @@ typedef struct SSTriggerCalcSlot {
   SSTriggerCalcRequest req;  // keep in the first place
   uint64_t             generation;
   int64_t              vtableRetryAtMs;  // monotonic deadline; zero when no retry is pending
-  int64_t              manualRedeployDeadlineMs;  // Monotonic deadline for a manual Calc request.
+  int64_t              vtableRetryDeadlineMs;
   int32_t              vtableRetryDelayMs;
   bool                 createTableOnly;
   TD_DLIST_NODE(SSTriggerCalcSlot);
@@ -1346,9 +1354,10 @@ typedef struct SSTriggerRecalcRequest {
   struct SStreamTriggerTask   *timeAlignRepairOwner;
   SArray                    *pRepairWaits;  // slot generations captured after original output dispatch
   bool                       retryScheduled;
+  uint64_t                   batchProgressStepId;
+  int32_t                    batchRunnerError;
   SStreamRecalcAttemptState *pPreparedAttempt;
   SStreamRecalcAttemptRef    attempt;
-  SListNode                 *pRetryWaitNode;
   TD_DLIST_NODE(SSTriggerRecalcRequest);
 } SSTriggerRecalcRequest;
 
@@ -1545,7 +1554,6 @@ typedef struct SStreamTriggerTask {
   SList     *pRecalcRequests;       // SList<SSTriggerRecalcRequest>
   SSHashObj *pRecalcRequestMap;     // SSHashObj<gid, SSTriggerRecalcRequestList>
   SSHashObj *pGroupPendingRecalcs;  // SSHashObj<gid, SSTriggerGroupPendingRecalc>
-  SSTriggerRecalcReqList backoffRecalcRequests;
 
   SRWLatch userRecalcRequestLock;
   SArray  *pUserRecalcRequests;        // SArray<SStreamRecalcReq>
@@ -1576,6 +1584,8 @@ typedef struct SStreamTriggerTask {
   int64_t                   checkpointSyncRetryMonoUs;
   int64_t                   walCheckpointWakeId;  // Also checked by the timer before retrying delivery.
   int64_t                   historyPullRetryWakeId;
+  int64_t                   historyWakeId;
+  int64_t                   recalcWakeIds[STREAM_TRIGGER_RECALC_SESSIONS];
   char                     *streamName;
   uint64_t                  nestedRecoveryGeneration;
   int32_t                   nestedRecoveryError;
@@ -1584,6 +1594,7 @@ typedef struct SStreamTriggerTask {
   SSTriggerRealtimeBundle  *pRealtimeBundle;
   SSTriggerRealtimeContext *pRealtimeContext;
   SSTriggerHistoryContext  *pHistoryContext;
+  SSTriggerHistoryContext  *pRecalcContexts[STREAM_TRIGGER_RECALC_SESSIONS];
   SSHashObj                *resultDispatches;  // live token pair -> calc slot and generation, under calcPoolLock
 } SStreamTriggerTask;
 

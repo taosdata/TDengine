@@ -3045,7 +3045,7 @@ static int32_t saveActiveVtableReaderState(STableScanInfo* pInfo) {
 }
 
 static void removeVtableReaderState(STableScanInfo* pInfo, uint64_t uid) {
-  if (pInfo->pVtableReaderStates != NULL) {
+  if (taosHashGetSize(pInfo->pVtableReaderStates) > 0) {
     int32_t code = taosHashRemove(pInfo->pVtableReaderStates, &uid, sizeof(uid));
     if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_NOT_FOUND) {
       qError("failed to remove vtable reader state, uid:%" PRIu64 " since %s", uid, tstrerror(code));
@@ -3053,6 +3053,7 @@ static void removeVtableReaderState(STableScanInfo* pInfo, uint64_t uid) {
   }
   if (pInfo->activeVtableReaderUid == uid) {
     pInfo->activeVtableReaderUid = 0;
+    qTrace("cleared active vtable reader uid:%" PRIu64, uid);
   }
 }
 
@@ -3601,6 +3602,16 @@ static int32_t finishVirtualAlignSeed(SOperatorInfo* op, SAlignSourceState* stat
   return TSDB_CODE_SUCCESS;
 }
 
+static void attachHistoryScanBlock(STableScanInfo* pInfo, SExecTaskInfo* pTaskInfo) {
+  const SStreamRuntimeFuncInfo* runtime = pTaskInfo->pStreamRuntimeInfo ? GET_STM_RTINFO(pTaskInfo) : NULL;
+  if (runtime != NULL && runtime->sessionId >= STREAM_TRIGGER_HISTORY_SESSIONID &&
+      runtime->triggerType == STREAM_TRIGGER_SLIDING && !runtime->withExternalWindow &&
+      !runtime->isMultiGroupCalc && pInfo->base.cond.type == TIMEWINDOW_RANGE_CONTAINED &&
+      pInfo->base.readerAPI.tsdReaderAttachHistoryBlock != NULL) {
+    pInfo->base.readerAPI.tsdReaderAttachHistoryBlock(pInfo->base.dataReader, &pInfo->pHistoryBlock);
+  }
+}
+
 static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   int32_t                  code = 0;
   int32_t                  lino = 0;
@@ -3675,11 +3686,12 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   pBlockColArray = taosArrayInit(schema->nCols, sizeof(SColIdSlotIdPair));
   QUERY_CHECK_NULL(pBlockColArray, code, lino, _return, terrno);
   if (pInfo->pBlockColMap) {
-    taosArrayDestroy(pInfo->pBlockColMap);
-    pInfo->pBlockColMap = NULL;
+    taosArrayClear(pInfo->pBlockColMap);
+  } else {
+    pInfo->pBlockColMap = taosArrayInit(schema->nCols, sizeof(SColIdSlotIdPair));
+    QUERY_CHECK_NULL(pInfo->pBlockColMap, code, lino, _return, terrno);
+    qTrace("created virtual table scan column map, %s", GET_TASKID(pTaskInfo));
   }
-  pInfo->pBlockColMap = taosArrayInit(schema->nCols, sizeof(SColIdSlotIdPair));
-  QUERY_CHECK_NULL(pBlockColArray, code, lino, _return, terrno);
   SExtSchema *extSchema = NULL;
   if (source->table.me.type == TSDB_CHILD_TABLE || source->table.me.type == TSDB_VIRTUAL_CHILD_TABLE) {
     extSchema = source->stable.me.pExtSchemas;
@@ -3819,6 +3831,8 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   code = initQueryTableDataCondWithColArray(&pInfo->base.cond, &pInfo->base.orgCond, &pInfo->base.readHandle, pColArray);
   QUERY_CHECK_CODE(code, lino, _return);
   int8_t initialScanFlag = initialVtableScanFlag(pInfo);
+  pInfo->base.cond.cacheLogicalScan = pTaskInfo->pStreamRuntimeInfo != NULL &&
+                                     pInfo->base.cond.cacheSttStatis && !streamAlign && node->alignSeedMode == 0;
   SVtableReaderState savedReaderState = {0};
   bool hasSavedReaderState = getVtableReaderState(pInfo, pUid, &savedReaderState);
 
@@ -3972,6 +3986,7 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
     QUERY_CHECK_CODE(code, lino, _return);
     pInfo->newReader = true;
   }
+  if (pInfo->newReader && !state) attachHistoryScanBlock(pInfo, pTaskInfo);
   pInfo->activeVtableReaderUid = pUid;
   SVtableReaderState stateToSave = {
       .window = pInfo->base.cond.twindows,
@@ -4470,6 +4485,9 @@ static int32_t groupSeqTableScan(SOperatorInfo* pOperator, SSDataBlock** pResBlo
     taosRUnLockLatch(&pTaskInfo->lock);
     QUERY_CHECK_CODE(code, lino, _end);
 
+    if (opened && num == 1 && !pOperator->dynamicTask && !pInfo->virtualStableScan) {
+      attachHistoryScanBlock(pInfo, pTaskInfo);
+    }
     if (opened && pInfo->filesetDelimited) {
       pAPI->tsdReader.tsdSetFilesetDelimited(pInfo->base.dataReader);
     }
@@ -5944,6 +5962,9 @@ static void destroyTableScanOperatorInfo(void* param) {
   }
   taosHashCleanup(pTableScanInfo->pVtableReaderStates);
   destroyTableScanBase(&pTableScanInfo->base);
+  if (pTableScanInfo->pHistoryBlock != NULL) {
+    pTableScanInfo->base.readerAPI.tsdReaderDestroyHistoryBlock(&pTableScanInfo->pHistoryBlock);
+  }
   alignStageDestroy(pTableScanInfo->pAlignStage);
   pTableScanInfo->pAlignStage = NULL;
   taosArrayDestroy(pTableScanInfo->pBlockColMap);
@@ -6083,9 +6104,8 @@ static int32_t resetTableScanOperatorState(SOperatorInfo* pOper) {
   blockDataDestroy(pInfo->pVtickCarry);
   pInfo->pVtickCarry = NULL;
   taosHashClear(pInfo->pIgnoreTables);
-  taosArrayDestroy(pInfo->pBlockColMap);
+  taosArrayClear(pInfo->pBlockColMap);
   taosHashClear(pInfo->pIntervalLimitStates);
-  pInfo->pBlockColMap = NULL;
   return beginReaderStatsEpoch(&pInfo->base);
 }
 

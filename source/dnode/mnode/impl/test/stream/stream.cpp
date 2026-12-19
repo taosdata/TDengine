@@ -6113,14 +6113,22 @@ TEST_F(MndStreamRecalcPersistenceTest, TerminalCandidateRemainsRunningUntilDelet
   candidate.snapshot = pRecord->snapshot;
   candidate.snapshot.status = STREAM_RECALC_STATUS_FAILED;
   candidate.snapshot.progressPct = 75;
+  candidate.snapshot.finishTimeMs = 1710000000123;
   candidate.retryOrdinal = 3;
   candidate.errorCode = TSDB_CODE_RPC_TIMEOUT;
   candidate.errorText = tstrerror(candidate.errorCode);
   ASSERT_EQ(mndStreamRecalcFinish(&mnode_, kStreamA, &candidate), TSDB_CODE_SUCCESS);
   EXPECT_EQ(pRecord->snapshot.status, STREAM_RECALC_STATUS_RUNNING);
   EXPECT_EQ(pRecord->snapshot.progressPct, 50);
+  EXPECT_EQ(pRecord->snapshot.finishTimeMs, 0);
   EXPECT_TRUE(pRecord->terminalPersisting);
   EXPECT_TRUE(PersistedRequestExists(kStreamA, recalcId));
+
+  CommitNext();
+  pRecord = Record(kStreamA, recalcId);
+  ASSERT_NE(pRecord, nullptr);
+  EXPECT_EQ(pRecord->snapshot.status, STREAM_RECALC_STATUS_FAILED);
+  EXPECT_EQ(pRecord->snapshot.finishTimeMs, candidate.snapshot.finishTimeMs);
 }
 
 TEST_F(MndStreamRecalcPersistenceTest, DeletePrepareFailureKeepsRunningAndRetries) {
@@ -6890,7 +6898,7 @@ TEST_F(MndStreamRecalcIntegrationTest, FirstHeartbeatCanReportFailureAtFullCover
   request.info.node = &mnode_;
   SShowObj show = {};
   ASSERT_EQ(mnode_.showMgmt.retrieveFps[TSDB_MGMT_TABLE_STREAM_RECALCULATES](&request, &show, block, 128), 1);
-  EXPECT_EQ(getVarCharValue(block, 5, 0), "100%");
+  EXPECT_EQ(getVarCharValue(block, 5, 0), "99.9%");
   EXPECT_EQ(getVarCharValue(block, 6, 0), "Failed");
   EXPECT_EQ(getVarCharValue(block, 8, 0), "[0x" + Hex8(static_cast<uint32_t>(error)) + "] " + tstrerror(error));
   blockDataDestroy(block);
@@ -7638,7 +7646,25 @@ TEST_F(MndStreamRecalcDispatchTest, FullCoverageRunningHeartbeatConfirmsDispatch
   SSDataBlock *block = QueryRecalculates();
   ASSERT_NE(block, nullptr);
   ASSERT_EQ(block->info.rows, 1);
-  EXPECT_EQ(getVarCharValue(block, 5, 0), "99%");
+  EXPECT_EQ(getVarCharValue(block, 5, 0), "99.9%");
+  EXPECT_EQ(getVarCharValue(block, 6, 0), "Running");
+  blockDataDestroy(block);
+}
+
+TEST_F(MndStreamRecalcDispatchTest, FractionalProgressSurvivesLegacyHeartbeat) {
+  const auto *record = AddRecord();
+  ASSERT_NE(record, nullptr);
+  SStreamRecalcSnapshot snapshot = record->snapshot;
+  snapshot.status = STREAM_RECALC_STATUS_RUNNING;
+  snapshot.progressTenths = 7;
+  ASSERT_EQ(ApplySerializedHeartbeat(Snapshots(&snapshot), nullptr), TSDB_CODE_SUCCESS);
+
+  snapshot.progressTenths = 0;
+  ASSERT_EQ(ApplySerializedHeartbeat(Snapshots(&snapshot), nullptr), TSDB_CODE_SUCCESS);
+  SSDataBlock *block = QueryRecalculates();
+  ASSERT_NE(block, nullptr);
+  ASSERT_EQ(block->info.rows, 1);
+  EXPECT_EQ(getVarCharValue(block, 5, 0), "0.7%");
   EXPECT_EQ(getVarCharValue(block, 6, 0), "Running");
   blockDataDestroy(block);
 }
@@ -18117,15 +18143,16 @@ TEST_F(MndStreamRecalcTest, RuntimeProgressSchemasAppendExpectedColumns) {
 
   const SSysTableMeta *pRecalculates = getSysTableMeta("information_schema", TSDB_INS_TABLE_STREAM_RECALCULATES);
   ASSERT_NE(pRecalculates, nullptr);
-  EXPECT_STREQ(pRecalculates->schema[pRecalculates->colNum - 3].name, "status");
-  EXPECT_EQ(pRecalculates->schema[pRecalculates->colNum - 3].type, TSDB_DATA_TYPE_VARCHAR);
-  EXPECT_STREQ(pRecalculates->schema[pRecalculates->colNum - 2].name, "request_time");
-  EXPECT_EQ(pRecalculates->schema[pRecalculates->colNum - 2].type, TSDB_DATA_TYPE_TIMESTAMP);
-  EXPECT_STREQ(pRecalculates->schema[pRecalculates->colNum - 1].name, "message");
-  EXPECT_EQ(pRecalculates->schema[pRecalculates->colNum - 1].type, TSDB_DATA_TYPE_VARCHAR);
+  ASSERT_EQ(pRecalculates->colNum, 9);
+  EXPECT_STREQ(pRecalculates->schema[6].name, "status");
+  EXPECT_EQ(pRecalculates->schema[6].type, TSDB_DATA_TYPE_VARCHAR);
+  EXPECT_STREQ(pRecalculates->schema[7].name, "request_time");
+  EXPECT_EQ(pRecalculates->schema[7].type, TSDB_DATA_TYPE_TIMESTAMP);
+  EXPECT_STREQ(pRecalculates->schema[8].name, "message");
+  EXPECT_EQ(pRecalculates->schema[8].type, TSDB_DATA_TYPE_VARCHAR);
 }
 
-TEST_F(StreamRecalculateViewTest, RequestTimeAndMessageColumnsAreAppended) {
+TEST_F(StreamRecalculateViewTest, RecalculateSchemaPreservesColumnOrder) {
   const SSysTableMeta *pMeta = getSysTableMeta("information_schema", TSDB_INS_TABLE_STREAM_RECALCULATES);
   ASSERT_NE(pMeta, nullptr);
 
@@ -18243,7 +18270,6 @@ TEST_F(StreamRecalculateViewTest, FailedFormatsFinalError) {
   pRecord->errorCode = TSDB_CODE_RPC_TIMEOUT;
   tstrncpy(pRecord->errorText, "untrusted stored text", sizeof(pRecord->errorText));
   pRecord->terminalObservedAtMs = gRecalcNowMs;
-
   SSDataBlock *pBlock = QueryRecalculates();
   ASSERT_NE(pBlock, nullptr);
   ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 9);

@@ -299,6 +299,7 @@ static int32_t commit_edit(STFileSystem *fs) {
   int32_t lino;
   TSDB_CHECK_CODE(taosRenameFile(current_t, current), lino, _exit);
 
+  ++fs->tsdb->scanSnapshotGeneration;
   code = apply_commit(fs);
   TSDB_CHECK_CODE(code, lino, _exit);
 

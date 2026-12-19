@@ -325,6 +325,7 @@ void destroyVtbUidTagListMap(void *info) {
 
 static void destroyVtbScanDynCtrlInfo(SVtbScanDynCtrlInfo* pVtbScan) {
   cleanupVtbRefResolveCtx(pVtbScan);
+  blockDataDestroy(pVtbScan->pStreamRootVcCols);
   taosHashCleanup(pVtbScan->extTableMetaCache);
   if (pVtbScan->dbName) {
     taosMemoryFreeClear(pVtbScan->dbName);
@@ -2035,13 +2036,13 @@ static int32_t buildRefSlotGroupsFromRefMap(SHashObj* refMap, SArray* readColLis
   SArray*   groups = NULL;
   SHashObj* colIdToSlot = NULL;
 
-  if (refMap == NULL || readColList == NULL) {
-    return code;
-  }
-
   if (*ppGroups) {
     taosArrayDestroyEx(*ppGroups, destroyRefColIdGroup);
     *ppGroups = NULL;
+  }
+
+  if (refMap == NULL || readColList == NULL) {
+    return code;
   }
 
   colIdToSlot = taosHashInit(taosArrayGetSize(readColList), taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT), false,
@@ -4257,13 +4258,22 @@ static int32_t buildSysScanLayerOperatorParam(SOperatorInfo* pTargetOp, int32_t 
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
 static int32_t buildBootstrapSysScanExchangeParam(SOperatorParam** ppRes, SOperatorInfo* pExchangeOp,
-                                                  int32_t downstreamIdx) {
+                                                  int32_t downstreamIdx, int32_t targetVg) {
   int32_t                      code = TSDB_CODE_SUCCESS;
   int32_t                      line = 0;
   SOperatorParam*              pParam = NULL;
   SExchangeOperatorBatchParam* pExc = NULL;
   SExchangeOperatorBasicParam  basic = {0};
   SExchangeInfo*               pExchangeInfo = pExchangeOp->info;
+  bool                         targetAvailable = false;
+
+  for (int32_t i = 0; targetVg > 0 && i < taosArrayGetSize(pExchangeInfo->pSources); ++i) {
+    const SDownstreamSourceNode* pSrc = taosArrayGet(pExchangeInfo->pSources, i);
+    if (pSrc != NULL && pSrc->addr.nodeId == targetVg && pSrc->fetchMsgType == TDMT_STREAM_FETCH) {
+      targetAvailable = true;
+      break;
+    }
+  }
 
   pParam = taosMemoryCalloc(1, sizeof(SOperatorParam));
   QUERY_CHECK_NULL(pParam, code, line, _return, terrno);
@@ -4285,6 +4295,7 @@ static int32_t buildBootstrapSysScanExchangeParam(SOperatorParam** ppRes, SOpera
   for (int32_t i = 0; i < taosArrayGetSize(pExchangeInfo->pSources); ++i) {
     SDownstreamSourceNode* pSrc = taosArrayGet(pExchangeInfo->pSources, i);
     QUERY_CHECK_NULL(pSrc, code, line, _return, terrno);
+    if (targetAvailable && pSrc->addr.nodeId != targetVg) continue;
 
     SArray* pFakeReqs = taosArrayInit(1, sizeof(int32_t));
     QUERY_CHECK_NULL(pFakeReqs, code, line, _return, terrno);
@@ -4294,6 +4305,7 @@ static int32_t buildBootstrapSysScanExchangeParam(SOperatorParam** ppRes, SOpera
     taosArrayDestroy(pFakeReqs);
     pFakeReqs = NULL;
     QUERY_CHECK_CODE(code, line, _return);
+    basic.streamVtableRootLookup = targetAvailable;
 
     code = tSimpleHashPut(pExc->pBatchs, &pSrc->addr.nodeId, sizeof(pSrc->addr.nodeId), &basic, sizeof(basic));
     QUERY_CHECK_CODE(code, line, _return);
@@ -4326,7 +4338,7 @@ _return:
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
-static int32_t buildBootstrapSysScanOperatorParam(SOperatorInfo* pTargetOp, SOperatorParam** ppRes) {
+static int32_t buildBootstrapSysScanOperatorParam(SOperatorInfo* pTargetOp, int32_t targetVg, SOperatorParam** ppRes) {
   int32_t                     code = TSDB_CODE_SUCCESS;
   int32_t                     line = 0;
   SOperatorParam*             pParam = NULL;
@@ -4335,7 +4347,7 @@ static int32_t buildBootstrapSysScanOperatorParam(SOperatorInfo* pTargetOp, SOpe
   *ppRes = NULL;
 
   if (pTargetOp->operatorType == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
-    return buildBootstrapSysScanExchangeParam(ppRes, pTargetOp, 0);
+    return buildBootstrapSysScanExchangeParam(ppRes, pTargetOp, 0, targetVg);
   }
 
   pParam = taosMemoryCalloc(1, sizeof(SOperatorParam));
@@ -4368,13 +4380,14 @@ _return:
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
-static int32_t dynFetchInitialSysScanBlock(SOperatorInfo* pTargetOp, bool* pBootstrapped, SSDataBlock** ppBlock) {
+static int32_t dynFetchInitialSysScanBlock(SOperatorInfo* pTargetOp, int32_t targetVg, bool* pBootstrapped,
+                                          SSDataBlock** ppBlock) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         line = 0;
   SOperatorParam* pParam = NULL;
 
   if (!(*pBootstrapped)) {
-    code = buildBootstrapSysScanOperatorParam(pTargetOp, &pParam);
+    code = buildBootstrapSysScanOperatorParam(pTargetOp, targetVg, &pParam);
     QUERY_CHECK_CODE(code, line, _return);
     code = pTargetOp->fpSet.getNextExtFn(pTargetOp, pParam, ppBlock);
     QUERY_CHECK_CODE(code, line, _return);
@@ -6704,6 +6717,41 @@ _return:
 
 static int32_t evaluateTagRefFilter(SVtbScanDynCtrlInfo* pVtbScan, SArray* pResolvedTags, bool* pPasses);
 
+static void clearVtableRootRefs(SVtbScanDynCtrlInfo* pScan) {
+  blockDataDestroy(pScan->pStreamRootVcCols);
+  pScan->pStreamRootVcCols = NULL;
+  taosHashCleanup(pScan->childTableMap);
+  pScan->childTableMap = NULL;
+  taosArrayClearEx(pScan->childTableList, destroyColRefArray);
+  taosArrayClear(pScan->childTableNames);
+}
+
+static bool streamVtableRootRefsMatch(const SSDataBlock* pOld, const SSDataBlock* pNew) {
+  int64_t rows = pNew->info.rows;
+  int32_t cols = taosArrayGetSize(pNew->pDataBlock);
+  if (pOld->info.rows != rows || taosArrayGetSize(pOld->pDataBlock) != cols) return false;
+
+  for (int32_t col = 0; col < cols; ++col) {
+    const SColumnInfoData* pLeft = taosArrayGet(pOld->pDataBlock, col);
+    const SColumnInfoData* pRight = taosArrayGet(pNew->pDataBlock, col);
+    if (pLeft->info.type != pRight->info.type || pLeft->info.bytes != pRight->info.bytes) return false;
+    for (int32_t row = 0; row < rows; ++row) {
+      bool leftNull = colDataIsNull_s(pLeft, row);
+      if (leftNull != colDataIsNull_s(pRight, row)) return false;
+      if (leftNull) continue;
+      const char* pLeftData = colDataGetData(pLeft, row);
+      const char* pRightData = colDataGetData(pRight, row);
+      size_t bytes = pLeft->info.bytes;
+      if (IS_VAR_DATA_TYPE(pLeft->info.type)) {
+        bytes = varDataTLen(pLeftData);
+        if (bytes != varDataTLen(pRightData)) return false;
+      }
+      if (memcmp(pLeftData, pRightData, bytes) != 0) return false;
+    }
+  }
+  return true;
+}
+
 int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator) {
   int32_t                    code = TSDB_CODE_SUCCESS;
   int32_t                    line = 0;
@@ -6717,10 +6765,28 @@ int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator) {
   int32_t                    matchedRows = 0;
   int32_t                    sampleRows = 0;
   char                       sampleBuf[512] = {0};
+  int32_t                    targetVg = 0;
+  bool                       reuseRoot = false;
+  bool                       rootRead = false;
+
+  if ((pInfo->qType == DYN_QTYPE_VTB_SCAN || pInfo->qType == DYN_QTYPE_VTB_AGG) &&
+      pVtbScan->isSuperTable && pVtbScan->dynTbUid != 0 && pTaskInfo->pStreamRuntimeInfo != NULL) {
+    const SStreamRuntimeFuncInfo* pRuntime = GET_STM_RTINFO(pTaskInfo);
+    if (!pRuntime->isMultiGroupCalc) {
+      for (int32_t i = 0; i < taosArrayGetSize(pRuntime->pStreamPartColVals); ++i) {
+        const SStreamGroupValue* pValue = taosArrayGet(pRuntime->pStreamPartColVals, i);
+        if (pValue != NULL && !pValue->isNull && pValue->isTbname && pValue->uid == pVtbScan->dynTbUid) {
+          targetVg = pValue->vgId;
+          reuseRoot = targetVg > 0 && pInfo->qType == DYN_QTYPE_VTB_SCAN &&
+                      taosArrayGetSize(pRuntime->pStreamPesudoFuncVals) > 1;
+          break;
+        }
+      }
+    }
+  }
 
   taosHashClear(pVtbScan->resolvedColRefMap);
-  pVtbScan->childTableMap = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
-  QUERY_CHECK_NULL(pVtbScan->childTableMap, code, line, _return, terrno)
+  if (!reuseRoot && pVtbScan->pStreamRootVcCols != NULL) clearVtableRootRefs(pVtbScan);
 
   if (pInfo->qType == DYN_QTYPE_VTB_AGG || pInfo->qType == DYN_QTYPE_VTB_INTERVAL) {
     pVtbScan->otbNameToOtbInfoMap = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
@@ -6744,10 +6810,34 @@ int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator) {
 
   while (true) {
     SSDataBlock *pChildInfo = NULL;
-    code = dynFetchInitialSysScanBlock(pSystableScanOp, &sysScanBootstrapped, &pChildInfo);
+    code = dynFetchInitialSysScanBlock(pSystableScanOp, targetVg, &sysScanBootstrapped, &pChildInfo);
     QUERY_CHECK_CODE(code, line, _return);
     if (pChildInfo == NULL) {
       break;
+    }
+    if (!rootRead && pVtbScan->pStreamRootVcCols != NULL) {
+      if (streamVtableRootRefsMatch(pVtbScan->pStreamRootVcCols, pChildInfo)) {
+        rootRead = true;
+        qDebug("%s reused stream vtable root references, uid:%" PRIu64, GET_TASKID(pTaskInfo), pVtbScan->dynTbUid);
+        continue;
+      }
+      clearVtableRootRefs(pVtbScan);
+    }
+    if (!rootRead && reuseRoot) {
+      int32_t cacheCode = createOneDataBlock(pChildInfo, true, &pVtbScan->pStreamRootVcCols);
+      if (cacheCode != TSDB_CODE_SUCCESS) {
+        qDebug("%s skipped caching stream vtable root references, uid:%" PRIu64 ", code:%s",
+               GET_TASKID(pTaskInfo), pVtbScan->dynTbUid, tstrerror(cacheCode));
+      }
+    } else if (rootRead) {
+      blockDataDestroy(pVtbScan->pStreamRootVcCols);
+      pVtbScan->pStreamRootVcCols = NULL;
+    }
+    rootRead = true;
+    if (pVtbScan->childTableMap == NULL) {
+      pVtbScan->childTableMap =
+          taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
+      QUERY_CHECK_NULL(pVtbScan->childTableMap, code, line, _return, terrno);
     }
     SColumnInfoData *pTableNameCol = taosArrayGet(pChildInfo->pDataBlock, 0);
     SColumnInfoData *pStbNameCol = taosArrayGet(pChildInfo->pDataBlock, 1);
@@ -6845,6 +6935,8 @@ int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator) {
     }
   }
 
+  if (!rootRead && pVtbScan->pStreamRootVcCols != NULL) clearVtableRootRefs(pVtbScan);
+
   if (0 == taosArrayGetSize(pVtbScan->childTableList) && scannedRows > 0) {
     qDebug("vtable sysscan matched no child table, expect=%s.%s qType=%d super=%d scannedRows=%d samples=%s",
            pInfo->vtbScan.dbName, pInfo->vtbScan.tbName, pInfo->qType, pVtbScan->isSuperTable, scannedRows,
@@ -6860,6 +6952,18 @@ int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator) {
 
   code = fetchVtbColConds(pOperator);
   QUERY_CHECK_CODE(code, line, _return);
+
+  if (pVtbScan->pStreamRootVcCols != NULL && taosArrayGetSize(pVtbScan->childTableList) == 1) {
+    SArray* pRefs = taosArrayGetP(pVtbScan->childTableList, 0);
+    for (int32_t i = 0; i < taosArrayGetSize(pRefs); ++i) {
+      const SColRefInfo* pRef = taosArrayGet(pRefs, i);
+      if (pRef->referenceUid != 0 || pRef->extRefType != VCTB_SOURCE_LOCAL) {
+        blockDataDestroy(pVtbScan->pStreamRootVcCols);
+        pVtbScan->pStreamRootVcCols = NULL;
+        break;
+      }
+    }
+  }
 
   if ((pInfo->qType == DYN_QTYPE_VTB_SCAN || pInfo->qType == DYN_QTYPE_VTB_AGG) &&
       pTaskInfo->pStreamRuntimeInfo != NULL) {
@@ -6924,7 +7028,7 @@ int32_t buildVirtualNormalChildTableScanChildTableMap(SOperatorInfo* pOperator) 
 
   while (true) {
     SSDataBlock *pTableInfo = NULL;
-    code = dynFetchInitialSysScanBlock(pSystableScanOp, &sysScanBootstrapped, &pTableInfo);
+    code = dynFetchInitialSysScanBlock(pSystableScanOp, 0, &sysScanBootstrapped, &pTableInfo);
     QUERY_CHECK_CODE(code, line, _return);
     if (pTableInfo == NULL) {
       break;
@@ -7156,20 +7260,25 @@ int32_t virtualTableScanGetNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
   SVtbScanDynCtrlInfo*       pVtbScan = (SVtbScanDynCtrlInfo*)&pInfo->vtbScan;
   SOperatorInfo*             pVtbScanOp = pOperator->pDownstream[0];
 
-  pVtbScan->otbNameToOtbInfoMap = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
-  QUERY_CHECK_NULL(pVtbScan->otbNameToOtbInfoMap, code, line, _return, terrno)
-  taosHashSetFreeFp(pVtbScan->otbNameToOtbInfoMap, destroySOrgTbInfo);
-  pVtbScan->foreignSourceMap = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
-  QUERY_CHECK_NULL(pVtbScan->foreignSourceMap, code, line, _return, terrno)
-  taosHashSetFreeFp(pVtbScan->foreignSourceMap, destroyForeignSourceInfoInExecutor);
-
   while (true) {
     if (pVtbScan->curTableIdx == pVtbScan->lastTableIdx) {
       code = pVtbScanOp->fpSet.getNextFn(pVtbScanOp, pRes);
       QUERY_CHECK_CODE(code, line, _return);
     } else {
-      taosHashClear(pVtbScan->otbNameToOtbInfoMap);
-      taosHashClear(pVtbScan->foreignSourceMap);
+      if (pVtbScan->otbNameToOtbInfoMap == NULL) {
+        pVtbScan->otbNameToOtbInfoMap =
+            taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
+        QUERY_CHECK_NULL(pVtbScan->otbNameToOtbInfoMap, code, line, _return, terrno);
+        taosHashSetFreeFp(pVtbScan->otbNameToOtbInfoMap, destroySOrgTbInfo);
+      }
+      if (pVtbScan->foreignSourceMap == NULL) {
+        pVtbScan->foreignSourceMap =
+            taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
+        QUERY_CHECK_NULL(pVtbScan->foreignSourceMap, code, line, _return, terrno);
+        taosHashSetFreeFp(pVtbScan->foreignSourceMap, destroyForeignSourceInfoInExecutor);
+        qDebug("%s initialized reusable virtual scan source maps", GET_TASKID(pOperator->pTaskInfo));
+      }
+
       SArray* pColRefInfo = NULL;
       if (pVtbScan->isSuperTable) {
         pColRefInfo = (SArray*)taosArrayGetP(pVtbScan->childTableList, pVtbScan->curTableIdx);
@@ -7182,7 +7291,8 @@ int32_t virtualTableScanGetNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
       tb_uid_t  uid = 0;
       int32_t   vgId = 0;
       SHashObj* refMap = NULL;
-      code = virtualTableScanProcessColRefInfo(pOperator, pColRefInfo, &uid, &vgId, &refMap);
+      bool groupRefSlots = taosArrayGetSize(pVtbScan->readColList) > 1;
+      code = virtualTableScanProcessColRefInfo(pOperator, pColRefInfo, &uid, &vgId, groupRefSlots ? &refMap : NULL);
       QUERY_CHECK_CODE(code, line, _return);
 
       qDebug("virtual table scan process subtable idx:%d uid:%" PRIu64 " vgId:%d", pVtbScan->curTableIdx, uid, vgId);
@@ -7192,6 +7302,8 @@ int32_t virtualTableScanGetNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
 
       code = virtualTableScanBuildDownStreamOpParam(pOperator, uid, vgId);
       QUERY_CHECK_CODE(code, line, _return);
+      taosHashClear(pVtbScan->otbNameToOtbInfoMap);
+      taosHashClear(pVtbScan->foreignSourceMap);
 
       const char* vtbChildName = NULL;
       size_t      vtbChildNameLen = 0;
@@ -7288,11 +7400,9 @@ _return:
     freeOperatorParam(pVtbScan->vtbScanParam, OP_GET_PARAM);
     pVtbScan->vtbScanParam = NULL;
   }
-  taosHashCleanup(pVtbScan->otbNameToOtbInfoMap);
-  pVtbScan->otbNameToOtbInfoMap = NULL;
-  taosHashCleanup(pVtbScan->foreignSourceMap);
-  pVtbScan->foreignSourceMap = NULL;
   if (code) {
+    taosHashClear(pVtbScan->otbNameToOtbInfoMap);
+    taosHashClear(pVtbScan->foreignSourceMap);
     qError("%s failed since %s, line %d", __func__, tstrerror(code), line);
   }
   return code;
@@ -8448,12 +8558,13 @@ static int32_t resetDynQueryCtrlOperState(SOperatorInfo* pOper) {
       cleanupVtbRefResolveCtx(pVtbScan);
       taosHashClear(pVtbScan->extTableMetaCache);
       
-      if (pVtbScan->otbNameToOtbInfoMap) {
+      if (pDyn->qType == DYN_QTYPE_VTB_SCAN) {
+        taosHashClear(pVtbScan->otbNameToOtbInfoMap);
+        taosHashClear(pVtbScan->foreignSourceMap);
+      } else {
         taosHashSetFreeFp(pVtbScan->otbNameToOtbInfoMap, destroySOrgTbInfo);
         taosHashCleanup(pVtbScan->otbNameToOtbInfoMap);
         pVtbScan->otbNameToOtbInfoMap = NULL;
-      }
-      if (pVtbScan->foreignSourceMap) {
         taosHashSetFreeFp(pVtbScan->foreignSourceMap, destroyForeignSourceInfoInExecutor);
         taosHashCleanup(pVtbScan->foreignSourceMap);
         pVtbScan->foreignSourceMap = NULL;
@@ -8466,14 +8577,10 @@ static int32_t resetDynQueryCtrlOperState(SOperatorInfo* pOper) {
         taosArrayDestroyEx(pVtbScan->colRefInfo, destroyColRefInfo);
         pVtbScan->colRefInfo = NULL;
       }
-      if (pVtbScan->childTableMap) {
-        taosHashCleanup(pVtbScan->childTableMap);
-        pVtbScan->childTableMap = NULL;
+      if (pVtbScan->pStreamRootVcCols == NULL || pTaskInfo->pStreamRuntimeInfo == NULL ||
+          !pTaskInfo->pStreamRuntimeInfo->keepVtableRootRefsOnReset) {
+        clearVtableRootRefs(pVtbScan);
       }
-      if (pVtbScan->childTableList) {
-        taosArrayClearEx(pVtbScan->childTableList, destroyColRefArray);
-      }
-      taosArrayClear(pVtbScan->childTableNames);
       if (pVtbScan->resolvedColRefMap) {
         taosHashClear(pVtbScan->resolvedColRefMap);
       }

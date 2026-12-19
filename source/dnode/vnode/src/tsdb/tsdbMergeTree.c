@@ -126,11 +126,13 @@ void destroySttBlockLoadInfo(SSttBlockLoadInfo *pLoadInfo) {
   pLoadInfo->currentLoadBlockIndex = 1;
 
   SBlockDataInfo *pInfo = &pLoadInfo->blockData[0];
+  tsdbSttFileReleaseScanBlock(pInfo);
   tBlockDataDestroy(&pInfo->data);
   pInfo->sttBlockIndex = -1;
   pInfo->pin = false;
 
   pInfo = &pLoadInfo->blockData[1];
+  tsdbSttFileReleaseScanBlock(pInfo);
   tBlockDataDestroy(&pInfo->data);
   pInfo->sttBlockIndex = -1;
   pInfo->pin = false;
@@ -203,6 +205,7 @@ int32_t resetSttBlockReaderForGroup(SArray *pLDataIterArray) {
         pInfo->currentLoadBlockIndex = 1;
         for (int32_t k = 0; k < 2; ++k) {
           SBlockDataInfo *pSlot = &pInfo->blockData[k];
+          tsdbSttFileReleaseScanBlock(pSlot);
           tBlockDataDestroy(&pSlot->data);
           memset(pSlot, 0, sizeof(*pSlot));
           pSlot->sttBlockIndex = -1;
@@ -226,6 +229,10 @@ static void updateBlockLoadSlot(SSttBlockLoadInfo *pLoadInfo) {
   pLoadInfo->currentLoadBlockIndex = nextSlotIndex;
 }
 
+static SBlockData *getSttScanBlockData(SBlockDataInfo *pSlot) {
+  return pSlot->pSharedData != NULL ? pSlot->pSharedData : &pSlot->data;
+}
+
 static int32_t loadLastBlock(SLDataIter *pIter, const char *idStr, SBlockData **pResBlock) {
   if (pResBlock != NULL) {
     *pResBlock = NULL;
@@ -242,7 +249,7 @@ static int32_t loadLastBlock(SLDataIter *pIter, const char *idStr, SBlockData **
       pInfo->currentLoadBlockIndex = 0;
     }
 
-    *pResBlock = &pInfo->blockData[0].data;
+    *pResBlock = getSttScanBlockData(&pInfo->blockData[0]);
     return code;
   }
 
@@ -254,7 +261,7 @@ static int32_t loadLastBlock(SLDataIter *pIter, const char *idStr, SBlockData **
       pInfo->currentLoadBlockIndex = 1;
     }
 
-    *pResBlock = &pInfo->blockData[1].data;
+    *pResBlock = getSttScanBlockData(&pInfo->blockData[1]);
     return code;
   }
 
@@ -265,31 +272,36 @@ static int32_t loadLastBlock(SLDataIter *pIter, const char *idStr, SBlockData **
   updateBlockLoadSlot(pInfo);
   int64_t st = taosGetTimestampUs();
 
-  SBlockData *pBlock = &pInfo->blockData[pInfo->currentLoadBlockIndex].data;
-  code = tsdbSttFileReadBlockDataByColumn(pIter->pReader, pIter->pSttBlk, pBlock, pInfo->pSchema, &pInfo->colIds[1],
-                                          pInfo->numOfCols - 1);
+  SBlockDataInfo *pSlot = &pInfo->blockData[pInfo->currentLoadBlockIndex];
+  pSlot->sttBlockIndex = -1;
+  bool cacheHit = false;
+  code = tsdbSttFileLoadScanBlock(pIter->pReader, pIter->pSttBlk, pSlot, pInfo->pSchema, &pInfo->colIds[1],
+                                 pInfo->numOfCols - 1, pInfo->shareDataBlocks, &cacheHit);
   if (code != TSDB_CODE_SUCCESS) {
     return code;
   }
 
+  SBlockData *pBlock = getSttScanBlockData(pSlot);
   double el = (taosGetTimestampUs() - st) / 1000.0;
   pInfo->cost.blockElapsedTime += el;
-  pInfo->cost.loadBlocks += 1;
+  pInfo->cost.loadBlocks += !cacheHit;
 
   tsdbDebug("read stt block, total load:%" PRId64 ", trigger by uid:%" PRIu64 ", stt-fileVer:%" PRId64
-            ", last block index:%d, entry:%d, rows:%d, uidRange:%" PRId64 "-%" PRId64 " tsRange:%" PRId64 "-%" PRId64
+            ", last block index:%d, entry:%d, cacheHit:%d, rows:%d, uidRange:%" PRId64 "-%" PRId64
+            " tsRange:%" PRId64 "-%" PRId64
             " %p, elapsed time:%.2f ms, %s",
-            pInfo->cost.loadBlocks, pIter->uid, pIter->cid, pIter->iSttBlk, pInfo->currentLoadBlockIndex, pBlock->nRow,
+            pInfo->cost.loadBlocks, pIter->uid, pIter->cid, pIter->iSttBlk, pInfo->currentLoadBlockIndex, cacheHit,
+            pBlock->nRow,
             pIter->pSttBlk->minUid, pIter->pSttBlk->maxUid, pIter->pSttBlk->minKey, pIter->pSttBlk->maxKey, pBlock, el,
             idStr);
 
-  pInfo->blockData[pInfo->currentLoadBlockIndex].sttBlockIndex = pIter->iSttBlk;
-  pIter->iRow = (pIter->backward) ? pInfo->blockData[pInfo->currentLoadBlockIndex].data.nRow : -1;
+  pSlot->sttBlockIndex = pIter->iSttBlk;
+  pIter->iRow = pIter->backward ? pBlock->nRow : -1;
 
   tsdbDebug("last block index list:%d, %d, rowIndex:%d %s", pInfo->blockData[0].sttBlockIndex,
             pInfo->blockData[1].sttBlockIndex, pIter->iRow, idStr);
 
-  *pResBlock = &pInfo->blockData[pInfo->currentLoadBlockIndex].data;
+  *pResBlock = pBlock;
   return code;
 }
 
@@ -736,6 +748,7 @@ int32_t tLDataIterOpen2(SLDataIter *pIter, SSttFileReader *pSttFileReader, int32
   pBlockLoadInfo->pSchema = pConf->pSchema;
   pBlockLoadInfo->colIds = pConf->pCols;
   pBlockLoadInfo->numOfCols = pConf->numOfCols;
+  pBlockLoadInfo->shareDataBlocks = pConf->cacheStatis;
 
   // open stt file failed, ignore and continue
   if (pIter->pReader == NULL) {

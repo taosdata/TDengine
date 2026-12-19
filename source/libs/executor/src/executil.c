@@ -5885,6 +5885,7 @@ int32_t initQueryTableDataCondWithColArray(SQueryTableDataCond* pCond, SQueryTab
   pCond->endVersion = -1;
   pCond->skipRollup = true;
   pCond->notLoadData = false;
+  pCond->cacheSttStatis = readHandle != NULL && readHandle->cacheSttStatis;
 
   for (int32_t i = 0; i < numOfCandidates; ++i) {
     SColIdPair* pColPair = taosArrayGet(colArray, i);
@@ -7246,11 +7247,101 @@ int32_t createPreparedScanTableListInfo(SScanPhysiNode* pScanNode, SNodeList* pG
   return TSDB_CODE_SUCCESS;
 }
 
+typedef struct {
+  const SStreamRuntimeFuncInfo* pRuntime;
+  bool                         hasGroupPlaceholder;
+  bool                         canBind;
+} SVcColsTagBinding;
+
+static EDealRes checkVcColsTagBinding(SNode* pNode, void* pContext) {
+  if (nodeType(pNode) != QUERY_NODE_FUNCTION ||
+      ((SFunctionNode*)pNode)->funcType != FUNCTION_TYPE_PLACEHOLDER_COLUMN) {
+    return DEAL_RES_CONTINUE;
+  }
+  SVcColsTagBinding* pBinding = pContext;
+  pBinding->hasGroupPlaceholder = true;
+  const SFunctionNode* pFunction = (const SFunctionNode*)pNode;
+  const SNode* pValue = nodesListGetNode(pFunction->pParameterList, 0);
+  const SNode* pIndex = nodesListGetNode(pFunction->pParameterList, 1);
+  if (pBinding->pRuntime->isMultiGroupCalc || pValue == NULL || nodeType(pValue) != QUERY_NODE_VALUE ||
+      pIndex == NULL || nodeType(pIndex) != QUERY_NODE_VALUE) {
+    pBinding->canBind = false;
+    return DEAL_RES_END;
+  }
+  int64_t index = ((const SValueNode*)pIndex)->datum.i;
+  if (index <= 0 || index > taosArrayGetSize(pBinding->pRuntime->pStreamPartColVals)) {
+    pBinding->canBind = false;
+    return DEAL_RES_END;
+  }
+  const SStreamGroupValue* pGroupValue = taosArrayGet(pBinding->pRuntime->pStreamPartColVals, index - 1);
+  if (pGroupValue == NULL || pGroupValue->isNull ||
+      pGroupValue->data.type != ((const SValueNode*)pValue)->node.resType.type) {
+    pBinding->canBind = false;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t bindVcColsTagCondition(const SStreamRuntimeFuncInfo* pRuntime, SNode** ppCond) {
+  SNode* pCond = *ppCond;
+  if (nodeType(pCond) == QUERY_NODE_LOGIC_CONDITION &&
+      ((SLogicConditionNode*)pCond)->condType == LOGIC_COND_TYPE_AND) {
+    SNodeList* pList = ((SLogicConditionNode*)pCond)->pParameterList;
+    SListCell* pCell = pList->pHead;
+    while (pCell != NULL) {
+      int32_t code = bindVcColsTagCondition(pRuntime, &pCell->pNode);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      pCell = pCell->pNode == NULL ? nodesListErase(pList, pCell) : pCell->pNext;
+    }
+    if (LIST_LENGTH(pList) <= 1) {
+      *ppCond = nodesListGetNode(pList, 0);
+      nodesClearList(pList);
+      ((SLogicConditionNode*)pCond)->pParameterList = NULL;
+      nodesDestroyNode(pCond);
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SVcColsTagBinding binding = {.pRuntime = pRuntime, .canBind = true};
+  nodesWalkExpr(pCond, checkVcColsTagBinding, &binding);
+  if (!binding.hasGroupPlaceholder) return TSDB_CODE_SUCCESS;
+  if (!binding.canBind) {
+    nodesDestroyNode(pCond);
+    *ppCond = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
+  PlaceHolderContext context = {.pStreamRuntimeInfo = (SStreamRuntimeFuncInfo*)pRuntime};
+  nodesRewriteExpr(ppCond, replacePlaceHolderColumn, &context);
+  return context.code;
+}
+
 int32_t createScanTableListInfo(SScanPhysiNode* pScanNode, SNodeList* pGroupTags, bool groupSort, SReadHandle* pHandle,
                                 STableListInfo* pTableListInfo, SNode* pTagCond, SNode* pTagIndexCond,
                                 SExecTaskInfo* pTaskInfo, SHashObj* groupIdMap) {
-  return createPreparedScanTableListInfo(pScanNode, pGroupTags, groupSort, pHandle, pTableListInfo, pTagCond,
-                                         pTagIndexCond, pTaskInfo, groupIdMap, NULL);
+  SNode*  pBoundCond = NULL;
+  bool    bindTagCond = false;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pTagCond != NULL && pTaskInfo->pStreamRuntimeInfo != NULL && pScanNode->virtualStableScan &&
+      pScanNode->tableName.type == TSDB_TABLE_NAME_T &&
+      strcmp(tNameGetTableName(&pScanNode->tableName), TSDB_INS_TABLE_VC_COLS) == 0) {
+    const SStreamRuntimeFuncInfo* pRuntime = GET_STM_RTINFO(pTaskInfo);
+    SVcColsTagBinding binding = {.pRuntime = pRuntime, .canBind = true};
+    nodesWalkExpr(pTagCond, checkVcColsTagBinding, &binding);
+    bindTagCond = binding.hasGroupPlaceholder;
+    if (bindTagCond) {
+      code = nodesCloneNode(pTagCond, &pBoundCond);
+      if (code == TSDB_CODE_SUCCESS) code = bindVcColsTagCondition(pRuntime, &pBoundCond);
+      qDebug("%s bind vc_cols tag conditions, suid:%" PRIu64 ", retained:%d, code:%d",
+             GET_TASKID(pTaskInfo), pScanNode->suid, pBoundCond != NULL, code);
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = createPreparedScanTableListInfo(pScanNode, pGroupTags, groupSort, pHandle, pTableListInfo,
+                                           bindTagCond ? pBoundCond : pTagCond, pTagIndexCond, pTaskInfo,
+                                           groupIdMap, NULL);
+  }
+  nodesDestroyNode(pBoundCond);
+  return code;
 }
 
 char* getStreamOpName(uint16_t opType) {
