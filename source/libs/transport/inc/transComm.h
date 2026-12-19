@@ -123,11 +123,6 @@ typedef SRpcCtxVal     STransCtxVal;
 typedef SRpcInfo       STrans;
 typedef SRpcConnInfo   STransHandleInfo;
 
-typedef struct {
-  tsem_t*   sem;
-  STransMsg pMsg;
-} STransReqWithSem;
-
 // ref mgt handle
 typedef struct SExHandle {
   void*    handle;
@@ -146,6 +141,11 @@ typedef struct {
   tsem2_t*   pSem;
   int8_t     inited;
   SRWLatch   latch;
+#ifdef TD_ASTRA_RPC
+  int64_t    seq;
+  tmsg_t     requestType;
+  int8_t     completed;
+#endif
 } STransSyncMsg;
 
 /*convet from fqdn to ip */
@@ -374,6 +374,7 @@ int32_t transDoCrcCheck(char* buf, int32_t len);
 #endif
 
 #ifdef TD_ASTRA_RPC
+void    transAstraReleaseTaskContext(STrans* inst, int64_t qid);
 int32_t transSendRequest(void* pInit, const SEpSet* pEpSet, STransMsg* pReq, STransCtx* pCtx);
 int32_t transSendRecv(void* pInit, const SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp);
 int32_t transSendRecvWithTimeout(void* pInit, SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp, int8_t* epUpdated,

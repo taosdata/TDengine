@@ -506,7 +506,7 @@ static int32_t ctgSetResolvedVStbColRef(int32_t numOfColRefs, SRefColInfo* pColR
 static int32_t ctgSetReferenceRouting(SCtgJob* pJob, const SName* pName, STableMeta* pMeta) {
   if (pMeta->referenceExt.nReferences == 0) return TSDB_CODE_SUCCESS;
   SVgroupInfo group = {0};
-  CTG_ERR_RET(catalogGetTableHashVgroup(pJob->pCtg, &pJob->conn, pName, &group));
+  CTG_ERR_RET(ctgGetTbHashVgroup(pJob->pCtg, &pJob->conn, pName, &group, NULL));
   for (int32_t i = 0; i < pMeta->numOfColRefs; ++i) {
     SColRef* pRef = &pMeta->colRef[i];
     if (tVtableReferenceForColumn(&pMeta->referenceExt, pRef->id) == NULL) continue;
@@ -2554,13 +2554,14 @@ int32_t ctgInitJob(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob** job, const
     CTG_ERR_JRET(ctgInitTask(pJob, CTG_TASK_GET_EXT_SOURCE, sourceName, NULL));
   }
 
-  pJob->refId = taosAddRef(gCtgMgmt.jobPool, pJob);
+  pJob->refPool = gCtgMgmt.jobPool;
+  pJob->refId = taosAddRef(pJob->refPool, pJob);
   if (pJob->refId < 0) {
     ctgError("add job to ref failed, error:%s", tstrerror(terrno));
     CTG_ERR_JRET(terrno);
   }
 
-  void* p = taosAcquireRef(gCtgMgmt.jobPool, pJob->refId);
+  void* p = taosAcquireRef(pJob->refPool, pJob->refId);
   if (NULL == p) {
     ctgError("acquire job from ref failed, refId:%" PRId64 ", error:%s", pJob->refId, tstrerror(terrno));
     CTG_ERR_JRET(terrno);
@@ -2972,6 +2973,7 @@ int32_t ctgDumpVStbRefDbsRes(SCtgTask* pTask) {
   if (NULL == taosArrayPush(pJob->jobRes.pVStbRefDbs, &res)) {
     CTG_ERR_RET(terrno);
   }
+  pTask->res = NULL;  // jobRes owns this completed leaf from this point on.
 
   return TSDB_CODE_SUCCESS;
 }
@@ -3166,7 +3168,7 @@ int32_t ctgCallUserCb(void* param) {
   qDebug("QID:0x%" PRIx64 ", catalog end to call user cb", pJob->queryId);
 
   int64_t refId = pJob->refId;
-  int32_t code = taosRemoveRef(gCtgMgmt.jobPool, refId);
+  int32_t code = taosRemoveRef(pJob->refPool, refId);
   if (code) {
     qError("QID:0x%" PRIx64 ", job:0x%" PRIx64 ", remove catalog job from jobPool failed, error:%s", pJob->queryId, refId,
            tstrerror(code));
@@ -3230,12 +3232,9 @@ _return:
 
   ctgUpdateJobErrCode(pJob, rspCode);
 
-  int32_t newCode = taosAsyncExec(ctgCallUserCb, pJob, NULL);
-  if (TSDB_CODE_SUCCESS != newCode) {
-    (void)ctgCallUserCb(pJob);
-    if (TSDB_CODE_SUCCESS == code) {
-      code = newCode;
-    }
+  if (!pJob->syncBatches && taosAsyncExec(ctgCallUserCb, pJob, NULL) != 0) {
+    // The outer catalog entry will deliver this callback after releasing its read lock.
+    atomic_store_8(&pJob->inlineCallback, 1);
   }
 
   CTG_RET(code);
@@ -7404,10 +7403,8 @@ int32_t ctgLaunchJob(SCtgJob* pJob) {
     qDebug("QID:0x%" PRIx64 ", job:0x%" PRIx64 ", catalog call user callback with rsp %s", pJob->queryId,
            pJob->refId, tstrerror(pJob->jobResCode));
 
-    int32_t cbCode = taosAsyncExec(ctgCallUserCb, pJob, NULL);
-    if (TSDB_CODE_SUCCESS != cbCode) {
-      (void)ctgCallUserCb(pJob);
-      CTG_ERR_RET(cbCode);
+    if (!pJob->syncBatches && taosAsyncExec(ctgCallUserCb, pJob, NULL) != 0) {
+      atomic_store_8(&pJob->inlineCallback, 1);
     }
 #if CTG_BATCH_FETCH
   } else {

@@ -26,7 +26,7 @@ taosX data ingestion connectors connect to message queues, databases, and indust
 - [Common ingestion workflow](02-common-workflow.md)
 - [Data processing and modeling](03-processing-and-modeling/index.md): sample previews, message parsing, field processing, target mapping, and write errors.
 - [Message queues](04-messages/index.md): Kafka, Pulsar, MQTT, Sparkplug B.
-- [Databases](05-databases/index.md): relational databases, MongoDB, InfluxDB, OpenTSDB, and DM8 version boundaries.
+- [Databases](05-databases/index.md): relational databases, MongoDB, InfluxDB, OpenTSDB.
 - [Industrial data collection](06-industrial/index.md): OPC, PI, industrial historians, and gateway integrations explaining taosX's scope.
 - [File import](07-files/index.md): CSV, ORC, Parquet.
 - [Combined scenarios](08-scenarios/index.md): historical and real-time continuation and business cutover.

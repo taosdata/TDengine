@@ -1487,9 +1487,11 @@ typedef struct SStreamTriggerTask {
 
   // task info
   int32_t leaderSnodeId;
+  int32_t reloadCheckpointVersion;
   SRWLatch readerListLock;
   SArray *readerList;  // SArray<SStreamTaskAddr>
   SArray *runnerList;  // SArray<SStreamRunnerTarget>
+  SArray *pCalcReadVgIds;
 
   // virtual table info: old version, to be removed
   SSDataBlock *pVirDataBlock;
@@ -1553,10 +1555,18 @@ typedef struct SStreamTriggerTask {
 
   // runtime status
   volatile int8_t           checkpointSyncState;
+  volatile int64_t          reloadCheckpointRequestId;
   volatile int8_t           historyFinished;
   bool                     stateTrueForHistoryReplay;
   bool                     stateTrueForHistoryCheckpoint;
   volatile int8_t           realtimeStarted;
+  SRWLatch                  reloadAdmission;
+  int8_t                    reloadCheckpointRead;
+  int64_t                   reloadHandoffOperation;
+  int64_t                   reloadObservedOperation;
+  int64_t                   reloadObservedUntilNs;
+  int32_t                   parsedReloadVersion;
+  int32_t                   restoredReloadVersion;
   volatile int32_t          checkpointVersion;
   volatile int64_t          mgmtReqId;
   volatile int64_t          waitingMgmtReqId;
@@ -1642,7 +1652,9 @@ void        stTriggerTaskPrevTimeWindow(SStreamTriggerTask *pTask, STimeWindow *
 void        stTriggerTaskNextTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow);
 int32_t     stTriggerTaskDoGenCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t *pLen, int32_t version);
 int32_t     stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t len);
+int32_t     streamSyncStartupCheckpoint(SStreamTriggerTask *pTask, SEpSet *epSet);
 #ifdef BUILD_TEST
+bool stTriggerTestHandoffCheckpointDeferred(SStreamTriggerTask *task);
 int32_t stTriggerTestGenLegacyStateCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t *pLen, int32_t version);
 #endif
 int32_t     stTriggerTaskValidateExtHistory(const SStreamTriggerTask *pTask);

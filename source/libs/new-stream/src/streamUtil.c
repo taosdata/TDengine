@@ -345,7 +345,9 @@ static void* stmHbPinTask(SStreamTask* pTask) {
 
   SStreamTask* pOwner = NULL;
   void*        taskAddr = NULL;
-  if (streamAcquireTask(pTask->streamId, pTask->taskId, &pOwner, &taskAddr) != TSDB_CODE_SUCCESS) {
+  // A frozen Trigger still needs read-only heartbeat reporting so mnode can
+  // retire its original deployment after the handoff.
+  if (streamAcquireTaskForReload(pTask->streamId, pTask->taskId, &pOwner, &taskAddr) != TSDB_CODE_SUCCESS) {
     return NULL;
   }
   if (pOwner != pTask) {

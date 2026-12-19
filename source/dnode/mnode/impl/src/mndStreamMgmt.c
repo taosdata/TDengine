@@ -1506,6 +1506,35 @@ _exit:
   return code;
 }
 
+static int32_t msmCollectCalcReadVgroups(const SArray* pScans, SArray* pVgIds) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < taosArrayGetSize(pScans); ++i) {
+    const SStreamCalcScan* pScan = taosArrayGet(pScans, i);
+    if (pScan->readFromCache) {
+      continue;
+    }
+
+    SNode* pPlan = NULL;
+    code = nodesStringToNode(pScan->scanPlan, &pPlan);
+    const SPhysiNode* pRoot = pPlan != NULL && nodeType(pPlan) == QUERY_NODE_PHYSICAL_SUBPLAN
+                                 ? ((const SSubplan*)pPlan)->pNode
+                                 : NULL;
+    const bool usesTriggerTables = pRoot != NULL && nodeType(pRoot) == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN &&
+                                   ((const SScanPhysiNode*)pRoot)->useTriggerTableList;
+    nodesDestroyNode(pPlan);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (usesTriggerTables) continue;
+
+    for (int32_t j = 0; j < taosArrayGetSize(pScan->vgList); ++j) {
+      const int32_t* pVgId = taosArrayGet(pScan->vgList, j);
+      if (*pVgId > MNODE_HANDLE && taosArrayPush(pVgIds, pVgId) == NULL) return terrno;
+    }
+  }
+  taosArraySort(pVgIds, compareInt32Val);
+  taosArrayRemoveDuplicate(pVgIds, compareInt32Val, NULL);
+  return code;
+}
+
 int32_t msmBuildTriggerDeployInfo(SMnode* pMnode, SStmStatus* pInfo, SStmTaskDeploy* pDeploy, SStreamObj* pStream) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
@@ -1529,6 +1558,14 @@ int32_t msmBuildTriggerDeployInfo(SMnode* pMnode, SStmStatus* pInfo, SStmTaskDep
   pMsg->pNotifyAddrUrls = pInfo->pCreate->pNotifyAddrUrls;
   pMsg->notifyEventTypes = pStream->pCreate->notifyEventTypes;
   pMsg->addOptions = pStream->pCreate->addOptions;
+  if (pMsg->enableMultiGroupCalc && pMsg->isTriggerTblStb && !pMsg->isTriggerTblVirt &&
+      !STREAM_IS_REF_EXT_SOURCE(pStream->flags)) {
+    pMsg->pCalcReadVgIds = taosArrayInit(0, sizeof(int32_t));
+    TSDB_CHECK_NULL(pMsg->pCalcReadVgIds, code, lino, _exit, terrno);
+    TAOS_CHECK_EXIT(msmCollectCalcReadVgroups(pInfo->pCreate->calcScanPlanList, pMsg->pCalcReadVgIds));
+    mstsDebug("stream:%" PRIx64 " calc reads require %zu additional vgroups", streamId,
+              taosArrayGetSize(pMsg->pCalcReadVgIds));
+  }
   if (pStream->pCreate->tsmaId != 0) {
     BIT_FLAG_SET_MASK(pMsg->addOptions, STREAM_OPTION_TSMA);
   }
@@ -1597,6 +1634,7 @@ int32_t msmBuildTriggerDeployInfo(SMnode* pMnode, SStmStatus* pInfo, SStmTaskDep
   }
 
   pMsg->leaderSnodeId = pStream->mainSnodeId;
+  pMsg->reloadCheckpointVersion = atomic_load_32(&pStream->reloadCheckpointVersion);
   pMsg->streamName = pInfo->streamName;
   // The create-stream transaction already creates a fixed normal output table.
   pMsg->nodelayCreateSubtable = pStream->pCreate->nodelayCreateSubtable &&
@@ -1991,7 +2029,9 @@ static int32_t msmSelectBuildSnode(SStmGrpCtx* ctx, SStreamObj* stream, bool isS
   SStmDeployDraft* draft = ctx->draft;
   if (draft->preferredExtSnode > 0) return draft->preferredExtSnode;
 
-  bool      sample = STREAM_IS_REF_EXT_SOURCE(stream->flags) && draft->preferredExtSnode == 0;
+  bool      external = STREAM_IS_REF_EXT_SOURCE(stream->flags);
+  bool      requirePair = external && atomic_load_32(&stream->reloadCheckpointVersion) > 0;
+  bool      sample = external && !requirePair && draft->preferredExtSnode == 0;
   SHashObj* loads = sample ? msmCountExtStreamsBySnode(ctx->pMnode) : NULL;
   int32_t   node = 0;
   taosRLockLatch(&mStreamMgmt.runtimeLock);
@@ -2001,7 +2041,9 @@ static int32_t msmSelectBuildSnode(SStmGrpCtx* ctx, SStreamObj* stream, bool isS
       node = loads ? msmAssignSnodeIdLeastExtReader(ctx->pMnode, loads) : 0;
       draft->preferredExtSnode = node ? node : -1;
     }
-    if (!node) node = msmAssignTaskSnodeId(ctx->pMnode, stream, isStatic);
+    // Only the stream's assigned pair can synchronize its checkpoint.
+    if (!node) node = msmAssignTaskSnodeId(ctx->pMnode, stream, isStatic || requirePair);
+    if (requirePair && node > 0) draft->preferredExtSnode = node;
     taosWUnLockLatch(&mStreamMgmt.actionQLock);
   } else {
     terrno = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
@@ -2009,6 +2051,13 @@ static int32_t msmSelectBuildSnode(SStmGrpCtx* ctx, SStreamObj* stream, bool isS
   taosRUnLockLatch(&mStreamMgmt.runtimeLock);
   taosHashCleanup(loads);
   return node;
+}
+
+// The checkpoint owner remains the original main sNode. Only the deployed readers follow the Trigger.
+static int32_t msmExternalReaderNode(const SStmGrpCtx* ctx, SStreamObj* stream) {
+  // Full deployment selects the trigger first. Runner repair snapshots that same live trigger node.
+  if (atomic_load_32(&stream->reloadCheckpointVersion) > 0 && ctx->triggerNodeId > 0) return ctx->triggerNodeId;
+  return atomic_load_32(&stream->mainSnodeId);
 }
 
 static int32_t msmBuildTriggerTasks(SStmGrpCtx* pCtx, SStmStatus* pInfo, SStreamObj* pStream) {
@@ -2191,12 +2240,12 @@ static int32_t msmTDAddTrigReaderTasks(SStmGrpCtx* pCtx, SStmStatus* pInfo, SStr
 
       // External-source trigger readers are deployed on snode, not on a vgroup.
       // triggerTblVgId is set to 0 by the parser for EXT tables (no vgroup).
-      // Use mainSnodeId as nodeId so toDeployVgMap / vgroupMap are keyed on the
+      // Use the external reader node as nodeId so toDeployVgMap / vgroupMap are keyed on the
       // real snode ID that appears in the heartbeat's snodeId field.
       int32_t trigNodeId = pStream->pCreate->triggerTblVgId;
 #ifdef TD_ENTERPRISE
       if (pTrigExtSpec != NULL) {
-        trigNodeId = atomic_load_32(&pStream->mainSnodeId);
+        trigNodeId = msmExternalReaderNode(pCtx, pStream);
         mstsDebug("msmTDAddTrigReaderTasks: EXT trigger reader nodeId overridden "
                   "from triggerTblVgId(%d) to snodeId(%d)",
                   pStream->pCreate->triggerTblVgId, trigNodeId);
@@ -2211,7 +2260,7 @@ static int32_t msmTDAddTrigReaderTasks(SStmGrpCtx* pCtx, SStmStatus* pInfo, SStr
         pInfo->trigReaders = taosArrayInit_s(sizeof(SStmTaskStatus), 1);
         TSDB_CHECK_NULL(pInfo->trigReaders, code, lino, _exit, terrno);
         pState = taosArrayGet(pInfo->trigReaders, 0);
-        int32_t trigNodeId = atomic_load_32(&pStream->mainSnodeId);
+        int32_t trigNodeId = msmExternalReaderNode(pCtx, pStream);
         mstsDebug("msmTDAddTrigReaderTasks: EXT super-table trigger reader uses snodeId=%d for stream %" PRId64,
                   trigNodeId, streamId);
         TAOS_CHECK_EXIT(msmTDAddSingleTrigReader(pCtx, pState, trigNodeId, pInfo, streamId, pTrigExtSpec, false, pStream));
@@ -2538,8 +2587,8 @@ static int32_t msmBindScanTask(SStmGrpCtx* pCtx, SStreamObj* pStream, SSubplan* 
   } else if (SNODE_HANDLE == vgId) {
     // External-source calc reader: deployed on snode, not on a vgroup.
     // The planner sets vgId=SNODE_HANDLE as a sentinel; replace it with the
-    // stream's assigned mainSnodeId so the runner can reach the reader.
-    int32_t snodeId = atomic_load_32(&pStream->mainSnodeId);
+    // external reader's deployment node so the runner can reach it.
+    int32_t snodeId = msmExternalReaderNode(pCtx, pStream);
     addr.epset = mndGetDnodeEpsetById(pCtx->pMnode, snodeId);
     TAOS_CHECK_EXIT(msmRememberEndpoint(pCtx, SDB_DNODE, snodeId, &addr.epset));
     vgId = snodeId;  // reuse vgId so the generic addr.vgId assignment below is correct
@@ -2720,7 +2769,7 @@ static int32_t msmInitCalcReader(SStmGrpCtx* pCtx, SStmTaskStatus* pState, int32
   // Replace it with the real snodeId so toDeploySnodeMap can be keyed correctly
   // and the runner's exchange node gets the snode's epset.
   if (SNODE_HANDLE == nodeId && pExtSpec != NULL && pStream != NULL) {
-    nodeId = atomic_load_32(&pStream->mainSnodeId);
+    nodeId = msmExternalReaderNode(pCtx, pStream);
     mstsDebug("EXT calc reader: resolved SNODE_HANDLE to snodeId:%d for stream:%" PRId64, nodeId, streamId);
   }
 #endif
@@ -4193,6 +4242,7 @@ static void msmSnapshotStreamRow(SStreamObj* stream, SStreamObj* snapshot) {
   snapshot->flags = stream->flags;
   snapshot->createTime = stream->createTime;
   snapshot->mainSnodeId = stream->mainSnodeId;
+  snapshot->reloadCheckpointVersion = atomic_load_32(&stream->reloadCheckpointVersion);
   snapshot->pCreate = stream->pCreate;
   tstrncpy(snapshot->name, stream->name, sizeof(snapshot->name));
   taosRUnLockLatch(&stream->lock);
@@ -7761,7 +7811,10 @@ static int32_t msmDeployRequestedCalcReaders(SStmGrpCtx* ctx, SStmTaskStatusMsg*
                                    .runnerDeploys = live->runnerDeploys,
                                    .runnerReplica = atomic_load_32(&live->runnerReplica)};
   SStmDeployDraft      draft = {0};
-  SStmGrpCtx           build = {.pMnode = ctx->pMnode, .currTs = ctx->currTs, .draft = &draft};
+  SStmGrpCtx           build = {.pMnode = ctx->pMnode,
+                                .currTs = ctx->currTs,
+                                .draft = &draft,
+                                .triggerNodeId = live->triggerTask ? live->triggerTask->id.nodeId : 0};
   SStreamObj*          row = NULL;
   SStreamObj           stream = {0};
   SStmPlacementVersion placement = msmPlacementVersion(ctx->pMnode->pSdb);
@@ -8338,7 +8391,7 @@ static int32_t msmPublishSchemaReader(SStmGrpCtx* ctx, SStmTaskToDeployExt* entr
   return 0;
 }
 
-int32_t msmPublishExtOrigTblReader(SStmGrpCtx* pCtx, SStmStatus* pStatus, SStreamObj* pStream,
+int32_t msmPublishExtOrigTblReader(SStmGrpCtx* pCtx, SStmStatus* pStatus, SStreamObj* pStream, int32_t snodeId,
                                    const SStreamExtOrigTblReaderReq* pReq, SStmTaskToDeployExt* entry,
                                    SStmTaskStatus** slot, SStreamExtOrigTblReaderRsp* pRsp) {
   SStmTaskStatus* pReader = *slot;
@@ -8398,7 +8451,6 @@ int32_t msmPublishExtOrigTblReader(SStmGrpCtx* pCtx, SStmStatus* pStatus, SStrea
     goto _exit;
   }
 
-  int32_t snodeId = atomic_load_32(&pStream->mainSnodeId);
   if (snodeId <= 0) {
     code = TSDB_CODE_MND_STREAM_INTERNAL_ERROR;
     goto _exit;
@@ -8608,7 +8660,10 @@ static int32_t msmPinSchemaInput(SStmSchemaBatch* batch, SStmStatus* owner, SStr
   (void)atomic_add_fetch_32(&batch->input->refs, 1);
   batch->stream = stream;
   batch->streamId = task->streamId;
-  batch->snode = atomic_load_32(&stream->mainSnodeId);
+  // The checkpoint may have restored on the paired sNode. New dynamic readers
+  // must follow the live Trigger, while the stream row still tracks the main.
+  batch->snode = atomic_load_32(&stream->reloadCheckpointVersion) > 0 ? task->nodeId
+                                                                      : atomic_load_32(&stream->mainSnodeId);
   batch->placement = msmPlacementVersion(batch->mnode->pSdb);
   batch->epoch = mStreamMgmt.stat.activeTimes;
   batch->taskId = task->taskId;
@@ -8777,7 +8832,9 @@ static int32_t msmCommitExtReaderSchema(SStmGrpCtx* ctx, SStmTaskStatusMsg* task
   if (!live || (batch->publishing && live->pendingSchema != batch) || !msmSameBuildEpoch(batch->epoch) ||
       live->deployInput != batch->input || atomic_load_64(&live->buildVersion) != batch->buildVersion ||
       msmPublishedTaskGeneration(live) != batch->generation || batch->stream != stream ||
-      !msmReaderStreamIsCurrent(ctx->pMnode, stream, batch->snode)) {
+      !msmReaderStreamIsCurrent(ctx->pMnode, stream, atomic_load_32(&stream->mainSnodeId)) ||
+      batch->snode != (atomic_load_32(&stream->reloadCheckpointVersion) > 0 ? task->nodeId
+                                                                            : atomic_load_32(&stream->mainSnodeId))) {
     return TSDB_CODE_MND_STREAM_NOT_RUNNING;
   }
   msmRememberExtSchemaResult(live, schema);
@@ -8812,7 +8869,7 @@ static int32_t msmCommitExtReaderSchema(SStmGrpCtx* ctx, SStmTaskStatusMsg* task
   }
 
   size_t  before = taosArrayGetSize(ctx->pRsp->undeploy.taskList);
-  int32_t code = msmPublishExtOrigTblReader(ctx, live, stream, req, &schema->entry, slot, rsp);
+  int32_t code = msmPublishExtOrigTblReader(ctx, live, stream, batch->snode, req, &schema->entry, slot, rsp);
   if (code || !batch->publishing) return code;
   if (taosArrayGetSize(ctx->pRsp->undeploy.taskList) > before) {
     schema->replayUndeploy = *(SStreamTaskUndeploy*)taosArrayGetLast(ctx->pRsp->undeploy.taskList);
@@ -10280,7 +10337,9 @@ static bool msmCheckStreamAssign(SMnode *pMnode, void *pObj, void *p1, void *p2,
   // this callback already runs under that table's read lock, and the lock is not recursive.
   if (pStream->mainSnodeId == pSnode->id) {
     TSDB_CHECK_NULL(*ppRes, code, lino, _exit, TSDB_CODE_INVALID_PARA);
-    TSDB_CHECK_NULL(taosArrayPush(*ppRes, &pStream), code, lino, _exit, terrno);
+    SStreamSnodeReassign target = {.streamId = pStream->pCreate->streamId};
+    tstrncpy(target.name, pStream->name, sizeof(target.name));
+    TSDB_CHECK_NULL(taosArrayPush(*ppRes, &target), code, lino, _exit, terrno);
   }
 
   return true;
@@ -10303,7 +10362,7 @@ int32_t msmCheckSnodeReassign(SMnode *pMnode, SSnodeObj* pSnode, SArray** ppRes)
 
   // Initial capacity is only a hint. Querying the live size inside the traverse callback
   // deadlocks on the non-recursive SDB_STREAM read lock.
-  *ppRes = taosArrayInit(MND_STREAM_DEFAULT_NUM, POINTER_BYTES);
+  *ppRes = taosArrayInit(MND_STREAM_DEFAULT_NUM, sizeof(SStreamSnodeReassign));
   TSDB_CHECK_NULL(*ppRes, code, lino, _exit, terrno);
 
   sdbTraverse(pMnode->pSdb, SDB_STREAM, msmCheckStreamAssign, pSnode, ppRes, &code);

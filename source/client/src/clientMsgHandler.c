@@ -1946,6 +1946,8 @@ __async_send_cb_fn_t getMsgRspHandle(int32_t msgType) {
       return processAlterStbRsp;
     case TDMT_MND_SHOW_VARIABLES:
       return processShowVariablesRsp;
+    case TDMT_MND_RELOAD_STREAM:
+      return genericRspCallback;
     case TDMT_MND_COMPACT_DB:
       return processCompactDbRsp;
     case TDMT_MND_TRIM_DB:

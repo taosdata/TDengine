@@ -43,8 +43,6 @@ All tables describe ingestion in the source → TDengine direction. OPC DA, PI, 
 | InfluxDB | Time-range reading | taosX/Agent host; corresponding plugin, source-version authentication, and DBRP requirements. | Based on the network. | [InfluxDB](05-databases/08-influxdb.md) |
 | OpenTSDB | Metric time ranges | taosX/Agent host; source query service and access requirements. | Based on the network. | [OpenTSDB](05-databases/09-opentsdb.md) |
 
-Before using DM8, confirm the accompanying delivery, then configure it. See [DM8](05-databases/04-dm8.md).
-
 ## 3. Industrial collection {#industrial-collection}
 
 | Connector | Reading method | Execution location and dependencies | Proxy selection | Guide |
