@@ -1544,6 +1544,47 @@ int32_t getTargetMetaImpl(SParseContext* pParCxt, SParseMetaCache* pMetaCache, c
   return code;
 }
 
+typedef struct SReloadVstRefs {
+  SSHashObj* tables;
+  int32_t    code;
+} SReloadVstRefs;
+
+static void freeReloadVstRefs(void* data) { catalogFreeMetaData(data); }
+
+static int32_t getTranslationVstRefs(STranslateContext* ctx, const SName* name, SArray** refs) {
+  SReloadVstRefs* lookup = ctx->pParseCxt->reloadVstRefs;
+  int32_t code = getVStbRefDbsFromCache(ctx->pMetaCache, name, refs);
+  if (!lookup || code != TSDB_CODE_PAR_TABLE_NOT_EXIST) return code;
+  if (lookup->code) return lookup->code;
+
+  // TIME_ALIGN can defer a missing source. Keep that result separate from strict lookups.
+  char key[1 + TSDB_TABLE_FNAME_LEN] = {ctx->streamTimeAlignInput};
+  code = tNameExtractFullName(name, key + 1);
+  if (!code) {
+    size_t keyLen = 1 + strlen(key + 1);
+    SMetaData* cached = tSimpleHashGet(lookup->tables, key, keyLen);
+    if (!cached) {
+      SRequestConnInfo conn = {0};
+      parseCxtToConnInfo(ctx->pParseCxt, &conn);
+      SCatalogReq req = {.pVStbRefDbs = taosArrayFromList(name, 1, sizeof(*name)),
+                         .deferMissingVtableSources = ctx->streamTimeAlignInput};
+      SMetaData meta = {0};
+      code = req.pVStbRefDbs ? catalogGetVStbRefsSync(ctx->pParseCxt->pCatalog, &conn, &req, &meta.pVStbRefDbs) : terrno;
+      taosArrayDestroy(req.pVStbRefDbs);
+      if (!code) code = tSimpleHashPut(lookup->tables, key, keyLen, &meta, sizeof(meta));
+      if (code) {
+        catalogFreeMetaData(&meta);
+      } else {
+        cached = tSimpleHashGet(lookup->tables, key, keyLen);
+      }
+    }
+    if (!code) *refs = ((SMetaRes*)taosArrayGet(cached->pVStbRefDbs, 0))->pRes;
+  }
+  // Several ordinary translation paths allow absent references. A reload must keep the old plan on lookup failure.
+  lookup->code = code;
+  return code;
+}
+
 static int32_t getTargetMeta(STranslateContext* pCxt, const SName* pName, STableMeta** pMeta, bool couldBeView) {
   SParseContext* pParCxt = pCxt->pParseCxt;
   int32_t        code = collectUseDatabase(pName, pCxt->pDbs);
@@ -1557,7 +1598,7 @@ static int32_t getTargetMeta(STranslateContext* pCxt, const SName* pName, STable
       ((*pMeta)->tableType == TSDB_VIRTUAL_CHILD_TABLE || (*pMeta)->tableType == TSDB_VIRTUAL_NORMAL_TABLE) &&
       (((*pMeta)->numOfColRefs > 0 && (*pMeta)->colRef) || ((*pMeta)->numOfTagRefs > 0 && (*pMeta)->tagRef))) {
     SArray* pVStbRefs = NULL;
-    int32_t refCode = getVStbRefDbsFromCache(pCxt->pMetaCache, pName, &pVStbRefs);
+    int32_t refCode = getTranslationVstRefs(pCxt, pName, &pVStbRefs);
     if (TSDB_CODE_SUCCESS == refCode && pVStbRefs && taosArrayGetSize(pVStbRefs) > 0) {
       SVStbRefDbsRsp* pRsp = taosArrayGet(pVStbRefs, 0);
       if (pRsp && pRsp->numOfColRefs > 0 && pRsp->pColRefCols) {
@@ -1865,7 +1906,7 @@ static int32_t refreshGetTableMeta(STranslateContext* pCxt, const char* pDbName,
       ((*pMeta)->tableType == TSDB_VIRTUAL_CHILD_TABLE || (*pMeta)->tableType == TSDB_VIRTUAL_NORMAL_TABLE) &&
       (((*pMeta)->numOfColRefs > 0 && (*pMeta)->colRef) || ((*pMeta)->numOfTagRefs > 0 && (*pMeta)->tagRef))) {
     SArray* pVStbRefs = NULL;
-    int32_t refCode = getVStbRefDbsFromCache(pCxt->pMetaCache, &name, &pVStbRefs);
+    int32_t refCode = getTranslationVstRefs(pCxt, &name, &pVStbRefs);
     if (TSDB_CODE_SUCCESS == refCode && pVStbRefs && taosArrayGetSize(pVStbRefs) > 0) {
       SVStbRefDbsRsp* pRsp = taosArrayGet(pVStbRefs, 0);
       if (pRsp && pRsp->numOfColRefs > 0 && pRsp->pColRefCols) {
@@ -10578,7 +10619,7 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
   QUERY_CHECK_NULL(vgroupList, code, lino, _return, terrno);
 
   SArray* pVStbRefs = NULL;
-  code = getVStbRefDbsFromCache(pCxt->pMetaCache, pName, &pVStbRefs);
+  code = getTranslationVstRefs(pCxt, pName, &pVStbRefs);
   // Some callers reserve metadata slots without filling them (e.g. statement preparation).
   if (TSDB_CODE_PAR_TABLE_NOT_EXIST == code) {
     pVStbRefs = NULL;
@@ -12059,7 +12100,7 @@ static int32_t collectVStbExternalSourceList(STranslateContext* pCxt, SName* pNa
   SSHashObj* sourceNameHash = NULL;
 
   SArray* pVStbRefs = NULL;
-  code = getVStbRefDbsFromCache(pCxt->pMetaCache, pName, &pVStbRefs);
+  code = getTranslationVstRefs(pCxt, pName, &pVStbRefs);
   if (TSDB_CODE_PAR_TABLE_NOT_EXIST == code) {
     pVStbRefs = NULL;
     code = TSDB_CODE_SUCCESS;
@@ -12189,7 +12230,7 @@ static int32_t translateVirtualSuperTable(STranslateContext* pCxt, SNode** pTabl
   // Synthesize tagRef for super table from catalog-collected tag ref info
   if (pVTable->pMeta->tagRef == NULL || pVTable->pMeta->numOfTagRefs == 0) {
     SArray* pVStbRefs = NULL;
-    code = getVStbRefDbsFromCache(pCxt->pMetaCache, pName, &pVStbRefs);
+    code = getTranslationVstRefs(pCxt, pName, &pVStbRefs);
     if (code == TSDB_CODE_SUCCESS && pVStbRefs && taosArrayGetSize(pVStbRefs) > 0) {
       SVStbRefDbsRsp* pRsp = taosArrayGet(pVStbRefs, 0);
       if (pRsp && pRsp->numOfTagRefs > 0 && pRsp->pTagRefCols) {
@@ -12750,7 +12791,7 @@ static int32_t patchVirtualTableResolvedColRefs(STranslateContext* pCxt, const S
   }
 
   SArray* pVStbRefs = NULL;
-  int32_t code = getVStbRefDbsFromCache(pCxt->pMetaCache, pName, &pVStbRefs);
+  int32_t code = getTranslationVstRefs(pCxt, pName, &pVStbRefs);
   if (TSDB_CODE_SUCCESS != code || NULL == pVStbRefs || taosArrayGetSize(pVStbRefs) <= 0) {
     // VStbRefDbs cache may not be populated (e.g., stmt scenario); treat as no-op
     return TSDB_CODE_SUCCESS;
@@ -14000,6 +14041,10 @@ static int32_t translateRealTable(STranslateContext* pCxt, SNode** pTable, bool 
 
 #ifdef TD_ENTERPRISE
     if (TSDB_VIEW_TABLE == pRealTable->pMeta->tableType && (!pCurrSmt->tagScan || pCxt->pParseCxt->biMode)) {
+      if (!pCxt->pMetaCache || !pCxt->pParseCxt->parseSqlFp) {
+        return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_OPS_NOT_SUPPORT,
+                                       "Cannot expand view %s.%s in this parsing context", name.dbname, name.tname);
+      }
       PAR_RET(translateView(pCxt, pTable, &name, inJoin));
     }
     PAR_ERR_JRET(translateAudit(pCxt, pRealTable, &name));
@@ -16009,6 +16054,7 @@ static int32_t getVstRefsSync(SParseContext* ctx, SCatalogReq* req, SArray** ppR
   SVstRefLookup    lookup = {.count = taosArrayGetSize(req->pVStbRefDbs), .ppRefs = ppRefs};
   SRequestConnInfo conn = {0};
   parseCxtToConnInfo(ctx, &conn);
+  if (ctx->reloadVstRefs) return catalogGetVStbRefsSync(ctx->pCatalog, &conn, req, ppRefs);
   TAOS_CHECK_RETURN(tsem_init(&lookup.sem, 0, 0));
   // Catalog completion can run on the same queue as asynchronous SQL analysis.
   bool    worker = taosInAsyncTask();
@@ -24571,7 +24617,7 @@ static int32_t tagDefNodeToField(SNodeList* pList, SArray** pArray, bool calByte
 static int32_t streamTagDefNodeToField(SNodeList* pList, SArray** pArray, bool calBytes) {
   int32_t code = TSDB_CODE_SUCCESS;
   SNode*  pNode;
-  *pArray = taosArrayInit(LIST_LENGTH(pList), sizeof(SField));
+  *pArray = taosArrayInit(LIST_LENGTH(pList), sizeof(SFieldWithOptions));
   if (NULL == *pArray) {
     PAR_ERR_JRET(terrno);
   }
@@ -29802,11 +29848,14 @@ static int32_t createStreamCheckOutTags(STranslateContext* pCxt, SNodeList* pTag
     SStreamTagDefNode* pTagDef = (SStreamTagDefNode*)pNode;
     int32_t            tagIndex = createStreamFindOutSchemaIndex(pMeta, pTagDef->tagName, true);
     if (tagIndex < 0) {
-      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE, "Out table tag name mismatch");
+      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
+                                     "Out table tag name mismatch: %s", pTagDef->tagName);
       goto _return;
     }
     if (pTagDef->dataType.type != pMeta->schema[tagIndex].type) {
-      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE, "Out table tag type mismatch");
+      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
+                                     "Out table tag type mismatch for %s: table %s, plan %s", pTagDef->tagName,
+                                     tDataTypes[pMeta->schema[tagIndex].type].name, tDataTypes[pTagDef->dataType.type].name);
       goto _return;
     }
     if (taosArrayPush(*ptagCids, &pMeta->schema[tagIndex].colId) == NULL) {
@@ -29854,7 +29903,8 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
     int8_t          precision = 0;
     int32_t         bytes = 0;
     if (colIndex < 0) {
-      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE, "Out table cols name mismatch");
+      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
+                                     "Out table cols name mismatch: %s", pColDef->colName);
       goto _return;
     }
     if (pMeta->schemaExt) {
@@ -29868,7 +29918,9 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
          pColDef->dataType.bytes != calcTypeBytes(pColDef->dataType)) ||
         (IS_DECIMAL_TYPE(pColDef->dataType.type) &&
          (precision != pColDef->dataType.precision || scale != pColDef->dataType.scale))) {
-      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE, "Out table cols type mismatch");
+      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
+                                     "Out table cols type mismatch for %s: table %s, plan %s", pColDef->colName,
+                                     tDataTypes[pMeta->schema[colIndex].type].name, tDataTypes[pColDef->dataType.type].name);
       goto _return;
     }
 
@@ -29996,6 +30048,7 @@ static int32_t createStreamReqBuildOutTable(STranslateContext* pCxt, SCreateStre
     // below - outStbExists cannot serve as the "target exists" flag because it stays
     // false for an existing normal table.
     pReq->outTblExists = 1;
+    pReq->outTableUid = pMeta->uid;
     if (outStable) {
       // create stb
       if (pMeta->tableType != TSDB_SUPER_TABLE) {
@@ -32002,7 +32055,12 @@ static int32_t createStreamReqBuildTriggerAst(STranslateContext* pCxt, SCreateSt
 #endif
 
   if (pTriggerTable->pExtTableNode == NULL) {
-    PAR_ERR_JRET(getTableMeta(pCxt, pTriggerTable->table.dbName, pTriggerTable->table.tableName, &pTriggerTableMeta));
+    bool savedAlignInput = pCxt->streamTimeAlignInput;
+    pCxt->streamTimeAlignInput = pTrigger->pTrigerTable != NULL &&
+                                 nodeType(pTrigger->pTrigerTable) == QUERY_NODE_TIME_ALIGN_TABLE;
+    code = getTableMeta(pCxt, pTriggerTable->table.dbName, pTriggerTable->table.tableName, &pTriggerTableMeta);
+    pCxt->streamTimeAlignInput = savedAlignInput;
+    PAR_ERR_JRET(code);
   }
 
   // For EXT trigger, pTriggerTable->pMeta is owned by pTriggerTable (freed when node destroyed).
@@ -33498,7 +33556,9 @@ static int32_t createStreamReqBuildNameAndId(STranslateContext* pCxt, SCreateStr
 
   parserDebug("translate create stream req start build stream name and id, streamName:%s.%s", pStmt->streamDbName,
               pStmt->streamName);
-  PAR_ERR_JRET(taosGetSystemUUIDU64(&pReq->streamId));
+  if (pReq->streamId == 0) {
+    PAR_ERR_JRET(taosGetSystemUUIDU64(&pReq->streamId));
+  }
 
   // name and sql
   pReq->streamDB = taosMemoryMalloc(TSDB_DB_FNAME_LEN);
@@ -35092,6 +35152,7 @@ static int32_t buildCreateStreamReq(STranslateContext* pCxt, SCreateStreamStmt* 
   pCxt->streamInfo.rollupTagList = pTrigger->pRollupTagList;
 
   PAR_ERR_JRET(createStreamReqBuildDefaultReq(pCxt, pStmt, pReq));
+  if (pCxt->pParseCxt->db) tstrncpy(pReq->parseDb, pCxt->pParseCxt->db, sizeof(pReq->parseDb));
   tstrncpy(pReq->charset, taosConvCharset(pCxt->pParseCxt->charsetCxt), sizeof(pReq->charset));
   if (pNested != NULL) {
     pReq->addOptions |= STREAM_OPTION_NESTED_WINDOW_PLAN;
@@ -35175,6 +35236,229 @@ static int32_t compileCreateStream(STranslateContext* pCxt, SCreateStreamStmt* p
   PAR_ERR_RET(buildCreateStreamReq(pCxt, pStmt, pReq, ppResultCols));
   PAR_ERR_RET(collectCreateStreamTriggerTable(pCxt, pStmt));
   return TSDB_CODE_SUCCESS;
+}
+
+static int32_t checkReloadOutput(STranslateContext* translation, const SCreateStreamStmt* stmt,
+                                 const SCMCreateStreamReq* result, bool writesAllColumns) {
+  if (!result->outTblName) return TSDB_CODE_SUCCESS;
+  STableMeta* meta = NULL;
+  int32_t code = getTableMeta(translation, stmt->targetDbName, stmt->targetTabName, &meta);
+  if (code) return code;
+  if (writesAllColumns && taosArrayGetSize(result->outCols) != meta->tableInfo.numOfColumns) {
+    code = generateSyntaxErrMsgExt(&translation->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
+                                   "Output column count differs: table %d, plan %zu", meta->tableInfo.numOfColumns,
+                                   taosArrayGetSize(result->outCols));
+  }
+  const SArray* fields[] = {result->outCols, result->outTags};
+  for (int32_t tag = 0; !code && tag < 2; ++tag) {
+    for (size_t i = 0; i < taosArrayGetSize(fields[tag]); ++i) {
+      const SFieldWithOptions* field = taosArrayGet(fields[tag], i);
+      int32_t index = createStreamFindOutSchemaIndex(meta, field->name, tag != 0);
+      bool sizedTag = tag && (IS_STR_DATA_TYPE(field->type) || field->type == TSDB_DATA_TYPE_GEOMETRY);
+      if (index < 0 || (!tag && writesAllColumns && index != i) || meta->schema[index].type != field->type ||
+          (sizedTag ? meta->schema[index].bytes < field->bytes : meta->schema[index].bytes != field->bytes) ||
+          (!tag && ((meta->schema[index].flags ^ field->flags) & COL_IS_KEY)) ||
+          (!tag && IS_DECIMAL_TYPE(field->type) &&
+           (!meta->schemaExt || meta->schemaExt[index].typeMod != field->typeMod))) {
+        code = generateSyntaxErrMsgExt(&translation->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
+                                       "Output field %s differs from the existing table", field->name);
+        break;
+      }
+    }
+  }
+  taosMemoryFree(meta);
+  return code;
+}
+
+static int32_t collectLegacyJoinInputs(const SNode* table, SArray* inputs) {
+  if (table && nodeType(table) == QUERY_NODE_JOIN_TABLE) {
+    const SJoinTableNode* join = (const SJoinTableNode*)table;
+    TAOS_CHECK_RETURN(collectLegacyJoinInputs(join->pLeft, inputs));
+    return collectLegacyJoinInputs(join->pRight, inputs);
+  }
+  if (!table || nodeType(table) != QUERY_NODE_REAL_TABLE) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  const SRealTableNode* real = (const SRealTableNode*)table;
+  if (real->numPathSegments != 1 && real->numPathSegments != 2) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  return taosArrayPush(inputs, &real) ? TSDB_CODE_SUCCESS : terrno;
+}
+
+// A view in another saved database can expand to the same physical reader as the proposed
+// default. A point lookup of the bare name rules out that ambiguity without enumerating tables.
+static int32_t bindLegacyJoinReader(SParseContext* ctx, const SArray* dbs, const SName* reader, const char** defaultDb) {
+  if (*defaultDb && strcmp(*defaultDb, reader->dbname)) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  for (int32_t i = 0; i < taosArrayGetSize(dbs); ++i) {
+    const char* full = taosArrayGetP(dbs, i);
+    const char* dot = full ? strchr(full, '.') : NULL;
+    if (!dot || !dot[1]) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+    if (strcmp(dot + 1, reader->dbname) == 0) {
+      *defaultDb = dot + 1;  // The saved name outlives the decoded reader.
+      continue;
+    }
+    SName name = {0};
+    toName(ctx->acctId, dot + 1, reader->tname, &name);
+    STableMeta* meta = NULL;
+    int32_t code = getTargetMetaImpl(ctx, NULL, &name, &meta, false);
+    bool expands = meta && (meta->tableType == TSDB_VIEW_TABLE || isVirtualTable(meta) || isVirtualSTable(meta));
+    if (!code && !meta) code = TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+    taosMemoryFree(meta);
+    if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST || code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+      if (!ctx->reloadViewExists) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+      code = ctx->reloadViewExists(ctx->reloadViewParam, &name, &expands);
+    }
+    if (code) return code;
+    if (expands) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  }
+  return *defaultDb ? TSDB_CODE_SUCCESS : TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+}
+
+static int32_t matchLegacyJoinReader(SParseContext* ctx, const SArray* dbs, SArray* inputs,
+                                     const SPhysiNode* node, const char** db) {
+  if (!node) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  switch (nodeType(node)) {
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+      break;
+    default:
+      return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  }
+  const SName* reader = &((const SScanPhysiNode*)node)->tableName;
+  int32_t bare = -1;
+  for (int32_t i = 0; i < taosArrayGetSize(inputs); ++i) {
+    const SRealTableNode* table = taosArrayGetP(inputs, i);
+    if (strcmp(table->table.tableName, reader->tname)) continue;
+    if (table->numPathSegments == 1) {
+      bare = i;
+    } else if (!strcmp(table->table.dbName, reader->dbname)) {
+      // An explicitly qualified occurrence always consumes its own reader, including in self joins.
+      taosArrayRemove(inputs, i);
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+  if (bare < 0) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  taosArrayRemove(inputs, bare);
+  int32_t code = bindLegacyJoinReader(ctx, dbs, reader, db);
+  if (code == TSDB_CODE_PAR_DB_NOT_SPECIFIED) tstrncpy(ctx->reloadUnboundTable, reader->tname, TSDB_TABLE_NAME_LEN);
+  return code;
+}
+
+// Each input of a direct local join must match exactly one original reader. All remaining
+// unqualified inputs must agree on one session database.
+static int32_t legacyReloadJoinDb(SParseContext* ctx, const SCreateStreamStmt* stmt, const SCMCreateStreamReq* original,
+                                  const char** db) {
+  if (original->vtableCalc || !stmt->pQuery || nodeType(stmt->pQuery) != QUERY_NODE_SELECT_STMT ||
+      scalarSubqueryHasNestedExprSubquery(stmt->pQuery)) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  const SNode* from = ((const SSelectStmt*)stmt->pQuery)->pFromTable;
+  if (!from || nodeType(from) != QUERY_NODE_JOIN_TABLE) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  SArray* inputs = taosArrayInit(2, POINTER_BYTES);
+  if (!inputs) return terrno;
+  int32_t code = collectLegacyJoinInputs(from, inputs);
+  const char* candidate = NULL;
+  if (!code && taosArrayGetSize(original->calcScanPlanList) != taosArrayGetSize(inputs))
+    code = TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  for (int32_t i = 0; !code && i < taosArrayGetSize(original->calcScanPlanList); ++i) {
+    const SStreamCalcScan* reader = taosArrayGet(original->calcScanPlanList, i);
+    SNode* root = NULL;
+    if (reader->scanPlan) code = nodesStringToNode(reader->scanPlan, &root);
+    const SPhysiNode* node = root && nodeType(root) == QUERY_NODE_PHYSICAL_SUBPLAN ? ((SSubplan*)root)->pNode : NULL;
+    if (!code) code = matchLegacyJoinReader(ctx, original->calcDB, inputs, node, &candidate);
+    nodesDestroyNode(root);
+  }
+  taosArrayDestroy(inputs);
+  if (!code && !candidate) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  if (!code) *db = candidate;
+  return code;
+}
+
+// An unqualified trigger or output was resolved using the original session database. When both were
+// qualified, a single saved local calculation database can also identify every unqualified lookup.
+static int32_t legacyReloadTableDb(SParseContext* ctx, const SCreateStreamStmt* stmt, const SCMCreateStreamReq* original,
+                                   const char** db) {
+  const SStreamTriggerNode* trigger = (const SStreamTriggerNode*)stmt->pTrigger;
+  SNode* input = trigger ? trigger->pTrigerTable : NULL;
+  const SNode* table = getStreamTriggerBaseNode(input);
+  bool unqualified = table && nodeType(table) == QUERY_NODE_REAL_TABLE &&
+                     ((const SRealTableNode*)table)->numPathSegments == 1;
+  if (input && !table && nodeType(input) == QUERY_NODE_TIME_ALIGN_TABLE) {
+    unqualified = !((const STimeAlignTableNode*)input)->dbName[0];
+  }
+  const char* fullDb = NULL;
+  if (unqualified && original->triggerTblUid) {
+    fullDb = original->triggerDB;
+  } else if (stmt->targetTabName[0] && !stmt->targetDbName[0]) {
+    fullDb = original->outDB;
+  } else if (!original->numOfExtSpecs && taosArrayGetSize(original->calcDB) == 1) {
+    fullDb = taosArrayGetP(original->calcDB, 0);
+  } else if (!original->numOfExtSpecs && taosArrayGetSize(original->calcDB) > 1) {
+    return legacyReloadJoinDb(ctx, stmt, original, db);
+  }
+  const char* separator = fullDb ? strchr(fullDb, '.') : NULL;
+  if (!separator || !separator[1]) return TSDB_CODE_PAR_DB_NOT_SPECIFIED;
+  *db = separator + 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qCompileStreamForReload(SParseContext* context, const SCMCreateStreamReq* original, SCMCreateStreamReq* result) {
+  if (!context || !original || !result || !original->streamId || !original->sql || !context->pSql || !context->pUser)
+    return TSDB_CODE_INVALID_PARA;
+
+  SQuery*           query = NULL;
+  STranslateContext translation = {0};
+  SReloadVstRefs    refs = {.tables = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY))};
+  if (!refs.tables) return terrno;
+  tSimpleHashSetFreeFp(refs.tables, freeReloadVstRefs);
+  SReloadVstRefs* saved = context->reloadVstRefs;
+  context->reloadVstRefs = &refs;
+  const char* initialSql = context->pSql;
+  char* retrySql = NULL;
+  char unbound[TSDB_TABLE_NAME_LEN] = {0};
+  context->reloadUnboundTable = context->db ? NULL : unbound;
+  int32_t code = parse(context, &query);
+  if (!code && (!query || !query->pRoot || nodeType(query->pRoot) != QUERY_NODE_CREATE_STREAM_STMT)) {
+    code = TSDB_CODE_MND_STREAM_NO_CREATE_SQL;
+  }
+  if (!code && unbound[0]) {
+    code = legacyReloadTableDb(context, (const SCreateStreamStmt*)query->pRoot, original, &context->db);
+    if (code == TSDB_CODE_PAR_DB_NOT_SPECIFIED) {
+      SMsgBuf msg = {.buf = context->pMsg, .len = context->msgLen};
+      code = generateSyntaxErrMsgExt(&msg, TSDB_CODE_PAR_DB_NOT_SPECIFIED,
+                                    "Cannot determine the original database for stream table %s", unbound);
+    } else if (!code) {
+      // Parsing quoted identifiers can modify the SQL buffer. Reparse the saved, untouched definition.
+      qDestroyQuery(query);
+      query = NULL;
+      retrySql = taosStrdup(original->sql);
+      if (retrySql) {
+        context->pSql = retrySql;
+        context->reloadUnboundTable = NULL;
+        context->hasDupQuoteChar = false;
+        code = parse(context, &query);
+      } else {
+        code = terrno;
+      }
+    }
+  }
+  context->reloadUnboundTable = NULL;
+  if (!code) code = authenticate(context, query, NULL);
+  if (!code) code = initTranslateContext(context, NULL, false, &translation);
+  if (!code) {
+    SCreateStreamStmt* stmt = (SCreateStreamStmt*)query->pRoot;
+    // CREATE also saves a partial mapping when SELECT aliases address a subset of an existing table.
+    bool writesAllColumns = stmt->pCols == NULL && taosArrayGetSize(original->outStbFullCols) == 0;
+    result->streamId = original->streamId;
+    code = compileCreateStream(&translation, stmt, result, NULL);
+    if (!code && refs.code) code = refs.code;
+    if (!code) code = checkReloadOutput(&translation, stmt, result, writesAllColumns);
+  }
+  destroyTranslateContext(&translation);
+  qDestroyQuery(query);
+  context->pSql = initialSql;
+  taosMemoryFree(retrySql);
+  context->reloadVstRefs = saved;
+  tSimpleHashCleanup(refs.tables);
+  return code ? code : refs.code;
 }
 
 static int32_t translateDescribeStream(STranslateContext* pCxt, SDescribeStreamStmt* pStmt) {
@@ -35282,6 +35566,15 @@ static int32_t translateDropStream(STranslateContext* pCxt, SDropStreamStmt* pSt
 _return:
   tFreeMDropStreamReq(&req);
   return code;
+}
+
+static int32_t translateReloadStream(STranslateContext* pCxt, SReloadStreamStmt* pStmt) {
+  SName             db = {0};
+  SMReloadStreamReq req = {0};
+  PAR_ERR_RET(tNameSetDbName(&db, pCxt->pParseCxt->acctId, pStmt->dbName, strlen(pStmt->dbName)));
+  PAR_ERR_RET(tNameGetFullDbName(&db, req.db));
+  tstrncpy(req.stream, pStmt->streamName, sizeof(req.stream));
+  return buildCmdMsg(pCxt, TDMT_MND_RELOAD_STREAM, (FSerializeFunc)tSerializeSMReloadStreamReq, &req);
 }
 
 static int32_t translatePauseStream(STranslateContext* pCxt, SPauseStreamStmt* pStmt) {
@@ -38747,6 +39040,9 @@ static int32_t translateQuery(STranslateContext* pCxt, SNode* pNode) {
     case QUERY_NODE_DROP_STREAM_STMT:
       code = translateDropStream(pCxt, (SDropStreamStmt*)pNode);
       break;
+    case QUERY_NODE_RELOAD_STREAM_STMT:
+      code = translateReloadStream(pCxt, (SReloadStreamStmt*)pNode);
+      break;
     case QUERY_NODE_PAUSE_STREAM_STMT:
       code = translatePauseStream(pCxt, (SPauseStreamStmt*)pNode);
       break;
@@ -39686,6 +39982,8 @@ int32_t extractResultSchema(const SNode* pRoot, int32_t* numOfCols, SSchema** pS
       return extractQueryResultSchema(getProjectList(pRoot), numOfCols, pSchema, ppExtSchemas);
     case QUERY_NODE_EXPLAIN_STMT:
       return extractExplainResultSchema(numOfCols, pSchema);
+    case QUERY_NODE_RELOAD_STREAM_STMT:
+      return TSDB_CODE_SUCCESS;
     case QUERY_NODE_DESCRIBE_STREAM_STMT:
       *numOfCols = DESCRIBE_STREAM_RESULT_COLS;
       *pSchema = taosMemoryMalloc(sizeof(describeStreamResultSchema));

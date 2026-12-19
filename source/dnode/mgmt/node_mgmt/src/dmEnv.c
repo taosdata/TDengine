@@ -30,6 +30,11 @@
 #include "extConnector.h"
 #include "nodes.h"
 #include "tglobal.h"
+#ifndef TAOSD_INTEGRATED
+#include "catalog.h"
+#include "functionMgt.h"
+#include "parser.h"
+#endif
 // clang-format on
 
 extern void cryptUnloadProviders();
@@ -247,6 +252,12 @@ void dmCleanup() {
 #endif
 
   if (dmCheckRepeatCleanup(pDnode) != 0) return;
+#ifndef TAOSD_INTEGRATED
+  // dmRun has drained the mnode. Stop its lazy RELOAD catalog before releasing RPC and process resources.
+  catalogDestroy();
+  fmFuncMgtDestroy();
+  qCleanupKeywordsTable();
+#endif
   dmCleanupDnode(pDnode);
 #ifndef TAOSD_INTEGRATED
   // Standalone taosd: the nodes were closed by dmRun and dmCleanupDnode stopped the scheduler,

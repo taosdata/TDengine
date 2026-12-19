@@ -151,6 +151,27 @@ static bool diagQidTombHas(int64_t qid) {
   return has;
 }
 
+// The reference owns pRsp after successful registration. A response that races with a
+// timeout can acquire the waiter only while it is registered.
+static int32_t transCreateSyncMsg(STransMsg* pRsp, int64_t* refId) {
+  STransSyncMsg* sync = taosMemoryCalloc(1, sizeof(*sync));
+  if (sync == NULL) return terrno;
+  sync->pSem = taosMemoryCalloc(1, sizeof(*sync->pSem));
+  int32_t code = sync->pSem == NULL ? terrno : tsem2_init(sync->pSem, 0, 0);
+  if (code == 0) {
+    taosInitRWLatch(&sync->latch);
+    sync->pRsp = pRsp;
+    *refId = taosAddRef(transGetSyncMsgMgt(), sync);
+    if (*refId > 0) return TSDB_CODE_SUCCESS;
+    code = (int32_t)*refId;
+    int32_t destroyCode = tsem2_destroy(sync->pSem);
+    if (destroyCode) tError("failed to destroy sync request semaphore: %s", tstrerror(destroyCode));
+  }
+  taosMemoryFree(sync->pSem);
+  taosMemoryFree(sync);
+  return code;
+}
+
 #ifndef TD_ASTRA_RPC
 typedef struct {
   int32_t numOfConn;
@@ -4080,144 +4101,73 @@ _RETURN1:
   return code;
 }
 
-int32_t transCreateSyncMsg(STransMsg* pTransMsg, int64_t* refId) {
-  int32_t  code = 0;
-  tsem2_t* sem = taosMemoryCalloc(1, sizeof(tsem2_t));
-  if (sem == NULL) {
-    return terrno;
-  }
-
-  if (tsem2_init(sem, 0, 0) != 0) {
-    TAOS_CHECK_GOTO(TAOS_SYSTEM_ERROR(ERRNO), NULL, _EXIT);
-  }
-
-  STransSyncMsg* pSyncMsg = taosMemoryCalloc(1, sizeof(STransSyncMsg));
-  if (pSyncMsg == NULL) {
-    TAOS_CHECK_GOTO(terrno, NULL, _EXIT);
-  }
-
-  taosInitRWLatch(&pSyncMsg->latch);
-  pSyncMsg->inited = 0;
-  pSyncMsg->pRsp = pTransMsg;
-  pSyncMsg->pSem = sem;
-  pSyncMsg->hasEpSet = 0;
-
-  int64_t id = taosAddRef(transGetSyncMsgMgt(), pSyncMsg);
-  if (id < 0) {
-    TAOS_CHECK_GOTO(TSDB_CODE_REF_INVALID_ID, NULL, _EXIT);
-  } else {
-    *refId = id;
-  }
-  return 0;
-
-_EXIT:
-  TAOS_UNUSED(tsem2_destroy(sem));
-  taosMemoryFree(sem);
-  taosMemoryFree(pSyncMsg);
-  return code;
-}
-
 int32_t transSendRecvWithTimeout(void* pInstRef, SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp, int8_t* epUpdated,
                                  int32_t timeoutMs) {
-  int32_t code = 0;
-  STrans* pInst = (STrans*)transInstAcquire(transGetInstMgt(), (int64_t)pInstRef);
-  if (pInst == NULL) {
-    transFreeMsg(pReq->pCont);
-    pReq->pCont = NULL;
-    return TSDB_CODE_RPC_MODULE_QUIT;
+  int32_t        code = 0;
+  int64_t        ref = 0;
+  SCliReq*       request = NULL;
+  STransSyncMsg* sync = NULL;
+  STrans*        inst = (STrans*)transInstAcquire(transGetInstMgt(), (int64_t)pInstRef);
+  if (inst == NULL) {
+    code = TSDB_CODE_RPC_MODULE_QUIT;
+    goto end;
+  }
+  SCliThrd* thread = transGetWorkThrd(inst, (int64_t)pReq->info.handle);
+  if (thread == NULL) {
+    code = TSDB_CODE_RPC_BROKEN_LINK;
+    goto end;
   }
 
-  STransMsg* pTransMsg = taosMemoryCalloc(1, sizeof(STransMsg));
-  if (pTransMsg == NULL) {
-    TAOS_CHECK_GOTO(terrno, NULL, _RETURN2);
+  code = transInitMsg(pInstRef, pEpSet, pReq, NULL, &request);
+  if (code != 0) goto end;
+  pReq->pCont = NULL;  // request now owns the body, even if it cannot be queued.
+
+  STransMsg* response = taosMemoryCalloc(1, sizeof(*response));
+  if (response == NULL) {
+    code = terrno;
+    goto end;
   }
-
-  SCliThrd* pThrd = transGetWorkThrd(pInst, (int64_t)pReq->info.handle);
-  if (pThrd == NULL) {
-    TAOS_CHECK_GOTO(TSDB_CODE_RPC_BROKEN_LINK, NULL, _RETURN2);
-  }
-
-  if (pReq->info.traceId.msgId == 0) TRACE_SET_MSGID(&pReq->info.traceId, tGenIdPI64());
-
-  SReqCtx* pCtx = taosMemoryCalloc(1, sizeof(SReqCtx));
-  if (pCtx == NULL) {
-    TAOS_CHECK_GOTO(terrno, NULL, _RETURN2);
-  }
-
-  code = transCreateReqEpsetFromUserEpset(pEpSet, &pCtx->epSet);
+  code = transCreateSyncMsg(response, &ref);
   if (code != 0) {
-    taosMemoryFreeClear(pCtx->epSet);
-    TAOS_CHECK_GOTO(code, NULL, _RETURN2);
+    taosMemoryFree(response);
+    goto end;
   }
-  code = transCreateReqEpsetFromUserEpset(pEpSet, &pCtx->origEpSet);
-  if (code != 0) {
-    taosMemoryFreeClear(pCtx->epSet);
-    TAOS_CHECK_GOTO(code, NULL, _RETURN2);
+  sync = taosAcquireRef(transGetSyncMsgMgt(), ref);
+  if (sync == NULL) {
+    code = TSDB_CODE_REF_INVALID_ID;
+    goto end;
   }
-  pCtx->ahandle = pReq->info.ahandle;
-  pCtx->msgType = pReq->msgType;
-
-  if ((code = transCreateSyncMsg(pTransMsg, &pCtx->syncMsgRef)) != 0) {
-    taosMemoryFree(pCtx);
-    TAOS_CHECK_GOTO(code, NULL, _RETURN2);
-  }
-
-  int64_t        ref = pCtx->syncMsgRef;
-  STransSyncMsg* pSyncMsg = taosAcquireRef(transGetSyncMsgMgt(), ref);
-  if (pSyncMsg == NULL) {
-    taosMemoryFree(pCtx);
-    TAOS_CHECK_GOTO(TSDB_CODE_REF_INVALID_ID, NULL, _RETURN2);
-  }
-
-  SCliReq* pCliReq = taosMemoryCalloc(1, sizeof(SCliReq));
-  if (pReq == NULL) {
-    taosMemoryFree(pCtx);
-    TAOS_CHECK_GOTO(terrno, NULL, _RETURN2);
-  }
-
-  pCliReq->ctx = pCtx;
-  pCliReq->msg = *pReq;
-  pCliReq->st = taosGetTimestampUs();
-  pCliReq->type = Normal;
-
+  request->ctx->syncMsgRef = ref;
   STraceId* trace = &pReq->info.traceId;
-  tGDebug("%s send request at thread:%08" PRId64 ", dst:%s:%d, app:%p", transLabel(pInst), pThrd->pid,
-          EPSET_GET_INUSE_IP(pCtx->epSet), EPSET_GET_INUSE_PORT(pCtx->epSet), pReq->info.ahandle);
-
-  code = transAsyncSend(pThrd->asyncPool, &pCliReq->q);
+  tGDebug("%s send request at thread:%08" PRId64 ", dst:%s:%d, app:%p", transLabel(inst), thread->pid,
+          EPSET_GET_INUSE_IP(pEpSet), EPSET_GET_INUSE_PORT(pEpSet), pReq->info.ahandle);
+  code = transAsyncSend(thread->asyncPool, &request->q);
   if (code != 0) {
-    destroyReq(pReq);
-    TAOS_CHECK_GOTO(code == TSDB_CODE_RPC_ASYNC_MODULE_QUIT ? TSDB_CODE_RPC_MODULE_QUIT : code, NULL, _RETURN);
-    goto _RETURN;
+    if (code == TSDB_CODE_RPC_ASYNC_MODULE_QUIT) code = TSDB_CODE_RPC_MODULE_QUIT;
+    goto end;
   }
+  request = NULL;  // The worker owns the queued request.
 
-  code = tsem2_timewait(pSyncMsg->pSem, timeoutMs);
-  if (code != 0) {
-    pRsp->code = code;
-  } else {
-    memcpy(pRsp, pSyncMsg->pRsp, sizeof(STransMsg));
-    pSyncMsg->pRsp->pCont = NULL;
-    if (pSyncMsg->hasEpSet == 1) {
-      epsetAssign(pEpSet, &pSyncMsg->epSet);
+  code = tsem2_timewait(sync->pSem, timeoutMs);
+  if (code == 0) {
+    *pRsp = *sync->pRsp;
+    sync->pRsp->pCont = NULL;
+    if (sync->hasEpSet == 1) {
+      epsetAssign(pEpSet, &sync->epSet);
       if (epUpdated) *epUpdated = 1;
     }
   }
-_RETURN:
-  TAOS_UNUSED(taosReleaseRef(transGetSyncMsgMgt(), ref));
-  TAOS_UNUSED(taosRemoveRef(transGetSyncMsgMgt(), ref));
-  transInstRelease((int64_t)pInstRef);
-  return code;
-_RETURN2:
-  transFreeMsg(pReq->pCont);
 
-  if (pCtx != NULL) {
-    taosMemoryFree(pCtx->epSet);
-    taosMemoryFree(pCtx->origEpSet);
-    taosMemoryFree(pCtx);
+end:
+  if (code != 0) {
+    transFreeMsg(pReq->pCont);
+    pReq->pCont = NULL;
+    pRsp->code = code;
   }
-  pReq->pCont = NULL;
-  taosMemoryFree(pTransMsg);
-  transInstRelease((int64_t)pInstRef);
+  destroyReq(request);
+  if (ref > 0) transRemoveExHandle(transGetSyncMsgMgt(), ref);
+  if (sync != NULL) transReleaseExHandle(transGetSyncMsgMgt(), ref);
+  if (inst != NULL) transInstRelease((int64_t)pInstRef);
   return code;
 }
 /*
@@ -4810,12 +4760,7 @@ int32_t transReleaseCliHandle(void* handle, int32_t status) {
   int64_t transId = (int64_t)handle;
 
   STrans* pTransInst = (STrans*)transAcquireExHandle(transGetInstMgt(), (int64_t)exh->handle);
-  taosThreadMutexLock(&pTransInst->sidMutx);
-  STransCtx* pCtx = taosHashGet(pTransInst->sidTable, &transId, sizeof(int64_t));
-  transCtxCleanup(pCtx);
-  taosHashRemove(pTransInst->sidTable, &transId, sizeof(transId));
-
-  taosThreadMutexUnlock(&pTransInst->sidMutx);
+  transAstraReleaseTaskContext(pTransInst, transId);
   transReleaseExHandle(transGetInstMgt(), (int64_t)exh->handle);
 
 _exception:
@@ -4826,17 +4771,16 @@ _exception:
   transReleaseExHandle(transGetRefMgt(), (int64_t)handle);
   return code;
 }
-int32_t transSendRequest(void* shandle, const SEpSet* pEpSet, STransMsg* pReq, STransCtx* ctx) {
+static int32_t sendAstraRequest(STrans* pTransInst, STransMsg* pReq, STransCtx* ctx, STransSyncMsg* sync) {
   int32_t code = 0;
   int32_t cliVer = 0;
 
   code = taosVersionStrToInt(td_version, &cliVer);
-  STrans* pTransInst = (STrans*)transAcquireExHandle(transGetInstMgt(), (int64_t)shandle);
-  if (pTransInst == NULL) {
-    return TSDB_CODE_RPC_MODULE_QUIT;
-  }
+  if (code) return code;
 
-  TRACE_SET_MSGID(&pReq->info.traceId, tGenIdPI64());
+  if (pReq->msgType != TDMT_STREAM_SYNC_CHECKPOINT || pReq->info.traceId.msgId == 0) {
+    TRACE_SET_MSGID(&pReq->info.traceId, tGenIdPI64());
+  }
   pReq->type = pTransInst->type;
   pReq->info.connType = pReq->type;
   pReq->info.cliVer = cliVer;
@@ -4848,37 +4792,72 @@ int32_t transSendRequest(void* shandle, const SEpSet* pEpSet, STransMsg* pReq, S
     pReq->info.handle = (void*)-1;
   }
 
-  if (pReq->info.qId != 0) {
-    taosThreadMutexLock(&pTransInst->sidMutx);
-    /******/
-    if (ctx != NULL) {
-      STransCtx* pUserCtx = taosHashGet(pTransInst->sidTable, &pReq->info.qId, sizeof(pReq->info.qId));
-      if (pUserCtx != NULL) {
-        transCtxMerge(pUserCtx, ctx);
-      } else {
-        taosHashPut(pTransInst->sidTable, &pReq->info.qId, sizeof(pReq->info.qId), ctx, sizeof(STransCtx));
-      }
-    }
-    if (pReq->msgType == TDMT_SCH_DROP_TASK) {
-      (pTransInst->destroyFp)(pReq->info.ahandle);
-    }
-    taosThreadMutexUnlock(&pTransInst->sidMutx);
-  }
   taosThreadMutexLock(&pTransInst->seqMutex);
   pReq->info.seq = pTransInst->seq++;
+  if (sync != NULL) {
+    sync->seq = pReq->info.seq;
+    sync->requestType = pReq->msgType;
+  } else {
+    code = taosHashPut(pTransInst->seqTable, &pReq->info.seq, sizeof(pReq->info.seq), &pReq->info.msgType,
+                       sizeof(pReq->info.msgType));
+  }
   pReq->parent = pTransInst;
-  taosHashPut(pTransInst->seqTable, &pReq->info.seq, sizeof(pReq->info.seq), &pReq->msgType, sizeof(pReq->msgType));
   taosThreadMutexUnlock(&pTransInst->seqMutex);
 
   snprintf(RPC_MSG_USER(pReq), sizeof(RPC_MSG_USER(pReq)) - 1, "root");
 
-  code = transSendReq(pTransInst, pReq, NULL);
-  TAOS_UNUSED(transReleaseExHandle(transGetInstMgt(), (int64_t)shandle));
+  if (code) return code;
+
+  int64_t qid = pReq->info.qId;
+  bool saveCtx = qid != 0 && ctx != NULL;
+  bool inserted = false;
+  STransCtx* existing = NULL;
+  if (saveCtx) {
+    taosThreadMutexLock(&pTransInst->sidMutx);
+    existing = taosHashGet(pTransInst->sidTable, &qid, sizeof(qid));
+    if (!existing) {
+      code = taosHashPut(pTransInst->sidTable, &qid, sizeof(qid), ctx, sizeof(*ctx));
+      inserted = code == 0;
+    }
+  }
+
+  STransMsg queued = *pReq;
+  bool drop = qid != 0 && queued.msgType == TDMT_SCH_DROP_TASK;
+  if (drop) queued.info.ahandle = NULL;
+  if (!code) code = transSendReq(pTransInst, &queued, NULL);
+  if (saveCtx) {
+    if (code && inserted) {
+      int32_t removeCode = taosHashRemove(pTransInst->sidTable, &qid, sizeof(qid));
+      if (removeCode)
+        tError("failed to remove Astra request context, qid:%" PRId64 ", code:%s", qid, tstrerror(removeCode));
+    }
+    if (!code && existing) transCtxMerge(existing, ctx);
+    taosThreadMutexUnlock(&pTransInst->sidMutx);
+  }
+  if (!code && drop && pReq->info.ahandle) pTransInst->destroyFp(pReq->info.ahandle);
+  if (code && sync == NULL) {
+    taosThreadMutexLock(&pTransInst->seqMutex);
+    int32_t removeCode = taosHashRemove(pTransInst->seqTable, &pReq->info.seq, sizeof(pReq->info.seq));
+    if (removeCode)
+      tError("failed to remove Astra sequence:%" PRId64 ", code:%s", (int64_t)pReq->info.seq, tstrerror(removeCode));
+    taosThreadMutexUnlock(&pTransInst->seqMutex);
+  }
+  return code;
+}
+
+int32_t transSendRequest(void* shandle, const SEpSet* pEpSet, STransMsg* pReq, STransCtx* ctx) {
+  STrans* inst = transAcquireExHandle(transGetInstMgt(), (int64_t)shandle);
+  int32_t code = inst ? sendAstraRequest(inst, pReq, ctx, NULL) : TSDB_CODE_RPC_MODULE_QUIT;
+  if (inst) transReleaseExHandle(transGetInstMgt(), (int64_t)shandle);
+  if (code) {
+    transFreeMsg(pReq->pCont);
+    pReq->pCont = NULL;
+  }
   return code;
 }
 
 int32_t transSendRequestWithId(void* shandle, const SEpSet* pEpSet, STransMsg* pReq, int64_t* transpointId) {
-  int32_t code;
+  int32_t code = TSDB_CODE_SUCCESS;
   int64_t transId = 0;
   int8_t  idInited = 0;
 
@@ -4902,50 +4881,74 @@ int32_t transSendRequestWithId(void* shandle, const SEpSet* pEpSet, STransMsg* p
   pReq->info.qId = transId;
   exh->handle = shandle;
 
-  code = transSendRequest(shandle, pEpSet, pReq, NULL);
-  TAOS_CHECK_GOTO(terrno, NULL, _exception);
+  code = sendAstraRequest(pInst, pReq, NULL, NULL);
 
 _exception:
-  if (code != 0) {
-    tError("failedt to send request with id since %s", tstrerror(code));
-  }
-
   if (idInited) transReleaseExHandle(transGetRefMgt(), transId);
-  transReleaseExHandle(transGetInstMgt(), (int64_t)shandle);
+  if (code != 0) {
+    transFreeMsg(pReq->pCont);
+    pReq->pCont = NULL;
+    if (transId) {
+      (void)atomic_val_compare_exchange_64(transpointId, transId, 0);
+      transReleaseExHandle(transGetRefMgt(), transId);
+      transRemoveExHandle(transGetRefMgt(), transId);
+    }
+    tError("failed to send request with id since %s", tstrerror(code));
+  }
+  if (pInst) transReleaseExHandle(transGetInstMgt(), (int64_t)shandle);
   return code;
 }
 
-int32_t transCreateSyncMsg(STransMsg* pTransMsg, int64_t* refId) { return 0; }
 int32_t transSendRecvWithTimeout(void* shandle, SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp, int8_t* epUpdated,
                                  int32_t timeoutMs) {
   int32_t code = 0;
-  STrans* pTransInst = (STrans*)transAcquireExHandle(transGetInstMgt(), (int64_t)shandle);
-  if (pTransInst == NULL) {
+  int64_t ref = 0;
+  STransSyncMsg* sync = NULL;
+  STrans* inst = transAcquireExHandle(transGetInstMgt(), (int64_t)shandle);
+  if (inst == NULL) {
+    code = TSDB_CODE_RPC_MODULE_QUIT;
+    goto end;
+  }
+  STransMsg* response = taosMemoryCalloc(1, sizeof(*response));
+  if (response == NULL) {
+    code = terrno;
+    goto end;
+  }
+  code = transCreateSyncMsg(response, &ref);
+  if (code != 0) {
+    taosMemoryFree(response);
+    goto end;
+  }
+  sync = taosAcquireRef(transGetSyncMsgMgt(), ref);
+  if (sync == NULL) {
+    code = terrno;
+    goto end;
+  }
+
+  pReq->info.syncMsgRef = ref;
+  code = sendAstraRequest(inst, pReq, NULL, sync);
+  pReq->info.syncMsgRef = 0;
+  if (code != 0) goto end;
+  pReq->pCont = NULL;  // The queued request owns its body.
+  code = timeoutMs > 0 ? tsem2_timewait(sync->pSem, timeoutMs) : tsem2_wait(sync->pSem);
+  if (code == 0) {
+    *pRsp = *response;
+    response->pCont = NULL;
+    if (pRsp->msgType == TDMT_SCH_TASK_RELEASE || pRsp->msgType == TDMT_SCH_TASK_RELEASE_RSP) {
+      transAstraReleaseTaskContext(inst, pRsp->info.qId);
+    }
+  }
+
+end:
+  if (code != 0) {
     transFreeMsg(pReq->pCont);
     pReq->pCont = NULL;
-    return TSDB_CODE_RPC_MODULE_QUIT;
+    pRsp->code = code;
   }
-
-  if (pReq->info.traceId.msgId == 0) TRACE_SET_MSGID(&pReq->info.traceId, tGenIdPI64());
-
-  STransReqWithSem* tmsg = taosMemoryCalloc(1, sizeof(STransReqWithSem));
-  tmsg->sem = taosMemoryCalloc(1, sizeof(tsem_t));
-  code = tsem_init(tmsg->sem, 0, 0);
-  if (code != 0) {
-    taosMemoryFree(tmsg->sem);
-    return code;
-  }
-  pReq->info.reqWithSem = tmsg;
-  transSendRequest(shandle, NULL, pReq, NULL);
-  TAOS_UNUSED(tsem_wait(tmsg->sem));
-  tsem_destroy(tmsg->sem);
-  taosMemFree(tmsg->sem);
-
-  memcpy(pRsp, &tmsg->pMsg, sizeof(STransMsg));
-  taosMemoryFree(tmsg);
-
-  taosReleaseRef(transGetInstMgt(), (int64_t)shandle);
-  return 0;
+  if (ref > 0) transRemoveExHandle(transGetSyncMsgMgt(), ref);
+  if (sync != NULL) transReleaseExHandle(transGetSyncMsgMgt(), ref);
+  if (inst != NULL) transReleaseExHandle(transGetInstMgt(), (int64_t)shandle);
+  return code;
 }
 int32_t transSendRecv(void* shandle, const SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp) {
   return transSendRecvWithTimeout(shandle, (SEpSet*)pEpSet, pReq, pRsp, NULL, 0);

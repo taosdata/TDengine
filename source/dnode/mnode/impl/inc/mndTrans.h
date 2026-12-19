@@ -119,6 +119,8 @@ int32_t mndTransPrepare(SMnode *pMnode, STrans *pTrans);
 // Optional pSyncStarted is false until sync proposal is attempted. True does not imply success.
 int32_t mndTransPrepareWithSyncStatus(SMnode *pMnode, STrans *pTrans, bool *pSyncStarted);
 int32_t mndTransProcessRsp(SRpcMsg *pRsp);
+int32_t mndRecordReloadStepResult(STransAction *action, const SRpcMsg *rsp);
+void    mndCopyReloadStepResult(STransAction *old, const STransAction *next);
 void    mndTransPullup(SMnode *pMnode);
 int32_t mndKillTrans(SMnode *pMnode, STrans *pTrans);
 void    mndTransExecute(SMnode *pMnode, STrans *pTrans, bool notSend);

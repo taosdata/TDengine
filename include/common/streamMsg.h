@@ -463,7 +463,7 @@ typedef struct {
   char    tsColumn[TSDB_COL_NAME_LEN];           // resolved ts column for this table
 } SStreamCalcScan;
 
-typedef struct {
+typedef struct SCMCreateStreamReq {
   char*   name;         // full name
   int64_t streamId;
   char*   sql;
@@ -583,6 +583,8 @@ typedef struct {
   // outside one. Encoded in the outer frame, same reasoning as txnId above.
   int8_t outTblExists;
   char charset[TD_CHARSET_LEN];
+  uint64_t outTableUid;  // Identity of an existing INTO target at compilation.
+  char parseDb[TSDB_DB_NAME_LEN];  // Original default database for unqualified references.
 } SCMCreateStreamReq;
 
 typedef enum SStreamMsgType {
@@ -610,6 +612,28 @@ typedef struct SStreamStartTaskMsg {
 
 int32_t tEncodeSStreamStartTaskMsg(SEncoder* pEncoder, const SStreamStartTaskMsg* pMsg);
 int32_t tDecodeSStreamStartTaskMsg(SDecoder* pDecoder, SStreamStartTaskMsg* pMsg);
+
+enum {
+  STREAM_RELOAD_OBSERVE = 1,
+  STREAM_RELOAD_ARM,
+  STREAM_RELOAD_CLOSED,
+  STREAM_RELOAD_RESTORED,
+  STREAM_RELOAD_DRAIN_CANDIDATE,
+  STREAM_RELOAD_VERIFY_START,
+};
+
+typedef struct {
+  int64_t streamId;
+  int64_t taskId;
+  int64_t seriousId;
+  int64_t operation;
+  int32_t transaction;
+  int32_t version;
+  int8_t  mode;
+} SStreamReloadProbe;
+
+int32_t tSerializeStreamReloadProbe(void* buf, int32_t len, const SStreamReloadProbe* probe);
+int32_t tDeserializeStreamReloadProbe(const void* buf, int32_t len, SStreamReloadProbe* probe);
 
 typedef struct SStreamUndeployTaskMsg {
   SStreamMsg header;
@@ -1242,6 +1266,7 @@ typedef struct {
   SArray* runnerList;  // SArray<SStreamRunnerTarget>
 
   int32_t leaderSnodeId;
+  int32_t reloadCheckpointVersion;  // Positive only when this trigger must recover a reloaded stream.
   char*   streamName;
   int8_t  nodelayCreateSubtable;  // 1 = create sub-tables at stream create time; 0 = create on the fly during trigger
   SStreamTimeConfig timeConfig;
@@ -2381,6 +2406,29 @@ typedef enum EWindowType {
   WINDOW_TYPE_EXTERNAL,
   WINDOW_TYPE_PERIOD
 } EWindowType;
+
+// Common checkpoint prefix versions read by both mnode admission and Trigger recovery.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_LAST_SCAN_VERSION    2
+// v3 stores EXT progress by reader task ID. v4 adds registry identity and generation.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_PROGRESS_VERSION 3
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_REGISTRY_VERSION 4
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_VERSION  5
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_UID_MAPPING_VERSION 6
+// v7 persists the LAST_TS_EXT bootstrap identities (uid -> reader gid). They are not derivable
+// after a restart: boundDetermined is restored as true when any EXT progress was persisted, which
+// permanently suppresses STRIGGER_PULL_LAST_TS_EXT, and the META map only holds uids that produced
+// new rows. Without them an external virtual-table calc loses every remote uid that has no fresh
+// row after the restart.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BOOTSTRAP_UID_VERSION 7
+// v15 stores the registry identity that owns every EXT binding record. A virtual table can be
+// referenced through more than one external registry entry (its columns may come from different
+// sources), and a zero-binding target's synthetic TRIGGER binding carries no column identity of
+// its own, so (virtualUid, virtualGid, kind) could only be resolved to the FIRST reference that
+// lists the virtual table: the recovered cutoff then landed on the wrong reader.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_REGISTRY_VERSION 15
+#define STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION 19
+#define STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION   20
+#define STREAM_TRIGGER_CHECKPOINT_FORMAT_VERSION           STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION
 
 typedef struct {
   char name[TSDB_STREAM_FNAME_LEN];

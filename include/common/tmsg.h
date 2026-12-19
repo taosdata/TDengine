@@ -1010,6 +1010,7 @@ typedef enum ENodeType {
   QUERY_NODE_CLOSE_VNODE_STMT,
   QUERY_NODE_OPEN_VNODE_STMT,
   QUERY_NODE_DESCRIBE_STREAM_STMT,
+  QUERY_NODE_RELOAD_STREAM_STMT,
 
   // show statement nodes
   // see 'sysTableShowAdapter', 'SYSTABLE_SHOW_TYPE_OFFSET'
@@ -7254,6 +7255,14 @@ typedef struct {
   int8_t  igNotExists;
   int64_t txnId;  // batch meta txn ID (0 = not in txn)
 } SMPauseStreamReq;
+
+typedef struct {
+  char db[TSDB_DB_FNAME_LEN];
+  char stream[TSDB_STREAM_NAME_LEN];  // empty for RELOAD STREAMS IN db
+} SMReloadStreamReq;
+
+int32_t tSerializeSMReloadStreamReq(void* buf, int32_t len, const SMReloadStreamReq* req);
+int32_t tDeserializeSMReloadStreamReq(void* buf, int32_t len, SMReloadStreamReq* req);
 
 int32_t tSerializeSMPauseStreamReq(void* buf, int32_t bufLen, const SMPauseStreamReq* pReq);
 int32_t tDeserializeSMPauseStreamReq(void* buf, int32_t bufLen, SMPauseStreamReq* pReq);

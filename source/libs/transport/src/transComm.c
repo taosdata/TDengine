@@ -675,10 +675,10 @@ int transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* q) {
     return terrno;
   }
 
-  QUEUE_PUSH(&item->qmsg, q);
-  TAOS_UNUSED(taosThreadMutexUnlock(&item->mtx));
-
+  // The callback takes this mutex to drain the queue. Hand off ownership only if it can be woken.
   int ret = uv_async_send(async);
+  if (ret == 0) QUEUE_PUSH(&item->qmsg, q);
+  TAOS_UNUSED(taosThreadMutexUnlock(&item->mtx));
   if (ret != 0) {
     tError("failed to send async since %s", uv_err_name(ret));
     return TSDB_CODE_THIRDPARTY_ERROR;
@@ -1603,33 +1603,35 @@ void* transCtxDumpBrokenlinkVal(STransCtx* ctx, int32_t* msgType) {
   return ret;
 }
 
-bool cliMayGetAhandle(STrans* pTrans, SRpcMsg* pMsg) {
-  int64_t  seq = pMsg->info.seq;
-  int32_t* msgType = NULL;
+void transAstraReleaseTaskContext(STrans* inst, int64_t qid) {
+  taosThreadMutexLock(&inst->sidMutx);
+  STransCtx* ctx = taosHashGet(inst->sidTable, &qid, sizeof(qid));
+  transCtxCleanup(ctx);
+  taosHashRemove(inst->sidTable, &qid, sizeof(qid));
+  taosThreadMutexUnlock(&inst->sidMutx);
+}
 
-  if (pMsg->msgType == TDMT_SCH_TASK_RELEASE || pMsg->msgType == TDMT_SCH_TASK_RELEASE + 1) {
-    STransCtx* ctx = taosHashGet(pTrans->sidTable, &pMsg->info.qId, sizeof(pMsg->info.qId));
-    transCtxCleanup(ctx);
-    taosHashRemove(pTrans->sidTable, &pMsg->info.qId, sizeof(pMsg->info.qId));
+bool cliMayGetAhandle(STrans* pTrans, SRpcMsg* pMsg) {
+  int64_t seq = pMsg->info.seq;
+  if (pMsg->msgType == TDMT_SCH_TASK_RELEASE || pMsg->msgType == TDMT_SCH_TASK_RELEASE_RSP) {
+    transAstraReleaseTaskContext(pTrans, pMsg->info.qId);
     return true;
   }
   taosThreadMutexLock(&pTrans->seqMutex);
-  msgType = taosHashGet(pTrans->seqTable, &seq, sizeof(seq));
+  int32_t* msgType = taosHashGet(pTrans->seqTable, &seq, sizeof(seq));
   if (pMsg->msgType == TDMT_MND_STREAM_HEARTBEAT_RSP) {
     bool matched = msgType != NULL && *msgType + 1 == pMsg->msgType;
-    if (matched) {
-      taosHashRemove(pTrans->seqTable, &seq, sizeof(seq));
-    }
+    if (matched) taosHashRemove(pTrans->seqTable, &seq, sizeof(seq));
     taosThreadMutexUnlock(&pTrans->seqMutex);
     return matched;
   }
   taosThreadMutexUnlock(&pTrans->seqMutex);
   if (msgType == NULL) {
+    taosThreadMutexLock(&pTrans->sidMutx);
     STransCtx* ctx = taosHashGet(pTrans->sidTable, &pMsg->info.qId, sizeof(pMsg->info.qId));
-    if (ctx == NULL) {
-      return false;
-    }
-    pMsg->info.ahandle = transCtxDumpVal(ctx, pMsg->msgType);
+    if (ctx != NULL) pMsg->info.ahandle = transCtxDumpVal(ctx, pMsg->msgType);
+    taosThreadMutexUnlock(&pTrans->sidMutx);
+    if (ctx == NULL) return false;
     tError("failed to find msg type for seq:%" PRId64 ", gen ahandle for type %s", seq, TMSG_INFO(pMsg->msgType));
   } else {
     taosThreadMutexLock(&pTrans->seqMutex);
@@ -1638,6 +1640,36 @@ bool cliMayGetAhandle(STrans* pTrans, SRpcMsg* pMsg) {
     taosThreadMutexUnlock(&pTrans->seqMutex);
   }
   return true;
+}
+
+static void processAstraClientResponse(STrans* transport, SRpcMsg* msg) {
+  int64_t ref = msg->info.syncMsgRef;
+  if (ref) {
+    STransSyncMsg* sync = taosAcquireRef(transGetSyncMsgMgt(), ref);
+    if (sync != NULL) {
+      // The waiter ref identifies the caller across all Astra instances. Only its first matching
+      // response may take ownership of the body and wake the caller.
+      bool delivered = sync->seq == msg->info.seq && sync->requestType + 1 == msg->msgType &&
+                       atomic_val_compare_exchange_8(&sync->completed, 0, 1) == 0;
+      if (delivered) {
+        *sync->pRsp = *msg;
+        sync->pRsp->info.syncMsgRef = 0;
+        msg->pCont = NULL;
+        int32_t wakeCode = tsem2_post(sync->pSem);
+        if (wakeCode) tError("failed to wake Astra request:%" PRId64 ", code:%s", ref, tstrerror(wakeCode));
+      }
+      transReleaseExHandle(transGetSyncMsgMgt(), ref);
+      if (delivered) return;
+    }
+  } else if (transport != NULL && cliMayGetAhandle(transport, msg)) {
+    transport->cfp(transport->parent, msg, NULL);
+    return;
+  }
+  if (msg->info.syncMsgRef || msg->msgType == TDMT_MND_STREAM_HEARTBEAT_RSP) {
+    rpcFreeCont(msg->pCont);
+    msg->pCont = NULL;
+  }
+  tDebug("taosd %s received from taosd, ignore", TMSG_INFO(msg->msgType));
 }
 
 void* processSvrMsg(void* arg) {
@@ -1658,33 +1690,16 @@ void* processSvrMsg(void* arg) {
     taosResetQitems(qall);
     for (int i = 0; i < numOfMsgs; i++) {
       taosGetQitem(qall, (void**)&pRpcMsg);
-      taosThreadMutexLock(&mutex[1]);
-      RpcCfp    fp = NULL;
-      void*     parent = NULL;
       STraceId* trace = &pRpcMsg->info.traceId;
       tGDebug("taos %s received from taosd", TMSG_INFO(pRpcMsg->msgType));
       STrans* pTrans = NULL;
-      transGetCb(pRpcMsg->type, &pTrans);
-
-      taosThreadMutexUnlock(&mutex[1]);
-
-      if (pTrans != NULL) {
-        if (cliMayGetAhandle(pTrans, pRpcMsg)) {
-          if (pRpcMsg->info.reqWithSem == NULL) {
-            (pTrans->cfp)(pTrans->parent, pRpcMsg, NULL);
-          } else {
-            STransReqWithSem* reqWithSem = pRpcMsg->info.reqWithSem;
-            memcpy(&reqWithSem->pMsg, pRpcMsg, sizeof(SRpcMsg));
-            tsem_post(reqWithSem->sem);
-          }
-        } else {
-          if (pRpcMsg->msgType == TDMT_MND_STREAM_HEARTBEAT_RSP) {
-            rpcFreeCont(pRpcMsg->pCont);
-            pRpcMsg->pCont = NULL;
-          }
-          tDebug("taosd %s received from taosd, ignore", TMSG_INFO(pRpcMsg->msgType));
-        }
+      if (!pRpcMsg->info.syncMsgRef) {
+        taosThreadMutexLock(&mutex[1]);
+        transGetCb(pRpcMsg->type, &pTrans);
+        taosThreadMutexUnlock(&mutex[1]);
       }
+
+      processAstraClientResponse(pTrans, pRpcMsg);
       taosFreeQitem(pRpcMsg);
     }
     taosUpdateItemSize(qinfo.queue, numOfMsgs);
@@ -1827,14 +1842,15 @@ int32_t transGetCb(RPC_TYPE type, STrans** ppTransport) {
 int32_t transSendReq(STrans* pTransport, SRpcMsg* pMsg, void* pEpSet) {
   SRpcMsg* pTemp;
 
-  taosAllocateQitem(sizeof(SRpcMsg), DEF_QITEM, 0, (void**)&pTemp);
+  TAOS_CHECK_RETURN(taosAllocateQitem(sizeof(SRpcMsg), DEF_QITEM, 0, (void**)&pTemp));
   memcpy(pTemp, pMsg, sizeof(SRpcMsg));
 
   int64_t cidx = multiQ[0]->idx++;
   int32_t idx = cidx % (multiQ[0]->numOfThread);
   tDebug("taos request is sent , type:%s, contLen:%d, item:%p", TMSG_INFO(pMsg->msgType), pMsg->contLen, pTemp);
-  taosWriteQitem(multiQ[0]->qhandle[idx], pTemp);
-  return 0;
+  int32_t code = taosWriteQitem(multiQ[0]->qhandle[idx], pTemp);
+  if (code != 0) taosFreeQitem(pTemp);
+  return code;
 }
 int32_t transSendResp(const SRpcMsg* pMsg) {
   SRpcMsg* pTemp;

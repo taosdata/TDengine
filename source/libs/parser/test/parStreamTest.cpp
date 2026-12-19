@@ -3743,6 +3743,192 @@ static void pstCheckParsedStreamRollupTagCol(const char* pSql, const char* pExpe
   pstCheckParsedStreamRollupTagCols(pSql, expectedColNames, 1);
 }
 
+TEST_F(ParserStreamTest, LegacyReloadInfersDefaultDbOnlyFromAnUnqualifiedStreamName) {
+  array<char, 1024> message{};
+  SParseContext context{};
+  context.reloadStreamDb = "original_db";
+  context.pMsg = message.data();
+  context.msgLen = message.size();
+  context.pSql = "create stream s interval(1s) sliding(1s) from input_t into other_db.out_t "
+                 "as select _twstart as ts, last(v) as v from %%trows";
+  context.sqlLen = strlen(context.pSql);
+  SQuery* query = nullptr;
+  ASSERT_EQ(parse(&context, &query), TSDB_CODE_SUCCESS) << message.data();
+  unique_ptr<SQuery, decltype(&qDestroyQuery)> guard(query, qDestroyQuery);
+  auto* stmt = (SCreateStreamStmt*)query->pRoot;
+  auto* trigger = (SStreamTriggerNode*)stmt->pTrigger;
+  EXPECT_STREQ(stmt->streamDbName, "original_db");
+  EXPECT_STREQ(((SRealTableNode*)trigger->pTrigerTable)->table.dbName, "original_db");
+  EXPECT_STREQ(stmt->targetDbName, "other_db");
+
+  context.db = nullptr;
+  context.pSql = "create stream original_db.s interval(1s) sliding(1s) from input_t into other_db.out_t "
+                 "as select _twstart as ts, last(v) as v from %%trows";
+  context.sqlLen = strlen(context.pSql);
+  query = nullptr;
+  EXPECT_EQ(parse(&context, &query), TSDB_CODE_PAR_DB_NOT_SPECIFIED);
+  qDestroyQuery(query);
+}
+
+TEST_F(ParserStreamTest, LegacyReloadResolvesCalculationTablesFromOriginalBindings) {
+  // Both databases in the mock catalog contain stream_t1 and stream_t2 with matching schemas.
+  const char* calcDb = "0.stream_querydb";
+  unique_ptr<SArray, decltype(&taosArrayDestroy)> dbs(taosArrayFromList(&calcDb, 1, sizeof(calcDb)),
+                                                     taosArrayDestroy);
+  ASSERT_NE(dbs, nullptr);
+  SCMCreateStreamReq original{};
+  original.streamId = 1;
+  original.triggerTblUid = 1;
+  original.triggerDB = const_cast<char*>("0.stream_triggerdb");
+  original.calcDB = dbs.get();
+  auto check = [&](const string& sql, const char* streamDb, const char* expectedDb, const char* expectedCalcDb) {
+    SCOPED_TRACE(sql);
+    string workingSql = sql;
+    original.sql = const_cast<char*>(sql.c_str());
+    array<char, 1024> detail{};
+    SParseContext context{};
+    context.reloadStreamDb = streamDb;
+    context.pSql = workingSql.c_str();
+    context.sqlLen = workingSql.size();
+    context.pUser = "wangxiaoyu";
+    context.isSuperUser = true;
+    context.enableSysInfo = true;
+    context.privInfo = UINT16_MAX;
+    context.firstDayOfWeek = 1;
+    context.pMsg = detail.data();
+    context.msgLen = detail.size();
+    SCMCreateStreamReq result{};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&result, tFreeSCMCreateStreamReq);
+    int32_t code = qCompileStreamForReload(&context, &original, &result);
+    ASSERT_EQ(code, TSDB_CODE_SUCCESS) << detail.data();
+    EXPECT_STREQ(result.parseDb, expectedDb);
+    ASSERT_EQ(taosArrayGetSize(result.calcDB), 1);
+    EXPECT_STREQ(static_cast<const char*>(taosArrayGetP(result.calcDB, 0)), expectedCalcDb);
+  };
+  const string definition = " interval(1s) sliding(1s) from ";
+  const string query = " stream_options(config(timezone='UTC') | calc_notify_only) as select ts, c1 from ";
+  check("create stream stream_streamdb.s" + definition + "stream_triggerdb.stream_t1" + query + "stream_t2",
+        "stream_streamdb", "stream_querydb", calcDb);
+  check("create stream stream_streamdb.s" + definition + "stream_t1" + query + "stream_querydb.stream_t2",
+        "stream_streamdb", "stream_triggerdb", calcDb);
+  check("create stream stream_streamdb.s" + definition + "stream_triggerdb.stream_t1" + query +
+            "stream_querydb.stream_t2",
+        "stream_streamdb", "", calcDb);
+
+  original.outDB = const_cast<char*>("0.stream_outdb");
+  check("create stream stream_streamdb.s" + definition + "stream_triggerdb.stream_t1 into stream_t1(ts,c1) "
+            "as select _twstart as ts,last(c1) as c1 from stream_querydb.stream_t2",
+        "stream_streamdb", "stream_outdb", calcDb);
+  original.outDB = nullptr;
+  check("create stream s" + definition + "stream_triggerdb.stream_t1" + query + "stream_t2",
+        "stream_querydb", "stream_querydb", calcDb);
+}
+
+TEST_F(ParserStreamTest, LegacyReloadResolvesOnlyUniquelyBoundJoinInputs) {
+  const string prefix = "create stream stream_streamdb.s interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+                        "stream_options(config(timezone='UTC') | calc_notify_only) as select a.ts, a.c1 from ";
+  // Use the vgroup from generateTestTables so these fixtures do not change plans in later tests.
+  constexpr int16_t existingVgroup = 2;
+  for (const char* name : {"reload_missing_input", "reload_view_input", "reload_virtual_input"}) {
+    g_mockCatalogService->createTableBuilder("stream_querydb", name, TSDB_NORMAL_TABLE, 2)
+        .setVgid(existingVgroup).addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP).addColumn("c1", TSDB_DATA_TYPE_INT).done();
+  }
+  g_mockCatalogService->createTableBuilder("stream_triggerdb", "reload_virtual_input", TSDB_VIRTUAL_NORMAL_TABLE, 2)
+      .setVgid(existingVgroup).addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP).addColumn("c1", TSDB_DATA_TYPE_INT).done();
+  auto check = [&](const string& tables, const char* ambiguousTable, int expectedViewLookups) {
+    const string sql = prefix + tables;
+    SCOPED_TRACE(sql);
+    array<char, 1024> detail{};
+    SParseContext context{};
+    context.pUser = "wangxiaoyu";
+    context.isSuperUser = true;
+    context.enableSysInfo = true;
+    context.privInfo = UINT16_MAX;
+    context.firstDayOfWeek = 1;
+    context.db = "stream_querydb";
+    context.pSql = sql.c_str();
+    context.sqlLen = sql.size();
+    context.pMsg = detail.data();
+    context.msgLen = detail.size();
+
+    SCMCreateStreamReq original{}, saved{}, result{};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> savedGuard(&saved, tFreeSCMCreateStreamReq);
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> resultGuard(&result, tFreeSCMCreateStreamReq);
+    original.streamId = 1;
+    original.sql = const_cast<char*>(sql.c_str());
+    ASSERT_EQ(qCompileStreamForReload(&context, &original, &saved), TSDB_CODE_SUCCESS) << detail.data();
+    ASSERT_EQ(taosArrayGetSize(saved.calcDB), 2);
+    // Use the real saved databases and readers, omitting only the field unavailable before the upgrade.
+    saved.parseDb[0] = 0;
+    context.db = nullptr;
+    context.reloadStreamDb = "stream_streamdb";
+    string workingSql(saved.sql);
+    context.pSql = workingSql.c_str();
+    context.sqlLen = workingSql.size();
+    int viewLookups = 0;
+    context.reloadViewParam = &viewLookups;
+    context.reloadViewExists = [](void* param, const SName* name, bool* exists) -> int32_t {
+      ++*static_cast<int*>(param);
+      EXPECT_STREQ(name->dbname, "stream_triggerdb");
+      *exists = !strcmp(name->tname, "reload_view_input");
+      EXPECT_TRUE(*exists || !strcmp(name->tname, "reload_missing_input"));
+      return TSDB_CODE_SUCCESS;
+    };
+    int32_t code = qCompileStreamForReload(&context, &saved, &result);
+    EXPECT_EQ(viewLookups, expectedViewLookups);
+    if (ambiguousTable) {
+      EXPECT_EQ(code, TSDB_CODE_PAR_DB_NOT_SPECIFIED);
+      EXPECT_NE(strstr(detail.data(), ambiguousTable), nullptr);
+    } else {
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS) << detail.data();
+      EXPECT_STREQ(result.parseDb, "stream_querydb");
+      EXPECT_EQ(taosArrayGetSize(result.calcDB), 2);
+    }
+  };
+  check("stream_t2 a join stream_triggerdb.stream_t1 b on a.ts=b.ts", nullptr, 0);
+  check("stream_t2 a join stream_triggerdb.stream_t1 b on a.ts=b.ts "
+        "join stream_querydb.stream_t1 c on a.ts=c.ts", nullptr, 0);
+  check("reload_missing_input a join stream_triggerdb.stream_t1 b on a.ts=b.ts", nullptr, 1);
+  check("reload_view_input a join stream_triggerdb.stream_t1 b on a.ts=b.ts", "reload_view_input", 1);
+  check("reload_virtual_input a join stream_triggerdb.stream_t1 b on a.ts=b.ts", "reload_virtual_input", 0);
+}
+
+#ifdef USE_GEOS
+TEST_F(ParserStreamTest, ReloadWritesGeometryTagIntoAWiderExistingTag) {
+  g_mockCatalogService->createTableBuilder("stream_outdb", "reload_geometry", TSDB_SUPER_TABLE, 2, 1)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addTag("g", TSDB_DATA_TYPE_GEOMETRY, 128 + VARSTR_HEADER_SIZE)
+      .done();
+  for (int width : {64, 128, 256}) {
+    const string sql = "create stream stream_streamdb.s interval(1s) sliding(1s) from stream_triggerdb.meters "
+                       "partition by tbname stream_options(config(timezone='UTC')) into stream_outdb.reload_geometry "
+                       "(ts,c1) tags(g geometry(" + to_string(width) + ") as st_geomfromtext('POINT (1 2)')) "
+                       "as select _twstart as ts, last(c1) as c1 from %%trows";
+    SCOPED_TRACE(sql);
+    array<char, 1024> detail{};
+    SParseContext context{};
+    context.db = "stream_streamdb";
+    context.pUser = "wangxiaoyu";
+    context.isSuperUser = true;
+    context.enableSysInfo = true;
+    context.privInfo = UINT16_MAX;
+    context.firstDayOfWeek = 1;
+    context.pSql = sql.c_str();
+    context.sqlLen = sql.size();
+    context.pMsg = detail.data();
+    context.msgLen = detail.size();
+    SCMCreateStreamReq original{}, result{};
+    original.streamId = 1;
+    original.sql = const_cast<char*>(sql.c_str());
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&result, tFreeSCMCreateStreamReq);
+    EXPECT_EQ(qCompileStreamForReload(&context, &original, &result),
+              width <= 128 ? TSDB_CODE_SUCCESS : TSDB_CODE_STREAM_INVALID_OUT_TABLE) << detail.data();
+  }
+}
+#endif
+
 static int32_t pstTranslateCreateStreamSql(const char* pSql, SQuery** ppQuery, char* pMsg, int32_t msgLen,
                                            const char* pTimezone = "UTC", int8_t firstDayOfWeek = 1) {
   SParseContext cxt = {0};

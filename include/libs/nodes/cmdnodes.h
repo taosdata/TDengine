@@ -1310,6 +1310,12 @@ typedef struct SDropStreamStmt {
   SNodeList* pStreamList;  // list of SStreamNode for batch drop
 } SDropStreamStmt;
 
+typedef struct SReloadStreamStmt {
+  ENodeType type;
+  char      dbName[TSDB_DB_NAME_LEN];
+  char      streamName[TSDB_STREAM_NAME_LEN];
+} SReloadStreamStmt;
+
 typedef struct SPauseStreamStmt {
   ENodeType type;
   char      streamDbName[TSDB_DB_NAME_LEN];

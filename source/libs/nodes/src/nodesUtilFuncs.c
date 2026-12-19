@@ -1336,6 +1336,9 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
     case QUERY_NODE_DROP_STREAM_STMT:
       code = makeNode(type, sizeof(SDropStreamStmt), &pNode);
       break;
+    case QUERY_NODE_RELOAD_STREAM_STMT:
+      code = makeNode(type, sizeof(SReloadStreamStmt), &pNode);
+      break;
     case QUERY_NODE_PAUSE_STREAM_STMT:
       code = makeNode(type, sizeof(SPauseStreamStmt), &pNode);
       break;

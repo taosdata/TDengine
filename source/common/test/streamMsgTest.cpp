@@ -1358,13 +1358,17 @@ TEST(StreamMsgTest, OnlyAlignedReaderDeploymentsUseTheExtendedHeader) {
   }
 }
 
-TEST(StreamMsgTest, OnlyAlignedTriggersRequireTheExtendedDeploymentHeader) {
-  for (bool aligned : {false, true}) {
+TEST(StreamMsgTest, AlignedAndReloadedTriggersRequireAnExtendedDeploymentHeader) {
+  for (int kind : {0, 1, 2, 3}) {
+    SCOPED_TRACE(kind);
+    bool aligned = (kind & 1) != 0;
+    bool reloaded = (kind & 2) != 0;
     SStmTaskDeploy source = {};
     source.task.type = STREAM_TRIGGER_TASK;
     source.msg.trigger.streamName = const_cast<char*>("beats");
     source.msg.trigger.triggerType = WINDOW_TYPE_INTERVAL;
     source.msg.trigger.addOptions = aligned ? STREAM_OPTION_TIME_ALIGN : 0;
+    source.msg.trigger.reloadCheckpointVersion = reloaded ? 7 : 0;
     uint8_t  wire[1024] = {};
     SEncoder encoder;
     tEncoderInit(&encoder, wire, sizeof(wire));
@@ -1375,7 +1379,7 @@ TEST(StreamMsgTest, OnlyAlignedTriggersRequireTheExtendedDeploymentHeader) {
     SDecoder    decoder;
     SStreamTask header = {};
     tDecoderInit(&decoder, wire, length);
-    EXPECT_EQ(aligned ? TSDB_CODE_MSG_DECODE_ERROR : 0, tDecodeStreamTask(&decoder, &header));
+    EXPECT_EQ(aligned || reloaded ? TSDB_CODE_MSG_DECODE_ERROR : 0, tDecodeStreamTask(&decoder, &header));
     tDecoderClear(&decoder);
     SStmTaskDeploy decoded = {};
     tDecoderInit(&decoder, wire, length);
@@ -1383,6 +1387,7 @@ TEST(StreamMsgTest, OnlyAlignedTriggersRequireTheExtendedDeploymentHeader) {
     EXPECT_EQ(length, decoder.pos);
     EXPECT_EQ(STREAM_TRIGGER_TASK, decoded.task.type);
     EXPECT_EQ(source.msg.trigger.addOptions, decoded.msg.trigger.addOptions);
+    EXPECT_EQ(source.msg.trigger.reloadCheckpointVersion, decoded.msg.trigger.reloadCheckpointVersion);
     tFreeSStmTaskDeploy(&decoded);
     tDecoderClear(&decoder);
   }

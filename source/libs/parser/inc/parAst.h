@@ -600,6 +600,7 @@ SNode* createStreamTriggerNode(SAstCreateContext* pCxt, SNode* pTriggerWindow, S
 SNode* createStreamWindowLayerNode(SAstCreateContext* pCxt, SNode* pWindow, SToken* pName);
 SNode* createStreamWindowPlanNode(SAstCreateContext* pCxt, SNodeList* pLayers);
 SNode* createDropStreamStmt(SAstCreateContext* pCxt, bool ignoreNotExists, SNodeList* pStreamList);
+SNode* createReloadStreamStmt(SAstCreateContext* pCxt, SToken* pDb, SToken* pStream);
 SNode* createPauseStreamStmt(SAstCreateContext* pCxt, bool ignoreNotExists, SNode* pStream);
 SNode* createResumeStreamStmt(SAstCreateContext* pCxt, bool ignoreNotExists, bool ignoreUntreated, SNode* pStream);
 SNode* createRecalcStreamStmt(SAstCreateContext* pCxt, SNode* pStream, SNode* pRange);

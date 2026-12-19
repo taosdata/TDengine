@@ -19,6 +19,7 @@
 #include "parToken.h"
 #include "taosdef.h"
 #include "thash.h"
+#include "tlockfree.h"
 #include "ttokendef.h"
 
 // All the keywords of the SQL language are stored in a hash table
@@ -583,20 +584,23 @@ static FORCE_INLINE bool isTimeUnitChar(char c) { return (tokenCharClass[(uint8_
 static FORCE_INLINE bool isDigitChar(char c) { return ((unsigned)(c) - '0') < 10; }
 
 static void* keywordHashTable = NULL;
+static SRWLatch keywordInitLock = 0;
 
 static int32_t doInitKeywordsTable(void) {
   int numOfEntries = tListLen(keywordTable);
 
-  keywordHashTable = taosHashInit(numOfEntries, MurmurHash3_32, true, false);
+  SHashObj* table = taosHashInit(numOfEntries, MurmurHash3_32, true, false);
+  if (!table) return terrno;
   for (int32_t i = 0; i < numOfEntries; i++) {
     keywordTable[i].len = (uint8_t)strlen(keywordTable[i].name);
     void*   ptr = &keywordTable[i];
-    int32_t code = taosHashPut(keywordHashTable, keywordTable[i].name, keywordTable[i].len, (void*)&ptr, POINTER_BYTES);
+    int32_t code = taosHashPut(table, keywordTable[i].name, keywordTable[i].len, (void*)&ptr, POINTER_BYTES);
     if (TSDB_CODE_SUCCESS != code) {
-      taosHashCleanup(keywordHashTable);
+      taosHashCleanup(table);
       return code;
     }
   }
+  atomic_store_ptr(&keywordHashTable, table);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -614,11 +618,12 @@ static int32_t tKeywordCode(const char* z, int n) {
     }
   }
 
-  if (keywordHashTable == NULL) {
+  void* table = atomic_load_ptr(&keywordHashTable);
+  if (table == NULL) {
     return TK_NK_ILLEGAL;
   }
 
-  SKeyword** pKey = (SKeyword**)taosHashGet(keywordHashTable, key, n);
+  SKeyword** pKey = (SKeyword**)taosHashGet(table, key, n);
   return (pKey != NULL) ? (*pKey)->type : TK_NK_ID;
 }
 
@@ -1044,10 +1049,15 @@ SToken tStrGetToken(const char* str, int32_t* i, bool isPrevOptr, bool* pIgnoreC
 
 bool taosIsKeyWordToken(const char* z, int32_t len) { return (tKeywordCode((char*)z, len) != TK_NK_ID); }
 
-int32_t taosInitKeywordsTable() { return doInitKeywordsTable(); }
+int32_t taosInitKeywordsTable() {
+  taosWLockLatch(&keywordInitLock);
+  int32_t code = atomic_load_ptr(&keywordHashTable) ? TSDB_CODE_SUCCESS : doInitKeywordsTable();
+  taosWUnLockLatch(&keywordInitLock);
+  return code;
+}
 
 void taosCleanupKeywordsTable() {
-  void* m = keywordHashTable;
+  void* m = atomic_load_ptr(&keywordHashTable);
   if (m != NULL && atomic_val_compare_exchange_ptr(&keywordHashTable, m, 0) == m) {
     taosHashCleanup(m);
   }

@@ -524,6 +524,40 @@ int32_t cloneVal(void *src, void **dst) {
 
 #ifndef TD_ASTRA_RPC
 extern "C" int32_t runNativeHeartbeatScenario(int32_t, int32_t *, int32_t *, int32_t *, int64_t *);
+extern "C" int32_t sendOnStoppedNativeQueue(void *, SEpSet *, SRpcMsg *, SRpcMsg *, int32_t *);
+
+TEST(NativeSyncRequestTest, StoppedQueueReturnsModuleQuitAndConsumesRequestBody) {
+  SRpcInit init{};
+  init.label = (char *)"stoppedQueue";
+  init.user = (char *)"user";
+  init.connType = TAOS_CONN_CLIENT;
+  init.numOfThreads = 1;
+  init.shareConnLimit = 1;
+  void *client = rpcOpen(&init);
+  ASSERT_NE(client, nullptr);
+
+  SEpSet eps{};
+  eps.numOfEps = 1;
+  eps.eps[0].port = 6030;
+  tstrncpy(eps.eps[0].fqdn, "127.0.0.1", sizeof(eps.eps[0].fqdn));
+  SRpcMsg req{}, rsp{};
+  req.msgType = TDMT_STREAM_SYNC_CHECKPOINT;
+  req.contLen = 1;
+  req.pCont = rpcMallocCont(req.contLen);
+  if (req.pCont == nullptr) {
+    rpcClose(client);
+    FAIL() << "failed to allocate the checkpoint request";
+  }
+  int32_t sendCode = 0;
+  int32_t setupCode = sendOnStoppedNativeQueue(client, &eps, &req, &rsp, &sendCode);
+  if (setupCode != TSDB_CODE_SUCCESS) rpcFreeCont(req.pCont);
+  rpcClose(client);
+  ASSERT_EQ(setupCode, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(sendCode, TSDB_CODE_RPC_MODULE_QUIT);
+  EXPECT_EQ(rsp.code, sendCode);
+  EXPECT_EQ(req.pCont, nullptr);
+  EXPECT_EQ(rsp.pCont, nullptr);
+}
 
 class NativeHeartbeatTest : public testing::Test {
  protected:
@@ -581,6 +615,35 @@ TEST_F(NativeHeartbeatTest, OtherResponseKeepsContextFallback) {
 #endif
 
 #ifdef TD_ASTRA_RPC
+extern "C" int32_t runAstraCheckpointWait(bool, int32_t*, int32_t*, int32_t*);
+
+TEST(AstraCheckpointTest, TimeoutReleasesWaiterAndDropsLateResponse) {
+  int32_t code = 0, pending = -1, lateBodyFrees = 0;
+  ASSERT_EQ(0, runAstraCheckpointWait(false, &code, &pending, &lateBodyFrees));
+  EXPECT_EQ(TSDB_CODE_TIMEOUT_ERROR, code);
+  EXPECT_EQ(0, pending);
+  EXPECT_EQ(1, lateBodyFrees);
+}
+
+TEST(AstraCheckpointTest, QueueRefusalReturnsSendError) {
+  int32_t code = 0, pending = -1, lateBodyFrees = 0;
+  ASSERT_EQ(0, runAstraCheckpointWait(true, &code, &pending, &lateBodyFrees));
+  EXPECT_EQ(TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY, code);
+  EXPECT_EQ(0, pending);
+}
+
+extern "C" int32_t runAstraInterleavedCheckpointReplies(int32_t*, int32_t*, int32_t*, int32_t*);
+
+TEST(AstraCheckpointTest, SameSequenceOnTwoClientsAndDuplicateReply) {
+  int32_t delivered[2] = {0}, secondWait = 0, discarded = 0, asyncCallbacks = 0;
+  ASSERT_EQ(0, runAstraInterleavedCheckpointReplies(delivered, &secondWait, &discarded, &asyncCallbacks));
+  EXPECT_EQ(1, delivered[0]);
+  EXPECT_EQ(3, delivered[1]);
+  EXPECT_EQ(1, asyncCallbacks);
+  EXPECT_EQ(TSDB_CODE_TIMEOUT_ERROR, secondWait);
+  EXPECT_EQ(1, discarded);
+}
+
 extern "C" int32_t runAstraHeartbeatScenario(int32_t, int32_t *, int32_t *, int32_t *, int32_t *);
 
 class AstraHeartbeatTest : public testing::Test {

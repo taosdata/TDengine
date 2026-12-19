@@ -126,7 +126,19 @@ static const char* gMndStreamState[] = {"X", "W", "N"};
 typedef enum EStreamRawUpdateKind {
   MND_STREAM_RAW_UPDATE_FULL = 0,
   MND_STREAM_RAW_UPDATE_RECALC_PATCH = 1,
+  MND_STREAM_RAW_UPDATE_PLAN = 2,
+  MND_STREAM_RAW_HANDOFF_LIFECYCLE = 3,
+  MND_STREAM_RAW_HANDOFF_ROLLBACK = 4,
+  MND_STREAM_RAW_UPDATE_SNODE = 5,
+  // Old stream rows have no trailing update kind and carry the sNode owner.
+  MND_STREAM_RAW_LEGACY_FULL = 6,
+  MND_STREAM_RAW_UPDATE_LIFECYCLE = 7,
 } EStreamRawUpdateKind;
+
+typedef struct SStreamSnodeReassign {
+  char    name[TSDB_STREAM_FNAME_LEN];
+  int64_t streamId;
+} SStreamSnodeReassign;
 
 #define GOT_SNODE(_snodeId) ((_snodeId) != 0)
 #define STREAM_IS_RUNNING(_ss) ((_ss)->triggerTask && STREAM_STATUS_RUNNING == (_ss)->triggerTask->status)
@@ -625,6 +637,8 @@ int32_t  doCreateTrans(SMnode *pMnode, SStreamObj *pStream, SRpcMsg *pReq, ETrnC
                        const char *pMsg, STrans **pTrans1);
 int32_t  mndPersistTransLog(SStreamObj *pStream, STrans *pTrans, int32_t status);
 SSdbRaw *mndStreamActionEncode(SStreamObj *pStream);
+SSdbRaw *mndStreamEncodeTxnMarker(const SStreamObj *snapshot);
+int32_t mndStreamTransAppendTxnMarker(const SStreamObj *snapshot, STrans *trans);
 int32_t  mndValidateStreamTimeConfig(const SCMCreateStreamReq* pCreate);
 
 int32_t mndGetStreamObj(SMnode *pMnode, int64_t streamId, SStreamObj **pStream);
@@ -637,6 +651,23 @@ int32_t mndStreamSetStopStreamTasksActions(SMnode* pMnode, STrans *pTrans, uint6
 
 int32_t msmInitRuntimeInfo(SMnode *pMnode);
 int32_t mndStreamTransAppend(SStreamObj *pStream, STrans *pTrans, int32_t status);
+int32_t mndStreamTransAppendSnodeUpdate(SStreamObj *pStream, int32_t snodeId, STrans *pTrans);
+int32_t mndProcessStreamHandoff(SRpcMsg* rpc);
+int32_t mndVerifyReloadProbe(SRpcMsg* rpc);
+int32_t mndGetReloadStepFailure(STrans* trans, bool* rollbackPending);
+int32_t mndBuildReloadStepFailure(int32_t error, bool rollbackPending, SRpcMsg* rsp);
+int32_t mndAppendStreamHandoffRow(SStreamObj* row, SCMCreateStreamReq* plan, uint64_t revision, int64_t operation,
+                                  int32_t floor, bool stop, int8_t kind, ETrnStage stage, STrans* trans);
+int32_t mndStreamTransAppendPlan(SStreamObj* stream, SCMCreateStreamReq* plan, int64_t operation, int32_t checkpointVersion, STrans* trans);
+int32_t mndStreamValidateDefinition(SMnode* mnode, SRpcMsg* rpc, SCMCreateStreamReq* plan);
+int32_t mndStreamGetExtTriggerSpec(const SCMCreateStreamReq* create, const SStreamExtTriggerSpec** trigger);
+int32_t mndStreamValidateReloadPlan(const SCMCreateStreamReq* old, const SCMCreateStreamReq* plan, char* message,
+                                    size_t capacity);
+int32_t mndStreamCheckReloadCheckpoint(SMnode* mnode, SStreamObj* stream, int32_t* version);
+int32_t mndProcessReloadStream(SRpcMsg* rpc);
+int32_t mndProcessReloadStreamStep(SRpcMsg* rpc);
+bool    mndReloadStepNeedsReceipt(SMnode *mnode, const STrans *child);
+void    mndLogReloadStepResult(const STrans* trans, const STransAction* action);
 int32_t mndStreamTransAppendLifecycleUpdate(SStreamObj* pStream, int8_t userStopped, int64_t updateTime,
                                             STrans* pTrans);
 int32_t mndStreamTransAppendRecalcUpdate(SStreamObj* pStream, uint64_t revision, SArray* pRequests, STrans* pTrans,

@@ -459,6 +459,8 @@
   TD_DEF_MSG_TYPE(TDMT_STREAM_FETCH_EXT, "stream-fetch-ext", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_STREAM_VALIDATE_RESULT, "stream-validate-result", NULL, NULL)
   
+  TD_DEF_MSG_TYPE(TDMT_STREAM_RELOAD_PROBE, "stream-reload-probe", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_STREAM_RELOAD_CHECKPOINT, "stream-reload-checkpoint", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_STREAM_MSG)
 
   // Reserved EXCLUSIVELY for messages that must be defined
@@ -579,6 +581,11 @@
   TD_DEF_MSG_TYPE(TDMT_MND_CHECK_COL_REF_BY_PRIV, "check-col-ref-by-priv", SMndCheckColRefReq, SMndCheckColRefRsp)
   // cls heartbeat thread -> mnode write thread: apply/save a CLS response (everything of cls that creates a transaction)
   TD_DEF_MSG_TYPE(TDMT_MND_CLS_APPLY, "cls-apply", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_RELOAD_STREAM, "reload-stream", SMReloadStreamReq, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_RELOAD_STREAM_STEP, "reload-stream-step", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF, "mnode-stream-handoff", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF_UNDO, "mnode-stream-handoff-undo", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_VERIFY_RELOAD_PROBE, "verify-reload-probe", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_MND_EXT_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_XNODE_MSG)  //10 << 8

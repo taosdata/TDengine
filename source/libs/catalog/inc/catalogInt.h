@@ -536,6 +536,9 @@ typedef struct SCtgBatch {
 
 typedef struct SCtgJob {
   int64_t   refId;
+  int32_t   refPool;
+  int8_t    inlineCallback;
+  SArray*   syncBatches;  // Non-NULL only while a synchronous caller drives the batch queue.
   int32_t   batchId;
   SHashObj* pBatchs;
   SHashObj* pDbShortNameMap;  // key: short db name, value: full db name
@@ -732,7 +735,6 @@ typedef struct SCtgDropTbIndexMsg {
 typedef struct SCtgClearCacheMsg {
   SCatalog* pCtg;
   bool      clearMeta;
-  bool      freeCtg;
 } SCtgClearCacheMsg;
 
 typedef struct SCtgUpdateEpsetMsg {
@@ -840,7 +842,6 @@ typedef struct SCtgCacheOperation {
   void*   data;
   bool    syncOp;
   tsem_t  rspSem;
-  bool    stopQueue;
   bool    unLocked;
 } SCtgCacheOperation;
 
@@ -866,7 +867,7 @@ typedef struct SCatalogMgmt {
   void*        timer;
   tmr_h        cacheTimer;
   TdThread     updateThread;
-  SHashObj*    pCluster;  // key: clusterId, value: SCatalog*
+  SHashObj*    pCluster;  // key: (clusterId, forStreamReload), value: SCatalog*
   SCatalogStat statInfo;
   SCatalogCfg  cfg;
 } SCatalogMgmt;
@@ -1215,6 +1216,7 @@ void    ctgdShowTableMeta(SCatalog* pCtg, const char* tbName, STableMeta* p);
 void    ctgdShowClusterCache(SCatalog* pCtg);
 int32_t ctgdShowCacheInfo(void);
 int32_t ctgdShowStatInfo(void);
+void    ctgdShowCacheAndStatLocked(void);
 
 int32_t ctgRemoveTbMetaFromCache(SCatalog* pCtg, SName* pTableName, bool syncReq, bool related);
 int32_t ctgGetTbMetaFromCache(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgTbMetaCtx* ctx, STableMeta** pTableMeta);
@@ -1259,7 +1261,7 @@ int32_t ctgUpdateVgEpsetEnqueue(SCatalog* pCtg, char* dbFName, int32_t vgId, SEp
 int32_t ctgUpdateTbIndexEnqueue(SCatalog* pCtg, STableIndex** pIndex, bool syncOp);
 int32_t ctgDropViewMetaEnqueue(SCatalog* pCtg, const char* dbFName, uint64_t dbId, const char* viewName,
                                uint64_t viewId, bool syncOp);
-int32_t ctgClearCacheEnqueue(SCatalog* pCtg, bool clearMeta, bool freeCtg, bool stopQueue, bool syncOp);
+int32_t ctgClearCacheEnqueue(SCatalog* pCtg, bool clearMeta, bool syncOp);
 int32_t ctgMetaRentInit(SCtgRentMgmt* mgmt, uint32_t rentSec, int8_t type, int32_t size);
 int32_t ctgMetaRentAdd(SCtgRentMgmt* mgmt, void* meta, int64_t id, int32_t size);
 int32_t ctgMetaRentUpdate(SCtgRentMgmt* mgmt, void* meta, int64_t id, int32_t size, __compar_fn_t sortCompare,
@@ -1336,6 +1338,7 @@ int32_t ctgLaunchBatchs(SCatalog* pCtg, SCtgJob* pJob, SHashObj* pBatchs);
 int32_t ctgInitJob(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob** job, const SCatalogReq* pReq, catalogCallback fp,
                    void* param);
 int32_t ctgLaunchJob(SCtgJob* pJob);
+int32_t ctgCallUserCb(void* param);
 int32_t ctgMakeAsyncRes(SCtgJob* pJob);
 int32_t ctgLaunchSubTask(SCtgTaskReq* pReq, CTG_TASK_TYPE type, ctgSubTaskCbFp fp, void* param);
 int32_t ctgGetTbCfgCb(SCtgTaskReq* pReq);
@@ -1383,7 +1386,7 @@ int32_t ctgCloneTableIndex(SArray* pIndex, SArray** pRes);
 void    ctgFreeSTableIndex(void* info);
 void    ctgClearSubTaskRes(SCtgSubRes* pRes);
 void    ctgFreeQNode(SCtgQNode* node);
-void    ctgClearHandle(SCatalog* pCtg);
+void    ctgClearHandle(SCatalog* pCtg, bool shrink);
 void    ctgFreeTbCacheImpl(SCtgTbCache* pCache, bool lock);
 void    ctgFreeViewCacheImpl(SCtgViewCache* pCache, bool lock);
 #if defined(BUILD_TEST)
@@ -1428,6 +1431,8 @@ void     ctgResetCacheTimer(void);
 int32_t  ctgBuildUseDbOutput(SUseDbOutput** ppOut, SDBVgInfo* vgInfo);
 
 int32_t ctgGetTbMeta(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgTbMetaCtx* ctx, STableMeta** pTableMeta);
+// The caller holds the catalog read lock, including on asynchronous task and reply paths.
+int32_t ctgGetCachedTbMeta(SCatalog* pCtg, const SName* pTableName, STableMeta** pTableMeta);
 int32_t ctgGetCachedStbNameFromSuid(SCatalog* pCtg, char* dbFName, uint64_t suid, char** stbName);
 int32_t ctgGetTbTagCb(SCtgTaskReq* pReq);
 int32_t ctgGetUserCb(SCtgTaskReq* pReq);

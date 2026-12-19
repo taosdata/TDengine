@@ -372,6 +372,8 @@ const char* nodesNodeName(ENodeType type) {
       return "CreateFunctionStmt";
     case QUERY_NODE_DROP_FUNCTION_STMT:
       return "DropFunctionStmt";
+    case QUERY_NODE_RELOAD_STREAM_STMT:
+      return "ReloadStreamStmt";
     case QUERY_NODE_PAUSE_STREAM_STMT:
       return "PauseStreamStmt";
     case QUERY_NODE_RESUME_STREAM_STMT:

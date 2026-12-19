@@ -432,18 +432,36 @@ void    streamReleaseTask(void* taskAddr);
 int32_t streamAcquireTriggerTask(int64_t streamId, SStreamTask** ppTask, void** ppAddr);
 void    streamHandleTaskError(int64_t streamId, int64_t taskId, int32_t errCode);
 void smUndeploySnodeTasks(bool cleanup);
+
+typedef enum {
+  // Final verification allows two RPC intervals per checkpoint peer and one for validation and reply.
+  STREAM_RELOAD_VERIFY_INTERVALS = 2 * 2 + 1,
+  // ARM also authorizes the probe, generates the local checkpoint and reads it back before final verification.
+  STREAM_RELOAD_ARM_INTERVALS = 1 + 2 + STREAM_RELOAD_VERIFY_INTERVALS,
+} EStreamReloadWait;
+
+static inline int32_t streamReloadWaitMs(int32_t rpcTimeoutMs, EStreamReloadWait intervals) {
+  int64_t waitMs = (int64_t)rpcTimeoutMs * intervals;
+  return waitMs > INT32_MAX ? INT32_MAX : (int32_t)waitMs;
+}
+
+int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *version);
+// TDMT_STREAM_RELOAD_CHECKPOINT envelope: zero, command, streamId, operation, version, checkpoint bytes.
+#define STREAM_RELOAD_STAGE_CHECKPOINT     (-2)
+#define STREAM_RELOAD_PROMOTE_CHECKPOINT   (-3)
+#define STREAM_RELOAD_REPAIR_CHECKPOINT    (-4)
+#define STREAM_RELOAD_CANCEL_CHECKPOINT    (-5)
+#define STREAM_RELOAD_CHECKPOINT_HEADER_SIZE (3 * INT_BYTES + 2 * LONG_BYTES)
+int32_t streamMigrateCheckpointFiles(void);
+int32_t streamProcessReloadCheckpoint(const void* request, int32_t size);
+int32_t streamMergePeerCheckpoint(int64_t streamId, void* data, int32_t size, void** newer, int64_t* newerSize);
 int32_t streamWriteCheckPoint(int64_t streamId, void* data, int64_t dataLen);
 int32_t streamReadCheckPoint(int64_t streamId, void** data, int64_t* dataLen);
 void    streamDeleteCheckPoint(int64_t streamId);
 int32_t streamSyncWriteCheckpoint(int64_t streamId, SEpSet* epSet, void* data, int64_t dataLen);
 int32_t streamSyncDeleteCheckpoint(int64_t streamId, SEpSet* epSet);
-/**
- * @param result Correlated peer I/O or local checkpoint persistence result.
- * Pending tasks retry I/O failures; file corruption fails startup on the next resume.
- * Success marks pending/retrying tasks ready without clearing a corruption error.
- * @return The original failure, or the task lookup result on success.
- */
-int32_t streamCheckpointSyncComplete(int64_t streamId, int32_t result);
+bool    streamCheckpointPeerUnavailable(int32_t code);
+int32_t streamApplyCheckpointSyncResponse(int64_t streamId, int64_t requestId, int32_t result, void* data, int32_t len);
 // int32_t streamCheckpointSetNotReady(int64_t streamId);
 // bool    streamCheckpointIsReady(int64_t streamId);
 int32_t streamSyncAllCheckpoints(SEpSet* epSet);
