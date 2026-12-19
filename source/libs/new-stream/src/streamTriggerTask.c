@@ -7881,18 +7881,6 @@ void stTriggerTaskNextTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow
 }
 
 #define STREAM_TRIGGER_CHECKPOINT_INIT_VERSION             1
-#define STREAM_TRIGGER_CHECKPOINT_ADD_LAST_SCAN_VERSION    2
-// v3 stores EXT progress by reader task ID and is retained for compatibility only.
-#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_PROGRESS_VERSION 3
-#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_REGISTRY_VERSION 4
-#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_VERSION  5
-#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_UID_MAPPING_VERSION 6
-// v7 persists the LAST_TS_EXT bootstrap identities (uid -> reader gid). They are not derivable
-// after a restart: boundDetermined is restored as true when any EXT progress was persisted, which
-// permanently suppresses STRIGGER_PULL_LAST_TS_EXT, and the META map only holds uids that produced
-// new rows. Without them an external virtual-table calc loses every remote uid that has no fresh
-// row after the restart.
-#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BOOTSTRAP_UID_VERSION 7
 // v8 switches the persisted EXT binding completed cutoff from microseconds to nanoseconds so a
 // nanosecond-precision task survives the checkpoint round-trip without sub-microsecond loss.
 #define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_NANO_VERSION   8
@@ -7902,18 +7890,9 @@ void stTriggerTaskNextTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow
 #define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_PREV_REPAIR_VERSION     12
 // v13 extends the existing event snapshot section beyond overlapping COUNT windows.
 #define STREAM_TRIGGER_CHECKPOINT_ADD_PREV_IDENTITY_VERSION       14
-// v15 stores the registry identity that owns every EXT binding record. A virtual table can be
-// referenced through more than one external registry entry (its columns may come from different
-// sources), and a zero-binding target's synthetic TRIGGER binding carries no column identity of
-// its own, so (virtualUid, virtualGid, kind) could only be resolved to the FIRST reference that
-// lists the virtual table: the recovered cutoff then landed on the wrong reader.
-#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_REGISTRY_VERSION 15
 #define STREAM_TRIGGER_CHECKPOINT_ALIGNED_REPAIR_VERSION           16
 #define STREAM_TRIGGER_CHECKPOINT_ORDINARY_STATE_VERSION           17
 #define STREAM_TRIGGER_CHECKPOINT_FIRST_CLOSE_VERSION              18
-#define STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION         19
-#define STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION           20
-#define STREAM_TRIGGER_CHECKPOINT_FORMAT_VERSION                   STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION
 
 typedef struct {
   STimeWindow range;
@@ -10192,12 +10171,13 @@ static int32_t stTriggerTaskEncodeCheckpointPredecessor(SEncoder *pEncoder, int6
 // EXT and S/E reader cursors include rows owned by allocated calculations, including requests
 // waiting for input and requests sent to a runner. Keep the previous durable checkpoint until
 // every such request completes; open-window replay floors alone cannot protect those rows.
-static bool stTriggerTaskHasUnfinishedExtCalc(SStreamTriggerTask *pTask) {
+static bool stTriggerTaskShouldWaitForCalc(SStreamTriggerTask *pTask, bool handoff) {
   SSTriggerRealtimeContext *pContext = pTask->pRealtimeContext;
-  if (pContext == NULL || (!stStateTrueForRequiresWalReplay(pTask) &&
-      tSimpleHashGetSize(pContext->pReaderExtProgress) == 0)) {
+  if (pContext == NULL) return false;
+  // Ordinary WAL checkpoints already capture a safe replay cursor. Only a
+  // handoff must also drain every ordinary calculation before freezing the task.
+  if (!handoff && !stStateTrueForRequiresWalReplay(pTask) && !tSimpleHashGetSize(pContext->pReaderExtProgress))
     return false;
-  }
   bool unfinished = false;
   taosRLockLatch(&pTask->calcPoolLock);
   int32_t iter = 0;
@@ -10742,7 +10722,7 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
 
   if (atomic_load_32(&pTask->startupCloseRequests) ||
       (!stateCandidatesChecked && stTriggerTaskHasUncheckpointedStateCandidates(pTask)) ||
-      stTriggerTaskHasUnfinishedExtCalc(pTask)) {
+      stTriggerTaskShouldWaitForCalc(pTask, false)) {
     goto _end;
   }
 
@@ -11147,7 +11127,7 @@ _end:
 }
 
 int32_t stTriggerTaskDoGenCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t *pLen, int32_t version) {
-  if (stTriggerTaskHasUnfinishedExtCalc(pTask)) {
+  if (stTriggerTaskShouldWaitForCalc(pTask, false)) {
     *pLen = 0;
     return TSDB_CODE_SUCCESS;
   }
@@ -11215,19 +11195,25 @@ static int32_t stTriggerTaskSyncCommittedCheckpoint(SStreamTriggerTask *pTask, v
   return code;
 }
 
-static SSTriggerCheckpointResult stTriggerTaskGenCheckpoint(SStreamTriggerTask *pTask, bool closing) {
+static SSTriggerCheckpointResult stTriggerTaskGenCheckpointImpl(SStreamTriggerTask *pTask, bool closing, bool handoff) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
   uint8_t                  *buf = NULL;
   int64_t                   len = 0;
   int64_t                   allocatedLen = 0;
   bool                      prevWindowLocked = false;
+  bool                      checkpointPublishAttempted = false;
+  int32_t                   version = 0;
   SSTriggerCheckpointResult result = {.status = STRIGGER_CHECKPOINT_SKIPPED, .code = TSDB_CODE_SUCCESS};
+
+  // An undeploy after a failed restore must not overwrite a checkpoint from the preceding deployment.
+  if (pTask->reloadCheckpointVersion > 0 &&
+      (pTask->pRealtimeContext == NULL || !pTask->pRealtimeContext->haveReadCheckpoint)) return result;
 
   // Ordinary WAL STATE_WINDOW rebuilds its windows from startVer. Its doneVer already excludes the page
   // waiting for partition values, so undeploy can persist earlier confirmed output.
   if (atomic_load_32(&pTask->startupCloseRequests) || stTriggerTaskHasNestedRecoveryOwner(pTask) ||
-      stTriggerTaskHasUnfinishedExtCalc(pTask) || stOrdinaryCheckpointPending(pTask, closing) ||
+      stTriggerTaskShouldWaitForCalc(pTask, handoff) || stOrdinaryCheckpointPending(pTask, closing) ||
       (atomic_load_32(&pTask->alignedCheckpointHold) &&
        !(closing && stCanCheckpointFinishedFuture(pTask, pTask->pAlignedChainUpdate)))) {
     result.status = STRIGGER_CHECKPOINT_DEFERRED;
@@ -11240,7 +11226,7 @@ static SSTriggerCheckpointResult stTriggerTaskGenCheckpoint(SStreamTriggerTask *
     result.status = STRIGGER_CHECKPOINT_DEFERRED;
     goto _end;
   }
-  int32_t version = atomic_add_fetch_32(&pTask->checkpointVersion, 1);
+  version = atomic_add_fetch_32(&pTask->checkpointVersion, 1);
   ST_TASK_DLOG("[checkpoint] start to generate checkpoint with version %d", version);
   code = stTriggerTaskDoGenCheckpointLocked(pTask, buf, &len, version, true, false);
   QUERY_CHECK_CODE(code, lino, _end);
@@ -11264,18 +11250,27 @@ static SSTriggerCheckpointResult stTriggerTaskGenCheckpoint(SStreamTriggerTask *
   }
   taosWUnLockLatch(&pTask->prevWindowUpdateLock);
   prevWindowLocked = false;
+  checkpointPublishAttempted = true;
   code = streamWriteCheckPoint(pTask->task.streamId, buf, len);
   QUERY_CHECK_CODE(code, lino, _end);
-  bool retrySync = !closing && (pTask->pRealtimeContext->drainingWalCheckpoint || pTask->checkpointSyncRetryMonoUs);
-  code = stTriggerTaskSyncCommittedCheckpoint(pTask, buf, len, retrySync);
-  buf = NULL;
-  QUERY_CHECK_CODE(code, lino, _end);
+  // ARM verifies and transfers this checkpoint through the mnode. A regular
+  // asynchronous peer write would expose it before that handoff is confirmed.
+  if (!handoff) {
+    bool retrySync = !closing && (pTask->pRealtimeContext->drainingWalCheckpoint || pTask->checkpointSyncRetryMonoUs);
+    code = stTriggerTaskSyncCommittedCheckpoint(pTask, buf, len, retrySync);
+    buf = NULL;
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
 
   result.status = STRIGGER_CHECKPOINT_GENERATED;
   pTask->pRealtimeContext->stateTrueForInitialCheckpoint = true;
   ST_TASK_DLOG("[checkpoint] generated checkpoint with version %d, len %" PRId64, version, len);
 
 _end:
+  if (handoff && version > 0 && !checkpointPublishAttempted) {
+    // No bytes were published, so a deferred ARM can retry the same reserved version.
+    atomic_store_32(&pTask->checkpointVersion, version - 1);
+  }
   if (prevWindowLocked) {
     taosWUnLockLatch(&pTask->prevWindowUpdateLock);
   }
@@ -11288,6 +11283,24 @@ _end:
   return result;
 }
 
+#ifdef BUILD_TEST
+bool stTriggerTestHandoffCheckpointDeferred(SStreamTriggerTask *task) {
+  return stTriggerTaskGenCheckpointImpl(task, true, true).status == STRIGGER_CHECKPOINT_DEFERRED;
+}
+#endif
+
+static SSTriggerCheckpointResult stTriggerTaskGenCheckpoint(SStreamTriggerTask *task, bool closing,
+                                                             bool requiredForStartup) {
+  taosRLockLatch(&task->reloadAdmission);
+  bool reserved = !closing && !requiredForStartup && task->reloadObservedOperation &&
+                  taosGetMonoTimestampNs() < task->reloadObservedUntilNs;
+  SSTriggerCheckpointResult result = reserved
+      ? (SSTriggerCheckpointResult){.status = STRIGGER_CHECKPOINT_DEFERRED, .code = TSDB_CODE_SUCCESS}
+      : stTriggerTaskGenCheckpointImpl(task, closing, false);
+  taosRUnLockLatch(&task->reloadAdmission);
+  return result;
+}
+
 #define STRIGGER_CHECKPOINT_INTERVAL_NS (10 * NANOSECOND_PER_MINUTE)  // 10min
 #define STRIGGER_WAL_STALL_INTERVAL_US  (30 * 60 * MICROSECOND_PER_SECOND)
 
@@ -11297,7 +11310,7 @@ static void stTriggerTaskGeneratePeriodicCheckpoint(SStreamTriggerTask *pTask, S
     return;
   }
 
-  SSTriggerCheckpointResult result = stTriggerTaskGenCheckpoint(pTask, false);
+  SSTriggerCheckpointResult result = stTriggerTaskGenCheckpoint(pTask, false, false);
   if (result.status == STRIGGER_CHECKPOINT_DEFERRED ||
       (result.status == STRIGGER_CHECKPOINT_SKIPPED && pContext->drainingWalCheckpoint)) {
     pTask->pendingPeriodicCheckpoint = true;
@@ -11394,6 +11407,16 @@ static int32_t stStateTrueForPrepareHistoryCheckpoint(SStreamTriggerTask *pTask)
   return TSDB_CODE_SUCCESS;
 }
 
+// A direct external trigger's table/series UIDs survive deployment, while its reader task ID can change.
+static SSTriggerExtProgress *stCheckpointSingleExtReader(const SStreamTriggerTask *pTask, SSHashObj *pProgress,
+                                                        int32_t savedReaders) {
+  if (pTask->isVirtualTable || !STREAM_IS_REF_EXT_SOURCE(pTask->task.flags) || savedReaders != 1 ||
+      taosArrayGetSize(pTask->pExtOrigTableRefs) != 0 || tSimpleHashGetSize(pProgress) != 1) return NULL;
+  int32_t iter = 0;
+  SSTriggerExtProgress **reader = tSimpleHashIterate(pProgress, NULL, &iter);
+  return reader != NULL ? *reader : NULL;
+}
+
 int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t len) {
   SDecoder                 decoder = {0};
   int32_t                  code = TSDB_CODE_SUCCESS;
@@ -11421,6 +11444,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   bool                     hasExtCheckpointProgress = false;
 
   if (buf == NULL || len == 0) {
+    QUERY_CHECK_CONDITION(pTask->reloadCheckpointVersion == 0, code, lino, _end, TSDB_CODE_MND_STREAM_NOT_AVAILABLE);
     goto _end;
   }
 
@@ -11439,6 +11463,8 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
 
   code = tDecodeI32(&decoder, &ver);
   QUERY_CHECK_CODE(code, lino, _end);
+  QUERY_CHECK_CONDITION(pTask->reloadCheckpointVersion == 0 || ver >= pTask->reloadCheckpointVersion,
+                        code, lino, _end, TSDB_CODE_MND_STREAM_NOT_AVAILABLE);
   code = tDecodeI64(&decoder, &streamId);
   QUERY_CHECK_CODE(code, lino, _end);
   QUERY_CHECK_CONDITION(streamId == pTask->task.streamId, code, lino, _end, TSDB_CODE_INVALID_PARA);
@@ -11507,6 +11533,12 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     code = tDecodeI8(&decoder, &historyFinished);
     QUERY_CHECK_CODE(code, lino, _end);
   }
+  if (pTask->reloadCheckpointVersion > 0 && pTask->fillHistory) {
+    QUERY_CHECK_CONDITION(historyFinished == 1 &&
+                              (formatVer >= STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION ||
+                               !stStateTrueForRequiresWalReplay(pTask)),
+                          code, lino, _end, TSDB_CODE_MND_STREAM_NOT_AVAILABLE);
+  }
 
   if (formatVer >= STREAM_TRIGGER_CHECKPOINT_ADD_EXT_REGISTRY_VERSION) {
     int32_t nExtRegistries = 0;
@@ -11566,15 +11598,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
         SSTriggerExtProgress **ppFound =
             (SSTriggerExtProgress **)tSimpleHashGet(pExtProgress, &registryEntryId, sizeof(registryEntryId));
         if (ppFound != NULL) pExtProg = *ppFound;
-        // A pure external trigger has one reader. Its task ID can change on
-        // redeployment, but the checkpoint is already scoped to this stream ID.
-        if (pExtProg == NULL && !pTask->isVirtualTable && STREAM_IS_REF_EXT_SOURCE(pTask->task.flags) &&
-            nExtRegistries == 1 && tSimpleHashGetSize(pExtProgress) == 1 &&
-            (pTask->pExtOrigTableRefs == NULL || TARRAY_SIZE(pTask->pExtOrigTableRefs) == 0)) {
-          int32_t iter = 0;
-          ppFound = (SSTriggerExtProgress **)tSimpleHashIterate(pExtProgress, NULL, &iter);
-          if (ppFound != NULL) pExtProg = *ppFound;
-        }
+        if (pExtProg == NULL) pExtProg = stCheckpointSingleExtReader(pTask, pExtProgress, nExtRegistries);
         // Entries persisted without an identity key can only be matched by registry id. Track the
         // current deployment version so a REFRESH does not invalidate the restored progress.
         if (pTask->pExtOrigTableRefs != NULL) {
@@ -11694,6 +11718,9 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
             (SSTriggerExtProgress **)tSimpleHashGet(pExtProgress, &entry.readerTaskId, sizeof(int64_t));
         if (ppFound != NULL) {
           entry.pLiveProgress = *ppFound;
+        }
+        if (entry.pLiveProgress == NULL && pTask->reloadCheckpointVersion > 0) {
+          entry.pLiveProgress = stCheckpointSingleExtReader(pTask, pExtProgress, nExtProgresses);
         }
       }
       SSTriggerCheckpointExtEntry *pStored = taosArrayPush(pExtEntries, &entry);
@@ -12159,6 +12186,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   }
 
   if (nBoundedVnodes == 0 && !hasExtCheckpointProgress) {
+    QUERY_CHECK_CONDITION(pTask->reloadCheckpointVersion == 0, code, lino, _end, TSDB_CODE_MND_STREAM_NOT_AVAILABLE);
     tSimpleHashClear(pDecodedCutoff);
   }
   TSWAP(pTask->pHistoryCutoffTime, pDecodedCutoff);
@@ -12214,6 +12242,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     QUERY_CHECK_CODE(code, lino, _end);
   }
   atomic_store_32(&pTask->checkpointVersion, ver);
+  if (pTask->reloadCheckpointVersion > 0) pTask->parsedReloadVersion = ver;
   pTask->pRealtimeContext->recovering = nested ? needsRecovery : (nBoundedVnodes > 0);
   pTask->pRealtimeContext->boundDetermined = (nBoundedVnodes > 0 || hasExtCheckpointProgress);
   pTask->pRealtimeContext->extCheckpointRecovered = hasExtCheckpointProgress;
@@ -17637,6 +17666,8 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   SNodeList *pPartitionCols = NULL;
   SNode     *pRawStartCond = NULL;
 
+  if (pMsg->reloadCheckpointVersion > 0 && pMsg->triggerType == WINDOW_TYPE_PERIOD)
+    return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
   code = stTriggerTaskValidateWindowPlan(pTask, pMsg);
   if (code == TSDB_CODE_SUCCESS) {
     code = stTriggerTaskValidateDeployNodes(pMsg);
@@ -17963,6 +17994,7 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   }
 
   pTask->leaderSnodeId = pMsg->leaderSnodeId;
+  pTask->reloadCheckpointVersion = pMsg->reloadCheckpointVersion;
   pTask->nodelayCreateSubtable = pMsg->nodelayCreateSubtable;
   TSWAP(pTask->readerList, pMsg->readerList);
   TSWAP(pTask->runnerList, pMsg->runnerList);
@@ -18078,13 +18110,176 @@ _end:
   return code;
 }
 
+static int32_t stVerifyReloadProbe(const SStreamReloadProbe *probe, const void *checkpoint, int64_t size) {
+  if (!gStreamMgmt.getMnode || !gStreamMgmt.msgCb.clientRpc) return TSDB_CODE_MND_NO_RIGHTS;
+  SEpSet eps = {0};
+  gStreamMgmt.getMnode(gStreamMgmt.dnode, &eps);
+  if (!eps.numOfEps) return TSDB_CODE_MNODE_NOT_FOUND;
+  int32_t len = tSerializeStreamReloadProbe(NULL, 0, probe);
+  if (len <= 0) return len ? len : TSDB_CODE_INVALID_MSG;
+  if (size < 0 || size > INT32_MAX - len) return TSDB_CODE_OUT_OF_RANGE;
+  SRpcMsg req = {.msgType = TDMT_MND_VERIFY_RELOAD_PROBE, .contLen = len + (int32_t)size}, rsp = {0};
+  req.pCont = rpcMallocCont(req.contLen);
+  if (!req.pCont) return terrno;
+  if (tSerializeStreamReloadProbe(req.pCont, len, probe) != len) {
+    rpcFreeCont(req.pCont);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (size) memcpy((char *)req.pCont + len, checkpoint, size);
+  int32_t timeout =
+      size ? streamReloadWaitMs(tsStatusSRTimeoutMs, STREAM_RELOAD_VERIFY_INTERVALS) : tsStatusSRTimeoutMs;
+  int32_t code = rpcSendRecvWithTimeout(gStreamMgmt.msgCb.clientRpc, &eps, &req, &rsp, NULL, timeout);
+  if (!code) code = rsp.code;
+  rpcFreeCont(rsp.pCont);
+  return code;
+}
+
+int32_t stVerifyReloadStart(const SStreamTriggerTask *task) {
+  SStreamReloadProbe probe = {.mode = STREAM_RELOAD_VERIFY_START,
+                              .streamId = task->task.streamId,
+                              .taskId = task->task.taskId,
+                              .seriousId = task->task.seriousId,
+                              .version = task->reloadCheckpointVersion};
+  return stVerifyReloadProbe(&probe, NULL, 0);
+}
+
+static int32_t stFreezeReloadTrigger(SStreamTriggerTask *task, const SStreamReloadProbe *probe) {
+  // The caller already pins the task with an entry read reference. New admissions wait at this gate.
+  // If any previously admitted work is still active, leave it running and try again on the next action.
+  taosWLockLatch(&task->reloadAdmission);
+  int32_t code = TSDB_CODE_MND_TRANS_CONFLICT;
+  bool drain = probe->mode == STREAM_RELOAD_DRAIN_CANDIDATE;
+  if (drain && task->reloadCheckpointVersion != probe->version &&
+      atomic_load_32((int32_t *)&task->task.status) != STREAM_STATUS_FAILED) {
+    code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+  } else if (task->reloadHandoffOperation) {
+    code = task->reloadHandoffOperation == probe->operation ? 0 : TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+    if (!code && !drain) code = streamSaveReloadReceipt(probe);
+  } else if (drain && !atomic_load_8(&task->reloadCheckpointRead) && atomic_load_32(&task->task.entryLock) == 1) {
+    // A candidate that never read the original checkpoint has no newer position to publish.
+    task->reloadHandoffOperation = probe->operation;
+    code = 0;
+  } else if (task->pRealtimeContext && task->pRealtimeContext->haveReadCheckpoint &&
+             atomic_load_32(&task->task.entryLock) == 1) {
+    int32_t ver = atomic_load_32(&task->checkpointVersion);
+    if (!probe->operation || ver >= INT32_MAX || (!drain && (task->reloadObservedOperation != probe->operation ||
+        taosGetMonoTimestampNs() >= task->reloadObservedUntilNs || ver + 1 != probe->version))) {
+      code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+    } else {
+      code = stStateTrueForPrepareHistoryCheckpoint(task);
+      if (!code) {
+        SSTriggerCheckpointResult result = stTriggerTaskGenCheckpointImpl(task, true, true);
+        code = result.status == STRIGGER_CHECKPOINT_GENERATED
+                   ? 0
+                   : (result.status == STRIGGER_CHECKPOINT_DEFERRED
+                          ? TSDB_CODE_MND_TRANS_CONFLICT
+                          : (result.code ? result.code : TSDB_CODE_MND_STREAM_NOT_AVAILABLE));
+      }
+      task->stateTrueForHistoryCheckpoint = false;
+      // Validate the final bytes while old work is still pinned. On failure, waiting admissions
+      // return to this same Trigger without tearing down its running state.
+      if (!code) {
+        void   *checkpoint = NULL;
+        int64_t size = 0;
+        code = streamReadCheckPoint(task->task.streamId, &checkpoint, &size);
+        if (!code) {
+          // Undo must observe a completed freeze or a decision that can no longer publish one.
+          taosWLockLatch(&gStreamMgmt.reloadReceiptLock);
+          code = checkpoint && size > 0 ? stVerifyReloadProbe(probe, checkpoint, size) : TSDB_CODE_FILE_CORRUPTED;
+          if (!code && !drain)
+            code = taosHashPut(gStreamMgmt.reloadReceipts, &probe->streamId, sizeof(probe->streamId), probe,
+                               sizeof(*probe));
+          if (!code) {
+            // Keep the in-memory decision even if the durable write returns an uncertain result.
+            task->reloadHandoffOperation = probe->operation;
+            if (!drain) code = streamSaveReloadReceipt(probe);
+          }
+          taosWUnLockLatch(&gStreamMgmt.reloadReceiptLock);
+        }
+        taosMemoryFree(checkpoint);
+      }
+    }
+  }
+  taosWUnLockLatch(&task->reloadAdmission);
+  return code;
+}
+
+int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *version) {
+  bool drain = probe->mode == STREAM_RELOAD_DRAIN_CANDIDATE;
+  if (probe->mode == STREAM_RELOAD_ARM || drain) TAOS_CHECK_RETURN(stVerifyReloadProbe(probe, NULL, 0));
+  if (probe->mode == STREAM_RELOAD_CLOSED) {
+    SStreamReloadProbe receipt = {0};
+    taosRLockLatch(&gStreamMgmt.reloadReceiptLock);
+    int32_t code = gStreamMgmt.reloadReceipts
+                       ? taosHashGetDup(gStreamMgmt.reloadReceipts, &probe->streamId, sizeof(probe->streamId), &receipt)
+                       : 0;
+    if (!code && !receipt.streamId) code = streamReadReloadReceipt(probe->streamId, &receipt);
+    taosRUnLockLatch(&gStreamMgmt.reloadReceiptLock);
+    if (code) return code;
+    if (receipt.taskId != probe->taskId || receipt.seriousId != probe->seriousId ||
+        receipt.operation != probe->operation || receipt.version != probe->version ||
+        receipt.transaction != probe->transaction) return TSDB_CODE_NOT_FOUND;
+    *version = receipt.version;
+    return 0;
+  }
+  SStreamTask *task = NULL;
+  void        *addr = NULL;
+  TAOS_CHECK_RETURN(streamAcquireTaskForReload(probe->streamId, probe->taskId, &task, &addr));
+  int32_t code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+  if (task->type == STREAM_TRIGGER_TASK && task->seriousId == probe->seriousId &&
+      (drain || atomic_load_32((int32_t *)&task->status) == STREAM_STATUS_RUNNING)) {
+    SStreamTriggerTask *trigger = (SStreamTriggerTask *)task;
+    if (probe->mode == STREAM_RELOAD_OBSERVE) {
+      taosWLockLatch(&trigger->reloadAdmission);
+      code = trigger->reloadHandoffOperation ? TSDB_CODE_MND_STREAM_NOT_AVAILABLE : 0;
+      if (probe->version == -1) {
+        if (trigger->reloadObservedOperation == probe->operation) {
+          trigger->reloadObservedOperation = 0;
+          trigger->reloadObservedUntilNs = 0;
+        }
+      } else if (!code && probe->version == 0) {
+        int64_t now = taosGetMonoTimestampNs();
+        if (!atomic_load_8(&trigger->reloadCheckpointRead) ||
+            atomic_load_32(&trigger->checkpointVersion) < trigger->reloadCheckpointVersion) {
+          code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+        } else if (trigger->reloadObservedOperation && now < trigger->reloadObservedUntilNs &&
+            trigger->reloadObservedOperation != probe->operation) {
+          code = TSDB_CODE_MND_TRANS_CONFLICT;
+        } else if (probe->operation &&
+                   (!trigger->reloadObservedOperation || now >= trigger->reloadObservedUntilNs)) {
+          trigger->reloadObservedOperation = probe->operation;
+          trigger->reloadObservedUntilNs = now + 120 * NANOSECOND_PER_SEC;
+        }
+      }
+      *version = atomic_load_32(&trigger->checkpointVersion);
+      taosWUnLockLatch(&trigger->reloadAdmission);
+    } else if (probe->mode == STREAM_RELOAD_ARM || drain) {
+      *version = atomic_load_32(&trigger->checkpointVersion);
+      code = stFreezeReloadTrigger(trigger, probe);
+    } else if (probe->mode == STREAM_RELOAD_RESTORED) {
+      taosWLockLatch(&trigger->reloadAdmission);
+      if (trigger->reloadObservedOperation == probe->operation) {
+        trigger->reloadObservedOperation = 0;
+        trigger->reloadObservedUntilNs = 0;
+      }
+      if (trigger->reloadCheckpointVersion == probe->version &&
+          atomic_load_32(&trigger->restoredReloadVersion) >= probe->version && !trigger->reloadHandoffOperation) {
+        code = 0;
+      }
+      taosWUnLockLatch(&trigger->reloadAdmission);
+    }
+  }
+  streamReleaseTask(addr);
+  return code;
+}
+
 int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUndeployTaskMsg *pMsg,
                                   taskUndeplyCallback cb) {
   SStreamTriggerTask *pTask = *ppTask;
 
   ST_TASK_DLOG("undeploy trigger task, doCheckpoint: %d, doCleanup: %d", pMsg->doCheckpoint, pMsg->doCleanup);
 
-  if (pMsg->doCheckpoint && pTask->pRealtimeContext) {
+  if (pMsg->doCheckpoint && pTask->pRealtimeContext && !pTask->reloadHandoffOperation) {
     if (pTask->nodelayCreateSubtable && !pMsg->doCleanup) {
       const SSTriggerRealtimeContext *pContext = pTask->pRealtimeContext;
       size_t queued = taosArrayGetSize(pContext->pPendingCreateTableGids);
@@ -18107,7 +18302,7 @@ int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUnde
     }
     int32_t historyCode = pMsg->doCleanup ? TSDB_CODE_SUCCESS : stStateTrueForPrepareHistoryCheckpoint(pTask);
     SSTriggerCheckpointResult result = {.status = STRIGGER_CHECKPOINT_ERROR, .code = historyCode};
-    if (historyCode == TSDB_CODE_SUCCESS) result = stTriggerTaskGenCheckpoint(pTask, true);
+    if (historyCode == TSDB_CODE_SUCCESS) result = stTriggerTaskGenCheckpoint(pTask, true, false);
     if (result.status == STRIGGER_CHECKPOINT_ERROR) {
       ST_TASK_WLOG("failed to generate checkpoint since %s, continue to undeploy", tstrerror(result.code));
     }
@@ -18550,8 +18745,11 @@ int32_t stTriggerTaskExecute(SStreamTriggerTask *pTask, const SStreamMsg *pMsg) 
       if (epSet != NULL) {
         ST_TASK_DLOG("[checkpoint] trigger task deploy, sync checkpoint leaderSnodeId:%d", leaderSid);
         atomic_store_8(&pTask->checkpointSyncState, STREAM_CHECKPOINT_SYNC_PENDING);
-        code = streamSyncWriteCheckpoint(pTask->task.streamId, epSet, NULL, 0);
+        code = streamSyncStartupCheckpoint(pTask, epSet);
         if (code != TSDB_CODE_SUCCESS) {
+          if (pTask->reloadCheckpointVersion > 0) {
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
           ST_TASK_WLOG("failed to sync write checkpoint since %s, continue to start realtime check", tstrerror(code));
           atomic_store_8(&pTask->checkpointSyncState, STREAM_CHECKPOINT_SYNC_READY);
           code = TSDB_CODE_SUCCESS;
@@ -32535,7 +32733,7 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
   }
 
   if (pContext->stateTrueForHistoryCheckpointPending) {
-    SSTriggerCheckpointResult result = stTriggerTaskGenCheckpoint(pTask, false);
+    SSTriggerCheckpointResult result = stTriggerTaskGenCheckpoint(pTask, false, true);
     if (result.status == STRIGGER_CHECKPOINT_ERROR) {
       code = result.code;
       QUERY_CHECK_CODE(code, lino, _end);
@@ -32724,14 +32922,17 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
       }
       taosMemoryFree(buf);
       pContext->haveReadCheckpoint = true;
+      if (pContext == pTask->pRealtimeContext) atomic_store_8(&pTask->reloadCheckpointRead, 1);
     } else {
       // Retry only after a response failed to persist; pending requests must finish first.
       if (syncState == STREAM_CHECKPOINT_SYNC_RETRY) {
         SEpSet *epSet = gStreamMgmt.getSynEpset(pTask->leaderSnodeId);
-        QUERY_CHECK_NULL(epSet, code, lino, _end, TSDB_CODE_SNODE_NOT_FOUND);
+        if (pTask->reloadCheckpointVersion == 0) {
+          QUERY_CHECK_NULL(epSet, code, lino, _end, TSDB_CODE_SNODE_NOT_FOUND);
+        }
         if (atomic_val_compare_exchange_8(&pTask->checkpointSyncState, STREAM_CHECKPOINT_SYNC_RETRY,
                                           STREAM_CHECKPOINT_SYNC_PENDING) == STREAM_CHECKPOINT_SYNC_RETRY) {
-          code = streamSyncWriteCheckpoint(pTask->task.streamId, epSet, NULL, 0);
+          code = streamSyncStartupCheckpoint(pTask, epSet);
           QUERY_CHECK_CODE(code, lino, _end);
         }
       }
@@ -32975,7 +33176,7 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
 
     if (stStateTrueForRequiresWalReplay(pTask) && !pTask->fillHistory && !nested &&
         hasWalProgress && !hasExtProgress && !pContext->stateTrueForInitialCheckpoint) {
-      SSTriggerCheckpointResult result = stTriggerTaskGenCheckpoint(pTask, false);
+      SSTriggerCheckpointResult result = stTriggerTaskGenCheckpoint(pTask, false, true);
       if (result.status == STRIGGER_CHECKPOINT_ERROR) {
         code = result.code;
         QUERY_CHECK_CODE(code, lino, _end);
@@ -33847,6 +34048,14 @@ _end:
     }
     stDestroyRealtimeNestedCalcMaterialization(&pContext->pNestedCalcMaterialization);
     TAOS_UNUSED(stTriggerTaskReleaseRequest(pTask, &pContext->pCalcReq, false));
+  }
+  if (code == TSDB_CODE_SUCCESS && pContext == pTask->pRealtimeContext && pTask->parsedReloadVersion > 0 &&
+      pContext->haveReadCheckpoint && !pContext->recovering && !pContext->stateRecoveryScheduling &&
+      !pContext->stateTrueForHistoryCheckpointPending && !pTask->pNestedRecovery && !pContext->timeAlignRestart &&
+      !pContext->pRecoveredOrdinary && !pContext->pRecoveredAlignedRepairs) {
+    // Publish only after an entire Trigger turn has checked WAL recovery and pending state.
+    atomic_store_32(&pTask->restoredReloadVersion, pTask->parsedReloadVersion);
+    pTask->parsedReloadVersion = 0;
   }
   checkEndMonoUs = streamTaskGetMonotonicUs();
   stTaskStatsRecordTriggerCheck(pTask->pStats, false,

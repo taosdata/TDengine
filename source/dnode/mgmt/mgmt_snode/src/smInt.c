@@ -67,119 +67,47 @@ int32_t sndOpenWrapper(const char *path, SSnodeOpt *pOption, SSnode **pNode) {
   return 0;
 }
 
-// Check and migrate checkpoint files to encrypted format if needed
-int32_t smCheckAndMigrateCheckpoints(const char *path) {
-  int32_t code = TSDB_CODE_SUCCESS;
+// Migrate checkpoints before starting workers, then record completion in the deployment's own configuration.
+static int32_t smCheckAndMigrateCheckpoints(const SMgmtInputOpt *input) {
+  TAOS_CHECK_RETURN(taosWaitCfgKeyLoaded());
+  if (!tsMetaKey[0]) return TSDB_CODE_SUCCESS;
 
-  // Wait for encryption keys to be loaded
-  code = taosWaitCfgKeyLoaded();
-  if (TSDB_CODE_SUCCESS != code) {
-    dError("failed to wait for encryption keys since %s", tstrerror(code));
-    return code;
+  // smRequire uses this dnode ID. A fresh create can precede local dnode registration;
+  // smProcessCreateReq has already stored its assigned snode ID at that point.
+  int32_t snodeId = input->pData->dnodeId;
+  if (!snodeId) {
+    taosRLockLatch(&gSnode.snodeLock);
+    snodeId = gSnode.snodeId;
+    taosRUnLockLatch(&gSnode.snodeLock);
   }
-
-  // Read encrypted flag from global snode info (set by smBuildCreateReqFromJson)
-  taosRLockLatch(&gSnode.snodeLock);
-  int32_t encrypted = gSnode.encrypted;
-  taosRUnLockLatch(&gSnode.snodeLock);
-
-  // If already encrypted or no metaKey, nothing to do
-  if (encrypted || tsMetaKey[0] == '\0') {
-    return 0;
-  }
-
-  dInfo("snode checkpoints not encrypted but tsMetaKey available, starting migration");
-
-  // List all checkpoint files and re-encrypt them
-  char checkpointDir[PATH_MAX] = {0};
-  snprintf(checkpointDir, sizeof(checkpointDir), "%s%ssnode%scheckpoint", tsDataDir, TD_DIRSEP, TD_DIRSEP);
-
-  TdDirPtr pDir = taosOpenDir(checkpointDir);
-  if (pDir == NULL) {
-    // Checkpoint directory doesn't exist yet, just mark as encrypted
-    dInfo("checkpoint directory doesn't exist, marking as encrypted");
-  } else {
-    // Iterate through checkpoint files and re-encrypt each one
-    TdDirEntryPtr de = NULL;
-    while ((de = taosReadDir(pDir)) != NULL) {
-      if (taosDirEntryIsDir(de)) {
-        continue;
-      }
-
-      char *name = taosGetDirEntryName(de);
-      if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-        continue;
-      }
-
-      // Only process .ck files
-      if (strstr(name, ".ck") == NULL) {
-        continue;
-      }
-
-      // Extract streamId from filename (format: <streamId>.ck)
-      int64_t streamId = 0;
-      if (sscanf(name, "%" PRIx64 ".ck", &streamId) != 1) {
-        dWarn("skip invalid checkpoint file:%s", name);
-        continue;
-      }
-
-      dInfo("migrating checkpoint file to encrypted format, streamId:%" PRIx64, streamId);
-
-      // Read checkpoint
-      void   *data = NULL;
-      int64_t dataLen = 0;
-      code = streamReadCheckPoint(streamId, &data, &dataLen);
-      if (TSDB_CODE_SUCCESS != code) {
-        dError("failed to read checkpoint for migration, streamId:%" PRIx64 " since %s", streamId, tstrerror(code));
-        return code;
-      }
-
-      if (data == NULL || dataLen <= 0) {
-        dInfo("no checkpoint data for streamId:%" PRIx64 ", skipping", streamId);
-        taosMemoryFree(data);
-        continue;
-      }
-
-      // Rewrite checkpoint (will be encrypted with tsMetaKey)
-      code = streamWriteCheckPoint(streamId, data, dataLen);
-      taosMemoryFree(data);
-      if (code != TSDB_CODE_SUCCESS) {
-        dError("failed to rewrite checkpoint for streamId:%" PRIx64 " since %s", streamId, tstrerror(code));
-        taosMemoryFree(data);
-        TAOS_UNUSED(taosCloseDir(&pDir));
-        return code;
-      }
-
-      dInfo("successfully migrated checkpoint to encrypted format, streamId:%" PRIx64, streamId);
+  char path[PATH_MAX] = {0};
+  int32_t len = snprintf(path, sizeof(path), "%s%ssnode%d", input->path, TD_DIRSEP, snodeId);
+  if (len < 0 || len >= (int32_t)sizeof(path)) return TSDB_CODE_OUT_OF_BUFFER;
+  SJson *config = NULL;
+  bool deployed = false, encrypted = false;
+  TAOS_CHECK_RETURN(dmReadFileJsonWithEncrypted(path, "snode", &config, &deployed, &encrypted));
+  if (!config) return TSDB_CODE_INVALID_JSON_FORMAT;
+  int32_t legacyEncrypted = 0;
+  if (!encrypted) (void)tjsonGetIntValue(config, "encrypted", &legacyEncrypted);
+  if (!encrypted && !legacyEncrypted) {
+    int32_t code = streamMigrateCheckpointFiles();
+    if (!code) {
+      tjsonDeleteItemFromObject(config, "encrypted");
+      code = tjsonAddDoubleToObject(config, "encrypted", 1);
     }
-
-    TAOS_UNUSED(taosCloseDir(&pDir));
+    if (code) {
+      tjsonDelete(config);
+      return code;
+    }
+    // dmWriteFileJson consumes the full object, preserving snodeId and the leader/replica endpoints.
+    TAOS_CHECK_RETURN(dmWriteFileJson(path, "snode", config));
+    dInfo("snode:%d checkpoint encryption migration completed", snodeId);
+  } else {
+    tjsonDelete(config);
   }
-
-  // Update and persist encrypted flag to snode.json
-  // First need to read deployed status
-  bool   deployed = false;
-  SJson *pJson = NULL;
-  code = dmReadFileJson(path, "snode", &pJson, &deployed);
-  if (TSDB_CODE_SUCCESS != code) {
-    dError("failed to read snode.json for persisting encrypted flag since %s", tstrerror(code));
-    return code;
-  }
-  if (pJson != NULL) cJSON_Delete(pJson);
-
-  // Now write with encrypted flag set to true
-  code = dmWriteFileWithEncrypted(path, "snode", deployed, true);
-  if (TSDB_CODE_SUCCESS != code) {
-    dError("failed to persist encrypted flag to snode.json since %s", tstrerror(code));
-    return code;
-  }
-
-  // Update global encrypted flag
   taosWLockLatch(&gSnode.snodeLock);
   gSnode.encrypted = 1;
   taosWUnLockLatch(&gSnode.snodeLock);
-
-  dInfo("snode checkpoints migrated to encrypted format and persisted encrypted flag successfully");
   return TSDB_CODE_SUCCESS;
 }
 
@@ -211,11 +139,9 @@ int32_t smOpen(SMgmtInputOpt *pInput, SMgmtOutputOpt *pOutput) {
   tmsgReportStartup("snode-impl", "initialized");
 
   // Check and migrate checkpoint files to encrypted format if needed
-  // The encrypted flag is read from snode.json in smRequire() via smBuildCreateReqFromJson()
-  code = smCheckAndMigrateCheckpoints(pMgmt->path);
+  code = smCheckAndMigrateCheckpoints(pInput);
   if (TSDB_CODE_SUCCESS != code) {
     dError("failed to check and migrate snode checkpoints since %s", tstrerror(code));
-    // Don't fail the startup, just log the error
     smClose(pMgmt);
     return code;
   }

@@ -714,6 +714,22 @@ static SStreamTriggerDeployMsg* deployTrigger(SMStreamHbRspMsg* pHeartbeat) {
   return &pStream->triggerTask->msg.trigger;
 }
 
+TEST_F(StreamTriggerDeployCodecTest, ReloadCheckpointFloorSurvivesHeartbeatWithWindowPlan) {
+  deployInput_ = makeDeployHeartbeat(false);
+  ASSERT_NE(deployInput_.deploy.streamList, nullptr);
+  deployTrigger(&deployInput_)->reloadCheckpointVersion = 71;
+  tEncoderInit(&encoder_, nullptr, 0);
+  ASSERT_EQ(0, tEncodeStreamHbRsp(&encoder_, &deployInput_));
+  std::vector<uint8_t> bytes(encoder_.pos);
+  tEncoderClear(&encoder_);
+  tEncoderInit(&encoder_, bytes.data(), bytes.size());
+  ASSERT_EQ(0, tEncodeStreamHbRsp(&encoder_, &deployInput_));
+  tDecoderInit(&decoder_, bytes.data(), bytes.size());
+  ASSERT_EQ(0, tDecodeStreamHbRsp(&decoder_, &deployOutput_));
+  EXPECT_EQ(71, deployTrigger(&deployOutput_)->reloadCheckpointVersion);
+  EXPECT_NE(nullptr, deployTrigger(&deployOutput_)->pWindowPlan);
+}
+
 static void releaseStackTask(void* pParam) {
   SStreamTriggerTask** ppTask = (SStreamTriggerTask**)pParam;
   streamTaskStatsHandleLifecycle(&(*ppTask)->pStats, STREAM_TASK_STATS_OWNER_DESTROYED);
@@ -1544,6 +1560,13 @@ static SStreamTriggerDeployMsg makeNonTimeTriggerDeployMsg(EWindowType type) {
   msg.streamName = streamName;
   msg.precision = TSDB_TIME_PRECISION_MILLI;
   return msg;
+}
+
+TEST(StreamReloadTriggerTest, PeriodCannotAcceptARequiredCheckpoint) {
+  SStreamTriggerTask task = {};
+  SStreamTriggerDeployMsg msg = makeTimeTriggerDeployMsg(WINDOW_TYPE_PERIOD);
+  msg.reloadCheckpointVersion = 3;
+  EXPECT_EQ(TSDB_CODE_MND_STREAM_NOT_AVAILABLE, stTriggerTaskDeploy(&task, &msg));
 }
 
 static char* makeSerializedColumnNode(int16_t slotId) {
@@ -4528,6 +4551,7 @@ class RealtimePipelineHarness {
 
   void setDeployCalcTsSlotId(int32_t slotId) { deployCalcTsSlotId_ = slotId; }
   void setDeployWatermark(int64_t watermark) { deployWatermark_ = watermark; }
+  void setReloadCheckpointVersion(int32_t version) { reloadCheckpointVersion_ = version; }
   void setDeployIgnoreDisorder(bool ignoreDisorder) { deployIgnoreDisorder_ = ignoreDisorder; }
   void enableNestedTrowsCacheProjection(ENodeType scanType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN,
                                         bool      isSuperTable = false) {
@@ -4596,6 +4620,7 @@ class RealtimePipelineHarness {
       return false;
     }
     pMsg->watermark = deployWatermark_;
+    pMsg->reloadCheckpointVersion = reloadCheckpointVersion_;
     pMsg->igDisorder = deployIgnoreDisorder_;
     pMsg->eventTypes = calcEvents;
     pMsg->notifyEventTypes = notifyEvents;
@@ -6575,6 +6600,7 @@ class RealtimePipelineHarness {
   int64_t                           nextRangeAwareVersion_ = 2;
   int32_t                           deployCalcTsSlotId_ = 0;
   int64_t                           deployWatermark_ = 0;
+  int32_t                           reloadCheckpointVersion_ = 0;
   bool                              deployIgnoreDisorder_ = false;
   bool                              nestedTbnameProjection_ = false;
   bool                              nestedTrowsCacheProjection_ = false;
@@ -7657,6 +7683,31 @@ TEST_F(StreamNestedRecoveryTest, EmptyCheckpointNewStreamDoesNotStartRecovery) {
   EXPECT_FALSE(harness.context()->recovering);
   EXPECT_FALSE(harness.context()->boundDetermined);
   EXPECT_EQ(0, atomic_load_32(&harness.task()->checkpointVersion));
+}
+
+TEST_F(StreamNestedRecoveryTest, ReloadChecksTheCheckpointActuallyReadByTheTrigger) {
+  constexpr int32_t vg = RealtimePipelineHarness::kVgId;
+  const struct {
+    int32_t saved;
+    int32_t vgId;
+    bool canResume;
+  } cases[] = {{0, vg, false}, {16, vg, false}, {17, vg, true}, {18, vg, true}, {18, vg + 1, false}};
+  for (const auto& c : cases) {
+    SCOPED_TRACE(std::to_string(c.saved) + "/" + std::to_string(c.vgId));
+    RealtimePipelineHarness harness;
+    harness.setReloadCheckpointVersion(17);
+    ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession));
+    if (c.saved) {
+      std::vector<uint8_t> checkpoint;
+      ASSERT_TRUE(makeRecoveryCheckpoint({{c.vgId, 5, 9}}, {}, 1, &checkpoint));
+      memcpy(checkpoint.data() + sizeof(int32_t), &c.saved, sizeof(c.saved));
+      harness.setCheckpointBytes(std::move(checkpoint));
+    }
+    EXPECT_EQ(c.canResume ? TSDB_CODE_SUCCESS : TSDB_CODE_MND_STREAM_NOT_AVAILABLE, harness.startCode());
+    ASSERT_NE(nullptr, harness.context());
+    EXPECT_EQ(c.canResume, harness.context()->haveReadCheckpoint);
+    EXPECT_EQ(c.canResume ? c.saved : 0, atomic_load_32(&harness.task()->checkpointVersion));
+  }
 }
 
 TEST_F(StreamNestedRecoveryTest, SingleWindowLegacyV1V2BypassTwoPassRecovery) {
@@ -39963,6 +40014,31 @@ TEST(StreamTriggerExternalCheckpointTest, DefersEncodingUntilExternalCalculation
   destroyExternalCheckpointFixture(&fixture);
 }
 
+TEST(StreamTriggerExternalCheckpointTest, RunningOrdinaryCalculationDefersHandoffButAllowsWalCheckpoint) {
+  ExternalCheckpointFixture fixture;
+  initExternalCheckpointFixture(&fixture, 0x5803);
+  fixture.task.isVirtualTable = false;
+  fixture.task.triggerType = STREAM_TRIGGER_SLIDING;
+  SSTriggerWalProgress progress = {};
+  progress.startVer = progress.savedVer = progress.doneVer = 12;
+  int32_t vg = 7;
+  ASSERT_EQ(0, tSimpleHashPut(fixture.context.pReaderWalProgress, &vg, sizeof(vg), &progress, sizeof(progress)));
+  fixture.task.pSessionRunning = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(fixture.task.pSessionRunning, nullptr);
+  int64_t sessionId = 1;
+  int64_t running = 1;
+  ASSERT_EQ(tSimpleHashPut(fixture.task.pSessionRunning, &sessionId, sizeof(sessionId), &running,
+                           sizeof(running)), TSDB_CODE_SUCCESS);
+  int64_t len = 0;
+  EXPECT_EQ(stTriggerTaskDoGenCheckpoint(&fixture.task, nullptr, &len, 1), TSDB_CODE_SUCCESS);
+  EXPECT_GT(len, 0);
+  EXPECT_TRUE(stTriggerTestHandoffCheckpointDeferred(&fixture.task));
+  EXPECT_EQ(0, atomic_load_32(&fixture.task.checkpointVersion));
+  tSimpleHashCleanup(fixture.task.pSessionRunning);
+  fixture.task.pSessionRunning = nullptr;
+  destroyExternalCheckpointFixture(&fixture);
+}
+
 TEST(StreamTriggerExternalCheckpointTest, SkippedSecondEncodeClearsPreviousLength) {
   ExternalCheckpointFixture fixture;
   initExternalCheckpointFixture(&fixture, 0x5802);
@@ -52788,6 +52864,36 @@ TEST(StreamTriggerExternalCheckpointTest, PureExternalWatermarkSurvivesReaderRed
   taosMemoryFree(checkpoint);
   destroyExternalCheckpointFixture(&saved);
   destroyExternalCheckpointFixture(&restored);
+}
+
+TEST(StreamTriggerExternalCheckpointTest, ReloadRestoresV3WatermarkOnlyForAnUnambiguousDirectReader) {
+  constexpr int64_t streamId = 0x5511, uid = 9001;
+  const RecoveryCheckpointExtEntry saved{101, {{uid, 456}}};
+  auto check = [&](bool virtualTable, bool multipleSavedReaders, int32_t expectedCode) {
+    ExternalCheckpointFixture restored;
+    initExternalCheckpointFixture(&restored, streamId);
+    addExternalCheckpointRef(&restored, 1, "source|db|table", 0, 202, 2, STRIGGER_READER_WATERMARK_ACTIVE, uid, 0);
+    restored.task.isVirtualTable = virtualTable;
+    restored.task.task.flags |= STREAM_FLAG_REF_EXT_SOURCE;
+    restored.task.reloadCheckpointVersion = 17;
+    SArray* refs = restored.task.pExtOrigTableRefs;
+    if (!virtualTable) restored.task.pExtOrigTableRefs = nullptr;
+
+    std::vector<RecoveryCheckpointExtEntry> entries{saved};
+    if (multipleSavedReaders) entries.push_back({102, {{uid, 789}}});
+    std::vector<uint8_t> checkpoint;
+    ASSERT_TRUE(makeRecoveryCheckpoint({}, {}, 0, &checkpoint, 3, entries, streamId));
+    EXPECT_EQ(stTriggerTaskParseCheckpoint(&restored.task, checkpoint.data(), checkpoint.size()), expectedCode);
+    auto* progress = *static_cast<SSTriggerExtProgress**>(taosArrayGet(restored.ownedProgress, 0));
+    auto* watermark = static_cast<int64_t*>(tSimpleHashGet(progress->triggerSideUidMaxTs, &uid, sizeof(uid)));
+    ASSERT_NE(watermark, nullptr);
+    EXPECT_EQ(*watermark, expectedCode == TSDB_CODE_SUCCESS ? 456 : 0);
+    restored.task.pExtOrigTableRefs = refs;
+    destroyExternalCheckpointFixture(&restored);
+  };
+  check(false, false, TSDB_CODE_SUCCESS);
+  check(false, true, TSDB_CODE_MND_STREAM_NOT_AVAILABLE);
+  check(true, false, TSDB_CODE_MND_STREAM_NOT_AVAILABLE);
 }
 
 TEST(StreamTriggerExternalCheckpointTest, SharedRegistryKeepsIndependentGroupCutoffs) {

@@ -1648,6 +1648,13 @@ int32_t mstSetStreamAttrResBlockEx(SMnode *pMnode, SStreamObj* pStream, SSDataBl
     } else {
       code = mstGetStreamStatusStrFromSnap(pStream, pShow, status, sizeof(status), msg, sizeof(msg));
       TSDB_CHECK_CODE(code, lino, _end);
+      if (needMessage && ((varDataLen(status) == strlen("Running") && !memcmp(varDataVal(status), "Running", varDataLen(status))) ||
+          (varDataLen(status) == strlen("Stopped") && !memcmp(varDataVal(status), "Stopped", varDataLen(status))) ||
+          (varDataLen(status) == strlen("Idle") && !memcmp(varDataVal(status), "Idle", varDataLen(status))))) {
+        taosRLockLatch(&pStream->lock);
+        if (pStream->reloadMessage[0]) STR_WITH_MAXSIZE_TO_VARSTR(msg, pStream->reloadMessage, sizeof(msg));
+        taosRUnLockLatch(&pStream->lock);
+      }
     }
   }
 

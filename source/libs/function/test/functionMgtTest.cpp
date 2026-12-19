@@ -33,6 +33,7 @@
 #include "osEnv.h"
 #include "osTimezone.h"
 #include "tdatablock.h"
+#include "thash.h"
 #include "tpagedbuf.h"
 #include "tudf.h"
 #include "tudfInt.h"
@@ -45,6 +46,20 @@ extern "C" int32_t funcInputGetNextRowDescPk(SFuncInputRowIter* pIter,
                                                SFuncInputRow* pRow, bool* res);
 
 namespace {
+
+#ifndef _WIN32
+TEST(FunctionManagementTest, RetriesIncompleteBuiltinTableInitialization) {
+  fmFuncMgtDestroy();
+  Stub stub;
+  stub.set(taosHashPut, +[](SHashObj*, const void*, size_t, const void*, size_t) -> int32_t {
+    return TSDB_CODE_OUT_OF_MEMORY;
+  });
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, fmFuncMgtInit());
+  stub.reset(taosHashPut);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  EXPECT_TRUE(fmIsBuiltinFunc("sum"));
+}
+#endif
 
 using ScopedDataBlock =
     std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)>;

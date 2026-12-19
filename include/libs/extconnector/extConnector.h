@@ -106,6 +106,9 @@ typedef struct SExtSourceCfg {
 // This performs no network access and is also available in community builds.
 // pDialect is optional and receives the selected dialect only on success.
 int32_t extConnectorValidateInfluxOptions(const char *options, const char *schema, EExtSQLDialect *pDialect);
+// Also returns the configured 1.8 retention policy, or an empty string when the source uses its remote default.
+int32_t extConnectorParseInfluxOptions(const char *options, const char *schema, EExtSQLDialect *pDialect,
+                                       char retentionPolicy[TSDB_EXT_INFLUX_RP_LEN]);
 
 // One tag equality of a complete InfluxDB 1.8 series binding.  Both strings are
 // borrowed for the duration of the call; the provider quotes and escapes the

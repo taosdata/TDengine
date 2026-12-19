@@ -130,6 +130,8 @@ typedef struct SStreamNotifyWorkerPool {
   bool                 inited;
 } SStreamNotifyWorkerPool;
 
+int32_t streamAcquireTaskForReload(int64_t streamId, int64_t taskId, SStreamTask** ppTask, void** ppAddr);
+
 typedef struct SStreamMgmtInfo {
   void*                  timer;
   void*                  dnode;
@@ -152,6 +154,8 @@ typedef struct SStreamMgmtInfo {
 
   int8_t                 stmGrpIdx;
   SHashObj*              stmGrp[STREAM_MAX_GROUP_NUM];    // streamId => SStreamInfo
+  SRWLatch               reloadReceiptLock;
+  SHashObj*              reloadReceipts;  // In-process freeze decisions, including an unconfirmed disk write.
   SHashObj*              taskMap;                         // streamId + taskId => SStreamTask*
   SHashObj*              vgroupMap;                       // vgId => SStreamVgReaderTasks
 
@@ -258,6 +262,10 @@ int32_t streamSendNotifyPayloadCached(const char* pUrl, const char* pPayload, in
 int32_t streamEnqueueNotifyPayload(const char* pUrl, const char* pPayload, int32_t payloadLen);
 int32_t streamNoticeQueueInit(void);
 void    streamNoticeQueueCleanup(void);
+
+int32_t streamSaveReloadReceipt(const SStreamReloadProbe* probe);
+int32_t streamReadReloadReceipt(int64_t streamId, SStreamReloadProbe* receipt);
+int32_t stVerifyReloadStart(const SStreamTriggerTask* task);
 
 int32_t readStreamDataCache(SStreamCacheReadInfo* pInfo, bool* finished);
 int32_t stCreateCalcDataCacheIterMap(SHashObj** ppMap);

@@ -25,16 +25,14 @@
 #include "taos.h"
 #include "taoserror.h"
 #include "thash.h"
+#include "tlockfree.h"
 #include "tmsg.h"
 #include "tudf.h"
 
-typedef struct SFuncMgtService {
-  SHashObj* pFuncNameHashTable;
-} SFuncMgtService;
+static SHashObj* functionNameHash;
+static SRWLatch  functionInitLock;
 
-static SFuncMgtService gFunMgtService;
-static TdThreadOnce    functionHashTableInit = PTHREAD_ONCE_INIT;
-static int32_t         initFunctionCode = 0;
+static SHashObj* getFunctionNameHash(void) { return atomic_load_ptr((void**)&functionNameHash); }
 
 static void InitSpecialFuncId() {
   // just to make sure the funcId of these functions are initialized before used.
@@ -44,22 +42,21 @@ static void InitSpecialFuncId() {
   (void)fmGetExternalWindowColumnFuncId();
 }
 
-static void doInitFunctionTable() {
-  gFunMgtService.pFuncNameHashTable =
+static int32_t initFunctionTable(void) {
+  SHashObj* table =
       taosHashInit(funcMgtBuiltinsNum, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
-  if (NULL == gFunMgtService.pFuncNameHashTable) {
-    initFunctionCode = terrno;
-    return;
-  }
+  if (!table) return terrno;
 
   for (int32_t i = 0; i < funcMgtBuiltinsNum; ++i) {
-    if (TSDB_CODE_SUCCESS != taosHashPut(gFunMgtService.pFuncNameHashTable, funcMgtBuiltins[i].name,
-                                         strlen(funcMgtBuiltins[i].name), &i, sizeof(int32_t))) {
-      initFunctionCode = terrno;
-      return;
+    int32_t code = taosHashPut(table, funcMgtBuiltins[i].name, strlen(funcMgtBuiltins[i].name), &i, sizeof(i));
+    if (code) {
+      taosHashCleanup(table);
+      return code;
     }
   }
+  atomic_store_ptr((void**)&functionNameHash, table);
   InitSpecialFuncId();
+  return TSDB_CODE_SUCCESS;
 }
 
 static bool isSpecificClassifyFunc(int32_t funcId, uint64_t classification) {
@@ -75,13 +72,16 @@ static bool isSpecificClassifyFunc(int32_t funcId, uint64_t classification) {
 }
 
 int32_t fmFuncMgtInit() {
-  (void)taosThreadOnce(&functionHashTableInit, doInitFunctionTable);
-  return initFunctionCode;
+  taosWLockLatch(&functionInitLock);
+  int32_t code = getFunctionNameHash() ? TSDB_CODE_SUCCESS : initFunctionTable();
+  taosWUnLockLatch(&functionInitLock);
+  return code;
 }
 
 int32_t fmGetFuncInfo(SFunctionNode* pFunc, char* pMsg, int32_t msgLen) {
-  if (NULL != gFunMgtService.pFuncNameHashTable) {
-    void* pVal = taosHashGet(gFunMgtService.pFuncNameHashTable, pFunc->functionName, strlen(pFunc->functionName));
+  SHashObj* table = getFunctionNameHash();
+  if (table) {
+    void* pVal = taosHashGet(table, pFunc->functionName, strlen(pFunc->functionName));
     if (NULL != pVal) {
       pFunc->funcId = *(int32_t*)pVal;
       pFunc->funcType = funcMgtBuiltins[pFunc->funcId].type;
@@ -144,11 +144,11 @@ bool canCoexistIndefiniteRowsFunc(int32_t funcId1, int32_t funcId2) {
 }
 
 bool fmIsBuiltinFunc(const char* pFunc) {
-  return NULL != taosHashGet(gFunMgtService.pFuncNameHashTable, pFunc, strlen(pFunc));
+  return NULL != taosHashGet(getFunctionNameHash(), pFunc, strlen(pFunc));
 }
 
 EFunctionType fmGetFuncType(const char* pFunc) {
-  void* pVal = taosHashGet(gFunMgtService.pFuncNameHashTable, pFunc, strlen(pFunc));
+  void* pVal = taosHashGet(getFunctionNameHash(), pFunc, strlen(pFunc));
   if (NULL != pVal) {
     return funcMgtBuiltins[*(int32_t*)pVal].type;
   }
@@ -642,10 +642,11 @@ bool fmCanUseAsSqlWindowAgg(const char* pFuncName) {
 }
 
 void fmFuncMgtDestroy() {
-  void* m = gFunMgtService.pFuncNameHashTable;
-  if (m != NULL && atomic_val_compare_exchange_ptr((void**)&gFunMgtService.pFuncNameHashTable, m, 0) == m) {
-    taosHashCleanup(m);
-  }
+  taosWLockLatch(&functionInitLock);
+  SHashObj* table = getFunctionNameHash();
+  atomic_store_ptr((void**)&functionNameHash, NULL);
+  taosHashCleanup(table);
+  taosWUnLockLatch(&functionInitLock);
 }
 
 #ifdef BUILD_NO_CALL
@@ -994,8 +995,9 @@ int32_t fmCreateStateMergeFuncs(SNodeList* pFuncs) {
 }
 
 int32_t fmGetFuncId(const char* name) {
-  if (NULL != gFunMgtService.pFuncNameHashTable) {
-    void* pVal = taosHashGet(gFunMgtService.pFuncNameHashTable, name, strlen(name));
+  SHashObj* table = getFunctionNameHash();
+  if (table) {
+    void* pVal = taosHashGet(table, name, strlen(name));
     if (NULL != pVal) {
       return *(int32_t*)pVal;
     }

@@ -2508,7 +2508,7 @@ static int32_t mndTxnApplyShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTx
           streamClone.lock = 0;
           streamClone.txnId = 0;
           streamClone.txnStatus = META_TXN_NORMAL;
-          SSdbRaw *pRaw = mndStreamActionEncode(&streamClone);
+          SSdbRaw *pRaw = mndStreamEncodeTxnMarker(&streamClone);
           if (pRaw == NULL) {
             mError("txn:%" PRIi64 ", mndStreamActionEncode failed for CREATE_STREAM stream=%s", pTxn->id, pOp->name);
             mndReleaseStream(pMnode, pStream);
@@ -2594,7 +2594,7 @@ static int32_t mndTxnApplyShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTx
           streamClone.txnId = 0;
           streamClone.txnStatus = META_TXN_NORMAL;
           streamClone.flags &= ~STREAM_FLAG_TXN_TARGET_STOPPED;
-          SSdbRaw *pRaw = mndStreamActionEncode(&streamClone);
+          SSdbRaw *pRaw = mndStreamEncodeTxnMarker(&streamClone);
           if (pRaw == NULL) {
             mndReleaseStream(pMnode, pStream);
             code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
@@ -2816,7 +2816,7 @@ static int32_t mndTxnUndoShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTxn
           streamClone.lock = 0;
           streamClone.txnId = 0;
           streamClone.txnStatus = META_TXN_NORMAL;
-          SSdbRaw *pRaw = mndStreamActionEncode(&streamClone);
+          SSdbRaw *pRaw = mndStreamEncodeTxnMarker(&streamClone);
           if (pRaw == NULL) {
             mError("txn:%" PRIi64 ", mndStreamActionEncode failed for undo DROP_STREAM stream=%s", pTxn->id, pOp->name);
             mndReleaseStream(pMnode, pStream);
@@ -2855,7 +2855,7 @@ static int32_t mndTxnUndoShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTxn
           streamClone.txnId = 0;
           streamClone.txnStatus = META_TXN_NORMAL;
           streamClone.flags &= ~STREAM_FLAG_TXN_TARGET_STOPPED;
-          SSdbRaw *pRaw = mndStreamActionEncode(&streamClone);
+          SSdbRaw *pRaw = mndStreamEncodeTxnMarker(&streamClone);
           if (pRaw == NULL) {
             mndReleaseStream(pMnode, pStream);
             return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;

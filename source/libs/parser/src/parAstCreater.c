@@ -289,6 +289,17 @@ static bool checkDbName(SAstCreateContext* pCxt, SToken* pDbName, bool demandDb)
   return TSDB_CODE_SUCCESS == pCxt->errCode;
 }
 
+static bool checkTableDbName(SAstCreateContext* pCxt, SToken* pDbName, const SToken* pTableName) {
+  SParseContext* context = pCxt->pQueryCxt;
+  if (!pDbName && !context->db && !context->currentExtSource[0] && context->reloadUnboundTable) {
+    if (!context->reloadUnboundTable[0]) {
+      snprintf(context->reloadUnboundTable, TSDB_TABLE_NAME_LEN, "%.*s", (int)pTableName->n, pTableName->z);
+    }
+    return true;
+  }
+  return checkDbName(pCxt, pDbName, true);
+}
+
 static bool checkTableName(SAstCreateContext* pCxt, SToken* pTableName) {
   trimEscape(pCxt, pTableName, true);
   if (NULL != pTableName && pTableName->type != TK_NK_NIL &&
@@ -1994,7 +2005,7 @@ _err:
 
 SNode* createRealTableNode(SAstCreateContext* pCxt, SToken* pDbName, SToken* pTableName, SToken* pTableAlias) {
   CHECK_PARSER_STATUS(pCxt);
-  CHECK_NAME(checkDbName(pCxt, pDbName, true));
+  CHECK_NAME(checkTableDbName(pCxt, pDbName, pTableName));
   CHECK_NAME(checkTableName(pCxt, pTableName));
   CHECK_NAME(checkTableName(pCxt, pTableAlias));
   SRealTableNode* realTable = NULL;
@@ -2044,6 +2055,10 @@ SNode* createStreamNode(SAstCreateContext* pCxt, SToken* pDbName, SToken* pStrea
   SStreamNode* pStream = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_STREAM, (SNode**)&pStream);
   CHECK_MAKE_NODE(pStream);
+  // An unqualified CREATE STREAM name proves which database was active when this legacy definition was saved.
+  if (pDbName == NULL && pCxt->pQueryCxt->db == NULL && pCxt->pQueryCxt->reloadStreamDb != NULL) {
+    pCxt->pQueryCxt->db = pCxt->pQueryCxt->reloadStreamDb;
+  }
   if (NULL != pDbName) {
     COPY_STRING_FORM_ID_TOKEN(pStream->dbName, pDbName);
   } else if (NULL != pCxt->pQueryCxt->db) {
@@ -9342,6 +9357,24 @@ _err:
   return NULL;
 }
 
+SNode* createReloadStreamStmt(SAstCreateContext* pCxt, SToken* pDb, SToken* pStream) {
+  CHECK_PARSER_STATUS(pCxt);
+  CHECK_NAME(checkDbName(pCxt, pDb, true));
+  if (pStream != NULL) {
+    CHECK_NAME(checkStreamName(pCxt, pStream));
+  }
+  SReloadStreamStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_RELOAD_STREAM_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  COPY_STRING_FORM_ID_TOKEN(pStmt->dbName, pDb);
+  if (pStream != NULL) {
+    COPY_STRING_FORM_ID_TOKEN(pStmt->streamName, pStream);
+  }
+  return (SNode*)pStmt;
+_err:
+  return NULL;
+}
+
 SNode* createPauseStreamStmt(SAstCreateContext* pCxt, bool ignoreNotExists, SNode* pStream) {
   CHECK_PARSER_STATUS(pCxt);
   SPauseStreamStmt* pStmt = NULL;
@@ -10706,7 +10739,7 @@ SNode* createTimeAlignTableNode(SAstCreateContext* pCxt, SToken* pFuncName, STok
   // token makes a quoted qualifier such as `db`.`tbl` reach the catalog with
   // its backticks still attached, and the metadata lookup then fails with
   // "Database does not exist".
-  CHECK_NAME(checkDbName(pCxt, pDbName, true));
+  CHECK_NAME(checkTableDbName(pCxt, pDbName, pTableName));
   CHECK_NAME(checkTableName(pCxt, pTableName));
   CHECK_NAME(checkTableName(pCxt, pTableAlias));
 

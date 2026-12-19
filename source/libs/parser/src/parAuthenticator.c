@@ -1432,6 +1432,9 @@ static int32_t authQuery(SAuthCxt* pCxt, SNode* pStmt) {
       return authCreateMultiTable(pCxt, (SCreateMultiTablesStmt*)pStmt);
     case QUERY_NODE_DESCRIBE_STREAM_STMT:
       return authQuery(pCxt, ((SDescribeStreamStmt*)pStmt)->pCreate);
+    case QUERY_NODE_RELOAD_STREAM_STMT:
+      PAR_ERR_RET(checkDbUseAuth(pCxt, ((SReloadStreamStmt*)pStmt)->dbName));
+      return authObjPrivileges(pCxt, ((SReloadStreamStmt*)pStmt)->dbName, NULL, PRIV_STREAM_CREATE, PRIV_OBJ_DB);
     case QUERY_NODE_CREATE_STREAM_STMT:
       return authCreateStream(pCxt, (SCreateStreamStmt*)pStmt);
     case QUERY_NODE_CREATE_TOPIC_STMT:

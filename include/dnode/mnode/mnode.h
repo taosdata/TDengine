@@ -105,6 +105,7 @@ int32_t mndGetEncryptedFlag(SMnode *pMnode);
  * @param pMnode The mnode object.
  */
 void mndStop(SMnode *pMnode);
+void mndStopStreamReload(void);
 
 int32_t   mndIsCatchUp(SMnode *pMnode);
 ESyncRole mndGetRole(SMnode *pMnode);
