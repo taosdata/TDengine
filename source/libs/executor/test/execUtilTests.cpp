@@ -6110,6 +6110,47 @@ TEST(execUtilTest, referenceTimestampOrderUsesFirstProjectionWithDuplicateNames)
   }
 }
 
+TEST(execUtilTest, timestampProjectionQuotesColumnNameContainingTheDialectQuote) {
+  struct Case {
+    EExtSourceType srcType;
+    const char    *colName;
+    const char    *extTypeName;
+    bool           timezoneConversionSupported;
+    const char    *expected;
+  };
+  const Case cases[] = {
+      {EXT_SOURCE_MYSQL, "ts`col", "timestamp", false,
+       "CAST(UNIX_TIMESTAMP(`ts``col`) * 1000000 AS SIGNED) AS `ts``col`"},
+      {EXT_SOURCE_MYSQL, "ts`col", "datetime", true,
+       "CAST(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', CONVERT_TZ(`ts``col`, 'Asia/Shanghai', "
+       "'+00:00')) AS SIGNED) AS `ts``col`"},
+      {EXT_SOURCE_MYSQL, "ts`col", "datetime", false, "`ts``col`"},
+      {EXT_SOURCE_POSTGRESQL, "ts\"col", "timestamptz", false,
+       "CAST(EXTRACT(EPOCH FROM \"ts\"\"col\") * 1000000 AS BIGINT) AS \"ts\"\"col\""},
+      {EXT_SOURCE_POSTGRESQL, "ts\"col", "timestamp", true,
+       "CAST(EXTRACT(EPOCH FROM (CAST(\"ts\"\"col\" AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai')) * 1000000 AS "
+       "BIGINT) AS \"ts\"\"col\""},
+      {EXT_SOURCE_POSTGRESQL, "ts\"col", "timestamp", false, "\"ts\"\"col\""},
+  };
+
+  for (const Case &c : cases) {
+    char    sql[512] = {};
+    int32_t offset = 0;
+    ASSERT_EQ(fedScanAppendTimestampProjection(sql, sizeof(sql), &offset, c.srcType, c.colName, c.extTypeName,
+                                               "Asia/Shanghai", c.timezoneConversionSupported),
+              TSDB_CODE_SUCCESS);
+    EXPECT_STREQ(sql, c.expected);
+    EXPECT_EQ(offset, static_cast<int32_t>(strlen(c.expected)));
+  }
+
+  // The buffer bound is honored instead of truncating the quoted name.
+  char    small[8] = {};
+  int32_t offset = 0;
+  EXPECT_EQ(fedScanAppendTimestampProjection(small, sizeof(small), &offset, EXT_SOURCE_MYSQL, "ts`col", "timestamp",
+                                             nullptr, false),
+            TSDB_CODE_OUT_OF_RANGE);
+}
+
 TEST(execUtilTest, referenceCandidateLimitSurvivesRemoteDemotionAndContextSwitches) {
   SFederatedScanPhysiNode scan = {};
   SExecTaskInfo task = {};

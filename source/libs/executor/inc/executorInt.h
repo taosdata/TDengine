@@ -418,6 +418,9 @@ int32_t fedScanValidateReferenceTimestamp(SFederatedScanOperatorInfo* pInfo,
                                           const SColumnInfoData* pTs, int32_t row);
 int32_t fedScanAppendTimestampOrder(char* sql, int32_t capacity, int32_t* pOffset,
                                     EExtSourceType sourceType, int8_t bindingKind, const char* timeColumn);
+int32_t fedScanAppendTimestampProjection(char* sql, int32_t sqlCapacity, int32_t* pOffset, EExtSourceType srcType,
+                                         const char* colName, const char* extTypeName, const char* timezone,
+                                         bool timezoneConversionSupported);
 bool fedScanReferenceLimitReached(const SFederatedScanOperatorInfo* pInfo);
 void fedScanReleaseFetchedBlock(SFederatedScanOperatorInfo* pInfo);
 int32_t fedScanSaveActiveCtx(SFederatedScanOperatorInfo* pInfo);
