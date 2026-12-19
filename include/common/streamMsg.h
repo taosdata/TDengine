@@ -105,11 +105,11 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_OPTION_OUTPUT_NEEDS_TRIGGER_VALUES   BIT_FLAG_MASK(9)
 #define STREAM_OPTION_PRECREATE_OUTPUT_ANALYZED     BIT_FLAG_MASK(10)
 #define STREAM_OPTION_OUTPUT_NEEDS_GROUP_VALUES     BIT_FLAG_MASK(11)
+#define STREAM_OPTION_TSMA                          BIT_FLAG_MASK(12)
 // Set on a trigger/runner deploy entry that must carry a notification record in the heartbeat
 // response deploy extension. A set bit with no record rejects the whole response.
-#define STREAM_OPTION_NOTIFY_PERSIST                BIT_FLAG_MASK(12)
-// Bit 12 is NOTIFY_PERSIST; reusing it would make TSMA deploys demand a notification record.
-#define STREAM_OPTION_TSMA                          BIT_FLAG_MASK(13)
+#define STREAM_OPTION_NOTIFY_PERSIST                BIT_FLAG_MASK(13)
+#define STREAM_OPTION_CALC_READ_VGROUPS             BIT_FLAG_MASK(14)
 #define STREAM_TIME_ALIGN_FRAME_MAGIC               UINT32_C(0x4e575441)
 #define STREAM_TIME_ALIGN_FRAME_VERSION             1
 #define STREAM_RESULT_ADMISSION_FRAME_MAGIC         UINT32_C(0x4e575241)
@@ -527,7 +527,7 @@ int32_t tEncodeStreamNotifyPersistFrame(SEncoder* pEncoder, const SArray* pDeplo
 // unknown task, and a type mismatch all reject the whole deploy list.
 int32_t tBindStreamNotifyPersistDeploys(const SArray* pStreamList, SArray* pDeploys);
 
-typedef struct {
+typedef struct SCMCreateStreamReq {
   char*   name;         // full name
   int64_t streamId;
   char*   sql;
@@ -660,6 +660,8 @@ typedef struct {
   // outside one. Encoded in the outer frame, same reasoning as txnId above.
   int8_t outTblExists;
   char charset[TD_CHARSET_LEN];
+  uint64_t outTableUid;  // Identity of an existing INTO target at compilation.
+  char parseDb[TSDB_DB_NAME_LEN];  // Original default database for unqualified references.
 } SCMCreateStreamReq;
 
 // Builds the deploy-time notification target from the values mnode assigned when the stream was
@@ -698,6 +700,28 @@ typedef struct SStreamStartTaskMsg {
 
 int32_t tEncodeSStreamStartTaskMsg(SEncoder* pEncoder, const SStreamStartTaskMsg* pMsg);
 int32_t tDecodeSStreamStartTaskMsg(SDecoder* pDecoder, SStreamStartTaskMsg* pMsg);
+
+enum {
+  STREAM_RELOAD_OBSERVE = 1,
+  STREAM_RELOAD_ARM,
+  STREAM_RELOAD_CLOSED,
+  STREAM_RELOAD_RESTORED,
+  STREAM_RELOAD_DRAIN_CANDIDATE,
+  STREAM_RELOAD_VERIFY_START,
+};
+
+typedef struct {
+  int64_t streamId;
+  int64_t taskId;
+  int64_t seriousId;
+  int64_t operation;
+  int32_t transaction;
+  int32_t version;
+  int8_t  mode;
+} SStreamReloadProbe;
+
+int32_t tSerializeStreamReloadProbe(void* buf, int32_t len, const SStreamReloadProbe* probe);
+int32_t tDeserializeStreamReloadProbe(const void* buf, int32_t len, SStreamReloadProbe* probe);
 
 typedef struct SStreamUndeployTaskMsg {
   SStreamMsg header;
@@ -1339,9 +1363,11 @@ typedef struct {
   SArray* runnerList;  // SArray<SStreamRunnerTarget>
 
   int32_t leaderSnodeId;
+  int32_t reloadCheckpointVersion;  // Positive only when this trigger must recover a reloaded stream.
   char*   streamName;
   int8_t  nodelayCreateSubtable;  // 1 = create sub-tables at stream create time; 0 = create on the fly during trigger
   SStreamTimeConfig timeConfig;
+  SArray* pCalcReadVgIds;
 } SStreamTriggerDeployMsg;
 
 typedef struct SStreamRunnerDeployMsg {
@@ -2485,6 +2511,29 @@ typedef enum EWindowType {
   WINDOW_TYPE_EXTERNAL,
   WINDOW_TYPE_PERIOD
 } EWindowType;
+
+// Common checkpoint prefix versions read by both mnode admission and Trigger recovery.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_LAST_SCAN_VERSION    2
+// v3 stores EXT progress by reader task ID. v4 adds registry identity and generation.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_PROGRESS_VERSION 3
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_REGISTRY_VERSION 4
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_VERSION  5
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_UID_MAPPING_VERSION 6
+// v7 persists the LAST_TS_EXT bootstrap identities (uid -> reader gid). They are not derivable
+// after a restart: boundDetermined is restored as true when any EXT progress was persisted, which
+// permanently suppresses STRIGGER_PULL_LAST_TS_EXT, and the META map only holds uids that produced
+// new rows. Without them an external virtual-table calc loses every remote uid that has no fresh
+// row after the restart.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BOOTSTRAP_UID_VERSION 7
+// v15 stores the registry identity that owns every EXT binding record. A virtual table can be
+// referenced through more than one external registry entry (its columns may come from different
+// sources), and a zero-binding target's synthetic TRIGGER binding carries no column identity of
+// its own, so (virtualUid, virtualGid, kind) could only be resolved to the FIRST reference that
+// lists the virtual table: the recovered cutoff then landed on the wrong reader.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_REGISTRY_VERSION 15
+#define STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION 19
+#define STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION   20
+#define STREAM_TRIGGER_CHECKPOINT_FORMAT_VERSION           STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION
 
 typedef struct {
   char name[TSDB_STREAM_FNAME_LEN];

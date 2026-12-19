@@ -1728,7 +1728,7 @@ int32_t queryProcessGetExtSourceRsp(void* output, char* msg, int32_t msgSize) {
   return TSDB_CODE_SUCCESS;
 }
 
-void initQueryModuleMsgHandle() {
+static void initQueryMsgHandlers(void) {
   queryBuildMsg[TMSG_INDEX(TDMT_VND_TABLE_META)] = queryBuildTableMetaReqMsg;
   queryBuildMsg[TMSG_INDEX(TDMT_VND_TABLE_NAME)] = queryBuildTableMetaReqMsg;
   queryBuildMsg[TMSG_INDEX(TDMT_MND_TABLE_META)] = queryBuildTableMetaReqMsg;
@@ -1776,6 +1776,11 @@ void initQueryModuleMsgHandle() {
   queryProcessMsgRsp[TMSG_INDEX(TDMT_VND_VSTB_REF_DBS)] = queryProcessVStbRefDbsRsp;
   queryBuildMsg[TMSG_INDEX(TDMT_MND_GET_EXT_SOURCE)]           = queryBuildGetExtSourceMsg;
   queryProcessMsgRsp[TMSG_INDEX(TDMT_MND_GET_EXT_SOURCE)]      = queryProcessGetExtSourceRsp;
+}
+
+void initQueryModuleMsgHandle(void) {
+  static TdThreadOnce once = PTHREAD_ONCE_INIT;
+  (void)taosThreadOnce(&once, initQueryMsgHandlers);
 }
 
 #pragma GCC diagnostic pop

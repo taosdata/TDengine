@@ -834,6 +834,28 @@ static bool mndTransIsStreamStopCallback(ETrnFunc stopFunc) {
          stopFunc == TRANS_STOP_FUNC_STREAM_DROP_BATCH || stopFunc == TRANS_STOP_FUNC_STREAM_CREATE_MARKER;
 }
 
+static bool mndTransIsOnlineReload(const STrans *pTrans) {
+  return pTrans->policy == TRN_POLICY_ROLLBACK &&
+         (pTrans->originRpcType == TDMT_MND_RELOAD_STREAM || pTrans->originRpcType == TDMT_MND_RELOAD_STREAM_STEP);
+}
+
+static void mndTransApplyReloadProgress(STrans *live, STrans *applied) {
+  if (mndTransIsOnlineReload(applied)) {
+    // The final undo action starts the restored original plan. Earlier undo steps must prevent a late
+    // candidate START even when the negative drain receipt has already advanced the transaction cursor.
+    live->appliedReloadStartBlocked = applied->stage == TRN_STAGE_ROLLBACK ||
+        (applied->stage == TRN_STAGE_UNDO_ACTION &&
+         (int64_t)applied->actionPos + 1 < (int64_t)taosArrayGetSize(applied->undoActions));
+  }
+  if (applied->conflict == TRN_CONFLICT_RELOAD_BATCH) {
+    live->appliedReloadStep = applied->stage <= TRN_STAGE_REDO_ACTION ? applied->actionPos : INT32_MAX;
+  } else if (applied->originRpcType == TDMT_MND_RELOAD_STREAM_STEP && mndTransIsOnlineReload(applied) &&
+             applied->stage == TRN_STAGE_UNDO_ACTION && applied->actionPos == taosArrayGetSize(applied->undoActions)) {
+    int32_t error = mndTransGetActionErrCode(applied->redoActions);
+    atomic_store_32(&live->appliedReloadUndoError, error ? error : TSDB_CODE_MND_TRANS_UNKNOW_ERROR);
+  }
+}
+
 static void mndTransPublishStreamBeforeRsp(SSdb *pSdb, STrans *pTrans) {
   TransCbFp fp = NULL;
   void     *param = NULL;
@@ -865,6 +887,10 @@ static int32_t mndTransActionInsert(SSdb *pSdb, STrans *pTrans) {
         mndTransStr(pTrans->stage), pTrans->startFunc);
 
   (void)taosThreadMutexInit(&pTrans->mutex, NULL);
+
+  // A delayed handoff wakeup cannot recreate a finished transaction.
+  if (pTrans->originRpcType == TDMT_MND_STREAM_HANDOFF) return TSDB_CODE_SDB_OBJ_NOT_THERE;
+  mndTransApplyReloadProgress(pTrans, pTrans);
 
   if (pTrans->startFunc > 0) {
     TransCbFp fp = mndTransGetCbFp(pTrans->startFunc);
@@ -1005,6 +1031,7 @@ static void mndTransUpdateActions(SArray *pOldArray, SArray *pNewArray) {
     pOldAction->msgSent = pNewAction->msgSent;
     pOldAction->msgReceived = pNewAction->msgReceived;
     pOldAction->errCode = pNewAction->errCode;
+    if (pOldAction->msgType == TDMT_MND_RELOAD_STREAM_STEP) mndCopyReloadStepResult(pOldAction, pNewAction);
   }
 }
 
@@ -1019,6 +1046,12 @@ static int32_t mndTransActionUpdate(SSdb *pSdb, STrans *pOld, STrans *pNew) {
            pNew->createdTime);
     // only occured while sync timeout
     TAOS_RETURN(TSDB_CODE_MND_TRANS_SYNC_TIMEOUT);
+  }
+
+  if (pNew->originRpcType == TDMT_MND_STREAM_HANDOFF) {
+    // The apply callback refreshes the current transaction after this update. A wakeup carries
+    // no action results and must leave the current stage, cursor and child operation intact.
+    return mndTransIsOnlineReload(pOld) ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG;
   }
 
   bool waitsForVnodeCommit = mndTransWaitsForVnodeCommit(pOld);
@@ -1037,6 +1070,7 @@ static int32_t mndTransActionUpdate(SSdb *pSdb, STrans *pOld, STrans *pNew) {
     }
   }
 
+  mndTransApplyReloadProgress(pOld, pNew);
   mndTransUpdateActions(pOld->prepareActions, pNew->prepareActions);
   mndTransUpdateActions(pOld->redoActions, pNew->redoActions);
   mndTransUpdateActions(pOld->undoActions, pNew->undoActions);
@@ -1539,6 +1573,13 @@ static bool mndCheckTransConflict(SMnode *pMnode, STrans *pNew) {
 
     if (pNew->conflict == TRN_CONFLICT_GLOBAL) conflict = true;
 
+    if (pNew->conflict == TRN_CONFLICT_RELOAD_BATCH) {
+      if (pTrans->conflict == TRN_CONFLICT_GLOBAL) conflict = true;
+      if (pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH) {
+        mndTransLogConflict(pNew, pTrans, mndCheckDbConflict(pNew->dbname, pTrans), &conflict);
+      }
+    }
+
     if (pNew->conflict == TRN_CONFLICT_XNODE_RDB && pTrans->conflict == TRN_CONFLICT_XNODE_RDB) {
       conflict = true;
     }
@@ -1873,9 +1914,17 @@ static int32_t mndTransPreFinish(SMnode *pMnode, STrans *pTrans) {
 }
 
 static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
+  // A transient online handoff error must not consume the caller's reply handle.
+  bool onlineReload = mndTransIsOnlineReload(pTrans);
+  bool rollbackPending = false;
+  const int32_t recoveredBatchError = mndGetReloadStepFailure(pTrans, &rollbackPending);
+  if (onlineReload && pTrans->stage != TRN_STAGE_FINISH && !recoveredBatchError) return;
+
   bool    sendRsp = false;
-  int32_t code = pTrans->code;
+  int32_t code = recoveredBatchError ? recoveredBatchError : pTrans->code;
   if (code == 0) code = mndTransGetActionErrCode(pTrans->redoActions);
+  // A duplicate reply handle can acquire a transient routing error below, even after a successful commit.
+  const int32_t reloadStepError = onlineReload && pTrans->originRpcType == TDMT_MND_RELOAD_STREAM_STEP ? code : 0;
 
   if (pTrans->stage == TRN_STAGE_FINISH) {
     bool streamCallbackPending = false;
@@ -2039,7 +2088,9 @@ static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
         }
       }
 
-      if (code != TSDB_CODE_SUCCESS) {
+      if (reloadStepError) {
+        rspMsg.code = mndBuildReloadStepFailure(reloadStepError, rollbackPending, &rspMsg);
+      } else if (code != TSDB_CODE_SUCCESS) {
         // failed trans: attach the action's error-detail text when present; the (stale)
         // success rpcRsp built at trans creation must not go out on an error response. Only
         // attach when the final error code is the one that produced the detail, so a later
@@ -2098,6 +2149,20 @@ int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
     goto _OVER;
   }
 
+  // Redo and undo can reuse an action index. Check the reply kind and current position under
+  // the transaction mutex so a late ARM or START reply cannot complete rollback.
+  bool handoff = pRsp->msgType == TDMT_MND_STREAM_HANDOFF_RSP || pRsp->msgType == TDMT_MND_STREAM_HANDOFF_UNDO_RSP;
+  if (handoff) {
+    (void)taosThreadMutexLock(&pTrans->mutex);
+    ETrnStage     stage = pRsp->msgType == TDMT_MND_STREAM_HANDOFF_RSP ? TRN_STAGE_REDO_ACTION : TRN_STAGE_UNDO_ACTION;
+    STransAction *active = NULL;
+    if (pTrans->stage == stage && action == pTrans->actionPos && action >= 0)
+      active = taosArrayGet(stage == TRN_STAGE_REDO_ACTION ? pTrans->redoActions : pTrans->undoActions, action);
+    if (!active || active->msgType + 1 != pRsp->msgType || !active->msgSent || active->msgReceived) {
+      (void)taosThreadMutexUnlock(&pTrans->mutex);
+      goto _OVER;
+    }
+  }
   SArray *pArray = NULL;
   if (pTrans->stage == TRN_STAGE_REDO_ACTION) {
     pArray = pTrans->redoActions;
@@ -2124,9 +2189,22 @@ int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
 
   STransAction *pAction = taosArrayGet(pArray, action);
   if (pAction != NULL && pAction->actionType == TRANS_ACTION_MSG) {
+    bool reloadStep = pAction->msgType == TDMT_MND_RELOAD_STREAM_STEP;
+    if (reloadStep) {
+      (void)taosThreadMutexLock(&pTrans->mutex);
+      // A delayed reply must not change a receipt already accepted by the serial coordinator.
+      if (pTrans->stage != TRN_STAGE_REDO_ACTION || action != pTrans->actionPos ||
+          (pAction->msgReceived && pAction->errCode == 0)) {
+        (void)taosThreadMutexUnlock(&pTrans->mutex);
+        goto _OVER;
+      }
+    }
     if (pAction->msgSent) {
       pAction->msgReceived = 1;
       pAction->errCode = pRsp->code;
+      if (!pRsp->code && reloadStep) {
+        pAction->errCode = mndRecordReloadStepResult(pAction, pRsp);
+      }
       pAction->endTime = taosGetTimestampMs();
 
       // Capture the alter-confirm leader dnodeId so we can stamp the vgroup leader right after
@@ -2173,7 +2251,7 @@ int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
             transId, mndTransStr(pAction->stage), action, pRsp->code, tstrerror(pRsp->code),
             pAction->acceptableCode, tstrerror(pAction->acceptableCode), pAction->retryCode);
     }
-
+    if (reloadStep || handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
   } else {
     mInfo("trans:%d, invalid action, index:%d, code:0x%x", transId, action, pRsp->code);
   }
@@ -2731,19 +2809,27 @@ static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArr
 
     if (code == 0) {
       pTrans->code = 0;
-      pTrans->actionPos++;
+      // An absent freeze receipt preserves the running original. Replicate the chosen next action
+      // with the receipt so a new leader makes the same rollback decision.
+      bool skipHandoffStop = pAction->stage == TRN_STAGE_UNDO_ACTION &&
+                             pAction->msgType == TDMT_MND_STREAM_HANDOFF_UNDO &&
+                             pAction->acceptableCode == TSDB_CODE_NOT_FOUND && pAction->errCode == TSDB_CODE_NOT_FOUND;
+      pTrans->actionPos += skipHandoffStop ? 2 : 1;
       mDebug("trans:%d, %s:%d is executed and need sync to other mnodes", pTrans->id, mndTransStr(pAction->stage),
             pAction->id);
       (void)taosThreadMutexUnlock(&pTrans->mutex);
       code = mndTransSync(pMnode, pTrans, NULL);
       (void)taosThreadMutexLock(&pTrans->mutex);
       if (code != 0) {
-        pTrans->actionPos--;
+        pTrans->actionPos = action;
         pTrans->code = terrno;
         mError("trans:%d, %s:%d is executed and failed to sync to other mnodes since %s", pTrans->id,
                mndTransStr(pAction->stage), pAction->id, terrstr());
         break;
       }
+      if (pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH && pAction->msgType == TDMT_MND_RELOAD_STREAM_STEP)
+        mndLogReloadStepResult(pTrans, pAction);
+      if (skipHandoffStop) ++action;
     } else if (code == TSDB_CODE_ACTION_IN_PROGRESS) {
       mDebug("trans:%d, %s:%d is in progress and wait it finish", pTrans->id, mndTransStr(pAction->stage), pAction->id);
       break;
@@ -3199,6 +3285,12 @@ static bool mndTransPerformRedoActionStage(SMnode *pMnode, STrans *pTrans, bool 
         }
       }
 
+      if (mndTransIsOnlineReload(pTrans)) {
+        // Syncing the next action position can fail after the remote action returned success.
+        // Undo clears the transient transaction code; keep the reason in the replicated redo log.
+        STransAction *failed = taosArrayGet(pTrans->redoActions, pTrans->actionPos);
+        if (failed) failed->errCode = code;
+      }
       pTrans->stage = TRN_STAGE_ROLLBACK;
       pTrans->actionPos = 0;
       mError("trans:%d, stage from redoAction to rollback since %s, and set actionPos to %d", pTrans->id, terrstr(),
@@ -3297,6 +3389,8 @@ static bool mndTransPerformUndoActionStage(SMnode *pMnode, STrans *pTrans, bool 
   terrno = code;
 
   if (code == 0) {
+    // A lost RPC handle must not erase the only durable copy of a failed batch step.
+    if (pTrans->originRpcType == TDMT_MND_RELOAD_STREAM_STEP && mndReloadStepNeedsReceipt(pMnode, pTrans)) return false;
     pTrans->stage = TRN_STAGE_PRE_FINISH;
     mInfo("trans:%d, stage from undoAction to pre-finish", pTrans->id);
     continueExec = true;
@@ -3484,11 +3578,10 @@ int32_t mndKillTrans(SMnode *pMnode, STrans *pTrans) {
     return TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED;
   }
 
-  if(!tsForceKillTrans){
-    if(pTrans->ableToBeKilled == false){
-      return TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED;
-    }
-  }
+  // Skipping an online reload action can acknowledge a checkpoint that was never captured
+  // or a candidate that never restored it. Its rollback must reach a running old plan.
+  if (mndTransIsOnlineReload(pTrans)) return TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED;
+  if (!tsForceKillTrans && !pTrans->ableToBeKilled) return TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED;
   
   if(pTrans->killMode == TRN_KILL_MODE_SKIP){
     for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
@@ -3562,6 +3655,31 @@ _OVER:
 
 static int32_t mndCompareTransId(int32_t *pTransId1, int32_t *pTransId2) { return *pTransId1 >= *pTransId2 ? 1 : 0; }
 
+static void mndTransResumeHandoffRaw(SMnode *pMnode, STrans *pTrans) {
+  if (!mndTransIsOnlineReload(pTrans) || pTrans->exec != TRN_EXEC_SERIAL || !mndIsLeader(pMnode)) return;
+
+  // Serial execution changes rawWritten under the mutex. Replicated updates replace the cursor
+  // and action flags under the SDB lock. Release both before the proposal waits for its apply.
+  (void)taosThreadMutexLock(&pTrans->mutex);
+  sdbReadLock(pMnode->pSdb, SDB_TRANS);
+  SArray *actions = NULL;
+  if (pTrans->stage == TRN_STAGE_REDO_ACTION) actions = pTrans->redoActions;
+  if (pTrans->stage == TRN_STAGE_UNDO_ACTION) actions = pTrans->undoActions;
+  int32_t pos = pTrans->actionPos;
+  STransAction *action = pos >= 0 && pos < taosArrayGetSize(actions) ? taosArrayGet(actions, pos) : NULL;
+  bool resume = action && action->actionType == TRANS_ACTION_RAW && !action->rawWritten;
+  sdbUnLock(pMnode->pSdb, SDB_TRANS);
+  (void)taosThreadMutexUnlock(&pTrans->mutex);
+  if (!resume) return;
+
+  // The stream row may already have been replayed when this proposal is committed. Send only
+  // the transaction identity so a delayed proposal never reinstalls stale actions or progress.
+  STrans wakeup = {.id = pTrans->id, .stage = TRN_STAGE_REDO_ACTION, .originRpcType = TDMT_MND_STREAM_HANDOFF,
+                   .createdTime = pTrans->createdTime};
+  int32_t code = mndTransSync(pMnode, &wakeup, NULL);
+  if (code) mWarn("trans:%d, failed to resume handoff raw action:%d since %s", pTrans->id, pos, tstrerror(code));
+}
+
 void mndTransPullup(SMnode *pMnode) {
   SSdb   *pSdb = pMnode->pSdb;
   SArray *pArray = taosArrayInit(sdbGetSize(pSdb, SDB_TRANS), sizeof(int32_t));
@@ -3586,6 +3704,8 @@ void mndTransPullup(SMnode *pMnode) {
     if (pTrans != NULL) {
       mDebug("trans:%d, execute transaction in trans pullup", pTrans->id);
       mndTransExecute(pMnode, pTrans, false);
+
+      mndTransResumeHandoffRaw(pMnode, pTrans);
     }
     mndReleaseTrans(pMnode, pTrans);
   }

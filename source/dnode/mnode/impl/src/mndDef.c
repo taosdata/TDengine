@@ -22,7 +22,7 @@
 #include "taoserror.h"
 #include "tunit.h"
 
-int32_t tEncodeSStreamObj(SEncoder *pEncoder, const SStreamObj *pObj) {
+int32_t tEncodeSStreamObj(SEncoder *pEncoder, const SStreamObj *pObj, bool lifecycleOnly) {
   TAOS_CHECK_RETURN(tStartEncodeStreamDefinition(pEncoder, pObj->pCreate));
 
   TAOS_CHECK_RETURN(tEncodeCStr(pEncoder, pObj->name));
@@ -62,6 +62,12 @@ int32_t tEncodeSStreamObj(SEncoder *pEncoder, const SStreamObj *pObj) {
   // tDecodeIsEnd, i.e. not owned by any txn.
   TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pObj->txnId));
   TAOS_CHECK_RETURN(tEncodeI8(pEncoder, pObj->txnStatus));
+  TAOS_CHECK_RETURN(tEncodeU64(pEncoder, pObj->planRevision));
+  TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pObj->lastReloadOperation));
+  TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pObj->reloadCheckpointVersion));
+  // Older mnodes skip this frame extension and apply ordinary START/STOP as a full update.
+  TAOS_CHECK_RETURN(tEncodeBool(pEncoder, lifecycleOnly));
+  // Written only when set, so it must stay the last field.
   if (pObj->txnNotifyDropVgId != 0) {
     TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pObj->txnNotifyDropVgId));
   }
@@ -152,6 +158,19 @@ int32_t tDecodeSStreamObj(SDecoder *pDecoder, SStreamObj *pObj, int32_t sver) {
   if (!tDecodeIsEnd(pDecoder)) {
     TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pObj->txnId));
     TAOS_CHECK_RETURN(tDecodeI8(pDecoder, &pObj->txnStatus));
+  }
+  if (!tDecodeIsEnd(pDecoder)) {
+    TAOS_CHECK_RETURN(tDecodeU64(pDecoder, &pObj->planRevision));
+    TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pObj->lastReloadOperation));
+    if (!tDecodeIsEnd(pDecoder)) TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pObj->reloadCheckpointVersion));
+  }
+  if (!tDecodeIsEnd(pDecoder)) {
+    bool lifecycleOnly = false;
+    TAOS_CHECK_RETURN(tDecodeBool(pDecoder, &lifecycleOnly));
+    if (lifecycleOnly) {
+      if (pObj->sdbRawUpdateKind != MND_STREAM_RAW_UPDATE_FULL) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      pObj->sdbRawUpdateKind = MND_STREAM_RAW_UPDATE_LIFECYCLE;
+    }
   }
   if (!tDecodeIsEnd(pDecoder)) {
     TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pObj->txnNotifyDropVgId));

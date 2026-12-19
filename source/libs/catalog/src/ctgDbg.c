@@ -582,13 +582,7 @@ void ctgdShowClusterCache(SCatalog *pCtg) {
   ctgDebug("## cluster 0x%" PRIx64 " %p cache Info END ##", pCtg->clusterId, pCtg);
 }
 
-int32_t ctgdShowStatInfo(void) {
-  if (!gCTGDebug.statEnable) {
-    return TSDB_CODE_CTG_OUT_OF_SERVICE;
-  }
-
-  CTG_API_ENTER();
-
+static void ctgdLogStatInfo(void) {
   SCtgCacheStat cache;
   uint64_t cacheSize = 0;
   
@@ -602,19 +596,10 @@ int32_t ctgdShowStatInfo(void) {
   }
   qDebug("## Global Stat Info %s ##", "end");
   qDebug("## Global Cache Size: %" PRIu64, cacheSize);
-
-  CTG_API_LEAVE(TSDB_CODE_SUCCESS);
 }
 
-
-int32_t ctgdShowCacheInfo(void) {
-  if (!gCTGDebug.cacheEnable) {
-    return TSDB_CODE_CTG_OUT_OF_SERVICE;
-  }
-
-  CTG_API_ENTER();
-
-  qDebug("# total catalog cluster number %d #", taosHashGetSize(gCtgMgmt.pCluster));
+static void ctgdLogCacheInfo(void) {
+  qDebug("# total catalog handles %d #", taosHashGetSize(gCtgMgmt.pCluster));
 
   SCatalog *pCtg = NULL;
   void     *pIter = taosHashIterate(gCtgMgmt.pCluster, NULL);
@@ -627,6 +612,23 @@ int32_t ctgdShowCacheInfo(void) {
 
     pIter = taosHashIterate(gCtgMgmt.pCluster, pIter);
   }
+}
 
+void ctgdShowCacheAndStatLocked(void) {
+  if (gCTGDebug.cacheEnable) ctgdLogCacheInfo();
+  if (gCTGDebug.statEnable) ctgdLogStatInfo();
+}
+
+int32_t ctgdShowCacheInfo(void) {
+  if (!gCTGDebug.cacheEnable) return TSDB_CODE_CTG_OUT_OF_SERVICE;
+  CTG_API_ENTER();
+  ctgdLogCacheInfo();
+  CTG_API_LEAVE(TSDB_CODE_SUCCESS);
+}
+
+int32_t ctgdShowStatInfo(void) {
+  if (!gCTGDebug.statEnable) return TSDB_CODE_CTG_OUT_OF_SERVICE;
+  CTG_API_ENTER();
+  ctgdLogStatInfo();
   CTG_API_LEAVE(TSDB_CODE_SUCCESS);
 }

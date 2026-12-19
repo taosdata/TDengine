@@ -188,6 +188,11 @@ typedef struct SParseContext {
   // that the client can keep the legacy TSDB_CODE_TSC_STMT_TBNAME_ERROR mapping
   // only for statements without a concrete table name.
   uint8_t     stmtTbNameFlag;
+  struct SReloadVstRefs* reloadVstRefs;  // Owned by the current reload compilation.
+  const char* reloadStreamDb;  // Persisted stream database, used only for an unqualified legacy stream name.
+  char* reloadUnboundTable;   // Optional legacy syntax-pass buffer for the first unqualified table name.
+  int32_t (*reloadViewExists)(void* param, const SName* name, bool* exists);
+  void* reloadViewParam;      // Borrowed by the synchronous legacy database lookup.
 } SParseContext;
 
 // Fill the connection info used by catalog requests from the parse context, including the txn-local
@@ -209,6 +214,9 @@ typedef struct SPureInsertParserCtx {
 } SPureInsertParserCtx;
 
 int32_t qParseSql(SParseContext* pCxt, SQuery** pQuery);
+struct SCMCreateStreamReq;
+int32_t qCompileStreamForReload(SParseContext* context, const struct SCMCreateStreamReq* original,
+                                struct SCMCreateStreamReq* result);
 bool    qIsLiteralSql(const char* pStr);
 
 // NOTE: only for insert into [db.]? (...) values (...)

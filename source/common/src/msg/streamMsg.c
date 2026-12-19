@@ -1464,6 +1464,8 @@ _exit:
 #define STREAM_WIRE_ALIGNED_READER_DEPLOY INT32_C(0x41524452)
 #define STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY INT32_C(0x41545247)
 #define STREAM_WIRE_ALIGNED_RUNNER_DEPLOY  INT32_C(0x4152554E)
+// A peer that cannot enforce the checkpoint floor must reject this deployment before installing it.
+#define STREAM_WIRE_RELOADED_TRIGGER_DEPLOY INT32_C(0x52545247)
 
 static int32_t tEncodeStreamTaskHeader(SEncoder* pEncoder, const SStreamTask* pTask, int32_t wireType) {
   int32_t code = 0;
@@ -1498,18 +1500,17 @@ int32_t tEncodeStreamTask(SEncoder* pEncoder, const SStreamTask* pTask) {
   return tEncodeStreamTaskHeader(pEncoder, pTask, pTask->type);
 }
 
-static int32_t tDecodeStreamTaskHeader(SDecoder* pDecoder, SStreamTask* pTask, bool* alignedDeployment) {
+static int32_t tDecodeStreamTaskHeader(SDecoder* pDecoder, SStreamTask* pTask, int32_t* deploymentType) {
   int32_t code = 0;
   int32_t lino;
 
   int32_t wireType = 0;
   TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &wireType));
-  if (alignedDeployment) {
-    *alignedDeployment = wireType == STREAM_WIRE_ALIGNED_READER_DEPLOY ||
-                         wireType == STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY ||
-                         wireType == STREAM_WIRE_ALIGNED_RUNNER_DEPLOY;
+  if (deploymentType) {
+    *deploymentType = wireType;
     if (wireType == STREAM_WIRE_ALIGNED_READER_DEPLOY) wireType = STREAM_READER_TASK;
     if (wireType == STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY) wireType = STREAM_TRIGGER_TASK;
+    if (wireType == STREAM_WIRE_RELOADED_TRIGGER_DEPLOY) wireType = STREAM_TRIGGER_TASK;
     if (wireType == STREAM_WIRE_ALIGNED_RUNNER_DEPLOY) wireType = STREAM_RUNNER_TASK;
   }
   pTask->type = (EStreamTaskType)wireType;
@@ -2629,6 +2630,9 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
   if (pMsg->timeConfig.timezone[0] != '\0') {
     BIT_FLAG_SET_MASK(addOptions, STREAM_OPTION_TIME_CONFIG_PRESENT);
   }
+  if (pMsg->pCalcReadVgIds != NULL) {
+    BIT_FLAG_SET_MASK(addOptions, STREAM_OPTION_CALC_READ_VGROUPS);
+  }
 
   TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pMsg->triggerType));
   TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pMsg->igDisorder));
@@ -2804,6 +2808,14 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
     TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pMsg->trigger.stateWin.endTrueForCount));
     TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pMsg->trigger.stateWin.endTrueForDuration));
   }
+  if (pMsg->pCalcReadVgIds != NULL) {
+    int32_t vgCount = taosArrayGetSize(pMsg->pCalcReadVgIds);
+    TAOS_CHECK_EXIT(tEncodeI32(pEncoder, vgCount));
+    for (int32_t i = 0; i < vgCount; ++i) {
+      const int32_t* pVgId = taosArrayGet(pMsg->pCalcReadVgIds, i);
+      TAOS_CHECK_EXIT(tEncodeI32(pEncoder, *pVgId));
+    }
+  }
 
 _exit:
 
@@ -2939,6 +2951,8 @@ int32_t tEncodeSStmTaskDeploy(SEncoder* pEncoder, const SStmTaskDeploy* pTask) {
   int32_t wireType = pTask->task.type;
   if (wireType == STREAM_READER_TASK && isAlignedReaderDeployment(&pTask->msg.reader)) {
     wireType = STREAM_WIRE_ALIGNED_READER_DEPLOY;
+  } else if (wireType == STREAM_TRIGGER_TASK && pTask->msg.trigger.reloadCheckpointVersion > 0) {
+    wireType = STREAM_WIRE_RELOADED_TRIGGER_DEPLOY;
   } else if (wireType == STREAM_TRIGGER_TASK &&
              BIT_FLAG_TEST_MASK(pTask->msg.trigger.addOptions, STREAM_OPTION_TIME_ALIGN)) {
     wireType = STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY;
@@ -2952,6 +2966,9 @@ int32_t tEncodeSStmTaskDeploy(SEncoder* pEncoder, const SStmTaskDeploy* pTask) {
       break;
     case STREAM_TRIGGER_TASK:
       TAOS_CHECK_EXIT(tEncodeSStreamTriggerDeployMsg(pEncoder, &pTask->msg.trigger));
+      if (wireType == STREAM_WIRE_RELOADED_TRIGGER_DEPLOY) {
+        TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pTask->msg.trigger.reloadCheckpointVersion));
+      }
       break;
     case STREAM_RUNNER_TASK:
       TAOS_CHECK_EXIT(tEncodeSStreamRunnerDeployMsg(pEncoder, &pTask->msg.runner));
@@ -3039,6 +3056,42 @@ int32_t tEncodeSStreamTaskStart(SEncoder* pEncoder, const SStreamTaskStart* pTas
 
 _exit:
 
+  return code;
+}
+
+int32_t tSerializeStreamReloadProbe(void* buf, int32_t len, const SStreamReloadProbe* probe) {
+  SEncoder enc = {0};
+  tEncoderInit(&enc, buf, len);
+  int32_t code = tStartEncode(&enc);
+  if (!code) code = tEncodeI8(&enc, probe->mode);
+  if (!code) code = tEncodeI64(&enc, probe->streamId);
+  if (!code) code = tEncodeI64(&enc, probe->taskId);
+  if (!code) code = tEncodeI64(&enc, probe->seriousId);
+  if (!code) code = tEncodeI64(&enc, probe->operation);
+  if (!code) code = tEncodeI32(&enc, probe->transaction);
+  if (!code) code = tEncodeI32(&enc, probe->version);
+  if (!code) tEndEncode(&enc);
+  int32_t result = code ? code : enc.pos;
+  tEncoderClear(&enc);
+  return result;
+}
+
+int32_t tDeserializeStreamReloadProbe(const void* buf, int32_t len, SStreamReloadProbe* probe) {
+  SDecoder dec = {0};
+  if (!buf || len <= 0) return TSDB_CODE_INVALID_MSG;
+  tDecoderInit(&dec, (void*)buf, len);
+  int32_t code = tStartDecode(&dec);
+  if (!code) code = tDecodeI8(&dec, &probe->mode);
+  if (!code) code = tDecodeI64(&dec, &probe->streamId);
+  if (!code) code = tDecodeI64(&dec, &probe->taskId);
+  if (!code) code = tDecodeI64(&dec, &probe->seriousId);
+  if (!code) code = tDecodeI64(&dec, &probe->operation);
+  if (!code) code = tDecodeI32(&dec, &probe->transaction);
+  if (!code) code = tDecodeI32(&dec, &probe->version);
+  if (!code && (!tDecodeIsEnd(&dec) || !probe->streamId || !probe->taskId || probe->mode < STREAM_RELOAD_OBSERVE ||
+                probe->mode > STREAM_RELOAD_VERIFY_START))
+    code = TSDB_CODE_INVALID_MSG;
+  tDecoderClear(&dec);
   return code;
 }
 
@@ -4045,6 +4098,24 @@ int32_t tDecodeSStreamTriggerDeployMsg(SDecoder* pDecoder, SStreamTriggerDeployM
     TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pMsg->trigger.stateWin.endTrueForCount));
     TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &pMsg->trigger.stateWin.endTrueForDuration));
   }
+  if (BIT_FLAG_TEST_MASK(pMsg->addOptions, STREAM_OPTION_CALC_READ_VGROUPS)) {
+    BIT_FLAG_UNSET_MASK(pMsg->addOptions, STREAM_OPTION_CALC_READ_VGROUPS);
+    int32_t vgCount = 0;
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &vgCount));
+    if (vgCount < 0 || (uint32_t)vgCount > TD_CODER_REMAIN_CAPACITY(pDecoder) / sizeof(int32_t)) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    pMsg->pCalcReadVgIds = taosArrayInit(vgCount, sizeof(int32_t));
+    TSDB_CHECK_NULL(pMsg->pCalcReadVgIds, code, lino, _exit, terrno);
+    int32_t prevVgId = 0;
+    for (int32_t i = 0; i < vgCount; ++i) {
+      int32_t vgId = 0;
+      TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &vgId));
+      if (vgId <= prevVgId) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      TSDB_CHECK_NULL(taosArrayPush(pMsg->pCalcReadVgIds, &vgId), code, lino, _exit, terrno);
+      prevVgId = vgId;
+    }
+  }
 
 _exit:
 
@@ -4232,22 +4303,29 @@ int32_t tDecodeSStmTaskDeploy(SDecoder* pDecoder, SStmTaskDeploy* pTask) {
   int32_t code = 0;
   int32_t lino;
 
-  bool alignedDeployment = false;
-  TAOS_CHECK_EXIT(tDecodeStreamTaskHeader(pDecoder, (SStreamTask*)&pTask->task, &alignedDeployment));
+  int32_t deploymentType = 0;
+  TAOS_CHECK_EXIT(tDecodeStreamTaskHeader(pDecoder, (SStreamTask*)&pTask->task, &deploymentType));
   switch (pTask->task.type) {
     case STREAM_READER_TASK:
       TAOS_CHECK_EXIT(tDecodeSStreamReaderDeployMsg(pDecoder, &pTask->msg.reader));
-      if (alignedDeployment && !isAlignedReaderDeployment(&pTask->msg.reader)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      if (deploymentType == STREAM_WIRE_ALIGNED_READER_DEPLOY && !isAlignedReaderDeployment(&pTask->msg.reader))
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       break;
     case STREAM_TRIGGER_TASK:
       TAOS_CHECK_EXIT(tDecodeSStreamTriggerDeployMsg(pDecoder, &pTask->msg.trigger));
-      if (alignedDeployment && !BIT_FLAG_TEST_MASK(pTask->msg.trigger.addOptions, STREAM_OPTION_TIME_ALIGN)) {
+      if (deploymentType == STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY &&
+          !BIT_FLAG_TEST_MASK(pTask->msg.trigger.addOptions, STREAM_OPTION_TIME_ALIGN)) {
         TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      if (deploymentType == STREAM_WIRE_RELOADED_TRIGGER_DEPLOY) {
+        TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pTask->msg.trigger.reloadCheckpointVersion));
+        if (pTask->msg.trigger.reloadCheckpointVersion <= 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       }
       break;
     case STREAM_RUNNER_TASK:
       TAOS_CHECK_EXIT(tDecodeSStreamRunnerDeployMsg(pDecoder, &pTask->msg.runner));
-      if (alignedDeployment && !isAlignedRunnerDeployment(&pTask->msg.runner)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      if (deploymentType == STREAM_WIRE_ALIGNED_RUNNER_DEPLOY && !isAlignedRunnerDeployment(&pTask->msg.runner))
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       break;
     default:
       TAOS_CHECK_EXIT(TSDB_CODE_MND_STREAM_INTERNAL_ERROR);
@@ -4615,6 +4693,7 @@ void tFreeSStreamTriggerDeployMsg(SStreamTriggerDeployMsg* pTrigger) {
 
   taosArrayDestroy(pTrigger->readerList);
   taosArrayDestroy(pTrigger->runnerList);
+  taosArrayDestroy(pTrigger->pCalcReadVgIds);
   taosMemoryFree(pTrigger->streamName);
   tDestroyStreamWindowPlan(&pTrigger->pWindowPlan);
   tDestroyStreamTimeAlignSpec(&pTrigger->pTimeAlign);
@@ -4699,6 +4778,7 @@ void tFreeSStmStreamDeploy(void* param) {
   if (pDeploy->triggerTask) {
     taosArrayDestroy(pDeploy->triggerTask->msg.trigger.readerList);
     taosArrayDestroy(pDeploy->triggerTask->msg.trigger.runnerList);
+    taosArrayDestroy(pDeploy->triggerTask->msg.trigger.pCalcReadVgIds);
     tDestroyStreamWindowPlan(&pDeploy->triggerTask->msg.trigger.pWindowPlan);
     tDestroyStreamTimeAlignSpec(&pDeploy->triggerTask->msg.trigger.pTimeAlign);
     taosMemoryFree(pDeploy->triggerTask);
@@ -6531,6 +6611,36 @@ _exit:
   return code;
 }
 
+
+int32_t tSerializeSMReloadStreamReq(void *buf, int32_t len, const SMReloadStreamReq *req) {
+  SEncoder encoder = {0};
+  int32_t  code = 0;
+  int32_t  lino = 0;
+  tEncoderInit(&encoder, buf, len);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeCStr(&encoder, req->db));
+  TAOS_CHECK_EXIT(tEncodeCStr(&encoder, req->stream));
+  tEndEncode(&encoder);
+  code = encoder.pos;
+_exit:
+  tEncoderClear(&encoder);
+  return code;
+}
+
+int32_t tDeserializeSMReloadStreamReq(void *buf, int32_t len, SMReloadStreamReq *req) {
+  SDecoder decoder = {0};
+  int32_t  code = 0;
+  int32_t  lino = 0;
+  tDecoderInit(&decoder, buf, len);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, req->db, sizeof(req->db)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, req->stream, sizeof(req->stream)));
+  if (!req->db[0]) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  tEndDecode(&decoder);
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
 
 int32_t tSerializeSMPauseStreamReq(void *buf, int32_t bufLen, const SMPauseStreamReq *pReq) {
   int32_t  code = 0;

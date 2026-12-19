@@ -494,11 +494,16 @@ SSdbRow *mndStreamActionDecode(SSdbRaw *pRaw) {
 
   int32_t remaining = pRaw->dataLen - dataPos;
   if (remaining == 0) {
-    pStream->sdbRawUpdateKind = MND_STREAM_RAW_UPDATE_FULL;
+    pStream->sdbRawUpdateKind = MND_STREAM_RAW_LEGACY_FULL;
   } else if (remaining == sizeof(int8_t)) {
     SDB_GET_INT8(pRaw, dataPos, &pStream->sdbRawUpdateKind, _over);
     if (pStream->sdbRawUpdateKind != MND_STREAM_RAW_UPDATE_FULL &&
-        pStream->sdbRawUpdateKind != MND_STREAM_RAW_UPDATE_RECALC_PATCH) {
+        pStream->sdbRawUpdateKind != MND_STREAM_RAW_UPDATE_RECALC_PATCH &&
+        pStream->sdbRawUpdateKind != MND_STREAM_RAW_UPDATE_PLAN &&
+        pStream->sdbRawUpdateKind != MND_STREAM_RAW_HANDOFF_LIFECYCLE &&
+        pStream->sdbRawUpdateKind != MND_STREAM_RAW_HANDOFF_ROLLBACK &&
+        pStream->sdbRawUpdateKind != MND_STREAM_RAW_UPDATE_SNODE &&
+        pStream->sdbRawUpdateKind != MND_STREAM_RAW_UPDATE_LIFECYCLE) {
       code = TSDB_CODE_INVALID_MSG;
       TSDB_CHECK_CODE(code, lino, _over);
     }
@@ -540,7 +545,8 @@ _over:
 
 static int32_t mndStreamActionInsert(SSdb *pSdb, SStreamObj *pStream) {
   mTrace("stream:%s, perform insert action", pStream->name);
-  if (pStream->sdbRawUpdateKind == MND_STREAM_RAW_UPDATE_RECALC_PATCH) {
+  if (pStream->sdbRawUpdateKind != MND_STREAM_RAW_UPDATE_FULL &&
+      pStream->sdbRawUpdateKind != MND_STREAM_RAW_LEGACY_FULL) {
     return TSDB_CODE_SDB_OBJ_NOT_THERE;
   }
   return TSDB_CODE_SUCCESS;
@@ -575,8 +581,65 @@ static int32_t mndStreamApplyRecalcPatch(SStreamObj *pOldStream, const SStreamOb
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t mndStreamMergePlan(SStreamObj *old, SStreamObj *next) {
+  if (old->pCreate->streamId != next->pCreate->streamId) return TSDB_CODE_MND_STREAM_NOT_EXIST;
+  if (next->planRevision <= old->planRevision) return TSDB_CODE_SUCCESS;
+  if (next->planRevision != old->planRevision + 1) return TSDB_CODE_INVALID_MSG;
+
+  // Apply only the new plan. A concurrent lifecycle or recalc patch may have committed after encoding.
+  taosRLockLatch(&old->lock);
+  SArray *requests = old->pIncompleteRecalcs ? taosArrayDup(old->pIncompleteRecalcs, NULL) : NULL;
+  if (old->pIncompleteRecalcs && !requests) {
+    taosRUnLockLatch(&old->lock);
+    return terrno;
+  }
+  taosArrayDestroy(next->pIncompleteRecalcs);
+  next->pIncompleteRecalcs = requests;
+  next->recalcRevision = old->recalcRevision;
+  next->mainSnodeId = old->mainSnodeId;
+  next->userStopped = old->userStopped;
+  next->userDropped = old->userDropped;
+  next->flags = old->flags;
+  next->updateTime = old->updateTime;
+  next->txnStatus = old->txnStatus;
+  next->txnId = old->txnId;
+  next->ownerId = old->ownerId;
+  taosRUnLockLatch(&old->lock);
+  return SDB_UPDATE_REPLACE_ROW;
+}
+
 static int32_t mndStreamActionUpdate(SSdb *pSdb, SStreamObj *pOldStream, SStreamObj *pNewStream) {
   mTrace("stream:%s, perform update action", pOldStream->pCreate->name);
+  if (pNewStream->sdbRawUpdateKind == MND_STREAM_RAW_UPDATE_SNODE) {
+    // The captured stream may have been dropped and its name reused before this action applies.
+    if (pOldStream->pCreate->streamId != pNewStream->pCreate->streamId) return SDB_UPDATE_NOOP_ROW;
+    atomic_store_32(&pOldStream->mainSnodeId, pNewStream->mainSnodeId);
+    return 0;
+  }
+  if (pNewStream->sdbRawUpdateKind == MND_STREAM_RAW_HANDOFF_LIFECYCLE) {
+    if (pOldStream->pCreate->streamId != pNewStream->pCreate->streamId) return TSDB_CODE_MND_STREAM_NOT_EXIST;
+    bool stopped = false;
+    taosWLockLatch(&pOldStream->lock);
+    if (pNewStream->planRevision == UINT64_MAX || pNewStream->planRevision == pOldStream->planRevision) {
+      stopped = pNewStream->userStopped && !atomic_load_8(&pOldStream->userStopped);
+      atomic_store_8(&pOldStream->userStopped, pNewStream->userStopped);
+      if (pNewStream->userStopped && pNewStream->reloadCheckpointVersion > pOldStream->reloadCheckpointVersion)
+        atomic_store_32(&pOldStream->reloadCheckpointVersion, pNewStream->reloadCheckpointVersion);
+    }
+    taosWUnLockLatch(&pOldStream->lock);
+    // Like STOP STREAM, queue runtime cleanup when the stopped state is first applied.
+    // Replaying a stop must not move the health check's isolation deadline.
+    if (stopped) MND_STREAM_SET_LAST_TS(STM_EVENT_STOP_STREAM, taosGetTimestampMs());
+    return 0;
+  }
+  if (pNewStream->sdbRawUpdateKind == MND_STREAM_RAW_HANDOFF_ROLLBACK) {
+    // A failure before the candidate was installed leaves the original revision intact.
+    if (pNewStream->planRevision != pOldStream->planRevision + 1) return 0;
+    return mndStreamMergePlan(pOldStream, pNewStream);
+  }
+  if (pNewStream->sdbRawUpdateKind == MND_STREAM_RAW_UPDATE_PLAN) {
+    return mndStreamMergePlan(pOldStream, pNewStream);
+  }
 
   if (pNewStream->sdbRawUpdateKind == MND_STREAM_RAW_UPDATE_RECALC_PATCH) {
     return mndStreamApplyRecalcPatch(pOldStream, pNewStream);
@@ -593,7 +656,12 @@ static int32_t mndStreamActionUpdate(SSdb *pSdb, SStreamObj *pOldStream, SStream
 
   SArray *pOldRequests = NULL;
   taosWLockLatch(&pOldStream->lock);
-  atomic_store_32(&pOldStream->mainSnodeId, pNewStream->mainSnodeId);
+  // A full row can carry a node migration, including old DROP SNODE records.
+  // New STOP/START actions use a lifecycle-only kind so their stale owner does
+  // not undo a concurrent SNODE reassignment.
+  if (pNewStream->sdbRawUpdateKind == MND_STREAM_RAW_UPDATE_FULL ||
+      pNewStream->sdbRawUpdateKind == MND_STREAM_RAW_LEGACY_FULL)
+    atomic_store_32(&pOldStream->mainSnodeId, pNewStream->mainSnodeId);
   atomic_store_8(&pOldStream->userStopped, atomic_load_8(&pNewStream->userStopped));
   pOldStream->ownerId = pNewStream->ownerId;
   pOldStream->updateTime = pNewStream->updateTime;
@@ -1791,7 +1859,7 @@ static int32_t mndValidateStreamPlan(const SCMCreateStreamReq *pCreate) {
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t mndStreamValidateCreate(SMnode *pMnode, SRpcMsg *pReq, SCMCreateStreamReq* pCreate) {
+int32_t mndStreamValidateDefinition(SMnode *pMnode, SRpcMsg *pReq, SCMCreateStreamReq* pCreate) {
   int32_t code = 0, lino = 0;
   int64_t streamId = pCreate->streamId;
   char   *pUser = RPC_MSG_USER(pReq);
@@ -1942,9 +2010,31 @@ static int32_t mndStreamValidateCreate(SMnode *pMnode, SRpcMsg *pReq, SCMCreateS
     }
     mndReleaseDb(pMnode, pNotifyDb);
   }
+#ifdef TD_ENTERPRISE
+  // The mnode supplies the encrypted external source credentials required by the reader.
+  if (pCreate->extSpecs != NULL && pCreate->numOfExtSpecs > 0) {
+    int32_t n = (int32_t)taosArrayGetSize(pCreate->extSpecs);
+    for (int32_t i = 0; i < n; ++i) {
+      SStreamExtTriggerSpec* pSpec = *(SStreamExtTriggerSpec**)taosArrayGet(pCreate->extSpecs, i);
+      if (pSpec == NULL) continue;
+      SExtSourceObj* pSrcObj = mndAcquireExtSource(pMnode, pSpec->sourceName);
+      if (pSrcObj == NULL) {
+        mError("stream:%s ext source '%s' not found in sdb (race with DROP?)",
+               pCreate->name, pSpec->sourceName);
+        code = TSDB_CODE_EXT_SOURCE_NOT_FOUND;
+        TSDB_CHECK_CODE(code, lino, _OVER);
+      }
+      memcpy(pSpec->encryptedPassword, pSrcObj->encryptedPassword,
+             TSDB_EXT_SOURCE_ENC_PASSWORD_LEN);
+      mDebug("stream:%s spec[%d] source=%s encryptedPassword filled",
+             pCreate->name, i, pSpec->sourceName);
+      mndReleaseExtSource(pMnode, pSrcObj);
+    }
+  }
+#endif
 
   int32_t streamNum = sdbGetSize(pMnode->pSdb, SDB_STREAM);
-  if (streamNum > MND_STREAM_MAX_NUM) {
+  if (pReq->msgType == TDMT_MND_CREATE_STREAM && streamNum > MND_STREAM_MAX_NUM) {
     code = TSDB_CODE_MND_TOO_MANY_STREAMS;
     mstsError("failed to create stream %s since %s, stream number:%d", pCreate->name, tstrerror(code), streamNum);
     return code;
@@ -1955,30 +2045,21 @@ _OVER:
   return code;
 }
 
-static int32_t mndStreamClassifyExtTrigger(const SCMCreateStreamReq *pCreate, const char **ppSourceName,
-                                           int8_t *pSourceType, bool *pIsExtTrigger) {
-  *ppSourceName = NULL;
-  *pSourceType = 0;
-  *pIsExtTrigger = false;
-  if (pCreate->extSpecs == NULL) return pCreate->numOfExtSpecs == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_PARA;
-
+int32_t mndStreamGetExtTriggerSpec(const SCMCreateStreamReq *pCreate, const SStreamExtTriggerSpec **ppTrigger) {
+  *ppTrigger = NULL;
   const int32_t numOfSpecs = taosArrayGetSize(pCreate->extSpecs);
   if (numOfSpecs != pCreate->numOfExtSpecs) return TSDB_CODE_INVALID_PARA;
-  int32_t numOfCandidates = 0;
   for (int32_t i = 0; i < numOfSpecs; ++i) {
-    SStreamExtTriggerSpec *pSpec = taosArrayGetP(pCreate->extSpecs, i);
+    const SStreamExtTriggerSpec *pSpec = taosArrayGetP(pCreate->extSpecs, i);
     if (pSpec == NULL || pSpec->sourceName[0] == '\0') return TSDB_CODE_INVALID_PARA;
     const bool hasTable = pSpec->extTable[0] != '\0';
     const bool hasTsColumn = pSpec->tsColumn[0] != '\0';
     if (hasTable != hasTsColumn) return TSDB_CODE_INVALID_PARA;
     if (hasTable) {
-      ++numOfCandidates;
-      *ppSourceName = pSpec->sourceName;
-      *pSourceType = pSpec->sourceType;
+      if (*ppTrigger != NULL) return TSDB_CODE_INVALID_PARA;
+      *ppTrigger = pSpec;
     }
   }
-  if (numOfCandidates > 1) return TSDB_CODE_INVALID_PARA;
-  *pIsExtTrigger = numOfCandidates == 1;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2859,6 +2940,12 @@ void mndStreamUpdateTagsRefFlag(SMnode *pMnode, int64_t suid, SSchema* pTags, in
   sdbTraverse(pMnode->pSdb, SDB_STREAM, mndStreamUpdateTagsFlag, &suid, pTags, &tagNum);
 }
 
+static int32_t mndCheckStreamTransConflict(SMnode *mnode, const SStreamObj *stream) {
+  STrans probe = {.conflict = TRN_CONFLICT_DB_INSIDE};
+  mndTransSetDbName(&probe, stream->pCreate->streamDB, stream->name);
+  return mndTransCheckConflict(mnode, &probe);
+}
+
 /* Batch meta txn: START / STOP STREAM inside a transaction.
  *
  * - Stream created by this txn (PRE_CREATE): only the persisted userStopped flag changes. COMMIT
@@ -2894,6 +2981,7 @@ static int32_t mndStreamTxnSetStopped(SMnode *pMnode, SRpcMsg *pReq, SStreamObj 
     TAOS_RETURN(TSDB_CODE_TXN_RESOURCE_BUSY);
   }
   TAOS_CHECK_RETURN(mndTxnCheckStreamConflict(pMnode, name, txnId));
+  TAOS_CHECK_RETURN(mndCheckStreamTransConflict(pMnode, pStream));
 
   bool ownedByTxn = marker.txnId == txnId;
   if (ownedByTxn && (marker.txnStatus == META_TXN_PRE_DROP || marker.txnStatus == META_TXN_PRE_CREATE_DROP)) {
@@ -2909,6 +2997,7 @@ static int32_t mndStreamTxnSetStopped(SMnode *pMnode, SRpcMsg *pReq, SStreamObj 
   bool pendingAlter = ownedByTxn && marker.txnStatus == META_TXN_PRE_ALTER;
   bool effStopped = pendingAlter ? STREAM_IS_TXN_TARGET_STOPPED(marker.flags) : marker.userStopped != 0;
   if (!isStop && !effStopped) TAOS_RETURN(TSDB_CODE_MND_STREAM_NOT_STOPPED);
+  if (!isStop && marker.planRevision) TAOS_CHECK_RETURN(mndStreamCheckReloadCheckpoint(pMnode, &marker, NULL));
 
   pDb = mndAcquireDb(pMnode, pStream->pCreate->streamDB);
   if (pDb == NULL) TAOS_CHECK_EXIT(terrno ? terrno : TSDB_CODE_MND_DB_NOT_SELECTED);
@@ -2934,7 +3023,7 @@ static int32_t mndStreamTxnSetStopped(SMnode *pMnode, SRpcMsg *pReq, SStreamObj 
   TAOS_CHECK_EXIT(mndStreamTagPendingMarker(pTrans, txnId, name));
   pTrans->originRpcType = TDMT_MND_DROP_STREAM;
 
-  code = mndStreamTransAppend(&marker, pTrans, SDB_STATUS_READY);
+  code = mndStreamTransAppendTxnMarker(&marker, pTrans);
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) goto _exit;
 
   if (!ownedByTxn) {
@@ -3185,7 +3274,8 @@ static int32_t mndProcessStartStreamReq(SRpcMsg *pReq) {
   }
 
   int64_t updateTime = taosGetTimestampMs();
-  code = mndStreamTransAppendLifecycleUpdate(pStream, 0, updateTime, pTrans);
+  if (pStream->planRevision) code = mndStreamCheckReloadCheckpoint(pMnode, pStream, NULL);
+  if (!code) code = mndStreamTransAppendLifecycleUpdate(pStream, 0, updateTime, pTrans);
   if (code != TSDB_CODE_SUCCESS) {
     mstsError("failed to start stream %s since %s", pStream->name, tstrerror(code));
     sdbRelease(pMnode->pSdb, pStream);
@@ -3281,6 +3371,27 @@ static int32_t mndProcessDropStreamReq(SRpcMsg *pReq) {
         tFreeMDropStreamReq(&dropReq);
         TAOS_RETURN(TSDB_CODE_MND_STREAM_NOT_EXIST);
       }
+    }
+  }
+
+  // The multi-stream and user-transaction paths do not create a per-stream drop
+  // transaction. Check every target before changing any runtime state so an
+  // in-progress reload handoff cannot lose the stream needed by its undo actions.
+  for (int32_t i = 0; i < dropReq.count; ++i) {
+    SStreamObj *target = NULL;
+    code = mndAcquireStream(pMnode, dropReq.name[i], &target);
+    if (code == TSDB_CODE_MND_STREAM_NOT_EXIST && dropReq.igNotExists) {
+      code = 0;
+      continue;
+    }
+    if (!code && target) {
+      code = mndCheckStreamTransConflict(pMnode, target);
+    }
+    mndReleaseStream(pMnode, target);
+    if (code) {
+      mndReleaseUser(pMnode, pOperUser);
+      tFreeMDropStreamReq(&dropReq);
+      TAOS_RETURN(code);
     }
   }
 
@@ -3940,7 +4051,7 @@ static int32_t mndMarkStreamTxnDrop(SMnode *pMnode, SRpcMsg *pReq, SStreamObj *p
   }
 
   // Encode and append marker.
-  code = mndStreamTransAppend(&markerStream, pTrans, SDB_STATUS_READY);
+  code = mndStreamTransAppendTxnMarker(&markerStream, pTrans);
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("stream:%s txn:%" PRId64 " failed to append marker to trans, %s", pStream->pCreate->name, txnId, tstrerror(code));
     goto _exit;
@@ -3961,15 +4072,13 @@ _exit:
 }
 
 static int32_t mndStreamDispatchNestedCreate(SRpcMsg *pReq, const SCMCreateStreamReq *pCreate) {
-  SMnode     *pMnode = pReq->info.node;
-  const char *pSourceName = NULL;
-  int8_t      sourceType = 0;
-  bool        isExtTrigger = false;
-  int32_t     code = mndStreamClassifyExtTrigger(pCreate, &pSourceName, &sourceType, &isExtTrigger);
+  SMnode                      *pMnode = pReq->info.node;
+  const SStreamExtTriggerSpec *pTrigger = NULL;
+  int32_t                      code = mndStreamGetExtTriggerSpec(pCreate, &pTrigger);
   if (code != TSDB_CODE_SUCCESS) return code;
-  if (isExtTrigger) {
+  if (pTrigger != NULL) {
 #ifdef TD_ENTERPRISE
-    return mndStreamRejectAuthoritativeExtTrigger(pMnode, pCreate, pSourceName, sourceType);
+    return mndStreamRejectAuthoritativeExtTrigger(pMnode, pCreate, pTrigger->sourceName, pTrigger->sourceType);
 #else
     return TSDB_CODE_STREAM_EXT_DISABLED;
 #endif
@@ -4294,39 +4403,10 @@ static int32_t mndProcessCreateStreamFinal(SRpcMsg *pReq, SCMCreateStreamReq *pC
     TSDB_CHECK_CODE(TSDB_CODE_MND_NO_USER_FROM_CONN, lino, _OVER);
   }
 
-  code = mndStreamValidateCreate(pMnode, pReq, pCreate);
+  code = mndStreamValidateDefinition(pMnode, pReq, pCreate);
   TSDB_CHECK_CODE(code, lino, _OVER);
 
-  /* === P1 B2: federated query  -  fill encryptedPassword into extSpecs ===
-   * taosc leaves SStreamExtTriggerSpec.encryptedPassword zero on purpose
-   * (DS Sec 6.1.1 "password fill responsibility split"). For each unique
-   * sourceName, look up the AES-CBC ciphertext from mnode-local sdb
-   * (SExtSourceObj, mndDef.h) and memcpy it into the spec. The snode
-   * reader later calls decryptExtSourcePassword to recover the plaintext.
-   * Failure (source missing or DROPped between parser cache fetch and
-   * mnode arrival) returns TSDB_CODE_EXT_SOURCE_NOT_FOUND (0x6407,
-   * MR 245). DS Sec 6.1.2 line 266. */
-  #ifdef TD_ENTERPRISE
-  if (pCreate->extSpecs != NULL && pCreate->numOfExtSpecs > 0) {
-    int32_t n = (int32_t)taosArrayGetSize(pCreate->extSpecs);
-    for (int32_t i = 0; i < n; ++i) {
-      SStreamExtTriggerSpec* pSpec = *(SStreamExtTriggerSpec**)taosArrayGet(pCreate->extSpecs, i);
-      if (pSpec == NULL) continue;
-      SExtSourceObj* pSrcObj = mndAcquireExtSource(pMnode, pSpec->sourceName);
-      if (pSrcObj == NULL) {
-        mError("stream:%s ext source '%s' not found in sdb (race with DROP?)",
-               pCreate->name, pSpec->sourceName);
-        code = TSDB_CODE_EXT_SOURCE_NOT_FOUND;
-        TSDB_CHECK_CODE(code, lino, _OVER);
-      }
-      memcpy(pSpec->encryptedPassword, pSrcObj->encryptedPassword,
-             TSDB_EXT_SOURCE_ENC_PASSWORD_LEN);
-      mDebug("stream:%s spec[%d] source=%s encryptedPassword filled",
-             pCreate->name, i, pSpec->sourceName);
-      mndReleaseExtSource(pMnode, pSrcObj);
-    }
-  }
-  #endif
+
 
   // Batch meta txn (phase 2): if txnId != 0, take the marker path - persist
   // PRE_CREATE state to SDB and register a shadow op, then return IN_PROGRESS.
@@ -4642,6 +4722,14 @@ int32_t mndInitStream(SMnode *pMnode) {
     mndSetMsgHandle(pMnode, TDMT_MND_CREATE_STREAM, mndProcessCreateStreamReq);
     mndSetMsgHandle(pMnode, TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, mndProcessCreateStreamReq);
     mndSetMsgHandle(pMnode, TDMT_MND_UNUSED1, mndProcessCreateStreamContinuation);
+    mndSetMsgHandle(pMnode, TDMT_MND_RELOAD_STREAM, mndProcessReloadStream);
+    mndSetMsgHandle(pMnode, TDMT_MND_VERIFY_RELOAD_PROBE, mndVerifyReloadProbe);
+    mndSetMsgHandle(pMnode, TDMT_MND_STREAM_HANDOFF, mndProcessStreamHandoff);
+    mndSetMsgHandle(pMnode, TDMT_MND_STREAM_HANDOFF_RSP, mndTransProcessRsp);
+    mndSetMsgHandle(pMnode, TDMT_MND_STREAM_HANDOFF_UNDO, mndProcessStreamHandoff);
+    mndSetMsgHandle(pMnode, TDMT_MND_STREAM_HANDOFF_UNDO_RSP, mndTransProcessRsp);
+    mndSetMsgHandle(pMnode, TDMT_MND_RELOAD_STREAM_STEP, mndProcessReloadStreamStep);
+    mndSetMsgHandle(pMnode, TDMT_MND_RELOAD_STREAM_STEP_RSP, mndTransProcessRsp);
     mndSetMsgHandle(pMnode, TDMT_MND_START_STREAM, mndProcessStartStreamReq);
     mndSetMsgHandle(pMnode, TDMT_MND_STREAM_HEARTBEAT, mndProcessStreamHb);  
     mndSetMsgHandle(pMnode, TDMT_MND_RECALC_STREAM, mndProcessRecalcStreamReq);

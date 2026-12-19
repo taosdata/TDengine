@@ -488,6 +488,19 @@ int32_t smStartStreamTasks(SStreamTaskStart* pStart) {
     goto _exit;
   }
 
+  SStreamTriggerTask* trigger = (SStreamTriggerTask*)pTask;
+  if (trigger->reloadCheckpointVersion > 0 && !atomic_load_8(&trigger->realtimeStarted)) {
+    // Keep the entry pinned through START. A drain that races a granted request must see this task;
+    // a START received after a negative drain must instead observe mnode's persisted undo decision.
+    int32_t decision = pTask->seriousId == pStart->task.seriousId ? stVerifyReloadStart(trigger)
+                                                                  : TSDB_CODE_STREAM_TASK_NOT_EXIST;
+    if (decision) {
+      ST_TASK_DLOG("defer checkpointed trigger START: %s", tstrerror(decision));
+      streamReleaseTask(taskAddr);
+      return TSDB_CODE_SUCCESS;  // INIT is reported again, so later heartbeats can retry this task.
+    }
+  }
+
   pStart->startMsg.header.msgType = STREAM_MSG_START;
   STM_CHK_SET_ERROR_EXIT(stTriggerTaskExecute((SStreamTriggerTask *)pTask, (SStreamMsg *)&pStart->startMsg));
 

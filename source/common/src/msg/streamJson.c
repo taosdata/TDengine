@@ -1496,6 +1496,10 @@ static int32_t scmCreateStreamReqToJsonImpl(const void* pObj, void* pJson) {
     }
   }
 
+  if (pReq->outTableUid) TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, "outTableUid", pReq->outTableUid));
+  if (pReq->parseDb[0]) {
+    TAOS_CHECK_RETURN(tjsonAddStringToObject(pJson, "ParseDb", pReq->parseDb));
+  }
   // Preserve legacy request bytes when no connection charset was persisted.
   if (pReq->charset[0] != 0) {
     return tjsonAddStringToObject(pJson, "Charset", pReq->charset);
@@ -1538,6 +1542,10 @@ _end:
 
 int32_t jsonToSCMCreateStreamReq(const void* pJson, void* pObj) {
   SCMCreateStreamReq* pReq = (SCMCreateStreamReq*)pObj;
+  if (tjsonGetObjectItem(pJson, "outTableUid")) TAOS_CHECK_RETURN(tjsonGetUBigIntValue(pJson, "outTableUid", &pReq->outTableUid));
+  if (tjsonGetObjectItem(pJson, "ParseDb") != NULL) {
+    TAOS_CHECK_RETURN(tjsonGetStringValue1(pJson, "ParseDb", pReq->parseDb, sizeof(pReq->parseDb)));
+  }
   if (tjsonGetObjectItem(pJson, "Charset") != NULL) {
     TAOS_CHECK_RETURN(tjsonGetStringValue1(pJson, "Charset", pReq->charset, sizeof(pReq->charset)));
     if (pReq->charset[0] != 0 && taosConvInit(pReq->charset) == NULL) return TSDB_CODE_CHARSET_CONVERT_ERROR;

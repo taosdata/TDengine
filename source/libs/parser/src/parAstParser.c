@@ -2838,6 +2838,14 @@ static int32_t collectMetaKeyFromQuery(SCollectMetaKeyCxt* pCxt, SNode* pStmt) {
     case QUERY_NODE_CREATE_STREAM_STMT:
       code = collectMetaKeyFromCreateStream(pCxt, (SCreateStreamStmt*)pStmt);
       break;
+    case QUERY_NODE_RELOAD_STREAM_STMT: {
+      const char* db = ((SReloadStreamStmt*)pStmt)->dbName;
+      PAR_ERR_RET(reserveUserAuthInCache(pCxt->pParseCxt->acctId, pCxt->pParseCxt->pUser, db, NULL,
+                                         PRIV_DB_USE, PRIV_OBJ_DB, pCxt->pMetaCache));
+      code = reserveUserAuthInCache(pCxt->pParseCxt->acctId, pCxt->pParseCxt->pUser, db, NULL,
+                                    PRIV_STREAM_CREATE, PRIV_OBJ_DB, pCxt->pMetaCache);
+      break;
+    }
     case QUERY_NODE_RECALCULATE_STREAM_STMT:
       code = collectMetaKeyFromRecalculateStream(pCxt, (SRecalcStreamStmt*)pStmt);
       break;

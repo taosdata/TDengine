@@ -456,6 +456,71 @@ class TestExternalWindowMultiGroup:
                     tdSql.execute(f"drop stream if exists {db}.s_local")
                     tdSql.execute(f"drop database if exists {db}")
 
+    def test_local_window_join_cross_database_fixed_source(self):
+        """Read window-bound fixed data from a different database.
+
+        1. Create trigger groups and a fixed table in separate databases.
+        2. Verify that both groups join with the fixed table for every window.
+
+        Catalog:
+            - Streams:SubQuery:ExternalWindow
+
+        Since: v3.4.2.0
+
+        Labels: common,ci,integration,functional
+        """
+        self.do_local_window_join_cross_database_fixed_source()
+
+    def do_local_window_join_cross_database_fixed_source(self):
+        trigger_db = "ext_l_cross_trigger"
+        calc_db = "ext_l_cross_calc"
+        stream = "s_cross"
+        base = 1767225600000
+        tdSql.executes(
+            [
+                f"drop database if exists {trigger_db}",
+                f"drop database if exists {calc_db}",
+                f"create database {trigger_db} vgroups 3",
+                f"create database {calc_db} vgroups 1",
+                f"create stable {trigger_db}.trigger_src (ts timestamp,v int) tags(g int)",
+                f"create table {trigger_db}.g0 using {trigger_db}.trigger_src tags(0)",
+                f"create table {trigger_db}.g1 using {trigger_db}.trigger_src tags(1)",
+                f"create table {calc_db}.fixed_src (ts timestamp,v int)",
+            ]
+        )
+        try:
+            fixed_rows = " ".join(f"({base + idx * 1000},{900 + idx})" for idx in range(4))
+            tdSql.execute(f"insert into {calc_db}.fixed_src values {fixed_rows}")
+            tdSql.execute(
+                f"create stream {trigger_db}.{stream} count_window(2,1) "
+                f"from {trigger_db}.trigger_src partition by tbname,g "
+                f"into {trigger_db}.result output_subtable(concat('local_',%%1)) "
+                "(ts,lv,rv) tags(source varchar(64) as %%1) as "
+                "select a.ts,a.lv,b.rv from "
+                "(select _twend ts,last(v) lv from %%tbname "
+                "where ts>=_twstart and ts<=_twend) a join "
+                f"(select _twend ts,last(v) rv from {calc_db}.fixed_src "
+                "where ts>=_twstart and ts<=_twend) b on a.ts=b.ts"
+            )
+            tdStream.checkStreamStatus(stream)
+            trigger_rows = []
+            for group in range(2):
+                rows = " ".join(f"({base + idx * 1000},{10 * (group + 1) + idx})" for idx in range(4))
+                trigger_rows.append(f"{trigger_db}.g{group} values {rows}")
+            tdSql.execute("insert into " + " ".join(trigger_rows))
+
+            expected = [(f"g{group}", 10 * (group + 1) + end, 900 + end)
+                        for group in range(2) for end in range(1, 4)]
+            tdSql.checkResultsByFunc(
+                sql=f"select source,lv,rv from {trigger_db}.result order by tbname,ts",
+                func=lambda: tdSql.queryResult == expected,
+                retry=self.RETRY,
+            )
+        finally:
+            tdSql.execute(f"drop database if exists {trigger_db}")
+            tdSql.execute(f"drop database if exists {calc_db}")
+        tdLog.debug("Cross-database fixed-source JOIN passed")
+
     def test_nested_on_only_keys_preserve_null_and_duplicate_matches(self):
         """Composite JOIN keys preserve NULL exclusion and duplicate multiplicity.
 

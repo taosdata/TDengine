@@ -302,7 +302,7 @@ typedef struct SRpcHandleInfo {
   int64_t      seq;
   int64_t      qId;
   int32_t      msgType;
-  void        *reqWithSem;
+  int64_t      syncMsgRef;  // Astra synchronous response waiter
   int32_t      refIdMgt;
 } SRpcHandleInfo;
 
@@ -320,6 +320,9 @@ typedef struct SRpcMsg {
   int32_t        xnodeTaskCheckAttempts;
 
 } SRpcMsg;
+
+#define RPC_MSG_USER(pMsg)  ((pMsg)->info.conn.user)
+#define RPC_MSG_TOKEN(pMsg) NULL  // Astra carries the user name only.
 
 typedef void (*RpcCfp)(void *parent, SRpcMsg *, SEpSet *epset);
 typedef bool (*RpcRfp)(int32_t code, tmsg_t msgType);

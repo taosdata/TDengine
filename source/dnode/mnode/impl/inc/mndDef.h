@@ -172,6 +172,7 @@ typedef enum {
   TRN_CONFLICT_TSMA = 7,
   TRN_CONFLICT_ROLE = 8,
   TRN_CONFLICT_XNODE_RDB = 9,
+  TRN_CONFLICT_RELOAD_BATCH = 10,
 } ETrnConflct;
 
 typedef enum {
@@ -266,6 +267,11 @@ typedef struct {
   int32_t       errRspLen;
   int32_t       errRspCode;
   int32_t       actionPos;
+  // Runtime mirrors of replicated reload progress. actionPos advances before its Raft proposal returns.
+  int32_t       appliedReloadStep;
+  int32_t       appliedReloadUndoError;
+  bool          appliedReloadStartBlocked;
+  int32_t       reloadUndoSourceError;  // Local failure to read the old Trigger's freeze receipt.
   SArray*       prepareActions;
   SArray*       redoActions;
   SArray*       undoActions;
@@ -1305,6 +1311,10 @@ typedef struct {
   char                name[TSDB_STREAM_FNAME_LEN];
   char                createUser[TSDB_USER_LEN];
   SCMCreateStreamReq* pCreate;
+  uint64_t            planRevision;
+  int64_t             lastReloadOperation;
+  int32_t             reloadCheckpointVersion;
+  char                reloadMessage[TSDB_RESERVE_VALUE_LEN];
 
   SRWLatch lock;
   // dynamic info
@@ -1434,7 +1444,7 @@ typedef struct SStreamSeq {
   uint64_t seq;
   SRWLatch lock;
 } SStreamSeq;
-int32_t tEncodeSStreamObj(SEncoder* pEncoder, const SStreamObj* pObj);
+int32_t tEncodeSStreamObj(SEncoder* pEncoder, const SStreamObj* pObj, bool lifecycleOnly);
 int32_t tDecodeSStreamObj(SDecoder* pDecoder, SStreamObj* pObj, int32_t sver);
 void    tFreeStreamObj(SStreamObj* pObj);
 

@@ -1103,6 +1103,46 @@ TEST(StreamMsgTest, TriggerDeployTimeConfigBinaryRoundTrip) {
   EXPECT_STREQ("UTC+8", dst.timeConfig.timezone);
   EXPECT_EQ(6, dst.timeConfig.firstDayOfWeek);
   EXPECT_EQ(src.addOptions, dst.addOptions);
+  EXPECT_EQ(nullptr, dst.pCalcReadVgIds);
+}
+
+TEST(StreamMsgTest, TriggerDeployCalcReadVgroupsRoundTrip) {
+  const int32_t vgIds[] = {7, 11};
+  for (size_t count : {0U, 2U}) {
+    SStreamTriggerDeployMsg src = {};
+    std::unique_ptr<SStreamTriggerDeployMsg, TriggerDeployMsgCleanup> srcGuard(&src);
+    src.triggerType = WINDOW_TYPE_INTERVAL;
+    src.streamName = taosStrdup("s");
+    src.pCalcReadVgIds = taosArrayInit(count, sizeof(int32_t));
+    ASSERT_NE(nullptr, src.streamName);
+    ASSERT_NE(nullptr, src.pCalcReadVgIds);
+    for (size_t idx = 0; idx < count; ++idx) {
+      ASSERT_NE(nullptr, taosArrayPush(src.pCalcReadVgIds, &vgIds[idx]));
+    }
+
+    SEncoder sizeEncoder = {};
+    tEncoderInit(&sizeEncoder, nullptr, 0);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tEncodeSStreamTriggerDeployMsg(&sizeEncoder, &src));
+    std::vector<uint8_t> bytes(sizeEncoder.pos, 0);
+    tEncoderClear(&sizeEncoder);
+    SEncoder encoder = {};
+    tEncoderInit(&encoder, bytes.data(), bytes.size());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tEncodeSStreamTriggerDeployMsg(&encoder, &src));
+    tEncoderClear(&encoder);
+
+    SStreamTriggerDeployMsg dst = {};
+    std::unique_ptr<SStreamTriggerDeployMsg, TriggerDeployMsgCleanup> dstGuard(&dst);
+    SDecoder decoder = {};
+    tDecoderInit(&decoder, bytes.data(), bytes.size());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDecodeSStreamTriggerDeployMsg(&decoder, &dst));
+    EXPECT_TRUE(tDecodeIsEnd(&decoder));
+    tDecoderClear(&decoder);
+    ASSERT_NE(nullptr, dst.pCalcReadVgIds);
+    ASSERT_EQ(count, taosArrayGetSize(dst.pCalcReadVgIds));
+    for (size_t idx = 0; idx < count; ++idx) {
+      EXPECT_EQ(vgIds[idx], *static_cast<int32_t*>(taosArrayGet(dst.pCalcReadVgIds, idx)));
+    }
+  }
 }
 
 // The resolve request carries the caller's metadata txn snapshot across the
@@ -1318,13 +1358,17 @@ TEST(StreamMsgTest, OnlyAlignedReaderDeploymentsUseTheExtendedHeader) {
   }
 }
 
-TEST(StreamMsgTest, OnlyAlignedTriggersRequireTheExtendedDeploymentHeader) {
-  for (bool aligned : {false, true}) {
+TEST(StreamMsgTest, AlignedAndReloadedTriggersRequireAnExtendedDeploymentHeader) {
+  for (int kind : {0, 1, 2, 3}) {
+    SCOPED_TRACE(kind);
+    bool aligned = (kind & 1) != 0;
+    bool reloaded = (kind & 2) != 0;
     SStmTaskDeploy source = {};
     source.task.type = STREAM_TRIGGER_TASK;
     source.msg.trigger.streamName = const_cast<char*>("beats");
     source.msg.trigger.triggerType = WINDOW_TYPE_INTERVAL;
     source.msg.trigger.addOptions = aligned ? STREAM_OPTION_TIME_ALIGN : 0;
+    source.msg.trigger.reloadCheckpointVersion = reloaded ? 7 : 0;
     uint8_t  wire[1024] = {};
     SEncoder encoder;
     tEncoderInit(&encoder, wire, sizeof(wire));
@@ -1335,7 +1379,7 @@ TEST(StreamMsgTest, OnlyAlignedTriggersRequireTheExtendedDeploymentHeader) {
     SDecoder    decoder;
     SStreamTask header = {};
     tDecoderInit(&decoder, wire, length);
-    EXPECT_EQ(aligned ? TSDB_CODE_MSG_DECODE_ERROR : 0, tDecodeStreamTask(&decoder, &header));
+    EXPECT_EQ(aligned || reloaded ? TSDB_CODE_MSG_DECODE_ERROR : 0, tDecodeStreamTask(&decoder, &header));
     tDecoderClear(&decoder);
     SStmTaskDeploy decoded = {};
     tDecoderInit(&decoder, wire, length);
@@ -1343,6 +1387,7 @@ TEST(StreamMsgTest, OnlyAlignedTriggersRequireTheExtendedDeploymentHeader) {
     EXPECT_EQ(length, decoder.pos);
     EXPECT_EQ(STREAM_TRIGGER_TASK, decoded.task.type);
     EXPECT_EQ(source.msg.trigger.addOptions, decoded.msg.trigger.addOptions);
+    EXPECT_EQ(source.msg.trigger.reloadCheckpointVersion, decoded.msg.trigger.reloadCheckpointVersion);
     tFreeSStmTaskDeploy(&decoded);
     tDecoderClear(&decoder);
   }

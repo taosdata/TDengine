@@ -275,6 +275,9 @@ int32_t catalogInit(SCatalogCfg* cfg);
  */
 int32_t catalogGetHandle(int64_t clusterId, SCatalog** catalogHandle);
 
+// Return the cluster's reusable stream compiler handle after synchronously clearing its metadata.
+int32_t catalogGetStreamReloadHandle(int64_t clusterId, SCatalog** catalogHandle);
+
 int32_t catalogGetDBVgVersion(SCatalog* pCtg, const char* dbFName, int32_t* version, int64_t* dbId, int32_t* tableNum, int64_t* stateTs);
 
 /**
@@ -414,6 +417,9 @@ int32_t catalogGetTableHashVgroup(SCatalog* pCatalog, SRequestConnInfo* pConn, c
  * @return error code
  */
 int32_t catalogGetAllMeta(SCatalog* pCatalog, SRequestConnInfo* pConn, const SCatalogReq* pReq, SMetaData* pRsp);
+
+// Fetch the complete virtual-table reference graph on the calling thread.
+int32_t catalogGetVStbRefsSync(SCatalog* pCtg, SRequestConnInfo* pConn, const SCatalogReq* req, SArray** refs);
 
 int32_t catalogAsyncGetAllMeta(SCatalog* pCtg, SRequestConnInfo* pConn, const SCatalogReq* pReq, catalogCallback fp,
                                void* param, int64_t* jobId);

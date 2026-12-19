@@ -39,6 +39,7 @@ class OverlayInstallTests(unittest.TestCase):
         ))
         cases = (
             ("3.3.6.0", "3.3.8.0", (), "0", True),
+            ("3.3.6.73", "3.4.4.7", (), "0", True),
             ("3.3.6.30", "3.4.4.2-rc.1", (), "0", True),
             ("3.3.6.30", "3.3.10.0", (), "0", True),
             ("3.3.6.30", "3.3.7.99", (), "0", False),
@@ -48,8 +49,9 @@ class OverlayInstallTests(unittest.TestCase):
             ("3.3.6.30", "3.4.4.2", ("client",), "0", False),
             ("3.3.6.30", "3.4.4.2", (), "1", False),
         )
-        for old, new, args, image, expected in cases:
-            with self.subTest(old=old, new=new, args=args, image=image), tempfile.TemporaryDirectory() as tmp:
+
+        def run_case(old, new, args=(), image="0", silent_mode="1", input_text=None):
+            with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "bin").mkdir()
                 (root / "driver").mkdir()
@@ -58,13 +60,19 @@ class OverlayInstallTests(unittest.TestCase):
                 daemon.chmod(0o755)
                 (root / "driver/vercomp.txt").write_text("3.0.0.0\n")
                 (root / f"driver/libtaos.so.{new}").touch()
+                (root / "driver/libtaos.so").symlink_to(f"libtaos.so.{new}")
                 env = dict(os.environ, installDir=tmp, script_dir=tmp, packageRole="full",
                            imageBuild=image, service_mod="2", osinfo="ubuntu", serverName="taosd",
-                           productName="TDengine TSDB")
-                result = subprocess.run(["bash", "-c", script, "installer", *args], env=env,
-                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
+                           productName="TDengine TSDB", silent_mode=silent_mode)
+                return subprocess.run(["bash", "-c", script, "installer", *args], env=env,
+                                      input=input_text, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, check=True)
+
+        warning = "requires legacy stream cleanup and recreation"
+        for old, new, args, image, expected in cases:
+            with self.subTest(old=old, new=new, args=args, image=image):
+                result = run_case(old, new, args, image)
                 self.assertIn("replacing files", result.stdout)
-                warning = "requires legacy stream cleanup and recreation"
                 self.assertEqual(warning in result.stdout, expected)
                 if expected:
                     self.assertIn(f"from {old} to {new}", result.stdout)
@@ -72,6 +80,23 @@ class OverlayInstallTests(unittest.TestCase):
                     self.assertIn("complete all cleanup steps", result.stdout)
                     for action in ("removing package", "stopping server", "replacing files"):
                         self.assertLess(result.stdout.index(warning), result.stdout.index(action))
+
+        for silent_mode, input_text, expected in (
+            ("0", "\n", True),
+            ("0", "y\n", True),
+            ("0", "yes\n", True),
+            ("0", "n\n", False),
+            ("0", "no\n", False),
+            ("1", "n\n", True),
+        ):
+            with self.subTest(silent_mode=silent_mode, input_text=input_text):
+                result = run_case("3.3.6.73", "3.4.4.7", silent_mode=silent_mode, input_text=input_text)
+                self.assertIn(warning, result.stdout)
+                self.assertEqual("replacing files" in result.stdout, expected)
+                self.assertEqual("Upgrade cancelled." in result.stdout, not expected)
+                if not expected:
+                    self.assertNotIn("removing package", result.stdout)
+                    self.assertNotIn("stopping server", result.stdout)
 
     def test_native_package_pre_install_warning(self):
         helper = (HERE / "tools/warn-package-stream-upgrade.sh").read_text()

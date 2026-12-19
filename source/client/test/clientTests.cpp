@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 #include "clientInt.h"
+#include "cmdnodes.h"
 #include "clientRawBlockWrite.h"
 #include "clientTmq.h"
 #include "osSemaphore.h"
@@ -2757,6 +2758,20 @@ class ResultBlockValidationTest : public ::testing::Test {
   SReqResultInfo result_ = {};
   std::vector<char> encoded_;
 };
+
+TEST_F(ResultBlockValidationTest, ReloadAcceptsAnEmptyResponse) {
+  SRequestObj req{};
+  req.type = TDMT_MND_RELOAD_STREAM;
+  ASSERT_EQ(0, tsem_init(&req.body.rspSem, 0, 0));
+  auto handler = getMsgRspHandle(req.type);
+  ASSERT_NE(handler, nullptr);
+  SDataBuf msg{};
+  EXPECT_EQ(handler(&req, &msg, 0), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(handler(&req, &msg, 0), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(handler(&req, &msg, TSDB_CODE_MND_NO_RIGHTS), TSDB_CODE_MND_NO_RIGHTS);
+  (void)tsem_destroy(&req.body.rspSem);
+}
 
 TEST_F(ResultBlockValidationTest, PreservesVariableValuesAcrossDifferentSchemaWidths) {
   for (int8_t type : {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARBINARY}) {

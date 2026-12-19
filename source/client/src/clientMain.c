@@ -43,6 +43,7 @@
 #define CLIENT_CLEANUP_WAIT_TIMEOUT_MS 10000
 
 #ifdef TAOSD_INTEGRATED
+#include "dnode/mnode/mnode.h"
 extern void shellStopDaemon();
 #endif
 
@@ -608,6 +609,10 @@ void taos_cleanup(void) {
 
   hbMgrCleanUp();
 
+#ifdef TAOSD_INTEGRATED
+  // Remote RELOAD requests in the embedded daemon do not belong to clientReqRefPool.
+  mndStopStreamReload();
+#endif
   extConnectorModuleDestroy();
   catalogDestroy();
   schedulerDestroy();
