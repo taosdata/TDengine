@@ -398,13 +398,16 @@ int32_t processConnectRsp(void* param, SDataBuf* pMsg, int32_t code) {
     goto End;
   }
 
-  sessMetricRef(pTscObj->pSessMetric);
-
-  SSessParam pPara = {.type = SESSION_PER_USER, .value = 1};
-  code = tscUpdateSessMetric(pTscObj, &pPara);
-  if (TSDB_CODE_SUCCESS != code) {
-    tscError("failed to connect with user:%s, code:%s", pTscObj->user, tstrerror(code));
-    goto End;
+  SSessMetric *pSessMetric = (SSessMetric *)atomic_load_ptr(&pTscObj->pSessMetric);
+  if (pSessMetric != NULL) {
+    // Atomically check the per-user limit and occupy one slot; only a successful
+    // reservation marks the connection so close removes it exactly once.
+    code = sessMetricReserve(pSessMetric, SESSION_PER_USER);
+    if (TSDB_CODE_SUCCESS != code) {
+      tscError("failed to connect with user:%s, code:%s", pTscObj->user, tstrerror(code));
+      goto End;
+    }
+    atomic_store_8(&pTscObj->sessPerUserCounted, 1);
   }
 
   (void)taosThreadMutexLock(&clientHbMgr.lock);

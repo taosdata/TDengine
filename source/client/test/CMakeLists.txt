@@ -35,6 +35,10 @@ add_test(
         COMMAND clientTest --gtest_filter=ResultBlockValidationTest.*:ClientDeleteReplayTest.*
 )
 add_test(NAME clientIpWhitelistTest COMMAND clientTest --gtest_filter=IpWhitelistTest.*)
+add_test(
+        NAME clientSessionMetricTest
+        COMMAND clientTest --gtest_filter=SessionMetricLifecycleTest.*:SessionMetricPreflightTest.*:SessionMetricNullTest.*:SessionMetricReservationTest.*:SessionVnodeModifyTest.*:TmqConnRefTest.*
+)
 ADD_EXECUTABLE(connectOptionsTest connectOptionsTest.cpp)
 DEP_ext_gtest(connectOptionsTest)
 TARGET_LINK_LIBRARIES(
