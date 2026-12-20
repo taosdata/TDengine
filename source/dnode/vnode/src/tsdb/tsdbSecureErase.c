@@ -453,6 +453,8 @@ int32_t tsdbSecureEraseFileRange(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid,
                                   TSKEY sKey, TSKEY eKey) {
   if (!pTsdb || !pTsdb->pFS) return 0;  /* old format: not supported yet */
 
+  tsdbDisableScanBlockCache(pTsdb);
+
   int32_t        code    = 0, lino = 0;
   int32_t        vid     = TD_VID(pTsdb->pVnode);
   TFileSetArray *fsetArr = NULL;

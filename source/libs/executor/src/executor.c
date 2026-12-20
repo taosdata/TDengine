@@ -674,6 +674,8 @@ int32_t qResetTableScan(qTaskInfo_t pInfo, SReadHandle* handle, EQueryTableScanR
   } else if (QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN == nodeType(pOperator->pPhyNode)) {
     pScanBaseInfo = &((STableMergeScanInfo*)info)->base;
     setReadHandle(handle, pScanBaseInfo);
+  } else if (QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN == nodeType(pOperator->pPhyNode)) {
+    setSysTableScanStreamUid(pOperator, handle->uid);
   }
 
   qDebug("reset table scan, name:%s, id:%s, time range: [%" PRId64 ", %" PRId64 "]", pOperator->name, GET_TASKID(pTaskInfo), handle->winRange.skey,

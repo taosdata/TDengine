@@ -3581,9 +3581,87 @@ void markPassAlterSelf(SRequestObj* pRequest, SQuery* pQuery) {
   }
 }
 
+int32_t clientVnodeModifyTargetCount(const SNode* pRoot) {
+  if (pRoot == NULL || nodeType((SNode*)pRoot) != QUERY_NODE_VNODE_MODIFY_STMT) {
+    return 0;
+  }
+  const SVnodeModifyOpStmt* pStmt = (const SVnodeModifyOpStmt*)pRoot;
+  if (pStmt->pDataBlocks != NULL) {
+    int32_t count = 0;
+    int32_t num = (int32_t)taosArrayGetSize(pStmt->pDataBlocks);
+    for (int32_t i = 0; i < num; ++i) {
+      const SVgDataBlocks* const* ppVg = taosArrayGet(pStmt->pDataBlocks, i);
+      if (ppVg != NULL && *ppVg != NULL) {
+        ++count;
+      }
+    }
+    return count;
+  }
+  if (pStmt->pVgroupsHashObj != NULL) {
+    return (int32_t)taosHashGetSize(pStmt->pVgroupsHashObj);
+  }
+  return 0;
+}
+
+// Number of vnodes a scheduled statement may touch, used for the
+// SESSION_MAX_CALL_VNODE_NUM check on both the sync and async paths.
+// VNODE_MODIFY counts its actual data-block targets (captured before planning);
+// every other statement counts the scheduled exec node list.
+int32_t clientExecVnodeNum(bool isVnodeModify, int32_t vnodeModifyTargetNum, const SArray* pNodeList) {
+  if (isVnodeModify) {
+    return vnodeModifyTargetNum;
+  }
+  return pNodeList != NULL ? (int32_t)taosArrayGetSize((SArray*)pNodeList) : 0;
+}
+
+// Perform session preflight once per top-level request execution. Sub-requests
+// belong to their user request and never reserve another concurrency slot.
+int32_t clientRequestSessionPreflight(SRequestObj* pRequest) {
+  if (pRequest == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pRequest->isSubReq || pRequest->sessPreflightDone) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pRequest->sessConcurrencyCounted) {
+    pRequest->sessPreflightDone = true;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pRequest->pTscObj == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  bool    counted = false;
+  int32_t code = tscSessionPreflight(pRequest->pTscObj, &counted);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  pRequest->sessPreflightDone = true;
+  if (counted) {
+    pRequest->sessConcurrencyCounted = true;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+void clientRequestSessionRelease(SRequestObj* pRequest) {
+  if (pRequest == NULL) {
+    return;
+  }
+  if (pRequest->sessConcurrencyCounted) {
+    SSessParam para = {.type = SESSION_MAX_CONCURRENCY, .value = -1, .noCheck = 1};
+    int32_t    code = tscUpdateSessMetric(pRequest->pTscObj, &para);
+    if (code != TSDB_CODE_SUCCESS) {
+      tscError("req:0x%" PRIx64 ", failed to release session concurrency, code:%s", pRequest->self, tstrerror(code));
+    }
+    pRequest->sessConcurrencyCounted = false;
+  }
+  pRequest->sessPreflightDone = false;
+}
+
 void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void** res) {
   int32_t code = 0;
   int32_t subplanNum = 0;
+  bool    preflightDoneHere = false;
 
   if (pQuery->pRoot && isSubQueryNode(pQuery->pRoot)) {
     pRequest->stmtType = pQuery->pRoot->type;
@@ -3611,6 +3689,21 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
     return;
   }
 #endif
+
+  // SML / rawBlock / STMT / STMT2 enter here without the async preflight, so run
+  // the session checks once for this synchronous execution and release the
+  // concurrency slot before returning.
+  if (!pRequest->isSubReq && !pRequest->sessPreflightDone) {
+    code = clientRequestSessionPreflight(pRequest);
+    if (code != TSDB_CODE_SUCCESS) {
+      tscTxnReleaseStmtSlot(pRequest);
+      terrno = code;
+      pRequest->code = code;
+      if (res) *res = pRequest;
+      return;
+    }
+    preflightDoneHere = true;
+  }
 
   if (pQuery->pRoot) {
     pRequest->stmtType = pQuery->pRoot->type;
@@ -3651,6 +3744,11 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
       break;
     case QUERY_EXEC_MODE_SCHEDULE: {
       const bool trackStmtPhase = pRequest->stmtBindVersion > 0;
+      // Capture the VNODE_MODIFY target vgroup count before planning moves the
+      // data blocks out of the statement node into the logical plan.
+      const bool isVnodeModify =
+          pQuery->pRoot != NULL && QUERY_NODE_VNODE_MODIFY_STMT == nodeType(pQuery->pRoot);
+      int32_t vnodeModifyTargetNum = isVnodeModify ? clientVnodeModifyTargetCount(pQuery->pRoot) : 0;
       code = tscTxnTrackVgIdsFromQuery(pRequest, pQuery);
       if (code != 0) break;
       SArray* pMnodeList = taosArrayInit(4, sizeof(SQueryNodeLoad));
@@ -3673,8 +3771,9 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
           code = buildSyncExecNodeList(pRequest, &pNodeList, pMnodeList, pDag);
 
           if (TSDB_CODE_SUCCESS == code) {
-            code = sessMetricCheckValue((SSessMetric*)pRequest->pTscObj->pSessMetric, SESSION_MAX_CALL_VNODE_NUM,
-                                        taosArrayGetSize(pNodeList));
+            int32_t execVnodeNum = clientExecVnodeNum(isVnodeModify, vnodeModifyTargetNum, pNodeList);
+            code = sessMetricCheckValue((SSessMetric*)atomic_load_ptr(&pRequest->pTscObj->pSessMetric),
+                                        SESSION_MAX_CALL_VNODE_NUM, execVnodeNum);
           }
 
           if (TSDB_CODE_SUCCESS == code) {
@@ -3759,6 +3858,10 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
 
   // the statement is done with the txn-local state (see tscTxnClaimStmtSlot)
   tscTxnReleaseStmtSlot(pRequest);
+
+  if (preflightDoneHere) {
+    clientRequestSessionRelease(pRequest);
+  }
 }
 
 static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaData* pResultMeta,
@@ -3769,6 +3872,11 @@ static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaDat
   SArray*     pNodeList = NULL;
   SQueryPlan* pDag = NULL;
   int64_t     st = taosGetTimestampUs();
+  const bool  isVnodeModify =
+      pQuery->pRoot != NULL && QUERY_NODE_VNODE_MODIFY_STMT == nodeType(pQuery->pRoot);
+  // Capture the target vgroup count before planning moves pDataBlocks from the
+  // statement node into the logical plan node.
+  int32_t vnodeModifyTargetNum = isVnodeModify ? clientVnodeModifyTargetCount(pQuery->pRoot) : 0;
 
   if (!pRequest->parseOnly) {
     CLIENT_UPDATE_REQUEST_PHASE_IF_CHANGED(pRequest, QUERY_PHASE_PLAN);
@@ -3825,14 +3933,15 @@ static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaDat
   pRequest->metric.planCostUs = pRequest->metric.execStart - st;
 
   if (TSDB_CODE_SUCCESS == code && !pRequest->validateOnly) {
-    if (QUERY_NODE_VNODE_MODIFY_STMT != nodeType(pQuery->pRoot)) {
+    if (!isVnodeModify) {
       CLIENT_UPDATE_REQUEST_PHASE_IF_CHANGED(pRequest, QUERY_PHASE_SCHEDULE);
       code = buildAsyncExecNodeList(pRequest, &pNodeList, pMnodeList, pResultMeta, pDag);
     }
 
     if (code == TSDB_CODE_SUCCESS) {
-      code = sessMetricCheckValue((SSessMetric*)pRequest->pTscObj->pSessMetric, SESSION_MAX_CALL_VNODE_NUM,
-                                  taosArrayGetSize(pNodeList));
+      int32_t execVnodeNum = clientExecVnodeNum(isVnodeModify, vnodeModifyTargetNum, pNodeList);
+      code = sessMetricCheckValue((SSessMetric*)atomic_load_ptr(&pRequest->pTscObj->pSessMetric),
+                                  SESSION_MAX_CALL_VNODE_NUM, execVnodeNum);
     }
 
     if (code == TSDB_CODE_SUCCESS) {
@@ -3931,6 +4040,19 @@ void launchAsyncQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaData* pResultM
     }
   }
 #endif
+
+  // STMT2 async enters here directly without the async API preflight. The main
+  // SQL async path already performed it and set sessPreflightDone, so it is a
+  // no-op there. The reserved slot is released on completion or destroy.
+  if (!pRequest->isSubReq && !pRequest->sessPreflightDone) {
+    code = clientRequestSessionPreflight(pRequest);
+    if (code != TSDB_CODE_SUCCESS) {
+      terrno = code;
+      pRequest->code = code;
+      doRequestCallback(pRequest, code);
+      return;
+    }
+  }
 
   pRequest->body.execMode = pQuery->execMode;
   if (QUERY_EXEC_MODE_SCHEDULE != pRequest->body.execMode) {
@@ -4323,12 +4445,43 @@ static int32_t doScramHandshake(STscObj* pObj, const char* user, const char* aut
 }
 #endif  // USE_LIBGSASL
 
+// Tear down a connection that failed while taosConnectImpl() was establishing it.
+// Close first so the base reference is removed while the extra TMQ reference (if
+// held) still keeps the object alive, then drop that extra reference.
+static int32_t taosConnectFail(STscObj** pTscObj, bool tmqConnRefHeld, int32_t code) {
+  STscObj* pObj = *pTscObj;
+  *pTscObj = NULL;
+  if (pObj != NULL) {
+    int64_t id = pObj->id;
+    taos_close_internal(pObj);
+    if (tmqConnRefHeld) {
+      releaseTscObj(id);
+    }
+  }
+  return code;
+}
+
 int32_t taosConnectImpl(const char* user, const char* auth, int32_t totpCode, const char* db, __taos_async_fn_t fp,
                         void* param, SAppInstInfo* pAppInfo, int connType, STscObj** pTscObj) {
   *pTscObj = NULL;
   int32_t code = createTscObj(user, auth, db, connType, pAppInfo, pTscObj);
   if (TSDB_CODE_SUCCESS != code) {
     return code;
+  }
+
+  // A TMQ connection must outlive the CONNECT response processing: processConnectRsp()
+  // registers the connection with the heartbeat thread before taosConnectImpl() returns
+  // to tmq_consumer_new(), and the heartbeat may kill and release the only (base) reference
+  // before TMQ takes ownership. Acquire a second reference here, before the connection is
+  // visible to the heartbeat; on success TMQ owns it (connRefHeld = 1), on failure
+  // taosConnectFail() drops it together with the base reference.
+  bool tmqConnRefHeld = false;
+  if (connType == CONN_TYPE__TMQ) {
+    if (taosAcquireRef(clientConnRefPool, (*pTscObj)->id) != (void*)(*pTscObj)) {
+      int32_t refCode = terrno != 0 ? terrno : TSDB_CODE_TSC_DISCONNECTED;
+      return taosConnectFail(pTscObj, false, refCode);
+    }
+    tmqConnRefHeld = true;
   }
 
   char         saslToken[TSDB_TOKEN_LEN] = {0};
@@ -4357,9 +4510,7 @@ _scram_reconnect:
       // still hold a ref on this TscObj (its response callback runs on a transport worker thread and
       // calls doDestroyRequest, which dereferences pTscObj). Freeing pTscObj directly here races with
       // that release -> heap-use-after-free. taos_close_internal() defers the free until refcount hits 0.
-      taos_close_internal(*pTscObj);
-      *pTscObj = NULL;
-      return code;
+      return taosConnectFail(pTscObj, tmqConnRefHeld, code);
     } else if (code == TSDB_CODE_MSG_NOT_PROCESSED || code == TSDB_CODE_OPS_NOT_SUPPORT ||
                code == TSDB_CODE_MND_SASL_SESSION_EXPIRED) {
       // auto mode: server too old, the user has no SCRAM credentials, or the SASL session kept
@@ -4374,9 +4525,7 @@ _scram_reconnect:
       tscError("SCRAM handshake failed for user:%s, code:%s", user, tstrerror(code));
       // See note above: free through the conn ref pool to avoid racing an in-flight SASL request's
       // response callback (this is the exact path ASAN caught at clientEnv.c:777 / clientImpl.c:3042).
-      taos_close_internal(*pTscObj);
-      *pTscObj = NULL;
-      return code;
+      return taosConnectFail(pTscObj, tmqConnRefHeld, code);
     }
   }
 #else
@@ -4384,9 +4533,7 @@ _scram_reconnect:
     tscError("SCRAM auth required (authMech=1) but libgsasl is not built in");
     // No SASL request was sent on this branch, so no in-flight ref exists; but use the conn ref pool
     // path anyway for consistency with every other error exit (harmless when refcount is already 1).
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return TSDB_CODE_OPS_NOT_SUPPORT;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, TSDB_CODE_OPS_NOT_SUPPORT);
   }
 #endif
 
@@ -4395,9 +4542,7 @@ _scram_reconnect:
   if (TSDB_CODE_SUCCESS != code) {
     // createRequest failed -> no request registered; still free the conn via the ref pool (not
     // destroyTscObj directly) so any prior in-flight SASL request ref is honored.
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return code;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, code);
   }
 
   pRequest->sqlstr = taosStrdup("taos_connect");
@@ -4407,9 +4552,7 @@ _scram_reconnect:
     // Same cleanup discipline as the other error exits: don't leak pRequest/pTscObj on strdup failure.
     code = terrno;
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return code;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, code);
   }
 
   SMsgSendInfo* body = NULL;
@@ -4419,9 +4562,7 @@ _scram_reconnect:
     // success-path error handling at the CONNECT-failed branch below). The old code both freed
     // pTscObj directly (use-after-free risk) and leaked pRequest.
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return code;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, code);
   }
 
   // int64_t transporterId = 0;
@@ -4430,9 +4571,7 @@ _scram_reconnect:
   if (TSDB_CODE_SUCCESS != code) {
     tscError("failed to send connect msg to server, code:%s", tstrerror(code));
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return code;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, code);
   }
   if (TSDB_CODE_SUCCESS != tsem_wait(&pRequest->body.rspSem)) {
     tscError("failed to wait sem, code:%s", terrstr());
@@ -4440,9 +4579,7 @@ _scram_reconnect:
     // response callback -> doDestroyRequest -> deref pTscObj. Freeing pTscObj directly here is the
     // very race ASAN reported. Destroy the request and free the conn through the ref pool instead.
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return terrno;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, terrno);
   }
   // The one-time SASL token is leader-local; a leadership change in the gap between the handshake and
   // this CONNECT invalidates it (server returns SASL_SESSION_EXPIRED). Redo the whole handshake+CONNECT
@@ -4458,17 +4595,14 @@ _scram_reconnect:
     tscError("failed to connect to server, reason: %s", errorMsg);
 
     terrno = pRequest->code;
+    int32_t err = terrno;
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return terrno;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, err);
   }
   if (connType == CONN_TYPE__AUTH_TEST) {
     terrno = TSDB_CODE_SUCCESS;
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return TSDB_CODE_SUCCESS;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, TSDB_CODE_SUCCESS);
   }
 
   tscInfo("conn:0x%" PRIx64 ", connection is opening, connId:%u, dnodeConn:%p, QID:0x%" PRIx64, (*pTscObj)->id,
@@ -6178,13 +6312,22 @@ void taosAsyncQueryImpl(uint64_t connId, const char* sql, __taos_async_fn_t fp, 
     return;
   }
 
-  code = connCheckAndUpateMetric(connId);
+  bool metricIncremented = false;
+  code = connCheckAndUpateMetric(connId, &metricIncremented);
   if (code != TSDB_CODE_SUCCESS) {
-    terrno = code;
+    int32_t err = code;
+    // The request was registered by buildRequest(); tear it down so its request
+    // reference, connection reference and counters are returned. The concurrency
+    // metric was not incremented on this path, and sessConcurrencyCounted is
+    // still false, so doDestroyRequest() will not decrement it.
+    destroyRequest(pRequest);
+    terrno = err;
     uint64_t parentCallId = wlrCompletePendingAsyncFailure(terrno, fromAsyncWrapper);
     wlrInvokeAsyncFailureCallback(fp, param, terrno, parentCallId);
     return;
   }
+  pRequest->sessConcurrencyCounted = metricIncremented;
+  pRequest->sessPreflightDone = true;
 
   pRequest->source = source;
   pRequest->body.queryFp = fp;
@@ -6233,14 +6376,21 @@ void taosAsyncQueryImplWithReqid(TAOS_STMT2 *stmt, uint64_t connId, const char* 
 
   pRequest->literal_by_stmt2 = stmt;
 
-  code = connCheckAndUpateMetric(connId);
+  bool metricIncremented = false;
+  code = connCheckAndUpateMetric(connId, &metricIncremented);
 
   if (code != TSDB_CODE_SUCCESS) {
-    terrno = code;
+    int32_t err = code;
+    // Same cleanup as the non-reqid path: release the registered request
+    // without decrementing concurrency that was never incremented.
+    destroyRequest(pRequest);
+    terrno = err;
     uint64_t parentCallId = wlrCompletePendingAsyncFailure(terrno, fromAsyncWrapper);
     wlrInvokeAsyncFailureCallback(fp, param, terrno, parentCallId);
     return;
   }
+  pRequest->sessConcurrencyCounted = metricIncremented;
+  pRequest->sessPreflightDone = true;
 
   pRequest->body.queryFp = fp;
 
@@ -6545,13 +6695,29 @@ int32_t clientParseSql(void* param, const char* dbName, const char* sql, bool pa
 #endif
 }
 
+// Record a connection access timestamp. lastAccessTime must never move backwards:
+// concurrent threads may deliver an older timestamp after a newer one, and a stale
+// value would make the next idle-time check fail spuriously.
+void updateConnAccessTime(SConnAccessInfo* pInfo, int64_t ts) {
+  if (pInfo == NULL) {
+    return;
+  }
+  int64_t oldVal = atomic_load_64(&pInfo->lastAccessTime);
+  while (oldVal < ts) {
+    if (atomic_val_compare_exchange_64(&pInfo->lastAccessTime, oldVal, ts) == oldVal) {
+      break;
+    }
+    oldVal = atomic_load_64(&pInfo->lastAccessTime);
+  }
+}
+
 void updateConnAccessInfo(SConnAccessInfo* pInfo) {
   if (pInfo == NULL) {
     return;
   }
   int64_t ts = taosGetTimestampMs();
-  if (pInfo->startTime == 0) {
-    pInfo->startTime = ts;
+  if (atomic_load_64(&pInfo->startTime) == 0) {
+    (void)atomic_val_compare_exchange_64(&pInfo->startTime, 0, ts);
   }
-  pInfo->lastAccessTime = ts;
+  updateConnAccessTime(pInfo, ts);
 }

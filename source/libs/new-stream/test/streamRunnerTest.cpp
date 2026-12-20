@@ -64,7 +64,7 @@ int32_t processOrgTbVg(SVtbScanDynCtrlInfo *pVtbScan, SExecTaskInfo *pTaskInfo, 
 int32_t sndTestBuildStreamFetchRsp(SSDataBlock *pBlock, const SStreamRunnerFetchFrame *pFrame, void **data,
                                    size_t *size, int8_t precision, bool finished);
 int32_t exchangeTestSerializeStreamFetchReq(void *buf, int32_t bufLen, SResFetchReq *pReq, int32_t msgType,
-                                            bool needStreamRtInfo, bool needStreamGrpInfo);
+                                            bool needStreamRtInfo, bool needStreamGrpInfo, const SPhysiNode *plan);
 }
 
 namespace {
@@ -1498,11 +1498,11 @@ class StreamRunnerTest : public ::testing::Test {
 
   int32_t processRunnerFetch(SResFetchReq *request) {
     const int32_t bodyLen =
-        exchangeTestSerializeStreamFetchReq(nullptr, 0, request, TDMT_STREAM_FETCH_FROM_RUNNER, true, false);
+        exchangeTestSerializeStreamFetchReq(nullptr, 0, request, TDMT_STREAM_FETCH_FROM_RUNNER, true, false, nullptr);
     if (bodyLen <= 0) return bodyLen;
     std::vector<uint8_t> body(static_cast<size_t>(bodyLen));
-    const int32_t        encoded =
-        exchangeTestSerializeStreamFetchReq(body.data(), bodyLen, request, TDMT_STREAM_FETCH_FROM_RUNNER, true, false);
+    const int32_t        encoded = exchangeTestSerializeStreamFetchReq(
+        body.data(), bodyLen, request, TDMT_STREAM_FETCH_FROM_RUNNER, true, false, nullptr);
     if (encoded != bodyLen) return encoded;
 
     SRpcMsg msg = {};

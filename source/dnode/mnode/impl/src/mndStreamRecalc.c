@@ -421,13 +421,29 @@ int32_t mndStreamRecalcBuildDispatch(SStmStatus *pStatus, SArray **ppRequests) {
 static bool mndStreamRecalcSnapshotValid(const SStreamRecalcSnapshot *pSnapshot) {
   if (pSnapshot == NULL || pSnapshot->recalcId == 0 || pSnapshot->start >= pSnapshot->end ||
       pSnapshot->progressPct < 0 || pSnapshot->progressPct > 100 || pSnapshot->status < STREAM_RECALC_STATUS_PENDING ||
-      pSnapshot->status > STREAM_RECALC_STATUS_FAILED) {
+      pSnapshot->status > STREAM_RECALC_STATUS_FAILED || pSnapshot->progressTenths < 0 ||
+      pSnapshot->progressTenths > STREAM_RECALC_PROGRESS_FULL ||
+      (pSnapshot->progressTenths != 0 &&
+       pSnapshot->progressTenths / STREAM_RECALC_PROGRESS_SCALE != pSnapshot->progressPct)) {
     return false;
   }
-  if (pSnapshot->status == STREAM_RECALC_STATUS_PENDING) return pSnapshot->progressPct == 0;
+  if (pSnapshot->status == STREAM_RECALC_STATUS_PENDING) {
+    return pSnapshot->progressPct == 0 && pSnapshot->progressTenths == 0;
+  }
   if (pSnapshot->status == STREAM_RECALC_STATUS_FINISHED) return pSnapshot->progressPct == 100;
   // The trigger can cover the full range before the last attempt succeeds or fails.
   return true;
+}
+
+static int32_t mndStreamRecalcProgressTenths(const SStreamRecalcSnapshot *pSnapshot) {
+  return TMAX(pSnapshot->progressTenths, pSnapshot->progressPct * STREAM_RECALC_PROGRESS_SCALE);
+}
+
+static void mndStreamRecalcMergeProgress(SStreamRecalcSnapshot *pTarget, const SStreamRecalcSnapshot *pSource,
+                                         int32_t limit) {
+  pTarget->progressTenths = TMIN(TMAX(mndStreamRecalcProgressTenths(pTarget),
+                                    mndStreamRecalcProgressTenths(pSource)), limit);
+  pTarget->progressPct = pTarget->progressTenths / STREAM_RECALC_PROGRESS_SCALE;
 }
 
 static bool mndStreamRecalcDetailValid(const SStreamRecalcDetail *pDetail) {
@@ -567,12 +583,9 @@ static int32_t mndStreamRecalcApplySnapshotImpl(SMnode *pMnode, int64_t streamId
       }
 
       pRecord->dispatchConfirmed = true;
-      if (pSnapshot->status == STREAM_RECALC_STATUS_RUNNING) {
+      if (pSnapshot->status == STREAM_RECALC_STATUS_RUNNING || mndStreamRecalcTerminal(pSnapshot->status)) {
         pRecord->snapshot.status = STREAM_RECALC_STATUS_RUNNING;
-        pRecord->snapshot.progressPct = TMIN(TMAX(pRecord->snapshot.progressPct, pSnapshot->progressPct), 99);
-      } else if (mndStreamRecalcTerminal(pSnapshot->status)) {
-        pRecord->snapshot.status = STREAM_RECALC_STATUS_RUNNING;
-        pRecord->snapshot.progressPct = TMIN(TMAX(pRecord->snapshot.progressPct, pSnapshot->progressPct), 99);
+        mndStreamRecalcMergeProgress(&pRecord->snapshot, pSnapshot, STREAM_RECALC_PROGRESS_FULL - 1);
       }
 
       if (applyRecognizedDetails) {
@@ -1039,7 +1052,8 @@ static bool mndStreamRecalcTerminal(EStreamRecalcStatus status) {
 static bool mndStreamRecalcSameCandidate(const SStmRecalcRecord               *pRecord,
                                          const SStreamRecalcTerminalCandidate *pCandidate) {
   return pRecord->terminalCandidate.status == pCandidate->snapshot.status &&
-         pRecord->terminalCandidate.progressPct == pCandidate->snapshot.progressPct &&
+         mndStreamRecalcProgressTenths(&pRecord->terminalCandidate) ==
+             mndStreamRecalcProgressTenths(&pCandidate->snapshot) &&
          pRecord->retryOrdinal == pCandidate->retryOrdinal && pRecord->errorCode == pCandidate->errorCode;
 }
 
@@ -1128,7 +1142,10 @@ static int32_t mndStreamRecalcFinishImpl(SMnode *pMnode, int64_t streamId,
   if (pRecord->snapshot.status == STREAM_RECALC_STATUS_PENDING) {
     pRecord->snapshot.status = STREAM_RECALC_STATUS_RUNNING;
   }
-  op.candidateSnapshot.progressPct = TMAX(op.candidateSnapshot.progressPct, pRecord->snapshot.progressPct);
+  int32_t progressLimit = op.candidateSnapshot.status == STREAM_RECALC_STATUS_FINISHED
+                              ? STREAM_RECALC_PROGRESS_FULL
+                              : STREAM_RECALC_PROGRESS_FULL - 1;
+  mndStreamRecalcMergeProgress(&op.candidateSnapshot, &pRecord->snapshot, progressLimit);
   ++pStatus->recalcRestoreVersion;
   pRecord->terminalCandidate = op.candidateSnapshot;
   pRecord->retryOrdinal = op.candidateRetryOrdinal;
@@ -1212,11 +1229,16 @@ static void mndStreamRecalcPublishCommittedLocked(SStmStatus *pStatus, const SSt
       sendResponse = queueOwnsResponse && pHead->hasRpc;
     } else if (committed) {
       pRecord->snapshot = pHead->candidateSnapshot;
-      if (pRecord->snapshot.status == STREAM_RECALC_STATUS_FINISHED) pRecord->snapshot.progressPct = 100;
+      if (pRecord->snapshot.status == STREAM_RECALC_STATUS_FINISHED) {
+        pRecord->snapshot.progressPct = 100;
+        pRecord->snapshot.progressTenths = STREAM_RECALC_PROGRESS_FULL;
+      }
       pRecord->retryOrdinal = pHead->candidateRetryOrdinal;
       pRecord->errorCode = pHead->candidateErrorCode;
       tstrncpy(pRecord->errorText, pHead->candidateErrorText, sizeof(pRecord->errorText));
       pRecord->terminalObservedAtMs = taosGetTimestampMs();
+      mDebug("published terminal recalc stream:%" PRIx64 " recalc:%" PRIx64 " status:%d finishTimeMs:%" PRId64,
+             pHead->streamId, pHead->recalcId, pRecord->snapshot.status, pRecord->snapshot.finishTimeMs);
       pRecord->terminalPersisting = false;
       pRecord->hidden = false;
       pRecord->visible = true;

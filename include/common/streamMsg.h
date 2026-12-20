@@ -1170,6 +1170,10 @@ typedef SStreamTask SStmTaskStatusMsg;
 #define STREAM_HB_SCHEMA_ACK_MAGIC         UINT32_C(0x5341434B)  // SACK
 #define STREAM_HB_NOTIFY_PERSIST_MAGIC     UINT32_C(0x4E504453)  // NPDS
 #define STREAM_NOTIFY_PERSIST_VERSION      2
+#define STREAM_HB_RECALC_PROGRESS_MAGIC    UINT32_C(0x52435047)
+#define STREAM_HB_RECALC_FINISH_TIME_MAGIC UINT32_C(0x52434654)
+#define STREAM_RECALC_PROGRESS_SCALE       10
+#define STREAM_RECALC_PROGRESS_FULL        (100 * STREAM_RECALC_PROGRESS_SCALE)
 
 typedef enum EStreamTaskMetric {
   STREAM_METRIC_PHYSICAL_INPUT = 1ULL << 0,
@@ -1227,6 +1231,8 @@ typedef struct SStreamRecalcSnapshot {
   TSKEY               end;
   int32_t             progressPct;
   EStreamRecalcStatus status;
+  int32_t             progressTenths;
+  int64_t             finishTimeMs;
 } SStreamRecalcSnapshot;
 
 typedef struct SStreamTaskMetricsEntry {
@@ -1633,6 +1639,8 @@ typedef enum ESTriggerPullType {
 
 #define STREAM_TRIGGER_REALTIME_SESSIONID 1
 #define STREAM_TRIGGER_HISTORY_SESSIONID  2
+#define STREAM_TRIGGER_FIRST_RECALC_SESSIONID 3
+#define STREAM_TRIGGER_RECALC_SESSIONS 4
 
 typedef struct SSTriggerPullRequest {
   ESTriggerPullType type;
@@ -1717,6 +1725,7 @@ typedef struct SSTriggerFirstTsRequest {
   int64_t              startTime;
   int64_t              ver;
   uint64_t             roundId;
+  SArray*              uids;
 } SSTriggerFirstTsRequest;
 
 typedef struct SSTriggerTsdbMetaRequest {
@@ -1811,6 +1820,7 @@ typedef struct SSTriggerWalNewRsp {
   int64_t              ver;
   int64_t              verTime;  // us
   int64_t              checkedHistoryVersion;
+  bool                 walScanIncomplete;  // archive skip budget exhausted; reader has not caught up
 
   // The following fields are not serialized and only used by the reader task
   SSHashObj*           uidHash;
@@ -2217,6 +2227,7 @@ typedef struct SSTriggerCalcRequest {
 
   // The following fields are not serialized
   int32_t assembledParamCount;  // only used by the trigger task
+  int32_t calcBatchLimit;       // TIME_ALIGN batch cap frozen when the Trigger acquires the request
 
   // The following fields are only used by the runner task
   bool    brandNew;   // no serialize
@@ -2279,6 +2290,8 @@ typedef enum ESTriggerCtrlType {
   STRIGGER_CTRL_READER_INFO = 6,
   STRIGGER_CTRL_READER_BOUND = 7,
   STRIGGER_CTRL_HISTORY_PULL_RETRY = 8,
+  STRIGGER_CTRL_HISTORY_WAKE = 9,
+  STRIGGER_CTRL_HISTORY_ALIGN_FALLBACK = 10,
 } ESTriggerCtrlType;
 
 typedef enum {

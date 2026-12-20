@@ -1201,6 +1201,13 @@ static void cleanupLoadNextCtx(SLoadNextCtx* pCtx) {
 
 static void markBorrowableLoadNextCtx(SArray* pCtxList) {
   int32_t numCtx = taosArrayGetSize(pCtxList);
+  if (numCtx <= 1) {
+    if (numCtx == 1) {
+      SLoadNextCtx* pCtx = taosArrayGetP(pCtxList, 0);
+      pCtx->canBorrowBlock = true;
+    }
+    return;
+  }
   for (int32_t i = 0; i < numCtx; ++i) {
     SLoadNextCtx* pCtx = *(SLoadNextCtx**)taosArrayGet(pCtxList, i);
     pCtx->canBorrowBlock = false;
@@ -2551,6 +2558,19 @@ int32_t doVirtualTableMerge(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
     // A failed two-pass restart left pSortHandle NULL -- surface the sticky error instead
     // of silently reporting EOF (which would read as an empty PERCENTILE result).
     VTS_ERR_RET(pInfo->twoPassErr);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pOperator->pOperatorGetParam != NULL && pTaskInfo->pStreamRuntimeInfo != NULL) {
+    uint32_t outputCapacity = pDataBlock->info.capacity;
+    pDataBlock->info = pVirtualScanInfo->pInputBlock->info;
+    pDataBlock->info.capacity = outputCapacity;
+    VTS_ERR_RET(doGetVStableMergedBlockData(pInfo, pHandle, capacity, pDataBlock));
+    if (pDataBlock->info.rows > 0) {
+      qTrace("%s merged dynamic virtual table directly into output, rows:%" PRId64,
+             GET_TASKID(pTaskInfo), pDataBlock->info.rows);
+      *pResBlock = pDataBlock;
+    }
     return TSDB_CODE_SUCCESS;
   }
 

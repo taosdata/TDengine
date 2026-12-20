@@ -54,6 +54,10 @@ _exit:
   return code;
 }
 
+static FORCE_INLINE int64_t tReallocCapacity(const void *pBuf) {
+  return pBuf == NULL ? 0 : *(const int64_t *)((const uint8_t *)pBuf - sizeof(int64_t));
+}
+
 #define tFree(BUF)                                        \
   do {                                                    \
     if (BUF) {                                            \

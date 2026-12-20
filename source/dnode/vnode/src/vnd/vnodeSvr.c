@@ -303,8 +303,10 @@ _exit:
 }
 
 extern int64_t tsMaxKeyByPrecision[];
+// pArchiveUid is NULL for ordinary submits. For archive submits it holds the uid shared by every table
+// data block, 0 until the first block is seen.
 static int32_t vnodePreProcessSubmitTbData(SVnode *pVnode, SDecoder *pCoder, int64_t btimeMs, int64_t ctimeMs,
-                                          int64_t filterCutoff, bool *pExpiredPrefix) {
+                                           int64_t filterCutoff, bool *pExpiredPrefix, int64_t *pArchiveUid) {
   int32_t code = 0;
   int32_t lino = 0;
 
@@ -321,6 +323,11 @@ static int32_t vnodePreProcessSubmitTbData(SVnode *pVnode, SDecoder *pCoder, int
   }
   version = (submitTbData.flags >> 8) & 0xff;
   submitTbData.flags = submitTbData.flags & 0xff;
+
+  if (pArchiveUid != NULL && (submitTbData.flags & (SUBMIT_REQ_AUTO_CREATE_TABLE | SUBMIT_REQ_ONLY_CREATE_TABLE))) {
+    code = TSDB_CODE_INVALID_MSG;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
 
   int64_t uid;
   if (submitTbData.flags & SUBMIT_REQ_AUTO_CREATE_TABLE) {
@@ -346,6 +353,15 @@ static int32_t vnodePreProcessSubmitTbData(SVnode *pVnode, SDecoder *pCoder, int
       code = TSDB_CODE_INVALID_MSG;
       TSDB_CHECK_CODE(code, lino, _exit);
     }
+  }
+
+  if (pArchiveUid != NULL) {
+    if (submitTbData.suid == 0 || submitTbData.uid == 0 ||
+        (*pArchiveUid != 0 && *pArchiveUid != submitTbData.uid)) {
+      code = TSDB_CODE_INVALID_MSG;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    *pArchiveUid = submitTbData.uid;
   }
 
   if (tDecodeI32v(pCoder, &submitTbData.sver) < 0) {
@@ -495,6 +511,9 @@ static int32_t vnodePreProcessSubmitMsg(SVnode *pVnode, SRpcMsg *pMsg) {
 
   int64_t btimeMs = taosGetTimestampMs();
   int64_t submitVersion = taosHton64(((SSubmitReq2Msg *)pMsg->pCont)->version);
+  bool     archive = (submitVersion == SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  int64_t  archiveUid = 0;
+  int64_t *pArchiveUid = archive ? &archiveUid : NULL;
   bool boundOutput = submitVersion >= STREAM_BOUND_OUTPUT_SUBMIT_VERSION &&
                      submitVersion <= STREAM_BOUND_OUTPUT_SUBMIT_VERSION + TSDB_MAX_PRECISION;
   int64_t filterCutoff = 0;
@@ -514,7 +533,7 @@ static int32_t vnodePreProcessSubmitMsg(SVnode *pVnode, SRpcMsg *pMsg) {
       if (boundOutput) filterCutoff = now - tsTickPerMin[precision] * pVnode->config.tsdbCfg.keep2;
     }
   }
-  if (taosHton64(((SSubmitReq2Msg *)pMsg->pCont)->version) != 1) {
+  if (taosHton64(((SSubmitReq2Msg *)pMsg->pCont)->version) != 1 && !archive) {
     code = TSDB_CODE_INVALID_MSG;
     TSDB_CHECK_CODE(code, lino, _exit);
   }
@@ -534,10 +553,14 @@ _scan:
   }
 
   int64_t ctimeMs = btimeMs;
+  if (archive && nSubmitTbData == 0) {
+    code = TSDB_CODE_INVALID_MSG;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
   for (uint64_t i = 0; i < nSubmitTbData; i++) {
     bool expiredPrefix = false;
     code = vnodePreProcessSubmitTbData(pVnode, pCoder, btimeMs, ctimeMs, filterCutoff,
-                                      boundOutput && nSubmitTbData == 1 ? &expiredPrefix : NULL);
+                                      boundOutput && nSubmitTbData == 1 ? &expiredPrefix : NULL, pArchiveUid);
     TSDB_CHECK_CODE(code, lino, _exit);
     if (expiredPrefix) {
       // Release the decoder before filtering can replace its backing message.

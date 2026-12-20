@@ -9873,7 +9873,8 @@ SNode* createSecureDeleteStmt(SAstCreateContext* pCxt, SNode* pTable, SNode* pWh
   return pNode;
 }
 
-SNode* createInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols, SNode* pQuery) {
+static SNode* doCreateInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols, SNode* pQuery,
+                                 bool archive) {
   CHECK_PARSER_STATUS(pCxt);
   SInsertStmt* pStmt = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_INSERT_STMT, (SNode**)&pStmt);
@@ -9881,6 +9882,7 @@ SNode* createInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols
   pStmt->pTable = pTable;
   pStmt->pCols = pCols;
   pStmt->pQuery = pQuery;
+  pStmt->archive = archive;
   if (QUERY_NODE_SELECT_STMT == nodeType(pQuery)) {
     tstrncpy(((SSelectStmt*)pQuery)->stmtName, ((STableNode*)pTable)->tableAlias, TSDB_TABLE_NAME_LEN);
   } else if (QUERY_NODE_SET_OPERATOR == nodeType(pQuery)) {
@@ -9892,6 +9894,18 @@ _err:
   nodesDestroyNode(pQuery);
   nodesDestroyList(pCols);
   return NULL;
+}
+
+SNode* createInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols, SNode* pQuery) {
+  return doCreateInsertStmt(pCxt, pTable, pCols, pQuery, false);
+}
+
+SNode* createArchiveInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols, const SToken* pArchive,
+                               SNode* pQuery) {
+  if (TSDB_CODE_SUCCESS == pCxt->errCode && !isArchiveToken(pArchive)) {
+    pCxt->errCode = generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR, pArchive->z);
+  }
+  return doCreateInsertStmt(pCxt, pTable, pCols, pQuery, true);
 }
 
 SNode* createCreateRsmaStmt(SAstCreateContext* pCxt, bool ignoreExists, SToken* rsmaName, SNode* pRealTable,

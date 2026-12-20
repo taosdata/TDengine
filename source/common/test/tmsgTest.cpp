@@ -2693,6 +2693,7 @@ TEST(StreamMsgTest, HeartbeatObservabilityTailV1RoundTrips) {
       .end = 2000,
       .progressPct = 42,
       .status = STREAM_RECALC_STATUS_RUNNING,
+      .progressTenths = 427,
   };
   trigger.snapshot.pRecalculates = taosArrayInit(1, sizeof(SStreamRecalcSnapshot));
   ASSERT_NE(taosArrayPush(trigger.snapshot.pRecalculates, &recalc), nullptr);
@@ -2723,7 +2724,9 @@ TEST(StreamMsgTest, HeartbeatObservabilityTailV1RoundTrips) {
   EXPECT_EQ(decodedRecalc->start, 1000);
   EXPECT_EQ(decodedRecalc->end, 2000);
   EXPECT_EQ(decodedRecalc->progressPct, 42);
+  EXPECT_EQ(decodedRecalc->progressTenths, 427);
   EXPECT_EQ(decodedRecalc->status, STREAM_RECALC_STATUS_RUNNING);
+  EXPECT_EQ(decodedRecalc->finishTimeMs, 0);
   const auto* decodedEmpty = static_cast<const SStreamTaskMetricsEntry*>(taosArrayGet(output.pTaskMetrics, 1));
   ASSERT_NE(decodedEmpty, nullptr);
   EXPECT_EQ(decodedEmpty->taskStatusIndex, 1);
@@ -2732,6 +2735,42 @@ TEST(StreamMsgTest, HeartbeatObservabilityTailV1RoundTrips) {
   EXPECT_EQ(decodedEmpty->seriousId, 302);
   EXPECT_EQ(decodedEmpty->snapshot.applicableMask, 0);
   EXPECT_EQ(decodedEmpty->snapshot.pRecalculates, nullptr);
+  tCleanupStreamHbMsg(&input, true);
+  tCleanupStreamHbMsg(&output, true);
+}
+
+TEST(StreamMsgTest, RecalcFinishTimesRoundTripWithUntimedRecords) {
+  SStreamHbMsg input = buildHeartbeatWithTwoTaskStatuses();
+  input.observabilityVersion = STREAM_HB_OBSERVABILITY_VERSION_V1;
+  input.pTaskMetrics = taosArrayInit(1, sizeof(SStreamTaskMetricsEntry));
+  SStreamTaskMetricsEntry trigger = buildTriggerMetricEntry(0, 101, 201, 301);
+  trigger.snapshot.pRecalculates = taosArrayInit(3, sizeof(SStreamRecalcSnapshot));
+  const SStreamRecalcSnapshot snapshots[] = {
+      {.recalcId = 401, .start = 1000, .end = 2000, .progressPct = 100,
+       .status = STREAM_RECALC_STATUS_FINISHED, .finishTimeMs = 1710000000123},
+      {.recalcId = 402, .start = 1000, .end = 2000, .progressPct = 42,
+       .status = STREAM_RECALC_STATUS_FAILED, .progressTenths = 427, .finishTimeMs = 1710000000456},
+      {.recalcId = 403, .start = 1000, .end = 2000, .progressPct = 100,
+       .status = STREAM_RECALC_STATUS_FINISHED},
+  };
+  for (const auto& snapshot : snapshots) {
+    ASSERT_NE(taosArrayPush(trigger.snapshot.pRecalculates, &snapshot), nullptr);
+  }
+  ASSERT_NE(taosArrayPush(input.pTaskMetrics, &trigger), nullptr);
+
+  SStreamHbMsg output = roundTripHeartbeat(input);
+  ASSERT_EQ(taosArrayGetSize(output.pTaskMetrics), 1);
+  const auto* decoded = static_cast<const SStreamTaskMetricsEntry*>(taosArrayGet(output.pTaskMetrics, 0));
+  ASSERT_EQ(decoded->decodeCode, TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosArrayGetSize(decoded->snapshot.pRecalculates), 3);
+  for (size_t index = 0; index < 3; ++index) {
+    const auto* recalc =
+        static_cast<const SStreamRecalcSnapshot*>(taosArrayGet(decoded->snapshot.pRecalculates, index));
+    EXPECT_EQ(recalc->recalcId, snapshots[index].recalcId);
+    EXPECT_EQ(recalc->status, snapshots[index].status);
+    EXPECT_EQ(recalc->progressTenths, snapshots[index].progressTenths);
+    EXPECT_EQ(recalc->finishTimeMs, snapshots[index].finishTimeMs);
+  }
   tCleanupStreamHbMsg(&input, true);
   tCleanupStreamHbMsg(&output, true);
 }

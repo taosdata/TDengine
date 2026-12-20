@@ -6950,7 +6950,8 @@ enum {
   PHY_QUERY_INSERT_CODE_TABLE_NAME,
   PHY_QUERY_INSERT_CODE_VG_ID,
   PHY_QUERY_INSERT_CODE_EP_SET,
-  PHY_QUERY_INSERT_CODE_EXPLAIN
+  PHY_QUERY_INSERT_CODE_EXPLAIN,
+  PHY_QUERY_INSERT_CODE_ARCHIVE
 };
 
 static int32_t physiQueryInsertNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -6980,6 +6981,10 @@ static int32_t physiQueryInsertNodeToMsg(const void* pObj, STlvEncoder* pEncoder
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_QUERY_INSERT_CODE_EXPLAIN, pNode->explain);
+  }
+  // Encoded only when set, so plans of ordinary INSERT INTO SELECT stay byte-identical.
+  if (TSDB_CODE_SUCCESS == code && pNode->archive) {
+    code = tlvEncodeBool(pEncoder, PHY_QUERY_INSERT_CODE_ARCHIVE, pNode->archive);
   }
 
   return code;
@@ -7018,6 +7023,9 @@ static int32_t msgToPhysiQueryInsertNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_QUERY_INSERT_CODE_EXPLAIN:
         code = tlvDecodeBool(pTlv, &pNode->explain);
+        break;
+      case PHY_QUERY_INSERT_CODE_ARCHIVE:
+        code = tlvDecodeBool(pTlv, &pNode->archive);
         break;
       default:
         break;

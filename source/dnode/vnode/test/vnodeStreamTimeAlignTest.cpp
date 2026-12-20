@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <future>
 #include <utility>
@@ -36,6 +37,7 @@
 extern "C" int32_t vnodeTestFillWalTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version,
                                         bool strict, SSDataBlock* block);
 extern "C" int32_t vnodeTestCacheHistoryTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version);
+extern "C" bool    vnodeTestWalIsArchiveSubmit(const SWalCont* wCont);
 
 SDmNotifyHandle dmNotifyHdl = {};
 
@@ -1932,4 +1934,28 @@ TEST(VnodeStreamIdleWalMetaTest, DiscardsAfterIdleAndHandlesRecoveryPaginationRe
   EXPECT_EQ(-1, reader.idleWalMetaSinceUs);
 
   blockDataDestroy(block);
+}
+
+static std::vector<char> makeArchiveTestCont(int16_t msgType, int64_t version, int32_t bodyLen, bool txn) {
+  int32_t           prefix = txn ? WAL_TXN_HDR_SIZE : 0;
+  std::vector<char> buf(offsetof(SWalCont, body) + prefix + sizeof(SSubmitReq2Msg), 0);
+  SWalCont*         cont = reinterpret_cast<SWalCont*>(buf.data());
+  cont->msgType = msgType;
+  cont->bodyLen = prefix + bodyLen;
+  if (txn) WAL_SET_TXN_MSG(cont);
+  reinterpret_cast<SSubmitReq2Msg*>(cont->body + prefix)->version = htobe64(version);
+  return buf;
+}
+
+TEST(VnodeArchiveSubmitTest, detectArchiveSubmit) {
+  const int32_t len = sizeof(SSubmitReq2Msg);
+  auto          isArchive = [](std::vector<char> buf) {
+    return vnodeTestWalIsArchiveSubmit(reinterpret_cast<SWalCont*>(buf.data()));
+  };
+  EXPECT_TRUE(isArchive(makeArchiveTestCont(TDMT_VND_SUBMIT, SUBMIT_REQ_MSG_VERSION_ARCHIVE, len, false)));
+  EXPECT_FALSE(isArchive(makeArchiveTestCont(TDMT_VND_SUBMIT, 1, len, false)));
+  EXPECT_FALSE(isArchive(makeArchiveTestCont(TDMT_VND_DELETE, SUBMIT_REQ_MSG_VERSION_ARCHIVE, len, false)));
+  EXPECT_FALSE(isArchive(makeArchiveTestCont(TDMT_VND_SUBMIT, SUBMIT_REQ_MSG_VERSION_ARCHIVE, len - 1, false)));
+  EXPECT_TRUE(isArchive(makeArchiveTestCont(TDMT_VND_SUBMIT, SUBMIT_REQ_MSG_VERSION_ARCHIVE, len, true)));
+  EXPECT_FALSE(isArchive(makeArchiveTestCont(TDMT_VND_SUBMIT, 1, len, true)));
 }

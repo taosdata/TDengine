@@ -89,6 +89,7 @@ typedef struct STsdbReaderInfo {
   SVersionRange verRange;
   int16_t       order;
   bool          cacheSttStatis;
+  bool          cacheLogicalScan;
   ELastScanType lastScanType;
   bool          allowLastScanTail;
   // Reader-owned copies, replaced on policy reset and destroyed on close.
@@ -372,6 +373,11 @@ struct STsdbReader {
   SHashObj**          pIgnoreTables;
   SSHashObj*          pSchemaMap;   // keep the retrieved schema info, to avoid the overhead by repeatly load schema
   SDataFileReader*    pFileReader;  // the file reader
+  void**              ppHistoryBlock;
+  struct LRUHandle*   pSharedFileBlock;
+  struct SLogicalScanCache* pLogicalScan;
+  bool                logicalScanStarted;
+  bool                logicalScanFinished;
   SBlockInfoBuf       blockInfoBuf;
   EContentData        step;
   bool                currentStepDone;
