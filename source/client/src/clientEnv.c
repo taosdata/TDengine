@@ -595,6 +595,10 @@ void destroyTscObj(void *pObj) {
   // pTxnSuidMap values are char[] copied inline by the hash  -  no per-entry free needed.
   taosHashCleanup(pTscObj->pTxnSuidMap);
   pTscObj->pTxnSuidMap = NULL;
+  // Release the per-connection session metric reference only when the last
+  // reference to the connection is gone, so in-flight requests can no longer
+  // read pTscObj->pSessMetric from worker threads.
+  (void)tscUnrefSessMetric(pTscObj);
   (void)taosThreadMutexDestroy(&pTscObj->mutex);
   taosMemoryFree(pTscObj);
 
@@ -1000,10 +1004,12 @@ void doDestroyRequest(void *p) {
     tscError("failed to destroy semaphore");
   }
 
-  SSessParam para = {.type = SESSION_MAX_CONCURRENCY, .value = -1, .noCheck = 1};
-  code = tscUpdateSessMetric(pRequest->pTscObj, &para);
-  if (TSDB_CODE_SUCCESS != code) {
-    tscError("failed to update session metric, code:%s", tstrerror(code));
+  if (pRequest->sessConcurrencyCounted) {
+    SSessParam para = {.type = SESSION_MAX_CONCURRENCY, .value = -1, .noCheck = 1};
+    code = tscUpdateSessMetric(pRequest->pTscObj, &para);
+    if (TSDB_CODE_SUCCESS != code) {
+      tscError("failed to update session metric, code:%s", tstrerror(code));
+    }
   }
 
   taosArrayDestroy(pRequest->tableList);

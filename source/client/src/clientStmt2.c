@@ -3435,7 +3435,7 @@ static int32_t stmtDeepReset(STscStmt2* pStmt) {
   return TSDB_CODE_SUCCESS;
 }
 
-static void stmtLiteralCallback(void *param, TAOS_RES *res, int code) {
+void stmtLiteralCallback(void *param, TAOS_RES *res, int code) {
   TAOS_STMT2* stmt = (TAOS_STMT2*)param;
   STscStmt2* pStmt = (STscStmt2*)stmt;
 
@@ -3445,6 +3445,11 @@ static void stmtLiteralCallback(void *param, TAOS_RES *res, int code) {
     // NOTE: preparing stage for literal statement by stmt2
     //       transfer `res` which is created by buildRequest
     pStmt->exec.pRequest = res;
+    // The prepare round-trip ran the full session preflight and reserved a
+    // MAX_CONCURRENCY slot; release it so an idle prepared literal does not hold
+    // the slot or bypass the idle/connection-time checks. The execute round-trip
+    // runs preflight again from launchAsyncQuery().
+    clientRequestSessionRelease(pStmt->exec.pRequest);
     // NOTE: wake up waiting thread
     tsem_post(&pStmt->ctx.sem);
   } else {
@@ -3455,6 +3460,11 @@ static void stmtLiteralCallback(void *param, TAOS_RES *res, int code) {
           __FILE__, __LINE__, __func__);
       abort();
     }
+
+    // Release the MAX_CONCURRENCY slot reserved by launchAsyncQuery() for this
+    // execution (or clean up nothing if preflight failed) before handing the
+    // result to the user or waking the waiting thread.
+    clientRequestSessionRelease(pStmt->exec.pRequest);
 
     pStmt->exec.pRequest->metric.end = taosGetTimestampUs();
 
@@ -5296,6 +5306,10 @@ static void asyncQueryCb(void* userdata, TAOS_RES* res, int code) {
   if (pStmt->exec.pRequest != NULL) {
     pStmt->exec.pRequest->inCallback = false;
   }
+  // Release the concurrency slot reserved by launchAsyncQuery() before the
+  // request is finalized (and possibly destroyed); this request may be reused
+  // by the next STMT2 execution.
+  clientRequestSessionRelease(pStmt->exec.pRequest);
 
   int32_t wlrDepth = wlrInternalBegin();
   int32_t finalCode = stmtFinalizeExecBatch(pStmt, code, true);

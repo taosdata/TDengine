@@ -260,8 +260,12 @@ class TestUserSecurity:
         self.create_session_failed(user, password, 100+1)
 
         # unlimited check (500 sessions)
+        # Each connection keeps one unfreed query result, so 500 concurrent
+        # outstanding requests would exceed the default CALL_PER_SESSION 128.
+        # Lift that cap to test SESSION_PER_USER in isolation.
         user = "user_session4"
-        self.create_user(user, password=password, options="SESSION_PER_USER UNLIMITED")
+        self.create_user(user, password=password,
+                         options="SESSION_PER_USER UNLIMITED CALL_PER_SESSION UNLIMITED")
         self.create_session(user, password, 500)
 
         print("option SESSION_PER_USER ............... [ passed ] ")

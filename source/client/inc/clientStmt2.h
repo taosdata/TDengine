@@ -345,6 +345,7 @@ int32_t     stmtBuildErrorMsgWithCode(STscStmt2 *pStmt, const char *msg, int32_t
 
 
 int         stmtIsLiteral(TAOS_STMT2 *stmt);
+void        stmtLiteralCallback(void *param, TAOS_RES *res, int32_t code);
 
 #ifdef __cplusplus
 }

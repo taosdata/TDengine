@@ -48,6 +48,12 @@ typedef struct {
   sessUpdateLimitFn limitFn;
 } SSessionError;
 
+// refCnt stores the active reference count in the low bits and a detached
+// flag in the high bit. A detached metric is no longer owned by the session
+// map and is freed by the last holder that releases its reference.
+#define SESS_METRIC_DETACHED_BIT 0x40000000
+#define SESS_METRIC_REF_MASK     0x3fffffff
+
 typedef struct SSessMetric {
   int32_t refCnt;
   int64_t accessTime;
@@ -74,7 +80,9 @@ int32_t sessMgtInit();
 
 int32_t sessMgtUpdataLimit(char* user, ESessionType type, int32_t value);
 int32_t sessMgtUpdateUserMetric(char* user, SSessParam* pPara);
+int32_t sessMgtGetOrCreateUserMetric(char* user, SSessMetric** pMetric);
 int32_t sessMgtRemoveUser(char* user);
+int32_t sessMgtIsInited(void);
 void    sessMgtDestroy();
 
 int32_t sessMetricCreate(const char* user, SSessMetric** ppMetric);
@@ -82,10 +90,15 @@ void    sessMetricRef(SSessMetric* pMetric);
 int32_t sessMetricUnref(SSessMetric* pMetric);
 int32_t sessMetricUpdateLimit(SSessMetric* pMetric, ESessionType type, int32_t value);
 int32_t sessMetricUpdate(SSessMetric* pMetric, SSessParam* p);
+int32_t sessMetricReserve(SSessMetric* pMetric, ESessionType type);
 int32_t sessMetricCheckValue(SSessMetric* pMetric, ESessionType type, int64_t value);
 void    sessMetricDestroy(SSessMetric* pMetric);
+int32_t sessMetricRefCount(SSessMetric* pMetric);
+int32_t sessMetricIsDetached(SSessMetric* pMetric);
+int32_t sessMetricAliveCount(void);
 
-int32_t connCheckAndUpateMetric(int64_t connId);
+int32_t tscSessionPreflight(STscObj* pTscObj, bool* pIncremented);
+int32_t connCheckAndUpateMetric(int64_t connId, bool* pIncremented);
 int32_t tscUpdateSessMetric(STscObj* pTscObj, SSessParam* pParam);
 int32_t tscCheckConnSessionMetric(STscObj* pTscObj);
 int32_t tscRefSessMetric(STscObj* pTscObj);
