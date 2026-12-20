@@ -1319,6 +1319,7 @@ typedef struct SSTriggerCalcSlot {
   int64_t              vtableRetryDeadlineMs;
   int32_t              vtableRetryDelayMs;
   bool                 createTableOnly;
+  bool                 countWindowDefUnsupported;  // old Runner rejected the optional definition frame
   TD_DLIST_NODE(SSTriggerCalcSlot);
 } SSTriggerCalcSlot;
 

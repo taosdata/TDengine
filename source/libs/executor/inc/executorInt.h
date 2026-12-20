@@ -263,6 +263,7 @@ typedef struct SExchangeMultiGroupResult {
 
 typedef struct SExchangeInfo {
   bool       isExchange;  // KEEP IT FIRST
+  SExecTaskInfo* pTaskInfo;  // borrowed owner for request-local stream metrics
   int64_t    seqId;
   SArray*    pSources;
   SSHashObj* pHashSources;

@@ -114,6 +114,8 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_RESULT_ADMISSION_TIMEOUT_MS          5000
 #define STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC    UINT32_C(0x4e575652)
 #define STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION  1
+#define STREAM_COUNT_WINDOW_DEF_FRAME_MAGIC         UINT32_C(0x4e574357)
+#define STREAM_COUNT_WINDOW_DEF_FRAME_VERSION       1
 
 typedef enum EStreamRunnerFetchType {
   STREAM_RUNNER_FETCH_LEGACY = 0,
@@ -2141,6 +2143,12 @@ typedef struct SSTriggerCalcRequest {
   uint64_t progressStepId;        // no serialize
   uint64_t progressRequestToken;  // no serialize
   SStreamManualRecalcAttemptId manualAttempt;         // no serialize
+  int64_t firstCalcDispatchMonoUs;  // no serialize; first attempt of this admission round
+  int64_t lastCalcDispatchMonoUs;   // no serialize; excludes the final Runner execution interval
+  uint32_t calcAdmissionRejects;    // no serialize; INPUTQ_FULL responses for this round
+  int64_t timeAlignStartMonoUs;     // no serialize; set after the SNode writer slot is acquired
+  uint32_t calcAdmissionReportedRejects;  // no serialize; reject count already present in prior samples
+  int64_t countWindowSize;          // Trigger definition; serialized only when batch execution is enabled
 } SSTriggerCalcRequest;
 
 int32_t tSerializeSTriggerCalcRequest(void* buf, int32_t bufLen, const SSTriggerCalcRequest* pReq);

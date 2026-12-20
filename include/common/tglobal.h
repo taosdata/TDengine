@@ -436,6 +436,12 @@ extern int32_t tsStreamTriggerMaxPendingParams;
 // STREAM_CALC_REQ_MAX_WIN_NUM; TIME_ALIGN uses this smaller bound to keep one request from
 // occupying an SNode result-writer slot for an unbounded number of windows.
 extern int32_t tsStreamTimeAlignCalcMaxWindows;
+// Reuse a bounded scan/alignment segment only when both Trigger and Runner enable it.
+// Disabled by default; old or ineligible peers retain the legacy per-window path.
+extern bool    tsStreamTimeAlignBatchExec;
+// Emit samples for top-level single-group non-notify-only TIME_ALIGN requests (external windows excluded),
+// plus Trigger admission records.
+extern bool    tsStreamPerfLogEnabled;
 // Per realtime-context high watermark for pending WAL metas; 0 = unlimited. Lowering it bounds
 // the meta object pool capacity (read-ahead backpressure).
 extern int32_t tsStreamTriggerMaxMetas;
@@ -443,7 +449,6 @@ extern int32_t tsStreamTriggerMaxMetas;
 // shrunk directly to its minimum capacity. 0 disables the idle shrink.
 extern int32_t tsStreamTriggerMetaPoolIdleTtlMs;
 extern int64_t tsStreamBufferSizeBytes;
-extern bool    tsStreamPerfLogEnabled;
 extern bool    tsFilterScalarMode;
 extern int32_t tsPQSortMemThreshold;
 extern int32_t tsStreamNotifyMessageSize;
