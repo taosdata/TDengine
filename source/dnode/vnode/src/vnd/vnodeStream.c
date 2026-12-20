@@ -8979,6 +8979,18 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
   pFetchOwner = sStreamReaderCalcInfo;
   pReaderTask = (SStreamReaderTask*)sStreamReaderCalcInfo->pTask;
   pTask = pReaderTask;
+  if ((stDebugFlag & DEBUG_TRACE) != 0 && req.pStRtFuncInfo->pStreamPesudoFuncVals != NULL) {
+    const SSTriggerCalcParam* pParam =
+        taosArrayGet(req.pStRtFuncInfo->pStreamPesudoFuncVals, req.pStRtFuncInfo->curIdx);
+    if (pParam != NULL) {
+      ST_TASK_TLOG("record=time_align_reader_fetch vgId=%d reader_task_id=%" PRIx64
+                   " reset=%d window_count=%d window_index=%d "
+                   "range_skey=%" PRId64 " range_ekey=%" PRId64,
+                   TD_VID(pVnode), pReaderTask->task.taskId, req.reset,
+                   (int32_t)taosArrayGetSize(req.pStRtFuncInfo->pStreamPesudoFuncVals),
+                   req.pStRtFuncInfo->curIdx, pParam->wstart, pParam->wend);
+    }
+  }
   bool readerFetch = req.pStRtFuncInfo->isMultiGroupCalc && req.pOpParam == NULL &&
                      (req.readerDimensionBatch || req.pStRtFuncInfo->curGrpRead != NULL);
   bool continuation =
@@ -9189,6 +9201,16 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
   setTaskScalarExtraInfo(sStreamReaderCalcInfo->pTaskInfo);
   code = qExecTaskOpt(sStreamReaderCalcInfo->pTaskInfo, pResList, &ts, &hasNext, NULL, req.pOpParam != NULL);
   STREAM_CHECK_RET_GOTO(code);
+  if ((stDebugFlag & DEBUG_TRACE) != 0) {
+    uint64_t responseRows = 0;
+    for (int32_t i = 0; i < taosArrayGetSize(pResList); ++i) {
+      SSDataBlock* pBlock = taosArrayGetP(pResList, i);
+      if (pBlock != NULL) responseRows += pBlock->info.rows;
+    }
+    ST_TASK_TLOG("record=time_align_reader_fetch_result reader_task_id=%" PRIx64
+                 " reset=%d response_rows=%" PRIu64 " has_next=%d",
+                 pReaderTask->task.taskId, req.reset, responseRows, hasNext);
+  }
   stReaderRecordFetchResult(sStreamReaderCalcInfo, hasNext);
 
   for(size_t i = 0; i < taosArrayGetSize(pResList); i++){

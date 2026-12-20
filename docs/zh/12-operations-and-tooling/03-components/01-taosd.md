@@ -2632,6 +2632,24 @@ ALTER ALL DNODES 'snapshotMediumOnIncomplete' '1';
 - 动态修改：支持
 - 支持版本：从 `v3.4.4.8` 版本开始引入
 
+#### streamTimeAlignBatchExec
+
+- 说明：是否在同一 Runner 请求内复用合格连续窗口的来源扫描、对齐游标和 PREV 状态；每个窗口仍独立计算、输出和通知，不合格计划自动使用原逐窗口路径
+- 类型：布尔值
+- 默认值：0
+- 参数类型：局部配置参数
+- 动态修改：支持；仅影响新建立的共享窗口段
+- 支持版本：从 `v3.5.0.0` 版本开始引入
+
+#### streamPerfLogEnabled
+
+- 说明：是否记录 `TIME_ALIGN` 结构化性能样本。顶层、单组、非仅通知且不使用外部窗口的 Runner 请求完成时记录 `time_align_request`，用于分析来源读取、计算和重置开销；Trigger 在计算准入或重试结束时按轮次记录 `time_align_admission`。仅在计算查询中使用 `TIME_ALIGN`，但不满足上述 Runner 条件时，不保证产生请求样本
+- 类型：布尔值
+- 默认值：0
+- 参数类型：局部配置参数
+- 动态修改：支持
+- 支持版本：从 `v3.5.0.0` 版本开始引入
+
 ### 日志相关
 
 #### logDir

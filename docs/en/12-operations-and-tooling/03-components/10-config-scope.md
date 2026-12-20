@@ -177,6 +177,8 @@ This document compares the configuration parameters of taosd (server-side) and t
 | streamNotifyParamPoolSize | taosd | Total capacity of the async notification pending-item object pool shared by all streams |
 | streamTriggerMaxPendingParams | taosd | Soft upper bound (count) of pending calculation parameters; atomic admission of a `TIME_ALIGN` `MAX_DELAY` due round may temporarily exceed it |
 | `streamTimeAlignCalcMaxWindows` | taosd | For non-`PERIOD` calculation requests whose trigger plan uses `TIME_ALIGN`, including nested-window trigger plans, maximum windows in one request; the effective value is capped by the protocol limit 40960, default 512 |
+| `streamTimeAlignBatchExec` | taosd | Controls request-local reuse of scans and PREV state for eligible consecutive windows when both Trigger and target Runner enable it; default 0 and applies only when a new reuse segment is selected |
+| `streamPerfLogEnabled` | taosd | Controls TIME_ALIGN samples: `time_align_request` for completed top-level, single-group, non-notify-only, non-external-window Runner requests and `time_align_admission` for Trigger admission or retry completion by round; calculation-only TIME_ALIGN use does not guarantee a request sample when these conditions are not met; default 0 |
 | **Log Related** | | |
 | logDir | both | Log file directory, operational logs will be written to this directory |
 | minimalLogDirGB | both | Stops writing logs when the available space on the disk where the log folder is located is less than this value |

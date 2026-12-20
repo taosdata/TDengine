@@ -27,6 +27,7 @@
 #include "query.h"
 #include "querynodes.h"
 #include "querytask.h"
+#include "streamTimeAlignBatch.h"
 #include "systable.h"
 #include "tarray.h"
 #include "tcompare.h"
@@ -7381,6 +7382,12 @@ int32_t virtualTableScanGetNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
       pVtbScan->lastTableIdx = pVtbScan->curTableIdx;
       break;
     } else {
+      if (pVtbScanOp->pTaskInfo->timeAlignBatchActive && virtualScanTimeAlignBatchHasCarry(pVtbScanOp)) {
+        // The aligned host finished only the current point window. Its NULL is
+        // a window boundary, not EOF for this virtual table or the shared scan.
+        pVtbScan->lastTableIdx = pVtbScan->curTableIdx;
+        break;
+      }
       // no result, read next table.
       pVtbScan->curTableIdx++;
       if (pVtbScan->isSuperTable) {

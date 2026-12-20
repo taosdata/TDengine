@@ -184,6 +184,19 @@ class ScopedTimeAlignCalcMaxWindows {
   int32_t previous_;
 };
 
+class ScopedTimeAlignBatchExec {
+ public:
+  explicit ScopedTimeAlignBatchExec(bool enabled)
+      : previous_(atomic_load_8((int8_t volatile*)&tsStreamTimeAlignBatchExec)) {
+    atomic_store_8((int8_t volatile*)&tsStreamTimeAlignBatchExec, enabled);
+  }
+
+  ~ScopedTimeAlignBatchExec() { atomic_store_8((int8_t volatile*)&tsStreamTimeAlignBatchExec, previous_); }
+
+ private:
+  int8_t previous_;
+};
+
 class ScopedStreamPendingParamLimit {
  public:
   explicit ScopedStreamPendingParamLimit(int32_t limit)
@@ -8791,7 +8804,50 @@ static void verifyFinalAlignedCalcAcknowledgesOnlyTheDrainedWalPage(bool repairP
   harness.cleanupCalcAttemptTransport(0);
 }
 
+static std::vector<std::string> gCalcAdmissionLogs;
+
+static void captureCalcAdmissionLog(const char*, int32_t, int32_t, const char* format, ...) {
+  char    buffer[4096] = {0};
+  va_list args;
+  va_start(args, format);
+  int32_t len = vsnprintf(buffer, sizeof(buffer), format, args);
+  va_end(args);
+  if (len >= 0 && len < sizeof(buffer)) gCalcAdmissionLogs.emplace_back(buffer);
+}
+
+class ScopedCalcAdmissionLogCapture {
+ public:
+  ScopedCalcAdmissionLogCapture()
+      : previousDebugFlag_(stDebugFlag),
+        previousPerfLogEnabled_(atomic_load_8((int8_t volatile*)&tsStreamPerfLogEnabled)) {
+    gCalcAdmissionLogs.clear();
+    stub_.set(taosPrintLog, captureCalcAdmissionLog);
+    stDebugFlag = previousDebugFlag_ | DEBUG_DEBUG | DEBUG_FILE;
+    atomic_store_8((int8_t volatile*)&tsStreamPerfLogEnabled, 1);
+  }
+
+  ~ScopedCalcAdmissionLogCapture() {
+    stDebugFlag = previousDebugFlag_;
+    atomic_store_8((int8_t volatile*)&tsStreamPerfLogEnabled, previousPerfLogEnabled_);
+    gCalcAdmissionLogs.clear();
+  }
+
+ private:
+  Stub    stub_;
+  int32_t previousDebugFlag_;
+  int8_t  previousPerfLogEnabled_;
+};
+
+static std::vector<std::string> calcAdmissionRecords() {
+  std::vector<std::string> records;
+  for (const auto& line : gCalcAdmissionLogs) {
+    if (line.find("record=time_align_admission") != std::string::npos) records.push_back(line);
+  }
+  return records;
+}
+
 TEST_F(StreamNestedRecoveryTest, BusyResultWriterRetriesSameCalcSlotOnTimer) {
+  ScopedCalcAdmissionLogCapture logCapture;
   RealtimePipelineHarness harness;
   ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
                            STRIGGER_EVENT_WINDOW_NONE, 0, 1, true));
@@ -8816,9 +8872,252 @@ TEST_F(StreamNestedRecoveryTest, BusyResultWriterRetriesSameCalcSlotOnTimer) {
   EXPECT_EQ(harness.calcAttempt(0)->pooledRequestAddress, harness.calcAttempt(1)->pooledRequestAddress);
   EXPECT_EQ(harness.calcAttempt(0)->decoded.resultAdmission.roundId,
             harness.calcAttempt(1)->decoded.resultAdmission.roundId);
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(1, TSDB_CODE_STREAM_INPUTQ_FULL));
+  ASSERT_EQ(0, harness.dispatchSerializedRealtimeRetryCode());
+  gRealtimePipelineClockNs += 3000 * NANOSECOND_PER_MSEC;
+  ASSERT_EQ(0, harness.dispatchSerializedRealtimeRetryCode());
+  ASSERT_EQ(3, harness.calcAttemptCount());
+  EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED,
+            harness.dispatchCalcAttempt(2, TSDB_CODE_STREAM_EXEC_CANCELLED));
+  auto records = calcAdmissionRecords();
+  ASSERT_EQ(1, records.size());
+  EXPECT_NE(std::string::npos,
+            records[0].find("code=" + std::to_string(TSDB_CODE_STREAM_EXEC_CANCELLED)));
+  EXPECT_NE(std::string::npos, records[0].find("reject_count=2"));
+  harness.cleanupCalcAttemptTransport(0);
+  harness.cleanupCalcAttemptTransport(1);
+  harness.cleanupCalcAttemptTransport(2);
+}
+
+TEST_F(StreamNestedRecoveryTest, OldRunnerRejectionRetriesWithoutCountWindowDefinition) {
+  ScopedTimeAlignBatchExec batchExec(true);
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions =
+      (harness.task()->addOptions | STREAM_OPTION_TIME_ALIGN) & ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+  harness.task()->triggerType = STREAM_TRIGGER_COUNT;
+  harness.task()->windowCount = 1;
+  harness.task()->windowSliding = 1;
+  harness.task()->stbPartByTbname = true;
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(
+      harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000, 42, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+
+  // Emulate the old peer's pre-task INVALID_MSG response to the optional frame.
+  auto* initial = harness.calcAttempt(0);
+  ASSERT_NE(nullptr, initial->pooledRequest());
+  ASSERT_EQ(2, taosArrayGetSize(initial->decoded.params));
+  EXPECT_EQ(1, initial->decoded.countWindowSize);
+  gRealtimePipelineClockNs = taosGetMonoTimestampNs();
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(0, TSDB_CODE_INVALID_MSG));
+  ASSERT_EQ(0, harness.dispatchSerializedRealtimeRetryCode());
+  EXPECT_EQ(1, harness.calcAttemptCount());
+
+  gRealtimePipelineClockNs += 1000 * NANOSECOND_PER_MSEC;
+  ASSERT_EQ(0, harness.dispatchSerializedRealtimeRetryCode());
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  auto* retry = harness.calcAttempt(1);
+  EXPECT_EQ(initial->pooledRequestAddress, retry->pooledRequestAddress);
+  EXPECT_EQ(0, retry->decoded.countWindowSize);
+  ASSERT_NE(nullptr, retry->pooledRequest());
+  EXPECT_TRUE(reinterpret_cast<SSTriggerCalcSlot*>(retry->pooledRequest())->countWindowDefUnsupported);
   EXPECT_EQ(0, harness.dispatchCalcAttempt(1, TSDB_CODE_SUCCESS));
   harness.cleanupCalcAttemptTransport(0);
   harness.cleanupCalcAttemptTransport(1);
+}
+
+TEST_F(StreamNestedRecoveryTest, RedeployRetryReplaysRequestWithoutSyntheticProgress) {
+  ScopedTimeAlignBatchExec batchExec(true);
+  ScopedCalcAdmissionLogCapture logCapture;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions =
+      (harness.task()->addOptions | STREAM_OPTION_TIME_ALIGN) & ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+  harness.task()->triggerType = STREAM_TRIGGER_COUNT;
+  harness.task()->windowCount = harness.task()->windowSliding = 1;
+  harness.task()->stbPartByTbname = true;
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(
+      harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000, 42, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  auto* initial = harness.calcAttempt(0);
+  ASSERT_EQ(2, taosArrayGetSize(initial->decoded.params));
+  EXPECT_EQ(1, initial->decoded.countWindowSize);
+  gRealtimePipelineClockNs = taosGetMonoTimestampNs();
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(0, TSDB_CODE_STREAM_INPUTQ_FULL));
+  ASSERT_EQ(0, harness.dispatchSerializedRealtimeRetryCode());
+  gRealtimePipelineClockNs += 1000 * NANOSECOND_PER_MSEC;
+  ASSERT_EQ(0, harness.dispatchSerializedRealtimeRetryCode());
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(1, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY));
+  gRealtimePipelineClockNs += 3000 * NANOSECOND_PER_MSEC;
+  ASSERT_EQ(0, harness.dispatchSerializedRealtimeRetryCode());
+  ASSERT_EQ(3, harness.calcAttemptCount());
+  auto* retry = harness.calcAttempt(2);
+  EXPECT_EQ(0, retry->decoded.vtableCompletedWins);
+  ASSERT_EQ(2, taosArrayGetSize(retry->decoded.params));
+  for (int32_t i = 0; i < 2; ++i) {
+    auto* before = static_cast<const SSTriggerCalcParam*>(taosArrayGet(initial->decoded.params, i));
+    auto* after = static_cast<const SSTriggerCalcParam*>(taosArrayGet(retry->decoded.params, i));
+    EXPECT_EQ(before->wstart, after->wstart);
+    EXPECT_EQ(before->wend, after->wend);
+  }
+  EXPECT_EQ(0, harness.dispatchCalcAttempt(2, TSDB_CODE_SUCCESS));
+  auto records = calcAdmissionRecords();
+  ASSERT_EQ(1, records.size());
+  EXPECT_NE(std::string::npos, records[0].find("code=0"));
+  EXPECT_NE(std::string::npos, records[0].find("reject_count=1"));
+  harness.cleanupCalcAttemptTransport(0);
+  harness.cleanupCalcAttemptTransport(1);
+  harness.cleanupCalcAttemptTransport(2);
+}
+
+TEST_F(StreamNestedRecoveryTest, InvalidRedeployProgressDoesNotChangePeerCapability) {
+  ScopedTimeAlignBatchExec batchExec(true);
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions =
+      (harness.task()->addOptions | STREAM_OPTION_TIME_ALIGN) & ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+  harness.task()->triggerType = STREAM_TRIGGER_COUNT;
+  harness.task()->windowCount = harness.task()->windowSliding = 1;
+  harness.task()->stbPartByTbname = true;
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(
+      harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000, 42, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  auto* initial = harness.calcAttempt(0);
+  ASSERT_NE(nullptr, initial->pooledRequest());
+  EXPECT_EQ(1, initial->decoded.countWindowSize);
+
+  SSTriggerCalcResponse progress = {};
+  progress.vtableCompletedWins = 1;
+  const int32_t len = tSerializeSTriggerCalcResponse(nullptr, 0, &progress);
+  ASSERT_GT(len, 8);
+  std::vector<uint8_t> payload(len);
+  ASSERT_EQ(len, tSerializeSTriggerCalcResponse(payload.data(), len, &progress));
+  payload[8] ^= 0xff;  // Unsupported tail-frame version, not an old Runner rejection.
+  SRpcMsg response = {};
+  response.msgType = TDMT_STREAM_TRIGGER_CALC_RSP;
+  response.code = TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY;
+  response.pCont = payload.data();
+  response.contLen = len;
+  response.info.ahandle = initial->pSendInfo;
+  int64_t errorTaskId = 0;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, stTriggerTaskProcessRsp(&harness.task()->task, &response, &errorTaskId));
+  EXPECT_EQ(1, harness.calcAttemptCount());
+  EXPECT_FALSE(reinterpret_cast<SSTriggerCalcSlot*>(initial->pooledRequest())->countWindowDefUnsupported);
+  initial->responseDispatched = true;
+  harness.cleanupCalcAttemptTransport(0);
+}
+
+TEST_F(StreamNestedRecoveryTest, SingleWindowInvalidMessageDoesNotDisableDefinition) {
+  ScopedTimeAlignBatchExec batchExec(true);
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions =
+      (harness.task()->addOptions | STREAM_OPTION_TIME_ALIGN) & ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+  harness.task()->triggerType = STREAM_TRIGGER_COUNT;
+  harness.task()->windowCount = 1;
+  harness.task()->windowSliding = 1;
+  harness.task()->stbPartByTbname = true;
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(
+      harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000, 42, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005}, {2}, 3}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  auto* initial = harness.calcAttempt(0);
+  ASSERT_EQ(1, taosArrayGetSize(initial->decoded.params));
+  EXPECT_EQ(0, initial->decoded.countWindowSize);
+  ASSERT_NE(nullptr, initial->pooledRequest());
+  EXPECT_EQ(0, initial->pooledRequest()->countWindowSize);
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, harness.dispatchCalcAttempt(0, TSDB_CODE_INVALID_MSG));
+  EXPECT_EQ(1, harness.calcAttemptCount());
+  EXPECT_FALSE(reinterpret_cast<SSTriggerCalcSlot*>(initial->pooledRequest())->countWindowDefUnsupported);
+  harness.cleanupCalcAttemptTransport(0);
+}
+
+TEST_F(StreamNestedRecoveryTest, RestartedRoundIgnoresLateOldRunnerRejection) {
+  ScopedTimeAlignBatchExec batchExec(true);
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, true));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions =
+      (harness.task()->addOptions | STREAM_OPTION_TIME_ALIGN) & ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+  harness.task()->triggerType = STREAM_TRIGGER_COUNT;
+  harness.task()->windowCount = 1;
+  harness.task()->windowSliding = 1;
+  harness.task()->stbPartByTbname = true;
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(
+      harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000, 42, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+  SSTriggerCalcRequest* requests[2] = {};
+  SSTriggerAHandle handles[2] = {};
+  SMsgSendInfo sendInfos[2] = {};
+  for (int32_t i = 0; i < 2; ++i) {
+    ASSERT_EQ(0, stTriggerTaskAcquireRequest(harness.task(), harness.context()->sessionId, 42 + i, &requests[i]));
+    ASSERT_NE(nullptr, requests[i]);
+    requests[i]->countWindowSize = 1;
+    ASSERT_EQ(0, stTestStampResultAdmission(harness.task(), requests[i]));
+    handles[i].param = requests[i];
+    handles[i].sessionId = requests[i]->sessionId;
+    handles[i].timeAlignRound = requests[i]->resultAdmission.roundId;
+    sendInfos[i].param = &handles[i];
+    sendInfos[i].requestObjRefId = reinterpret_cast<SSTriggerCalcSlot*>(requests[i])->generation;
+  }
+  auto respond = [&](int32_t index, int32_t responseCode) {
+    SRpcMsg response = {.msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .code = responseCode};
+    response.info.ahandle = &sendInfos[index];
+    int64_t errorTaskId = 0;
+    return stTriggerTaskProcessRsp(&harness.task()->task, &response, &errorTaskId);
+  };
+  SRpcHandleInfo reply = {};
+  ASSERT_EQ(0, stTriggerTaskValidateResult(&harness.task()->task, &requests[0]->resultAdmission, &reply));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, TSDB_CODE_STREAM_NO_CONTEXT));
+  ASSERT_TRUE(harness.context()->timeAlignRestart);
+  ASSERT_EQ(0U, harness.context()->timeAlignRound);
+  auto* lateSlot = reinterpret_cast<SSTriggerCalcSlot*>(requests[1]);
+  const uint64_t lateGeneration = lateSlot->generation;
+  int64_t* running = static_cast<int64_t*>(tSimpleHashGet(harness.task()->pSessionRunning, &requests[1]->sessionId,
+                                                           sizeof(requests[1]->sessionId)));
+  ASSERT_NE(nullptr, running);
+  const int64_t runningBefore = *running;
+  ASSERT_EQ(0, respond(1, TSDB_CODE_INVALID_MSG));
+  EXPECT_GT(lateSlot->generation, lateGeneration);
+  EXPECT_EQ(0, lateSlot->vtableRetryAtMs);
+  EXPECT_EQ(runningBefore - 1, *running);
+  EXPECT_NE(STREAM_STATUS_FAILED, harness.task()->task.status);
+  gRealtimePipelineClockNs = taosGetMonoTimestampNs();
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  gRealtimePipelineClockNs += 1000 * NANOSECOND_PER_MSEC;
+  ASSERT_EQ(0, harness.dispatchSerializedRealtimeRetryCode());
+  EXPECT_EQ(0, harness.calcAttemptCount());
 }
 
 TEST_F(StreamNestedRecoveryTest, FinalAlignedCalcAcknowledgesOnlyTheDrainedWalPage) {
@@ -56086,6 +56385,57 @@ class StreamTriggerManualRecalcTransactionTest : public ::testing::Test {
   const int64_t             uid_ = 1001;
   const int64_t             gid_ = 42;
 };
+
+TEST(StreamTimeAlignHistoryRound, ManualHistoryOmitsCountWindowDefinition) {
+  ScopedTimeAlignBatchExec batchExec(true);
+  struct Case {
+    bool manual;
+    bool historyBackfill;
+    int32_t expectedCountWindowSize;
+  };
+  for (const auto& test : {Case{false, true, 1}, Case{true, true, 0}, Case{false, false, 0}}) {
+    NestedHistoryHarness harness;
+    ASSERT_TRUE(harness.deployVirtual(NestedHistoryHarness::kScanStart, false, false));
+    auto* task = harness.task();
+    task->addOptions = (task->addOptions | STREAM_OPTION_TIME_ALIGN) & ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+    task->triggerType = STREAM_TRIGGER_COUNT;
+    task->windowCount = task->windowSliding = 1;
+    task->stbPartByTbname = true;
+    SSTriggerHistoryContext history = {};
+    history.pTask = task;
+    history.sessionId = NestedHistoryHarness::kHistorySession;
+    history.isHistory = test.historyBackfill;
+    auto* priorHistory = task->pHistoryContext;
+    task->pHistoryContext = &history;
+    SSTriggerRecalcRequest manualRequest = {};
+    history.pManualRecalcRequest = test.manual ? &manualRequest : nullptr;
+    struct RestoreHistory {
+      SStreamTriggerTask*       task;
+      SSTriggerHistoryContext* prior;
+      ~RestoreHistory() { task->pHistoryContext = prior; }
+    } restore{task, priorHistory};
+
+    SSTriggerCalcRequest* request = nullptr;
+    ASSERT_EQ(0, stTriggerTaskAcquireRequest(task, NestedHistoryHarness::kHistorySession,
+                                             NestedHistoryHarness::kGid, &request));
+    ASSERT_NE(nullptr, request);
+    for (int32_t i = 0; i < 2; ++i) {
+      SSTriggerCalcParam param = {};
+      param.wstart = param.wend = 1000 + i;
+      ASSERT_NE(nullptr, taosArrayPush(request->params, &param));
+    }
+    const int32_t len = tSerializeSTriggerCalcRequest(nullptr, 0, request);
+    ASSERT_GT(len, 0);
+    std::vector<uint8_t> payload(len);
+    ASSERT_EQ(len, tSerializeSTriggerCalcRequest(payload.data(), len, request));
+    SSTriggerCalcRequest decoded = {};
+    ASSERT_EQ(0, tDeserializeSTriggerCalcRequest(payload.data(), len, &decoded));
+    EXPECT_EQ(test.expectedCountWindowSize, decoded.countWindowSize);
+    EXPECT_EQ(2, taosArrayGetSize(decoded.params));
+    tDestroySTriggerCalcRequest(&decoded);
+    ASSERT_EQ(0, stTriggerTaskReleaseRequest(task, &request, true));
+  }
+}
 
 TEST(StreamTimeAlignHistoryRound, HandoffReusesFrozenReaderVersionsAndOrderedSourceListsAcrossPages) {
   constexpr int readers = 128;
