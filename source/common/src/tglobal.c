@@ -585,6 +585,7 @@ char    tsUdfdLdLibPath[512] = "";
 bool    tsDisableStream = false;
 int32_t tsStreamBufferSize = 0;       // MB
 int32_t tsStreamTriggerMaxPendingParams = 1 * 1024 * 1024;
+int32_t tsStreamTimeAlignCalcMaxWindows = 512;
 int32_t tsStreamTriggerMaxMetas = 32768;              // per realtime context; 0 = unlimited
 int32_t tsStreamTriggerMetaPoolIdleTtlMs = 10000;     // empty meta pool idle TTL before shrinking to min
 int64_t tsStreamBufferSizeBytes = 0;  // bytes
@@ -1376,6 +1377,8 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamBufferSize", tsStreamBufferSize, 128, INT32_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL,CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMaxPendingParams", tsStreamTriggerMaxPendingParams, 1, INT32_MAX,
                                CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTimeAlignCalcMaxWindows", tsStreamTimeAlignCalcMaxWindows, 1,
+                               INT32_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMaxMetas", tsStreamTriggerMaxMetas, 0, INT32_MAX, CFG_SCOPE_SERVER,
                                CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMetaPoolIdleTtlMs", tsStreamTriggerMetaPoolIdleTtlMs, 0, 3600000,
@@ -2734,6 +2737,9 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
   uDebug("stream trigger pending parameter high watermark configured, streamTriggerMaxPendingParams:%d",
          tsStreamTriggerMaxPendingParams);
 
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTimeAlignCalcMaxWindows");
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, pItem->i32);
+
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTriggerMaxMetas");
   atomic_store_32(&tsStreamTriggerMaxMetas, pItem->i32);
 
@@ -3766,6 +3772,13 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
   if (strcasecmp(name, "streamBufferSize") == 0) {
     tsStreamBufferSize = pItem->i32;
     atomic_store_64(&tsStreamBufferSizeBytes, tsStreamBufferSize * 1048576);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamTimeAlignCalcMaxWindows") == 0) {
+    int32_t oldValue = atomic_load_32(&tsStreamTimeAlignCalcMaxWindows);
+    atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, pItem->i32);
+    uInfo("%s set from %d to %d", name, oldValue, pItem->i32);
     goto _exit;
   }
 

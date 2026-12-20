@@ -2121,6 +2121,7 @@ typedef struct SSTriggerCalcRequest {
 
   // The following fields are not serialized
   int32_t assembledParamCount;  // only used by the trigger task
+  int32_t calcBatchLimit;       // TIME_ALIGN batch cap frozen when the Trigger acquires the request
 
   // The following fields are only used by the runner task
   bool    brandNew;   // no serialize
@@ -2184,6 +2185,7 @@ typedef enum ESTriggerCtrlType {
   STRIGGER_CTRL_READER_BOUND = 7,
   STRIGGER_CTRL_HISTORY_PULL_RETRY = 8,
   STRIGGER_CTRL_HISTORY_WAKE = 9,
+  STRIGGER_CTRL_HISTORY_ALIGN_FALLBACK = 10,
 } ESTriggerCtrlType;
 
 typedef enum {

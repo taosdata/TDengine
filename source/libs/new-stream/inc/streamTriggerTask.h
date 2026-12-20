@@ -186,6 +186,10 @@ typedef struct SSTriggerWindow {
   bool        stateZeroPending;
 } SSTriggerWindow;
 
+typedef struct SSTriggerRepairDueWindow {
+  SSTriggerWindow window;
+} SSTriggerRepairDueWindow;
+
 typedef struct SSTriggerPrevWindowSnapshot {
   STimeWindow range;
   STimeWindow prevWindow;  // INT64_MIN marks an event with no predecessor
@@ -420,11 +424,37 @@ typedef struct SSTriggerRealtimeGroup {
   SArray *pStateReplayClocks;
   bool stateReplayValidated;
 
+  // Fixed MAX_DELAY cutoff while a TIME_ALIGN round is drained across capped requests.
+  // Store a stable object-pool node index instead of a window pointer so growing the shared
+  // window pool cannot invalidate the cursor. Live-window mutations advance the generation
+  // and restart the cursor once without requiring every batch to rescan processed windows.
+  int64_t  maxDelayRoundCutoff;
+  int64_t  maxDelayRoundDelayNs;
+  int64_t  maxDelayRoundNextIdx;
+  uint64_t windowsGeneration;
+  uint64_t maxDelayRoundWindowsGeneration;
+  bool     hasMaxDelayRound;
+  // Cache the earliest delay deadline from a complete scan, invalidated by window generation or delay changes.
+  int64_t  maxDelayScanEarliest;
+  int64_t  maxDelayScanDelayNs;
+  uint64_t maxDelayScanWindowsGeneration;
+  bool     maxDelayScanValid;
+  // A due window remains owed while its predecessor repair is pending.
+  bool     maxDelayRepairDue;
+  SArray  *pMaxDelayRepairWindows;
+  bool     maxDelayRepairPrefixPending;
+  // Admit at most one MAX_DELAY round between input polls.
+  bool     maxDelayAwaitingInput;
+  int64_t  maxDelayInputBarrierDeadline;
+  bool     nestedCollectedInRound;
   int64_t  nextExecTime;  // used for max delay and batch window mode
   HeapNode heapNode;      // used for max delay and batch window mode
+  bool     inMaxDelayHeap;
   int64_t  nestedCalcDeadline;
   int64_t  nestedPendingParamCount;
   bool     nestedCalcIndexed;
+  int64_t  nestedLeafDeadline;
+  bool     nestedLeafDeadlineValid;
   HeapNode nestedCalcHeapNode;
 
   // Idle trigger fields
@@ -490,6 +520,7 @@ typedef struct SSTriggerHistoryGroup {
   int64_t            prevParentWinStart;        // for event window trigger with parent windows
   bool               pendingWinOpen;            // for event window trigger and state window trigger
   SSTriggerCalcParam pendingWinParam;           // for event window trigger and state window trigger
+  bool               calcChecked;                // current history step already checked for this group
   HeapNode           heapNode;
   bool               inMaxDelayHeap;
 
@@ -1010,6 +1041,8 @@ struct SSTriggerRealtimeContext {
   Heap                   *pMaxDelayHeap;
   Heap                   *pNestedCalcHeap;
   int64_t                 nestedPendingParamCount;
+  int32_t                 maxDelayAwaitingInputCount;
+  bool                    nestedDueCollectionPending;
   SSTriggerRealtimeGroup *pMinGroup;
   SArray                 *groupsToDelete;
   SSHashObj              *pGroupColVals;  // SSHashObj<gid, SArray<SStreamGroupValue>*>
@@ -1226,7 +1259,6 @@ typedef struct SSTriggerHistoryContext {
 
   // these fields are shared by all groups and do not need to be destroyed
   bool                    reenterCheck;
-  int64_t                 checkedGroupGid;
   int32_t                 tbIter;
   SSTriggerVirtTableInfo *pCurVirTable;   // only for virtual tables
   SSTriggerTableMeta     *pCurTableMeta;  // only for non-virtual tables
@@ -1586,6 +1618,7 @@ typedef struct SStreamTriggerTask {
   int64_t                   historyPullRetryWakeId;
   int64_t                   historyWakeId;
   int64_t                   recalcWakeIds[STREAM_TRIGGER_RECALC_SESSIONS];
+  int64_t                   historyAlignFallbackWakeId;
   char                     *streamName;
   uint64_t                  nestedRecoveryGeneration;
   int32_t                   nestedRecoveryError;

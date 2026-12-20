@@ -1977,7 +1977,7 @@ static void stRealtimeContextTrimClearedBuffers(
 // Clear metadatas that have been checked
 static void stRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup);
 // Retrieve pending calc params from the group
-static int32_t stRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup *pGroup);
+static int32_t stRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup *pGroup, int64_t dispatchThrough);
 static bool    stRealtimeGroupResolveInternalWalVgId(SSTriggerRealtimeGroup *pGroup, int32_t *pVgId);
 static int32_t stTriggerTaskInitCalcRequestGroup(SSTriggerCalcRequest *pReq, int64_t gid, bool createTable,
                                                  SSTriggerGroupCalcInfo **ppGroup);
@@ -2206,6 +2206,13 @@ static int32_t stHistoryContextCompleteOpenRepair(SSTriggerHistoryContext *pCont
 static int32_t stHistoryContextRetryStateOpen(SSTriggerHistoryContext *pContext);
 // Update the next execution time of the group and add into the heap if needed
 static int32_t stRealtimeGroupUpdateExecTime(SSTriggerRealtimeGroup *pGroup, int64_t now, bool enterHeap);
+static int32_t stRealtimeGroupUpdateExecTimePreservingLeaf(SSTriggerRealtimeGroup *pGroup, int64_t now,
+                                                           bool enterHeap);
+static int64_t stRealtimeGroupNestedLeafDeadline(SSTriggerRealtimeGroup *pGroup);
+static void    stRealtimeGroupNoteMaxDelayOutputDrained(SSTriggerRealtimeGroup *pGroup, bool hadPending,
+                                                        int64_t now);
+static bool    stRealtimeGroupHasPendingParams(const SSTriggerRealtimeGroup *pGroup);
+static void    stRealtimeGroupKeepDueDeadline(SSTriggerRealtimeGroup *pGroup, int64_t deadline, int64_t now);
 static int32_t stRealtimeGroupSwitchTreePath(SSTriggerRealtimeGroup *pGroup, int32_t targetLeaf,
                                              const SSDataBlock *pDataBlock, int32_t rowIdx, TSKEY closeTs, TSKEY openTs,
                                              int64_t openRowsBeforeCurrent, bool closeAll);
@@ -2668,6 +2675,7 @@ typedef enum {
   STREAM_TRIGGER_WAIT_WAL_CHECKPOINT,
   STREAM_TRIGGER_WAIT_GROUP_COL_RETRY,
   STREAM_TRIGGER_WAIT_PULL_RETRY,
+  STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK,
 } EStreamTriggerWaitReason;
 
 typedef struct StreamTriggerWaitInfo {
@@ -4590,8 +4598,9 @@ static void stTriggerTaskCancelHistoryWake(SStreamTriggerTask *pTask, int64_t se
   taosMemoryFree(node);
 }
 
-static int32_t stTriggerTaskAddWait(SStreamTriggerTask *pTask, int64_t sessionId, int64_t resumeTime,
-                                    EStreamTriggerWaitReason reason, int64_t walWindowDeadline) {
+static int32_t stTriggerTaskAddWaitInternal(SStreamTriggerTask *pTask, int64_t sessionId, int64_t resumeTime,
+                                            EStreamTriggerWaitReason reason, int64_t walWindowDeadline,
+                                            bool coalesce) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
 
@@ -4607,6 +4616,7 @@ static int32_t stTriggerTaskAddWait(SStreamTriggerTask *pTask, int64_t sessionId
   if (reason == STREAM_TRIGGER_WAIT_WAL_CHECKPOINT) wakeId = &pTask->walCheckpointWakeId;
   if (reason == STREAM_TRIGGER_WAIT_PULL_RETRY && sessionId == STREAM_TRIGGER_HISTORY_SESSIONID)
     wakeId = &pTask->historyPullRetryWakeId;
+  if (reason == STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK) wakeId = &pTask->historyAlignFallbackWakeId;
   if (reason == STREAM_TRIGGER_WAIT_GROUP_COL_RETRY) wakeId = &pTask->pRealtimeContext->calcGroupValueWakeId;
   if (reason == STREAM_TRIGGER_WAIT_GENERIC) wakeId = stTriggerTaskHistoryWakeId(pTask, sessionId);
   taosWLockLatch(&gStreamTriggerWaitLatch);
@@ -4618,8 +4628,9 @@ static int32_t stTriggerTaskAddWait(SStreamTriggerTask *pTask, int64_t sessionId
     }
     info.controlMsgId = currentId ? currentId : tGenIdPI64();
   }
-  if (reason == STREAM_TRIGGER_WAIT_PERIOD_POLL || reason == STREAM_TRIGGER_WAIT_TIME_ALIGN_CLOSE ||
-      reason == STREAM_TRIGGER_WAIT_RESULT_CHECK || reason == STREAM_TRIGGER_WAIT_PULL_RETRY || currentId) {
+  if (coalesce || reason == STREAM_TRIGGER_WAIT_PERIOD_POLL || reason == STREAM_TRIGGER_WAIT_TIME_ALIGN_CLOSE ||
+      reason == STREAM_TRIGGER_WAIT_RESULT_CHECK || reason == STREAM_TRIGGER_WAIT_PULL_RETRY ||
+      reason == STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK || currentId) {
     SListIter  iter = {0};
     SListNode *pNode = NULL;
     tdListInitIter(&gStreamTriggerWaitList, &iter, TD_LIST_FORWARD);
@@ -4653,6 +4664,11 @@ _end:
   return code;
 }
 
+static int32_t stTriggerTaskAddWait(SStreamTriggerTask *pTask, int64_t sessionId, int64_t resumeTime,
+                                    EStreamTriggerWaitReason reason, int64_t walWindowDeadline) {
+  return stTriggerTaskAddWaitInternal(pTask, sessionId, resumeTime, reason, walWindowDeadline, false);
+}
+
 static int32_t stTriggerTaskAddWaitSessionForReason(SStreamTriggerTask *pTask, int64_t sessionId, int64_t resumeTime,
                                                     EStreamTriggerWaitReason reason) {
   return stTriggerTaskAddWait(pTask, sessionId, resumeTime, reason, 0);
@@ -4681,6 +4697,60 @@ static void stCancelWalCheckpointWake(SStreamTriggerTask *task) {
 static int32_t stTriggerTaskAddWaitSession(SStreamTriggerTask *pTask, int64_t sessionId, int64_t resumeTime) {
   return stTriggerTaskAddWaitSessionForReason(pTask, sessionId, resumeTime, STREAM_TRIGGER_WAIT_GENERIC);
 }
+
+static int32_t stTriggerTaskAddWaitSessionCoalesced(SStreamTriggerTask *pTask, int64_t sessionId, int64_t resumeTime,
+                                                    EStreamTriggerWaitReason reason) {
+  return stTriggerTaskAddWaitInternal(pTask, sessionId, resumeTime, reason, 0, true);
+}
+
+static void stTriggerTaskCancelWaitSessionReason(SStreamTriggerTask *pTask, int64_t sessionId,
+                                                 EStreamTriggerWaitReason reason) {
+  if (pTask == NULL) return;
+  if (reason == STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK) {
+    atomic_exchange_64(&pTask->historyAlignFallbackWakeId, 0);
+  }
+  for (;;) {
+    SListIter  iter = {0};
+    SListNode *node = NULL;
+    taosWLockLatch(&gStreamTriggerWaitLatch);
+    tdListInitIter(&gStreamTriggerWaitList, &iter, TD_LIST_FORWARD);
+    while ((node = tdListNext(&iter)) != NULL) {
+      StreamTriggerWaitInfo *wait = (StreamTriggerWaitInfo *)node->data;
+      if (wait->reason == reason && wait->streamId == pTask->task.streamId && wait->taskId == pTask->task.taskId &&
+          wait->sessionId == sessionId) {
+        TD_DLIST_POP(&gStreamTriggerWaitList, node);
+        break;
+      }
+    }
+    taosWUnLockLatch(&gStreamTriggerWaitLatch);
+    if (node == NULL) return;
+    taosMemoryFree(node);
+  }
+}
+
+#if defined(BUILD_TEST)
+int32_t stTestTriggerTaskCountHistoryAlignFallbackWaits(SStreamTriggerTask *pTask, int64_t sessionId) {
+  if (pTask == NULL) return 0;
+  int32_t    count = 0;
+  SListIter  iter = {0};
+  SListNode *pNode = NULL;
+  taosWLockLatch(&gStreamTriggerWaitLatch);
+  tdListInitIter(&gStreamTriggerWaitList, &iter, TD_LIST_FORWARD);
+  while ((pNode = tdListNext(&iter)) != NULL) {
+    StreamTriggerWaitInfo *pWait = (StreamTriggerWaitInfo *)pNode->data;
+    if (pWait->streamId == pTask->task.streamId && pWait->taskId == pTask->task.taskId &&
+        pWait->sessionId == sessionId && pWait->reason == STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK) {
+      ++count;
+    }
+  }
+  taosWUnLockLatch(&gStreamTriggerWaitLatch);
+  return count;
+}
+
+void stTestTriggerTaskCancelGenericWaits(SStreamTriggerTask *pTask, int64_t sessionId) {
+  stTriggerTaskCancelWaitSessionReason(pTask, sessionId, STREAM_TRIGGER_WAIT_GENERIC);
+}
+#endif
 
 // A PULL_RETRY wake was armed with the deadline of the wait it was created for. Once the reader binding is
 // confirmed the retry list is driven directly, so keep the stale wake from delivering a second copy of the
@@ -4770,6 +4840,8 @@ static void stTriggerTaskCheckWaitSession(void *param, void *tmrId) {
       req.type = STRIGGER_CTRL_HISTORY_PULL_RETRY;
     if (pInfo->reason == STREAM_TRIGGER_WAIT_GENERIC && pInfo->controlMsgId != 0)
       req.type = STRIGGER_CTRL_HISTORY_WAKE;
+    if (pInfo->reason == STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK)
+      req.type = STRIGGER_CTRL_HISTORY_ALIGN_FALLBACK;
     SRpcMsg msg = {.msgType = TDMT_STREAM_TRIGGER_CTRL};
     msg.contLen = tSerializeSTriggerCtrlRequest(NULL, 0, &req);
     if (msg.contLen > 0) {
@@ -4821,6 +4893,10 @@ static void stTriggerTaskCheckWaitSession(void *param, void *tmrId) {
                               : NULL;
         cancelled = wakeId == NULL || pInfo->controlMsgId != (uint64_t)atomic_load_64(wakeId);
       }
+      if (req.type == STRIGGER_CTRL_HISTORY_ALIGN_FALLBACK)
+        cancelled = pTask->type != STREAM_TRIGGER_TASK ||
+                    pInfo->controlMsgId !=
+                        atomic_load_64(&((SStreamTriggerTask *)pTask)->historyAlignFallbackWakeId);
       if (!cancelled) tdListAppendNode(&gStreamTriggerWaitList, pNode);
       taosWUnLockLatch(&gStreamTriggerWaitLatch);
       if (cancelled) taosMemoryFree(pNode);
@@ -5313,6 +5389,21 @@ static int32_t stTimeAlignCloseRsp(SStreamTriggerTask *task, int64_t session, ui
 
 static bool stUsesTimeAlignRows(const SStreamTriggerTask *task) {
   return task->triggerType != STREAM_TRIGGER_PERIOD && BIT_FLAG_TEST_MASK(task->addOptions, STREAM_OPTION_TIME_ALIGN);
+}
+
+// The cap bounds a wire request; it does not decide when windows become eligible to dispatch.
+static int32_t stTriggerTaskCalcBatchLimit(const SStreamTriggerTask *pTask) {
+  if (pTask == NULL || !stUsesTimeAlignRows(pTask)) return STREAM_CALC_REQ_MAX_WIN_NUM;
+  int32_t configured = atomic_load_32(&tsStreamTimeAlignCalcMaxWindows);
+  return TMAX(1, TMIN(configured, STREAM_CALC_REQ_MAX_WIN_NUM));
+}
+
+static int32_t stTriggerTaskCalcRequestBatchLimit(const SStreamTriggerTask *pTask,
+                                                  const SSTriggerCalcRequest *pReq) {
+  if (pReq != NULL && pReq->calcBatchLimit > 0) {
+    return TMIN(pReq->calcBatchLimit, STREAM_CALC_REQ_MAX_WIN_NUM);
+  }
+  return stTriggerTaskCalcBatchLimit(pTask);
 }
 
 static bool stTimeAlignNeedsIntervalPrefix(const SStreamTriggerTask *task) {
@@ -12911,6 +13002,7 @@ static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t s
 
   SSTriggerCalcRequest *pReq = &pSlot->req;
   pReq->assembledParamCount = 0;
+  pReq->calcBatchLimit = stTriggerTaskCalcBatchLimit(pTask);
   pReq->progressStepId = 0;
   pReq->progressRequestToken = 0;
   pReq->vtableCompletedWins = 0;
@@ -13003,7 +13095,10 @@ _end:
 int32_t stTriggerTaskAcquireRequest(SStreamTriggerTask *pTask, int64_t sessionId, int64_t gid,
                                     SSTriggerCalcRequest **ppRequest) {
   SSTriggerRequestReservation reservation = {.gid = gid};
-  return stTriggerTaskAcquireRequests(pTask, sessionId, &reservation, 1, false, false, ppRequest);
+  // Back-to-back TIME_ALIGN batches may write the same output key. Serialize a group's
+  // requests while unrelated groups remain eligible for separate slots.
+  bool batchExclusive = pTask != NULL && stUsesTimeAlignRows(pTask);
+  return stTriggerTaskAcquireRequests(pTask, sessionId, &reservation, 1, batchExclusive, false, ppRequest);
 }
 
 static int32_t stTriggerTaskInitCalcRequestGroup(SSTriggerCalcRequest *pReq, int64_t gid, bool createTable,
@@ -13056,6 +13151,10 @@ static int32_t stTriggerTaskTryReserveCalcRequestGroup(SStreamTriggerTask *pTask
     *ppGroup = tSimpleHashGet(pReq->pGroupCalcInfos, &gid, sizeof(gid));
     if (*ppGroup != NULL) {
       *pReserved = true;
+      return TSDB_CODE_SUCCESS;
+    }
+    // A TIME_ALIGN request carries windows for exactly one group.
+    if (stUsesTimeAlignRows(pTask) && tSimpleHashGetSize(pReq->pGroupCalcInfos) > 0) {
       return TSDB_CODE_SUCCESS;
     }
   }
@@ -13126,6 +13225,26 @@ static int32_t stTriggerTaskCalcRequestParamCount(const SSTriggerCalcRequest *pR
 
 int32_t stTestCalcRequestParamCount(const SSTriggerCalcRequest *pReq, int32_t *pCount) {
   return stTriggerTaskCalcRequestParamCount(pReq, pCount);
+}
+
+int32_t stTestTriggerTaskCalcBatchLimit(const SStreamTriggerTask *pTask) {
+  return stTriggerTaskCalcBatchLimit(pTask);
+}
+
+int32_t stTestTriggerTaskCalcRequestBatchLimit(const SStreamTriggerTask *pTask,
+                                               const SSTriggerCalcRequest *pReq) {
+  return stTriggerTaskCalcRequestBatchLimit(pTask, pReq);
+}
+
+int32_t stTestTriggerTaskReserveCalcRequestGroup(SStreamTriggerTask *pTask, SSTriggerCalcRequest *pReq,
+                                                 int64_t gid, bool *pReserved) {
+  SSTriggerGroupCalcInfo *pGroup = NULL;
+  return stTriggerTaskTryReserveCalcRequestGroup(pTask, pReq, gid, &pGroup, pReserved);
+}
+
+int32_t stTestTriggerTaskInitCalcRequestGroup(SSTriggerCalcRequest *pReq, int64_t gid, bool createTable,
+                                              SSTriggerGroupCalcInfo **ppGroup) {
+  return stTriggerTaskInitCalcRequestGroup(pReq, gid, createTable, ppGroup);
 }
 
 int32_t stTestFinalizeCalcRequest(SSTriggerCalcRequest *pReq) { return stTriggerTaskFinalizeCalcRequest(pReq); }
@@ -19217,14 +19336,76 @@ static bool stTriggerGroupColValsEqual(SArray *pLeft, SArray *pRight) {
   return true;
 }
 
+static FORCE_INLINE void stRealtimeGroupEnterMaxDelayHeap(SSTriggerRealtimeContext *pContext,
+                                                          SSTriggerRealtimeGroup   *pGroup) {
+  if (pContext == NULL || pContext->pMaxDelayHeap == NULL || pGroup == NULL || pGroup->inMaxDelayHeap) return;
+  heapInsert(pContext->pMaxDelayHeap, &pGroup->heapNode);
+  pGroup->inMaxDelayHeap = true;
+}
+
+static FORCE_INLINE void stRealtimeGroupLeaveMaxDelayHeap(SSTriggerRealtimeContext *pContext,
+                                                          SSTriggerRealtimeGroup   *pGroup) {
+  if (pContext == NULL || pContext->pMaxDelayHeap == NULL || pGroup == NULL || !pGroup->inMaxDelayHeap) return;
+  heapRemove(pContext->pMaxDelayHeap, &pGroup->heapNode);
+  pGroup->inMaxDelayHeap = false;
+  pGroup->heapNode.left = NULL;
+  pGroup->heapNode.right = NULL;
+  pGroup->heapNode.parent = NULL;
+}
+
+static void stRealtimeGroupSetMaxDelayInputBarrier(SSTriggerRealtimeGroup *pGroup, int64_t nextDeadline) {
+  if (pGroup == NULL || pGroup->pContext == NULL) return;
+  if (!pGroup->maxDelayAwaitingInput) {
+    pGroup->maxDelayAwaitingInput = true;
+    ++pGroup->pContext->maxDelayAwaitingInputCount;
+  }
+  pGroup->maxDelayInputBarrierDeadline = nextDeadline;
+}
+
+static void stRealtimeGroupClearMaxDelayInputBarrier(SSTriggerRealtimeGroup *pGroup) {
+  if (pGroup == NULL || !pGroup->maxDelayAwaitingInput) return;
+  pGroup->maxDelayAwaitingInput = false;
+  pGroup->maxDelayInputBarrierDeadline = 0;
+  if (pGroup->pContext != NULL && pGroup->pContext->maxDelayAwaitingInputCount > 0) {
+    --pGroup->pContext->maxDelayAwaitingInputCount;
+  }
+}
+
+static FORCE_INLINE void stRealtimeGroupEnterNestedCalcHeap(SSTriggerRealtimeContext *pContext,
+                                                            SSTriggerRealtimeGroup   *pGroup) {
+  if (pContext == NULL || pContext->pNestedCalcHeap == NULL || pGroup == NULL || pGroup->nestedCalcIndexed) return;
+  heapInsert(pContext->pNestedCalcHeap, &pGroup->nestedCalcHeapNode);
+  pGroup->nestedCalcIndexed = true;
+}
+
+static FORCE_INLINE void stRealtimeGroupLeaveNestedCalcHeap(SSTriggerRealtimeContext *pContext,
+                                                            SSTriggerRealtimeGroup   *pGroup) {
+  if (pContext == NULL || pContext->pNestedCalcHeap == NULL || pGroup == NULL || !pGroup->nestedCalcIndexed) return;
+  heapRemove(pContext->pNestedCalcHeap, &pGroup->nestedCalcHeapNode);
+  pGroup->nestedCalcIndexed = false;
+  pGroup->nestedCalcHeapNode.left = NULL;
+  pGroup->nestedCalcHeapNode.right = NULL;
+  pGroup->nestedCalcHeapNode.parent = NULL;
+}
+
+static void stRealtimeGroupKeepDueDeadline(SSTriggerRealtimeGroup *pGroup, int64_t deadline, int64_t now) {
+  if (pGroup != NULL && pGroup->pContext != NULL &&
+      stUsesTimeAlignRows(pGroup->pContext->pTask) && deadline != 0 && deadline <= now &&
+      stRealtimeGroupHasPendingParams(pGroup) &&
+      (pGroup->nextExecTime == 0 || pGroup->nextExecTime > deadline)) {
+    // Splitting a request must not turn already-due residual work into a fresh batch wait.
+    pGroup->nextExecTime = deadline;
+  }
+}
+
 static int32_t stRealtimeGroupRefreshDurationTags(SSTriggerRealtimeContext *pContext, SSTriggerRealtimeGroup *pGroup,
                                                   int64_t nowNs) {
   pGroup->dur.durationsFrozen = false;
   pGroup->dur.durationTagErrLogged = false;
   bool hasPendingCalc = pGroup->pPendingCalcParams.neles > 0 ||
                         pGroup->pPendingParWinCalcParams.neles > 0;
-  if (!hasPendingCalc && pGroup->nextExecTime != 0 && pContext->pMaxDelayHeap != NULL) {
-    heapRemove(pContext->pMaxDelayHeap, &pGroup->heapNode);
+  if (!hasPendingCalc) {
+    stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
     pGroup->nextExecTime = 0;
   }
   if (pContext->pMinGroup == pGroup) {
@@ -20700,21 +20881,10 @@ static int32_t stRealtimeGroupSubmitNestedPeer(SSTriggerRealtimeGroup *pGroup, i
   return code;
 }
 
-static int32_t stRealtimeContextCollectNestedDelayed(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
-  if (pContext == NULL || pContext->pMaxDelayHeap == NULL || pContext->pMaxDelayHeap->min == NULL) {
-    return TSDB_CODE_SUCCESS;
-  }
-
-  SSTriggerRealtimeGroup *pGroup = container_of(pContext->pMaxDelayHeap->min, SSTriggerRealtimeGroup, heapNode);
-  if (pGroup->alignedCatchupId ||
-      (pGroup->alignedRepairId && stHasReadyAlignedRepair(pContext->pTask, pGroup->alignedRepairId))) {
-    return stRealtimeGroupUpdateExecTime(pGroup, nowNs, true);
-  }
-  if (pGroup->pWindowChain == NULL || pGroup->nextExecTime > nowNs || pGroup->nestedPeerGroupPinned ||
-      pGroup->pNestedPeerGroup != NULL || stWindowChainNextDelayDeadline(pGroup->pWindowChain) > nowNs) {
-    return TSDB_CODE_SUCCESS;
-  }
-
+static int32_t stRealtimeContextCollectDelayedGroup(SSTriggerRealtimeContext *pContext,
+                                                    SSTriggerRealtimeGroup   *pGroup, int64_t nowNs,
+                                                    bool *pCollected) {
+  if (pCollected != NULL) *pCollected = false;
   SArray *pCandidates = taosArrayInit(2, sizeof(SLeafEventCandidate));
   SArray *pAcceptedBatches = taosArrayInit(0, sizeof(SWindowChainAcceptedBatch));
   if (pCandidates == NULL || pAcceptedBatches == NULL) {
@@ -20745,7 +20915,7 @@ static int32_t stRealtimeContextCollectNestedDelayed(SSTriggerRealtimeContext *p
       stTriggerTaskCommitNestedLeafEffects(&pStaged);
     } else {
       stTriggerTaskAbortNestedLeafEffects(&pStaged);
-      heapRemove(pContext->pMaxDelayHeap, &pGroup->heapNode);
+      stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
       pGroup->nextExecTime = 0;
       int32_t clearCode = stRealtimeGroupClearNestedInputOwner(pGroup, true, true, false);
       if (clearCode != TSDB_CODE_SUCCESS) {
@@ -20756,14 +20926,21 @@ static int32_t stRealtimeContextCollectNestedDelayed(SSTriggerRealtimeContext *p
   if (code == TSDB_CODE_SUCCESS) {
     int64_t pendingAfter = listNEles(&pGroup->pendingNestedParWinEvents) + listNEles(&pGroup->pendingNestedEvents);
     if (pendingAfter > pendingBefore) {
+      if (pCollected != NULL) *pCollected = true;
+      if (stUsesTimeAlignRows(pContext->pTask)) {
+        int64_t nextDeadline = stWindowChainNextDelayDeadline(pGroup->pWindowChain);
+        stRealtimeGroupSetMaxDelayInputBarrier(pGroup, nextDeadline);
+        pGroup->nestedCollectedInRound = true;
+        pGroup->nestedLeafDeadlineValid = false;
+      }
       code = stRealtimeGroupUpdateExecTime(pGroup, nowNs, true);
       if (code == TSDB_CODE_SUCCESS) {
-        heapRemove(pContext->pMaxDelayHeap, &pGroup->heapNode);
+        stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
         pGroup->nextExecTime = nowNs;
-        heapInsert(pContext->pMaxDelayHeap, &pGroup->heapNode);
-        heapRemove(pContext->pNestedCalcHeap, &pGroup->nestedCalcHeapNode);
+        stRealtimeGroupEnterMaxDelayHeap(pContext, pGroup);
+        stRealtimeGroupLeaveNestedCalcHeap(pContext, pGroup);
         pGroup->nestedCalcDeadline = nowNs;
-        heapInsert(pContext->pNestedCalcHeap, &pGroup->nestedCalcHeapNode);
+        stRealtimeGroupEnterNestedCalcHeap(pContext, pGroup);
       }
     } else {
       code = stRealtimeGroupUpdateExecTime(pGroup, nowNs, true);
@@ -20771,6 +20948,109 @@ static int32_t stRealtimeContextCollectNestedDelayed(SSTriggerRealtimeContext *p
   }
   taosArrayDestroy(pAcceptedBatches);
   taosArrayDestroyEx(pCandidates, stDestroyLeafEventCandidate);
+  return code;
+}
+
+static int32_t stRealtimeContextCollectNestedDelayed(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
+  if (pContext == NULL) return TSDB_CODE_SUCCESS;
+  if (pContext->pMaxDelayHeap == NULL || pContext->pMaxDelayHeap->min == NULL) {
+    pContext->nestedDueCollectionPending = false;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  pContext->nestedDueCollectionPending = false;
+  SStreamTriggerTask      *pTask = pContext->pTask;
+  SSTriggerRealtimeGroup *pTop =
+      container_of(pContext->pMaxDelayHeap->min, SSTriggerRealtimeGroup, heapNode);
+  if (!stUsesTimeAlignRows(pTask)) {
+    if (pTop->nextExecTime > nowNs || pTop->pWindowChain == NULL || pTop->nestedPeerGroupPinned ||
+        pTop->pNestedPeerGroup != NULL || stWindowChainNextDelayDeadline(pTop->pWindowChain) > nowNs) {
+      return TSDB_CODE_SUCCESS;
+    }
+    return stRealtimeContextCollectDelayedGroup(pContext, pTop, nowNs, NULL);
+  }
+  if (pTask->maxDelayNs == 0 && !pTask->useDurationTagRuntime &&
+      !atomic_load_32(&pTask->alignedCheckpointHold) && !pTop->alignedCatchupId &&
+      !(pTop->alignedRepairId && stHasReadyAlignedRepair(pTask, pTop->alignedRepairId))) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int64_t through = nowNs;
+
+  SSTriggerRealtimeGroup *pGroup = NULL;
+  SArray                 *pDeferredGroups = NULL;
+  int32_t                 code = TSDB_CODE_SUCCESS;
+  for (;;) {
+    pGroup = NULL;
+    while (pContext->pMaxDelayHeap->min != NULL) {
+      SSTriggerRealtimeGroup *pCandidate =
+          container_of(pContext->pMaxDelayHeap->min, SSTriggerRealtimeGroup, heapNode);
+      if (pCandidate->alignedCatchupId ||
+          (pCandidate->alignedRepairId && stHasReadyAlignedRepair(pContext->pTask, pCandidate->alignedRepairId))) {
+        code = stRealtimeGroupUpdateExecTime(pCandidate, nowNs, true);
+        break;
+      }
+      if (pCandidate->nextExecTime > through) break;
+      bool inputBarrier = pCandidate->maxDelayAwaitingInput &&
+                          ((pCandidate->nestedCollectedInRound && pCandidate->nestedPendingParamCount <= 0) ||
+                           pCandidate->nestedPendingParamCount > 0 ||
+                           pCandidate->maxDelayInputBarrierDeadline > through);
+      if (inputBarrier || pCandidate->pWindowChain == NULL || pCandidate->nestedPeerGroupPinned ||
+          pCandidate->pNestedPeerGroup != NULL || stRealtimeGroupNestedLeafDeadline(pCandidate) > through) {
+        if (!inputBarrier && pCandidate->nestedPendingParamCount <= 0) break;
+        if (pDeferredGroups == NULL) {
+          pDeferredGroups = taosArrayInit(4, POINTER_BYTES);
+          if (pDeferredGroups == NULL) {
+            code = terrno;
+            break;
+          }
+        }
+        // A due pending-calc deadline can sort ahead of another group's due leaf deadline.
+        stRealtimeGroupLeaveMaxDelayHeap(pContext, pCandidate);
+        if (taosArrayPush(pDeferredGroups, &pCandidate) == NULL) {
+          stRealtimeGroupEnterMaxDelayHeap(pContext, pCandidate);
+          code = terrno;
+          break;
+        }
+        continue;
+      }
+      pGroup = pCandidate;
+      break;
+    }
+    if (code != TSDB_CODE_SUCCESS || pGroup == NULL) break;
+    bool collected = false;
+    code = stRealtimeContextCollectDelayedGroup(pContext, pGroup, through, &collected);
+    if (code != TSDB_CODE_SUCCESS) break;
+    if (!collected) {
+      // Input on the same page may have replaced every leaf that formed this deadline.
+      stRealtimeGroupClearMaxDelayInputBarrier(pGroup);
+      pGroup->nestedCollectedInRound = false;
+      pGroup->nestedLeafDeadlineValid = false;
+      code = stRealtimeGroupUpdateExecTime(pGroup, nowNs, true);
+      if (code == TSDB_CODE_SUCCESS && pGroup->nextExecTime <= nowNs) {
+        stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
+        if (pDeferredGroups == NULL) pDeferredGroups = taosArrayInit(4, POINTER_BYTES);
+        if (pDeferredGroups == NULL || taosArrayPush(pDeferredGroups, &pGroup) == NULL) {
+          stRealtimeGroupEnterMaxDelayHeap(pContext, pGroup);
+          code = terrno;
+        }
+      }
+      if (code != TSDB_CODE_SUCCESS) break;
+      continue;
+    }
+    if (pContext->nestedPendingParamCount >= tsStreamTriggerMaxPendingParams) {
+      pContext->nestedDueCollectionPending = true;
+      break;
+    }
+  }
+  if (pDeferredGroups != NULL) {
+    for (int32_t i = 0; i < taosArrayGetSize(pDeferredGroups); ++i) {
+      SSTriggerRealtimeGroup *pDeferred = *(SSTriggerRealtimeGroup **)taosArrayGet(pDeferredGroups, i);
+      if (pDeferred != NULL && pDeferred->nextExecTime != 0) {
+        stRealtimeGroupEnterMaxDelayHeap(pContext, pDeferred);
+      }
+    }
+    taosArrayDestroy(pDeferredGroups);
+  }
   return code;
 }
 
@@ -23198,6 +23478,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       case STRIGGER_CTRL_GROUP_COL_RETRY:
       case STRIGGER_CTRL_HISTORY_PULL_RETRY:
       case STRIGGER_CTRL_HISTORY_WAKE:
+      case STRIGGER_CTRL_HISTORY_ALIGN_FALLBACK:
       case STRIGGER_CTRL_WAL_CHECKPOINT:
       case STRIGGER_CTRL_CALC_RETRY:
       case STRIGGER_CTRL_START: {
@@ -23215,6 +23496,14 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
           if (req.sessionId != STREAM_TRIGGER_HISTORY_SESSIONID || !wakeId ||
               atomic_val_compare_exchange_64(&pTask->historyPullRetryWakeId, wakeId, 0) != wakeId) {
             ST_TASK_DLOG("ignore expired history pull retry, wakeId:%" PRIx64, wakeId);
+            break;
+          }
+        }
+        if (req.type == STRIGGER_CTRL_HISTORY_ALIGN_FALLBACK) {
+          int64_t wakeId = TRACE_GET_MSGID(&pRsp->info.traceId);
+          if (req.sessionId != STREAM_TRIGGER_HISTORY_SESSIONID || !wakeId ||
+              atomic_val_compare_exchange_64(&pTask->historyAlignFallbackWakeId, wakeId, 0) != wakeId) {
+            ST_TASK_DLOG("ignore expired history align fallback, wakeId:%" PRIx64, wakeId);
             break;
           }
         }
@@ -26106,25 +26395,92 @@ static bool stRealtimeContextHasPendingWalPulls(const SSTriggerRealtimeContext *
   return false;
 }
 
-static bool stRealtimeContextHasPendingWalCalcPulls(const SSTriggerRealtimeContext *pContext) {
-  if (!stRealtimeContextHasWalProgress(pContext) || pContext->pTask == NULL) {
+static bool stRealtimeContextPullNeedsFetchMeta(ESTriggerPullType pullType) {
+  return pullType == STRIGGER_PULL_WAL_META_NEW || pullType == STRIGGER_PULL_WAL_META_DATA_NEW ||
+         pullType == STRIGGER_PULL_WAL_DATA_NEW;
+}
+
+static bool stRealtimeContextHasPendingNonWalPagePulls(const SSTriggerRealtimeContext *pContext) {
+  if (!stRealtimeContextHasWalProgress(pContext)) {
     return false;
   }
 
-  SStreamTriggerTask   *pTask = pContext->pTask;
   int32_t               iter = 0;
   SSTriggerWalProgress *pProgress = tSimpleHashIterate(pContext->pReaderWalProgress, NULL, &iter);
   while (pProgress != NULL) {
-    if (pProgress->pendingPulls > 0 && pProgress->pullType == STRIGGER_PULL_WAL_CALC_DATA_NEW) {
-      ST_TASK_DLOG("wal: pending CALC_DATA pull blocks deferred realtime dispatch, reader task:%" PRIx64
-                   ", pending:%d, status:%d",
-                   pProgress->pTaskAddr != NULL ? pProgress->pTaskAddr->taskId : 0, pProgress->pendingPulls,
-                   pContext->status);
+    if (pProgress->pendingPulls > 0 && !stRealtimeContextPullNeedsFetchMeta(pProgress->pullType)) {
       return true;
     }
     pProgress = tSimpleHashIterate(pContext->pReaderWalProgress, pProgress, &iter);
   }
   return false;
+}
+
+static bool stRealtimeContextHasPendingWalPagePulls(const SSTriggerRealtimeContext *pContext) {
+  if (!stRealtimeContextHasWalProgress(pContext)) {
+    return false;
+  }
+
+  int32_t               iter = 0;
+  SSTriggerWalProgress *pProgress = tSimpleHashIterate(pContext->pReaderWalProgress, NULL, &iter);
+  while (pProgress != NULL) {
+    if (pProgress->pendingPulls > 0 && stRealtimeContextPullNeedsFetchMeta(pProgress->pullType)) {
+      return true;
+    }
+    pProgress = tSimpleHashIterate(pContext->pReaderWalProgress, pProgress, &iter);
+  }
+  return false;
+}
+
+static int32_t stRealtimeContextReleaseMaxDelayInputBarrier(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
+  if (pContext == NULL || pContext->pTask == NULL || !stUsesTimeAlignRows(pContext->pTask)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pContext->pGroups == NULL || pContext->maxDelayAwaitingInputCount <= 0) return TSDB_CODE_SUCCESS;
+  int32_t                  iter = 0;
+  SSTriggerRealtimeGroup **ppGroup = NULL;
+  while (pContext->pGroups != NULL &&
+         (ppGroup = tSimpleHashIterate(pContext->pGroups, ppGroup, &iter)) != NULL) {
+    SSTriggerRealtimeGroup *pGroup = *ppGroup;
+    if (pGroup != NULL && pGroup->maxDelayAwaitingInput) {
+      stRealtimeGroupClearMaxDelayInputBarrier(pGroup);
+      pGroup->nestedCollectedInRound = false;
+      pGroup->nestedLeafDeadlineValid = false;
+      TAOS_CHECK_RETURN(stRealtimeGroupUpdateExecTime(pGroup, nowNs, true));
+      if (pGroup->nextExecTime != 0) stRealtimeGroupEnterMaxDelayHeap(pContext, pGroup);
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+#if defined(BUILD_TEST)
+int32_t stTestRealtimeContextReleaseMaxDelayInputBarrier(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
+  return stRealtimeContextReleaseMaxDelayInputBarrier(pContext, nowNs);
+}
+#endif
+
+static bool stRealtimeContextHasPendingWalCalcPulls(const SSTriggerRealtimeContext *pContext) {
+  if (!stRealtimeContextHasWalProgress(pContext)) {
+    return false;
+  }
+
+  int32_t               iter = 0;
+  SSTriggerWalProgress *pProgress = tSimpleHashIterate(pContext->pReaderWalProgress, NULL, &iter);
+  while (pProgress != NULL) {
+    if (pProgress->pendingPulls > 0 && pProgress->pullType == STRIGGER_PULL_WAL_CALC_DATA_NEW) {
+      return true;
+    }
+    pProgress = tSimpleHashIterate(pContext->pReaderWalProgress, pProgress, &iter);
+  }
+  return false;
+}
+
+static bool stRealtimeContextMayBypassPendingWalPull(const SSTriggerRealtimeContext *pContext,
+                                                      bool                      hasDueDeferredGroup) {
+  return hasDueDeferredGroup && pContext != NULL && pContext->pTask != NULL &&
+         (pContext->pTask->placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS) == 0 &&
+         !stTriggerTaskNeedGroupColVals(pContext->pTask, true) &&
+         !stRealtimeContextHasPendingNonWalPagePulls(pContext);
 }
 
 static bool stRealtimeContextHasExtProgress(const SSTriggerRealtimeContext *pContext) {
@@ -28255,13 +28611,30 @@ static int64_t stRealtimeGroupNestedPendingDeadline(const SSTriggerRealtimeGroup
   return pGroup->pContext->pTask->lowLatencyCalc ? now : now + tsStreamBatchRequestWaitMs * NANOSECOND_PER_MSEC;
 }
 
-static int64_t stRealtimeGroupNestedDeadline(const SSTriggerRealtimeGroup *pGroup, int64_t now) {
-  int64_t deadline = stRealtimeGroupNestedPendingDeadline(pGroup, now);
+static int64_t stRealtimeGroupNestedLeafDeadline(SSTriggerRealtimeGroup *pGroup) {
+  if (!stUsesTimeAlignRows(pGroup->pContext->pTask)) {
+    if (pGroup->pWindowChain != NULL && !pGroup->alignedCatchupId &&
+        !(pGroup->alignedRepairId && stHasReadyAlignedRepair(pGroup->pContext->pTask, pGroup->alignedRepairId))) {
+      return stWindowChainNextDelayDeadline(pGroup->pWindowChain);
+    }
+    return INT64_MAX;
+  }
+  if (pGroup->maxDelayAwaitingInput) {
+    return pGroup->maxDelayInputBarrierDeadline != 0 ? pGroup->maxDelayInputBarrierDeadline : INT64_MAX;
+  }
+  if (pGroup->nestedLeafDeadlineValid) return pGroup->nestedLeafDeadline;
+  int64_t deadline = INT64_MAX;
   if (pGroup->pWindowChain != NULL && !pGroup->alignedCatchupId &&
       !(pGroup->alignedRepairId && stHasReadyAlignedRepair(pGroup->pContext->pTask, pGroup->alignedRepairId))) {
-    deadline = TMIN(deadline, stWindowChainNextDelayDeadline(pGroup->pWindowChain));
+    deadline = stWindowChainNextDelayDeadline(pGroup->pWindowChain);
   }
+  pGroup->nestedLeafDeadline = deadline;
+  pGroup->nestedLeafDeadlineValid = true;
   return deadline;
+}
+
+static int64_t stRealtimeGroupNestedDeadline(SSTriggerRealtimeGroup *pGroup, int64_t now) {
+  return TMIN(stRealtimeGroupNestedPendingDeadline(pGroup, now), stRealtimeGroupNestedLeafDeadline(pGroup));
 }
 
 static int32_t stRealtimeGroupSyncNestedPendingIndex(SSTriggerRealtimeGroup *pGroup, int64_t now) {
@@ -28277,18 +28650,14 @@ static int32_t stRealtimeGroupSyncNestedPendingIndex(SSTriggerRealtimeGroup *pGr
     return TSDB_CODE_INTERNAL_ERROR;
   }
 
-  if (pGroup->nestedCalcIndexed) {
-    heapRemove(pContext->pNestedCalcHeap, &pGroup->nestedCalcHeapNode);
-    pGroup->nestedCalcIndexed = false;
-  }
+  stRealtimeGroupLeaveNestedCalcHeap(pContext, pGroup);
   pContext->nestedPendingParamCount -= pGroup->nestedPendingParamCount;
   pContext->nestedPendingParamCount += pending;
   pGroup->nestedPendingParamCount = pending;
   pGroup->nestedCalcDeadline = INT64_MAX;
   if (pending > 0) {
     pGroup->nestedCalcDeadline = stRealtimeGroupNestedPendingDeadline(pGroup, now);
-    heapInsert(pContext->pNestedCalcHeap, &pGroup->nestedCalcHeapNode);
-    pGroup->nestedCalcIndexed = true;
+    stRealtimeGroupEnterNestedCalcHeap(pContext, pGroup);
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -29066,6 +29435,8 @@ static int32_t stRealtimeGroupAppendPendingNestedCalc(SSTriggerRealtimeGroup *pG
     return TSDB_CODE_INVALID_PARA;
   }
   *pAppended = 0;
+  bool hadPending = listHead(&pGroup->pendingNestedParWinEvents) != NULL ||
+                    listHead(&pGroup->pendingNestedEvents) != NULL;
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
   SStreamTriggerTask       *pTask = pContext->pTask;
   SSTriggerCalcRequest     *pReq = pContext->pCalcReq;
@@ -29111,8 +29482,9 @@ static int32_t stRealtimeGroupAppendPendingNestedCalc(SSTriggerRealtimeGroup *pG
     if (code != TSDB_CODE_SUCCESS) break;
   }
 
+  stRealtimeGroupNoteMaxDelayOutputDrained(pGroup, hadPending, taosGetTimestampNs());
   int64_t syncTime = pGroup->nestedCalcDeadline == INT64_MAX ? 0 : pGroup->nestedCalcDeadline;
-  int32_t syncCode = stRealtimeGroupUpdateExecTime(pGroup, syncTime, true);
+  int32_t syncCode = stRealtimeGroupUpdateExecTimePreservingLeaf(pGroup, syncTime, true);
   return code != TSDB_CODE_SUCCESS ? code : syncCode;
 }
 
@@ -29284,6 +29656,19 @@ static int32_t stDropRealtimeNestedGroupPending(SSTriggerRealtimeGroup *pGroup) 
   return stRealtimeGroupUpdateExecTime(pGroup, syncTime, true);
 }
 
+static void stRealtimeGroupNoteWindowsChanged(SSTriggerRealtimeGroup *pGroup) {
+  if (pGroup != NULL) {
+    ++pGroup->windowsGeneration;
+    stRealtimeGroupClearMaxDelayInputBarrier(pGroup);
+  }
+}
+
+#if defined(BUILD_TEST)
+void stTestRealtimeGroupNoteWindowsChanged(SSTriggerRealtimeGroup *pGroup) {
+  stRealtimeGroupNoteWindowsChanged(pGroup);
+}
+#endif
+
 static bool stRealtimeCalcGroupIsRunning(SStreamTriggerTask *pTask, int64_t sessionId, int64_t gid) {
   int64_t key[2] = {sessionId, gid};
   taosRLockLatch(&pTask->calcPoolLock);
@@ -29293,37 +29678,213 @@ static bool stRealtimeCalcGroupIsRunning(SStreamTriggerTask *pTask, int64_t sess
   return running;
 }
 
-static int32_t stRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
+static int32_t stRealtimeContextDeferBusyGroup(SSTriggerRealtimeContext *pContext, SSTriggerRealtimeGroup *pGroup,
+                                               SArray **ppBusyGroups) {
+  if (pContext == NULL || pGroup == NULL || ppBusyGroups == NULL) return TSDB_CODE_INVALID_PARA;
+  if (*ppBusyGroups == NULL) {
+    *ppBusyGroups = taosArrayInit(4, POINTER_BYTES);
+    if (*ppBusyGroups == NULL) return terrno;
+  }
+  bool alreadyDeferred = false;
+  for (int32_t i = 0; i < taosArrayGetSize(*ppBusyGroups); ++i) {
+    if (*(SSTriggerRealtimeGroup **)taosArrayGet(*ppBusyGroups, i) == pGroup) {
+      alreadyDeferred = true;
+      break;
+    }
+  }
+  if (!alreadyDeferred && taosArrayPush(*ppBusyGroups, &pGroup) == NULL) return terrno;
+
+  stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
+  pContext->pMinGroup = pContext->pMaxDelayHeap->min == NULL
+                            ? NULL
+                            : container_of(pContext->pMaxDelayHeap->min, SSTriggerRealtimeGroup, heapNode);
+  return TSDB_CODE_SUCCESS;
+}
+
+static void stRealtimeContextRestoreBusyGroups(SSTriggerRealtimeContext *pContext, SArray **ppBusyGroups) {
+  if (pContext == NULL || ppBusyGroups == NULL || *ppBusyGroups == NULL) return;
+  SArray *pBusyGroups = *ppBusyGroups;
+  for (int32_t i = 0; i < taosArrayGetSize(pBusyGroups); ++i) {
+    SSTriggerRealtimeGroup *pGroup = *(SSTriggerRealtimeGroup **)taosArrayGet(pBusyGroups, i);
+    if (pGroup != NULL && pGroup->nextExecTime != 0) {
+      stRealtimeGroupEnterMaxDelayHeap(pContext, pGroup);
+    }
+  }
+  taosArrayDestroy(pBusyGroups);
+  *ppBusyGroups = NULL;
+}
+
+#if defined(BUILD_TEST)
+int32_t stTestRealtimeContextDeferBusyGroup(SSTriggerRealtimeContext *pContext, SSTriggerRealtimeGroup *pGroup,
+                                             SArray **ppBusyGroups) {
+  return stRealtimeContextDeferBusyGroup(pContext, pGroup, ppBusyGroups);
+}
+
+void stTestRealtimeContextRestoreBusyGroups(SSTriggerRealtimeContext *pContext, SArray **ppBusyGroups) {
+  stRealtimeContextRestoreBusyGroups(pContext, ppBusyGroups);
+}
+
+int32_t stTestRealtimeGroupSetStatePreviewDue(SSTriggerRealtimeGroup *pGroup, uint64_t windowId) {
+  if (pGroup == NULL) return TSDB_CODE_INVALID_PARA;
+  if (pGroup->pStateTrueFor == NULL) {
+    pGroup->pStateTrueFor = taosMemoryCalloc(1, sizeof(SSTriggerStateTrueForRuntime));
+    if (pGroup->pStateTrueFor == NULL) return terrno;
+  }
+  pGroup->pStateTrueFor->duePreviewWindowId = windowId;
+  return TSDB_CODE_SUCCESS;
+}
+
+void stTestRealtimeGroupDestroyStateTrueFor(SSTriggerRealtimeGroup *pGroup) {
+  if (pGroup != NULL) stStateTrueForRuntimeDestroy(&pGroup->pStateTrueFor);
+}
+#endif
+
+static int32_t stRealtimeContextDeferNestedBusyGroup(SSTriggerRealtimeContext *pContext,
+                                                     SSTriggerRealtimeGroup *pGroup, SArray **ppBusyGroups) {
+  if (pContext == NULL || pGroup == NULL || ppBusyGroups == NULL) return TSDB_CODE_INVALID_PARA;
+  if (*ppBusyGroups == NULL) {
+    *ppBusyGroups = taosArrayInit(4, POINTER_BYTES);
+    if (*ppBusyGroups == NULL) return terrno;
+  }
+  bool alreadyDeferred = false;
+  for (int32_t i = 0; i < taosArrayGetSize(*ppBusyGroups); ++i) {
+    if (*(SSTriggerRealtimeGroup **)taosArrayGet(*ppBusyGroups, i) == pGroup) {
+      alreadyDeferred = true;
+      break;
+    }
+  }
+  if (!alreadyDeferred && taosArrayPush(*ppBusyGroups, &pGroup) == NULL) return terrno;
+
+  stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
+  stRealtimeGroupLeaveNestedCalcHeap(pContext, pGroup);
+  return TSDB_CODE_SUCCESS;
+}
+
+static void stRealtimeContextRestoreNestedBusyGroups(SSTriggerRealtimeContext *pContext, SArray **ppBusyGroups) {
+  if (pContext == NULL || ppBusyGroups == NULL || *ppBusyGroups == NULL) return;
+  SArray *pBusyGroups = *ppBusyGroups;
+  for (int32_t i = 0; i < taosArrayGetSize(pBusyGroups); ++i) {
+    SSTriggerRealtimeGroup *pGroup = *(SSTriggerRealtimeGroup **)taosArrayGet(pBusyGroups, i);
+    if (pGroup != NULL) {
+      if (pGroup->nextExecTime != 0) stRealtimeGroupEnterMaxDelayHeap(pContext, pGroup);
+      if (pGroup->nestedPendingParamCount > 0) stRealtimeGroupEnterNestedCalcHeap(pContext, pGroup);
+    }
+  }
+  taosArrayDestroy(pBusyGroups);
+  *ppBusyGroups = NULL;
+}
+
+static bool stRealtimeContextCalcGroupIsDue(const SSTriggerRealtimeContext *pContext,
+                                            const SSTriggerRealtimeGroup *pGroup, int64_t dispatchThrough) {
+  if (pContext == NULL || pGroup == NULL) return false;
+  if (stUsesTimeAlignRows(pContext->pTask) && pGroup->hasMaxDelayRound &&
+      pGroup->maxDelayRoundNextIdx != TOBJPOOL_INVALID_IDX) {
+    return true;
+  }
+  if (pGroup->nextExecTime <= dispatchThrough) return true;
+  bool hasPending = pGroup->pPendingCalcParams.neles > 0 || pGroup->pPendingParWinCalcParams.neles > 0;
+  return hasPending &&
+         (pContext->pTask->lowLatencyCalc || pGroup->pPendingCalcParams.neles >= STREAM_CALC_REQ_MAX_WIN_NUM ||
+          pGroup->pPendingParWinCalcParams.neles >= STREAM_CALC_REQ_MAX_WIN_NUM ||
+          pContext->calcParamPool.size >= tsStreamTriggerMaxPendingParams);
+}
+
+#if defined(BUILD_TEST)
+bool stTestRealtimeContextCalcGroupIsDue(const SSTriggerRealtimeContext *pContext,
+                                         const SSTriggerRealtimeGroup *pGroup, int64_t dispatchThrough) {
+  return stRealtimeContextCalcGroupIsDue(pContext, pGroup, dispatchThrough);
+}
+#endif
+
+static int32_t stRealtimeContextArmBusyDeferredWait(SSTriggerRealtimeContext *pContext,
+                                                     SSTriggerRealtimeGroup *pGroup, int64_t dispatchThrough) {
+  if (pContext == NULL || pContext->pTask == NULL) return TSDB_CODE_INVALID_PARA;
+  if (pGroup == NULL || stRealtimeContextCalcGroupIsDue(pContext, pGroup, dispatchThrough) ||
+      pGroup->nextExecTime == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+  // The busy exit bypasses the normal tail, so every future group needs its own deadline wake.
+  return stTriggerTaskAddWaitSessionCoalesced(pContext->pTask, pContext->sessionId, pGroup->nextExecTime,
+                                              STREAM_TRIGGER_WAIT_GENERIC);
+}
+
+static int32_t stRealtimeContextArmBusyNestedWait(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
+  if (pContext == NULL || pContext->pTask == NULL) return TSDB_CODE_INVALID_PARA;
+  int64_t resumeTime = INT64_MAX;
+  if (pContext->pNestedCalcHeap != NULL && pContext->pNestedCalcHeap->min != NULL) {
+    SSTriggerRealtimeGroup *pGroup =
+        container_of(pContext->pNestedCalcHeap->min, SSTriggerRealtimeGroup, nestedCalcHeapNode);
+    if (pGroup->nestedCalcIndexed && pGroup->nestedPendingParamCount > 0 &&
+        pGroup->nestedCalcDeadline > nowNs) {
+      resumeTime = TMIN(resumeTime, pGroup->nestedCalcDeadline);
+    }
+  }
+  if (pContext->pMaxDelayHeap != NULL && pContext->pMaxDelayHeap->min != NULL) {
+    SSTriggerRealtimeGroup *pGroup =
+        container_of(pContext->pMaxDelayHeap->min, SSTriggerRealtimeGroup, heapNode);
+    if (pGroup->inMaxDelayHeap && pGroup->nextExecTime > nowNs) {
+      resumeTime = TMIN(resumeTime, pGroup->nextExecTime);
+    }
+  }
+  if (resumeTime == INT64_MAX) return TSDB_CODE_SUCCESS;
+  return stTriggerTaskAddWaitSessionCoalesced(pContext->pTask, pContext->sessionId, resumeTime,
+                                              STREAM_TRIGGER_WAIT_GENERIC);
+}
+
+static ESTriggerContextStatus stRealtimeContextCalcWaitStatus(const SSTriggerRealtimeContext *pContext) {
+  // Only WAL page responses require FETCH_META. Other in-flight pulls keep the status their
+  // response handler validates (pseudo columns, group values, calc data, or LAST_TS).
+  if (stRealtimeContextHasPendingNonWalPagePulls(pContext)) return pContext->status;
+  return stRealtimeContextHasPendingWalPagePulls(pContext) ? STRIGGER_CONTEXT_FETCH_META
+                                                           : STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+}
+
+static int32_t stRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext *pContext, int64_t nowNs, bool *pWait) {
   SStreamTriggerTask *pTask = pContext->pTask;
   int32_t             code = TSDB_CODE_SUCCESS;
+  int32_t             calcLimit = stTriggerTaskCalcBatchLimit(pTask);
+  SArray             *pBusyGroups = NULL;
+  bool                wait = false;
+
+  if (pWait != NULL) *pWait = false;
 
   if (pContext->pNestedCalcMaterialization != NULL) {
-    if (pContext->curReaderIdx > 0) return TSDB_CODE_SUCCESS;
+    if (pContext->curReaderIdx > 0) {
+      if (pWait != NULL) *pWait = true;
+      return TSDB_CODE_SUCCESS;
+    }
     code = stCompleteRealtimeNestedCalcDataPull(pContext);
     if (code != TSDB_CODE_SUCCESS) return code;
-    if (!pTask->multiGroupBatch) {
+    if (!pTask->multiGroupBatch || stUsesTimeAlignRows(pTask)) {
       code = stRealtimeContextFlushCalcRequest(pContext);
       if (code != TSDB_CODE_SUCCESS) return code;
       pContext->status = STRIGGER_CONTEXT_FETCH_META;
-      return TSDB_CODE_SUCCESS;
+      if (!stUsesTimeAlignRows(pTask)) return TSDB_CODE_SUCCESS;
     }
   }
 
   if (pContext->pCalcReq != NULL) {
+    calcLimit = stTriggerTaskCalcRequestBatchLimit(pTask, pContext->pCalcReq);
     int32_t count = 0;
     code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &count);
     if (code != TSDB_CODE_SUCCESS) goto _error;
-    if (count == STREAM_CALC_REQ_MAX_WIN_NUM) {
+    if (count >= calcLimit) {
       code = stRealtimeContextFlushCalcRequest(pContext);
       if (code != TSDB_CODE_SUCCESS) goto _error;
       pContext->status = STRIGGER_CONTEXT_FETCH_META;
-      return TSDB_CODE_SUCCESS;
+      // A TIME_ALIGN request holds one group; keep scanning for another due group.
+      if (!stUsesTimeAlignRows(pTask)) return TSDB_CODE_SUCCESS;
     }
   }
 
   while (pContext->pNestedCalcHeap != NULL && pContext->pNestedCalcHeap->min != NULL) {
     SSTriggerRealtimeGroup *pGroup =
         container_of(pContext->pNestedCalcHeap->min, SSTriggerRealtimeGroup, nestedCalcHeapNode);
+    if (pContext->pCalcReq != NULL) {
+      calcLimit = stTriggerTaskCalcRequestBatchLimit(pTask, pContext->pCalcReq);
+    } else {
+      calcLimit = stTriggerTaskCalcBatchLimit(pTask);
+    }
     if (!pGroup->nestedCalcIndexed || pGroup->nestedPendingParamCount <= 0) {
       code = TSDB_CODE_INTERNAL_ERROR;
       goto _error;
@@ -29333,11 +29894,21 @@ static int32_t stRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext *pCo
       break;
     }
 
+    if (pContext->pCalcReq == NULL && stUsesTimeAlignRows(pTask) &&
+        stRealtimeCalcGroupIsRunning(pTask, pContext->sessionId, pGroup->gid)) {
+      code = stRealtimeContextDeferNestedBusyGroup(pContext, pGroup, &pBusyGroups);
+      if (code != TSDB_CODE_SUCCESS) goto _error;
+      if (pContext->pNestedCalcHeap->min != NULL) continue;
+      pContext->status = stRealtimeContextCalcWaitStatus(pContext);
+      goto _done;
+    }
+
     if (stTriggerTaskNeedGroupColVals(pTask, true)) {
       void *px = tSimpleHashGet(pContext->pGroupColVals, &pGroup->gid, sizeof(pGroup->gid));
       if (px == NULL) {
         pContext->status = STRIGGER_CONTEXT_SEND_CALC_REQ;
-        return stRealtimeContextSendGroupColValuePull(pContext, pGroup->gid);
+        code = stRealtimeContextSendGroupColValuePull(pContext, pGroup->gid);
+        goto _done;
       }
       if (*(SArray **)px == NULL) {
         code = stDropRealtimeNestedGroupPending(pGroup);
@@ -29350,19 +29921,22 @@ static int32_t stRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext *pCo
     if (pContext->pCalcReq == NULL) {
       if ((pTask->placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS) != 0 &&
           stRealtimeCalcGroupIsRunning(pTask, pContext->sessionId, pGroup->gid)) {
-        pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
-        return TSDB_CODE_SUCCESS;
+        pContext->status = stRealtimeContextCalcWaitStatus(pContext);
+        goto _done;
       }
       code = stTriggerTaskAcquireRequest(pTask, pContext->sessionId, pGroup->gid, &pContext->pCalcReq);
       if (code != TSDB_CODE_SUCCESS) goto _error;
       if (pContext->pCalcReq == NULL) {
-        if (pTask->lowLatencyCalc || pContext->nestedPendingParamCount >= tsStreamTriggerMaxPendingParams) {
-          pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+        if (stUsesTimeAlignRows(pTask) || pTask->lowLatencyCalc ||
+            pContext->nestedPendingParamCount >= tsStreamTriggerMaxPendingParams) {
+          pContext->status = stRealtimeContextCalcWaitStatus(pContext);
         } else {
           pContext->status = STRIGGER_CONTEXT_FETCH_META;
         }
-        return TSDB_CODE_SUCCESS;
+        wait = stRealtimeContextHasPendingWalPulls(pContext);
+        goto _done;
       }
+      calcLimit = stTriggerTaskCalcRequestBatchLimit(pTask, pContext->pCalcReq);
       code = stTriggerTaskInitCalcRequestGroup(pContext->pCalcReq, pGroup->gid, pContext->pCalcReq->createTable,
                                                &pGroupCalc);
       if (code != TSDB_CODE_SUCCESS) goto _error;
@@ -29385,8 +29959,11 @@ static int32_t stRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext *pCo
         code = needsMaterialization ? stStartRealtimeNestedCalcDataPull(pContext)
                                     : stRealtimeContextFlushCalcRequest(pContext);
         if (code != TSDB_CODE_SUCCESS) goto _error;
-        if (!needsMaterialization) pContext->status = STRIGGER_CONTEXT_FETCH_META;
-        return TSDB_CODE_SUCCESS;
+        if (!needsMaterialization) {
+          pContext->status = STRIGGER_CONTEXT_FETCH_META;
+          if (stUsesTimeAlignRows(pTask)) continue;
+        }
+        goto _done;
       }
     }
 
@@ -29394,18 +29971,21 @@ static int32_t stRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext *pCo
     code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
     if (code != TSDB_CODE_SUCCESS) goto _error;
     int32_t appended = 0;
-    code = stRealtimeGroupAppendPendingNestedCalc(pGroup, pGroupCalc, STREAM_CALC_REQ_MAX_WIN_NUM - requestCount,
-                                                  &appended);
+    code = stRealtimeGroupAppendPendingNestedCalc(pGroup, pGroupCalc, calcLimit - requestCount, &appended);
     if (code != TSDB_CODE_SUCCESS) goto _error;
     code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
     if (code != TSDB_CODE_SUCCESS) goto _error;
-    if (requestCount == STREAM_CALC_REQ_MAX_WIN_NUM || !pTask->multiGroupBatch) {
+    if (requestCount >= calcLimit || !pTask->multiGroupBatch ||
+        (stUsesTimeAlignRows(pTask) && requestCount > 0)) {
       bool needsMaterialization = pContext->pNestedCalcMaterialization != NULL;
       code = needsMaterialization ? stStartRealtimeNestedCalcDataPull(pContext)
                                   : stRealtimeContextFlushCalcRequest(pContext);
       if (code != TSDB_CODE_SUCCESS) goto _error;
-      if (!needsMaterialization) pContext->status = STRIGGER_CONTEXT_FETCH_META;
-      return TSDB_CODE_SUCCESS;
+      if (!needsMaterialization) {
+        pContext->status = STRIGGER_CONTEXT_FETCH_META;
+        if (stUsesTimeAlignRows(pTask) && requestCount > 0) continue;
+      }
+      goto _done;
     }
   }
 
@@ -29417,20 +29997,52 @@ static int32_t stRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext *pCo
       bool needsMaterialization = pContext->pNestedCalcMaterialization != NULL;
       code = needsMaterialization ? stStartRealtimeNestedCalcDataPull(pContext)
                                   : stRealtimeContextFlushCalcRequest(pContext);
-      if (code == TSDB_CODE_SUCCESS && needsMaterialization) return TSDB_CODE_SUCCESS;
+      if (code == TSDB_CODE_SUCCESS && needsMaterialization) goto _done;
     } else {
       code = stTriggerTaskReleaseRequest(pTask, &pContext->pCalcReq, false);
     }
     if (code != TSDB_CODE_SUCCESS) goto _error;
   }
-  pContext->status = STRIGGER_CONTEXT_FETCH_META;
-  return TSDB_CODE_SUCCESS;
+  pContext->status = pBusyGroups == NULL ? STRIGGER_CONTEXT_FETCH_META
+                                         : stRealtimeContextCalcWaitStatus(pContext);
+  goto _done;
 
 _error:
   stDestroyRealtimeNestedCalcMaterialization(&pContext->pNestedCalcMaterialization);
   if (pContext->pCalcReq != NULL) TAOS_UNUSED(stTriggerTaskReleaseRequest(pTask, &pContext->pCalcReq, false));
+_done:
+  if (code == TSDB_CODE_SUCCESS && pBusyGroups != NULL) {
+    code = stRealtimeContextArmBusyNestedWait(pContext, nowNs);
+  }
+  if (pWait != NULL) {
+    *pWait = wait || pContext->pNestedCalcMaterialization != NULL ||
+             pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST ||
+             pContext->status == STRIGGER_CONTEXT_SEND_CALC_REQ || pBusyGroups != NULL ||
+             (pContext->status == STRIGGER_CONTEXT_FETCH_META && stRealtimeContextHasPendingWalPulls(pContext) &&
+              pContext->nestedPendingParamCount > 0);
+  }
+  stRealtimeContextRestoreNestedBusyGroups(pContext, &pBusyGroups);
   return code;
 }
+
+#if defined(BUILD_TEST)
+int32_t stTestRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
+  return stRealtimeContextDispatchNestedCalc(pContext, nowNs, NULL);
+}
+
+int32_t stTestRealtimeContextCalcWaitStatus(SSTriggerRealtimeContext *pContext) {
+  return stRealtimeContextCalcWaitStatus(pContext);
+}
+
+bool stTestRealtimeContextHasPendingNonWalPagePulls(const SSTriggerRealtimeContext *pContext) {
+  return stRealtimeContextHasPendingNonWalPagePulls(pContext);
+}
+
+bool stTestRealtimeContextMayBypassPendingWalPull(const SSTriggerRealtimeContext *pContext,
+                                                  bool                      hasDueDeferredGroup) {
+  return stRealtimeContextMayBypassPendingWalPull(pContext, hasDueDeferredGroup);
+}
+#endif
 
 static int32_t stAppendOrdinaryGroupReadInfoForNode(SSTriggerCalcRequest *pReq, int32_t vgId,
                                                     const SSTriggerGroupReadInfo *pReadInfo, bool newGroup) {
@@ -29680,6 +30292,251 @@ _end:
   return code;
 }
 
+// A TIME_ALIGN MAX_DELAY round may span several capped requests. Keep the first cutoff
+// fixed until the round is exhausted so slow batches cannot starve later due windows.
+// The cursor is a stable object-pool node index; a mutation generation restarts it once
+// when windows are added, removed, or their deadlines change.
+static int64_t stRealtimeGroupPrepareMaxDelayRound(SSTriggerRealtimeGroup *pGroup, int64_t maxDelayNs,
+                                                   int64_t dueThrough) {
+  if (pGroup == NULL || pGroup->pContext == NULL || pGroup->pContext->pTask == NULL ||
+      !stUsesTimeAlignRows(pGroup->pContext->pTask)) {
+    return dueThrough;
+  }
+  if (!pGroup->hasMaxDelayRound || pGroup->maxDelayRoundDelayNs != maxDelayNs) {
+    pGroup->hasMaxDelayRound = true;
+    pGroup->maxDelayRoundDelayNs = maxDelayNs;
+    pGroup->maxDelayRoundCutoff = dueThrough;
+    pGroup->maxDelayRoundNextIdx = pGroup->windows.headIdx;
+    pGroup->maxDelayRoundWindowsGeneration = pGroup->windowsGeneration;
+  } else {
+    if (pGroup->pContext->walCheckpointMaxDelayCutoff) {
+      // Only an explicit checkpoint may tighten an admitted round.
+      pGroup->maxDelayRoundCutoff = TMIN(pGroup->maxDelayRoundCutoff, dueThrough);
+    }
+    if (pGroup->maxDelayRoundWindowsGeneration != pGroup->windowsGeneration) {
+      pGroup->maxDelayRoundNextIdx = pGroup->windows.headIdx;
+      pGroup->maxDelayRoundWindowsGeneration = pGroup->windowsGeneration;
+    }
+  }
+  return pGroup->maxDelayRoundCutoff;
+}
+
+static void stRealtimeGroupFinishMaxDelayRound(SSTriggerRealtimeGroup *pGroup) {
+  if (pGroup == NULL) return;
+  pGroup->hasMaxDelayRound = false;
+  pGroup->maxDelayRoundCutoff = 0;
+  pGroup->maxDelayRoundDelayNs = 0;
+  pGroup->maxDelayRoundNextIdx = TOBJPOOL_INVALID_IDX;
+  pGroup->maxDelayRoundWindowsGeneration = 0;
+}
+
+static bool stRealtimeGroupGetMaxDelayEarliest(const SSTriggerRealtimeGroup *pGroup, int64_t maxDelayNs,
+                                               int64_t *pEarliest) {
+  if (pGroup == NULL || pEarliest == NULL || !pGroup->maxDelayScanValid ||
+      pGroup->maxDelayScanDelayNs != maxDelayNs ||
+      pGroup->maxDelayScanWindowsGeneration != pGroup->windowsGeneration) {
+    return false;
+  }
+  *pEarliest = pGroup->maxDelayScanEarliest;
+  return true;
+}
+
+static void stRealtimeGroupCacheMaxDelayEarliest(SSTriggerRealtimeGroup *pGroup, int64_t maxDelayNs,
+                                                 int64_t earliest) {
+  if (pGroup == NULL || earliest == INT64_MAX) return;
+  pGroup->maxDelayScanEarliest = earliest;
+  pGroup->maxDelayScanDelayNs = maxDelayNs;
+  pGroup->maxDelayScanWindowsGeneration = pGroup->windowsGeneration;
+  pGroup->maxDelayScanValid = true;
+}
+
+static bool stRealtimeGroupMaxDelayInputBlocked(const SSTriggerRealtimeGroup *pGroup, int64_t now) {
+  return pGroup != NULL && pGroup->pContext != NULL && stUsesTimeAlignRows(pGroup->pContext->pTask) &&
+         pGroup->maxDelayAwaitingInput && !pGroup->hasMaxDelayRound &&
+         (stRealtimeGroupHasPendingParams(pGroup) || pGroup->maxDelayInputBarrierDeadline > now);
+}
+
+static void stRealtimeGroupNoteMaxDelayOutputDrained(SSTriggerRealtimeGroup *pGroup, bool hadPending,
+                                                     int64_t now) {
+  if (pGroup == NULL || !hadPending) return;
+  bool nested = pGroup->pContext->nestedWindowPlan;
+  bool empty = nested ? listHead(&pGroup->pendingNestedParWinEvents) == NULL &&
+                            listHead(&pGroup->pendingNestedEvents) == NULL
+                      : !stRealtimeGroupHasPendingParams(pGroup);
+  if (!nested && empty) pGroup->maxDelayRepairPrefixPending = false;
+  if (empty && pGroup->maxDelayAwaitingInput && pGroup->maxDelayInputBarrierDeadline <= now) {
+    // A previous round that consumed its whole backlog while the next deadline
+    // expired must yield one input poll before admitting another period.
+    pGroup->maxDelayInputBarrierDeadline = INT64_MAX;
+  }
+}
+
+static int32_t stRealtimeGroupAppendDueMaxDelayWindows(SSTriggerRealtimeGroup *pGroup, SArray *pParams,
+                                                       int32_t limit, int64_t now, int32_t *pAppended) {
+  if (pGroup == NULL || pGroup->pContext == NULL || pGroup->pContext->pTask == NULL || pParams == NULL ||
+      pAppended == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pAppended = 0;
+
+  SSTriggerRealtimeContext *pContext = pGroup->pContext;
+  SStreamTriggerTask       *pTask = pContext->pTask;
+  int64_t                   maxDelayNs = stGroupMaxDelayNs(pTask, pGroup);
+  if (maxDelayNs <= 0 || pGroup->windows.neles <= 0) {
+    if (pGroup->hasMaxDelayRound) stRealtimeGroupFinishMaxDelayRound(pGroup);
+    if (pGroup->windows.neles <= 0) stRealtimeGroupClearMaxDelayInputBarrier(pGroup);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  bool    useRoundCursor = stUsesTimeAlignRows(pTask);
+  bool    repairPending = stTriggerTaskHasOpenRepair(pTask, pGroup->gid);
+  if (!useRoundCursor || !repairPending) pGroup->maxDelayRepairDue = false;
+  if (limit <= 0 && !useRoundCursor) return TSDB_CODE_SUCCESS;
+  if (useRoundCursor && repairPending && pGroup->maxDelayRepairDue) return TSDB_CODE_SUCCESS;
+
+  int64_t dueThrough =
+      pContext->walCheckpointMaxDelayCutoff ? pContext->walCheckpointMaxDelayCutoff : now;
+  if (useRoundCursor && pGroup->maxDelayAwaitingInput && pGroup->nextExecTime > dueThrough &&
+      pGroup->nextExecTime == pGroup->maxDelayInputBarrierDeadline) {
+    dueThrough = pGroup->nextExecTime;
+  }
+  int64_t cachedEarliest = INT64_MAX;
+  if (stRealtimeGroupGetMaxDelayEarliest(pGroup, maxDelayNs, &cachedEarliest) && dueThrough < cachedEarliest) {
+    return TSDB_CODE_SUCCESS;
+  }
+  pGroup->maxDelayScanValid = false;
+
+  int64_t cutoff = dueThrough;
+  int64_t startIdx = pGroup->windows.headIdx;
+  if (useRoundCursor) {
+    cutoff = stRealtimeGroupPrepareMaxDelayRound(pGroup, maxDelayNs, dueThrough);
+    if (pGroup->maxDelayRoundNextIdx == TOBJPOOL_INVALID_IDX) {
+      stRealtimeGroupFinishMaxDelayRound(pGroup);
+      return TSDB_CODE_SUCCESS;
+    }
+    startIdx = pGroup->maxDelayRoundNextIdx;
+  }
+
+  SObjListIter iter = {0};
+  int64_t      earliest = INT64_MAX;
+  bool         canCache = startIdx == pGroup->windows.headIdx;
+  bool         complete = true;
+  bool         sawDue = false;
+  taosObjListInitIter(&pGroup->windows, &iter, TOBJLIST_ITER_FORWARD);
+  iter.nextIdx = startIdx;
+  while (iter.nextIdx != TOBJPOOL_INVALID_IDX) {
+    int64_t nodeIdx = iter.nextIdx;
+    SSTriggerWindow *pWindow = taosObjListIterNext(&iter);
+    if (pWindow == NULL) {
+      complete = false;
+      break;
+    }
+    if (pWindow->stateZeroPending) {
+      if (useRoundCursor) pGroup->maxDelayRoundNextIdx = iter.nextIdx;
+      continue;
+    }
+    int64_t deadline = pWindow->prevProcTime + maxDelayNs;
+    if (deadline > cutoff) {
+      earliest = TMIN(earliest, deadline);
+      if (useRoundCursor) pGroup->maxDelayRoundNextIdx = iter.nextIdx;
+      continue;
+    }
+    sawDue = true;
+    if (!useRoundCursor && *pAppended >= limit) {
+      complete = false;
+      if (useRoundCursor) pGroup->maxDelayRoundNextIdx = nodeIdx;
+      break;
+    }
+
+    if (repairPending) {
+      if (pGroup->pStateTrueFor != NULL) pGroup->pStateTrueFor->duePreviewWindowId = pWindow->stateWindowId;
+      if (useRoundCursor) {
+        if (!pGroup->maxDelayRepairDue) {
+          pGroup->maxDelayRepairPrefixPending = stRealtimeGroupHasPendingParams(pGroup);
+        }
+        if (pTask->triggerType != STREAM_TRIGGER_STATE || pGroup->pStateTrueFor == NULL) {
+          if (pGroup->pMaxDelayRepairWindows == NULL) {
+            pGroup->pMaxDelayRepairWindows = taosArrayInit(2, sizeof(SSTriggerRepairDueWindow));
+            if (pGroup->pMaxDelayRepairWindows == NULL) return terrno;
+          }
+          SSTriggerRepairDueWindow saved = {.window = *pWindow};
+          if (taosArrayPush(pGroup->pMaxDelayRepairWindows, &saved) == NULL) return terrno;
+          pGroup->maxDelayRepairDue = true;
+          pGroup->maxDelayRoundNextIdx = iter.nextIdx;
+          continue;
+        }
+        pGroup->maxDelayRepairDue = true;
+        pGroup->maxDelayRoundNextIdx = nodeIdx;
+        complete = false;
+        break;
+      }
+      pWindow->prevProcTime = TMAX(now, cutoff);
+      continue;
+    }
+
+    SSTriggerNotifyWindow window = {.range = pWindow->range, .wrownum = pWindow->wrownum,
+                                    .stateWindowId = pWindow->stateWindowId};
+    if (window.stateWindowId == 0) window.range.ekey &= (~TRIGGER_GROUP_UNCLOSED_WINDOW_MASK);
+    SSTriggerCalcParam param = {.triggerTime = now};
+    int32_t            code = stRealtimeGroupFillParam(pGroup, &param, &window);
+    if (code != TSDB_CODE_SUCCESS) {
+      if (useRoundCursor) pGroup->maxDelayRoundNextIdx = nodeIdx;
+      return code;
+    }
+    if (stStateTrueForWindowNeedsHistoryRecalc(pGroup, param.wstart)) {
+      code = stTriggerTaskAddStateWindowPreview(pTask, pGroup, &param);
+      if (code != TSDB_CODE_SUCCESS) {
+        if (useRoundCursor) pGroup->maxDelayRoundNextIdx = nodeIdx;
+        return code;
+      }
+      pWindow->prevProcTime = TMAX(now, cutoff);
+      if (useRoundCursor) earliest = TMIN(earliest, pWindow->prevProcTime + maxDelayNs);
+      if (useRoundCursor) pGroup->maxDelayRoundNextIdx = iter.nextIdx;
+      continue;
+    }
+    stRealtimeGroupApplyMaxDelayPrevSnapshot(pGroup, &param);
+    if (useRoundCursor && *pAppended >= limit) {
+      // The wire request is capped, not the admitted round. Preserve every due
+      // window before another WAL page can close or remove its live state. The
+      // pending-parameter limit is a soft high watermark for this atomic round.
+      code = taosObjListAppend(&pGroup->pPendingCalcParams, &param);
+      if (code != TSDB_CODE_SUCCESS) {
+        tDestroySSTriggerCalcParam(&param);
+        if (useRoundCursor) pGroup->maxDelayRoundNextIdx = nodeIdx;
+        return code;
+      }
+    } else {
+      // The single-group path amends at send time; grouped callers amend only appended entries.
+      if (taosArrayPush(pParams, &param) == NULL) {
+        tDestroySSTriggerCalcParam(&param);
+        if (useRoundCursor) pGroup->maxDelayRoundNextIdx = nodeIdx;
+        return terrno;
+      }
+      ++*pAppended;
+    }
+    pWindow->prevProcTime = TMAX(now, cutoff);
+    if (useRoundCursor) earliest = TMIN(earliest, pWindow->prevProcTime + maxDelayNs);
+    if (useRoundCursor) pGroup->maxDelayRoundNextIdx = iter.nextIdx;
+  }
+
+  if (useRoundCursor && pGroup->maxDelayRoundNextIdx == TOBJPOOL_INVALID_IDX) {
+    if (sawDue && !repairPending) {
+      stRealtimeGroupSetMaxDelayInputBarrier(pGroup, earliest);
+    } else if (!sawDue && pGroup->maxDelayAwaitingInput) {
+      if (earliest != INT64_MAX) {
+        pGroup->maxDelayInputBarrierDeadline = earliest;
+      } else {
+        stRealtimeGroupClearMaxDelayInputBarrier(pGroup);
+      }
+    }
+    stRealtimeGroupFinishMaxDelayRound(pGroup);
+  }
+  if (complete && canCache && !sawDue && earliest != INT64_MAX) {
+    stRealtimeGroupCacheMaxDelayEarliest(pGroup, maxDelayNs, earliest);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stRealtimeGroupAppendPendingCalc(SSTriggerRealtimeGroup *pGroup, SSTriggerGroupCalcInfo *pGroupCalc,
                                                 int32_t limit, int32_t *pAppended) {
   if (pGroup == NULL || pGroup->pContext == NULL || pGroupCalc == NULL || pGroupCalc->pParams == NULL || limit <= 0 ||
@@ -29692,6 +30549,7 @@ static int32_t stRealtimeGroupAppendPendingCalc(SSTriggerRealtimeGroup *pGroup, 
   int32_t                   code = TSDB_CODE_SUCCESS;
 
   stTriggerTaskApplyPrevWindowUpdates(pTask, false);
+  bool hadPending = stRealtimeGroupHasPendingParams(pGroup);
 
   const bool newGroup = taosArrayGetSize(pGroupCalc->pParams) == 0;
   if (newGroup) {
@@ -29747,44 +30605,22 @@ static int32_t stRealtimeGroupAppendPendingCalc(SSTriggerRealtimeGroup *pGroup, 
   }
 
   int64_t maxDelayNs = stGroupMaxDelayNs(pTask, pGroup);
+  int64_t now = taosGetTimestampNs();
+  stRealtimeGroupNoteMaxDelayOutputDrained(pGroup, hadPending, now);
   if (*pAppended < limit && moved == 0 && maxDelayNs > 0 &&
+      !stRealtimeGroupMaxDelayInputBlocked(pGroup, now) &&
       (pGroup->pStateTrueFor == NULL || !pGroup->pStateTrueFor->unsafeTimePrefix)) {
-    int64_t          now = taosGetTimestampNs();
-    int64_t          dueThrough = pContext->walCheckpointMaxDelayCutoff ? pContext->walCheckpointMaxDelayCutoff : now;
-    bool             repairPending = stTriggerTaskHasOpenRepair(pTask, pGroup->gid);
-    SObjListIter     iter = {0};
-    SSTriggerWindow *pWindow = NULL;
-    taosObjListInitIter(&pGroup->windows, &iter, TOBJLIST_ITER_FORWARD);
-    while (*pAppended < limit && (pWindow = taosObjListIterNext(&iter)) != NULL) {
-      if (pWindow->stateZeroPending) continue;
-      if (pWindow->prevProcTime + maxDelayNs > dueThrough) continue;
-      if (repairPending) {
-        if (pGroup->pStateTrueFor != NULL) pGroup->pStateTrueFor->duePreviewWindowId = pWindow->stateWindowId;
-        pWindow->prevProcTime = TMAX(now, dueThrough);
-        continue;
-      }
-      SSTriggerNotifyWindow window = {.range = pWindow->range, .wrownum = pWindow->wrownum,
-                                     .stateWindowId = pWindow->stateWindowId};
-      if (window.stateWindowId == 0) window.range.ekey &= (~TRIGGER_GROUP_UNCLOSED_WINDOW_MASK);
-      SSTriggerCalcParam param = {.triggerTime = now};
-      code = stRealtimeGroupFillParam(pGroup, &param, &window);
-      if (code != TSDB_CODE_SUCCESS) return code;
-      if (stStateTrueForWindowNeedsHistoryRecalc(pGroup, param.wstart)) {
-        code = stTriggerTaskAddStateWindowPreview(pTask, pGroup, &param);
-        if (code != TSDB_CODE_SUCCESS) return code;
-        pWindow->prevProcTime = TMAX(now, dueThrough);
-        continue;
-      }
-      stRealtimeGroupApplyMaxDelayPrevSnapshot(pGroup, &param);
-      stAmendOrdinaryCalcParam(pContext, &param);
-      if (taosArrayPush(pGroupCalc->pParams, &param) == NULL) {
-        tDestroySSTriggerCalcParam(&param);
-        return terrno;
-      }
-      ++pContext->pCalcReq->assembledParamCount;
-      pWindow->prevProcTime = TMAX(now, dueThrough);
-      ++*pAppended;
+    int32_t firstMaxDelayParam = taosArrayGetSize(pGroupCalc->pParams);
+    int32_t maxDelayAppended = 0;
+    code = stRealtimeGroupAppendDueMaxDelayWindows(pGroup, pGroupCalc->pParams, limit - *pAppended, now,
+                                                   &maxDelayAppended);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    // Pending moves amend themselves; only newly appended MAX_DELAY params still need one amendment.
+    for (int32_t i = firstMaxDelayParam; i < taosArrayGetSize(pGroupCalc->pParams); ++i) {
+      stAmendOrdinaryCalcParam(pContext, taosArrayGet(pGroupCalc->pParams, i));
     }
+    pContext->pCalcReq->assembledParamCount += maxDelayAppended;
+    *pAppended += maxDelayAppended;
   }
 
   if (*pAppended > 0) {
@@ -29798,9 +30634,20 @@ static int32_t stRealtimeGroupAppendPendingCalc(SSTriggerRealtimeGroup *pGroup, 
       if (code != TSDB_CODE_SUCCESS) return code;
     }
   }
-  int64_t now = taosGetTimestampNs();
+  int64_t eligibleDeadline = pGroup->nextExecTime;
   pGroup->nextExecTime = 0;
-  return stRealtimeGroupUpdateExecTime(pGroup, now, false);
+  int32_t execCode = stRealtimeGroupUpdateExecTime(pGroup, now, false);
+  if (execCode == TSDB_CODE_SUCCESS) stRealtimeGroupKeepDueDeadline(pGroup, eligibleDeadline, now);
+  return execCode;
+}
+
+int32_t stTestRealtimeGroupAppendPendingCalc(SSTriggerRealtimeGroup *pGroup, SSTriggerGroupCalcInfo *pGroupCalc,
+                                             int32_t limit, int32_t *pAppended) {
+  return stRealtimeGroupAppendPendingCalc(pGroup, pGroupCalc, limit, pAppended);
+}
+
+int32_t stTestRealtimeGroupUpdateExecTime(SSTriggerRealtimeGroup *pGroup, int64_t now, bool enterHeap) {
+  return stRealtimeGroupUpdateExecTime(pGroup, now, enterHeap);
 }
 
 static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, bool sendOnly) {
@@ -31743,6 +32590,7 @@ static int32_t stStateTrueForApplyHistory(SSTriggerRealtimeContext *pContext, in
     if (pHandoff->hasWindow) {
       code = taosObjListAppend(&pGroup->windows, &pHandoff->window);
       if (code != TSDB_CODE_SUCCESS) break;
+      stRealtimeGroupNoteWindowsChanged(pGroup);
     }
     pGroup->pStateTrueFor = pHandoff->pRuntime;
     pHandoff->pRuntime = NULL;
@@ -31759,6 +32607,7 @@ static int32_t stStateTrueForApplyHistory(SSTriggerRealtimeContext *pContext, in
     SSTriggerWindow *pWindow = taosObjListGetHead(&pGroup->windows);
     if (pWindow != NULL && pWindow->stateWindowId == pGroup->stateReplay.timerWindowId) {
       pWindow->prevProcTime = pGroup->stateReplay.timerNs;
+      stRealtimeGroupNoteWindowsChanged(pGroup);
     }
     if (pGroup->stateReplay.rows != 0 && !pGroup->stateReplayValidated &&
         pGroup->pStateTrueFor->progress.rows >= pGroup->stateReplay.rows) {
@@ -31869,6 +32718,7 @@ static int32_t stMoveAlignedRepairs(SSTriggerRealtimeContext *old, SSTriggerReal
       taosObjListInitIter(&group->windows, &iter, TOBJLIST_ITER_FORWARD);
       while ((window = taosObjListIterNext(&iter)) != NULL) {
         TAOS_CHECK_RETURN(taosObjListAppend(&dest->windows, window));
+        stRealtimeGroupNoteWindowsChanged(dest);
       }
       if (replayState) {
         SObjListIter paramIter = {0};
@@ -32782,6 +33632,8 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
   bool                nested = BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
   bool                periodicCheckpointChecked = false;
   bool                wasDrainingWal = pContext->drainingWalCheckpoint;
+  SArray             *pBusyGroups = NULL;
+  bool                resumedInputPage = false;
 
   if (pContext->bindingsRetryAtNs && !stRealtimeContextHasPendingWalPulls(pContext)) {
     TAOS_CHECK_RETURN(stRealtimeContextTryPublishDirtyBindings(pContext));
@@ -32953,10 +33805,8 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
     dropReady = !hasRunningReq && pContext->pCalcReq == NULL && (!nested || pContext->nestedPendingParamCount == 0);
   }
 
-  if (stRealtimeContextHasPendingWalPulls(pContext) &&
-      !dropReady &&
-      (!hasDueDeferredGroup || stTriggerTaskNeedGroupColVals(pTask, true) ||
-       stRealtimeContextHasPendingWalCalcPulls(pContext))) {
+  if (stRealtimeContextHasPendingWalPulls(pContext) && !dropReady &&
+      !stRealtimeContextMayBypassPendingWalPull(pContext, hasDueDeferredGroup)) {
     ST_TASK_DLOG("wal: defer realtime check until in-flight WAL pull responses arrive, status:%d", pContext->status);
     goto _end;
   }
@@ -33391,6 +34241,7 @@ _check:
     }
     if (pGroup->startupPending || waitingRepair ||
         (pGroup->alignedNormalPage && stAlignedNormalPageWaiting(pGroup->alignedNormalPage)) ||
+        (pGroup->maxDelayRepairDue && stTriggerTaskHasOpenRepair(pTask, pGroup->gid)) ||
         (stStateTrueForRequiresWalReplay(pTask) && stTriggerTaskHasOpenRepair(pTask, pGroup->gid))) {
       TD_DLIST_POP(&pContext->groupsToCheck, pGroup);
       TD_DLIST_APPEND(&pContext->groupsToCheck, pGroup);
@@ -33422,6 +34273,13 @@ _check:
           lino, _end, TSDB_CODE_INTERNAL_ERROR);
       pContext->status = STRIGGER_CONTEXT_CHECK_CONDITION;
       pContext->timeAlignWaiting = false;
+      if (stUsesTimeAlignRows(pTask) && pGroup->pWindowChain != NULL &&
+          !pGroup->nestedPeerGroupPinned && pGroup->pNestedPeerGroup == NULL &&
+          stWindowChainNextDelayDeadline(pGroup->pWindowChain) <= now) {
+        bool collected = false;
+        code = stRealtimeContextCollectDelayedGroup(pContext, pGroup, now, &collected);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
       code = stRealtimeGroupDriveNestedInputs(pGroup, now);
       QUERY_CHECK_CODE(code, lino, _end);
       if (pContext->timeAlignWaiting) goto _end;
@@ -33545,26 +34403,35 @@ _check:
     if (pContext->suppressOutput) {
       goto _end;
     }
+_nested_collect:
     code = stRealtimeContextCollectNestedDelayed(pContext, now);
     QUERY_CHECK_CODE(code, lino, _end);
-    code = stRealtimeContextDispatchNestedCalc(pContext, now);
+    bool nestedWait = false;
+    code = stRealtimeContextDispatchNestedCalc(pContext, now, &nestedWait);
     QUERY_CHECK_CODE(code, lino, _end);
-    if (pContext->pNestedCalcMaterialization != NULL || pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST ||
-        pContext->status == STRIGGER_CONTEXT_SEND_CALC_REQ) {
-      goto _end;
+    if (pContext->nestedDueCollectionPending && !nestedWait &&
+        pContext->nestedPendingParamCount < tsStreamTriggerMaxPendingParams) {
+      goto _nested_collect;
     }
+    if (nestedWait && stUsesTimeAlignRows(pTask) && !resumedInputPage &&
+        !pContext->nestedDueCollectionPending &&
+        pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST &&
+        TD_DLIST_NELES(&pContext->groupsToCheck) > 0 && !stRealtimeContextHasPendingWalPulls(pContext) &&
+        pContext->nestedPendingParamCount < tsStreamTriggerMaxPendingParams) {
+      // Only the dispatched group is running. Finish the remaining groups on this page once.
+      resumedInputPage = true;
+      pContext->status = STRIGGER_CONTEXT_CHECK_CONDITION;
+      waitingGroups = 0;
+      goto _check;
+    }
+    if (nestedWait) goto _end;
     goto _calc_done;
   }
 
   int64_t dispatchThrough = pContext->walCheckpointMaxDelayCutoff ? pContext->walCheckpointMaxDelayCutoff : now;
   if (pContext->pMinGroup == NULL && pContext->pMaxDelayHeap->min != NULL) {
     pContext->pMinGroup = container_of(pContext->pMaxDelayHeap->min, SSTriggerRealtimeGroup, heapNode);
-    if (pContext->pMinGroup->nextExecTime > dispatchThrough &&
-        !(pTask->lowLatencyCalc && (pContext->pMinGroup->pPendingCalcParams.neles > 0 ||
-                                    pContext->pMinGroup->pPendingParWinCalcParams.neles > 0)) &&
-        pContext->pMinGroup->pPendingCalcParams.neles < STREAM_CALC_REQ_MAX_WIN_NUM &&
-        pContext->pMinGroup->pPendingParWinCalcParams.neles < STREAM_CALC_REQ_MAX_WIN_NUM &&
-        pContext->calcParamPool.size < tsStreamTriggerMaxPendingParams) {
+    if (!stRealtimeContextCalcGroupIsDue(pContext, pContext->pMinGroup, dispatchThrough)) {
       ST_TASK_DLOG("realtime calc deferred, gid:%" PRId64 " nextExecTime:%" PRId64 " now:%" PRId64
                    " pendingParams:%" PRId64 " pendingParWinParams:%" PRId64 " keepWalPollingForIdle:%d",
                    pContext->pMinGroup->gid, pContext->pMinGroup->nextExecTime, now,
@@ -33594,8 +34461,42 @@ _check:
       QUERY_CHECK_CODE(code, lino, _end);
     }
     SSTriggerRealtimeGroup *pGroup = pContext->pMinGroup;
+    if (stUsesTimeAlignRows(pTask) && pGroup->maxDelayRepairDue &&
+        !pGroup->maxDelayRepairPrefixPending && stTriggerTaskHasOpenRepair(pTask, pGroup->gid)) {
+      // Owed MAX_DELAY results precede every later close from this group.
+      stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
+      pGroup->nextExecTime = 0;
+      pContext->pMinGroup = pContext->pMaxDelayHeap->min == NULL
+                                ? NULL
+                                : container_of(pContext->pMaxDelayHeap->min, SSTriggerRealtimeGroup, heapNode);
+      continue;
+    }
+    if (pContext->pCalcReq == NULL && stUsesTimeAlignRows(pTask) &&
+        stRealtimeCalcGroupIsRunning(pTask, pContext->sessionId, pGroup->gid)) {
+      // A capped batch still owns this group's output order. Defer only this group so another
+      // ready group can use an idle slot without changing the request's ownership.
+      code = stRealtimeContextDeferBusyGroup(pContext, pGroup, &pBusyGroups);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (pContext->pMinGroup == NULL ||
+          !stRealtimeContextCalcGroupIsDue(pContext, pContext->pMinGroup, dispatchThrough)) {
+        code = stRealtimeContextArmBusyDeferredWait(pContext, pContext->pMinGroup, dispatchThrough);
+        QUERY_CHECK_CODE(code, lino, _end);
+        pContext->pMinGroup = NULL;
+        pContext->status = stRealtimeContextCalcWaitStatus(pContext);
+        if (!resumedInputPage && pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST &&
+            TD_DLIST_NELES(&pContext->groupsToCheck) > 0 && !stRealtimeContextHasPendingWalPulls(pContext) &&
+            pContext->calcParamPool.size < tsStreamTriggerMaxPendingParams) {
+          resumedInputPage = true;
+          pContext->status = STRIGGER_CONTEXT_CHECK_CONDITION;
+          waitingGroups = 0;
+          goto _check;
+        }
+        goto _end;
+      }
+      continue;
+    }
     if (pContext->pCalcReq == NULL && taosArrayGetSize(pTask->runnerList) == 0) {
-      heapRemove(pContext->pMaxDelayHeap, &pGroup->heapNode);
+      stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
       pGroup->nextExecTime = 0;
       pContext->pMinGroup = pContext->pMaxDelayHeap->min == NULL
                                 ? NULL
@@ -33615,7 +34516,7 @@ _check:
           goto _end;
         }
         if (*(SArray **)px == NULL) {
-          heapRemove(pContext->pMaxDelayHeap, &pGroup->heapNode);
+          stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
           pGroup->nextExecTime = 0;
           pContext->pMinGroup = NULL;
           pContext->status = STRIGGER_CONTEXT_FETCH_META;
@@ -33627,14 +34528,15 @@ _check:
       if (pContext->pCalcReq == NULL) {
         if ((pTask->placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS) != 0 &&
             stRealtimeCalcGroupIsRunning(pTask, pContext->sessionId, pGroup->gid)) {
-          pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+          pContext->status = stRealtimeContextCalcWaitStatus(pContext);
           goto _end;
         }
         code = stTriggerTaskAcquireRequest(pTask, pContext->sessionId, pGroup->gid, &pContext->pCalcReq);
         QUERY_CHECK_CODE(code, lino, _end);
         if (pContext->pCalcReq == NULL) {
-          if (pTask->lowLatencyCalc || pContext->calcParamPool.size >= tsStreamTriggerMaxPendingParams) {
-            pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+          if (stUsesTimeAlignRows(pTask) || pTask->lowLatencyCalc ||
+              pContext->calcParamPool.size >= tsStreamTriggerMaxPendingParams) {
+            pContext->status = stRealtimeContextCalcWaitStatus(pContext);
             goto _end;
           }
           pContext->status = STRIGGER_CONTEXT_FETCH_META;
@@ -33675,13 +34577,13 @@ _check:
       int32_t requestCount = 0;
       code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
       QUERY_CHECK_CODE(code, lino, _end);
+      int32_t requestLimit = stTriggerTaskCalcRequestBatchLimit(pTask, pContext->pCalcReq);
       int32_t appended = 0;
-      code =
-          stRealtimeGroupAppendPendingCalc(pGroup, pGroupCalc, STREAM_CALC_REQ_MAX_WIN_NUM - requestCount, &appended);
+      code = stRealtimeGroupAppendPendingCalc(pGroup, pGroupCalc, requestLimit - requestCount, &appended);
       QUERY_CHECK_CODE(code, lino, _end);
       code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
       QUERY_CHECK_CODE(code, lino, _end);
-      if (requestCount == STREAM_CALC_REQ_MAX_WIN_NUM || !completeRoute) {
+      if (requestCount >= requestLimit || !completeRoute || stUsesTimeAlignRows(pTask)) {
         code = requestCount > 0 ? stRealtimeContextFlushCalcRequest(pContext)
                                : stTriggerTaskReleaseRequest(pTask, &pContext->pCalcReq, false);
         QUERY_CHECK_CODE(code, lino, _end);
@@ -33709,8 +34611,10 @@ _check:
             code = stTriggerTaskAcquireRequest(pTask, pContext->sessionId, pGroup->gid, &pContext->pCalcReq);
             QUERY_CHECK_CODE(code, lino, _end);
             if (pContext->pCalcReq == NULL) {
-              if (pTask->lowLatencyCalc || pContext->calcParamPool.size >= tsStreamTriggerMaxPendingParams) {
+              if (stUsesTimeAlignRows(pTask) || pTask->lowLatencyCalc ||
+                  pContext->calcParamPool.size >= tsStreamTriggerMaxPendingParams) {
                 ST_TASK_DLOG("pause due to no available runner for group %" PRId64, pGroup->gid);
+              pContext->status = stRealtimeContextCalcWaitStatus(pContext);
                 goto _end;
               } else {
                 ST_TASK_DLOG("skip calc due to no available runner for group %" PRId64, pGroup->gid);
@@ -33725,7 +34629,7 @@ _check:
           pContext->status = STRIGGER_CONTEXT_CHECK_CONDITION;
         }
         case STRIGGER_CONTEXT_CHECK_CONDITION: {
-          code = stRealtimeGroupRetrievePendingCalc(pGroup);
+          code = stRealtimeGroupRetrievePendingCalc(pGroup, dispatchThrough);
           QUERY_CHECK_CODE(code, lino, _end);
           pContext->status = STRIGGER_CONTEXT_SEND_CALC_REQ;
         }
@@ -33758,19 +34662,14 @@ _check:
         }
       }
     }
-    heapRemove(pContext->pMaxDelayHeap, &pGroup->heapNode);
+    stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
     if (pGroup->nextExecTime != 0) {
-      heapInsert(pContext->pMaxDelayHeap, &pGroup->heapNode);
+      stRealtimeGroupEnterMaxDelayHeap(pContext, pGroup);
     }
     pContext->status = pTask->multiGroupBatch ? STRIGGER_CONTEXT_FETCH_META : STRIGGER_CONTEXT_ACQUIRE_REQUEST;
     if (pContext->pMaxDelayHeap->min != NULL) {
       pContext->pMinGroup = container_of(pContext->pMaxDelayHeap->min, SSTriggerRealtimeGroup, heapNode);
-      if (pContext->pMinGroup->nextExecTime > dispatchThrough &&
-          !(pTask->lowLatencyCalc && (pContext->pMinGroup->pPendingCalcParams.neles > 0 ||
-                                      pContext->pMinGroup->pPendingParWinCalcParams.neles > 0)) &&
-          pContext->pMinGroup->pPendingCalcParams.neles < STREAM_CALC_REQ_MAX_WIN_NUM &&
-          pContext->pMinGroup->pPendingParWinCalcParams.neles < STREAM_CALC_REQ_MAX_WIN_NUM &&
-          pContext->calcParamPool.size < tsStreamTriggerMaxPendingParams) {
+      if (!stRealtimeContextCalcGroupIsDue(pContext, pContext->pMinGroup, dispatchThrough)) {
         if ((pContext->pMinGroup->pPendingCalcParams.neles > 0 ||
              pContext->pMinGroup->pPendingParWinCalcParams.neles > 0) &&
             !(hasWalProgress && pTask->idleTimeoutMs > 0) &&
@@ -33784,6 +34683,10 @@ _check:
           code = stTriggerTaskAddWaitSession(pTask, pContext->sessionId, resumeTime);
           QUERY_CHECK_CODE(code, lino, _end);
           goto _end;
+        }
+        if (pBusyGroups != NULL) {
+          code = stRealtimeContextArmBusyDeferredWait(pContext, pContext->pMinGroup, dispatchThrough);
+          QUERY_CHECK_CODE(code, lino, _end);
         }
         pContext->pMinGroup = NULL;
       }
@@ -33800,14 +34703,23 @@ _check:
     QUERY_CHECK_CODE(code, lino, _end);
     pContext->status = STRIGGER_CONTEXT_FETCH_META;
   }
+  if (pBusyGroups != NULL) {
+    stRealtimeContextRestoreBusyGroups(pContext, &pBusyGroups);
+    pContext->status = stRealtimeContextCalcWaitStatus(pContext);
+    goto _end;
+  }
 
 _calc_done:
+  if (nested && pContext->nestedDueCollectionPending) {
+    pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+    goto _end;
+  }
   if (pContext->walCheckpointMaxDelayCutoff) {
     HeapNode *min = pContext->pMaxDelayHeap->min;
     if (min &&
         container_of(min, SSTriggerRealtimeGroup, heapNode)->nextExecTime <= pContext->walCheckpointMaxDelayCutoff) {
       // A batch can flush before the remaining group gets a slot.
-      pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+      pContext->status = stRealtimeContextCalcWaitStatus(pContext);
       goto _end;
     }
     pContext->walCheckpointMaxDelayCutoff = 0;
@@ -34084,6 +34996,7 @@ _calc_done:
   }
 
 _end:
+  stRealtimeContextRestoreBusyGroups(pContext, &pBusyGroups);
   if (code == TSDB_CODE_SUCCESS && pContext == pTask->pRealtimeContext && pContext->drainingWalCheckpoint) {
     code = stRealtimeContextCaptureWalCheckpoint(pContext);
     if (code == TSDB_CODE_SUCCESS) {
@@ -34105,6 +35018,11 @@ _end:
     code = stTriggerTaskAddWaitSessionForReason(pTask, pContext->sessionId,
                                                 taosGetMonoTimestampNs() + STREAM_TRIGGER_IDLE_TIME_NS,
                                                 STREAM_TRIGGER_WAIT_WAL_CHECKPOINT);
+  }
+  if (code == TSDB_CODE_SUCCESS && pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST &&
+      stRealtimeContextHasPendingWalPulls(pContext)) {
+    // WAL response handlers require FETCH_META before applying their page.
+    pContext->status = STRIGGER_CONTEXT_FETCH_META;
   }
   if (pTask->checkpointSyncRetryMonoUs && checkStartMonoUs >= pTask->checkpointSyncRetryMonoUs &&
       pContext == pTask->pRealtimeContext) {
@@ -34920,6 +35838,11 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
   if (pContext->timeAlignRound && pReq->timeAlignWalRound == pContext->timeAlignRound &&
       (pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW || pReq->type == STRIGGER_PULL_WAL_META_NEW)) {
     pContext->timeAlignWalReplyRound = pContext->timeAlignRound;
+  }
+  if (pReq->type == STRIGGER_PULL_WAL_META_NEW || pReq->type == STRIGGER_PULL_WAL_DATA_NEW ||
+      pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW) {
+    code = stRealtimeContextReleaseMaxDelayInputBarrier(pContext, nowNs);
+    QUERY_CHECK_CODE(code, lino, _end);
   }
 
   ST_TASK_DLOG("receive pull response of type %d from task:%" PRIx64 ", code:%d", pReq->type, pReq->readerTaskId,
@@ -36700,6 +37623,12 @@ static int32_t stRealtimeContextProcCalcRsp(SSTriggerRealtimeContext *pContext, 
       }
     }
 
+    // A capped TIME_ALIGN batch can leave more finalized work for the same group. If an input
+    // pull is still in flight, let that reply re-enter the check after its data is applied;
+    // waking early would run input validation against an empty page and drop later windows.
+    bool wakeTimeAlign =
+        completed && stUsesTimeAlignRows(pTask) && !stRealtimeContextHasPendingWalPulls(pContext) &&
+        pContext->status == STRIGGER_CONTEXT_FETCH_META;
     bool wakeDrain = completed && pContext->drainingWalCheckpoint && pContext->status == STRIGGER_CONTEXT_FETCH_META;
     if (wakeDrain && pContext->pWalCheckpointWaits && stRealtimeContextWalCalcIsWaiting(pContext)) {
       HeapNode *min = pContext->pMaxDelayHeap->min;
@@ -36708,7 +37637,7 @@ static int32_t stRealtimeContextProcCalcRsp(SSTriggerRealtimeContext *pContext, 
                pContext->status != STRIGGER_CONTEXT_ACQUIRE_REQUEST && !pContext->walStallError) {
       stRealtimeContextFinishWalCheckpoint(pContext, taosGetTimestampNs());
     }
-    if (pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST || wakeDrain) {
+    if (pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST || wakeDrain || wakeTimeAlign) {
       // A released slot can unblock dispatch or finish the stalled WAL checkpoint.
       code = stTriggerTaskAttributeChildFailure(stRealtimeContextCheck(pContext), &failureRecordedByChild);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -36788,6 +37717,13 @@ static FORCE_INLINE int64_t stHistoryGroupPendingCalcCount(const SSTriggerHistor
          listNEles(&pGroup->pendingNestedEvents) + listNEles(&pGroup->pendingNestedParWinEvents);
 }
 
+// The request cap only slices work after eligibility is resolved. Keep the protocol-scale
+// backlog threshold here so automatic SESSION/STATE recalc can still replace a predecessor
+// that lies wholly before calcRange.
+static bool stHistoryGroupHasDispatchBacklog(const SSTriggerHistoryGroup *pGroup) {
+  return stHistoryGroupPendingCalcCount(pGroup) >= STREAM_CALC_REQ_MAX_WIN_NUM;
+}
+
 static int64_t stHistoryContextPendingCalcUpperBound(SSTriggerHistoryContext *pContext) {
   int64_t pending = pContext->calcParamPool.size;
   if (pContext->pMaxDelayHeap == NULL || pContext->pMaxDelayHeap->min == NULL) return pending;
@@ -36838,6 +37774,46 @@ static FORCE_INLINE void stHistoryGroupRefreshMaxDelayHeap(SSTriggerHistoryConte
   if (stHistoryGroupHasPendingCalc(pGroup)) {
     stHistoryGroupEnterMaxDelayHeap(pContext, pGroup);
   }
+}
+
+static SSTriggerHistoryGroup *stHistoryContextSelectDispatchGroup(SSTriggerHistoryContext *pContext, bool nested) {
+  if (pContext == NULL || pContext->pMaxDelayHeap == NULL || pContext->pMaxDelayHeap->min == NULL) return NULL;
+  SSTriggerHistoryGroup *pGroup =
+      container_of(pContext->pMaxDelayHeap->min, SSTriggerHistoryGroup, heapNode);
+  if ((nested || (pContext->progressStepId == 0 && pContext->pManualRecalcGroups == NULL) ||
+       !stHistoryGroupHasPendingCalc(pGroup)) &&
+      !pContext->finishCheck && stHistoryContextPendingCalcUpperBound(pContext) < tsStreamTriggerMaxPendingParams &&
+      !stHistoryGroupHasDispatchBacklog(pGroup)) {
+    return NULL;
+  }
+  return pGroup;
+}
+
+static int32_t stHistoryContextDeferBusyGroup(SSTriggerHistoryContext *pContext, SSTriggerHistoryGroup *pGroup,
+                                              bool nested, SArray **ppBusyGroups) {
+  if (pContext == NULL || pGroup == NULL || ppBusyGroups == NULL) return TSDB_CODE_INVALID_PARA;
+  if (*ppBusyGroups == NULL) {
+    *ppBusyGroups = taosArrayInit(4, POINTER_BYTES);
+    if (*ppBusyGroups == NULL) return terrno;
+  }
+  if (taosArrayPush(*ppBusyGroups, &pGroup) == NULL) return terrno;
+
+  stHistoryGroupLeaveMaxDelayHeap(pContext, pGroup);
+  pContext->pMinGroup = stHistoryContextSelectDispatchGroup(pContext, nested);
+  return TSDB_CODE_SUCCESS;
+}
+
+static void stHistoryContextRestoreBusyGroups(SSTriggerHistoryContext *pContext, SArray **ppBusyGroups) {
+  if (pContext == NULL || ppBusyGroups == NULL || *ppBusyGroups == NULL) return;
+  SArray *pBusyGroups = *ppBusyGroups;
+  for (int32_t i = 0; i < taosArrayGetSize(pBusyGroups); ++i) {
+    SSTriggerHistoryGroup *pGroup = *(SSTriggerHistoryGroup **)taosArrayGet(pBusyGroups, i);
+    if (pGroup != NULL && stHistoryGroupHasPendingCalc(pGroup)) {
+      stHistoryGroupEnterMaxDelayHeap(pContext, pGroup);
+    }
+  }
+  taosArrayDestroy(pBusyGroups);
+  *ppBusyGroups = NULL;
 }
 
 static int32_t stHistoryContextEnsureCalcDataCache(SSTriggerHistoryContext *pContext) {
@@ -38022,7 +38998,7 @@ static int32_t stHistoryContextPruneFailedBatchGroups(SSTriggerHistoryContext *p
     }
     if (IS_TRIGGER_GROUP_TO_CHECK(*group)) TD_DLIST_POP(&pContext->groupsToCheck, *group);
     if (pContext->pMinGroup == *group) pContext->pMinGroup = NULL;
-    if (pContext->checkedGroupGid == request->gid) pContext->checkedGroupGid = 0;
+    (*group)->calcChecked = false;
     stHistoryGroupLeaveMaxDelayHeap(pContext, *group);
     stHistoryGroupClearMetadatas(*group);
     taosObjListClearEx(&(*group)->pPendingCalcParams, tDestroySSTriggerCalcParam);
@@ -39150,6 +40126,21 @@ static int32_t stDrainAlignedSuffixBatch(SSTriggerHistoryContext *ctx, bool *wai
   TAOS_CHECK_RETURN(stHistoryContextCommitNestedLeafEffects(ctx));
   SSTriggerHistoryGroup **group = tSimpleHashGet(ctx->pGroups, &ctx->gid, sizeof(ctx->gid));
   if (!group) return TSDB_CODE_INTERNAL_ERROR;
+  if ((stHistoryGroupPendingCalcCount(*group) > 0 || ctx->pCalcReq != NULL) &&
+      stTriggerTaskNeedGroupColVals(ctx->pTask, true) &&
+      tSimpleHashGet(ctx->pGroupColVals, &ctx->gid, sizeof(ctx->gid)) == NULL) {
+    if (!ctx->notifyGroupColValuePending) {
+      ctx->notifyGroupColValuePending = true;
+      ctx->notifyGroupColValueGid = ctx->gid;
+      int32_t code = stHistoryContextSendPullReq(ctx, STRIGGER_PULL_GROUP_COL_VALUE);
+      if (code != TSDB_CODE_SUCCESS) {
+        ctx->notifyGroupColValuePending = false;
+        return code;
+      }
+    }
+    *waiting = true;
+    return TSDB_CODE_SUCCESS;
+  }
   while (stHistoryGroupPendingCalcCount(*group) || ctx->pCalcReq) {
     if (!ctx->pCalcReq)
       TAOS_CHECK_RETURN(stTriggerTaskAcquireRequest(ctx->pTask, ctx->sessionId, ctx->gid, &ctx->pCalcReq));
@@ -39159,13 +40150,19 @@ static int32_t stDrainAlignedSuffixBatch(SSTriggerHistoryContext *ctx, bool *wai
     }
     if (ctx->pCalcReq || stHistoryGroupPendingCalcCount(*group)) {
       *waiting = true;
-      return stTriggerTaskAddWaitSession(ctx->pTask, ctx->sessionId,
-                                         taosGetTimestampNs() + STREAM_TRIGGER_IDLE_TIME_NS);
+      return stTriggerTaskAddWaitSessionCoalesced(
+          ctx->pTask, ctx->sessionId, taosGetTimestampNs() + STREAM_TRIGGER_IDLE_TIME_NS,
+          STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK);
     }
   }
   ctx->alignedStaged = 0;
   ctx->alignedFlush = false;
+  stTriggerTaskCancelWaitSessionReason(ctx->pTask, ctx->sessionId, STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK);
   return 0;
+}
+
+int32_t stTestDrainAlignedSuffixBatch(SSTriggerHistoryContext *ctx, bool *waiting) {
+  return stDrainAlignedSuffixBatch(ctx, waiting);
 }
 
 static int32_t stReplayAlignedSuffix(SSTriggerHistoryContext *ctx, TSKEY frontier) {
@@ -39767,6 +40764,7 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
   bool useGroupedAccumulator =
       needsRunnerGate && pTask->multiGroupBatch &&
       !(pTask->placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS);
+  SArray *pBusyGroups = NULL;
 
   stTriggerTaskShrinkCalcParamPool(pTask, &pContext->calcParamPool, &pContext->lastCalcParamPoolShrinkMonoUs,
                                    checkStartMonoUs, pContext->sessionId);
@@ -39808,7 +40806,7 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
                                                &pContext->timeAlignValidation, &waiting));
     if (waiting) return 0;
   }
-  if (pContext->alignedFlush) {
+  if (pContext->alignedFlush && listNEles(&pContext->retryPullReqs) == 0) {
     bool waiting = false;
     TAOS_CHECK_RETURN(stDrainAlignedSuffixBatch(pContext, &waiting));
     if (waiting) return 0;
@@ -39865,6 +40863,11 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
+  // A capped final batch leaves finalized work behind pendingToFinish; dispatch it before
+  // allowing the progress barrier to close.
+  if (pContext->pendingToFinish && stHistoryHasPendingCalc(pContext)) {
+    pContext->pendingToFinish = false;
+  }
   if (pContext->pendingToFinish) {
     if (!proving) code = stHistoryContextTryFinish(pContext);
     QUERY_CHECK_CODE(code, lino, _end);
@@ -40027,6 +41030,21 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
 
   while (TD_DLIST_NELES(&pContext->groupsToCheck) > 0) {
     SSTriggerHistoryGroup *pGroup = TD_DLIST_HEAD(&pContext->groupsToCheck);
+    if (stUsesTimeAlignRows(pTask) && pContext->pMinGroup != NULL && pContext->pMinGroup != pGroup) {
+      if (pContext->pCalcReq != NULL) {
+        int32_t requestCount = 0;
+        code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
+        QUERY_CHECK_CODE(code, lino, _end);
+        code = requestCount > 0 ? stHistoryContextFlushCalcRequest(pContext)
+                                : stTriggerTaskReleaseRequest(pTask, &pContext->pCalcReq, false);
+        QUERY_CHECK_CODE(code, lino, _end);
+        if (pContext->pCalcReq != NULL) goto _end;
+      }
+      // The heap retains the old group's pending work. Only detach its temporary
+      // request selection; never move a node between the two input queues.
+      pContext->pMinGroup = NULL;
+      pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+    }
     if (pTask->pTimeAlign && stUsesTimeAlignRows(pTask) && !pGroup->seedAdmission.ready) {
       code = stHistoryGroupAdmitTimeAlignSeeds(pGroup);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -40036,6 +41054,13 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
         if (++waitingGroups >= TD_DLIST_NELES(&pContext->groupsToCheck)) break;
         continue;
       }
+    }
+    if (pContext->pCalcReq == NULL && stUsesTimeAlignRows(pTask) &&
+        stRealtimeCalcGroupIsRunning(pTask, pContext->sessionId, pGroup->gid)) {
+      TD_DLIST_POP(&pContext->groupsToCheck, pGroup);
+      TD_DLIST_APPEND(&pContext->groupsToCheck, pGroup);
+      if (++waitingGroups >= TD_DLIST_NELES(&pContext->groupsToCheck)) break;
+      continue;
     }
     waitingGroups = 0;
     if ((BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_DERIVATIVE_TAG) ||
@@ -40059,6 +41084,11 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
           code = stHistoryContextEnsureCalcRequest(pContext, pGroup, &available);
           QUERY_CHECK_CODE(code, lino, _end);
           if (!available) {
+            if (stUsesTimeAlignRows(pTask)) {
+              pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+              pContext->pMinGroup = NULL;
+              goto _end;
+            }
             if (pContext->pManualRecalcGroups == NULL) goto _end;
             TD_DLIST_POP(&pContext->groupsToCheck, pGroup);
             TD_DLIST_APPEND(&pContext->groupsToCheck, pGroup);
@@ -40069,7 +41099,7 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
             continue;
           }
           waitingRunnerGroups = 0;
-          if (useGroupedAccumulator && pContext->checkedGroupGid == pGroup->gid) {
+          if (useGroupedAccumulator && pGroup->calcChecked) {
             pContext->status = STRIGGER_CONTEXT_SEND_CALC_REQ;
             goto _history_group_send_calc;
           }
@@ -40100,7 +41130,7 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
             code = stTriggerTaskAddWaitSession(pTask, pContext->sessionId, taosGetTimestampNs());
           goto _end;
         }
-        if (useGroupedAccumulator) pContext->checkedGroupGid = pGroup->gid;
+        if (useGroupedAccumulator) pGroup->calcChecked = true;
         pContext->reenterCheck = true;
         if (pContext->pColRefToFetch != NULL && pContext->pMetaToFetch != NULL) {
           code = stHistoryContextSendPullReq(pContext, STRIGGER_PULL_TSDB_DATA);
@@ -40150,14 +41180,19 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
       case STRIGGER_CONTEXT_SEND_CALC_REQ: {
       _history_group_send_calc:
         if (useGroupedAccumulator) {
-          const int32_t requestLimit = slicedSliding ? STREAM_HISTORY_SLIDING_MAX_WINDOWS : STREAM_CALC_REQ_MAX_WIN_NUM;
+          const int32_t requestLimit =
+              TMIN(slicedSliding ? STREAM_HISTORY_SLIDING_MAX_WINDOWS : STREAM_CALC_REQ_MAX_WIN_NUM,
+                   stTriggerTaskCalcRequestBatchLimit(pTask, pContext->pCalcReq));
           int32_t requestCount = 0;
           code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
           QUERY_CHECK_CODE(code, lino, _end);
           int32_t appended = 0;
           code = stHistoryGroupAppendPendingCalc(pGroup, requestLimit - requestCount, &appended);
           if (code == TSDB_CODE_STREAM_NO_CONTEXT) {
+            pContext->notifyGroupColValuePending = true;
+            pContext->notifyGroupColValueGid = pGroup->gid;
             code = stHistoryContextSendPullReq(pContext, STRIGGER_PULL_GROUP_COL_VALUE);
+            if (code != TSDB_CODE_SUCCESS) pContext->notifyGroupColValuePending = false;
             QUERY_CHECK_CODE(code, lino, _end);
             goto _end;
           }
@@ -40172,7 +41207,7 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
             code = stTriggerTaskReleaseRequest(pTask, &pContext->pCalcReq, false);
             QUERY_CHECK_CODE(code, lino, _end);
           }
-          if (requestCount == requestLimit) {
+          if (requestCount >= requestLimit) {
             code = stHistoryContextFlushCalcRequest(pContext);
             QUERY_CHECK_CODE(code, lino, _end);
             if (stHistoryGroupPendingCalcCount(pGroup) > 0) {
@@ -40192,7 +41227,10 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
         }
         code = stHistoryGroupRetrievePendingCalc(pGroup);
         if (code == TSDB_CODE_STREAM_NO_CONTEXT) {
+          pContext->notifyGroupColValuePending = true;
+          pContext->notifyGroupColValueGid = pGroup->gid;
           code = stHistoryContextSendPullReq(pContext, STRIGGER_PULL_GROUP_COL_VALUE);
+          if (code != TSDB_CODE_SUCCESS) pContext->notifyGroupColValuePending = false;
           QUERY_CHECK_CODE(code, lino, _end);
           goto _end;
         }
@@ -40234,11 +41272,13 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
       QUERY_CHECK_CODE(code, lino, _end);
     }
     stHistoryGroupClearMetadatas(pGroup);
+    if (stUsesTimeAlignRows(pTask) && pContext->pMinGroup == pGroup) pContext->pMinGroup = NULL;
     TD_DLIST_POP(&pContext->groupsToCheck, pGroup);
-    if (useGroupedAccumulator) pContext->checkedGroupGid = 0;
+    if (useGroupedAccumulator) pGroup->calcChecked = false;
     if ((slicedSliding && stHistoryGroupHasSlidingWindows(pGroup)) ||
         (!useGroupedAccumulator && !pContext->needTsdbMeta && pTask->triggerType == STREAM_TRIGGER_SLIDING &&
          stHistoryGroupPendingCalcCount(pGroup) > 0)) {
+      // the group has remaining calc params to be calculated
       TD_DLIST_APPEND(&pContext->groupsToCheck, pGroup);
     }
     pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -40466,26 +41506,36 @@ _history_force_close:
   }
 
   if (pContext->pMinGroup == NULL && pContext->pMaxDelayHeap->min != NULL) {
-    pContext->pMinGroup = container_of(pContext->pMaxDelayHeap->min, SSTriggerHistoryGroup, heapNode);
-    if ((nested || !trackProgress || !stHistoryGroupHasPendingCalc(pContext->pMinGroup)) &&
-        !pContext->finishCheck && stHistoryContextPendingCalcUpperBound(pContext) < tsStreamTriggerMaxPendingParams &&
-        stHistoryGroupPendingCalcCount(pContext->pMinGroup) < STREAM_CALC_REQ_MAX_WIN_NUM) {
-      pContext->pMinGroup = NULL;
-    }
+    pContext->pMinGroup = stHistoryContextSelectDispatchGroup(pContext, nested);
   }
 
   while (pContext->pMinGroup != NULL && useGroupedAccumulator) {
-    const int32_t requestLimit = slicedSliding ? STREAM_HISTORY_SLIDING_MAX_WINDOWS : STREAM_CALC_REQ_MAX_WIN_NUM;
     SSTriggerHistoryGroup *pGroup = pContext->pMinGroup;
+    if (pContext->pCalcReq == NULL && stUsesTimeAlignRows(pTask) &&
+        stRealtimeCalcGroupIsRunning(pTask, pContext->sessionId, pGroup->gid)) {
+      code = stHistoryContextDeferBusyGroup(pContext, pGroup, nested, &pBusyGroups);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (pContext->pMinGroup == NULL) break;
+      continue;
+    }
     bool                   available = false;
     code = stHistoryContextEnsureCalcRequest(pContext, pGroup, &available);
     QUERY_CHECK_CODE(code, lino, _end);
-    if (!available) goto _end;
+    if (!available) {
+      if (stUsesTimeAlignRows(pTask)) {
+        pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+        pContext->pMinGroup = NULL;
+      }
+      goto _end;
+    }
 
     int32_t requestCount = 0;
     code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
     QUERY_CHECK_CODE(code, lino, _end);
-    if (requestCount == requestLimit) {
+    const int32_t requestLimit =
+        TMIN(slicedSliding ? STREAM_HISTORY_SLIDING_MAX_WINDOWS : STREAM_CALC_REQ_MAX_WIN_NUM,
+             stTriggerTaskCalcRequestBatchLimit(pTask, pContext->pCalcReq));
+    if (requestCount >= requestLimit) {
       code = stHistoryContextFlushCalcRequest(pContext);
       QUERY_CHECK_CODE(code, lino, _end);
       pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -40496,7 +41546,10 @@ _history_force_close:
     code = stHistoryGroupAppendPendingCalc(pGroup, requestLimit - requestCount, &appended);
     if (code == TSDB_CODE_STREAM_NO_CONTEXT) {
       pContext->status = STRIGGER_CONTEXT_SEND_CALC_REQ;
+      pContext->notifyGroupColValuePending = true;
+      pContext->notifyGroupColValueGid = pGroup->gid;
       code = stHistoryContextSendPullReq(pContext, STRIGGER_PULL_GROUP_COL_VALUE);
+      if (code != TSDB_CODE_SUCCESS) pContext->notifyGroupColValuePending = false;
       QUERY_CHECK_CODE(code, lino, _end);
       goto _end;
     }
@@ -40511,13 +41564,12 @@ _history_force_close:
     if (requestCount == 0 && stHistoryGroupPendingCalcCount(pGroup) == 0) {
       code = stTriggerTaskReleaseRequest(pTask, &pContext->pCalcReq, false);
       QUERY_CHECK_CODE(code, lino, _end);
+      pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
     }
-    if (requestCount == requestLimit) {
+    if (requestCount >= requestLimit) {
       code = stHistoryContextFlushCalcRequest(pContext);
       QUERY_CHECK_CODE(code, lino, _end);
-      if (stHistoryGroupPendingCalcCount(pGroup) > 0) {
-        pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
-      }
+      pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
     } else if (appended == 0 && stHistoryGroupPendingCalcCount(pGroup) > 0) {
       if (requestCount > 0) {
         code = stHistoryContextFlushCalcRequest(pContext);
@@ -40527,17 +41579,7 @@ _history_force_close:
       if (pContext->pCalcReq != NULL) goto _end;
     }
 
-    if (pContext->pMaxDelayHeap->min == NULL) {
-      pContext->pMinGroup = NULL;
-    } else {
-      pContext->pMinGroup = container_of(pContext->pMaxDelayHeap->min, SSTriggerHistoryGroup, heapNode);
-      if ((nested || !trackProgress || !stHistoryGroupHasPendingCalc(pContext->pMinGroup)) &&
-          !pContext->finishCheck &&
-          stHistoryContextPendingCalcUpperBound(pContext) < tsStreamTriggerMaxPendingParams &&
-          stHistoryGroupPendingCalcCount(pContext->pMinGroup) < STREAM_CALC_REQ_MAX_WIN_NUM) {
-        pContext->pMinGroup = NULL;
-      }
-    }
+    pContext->pMinGroup = stHistoryContextSelectDispatchGroup(pContext, nested);
   }
 
   if (useGroupedAccumulator && pContext->pCalcReq != NULL) {
@@ -40548,6 +41590,13 @@ _history_force_close:
 
   while (pContext->pMinGroup != NULL && !useGroupedAccumulator) {
     SSTriggerHistoryGroup *pGroup = pContext->pMinGroup;
+    if (pContext->pCalcReq == NULL && stUsesTimeAlignRows(pTask) &&
+        stRealtimeCalcGroupIsRunning(pTask, pContext->sessionId, pGroup->gid)) {
+      code = stHistoryContextDeferBusyGroup(pContext, pGroup, nested, &pBusyGroups);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (pContext->pMinGroup == NULL) break;
+      continue;
+    }
     switch (pContext->status) {
       case STRIGGER_CONTEXT_FETCH_META: {
         pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -40557,10 +41606,15 @@ _history_force_close:
           bool available = false;
           code = stHistoryContextEnsureCalcRequest(pContext, pGroup, &available);
           QUERY_CHECK_CODE(code, lino, _end);
-          if (!available) {
-            if ((!nested && trackProgress && stHistoryGroupHasPendingCalc(pGroup)) ||
+          if (pContext->pCalcReq == NULL) {
+            if (stUsesTimeAlignRows(pTask) ||
+                (!nested && trackProgress && stHistoryGroupHasPendingCalc(pGroup)) ||
                 pContext->finishCheck ||
                 stHistoryContextPendingCalcUpperBound(pContext) >= tsStreamTriggerMaxPendingParams) {
+            if (stUsesTimeAlignRows(pTask)) {
+              pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+              pContext->pMinGroup = NULL;
+            }
               ST_TASK_DLOG("pause due to no available runner for history group %" PRId64, pGroup->gid);
               goto _end;
             } else {
@@ -40627,17 +41681,13 @@ _history_force_close:
     }
     stHistoryGroupRefreshMaxDelayHeap(pContext, pGroup);
     pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
-    if (pContext->pMaxDelayHeap->min != NULL) {
-      pContext->pMinGroup = container_of(pContext->pMaxDelayHeap->min, SSTriggerHistoryGroup, heapNode);
-      if ((nested || !trackProgress || !stHistoryGroupHasPendingCalc(pContext->pMinGroup)) &&
-          !pContext->finishCheck &&
-          stHistoryContextPendingCalcUpperBound(pContext) < tsStreamTriggerMaxPendingParams &&
-          stHistoryGroupPendingCalcCount(pContext->pMinGroup) < STREAM_CALC_REQ_MAX_WIN_NUM) {
-        pContext->pMinGroup = NULL;
-      }
-    } else {
-      pContext->pMinGroup = NULL;
-    }
+    pContext->pMinGroup = stHistoryContextSelectDispatchGroup(pContext, nested);
+  }
+
+  if (pBusyGroups != NULL) {
+    stHistoryContextRestoreBusyGroups(pContext, &pBusyGroups);
+    pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
+    goto _end;
   }
 
   if (batchEventTail && TD_DLIST_NELES(&pContext->groupsForceClose) > 0) goto _history_force_close;
@@ -40741,6 +41791,7 @@ _history_force_close:
   }
 
 _end:
+  stHistoryContextRestoreBusyGroups(pContext, &pBusyGroups);
   checkEndMonoUs = streamTaskGetMonotonicUs();
   stTaskStatsRecordTriggerCheck(pTask->pStats, true,
                                 checkEndMonoUs >= checkStartMonoUs ? (uint64_t)(checkEndMonoUs - checkStartMonoUs) : 0,
@@ -40780,6 +41831,10 @@ _end:
   }
   return code;
 }
+
+#if defined(BUILD_TEST)
+int32_t stTestHistoryContextCheck(SSTriggerHistoryContext *pContext) { return stHistoryContextCheck(pContext); }
+#endif
 
 static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SRpcMsg *pRsp,
                                            bool *pFailureRecordedByChild) {
@@ -41604,8 +42659,16 @@ static int32_t stHistoryContextProcCalcRsp(SSTriggerHistoryContext *pContext, SR
   code = stHistoryContextCleanNestedCacheScopes(pContext);
   if (code != TSDB_CODE_SUCCESS) goto _end;
 
-  if (pContext->pendingToFinish) {
-    code = stHistoryContextTryFinish(pContext);
+  if (pContext->alignedFlush) {
+    stTriggerTaskCancelWaitSessionReason(pTask, pContext->sessionId, STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK);
+    code = stTriggerTaskAttributeChildFailure(stHistoryContextCheck(pContext), &failureRecordedByChild);
+  } else if (pContext->pendingToFinish) {
+    if (stHistoryHasPendingCalc(pContext)) {
+      stTriggerTaskCancelWaitSessionReason(pTask, pContext->sessionId, STREAM_TRIGGER_WAIT_HISTORY_ALIGN_FALLBACK);
+      code = stTriggerTaskAttributeChildFailure(stHistoryContextCheck(pContext), &failureRecordedByChild);
+    } else {
+      code = stHistoryContextTryFinish(pContext);
+    }
   } else if (pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST ||
              (pContext->pManualRecalcGroups != NULL && pContext->historyProgressTriggerDone)) {
     ST_TASK_DLOG("resume history step after runner reply, session:%" PRId64 ", status:%d",
@@ -41682,6 +42745,7 @@ static int32_t stRealtimeGroupRestoreCheckpointPredecessor(SSTriggerRealtimeGrou
       SSTriggerWindow *pWindow = taosArrayGet(pState->pStateWindows, index);
       int32_t code = taosObjListAppend(&pGroup->windows, pWindow);
       if (code != TSDB_CODE_SUCCESS) return code;
+      stRealtimeGroupNoteWindowsChanged(pGroup);
     }
     stStateTrueForRuntimeDestroy(&pGroup->pStateTrueFor);
     pGroup->pStateTrueFor = pState->pStateRuntime;
@@ -41735,6 +42799,7 @@ static int32_t stRealtimeGroupInit(SSTriggerRealtimeGroup *pGroup, SSTriggerReal
   pGroup->pContext = pContext;
   pGroup->pWindowChain = NULL;
   pGroup->gid = gid;
+  pGroup->inMaxDelayHeap = false;
   if (BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_DERIVATIVE_TAG)) {
     pGroup->derivativeLogEpoch = tGenIdPI64();
   }
@@ -41860,6 +42925,7 @@ static void stRealtimeGroupDestroy(void *ptr) {
 
   SSTriggerRealtimeGroup   *pGroup = *ppGroup;
   taosArrayDestroy(pGroup->pStartupLimits);
+  taosArrayDestroy(pGroup->pMaxDelayRepairWindows);
   stCancelAlignedObligation(pGroup);
   stWindowChainDestroy(&pGroup->alignedOrdinaryChain);
   stReleaseAlignedNormalPage(&pGroup->alignedNormalPage);
@@ -41871,6 +42937,7 @@ static void stRealtimeGroupDestroy(void *ptr) {
   stTriggerTimeAlignDestroyGroup(pGroup->pTimeAlignStates);
   pGroup->pTimeAlignStates = NULL;
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
+  stRealtimeGroupClearMaxDelayInputBarrier(pGroup);
   if (pContext != NULL && pContext->nestedWindowPlan) {
     (void)stRealtimeGroupClearNestedInputOwner(pGroup, false, false, true);
     if (pContext->pCalcDataCache != NULL) {
@@ -44675,7 +45742,10 @@ static int32_t stRealtimeStateTrueForPublish(SSTriggerRealtimeGroup *pGroup) {
       }
       stRealtimeContextDestroyWindow(pCurrent);
       TAOS_UNUSED(taosArrayPop(pContext->pWindows));
-      if (pOpen != NULL) taosObjListPopHead(&pGroup->windows);
+      if (pOpen != NULL) {
+        taosObjListPopHead(&pGroup->windows);
+        stRealtimeGroupNoteWindowsChanged(pGroup);
+      }
       pRuntime->hasPublishedWindow = false;
       pRuntime->publishedRows = 0;
     }
@@ -44737,6 +45807,7 @@ static void stRealtimeGroupDiscardZerothWindow(SSTriggerRealtimeGroup *pGroup) {
   // zeroth window can have the same start as an unrelated saved window.
   if (TARRAY_SIZE(pWindows) < pGroup->windows.neles) {
     taosObjListPopTail(&pGroup->windows);
+    stRealtimeGroupNoteWindowsChanged(pGroup);
   }
   stRealtimeContextDestroyWindow(pWin);
 }
@@ -44787,6 +45858,7 @@ static int32_t stRealtimeGroupDoStateCheck(SSTriggerRealtimeGroup *pGroup) {
         pGroup->pendingWinOpen = false;
         pGroup->pPendWinOpenNotify = NULL;
         taosObjListClear(&pGroup->windows);
+        stRealtimeGroupNoteWindowsChanged(pGroup);
       }
     }
     while (true) {
@@ -44859,6 +45931,7 @@ static int32_t stRealtimeGroupDoStateCheck(SSTriggerRealtimeGroup *pGroup) {
       pGroup->pendingWinOpen = false;
       pGroup->pPendWinOpenNotify = NULL;
       taosObjListClear(&pGroup->windows);
+      stRealtimeGroupNoteWindowsChanged(pGroup);
     }
   }
 
@@ -45177,6 +46250,7 @@ static int32_t stRealtimeGroupDoEventCheck(SSTriggerRealtimeGroup *pGroup) {
       pGroup->pendingWinOpen = false;
       pGroup->pPendWinOpenNotify = NULL;
       taosObjListClear(&pGroup->windows);
+      stRealtimeGroupNoteWindowsChanged(pGroup);
     }
   }
 
@@ -45585,6 +46659,7 @@ static int32_t stRealtimeGroupMergeWindows(SSTriggerRealtimeGroup *pGroup) {
   }
 
   // remove closed windows
+  stRealtimeGroupNoteWindowsChanged(pGroup);
   if (numClosed >= pGroup->windows.neles) {
     taosObjListClear(&pGroup->windows);
   } else if (numClosed > 0) {
@@ -45988,18 +47063,30 @@ static TSKEY stRealtimeGroupTreeLastActiveTs(SSTriggerRealtimeGroup *pGroup, TSK
   return pWin->range.ekey & (~TRIGGER_GROUP_UNCLOSED_WINDOW_MASK);
 }
 
-static int32_t stRealtimeGroupUpdateExecTime(SSTriggerRealtimeGroup *pGroup, int64_t now, bool enterHeap) {
+static int32_t stRealtimeGroupUpdateExecTimeImpl(SSTriggerRealtimeGroup *pGroup, int64_t now, bool enterHeap,
+                                                 bool preserveLeafDeadline) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
   SStreamTriggerTask       *pTask = pContext->pTask;
   int64_t                   oldNextExecTime = pGroup->nextExecTime;
+  int64_t                   oldNestedCalcDeadline = pGroup->nestedCalcDeadline;
   int64_t                   nextExecTime = INT64_MAX;
 
   bool nested = BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
+  bool repairDeferred = false;
   if (nested) {
+    if (!preserveLeafDeadline) pGroup->nestedLeafDeadlineValid = false;
     code = stRealtimeGroupSyncNestedPendingIndex(pGroup, now);
     QUERY_CHECK_CODE(code, lino, _end);
+    if (stUsesTimeAlignRows(pTask) && oldNestedCalcDeadline != 0 && oldNestedCalcDeadline <= now &&
+        pGroup->nestedPendingParamCount > 0 &&
+        pGroup->nestedCalcDeadline > oldNestedCalcDeadline) {
+      // Truncating a due nested request must not defer its residual pending work.
+      stRealtimeGroupLeaveNestedCalcHeap(pContext, pGroup);
+      pGroup->nestedCalcDeadline = oldNestedCalcDeadline;
+      stRealtimeGroupEnterNestedCalcHeap(pContext, pGroup);
+    }
     nextExecTime = stRealtimeGroupNestedDeadline(pGroup, now);
   } else if (pContext->drainingWalCheckpoint && stRealtimeGroupHasPendingParams(pGroup)) {
     // Already admitted batches precede every wall-clock deadline, including after the clock moves back.
@@ -46009,27 +47096,56 @@ static int32_t stRealtimeGroupUpdateExecTime(SSTriggerRealtimeGroup *pGroup, int
     nextExecTime = INT64_MAX;
   } else {
     int64_t maxDelayNs = stGroupMaxDelayNs(pTask, pGroup);
-    if (taosArrayGetSize(pTask->runnerList) > 0 && maxDelayNs > 0 && pGroup->windows.neles > 0 &&
-        !(pContext->recovering && stStateTrueForRequiresWalReplay(pTask)) &&
-        (pGroup->stateReplay.rows == 0 || pGroup->stateReplayValidated) &&
-        (pGroup->pStateTrueFor == NULL || (!pGroup->pStateTrueFor->unsafeTimePrefix &&
-                                         !pGroup->pStateTrueFor->readerReplayPending))) {
-      SSTriggerWindow *pTmpWin = NULL;
-      SObjListIter     iter = {0};
-      taosObjListInitIter(&pGroup->windows, &iter, TOBJLIST_ITER_FORWARD);
-      while ((pTmpWin = taosObjListIterNext(&iter)) != NULL) {
-        if (pTmpWin->stateZeroPending) continue;
-        int64_t t = pTmpWin->prevProcTime + maxDelayNs;
+    int32_t dispatchLimit = STREAM_CALC_REQ_MAX_WIN_NUM;
+    bool    timeAlign = stUsesTimeAlignRows(pTask);
+    bool pendingImmediate = pGroup->pPendingCalcParams.neles >= dispatchLimit ||
+                            pGroup->pPendingParWinCalcParams.neles >= dispatchLimit ||
+                            (pTask->lowLatencyCalc && (pGroup->pPendingCalcParams.neles > 0 ||
+                                                       pGroup->pPendingParWinCalcParams.neles > 0));
+    repairDeferred = timeAlign && pGroup->maxDelayRepairDue && !pGroup->maxDelayRepairPrefixPending &&
+                     stTriggerTaskHasOpenRepair(pTask, pGroup->gid);
+    if (timeAlign && repairDeferred) {
+      nextExecTime = INT64_MAX;
+    } else if (timeAlign && pendingImmediate) {
+      nextExecTime = TMIN(nextExecTime, now);
+    } else {
+      bool maxDelayReady =
+          taosArrayGetSize(pTask->runnerList) > 0 && maxDelayNs > 0 && pGroup->windows.neles > 0 &&
+          !(timeAlign && pGroup->maxDelayAwaitingInput) && !repairDeferred &&
+          !(pContext->recovering && stStateTrueForRequiresWalReplay(pTask)) &&
+          (pGroup->stateReplay.rows == 0 || pGroup->stateReplayValidated) &&
+          (pGroup->pStateTrueFor == NULL || (!pGroup->pStateTrueFor->unsafeTimePrefix &&
+                                             !pGroup->pStateTrueFor->readerReplayPending));
+      if (maxDelayReady && timeAlign && pGroup->hasMaxDelayRound &&
+          pGroup->maxDelayRoundDelayNs == maxDelayNs && pGroup->maxDelayRoundNextIdx != TOBJPOOL_INVALID_IDX) {
+        // The round already fixed a due set. Its remaining cursor stays immediately eligible,
+        // so capped batches do not rescan the live window list to rediscover the same work.
+        nextExecTime = TMIN(nextExecTime, pGroup->maxDelayRoundCutoff);
+      } else if (maxDelayReady) {
+        int64_t earliest = INT64_MAX;
+        if (!timeAlign || !stRealtimeGroupGetMaxDelayEarliest(pGroup, maxDelayNs, &earliest)) {
+          SSTriggerWindow *pTmpWin = NULL;
+          SObjListIter     iter = {0};
+          taosObjListInitIter(&pGroup->windows, &iter, TOBJLIST_ITER_FORWARD);
+          while ((pTmpWin = taosObjListIterNext(&iter)) != NULL) {
+            if (pTmpWin->stateZeroPending) continue;
+            earliest = TMIN(earliest, pTmpWin->prevProcTime + maxDelayNs);
+          }
+          if (timeAlign) stRealtimeGroupCacheMaxDelayEarliest(pGroup, maxDelayNs, earliest);
+        }
+        nextExecTime = TMIN(nextExecTime, earliest);
+      }
+      if (timeAlign && pGroup->maxDelayAwaitingInput && pGroup->maxDelayInputBarrierDeadline > 0 &&
+          pGroup->maxDelayInputBarrierDeadline != INT64_MAX) {
+        nextExecTime = TMIN(nextExecTime, pGroup->maxDelayInputBarrierDeadline);
+      }
+      if (pGroup->pPendingCalcParams.neles >= dispatchLimit ||
+          pGroup->pPendingParWinCalcParams.neles >= dispatchLimit) {
+        nextExecTime = TMIN(nextExecTime, now);
+      } else if (pGroup->pPendingCalcParams.neles > 0 || pGroup->pPendingParWinCalcParams.neles > 0) {
+        int64_t t = pTask->lowLatencyCalc ? now : (now + tsStreamBatchRequestWaitMs * NANOSECOND_PER_MSEC);
         nextExecTime = TMIN(nextExecTime, t);
       }
-    }
-
-    if (pGroup->pPendingCalcParams.neles >= STREAM_CALC_REQ_MAX_WIN_NUM ||
-        pGroup->pPendingParWinCalcParams.neles >= STREAM_CALC_REQ_MAX_WIN_NUM) {
-      nextExecTime = TMIN(nextExecTime, now);
-    } else if (pGroup->pPendingCalcParams.neles > 0 || pGroup->pPendingParWinCalcParams.neles > 0) {
-      int64_t t = pTask->lowLatencyCalc ? now : (now + tsStreamBatchRequestWaitMs * NANOSECOND_PER_MSEC);
-      nextExecTime = TMIN(nextExecTime, t);
     }
   }
 
@@ -46044,17 +47160,18 @@ static int32_t stRealtimeGroupUpdateExecTime(SSTriggerRealtimeGroup *pGroup, int
   }
 
   bool unsafeStatePrefix = pGroup->pStateTrueFor != NULL && pGroup->pStateTrueFor->unsafeTimePrefix;
+  bool clearRepairDeferred = !nested && repairDeferred;
   bool deadlineChanged = nested ? nextExecTime != oldNextExecTime
                                 : nextExecTime < oldNextExecTime || (unsafeStatePrefix && nextExecTime == INT64_MAX);
-  if (enterHeap && oldNextExecTime != 0 && deadlineChanged) {
-    heapRemove(pContext->pMaxDelayHeap, &pGroup->heapNode);
+  if (enterHeap && oldNextExecTime != 0 && (deadlineChanged || clearRepairDeferred)) {
+    stRealtimeGroupLeaveMaxDelayHeap(pContext, pGroup);
     pGroup->nextExecTime = 0;
   }
 
   if (pGroup->nextExecTime == 0 && nextExecTime != INT64_MAX) {
     pGroup->nextExecTime = nextExecTime;
     if (enterHeap) {
-      heapInsert(pContext->pMaxDelayHeap, &pGroup->heapNode);
+      stRealtimeGroupEnterMaxDelayHeap(pContext, pGroup);
     }
     if (nested) {
       ST_TASK_DLOG("group %" PRId64 " holds %" PRId64 " nested params and %" PRId64
@@ -46074,6 +47191,15 @@ _end:
     ST_TASK_ELOG("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
   return code;
+}
+
+static int32_t stRealtimeGroupUpdateExecTime(SSTriggerRealtimeGroup *pGroup, int64_t now, bool enterHeap) {
+  return stRealtimeGroupUpdateExecTimeImpl(pGroup, now, enterHeap, false);
+}
+
+static int32_t stRealtimeGroupUpdateExecTimePreservingLeaf(SSTriggerRealtimeGroup *pGroup, int64_t now,
+                                                           bool enterHeap) {
+  return stRealtimeGroupUpdateExecTimeImpl(pGroup, now, enterHeap, true);
 }
 
 static bool stTriggerTaskHasSingleOpenPredecessor(const SStreamTriggerTask *pTask) {
@@ -46342,6 +47468,99 @@ static void stRealtimeGroupUpdatePrevWindowSnapshot(SSTriggerRealtimeGroup *pGro
   }
 }
 
+static int32_t stRealtimeGroupCompareWindowIdentity(const SSTriggerWindow *pLeft,
+                                                    const SSTriggerWindow *pRight) {
+  if (pLeft->stateWindowId != 0 || pRight->stateWindowId != 0) {
+    if (pLeft->stateWindowId != pRight->stateWindowId) {
+      return pLeft->stateWindowId < pRight->stateWindowId ? -1 : 1;
+    }
+  }
+  if (pLeft->range.skey != pRight->range.skey) return pLeft->range.skey < pRight->range.skey ? -1 : 1;
+  if (pLeft->range.ekey != pRight->range.ekey) return pLeft->range.ekey < pRight->range.ekey ? -1 : 1;
+  if (pLeft->countWindowIndex != pRight->countWindowIndex) {
+    return pLeft->countWindowIndex < pRight->countWindowIndex ? -1 : 1;
+  }
+  return 0;
+}
+
+static int32_t stRealtimeGroupQueueMaxDelayRepairParam(SSTriggerRealtimeGroup *pGroup) {
+  if (pGroup == NULL || !pGroup->maxDelayRepairDue) return TSDB_CODE_SUCCESS;
+  SStreamTriggerTask *pTask = pGroup->pContext->pTask;
+  if (pGroup->pMaxDelayRepairWindows == NULL) {
+    return stRealtimeGroupUpdateExecTime(pGroup, taosGetTimestampNs(), true);
+  }
+
+  int64_t now = taosGetTimestampNs();
+  int32_t count = taosArrayGetSize(pGroup->pMaxDelayRepairWindows);
+  SArray *prepared = taosArrayInit(count, sizeof(SSTriggerCalcParam));
+  if (prepared == NULL) return terrno;
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < count; ++i) {
+    const SSTriggerRepairDueWindow *saved = taosArrayGet(pGroup->pMaxDelayRepairWindows, i);
+    SSTriggerNotifyWindow window = {.range = saved->window.range,
+                                    .wrownum = saved->window.wrownum,
+                                    .countWindowIndex = saved->window.countWindowIndex,
+                                    .stateWindowId = saved->window.stateWindowId};
+    SSTriggerCalcParam param = {.triggerTime = now};
+    code = stRealtimeGroupFillParam(pGroup, &param, &window);
+    if (code == TSDB_CODE_SUCCESS) {
+      stRealtimeGroupApplyMaxDelayPrevSnapshot(pGroup, &param);
+    }
+    if (code == TSDB_CODE_SUCCESS && taosArrayPush(prepared, &param) == NULL) code = terrno;
+    if (code != TSDB_CODE_SUCCESS) {
+      tDestroySSTriggerCalcParam(&param);
+      taosArrayDestroyEx(prepared, tDestroySSTriggerCalcParam);
+      return code;
+    }
+  }
+
+  int32_t published = 0;
+  for (int32_t i = count - 1; i >= 0; --i) {
+    const SSTriggerCalcParam *param = taosArrayGet(prepared, i);
+    code = taosObjListPrepend(&pGroup->pPendingCalcParams, param);
+    if (code != TSDB_CODE_SUCCESS) break;
+    ++published;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    for (int32_t i = 0; i < published; ++i) {
+      SSTriggerCalcParam *param = taosObjListGetHead(&pGroup->pPendingCalcParams);
+      if (param != NULL) tDestroySSTriggerCalcParam(param);
+      taosObjListPopHead(&pGroup->pPendingCalcParams);
+    }
+    for (int32_t i = 0; i < count - published; ++i) {
+      tDestroySSTriggerCalcParam(taosArrayGet(prepared, i));
+    }
+    taosArrayDestroy(prepared);
+    return code;
+  }
+  taosArrayDestroy(prepared);
+
+  bool windowsChanged = false;
+  SObjListIter iter = {0};
+  taosObjListInitIter(&pGroup->windows, &iter, TOBJLIST_ITER_FORWARD);
+  SSTriggerWindow *pWindow = taosObjListIterNext(&iter);
+  for (int32_t i = 0; i < count; ++i) {
+    const SSTriggerRepairDueWindow *saved = taosArrayGet(pGroup->pMaxDelayRepairWindows, i);
+    while (pWindow != NULL && stRealtimeGroupCompareWindowIdentity(pWindow, &saved->window) < 0) {
+      pWindow = taosObjListIterNext(&iter);
+    }
+    if (pWindow != NULL && stRealtimeGroupCompareWindowIdentity(pWindow, &saved->window) == 0) {
+      pWindow->prevProcTime = now;
+      windowsChanged = true;
+      pWindow = taosObjListIterNext(&iter);
+    }
+  }
+  if (windowsChanged) {
+    stRealtimeGroupNoteWindowsChanged(pGroup);
+  }
+  taosArrayDestroy(pGroup->pMaxDelayRepairWindows);
+  pGroup->pMaxDelayRepairWindows = NULL;
+  pGroup->maxDelayRepairDue = false;
+  pGroup->maxDelayRepairPrefixPending = false;
+  stRealtimeGroupFinishMaxDelayRound(pGroup);
+  return stRealtimeGroupUpdateExecTime(pGroup, now, true);
+}
+
 static void stTriggerTaskApplyPrevWindowUpdates(SStreamTriggerTask *pTask, bool locked) {
   if ((pTask->placeHolderBitmap & (PLACE_HOLDER_PREV_WSTART | PLACE_HOLDER_PREV_WEND)) == 0 &&
       !stStateTrueForRequiresWalReplay(pTask)) return;
@@ -46371,9 +47590,18 @@ static void stTriggerTaskApplyPrevWindowUpdates(SStreamTriggerTask *pTask, bool 
           if (window != NULL && window->stateWindowId == runtime->duePreviewWindowId) {
             int64_t now = taosGetTimestampNs();
             window->prevProcTime = TMIN(window->prevProcTime, now - stGroupMaxDelayNs(pTask, group));
+            stRealtimeGroupNoteWindowsChanged(group);
             (void)stRealtimeGroupUpdateExecTime(group, now, true);
           } else {
             runtime->duePreviewWindowId = 0;
+          }
+        }
+        if (group->maxDelayRepairDue) {
+          int32_t code = stRealtimeGroupQueueMaxDelayRepairParam(group);
+          if (code != TSDB_CODE_SUCCESS) {
+            pTask->pRealtimeContext->walStallError = code;
+            ST_TASK_ELOG("failed to queue repaired MAX_DELAY window for group %" PRId64 ": %s", group->gid,
+                         tstrerror(code));
           }
         }
       }
@@ -46409,6 +47637,20 @@ static void stTriggerTaskApplyPrevWindowUpdates(SStreamTriggerTask *pTask, bool 
   }
   taosArrayDestroy(pUpdates);
 }
+
+#if defined(BUILD_TEST)
+int32_t stTestTriggerTaskApplyCompleteOpenRepair(SStreamTriggerTask *pTask, int64_t gid) {
+  if (pTask == NULL) return TSDB_CODE_INVALID_PARA;
+  if (pTask->pPrevWindowUpdates == NULL) {
+    pTask->pPrevWindowUpdates = taosArrayInit(1, sizeof(SSTriggerPrevWindowUpdate));
+    if (pTask->pPrevWindowUpdates == NULL) return terrno;
+  }
+  SSTriggerPrevWindowUpdate update = {.gid = gid, .completeOpenRepair = true};
+  if (taosArrayPush(pTask->pPrevWindowUpdates, &update) == NULL) return terrno;
+  stTriggerTaskApplyPrevWindowUpdates(pTask, false);
+  return TSDB_CODE_SUCCESS;
+}
+#endif
 
 static int32_t stTriggerTaskRefreshPrevWindowSnapshot(SStreamTriggerTask *pTask, int64_t gid,
                                                       const SSTriggerCalcParam *pParam, bool isOpen) {
@@ -47133,6 +48375,24 @@ int32_t stTestRealtimeCalcReqMovePendingForTrigger(SArray *pParams, SObjList *pP
                                       deduplicate, pMoved, pDupSkipped);
 }
 
+int32_t stTestHistoryGroupAppendPendingCalc(SObjList *pPending, int32_t limit, int32_t *pAppended) {
+  if (pPending == NULL || pAppended == NULL) return TSDB_CODE_INVALID_PARA;
+  SStreamTriggerTask      task = {.triggerType = STREAM_TRIGGER_COUNT,
+                                  .calcEventType = STRIGGER_EVENT_WINDOW_CLOSE};
+  SSTriggerCalcRequest    calcReq = {.gid = 42};
+  SSTriggerHistoryContext context = {.pTask = &task, .pCalcReq = &calcReq};
+  SSTriggerHistoryGroup   group = {.pContext = &context, .gid = 42};
+  if (taosObjListInit(&group.pPendingCalcParams, pPending->pPool) != TSDB_CODE_SUCCESS ||
+      taosObjListInit(&group.pPendingParWinCalcParams, pPending->pPool) != TSDB_CODE_SUCCESS) {
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
+  group.pPendingCalcParams = *pPending;
+  int32_t code = stHistoryGroupAppendPendingCalc(&group, limit, pAppended);
+  *pPending = group.pPendingCalcParams;
+  tDestroySTriggerCalcRequest(&calcReq);
+  return code;
+}
+
 /* Exported for unit tests: exercises the multi-group batch move step with the same deduplication
  * decision the real dispatch uses, so a test can replay the group params of any trigger type. */
 int32_t stTestRealtimeGroupMovePendingCalc(SArray *pParams, SObjList *pPending, int32_t limit, int64_t endExclusive,
@@ -47156,16 +48416,19 @@ int32_t stTestRealtimeGroupMovePendingCalc(SArray *pParams, SObjList *pPending, 
                                         stRealtimeCalcReqDedupEnabled(&task), pMoved, pDupSkipped);
 }
 
-static int32_t stRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup *pGroup) {
+static int32_t stRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup *pGroup, int64_t dispatchThrough) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
   SStreamTriggerTask       *pTask = pContext->pTask;
   int64_t                   now = taosGetTimestampNs();
+  (void)dispatchThrough;  // A new round admits through the retrieval clock; active rounds keep their cutoff.
 
   stTriggerTaskApplyPrevWindowUpdates(pTask, false);
+  bool hadPending = stRealtimeGroupHasPendingParams(pGroup);
 
   QUERY_CHECK_NULL(pContext->pCalcReq, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+  int32_t requestLimit = stTriggerTaskCalcRequestBatchLimit(pTask, pContext->pCalcReq);
 
   ST_TASK_DLOG("group %" PRId64 " starts to exec %" PRId64 " pending params, %" PRId64 " pending parwin params",
                pGroup->gid, pGroup->pPendingCalcParams.neles, pGroup->pPendingParWinCalcParams.neles);
@@ -47182,7 +48445,8 @@ static int32_t stRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup *pGroup
     int32_t nele = 0;
     int32_t dupSkipped = 0;
     code = stRealtimeCalcReqMovePending(pContext->pCalcReq->params, &pGroup->pPendingParWinCalcParams,
-                                        STREAM_CALC_REQ_MAX_WIN_NUM, end, pGroup->pPendingCalcParams.neles > 0,
+                                        requestLimit - taosArrayGetSize(pContext->pCalcReq->params), end,
+                                        pGroup->pPendingCalcParams.neles > 0,
                                         stRealtimeCalcReqDedupEnabled(pTask), &nele, &dupSkipped);
     QUERY_CHECK_CODE(code, lino, _end);
     if (nele > 0) {
@@ -47216,7 +48480,7 @@ static int32_t stRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup *pGroup
     int32_t nele = 0;
     int32_t dupSkipped = 0;
     code = stRealtimeCalcReqMovePending(pContext->pCalcReq->params, &pGroup->pPendingCalcParams,
-                                        STREAM_CALC_REQ_MAX_WIN_NUM, INT64_MAX, false,
+                                        requestLimit - taosArrayGetSize(pContext->pCalcReq->params), INT64_MAX, false,
                                         stRealtimeCalcReqDedupEnabled(pTask), &nele, &dupSkipped);
     QUERY_CHECK_CODE(code, lino, _end);
     int64_t freedNele = origNele - pGroup->pPendingCalcParams.neles;
@@ -47241,60 +48505,47 @@ static int32_t stRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup *pGroup
   SSTriggerCalcParam *pLastParam = taosArrayGetLast(pContext->pCalcReq->params);
   pContext->lastSentWinEnd = pLastParam ? pLastParam->wend : INT64_MIN;
 
+  stRealtimeGroupNoteMaxDelayOutputDrained(pGroup, hadPending, now);
   if (stGroupMaxDelayNs(pTask, pGroup) > 0 && pGroup->windows.neles > 0 &&
+      !stRealtimeGroupMaxDelayInputBlocked(pGroup, now) &&
       !(pContext->recovering && stStateTrueForRequiresWalReplay(pTask)) &&
       (pGroup->stateReplay.rows == 0 || pGroup->stateReplayValidated) &&
       (pGroup->pStateTrueFor == NULL || (!pGroup->pStateTrueFor->unsafeTimePrefix &&
                                        !pGroup->pStateTrueFor->readerReplayPending))) {
-    int64_t          maxDelayNs = stGroupMaxDelayNs(pTask, pGroup);
-    int64_t          dueThrough = pContext->walCheckpointMaxDelayCutoff ? pContext->walCheckpointMaxDelayCutoff : now;
-    bool             repairPending = stTriggerTaskHasOpenRepair(pTask, pGroup->gid);
-    SSTriggerWindow *pWin = NULL;
-    SObjListIter     iter = {0};
-    taosObjListInitIter(&pGroup->windows, &iter, TOBJLIST_ITER_FORWARD);
-    while ((pWin = taosObjListIterNext(&iter)) != NULL) {
-      if (pWin->stateZeroPending) continue;
-      if (pWin->prevProcTime + maxDelayNs <= dueThrough &&
-          TARRAY_SIZE(pContext->pCalcReq->params) < STREAM_CALC_REQ_MAX_WIN_NUM) {
-        if (repairPending) {
-          if (pGroup->pStateTrueFor != NULL) pGroup->pStateTrueFor->duePreviewWindowId = pWin->stateWindowId;
-          pWin->prevProcTime = TMAX(now, dueThrough);
-          continue;
-        }
-        SSTriggerNotifyWindow win = {.range = pWin->range, .wrownum = pWin->wrownum,
-                                    .stateWindowId = pWin->stateWindowId};
-        if (win.stateWindowId == 0) win.range.ekey &= (~TRIGGER_GROUP_UNCLOSED_WINDOW_MASK);
-        SSTriggerCalcParam param = {.triggerTime = now};
-        code = stRealtimeGroupFillParam(pGroup, &param, &win);
-        QUERY_CHECK_CODE(code, lino, _end);
-        if (stStateTrueForWindowNeedsHistoryRecalc(pGroup, param.wstart)) {
-          code = stTriggerTaskAddStateWindowPreview(pTask, pGroup, &param);
-          QUERY_CHECK_CODE(code, lino, _end);
-          pWin->prevProcTime = TMAX(now, dueThrough);
-          continue;
-        }
-        stRealtimeGroupApplyMaxDelayPrevSnapshot(pGroup, &param);
-        void *px = taosArrayPush(pContext->pCalcReq->params, &param);
-        QUERY_CHECK_NULL(px, code, lino, _end, terrno);
-        stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_LOGICAL_WINDOW, 1,
-                                      streamTaskGetMonotonicUs());
-        pWin->prevProcTime = TMAX(now, dueThrough);
-      }
+    int32_t maxDelayAppended = 0;
+    code = stRealtimeGroupAppendDueMaxDelayWindows(
+        pGroup, pContext->pCalcReq->params, requestLimit - TARRAY_SIZE(pContext->pCalcReq->params), now,
+        &maxDelayAppended);
+    QUERY_CHECK_CODE(code, lino, _end);
+    if (maxDelayAppended > 0) {
+      stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_LOGICAL_WINDOW,
+                                    (uint64_t)maxDelayAppended, streamTaskGetMonotonicUs());
     }
   }
 
   QUERY_CHECK_CONDITION(TARRAY_SIZE(pContext->pCalcReq->params) <= STREAM_CALC_REQ_MAX_WIN_NUM, code, lino, _end,
                         TSDB_CODE_INTERNAL_ERROR);
 
+  int64_t eligibleDeadline = pGroup->nextExecTime;
   pGroup->nextExecTime = 0;
   code = stRealtimeGroupUpdateExecTime(pGroup, now, false);
   QUERY_CHECK_CODE(code, lino, _end);
+  stRealtimeGroupKeepDueDeadline(pGroup, eligibleDeadline, now);
 
 _end:
+  stRealtimeGroupNoteMaxDelayOutputDrained(pGroup, hadPending, now);
   if (code != TSDB_CODE_SUCCESS) {
     ST_TASK_ELOG("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
   return code;
+}
+
+int32_t stTestRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup *pGroup) {
+  return stRealtimeGroupRetrievePendingCalc(pGroup, taosGetTimestampNs());
+}
+
+int32_t stTestRealtimeGroupRetrievePendingCalcAt(SSTriggerRealtimeGroup *pGroup, int64_t dispatchThrough) {
+  return stRealtimeGroupRetrievePendingCalc(pGroup, dispatchThrough);
 }
 
 static void stHistoryGroupDestroyTableMeta(void *ptr) {
@@ -47624,6 +48875,10 @@ static int32_t stHistoryContextDistributeSharedMeta(SSTriggerHistoryContext *pCo
     }
   }
   return TSDB_CODE_SUCCESS;
+}
+
+void stTestHistoryGroupClearMetadatas(SSTriggerHistoryGroup *pGroup) {
+  stHistoryGroupClearMetadatas(pGroup);
 }
 
 static int32_t stHistoryGroupAddMetaDatas(SSTriggerHistoryGroup *pGroup, SArray *pMetadatas, SArray *pVgIds,
@@ -50954,9 +52209,9 @@ static SListNode *stHistoryGroupNextPendingNestedCalc(SSTriggerHistoryGroup *pGr
   return pNormalNode;
 }
 
-static int32_t stHistoryGroupDropPendingCalc(SSTriggerHistoryGroup *pGroup, int32_t limit, int32_t *pDropped) {
+static int32_t stHistoryGroupDropPendingCalc(SSTriggerHistoryGroup *pGroup, int32_t *pDropped) {
   *pDropped = 0;
-  while (*pDropped < limit) {
+  for (;;) {
     SList     *pLane = NULL;
     SListNode *pNode = stHistoryGroupNextPendingNestedCalc(pGroup, &pLane);
     if (pNode != NULL) {
@@ -51054,7 +52309,7 @@ static int32_t stHistoryGroupAppendPendingCalc(SSTriggerHistoryGroup *pGroup, in
       return TSDB_CODE_STREAM_NO_CONTEXT;
     }
     if (px == NULL || *(SArray **)px == NULL) {
-      int32_t code = stHistoryGroupDropPendingCalc(pGroup, limit, pAppended);
+      int32_t code = stHistoryGroupDropPendingCalc(pGroup, pAppended);
       if (code == TSDB_CODE_SUCCESS && *pAppended > 0) {
         stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_LOGICAL_WINDOW, (uint64_t)*pAppended,
                                       streamTaskGetMonotonicUs());
@@ -51197,11 +52452,13 @@ static int32_t stHistoryGroupRetrievePendingCalc(SSTriggerHistoryGroup *pGroup) 
   int32_t requestCount = 0;
   int32_t code = stTriggerTaskCalcRequestParamCount(pGroup->pContext->pCalcReq, &requestCount);
   if (code != TSDB_CODE_SUCCESS) return code;
-  const int32_t limit =
-      stHistoryContextSliceSliding(pGroup->pContext) ? STREAM_HISTORY_SLIDING_MAX_WINDOWS : STREAM_CALC_REQ_MAX_WIN_NUM;
-  if (requestCount >= limit) return TSDB_CODE_SUCCESS;
+  const int32_t requestLimit =
+      TMIN(stHistoryContextSliceSliding(pGroup->pContext) ? STREAM_HISTORY_SLIDING_MAX_WINDOWS
+                                                          : STREAM_CALC_REQ_MAX_WIN_NUM,
+           stTriggerTaskCalcRequestBatchLimit(pGroup->pContext->pTask, pGroup->pContext->pCalcReq));
+  if (requestCount >= requestLimit) return TSDB_CODE_SUCCESS;
   int32_t appended = 0;
-  return stHistoryGroupAppendPendingCalc(pGroup, limit - requestCount, &appended);
+  return stHistoryGroupAppendPendingCalc(pGroup, requestLimit - requestCount, &appended);
 }
 
 int32_t stRealtimePeriodCreate(int64_t streamId, int64_t taskId, int64_t sessionId, STimeWindow window,
