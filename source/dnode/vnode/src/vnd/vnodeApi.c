@@ -18,6 +18,7 @@
 #include "meta.h"
 #include "tdTestSeam.h"
 #include "storageapi.h"
+#include "tsdb.h"
 #include "vnodeInt.h"
 #include "vnodeStreamVTable.h"
 
@@ -51,6 +52,8 @@ void initTsdbReaderAPI(TsdReader* pReader) {
   pReader->tsdReaderOpenGroup = tsdbReaderOpenGroup2;
   pReader->tsdReaderActivateGroup = tsdbReaderActivateGroup2;
   pReader->tsdReaderClose = tsdbReaderClose2;
+  pReader->tsdReaderAttachHistoryBlock = tsdbReaderAttachHistoryBlock;
+  pReader->tsdReaderDestroyHistoryBlock = tsdbReaderDestroyHistoryBlock;
 
   pReader->tsdNextDataBlock = tsdbNextDataBlock2;
   pReader->tsdReaderFilesetEnd = tsdbReaderFilesetEnd2;

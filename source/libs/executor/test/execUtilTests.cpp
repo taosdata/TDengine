@@ -42,6 +42,7 @@
 #include "../../test/scopedTempDir.h"
 #include "../../function/inc/builtinsimpl.h"
 #include "dataSinkMgt.h"
+#include "dynqueryctrl.h"
 #include "executil.h"
 #include "executor.h"
 #include "executorInt.h"
@@ -72,6 +73,7 @@
 // leave global-namespace names unmangled, so this only breaks on Windows).
 extern "C" {
 SDmNotifyHandle dmNotifyHdl = {};
+int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator);
 SStreamVcColsCache* sysTableScanAcquireVcColsCache(const SStoreMeta* pMeta, void* pVnode, int32_t vgId, int64_t suid,
                                                  const uint64_t fingerprint[2], int64_t vtableGen);
 }
@@ -179,6 +181,143 @@ TEST(VcColsCache, StreamScanCanBeCreatedWithoutReservingResultRows) {
   ASSERT_NE(nullptr, op);
   EXPECT_EQ(32768, op->resultInfo.capacity);
   destroyOperator(op);
+}
+
+TEST(VcColsCache, StreamRootLookupDoesNotEnumerateChildren) {
+  SSlotDescNode slot{};
+  slot.type = QUERY_NODE_SLOT_DESC;
+  slot.dataType.type = TSDB_DATA_TYPE_BIGINT;
+  slot.dataType.bytes = sizeof(int64_t);
+  slot.output = true;
+  SListCell cell{nullptr, nullptr, reinterpret_cast<SNode*>(&slot)};
+  SNodeList slots{1, &cell, &cell};
+  SDataBlockDescNode desc{};
+  desc.pSlots = &slots;
+  SSystemTableScanPhysiNode scan{};
+  scan.scan.node.type = QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN;
+  scan.scan.node.pOutputDataBlockDesc = &desc;
+  scan.scan.virtualStableScan = true;
+  scan.scan.suid = 42;
+  const char table[] = "ins_virtual_child_columns";
+  ASSERT_EQ(0, tNameAddTbName(&scan.scan.tableName, table, sizeof(table) - 1));
+
+  SStreamRuntimeInfo runtime{};
+  SExecTaskInfo task{};
+  task.execModel = OPTR_EXEC_MODEL_STREAM;
+  task.pStreamRuntimeInfo = &runtime;
+  task.id.vgId = 7;
+  struct LookupCalls {
+    int32_t enumerations;
+    int32_t lookups;
+    bool cursorOpened;
+  } calls{};
+  SReadHandle handle{};
+  handle.vnode = &calls;
+  handle.uid = 41;
+  handle.streamRtInfo = &runtime;
+  task.storageAPI.metaFn.getBasicInfo = +[](void*, const char** db, int32_t* vg, SVnodeTableNums*) {
+    *db = "1.db";
+    *vg = 7;
+  };
+  task.storageAPI.metaFn.getChildTableList = +[](void* vnode, int64_t suid, SArray*) {
+    EXPECT_EQ(42, suid);
+    ++static_cast<LookupCalls*>(vnode)->enumerations;
+    return TSDB_CODE_SUCCESS;
+  };
+  task.storageAPI.metaFn.openTableMetaCursor = +[](void* vnode) -> SMTbCursor* {
+    static_cast<LookupCalls*>(vnode)->cursorOpened = true;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  };
+  task.storageAPI.metaReaderFn.initReader = +[](SMetaReader* reader, void* vnode, int32_t, SStoreMeta*, int64_t) {
+    reader->pMeta = vnode;
+  };
+  task.storageAPI.metaReaderFn.clearReader = +[](SMetaReader*) {};
+  task.storageAPI.metaReaderFn.getTableEntryByUid = +[](SMetaReader* reader, tb_uid_t uid) {
+    EXPECT_EQ(41, uid);
+    ++static_cast<LookupCalls*>(reader->pMeta)->lookups;
+    return TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  };
+
+  SOperatorInfo* op = nullptr;
+  ASSERT_EQ(0, createOperator(&scan.scan.node, &task, &handle, nullptr, nullptr, "", "", &op,
+                              OPTR_EXEC_MODEL_STREAM));
+  task.pRoot = op;
+  EXPECT_EQ(0, calls.enumerations);
+  EXPECT_EQ(0, qResetTableScan(&task, &handle, QUERY_TABLE_SCAN_RESET_FRESH));
+  EXPECT_EQ(0, calls.enumerations);
+  SSDataBlock* result = nullptr;
+  if (setjmp(task.env) == 0) {
+    EXPECT_EQ(0, op->fpSet.getNextFn(op, &result));
+    EXPECT_EQ(nullptr, result);
+  } else {
+    ADD_FAILURE() << "Root lookup failed with " << tstrerror(task.code);
+  }
+  EXPECT_FALSE(calls.cursorOpened);
+  EXPECT_EQ(1, calls.lookups);
+  handle.uid = 0;
+  EXPECT_EQ(0, qResetTableScan(&task, &handle, QUERY_TABLE_SCAN_RESET_FRESH));
+  EXPECT_EQ(1, calls.enumerations);
+  destroyOperator(op);
+}
+
+TEST(VcColsCache, StreamRootCopyFailureDoesNotAbortCurrentWindow) {
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  for (int16_t colId = 1; colId <= 3; ++colId) {
+    SColumnInfoData col = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, colId);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &col));
+  }
+
+  SStreamRuntimeInfo runtime{};
+  runtime.funcInfo.pStreamPartColVals = taosArrayInit(1, sizeof(SStreamGroupValue));
+  runtime.funcInfo.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 2);
+  SStreamGroupValue group{};
+  group.isTbname = true;
+  group.uid = 41;
+  group.vgId = 7;
+  ASSERT_NE(nullptr, taosArrayPush(runtime.funcInfo.pStreamPartColVals, &group));
+  ASSERT_NE(nullptr, runtime.funcInfo.pStreamPesudoFuncVals);
+
+  SExecTaskInfo task{};
+  task.pStreamRuntimeInfo = &runtime;
+  SDynQueryCtrlOperatorInfo info{};
+  info.qType = DYN_QTYPE_VTB_SCAN;
+  info.vtbScan.isSuperTable = true;
+  info.vtbScan.dynTbUid = group.uid;
+  SOperatorInfo scan{};
+  scan.operatorType = QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN;
+  scan.info = block;
+  scan.fpSet.getNextExtFn = +[](SOperatorInfo* scan, SOperatorParam* param, SSDataBlock** result) {
+    freeOperatorParam(param, OP_GET_PARAM);
+    *result = static_cast<SSDataBlock*>(scan->info);
+    return TSDB_CODE_SUCCESS;
+  };
+  scan.fpSet.getNextFn = +[](SOperatorInfo*, SSDataBlock** result) {
+    *result = nullptr;
+    return TSDB_CODE_SUCCESS;
+  };
+  SOperatorInfo* downstreams[] = {nullptr, &scan};
+  SOperatorInfo op{};
+  op.info = &info;
+  op.pTaskInfo = &task;
+  op.pDownstream = downstreams;
+  op.numOfDownstream = 2;
+
+  {
+    Stub stub;
+    stub.set(createOneDataBlock, +[](const SSDataBlock*, bool, SSDataBlock**) {
+      return TSDB_CODE_OUT_OF_MEMORY;
+    });
+    EXPECT_EQ(TSDB_CODE_SUCCESS, buildVirtualSuperTableScanChildTableMap(&op));
+  }
+  EXPECT_EQ(nullptr, info.vtbScan.pStreamRootVcCols);
+  EXPECT_NE(nullptr, info.vtbScan.childTableMap);
+  taosHashCleanup(info.vtbScan.childTableMap);
+  taosHashCleanup(info.vtbScan.existOrgTbVg);
+  blockDataDestroy(block);
+  taosArrayDestroy(runtime.funcInfo.pStreamPartColVals);
+  taosArrayDestroy(runtime.funcInfo.pStreamPesudoFuncVals);
 }
 
 TEST(VcColsCache, LegacyVnodeGenerationReclaimsOtherSuperTableEmptyResults) {
@@ -3823,7 +3962,10 @@ extern "C" int32_t extWinTestProbeResultRows(bool aggregateMode, int32_t rowSize
                                               int32_t *pChunkRows,
                                               int64_t *pAllocatedBefore, int64_t *pAllocatedAfter, bool *pFirstRetained);
 extern "C" int32_t extWinTestProbeResultRowsReallocFailure(bool *pTablePreserved);
-extern "C" int32_t extWinTestProbeResultRowCtxRelease(bool atEof, int32_t *pCleanupCalls, bool *pContextUnbound);
+extern "C" int32_t extWinTestSetResultCacheLimit(SOperatorInfo *pOperator, size_t limit);
+extern "C" int64_t extWinTestResultSpillBytes(SOperatorInfo *pOperator);
+extern "C" int32_t extWinTestProbeResultRowCtxRelease(bool aggregate, bool atEof, int32_t *pCleanupCalls,
+                                                     bool *pContextUnbound);
 extern "C" int32_t   extWinTestGetMergeAlignedAggBufferState(SOperatorInfo *pOperator, int32_t *pPageCount,
                                                              int32_t *pCurrentPageId, int32_t *pCurrentPageUsed);
 extern "C" int32_t   extWinTestConfigureBroadcastBenchmark(SOperatorInfo *pOperator, bool legacy);
@@ -3859,7 +4001,8 @@ extern "C" int32_t   extWinTestGetWindowDecisionState(SOperatorInfo *pOperator, 
 extern "C" void      exchangeTestSetStreamFetchResetMode(SResFetchReq *pReq, bool *pFetchSent,
                                                          const SStreamRuntimeInfo *pRuntime);
 extern "C" int32_t   exchangeTestSerializeStreamFetchReq(void *buf, int32_t bufLen, SResFetchReq *pReq, int32_t msgType,
-                                                         bool needStreamRtInfo, bool needStreamGrpInfo);
+                                                         bool needStreamRtInfo, bool needStreamGrpInfo,
+                                                         const SPhysiNode *plan);
 extern "C" void     *exchangeTestCreateMultiGroupOwner(bool staticQualified, bool runtimeMultiGroup, bool runnerSource);
 extern "C" void     *exchangeTestCreateMultiSourceOwner(bool staticQualified, bool runtimeMultiGroup, bool runnerSource,
                                                         int32_t sourceCount, const uint64_t *pGroupOrder,
@@ -4918,6 +5061,8 @@ TEST(VirtualAlignScanTest, SeededContinuationKeepsSourceUidWhenNameIsReused) {
   scan.base.readerAPI = reader;
   scan.readerCache = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
   ASSERT_NE(nullptr, scan.readerCache);
+  scan.pVtableReaderStates = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, scan.pVtableReaderStates);
   scan.base.readHandle.vnode = &catalog;
   scan.base.orgCond.twindows = {10, 20};
   scan.base.pTableListInfo = tableListCreate();
@@ -4946,7 +5091,15 @@ TEST(VirtualAlignScanTest, SeededContinuationKeepsSourceUidWhenNameIsReused) {
     EXPECT_EQ(expectedUid, key->uid);
     EXPECT_EQ(expectedLookups, catalog.lookups);
   };
-  prepare(true, 17, 1);
+  {
+    Stub stub;
+    stub.set(taosHashRemove, +[](SHashObj*, const void*, size_t) -> int32_t {
+      ADD_FAILURE() << "Reader preparation tried to remove an entry from an empty cache";
+      return TSDB_CODE_INVALID_PARA;
+    });
+    prepare(true, 17, 1);
+  }
+  EXPECT_EQ(0, taosHashGetSize(scan.pVtableReaderStates));
   scan.base.cond.endVersion = 61;
   ASSERT_EQ(0, scanTestFinishVtableSeed(&op));
   EXPECT_EQ(17, catalog.bodyUid);
@@ -4968,6 +5121,7 @@ TEST(VirtualAlignScanTest, SeededContinuationKeepsSourceUidWhenNameIsReused) {
   EXPECT_EQ(nullptr, scan.base.dataReader);
 
   taosHashCleanup(scan.readerCache);
+  taosHashCleanup(scan.pVtableReaderStates);
   tableListDestroy(scan.base.pTableListInfo);
   cleanupQueryTableDataCond(&scan.base.cond);
   blockDataDestroy(scan.pResBlock);
@@ -14524,10 +14678,18 @@ TEST_F(ExternalWindowOperatorTest, ResultRowReleaseUnbindsFunctionContext) {
   for (bool atEof : {false, true}) {
     int32_t cleanupCalls = 0;
     bool contextUnbound = false;
-    ASSERT_EQ(extWinTestProbeResultRowCtxRelease(atEof, &cleanupCalls, &contextUnbound), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(extWinTestProbeResultRowCtxRelease(true, atEof, &cleanupCalls, &contextUnbound), TSDB_CODE_SUCCESS);
     EXPECT_EQ(cleanupCalls, 1);
     EXPECT_TRUE(contextUnbound);
   }
+}
+
+TEST_F(ExternalWindowOperatorTest, IndefiniteRowsReleaseFunctionStateAtEof) {
+  int32_t cleanupCalls = 0;
+  bool contextUnbound = false;
+  ASSERT_EQ(extWinTestProbeResultRowCtxRelease(false, true, &cleanupCalls, &contextUnbound), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(cleanupCalls, 1);
+  EXPECT_TRUE(contextUnbound);
 }
 
 TEST_F(ExternalWindowOperatorTest, FailedChunkTableGrowthKeepsOriginalAllocation) {
@@ -15357,6 +15519,54 @@ TEST_F(ExternalWindowOperatorTest, WindowBoundStrictIndefiniteWaitsForInputEof) 
   EXPECT_EQ(pBlock->info.id.baseGId, 101);
   EXPECT_FALSE(finished);
   EXPECT_EQ(owner.input()->getNextCalls, 3);
+}
+
+TEST_F(ExternalWindowOperatorTest, WindowBoundIndefiniteSpillsAndPreservesWindowResults) {
+  const std::vector<SSTriggerCalcParam> windows = {
+      makeExternalWindowParam(kExtWinFactoryInputTs, kExtWinFactoryInputTs + 4095, 0, 0),
+      makeExternalWindowParam(kExtWinFactoryInputTs + 4096, kExtWinFactoryInputTs + 4115, 0, 0),
+  };
+  std::vector<std::vector<int64_t>> baseline(2), spilled(2);
+  for (bool forceSpill : {false, true}) {
+    ExternalWindowFactoryOwner owner;
+    ASSERT_EQ(owner.init({2048, 2048, 20}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, "csum", false, true, 2, true, false,
+                         false, {}, false, {}, false, false, FILL_MODE_NONE, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                         EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, windows),
+              TSDB_CODE_SUCCESS);
+    if (forceSpill) {
+      ASSERT_EQ(extWinTestSetResultCacheLimit(owner.pTaskInfo->pRoot, 8192), TSDB_CODE_SUCCESS);
+    }
+
+    auto &values = forceSpill ? spilled : baseline;
+    bool finished = false;
+    bool sawSpill = false;
+    while (!finished) {
+      SSDataBlock *block = nullptr;
+      ASSERT_EQ(streamExecuteTask(owner.pTaskInfo, &block, &finished), TSDB_CODE_SUCCESS);
+      if (block == nullptr) continue;
+      sawSpill |= extWinTestResultSpillBytes(owner.pTaskInfo->pRoot) > 0;
+      const SArray *indices = owner.pTaskInfo->pStreamRuntimeInfo->funcInfo.pStreamBlkWinIdx;
+      ASSERT_EQ(taosArrayGetSize(indices), 1);
+      const auto *index = static_cast<const int32_t *>(taosArrayGet(indices, 0));
+      ASSERT_GE(index[0], 0);
+      ASSERT_LT(index[0], 2);
+      EXPECT_EQ(index[1], 0);
+      const auto *column = static_cast<const SColumnInfoData *>(taosArrayGet(block->pDataBlock, 0));
+      ASSERT_NE(column, nullptr);
+      ASSERT_GT(column->info.bytes, 0);
+      ASSERT_LE(column->info.bytes, sizeof(int64_t));
+      for (int32_t row = 0; row < block->info.rows; ++row) {
+        int64_t value = 0;
+        memcpy(&value, colDataGetData(column, row), column->info.bytes);
+        values[index[0]].push_back(value);
+      }
+    }
+    EXPECT_EQ(sawSpill, forceSpill);
+    EXPECT_EQ(extWinTestResultSpillBytes(owner.pTaskInfo->pRoot), 0);
+  }
+  EXPECT_EQ(spilled[0].size(), 4096);
+  EXPECT_EQ(spilled[1].size(), 20);
+  EXPECT_EQ(spilled, baseline);
 }
 
 TEST_F(ExternalWindowOperatorTest, MergeAlignedModeEmitsEogAfterData) {
@@ -17041,12 +17251,12 @@ class StreamExchangeFetchRequestTest : public testing::Test {
   void TearDown() override { tDestroyStRtFuncInfo(&runtime_); }
 
   std::vector<uint8_t> Encode(int32_t msgType = TDMT_STREAM_FETCH_FROM_RUNNER, bool needRuntime = true,
-                              bool needGroups = false) {
-    const int32_t size = exchangeTestSerializeStreamFetchReq(nullptr, 0, &request_, msgType, needRuntime, needGroups);
+                              bool needGroups = false, const SPhysiNode *plan = nullptr) {
+    const int32_t size = exchangeTestSerializeStreamFetchReq(nullptr, 0, &request_, msgType, needRuntime, needGroups, plan);
     EXPECT_GT(size, 0);
     if (size <= 0) return {};
     std::vector<uint8_t> bytes(size);
-    EXPECT_EQ(exchangeTestSerializeStreamFetchReq(bytes.data(), size, &request_, msgType, needRuntime, needGroups),
+    EXPECT_EQ(exchangeTestSerializeStreamFetchReq(bytes.data(), size, &request_, msgType, needRuntime, needGroups, plan),
               size);
     return bytes;
   }
@@ -17073,6 +17283,84 @@ TEST_F(StreamExchangeFetchRequestTest, GroupedContinuationSizeDoesNotGrowWithWin
   EXPECT_EQ(taosArrayGetSize(group->pParams), 40960);
   RecordProperty("first_request_bytes", static_cast<int>(first.size()));
   RecordProperty("continuation_request_bytes", static_cast<int>(large.size()));
+}
+
+TEST_F(StreamExchangeFetchRequestTest, HistoryVtableReaderFetchSendsOnlySelectedWindow) {
+  runtime_.isMultiGroupCalc = false;
+  runtime_.withExternalWindow = false;
+  runtime_.externalWindowNeedsPrevRow = false;
+  runtime_.triggerType = STREAM_TRIGGER_SLIDING;
+  runtime_.sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+  runtime_.curIdx = 42;
+  runtime_.pStreamPesudoFuncVals = taosArrayInit(sizeof(SSTriggerCalcParam), sizeof(SSTriggerCalcParam));
+  ASSERT_NE(runtime_.pStreamPesudoFuncVals, nullptr);
+  for (int32_t i = 0; i < 100; ++i) {
+    SSTriggerCalcParam param = makeExternalWindowParam(100 + i, 200 + i, 0, 0);
+    ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &param), nullptr);
+  }
+  STableScanOperatorParam scan{};
+  scan.paramType = DYN_TYPE_SCAN_PARAM;
+  scan.dynType = DYN_TYPE_VSTB_SINGLE_SCAN;
+  SOperatorParam op{};
+  op.opType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  op.value = &scan;
+  request_.pOpParam = &op;
+  SProjectPhysiNode plan{};
+  plan.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  STableScanPhysiNode alignedScan{};
+  alignedScan.scan.node.type = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  alignedScan.alignSourceRange = true;
+  EXPECT_GT(Encode(TDMT_STREAM_FETCH, true, false, &alignedScan.scan.node).size(),
+            Encode(TDMT_STREAM_FETCH, true, false, &plan.node).size());
+  for (bool reset : {false, true}) {
+    request_.reset = reset;
+    for (bool timeAlign : {false, true}) {
+      plan.timeAlignProject = timeAlign;
+      const bool projected = !timeAlign;
+      auto bytes = Encode(TDMT_STREAM_FETCH, true, false, &plan.node);
+      ASSERT_FALSE(bytes.empty());
+      SResFetchReq decoded{};
+      ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded));
+      ASSERT_NE(decoded.pStRtFuncInfo, nullptr);
+      auto* info = decoded.pStRtFuncInfo;
+      EXPECT_EQ(projected ? 1 : 100, taosArrayGetSize(info->pStreamPesudoFuncVals));
+      EXPECT_EQ(projected ? 0 : 42, info->curIdx);
+      auto* param = static_cast<SSTriggerCalcParam*>(taosArrayGet(info->pStreamPesudoFuncVals, info->curIdx));
+      ASSERT_NE(param, nullptr);
+      EXPECT_EQ(142, param->wstart);
+      EXPECT_EQ(242, param->wend);
+      tDestroySResFetchReq(&decoded);
+    }
+  }
+  EXPECT_EQ(42, runtime_.curIdx);
+  EXPECT_EQ(100, taosArrayGetSize(runtime_.pStreamPesudoFuncVals));
+}
+
+TEST_F(StreamExchangeFetchRequestTest, HistoryReaderContinuationOmitsWindowBatch) {
+  runtime_.isMultiGroupCalc = false;
+  runtime_.sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+  runtime_.triggerType = STREAM_TRIGGER_SLIDING;
+  runtime_.curIdx = 0;
+  runtime_.pStreamPesudoFuncVals = taosArrayInit(64, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(runtime_.pStreamPesudoFuncVals, nullptr);
+  for (int32_t index = 0; index < 64; ++index) {
+    SSTriggerCalcParam param = makeExternalWindowParam(100 + index, 200 + index, 0, 0);
+    ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &param), nullptr);
+  }
+  for (bool reset : {true, false}) {
+    request_.reset = reset;
+    auto bytes = Encode(TDMT_STREAM_FETCH, true, true);
+    ASSERT_FALSE(bytes.empty());
+    SResFetchReq decoded{};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded));
+    ASSERT_NE(decoded.pStRtFuncInfo, nullptr);
+    EXPECT_EQ(decoded.pStRtFuncInfo->sessionId, runtime_.sessionId);
+    EXPECT_TRUE(decoded.pStRtFuncInfo->withExternalWindow);
+    EXPECT_TRUE(decoded.pStRtFuncInfo->externalWindowNeedsPrevRow);
+    EXPECT_EQ(taosArrayGetSize(decoded.pStRtFuncInfo->pStreamPesudoFuncVals), reset ? 64U : 0U);
+    tDestroySResFetchReq(&decoded);
+  }
+  EXPECT_EQ(taosArrayGetSize(runtime_.pStreamPesudoFuncVals), 64U);
 }
 
 TEST_F(StreamExchangeFetchRequestTest, GroupedContinuationKeepsEnvelopeWithoutReplacingNestedContext) {

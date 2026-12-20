@@ -14,8 +14,10 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 import time
+from pathlib import Path
 
 from new_test_framework.utils import tdLog, tdSql, tdStream
+from new_test_framework.utils.srvCtl import sc
 
 class TestStreamRollupTopology:
     def setup_class(cls):
@@ -179,11 +181,11 @@ class TestStreamRollupTopology:
         assert "path" in message.lower()
 
 
-    def prepare_vstb_topology_data(self):
+    def prepare_vstb_topology_data(self, db_options=""):
         tdSql.executes(
             [
                 "drop database if exists db_rollup_vstb_topology force",
-                "create database db_rollup_vstb_topology vgroups 1",
+                f"create database db_rollup_vstb_topology vgroups 1 {db_options}",
                 "use db_rollup_vstb_topology",
                 "create table src1 (ts timestamp, c1 int)",
                 "create table src2 (ts timestamp, c1 int)",
@@ -413,6 +415,135 @@ class TestStreamRollupTopology:
         self.wait_scalar("select total from rs_sub where loc='A.B'", 30)
         self.wait_scalar("select total from rs_sub where loc='A.B.C'", 10)
         self.wait_scalar("select total from rs_sub where loc='A.B.D'", 20)
+
+    def test_rollup_vstb_fill_history(self):
+        """Rollup history aggregates virtual child tables by their runtime paths.
+
+        1. Flush enough rows to create DATA blocks before creating the virtual stable stream
+        2. Filter by a fixed region and a runtime rollup path
+        3. Check the historical aggregates for parent groups and matching leaves in both windows
+        4. Verify scan reuse while unrelated data remains in the same vnode's memory
+        5. Overwrite a source row, flush it, and check a fresh history run
+
+        Catalog:
+            - Streams:Rollup
+
+        Since: v3.4.2.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-18 WangMingming Add Rollup history placeholder regression coverage
+        """
+        self.prepare_vstb_topology_data("minrows 10 stt_trigger 1")
+        tdSql.query("show dnode 1 variables like 'tsdbDebugFlag'")
+        previous_flag = tdSql.getData(0, 2)
+        tdSql.execute("alter dnode 1 'tsdbDebugFlag' '135'")
+        try:
+            self.do_rollup_vstb_fill_history()
+        finally:
+            tdSql.execute(f"alter dnode 1 'tsdbDebugFlag' '{previous_flag}'")
+
+    def do_rollup_vstb_fill_history(self):
+        start = 1777593600000
+        end = start + 3600000
+        next_end = end + 3600000
+        output = "rs_vhistory"
+        rows_per_table = 16
+        north_first = " ".join(f"({start + 1000 + i}, 10)" for i in range(rows_per_table))
+        north_second = " ".join(f"({start + 1000 + i}, 20)" for i in range(rows_per_table))
+        tdSql.executes(
+            [
+                "create table unrelated (ts timestamp, c1 int)",
+                "create vtable vctb2 (src2.c1) using vstb tags('A.B.D', 'north')",
+                "create table src3 (ts timestamp, c1 int)",
+                "create vtable vctb3 (src3.c1) using vstb tags('A.B.E', 'south')",
+                f"insert into src1 values {north_first} ({end + 1000}, 1) ({next_end + 1000}, 1) "
+                f"src2 values {north_second} ({end + 1000}, 2) ({next_end + 1000}, 2) "
+                f"src3 values ({start + 1000}, 100) ({end + 1000}, 3) ({next_end + 1000}, 3)",
+                "flush database db_rollup_vstb_topology",
+                f"insert into unrelated values ({start + 1000}, 999)",
+            ]
+        )
+        create_stream = (
+            "create stream s_vhistory interval(1h) sliding(1h) from vstb rollup by path "
+            f"stream_options(config(timezone = 'Etc/UTC') | fill_history({start})) "
+            f"into {output} nodelay_create_subtable tags (loc varchar(64) as %%1) "
+            "as select _twend as ts, sum(c1) as total, avg(c1) as mean, count(c1) as n from vstb "
+            "where region = 'north' "
+            "and (path = %%1 or (path >= concat(%%1, '.') and path < concat(%%1, '/'))) "
+            "and _c0 >= _twstart and _c0 <= _twend"
+        )
+        tdSql.execute(create_stream)
+        self.wait_scalar(f"select count(*) from {output} where ts={end}", 5, timeout=30)
+        tdSql.query(f"select loc, total, mean, n from {output} where ts={end} order by loc")
+        tdSql.checkRows(5)
+        for i, (path, total, mean, rows) in enumerate(
+            [("A", 480, 15, 32), ("A.B", 480, 15, 32), ("A.B.C", 160, 10, 16), ("A.B.D", 320, 20, 16),
+             ("A.B.E", None, None, 0)]
+        ):
+            tdSql.checkData(i, 0, path)
+            tdSql.checkData(i, 1, total)
+            tdSql.checkData(i, 2, mean)
+            tdSql.checkData(i, 3, rows)
+
+        self.wait_scalar(f"select count(*) from {output} where ts={next_end}", 5, timeout=30)
+        warm_output = "rs_vhistory_warm"
+        tdSql.execute(create_stream.replace("s_vhistory ", "s_vhistory_warm ", 1)
+                      .replace(f"into {output} ", f"into {warm_output} ", 1))
+        tdSql.checkResultsByFunc(
+            f"select total from {warm_output} where ts={end} and loc='A'",
+            lambda: tdSql.queryResult == [(480,)],
+            retry=30,
+        )
+        tdSql.query("select stream_id from information_schema.ins_streams "
+                    "where db_name='db_rollup_vstb_topology' and stream_name='s_vhistory_warm'")
+        query_id = f"QID:0x{int(str(tdSql.getData(0, 0)), 16):x}"
+        log_dir = Path(sc.dnodeLogPath(1))
+        assert any(
+            query_id in line and "replayed complete source scan" in line
+            for log_path in log_dir.glob("taosdlog.[01]")
+            for line in self.iter_log_lines(log_path)
+        ), f"Missing source scan replay for {query_id}"
+        tdSql.execute("drop stream s_vhistory_warm")
+
+        tdSql.executes(
+            [
+                "drop stream s_vhistory",
+                f"drop table {output}",
+                f"insert into src1 values ({start + 1000}, 30)",
+                "flush database db_rollup_vstb_topology",
+                create_stream,
+            ]
+        )
+        self.wait_scalar(f"select count(*) from {output} where ts={end}", 5, timeout=30)
+        tdSql.query(f"select loc, total, mean, n from {output} where ts={end} order by loc")
+        for i, (path, total, mean, rows) in enumerate(
+            [("A", 500, 15.625, 32), ("A.B", 500, 15.625, 32), ("A.B.C", 180, 11.25, 16), ("A.B.D", 320, 20, 16),
+             ("A.B.E", None, None, 0)]
+        ):
+            tdSql.checkData(i, 0, path)
+            tdSql.checkData(i, 1, total)
+            tdSql.checkData(i, 2, mean)
+            tdSql.checkData(i, 3, rows)
+
+        self.wait_scalar(f"select count(*) from {output} where ts={next_end}", 5, timeout=30)
+        tdSql.query(f"select loc, total, mean, n from {output} where ts={next_end} order by loc")
+        for i, (path, total, mean, rows) in enumerate(
+            [("A", 3, 1.5, 2), ("A.B", 3, 1.5, 2), ("A.B.C", 1, 1, 1), ("A.B.D", 2, 2, 1),
+             ("A.B.E", None, None, 0)]
+        ):
+            tdSql.checkData(i, 0, path)
+            tdSql.checkData(i, 1, total)
+            tdSql.checkData(i, 2, mean)
+            tdSql.checkData(i, 3, rows)
+
+    @staticmethod
+    def iter_log_lines(log_path):
+        with log_path.open(encoding="utf-8", errors="replace") as log:
+            yield from log
 
     def test_rollup_subquery_like_path_index(self):
         """Rollup path range predicates use tag index filtering.

@@ -4487,6 +4487,9 @@ static int32_t parseDataClause(SInsertParseContext* pCxt, SVnodeModifyOpStmt* pS
     default:
       break;
   }
+  if (isArchiveToken(&token)) {
+    return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_ARCHIVE_INSERT_TARGET);
+  }
   return buildSyntaxErrMsg(&pCxt->msg, "keyword VALUES or FILE is expected", token.z);
 }
 

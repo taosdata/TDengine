@@ -130,6 +130,7 @@ typedef struct SVtbScanDynCtrlInfo {
   uint64_t         suid;
   uint64_t         uid;
   uint64_t         dynTbUid;
+  SSDataBlock*     pStreamRootVcCols;
   int32_t          rversion;
   int32_t          acctId;
   int8_t           dstPrecision;

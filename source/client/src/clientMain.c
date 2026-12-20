@@ -1463,17 +1463,26 @@ void taos_close_internal(void *taos) {
   STscObj *pTscObj = (STscObj *)taos;
   tscDebug("conn:0x%" PRIx64 ", try to close connection, numOfReq:%d", pTscObj->id, pTscObj->numOfReqs);
 
-  SSessParam para = {.type = SESSION_PER_USER, .value = -1, .noCheck = 1};
+  if (atomic_val_compare_exchange_8(&pTscObj->sessPerUserCounted, 1, 0) == 1) {
+    SSessParam para = {.type = SESSION_PER_USER, .value = -1, .noCheck = 1};
 
-  code = tscUpdateSessMetric(pTscObj, &para);
-  if (code != TSDB_CODE_SUCCESS) {
-    tscWarn("conn:0x%" PRIx64 ", failed to update user:%s metric when close connection, code:%d", pTscObj->id,
-            pTscObj->user, code);
+    code = tscUpdateSessMetric(pTscObj, &para);
+    if (code != TSDB_CODE_SUCCESS) {
+      tscWarn("conn:0x%" PRIx64 ", failed to update user:%s metric when close connection, code:%d", pTscObj->id,
+              pTscObj->user, code);
+    }
   }
 
-  code = tscUnrefSessMetric(pTscObj);
-  if (TSDB_CODE_SUCCESS != taosRemoveRef(clientConnRefPool, pTscObj->id)) {
-    tscError("conn:0x%" PRIx64 ", failed to remove ref from conn pool", pTscObj->id);
+  // Outstanding async requests hold references to the connection and may still
+  // read pTscObj->pSessMetric from worker threads after taos_close() returns.
+  // Release the session metric reference in destroyTscObj(), when the last
+  // reference to the connection is gone.
+  // The base reference may be removed only once: a concurrent heartbeat kill or
+  // repeated close must not decrement a reference still held by another thread.
+  if (atomic_val_compare_exchange_8(&pTscObj->connBaseRefRemoved, 0, 1) == 0) {
+    if (TSDB_CODE_SUCCESS != taosRemoveRef(clientConnRefPool, pTscObj->id)) {
+      tscError("conn:0x%" PRIx64 ", failed to remove ref from conn pool", pTscObj->id);
+    }
   }
 }
 

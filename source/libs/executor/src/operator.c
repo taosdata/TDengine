@@ -570,10 +570,13 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
       }
     } else if (QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN == type) {
       SSystemTableScanPhysiNode* pSysScanPhyNode = (SSystemTableScanPhysiNode*)pPhyNode;
+      SNode* pScanTagCond = operatorScanTagCond(&pSysScanPhyNode->scan, pTagCond);
+      SNode* pScanTagIndexCond = operatorScanTagIndexCond(&pSysScanPhyNode->scan, pTagIndexCond);
       if (pSysScanPhyNode->scan.node.dynamicOp) {
         pTaskInfo->dynamicTask = true;
       }
-      if (pSysScanPhyNode->scan.virtualStableScan) {
+      if (pSysScanPhyNode->scan.virtualStableScan &&
+          (!sysTableScanHasStreamRootUid(pHandle, &pSysScanPhyNode->scan) || pScanTagCond || pScanTagIndexCond)) {
         STableListInfo*           pTableListInfo = tableListCreate();
         if (!pTableListInfo) {
           pTaskInfo->code = terrno;
@@ -587,8 +590,7 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         bool savedDynamicOp = pSysScanPhyNode->scan.node.dynamicOp;
         pSysScanPhyNode->scan.node.dynamicOp = false;
         code = createScanTableListInfo((SScanPhysiNode*)pSysScanPhyNode, NULL, false, pHandle, pTableListInfo,
-                                       operatorScanTagCond(&pSysScanPhyNode->scan, pTagCond),
-                                       operatorScanTagIndexCond(&pSysScanPhyNode->scan, pTagIndexCond), pTaskInfo, NULL);
+                                       pScanTagCond, pScanTagIndexCond, pTaskInfo, NULL);
         pSysScanPhyNode->scan.node.dynamicOp = savedDynamicOp;
         if (code != TSDB_CODE_SUCCESS) {
           pTaskInfo->code = code;

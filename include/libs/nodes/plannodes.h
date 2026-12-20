@@ -522,6 +522,7 @@ typedef struct SVnodeModifyLogicNode {
   // DELETE with an ordinary column filter: the deleter derives precise ranges from the scanned ts
   // values, so count()/first()/last() are not computed and pStartTs carries the ts column instead.
   bool             deleteRangeMode;
+  bool             archive;  // INSERT INTO ... ARCHIVE SELECT
 } SVnodeModifyLogicNode;
 
 typedef struct SExchangeLogicNode {
@@ -1570,6 +1571,7 @@ typedef struct SQueryInserterNode {
   int32_t       vgId;
   SEpSet        epSet;
   bool          explain;
+  bool          archive;  // submits carry SUBMIT_REQ_MSG_VERSION_ARCHIVE
 } SQueryInserterNode;
 
 typedef struct SDataDeleterNode {

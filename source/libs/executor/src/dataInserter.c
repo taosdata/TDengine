@@ -995,7 +995,11 @@ static int32_t sendSubmitRequest(SDataInserterHandle* pInserter, SStreamDataInse
   return asyncSendMsgToServer(pTransporter, pEpset, NULL, pMsgSendInfo);
 }
 
-static int32_t submitReqToMsg(int32_t vgId, SSubmitReq2* pReq, void** pData, int32_t* pLen) {
+static int64_t inserterSubmitMsgVersion(const SDataInserterHandle* pInserter) {
+  return pInserter->pNode->archive ? SUBMIT_REQ_MSG_VERSION_ARCHIVE : 1;
+}
+
+static int32_t submitReqToMsg(int32_t vgId, int64_t msgVersion, SSubmitReq2* pReq, void** pData, int32_t* pLen) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t len = 0;
   void*   pBuf = NULL;
@@ -1009,7 +1013,7 @@ static int32_t submitReqToMsg(int32_t vgId, SSubmitReq2* pReq, void** pData, int
     }
     ((SSubmitReq2Msg*)pBuf)->header.vgId = htonl(vgId);
     ((SSubmitReq2Msg*)pBuf)->header.contLen = htonl(len);
-    ((SSubmitReq2Msg*)pBuf)->version = htobe64(1);
+    ((SSubmitReq2Msg*)pBuf)->version = htobe64(msgVersion);
     tEncoderInit(&encoder, POINTER_SHIFT(pBuf, sizeof(SSubmitReq2Msg)), len - sizeof(SSubmitReq2Msg));
     code = tEncodeSubmitReq(&encoder, pReq);
     tEncoderClear(&encoder);
@@ -1822,7 +1826,8 @@ int32_t dataBlocksToSubmitReqArray(SDataInserterHandle* pInserter, SArray* pMsgs
       code = terrno;
       goto _end;
     }
-    code = submitReqToMsg(*ctbVgId, pReqSendInfo->msg, &pTbSendInfo->msg.pData, &pTbSendInfo->msg.len);
+    code = submitReqToMsg(*ctbVgId, inserterSubmitMsgVersion(pInserter), pReqSendInfo->msg, &pTbSendInfo->msg.pData,
+                          &pTbSendInfo->msg.len);
     if (code != TSDB_CODE_SUCCESS) {
       taosMemoryFree(pTbSendInfo);
       goto _end;
@@ -1870,7 +1875,7 @@ int32_t dataBlocksToSubmitReq(SDataInserterHandle* pInserter, void** pMsg, int32
     }
   }
 
-  code = submitReqToMsg(vgId, pReq, pMsg, msgLen);
+  code = submitReqToMsg(vgId, inserterSubmitMsgVersion(pInserter), pReq, pMsg, msgLen);
   tDestroySubmitReq(pReq, TSDB_MSG_FLG_ENCODE);
   taosMemoryFree(pReq);
 
@@ -2534,7 +2539,7 @@ int32_t streamDataBlocksToSubmitReq(SStreamRunnerTask* pTask, SDataInserterHandl
   }
 
   // The request now owns tbDataInfo.pTbData's row array; only destroy the request on this path.
-  code = submitReqToMsg(vgInfo->vgId, pReq, pMsg, msgLen);
+  code = submitReqToMsg(vgInfo->vgId, 1, pReq, pMsg, msgLen);
   if (code == TSDB_CODE_SUCCESS) {
     int8_t precision = streamBoundOutputPrecision(pInserter, pInserterInfo,
                                                  &tbDataInfo.pTbData);

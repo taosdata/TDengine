@@ -52,6 +52,8 @@ typedef struct SDataBlk         SDataBlk;
 typedef struct SSttBlk          SSttBlk;
 typedef struct SDiskDataHdr     SDiskDataHdr;
 typedef struct SBlockData       SBlockData;
+void tsdbReaderAttachHistoryBlock(void *reader, void **block);
+void tsdbReaderDestroyHistoryBlock(void **block);
 typedef struct SDelFile         SDelFile;
 typedef struct SHeadFile        SHeadFile;
 typedef struct SDataFile        SDataFile;
@@ -433,6 +435,10 @@ struct STsdb {
   SLRUCache           *bCache;
   TdThreadMutex        bMutex;
   SLRUCache           *pgCache;
+  SLRUCache           *scanBlockCache;
+  int8_t               scanBlockCacheDisabled;
+  int64_t              pendingScanCacheBytes;
+  uint64_t             scanSnapshotGeneration;
   TdThreadMutex        pgMutex;
   struct STFileSystem *pFS;  // new
   SRocksCache          rCache;
@@ -865,6 +871,7 @@ int32_t tsdbBuildMediumSnapFileList(STsdb *tsdb, SMediumSnapFileList *pList);
 
 // snap read
 struct STsdbReadSnap {
+  uint64_t       scanGeneration;
   SMemTable     *pMem;
   SQueryNode    *pNode;
   SMemTable     *pIMem;
@@ -914,9 +921,12 @@ typedef struct SSttBlockLoadCostInfo {
 } SSttBlockLoadCostInfo;
 
 typedef struct SBlockDataInfo {
-  SBlockData data;
-  bool       pin;
-  int32_t    sttBlockIndex;
+  SBlockData        data;
+  SBlockData       *pSharedData;
+  STsdb            *pSharedTsdb;
+  struct LRUHandle *pSharedHandle;
+  bool              pin;
+  int32_t           sttBlockIndex;
 } SBlockDataInfo;
 
 // todo: move away
@@ -937,6 +947,7 @@ typedef struct SSttBlockLoadInfo {
   STSchema             *pSchema;
   int16_t              *colIds;
   int32_t               numOfCols;
+  bool                  shareDataBlocks;
   bool                  checkRemainingRow;  // todo: no assign value?
   bool                  isLast;
   bool                  sttBlockLoaded;

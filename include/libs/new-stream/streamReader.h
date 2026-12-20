@@ -488,6 +488,7 @@ typedef struct SStreamTriggerReaderCalcInfo {
   bool                   readerParamsReleased;
   bool                   readerHasPendingOutput;
   int8_t                 fetchInProgress;
+  SArray*                fetchResults;
   qTaskInfo_t pTaskInfo;
   SStreamRuntimeInfo rtInfo;
   SStreamRuntimeFuncInfo tmpRtFuncInfo;

@@ -2267,7 +2267,12 @@ static int32_t mstSetStreamRecalculateResBlock(SStreamObj* pStream, const SStmRe
   // progress
   char          progress[20 + VARSTR_HEADER_SIZE] = {0};
   const int32_t progressPct = pProgress->status == STREAM_RECALC_STATUS_FINISHED ? 100 : pProgress->progressPct;
-  snprintf(&progress[VARSTR_HEADER_SIZE], sizeof(progress) - VARSTR_HEADER_SIZE, "%d%%", progressPct);
+  const int32_t fraction = pProgress->progressTenths % STREAM_RECALC_PROGRESS_SCALE;
+  if (fraction > 0 && progressPct < 100) {
+    snprintf(&progress[VARSTR_HEADER_SIZE], sizeof(progress) - VARSTR_HEADER_SIZE, "%d.%d%%", progressPct, fraction);
+  } else {
+    snprintf(&progress[VARSTR_HEADER_SIZE], sizeof(progress) - VARSTR_HEADER_SIZE, "%d%%", progressPct);
+  }
   varDataSetLen(progress, strlen(&progress[VARSTR_HEADER_SIZE]));
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);

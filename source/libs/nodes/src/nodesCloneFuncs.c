@@ -1379,6 +1379,7 @@ static int32_t logicVnodeModifCopy(const SVnodeModifyLogicNode* pSrc, SVnodeModi
   CLONE_OBJECT_FIELD(pVgroupList, vgroupsInfoClone);
   CLONE_NODE_LIST_FIELD(pInsertCols);
   COPY_SCALAR_FIELD(deleteRangeMode);
+  COPY_SCALAR_FIELD(archive);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2138,6 +2139,7 @@ static int32_t physiQueryInserterCopy(const SQueryInserterNode* pSrc, SQueryInse
   COPY_SCALAR_FIELD(vgId);
   COPY_OBJECT_FIELD(epSet, sizeof(SEpSet));
   COPY_SCALAR_FIELD(explain);
+  COPY_SCALAR_FIELD(archive);
   return TSDB_CODE_SUCCESS;
 }
 

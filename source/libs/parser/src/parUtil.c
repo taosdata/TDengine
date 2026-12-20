@@ -342,6 +342,8 @@ static char* getSyntaxErrFormat(int32_t errCode) {
       return "Invalid or unsupported timezone: '%s'";
     case TSDB_CODE_VTABLE_PRIMTS_HAS_REF:
       return "Virtual table primary timestamp column should not have a ref column";
+    case TSDB_CODE_PAR_ARCHIVE_INSERT_TARGET:
+      return "ARCHIVE only supports INSERT INTO SELECT into a single existing child table";
     default:
       return "Unknown error";
   }

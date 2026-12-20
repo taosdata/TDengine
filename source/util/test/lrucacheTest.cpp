@@ -75,6 +75,33 @@ TEST(lrucacheTest, null_cache_get_shards) {
   EXPECT_EQ(numShards, 0);
 }
 
+TEST(lrucacheTest, disable_drains_unpinned_and_rejects_new_entries) {
+  SLRUCache* cache = taosLRUCacheInit(4096, 0, 0.0);
+  ASSERT_NE(cache, nullptr);
+
+  int value = 1;
+  LRUHandle* pinned = nullptr;
+  auto insert = [&](const char* key, LRUHandle** handle) {
+    return taosLRUCacheInsert(cache, key, strlen(key), &value, sizeof(value),
+                              nullptr, nullptr, handle, TAOS_LRU_PRIORITY_LOW, nullptr);
+  };
+  ASSERT_EQ(insert("pinned", &pinned), TAOS_LRU_STATUS_OK);
+  ASSERT_EQ(insert("idle", nullptr), TAOS_LRU_STATUS_OK);
+
+  taosLRUCacheDisable(cache);
+  EXPECT_EQ(taosLRUCacheGetElems(cache), 1);
+  EXPECT_EQ(taosLRUCacheLookup(cache, "pinned", strlen("pinned")), nullptr);
+  EXPECT_EQ(taosLRUCacheLookup(cache, "idle", strlen("idle")), nullptr);
+
+  LRUHandle* rejected = nullptr;
+  EXPECT_EQ(insert("new", &rejected), TAOS_LRU_STATUS_INCOMPLETE);
+  EXPECT_EQ(rejected, nullptr);
+  EXPECT_TRUE(taosLRUCacheRelease(cache, pinned, false));
+  EXPECT_EQ(taosLRUCacheGetUsage(cache), 0);
+  EXPECT_EQ(taosLRUCacheGetElems(cache), 0);
+  taosLRUCacheCleanup(cache);
+}
+
 // Test cache operations with different shard counts
 TEST(lrucacheTest, operations_with_different_shards) {
   const int32_t numItems = 1000;

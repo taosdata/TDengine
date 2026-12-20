@@ -300,6 +300,8 @@ typedef struct STscObj {
 
   SConnAccessInfo sessInfo;
   void*           pSessMetric;
+  int8_t          sessPerUserCounted;  // 1 if connect added SESSION_PER_USER and close must remove it once
+  int8_t          connBaseRefRemoved;  // 1 once taos_close_internal removed the base ref from clientConnRefPool
   // External source session context (set by USE source[.ns1[.ns2]] command)
   char  extSource[TSDB_EXT_SOURCE_NAME_LEN];  // active external source name; empty = none
   char  extNs1[TSDB_EXT_SOURCE_DATABASE_LEN]; // active namespace (db/schema); empty = none
@@ -454,6 +456,8 @@ typedef struct SRequestObj {
   bool                 inRetry;
   bool                 queryReqCounted;
   bool                 insertReqCounted;
+  bool                 sessConcurrencyCounted;  // request added SESSION_MAX_CONCURRENCY and must remove it once
+  bool                 sessPreflightDone;      // session preflight was performed for the current top-level execution
   bool                 stmt2InsertReported;
   bool                 stmtMetricsReported;  // Settled before a retained request is reused.
   bool                 stmtMonitorSnapshotValid;
@@ -706,6 +710,10 @@ void    handleExtSourceError(SRequestObj* pRequest, int32_t code);
 void    restartAsyncQuery(SRequestObj* pRequest, int32_t code);
 void    destroyCtxInRequest(SRequestObj* pRequest);
 int32_t buildPreviousRequest(SRequestObj* pRequest, const char* sql, SRequestObj** pNewRequest);
+int32_t clientRequestSessionPreflight(SRequestObj* pRequest);
+void    clientRequestSessionRelease(SRequestObj* pRequest);
+int32_t clientVnodeModifyTargetCount(const SNode* pRoot);
+int32_t clientExecVnodeNum(bool isVnodeModify, int32_t vnodeModifyTargetNum, const SArray* pNodeList);
 int32_t prepareAndParseSqlSyntax(SSqlCallbackWrapper** ppWrapper, SRequestObj* pRequest,
                                  EClientMetaRefreshScope refreshScope);
 void    returnToUser(SRequestObj* pRequest);
@@ -714,6 +722,7 @@ void    doRequestCallback(SRequestObj* pRequest, int32_t code);
 void    freeQueryParam(SSyncQueryParam* param);
 
 void    updateConnAccessInfo(SConnAccessInfo* pInfo);
+void    updateConnAccessTime(SConnAccessInfo* pInfo, int64_t ts);
 int32_t tzInit();
 void    tzCleanup();
 

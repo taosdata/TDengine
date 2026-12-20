@@ -1850,6 +1850,118 @@ static int32_t pdcStreamAlignRange(SOptimizeContext* cxt, SVirtualScanLogicNode*
   return code;
 }
 
+typedef struct {
+  bool hasGroupPlaceholder;
+  bool hasOtherPlaceholder;
+  bool hasUnsupportedFunction;
+} SPdcStreamTagFunctions;
+
+static EDealRes pdcCheckStreamTagFunctions(SNode* pNode, void* pContext) {
+  if (nodeType(pNode) != QUERY_NODE_FUNCTION) {
+    return DEAL_RES_CONTINUE;
+  }
+  SPdcStreamTagFunctions* pFunctions = pContext;
+  SFunctionNode* pFunction = (SFunctionNode*)pNode;
+  if (pFunction->funcType == FUNCTION_TYPE_PLACEHOLDER_COLUMN) {
+    pFunctions->hasGroupPlaceholder = true;
+  } else if (pFunction->funcType != FUNCTION_TYPE_CONCAT) {
+    pFunctions->hasUnsupportedFunction = true;
+    if (fmIsPlaceHolderFunc(pFunction->funcId)) {
+      pFunctions->hasOtherPlaceholder = true;
+      return DEAL_RES_END;
+    }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static bool pdcStreamTagCondCanUseReader(SNode* pCond) {
+  SPdcStreamTagFunctions functions = {0};
+  nodesWalkExpr(pCond, pdcCheckStreamTagFunctions, &functions);
+  return !functions.hasOtherPlaceholder && (!functions.hasGroupPlaceholder || !functions.hasUnsupportedFunction);
+}
+
+static SNode* pdcKeepReaderStreamTagConds(SNode* pCond) {
+  if (nodeType(pCond) != QUERY_NODE_LOGIC_CONDITION ||
+      ((SLogicConditionNode*)pCond)->condType != LOGIC_COND_TYPE_AND) {
+    if (pdcStreamTagCondCanUseReader(pCond)) {
+      return pCond;
+    }
+    nodesDestroyNode(pCond);
+    return NULL;
+  }
+
+  SLogicConditionNode* pAnd = (SLogicConditionNode*)pCond;
+  SNodeList*           pConds = pAnd->pParameterList;
+  SListCell*           pCell = pConds->pHead;
+  while (pCell != NULL) {
+    if (!pdcStreamTagCondCanUseReader(pCell->pNode)) {
+      pCell = nodesListErase(pConds, pCell);
+    } else {
+      pCell = pCell->pNext;
+    }
+  }
+  if (LIST_LENGTH(pConds) > 1) {
+    return pCond;
+  }
+
+  SNode* pRemaining = nodesListGetNode(pConds, 0);
+  nodesClearList(pConds);
+  pAnd->pParameterList = NULL;
+  nodesDestroyNode(pCond);
+  return pRemaining;
+}
+
+static int32_t pdcPushStreamTagCondToVtableSysScan(SDynQueryCtrlLogicNode* pScan,
+                                                   SVirtualScanLogicNode* pVscan) {
+  if (pVscan->hasTagRef || pVscan->hasConstRefTag) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SScanLogicNode* pSysScan = NULL;
+  SNode* pChild = NULL;
+  FOREACH(pChild, pScan->node.pChildren) {
+    if (nodeType(pChild) != QUERY_NODE_LOGIC_PLAN_SCAN) continue;
+    SScanLogicNode* pScanChild = (SScanLogicNode*)pChild;
+    if (pScanChild->tableType == TSDB_SYSTEM_TABLE && pScanChild->scanType == SCAN_TYPE_SYSTEM_TABLE &&
+        strcmp(pScanChild->tableName.tname, TSDB_INS_TABLE_VC_COLS) == 0) {
+      pSysScan = pScanChild;
+      break;
+    }
+  }
+  if (pSysScan == NULL || pScan->node.pConditions == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SNode* pConditions = NULL;
+  SNode* pTagCond = NULL;
+  PLAN_ERR_RET(nodesCloneNode(pScan->node.pConditions, &pConditions));
+  int32_t code = filterPartitionCond(&pConditions, NULL, NULL, &pTagCond, NULL);
+  nodesDestroyNode(pConditions);
+  PLAN_ERR_RET(code);
+  if (pTagCond == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  pTagCond = pdcKeepReaderStreamTagConds(pTagCond);
+  if (pTagCond == NULL) {
+    planDebug("skip dynamic stream tag condition for virtual child metadata scan, suid:%" PRIu64,
+              pVscan->stableId);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pSysScan->pTagCond == NULL) {
+    pSysScan->pTagCond = pTagCond;
+  } else {
+    code = nodesMergeNode(&pSysScan->pTagCond, &pTagCond);
+    if (code != TSDB_CODE_SUCCESS) {
+      nodesDestroyNode(pTagCond);
+      return code;
+    }
+  }
+  planDebug("pushed stream tag condition to virtual child metadata scan, suid:%" PRIu64, pVscan->stableId);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t pdcDealVirtualSuperTableScan(SOptimizeContext* pCxt, SDynQueryCtrlLogicNode* pScan) {
   if (DYN_QTYPE_VTB_WINDOW == pScan->qType || NULL == pScan->node.pConditions ||
       OPTIMIZE_FLAG_TEST_MASK(pScan->node.optimizedFlag, OPTIMIZE_FLAG_PUSH_DOWN_CONDE)) {
@@ -1880,6 +1992,7 @@ static int32_t pdcDealVirtualSuperTableScan(SOptimizeContext* pCxt, SDynQueryCtr
     if (pScan->vtbScan.numValueCols > 0) {
       PLAN_ERR_JRET(pdcStreamAlignRange(pCxt, pVscan, pScan->node.pConditions));
     }
+    PLAN_ERR_RET(pdcPushStreamTagCondToVtableSysScan(pScan, pVscan));
     TSWAP(pVscan->node.pConditions, pScan->node.pConditions);
     return code;
   }

@@ -212,6 +212,7 @@ typedef struct {
   int32_t                 execId;
   bool                    resetFlag;
   bool                    reuseReaderOnFetchReset;
+  bool                    keepVtableRootRefsOnReset;
   const SArray*           pForceOutputCols;
   SStreamInserterParam    inserterParams;
   SStreamVtableDeployInfo vtableDeployInfo;
