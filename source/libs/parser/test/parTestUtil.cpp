@@ -224,9 +224,17 @@ class ParserTestBaseImpl {
   }
 
   bool checkResultCode(const string& pFunc, int32_t resultCode) {
-    return !(stmtEnv_.checkFunc_.empty())
-               ? ((stmtEnv_.checkFunc_ == pFunc) ? stmtEnv_.expect_ == resultCode : TSDB_CODE_SUCCESS == resultCode)
-               : true;
+    if (stmtEnv_.checkFunc_.empty()) {
+      return true;
+    }
+    if (stmtEnv_.checkFunc_ == pFunc) {
+      return stmtEnv_.expect_ == resultCode;
+    }
+    // INSERT VALUES/FILE can fail in parseInsertSql or qParseSqlSyntax before translate.
+    if (stmtEnv_.expect_ != TSDB_CODE_SUCCESS && stmtEnv_.expect_ == resultCode) {
+      return true;
+    }
+    return TSDB_CODE_SUCCESS == resultCode;
   }
 
   string stageFunc(ParserStage stage, TestInterfaceType type) {

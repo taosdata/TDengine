@@ -1239,6 +1239,7 @@ typedef struct SInsertStmt {
   SNodeList* pCols;
   SNode*     pQuery;
   uint8_t    precision;
+  bool       archive;  // INSERT INTO ... ARCHIVE SELECT: real-time streams ignore the written rows
 } SInsertStmt;
 
 typedef struct SVgDataBlocks {

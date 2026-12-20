@@ -8172,6 +8172,10 @@ typedef struct {
 
 // Accepted only by the admission worker, never by ordinary submit preprocessing or apply.
 #define STREAM_CONDITIONAL_SUBMIT_VERSION INT64_C(0x54415201)
+// ARCHIVE INSERT INTO SELECT. Builds without archive support reject it in preprocess (they accept only version 1);
+// apply decodes it with the v1 body layout. The WAL keeps this version, and stream WAL readers skip records with it.
+#define SUBMIT_REQ_MSG_VERSION_ARCHIVE INT64_C(0x41524301)
+#define IS_ARCHIVE_SUBMIT_MSG(pMsg)    (taosHton64(((const SSubmitReq2Msg*)(pMsg))->version) == SUBMIT_REQ_MSG_VERSION_ARCHIVE)
 
 int32_t transformRawSSubmitTbData(void* data, int64_t suid, int64_t uid, int32_t sver);
 int32_t tEncodeSubmitReq(SEncoder* pCoder, const SSubmitReq2* pReq);

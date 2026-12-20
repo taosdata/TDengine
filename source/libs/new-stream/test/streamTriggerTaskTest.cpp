@@ -5367,14 +5367,16 @@ class RealtimePipelineHarness {
     return pAhandle == nullptr ? nullptr : static_cast<SSTriggerNestedWalAttempt*>(pAhandle->param);
   }
 
-  int32_t respondRecoveryNoData(int32_t ordinal, int64_t endpoint, int64_t verTime) {
+  int32_t respondRecoveryNoData(int32_t ordinal, int64_t endpoint, int64_t verTime, int64_t scanFlag = -1) {
     int32_t index = findRecoverySend(ordinal);
     if (index < 0) return TSDB_CODE_INVALID_PARA;
-    constexpr int32_t payloadLen = 2 * static_cast<int32_t>(sizeof(int64_t));
-    auto*             pPayload = static_cast<int64_t*>(rpcMallocCont(payloadLen));
+    const bool    withFlag = scanFlag >= 0;
+    const int32_t payloadLen = (withFlag ? 3 : 2) * static_cast<int32_t>(sizeof(int64_t));
+    auto*         pPayload = static_cast<int64_t*>(rpcMallocCont(payloadLen));
     if (pPayload == nullptr) return terrno;
     pPayload[0] = endpoint;
     pPayload[1] = verTime;
+    if (withFlag) pPayload[2] = scanFlag;
     return processPull(index, TDMT_STREAM_TRIGGER_PULL_RSP, TSDB_CODE_STREAM_NO_DATA, pPayload, payloadLen);
   }
 
@@ -12122,6 +12124,51 @@ TEST_F(StreamNestedRecoveryTest, SuccessInnerTailAbortsValidate) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startCode());
 
   EXPECT_NE(TSDB_CODE_SUCCESS, harness.respondRecoverySuccessWithInnerTail(0, 7));
+  EXPECT_EQ(nullptr, harness.task()->pNestedRecovery);
+  EXPECT_NE(TSDB_CODE_SUCCESS, harness.task()->nestedRecoveryError);
+}
+
+TEST_F(StreamNestedRecoveryTest, CurrentEmptyPageAdvancesValidateAndReplay) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy));
+  std::vector<uint8_t> checkpoint;
+  ASSERT_TRUE(makeRecoveryCheckpoint({{RealtimePipelineHarness::kVgId, 5, 7}}, {}, 0, &checkpoint));
+  harness.setCheckpointBytes(std::move(checkpoint));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startCode());
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondRecoveryNoData(0, 7, 700, 0));
+  ASSERT_EQ(1, harness.pendingRecoverySendCount());
+  ASSERT_EQ(STRIGGER_NESTED_RECOVERY_REPLAY, harness.pendingRecoverySend(0)->recoveryToken.phase);
+  ASSERT_TRUE(setRecoveryCutoverRunningBlocker(harness.task(), true));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, harness.respondRecoveryNoData(0, 7, 700, 1));
+  ASSERT_NE(nullptr, harness.task()->pNestedRecovery);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, harness.task()->nestedRecoveryError);
+  EXPECT_EQ(STRIGGER_NESTED_RECOVERY_REPLAY_DRAINED, harness.task()->pNestedRecovery->phase);
+  EXPECT_TRUE(setRecoveryCutoverRunningBlocker(harness.task(), false));
+}
+
+TEST_F(StreamNestedRecoveryTest, InvalidEmptyPageFlagAbortsValidate) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy));
+  std::vector<uint8_t> checkpoint;
+  ASSERT_TRUE(makeRecoveryCheckpoint({{RealtimePipelineHarness::kVgId, 5, 7}}, {}, 0, &checkpoint));
+  harness.setCheckpointBytes(std::move(checkpoint));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startCode());
+
+  EXPECT_NE(TSDB_CODE_SUCCESS, harness.respondRecoveryNoData(0, 7, 700, 2));
+  EXPECT_EQ(nullptr, harness.task()->pNestedRecovery);
+  EXPECT_NE(TSDB_CODE_SUCCESS, harness.task()->nestedRecoveryError);
+}
+
+TEST_F(StreamNestedRecoveryTest, ZeroTimeCurrentEmptyPageAbortsValidate) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy));
+  std::vector<uint8_t> checkpoint;
+  ASSERT_TRUE(makeRecoveryCheckpoint({{RealtimePipelineHarness::kVgId, 5, 7}}, {}, 0, &checkpoint));
+  harness.setCheckpointBytes(std::move(checkpoint));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startCode());
+
+  EXPECT_NE(TSDB_CODE_SUCCESS, harness.respondRecoveryNoData(0, 7, 0, 0));
   EXPECT_EQ(nullptr, harness.task()->pNestedRecovery);
   EXPECT_NE(TSDB_CODE_SUCCESS, harness.task()->nestedRecoveryError);
 }

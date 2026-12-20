@@ -12679,12 +12679,18 @@ int32_t tSerializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWal
   TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 2 * sizeof(int64_t)));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->ver));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->verTime));
-  if (rsp->groupInfos != NULL || rsp->checkedHistoryVersion > 0) {
+  // walScanIncomplete is a trailing int8. Emit empty groupInfos first when needed so a
+  // truncated optional tail of 1 byte cannot be mistaken for that flag.
+  if (rsp->groupInfos != NULL || rsp->checkedHistoryVersion > 0 || rsp->walScanIncomplete) {
     TAOS_CHECK_EXIT(encodeGroupInfos(&encoder, rsp->groupInfos));
   }
   if (rsp->checkedHistoryVersion > 0) {
     TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int64_t)));
     TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->checkedHistoryVersion));
+  }
+  if (rsp->walScanIncomplete) {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t)));
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, 1));
   }
   TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
   tEndEncode(&encoder);
@@ -12732,6 +12738,7 @@ int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerW
 
   TAOS_CHECK_EXIT(buf != NULL && bufLen > 0 && pRsp != NULL ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_PARA);
   pRsp->checkedHistoryVersion = 0;
+  pRsp->walScanIncomplete = false;
   tDecoderInit(&decoder, buf, bufLen);
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
 
@@ -12820,11 +12827,20 @@ int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerW
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->ver));
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->verTime));
   if (!tDecodeIsEnd(&decoder)) {
+    // A lone trailing byte is a truncated groupInfos count, not walScanIncomplete.
+    TAOS_CHECK_EXIT(decoder.size - decoder.pos > (uint32_t)sizeof(int8_t) ? TSDB_CODE_SUCCESS
+                                                                        : TSDB_CODE_INVALID_MSG);
     TAOS_CHECK_EXIT(decodeGroupInfos(&decoder, &pRsp->groupInfos));
   }
-  if (!tDecodeIsEnd(&decoder)) {
+  if (!tDecodeIsEnd(&decoder) && decoder.size - decoder.pos > (uint32_t)sizeof(int8_t)) {
     TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->checkedHistoryVersion));
     if (pRsp->checkedHistoryVersion <= 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+  if (!tDecodeIsEnd(&decoder)) {
+    int8_t incomplete = 0;
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &incomplete));
+    TAOS_CHECK_EXIT((incomplete == 0 || incomplete == 1) ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG);
+    pRsp->walScanIncomplete = incomplete == 1;
   }
 
   TAOS_CHECK_EXIT(tDecodeIsEnd(&decoder) ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG);

@@ -22329,15 +22329,38 @@ static int32_t stTriggerTaskValidateHistoryMeta(const SStreamTriggerTask *pTask,
                                          pTask->isVirtualTable ? 4 : (pTask->isRollup ? 6 : 5));
 }
 
+// Empty WAL pages carry ver and verTime. Readers append a third int64 only when the archive skip budget
+// stopped the scan. Sets *pIncomplete only for that flag, so callers can accumulate it.
+static int32_t stWalEmptyRspReadScanIncomplete(const SRpcMsg *pRsp, bool *pIncomplete) {
+  if (pRsp->pCont == NULL || pRsp->contLen < (int32_t)(3 * sizeof(int64_t))) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int64_t flag = 0;
+  memcpy(&flag, (const char *)pRsp->pCont + 2 * sizeof(int64_t), sizeof(flag));
+  if (flag != 0 && flag != 1) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (flag == 1) {
+    *pIncomplete = true;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stTriggerTaskDecodeNestedValidateRsp(const SRpcMsg *pRsp, int64_t *pEndpoint) {
   if (pRsp->code == TSDB_CODE_STREAM_NO_DATA) {
-    if (pRsp->pCont == NULL || pRsp->contLen != (int32_t)(2 * sizeof(int64_t))) {
+    if (pRsp->pCont == NULL || (pRsp->contLen != (int32_t)(2 * sizeof(int64_t)) &&
+                                pRsp->contLen != (int32_t)(3 * sizeof(int64_t)))) {
       return TSDB_CODE_INVALID_MSG;
     }
     int64_t values[2] = {0};
     memcpy(values, pRsp->pCont, sizeof(values));
     if (values[1] == 0) {
       return TSDB_CODE_INVALID_MSG;
+    }
+    bool    incomplete = false;
+    int32_t code = stWalEmptyRspReadScanIncomplete(pRsp, &incomplete);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
     }
     *pEndpoint = values[0];
     return TSDB_CODE_SUCCESS;
@@ -36043,6 +36066,8 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         if (pRsp->contLen >= (int32_t)(2 * sizeof(int64_t))) {
           memcpy(&pProgress->verTime, (char *)pRsp->pCont + sizeof(int64_t), sizeof(int64_t));
         }
+        code = stWalEmptyRspReadScanIncomplete(pRsp, &pContext->walScanIncomplete);
+        QUERY_CHECK_CODE(code, lino, _end);
       } else {
         QUERY_CHECK_CONDITION(pRsp->contLen > 0, code, lino, _end, TSDB_CODE_INVALID_PARA);
         SSTriggerWalNewRsp rsp = {.metaBlock = pContext->pMetaBlock,
@@ -36050,6 +36075,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
                                   .tableBlock = pContext->pTableBlock};
         code = tDeserializeSStreamWalDataResponse(pRsp->pCont, pRsp->contLen, &rsp, NULL);
         QUERY_CHECK_CODE(code, lino, _end);
+        pContext->walScanIncomplete |= rsp.walScanIncomplete;
         if (pProgress->timeAlignRound) {
           bool deferred = false;
           code = stTriggerTaskValidateWalMeta(pContext->pMetaBlock, pContext->pDeleteBlock, pContext->pTableBlock);
@@ -36081,6 +36107,8 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       code = stRealtimeContextProcWalMeta(pContext, pProgress, nowNs);
       QUERY_CHECK_CODE(code, lino, _end);
 
+      // An incomplete archive skip takes the normal short-page path, so doneVer, checkpoints, user recalcs
+      // and MAX_DELAY are still handled; catchUp stays false and the check pulls again right away.
       if (blockDataGetNumOfRows(pContext->pMetaBlock) >= STREAM_RETURN_ROWS_NUM) {
         pContext->continueToFetch = true;
       }
@@ -36131,7 +36159,6 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
                      pContext->metaPool.size, maxPendingMetas);
         pContext->continueToFetch = false;
       }
-
       if (pContext->continueToFetch) {
         ST_TASK_DLOG("continue to fetch wal metas since some readers are not exhausted: %" PRIzu,
                      TARRAY_SIZE(pTask->readerList));
@@ -36141,6 +36168,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
           QUERY_CHECK_CODE(code, lino, _end);
         }
         pContext->continueToFetch = false;
+        pContext->walScanIncomplete = false;
         goto _end;
       }
 
@@ -36159,7 +36187,8 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       }
 
       if (pContext->walMode == STRIGGER_WAL_META_ONLY) {
-        pContext->catchUp = (TD_DLIST_NELES(&pContext->groupsToCheck) == 0);
+        pContext->catchUp = (TD_DLIST_NELES(&pContext->groupsToCheck) == 0) && !pContext->walScanIncomplete;
+        pContext->walScanIncomplete = false;
         code =
             stTriggerTaskAttributeChildFailure(stRealtimeContextCheckForTurn(pContext, nowNs), pFailureRecordedByChild);
         QUERY_CHECK_CODE(code, lino, _end);
@@ -36255,6 +36284,8 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
             memcpy(&pProgress->verTime, (char *)pRsp->pCont + sizeof(int64_t), sizeof(int64_t));
           }
         }
+        code = stWalEmptyRspReadScanIncomplete(pRsp, &pContext->walScanIncomplete);
+        QUERY_CHECK_CODE(code, lino, _end);
         taosArrayClear(pContext->pTempSlices);
       } else {
         QUERY_CHECK_CONDITION(pRsp->contLen > 0, code, lino, _end, TSDB_CODE_INVALID_PARA);
@@ -36267,6 +36298,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         }
         code = tDeserializeSStreamWalDataResponse(pRsp->pCont, pRsp->contLen, &rsp, pContext->pTempSlices);
         QUERY_CHECK_CODE(code, lino, _end);
+        pContext->walScanIncomplete |= rsp.walScanIncomplete;
         if (pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW &&
             pProgress->pullReq.walMetaDataNewReq.historyVersion != rsp.checkedHistoryVersion) {
           taosArrayDestroyEx(rsp.groupInfos, stRealtimeContextDestroyGroupInfoWithId);
@@ -36457,7 +36489,8 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         }
       }
 
-      pContext->catchUp = (TD_DLIST_NELES(&pContext->groupsToCheck) == 0);
+      pContext->catchUp = (TD_DLIST_NELES(&pContext->groupsToCheck) == 0) && !pContext->walScanIncomplete;
+      pContext->walScanIncomplete = false;
       if (pTask->isVirtualTable && pContext->suppressOutput && pContext->pRecovery != NULL &&
           pContext->pRecovery->replayRoundActive && pContext->curReaderIdx > 1) {
         ST_TASK_DLOG("wal: defer virtual recovery replay check until all replay pages arrive, status:%d", pContext->status);
@@ -52938,6 +52971,7 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
       tSimpleHashGet(pContext->pReaderWalProgress, &pInput->address.nodeId, sizeof(int32_t));
   QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_STREAM_INTERNAL_ERROR);
   SSTriggerWalProgress progress = *pProgress;
+  bool                 walScanIncomplete = false;
   if (pRsp->code == TSDB_CODE_STREAM_NO_DATA) {
     QUERY_CHECK_CONDITION(pRsp->pCont != NULL && pRsp->contLen >= (int32_t)sizeof(int64_t), code, lino, _end,
                           TSDB_CODE_INVALID_MSG);
@@ -52948,11 +52982,14 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
     if (pRsp->contLen >= (int32_t)(2 * sizeof(int64_t))) {
       memcpy(&progress.verTime, (char *)pRsp->pCont + sizeof(int64_t), sizeof(int64_t));
     }
+    code = stWalEmptyRspReadScanIncomplete(pRsp, &walScanIncomplete);
+    QUERY_CHECK_CODE(code, lino, _end);
   } else {
     SSTriggerWalNewRsp rsp = {
         .metaBlock = pContext->pMetaBlock, .deleteBlock = pContext->pDeleteBlock, .tableBlock = pContext->pTableBlock};
     code = tDeserializeSStreamWalDataResponse(pRsp->pCont, pRsp->contLen, &rsp, NULL);
     QUERY_CHECK_CODE(code, lino, _end);
+    walScanIncomplete = rsp.walScanIncomplete;
     code = stTriggerTaskValidateWalMeta(pContext->pMetaBlock, pContext->pDeleteBlock, pContext->pTableBlock);
     QUERY_CHECK_CODE(code, lino, _end);
     pContext->pMetaBlock->info.version = rsp.ver;
@@ -52963,7 +53000,7 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
   code = stRealtimeContextProcWalMeta(pContext, &progress, now);
   pContext->pPeriod->pReceiving = NULL;
   QUERY_CHECK_CODE(code, lino, _end);
-  pInput->caughtUp = blockDataGetNumOfRows(pContext->pMetaBlock) < STREAM_RETURN_ROWS_NUM;
+  pInput->caughtUp = !walScanIncomplete && blockDataGetNumOfRows(pContext->pMetaBlock) < STREAM_RETURN_ROWS_NUM;
   pInput->atCutoff = pInput->caughtUp && pInput->issuedAt >= pInput->pCycle->window.ekey &&
                      blockDataGetNumOfRows(pContext->pTableBlock) == 0;
   pInput->pendingVerTime = progress.verTime;

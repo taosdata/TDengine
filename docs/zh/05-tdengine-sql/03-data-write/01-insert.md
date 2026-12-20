@@ -29,7 +29,7 @@ INSERT INTO
         VALUES (field1_value, ...) [(field1_value2, ...) ...] | FILE csv_file_path
     ...];
 
-INSERT INTO tb_name [(field1_name, ...)] subquery
+INSERT INTO tb_name [(field1_name, ...)] [ARCHIVE] subquery
 ```
 
 ### 超级表写入语法
@@ -53,6 +53,7 @@ INSERT INTO stb_name (tbname, field1_name, ...) subquery
 - `VALUES`：每个括号是一行，多行之间、多张表之间的逗号都可以省略。值的写法见下文。
 - `FILE`：从客户端本地的 CSV 文件读取数据，见 [从文件写入](#从文件写入)。
 - `subquery`：把查询结果写入目标表，查询可以放在括号里，见 [从查询结果写入](#从查询结果写入)。
+- `ARCHIVE`：向单个已经存在的子表做查询写入时，可以在表名或列清单之后、子查询之前加上 `ARCHIVE`。流计算的实时触发忽略这次写入。`ARCHIVE` 不区分大小写。详见 [归档查询写入](#归档查询写入)。
 
 `VALUES` 中的值可以是：
 
@@ -302,6 +303,56 @@ FROM tb1;
 ```
 
 向超级表写入查询结果时，列清单的第一列必须是 `tbname`，见 [向超级表写入](#向超级表写入)。
+
+<Link id="归档查询写入" />
+
+### 归档查询写入 {#归档查询写入}
+
+向正在接收实时写入的子表回填历史数据时，可以使用 `ARCHIVE`，避免这批数据进入流计算的实时增量。`ARCHIVE` 只能用于向单个已经存在的子表做 `INSERT ... SELECT`。表名可以写成 `db_name.tb_name`；不写库名时使用当前数据库。一条语句只能带一个 `ARCHIVE`，并且只能写入这一个子表。列清单规则与普通子表查询写入相同。
+
+```sql
+INSERT INTO d1002 ARCHIVE
+SELECT *
+FROM d1001;
+
+INSERT INTO d1002 (ts, current, phase) ARCHIVE
+SELECT
+  ts,
+  current,
+  phase
+FROM d1001;
+
+INSERT INTO power.d1002 ARCHIVE
+SELECT *
+FROM power.d1001;
+```
+
+归档写入的落库行为与向同一子表做的普通查询写入相同：写入成功后立刻可以查询，同一主键上的覆盖和部分列更新仍按现有规则合并，权限、时间戳范围等校验也不变。归档写入不创建新表。查询结果和订阅消息都不返回归档标记。
+
+下列写法使用 `ARCHIVE` 时语句失败，不写入任何数据：
+
+- 目标表是普通表、超级表、虚拟表、系统表或外部表。
+- 通过超级表写入，或一条语句写入多张表。
+- 使用 `USING ... TAGS` 自动建表，无论目标子表当前是否已经存在。
+- 使用 `VALUES`、`FILE`、STMT、STMT2 或无模式写入。
+- 目标子表不存在。
+
+```sql
+-- 普通表：失败
+INSERT INTO t_normal ARCHIVE
+SELECT *
+FROM d1001;
+
+-- 自动建表：失败
+INSERT INTO d1003 USING meters TAGS ('California.SanFrancisco', 2) ARCHIVE
+SELECT *
+FROM d1001;
+
+-- VALUES 写入：失败
+INSERT INTO d1002 ARCHIVE VALUES (NOW, 10.3, 219, 0.31);
+```
+
+流计算如何处理归档写入，见 [归档写入](../../07-stream-processing/02-instructions.md#归档写入)。
 
 ## 向超级表写入
 

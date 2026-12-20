@@ -2082,6 +2082,10 @@ cmd ::= insert_query(A).                                                        
 insert_query(A) ::= INSERT INTO full_table_name(D)
   NK_LP col_name_list(B) NK_RP query_or_subquery(C).                              { A = createInsertStmt(pCxt, D, B, C); }
 insert_query(A) ::= INSERT INTO full_table_name(C) query_or_subquery(B).          { A = createInsertStmt(pCxt, C, NULL, B); }
+/* ARCHIVE is matched as a contextual word so that existing identifiers named archive keep working */
+insert_query(A) ::= INSERT INTO full_table_name(D)
+  NK_LP col_name_list(B) NK_RP NK_ID(E) query_or_subquery(C).                     { A = createArchiveInsertStmt(pCxt, D, B, &E, C); }
+insert_query(A) ::= INSERT INTO full_table_name(C) NK_ID(D) query_or_subquery(B). { A = createArchiveInsertStmt(pCxt, C, NULL, &D, B); }
 
 /************************************************ tags_literal *************************************************************/
 tags_literal(A) ::= NK_INTEGER(B).                                                { A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B, NULL); }

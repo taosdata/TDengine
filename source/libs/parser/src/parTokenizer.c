@@ -1049,6 +1049,10 @@ SToken tStrGetToken(const char* str, int32_t* i, bool isPrevOptr, bool* pIgnoreC
 
 bool taosIsKeyWordToken(const char* z, int32_t len) { return (tKeywordCode((char*)z, len) != TK_NK_ID); }
 
+bool isArchiveToken(const SToken* pToken) {
+  return NULL != pToken && TK_NK_ID == pToken->type && 7 == pToken->n && 0 == strncasecmp(pToken->z, "archive", 7);
+}
+
 int32_t taosInitKeywordsTable() {
   taosWLockLatch(&keywordInitLock);
   int32_t code = atomic_load_ptr(&keywordHashTable) ? TSDB_CODE_SUCCESS : doInitKeywordsTable();

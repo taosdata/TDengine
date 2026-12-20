@@ -8258,6 +8258,42 @@ TEST_F(StreamWalDataCodecTest, EmptyResponseDoesNotRequireSchemaOrSlices) {
   EXPECT_EQ(4, response.verTime);
 }
 
+TEST_F(StreamWalDataCodecTest, IncompleteFlagRoundTripAndCorruptTailsAreRejected) {
+  SSTriggerWalNewRsp incomplete = {};
+  incomplete.ver = 11;
+  incomplete.verTime = 12;
+  incomplete.walScanIncomplete = true;
+  const int32_t incompleteLen = tSerializeSStreamWalDataResponse(nullptr, 0, &incomplete);
+  ASSERT_GT(incompleteLen, 0);
+  std::vector<char> incompleteBytes(incompleteLen);
+  ASSERT_EQ(incompleteLen, tSerializeSStreamWalDataResponse(incompleteBytes.data(), incompleteLen, &incomplete));
+  SSTriggerWalNewRsp decoded = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tDeserializeSStreamWalDataResponse(incompleteBytes.data(), incompleteLen, &decoded, nullptr));
+  EXPECT_TRUE(decoded.walScanIncomplete);
+  taosArrayDestroy(decoded.groupInfos);
+
+  SSTriggerWalNewRsp legacy = {};
+  legacy.ver = 21;
+  legacy.verTime = 22;
+  const int32_t legacyLen = tSerializeSStreamWalDataResponse(nullptr, 0, &legacy);
+  ASSERT_GT(legacyLen, 0);
+  std::vector<char> truncatedCount(legacyLen + 1);
+  ASSERT_EQ(legacyLen, tSerializeSStreamWalDataResponse(truncatedCount.data(), legacyLen, &legacy));
+  truncatedCount[legacyLen] = 0;
+  const int32_t truncatedPayloadLen = legacyLen + 1 - static_cast<int32_t>(sizeof(int32_t));
+  memcpy(truncatedCount.data(), &truncatedPayloadLen, sizeof(truncatedPayloadLen));
+  SSTriggerWalNewRsp truncatedDst = {};
+  EXPECT_NE(TSDB_CODE_SUCCESS,
+            tDeserializeSStreamWalDataResponse(truncatedCount.data(), truncatedCount.size(), &truncatedDst, nullptr));
+
+  std::vector<char> illegalFlag = incompleteBytes;
+  illegalFlag.back() = static_cast<char>(0xff);
+  SSTriggerWalNewRsp illegalDst = {};
+  EXPECT_NE(TSDB_CODE_SUCCESS,
+            tDeserializeSStreamWalDataResponse(illegalFlag.data(), illegalFlag.size(), &illegalDst, nullptr));
+}
+
 }  // namespace
 
 TEST(StreamWindowPlanTest, heartbeatConnectionCharsetRoundTripAndLegacy) {

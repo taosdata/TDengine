@@ -6802,6 +6802,7 @@ static const char* jkQueryInsertPhysiPlanTableFName = "TableFName";
 static const char* jkQueryInsertPhysiPlanVgId = "VgId";
 static const char* jkQueryInsertPhysiPlanEpSet = "EpSet";
 static const char* jkQueryInsertPhysiPlanExplain = "Explain";
+static const char* jkQueryInsertPhysiPlanArchive = "Archive";
 
 static int32_t physiQueryInsertNodeToJson(const void* pObj, SJson* pJson) {
   const SQueryInserterNode* pNode = (const SQueryInserterNode*)pObj;
@@ -6830,6 +6831,9 @@ static int32_t physiQueryInsertNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkQueryInsertPhysiPlanExplain, pNode->explain);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkQueryInsertPhysiPlanArchive, pNode->archive);
   }
 
   return code;
@@ -6862,6 +6866,9 @@ static int32_t jsonToPhysiQueryInsertNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkQueryInsertPhysiPlanExplain, &pNode->explain);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkQueryInsertPhysiPlanArchive, &pNode->archive);
   }
 
   return code;
@@ -14451,6 +14458,7 @@ static const char* jkInsertStmtTable = "Table";
 static const char* jkInsertStmtCols = "Cols";
 static const char* jkInsertStmtQuery = "Query";
 static const char* jkInsertStmtPrecision = "Precision";
+static const char* jkInsertStmtArchive = "Archive";
 
 static int32_t insertStmtToJson(const void* pObj, SJson* pJson) {
   const SInsertStmt* pNode = (const SInsertStmt*)pObj;
@@ -14464,6 +14472,9 @@ static int32_t insertStmtToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkInsertStmtPrecision, pNode->precision);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkInsertStmtArchive, pNode->archive);
   }
 
   return code;
@@ -14481,6 +14492,9 @@ static int32_t jsonToInsertStmt(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetUTinyIntValue(pJson, jkInsertStmtPrecision, &pNode->precision);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkInsertStmtArchive, &pNode->archive);
   }
 
   return code;
