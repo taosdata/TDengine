@@ -8520,6 +8520,7 @@ static int32_t createQueryInserter(SPhysiPlanContext* pCxt, SVnodeModifyLogicNod
   pInserter->tableType = pModify->tableType;
   tstrncpy(pInserter->tableName, pModify->tableName, TSDB_TABLE_NAME_LEN);
   pInserter->explain = (QUERY_NODE_EXPLAIN_STMT == nodeType(pCxt->pPlanCxt->pAstRoot) ? true : false);
+  pInserter->archive = pModify->archive;
   if (pModify->pVgroupList) {
     pInserter->vgId = pModify->pVgroupList->vgroups[0].vgId;
     pInserter->epSet = pModify->pVgroupList->vgroups[0].epSet;

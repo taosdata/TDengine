@@ -1013,6 +1013,7 @@ struct SSTriggerRealtimeContext {
   int32_t                     curReaderIdx;
   bool                        catchUp;  // whether all readers have caught up the latest wal data
   bool                        continueToFetch;
+  bool                        walScanIncomplete;  // archive skip budget exhausted on the current WAL page
   SSTriggerVTablePatchContext patchContext;
   // Set when readers are added at runtime (e.g. calc readers deployed after the initial
   // binding publish). Their vnode-side task starts unbound and must receive SET_TABLE

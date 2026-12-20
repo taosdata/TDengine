@@ -23045,9 +23045,24 @@ static int32_t translateInsertTable(STranslateContext* pCxt, SNode** pTable) {
   }
   return code;
 }
+
+static int32_t checkArchiveInsert(STranslateContext* pCxt, SInsertStmt* pInsert) {
+  if (pCxt->pParseCxt != NULL && pCxt->pParseCxt->stmtBindVersion > 0) {
+    return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_ARCHIVE_INSERT_TARGET);
+  }
+  if (QUERY_NODE_REAL_TABLE != nodeType(pInsert->pTable) || NULL == ((SRealTableNode*)pInsert->pTable)->pMeta ||
+      TSDB_CHILD_TABLE != ((SRealTableNode*)pInsert->pTable)->pMeta->tableType) {
+    return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_ARCHIVE_INSERT_TARGET);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateInsert(STranslateContext* pCxt, SInsertStmt* pInsert) {
   pCxt->pCurrStmt = (SNode*)pInsert;
   int32_t code = translateInsertTable(pCxt, &pInsert->pTable);
+  if (TSDB_CODE_SUCCESS == code && pInsert->archive) {
+    code = checkArchiveInsert(pCxt, pInsert);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = translateInsertCols(pCxt, pInsert);
   }

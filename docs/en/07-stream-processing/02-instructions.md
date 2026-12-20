@@ -98,6 +98,12 @@ Out-of-order data refers to records written to the trigger table in a non-sequen
 | Count window trigger whose sliding step is 1, such as `COUNT_WINDOW(1)` or `COUNT_WINDOW(n, 1)` | Default: Handled through recalculation.<br/>Optional: Ignored with `STREAM_OPTIONS(IGNORE_DISORDER)`. |
 | Other window triggers                                        | Default: Handled through recalculation.<br/>Optional: Ignored; no processing performed. |
 
+#### Archive Writes {#archive-writes}
+
+When `INSERT ... ARCHIVE SELECT` writes into a single existing subtable, the real-time increment of stream processing ignores this write. The write is not treated as real-time data that triggers computation, and it is not treated as out-of-order data that triggers recalculation. Later writes to the same subtable without `ARCHIVE` still trigger stream processing. For syntax and limits, see [Archive Query Insert](../05-tdengine-sql/03-data-write/01-insert.md#archive-query-insert).
+
+After a successful archive write, the data is stored and can be read immediately by a normal query. Subscriptions still receive these rows by default. If the stream enables `FILL_HISTORY` or `FILL_HISTORY_FIRST`, or if recovery or manual recalculation occurs, computation may still read archive rows that have already been stored. An archive write does not undo real-time computation results that have already been triggered.
+
 #### Data Updates
 
 Data updates refer to multiple writes of records with the same timestamp, where other column values may or may not change. Update operations affect only the trigger table and the triggering behavior—they do not directly affect the computation process itself. The impact of data updates and how they are handled vary depending on the trigger type.

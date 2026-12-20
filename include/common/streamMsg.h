@@ -1716,6 +1716,7 @@ typedef struct SSTriggerWalNewRsp {
   int64_t              ver;
   int64_t              verTime;  // us
   int64_t              checkedHistoryVersion;
+  bool                 walScanIncomplete;  // archive skip budget exhausted; reader has not caught up
 
   // The following fields are not serialized and only used by the reader task
   SSHashObj*           uidHash;

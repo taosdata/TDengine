@@ -3262,10 +3262,52 @@ static bool walRecordUnavailable(int32_t code) {
   return code == TSDB_CODE_WAL_LOG_NOT_EXIST || code == TSDB_CODE_WAL_INVALID_VER || code == TAOS_SYSTEM_ERROR(ENOENT);
 }
 
+// Upper bound of archive body bytes skipped in one reader request, so a long archive backfill cannot pin a reader
+// thread. The record that crosses the bound is still consumed, so the cursor always advances.
+#define STREAM_WAL_ARCHIVE_SKIP_BYTES (4 * 1024 * 1024)
+
+// Real-time stream readers ignore ARCHIVE INSERT INTO SELECT writes. The mark is the submit version in the body,
+// so the body must already be fetched.
+static bool walIsArchiveSubmit(const SWalCont* wCont) {
+  return wCont->msgType == TDMT_VND_SUBMIT && walContBodyLen(wCont) >= (int32_t)sizeof(SSubmitReq2Msg) &&
+         IS_ARCHIVE_SUBMIT_MSG(walContBody(wCont));
+}
+
+// Archive records skipped by one request count against STREAM_WAL_ARCHIVE_SKIP_BYTES. Returns whether wCont was
+// skipped; *pIncomplete is set when the budget runs out and the scan must stop.
+static bool walSkipArchiveSubmit(const SWalCont* wCont, int64_t* pSkipped, bool* pIncomplete) {
+  if (!walIsArchiveSubmit(wCont)) return false;
+  *pSkipped += walContBodyLen(wCont);
+  *pIncomplete = *pSkipped >= STREAM_WAL_ARCHIVE_SKIP_BYTES;
+  return true;
+}
+
+// Empty WAL pages carry version and ingest time. A third int64 is appended only when the archive skip budget
+// stopped the scan, so ordinary empty pages keep the two-int64 layout older triggers expect.
+static int32_t fillWalEmptyRsp(void** ppBuf, size_t* pSize, bool cacheable, int64_t ver, int64_t verTime,
+                               bool walScanIncomplete, bool boundedEmpty) {
+  size_t size = sizeof(int64_t) * (boundedEmpty ? 1 : (walScanIncomplete ? 3 : 2));
+  void*  buf = cacheable ? taosMemoryMalloc(size) : rpcMallocCont(size);
+  if (buf == NULL) {
+    *ppBuf = NULL;
+    *pSize = 0;
+    return terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+  }
+  *(int64_t*)buf = ver;
+  if (!boundedEmpty) {
+    *(((int64_t*)buf) + 1) = verTime;
+    if (walScanIncomplete) *(((int64_t*)buf) + 2) = 1;
+  }
+  *ppBuf = buf;
+  *pSize = size;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t processWalVerMetaNew(SVnode* pVnode, SSTriggerWalNewRsp* rsp, SStreamTriggerReaderInfo* sStreamReaderInfo,
                        int64_t ctime, bool requireAllVersions) {
   int32_t code = 0;
   int32_t lino = 0;
+  int64_t archiveSkipped = 0;
   void* pTask = sStreamReaderInfo->pTask;
 
   SWalReader* pWalReader = walOpenReader(pVnode->pWal, 0);
@@ -3324,6 +3366,11 @@ seek:
       break;
     }
     rsp->ver = pWalReader->curVersion;
+    if (walSkipArchiveSubmit(wCont, &archiveSkipped, &rsp->walScanIncomplete)) {
+      ST_TASK_TLOG("vgId:%d stream reader skip archive wal ver:%" PRId64, TD_VID(pVnode), wCont->version);
+      if (rsp->walScanIncomplete) break;
+      continue;
+    }
     void*   data = POINTER_SHIFT(walContBody(wCont), sizeof(SMsgHead));
     int32_t len = walContBodyLen(wCont) - sizeof(SMsgHead);
     int64_t ver = wCont->version;
@@ -4568,6 +4615,7 @@ static int32_t prepareIndexMetaData(SWalReader* pWalReader, SStreamTriggerReader
   }
   STREAM_CHECK_RET_GOTO(code);
 
+  int64_t archiveSkipped = 0;
   while (1) {
     if (endVer > 0 && pWalReader->curVersion >= endVer) break;
     if (pWalReader->curVersion > walGetAppliedVer(pWalReader->pWal)) {
@@ -4583,6 +4631,11 @@ static int32_t prepareIndexMetaData(SWalReader* pWalReader, SStreamTriggerReader
     }
     resultRsp->ver = pWalReader->curVersion;
     resultRsp->verTime = wCont->ingestTs;
+    if (walSkipArchiveSubmit(wCont, &archiveSkipped, &resultRsp->walScanIncomplete)) {
+      ST_TASK_TLOG("%s skip archive wal ver:%" PRId64, __func__, wCont->version);
+      if (resultRsp->walScanIncomplete) break;
+      continue;
+    }
     void*   data = POINTER_SHIFT(walContBody(wCont), sizeof(SMsgHead));
     int32_t len = walContBodyLen(wCont) - sizeof(SMsgHead);
     int64_t ver = wCont->version;
@@ -4633,6 +4686,7 @@ static int32_t prepareIndexData(SWalReader* pWalReader, SStreamTriggerReaderInfo
     STREAM_CHECK_RET_GOTO(walFetchBody(pWalReader));
 
     SWalCont* wCont = &pWalReader->pHead->head;
+    if (walIsArchiveSubmit(wCont)) continue;
     void*   pBody = POINTER_SHIFT(walContBody(wCont), sizeof(SSubmitReq2Msg));
     int32_t bodyLen = walContBodyLen(wCont) - sizeof(SSubmitReq2Msg);
 
@@ -4699,6 +4753,7 @@ static int32_t processWalVerMetaDataNew(SVnode* pVnode, SStreamTriggerReaderInfo
     }
     STREAM_CHECK_RET_GOTO(walFetchBody(pWalReader));
     SWalCont* wCont = &pWalReader->pHead->head;
+    if (walIsArchiveSubmit(wCont)) continue;
     void*   pBody = POINTER_SHIFT(walContBody(wCont), sizeof(SSubmitReq2Msg));
     int32_t bodyLen = walContBodyLen(wCont) - sizeof(SSubmitReq2Msg);
     ST_TASK_DLOG("process wal ver:%" PRId64 ", type:%d, bodyLen:%d", wCont->version, wCont->msgType, bodyLen);
@@ -4845,6 +4900,7 @@ retry:
     }
     STREAM_CHECK_RET_GOTO(walFetchBody(pWalReader));
     SWalCont* wCont = &pWalReader->pHead->head;
+    if (walIsArchiveSubmit(wCont)) continue;
     void*   pBody = POINTER_SHIFT(walContBody(wCont), sizeof(SSubmitReq2Msg));
     int32_t bodyLen = walContBodyLen(wCont) - sizeof(SSubmitReq2Msg);
 
@@ -6788,6 +6844,8 @@ static int32_t checkTimeAlignSubmit(SVnode* vnode, STimeAlignClock clock, SWalRe
   record = &wal->pHead->head;
   int32_t len = walContBodyLen(record);
   if (len < sizeof(SSubmitReq2Msg)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  // Probes come from versions the reader returned, and archive records are never returned.
+  if (walIsArchiveSubmit(record)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   tDecoderInit(&decoder, POINTER_SHIFT(walContBody(record), sizeof(SSubmitReq2Msg)), len - sizeof(SSubmitReq2Msg));
   TAOS_CHECK_EXIT(tDecodeSubmitReq(&decoder, &submit, NULL));
   for (size_t t = 0; t < taosArrayGetSize(submit.aSubmitTbData); ++t) {
@@ -6919,6 +6977,7 @@ static int32_t readTimeAlignWalRange(SVnode* vnode, const STimeAlignReaderRound*
       bytes += wal->pHead->head.bodyLen;
       if (n && bytes > byteLimit) break;
       TAOS_CHECK_EXIT(walFetchBody(wal));
+      if (walIsArchiveSubmit(&wal->pHead->head)) continue;
       TAOS_CHECK_EXIT(type == TDMT_VND_SUBMIT ? timeAlignSubmitInRange(&wal->pHead->head, req, &rsp->changed)
                                               : timeAlignDeleteBefore(&wal->pHead->head, req, &rsp->changed));
     } else {
@@ -7798,14 +7857,10 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
 end:
   if (code == 0 && resultRsp.totalRows == 0 && taosArrayGetSize(resultRsp.groupInfos) == 0) {
     code = TSDB_CODE_STREAM_NO_DATA;
-    size = sizeof(int64_t) * 2;
-    buf = cacheable ? taosMemoryMalloc(size) : rpcMallocCont(size);
-    if (buf == NULL) {
-      code = terrno;
-      size = 0;
-    } else {
-      *(int64_t*)buf = resultRsp.ver;
-      *(((int64_t*)buf) + 1) = resultRsp.verTime;
+    int32_t emptyCode =
+        fillWalEmptyRsp(&buf, &size, cacheable, resultRsp.ver, resultRsp.verTime, resultRsp.walScanIncomplete, false);
+    if (emptyCode != TSDB_CODE_SUCCESS) {
+      code = emptyCode;
     }
   }
   if (cacheable && buf != NULL && (code == TSDB_CODE_SUCCESS || code == TSDB_CODE_STREAM_NO_DATA)) {
@@ -7954,14 +8009,10 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
 end:
   if (code == 0 && resultRsp.totalRows == 0 && taosArrayGetSize(resultRsp.groupInfos) == 0) {
     code = TSDB_CODE_STREAM_NO_DATA;
-    size = sizeof(int64_t) * (boundedEmpty ? 1 : 2);
-    buf = cacheable ? taosMemoryMalloc(size) : rpcMallocCont(size);
-    if (buf == NULL) {
-      code = terrno;
-      size = 0;
-    } else {
-      *(int64_t*)buf = resultRsp.ver;
-      if (!boundedEmpty) *(((int64_t*)buf) + 1) = resultRsp.verTime;
+    int32_t emptyCode = fillWalEmptyRsp(&buf, &size, cacheable, resultRsp.ver, resultRsp.verTime,
+                                        resultRsp.walScanIncomplete, boundedEmpty);
+    if (emptyCode != TSDB_CODE_SUCCESS) {
+      code = emptyCode;
     }
   }
   if (cacheable && buf != NULL && (code == TSDB_CODE_SUCCESS || code == TSDB_CODE_STREAM_NO_DATA)) {
@@ -9234,6 +9285,8 @@ end: {
 }
 
 #if defined(BUILD_TEST)
+bool vnodeTestWalIsArchiveSubmit(const SWalCont* wCont) { return walIsArchiveSubmit(wCont); }
+
 int32_t vnodeTestQueueChangedGroupRefresh(SStreamTriggerReaderInfo* reader, SArray* tables) {
   return queueChangedGroupColRefresh(reader, tables);
 }

@@ -3536,6 +3536,15 @@ static int stmtPrepareLiteral2(TAOS_STMT2* stmt) {
   releaseTscObj(connId);
 
   if (pStmt->ctx.code == TSDB_CODE_SUCCESS) {
+    SRequestObj* pRequest = (SRequestObj*)pStmt->exec.pRequest;
+    if (pRequest != NULL && pRequest->pQuery != NULL && pRequest->pQuery->pRoot != NULL &&
+        nodeType(pRequest->pQuery->pRoot) == QUERY_NODE_INSERT_STMT &&
+        ((SInsertStmt*)pRequest->pQuery->pRoot)->archive) {
+      pStmt->ctx.code = TSDB_CODE_PAR_ARCHIVE_INSERT_TARGET;
+      pStmt->ctx.prepared = 0;
+      SET_ERR("%s", tstrerror(pStmt->ctx.code));
+      return pStmt->ctx.code;
+    }
     pStmt->ctx.prepared = 1;
   }
 
