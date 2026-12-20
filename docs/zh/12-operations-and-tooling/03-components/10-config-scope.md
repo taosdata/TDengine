@@ -176,7 +176,8 @@ toc_max_heading_level: 4
 | streamNotifyWorkerNum | taosd | 异步事件通知 worker 线程个数（每个 snode） |
 | streamNotifyBatchIntervalMs | taosd | 异步事件通知批处理的最大等待时间 |
 | streamNotifyParamPoolSize | taosd | 异步事件通知 pending 项对象池总容量上限（所有 stream 共享） |
-| streamTriggerMaxPendingParams | taosd | 流计算触发时允许积攒的待计算参数个数上限，达到后暂停积攒新参数 |
+| streamTriggerMaxPendingParams | taosd | 流计算触发时允许积攒的待计算参数个数软上限，达到后通常暂停积攒；`TIME_ALIGN` 的 `MAX_DELAY` 到期轮次原子接纳可暂时越限 |
+| `streamTimeAlignCalcMaxWindows` | taosd | 适用于触发计划使用 `TIME_ALIGN` 的非 `PERIOD` 计算请求（包括嵌套窗口触发计划），单个请求最多携带的窗口数，实际不超过协议上限 40960，默认 512 |
 | **日志相关** | | |
 | logDir | both | 日志文件目录，运行日志将写入该目录 |
 | minimalLogDirGB | both | 日志文件夹所在磁盘可用空间大小小于该值时，停止写日志 |

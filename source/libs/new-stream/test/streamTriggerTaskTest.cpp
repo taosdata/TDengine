@@ -104,6 +104,37 @@ bool    stTriggerTestOrdinaryCheckpointPending(const SStreamTriggerTask* task);
 int32_t stTriggerTestRecheckAlignedBindings(SSTriggerRealtimeContext* ctx);
 int32_t stTestCalcRequestParamCount(const SSTriggerCalcRequest* pReq, int32_t* pCount);
 int32_t stTestFinalizeCalcRequest(SSTriggerCalcRequest* pReq);
+int32_t stTestTriggerTaskCalcBatchLimit(const SStreamTriggerTask* pTask);
+int32_t stTestTriggerTaskCalcRequestBatchLimit(const SStreamTriggerTask* pTask, const SSTriggerCalcRequest* pReq);
+int32_t stTestTriggerTaskReserveCalcRequestGroup(SStreamTriggerTask* pTask, SSTriggerCalcRequest* pReq, int64_t gid,
+                                                 bool* pReserved);
+int32_t stTestTriggerTaskInitCalcRequestGroup(SSTriggerCalcRequest* pReq, int64_t gid, bool createTable,
+                                              SSTriggerGroupCalcInfo** ppGroup);
+int32_t stTestRealtimeGroupAppendPendingCalc(SSTriggerRealtimeGroup* pGroup, SSTriggerGroupCalcInfo* pGroupCalc,
+                                             int32_t limit, int32_t* pAppended);
+int32_t stTestRealtimeGroupUpdateExecTime(SSTriggerRealtimeGroup* pGroup, int64_t now, bool enterHeap);
+int32_t stTestRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup* pGroup);
+int32_t stTestRealtimeGroupRetrievePendingCalcAt(SSTriggerRealtimeGroup* pGroup, int64_t dispatchThrough);
+int32_t stTestTriggerTaskCountHistoryAlignFallbackWaits(SStreamTriggerTask* pTask, int64_t sessionId);
+void    stTestTriggerTaskCancelGenericWaits(SStreamTriggerTask* pTask, int64_t sessionId);
+void    stTestRealtimeGroupNoteWindowsChanged(SSTriggerRealtimeGroup* pGroup);
+int32_t stTestRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext* pContext, int64_t nowNs);
+int32_t stTestRealtimeContextCalcWaitStatus(SSTriggerRealtimeContext* pContext);
+bool    stTestRealtimeContextHasPendingNonWalPagePulls(const SSTriggerRealtimeContext* pContext);
+bool    stTestRealtimeContextMayBypassPendingWalPull(const SSTriggerRealtimeContext* pContext,
+                                                     bool                            hasDueDeferredGroup);
+bool    stTestRealtimeContextCalcGroupIsDue(const SSTriggerRealtimeContext* pContext,
+                                            const SSTriggerRealtimeGroup* pGroup, int64_t dispatchThrough);
+int32_t stTestRealtimeContextReleaseMaxDelayInputBarrier(SSTriggerRealtimeContext* pContext, int64_t nowNs);
+int32_t stTestRealtimeContextDeferBusyGroup(SSTriggerRealtimeContext* pContext, SSTriggerRealtimeGroup* pGroup,
+                                            SArray** ppBusyGroups);
+void    stTestRealtimeContextRestoreBusyGroups(SSTriggerRealtimeContext* pContext, SArray** ppBusyGroups);
+int32_t stTestRealtimeGroupSetStatePreviewDue(SSTriggerRealtimeGroup* pGroup, uint64_t windowId);
+void    stTestRealtimeGroupDestroyStateTrueFor(SSTriggerRealtimeGroup* pGroup);
+int32_t stTestTriggerTaskApplyCompleteOpenRepair(SStreamTriggerTask* pTask, int64_t gid);
+int32_t stTestHistoryGroupAppendPendingCalc(SObjList* pPending, int32_t limit, int32_t* pAppended);
+int32_t stTestDrainAlignedSuffixBatch(SSTriggerHistoryContext* ctx, bool* waiting);
+int32_t stTestHistoryContextCheck(SSTriggerHistoryContext* ctx);
 int32_t stTestFreezeDurationTags(SStreamTriggerTask* pTask, SSTriggerGroupDurationState* pDur,
                                   SArray* pGroupColVals);
 int32_t stTriggerTaskEnsureExtRefBindingIndex(SSTriggerExtOrigTableRef* pRef, SSHashObj** ppIndex);
@@ -139,6 +170,44 @@ int32_t stTestRealtimeGroupAddMeta(SSTriggerRealtimeGroup* pGroup, int32_t vgId,
                                    int64_t virtualUid = 0);
 void stTestRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup* pGroup);
 }
+
+class ScopedTimeAlignCalcMaxWindows {
+ public:
+  explicit ScopedTimeAlignCalcMaxWindows(int32_t limit)
+      : previous_(atomic_load_32(&tsStreamTimeAlignCalcMaxWindows)) {
+    atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, limit);
+  }
+
+  ~ScopedTimeAlignCalcMaxWindows() { atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, previous_); }
+
+ private:
+  int32_t previous_;
+};
+
+class ScopedStreamPendingParamLimit {
+ public:
+  explicit ScopedStreamPendingParamLimit(int32_t limit)
+      : previous_(tsStreamTriggerMaxPendingParams) {
+    tsStreamTriggerMaxPendingParams = limit;
+  }
+
+  ~ScopedStreamPendingParamLimit() { tsStreamTriggerMaxPendingParams = previous_; }
+
+ private:
+  int32_t previous_;
+};
+
+class ScopedTriggerSessionWaitCleanup {
+ public:
+  ScopedTriggerSessionWaitCleanup(SStreamTriggerTask* pTask, int64_t sessionId)
+      : pTask_(pTask), sessionId_(sessionId) {}
+
+  ~ScopedTriggerSessionWaitCleanup() { stTestTriggerTaskCancelGenericWaits(pTask_, sessionId_); }
+
+ private:
+  SStreamTriggerTask* pTask_;
+  int64_t             sessionId_;
+};
 
 static void destroyPoolDropRequest(SSTriggerDropRequest** ppRequest) {
   if (ppRequest == nullptr || *ppRequest == nullptr) return;
@@ -14647,6 +14716,7 @@ TEST_F(StreamNestedRecoveryTest, RearmsActiveLeafMaxDelayWithoutBlockingEarlierP
   Heap* pMaxDelayHeap = pGroup->pContext->pMaxDelayHeap;
   ASSERT_NE(nullptr, pMaxDelayHeap);
   heapInsert(pMaxDelayHeap, &peerGroup.heapNode);
+  peerGroup.inMaxDelayHeap = true;
   ASSERT_EQ(&pGroup->heapNode, heapMin(pMaxDelayHeap));
 
   std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -14663,6 +14733,7 @@ TEST_F(StreamNestedRecoveryTest, RearmsActiveLeafMaxDelayWithoutBlockingEarlierP
   }
 
   heapRemove(pMaxDelayHeap, &peerGroup.heapNode);
+  peerGroup.inMaxDelayHeap = false;
   EXPECT_EQ(&pGroup->heapNode, heapMin(pMaxDelayHeap));
   EXPECT_EQ(1U, heapSize(pMaxDelayHeap));
 }
@@ -22389,6 +22460,118 @@ TEST_F(StreamHistoryBatchTest, History40960FlushesThenContinuesSameGroup) {
   ASSERT_NE(nullptr, pDropRequest);
   tDestroySSTriggerDropRequest(pDropRequest);
   taosMemoryFreeClear(pDropRequest);
+}
+
+TEST_F(StreamHistoryBatchTest, RunningGroupsKeepPerGroupCheckedStateAcrossAlternatingResponses) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  NestedHistoryHarness          harness;
+  ASSERT_TRUE(harness.deploy(NestedHistoryPlan::SessionUnitCount, 0,
+                             NestedHistoryHarness::kScanStart + NestedHistoryHarness::kHistoryStep, false, 0, true,
+                             false, 4, false, false, false, false, TSDB_TIME_PRECISION_MILLI, 2));
+  harness.task()->task.nodeId = 1;
+  harness.task()->multiGroupBatch = true;
+  ASSERT_TRUE(harness.setHistoryEffectPolicy(STRIGGER_EVENT_WINDOW_CLOSE, STRIGGER_EVENT_WINDOW_NONE, false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startAndCreateHistory());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startHistoryRequest());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondFirstTs());
+
+  // Exercise the capped grouped accumulator after the one-time history bootstrap.
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  ASSERT_NE(nullptr, harness.historyContext());
+  harness.historyContext()->timeAlignReady = true;
+  harness.historyContext()->alignedChainCommitted = true;
+  harness.historyContext()->timeAlignRound = 1;
+  const int64_t gidA = NestedHistoryHarness::kGid;
+  const int64_t gidB = NestedHistoryHarness::kGid + 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondTriggerGroupRows({{gidA, 2}, {gidB, 2}}));
+  ASSERT_EQ(2, harness.calcAttemptCount());
+
+  int32_t next = 0;
+  while (next < harness.calcAttemptCount() && next < 8) {
+    const int32_t index = next++;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondCalcAttempt(index));
+  }
+
+  ASSERT_EQ(4, harness.calcAttemptCount());
+  std::set<std::pair<int64_t, TSKEY>> dispatchedWindows;
+  for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) {
+    const SSTriggerCalcRequest& request = harness.calcAttempt(i)->decoded;
+    for (int64_t gid : {gidA, gidB}) {
+      const SSTriggerGroupCalcInfo* pGroup = historyGroupCalcInfo(&request, gid);
+      if (pGroup == nullptr) continue;
+      ASSERT_NE(nullptr, pGroup->pParams);
+      for (int32_t j = 0; j < taosArrayGetSize(pGroup->pParams); ++j) {
+        const auto* pParam = static_cast<const SSTriggerCalcParam*>(taosArrayGet(pGroup->pParams, j));
+        ASSERT_NE(nullptr, pParam);
+        dispatchedWindows.insert({gid, pParam->wstart});
+      }
+    }
+  }
+  EXPECT_EQ(4U, dispatchedWindows.size());
+  for (int64_t gid : {gidA, gidB}) {
+    int32_t count = 0;
+    for (const auto& item : dispatchedWindows) count += item.first == gid ? 1 : 0;
+    EXPECT_EQ(2, count);
+    SSTriggerDropRequest* pDrop = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              stTriggerTaskAcquireDropTableRequest(harness.task(), NestedHistoryHarness::kHistorySession, gid, &pDrop));
+    ASSERT_NE(nullptr, pDrop);
+    tDestroySSTriggerDropRequest(pDrop);
+    taosMemoryFreeClear(pDrop);
+  }
+}
+
+TEST_F(StreamHistoryBatchTest, EmptyGroupValuesDropWholeGroupBeforeNextGroup) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  NestedHistoryHarness          harness;
+  ASSERT_TRUE(harness.deploy(NestedHistoryPlan::SessionUnitCount, 0,
+                             NestedHistoryHarness::kScanStart + NestedHistoryHarness::kHistoryStep, false, 0, true,
+                             false, 4, false, false, false, false, TSDB_TIME_PRECISION_MILLI, 2));
+  harness.task()->task.nodeId = 1;
+  harness.task()->multiGroupBatch = true;
+  harness.task()->hasPartitionBy = true;
+  ASSERT_TRUE(harness.setHistoryEffectPolicy(STRIGGER_EVENT_WINDOW_CLOSE, STRIGGER_EVENT_WINDOW_NONE, false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startAndCreateHistory());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startHistoryRequest());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondFirstTs());
+
+  const int64_t gidA = NestedHistoryHarness::kGid;
+  const int64_t gidB = NestedHistoryHarness::kGid + 1;
+  SArray*       pEmpty = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(harness.historyContext()->pGroupColVals, &gidA, sizeof(gidA), &pEmpty, POINTER_BYTES));
+  SArray* pValues = taosArrayInit(1, sizeof(SStreamGroupValue));
+  ASSERT_NE(nullptr, pValues);
+  SStreamGroupValue value = {};
+  value.data.type = TSDB_DATA_TYPE_BIGINT;
+  value.data.val = 7;
+  ASSERT_NE(nullptr, taosArrayPush(pValues, &value));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(harness.historyContext()->pGroupColVals, &gidB, sizeof(gidB), &pValues, POINTER_BYTES));
+
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  ASSERT_NE(nullptr, harness.historyContext());
+  harness.historyContext()->timeAlignReady = true;
+  harness.historyContext()->alignedChainCommitted = true;
+  harness.historyContext()->timeAlignRound = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondTriggerGroupRows({{gidA, 2}, {gidB, 1}}));
+
+  const SSTriggerHistoryGroup* pGroupA = harness.historyGroup(gidA);
+  const SSTriggerHistoryGroup* pGroupB = harness.historyGroup(gidB);
+  ASSERT_NE(nullptr, pGroupA);
+  ASSERT_NE(nullptr, pGroupB);
+  EXPECT_EQ(0, pGroupA->pPendingCalcParams.neles + pGroupA->pPendingParWinCalcParams.neles +
+                   listNEles(&pGroupA->pendingNestedEvents) + listNEles(&pGroupA->pendingNestedParWinEvents));
+  EXPECT_EQ(0, pGroupB->pPendingCalcParams.neles + pGroupB->pPendingParWinCalcParams.neles +
+                   listNEles(&pGroupB->pendingNestedEvents) + listNEles(&pGroupB->pendingNestedParWinEvents));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  const SSTriggerCalcRequest& request = harness.calcAttempt(0)->decoded;
+  EXPECT_EQ(nullptr, historyGroupCalcInfo(&request, gidA));
+  const SSTriggerGroupCalcInfo* pGroup = historyGroupCalcInfo(&request, gidB);
+  ASSERT_NE(nullptr, pGroup);
+  ASSERT_NE(nullptr, pGroup->pParams);
+  EXPECT_EQ(1, taosArrayGetSize(pGroup->pParams));
+  EXPECT_EQ(1, taosArrayGetSize(pGroup->pGroupColVals));
 }
 
 TEST_F(StreamHistoryBatchTest, ManualRecalcSingleGidPreservesMultiGroupProtocol) {
@@ -42587,7 +42770,8 @@ TEST_F(StreamTriggerRowObservabilityTest, OverlappingCountOpenKeepsOriginalPrede
   group_.totalCount = 0;
   group_.oldThreshold = *watermark;
   group_.newThreshold = 7;
-  heapRemove(context_.pMaxDelayHeap, &group_.heapNode);
+  if (group_.inMaxDelayHeap) heapRemove(context_.pMaxDelayHeap, &group_.heapNode);
+  group_.inMaxDelayHeap = false;
   group_.nextExecTime = 0;
   context_.pMinGroup = nullptr;
   context_.status = STRIGGER_CONTEXT_CHECK_CONDITION;
@@ -42700,7 +42884,8 @@ TEST_F(StreamTriggerRowObservabilityTest, OverlappingIntervalOpenKeepsOriginalPr
   taosObjListClear(&group_.windows);
   group_.oldThreshold = base + 8999;
   group_.newThreshold = base + 9605;
-  heapRemove(context_.pMaxDelayHeap, &group_.heapNode);
+  if (group_.inMaxDelayHeap) heapRemove(context_.pMaxDelayHeap, &group_.heapNode);
+  group_.inMaxDelayHeap = false;
   group_.nextExecTime = 0;
   context_.pMinGroup = nullptr;
   context_.status = STRIGGER_CONTEXT_CHECK_CONDITION;
@@ -43034,7 +43219,8 @@ class StreamTriggerSparseSlidingTest : public StreamTriggerRowObservabilityTest 
   }
 
   void ResumeCheck() {
-    if (group_.nextExecTime != 0) heapRemove(context_.pMaxDelayHeap, &group_.heapNode);
+    if (group_.inMaxDelayHeap) heapRemove(context_.pMaxDelayHeap, &group_.heapNode);
+    group_.inMaxDelayHeap = false;
     group_.nextExecTime = 0;
     context_.pMinGroup = nullptr;
     context_.status = STRIGGER_CONTEXT_CHECK_CONDITION;
@@ -45489,6 +45675,7 @@ class StreamTriggerNotifyOnlyMaxDelayTest : public ::testing::Test {
     ASSERT_NE(context_.pMaxDelayHeap, nullptr);
     group_.nextExecTime = 1;
     heapInsert(context_.pMaxDelayHeap, &group_.heapNode);
+    group_.inMaxDelayHeap = true;
     context_.pMinGroup = &group_;
   }
 
@@ -56965,4 +57152,2460 @@ TEST_F(StreamNestedHistoryVirtualTest, BindingRepublishFailureBudgetReportsRecov
     ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTestTryPublishDirtyBindings(ctx));
   }
   EXPECT_EQ(STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT, attempts);
+}
+
+TEST(StreamCalcRequestCountTest, TimeAlignCalcBatchLimitIsScopedToTimeAlignRows) {
+  ScopedTimeAlignCalcMaxWindows configured(3);
+  SStreamTriggerTask             task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  EXPECT_EQ(STREAM_CALC_REQ_MAX_WIN_NUM, stTestTriggerTaskCalcBatchLimit(&task));
+
+  task.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  EXPECT_EQ(3, stTestTriggerTaskCalcBatchLimit(&task));
+
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 0);
+  EXPECT_EQ(1, stTestTriggerTaskCalcBatchLimit(&task));
+
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, STREAM_CALC_REQ_MAX_WIN_NUM + 1);
+  EXPECT_EQ(STREAM_CALC_REQ_MAX_WIN_NUM, stTestTriggerTaskCalcBatchLimit(&task));
+
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 3);
+  task.triggerType = STREAM_TRIGGER_PERIOD;
+  EXPECT_EQ(STREAM_CALC_REQ_MAX_WIN_NUM, stTestTriggerTaskCalcBatchLimit(&task));
+}
+
+TEST(StreamCalcRequestCountTest, BatchLimitDoesNotMakeFutureTimeAlignWorkDue) {
+  ScopedTimeAlignCalcMaxWindows configured(2);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  constexpr int64_t              now = 100 * NANOSECOND_PER_MSEC;
+  const int64_t                  expected = now + 10 * NANOSECOND_PER_MSEC;
+  SStreamTriggerTask             task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.pPendingCalcParams.neles = 2;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupUpdateExecTime(&group, now, false));
+  EXPECT_EQ(expected, group.nextExecTime);
+
+  group.nextExecTime = 0;
+  group.pPendingCalcParams.neles = 0;
+  task.addOptions |= STREAM_OPTION_NESTED_WINDOW_PLAN;
+  TD_DLIST_NELES(&group.pendingNestedEvents) = 2;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupUpdateExecTime(&group, now, false));
+  EXPECT_EQ(expected, group.nextExecTime);
+}
+
+TEST(StreamCalcRequestCountTest, TimeAlignRequestKeepsSingleGroup) {
+  for (bool timeAlign : {false, true}) {
+    SCOPED_TRACE(timeAlign);
+    SStreamTriggerTask task = {};
+    task.triggerType = STREAM_TRIGGER_COUNT;
+    task.addOptions = timeAlign ? STREAM_OPTION_TIME_ALIGN : 0;
+    task.multiGroupBatch = true;
+    taosInitRWLatch(&task.calcPoolLock);
+    task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+    ASSERT_NE(task.runnerList, nullptr);
+    SStreamRunnerTarget runner = {};
+    runner.addr.taskId = 7;
+    ASSERT_NE(taosArrayPush(task.runnerList, &runner), nullptr);
+    task.pCalcNodes = taosArrayInit(1, sizeof(SSTriggerCalcNode));
+    ASSERT_NE(task.pCalcNodes, nullptr);
+    SSTriggerCalcNode node = {};
+    ASSERT_NE(taosArrayPush(task.pCalcNodes, &node), nullptr);
+    task.pGroupRunning = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+    ASSERT_NE(task.pGroupRunning, nullptr);
+
+    SSTriggerCalcRequest request = {};
+    request.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+    request.runnerTaskId = 7;
+    request.triggerType = STREAM_TRIGGER_COUNT;
+    bool reserved = true;
+    ASSERT_EQ(stTestTriggerTaskReserveCalcRequestGroup(&task, &request, 42, &reserved), TSDB_CODE_SUCCESS);
+    EXPECT_TRUE(reserved);
+    ASSERT_EQ(stTestTriggerTaskReserveCalcRequestGroup(&task, &request, 43, &reserved), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(!timeAlign, reserved);
+    EXPECT_EQ(timeAlign ? 1 : 2, tSimpleHashGetSize(request.pGroupCalcInfos));
+
+    tDestroySTriggerCalcRequest(&request);
+    tSimpleHashCleanup(task.pGroupRunning);
+    taosArrayDestroy(task.runnerList);
+    taosArrayDestroy(task.pCalcNodes);
+  }
+}
+
+TEST_F(StreamTriggerTaskTest, TimeAlignCalcBatchLimitIsFrozenOnRequestAcquire) {
+  ScopedTimeAlignCalcMaxWindows configured(2);
+  RealtimePipelineHarness       harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession));
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+
+  SSTriggerCalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAcquireRequest(harness.task(), STREAM_TRIGGER_REALTIME_SESSIONID,
+                                        RealtimePipelineHarness::kGid, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(2, request->calcBatchLimit);
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 1);
+  EXPECT_EQ(2, stTestTriggerTaskCalcRequestBatchLimit(harness.task(), request));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(harness.task(), &request, false));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAcquireRequest(harness.task(), STREAM_TRIGGER_REALTIME_SESSIONID,
+                                        RealtimePipelineHarness::kGid, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(1, request->calcBatchLimit);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(harness.task(), &request, false));
+}
+
+TEST_F(StreamTriggerTaskTest, TimeAlignRequestsSerializeOnlyTheSameGroup) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3));
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+
+  SSTriggerCalcRequest* first = nullptr;
+  SSTriggerCalcRequest* sameGroup = nullptr;
+  SSTriggerCalcRequest* otherGroup = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAcquireRequest(harness.task(), STREAM_TRIGGER_REALTIME_SESSIONID,
+                                        RealtimePipelineHarness::kGid, &first));
+  ASSERT_NE(nullptr, first);
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAcquireRequest(harness.task(), STREAM_TRIGGER_REALTIME_SESSIONID,
+                                        RealtimePipelineHarness::kGid, &sameGroup));
+  EXPECT_EQ(nullptr, sameGroup);
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAcquireRequest(harness.task(), STREAM_TRIGGER_REALTIME_SESSIONID,
+                                        RealtimePipelineHarness::kGid + 1, &otherGroup));
+  ASSERT_NE(nullptr, otherGroup);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(harness.task(), &otherGroup, false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(harness.task(), &first, false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAcquireRequest(harness.task(), STREAM_TRIGGER_REALTIME_SESSIONID,
+                                        RealtimePipelineHarness::kGid, &first));
+  ASSERT_NE(nullptr, first);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskReleaseRequest(harness.task(), &first, false));
+}
+
+TEST_F(StreamTriggerTaskTest, TimeAlignCappedBatchDrainsSameGroupAfterResponse) {
+  ScopedTimeAlignCalcMaxWindows limit(2);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false, 0, true));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  const PipelineWalGroup group42 = {42, 1001, {1000, 2000}, {1, 2}, 2};
+  ASSERT_TRUE(harness.feedGroups({group42}));
+  ASSERT_TRUE(harness.appendPendingCalcParams(42, 3, 3000));
+  SSTriggerRealtimeGroup* pGroup42 = harness.group(42);
+  ASSERT_NE(nullptr, pGroup42);
+  if (pGroup42->inMaxDelayHeap) {
+    heapRemove(harness.context()->pMaxDelayHeap, &pGroup42->heapNode);
+    pGroup42->inMaxDelayHeap = false;
+  }
+  pGroup42->nextExecTime = gRealtimePipelineClockNs;
+  heapInsert(harness.context()->pMaxDelayHeap, &pGroup42->heapNode);
+  pGroup42->inMaxDelayHeap = true;
+
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(2, pipelineCalcRequestParamCount(&harness.calcAttempt(0)->decoded));
+  EXPECT_NE(nullptr, pipelineGroupCalcInfo(&harness.calcAttempt(0)->decoded, 42));
+
+  // A second batch for the same group must wait for the first response.
+  gRealtimePipelineClockNs += NANOSECOND_PER_MSEC;
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  EXPECT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(STRIGGER_CONTEXT_ACQUIRE_REQUEST, harness.context()->status);
+
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+  if (harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE) > 0) {
+    ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  }
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  EXPECT_GT(pipelineCalcRequestParamCount(&harness.calcAttempt(1)->decoded), 0);
+  EXPECT_LE(pipelineCalcRequestParamCount(&harness.calcAttempt(1)->decoded), 2);
+  EXPECT_NE(nullptr, pipelineGroupCalcInfo(&harness.calcAttempt(1)->decoded, 42));
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(1, TSDB_CODE_SUCCESS));
+}
+
+TEST_F(StreamTriggerTaskTest, TimeAlignInFlightGroupDoesNotBlockOtherReadyGroup) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, true, 0, false));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  const PipelineWalGroup group42 = {42, 1001, {1000, 2000}, {1, 2}, 2};
+  const PipelineWalGroup group43 = {43, 1002, {1000, 2000}, {3, 4}, 2};
+  ASSERT_TRUE(harness.feedGroups({group42, group43}));
+  ASSERT_TRUE(harness.appendPendingCalcParams(42, 2, 3000));
+  ASSERT_TRUE(harness.appendPendingCalcParams(43, 1, 4000));
+  for (int64_t gid : {42, 43}) {
+    SSTriggerRealtimeGroup* pGroup = harness.group(gid);
+    ASSERT_NE(nullptr, pGroup);
+    if (pGroup->inMaxDelayHeap) {
+      heapRemove(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+      pGroup->inMaxDelayHeap = false;
+    }
+    pGroup->nextExecTime = gRealtimePipelineClockNs + (gid == 43 ? NANOSECOND_PER_MSEC : 0);
+    heapInsert(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+    pGroup->inMaxDelayHeap = true;
+  }
+
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  EXPECT_EQ(42, harness.calcAttempt(0)->decoded.gid);
+  EXPECT_EQ(43, harness.calcAttempt(1)->decoded.gid);
+  EXPECT_EQ(1, pipelineCalcRequestParamCount(&harness.calcAttempt(0)->decoded));
+  EXPECT_GT(harness.group(42)->pPendingCalcParams.neles, 0);
+
+  int64_t runningRequests = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskGetRunningReq(harness.task(), harness.context()->sessionId, &runningRequests));
+  EXPECT_EQ(2, runningRequests);
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(1, TSDB_CODE_SUCCESS));
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+}
+
+TEST_F(StreamTriggerTaskTest, TimeAlignBusyGroupArmsOpenOnlySuccessorWake) {
+  ScopedTimeAlignCalcMaxWindows ingestionLimit(4);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  const int64_t                  t0 = 5 * NANOSECOND_PER_SEC;
+  const int64_t                  deadlineB = t0 + NANOSECOND_PER_SEC;
+  const int64_t                  deadlineC = t0 + 2 * NANOSECOND_PER_SEC;
+  gRealtimePipelineClockNs = t0;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 6000, 3, false, 0, false));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  clockStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  clockStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
+  clockStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {5000, 6000, 7000, 8000}, {1, 2, 3, 4}, 2},
+                                  {43, 1002, {1000, 1001}, {3, 4}, 2},
+                                  {44, 1003, {2000, 2001}, {5, 6}, 2}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(0, harness.calcAttemptCount());
+
+  SSTriggerRealtimeGroup* pGroup42 = harness.group(42);
+  SSTriggerRealtimeGroup* pGroup43 = harness.group(43);
+  SSTriggerRealtimeGroup* pGroup44 = harness.group(44);
+  ASSERT_NE(nullptr, pGroup42);
+  ASSERT_NE(nullptr, pGroup43);
+  ASSERT_NE(nullptr, pGroup44);
+  auto* pWindowB = static_cast<SSTriggerWindow*>(taosObjListGetHead(&pGroup43->windows));
+  auto* pWindowC = static_cast<SSTriggerWindow*>(taosObjListGetHead(&pGroup44->windows));
+  ASSERT_NE(nullptr, pWindowB);
+  ASSERT_NE(nullptr, pWindowC);
+  pWindowB->prevProcTime = 0;
+  pWindowC->prevProcTime = NANOSECOND_PER_SEC;
+  stTestRealtimeGroupNoteWindowsChanged(pGroup43);
+  stTestRealtimeGroupNoteWindowsChanged(pGroup44);
+
+  auto setDeadline = [&harness](int64_t gid, int64_t deadline) {
+    SSTriggerRealtimeGroup* pGroup = harness.group(gid);
+    ASSERT_NE(nullptr, pGroup);
+    if (pGroup->inMaxDelayHeap) {
+      heapRemove(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+      pGroup->inMaxDelayHeap = false;
+    }
+    pGroup->nextExecTime = deadline;
+    heapInsert(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+    pGroup->inMaxDelayHeap = true;
+  };
+  setDeadline(42, t0);
+  setDeadline(43, deadlineB);
+  setDeadline(44, deadlineC);
+
+  gRealtimePipelineClockNs = t0;
+  harness.task()->lowLatencyCalc = true;
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 1);
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  if (harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE) > 0) {
+    ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  }
+  ASSERT_GT(pGroup42->pPendingCalcParams.neles, 0);
+
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(42, harness.calcAttempt(0)->decoded.gid);
+  ASSERT_GT(pGroup42->pPendingCalcParams.neles, 0);
+  EXPECT_EQ(0, pGroup44->pPendingCalcParams.neles);
+
+  setDeadline(42, deadlineB - 1);
+  setDeadline(43, deadlineB);
+  setDeadline(44, deadlineC);
+
+  gRealtimePipelineWaitStreamId = harness.task()->task.streamId;
+  gRealtimePipelineWaitTaskId = harness.task()->task.taskId;
+  gRealtimePipelineWaitSessionId = harness.context()->sessionId;
+  gRealtimePipelineWaitCaptureCount = 0;
+  gRealtimePipelineWaitCaptured = false;
+  gRealtimePipelineWaitInfo = {};
+  Stub waitListStub;
+  waitListStub.set(tdListAppend, captureRealtimePipelineWaitAppend);
+
+  gRealtimePipelineClockNs = deadlineB;
+  ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
+  invokeRealtimePipelineWaitTimer(gRealtimePipelineWaitTimerCallback);
+  bool processed = false;
+  ASSERT_TRUE(harness.processNextControl(&processed));
+  ASSERT_TRUE(processed);
+  if (harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE) > 0) {
+    ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  }
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  EXPECT_EQ(43, harness.calcAttempt(1)->decoded.gid);
+  EXPECT_TRUE(gRealtimePipelineWaitCaptured);
+  EXPECT_EQ(deadlineC, gRealtimePipelineWaitInfo.resumeTime);
+
+  for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) harness.cleanupCalcAttemptTransport(i);
+}
+
+TEST_F(StreamTriggerTaskTest, TimeAlignBusyGroupPreservesWalFetchStatus) {
+  for (bool withFutureGroup : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "withFutureGroup=" << withFutureGroup);
+    ScopedTimeAlignCalcMaxWindows limit(1);
+    ScopedStreamBatchRequestWait   batchWait(10);
+    gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+    RealtimePipelineHarness harness;
+    ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                             STRIGGER_EVENT_WINDOW_NONE, 0, 3, true, 0, false));
+    harness.task()->task.nodeId = 1;
+    harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+    Stub clockStub;
+    clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+    harness.retainCalcAttempts();
+    ASSERT_TRUE(harness.start());
+    ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                            RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+    std::vector<PipelineWalGroup> groups = {{42, 1001, {1000, 1001}, {1, 2}, 2}};
+    if (withFutureGroup) groups.push_back({43, 1002, {1000, 1001}, {3, 4}, 2});
+    ASSERT_TRUE(harness.feedGroups(groups));
+    ASSERT_TRUE(harness.appendPendingCalcParams(42, 1, 3000));
+    auto setDeadline = [&harness](int64_t gid, int64_t deadline) {
+      SSTriggerRealtimeGroup* pGroup = harness.group(gid);
+      ASSERT_NE(nullptr, pGroup);
+      if (pGroup->inMaxDelayHeap) {
+        heapRemove(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+        pGroup->inMaxDelayHeap = false;
+      }
+      pGroup->nextExecTime = deadline;
+      heapInsert(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+      pGroup->inMaxDelayHeap = true;
+    };
+    setDeadline(42, gRealtimePipelineClockNs);
+    if (withFutureGroup) setDeadline(43, gRealtimePipelineClockNs + 10 * NANOSECOND_PER_MSEC);
+
+    ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+    ASSERT_EQ(1, harness.calcAttemptCount());
+    ASSERT_EQ(42, harness.calcAttempt(0)->decoded.gid);
+    EXPECT_EQ(0, harness.group(42)->pPendingCalcParams.neles);
+    setDeadline(42, gRealtimePipelineClockNs);
+
+    SSTriggerWalProgress* pProgress = static_cast<SSTriggerWalProgress*>(
+        tSimpleHashGet(harness.context()->pReaderWalProgress, &RealtimePipelineHarness::kVgId,
+                       sizeof(RealtimePipelineHarness::kVgId)));
+    ASSERT_NE(nullptr, pProgress);
+    const int32_t savedPendingPulls = pProgress->pendingPulls;
+    pProgress->pendingPulls = TMAX(savedPendingPulls, 0) + 1;
+
+    ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+    if (harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE) > 0) {
+      ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+    }
+    EXPECT_EQ(STRIGGER_CONTEXT_FETCH_META, harness.context()->status);
+    EXPECT_EQ(1, harness.calcAttemptCount());
+    pProgress->pendingPulls = savedPendingPulls;
+
+    harness.cleanupCalcAttemptTransport(0);
+  }
+}
+
+TEST_F(StreamTriggerTaskTest, TimeAlignBusyGroupRearmsNextFutureGroupWake) {
+  ScopedTimeAlignCalcMaxWindows limit(2);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false, 0, false));
+  harness.task()->lowLatencyCalc = false;
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  const PipelineWalGroup group42 = {42, 1001, {1000, 2000}, {1, 2}, 2};
+  const PipelineWalGroup group43 = {43, 1002, {1000, 2000}, {3, 4}, 2};
+  ASSERT_TRUE(harness.feedGroups({group42, group43}));
+  ASSERT_TRUE(harness.appendPendingCalcParams(42, 3, 3000));
+  const int64_t deadlineA = gRealtimePipelineClockNs;
+  const int64_t deadlineB = gRealtimePipelineClockNs + 10 * NANOSECOND_PER_MSEC;
+  for (int64_t gid : {42, 43}) {
+    SSTriggerRealtimeGroup* pGroup = harness.group(gid);
+    ASSERT_NE(nullptr, pGroup);
+    if (pGroup->inMaxDelayHeap) {
+      heapRemove(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+      pGroup->inMaxDelayHeap = false;
+    }
+    pGroup->nextExecTime = gid == 42 ? deadlineA : deadlineB;
+    heapInsert(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+    pGroup->inMaxDelayHeap = true;
+  }
+  harness.context()->catchUp = true;
+
+  gRealtimePipelineWaitStreamId = harness.task()->task.streamId;
+  gRealtimePipelineWaitTaskId = harness.task()->task.taskId;
+  gRealtimePipelineWaitSessionId = harness.context()->sessionId;
+  gRealtimePipelineWaitCaptureCount = 0;
+  gRealtimePipelineWaitCaptured = false;
+  gRealtimePipelineWaitInfo = {};
+  Stub waitListStub;
+  waitListStub.set(tdListAppend, captureRealtimePipelineWaitAppend);
+
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(42, harness.calcAttempt(0)->decoded.gid);
+  EXPECT_EQ(2, pipelineCalcRequestParamCount(&harness.calcAttempt(0)->decoded));
+  EXPECT_TRUE(gRealtimePipelineWaitCaptured);
+  EXPECT_EQ(deadlineB, gRealtimePipelineWaitInfo.resumeTime);
+  EXPECT_TRUE(harness.group(42)->inMaxDelayHeap);
+  EXPECT_TRUE(harness.group(43)->inMaxDelayHeap);
+  EXPECT_EQ(2U, heapSize(harness.context()->pMaxDelayHeap));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedRealtimeStartCode());
+  EXPECT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(1, gRealtimePipelineWaitCaptureCount);
+  EXPECT_EQ(deadlineB, gRealtimePipelineWaitInfo.resumeTime);
+
+  harness.cleanupCalcAttemptTransport(0);
+}
+
+TEST_F(StreamTriggerTaskTest, SlidingMaxDelayAmendsCalcParamOnce) {
+  for (bool grouped : {false, true}) {
+    for (int64_t interval : {INT64_C(1000), INT64_C(0)}) {
+      SCOPED_TRACE(::testing::Message() << "grouped=" << grouped << " interval=" << interval);
+      ScopedStreamBatchRequestWait batchWait(10);
+      gRealtimePipelineClockNs = 100 * NANOSECOND_PER_SEC;
+      timezone_t timezone = tzalloc("UTC");
+      ASSERT_NE(nullptr, timezone);
+      RealtimePipelineHarness harness;
+      ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_NONE,
+                               STRIGGER_EVENT_WINDOW_NONE, 3000, 1, false, 0, grouped));
+      SStreamTriggerTask* task = harness.task();
+      task->triggerType = STREAM_TRIGGER_SLIDING;
+      task->interval.timezone = timezone;
+      task->interval.interval = interval;
+      task->interval.sliding = 1000;
+      task->interval.intervalUnit = TIME_UNIT_MILLISECOND;
+      task->interval.slidingUnit = TIME_UNIT_MILLISECOND;
+      task->interval.offsetUnit = TIME_UNIT_MILLISECOND;
+      task->interval.precision = TSDB_TIME_PRECISION_MILLI;
+      task->interval.firstDayOfWeek = 1;
+      Stub clockStub;
+      clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+      harness.retainCalcAttempts();
+      ASSERT_TRUE(harness.start());
+      ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000));
+      ASSERT_TRUE(harness.feedGroups({{42, 1001, {1500}, {1}, 2}}));
+
+      SSTriggerRealtimeGroup* pGroup = harness.group(42);
+      ASSERT_NE(nullptr, pGroup);
+      ASSERT_EQ(0, pGroup->pPendingCalcParams.neles);
+      ASSERT_EQ(0, pGroup->pPendingParWinCalcParams.neles);
+      ASSERT_GT(pGroup->windows.neles, 0);
+      SSTriggerWindow* pWindow = static_cast<SSTriggerWindow*>(taosObjListGetHead(&pGroup->windows));
+      ASSERT_NE(nullptr, pWindow);
+      pWindow->stateZeroPending = false;
+      pWindow->prevProcTime = gRealtimePipelineClockNs - 4 * NANOSECOND_PER_SEC;
+      stTestRealtimeGroupNoteWindowsChanged(pGroup);
+      if (pGroup->inMaxDelayHeap) {
+        heapRemove(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+        pGroup->inMaxDelayHeap = false;
+      }
+      pGroup->nextExecTime = gRealtimePipelineClockNs;
+      heapInsert(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+      pGroup->inMaxDelayHeap = true;
+
+      ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+      ASSERT_EQ(1, harness.calcAttemptCount());
+      const SSTriggerCalcRequest& request = harness.calcAttempt(0)->decoded;
+      const SArray*                  params = request.params;
+      if (grouped) {
+        const SSTriggerGroupCalcInfo* pGroupCalc = pipelineGroupCalcInfo(&request, 42);
+        ASSERT_NE(nullptr, pGroupCalc);
+        params = pGroupCalc->pParams;
+      }
+      ASSERT_NE(nullptr, params);
+      ASSERT_EQ(1, taosArrayGetSize(params));
+      const auto* pParam = static_cast<const SSTriggerCalcParam*>(taosArrayGet(params, 0));
+      ASSERT_NE(nullptr, pParam);
+      if (interval > 0) {
+        EXPECT_EQ(2000, pParam->wend);
+        EXPECT_EQ(1000, pParam->wduration);
+      } else {
+        EXPECT_EQ(1000, pParam->prevTs);
+      }
+      harness.cleanupCalcAttemptTransport(0);
+      task->interval.timezone = nullptr;
+      tzfree(timezone);
+    }
+  }
+}
+
+TEST_F(StreamTriggerTaskTest, TimeAlignBusyGroupArmsWaitWithoutPendingOrWalCatchUp) {
+  for (bool maxDelayOnly : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "maxDelayOnly=" << maxDelayOnly);
+    ScopedTimeAlignCalcMaxWindows limit(2);
+    ScopedStreamBatchRequestWait   batchWait(10);
+    gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+    RealtimePipelineHarness harness;
+    ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false,
+                             maxDelayOnly ? STRIGGER_EVENT_WINDOW_NONE : STRIGGER_EVENT_WINDOW_CLOSE,
+                             STRIGGER_EVENT_WINDOW_NONE, maxDelayOnly ? 3000 : 0, 2, false, 0, false));
+    harness.task()->lowLatencyCalc = false;
+    harness.task()->task.nodeId = 1;
+    harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+    Stub clockStub;
+    clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+    harness.retainCalcAttempts();
+    ASSERT_TRUE(harness.start());
+    ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                            RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+    const PipelineWalGroup group42 = {42, 1001, {1000, 2000}, {1, 2}, 2};
+    const PipelineWalGroup group43 = {43, 1002, {1000, 2000}, {3, 4}, 2};
+    ASSERT_TRUE(harness.feedGroups({group42, group43}));
+    ASSERT_TRUE(harness.appendPendingCalcParams(42, 4, 3000));
+    const int64_t deadlineA = gRealtimePipelineClockNs;
+    const int64_t deadlineB = gRealtimePipelineClockNs + 10 * NANOSECOND_PER_MSEC;
+    for (int64_t gid : {42, 43}) {
+      SSTriggerRealtimeGroup* pGroup = harness.group(gid);
+      ASSERT_NE(nullptr, pGroup);
+      if (pGroup->inMaxDelayHeap) {
+        heapRemove(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+        pGroup->inMaxDelayHeap = false;
+      }
+      pGroup->nextExecTime = gid == 42 ? deadlineA : deadlineB;
+      heapInsert(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+      pGroup->inMaxDelayHeap = true;
+    }
+    harness.context()->catchUp = false;
+
+    gRealtimePipelineWaitStreamId = harness.task()->task.streamId;
+    gRealtimePipelineWaitTaskId = harness.task()->task.taskId;
+    gRealtimePipelineWaitSessionId = harness.context()->sessionId;
+    gRealtimePipelineWaitCaptureCount = 0;
+    gRealtimePipelineWaitCaptured = false;
+    gRealtimePipelineWaitInfo = {};
+    Stub waitListStub;
+    waitListStub.set(tdListAppend, captureRealtimePipelineWaitAppend);
+
+    ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+    ASSERT_EQ(1, harness.calcAttemptCount());
+    EXPECT_EQ(42, harness.calcAttempt(0)->decoded.gid);
+    SSTriggerRealtimeGroup* pGroup43 = harness.group(43);
+    ASSERT_NE(nullptr, pGroup43);
+    EXPECT_EQ(maxDelayOnly ? 0 : 1, pGroup43->pPendingCalcParams.neles);
+    EXPECT_EQ(0, pGroup43->pPendingParWinCalcParams.neles);
+    EXPECT_TRUE(gRealtimePipelineWaitCaptured);
+    EXPECT_EQ(deadlineB, gRealtimePipelineWaitInfo.resumeTime);
+    EXPECT_TRUE(harness.group(42)->inMaxDelayHeap);
+    EXPECT_TRUE(pGroup43->inMaxDelayHeap);
+    EXPECT_EQ(2U, heapSize(harness.context()->pMaxDelayHeap));
+
+    harness.cleanupCalcAttemptTransport(0);
+  }
+}
+
+TEST_F(StreamTriggerTaskTest, EmptyTimeAlignRequestDoesNotBlockNextReadyGroup) {
+  ScopedTimeAlignCalcMaxWindows limit(2);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 2, true, 0, true));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  // Group 42 has no closed session, so its due heap entry yields zero calc params. Group 43
+  // closes one session and must still be dispatched in the same scheduling round.
+  const PipelineWalGroup group42 = {42, 1001, {1000}, {1}, 2};
+  const PipelineWalGroup group43 = {43, 1002, {1000, 2000}, {3, 4}, 2};
+  ASSERT_TRUE(harness.feedGroups({group42, group43}));
+
+  SSTriggerRealtimeGroup* pGroup42 = harness.group(42);
+  SSTriggerRealtimeGroup* pGroup43 = harness.group(43);
+  ASSERT_NE(nullptr, pGroup42);
+  ASSERT_NE(nullptr, pGroup43);
+  if (pGroup42->inMaxDelayHeap) {
+    heapRemove(harness.context()->pMaxDelayHeap, &pGroup42->heapNode);
+    pGroup42->inMaxDelayHeap = false;
+  }
+  pGroup42->nextExecTime = gRealtimePipelineClockNs - 1;
+  heapInsert(harness.context()->pMaxDelayHeap, &pGroup42->heapNode);
+  pGroup42->inMaxDelayHeap = true;
+  if (pGroup43->inMaxDelayHeap) {
+    heapRemove(harness.context()->pMaxDelayHeap, &pGroup43->heapNode);
+    pGroup43->inMaxDelayHeap = false;
+  }
+  pGroup43->nextExecTime = gRealtimePipelineClockNs;
+  heapInsert(harness.context()->pMaxDelayHeap, &pGroup43->heapNode);
+  pGroup43->inMaxDelayHeap = true;
+
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(1, harness.calcSendCount());
+  const SSTriggerCalcRequest* pRequest = harness.capturedCalc();
+  ASSERT_NE(nullptr, pRequest);
+  EXPECT_NE(nullptr, pipelineGroupCalcInfo(pRequest, 43));
+  EXPECT_EQ(nullptr, pipelineGroupCalcInfo(pRequest, 42));
+  EXPECT_GT(pipelineCalcRequestParamCount(pRequest), 0);
+}
+
+TEST_F(StreamTriggerTaskTest, NestedTimeAlignInFlightGroupDoesNotBlockOtherReadyGroup) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 3);
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  ASSERT_TRUE(harness.appendPendingNestedEvents(42, 1, 3000));
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 1);
+  gRealtimePipelineClockNs =
+      (std::max)(harness.group(42)->nextExecTime, harness.group(42)->nestedCalcDeadline) + NANOSECOND_PER_MSEC;
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  ASSERT_GT(harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE), 0);
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(42, harness.calcAttempt(0)->decoded.gid);
+  EXPECT_GT(harness.group(42)->nestedPendingParamCount, 0);
+
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 3);
+  gRealtimePipelineClockNs += NANOSECOND_PER_MSEC;
+  ASSERT_TRUE(harness.feedGroups({{43, 1002, {2005, 2020}, {4, 5}, 5}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  ASSERT_TRUE(harness.appendPendingNestedEvents(43, 1, 4000));
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 1);
+  gRealtimePipelineClockNs =
+      (std::max)(harness.group(43)->nextExecTime, harness.group(43)->nestedCalcDeadline) + NANOSECOND_PER_MSEC;
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  ASSERT_GT(harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE), 0);
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  EXPECT_EQ(42, harness.calcAttempt(0)->decoded.gid);
+  EXPECT_EQ(43, harness.calcAttempt(1)->decoded.gid);
+  EXPECT_GT(harness.group(42)->nestedPendingParamCount, 0);
+
+  int64_t runningRequests = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskGetRunningReq(harness.task(), harness.context()->sessionId, &runningRequests));
+  EXPECT_EQ(2, runningRequests);
+  for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) harness.cleanupCalcAttemptTransport(i);
+}
+
+TEST_F(StreamTriggerTaskTest, NestedTimeAlignMultiGroupBatchDispatchesAllReadyGroups) {
+  ScopedTimeAlignCalcMaxWindows limit(3);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false, 0, true));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3},
+                                  {43, 1002, {2005, 2020}, {4, 5}, 4}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  ASSERT_TRUE(harness.appendPendingNestedEvents(42, 1, 3000));
+  ASSERT_TRUE(harness.appendPendingNestedEvents(43, 1, 4000));
+  for (int64_t gid : {42, 43}) {
+    SSTriggerRealtimeGroup* pGroup = harness.group(gid);
+    ASSERT_NE(nullptr, pGroup);
+    ASSERT_GT(pGroup->nestedPendingParamCount, 0);
+    if (pGroup->inMaxDelayHeap) {
+      heapRemove(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+      pGroup->inMaxDelayHeap = false;
+    }
+    pGroup->nextExecTime = gRealtimePipelineClockNs;
+    heapInsert(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+    pGroup->inMaxDelayHeap = true;
+  }
+
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  ASSERT_GT(harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE), 0);
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  bool saw42 = false;
+  bool saw43 = false;
+  for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) {
+    const SSTriggerCalcRequest& request = harness.calcAttempt(i)->decoded;
+    bool                        has42 = pipelineGroupCalcInfo(&request, 42) != nullptr;
+    bool                        has43 = pipelineGroupCalcInfo(&request, 43) != nullptr;
+    EXPECT_NE(has42, has43);
+    saw42 = saw42 || has42;
+    saw43 = saw43 || has43;
+  }
+  EXPECT_TRUE(saw42);
+  EXPECT_TRUE(saw43);
+
+  for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) harness.cleanupCalcAttemptTransport(i);
+}
+
+TEST_F(StreamTriggerTaskTest, NestedTimeAlignResidualGroupRedispatchesOnCalcResponse) {
+  ScopedTimeAlignCalcMaxWindows limit(3);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false, 0, true));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  harness.context()->catchUp = true;
+  ASSERT_TRUE(harness.feedZeroRowWal());
+  ASSERT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_DATA_NEW));
+  gRealtimePipelineClockNs += NANOSECOND_PER_MSEC;
+  ASSERT_TRUE(harness.appendPendingNestedEvents(42, 2, 3000));
+  SSTriggerRealtimeGroup* pGroup = harness.group(42);
+  ASSERT_NE(nullptr, pGroup);
+  if (pGroup->inMaxDelayHeap) {
+    heapRemove(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+    pGroup->inMaxDelayHeap = false;
+  }
+  pGroup->nextExecTime = gRealtimePipelineClockNs;
+  heapInsert(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+  pGroup->inMaxDelayHeap = true;
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 1);
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  if (harness.calcAttemptCount() == 0) {
+    ASSERT_GT(harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE), 0);
+    ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  }
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  EXPECT_NE(nullptr, pipelineGroupCalcInfo(&harness.calcAttempt(0)->decoded, 42));
+  EXPECT_EQ(1, pipelineCalcRequestParamCount(&harness.calcAttempt(0)->decoded));
+  EXPECT_GT(pGroup->nestedPendingParamCount, 0);
+  EXPECT_EQ(STRIGGER_CONTEXT_ACQUIRE_REQUEST, harness.context()->status);
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_DATA_NEW));
+
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+  EXPECT_EQ(STRIGGER_CONTEXT_ACQUIRE_REQUEST, harness.context()->status);
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_DATA_NEW));
+  if (harness.calcAttemptCount() == 1) {
+    ASSERT_GT(harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE), 0);
+    ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  }
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  EXPECT_NE(nullptr, pipelineGroupCalcInfo(&harness.calcAttempt(1)->decoded, 42));
+  EXPECT_EQ(1, pipelineCalcRequestParamCount(&harness.calcAttempt(1)->decoded));
+
+  for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) harness.cleanupCalcAttemptTransport(i);
+}
+
+TEST_F(StreamTriggerTaskTest, NestedBusyGroupStopsWhenWalPendingAtBacklogLimit) {
+  ScopedTimeAlignCalcMaxWindows limit(3);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  ASSERT_TRUE(harness.appendPendingNestedEvents(42, 2, 3000));
+
+  SSTriggerRealtimeGroup* pGroup = harness.group(42);
+  ASSERT_NE(nullptr, pGroup);
+  ASSERT_GE(pGroup->nestedPendingParamCount, 2);
+  if (pGroup->inMaxDelayHeap) {
+    heapRemove(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+    pGroup->inMaxDelayHeap = false;
+  }
+  pGroup->nextExecTime = gRealtimePipelineClockNs;
+  heapInsert(harness.context()->pMaxDelayHeap, &pGroup->heapNode);
+  pGroup->inMaxDelayHeap = true;
+
+  SSTriggerWalProgress* pProgress = static_cast<SSTriggerWalProgress*>(
+      tSimpleHashGet(harness.context()->pReaderWalProgress, &RealtimePipelineHarness::kVgId,
+                     sizeof(RealtimePipelineHarness::kVgId)));
+  ASSERT_NE(nullptr, pProgress);
+  const int32_t savedPendingPulls = pProgress->pendingPulls;
+  pProgress->pendingPulls = TMAX(savedPendingPulls, 0) + 1;
+
+  {
+    ScopedTimeAlignCalcMaxWindows dispatchLimit(1);
+    ScopedStreamPendingParamLimit pendingLimit(1);
+    ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+    if (harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE) > 0) {
+      ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+    }
+  }
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(STRIGGER_CONTEXT_FETCH_META, harness.context()->status);
+  EXPECT_GT(pGroup->nestedPendingParamCount, 0);
+  pProgress->pendingPulls = savedPendingPulls;
+
+  harness.cleanupCalcAttemptTransport(0);
+}
+
+TEST_F(StreamTriggerTaskTest, NestedInFlightGroupDoesNotHideOtherLeafDeadline) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 1000, 3, false));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1000, 1015, 1030, 1045}, {2, 3, 4, 5}, 3},
+                                  {43, 1002, {2000, 2001}, {4, 5}, 2}}));
+  // Establish the in-flight group from an independent eligibility rule; the request cap
+  // only bounds that group's request.
+  harness.task()->lowLatencyCalc = true;
+  if (harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE) > 0) {
+    ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  }
+  SSTriggerRealtimeGroup* pGroupA = harness.group(42);
+  SSTriggerRealtimeGroup* pGroupB = harness.group(43);
+  ASSERT_NE(nullptr, pGroupA);
+  ASSERT_NE(nullptr, pGroupB);
+  ASSERT_NE(nullptr, pGroupA->pWindowChain);
+  ASSERT_NE(nullptr, pGroupB->pWindowChain);
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(42, harness.calcAttempt(0)->decoded.gid);
+  ASSERT_GT(pGroupA->nestedPendingParamCount, 0);
+  EXPECT_EQ(0, pGroupB->nestedPendingParamCount);
+  harness.task()->lowLatencyCalc = false;
+
+  stWindowChainRearmDelayClocks(pGroupB->pWindowChain, 0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTestRealtimeGroupUpdateExecTime(pGroupB, gRealtimePipelineClockNs, false));
+  const int64_t deadlineB = stWindowChainNextDelayDeadline(pGroupB->pWindowChain);
+  const int64_t deadlineA = stWindowChainNextDelayDeadline(pGroupA->pWindowChain);
+  ASSERT_GT(deadlineA, deadlineB);
+
+  if (pGroupA->inMaxDelayHeap) {
+    heapRemove(harness.context()->pMaxDelayHeap, &pGroupA->heapNode);
+    pGroupA->inMaxDelayHeap = false;
+  }
+  pGroupA->nextExecTime = deadlineB - 1;
+  heapInsert(harness.context()->pMaxDelayHeap, &pGroupA->heapNode);
+  pGroupA->inMaxDelayHeap = true;
+  if (pGroupA->nestedCalcIndexed) {
+    heapRemove(harness.context()->pNestedCalcHeap, &pGroupA->nestedCalcHeapNode);
+    pGroupA->nestedCalcIndexed = false;
+  }
+  pGroupA->nestedCalcDeadline = deadlineB - 1;
+  heapInsert(harness.context()->pNestedCalcHeap, &pGroupA->nestedCalcHeapNode);
+  pGroupA->nestedCalcIndexed = true;
+  if (pGroupB->inMaxDelayHeap) {
+    heapRemove(harness.context()->pMaxDelayHeap, &pGroupB->heapNode);
+    pGroupB->inMaxDelayHeap = false;
+  }
+  pGroupB->nextExecTime = deadlineB;
+  heapInsert(harness.context()->pMaxDelayHeap, &pGroupB->heapNode);
+  pGroupB->inMaxDelayHeap = true;
+
+  gRealtimePipelineClockNs = deadlineB;
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  if (harness.calcAttemptCount() == 1) {
+    ASSERT_GT(harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE), 0);
+    ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  }
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  EXPECT_EQ(43, harness.calcAttempt(1)->decoded.gid);
+  EXPECT_GT(pipelineCalcRequestParamCount(&harness.calcAttempt(1)->decoded), 0);
+  EXPECT_GT(pGroupA->nestedPendingParamCount, 0);
+
+  for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) harness.cleanupCalcAttemptTransport(i);
+}
+
+static int32_t compareTestNestedCalcGroups(const HeapNode* lhs, const HeapNode* rhs) {
+  auto* lhsGroup = TCONTAINER_OF(lhs, SSTriggerRealtimeGroup, nestedCalcHeapNode);
+  auto* rhsGroup = TCONTAINER_OF(rhs, SSTriggerRealtimeGroup, nestedCalcHeapNode);
+  if (lhsGroup->nestedCalcDeadline != rhsGroup->nestedCalcDeadline) {
+    return lhsGroup->nestedCalcDeadline < rhsGroup->nestedCalcDeadline;
+  }
+  return lhsGroup->gid < rhsGroup->gid;
+}
+
+TEST(StreamTimeAlignCalcBatchTest, NestedBusyGroupRearmsNextFutureGroupWake) {
+  ScopedTimeAlignCalcMaxWindows limit(2);
+  constexpr int64_t           nowNs = 100 * NANOSECOND_PER_MSEC;
+  constexpr int64_t           calcDeadlineNs = nowNs + 10 * NANOSECOND_PER_MSEC;
+  constexpr int64_t           leafDeadlineNs = nowNs + 5 * NANOSECOND_PER_MSEC;
+  constexpr int64_t           sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN | STREAM_OPTION_NESTED_WINDOW_PLAN;
+  task.lowLatencyCalc = false;
+  task.task.streamId = 0x900;
+  task.task.taskId = 0x901;
+  ScopedTriggerSessionWaitCleanup waitCleanup(&task, sessionId);
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(task.runnerList, nullptr);
+  taosInitRWLatch(&task.calcPoolLock);
+  task.pGroupRunning = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  ASSERT_NE(task.pGroupRunning, nullptr);
+  int64_t                runningKey[2] = {sessionId, 42};
+  SSTriggerGroupRunning  running = {};
+  running.runningRequests = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(task.pGroupRunning, runningKey, sizeof(runningKey), &running, sizeof(running)));
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  context.sessionId = sessionId;
+  context.pNestedCalcHeap = heapCreate(compareTestNestedCalcGroups);
+  context.pMaxDelayHeap = heapCreate(compareRealtimeMaxDelayGroups);
+  ASSERT_NE(context.pNestedCalcHeap, nullptr);
+  ASSERT_NE(context.pMaxDelayHeap, nullptr);
+  SSTriggerRealtimeGroup groupA = {};
+  groupA.pContext = &context;
+  groupA.gid = 42;
+  groupA.nestedPendingParamCount = 1;
+  groupA.nestedCalcDeadline = nowNs;
+  groupA.nextExecTime = nowNs;
+  groupA.nestedCalcIndexed = true;
+  groupA.inMaxDelayHeap = true;
+  heapInsert(context.pNestedCalcHeap, &groupA.nestedCalcHeapNode);
+  heapInsert(context.pMaxDelayHeap, &groupA.heapNode);
+  SSTriggerRealtimeGroup groupB = {};
+  groupB.pContext = &context;
+  groupB.gid = 43;
+  groupB.nestedPendingParamCount = 1;
+  groupB.nestedCalcDeadline = calcDeadlineNs;
+  groupB.nestedCalcIndexed = true;
+  heapInsert(context.pNestedCalcHeap, &groupB.nestedCalcHeapNode);
+  SSTriggerRealtimeGroup groupC = {};
+  groupC.pContext = &context;
+  groupC.gid = 44;
+  groupC.nextExecTime = leafDeadlineNs;
+  groupC.inMaxDelayHeap = true;
+  heapInsert(context.pMaxDelayHeap, &groupC.heapNode);
+  context.nestedPendingParamCount = 2;
+
+  gRealtimePipelineWaitStreamId = task.task.streamId;
+  gRealtimePipelineWaitTaskId = task.task.taskId;
+  gRealtimePipelineWaitSessionId = sessionId;
+  gRealtimePipelineWaitCaptureCount = 0;
+  gRealtimePipelineWaitCaptured = false;
+  gRealtimePipelineWaitInfo = {};
+  Stub waitListStub;
+  waitListStub.set(tdListAppend, captureRealtimePipelineWaitAppend);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeContextDispatchNestedCalc(&context, nowNs));
+  EXPECT_TRUE(groupA.nestedCalcIndexed);
+  EXPECT_TRUE(groupA.inMaxDelayHeap);
+  EXPECT_TRUE(groupB.nestedCalcIndexed);
+  EXPECT_TRUE(groupC.inMaxDelayHeap);
+  EXPECT_EQ(2U, heapSize(context.pNestedCalcHeap));
+  EXPECT_EQ(2U, heapSize(context.pMaxDelayHeap));
+  EXPECT_TRUE(gRealtimePipelineWaitCaptured);
+  EXPECT_EQ(leafDeadlineNs, gRealtimePipelineWaitInfo.resumeTime);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeContextDispatchNestedCalc(&context, nowNs));
+  EXPECT_EQ(2U, heapSize(context.pNestedCalcHeap));
+  EXPECT_EQ(2U, heapSize(context.pMaxDelayHeap));
+  EXPECT_EQ(1, gRealtimePipelineWaitCaptureCount);
+  EXPECT_EQ(leafDeadlineNs, gRealtimePipelineWaitInfo.resumeTime);
+
+  heapDestroy(context.pNestedCalcHeap);
+  heapDestroy(context.pMaxDelayHeap);
+  tSimpleHashCleanup(task.pGroupRunning);
+  taosArrayDestroy(task.runnerList);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, BatchLimitDoesNotBypassFutureNestedDeadline) {
+  ScopedTimeAlignCalcMaxWindows configured(2);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  constexpr int64_t              now = 100 * NANOSECOND_PER_MSEC;
+  constexpr int64_t              deadline = now + 10 * NANOSECOND_PER_MSEC;
+  constexpr int64_t              sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+  SStreamTriggerTask             task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN | STREAM_OPTION_NESTED_WINDOW_PLAN;
+  task.task.streamId = 0x902;
+  task.task.taskId = 0x903;
+  ScopedTriggerSessionWaitCleanup waitCleanup(&task, sessionId);
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(task.runnerList, nullptr);
+  taosInitRWLatch(&task.calcPoolLock);
+  task.pGroupRunning = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  ASSERT_NE(task.pGroupRunning, nullptr);
+  SSTriggerGroupRunning running = {};
+  running.runningRequests = 1;
+  int64_t runningKey[2] = {sessionId, 42};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(task.pGroupRunning, runningKey, sizeof(runningKey), &running, sizeof(running)));
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  context.sessionId = sessionId;
+  context.pNestedCalcHeap = heapCreate(compareTestNestedCalcGroups);
+  ASSERT_NE(context.pNestedCalcHeap, nullptr);
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  group.nestedPendingParamCount = 2;
+  group.nestedCalcDeadline = deadline;
+  group.nestedCalcIndexed = true;
+  heapInsert(context.pNestedCalcHeap, &group.nestedCalcHeapNode);
+  context.nestedPendingParamCount = 2;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeContextDispatchNestedCalc(&context, now));
+  EXPECT_EQ(STRIGGER_CONTEXT_FETCH_META, context.status);
+  EXPECT_TRUE(group.nestedCalcIndexed);
+  EXPECT_EQ(1U, heapSize(context.pNestedCalcHeap));
+
+  heapDestroy(context.pNestedCalcHeap);
+  tSimpleHashCleanup(task.pGroupRunning);
+  taosArrayDestroy(task.runnerList);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, NonWalPagePullPreservesProtocolStatus) {
+  SStreamTriggerTask       task = {};
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  context.pReaderWalProgress = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  ASSERT_NE(nullptr, context.pReaderWalProgress);
+  const int32_t         vgId = 7;
+  SSTriggerWalProgress progress = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(context.pReaderWalProgress, &vgId, sizeof(vgId), &progress, sizeof(progress)));
+  auto* pProgress =
+      static_cast<SSTriggerWalProgress*>(tSimpleHashGet(context.pReaderWalProgress, &vgId, sizeof(vgId)));
+  ASSERT_NE(nullptr, pProgress);
+
+  struct PullCase {
+    ESTriggerPullType type;
+    bool              nonWalPage;
+    ESTriggerContextStatus status;
+  };
+  const PullCase pageCases[] = {
+      {STRIGGER_PULL_WAL_META_NEW, false, STRIGGER_CONTEXT_CHECK_CONDITION},
+      {STRIGGER_PULL_WAL_META_DATA_NEW, false, STRIGGER_CONTEXT_CHECK_CONDITION},
+      {STRIGGER_PULL_WAL_DATA_NEW, false, STRIGGER_CONTEXT_CHECK_CONDITION},
+  };
+  for (const PullCase& pull : pageCases) {
+    pProgress->pendingPulls = 1;
+    pProgress->pullType = pull.type;
+    context.status = pull.status;
+    EXPECT_FALSE(stTestRealtimeContextHasPendingNonWalPagePulls(&context));
+    EXPECT_TRUE(stTestRealtimeContextMayBypassPendingWalPull(&context, true));
+    EXPECT_FALSE(stTestRealtimeContextMayBypassPendingWalPull(&context, false));
+    EXPECT_EQ(STRIGGER_CONTEXT_FETCH_META, stTestRealtimeContextCalcWaitStatus(&context));
+  }
+
+  const PullCase nonPageCases[] = {
+      {STRIGGER_PULL_VTABLE_PSEUDO_COL, true, STRIGGER_CONTEXT_CHECK_CONDITION},
+      {STRIGGER_PULL_GROUP_COL_VALUE, true, STRIGGER_CONTEXT_SEND_CALC_REQ},
+      {STRIGGER_PULL_WAL_CALC_DATA_NEW, true, STRIGGER_CONTEXT_SEND_CALC_REQ},
+      {STRIGGER_PULL_LAST_TS, true, STRIGGER_CONTEXT_DETERMINE_BOUND},
+  };
+  for (const PullCase& pull : nonPageCases) {
+    pProgress->pendingPulls = 1;
+    pProgress->pullType = pull.type;
+    context.status = pull.status;
+    EXPECT_EQ(pull.nonWalPage, stTestRealtimeContextHasPendingNonWalPagePulls(&context));
+    EXPECT_FALSE(stTestRealtimeContextMayBypassPendingWalPull(&context, true));
+    EXPECT_EQ(pull.status, stTestRealtimeContextCalcWaitStatus(&context));
+  }
+
+  pProgress->pendingPulls = 0;
+  context.status = STRIGGER_CONTEXT_IDLE;
+  EXPECT_FALSE(stTestRealtimeContextHasPendingNonWalPagePulls(&context));
+  EXPECT_EQ(STRIGGER_CONTEXT_ACQUIRE_REQUEST, stTestRealtimeContextCalcWaitStatus(&context));
+  tSimpleHashCleanup(context.pReaderWalProgress);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, GlobalBacklogDoesNotMakeEmptyGroupDue) {
+  SStreamTriggerTask task = {};
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  context.calcParamPool.size = tsStreamTriggerMaxPendingParams;
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.nextExecTime = 2 * NANOSECOND_PER_SEC;
+
+  EXPECT_FALSE(stTestRealtimeContextCalcGroupIsDue(&context, &group, NANOSECOND_PER_SEC));
+  group.pPendingCalcParams.neles = 1;
+  EXPECT_TRUE(stTestRealtimeContextCalcGroupIsDue(&context, &group, NANOSECOND_PER_SEC));
+}
+
+TEST(StreamTimeAlignCalcBatchTest, PartitionRowsDoesNotBypassPendingWalPagePull) {
+  SStreamTriggerTask       task = {};
+  SSTriggerRealtimeContext context = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.placeHolderBitmap = PLACE_HOLDER_PARTITION_ROWS;
+  context.pTask = &task;
+  context.pReaderWalProgress = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  ASSERT_NE(nullptr, context.pReaderWalProgress);
+  const int32_t         vgId = 7;
+  SSTriggerWalProgress progress = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(context.pReaderWalProgress, &vgId, sizeof(vgId), &progress, sizeof(progress)));
+  auto* pProgress =
+      static_cast<SSTriggerWalProgress*>(tSimpleHashGet(context.pReaderWalProgress, &vgId, sizeof(vgId)));
+  ASSERT_NE(nullptr, pProgress);
+
+  for (const ESTriggerPullType pullType :
+       {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW, STRIGGER_PULL_WAL_DATA_NEW}) {
+    pProgress->pendingPulls = 1;
+    pProgress->pullType = pullType;
+    EXPECT_FALSE(stTestRealtimeContextMayBypassPendingWalPull(&context, true));
+    task.placeHolderBitmap = 0;
+    task.maxDelayNs = NANOSECOND_PER_SEC;
+    EXPECT_TRUE(stTestRealtimeContextMayBypassPendingWalPull(&context, true));
+    task.maxDelayNs = 0;
+    EXPECT_TRUE(stTestRealtimeContextMayBypassPendingWalPull(&context, true));
+    task.placeHolderBitmap = PLACE_HOLDER_PARTITION_ROWS;
+  }
+
+  tSimpleHashCleanup(context.pReaderWalProgress);
+}
+
+TEST_F(StreamTriggerTaskTest, NestedDispatchUsesFrozenRequestBatchLimit) {
+  ScopedTimeAlignCalcMaxWindows limit(2);
+  ScopedStreamBatchRequestWait   batchWait(10);
+  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3, false));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  Stub clockStub;
+  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 3);
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3}}));
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  ASSERT_TRUE(harness.appendPendingNestedEvents(42, 2, 3000));
+  SSTriggerRealtimeGroup* pGroup = harness.group(42);
+  ASSERT_NE(nullptr, pGroup);
+  ASSERT_GE(pGroup->nestedPendingParamCount, 2);
+
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 2);
+  SSTriggerCalcRequest* pReq = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAcquireRequest(harness.task(), harness.context()->sessionId, 42, &pReq));
+  ASSERT_NE(nullptr, pReq);
+  EXPECT_EQ(2, pReq->calcBatchLimit);
+  SSTriggerGroupCalcInfo* pGroupCalc = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTestTriggerTaskInitCalcRequestGroup(pReq, 42, pReq->createTable, &pGroupCalc));
+  pReq->pContextPolicy = static_cast<SStreamContextPolicy*>(taosMemoryCalloc(1, sizeof(*pReq->pContextPolicy)));
+  ASSERT_NE(nullptr, pReq->pContextPolicy);
+  pReq->pContextPolicy->pEntries = taosArrayInit(1, sizeof(SStreamContextPolicyEntry));
+  ASSERT_NE(nullptr, pReq->pContextPolicy->pEntries);
+  harness.context()->pCalcReq = pReq;
+
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, 1);
+  gRealtimePipelineClockNs =
+      (std::max)(gRealtimePipelineClockNs, pGroup->nestedCalcDeadline) + NANOSECOND_PER_MSEC;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTestRealtimeContextDispatchNestedCalc(harness.context(), gRealtimePipelineClockNs));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(42, harness.calcAttempt(0)->decoded.gid);
+  EXPECT_EQ(2, pipelineCalcRequestParamCount(&harness.calcAttempt(0)->decoded));
+}
+
+TEST(StreamTimeAlignCalcBatchTest, HistoryAppendRespectsBatchLimit) {
+  SObjPool pool = {};
+  ASSERT_EQ(taosObjPoolInit(&pool, 8, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  SObjList pending = {};
+  ASSERT_EQ(taosObjListInit(&pending, &pool), TSDB_CODE_SUCCESS);
+  for (int64_t timestamp : {INT64_C(10), INT64_C(11), INT64_C(12), INT64_C(13), INT64_C(14)}) {
+    SSTriggerCalcParam param = {};
+    param.wstart = timestamp;
+    param.wend = timestamp;
+    ASSERT_EQ(taosObjListAppend(&pending, &param), TSDB_CODE_SUCCESS);
+  }
+
+  int32_t appended = 0;
+  ASSERT_EQ(stTestHistoryGroupAppendPendingCalc(&pending, 2, &appended), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(2, appended);
+  ASSERT_EQ(3, pending.neles);
+  EXPECT_EQ(12, static_cast<const SSTriggerCalcParam*>(taosObjListGetHead(&pending))->wstart);
+
+  taosObjPoolDestroy(&pool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, MaxDelayDrainsOverflowBeforeTheNextInputRound) {
+  for (bool grouped : {false, true}) {
+    SCOPED_TRACE(grouped);
+    ScopedTimeAlignCalcMaxWindows limit(1);
+    ScopedWalCheckpointClock     clock;
+    clock.set(3 * NANOSECOND_PER_SEC);
+
+    SObjPool windowPool = {};
+    SObjPool calcPool = {};
+    SObjList windows = {};
+    SObjList pendingCalc = {};
+    SObjList pendingParCalc = {};
+    ASSERT_EQ(taosObjPoolInit(&windowPool, 4, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjPoolInit(&calcPool, 4, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjListInit(&windows, &windowPool), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjListInit(&pendingCalc, &calcPool), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjListInit(&pendingParCalc, &calcPool), TSDB_CODE_SUCCESS);
+
+    SStreamTriggerTask task = {};
+    task.triggerType = STREAM_TRIGGER_COUNT;
+    task.windowCount = 3;
+    task.windowSliding = 1;
+    task.maxDelayNs = 3 * NANOSECOND_PER_SEC;
+    task.addOptions = STREAM_OPTION_TIME_ALIGN;
+    task.runnerList = taosArrayInit(0, sizeof(SStreamRunnerTarget));
+    ASSERT_NE(task.runnerList, nullptr);
+    SStreamTaskStats* stats = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, stTaskStatsCreate(STREAM_TRIGGER_TASK, 0, 0, 0, &stats));
+    task.pStats = stats;
+
+    SSTriggerRealtimeContext context = {};
+    context.pTask = &task;
+    context.pGroups = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+    context.pMaxDelayHeap = heapCreate(compareRealtimeMaxDelayGroups);
+    ASSERT_NE(nullptr, context.pGroups);
+    ASSERT_NE(nullptr, context.pMaxDelayHeap);
+    SSTriggerRealtimeGroup group = {};
+    group.pContext = &context;
+    group.gid = 42;
+    group.windows = windows;
+    group.pPendingCalcParams = pendingCalc;
+    group.pPendingParWinCalcParams = pendingParCalc;
+    SSTriggerRealtimeGroup* pGroup = &group;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              tSimpleHashPut(context.pGroups, &group.gid, sizeof(group.gid), &pGroup, POINTER_BYTES));
+
+    SSTriggerWindow firstWindow = {};
+    firstWindow.range.skey = 100;
+    firstWindow.range.ekey = 100;
+    SSTriggerWindow secondWindow = {};
+    secondWindow.range.skey = 200;
+    secondWindow.range.ekey = 200;
+    ASSERT_EQ(taosObjListAppend(&group.windows, &firstWindow), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(taosObjListAppend(&group.windows, &secondWindow), TSDB_CODE_SUCCESS);
+
+    SSTriggerCalcRequest request = {};
+    request.calcBatchLimit = 1;
+    request.params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+    request.groupColVals = taosArrayInit(0, sizeof(SStreamGroupValue));
+    ASSERT_NE(request.params, nullptr);
+    ASSERT_NE(request.groupColVals, nullptr);
+    context.pCalcReq = &request;
+
+    SSTriggerGroupCalcInfo groupCalc = {};
+    groupCalc.pParams = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+    ASSERT_NE(groupCalc.pParams, nullptr);
+
+    SArray* output = grouped ? groupCalc.pParams : request.params;
+    int32_t appended = 0;
+    int32_t code = grouped ? stTestRealtimeGroupAppendPendingCalc(&group, &groupCalc, 1, &appended)
+                           : stTestRealtimeGroupRetrievePendingCalc(&group);
+    ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+    if (grouped) EXPECT_EQ(1, appended);
+    ASSERT_EQ(taosArrayGetSize(output), 1);
+    EXPECT_EQ(100, static_cast<const SSTriggerCalcParam*>(taosArrayGet(output, 0))->wstart);
+    EXPECT_FALSE(group.hasMaxDelayRound);
+    EXPECT_EQ(1, group.pPendingCalcParams.neles);
+    EXPECT_TRUE(group.maxDelayAwaitingInput);
+
+    taosArrayClear(output);
+    clock.set(7 * NANOSECOND_PER_SEC);
+    appended = 0;
+    code = grouped ? stTestRealtimeGroupAppendPendingCalc(&group, &groupCalc, 1, &appended)
+                   : stTestRealtimeGroupRetrievePendingCalc(&group);
+    ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+    if (grouped) EXPECT_EQ(1, appended);
+    ASSERT_EQ(taosArrayGetSize(output), 1);
+    EXPECT_EQ(200, static_cast<const SSTriggerCalcParam*>(taosArrayGet(output, 0))->wstart);
+    EXPECT_FALSE(group.hasMaxDelayRound);
+    EXPECT_EQ(0, group.pPendingCalcParams.neles);
+    EXPECT_EQ(INT64_MAX, group.maxDelayInputBarrierDeadline);
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              stTestRealtimeContextReleaseMaxDelayInputBarrier(&context, 7 * NANOSECOND_PER_SEC));
+    clock.set(7 * NANOSECOND_PER_SEC);
+    taosArrayClear(output);
+    request.calcBatchLimit = 1;
+    appended = 0;
+    code = grouped ? stTestRealtimeGroupAppendPendingCalc(&group, &groupCalc, 1, &appended)
+                   : stTestRealtimeGroupRetrievePendingCalc(&group);
+    ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+    ASSERT_EQ(1, taosArrayGetSize(output));
+    EXPECT_EQ(100, static_cast<const SSTriggerCalcParam*>(taosArrayGet(output, 0))->wstart);
+    EXPECT_FALSE(group.hasMaxDelayRound);
+    EXPECT_EQ(1, group.pPendingCalcParams.neles);
+    SStreamTaskPeriodSnapshot snapshot = {};
+    bool                      rotated = false;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              stTaskStatsRotatePeriod(stats, STREAM_STATS_PERIOD_US, &snapshot, &rotated));
+    EXPECT_TRUE(rotated);
+    EXPECT_EQ(3U, snapshot.period.trigger.logicalWindowCount);
+
+    if (group.inMaxDelayHeap) heapRemove(context.pMaxDelayHeap, &group.heapNode);
+    heapDestroy(context.pMaxDelayHeap);
+    tSimpleHashCleanup(context.pGroups);
+    taosObjListClear(&group.windows);
+    taosObjListClear(&group.pPendingCalcParams);
+    taosObjListClear(&group.pPendingParWinCalcParams);
+    taosArrayDestroy(groupCalc.pGroupColVals);
+    taosArrayDestroy(groupCalc.pParams);
+    taosArrayDestroy(request.params);
+    taosArrayDestroy(request.groupColVals);
+    taosArrayDestroy(task.runnerList);
+    stTaskStatsDestroy(&stats);
+    taosObjPoolDestroy(&windowPool);
+    taosObjPoolDestroy(&calcPool);
+  }
+}
+
+TEST(StreamTimeAlignCalcBatchTest, OrdinaryLowLatencyKeepsEarlierMaxDelayDeadline) {
+  constexpr int64_t nowNs = 10 * NANOSECOND_PER_SEC;
+  ScopedTriggerClock clock(nowNs);
+
+  SObjPool windowPool = {};
+  SObjPool calcPool = {};
+  SObjList windows = {};
+  SObjList pendingCalc = {};
+  SObjList pendingParCalc = {};
+  ASSERT_EQ(taosObjPoolInit(&windowPool, 4, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&calcPool, 8, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&windows, &windowPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingCalc, &calcPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingParCalc, &calcPool), TSDB_CODE_SUCCESS);
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.windowCount = 3;
+  task.windowSliding = 1;
+  task.maxDelayNs = 3 * NANOSECOND_PER_SEC;
+  task.lowLatencyCalc = true;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(task.runnerList, nullptr);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(taosArrayPush(task.runnerList, &runner), nullptr);
+  SStreamTaskStats* stats = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTaskStatsCreate(STREAM_TRIGGER_TASK, 0, 0, 0, &stats));
+  task.pStats = stats;
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  group.windows = windows;
+  group.pPendingCalcParams = pendingCalc;
+  group.pPendingParWinCalcParams = pendingParCalc;
+
+  SSTriggerWindow window = {};
+  window.range.skey = 100;
+  window.range.ekey = 100;
+  ASSERT_EQ(taosObjListAppend(&group.windows, &window), TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < 3; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = 100 + i;
+    param.wend = 100 + i;
+    ASSERT_EQ(taosObjListAppend(&group.pPendingCalcParams, &param), TSDB_CODE_SUCCESS);
+  }
+
+  SSTriggerCalcRequest request = {};
+  request.calcBatchLimit = STREAM_CALC_REQ_MAX_WIN_NUM;
+  request.params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  request.groupColVals = taosArrayInit(0, sizeof(SStreamGroupValue));
+  ASSERT_NE(request.params, nullptr);
+  ASSERT_NE(request.groupColVals, nullptr);
+  context.pCalcReq = &request;
+
+  SSTriggerGroupCalcInfo groupCalc = {};
+  groupCalc.pParams = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(groupCalc.pParams, nullptr);
+
+  int32_t appended = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupAppendPendingCalc(&group, &groupCalc, 2, &appended));
+  EXPECT_EQ(2, appended);
+  EXPECT_EQ(1, group.pPendingCalcParams.neles);
+  EXPECT_EQ(3 * NANOSECOND_PER_SEC, group.nextExecTime);
+
+  taosObjListClear(&group.windows);
+  taosObjListClear(&group.pPendingCalcParams);
+  taosObjListClear(&group.pPendingParWinCalcParams);
+  taosArrayDestroyEx(groupCalc.pGroupColVals, tDestroySStreamGroupValue);
+  taosArrayDestroy(groupCalc.pParams);
+  taosArrayDestroy(request.params);
+  taosArrayDestroy(request.groupColVals);
+  taosArrayDestroy(task.runnerList);
+  stTaskStatsDestroy(&stats);
+  taosObjPoolDestroy(&windowPool);
+  taosObjPoolDestroy(&calcPool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, MaxDelayRoundUsesDispatchThrough) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  constexpr int64_t           nowNs = 6 * NANOSECOND_PER_SEC;
+  constexpr int64_t           dispatchThrough = 3 * NANOSECOND_PER_SEC;
+  ScopedTriggerClock          clock(nowNs);
+
+  SObjPool windowPool = {};
+  SObjPool calcPool = {};
+  SObjList windows = {};
+  SObjList pendingCalc = {};
+  SObjList pendingParCalc = {};
+  ASSERT_EQ(taosObjPoolInit(&windowPool, 4, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&calcPool, 4, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&windows, &windowPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingCalc, &calcPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingParCalc, &calcPool), TSDB_CODE_SUCCESS);
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.windowCount = 3;
+  task.windowSliding = 1;
+  task.maxDelayNs = 3 * NANOSECOND_PER_SEC;
+  task.lowLatencyCalc = true;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(task.runnerList, nullptr);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(taosArrayPush(task.runnerList, &runner), nullptr);
+  SStreamTaskStats* stats = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTaskStatsCreate(STREAM_TRIGGER_TASK, 0, 0, 0, &stats));
+  task.pStats = stats;
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  context.pGroups = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  context.pMaxDelayHeap = heapCreate(compareRealtimeMaxDelayGroups);
+  ASSERT_NE(nullptr, context.pGroups);
+  ASSERT_NE(nullptr, context.pMaxDelayHeap);
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  group.windows = windows;
+  group.pPendingCalcParams = pendingCalc;
+  group.pPendingParWinCalcParams = pendingParCalc;
+  SSTriggerRealtimeGroup* pGroup = &group;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(context.pGroups, &group.gid, sizeof(group.gid), &pGroup, POINTER_BYTES));
+
+  for (int64_t timestamp : {INT64_C(100), INT64_C(200)}) {
+    SSTriggerWindow window = {};
+    window.range.skey = timestamp;
+    window.range.ekey = timestamp;
+    if (timestamp == 200) window.prevProcTime = NANOSECOND_PER_SEC;
+    ASSERT_EQ(taosObjListAppend(&group.windows, &window), TSDB_CODE_SUCCESS);
+  }
+
+  SSTriggerCalcRequest request = {};
+  request.calcBatchLimit = 1;
+  request.params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  request.groupColVals = taosArrayInit(0, sizeof(SStreamGroupValue));
+  ASSERT_NE(request.params, nullptr);
+  ASSERT_NE(request.groupColVals, nullptr);
+  context.pCalcReq = &request;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalcAt(&group, dispatchThrough));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_FALSE(group.hasMaxDelayRound);
+  EXPECT_EQ(1, group.pPendingCalcParams.neles);
+  EXPECT_EQ(nowNs, group.nextExecTime);
+  EXPECT_TRUE(group.maxDelayAwaitingInput);
+  EXPECT_EQ(9 * NANOSECOND_PER_SEC, group.maxDelayInputBarrierDeadline);
+  EXPECT_EQ(1, context.maxDelayAwaitingInputCount);
+  const auto* pParam = static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0));
+  ASSERT_NE(nullptr, pParam);
+  EXPECT_EQ(nowNs, pParam->triggerTime);
+
+  clock.Set(NANOSECOND_PER_SEC);
+  taosArrayClear(request.params);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalcAt(&group, NANOSECOND_PER_SEC));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_FALSE(group.hasMaxDelayRound);
+  EXPECT_TRUE(group.maxDelayAwaitingInput);
+  EXPECT_EQ(0, group.pPendingCalcParams.neles);
+  EXPECT_EQ(9 * NANOSECOND_PER_SEC, group.nextExecTime);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeContextReleaseMaxDelayInputBarrier(&context, dispatchThrough));
+  EXPECT_FALSE(group.maxDelayAwaitingInput);
+  EXPECT_EQ(0, context.maxDelayAwaitingInputCount);
+  EXPECT_TRUE(group.inMaxDelayHeap);
+  EXPECT_EQ(9 * NANOSECOND_PER_SEC, group.nextExecTime);
+
+  if (group.inMaxDelayHeap) heapRemove(context.pMaxDelayHeap, &group.heapNode);
+  heapDestroy(context.pMaxDelayHeap);
+  tSimpleHashCleanup(context.pGroups);
+  taosObjListClear(&group.windows);
+  taosObjListClear(&group.pPendingCalcParams);
+  taosObjListClear(&group.pPendingParWinCalcParams);
+  taosArrayDestroy(request.params);
+  taosArrayDestroy(request.groupColVals);
+  taosArrayDestroy(task.runnerList);
+  stTaskStatsDestroy(&stats);
+  taosObjPoolDestroy(&windowPool);
+  taosObjPoolDestroy(&calcPool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, OrdinaryMaxDelayUsesRetrieveClock) {
+  constexpr int64_t nowNs = 6 * NANOSECOND_PER_SEC;
+  ScopedTriggerClock clock(nowNs);
+  SObjPool windowPool = {};
+  SObjPool calcPool = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjPoolInit(&windowPool, 4, sizeof(SSTriggerWindow)));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjPoolInit(&calcPool, 4, sizeof(SSTriggerCalcParam)));
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.windowCount = 3;
+  task.windowSliding = 1;
+  task.maxDelayNs = 3 * NANOSECOND_PER_SEC;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(nullptr, task.runnerList);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(nullptr, taosArrayPush(task.runnerList, &runner));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTaskStatsCreate(STREAM_TRIGGER_TASK, 0, 0, 0, &task.pStats));
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListInit(&group.windows, &windowPool));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListInit(&group.pPendingCalcParams, &calcPool));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListInit(&group.pPendingParWinCalcParams, &calcPool));
+  for (int32_t i = 0; i < 2; ++i) {
+    SSTriggerWindow window = {};
+    window.range.skey = 100 + i * 100;
+    window.range.ekey = window.range.skey;
+    window.prevProcTime = i * 2 * NANOSECOND_PER_SEC;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListAppend(&group.windows, &window));
+  }
+
+  SSTriggerCalcRequest request = {};
+  request.calcBatchLimit = 4;
+  request.params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  request.groupColVals = taosArrayInit(0, sizeof(SStreamGroupValue));
+  ASSERT_NE(nullptr, request.params);
+  ASSERT_NE(nullptr, request.groupColVals);
+  context.pCalcReq = &request;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTestRealtimeGroupRetrievePendingCalcAt(&group, 3 * NANOSECOND_PER_SEC));
+  ASSERT_EQ(2, taosArrayGetSize(request.params));
+  EXPECT_EQ(100, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0))->wstart);
+  EXPECT_EQ(200, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 1))->wstart);
+  EXPECT_FALSE(group.hasMaxDelayRound);
+  EXPECT_FALSE(group.maxDelayAwaitingInput);
+
+  taosObjListClear(&group.windows);
+  taosObjListClear(&group.pPendingCalcParams);
+  taosObjListClear(&group.pPendingParWinCalcParams);
+  taosArrayDestroy(request.params);
+  taosArrayDestroy(request.groupColVals);
+  stTaskStatsDestroy(&task.pStats);
+  taosArrayDestroy(task.runnerList);
+  taosObjPoolDestroy(&windowPool);
+  taosObjPoolDestroy(&calcPool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, MaxDelayInputBarrierKeepsUnfiredWindowDeadline) {
+  constexpr int64_t nowNs = 10 * NANOSECOND_PER_SEC;
+  ScopedTriggerClock clock(nowNs);
+  SObjPool windowPool = {};
+  SObjPool calcPool = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjPoolInit(&windowPool, 4, sizeof(SSTriggerWindow)));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjPoolInit(&calcPool, 4, sizeof(SSTriggerCalcParam)));
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.windowCount = 3;
+  task.windowSliding = 1;
+  task.maxDelayNs = 10 * NANOSECOND_PER_SEC;
+  task.lowLatencyCalc = true;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(nullptr, task.runnerList);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(nullptr, taosArrayPush(task.runnerList, &runner));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTaskStatsCreate(STREAM_TRIGGER_TASK, 0, 0, 0, &task.pStats));
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListInit(&group.windows, &windowPool));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListInit(&group.pPendingCalcParams, &calcPool));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListInit(&group.pPendingParWinCalcParams, &calcPool));
+  for (int32_t i = 0; i < 2; ++i) {
+    SSTriggerWindow window = {};
+    window.range.skey = 100 + i * 100;
+    window.range.ekey = window.range.skey;
+    window.prevProcTime = i * 2 * NANOSECOND_PER_SEC;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListAppend(&group.windows, &window));
+  }
+
+  SSTriggerCalcRequest request = {};
+  request.calcBatchLimit = 1;
+  request.params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  request.groupColVals = taosArrayInit(0, sizeof(SStreamGroupValue));
+  ASSERT_NE(nullptr, request.params);
+  ASSERT_NE(nullptr, request.groupColVals);
+  context.pCalcReq = &request;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalc(&group));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_EQ(100, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0))->wstart);
+  EXPECT_TRUE(group.maxDelayAwaitingInput);
+  EXPECT_EQ(12 * NANOSECOND_PER_SEC, group.maxDelayInputBarrierDeadline);
+  EXPECT_EQ(12 * NANOSECOND_PER_SEC, group.nextExecTime);
+
+  clock.Set(12 * NANOSECOND_PER_SEC);
+  taosArrayClear(request.params);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalc(&group));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_EQ(200, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0))->wstart);
+  EXPECT_EQ(20 * NANOSECOND_PER_SEC, group.maxDelayInputBarrierDeadline);
+  EXPECT_EQ(20 * NANOSECOND_PER_SEC, group.nextExecTime);
+
+  taosObjListClear(&group.windows);
+  taosObjListClear(&group.pPendingCalcParams);
+  taosObjListClear(&group.pPendingParWinCalcParams);
+  taosArrayDestroy(request.params);
+  taosArrayDestroy(request.groupColVals);
+  stTaskStatsDestroy(&task.pStats);
+  taosArrayDestroy(task.runnerList);
+  taosObjPoolDestroy(&windowPool);
+  taosObjPoolDestroy(&calcPool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, FullRequestDoesNotScanMaxDelayWhileRepairPending) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  constexpr int64_t           nowNs = 1 * NANOSECOND_PER_SEC;
+  ScopedTriggerClock          clock(nowNs);
+
+  SObjPool windowPool = {};
+  SObjPool calcPool = {};
+  SObjList windows = {};
+  SObjList pendingCalc = {};
+  SObjList pendingParCalc = {};
+  ASSERT_EQ(taosObjPoolInit(&windowPool, 4, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&calcPool, 4, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&windows, &windowPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingCalc, &calcPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingParCalc, &calcPool), TSDB_CODE_SUCCESS);
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.windowCount = 3;
+  task.windowSliding = 1;
+  task.maxDelayNs = 3 * NANOSECOND_PER_SEC;
+  task.placeHolderBitmap = PLACE_HOLDER_PREV_WSTART;
+  task.lowLatencyCalc = true;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(task.runnerList, nullptr);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(taosArrayPush(task.runnerList, &runner), nullptr);
+  SStreamTaskStats* stats = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTaskStatsCreate(STREAM_TRIGGER_TASK, 0, 0, 0, &stats));
+  task.pStats = stats;
+  taosInitRWLatch(&task.calcPoolLock);
+  taosInitRWLatch(&task.prevWindowUpdateLock);
+  task.pGroupRunning = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  ASSERT_NE(task.pGroupRunning, nullptr);
+  int64_t               runningKey[2] = {STREAM_TRIGGER_REALTIME_SESSIONID, 42};
+  SSTriggerGroupRunning running = {};
+  running.pendingOpenRepairs = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(task.pGroupRunning, runningKey, sizeof(runningKey), &running, sizeof(running)));
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  group.windows = windows;
+  group.pPendingCalcParams = pendingCalc;
+  group.pPendingParWinCalcParams = pendingParCalc;
+
+  SSTriggerWindow window = {};
+  window.range.skey = 100;
+  window.range.ekey = 100;
+  window.wrownum = 1;
+  ASSERT_EQ(taosObjListAppend(&group.windows, &window), TSDB_CODE_SUCCESS);
+  SSTriggerWindow secondWindow = {};
+  secondWindow.range.skey = 200;
+  secondWindow.range.ekey = 200;
+  secondWindow.wrownum = 1;
+  ASSERT_EQ(taosObjListAppend(&group.windows, &secondWindow), TSDB_CODE_SUCCESS);
+
+  SSTriggerCalcRequest request = {};
+  request.calcBatchLimit = 1;
+  request.params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  request.groupColVals = taosArrayInit(0, sizeof(SStreamGroupValue));
+  ASSERT_NE(request.params, nullptr);
+  ASSERT_NE(request.groupColVals, nullptr);
+  SSTriggerCalcParam filedParam = {};
+  ASSERT_NE(taosArrayPush(request.params, &filedParam), nullptr);
+  context.pCalcReq = &request;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalcAt(&group, nowNs));
+  const SSTriggerWindow* pWindow = static_cast<const SSTriggerWindow*>(taosObjListGetHead(&group.windows));
+  ASSERT_NE(nullptr, pWindow);
+  EXPECT_EQ(0, pWindow->prevProcTime);
+  EXPECT_FALSE(group.hasMaxDelayRound);
+  EXPECT_EQ(3 * NANOSECOND_PER_SEC, group.nextExecTime);
+  EXPECT_TRUE(group.maxDelayScanValid);
+  EXPECT_EQ(3 * NANOSECOND_PER_SEC, group.maxDelayScanEarliest);
+
+  clock.Set(4 * NANOSECOND_PER_SEC);
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTestRealtimeGroupRetrievePendingCalcAt(&group, 4 * NANOSECOND_PER_SEC));
+  EXPECT_EQ(0, pWindow->prevProcTime);
+  EXPECT_TRUE(group.maxDelayRepairDue);
+  EXPECT_FALSE(group.hasMaxDelayRound);
+  ASSERT_NE(nullptr, group.pMaxDelayRepairWindows);
+  EXPECT_EQ(2, taosArrayGetSize(group.pMaxDelayRepairWindows));
+  EXPECT_EQ(0, group.nextExecTime);
+
+  context.pGroups = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(nullptr, context.pGroups);
+  SSTriggerRealtimeGroup* pGroup = &group;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(context.pGroups, &group.gid, sizeof(group.gid), &pGroup, POINTER_BYTES));
+  task.pRealtimeContext = &context;
+  context.pMaxDelayHeap = heapCreate(compareRealtimeMaxDelayGroups);
+  ASSERT_NE(nullptr, context.pMaxDelayHeap);
+
+  // New input may close and remove the live window before the repair finishes.
+  taosObjListClear(&group.windows);
+  group.hasClosedWindow = true;
+  group.prevWindow = {};
+  group.prevWindow.skey = 1;
+  group.prevWindow.ekey = 2;
+  SSTriggerCalcParam finalClose = {};
+  finalClose.wstart = 200;
+  finalClose.wend = 201;
+  finalClose.wrownum = 2;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListAppend(&group.pPendingCalcParams, &finalClose));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestTriggerTaskApplyCompleteOpenRepair(&task, group.gid));
+  ASSERT_EQ(3, group.pPendingCalcParams.neles);
+  const auto* repaired = static_cast<const SSTriggerCalcParam*>(taosObjListGetHead(&group.pPendingCalcParams));
+  ASSERT_NE(nullptr, repaired);
+  EXPECT_EQ(100, repaired->wstart);
+  EXPECT_EQ(1, repaired->wrownum);
+  EXPECT_TRUE(repaired->hasPrevWindow);
+  EXPECT_EQ(1, repaired->prevWstart);
+  SObjListIter repairedIter = {};
+  taosObjListInitIter(&group.pPendingCalcParams, &repairedIter, TOBJLIST_ITER_FORWARD);
+  ASSERT_NE(nullptr, taosObjListIterNext(&repairedIter));
+  const auto* secondRepair = static_cast<const SSTriggerCalcParam*>(taosObjListIterNext(&repairedIter));
+  const auto* queuedClose = static_cast<const SSTriggerCalcParam*>(taosObjListIterNext(&repairedIter));
+  ASSERT_NE(nullptr, secondRepair);
+  ASSERT_NE(nullptr, queuedClose);
+  EXPECT_EQ(200, secondRepair->wstart);
+  EXPECT_EQ(1, secondRepair->wrownum);
+  EXPECT_EQ(2, queuedClose->wrownum);
+  EXPECT_FALSE(group.maxDelayRepairDue);
+  EXPECT_TRUE(group.inMaxDelayHeap);
+  EXPECT_EQ(4 * NANOSECOND_PER_SEC, group.nextExecTime);
+
+  heapRemove(context.pMaxDelayHeap, &group.heapNode);
+  heapDestroy(context.pMaxDelayHeap);
+  tSimpleHashCleanup(context.pGroups);
+  taosArrayDestroy(group.pMaxDelayRepairWindows);
+  taosArrayDestroy(group.pPrevWindowSnapshots);
+  taosObjListClear(&group.windows);
+  taosObjListClear(&group.pPendingCalcParams);
+  taosObjListClear(&group.pPendingParWinCalcParams);
+  taosArrayDestroy(request.params);
+  taosArrayDestroy(request.groupColVals);
+  tSimpleHashCleanup(task.pGroupRunning);
+  taosArrayDestroy(task.runnerList);
+  stTaskStatsDestroy(&stats);
+  taosObjPoolDestroy(&windowPool);
+  taosObjPoolDestroy(&calcPool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, RepairPrefixCanDrainBeforeOwedWindowBlocksOutput) {
+  constexpr int64_t nowNs = 4 * NANOSECOND_PER_SEC;
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.maxDelayNs = 3 * NANOSECOND_PER_SEC;
+  task.placeHolderBitmap = PLACE_HOLDER_PREV_WSTART;
+  task.lowLatencyCalc = true;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(nullptr, task.runnerList);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(nullptr, taosArrayPush(task.runnerList, &runner));
+  taosInitRWLatch(&task.calcPoolLock);
+  task.pGroupRunning = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  ASSERT_NE(nullptr, task.pGroupRunning);
+  int64_t key[2] = {STREAM_TRIGGER_REALTIME_SESSIONID, 42};
+  SSTriggerGroupRunning running = {};
+  running.pendingOpenRepairs = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(task.pGroupRunning, key, sizeof(key), &running, sizeof(running)));
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  group.maxDelayRepairDue = true;
+  group.maxDelayRepairPrefixPending = true;
+  group.pPendingCalcParams.neles = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupUpdateExecTime(&group, nowNs, false));
+  EXPECT_EQ(nowNs, group.nextExecTime);
+
+  group.pPendingCalcParams.neles = 0;
+  group.maxDelayRepairPrefixPending = false;
+  group.nextExecTime = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupUpdateExecTime(&group, nowNs, false));
+  EXPECT_EQ(0, group.nextExecTime);
+
+  tSimpleHashCleanup(task.pGroupRunning);
+  taosArrayDestroy(task.runnerList);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, MaxDelayRoundOverflowSurvivesSharedWindowPoolGrowth) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  ScopedStreamPendingParamLimit pendingLimit(1);
+  ScopedWalCheckpointClock     clock;
+  clock.set(3 * NANOSECOND_PER_SEC);
+
+  SObjPool windowPool = {};
+  SObjPool calcPool = {};
+  ASSERT_EQ(taosObjPoolInit(&windowPool, 4, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&calcPool, 16, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+
+  SObjList windowsA = {};
+  SObjList windowsB = {};
+  SObjList pendingA = {};
+  SObjList pendingAPar = {};
+  SObjList pendingB = {};
+  SObjList pendingBPar = {};
+  ASSERT_EQ(taosObjListInit(&windowsA, &windowPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&windowsB, &windowPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingA, &calcPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingAPar, &calcPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingB, &calcPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingBPar, &calcPool), TSDB_CODE_SUCCESS);
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.windowCount = 4;
+  task.windowSliding = 1;
+  task.maxDelayNs = 3 * NANOSECOND_PER_SEC;
+  task.lowLatencyCalc = true;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(task.runnerList, nullptr);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(taosArrayPush(task.runnerList, &runner), nullptr);
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  SSTriggerRealtimeGroup groupA = {};
+  groupA.pContext = &context;
+  groupA.gid = 42;
+  groupA.windows = windowsA;
+  groupA.pPendingCalcParams = pendingA;
+  groupA.pPendingParWinCalcParams = pendingAPar;
+  SSTriggerRealtimeGroup groupB = {};
+  groupB.pContext = &context;
+  groupB.gid = 43;
+  groupB.windows = windowsB;
+  groupB.pPendingCalcParams = pendingB;
+  groupB.pPendingParWinCalcParams = pendingBPar;
+
+  for (int64_t timestamp : {INT64_C(100), INT64_C(200), INT64_C(300)}) {
+    SSTriggerWindow window = {};
+    window.range.skey = timestamp;
+    window.range.ekey = timestamp;
+    ASSERT_EQ(taosObjListAppend(&groupA.windows, &window), TSDB_CODE_SUCCESS);
+  }
+
+  SSTriggerCalcRequest request = {};
+  request.calcBatchLimit = 1;
+  request.params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  request.groupColVals = taosArrayInit(0, sizeof(SStreamGroupValue));
+  ASSERT_NE(request.params, nullptr);
+  ASSERT_NE(request.groupColVals, nullptr);
+  context.pCalcReq = &request;
+
+  SSTriggerGroupCalcInfo groupCalc = {};
+  groupCalc.pParams = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(groupCalc.pParams, nullptr);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalc(&groupA));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_EQ(100, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0))->wstart);
+  EXPECT_FALSE(groupA.hasMaxDelayRound);
+  EXPECT_EQ(2, groupA.pPendingCalcParams.neles);
+  EXPECT_EQ(3 * NANOSECOND_PER_SEC, groupA.nextExecTime);
+
+  for (int32_t i = 0; i < 512; ++i) {
+    SSTriggerWindow window = {};
+    window.range.skey = 10000 + i;
+    window.range.ekey = window.range.skey;
+    ASSERT_EQ(taosObjListAppend(&groupB.windows, &window), TSDB_CODE_SUCCESS);
+  }
+  EXPECT_EQ(2, groupA.pPendingCalcParams.neles);
+
+  taosArrayClear(request.params);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalc(&groupA));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_EQ(200, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0))->wstart);
+  EXPECT_FALSE(groupA.hasMaxDelayRound);
+  EXPECT_EQ(1, groupA.pPendingCalcParams.neles);
+  EXPECT_EQ(3 * NANOSECOND_PER_SEC, groupA.nextExecTime);
+
+  taosArrayClear(request.params);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalc(&groupA));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_EQ(300, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0))->wstart);
+  EXPECT_FALSE(groupA.hasMaxDelayRound);
+  EXPECT_TRUE(groupA.maxDelayAwaitingInput);
+  EXPECT_EQ(6 * NANOSECOND_PER_SEC, groupA.nextExecTime);
+
+  taosObjListClear(&groupA.windows);
+  taosObjListClear(&groupB.windows);
+  taosObjListClear(&groupA.pPendingCalcParams);
+  taosObjListClear(&groupA.pPendingParWinCalcParams);
+  taosObjListClear(&groupB.pPendingCalcParams);
+  taosObjListClear(&groupB.pPendingParWinCalcParams);
+  taosArrayDestroy(groupCalc.pGroupColVals);
+  taosArrayDestroy(groupCalc.pParams);
+  taosArrayDestroy(request.params);
+  taosArrayDestroy(request.groupColVals);
+  taosArrayDestroy(task.runnerList);
+  taosObjPoolDestroy(&windowPool);
+  taosObjPoolDestroy(&calcPool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, MaxDelayRoundOverflowSurvivesLiveWindowsChange) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  ScopedWalCheckpointClock     clock;
+  clock.set(3 * NANOSECOND_PER_SEC);
+
+  SObjPool windowPool = {};
+  SObjPool calcPool = {};
+  ASSERT_EQ(taosObjPoolInit(&windowPool, 8, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&calcPool, 8, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  SObjList windows = {};
+  SObjList pending = {};
+  SObjList pendingPar = {};
+  ASSERT_EQ(taosObjListInit(&windows, &windowPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pending, &calcPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingPar, &calcPool), TSDB_CODE_SUCCESS);
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.windowCount = 3;
+  task.windowSliding = 1;
+  task.maxDelayNs = 3 * NANOSECOND_PER_SEC;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(task.runnerList, nullptr);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(taosArrayPush(task.runnerList, &runner), nullptr);
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  group.windows = windows;
+  group.pPendingCalcParams = pending;
+  group.pPendingParWinCalcParams = pendingPar;
+
+  for (int64_t timestamp : {INT64_C(100), INT64_C(200), INT64_C(300)}) {
+    SSTriggerWindow window = {};
+    window.range.skey = timestamp;
+    window.range.ekey = timestamp;
+    ASSERT_EQ(taosObjListAppend(&group.windows, &window), TSDB_CODE_SUCCESS);
+  }
+
+  SSTriggerCalcRequest request = {};
+  request.calcBatchLimit = 1;
+  request.params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  request.groupColVals = taosArrayInit(0, sizeof(SStreamGroupValue));
+  ASSERT_NE(request.params, nullptr);
+  ASSERT_NE(request.groupColVals, nullptr);
+  context.pCalcReq = &request;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalc(&group));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_EQ(100, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0))->wstart);
+  EXPECT_FALSE(group.hasMaxDelayRound);
+  EXPECT_EQ(2, group.pPendingCalcParams.neles);
+
+  SSTriggerWindow* removed = nullptr;
+  SObjListIter     iter = {0};
+  SSTriggerWindow* window = nullptr;
+  taosObjListInitIter(&group.windows, &iter, TOBJLIST_ITER_FORWARD);
+  while ((window = static_cast<SSTriggerWindow*>(taosObjListIterNext(&iter))) != nullptr) {
+    if (window->range.skey == 200) {
+      removed = window;
+      break;
+    }
+  }
+  ASSERT_NE(nullptr, removed);
+  taosObjListPopObj(&group.windows, removed);
+  SSTriggerWindow replacement = {};
+  replacement.range.skey = 400;
+  replacement.range.ekey = 400;
+  ASSERT_EQ(taosObjListAppend(&group.windows, &replacement), TSDB_CODE_SUCCESS);
+  stTestRealtimeGroupNoteWindowsChanged(&group);
+
+  taosArrayClear(request.params);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalc(&group));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_EQ(200, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0))->wstart);
+  EXPECT_FALSE(group.hasMaxDelayRound);
+
+  taosArrayClear(request.params);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupRetrievePendingCalc(&group));
+  ASSERT_EQ(1, taosArrayGetSize(request.params));
+  EXPECT_EQ(300, static_cast<const SSTriggerCalcParam*>(taosArrayGet(request.params, 0))->wstart);
+  EXPECT_FALSE(group.hasMaxDelayRound);
+
+  taosObjListClear(&group.windows);
+  taosObjListClear(&group.pPendingCalcParams);
+  taosObjListClear(&group.pPendingParWinCalcParams);
+  taosArrayDestroy(request.params);
+  taosArrayDestroy(request.groupColVals);
+  taosArrayDestroy(task.runnerList);
+  taosObjPoolDestroy(&windowPool);
+  taosObjPoolDestroy(&calcPool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, ExecTimeReusesMaxDelayEarliestCache) {
+  SObjPool windowPool = {};
+  ASSERT_EQ(taosObjPoolInit(&windowPool, 8, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
+  SObjList windows = {};
+  ASSERT_EQ(taosObjListInit(&windows, &windowPool), TSDB_CODE_SUCCESS);
+  for (int64_t prevProcTime : {10 * NANOSECOND_PER_SEC, 20 * NANOSECOND_PER_SEC}) {
+    SSTriggerWindow window = {};
+    window.prevProcTime = prevProcTime;
+    ASSERT_EQ(taosObjListAppend(&windows, &window), TSDB_CODE_SUCCESS);
+  }
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.maxDelayNs = 5 * NANOSECOND_PER_SEC;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(task.runnerList, nullptr);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(taosArrayPush(task.runnerList, &runner), nullptr);
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  SSTriggerRealtimeGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  group.windows = windows;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupUpdateExecTime(&group, 25 * NANOSECOND_PER_SEC, false));
+  EXPECT_EQ(15 * NANOSECOND_PER_SEC, group.nextExecTime);
+  EXPECT_TRUE(group.maxDelayScanValid);
+  EXPECT_EQ(15 * NANOSECOND_PER_SEC, group.maxDelayScanEarliest);
+
+  group.nextExecTime = 0;
+  group.maxDelayScanEarliest = 12 * NANOSECOND_PER_SEC;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupUpdateExecTime(&group, 30 * NANOSECOND_PER_SEC, false));
+  EXPECT_EQ(12 * NANOSECOND_PER_SEC, group.nextExecTime);
+
+  group.nextExecTime = 0;
+  task.maxDelayNs = 6 * NANOSECOND_PER_SEC;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupUpdateExecTime(&group, 30 * NANOSECOND_PER_SEC, false));
+  EXPECT_EQ(16 * NANOSECOND_PER_SEC, group.nextExecTime);
+  EXPECT_EQ(16 * NANOSECOND_PER_SEC, group.maxDelayScanEarliest);
+
+  taosArrayDestroy(task.runnerList);
+  taosObjListClear(&group.windows);
+  taosObjPoolDestroy(&windowPool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, DeferredGroupStaysSingleHeapEntryAcrossOpenRepairUpdate) {
+  ScopedTimeAlignCalcMaxWindows limit(1);
+  constexpr int64_t           nowNs = 10 * NANOSECOND_PER_SEC;
+  ScopedTriggerClock          clock(nowNs);
+
+  SObjPool windowPool = {};
+  ASSERT_EQ(taosObjPoolInit(&windowPool, 4, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
+  SObjList windowsA = {};
+  SObjList windowsB = {};
+  ASSERT_EQ(taosObjListInit(&windowsA, &windowPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&windowsB, &windowPool), TSDB_CODE_SUCCESS);
+
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_STATE;
+  task.maxDelayNs = 3 * NANOSECOND_PER_SEC;
+  task.placeHolderBitmap = PLACE_HOLDER_PREV_WSTART | PLACE_HOLDER_PREV_WEND;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.runnerList = taosArrayInit(1, sizeof(SStreamRunnerTarget));
+  ASSERT_NE(task.runnerList, nullptr);
+  SStreamRunnerTarget runner = {};
+  ASSERT_NE(taosArrayPush(task.runnerList, &runner), nullptr);
+  taosInitRWLatch(&task.calcPoolLock);
+  taosInitRWLatch(&task.prevWindowUpdateLock);
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  context.pGroups = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  context.pMaxDelayHeap = heapCreate(compareRealtimeMaxDelayGroups);
+  ASSERT_NE(context.pGroups, nullptr);
+  ASSERT_NE(context.pMaxDelayHeap, nullptr);
+  task.pRealtimeContext = &context;
+
+  SSTriggerRealtimeGroup groupA = {};
+  groupA.pContext = &context;
+  groupA.gid = 42;
+  groupA.windows = windowsA;
+  SSTriggerWindow window = {};
+  window.range.skey = 100;
+  window.range.ekey = 100;
+  window.stateWindowId = 7;
+  window.prevProcTime = nowNs - NANOSECOND_PER_SEC;
+  ASSERT_EQ(taosObjListAppend(&groupA.windows, &window), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeGroupSetStatePreviewDue(&groupA, window.stateWindowId));
+  groupA.nextExecTime = nowNs + 2 * NANOSECOND_PER_SEC;
+  heapInsert(context.pMaxDelayHeap, &groupA.heapNode);
+  groupA.inMaxDelayHeap = true;
+
+  SSTriggerRealtimeGroup groupB = {};
+  groupB.pContext = &context;
+  groupB.gid = 43;
+  groupB.windows = windowsB;
+  groupB.nextExecTime = nowNs + 10 * NANOSECOND_PER_SEC;
+  heapInsert(context.pMaxDelayHeap, &groupB.heapNode);
+  groupB.inMaxDelayHeap = true;
+  SSTriggerRealtimeGroup* pGroupA = &groupA;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(context.pGroups, &groupA.gid, sizeof(groupA.gid), &pGroupA, POINTER_BYTES));
+
+  SArray* pBusyGroups = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestRealtimeContextDeferBusyGroup(&context, &groupA, &pBusyGroups));
+  EXPECT_FALSE(groupA.inMaxDelayHeap);
+  EXPECT_EQ(1U, heapSize(context.pMaxDelayHeap));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestTriggerTaskApplyCompleteOpenRepair(&task, groupA.gid));
+
+  EXPECT_TRUE(groupA.inMaxDelayHeap);
+  EXPECT_EQ(2U, heapSize(context.pMaxDelayHeap));
+  EXPECT_EQ(nowNs, groupA.nextExecTime);
+  EXPECT_EQ(&groupA.heapNode, heapMin(context.pMaxDelayHeap));
+
+  stTestRealtimeContextRestoreBusyGroups(&context, &pBusyGroups);
+  EXPECT_TRUE(groupA.inMaxDelayHeap);
+  EXPECT_EQ(2U, heapSize(context.pMaxDelayHeap));
+  EXPECT_EQ(&groupA.heapNode, heapMin(context.pMaxDelayHeap));
+
+  if (groupA.inMaxDelayHeap) heapRemove(context.pMaxDelayHeap, &groupA.heapNode);
+  if (groupB.inMaxDelayHeap) heapRemove(context.pMaxDelayHeap, &groupB.heapNode);
+  heapDestroy(context.pMaxDelayHeap);
+  tSimpleHashCleanup(context.pGroups);
+  stTestRealtimeGroupDestroyStateTrueFor(&groupA);
+  taosObjListClear(&groupA.windows);
+  taosObjListClear(&groupB.windows);
+  taosArrayDestroy(task.runnerList);
+  taosObjPoolDestroy(&windowPool);
+}
+
+struct AlignedSuffixGroupPullCapture {
+  int32_t sends;
+  int32_t decodeCode;
+  int64_t gid;
+};
+
+static AlignedSuffixGroupPullCapture gAlignedSuffixGroupPullCapture;
+
+static int32_t captureAlignedSuffixGroupPull(const SEpSet*, SRpcMsg* pMsg) {
+  ++gAlignedSuffixGroupPullCapture.sends;
+  if (pMsg == nullptr || pMsg->msgType != TDMT_STREAM_TRIGGER_PULL || pMsg->pCont == nullptr ||
+      pMsg->contLen <= static_cast<int32_t>(sizeof(SMsgHead))) {
+    gAlignedSuffixGroupPullCapture.decodeCode = TSDB_CODE_INVALID_MSG;
+  } else {
+    SSTriggerPullRequestUnion decoded = {};
+    gAlignedSuffixGroupPullCapture.decodeCode =
+        tDeserializeSTriggerPullRequest(static_cast<char*>(pMsg->pCont) + sizeof(SMsgHead),
+                                        pMsg->contLen - sizeof(SMsgHead), &decoded);
+    if (gAlignedSuffixGroupPullCapture.decodeCode == TSDB_CODE_SUCCESS &&
+        decoded.base.type == STRIGGER_PULL_GROUP_COL_VALUE) {
+      gAlignedSuffixGroupPullCapture.gid = decoded.groupColValueReq.gid;
+    } else if (gAlignedSuffixGroupPullCapture.decodeCode == TSDB_CODE_SUCCESS) {
+      gAlignedSuffixGroupPullCapture.decodeCode = TSDB_CODE_INVALID_MSG;
+    }
+    tDestroySTriggerPullRequest(&decoded);
+  }
+  if (pMsg != nullptr) {
+    rpcFreeCont(pMsg->pCont);
+    pMsg->pCont = nullptr;
+    destroyAhandle(pMsg->info.ahandle);
+    pMsg->info.ahandle = nullptr;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+TEST(StreamTimeAlignCalcBatchTest, AlignedSuffixRequestsGroupValuesBeforeCalc) {
+  SObjPool calcPool = {};
+  ASSERT_EQ(taosObjPoolInit(&calcPool, 4, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  SObjList pendingCalc = {};
+  ASSERT_EQ(taosObjListInit(&pendingCalc, &calcPool), TSDB_CODE_SUCCESS);
+  SSTriggerCalcParam param = {};
+  param.wstart = 10;
+  param.wend = 20;
+  ASSERT_EQ(taosObjListAppend(&pendingCalc, &param), TSDB_CODE_SUCCESS);
+
+  SStreamTriggerTask task = {};
+  task.task.streamId = 42;
+  task.task.taskId = 7;
+  task.triggerType = STREAM_TRIGGER_COUNT;
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  task.hasPartitionBy = true;
+
+  SSTriggerHistoryContext context = {};
+  context.pTask = &task;
+  context.sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+  context.gid = 42;
+  context.stateWindowPreview = true;
+  context.statePreviewVgId = 7;
+  context.alignedReplaySuffix = true;
+  context.alignedFlush = true;
+  context.pGroupColVals = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  context.pReaderTsdbProgress = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  context.pGroups = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(context.pGroupColVals, nullptr);
+  ASSERT_NE(context.pReaderTsdbProgress, nullptr);
+  ASSERT_NE(context.pGroups, nullptr);
+
+  SSTriggerTsdbProgress progress = {};
+  progress.taskAddr.nodeId = 7;
+  progress.taskAddr.taskId = 5000;
+  ASSERT_EQ(tSimpleHashPut(context.pReaderTsdbProgress, &progress.taskAddr.nodeId,
+                           sizeof(progress.taskAddr.nodeId), &progress, sizeof(progress)),
+            TSDB_CODE_SUCCESS);
+  task.readerList = taosArrayInit(1, sizeof(SStreamTaskAddr));
+  ASSERT_NE(nullptr, task.readerList);
+  ASSERT_NE(nullptr, taosArrayPush(task.readerList, &progress.taskAddr));
+
+  SSTriggerHistoryGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  group.pPendingCalcParams = pendingCalc;
+  SSTriggerHistoryGroup* pGroup = &group;
+  ASSERT_EQ(tSimpleHashPut(context.pGroups, &group.gid, sizeof(group.gid), &pGroup, POINTER_BYTES),
+            TSDB_CODE_SUCCESS);
+
+  gAlignedSuffixGroupPullCapture = {};
+  Stub sendStub;
+  sendStub.set(tmsgSendReq, captureAlignedSuffixGroupPull);
+  bool waiting = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestDrainAlignedSuffixBatch(&context, &waiting));
+  EXPECT_TRUE(waiting);
+  EXPECT_TRUE(context.notifyGroupColValuePending);
+  EXPECT_EQ(42, context.notifyGroupColValueGid);
+  EXPECT_EQ(1, gAlignedSuffixGroupPullCapture.sends);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, gAlignedSuffixGroupPullCapture.decodeCode);
+  EXPECT_EQ(42, gAlignedSuffixGroupPullCapture.gid);
+  EXPECT_TRUE(context.alignedFlush);
+
+  auto* storedProgress = static_cast<SSTriggerTsdbProgress*>(
+      tSimpleHashGet(context.pReaderTsdbProgress, &progress.taskAddr.nodeId, sizeof(progress.taskAddr.nodeId)));
+  ASSERT_NE(nullptr, storedProgress);
+  SSTriggerPullRequest* retry = &storedProgress->pullReq.base;
+  retry->retryDueNs = 0;
+  tdListInit(&context.retryPullReqs, POINTER_BYTES);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tdListAppend(&context.retryPullReqs, &retry));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestHistoryContextCheck(&context));
+  EXPECT_EQ(2, gAlignedSuffixGroupPullCapture.sends);
+  EXPECT_EQ(0, listNEles(&context.retryPullReqs));
+  EXPECT_TRUE(context.notifyGroupColValuePending);
+  EXPECT_TRUE(context.alignedFlush);
+  sendStub.reset(tmsgSendReq);
+
+  taosObjListClear(&group.pPendingCalcParams);
+  taosArrayDestroy(task.readerList);
+  tSimpleHashCleanup(context.pGroupColVals);
+  tSimpleHashCleanup(context.pReaderTsdbProgress);
+  tSimpleHashCleanup(context.pGroups);
+  taosObjPoolDestroy(&calcPool);
+}
+
+TEST(StreamTimeAlignCalcBatchTest, AlignedSuffixCalcResponseDispatchesNextBatchImmediately) {
+  ScopedTimeAlignCalcMaxWindows limit(2);
+  RealtimePipelineHarness       harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 2));
+  harness.task()->task.nodeId = 1;
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  harness.retainCalcAttempts();
+
+  SObjPool calcPool = {};
+  ASSERT_EQ(taosObjPoolInit(&calcPool, 8, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  SObjList pendingCalc = {};
+  SObjList pendingParCalc = {};
+  ASSERT_EQ(taosObjListInit(&pendingCalc, &calcPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&pendingParCalc, &calcPool), TSDB_CODE_SUCCESS);
+  for (int64_t timestamp = 10; timestamp < 15; ++timestamp) {
+    SSTriggerCalcParam param = {};
+    param.wstart = timestamp;
+    param.wend = timestamp;
+    param.wrownum = 1;
+    ASSERT_EQ(taosObjListAppend(&pendingCalc, &param), TSDB_CODE_SUCCESS);
+  }
+
+  SSTriggerHistoryContext context = {};
+  context.pTask = harness.task();
+  context.sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+  context.gid = 42;
+  context.timeAlignRound = 1;
+  context.alignedReplaySuffix = true;
+  context.alignedFlush = true;
+  context.pGroups = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(nullptr, context.pGroups);
+
+  SSTriggerHistoryGroup group = {};
+  group.pContext = &context;
+  group.gid = 42;
+  group.pPendingCalcParams = pendingCalc;
+  group.pPendingParWinCalcParams = pendingParCalc;
+  SSTriggerHistoryGroup* pGroup = &group;
+  ASSERT_EQ(tSimpleHashPut(context.pGroups, &group.gid, sizeof(group.gid), &pGroup, POINTER_BYTES),
+            TSDB_CODE_SUCCESS);
+
+  struct ScopedHistoryContext {
+    SStreamTriggerTask*      task;
+    SSTriggerHistoryContext* context;
+
+    ScopedHistoryContext(SStreamTriggerTask* pTask, SSTriggerHistoryContext* pContext)
+        : task(pTask), context(pContext) {
+      task->pHistoryContext = context;
+    }
+    ~ScopedHistoryContext() { task->pHistoryContext = nullptr; }
+  } historyScope(harness.task(), &context);
+
+  bool waiting = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTestDrainAlignedSuffixBatch(&context, &waiting));
+  EXPECT_TRUE(waiting);
+  EXPECT_EQ(1, stTestTriggerTaskCountHistoryAlignFallbackWaits(harness.task(), context.sessionId));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  EXPECT_EQ(2, historyCalcRequestParamCount(&harness.calcAttempt(0)->decoded));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  EXPECT_EQ(2, historyCalcRequestParamCount(&harness.calcAttempt(1)->decoded));
+  EXPECT_EQ(1, stTestTriggerTaskCountHistoryAlignFallbackWaits(harness.task(), context.sessionId));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(1, TSDB_CODE_SUCCESS));
+  ASSERT_EQ(3, harness.calcAttemptCount());
+  EXPECT_EQ(1, historyCalcRequestParamCount(&harness.calcAttempt(2)->decoded));
+  EXPECT_FALSE(context.alignedFlush);
+  EXPECT_EQ(0, stTestTriggerTaskCountHistoryAlignFallbackWaits(harness.task(), context.sessionId));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(2, TSDB_CODE_SUCCESS));
+  EXPECT_EQ(0, stTestTriggerTaskCountHistoryAlignFallbackWaits(harness.task(), context.sessionId));
+  for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) harness.cleanupCalcAttemptTransport(i);
+
+  tSimpleHashCleanup(context.pGroups);
+  taosObjPoolDestroy(&calcPool);
 }
