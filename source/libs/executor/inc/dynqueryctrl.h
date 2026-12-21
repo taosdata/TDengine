@@ -117,16 +117,12 @@ typedef struct SVtbScanDynCtrlInfo {
   bool             needRedeploy;
   bool             hasPartition;
   bool             genNewParam;
-  bool             readyInitialized;
   bool                 activeScopeValid;
   SVtbAggDispatchScope activeAggScope;
   void*                pAggGroupIter;
   char*            dbName;
   char*            tbName;
-  tsem_t           ready;
   SEpSet           epSet;
-  SUseDbRsp*       pRsp;
-  SVTagCondRsp*    pTagCondRsp;  // scratch: decoded VTB column conditions, freed after fetch
   uint64_t         suid;
   uint64_t         uid;
   uint64_t         dynTbUid;
