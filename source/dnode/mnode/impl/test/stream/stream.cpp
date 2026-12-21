@@ -17626,6 +17626,7 @@ TEST(StreamReloadBatchTest, DelayedReplyDoesNotChangeAnAcceptedStep) {
   ASSERT_NE(nullptr, parent.redoActions);
   STransAction step{};
   step.msgType = TDMT_MND_RELOAD_STREAM_STEP;
+  step.actionType = TRANS_ACTION_MSG;
   step.msgSent = step.msgReceived = 1;
   auto *stored = static_cast<STransAction *>(taosArrayPush(parent.redoActions, &step));
   ASSERT_NE(nullptr, stored);
@@ -17656,6 +17657,7 @@ TEST(StreamReloadHandoffTest, LateRedoCannotAcknowledgeUndoAtTheSameActionIndex)
   tx->stage = TRN_STAGE_UNDO_ACTION;
   STransAction action{};
   action.msgType = TDMT_MND_STREAM_HANDOFF_UNDO;
+  action.actionType = TRANS_ACTION_MSG;
   action.msgSent = 1;
   auto *undo = static_cast<STransAction *>(taosArrayPush(tx->undoActions, &action));
   ASSERT_NE(nullptr, undo);

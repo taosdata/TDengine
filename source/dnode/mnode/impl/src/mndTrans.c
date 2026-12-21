@@ -2173,17 +2173,20 @@ int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
     action = -(action + 1);
   } else {
     mError("trans:%d, invalid trans stage:%d while recv action rsp", pTrans->id, pTrans->stage);
+    if (handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
     goto _OVER;
   }
 
   if (pArray == NULL) {
     mError("trans:%d, invalid trans stage:%d", transId, pTrans->stage);
+    if (handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
     goto _OVER;
   }
 
   int32_t actionNum = taosArrayGetSize(pArray);
   if (action < 0 || action >= actionNum) {
     mError("trans:%d, invalid action:%d", transId, action);
+    if (handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
     goto _OVER;
   }
 
@@ -2253,6 +2256,7 @@ int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
     }
     if (reloadStep || handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
   } else {
+    if (handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
     mInfo("trans:%d, invalid action, index:%d, code:0x%x", transId, action, pRsp->code);
   }
 
