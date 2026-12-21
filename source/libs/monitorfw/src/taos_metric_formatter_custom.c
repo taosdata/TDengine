@@ -266,7 +266,7 @@ int taos_metric_formatter_load_metric_new(taos_metric_formatter_t *self, taos_me
   // the lock we build the JSON purely from the snapshot, never touching the live map or sample
   // objects -> no UAF, and writers are only briefly contended during the snapshot copy, not for the
   // whole formatting cycle.
-  r = pthread_rwlock_rdlock(metric->samples->rwlock);
+  r = taosThreadRwlockRdlock(metric->samples->rwlock);
   if (r) {
     TAOS_LOG("failed to rdlock metric samples in monitor report");
     if (!isFound && table != NULL) tjsonDelete(table);
@@ -279,7 +279,7 @@ int taos_metric_formatter_load_metric_new(taos_metric_formatter_t *self, taos_me
       (taos_monitor_sample_snapshot_t *)taosMemoryMalloc((key_count + 1) * sizeof(taos_monitor_sample_snapshot_t));
   if (snap == NULL) {
     TAOS_LOG("failed to alloc sample snapshot in monitor report");
-    pthread_rwlock_unlock(metric->samples->rwlock);
+    taosThreadRwlockUnlock(metric->samples->rwlock);
     if (!isFound && table != NULL) tjsonDelete(table);
     taosMemoryFreeClear(name);
     return 1;
@@ -298,7 +298,7 @@ int taos_metric_formatter_load_metric_new(taos_metric_formatter_t *self, taos_me
     if (lval_copy == NULL) {
       for (int32_t j = 0; j < snap_idx; j++) taosMemoryFree(snap[j].l_value);
       taosMemoryFree(snap);
-      pthread_rwlock_unlock(metric->samples->rwlock);
+      taosThreadRwlockUnlock(metric->samples->rwlock);
       if (!isFound && table != NULL) tjsonDelete(table);
       taosMemoryFreeClear(name);
       return 1;
@@ -309,7 +309,7 @@ int taos_metric_formatter_load_metric_new(taos_metric_formatter_t *self, taos_me
     snap_idx++;
   }
 
-  r = pthread_rwlock_unlock(metric->samples->rwlock);
+  r = taosThreadRwlockUnlock(metric->samples->rwlock);
   if (r) {
     TAOS_LOG("failed to unlock metric samples in monitor report");
     for (int32_t j = 0; j < snap_idx; j++) taosMemoryFree(snap[j].l_value);
@@ -373,7 +373,7 @@ int taos_metric_formatter_load_metrics_new(taos_metric_formatter_t *self, taos_m
 
     //if(strcmp(collector->name, "custom") != 0 ){
       
-      r = pthread_rwlock_wrlock(metrics->rwlock);
+      r = taosThreadRwlockWrlock(metrics->rwlock);
       if (r) {
         TAOS_LOG("failed to lock");
         return r;
@@ -409,7 +409,7 @@ int taos_metric_formatter_load_metrics_new(taos_metric_formatter_t *self, taos_m
       snprintf(tmp, sizeof(tmp), "list count:%d", count);
       TAOS_LOG(tmp);
 #endif
-      r = pthread_rwlock_unlock(metrics->rwlock);
+      r = taosThreadRwlockUnlock(metrics->rwlock);
       if (r) {
         TAOS_LOG("failed to unlock");
         return r;
