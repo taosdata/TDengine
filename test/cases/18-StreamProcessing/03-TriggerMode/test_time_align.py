@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 import glob
+import gzip
+import json
 import os
 import re
+import runpy
 import time
 
 import pytest
@@ -1406,3 +1409,474 @@ class TestTimeAlign:
         expect_closed(base)
         insert_session(base + 200000)
         expect_closed(base + 200000)
+
+    def test_calc_batch_reuse(self, tmp_path):
+        """Reuse one calculation scan across eligible point windows.
+
+        1. Replay fixed multi-source history through an explicit calculation TIME_ALIGN.
+        2. Verify every point result and confirm reuse from the request metrics.
+        3. Rebind a calculation column between requests and verify recovery uses the replacement.
+
+        Catalog:
+            - Streams:Trigger:TimeAlign
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-20 Codex Add calculation-side reuse coverage
+        """
+        self._prepare("calc_batch")
+        tdSql.execute(f"insert into {self.a} values ({self.base + 10000}, 7)")
+        tdSql.execute(
+            f"insert into {self.b} values ({self.base + 19000}, 1) ({self.base + 20000}, 2) "
+            f"({self.base + 21000}, 3)"
+        )
+        original_config = {}
+        config_names = (
+            "streamTimeAlignBatchExec", "streamPerfLogEnabled", "stDebugFlag",
+            "streamTimeAlignCalcMaxWindows",
+        )
+        for config_name in config_names:
+            tdSql.query(f"show dnode 1 variables like '{config_name}'")
+            assert len(tdSql.queryResult) == 1
+            original_config[config_name] = tdSql.queryResult[0][2]
+        name = "calc_batch_reuse"
+        notify_server = None
+        try:
+            tdSql.execute("alter dnode 1 'streamTimeAlignBatchExec 1'")
+            tdSql.execute("alter dnode 1 'streamPerfLogEnabled 1'")
+            tdSql.execute("alter dnode 1 'stDebugFlag 138'")
+            tdSql.execute(
+                f"create stream {name} count_window(1) "
+                "from table(time_align(table vt, false, 'a:PREV(8s):_a;b:PREV:_a')) "
+                "partition by tbname stream_options(fill_history) into calc_batch_out (ws, v) as "
+                "select ts as ws, a_a as v "
+                "from table(time_align(table %%tbname, false, 'a:PREV:_a;b:PREV:_a')) "
+                "where ts >= _twstart and ts <= _twend"
+            )
+            self.streams.append(name)
+            tdStream.checkStreamStatus(name)
+            expected = [(self.base + offset, 7) for offset in (10000, 19000, 20000, 21000)]
+            tdSql.checkResultsByFunc(
+                sql="select cast(ws as bigint), v from calc_batch_out order by ws",
+                func=lambda: list(tdSql.queryResult) == expected,
+                retry=60,
+            )
+
+            tdSql.query(
+                "select stream_id from information_schema.ins_streams "
+                f"where db_name='{self.db}' and stream_name='{name}'"
+            )
+            stream_id = format(int(str(tdSql.queryResult[0][0]), 16), "x")
+            selected = 0
+            source_resets = 0
+            reader_ranges = []
+            reader_reset_count = 0
+            selected_pattern = re.compile(r"batch_selected_window_count=(\d+)")
+            reset_pattern = re.compile(r"source_reset_count=(\d+)")
+            field_pattern = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)=([^\s]+)")
+            for path in glob.glob(os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.*")):
+                opener = gzip.open if path.endswith(".gz") else open
+                with opener(path, "rt", encoding="utf-8", errors="replace") as log:
+                    for line in log:
+                        if f"STREAM:{stream_id}," not in line:
+                            continue
+                        if "record=time_align_request" in line:
+                            match = selected_pattern.search(line)
+                            if match:
+                                selected += int(match.group(1))
+                            match = reset_pattern.search(line)
+                            if match:
+                                source_resets += int(match.group(1))
+                        elif "record=time_align_reader_fetch " in line:
+                            fields = dict(field_pattern.findall(line))
+                            window_count = int(fields["window_count"])
+                            range_skey = int(fields["range_skey"])
+                            range_ekey = int(fields["range_ekey"])
+                            if (window_count > 1 and
+                                    int(fields["window_index"]) == window_count - 1 and
+                                    range_skey < range_ekey):
+                                reader_reset_count += 1
+                                reader_ranges.append((range_skey, range_ekey))
+            assert selected == len(expected), f"calculation reuse did not cover every window: {selected}"
+            expected_range = (self.base + 10000, self.base + 21000)
+            assert reader_ranges == [expected_range] * 2, (
+                f"Readers did not receive the expected calculation envelopes: {reader_ranges}"
+            )
+            assert source_resets == reader_reset_count, (
+                f"Runner reset count {source_resets} != Reader reset count {reader_reset_count}"
+            )
+
+            # A calculation query that directly names a virtual super-table must
+            # retain the legacy table-boundary semantics on both switch settings.
+            tdSql.execute("create table batch_left (ts timestamp, v int)")
+            tdSql.execute("create table batch_right (ts timestamp, v int)")
+            for source, value in (("batch_left", 7), ("batch_right", 70)):
+                tdSql.execute(
+                    f"insert into {source} values ({self.base + 10000}, {value}) "
+                    f"({self.base + 19000}, {value})"
+                )
+            tdSql.execute(
+                "create stable batch_children (ts timestamp, v int) tags(g int) virtual 1"
+            )
+            tdSql.execute("create vtable batch_child1 (batch_left.v) using batch_children tags(1)")
+            tdSql.execute("create vtable batch_child2 (batch_right.v) using batch_children tags(1)")
+            # Both trigger partitions write the same normal output table, so
+            # each timestamp has one independently calculated sum per child.
+            child_expected = [
+                (self.base + offset, 77)
+                for offset in (10000, 10000, 19000, 19000)
+            ]
+            for enabled, suffix in ((0, "legacy"), (1, "batch")):
+                tdSql.execute(f"alter dnode 1 'streamTimeAlignBatchExec {enabled}'")
+                child_name = f"calc_batch_children_{suffix}"
+                tdSql.execute(
+                    f"create stream {child_name} count_window(1) "
+                    "from table(time_align(table batch_children, false, 'v:PREV:_v')) "
+                    f"partition by tbname, g stream_options(fill_history) into {child_name}_out (ws, v) as "
+                    "select _twstart as ws, sum(v_v) as v "
+                    "from table(time_align(table batch_children, false, 'v:PREV:_v')) "
+                    "where ts >= _twstart and ts <= _twend"
+                )
+                self.streams.append(child_name)
+                tdStream.checkStreamStatus(child_name)
+                tdSql.checkResultsByFunc(
+                    sql=f"select cast(ws as bigint), v from {child_name}_out order by ws",
+                    func=lambda: list(tdSql.queryResult) == child_expected,
+                    retry=60,
+                )
+
+            tdSql.execute("alter dnode 1 'streamTimeAlignBatchExec 1'")
+            tdSql.execute(
+                "create stream calc_batch_count2 count_window(2) "
+                "from table(time_align(table vt, false, 'a:PREV:_a;b:PREV:_a')) "
+                "partition by tbname stream_options(fill_history|event_type(window_open)) "
+                "into calc_batch_count2_out (ws, v) as select ts as ws, a_a as v "
+                "from table(time_align(table %%tbname, false, 'a:PREV:_a;b:PREV:_a')) "
+                "where ts >= _twstart and ts <= _twend"
+            )
+            self.streams.append("calc_batch_count2")
+            tdStream.checkStreamStatus("calc_batch_count2")
+            tdSql.checkResultsByFunc(
+                sql="select count(*) from calc_batch_count2_out",
+                func=lambda: list(tdSql.queryResult) == [(2,)],
+                retry=60,
+            )
+            tdSql.query(
+                "select stream_id from information_schema.ins_streams "
+                f"where db_name='{self.db}' and stream_name='calc_batch_count2'"
+            )
+            count2_stream_id = format(int(str(tdSql.queryResult[0][0]), 16), "x")
+            count2_selected = 0
+            count2_requests = 0
+            count2_fallbacks = 0
+            for path in glob.glob(os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.*")):
+                opener = gzip.open if path.endswith(".gz") else open
+                with opener(path, "rt", encoding="utf-8", errors="replace") as log:
+                    for line in log:
+                        if (f"STREAM:{count2_stream_id}," in line and
+                                "record=time_align_request" in line):
+                            match = selected_pattern.search(line)
+                            if match:
+                                selected_in_request = int(match.group(1))
+                                count2_selected += selected_in_request
+                                fields = dict(field_pattern.findall(line))
+                                fallback = re.search(r"batch_fallback_request=(\d+)", line)
+                                if (int(fields["code"]) == 0 and int(fields["window_count"]) >= 2 and
+                                        fallback and selected_in_request == 0):
+                                    count2_requests += 1
+                                    count2_fallbacks += int(fallback.group(1))
+            assert count2_requests > 0, "COUNT_WINDOW(2) produced no completed multi-window request"
+            assert count2_fallbacks > 0, "COUNT_WINDOW(2) did not record its request-level fallback"
+            assert count2_selected == 0, f"COUNT_WINDOW(2) unexpectedly entered reuse: {count2_selected}"
+
+            # Only the trigger selects a at the first point. The calculation
+            # selects b alone, leaving an empty first window and a cached row
+            # for the next one; enabling reuse must not aggregate that row twice.
+            notify_server = runpy.run_path(
+                os.path.join(os.path.dirname(__file__), "..", "05-Notify", "stream_notify_server.py")
+            )
+            notify_server["start_notify_server_background"](port=12345, log_path=str(tmp_path))
+            empty_expected = [
+                (self.base + 19000, 1),
+                (self.base + 20000, 2),
+                (self.base + 21000, 3),
+            ]
+            for enabled, suffix in ((0, "legacy"), (1, "batch")):
+                tdSql.execute(f"alter dnode 1 'streamTimeAlignBatchExec {enabled}'")
+                empty_name = f"calc_batch_empty_{suffix}"
+                tdSql.execute(
+                    f"create stream {empty_name} count_window(1) "
+                    "from table(time_align(table vt, false, 'a:PREV(8s):_a;b:PREV:_a')) "
+                    "partition by tbname stream_options(fill_history) "
+                    "notify('ws://localhost:12345/calc_batch') on(window_close) "
+                    f"notify_options(notify_history) into {empty_name}_out (ws, v) as "
+                    "select _twstart as ws, sum(b_a) as v "
+                    "from table(time_align(table %%tbname, false, 'b:PREV:_a')) "
+                    "where ts >= _twstart and ts <= _twend"
+                )
+                self.streams.append(empty_name)
+                tdStream.checkStreamStatus(empty_name)
+                tdSql.checkResultsByFunc(
+                    sql=f"select cast(ws as bigint), v from {empty_name}_out order by ws",
+                    func=lambda: list(tdSql.queryResult) == empty_expected,
+                    retry=60,
+                )
+
+            notification_file = tmp_path / "calc_batch.log"
+            legacy_notify_name = f"{self.db}.calc_batch_empty_legacy"
+            batch_notify_name = f"{self.db}.calc_batch_empty_batch"
+            notifications = {legacy_notify_name: [], batch_notify_name: []}
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if notification_file.exists():
+                    messages = [
+                        json.loads(line)
+                        for line in notification_file.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    for message in messages:
+                        for stream in message.get("streams", []):
+                            if stream.get("streamName") not in notifications:
+                                continue
+                            notifications[stream["streamName"]].extend(stream.get("events", []))
+                if all(len(events) == 4 for events in notifications.values()):
+                    break
+                notifications = {legacy_notify_name: [], batch_notify_name: []}
+                time.sleep(0.2)
+            legacy_notifications = notifications[legacy_notify_name]
+            batch_notifications = notifications[batch_notify_name]
+            assert len(legacy_notifications) == 4
+            assert len(batch_notifications) == 4
+            for legacy_event, batch_event in zip(legacy_notifications, batch_notifications):
+                assert legacy_event["eventType"] == batch_event["eventType"] == "WINDOW_CLOSE"
+                assert legacy_event["triggerId"] == batch_event["triggerId"]
+                assert legacy_event["triggerTableName"] == batch_event["triggerTableName"]
+                assert legacy_event["groupId"] == batch_event["groupId"]
+                assert legacy_event["windowStart"] == batch_event["windowStart"]
+                assert legacy_event["windowEnd"] == batch_event["windowEnd"]
+                assert legacy_event["result"] == batch_event["result"]
+            for suffix, expected_selected in (("legacy", 0), ("batch", 4)):
+                empty_name = f"calc_batch_empty_{suffix}"
+                tdSql.query(
+                    "select stream_id from information_schema.ins_streams "
+                    f"where db_name='{self.db}' and stream_name='{empty_name}'"
+                )
+                empty_stream_id = format(int(str(tdSql.queryResult[0][0]), 16), "x")
+                empty_selected = 0
+                for path in glob.glob(os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.*")):
+                    opener = gzip.open if path.endswith(".gz") else open
+                    with opener(path, "rt", encoding="utf-8", errors="replace") as log:
+                        for line in log:
+                            if (f"STREAM:{empty_stream_id}," in line and
+                                    "record=time_align_request" in line):
+                                match = selected_pattern.search(line)
+                                if match:
+                                    empty_selected += int(match.group(1))
+                assert empty_selected == expected_selected, (
+                    f"notification flow {empty_name} selected {empty_selected}, expected {expected_selected}"
+                )
+            notify_server["stop_notify_server_background"]()
+
+            tdSql.execute("alter dnode 1 'streamTimeAlignCalcMaxWindows 5000'")
+            tdSql.execute("create table paged_source (ts timestamp, v int)")
+            tdSql.execute("create vtable paged_vt (ts timestamp, v int from paged_source.v)")
+            tdSql.execute(
+                "insert into paged_source values " + " ".join(
+                    f"({self.base + 30000 + index}, 1)" for index in range(5000)
+                )
+            )
+            tdSql.execute(
+                "create stream calc_batch_paged count_window(1) "
+                "from table(time_align(table paged_vt, false, 'v:PREV:_v')) "
+                "partition by tbname stream_options(fill_history) into calc_batch_paged_out (ws, v) as "
+                "select _twstart as ws, sum(v_v) as v "
+                "from table(time_align(table %%tbname, false, 'v:PREV:_v')) "
+                "where ts >= _twstart and ts <= _twend"
+            )
+            self.streams.append("calc_batch_paged")
+            tdStream.checkStreamStatus("calc_batch_paged")
+            tdSql.checkResultsByFunc(
+                sql="select count(*), sum(v) from calc_batch_paged_out",
+                func=lambda: list(tdSql.queryResult) == [(5000, 5000)],
+                retry=60,
+            )
+            tdSql.query(
+                "select stream_id from information_schema.ins_streams "
+                f"where db_name='{self.db}' and stream_name='calc_batch_paged'"
+            )
+            paged_stream_id = format(int(str(tdSql.queryResult[0][0]), 16), "x")
+            paged_reader = None
+            paged_initial = 0
+            paged_continuations = 0
+            paged_data_continuations = 0
+            paged_full_range = (self.base + 30000, self.base + 34999)
+            paged_fetches = []
+            paged_results = []
+            for path in glob.glob(os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.*")):
+                opener = gzip.open if path.endswith(".gz") else open
+                with opener(path, "rt", encoding="utf-8", errors="replace") as log:
+                    for line in log:
+                        if f"STREAM:{paged_stream_id}," not in line:
+                            continue
+                        fields = dict(field_pattern.findall(line))
+                        if "record=time_align_reader_fetch_result" in line:
+                            paged_results.append(fields)
+                        elif "record=time_align_reader_fetch " in line:
+                            paged_fetches.append(fields)
+            for fields in paged_fetches:
+                reader = int(fields["reader_task_id"], 16)
+                if int(fields["window_count"]) == 5001:
+                    assert int(fields["reset"]) == 1
+                    assert (int(fields["range_skey"]), int(fields["range_ekey"])) == paged_full_range
+                    paged_initial += 1
+                    paged_reader = reader
+            assert paged_initial == 1, f"paged Reader sent {paged_initial} initial envelopes"
+            for fields in paged_fetches:
+                if (int(fields["reader_task_id"], 16) == paged_reader and
+                        int(fields["window_count"]) != 5001):
+                    assert int(fields["reset"]) == 0
+                    assert (int(fields["range_skey"]), int(fields["range_ekey"])) != paged_full_range
+                    paged_continuations += 1
+            for fields in paged_results:
+                if (int(fields["reader_task_id"], 16) == paged_reader and
+                        int(fields["reset"]) == 0 and int(fields["response_rows"]) > 0):
+                    paged_data_continuations += 1
+            assert paged_continuations > 0, "paged request never exercised a Reader continuation"
+            assert paged_data_continuations > 0, "Reader continuations returned no data"
+
+            # Complete a small history request before rebinding the independent
+            # calculation table. The next request must recover on the new source.
+            point_count = 4
+            point_base = self.base + 40000
+            tdSql.execute("create table rebind_ticks (ts timestamp, v int)")
+            tdSql.execute(
+                "create vtable rebind_trigger_vt "
+                "(ts timestamp, tick int from rebind_ticks.v)"
+            )
+            tdSql.execute(
+                "create vtable rebind_calc_vt (ts timestamp, "
+                f"tick int from rebind_ticks.v, v int from {self.a}.v)"
+            )
+            tdSql.execute(f"insert into {self.a} values ({point_base - 1}, 7)")
+            tdSql.execute(f"insert into {self.c} values ({point_base - 1}, 70)")
+            tdSql.execute(
+                "insert into rebind_ticks values " + " ".join(
+                    f"({point_base + index}, 1)" for index in range(point_count)
+                )
+            )
+            tdSql.execute(
+                "create stream calc_batch_rebind count_window(1) "
+                "from table(time_align(table rebind_trigger_vt, false, 'tick:PREV:_p')) "
+                "partition by tbname stream_options(fill_history) "
+                "into calc_batch_rebind_out (ws, v) as "
+                "select _twstart as ws, sum(v_p) as v "
+                "from table(time_align(table rebind_calc_vt, false, "
+                "'tick:PREV:_p;v:PREV:_p')) "
+                "where ts >= _twstart and ts <= _twend"
+            )
+            self.streams.append("calc_batch_rebind")
+            tdStream.checkStreamStatus("calc_batch_rebind")
+            before = [(point_base + index, 7) for index in range(point_count)]
+            tdSql.checkResultsByFunc(
+                sql="select cast(ws as bigint), v from calc_batch_rebind_out order by ws",
+                func=lambda: list(tdSql.queryResult) == before,
+                retry=60,
+            )
+            tdSql.execute(
+                f"alter vtable rebind_calc_vt alter column v set {self.c}.v"
+            )
+            tdSql.execute(
+                "insert into rebind_ticks values "
+                f"({point_base + point_count}, 1) ({point_base + point_count + 1}, 1)"
+            )
+            later = [(point_base + point_count, 70), (point_base + point_count + 1, 70)]
+            tdSql.checkResultsByFunc(
+                sql="select cast(ws as bigint), v from calc_batch_rebind_out order by ws",
+                func=lambda: list(tdSql.queryResult) == before + later,
+                retry=60,
+            )
+            tdStream.checkStreamStatus("calc_batch_rebind")
+            tdSql.query(
+                "select stream_id from information_schema.ins_streams "
+                f"where db_name='{self.db}' and stream_name='calc_batch_rebind'"
+            )
+            rebind_stream_id = format(int(str(tdSql.queryResult[0][0]), 16), "x")
+            rebind_full_segment = False
+            for path in glob.glob(os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.*")):
+                opener = gzip.open if path.endswith(".gz") else open
+                with opener(path, "rt", encoding="utf-8", errors="replace") as log:
+                    for line in log:
+                        if (f"STREAM:{rebind_stream_id}," in line and
+                                "record=time_align_request" in line):
+                            match = selected_pattern.search(line)
+                            if match:
+                                fields = dict(field_pattern.findall(line))
+                                if (int(fields["code"]) == 0 and
+                                        int(fields["window_count"]) == point_count and
+                                        int(match.group(1)) == point_count and
+                                        int(fields["batch_segment_count"]) == 1):
+                                    rebind_full_segment = True
+            assert rebind_full_segment, "rebind history did not complete as one calculation segment"
+
+            # Delete a PREV seed after results exist. The automatic repair uses
+            # a history context without the ordinary-backfill marker and must
+            # remain on the per-window path after real request decoding.
+            tdSql.execute(
+                "create stream calc_batch_delete count_window(1) "
+                "from table(time_align(table rebind_calc_vt, false, "
+                "'tick:PREV:_p;v:PREV:_p')) partition by tbname "
+                "stream_options(fill_history|delete_recalc|pre_filter(tick_p=1)) "
+                "into calc_batch_delete_out (ws, v) as "
+                "select _twstart as ws, sum(v_p) as v "
+                "from table(time_align(table rebind_calc_vt, false, "
+                "'tick:PREV:_p;v:PREV:_p')) "
+                "where ts >= _twstart and ts <= _twend"
+            )
+            self.streams.append("calc_batch_delete")
+            tdStream.checkStreamStatus("calc_batch_delete")
+            tdSql.checkResultsByFunc(
+                sql="select count(*), sum(v) from calc_batch_delete_out",
+                func=lambda: list(tdSql.queryResult) == [(point_count + 2, (point_count + 2) * 70)],
+                retry=60,
+            )
+            tdSql.query(
+                "select stream_id from information_schema.ins_streams "
+                f"where db_name='{self.db}' and stream_name='calc_batch_delete'"
+            )
+            delete_stream_id = format(int(str(tdSql.queryResult[0][0]), 16), "x")
+            repair_reader = LogReader(
+                [os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.[0-9]*")]
+            )
+            tdSql.execute(f"delete from {self.c} where ts={point_base - 1}")
+            tdSql.checkResultsByFunc(
+                sql="select count(*), sum(case when v is not null then 1 else 0 end) "
+                    "from calc_batch_delete_out",
+                func=lambda: list(tdSql.queryResult) == [(point_count + 2, 0)],
+                retry=60,
+            )
+            repair_requests = 0
+            repair_text = repair_reader.read()
+            for line in repair_text.splitlines():
+                if (f"STREAM:{delete_stream_id}," not in line or
+                        "record=time_align_request" not in line):
+                    continue
+                fields = dict(field_pattern.findall(line))
+                if int(fields["code"]) == 0 and int(fields["window_count"]) > 0:
+                    repair_requests += 1
+                    assert int(fields["batch_selected_window_count"]) == 0, line
+            assert repair_requests > 0, "seed deletion produced no completed repair request"
+        finally:
+            restore_errors = []
+            for config_name, value in original_config.items():
+                try:
+                    tdSql.execute(f"alter dnode 1 '{config_name} {value}'")
+                except Exception as error:
+                    restore_errors.append(f"{config_name}: {error}")
+            if notify_server is not None:
+                notify_server["stop_notify_server_background"]()
+            assert not restore_errors, f"failed to restore DNode configuration: {restore_errors}"

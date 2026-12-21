@@ -1988,3 +1988,43 @@ TEST(StreamMsgTest, TriggerCalcResponseCarriesVtableRetryProgress) {
   src.vtableCompletedWins = STREAM_CALC_REQ_MAX_WIN_NUM + 1;
   EXPECT_EQ(TSDB_CODE_INVALID_PARA, tSerializeSTriggerCalcResponse(nullptr, 0, &src));
 }
+
+TEST(StreamMsgTest, TriggerCalcRequestCountWindowDefinitionIsOptional) {
+  SSTriggerCalcRequest src = {};
+  src.streamId = 1;
+  src.runnerTaskId = 2;
+  src.sessionId = 3;
+  src.triggerType = STREAM_TRIGGER_COUNT;
+  src.gid = 4;
+  src.params = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(src.params, nullptr);
+  for (int32_t i = 0; i < 2; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = i;
+    param.wend = i;
+    ASSERT_NE(taosArrayPush(src.params, &param), nullptr);
+  }
+
+  const int32_t legacyLen = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(legacyLen, 0);
+  src.countWindowSize = 1;
+  const int32_t len = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(len, legacyLen);
+  std::vector<uint8_t> bytes(len);
+  ASSERT_EQ(len, tSerializeSTriggerCalcRequest(bytes.data(), len, &src));
+  SSTriggerCalcRequest decoded = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcRequest(bytes.data(), len, &decoded));
+  EXPECT_EQ(decoded.countWindowSize, 1);
+  tDestroySTriggerCalcRequest(&decoded);
+
+  src.countWindowSize = 0;
+  ASSERT_EQ(legacyLen, tSerializeSTriggerCalcRequest(nullptr, 0, &src));
+  bytes.resize(legacyLen);
+  ASSERT_EQ(legacyLen, tSerializeSTriggerCalcRequest(bytes.data(), legacyLen, &src));
+  decoded.countWindowSize = 9;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcRequest(bytes.data(), legacyLen, &decoded));
+  EXPECT_EQ(decoded.countWindowSize, 0);
+
+  tDestroySTriggerCalcRequest(&decoded);
+  tDestroySTriggerCalcRequest(&src);
+}

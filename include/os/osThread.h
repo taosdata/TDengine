@@ -19,6 +19,10 @@
 #define _TD_OS_THREAD_H_
 
 #include <pthread.h>
+#include <stdint.h>
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -77,6 +81,47 @@ typedef int32_t            TdThreadRwlockAttr;  // kind: 0 reader-prefer, else w
 typedef CONDITION_VARIABLE TdThreadCond;        // windows api
 typedef HANDLE             TdThreadCondAttr;    // windows api
 typedef pthread_key_t      TdThreadKey;         // pthread api
+#elif defined(__APPLE__) || defined(_TD_DARWIN_64)
+typedef pthread_t          TdThread;
+typedef pthread_spinlock_t TdThreadSpinlock;
+typedef pthread_mutex_t    TdThreadMutex;
+typedef pthread_mutexattr_t TdThreadMutexAttr;
+/* Darwin's pthread_rwlock_t (psynch) can lose wakeups when a signal interrupts
+ * the kernel wait (upstream FB24027930). Implement the lock from a mutex and
+ * two condition variables, same reader-prefer design as the Windows version:
+ *   bits  0..30  reader count
+ *   bit      31  writer holds the lock
+ * nWriterWait/nReaderWait count condition-variable waiters so Destroy can
+ * reject busy locks. owner records the writer thread for non-owner Unlock
+ * checks (reader ownership is not tracked per thread; state==0 returns EPERM).
+ * gate/readerCv/writerCv are initialized lazily (guarded by magic) so zeroed
+ * locks that never call Init stay valid (sessMgt/extConnector do this), and
+ * Destroy resets magic so a later lock lazily re-initializes. magic is written
+ * last by Init.
+ * Precondition: the lock storage (including embedded structs) must be
+ * zero-initialized before first Init or lazy use (product callers are calloc
+ * or static zero-initialized); Init/EnsureInit distinguish idle/repeat init
+ * via magic and must not receive uninitialized dirty memory. */
+#define TD_DARWIN_RWLOCK_READER_MASK 0x7fffffffu
+#define TD_DARWIN_RWLOCK_WRITER_BIT  0x80000000u
+#define TD_DARWIN_RWLOCK_MAGIC       0x54445257u
+typedef struct {
+  pthread_mutex_t gate;
+  pthread_cond_t  readerCv;
+  pthread_cond_t  writerCv;
+  pthread_t       owner;
+  uint32_t        state;
+  int32_t         nWriterWait;
+  int32_t         nReaderWait;
+  int32_t         preferWriter;
+  uint32_t        magic;
+} TdThreadRwlock;
+typedef pthread_attr_t     TdThreadAttr;
+typedef pthread_once_t     TdThreadOnce;
+typedef int32_t            TdThreadRwlockAttr;  // kind: 0 reader-prefer, else writer-prefer
+typedef pthread_cond_t     TdThreadCond;
+typedef pthread_condattr_t TdThreadCondAttr;
+typedef pthread_key_t      TdThreadKey;
 #else
 typedef pthread_t            TdThread;
 typedef pthread_spinlock_t   TdThreadSpinlock;
@@ -99,8 +144,22 @@ typedef pthread_key_t        TdThreadKey;
 #define taosThreadCleanupPush pthread_cleanup_push
 #define taosThreadCleanupPop  pthread_cleanup_pop
 #if !defined(WINDOWS)
-#if defined(_TD_DARWIN_64)  // MACOS
-#define taosThreadRwlockAttrSetKindNP(A, B) ((void)0)
+#if defined(__APPLE__) || defined(_TD_DARWIN_64)  // MACOS
+/* macOS pthread.h may not define the glibc _NP kind constants; use glibc values. */
+#ifndef PTHREAD_RWLOCK_PREFER_READER_NP
+#define PTHREAD_RWLOCK_PREFER_READER_NP 0
+#endif
+#ifndef PTHREAD_RWLOCK_PREFER_WRITER_NP
+#define PTHREAD_RWLOCK_PREFER_WRITER_NP 1
+#endif
+#ifndef PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP
+#define PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP 2
+#endif
+#ifndef PTHREAD_RWLOCK_DEFAULT_NP
+#define PTHREAD_RWLOCK_DEFAULT_NP PTHREAD_RWLOCK_PREFER_READER_NP
+#endif
+/* kind 0 is reader-prefer (Linux default); any other kind is writer-prefer. */
+#define taosThreadRwlockAttrSetKindNP(A, B) ((*(A) = ((B) == 0 ? 0 : 1)), 0)
 #elif defined(TD_ASTRA)
 #define taosThreadRwlockAttrSetKindNP(A, B) ((void)0)
 #else  // LINUX

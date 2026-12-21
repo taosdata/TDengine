@@ -11992,6 +11992,12 @@ int32_t tSerializeSTriggerCalcRequest(void* buf, int32_t bufLen, const SSTrigger
     TAOS_CHECK_EXIT(tEncodeI32(&encoder, pCodecReq->vtableCompletedWins));
     tEndEncodeStreamTailFrame(&encoder);
   }
+  if (pCodecReq->countWindowSize > 0 && taosArrayGetSize(pCodecReq->params) > 1) {
+    TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(&encoder, STREAM_COUNT_WINDOW_DEF_FRAME_MAGIC,
+                                                STREAM_COUNT_WINDOW_DEF_FRAME_VERSION, 0));
+    TAOS_CHECK_EXIT(tEncodeI64(&encoder, pCodecReq->countWindowSize));
+    tEndEncodeStreamTailFrame(&encoder);
+  }
 
   tEndEncode(&encoder);
 
@@ -12157,10 +12163,12 @@ static int32_t tDeserializeSTriggerCalcRequestImpl(void* buf, int32_t bufLen, SS
   bool ancestorSeen = false;
   bool prevWindowSeen = false;
   bool vtableRetrySeen = false;
+  bool countWindowDefSeen = false;
   pReq->resultAdmission = (SStreamResultAdmission){0};
   bool derivativeLogSeen = false;
   pReq->derivativeLogEpoch = 0;
   pReq->vtableCompletedWins = 0;
+  pReq->countWindowSize = 0;
   while (!tDecodeIsEnd(&decoder)) {
     SStreamTailFrameDecoder frame = {0};
     const int32_t           frameStart = decoder.pos;
@@ -12235,6 +12243,22 @@ static int32_t tDeserializeSTriggerCalcRequestImpl(void* buf, int32_t bufLen, SS
       }
       vtableRetrySeen = true;
       code = tDecodeI32(&frame.payloadDecoder, &pReq->vtableCompletedWins);
+      if (code == TSDB_CODE_SUCCESS)
+        code = tFinishDecodeStreamTailFrame(&frame, true);
+      else
+        tFinishDecodeStreamTailFrame(&frame, false);
+      TAOS_CHECK_EXIT(code);
+      continue;
+    }
+    if (frame.magic == STREAM_COUNT_WINDOW_DEF_FRAME_MAGIC) {
+      if (countWindowDefSeen || frame.version != STREAM_COUNT_WINDOW_DEF_FRAME_VERSION || frame.flags != 0) {
+        code = TSDB_CODE_INVALID_MSG;
+        tFinishDecodeStreamTailFrame(&frame, false);
+        goto _exit;
+      }
+      countWindowDefSeen = true;
+      code = tDecodeI64(&frame.payloadDecoder, &pReq->countWindowSize);
+      if (code == TSDB_CODE_SUCCESS && pReq->countWindowSize <= 0) code = TSDB_CODE_INVALID_MSG;
       if (code == TSDB_CODE_SUCCESS)
         code = tFinishDecodeStreamTailFrame(&frame, true);
       else

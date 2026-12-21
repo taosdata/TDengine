@@ -32,6 +32,11 @@
 #define taos_malloc malloc
 
 /**
+ * @brief Redefine this macro if you wish to override it. The default value is calloc.
+ */
+#define taos_calloc calloc
+
+/**
  * @brief Redefine this macro if you wish to override it. The default value is realloc.
  */
 #define taos_realloc realloc

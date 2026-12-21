@@ -586,6 +586,7 @@ bool    tsDisableStream = false;
 int32_t tsStreamBufferSize = 0;       // MB
 int32_t tsStreamTriggerMaxPendingParams = 1 * 1024 * 1024;
 int32_t tsStreamTimeAlignCalcMaxWindows = 512;
+bool    tsStreamTimeAlignBatchExec = false;
 int32_t tsStreamTriggerMaxMetas = 32768;              // per realtime context; 0 = unlimited
 int32_t tsStreamTriggerMetaPoolIdleTtlMs = 10000;     // empty meta pool idle TTL before shrinking to min
 int64_t tsStreamBufferSizeBytes = 0;  // bytes
@@ -1379,6 +1380,10 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
                                CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTimeAlignCalcMaxWindows", tsStreamTimeAlignCalcMaxWindows, 1,
                                INT32_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddBool(pCfg, "streamTimeAlignBatchExec", tsStreamTimeAlignBatchExec, CFG_SCOPE_SERVER,
+                               CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddBool(pCfg, "streamPerfLogEnabled", tsStreamPerfLogEnabled, CFG_SCOPE_SERVER, CFG_DYN_SERVER,
+                               CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMaxMetas", tsStreamTriggerMaxMetas, 0, INT32_MAX, CFG_SCOPE_SERVER,
                                CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMetaPoolIdleTtlMs", tsStreamTriggerMetaPoolIdleTtlMs, 0, 3600000,
@@ -2740,6 +2745,12 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTimeAlignCalcMaxWindows");
   atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, pItem->i32);
 
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTimeAlignBatchExec");
+  atomic_store_8((int8_t volatile*)&tsStreamTimeAlignBatchExec, pItem->bval);
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamPerfLogEnabled");
+  atomic_store_8((int8_t volatile*)&tsStreamPerfLogEnabled, pItem->bval);
+
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTriggerMaxMetas");
   atomic_store_32(&tsStreamTriggerMaxMetas, pItem->i32);
 
@@ -3779,6 +3790,20 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
     int32_t oldValue = atomic_load_32(&tsStreamTimeAlignCalcMaxWindows);
     atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, pItem->i32);
     uInfo("%s set from %d to %d", name, oldValue, pItem->i32);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamTimeAlignBatchExec") == 0) {
+    bool oldValue = atomic_load_8((int8_t volatile*)&tsStreamTimeAlignBatchExec) != 0;
+    atomic_store_8((int8_t volatile*)&tsStreamTimeAlignBatchExec, pItem->bval);
+    uInfo("%s set from %d to %d", name, oldValue, pItem->bval);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamPerfLogEnabled") == 0) {
+    bool oldValue = atomic_load_8((int8_t volatile*)&tsStreamPerfLogEnabled) != 0;
+    atomic_store_8((int8_t volatile*)&tsStreamPerfLogEnabled, pItem->bval);
+    uInfo("%s set from %d to %d", name, oldValue, pItem->bval);
     goto _exit;
   }
 

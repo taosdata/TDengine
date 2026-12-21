@@ -40,6 +40,7 @@
 #include "querytask.h"
 #include "storageapi.h"
 #include "streamexecutorInt.h"
+#include "streamTimeAlignBatch.h"
 #include "taosdef.h"
 #include "tarray.h"
 #include "tcompare.h"
@@ -2606,6 +2607,145 @@ int32_t clearStatesForOperator(SOperatorInfo* pOper) {
   return code;
 }
 
+static bool streamTimeAlignOperatorContains(const SOperatorInfo* pOper, const SOperatorInfo* pTarget) {
+  if (pOper == NULL) return false;
+  if (pOper == pTarget) return true;
+  for (int32_t i = 0; i < pOper->numOfDownstream; ++i) {
+    if (streamTimeAlignOperatorContains(pOper->pDownstream[i], pTarget)) return true;
+  }
+  return false;
+}
+
+static int32_t streamResetTimeAlignAboveHost(SOperatorInfo* pOper, const SOperatorInfo* pHost) {
+  if (pOper == NULL || pOper == pHost) return TSDB_CODE_SUCCESS;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pOper->operatorType != QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL) {
+    freeResetOperatorParams(pOper, OP_GET_PARAM, true);
+    freeResetOperatorParams(pOper, OP_NOTIFY_PARAM, true);
+    if (pOper->fpSet.resetStateFn != NULL) code = pOper->fpSet.resetStateFn(pOper);
+    pOper->status = OP_NOT_OPENED;
+    pOper->resultInfo.totalRows = 0;
+  }
+  for (int32_t i = 0; code == TSDB_CODE_SUCCESS && i < pOper->numOfDownstream; ++i) {
+    if (streamTimeAlignOperatorContains(pOper->pDownstream[i], pHost)) {
+      code = streamResetTimeAlignAboveHost(pOper->pDownstream[i], pHost);
+    } else if (pOper->operatorType == QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL) {
+      code = clearStatesForOperator(pOper->pDownstream[i]);
+    }
+  }
+  return code;
+}
+
+bool qStreamTimeAlignBatchSupported(qTaskInfo_t tInfo) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  if (pTaskInfo == NULL) return false;
+  if (!pTaskInfo->timeAlignBatchChecked) {
+    pTaskInfo->timeAlignBatchSafe = streamTimeAlignBatchPlanEligible(pTaskInfo);
+    pTaskInfo->timeAlignBatchChecked = true;
+  }
+  return pTaskInfo->timeAlignBatchSafe;
+}
+
+static void streamTimeAlignRequestStatAdd(uint64_t* pValue, uint64_t delta) {
+  *pValue = UINT64_MAX - *pValue < delta ? UINT64_MAX : *pValue + delta;
+}
+
+int32_t qStreamTimeAlignBatchBegin(qTaskInfo_t tInfo, int32_t firstWinIdx, int32_t endWinIdxExclusive) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  if (pTaskInfo == NULL || pTaskInfo->pRoot == NULL || pTaskInfo->pStreamRuntimeInfo == NULL ||
+      !pTaskInfo->timeAlignBatchSafe || pTaskInfo->timeAlignBatchHost == NULL ||
+      pTaskInfo->timeAlignBatchActive) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SStreamRuntimeFuncInfo* pRuntime = &pTaskInfo->pStreamRuntimeInfo->funcInfo;
+  if (pRuntime->isMultiGroupCalc || pRuntime->withExternalWindow || pRuntime->pStreamPesudoFuncVals == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t nWin = taosArrayGetSize(pRuntime->pStreamPesudoFuncVals);
+  if (firstWinIdx < 0 || endWinIdxExclusive <= firstWinIdx || endWinIdxExclusive > nWin) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  STimeWindow envelope = {0};
+  int64_t     prevStart = 0;
+  for (int32_t i = firstWinIdx; i < endWinIdxExclusive; ++i) {
+    const SSTriggerCalcParam* pParam = taosArrayGet(pRuntime->pStreamPesudoFuncVals, i);
+    if (pParam == NULL || pParam->wstart != pParam->wend ||
+        (i > firstWinIdx && pParam->wstart <= prevStart)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    if (i == firstWinIdx) {
+      envelope.skey = pParam->wstart;
+      envelope.ekey = pParam->wend;
+    } else {
+      envelope.ekey = pParam->wend;
+    }
+    prevStart = pParam->wstart;
+  }
+
+  const SSTriggerCalcParam* pFirst = taosArrayGet(pRuntime->pStreamPesudoFuncVals, firstWinIdx);
+  SStreamTimeAlignRequestStats* pStats = &pTaskInfo->pStreamRuntimeInfo->timeAlignStats;
+  streamTimeAlignRequestStatAdd(&pStats->batchSegmentCount, 1);
+  streamTimeAlignRequestStatAdd(&pStats->batchSelectedWindowCount,
+                                (uint64_t)(endWinIdxExclusive - firstWinIdx));
+  pTaskInfo->timeAlignBatchActive = true;
+  pTaskInfo->timeAlignBatchWindow = (STimeWindow){.skey = pFirst->wstart, .ekey = pFirst->wend};
+  pTaskInfo->timeAlignBatchEnvelope = envelope;
+  pRuntime->curIdx = firstWinIdx;
+  pRuntime->curOutIdx = firstWinIdx;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qStreamTimeAlignBatchAdvance(qTaskInfo_t tInfo, int32_t nextWinIdx) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  if (pTaskInfo == NULL || pTaskInfo->pRoot == NULL || pTaskInfo->pStreamRuntimeInfo == NULL ||
+      !pTaskInfo->timeAlignBatchActive || pTaskInfo->timeAlignBatchHost == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SStreamRuntimeFuncInfo* pRuntime = &pTaskInfo->pStreamRuntimeInfo->funcInfo;
+  int32_t nWin = taosArrayGetSize(pRuntime->pStreamPesudoFuncVals);
+  if (nextWinIdx < 0 || nextWinIdx >= nWin) return TSDB_CODE_INVALID_PARA;
+  const SSTriggerCalcParam* pParam = taosArrayGet(pRuntime->pStreamPesudoFuncVals, nextWinIdx);
+  if (pParam == NULL || pParam->wstart != pParam->wend) return TSDB_CODE_INVALID_PARA;
+
+  int64_t self = taosGetSelfPthreadId();
+  taosWLockLatch(&pTaskInfo->lock);
+  int64_t previousOwner = atomic_val_compare_exchange_64(&pTaskInfo->owner, 0, self);
+  taosWUnLockLatch(&pTaskInfo->lock);
+  if (previousOwner != 0) return TSDB_CODE_QRY_IN_EXEC;
+
+  pTaskInfo->timeAlignBatchWindow = (STimeWindow){.skey = pParam->wstart, .ekey = pParam->wend};
+  pRuntime->curIdx = nextWinIdx;
+  pRuntime->curOutIdx = nextWinIdx;
+  pRuntime->statementTimeNs = 0;
+  int32_t code = streamResetTimeAlignAboveHost(pTaskInfo->pRoot, pTaskInfo->timeAlignBatchHost);
+  atomic_store_64(&pTaskInfo->owner, 0);
+  return code;
+}
+
+void qStreamTimeAlignBatchEnd(qTaskInfo_t tInfo) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  if (pTaskInfo == NULL) return;
+  if (pTaskInfo->timeAlignBatchActive && pTaskInfo->pStreamRuntimeInfo != NULL &&
+      pTaskInfo->timeAlignBatchHost != NULL) {
+    uint64_t peak = virtualScanTimeAlignBatchCarryPeak(pTaskInfo->timeAlignBatchHost);
+    SStreamTimeAlignRequestStats* pStats = &pTaskInfo->pStreamRuntimeInfo->timeAlignStats;
+    pStats->batchCarryPeakBytes = TMAX(pStats->batchCarryPeakBytes, peak);
+  }
+  pTaskInfo->timeAlignBatchActive = false;
+  pTaskInfo->timeAlignBatchWindow = (STimeWindow){0};
+  pTaskInfo->timeAlignBatchEnvelope = (STimeWindow){0};
+}
+
+bool qStreamTimeAlignBatchStopRequested(qTaskInfo_t tInfo) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  return pTaskInfo != NULL && pTaskInfo->timeAlignBatchActive &&
+         virtualScanTimeAlignBatchStopRequested(pTaskInfo->timeAlignBatchHost);
+}
+
 int32_t streamClearStatesForOperators(qTaskInfo_t tInfo) {
   int32_t        code = 0;
   SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)tInfo;
@@ -2647,6 +2787,7 @@ int32_t streamClearStatesForOperators(qTaskInfo_t tInfo) {
     return TSDB_CODE_QRY_IN_EXEC;
   }
 
+  qStreamTimeAlignBatchEnd(pTaskInfo);
   SOperatorInfo* pOper = pTaskInfo->pRoot;
   if (pTaskInfo->pStreamRuntimeInfo != NULL) {
     pTaskInfo->pStreamRuntimeInfo->funcInfo.statementTimeNs = 0;
