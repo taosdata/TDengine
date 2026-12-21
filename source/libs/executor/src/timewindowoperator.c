@@ -23,6 +23,7 @@
 #include "osLz4.h"
 #include "query.h"
 #include "querytask.h"
+#include "tRealloc.h"
 #include "talgo.h"
 #include "taoserror.h"
 #include "tchecksum.h"
@@ -1778,12 +1779,293 @@ bool inSlidingWindow(const SInterval* pInterval, const STimeWindow* pWin, const 
   return inCalSlidingWindow(pInterval, pWin, pBlockInfo->calWin.skey, pBlockInfo->calWin.ekey);
 }
 
-int32_t getNextQualifiedWindow(SInterval* pInterval, STimeWindow* pNext, SDataBlockInfo* pDataBlockInfo,
-                               TSKEY* primaryKeys, int32_t prevPosition, int32_t order) {
+#define MAX_INTERVAL_BOUNDARIES 32768
+#define MAX_INTERVAL_MISS_RUNS  4
+#define MAX_INTERVAL_EXCEPTIONS 1024
+
+static void clearIntervalBoundaries(SIntervalBoundaries* bounds) {
+  taosMemFree(bounds->keys);
+  taosMemFree(bounds->exceptions);
+  *bounds = (SIntervalBoundaries){0};
+}
+
+static bool reserveIntervalKeys(SIntervalBoundaries* bounds, int32_t count) {
+  if (count <= bounds->capacity) return true;
+  if (count > MAX_INTERVAL_BOUNDARIES) {
+    bounds->frozen = true;
+    return false;
+  }
+  int32_t capacity = bounds->capacity ? bounds->capacity : 64;
+  while (capacity < count) capacity *= 2;
+  TSKEY* keys = taosTryReallocCache(bounds->keys, capacity * sizeof(TSKEY));
+  if (keys == NULL) {
+    // Preserve the proven prefix without retrying on every window.
+    bounds->frozen = true;
+    return false;
+  }
+  bounds->keys = keys;
+  bounds->capacity = (uint16_t)capacity;
+  return true;
+}
+
+static void recordIntervalBoundary(SIntervalBoundaries* bounds,
+                                   const STimeWindow* win, TSKEY previous) {
+  if (bounds->frozen || win->skey == TSKEY_MIN || win->ekey <= win->skey ||
+      win->ekey >= TSKEY_MAX - 1) {
+    return;
+  }
+
+  int32_t span = bounds->steps ? bounds->steps : 1;
+  int32_t index = bounds->size ? bounds->size - span : 0;
+  if (index > 0 && bounds->steps) {
+    // Only a real slide from the last start can extend the sequence.
+    if (previous != bounds->keys[index - 1] || win->skey <= previous) {
+      return;
+    }
+    // Repeated slides can differ from adding the whole interval across
+    // a skipped local time. Never overwrite a previously computed end.
+    if (index >= span && bounds->keys[index] != win->skey) {
+      bounds->frozen = true;
+      return;
+    }
+  } else if (index > 0 && bounds->keys[index] != win->skey) {
+    return;
+  }
+  if (!reserveIntervalKeys(bounds, index + span + 1)) return;
+  bounds->keys[index] = win->skey;
+  bounds->keys[index + span] = win->ekey + 1;
+  bounds->size = (uint16_t)(index + span + 1);
+}
+
+static int32_t intervalBoundarySteps(const SInterval* interval,
+                                     const STimeWindow* win) {
+  if (taosTimeCanReuseWindowEnd(interval, win->skey, win->ekey,
+                                TSDB_ORDER_ASC)) {
+    return 1;
+  }
+  if (!IS_CALENDAR_DAY_DURATION(interval->intervalUnit) ||
+      !IS_CALENDAR_DAY_DURATION(interval->slidingUnit) ||
+      interval->sliding <= 0 || interval->interval <= interval->sliding ||
+      interval->interval % interval->sliding != 0) {
+    return 0;
+  }
+
+  int64_t steps = interval->interval / interval->sliding;
+  if (steps >= MAX_INTERVAL_BOUNDARIES) return 0;
+  // Validate both calendar durations with the same precision and zone
+  // checks as adjacent windows. Days and weeks are stored in ticks.
+  SInterval step = *interval;
+  step.interval = interval->sliding;
+  step.intervalUnit = interval->slidingUnit;
+  if (!taosTimeCanReuseWindowEnd(&step, win->skey, win->ekey, TSDB_ORDER_ASC)) {
+    return 0;
+  }
+  step.interval = step.sliding = interval->interval;
+  step.intervalUnit = step.slidingUnit = interval->intervalUnit;
+  return taosTimeCanReuseWindowEnd(&step, win->skey, win->ekey, TSDB_ORDER_ASC)
+             ? (int32_t)steps
+             : 0;
+}
+
+SIntervalBoundaries* prepareIntervalBoundaries(SIntervalBoundaries* bounds,
+                                               const SInterval* interval,
+                                               const STimeWindow* win,
+                                               TSKEY first, TSKEY last,
+                                               bool needNext) {
+  if (bounds->frozen && !bounds->keys) return NULL;
+  int32_t steps = intervalBoundarySteps(interval, win);
+  if (!steps) return NULL;
+  bool rewound = first < bounds->lastBlockEnd;
+  bounds->lastBlockEnd = last;
+  if (bounds->keys == NULL) {
+    // A row can belong to later slides even if the first window covers
+    // the entire block. Defer single-window blocks only for tumbling.
+    if (rewound) bounds->missRuns = 1;
+    if (bounds->missRuns == 0 || (steps == 1 && !needNext)) return NULL;
+    bounds->steps = steps > 1 ? (uint16_t)steps : 0;
+    // The first pass builds the prefix. Count only later passes.
+    bounds->missRuns = 0;
+  } else if (rewound && ++bounds->missRuns > MAX_INTERVAL_MISS_RUNS) {
+    clearIntervalBoundaries(bounds);
+    bounds->frozen = true;
+    return NULL;
+  }
+
+  recordIntervalBoundary(bounds, win, TSKEY_MIN);
+  return bounds->keys != NULL ? bounds : NULL;
+}
+
+// Limit the arithmetic path to civil years 1..9999 and representable
+// timestamps. The time zone library may report an open-ended range.
+static TSKEY rangeTicks(int64_t seconds, int64_t scale) {
+  if (seconds < -62135596800LL) seconds = -62135596800LL;
+  if (seconds > 253402300800LL) seconds = 253402300800LL;
+  if (seconds < INT64_MIN / scale) return INT64_MIN;
+  if (seconds > INT64_MAX / scale) return INT64_MAX;
+  return seconds * scale;
+}
+
+static bool loadOffsetRange(SIntervalBoundaries* bounds, timezone_t zone,
+                            TSKEY start, int64_t scale) {
+  STzOffsetRange range;
+  if (!taosGetTimezoneRange(zone, start / scale, &range)) return false;
+  bounds->range.from = rangeTicks(range.from, scale);
+  bounds->range.until = rangeTicks(range.until, scale);
+  bounds->range.safeFrom = rangeTicks(range.safeFrom, scale);
+  bounds->range.safeUntil = rangeTicks(range.safeUntil, scale);
+  return start >= bounds->range.from && start < bounds->range.until;
+}
+
+SIntervalBoundaries* prepareHashBoundaries(SIntervalBoundaries* bounds,
+                                           const SInterval* interval,
+                                           const STimeWindow* win, TSKEY first,
+                                           TSKEY last, bool needNext) {
+  if (bounds->ticksPerSec) {
+    if (first < bounds->lastBlockEnd) bounds->repeated = true;
+    bounds->lastBlockEnd = last;
+    return bounds;
+  }
+
+  // Only the ordinary ascending input loop uses a stable zone and scale.
+  // Retain the array for months and for builds without range support.
+  if (!bounds->keys && !bounds->frozen && !interval->offset &&
+      IS_CALENDAR_DAY_DURATION(interval->intervalUnit) &&
+      intervalBoundarySteps(interval, win)) {
+    int64_t scale = TSDB_TICK_PER_SECOND(interval->precision);
+    if (loadOffsetRange(bounds, interval->timezone, win->skey, scale)) {
+      bounds->ticksPerSec = scale;
+      bounds->lastBlockEnd = last;
+      return bounds;
+    }
+  }
+  return prepareIntervalBoundaries(bounds, interval, win, first, last,
+                                   needNext);
+}
+
+static bool advanceException(SIntervalBoundaries* bounds, const SInterval* iv,
+                             STimeWindow* win) {
+  SIntervalException* entries = bounds->exceptions;
+  int32_t             size = bounds->size;
+  if (size && win->skey <= entries[size - 1].current.skey) {
+    int32_t index = bounds->cursor;
+    if (index >= size || entries[index].current.skey != win->skey) {
+      SIntervalException* hit = taosbsearch(&win->skey, entries, size,
+                                           sizeof(*entries), compareInt64Val,
+                                           TD_EQ);
+      if (!hit) return false;
+      index = (int32_t)(hit - entries);
+    }
+    // Adjacent windows also depend on the previous end.
+    if (entries[index].current.ekey != win->ekey) return false;
+    *win = entries[index].next;
+    bounds->cursor = (uint16_t)(index + 1);
+    return true;
+  }
+
+  // Append only observed transitions. Never interpolate across a gap.
+  if (bounds->frozen || size == MAX_INTERVAL_EXCEPTIONS ||
+      win->ekey <= win->skey || win->ekey >= TSKEY_MAX - 1) {
+    return false;
+  }
+  STimeWindow current = *win;
+  getNextTimeWindow(iv, win, TSDB_ORDER_ASC);
+  if (win->skey <= current.skey || win->ekey <= win->skey ||
+      win->ekey >= TSKEY_MAX - 1) {
+    return true;
+  }
+  if (size == bounds->capacity) {
+    int32_t capacity = size ? 2 * size : 32;
+    entries = taosTryReallocCache(entries, capacity * sizeof(*entries));
+    if (!entries) {
+      bounds->frozen = true;
+      return true;
+    }
+    bounds->exceptions = entries;
+    bounds->capacity = (uint16_t)capacity;
+  }
+  entries[size] = (SIntervalException){current, *win};
+  ++bounds->size;
+  return true;
+}
+
+static bool advanceInRange(SIntervalBoundaries* bounds, const SInterval* iv,
+                           STimeWindow* win) {
+  TSKEY start = win->skey;
+  if (start == TSKEY_MIN || start % bounds->ticksPerSec ||
+      start > TSKEY_MAX - iv->sliding) {
+    return false;
+  }
+  STzOffsetRange* range = &bounds->range;
+  if ((start < range->from || start >= range->until) &&
+      !loadOffsetRange(bounds, iv->timezone, start, bounds->ticksPerSec)) {
+    return false;
+  }
+
+  TSKEY next = start + iv->sliding;
+  if (next > TSKEY_MAX - iv->interval) return false;
+  // Both targets must have unique local times. A rollback can repeat
+  // the target even if the offset changes only after the candidate.
+  // A day can begin at the transition itself, after a missing midnight.
+  // Its first valid clock time must not propagate to the next day.
+  if (start == range->from || next < range->safeFrom ||
+      next + iv->interval >= range->safeUntil) {
+    return bounds->repeated && advanceException(bounds, iv, win);
+  }
+  if (iv->sliding == iv->interval && win->ekey != next - 1) return false;
+  win->skey = next;
+  win->ekey = next + iv->interval - 1;
+  return true;
+}
+
+static bool lookupIntervalWindow(SIntervalBoundaries* bounds,
+                                 STimeWindow* win) {
+  // A slide needs both the current and next proven starts.
+  int32_t last = bounds->size - bounds->steps - 1;
+  TSKEY*  keys = bounds->keys;
+  if (last <= 0 || win->skey < keys[0] || win->skey >= keys[last]) {
+    return false;
+  }
+  int32_t index = bounds->cursor;
+  if (keys[index] != win->skey) {
+    TSKEY* match = taosbsearch(&win->skey, keys, last, sizeof(TSKEY),
+                               compareInt64Val, TD_EQ);
+    if (match == NULL) return false;
+    index = (int32_t)(match - keys);
+  }
+  bounds->cursor = (uint16_t)(index + 1);
+  bounds->missRuns = 0;
+  if (bounds->steps) win->skey = keys[index + 1];
+  win->ekey = keys[index + 1 + bounds->steps] - 1;
+  return true;
+}
+
+int32_t getNextQualifiedWindow(SInterval* pInterval, STimeWindow* pNext,
+                               SDataBlockInfo* pDataBlockInfo,
+                               TSKEY* primaryKeys, int32_t prevPosition,
+                               int32_t order, SIntervalBoundaries* bounds) {
   bool ascQuery = (order != TSDB_ORDER_DESC);
 
-  int32_t precision = pInterval->precision;
-  getNextTimeWindow(pInterval, pNext, order);
+  if (bounds == NULL) {
+    getNextTimeWindow(pInterval, pNext, order);
+  } else if (bounds->ticksPerSec) {
+    if (!advanceInRange(bounds, pInterval, pNext)) {
+      getNextTimeWindow(pInterval, pNext, order);
+    }
+  } else if (bounds->steps) {
+    if (!lookupIntervalWindow(bounds, pNext)) {
+      TSKEY previous = pNext->skey;
+      getNextTimeWindow(pInterval, pNext, order);
+      recordIntervalBoundary(bounds, pNext, previous);
+    }
+  } else {
+    pNext->skey = taosTimeNextFromEnd(pInterval, pNext->skey, pNext->ekey,
+                                      order);
+    if (!lookupIntervalWindow(bounds, pNext)) {
+      pNext->ekey = taosTimeGetIntervalEnd(pNext->skey, pInterval);
+      // A block-tail probe can supply the first window of the next block.
+      recordIntervalBoundary(bounds, pNext, TSKEY_MIN);
+    }
+  }
 
   // next time window is not in current block
   if ((pNext->skey > pDataBlockInfo->window.ekey && order == TSDB_ORDER_ASC) ||
@@ -1828,6 +2110,9 @@ int32_t getNextQualifiedWindow(SInterval* pInterval, STimeWindow* pNext, SDataBl
           IS_CALENDAR_DAY_DURATION(pInterval->intervalUnit)) {
         pNext->skey = taosTimeTruncate(next, pInterval);
         pNext->ekey = taosTimeGetIntervalEnd(pNext->skey, pInterval);
+        if (bounds != NULL && !bounds->steps && !bounds->ticksPerSec) {
+          recordIntervalBoundary(bounds, pNext, TSKEY_MIN);
+        }
       } else {
         pNext->ekey += ((next - pNext->ekey + pInterval->sliding - 1) / pInterval->sliding) * pInterval->sliding;
         pNext->skey = pNext->ekey - pInterval->interval + 1;
@@ -2421,6 +2706,17 @@ static bool hashIntervalAgg(SOperatorInfo* pOperatorInfo, SResultRowInfo* pResul
     doCloseWindow(pResultRowInfo, pInfo, pResult);
   }
 
+  SIntervalBoundaries* bounds = NULL;
+  SInterval*           interval = &pInfo->interval;
+  bool needNext = startPos + forwardRows < pBlock->info.rows;
+  if (sorted && ascScan && tsCols != NULL && pFast == NULL &&
+      pInfo->pExInterval == NULL) {
+    // One open shares the same interval and time zone across all groups.
+    TSKEY last = tsCols[pBlock->info.rows - 1];
+    bounds = prepareHashBoundaries(&pInfo->boundaries, interval, &win, ts,
+                                   last, needNext);
+  }
+
   STimeWindow nextWin = win;
   int32_t rows = pBlock->info.rows;
 
@@ -2434,18 +2730,21 @@ static bool hashIntervalAgg(SOperatorInfo* pOperatorInfo, SResultRowInfo* pResul
       } else if (pFast != NULL && nextPos >= pBlock->info.rows) {
         break;
       } else {
-        startPos = getNextQualifiedWindow(&pInfo->interval, &nextWin, &pBlock->info, tsCols,
-                                          forwardRows - 1 + startPos, pInfo->binfo.inputTsOrder);
+        startPos = getNextQualifiedWindow(interval, &nextWin, &pBlock->info,
+                                          tsCols, nextPos - 1,
+                                          pInfo->binfo.inputTsOrder, bounds);
         if (startPos < 0) {
           break;
         }
       }
     } else {
       pBlock->info.rows = forwardRows;
-      int32_t newStartOff = forwardRows >= 1
-                                ? getNextQualifiedWindow(&pInfo->interval, &nextWin, &pBlock->info, tsCols + startPos,
-                                                         forwardRows - 1, pInfo->binfo.inputTsOrder)
-                                : -1;
+      int32_t newStartOff = -1;
+      if (forwardRows >= 1) {
+        newStartOff = getNextQualifiedWindow(interval, &nextWin, &pBlock->info,
+                                             tsCols + startPos, forwardRows - 1,
+                                             pInfo->binfo.inputTsOrder, NULL);
+      }
       pBlock->info.rows = rows;
       if (newStartOff >= 0) {
         startPos += newStartOff;
@@ -2684,6 +2983,7 @@ static int32_t doOpenIntervalAgg(SOperatorInfo* pOperator) {
     return TSDB_CODE_SUCCESS;
   }
 
+  pInfo->boundaries.lastBlockEnd = TSKEY_MIN;
   while (1) {
     int64_t downstreamStartUs = taosGetTimestampUs();
     SSDataBlock* pBlock = getNextBlockFromDownstreamRemainDetach(pOperator, 0);
@@ -2720,6 +3020,7 @@ static int32_t doOpenIntervalAgg(SOperatorInfo* pOperator) {
     pInfo->timing.hashElapsedUs += taosGetTimestampUs() - hashStartUs;
     if (stop) break;
   }
+  clearIntervalBoundaries(&pInfo->boundaries);
 
   if (pInfo->indefRowsMode) {
     code = closeAllIndefRowsWindowStates(pOperator, &pInfo->indefRows);
@@ -4658,6 +4959,8 @@ void destroyIntervalOperatorInfo(void* param) {
           pTiming->buildElapsedUs / 1000.0, pTiming->filterCalls, pTiming->filterElapsedUs / 1000.0);
   }
 
+  // A task error can jump past the normal end of the input loop.
+  clearIntervalBoundaries(&pInfo->boundaries);
   releaseExIntervalInfo(&pInfo->pExInterval);
   cleanupBasicInfo(&pInfo->binfo);
   cleanupIndefRowsRuntime(&pInfo->indefRows, pInfo->pOperator);
@@ -4803,6 +5106,7 @@ static int32_t resetInterval(SOperatorInfo* pOper, SIntervalAggOperatorInfo* pIn
   bool fastInterval = (pIntervalInfo->aggSup.pFastInterval != NULL);
   bool exInterval = (pIntervalInfo->pExInterval != NULL);
   pOper->status = OP_NOT_OPENED;
+  clearIntervalBoundaries(&pIntervalInfo->boundaries);
 
   if (exInterval) {
     releaseExIntervalInfo(&pIntervalInfo->pExInterval);
@@ -7293,8 +7597,9 @@ static void doMergeIntervalAggImpl(SOperatorInfo* pOperatorInfo, SResultRowInfo*
   STimeWindow nextWin = win;
   while (1) {
     int32_t prevEndPos = forwardRows - 1 + startPos;
-    startPos = getNextQualifiedWindow(&iaInfo->interval, &nextWin, &pBlock->info, tsCols, prevEndPos,
-                                      iaInfo->binfo.inputTsOrder);
+    startPos = getNextQualifiedWindow(&iaInfo->interval, &nextWin,
+                                      &pBlock->info, tsCols, prevEndPos,
+                                      iaInfo->binfo.inputTsOrder, NULL);
     if (startPos < 0) {
       break;
     }

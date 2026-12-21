@@ -45,6 +45,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -42923,6 +42924,34 @@ class StreamTriggerIntervalGapTest : public StreamTriggerRowObservabilityTest {
   }
 };
 
+TEST_F(StreamTriggerIntervalGapTest, FirstStepIgnoresSavedCalendarEnd) {
+  const TSKEY day = 86400000;
+  ConfigureInterval(day, 'd', day, 'd');
+  const TSKEY first = group_.oldThreshold + 1;
+  // A restored predecessor can have a clipped end.
+  group_.prevWindow = {first - day, first - 500};
+  group_.newThreshold = first + 3 * day;
+  gTriggerRowState.deferAcquire = true;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, StartCheck());
+  SObjListIter iter = {};
+  taosObjListInitIter(&group_.pPendingCalcParams, &iter, TOBJLIST_ITER_FORWARD);
+  for (int i = 0; i < 3; ++i) {
+    const auto* param =
+        static_cast<SSTriggerCalcParam*>(taosObjListIterNext(&iter));
+    ASSERT_NE(nullptr, param);
+    EXPECT_EQ(first + i * day, param->wstart);
+    EXPECT_EQ(first + (i + 1) * day - 1, param->wend);
+    EXPECT_EQ(i == 0 ? 4 : 0, param->wrownum);
+  }
+  EXPECT_EQ(nullptr, taosObjListIterNext(&iter));
+  ASSERT_EQ(1, group_.windows.neles);
+  const auto* open =
+      static_cast<SSTriggerWindow*>(taosObjListGetHead(&group_.windows));
+  ASSERT_NE(nullptr, open);
+  EXPECT_EQ(group_.newThreshold, open->range.skey);
+}
+
 TEST_F(StreamTriggerIntervalGapTest, IgnoreNoDataSuppressesClosedEmptyWindowNotificationsAcrossBatches) {
   CheckGap(true, false, 2 * STREAM_CALC_REQ_MAX_WIN_NUM);
 }
@@ -52365,6 +52394,40 @@ TEST(StreamTriggerTaskRecalcTest, AutomaticIntervalReplayIncludesOneSuccessorFor
   stTriggerTaskDestroyRecalcRequest(&request);
   tzfree(timezone);
 }
+
+#ifndef TD_ASTRA
+TEST(StreamTriggerTaskRecalcTest, CalendarReplayIncludesOneDstSuccessor) {
+  using Zone = std::remove_pointer<timezone_t>::type;
+  std::unique_ptr<Zone, decltype(&tzfree)> ny(tzalloc("America/New_York"),
+                                              tzfree);
+  ASSERT_NE(ny.get(), nullptr);
+  CountRecalcFixture fixture;
+  fixture.task_.triggerType = STREAM_TRIGGER_SLIDING;
+  fixture.task_.placeHolderBitmap = PLACE_HOLDER_PREV_WEND;
+  SInterval& interval = fixture.task_.interval;
+  interval.timezone = ny.get();
+  interval.intervalUnit = interval.slidingUnit = 'd';
+  interval.precision = TSDB_TIME_PRECISION_MILLI;
+  interval.interval = interval.sliding = 86400000;
+  const TSKEY spring = 1741496400000LL;
+  const TSKEY after = 1741579200000LL;
+  fixture.group_.oldThreshold = fixture.group_.newThreshold =
+      after + 2 * interval.interval;
+  STimeWindow requested = {spring, after - 1};
+  int32_t code =
+      stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &requested,
+                                    false, false, true, 0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(0, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(spring - interval.interval, request->scanRange.skey);
+  EXPECT_EQ(after + interval.interval - 1, request->scanRange.ekey);
+  EXPECT_EQ(spring, request->calcRange.skey);
+  EXPECT_EQ(after - 1, request->calcRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+}
+#endif
 
 TEST(StreamTriggerTaskRecalcTest, StatePreviousWindowReplayStartsAtFillHistoryBoundary) {
   CountRecalcFixture fixture;

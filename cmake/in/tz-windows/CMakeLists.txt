@@ -73,11 +73,12 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/localtime.c"
     "\tif (nread < tzheadsize) return nread < 0 ? errno : EINVAL;\n"
     "${_after}")
 
-add_library(tz STATIC "${CMAKE_CURRENT_BINARY_DIR}/localtime.c"
+configure_file(taosTzSegment.c taosTzSegment.c COPYONLY)
+add_library(tz STATIC "${CMAKE_CURRENT_BINARY_DIR}/taosTzSegment.c"
     "${TZ_SOURCE}/asctime.c" "${TZ_SOURCE}/difftime.c"
     "${TZ_SOURCE}/strftime.c" "${CMAKE_CURRENT_LIST_DIR}/tzWindows.c"
     "${_data}")
 target_compile_definitions(tz PRIVATE TD_TZ_LIBRARY=1
     time_tz=time_t TM_GMTOFF=tm_gmtoff TM_ZONE=tm_zone THREAD_SAFE=1)
 install(TARGETS tz ARCHIVE DESTINATION lib)
-install(FILES tzWindows.h DESTINATION include)
+install(FILES tzWindows.h taosTzSegment.h DESTINATION include)

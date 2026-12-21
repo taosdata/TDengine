@@ -33,6 +33,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #if defined(__linux__)
@@ -76,6 +77,7 @@ SStreamVcColsCache* sysTableScanAcquireVcColsCache(const SStoreMeta* pMeta, void
                                                  const uint64_t fingerprint[2], int64_t vtableGen);
 }
 #include "stub.h"
+#include "tRealloc.h"
 #include "tcompare.h"
 #include "tdatablock.h"
 #include "ttime.h"
@@ -24419,6 +24421,735 @@ TEST(SortTupleBoundaryTest, RejectsOverflowedSchemaLengthBeforeAllocatingTuple) 
   taosArrayDestroy(orders);
   blockDataDestroy(block);
 }
+
+#ifndef TD_ASTRA
+class CalendarBoundariesTest : public ::testing::Test {
+ protected:
+  SInterval interval = {};
+  SIntervalBoundaries bounds = {};
+  const TSKEY day = 86400000;
+
+  void SetUp() override {
+    bounds.lastBlockEnd = TSKEY_MIN;
+    interval.intervalUnit = interval.slidingUnit = 'd';
+    interval.interval = interval.sliding = day;
+    interval.precision = TSDB_TIME_PRECISION_MILLI;
+  }
+
+  void TearDown() override {
+    taosMemFree(bounds.keys);
+    taosMemFree(bounds.exceptions);
+    if (interval.timezone != nullptr) {
+      tzfree(static_cast<timezone_t>(interval.timezone));
+    }
+  }
+
+  int32_t advance(STimeWindow& win, TSKEY next = TSKEY_MIN) {
+    TSKEY keys[] = {win.skey, next};
+    SDataBlockInfo block = {};
+    block.calWin = {TSKEY_MIN, TSKEY_MAX};
+    block.rows = next == TSKEY_MIN ? 1 : 2;
+    block.window = {keys[0], keys[block.rows - 1]};
+    return getNextQualifiedWindow(&interval, &win, &block, keys, 0,
+                                  TSDB_ORDER_ASC, &bounds);
+  }
+
+  SIntervalBoundaries* beginBlock(TSKEY first, TSKEY last) {
+    STimeWindow win = {first, first + day - 1};
+    return prepareIntervalBoundaries(&bounds, &interval, &win, first, last,
+                                     last > win.ekey);
+  }
+
+  void checkFourColdRuns() {
+    interval.timezone = tzalloc("UTC");
+    ASSERT_NE(nullptr, interval.timezone);
+    ASSERT_EQ(nullptr, beginBlock(0, day));
+    ASSERT_EQ(&bounds, beginBlock(0, day));
+    STimeWindow win = {0, day - 1};
+    ASSERT_EQ(1, advance(win, day));
+    ASSERT_EQ(0, bounds.missRuns);
+    for (int i = 1; i <= 4; ++i) {
+      TSKEY start = -3 * i * day;
+      ASSERT_EQ(&bounds, beginBlock(start, start + day));
+      win = {start, start + day - 1};
+      ASSERT_EQ(1, advance(win, start + day));
+      ASSERT_EQ(-1, advance(win));
+      ASSERT_EQ(i, bounds.missRuns);
+    }
+  }
+
+  void checkSequence(char unit, TSKEY length, const std::array<TSKEY, 4>& ts) {
+    interval.timezone = tzalloc("UTC");
+    ASSERT_NE(nullptr, interval.timezone);
+    interval.intervalUnit = interval.slidingUnit = unit;
+    interval.interval = interval.sliding = length;
+    for (int pass = 0; pass < 3; ++pass) {
+      STimeWindow win = {ts[0], ts[1] - 1};
+      for (int i = 1; i < 3; ++i) {
+        ASSERT_EQ(1, advance(win, ts[i]));
+        EXPECT_EQ(ts[i], win.skey);
+        EXPECT_EQ(ts[i + 1] - 1, win.ekey);
+        if (pass > 0) EXPECT_EQ(i, bounds.cursor);
+      }
+      EXPECT_EQ(3, bounds.size);
+    }
+  }
+
+  void checkTransition(TSKEY first, TSKEY change, TSKEY after) {
+    interval.timezone = tzalloc("America/New_York");
+    ASSERT_NE(nullptr, interval.timezone);
+    STimeWindow win = {first, change - 1};
+    ASSERT_EQ(1, advance(win, change));
+    EXPECT_EQ(after - 1, win.ekey);
+    // Probe beyond this block, then revisit it from another child table.
+    ASSERT_EQ(-1, advance(win));
+    ASSERT_EQ(3, bounds.size);
+    EXPECT_EQ(change, bounds.keys[0]);
+    EXPECT_EQ(after, bounds.keys[1]);
+    EXPECT_EQ(after + day, bounds.keys[2]);
+    for (int i = 0; i < 2; ++i) {
+      win = {first, change - 1};
+      ASSERT_EQ(1, advance(win, change));
+      EXPECT_EQ(1, bounds.cursor);
+      EXPECT_EQ(after - 1, win.ekey);
+      ASSERT_EQ(1, advance(win, after));
+      EXPECT_EQ(2, bounds.cursor);
+      EXPECT_EQ(after + day - 1, win.ekey);
+    }
+
+    // An interior timestamp is not proof of a matching window start.
+    const TSKEY shifted = after + 3600000;
+    win = {change + 3600000, shifted - 1};
+    ASSERT_EQ(1, advance(win, shifted));
+    EXPECT_EQ(shifted, win.skey);
+    EXPECT_EQ(shifted + day - 1, win.ekey);
+    EXPECT_EQ(3, bounds.size);
+    EXPECT_EQ(2, bounds.cursor);
+  }
+};
+
+TEST_F(CalendarBoundariesTest, MonotonicBlocksDoNotAllocate) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  EXPECT_EQ(nullptr, beginBlock(-4 * day, -2 * day));
+  EXPECT_EQ(nullptr, beginBlock(-2 * day, 0));
+  for (int i = 0; i < 64; ++i) {
+    EXPECT_EQ(nullptr, beginBlock(2 * i * day, (2 * i + 1) * day));
+  }
+  EXPECT_EQ(nullptr, bounds.keys);
+  EXPECT_EQ(0, bounds.capacity);
+  ASSERT_EQ(&bounds, beginBlock(-day, 0));
+  EXPECT_EQ(-day, bounds.keys[0]);
+  EXPECT_EQ(0, bounds.keys[1]);
+}
+
+TEST_F(CalendarBoundariesTest, SingleWindowRewindDefersAllocation) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  for (int i = 8; i >= 0; --i) {
+    EXPECT_EQ(nullptr, beginBlock(i * day, i * day));
+  }
+  EXPECT_EQ(nullptr, bounds.keys);
+  ASSERT_EQ(&bounds, beginBlock(day, 2 * day));
+  EXPECT_EQ(day, bounds.keys[0]);
+  EXPECT_EQ(0, bounds.missRuns);
+}
+
+TEST_F(CalendarBoundariesTest, FourColdRunsReleaseTheCache) {
+  ASSERT_NO_FATAL_FAILURE(checkFourColdRuns());
+  EXPECT_EQ(nullptr, beginBlock(-15 * day, -14 * day));
+  EXPECT_EQ(nullptr, bounds.keys);
+  EXPECT_EQ(0, bounds.size);
+  EXPECT_EQ(0, bounds.capacity);
+  EXPECT_TRUE(bounds.frozen);
+  EXPECT_EQ(nullptr, beginBlock(-18 * day, -17 * day));
+}
+
+TEST_F(CalendarBoundariesTest, LateHitKeepsTheCacheActive) {
+  ASSERT_NO_FATAL_FAILURE(checkFourColdRuns());
+  ASSERT_EQ(&bounds, beginBlock(0, day));
+  STimeWindow win = {0, day - 1};
+  ASSERT_EQ(1, advance(win, day));
+  EXPECT_EQ(2, bounds.cursor);
+  EXPECT_EQ(0, bounds.missRuns);
+  EXPECT_EQ(&bounds, beginBlock(0, day));
+  EXPECT_EQ(1, bounds.missRuns);
+}
+
+TEST_F(CalendarBoundariesTest, RevisitMultipleDays) {
+  checkSequence('d', 2 * day, {-2 * day, 0, 2 * day, 4 * day});
+}
+
+TEST_F(CalendarBoundariesTest, RevisitWeeks) {
+  checkSequence('w', 7 * day, {-7 * day, 0, 7 * day, 14 * day});
+}
+
+TEST_F(CalendarBoundariesTest, RevisitMonthEndClampedToLeapDay) {
+  const std::array<TSKEY, 4> dates = {1703980800000LL, 1706659200000LL,
+                                      1709164800000LL, 1711670400000LL};
+  checkSequence('n', 1, dates);
+}
+
+TEST_F(CalendarBoundariesTest, RevisitQuarters) {
+  const std::array<TSKEY, 4> dates = {1704067200000LL, 1711929600000LL,
+                                      1719792000000LL, 1727740800000LL};
+  // Calendar addition receives the duration in months.
+  checkSequence('q', 3, dates);
+}
+
+TEST_F(CalendarBoundariesTest, RevisitYearsAfterLeapDay) {
+  const std::array<TSKEY, 4> dates = {1709164800000LL, 1740700800000LL,
+                                      1772236800000LL, 1803772800000LL};
+  checkSequence('y', 1, dates);
+}
+
+static void* refuseIntervalAllocation(void*, int64_t) { return nullptr; }
+
+TEST_F(CalendarBoundariesTest, FirstAllocationFailureStopsRetries) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  STimeWindow win = {0, day - 1};
+  Stub stub;
+  stub.set(taosTryReallocCache, refuseIntervalAllocation);
+  ASSERT_EQ(1, advance(win, day));
+  stub.reset(taosTryReallocCache);
+  EXPECT_TRUE(bounds.frozen);
+  ASSERT_EQ(1, advance(win, 2 * day));
+  EXPECT_EQ(3 * day - 1, win.ekey);
+  EXPECT_EQ(nullptr, bounds.keys);
+  EXPECT_EQ(0, bounds.size);
+}
+
+TEST_F(CalendarBoundariesTest, FailedGrowthRetainsTheProvenPrefix) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  STimeWindow win = {0, day - 1};
+  for (int i = 1; i <= 63; ++i) {
+    ASSERT_EQ(1, advance(win, i * day));
+  }
+  ASSERT_EQ(64, bounds.size);
+  TSKEY* keys = bounds.keys;
+  Stub stub;
+  stub.set(taosTryReallocCache, refuseIntervalAllocation);
+  ASSERT_EQ(1, advance(win, 64 * day));
+  stub.reset(taosTryReallocCache);
+  EXPECT_EQ(65 * day - 1, win.ekey);
+  EXPECT_TRUE(bounds.frozen);
+  win = {63 * day, 64 * day - 1};
+  ASSERT_EQ(1, advance(win, 64 * day));
+  EXPECT_EQ(keys, bounds.keys);
+  EXPECT_EQ(64, bounds.size);
+  win = {day, 2 * day - 1};
+  ASSERT_EQ(1, advance(win, 2 * day));
+  EXPECT_EQ(2, bounds.cursor);
+  EXPECT_EQ(3 * day - 1, win.ekey);
+}
+
+TEST_F(CalendarBoundariesTest, RevisitSpringWindow) {
+  checkTransition(1741410000000LL, 1741496400000LL, 1741579200000LL);
+}
+
+TEST_F(CalendarBoundariesTest, RevisitAutumnWindow) {
+  checkTransition(1761969600000LL, 1762056000000LL, 1762146000000LL);
+}
+
+TEST_F(CalendarBoundariesTest, OnlyExtendAnAdjacentPrefix) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  STimeWindow win = {-2 * day, -day - 1};
+  ASSERT_EQ(1, advance(win, 3 * day));
+  EXPECT_EQ(3 * day, win.skey);
+  EXPECT_EQ(4 * day - 1, win.ekey);
+  ASSERT_EQ(2, bounds.size);
+  EXPECT_EQ(-day, bounds.keys[0]);
+  EXPECT_EQ(0, bounds.keys[1]);
+  ASSERT_EQ(1, advance(win, 4 * day));
+  EXPECT_EQ(2, bounds.size);
+
+  win = {-day, -1};
+  ASSERT_EQ(1, advance(win, 0));
+  ASSERT_EQ(3, bounds.size);
+  EXPECT_EQ(day, bounds.keys[2]);
+}
+
+TEST_F(CalendarBoundariesTest, CapacityKeepsExistingBoundariesUsable) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  STimeWindow win = {0, day - 1};
+  for (int32_t i = 1; i <= 32768; ++i) {
+    ASSERT_EQ(1, advance(win, i * day));
+    ASSERT_EQ(i * day, win.skey);
+    ASSERT_EQ((i + 1) * day - 1, win.ekey);
+    if (i == 64) EXPECT_EQ(128, bounds.capacity);
+  }
+  ASSERT_EQ(32768, bounds.capacity);
+  ASSERT_EQ(32768, bounds.size);
+  EXPECT_TRUE(bounds.frozen);
+  win = {day, 2 * day - 1};
+  ASSERT_EQ(1, advance(win, 2 * day));
+  EXPECT_EQ(2, bounds.cursor);
+  EXPECT_EQ(3 * day - 1, win.ekey);
+}
+
+TEST_F(CalendarBoundariesTest, ReuseSlidingWindowsAcrossSpringChange) {
+  interval.timezone = tzalloc("America/New_York");
+  ASSERT_NE(nullptr, interval.timezone);
+  interval.interval = 3 * day;
+  const TSKEY spring = 1741496400000LL;
+  const TSKEY after = 1741579200000LL;
+  const TSKEY dates[] = {spring - 2 * day, spring - day, spring, after,
+                         after + day, after + 2 * day, after + 3 * day};
+  STimeWindow first = {dates[0], after - 1};
+  for (int pass = 0; pass < 3; ++pass) {
+    // The first window covers this entire block, but two more overlap it.
+    auto* cache = prepareIntervalBoundaries(&bounds, &interval, &first, spring,
+                                            after - 1, false);
+    if (pass == 0) {
+      ASSERT_EQ(nullptr, cache);
+      continue;
+    }
+    ASSERT_EQ(&bounds, cache);
+    ASSERT_EQ(3, bounds.steps);
+    STimeWindow win = first;
+    for (int i = 1; i <= 3; ++i) {
+      ASSERT_EQ(1, advance(win, dates[i]));
+      EXPECT_EQ(dates[i], win.skey);
+      EXPECT_EQ(dates[i + 3] - 1, win.ekey);
+      if (pass == 2) EXPECT_EQ(i, bounds.cursor);
+    }
+    EXPECT_EQ(7, bounds.size);
+  }
+
+  // Re-enter at an interior start in another block.
+  STimeWindow win = {dates[1], dates[4] - 1};
+  ASSERT_EQ(1, advance(win, spring));
+  EXPECT_EQ(2, bounds.cursor);
+  EXPECT_EQ(dates[5] - 1, win.ekey);
+}
+
+TEST_F(CalendarBoundariesTest, SlidingOffsetUsesAlignedStart) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  interval.interval = 3 * day;
+  interval.offsetUnit = 'h';
+  interval.offset = day / 4;
+  SResultRowInfo row = {};
+  row.cur.pageId = -1;
+  const TSKEY start = 8 * day + interval.offset;
+  const TSKEY ts = 10 * day + day / 2;
+  bounds.lastBlockEnd = 12 * day;
+  for (int pass = 0; pass < 2; ++pass) {
+    auto win = getActiveTimeWindow(nullptr, &row, ts, &interval,
+                                   TSDB_ORDER_ASC);
+    ASSERT_EQ(start, win.skey);
+    ASSERT_EQ(start + 3 * day - 1, win.ekey);
+    ASSERT_EQ(&bounds, prepareIntervalBoundaries(&bounds, &interval, &win, ts,
+                                                 12 * day, true));
+    ASSERT_EQ(1, advance(win, start + day));
+    EXPECT_EQ(start + day, win.skey);
+    EXPECT_EQ(start + 4 * day - 1, win.ekey);
+    if (pass == 1) EXPECT_EQ(1, bounds.cursor);
+  }
+}
+
+TEST_F(CalendarBoundariesTest, SlidingGapsNeverConnectUnseenStarts) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  interval.intervalUnit = 'w';
+  interval.interval = 7 * day;
+  STimeWindow win = {0, 7 * day - 1};
+  bounds.lastBlockEnd = 30 * day;
+  ASSERT_EQ(&bounds, prepareIntervalBoundaries(&bounds, &interval, &win, 0,
+                                               20 * day, true));
+  ASSERT_EQ(7, bounds.steps);
+  ASSERT_EQ(1, advance(win, 20 * day));
+  EXPECT_LE(win.skey, 20 * day);
+  EXPECT_GE(win.ekey, 20 * day);
+  ASSERT_EQ(9, bounds.size);
+  ASSERT_EQ(1, advance(win, win.skey + day));
+  EXPECT_EQ(9, bounds.size);
+
+  // Starts 2..6 have not been visited. Only the first slide is reusable.
+  win = {0, 7 * day - 1};
+  ASSERT_EQ(1, advance(win, day));
+  EXPECT_EQ(1, bounds.cursor);
+  EXPECT_EQ(8 * day - 1, win.ekey);
+  ASSERT_EQ(1, advance(win, 2 * day));
+  EXPECT_EQ(10, bounds.size);
+  EXPECT_EQ(9 * day - 1, win.ekey);
+}
+
+TEST_F(CalendarBoundariesTest, SlidingConflictPreservesExclusiveEnd) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  interval.interval = 2 * day;
+  bounds.lastBlockEnd = 4 * day;
+  STimeWindow win = {0, 2 * day - 1};
+  ASSERT_EQ(&bounds, prepareIntervalBoundaries(&bounds, &interval, &win, 0,
+                                               3 * day, true));
+  ASSERT_EQ(1, advance(win, day));
+  // Model a local time gap where two slides disagree with a direct add.
+  const TSKEY different = 2 * day + 3600000;
+  bounds.keys[2] = different;
+  ASSERT_EQ(1, advance(win, 2 * day));
+  EXPECT_EQ(2 * day, win.skey);
+  EXPECT_EQ(4 * day - 1, win.ekey);
+  EXPECT_TRUE(bounds.frozen);
+  EXPECT_EQ(different, bounds.keys[2]);
+  win = {0, different - 1};
+  ASSERT_EQ(1, advance(win, day));
+  EXPECT_EQ(1, bounds.cursor);
+  EXPECT_EQ(3 * day - 1, win.ekey);
+}
+
+TEST_F(CalendarBoundariesTest, SlidingCapacityRetainsTheLastCompleteWindow) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  interval.interval = 3 * day;
+  STimeWindow win = {0, 3 * day - 1};
+  bounds.lastBlockEnd = day;
+  ASSERT_EQ(&bounds, prepareIntervalBoundaries(&bounds, &interval, &win, 0,
+                                               32768 * day, true));
+  for (int i = 1; i <= 32765; ++i) {
+    ASSERT_EQ(1, advance(win, i * day));
+    ASSERT_EQ((i + 3) * day - 1, win.ekey);
+  }
+  EXPECT_TRUE(bounds.frozen);
+  EXPECT_EQ(32768, bounds.size);
+  win = {32763 * day, 32766 * day - 1};
+  ASSERT_EQ(1, advance(win, 32764 * day));
+  EXPECT_EQ(32764, bounds.cursor);
+  EXPECT_EQ(32767 * day - 1, win.ekey);
+}
+
+TEST_F(CalendarBoundariesTest, RejectUnsupportedSlides) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  interval.interval = 3 * day;
+  bounds.lastBlockEnd = day;
+  interval.sliding = 2 * day;
+  EXPECT_EQ(nullptr, beginBlock(0, 10 * day));
+  interval.sliding = day;
+  interval.slidingUnit = 'h';
+  EXPECT_EQ(nullptr, beginBlock(0, 10 * day));
+  interval.slidingUnit = 'd';
+  interval.sliding = day / 2;
+  EXPECT_EQ(nullptr, beginBlock(0, 10 * day));
+  interval.sliding = 0;
+  EXPECT_EQ(nullptr, beginBlock(0, 10 * day));
+  EXPECT_EQ(nullptr, bounds.keys);
+}
+
+TEST_F(CalendarBoundariesTest, OffsetRangeRejectsRepeatedMidnight) {
+  interval.timezone = tzalloc("America/St_Johns");
+  ASSERT_NE(nullptr, interval.timezone);
+  const TSKEY start = 1289010600000LL;
+  const TSKEY first = start + day;
+  STzOffsetRange range = {};
+  auto zone = static_cast<timezone_t>(interval.timezone);
+  if (!taosGetTimezoneRange(zone, start / 1000, &range)) {
+    GTEST_SKIP() << "Time zone library has no range support";
+  }
+  // The first midnight precedes the rollback by one minute.
+  ASSERT_LT(first / 1000, range.until);
+  ASSERT_GE(first / 1000, range.safeUntil);
+  STimeWindow win = {start - day, start - 1};
+  ASSERT_EQ(&bounds, prepareHashBoundaries(&bounds, &interval, &win, win.skey,
+                                          first, true));
+  ASSERT_EQ(1000, bounds.ticksPerSec);
+  const TSKEY end = taosTimeGetIntervalEnd(start, &interval);
+  ASSERT_EQ(1, advance(win, start));
+  EXPECT_EQ(start, win.skey);
+  EXPECT_EQ(end, win.ekey);
+  EXPECT_EQ(nullptr, bounds.keys);
+}
+
+TEST_F(CalendarBoundariesTest, OffsetRangeMatchesEverySlide) {
+  interval.timezone = tzalloc("America/New_York");
+  ASSERT_NE(nullptr, interval.timezone);
+  STzOffsetRange range = {};
+  auto zone = static_cast<timezone_t>(interval.timezone);
+  if (!taosGetTimezoneRange(zone, 0, &range)) {
+    GTEST_SKIP() << "Time zone library has no range support";
+  }
+  for (int precision = TSDB_MIN_PRECISION;
+       precision <= TSDB_MAX_PRECISION; ++precision) {
+    interval.precision = precision;
+    const TSKEY scale = TSDB_TICK_PER_SECOND(precision);
+    interval.sliding = 86400 * scale;
+    for (int days : {1, 3, 7}) {
+      interval.interval = days * interval.sliding;
+      interval.intervalUnit = days == 7 ? 'w' : 'd';
+      taosMemFree(bounds.exceptions);
+      bounds = {};
+      for (TSKEY seconds : {1735707600LL, -31518000LL, 1735707600LL}) {
+        TSKEY start = seconds * scale;
+        auto end = taosTimeGetIntervalEnd(start, &interval);
+        STimeWindow win = {start, end};
+        auto* cache = prepareHashBoundaries(&bounds, &interval, &win, start,
+                                            start + 366 * interval.sliding,
+                                            true);
+        ASSERT_EQ(&bounds, cache);
+        ASSERT_EQ(scale, bounds.ticksPerSec);
+        for (int i = 0; i < 366; ++i) {
+          STimeWindow ref = win;
+          getNextTimeWindow(&interval, &ref, TSDB_ORDER_ASC);
+          ASSERT_EQ(1, advance(win, ref.skey));
+          ASSERT_EQ(ref.skey, win.skey);
+          ASSERT_EQ(ref.ekey, win.ekey);
+        }
+        ASSERT_EQ(nullptr, bounds.keys);
+      }
+    }
+  }
+}
+
+TEST_F(CalendarBoundariesTest, ExceptionRequiresRepeatedExactWindow) {
+  interval.timezone = tzalloc("America/New_York");
+  ASSERT_NE(nullptr, interval.timezone);
+  const TSKEY start = 1741410000000LL;
+  STimeWindow first = {start, start + day - 1};
+  auto prepare = [&]() {
+    return prepareHashBoundaries(&bounds, &interval, &first, start,
+                                 start + day, true);
+  };
+  auto zone = static_cast<timezone_t>(interval.timezone);
+  STzOffsetRange range = {};
+  if (!taosGetTimezoneRange(zone, start / 1000, &range)) {
+    GTEST_SKIP() << "Time zone library has no range support";
+  }
+  ASSERT_EQ(&bounds, prepare());
+  STimeWindow ref = first;
+  getNextTimeWindow(&interval, &ref, TSDB_ORDER_ASC);
+  for (int pass = 0; pass < 3; ++pass) {
+    if (pass) ASSERT_EQ(&bounds, prepare());
+    STimeWindow win = first;
+    ASSERT_EQ(1, advance(win, ref.skey));
+    ASSERT_EQ(ref.skey, win.skey);
+    ASSERT_EQ(ref.ekey, win.ekey);
+    EXPECT_EQ(pass ? 1 : 0, bounds.size);
+    EXPECT_EQ(pass == 2 ? 1 : 0, bounds.cursor);
+    if (!pass) EXPECT_EQ(nullptr, bounds.exceptions);
+  }
+
+  STimeWindow other = first;
+  other.ekey -= 3600000;
+  ref = other;
+  getNextTimeWindow(&interval, &ref, TSDB_ORDER_ASC);
+  ASSERT_EQ(1, advance(other, ref.skey));
+  ASSERT_EQ(ref.skey, other.skey);
+  ASSERT_EQ(ref.ekey, other.ekey);
+  EXPECT_EQ(1, bounds.size);
+
+  const TSKEY after = 1741665600000LL;
+  ASSERT_EQ(1, advance(first, after));
+  EXPECT_EQ(taosTimeTruncate(after, &interval), first.skey);
+  EXPECT_EQ(taosTimeGetIntervalEnd(first.skey, &interval), first.ekey);
+}
+
+TEST_F(CalendarBoundariesTest, ExceptionLimitAndGrowthFailureKeepPrefix) {
+  interval.timezone = tzalloc("America/New_York");
+  ASSERT_NE(nullptr, interval.timezone);
+  // Every slide of this window spans at least one offset change.
+  interval.interval = 365 * day;
+  const TSKEY start = 1735707600000LL;
+  STimeWindow first = {start, taosTimeGetIntervalEnd(start, &interval)};
+  auto zone = static_cast<timezone_t>(interval.timezone);
+  STzOffsetRange range = {};
+  if (!taosGetTimezoneRange(zone, start / 1000, &range)) {
+    GTEST_SKIP() << "Time zone library has no range support";
+  }
+  for (int limit : {0, 32, 1024}) {
+    taosMemFree(bounds.exceptions);
+    bounds = {};
+    for (int pass = 0; pass < 2; ++pass) {
+      auto* cache = prepareHashBoundaries(&bounds, &interval, &first, start,
+                                          start + day, true);
+      ASSERT_EQ(&bounds, cache);
+    }
+    Stub stub;
+    STimeWindow win = first;
+    const bool fail = limit < 1024;
+    for (int i = 0; i < limit + 2; ++i) {
+      if (fail && i == limit) {
+        stub.set(taosTryReallocCache, refuseIntervalAllocation);
+      }
+      STimeWindow ref = win;
+      getNextTimeWindow(&interval, &ref, TSDB_ORDER_ASC);
+      ASSERT_EQ(1, advance(win, ref.skey));
+      ASSERT_EQ(ref.skey, win.skey);
+      ASSERT_EQ(ref.ekey, win.ekey);
+    }
+    if (fail) stub.reset(taosTryReallocCache);
+    EXPECT_EQ(limit, bounds.size);
+    EXPECT_EQ(limit, bounds.capacity);
+    EXPECT_EQ(fail, bounds.frozen);
+    if (!limit) {
+      EXPECT_EQ(nullptr, bounds.exceptions);
+      continue;
+    }
+    for (int index : {7, 0}) {
+      TSKEY ts = start + index * day;
+      win = {ts, taosTimeGetIntervalEnd(ts, &interval)};
+      ASSERT_EQ(1, advance(win, ts + day));
+      EXPECT_EQ(index + 1, bounds.cursor);
+      EXPECT_EQ(taosTimeGetIntervalEnd(ts + day, &interval), win.ekey);
+    }
+  }
+}
+
+TEST_F(CalendarBoundariesTest, OffsetRangeSurvivesSparseJump) {
+  interval.timezone = tzalloc("America/New_York");
+  ASSERT_NE(nullptr, interval.timezone);
+  const TSKEY start = 1741410000000LL;
+  const TSKEY next = 1741665600000LL;
+  STimeWindow win = {start, start + day - 1};
+  auto* cache = prepareHashBoundaries(&bounds, &interval, &win, start, next,
+                                      true);
+  if (!cache) GTEST_SKIP() << "Time zone library has no range support";
+  ASSERT_EQ(1, advance(win, next));
+  ASSERT_EQ(taosTimeTruncate(next, &interval), win.skey);
+  ASSERT_EQ(taosTimeGetIntervalEnd(win.skey, &interval), win.ekey);
+  ASSERT_EQ(1, advance(win, win.ekey + 1));
+  EXPECT_EQ(next + day, win.skey);
+  EXPECT_EQ(nullptr, bounds.keys);
+}
+
+TEST_F(CalendarBoundariesTest, OffsetRangeExcludesFixedAndShiftedWindows) {
+  interval.timezone = tzalloc("UTC");
+  ASSERT_NE(nullptr, interval.timezone);
+  STimeWindow win = {0, day - 1};
+  interval.intervalUnit = interval.slidingUnit = 'h';
+  EXPECT_EQ(nullptr, prepareHashBoundaries(&bounds, &interval, &win, 0, day,
+                                          true));
+  interval.intervalUnit = interval.slidingUnit = 'd';
+  interval.offset = day / 4;
+  interval.offsetUnit = 'h';
+  EXPECT_EQ(nullptr, prepareHashBoundaries(&bounds, &interval, &win, 0, day,
+                                          true));
+  EXPECT_EQ(0, bounds.ticksPerSec);
+}
+
+TEST(CalendarWindow, QualifiedRowsKeepDstBoundariesAndSkipMissingDates) {
+  timezone_t ny = tzalloc("America/New_York");
+  ASSERT_NE(ny, nullptr);
+  SInterval interval = {};
+  interval.timezone = ny;
+  interval.intervalUnit = interval.slidingUnit = 'd';
+  interval.interval = interval.sliding = 86400000;
+  interval.precision = TSDB_TIME_PRECISION_MILLI;
+
+  // Local midnight on March 8, 9, 10 and 11 in New York.
+  const TSKEY start = 1741410000000LL;
+  const TSKEY spring = 1741496400000LL;
+  const TSKEY after = 1741579200000LL;
+  const TSKEY gap = 1741665600000LL;
+  TSKEY keys[] = {start, spring - 1, spring, after - 1, gap};
+  SDataBlockInfo block = {};
+  block.window = {start, gap};
+  block.rows = 5;
+  STimeWindow window = {start, spring - 1};
+  auto advance = [&](int32_t previous) {
+    return getNextQualifiedWindow(&interval, &window, &block, keys, previous,
+                                  TSDB_ORDER_ASC, nullptr);
+  };
+  EXPECT_EQ(2, advance(1));
+  EXPECT_EQ(spring, window.skey);
+  EXPECT_EQ(after - 1, window.ekey);
+  EXPECT_EQ(4, advance(3));
+  EXPECT_EQ(gap, window.skey);
+  EXPECT_EQ(gap + interval.interval - 1, window.ekey);
+  EXPECT_EQ(-1, advance(4));
+
+  // An unsorted segment exposes only the rows of the current window.
+  block.rows = 2;
+  window = {start, spring - 1};
+  EXPECT_EQ(-1, advance(1));
+  getInitialStartTimeWindow(&interval, spring + 1, &window, false);
+  EXPECT_EQ(spring, window.skey);
+  EXPECT_EQ(after - 1, window.ekey);
+  getNextTimeWindow(&interval, &window, TSDB_ORDER_DESC);
+  EXPECT_EQ(start, window.skey);
+  EXPECT_EQ(spring - 1, window.ekey);
+  tzfree(ny);
+}
+
+TEST(CalendarWindow, MonthEndClampsToLeapDayBeforeNextStep) {
+  timezone_t utc = tzalloc("UTC");
+  ASSERT_NE(utc, nullptr);
+  SInterval interval = {};
+  interval.timezone = utc;
+  interval.intervalUnit = interval.slidingUnit = 'n';
+  interval.interval = interval.sliding = 1;
+  interval.precision = TSDB_TIME_PRECISION_MILLI;
+  const TSKEY jan31 = 1706659200000LL;
+  const TSKEY feb29 = 1709164800000LL;
+  const TSKEY mar29 = 1711670400000LL;
+  STimeWindow window = {jan31, taosTimeGetIntervalEnd(jan31, &interval)};
+  EXPECT_EQ(feb29 - 1, window.ekey);
+  getNextTimeWindow(&interval, &window, TSDB_ORDER_ASC);
+  EXPECT_EQ(feb29, window.skey);
+  EXPECT_EQ(mar29 - 1, window.ekey);
+  tzfree(utc);
+}
+
+TEST(CalendarWindow, FillUsesExclusiveEndOnlyForMatchingForwardStep) {
+  using Zone = std::remove_pointer<timezone_t>::type;
+  std::unique_ptr<Zone, decltype(&tzfree)> ny(tzalloc("America/New_York"),
+                                              tzfree);
+  ASSERT_NE(ny.get(), nullptr);
+  const TSKEY fall = 1762056000000LL;
+  const TSKEY after = 1762146000000LL;
+  SInterval interval = {};
+  interval.timezone = ny.get();
+  interval.intervalUnit = interval.slidingUnit = 'd';
+  interval.interval = interval.sliding = 86400000;
+  interval.precision = TSDB_TIME_PRECISION_MILLI;
+  for (int32_t order : {TSDB_ORDER_ASC, TSDB_ORDER_DESC}) {
+    SSDataBlock* raw = nullptr;
+    ASSERT_EQ(0, createDataBlock(&raw));
+    ScopedDataBlock block(raw, blockDataDestroy);
+    tExprNode node = {};
+    node.nodeType = QUERY_NODE_COLUMN;
+    SExprInfo expr[2] = {};
+    SFunctParam param[2] = {};
+    SColumn column[2] = {};
+    auto* cols = static_cast<SFillColInfo*>(
+        taosMemoryCalloc(2, sizeof(SFillColInfo)));
+    ASSERT_NE(nullptr, cols);
+    for (int i = 0; i < 2; ++i) {
+      SColumnInfoData data =
+          createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(TSKEY), i);
+      ASSERT_EQ(0, blockDataAppendColInfo(block.get(), &data));
+      column[i].colType = i == 0 ? COLUMN_TYPE_WINDOW_START
+                                 : COLUMN_TYPE_WINDOW_END;
+      param[i].pCol = &column[i];
+      expr[i].base.pParam = &param[i];
+      expr[i].base.numOfParams = 1;
+      expr[i].base.resSchema.slotId = i;
+      expr[i].base.resSchema.bytes = sizeof(TSKEY);
+      expr[i].base.resSchema.type = TSDB_DATA_TYPE_TIMESTAMP;
+      expr[i].pExpr = &node;
+      cols[i].pExpr = &expr[i];
+      cols[i].notFillCol = true;
+    }
+    SFillInfo* info = nullptr;
+    ASSERT_EQ(0, taosCreateFillInfo(fall, 0, 2, 0, 2, &interval, TSDB_FILL_NULL,
+                                    cols, 0, order, "fill", nullptr, 0, false,
+                                    &info));
+    std::unique_ptr<SFillInfo, decltype(&taosDestroyFillInfo)> fill(
+        info, taosDestroyFillInfo);
+    taosFillSetStartInfo(info, 0, fall);
+    ASSERT_EQ(0, taosFillResultDataBlock(info, block.get(), 2, nullptr));
+    ASSERT_EQ(1, block->info.rows);
+    auto* end =
+        static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+    EXPECT_EQ(after, *reinterpret_cast<TSKEY*>(colDataGetData(end, 0)));
+    EXPECT_EQ(order == TSDB_ORDER_ASC ? after : fall - interval.interval,
+              info->currentKey);
+  }
+}
+#endif
 
 TEST(FillBufferTest, MissingRowKeyReturnsErrorEvenWhenTerrnoIsSuccess) {
   SRowVal row = {};

@@ -692,10 +692,8 @@ static void reviseFillStartAndEndKey(SFillOperatorInfo* pInfo, int32_t order) {
     ekey = taosTimeTruncate(pInfo->win.ekey, &pInfo->pFillInfo->interval);
     next = ekey;
     while (next < pInfo->win.ekey) {
-      next = taosTimeAdd(ekey, pInfo->pFillInfo->interval.sliding,
-                         pInfo->pFillInfo->interval.slidingUnit,
-                         pInfo->pFillInfo->interval.precision,
-                         pInfo->pFillInfo->interval.timezone);
+      next = getNextTimeWindowStart(&pInfo->pFillInfo->interval, ekey,
+                                    TSDB_ORDER_ASC);
       if (next == ekey) break;
       ekey = next > pInfo->win.ekey ? ekey : next;
     }
@@ -704,10 +702,8 @@ static void reviseFillStartAndEndKey(SFillOperatorInfo* pInfo, int32_t order) {
     skey = taosTimeTruncate(pInfo->win.skey, &pInfo->pFillInfo->interval);
     next = skey;
     while (next < pInfo->win.skey) {
-      next = taosTimeAdd(skey, pInfo->pFillInfo->interval.sliding,
-                         pInfo->pFillInfo->interval.slidingUnit,
-                         pInfo->pFillInfo->interval.precision,
-                         pInfo->pFillInfo->interval.timezone);
+      next = getNextTimeWindowStart(&pInfo->pFillInfo->interval, skey,
+                                    TSDB_ORDER_ASC);
       if (next == skey) break;
       skey = next > pInfo->win.skey ? skey : next;
     }
