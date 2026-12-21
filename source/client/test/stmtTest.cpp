@@ -16,6 +16,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <memory>
 #include <string.h>
 #include "clientInt.h"
 #include "geosWrapper.h"
@@ -612,6 +613,45 @@ TEST(stmtCase, errcode) {
   taos_stmt_close(stmt);
   do_query(taos, "DROP DATABASE IF EXISTS stmt_testdb_4");
   taos_close(taos);
+}
+
+TEST(stmtCase, query_microsecond_timestamp_string) {
+  std::unique_ptr<TAOS, decltype(&taos_close)> connection(
+      taos_connect("localhost", "root", "taosdata", nullptr, 0), taos_close);
+  TAOS *taos = connection.get();
+  ASSERT_NE(taos, nullptr);
+  ASSERT_EQ(taos_options_connection(taos, TSDB_OPTION_CONNECTION_TIMEZONE, "Europe/Paris"), TSDB_CODE_SUCCESS);
+
+  ASSERT_NO_FATAL_FAILURE(do_query(taos, "DROP DATABASE IF EXISTS stmt_testdb_ts_us"));
+  ASSERT_NO_FATAL_FAILURE(do_query(taos, "CREATE DATABASE stmt_testdb_ts_us PRECISION 'us'"));
+  ASSERT_NO_FATAL_FAILURE(do_query(taos, "CREATE TABLE stmt_testdb_ts_us.t (ts TIMESTAMP, v INT)"));
+  ASSERT_NO_FATAL_FAILURE(do_query(taos, "INSERT INTO stmt_testdb_ts_us.t VALUES (1796995200123000, 1)"));
+
+  char timestamps[][32] = {"2026-12-11 14:20:00.123", "2026-12-11T14:20:00.123+01:00", "2026-12-11T13:20:00.123Z"};
+  for (auto &timestamp : timestamps) {
+    SCOPED_TRACE(timestamp);
+    std::unique_ptr<TAOS_STMT, decltype(&taos_stmt_close)> stmt(taos_stmt_init(taos), taos_stmt_close);
+    ASSERT_NE(stmt.get(), nullptr);
+    ASSERT_EQ(taos_stmt_prepare(stmt.get(), "SELECT v FROM stmt_testdb_ts_us.t WHERE ts = ?", 0), TSDB_CODE_SUCCESS)
+        << taos_stmt_errstr(stmt.get());
+    int32_t length = static_cast<int32_t>(strlen(timestamp));
+    TAOS_MULTI_BIND param = {TSDB_DATA_TYPE_BINARY, timestamp, sizeof(timestamp), &length, nullptr, 1};
+    ASSERT_EQ(taos_stmt_bind_param(stmt.get(), &param), TSDB_CODE_SUCCESS) << taos_stmt_errstr(stmt.get());
+    ASSERT_EQ(taos_stmt_execute(stmt.get()), TSDB_CODE_SUCCESS) << taos_stmt_errstr(stmt.get());
+
+    TAOS_RES *result = taos_stmt_use_result(stmt.get());
+    ASSERT_NE(result, nullptr);
+    TAOS_ROW row = taos_fetch_row(result);
+    EXPECT_NE(row, nullptr);
+    if (row != nullptr) {
+      ASSERT_NE(row[0], nullptr);
+      EXPECT_EQ(*static_cast<const int32_t *>(row[0]), 1);
+      EXPECT_EQ(taos_fetch_row(result), nullptr);
+    }
+    EXPECT_EQ(taos_errno(result), TSDB_CODE_SUCCESS) << taos_errstr(result);
+  }
+
+  do_query(taos, "DROP DATABASE stmt_testdb_ts_us");
 }
 
 // TS-6870
