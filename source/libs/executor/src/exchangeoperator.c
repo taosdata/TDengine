@@ -28,6 +28,7 @@
 #endif
 #include "query.h"
 #include "querytask.h"
+#include "streamTimeAlignBatch.h"
 #include "tdatablock.h"
 #include "thash.h"
 #include "tmsg.h"
@@ -41,6 +42,7 @@ typedef struct SFetchRspHandleWrapper {
   int64_t  seqId;
   uint64_t streamFetchId;
   bool     localBlockFetch;
+  bool     timeAlignFetch;
   bool     traceLifecycle;
   uint64_t queryId;
   uint64_t taskId;
@@ -200,6 +202,7 @@ typedef struct SSourceDataInfo {
   int32_t             readerMode;
   bool                readerEof;    // may coexist with unread items
   uint64_t            fetchTimes;   // per-source fetch count
+  uint64_t            timeAlignFetchCount;  // completed responses, including errors
   int64_t             fetchCostUs;  // per-source total RPC round-trip (us)
 } SSourceDataInfo;
 
@@ -216,6 +219,41 @@ static void freeSourceDataInfo(void* param);
 static void setAllSourcesCompleted(SOperatorInfo* pOperator);
 static void clearSourceResponse(SSourceDataInfo* pDataInfo);
 static void destroyExchangeMultiGroupResult(void* pParam);
+
+static void streamTimeAlignMetricAdd(uint64_t* pValue, uint64_t delta) {
+  *pValue = UINT64_MAX - *pValue < delta ? UINT64_MAX : *pValue + delta;
+}
+
+static SStreamTimeAlignRequestStats* streamTimeAlignSourceStats(SExchangeInfo* pExchange,
+                                                                const SSourceDataInfo* pDataInfo) {
+  if (pExchange == NULL || pExchange->pTaskInfo == NULL || pDataInfo == NULL ||
+      pDataInfo->type != EX_SRC_TYPE_VSTB_SCAN) {
+    return NULL;
+  }
+  SStreamRuntimeInfo* pRuntime = pExchange->pTaskInfo->pStreamRuntimeInfo;
+  if (pRuntime == NULL || !BIT_FLAG_TEST_MASK(pRuntime->funcInfo.addOptions, STREAM_OPTION_TIME_ALIGN)) return NULL;
+  return &pRuntime->timeAlignStats;
+}
+
+static void streamTimeAlignRecordReset(SExchangeInfo* pExchange, const SSourceDataInfo* pDataInfo) {
+  SStreamTimeAlignRequestStats* pStats = streamTimeAlignSourceStats(pExchange, pDataInfo);
+  if (pStats != NULL) streamTimeAlignMetricAdd(&pStats->sourceResetCount, 1);
+}
+
+static void streamTimeAlignFlushFetches(SExchangeInfo* pExchange, SSourceDataInfo* pDataInfo) {
+  SStreamTimeAlignRequestStats* pStats = streamTimeAlignSourceStats(pExchange, pDataInfo);
+  if (pStats == NULL) return;
+  uint64_t fetchCount = atomic_exchange_64(&pDataInfo->timeAlignFetchCount, 0);
+  streamTimeAlignMetricAdd(&pStats->sourceFetchCount, fetchCount);
+}
+
+static void streamTimeAlignRecordRows(SExchangeInfo* pExchange, SSourceDataInfo* pDataInfo, int64_t rows,
+                                      int32_t bytes) {
+  SStreamTimeAlignRequestStats* pStats = streamTimeAlignSourceStats(pExchange, pDataInfo);
+  if (pStats == NULL || rows < 0 || bytes < 0) return;
+  streamTimeAlignMetricAdd(&pStats->sourceRows, (uint64_t)rows);
+  streamTimeAlignMetricAdd(&pStats->sourceRspBytes, (uint64_t)bytes);
+}
 
 int32_t getExchangeReaderSourceOpType(const SOperatorInfo* pOperator) {
   if (pOperator == NULL || pOperator->operatorType != QUERY_NODE_PHYSICAL_PLAN_EXCHANGE || pOperator->info == NULL) {
@@ -1006,6 +1044,7 @@ static void streamSequenciallyLoadRemoteData(SOperatorInfo* pOperator,
       break;
     }
 
+    streamTimeAlignFlushFetches(pExchangeInfo, pDataInfo);
     SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, pExchangeInfo->current);
     if (!pSource) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
@@ -1041,6 +1080,7 @@ static void streamSequenciallyLoadRemoteData(SOperatorInfo* pOperator,
         TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       }
       updateLoadRemoteInfo(pLoadInfo, pRsp->numOfRows, pRsp->compLen, startTs, pOperator);
+      streamTimeAlignRecordRows(pExchangeInfo, pDataInfo, pRsp->numOfRows, pRsp->compLen);
       pDataInfo->totalRows += pRsp->numOfRows;
       pExchangeInfo->current++;
       clearSourceResponse(pDataInfo);
@@ -1089,6 +1129,7 @@ static void streamSequenciallyLoadRemoteData(SOperatorInfo* pOperator,
     }
 
     updateLoadRemoteInfo(pLoadInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen, startTs, pOperator);
+    streamTimeAlignRecordRows(pExchangeInfo, pDataInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen);
     pDataInfo->totalRows += pRetrieveRsp->numOfRows;
 
     pExchangeInfo->current++;
@@ -1265,6 +1306,7 @@ static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeIn
         break;
       }
 
+      streamTimeAlignFlushFetches(pExchangeInfo, pDataInfo);
       if (pDataInfo->code != TSDB_CODE_SUCCESS) {
         code = pDataInfo->code;
         copySourceExtErrMsg(pTaskInfo, pDataInfo);
@@ -1352,6 +1394,7 @@ static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeIn
 
       SRetrieveTableRsp* pRetrieveRsp = pDataInfo->pRsp;
       updateLoadRemoteInfo(pLoadInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen, pDataInfo->startTime, pOperator);
+      streamTimeAlignRecordRows(pExchangeInfo, pDataInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen);
       pDataInfo->totalRows += pRetrieveRsp->numOfRows;
 
       if (pRsp->completed == 1) {
@@ -1723,6 +1766,7 @@ int32_t resetExchangeOperState(SOperatorInfo* pOper) {
       *handle = -1;
     }
     taosWLockLatch(&pDataInfo->lock);
+    streamTimeAlignFlushFetches(pInfo, pDataInfo);
     taosMemoryFreeClear(pDataInfo->decompBuf);
     pDataInfo->decompBufSize = 0;
     clearSourceResponse(pDataInfo);
@@ -1884,6 +1928,7 @@ int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNo
   code = qAppendTaskStopInfo(pTaskInfo, &stopInfo);
   QUERY_CHECK_CODE(code, lino, _error);
 
+  pInfo->pTaskInfo = pTaskInfo;
   pInfo->seqLoadData = pExNode->seqRecvData;
   pInfo->dynTbname = pExNode->dynTbname;
   pInfo->fastInterval = pExNode->fastInterval;
@@ -2036,6 +2081,7 @@ static int32_t acceptStreamFetchResponse(SExchangeInfo* exchange, const SFetchRs
                               ? taosArrayGet(exchange->pSourceDataInfo, request->sourceIndex)
                               : NULL;
   if (data && data->streamFetchId == request->streamFetchId && data->status == EX_SOURCE_DATA_STARTED) {
+    if (request->timeAlignFetch) atomic_add_fetch_64(&data->timeAlignFetchCount, 1);
     int64_t* rpcHandle = taosArrayGet(exchange->pFetchRpcHandles, request->sourceIndex);
     handle = *rpcHandle;
     *rpcHandle = -1;
@@ -2170,6 +2216,7 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
   }
 
   taosWLockLatch(&pSourceDataInfo->lock);
+  if (pWrapper->timeAlignFetch) atomic_add_fetch_64(&pSourceDataInfo->timeAlignFetchCount, 1);
   // An error also completes this request and must carry its execution identity.
   pSourceDataInfo->seqId = pWrapper->seqId;
   if (code == TSDB_CODE_SUCCESS && pWrapper->localBlockFetch) {
@@ -3054,6 +3101,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
   pWrapper->sourceIndex = sourceIndex;
   pWrapper->seqId = pExchangeInfo->seqId;
   pWrapper->localBlockFetch = isLocalBlockExchangeSource(pSource);
+  pWrapper->timeAlignFetch = pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN && pTaskInfo->pStreamRuntimeInfo != NULL &&
+                             BIT_FLAG_TEST_MASK(pTaskInfo->pStreamRuntimeInfo->funcInfo.addOptions,
+                                                STREAM_OPTION_TIME_ALIGN);
   uint64_t queryId = pTaskInfo->pStreamRuntimeInfo == NULL && pSource->producerQueryId != 0
                          ? pSource->producerQueryId
                          : pTaskInfo->id.queryId;
@@ -3096,6 +3146,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     bool needStreamGrpInfo = false;
     SResFetchReq req = {0};
     SStreamRuntimeFuncInfo cacheRtInfo = {0};
+    SStreamRuntimeFuncInfo batchRt = {0};
+    SArray*                pBatchParams = NULL;
+    bool                   timeAlignBatchFetch = false;
     // The declaration is fixed for the Reader execution, including overall legacy fallback.
     req.readerGroupMode = pExchangeInfo->readerGroupRequested && pSource->fetchMsgType == TDMT_STREAM_FETCH;
     req.readerDimensionBatch = pExchangeInfo->readerDimensionBatch;
@@ -3111,6 +3164,22 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       req.dynTbname = pExchangeInfo->dynTbname;
       req.execId = pTaskInfo->pStreamRuntimeInfo->execId;
       req.pStRtFuncInfo = pStream;
+      if (pTaskInfo->timeAlignBatchActive && pStream != NULL && pSource->fetchMsgType == TDMT_STREAM_FETCH &&
+          pDataInfo->type != EX_SRC_TYPE_VSTB_SCAN && pDataInfo->type != EX_SRC_TYPE_VSTB_TAG_SCAN &&
+          pDataInfo->type != EX_SRC_TYPE_VSTB_SYS_SCAN) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        qError("TIME_ALIGN batch unexpected source type:%d sourceIndex:%d fetchMsgType:%d", pDataInfo->type,
+               sourceIndex, pSource->fetchMsgType);
+        pTaskInfo->code = code;
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
+        taosMemoryFree(pWrapper);
+        freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+        return code;
+      }
+      timeAlignBatchFetch =
+          pTaskInfo->timeAlignBatchActive && pDataInfo->isNewParam && pStream != NULL &&
+          !pStream->isMultiGroupCalc && pStream->pStreamPesudoFuncVals != NULL &&
+          pSource->fetchMsgType == TDMT_STREAM_FETCH && pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN;
 
       int32_t fetchMsgType = DOWNSTREAM_SOURCE_FETCH_TYPE(pSource->fetchMsgType);
       if (fetchMsgType == TDMT_STREAM_FETCH_FROM_RUNNER) {
@@ -3164,6 +3233,10 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       }
 
       setStreamFetchResetMode(&req, &pDataInfo->fetchSent, pTaskInfo->pStreamRuntimeInfo);
+      if (pTaskInfo->timeAlignBatchActive && pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN &&
+          !pDataInfo->isNewParam) {
+        req.reset = false;
+      }
     }
 
     req.phase2Rescan = pExchangeInfo->phase2Rescan;
@@ -3384,6 +3457,18 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       }
     } else {
       const bool projectVtableWindow = pExchangeInfo->projectVtableFetchWindow && isVstbScan(pDataInfo);
+      if (timeAlignBatchFetch) {
+        code = streamTimeAlignBatchBuildFetchView(req.pStRtFuncInfo, &pTaskInfo->timeAlignBatchEnvelope, &pBatchParams,
+                                                  &batchRt);
+        if (code != TSDB_CODE_SUCCESS) {
+          pTaskInfo->code = code;
+          pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
+          taosMemoryFree(pWrapper);
+          freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+          return code;
+        }
+        req.pStRtFuncInfo = &batchRt;
+      }
       msgSize = serializeStreamFetchReq(NULL, 0, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo,
                                         projectVtableWindow);
       if (msgSize < 0) {
@@ -3393,6 +3478,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+        streamTimeAlignBatchFreeFetchView(pBatchParams);
         return pTaskInfo->code;
       }
 
@@ -3404,6 +3490,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+        streamTimeAlignBatchFreeFetchView(pBatchParams);
         return pTaskInfo->code;
       }
 
@@ -3417,11 +3504,13 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         taosMemoryFree(pWrapper);
         taosMemoryFree(msg);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+        streamTimeAlignBatchFreeFetchView(pBatchParams);
         return pTaskInfo->code;
       }
     }
 
     freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+    streamTimeAlignBatchFreeFetchView(pBatchParams);
 
     qDebug("%s build fetch msg and send to vgId:%d, ep:%s, clientId:0x%" PRIx64 " taskId:0x%" PRIx64
            ", seqId:%" PRId64 ", execId:%d, %p, %d/%" PRIzu,
@@ -3474,10 +3563,12 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     pWrapper = NULL;
     if (pExchangeInfo->streamFetchActive) {
       code = sendStreamFetchRequest(pExchangeInfo, pSource, pDataInfo, pMsgSendInfo, sourceIndex);
+      if (code == TSDB_CODE_SUCCESS && req.reset) streamTimeAlignRecordReset(pExchangeInfo, pDataInfo);
       QUERY_CHECK_CODE(code, lino, _end);
       return TSDB_CODE_SUCCESS;
     }
     code = asyncSendMsgToServer(pExchangeInfo->pTransporter, &pSource->addr.epSet, &transporterId, pMsgSendInfo);
+    if (code == TSDB_CODE_SUCCESS && req.reset) streamTimeAlignRecordReset(pExchangeInfo, pDataInfo);
     QUERY_CHECK_CODE(code, lino, _end);
     int64_t* pRpcHandle = taosArrayGet(pExchangeInfo->pFetchRpcHandles, sourceIndex);
     *pRpcHandle = transporterId;
@@ -4371,9 +4462,11 @@ static int32_t loadReaderGroupData(SOperatorInfo* pOperator) {
       if (pData->seqId == atomic_load_64(&pInfo->seqId)) break;
       clearSourceResponse(pData);
     }
+    streamTimeAlignFlushFetches(pInfo, pData);
     if (pData->code != TSDB_CODE_SUCCESS) return pData->code;
     if (pData->pRsp == NULL) return TSDB_CODE_INVALID_MSG;
     updateLoadRemoteInfo(&pInfo->loadInfo, pData->pRsp->numOfRows, pData->pRsp->compLen, started, pOperator);
+    streamTimeAlignRecordRows(pInfo, pData, pData->pRsp->numOfRows, pData->pRsp->compLen);
     pData->totalRows += pData->pRsp->numOfRows;
     code = acceptReaderFetchResponse(pOperator, pData);
     if (code != TSDB_CODE_SUCCESS) return code;
@@ -5035,6 +5128,7 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
       break;
     }
 
+    streamTimeAlignFlushFetches(pExchangeInfo, pDataInfo);
     if (pDataInfo->code != TSDB_CODE_SUCCESS) {
       qError("%s vgId:%d, clientId:0x%" PRIx64 " taskID:0x%" PRIx64 " execId:%d error happens, code:%s",
              GET_TASKID(pTaskInfo), pSource->addr.nodeId, pSource->clientId, pSource->taskId, pSource->execId,
@@ -5092,6 +5186,7 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
              pRetrieveRsp->numOfRows, pLoadInfo->totalRows, pLoadInfo->totalSize);
     }
     updateLoadRemoteInfo(pLoadInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen, startTs, pOperator);
+    streamTimeAlignRecordRows(pExchangeInfo, pDataInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen);
     pDataInfo->totalRows += pRetrieveRsp->numOfRows;
 
     clearSourceResponse(pDataInfo);

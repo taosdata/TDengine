@@ -76,7 +76,7 @@ int taos_counter_get_vgroup_ids(taos_counter_t *self, char ***keys, int32_t **vg
     return 1;
   }
   if (self->samples == NULL) return 1;
-  (void)pthread_rwlock_rdlock(self->rwlock);
+  (void)taosThreadRwlockRdlock(self->rwlock);
   taos_linked_list_t *key_list = self->samples->keys;
   *list_size = key_list->size;
   int r = 0;
@@ -88,7 +88,7 @@ int taos_counter_get_vgroup_ids(taos_counter_t *self, char ***keys, int32_t **vg
   // both callers only free non-NULL out-params, so they safely skip.
   if (*vgroup_ids == NULL) {
     *keys = NULL;
-    (void)pthread_rwlock_unlock(self->rwlock);
+    (void)taosThreadRwlockUnlock(self->rwlock);
     return 1;
   }
   *keys = (char **)taos_malloc(*list_size * sizeof(char *));
@@ -99,7 +99,7 @@ int taos_counter_get_vgroup_ids(taos_counter_t *self, char ***keys, int32_t **vg
     taos_free(*vgroup_ids);
     *vgroup_ids = NULL;
     *keys = NULL;
-    (void)pthread_rwlock_unlock(self->rwlock);
+    (void)taosThreadRwlockUnlock(self->rwlock);
     return 1;
   }
   int index = 0;
@@ -124,14 +124,14 @@ int taos_counter_get_vgroup_ids(taos_counter_t *self, char ***keys, int32_t **vg
       // do not double-free the arrays we just freed.
       *keys = NULL;
       *vgroup_ids = NULL;
-      (void)pthread_rwlock_unlock(self->rwlock);
+      (void)taosThreadRwlockUnlock(self->rwlock);
       return 1;
     }
     memcpy(key_copy, key, strlen(key) + 1);
     (*keys)[index] = key_copy;
     index++;
   }
-  (void)pthread_rwlock_unlock(self->rwlock);
+  (void)taosThreadRwlockUnlock(self->rwlock);
   return r;
 }
 

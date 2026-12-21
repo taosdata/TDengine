@@ -198,6 +198,7 @@ typedef struct SStreamRunnerTaskExecution {
   // not be mistaken for an idle, previously built executor.
   int64_t            idleSinceMonoUs;  // 0 while running/never built; set when returned to the free list
   bool               everBuilt;        // executor was built before, so the next build is a post-recycle rebuild
+  bool               resetFailed;      // failed recursive reset; destroy before returning to the free pool
   int64_t            memorySnapshotAtMonoUs;
   bool               outputMemoryValid;
   bool               executorMemoryValid;

@@ -56,13 +56,24 @@ if(TD_LINUX)
         COMMAND osTests
     )
 
+endif()
+
+if(TD_LINUX OR TD_DARWIN)
     add_executable(osThreadTests "osThreadTests.cpp")
     DEP_ext_gtest(osThreadTests)
     target_link_libraries(osThreadTests PRIVATE os util)
-    add_test(
-        NAME osThreadTests
-        COMMAND osThreadTests
-    )
+    if(TD_DARWIN)
+        # Skip 3 pre-existing platform-difference cases on macOS (not rwlock tests).
+        add_test(
+            NAME osThreadTests
+            COMMAND osThreadTests --gtest_filter=-osThreadTests.attr:osThreadTests.cond:osThreadTests.spinlock
+        )
+    else()
+        add_test(
+            NAME osThreadTests
+            COMMAND osThreadTests
+        )
+    endif()
 endif()
 
 add_executable(osMathTests "osMathTests.cpp")

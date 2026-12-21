@@ -186,6 +186,19 @@ TARGET_INCLUDE_DIRECTORIES(
 )
 add_test(NAME execUtilTests COMMAND execUtilTests)
 
+ADD_EXECUTABLE(streamTimeAlignBatchTest streamTimeAlignBatchTest.cpp)
+DEP_ext_gtest(streamTimeAlignBatchTest)
+TARGET_LINK_LIBRARIES(
+        streamTimeAlignBatchTest
+        PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+        streamTimeAlignBatchTest
+        PUBLIC "${TD_SOURCE_DIR}/include/common"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
+add_test(NAME streamTimeAlignBatchTest COMMAND streamTimeAlignBatchTest)
+
 ADD_EXECUTABLE(windowFuncFrameTests windowFuncFrameTests.cpp)
 DEP_ext_gtest(windowFuncFrameTests)
 TARGET_LINK_LIBRARIES(

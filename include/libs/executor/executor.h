@@ -196,6 +196,25 @@ typedef struct SStreamVtableDeployInfo {
 typedef void (*FStreamInputStats)(void* param, uint64_t rows, uint64_t blocks);
 typedef void (*FStreamBlockingStats)(void* param, bool blocking);
 
+typedef struct SStreamTimeAlignRequestStats {
+  uint64_t sourceResetCount;
+  uint64_t sourceFetchCount;
+  uint64_t sourceRows;
+  uint64_t sourceRspBytes;
+  uint64_t resetDurationUs;
+  uint64_t sinkNotifyDurationUs;
+  uint64_t batchSegmentCount;
+  uint64_t batchSelectedWindowCount;
+  uint64_t batchFallbackRequest;
+  uint64_t batchFallbackDisabled;
+  uint64_t batchFallbackLimit;
+  uint64_t batchFallbackSpan;
+  uint64_t batchFallbackPlan;
+  uint64_t batchFallbackParam;
+  uint64_t batchFallbackCarry;
+  uint64_t batchCarryPeakBytes;
+} SStreamTimeAlignRequestStats;
+
 typedef struct {
   SStreamRuntimeFuncInfo funcInfo;  // shallow borrowed view; never destroy its fields
   const SStreamFetchContextSelection* pContextSelection;  // borrowed from this batch's prepared owner
@@ -221,6 +240,7 @@ typedef struct {
   FStreamInputStats       inputStatsFp;
   void*                   pBlockingStatsParam;
   FStreamBlockingStats    blockingStatsFp;
+  SStreamTimeAlignRequestStats timeAlignStats;
 } SStreamRuntimeInfo;
 
 #define GET_STM_RTINFO(_t)                                                                           \
@@ -457,6 +477,12 @@ int32_t  qStreamOperatorReleaseState(qTaskInfo_t tInfo);
 int32_t  qStreamOperatorReloadState(qTaskInfo_t tInfo);
 int32_t  streamCollectExprsForReplace(qTaskInfo_t tInfo, SArray* pExprs);
 int32_t  streamClearStatesForOperators(qTaskInfo_t tInfo);
+#define STREAM_TIME_ALIGN_BATCH_MAX_SPAN_MS 60000
+bool     qStreamTimeAlignBatchSupported(qTaskInfo_t tInfo);
+int32_t  qStreamTimeAlignBatchBegin(qTaskInfo_t tInfo, int32_t firstWinIdx, int32_t endWinIdxExclusive);
+int32_t  qStreamTimeAlignBatchAdvance(qTaskInfo_t tInfo, int32_t nextWinIdx);
+void     qStreamTimeAlignBatchEnd(qTaskInfo_t tInfo);
+bool     qStreamTimeAlignBatchStopRequested(qTaskInfo_t tInfo);
 int32_t  streamExecuteTask(qTaskInfo_t tInfo, SSDataBlock** ppBlock, bool* finished);
 bool     streamTaskIsSubquery(qTaskInfo_t task);
 void     streamDiscardSubqueryFetchResults(qTaskInfo_t task);

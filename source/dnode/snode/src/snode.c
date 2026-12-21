@@ -99,6 +99,12 @@ void sndClose(SSnode* node) {
 static int32_t finishTriggerCalc(SSTriggerCalcRequest* req, void* taskAddr, const SRpcHandleInfo* info, int32_t code) {
   void*   pCont = NULL;
   int32_t contLen = 0;
+  // A new Runner has already decoded and may have executed a request carrying
+  // the optional definition. Do not let the Trigger mistake an execution-time
+  // INVALID_MSG for an old peer's pre-task unknown-frame rejection.
+  if (req != NULL && req->countWindowSize > 0 && code == TSDB_CODE_INVALID_MSG) {
+    code = TSDB_CODE_INTERNAL_ERROR;
+  }
   if (req != NULL) {
     if (code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY && req->pVtableRetryRsp != NULL &&
         req->vtableRetryRspLen > 0) {
@@ -215,8 +221,10 @@ static int32_t handleTriggerCalcReq(SSnode* node, void* worker, SRpcMsg* msg) {
       calc = taosMemoryCalloc(1, sizeof(*calc));
       if (!calc)
         code = terrno;
-      else
+      else {
         ++node->activeResultWriters;
+        req.timeAlignStartMonoUs = streamTaskGetMonotonicUs();
+      }
     }
     (void)taosThreadMutexUnlock(&node->resultLock);
     TAOS_CHECK_EXIT(code);

@@ -5403,6 +5403,35 @@ static int32_t stTriggerTaskCalcBatchLimit(const SStreamTriggerTask *pTask) {
   return TMAX(1, TMIN(configured, STREAM_CALC_REQ_MAX_WIN_NUM));
 }
 
+static void stTriggerTaskRecordCalcDispatch(SSTriggerCalcRequest *pReq) {
+  if (pReq == NULL) return;
+  // The encoder omits the optional definition for a single window. Clear the
+  // request flag after serialization so a later execution error cannot be
+  // mistaken for an old Runner rejecting a frame that was never sent.
+  if (taosArrayGetSize(pReq->params) <= 1) pReq->countWindowSize = 0;
+  if (pReq->resultAdmission.roundId == 0) return;
+  int64_t now = streamTaskGetMonotonicUs();
+  if (pReq->firstCalcDispatchMonoUs == 0) pReq->firstCalcDispatchMonoUs = now;
+  pReq->lastCalcDispatchMonoUs = now;
+}
+
+static void stTriggerTaskLogCalcAdmission(SStreamTriggerTask *pTask, SSTriggerCalcRequest *pReq,
+                                          int32_t code) {
+  if (atomic_load_8((int8_t volatile*)&tsStreamPerfLogEnabled) == 0 || pTask == NULL || pReq == NULL ||
+      pReq->resultAdmission.roundId == 0 ||
+      pReq->firstCalcDispatchMonoUs == 0) {
+    return;
+  }
+  uint64_t waitUs = pReq->lastCalcDispatchMonoUs >= pReq->firstCalcDispatchMonoUs
+                        ? (uint64_t)(pReq->lastCalcDispatchMonoUs - pReq->firstCalcDispatchMonoUs)
+                        : 0;
+  ST_TASK_ILOG("record=time_align_admission stream_id=%" PRIx64 " task_id=%" PRIx64 " session_id=%" PRId64
+               " round_id=%" PRIu64 " code=%d retry_dispatch_wait_us=%" PRIu64 " reject_count=%u",
+               pTask->task.streamId, pReq->runnerTaskId, pReq->sessionId, pReq->resultAdmission.roundId, code, waitUs,
+               pReq->calcAdmissionRejects);
+  pReq->calcAdmissionReportedRejects = pReq->calcAdmissionRejects;
+}
+
 static int32_t stTriggerTaskCalcRequestBatchLimit(const SStreamTriggerTask *pTask,
                                                   const SSTriggerCalcRequest *pReq) {
   if (pReq != NULL && pReq->calcBatchLimit > 0) {
@@ -13006,6 +13035,20 @@ static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t s
   pSlot->createTableOnly = false;
 
   SSTriggerCalcRequest *pReq = &pSlot->req;
+  pReq->firstCalcDispatchMonoUs = 0;
+  pReq->lastCalcDispatchMonoUs = 0;
+  pReq->calcAdmissionRejects = 0;
+  pReq->calcAdmissionReportedRejects = 0;
+  pReq->countWindowSize =
+      !pSlot->countWindowDefUnsupported &&
+              (sessionId == STREAM_TRIGGER_REALTIME_SESSIONID ||
+               (sessionId == STREAM_TRIGGER_HISTORY_SESSIONID && history != NULL && history->isHistory && !manualHistory)) &&
+              atomic_load_8((int8_t volatile*)&tsStreamTimeAlignBatchExec) != 0 &&
+              pTask->triggerType == STREAM_TRIGGER_COUNT && pTask->windowCount == 1 &&
+              BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_TIME_ALIGN) &&
+              !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) && pTask->stbPartByTbname
+          ? pTask->windowCount
+          : 0;
   pReq->assembledParamCount = 0;
   pReq->calcBatchLimit = stTriggerTaskCalcBatchLimit(pTask);
   pReq->progressStepId = 0;
@@ -13427,6 +13470,9 @@ static int32_t stTriggerTaskReleaseRequests(SStreamTriggerTask *pTask, SSTrigger
   tSimpleHashClear(pReq->pGroupCalcInfos);
   tSimpleHashClear(pReq->pGroupReadInfos);
   *pRunningCnt -= 1;
+  // Record only the final outcome of this logical request. Intermediate retry
+  // responses carry cumulative counters and must not become separate samples.
+  stTriggerTaskLogCalcAdmission(pTask, pReq, completed ? TSDB_CODE_SUCCESS : TSDB_CODE_STREAM_EXEC_CANCELLED);
   if (pReq->resultAdmission.roundId) {
     uint64_t token[] = {pReq->resultAdmission.calcToken, pReq->resultAdmission.calcTokenHi};
     TAOS_UNUSED(tSimpleHashRemove(pTask->resultDispatches, token, sizeof(token)));
@@ -13436,6 +13482,9 @@ static int32_t stTriggerTaskReleaseRequests(SStreamTriggerTask *pTask, SSTrigger
   pSlot->vtableRetryDeadlineMs = 0;
   pSlot->vtableRetryDelayMs = 0;
   pSlot->createTableOnly = false;
+  pReq->firstCalcDispatchMonoUs = 0;
+  pReq->lastCalcDispatchMonoUs = 0;
+  pReq->calcAdmissionRejects = 0;
   if (++pSlot->generation == 0) ++pSlot->generation;
   TD_DLIST_APPEND(&pNode->idleSlots, pSlot);
 
@@ -23394,7 +23443,8 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       QUERY_CHECK_CONDITION(pReq->sessionId == pAhandle->sessionId, code, lino, _end, TSDB_CODE_INVALID_MSG);
     }
     debugSessionId = pReq->sessionId;
-    if (pRsp->code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY && pRsp->pCont != NULL && pRsp->contLen > 0) {
+    const int32_t responseCode = pRsp->code;
+    if (responseCode == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY && pRsp->pCont != NULL && pRsp->contLen > 0) {
       SSTriggerCalcResponse calcRsp = {0};
       int32_t decodeCode = tDeserializeSTriggerCalcResponse(pRsp->pCont, pRsp->contLen, &calcRsp);
       if (decodeCode == TSDB_CODE_SUCCESS) {
@@ -23405,6 +23455,11 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
         pRsp->code = decodeCode;
       }
     }
+    bool completed = (pRsp->code == TSDB_CODE_SUCCESS);
+    bool writerBusy = pRsp->code == TSDB_CODE_STREAM_INPUTQ_FULL && pReq->resultAdmission.roundId != 0;
+    if (writerBusy) {
+      ++pReq->calcAdmissionRejects;
+    }
     if (pAhandle->timeAlignRound && ((pAhandle->sessionId == STREAM_TRIGGER_HISTORY_SESSIONID &&
                                       pTask->pHistoryContext && pTask->pHistoryContext->timeAlignRestart) ||
                                      (pAhandle->sessionId == STREAM_TRIGGER_REALTIME_SESSIONID &&
@@ -23413,8 +23468,21 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       if (!code) code = stTriggerTaskAddWaitSession(pTask, pAhandle->sessionId, taosGetTimestampNs());
       goto _end;
     }
-    bool completed = (pRsp->code == TSDB_CODE_SUCCESS);
-    bool writerBusy = pRsp->code == TSDB_CODE_STREAM_INPUTQ_FULL && pReq->resultAdmission.roundId != 0;
+    if (responseCode == TSDB_CODE_INVALID_MSG && pReq->countWindowSize > 0) {
+      // Old Runners reject the unknown optional frame before acquiring or
+      // executing the task. Retry the unchanged calculation without it once,
+      // then keep this target slot on the legacy wire format.
+      SSTriggerCalcSlot *pSlot = (SSTriggerCalcSlot *)pReq;
+      pSlot->countWindowDefUnsupported = true;
+      pReq->countWindowSize = 0;
+      int32_t retryCode = stTriggerTaskScheduleCalcRetry(pTask, pReq->sessionId, pReq, false);
+      if (retryCode == TSDB_CODE_SUCCESS) {
+        ST_TASK_ILOG("runner rejected COUNT_WINDOW definition frame, retry legacy calculation, runnerTaskId:%" PRIx64,
+                     pReq->runnerTaskId);
+        goto _end;
+      }
+      pRsp->code = retryCode;
+    }
     if (pRsp->code == TSDB_CODE_MND_STREAM_TABLE_NOT_CREATE &&
         stHistoryContextForSession(pTask, pAhandle->sessionId) != NULL && pAhandle->manualAttempt.chainId != 0) {
       taosArrayClearEx(pReq->params, tDestroySSTriggerCalcParam);
@@ -28411,6 +28479,7 @@ static int32_t stTriggerTaskSendCreateTableReq(SSTriggerRealtimeContext *pContex
   }
   TRACE_SET_ROOTID(&msg.info.traceId, pTask->task.streamId);
   TRACE_SET_MSGID(&msg.info.traceId, tGenIdPI64());
+  stTriggerTaskRecordCalcDispatch(pCalcReq);
   code = tmsgSendReq(&pCalcRunner->addr.epset, &msg);
   if (code != TSDB_CODE_SUCCESS) {
     lino = __LINE__;
@@ -29047,6 +29116,7 @@ static int32_t stTriggerTaskSendVtableCalcRequest(SStreamTriggerTask *pTask, int
   SRpcMsg msg = {0};
   int32_t code = stPrepareNestedCalcAttempt(pTask, sessionId, pReq, &msg);
   if (code == TSDB_CODE_SUCCESS) {
+    stTriggerTaskRecordCalcDispatch(pReq);
     code = tmsgSendReq(&pRunner->addr.epset, &msg);
   }
   if (code != TSDB_CODE_SUCCESS) {
@@ -29181,6 +29251,7 @@ static int32_t stRealtimeContextFlushCalcRequest(SSTriggerRealtimeContext *pCont
     code = stPrepareNestedCalcAttempt(pTask, pContext->sessionId, pReq, &msg);
   }
   if (code == TSDB_CODE_SUCCESS) {
+    stTriggerTaskRecordCalcDispatch(pReq);
     code = tmsgSendReq(&pRunner->addr.epset, &msg);
   }
   if (code != TSDB_CODE_SUCCESS) {
@@ -31125,6 +31196,7 @@ _send:
   TRACE_SET_ROOTID(&msg.info.traceId, pTask->task.streamId);
   TRACE_SET_MSGID(&msg.info.traceId, tGenIdPI64());
 
+  stTriggerTaskRecordCalcDispatch(pCalcReq);
   code = tmsgSendReq(&pCalcRunner->addr.epset, &msg);
   QUERY_CHECK_CODE(code, lino, _end);
   stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_CALC_REQUEST, 1, streamTaskGetMonotonicUs());
@@ -39746,6 +39818,7 @@ static int32_t stHistoryContextSendCalcReq(SSTriggerHistoryContext *pContext) {
 
   code = stPrepareNestedCalcAttempt(pTask, pContext->sessionId, pCalcReq, &msg);
   QUERY_CHECK_CODE(code, lino, _end);
+  stTriggerTaskRecordCalcDispatch(pCalcReq);
   code = tmsgSendReq(&pCalcRunner->addr.epset, &msg);
   QUERY_CHECK_CODE(code, lino, _end);
   if (tSimpleHashGetSize(pCalcReq->pGroupCalcInfos) > 1) {

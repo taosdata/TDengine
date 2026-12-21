@@ -114,6 +114,12 @@ struct SExecTaskInfo {
   SArray*                       pReaderTableRanges;  // Owned STableScanRange array in final table order.
   bool                     reuseReaderOnReset;
   bool                          dimensionScanReset;  // scoped to the owned dimension reset callback
+  bool                          timeAlignBatchChecked;
+  bool                          timeAlignBatchSafe;
+  bool                          timeAlignBatchActive;
+  struct SOperatorInfo*         timeAlignBatchHost;
+  STimeWindow                   timeAlignBatchWindow;
+  STimeWindow                   timeAlignBatchEnvelope;
   bool                     ownStreamRtInfo;
   STaskSubJobCtx*          pSubJobCtx;
   bool                     enableExplain;     // enable explain flag
