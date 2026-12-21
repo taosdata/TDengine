@@ -954,6 +954,9 @@ if(BUILD_WITH_UV)        # {
 endif()     # }
 
 # tz
+set(_tz_segment
+    "${TD_SUPPORT_DIR}/in/taosTzSegment.c"
+    "${TD_SUPPORT_DIR}/in/taosTzSegment.h")
 if(NOT TD_WINDOWS)       # {
     if(TD_LINUX)
         set(ext_tz_static libtz.a)
@@ -1001,8 +1004,6 @@ if(NOT TD_WINDOWS)       # {
         BUILD_IN_SOURCE TRUE
         CMAKE_ARGS -DCMAKE_BUILD_TYPE:STRING=${TD_CONFIG_NAME}
         CMAKE_ARGS -DCMAKE_INSTALL_PREFIX:STRING=${_ins}
-        PATCH_COMMAND
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${TD_SUPPORT_DIR}/in/tz.Makefile Makefile
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
             # COMMAND make CFLAGS+=-fPIC CFLAGS+=-g TZDIR=${TZ_OUTPUT_PATH} clean libtz.a
@@ -1010,10 +1011,22 @@ if(NOT TD_WINDOWS)       # {
             COMMAND ${_EXT_ENV_PREFIX} make "CFLAGS=${_c_flags}" DESTDIR=${_ins}
         INSTALL_COMMAND
             COMMAND ${_EXT_ENV_PREFIX} make "CFLAGS=${_c_flags}" DESTDIR=${_ins} install
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ins}/include"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "<SOURCE_DIR>/taosTzSegment.h" "${_ins}/include"
         EXCLUDE_FROM_ALL TRUE
         VERBATIM
     )
-    add_dependencies(build_externals ext_tz)     # this is for github workflow in cache-miss step.
+    ExternalProject_Add_Step(ext_tz td_adapter
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${TD_SUPPORT_DIR}/in/tz.Makefile" "<SOURCE_DIR>/Makefile"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            ${_tz_segment} "<SOURCE_DIR>"
+        DEPENDS ${_tz_segment} "${TD_SUPPORT_DIR}/in/tz.Makefile"
+        DEPENDEES patch
+        DEPENDERS configure
+    )
+    add_dependencies(build_externals ext_tz)
 else()
     INIT_EXT(ext_tz INC_DIR include LIB lib/tz.lib)
     get_from_local_if_exists(
@@ -1027,9 +1040,6 @@ else()
         SHA256=2fe4b4f27f75beea17970dfdd242ffb7f099fad9447950a39d0fe8eae522d8e2
         PREFIX "${_base}"
         SOURCE_SUBDIR "td-windows"
-        PATCH_COMMAND
-            COMMAND "${CMAKE_COMMAND}" -E copy_directory
-                "${_tz_adapter}" "<SOURCE_DIR>/td-windows"
         CMAKE_ARGS
             -DTZ_SOURCE:PATH=<SOURCE_DIR>
             -DWINGETOPT_ROOT:PATH=${ext_wingetopt_install}
@@ -1043,6 +1053,18 @@ else()
         DEPENDS ext_wingetopt
         EXCLUDE_FROM_ALL TRUE
         VERBATIM
+    )
+    ExternalProject_Add_Step(ext_tz td_adapter
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${_tz_adapter}" "<SOURCE_DIR>/td-windows"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            ${_tz_segment} "<SOURCE_DIR>/td-windows"
+        DEPENDS ${_tz_segment} "${_tz_adapter}/CMakeLists.txt"
+            "${_tz_adapter}/tzWinCompat.h" "${_tz_adapter}/pthread.h"
+            "${_tz_adapter}/tzWindows.c" "${_tz_adapter}/tzWindows.h"
+            "${_tz_adapter}/embed.cmake"
+        DEPENDEES patch
+        DEPENDERS configure
     )
     add_dependencies(build_externals ext_tz)
 endif()    # }

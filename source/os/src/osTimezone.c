@@ -19,6 +19,14 @@
 #define _DEFAULT_SOURCE
 #include "os.h"
 #include "osInt.h"
+#include "osTimezoneRange.h"
+
+#if defined(__has_include) && !defined(TD_ASTRA)
+#if __has_include(<taosTzSegment.h>)
+#include <taosTzSegment.h>
+#define TD_HAS_TZ_SEGMENT 1
+#endif
+#endif
 
 #ifdef WINDOWS
 #if (_WIN64)
@@ -1509,5 +1517,20 @@ timezone_t getGlobalDefaultTZ() {
 #else
   uint32_t idx = atomic_load_32((int32_t *)&g_tz_idx);
   return g_tz_slots[idx].tz;
+#endif
+}
+
+bool taosGetTimezoneRange(timezone_t zone, int64_t sec, STzOffsetRange* range) {
+#ifdef TD_HAS_TZ_SEGMENT
+  if (zone == NULL || range == NULL) return false;
+#ifdef WINDOWS
+  void* rules = taosTimezoneRules(zone);
+#else
+  void* rules = zone;
+#endif
+  return taosTzSegment(rules, sec, &range->from, &range->until,
+                       &range->safeFrom, &range->safeUntil) != 0;
+#else
+  return false;
 #endif
 }

@@ -6066,8 +6066,11 @@ void getInitialStartTimeWindow(SInterval* pInterval, TSKEY ts, STimeWindow* w, b
     *w = getAlignQueryTimeWindow(pInterval, ts);
 
     int64_t key = w->skey;
+    TSKEY   end = w->ekey;
     while (key < ts) {  // moving towards end
-      key = getNextTimeWindowStart(pInterval, key, TSDB_ORDER_ASC);
+      key = taosTimeNextFromEnd(pInterval, key, end, TSDB_ORDER_ASC);
+      // The aligned end belongs only to the first probe.
+      end = TSKEY_MIN;
       if (key > ts) {
         break;
       }
@@ -6128,7 +6131,7 @@ STimeWindow getActiveTimeWindow(SDiskbasedBuf* pBuf, SResultRowInfo* pResultRowI
 }
 
 void getNextTimeWindow(const SInterval* pInterval, STimeWindow* tw, int32_t order) {
-  tw->skey = getNextTimeWindowStart(pInterval, tw->skey, order);
+  tw->skey = taosTimeNextFromEnd(pInterval, tw->skey, tw->ekey, order);
   tw->ekey = taosTimeGetIntervalEnd(tw->skey, pInterval);
 }
 

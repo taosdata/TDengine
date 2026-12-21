@@ -447,7 +447,9 @@ void qProcessRspMsg(void* parent, struct SRpcMsg* pMsg, struct SEpSet* pEpSet);
 
 int32_t qGetExplainExecInfo(qTaskInfo_t tinfo, SArray* pExecInfoList);
 
-void        getNextTimeWindow(const SInterval* pInterval, STimeWindow* tw, int32_t order);
+// Pass a complete window computed with this interval and timezone.
+void getNextTimeWindow(const SInterval* pInterval, STimeWindow* tw,
+                       int32_t order);
 void        getInitialStartTimeWindow(SInterval* pInterval, TSKEY ts, STimeWindow* w, bool ascQuery);
 STimeWindow getAlignQueryTimeWindow(const SInterval* pInterval, int64_t key);
 
