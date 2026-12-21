@@ -772,9 +772,10 @@ taosAdapter 将监控指标上报给 taosKeeper，这些监控指标会被 taosK
 | taos_errno_success                                  | DOUBLE    |         | 成功获取错误码的次数                |
 | taos_errstr_total                                   | DOUBLE    |         | 获取错误信息的总次数                |
 | taos_errstr_success                                 | DOUBLE    |         | 成功获取错误信息的次数               |
-| tmq_consumer_poll_total                             | DOUBLE    |         | tmq 消费者 poll 的总次数         |
-| tmq_consumer_poll_success                           | DOUBLE    |         | tmq 消费者 poll 成功的次数        |
-| tmq_consumer_poll_fail                              | DOUBLE    |         | tmq 消费者 poll 失败的次数        |
+| tmq_consumer_poll_total                             | DOUBLE    |         | TMQ 消费者轮询的总次数，包含成功、失败和超时 |
+| tmq_consumer_poll_success                           | DOUBLE    |         | TMQ 消费者轮询成功的次数，包含正常返回空结果的轮询 |
+| tmq_consumer_poll_fail                              | DOUBLE    |         | TMQ 消费者轮询失败的次数            |
+| tmq_consumer_poll_timeout                           | DOUBLE    |         | TMQ 消费者轮询中原生接口获取数据超时且未返回结果的次数 |
 | tmq_subscription_total                              | DOUBLE    |         | tmq 获取订阅信息的总次数            |
 | tmq_subscription_success                            | DOUBLE    |         | tmq 成功获取订阅信息的次数           |
 | tmq_subscription_fail                               | DOUBLE    |         | tmq 获取订阅信息失败的次数           |

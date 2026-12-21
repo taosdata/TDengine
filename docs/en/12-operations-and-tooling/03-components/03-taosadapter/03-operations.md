@@ -781,9 +781,10 @@ Starting from version **3.3.6.10**, the `adapter_c_interface` table has been add
 | taos_errno_success                                  | DOUBLE    |         | Count of successful error code fetches                                       |
 | taos_errstr_total                                   | DOUBLE    |         | Count of error message fetches                                               |
 | taos_errstr_success                                 | DOUBLE    |         | Count of successful error message fetches                                    |
-| tmq_consumer_poll_total                             | DOUBLE    |         | Count of TMQ consumer polls                                                  |
-| tmq_consumer_poll_success                           | DOUBLE    |         | Count of successful TMQ consumer polls                                       |
+| tmq_consumer_poll_total                             | DOUBLE    |         | Count of TMQ consumer polls, including successes, failures, and timeouts      |
+| tmq_consumer_poll_success                           | DOUBLE    |         | Count of successful TMQ consumer polls, including ordinary empty polls        |
 | tmq_consumer_poll_fail                              | DOUBLE    |         | Count of failed TMQ consumer polls                                           |
+| tmq_consumer_poll_timeout                           | DOUBLE    |         | Count of polls where the native TMQ API returns a fetch timeout and no result |
 | tmq_subscription_total                              | DOUBLE    |         | Count of TMQ subscription info fetches                                       |
 | tmq_subscription_success                            | DOUBLE    |         | Count of successful TMQ subscription info fetches                            |
 | tmq_subscription_fail                               | DOUBLE    |         | Count of failed TMQ subscription info fetches                                |
