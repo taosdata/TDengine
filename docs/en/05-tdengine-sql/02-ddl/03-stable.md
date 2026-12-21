@@ -208,6 +208,11 @@ alter_table_option: {
 }
 ```
 
+### Risk notice
+
+1. Dropping a tag that has a tag index (the first tag of a supertable is indexed by default; other tags can be indexed with `CREATE INDEX`, see [Tag Index](../06-index-and-view/01-tagindex.md)) makes the node iterate over all subtables while holding the write lock. On large tables this holds the lock for a long time and stalls queries on the vnode.
+2. When `tagFilterCache` is enabled, `ALTER STABLE` operations (`ADD TAG`, `DROP TAG`, `MODIFY TAG`, `RENAME TAG`) do not trigger a cache update, so queries may hit stale results and return inconsistent data; the cache can only be cleared by restarting the server taosd or by LRU eviction.
+
 Notes:
 
 Modifying the schema of a supertable affects all subtables in the supertable. You cannot alter the schema of any subtable individually. Tag definitions can also only be altered at the supertable level and apply to all subtables in the supertable.
