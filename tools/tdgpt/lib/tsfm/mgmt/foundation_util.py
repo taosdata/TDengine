@@ -15,12 +15,14 @@
 
 """Shared utilities for foundation model operations."""
 
+import ipaddress
 import json
 import logging
 import subprocess
 import sys
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from lib.conf import Configure
 from lib.log import AppLogger
@@ -116,6 +118,61 @@ def get_taosanodectl_cmd():
     return prefix + ["--log-level", taosanodectl_log_level()]
 
 
+_ALLOWED_RESOURCE_URL_SCHEMES = frozenset({"http", "https"})
+
+
+def _resource_host_is_public(host: str) -> bool:
+    """Report whether a URL host is outside this node's own network.
+
+    A name that is not an address literal is taken as public: see
+    resource_url_is_dispatchable on why resolution is left to the child.
+    """
+    host = host.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return address.is_global
+
+
+def resource_url_is_dispatchable(url) -> bool:
+    """Report whether a request-supplied repository URL may be handed to the CLI.
+
+    ``taosanodectl resource check/apply`` fetches the release index and the
+    resource archive from this URL, so whoever supplies it picks the host this
+    node connects to. The HTTP API has no authentication of its own, which makes
+    an unchecked override a server-side request forgery primitive: a loopback,
+    private or link-local target reaches services the caller cannot reach
+    directly (cloud instance metadata on 169.254.169.254 among them) and a
+    non-HTTP scheme reaches the local filesystem.
+
+    The parsed URL is what decides, and it is the same string the child process
+    receives, so the two cannot disagree. Userinfo is refused because
+    ``https://downloads.taosdata.com@169.254.169.254/`` reads as the configured
+    repository while resolving to the host after the ``@``.
+
+    Host names are deliberately not resolved: DNS here would only duplicate the
+    lookup the child performs and would leave a rebinding window between the two.
+    """
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parts = urlsplit(url)
+        if parts.username is not None or parts.password is not None:
+            return False
+        host = parts.hostname
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in _ALLOWED_RESOURCE_URL_SCHEMES:
+        return False
+    return bool(host) and _resource_host_is_public(host)
+
+
 def resolve_resource_settings(request=None, payload=None):
     """Resolve resource repository settings used for taosanodectl invocations.
 
@@ -123,6 +180,11 @@ def resolve_resource_settings(request=None, payload=None):
     ``tsfm_resource_exec_timeout``) and allows a per-request override of the
     base URL — taken from the query string for GET handlers or from the JSON
     body for POST handlers.
+
+    An override that is not dispatchable (see resource_url_is_dispatchable)
+    is refused and the configured repository is used in its place. The
+    configured value itself is never checked: an operator may legitimately
+    run the mirror on an internal address.
 
     Args:
         request: Optional Flask request. ``resource_base_url`` may be supplied
@@ -145,6 +207,15 @@ def resolve_resource_settings(request=None, payload=None):
         source = "query"
         resource_base_url = request.args.get("resource_base_url", default_resource_url)
     else:
+        source = "config"
+        resource_base_url = default_resource_url
+
+    if resource_base_url != default_resource_url and not resource_url_is_dispatchable(resource_base_url):
+        AppLogger.warning(
+            "Refused %s resource_base_url %r, using the configured repository instead",
+            source,
+            resource_base_url,
+        )
         source = "config"
         resource_base_url = default_resource_url
 
