@@ -96,6 +96,8 @@ class ParserTestBaseImpl {
 
   int32_t getLastExecMode() const { return lastExecMode_; }
 
+  string getLastMsg() const { return string(stmtEnv_.msgBuf_.data()); }
+
   void useDb(const string& acctId, const string& db) {
     caseEnv_.acctId_ = acctId;
     caseEnv_.db_ = db;
@@ -712,6 +714,8 @@ void ParserTestBase::runClonedAst(const std::string& sql, int32_t expect, Parser
 }
 
 int32_t ParserTestBase::getLastExecMode() const { return impl_->getLastExecMode(); }
+
+std::string ParserTestBase::getLastMsg() const { return impl_->getLastMsg(); }
 
 void ParserTestBase::checkDdl(const SQuery* pQuery, ParserStage stage) { return; }
 
