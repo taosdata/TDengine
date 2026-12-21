@@ -957,7 +957,7 @@ The `taosd_vnodes_role` table records virtual node role information.
 | code          | INT32_T   |         | sql return code, 0 success                     |
 | error\_info   | VARCHAR   |         | error info if sql exec failed                  |
 | type          | INT8_T    |         | sql type (1-query, 2-insert, 4-others)        |
-| rows\_num     | INT64_T   |         | sql result rows num                            |
+| rows\_num     | INT64_T   |         | query: rows fetched by the client; insert/delete: affected rows |
 | sql           | VARCHAR   |         | sql sting                                      |
 | process\_name | VARCHAR   |         | process name                                   |
 | process\_id   | VARCHAR   |         | process id                                     |
@@ -965,3 +965,15 @@ The `taosd_vnodes_role` table records virtual node role information.
 | user          | VARCHAR   | TAG     | the user that exec this sql                    |
 | ip            | VARCHAR   | TAG     | the client ip that exec this sql               |
 | cluster\_id   | VARCHAR   | TAG     | cluster id                                     |
+
+:::note
+
+`rows_num` varies by statement type:
+
+- For queries, it is the accumulated number of rows returned by all fetch batches, not the total number of rows in the query result (only rows fetched before the request ends are counted);
+- For insert/delete, it is the affected rows reported by the server;
+- For DDL-like statements that produce no rows, it is 0.
+
+Because slow queries are reported when the request ends, the value for queries may be 0 or smaller if the query ends partway through or the application does not fetch the result.
+
+:::
