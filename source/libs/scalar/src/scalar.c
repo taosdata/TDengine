@@ -65,6 +65,7 @@ int32_t sclConvertToTsValueNode(int8_t precision, SValueNode *valueNode) {
 
   valueNode->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
   valueNode->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes;
+  valueNode->node.resType.precision = precision;
 
   return TSDB_CODE_SUCCESS;
 }
