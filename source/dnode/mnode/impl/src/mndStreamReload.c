@@ -1159,6 +1159,11 @@ static int32_t reloadOne(SRpcMsg *rpc, SUserObj *user, char *name, const SReload
     code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
     goto end;
   }
+  if (stream->pCreate->notifyPersist) {
+    snprintf(detail, capacity, "NOTIFY_PERSIST streams cannot be reloaded");
+    code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+    goto end;
+  }
   setReloadMessage(stream, "reload: compiling plan", step);
   code = compileReloadPlan(mnode, user, stream->pCreate, &plan, detail, capacity);
   if (!code) code = mndStreamValidateDefinition(mnode, rpc, &plan);
