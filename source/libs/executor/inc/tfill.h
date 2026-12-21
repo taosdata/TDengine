@@ -179,7 +179,8 @@ int64_t getFillInfoStart(struct SFillInfo* pFillInfo);
 */
 bool fillWindowPseudoColumn(const SFillInfo* pFillInfo,
                             const SSDataBlock* pFillBlock,
-                            const int64_t rowIndex, const int32_t colIdx);
+                            const int64_t rowIndex, const int32_t colIdx,
+                            TSKEY* pWindowEnd);
 
 /**
   @brief Fill value for a common column.
