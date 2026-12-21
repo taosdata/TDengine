@@ -76,8 +76,8 @@ taos_metric_t *taos_metric_new(taos_metric_type_t metric_type, const char *name,
     if (taos_metric_destroy(self) != 0) return NULL;
     return NULL;
   }
-  self->rwlock = (pthread_rwlock_t *)taos_malloc(sizeof(pthread_rwlock_t));
-  r = pthread_rwlock_init(self->rwlock, NULL);
+  self->rwlock = (TdThreadRwlock *)taos_calloc(1, sizeof(TdThreadRwlock));
+  r = taosThreadRwlockInit(self->rwlock, NULL);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_INIT_ERROR);
     taos_free(self);
@@ -102,7 +102,7 @@ int taos_metric_destroy(taos_metric_t *self) {
   taos_metric_formatter_destroy(self->formatter);
   self->formatter = NULL;
 
-  r = pthread_rwlock_destroy(self->rwlock);
+  r = taosThreadRwlockDestroy(self->rwlock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_DESTROY_ERROR);
     ret = r;
@@ -145,14 +145,14 @@ void taos_metric_free_generic(void *item) {
 taos_metric_sample_t *taos_metric_sample_from_labels(taos_metric_t *self, const char **label_values) {
   TAOS_TEST_PARA_NULL(self != NULL);
   int r = 0;
-  r = pthread_rwlock_wrlock(self->rwlock);
+  r = taosThreadRwlockWrlock(self->rwlock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_LOCK_ERROR);
     return NULL;
   }
 
 #define TAOS_METRIC_SAMPLE_FROM_LABELS_HANDLE_UNLOCK() \
-  r = pthread_rwlock_unlock(self->rwlock);             \
+  r = taosThreadRwlockUnlock(self->rwlock);             \
   if (r) TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR);   \
   return NULL;
 
@@ -178,7 +178,7 @@ taos_metric_sample_t *taos_metric_sample_from_labels(taos_metric_t *self, const 
       TAOS_METRIC_SAMPLE_FROM_LABELS_HANDLE_UNLOCK();
     }
   }
-  r = pthread_rwlock_unlock(self->rwlock);
+  r = taosThreadRwlockUnlock(self->rwlock);
   if (r) TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR); 
   taos_free((void *)l_value);
   return sample;

@@ -201,10 +201,14 @@ int64_t taosAddRef(int32_t rsetId, void *p) {
   if (pSet->nodeList[hash]) pSet->nodeList[hash]->prev = pNode;
   pSet->nodeList[hash] = pNode;
 
-  uTrace("p:%p, rid:0x%" PRIx64 " is added, count:%d, remain count:%d rsetId:%d", p, rid, pSet->count, pNode->count,
-         rsetId);
+  int32_t setCount = pSet->count;
+  int32_t nodeCount = pNode->count;
 
   taosUnlockList(pSet->lockedBy + hash);
+
+  /* Do not log while holding the spin bucket lock (taosLockList). */
+  uTrace("p:%p, rid:0x%" PRIx64 " is added, count:%d, remain count:%d rsetId:%d", p, rid, setCount, nodeCount,
+         rsetId);
 
   return rid;
 }
@@ -252,28 +256,41 @@ void *taosAcquireRef(int32_t rsetId, int64_t rid) {
     iter++;
     pNode = pNode->next;
   }
- 
- if (iter >= TSDB_REF_ITER_THRESHOLD) {
-    uWarn("rsetId:%d rid:%" PRId64 " iter:%d", rsetId, rid, iter);
-  }
 
+  void   *nodeP = pNode ? pNode->p : NULL;
+  int32_t nodeCount = 0;
+  int32_t state = 0;  // 1 acquired, 2 removed, 3 not found
   if (pNode) {
     if (pNode->removed == 0) {
       pNode->count++;
-      p = pNode->p;
-      uTrace("p:%p, rid:0x%" PRIx64 " is acquired, remain count:%d, rsetId:%d", pNode->p, rid, pNode->count, rsetId);
+      p = nodeP;
+      nodeCount = pNode->count;
+      state = 1;
     } else {
-      terrno = TSDB_CODE_REF_NOT_EXIST;
-      uTrace("p:%p, rid:0x%" PRIx64 " is already removed, failed to acquire, rsetId:%d", pNode->p, rid, rsetId);
+      state = 2;
     }
   } else {
-    terrno = TSDB_CODE_REF_NOT_EXIST;
-    uTrace("rid:0x%" PRIx64 ", is not there, failed to acquire, rsetId:%d", rid, rsetId);
+    state = 3;
   }
 
   taosUnlockList(pSet->lockedBy + hash);
 
+  /* Do not log while holding the spin bucket lock (taosLockList). */
+  if (iter >= TSDB_REF_ITER_THRESHOLD) {
+    uWarn("rsetId:%d rid:%" PRId64 " iter:%d", rsetId, rid, iter);
+  }
+  if (state == 1) {
+    uTrace("p:%p, rid:0x%" PRIx64 " is acquired, remain count:%d, rsetId:%d", nodeP, rid, nodeCount, rsetId);
+  } else if (state == 2) {
+    uTrace("p:%p, rid:0x%" PRIx64 " is already removed, failed to acquire, rsetId:%d", nodeP, rid, rsetId);
+  } else {
+    uTrace("rid:0x%" PRIx64 ", is not there, failed to acquire, rsetId:%d", rid, rsetId);
+  }
+
   taosDecRsetCount(pSet);
+  if (state != 1) {
+    terrno = TSDB_CODE_REF_NOT_EXIST;
+  }
 
   return p;
 }
@@ -354,6 +371,7 @@ void *taosIterateRef(int32_t rsetId, int64_t rid) {
     newP = NULL;
     int32_t hash = 0;
     int32_t iter = 0;
+    int32_t warnIter = 0;
     if (rid > 0) {
       hash = rid % pSet->max;
       taosLockList(pSet->lockedBy + hash);
@@ -366,14 +384,18 @@ void *taosIterateRef(int32_t rsetId, int64_t rid) {
       }
 
       if (iter >= TSDB_REF_ITER_THRESHOLD) {
-        uWarn("rid:0x%" PRIx64 ", iter:%d, rsetId:%d", rid, iter, rsetId);
+        warnIter = iter;
       }
 
       if (pNode == NULL) {
-        uError("rid:0x%" PRIx64 ", not there and quit, rsetId:%d", rid, rsetId);
-        terrno = TSDB_CODE_REF_NOT_EXIST;
         taosUnlockList(pSet->lockedBy + hash);
+        if (warnIter > 0) {
+          uWarn("rid:0x%" PRIx64 ", iter:%d, rsetId:%d", rid, warnIter, rsetId);
+          warnIter = 0;
+        }
+        uError("rid:0x%" PRIx64 ", not there and quit, rsetId:%d", rid, rsetId);
         taosDecRsetCount(pSet);
+        terrno = TSDB_CODE_REF_NOT_EXIST;
         return NULL;
       }
 
@@ -386,6 +408,10 @@ void *taosIterateRef(int32_t rsetId, int64_t rid) {
       }
       if (pNode == NULL) {
         taosUnlockList(pSet->lockedBy + hash);
+        if (warnIter > 0) {
+          uWarn("rid:0x%" PRIx64 ", iter:%d, rsetId:%d", rid, warnIter, rsetId);
+          warnIter = 0;
+        }
         hash++;
       }
     }
@@ -410,6 +436,9 @@ void *taosIterateRef(int32_t rsetId, int64_t rid) {
       pNode->count++;  // acquire it
       newP = pNode->p;
       taosUnlockList(pSet->lockedBy + hash);
+      if (warnIter > 0) {
+        uWarn("rid:0x%" PRIx64 ", iter:%d, rsetId:%d", rid, warnIter, rsetId);
+      }
       uTrace("p:%p, rid:0x%" PRIx64 " is returned, rsetId:%d", newP, rid, rsetId);
     } else {
       uTrace("rsetId:%d, the list is over", rsetId);
@@ -489,11 +518,11 @@ static int32_t taosDecRefCount(int32_t rsetId, int64_t rid, int32_t remove, int3
     iter++;
   }
 
-  if (iter >= TSDB_REF_ITER_THRESHOLD) {
-    uWarn("rid:0x%" PRIx64 ", iter:%d, rsetId:%d", rid, iter, rsetId);
-  }
-
+  int32_t nodeCount = 0;
+  void   *nodeP = NULL;
+  int32_t found = 0;
   if (pNode) {
+    found = 1;
     pNode->count--;
     if (remove) pNode->removed = 1;
 
@@ -508,26 +537,40 @@ static int32_t taosDecRefCount(int32_t rsetId, int64_t rid, int32_t remove, int3
         pNode->next->prev = pNode->prev;
       }
       released = 1;
+      nodeP = pNode->p;
     } else {
-      uTrace("p:%p, rid:0x%" PRIx64 " is released, remain count:%d, rsetId:%d", pNode->p, rid, pNode->count, rsetId);
+      nodeCount = pNode->count;
+      nodeP = pNode->p;
     }
   } else {
-    uTrace("rid:0x%" PRIx64 ", is not there, failed to release/remove, rsetId:%d", rid, rsetId);
-    terrno = TSDB_CODE_REF_NOT_EXIST;
-    code = terrno;
+    found = 0;
+    code = TSDB_CODE_REF_NOT_EXIST;
   }
 
   taosUnlockList(pSet->lockedBy + hash);
 
-  if (released) {
-    uTrace("p:%p, rid:0x%" PRIx64 " is removed, count:%d, free mem:%p, rsetId:%d", pNode->p, rid, pSet->count, pNode,
-           rsetId);
-    (*pSet->fp)(pNode->p);
-    taosMemoryFree(pNode);
+  /* Do not log while holding the spin bucket lock (taosLockList). */
+  if (iter >= TSDB_REF_ITER_THRESHOLD) {
+    uWarn("rid:0x%" PRIx64 ", iter:%d, rsetId:%d", rid, iter, rsetId);
+  }
+  if (found) {
+    if (released) {
+      uTrace("p:%p, rid:0x%" PRIx64 " is removed, count:%d, free mem:%p, rsetId:%d", nodeP, rid, pSet->count, pNode,
+             rsetId);
+      (*pSet->fp)(nodeP);
+      taosMemoryFree(pNode);
 
-    taosDecRsetCount(pSet);
+      taosDecRsetCount(pSet);
+    } else {
+      uTrace("p:%p, rid:0x%" PRIx64 " is released, remain count:%d, rsetId:%d", nodeP, rid, nodeCount, rsetId);
+    }
+  } else {
+    uTrace("rid:0x%" PRIx64 ", is not there, failed to release/remove, rsetId:%d", rid, rsetId);
   }
 
+  if (!found) {
+    terrno = code;
+  }
   if (isReleased) {
     *isReleased = released;
   }

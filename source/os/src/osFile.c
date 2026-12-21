@@ -533,7 +533,11 @@ int64_t taosReadFile(TdFilePtr pFile, void *buf, int64_t count) {
     return terrno;
   }
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockRdlock(&(pFile->rwlock));
+  int32_t lockCode = taosThreadRwlockRdlock(&(pFile->rwlock));
+  if (lockCode != 0) {
+    terrno = lockCode;
+    return -1;
+  }
 #endif
   if (pFile->hFile == NULL) {
 #if FILE_WITH_LOCK
@@ -564,7 +568,11 @@ int64_t taosWriteFile(TdFilePtr pFile, const void *buf, int64_t count) {
     return 0;
   }
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockWrlock(&(pFile->rwlock));
+  int32_t lockCode = taosThreadRwlockWrlock(&(pFile->rwlock));
+  if (lockCode != 0) {
+    terrno = lockCode;
+    return -1;
+  }
 #endif
 
   DWORD bytesWritten;
@@ -586,7 +594,11 @@ int64_t taosPWriteFile(TdFilePtr pFile, const void *buf, int64_t count, int64_t 
     return 0;
   }
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockWrlock(&(pFile->rwlock));
+  int32_t lockCode = taosThreadRwlockWrlock(&(pFile->rwlock));
+  if (lockCode != 0) {
+    terrno = lockCode;
+    return -1;
+  }
 #endif
   if (pFile->hFile == NULL) {
 #if FILE_WITH_LOCK
@@ -620,7 +632,11 @@ int64_t taosLSeekFile(TdFilePtr pFile, int64_t offset, int32_t whence) {
     return -1;
   }
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockRdlock(&(pFile->rwlock));
+  int32_t lockCode = taosThreadRwlockRdlock(&(pFile->rwlock));
+  if (lockCode != 0) {
+    terrno = lockCode;
+    return -1;
+  }
 #endif
 
   LARGE_INTEGER liOffset;
@@ -933,7 +949,11 @@ int64_t taosReadFile(TdFilePtr pFile, void *buf, int64_t count) {
   }
   STUB_RAND_IO_ERR(terrno)
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockRdlock(&(pFile->rwlock));
+  int32_t lockCode = taosThreadRwlockRdlock(&(pFile->rwlock));
+  if (lockCode != 0) {
+    terrno = lockCode;
+    return -1;
+  }
 #endif
 
   if (pFile->fd < 0) {
@@ -991,7 +1011,11 @@ int64_t taosWriteFile(TdFilePtr pFile, const void *buf, int64_t count) {
     return 0;
   }
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockWrlock(&(pFile->rwlock));
+  int32_t lockCode = taosThreadRwlockWrlock(&(pFile->rwlock));
+  if (lockCode != 0) {
+    terrno = lockCode;
+    return -1;
+  }
 #endif
   if (pFile->fd < 0) {
 #if FILE_WITH_LOCK
@@ -1039,7 +1063,11 @@ int64_t taosPWriteFile(TdFilePtr pFile, const void *buf, int64_t count, int64_t 
 
   int32_t code = 0;
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockWrlock(&(pFile->rwlock));
+  int32_t lockCode = taosThreadRwlockWrlock(&(pFile->rwlock));
+  if (lockCode != 0) {
+    terrno = lockCode;
+    return -1;
+  }
 #endif
 
 #if FILE_WITH_LOCK
@@ -1090,7 +1118,11 @@ int64_t taosLSeekFile(TdFilePtr pFile, int64_t offset, int32_t whence) {
     return -1;
   }
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockRdlock(&(pFile->rwlock));
+  int32_t lockCode = taosThreadRwlockRdlock(&(pFile->rwlock));
+  if (lockCode != 0) {
+    terrno = lockCode;
+    return -1;
+  }
 #endif
 
   int32_t code = 0;
@@ -1836,7 +1868,7 @@ TdFilePtr taosOpenFile(const char *path, int32_t tdFileOptions) {
 #endif
   }
 
-  TdFilePtr pFile = (TdFilePtr)taosMemoryMalloc(sizeof(TdFile));
+  TdFilePtr pFile = (TdFilePtr)taosMemoryCalloc(1, sizeof(TdFile));
   if (pFile == NULL) {
 #ifdef WINDOWS
     if (hFile != NULL) CloseHandle(hFile);
@@ -1849,7 +1881,18 @@ TdFilePtr taosOpenFile(const char *path, int32_t tdFileOptions) {
   }
 
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockInit(&(pFile->rwlock), NULL);
+  int32_t lockCode = taosThreadRwlockInit(&(pFile->rwlock), NULL);
+  if (lockCode != 0) {
+#ifdef WINDOWS
+    if (hFile != INVALID_HANDLE_VALUE && hFile != NULL) CloseHandle(hFile);
+#else
+    if (fd >= 0) (void)close(fd);
+#endif
+    if (fp != NULL) (void)fclose(fp);
+    taosMemoryFree(pFile);
+    terrno = lockCode;
+    return NULL;
+  }
 #endif
   pFile->fp = fp;
 
@@ -1865,6 +1908,9 @@ TdFilePtr taosOpenFile(const char *path, int32_t tdFileOptions) {
   if (tdFileOptions & TD_FILE_AUTO_DEL) {
     if (-1 == unlink(path)) {
       terrno = TAOS_SYSTEM_ERROR(ERRNO);
+#if FILE_WITH_LOCK
+      (void)taosThreadRwlockDestroy(&(pFile->rwlock));
+#endif
       (void)close(fd);
       taosMemoryFree(pFile);
       return NULL;
@@ -2717,7 +2763,7 @@ TdFilePtr taosOpenFileW(const char *path, int32_t tdFileOptions) {
     }
   }
 
-  TdFilePtr pFile = (TdFilePtr)taosMemoryMalloc(sizeof(TdFile));
+  TdFilePtr pFile = (TdFilePtr)taosMemoryCalloc(1, sizeof(TdFile));
   if (pFile == NULL) {
     if (hFile != NULL) CloseHandle(hFile);
     if (fp != NULL) (void)fclose(fp);
@@ -2726,7 +2772,14 @@ TdFilePtr taosOpenFileW(const char *path, int32_t tdFileOptions) {
   }
 
 #if FILE_WITH_LOCK
-  (void)taosThreadRwlockInit(&(pFile->rwlock), NULL);
+  int32_t lockCode = taosThreadRwlockInit(&(pFile->rwlock), NULL);
+  if (lockCode != 0) {
+    if (hFile != INVALID_HANDLE_VALUE && hFile != NULL) CloseHandle(hFile);
+    if (fp != NULL) (void)fclose(fp);
+    taosMemoryFree(pFile);
+    terrno = lockCode;
+    return NULL;
+  }
 #endif
   pFile->fp = fp;
   pFile->hFile = hFile;
