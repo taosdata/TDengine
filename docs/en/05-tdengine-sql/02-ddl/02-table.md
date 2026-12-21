@@ -122,6 +122,11 @@ Parameter Description:
 
 ## Modify basic tables
 
+### Risk notice
+
+1. Tag value modification (`SET`) contends with queries for the vnode metadata read/write lock. For bulk modifications, queries on the entire vnode stall, and other metadata writes such as subtable creation are also blocked.
+2. Tag value modifications are written to the WAL and processed by subscriptions (TQ) and stream computing; frequent tag value changes amplify computation and memory overhead on both sides.
+
 ```sql
 ALTER TABLE [db_name.]tb_name alter_table_clause
 
