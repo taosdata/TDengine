@@ -56,8 +56,8 @@ taos_collector_registry_t *taos_collector_registry_new(const char *name) {
   self->metric_formatter = taos_metric_formatter_new();
   self->string_builder = taos_string_builder_new();
   self->string_builder_batch = taos_string_builder_new();
-  self->lock = (pthread_rwlock_t *)taos_malloc(sizeof(pthread_rwlock_t));
-  r = pthread_rwlock_init(self->lock, NULL);
+  self->lock = (TdThreadRwlock *)taos_calloc(1, sizeof(TdThreadRwlock));
+  r = taosThreadRwlockInit(self->lock, NULL);
   if (r) {
     TAOS_LOG("failed to initialize rwlock");
     taos_free(self);
@@ -95,7 +95,7 @@ int taos_collector_registry_destroy(taos_collector_registry_t *self) {
   taos_string_builder_destroy(self->string_builder_batch);
   self->string_builder_batch = NULL;
 
-  r = pthread_rwlock_destroy(self->lock);
+  r = taosThreadRwlockDestroy(self->lock);
   taos_free(self->lock);
   self->lock = NULL;
   if (r) ret = r;
@@ -163,14 +163,14 @@ int taos_collector_registry_register_collector(taos_collector_registry_t *self, 
 
   int r = 0;
 
-  r = pthread_rwlock_wrlock(self->lock);
+  r = taosThreadRwlockWrlock(self->lock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_LOCK_ERROR);
     return 1;
   }
   if (taos_map_get(self->collectors, collector->name) != NULL) {
     TAOS_LOG("the given taos_collector_t* is already registered");
-    int rr = pthread_rwlock_unlock(self->lock);
+    int rr = taosThreadRwlockUnlock(self->lock);
     if (rr) {
       TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR);
       return rr;
@@ -180,7 +180,7 @@ int taos_collector_registry_register_collector(taos_collector_registry_t *self, 
   }
   r = taos_map_set(self->collectors, collector->name, collector);
   if (r) {
-    int rr = pthread_rwlock_unlock(self->lock);
+    int rr = taosThreadRwlockUnlock(self->lock);
     if (rr) {
       TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR);
       return rr;
@@ -188,7 +188,7 @@ int taos_collector_registry_register_collector(taos_collector_registry_t *self, 
       return r;
     }
   }
-  r = pthread_rwlock_unlock(self->lock);
+  r = taosThreadRwlockUnlock(self->lock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR);
     return 1;
