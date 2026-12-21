@@ -408,12 +408,23 @@ static bool stStartupNeedsRows(const SStreamTriggerTask *task) {
           (PLACE_HOLDER_PARTITION_ROWS | PLACE_HOLDER_WROWNUM | PLACE_HOLDER_ROLLUP_TBCOUNT)) != 0;
 }
 
+// Only locally computed intervals have a trustworthy inclusive end.
+// Restored or merged windows still advance from their start alone.
+static void stAdvanceCompleteTimeWindow(SStreamTriggerTask *task,
+                                        STimeWindow *window) {
+  if (task->interval.interval > 0) {
+    getNextTimeWindow(&task->interval, window, TSDB_ORDER_ASC);
+  } else {
+    stTriggerTaskNextTimeWindow(task, window);
+  }
+}
+
 // Truncation finds the earliest covering window. Calendar intervals and fixed slides use different units.
 static bool stTriggerTaskGetLastCoveringWindow(SStreamTriggerTask *task, int64_t ts, STimeWindow *last) {
   *last = stTriggerTaskGetTimeWindow(task, ts);
   while (last->skey < ts) {
     STimeWindow next = *last;
-    stTriggerTaskNextTimeWindow(task, &next);
+    stAdvanceCompleteTimeWindow(task, &next);
     if (next.skey <= last->skey) return false;
     if (next.skey > ts) break;
     *last = next;
@@ -430,7 +441,7 @@ static void stTimeAlignLimitHistoryInterval(SStreamTriggerTask *pTask, STimeAlig
     if (!stTriggerTaskGetLastCoveringWindow(pTask, replay->stableFrom - 1, &last)) return;
     if (pTask->placeHolderBitmap & (PLACE_HOLDER_PREV_WSTART | PLACE_HOLDER_PREV_WEND)) {
       STimeWindow next = last;
-      stTriggerTaskNextTimeWindow(pTask, &next);
+      stAdvanceCompleteTimeWindow(pTask, &next);
       if (next.skey <= last.skey) return;
       last = next;
     }
@@ -7629,6 +7640,34 @@ static void stHistoryContextAbortNestedLeafEffects(SSTriggerHistoryContext *pCon
   }
 }
 
+// Pure sliding triggers keep their clock phase when a day begins after
+// midnight. Derive it from the UTC-day anchor used by the sparse seek.
+static TSKEY stSlidingDayAnchor(TSKEY ts, const SInterval *iv, int64_t day) {
+  if (ts < INT64_MIN + day || ts == INT64_MAX) return ts;
+  int64_t factor = TSDB_TICK_PER_SECOND(iv->precision);
+  int64_t wall = (ts - day) / day * day;
+  int64_t offset;
+  if (taosGetTimezoneOffsetAtSeconds((time_t)(wall / factor), iv->timezone,
+                                     &offset) != TSDB_CODE_SUCCESS) {
+    return ts;
+  }
+  offset *= factor;
+  if ((offset > 0 && wall < INT64_MIN + offset) ||
+      (offset < 0 && wall > INT64_MAX + offset)) {
+    return ts;
+  }
+  TSKEY start = wall - offset;
+  if (start > ts) {
+    start = taosTimeAdd(start, -day, 'd', iv->precision, iv->timezone);
+  }
+  while (start < ts) {
+    TSKEY next = taosTimeAdd(start, day, 'd', iv->precision, iv->timezone);
+    if (next <= start || next > ts) break;
+    start = next;
+  }
+  return start > ts ? ts : start;
+}
+
 /**
  * @brief Get the time window containing the given timestamp
  *
@@ -7726,16 +7765,8 @@ STimeWindow stTriggerTaskGetTimeWindow(SStreamTriggerTask *pTask, int64_t ts) {
         win.ekey = nextBoundary;
       }
     } else {
-      // truncate to the start of day
-      SInterval interval = {.intervalUnit = 'd',
-                            .slidingUnit = 'd',
-                            .offsetUnit = pInterval->offsetUnit,
-                            .precision = pInterval->precision,
-                            .firstDayOfWeek = pInterval->firstDayOfWeek,
-                            .interval = day,
-                            .sliding = day,
-                            .timezone = pInterval->timezone};
-      int64_t   first = taosTimeTruncate(ts, &interval) + pInterval->offset;
+      int64_t first =
+          stSlidingDayAnchor(ts, pInterval, day) + pInterval->offset;
       if (first >= ts) {
         int64_t prev = first - day;
         win.skey = (ts - prev - 1) / pInterval->sliding * pInterval->sliding + prev + 1;
@@ -7786,16 +7817,8 @@ void stTriggerTaskPrevTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow
     } else {
       pWindow->ekey = pWindow->skey - 1;
       pWindow->skey -= pInterval->sliding;
-      // truncate to the start of day
-      SInterval interval = {.intervalUnit = 'd',
-                            .slidingUnit = 'd',
-                            .offsetUnit = pInterval->offsetUnit,
-                            .precision = pInterval->precision,
-                            .firstDayOfWeek = pInterval->firstDayOfWeek,
-                            .interval = day,
-                            .sliding = day,
-                            .timezone = pInterval->timezone};
-      int64_t   first = taosTimeTruncate(pWindow->skey, &interval) + pInterval->offset;
+      int64_t first =
+          stSlidingDayAnchor(pWindow->skey, pInterval, day) + pInterval->offset;
       if (first > pWindow->skey) {
         first -= day;
       }
@@ -7868,16 +7891,8 @@ void stTriggerTaskNextTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow
     } else {
       pWindow->skey = pWindow->ekey + 1;
       pWindow->ekey += pInterval->sliding;
-      // truncate to the start of day
-      SInterval interval = {.intervalUnit = 'd',
-                            .slidingUnit = 'd',
-                            .offsetUnit = pInterval->offsetUnit,
-                            .precision = pInterval->precision,
-                            .firstDayOfWeek = pInterval->firstDayOfWeek,
-                            .interval = day,
-                            .sliding = day,
-                            .timezone = pInterval->timezone};
-      int64_t   first = taosTimeTruncate(pWindow->ekey, &interval) + pInterval->offset;
+      int64_t first =
+          stSlidingDayAnchor(pWindow->ekey, pInterval, day) + pInterval->offset;
       if (first > pWindow->skey && first < pWindow->ekey) {
         pWindow->ekey = first;
       }
@@ -14317,7 +14332,7 @@ static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTr
           stTriggerTaskGetLastCoveringWindow(pTask, pCalcRange->ekey, &win)) {
         if (!isUserRecalc && pTask->interval.interval > 0 &&
             (pTask->placeHolderBitmap & (PLACE_HOLDER_PREV_WSTART | PLACE_HOLDER_PREV_WEND)) != 0) {
-          stTriggerTaskNextTimeWindow(pTask, &win);
+          stAdvanceCompleteTimeWindow(pTask, &win);
         }
         pReq->scanRange.ekey = isUserRecalc ? win.ekey : TMIN(pReq->scanRange.ekey, win.ekey);
       }
@@ -43110,12 +43125,6 @@ static int32_t stTriggerTaskSeekSlidingWindow(SStreamTriggerTask *pTask, int64_t
   SInterval *pInterval = &pTask->interval;
   int64_t    sliding = pInterval->sliding;
   int64_t    day = convertTimePrecision(86400000, TSDB_TIME_PRECISION_MILLI, pInterval->precision);
-  SInterval  daily = {.intervalUnit = 'd',
-                      .slidingUnit = 'd',
-                      .precision = pInterval->precision,
-                      .interval = day,
-                      .sliding = day,
-                      .timezone = pInterval->timezone};
 
   while (pWin->ekey < ts) {
     *pPrev = *pWin;
@@ -43136,7 +43145,7 @@ static int32_t stTriggerTaskSeekSlidingWindow(SStreamTriggerTask *pTask, int64_t
       // Before the epoch, truncation's signed division changes the anchor one tick after midnight.
       int64_t utcSpan = nextEnd <= 0 && utcRemainder == 0 ? 1 : day - utcRemainder;
       steps = TMIN(steps, (utcSpan - 1) / sliding + 1);
-      int64_t start = taosTimeTruncate(nextEnd, &daily);
+      int64_t start = stSlidingDayAnchor(nextEnd, pInterval, day);
       int64_t end = taosTimeAdd(start, day, 'd', pInterval->precision, pInterval->timezone);
       int64_t boundary = start + pInterval->offset;
       int64_t limit = end - 1;
@@ -43390,7 +43399,7 @@ static int32_t stRealtimeGroupDoSlidingCheck(SSTriggerRealtimeGroup *pGroup) {
         pContext->needCheckAgain = true;
         break;
       }
-      stTriggerTaskNextTimeWindow(pTask, &newWin.range);
+      stAdvanceCompleteTimeWindow(pTask, &newWin.range);
     }
     stDebug("ext sliding: gid:%" PRId64 " generated %d windows newThreshold:%" PRId64, pGroup->gid,
             (int32_t)TARRAY_SIZE(pContext->pWindows), pGroup->newThreshold);

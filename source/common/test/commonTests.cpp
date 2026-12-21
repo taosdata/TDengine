@@ -3472,6 +3472,87 @@ TEST(testCase, function_fqdn) {
 
 }
 
+TEST(CalendarWindow, OnlyMatchingCalendarStepsReuseTheEnd) {
+  timezone_t utc = tzalloc("UTC");
+  ASSERT_NE(utc, nullptr);
+  SInterval interval = {};
+  interval.timezone = utc;
+  interval.precision = TSDB_TIME_PRECISION_MILLI;
+  const TSKEY day = 86400000;
+  auto eligible = [&](TSKEY start, TSKEY end, int32_t order) {
+    return taosTimeCanReuseWindowEnd(&interval, start, end, order);
+  };
+
+  for (char unit : {'d', 'w', 'n', 'y'}) {
+    interval.intervalUnit = interval.slidingUnit = unit;
+    interval.interval = interval.sliding =
+        unit == 'd' ? 2 * day : unit == 'w' ? 7 * day : 1;
+    TSKEY end = taosTimeGetIntervalEnd(0, &interval);
+#ifdef TD_ASTRA
+    EXPECT_FALSE(eligible(0, end, TSDB_ORDER_ASC));
+#else
+    EXPECT_TRUE(eligible(0, end, TSDB_ORDER_ASC));
+#endif
+    EXPECT_EQ(taosTimeNextFromEnd(&interval, 0, end, TSDB_ORDER_ASC),
+              getNextTimeWindowStart(&interval, 0, TSDB_ORDER_ASC));
+    EXPECT_FALSE(eligible(0, end, TSDB_ORDER_DESC));
+  }
+
+  interval.intervalUnit = interval.slidingUnit = 'd';
+  interval.interval = interval.sliding = day;
+  EXPECT_FALSE(eligible(0, 0, TSDB_ORDER_ASC));
+  EXPECT_FALSE(eligible(0, -1, TSDB_ORDER_ASC));
+  EXPECT_FALSE(eligible(TSKEY_MIN, -1, TSDB_ORDER_ASC));
+  EXPECT_FALSE(eligible(0, TSKEY_MAX, TSDB_ORDER_ASC));
+#ifdef TD_ASTRA
+  EXPECT_EQ(getNextTimeWindowStart(&interval, 0, TSDB_ORDER_ASC),
+            taosTimeNextFromEnd(&interval, 0, TSKEY_MAX, TSDB_ORDER_ASC));
+#else
+  EXPECT_EQ(day, taosTimeNextFromEnd(&interval, 0, TSKEY_MAX, TSDB_ORDER_ASC));
+#endif
+
+  interval.sliding = day / 2;
+  EXPECT_FALSE(eligible(0, day - 1, TSDB_ORDER_ASC));
+  interval.interval = day / 2;
+  EXPECT_FALSE(eligible(0, day / 2 - 1, TSDB_ORDER_ASC));
+  interval.interval = interval.sliding = day;
+  interval.slidingUnit = 'h';
+  EXPECT_FALSE(eligible(0, day - 1, TSDB_ORDER_ASC));
+  interval.intervalUnit = 'h';
+  EXPECT_FALSE(eligible(0, day - 1, TSDB_ORDER_ASC));
+  interval.intervalUnit = interval.slidingUnit = 'd';
+  interval.interval = interval.sliding = 0;
+  EXPECT_FALSE(eligible(0, day - 1, TSDB_ORDER_ASC));
+  interval.interval = interval.sliding = day;
+  interval.precision = -1;
+  EXPECT_FALSE(eligible(0, day - 1, TSDB_ORDER_ASC));
+  interval.precision = TSDB_TIME_PRECISION_MILLI;
+  interval.timezone = nullptr;
+  EXPECT_FALSE(eligible(0, day - 1, TSDB_ORDER_ASC));
+  tzfree(utc);
+}
+
+#ifndef TD_ASTRA
+TEST(CalendarWindow, AdvancingFromClosedEndKeepsOneTickAtEveryPrecision) {
+  timezone_t utc = tzalloc("UTC");
+  ASSERT_NE(utc, nullptr);
+  SInterval interval = {};
+  interval.timezone = utc;
+  interval.intervalUnit = interval.slidingUnit = 'd';
+  for (int8_t precision : {TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO,
+                           TSDB_TIME_PRECISION_NANO}) {
+    interval.precision = precision;
+    const TSKEY day = 86400LL * TSDB_TICK_PER_SECOND(precision);
+    interval.interval = interval.sliding = day;
+    EXPECT_EQ(0, taosTimeNextFromEnd(&interval, -day, -1, TSDB_ORDER_ASC));
+    EXPECT_EQ(day, taosTimeNextFromEnd(&interval, 0, day - 1, TSDB_ORDER_ASC));
+    EXPECT_EQ(day, taosTimeTruncate(day, &interval));
+    EXPECT_EQ(0, taosTimeTruncate(day - 1, &interval));
+  }
+  tzfree(utc);
+}
+#endif
+
 TEST(testCase, function_taosTimeTruncate) {
   int64_t ts = 1633450000000;
   SInterval interval = {};

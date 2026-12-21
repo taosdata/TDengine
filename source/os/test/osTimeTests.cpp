@@ -289,14 +289,11 @@ TEST(osTimeTests, taosMktime) {
 }
 
 #ifdef WINDOWS
-extern "C" long timezone;
-
 class WindowsTimezoneGuard {
  public:
   WindowsTimezoneGuard()
       : host_(saveEnvironment("TZ")),
-        internal_(saveEnvironment(TAOS_INTERNAL_TZ_ENV)),
-        offset_(timezone) {
+        internal_(saveEnvironment(TAOS_INTERNAL_TZ_ENV)) {
     memcpy(display_, tsTimezoneStr, sizeof(display_));
   }
 
@@ -307,7 +304,6 @@ class WindowsTimezoneGuard {
     EXPECT_TRUE(SetEnvironmentVariableA(TAOS_INTERNAL_TZ_ENV, internal));
     cleanupTimezoneInfo();
     memcpy(tsTimezoneStr, display_, sizeof(display_));
-    timezone = offset_;
   }
 
  private:
@@ -322,7 +318,6 @@ class WindowsTimezoneGuard {
 
   std::vector<char> host_;
   std::vector<char> internal_;
-  long offset_;
   char display_[TD_TIMEZONE_LEN] = {0};
 };
 

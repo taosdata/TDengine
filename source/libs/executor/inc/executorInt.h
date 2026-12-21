@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 #include "os.h"
+#include "osTimezoneRange.h"
 #include "tcommon.h"
 #include "theap.h"
 #include "tlosertree.h"
@@ -807,6 +808,30 @@ typedef struct SIndefRowsRuntime {
   SExprSupp              projSupp;        // projection expressions for pure raw-col/scalar window queries
 } SIndefRowsRuntime;
 
+typedef struct SIntervalException {
+  STimeWindow current;
+  STimeWindow next;
+} SIntervalException;
+
+// For overlapping windows, starts occupy [0, size - steps) and exclusive
+// ends occupy [steps, size). Only the starts are searchable.
+typedef struct SIntervalBoundaries {
+  TSKEY*   keys;
+  TSKEY    lastBlockEnd;
+  uint16_t size;
+  uint16_t capacity;
+  uint16_t cursor;
+  uint16_t steps;  // Zero selects the adjacent window fast path.
+  bool     frozen;
+  uint8_t  missRuns;
+  // With a nonzero scale, size, capacity, cursor and frozen refer to
+  // exceptions instead of keys. Only one array can be active.
+  bool                repeated;
+  SIntervalException* exceptions;
+  int64_t        ticksPerSec;
+  STzOffsetRange range;
+} SIntervalBoundaries;
+
 typedef struct SIntervalAggOperatorInfo {
   SOptrBasicInfo     binfo;              // basic info
   SAggSupporter      aggSup;             // aggregate supporter
@@ -814,28 +839,29 @@ typedef struct SIntervalAggOperatorInfo {
   SGroupResInfo      groupResInfo;       // multiple results build supporter
   SInterval          interval;           // interval info
   int32_t            primaryTsIndex;     // primary time stamp slot id from result of downstream operator.
+  EOPTR_EXEC_MODEL   execModel;
   STimeWindow        win;                // query time range
-  bool               timeWindowInterpo;  // interpolation needed or not
   SArray*            pInterpCols;        // interpolation columns
-  EOPTR_EXEC_MODEL   execModel;          // operator execution model [batch model|stream model]
   STimeWindowAggSupp twAggSup;
   SArray*            pPrevValues;  //  SArray<SGroupKeys> used to keep the previous not null value for interpolation.
   // SArray initialized with numOfExprs pre-sized zeroed entries, indexed by output expression.
   SArray*            pBitDurationInterpCaches;
   bool               cleanGroupResInfo;
   bool               indefRowsMode;
+  bool               timeWindowInterpo;
+  bool               limited;
+  bool               slimited;
   SIndefRowsRuntime  indefRows;
   struct SOperatorInfo* pOperator;
   // for limit optimization
-  bool          limited;
   int64_t       limit;
-  bool          slimited;
   int64_t       slimit;
   uint64_t      curGroupId;  // initialize to UINT64_MAX
   uint64_t      handledGroupNum;
   BoundedQueue* pBQ;
   void*         pExInterval;
   SIntervalTimingInfo timing;
+  SIntervalBoundaries boundaries;
 } SIntervalAggOperatorInfo;
 
 typedef struct SMergeAlignedIntervalAggOperatorInfo {
@@ -1321,8 +1347,19 @@ bool inCalSlidingWindow(const SInterval* pInterval, const STimeWindow* pWin, TSK
 bool compareVal(const char* v, const SStateKeys* pKey);
 bool inWinRange(STimeWindow* range, STimeWindow* cur);
 
-int32_t getNextQualifiedWindow(SInterval* pInterval, STimeWindow* pNext, SDataBlockInfo* pDataBlockInfo,
-                               TSKEY* primaryKeys, int32_t prevPosition, int32_t order);
+SIntervalBoundaries* prepareIntervalBoundaries(SIntervalBoundaries* bounds,
+                                               const SInterval* interval,
+                                               const STimeWindow* win,
+                                               TSKEY first, TSKEY last,
+                                               bool needNext);
+SIntervalBoundaries* prepareHashBoundaries(SIntervalBoundaries* bounds,
+                                           const SInterval* interval,
+                                           const STimeWindow* win, TSKEY first,
+                                           TSKEY last, bool needNext);
+int32_t getNextQualifiedWindow(SInterval* pInterval, STimeWindow* pNext,
+                               SDataBlockInfo* pDataBlockInfo,
+                               TSKEY* primaryKeys, int32_t prevPosition,
+                               int32_t order, SIntervalBoundaries* bounds);
 int32_t extractQualifiedTupleByFilterResult(SSDataBlock* pBlock, const SColumnInfoData* p, int32_t status);
 STrueForInfo* getTrueForInfo(struct SOperatorInfo* pOperator);
 
