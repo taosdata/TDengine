@@ -374,7 +374,9 @@ int32_t readSlidingDataFromFile(SResultIter* pResult, SSDataBlock** ppBlock, int
     if (pResult->tmpBlocksInMem != NULL && pResult->tmpBlocksInMem->size > 0) {
       pResult->dataPos = (pResult->dataPos == DATA_SINK_ALL_TMP ? DATA_SINK_ALL_TMP : DATA_SINK_PART_TMP);
       pResult->winIndex = 0;
-      *ppBlock = *(SSDataBlock**)taosArrayGet(pResult->tmpBlocksInMem, pResult->winIndex);
+      SSDataBlock** ppBlk = (SSDataBlock**)taosArrayGet(pResult->tmpBlocksInMem, pResult->winIndex);
+      *ppBlock = *ppBlk;
+      *ppBlk = NULL;  // transfer ownership to the caller so cleanup never frees a delivered block
       break;
     }
     pResult->offset++;
