@@ -140,19 +140,22 @@ endmacro()                         # }
 # eg.: INIT_EXT(ext_zlib)
 # initialization all variables to be used by external project and those relied on
 macro(INIT_EXT name)               # {
-    INIT_DIRS(${name} ${TD_EXTERNALS_BASE_DIR})
     set(${name}_inc_dir  "")
     set(${name}_libs     "")
     set(${name}_have_dev          FALSE)
     set(${name}_build_contrib     FALSE)
 
     set(options)
-    set(oneValueArgs INC_DIR)
+    set(oneValueArgs BASE_DIR INC_DIR)
     set(multiValueArgs LIB CHK_NAME)
     cmake_parse_arguments(arg_INIT_EXT
         "${options}" "${oneValueArgs}" "${multiValueArgs}"
         ${ARGN}
     )
+    if(NOT arg_INIT_EXT_BASE_DIR)
+        set(arg_INIT_EXT_BASE_DIR "${TD_EXTERNALS_BASE_DIR}")
+    endif()
+    INIT_DIRS(${name} "${arg_INIT_EXT_BASE_DIR}")
 
     if(NOT "${HAVE_DEV_${arg_INIT_EXT_CHK_NAME}}")
       set(${name}_have_dev   FALSE)
@@ -987,7 +990,18 @@ if(NOT TD_WINDOWS)       # {
     endif()
     separate_arguments(_tz_config_flags_list UNIX_COMMAND "${_tz_config_flags}")
     list(APPEND _c_flags_list ${_tz_config_flags_list})
+    # Linux CI selects a private tree for each tz recipe so older pipelines
+    # can keep using the legacy cache concurrently.
+    set(_tz_base_dir "${TD_EXTERNALS_BASE_DIR}")
+    if(TD_LINUX AND TD_EXT_TZ_CACHE_KEY)
+        string(LENGTH "${TD_EXT_TZ_CACHE_KEY}" _tz_key_length)
+        if(NOT _tz_key_length EQUAL 64 OR NOT TD_EXT_TZ_CACHE_KEY MATCHES "^[0-9a-f]+$")
+            message(FATAL_ERROR "Invalid TD_EXT_TZ_CACHE_KEY")
+        endif()
+        string(APPEND _tz_base_dir "/tz-cache/${TD_EXT_TZ_CACHE_KEY}")
+    endif()
     INIT_EXT(ext_tz
+        BASE_DIR         "${_tz_base_dir}"
         INC_DIR          include
         LIB              usr/lib/${ext_tz_static}
     )
