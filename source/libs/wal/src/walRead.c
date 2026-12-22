@@ -90,6 +90,48 @@ int32_t walNextValidMsg(SWalReader *pReader, bool scanMeta) {
   TAOS_RETURN(TSDB_CODE_WAL_LOG_NOT_EXIST);
 }
 
+int32_t walNextStreamMsg(SWalReader *reader, bool archiveOnly, bool *archive) {
+  if (reader->curVersion > walGetAppliedVer(reader->pWal)) TAOS_RETURN(TSDB_CODE_WAL_LOG_NOT_EXIST);
+  TAOS_CHECK_RETURN(walFetchHead(reader, reader->curVersion));
+  return walFetchStreamBody(reader, archiveOnly, archive);
+}
+
+// Avoid copying large archive bodies once for every stream on the vnode. Small submits use the single-read
+// path, and encrypted records must go through the normal full-body decryption path.
+int32_t walFetchStreamBody(SWalReader *reader, bool archiveOnly, bool *archive) {
+  const SWalCont *head = &reader->pHead->head;
+  *archive = false;
+  if (!walStreamCanProbeSubmit(reader)) {
+    if (archiveOnly) TAOS_RETURN(TSDB_CODE_SUCCESS);
+    TAOS_CHECK_RETURN(walFetchBody(reader));
+    *archive = walIsArchiveSubmit(&reader->pHead->head);
+    TAOS_RETURN(TSDB_CODE_SUCCESS);
+  }
+
+  char    prefix[WAL_TXN_HDR_SIZE + sizeof(SSubmitReq2Msg)];
+  int32_t offset = WAL_IS_TXN_MSG(head) ? WAL_TXN_HDR_SIZE : 0;
+  int32_t len = offset + (int32_t)sizeof(SSubmitReq2Msg);
+  int64_t n = taosReadFile(reader->pLogFile, prefix, len);
+  if (n != len) TAOS_RETURN(n < 0 ? terrno : TSDB_CODE_WAL_FILE_CORRUPTED);
+  SSubmitReq2Msg submit = {0};
+  memcpy(&submit, prefix + offset, sizeof(submit));
+  if (!IS_ARCHIVE_SUBMIT_MSG(&submit)) {
+    if (taosLSeekFile(reader->pLogFile, -len, SEEK_CUR) < 0) return terrno;
+    if (archiveOnly) TAOS_RETURN(TSDB_CODE_SUCCESS);
+    return walFetchBody(reader);
+  }
+
+  // Seeking beyond EOF succeeds on regular files. Reject a truncated record before advancing the cursor.
+  int64_t end = taosLSeekFile(reader->pLogFile, walContBodyLen(head) - (int32_t)sizeof(submit), SEEK_CUR);
+  if (end < 0) return terrno;
+  int64_t size = 0;
+  TAOS_CHECK_RETURN(taosFStatFile(reader->pLogFile, &size, NULL));
+  if (end > size) TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
+  ++reader->curVersion;
+  *archive = true;
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
+}
+
 int64_t walReaderGetCurrentVer(const SWalReader *pReader) { return pReader->curVersion; }
 int64_t walReaderGetValidFirstVer(const SWalReader *pReader) { return walGetFirstVer(pReader->pWal); }
 

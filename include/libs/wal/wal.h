@@ -165,6 +165,11 @@ static FORCE_INLINE int32_t walContBodyLen(const SWalCont *cont) {
   if (WAL_IS_TXN_MSG(cont)) return cont->bodyLen - (int32_t)WAL_TXN_HDR_SIZE;
   return cont->bodyLen;
 }
+// Requires the submit header to be present in the body.
+static FORCE_INLINE bool walIsArchiveSubmit(const SWalCont *cont) {
+  return cont->msgType == TDMT_VND_SUBMIT && walContBodyLen(cont) >= (int32_t)sizeof(SSubmitReq2Msg) &&
+         IS_ARCHIVE_SUBMIT_MSG(walContBody(cont));
+}
 // Extract txnExtFlags from a txn WAL entry (returns 0 for non-txn entries).
 static FORCE_INLINE uint64_t walContTxnExtFlags(const SWalCont *cont) {
   uint64_t flags = 0;
@@ -242,6 +247,14 @@ typedef struct SWalReader {
   SWalCkHead    *pHead;
 } SWalReader;
 
+// Only large plaintext submits can be skipped by reading just the submit header.
+static FORCE_INLINE bool walStreamCanProbeSubmit(const SWalReader *reader) {
+  const int32_t   minProbeBytes = 64 * 1024;
+  const SWalCont *head = &reader->pHead->head;
+  return head->msgType == TDMT_VND_SUBMIT && walContBodyLen(head) >= minProbeBytes &&
+         reader->pWal->cfg.encryptData.encryptAlgrName[0] == '\0';
+}
+
 // module initialization
 int32_t walInit(stopDnodeFn stopDnode);
 void    walCleanUp();
@@ -279,6 +292,12 @@ void        walReadReset(SWalReader *pReader);
 int32_t     walReadVer(SWalReader *pRead, int64_t ver);
 int32_t     walReaderSeekVer(SWalReader *pRead, int64_t ver);
 int32_t     walNextValidMsg(SWalReader *pRead, bool scanMeta);
+// Stream scans only. When *archive is true, use only the WAL header.
+// In archiveOnly mode, a failed match leaves the body unread and the version unchanged.
+// End the page before ordinary input, metadata, or a submit requiring a full read.
+int32_t     walNextStreamMsg(SWalReader *pRead, bool archiveOnly, bool *archive);
+// Same body handling as walNextStreamMsg after a successful walFetchHead.
+int32_t     walFetchStreamBody(SWalReader *pRead, bool archiveOnly, bool *archive);
 int64_t     walReaderGetCurrentVer(const SWalReader *pReader);
 int64_t     walReaderGetValidFirstVer(const SWalReader *pReader);
 int64_t     walReaderGetSkipToVersion(SWalReader *pReader);
