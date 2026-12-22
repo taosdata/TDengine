@@ -2644,7 +2644,7 @@ bool qStreamTimeAlignBatchSupported(qTaskInfo_t tInfo) {
     pTaskInfo->timeAlignBatchSafe = streamTimeAlignBatchPlanEligible(pTaskInfo);
     pTaskInfo->timeAlignBatchChecked = true;
   }
-  return pTaskInfo->timeAlignBatchSafe;
+  return pTaskInfo->timeAlignBatchSafe && streamTimeAlignBatchRequestEligible(pTaskInfo);
 }
 
 static void streamTimeAlignRequestStatAdd(uint64_t* pValue, uint64_t delta) {
