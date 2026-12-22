@@ -174,6 +174,11 @@ typedef struct {
   /* Resolved start instant, microseconds since the epoch; meaningful only with
    * haveStartTime. */
   int64_t startTimeUs;
+  /* --align-timestamps interval in microseconds; 0 disables alignment. When set,
+   * the global replay shift and the per-round step are rounded to multiples of this
+   * interval, preserving the recorded timestamps' alignment (for example, a
+   * minute-aligned recording stays on :00.000 seconds). */
+  int64_t alignTimestampsUs;
   /* Rounds (>= 1): 24 by default with --start-time, otherwise 1. */
   int32_t repeat;
   /* Offset of the round currently executing; set by replayMain. 0 = as recorded. */
@@ -452,6 +457,24 @@ bool replayResolveRepeat(bool haveStartTime, int32_t requested, int32_t *out);
  */
 int64_t replayRoundCycleUs(int64_t spanUs);
 int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t anchorUs, int64_t spanUs, int32_t round);
+/*
+ * Parse --align-timestamps: a positive integer with an optional unit suffix
+ * (us, ms, s, m, h; no suffix means seconds). Returns microseconds in *outUs.
+ */
+bool    replayParseAlignInterval(const char *text, int64_t *outUs);
+/* Round shiftUs to the nearest/next multiple of intervalUs and cycleUs up to the
+ * next multiple of intervalUs. All return the input unchanged when intervalUs <= 0. */
+int64_t replayAlignShiftUs(int64_t shiftUs, int64_t intervalUs);
+int64_t replayAlignShiftUpUs(int64_t shiftUs, int64_t intervalUs);
+int64_t replayAlignCycleUs(int64_t cycleUs, int64_t intervalUs);
+/* Checked arithmetic used before waiting or writing a shifted replay range. */
+bool    replayCheckedAddI64(int64_t a, int64_t b, int64_t *out);
+bool    replayCheckedSubI64(int64_t a, int64_t b, int64_t *out);
+bool    replayCheckedMulI64(int64_t a, int64_t b, int64_t *out);
+/* Compute the aligned start/shift for --align-timestamps, rejecting overflow. */
+bool replayPlanAlignedStart(int64_t rawStartUs, int64_t anchorUs, int64_t intervalUs, bool isNow,
+                            int64_t *alignedStartUs, int64_t *alignedShiftUs,
+                            bool *waitForAlignedStart);
 /* Microseconds the round loop still has to wait before round `round` may start,
  * so that the round does not begin ahead of the local clock and the offset does
  * not accumulate across rounds. 0 means "start now". Only used when the anchor
