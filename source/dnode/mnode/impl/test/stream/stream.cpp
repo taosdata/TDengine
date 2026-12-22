@@ -6898,7 +6898,7 @@ TEST_F(MndStreamRecalcIntegrationTest, FirstHeartbeatCanReportFailureAtFullCover
   request.info.node = &mnode_;
   SShowObj show = {};
   ASSERT_EQ(mnode_.showMgmt.retrieveFps[TSDB_MGMT_TABLE_STREAM_RECALCULATES](&request, &show, block, 128), 1);
-  EXPECT_EQ(getVarCharValue(block, 5, 0), "99.9%");
+  EXPECT_EQ(getVarCharValue(block, 5, 0), "99%");
   EXPECT_EQ(getVarCharValue(block, 6, 0), "Failed");
   EXPECT_EQ(getVarCharValue(block, 8, 0), "[0x" + Hex8(static_cast<uint32_t>(error)) + "] " + tstrerror(error));
   blockDataDestroy(block);
@@ -7646,25 +7646,28 @@ TEST_F(MndStreamRecalcDispatchTest, FullCoverageRunningHeartbeatConfirmsDispatch
   SSDataBlock *block = QueryRecalculates();
   ASSERT_NE(block, nullptr);
   ASSERT_EQ(block->info.rows, 1);
-  EXPECT_EQ(getVarCharValue(block, 5, 0), "99.9%");
+  EXPECT_EQ(getVarCharValue(block, 5, 0), "99%");
   EXPECT_EQ(getVarCharValue(block, 6, 0), "Running");
   blockDataDestroy(block);
 }
 
-TEST_F(MndStreamRecalcDispatchTest, FractionalProgressSurvivesLegacyHeartbeat) {
+TEST_F(MndStreamRecalcDispatchTest, ReportIntegerProgressForFractionalHeartbeat) {
   const auto *record = AddRecord();
   ASSERT_NE(record, nullptr);
   SStreamRecalcSnapshot snapshot = record->snapshot;
   snapshot.status = STREAM_RECALC_STATUS_RUNNING;
-  snapshot.progressTenths = 7;
+  snapshot.progressPct = 48;
+  snapshot.progressTenths = 489;
   ASSERT_EQ(ApplySerializedHeartbeat(Snapshots(&snapshot), nullptr), TSDB_CODE_SUCCESS);
 
   snapshot.progressTenths = 0;
   ASSERT_EQ(ApplySerializedHeartbeat(Snapshots(&snapshot), nullptr), TSDB_CODE_SUCCESS);
+  ASSERT_NE(Record(), nullptr);
+  EXPECT_EQ(Record()->snapshot.progressTenths, 489);
   SSDataBlock *block = QueryRecalculates();
   ASSERT_NE(block, nullptr);
   ASSERT_EQ(block->info.rows, 1);
-  EXPECT_EQ(getVarCharValue(block, 5, 0), "0.7%");
+  EXPECT_EQ(getVarCharValue(block, 5, 0), "48%");
   EXPECT_EQ(getVarCharValue(block, 6, 0), "Running");
   blockDataDestroy(block);
 }
@@ -18143,13 +18146,15 @@ TEST_F(MndStreamRecalcTest, RuntimeProgressSchemasAppendExpectedColumns) {
 
   const SSysTableMeta *pRecalculates = getSysTableMeta("information_schema", TSDB_INS_TABLE_STREAM_RECALCULATES);
   ASSERT_NE(pRecalculates, nullptr);
-  ASSERT_EQ(pRecalculates->colNum, 9);
+  ASSERT_EQ(pRecalculates->colNum, 10);
   EXPECT_STREQ(pRecalculates->schema[6].name, "status");
   EXPECT_EQ(pRecalculates->schema[6].type, TSDB_DATA_TYPE_VARCHAR);
   EXPECT_STREQ(pRecalculates->schema[7].name, "request_time");
   EXPECT_EQ(pRecalculates->schema[7].type, TSDB_DATA_TYPE_TIMESTAMP);
   EXPECT_STREQ(pRecalculates->schema[8].name, "message");
   EXPECT_EQ(pRecalculates->schema[8].type, TSDB_DATA_TYPE_VARCHAR);
+  EXPECT_STREQ(pRecalculates->schema[9].name, "finish_time");
+  EXPECT_EQ(pRecalculates->schema[9].type, TSDB_DATA_TYPE_TIMESTAMP);
 }
 
 TEST_F(StreamRecalculateViewTest, RecalculateSchemaPreservesColumnOrder) {
@@ -18171,6 +18176,7 @@ TEST_F(StreamRecalculateViewTest, RecalculateSchemaPreservesColumnOrder) {
       {"status", TSDB_DATA_TYPE_VARCHAR, 16 + VARSTR_HEADER_SIZE},
       {"request_time", TSDB_DATA_TYPE_TIMESTAMP, 8},
       {"message", TSDB_DATA_TYPE_VARCHAR, 256 + VARSTR_HEADER_SIZE},
+      {"finish_time", TSDB_DATA_TYPE_TIMESTAMP, 8},
   };
   ASSERT_EQ(pMeta->colNum, static_cast<int32_t>(sizeof(expected) / sizeof(expected[0])));
   for (int32_t i = 0; i < pMeta->colNum; ++i) {
@@ -18186,19 +18192,22 @@ TEST_F(StreamRecalculateViewTest, PendingHasRequestTimeAndNullMessage) {
   ASSERT_NE(pCurrent, nullptr);
   pCurrent->retryOrdinal = 2;
   pCurrent->errorCode = TSDB_CODE_RPC_TIMEOUT;
+  pCurrent->snapshot.finishTimeMs = kRequestTimeMs + 1;
   ASSERT_NE(AddViewRecord(2, STREAM_RECALC_STATUS_PENDING, 0, 0), nullptr);
 
   SSDataBlock *pBlock = QueryRecalculates();
   ASSERT_NE(pBlock, nullptr);
-  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 9);
+  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 10);
   const int32_t currentRow = FindRecalcRow(pBlock, 1);
   const int32_t legacyRow = FindRecalcRow(pBlock, 2);
   ASSERT_GE(currentRow, 0);
   ASSERT_GE(legacyRow, 0);
   EXPECT_EQ(getInt64Value(pBlock, 7, currentRow), kRequestTimeMs);
   EXPECT_TRUE(isNullValue(pBlock, 8, currentRow, pBlock->info.rows));
+  EXPECT_TRUE(isNullValue(pBlock, 9, currentRow, pBlock->info.rows));
   EXPECT_TRUE(isNullValue(pBlock, 7, legacyRow, pBlock->info.rows));
   EXPECT_TRUE(isNullValue(pBlock, 8, legacyRow, pBlock->info.rows));
+  EXPECT_TRUE(isNullValue(pBlock, 9, legacyRow, pBlock->info.rows));
   blockDataDestroy(pBlock);
 }
 
@@ -18217,12 +18226,13 @@ TEST_F(StreamRecalculateViewTest, NormalRunningHasNullMessage) {
 
   SSDataBlock *pBlock = QueryRecalculates();
   ASSERT_NE(pBlock, nullptr);
-  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 9);
+  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 10);
   const int64_t normalIds[] = {3, 31, 32};
   for (int64_t recalcId : normalIds) {
     const int32_t row = FindRecalcRow(pBlock, recalcId);
     ASSERT_GE(row, 0);
     EXPECT_TRUE(isNullValue(pBlock, 8, row, pBlock->info.rows));
+    EXPECT_TRUE(isNullValue(pBlock, 9, row, pBlock->info.rows));
   }
   blockDataDestroy(pBlock);
 }
@@ -18236,11 +18246,12 @@ TEST_F(StreamRecalculateViewTest, RetryingRunningFormatsOrdinalCodeAndError) {
 
   SSDataBlock *pBlock = QueryRecalculates();
   ASSERT_NE(pBlock, nullptr);
-  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 9);
+  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 10);
   const int32_t row = FindRecalcRow(pBlock, 4);
   ASSERT_GE(row, 0);
   EXPECT_EQ(getVarCharValue(pBlock, 8, row), "retrying 2/3: [0x" + Hex8(static_cast<uint32_t>(TSDB_CODE_RPC_TIMEOUT)) +
                                                  "] " + tstrerror(TSDB_CODE_RPC_TIMEOUT));
+  EXPECT_TRUE(isNullValue(pBlock, 9, row, pBlock->info.rows));
   blockDataDestroy(pBlock);
 }
 
@@ -18250,14 +18261,22 @@ TEST_F(StreamRecalculateViewTest, FinishedForcesHundredPercentAndNullMessage) {
   pRecord->retryOrdinal = 3;
   pRecord->errorCode = TSDB_CODE_RPC_TIMEOUT;
   pRecord->terminalObservedAtMs = gRecalcNowMs;
+  pRecord->snapshot.finishTimeMs = gRecalcNowMs - 1;
+  SStmRecalcRecord *pLegacy = AddViewRecord(51, STREAM_RECALC_STATUS_FINISHED, 100);
+  ASSERT_NE(pLegacy, nullptr);
+  pLegacy->terminalObservedAtMs = gRecalcNowMs;
 
   SSDataBlock *pBlock = QueryRecalculates();
   ASSERT_NE(pBlock, nullptr);
-  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 9);
+  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 10);
   const int32_t row = FindRecalcRow(pBlock, 5);
+  const int32_t legacyRow = FindRecalcRow(pBlock, 51);
   ASSERT_GE(row, 0);
+  ASSERT_GE(legacyRow, 0);
   EXPECT_EQ(getVarCharValue(pBlock, 5, row), "100%");
   EXPECT_TRUE(isNullValue(pBlock, 8, row, pBlock->info.rows));
+  EXPECT_EQ(getInt64Value(pBlock, 9, row), gRecalcNowMs - 1);
+  EXPECT_TRUE(isNullValue(pBlock, 9, legacyRow, pBlock->info.rows));
   ASSERT_NE(ViewRecord(5), nullptr);
   EXPECT_EQ(ViewRecord(5)->snapshot.progressPct, 63);
   blockDataDestroy(pBlock);
@@ -18270,14 +18289,16 @@ TEST_F(StreamRecalculateViewTest, FailedFormatsFinalError) {
   pRecord->errorCode = TSDB_CODE_RPC_TIMEOUT;
   tstrncpy(pRecord->errorText, "untrusted stored text", sizeof(pRecord->errorText));
   pRecord->terminalObservedAtMs = gRecalcNowMs;
+  pRecord->snapshot.finishTimeMs = gRecalcNowMs - 2;
   SSDataBlock *pBlock = QueryRecalculates();
   ASSERT_NE(pBlock, nullptr);
-  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 9);
+  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 10);
   const int32_t row = FindRecalcRow(pBlock, 6);
   ASSERT_GE(row, 0);
   EXPECT_EQ(getVarCharValue(pBlock, 5, row), "63%");
   EXPECT_EQ(getVarCharValue(pBlock, 8, row),
             "[0x" + Hex8(static_cast<uint32_t>(TSDB_CODE_RPC_TIMEOUT)) + "] " + tstrerror(TSDB_CODE_RPC_TIMEOUT));
+  EXPECT_EQ(getInt64Value(pBlock, 9, row), gRecalcNowMs - 2);
   blockDataDestroy(pBlock);
 }
 
@@ -18291,7 +18312,7 @@ TEST_F(StreamRecalculateViewTest, MessageIsSafelyTruncatedToVarcharCapacity) {
   errorStub.set(tstrerror, returnLongRecalcError);
   SSDataBlock *pBlock = QueryRecalculates();
   ASSERT_NE(pBlock, nullptr);
-  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 9);
+  ASSERT_EQ(taosArrayGetSize(pBlock->pDataBlock), 10);
   const int32_t row = FindRecalcRow(pBlock, 7);
   ASSERT_GE(row, 0);
   std::string expected = "[0x" + Hex8(static_cast<uint32_t>(TSDB_CODE_RPC_TIMEOUT)) + "] " + std::string(400, 'x');

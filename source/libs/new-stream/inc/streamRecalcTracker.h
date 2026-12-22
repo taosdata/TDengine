@@ -107,6 +107,8 @@ int32_t stRecalcContributorsAdd(SStreamRecalcTracker *pTracker, SArray **ppContr
 int32_t stRecalcContributorsMerge(SArray **ppDst, const SArray *pSrc);
 int32_t stRecalcTrackerConfirmGroupPrefix(SStreamRecalcTracker *pTracker, int64_t gid, TSKEY confirmedThrough,
                                           const SArray *pContributors);
+int32_t stRecalcTrackerSetGroupDataRange(SStreamRecalcTracker *pTracker, int64_t gid, SStreamProgressRange range,
+                                         const SArray *pContributors);
 typedef struct SStreamRecalcNoDataGroups SStreamRecalcNoDataGroups;
 /*
  * Preparation allocates the confirmation state and normalizes empty groups to

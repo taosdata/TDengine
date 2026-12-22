@@ -100,7 +100,7 @@ For a stream created with `STREAM_OPTIONS(FILL_HISTORY)` or `STREAM_OPTIONS(FILL
 - `100`: historical-data processing is complete.
 - `NULL`: historical-data processing is not enabled or no valid progress is currently available.
 
-This percentage represents coverage of the original historical time range, not the percentage of result rows already produced.
+This percentage measures how much of the historical time range has been processed. If no start time is specified, progress is measured from the earliest data timestamp confirmed by the scan.
 
 ## View Manual Recalculations
 

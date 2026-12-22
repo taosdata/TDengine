@@ -35,6 +35,7 @@ typedef struct SStreamWideUInt {
 
 typedef struct SStreamRecalcGroupProgress {
   TSKEY   committedThrough;
+  TSKEY   progressStart;
   TSKEY   progressEnd;
 } SStreamRecalcGroupProgress;
 
@@ -128,7 +129,7 @@ struct SStreamRecalcTracker {
   bool                         historyEnabled;
   bool                         historyCheckpointFinished;
   SStreamProgressRange         historyRange;
-  TSKEY                        historyConfirmedThrough;
+  TSKEY                        historyProgressStart;
   TSKEY                        historyCommittedThrough;
   bool                         historyTerminalBarrierDone;
   int32_t                      historyProgressPct;
@@ -221,12 +222,6 @@ static int32_t stWideRatio(SStreamWideUInt completed, SStreamWideUInt total, uin
   return low;
 }
 #endif
-
-static int32_t stProgressPercent(SStreamWideUInt completed, SStreamWideUInt total, bool finished) {
-  if (stWideIsZero(total) || finished) return 100;
-  int32_t pct = stWideRatio(completed, total, 100);
-  return pct < 99 ? pct : 99;
-}
 
 static bool stRecalcStatusCanTransition(EStreamRecalcStatus from, EStreamRecalcStatus to) {
   return (from == STREAM_RECALC_STATUS_PENDING &&
@@ -351,7 +346,7 @@ static SStreamRecalcGroupProgress *stGetGroupProgress(SStreamRecalcJob *pJob, in
 }
 
 static void stUpdateGroupProgress(SStreamRecalcJob *pJob, SStreamRecalcGroupProgress *pGroup, TSKEY through, TSKEY end) {
-  const TSKEY start = pJob->requestedRange.start;
+  const TSKEY start = pGroup->progressStart;
   const TSKEY oldThrough = TMIN(pGroup->committedThrough, pGroup->progressEnd);
   const TSKEY newThrough = TMIN(through, end);
   if (end > pGroup->progressEnd) {
@@ -624,7 +619,8 @@ int32_t stRecalcTrackerRegisterJob(SStreamRecalcTracker *pTracker, int64_t recal
       const int64_t *pGid = taosArrayGet(pGroupIds, i);
       if (stGetGroupProgress(pJob, *pGid) != NULL) continue;
       SStreamRecalcGroupProgress group = {
-          .committedThrough = requestedRange.start, .progressEnd = requestedRange.end};
+          .committedThrough = requestedRange.start, .progressStart = requestedRange.start,
+          .progressEnd = requestedRange.end};
       size_t index = taosArrayGetSize(pJob->pGroups);
       code = tSimpleHashPut(pJob->pGroupIndex, pGid, sizeof(*pGid), &index, sizeof(index));
       if (code != TSDB_CODE_SUCCESS) {
@@ -777,8 +773,8 @@ int32_t stRecalcContributorsMerge(SArray **ppDst, const SArray *pSrc) {
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t stRecalcTrackerConfirmGroupPrefix(SStreamRecalcTracker *pTracker, int64_t gid, TSKEY confirmedThrough,
-                                          const SArray *pContributors) {
+int32_t stRecalcTrackerSetGroupDataRange(SStreamRecalcTracker *pTracker, int64_t gid, SStreamProgressRange range,
+                                         const SArray *pContributors) {
   if (pTracker == NULL || (pContributors != NULL && pContributors->elemSize != sizeof(SStreamRecalcContributor))) {
     return TSDB_CODE_INVALID_PARA;
   }
@@ -798,13 +794,30 @@ int32_t stRecalcTrackerConfirmGroupPrefix(SStreamRecalcTracker *pTracker, int64_
   for (size_t i = 0; i < taosArrayGetSize(pContributors); ++i) {
     const SStreamRecalcContributor *pContributor = taosArrayGet(pContributors, i);
     SStreamRecalcJob               *pJob = stGetJob(pTracker, pContributor->recalcId);
-    stAdvanceJob(pTracker, pJob, gid, (SStreamProgressRange){pContributor->requestedRange.start, confirmedThrough},
-                 pContributor->requestedRange);
+    if (pJob->status == STREAM_RECALC_STATUS_PENDING) pJob->status = STREAM_RECALC_STATUS_RUNNING;
+    if (pJob->status != STREAM_RECALC_STATUS_RUNNING) continue;
+    SStreamRecalcGroupProgress *pGroup = stGetGroupProgress(pJob, gid);
+    if (pGroup->committedThrough == pGroup->progressStart) {
+      TSKEY end = TMAX(pGroup->progressStart, TMIN(range.end, pGroup->progressEnd));
+      TSKEY start = TMIN(end, TMAX(range.start, pGroup->progressStart));
+      stUpdateGroupProgress(pJob, pGroup, pGroup->committedThrough, end);
+      stWideSubtract(&pJob->totalWork, stRangeLength((SStreamProgressRange){pGroup->progressStart, start}));
+      pGroup->progressStart = pGroup->committedThrough = start;
+      uDebug("recalc resolved data range, recalcId:%" PRIx64 ", gid:%" PRId64 ", range:[%" PRId64 ",%" PRId64 ")",
+             pJob->recalcId, gid, start, end);
+    }
+    stRefreshJobProgress(pTracker, pJob);
   }
 
 _exit:
   taosWUnLockLatch(&pTracker->lock);
   return code;
+}
+
+int32_t stRecalcTrackerConfirmGroupPrefix(SStreamRecalcTracker *pTracker, int64_t gid, TSKEY confirmedThrough,
+                                          const SArray *pContributors) {
+  return stRecalcTrackerSetGroupDataRange(pTracker, gid, (SStreamProgressRange){confirmedThrough, TSKEY_MAX},
+                                          pContributors);
 }
 
 void stRecalcTrackerDestroyNoDataGroups(SStreamRecalcNoDataGroups **ppGroups) {
@@ -1668,12 +1681,20 @@ static void stRefreshHistoryProgress(SStreamRecalcTracker *pTracker) {
   const bool finished =
       pTracker->historyRange.end <= pTracker->historyRange.start ||
       (pTracker->historyCommittedThrough >= pTracker->historyRange.end && pTracker->historyTerminalBarrierDone);
+  if (finished) {
+    pTracker->historyProgressPct = 100;
+    return;
+  }
+
+  TSKEY start = pTracker->historyProgressStart;
+  if (start == TSKEY_MIN || start >= pTracker->historyRange.end) return;
+
   SStreamWideUInt total = {0};
   SStreamWideUInt completed = {0};
-  stWideAdd(&total, stRangeLength(pTracker->historyRange));
-  stWideAdd(&completed,
-            stRangeLength((SStreamProgressRange){pTracker->historyRange.start, pTracker->historyCommittedThrough}));
-  int32_t progressPct = stProgressPercent(completed, total, finished);
+  stWideAdd(&total, stRangeLength((SStreamProgressRange){start, pTracker->historyRange.end}));
+  stWideAdd(&completed, stRangeLength((SStreamProgressRange){start, pTracker->historyCommittedThrough}));
+  int32_t progressPct = stWideRatio(completed, total, 100);
+  progressPct = TMIN(progressPct, 99);
   if (progressPct > pTracker->historyProgressPct) pTracker->historyProgressPct = progressPct;
 }
 
@@ -1694,12 +1715,11 @@ int32_t stRecalcTrackerInitHistory(SStreamRecalcTracker *pTracker, bool enabled,
   pTracker->historyEnabled = enabled;
   pTracker->historyCheckpointFinished = checkpointFinished;
   pTracker->historyRange = originalRange;
-  pTracker->historyConfirmedThrough = originalRange.start;
+  pTracker->historyProgressStart = originalRange.start;
   pTracker->historyCommittedThrough = originalRange.start;
   pTracker->historyTerminalBarrierDone = false;
   pTracker->historyProgressPct = 0;
   if (enabled && (originalRange.end <= originalRange.start || checkpointFinished)) {
-    pTracker->historyConfirmedThrough = originalRange.end;
     pTracker->historyCommittedThrough = originalRange.end;
     pTracker->historyTerminalBarrierDone = true;
   }
@@ -1716,7 +1736,10 @@ int32_t stRecalcTrackerConfirmHistoryPrefix(SStreamRecalcTracker *pTracker, TSKE
     code = TSDB_CODE_INVALID_MSG;
   } else {
     TSKEY next = stClampThrough(pTracker->historyRange, confirmedThrough);
-    if (next > pTracker->historyConfirmedThrough) pTracker->historyConfirmedThrough = next;
+    if (pTracker->historyProgressStart == TSKEY_MIN && next != TSKEY_MIN) {
+      pTracker->historyProgressStart = next;
+      uDebug("resolved fill history progress range [%" PRId64 ", %" PRId64 ")", next, pTracker->historyRange.end);
+    }
     if (next > pTracker->historyCommittedThrough) pTracker->historyCommittedThrough = next;
     stRefreshHistoryProgress(pTracker);
   }
