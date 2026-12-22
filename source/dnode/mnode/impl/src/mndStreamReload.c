@@ -559,16 +559,141 @@ static int32_t checkReloadTxnState(SStreamObj *stream) {
 // Phase numbers are persisted in the transaction actions.
 enum {
   HANDOFF_ARM = 1, HANDOFF_STOP, HANDOFF_START, HANDOFF_UNDO_CHECK, HANDOFF_UNDO_STOP, HANDOFF_UNDO_START,
-  HANDOFF_ARM_STAGED, HANDOFF_STOP_STAGED, HANDOFF_UNDO_PUBLISH, HANDOFF_UNDO_CHECK_STAGED, HANDOFF_UNDO_DRAIN
+  HANDOFF_ARM_STAGED, HANDOFF_STOP_STAGED, HANDOFF_UNDO_PUBLISH, HANDOFF_UNDO_CHECK_STAGED, HANDOFF_UNDO_DRAIN,
+  HANDOFF_PREPARE
 };
+
+static const STransAction *reloadRecoveryAction(const STrans *trans) {
+  int32_t pos = trans->actionPos;
+  if (trans->stage != TRN_STAGE_UNDO_ACTION || trans->policy != TRN_POLICY_ROLLBACK ||
+      (trans->originRpcType != TDMT_MND_RELOAD_STREAM && trans->originRpcType != TDMT_MND_RELOAD_STREAM_STEP) ||
+      pos < 0 || (int64_t)pos + 1 != taosArrayGetSize(trans->undoActions))
+    return NULL;
+  const STransAction *action = taosArrayGet(trans->undoActions, pos);
+  if (!action || action->msgType != TDMT_MND_STREAM_HANDOFF_UNDO || !action->pCont ||
+      action->contLen <= 3 * sizeof(int32_t))
+    return NULL;
+  int32_t phase;
+  memcpy(&phase, (const char *)action->pCont + sizeof(phase), sizeof(phase));
+  return ntohl(phase) == HANDOFF_UNDO_START ? action : NULL;
+}
+
+bool mndCanStopReloadRecovery(const STrans *trans) { return reloadRecoveryAction(trans) != NULL; }
+
+// The transaction owns the encoded draft and a closed set of possible Trigger hosts.
+// Restrict checkpointed START to these hosts until the transaction finishes.
+typedef struct {
+  int64_t snodeCreated;
+  int64_t dnodeCreated;
+  int32_t id;
+  uint16_t port;
+  char fqdn[TSDB_FQDN_LEN];
+} SReloadOwner;
+
+typedef struct {
+  int64_t streamId;
+  int64_t taskId;
+  int64_t seriousId;
+  SReloadOwner owners[3];
+  int32_t size;
+  char draft[];
+} SReloadCandidate;
+
+static const SReloadCandidate *reloadCandidate(const STrans *tx) {
+  if (!tx->param || tx->paramLen <= (int32_t)sizeof(SReloadCandidate) ||
+      (tx->originRpcType != TDMT_MND_RELOAD_STREAM && tx->originRpcType != TDMT_MND_RELOAD_STREAM_STEP))
+    return NULL;
+  const SReloadCandidate *candidate = tx->param;
+  return candidate->size == tx->paramLen - (int32_t)sizeof(*candidate) ? candidate : NULL;
+}
+
+static bool readReloadOwner(SMnode *mnode, int32_t node, SReloadOwner *owner) {
+  SSnodeObj *snode = mndAcquireSnode(mnode, node);
+  if (!snode) return false;
+  owner->id = node;
+  owner->snodeCreated = snode->createdTime;
+  mndReleaseSnode(mnode, snode);
+  SDnodeObj *dnode = mndAcquireDnode(mnode, node);
+  if (!dnode) return false;
+  owner->dnodeCreated = dnode->createdTime;
+  owner->port = dnode->port;
+  tstrncpy(owner->fqdn, dnode->fqdn, sizeof(owner->fqdn));
+  mndReleaseDnode(mnode, dnode);
+  return true;
+}
+
+static bool reloadStopTopologyIsCurrent(SMnode *mnode, const STrans *trans) {
+  if (trans->reloadSnodeVersion <= 0 || trans->reloadDnodeVersion <= 0) return false;
+  int64_t snodes = sdbGetTableVer(mnode->pSdb, SDB_SNODE);
+  int64_t dnodes = sdbGetTableVer(mnode->pSdb, SDB_DNODE);
+  if (trans->reloadSnodeVersion == snodes && trans->reloadDnodeVersion == dnodes) return true;
+  const SReloadCandidate *candidate = reloadCandidate(trans);
+  if (!candidate || !candidate->owners[0].id || !candidate->owners[1].id) return false;
+  for (int32_t i = 0; i < tListLen(candidate->owners); ++i) {
+    const SReloadOwner *saved = &candidate->owners[i];
+    SReloadOwner current = {0};
+    if (!saved->id) continue;
+    if (!readReloadOwner(mnode, saved->id, &current) || current.snodeCreated != saved->snodeCreated ||
+        current.dnodeCreated != saved->dnodeCreated || current.port != saved->port || strcmp(current.fqdn, saved->fqdn))
+      return false;
+  }
+  return snodes == sdbGetTableVer(mnode->pSdb, SDB_SNODE) && dnodes == sdbGetTableVer(mnode->pSdb, SDB_DNODE);
+}
+
+static int32_t checkReloadRecoveryStop(SMnode *mnode, const STrans *trans, bool apply) {
+  const STransAction *action = reloadRecoveryAction(trans);
+  if (!action || !reloadStopTopologyIsCurrent(mnode, trans)) return TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED;
+  const size_t offset = 3 * sizeof(int32_t);
+  SStreamReloadProbe saved = {0};
+  TAOS_CHECK_RETURN(tDeserializeStreamReloadProbe((const char *)action->pCont + offset, action->contLen - offset,
+                                                   &saved));
+  SStreamObj *row = NULL;
+  TAOS_CHECK_RETURN(mndAcquireStream(mnode, (char *)trans->stbname, &row));
+  if (!row) return TSDB_CODE_MND_STREAM_NOT_EXIST;
+  int32_t code = 0;
+  if (row->pCreate->streamId != saved.streamId || atomic_load_32(&row->reloadCheckpointVersion) <= 0 ||
+      atomic_load_8(&row->userDropped))
+    code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+  else if (apply && !atomic_load_8(&row->userStopped))
+    code = mndWriteReloadRecoveryStopped(mnode->pSdb, row);
+  mndReleaseStream(mnode, row);
+  return code;
+}
+
+int32_t mndCheckReloadRecoveryStop(SMnode *mnode, const STrans *trans) {
+  return checkReloadRecoveryStop(mnode, trans, false);
+}
+
+int32_t mndApplyReloadRecoveryStop(SMnode *mnode, const STrans *trans) {
+  return checkReloadRecoveryStop(mnode, trans, true);
+}
 
 static bool isUndoHandoffPhase(int32_t phase) {
   return phase == HANDOFF_UNDO_CHECK || phase == HANDOFF_UNDO_STOP || phase == HANDOFF_UNDO_START ||
          phase == HANDOFF_UNDO_PUBLISH || phase == HANDOFF_UNDO_CHECK_STAGED || phase == HANDOFF_UNDO_DRAIN;
 }
 
+typedef struct {
+  int32_t node;
+  int32_t expected;
+  int32_t restored;
+  int32_t reason;
+  int32_t error;
+  int32_t taskError;
+  int64_t taskId;
+  int64_t seriousId;
+  const char *localWait;
+  bool persistStop;
+} SReloadWait;
+
 static int32_t probeReloadNodeWithTimeout(SMnode *mnode, int32_t node, const SStreamReloadProbe *probe,
-                                          int32_t *version, int32_t timeoutMs) {
+                                          int32_t *version, int32_t timeoutMs, SReloadWait *wait) {
+  if (wait) {
+    wait->node = node;
+    wait->taskId = probe->taskId;
+    wait->seriousId = probe->seriousId;
+    wait->expected = probe->version;
+  }
   SEpSet eps = mndGetDnodeEpsetById(mnode, node);
   if (!eps.numOfEps) return TSDB_CODE_SNODE_NOT_FOUND;
   int32_t size = tSerializeStreamReloadProbe(NULL, 0, probe);
@@ -592,12 +717,28 @@ static int32_t probeReloadNodeWithTimeout(SMnode *mnode, int32_t node, const SSt
     else if (version)
       *version = ntohl(*(const int32_t *)rsp.pCont);
   }
+  if (wait) {
+    wait->error = code;
+    if (!code && (probe->mode == STREAM_RELOAD_RESTORED || probe->mode == STREAM_RELOAD_THAW) && rsp.pCont &&
+        rsp.contLen == sizeof(int32_t)) {
+      wait->restored = ntohl(*(const int32_t *)rsp.pCont);
+    } else if (code && rsp.pCont && (rsp.contLen == 2 * sizeof(int32_t) || rsp.contLen == 3 * sizeof(int32_t))) {
+      int32_t detail[3] = {0};
+      memcpy(detail, rsp.pCont, rsp.contLen);
+      wait->reason = ntohl(detail[0]);
+      wait->restored = ntohl(detail[1]);
+      if (wait->reason == STREAM_RELOAD_WAIT_TASK_FAILED || wait->reason == STREAM_RELOAD_WAIT_CHECKPOINT_FAILED)
+        wait->taskError = code;
+      else if (detail[2])
+        wait->taskError = ntohl(detail[2]);
+    }
+  }
   rpcFreeCont(rsp.pCont);
   return code;
 }
 
 static int32_t probeReloadNode(SMnode *mnode, int32_t node, const SStreamReloadProbe *probe, int32_t *version) {
-  return probeReloadNodeWithTimeout(mnode, node, probe, version, tsStatusSRTimeoutMs);
+  return probeReloadNodeWithTimeout(mnode, node, probe, version, tsStatusSRTimeoutMs, NULL);
 }
 
 typedef struct {
@@ -605,6 +746,7 @@ typedef struct {
   bool       deployed;
   bool       building;
   int32_t    error;
+  int32_t    lastReaderError;
   SStmTaskId trigger;
   SStmTaskId assignedTrigger;
 } SReloadRuntime;
@@ -621,6 +763,7 @@ static SReloadRuntime getReloadRuntime(int64_t id, char *runningName) {
     state.deployed = live != NULL;
     if (live) {
       state.error = live->fatalError;
+      state.lastReaderError = atomic_load_32(&live->lastReaderError);
       if (live->triggerTask) state.assignedTrigger = live->triggerTask->id;
       if (runningName && live->streamName && !atomic_load_8(&live->stopped))
         tstrncpy(runningName, live->streamName, TSDB_STREAM_FNAME_LEN);
@@ -657,6 +800,40 @@ static int32_t appendHandoffAction(SMnode *mnode, STrans *trans, int32_t phase, 
   return code;
 }
 
+int32_t mndAppendReloadTriggerPreparation(SMnode *mnode, const SStmTaskDeploy *task, STrans *trans) {
+  SEpSet eps = mndGetDnodeEpsetById(mnode, task->task.nodeId);
+  if (!eps.numOfEps) return TSDB_CODE_SNODE_NOT_FOUND;
+  SStreamReloadProbe p = {.mode = STREAM_RELOAD_PREPARE_TRIGGER, .streamId = task->task.streamId,
+                          .taskId = task->task.taskId, .seriousId = task->task.seriousId};
+  int32_t probeSize = tSerializeStreamReloadProbe(NULL, 0, &p);
+  if (probeSize <= 0) return probeSize ? probeSize : TSDB_CODE_INVALID_MSG;
+  int32_t offset = sizeof(SMsgHead) + probeSize;
+  SEncoder encoder = {0};
+  tEncoderInit(&encoder, NULL, 0);
+  int32_t code = tEncodeSStmTaskDeploy(&encoder, task);
+  uint32_t size = encoder.pos;
+  tEncoderClear(&encoder);
+  if (code) return code;
+  if (!size || size > INT32_MAX - (uint32_t)offset - sizeof(SReloadCandidate)) return TSDB_CODE_OUT_OF_RANGE;
+  if (trans->param || trans->paramLen) return TSDB_CODE_INVALID_MSG;
+  SReloadCandidate *candidate = taosMemoryCalloc(1, sizeof(*candidate) + size);
+  if (!candidate) return terrno;
+  trans->param = candidate;
+  trans->paramLen = sizeof(*candidate) + size;
+  candidate->streamId = p.streamId;
+  candidate->taskId = p.taskId;
+  candidate->seriousId = p.seriousId;
+  candidate->size = size;
+
+  // PREPARE uses the proposed host. ARM later validates the frozen bytes on the original host.
+  tEncoderInit(&encoder, (uint8_t *)candidate->draft, size);
+  code = tEncodeSStmTaskDeploy(&encoder, task);
+  if (!code && encoder.pos != size) code = TSDB_CODE_INVALID_MSG;
+  tEncoderClear(&encoder);
+  if (code) return code;
+  return appendHandoffAction(mnode, trans, HANDOFF_PREPARE, task->task.nodeId, &p);
+}
+
 typedef struct {
   SStreamReloadProbe probe;
   int32_t            node;
@@ -667,7 +844,16 @@ static int32_t buildOnlineReload(SMnode *mnode, SStreamObj *stream, SCMCreateStr
   int64_t        id = stream->pCreate->streamId;
   SReloadRuntime runtime = getReloadRuntime(id, NULL);
   if (!runtime.trigger.taskId) {
-    snprintf(detail, cap, "old trigger is not running");
+    int32_t error = runtime.error ? runtime.error : runtime.lastReaderError;
+    if (error) {
+      snprintf(detail, cap, "old Trigger not running, last task error:0x%x(%s) snode=%d task_id=%" PRIx64
+                            " serious_id=%" PRIx64,
+               error & 0xffff, tstrerror(error), runtime.assignedTrigger.nodeId,
+               (uint64_t)runtime.assignedTrigger.taskId, (uint64_t)runtime.assignedTrigger.seriousId);
+    } else {
+      snprintf(detail, cap, "old Trigger not running, %s", runtime.building ? "deployment in progress" :
+               runtime.assignedTrigger.taskId ? "waiting for Running heartbeat" : "no Trigger assigned");
+    }
     return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
   }
   uint64_t rev = stream->planRevision;
@@ -695,6 +881,15 @@ static int32_t buildOnlineReload(SMnode *mnode, SStreamObj *stream, SCMCreateStr
   if (current < oldFloor) return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
   p.version = current + 1;
   trans->policy = TRN_POLICY_ROLLBACK;
+  trans->reloadSnodeVersion = sdbGetTableVer(mnode->pSdb, SDB_SNODE);
+  trans->reloadDnodeVersion = sdbGetTableVer(mnode->pSdb, SDB_DNODE);
+  SReloadCandidate *candidate = trans->param;
+  if (!candidate || !readReloadOwner(mnode, node, &candidate->owners[0]) ||
+      !readReloadOwner(mnode, mainId, &candidate->owners[1]) ||
+      (replicaId > 0 && !readReloadOwner(mnode, replicaId, &candidate->owners[2])) ||
+      trans->reloadSnodeVersion != sdbGetTableVer(mnode->pSdb, SDB_SNODE) ||
+      trans->reloadDnodeVersion != sdbGetTableVer(mnode->pSdb, SDB_DNODE))
+    return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
   mndTransSetSerial(trans);
   mndTransSetBeKilled(trans, false);
   int64_t oldOp = stream->lastReloadOperation;
@@ -822,20 +1017,127 @@ static int32_t publishHandoffCheckpoint(SMnode *mnode, SStreamObj *stream, int32
   return mainId == currentMain && replicaId == currentReplica ? 0 : TSDB_CODE_MND_TRANS_CONFLICT;
 }
 
-static int32_t advanceHandoff(SMnode *mnode, SStreamObj *stream, int32_t phase, int32_t node, SStreamReloadProbe p,
-                              bool *waitingForSource) {
+static int32_t verifyReloadRecoveryStopped(SMnode *mnode, const STrans *trans, int32_t oldNode, SStreamReloadProbe *p, SReloadWait *wait) {
+  SSdb *db = mnode->pSdb;
+  int64_t snodes = sdbGetTableVer(db, SDB_SNODE);
+  int64_t dnodes = sdbGetTableVer(db, SDB_DNODE);
+  p->mode = STREAM_RELOAD_VERIFY_STOP;
+  wait->node = oldNode;
+  TAOS_CHECK_RETURN(probeReloadNodeWithTimeout(mnode, oldNode, p, NULL, tsStatusSRTimeoutMs, wait));
+  const SReloadCandidate *candidate = reloadCandidate(trans);
+  if (candidate) {
+    for (int32_t i = 1; i < tListLen(candidate->owners); ++i) {
+      int32_t node = candidate->owners[i].id;
+      if (!node || node == oldNode || (i == 2 && node == candidate->owners[1].id)) continue;
+      wait->node = node;
+      TAOS_CHECK_RETURN(probeReloadNodeWithTimeout(mnode, node, p, NULL, tsStatusSRTimeoutMs, wait));
+    }
+    return snodes == sdbGetTableVer(db, SDB_SNODE) && dnodes == sdbGetTableVer(db, SDB_DNODE)
+               ? 0 : TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  SSnodeObj *snode = NULL;
+  void *iter = NULL;
+  while ((iter = sdbFetch(db, SDB_SNODE, iter, (void **)&snode))) {
+    int32_t node = snode->id;
+    sdbRelease(db, snode);
+    if (node == oldNode) continue;
+    wait->node = node;
+    int32_t code = probeReloadNodeWithTimeout(mnode, node, p, NULL, tsStatusSRTimeoutMs, wait);
+    if (code) {
+      sdbCancelFetch(db, iter);
+      return code;
+    }
+  }
+  return snodes == sdbGetTableVer(db, SDB_SNODE) && dnodes == sdbGetTableVer(db, SDB_DNODE)
+             ? 0 : TSDB_CODE_MND_TRANS_CONFLICT;
+}
+
+static int32_t finishReloadRecoveryStopped(SMnode *mnode, const STrans *trans, SStreamObj *stream, int32_t oldNode,
+                                           SStreamReloadProbe p, SReloadWait *wait) {
+  if (!reloadStopTopologyIsCurrent(mnode, trans)) {
+    wait->localWait = "sNode or dNode topology changed; Trigger retirement unconfirmed";
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
   SReloadRuntime runtime = getReloadRuntime(p.streamId, NULL);
-  if (!runtime.normal) return TSDB_CODE_MND_TRANS_CONFLICT;
+  if (!runtime.normal) {
+    wait->localWait = "mnode stream runtime unavailable";
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  p.version = atomic_load_32(&stream->reloadCheckpointVersion);
+  wait->expected = p.version;
+  wait->taskError = runtime.error ? runtime.error : runtime.lastReaderError;
+  if (p.version <= 0) {
+    wait->localWait = "safe stop needs a checkpointed handoff";
+    return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+  }
+  if (!atomic_load_8(&stream->userStopped)) {
+    if (runtime.building) {
+      wait->localWait = "waiting for old deployment placement";
+      return TSDB_CODE_MND_TRANS_CONFLICT;
+    }
+    if (runtime.assignedTrigger.taskId) {
+      SStreamReloadProbe drain = p;
+      drain.mode = STREAM_RELOAD_DRAIN_CANDIDATE;
+      drain.taskId = runtime.assignedTrigger.taskId;
+      drain.seriousId = runtime.assignedTrigger.seriousId;
+      wait->node = runtime.assignedTrigger.nodeId;
+      wait->taskId = drain.taskId;
+      wait->seriousId = drain.seriousId;
+      wait->localWait = "waiting for old Trigger to drain";
+      int32_t timeout = streamReloadWaitMs(tsStatusSRTimeoutMs, STREAM_RELOAD_ARM_INTERVALS);
+      int32_t code =
+          probeReloadNodeWithTimeout(mnode, runtime.assignedTrigger.nodeId, &drain, NULL, timeout, wait);
+      if (code && code != TSDB_CODE_STREAM_TASK_NOT_EXIST) return code;
+      // An absent task needs no drain. Do not report its probe error for a later checkpoint or Raft failure.
+      wait->error = 0;
+      wait->reason = STREAM_RELOAD_WAIT_UNKNOWN;
+    }
+    wait->localWait = "validating old plan checkpoint before stop";
+    TAOS_CHECK_RETURN(mndStreamCheckReloadCheckpoint(mnode, stream, &wait->restored));
+    wait->localWait = "persisting old plan stop";
+    // Only the write worker may propose the stop. Recheck physical retirement on the next probe.
+    wait->persistStop = true;
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  if (runtime.deployed || runtime.building) {
+    wait->localWait = "waiting for stopped deployment to retire";
+    msmUndeployStream(mnode, p.streamId, stream->name);
+    if (runtime.building || !runtime.assignedTrigger.taskId) return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  wait->localWait = "verifying Trigger retirement on sNodes";
+  TAOS_CHECK_RETURN(verifyReloadRecoveryStopped(mnode, trans, oldNode, &p, wait));
+  if (runtime.deployed && !msmRetireReloadDeployment(mnode, p.streamId, &runtime.assignedTrigger))
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  wait->localWait = "validating checkpoint after Trigger retirement";
+  TAOS_CHECK_RETURN(mndStreamCheckReloadCheckpoint(mnode, stream, &wait->restored));
+  if (!reloadStopTopologyIsCurrent(mnode, trans)) {
+    wait->localWait = "sNode or dNode topology changed; Trigger retirement unconfirmed";
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  wait->localWait = "old plan safely stopped; use START STREAM";
+  return 0;
+}
+
+static int32_t advanceHandoff(SMnode *mnode, SStreamObj *stream, int32_t phase, int32_t node, SStreamReloadProbe p,
+                              bool retain, bool *waitingForSource, SReloadWait *wait) {
+  SReloadRuntime runtime = getReloadRuntime(p.streamId, NULL);
+  if (!runtime.normal) {
+    wait->localWait = "mnode stream runtime unavailable";
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
   if (phase == HANDOFF_ARM || phase == HANDOFF_ARM_STAGED) {
     if (runtime.trigger.taskId != p.taskId || runtime.trigger.seriousId != p.seriousId ||
-        runtime.trigger.nodeId != node)
+        runtime.trigger.nodeId != node) {
+      wait->localWait = "old Trigger instance changed or stopped";
+      wait->taskError = runtime.error ? runtime.error : runtime.lastReaderError;
       return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+    }
     p.mode = STREAM_RELOAD_ARM;
     int32_t mainId = 0, replicaId = 0;
     TAOS_CHECK_RETURN(getReloadPairNodes(mnode, stream, &mainId, &replicaId));
     if (phase == HANDOFF_ARM && node != mainId && node != replicaId) return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
     int32_t timeout = streamReloadWaitMs(tsStatusSRTimeoutMs, STREAM_RELOAD_ARM_INTERVALS);
-    return probeReloadNodeWithTimeout(mnode, node, &p, NULL, timeout);
+    return probeReloadNodeWithTimeout(mnode, node, &p, NULL, timeout, wait);
   }
   if (phase == HANDOFF_UNDO_CHECK || phase == HANDOFF_UNDO_CHECK_STAGED) {
     if (atomic_load_8(&stream->userStopped) || atomic_load_32(&stream->reloadCheckpointVersion) == p.version) return 0;
@@ -843,6 +1145,17 @@ static int32_t advanceHandoff(SMnode *mnode, SStreamObj *stream, int32_t phase, 
     int32_t code = probeReloadNode(mnode, node, &p, NULL);
     // An ordinary checkpoint of the reserved version can precede a failed freeze, or belong to a different
     // deployment. Only the original Trigger's decision or a replicated STOP justifies replacing the old plan.
+    if (!code && runtime.trigger.taskId == p.taskId && runtime.trigger.seriousId == p.seriousId &&
+        runtime.trigger.nodeId == node) {
+      p.mode = STREAM_RELOAD_THAW;
+      int32_t thawCode = probeReloadNodeWithTimeout(mnode, node, &p, NULL, tsStatusSRTimeoutMs, wait);
+      if (!thawCode) {
+        wait->localWait = "old Trigger resumed in place";
+        code = TSDB_CODE_NOT_FOUND;  // The live old deployment needs no guarded STOP.
+      } else if (thawCode != TSDB_CODE_INVALID_MSG && thawCode != TSDB_CODE_STREAM_TASK_NOT_EXIST &&
+                 thawCode != TSDB_CODE_MND_STREAM_NOT_AVAILABLE)
+        return thawCode;
+    }
     if (code != TSDB_CODE_NOT_FOUND) {
       *waitingForSource = streamCheckpointPeerUnavailable(code) || code == TSDB_CODE_TIMEOUT_ERROR;
       return code;
@@ -855,7 +1168,14 @@ static int32_t advanceHandoff(SMnode *mnode, SStreamObj *stream, int32_t phase, 
       for (int32_t i = 0; i < 2; ++i) {
         if (peers[i] <= 0 || peers[i] == node || (i && peers[i] == mainId)) continue;
         int32_t ret = sendHandoffCheckpoint(mnode, peers[i], &p, STREAM_RELOAD_CANCEL_CHECKPOINT, NULL, 0);
-        if (ret && !cancelCode) cancelCode = ret;
+        // CLOSED or THAW already confirmed that the original was not retired. Provisional
+        // bytes are private to this operation and cannot be promoted by the next reload.
+        if (streamCheckpointPeerUnavailable(ret)) {
+          mWarn("trans:%d, stream:0x%" PRIx64 " snode:%d provisional checkpoint cleanup unconfirmed: %s",
+                p.transaction, (uint64_t)p.streamId, peers[i], tstrerror(ret));
+        } else if (ret && !cancelCode) {
+          cancelCode = ret;
+        }
       }
       if (cancelCode) return cancelCode;
     }
@@ -868,16 +1188,37 @@ static int32_t advanceHandoff(SMnode *mnode, SStreamObj *stream, int32_t phase, 
     p.taskId = runtime.assignedTrigger.taskId;
     p.seriousId = runtime.assignedTrigger.seriousId;
     int32_t timeout = streamReloadWaitMs(tsStatusSRTimeoutMs, STREAM_RELOAD_ARM_INTERVALS);
-    int32_t code = probeReloadNodeWithTimeout(mnode, runtime.assignedTrigger.nodeId, &p, NULL, timeout);
+    int32_t code = probeReloadNodeWithTimeout(mnode, runtime.assignedTrigger.nodeId, &p, NULL, timeout, wait);
     return code == TSDB_CODE_STREAM_TASK_NOT_EXIST ? 0 : code;
   }
   if (phase == HANDOFF_STOP || phase == HANDOFF_STOP_STAGED || phase == HANDOFF_UNDO_STOP ||
       phase == HANDOFF_UNDO_PUBLISH) {
     if (!atomic_load_8(&stream->userStopped))
       return isUndoHandoffPhase(phase) ? 0 : TSDB_CODE_INVALID_MSG;
-    if (runtime.deployed || runtime.building) {
+    bool original = runtime.assignedTrigger.taskId == p.taskId && runtime.assignedTrigger.seriousId == p.seriousId &&
+                    runtime.assignedTrigger.nodeId == node;
+    if (retain && original && !runtime.building && (phase == HANDOFF_STOP || phase == HANDOFF_STOP_STAGED)) {
+      wait->localWait = "retaining frozen Trigger and dependent tasks";
+      TAOS_CHECK_RETURN(msmSwitchReloadTasks(mnode, stream, &p, MST_RELOAD_RETAIN));
+      wait->localWait = NULL;
+    } else if (runtime.deployed || runtime.building) {
+      wait->localWait = "waiting for deployment to stop";
       msmUndeployStream(mnode, p.streamId, stream->name);
-      return TSDB_CODE_MND_TRANS_CONFLICT;
+      const SStmTaskId *id = &runtime.assignedTrigger;
+      if (runtime.building || !id->taskId || id->nodeId <= 0 ||
+          (phase != HANDOFF_UNDO_STOP &&
+           (id->nodeId != node || id->taskId != p.taskId || id->seriousId != p.seriousId)))
+        return TSDB_CODE_MND_TRANS_CONFLICT;
+      SStreamReloadProbe check = p;
+      // Only the exact frozen original may remain on the list after candidate removal.
+      check.mode = retain && phase == HANDOFF_UNDO_STOP && !original && node == id->nodeId
+                       ? STREAM_RELOAD_VERIFY_CANDIDATE_STOP : STREAM_RELOAD_VERIFY_STOP;
+      wait->node = id->nodeId;
+      wait->taskId = id->taskId;
+      wait->seriousId = id->seriousId;
+      int32_t retired = probeReloadNodeWithTimeout(mnode, id->nodeId, &check, NULL, tsStatusSRTimeoutMs, wait);
+      if (retired || !msmRetireReloadDeployment(mnode, p.streamId, id)) return TSDB_CODE_MND_TRANS_CONFLICT;
+      wait->localWait = NULL;
     }
     if (phase == HANDOFF_UNDO_STOP) return 0;
     if (phase == HANDOFF_STOP_STAGED || phase == HANDOFF_UNDO_PUBLISH)
@@ -891,22 +1232,64 @@ static int32_t advanceHandoff(SMnode *mnode, SStreamObj *stream, int32_t phase, 
     return version == p.version ? 0 : TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
   }
   if (phase != HANDOFF_START && phase != HANDOFF_UNDO_START) return TSDB_CODE_INVALID_MSG;
-  if (atomic_load_8(&stream->userStopped)) return TSDB_CODE_MND_TRANS_CONFLICT;
+  if (retain && phase == HANDOFF_UNDO_START && !atomic_load_8(&stream->userStopped) &&
+      atomic_load_32(&stream->reloadCheckpointVersion) == p.version) {
+    if (!runtime.deployed && !runtime.building) {
+      wait->localWait = "reattaching frozen deployment";
+      int32_t code = msmSwitchReloadTasks(mnode, stream, &p, MST_RELOAD_REATTACH);
+      if (code && code != TSDB_CODE_NOT_FOUND) return TSDB_CODE_MND_TRANS_CONFLICT;
+      if (!code) runtime = getReloadRuntime(p.streamId, NULL);
+    }
+    if (runtime.assignedTrigger.nodeId == node && runtime.assignedTrigger.taskId == p.taskId &&
+        runtime.assignedTrigger.seriousId == p.seriousId) {
+      wait->localWait = "resuming retained Trigger";
+      p.mode = STREAM_RELOAD_THAW;
+      int32_t code = probeReloadNodeWithTimeout(mnode, node, &p, NULL, tsStatusSRTimeoutMs, wait);
+      if (code == TSDB_CODE_STREAM_TASK_NOT_EXIST || code == TSDB_CODE_MND_STREAM_NOT_AVAILABLE) {
+        // The original node restarted, or a required response was lost during the freeze.
+        // Only a confirmed retirement permits rebuilding the original from the durable checkpoint.
+        msmUndeployStream(mnode, p.streamId, stream->name);
+      }
+      if (code || wait->restored < p.version) return TSDB_CODE_MND_TRANS_CONFLICT;
+      wait->localWait = "retained Trigger resumed";
+      return 0;
+    }
+  }
+  wait->taskId = runtime.assignedTrigger.taskId;
+  wait->seriousId = runtime.assignedTrigger.seriousId;
+  if (runtime.assignedTrigger.nodeId) wait->node = runtime.assignedTrigger.nodeId;
+  if (phase == HANDOFF_UNDO_START) p.version = atomic_load_32(&stream->reloadCheckpointVersion);
+  wait->expected = p.version;
+  if (atomic_load_8(&stream->userStopped)) {
+    wait->localWait = "stream is stopped";
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  wait->taskError = runtime.error ? runtime.error : runtime.lastReaderError;
   if (runtime.error && phase == HANDOFF_START) return runtime.error;
-  if (!runtime.trigger.taskId) {
+  if (!runtime.assignedTrigger.taskId) {
+    wait->localWait = wait->taskError ? "waiting after stream runtime failure" : "waiting for Trigger deployment";
     if (!runtime.deployed && !runtime.building) {
       int32_t code = mstPostStreamCreate(p.streamId, stream->name);
-      if (code) return code;
+      if (code) {
+        wait->error = code;
+        return code;
+      }
     }
     return TSDB_CODE_MND_TRANS_CONFLICT;
   }
-  p.taskId = runtime.trigger.taskId;
-  p.seriousId = runtime.trigger.seriousId;
-  if (phase == HANDOFF_UNDO_START) p.version = atomic_load_32(&stream->reloadCheckpointVersion);
+  p.taskId = runtime.assignedTrigger.taskId;
+  p.seriousId = runtime.assignedTrigger.seriousId;
   p.mode = p.version > 0 ? STREAM_RELOAD_RESTORED : STREAM_RELOAD_OBSERVE;
   if (phase == HANDOFF_UNDO_START && p.version == 0) p.version = -1;  // release only this operation's reservation
-  int32_t code = probeReloadNode(mnode, runtime.trigger.nodeId, &p, NULL);
-  return code == TSDB_CODE_MND_STREAM_NOT_AVAILABLE || code == TSDB_CODE_STREAM_TASK_NOT_EXIST
+  int32_t code = probeReloadNodeWithTimeout(mnode, runtime.assignedTrigger.nodeId, &p, NULL, tsStatusSRTimeoutMs, wait);
+  if (!code && !runtime.trigger.taskId) {
+    wait->localWait = "waiting for Trigger Running heartbeat";
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  return code == TSDB_CODE_MND_STREAM_NOT_AVAILABLE || code == TSDB_CODE_STREAM_TASK_NOT_EXIST ||
+                 (phase == HANDOFF_UNDO_START &&
+                  (wait->reason == STREAM_RELOAD_WAIT_TASK_FAILED ||
+                   wait->reason == STREAM_RELOAD_WAIT_CHECKPOINT_FAILED))
              ? TSDB_CODE_MND_TRANS_CONFLICT
              : code;
 }
@@ -951,9 +1334,71 @@ static int32_t relayReloadCheckpointToNode(SMnode *mnode, int32_t node, int64_t 
   return code;
 }
 
-static bool findUndoingReload(SMnode *mnode, void *obj, void *name, void *blocked, void *unused) {
+static bool findReloadCandidate(SMnode *mnode, void *obj, void *id, void *found, void *unused) {
+  const SReloadCandidate *candidate = reloadCandidate(obj);
+  if (!candidate || candidate->streamId != *(const int64_t *)id) return true;
+  *(bool *)found = true;
+  return false;
+}
+
+bool mndStreamReloadInProgress(SMnode *mnode, int64_t streamId) {
+  bool found = false;
+  sdbTraverse(mnode->pSdb, SDB_TRANS, findReloadCandidate, &streamId, &found, NULL);
+  return found;
+}
+
+// The first undo probe is immutable and names the original Trigger, unlike the PREPARE draft.
+// Read only the persisted identity under SDB_TRANS. The transaction cursor may be advancing.
+static bool findFrozenReloadOwner(SMnode *mnode, void *obj, void *arg, void *name, void *unused) {
+  const STrans            *tx = obj;
+  const SStmTaskStatusMsg *task = arg;
+  if ((tx->originRpcType != TDMT_MND_RELOAD_STREAM && tx->originRpcType != TDMT_MND_RELOAD_STREAM_STEP) ||
+      tx->policy != TRN_POLICY_ROLLBACK || !taosArrayGetSize(tx->undoActions)) return true;
+  const SReloadCandidate *candidate = reloadCandidate(tx);
+  if (candidate && candidate->streamId != task->streamId) return true;
+  const STransAction *action = taosArrayGet(tx->undoActions, 0);
+  int32_t             header[3];
+  if (!action || action->msgType != TDMT_MND_STREAM_HANDOFF_UNDO || !action->pCont ||
+      action->contLen <= sizeof(header)) return true;
+  memcpy(header, action->pCont, sizeof(header));
+  int32_t phase = ntohl(header[1]);
+  if ((int32_t)ntohl(header[0]) != tx->id || (int32_t)ntohl(header[2]) != task->nodeId ||
+      (phase != HANDOFF_UNDO_CHECK && phase != HANDOFF_UNDO_CHECK_STAGED)) return true;
+  SStreamReloadProbe probe = {0};
+  if (tDeserializeStreamReloadProbe((const char *)action->pCont + sizeof(header), action->contLen - sizeof(header), &probe) ||
+      probe.transaction != tx->id || probe.streamId != task->streamId || probe.taskId != task->taskId ||
+      probe.seriousId != task->seriousId || !probe.operation || probe.version <= 0) return true;
+  tstrncpy((char *)name, tx->stbname, TSDB_STREAM_FNAME_LEN);
+  return false;
+}
+
+bool mndStreamOwnsFirstReloadFreeze(SMnode *mnode, const SStmTaskStatusMsg *task) {
+  char name[TSDB_STREAM_FNAME_LEN] = {0};
+  sdbTraverse(mnode->pSdb, SDB_TRANS, findFrozenReloadOwner, (void *)task, name, NULL);
+  SStreamObj *row = NULL;
+  if (!name[0] || mndAcquireStream(mnode, name, &row) || !row) return false;
+  bool beforeStop = row->pCreate->streamId == task->streamId && !atomic_load_8(&row->userStopped) &&
+                    !atomic_load_8(&row->userDropped) && atomic_load_32(&row->reloadCheckpointVersion) == 0;
+  mndReleaseStream(mnode, row);
+  return beforeStop;
+}
+
+static bool findBlockedReloadStart(SMnode *mnode, void *obj, void *name, void *blocked, void *nodeId) {
   const STrans *tx = obj;
-  if (!tx->appliedReloadStartBlocked || strcmp(tx->stbname, name)) return true;
+  if (strcmp(tx->stbname, name)) return true;
+  if (!tx->appliedReloadStartBlocked) {
+    const SReloadCandidate *candidate = reloadCandidate(tx);
+    if (!candidate) return true;
+    // A regular START authorizes output. While a candidate transaction exists, only
+    // recovery-capable nodes may start, and only in read-only mode.
+    if (!nodeId) {
+      *(bool *)blocked = true;
+      return false;
+    }
+    int32_t node = *(const int32_t *)nodeId;
+    for (int32_t i = 0; i < tListLen(candidate->owners); ++i)
+      if (node > 0 && candidate->owners[i].id == node) return true;
+  }
   *(bool *)blocked = true;
   return false;
 }
@@ -974,24 +1419,32 @@ static int32_t verifyReloadStart(SMnode *mnode, const SStreamReloadProbe *p) {
 
   // Read the applied fence under SDB_TRANS's read latch. Do not hold a runtime latch or transaction mutex here.
   bool blocked = false;
-  sdbTraverse(mnode->pSdb, SDB_TRANS, findUndoingReload, name, &blocked, NULL);
+  int32_t nodeId = runtime.assignedTrigger.nodeId;
+  sdbTraverse(mnode->pSdb, SDB_TRANS, findBlockedReloadStart, name, &blocked,
+              p->mode == STREAM_RELOAD_VERIFY_RECOVERY ? &nodeId : NULL);
   if (blocked) return TSDB_CODE_MND_TRANS_CONFLICT;
   runtime = getReloadRuntime(p->streamId, name);
-  return name[0] && runtime.assignedTrigger.taskId == p->taskId && runtime.assignedTrigger.seriousId == p->seriousId
-             ? 0 : TSDB_CODE_MND_TRANS_CONFLICT;
+  if (!name[0] || runtime.assignedTrigger.nodeId != nodeId || runtime.assignedTrigger.taskId != p->taskId ||
+      runtime.assignedTrigger.seriousId != p->seriousId)
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  return 0;
 }
 
 int32_t mndVerifyReloadProbe(SRpcMsg *rpc) {
   // Only the current transaction action may freeze its original or candidate deployment.
   SStreamReloadProbe p = {0};
   TAOS_CHECK_RETURN(tDeserializeStreamReloadProbe(rpc->pCont, rpc->contLen, &p));
-  if (p.mode == STREAM_RELOAD_VERIFY_START) {
+  if (p.mode == STREAM_RELOAD_VERIFY_START || p.mode == STREAM_RELOAD_VERIFY_RECOVERY) {
     if (p.version <= 0 || p.transaction || p.operation || rpc->contLen != tSerializeStreamReloadProbe(NULL, 0, &p))
       return TSDB_CODE_INVALID_MSG;
     return verifyReloadStart(rpc->info.node, &p);
   }
   bool drain = p.mode == STREAM_RELOAD_DRAIN_CANDIDATE;
-  if (!drain && p.mode != STREAM_RELOAD_ARM) return TSDB_CODE_INVALID_MSG;
+  bool thaw = p.mode == STREAM_RELOAD_THAW;
+  bool resume = false;
+  bool undo = drain || thaw;
+  bool stoppingRecovery = false;
+  if (!undo && p.mode != STREAM_RELOAD_ARM) return TSDB_CODE_INVALID_MSG;
   SMnode *mnode = rpc->info.node;
   STrans *tx = mndAcquireTrans(mnode, p.transaction);
   if (!tx) return TSDB_CODE_MND_NO_RIGHTS;
@@ -1000,19 +1453,27 @@ int32_t mndVerifyReloadProbe(SRpcMsg *rpc) {
   bool    staged = false;
   char    name[TSDB_STREAM_FNAME_LEN] = {0};
   (void)taosThreadMutexLock(&tx->mutex);
-  if (tx->stage == (drain ? TRN_STAGE_UNDO_ACTION : TRN_STAGE_REDO_ACTION)) {
-    STransAction *a = taosArrayGet(drain ? tx->undoActions : tx->redoActions, tx->actionPos);
+  if (tx->stage == (undo ? TRN_STAGE_UNDO_ACTION : TRN_STAGE_REDO_ACTION) &&
+      (undo || !atomic_load_8(&tx->reloadCancelRequested))) {
+    STransAction *a = taosArrayGet(undo ? tx->undoActions : tx->redoActions, tx->actionPos);
     int32_t       header[3];
-    if (a && a->msgType == (drain ? TDMT_MND_STREAM_HANDOFF_UNDO : TDMT_MND_STREAM_HANDOFF) &&
+    if (a && a->msgType == (undo ? TDMT_MND_STREAM_HANDOFF_UNDO : TDMT_MND_STREAM_HANDOFF) &&
         a->pCont && a->contLen > sizeof(header)) {
       memcpy(header, a->pCont, sizeof(header));
       SStreamReloadProbe saved = {0};
-      staged = ntohl(header[1]) == HANDOFF_ARM_STAGED;
-      if ((drain ? ntohl(header[1]) == HANDOFF_UNDO_DRAIN : (ntohl(header[1]) == HANDOFF_ARM || staged)) &&
+      int32_t phase = ntohl(header[1]);
+      staged = phase == HANDOFF_ARM_STAGED;
+      bool phaseMatches = drain ? phase == HANDOFF_UNDO_DRAIN : phase == HANDOFF_ARM || staged;
+      resume = thaw && phase == HANDOFF_UNDO_START && !atomic_load_8(&tx->reloadStopRequested);
+      if (thaw) phaseMatches = resume || phase == HANDOFF_UNDO_CHECK || phase == HANDOFF_UNDO_CHECK_STAGED;
+      stoppingRecovery = drain && phase == HANDOFF_UNDO_START && atomic_load_8(&tx->reloadStopRequested);
+      if (stoppingRecovery) phaseMatches = true;
+      if (phaseMatches &&
           !tDeserializeStreamReloadProbe((const char *)a->pCont + sizeof(header), a->contLen - sizeof(header),
                                          &saved) &&
           p.streamId == saved.streamId && (drain || (p.taskId == saved.taskId && p.seriousId == saved.seriousId)) &&
-          p.operation == saved.operation && p.version == saved.version && saved.transaction == tx->id) {
+          p.operation == saved.operation && (stoppingRecovery || p.version == saved.version) &&
+          saved.transaction == tx->id) {
         tstrncpy(name, tx->stbname, sizeof(name));
         oldNode = ntohl(header[2]);
         code = 0;
@@ -1030,10 +1491,45 @@ int32_t mndVerifyReloadProbe(SRpcMsg *rpc) {
   }
   int32_t headerSize = tSerializeStreamReloadProbe(NULL, 0, &p);
   if (headerSize <= 0 || rpc->contLen < headerSize) return TSDB_CODE_INVALID_MSG;
-  if (rpc->contLen == headerSize) return 0;
+  if (thaw) {
+    if (rpc->contLen != headerSize) return TSDB_CODE_INVALID_MSG;
+    SStreamObj *row = NULL;
+    TAOS_CHECK_RETURN(mndAcquireStream(mnode, name, &row));
+    if (!row) return TSDB_CODE_MND_STREAM_NOT_EXIST;
+    bool live = row->pCreate->streamId == p.streamId && !atomic_load_8(&row->userStopped) &&
+                !atomic_load_8(&row->userDropped) && (resume ? atomic_load_32(&row->reloadCheckpointVersion) == p.version
+                                                             : atomic_load_32(&row->reloadCheckpointVersion) < p.version);
+    if (live && resume) {
+      SReloadRuntime runtime = getReloadRuntime(p.streamId, NULL);
+      live = runtime.normal && runtime.assignedTrigger.taskId == p.taskId &&
+             runtime.assignedTrigger.seriousId == p.seriousId && runtime.assignedTrigger.nodeId == oldNode;
+    }
+    mndReleaseStream(mnode, row);
+    if (!live) return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+    if (resume) {
+      // Only the replicated STOP advanced the floor. A pre-STOP THAW has no such effect.
+      int32_t *floor = rpcMallocCont(sizeof(*floor));
+      if (!floor) return terrno;
+      *floor = htonl(p.version);
+      rpc->info.rsp = floor;
+      rpc->info.rspLen = sizeof(*floor);
+    }
+    return 0;
+  }
+  if (rpc->contLen == headerSize && !stoppingRecovery) return 0;
   SStreamObj *row = NULL;
   TAOS_CHECK_RETURN(mndAcquireStream(mnode, name, &row));
   if (!row) return TSDB_CODE_MND_STREAM_NOT_EXIST;
+  if (stoppingRecovery && (row->pCreate->streamId != p.streamId || p.version <= 0 ||
+                           atomic_load_32(&row->reloadCheckpointVersion) != p.version ||
+                           atomic_load_8(&row->userStopped))) {
+    mndReleaseStream(mnode, row);
+    return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+  }
+  if (rpc->contLen == headerSize) {
+    mndReleaseStream(mnode, row);
+    return 0;
+  }
   int32_t  size = rpc->contLen - headerSize;
   SDecoder decoder = {0};
   tDecoderInit(&decoder, (uint8_t *)rpc->pCont + headerSize, size);
@@ -1067,6 +1563,125 @@ int32_t mndVerifyReloadProbe(SRpcMsg *rpc) {
   return !code && (drain ? version <= p.version : version != p.version) ? TSDB_CODE_MND_STREAM_NOT_AVAILABLE : code;
 }
 
+static const char *handoffPhaseName(int32_t phase) {
+  switch (phase) {
+    case HANDOFF_PREPARE: return "prepare candidate Trigger";
+    case HANDOFF_ARM:
+    case HANDOFF_ARM_STAGED: return "capture old Trigger checkpoint";
+    case HANDOFF_STOP:
+    case HANDOFF_STOP_STAGED: return "retain frozen deployment";
+    case HANDOFF_START: return "confirm new Trigger recovery";
+    case HANDOFF_UNDO_CHECK:
+    case HANDOFF_UNDO_CHECK_STAGED: return "check freeze receipt";
+    case HANDOFF_UNDO_PUBLISH: return "publish rollback checkpoint";
+    case HANDOFF_UNDO_DRAIN: return "drain candidate Trigger";
+    case HANDOFF_UNDO_STOP: return "stop candidate deployment";
+    case HANDOFF_UNDO_START: return "confirm old Trigger recovery";
+    default: return "stream handoff";
+  }
+}
+
+static const char *handoffWaitReason(const SReloadWait *wait, int32_t code) {
+  if (wait->localWait) return wait->localWait;
+  switch (wait->reason) {
+    case STREAM_RELOAD_WAIT_TASK: return "Trigger task unavailable";
+    case STREAM_RELOAD_WAIT_INSTANCE: return "Trigger instance mismatch";
+    case STREAM_RELOAD_WAIT_TASK_STATUS: return "Trigger not running";
+    case STREAM_RELOAD_WAIT_TASK_FAILED: return "Trigger failed";
+    case STREAM_RELOAD_WAIT_CHECKPOINT: return "checkpoint not read";
+    case STREAM_RELOAD_WAIT_CHECKPOINT_FAILED: return "checkpoint read or decode failed";
+    case STREAM_RELOAD_WAIT_RECOVERY_WAL: return "checkpoint WAL replay in progress";
+    case STREAM_RELOAD_WAIT_RECOVERY_WINDOW: return "checkpoint window state in recovery";
+    case STREAM_RELOAD_WAIT_VERSION: return "checkpoint version mismatch";
+    case STREAM_RELOAD_WAIT_RECOVERY: return "checkpoint recovery in progress";
+    case STREAM_RELOAD_WAIT_FROZEN: return "Trigger is frozen";
+    case STREAM_RELOAD_WAIT_ACTIVE_WORK: return "waiting for active Trigger work";
+    case STREAM_RELOAD_WAIT_WAL_REPLY: return "waiting for outstanding WAL Reader reply";
+    case STREAM_RELOAD_WAIT_TIME_ALIGN_SEED: return "waiting for TIME_ALIGN PREV seed from Reader";
+    case STREAM_RELOAD_WAIT_EXT_REPLY: return "waiting for external Reader reply";
+    case STREAM_RELOAD_WAIT_GROUP_REPLY: return "waiting for group column values";
+    case STREAM_RELOAD_WAIT_MGMT_REPLY: return "waiting for Trigger management reply";
+    case STREAM_RELOAD_WAIT_CHECKPOINT_DRAIN: return "checkpoint deferred by pending window or calculation";
+    default: return tstrerror(wait->error ? wait->error : code);
+  }
+}
+
+void mndFormatReloadAction(const STrans *tx, char *buf, size_t capacity) {
+  int32_t pos = tx->actionPos;
+  if (tx->conflict == TRN_CONFLICT_RELOAD_BATCH) {
+    int32_t total = taosArrayGetSize(tx->redoActions);
+    SReloadStep step = {0};
+    const STransAction *action = pos >= 0 && pos < total ? taosArrayGet(tx->redoActions, pos) : NULL;
+    if (action && !decodeStep(action->pCont, action->contLen, &step))
+      snprintf(buf, capacity, "reload batch %d/%d current=%s%s", pos, total, step.target.name,
+               atomic_load_8((int8_t *)&tx->reloadCancelRequested) ? " cancel requested" : "");
+    else
+      snprintf(buf, capacity, "reload batch %d/%d%s", pos, total,
+               atomic_load_8((int8_t *)&tx->reloadCancelRequested) ? " cancel requested" : "");
+    return;
+  }
+  SArray *actions = tx->stage == TRN_STAGE_UNDO_ACTION ? tx->undoActions : tx->redoActions;
+  const STransAction *action = pos >= 0 && pos < taosArrayGetSize(actions) ? taosArrayGet(actions, pos) : NULL;
+  if (!action || (action->msgType != TDMT_MND_STREAM_HANDOFF && action->msgType != TDMT_MND_STREAM_HANDOFF_UNDO) ||
+      !action->pCont || action->contLen < 2 * sizeof(int32_t)) return;
+  int32_t phase;
+  memcpy(&phase, (const char *)action->pCont + sizeof(int32_t), sizeof(phase));
+  bool observed = tx->reloadWaitStage == tx->stage && tx->reloadWaitAction == pos && tx->reloadWaitSince;
+  int64_t elapsed = observed ? (taosGetTimestampMs() - tx->reloadWaitSince) / 1000 : 0;
+  const char *intent = atomic_load_8((int8_t *)&tx->reloadStopRequested) ? " (safe stop requested)" :
+                       atomic_load_8((int8_t *)&tx->reloadCancelRequested) ? " (cancel requested)" : "";
+  snprintf(buf, capacity, "%s%s%s%s elapsed=%" PRId64 "s", handoffPhaseName(ntohl(phase)), intent,
+           observed ? " " : "", observed ? tx->reloadWaitInfo : "", elapsed);
+}
+
+// PREPARE initializes the candidate before ARM. After ARM decode the exact frozen bytes
+// against the same draft before the replicated STOP makes the old deployment retire.
+static int32_t checkReloadCandidate(SMnode *mnode, const STrans *tx, int32_t node, SStreamReloadProbe p, bool prepare) {
+  const SReloadCandidate *candidate = reloadCandidate(tx);
+  if (!candidate) return prepare || tx->paramLen ? TSDB_CODE_INVALID_MSG : 0;  // legacy ARM has no draft
+  if (p.streamId != candidate->streamId || (!prepare && node != candidate->owners[0].id))
+    return TSDB_CODE_INVALID_MSG;
+  SEpSet eps = mndGetDnodeEpsetById(mnode, node);
+  if (!eps.numOfEps) return TSDB_CODE_SNODE_NOT_FOUND;
+  p.mode = prepare ? STREAM_RELOAD_PREPARE_TRIGGER : STREAM_RELOAD_VALIDATE_CHECKPOINT;
+  p.taskId = candidate->taskId;
+  p.seriousId = candidate->seriousId;
+  int32_t n = tSerializeStreamReloadProbe(NULL, 0, &p);
+  if (n <= 0 || (int64_t)sizeof(SMsgHead) + n + candidate->size > INT32_MAX) return TSDB_CODE_INVALID_MSG;
+  SRpcMsg req = {.msgType = TDMT_STREAM_RELOAD_PROBE, .contLen = sizeof(SMsgHead) + n + candidate->size};
+  SMsgHead *head = rpcMallocCont(req.contLen);
+  if (!head) return terrno;
+  head->vgId = htonl(SNODE_HANDLE);
+  head->contLen = htonl(req.contLen);
+  req.pCont = head;
+  if (tSerializeStreamReloadProbe(head + 1, n, &p) != n) {
+    rpcFreeCont(req.pCont);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  memcpy((char *)(head + 1) + n, candidate->draft, candidate->size);
+  SRpcMsg rsp = {0};
+  int32_t timeout =
+      prepare ? tsStatusSRTimeoutMs : streamReloadWaitMs(tsStatusSRTimeoutMs, STREAM_RELOAD_VALIDATE_INTERVALS);
+  int32_t code = rpcSendRecvWithTimeout(mnode->msgCb.clientRpc, &eps, &req, &rsp, NULL, timeout);
+  if (!code) code = rsp.code;
+  if (!code && (!rsp.pCont || rsp.contLen != sizeof(int32_t) || ntohl(*(uint32_t *)rsp.pCont) != (uint32_t)p.version))
+    code = TSDB_CODE_INVALID_MSG;
+  rpcFreeCont(rsp.pCont);
+  return code;
+}
+
+// Only new transactions start with PREPARE. A persisted failure at that action proves
+// the serial coordinator never sent ARM and no peer could have received staged bytes.
+static bool reloadPreparationFailed(const STrans *tx) {
+  if (!taosArrayGetSize(tx->redoActions)) return false;
+  const STransAction *first = taosArrayGet(tx->redoActions, 0);
+  int32_t header[3];
+  if (!first || !first->errCode || first->msgType != TDMT_MND_STREAM_HANDOFF || !first->pCont ||
+      first->contLen <= sizeof(header)) return false;
+  memcpy(header, first->pCont, sizeof(header));
+  return ntohl(header[1]) == HANDOFF_PREPARE;
+}
+
 static int32_t processHandoff(SRpcMsg *rpc) {
   int32_t header[3];
   if (!rpc->pCont || rpc->contLen <= sizeof(header)) return TSDB_CODE_INVALID_MSG;
@@ -1076,15 +1691,23 @@ static int32_t processHandoff(SRpcMsg *rpc) {
   STrans *tx = mndAcquireTrans(mnode, ntohl(header[0]));
   if (!tx) return terrno;
   bool    undo = isUndoHandoffPhase(phase);
+  bool    prepareFailed = false;
   int32_t code = TSDB_CODE_INVALID_MSG;
   int64_t created = 0;
+  int32_t pos = -1;
   char    name[TSDB_STREAM_FNAME_LEN] = {0};
   (void)taosThreadMutexLock(&tx->mutex);
-  if (tx->stage == (undo ? TRN_STAGE_UNDO_ACTION : TRN_STAGE_REDO_ACTION)) {
+  if (!undo && atomic_load_8(&tx->reloadCancelRequested)) code = TSDB_CODE_STREAM_EXEC_CANCELLED;
+  if (undo && tx->reloadUndoMsgId != rpc->info.traceId.msgId) code = TSDB_CODE_MND_TRANS_CONFLICT;
+  if (code == TSDB_CODE_INVALID_MSG &&
+      tx->stage == (undo ? TRN_STAGE_UNDO_ACTION : TRN_STAGE_REDO_ACTION)) {
     STransAction *a = taosArrayGet(undo ? tx->undoActions : tx->redoActions, tx->actionPos);
-    if (a && a->msgType == rpc->msgType && a->pCont && a->contLen == rpc->contLen &&
+    if (a && (!undo || (a->msgSent && !a->msgReceived && !a->endTime)) &&
+        a->msgType == rpc->msgType && a->pCont && a->contLen == rpc->contLen &&
         memcmp(a->pCont, rpc->pCont, a->contLen) == 0) {
       created = tx->createdTime;
+      pos = tx->actionPos;
+      if (phase == HANDOFF_UNDO_CHECK_STAGED) prepareFailed = reloadPreparationFailed(tx);
       tstrncpy(name, tx->stbname, sizeof(name));
       code = 0;
     }
@@ -1101,18 +1724,99 @@ static int32_t processHandoff(SRpcMsg *rpc) {
   }
 
   bool waitingForSource = false;
-  code = stream->pCreate->streamId == p.streamId
-             ? advanceHandoff(mnode, stream, phase, ntohl(header[2]), p, &waitingForSource)
-             : TSDB_CODE_MND_STREAM_NOT_EXIST;
+  SReloadWait wait = {.node = ntohl(header[2]), .expected = p.version, .taskId = p.taskId, .seriousId = p.seriousId};
+  bool stopping = phase == HANDOFF_UNDO_START && atomic_load_8(&tx->reloadStopRequested);
+  if (stream->pCreate->streamId != p.streamId)
+    code = TSDB_CODE_MND_STREAM_NOT_EXIST;
+  else if (phase == HANDOFF_PREPARE)
+    code = checkReloadCandidate(mnode, tx, wait.node, p, true);
+  else if (stopping) {
+    code = msmSwitchReloadTasks(mnode, stream, &p, MST_RELOAD_RELEASE);
+    if (!code || code == TSDB_CODE_NOT_FOUND)
+      code = finishReloadRecoveryStopped(mnode, tx, stream, wait.node, p, &wait);
+  } else {
+    code = advanceHandoff(mnode, stream, prepareFailed ? HANDOFF_UNDO_CHECK : phase, wait.node, p,
+                          reloadCandidate(tx) != NULL, &waitingForSource, &wait);
+  }
+  if (!code && (phase == HANDOFF_ARM || phase == HANDOFF_ARM_STAGED)) {
+    code = checkReloadCandidate(mnode, tx, wait.node, p, false);
+    if (code) {
+      wait.localWait = "candidate checkpoint validation failed before STOP";
+      wait.error = code;
+    } else {
+      wait.restored = p.version;
+    }
+  }
+  char message[sizeof(stream->reloadMessage)] = {0};
+  (void)taosThreadMutexLock(&tx->mutex);
+  if (tx->actionPos == pos && tx->stage == (undo ? TRN_STAGE_UNDO_ACTION : TRN_STAGE_REDO_ACTION)) {
+    if (undo) {
+      STransAction *action = taosArrayGet(tx->undoActions, pos);
+      action->endTime = taosGetTimestampMs();
+    }
+    if (stopping) tx->reloadStopReady = wait.persistStop;
+    if (!code && phase == HANDOFF_UNDO_START && atomic_load_8(&tx->reloadStopRequested)) {
+      if (stopping)
+        atomic_store_8(&tx->reloadSafeStopped, 1);
+      else
+        code = TSDB_CODE_MND_TRANS_CONFLICT;  // A recovery confirmation raced the stop intent.
+    }
+    if (!tx->reloadWaitSince || tx->reloadWaitStage != tx->stage || tx->reloadWaitAction != pos) {
+      tx->reloadWaitSince = taosGetTimestampMs();
+      tx->reloadWaitTaskError = 0;
+      tx->reloadWaitLogAt = 0;
+      tx->reloadWaitLogPending = true;
+    }
+    tx->reloadWaitStage = tx->stage;
+    tx->reloadWaitAction = pos;
+    char detail[sizeof(tx->reloadWaitInfo)];
+    if (wait.taskError) tx->reloadWaitTaskError = wait.taskError;
+    int32_t taskError = code ? tx->reloadWaitTaskError : 0;
+    int32_t length = snprintf(detail, sizeof(detail), "snode=%d expected=%d restored=%d %s", wait.node, wait.expected,
+                              wait.restored, handoffWaitReason(&wait, code));
+    if (taskError && length >= 0 && (size_t)length < sizeof(detail)) {
+      length += snprintf(detail + length, sizeof(detail) - length, " last task error:0x%x(%s)", taskError & 0xffff,
+                         tstrerror(taskError));
+    }
+    if (length >= 0 && (size_t)length < sizeof(detail)) {
+      snprintf(detail + length, sizeof(detail) - length, " task_id=%" PRIx64 " serious_id=%" PRIx64 " raw=0x%x",
+               (uint64_t)wait.taskId, (uint64_t)wait.seriousId, (wait.error ? wait.error : code) & 0xffff);
+    }
+    if (code) {
+      snprintf(message, sizeof(message), "%s %d: %s, %s", undo ? "reload rollback" : "reload", tx->id,
+               handoffPhaseName(phase), handoffWaitReason(&wait, code));
+    }
+    if (strcmp(tx->reloadWaitInfo, detail)) {
+      tstrncpy(tx->reloadWaitInfo, detail, sizeof(tx->reloadWaitInfo));
+      tx->reloadWaitLogPending = true;
+    }
+    if (tx->reloadWaitLogPending) {
+      int64_t now = taosGetMonoTimestampMs();
+      bool failed = !undo && (code != TSDB_CODE_MND_TRANS_CONFLICT ||
+                              taosGetTimestampMs() - created > MND_RELOAD_FORWARD_WAIT_MS);
+      if (!code || failed || !tx->reloadWaitLogAt || now - tx->reloadWaitLogAt >= 5000) {
+        mInfo("trans:%d, stream:%s id:0x%" PRIx64 " %s, %s", tx->id, name, (uint64_t)p.streamId,
+              handoffPhaseName(phase), detail);
+        tx->reloadWaitLogAt = now;
+        tx->reloadWaitLogPending = false;
+      }
+    }
+  }
+  (void)taosThreadMutexUnlock(&tx->mutex);
   // The rollback decision has already been replicated. Release the batch from this failed step
   // while this child still owns the recovery and conflicts for the stream.
   if (waitingForSource && tx->originRpcType == TDMT_MND_RELOAD_STREAM_STEP)
     atomic_store_32(&tx->reloadUndoSourceError, code);
   mndReleaseTrans(mnode, tx);
   // An offline or stalled candidate must roll back. Undo keeps retrying until the old deployment can run.
-  if (!undo && code == TSDB_CODE_MND_TRANS_CONFLICT && taosGetTimestampMs() - created > 120000)
+  if (!undo && code == TSDB_CODE_MND_TRANS_CONFLICT && taosGetTimestampMs() - created > MND_RELOAD_FORWARD_WAIT_MS)
     code = TSDB_CODE_TIMEOUT_ERROR;
-  if (phase == HANDOFF_UNDO_START && !code) setReloadMessage(stream, "last reload failed: old plan running", NULL);
+  if (message[0]) setReloadMessage(stream, message, NULL);
+  if (phase == HANDOFF_UNDO_START && !code) {
+    const char *state = stopping ? "last reload failed: old plan safely stopped; use START STREAM"
+                                 : "last reload failed: old plan running";
+    setReloadMessage(stream, state, NULL);
+  }
   mndReleaseStream(mnode, stream);
   return code;
 }
@@ -1165,6 +1869,12 @@ static int32_t reloadOne(SRpcMsg *rpc, SUserObj *user, char *name, const SReload
   if (code) goto end;
   int32_t version = 0;
   if (online) {
+    setReloadMessage(stream, "reload: checking candidate deployment", step);
+    code = mndStreamCheckReloadDeployment(mnode, stream, &plan, trans);
+    if (code) {
+      snprintf(detail, capacity, "cannot prepare candidate deployment: %s", tstrerror(code));
+      goto end;
+    }
     setReloadMessage(stream, "reload: preparing online handoff", step);
     code = buildOnlineReload(mnode, stream, &plan, trans, step ? step->operation : 0, detail, capacity, &reservation);
     goto prepare;
@@ -1298,6 +2008,15 @@ int32_t mndRecordReloadStepResult(STransAction *action, const SRpcMsg *rsp) {
   return 0;
 }
 
+// Only cancellation before dispatch has an empty cancellation receipt. A child
+// that actually ran always reports its outcome, including cancellation during undo.
+bool mndReloadStepWasSkipped(const STransAction *action) {
+  const SReloadReceipt *receipt = actionReceipt(action);
+  if (!receipt || receipt->message[0]) return false;
+  int32_t cancelled = htonl(TSDB_CODE_STREAM_EXEC_CANCELLED);
+  return memcmp(receipt->code, &cancelled, sizeof(cancelled)) == 0;
+}
+
 void mndCopyReloadStepResult(STransAction *old, const STransAction *next) {
   SReloadReceipt *dst = actionReceipt(old);
   SReloadReceipt *src = actionReceipt(next);
@@ -1309,18 +2028,34 @@ int32_t mndGetReloadStepFailure(STrans *trans, bool *rollbackPending) {
   *rollbackPending = false;
   if (error) return error;
   error = atomic_load_32(&trans->reloadUndoSourceError);
+  if (!error && trans->stage == TRN_STAGE_UNDO_ACTION && trans->policy == TRN_POLICY_ROLLBACK &&
+      (trans->originRpcType == TDMT_MND_RELOAD_STREAM || trans->originRpcType == TDMT_MND_RELOAD_STREAM_STEP)) {
+    int64_t rollbackAt = atomic_load_64(&trans->reloadRollbackAt);
+    if (!rollbackAt && trans->createdTime > 0) rollbackAt = trans->createdTime + MND_RELOAD_FORWARD_WAIT_MS;  // in-flight transactions from an older binary
+    if (rollbackAt && taosGetTimestampMs() - rollbackAt >= MND_RELOAD_ROLLBACK_REPLY_MS) {
+      error = atomic_load_8(&trans->reloadCancelRequested) ? TSDB_CODE_STREAM_EXEC_CANCELLED : TSDB_CODE_TIMEOUT_ERROR;
+      for (int32_t i = 0; i < taosArrayGetSize(trans->redoActions); ++i) {
+        const STransAction *action = taosArrayGet(trans->redoActions, i);
+        if (action->errCode && action->errCode != action->acceptableCode &&
+            action->errCode != TSDB_CODE_ACTION_IN_PROGRESS) {
+          error = action->errCode;
+          break;
+        }
+      }
+    }
+  }
   *rollbackPending = error != 0;
   return error;
 }
 
-int32_t mndBuildReloadStepFailure(int32_t error, bool rollbackPending, SRpcMsg *rsp) {
+int32_t mndBuildReloadStepFailure(int32_t error, bool rollbackPending, bool safeStopped, SRpcMsg *rsp) {
   SReloadReceipt *receipt = rpcMallocCont(sizeof(*receipt));
   if (!receipt) return terrno;
   memset(receipt, 0, sizeof(*receipt));
   int32_t network = htonl(error);
   memcpy(receipt->code, &network, sizeof(network));
-  const char *status = rollbackPending ? "rollback pending, waiting for the old sNode's freeze receipt"
-                                       : "old plan running";
+  const char *status = rollbackPending ? "rollback pending, old plan recovery unconfirmed"
+                                       : (safeStopped ? "old plan safely stopped" : "old plan running");
   snprintf(receipt->message, sizeof(receipt->message), "online reload failed, %s: %s", status, tstrerror(error));
   rsp->pCont = receipt;
   rsp->contLen = sizeof(*receipt);
@@ -1333,7 +2068,7 @@ static int32_t completeStep(SRpcMsg *rpc, int32_t code, const char *message) {
   memset(receipt, 0, sizeof(*receipt));
   int32_t networkCode = htonl(code);
   memcpy(receipt->code, &networkCode, sizeof(networkCode));
-  tstrncpy(receipt->message, message[0] ? message : tstrerror(code), sizeof(receipt->message));
+  if (message) tstrncpy(receipt->message, message[0] ? message : tstrerror(code), sizeof(receipt->message));
   rpc->info.rsp = receipt;
   rpc->info.rspLen = sizeof(*receipt);
   return 0;
@@ -1369,6 +2104,8 @@ bool mndReloadStepNeedsReceipt(SMnode *mnode, const STrans *child) {
 typedef struct {
   bool    found;
   bool    rollbackPending;
+  bool    safeStopped;
+  int32_t childId;
   int32_t error;
 } SReloadStepReplay;
 
@@ -1379,24 +2116,62 @@ static bool findPendingReloadChild(SMnode *mnode, void *obj, void *arg, void *re
   SReloadStepReplay *replay = result;
   if (matchesReloadStep(child, step)) {
     replay->found = true;
+    replay->childId = child->id;
     replay->error = mndGetReloadStepFailure(child, &replay->rollbackPending);
+    replay->safeStopped = atomic_load_8(&child->reloadSafeStopped);
     return false;
   }
   return true;
 }
 
-static bool resolveReloadReplay(SRpcMsg *rpc, SReloadStep *step, int32_t *code) {
+static int32_t requestReloadChildCancel(SMnode *mnode, int32_t childId) {
+  STrans *child = mndAcquireTrans(mnode, childId);
+  if (!child) return 0;
+  int32_t code = mndRequestReloadCancel(mnode, child);
+  mndReleaseTrans(mnode, child);
+  return code == TSDB_CODE_MND_TRANS_INVALID_STAGE ? 0 : code;
+}
+
+void mndCancelReloadBatchChild(SMnode *mnode, STrans *parent) {
+  if (!atomic_load_8(&parent->reloadCancelRequested)) return;
+  SReloadStep step = {0};
+  (void)taosThreadMutexLock(&parent->mutex);
+  sdbReadLock(mnode->pSdb, SDB_TRANS);
+  int32_t pos = parent->appliedReloadStep;
+  const STransAction *action =
+      pos >= 0 && pos < taosArrayGetSize(parent->redoActions) ? taosArrayGet(parent->redoActions, pos) : NULL;
+  bool hasStep = actionReceipt(action) && !decodeStep(action->pCont, action->contLen, &step);
+  sdbUnLock(mnode->pSdb, SDB_TRANS);
+  (void)taosThreadMutexUnlock(&parent->mutex);
+  if (!hasStep) return;
+
+  // An accepted child keeps the parent's RPC open. Cancel it directly rather
+  // than waiting for the step RPC to time out and get delivered again.
+  SReloadStepReplay replay = {0};
+  sdbTraverse(mnode->pSdb, SDB_TRANS, findPendingReloadChild, &step, &replay, NULL);
+  if (replay.found && !replay.error) {
+    int32_t code = requestReloadChildCancel(mnode, replay.childId);
+    if (code) mWarn("trans:%d, could not request cancellation of child %d since %s",
+                    parent->id, replay.childId, tstrerror(code));
+  }
+}
+
+static bool resolveReloadReplay(SRpcMsg *rpc, SReloadStep *step, bool cancel, int32_t *code) {
   SMnode *mnode = rpc->info.node;
   SReloadStepReplay replay = {0};
   sdbTraverse(mnode->pSdb, SDB_TRANS, findPendingReloadChild, step, &replay, NULL);
   if (replay.found) {
     if (replay.error) {
       SRpcMsg rsp = {0};
-      *code = mndBuildReloadStepFailure(replay.error, replay.rollbackPending, &rsp);
+      *code = mndBuildReloadStepFailure(replay.error, replay.rollbackPending, replay.safeStopped, &rsp);
       rpc->info.rsp = rsp.pCont;
       rpc->info.rspLen = rsp.contLen;
     } else {
       *code = TSDB_CODE_MND_TRANS_CONFLICT;
+      if (cancel) {
+        int32_t cancelCode = requestReloadChildCancel(mnode, replay.childId);
+        if (cancelCode) *code = cancelCode;
+      }
     }
     return true;
   }
@@ -1428,12 +2203,14 @@ static int32_t processReloadStreamStep(SRpcMsg *rpc) {
         memcmp(action->pCont, rpc->pCont, action->contLen - sizeof(SReloadReceipt)) == 0)
       code = 0;
   }
+  bool cancel = atomic_load_8(&parent->reloadCancelRequested);
   (void)taosThreadMutexUnlock(&parent->mutex);
   mndReleaseTrans(mnode, parent);
   if (code) return code;
 
   // A child already submitted by this batch must settle even if authorization has since changed.
-  if (resolveReloadReplay(rpc, &step, &code)) return code;
+  if (resolveReloadReplay(rpc, &step, cancel, &code)) return code;
+  if (cancel) return completeStep(rpc, TSDB_CODE_STREAM_EXEC_CANCELLED, NULL);
   char      detail[TSDB_RESERVE_VALUE_LEN] = {0};
   SUserObj *user = NULL;
   code = mndAcquireUser(mnode, step.user, &user);
@@ -1475,7 +2252,7 @@ static int32_t processReloadStreamStep(SRpcMsg *rpc) {
   // lastReloadOperation; a business receipt would permanently advance the action.
   if (code == TSDB_CODE_ACTION_IN_PROGRESS || (code && syncStarted)) return code;
   // The previous proposal may have become visible during authorization, compilation or conflict checking.
-  if (code && resolveReloadReplay(rpc, &step, &code)) return code;
+  if (code && resolveReloadReplay(rpc, &step, false, &code)) return code;
   return completeStep(rpc, code, detail);
 }
 
@@ -1499,6 +2276,22 @@ void mndLogReloadStepResult(const STrans *trans, const STransAction *action) {
           trans->mTraceId, trans->id, mndGetDbStr(step.target.name), step.target.streamId, step.index + 1,
           step.total);
   }
+}
+
+void mndLogReloadBatchSummary(const STrans *tx, int32_t accounted) {
+  int32_t total = taosArrayGetSize(tx->redoActions);
+  if (accounted < 0 || accounted > total) return;
+  int32_t succeeded = 0;
+  // Read durable receipts only at the terminal step. A leader change loses no counters.
+  for (int32_t i = 0; i < accounted; ++i) {
+    const SReloadReceipt *receipt = actionReceipt(taosArrayGet(tx->redoActions, i));
+    int32_t code = TSDB_CODE_MND_TRANS_UNKNOW_ERROR;
+    if (receipt) memcpy(&code, receipt->code, sizeof(code));
+    if (!code) ++succeeded;
+  }
+  mInfo("trans:%d, reload batch summary, db:%s total:%d succeeded:%d failed:%d skipped:%d elapsed:%" PRId64 "ms",
+        tx->id, tx->dbname, total, succeeded, accounted - succeeded, total - accounted,
+        taosGetTimestampMs() - tx->createdTime);
 }
 
 static int32_t processReloadStream(SRpcMsg *rpc) {

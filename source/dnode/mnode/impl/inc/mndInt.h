@@ -214,6 +214,7 @@ typedef struct SMnode {
   SQHandle      *pQuery;
   SHashObj      *infosMeta;
   SHashObj      *perfsMeta;
+  SHashObj      *pendingReloadUndo;  // Local RPC ids queued or executing on the handoff worker.
   SWal          *pWal;
   SShowMgmt      showMgmt;
   SProfileMgmt   profileMgmt;

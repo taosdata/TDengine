@@ -267,8 +267,26 @@ typedef struct {
   int32_t       actionPos;
   // Runtime mirrors of replicated reload progress. actionPos advances before its Raft proposal returns.
   int32_t       appliedReloadStep;
+  int32_t       loggedReloadStep;     // Local cursor, so a new leader can re-emit the latest durable result.
+  int32_t       reloadBatchAccounted; // Persisted number of dispatched steps when cancellation skips the tail.
   int32_t       appliedReloadUndoError;
   bool          appliedReloadStartBlocked;
+  int8_t        reloadCancelRequested;
+  int8_t        reloadStopRequested;
+  int8_t        reloadSafeStopped;
+  bool          reloadStopReady;  // Local drain acknowledgement consumed by the write worker.
+  int8_t        reloadApplyStop;  // Control record only.
+  int64_t       reloadUndoMsgId;  // Local RPC attempt, protected by the transaction mutex.
+  int64_t       reloadRollbackAt;
+  int64_t       reloadSnodeVersion;
+  int64_t       reloadDnodeVersion;
+  int32_t       reloadWaitAction;
+  ETrnStage     reloadWaitStage;
+  int64_t       reloadWaitSince;
+  int64_t       reloadWaitLogAt;
+  bool          reloadWaitLogPending;
+  char          reloadWaitInfo[280];
+  int32_t       reloadWaitTaskError;
   int32_t       reloadUndoSourceError;  // Local failure to read the old Trigger's freeze receipt.
   SArray*       prepareActions;
   SArray*       redoActions;

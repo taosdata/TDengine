@@ -9822,6 +9822,7 @@ TEST_F(StreamNestedRecoveryTest, WalCheckRetryRetainsMetadataAndExpiredPageResee
   EXPECT_EQ(cursor, progress->lastScanVer);
   // Re-delivery of the old failure cannot release or retry the held META a second time.
   ASSERT_EQ(0, stTriggerTaskProcessRsp(&harness.task()->task, &reply, &errorTaskId));
+  harness.task()->reloadFreezeUntilNs = taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC;
   progress->timeAlignWalCheck.retryAt = ctx->timeAlignWalCheckRetryAt = 1;
   ASSERT_EQ(0, harness.dispatchSerializedRealtimeStartCode());
   EXPECT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_WAL_CHECK));
@@ -22475,7 +22476,7 @@ TEST_F(StreamHistoryBatchTest, VtableRetryDoesNotRepeatPendingGroupColumnPull) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondCalcAttempt(0, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY));
 
   ScopedNestedHistoryTimerTask timerTask(harness.task());
-  clockStub.set(streamAcquireTask, captureNestedHistoryTimerAcquire);
+  clockStub.set(streamAcquireTaskForReload, captureNestedHistoryTimerAcquire);
   clockStub.set(streamReleaseTask, captureNestedHistoryTimerRelease);
   clockStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -24725,7 +24726,7 @@ TEST_F(StreamNestedHistoryVirtualTest, NotReadyHistoryDataRestartsAfterBindingAc
   ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
   ScopedNestedHistoryTimerTask timerTask(harness.task());
   Stub timerStub;
-  timerStub.set(streamAcquireTask, captureNestedHistoryTimerAcquire);
+  timerStub.set(streamAcquireTaskForReload, captureNestedHistoryTimerAcquire);
   timerStub.set(streamReleaseTask, captureNestedHistoryTimerRelease);
   timerStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   auto* retryNode = TD_DLIST_HEAD(&harness.historyContext()->retryPullReqs);
@@ -25091,7 +25092,7 @@ TEST_F(StreamNestedHistoryVirtualTest, FailedBindingDispatchKeepsWalBatchUntilTi
   EXPECT_EQ(nullptr, harness.findPullForReader(STRIGGER_PULL_WAL_DATA_NEW, session, reader));
   ScopedNestedHistoryTimerTask timerTask(harness.task());
   Stub timerStub;
-  timerStub.set(streamAcquireTask, captureNestedHistoryTimerAcquire);
+  timerStub.set(streamAcquireTaskForReload, captureNestedHistoryTimerAcquire);
   timerStub.set(streamReleaseTask, captureNestedHistoryTimerRelease);
   timerStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -31225,9 +31226,13 @@ TEST_F(StreamNestedRealtimeTest, LegacyPendingBatchWithoutLowLatencyWaitsForDead
 
   const int64_t expiredNow = firstDeadline + NANOSECOND_PER_MSEC;
   resetRealtimePipelineTurnClock(expiredNow, NANOSECOND_PER_MSEC, expiredNow);
+  // The pending batch must run, but its expired deadline must not restart WAL polling.
+  harness.task()->reloadFreezeUntilNs = expiredNow + 3 * NANOSECOND_PER_SEC;
   ASSERT_TRUE(harness.feedRows({4000}, {4}));
   EXPECT_EQ(1, harness.calcSendCount());
   EXPECT_NE(nullptr, harness.capturedCalc());
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_DATA_NEW));
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
 }
 
 TEST_F(StreamNestedRealtimeTest, LegacyPendingBatchKeepsEarliestDeadline) {
@@ -32517,7 +32522,7 @@ TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeSameGroupRunsConcurrentlyWithoutTr
 }
 
 static void capturePartitionRetryTimer(Stub& clock) {
-  clock.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  clock.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   clock.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   clock.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -32846,7 +32851,7 @@ TEST(StreamStateWalCheckpointTest, FailedInitialTimerDispatchKeepsPreviousCut) {
     const int syncs = checkpoint.probe().syncs;
 
     // Keep A in flight while the checkpoint timer flushes B for the first time.
-    timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+    timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
     timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
     timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
     ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -32915,7 +32920,7 @@ TEST_F(StreamTriggerTaskTest, AutomaticRealtimeVtableRedeployRetriesWithoutDupli
                                                                     RealtimePipelineHarness::kGid, &dropRequest));
   EXPECT_EQ(nullptr, dropRequest);
   destroyPoolDropRequest(&dropRequest);
-  clockStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  clockStub.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   clockStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   clockStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33087,7 +33092,7 @@ TEST_F(StreamTriggerTaskTest, VtableRetryKeepsPeriodPollingAndDedicatedWake) {
   harness.task()->interval.slidingUnit = 's';
   harness.task()->interval.precision = TSDB_TIME_PRECISION_NANO;
   harness.retainCalcAttempts();
-  clockStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  clockStub.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   clockStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   clockStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33198,7 +33203,7 @@ TEST(StreamStateWalCheckpointTest, SlowMaxDelayRepliesLetWalResume) {
     ScopedWalCheckpointClock clock;
     Stub                     timer;
     ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock, true, 4));
-    timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+    timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
     timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
     timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
     ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33283,7 +33288,7 @@ TEST(StreamStateWalCheckpointTest, EarlyCheckpointCompletionCancelsPendingWakes)
   ScopedWalCheckpointClock clock;
   Stub                     timer;
   ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock));
-  timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33316,7 +33321,7 @@ TEST(StreamStateWalCheckpointTest, CancelledCheckpointWakeIsNotRequeuedAfterDeli
   ScopedWalCheckpointClock clock;
   Stub                     timer;
   ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock));
-  timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   h.task()->maxDelayNs = 31 * NANOSECOND_PER_MINUTE;
@@ -33350,7 +33355,7 @@ TEST(StreamStateWalCheckpointTest, QueuedCheckpointWakeExpiresAfterFinalAck) {
     Stub                         timer;
     ScopedStreamBatchRequestWait batchWait(1000);
     ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock, false));
-    timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+    timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
     timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
     timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
     ScopedCheckpointGenerationProbe checkpoint;
@@ -33404,7 +33409,7 @@ TEST(StreamStateWalCheckpointTest, ResumesOverdueWindowAfterAnotherSessionReturn
   ScopedWalCheckpointClock clock;
   Stub                     timer;
   ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock));
-  timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33475,7 +33480,7 @@ TEST(StreamStateWalCheckpointTest, FailedWriteAdmitsHistoryAndRetriesOnMonotonic
   EXPECT_TRUE(foundHistory);
   EXPECT_EQ(0, h.pendingPullCount(STRIGGER_PULL_WAL_META_DATA_NEW));
 
-  timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   const int64_t wall = clock.wallNs - 10 * NANOSECOND_PER_MINUTE;
@@ -35023,6 +35028,26 @@ static void expectOverlapDelayedParams(const SSTriggerCalcRequest* pRequest) {
   EXPECT_EQ(1, secondLeafCount);
 }
 
+TEST_F(StreamNestedRealtimeTest, ReloadPauseFinishesCurrentWalBatchBeforeFetchingMoreMetadata) {
+  RealtimePipelineHarness harness;
+  harness.setDeployWatermark(10);
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityCount));
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+
+  // A full page from an earlier Reader requested another META pass. The last
+  // Reader completes the batch while the coordinator is waiting for a checkpoint.
+  harness.context()->continueToFetch = true;
+  harness.task()->reloadFreezeUntilNs = taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC;
+  ASSERT_TRUE(harness.feedRows({100, 1000}, {1, 1}));
+  EXPECT_FALSE(harness.context()->continueToFetch);
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+  ASSERT_TRUE(harness.respondWalDataNoData(2));
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+}
+
 TEST_F(StreamNestedRealtimeTest, CountContinuesAfterWalDataWasReclaimed) {
   RealtimePipelineHarness harness;
   harness.setDeployWatermark(10);  // Exercise separate META and DATA requests.
@@ -35075,6 +35100,37 @@ TEST_F(StreamNestedRealtimeTest, CountContinuesAfterWalDataWasReclaimed) {
       EXPECT_GT(meta->ver, 2);
     }
   }
+}
+
+TEST_F(StreamNestedRealtimeTest, ReloadDefersFreezeUntilAlignedCountValidationCompletes) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityCount, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE));
+  auto* task = harness.task();
+  task->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  task->task.nodeId = 1;
+  task->windowCount = 1;
+  task->windowSliding = 1;
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3}}));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE));
+  SStreamReloadProbe probe{};
+  probe.mode = STREAM_RELOAD_ARM;
+  probe.operation = 11;
+  probe.version = task->checkpointVersion + 1;
+  task->reloadObservedOperation = probe.operation;
+  task->reloadObservedUntilNs = taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC;
+  int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  task->task.entryLock = 1;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(task, &probe, &wait));
+  task->task.entryLock = 0;
+  EXPECT_EQ(STREAM_RELOAD_WAIT_WAL_REPLY, wait);
+  EXPECT_EQ(0, task->reloadHandoffOperation);
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  EXPECT_EQ(0U, harness.context()->timeAlignValidation.operation);
+  EXPECT_EQ(1, harness.calcSendCount());
 }
 
 TEST_F(StreamNestedRealtimeTest, CountAdapterConsumesOrderedInputWithoutOverridingDisorderAdmission) {
@@ -41691,18 +41747,46 @@ TEST(StreamTriggerAlignedCheckpointTest, OrdinaryCutSurvivesRestartAndReaderRetr
   }
 }
 
+struct ScopedTriggerCheckpointDirectory {
+  std::string previous = tsDataDir;
+  char        path[PATH_MAX] = {};
+  bool        previousKeyCheck = tsSkipKeyCheckMode;
+  ~ScopedTriggerCheckpointDirectory() {
+    tstrncpy(tsDataDir, previous.c_str(), TD_PATH_MAX);
+    tsSkipKeyCheckMode = previousKeyCheck;
+    taosRemoveDir(path);
+  }
+};
+
+TEST(StreamReloadTriggerTest, ClosedProbeHonorsDurableThawAfterLostReply) {
+  ScopedTriggerCheckpointDirectory directory;
+  taosGetTmpfilePath(tsTempDir, "reload-thaw", directory.path);
+  ASSERT_EQ(0, taosMulMkDir((std::string(directory.path) + TD_DIRSEP + "snode").c_str()));
+  tstrncpy(tsDataDir, directory.path, TD_PATH_MAX);
+  tsSkipKeyCheckMode = true;
+  SStreamReloadProbe decision{};
+  decision.streamId = 0x1357531;
+  decision.taskId = 11;
+  decision.seriousId = 12;
+  decision.transaction = 13;
+  decision.operation = 14;
+  decision.version = 15;
+  decision.mode = STREAM_RELOAD_ARM;
+  ASSERT_EQ(0, streamSaveReloadReceipt(&decision));
+  SStreamReloadProbe probe = decision;
+  probe.mode = STREAM_RELOAD_CLOSED;
+  int32_t version = 0;
+  ASSERT_EQ(0, streamProbeReloadTrigger(&probe, &version));
+  EXPECT_EQ(decision.version, version);
+  decision.mode = STREAM_RELOAD_THAW;
+  ASSERT_EQ(0, streamSaveReloadReceipt(&decision));
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, streamProbeReloadTrigger(&probe, &version));
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, streamProbeReloadTrigger(&probe, &version));
+}
+
 TEST_F(StreamNestedRecoveryTest, ClosingPendingBoundRestoresOnlyTheCompletedWalCursor) {
   using H = RealtimePipelineHarness;
-  struct CheckpointDirectory {
-    std::string previous = tsDataDir;
-    char        path[PATH_MAX] = {};
-    bool        previousKeyCheck = tsSkipKeyCheckMode;
-    ~CheckpointDirectory() {
-      tstrncpy(tsDataDir, previous.c_str(), TD_PATH_MAX);
-      tsSkipKeyCheckMode = previousKeyCheck;
-      taosRemoveDir(path);
-    }
-  } directory;
+  ScopedTriggerCheckpointDirectory directory;
   taosGetTmpfilePath(tsTempDir, "closing-bound", directory.path);
   ASSERT_EQ(0, taosMulMkDir((std::string(directory.path) + TD_DIRSEP + "snode").c_str()));
   tstrncpy(tsDataDir, directory.path, TD_PATH_MAX);
@@ -41905,9 +41989,65 @@ TEST(StreamTriggerExternalCheckpointTest, RunningOrdinaryCalculationDefersHandof
   EXPECT_GT(len, 0);
   EXPECT_TRUE(stTriggerTestHandoffCheckpointDeferred(&fixture.task));
   EXPECT_EQ(0, atomic_load_32(&fixture.task.checkpointVersion));
+
+  fixture.context.sessionId = sessionId;
+  fixture.context.haveReadCheckpoint = true;
+  fixture.task.reloadCheckpointRead = 1;
+  fixture.task.task.entryLock = 1;
+  fixture.task.reloadCheckpointVersion = 5;
+  fixture.task.checkpointVersion = 5;
+  SStreamReloadProbe probe{};
+  probe.operation = 101;
+  probe.mode = STREAM_RELOAD_ARM;
+  probe.version = 6;
+  fixture.task.reloadObservedOperation = probe.operation;
+  fixture.task.reloadObservedUntilNs = taosGetMonoTimestampNs() + NANOSECOND_PER_SEC;
+  int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&fixture.task, &probe, &wait));
+  EXPECT_EQ(STREAM_RELOAD_WAIT_CHECKPOINT_DRAIN, wait);
+  EXPECT_EQ(fixture.task.reloadObservedUntilNs, fixture.task.reloadFreezeUntilNs);
+  fixture.task.reloadObservedOperation = 0;
+  fixture.task.reloadFreezeUntilNs = 0;
+  probe.mode = STREAM_RELOAD_DRAIN_CANDIDATE;
+  probe.version = 5;
+  wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  int64_t before = taosGetMonoTimestampNs();
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&fixture.task, &probe, &wait));
+  EXPECT_EQ(STREAM_RELOAD_WAIT_CHECKPOINT_DRAIN, wait);
+  EXPECT_GT(fixture.task.reloadFreezeUntilNs, before);
+  EXPECT_LE(fixture.task.reloadFreezeUntilNs, taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC);
+  int64_t until = fixture.task.reloadFreezeUntilNs;
+  wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&fixture.task, &probe, &wait));
+  EXPECT_EQ(until, fixture.task.reloadFreezeUntilNs);
+  EXPECT_EQ(0, fixture.task.reloadHandoffOperation);
+  EXPECT_EQ(5, atomic_load_32(&fixture.task.checkpointVersion));
+  fixture.task.reloadFreezeUntilNs = 0;
+  fixture.task.task.entryLock = 2;
+  ++probe.version;
+  wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&fixture.task, &probe, &wait));
+  EXPECT_EQ(0, fixture.task.reloadFreezeUntilNs);
+  fixture.task.task.entryLock = 0;
   tSimpleHashCleanup(fixture.task.pSessionRunning);
   fixture.task.pSessionRunning = nullptr;
   destroyExternalCheckpointFixture(&fixture);
+}
+
+TEST(StreamTriggerExternalCheckpointTest, ReadOnlyRecoveryDrainsWithoutAdvancingTheCheckpoint) {
+  SStreamTriggerTask task{};
+  task.task.entryLock = 1;
+  task.reloadCheckpointRead = 1;
+  task.reloadStandby = 1;
+  task.reloadCheckpointVersion = task.checkpointVersion = 5;
+  SStreamReloadProbe probe{};
+  probe.mode = STREAM_RELOAD_DRAIN_CANDIDATE;
+  probe.version = 5;
+  probe.operation = 101;
+  int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  EXPECT_EQ(0, stTriggerTestFreezeReload(&task, &probe, &wait));
+  EXPECT_EQ(probe.operation, task.reloadHandoffOperation);
+  EXPECT_EQ(5, task.checkpointVersion);
 }
 
 TEST(StreamTriggerExternalCheckpointTest, SkippedSecondEncodeClearsPreviousLength) {
@@ -45282,6 +45422,52 @@ static int32_t waitForFirstGroupSeed(SStreamTriggerTask*, int64_t, int64_t gid, 
   *generation = 1;
   *waiting = gid == 43;
   return 0;
+}
+
+TEST_F(StreamTriggerSparseVirtualSlidingTest, ReloadWaitsForAlignedSeedWithoutPendingWalPulls) {
+  SetRows({110, 120});
+  group_.gid = 43;
+  BeginVirtualTables();
+  AddVirtualTable(0, 0, 2);
+  group_.oldThreshold = 50;
+  SStreamTimeAlignSpec spec = {};
+  task_.pTimeAlign = &spec;
+  task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  admittedSeedGroups.clear();
+  stub_.set(stTriggerTaskAcquireTimeAlignSeed, waitForFirstGroupSeed);
+
+  ASSERT_EQ(0, StartCheck());
+  ASSERT_EQ(1, group_.seedAdmission.pending);
+  ASSERT_EQ(0, progress_->pendingPulls);
+  ASSERT_EQ(0U, context_.timeAlignValidation.operation);
+  SStreamReloadProbe probe{};
+  probe.mode = STREAM_RELOAD_ARM;
+  probe.operation = 11;
+  probe.version = task_.checkpointVersion + 1;
+  task_.reloadObservedOperation = probe.operation;
+  task_.reloadObservedUntilNs = taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC;
+  auto expectWaiting = [&]() {
+    int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+    task_.task.entryLock = 1;
+    EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&task_, &probe, &wait));
+    task_.task.entryLock = 0;
+    EXPECT_EQ(STREAM_RELOAD_WAIT_TIME_ALIGN_SEED, wait);
+    EXPECT_EQ(0, task_.reloadHandoffOperation);
+    EXPECT_EQ(probe.version - 1, task_.checkpointVersion);
+  };
+  expectWaiting();
+
+  // A merger can also wait for a seed after group admission.
+  --group_.seedAdmission.pending;
+  context_.timeAlignWaiting = true;
+  expectWaiting();
+
+  // Simulate the last reply. The current page must progress even during the pause.
+  context_.timeAlignWaiting = false;
+  EXPECT_EQ(0, StartCheck());
+  EXPECT_TRUE(group_.seedAdmission.ready);
+  EXPECT_EQ(STRIGGER_PULL_VTABLE_PSEUDO_COL, progress_->pullReq.base.type);
+  task_.pTimeAlign = nullptr;
 }
 
 TEST_F(StreamTriggerSparseVirtualSlidingTest, WaitingSeedLetsAnotherGroupAcquireTheBodyMerger) {
@@ -49073,7 +49259,7 @@ class StreamTriggerTaskManualRetryTest : public StreamTriggerRecalcBarrierTest {
   bool DriveWaitTimer() {
     if (gManualWaitCallback == nullptr) return false;
     gManualAcquiredTask = &task_.task;
-    stub_.set(streamAcquireTask, acquireManualTriggerTask);
+    stub_.set(streamAcquireTaskForReload, acquireManualTriggerTask);
     stub_.set(streamReleaseTask, releaseManualTriggerTask);
     PutToQueueFp previousPutToQueue = gStreamMgmt.msgCb.putToQueueFp;
     gStreamMgmt.msgCb.putToQueueFp = captureManualTriggerStart;
@@ -49908,6 +50094,129 @@ TEST_F(StreamTriggerTaskManualRetryIntegrationTest, ManualHistoryResendsTheSameR
   EXPECT_EQ(nullptr, context_.pManualRecalcRequest);
 }
 
+TEST_F(StreamTriggerTaskManualRetryIntegrationTest, ReloadPauseResumesIdleAlignedReaderAfterExpiry) {
+  gManualWallNs = taosGetTimestampNs();
+  gManualMonoNs = taosGetMonoTimestampNs();
+  stub_.set(taosClockGetTime, readManualClock);
+  task_.task.type = STREAM_TRIGGER_TASK;
+  task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  task_.reloadFreezeUntilNs = gManualMonoNs + 3 * NANOSECOND_PER_SEC;
+
+  // The old round completed and CLOSE woke the idle session during the pause.
+  realtime_.status = STRIGGER_CONTEXT_IDLE;
+  ASSERT_EQ(0, ProcessRealtimeStart());
+  EXPECT_EQ(0U, realtime_.timeAlignRound);
+  EXPECT_EQ(nullptr, gRecalcBarrierSendState.pullAhandle);
+  advanceManualClock(NANOSECOND_PER_SEC + NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  EXPECT_EQ(0U, realtime_.timeAlignRound);
+  advanceManualClock(2 * NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  EXPECT_NE(0U, realtime_.timeAlignRound);
+  EXPECT_NE(nullptr, gRecalcBarrierSendState.pullAhandle);
+}
+
+TEST(StreamReloadRecoveryTest, StandbyWaitsForLastDataPageAndExternalStateReplay) {
+  SStreamTriggerTask task{};
+  SSTriggerRealtimeContext context{};
+  task.pRealtimeContext = &context;
+  task.reloadStandby = 1;
+  context.pTask = &task;
+  context.haveReadCheckpoint = true;
+  SSTriggerRealtimeGroup group{};
+  TD_DLIST_APPEND(&context.groupsToCheck, &group);
+  EXPECT_FALSE(stTriggerTestReloadRecoveryComplete(&task));
+  TD_DLIST_POP(&context.groupsToCheck, &group);
+  context.metaPool.size = 1;  // Retained for %%trows until the candidate is allowed to dispatch.
+  EXPECT_TRUE(stTriggerTestReloadRecoveryComplete(&task));
+
+  task.triggerType = STREAM_TRIGGER_STATE;
+  task.stateStartTrueForInfo.count = 2;
+  task.stateStartTrueForInfo.trueForType = TRUE_FOR_COUNT_ONLY;
+  context.pReaderExtProgress = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  context.pGroups = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  auto *entry = &group;
+  int64_t id = 1;
+  ASSERT_EQ(0, tSimpleHashPut(context.pReaderExtProgress, &id, sizeof(id), &id, sizeof(id)));
+  ASSERT_EQ(0, tSimpleHashPut(context.pGroups, &id, sizeof(id), &entry, sizeof(entry)));
+  group.stateReplay.rows = 1;
+  EXPECT_FALSE(stTriggerTestReloadRecoveryComplete(&task));
+  group.stateReplayValidated = true;
+  EXPECT_TRUE(stTriggerTestReloadRecoveryComplete(&task));
+  tSimpleHashCleanup(context.pGroups);
+  tSimpleHashCleanup(context.pReaderExtProgress);
+}
+
+TEST_F(StreamTriggerTaskManualRetryIntegrationTest, ReloadThawReplacesLostHistoryWakeForManualRecalc) {
+  gManualWallNs = taosGetTimestampNs();
+  gManualMonoNs = taosGetMonoTimestampNs();
+  stub_.set(taosClockGetTime, readManualClock);
+  task_.task.type = STREAM_TRIGGER_TASK;
+  task_.task.status = STREAM_STATUS_RUNNING;
+  ASSERT_EQ(0, ProcessHistoryStart());
+  advanceManualClock(NANOSECOND_PER_SEC + NANOSECOND_PER_MSEC);
+  SStreamReloadProbe probe{};
+  probe.streamId = task_.task.streamId;
+  probe.taskId = task_.task.taskId;
+  probe.operation = 21;
+  probe.version = task_.checkpointVersion = 5;
+  probe.mode = STREAM_RELOAD_ARM;
+  auto* receipts = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, receipts);
+  ASSERT_EQ(0, taosHashPut(receipts, &probe.streamId, sizeof(probe.streamId), &probe, sizeof(probe)));
+  stub_.set(streamAcquireTaskForReload, acquireManualTriggerTask);
+  stub_.set(streamReleaseTask, releaseManualTriggerTask);
+  stub_.set(streamSaveReloadReceipt, +[](const SStreamReloadProbe*) -> int32_t { return 0; });
+  stub_.set(rpcSendRecvWithTimeout, +[](void*, SEpSet*, SRpcMsg* msg, SRpcMsg* rsp, int8_t*, int32_t) -> int32_t {
+    rpcFreeCont(msg->pCont);
+    rsp->contLen = sizeof(int32_t);
+    rsp->pCont = rpcMallocCont(rsp->contLen);
+    if (!rsp->pCont) return terrno;
+    *static_cast<int32_t*>(rsp->pCont) = htonl(5);
+    return 0;
+  });
+  auto savedCb = gStreamMgmt.msgCb;
+  auto savedGetMnode = gStreamMgmt.getMnode;
+  auto savedReceipts = gStreamMgmt.reloadReceipts;
+  gStreamMgmt.reloadReceipts = receipts;
+  gStreamMgmt.getMnode = +[](void*, SEpSet* eps) { eps->numOfEps = 1; };
+  gStreamMgmt.msgCb.clientRpc = &task_;
+  gStreamMgmt.msgCb.putToQueueFp = captureManualTriggerStart;
+  gManualAcquiredTask = &task_.task;
+  gManualWaitCallback(nullptr, nullptr);
+  EXPECT_NE(nullptr, gManualQueuedCtrl.pCont);
+  int64_t oldWake = task_.historyWakeId;
+  EXPECT_NE(0, oldWake);
+  task_.reloadHandoffOperation = probe.operation;
+  rpcFreeCont(gManualQueuedCtrl.pCont);  // Worker discarded the old HISTORY_WAKE while frozen.
+  gManualQueuedCtrl = {};
+  probe.mode = STREAM_RELOAD_THAW;
+  int32_t version = 0;
+  realtime_.timeAlignValidation.pending = 1;
+  EXPECT_EQ(TSDB_CODE_MND_STREAM_NOT_AVAILABLE, streamProbeReloadTrigger(&probe, &version));
+  EXPECT_EQ(probe.operation, task_.reloadHandoffOperation);
+  realtime_.timeAlignValidation.pending = 0;
+  EXPECT_EQ(0, streamProbeReloadTrigger(&probe, &version));
+  // The next PREPARE can fail before ARM. RESTORED must match the replicated STOP floor.
+  probe.mode = STREAM_RELOAD_RESTORED;
+  ++probe.operation;
+  EXPECT_EQ(0, streamProbeReloadTrigger(&probe, &version));
+  EXPECT_EQ(5, version);
+  gManualAcquiredTask = nullptr;
+  gStreamMgmt.msgCb = savedCb;
+  gStreamMgmt.getMnode = savedGetMnode;
+  gStreamMgmt.reloadReceipts = savedReceipts;
+  taosHashCleanup(receipts);
+  EXPECT_EQ(0, task_.reloadHandoffOperation);
+  EXPECT_NE(oldWake, task_.historyWakeId);
+  EXPECT_NE(0, task_.historyWakeId);
+  rpcFreeCont(gManualQueuedCtrl.pCont);  // Realtime START is driven by QueueManualRecalc.
+  gManualQueuedCtrl = {};
+  ASSERT_EQ(0, QueueManualRecalc(315));
+  ASSERT_TRUE(DriveWaitTimer());
+  EXPECT_NE(nullptr, context_.pManualRecalcRequest);
+}
+
 TEST_F(StreamTriggerTaskManualRetryIntegrationTest, HistoryGenericWaitCoalescesAndIgnoresConsumedControl) {
   gManualWallNs = taosGetTimestampNs();
   gManualMonoNs = taosGetMonoTimestampNs();
@@ -49917,7 +50226,7 @@ TEST_F(StreamTriggerTaskManualRetryIntegrationTest, HistoryGenericWaitCoalescesA
   advanceManualClock(NANOSECOND_PER_SEC + NANOSECOND_PER_MSEC);
 
   gManualAcquiredTask = &task_.task;
-  stub_.set(streamAcquireTask, acquireManualTriggerTask);
+  stub_.set(streamAcquireTaskForReload, acquireManualTriggerTask);
   stub_.set(streamReleaseTask, releaseManualTriggerTask);
   const auto previousPutToQueue = gStreamMgmt.msgCb.putToQueueFp;
   gStreamMgmt.msgCb.putToQueueFp = captureManualTriggerStart;
@@ -50125,7 +50434,7 @@ TEST(StreamHistoryMetadataValidation, IndependentRecalcRetirementsShareOneHistor
   EXPECT_EQ(nullptr, task->pRecalcContexts[0]);
   EXPECT_EQ(nullptr, task->pRecalcContexts[1]);
 
-  timerStub.set(streamAcquireTask, acquireManualTriggerTask);
+  timerStub.set(streamAcquireTaskForReload, acquireManualTriggerTask);
   timerStub.set(streamReleaseTask, releaseManualTriggerTask);
   gManualAcquiredTask = &task->task;
   advanceManualClock(NANOSECOND_PER_SEC + NANOSECOND_PER_MSEC);
@@ -56977,7 +57286,7 @@ class StreamPeriodPipelineTest : public ::testing::Test {
     task->interval.slidingUnit = 's';
     task->interval.precision = TSDB_TIME_PRECISION_NANO;
     harness_.retainCalcAttempts();
-    clock_.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+    clock_.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
     clock_.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
     clock_.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
     if (virtualRows && !BindVirtualSources(readers)) return false;
@@ -59196,7 +59505,7 @@ TEST(StreamTriggerRetainedBufferTest,
   ASSERT_NE(context->pNotifyParams, nullptr);
 
   Stub timerStub;
-  timerStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timerStub.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timerStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timerStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
 
@@ -59570,7 +59879,7 @@ TEST_F(StreamTriggerTaskTest, TimeAlignBusyGroupArmsOpenOnlySuccessorWake) {
   harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
   Stub clockStub;
   clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
-  clockStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  clockStub.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   clockStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   clockStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   harness.retainCalcAttempts();

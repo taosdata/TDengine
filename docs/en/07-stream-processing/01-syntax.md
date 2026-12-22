@@ -1134,7 +1134,9 @@ RELOAD STREAM db_name.stream_name;
 RELOAD STREAMS IN db_name;
 ```
 
-Reload recompiles the original stream definition with the current optimizer. For a running stream, the trigger records a handoff checkpoint. Reload succeeds after the new trigger has restored that checkpoint and is running. If deployment fails, the old plan is restored. A stream that was already stopped stays stopped. Use `START STREAM` to resume it. The caller needs permission to create streams in the stream database and the source and destination privileges required by the original definition.
+Upgrading the server or stopping and restarting a stream leaves the existing plan in place. Use `RELOAD` to recompile the original stream SQL with the current optimizer. Both commands require the name of the database that owns the stream. You need permission to create streams in that database and the source and destination privileges required by the original definition.
+
+Reload preserves the stream ID, output table, subtable names, watermarks, and checkpoint progress. It skips completed `FILL_HISTORY` work. The new plan may produce different results. If historical processing is incomplete or its progress cannot be verified, let the original stream finish processing historical data and save a usable checkpoint before retrying.
 
 Before reloading, upgrade the client, all mnodes, and the primary and paired snodes that can run the stream's trigger. During a rolling upgrade, also wait until every mnode is upgraded before running `DROP SNODE` on a node that hosts streams. If a running stream's old trigger is outside its configured snode pair, reload copies the handoff checkpoint to both nodes and verifies its contents before stopping the old trigger. If the transfer or verification fails, the old stream keeps running. A later reload ignores provisional copies left by that attempt. The trigger can resume only if its checkpoint is at least as recent as the one accepted by `RELOAD` and contains recoverable progress. Streams with a `PERIOD` trigger cannot be reloaded because the trigger resumes on its wall-clock schedule without loading a checkpoint.
 
@@ -1142,9 +1144,44 @@ For streams triggered by an external table, reload checks the source name, type,
 
 Reload checks the output table name and the original column mapping. If the stream definition contains an output table UID, the current table must also have that UID. For older streams with no recorded normal table UID and streams that automatically create a normal output table after stream creation, the first successful reload records the current table's UID. Until then, a normal table dropped and recreated with the same name and column mapping can pass validation.
 
-The single-stream command requires both the database and stream names. `RELOAD STREAM` waits for that stream to finish and then returns success or an error. `RELOAD STREAMS IN` returns an ordinary SQL success response after the batch is accepted. It does not wait for each stream or return a result set. An empty database returns success immediately. Acceptance does not mean that every stream has reloaded successfully.
+### Run a Reload
 
-The mnode logs batch acceptance with its transaction ID, database, and stream count. Each completed stream then produces one result log: INFO for success or ERROR for failure. The log includes the transaction ID, qualified stream name, stream ID, and position in the batch; a failure also includes its error code and reason. A failure marked `rollback pending` means the old snode could not confirm that its trigger was frozen. The batch continues with the next stream while the rollback transaction waits. Use `SHOW TRANSACTIONS` to see whether the batch transaction is still running, and collect logs from the mnodes by transaction ID. An accepted batch continues after the client disconnects. Log rotation and retention apply. `ins_stream_tasks.start_time` does not establish whether reload succeeded.
+- `RELOAD STREAM demo.s1;` waits for success or an error. For a running stream, the system checks the new trigger, freezes the old trigger, and retains the old tasks. The new trigger restores the required WAL and window state from the handoff checkpoint. It cannot write results, send notifications, or publish checkpoints until the reload commits and the mnode authorizes it to take over. Subsequent heartbeats retire the old tasks. If the switch fails, the system first tries to resume the frozen trigger. If that instance is gone, it attempts to restore the old plan from the checkpoint. For a stopped stream, reload only updates the plan. Run `START STREAM demo.s1;` to resume processing.
+- `RELOAD STREAMS IN demo;` reloads streams owned by the `demo` database one at a time. The command returns success without a result set as soon as the batch is accepted. An empty database returns success immediately. If a stream fails, the batch logs the error and moves on to the next stream.
+
+### Check Progress and Results
+
+Run the following statements in a separate connection. Replace `demo` and `s1` with your database and stream names.
+
+```sql
+SHOW TRANSACTIONS;
+
+SELECT stream_id, status, message
+FROM information_schema.ins_streams
+WHERE db_name = 'demo' AND stream_name = 's1';
+```
+
+Use `db`, `stable`, and `oper` in `SHOW TRANSACTIONS` to find the transaction and record its `id`. The batch parent has the operation name `reload-streams`. A single-stream operation may appear truncated as `reload-stream-p`. The parent's `last_action_info` shows progress and the current stream. For a single stream, it shows the handoff phase, wait reason, and elapsed time. While the transaction waits, the stream's `message` column can show the reload or rollback phase and wait reason. Neither the `Running` status nor `ins_stream_tasks.start_time` confirms that the new plan is active.
+
+- `waiting for outstanding WAL Reader reply` means a WAL read request is awaiting a response. `checkpoint WAL replay in progress` means the trigger is replaying WAL records required for checkpoint recovery. Recovery does not wait for the entire real-time backlog to clear.
+- If you see transaction retry code `0x3d3`, check `last_action_info` for checkpoint versions, the probe error code (`raw`), and the latest task error (`last task error`), when available. Use the transaction ID and stream ID to find related mnode log entries.
+
+For a batch, search the mnode logs by batch transaction ID. The `reload batch accepted` entry records the database and stream count. Each `reload stream succeeded` (INFO) or `reload stream failed` (ERROR) entry includes the qualified stream name, stream ID, and position in the batch. Failures include an error code and reason. The `reload batch summary` entry reports counts of successful, failed, and skipped streams and elapsed time. Save these results before log rotation removes them.
+
+### Cancel a Reload and Handle Rollback
+
+Pressing Ctrl+C or disconnecting leaves an accepted reload running on the server. Use a connection with the required privileges to run `SHOW TRANSACTIONS`. Check the transaction phase and confirm that `killable` is `yes`. Replace `trans_id` below with the numeric ID of the target transaction. After the server accepts the request, monitor the transaction until it finishes.
+
+```sql
+KILL TRANSACTION trans_id;
+```
+
+- **Cancel an online reload for one stream.** Target the single-stream transaction before the switch commits to request rollback. If the stream belongs to a batch, the batch continues with the remaining streams.
+- **Cancel the entire batch.** Target the parent transaction to stop scheduling streams and request cancellation of the current child transaction if it can still roll back. Committed plans remain in effect. The summary counts unscheduled streams as skipped.
+
+If a single-stream error includes `old plan recovery pending` or a batch log entry includes `rollback pending`, the server is still verifying recovery of the old plan. Conflicting operations on that stream remain blocked while the batch can proceed to the next stream.
+
+**Check the phase before repeating the command.** When a single-stream transaction is in `undoAction`, `last_action_info` shows `confirm old Trigger recovery`, and `killable` is `yes`, the same command requests a safe stop with the old plan. Target that single-stream transaction only if you can leave the stream stopped. After `safe stop requested` appears, the server must still confirm that the relevant triggers have exited and verify the checkpoint. Restore access to any unreachable nodes or unreadable checkpoints. Wait until the transaction disappears and the stream is `Stopped`. Resolve the recovery error, then run `START STREAM demo.s1;` to resume from the retained checkpoint.
 
 ## External Sources in Stream Processing
 

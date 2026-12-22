@@ -406,14 +406,26 @@ int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t s
     stsDebug("%d reader tasks status added to hb", TD_DLIST_NELES(pStream->readerList));
   }
 
-  if (pStream->triggerList && (TD_DLIST_NELES(pStream->triggerList) > 0)) {
-    listNode = TD_DLIST_HEAD(pStream->triggerList);
+  // A retained Trigger must keep reporting its identity after takeover so the next
+  // heartbeat can retire it. Only the head owns the current generation's detail report.
+  for (listNode = pStream->triggerList ? TD_DLIST_HEAD(pStream->triggerList) : NULL; listNode;
+       listNode = TD_DLIST_NODE_NEXT(listNode)) {
     pTask = (SStreamTask*)listNode->data;
 
     void* taskAddr = stmHbPinTask(pTask);
     if (taskAddr == NULL) {
       pTask->detailStatus = -1;
       stsDebug("skip trigger task status since the task is undeploying, tidx:%d", pTask->taskIdx);
+      continue;
+    }
+
+    // Snapshot only the heartbeat copy. Do not block the heartbeat on checkpoint I/O under reloadAdmission.
+    bool frozen = atomic_load_64(&((SStreamTriggerTask*)pTask)->reloadHandoffOperation) != 0;
+    if (listNode != TD_DLIST_HEAD(pStream->triggerList)) {
+      pTask->detailStatus = -1;
+      code = stmPushTaskStatus(pMsg, pTask, NULL);
+      streamReleaseTask(taskAddr);
+      TAOS_CHECK_EXIT(code);
     } else {
       if (reportPeriod) {
         code = stmAddPeriodReport(streamId, &pMsg->pTriggerStatus, (SStreamTriggerTask*)pTask);
@@ -437,6 +449,10 @@ int32_t stmHbAddStreamStatus(SStreamHbMsg* pMsg, SStreamInfo* pStream, int64_t s
       TAOS_CHECK_EXIT(code);
 
       stsDebug("%d trigger tasks status added to hb", 1);
+    }
+    if (frozen) {
+      SStmTaskStatusMsg* report = taosArrayGetLast(pMsg->pStreamStatus);
+      report->flags |= STREAM_FLAG_RELOAD_FROZEN;
     }
   }
 

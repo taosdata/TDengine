@@ -299,7 +299,7 @@ int32_t streamAcquireTriggerTask(int64_t streamId, SStreamTask** ppTask, void** 
     return TSDB_CODE_MND_STREAM_NOT_EXIST;
   }
 
-  TAOS_CHECK_EXIT(streamAcquireTask(streamId, pStream->triggerTaskId, ppTask, ppAddr));
+  TAOS_CHECK_EXIT(streamAcquireTask(streamId, atomic_load_64(&pStream->triggerTaskId), ppTask, ppAddr));
 
 _exit:
 

@@ -44,6 +44,7 @@ extern "C" {
 #define STREAM_FLAG_REF_EXT_SOURCE  (1 << 3)  // stream references at least one external source
 #define STREAM_FLAG_REMOTE_READER_DEPLOY (1 << 4)  // Heartbeat action flag for a replayable remote Reader.
 #define STREAM_FLAG_EXTEND_ARCHIVE_BUDGET (1 << 5)  // Reader may combine archive pages across the 4 MiB boundary.
+#define STREAM_FLAG_RELOAD_FROZEN (1 << 6)  // Heartbeat only. The Trigger is retained for handoff cleanup.
 // Stored on SStreamObj.flags only (never on task status): while a START / STOP STREAM is pending in a
 // transaction, the stream is in META_TXN_PRE_ALTER and this bit holds the target state, set = "stopped".
 // It is meaningful only in that state. The bit is persisted with the stream object, so keep its value.
@@ -438,6 +439,8 @@ void smUndeploySnodeTasks(bool cleanup);
 typedef enum {
   // Final verification allows two RPC intervals per checkpoint peer and one for validation and reply.
   STREAM_RELOAD_VERIFY_INTERVALS = 2 * 2 + 1,
+  // Detached validation initializes the draft, reads the checkpoint and decodes its state.
+  STREAM_RELOAD_VALIDATE_INTERVALS = 3,
   // ARM also authorizes the probe, generates the local checkpoint and reads it back before final verification.
   STREAM_RELOAD_ARM_INTERVALS = 1 + 2 + STREAM_RELOAD_VERIFY_INTERVALS,
 } EStreamReloadWait;
@@ -448,6 +451,9 @@ static inline int32_t streamReloadWaitMs(int32_t rpcTimeoutMs, EStreamReloadWait
 }
 
 int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *version);
+int32_t streamProbeReloadTriggerWithStatus(const SStreamReloadProbe *probe, int32_t *version, int32_t *wait,
+                                           int32_t *taskError);
+int32_t streamPrepareReloadTrigger(SStmTaskDeploy *deployment, const SStreamReloadProbe *probe);
 // TDMT_STREAM_RELOAD_CHECKPOINT envelope: zero, command, streamId, operation, version, checkpoint bytes.
 #define STREAM_RELOAD_STAGE_CHECKPOINT     (-2)
 #define STREAM_RELOAD_PROMOTE_CHECKPOINT   (-3)
