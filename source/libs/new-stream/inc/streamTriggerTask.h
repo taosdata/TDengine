@@ -85,6 +85,7 @@ typedef struct {
 typedef struct {
   SStreamTaskAddr         addr;
   int64_t                 startVer;
+  int64_t                 replayStartVer;
   int64_t                 savedVer;
   int64_t                 cursor;
   uint32_t                nextPageSeq;
@@ -594,6 +595,7 @@ typedef struct SSTriggerWalProgress {
   int32_t                   timeAlignBoundLen;
   uint64_t                  timeAlignValidationAck;
   int64_t                   startVer;     // version to start realtime check
+  int64_t                   replayStartVer;  // runtime-only restart WAL cursor; not checkpointed
   int64_t                   stateHistoryStartVer;
   int64_t                   savedVer;     // version saved in checkpoint
   int64_t                   doneVer;      // version already processed
@@ -1601,6 +1603,7 @@ typedef struct SStreamTriggerTask {
   volatile int8_t           checkpointSyncState;
   volatile int64_t          checkpointSyncRequestId;  // in-flight startup request ID; 0 when idle
   volatile int8_t           historyFinished;
+  bool                     fastRestartReplay;  // runtime-only: replay uses a bounded checkpoint range
   bool                     stateTrueForHistoryReplay;
   bool                     stateTrueForHistoryCheckpoint;
   volatile int8_t           realtimeStarted;
