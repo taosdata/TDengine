@@ -34,6 +34,7 @@ from windows_case_utils import (
     selection_contains_fq, FQ_SMOKE_CASES, windows_task_manifest, windows_fq_task_manifest,
     is_pytest_collection_skip,
     is_pytest_only_skip,
+    xnode_mock_mode,
 )
 
 
@@ -1021,7 +1022,11 @@ class TestVisualStudioEnvironment(unittest.TestCase):
                          "fail": Mock(side_effect=RuntimeError("missing environment"))}
             exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
             actual = namespace["visual_studio_environment"]()
-        self.assertEqual(actual, {"PATH": payload["Path"], "CI_MERGE_REQUEST_DESCRIPTION": description})
+        self.assertEqual(actual, {
+            "PATH": payload["Path"],
+            "CI_MERGE_REQUEST_DESCRIPTION": description,
+            "WIN_VCVARS": str(vcvars),
+        })
         self.assertNotIn("MB_CUR_MAX", actual)
 
 
@@ -2032,8 +2037,39 @@ class TestWindowsCaseUtils(unittest.TestCase):
                 self.assertFalse(is_federated_query_command("pytest " + path))
                 self.assertTrue(is_federated_query_command(
                     "env FQ_REQUIRED_SERVICES=mysql pytest " + path))
-        for path in ("cases/42-Xnode/test_xnode.py", "cases/81-Tools/05-Valgrind/test_valgrind_basic1.py"):
-            self.assertTrue(is_excluded_command("pytest " + path, exclusions, "full"))
+        self.assertFalse(is_excluded_command(
+            "pytest cases/42-Xnode/test_xnode.py", exclusions, "full"))
+        self.assertTrue(is_excluded_command(
+            "pytest cases/81-Tools/05-Valgrind/test_valgrind_basic1.py", exclusions, "full"))
+
+    def test_xnode_mock_mode_is_read_from_the_selected_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            test_dir = Path(directory)
+            case_dir = test_dir / "cases" / "42-Xnode"
+            case_dir.mkdir(parents=True)
+            (case_dir / "test_mock.py").write_text(
+                'XNODED_CI_MOCK_MODE = "busy"\n',
+                encoding="utf-8",
+            )
+            (case_dir / "test_plain.py").write_text(
+                "def test_plain():\n    pass\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                xnode_mock_mode("pytest cases/42-Xnode/test_mock.py", test_dir),
+                "busy",
+            )
+            self.assertEqual(
+                xnode_mock_mode(
+                    "pytest cases/42-Xnode/test_mock.py::TestXnode::test_case",
+                    test_dir,
+                ),
+                "busy",
+            )
+            self.assertEqual(
+                xnode_mock_mode("pytest cases/42-Xnode/test_plain.py", test_dir),
+                "",
+            )
 
     def test_explicit_windows_task_file_is_bounded_to_ci(self):
         with tempfile.TemporaryDirectory() as directory:
