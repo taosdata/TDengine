@@ -27579,6 +27579,63 @@ TEST_F(StreamNestedRealtimeTest, LegacyEventParityExpressionsEvaluateEncodedSlot
   }
 }
 
+TEST_F(StreamNestedRealtimeTest, EventOpenIgnoresRowsPendingEndConfirmation) {
+  for (bool confirmEnd : {false, true}) {
+    SCOPED_TRACE(confirmEnd);
+    RealtimePipelineHarness harness;
+    ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityEvent, false, STRIGGER_EVENT_WINDOW_OPEN,
+                             STRIGGER_EVENT_WINDOW_NONE));
+    auto* task = harness.task();
+    ASSERT_EQ(nullptr, task->pEventTree);
+    ASSERT_EQ(QUERY_NODE_NODE_LIST, nodeType(task->pStartCond));
+    SNode* singleStart = nullptr;
+    ASSERT_EQ(0, nodesCloneNode(nodesListGetNode(reinterpret_cast<SNodeListNode*>(task->pStartCond)->pNodeList, 0),
+                               &singleStart));
+    nodesDestroyNode(task->pStartCond);
+    task->pStartCond = singleStart;
+    task->eventTrueForInfo = {TRUE_FOR_DURATION_ONLY, 0, 4000};
+    task->startTrueForInfo = {TRUE_FOR_DURATION_ONLY, 0, 2000};
+    task->endTrueForInfo = {TRUE_FOR_DURATION_ONLY, 0, 1000};
+    ASSERT_TRUE(harness.start());
+
+    ASSERT_TRUE(harness.feedParityRows({{1000, false, 0, 1, 0}, {3000, false, 0, 1, 0}}, 2));
+    EXPECT_EQ(0, harness.calcSendCount());
+    ASSERT_TRUE(harness.feedParityRows({{4500, false, 0, 0, 1}, {5200, false, 0, 0, 1}}, 3));
+    EXPECT_EQ(0, harness.calcSendCount());
+    ASSERT_TRUE(harness.feedParityRows({{5500, false, 0, !confirmEnd, confirmEnd}}, 4));
+    EXPECT_EQ(confirmEnd ? 0 : 1, harness.calcSendCount());
+  }
+}
+
+TEST_F(StreamNestedRealtimeTest, EventOpenDoesNotCountEndConfirmationRows) {
+  for (auto trueForType : {TRUE_FOR_COUNT_ONLY, TRUE_FOR_AND, TRUE_FOR_OR}) {
+    SCOPED_TRACE(trueForType);
+    RealtimePipelineHarness harness;
+    ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityEvent, false, STRIGGER_EVENT_WINDOW_OPEN,
+                             STRIGGER_EVENT_WINDOW_NONE));
+    auto* task = harness.task();
+    ASSERT_EQ(nullptr, task->pEventTree);
+    ASSERT_EQ(QUERY_NODE_NODE_LIST, nodeType(task->pStartCond));
+    SNode* singleStart = nullptr;
+    ASSERT_EQ(0, nodesCloneNode(nodesListGetNode(reinterpret_cast<SNodeListNode*>(task->pStartCond)->pNodeList, 0),
+                               &singleStart));
+    nodesDestroyNode(task->pStartCond);
+    task->pStartCond = singleStart;
+    const int64_t duration = trueForType == TRUE_FOR_COUNT_ONLY ? 0 : (trueForType == TRUE_FOR_AND ? 3000 : 5000);
+    task->eventTrueForInfo = {trueForType, 4, duration};
+    task->startTrueForInfo = {};
+    task->endTrueForInfo = {TRUE_FOR_DURATION_ONLY, 0, 1000};
+    ASSERT_TRUE(harness.start());
+
+    ASSERT_TRUE(harness.feedParityRows({{1000, false, 0, 1, 0}, {3000, false, 0, 1, 0}}, 2));
+    EXPECT_EQ(0, harness.calcSendCount());
+    ASSERT_TRUE(harness.feedParityRows({{4500, false, 0, 0, 1}, {5200, false, 0, 0, 1}}, 3));
+    EXPECT_EQ(0, harness.calcSendCount());
+    ASSERT_TRUE(harness.feedParityRows({{5500, false, 0, 0, 1}}, 4));
+    EXPECT_EQ(0, harness.calcSendCount());
+  }
+}
+
 TEST_F(StreamNestedRealtimeTest, ZeroStartTagFallbackConsumesPreviousStreak) {
   for (bool countTag : {false, true}) {
     SCOPED_TRACE(countTag);
