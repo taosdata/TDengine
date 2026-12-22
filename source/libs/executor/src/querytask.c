@@ -86,9 +86,9 @@ int32_t doCreateTask(uint64_t queryId, uint64_t taskId, int32_t vgId, EOPTR_EXEC
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t getTaskCode(void* pTaskInfo) { return ((SExecTaskInfo*)pTaskInfo)->code; }
+int32_t getTaskCode(void* pTaskInfo) { return atomic_load_32(&((SExecTaskInfo*)pTaskInfo)->code); }
 
-bool isTaskKilled(void* pTaskInfo) { return (0 != ((SExecTaskInfo*)pTaskInfo)->code); }
+bool isTaskKilled(void* pTaskInfo) { return getTaskCode(pTaskInfo) != TSDB_CODE_SUCCESS; }
 
 const char* qGetExtErrMsg(qTaskInfo_t tinfo) {
   if (tinfo == NULL) return NULL;
@@ -104,7 +104,7 @@ const SExtPushdownDiagnostic* qGetExtPushdownDiagnostic(qTaskInfo_t tinfo) {
   return &pTaskInfo->extPushdownDiag;
 }
 void setTaskKilled(SExecTaskInfo* pTaskInfo, int32_t rspCode) {
-  pTaskInfo->code = rspCode;
+  atomic_store_32(&pTaskInfo->code, rspCode);
   (void)stopTableScanOperator(pTaskInfo->pRoot, pTaskInfo->id.str, &pTaskInfo->storageAPI);
 }
 
@@ -145,6 +145,8 @@ int32_t initTaskSubJobCtx(SExecTaskInfo* pTaskInfo, SArray** subEndPoints, SRead
   ctx->pTaskInfo = pTaskInfo;
   ctx->subEndPoints = *subEndPoints;
   ctx->rpcHandle = (readHandle && readHandle->pMsgCb) ? readHandle->pMsgCb->clientRpc : NULL;
+  ctx->pSubQCache = (readHandle && readHandle->pMsgCb) ? readHandle->pMsgCb->pSubQCache : NULL;
+  ctx->pSubQScope = readHandle ? readHandle->pSubQScope : NULL;
   ctx->isStream = pTaskInfo && IS_STREAM_MODE(pTaskInfo);
   if (readHandle != NULL && readHandle->streamRtInfo != NULL) {
     ctx->streamGen = ((SStreamRuntimeInfo*)readHandle->streamRtInfo)->funcInfo.streamGen;
@@ -163,6 +165,8 @@ int32_t initTaskSubJobCtx(SExecTaskInfo* pTaskInfo, SArray** subEndPoints, SRead
   if (ctx->isStream) {
     resetStreamScanScalarCache(ctx, readHandle);
   } else {
+    ctx->subCacheEntries = taosArrayInit_s(POINTER_BYTES, subJobNum);
+    TSDB_CHECK_NULL(ctx->subCacheEntries, code, lino, _exit, terrno);
     ctx->subResCache = taosArrayInit_s(POINTER_BYTES, subJobNum);
     TSDB_CHECK_NULL(ctx->subResCache, code, lino, _exit, terrno);
   }
@@ -432,6 +436,8 @@ void destroySubJobCtx(STaskSubJobCtx* pCtx) {
   
   taosArrayDestroy(pCtx->subResNodes);
   taosArrayDestroyP(pCtx->subResCache, (FDelete)nodesDestroyNode);
+  taosArrayDestroyP(pCtx->subCacheEntries, (FDelete)qSubQCacheReleaseEntry);
+  taosArrayDestroyP(pCtx->extraCacheEntries, (FDelete)qSubQCacheReleaseEntry);
   taosMemoryFreeClear(pCtx);
 }
 

@@ -279,3 +279,20 @@ TARGET_INCLUDE_DIRECTORIES(
         PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
 )
 add_test(NAME sysTableCondTests COMMAND sysTableCondTests)
+
+ADD_EXECUTABLE(subqCacheTests subqCacheTests.cpp)
+DEP_ext_gtest(subqCacheTests)
+if(BUILD_TEST)
+  target_compile_definitions(subqCacheTests PRIVATE BUILD_TEST)
+endif()
+TARGET_LINK_LIBRARIES(
+  subqCacheTests
+  PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+  subqCacheTests
+  PUBLIC "${TD_SOURCE_DIR}/include/common"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+  PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
+)
+add_test(NAME subqCacheTests COMMAND subqCacheTests)

@@ -293,6 +293,13 @@ int32_t qwAddAcquireTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx **ctx) { return qwAddTask
 
 void qwReleaseTaskCtx(SQWorker *mgmt, void *ctx) { taosHashRelease(mgmt->ctxHash, ctx); }
 
+static void qwDetachSubQScope(SQWTaskCtx *ctx) {
+  SSubQQueryScope *pScope = atomic_load_ptr(&ctx->pSubQScope);
+  if (pScope && pScope == atomic_val_compare_exchange_ptr(&ctx->pSubQScope, pScope, NULL)) {
+    qSubQCacheDetachQueryScope(pScope);
+  }
+}
+
 void qwFreeTaskHandle(SQWTaskCtx *ctx) {
   // Note: free/kill may in RC
   qTaskInfo_t otaskHandle = atomic_load_ptr(&ctx->taskHandle);
@@ -300,6 +307,8 @@ void qwFreeTaskHandle(SQWTaskCtx *ctx) {
     taosEnableMemPoolUsage(ctx->memPoolSession);
     qDestroyTask(otaskHandle);
     taosDisableMemPoolUsage();
+
+    qwDetachSubQScope(ctx);
 
     (void)atomic_add_fetch_64(&gQueryMgmt.stat.taskExecDestroyNum, 1);
 
@@ -383,6 +392,7 @@ void qwFreeTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
     mgmt->msgCb.pCorrelationOps->releaseTaskSession(ctx->pCorrelationSession);
     ctx->pCorrelationSession = NULL;
   }
+  qwDetachSubQScope(ctx);
   
   if (gMemPoolHandle && ctx->memPoolSession) {
     qwDestroySession(QW_FPARAMS(), ctx->pJobInfo, ctx->memPoolSession, true);
@@ -471,6 +481,12 @@ int32_t qwDropTaskCtx(QW_FPARAMS_DEF) {
   atomic_store_ptr(&ctx->pJobInfo, NULL);
   atomic_store_ptr(&ctx->memPoolSession, NULL);
   atomic_store_ptr(&ctx->tbInfo, NULL);
+  SSubQQueryScope *pScope = atomic_load_ptr(&ctx->pSubQScope);
+  if (pScope && pScope == atomic_val_compare_exchange_ptr(&ctx->pSubQScope, pScope, NULL)) {
+    octx.pSubQScope = pScope;
+  } else {
+    octx.pSubQScope = NULL;
+  }
 
   QW_SET_EVENT_PROCESSED(ctx, QW_EVENT_DROP);
 

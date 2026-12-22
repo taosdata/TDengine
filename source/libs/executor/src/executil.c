@@ -32,6 +32,7 @@
 #include "ttime.h"
 
 #include "executil.h"
+#include "subqcacheInt.h"
 #include "executorInt.h"
 #include "querytask.h"
 #include "storageapi.h"
@@ -7892,83 +7893,89 @@ void handleRemoteValueRes(SScalarFetchParam* pParam, STaskSubJobCtx* ctx, SRetri
 }
 
 
-int32_t setValueListFromResBlock(STaskSubJobCtx* ctx, SRemoteValueListNode* pRes, SSDataBlock* pBlock) {
+static int32_t setValueListFromResBlock(char* idStr, SRemoteValueListNode* pRes, SSDataBlock* pBlock) {
   int32_t code = 0, lino = 0;
   int32_t colNum = taosArrayGetSize(pBlock->pDataBlock);
   if (NULL == pBlock->pDataBlock || 1 != colNum) {
-    qError("%s invalid scl fetch res block, pDataBlock:%p, colNum:%d", ctx->idStr, pBlock->pDataBlock, colNum);
+    qError("%s invalid scl fetch res block, pDataBlock:%p, colNum:%d", idStr, pBlock->pDataBlock, colNum);
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
 
   pRes->hasValue = true;
-  
+
   SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, 0);
-  TAOS_CHECK_EXIT(scalarBuildRemoteListHash(ctx->idStr, pRes, pCol, pBlock->info.rows));
+  TAOS_CHECK_EXIT(scalarBuildRemoteListHash(idStr, pRes, pCol, pBlock->info.rows));
 
 _exit:
 
   if (code) {
-    qError("%s %s failed with error: %s", ctx->idStr, __func__, tstrerror(code));
+    qError("%s %s failed with error: %s", idStr, __func__, tstrerror(code));
   }
-  
+
   return code;
 }
 
+int32_t qApplyRemoteValueListRspBlock(char* idStr, SRemoteValueListNode* pRemote, SRetrieveTableRsp* pRsp,
+                                  int32_t rspLen, bool* fetchDone) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  SSDataBlock* pResBlock = NULL;
 
+  if (pRsp->numOfRows > 0) {
+    if (1 != pRsp->numOfCols) {
+      qError("%s invalid value list fetch response, cols:%d", idStr, (int32_t)pRsp->numOfCols);
+      code = TSDB_CODE_PAR_INVALID_SCALAR_SUBQ_RES_COLS;
+      *fetchDone = true;
+      return code;
+    }
+
+    code = createExprSubQResBlock(&pResBlock, &pRemote->node.resType, 1);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = blockDataEnsureCapacity(pResBlock, pRsp->numOfRows);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = extractSingleRspBlock(pRsp, rspLen, pResBlock, false);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = setValueListFromResBlock(idStr, pRemote, pResBlock);
+    }
+    if (TSDB_CODE_SUCCESS == code && pRsp->completed) {
+      pRemote->flag &= (~VALUELIST_FLAG_VAL_UNSET);
+    }
+
+    blockDataDestroy(pResBlock);
+  } else if (0 == pRsp->numOfRows && pRsp->completed) {
+    if (!pRemote->hasValue) {
+      code = scalarBuildRemoteListHash(idStr, pRemote, NULL, 0);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      pRemote->flag &= (~VALUELIST_FLAG_VAL_UNSET);
+    }
+  }
+  *fetchDone = code != TSDB_CODE_SUCCESS || pRsp->completed;
+  return code;
+}
 
 void handleRemoteValueListRes(SScalarFetchParam* pParam, STaskSubJobCtx* ctx, SRetrieveTableRsp* pRsp, bool* fetchDone) {
-  SSDataBlock* pResBlock = NULL;
   SRemoteValueListNode* pRemote = (SRemoteValueListNode*)pParam->pRes;
   SExecTaskInfo* pTaskInfo = ctx->pTaskInfo;
 
   qDebug("%s scl fetch valueList rsp received, subQIdx:%d, rows:%" PRId64 , ctx->idStr, pParam->subQIdx, pRsp->numOfRows);
 
-  if (pRsp->numOfRows > 0) {
-    if (1 != pRsp->numOfCols) {
-      qError("%s invalid scl valueList fetch rsp received, subQIdx:%d, cols:%" PRId64, ctx->idStr, pParam->subQIdx, pRsp->numOfCols);
-      ctx->code = TSDB_CODE_PAR_INVALID_SCALAR_SUBQ_RES_COLS;
-      *fetchDone = true;
-      return;
-    }
-
-    ctx->code = createExprSubQResBlock(&pResBlock, &((SExprNode*)pParam->pRes)->resType, 1);
-    if (TSDB_CODE_SUCCESS == ctx->code) {
-      ctx->code = blockDataEnsureCapacity(pResBlock, pRsp->numOfRows);
-    }
-    if (TSDB_CODE_SUCCESS == ctx->code) {
-      ctx->code = extractSingleRspBlock(pRsp, ctx->rspLen, pResBlock, false);
-    }
-    if (TSDB_CODE_SUCCESS == ctx->code) {
-      ctx->code = setValueListFromResBlock(ctx, pRemote, pResBlock);
-    }
-    if (TSDB_CODE_SUCCESS == ctx->code && pRsp->completed) {
-      pRemote->flag &= (~VALUELIST_FLAG_VAL_UNSET);
-      taosArraySet(ctx->subResNodes, pParam->subQIdx, &pParam->pRes);
-    }
-
-    blockDataDestroy(pResBlock);  
-  } else if (0 == pRsp->numOfRows && pRsp->completed) {
-    if (!pRemote->hasValue) {
-      ctx->code = scalarBuildRemoteListHash(ctx->idStr, pRemote, NULL, 0);
-    }
-    if (TSDB_CODE_SUCCESS == ctx->code) {    
-      pRemote->flag &= (~VALUELIST_FLAG_VAL_UNSET);
-      taosArraySet(ctx->subResNodes, pParam->subQIdx, &pParam->pRes);
-    }
-  }
-
+  ctx->code = qApplyRemoteValueListRspBlock(ctx->idStr, pRemote, pRsp, ctx->rspLen, fetchDone);
   if (IS_STREAM_MODE(pTaskInfo) && 0 == pRsp->numOfRows) {
     if (!pRemote->hasValue) {
       ctx->code = scalarBuildRemoteListHash(ctx->idStr, pRemote, NULL, 0);
     }
     if (TSDB_CODE_SUCCESS == ctx->code) {
       pRemote->flag &= (~VALUELIST_FLAG_VAL_UNSET);
-      taosArraySet(ctx->subResNodes, pParam->subQIdx, &pParam->pRes);
     }
 
     pRsp->completed = true;
   }
 
+  if (ctx->code == TSDB_CODE_SUCCESS && pRsp->completed) {
+    taosArraySet(ctx->subResNodes, pParam->subQIdx, &pParam->pRes);
+  }
   *fetchDone = (TSDB_CODE_SUCCESS != ctx->code || pRsp->completed) ? true : false;
 
   if (!(*fetchDone)) {
@@ -8188,9 +8195,9 @@ void handleRemoteZeroRowsRes(SScalarFetchParam* pParam, STaskSubJobCtx* ctx, SRe
 
 
 
-int32_t setTableFromResBlock(STaskSubJobCtx* ctx, SRemoteTableNode* pRes, SSDataBlock** ppBlock) {
+static int32_t setTableFromResBlock(SRemoteTableNode* pRes, SSDataBlock** ppBlock) {
   int32_t code = 0, lino = 0;
-  
+
   if (NULL == pRes->pResBlks) {
     pRes->pResBlks = taosArrayInit(10, POINTER_BYTES);
     TSDB_CHECK_NULL(pRes->pResBlks, code, lino, _exit, terrno);
@@ -8202,41 +8209,49 @@ int32_t setTableFromResBlock(STaskSubJobCtx* ctx, SRemoteTableNode* pRes, SSData
 _exit:
 
   if (code) {
-    blockDataDestroy(*ppBlock);    
+    blockDataDestroy(*ppBlock);
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
 
   *ppBlock = NULL;
-  
+
   return code;
 }
 
+int32_t qApplyRemoteTableRspBlock(char* idStr, SRemoteTableNode* pRemote, SRetrieveTableRsp* pRsp,
+                                  int32_t rspLen, bool* fetchDone) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  SSDataBlock* pResBlock = NULL;
+
+  if (pRsp->numOfRows > 0) {
+    code = createExprSubQResBlock(&pResBlock, NULL, pRemote->resCols);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = extractSingleRspBlock(pRsp, rspLen, pResBlock, true);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = setTableFromResBlock(pRemote, &pResBlock);
+    }
+    if (TSDB_CODE_SUCCESS == code && pRsp->completed) {
+      pRemote->flag &= (~REMOTE_TABLE_FLAG_VAL_UNSET);
+    }
+
+    blockDataDestroy(pResBlock);
+  } else if (0 == pRsp->numOfRows && pRsp->completed) {
+    pRemote->flag &= (~REMOTE_TABLE_FLAG_VAL_UNSET);
+  }
+  *fetchDone = code != TSDB_CODE_SUCCESS || pRsp->completed;
+  return code;
+}
 
 void handleRemoteTableRes(SScalarFetchParam* pParam, STaskSubJobCtx* ctx, SRetrieveTableRsp* pRsp, bool* fetchDone) {
-  SSDataBlock* pResBlock = NULL;
   SRemoteTableNode* pRemote = (SRemoteTableNode*)pParam->pRes;
 
   qDebug("%s scl fetch remoteTable rsp received, subQIdx:%d, rows:%" PRId64 ", cols:%" PRId64, ctx->idStr, pParam->subQIdx, pRsp->numOfRows, pRsp->numOfCols);
 
-  if (pRsp->numOfRows > 0) {
-    ctx->code = createExprSubQResBlock(&pResBlock, NULL, pRemote->resCols);
-    if (TSDB_CODE_SUCCESS == ctx->code) {
-      ctx->code = extractSingleRspBlock(pRsp, ctx->rspLen, pResBlock, true);
-    }
-    if (TSDB_CODE_SUCCESS == ctx->code) {
-      ctx->code = setTableFromResBlock(ctx, pRemote, &pResBlock);
-    }
-    if (TSDB_CODE_SUCCESS == ctx->code && pRsp->completed) {
-      pRemote->flag &= (~REMOTE_TABLE_FLAG_VAL_UNSET);
-      taosArraySet(ctx->subResNodes, pParam->subQIdx, &pParam->pRes);
-    }
-
-    blockDataDestroy(pResBlock);  
-  } else if (0 == pRsp->numOfRows && pRsp->completed) {
-    pRemote->flag &= (~REMOTE_TABLE_FLAG_VAL_UNSET);
+  ctx->code = qApplyRemoteTableRspBlock(ctx->idStr, pRemote, pRsp, ctx->rspLen, fetchDone);
+  if (ctx->code == TSDB_CODE_SUCCESS && pRsp->completed) {
     taosArraySet(ctx->subResNodes, pParam->subQIdx, &pParam->pRes);
   }
-
   *fetchDone = (TSDB_CODE_SUCCESS != ctx->code || pRsp->completed) ? true : false;
 
   if (!(*fetchDone)) {
@@ -8768,8 +8783,9 @@ int32_t remoteNodeCopy(SNode* pSrc, SNode* pDst) {
     case QUERY_NODE_REMOTE_TABLE: {
       SRemoteTableNode* pDstNode = (SRemoteTableNode*)pDst;
       SRemoteTableNode* pSrcNode = (SRemoteTableNode*)pSrc;
+      int32_t keep = pDstNode->flag & REMOTE_TABLE_FLAG_EXT_PART_KEYS_MATCH;
       pDstNode->pResBlks = pSrcNode->pResBlks;
-      pDstNode->flag = pSrcNode->flag & ~REMOTE_TABLE_FLAG_RES_ALLOCED;
+      pDstNode->flag = keep | (pSrcNode->flag & ~(REMOTE_TABLE_FLAG_RES_ALLOCED | REMOTE_TABLE_FLAG_EXT_PART_KEYS_MATCH));
       break;
     }
     case QUERY_NODE_REMOTE_ZERO_ROWS: {
@@ -8838,8 +8854,16 @@ int32_t qCloneRemoteResult(SNode* pSrc, SNode** ppResult) {
 
 const SNode* qPeekRemoteResult(void* pCtx, int32_t subQIdx) {
   STaskSubJobCtx* ctx = pCtx;
-  if (!ctx || ctx->isStream || subQIdx < 0 || subQIdx >= taosArrayGetSize(ctx->subResCache)) return NULL;
-  return taosArrayGetP(ctx->subResCache, subQIdx);
+  if (!ctx || ctx->isStream || subQIdx < 0) return NULL;
+  if (subQIdx < taosArrayGetSize(ctx->subCacheEntries)) {
+    SSubQCacheEntry* pEntry = taosArrayGetP(ctx->subCacheEntries, subQIdx);
+    if (pEntry) return qSubQCacheEntryResult(pEntry);
+  }
+  if (subQIdx < taosArrayGetSize(ctx->subResCache)) {
+    const SNode* pCached = taosArrayGetP(ctx->subResCache, subQIdx);
+    if (pCached) return pCached;
+  }
+  return qSubQCachePeek(ctx, subQIdx);
 }
 
 // Copy only the resolved datum. The Reader's expression retains its original SQL,
@@ -8902,6 +8926,9 @@ int32_t qFetchRemoteNode(void* pCtx, int32_t subQIdx, SNode* pRes) {
       value.node.type = QUERY_NODE_VALUE;
       TAOS_CHECK_EXIT(qCloneRemoteResult((SNode*)&value, taosArrayGet(ctx->subResCache, subQIdx)));
     }
+  } else if (ctx->pSubQCache && (nodeType(pRes) == QUERY_NODE_REMOTE_VALUE_LIST ||
+                                nodeType(pRes) == QUERY_NODE_REMOTE_TABLE)) {
+    TAOS_CHECK_EXIT(qSubQCacheFetch(ctx, subQIdx, pRes));
   } else if (NULL == *ppRes) {
     code = fetchRemoteNodeImpl(ctx, subQIdx, pRes);
     TAOS_CHECK_EXIT(code);

@@ -26,6 +26,7 @@ extern "C" {
 #include "osDef.h"
 #include "plannodes.h"
 #include "qworker.h"
+#include "subqcache.h"
 #include "tlockfree.h"
 #include "tref.h"
 #include "trpc.h"
@@ -201,6 +202,7 @@ typedef struct SQWTaskCtx {
   uint64_t      sId;
   SCorrelationExecution correlation;
   SCorrelationTaskSession* pCorrelationSession;
+  SSubQQueryScope*         pSubQScope;
 
   bool    queryGotData;
   bool    queryRsped;

@@ -5789,6 +5789,7 @@ typedef struct SSubQueryMsg {
   SArray*  pCorrelationNodeList;     // SQueryNodeLoad candidates inherited by nested jobs.
   // Set only by the scheduler for a pure VNode scan eligible for replica execution.
   bool     allowFollowerRead;
+  bool hasSubEndpoints;  // Decode-only, including when endpoint allocation is skipped.
 } SSubQueryMsg;
 
 int32_t tSerializeSSubQueryMsg(void* buf, int32_t bufLen, SSubQueryMsg* pReq);
