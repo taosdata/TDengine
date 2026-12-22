@@ -22,6 +22,7 @@
 #include "dmNodes.h"
 #include "index.h"
 #include "qworker.h"
+#include "subqcache.h"
 #include "tcompression.h"
 #include "tconv.h"
 #include "tdatablock.h"
@@ -97,6 +98,9 @@ int32_t dmInitDnode(SDnode *pDnode) {
   if ((code = dmInitCorrelation(pDnode)) != 0) {
     goto _OVER;
   }
+  if ((code = qSubQCacheCreate(SUBQ_CACHE_DEFAULT_MAX_BYTES, &pDnode->pSubQCache)) != 0) {
+    goto _OVER;
+  }
 
   indexInit(tsNumOfCommitThreads);
 
@@ -117,6 +121,8 @@ int32_t dmInitDnode(SDnode *pDnode) {
 
 _OVER:
   if (code != 0 && pDnode != NULL) {
+    qSubQCacheDestroy(pDnode->pSubQCache);
+    pDnode->pSubQCache = NULL;
     dmCleanupCorrelation(pDnode);
     dmClearVars(pDnode);
     pDnode = NULL;
@@ -131,8 +137,11 @@ void dmCleanupDnode(SDnode *pDnode) {
     return;
   }
 
+  qSubQCacheClose(pDnode->pSubQCache);
   dmCleanupCorrelation(pDnode);
   dmCleanupClient(pDnode);
+  qSubQCacheDestroy(pDnode->pSubQCache);
+  pDnode->pSubQCache = NULL;
   dmCleanupStatusClient(pDnode);
   dmCleanupSyncClient(pDnode);
   dmCleanupServer(pDnode);

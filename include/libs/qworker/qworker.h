@@ -94,6 +94,7 @@ typedef struct SQWMsg {
   SRpcHandleInfo connInfo;
   SArray       **subEndPoints;
   void          *pWorkerCb;
+  bool           hasSubEndpoints;
 } SQWMsg;
 
 int32_t qWorkerInit(int8_t nodeType, int32_t nodeId, void **qWorkerMgmt, const SMsgCb *pMsgCb);

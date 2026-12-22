@@ -662,6 +662,8 @@ int32_t qWorkerPreprocessQueryMsg(void *qWorkerMgmt, SRpcMsg *pMsg, bool chkGran
   qwMsg.txnId = msg.txnId;
   qwMsg.firstDayOfWeek = msg.firstDayOfWeek;
 
+  qwMsg.hasSubEndpoints = msg.hasSubEndpoints;
+
   QW_SCH_TASK_DLOG("prerocessQuery start, handle:%p, SQL:%s", pMsg->info.handle, msg.sql ? msg.sql : "");
   code = qwPreprocessQuery(QW_FPARAMS(), &qwMsg);
   QW_SCH_TASK_DLOG("prerocessQuery end, handle:%p, code:%x", pMsg->info.handle, code);

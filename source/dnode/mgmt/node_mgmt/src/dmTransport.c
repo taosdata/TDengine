@@ -795,6 +795,7 @@ SMsgCb dmGetMsgcb(SDnode *pDnode) {
       .syncRpc = pDnode->trans.syncRpc,
       .pCorrelationRuntime = pDnode->pCorrelationRuntime,
       .pCorrelationOps = NULL == pDnode->pCorrelationRuntime ? NULL : &gDmCorrelationRuntimeOps,
+      .pSubQCache = pDnode->pSubQCache,
       .sendReqFp = dmSendReq,
       .sendSyncReqFp = dmSendSyncReq,
       .sendRspFp = dmSendRsp,

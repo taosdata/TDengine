@@ -18217,6 +18217,7 @@ int32_t tDeserializeSSubQueryMsgExt(void *buf, int32_t bufLen, SSubQueryMsg *pRe
   int32_t subEndpointNum = 0;
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &subEndpointNum));
   if (subEndpointNum < 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  pReq->hasSubEndpoints = subEndpointNum > 0;
   if (skipEndpoints) {
     for (int32_t i = 0; i < subEndpointNum; ++i) {
       SDownstreamSourceNode source = {0};
