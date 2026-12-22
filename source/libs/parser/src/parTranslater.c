@@ -4130,8 +4130,9 @@ static int32_t getOrCreateCorrelationColumnBinding(STranslateContext* pCxt, int3
   int32_t numOfBindings = (int32_t)taosArrayGetSize(pCxt->pCorrelation->pBindings);
   for (int32_t i = 0; i < numOfBindings; ++i) {
     SCorrelationBindingState* pBinding = taosArrayGet(pCxt->pCorrelation->pBindings, i);
+    // Derived columns share colId values (0 or PRIMARYKEY_TIMESTAMP_COL_ID).
     if (pBinding->binding.scopeId == scopeId && pBinding->binding.tableRefId == tableRefId &&
-        pBinding->binding.colId == pCol->colId) {
+        pBinding->binding.colId == pCol->colId && 0 == strcmp(pBinding->colName, pCol->colName)) {
       *ppBinding = pBinding;
       return TSDB_CODE_SUCCESS;
     }
