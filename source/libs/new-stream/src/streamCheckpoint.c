@@ -693,15 +693,18 @@ int32_t streamApplyCheckpointSyncResponse(int64_t streamId, int64_t requestId, i
   SStreamTriggerTask* pTriggerTask = NULL;
   void* taskAddr = NULL;
   int32_t code = streamAcquireTriggerTask(streamId, (SStreamTask**)&pTriggerTask, &taskAddr);
-  if (requestId != 0 || (pTriggerTask != NULL && pTriggerTask->reloadCheckpointVersion > 0)) {
-    // Only the current startup exchange may replace a reloaded Trigger's local checkpoint.
+  bool reloadCheckpoint = pTriggerTask != NULL && pTriggerTask->reloadCheckpointVersion > 0;
+  if (requestId != 0 || reloadCheckpoint) {
+    // Only the current startup exchange may replace the local checkpoint.
     if (requestId == 0 || pTriggerTask == NULL ||
-        atomic_val_compare_exchange_64(&pTriggerTask->reloadCheckpointRequestId, requestId, 0) != requestId) {
+        atomic_val_compare_exchange_64(&pTriggerTask->checkpointSyncRequestId, requestId, 0) != requestId) {
+      stDebug("[checkpoint] ignore stale startup response, streamId:%" PRIx64 ", requestId:%" PRId64,
+              streamId, requestId);
       streamReleaseTask(taskAddr);
       return TSDB_CODE_SUCCESS;
     }
     if (streamCheckpointPeerUnavailable(result)) {
-      // The next Trigger resume checks the local checkpoint against the persisted reload floor.
+      // Resume from the local checkpoint when sync cannot reach the checkpoint leader.
       result = TSDB_CODE_SUCCESS;
     }
   }
@@ -718,6 +721,9 @@ int32_t streamApplyCheckpointSyncResponse(int64_t streamId, int64_t requestId, i
           result == TSDB_CODE_FILE_CORRUPTED ? STREAM_CHECKPOINT_SYNC_CORRUPTED : STREAM_CHECKPOINT_SYNC_RETRY;
       (void)atomic_val_compare_exchange_8(&pTriggerTask->checkpointSyncState, STREAM_CHECKPOINT_SYNC_PENDING, state);
     }
+    stDebug("[checkpoint] startup response applied, streamId:%" PRIx64 ", requestId:%" PRId64
+            ", code:%d, state:%d, reload:%d",
+            streamId, requestId, result, atomic_load_8(&pTriggerTask->checkpointSyncState), reloadCheckpoint);
     streamReleaseTask(taskAddr);
   }
   return result != TSDB_CODE_SUCCESS ? result : code;
@@ -754,19 +760,24 @@ int32_t streamSyncWriteCheckpoint(int64_t streamId, SEpSet* epSet, void* data, i
 }
 
 int32_t streamSyncStartupCheckpoint(SStreamTriggerTask* task, SEpSet* epSet) {
-  if (task->reloadCheckpointVersion == 0) return streamSyncWriteCheckpoint(task->task.streamId, epSet, NULL, 0);
-
   if (epSet == NULL) {
     atomic_store_8(&task->checkpointSyncState, STREAM_CHECKPOINT_SYNC_READY);
     return TSDB_CODE_SUCCESS;
   }
   int64_t requestId = tGenIdPI64();
-  atomic_store_64(&task->reloadCheckpointRequestId, requestId);
+  atomic_store_64(&task->checkpointSyncRequestId, requestId);
   int32_t code = syncWriteCheckpoint(task->task.streamId, epSet, NULL, 0, requestId);
-  if (code != TSDB_CODE_SUCCESS &&
-      atomic_val_compare_exchange_64(&task->reloadCheckpointRequestId, requestId, 0) == requestId) {
+  if (code != TSDB_CODE_SUCCESS) {
+    // A response callback may already have consumed this request and advanced the state.
+    bool responsePending =
+        atomic_val_compare_exchange_64(&task->checkpointSyncRequestId, requestId, 0) == requestId;
+    if (!responsePending) return TSDB_CODE_SUCCESS;
     if (!streamCheckpointPeerUnavailable(code)) return code;
     atomic_store_8(&task->checkpointSyncState, STREAM_CHECKPOINT_SYNC_READY);
+    stDebug("[checkpoint] startup sync failed, streamId:%" PRIx64 ", requestId:%" PRId64
+            ", code:%d, state:%d, reload:%d",
+            task->task.streamId, requestId, code, atomic_load_8(&task->checkpointSyncState),
+            task->reloadCheckpointVersion > 0);
   }
   return TSDB_CODE_SUCCESS;
 }

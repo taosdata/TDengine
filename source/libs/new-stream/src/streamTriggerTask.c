@@ -33941,7 +33941,7 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
       pContext->haveReadCheckpoint = true;
       if (pContext == pTask->pRealtimeContext) atomic_store_8(&pTask->reloadCheckpointRead, 1);
     } else {
-      // Retry only after a response failed to persist; pending requests must finish first.
+      // Retry after a correlated sync failure; an in-flight request remains pending.
       if (syncState == STREAM_CHECKPOINT_SYNC_RETRY) {
         SEpSet *epSet = gStreamMgmt.getSynEpset(pTask->leaderSnodeId);
         if (pTask->reloadCheckpointVersion == 0) {
