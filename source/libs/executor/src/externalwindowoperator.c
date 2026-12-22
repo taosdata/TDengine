@@ -5148,7 +5148,7 @@ static int32_t extWinProjectDo(SOperatorInfo* pOperator, SSDataBlock* pInputBloc
   qDebug("%s %s start to apply project to tmp blk", pOperator->pTaskInfo->id.str, __func__);
   TAOS_CHECK_EXIT(projectApplyFunctionsWithSelect(pExprSup->pExprInfo, pResBlock, pExtW->pTmpBlock, pExprSup->pCtx,
                                                   pExprSup->numOfExprs, NULL, GET_STM_RTINFO(pOperator->pTaskInfo),
-                                                  true, pExprSup->hasIndefRowsFunc, pOperator->pTaskInfo));
+                                                  true, pExprSup->hasIndefRowsFunc, pOperator->pTaskInfo, NULL));
 
   if (!extWinBlockNodeInvariantHolds(snapshot.pList, snapshot.pNode, snapshot.pPrev, pResBlock, pIdx, 0, &overlapCol)) {
     extWinLogBlockInvariantFailure(pOperator, &snapshot, pWin, startPos, rows, overlapCol, "after-project");
