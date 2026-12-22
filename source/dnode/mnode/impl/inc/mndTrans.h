@@ -119,10 +119,16 @@ int32_t mndTransPrepare(SMnode *pMnode, STrans *pTrans);
 // Optional pSyncStarted is false until sync proposal is attempted. True does not imply success.
 int32_t mndTransPrepareWithSyncStatus(SMnode *pMnode, STrans *pTrans, bool *pSyncStarted);
 int32_t mndTransProcessRsp(SRpcMsg *pRsp);
+bool    mndReloadStepWasSkipped(const STransAction *action);
 int32_t mndRecordReloadStepResult(STransAction *action, const SRpcMsg *rsp);
 void    mndCopyReloadStepResult(STransAction *old, const STransAction *next);
 void    mndTransPullup(SMnode *pMnode);
 int32_t mndKillTrans(SMnode *pMnode, STrans *pTrans);
+#define MND_RELOAD_FORWARD_WAIT_MS 120000
+#define MND_RELOAD_ROLLBACK_REPLY_MS 30000
+#define MND_RELOAD_ACTION_RETRY_MS 30000
+int32_t mndRequestReloadCancel(SMnode *pMnode, STrans *pTrans);
+int32_t mndPersistReloadRecoveryStop(SMnode *mnode, const STrans *trans);
 void    mndTransExecute(SMnode *pMnode, STrans *pTrans, bool notSend);
 void    mndTransRefresh(SMnode *pMnode, STrans *pTrans);
 int32_t mndSetRpcInfoForDbTrans(SMnode *pMnode, SRpcMsg *pMsg, EOperType oper, const char *dbname);

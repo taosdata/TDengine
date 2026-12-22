@@ -40,6 +40,7 @@ typedef struct {
   SArray  *records;
   uint64_t recordsVersion;
   uint64_t revision;
+  bool     reattach;
 } SStreamRecalcRestore;
 
 int32_t mndStreamRecalcCaptureRecords(SStmStatus *status, SStreamRecalcRestore *restore);

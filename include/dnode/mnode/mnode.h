@@ -144,6 +144,7 @@ int64_t mndGetRoleTimeMs(SMnode *pMnode);
  * @return int32_t 0 for success, -1 for failure.
  */
 int32_t mndProcessRpcMsg(SRpcMsg *pMsg, SQueueInfo *pQueueInfo);
+int32_t mndTrackReloadUndo(SMnode *pMnode, int64_t msgId, bool pending);
 int32_t mndProcessSyncMsg(SRpcMsg *pMsg);
 int32_t mndPreProcessQueryMsg(SRpcMsg *pMsg, int32_t* qType);
 void    mndPostProcessQueryMsg(SRpcMsg *pMsg);

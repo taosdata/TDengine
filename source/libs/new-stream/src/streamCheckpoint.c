@@ -379,7 +379,8 @@ static bool decodeReloadReceipt(const void* bytes, int64_t size, int64_t streamI
   if (!bytes || size < sizeof(frame) || size > INT32_MAX) return false;
   memcpy(&frame, bytes, sizeof(frame));
   return frame == size - (int64_t)sizeof(frame) && !tDeserializeStreamReloadProbe(bytes, (int32_t)size, receipt) &&
-         receipt->mode == STREAM_RELOAD_ARM && receipt->streamId == streamId && receipt->version > 0 && receipt->operation;
+         (receipt->mode == STREAM_RELOAD_ARM || receipt->mode == STREAM_RELOAD_THAW) &&
+         receipt->streamId == streamId && receipt->version > 0 && receipt->operation;
 }
 
 // The existing disk prefix contains the original length, not an encryption flag. A block-aligned
@@ -621,13 +622,13 @@ end:
 }
 
 void streamDeleteCheckPoint(int64_t streamId) {
-  taosWLockLatch(&gStreamMgmt.reloadReceiptLock);
+  taosWLockLatch(streamReloadReceiptLock(streamId));
   if (gStreamMgmt.reloadReceipts && taosHashGet(gStreamMgmt.reloadReceipts, &streamId, sizeof(streamId))) {
     int32_t removeCode = taosHashRemove(gStreamMgmt.reloadReceipts, &streamId, sizeof(streamId));
     if (removeCode)
       stError("failed to remove reload receipt for stream:%" PRIx64 ", code:%s", streamId, tstrerror(removeCode));
   }
-  taosWUnLockLatch(&gStreamMgmt.reloadReceiptLock);
+  taosWUnLockLatch(streamReloadReceiptLock(streamId));
   TdThreadMutex* lock = NULL;
   int32_t code = lockCheckpoint(streamId, &lock);
   if (code) {
