@@ -544,6 +544,8 @@ TEST(StreamTimeAlignBatchPlanTest, AcceptsVirtualScanPlanWithExactWindowBounds) 
   ASSERT_NE(fixture.scan->scan.node.pConditions, nullptr);
   EXPECT_TRUE(streamTimeAlignBatchPlanEligible(fixture.task));
   EXPECT_EQ(fixture.task->timeAlignBatchHost, fixture.host);
+  EXPECT_FALSE(fixture.task->timeAlignBatchSuperTable);
+  EXPECT_TRUE(streamTimeAlignBatchRequestEligible(fixture.task));
   EXPECT_EQ(fixture.dynOp.numOfDownstream, 2);
   EXPECT_EQ(fixture.tagExchange->pSrcEndPoints, nullptr);
   fixture.cleanup();
@@ -595,6 +597,79 @@ TEST(StreamTimeAlignBatchPlanTest, RejectsVirtualSuperTableDynScan) {
   fixture.dyn->vtbScan.isSuperTable = true;
   EXPECT_FALSE(streamTimeAlignBatchPlanEligible(fixture.task));
   EXPECT_EQ(fixture.task->timeAlignBatchHost, nullptr);
+  fixture.cleanup();
+}
+
+TEST(StreamTimeAlignBatchPlanTest, AcceptsFixedTbnameVirtualSuperTableDynScan) {
+  VirtualBatchPlanFixture fixture;
+  ASSERT_TRUE(fixture.init(ALIGN_METHOD_PREV));
+  fixture.scan->scan.node.pConditions = reinterpret_cast<SNode*>(makeWindowRangeCondition());
+  fixture.dyn->vtbScan.isSuperTable = true;
+  fixture.dyn->dynTbname = true;
+  ASSERT_TRUE(streamTimeAlignBatchPlanEligible(fixture.task));
+  EXPECT_TRUE(fixture.task->timeAlignBatchSuperTable);
+
+  fixture.runtime.funcInfo.stbPartByTbname = 1;
+  SStreamGroupValue tbname = {};
+  tbname.isTbname = true;
+  tbname.uid = 42;
+  tbname.vgId = 3;
+  SArray* pPartColVals = taosArrayInit(1, sizeof(SStreamGroupValue));
+  ASSERT_NE(pPartColVals, nullptr);
+  ASSERT_NE(taosArrayPush(pPartColVals, &tbname), nullptr);
+  fixture.runtime.funcInfo.pStreamPartColVals = pPartColVals;
+  EXPECT_TRUE(streamTimeAlignBatchRequestEligible(fixture.task));
+
+  taosArrayDestroy(pPartColVals);
+  fixture.runtime.funcInfo.pStreamPartColVals = nullptr;
+  fixture.cleanup();
+}
+
+TEST(StreamTimeAlignBatchPlanTest, RejectsVirtualSuperTableWithoutFixedTbname) {
+  VirtualBatchPlanFixture fixture;
+  ASSERT_TRUE(fixture.init(ALIGN_METHOD_PREV));
+  fixture.scan->scan.node.pConditions = reinterpret_cast<SNode*>(makeWindowRangeCondition());
+  fixture.dyn->vtbScan.isSuperTable = true;
+  fixture.dyn->dynTbname = true;
+  ASSERT_TRUE(streamTimeAlignBatchPlanEligible(fixture.task));
+  EXPECT_FALSE(streamTimeAlignBatchRequestEligible(fixture.task));
+
+  fixture.runtime.funcInfo.stbPartByTbname = 1;
+  SArray* pPartColVals = taosArrayInit(2, sizeof(SStreamGroupValue));
+  ASSERT_NE(pPartColVals, nullptr);
+  fixture.runtime.funcInfo.pStreamPartColVals = pPartColVals;
+  EXPECT_FALSE(streamTimeAlignBatchRequestEligible(fixture.task));
+
+  SStreamGroupValue tbname = {};
+  tbname.isTbname = true;
+  tbname.isNull = true;
+  tbname.uid = 42;
+  ASSERT_NE(taosArrayPush(pPartColVals, &tbname), nullptr);
+  EXPECT_FALSE(streamTimeAlignBatchRequestEligible(fixture.task));
+
+  taosArrayClear(pPartColVals);
+  tbname.isNull = false;
+  tbname.uid = 0;
+  ASSERT_NE(taosArrayPush(pPartColVals, &tbname), nullptr);
+  EXPECT_FALSE(streamTimeAlignBatchRequestEligible(fixture.task));
+
+  taosArrayClear(pPartColVals);
+  tbname.uid = 42;
+  ASSERT_NE(taosArrayPush(pPartColVals, &tbname), nullptr);
+  ASSERT_NE(taosArrayPush(pPartColVals, &tbname), nullptr);
+  EXPECT_FALSE(streamTimeAlignBatchRequestEligible(fixture.task));
+
+  taosArrayClear(pPartColVals);
+  ASSERT_NE(taosArrayPush(pPartColVals, &tbname), nullptr);
+  EXPECT_TRUE(streamTimeAlignBatchRequestEligible(fixture.task));
+  fixture.runtime.funcInfo.stbPartByTbname = 0;
+  EXPECT_FALSE(streamTimeAlignBatchRequestEligible(fixture.task));
+  fixture.runtime.funcInfo.stbPartByTbname = 1;
+  fixture.runtime.funcInfo.isMultiGroupCalc = 1;
+  EXPECT_FALSE(streamTimeAlignBatchRequestEligible(fixture.task));
+
+  taosArrayDestroy(pPartColVals);
+  fixture.runtime.funcInfo.pStreamPartColVals = nullptr;
   fixture.cleanup();
 }
 

@@ -7713,6 +7713,15 @@ int32_t tDecompressData(void                *input,       // input
 ) {
   int32_t code;
 
+  // Reject an out-of-range dataType before any decompression dispatch: it would
+  // index tDataTypes[]/tDataCompress[] out of bounds. A NULL decompress function
+  // is rejected per-branch below for the codec actually in use, because DECIMAL /
+  // DECIMAL64 have no legacy (tDataTypes) decoder but do have a new-codec
+  // (tDataCompress) decoder.
+  if (info->dataType <= TSDB_DATA_TYPE_NULL || info->dataType >= TSDB_DATA_TYPE_MAX) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+
   if (!(outputSize >= info->originalSize)) {
     return TSDB_CODE_INVALID_PARA;
   }
@@ -7723,6 +7732,11 @@ int32_t tDecompressData(void                *input,       // input
     }
     (void)memcpy(output, input, info->compressedSize);
   } else if (info->cmprAlg == ONE_STAGE_COMP || info->cmprAlg == TWO_STAGE_COMP) {
+    // Legacy codec dispatches through tDataTypes[].decompFunc; NOTYPE and
+    // DECIMAL/DECIMAL64 have no legacy decoder, so reject them here.
+    if (tDataTypes[info->dataType].decompFunc == NULL) {
+      return TSDB_CODE_FILE_CORRUPTED;
+    }
     SBuffer local;
 
     tBufferInit(&local);
@@ -7765,6 +7779,11 @@ int32_t tDecompressData(void                *input,       // input
       }
       (void)memcpy(output, input, info->compressedSize);
       return 0;
+    }
+    // New codec dispatches through tDataCompress[].decompFunc; NOTYPE has no
+    // decoder here (DECIMAL/DECIMAL64 do, via tsDecompressDecimal128/64).
+    if (tDataCompress[info->dataType].decompFunc == NULL) {
+      return TSDB_CODE_FILE_CORRUPTED;
     }
     SBuffer local;
 

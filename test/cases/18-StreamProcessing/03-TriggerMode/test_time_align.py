@@ -74,6 +74,124 @@ class TestTimeAlign:
             retry=60,
         )
 
+    def _align_batch_request_metrics(self, reader, stream_name, windows_per_group):
+        tdSql.query(
+            "select stream_id from information_schema.ins_streams "
+            f"where db_name='{self.db}' and stream_name='{stream_name}'"
+        )
+        assert len(tdSql.queryResult) == 1
+        stream_id = format(int(str(tdSql.queryResult[0][0]), 16), "x")
+        field_pattern = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)=([^\s]+)")
+        requests = 0
+        segments = 0
+        selected = 0
+        plan_fallbacks = 0
+        window_counts = {}
+        deadline = time.monotonic() + 60
+        while True:
+            for line in reader.read().splitlines():
+                if (f"STREAM:{stream_id}," not in line or
+                        "record=time_align_request" not in line):
+                    continue
+                fields = dict(field_pattern.findall(line))
+                if int(fields.get("code", "-1")) != 0:
+                    continue
+                requests += 1
+                segments += int(fields.get("batch_segment_count", "0"))
+                selected += int(fields.get("batch_selected_window_count", "0"))
+                plan_fallbacks += int(fields.get("batch_fallback_plan", "0"))
+                gid = int(fields["gid"])
+                window_counts[gid] = window_counts.get(gid, 0) + int(fields["window_count"])
+            if (len(window_counts) == 2 and
+                    all(count >= windows_per_group for count in window_counts.values())):
+                break
+            assert time.monotonic() < deadline, (
+                f"{stream_name} request logs did not cover two groups with "
+                f"{windows_per_group} windows each: {window_counts}"
+            )
+            time.sleep(0.2)
+        return requests, segments, selected, plan_fallbacks
+
+    def _calc_batch_reuse_virtual_supertable(self):
+        tdSql.execute("create table vstb_batch_left_a (ts timestamp, v int)")
+        tdSql.execute("create table vstb_batch_left_b (ts timestamp, v int)")
+        tdSql.execute("create table vstb_batch_right_a (ts timestamp, v int)")
+        tdSql.execute("create table vstb_batch_right_b (ts timestamp, v int)")
+        tdSql.execute(
+            "insert into vstb_batch_left_a values "
+            f"({self.base + 50000}, 7) ({self.base + 59000}, 7) ({self.base + 64000}, 7)"
+        )
+        tdSql.execute(
+            "insert into vstb_batch_left_b values "
+            f"({self.base + 50000}, 5) ({self.base + 55000}, 8) ({self.base + 60000}, 8)"
+        )
+        tdSql.execute(
+            "insert into vstb_batch_right_a values "
+            f"({self.base + 50000}, 70) ({self.base + 59000}, 70) ({self.base + 64000}, 70)"
+        )
+        tdSql.execute(
+            "insert into vstb_batch_right_b values "
+            f"({self.base + 50000}, 50) ({self.base + 55000}, 80) ({self.base + 60000}, 80)"
+        )
+        tdSql.execute(
+            "create stable vstb_batch_children (ts timestamp, a int, b int) tags(g int) virtual 1"
+        )
+        tdSql.execute(
+            "create vtable vstb_batch_child_l "
+            "(vstb_batch_left_a.v, vstb_batch_left_b.v) using vstb_batch_children tags(1)"
+        )
+        tdSql.execute(
+            "create vtable vstb_batch_child_r "
+            "(vstb_batch_right_a.v, vstb_batch_right_b.v) using vstb_batch_children tags(1)"
+        )
+        expected = sorted(
+            [("vstb_batch_child_l", self.base + offset, 15)
+             for offset in (55000, 59000, 60000, 64000)] +
+            [("vstb_batch_child_l", self.base + 50000, 12)] +
+            [("vstb_batch_child_r", self.base + offset, 150)
+             for offset in (55000, 59000, 60000, 64000)] +
+            [("vstb_batch_child_r", self.base + 50000, 120)]
+        )
+        for enabled, suffix in ((0, "legacy"), (1, "batch")):
+            tdSql.execute(f"alter dnode 1 'streamTimeAlignBatchExec {enabled}'")
+            name = f"calc_batch_vstb_{suffix}"
+            reader = LogReader([
+                os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.[0-9]*")
+            ])
+            tdSql.execute(
+                f"create stream {name} count_window(1) "
+                "from table(time_align(table vstb_batch_children, false, 'a:PREV:_a;b:PREV:_b')) "
+                "partition by tbname stream_options(fill_history) "
+                f"into {name}_out (ws, v) tags(origin_name varchar(64) as tbname) as "
+                "select _twstart as ws, sum(a_a + b_b) as v "
+                "from table(time_align(table %%tbname, false, 'a:PREV:_a;b:PREV:_b')) "
+                "where ts >= _twstart and ts <= _twend"
+            )
+            self.streams.append(name)
+            tdStream.checkStreamStatus(name)
+            tdSql.checkResultsByFunc(
+                sql=f"select origin_name, cast(ws as bigint), v from {name}_out "
+                    "order by origin_name, ws",
+                func=lambda: list(tdSql.queryResult) == expected,
+                retry=60,
+            )
+            if enabled:
+                requests, segments, selected, plan_fallbacks = (
+                    self._align_batch_request_metrics(reader, name, len(expected) // 2)
+                )
+                assert requests >= 2, f"expected two fixed-child requests, got {requests}"
+                assert segments >= 2, (
+                    "fixed tbname virtual supertable did not enter both batch segments"
+                )
+                assert selected == len(expected), (
+                    f"fixed tbname virtual supertable selected {selected}, expected {len(expected)}"
+                )
+                assert plan_fallbacks == 0, (
+                    f"fixed tbname virtual supertable fell back by plan {plan_fallbacks} times"
+                )
+        tdSql.execute("alter dnode 1 'streamTimeAlignBatchExec 1'")
+        print("virtual supertable fixed-tbname calc batch reuse ... [ passed ]")
+
     def test_seed_without_history(self):
         """Seed the first trigger row from fixed-time historical predecessors.
 
@@ -1416,6 +1534,7 @@ class TestTimeAlign:
         1. Replay fixed multi-source history through an explicit calculation TIME_ALIGN.
         2. Verify every point result and confirm reuse from the request metrics.
         3. Rebind a calculation column between requests and verify recovery uses the replacement.
+        4. Verify fixed-tbname virtual supertables enter reuse while direct scans fall back.
 
         Catalog:
             - Streams:Trigger:TimeAlign
@@ -1534,6 +1653,9 @@ class TestTimeAlign:
             for enabled, suffix in ((0, "legacy"), (1, "batch")):
                 tdSql.execute(f"alter dnode 1 'streamTimeAlignBatchExec {enabled}'")
                 child_name = f"calc_batch_children_{suffix}"
+                reader = LogReader([
+                    os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.[0-9]*")
+                ])
                 tdSql.execute(
                     f"create stream {child_name} count_window(1) "
                     "from table(time_align(table batch_children, false, 'v:PREV:_v')) "
@@ -1549,7 +1671,24 @@ class TestTimeAlign:
                     func=lambda: list(tdSql.queryResult) == child_expected,
                     retry=60,
                 )
+                if enabled:
+                    requests, segments, selected, plan_fallbacks = (
+                        self._align_batch_request_metrics(
+                            reader, child_name, len(child_expected) // 2
+                        )
+                    )
+                    assert requests > 0, "direct virtual supertable produced no completed request"
+                    assert segments == 0, (
+                        "direct virtual supertable unexpectedly entered a batch segment"
+                    )
+                    assert selected == 0, (
+                        "direct virtual supertable unexpectedly selected reusable windows"
+                    )
+                    assert plan_fallbacks > 0, (
+                        "direct virtual supertable did not record plan fallback"
+                    )
 
+            self._calc_batch_reuse_virtual_supertable()
             tdSql.execute("alter dnode 1 'streamTimeAlignBatchExec 1'")
             tdSql.execute(
                 "create stream calc_batch_count2 count_window(2) "
