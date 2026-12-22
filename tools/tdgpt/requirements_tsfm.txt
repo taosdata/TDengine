@@ -10,7 +10,7 @@ torch==2.4.1+cpu ; platform_machine == "x86_64" or (platform_system == "Windows"
 # also contains a CUDA wheel with the same version, which must not enter TSFM.
 torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.4.1-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl#sha256=36109432b10bd7163c9b30ce896f3c2cca1b86b9765f956a1594f0ff43091e2a ; platform_machine == "aarch64"
 
-transformers==4.40.1
+transformers==5.25.0
 accelerate==0.34.2
 # 0.31.x keeps hf-xet optional and retains the validated shared dependency set.
 # Linux TSFM requires glibc >= 2.28; revalidate ARM64 wheels before upgrading.
