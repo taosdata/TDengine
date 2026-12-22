@@ -589,6 +589,7 @@ int32_t tsStreamTimeAlignCalcMaxWindows = 512;
 bool    tsStreamTimeAlignBatchExec = false;
 int32_t tsStreamTriggerMaxMetas = 32768;              // per realtime context; 0 = unlimited
 int32_t tsStreamTriggerMetaPoolIdleTtlMs = 10000;     // empty meta pool idle TTL before shrinking to min
+int32_t tsStreamRestartReplayVersions = -1;            // -1: disabled; >=0: max WAL versions replayed before savedVer
 int64_t tsStreamBufferSizeBytes = 0;  // bytes
 bool    tsStreamPerfLogEnabled = false;
 bool    tsFilterScalarMode = false;
@@ -1388,6 +1389,8 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
                                CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMetaPoolIdleTtlMs", tsStreamTriggerMetaPoolIdleTtlMs, 0, 3600000,
                                CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamRestartReplayVersions", tsStreamRestartReplayVersions, -1, INT32_MAX,
+                               CFG_SCOPE_SERVER, CFG_DYN_NONE, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "ssEnabled", tsSsEnabled, 0, 2, CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
   // [Security-Fix item264] ssAccessString carries S3 accessKeyId/secretAccessKey credentials for
   // the cluster's shared storage. Reclassify it from CFG_PRIV_SYSTEM to CFG_PRIV_SECURITY so that
@@ -2756,6 +2759,9 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTriggerMetaPoolIdleTtlMs");
   atomic_store_32(&tsStreamTriggerMetaPoolIdleTtlMs, pItem->i32);
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamRestartReplayVersions");
+  tsStreamRestartReplayVersions = pItem->i32;
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "numOfMnodeStreamMgmtThreads");
   tsNumOfMnodeStreamMgmtThreads = pItem->i32;
