@@ -709,6 +709,7 @@ Provides the time range, progress, and IDs of stream recalculation tasks.
 | 7   | `status`      | VARCHAR(16)  | Recalculation status: `Pending`, `Running`, `Finished`, or `Failed` |
 | 8   | `request_time` | TIMESTAMP   | Time when the mnode accepted the recalculation request |
 | 9   | `message`     | VARCHAR(256) | Recalculation status or error message |
+| 10  | `finish_time` | TIMESTAMP    | Time when recalculation entered `Finished` or `Failed`. Returns `NULL` for unfinished requests or when the finish time is unavailable. |
 
 Terminal recalculation records are retained for one hour from the time the mnode first observes the terminal state, with a maximum of 100 terminal records per stream. `Pending` and `Running` records do not count toward this limit. Records are held in memory and are not guaranteed to survive a process restart.
 

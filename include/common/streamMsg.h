@@ -1624,7 +1624,12 @@ typedef struct SSTriggerFirstTsRequest {
   int64_t              ver;
   uint64_t             roundId;
   SArray*              uids;
+  bool                 withRecalcBounds;
+  STimeWindow          recalcBounds;
+  SArray*              recalcEnds;
 } SSTriggerFirstTsRequest;
+
+#define STREAM_RECALC_MAX_BOUNDARY_ENDS 256
 
 typedef struct SSTriggerTsdbMetaRequest {
   SSTriggerPullRequest base;
@@ -1636,7 +1641,11 @@ typedef struct SSTriggerTsdbMetaRequest {
   uint64_t             roundId;
   uint64_t             requestId;  // reused when retrying this metadata page
   SArray*              uids;
+  bool                 withWindowPresence;
 } SSTriggerTsdbMetaRequest;
+
+#define STREAM_HISTORY_PRESENCE_PAGE_ROWS 64
+#define STREAM_HISTORY_PRESENCE_TIMES_PER_ROW 4096
 
 typedef struct SSTriggerTsdbTsDataRequest {
   SSTriggerPullRequest base;
@@ -2342,6 +2351,11 @@ typedef struct STsInfo {
   int64_t  ts;
 } STsInfo;
 
+typedef struct SStreamRecalcTail {
+  STsInfo point;
+  TSKEY   end;
+} SStreamRecalcTail;
+
 typedef struct VTableInfo {
   int64_t        gId;      // group id
   int64_t        uid;      // table uid
@@ -2362,10 +2376,14 @@ typedef struct SStreamTsResponse {
   int64_t ver;
   SArray* tsInfo;  // SArray<STsInfo>
   uint64_t sourceId;  // Reader incarnation for TIME_ALIGN BOUND replies
+  bool withRecalcBounds;
+  SArray* recalcFirst;  // SArray<STsInfo>
+  SArray* recalcLast;   // SArray<SStreamRecalcTail>
 } SStreamTsResponse;
 
 int32_t tSerializeSStreamTsResponse(void* buf, int32_t bufLen, const SStreamTsResponse* pRsp);
 int32_t tDeserializeSStreamTsResponse(void* buf, int32_t bufLen, void *pBlock);
+int32_t tDeserializeStreamFirstTsResponse(void* buf, int32_t bufLen, void* block, SStreamTsResponse* bounds);
 int32_t tDeserializeTimeAlignBoundRsp(void* buf, int32_t bufLen, void* block, uint64_t* sourceId);
 
 typedef struct SStreamWalDataSlice {
