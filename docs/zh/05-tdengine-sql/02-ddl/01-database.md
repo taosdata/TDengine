@@ -585,3 +585,12 @@ SELECT
 FROM information_schema.ins_disk_usage
 WHERE db_name = 'db_name';
 ```
+
+:::warning
+
+1. `disk_info` 每次执行都会遍历磁盘目录并估算全部表，数据量较大（`vnode` 或表较多）时可持续数十秒甚至更久，不建议频繁执行或在业务高峰期执行。
+2. 直接查询 `ins_disk_usage` 时，只要选出 `wal_size` 到 `raw_data` 中任意一列，也会触发上述目录遍历；若同时选出 `raw_data`，还会触发逐表估算。
+3. 只需要总占用时，查询 `SUM(data1 + data2 + data3)` 可跳过逐表估算。
+4. 如果启用了 S3 对象存储，受对象存储延迟影响，该命令通常超时；直接查询 `ins_disk_usage` 同理。
+
+:::

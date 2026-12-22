@@ -372,10 +372,6 @@ static void destroyVtbScanDynCtrlInfo(SVtbScanDynCtrlInfo* pVtbScan) {
     taosHashSetFreeFp(pVtbScan->foreignSourceMap, destroyForeignSourceInfoInExecutor);
     taosHashCleanup(pVtbScan->foreignSourceMap);
   }
-  if (pVtbScan->pRsp) {
-    tFreeSUsedbRsp(pVtbScan->pRsp);
-    taosMemoryFreeClear(pVtbScan->pRsp);
-  }
   if (pVtbScan->existOrgTbVg) {
     taosHashCleanup(pVtbScan->existOrgTbVg);
   }
@@ -424,12 +420,6 @@ static void destroyVtbScanDynCtrlInfo(SVtbScanDynCtrlInfo* pVtbScan) {
   if (pVtbScan->vtbScanParam) {
     freeOperatorParam(pVtbScan->vtbScanParam, OP_GET_PARAM);
     pVtbScan->vtbScanParam = NULL;
-  }
-  if (pVtbScan->readyInitialized) {
-    int32_t code = tsem_destroy(&pVtbScan->ready);
-    if (code != TSDB_CODE_SUCCESS) {
-      qError("%s failed to destroy virtual scan semaphore, code:%s", __func__, tstrerror(code));
-    }
   }
 }
 
@@ -3684,112 +3674,87 @@ _error:
   return code;
 }
 
-int32_t dynProcessUseDbRsp(void* param, SDataBuf* pMsg, int32_t code) {
-  int32_t                    lino = 0;
-  SOperatorInfo*             operator=(SOperatorInfo*) param;
-  SDynQueryCtrlOperatorInfo* pScanResInfo = (SDynQueryCtrlOperatorInfo*)operator->info;
+/*
+ * Per-request state shared by a virtual-table scan RPC (mnode use-db / vnode
+ * tag-cond) and its waiter.
+ *
+ * Task kill or the bounded wait lets the waiter return early, after which the
+ * task may destroy the dyn-query operator while the RPC is still in flight.
+ * The callback therefore only touches this context, never the operator or the
+ * task. One reference belongs to the waiter and one to the SMsgSendInfo;
+ * destroySendMsgInfo drops the latter after the callback runs or when the send
+ * fails, so whichever side finishes last frees the context.
+ */
+typedef struct SDynVtbRpcCtx {
+  tsem_t           ready;
+  int32_t          rspCode;
+  void*            pRsp;
+  int32_t          rspLen;
+  volatile int32_t refCount;
+} SDynVtbRpcCtx;
 
-  if (TSDB_CODE_SUCCESS != code) {
-    operator->pTaskInfo->code = rpcCvtErrCode(code);
-    if (operator->pTaskInfo->code != code) {
-      qError("load systable rsp received, error:%s, cvted error:%s", tstrerror(code),
-             tstrerror(operator->pTaskInfo->code));
-    } else {
-      qError("load systable rsp received, error:%s", tstrerror(code));
-    }
-    goto _return;
+static void dynVtbRpcCtxDecRef(void* param) {
+  SDynVtbRpcCtx* pCtx = (SDynVtbRpcCtx*)param;
+  if (pCtx == NULL) {
+    return;
   }
-
-  // calloc (not malloc) so a failed/partial deserialize below leaves a
-  // zeroed struct: pVgroupInfos stays NULL and the cleanup in
-  // buildDbVgInfoMap (tFreeSUsedbRsp) never frees uninitialized pointers.
-  pScanResInfo->vtbScan.pRsp = taosMemoryCalloc(1, sizeof(SUseDbRsp));
-  QUERY_CHECK_NULL(pScanResInfo->vtbScan.pRsp, code, lino, _return, terrno)
-
-  code = tDeserializeSUseDbRsp(pMsg->pData, (int32_t)pMsg->len, pScanResInfo->vtbScan.pRsp);
-  QUERY_CHECK_CODE(code, lino, _return);
-
-_return:
-  taosMemoryFreeClear(pMsg->pData);
-  if (lino != 0) {
-    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
-    if (operator->pTaskInfo->code == TSDB_CODE_SUCCESS) {
-      operator->pTaskInfo->code = code;
-    }
+  if (atomic_sub_fetch_32(&pCtx->refCount, 1) == 0) {
+    taosMemoryFree(pCtx->pRsp);
+    TAOS_UNUSED(tsem_destroy(&pCtx->ready));
+    taosMemoryFree(pCtx);
   }
-  // Post the ready semaphore on both success and failure so the waiter in
-  // buildDbVgInfoMap is never left blocked -- an error rsp (e.g. mnode busy or
-  // broken link during cross-db virtual_ref resolution) must wake the executor
-  // thread so the query fails fast instead of hanging the merge task forever.
-  // Same invariant as dynProcessVTagCondRsp.
-  int32_t postCode = tsem_post(&pScanResInfo->vtbScan.ready);
-  if (postCode != TSDB_CODE_SUCCESS) {
-    qError("%s failed to post vtb scan ready semaphore since %s", __func__, tstrerror(postCode));
-    if (operator->pTaskInfo->code == TSDB_CODE_SUCCESS) {
-      operator->pTaskInfo->code = postCode;
-    }
-    if (code == TSDB_CODE_SUCCESS) {
-      code = postCode;
-    }
-  }
-  return code;
 }
 
-/*
- * Async callback for the TDMT_VND_VTB_TAG_COND response. Decodes the per-column
- * stored conditions into the scratch field pTagCondRsp for fetchVtbColConds to
- * consume. Posts the ready semaphore on both success and failure so the waiter
- * is never left blocked.
- *
- * @param param SOperatorInfo of the dyn query ctrl operator.
- * @param pMsg Response payload buffer.
- * @param code RPC level result code.
- *
- * @return TSDB_CODE_SUCCESS on success, otherwise error code.
- */
-int32_t dynProcessVTagCondRsp(void* param, SDataBuf* pMsg, int32_t code) {
-  int32_t                    lino = 0;
-  SOperatorInfo*             operator=(SOperatorInfo*) param;
-  SDynQueryCtrlOperatorInfo* pScanResInfo = (SDynQueryCtrlOperatorInfo*)operator->info;
-
-  if (TSDB_CODE_SUCCESS != code) {
-    operator->pTaskInfo->code = rpcCvtErrCode(code);
-    qError("fetch vtb tag cond rsp received, error:%s", tstrerror(operator->pTaskInfo->code));
-    goto _return;
+static int32_t dynVtbRpcCtxCreate(SDynVtbRpcCtx** ppCtx) {
+  SDynVtbRpcCtx* pCtx = taosMemoryCalloc(1, sizeof(SDynVtbRpcCtx));
+  if (pCtx == NULL) {
+    return terrno;
   }
-
-  pScanResInfo->vtbScan.pTagCondRsp = taosMemoryCalloc(1, sizeof(SVTagCondRsp));
-  QUERY_CHECK_NULL(pScanResInfo->vtbScan.pTagCondRsp, code, lino, _return, terrno)
-
-  code = tDeserializeSVTagCondRsp(pMsg->pData, (int32_t)pMsg->len, pScanResInfo->vtbScan.pTagCondRsp);
-  QUERY_CHECK_CODE(code, lino, _return);
-
-_return:
-  taosMemoryFreeClear(pMsg->pData);
-  if (lino != 0) {
-    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
-    if (operator->pTaskInfo->code == TSDB_CODE_SUCCESS) {
-      operator->pTaskInfo->code = code;
-    }
+  int32_t code = tsem_init(&pCtx->ready, 0, 0);
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(pCtx);
+    return code;
   }
-  int32_t postCode = tsem_post(&pScanResInfo->vtbScan.ready);
+  atomic_store_32(&pCtx->refCount, 1);
+  *ppCtx = pCtx;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t dynProcessVtbRpcRsp(void* param, SDataBuf* pMsg, int32_t code) {
+  SDynVtbRpcCtx* pCtx = (SDynVtbRpcCtx*)param;
+  if (TSDB_CODE_SUCCESS == code) {
+    pCtx->pRsp = pMsg->pData;
+    pCtx->rspLen = (int32_t)pMsg->len;
+    pCtx->rspCode = TSDB_CODE_SUCCESS;
+  } else {
+    pCtx->rspCode = rpcCvtErrCode(code);
+    taosMemoryFree(pMsg->pData);
+  }
+  pMsg->pData = NULL;
+  taosMemoryFreeClear(pMsg->pEpSet);
+
+  // Post on both success and failure: an error rsp (mnode busy, broken link)
+  // must wake the waiter so the query fails fast instead of hanging.
+  int32_t postCode = tsem_post(&pCtx->ready);
   if (postCode != TSDB_CODE_SUCCESS) {
     qError("%s failed to post vtb scan ready semaphore since %s", __func__, tstrerror(postCode));
-    if (operator->pTaskInfo->code == TSDB_CODE_SUCCESS) {
-      operator->pTaskInfo->code = postCode;
-    }
-    if (code == TSDB_CODE_SUCCESS) {
-      code = postCode;
-    }
   }
-  return code;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t dynVtbRpcSend(void* clientRpc, SEpSet* pEpSet, SMsgSendInfo* pMsgSendInfo, SDynVtbRpcCtx* pCtx) {
+  pMsgSendInfo->param = pCtx;
+  pMsgSendInfo->paramFreeFp = dynVtbRpcCtxDecRef;
+  pMsgSendInfo->fp = dynProcessVtbRpcRsp;
+  (void)atomic_add_fetch_32(&pCtx->refCount, 1);
+  return asyncSendMsgToServer(clientRpc, pEpSet, NULL, pMsgSendInfo);
 }
 
 /*
  * Wait for a virtual-table scan response with a bounded, cancellable wait.
  *
  * The async response callback (mnode use-db / vnode tag-cond) posts
- * vtbScan.ready on every path, but when the node is busy with a deployment or
+ * pCtx->ready on every path, but when the node is busy with a deployment or
  * undeploy burst the response may never arrive. A plain tsem_wait() then pins
  * this executor worker forever; on the snode runner queue, sixteen such waits
  * occupy every running slot, park the remaining workers in the query worker
@@ -3799,20 +3764,25 @@ _return:
  * not be held hostage by a missing metadata response), and fail after a hard
  * bound so a lost response cannot leak a worker for the process lifetime.
  */
-static int32_t vtbScanWaitReady(SOperatorInfo* pOperator, SVtbScanDynCtrlInfo* pVtbScan) {
-  SExecTaskInfo* pTaskInfo = pOperator->pTaskInfo;
-  const int64_t  sliceMs = 100;
-  const int64_t  maxWaitMs = 120000;
-  int64_t        waitedMs = 0;
+static int32_t vtbScanWaitReady(SExecTaskInfo* pTaskInfo, SDynVtbRpcCtx* pCtx) {
+  const int64_t sliceMs = 100;
+  const int64_t maxWaitMs = 120000;
+  int64_t       waitedMs = 0;
 
   while (1) {
     if (isTaskKilled(pTaskInfo)) {
       return pTaskInfo->code;
     }
 
-    int32_t code = tsem_timewait(&pVtbScan->ready, sliceMs);
+    int32_t code = tsem_timewait(&pCtx->ready, sliceMs);
     if (code == TSDB_CODE_SUCCESS) {
-      return TSDB_CODE_SUCCESS;
+      if (pCtx->rspCode != TSDB_CODE_SUCCESS) {
+        qError("%s vtb scan rsp received, error:%s", __func__, tstrerror(pCtx->rspCode));
+        if (pTaskInfo->code == TSDB_CODE_SUCCESS) {
+          pTaskInfo->code = pCtx->rspCode;
+        }
+      }
+      return pCtx->rspCode;
     }
     if (code != TSDB_CODE_TIMEOUT_ERROR) {
       return code;
@@ -3834,6 +3804,8 @@ static int32_t buildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName*
   int32_t                    lino = 0;
   char*                      buf1 = NULL;
   SUseDbReq*                 pReq = NULL;
+  SUseDbRsp*                 pRsp = NULL;
+  SDynVtbRpcCtx*             pCtx = NULL;
   SDynQueryCtrlOperatorInfo* pScanResInfo = (SDynQueryCtrlOperatorInfo*)pOperator->info;
 
   pReq = taosMemoryMalloc(sizeof(SUseDbReq));
@@ -3848,15 +3820,16 @@ static int32_t buildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName*
     QUERY_CHECK_CODE(terrno, lino, _return);
   }
 
+  code = dynVtbRpcCtxCreate(&pCtx);
+  QUERY_CHECK_CODE(code, lino, _return);
+
   // send the fetch remote task result request
   SMsgSendInfo* pMsgSendInfo = taosMemoryCalloc(1, sizeof(SMsgSendInfo));
   QUERY_CHECK_NULL(pMsgSendInfo, code, lino, _return, terrno)
 
-  pMsgSendInfo->param = pOperator;
   pMsgSendInfo->msgInfo.pData = buf1;
   pMsgSendInfo->msgInfo.len = contLen;
   pMsgSendInfo->msgType = TDMT_MND_GET_DB_INFO;
-  pMsgSendInfo->fp = dynProcessUseDbRsp;
   pMsgSendInfo->requestId = pTaskInfo->id.queryId;
 
   // asyncSendMsgToServer owns msgInfo.pData from this point on: it frees the
@@ -3878,30 +3851,24 @@ static int32_t buildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName*
     mnodeEpSet = currentEpSet;
   }
 
-  code = asyncSendMsgToServer(pMsgCb->clientRpc, &mnodeEpSet, NULL, pMsgSendInfo);
+  code = dynVtbRpcSend(pMsgCb->clientRpc, &mnodeEpSet, pMsgSendInfo, pCtx);
   QUERY_CHECK_CODE(code, lino, _return);
 
-  code = vtbScanWaitReady(pOperator, &pScanResInfo->vtbScan);
+  // An error rsp (mnode busy, broken link) wakes this thread with the error in
+  // pCtx->rspCode, so the query fails fast instead of hanging the merge task.
+  code = vtbScanWaitReady(pTaskInfo, pCtx);
   QUERY_CHECK_CODE(code, lino, _return);
 
-  // dynProcessUseDbRsp posts on failure as well: an error rsp (mnode busy,
-  // broken link, failed/partial deserialize) wakes this thread with the error
-  // recorded on pTaskInfo. Surface it and fail the query fast instead of
-  // consuming a NULL/partial rsp and hanging the merge task forever.
-  // Same post-wait check pattern as fetchVtbCondGroup.
-  if (pTaskInfo->code != TSDB_CODE_SUCCESS) {
-    code = pTaskInfo->code;
-    lino = __LINE__;
-    goto _return;
-  }
+  // calloc (not malloc) so a failed/partial deserialize below leaves a zeroed
+  // struct: pVgroupInfos stays NULL and tFreeSUsedbRsp never frees
+  // uninitialized pointers.
+  pRsp = taosMemoryCalloc(1, sizeof(SUseDbRsp));
+  QUERY_CHECK_NULL(pRsp, code, lino, _return, terrno)
 
-  if (NULL == pScanResInfo->vtbScan.pRsp) {
-    code = TSDB_CODE_QRY_INVALID_MSG;
-    lino = __LINE__;
-    goto _return;
-  }
+  code = tDeserializeSUseDbRsp(pCtx->pRsp, pCtx->rspLen, pRsp);
+  QUERY_CHECK_CODE(code, lino, _return);
 
-  code = queryBuildUseDbOutput(output, pScanResInfo->vtbScan.pRsp);
+  code = queryBuildUseDbOutput(output, pRsp);
   QUERY_CHECK_CODE(code, lino, _return);
 
 _return:
@@ -3910,15 +3877,17 @@ _return:
      taosMemoryFree(buf1);
   }
   taosMemoryFree(pReq);
-  if (pScanResInfo->vtbScan.pRsp != NULL) {
-    // dynProcessUseDbRsp leaves pRsp NULL when the useDb rsp carries an error
-    // code (mnode reports DB not exist / no privilege / broken link etc.),
-    // and this function may fail before any rsp arrived. tFreeSUsedbRsp
-    // dereferences its argument, so guard it like the other cleanup points.
-    tFreeSUsedbRsp(pScanResInfo->vtbScan.pRsp);
-    taosMemoryFreeClear(pScanResInfo->vtbScan.pRsp);
+  if (pRsp != NULL) {
+    tFreeSUsedbRsp(pRsp);
+    taosMemoryFree(pRsp);
   }
+  dynVtbRpcCtxDecRef(pCtx);
   return code;
+}
+
+int32_t dynQueryCtrlTestBuildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName* name,
+                                         SUseDbOutput* output) {
+  return buildDbVgInfoMap(pOperator, pMsgCb, name, pOperator->pTaskInfo, output);
 }
 
 int dynVgInfoComp(const void* lp, const void* rp) {
@@ -5519,13 +5488,14 @@ static int32_t fetchVtbCondGroup(SOperatorInfo* pOperator, const SDynLeafVtbKey*
   SMsgSendInfo*              pMsgSendInfo = NULL;
   SEpSet                     epSet = {0};
   SVTagCondReq               req = {0};
+  SVTagCondRsp*              pTagCondRsp = NULL;
+  SDynVtbRpcCtx*             pCtx = NULL;
   SDynQueryCtrlOperatorInfo* pInfo = pOperator->info;
   SVtbScanDynCtrlInfo*       pVtbScan = &pInfo->vtbScan;
   SExecTaskInfo*             pTaskInfo = pOperator->pTaskInfo;
 
   QUERY_CHECK_NULL(pKey, code, line, _return, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_NULL(pTargets, code, line, _return, TSDB_CODE_INVALID_PARA);
-  QUERY_CHECK_CONDITION(pVtbScan->pTagCondRsp == NULL, code, line, _return, TSDB_CODE_APP_ERROR);
 
   code = getEpSetByVgId(pOperator, pKey->vgId, &epSet, req.dbFName, sizeof(req.dbFName));
   QUERY_CHECK_CODE(code, line, _return);
@@ -5545,36 +5515,39 @@ static int32_t fetchVtbCondGroup(SOperatorInfo* pOperator, const SDynLeafVtbKey*
   }
   QUERY_CHECK_CONDITION(encodedLen == contLen, code, line, _return, TSDB_CODE_INVALID_MSG);
 
+  code = dynVtbRpcCtxCreate(&pCtx);
+  QUERY_CHECK_CODE(code, line, _return);
+
   pMsgSendInfo = taosMemoryCalloc(1, sizeof(SMsgSendInfo));
   QUERY_CHECK_NULL(pMsgSendInfo, code, line, _return, terrno);
-  pMsgSendInfo->param = pOperator;
   pMsgSendInfo->msgInfo.pData = pBuf;
   pMsgSendInfo->msgInfo.len = contLen;
   pMsgSendInfo->msgType = TDMT_VND_VTB_TAG_COND;
-  pMsgSendInfo->fp = dynProcessVTagCondRsp;
   pMsgSendInfo->requestId = pTaskInfo->id.queryId;
   pBuf = NULL;
 
-  code = asyncSendMsgToServer(pVtbScan->pMsgCb->clientRpc, &epSet, NULL, pMsgSendInfo);
+  code = dynVtbRpcSend(pVtbScan->pMsgCb->clientRpc, &epSet, pMsgSendInfo, pCtx);
   QUERY_CHECK_CODE(code, line, _return);
-  code = vtbScanWaitReady(pOperator, pVtbScan);
+  code = vtbScanWaitReady(pTaskInfo, pCtx);
   QUERY_CHECK_CODE(code, line, _return);
-  if (pTaskInfo->code != TSDB_CODE_SUCCESS) {
-    QUERY_CHECK_CODE(code = pTaskInfo->code, line, _return);
-  }
 
-  QUERY_CHECK_NULL(pVtbScan->pTagCondRsp, code, line, _return, TSDB_CODE_INVALID_MSG);
-  QUERY_CHECK_CONDITION(pVtbScan->pTagCondRsp->rversion == pKey->rversion,
+  pTagCondRsp = taosMemoryCalloc(1, sizeof(SVTagCondRsp));
+  QUERY_CHECK_NULL(pTagCondRsp, code, line, _return, terrno);
+  code = tDeserializeSVTagCondRsp(pCtx->pRsp, pCtx->rspLen, pTagCondRsp);
+  QUERY_CHECK_CODE(code, line, _return);
+
+  QUERY_CHECK_CONDITION(pTagCondRsp->rversion == pKey->rversion,
                         code, line, _return, TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER);
-  code = dynBackfillLeafConds(pVtbScan->pTagCondRsp, pTargets);
+  code = dynBackfillLeafConds(pTagCondRsp, pTargets);
   QUERY_CHECK_CODE(code, line, _return);
 
 _return:
   taosMemoryFree(pBuf);
-  if (pVtbScan->pTagCondRsp != NULL) {
-    tDestroySVTagCondRsp(pVtbScan->pTagCondRsp);
-    taosMemoryFreeClear(pVtbScan->pTagCondRsp);
+  if (pTagCondRsp != NULL) {
+    tDestroySVTagCondRsp(pTagCondRsp);
+    taosMemoryFree(pTagCondRsp);
   }
+  dynVtbRpcCtxDecRef(pCtx);
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, line, tstrerror(code));
   }
@@ -7857,10 +7830,6 @@ static int32_t initVtbScanInfo(SDynQueryCtrlOperatorInfo* pInfo, SMsgCb* pMsgCb,
   int32_t      code = TSDB_CODE_SUCCESS;
   int32_t      line = 0;
 
-  code = tsem_init(&pInfo->vtbScan.ready, 0, 0);
-  QUERY_CHECK_CODE(code, line, _return);
-  pInfo->vtbScan.readyInitialized = true;
-
   pInfo->vtbScan.genNewParam = true;
   pInfo->vtbScan.batchProcessChild = pPhyciNode->vtbScan.batchProcessChild;
   pInfo->vtbScan.hasPartition = pPhyciNode->vtbScan.hasPartition;
@@ -8576,10 +8545,6 @@ static int32_t resetDynQueryCtrlOperState(SOperatorInfo* pOper) {
         taosHashSetFreeFp(pVtbScan->foreignSourceMap, destroyForeignSourceInfoInExecutor);
         taosHashCleanup(pVtbScan->foreignSourceMap);
         pVtbScan->foreignSourceMap = NULL;
-      }
-      if (pVtbScan->pRsp) {
-        tFreeSUsedbRsp(pVtbScan->pRsp);
-        taosMemoryFreeClear(pVtbScan->pRsp);
       }
       if (pVtbScan->colRefInfo) {
         taosArrayDestroyEx(pVtbScan->colRefInfo, destroyColRefInfo);

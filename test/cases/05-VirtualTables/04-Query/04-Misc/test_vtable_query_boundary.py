@@ -53,6 +53,38 @@ class TestVTableQueryBoundary:
     def _to_int_or_none(value):
         return None if value is None else int(value)
 
+    def do_zero_row_query_after_describe(self):
+        table = f"{VtableQueryUtil.VTABLE_DB_NAME}.vtb_virtual_stb"
+        tdSql.execute("reset query cache")
+        for _ in range(2):
+            tdSql.query(f"desc {table}", queryTimes=1)
+            columns = tdSql.getColData(0)
+            # A retry would hide a failure while the vgroup cache is cold.
+            tdSql.query(f"select * from {table} where 1=2", queryTimes=1)
+            tdSql.checkRows(0)
+            tdSql.checkResColNameList(columns)
+        print("zero-row query after describe ................ [ passed ]")
+
+    def test_zero_row_query_after_describe(self):
+        """Return virtual supertable columns after DESCRIBE.
+
+        Verify that the first and repeated zero-row queries expose all
+        columns and tags in the same order as DESCRIBE.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.7
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-21 Joey Sima Added regression coverage for 7227334089
+        """
+        self.do_zero_row_query_after_describe()
+
     def test_state_window_pseudocolumns_respect_referenced_filter(self):
         """State window pseudo columns respect referenced-column filters.
 
@@ -65,6 +97,7 @@ class TestVTableQueryBoundary:
         Catalog: query/window
 
         Labels: boundary_case,state_window,virtual_table,window_optimize,integration,functional
+
         History:
             - 2026-05-29 Codex Added regression case
 
@@ -121,6 +154,7 @@ class TestVTableQueryBoundary:
         Catalog: query/window
 
         Labels: boundary_case,event_window,virtual_table,window_optimize,integration,functional
+
         History:
             - 2026-03-05 Jing Sima Added boundary regression case
             - 2026-03-05 Codex Rewrote metadata to align with guideline
@@ -150,6 +184,7 @@ class TestVTableQueryBoundary:
         Catalog: query/window
 
         Labels: boundary_case,event_window,virtual_table,window_optimize,integration,functional
+
         History:
             - 2026-03-05 Jing Sima Added boundary regression case
             - 2026-03-05 Codex Rewrote metadata to align with guideline
@@ -195,6 +230,7 @@ class TestVTableQueryBoundary:
         Catalog: query/window
 
         Labels: boundary_case,event_window,true_for,virtual_table,integration,functional
+
         History:
             - 2026-03-05 Codex Added semantic cross-check for TRUE_FOR
 
@@ -257,6 +293,7 @@ class TestVTableQueryBoundary:
             tdSql.checkEqual(Counter(actual_rows), Counter(expected_rows))
 
     def run(self):
+        self.test_zero_row_query_after_describe()
         self.test_state_window_pseudocolumns_respect_referenced_filter()
         self.test_event_window_no_window_not_out_of_range()
         self.test_event_window_last_wend_not_plus_one()

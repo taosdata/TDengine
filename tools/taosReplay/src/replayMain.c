@@ -56,6 +56,7 @@ static void replayPrintUsage(void) {
       "                     [--report-dir <path>] [--time-scale <factor>]\n"
       "                     [--allow-sync-overlap]\n"
       "                     [--start-time <iso|epoch|now>] [--repeat <n>]\n"
+      "                     [--align-timestamps <interval>]\n"
       "                     [--drop-unchanged] [--drop-tolerance <abs>]\n"
       "                     [--skip-db <db>]... [--no-follow-clock]\n"
       "                     [--max-events <n>]\n"
@@ -86,6 +87,14 @@ static void replayPrintUsage(void) {
       "  (s/ms/us/ns), or 'now' in any case, resolved when the replay actually starts.\n"
       "  Recordings without a usable wall clock fall back to anchoring the earliest\n"
       "  written timestamp on --start-time.\n"
+      "  --align-timestamps <interval> (requires --start-time) rounds the global replay\n"
+      "  shift to a multiple of <interval> (for example 60s, 1m, or 1h), and rounds the\n"
+      "  per-round step up to a multiple of it, so timestamps that were aligned in the\n"
+      "  recording stay aligned after rebasing. It does not move timestamps that were\n"
+      "  not aligned in the first place. Every row is still moved by one constant\n"
+      "  offset. With --start-time now the replay waits for the aligned start instant\n"
+      "  before round 1, preserving each row's original data_ts - write_wall_ts offset\n"
+      "  (unless --no-follow-clock is given).\n"
       "  --repeat N replays the session N times in one process. It defaults to 24 with\n"
       "  --start-time and to 1 without it; rounds advance by the recorded timeline\n"
       "  duration plus 1 ms, so each repetition replays the recording back-to-back on\n"
@@ -168,6 +177,7 @@ typedef enum {
   REPLAY_OPT_ALLOW_SYNC_OVERLAP,
   REPLAY_OPT_LEGACY_USER_PASSWORD,
   REPLAY_OPT_LEGACY_ALLOW_ASYNC_OVERLAP,
+  REPLAY_OPT_ALIGN_TIMESTAMPS,
 } EReplayOptionId;
 
 typedef struct {
@@ -198,6 +208,7 @@ static const SReplayOptionSpec kReplayOptionSpecs[] = {
     {"--time-scale", REPLAY_OPT_TIME_SCALE, true, true},
     {"--repeat", REPLAY_OPT_REPEAT, true, true},
     {"--start-time", REPLAY_OPT_START_TIME, true, true},
+    {"--align-timestamps", REPLAY_OPT_ALIGN_TIMESTAMPS, true, true},
     {"--drop-unchanged", REPLAY_OPT_DROP_UNCHANGED, false, true},
     {"--drop-tolerance", REPLAY_OPT_DROP_TOLERANCE, true, true},
     {"--skip-db", REPLAY_OPT_SKIP_DB, true, false},
@@ -668,6 +679,18 @@ static int32_t replayParseArgs(int argc, char **argv, SReplayOpts *opts) {
         opts->startTimeUs = startUs;
         break;
       }
+      case REPLAY_OPT_ALIGN_TIMESTAMPS: {
+        int64_t intervalUs = 0;
+        if (!replayParseAlignInterval(value, &intervalUs)) {
+          (void)fprintf(stderr,
+                        "invalid --align-timestamps '%s': expected a positive duration such as \n"
+                        "60s, 1m, or 1h\n",
+                        value);
+          return REPLAY_EXIT_INPUT;
+        }
+        opts->alignTimestampsUs = intervalUs;
+        break;
+      }
       case REPLAY_OPT_DROP_UNCHANGED:
         opts->dropUnchanged = true;
         break;
@@ -726,6 +749,11 @@ static int32_t replayParseArgs(int argc, char **argv, SReplayOpts *opts) {
       (void)fprintf(stderr, "--repeat %d requires --start-time\n", requested);
       return REPLAY_EXIT_INPUT;
     }
+  }
+
+  if (opts->alignTimestampsUs > 0 && !opts->haveStartTime) {
+    (void)fprintf(stderr, "--align-timestamps requires --start-time\n");
+    return REPLAY_EXIT_INPUT;
   }
 
   if (opts->mode != REPLAY_MODE_EXPORT &&
@@ -986,18 +1014,82 @@ int main(int argc, char **argv) {
           cycleSpanUs = spanUs;
         }
       }
+      if (opts.haveStartTime && opts.startTimeIsNow && opts.alignTimestampsUs > 0 &&
+          !opts.noFollowClock) {
+        /* The write probe can take a long time on a large recording. Resolve now after
+         * it so the aligned first round starts at the intended local-clock phase. */
+        opts.startTimeUs = taosGetTimestampUs();
+      }
     }
 
     /* 1 ms keeps the last write of one round strictly earlier than the first write of
      * the next, so a repetition never overwrites a single boundary row. */
     int64_t cycleUs = replayRoundCycleUs(cycleSpanUs);
+    int64_t baseShiftUs = 0;
+    int64_t replayStartUs = opts.startTimeUs;
+    bool    waitForAlignedStart = false;
+    if (opts.haveStartTime) {
+      if (!replayCheckedSubI64(opts.startTimeUs, anchorUs, &baseShiftUs)) {
+        (void)fprintf(stderr, "replay: replay time range overflows with --start-time\n");
+        replayFreeSession(&session);
+        return REPLAY_EXIT_INPUT;
+      }
+      if (opts.alignTimestampsUs > 0) {
+        int64_t alignedStartUs = 0;
+        int64_t alignedShiftUs = 0;
+        int64_t alignedCycleUs = replayAlignCycleUs(cycleUs, opts.alignTimestampsUs);
+        bool    wait = false;
+        if (alignedCycleUs == INT64_MAX ||
+            !replayPlanAlignedStart(opts.startTimeUs, anchorUs, opts.alignTimestampsUs,
+                                    opts.startTimeIsNow, &alignedStartUs, &alignedShiftUs, &wait)) {
+          (void)fprintf(stderr,
+                        "replay: --align-timestamps range overflows the 64-bit timestamp range\n");
+          replayFreeSession(&session);
+          return REPLAY_EXIT_INPUT;
+        }
+        /* --align-timestamps only adjusts the constant replay shift and the round step.
+         * Without the option the calculations below are exactly the original ones. */
+        baseShiftUs = alignedShiftUs;
+        replayStartUs = alignedStartUs;
+        waitForAlignedStart = wait;
+        cycleUs = alignedCycleUs;
+      }
+    }
     int32_t rounds = opts.repeat > 1 ? opts.repeat : 1;
+    {
+      int64_t lastRoundOffsetUs = 0;
+      int64_t lastRoundShiftUs = baseShiftUs;
+      int64_t lastRoundStartUs = replayStartUs;
+      bool    rangeOk = true;
+      if (opts.haveStartTime) {
+        int64_t ignore = 0;
+        if (rounds > 1) {
+          rangeOk = replayCheckedMulI64((int64_t)(rounds - 1), cycleUs, &lastRoundOffsetUs) &&
+                    replayCheckedAddI64(baseShiftUs, lastRoundOffsetUs, &lastRoundShiftUs) &&
+                    replayCheckedAddI64(replayStartUs, lastRoundOffsetUs, &lastRoundStartUs);
+        }
+        if (rangeOk) {
+          rangeOk = replayCheckedAddI64(dataMinUs, baseShiftUs, &ignore) &&
+                    replayCheckedAddI64(dataMaxUs, lastRoundShiftUs, &ignore) &&
+                    replayCheckedAddI64(dataMinUs, lastRoundShiftUs, &ignore) &&
+                    replayCheckedAddI64(dataMaxUs, baseShiftUs, &ignore);
+        }
+        if (rangeOk && rounds > 1) {
+          rangeOk = replayCheckedAddI64(lastRoundStartUs, cycleSpanUs, &ignore);
+        }
+      }
+      if (!rangeOk) {
+        (void)fprintf(stderr, "replay: replay time range overflows the 64-bit timestamp range\n");
+        replayFreeSession(&session);
+        return REPLAY_EXIT_INPUT;
+      }
+    }
 
     if (rounds > 1) {
       char first[40];
       char last[40];
-      bool haveFirst = replayFormatLocalTime(opts.startTimeUs, first, sizeof(first));
-      bool haveLast = replayFormatLocalTime(opts.startTimeUs + cycleSpanUs, last, sizeof(last));
+      bool haveFirst = replayFormatLocalTime(replayStartUs, first, sizeof(first));
+      bool haveLast = replayFormatLocalTime(replayStartUs + cycleSpanUs, last, sizeof(last));
       (void)printf("replay: %d rounds, replay clock %s%s%s%s, round step %" PRId64 "s\n", rounds,
                    haveFirst ? first : "?", haveLast ? " .. " : "", haveLast ? last : "",
                    cycleSpanUs > 0 ? " (recorded duration)" : " (no span)", cycleUs / 1000000);
@@ -1030,9 +1122,9 @@ int main(int argc, char **argv) {
        * operator asked for that instant, and waiting would turn
        * `--start-time 2030-01-01` into a hang.
        */
-      if (round > 0 && opts.startTimeIsNow && !opts.noFollowClock) {
+      if ((round > 0 || waitForAlignedStart) && opts.startTimeIsNow && !opts.noFollowClock) {
         int64_t waitUs =
-            replayWallClockWaitUs(opts.startTimeUs, cycleUs, round, taosGetTimestampUs());
+            replayWallClockWaitUs(replayStartUs, cycleUs, round, taosGetTimestampUs());
         if (waitUs > 0) {
           if (waitUs >= 1000000) {
             (void)printf("replay: round %d/%d would start %" PRId64
@@ -1062,15 +1154,14 @@ int main(int argc, char **argv) {
         }
       }
       SReplayOpts roundOpts = opts;
-      int64_t roundShiftUs =
-          opts.haveStartTime ? replayRoundShiftUs(opts.startTimeUs, anchorUs, cycleSpanUs, round) : 0;
+      int64_t roundShiftUs = opts.haveStartTime ? baseShiftUs + (int64_t)round * cycleUs : 0;
       roundOpts.timeShiftUs = roundShiftUs;
 
       char *roundDir = NULL;
       {
         char    first[40];
         char    last[40];
-        int64_t roundFirst = opts.haveStartTime ? opts.startTimeUs + (int64_t)round * cycleUs : 0;
+        int64_t roundFirst = opts.haveStartTime ? replayStartUs + (int64_t)round * cycleUs : 0;
         bool    haveFirst = opts.haveStartTime && replayFormatLocalTime(roundFirst, first, sizeof(first));
         bool    haveLast =
             opts.haveStartTime && replayFormatLocalTime(roundFirst + cycleSpanUs, last, sizeof(last));

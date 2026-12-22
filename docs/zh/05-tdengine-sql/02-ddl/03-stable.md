@@ -174,6 +174,11 @@ alter_table_option: {
 }
 ```
 
+### 风险提示
+
+1. 删除带标签索引的标签（超级表第一个标签默认建索引，其他标签可通过 `CREATE INDEX` 建索引，详见 [标签索引](../06-index-and-view/01-tagindex.md)）时，会在持有写锁期间遍历全部子表；大表场景下会长时间持有写锁，导致 `vnode` 查询停顿。
+2. 开启 `tagFilterCache` 时，`ALTER STABLE` 的 `ADD TAG` / `DROP TAG` / `MODIFY TAG` / `RENAME TAG` 操作不会触发缓存更新，可能导致查询命中陈旧结果而返回不一致的数据，只能通过重启服务端 taosd 或等待 LRU 淘汰清空。
+
 **使用说明**
 
 修改超级表的结构会对其下的所有子表生效。无法针对某个特定子表修改表结构。标签结构的修改需要对超级表下发，TDengine 会自动作用于此超级表的所有子表。
