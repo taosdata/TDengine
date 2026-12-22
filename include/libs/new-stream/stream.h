@@ -43,6 +43,7 @@ extern "C" {
 #define STREAM_FLAG_REDEPLOY_RUNNER (1 << 2)
 #define STREAM_FLAG_REF_EXT_SOURCE  (1 << 3)  // stream references at least one external source
 #define STREAM_FLAG_REMOTE_READER_DEPLOY (1 << 4)  // Heartbeat action flag for a replayable remote Reader.
+#define STREAM_FLAG_EXTEND_ARCHIVE_BUDGET (1 << 5)  // Reader may combine archive pages across the 4 MiB boundary.
 // Stored on SStreamObj.flags only (never on task status): while a START / STOP STREAM is pending in a
 // transaction, the stream is in META_TXN_PRE_ALTER and this bit holds the target state, set = "stopped".
 // It is meaningful only in that state. The bit is persisted with the stream object, so keep its value.

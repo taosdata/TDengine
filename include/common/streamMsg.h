@@ -1812,6 +1812,14 @@ typedef enum {
 int32_t tStreamWalNullMaskSlot(const SSDataBlock* block);
 int32_t tStreamWalPhysicalTsSlot(const SSDataBlock* block);
 
+// An archive-only poll can look ahead across at most 16 complete 4 MiB pages.
+// The first cursor remains in the legacy empty response. Later cursors are optional.
+#define STREAM_WAL_ARCHIVE_MAX_PAGES 16
+typedef struct {
+  int32_t count;
+  int64_t cursors[STREAM_WAL_ARCHIVE_MAX_PAGES][2];  // next WAL version, ingest time in us
+} SStreamWalArchivePages;
+
 typedef struct SSTriggerWalNewRsp {
   SSHashObj*           indexHash;
   void*                dataBlock;
@@ -1831,6 +1839,7 @@ typedef struct SSTriggerWalNewRsp {
   bool                 isCalc;
   bool                 checkAlter;
   bool                 needReturn;
+  SStreamWalArchivePages* archivePages;  // local storage for the optional empty-page suffix
 } SSTriggerWalNewRsp;
 
 typedef struct SSTriggerWalDataNewRequest {

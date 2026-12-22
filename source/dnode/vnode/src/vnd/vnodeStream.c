@@ -3309,41 +3309,75 @@ static bool walRecordUnavailable(int32_t code) {
   return code == TSDB_CODE_WAL_LOG_NOT_EXIST || code == TSDB_CODE_WAL_INVALID_VER || code == TAOS_SYSTEM_ERROR(ENOENT);
 }
 
-// Upper bound of archive body bytes skipped in one reader request, so a long archive backfill cannot pin a reader
-// thread. The record that crosses the bound is still consumed, so the cursor always advances.
-#define STREAM_WAL_ARCHIVE_SKIP_BYTES (4 * 1024 * 1024)
+// Per poll, charge logical bytes even for a prefix read. Finish the crossing record so the cursor always advances.
+#define STREAM_WAL_ARCHIVE_SKIP_BYTES     (4 * 1024 * 1024)
+#define STREAM_WAL_ARCHIVE_SKIP_MAX_BYTES (STREAM_WAL_ARCHIVE_MAX_PAGES * STREAM_WAL_ARCHIVE_SKIP_BYTES)
+#define STREAM_WAL_ARCHIVE_SKIP_SLICE_NS  (2 * NANOSECOND_PER_MSEC)
 
-// Real-time stream readers ignore ARCHIVE INSERT INTO SELECT writes. The mark is the submit version in the body,
-// so the body must already be fetched.
-static bool walIsArchiveSubmit(const SWalCont* wCont) {
-  return wCont->msgType == TDMT_VND_SUBMIT && walContBodyLen(wCont) >= (int32_t)sizeof(SSubmitReq2Msg) &&
-         IS_ARCHIVE_SUBMIT_MSG(walContBody(wCont));
+typedef struct {
+  int64_t startNs;
+  int64_t skippedBytes;
+  int64_t pageBytes;
+} SStreamWalArchiveBudget;
+
+static bool walArchiveBudgetExhausted(SStreamWalArchiveBudget* budget, const SWalReader* wal,
+                                      const SStreamTriggerReaderInfo* reader, const SSTriggerWalNewRsp* rsp) {
+  int32_t bytes = walContBodyLen(&wal->pHead->head);
+  budget->skippedBytes += bytes;
+  budget->pageBytes += bytes;
+  if (budget->skippedBytes < STREAM_WAL_ARCHIVE_SKIP_BYTES) return false;
+
+  const SStreamTask*      task = reader->pTask;
+  SStreamWalArchivePages* pages = rsp->archivePages;
+  if (!pages || !task || !(task->flags & STREAM_FLAG_EXTEND_ARCHIVE_BUDGET) || !walStreamCanProbeSubmit(wal) ||
+      rsp->totalRows > 0 || taosArrayGetSize(reader->pendingGroupColRefresh) > 0) {
+    return true;
+  }
+
+  // A remote binding change may have no local WAL record. Before extending the first page, keep a real
+  // META request per page if streamMaybeRecheckVTableCache can run, even when this check was throttled.
+  if (pages->count == 0 && reader->vtbCache != NULL) {
+    taosRLockLatch(&reader->vtbCache->lock);
+    bool needsRecheck = reader->vtbCache->valid;
+    taosRUnLockLatch(&reader->vtbCache->lock);
+    if (needsRecheck) return true;
+  }
+
+  // Preserve each original page boundary. A crossing record belongs wholly to the page it completes.
+  if (budget->pageBytes >= STREAM_WAL_ARCHIVE_SKIP_BYTES) {
+    pages->cursors[pages->count][0] = rsp->ver;
+    pages->cursors[pages->count][1] = rsp->verTime;
+    ++pages->count;
+    budget->pageBytes = 0;
+  }
+  if (pages->count == STREAM_WAL_ARCHIVE_MAX_PAGES || budget->skippedBytes >= STREAM_WAL_ARCHIVE_SKIP_MAX_BYTES) {
+    return true;
+  }
+  int64_t nowNs = taosGetMonoTimestampNs();
+  return budget->startNs <= 0 || nowNs < budget->startNs || nowNs - budget->startNs >= STREAM_WAL_ARCHIVE_SKIP_SLICE_NS;
 }
 
-// Archive records skipped by one request count against STREAM_WAL_ARCHIVE_SKIP_BYTES. Returns whether wCont was
-// skipped; *pIncomplete is set when the budget runs out and the scan must stop.
-static bool walSkipArchiveSubmit(const SWalCont* wCont, int64_t* pSkipped, bool* pIncomplete) {
-  if (!walIsArchiveSubmit(wCont)) return false;
-  *pSkipped += walContBodyLen(wCont);
-  *pIncomplete = *pSkipped >= STREAM_WAL_ARCHIVE_SKIP_BYTES;
-  return true;
-}
-
-// Empty WAL pages carry version and ingest time. A third int64 is appended only when the archive skip budget
-// stopped the scan, so ordinary empty pages keep the two-int64 layout older triggers expect.
-static int32_t fillWalEmptyRsp(void** ppBuf, size_t* pSize, bool cacheable, int64_t ver, int64_t verTime,
-                               bool walScanIncomplete, bool boundedEmpty) {
-  size_t size = sizeof(int64_t) * (boundedEmpty ? 1 : (walScanIncomplete ? 3 : 2));
+// The first page is safe even for a Trigger that ignores the suffix. Do not commit a partial page:
+// its remaining budget determines which ordinary rows the next poll can deliver together.
+static int32_t fillWalEmptyRsp(void** ppBuf, size_t* pSize, bool cacheable, const SSTriggerWalNewRsp* rsp,
+                               bool boundedEmpty) {
+  const SStreamWalArchivePages* pages = rsp->archivePages;
+  bool   hasPages = !boundedEmpty && pages && pages->count > 0;
+  bool   incomplete = rsp->walScanIncomplete || hasPages;
+  size_t extra = hasPages ? (pages->count - 1) * sizeof(pages->cursors[0]) : 0;
+  size_t size = boundedEmpty ? sizeof(int64_t) : (incomplete ? 3 : 2) * sizeof(int64_t) + extra;
   void*  buf = cacheable ? taosMemoryMalloc(size) : rpcMallocCont(size);
   if (buf == NULL) {
     *ppBuf = NULL;
     *pSize = 0;
     return terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
   }
-  *(int64_t*)buf = ver;
+  int64_t* values = buf;
+  values[0] = hasPages ? pages->cursors[0][0] : rsp->ver;
   if (!boundedEmpty) {
-    *(((int64_t*)buf) + 1) = verTime;
-    if (walScanIncomplete) *(((int64_t*)buf) + 2) = 1;
+    values[1] = hasPages ? pages->cursors[0][1] : rsp->verTime;
+    if (incomplete) values[2] = 1;
+    if (extra) memcpy(values + 3, pages->cursors + 1, extra);
   }
   *ppBuf = buf;
   *pSize = size;
@@ -3354,7 +3388,7 @@ static int32_t processWalVerMetaNew(SVnode* pVnode, SSTriggerWalNewRsp* rsp, SSt
                        int64_t ctime, bool requireAllVersions) {
   int32_t code = 0;
   int32_t lino = 0;
-  int64_t archiveSkipped = 0;
+  SStreamWalArchiveBudget budget = {.startNs = taosGetMonoTimestampNs()};
   void* pTask = sStreamReaderInfo->pTask;
 
   SWalReader* pWalReader = walOpenReader(pVnode->pWal, 0);
@@ -3387,17 +3421,24 @@ seek:
   while (1) {
     int64_t nextVer = pWalReader->curVersion;
     // Applied versions only advance while this Reader is active. Check before
-    // walNextValidMsg so a later advance cannot misclassify a caught-up result.
+    // walNextStreamMsg so a later advance cannot misclassify a caught-up result.
     if (nextVer > walGetAppliedVer(pWalReader->pWal)) {
       rsp->verTime = taosGetTimestampUs();
       code = TSDB_CODE_SUCCESS;
       goto end;
     }
-    code = walNextValidMsg(pWalReader, true);
+    bool archive = false;
+    bool archiveOnly = budget.skippedBytes >= STREAM_WAL_ARCHIVE_SKIP_BYTES;
+    code = walNextStreamMsg(pWalReader, archiveOnly, &archive);
     if (walRecordUnavailable(code)) {
       int64_t firstVer = walGetFirstVer(pWalReader->pWal);
       if (nextVer < firstVer) {
         STREAM_CHECK_CONDITION_GOTO(requireAllVersions, TSDB_CODE_WAL_LOG_NOT_EXIST);
+        if (archiveOnly) {
+          rsp->walScanIncomplete = true;
+          code = TSDB_CODE_SUCCESS;
+          break;
+        }
         // Keep rows already read; only the unread reclaimed versions are lost.
         rsp->ver = firstVer;
         walReadReset(pWalReader);
@@ -3405,6 +3446,10 @@ seek:
       }
     }
     STREAM_CHECK_RET_GOTO(code);
+    if (archiveOnly && !archive) {
+      rsp->walScanIncomplete = true;
+      break;
+    }
     SWalCont* wCont = &pWalReader->pHead->head;
     rsp->verTime = wCont->ingestTs;
     // The request cutoff is nanoseconds; WAL ingest timestamps are microseconds.
@@ -3413,7 +3458,8 @@ seek:
       break;
     }
     rsp->ver = pWalReader->curVersion;
-    if (walSkipArchiveSubmit(wCont, &archiveSkipped, &rsp->walScanIncomplete)) {
+    if (archive) {
+      rsp->walScanIncomplete = walArchiveBudgetExhausted(&budget, pWalReader, sStreamReaderInfo, rsp);
       ST_TASK_TLOG("vgId:%d stream reader skip archive wal ver:%" PRId64, TD_VID(pVnode), wCont->version);
       if (rsp->walScanIncomplete) break;
       continue;
@@ -4645,7 +4691,7 @@ static void filterIndexHash(SSHashObj* indexHash, SColumnInfoData* pRet){
 
 static int32_t prepareIndexMetaData(SWalReader* pWalReader, SStreamTriggerReaderInfo* sStreamReaderInfo,
                                     SSTriggerWalNewRsp* resultRsp, int64_t endVer,
-                                    bool requireAllVersions) {
+                                    bool requireAllVersions, int64_t* firstDataVer) {
   int32_t      code = 0;
   int32_t      lino = 0;
   void* pTask = sStreamReaderInfo->pTask;
@@ -4654,6 +4700,7 @@ static int32_t prepareIndexMetaData(SWalReader* pWalReader, SStreamTriggerReader
     resultRsp->verTime = taosGetTimestampUs();
     goto end;
   }
+  SStreamWalArchiveBudget budget = {.startNs = taosGetMonoTimestampNs()};
   code = walReaderSeekVer(pWalReader, resultRsp->ver);
   if (walRecordUnavailable(code)) {
     int64_t first = walGetFirstVer(pWalReader->pWal);
@@ -4667,15 +4714,28 @@ static int32_t prepareIndexMetaData(SWalReader* pWalReader, SStreamTriggerReader
   }
   STREAM_CHECK_RET_GOTO(code);
 
-  int64_t archiveSkipped = 0;
   while (1) {
-    if (endVer > 0 && pWalReader->curVersion >= endVer) break;
-    if (pWalReader->curVersion > walGetAppliedVer(pWalReader->pWal)) {
+    int64_t nextVer = pWalReader->curVersion;
+    if (endVer > 0 && nextVer >= endVer) break;
+    if (nextVer > walGetAppliedVer(pWalReader->pWal)) {
       resultRsp->verTime = taosGetTimestampUs();
       break;
     }
-    code = walNextValidMsg(pWalReader, true);
+    bool archive = false;
+    bool archiveOnly = budget.skippedBytes >= STREAM_WAL_ARCHIVE_SKIP_BYTES;
+    code = walNextStreamMsg(pWalReader, archiveOnly, &archive);
+    // Retention can race a cross-segment probe. Deliver completed pages and let the next poll seek again.
+    if (archiveOnly && !requireAllVersions && walRecordUnavailable(code) &&
+        nextVer < walGetFirstVer(pWalReader->pWal)) {
+      resultRsp->walScanIncomplete = true;
+      code = TSDB_CODE_SUCCESS;
+      break;
+    }
     STREAM_CHECK_RET_GOTO(code);
+    if (archiveOnly && !archive) {
+      resultRsp->walScanIncomplete = true;
+      break;
+    }
     SWalCont* wCont = &pWalReader->pHead->head;
     if (endVer > 0 && wCont->version >= endVer) {
       resultRsp->ver = endVer;
@@ -4683,7 +4743,10 @@ static int32_t prepareIndexMetaData(SWalReader* pWalReader, SStreamTriggerReader
     }
     resultRsp->ver = pWalReader->curVersion;
     resultRsp->verTime = wCont->ingestTs;
-    if (walSkipArchiveSubmit(wCont, &archiveSkipped, &resultRsp->walScanIncomplete)) {
+    if (archive) {
+      // Retention may remove the archive-only prefix before the data pass. Never skip an unverified version.
+      if (*firstDataVer == wCont->version) *firstDataVer = resultRsp->ver;
+      resultRsp->walScanIncomplete = walArchiveBudgetExhausted(&budget, pWalReader, sStreamReaderInfo, resultRsp);
       ST_TASK_TLOG("%s skip archive wal ver:%" PRId64, __func__, wCont->version);
       if (resultRsp->walScanIncomplete) break;
       continue;
@@ -4788,24 +4851,26 @@ static int32_t processWalVerMetaDataNew(SVnode* pVnode, SStreamTriggerReaderInfo
   STREAM_CHECK_NULL_GOTO(pWalReader, terrno);
   blockDataEmpty(resultRsp->dataBlock);
   blockDataEmpty(resultRsp->metaBlock);
-  int64_t lastVer = resultRsp->ver;
+  int64_t firstDataVer = resultRsp->ver;
   STREAM_CHECK_CONDITION_GOTO(requireAllVersions && resultRsp->ver < walGetFirstVer(pWalReader->pWal),
                               TSDB_CODE_WAL_LOG_NOT_EXIST);
   STREAM_CHECK_RET_GOTO(prepareIndexMetaData(pWalReader, sStreamReaderInfo, resultRsp, endVer,
-                                              requireAllVersions));
+                                              requireAllVersions, &firstDataVer));
   STREAM_CHECK_CONDITION_GOTO(resultRsp->totalRows == 0, TDB_CODE_SUCCESS);
 
   buildIndexHash(resultRsp->indexHash, pTask);
   STREAM_CHECK_RET_GOTO(blockDataEnsureCapacity(((SSDataBlock*)resultRsp->dataBlock), resultRsp->totalRows));
-  while(lastVer < resultRsp->ver) {
-    STREAM_CHECK_RET_GOTO(walFetchHead(pWalReader, lastVer++));
+  while (firstDataVer < resultRsp->ver) {
+    STREAM_CHECK_RET_GOTO(walFetchHead(pWalReader, firstDataVer++));
     if(pWalReader->pHead->head.msgType != TDMT_VND_SUBMIT) {
       STREAM_CHECK_RET_GOTO(walSkipFetchBody(pWalReader));
       continue;
     }
-    STREAM_CHECK_RET_GOTO(walFetchBody(pWalReader));
+    // Archive records after the first non-archive version can still be interleaved with live rows.
+    bool archive = false;
+    STREAM_CHECK_RET_GOTO(walFetchStreamBody(pWalReader, false, &archive));
+    if (archive) continue;
     SWalCont* wCont = &pWalReader->pHead->head;
-    if (walIsArchiveSubmit(wCont)) continue;
     void*   pBody = POINTER_SHIFT(walContBody(wCont), sizeof(SSubmitReq2Msg));
     int32_t bodyLen = walContBodyLen(wCont) - sizeof(SSubmitReq2Msg);
     ST_TASK_DLOG("process wal ver:%" PRId64 ", type:%d, bodyLen:%d", wCont->version, wCont->msgType, bodyLen);
@@ -7820,7 +7885,12 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
   void*        buf = NULL;
   size_t       size = 0;
   int64_t      lastVer = 0;
-  SSTriggerWalNewRsp resultRsp = {0};
+  SSTriggerWalNewRsp     resultRsp = {0};
+  SStreamWalArchivePages pages = {0};
+  if (req->base.sessionId == STREAM_TRIGGER_REALTIME_SESSIONID && !req->base.timeAlignWalRound &&
+      !req->walMetaNewReq.requireAllVersions && req->walMetaNewReq.ctime == INT64_MAX) {
+    resultRsp.archivePages = &pages;
+  }
   SArray*      pGroupInfoHandles = NULL;
   int32_t            pendingConsumed = 0;
   bool               skipWalScan = false;
@@ -7909,8 +7979,7 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
 end:
   if (code == 0 && resultRsp.totalRows == 0 && taosArrayGetSize(resultRsp.groupInfos) == 0) {
     code = TSDB_CODE_STREAM_NO_DATA;
-    int32_t emptyCode =
-        fillWalEmptyRsp(&buf, &size, cacheable, resultRsp.ver, resultRsp.verTime, resultRsp.walScanIncomplete, false);
+    int32_t emptyCode = fillWalEmptyRsp(&buf, &size, cacheable, &resultRsp, false);
     if (emptyCode != TSDB_CODE_SUCCESS) {
       code = emptyCode;
     }
@@ -7950,7 +8019,12 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
   int32_t      lino = 0;
   void*        buf = NULL;
   size_t       size = 0;
-  SSTriggerWalNewRsp resultRsp = {0};
+  SSTriggerWalNewRsp     resultRsp = {0};
+  SStreamWalArchivePages pages = {0};
+  if (req->base.sessionId == STREAM_TRIGGER_REALTIME_SESSIONID && !req->base.timeAlignWalRound &&
+      !req->walMetaDataNewReq.requireAllVersions && req->walMetaDataNewReq.endVer == 0) {
+    resultRsp.archivePages = &pages;
+  }
   SArray*      pGroupInfoHandles = NULL;
   int32_t            pendingConsumed = 0;
   bool               skipWalScan = false;
@@ -8061,8 +8135,7 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
 end:
   if (code == 0 && resultRsp.totalRows == 0 && taosArrayGetSize(resultRsp.groupInfos) == 0) {
     code = TSDB_CODE_STREAM_NO_DATA;
-    int32_t emptyCode = fillWalEmptyRsp(&buf, &size, cacheable, resultRsp.ver, resultRsp.verTime,
-                                        resultRsp.walScanIncomplete, boundedEmpty);
+    int32_t emptyCode = fillWalEmptyRsp(&buf, &size, cacheable, &resultRsp, boundedEmpty);
     if (emptyCode != TSDB_CODE_SUCCESS) {
       code = emptyCode;
     }

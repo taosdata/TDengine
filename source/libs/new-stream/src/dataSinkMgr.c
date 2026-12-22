@@ -2107,11 +2107,8 @@ void releaseDataResult(void** pIter) {
     for (int32_t i = 0; i < pResult->tmpBlocksInMem->size; ++i) {
       SSDataBlock** ppBlk = (SSDataBlock**)taosArrayGet(pResult->tmpBlocksInMem, i);
       if (*ppBlk != NULL) {
-        if (pResult->scopedResult) {
-          blockDataDestroy(*ppBlk);
-        } else {
-          taosMemoryFree(*ppBlk);
-        }
+        // tmp blocks are decoded SSDataBlocks, so release both the shell and its column data
+        blockDataDestroy(*ppBlk);
         *ppBlk = NULL;
       }
     }

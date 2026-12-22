@@ -7287,6 +7287,14 @@ int32_t castFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
       case TSDB_DATA_TYPE_DECIMAL64:
       case TSDB_DATA_TYPE_DECIMAL: {
         SDataType iT = GET_COL_DATA_TYPE(pInput[0].columnData->info), oT = GET_COL_DATA_TYPE(pOutput->columnData->info);
+        if (inputType != iT.type) {
+          // A JSON input was decoded into its inner scalar type; describe that type
+          // instead of the JSON column type so convertToDecimal dispatches on it.
+          iT.type = (uint8_t)inputType;
+          iT.precision = 0;
+          iT.scale = 0;
+          iT.bytes = tDataTypes[inputType].bytes;
+        }
         if (inputType == TSDB_DATA_TYPE_NCHAR) {
           int32_t len = taosUcs4ToMbs((TdUcs4 *)(varDataVal(input)), varDataLen(input), convBuf, pInput->charsetCxt);
           if (len < 0) {
@@ -7296,18 +7304,27 @@ int32_t castFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
           convBuf[len] = 0;
           iT.bytes = len;
           code = convertToDecimal(convBuf, &iT, output, &oT);
-        } else {
-          if (IS_VAR_DATA_TYPE(iT.type)) {
-            if (IS_STR_DATA_BLOB(iT.type)) {
-              iT.bytes = blobDataLen(input);
-              code = convertToDecimal(blobDataVal(input), &iT, output, &oT);
-            } else {
-              iT.bytes = varDataLen(input);
-              code = convertToDecimal(varDataVal(input), &iT, output, &oT);
-            }
+        } else if (IS_VAR_DATA_TYPE(inputType)) {
+          if (IS_STR_DATA_BLOB(inputType)) {
+            iT.bytes = blobDataLen(input);
+            code = convertToDecimal(blobDataVal(input), &iT, output, &oT);
           } else {
-            code = convertToDecimal(input, &iT, output, &oT);
+            iT.bytes = varDataLen(input);
+            code = convertToDecimal(varDataVal(input), &iT, output, &oT);
           }
+        } else if (pInput[0].columnData->info.type == TSDB_DATA_TYPE_JSON) {
+          // A decoded JSON fixed-width scalar sits right after the one-byte inner
+          // type tag, which is not naturally aligned; copy it out before reading.
+          union {
+            double   d;
+            int64_t  i;
+            uint64_t u;
+            uint8_t  raw[16];
+          } alignedScalar;
+          memcpy(&alignedScalar, input, tDataTypes[inputType].bytes);
+          code = convertToDecimal(&alignedScalar, &iT, output, &oT);
+        } else {
+          code = convertToDecimal(input, &iT, output, &oT);
         }
         if (code != TSDB_CODE_SUCCESS) {
           terrno = code;
