@@ -1329,6 +1329,11 @@ int32_t msmBuildReaderDeployInfo(SStmTaskDeploy* pDeploy, void* calcScanPlan, SS
   
   if (triggerReader) {
     SStreamReaderDeployFromTrigger* pTrigger = &pMsg->msg.trigger;
+    // An empty page lets the Trigger observe IDLE and MAX_DELAY before later input changes the window.
+    STREAM_CLR_FLAG(pDeploy->task.flags, STREAM_FLAG_EXTEND_ARCHIVE_BUDGET);
+    if (!pInfo->pCreate->idleTimeoutMs && !pInfo->pCreate->maxDelay && !pInfo->pCreate->maxDelayTagColId) {
+      pDeploy->task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+    }
     pTrigger->triggerTblName = pInfo->pCreate->triggerTblName;
     pTrigger->triggerTblUid = pInfo->pCreate->triggerTblUid;
     pTrigger->triggerTblSuid = pInfo->pCreate->triggerTblSuid;
