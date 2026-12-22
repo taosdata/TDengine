@@ -170,8 +170,8 @@ static int32_t tsdbDataFileReadHeadFooter(SDataFileReader *reader) {
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code), reader->fd[ftype] ? reader->fd[ftype]->path : "n/a");
   }
   return code;
 }
@@ -196,8 +196,8 @@ static int32_t tsdbDataFileReadTombFooter(SDataFileReader *reader) {
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code), reader->fd[ftype] ? reader->fd[ftype]->path : "n/a");
   }
   return code;
 }
@@ -317,8 +317,8 @@ int32_t tsdbDataFileReadBrinBlk(SDataFileReader *reader, const TBrinBlkArray **b
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code), reader->fd[TSDB_FTYPE_HEAD] ? reader->fd[TSDB_FTYPE_HEAD]->path : "n/a");
     taosMemoryFree(data);
   }
   return code;
@@ -329,9 +329,10 @@ int32_t tsdbDataFileReadBrinBlock(SDataFileReader *reader, const SBrinBlk *brinB
   int32_t lino = 0;
 
   if (brinBlk->numOfPKs < 0 || brinBlk->numOfPKs > TD_MAX_PK_COLS) {
-    tsdbError("vgId:%d %s failed at %s:%d since brin block numOfPKs %d is out of range [0, %d] (file corrupted)",
+    tsdbError("vgId:%d %s failed at %s:%d since brin block numOfPKs %d is out of range [0, %d] (file corrupted),"
+              " fname:%s",
               TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, __LINE__, (int)brinBlk->numOfPKs,
-              (int)TD_MAX_PK_COLS);
+              (int)TD_MAX_PK_COLS, reader->fd[TSDB_FTYPE_HEAD] ? reader->fd[TSDB_FTYPE_HEAD]->path : "n/a");
     TSDB_CHECK_CODE(code = TSDB_CODE_FILE_CORRUPTED, lino, _exit);
   }
 
@@ -425,8 +426,8 @@ int32_t tsdbDataFileReadBrinBlock(SDataFileReader *reader, const SBrinBlk *brinB
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code), reader->fd[TSDB_FTYPE_HEAD] ? reader->fd[TSDB_FTYPE_HEAD]->path : "n/a");
   }
   return code;
 }
@@ -462,8 +463,9 @@ int32_t tsdbDataFileReadBlockData(SDataFileReader *reader, const SBrinRecord *re
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s fid %d failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, fid,
-              __FILE__, lino, tstrerror(code));
+    tsdbError("vgId:%d %s fid %d failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              fid, __FILE__, lino, tstrerror(code),
+              reader->fd[TSDB_FTYPE_DATA] ? reader->fd[TSDB_FTYPE_DATA]->path : "n/a");
   }
   return code;
 }
@@ -497,6 +499,11 @@ static int32_t tsdbReadBlockKeys(SDataFileReader *reader,
   if (checkIdentity &&
       (hdr->suid != record->suid || hdr->uid != record->uid ||
        hdr->nRow != record->numRow)) {
+    tsdbError("vgId:%d %s failed at %s:%d since identity mismatch, suid:%" PRId64 "/%" PRId64
+              " uid:%" PRId64 "/%" PRId64 " nRow:%d/%d, fname:%s",
+              TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, __LINE__, hdr->suid, record->suid, hdr->uid,
+              record->uid, hdr->nRow, record->numRow,
+              reader->fd[TSDB_FTYPE_DATA] ? reader->fd[TSDB_FTYPE_DATA]->path : "n/a");
     TSDB_CHECK_CODE(code = TSDB_CODE_FILE_CORRUPTED, lino, _exit);
   }
 
@@ -516,6 +523,11 @@ static int32_t tsdbReadBlockKeys(SDataFileReader *reader,
   }
 
 _exit:
+  if (code) {
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code),
+              reader->fd[TSDB_FTYPE_DATA] ? reader->fd[TSDB_FTYPE_DATA]->path : "n/a");
+  }
   return code;
 }
 
@@ -739,8 +751,9 @@ static int32_t tsdbReadRequestedColumns(SDataFileReader *reader,
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s fid:%d failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, fid,
-              __FILE__, lino, tstrerror(code));
+    tsdbError("vgId:%d %s fid:%d failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              fid, __FILE__, lino, tstrerror(code),
+              reader->fd[TSDB_FTYPE_DATA] ? reader->fd[TSDB_FTYPE_DATA]->path : "n/a");
   }
   return code;
 }

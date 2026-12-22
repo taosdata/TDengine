@@ -2186,6 +2186,75 @@ TEST(testCase, secDecompressRejectsRawSizeMismatch) {
   EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_INVALID_PARA);
 }
 
+TEST(testCase, secDecompressRejectsInvalidDataType) {
+  // Regression: tDecompressData indexed tDataTypes[] / tDataCompress[] with the
+  // caller-supplied dataType without a range check, and the NOTYPE(0),
+  // DECIMAL(17) and DECIMAL64(21) entries carry a NULL decompress function. An
+  // out-of-range or unsupported type would read out of bounds or call a NULL
+  // function pointer, crashing taosd. The fix rejects them with
+  // TSDB_CODE_FILE_CORRUPTED before any decompression dispatch.
+  uint8_t       in[16] = {0};
+  uint8_t       out[64] = {0};
+  SCompressInfo info = {0};
+  info.originalSize = 8;
+  info.compressedSize = 8;
+  info.cmprAlg = ONE_STAGE_COMP;
+
+  info.dataType = TSDB_DATA_TYPE_MAX;  // == tDataTypes[] length → out of bounds
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  info.dataType = -1;  // negative type
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  info.dataType = TSDB_DATA_TYPE_NULL;  // NOTYPE: decompress function is NULL
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  info.dataType = TSDB_DATA_TYPE_DECIMAL;  // NULL decompress function
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  info.dataType = TSDB_DATA_TYPE_DECIMAL64;  // NULL decompress function
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  // A valid type must pass the bounds check; the decompression itself may still
+  // fail, but never with the "corrupted type" code.
+  info.dataType = TSDB_DATA_TYPE_BIGINT;
+  EXPECT_NE(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+}
+
+TEST(testCase, secDecompressAcceptsDecimalDefaultCompression) {
+  // DECIMAL / DECIMAL64 have no legacy (tDataTypes) decoder but do have a
+  // new-codec (tDataCompress) decoder. Their default compression is L1 disabled
+  // + L2 zstd, which dispatches through tDataCompress[].decompFunc. A valid
+  // decimal column must round-trip instead of being rejected as FILE_CORRUPTED.
+  const int32_t types[] = {TSDB_DATA_TYPE_DECIMAL, TSDB_DATA_TYPE_DECIMAL64};
+  for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ti++) {
+    int32_t type = types[ti];
+    int32_t bytes = tDataTypes[type].bytes;
+    const int32_t kElems = 3;
+
+    uint8_t src[48] = {0};
+    for (int32_t i = 0; i < kElems; i++) {
+      src[i * bytes] = (uint8_t)(i + 1);  // little-endian values 1, 2, 3
+    }
+
+    uint8_t       compressed[512] = {0};
+    uint8_t       decoded[48] = {0};
+    SCompressInfo cinfo = {0};
+    cinfo.dataType = type;
+    // Default DECIMAL/DECIMAL64 column compression: L1 disabled + L2 zstd (see
+    // createDefaultColCmprByType in tcol.c).
+    uint32_t cmprAlg = 0;
+    SET_COMPRESS(L1_DISABLED, L2_ZSTD, L2_LVL_MEDIUM, cmprAlg);
+    cinfo.cmprAlg = cmprAlg;
+    cinfo.originalSize = kElems * bytes;
+
+    ASSERT_EQ(tCompressData(src, &cinfo, compressed, sizeof(compressed), NULL), 0) << "type=" << type;
+    ASSERT_GT(cinfo.compressedSize, 0) << "type=" << type;
+    EXPECT_EQ(tDecompressData(compressed, &cinfo, decoded, sizeof(decoded), NULL), 0) << "type=" << type;
+    EXPECT_EQ(memcmp(src, decoded, kElems * bytes), 0) << "type=" << type;
+  }
+}
+
 TEST(testCase, secValueColumnDecompressRejectsInvalidType) {
   SValueColumn valCol = {0};
   ASSERT_EQ(tValueColumnInit(&valCol), 0);
