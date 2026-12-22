@@ -47609,6 +47609,7 @@ static int32_t stRealtimeGroupDoEventCheck(SSTriggerRealtimeGroup *pGroup) {
         // Start-condition streak check
         bool         _startNow = true;
         TSKEY        _skey = pTsData[i];  // default skey = current row; overridden to firstTs on streak satisfy
+        int64_t      precedingStartRows = 0;
         STrueForInfo startTrueFor = stGroupStartTrueForInfo(pTask, pGroup);
         if (startTrueFor.count || startTrueFor.duration) {
           // sub-event + start/end is rejected at parse time, so checkSubEvent is always false here
@@ -47619,6 +47620,9 @@ static int32_t stRealtimeGroupDoEventCheck(SSTriggerRealtimeGroup *pGroup) {
           _startNow = isTrueForSatisfied(&startTrueFor, pGroup->startCondFirstTs, pTsData[i], pGroup->startCondCount);
           if (_startNow) {
             _skey = pGroup->startCondFirstTs;  // window starts at FIRST row of streak
+            precedingStartRows = pGroup->startCondCount - 1;
+            ST_TASK_DLOG("event window start confirmed, gid:%" PRId64 ", start:%" PRId64 ", start rows:%" PRId32,
+                         pGroup->gid, _skey, pGroup->startCondCount);
           }
         }
         if (_startNow) {
@@ -47649,6 +47653,7 @@ static int32_t stRealtimeGroupDoEventCheck(SSTriggerRealtimeGroup *pGroup) {
           SSTriggerNotifyWindow newWin = {0};
           newWin.range.skey = _skey;
           newWin.range.ekey = INT64_MAX;
+          newWin.wrownum = precedingStartRows;
           pWin = taosArrayPush(pContext->pWindows, &newWin);
           QUERY_CHECK_NULL(pWin, code, lino, _end, terrno);
           if ((pTask->notifyEventType & STRIGGER_EVENT_WINDOW_OPEN) && (!checkSubEvent || pGroup->numSubWindows > 1)) {
@@ -47717,6 +47722,7 @@ static int32_t stRealtimeGroupDoEventCheck(SSTriggerRealtimeGroup *pGroup) {
           pGroup->endCondCount++;
           if (isTrueForSatisfied(&endTrueFor, pGroup->endCondFirstTs, pTsData[i], pGroup->endCondCount)) {
             _ekey = pGroup->endCondFirstTs;  // window ends at FIRST row of end streak
+            pWin->wrownum = TMAX(0, pWin->wrownum - (pGroup->endCondCount - 1));
             pGroup->endCondCount = 0;
             pGroup->endCondFirstTs = INT64_MIN;
             _closeNow = true;
@@ -47797,6 +47803,15 @@ static int32_t stRealtimeGroupCompareWindows(const void *pLeft, const void *pRig
     return 1;
   }
   return 0;
+}
+
+static bool stRealtimeGroupEventOpenSatisfiesTrueFor(const SSTriggerRealtimeGroup *pGroup,
+                                                    const SSTriggerNotifyWindow *pWin, STrueForInfo *pTrueFor) {
+  if (pGroup->endCondCount > 0 && (pTrueFor->duration > 0 || pTrueFor->count > 0)) {
+    int64_t numRows = TMAX(0, pWin->wrownum - (pGroup->endCondCount - 1));
+    return isTrueForSatisfied(pTrueFor, pWin->range.skey, pGroup->endCondFirstTs, numRows);
+  }
+  return stNotifyWindowSatisfiesTrueFor(pWin, pTrueFor);
 }
 
 static int32_t stRealtimeGroupMergeWindows(SSTriggerRealtimeGroup *pGroup) {
@@ -47967,9 +47982,11 @@ static int32_t stRealtimeGroupMergeWindows(SSTriggerRealtimeGroup *pGroup) {
   if (hasTrueFor && (trueForInfo.duration > 0 || trueForInfo.count > 0) && (pGroup->windows.neles > 0)) {
     pWin = taosArrayGetLast(pContext->pWindows);
     QUERY_CHECK_NULL(pWin, code, lino, _end, terrno);
-    if ((pWin->stateWindowId != 0 ? pWin->stateWindowOpen :
-         (pWin->range.ekey & TRIGGER_GROUP_UNCLOSED_WINDOW_MASK) != 0) &&
-        !stNotifyWindowSatisfiesTrueFor(pWin, &trueForInfo)) {
+    bool unclosed = pWin->stateWindowId != 0 ? pWin->stateWindowOpen :
+                    (pWin->range.ekey & TRIGGER_GROUP_UNCLOSED_WINDOW_MASK) != 0;
+    if (unclosed && !(pTask->triggerType == STREAM_TRIGGER_EVENT
+                          ? stRealtimeGroupEventOpenSatisfiesTrueFor(pGroup, pWin, &trueForInfo)
+                          : stNotifyWindowSatisfiesTrueFor(pWin, &trueForInfo))) {
       pGroup->pendingWinOpen = true;
       pGroup->pPendWinOpenNotify = pWin->pWinOpenNotify;
       pWin->pWinOpenNotify = NULL;
@@ -49044,6 +49061,14 @@ static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int3
                               pWin->stateWindowId <= pGroup->stateReplay.closeThrough;
     // check TRUE FOR condition
     bool meetTrueFor = !hasTrueFor || stNotifyWindowSatisfiesTrueFor(pWin, &trueForInfo);
+    bool openMeetsTrueFor = meetTrueFor;
+    if (meetTrueFor && pTask->triggerType == STREAM_TRIGGER_EVENT && i >= numClosed && pGroup->endCondCount > 0) {
+      openMeetsTrueFor = stRealtimeGroupEventOpenSatisfiesTrueFor(pGroup, pWin, &trueForInfo);
+      if (!openMeetsTrueFor) {
+        ST_TASK_DLOG("defer event window open, gid:%" PRId64 ", start:%" PRId64 ", pending end:%" PRId64
+                     ", end rows:%" PRId64, pGroup->gid, pWin->range.skey, pGroup->endCondFirstTs, pGroup->endCondCount);
+      }
+    }
     bool forceWinOpen = pWin->forceWinOpen;
     bool retryOpen = pGroup->pStateTrueFor != NULL &&
                      pGroup->pStateTrueFor->retryOpenWindowId == pWin->stateWindowId && pWin->stateWindowId != 0;
@@ -49057,7 +49082,7 @@ static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int3
       }
     }
     // Closed empty windows must not emit open events while catching up across a data gap.
-    bool ignore = i < historyOpens || ((i < nInitWins) && !forceWinOpen) || !meetTrueFor || pWin->collapsedParent ||
+    bool ignore = i < historyOpens || ((i < nInitWins) && !forceWinOpen) || !openMeetsTrueFor || pWin->collapsedParent ||
                   pWin->stateZeroPending || (retryOpen && !forceWinOpen) ||
                   (pTask->ignoreNoDataTrigger && i < numClosed && pWin->wrownum == 0);
     bool deferFirstSubWinOpen = (pTask->triggerType == STREAM_TRIGGER_EVENT && pGroup->numSubWindows == 1 &&
