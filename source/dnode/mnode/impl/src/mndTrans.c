@@ -39,7 +39,9 @@
 #define TRANS_VER2_NUMBER    2
 #define TRANS_VER3_NUMBER    3
 #define TRANS_VER_USER_DATA  4
-#define TRANS_VER_CURRENT    4 // current version
+#define TRANS_VER_CONFLICT_DBS 5
+#define TRANS_VER_CURRENT      TRANS_VER_CONFLICT_DBS
+#define TRANS_LEGACY_CONFLICT_DB_COUNT 2
 
 #define TRANS_ARRAY_SIZE     8
 #define TRANS_RESERVE_SIZE   35
@@ -250,15 +252,29 @@ SSdbRaw *mndTransEncode(STrans *pTrans) {
   int32_t code = 0;
   int32_t lino = 0;
   terrno = TSDB_CODE_INVALID_MSG;
-  int8_t sver = TRANS_VER_CURRENT;
+  size_t  conflictDbCount = taosArrayGetSize(pTrans->pConflictDbs);
+  int8_t  sver = conflictDbCount > TRANS_LEGACY_CONFLICT_DB_COUNT ? TRANS_VER_CONFLICT_DBS : TRANS_VER_USER_DATA;
+  int64_t conflictDbBytes = 0;
+  if (sver == TRANS_VER_CONFLICT_DBS) {
+    conflictDbBytes = sizeof(int32_t) + (int64_t)conflictDbCount * TSDB_DB_FNAME_LEN;
+  } else if (conflictDbCount > 0) {
+    conflictDbBytes = TRANS_LEGACY_CONFLICT_DB_COUNT * TSDB_DB_FNAME_LEN;
+  }
 
-  int32_t rawDataLen = sizeof(STrans) + TRANS_RESERVE_SIZE + pTrans->paramLen + pTrans->userDataLen;
+  int64_t rawDataLen = sizeof(STrans) + (int64_t)TRANS_RESERVE_SIZE + pTrans->paramLen + pTrans->userDataLen;
+  rawDataLen += conflictDbBytes;
   rawDataLen += mndTransGetActionsSize(pTrans->prepareActions);
   rawDataLen += mndTransGetActionsSize(pTrans->redoActions);
   rawDataLen += mndTransGetActionsSize(pTrans->undoActions);
   rawDataLen += mndTransGetActionsSize(pTrans->commitActions);
 
-  SSdbRaw *pRaw = sdbAllocRaw(SDB_TRANS, sver, rawDataLen);
+  if (rawDataLen > INT32_MAX - (int64_t)sizeof(SSdbRaw)) {
+    terrno = TSDB_CODE_SDB_INVALID_DATA_LEN;
+    mError("trans:%d, encoded transaction exceeds the SDB length limit", pTrans->id);
+    return NULL;
+  }
+
+  SSdbRaw *pRaw = sdbAllocRaw(SDB_TRANS, sver, (int32_t)rawDataLen);
   if (pRaw == NULL) {
     mError("trans:%d, failed to alloc raw since %s", pTrans->id, terrstr());
     return NULL;
@@ -344,9 +360,16 @@ SSdbRaw *mndTransEncode(STrans *pTrans) {
   SDB_SET_INT32(pRaw, dataPos, pTrans->groupParallelNum, _OVER)
 
   SDB_SET_RESERVE(pRaw, dataPos, TRANS_RESERVE_SIZE, _OVER)
-  if (pTrans->notifyDb[0] != '\0') {
-    SDB_SET_BINARY(pRaw, dataPos, pTrans->notifyDb, sizeof(pTrans->notifyDb), _OVER)
-    SDB_SET_BINARY(pRaw, dataPos, pTrans->streamDb, sizeof(pTrans->streamDb), _OVER)
+  if (sver == TRANS_VER_CONFLICT_DBS) {
+    SDB_SET_INT32(pRaw, dataPos, (int32_t)conflictDbCount, _OVER)
+  }
+  for (size_t i = 0; i < conflictDbCount; ++i) {
+    const char *dbname = taosArrayGet(pTrans->pConflictDbs, i);
+    SDB_SET_BINARY(pRaw, dataPos, dbname, TSDB_DB_FNAME_LEN, _OVER)
+  }
+  if (conflictDbCount == 1) {
+    const char emptyDb[TSDB_DB_FNAME_LEN] = {0};
+    SDB_SET_BINARY(pRaw, dataPos, emptyDb, sizeof(emptyDb), _OVER)
   }
   SDB_SET_DATALEN(pRaw, dataPos, _OVER)
 
@@ -705,11 +728,32 @@ SSdbRow *mndTransDecode(SSdbRaw *pRaw) {
   SDB_GET_INT32(pRaw, dataPos, &pTrans->groupParallelNum, _OVER)
 
   SDB_GET_RESERVE(pRaw, dataPos, TRANS_RESERVE_SIZE, _OVER)
-  if (dataPos < pRaw->dataLen) {
-    SDB_GET_BINARY(pRaw, dataPos, pTrans->notifyDb, sizeof(pTrans->notifyDb), _OVER)
-    SDB_GET_BINARY(pRaw, dataPos, pTrans->streamDb, sizeof(pTrans->streamDb), _OVER)
-    pTrans->notifyDb[sizeof(pTrans->notifyDb) - 1] = '\0';
-    pTrans->streamDb[sizeof(pTrans->streamDb) - 1] = '\0';
+  int32_t conflictDbCount = 0;
+  if (sver >= TRANS_VER_CONFLICT_DBS) {
+    SDB_GET_INT32(pRaw, dataPos, &conflictDbCount, _OVER)
+    if (conflictDbCount <= 0 ||
+        (int64_t)conflictDbCount * TSDB_DB_FNAME_LEN != pRaw->dataLen - dataPos) {
+      terrno = TSDB_CODE_SDB_INVALID_DATA_LEN;
+      goto _OVER;
+    }
+  } else if (dataPos < pRaw->dataLen) {
+    if (pRaw->dataLen - dataPos != TRANS_LEGACY_CONFLICT_DB_COUNT * TSDB_DB_FNAME_LEN) {
+      terrno = TSDB_CODE_SDB_INVALID_DATA_LEN;
+      goto _OVER;
+    }
+    conflictDbCount = TRANS_LEGACY_CONFLICT_DB_COUNT;
+  }
+  for (int32_t i = 0; i < conflictDbCount; ++i) {
+    char dbname[TSDB_DB_FNAME_LEN];
+    SDB_GET_BINARY(pRaw, dataPos, dbname, sizeof(dbname), _OVER)
+    if (dbname[sizeof(dbname) - 1] != '\0') {
+      terrno = TSDB_CODE_INVALID_MSG;
+      goto _OVER;
+    }
+    if (dbname[0] != '\0') {
+      terrno = mndTransAddConflictDb(pTrans, dbname);
+      if (terrno != TSDB_CODE_SUCCESS) goto _OVER;
+    }
   }
 
   terrno = 0;
@@ -952,6 +996,8 @@ static void mndTransDropDataImpl(STrans *pTrans, bool destroyMutex) {
     pTrans->userData = NULL;
     pTrans->userDataLen = 0;
   }
+  taosArrayDestroy(pTrans->pConflictDbs);
+  pTrans->pConflictDbs = NULL;
   if (destroyMutex) (void)taosThreadMutexDestroy(&pTrans->mutex);
 }
 
@@ -1373,6 +1419,31 @@ void mndTransSetDbName(STrans *pTrans, const char *dbname, const char *stbname) 
   }
 }
 
+static bool mndTransHasConflictDb(const STrans *pTrans, const char *dbname) {
+  for (size_t i = 0; i < taosArrayGetSize(pTrans->pConflictDbs); ++i) {
+    const char *registered = taosArrayGet(pTrans->pConflictDbs, i);
+    if (taosStrcasecmp(dbname, registered) == 0) return true;
+  }
+  return false;
+}
+
+int32_t mndTransAddConflictDb(STrans *pTrans, const char *dbname) {
+  if (pTrans == NULL || dbname == NULL || dbname[0] == '\0' || strlen(dbname) >= TSDB_DB_FNAME_LEN) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (mndTransHasConflictDb(pTrans, dbname)) return TSDB_CODE_SUCCESS;
+
+  if (pTrans->pConflictDbs == NULL) {
+    pTrans->pConflictDbs = taosArrayInit(TRANS_LEGACY_CONFLICT_DB_COUNT, TSDB_DB_FNAME_LEN);
+    if (pTrans->pConflictDbs == NULL) return terrno;
+  }
+  char name[TSDB_DB_FNAME_LEN] = {0};
+  tstrncpy(name, dbname, sizeof(name));
+  if (taosArrayPush(pTrans->pConflictDbs, name) == NULL) return terrno;
+  mDebug("trans:%d registered conflict database:%s", pTrans->id, name);
+  return TSDB_CODE_SUCCESS;
+}
+
 void mndTransSetUserData(STrans *pTrans, void* data, int32_t dataLen) {
   if (pTrans->userData != NULL) {
     taosMemoryFree(pTrans->userData);
@@ -1470,8 +1541,7 @@ static bool mndTransIsImplicitNotify(SMnode *pMnode, const STrans *pTrans) {
 
 static bool mndCheckDbConflict(const char *conflict, const STrans *pTrans) {
   if (conflict[0] == 0) return false;
-  if (taosStrcasecmp(conflict, pTrans->dbname) == 0 || taosStrcasecmp(conflict, pTrans->notifyDb) == 0 ||
-      taosStrcasecmp(conflict, pTrans->streamDb) == 0) {
+  if (taosStrcasecmp(conflict, pTrans->dbname) == 0 || mndTransHasConflictDb(pTrans, conflict)) {
     return true;
   }
   int32_t numOfDbs = mndTransDropDatabaseCount(pTrans);
@@ -1484,9 +1554,12 @@ static bool mndCheckDbConflict(const char *conflict, const STrans *pTrans) {
 }
 
 static bool mndTransDbNamesConflict(const STrans *pNew, const STrans *pTrans) {
-  if (mndCheckDbConflict(pNew->dbname, pTrans) || mndCheckDbConflict(pNew->notifyDb, pTrans) ||
-      mndCheckDbConflict(pNew->streamDb, pTrans)) {
+  if (mndCheckDbConflict(pNew->dbname, pTrans)) {
     return true;
+  }
+  for (size_t i = 0; i < taosArrayGetSize(pNew->pConflictDbs); ++i) {
+    const char *dbname = taosArrayGet(pNew->pConflictDbs, i);
+    if (mndCheckDbConflict(dbname, pTrans)) return true;
   }
   const char (*names)[TSDB_DB_FNAME_LEN] = pNew->userData;
   int32_t numOfDbs = mndTransDropDatabaseCount(pNew);
@@ -1597,7 +1670,7 @@ static bool mndCheckTransConflict(SMnode *pMnode, STrans *pNew) {
 int32_t mndTransCheckConflict(SMnode *pMnode, STrans *pTrans) {
   int32_t code = 0;
   if (pTrans->conflict == TRN_CONFLICT_DB || pTrans->conflict == TRN_CONFLICT_DB_INSIDE) {
-    if (pTrans->dbname[0] == '\0' && pTrans->stbname[0] == '\0' && pTrans->streamDb[0] == '\0' &&
+    if (pTrans->dbname[0] == '\0' && pTrans->stbname[0] == '\0' && taosArrayGetSize(pTrans->pConflictDbs) == 0 &&
         mndTransDropDatabaseCount(pTrans) == 0) {
       code = TSDB_CODE_MND_TRANS_CONFLICT;
       mError("trans:%d, failed to check tran conflict since db not set", pTrans->id);

@@ -1252,28 +1252,84 @@ TEST_F(MndTxnPendingStreamCreateTest, RoundTripPreservesBlockersWithoutRuntimeSh
 }
 
 TEST_F(MndTxnPendingStreamCreateTest, RestoredNotifyCreateProtectsEveryDatabase) {
-  STrans *pending = createTestTrans();
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> pending(createTestTrans(), mndTransDrop);
   ASSERT_NE(pending, nullptr);
   pending->id = 7;
   pending->stage = TRN_STAGE_REDO_ACTION;
   pending->conflict = TRN_CONFLICT_DB_INSIDE;
   pending->originRpcType = TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
-  tstrncpy(pending->dbname, "1.output_db", sizeof(pending->dbname));
-  tstrncpy(pending->streamDb, "1.source_db", sizeof(pending->streamDb));
-  tstrncpy(pending->notifyDb, "1.notify_db", sizeof(pending->notifyDb));
-  SSdbRaw *raw = mndTransEncode(pending);
-  mndTransDrop(pending);
-  ASSERT_TRUE(WriteRaw(raw, SDB_STATUS_READY));
+  mndTransSetDbName(pending.get(), "1.stream_db", nullptr);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(pending.get(), "1.stream_db"));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(pending.get(), "1.notify_db"));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(pending.get(), "1.NOTIFY_DB"));
+  ASSERT_EQ(2, taosArrayGetSize(pending->pConflictDbs));
+  mndTransSetDbName(pending.get(), "1.output_db", nullptr);
+  ASSERT_TRUE(WriteRaw(mndTransEncode(pending.get()), SDB_STATUS_READY));
 
   STrans drop = {};
   drop.id = 8;
   drop.conflict = TRN_CONFLICT_DB;
-  for (const char *dbName : {"1.source_db", "1.notify_db", "1.output_db"}) {
+  for (const char *dbName : {"1.stream_db", "1.notify_db", "1.output_db"}) {
     mndTransSetDbName(&drop, dbName, nullptr);
     EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, mndTransCheckConflict(&node_, &drop)) << dbName;
   }
   mndTransSetDbName(&drop, "1.unrelated_db", nullptr);
   EXPECT_EQ(TSDB_CODE_SUCCESS, mndTransCheckConflict(&node_, &drop));
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredConflictDbListSupportsMoreThanTwoAdditionalDatabases) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> pending(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, pending);
+  pending->id = 7;
+  pending->stage = TRN_STAGE_REDO_ACTION;
+  pending->conflict = TRN_CONFLICT_DB_INSIDE;
+  const char *dbNames[] = {"1.db_a", "1.db_b", "1.db_c"};
+  for (const char *dbName : dbNames) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(pending.get(), dbName));
+  }
+  ASSERT_TRUE(WriteRaw(mndTransEncode(pending.get()), SDB_STATUS_READY));
+
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> drop(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, drop);
+  drop->id = 8;
+  drop->conflict = TRN_CONFLICT_DB;
+  for (const char *dbName : dbNames) {
+    mndTransSetDbName(drop.get(), dbName, nullptr);
+    EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, mndTransCheckConflict(&node_, drop.get())) << dbName;
+  }
+  mndTransSetDbName(drop.get(), "1.unrelated_db", nullptr);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, mndTransCheckConflict(&node_, drop.get()));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(drop.get(), "1.DB_C"));
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, mndTransCheckConflict(&node_, drop.get()));
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredLegacyNotifyCreateImportsBothDatabaseSlots) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> pending(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, pending);
+  pending->id = 7;
+  pending->stage = TRN_STAGE_REDO_ACTION;
+  pending->conflict = TRN_CONFLICT_DB_INSIDE;
+  pending->originRpcType = TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
+  mndTransSetDbName(pending.get(), "1.output_db", nullptr);
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(pending.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  const char legacyDbs[2][TSDB_DB_FNAME_LEN] = {"1.notify_db", "1.stream_db"};
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 4, base->dataLen + sizeof(legacyDbs)), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, base->dataLen));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            sdbSetRawBinary(legacy.get(), base->dataLen, legacyDbs[0], sizeof(legacyDbs)));
+  ASSERT_TRUE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+
+  STrans drop = {};
+  drop.id = 8;
+  drop.conflict = TRN_CONFLICT_DB;
+  for (const auto &dbname : legacyDbs) {
+    mndTransSetDbName(&drop, dbname, nullptr);
+    EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, mndTransCheckConflict(&node_, &drop)) << dbname;
+  }
 }
 
 TEST_F(MndTxnPendingStreamCreateTest, RestoredNotifyDropProtectsDatabasesWithoutVnodeParticipants) {
