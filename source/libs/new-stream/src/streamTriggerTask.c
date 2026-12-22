@@ -73,6 +73,7 @@ void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
 #define STREAM_TRIGGER_CHECK_INTERVAL_US  (STREAM_TRIGGER_CHECK_INTERVAL_MS * 1000LL)
 #define STREAM_TRIGGER_IDLE_TIME_NS       1 * NANOSECOND_PER_SEC  // 1s, todo(kjq): increase the wait time to 10s
 #define STREAM_TRIGGER_NOTICE_RETRY_NS    (50 * NANOSECOND_PER_MSEC)
+#define STREAM_TRIGGER_ARCHIVE_REPOLL_NS  (50 * NANOSECOND_PER_MSEC)
 #define STREAM_TRIGGER_META_POOL_MIN_CAP 1024
 #define STREAM_TRIGGER_CALC_PARAM_POOL_MIN_CAP 1024
 #define STREAM_TRIGGER_CALC_PARAM_POOL_SHRINK_INTERVAL_US (60 * 1000000LL)
@@ -27639,6 +27640,37 @@ static void stClearWalVersions(SSTriggerWalProgress *progress) {
   taosArrayClear(progress->pVersions);
 }
 
+static bool stCanUseArchivePages(SSTriggerRealtimeContext *ctx, const SSTriggerWalProgress *progress) {
+  const SStreamTriggerTask *task = ctx->pTask;
+  return !ctx->recovering && !ctx->suppressOutput && !ctx->drainingWalCheckpoint && !progress->timeAlignRound &&
+         task->triggerType != STREAM_TRIGGER_PERIOD && !task->idleTimeoutMs && !task->maxDelayNs &&
+         !task->maxDelayTagColId && !stUsesTimeAlignRows(task) && !stRealtimeContextHasExtProgress(ctx) &&
+         !ctx->bindingsDirty && !IS_PATCHING_VITRUAL_TABLE(ctx) && !progress->vtableBindingStale;
+}
+
+static void stAdvanceArchiveCursor(SSTriggerRealtimeContext *ctx, SSTriggerWalProgress *progress, int32_t steps) {
+  SStreamWalArchivePages *pages = &progress->archivePages;
+  pages->count -= steps;
+  memmove(pages->cursors, pages->cursors + steps, pages->count * sizeof(pages->cursors[0]));
+  progress->lastScanVer = pages->cursors[0][0];
+  progress->verTime = pages->cursors[0][1];
+  stTriggerTaskUpdateReaderProgress(ctx->pTask, progress);
+}
+
+// Reuse only an already verified empty page starting at the current cursor. Keep at least one real
+// request in the batch so its response drives the usual DATA, checkpoint and binding processing.
+static bool stUseNextArchivePage(SSTriggerRealtimeContext *ctx, SSTriggerWalProgress *progress) {
+  SStreamWalArchivePages *pages = &progress->archivePages;
+  if (pages->count <= 1 || pages->cursors[0][0] != progress->lastScanVer || !stCanUseArchivePages(ctx, progress) ||
+      (ctx->curReaderIdx + 1 == TARRAY_SIZE(ctx->pTask->readerList) && !stRealtimeContextHasPendingWalPulls(ctx))) {
+    pages->count = 0;
+    return false;
+  }
+  stAdvanceArchiveCursor(ctx, progress, 1);
+  ctx->walScanIncomplete = true;
+  return true;
+}
+
 static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, ESTriggerPullType type) {
   int32_t               code = TSDB_CODE_SUCCESS;
   int32_t               lino = 0;
@@ -27677,6 +27709,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       pProgress = tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       QUERY_CHECK_CONDITION(pProgress->pendingPulls == 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      pProgress->archivePages.count = 0;
       if (stUsesTimeAlignRows(pTask)) return stOpenTimeAlignBoundary(pContext, pProgress);
       break;
     }
@@ -27687,6 +27720,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       pProgress = tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       QUERY_CHECK_CONDITION(pProgress->pendingPulls == 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      if (stUseNextArchivePage(pContext, pProgress)) return TSDB_CODE_SUCCESS;
       SSTriggerWalMetaNewRequest *pReq = &pProgress->pullReq.walMetaNewReq;
       code = stStateHistoryRecoveryGroups(pContext, pProgress, &pReq->historyVersion, &pReq->historyGroups);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -27767,6 +27801,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       pProgress = tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       QUERY_CHECK_CONDITION(pProgress->pendingPulls == 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      if (stUseNextArchivePage(pContext, pProgress)) return TSDB_CODE_SUCCESS;
       int64_t allocBytes = 0;
       if (stShouldResetWalBlockBeforePull(pProgress->pTrigBlock, &allocBytes)) {
         ST_TASK_DLOG("reset trigger WAL data block before pull, allocBytes:%" PRId64 ", rows:%" PRId64
@@ -27989,6 +28024,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       pProgress = tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(int32_t));
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       QUERY_CHECK_CONDITION(pProgress->pendingPulls == 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      pProgress->archivePages.count = 0;
       SSTriggerSetTableRequest *pReq = &pProgress->pullReq.setTableReq;
       pReq->timeAlignPrecision = pTask->pTimeAlign ? pTask->pTimeAlign->precision + 1 : 0;
       pReq->physicalWalKeys = pTask->pTimeAlign && pTask->triggerType != STREAM_TRIGGER_PERIOD;
@@ -35714,6 +35750,23 @@ int32_t stTriggerTestTryPublishDirtyBindings(SSTriggerRealtimeContext *ctx) {
 }
 #endif
 
+// A faster Reader may have skipped several complete archive pages while a peer still has earlier
+// input or a binding change behind its first page. Commit only the empty pages common to the batch.
+static void stAdvanceCommonArchivePages(SSTriggerRealtimeContext *ctx) {
+  int32_t               iter = 0;
+  int32_t               common = STREAM_WAL_ARCHIVE_MAX_PAGES;
+  SSTriggerWalProgress *progress = NULL;
+  while ((progress = tSimpleHashIterate(ctx->pReaderWalProgress, progress, &iter)) != NULL) {
+    common = TMIN(common, progress->archivePages.count);
+    if (common < 2) return;
+  }
+
+  iter = 0;
+  while ((progress = tSimpleHashIterate(ctx->pReaderWalProgress, progress, &iter)) != NULL) {
+    stAdvanceArchiveCursor(ctx, progress, common - 1);
+  }
+}
+
 static int32_t stRealtimeContextWaitForWalBatch(SSTriggerRealtimeContext *ctx, ESTriggerPullType continuation,
                                                bool *pWaiting) {
   TAOS_CHECK_RETURN(stRealtimeContextTryPublishDirtyBindings(ctx));
@@ -35729,6 +35782,13 @@ static int32_t stRealtimeContextWaitForWalBatch(SSTriggerRealtimeContext *ctx, E
     waitingForBinding = true;
   }
   ctx->bindingRepublishContinuation = waitingForBinding ? continuation : STRIGGER_PULL_SET_TABLE;
+  if (!waitingForBinding) {
+    ctx->archiveRepollDeadlineNs = 0;
+    if (ctx->walScanIncomplete && TARRAY_SIZE(ctx->pTask->readerList) > 1 &&
+        (continuation == STRIGGER_PULL_WAL_META_NEW || continuation == STRIGGER_PULL_WAL_META_DATA_NEW)) {
+      stAdvanceCommonArchivePages(ctx);
+    }
+  }
   *pWaiting = waitingForBinding;
   return TSDB_CODE_SUCCESS;
 }
@@ -35877,6 +35937,110 @@ static int32_t stRealtimeContextRetryCalcGroupValue(SSTriggerRealtimeContext *ct
   return TSDB_CODE_STREAM_NO_CONTEXT;
 }
 
+// A later input can reset the idle timestamp or change a window before its pending timer fires.
+static bool stArchivePageNeedsTimerCheck(SSTriggerRealtimeContext *ctx, int64_t nowNs, int64_t monoNs) {
+  const SSTriggerRealtimeGroup *idle = TD_DLIST_HEAD(&ctx->groupsToCheckIdle);
+  bool checkIdle = idle && ctx->pTask->idleTimeoutMs > 0;
+  bool checkDelay = ctx->pMaxDelayHeap && ctx->pMaxDelayHeap->min;
+  // Even an empty DATA round trip can cross the deadline. Check the window before the next META can close it.
+  if (checkDelay && ctx->walMode == STRIGGER_WAL_META_THEN_DATA) return true;
+  if (checkIdle && monoNs / NANOSECOND_PER_MSEC - idle->lastRecvTimeMono >= ctx->pTask->idleTimeoutMs) return true;
+  if (!checkDelay) return false;
+  const SSTriggerRealtimeGroup *first = container_of(ctx->pMaxDelayHeap->min, SSTriggerRealtimeGroup, heapNode);
+  // Match stRealtimeContextCheckForTurn: only nested windows freeze the wall clock at response entry.
+  int64_t wallNs = BIT_FLAG_TEST_MASK(ctx->pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)
+                       ? nowNs
+                       : taosGetTimestampNs();
+  return stRealtimeContextCalcGroupIsDue(ctx, first, wallNs);
+}
+
+// Older Readers only report the first cursor. A new Reader may append (version, ingest time)
+// pairs, one per additional full page. No cursor is accepted until the entire suffix is valid.
+static int32_t stReadArchivePages(const SRpcMsg *rsp, int64_t first, int64_t time, SStreamWalArchivePages *pages) {
+  const int32_t prefix = 3 * sizeof(int64_t);
+  const int32_t stride = sizeof(pages->cursors[0]);
+  int32_t       extra = rsp->contLen - prefix;
+  if (extra < 0 || extra % stride || extra / stride >= STREAM_WAL_ARCHIVE_MAX_PAGES) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  pages->cursors[0][0] = first;
+  pages->cursors[0][1] = time;
+  if (extra) memcpy(pages->cursors + 1, (const char *)rsp->pCont + prefix, extra);
+  int32_t count = 1 + extra / stride;
+  for (int32_t i = 1; i < count; ++i) {
+    if (pages->cursors[i][0] <= pages->cursors[i - 1][0]) return TSDB_CODE_INVALID_MSG;
+  }
+  pages->count = count;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stDecodeEmptyWalMeta(SSTriggerRealtimeContext *ctx, SSTriggerWalProgress *progress,
+                                     const SRpcMsg *rsp, bool *incomplete) {
+  if (!rsp->pCont || (rsp->contLen != (int32_t)sizeof(int64_t) && rsp->contLen < (int32_t)(2 * sizeof(int64_t)))) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  TAOS_CHECK_RETURN(stWalEmptyRspReadScanIncomplete(rsp, incomplete));
+  int64_t ver = 0;
+  int64_t verTime = progress->verTime;
+  memcpy(&ver, rsp->pCont, sizeof(ver));
+  if (rsp->contLen >= (int32_t)(2 * sizeof(int64_t))) {
+    memcpy(&verTime, (const char *)rsp->pCont + sizeof(ver), sizeof(verTime));
+  }
+
+  SStreamWalArchivePages *pages = &progress->archivePages;
+  pages->count = 0;
+  if (*incomplete && rsp->contLen > (int32_t)(3 * sizeof(int64_t))) {
+    TAOS_CHECK_RETURN(stReadArchivePages(rsp, ver, verTime, pages));
+    if (ver <= progress->lastScanVer || !stCanUseArchivePages(ctx, progress)) {
+      pages->count = 0;
+    } else if (TARRAY_SIZE(ctx->pTask->readerList) == 1) {
+      ver = pages->cursors[pages->count - 1][0];
+      verTime = pages->cursors[pages->count - 1][1];
+      pages->count = 0;
+    }
+  }
+  blockDataEmpty(ctx->pMetaBlock);
+  blockDataEmpty(ctx->pDeleteBlock);
+  blockDataEmpty(ctx->pTableBlock);
+  ctx->pMetaBlock->info.version = ver;
+  progress->verTime = verTime;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Only a single reader can advance independently. Multiple readers may share a group's ordered input or
+// carry binding changes for one another. Finish their batch before advancing to the next logical page.
+// Each expedited request yields the vnode worker and the deadline bounds deferral of doneVer/checkpoints.
+static int32_t stRealtimeContextApplyWalPage(SSTriggerRealtimeContext *ctx, SSTriggerWalProgress *progress,
+                                            int64_t nowNs, bool emptyIncomplete, bool *repolled) {
+  int64_t             previousVer = progress->lastScanVer;
+  SStreamTriggerTask *task = ctx->pTask;
+  if (!emptyIncomplete) progress->archivePages.count = 0;
+  TAOS_CHECK_RETURN(stRealtimeContextProcWalMeta(ctx, progress, nowNs));
+  *repolled = false;
+  if (!emptyIncomplete) return TSDB_CODE_SUCCESS;
+
+  int64_t now = taosGetMonoTimestampNs();
+  // A full META page can leave groups waiting for DATA. Close their watermark before fetching later input.
+  if (TARRAY_SIZE(task->readerList) != 1 || progress->lastScanVer <= previousVer ||
+      TD_DLIST_NELES(&ctx->groupsToCheck) > 0 || ctx->recovering || ctx->suppressOutput ||
+      ctx->drainingWalCheckpoint || task->triggerType == STREAM_TRIGGER_PERIOD ||
+      stUsesTimeAlignRows(task) || stRealtimeContextHasExtProgress(ctx) || ctx->bindingsDirty ||
+      IS_PATCHING_VITRUAL_TABLE(ctx) || progress->vtableBindingStale || now <= 0 ||
+      (ctx->archiveRepollDeadlineNs && now >= ctx->archiveRepollDeadlineNs) ||
+      stArchivePageNeedsTimerCheck(ctx, nowNs, now)) {
+    ctx->walScanIncomplete = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (!ctx->archiveRepollDeadlineNs) ctx->archiveRepollDeadlineNs = now + STREAM_TRIGGER_ARCHIVE_REPOLL_NS;
+  int32_t savedReaderIdx = ctx->curReaderIdx;
+  ctx->curReaderIdx = 0;
+  int32_t code = stRealtimeContextSendPullReq(ctx, progress->pullReq.base.type);
+  ctx->curReaderIdx = savedReaderIdx;
+  *repolled = code == TSDB_CODE_SUCCESS;
+  return code;
+}
+
 static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, SRpcMsg *pRsp,
                                             int64_t nowNs, bool *pFailureRecordedByChild) {
   int32_t                   code = TSDB_CODE_SUCCESS;
@@ -35889,6 +36053,8 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
   SSTriggerOrigTableInfoRsp otableInfo = {0};
   SArray                   *pOrigTableNames = NULL;
   bool                      waitingForWalBatch = false;
+  bool                      emptyIncomplete = false;
+  bool                      repolled = false;
   *pFailureRecordedByChild = false;
 
   SMsgSendInfo         *ahandle = pRsp->info.ahandle;
@@ -36128,17 +36294,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
                             TSDB_CODE_INTERNAL_ERROR);
 
       if (pRsp->code == TSDB_CODE_STREAM_NO_DATA) {
-        QUERY_CHECK_CONDITION(pRsp->pCont != NULL && (pRsp->contLen == (int32_t)sizeof(int64_t) ||
-                                                      pRsp->contLen >= (int32_t)(2 * sizeof(int64_t))),
-                              code, lino, _end, TSDB_CODE_INVALID_MSG);
-        blockDataEmpty(pContext->pMetaBlock);
-        blockDataEmpty(pContext->pDeleteBlock);
-        blockDataEmpty(pContext->pTableBlock);
-        memcpy(&pContext->pMetaBlock->info.version, pRsp->pCont, sizeof(int64_t));
-        if (pRsp->contLen >= (int32_t)(2 * sizeof(int64_t))) {
-          memcpy(&pProgress->verTime, (char *)pRsp->pCont + sizeof(int64_t), sizeof(int64_t));
-        }
-        code = stWalEmptyRspReadScanIncomplete(pRsp, &pContext->walScanIncomplete);
+        code = stDecodeEmptyWalMeta(pContext, pProgress, pRsp, &emptyIncomplete);
         QUERY_CHECK_CODE(code, lino, _end);
       } else {
         QUERY_CHECK_CONDITION(pRsp->contLen > 0, code, lino, _end, TSDB_CODE_INVALID_PARA);
@@ -36176,11 +36332,11 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         pProgress->verTime = rsp.verTime;
       }
 
-      code = stRealtimeContextProcWalMeta(pContext, pProgress, nowNs);
+      code = stRealtimeContextApplyWalPage(pContext, pProgress, nowNs, emptyIncomplete, &repolled);
       QUERY_CHECK_CODE(code, lino, _end);
+      if (repolled) goto _end;
 
-      // An incomplete archive skip takes the normal short-page path, so doneVer, checkpoints, user recalcs
-      // and MAX_DELAY are still handled; catchUp stays false and the check pulls again right away.
+      // A mixed page must finish processing its rows before the reader can advance.
       if (blockDataGetNumOfRows(pContext->pMetaBlock) >= STREAM_RETURN_ROWS_NUM) {
         pContext->continueToFetch = true;
       }
@@ -36234,13 +36390,13 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       if (pContext->continueToFetch) {
         ST_TASK_DLOG("continue to fetch wal metas since some readers are not exhausted: %" PRIzu,
                      TARRAY_SIZE(pTask->readerList));
+        pContext->walScanIncomplete = false;
         for (pContext->curReaderIdx = 0; pContext->curReaderIdx < TARRAY_SIZE(pTask->readerList);
              pContext->curReaderIdx++) {
           code = stRealtimeContextSendPullReq(pContext, STRIGGER_PULL_WAL_META_NEW);
           QUERY_CHECK_CODE(code, lino, _end);
         }
         pContext->continueToFetch = false;
-        pContext->walScanIncomplete = false;
         goto _end;
       }
 
@@ -36345,18 +36501,11 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         QUERY_CHECK_CONDITION(pRsp->pCont != NULL && pRsp->contLen >= (int32_t)sizeof(int64_t), code, lino, _end,
                               TSDB_CODE_INVALID_MSG);
         if (pContext->walMode == STRIGGER_WAL_META_WITH_DATA) {
-          QUERY_CHECK_CONDITION(
-              pRsp->contLen == (int32_t)sizeof(int64_t) || pRsp->contLen >= (int32_t)(2 * sizeof(int64_t)), code, lino,
-              _end, TSDB_CODE_INVALID_MSG);
-          blockDataEmpty(pContext->pMetaBlock);
-          blockDataEmpty(pContext->pDeleteBlock);
-          blockDataEmpty(pContext->pTableBlock);
-          memcpy(&pContext->pMetaBlock->info.version, pRsp->pCont, sizeof(int64_t));
-          if (pRsp->contLen >= (int32_t)(2 * sizeof(int64_t))) {
-            memcpy(&pProgress->verTime, (char *)pRsp->pCont + sizeof(int64_t), sizeof(int64_t));
-          }
+          code = stDecodeEmptyWalMeta(pContext, pProgress, pRsp, &emptyIncomplete);
+        } else {
+          code = stWalEmptyRspReadScanIncomplete(pRsp, &emptyIncomplete);
+          pContext->walScanIncomplete |= emptyIncomplete;
         }
-        code = stWalEmptyRspReadScanIncomplete(pRsp, &pContext->walScanIncomplete);
         QUERY_CHECK_CODE(code, lino, _end);
         taosArrayClear(pContext->pTempSlices);
       } else {
@@ -36411,8 +36560,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
             QUERY_CHECK_CODE(code, lino, _end);
           }
         }
-        code = stRealtimeContextProcWalMeta(pContext, pProgress, nowNs);
+        code = stRealtimeContextApplyWalPage(pContext, pProgress, nowNs, emptyIncomplete, &repolled);
         QUERY_CHECK_CODE(code, lino, _end);
+        if (repolled) goto _end;
       }
 
       int32_t nTables = TARRAY_SIZE(pContext->pTempSlices);
