@@ -116,6 +116,7 @@ struct SExecTaskInfo {
   bool                          dimensionScanReset;  // scoped to the owned dimension reset callback
   bool                          timeAlignBatchChecked;
   bool                          timeAlignBatchSafe;
+  bool                          timeAlignBatchSuperTable;
   bool                          timeAlignBatchActive;
   struct SOperatorInfo*         timeAlignBatchHost;
   STimeWindow                   timeAlignBatchWindow;
