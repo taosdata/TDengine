@@ -1,4 +1,6 @@
-Expand **Error Handling Policy** on the task page. Confirm each action below before saving. Preserve the original configuration before editing an existing task; do not overwrite approved policies with new-task defaults. These settings apply to target writes after reading, not source authentication, SQL queries, or data never collected.
+Expand **Error Handling Policy** on the task page, confirm each action, and save. Record the existing configuration before editing a task. This section also provides **Parse Error** policy for row errors detected during parsing and supported mapping type conversions; it cannot fix source authentication, SQL queries, or data that was never collected.
+
+> The UI image below is a legacy example and does not show Parse Error. Use the table below and confirm the available actions in the delivered version.
 
 ![Error action, cache, and archive controls and initial interface values](../assets/write-error-options-v34312.webp)
 
@@ -25,7 +27,10 @@ The following table applies to write tasks providing this group of error setting
 | Column name length overflow | Archive, discard, error | Archive; value truncation does not automatically shorten column names. |
 | Automatic column expansion | Enable, disable | Enabled by default; may modify target column lengths. Define whether this is permitted before production ingestion. |
 | Column length overflow | Archive, discard, error, truncate, truncate and archive | Archive; check whether expansion is enabled and successful and inspect actual target types. |
+| Parse Error | Archive, discard, break | Archive by default; handles row errors detected during parsing and supported mapping type conversions. Archiving requires an available channel; check the actual archive file. Discard does not reingest data; break stops the task. |
 | Other data errors | Archive, discard, error | Archive; check impact by the specific reason. |
+
+The runtime diagnostic text may say “transform errors” because **Parse Error** also covers mapping type conversion errors. Rejected counts are deduplicated by original source row, even if more than one processing stage reports an error. Archive and discard do not replay source messages. **Break** stops the task as failed; deterministic transform errors explicitly marked non-retryable are not automatically retried, so inspect and deliberately restart the task after fixing the data or mapping.
 
 “Truncate and archive” continues processing with the truncated value and saves diagnostic samples. It does not mean the complete original value reached the database. For example, replacing the invalid character in `a.b` with `_` gives `a_b`; check for a collision with an existing `a_b` child table. With template `t_{device}`, a fixed replacement for empty device values may also merge devices into one child table. Automatic table creation, column addition, or expansion changes target schemas. Obtain permissions and confirm changes are allowed; after failures, inspect logs and target schemas as well.
 
