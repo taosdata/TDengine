@@ -24,7 +24,7 @@ taosX 兼容性矩阵按运行方式、平台前提和数据方向给出依赖�
 | taosX 服务 | 企业版数据任务服务；Windows/Linux 依所用发行包 | Xnode 注册、插件和依赖、源目标权限和数据验收 |
 | taosX CLI | `run`、`serve`、`privileges`、`archive` 各自用途 | 使用目标版本帮助；某个服务连接器存在不表示同样支持全部命令行组合 |
 | taosX-Agent | Windows/Linux 依所用包，连接器可另有限制 | 与所连 taosX 相同版本，插件、源端依赖和服务身份就绪 |
-| Xnode DSN 保护 | Linux，Windows 不支持 | 相关组件统一版本、共享密钥、统一维护重启 |
+| Xnode DSN 保护 | Linux；Windows 仅企业版支持，社区版不支持 | 相关组件统一版本、共享密钥、统一维护重启 |
 | OpenAPI JSON | taosX `/api-doc/openapi.json` | JSON 定义可读不代表每条路由是稳定的外部约定；Swagger UI 受构建条件限制 |
 | 资源预算 | taosX、Agent 独立预算 | cgroup 和 nice 等 Linux 项不推广到 Windows；软预算不是硬资源隔离 |
 

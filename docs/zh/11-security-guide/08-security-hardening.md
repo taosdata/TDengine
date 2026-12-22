@@ -282,7 +282,7 @@ labels:
 
 - `taosd` 的保护开关和两个密钥路径均可通过 SQL 修改；taosExplorer 和 taosX 的私钥路径仍需通过各自配置文件设置。上述变更或替换密钥文件后均须重启对应服务。
 - 所有相关组件（`taosd`、`taosExplorer`、`xnoded`、taosX）必须在同一维护窗口统一升级到同一版本，不支持混合版本运行。
-- 本能力暂不支持 Windows 平台；在 Windows 上显式开启保护会返回 `TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS` 错误。
+- XNODE DSN 保护在 Windows 上仅支持 TDengine 企业版；Windows 社区版不支持显式开启保护，会返回 `TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS` 错误。
 - 密钥轮换只能在维护窗口内统一进行：向所有实例部署同一新密钥并更新配置后统一重启，不支持在线轮换或仅轮换部分实例，轮换前须排空进行中的管理操作。
 - 私钥内容的读取方仅为 `taosExplorer`、`xnoded` 和 taosX，`taosd` 不读取私钥；任一私钥副本泄露都会使整个共享信任域的保护失效，请妥善保管。
 
