@@ -30,7 +30,7 @@ Error handling determines what happens to data outside requirements: preserve di
 
 Within one archive file, only samples from the first failed batch are retained for each failure reason. Estimate impact using task error statistics, source records, and target queries together. Archive row count is not total failed row count.
 
-These policies handle only errors that actually reach the corresponding error handling stage. They do not automatically preserve every input producing no output. For example, some JSON syntax errors and [UDT evaluation failures](02-parsing.md#split-three-phase-voltage-into-rows) may be logged and skipped. Empty filter evaluation results may also suppress output. [Type conversion](04-modeling-and-mapping.md#check-time-and-types) may retain a record but produce nulls. Configured archiving does not mean these original messages were preserved. Locate whether the issue is parsing, filtering, or target writing first, then check actual logs, archives, and rereadable source ranges.
+**Parse Error** handles inputs reported as row errors during parsing and supported mapping type conversions. It does not guarantee preservation of every source message that produces no output. Filter conditions that do not match are filtered by rule; some UDT evaluation failures or other inputs not reported as row errors may still only be logged or produce no output. Selecting Archive also does not prove a rejected record was successfully archived; this depends on the execution mode and an available archive channel. After locating the issue, verify its impact using task activity, logs, archive files, and the source range available for rereading.
 
 ## 2. Choose write error policies by error {#choose-write-error-policies-by-error}
 
@@ -47,10 +47,10 @@ According to the [v3.4.4.2 release notes](../../../17-release-history/01-notes/3
 ## 3. Verify in a separate test task {#verify-in-a-separate-test-task}
 
 1. First ingest one normal message following [Target table modeling and field mapping](04-modeling-and-mapping.md), and save the baseline.
-2. Choose one authorized error type to test, such as a missing primary timestamp. Explicitly set it to archive, not to substitute the current time, and record archive configuration.
-3. Send a message without a time field to the test source, then a normal message with recognizable time and value.
-4. Inspect task logs and error archives to confirm that the cause is the time field. Query the target to confirm that the abnormal input was not written with an incorrect business time and the normal message follows the selected policy.
-5. Correct input or mapping, then send a new test time to confirm writing has recovered.
+2. Choose an authorized error type to test. To verify **Parse Error**, prepare malformed JSON or a value that cannot be converted by the mapping, select a Parse Error action under **Error Handling Policy**, and record the configuration.
+3. Send the invalid message to an isolated test source, followed by a message expected to process normally.
+4. Check task activity, logs, and rejected-row metrics. Verify the archive file, skipped row, or failed task state according to the selected action, then query the target. For Kafka, also check the consumer position. A running task does not mean every message was written.
+5. Correct the input or mapping, then continue the task according to the approved recovery procedure and send a new test message to confirm recovery.
 
 Do not verify documentation examples by shutting down target services or filling disks. Such failure drills require a separate environment and change authorization.
 
@@ -75,9 +75,9 @@ For Windows PowerShell and Linux Bash path examples, overwrite hazards, and mult
 
 ## 5. Verify with logs, statistics, and target results together {#verify-with-logs-statistics-and-target-results-together}
 
-Record the task ID, run start, and error time window. For metrics, follow [Logs and performance](../../08-operations/03-logs-and-performance.md) to confirm the monitoring cluster and database written by taosKeeper, then query the same task and interval through Grafana, the taosExplorer Data Browser, or taos CLI. Configured reporting does not establish usable metrics.
+Record the task ID, run start, and error time window. In task metrics, `rejected_rows` is the rejected source-row count for the current run, and `total_rejected_rows` is cumulative. A source row is counted once even if multiple processing stages report it; neither metric means the row was successfully archived. For other metrics, follow [Logs and performance](../../08-operations/03-logs-and-performance.md) to find the monitoring cluster and database written by taosKeeper, then query the same task and interval through Grafana, the taosExplorer Data Browser, or taos CLI. Configured reporting does not establish usable metrics.
 
-Assess impact using error changes, archive reasons, recognizable source samples, and target time windows together. Task counters may reset after restart, and cumulative writes do not represent unique target rows. Only correct expected target records, values, and tags confirm an effective fix.
+Assess impact using error changes, archive reasons, recognizable source samples, and target time windows together. Current-run task counters may reset after restart, and cumulative writes do not represent unique target rows. Only correct expected target records, values, and tags confirm an effective fix.
 
 ## 6. Troubleshooting and reingestion {#troubleshooting-and-reingestion}
 

@@ -761,8 +761,9 @@
 100,,y,.,env FQ_REQUIRED_SERVICES=pg ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_08_pg_auth_detail
 100,,y,.,env FQ_REQUIRED_SERVICES=sqlserver ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_09_sqlserver_auth_detail
 100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_10_oracle_auth_detail
-100,,y,.,env FQ_REQUIRED_SERVICES=influx ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_11_influx_auth_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=influx ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_11_influx_auth_detail cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_15_influx_http_token_redaction
 100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_26_no_timeline_external.py
+100,,y,.,env FQ_REQUIRED_SERVICES=none ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_27_missing_db_source_message.py
 100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_mysql_window_order.py
 100,,y,.,env FQ_REQUIRED_SERVICES=pg ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_pg_window_order.py
 100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_oracle_window_order.py
@@ -1795,6 +1796,7 @@
 ,,y,.,env FQ_REQUIRED_SERVICES=influx env FQ_INFLUX_VERSIONS=1.8 ./ci/pytest.sh pytest cases/21-MetaData/test_meta_batch_txn_series.py
 100,,y,.,env FQ_REQUIRED_SERVICES=influx env FQ_INFLUX_VERSIONS=1.8 ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_24_influx18_pushdown.py
 ## WorkloadReplay
-100,,n,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py
-100,,n,.,CASE_TIMEOUT=3600 env WLR_REPLAY_SCENARIO=idmp-e2e env WLR_REPLAY_TIMEOUT_SEC=3300 ./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py
-,,y,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay_folded_fetch.py
+,,y,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplayCli
+100,,n,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplay
+100,,n,.,CASE_TIMEOUT=3600 env WLR_REPLAY_SCENARIO=idmp-e2e env WLR_REPLAY_TIMEOUT_SEC=3300 ./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplay
+

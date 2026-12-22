@@ -5855,8 +5855,17 @@ STMT2_MONITOR_HOOK_TEST(async_insert_close_connection_keeps_counter) {
   sharedSlowLogTestConfig.tsSlowLogMaxLen = 4096;
   useSharedSlowLogTestConfig.store(true);
   TAOS* taos = taos_ = connectTaosOrExit("localhost", "root", "taosdata", "", 0);
-  do_query(taos, "create database if not exists stmt2_monitor_completion");
-  do_query(taos, "create table if not exists stmt2_monitor_completion.t (ts timestamp, v int)");
+  // Keep setup results alive through binding, then finish their reporting before
+  // clearing the cluster counters. taos_free_result alone does not wait for the
+  // query callback's last reference; a late CREATE TABLE release counts as an
+  // extra insert and slow SQL event in the execution window below.
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> setupDb(
+      execQueryWithRetry(taos, "create database if not exists stmt2_monitor_completion"), taos_free_result);
+  ASSERT_EQ(taos_errno(setupDb.get()), 0);
+  std::unique_ptr<TAOS_RES, decltype(&taos_free_result)> setupTable(
+      execQueryWithRetry(taos, "create table if not exists stmt2_monitor_completion.t (ts timestamp, v int)"),
+      taos_free_result);
+  ASSERT_EQ(taos_errno(setupTable.get()), 0);
   STscObj* conn = acquireTscObj(*(int64_t*)taos);
   ASSERT_NE(conn, nullptr);
   int64_t connId = conn->id;
@@ -5876,6 +5885,8 @@ STMT2_MONITOR_HOOK_TEST(async_insert_close_connection_keeps_counter) {
   TAOS_STMT2_BIND* columns = cols;
   TAOS_STMT2_BINDV bindv = {1, nullptr, nullptr, &columns};
   ASSERT_EQ(taos_stmt2_bind_param(stmt_, &bindv, -1), 0);
+  ASSERT_TRUE(releaseMonitorRequest(setupDb));
+  ASSERT_TRUE(releaseMonitorRequest(setupTable));
   int64_t ref = static_cast<STscStmt2*>(stmt_)->exec.pRequest->self;
   ASSERT_NE(acquireRequest(ref), nullptr);
   ASSERT_GE(takeInsertCounter(clusterId), 0);

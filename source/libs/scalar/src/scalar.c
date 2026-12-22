@@ -2118,6 +2118,24 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
       goto _return;
     }
 
+    if (ctx->hasWinInfo &&
+        (node->funcType == FUNCTION_TYPE_WSTART || node->funcType == FUNCTION_TYPE_WEND ||
+         node->funcType == FUNCTION_TYPE_WDURATION)) {
+      int64_t winValue = 0;
+      if (node->funcType == FUNCTION_TYPE_WSTART) {
+        winValue = ctx->winStartTs;
+      } else if (node->funcType == FUNCTION_TYPE_WEND) {
+        winValue = ctx->winEndTs;
+      } else {
+        winValue = ctx->winEndTs - ctx->winStartTs;
+      }
+      for (int32_t i = 0; i < rowNum; ++i) {
+        colDataSetInt64(output->columnData, i, &winValue);
+      }
+      output->numOfRows = rowNum;
+      goto _return;
+    }
+
     if (ctx->stream.pStreamRuntimeFuncInfo != NULL && isStatementTimeFunction(node->funcType)) {
       int64_t ts = scalarGetStatementTimestamp(node, ctx->stream.pStreamRuntimeFuncInfo->statementTimeNs);
       for (int32_t i = 0; i < rowNum; ++i) {
@@ -4415,6 +4433,9 @@ int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *p
     ctx.streamGen = pExtra->streamGen;
     ctx.pCorrelation = pExtra->pCorrelation;
     ctx.partitionEval = pExtra->partitionEval;
+    ctx.hasWinInfo = pExtra->hasWinInfo;
+    ctx.winStartTs = pExtra->winStartTs;
+    ctx.winEndTs = pExtra->winEndTs;
   }
 
   if (NULL != ctx.pCorrelation) {

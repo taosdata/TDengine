@@ -12798,12 +12798,12 @@ ERROR: [0x2600]: syntax error near "fq02_path_mdb.tables"
 ### DIM-13[MYS] STEP-004.042 QUERY
 SQL: select * from nonexist_source_xyz.some_ns.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[MYS] STEP-004.043 QUERY
 SQL: select * from nonexist_source_xyz.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'nonexist_source_xyz' does not exist, and external source 'nonexist_source_xyz' was not found
 ---
 ### DIM-13[MYS] STEP-004.044 COMMENT
 -- [Non-existent source] DESCRIBE → should fail
@@ -12811,7 +12811,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-13[MYS] STEP-004.045 QUERY
 SQL: describe nonexist_source_xyz.some_ns.path_t
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[MYS] STEP-004.046 COMMENT
 -- [Non-existent source] USE → should fail
@@ -13064,12 +13064,12 @@ ERROR: [0x2600]: syntax error near "public.tables"
 ### DIM-13[POS] STEP-004.042 QUERY
 SQL: select * from nonexist_source_xyz.some_ns.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[POS] STEP-004.043 QUERY
 SQL: select * from nonexist_source_xyz.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'nonexist_source_xyz' does not exist, and external source 'nonexist_source_xyz' was not found
 ---
 ### DIM-13[POS] STEP-004.044 COMMENT
 -- [Non-existent source] DESCRIBE → should fail
@@ -13077,7 +13077,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-13[POS] STEP-004.045 QUERY
 SQL: describe nonexist_source_xyz.some_ns.path_t
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[POS] STEP-004.046 COMMENT
 -- [Non-existent source] USE → should fail
@@ -13330,12 +13330,12 @@ ERROR: [0x2600]: syntax error near "fq02_path_idb.tables"
 ### DIM-13[INF] STEP-004.042 QUERY
 SQL: select * from nonexist_source_xyz.some_ns.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[INF] STEP-004.043 QUERY
 SQL: select * from nonexist_source_xyz.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'nonexist_source_xyz' does not exist, and external source 'nonexist_source_xyz' was not found
 ---
 ### DIM-13[INF] STEP-004.044 COMMENT
 -- [Non-existent source] DESCRIBE → should fail
@@ -13343,7 +13343,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-13[INF] STEP-004.045 QUERY
 SQL: describe nonexist_source_xyz.some_ns.path_t
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[INF] STEP-004.046 COMMENT
 -- [Non-existent source] USE → should fail
@@ -13596,12 +13596,12 @@ ERROR: [0x2600]: syntax error near "dbo.tables"
 ### DIM-13[SQL] STEP-004.042 QUERY
 SQL: select * from nonexist_source_xyz.some_ns.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[SQL] STEP-004.043 QUERY
 SQL: select * from nonexist_source_xyz.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'nonexist_source_xyz' does not exist, and external source 'nonexist_source_xyz' was not found
 ---
 ### DIM-13[SQL] STEP-004.044 COMMENT
 -- [Non-existent source] DESCRIBE → should fail
@@ -13609,7 +13609,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-13[SQL] STEP-004.045 QUERY
 SQL: describe nonexist_source_xyz.some_ns.path_t
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[SQL] STEP-004.046 COMMENT
 -- [Non-existent source] USE → should fail
@@ -13862,12 +13862,12 @@ ERROR: [0x2600]: syntax error near "`TAOSDATA`.tables"
 ### DIM-13[ORA] STEP-004.042 QUERY
 SQL: select * from nonexist_source_xyz.some_ns.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[ORA] STEP-004.043 QUERY
 SQL: select * from nonexist_source_xyz.path_t limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'nonexist_source_xyz' does not exist, and external source 'nonexist_source_xyz' was not found
 ---
 ### DIM-13[ORA] STEP-004.044 COMMENT
 -- [Non-existent source] DESCRIBE → should fail
@@ -13875,7 +13875,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-13[ORA] STEP-004.045 QUERY
 SQL: describe nonexist_source_xyz.some_ns.path_t
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'nonexist_source_xyz' not found
 ---
 ### DIM-13[ORA] STEP-004.046 COMMENT
 -- [Non-existent source] USE → should fail
@@ -16871,7 +16871,7 @@ OK
 ### DIM-17[MYS] STEP-003.007 QUERY
 SQL: select * from path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'fq02_dim17' not found
 ---
 ### DIM-17[MYS] STEP-003.008 COMMENT
 -- [EXT-016] 2-seg query after DROP → should fail
@@ -16879,7 +16879,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-17[MYS] STEP-003.009 QUERY
 SQL: select * from fq02_dim17.path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'fq02_dim17' does not exist, and external source 'fq02_dim17' was not found
 ---
 ### DIM-17[MYS] STEP-003.010 COMMENT
 -- [EXT-016] USE dropped source → should fail
@@ -16940,7 +16940,7 @@ OK
 ### DIM-17[POS] STEP-003.007 QUERY
 SQL: select * from path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'fq02_dim17' not found
 ---
 ### DIM-17[POS] STEP-003.008 COMMENT
 -- [EXT-016] 2-seg query after DROP → should fail
@@ -16948,7 +16948,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-17[POS] STEP-003.009 QUERY
 SQL: select * from fq02_dim17.path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'fq02_dim17' does not exist, and external source 'fq02_dim17' was not found
 ---
 ### DIM-17[POS] STEP-003.010 COMMENT
 -- [EXT-016] USE dropped source → should fail
@@ -17009,7 +17009,7 @@ OK
 ### DIM-17[INF] STEP-003.007 QUERY
 SQL: select * from path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'fq02_dim17' not found
 ---
 ### DIM-17[INF] STEP-003.008 COMMENT
 -- [EXT-016] 2-seg query after DROP → should fail
@@ -17017,7 +17017,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-17[INF] STEP-003.009 QUERY
 SQL: select * from fq02_dim17.path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'fq02_dim17' does not exist, and external source 'fq02_dim17' was not found
 ---
 ### DIM-17[INF] STEP-003.010 COMMENT
 -- [EXT-016] USE dropped source → should fail
@@ -17078,7 +17078,7 @@ OK
 ### DIM-17[SQL] STEP-003.007 QUERY
 SQL: select * from path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'fq02_dim17' not found
 ---
 ### DIM-17[SQL] STEP-003.008 COMMENT
 -- [EXT-016] 2-seg query after DROP → should fail
@@ -17086,7 +17086,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-17[SQL] STEP-003.009 QUERY
 SQL: select * from fq02_dim17.path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'fq02_dim17' does not exist, and external source 'fq02_dim17' was not found
 ---
 ### DIM-17[SQL] STEP-003.010 COMMENT
 -- [EXT-016] USE dropped source → should fail
@@ -17147,7 +17147,7 @@ OK
 ### DIM-17[ORA] STEP-003.007 QUERY
 SQL: select * from path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: External source 'fq02_dim17' not found
 ---
 ### DIM-17[ORA] STEP-003.008 COMMENT
 -- [EXT-016] 2-seg query after DROP → should fail
@@ -17155,7 +17155,7 @@ ERROR: [0x6407]: External source not found
 ### DIM-17[ORA] STEP-003.009 QUERY
 SQL: select * from fq02_dim17.path_t order by val limit 1
 RESULT:
-ERROR: [0x6407]: External source not found
+ERROR: [0x6407]: Database 'fq02_dim17' does not exist, and external source 'fq02_dim17' was not found
 ---
 ### DIM-17[ORA] STEP-003.010 COMMENT
 -- [EXT-016] USE dropped source → should fail
