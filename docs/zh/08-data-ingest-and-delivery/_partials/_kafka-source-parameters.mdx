@@ -48,7 +48,7 @@ DSN 的地址部分要逐个写出 `host:port`，多个 Broker 用逗号分隔�
 | <Link id="kafka-source-sasl-password" /> `sasl_password`<br />敏感字符串 | 无<br />单位：无 | 所选非 GSSAPI 机制要求时配置；SASL 已启用且机制不是 GSSAPI | Kafka 认证密码，这个字段不支持 @文件替换。避免真实值出现在截图、命令历史、脚本仓库和诊断材料中。 |
 | <Link id="kafka-source-sasl-kerberos-service-name" /> `sasl_kerberos_service_name`<br />字符串 | 空字符串，不能作为有效配置保证<br />单位：无 | GSSAPI 需由管理员确认；sasl_mechanism=GSSAPI | 填写 Kafka 管理员提供的 Kerberos 服务名；不要把 kafka 当成所有部署的固定默认值。 |
 | <Link id="kafka-source-sasl-kerberos-principal" /> `sasl_kerberos_principal`<br />字符串 | 空字符串，不能作为有效配置保证<br />单位：无 | GSSAPI 需配置；sasl_mechanism=GSSAPI | 填写与密钥表对应的主体，通常包含 Realm。它会参与初始化命令的替换，必须由可信管理员提供，不能直接拼入不可信的文本。 |
-| <Link id="kafka-source-sasl-kerberos-kinit-cmd" /> `sasl_kerberos_kinit_cmd`<br />受信任的命令模板 | 使用下文所列 kinit 模板<br />单位：无 | 否，可使用默认模板；sasl_mechanism=GSSAPI，创建 Kafka 客户端之前执行 | 通过实际执行进程可用的 bash -c 执行，需要 bash、kinit、域配置和凭据权限。模板可以替换密钥表和主体；改动它等于修改要执行的命令，不是普通备注字段。 |
+| <Link id="kafka-source-sasl-kerberos-kinit-cmd" /> `sasl_kerberos_kinit_cmd`<br />受信任的命令模板 | 使用下文所列 kinit 模板<br />单位：无 | 否，可使用默认模板；sasl_mechanism=GSSAPI，创建 Kafka 客户端之前执行 | 通过实际执行进程可用的 bash -c 执行，需要 bash、kinit、域配置和凭据权限。模板可以替换密钥表和主体；改动它等于修改要执行的命令，不是普通备注字段。在 Linux 上，taosX 在执行此模板初始化票据以及将其传给 librdkafka 用于续期时清除继承的 `LD_LIBRARY_PATH`。自定义命令可在模板内设置所需的库路径。如果 Kafka 发布目标 DSN 设置了 `kafka.sasl.kerberos.kinit.cmd`，librdkafka 会使用该覆盖值并继承进程环境。 |
 | <Link id="kafka-source-sasl-kerberos-keytab" /> `sasl_kerberos_keytab`<br />密钥表文件路径 | 空字符串，不能作为有效配置保证<br />单位：无 | 使用默认 GSSAPI 初始化模板时配置；sasl_mechanism=GSSAPI | 建议填写实际执行 taosX 的主机可读的绝对路径。@相对路径表示相对于 taosX data_dir 的路径，不读取文件文本；不要套用 ca 的 @文件内容语义。 |
 
 本节的连接认证字段同时用于 Kafka 接入和 Kafka 发布，定义在这里统一维护。消费位置、读取批次和扩展入口仍按各自方向区分，不能把整段配置复制成发布配置。

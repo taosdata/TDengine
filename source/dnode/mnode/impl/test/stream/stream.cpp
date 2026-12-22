@@ -20978,6 +20978,28 @@ TEST(MndStreamWatchTest, CalcReaderBuilderRejectsUnknownReplica) {
   EXPECT_STREQ(deploy.task.charset, "");
 }
 
+TEST(MndStreamWatchTest, TimedReadersKeepArchivePageBoundaries) {
+  SCMCreateStreamReq create{};
+  SStmStatus         status{};
+  SStmTaskDeploy     deploy{};
+  status.pCreate = &create;
+  deploy.task.flags = STREAM_FLAG_TRIGGER_READER;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, msmBuildReaderDeployInfo(&deploy, nullptr, &status, true));
+  EXPECT_EQ(STREAM_FLAG_TRIGGER_READER | STREAM_FLAG_EXTEND_ARCHIVE_BUDGET, deploy.task.flags);
+
+  create.idleTimeoutMs = 1000;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, msmBuildReaderDeployInfo(&deploy, nullptr, &status, true));
+  EXPECT_EQ(STREAM_FLAG_TRIGGER_READER, deploy.task.flags);
+  create.idleTimeoutMs = 0;
+  create.maxDelay = 1000;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, msmBuildReaderDeployInfo(&deploy, nullptr, &status, true));
+  EXPECT_EQ(STREAM_FLAG_TRIGGER_READER, deploy.task.flags);
+  create.maxDelay = 0;
+  create.maxDelayTagColId = 3;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, msmBuildReaderDeployInfo(&deploy, nullptr, &status, true));
+  EXPECT_EQ(STREAM_FLAG_TRIGGER_READER, deploy.task.flags);
+}
+
 TEST(MndStreamWatchTest, TimeAlignPeriodRequiresLocalMetadataWithoutRawReads) {
   SCMCreateStreamReq create{};
   SStmStatus         status{};

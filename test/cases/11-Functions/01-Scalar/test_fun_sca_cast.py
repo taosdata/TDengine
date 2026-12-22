@@ -16,6 +16,7 @@
 from new_test_framework.utils import tdLog, tdSql
 from new_test_framework.utils.sql import TDSql
 from contextlib import closing
+from decimal import Decimal
 import datetime
 import inspect
 import sys
@@ -1705,7 +1706,8 @@ class TestFunCast:
         1. Create a super table with a JSON tag and two child tables
         2. CAST info->'site' to VARCHAR and NCHAR preserves the string content
         3. CAST JSON string/number/bool/null values to VARCHAR, BIGINT and BOOL
-        4. Reject CAST of a non-empty JSON object with an explicit error
+        4. CAST JSON string/number/bool/null values to DECIMAL/DECIMAL64
+        5. Reject CAST of a non-empty JSON object with an explicit error
 
         Catalog:
             - Scalar Functions
@@ -1725,10 +1727,10 @@ class TestFunCast:
         tdSql.execute(f"use {db}")
         tdSql.execute("create stable devices (ts timestamp, val double) tags (info json)")
         tdSql.execute(
-            """create table dev_a using devices tags ('{"site":"BJ","model":"A1","level":12.5,"enabled":true,"empty":null}')"""
+            """create table dev_a using devices tags ('{"site":"BJ","model":"A1","level":12.5,"enabled":true,"empty":null,"code":"8.5"}')"""
         )
         tdSql.execute(
-            """create table dev_b using devices tags ('{"site":"SZ","model":"B2","level":7,"enabled":false}')"""
+            """create table dev_b using devices tags ('{"site":"SZ","model":"B2","level":7,"enabled":false,"code":"7.5"}')"""
         )
         tdSql.execute("insert into dev_a values (now, 1)")
         tdSql.execute("insert into dev_b values (now, 2)")
@@ -1766,6 +1768,25 @@ class TestFunCast:
         tdSql.checkRows(2)
         tdSql.checkData(0, 0, "B")
         tdSql.checkData(1, 0, "S")
+
+        tdSql.query(
+            "select cast(info->'code' as decimal(10,2)), "
+            "cast(info->'level' as decimal(10,2)), "
+            "cast(info->'level' as decimal(30,3)), "
+            "cast(info->'enabled' as decimal(4,2)), "
+            "cast(info->'empty' as decimal(10,2)) from devices order by val"
+        )
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, Decimal("8.50"))
+        tdSql.checkData(0, 1, Decimal("12.50"))
+        tdSql.checkData(0, 2, Decimal("12.500"))
+        tdSql.checkData(0, 3, Decimal("1.00"))
+        tdSql.checkData(0, 4, None)
+        tdSql.checkData(1, 0, Decimal("7.50"))
+        tdSql.checkData(1, 1, Decimal("7.00"))
+        tdSql.checkData(1, 2, Decimal("7.000"))
+        tdSql.checkData(1, 3, Decimal("0.00"))
+        tdSql.checkData(1, 4, None)
 
         tdSql.error("select cast(info as varchar(20)) from devices")
         tdSql.execute(f"drop database if exists {db}")
