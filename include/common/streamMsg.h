@@ -710,7 +710,35 @@ enum {
   STREAM_RELOAD_RESTORED,
   STREAM_RELOAD_DRAIN_CANDIDATE,
   STREAM_RELOAD_VERIFY_START,
+  STREAM_RELOAD_THAW,
+  STREAM_RELOAD_VERIFY_STOP,
+  STREAM_RELOAD_PREPARE_TRIGGER,
+  STREAM_RELOAD_VALIDATE_CHECKPOINT,
+  STREAM_RELOAD_VERIFY_RECOVERY,
+  STREAM_RELOAD_VERIFY_CANDIDATE_STOP,
 };
+
+typedef enum {
+  STREAM_RELOAD_WAIT_UNKNOWN,
+  STREAM_RELOAD_WAIT_TASK,
+  STREAM_RELOAD_WAIT_CHECKPOINT,
+  STREAM_RELOAD_WAIT_VERSION,
+  STREAM_RELOAD_WAIT_RECOVERY,
+  STREAM_RELOAD_WAIT_FROZEN,
+  STREAM_RELOAD_WAIT_ACTIVE_WORK,
+  STREAM_RELOAD_WAIT_INSTANCE,
+  STREAM_RELOAD_WAIT_TASK_STATUS,
+  STREAM_RELOAD_WAIT_TASK_FAILED,
+  STREAM_RELOAD_WAIT_CHECKPOINT_FAILED,
+  STREAM_RELOAD_WAIT_RECOVERY_WAL,
+  STREAM_RELOAD_WAIT_RECOVERY_WINDOW,
+  STREAM_RELOAD_WAIT_WAL_REPLY,
+  STREAM_RELOAD_WAIT_EXT_REPLY,
+  STREAM_RELOAD_WAIT_GROUP_REPLY,
+  STREAM_RELOAD_WAIT_MGMT_REPLY,
+  STREAM_RELOAD_WAIT_CHECKPOINT_DRAIN,
+  STREAM_RELOAD_WAIT_TIME_ALIGN_SEED,
+} EStreamReloadWaitReason;
 
 typedef struct {
   int64_t streamId;
@@ -1437,6 +1465,8 @@ typedef struct {
 void tFreeSStmStreamDeploy(void* param);
 void tDeepFreeSStmStreamDeploy(void* param);
 void tFreeSStmTaskDeploy(void* param);
+int32_t tEncodeSStmTaskDeploy(SEncoder* encoder, const SStmTaskDeploy* task);
+int32_t tDecodeSStmTaskDeploy(SDecoder* decoder, SStmTaskDeploy* task);
 
 typedef struct {
   SArray* streamList;  // SArray<SStmStreamDeploy>
@@ -1728,7 +1758,12 @@ typedef struct SSTriggerFirstTsRequest {
   int64_t              ver;
   uint64_t             roundId;
   SArray*              uids;
+  bool                 withRecalcBounds;
+  STimeWindow          recalcBounds;
+  SArray*              recalcEnds;
 } SSTriggerFirstTsRequest;
+
+#define STREAM_RECALC_MAX_BOUNDARY_ENDS 256
 
 typedef struct SSTriggerTsdbMetaRequest {
   SSTriggerPullRequest base;
@@ -1740,7 +1775,11 @@ typedef struct SSTriggerTsdbMetaRequest {
   uint64_t             roundId;
   uint64_t             requestId;  // reused when retrying this metadata page
   SArray*              uids;
+  bool                 withWindowPresence;
 } SSTriggerTsdbMetaRequest;
+
+#define STREAM_HISTORY_PRESENCE_PAGE_ROWS 64
+#define STREAM_HISTORY_PRESENCE_TIMES_PER_ROW 4096
 
 typedef struct SSTriggerTsdbTsDataRequest {
   SSTriggerPullRequest base;
@@ -2447,6 +2486,11 @@ typedef struct STsInfo {
   int64_t  ts;
 } STsInfo;
 
+typedef struct SStreamRecalcTail {
+  STsInfo point;
+  TSKEY   end;
+} SStreamRecalcTail;
+
 typedef struct VTableInfo {
   int64_t        gId;      // group id
   int64_t        uid;      // table uid
@@ -2467,10 +2511,14 @@ typedef struct SStreamTsResponse {
   int64_t ver;
   SArray* tsInfo;  // SArray<STsInfo>
   uint64_t sourceId;  // Reader incarnation for TIME_ALIGN BOUND replies
+  bool withRecalcBounds;
+  SArray* recalcFirst;  // SArray<STsInfo>
+  SArray* recalcLast;   // SArray<SStreamRecalcTail>
 } SStreamTsResponse;
 
 int32_t tSerializeSStreamTsResponse(void* buf, int32_t bufLen, const SStreamTsResponse* pRsp);
 int32_t tDeserializeSStreamTsResponse(void* buf, int32_t bufLen, void *pBlock);
+int32_t tDeserializeStreamFirstTsResponse(void* buf, int32_t bufLen, void* block, SStreamTsResponse* bounds);
 int32_t tDeserializeTimeAlignBoundRsp(void* buf, int32_t bufLen, void* block, uint64_t* sourceId);
 
 typedef struct SStreamWalDataSlice {

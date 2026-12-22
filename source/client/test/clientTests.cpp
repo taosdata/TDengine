@@ -451,6 +451,7 @@ class IpWhitelistTest : public ::testing::Test {
   int                      calls = 0;
   int                      callbackCode = 0;
   std::vector<std::string> entries;
+  std::vector<uint64_t>    uintEntries;
 
   void SetUp() override {
     clientConnRefPool = taosOpenRef(1, [](void*) {});
@@ -482,7 +483,55 @@ class IpWhitelistTest : public ::testing::Test {
     for (int i = 0; i < count; ++i) test->entries.emplace_back(list[i]);
   }
 
+  static void recordV4(void* param, int code, TAOS* taos, int count, uint64_t* list) {
+    auto* test = static_cast<IpWhitelistTest*>(param);
+    ++test->calls;
+    test->callbackCode = code;
+    ASSERT_NE(taos, nullptr);
+    EXPECT_EQ(*static_cast<int64_t*>(taos), test->conn.id);
+    if (code != 0) {
+      EXPECT_EQ(taos_errno(nullptr), code);
+      EXPECT_STREQ(taos_errstr(nullptr), tstrerror(code));
+      EXPECT_EQ(count, 0);
+      EXPECT_EQ(list, nullptr);
+      return;
+    }
+    test->uintEntries.assign(list, list + count);
+  }
+
 #if defined(LINUX) || defined(WINDOWS)
+  void fetchV4WithReply(SDataBuf* reply, int32_t code) {
+    SMsgSendInfo* sent = nullptr;
+    app.pTransporter = &sent;
+    Stub stub;
+    stub.set(
+        asyncSendMsgToServer, +[](void* transport, SEpSet*, int64_t*, SMsgSendInfo* info) -> int32_t {
+          *static_cast<SMsgSendInfo**>(transport) = info;
+          return TSDB_CODE_SUCCESS;
+        });
+    taos_fetch_whitelist_a(&conn.id, recordV4, this);
+    ASSERT_NE(sent, nullptr);
+    EXPECT_EQ(calls, 0);
+    sent->fp(sent->param, reply, code);
+    destroySendMsgInfo(sent);
+  }
+
+  void fetchDateTimeWithReply(SDataBuf* reply, int32_t code) {
+    SMsgSendInfo* sent = nullptr;
+    app.pTransporter = &sent;
+    Stub stub;
+    stub.set(
+        asyncSendMsgToServer, +[](void* transport, SEpSet*, int64_t*, SMsgSendInfo* info) -> int32_t {
+          *static_cast<SMsgSendInfo**>(transport) = info;
+          return TSDB_CODE_SUCCESS;
+        });
+    taos_fetch_datetime_whitelist_a(&conn.id, record, this);
+    ASSERT_NE(sent, nullptr);
+    EXPECT_EQ(calls, 0);
+    sent->fp(sent->param, reply, code);
+    destroySendMsgInfo(sent);
+  }
+
   void fetchWithReply(SDataBuf* reply, int32_t code) {
     SMsgSendInfo* sent = nullptr;
     app.pTransporter = &sent;
@@ -566,6 +615,112 @@ TEST_F(IpWhitelistTest, ConversionFailureDiscardsPartialList) {
   fetchTwoRanges();
   EXPECT_EQ(calls, 1);
   EXPECT_EQ(callbackCode, TSDB_CODE_THIRDPARTY_ERROR);
+}
+
+TEST_F(IpWhitelistTest, V4SendFailureCompletesOnce) {
+  terrno = TSDB_CODE_SUCCESS;
+  taosClearErrMsg();
+  taos_fetch_whitelist_a(&conn.id, recordV4, this);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_TSC_INVALID_INPUT);
+}
+
+TEST_F(IpWhitelistTest, V4DecodeFailureCompletesOnce) {
+  Stub stub;
+  stub.set(
+      tDeserializeSGetUserIpWhiteListRsp,
+      +[](void*, int32_t, SGetUserIpWhiteListRsp*) -> int32_t { return TSDB_CODE_OUT_OF_MEMORY; });
+  SDataBuf reply{};
+  SET_ERROR_MSG("%s", "previous operation failed");
+  fetchV4WithReply(&reply, 0);
+  taosClearErrMsg();
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_OUT_OF_MEMORY);
+}
+
+TEST_F(IpWhitelistTest, V4TransportErrorCompletesOnce) {
+  SDataBuf reply{};
+  fetchV4WithReply(&reply, TSDB_CODE_RPC_BROKEN_LINK);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_RPC_BROKEN_LINK);
+}
+
+TEST_F(IpWhitelistTest, V4SuccessReturnsEntriesOnce) {
+  SIpV4Range ranges[2]{};
+  ranges[0].ip = 0x0a000001u;
+  ranges[0].mask = 16;
+  ranges[1].ip = 0xc0a80001u;
+  ranges[1].mask = 24;
+  SGetUserIpWhiteListRsp rsp{};
+  rsp.numWhiteLists = 2;
+  rsp.pWhiteLists = ranges;
+  const int32_t length = tSerializeSGetUserIpWhiteListRsp(nullptr, 0, &rsp);
+  ASSERT_GT(length, 0);
+  SDataBuf reply{};
+  reply.len = length;
+  reply.pData = taosMemoryMalloc(length);
+  ASSERT_NE(reply.pData, nullptr);
+  ASSERT_EQ(tSerializeSGetUserIpWhiteListRsp(reply.pData, length, &rsp), length);
+  fetchV4WithReply(&reply, 0);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_SUCCESS);
+  const std::vector<uint64_t> expected{((uint64_t)16 << 32) | 0x0a000001u,
+                                       ((uint64_t)24 << 32) | 0xc0a80001u};
+  EXPECT_EQ(uintEntries, expected);
+}
+
+TEST_F(IpWhitelistTest, DateTimeSendFailureCompletesOnce) {
+  terrno = TSDB_CODE_SUCCESS;
+  taosClearErrMsg();
+  taos_fetch_datetime_whitelist_a(&conn.id, record, this);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_TSC_INVALID_INPUT);
+}
+
+TEST_F(IpWhitelistTest, DateTimeDecodeFailureCompletesOnce) {
+  Stub stub;
+  stub.set(
+      tDeserializeSUserDateTimeWhiteList,
+      +[](void*, int32_t, SUserDateTimeWhiteList*) -> int32_t { return TSDB_CODE_OUT_OF_MEMORY; });
+  SDataBuf reply{};
+  SET_ERROR_MSG("%s", "previous operation failed");
+  fetchDateTimeWithReply(&reply, 0);
+  taosClearErrMsg();
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_OUT_OF_MEMORY);
+}
+
+TEST_F(IpWhitelistTest, DateTimeTransportErrorCompletesOnce) {
+  SDataBuf reply{};
+  fetchDateTimeWithReply(&reply, TSDB_CODE_RPC_BROKEN_LINK);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_RPC_BROKEN_LINK);
+}
+
+TEST_F(IpWhitelistTest, DateTimeSuccessReturnsEntriesOnce) {
+  SDateTimeWhiteListItem items[2]{};
+  items[0].absolute = false;
+  items[0].start = 86400 + 3600;
+  items[0].duration = 3600;
+  items[1].absolute = false;
+  items[1].neg = true;
+  items[1].start = 3600;
+  items[1].duration = 1800;
+  SUserDateTimeWhiteList rsp{};
+  rsp.numWhiteLists = 2;
+  rsp.pWhiteLists = items;
+  const int32_t length = tSerializeSUserDateTimeWhiteList(nullptr, 0, &rsp);
+  ASSERT_GT(length, 0);
+  SDataBuf reply{};
+  reply.len = length;
+  reply.pData = taosMemoryMalloc(length);
+  ASSERT_NE(reply.pData, nullptr);
+  ASSERT_EQ(tSerializeSUserDateTimeWhiteList(reply.pData, length, &rsp), length);
+  fetchDateTimeWithReply(&reply, 0);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_SUCCESS);
+  const std::vector<std::string> expected{"+ MON 01:00 60", "- SUN 01:00 30"};
+  EXPECT_EQ(entries, expected);
 }
 #endif
 

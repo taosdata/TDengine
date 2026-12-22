@@ -69,7 +69,12 @@ class TestXnodeCredential:
         data_dir = tdDnodes.dnodes[0].dataDir
         if isinstance(data_dir, list):
             data_dir = data_dir[0].split()[0]
-        delay_file = Path(data_dir) / ".taosxnoded.sock.listen-delay"
+        configured_delay = os.environ.get("XNODED_TEST_MOCK_DELAY_FILE")
+        delay_file = (
+            Path(configured_delay)
+            if configured_delay
+            else Path(data_dir) / ".taosxnoded.sock.listen-delay"
+        )
         rotation_sql = f"ALTER XNODE SET TOKEN '{TOKEN}'"
         endpoint = f"mock-rotated-credential-{self.suffix}-timeout:6055"
         create_sql = f"CREATE XNODE '{endpoint}' TOKEN '{TOKEN}'"

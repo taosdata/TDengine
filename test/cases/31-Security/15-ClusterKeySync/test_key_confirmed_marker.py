@@ -100,6 +100,9 @@ class _Node:
             [TAOSD, "-c", self.cfg],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=(
+                subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            ),
         )
 
     def alive(self):
@@ -107,7 +110,15 @@ class _Node:
 
     def stop(self):
         if self.alive():
-            self.proc.send_signal(signal.SIGINT)
+            try:
+                # Windows cannot deliver POSIX SIGINT through Popen.send_signal.
+                # Start the node in its own process group and ask it to stop
+                # with CTRL_BREAK_EVENT instead.
+                self.proc.send_signal(
+                    signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT
+                )
+            except (OSError, ValueError):
+                self.proc.terminate()
             try:
                 self.proc.wait(30)
             except subprocess.TimeoutExpired:

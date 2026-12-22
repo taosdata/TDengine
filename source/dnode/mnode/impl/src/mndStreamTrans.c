@@ -264,6 +264,19 @@ int32_t mndStreamTransAppendSnodeUpdate(SStreamObj *pStream, int32_t snodeId, ST
   return mndStreamTransAppendRaw(pStream->pCreate->streamId, pTrans, raw, SDB_STATUS_READY);
 }
 
+int32_t mndWriteReloadRecoveryStopped(SSdb *db, SStreamObj *stream) {
+  taosRLockLatch(&stream->lock);
+  SStreamObj patch = *stream;
+  patch.userStopped = true;
+  SSdbRaw *raw = mndStreamActionEncodeImmutable(&patch, MND_STREAM_RAW_HANDOFF_LIFECYCLE);
+  taosRUnLockLatch(&stream->lock);
+  if (!raw) return terrno;
+  int32_t code = sdbSetRawStatus(raw, SDB_STATUS_READY);
+  if (!code) code = sdbWriteWithoutFree(db, raw);
+  sdbFreeRaw(raw);
+  return code;
+}
+
 int32_t mndAppendStreamHandoffRow(SStreamObj *row, SCMCreateStreamReq *plan, uint64_t revision, int64_t operation,
                                   int32_t floor, bool stop, int8_t kind, ETrnStage stage, STrans *trans) {
   taosRLockLatch(&row->lock);

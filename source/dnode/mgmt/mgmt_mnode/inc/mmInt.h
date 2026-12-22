@@ -38,6 +38,7 @@ typedef struct SMnodeMgmt {
   SSingleWorker  readWorker;
   SSingleWorker  statusWorker;
   SSingleWorker  writeWorker;
+  SSingleWorker  handoffWorker;
   STaosQueue    *xnodeWriteQueue;
   SSingleWorker  xnodeCallWorker;
   SSingleWorker  xnodeTaskCheckWorker;

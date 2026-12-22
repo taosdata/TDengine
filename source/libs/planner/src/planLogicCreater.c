@@ -11868,6 +11868,42 @@ static bool streamSelectCanUseVtbAggLast(const SSelectStmt* pSelect, const SPlan
   return lastCount > 0;
 }
 
+static bool streamSelectCanBatchVirtualDiff(const SPlanContext* pPlanCxt, SSelectStmt* pSelect) {
+  const SPlanStreamContext* pStreamCxt = &pPlanCxt->streamCxt;
+  if (pPlanCxt->pAstRoot != (SNode*)pSelect || pStreamCxt->isNestedWindow ||
+      pStreamCxt->triggerWinType != QUERY_NODE_INTERVAL_WINDOW || pStreamCxt->hasNotify ||
+      pStreamCxt->hasForceOutput || pSelect->hasAggFuncs || pSelect->pOrderByList != NULL ||
+      nodeType(pSelect->pFromTable) != QUERY_NODE_VIRTUAL_TABLE) {
+    return false;
+  }
+
+  const SVirtualTableNode* pTable = (const SVirtualTableNode*)pSelect->pFromTable;
+  if (pTable->placeholderType != SP_PARTITION_TBNAME || pTable->pAlignCols != NULL ||
+      pTable->hasFilterCond || pTable->hasReferenceBinding || taosArrayGetSize(pTable->pExtSourceNames) != 0) {
+    return false;
+  }
+
+  bool hasDiff = false;
+  SNode* pExpr = NULL;
+  FOREACH(pExpr, pSelect->pProjectionList) {
+    if (nodeType(pExpr) == QUERY_NODE_FUNCTION && ((SFunctionNode*)pExpr)->funcType == FUNCTION_TYPE_DIFF) {
+      const SFunctionNode* pDiff = (const SFunctionNode*)pExpr;
+      const SNode* pInput = nodesListGetNode(pDiff->pParameterList, 0);
+      const SNode* pTs = nodesListGetNode(pDiff->pParameterList, 1);
+      if (hasDiff || pDiff->pOver != NULL || pDiff->isDistinct || LIST_LENGTH(pDiff->pParameterList) != 2 ||
+          pInput == NULL || nodeType(pInput) != QUERY_NODE_COLUMN ||
+          ((const SColumnNode*)pInput)->colType != COLUMN_TYPE_COLUMN ||
+          pTs == NULL || nodeType(pTs) != QUERY_NODE_COLUMN || !((const SColumnNode*)pTs)->isPrimTs) {
+        return false;
+      }
+      hasDiff = true;
+    } else if (!streamExprOnlyUsesWindowConstants(pExpr)) {
+      return false;
+    }
+  }
+  return hasDiff;
+}
+
 static int32_t streamCurrentSelectSatisfyExternalWindow(SLogicPlanContext* pCxt, SSelectStmt* pSelect,
                                                         bool allowGroupStaticDimensionFilter, bool* pSatisfy) {
   *pSatisfy = false;
@@ -11920,8 +11956,7 @@ static int32_t streamCurrentSelectSatisfyExternalWindow(SLogicPlanContext* pCxt,
     return TSDB_CODE_SUCCESS;
   }
 
-  // A fresh Reader per window preserves the version and input state of row-wise functions.
-  if (pSelect->hasIndefiniteRowsFunc) {
+  if (pSelect->hasIndefiniteRowsFunc && !streamSelectCanBatchVirtualDiff(pCxt->pPlanCxt, pSelect)) {
     planDebug("%s", "stream external window disabled: indefinite-row functions use per-window scans");
     return TSDB_CODE_SUCCESS;
   }
@@ -11950,7 +11985,7 @@ static int32_t streamCurrentSelectSatisfyExternalWindow(SLogicPlanContext* pCxt,
   }
 
   *pSatisfy = true;
-  planDebug("%s", "stream external window select accepted");
+  planDebug("stream external window select accepted: indefiniteRows=%d", pSelect->hasIndefiniteRowsFunc);
   return TSDB_CODE_SUCCESS;
 }
 

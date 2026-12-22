@@ -18957,7 +18957,14 @@ static int32_t tDeserializeSOperatorParamDepth(SDecoder *pDecoder, SOperatorPara
             TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pScan->pOrgTbInfo->tbName));
             int32_t num = 0;
             TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &num));
+            // Each column takes at least colId (int16) + an empty CStr length prefix (1 byte).
+            if (num < 0 || (uint32_t)num > TD_CODER_REMAIN_CAPACITY(pDecoder) / (sizeof(int16_t) + 1)) {
+              TAOS_CHECK_RETURN(TSDB_CODE_INVALID_MSG);
+            }
             pScan->pOrgTbInfo->colMap = taosArrayInit(num, sizeof(SColIdNameKV));
+            if (NULL == pScan->pOrgTbInfo->colMap) {
+              TAOS_CHECK_RETURN(terrno ? terrno : TSDB_CODE_OUT_OF_MEMORY);
+            }
             for (int32_t i = 0; i < num; ++i) {
               SColIdNameKV pColKV;
               TAOS_CHECK_RETURN(tDecodeI16(pDecoder, (int16_t *)&(pColKV.colId)));

@@ -30,13 +30,14 @@ ALTER-path KEEP/REPLACE semantics are driven directly against the merge engine
 by xnodeSixStarWriteTest (gtest). This file additionally covers SQL-level ALTER
 TASK KEEP, the SHOW readback of a merged task, and a protection 0->1 switch
 over a task committed while protection was off, using a mock xnoded bound to
-the xnoded unix socket. This test does not depend on Explorer UI or Server.
+the xnoded control endpoint. This test does not depend on Explorer UI or Server.
 """
 
 import json
 import os
 import socketserver
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -91,23 +92,30 @@ class _MockXnodedHandler(BaseHTTPRequestHandler):
         pass
 
 
-class _UnixSocketHttpServer(socketserver.UnixStreamServer):
-    daemon_threads = True
+if os.name != "nt":
+    class _UnixSocketHttpServer(socketserver.UnixStreamServer):
+        daemon_threads = True
 
-    def get_request(self):
-        request, _ = self.socket.accept()
-        return request, ("local", 0)
+        def get_request(self):
+            request, _ = self.socket.accept()
+            return request, ("local", 0)
+
+
+class _TcpHttpServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 class MockXnoded:
-    """Always-success xnoded stand-in bound to the xnoded unix socket.
+    """Always-success xnoded stand-in bound to the xnoded control endpoint.
 
-    taosd unlinks the socket path whenever its xnoded management (re)spawns or
-    shuts down, so a guard thread re-binds the stand-in whenever the path
-    disappears.
+    On POSIX, taosd uses a unix socket and unlinks it whenever its xnoded
+    management (re)spawns or shuts down, so a guard thread re-binds the
+    stand-in whenever the path disappears. On Windows, taosd uses
+    localhost:6051, so the stand-in listens on TCP directly.
     """
 
-    def __init__(self, socket_path: str):
+    def __init__(self, socket_path: str | None):
         self.socket_path = socket_path
         self._server = None
         self._lock = threading.Lock()
@@ -116,9 +124,12 @@ class MockXnoded:
 
     def _bind(self):
         with self._lock:
-            if os.path.exists(self.socket_path):
-                os.unlink(self.socket_path)
-            self._server = _UnixSocketHttpServer(self.socket_path, _MockXnodedHandler)
+            if os.name == "nt":
+                self._server = _TcpHttpServer(("127.0.0.1", 6051), _MockXnodedHandler)
+            else:
+                if os.path.exists(self.socket_path):
+                    os.unlink(self.socket_path)
+                self._server = _UnixSocketHttpServer(self.socket_path, _MockXnodedHandler)
             threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
     def _unbind(self):
@@ -141,6 +152,8 @@ class MockXnoded:
     def start(self):
         self._stopped.clear()
         self._bind()
+        if os.name == "nt":
+            return
         self._guard = threading.Thread(target=self._watch, daemon=True)
         self._guard.start()
         for _ in range(50):
@@ -155,7 +168,7 @@ class MockXnoded:
             self._guard.join(timeout=2)
             self._guard = None
         self._unbind()
-        if os.path.exists(self.socket_path):
+        if self.socket_path and os.path.exists(self.socket_path):
             os.unlink(self.socket_path)
 
 
@@ -168,7 +181,10 @@ class TestXnodeSixStarWrite:
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
         cls.suffix = uuid.uuid4().hex[:6]
-        cls.key_path = os.path.join("/tmp", f"xnode_dsn_test_pub_{cls.suffix}.pem")
+        # Forward slashes keep Windows paths intact when passed through SQL.
+        cls.key_path = os.path.join(
+            tempfile.gettempdir(), f"xnode_dsn_test_pub_{cls.suffix}.pem"
+        ).replace("\\", "/")
         with open(cls.key_path, "w") as key_file:
             key_file.write(XNODE_DSN_TEST_PUBLIC_KEY_PEM)
 
@@ -239,7 +255,11 @@ class TestXnodeSixStarWrite:
         assert tdSql.queryResult[0][5] == "false", tdSql.queryResult
 
     def _start_mock_xnoded(self) -> MockXnoded:
-        socket_path = os.path.join(tdDnodes.dnodes[0].dataDir[0], ".taosxnoded.sock")
+        socket_path = None
+        if os.name != "nt":
+            socket_path = os.path.join(
+                tdDnodes.dnodes[0].dataDir[0], ".taosxnoded.sock"
+            )
         mock = MockXnoded(socket_path)
         mock.start()
         return mock

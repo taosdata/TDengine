@@ -225,6 +225,7 @@ typedef struct SSdbRow {
   ESdbType   type;
   ESdbStatus status;
   int32_t    refCount;
+  int32_t    alignmentPadding;  // SDB objects contain 64-bit atomics and need an aligned address.
   char       pObj[];
 } SSdbRow;
 

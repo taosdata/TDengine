@@ -38,6 +38,7 @@
 #include "taoserror.h"
 #include "tarray.h"
 #include "tcompare.h"
+#include "tconv.h"
 #include "tdatablock.h"
 #include "tglobal.h"
 #include "thash.h"
@@ -2246,7 +2247,7 @@ static int32_t stHistoryGroupAddVirtTableInfo(SSTriggerHistoryGroup *pGroup, con
 static bool stHistoryVirtualTableHasStepData(const SSTriggerHistoryGroup *pGroup, const SSTriggerVirtTableInfo *pInfo);
 static void    stHistoryGroupDestroy(void *ptr);
 static int32_t stHistoryGroupAddMetaDatas(SSTriggerHistoryGroup *pGroup, SArray *pMetadatas, SArray *pVgIds,
-                                          bool *pAdded);
+                                          size_t *pPresenceBudget, bool *pAdded);
 static int32_t stHistoryGroupAddCalcParam(SSTriggerHistoryGroup *pGroup, SSTriggerCalcParam *pParam, bool isParent,
                                           bool isOpen);
 static bool stTriggerTaskHasSingleOpenPredecessor(const SStreamTriggerTask *pTask);
@@ -2566,6 +2567,7 @@ static void stHistoryContextMarkBatchGroupFailure(SSTriggerHistoryContext *conte
 static int32_t stHistoryContextPruneBatchCalc(SSTriggerHistoryContext *pContext, SSTriggerCalcRequest **ppReq);
 static SSTriggerRecalcRequest *stHistoryContextGetBatchRequest(const SSTriggerHistoryContext *context, int64_t gid);
 static int32_t stTriggerTaskResumeVtableCalcRequests(SStreamTriggerTask *pTask, int64_t sessionId);
+static int32_t stTriggerTaskRequestRealtimeWake(SStreamTriggerTask *pTask);
 static int32_t stTriggerTaskScheduleCalcRetry(SStreamTriggerTask *pTask, int64_t sessionId, SSTriggerCalcRequest *pReq,
                                               bool waitForRedeploy);
 static int32_t stHistoryContextHandleManualAttemptOutcome(SSTriggerHistoryContext *pContext,
@@ -2575,7 +2577,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
                                            bool *pFailureRecordedByChild);
 static int32_t stHistoryContextProcCalcRsp(SSTriggerHistoryContext *pContext, SRpcMsg *pRsp, bool completed);
 static int32_t stHistoryContextDistributeSharedMeta(SSTriggerHistoryContext *pContext, SSTriggerTsdbProgress *progress,
-                                                    const SSDataBlock *block);
+                                                    const SSDataBlock *block, bool hasPresence, size_t *pPresenceBudget);
 static int32_t stTriggerTaskStoreReaderProgressSnapshot(SStreamTriggerTask                  *pTask,
                                                         const SStreamReaderProgressSnapshot *pSnapshot);
 static void    stTriggerTaskUpdateReaderProgress(SStreamTriggerTask *pTask, const SSTriggerWalProgress *pProgress);
@@ -4834,13 +4836,32 @@ static void stTriggerTaskCheckWaitSession(void *param, void *tmrId) {
 
     SStreamTask *pTask = NULL;
     void        *pTaskAddr = NULL;
-    int32_t      code = streamAcquireTask(pInfo->streamId, pInfo->taskId, &pTask, &pTaskAddr);
+    int32_t      code = streamAcquireTaskForReload(pInfo->streamId, pInfo->taskId, &pTask, &pTaskAddr);
     if (code != TSDB_CODE_SUCCESS) {
       stError("failed to acquire stream trigger session %" PRIx64 "-%" PRIx64 "-%" PRIx64 " since %s", pInfo->streamId,
               pInfo->taskId, pInfo->sessionId, tstrerror(code));
       TD_DLIST_POP(&readylist, pNode);
       taosMemoryFreeClear(pNode);
       continue;
+    }
+    if (pTask->type == STREAM_TRIGGER_TASK) {
+      SStreamTriggerTask *trigger = (SStreamTriggerTask *)pTask;
+      // ARM and THAW may hold admission across an RPC. Never block the shared timer on one stream.
+      bool defer = true;
+      if (!taosRTryLockLatch(&trigger->reloadAdmission)) {
+        // Generic wakes can also drive an outstanding TIME_ALIGN validation retry.
+        defer = trigger->reloadHandoffOperation != 0;
+        taosRUnLockLatch(&trigger->reloadAdmission);
+      }
+      if (defer) {
+        // Keep the original wake id and reason for the deployment that may be thawed.
+        TD_DLIST_POP(&readylist, pNode);
+        taosWLockLatch(&gStreamTriggerWaitLatch);
+        TD_DLIST_APPEND(&gStreamTriggerWaitList, pNode);
+        taosWUnLockLatch(&gStreamTriggerWaitLatch);
+        streamReleaseTask(pTaskAddr);
+        continue;
+      }
     }
 
     bool                 queued = false;
@@ -5108,6 +5129,8 @@ static int32_t stTriggerTaskAllocCalcAhandle(SStreamTriggerTask *pTask, int64_t 
   if (ppAhandle == NULL || !stTriggerTaskFindCalcRequestGeneration(pTask, pReq, &generation) || generation == 0) {
     return TSDB_CODE_INVALID_PARA;
   }
+  // A recovery turn requiring external effects cannot safely run beside the retained plan.
+  if (atomic_load_8(&pTask->reloadStandby)) return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
   TAOS_CHECK_RETURN(stStampResultAdmission(pTask, sessionId, pReq, generation));
   int32_t code =
       stTriggerTaskAllocAhandle(pTask, sessionId, pReq, pReq->progressStepId, pReq->progressRequestToken, ppAhandle);
@@ -11339,6 +11362,7 @@ static SSTriggerCheckpointResult stTriggerTaskGenCheckpointImpl(SStreamTriggerTa
   int32_t                   version = 0;
   SSTriggerCheckpointResult result = {.status = STRIGGER_CHECKPOINT_SKIPPED, .code = TSDB_CODE_SUCCESS};
 
+  if (atomic_load_8(&pTask->reloadStandby)) return result;
   // An undeploy after a failed restore must not overwrite a checkpoint from the preceding deployment.
   if (pTask->reloadCheckpointVersion > 0 &&
       (pTask->pRealtimeContext == NULL || !pTask->pRealtimeContext->haveReadCheckpoint)) return result;
@@ -11596,7 +11620,6 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   bool                     needsRecovery = false;
   bool                     hasExtCheckpointProgress = false;
   bool                     fastRestartReplay = false;
-  bool                     hasFastRestartReplayRange = false;
   bool                     hasFastRestartSkippedHistory = false;
 
   bool previousFastRestartReplay = pTask->fastRestartReplay;
@@ -12343,7 +12366,6 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     }
     int64_t replayStartVer = pEntry->replayStartVer;
     if (fastRestartReplay) {
-      hasFastRestartReplayRange = hasFastRestartReplayRange || replayStartVer < pEntry->savedVer;
       hasFastRestartSkippedHistory =
           hasFastRestartSkippedHistory || replayStartVer > pEntry->startVer;
     }
@@ -12356,6 +12378,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     pProgress->stateHistoryStartVer = pEntry->stateHistoryStartVer;
     pProgress->zeroStartConfirmed = pEntry->startVer == 0;
     pProgress->savedVer = pEntry->savedVer;
+    if (!nested && replayStartVer < pEntry->savedVer) needsRecovery = true;
     pProgress->doneVer = replayStartVer;
     pProgress->lastScanVer = replayStartVer;
     // The checkpoint stores the reader cursor, i.e. the version of the next WAL record to read, while
@@ -12443,8 +12466,9 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   }
   atomic_store_32(&pTask->checkpointVersion, ver);
   if (pTask->reloadCheckpointVersion > 0) pTask->parsedReloadVersion = ver;
+  // A standby must not fetch live data when the effective replay range is empty.
   pTask->pRealtimeContext->recovering =
-      nested ? needsRecovery : (fastRestartReplay ? hasFastRestartReplayRange : (nBoundedVnodes > 0));
+      (nested || fastRestartReplay || atomic_load_8(&pTask->reloadStandby)) ? needsRecovery : (nBoundedVnodes > 0);
   pTask->pRealtimeContext->boundDetermined = (nBoundedVnodes > 0 || hasExtCheckpointProgress);
   pTask->pRealtimeContext->extCheckpointRecovered = hasExtCheckpointProgress;
   pTask->pRealtimeContext->stateTrueForInitialCheckpoint = true;
@@ -18412,7 +18436,8 @@ int32_t stTriggerTaskCloseNotifyPersist(SStreamTriggerTask *pTask, bool dropComm
   return smCloseTaskNotifyPersist(&pTask->task, dropCommitted);
 }
 
-static int32_t stVerifyReloadProbe(const SStreamReloadProbe *probe, const void *checkpoint, int64_t size) {
+static int32_t stVerifyReloadProbe(const SStreamReloadProbe *probe, const void *checkpoint, int64_t size,
+                                    int32_t *resumeFloor) {
   if (!gStreamMgmt.getMnode || !gStreamMgmt.msgCb.clientRpc) return TSDB_CODE_MND_NO_RIGHTS;
   SEpSet eps = {0};
   gStreamMgmt.getMnode(gStreamMgmt.dnode, &eps);
@@ -18432,6 +18457,13 @@ static int32_t stVerifyReloadProbe(const SStreamReloadProbe *probe, const void *
       size ? streamReloadWaitMs(tsStatusSRTimeoutMs, STREAM_RELOAD_VERIFY_INTERVALS) : tsStatusSRTimeoutMs;
   int32_t code = rpcSendRecvWithTimeout(gStreamMgmt.msgCb.clientRpc, &eps, &req, &rsp, NULL, timeout);
   if (!code) code = rsp.code;
+  if (!code && resumeFloor && rsp.contLen) {
+    if (rsp.contLen != sizeof(int32_t) || !rsp.pCont || probe->version <= 0 ||
+        ntohl(*(const int32_t *)rsp.pCont) != (uint32_t)probe->version)
+      code = TSDB_CODE_INVALID_MSG;
+    else
+      *resumeFloor = probe->version;
+  }
   rpcFreeCont(rsp.pCont);
   return code;
 }
@@ -18442,24 +18474,107 @@ int32_t stVerifyReloadStart(const SStreamTriggerTask *task) {
                               .taskId = task->task.taskId,
                               .seriousId = task->task.seriousId,
                               .version = task->reloadCheckpointVersion};
-  return stVerifyReloadProbe(&probe, NULL, 0);
+  return stVerifyReloadProbe(&probe, NULL, 0, NULL);
 }
 
-static int32_t stFreezeReloadTrigger(SStreamTriggerTask *task, const SStreamReloadProbe *probe) {
-  // The caller already pins the task with an entry read reference. New admissions wait at this gate.
-  // If any previously admitted work is still active, leave it running and try again on the next action.
-  taosWLockLatch(&task->reloadAdmission);
-  int32_t code = TSDB_CODE_MND_TRANS_CONFLICT;
+int32_t stVerifyReloadRecovery(SStreamTriggerTask *task) {
+  SStreamReloadProbe probe = {.mode = STREAM_RELOAD_VERIFY_RECOVERY,
+                              .streamId = task->task.streamId,
+                              .taskId = task->task.taskId,
+                              .seriousId = task->task.seriousId,
+                              .version = task->reloadCheckpointVersion};
+  int32_t code = stVerifyReloadProbe(&probe, NULL, 0, NULL);
+  if (!code) atomic_store_8(&task->reloadStandby, 1);
+  return code;
+}
+
+// Frozen tasks reject replies. Losing even a metadata reply would leave the Reader busy after thaw.
+static bool stReloadHasPendingExtPulls(const SSTriggerRealtimeContext *ctx) {
+  if (!ctx->pReaderExtProgress) return false;
+  int32_t iter = 0;
+  SSTriggerExtProgress **entry = NULL;
+  while ((entry = (SSTriggerExtProgress **)tSimpleHashIterate(ctx->pReaderExtProgress, entry, &iter))) {
+    const SSTriggerExtProgress *progress = *entry;
+    if (progress && (progress->pendingPulls > 0 || progress->pendingCalcPulls > 0 || progress->pullReq)) return true;
+  }
+  return false;
+}
+
+// Round validation is a Reader RPC independent of the page's pendingPulls counter.
+static bool stReloadValidationPending(const SSTriggerRealtimeContext *ctx) {
+  return ctx->timeAlignValidation.operation || ctx->timeAlignValidation.pending;
+}
+
+// PREV seed reads also bypass pendingPulls. A thaw wake cannot replace a lost seed reply.
+// Check the active merger and groups still on this page, not all the stream's cached seeds.
+static bool stReloadSeedPending(const SStreamTriggerTask *task) {
+  const SSTriggerRealtimeContext *ctx = task->pRealtimeContext;
+  if (!task->pTimeAlign || !TD_DLIST_NELES(&ctx->groupsToCheck)) return false;
+  if (ctx->timeAlignWaiting) return true;
+  for (const SSTriggerRealtimeGroup *group = TD_DLIST_HEAD(&ctx->groupsToCheck); group;
+       group = TD_DLIST_NODE_NEXT(group)) {
+    if (group->seedAdmission.pending) return true;
+  }
+  return false;
+}
+
+static bool stReloadPullsPaused(SSTriggerRealtimeContext *ctx) {
+  int64_t until = atomic_load_64(&ctx->pTask->reloadFreezeUntilNs);
+  return until && ctx == ctx->pTask->pRealtimeContext && until > taosGetMonoTimestampNs();
+}
+
+// Hold off new realtime pages across one transaction timer retry. Completion callbacks,
+// result checks and calculation retries remain admissible. A lost coordinator cannot renew the pause.
+static void stPauseReloadPulls(SStreamTriggerTask *task, const SStreamReloadProbe *probe) {
+  if (!probe->operation || task->reloadHandoffOperation) return;
+  int64_t now = taosGetMonoTimestampNs();
+  if (atomic_load_64(&task->reloadFreezeUntilNs) > now) return;
+  int64_t until = now + 3 * NANOSECOND_PER_SEC;
+  if (probe->mode == STREAM_RELOAD_DRAIN_CANDIDATE) {
+    // DRAIN is authorized by the current undo action and has no OBSERVE reservation.
+    if (task->reloadCheckpointVersion != probe->version || probe->version <= 0) return;
+  } else {
+    if (task->reloadObservedOperation != probe->operation || task->reloadObservedUntilNs <= now) return;
+    until = TMIN(until, task->reloadObservedUntilNs);
+  }
+  atomic_store_64(&task->reloadFreezeUntilNs, until);
+}
+
+static int32_t stFreezeReloadTrigger(SStreamTriggerTask *task, const SStreamReloadProbe *probe, int32_t *wait) {
   bool drain = probe->mode == STREAM_RELOAD_DRAIN_CANDIDATE;
+  if (taosWTryLockLatch(&task->reloadAdmission)) return TSDB_CODE_MND_TRANS_CONFLICT;
+  // Only inspect non-atomic context fields after previously admitted work has left.
+  if (atomic_load_32(&task->task.entryLock) != 1) {
+    *wait = STREAM_RELOAD_WAIT_ACTIVE_WORK;
+  } else if (!drain && !task->reloadHandoffOperation && task->pRealtimeContext) {
+    const SSTriggerRealtimeContext *ctx = task->pRealtimeContext;
+    if (atomic_load_64(&task->waitingMgmtReqId) > 0)
+      *wait = STREAM_RELOAD_WAIT_MGMT_REPLY;
+    else if (ctx->notifyGroupColValuePending)
+      *wait = STREAM_RELOAD_WAIT_GROUP_REPLY;
+    else if (stReloadHasPendingExtPulls(ctx))
+      *wait = STREAM_RELOAD_WAIT_EXT_REPLY;
+    else if (stReloadValidationPending(ctx) || stRealtimeContextHasPendingWalPulls(ctx))
+      *wait = STREAM_RELOAD_WAIT_WAL_REPLY;
+    else if (stReloadSeedPending(task))
+      *wait = STREAM_RELOAD_WAIT_TIME_ALIGN_SEED;
+  }
+  if (*wait != STREAM_RELOAD_WAIT_UNKNOWN) {
+    stPauseReloadPulls(task, probe);
+    taosWUnLockLatch(&task->reloadAdmission);
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  int32_t code = TSDB_CODE_MND_TRANS_CONFLICT;
   if (drain && task->reloadCheckpointVersion != probe->version &&
       atomic_load_32((int32_t *)&task->task.status) != STREAM_STATUS_FAILED) {
     code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
   } else if (task->reloadHandoffOperation) {
     code = task->reloadHandoffOperation == probe->operation ? 0 : TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
     if (!code && !drain) code = streamSaveReloadReceipt(probe);
-  } else if (drain && !atomic_load_8(&task->reloadCheckpointRead) && atomic_load_32(&task->task.entryLock) == 1) {
-    // A candidate that never read the original checkpoint has no newer position to publish.
-    task->reloadHandoffOperation = probe->operation;
+  } else if (drain && (!atomic_load_8(&task->reloadCheckpointRead) || atomic_load_8(&task->reloadStandby)) &&
+             atomic_load_32(&task->task.entryLock) == 1) {
+    // A read-only candidate has no newer position to publish, even if it already decoded the checkpoint.
+    atomic_store_64(&task->reloadHandoffOperation, probe->operation);
     code = 0;
   } else if (task->pRealtimeContext && task->pRealtimeContext->haveReadCheckpoint &&
              atomic_load_32(&task->task.entryLock) == 1) {
@@ -18471,6 +18586,15 @@ static int32_t stFreezeReloadTrigger(SStreamTriggerTask *task, const SStreamRelo
       code = stStateTrueForPrepareHistoryCheckpoint(task);
       if (!code) {
         SSTriggerCheckpointResult result = stTriggerTaskGenCheckpointImpl(task, true, true);
+        if (result.status == STRIGGER_CHECKPOINT_DEFERRED) {
+          *wait = STREAM_RELOAD_WAIT_CHECKPOINT_DRAIN;
+          // A Reader reply may have started a calculation just before this probe. Let it finish
+          // without fetching another page. Recovery and window work can require ordinary wakes.
+          int64_t running = 0;
+          if (!task->pRealtimeContext->pCalcReq && task->pSessionRunning &&
+              !stTriggerTaskGetRunningReq(task, task->pRealtimeContext->sessionId, &running) && running > 0)
+            stPauseReloadPulls(task, probe);
+        }
         code = result.status == STRIGGER_CHECKPOINT_GENERATED
                    ? 0
                    : (result.status == STRIGGER_CHECKPOINT_DEFERRED
@@ -18486,39 +18610,142 @@ static int32_t stFreezeReloadTrigger(SStreamTriggerTask *task, const SStreamRelo
         code = streamReadCheckPoint(task->task.streamId, &checkpoint, &size);
         if (!code) {
           // Undo must observe a completed freeze or a decision that can no longer publish one.
-          taosWLockLatch(&gStreamMgmt.reloadReceiptLock);
-          code = checkpoint && size > 0 ? stVerifyReloadProbe(probe, checkpoint, size) : TSDB_CODE_FILE_CORRUPTED;
+          taosWLockLatch(streamReloadReceiptLock(probe->streamId));
+          code = checkpoint && size > 0 ? stVerifyReloadProbe(probe, checkpoint, size, NULL) : TSDB_CODE_FILE_CORRUPTED;
           if (!code && !drain)
             code = taosHashPut(gStreamMgmt.reloadReceipts, &probe->streamId, sizeof(probe->streamId), probe,
                                sizeof(*probe));
           if (!code) {
             // Keep the in-memory decision even if the durable write returns an uncertain result.
-            task->reloadHandoffOperation = probe->operation;
+            atomic_store_64(&task->reloadHandoffOperation, probe->operation);
             if (!drain) code = streamSaveReloadReceipt(probe);
           }
-          taosWUnLockLatch(&gStreamMgmt.reloadReceiptLock);
+          taosWUnLockLatch(streamReloadReceiptLock(probe->streamId));
         }
         taosMemoryFree(checkpoint);
       }
+    }
+  }
+  if (*wait != STREAM_RELOAD_WAIT_CHECKPOINT_DRAIN) atomic_store_64(&task->reloadFreezeUntilNs, 0);
+  taosWUnLockLatch(&task->reloadAdmission);
+  return code;
+}
+
+#ifdef BUILD_TEST
+int32_t stTriggerTestFreezeReload(SStreamTriggerTask *task, const SStreamReloadProbe *probe, int32_t *wait) {
+  return stFreezeReloadTrigger(task, probe, wait);
+}
+#endif
+
+static int32_t stRestoreReloadHistoryWake(SStreamTriggerTask *task) {
+  if (!task->historyCalcStarted || !task->pHistoryContext ||
+      task->pHistoryContext->status != STRIGGER_CONTEXT_WAIT_RECALC_REQ) return 0;
+
+  // The old control may already have left the timer and been discarded while frozen.
+  // A fresh id also invalidates an old control that is still in the Trigger queue.
+  stTriggerTaskCancelHistoryWake(task, STREAM_TRIGGER_HISTORY_SESSIONID);
+  return stTriggerTaskAddWaitSession(task, STREAM_TRIGGER_HISTORY_SESSIONID, taosGetTimestampNs());
+}
+
+static int32_t stThawReloadTrigger(SStreamTriggerTask *task, const SStreamReloadProbe *probe) {
+  if (taosWTryLockLatch(&task->reloadAdmission)) return TSDB_CODE_MND_TRANS_CONFLICT;
+
+  int32_t code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+  // A repeated THAW may arrive after normal execution resumed. Never inspect the live
+  // context in that case. Only a frozen task is guaranteed to have no admitted work.
+  SSTriggerRealtimeContext *context = task->reloadHandoffOperation ? task->pRealtimeContext : NULL;
+  // A response rejected while admissions were frozen cannot be recovered by a timer wake.
+  bool canThaw = context && !stReloadValidationPending(context) && !stRealtimeContextHasPendingWalPulls(context) &&
+                 !stReloadSeedPending(task) && !stReloadHasPendingExtPulls(context) &&
+                 !context->notifyGroupColValuePending && atomic_load_64(&task->waitingMgmtReqId) <= 0 &&
+                 (!task->fillHistory || atomic_load_8(&task->historyFinished));
+  if (!task->reloadHandoffOperation || (task->reloadHandoffOperation == probe->operation && canThaw)) {
+    int32_t resumeFloor = 0;
+    code = stVerifyReloadProbe(probe, NULL, 0, &resumeFloor);
+    if (!code && resumeFloor > atomic_load_32(&task->checkpointVersion)) code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+    if (!code && task->reloadHandoffOperation && task->reloadHandoffOperation == probe->operation) {
+      // CLOSED must see the same decision after a lost THAW reply or restart. Queue the wake
+      // under admission first. If persistence fails the task stays frozen and the wake is rejected.
+      taosWLockLatch(streamReloadReceiptLock(probe->streamId));
+      SStreamReloadProbe *receipt = taosHashGet(gStreamMgmt.reloadReceipts, &probe->streamId, sizeof(probe->streamId));
+      if (!receipt || receipt->mode != STREAM_RELOAD_ARM || receipt->transaction != probe->transaction ||
+          receipt->operation != probe->operation || receipt->version != probe->version ||
+          receipt->taskId != probe->taskId || receipt->seriousId != probe->seriousId) {
+        code = TSDB_CODE_MND_TRANS_CONFLICT;
+      } else {
+        code = stRestoreReloadHistoryWake(task);
+        if (!code) code = stTriggerTaskRequestRealtimeWake(task);
+        if (!code) code = streamSaveReloadReceipt(probe);
+        if (!code) {
+          if (resumeFloor > 0) {
+            task->reloadCheckpointVersion = resumeFloor;
+            atomic_store_32(&task->restoredReloadVersion, resumeFloor);
+          }
+          receipt->mode = STREAM_RELOAD_THAW;
+          atomic_store_64(&task->reloadHandoffOperation, 0);
+        }
+      }
+      taosWUnLockLatch(streamReloadReceiptLock(probe->streamId));
+    }
+    if (!code && task->reloadObservedOperation == probe->operation) {
+      task->reloadObservedOperation = 0;
+      task->reloadObservedUntilNs = 0;
+      atomic_store_64(&task->reloadFreezeUntilNs, 0);
     }
   }
   taosWUnLockLatch(&task->reloadAdmission);
   return code;
 }
 
-int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *version) {
+static int32_t stVerifyReloadStop(const SStreamReloadProbe *probe, int32_t *wait) {
+  int64_t streamId = probe->streamId;
+  if (!atomic_load_8(&gStreamMgmt.snodeEnabled)) return TSDB_CODE_SNODE_NOT_FOUND;
+  SHashObj *group = atomic_load_ptr(&gStreamMgmt.stmGrp[STREAM_GID(streamId)]);
+  if (!group) return 0;  // The stream's task group is created lazily on deployment.
+  SStreamInfo *stream = taosHashAcquire(group, &streamId, sizeof(streamId));
+  if (!stream) return 0;
+  int32_t code = taosRTryLockLatch(&stream->lock);
+  if (!code) {
+    // The Trigger remains on the list until deferred undeploy and its callback complete.
+    if (stream->triggerList) {
+      for (SListNode *n = TD_DLIST_HEAD(stream->triggerList); n; n = TD_DLIST_NODE_NEXT(n)) {
+        SStreamTriggerTask *task = (SStreamTriggerTask *)n->data;
+        if (probe->mode == STREAM_RELOAD_VERIFY_CANDIDATE_STOP && task->task.taskId == probe->taskId &&
+            task->task.seriousId == probe->seriousId && probe->operation && !taosRTryLockLatch(&task->reloadAdmission)) {
+          bool held = task->reloadHandoffOperation == probe->operation;
+          taosRUnLockLatch(&task->reloadAdmission);
+          if (held) continue;
+        }
+        code = TSDB_CODE_MND_TRANS_CONFLICT;
+        break;
+      }
+    }
+    taosRUnLockLatch(&stream->lock);
+  }
+  taosHashRelease(group, stream);
+  if (!code) return 0;
+  *wait = STREAM_RELOAD_WAIT_ACTIVE_WORK;
+  return TSDB_CODE_MND_TRANS_CONFLICT;
+}
+
+int32_t streamProbeReloadTriggerWithStatus(const SStreamReloadProbe *probe, int32_t *version, int32_t *wait,
+                                           int32_t *taskError) {
+  *wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  *taskError = 0;
+  if (probe->mode == STREAM_RELOAD_VERIFY_STOP || probe->mode == STREAM_RELOAD_VERIFY_CANDIDATE_STOP)
+    return stVerifyReloadStop(probe, wait);
   bool drain = probe->mode == STREAM_RELOAD_DRAIN_CANDIDATE;
-  if (probe->mode == STREAM_RELOAD_ARM || drain) TAOS_CHECK_RETURN(stVerifyReloadProbe(probe, NULL, 0));
+  if (probe->mode == STREAM_RELOAD_ARM || drain) TAOS_CHECK_RETURN(stVerifyReloadProbe(probe, NULL, 0, NULL));
   if (probe->mode == STREAM_RELOAD_CLOSED) {
     SStreamReloadProbe receipt = {0};
-    taosRLockLatch(&gStreamMgmt.reloadReceiptLock);
+    taosRLockLatch(streamReloadReceiptLock(probe->streamId));
     int32_t code = gStreamMgmt.reloadReceipts
                        ? taosHashGetDup(gStreamMgmt.reloadReceipts, &probe->streamId, sizeof(probe->streamId), &receipt)
                        : 0;
     if (!code && !receipt.streamId) code = streamReadReloadReceipt(probe->streamId, &receipt);
-    taosRUnLockLatch(&gStreamMgmt.reloadReceiptLock);
+    taosRUnLockLatch(streamReloadReceiptLock(probe->streamId));
     if (code) return code;
-    if (receipt.taskId != probe->taskId || receipt.seriousId != probe->seriousId ||
+    if (receipt.mode != STREAM_RELOAD_ARM || receipt.taskId != probe->taskId || receipt.seriousId != probe->seriousId ||
         receipt.operation != probe->operation || receipt.version != probe->version ||
         receipt.transaction != probe->transaction) return TSDB_CODE_NOT_FOUND;
     *version = receipt.version;
@@ -18526,24 +18753,39 @@ int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *versi
   }
   SStreamTask *task = NULL;
   void        *addr = NULL;
+  *wait = STREAM_RELOAD_WAIT_TASK;
   TAOS_CHECK_RETURN(streamAcquireTaskForReload(probe->streamId, probe->taskId, &task, &addr));
   int32_t code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
-  if (task->type == STREAM_TRIGGER_TASK && task->seriousId == probe->seriousId &&
-      (drain || atomic_load_32((int32_t *)&task->status) == STREAM_STATUS_RUNNING)) {
+  int32_t status = atomic_load_32((int32_t *)&task->status);
+  if (task->type != STREAM_TRIGGER_TASK || task->seriousId != probe->seriousId) {
+    *wait = STREAM_RELOAD_WAIT_INSTANCE;
+  } else if (!drain && status != STREAM_STATUS_RUNNING) {
+    *wait = STREAM_RELOAD_WAIT_TASK_STATUS;
+    if (status == STREAM_STATUS_FAILED && probe->mode == STREAM_RELOAD_RESTORED) {
+      int32_t failure = atomic_load_32(&task->errorCode);
+      *wait = STREAM_RELOAD_WAIT_TASK_FAILED;
+      if (failure) code = failure;
+    }
+  } else {
     SStreamTriggerTask *trigger = (SStreamTriggerTask *)task;
+    *wait = STREAM_RELOAD_WAIT_UNKNOWN;
     if (probe->mode == STREAM_RELOAD_OBSERVE) {
       taosWLockLatch(&trigger->reloadAdmission);
-      code = trigger->reloadHandoffOperation ? TSDB_CODE_MND_STREAM_NOT_AVAILABLE : 0;
+      code = trigger->reloadHandoffOperation || atomic_load_8(&trigger->reloadStandby)
+                 ? TSDB_CODE_MND_STREAM_NOT_AVAILABLE : 0;
+      if (code) *wait = STREAM_RELOAD_WAIT_FROZEN;
       if (probe->version == -1) {
         if (trigger->reloadObservedOperation == probe->operation) {
           trigger->reloadObservedOperation = 0;
           trigger->reloadObservedUntilNs = 0;
+          atomic_store_64(&trigger->reloadFreezeUntilNs, 0);
         }
       } else if (!code && probe->version == 0) {
         int64_t now = taosGetMonoTimestampNs();
         if (!atomic_load_8(&trigger->reloadCheckpointRead) ||
             atomic_load_32(&trigger->checkpointVersion) < trigger->reloadCheckpointVersion) {
           code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+          *wait = STREAM_RELOAD_WAIT_CHECKPOINT;
         } else if (trigger->reloadObservedOperation && now < trigger->reloadObservedUntilNs &&
             trigger->reloadObservedOperation != probe->operation) {
           code = TSDB_CODE_MND_TRANS_CONFLICT;
@@ -18555,17 +18797,41 @@ int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *versi
       }
       *version = atomic_load_32(&trigger->checkpointVersion);
       taosWUnLockLatch(&trigger->reloadAdmission);
+    } else if (probe->mode == STREAM_RELOAD_THAW) {
+      code = stThawReloadTrigger(trigger, probe);
+      if (!code) *version = atomic_load_32(&trigger->checkpointVersion);
     } else if (probe->mode == STREAM_RELOAD_ARM || drain) {
       *version = atomic_load_32(&trigger->checkpointVersion);
-      code = stFreezeReloadTrigger(trigger, probe);
+      code = stFreezeReloadTrigger(trigger, probe, wait);
+      if (code == TSDB_CODE_MND_TRANS_CONFLICT && *wait == STREAM_RELOAD_WAIT_UNKNOWN)
+        *wait = STREAM_RELOAD_WAIT_ACTIVE_WORK;
     } else if (probe->mode == STREAM_RELOAD_RESTORED) {
-      taosWLockLatch(&trigger->reloadAdmission);
+      if (taosWTryLockLatch(&trigger->reloadAdmission)) {
+        *wait = STREAM_RELOAD_WAIT_ACTIVE_WORK;
+        streamReleaseTask(addr);
+        return TSDB_CODE_MND_TRANS_CONFLICT;
+      }
       if (trigger->reloadObservedOperation == probe->operation) {
         trigger->reloadObservedOperation = 0;
         trigger->reloadObservedUntilNs = 0;
+        atomic_store_64(&trigger->reloadFreezeUntilNs, 0);
       }
-      if (trigger->reloadCheckpointVersion == probe->version &&
-          atomic_load_32(&trigger->restoredReloadVersion) >= probe->version && !trigger->reloadHandoffOperation) {
+      *version = atomic_load_32(&trigger->restoredReloadVersion);
+      if (trigger->reloadCheckpointVersion != probe->version) {
+        *wait = STREAM_RELOAD_WAIT_VERSION;
+      } else if (trigger->reloadHandoffOperation) {
+        *wait = STREAM_RELOAD_WAIT_FROZEN;
+      } else if (*version < probe->version) {
+        int32_t checkpointError = atomic_load_32(&trigger->reloadCheckpointError);
+        *taskError = atomic_load_32(&trigger->reloadReaderError);
+        if (!atomic_load_8(&trigger->reloadCheckpointRead)) {
+          *wait = checkpointError ? STREAM_RELOAD_WAIT_CHECKPOINT_FAILED : STREAM_RELOAD_WAIT_CHECKPOINT;
+          if (checkpointError) code = checkpointError;
+        } else {
+          *wait = atomic_load_32(&trigger->reloadRecoveryWait);
+          if (!*wait) *wait = STREAM_RELOAD_WAIT_RECOVERY;
+        }
+      } else {
         code = 0;
       }
       taosWUnLockLatch(&trigger->reloadAdmission);
@@ -18573,6 +18839,12 @@ int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *versi
   }
   streamReleaseTask(addr);
   return code;
+}
+
+int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *version) {
+  int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  int32_t taskError = 0;
+  return streamProbeReloadTriggerWithStatus(probe, version, &wait, &taskError);
 }
 
 int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUndeployTaskMsg *pMsg,
@@ -18639,7 +18911,7 @@ int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUnde
     (void)stDropTimeAlignBoundary(pTask->pRealtimeContext, false);
   }
   taosWLockLatch(&gStreamTriggerWaitLatch);
-  SListNode *pNode = TD_DLIST_HEAD(&gStreamTriggerWaitList);
+  SListNode *pNode = pTask->reloadDetached ? NULL : TD_DLIST_HEAD(&gStreamTriggerWaitList);
   while (pNode != NULL) {
     SListNode *pCurNode = pNode;
     pNode = TD_DLIST_NODE_NEXT(pCurNode);
@@ -18931,6 +19203,106 @@ int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUnde
 
   (*cb)(ppTask);
   return TSDB_CODE_SUCCESS;
+}
+
+static void stFreeReloadPreparation(void *addr) {
+  SStreamTriggerTask **task = addr;
+  streamTaskStatsHandleLifecycle(&(*task)->pStats, STREAM_TASK_STATS_OWNER_DESTROYED);
+  taosMemoryFree((*task)->task.extraErrMsg);
+  taosMemoryFreeClear(*task);
+}
+
+static int32_t stTriggerTaskCloneExtOrigTableRef(const SSTriggerExtOrigTableRef *pSource,
+                                                 const SSHashObj *pPatchItems,
+                                                 SSTriggerExtOrigTableRef *pTarget);
+
+// Virtual Triggers discover physical vgroups and confirmed EXT bindings after deployment.
+// Recreate both from the frozen generation before initializing the detached progress maps.
+static int32_t stPrepareReloadVirtualReaders(SStreamTriggerTask *draft, const SStreamReloadProbe *probe) {
+  SStreamReloadProbe receipt = {0};
+  taosRLockLatch(streamReloadReceiptLock(probe->streamId));
+  int32_t code = taosHashGetDup(gStreamMgmt.reloadReceipts, &probe->streamId, sizeof(probe->streamId), &receipt);
+  taosRUnLockLatch(streamReloadReceiptLock(probe->streamId));
+  if (code) return code;
+  if (receipt.mode != STREAM_RELOAD_ARM || !probe->operation || receipt.streamId != probe->streamId ||
+      receipt.operation != probe->operation || receipt.transaction != probe->transaction ||
+      receipt.version != probe->version || !draft->readerList)
+    return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+
+  SStreamTask *task = NULL;
+  void *addr = NULL;
+  TAOS_CHECK_RETURN(streamAcquireTaskForReload(receipt.streamId, receipt.taskId, &task, &addr));
+  code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+  if (task->type == STREAM_TRIGGER_TASK && task->seriousId == receipt.seriousId) {
+    SStreamTriggerTask *source = (SStreamTriggerTask *)task;
+    taosRLockLatch(&source->reloadAdmission);
+    if (source->reloadHandoffOperation == receipt.operation && source->isVirtualTable) {
+      taosRLockLatch(&source->readerListLock);
+      code = 0;
+      SSHashObj *known = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+      if (!known) code = terrno;
+      for (int32_t i = 0; !code && i < taosArrayGetSize(draft->readerList); ++i) {
+        const SStreamTaskAddr *reader = taosArrayGet(draft->readerList, i);
+        code = tSimpleHashPut(known, &reader->nodeId, sizeof(reader->nodeId), &i, sizeof(i));
+      }
+      for (int32_t i = 0; !code && i < taosArrayGetSize(source->readerList); ++i) {
+        const SStreamTaskAddr *reader = taosArrayGet(source->readerList, i);
+        if (tSimpleHashGet(known, &reader->nodeId, sizeof(reader->nodeId))) continue;
+        if (!taosArrayPush(draft->readerList, reader)) code = terrno;
+      }
+      tSimpleHashCleanup(known);
+      taosRUnLockLatch(&source->readerListLock);
+      for (int32_t i = 0; !code && i < taosArrayGetSize(source->pExtOrigTableRefs); ++i) {
+        const SSTriggerExtOrigTableRef *ref = taosArrayGet(source->pExtOrigTableRefs, i);
+        SSTriggerExtOrigTableRef copy = {0};
+        code = stTriggerTaskCloneExtOrigTableRef(ref, NULL, &copy);
+        if (!code && !taosArrayPush(draft->pExtOrigTableRefs, &copy)) {
+          code = terrno;
+          stTriggerTaskDestroyExtOrigTableRef(&copy);
+        }
+      }
+    }
+    taosRUnLockLatch(&source->reloadAdmission);
+  }
+  streamReleaseTask(addr);
+  return code;
+}
+
+int32_t streamPrepareReloadTrigger(SStmTaskDeploy *deployment, const SStreamReloadProbe *probe) {
+  int32_t version = probe->mode == STREAM_RELOAD_VALIDATE_CHECKPOINT ? probe->version : 0;
+  if (deployment->task.type != STREAM_TRIGGER_TASK) return TSDB_CODE_INVALID_MSG;
+  if (!atomic_load_8(&gStreamMgmt.snodeEnabled)) return TSDB_CODE_SNODE_NOT_FOUND;
+  SStreamTriggerTask *task = taosMemoryCalloc(1, sizeof(*task));
+  if (!task) return terrno;
+  task->task = deployment->task;
+  task->task.charsetCxt = taosConvInit(task->task.charset[0] ? task->task.charset : taosConvCharset(NULL));
+  task->reloadDetached = true;
+  if (version > 0) deployment->msg.trigger.reloadCheckpointVersion = version;
+  int32_t code = stTriggerTaskDeploy(task, &deployment->msg.trigger);
+  if (!code && version > 0 && task->isVirtualTable) code = stPrepareReloadVirtualReaders(task, probe);
+  if (!code && version > 0) {
+    // Recreate the actual checkpoint decoder on private state. Never enqueue START, contact a
+    // Reader, register the cache, publish a checkpoint or enter the live scheduling loop here.
+    if (task->pRealtimeBundle) {
+      code = stRealtimeBundleInitContext(task->pRealtimeBundle, task, STRIGGER_REALTIME_CONTEXT_SHADOW);
+      if (!code) task->pRealtimeContext = task->pRealtimeBundle->pContext;
+    } else {
+      task->pRealtimeContext = taosMemoryCalloc(1, sizeof(SSTriggerRealtimeContext));
+      code = task->pRealtimeContext
+                 ? stRealtimeContextInit(task->pRealtimeContext, task, STRIGGER_REALTIME_CONTEXT_SHADOW)
+                 : terrno;
+    }
+    void *bytes = NULL;
+    int64_t len = 0;
+    if (!code) code = streamReadCheckPoint(task->task.streamId, &bytes, &len);
+    if (!code) code = stTriggerTaskParseCheckpoint(task, bytes, len);
+    if (!code && task->parsedReloadVersion != version) code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+    taosMemoryFree(bytes);
+  }
+  // A detached preparation never enters the task maps or starts. Its cleanup must not write or delete a checkpoint.
+  SStreamUndeployTaskMsg stop = {0};
+  (void)stTriggerTaskUndeployImpl(&task, &stop, stFreeReloadPreparation);
+  return code;
 }
 
 int32_t stTriggerTaskUndeploy(SStreamTriggerTask **ppTask, bool force) {
@@ -19752,6 +20124,35 @@ static bool stRealtimeContextHasPendingExtMetaWindows(const SSTriggerExtProgress
          tSimpleHashGetSize(pProgress->pUidWindow) > 0;
 }
 
+// Standby checks the same saved rows as exhaustion, without waiting for live inputs to run dry.
+static bool stStateReplayPending(const SSTriggerRealtimeContext *pContext, bool exhausted) {
+  SStreamTriggerTask *pTask = pContext->pTask;
+  int32_t iter = 0;
+  SSTriggerRealtimeGroup **ppGroup = tSimpleHashIterate(pContext->pGroups, NULL, &iter);
+  while (ppGroup != NULL) {
+    if ((*ppGroup)->pStateTrueFor != NULL && (*ppGroup)->pStateTrueFor->readerReplayPending) {
+      if (exhausted) ST_TASK_ELOG("state TRUE_FOR Reader replay exhausted before retained input, gid:%" PRId64, (*ppGroup)->gid);
+      return true;
+    }
+    if ((*ppGroup)->stateReplay.rows != 0 && !(*ppGroup)->stateReplayValidated) {
+      if (exhausted) ST_TASK_ELOG("state TRUE_FOR replay exhausted before saved input, gid:%" PRId64, (*ppGroup)->gid);
+      return true;
+    }
+    ppGroup = tSimpleHashIterate(pContext->pGroups, ppGroup, &iter);
+  }
+  iter = 0;
+  SSTriggerCheckpointPrevWindow *pSaved = tSimpleHashIterate(pContext->pRecoveredPrevWindows, NULL, &iter);
+  while (pSaved != NULL) {
+    if (pSaved->stateReplay.rows != 0 && pSaved->pStateRuntime == NULL &&
+        !stTriggerTaskFastHistoryReplay(pTask)) {
+      if (exhausted) ST_TASK_ELOG("%s", "state TRUE_FOR replay exhausted before saved group was reconstructed");
+      return true;
+    }
+    pSaved = tSimpleHashIterate(pContext->pRecoveredPrevWindows, pSaved, &iter);
+  }
+  return false;
+}
+
 static int32_t stStateTrueForCheckReplayExhaustion(SSTriggerRealtimeContext *pContext,
                                                   SSTriggerExtProgress *pProgress) {
   SStreamTriggerTask *pTask = pContext->pTask;
@@ -19773,29 +20174,7 @@ static int32_t stStateTrueForCheckReplayExhaustion(SSTriggerRealtimeContext *pCo
     if (pWal->timeAlignRound && pWal->lastScanVer <= pWal->timeAlignMaxVer) return TSDB_CODE_SUCCESS;
     pWal = tSimpleHashIterate(pContext->pReaderWalProgress, pWal, &iter);
   }
-  iter = 0;
-  SSTriggerRealtimeGroup **ppGroup = tSimpleHashIterate(pContext->pGroups, NULL, &iter);
-  while (ppGroup != NULL) {
-    if ((*ppGroup)->pStateTrueFor != NULL && (*ppGroup)->pStateTrueFor->readerReplayPending) {
-      ST_TASK_ELOG("state TRUE_FOR Reader replay exhausted before retained input, gid:%" PRId64, (*ppGroup)->gid);
-      return TSDB_CODE_WAL_LOG_NOT_EXIST;
-    }
-    if ((*ppGroup)->stateReplay.rows != 0 && !(*ppGroup)->stateReplayValidated) {
-      ST_TASK_ELOG("state TRUE_FOR replay exhausted before saved input, gid:%" PRId64, (*ppGroup)->gid);
-      return TSDB_CODE_WAL_LOG_NOT_EXIST;
-    }
-    ppGroup = tSimpleHashIterate(pContext->pGroups, ppGroup, &iter);
-  }
-  iter = 0;
-  SSTriggerCheckpointPrevWindow *pSaved = tSimpleHashIterate(pContext->pRecoveredPrevWindows, NULL, &iter);
-  while (pSaved != NULL) {
-    if (pSaved->stateReplay.rows != 0 && pSaved->pStateRuntime == NULL &&
-        !stTriggerTaskFastHistoryReplay(pTask)) {
-      ST_TASK_ELOG("%s", "state TRUE_FOR replay exhausted before saved group was reconstructed");
-      return TSDB_CODE_WAL_LOG_NOT_EXIST;
-    }
-    pSaved = tSimpleHashIterate(pContext->pRecoveredPrevWindows, pSaved, &iter);
-  }
+  if (stStateReplayPending(pContext, true)) return TSDB_CODE_WAL_LOG_NOT_EXIST;
   pContext->stateReplayExhaustionChecked = true;
   return TSDB_CODE_SUCCESS;
 }
@@ -22584,13 +22963,27 @@ static int32_t stTriggerTaskValidateWalMeta(const SSDataBlock *pMetaBlock, const
   return code;
 }
 
-static int32_t stTriggerTaskValidateHistoryMeta(const SStreamTriggerTask *pTask, const SSDataBlock *pBlock) {
+static int32_t stTriggerTaskValidateHistoryMeta(const SStreamTriggerTask *pTask, const SSDataBlock *pBlock,
+                                                bool requestedPresence, bool *pHasPresence) {
   const int8_t normalTypes[] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_BIGINT,
                                 TSDB_DATA_TYPE_UBIGINT,   TSDB_DATA_TYPE_BIGINT,    TSDB_DATA_TYPE_INT};
   const int8_t virtualTypes[] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_BIGINT,
                                  TSDB_DATA_TYPE_BIGINT};
-  return stTriggerTaskValidateMetaSchema(pBlock, pTask->isVirtualTable ? virtualTypes : normalTypes,
-                                         pTask->isVirtualTable ? 4 : (pTask->isRollup ? 6 : 5));
+  int32_t nCols = pTask->isVirtualTable ? 4 : (pTask->isRollup ? 6 : 5);
+  *pHasPresence = requestedPresence && blockDataGetNumOfCols(pBlock) == nCols + 1;
+  if (*pHasPresence) {
+    const SColumnInfoData *presence = taosArrayGet(pBlock->pDataBlock, nCols);
+    if (presence->info.type != TSDB_DATA_TYPE_VARBINARY ||
+        presence->info.bytes != VARSTR_HEADER_SIZE + STREAM_HISTORY_PRESENCE_TIMES_PER_ROW * sizeof(TSKEY)) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+    SSDataBlock meta = *pBlock;
+    SArray columns = *pBlock->pDataBlock;
+    columns.size = nCols;
+    meta.pDataBlock = &columns;
+    return stTriggerTaskValidateMetaSchema(&meta, pTask->isVirtualTable ? virtualTypes : normalTypes, nCols);
+  }
+  return stTriggerTaskValidateMetaSchema(pBlock, pTask->isVirtualTable ? virtualTypes : normalTypes, nCols);
 }
 
 // Empty WAL pages carry ver and verTime. Readers append a third int64 only when the archive skip budget
@@ -23088,6 +23481,14 @@ static int32_t stHistoryContextReaderBound(SSTriggerHistoryContext *ctx, int64_t
   return resume || requeued ? stHistoryContextCheck(ctx) : TSDB_CODE_SUCCESS;
 }
 
+static bool stHistoryCanRestartMetadata(const SSTriggerHistoryContext *context, const SSTriggerPullRequest *request) {
+  if (context->timeAlignRound != 0 || request->type != STRIGGER_PULL_TSDB_META_NEXT) return false;
+  const SSTriggerTsdbProgress *progress = TCONTAINER_OF(request, SSTriggerTsdbProgress, pullReq);
+  return !progress->metaScanRestarted &&
+         ((context->isHistory && context->pTask->isVirtualTable) || context->pManualRecalcGroups != NULL ||
+          ((const SSTriggerTsdbMetaRequest *)request)->withWindowPresence);
+}
+
 static int32_t stHistoryContextQueuePullRetry(SSTriggerHistoryContext *ctx, SSTriggerPullRequest *req,
                                               const SSTriggerAHandle *handle, int32_t error, bool *queued) {
   *queued = false;
@@ -23101,16 +23502,27 @@ static int32_t stHistoryContextQueuePullRetry(SSTriggerHistoryContext *ctx, SSTr
   bool missingTask = error == TSDB_CODE_STREAM_TASK_NOT_EXIST || error == TSDB_CODE_STREAM_TASK_NOT_READY;
   bool retryFirstTs = ordinaryManual && req->type == STRIGGER_PULL_FIRST_TS &&
                       (stTriggerTaskIsTransportFailure(error) || error == TSDB_CODE_NEED_RETRY);
-  if (!missingTask && !retryFirstTs) return TSDB_CODE_SUCCESS;
+  bool retryLegacyFirstTs = error == TSDB_CODE_INVALID_MSG && req->type == STRIGGER_PULL_FIRST_TS &&
+                            ((SSTriggerFirstTsRequest *)req)->withRecalcBounds;
+  if (!missingTask && !retryFirstTs && !retryLegacyFirstTs) return TSDB_CODE_SUCCESS;
+  bool historyMetadataPage = req->type == STRIGGER_PULL_TSDB_META_NEXT &&
+                             (ctx->isHistory || ctx->pManualRecalcGroups != NULL ||
+                              ((const SSTriggerTsdbMetaRequest *)req)->withWindowPresence);
   bool waitForBinding = error == TSDB_CODE_STREAM_TASK_NOT_READY && pTask->isVirtualTable &&
-                        stHistoryPullOpensItsOwnCursor(req->type);
+                        (stHistoryPullOpensItsOwnCursor(req->type) || historyMetadataPage);
   // The first trigger-data page carries the complete scan range. Only a missing-task reply proves it did not open
   // a cursor. Continuing pages still depend on the Reader that opened the scan.
   bool retryFirstPage = ordinaryManual && req->type == STRIGGER_PULL_TSDB_TRIGGER_DATA &&
                         error == TSDB_CODE_STREAM_TASK_NOT_EXIST;
-  if ((!waitForBinding && !retryFirstPage && !stTriggerTaskPullResendSafe(req, pTask->isVirtualTable)) ||
+  if ((!waitForBinding && !retryFirstPage && !retryLegacyFirstTs &&
+       !stTriggerTaskPullResendSafe(req, pTask->isVirtualTable)) ||
       !stTriggerTaskConsumeMissingTaskRetry(req)) {
     return TSDB_CODE_SUCCESS;
+  }
+  if (retryLegacyFirstTs) {
+    ((SSTriggerFirstTsRequest *)req)->withRecalcBounds = false;
+    ST_TASK_DLOG("retry first timestamp without recalc bounds, session:%" PRId64 ", reader:%" PRIx64,
+                 ctx->sessionId, req->readerTaskId);
   }
   if (waitForBinding) {
     TAOS_CHECK_RETURN(stHistoryContextWaitForReaderBinding(ctx, req));
@@ -23322,8 +23734,10 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       int32_t error = context->manualBatchError;
       bool missingGroupValues = pReq->type == STRIGGER_PULL_GROUP_COL_VALUE &&
                                 pRsp->code == TSDB_CODE_STREAM_NO_CONTEXT;
+      bool missingMetaCursor = pReq->type == STRIGGER_PULL_TSDB_META_NEXT &&
+                               pRsp->code == TSDB_CODE_STREAM_NO_CONTEXT;
       if (error == TSDB_CODE_SUCCESS && pRsp->code != TSDB_CODE_SUCCESS &&
-          pRsp->code != TSDB_CODE_STREAM_NO_DATA && !missingGroupValues) {
+          pRsp->code != TSDB_CODE_STREAM_NO_DATA && !missingGroupValues && !missingMetaCursor) {
         error = pRsp->code;
         if (error == TSDB_CODE_STREAM_TASK_NOT_READY) {
           int32_t bindingCode = stTriggerTaskRequestReaderBinding(pTask, workerSessionId, pReq->readerTaskId);
@@ -23393,7 +23807,8 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       bool                    failed = pRsp->code != TSDB_CODE_SUCCESS && pRsp->code != TSDB_CODE_STREAM_NO_DATA &&
                     pRsp->code != TSDB_CODE_STREAM_NO_CONTEXT;
       if (pRsp->code == TSDB_CODE_STREAM_NO_CONTEXT &&
-          (pReq->type == STRIGGER_PULL_TSDB_META_NEXT || pReq->type == STRIGGER_PULL_TSDB_TRIGGER_DATA_NEXT ||
+          ((pReq->type == STRIGGER_PULL_TSDB_META_NEXT && (!current || !stHistoryCanRestartMetadata(history, pReq))) ||
+           pReq->type == STRIGGER_PULL_TSDB_TRIGGER_DATA_NEXT ||
            pReq->type == STRIGGER_PULL_TSDB_CALC_DATA_NEXT)) {
         failed = true;
         ST_TASK_DLOG("manual history reader lost its cursor, session:%" PRId64 ", reader:%" PRIx64 ", type:%d",
@@ -23410,6 +23825,12 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       }
       code = stTriggerTaskDrainManualResponse(pTask, pAhandle, true, TSDB_CODE_SUCCESS);
       QUERY_CHECK_CODE(code, lino, _end);
+    }
+    if (workerSessionId == STREAM_TRIGGER_REALTIME_SESSIONID && pTask->reloadCheckpointVersion > 0 &&
+        atomic_load_32(&pTask->restoredReloadVersion) < pTask->reloadCheckpointVersion &&
+        pRsp->code != TSDB_CODE_SUCCESS && pRsp->code != TSDB_CODE_STREAM_NO_DATA &&
+        pRsp->code != TSDB_CODE_STREAM_NO_CONTEXT) {
+      atomic_store_32(&pTask->reloadReaderError, pRsp->code);
     }
     bool strictWalReplay = false;
     switch (pReq->type) {
@@ -24069,6 +24490,10 @@ static int32_t stTriggerTaskStoreReaderProgressSnapshot(SStreamTriggerTask      
   if (pTask == NULL || pSnapshot == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
+
+  // Detached validation reads the WAL and EXT progress maps directly. It never reports
+  // heartbeats, so avoid scanning a growing snapshot array once per Reader during freeze.
+  if (pTask->reloadDetached) return TSDB_CODE_SUCCESS;
 
   int32_t code = TSDB_CODE_SUCCESS;
   taosWLockLatch(&pTask->readerProgressLock);
@@ -25881,12 +26306,16 @@ static int32_t stTriggerTaskCloneExtOrigTableRef(const SSTriggerExtOrigTableRef 
     if (pTarget->pReaderCleanupAddrs == NULL) goto _error;
   }
   int32_t nSourceVtables = pSource->vtableUids != NULL ? TARRAY_SIZE(pSource->vtableUids) : 0;
-  for (int32_t i = 0; i < nSourceVtables; ++i) {
-    int64_t vtbUid = *(int64_t *)TARRAY_GET_ELEM(pSource->vtableUids, i);
-    if (pPatchItems != NULL && tSimpleHashGet((SSHashObj *)pPatchItems, &vtbUid, sizeof(vtbUid)) != NULL) {
-      continue;
+  if (!pPatchItems && nSourceVtables > 0) {
+    // A complete frozen registry already contains unique UIDs. Avoid rescanning the prefix for every entry.
+    pTarget->vtableUids = taosArrayDup(pSource->vtableUids, NULL);
+    if (!pTarget->vtableUids) goto _error;
+  } else {
+    for (int32_t i = 0; i < nSourceVtables; ++i) {
+      int64_t vtbUid = *(int64_t *)TARRAY_GET_ELEM(pSource->vtableUids, i);
+      if (tSimpleHashGet((SSHashObj *)pPatchItems, &vtbUid, sizeof(vtbUid)) != NULL) continue;
+      if (stTriggerTaskAssociateExtRefVtable(pTarget, vtbUid) != TSDB_CODE_SUCCESS) goto _error;
     }
-    if (stTriggerTaskAssociateExtRefVtable(pTarget, vtbUid) != TSDB_CODE_SUCCESS) goto _error;
   }
   pTarget->bindings = taosArrayInit(TMAX(1, TARRAY_SIZE(pSource->bindings)),
                                     sizeof(SSTriggerExtOrigTableBinding));
@@ -31456,6 +31885,7 @@ static int32_t stRealtimeContextSendDropTableReq(SSTriggerRealtimeContext *pCont
   SStreamRunnerTarget *pCalcRunner = NULL;
   bool                 needTagValue = false;
   SRpcMsg              msg = {.msgType = TDMT_STREAM_TRIGGER_DROP};
+  if (atomic_load_8(&pTask->reloadStandby)) return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
 
   int32_t nRunners = taosArrayGetSize(pTask->runnerList);
   for (int32_t i = 0; i < nRunners; i++) {
@@ -31616,6 +32046,7 @@ static int32_t stRealtimeContextRetryDropRequest(SSTriggerRealtimeContext *pCont
   SStreamRunnerTarget *pRunner = NULL;
   bool                 needTagValue = false;
   SRpcMsg              msg = {.msgType = TDMT_STREAM_TRIGGER_DROP};
+  if (atomic_load_8(&pTask->reloadStandby)) return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
 
   QUERY_CHECK_NULL(pNode, code, lino, _end, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_NULL(pReq, code, lino, _end, TSDB_CODE_INVALID_PARA);
@@ -32083,6 +32514,16 @@ static int32_t stRealtimeContextAppendIdleList(SSTriggerRealtimeContext *pContex
   return TSDB_CODE_SUCCESS;
 }
 
+// The caller owns *ppNotifyRound and must finish it with streamFinishNotifyRound.
+static int32_t stSendTriggerNotification(SStreamTriggerTask *task, SStreamNotifyPersistRound **ppNotifyRound,
+                                         const char *table, int64_t gid, const SSTriggerCalcParam *params,
+                                         int32_t count) {
+  if (atomic_load_8(&task->reloadStandby)) return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+  return streamSendNotifyContentInRound(&task->task, ppNotifyRound, task->streamName, NULL, table, task->triggerType,
+                                        gid, task->precision, task->pNotifyAddrUrls, task->addOptions, params, count,
+                                        NULL, NULL);
+}
+
 static int32_t stRealtimeContextCheckIdleGroup(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
   SStreamNotifyPersistRound *pNotifyRound = NULL;
   int32_t                 code = TSDB_CODE_SUCCESS;
@@ -32152,10 +32593,7 @@ static int32_t stRealtimeContextCheckIdleGroup(SSTriggerRealtimeContext *pContex
       char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
       code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
       QUERY_CHECK_CODE(code, lino, _end);
-      code =
-          streamSendNotifyContentInRound(&pTask->task, &pNotifyRound, pTask->streamName, NULL, triggerTableName,
-                                         pTask->triggerType, pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls,
-                                         pTask->addOptions, &param, 1, NULL, NULL);
+      code = stSendTriggerNotification(pTask, &pNotifyRound, triggerTableName, pGroup->gid, &param, 1);
       taosMemoryFreeClear(pExtraNotifyContent);
       QUERY_CHECK_CODE(code, lino, _end);
       stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
@@ -32557,6 +32995,10 @@ _end:
 }
 
 static int32_t stRealtimeContextCheckExt(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
+  // EXT-only polling bypasses the IDLE branch in stRealtimeContextCheckAt.
+  if (stReloadPullsPaused(pContext))
+    return stTriggerTaskAddWaitSessionCoalesced(pContext->pTask, pContext->sessionId,
+                                                nowNs + STREAM_TRIGGER_IDLE_TIME_NS, STREAM_TRIGGER_WAIT_GENERIC);
   return stRealtimeContextCheckExtImpl(pContext, nowNs, false);
 }
 
@@ -33988,6 +34430,24 @@ static void stRealtimeContextFinishWalCheckpoint(SSTriggerRealtimeContext *ctx, 
   }
 }
 
+static bool stReloadRecoveryComplete(SStreamTriggerTask *pTask, const SSTriggerRealtimeContext *pContext) {
+  if (!pContext->haveReadCheckpoint || pContext->recovering || pContext->stateRecoveryScheduling ||
+      pContext->stateTrueForHistoryCheckpointPending || pTask->pNestedRecovery || pContext->timeAlignRestart ||
+      pContext->pRecoveredOrdinary || pContext->pRecoveredAlignedRepairs) return false;
+  if (!atomic_load_8(&pTask->reloadStandby)) return true;
+  // META can reach the saved cursor before the last DATA page has rebuilt its windows.
+  // Open windows and queued calculations can legitimately retain metadata after this point.
+  if (TD_DLIST_NELES(&pContext->groupsToCheck) || stRealtimeContextHasPendingWalPulls(pContext)) return false;
+  return !stStateTrueForRequiresWalReplay(pTask) || !stRealtimeContextHasExtProgress(pContext) ||
+         !stStateReplayPending(pContext, false);
+}
+
+#ifdef BUILD_TEST
+bool stTriggerTestReloadRecoveryComplete(SStreamTriggerTask *task) {
+  return stReloadRecoveryComplete(task, task->pRealtimeContext);
+}
+#endif
+
 static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int64_t now) {
   SStreamNotifyPersistRound *pNotifyRound = NULL;
   int32_t             code = TSDB_CODE_SUCCESS;
@@ -34002,6 +34462,13 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
   bool                wasDrainingWal = pContext->drainingWalCheckpoint;
   SArray             *pBusyGroups = NULL;
   bool                resumedInputPage = false;
+
+  if (atomic_load_8(&pTask->reloadStandby) && atomic_load_32(&pTask->restoredReloadVersion) > 0) {
+    // A lost response or leader change must never turn a read-only recovery into a writer.
+    if (stVerifyReloadStart(pTask))
+      return stTriggerTaskAddWaitSession(pTask, pContext->sessionId, now + NANOSECOND_PER_SEC);
+    atomic_store_8(&pTask->reloadStandby, 0);
+  }
 
   if (pContext->bindingsRetryAtNs && !stRealtimeContextHasPendingWalPulls(pContext)) {
     TAOS_CHECK_RETURN(stRealtimeContextTryPublishDirtyBindings(pContext));
@@ -34201,16 +34668,11 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
       void   *buf = NULL;
       int64_t len = 0;
       code = streamReadCheckPoint(pTask->task.streamId, &buf, &len);
-      if (code != TSDB_CODE_SUCCESS) {
-        taosMemoryFree(buf);
-        QUERY_CHECK_CODE(code, lino, _end);
-      }
-      code = stTriggerTaskParseCheckpoint(pTask, buf, len);
-      if (code != TSDB_CODE_SUCCESS) {
-        taosMemoryFree(buf);
-        QUERY_CHECK_CODE(code, lino, _end);
-      }
+      if (!code) code = stTriggerTaskParseCheckpoint(pTask, buf, len);
       taosMemoryFree(buf);
+      if (pContext == pTask->pRealtimeContext && pTask->reloadCheckpointVersion > 0)
+        atomic_store_32(&pTask->reloadCheckpointError, code);
+      QUERY_CHECK_CODE(code, lino, _end);
       pContext->haveReadCheckpoint = true;
       if (pContext == pTask->pRealtimeContext) atomic_store_8(&pTask->reloadCheckpointRead, 1);
     } else {
@@ -34236,6 +34698,8 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
 
   TAOS_CHECK_RETURN(stRestoreCheckpointOrdinary(pContext));
   TAOS_CHECK_RETURN(stRestoreAlignedRepairs(pContext));
+  if (atomic_load_8(&pTask->reloadStandby) && stReloadRecoveryComplete(pTask, pContext)) goto _end;
+
 
   bool periodPatchBusy = false;
   if (IS_PATCHING_VITRUAL_TABLE(pContext) && pContext->pPeriod != NULL) {
@@ -34401,6 +34865,13 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
   }
 
   if (pContext->status == STRIGGER_CONTEXT_IDLE) {
+    // Check after retry processing, before opening a boundary or starting a fresh WAL page.
+    // A CLOSE wake can be the last event for the session if the coordinator disappears.
+    if ((hasWalProgress || hasExtProgress) && stReloadPullsPaused(pContext)) {
+      code = stTriggerTaskAddWaitSessionCoalesced(pTask, pContext->sessionId, now + STREAM_TRIGGER_IDLE_TIME_NS,
+                                                  STREAM_TRIGGER_WAIT_GENERIC);
+      goto _end;
+    }
     if ((hasWalProgress || hasExtProgress) &&
         (!pContext->boundDetermined || (stUsesTimeAlignRows(pTask) && !pContext->timeAlignRound))) {
       pContext->status = STRIGGER_CONTEXT_DETERMINE_BOUND;
@@ -34707,10 +35178,8 @@ _check:
           char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
           code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
           QUERY_CHECK_CODE(code, lino, _end);
-          code = streamSendNotifyContentInRound(&pTask->task, &pNotifyRound, pTask->streamName, NULL, triggerTableName,
-                                                pTask->triggerType, pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls,
-                                                pTask->addOptions, TARRAY_DATA(pContext->pNotifyParams),
-                                                TARRAY_SIZE(pContext->pNotifyParams), NULL, NULL);
+          code = stSendTriggerNotification(pTask, &pNotifyRound, triggerTableName, pGroup->gid,
+                                           TARRAY_DATA(pContext->pNotifyParams), TARRAY_SIZE(pContext->pNotifyParams));
           QUERY_CHECK_CODE(code, lino, _end);
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
           // A notify-only stream (no calc query) never completes a calc request, so the rolling
@@ -34767,6 +35236,10 @@ _check:
       break;
     }
   }
+
+  // The last replayed page can make a window due. Keep it queued until the
+  // committed Trigger is allowed to dispatch, before consuming any parameters.
+  if (atomic_load_8(&pTask->reloadStandby) && stReloadRecoveryComplete(pTask, pContext)) goto _end;
 
   if (nested) {
     if (pContext->suppressOutput) {
@@ -35276,6 +35749,8 @@ _calc_done:
     pContext->stateRecoveryScheduling = false;
   }
 
+  if (atomic_load_8(&pTask->reloadStandby) && stReloadRecoveryComplete(pTask, pContext)) goto _end;
+
   if (stTriggerTaskCanDrainWalCheckpoint(pTask)) {
     // On this path doneVer advances for all readers together. Only age an actual outstanding cut.
     if (!walBehind || pContext->recovering) {
@@ -35322,10 +35797,11 @@ _calc_done:
     code = stTriggerTaskAddWaitSession(pTask, pContext->sessionId, pContext->periodWindow.ekey);
     QUERY_CHECK_CODE(code, lino, _end);
   } else {
-    // todo(kjq): start history calc if needed
-    if (pContext->catchUp && !hasReadyDeferredGroup && !stRealtimeContextHasPendingWalPulls(pContext)) {
-      // add the task to wait list since it catches up all readers
-      pContext->status = STRIGGER_CONTEXT_IDLE;
+    // hasReadyDeferredGroup was sampled before dispatch. It must not authorize
+    // another WAL page during a handoff. Let the next wake finish any deferred work.
+    if (((pContext->catchUp && !hasReadyDeferredGroup) || stReloadPullsPaused(pContext)) &&
+        !stRealtimeContextHasPendingWalPulls(pContext)) {
+      pContext->status = hasReadyDeferredGroup ? STRIGGER_CONTEXT_FETCH_META : STRIGGER_CONTEXT_IDLE;
       int64_t resumeTime = (nested ? now : taosGetTimestampNs()) + STREAM_TRIGGER_IDLE_TIME_NS;
       code = stTriggerTaskAddWaitSession(pTask, pContext->sessionId, resumeTime);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -35409,10 +35885,21 @@ _end:
     stDestroyRealtimeNestedCalcMaterialization(&pContext->pNestedCalcMaterialization);
     TAOS_UNUSED(stTriggerTaskReleaseRequest(pTask, &pContext->pCalcReq, false));
   }
-  if (code == TSDB_CODE_SUCCESS && pContext == pTask->pRealtimeContext && pTask->parsedReloadVersion > 0 &&
-      pContext->haveReadCheckpoint && !pContext->recovering && !pContext->stateRecoveryScheduling &&
-      !pContext->stateTrueForHistoryCheckpointPending && !pTask->pNestedRecovery && !pContext->timeAlignRestart &&
-      !pContext->pRecoveredOrdinary && !pContext->pRecoveredAlignedRepairs) {
+  // Publish from the execution thread. Admission only guards entry, not an executing turn.
+  if (pContext == pTask->pRealtimeContext && pTask->parsedReloadVersion > 0) {
+    int32_t reason = STREAM_RELOAD_WAIT_RECOVERY;
+    if (pContext->recovering || pContext->stateRecoveryScheduling || pTask->pNestedRecovery)
+      reason = STREAM_RELOAD_WAIT_RECOVERY_WAL;
+    else if (pContext->stateTrueForHistoryCheckpointPending || pContext->timeAlignRestart ||
+             pContext->pRecoveredOrdinary || pContext->pRecoveredAlignedRepairs)
+      reason = STREAM_RELOAD_WAIT_RECOVERY_WINDOW;
+    atomic_store_32(&pTask->reloadRecoveryWait, reason);
+  }
+  if (!code && pContext == pTask->pRealtimeContext && pTask->parsedReloadVersion > 0 &&
+      stReloadRecoveryComplete(pTask, pContext)) {
+    if (atomic_load_8(&pTask->reloadStandby)) {
+      TAOS_CHECK_RETURN(stTriggerTaskAddWaitSession(pTask, pContext->sessionId, now + NANOSECOND_PER_SEC));
+    }
     // Publish only after an entire Trigger turn has checked WAL recovery and pending state.
     atomic_store_32(&pTask->restoredReloadVersion, pTask->parsedReloadVersion);
     pTask->parsedReloadVersion = 0;
@@ -36626,6 +37113,11 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       if (maxPendingMetas > 0 && pContext->metaPool.size >= maxPendingMetas) {
         ST_TASK_DLOG("stop fetch wal metas since meta pool reached high watermark, size:%" PRId64 " max:%" PRId64,
                      pContext->metaPool.size, maxPendingMetas);
+        pContext->continueToFetch = false;
+      }
+      // A full META page can chain directly into another without visiting IDLE.
+      // Use the high-watermark path to consume this batch, including its DATA pulls.
+      if (pContext->continueToFetch && !pContext->recovering && stReloadPullsPaused(pContext)) {
         pContext->continueToFetch = false;
       }
       if (pContext->continueToFetch) {
@@ -38556,6 +39048,7 @@ _end:
 }
 
 static int32_t stHistoryContextBeginProgressStep(SSTriggerHistoryContext *pContext);
+static TSKEY stHistoryGroupScanEnd(const SSTriggerHistoryGroup *group);
 static int32_t stHistoryContextPreparePreviewMeta(SSTriggerHistoryContext *context);
 
 static bool stManualRecalcBatchSupportsParallel(const SStreamTriggerTask *pTask) {
@@ -38570,7 +39063,16 @@ static bool stManualRecalcBatchSupportsParallel(const SStreamTriggerTask *pTask)
                                       PLACE_HOLDER_PARTITION_ROWS)) == 0;
 }
 
-enum { STREAM_HISTORY_SLIDING_MAX_WINDOWS = 1024 };
+enum {
+  STREAM_HISTORY_SLIDING_MAX_WINDOWS = 1024,
+  STREAM_HISTORY_PRESENCE_BUDGET = 8 * 1024 * 1024,
+};
+
+static size_t stHistoryPresencePageBytes(const SSDataBlock *block) {
+  const SColumnInfoData *presence = taosArrayGetLast(block->pDataBlock);
+  if (presence == NULL || presence->info.type != TSDB_DATA_TYPE_VARBINARY) return 0;
+  return presence->varmeta.allocLen + sizeof(int32_t) * block->info.rows;
+}
 
 static bool stHistoryContextSliceSliding(const SSTriggerHistoryContext *context) {
   const SStreamTriggerTask *task = context->pTask;
@@ -38720,6 +39222,7 @@ static int32_t stHistoryContextHandleRequest(SSTriggerHistoryContext *pContext, 
   pContext->startupPrev = pReq->startupPrev;
   TSWAP(pContext->pStartupLimits, pReq->pStartupLimits);
   pContext->startupCalcStart = pReq->scanRange.skey;
+  pContext->recalcBoundsReplies = 0;
   if (pContext->startupCloses && (pTask->notifyEventType & STRIGGER_EVENT_WINDOW_CLOSE)) pContext->needTsdbMeta = true;
   pContext->openWindowRepair = pReq->openWindowRepair;
   pContext->stateWindowPreview = pReq->stateWindowPreview;
@@ -38980,6 +39483,8 @@ static void stHistoryContextClearExecution(SSTriggerHistoryContext *pContext) {
     tSimpleHashCleanup(pContext->pFirstTsMap);
     pContext->pFirstTsMap = NULL;
   }
+  taosArrayDestroy(pContext->recalcEnds);
+  pContext->recalcEnds = NULL;
   if (pContext->pTrigDataBlocks != NULL) {
     taosArrayDestroyP(pContext->pTrigDataBlocks, (FDelete)blockDataDestroy);
     pContext->pTrigDataBlocks = NULL;
@@ -39145,7 +39650,9 @@ static int32_t stHistoryContextBeginProgressStep(SSTriggerHistoryContext *pConte
       SSTriggerRecalcRequest *request = *entry;
       if (request == NULL || request->batchProgressStepId != 0) continue;
       STimeWindow window = pContext->stepRange;
-      window.ekey = TMIN(window.ekey, request->scanRange.ekey);
+      SSTriggerHistoryGroup **group = tSimpleHashGet(pContext->pGroups, &request->gid, sizeof(request->gid));
+      if (group == NULL) return TSDB_CODE_INTERNAL_ERROR;
+      window.ekey = TMIN(window.ekey, stHistoryGroupScanEnd(*group));
       if (window.skey > window.ekey) continue;
       SStreamProgressRange range = stTriggerTaskProgressRangeFromClosed(window);
       TAOS_CHECK_RETURN(stRecalcTrackerBeginAttemptStep(pContext->pTask->pRecalcTracker, request->attempt,
@@ -39243,7 +39750,9 @@ static int32_t stHistoryContextCommitProgressStep(SSTriggerHistoryContext *pCont
         continue;
       if (pContext->needTsdbMeta || stHistoryContextSliceSliding(pContext)) {
         STimeWindow completed = pContext->stepRange;
-        completed.ekey = TMIN(completed.ekey, request->scanRange.ekey);
+        SSTriggerHistoryGroup **group = tSimpleHashGet(pContext->pGroups, &request->gid, sizeof(request->gid));
+        if (group == NULL) return TSDB_CODE_INTERNAL_ERROR;
+        completed.ekey = TMIN(completed.ekey, stHistoryGroupScanEnd(*group));
         TSKEY end = stTriggerTaskProgressRangeFromClosed(completed).end;
         TAOS_CHECK_RETURN(stRecalcTrackerSetAttemptStepEnd(tracker, request->attempt, request->batchProgressStepId, end));
       }
@@ -39508,15 +40017,46 @@ static TSKEY stHistoryGroupScanEnd(const SSTriggerHistoryGroup *group) {
   const SSTriggerHistoryContext *context = group->pContext;
   if (context->pManualRecalcGroups == NULL) return context->scanRange.ekey;
   const SSTriggerRecalcRequest *request = stHistoryContextGetBatchRequest(context, group->gid);
-  return request == NULL ? context->scanRange.ekey : request->scanRange.ekey;
+  return request == NULL ? context->scanRange.ekey : TMIN(request->scanRange.ekey, group->recalcScanEnd);
+}
+
+// Startup history advances each time grid to the last raw timestamp captured for that group.
+static TSKEY stHistoryGroupSlidingCutoff(const SSTriggerHistoryGroup *pGroup) {
+  const SSTriggerHistoryContext *pContext = pGroup->pContext;
+  if (!pContext->isHistory || !stHistoryTimeWindow(pContext->pTask)) return TSKEY_MAX;
+  const TSKEY *cutoff = tSimpleHashGet(pContext->pTask->pHistoryCutoffTime, &pGroup->gid, sizeof(pGroup->gid));
+  return cutoff != NULL ? *cutoff : TSKEY_MIN;
+}
+
+static TSKEY stHistoryGroupSlidingCheckCutoff(const SSTriggerHistoryGroup *group) {
+  const SSTriggerHistoryContext *context = group->pContext;
+  return context->startupCloses ? context->calcRange.ekey : stHistoryGroupSlidingCutoff(group);
 }
 
 static bool stHistoryGroupHasSlidingWindows(const SSTriggerHistoryGroup *group) {
   if (IS_TRIGGER_GROUP_NONE_WINDOW(group)) return false;
   const TSKEY end = TMIN(group->pContext->stepRange.ekey, stHistoryGroupScanEnd(group));
-  return group->nextWindow.skey <= end ||
-         (IS_TRIGGER_GROUP_OPEN_WINDOW(group) && TRINGBUF_HEAD(&group->winBuf)->range.ekey <= end);
+  TSKEY nextEvent = group->nextWindow.skey;
+  if (IS_TRIGGER_GROUP_OPEN_WINDOW(group)) {
+    nextEvent = TMIN(nextEvent, TRINGBUF_HEAD(&group->winBuf)->range.ekey);
+  }
+  if (nextEvent > end) return false;
+
+  const TSKEY cutoff = stHistoryGroupSlidingCheckCutoff(group);
+  if (nextEvent > cutoff) {
+    const SStreamTriggerTask *pTask = group->pContext->pTask;
+    ST_TASK_DLOG("skip sliding history requeue, gid:%" PRId64 ", next event:%" PRId64 ", cutoff:%" PRId64,
+                 group->gid, nextEvent, cutoff);
+    return false;
+  }
+  return true;
 }
+
+#if defined(BUILD_TEST)
+bool stTriggerTestHistoryGroupHasSlidingWindows(const SSTriggerHistoryGroup *group) {
+  return stHistoryGroupHasSlidingWindows(group);
+}
+#endif
 
 static void stHistoryContextQueueSlidingGroups(SSTriggerHistoryContext *context) {
   const bool sliced = stHistoryContextSliceSliding(context);
@@ -39642,6 +40182,31 @@ static int32_t stHistoryContextPreparePreviewMeta(SSTriggerHistoryContext *conte
   return TSDB_CODE_SUCCESS;
 }
 
+static bool stHistoryChecksOnlyWindowPresence(const SSTriggerHistoryContext *pContext);
+
+static int32_t stHistoryPrepareRecalcEnds(SSTriggerHistoryContext *context, STimeWindow bounds) {
+  if (context->recalcEnds != NULL) return TSDB_CODE_SUCCESS;
+  context->recalcEnds = taosArrayInit(0, sizeof(TSKEY));
+  if (context->recalcEnds == NULL) return terrno;
+  TSKEY calcEnd = context->calcRange.ekey;
+  if (context->pManualRecalcGroups == NULL) {
+    if (calcEnd >= bounds.skey && calcEnd < bounds.ekey && taosArrayPush(context->recalcEnds, &calcEnd) == NULL)
+      return terrno;
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t iter = 0;
+  SSTriggerRecalcRequest **entry = NULL;
+  while ((entry = tSimpleHashIterate(context->pManualRecalcGroups, entry, &iter)) != NULL) {
+    TSKEY end = (*entry)->scanRange.ekey;
+    if (end >= bounds.skey && end < bounds.ekey && taosArrayPush(context->recalcEnds, &end) == NULL) return terrno;
+  }
+  if (calcEnd >= bounds.skey && calcEnd < bounds.ekey && taosArrayPush(context->recalcEnds, &calcEnd) == NULL)
+    return terrno;
+  taosArraySort(context->recalcEnds, compareInt64Val);
+  taosArrayRemoveDuplicate(context->recalcEnds, compareInt64Val, NULL);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ESTriggerPullType type) {
   int32_t                     code = TSDB_CODE_SUCCESS;
   int32_t                     lino = 0;
@@ -39664,6 +40229,18 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
       pReq->startTime = stHistoryContextGetFirstTsSearchStart(pContext);
       pReq->ver = pProgress->version;
       pReq->roundId = pContext->timeAlignRound;
+      pReq->recalcBounds = (STimeWindow){pContext->calcRange.skey, pContext->scanRange.ekey};
+      pReq->recalcEnds = NULL;
+      pReq->withRecalcBounds =
+          (pContext->pManualRecalcRequest != NULL || pContext->pManualRecalcGroups != NULL) &&
+          pReq->roundId == 0 && pTask->triggerType == STREAM_TRIGGER_SLIDING &&
+          !pTask->isRollup && !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN | STREAM_OPTION_TSMA) &&
+          pReq->recalcBounds.skey <= pReq->recalcBounds.ekey;
+      if (pReq->withRecalcBounds) {
+        code = stHistoryPrepareRecalcEnds(pContext, pReq->recalcBounds);
+        QUERY_CHECK_CODE(code, lino, _end);
+        pReq->recalcEnds = pContext->recalcEnds;
+      }
       pReq->uids = (pContext->pManualRecalcRequest != NULL || pContext->pManualRecalcGroups != NULL)
                        ? pProgress->metaUids
                        : NULL;
@@ -39676,6 +40253,7 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
       QUERY_CHECK_NULL(pReader, code, lino, _end, terrno);
       pProgress = tSimpleHashGet(pContext->pReaderTsdbProgress, &pReader->nodeId, sizeof(int32_t));
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      if (type == STRIGGER_PULL_TSDB_META) pProgress->metaScanRestarted = false;
       SSTriggerTsdbMetaRequest *pReq = &pProgress->pullReq.tsdbMetaReq;
       pReq->uids = NULL;
       if ((pContext->stateWindowPreview || pContext->pManualRecalcRequest != NULL ||
@@ -39686,12 +40264,19 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
       pReq->startTime = pContext->stepRange.skey;
       pReq->endTime = pContext->stepRange.ekey;
       pReq->gid = pTask->isVirtualTable ? 0 : pContext->gid;
-      pReq->order = 1;
+      pReq->order = TSDB_ORDER_ASC;
       pReq->ver = stStartupVersion(pContext->pStartupLimits, pProgress, pReq->startTime);
       pReq->roundId = pContext->timeAlignRound;
       pReq->requestId = pReq->roundId ? stNextTimeAlignId(pTask) : 0;
-      ST_TASK_DLOG("pull tsdb meta from vgId:%d, gid:%" PRId64 ", time range:[%" PRId64 ", %" PRId64 "]",
-                   pReader->nodeId, pReq->gid, pReq->startTime, pReq->endTime);
+      pReq->withWindowPresence = pReq->roundId == 0 && stHistoryChecksOnlyWindowPresence(pContext);
+      if (pReq->withWindowPresence &&
+          (pContext->pManualRecalcRequest != NULL || pContext->pManualRecalcGroups != NULL)) {
+        pReq->endTime = TMIN(pReq->endTime, pContext->scanRange.ekey);
+      }
+      ST_TASK_DLOG("pull tsdb meta from vgId:%d, gid:%" PRId64 ", time range:[%" PRId64 ", %" PRId64
+                   "], session:%" PRId64 ", with window presence:%d",
+                   pReader->nodeId, pReq->gid, pReq->startTime, pReq->endTime, pContext->sessionId,
+                   pReq->withWindowPresence);
       break;
     }
 
@@ -39804,7 +40389,9 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
       taosArrayClear(pDataReq->cids);
       *(col_id_t *)TARRAY_DATA(pDataReq->cids) = PRIMARYKEY_TIMESTAMP_COL_ID;
       TARRAY_SIZE(pDataReq->cids) = 1;
-      int32_t nCols = taosArrayGetSize(pColRefToFetch->pColMatches);
+      int32_t nCols = pContext->pMerger != NULL && pContext->pMerger->windowPresenceOnly
+                          ? 0
+                          : taosArrayGetSize(pColRefToFetch->pColMatches);
       for (int32_t i = 0; i < nCols; i++) {
         SSTriggerColMatch *pColMatch = TARRAY_GET_ELEM(pColRefToFetch->pColMatches, i);
         void              *px = taosArrayPush(pDataReq->cids, &pColMatch->otbColId);
@@ -40231,6 +40818,7 @@ static int32_t stHistoryContextRetryPullRequest(SSTriggerHistoryContext *pContex
   SStreamTriggerTask         *pTask = pContext->pTask;
   SStreamTaskAddr            *pReader = NULL;
   SSTriggerHistoryPeerSource *pNestedSource = stHistoryContextFindNestedSourceByRequest(pContext, pReq);
+  bool                        isolateGroupFailure = false;
   SRpcMsg                     msg = {.msgType = TDMT_STREAM_TRIGGER_PULL};
 
   QUERY_CHECK_NULL(pNode, code, lino, _end, TSDB_CODE_INVALID_PARA);
@@ -40261,6 +40849,7 @@ static int32_t stHistoryContextRetryPullRequest(SSTriggerHistoryContext *pContex
     return TSDB_CODE_STREAM_TASK_NOT_READY;
   }
 
+  isolateGroupFailure = pContext->pManualRecalcGroups != NULL && pReq->type == STRIGGER_PULL_GROUP_COL_VALUE;
   const SArray *readers = stHistoryContextReaders(pContext);
   for (int32_t i = 0; i < taosArrayGetSize(readers); i++) {
     SStreamTaskAddr *pTempReader = TARRAY_GET_ELEM(readers, i);
@@ -40291,18 +40880,6 @@ static int32_t stHistoryContextRetryPullRequest(SSTriggerHistoryContext *pContex
   TRACE_SET_MSGID(&msg.info.traceId, tGenIdPI64());
 
   code = tmsgSendReq(&pReader->epset, &msg);
-  if (code != TSDB_CODE_SUCCESS && pContext->pManualRecalcGroups != NULL &&
-      pReq->type == STRIGGER_PULL_GROUP_COL_VALUE) {
-    int64_t gid = ((SSTriggerGroupColValueRequest *)pReq)->gid;
-    destroyAhandle(msg.info.ahandle);
-    taosMemoryFree(tdListPopNode(&pContext->retryPullReqs, pNode));
-    pContext->notifyGroupColValuePending = false;
-    stHistoryContextMarkBatchGroupFailure(pContext, gid, code);
-    *stopRetryScan = true;
-    ST_TASK_DLOG("shared history group value resend failed, session:%" PRId64 ", gid:%" PRId64 ", reason:%s",
-                 pContext->sessionId, gid, tstrerror(code));
-    return stTriggerTaskAddWaitSession(pTask, pContext->sessionId, taosGetTimestampNs());
-  }
   QUERY_CHECK_CODE(code, lino, _end);
   if (pContext->pManualRecalcGroups != NULL || stIsRecalcSession(pContext->sessionId)) {
     ++pContext->manualBatchReaderCount;
@@ -40317,12 +40894,22 @@ static int32_t stHistoryContextRetryPullRequest(SSTriggerHistoryContext *pContex
 
   pNode = tdListPopNode(&pContext->retryPullReqs, pNode);
   taosMemoryFreeClear(pNode);
+  return TSDB_CODE_SUCCESS;
 
 _end:
-  if (code != TSDB_CODE_SUCCESS) {
-    destroyAhandle(msg.info.ahandle);
-    ST_TASK_ELOG("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  rpcFreeCont(msg.pCont);
+  destroyAhandle(msg.info.ahandle);
+  if (isolateGroupFailure) {
+    int64_t gid = ((SSTriggerGroupColValueRequest *)pReq)->gid;
+    taosMemoryFree(tdListPopNode(&pContext->retryPullReqs, pNode));
+    pContext->notifyGroupColValuePending = false;
+    stHistoryContextMarkBatchGroupFailure(pContext, gid, code);
+    *stopRetryScan = true;
+    ST_TASK_DLOG("shared history group value retry failed at line %d, session:%" PRId64 ", gid:%" PRId64 ", reason:%s",
+                 lino, pContext->sessionId, gid, tstrerror(code));
+    return stTriggerTaskAddWaitSession(pTask, pContext->sessionId, taosGetTimestampNs());
   }
+  ST_TASK_ELOG("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   return code;
 }
 
@@ -41656,10 +42243,8 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
           char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
           code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
           QUERY_CHECK_CODE(code, lino, _end);
-          code = streamSendNotifyContentInRound(&pTask->task, &pNotifyRound, pTask->streamName, NULL, triggerTableName,
-                                                pTask->triggerType, pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls,
-                                                pTask->addOptions, TARRAY_DATA(pContext->pNotifyParams),
-                                                TARRAY_SIZE(pContext->pNotifyParams), NULL, NULL);
+          code = stSendTriggerNotification(pTask, &pNotifyRound, triggerTableName, pGroup->gid,
+                                           TARRAY_DATA(pContext->pNotifyParams), TARRAY_SIZE(pContext->pNotifyParams));
           QUERY_CHECK_CODE(code, lino, _end);
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
         }
@@ -41984,10 +42569,8 @@ _history_force_close:
           char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
           code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
           QUERY_CHECK_CODE(code, lino, _end);
-          code = streamSendNotifyContentInRound(&pTask->task, &pNotifyRound, pTask->streamName, NULL, triggerTableName,
-                                                pTask->triggerType, pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls,
-                                                pTask->addOptions, TARRAY_DATA(pContext->pNotifyParams),
-                                                TARRAY_SIZE(pContext->pNotifyParams), NULL, NULL);
+          code = stSendTriggerNotification(pTask, &pNotifyRound, triggerTableName, pGroup->gid,
+                                           TARRAY_DATA(pContext->pNotifyParams), TARRAY_SIZE(pContext->pNotifyParams));
           QUERY_CHECK_CODE(code, lino, _end);
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
         }
@@ -42337,6 +42920,63 @@ _end:
 int32_t stTestHistoryContextCheck(SSTriggerHistoryContext *pContext) { return stHistoryContextCheck(pContext); }
 #endif
 
+static void stHistoryCollectRecalcBoundary(SSTriggerHistoryContext *context, const SSTriggerTsdbProgress *progress,
+                                           const STsInfo *point, const TSKEY *probeEnd) {
+  const STimeWindow *probe = &progress->pullReq.firstTsReq.recalcBounds;
+  if (point->ts < probe->skey || point->ts > probe->ekey || (probeEnd && point->ts > *probeEnd)) return;
+  SArray **groups = progress->pSourceGroups == NULL
+                       ? NULL
+                       : tSimpleHashGet(progress->pSourceGroups, &point->gId, sizeof(point->gId));
+  bool virtualTable = context->pTask->isVirtualTable;
+  if (virtualTable && groups == NULL && context->pManualRecalcGroups != NULL) return;
+  size_t groupCount = groups == NULL ? 1 : taosArrayGetSize(*groups);
+  for (size_t index = 0; index < groupCount; ++index) {
+    int64_t gid = groups ? *(const int64_t *)taosArrayGet(*groups, index) : (virtualTable ? context->gid : point->gId);
+    SSTriggerHistoryGroup **entry = tSimpleHashGet(context->pGroups, &gid, sizeof(gid));
+    if (entry == NULL) continue;
+    SSTriggerHistoryGroup *group = *entry;
+    if (virtualTable && tSimpleHashGet(group->pTableMetas, &point->gId, sizeof(point->gId)) == NULL) continue;
+    TSKEY scanEnd = stHistoryGroupScanEnd(group);
+    if (point->ts > scanEnd) continue;
+    if (probeEnd == NULL) {
+      group->recalcDataBounds.skey = TMIN(group->recalcDataBounds.skey, point->ts);
+      continue;
+    }
+    TSKEY calcEnd = TMIN(scanEnd, context->calcRange.ekey);
+    if (*probeEnd >= scanEnd) group->recalcLastScanTs = TMAX(group->recalcLastScanTs, point->ts);
+    if (*probeEnd >= calcEnd && point->ts <= calcEnd) {
+      group->recalcDataBounds.ekey = TMAX(group->recalcDataBounds.ekey, point->ts);
+    }
+  }
+}
+
+static int32_t stHistoryConfirmRecalcRange(SSTriggerHistoryContext *context, const SSTriggerRecalcRequest *request,
+                                         const TSKEY *first, TSKEY confirmedThrough, TSKEY *scanEnd) {
+  SStreamRecalcTracker *tracker = context->pTask->pRecalcTracker;
+  *scanEnd = request->scanRange.ekey;
+  if (context->recalcBoundsReplies != taosArrayGetSize(stHistoryContextReaders(context))) {
+    return stRecalcTrackerConfirmGroupPrefix(tracker, request->gid, confirmedThrough, request->pContributors);
+  }
+  SSTriggerHistoryGroup **entry = tSimpleHashGet(context->pGroups, &request->gid, sizeof(request->gid));
+  SStreamProgressRange range = {TSKEY_MAX, TSKEY_MAX};
+  if (entry != NULL) {
+    SSTriggerHistoryGroup *group = *entry;
+    const STimeWindow *bounds = &group->recalcDataBounds;
+    if (bounds->skey <= bounds->ekey) range = stTriggerTaskProgressRangeFromClosed(*bounds);
+    if (stHistoryChecksOnlyWindowPresence(context)) {
+      STimeWindow lastWindow;
+      if (group->recalcLastScanTs != TSKEY_MIN &&
+          stTriggerTaskGetLastCoveringWindow(context->pTask, group->recalcLastScanTs, &lastWindow)) {
+        *scanEnd = TMIN(*scanEnd, lastWindow.ekey);
+      } else if (first == NULL || *first > *scanEnd) {
+        *scanEnd = TSKEY_MIN;
+      }
+      group->recalcScanEnd = *scanEnd;
+    }
+  }
+  return stRecalcTrackerSetGroupDataRange(tracker, request->gid, range, request->pContributors);
+}
+
 static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SRpcMsg *pRsp,
                                            bool *pFailureRecordedByChild) {
   int32_t               code = TSDB_CODE_SUCCESS;
@@ -42346,6 +42986,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
   SSDataBlock          *pDataBlock = NULL;
   SArray               *pAllMetadatas = NULL;
   SArray               *pVgIds = NULL;
+  SStreamTsResponse     bounds = {0};
   SSTriggerAHandle     *pAhandle = NULL;
   SSTriggerPullRequest *pReq = NULL;
   bool                  historyProgressReaderCompleting = false;
@@ -42390,7 +43031,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
       if (pRsp->code != TSDB_CODE_SUCCESS) {
         blockDataEmpty(pDataBlock);
       } else {
-        code = tDeserializeSStreamTsResponse(pRsp->pCont, pRsp->contLen, pDataBlock);
+        code = tDeserializeStreamFirstTsResponse(pRsp->pCont, pRsp->contLen, pDataBlock, &bounds);
         QUERY_CHECK_CODE(code, lino, _end);
       }
 
@@ -42466,6 +43107,16 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
         }
       }
 
+      if (pProgress->pullReq.firstTsReq.withRecalcBounds && bounds.withRecalcBounds) {
+        for (size_t i = 0; i < taosArrayGetSize(bounds.recalcFirst); ++i) {
+          stHistoryCollectRecalcBoundary(pContext, pProgress, taosArrayGet(bounds.recalcFirst, i), NULL);
+        }
+        for (size_t i = 0; i < taosArrayGetSize(bounds.recalcLast); ++i) {
+          const SStreamRecalcTail *tail = taosArrayGet(bounds.recalcLast, i);
+          stHistoryCollectRecalcBoundary(pContext, pProgress, &tail->point, &tail->end);
+        }
+        ++pContext->recalcBoundsReplies;
+      }
       if (--pContext->curReaderIdx > 0) {
         // wait for responses from other readers
         goto _end;
@@ -42496,17 +43147,20 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
       }
       bool noData = tSimpleHashGetSize(pContext->pFirstTsMap) == 0;
       if (pContext->pManualRecalcGroups != NULL) {
+        TSKEY batchEnd = TSKEY_MIN;
         int32_t groupIter = 0;
         SSTriggerRecalcRequest **entry = NULL;
         while ((entry = tSimpleHashIterate(pContext->pManualRecalcGroups, entry, &groupIter)) != NULL) {
           SSTriggerRecalcRequest *request = *entry;
           SStreamProgressRange requested = stTriggerTaskProgressRangeFromClosed(request->scanRange);
           TSKEY *first = tSimpleHashGet(pContext->pFirstTsMap, &request->gid, sizeof(request->gid));
-          code = stRecalcTrackerConfirmGroupPrefix(pTask->pRecalcTracker, request->gid,
-                                                   first == NULL ? requested.end : TMIN(requested.end, *first),
-                                                   request->pContributors);
+          TSKEY scanEnd;
+          code = stHistoryConfirmRecalcRange(pContext, request, first,
+                                              first == NULL ? requested.end : TMIN(requested.end, *first), &scanEnd);
           QUERY_CHECK_CODE(code, lino, _end);
+          batchEnd = TMAX(batchEnd, scanEnd);
         }
+        pContext->scanRange.ekey = batchEnd;
       } else if (pContext->isHistory) {
         QUERY_CHECK_CONDITION(pTask->historyOriginalRangeValid, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
         TSKEY confirmedThrough = noData ? pTask->historyOriginalRange.end : globalMinTs;
@@ -42515,8 +43169,12 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
       } else if (pContext->pContributors != NULL && TARRAY_SIZE(pContext->pContributors) > 0) {
         SStreamProgressRange requestedRange = stTriggerTaskProgressRangeFromClosed(pContext->calcRange);
         TSKEY                confirmedThrough = noData ? requestedRange.end : globalMinTs;
-        code = stRecalcTrackerConfirmGroupPrefix(pTask->pRecalcTracker, pContext->gid, confirmedThrough,
-                                                 pContext->pContributors);
+        code = pContext->pManualRecalcRequest != NULL
+                   ? stHistoryConfirmRecalcRange(pContext, pContext->pManualRecalcRequest,
+                                                 noData ? NULL : &globalMinTs, confirmedThrough,
+                                                 &pContext->scanRange.ekey)
+                   : stRecalcTrackerConfirmGroupPrefix(pTask->pRecalcTracker, pContext->gid, confirmedThrough,
+                                                       pContext->pContributors);
         QUERY_CHECK_CODE(code, lino, _end);
       }
       if (pContext->startupCloses) {
@@ -42541,11 +43199,10 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
     case STRIGGER_PULL_TSDB_META_NEXT: {
       QUERY_CHECK_CONDITION(pContext->status == STRIGGER_CONTEXT_FETCH_META, code, lino, _end,
                             TSDB_CODE_INTERNAL_ERROR);
-      QUERY_CHECK_CONDITION(pReq->type != STRIGGER_PULL_TSDB_META_NEXT || pRsp->code != TSDB_CODE_STREAM_NO_CONTEXT,
-                            code, lino, _end, TSDB_CODE_STREAM_NO_CONTEXT);
       SSTriggerTsdbProgress *pProgress = NULL;
-      for (int32_t i = 0; i < TARRAY_SIZE(readers); i++) {
-        SStreamTaskAddr       *pReader = TARRAY_GET_ELEM(readers, i);
+      int32_t readerIdx = 0;
+      for (; readerIdx < TARRAY_SIZE(readers); ++readerIdx) {
+        SStreamTaskAddr       *pReader = TARRAY_GET_ELEM(readers, readerIdx);
         SSTriggerTsdbProgress *pTempProgress =
             tSimpleHashGet(pContext->pReaderTsdbProgress, &pReader->nodeId, sizeof(int32_t));
         QUERY_CHECK_NULL(pTempProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
@@ -42555,6 +43212,26 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
         }
       }
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INVALID_PARA);
+      if (reqType == STRIGGER_PULL_TSDB_META_NEXT && pRsp->code == TSDB_CODE_STREAM_NO_CONTEXT) {
+        QUERY_CHECK_CONDITION(stHistoryCanRestartMetadata(pContext, pReq), code, lino, _end,
+                              TSDB_CODE_STREAM_NO_CONTEXT);
+        for (size_t i = 0; i < taosArrayGetSize(pProgress->pMetadatas); ++i) {
+          const SSDataBlock *block = *(SSDataBlock **)taosArrayGet(pProgress->pMetadatas, i);
+          pContext->historyPresencePageBytes -= stHistoryPresencePageBytes(block);
+        }
+        taosArrayClearP(pProgress->pMetadatas, (FDelete)blockDataDestroy);
+        pProgress->metaHasMore = false;
+        int32_t pendingReaders = pContext->curReaderIdx;
+        pContext->curReaderIdx = readerIdx;
+        ST_TASK_DLOG("restart history metadata scan after cursor loss, session:%" PRId64
+                     ", readerTaskId:%" PRIx64 ", retained presence bytes:%zu",
+                     pContext->sessionId, pReq->readerTaskId, pContext->historyPresencePageBytes);
+        code = stHistoryContextSendPullReq(pContext, STRIGGER_PULL_TSDB_META);
+        pContext->curReaderIdx = pendingReaders;
+        pProgress->metaScanRestarted = true;
+        QUERY_CHECK_CODE(code, lino, _end);
+        break;
+      }
 
       QUERY_CHECK_CONDITION(pRsp->contLen >= 0, code, lino, _end, TSDB_CODE_INVALID_MSG);
       pDataBlock = taosMemoryCalloc(1, sizeof(SSDataBlock));
@@ -42568,18 +43245,30 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
         blockDataEmpty(pDataBlock);
       }
 
-      code = stTriggerTaskValidateHistoryMeta(pTask, pDataBlock);
+      bool hasPresence = false;
+      code = stTriggerTaskValidateHistoryMeta(pTask, pDataBlock, pProgress->pullReq.tsdbMetaReq.withWindowPresence,
+                                              &hasPresence);
       QUERY_CHECK_CODE(code, lino, _end);
-      pProgress->metaHasMore = blockDataGetNumOfRows(pDataBlock) >= STREAM_RETURN_ROWS_NUM;
-
-      if (pContext->pManualRecalcGroups != NULL) {
-        code = stHistoryContextDistributeSharedMeta(pContext, pProgress, pDataBlock);
-        QUERY_CHECK_CODE(code, lino, _end);
-      } else {
-        void *px = taosArrayPush(pProgress->pMetadatas, &pDataBlock);
-        QUERY_CHECK_NULL(px, code, lino, _end, terrno);
-        pDataBlock = NULL;
+      int32_t pageRows = hasPresence ? STREAM_HISTORY_PRESENCE_PAGE_ROWS : STREAM_RETURN_ROWS_NUM;
+      pProgress->metaHasMore = blockDataGetNumOfRows(pDataBlock) >= pageRows;
+      size_t presenceBytes = 0;
+      if (hasPresence) {
+        presenceBytes = stHistoryPresencePageBytes(pDataBlock);
+        if (presenceBytes > STREAM_HISTORY_PRESENCE_BUDGET - pContext->historyPresencePageBytes) {
+          ST_TASK_DLOG("discard history window presence payload, session:%" PRId64 ", reader:%d, bytes:%zu, kept:%zu",
+                       pContext->sessionId, pProgress->taskAddr.nodeId, presenceBytes,
+                       pContext->historyPresencePageBytes);
+          colDataDestroy(taosArrayGetLast(pDataBlock->pDataBlock));
+          QUERY_CHECK_NULL(taosArrayPop(pDataBlock->pDataBlock), code, lino, _end,
+                           TSDB_CODE_INTERNAL_ERROR);
+          presenceBytes = 0;
+        }
       }
+
+      void *page = taosArrayPush(pProgress->pMetadatas, &pDataBlock);
+      QUERY_CHECK_NULL(page, code, lino, _end, terrno);
+      pContext->historyPresencePageBytes += presenceBytes;
+      pDataBlock = NULL;
 
       if (--pContext->curReaderIdx > 0) {
         ST_TASK_DLOG("wait for response from other %d readers", pContext->curReaderIdx);
@@ -42604,8 +43293,23 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
         pContext->curReaderIdx = pendingReaders;
         goto _end;
       }
+      pContext->historyPresencePageBytes = 0;
+      size_t presenceBudget = STREAM_HISTORY_PRESENCE_BUDGET;
 
       if (pContext->pManualRecalcGroups != NULL) {
+        for (int32_t i = 0; i < TARRAY_SIZE(readers); ++i) {
+          const SStreamTaskAddr *reader = TARRAY_GET_ELEM(readers, i);
+          SSTriggerTsdbProgress *progress =
+              tSimpleHashGet(pContext->pReaderTsdbProgress, &reader->nodeId, sizeof(reader->nodeId));
+          QUERY_CHECK_NULL(progress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+          for (size_t j = 0; j < taosArrayGetSize(progress->pMetadatas); ++j) {
+            const SSDataBlock *block = *(SSDataBlock **)taosArrayGet(progress->pMetadatas, j);
+            code = stHistoryContextDistributeSharedMeta(pContext, progress, block,
+                                                        blockDataGetNumOfCols(block) == 5, &presenceBudget);
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+          taosArrayClearP(progress->pMetadatas, (FDelete)blockDataDestroy);
+        }
         int32_t iter = 0;
         SSTriggerHistoryGroup **entry = NULL;
         while ((entry = tSimpleHashIterate(pContext->pGroups, entry, &iter)) != NULL) {
@@ -42673,7 +43377,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
             }
             if (!IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
               bool added = false;
-              code = stHistoryGroupAddMetaDatas(pGroup, pAllMetadatas, pVgIds, &added);
+              code = stHistoryGroupAddMetaDatas(pGroup, pAllMetadatas, pVgIds, &presenceBudget, &added);
               QUERY_CHECK_CODE(code, lino, _end);
               if (added) {
                 TD_DLIST_APPEND(&pContext->groupsToCheck, pGroup);
@@ -42688,7 +43392,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
           SSTriggerHistoryGroup *pGroup = *(SSTriggerHistoryGroup **)px;
           if (pContext->gid == pGroup->gid || pContext->gid == 0) {
             bool added = false;
-            code = stHistoryGroupAddMetaDatas(pGroup, pAllMetadatas, pVgIds, &added);
+            code = stHistoryGroupAddMetaDatas(pGroup, pAllMetadatas, pVgIds, &presenceBudget, &added);
             QUERY_CHECK_CODE(code, lino, _end);
             if (added) {
               TD_DLIST_APPEND(&pContext->groupsToCheck, pGroup);
@@ -43073,6 +43777,8 @@ _end:
   if (pDataBlock != NULL) {
     blockDataDestroy(pDataBlock);
   }
+  taosArrayDestroy(bounds.recalcFirst);
+  taosArrayDestroy(bounds.recalcLast);
   if (pAllMetadatas != NULL) {
     taosArrayDestroyP(pAllMetadatas, (FDelete)blockDataDestroy);
   }
@@ -44030,10 +44736,8 @@ static int32_t stRealtimeGroupRecordInput(SSTriggerRealtimeGroup *pGroup, int64_
         code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
         QUERY_CHECK_CODE(code, lino, _end);
         SStreamNotifyPersistRound *pLocalRound = NULL;
-        code = streamSendNotifyContentInRound(&pTask->task, ppNotifyRound ? ppNotifyRound : &pLocalRound,
-                                              pTask->streamName, NULL, triggerTableName, pTask->triggerType,
-                                              pGroup->gid, pTask->precision, pTask->pNotifyAddrUrls, pTask->addOptions,
-                                              &param, 1, NULL, NULL);
+        code = stSendTriggerNotification(pTask, ppNotifyRound ? ppNotifyRound : &pLocalRound, triggerTableName,
+                                         pGroup->gid, &param, 1);
         streamFinishNotifyRound(&pTask->task, &pLocalRound);
         taosMemoryFreeClear(pExtraNotifyContent);
         QUERY_CHECK_CODE(code, lino, _end);
@@ -49078,13 +49782,18 @@ int32_t stTestRealtimeGroupRetrievePendingCalcAt(SSTriggerRealtimeGroup *pGroup,
   return stRealtimeGroupRetrievePendingCalc(pGroup, dispatchThrough);
 }
 
+static void stHistoryDestroyMetaPresence(void *ptr) {
+  SSTriggerMetaData *meta = ptr;
+  if (meta->pPresence != NULL && --meta->pPresence->refs == 0) taosMemoryFree(meta->pPresence);
+}
+
 static void stHistoryGroupDestroyTableMeta(void *ptr) {
   SSTriggerTableMeta *pTableMeta = ptr;
   if (pTableMeta == NULL) {
     return;
   }
   if (pTableMeta->pMetas != NULL) {
-    taosArrayDestroy(pTableMeta->pMetas);
+    taosArrayDestroyEx(pTableMeta->pMetas, stHistoryDestroyMetaPresence);
     pTableMeta->pMetas = NULL;
   }
 }
@@ -49132,6 +49841,9 @@ static int32_t stHistoryGroupInit(SSTriggerHistoryGroup *pGroup, SSTriggerHistor
 
   pGroup->pContext = pContext;
   pGroup->gid = gid;
+  pGroup->recalcDataBounds = (STimeWindow){TSKEY_MAX, TSKEY_MIN};
+  pGroup->recalcLastScanTs = TSKEY_MIN;
+  pGroup->recalcScanEnd = TSKEY_MAX;
   pGroup->countWindowStart = INT64_MIN;
   pGroup->countWindowIndex = 0;
   if (BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)) {
@@ -49340,11 +50052,15 @@ static void stHistoryGroupClearMetadatas(SSTriggerHistoryGroup *pGroup) {
   while (pTableMeta != NULL) {
     if (pContext->prefixProbe.group == pGroup) {
       // A probe never queues output. Its metadata cannot be carried into a backwards or replay seek.
-      taosArrayClear(pTableMeta->pMetas);
+      taosArrayClearEx(pTableMeta->pMetas, stHistoryDestroyMetaPresence);
       pTableMeta->metaIdx = 0;
     } else if (taosArrayGetSize(pTableMeta->pMetas) > 0) {
       int32_t idx = taosArraySearchIdx(pTableMeta->pMetas, &threshold, stHistoryGroupMetaDataSearch, TD_GT);
-      taosArrayPopFrontBatch(pTableMeta->pMetas, (idx == -1) ? TARRAY_SIZE(pTableMeta->pMetas) : idx);
+      int32_t consumed = idx == -1 ? TARRAY_SIZE(pTableMeta->pMetas) : idx;
+      for (int32_t i = 0; i < consumed; ++i) {
+        stHistoryDestroyMetaPresence(TARRAY_GET_ELEM(pTableMeta->pMetas, i));
+      }
+      taosArrayPopFrontBatch(pTableMeta->pMetas, consumed);
       idx = taosArraySearchIdx(pTableMeta->pMetas, &pContext->stepRange.ekey, stHistoryGroupMetaDataSearch, TD_GT);
       pTableMeta->metaIdx = (idx == -1) ? TARRAY_SIZE(pTableMeta->pMetas) : idx;
     }
@@ -49374,10 +50090,13 @@ static int32_t stHistoryTableAppendMeta(SSTriggerTableMeta *table, TSKEY start, 
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t stHistorySetMetaPresence(SSTriggerMetaData *meta, const char *value, size_t *pBudget);
+
 static int32_t stHistoryContextDistributeSharedMeta(SSTriggerHistoryContext *pContext, SSTriggerTsdbProgress *progress,
-                                                    const SSDataBlock *block) {
+                                                    const SSDataBlock *block, bool hasPresence, size_t *pPresenceBudget) {
   int32_t rows = blockDataGetNumOfRows(block);
   if (rows == 0) return TSDB_CODE_SUCCESS;
+  const SColumnInfoData *presence = hasPresence ? taosArrayGet(block->pDataBlock, 4) : NULL;
   const int64_t *columns[4];
   for (int32_t index = 0; index < 4; ++index) {
     const SColumnInfoData *column = taosArrayGet(block->pDataBlock, index);
@@ -49387,20 +50106,37 @@ static int32_t stHistoryContextDistributeSharedMeta(SSTriggerHistoryContext *pCo
     const int64_t *uid = &columns[2][row];
     SArray **groups = tSimpleHashGet(progress->pSourceGroups, uid, sizeof(*uid));
     if (groups == NULL) continue;
+    const char *value = presence == NULL || colDataIsNull_s(presence, row) ? NULL : colDataGetVarData(presence, row);
+    SSTriggerMetaData *firstMeta = NULL;
     for (int32_t index = 0; index < TARRAY_SIZE(*groups); ++index) {
       const int64_t *gid = TARRAY_GET_ELEM(*groups, index);
       const SSTriggerRecalcRequest *request = stHistoryContextGetBatchRequest(pContext, *gid);
-      if (request == NULL || request->batchRunnerError != TSDB_CODE_SUCCESS ||
-          columns[0][row] > request->scanRange.ekey) {
+      if (request == NULL || request->batchRunnerError != TSDB_CODE_SUCCESS) {
         continue;
       }
       SSTriggerHistoryGroup **entry = tSimpleHashGet(pContext->pGroups, gid, sizeof(*gid));
       if (entry == NULL) return TSDB_CODE_INTERNAL_ERROR;
       SSTriggerHistoryGroup *group = *entry;
+      TSKEY scanEnd = stHistoryGroupScanEnd(group);
+      if (columns[0][row] > scanEnd) continue;
       SSTriggerTableMeta *table = tSimpleHashGet(group->pTableMetas, uid, sizeof(*uid));
       if (table == NULL) return TSDB_CODE_INTERNAL_ERROR;
+      // Keep exact timestamp bounds for presence validation. The merger limits reads to the group's scan end.
+      TSKEY metaEndLimit = hasPresence ? TSKEY_MAX : scanEnd;
       TAOS_CHECK_RETURN(stHistoryTableAppendMeta(table, columns[0][row], columns[1][row], columns[3][row], false,
-                                                 request->scanRange.ekey));
+                                                 metaEndLimit));
+      if (hasPresence) {
+        SSTriggerMetaData *meta = taosArrayGetLast(table->pMetas);
+        if (firstMeta == NULL) {
+          TAOS_CHECK_RETURN(stHistorySetMetaPresence(meta, value, pPresenceBudget));
+          firstMeta = meta;
+        } else {
+          meta->pPresence = firstMeta->pPresence;
+          meta->pPresenceTimes = firstMeta->pPresenceTimes;
+          meta->presenceCount = firstMeta->presenceCount;
+          if (meta->pPresence != NULL) ++meta->pPresence->refs;
+        }
+      }
       if (!IS_TRIGGER_GROUP_TO_CHECK(group)) TD_DLIST_APPEND(&pContext->groupsToCheck, group);
     }
   }
@@ -49411,8 +50147,44 @@ void stTestHistoryGroupClearMetadatas(SSTriggerHistoryGroup *pGroup) {
   stHistoryGroupClearMetadatas(pGroup);
 }
 
+static int32_t stHistorySetMetaPresence(SSTriggerMetaData *meta, const char *value, size_t *pBudget) {
+  if (value == NULL) {
+    return meta->nrows > 0 && (meta->nrows <= 2 || meta->skey == meta->ekey) ? 0 : TSDB_CODE_INVALID_MSG;
+  }
+  VarDataLenT bytes = 0;
+  memcpy(&bytes, value, sizeof(bytes));
+  int32_t count = bytes / sizeof(TSKEY);
+  if (bytes % sizeof(TSKEY) != 0 || count < 1 || count > STREAM_HISTORY_PRESENCE_TIMES_PER_ROW ||
+      count > meta->nrows) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  size_t allocationSize = sizeof(SSTriggerPresence) + bytes;
+  if (allocationSize > *pBudget) return TSDB_CODE_SUCCESS;
+  SSTriggerPresence *presence = taosMemoryMalloc(allocationSize);
+  if (presence == NULL) return terrno;
+  TSKEY *times = presence->times;
+  memcpy(times, varDataVal(value), bytes);
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (times[0] != meta->skey || times[count - 1] != meta->ekey) {
+    code = TSDB_CODE_INVALID_MSG;
+  }
+  for (int32_t i = 1; i < count && code == TSDB_CODE_SUCCESS; ++i) {
+    if (times[i - 1] >= times[i]) code = TSDB_CODE_INVALID_MSG;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(presence);
+    return code;
+  }
+  presence->refs = 1;
+  meta->pPresence = presence;
+  meta->pPresenceTimes = times;
+  meta->presenceCount = count;
+  *pBudget -= allocationSize;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stHistoryGroupAddMetaDatas(SSTriggerHistoryGroup *pGroup, SArray *pMetadatas, SArray *pVgIds,
-                                          bool *pAdded) {
+                                          size_t *pPresenceBudget, bool *pAdded) {
   int32_t                  code = TSDB_CODE_SUCCESS;
   int32_t                  lino = 0;
   SSTriggerHistoryContext *pContext = pGroup->pContext;
@@ -49453,11 +50225,13 @@ static int32_t stHistoryGroupAddMetaDatas(SSTriggerHistoryGroup *pGroup, SArray 
     QUERY_CHECK_NULL(pNrowsCol, code, lino, _end, terrno);
     int64_t *pNrows = (int64_t *)pNrowsCol->pData;
     int32_t *pRollupTbCounts = NULL;
-    if (blockDataGetNumOfCols(pBlock) > iCol) {
+    if (pTask->isRollup && !pTask->isVirtualTable) {
       SColumnInfoData *pRollupTbCountCol = taosArrayGet(pBlock->pDataBlock, iCol++);
       QUERY_CHECK_NULL(pRollupTbCountCol, code, lino, _end, terrno);
       pRollupTbCounts = (int32_t *)pRollupTbCountCol->pData;
     }
+    const SColumnInfoData *pPresence =
+        iCol < blockDataGetNumOfCols(pBlock) ? taosArrayGet(pBlock->pDataBlock, iCol) : NULL;
 
     for (int32_t i = 0; i < nrows; i++) {
       bool inGroup = false;
@@ -49491,6 +50265,12 @@ static int32_t stHistoryGroupAddMetaDatas(SSTriggerHistoryGroup *pGroup, SArray 
       }
       code = stHistoryTableAppendMeta(pTableMeta, pSkeys[i], pEkeys[i], pNrows[i], pTask->pTimeAlign != NULL, TSKEY_MAX);
       QUERY_CHECK_CODE(code, lino, _end);
+      if (pPresence != NULL) {
+        SSTriggerMetaData *meta = taosArrayGetLast(pTableMeta->pMetas);
+        const char *value = colDataIsNull_s(pPresence, i) ? NULL : colDataGetVarData(pPresence, i);
+        code = stHistorySetMetaPresence(meta, value, pPresenceBudget);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
     }
   }
 
@@ -49861,14 +50641,6 @@ static int32_t stHistoryGroupRefreshMaxDelayPrevSnapshot(SSTriggerHistoryGroup *
   SSTriggerCalcParam snapshot = {.wstart = start, .wend = start};
   stTriggerCalcParamSetPrevWindow(pTask, &snapshot, &pGroup->prevWindow);
   return stTriggerTaskRefreshPrevWindowSnapshot(pTask, pGroup->gid, &snapshot, true);
-}
-
-// Startup history advances each time grid to the last raw timestamp captured for that group.
-static TSKEY stHistoryGroupSlidingCutoff(const SSTriggerHistoryGroup *pGroup) {
-  const SSTriggerHistoryContext *pContext = pGroup->pContext;
-  if (!pContext->isHistory || !stHistoryTimeWindow(pContext->pTask)) return TSKEY_MAX;
-  const TSKEY *cutoff = tSimpleHashGet(pContext->pTask->pHistoryCutoffTime, &pGroup->gid, sizeof(pGroup->gid));
-  return cutoff != NULL ? *cutoff : TSKEY_MIN;
 }
 
 static STimeWindow stHistoryFirstTimeWindow(const SSTriggerHistoryContext *ctx, TSKEY ts) {
@@ -50531,6 +51303,20 @@ _end:
   return code;
 }
 
+static bool stHistoryChecksOnlyWindowPresence(const SSTriggerHistoryContext *pContext) {
+  const SStreamTriggerTask *pTask = pContext->pTask;
+  bool manualRecalc = pContext->pManualRecalcRequest != NULL || pContext->pManualRecalcGroups != NULL;
+  bool slidingHistory = pContext->isHistory && stHistoryTimeWindow(pTask);
+  bool slidingRecalc = manualRecalc && pTask->triggerType == STREAM_TRIGGER_SLIDING && pTask->interval.interval > 0 &&
+                       !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN | STREAM_OPTION_TSMA);
+  return (slidingHistory || slidingRecalc) && !pContext->startupCloses && !pTask->isRollup &&
+         pTask->ignoreNoDataTrigger && pTask->histTrigTsIndex == 0 && !pTask->hasTriggerFilter &&
+         pTask->histTriggerFilter == NULL && pTask->pTimeAlign == NULL &&
+         !(pTask->placeHolderBitmap & (PLACE_HOLDER_WROWNUM | PLACE_HOLDER_PARTITION_ROWS)) &&
+         !(pTask->calcEventType & STRIGGER_EVENT_WINDOW_OPEN) &&
+         (!pTask->notifyHistory || pTask->notifyEventType == STRIGGER_EVENT_WINDOW_NONE);
+}
+
 static int32_t stHistoryGroupGetDataBlock(SSTriggerHistoryGroup *pGroup, bool saveWindow, SSDataBlock **ppDataBlock,
                                           int32_t *pStartIdx, int32_t *pEndIdx, bool *pAllTableProcessed,
                                           bool *pNeedFetchData) {
@@ -50539,6 +51325,7 @@ static int32_t stHistoryGroupGetDataBlock(SSTriggerHistoryGroup *pGroup, bool sa
   SSTriggerHistoryContext *pContext = pGroup->pContext;
   SStreamTriggerTask      *pTask = pContext->pTask;
   bool                     isCalcData = (pContext->status == STRIGGER_CONTEXT_SEND_CALC_REQ);
+  bool                     windowPresenceOnly = saveWindow && !isCalcData && stHistoryChecksOnlyWindowPresence(pContext);
 
   *pAllTableProcessed = false;
   *pNeedFetchData = false;
@@ -50614,6 +51401,7 @@ static int32_t stHistoryGroupGetDataBlock(SSTriggerHistoryGroup *pGroup, bool sa
         STimeWindow range = {.skey = INT64_MIN, .ekey = INT64_MAX - 1};
         if (pContext->status == STRIGGER_CONTEXT_CHECK_CONDITION) {
           range = pContext->stepRange;
+          if (windowPresenceOnly) range.ekey = TMIN(range.ekey, stHistoryGroupSlidingCheckCutoff(pGroup));
         } else if (pContext->status == STRIGGER_CONTEXT_SEND_CALC_REQ) {
           if (pTask->triggerType != STREAM_TRIGGER_PERIOD) {
             range = pContext->paramCalcRange;
@@ -50627,6 +51415,7 @@ static int32_t stHistoryGroupGetDataBlock(SSTriggerHistoryGroup *pGroup, bool sa
                                             isCalcData ? pTask->histCalcTsIndex : pTask->histTrigTsIndex,
                                             isCalcData ? pTask->histCalcPkIndex : pTask->histTrigPkIndex);
         QUERY_CHECK_CODE(code, lino, _end);
+        pContext->pSorter->windowPresenceOnly = windowPresenceOnly;
         code = stTimestampSorterSetMetaDatas(pContext->pSorter, pContext->pCurTableMeta);
         QUERY_CHECK_CODE(code, lino, _end);
       }
@@ -50665,6 +51454,7 @@ static int32_t stHistoryGroupGetDataBlock(SSTriggerHistoryGroup *pGroup, bool sa
         STimeWindow range = {.skey = INT64_MIN, .ekey = INT64_MAX - 1};
         if (pContext->status == STRIGGER_CONTEXT_CHECK_CONDITION) {
           range = pContext->stepRange;
+          if (windowPresenceOnly) range.ekey = TMIN(range.ekey, stHistoryGroupSlidingCheckCutoff(pGroup));
         } else if (pContext->status == STRIGGER_CONTEXT_SEND_CALC_REQ) {
           if (pTask->triggerType != STREAM_TRIGGER_PERIOD) {
             range = pContext->paramCalcRange;
@@ -50677,6 +51467,7 @@ static int32_t stHistoryGroupGetDataBlock(SSTriggerHistoryGroup *pGroup, bool sa
         if (pContext->status == STRIGGER_CONTEXT_CHECK_CONDITION && pContext->pManualRecalcGroups != NULL) {
           range.ekey = TMIN(range.ekey, stHistoryGroupScanEnd(pGroup));
         }
+        pContext->pMerger->windowPresenceOnly = windowPresenceOnly;
         code = stVtableMergerSetMergeInfo(
             pContext->pMerger, &range,
             isCalcData ? pContext->pCurVirTable->pCalcColRefs : pContext->pCurVirTable->pTrigColRefs);
@@ -51377,7 +52168,7 @@ static int32_t stHistoryGroupDoSlidingCheck(SSTriggerHistoryGroup *pGroup) {
   bool                     allTableProcessed = false;
   bool                     needFetchData = false;
   TSKEY                    scanEnd = stHistoryGroupScanEnd(pGroup);
-  TSKEY cutoff = pContext->startupCloses ? pContext->calcRange.ekey : stHistoryGroupSlidingCutoff(pGroup);
+  TSKEY                    cutoff = stHistoryGroupSlidingCheckCutoff(pGroup);
 
   if (pContext->stepRange.skey > cutoff) return TSDB_CODE_SUCCESS;
 
