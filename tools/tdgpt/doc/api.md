@@ -423,9 +423,9 @@ Scores whole series. Each series is one sample and gets one anomaly score. A hig
 ```jsonc
 {
   // Required, string. Algorithm name, case-insensitive.
-  // Built-ins: mad, zscore, diagnosis_iforest, ocsvm.
+  // Built-ins: diagnosis_iforest, ocsvm.
   // For a deployed model, use the model name given at /deploy.
-  "algo": "mad",
+  "algo": "diagnosis_iforest",
 
   // Required, list of series. Each series is a non-empty list of numbers.
   // Built-ins: 5 to 256 series, each with at least min_points (default 10)
@@ -453,7 +453,7 @@ JSON does not allow comments, so strip them before sending. A complete request:
 ```shell
 curl -s -X POST http://localhost:6035/series-diagnosis \
   -H 'Content-Type: application/json' \
-  -d '{"algo":"mad","data":[[10.1,10.0,9.9,10.2,10.0,10.1,9.8,10.0,10.1,9.9],[10.0,10.2,10.1,9.9,10.0,10.0,10.1,9.9,10.2,10.0],[9.9,10.0,10.1,10.0,10.2,9.9,10.0,10.1,10.0,9.8],[10.1,9.9,10.0,10.0,10.1,10.2,9.9,10.0,10.1,10.0],[10.0,10.1,9.9,10.0,40.0,10.1,10.0,9.9,10.0,10.2]],"option":"clip=5"}'
+  -d '{"algo":"diagnosis_iforest","data":[[10.1,10.0,9.9,10.2,10.0,10.1,9.8,10.0,10.1,9.9],[10.0,10.2,10.1,9.9,10.0,10.0,10.1,9.9,10.2,10.0],[9.9,10.0,10.1,10.0,10.2,9.9,10.0,10.1,10.0,9.8],[10.1,9.9,10.0,10.0,10.1,10.2,9.9,10.0,10.1,10.0],[10.0,10.1,9.9,10.0,40.0,10.1,10.0,9.9,10.0,10.2]],"option":"clip=5"}'
 ```
 
 ### The option string
@@ -467,8 +467,6 @@ curl -s -X POST http://localhost:6035/series-diagnosis \
 
 | algo | Score | Parameters |
 | --- | --- | --- |
-| `mad` | Largest `abs(x - median)` divided by `1.4826 * MAD`; uses the standard deviation when MAD is 0 | `min_points`, `clip` |
-| `zscore` | Largest `abs(x - mean)` divided by the standard deviation | `min_points`, `clip` |
 | `diagnosis_iforest` | IsolationForest fitted on the request dataset | `min_points`, `clip`, `n_estimators`, `contamination`, `random_state` |
 | `ocsvm` | OneClassSVM fitted on the request dataset | `min_points`, `clip`, `nu`, `kernel`, `gamma` |
 
@@ -491,9 +489,9 @@ Built-in algorithms return one score per input series, in input order:
 
 ```jsonc
 {
-  "algo": "mad",           // the algorithm name, lower-cased
-  "res": [1.349, 1.349, 1.349, 1.349, 202.347],  // one float per series, higher = more anomalous (values shown are for the request above without option)
-  "rows": 5                // number of series scored
+  "algo": "diagnosis_iforest",  // the algorithm name, lower-cased
+  "res": [0.0, 0.0, 0.0, 0.0, 0.05444888531686787],  // one float per series, higher = more anomalous (values shown are for the request above without option)
+  "rows": 5                     // number of series scored
 }
 ```
 
@@ -507,7 +505,7 @@ A deployed model takes one series and returns a single score:
 }
 ```
 
-`mad` and `zscore` score each series on its own, so a series gets the same score in any request. `diagnosis_iforest` and `ocsvm` fit on the request dataset, so their scores are relative to it and should not be compared across requests.
+`diagnosis_iforest` and `ocsvm` fit on the request dataset, so their scores are relative to it and should not be compared across requests.
 
 ### Errors
 
