@@ -3397,3 +3397,90 @@ TEST(dataSinkTest, ScopedCommitKeepsNewBlockWhenMergedEstimateFails) {
   blockDataDestroy(second);
   destroyScope(&scope);
 }
+
+static Stub*   gSlidingCancelDestroyStub = nullptr;
+static int32_t gSlidingCancelDestroyedBlocks = 0;
+
+static void countSlidingCancelBlockDestroy(SSDataBlock* pBlock) {
+  if (pBlock != NULL) {
+    ++gSlidingCancelDestroyedBlocks;
+  }
+  gSlidingCancelDestroyStub->reset(blockDataDestroy);
+  blockDataDestroy(pBlock);
+  gSlidingCancelDestroyStub->set(blockDataDestroy, countSlidingCancelBlockDestroy);
+}
+
+static void setupSpilledSlidingWindowBlocks(void* pCache, int64_t groupID, int32_t numWindows,
+                                            std::vector<SSDataBlock*>& refBlocks) {
+  for (int32_t i = 0; i < numWindows; ++i) {
+    SSDataBlock* pBlock = createTestBlock(baseTestTime1, i * 100);
+    ASSERT_NE(pBlock, nullptr);
+    refBlocks.push_back(pBlock);
+    TSKEY wstart = baseTestTime1 + i * 100;
+    ASSERT_EQ(putStreamDataCache(pCache, groupID, wstart, wstart + 99, pBlock, 0, 99), 0);
+  }
+  SSlidingTaskDSMgr* pTaskMgr = (SSlidingTaskDSMgr*)pCache;
+  SSlidingGrpMgr**   ppGrpMgr = (SSlidingGrpMgr**)taosHashGet(pTaskMgr->pSlidingGrpList, &groupID, sizeof(groupID));
+  ASSERT_NE(ppGrpMgr, nullptr);
+  ASSERT_EQ(moveSlidingGrpMemCache(pTaskMgr, *ppGrpMgr), 0);
+  ASSERT_EQ(taosArrayGetSize((*ppGrpMgr)->blocksInFile), 1);
+}
+
+static void verifyCancelledSlidingFileRead(int64_t streamId, TSKEY reqEnd, SDataSinkPos expectedPos,
+                                           int32_t expectedWindows, int32_t expectedDestroyed) {
+  INIT_DATA_SINK();
+  int64_t savedMemSize = tsStreamBufferSizeBytes;
+  setDataSinkMaxMemSize(DS_MEM_SIZE_RESERVED + 256 * 1024 * 1024);
+  int64_t groupID = 1;
+  void*   pCache = NULL;
+  ASSERT_EQ(initStreamDataCache(streamId, 1, 0, DATA_CLEAN_EXPIRED, 0, &pCache), 0);
+
+  std::vector<SSDataBlock*> refBlocks;
+  setupSpilledSlidingWindowBlocks(pCache, groupID, 4, refBlocks);
+
+  void* pIter = NULL;
+  ASSERT_EQ(getStreamDataCache(pCache, groupID, baseTestTime1, reqEnd, &pIter), 0);
+  ASSERT_NE(pIter, nullptr);
+
+  SSDataBlock* pBlock = NULL;
+  ASSERT_EQ(getNextStreamDataCache(&pIter, &pBlock), 0);
+  ASSERT_NE(pBlock, nullptr);
+  ASSERT_NE(pIter, nullptr);
+  ASSERT_EQ(((SResultIter*)pIter)->dataPos, expectedPos);
+  ASSERT_NE(((SResultIter*)pIter)->tmpBlocksInMem, nullptr);
+  ASSERT_EQ(taosArrayGetSize(((SResultIter*)pIter)->tmpBlocksInMem), expectedWindows);
+  // The delivered slot must be cleared so iterator cleanup never frees the caller-owned block again.
+  SSDataBlock** ppDeliveredSlot = (SSDataBlock**)taosArrayGet(((SResultIter*)pIter)->tmpBlocksInMem, 0);
+  ASSERT_NE(ppDeliveredSlot, nullptr);
+  EXPECT_EQ(*ppDeliveredSlot, nullptr);
+
+  blockDataDestroy(pBlock);
+
+  gSlidingCancelDestroyedBlocks = 0;
+  {
+    Stub stub;
+    gSlidingCancelDestroyStub = &stub;
+    stub.set(blockDataDestroy, countSlidingCancelBlockDestroy);
+    cancelStreamDataCacheIterate(&pIter);
+    stub.reset(blockDataDestroy);
+    gSlidingCancelDestroyStub = nullptr;
+  }
+  EXPECT_EQ(pIter, nullptr);
+  // Remaining decoded windows must be fully destroyed (columns included) instead of leaking column data.
+  EXPECT_EQ(gSlidingCancelDestroyedBlocks, expectedDestroyed);
+
+  for (SSDataBlock* pRef : refBlocks) {
+    blockDataDestroy(pRef);
+  }
+  destroyStreamDataCache(pCache);
+  destroyDataSinkMgr();
+  setDataSinkMaxMemSize(savedMemSize);
+}
+
+TEST(dataSinkTest, CancelSlidingFileReadAllTmpFreesRemainingWindowsOnce) {
+  verifyCancelledSlidingFileRead(41, baseTestTime1 + 250, DATA_SINK_ALL_TMP, 3, 2);
+}
+
+TEST(dataSinkTest, CancelSlidingFileReadPartTmpFreesRemainingWindowsOnce) {
+  verifyCancelledSlidingFileRead(42, baseTestTime1 + 399, DATA_SINK_PART_TMP, 4, 3);
+}
