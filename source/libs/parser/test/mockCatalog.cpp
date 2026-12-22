@@ -205,6 +205,44 @@ void generatePerformanceSchema(MockCatalogService* mcs) {
  *        ntag2        |        tag         |      VARCHAR       |    20    |
  */
 void generateTestTables(MockCatalogService* mcs, const std::string& db) {
+  if (db == "stream_querydb" || db == "stream_outdb") {
+    mcs->createTableBuilder(db, "width_src", TSDB_NORMAL_TABLE, 3, 0)
+        .setPrecision(TSDB_TIME_PRECISION_MILLI)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("v", TSDB_DATA_TYPE_BINARY, 10 + VARSTR_HEADER_SIZE)
+        .addColumn("n", TSDB_DATA_TYPE_NCHAR, 10 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE)
+        .done();
+  }
+  if (db == "stream_triggerdb") {
+    mcs->createTableBuilder(db, "width_trigger", TSDB_SUPER_TABLE, 3, 1)
+        .setPrecision(TSDB_TIME_PRECISION_MILLI)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("v", TSDB_DATA_TYPE_BINARY, 10 + VARSTR_HEADER_SIZE)
+        .addColumn("n", TSDB_DATA_TYPE_NCHAR, 10 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE)
+        .addTag("gid", TSDB_DATA_TYPE_INT)
+        .done();
+    mcs->createSubTable(db, "width_trigger", "width_trigger_s1", 2);
+  }
+  if (db == "stream_outdb") {
+    mcs->createTableBuilder(db, "width_dst", TSDB_NORMAL_TABLE, 3, 0)
+        .setPrecision(TSDB_TIME_PRECISION_MILLI)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("v", TSDB_DATA_TYPE_BINARY, 12 + VARSTR_HEADER_SIZE)
+        .addColumn("n", TSDB_DATA_TYPE_NCHAR, 42 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE)
+        .done();
+    mcs->createTableBuilder(db, "width_stb", TSDB_SUPER_TABLE, 2, 1)
+        .setPrecision(TSDB_TIME_PRECISION_MILLI)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("n", TSDB_DATA_TYPE_NCHAR, 10 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE)
+        .addTag("gid", TSDB_DATA_TYPE_INT)
+        .done();
+    mcs->createTableBuilder(db, "width_stb_wide", TSDB_SUPER_TABLE, 2, 1)
+        .setPrecision(TSDB_TIME_PRECISION_MILLI)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("n", TSDB_DATA_TYPE_NCHAR, 12 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE)
+        .addTag("gid", TSDB_DATA_TYPE_INT)
+        .done();
+  }
   mcs->createTableBuilder(db, "t1", TSDB_NORMAL_TABLE, 6)
       .setPrecision(TSDB_TIME_PRECISION_MILLI)
       .setVgid(2)
