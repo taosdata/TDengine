@@ -14462,7 +14462,8 @@ int32_t failExternalWindowStoreReplay(SWindowInputStore *, int32_t, SSDataBlock 
 }
 
 int32_t failExternalWindowBroadcastProjection(SExprInfo *, SSDataBlock *, SSDataBlock *, SqlFunctionCtx *, int32_t,
-                                              SArray *, const void *, bool, bool, SExecTaskInfo *) {
+                                              SArray *, const void *, bool, bool, SExecTaskInfo *,
+                                              const SArray *) {
   return TSDB_CODE_APP_ERROR;
 }
 
@@ -35553,11 +35554,11 @@ int32_t countBroadcastKeyIndexEncoding(const SStreamJoinFilterSpec *spec, const 
 int64_t gRuntimeFilterProjectedRows = 0;
 int32_t countRuntimeFilterProjection(SExprInfo *expr, SSDataBlock *result, SSDataBlock *src, SqlFunctionCtx *ctx,
                                      int32_t outputs, SArray *pseudo, const void *extra, bool select, bool indefinite,
-                                     SExecTaskInfo *task) {
+                                     SExecTaskInfo *task, const SArray *skipExprIdx) {
   gRuntimeFilterProjectedRows += src->info.rows;
   gExternalWindowActiveStub->reset(projectApplyFunctionsWithSelect);
-  int32_t code =
-      projectApplyFunctionsWithSelect(expr, result, src, ctx, outputs, pseudo, extra, select, indefinite, task);
+  int32_t code = projectApplyFunctionsWithSelect(expr, result, src, ctx, outputs, pseudo, extra, select, indefinite,
+                                                 task, skipExprIdx);
   gExternalWindowActiveStub->set(projectApplyFunctionsWithSelect, countRuntimeFilterProjection);
   return code;
 }

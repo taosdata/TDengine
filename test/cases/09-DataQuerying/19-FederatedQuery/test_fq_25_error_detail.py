@@ -55,6 +55,9 @@ Covered flows
 10. Virtual stable with a REFERENCE child: SELECT / EXPLAIN over the child,
     SELECT over the stable, SHOW VTABLE VALIDATE FOR the stable, and the
     no-timestamp-primary-key constraint on CREATE VTABLE.
+11. InfluxDB HTTP connect failures redact the token when a server or proxy
+    echoes it in the HTTP error body, for both the options api_token and the
+    password fallback credential sources.
 
 Catalog: - Query:FederatedPushdown
 Since: v3.5.0.0
@@ -767,6 +770,75 @@ class TestFq25ErrorDetail(FederatedQueryTestMixin):
                 ExtSrcEnv.influx_drop_db_cfg(cfg, ext_db)
             except Exception:
                 pass
+
+    def test_fq25_15_influx_http_token_redaction(self):
+        """FQ25-015: HTTP connect errors redact an echoed InfluxDB token.
+
+        An InfluxDB server or an authentication proxy may echo the Authorization
+        bearer token in a short HTTP 401/403 body. The connect-stage error detail
+        must keep the diagnostic text while replacing every token occurrence with
+        the redaction marker. Covers both credential sources: options api_token
+        and the password fallback.
+
+        Catalog: - Query:FederatedPushdown
+
+        Since: v3.5.0.0
+
+        Labels: common,ci
+        """
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        for src, use_api_token in (("fq25_influx_red_opt", True),
+                                   ("fq25_influx_red_pwd", False)):
+            token = "fq25_echo_api_token" if use_api_token else "fq25_echo_pwd_token"
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length:
+                        self.rfile.read(length)
+                    body = f'{{"error":"invalid token {token} (Bearer {token})"}}'.encode()
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            self._cleanup_src(src)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.daemon_threads = True
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_port
+                if use_api_token:
+                    options = f"'api_token'='{token}','protocol'='http'"
+                    password = ""
+                else:
+                    options = "'protocol'='http'"
+                    password = token
+                tdSql.execute(
+                    f"create external source {src} type='influxdb' "
+                    f"host='127.0.0.1' port={port} user='u' password='{password}' "
+                    f"database=fq25_redact_db options({options})")
+                msg = self._expect_remote_detail(
+                    f"select * from {src}.t",
+                    TSDB_CODE_EXT_AUTH_FAILED,
+                    required=(f"source={src}", "type=influxdb", "remote_message="),
+                )
+                assert token not in msg, f"api token leaked in error text: {msg}"
+                assert "***" in msg, f"expected redacted token marker: {msg}"
+                assert "invalid token" in msg, f"diagnostic text lost: {msg}"
+            finally:
+                self._cleanup_src(src)
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+                assert not thread.is_alive(), "mock HTTP server did not stop"
 
 
     # ------------------------------------------------------------------

@@ -91,6 +91,35 @@ TEST_F(ParserStreamTest, StreamSelectWithoutFromPlan) {
       "into stream_outdb.nofrom_out as select _twstart + 0s as output_timestamp, cast(1 as int) as `属性238`");
 }
 
+TEST_F(ParserStreamTest, StreamOutputPackedWidths) {
+  const string prefix = "create stream stream_streamdb.s_width interval(1s) from stream_triggerdb.stream_t1 "
+                        "into stream_outdb.";
+  const string source = " from stream_querydb.width_src";
+  for (const string col : {"v", "n"}) {
+    const string direct = " as select ts, " + col + source;
+    const string aggregate = " as select _twstart as ts, last(" + col + ") as " + col + source;
+    const string trimDirect = " as select ts, trim(" + col + ") as " + col + source;
+    const string trimAggregate =
+        " as select _twstart as ts, trim(last(" + col + ")) as " + col + source;
+    for (const auto& query : {direct, aggregate, trimDirect, trimAggregate}) {
+      run(prefix + "width_src" + query);
+      run(prefix + "width_dst" + query, TSDB_CODE_STREAM_INVALID_OUT_TABLE, PARSER_STAGE_TRANSLATE);
+    }
+  }
+}
+
+TEST_F(ParserStreamTest, StreamExistingSuperTableTrimLastWidths) {
+  const string prefix =
+      "create stream stream_streamdb.s_trim_stb interval(1s) from stream_triggerdb.width_trigger "
+      "partition by tbname, gid into stream_outdb.";
+  for (const string expr : {"n", "last(n)", "trim(n)", "trim(last(n))"}) {
+    const string query = " tags (gid int as gid) as select _twstart as ts, " + expr +
+                         " as n from %%tbname";
+    run(prefix + "width_stb" + query);
+    run(prefix + "width_stb_wide" + query, TSDB_CODE_STREAM_INVALID_OUT_TABLE, PARSER_STAGE_TRANSLATE);
+  }
+}
+
 TEST_F(ParserStreamTest, StreamSelectWithoutFromValidation) {
   const string prefix =
       "create stream stream_streamdb.s_nofrom state_window(c1) from stream_triggerdb.stream_t1 "

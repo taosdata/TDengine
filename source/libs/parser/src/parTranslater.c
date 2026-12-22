@@ -4181,8 +4181,9 @@ static int32_t getOrCreateCorrelationColumnBinding(STranslateContext* pCxt, int3
   int32_t numOfBindings = (int32_t)taosArrayGetSize(pCxt->pCorrelation->pBindings);
   for (int32_t i = 0; i < numOfBindings; ++i) {
     SCorrelationBindingState* pBinding = taosArrayGet(pCxt->pCorrelation->pBindings, i);
+    // Derived columns share colId values (0 or PRIMARYKEY_TIMESTAMP_COL_ID).
     if (pBinding->binding.scopeId == scopeId && pBinding->binding.tableRefId == tableRefId &&
-        pBinding->binding.colId == pCol->colId) {
+        pBinding->binding.colId == pCol->colId && 0 == strcmp(pBinding->colName, pCol->colName)) {
       *ppBinding = pBinding;
       return TSDB_CODE_SUCCESS;
     }
@@ -31221,7 +31222,6 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
     int32_t         colIndex = createStreamFindOutSchemaIndex(pMeta, pColDef->colName, false);
     int8_t          scale = 0;
     int8_t          precision = 0;
-    int32_t         bytes = 0;
     if (colIndex < 0) {
       code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
                                      "Out table cols name mismatch: %s", pColDef->colName);
@@ -31229,13 +31229,11 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
     }
     if (pMeta->schemaExt) {
       extractTypeFromTypeMod(pMeta->schema[colIndex].type, pMeta->schemaExt[colIndex].typeMod, &precision, &scale,
-                             &bytes);
+                             NULL);
     }
 
     if (pColDef->dataType.type != pMeta->schema[colIndex].type ||
-        (IS_VAR_DATA_TYPE(pColDef->dataType.type) && bytes != pColDef->dataType.bytes &&
-         pMeta->schema[colIndex].bytes != pColDef->dataType.bytes &&
-         pColDef->dataType.bytes != calcTypeBytes(pColDef->dataType)) ||
+        (IS_VAR_DATA_TYPE(pColDef->dataType.type) && pColDef->dataType.bytes != pMeta->schema[colIndex].bytes) ||
         (IS_DECIMAL_TYPE(pColDef->dataType.type) &&
          (precision != pColDef->dataType.precision || scale != pColDef->dataType.scale))) {
       code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
