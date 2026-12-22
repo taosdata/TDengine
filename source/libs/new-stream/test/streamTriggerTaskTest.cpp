@@ -4381,7 +4381,8 @@ static SSDataBlock* makePipelineMetaBlock(const std::vector<PipelineWalGroup>& g
   return pBlock;
 }
 
-static SSDataBlock* makePipelineTableBlock(const std::vector<int64_t>& droppedGids, int64_t version) {
+static SSDataBlock* makePipelineTableBlock(const std::vector<int64_t>& droppedGids, int64_t version,
+                                            int8_t type = TABLE_BLOCK_DROP) {
   SSDataBlock* pBlock = nullptr;
   if (createDataBlock(&pBlock) != TSDB_CODE_SUCCESS) return nullptr;
   SColumnInfoData uidInfo = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 0);
@@ -4401,7 +4402,6 @@ static SSDataBlock* makePipelineTableBlock(const std::vector<int64_t>& droppedGi
     blockDataDestroy(pBlock);
     return nullptr;
   }
-  const int8_t type = TABLE_BLOCK_DROP;
   for (size_t i = 0; i < droppedGids.size(); ++i) {
     const int32_t row = static_cast<int32_t>(i);
     if (colDataSetVal(pUidCol, row, reinterpret_cast<const char*>(&droppedGids[i]), false) != TSDB_CODE_SUCCESS ||
@@ -5072,6 +5072,11 @@ class RealtimePipelineHarness {
     return dataIndex >= 0 && processZeroRowWal(dataIndex, {}, nextCursor) == TSDB_CODE_SUCCESS;
   }
 
+  int32_t feedVirtualRebind(int64_t readerTaskId, int64_t uid, int64_t version, int8_t kind = TABLE_BLOCK_ADD) {
+    int32_t index = findPull(STRIGGER_PULL_WAL_META_NEW, readerTaskId);
+    return index < 0 ? TSDB_CODE_INVALID_PARA : processZeroRowWal(index, {uid}, version, 0, kind);
+  }
+
   int32_t feedDroppedGroups(const std::vector<int64_t>& gids) {
     int32_t dataIndex = findPull(STRIGGER_PULL_WAL_META_DATA_NEW);
     if (dataIndex < 0) dataIndex = findPull(STRIGGER_PULL_WAL_DATA_NEW);
@@ -5212,11 +5217,12 @@ class RealtimePipelineHarness {
     return dataIndex >= 0 ? processVersionedWal(dataIndex, versions, nextCursor) : TSDB_CODE_INVALID_PARA;
   }
 
-  bool feedGroupsForReader(int64_t readerTaskId, const std::vector<PipelineWalGroup>& groups) {
+  bool feedGroupsForReader(int64_t readerTaskId, const std::vector<PipelineWalGroup>& groups,
+                           bool archiveIncomplete = false) {
     int32_t dataIndex = findPull(STRIGGER_PULL_WAL_META_DATA_NEW, readerTaskId);
     if (dataIndex < 0) dataIndex = findPull(STRIGGER_PULL_WAL_DATA_NEW, readerTaskId);
     if (dataIndex < 0) dataIndex = findPull(STRIGGER_PULL_WAL_META_NEW, readerTaskId);
-    return dataIndex >= 0 && processGroupWal(dataIndex, groups) == TSDB_CODE_SUCCESS;
+    return dataIndex >= 0 && processGroupWal(dataIndex, groups, 0, archiveIncomplete) == TSDB_CODE_SUCCESS;
   }
 
   SStreamTriggerTask*             task() { return &task_; }
@@ -5750,10 +5756,10 @@ class RealtimePipelineHarness {
     pScope->lineage.pScopes = nullptr;
   }
 
-  int32_t prepareMetadataResponse(bool metaOnly = false) {
+  int32_t prepareMetadataResponse(bool metaOnly = false, int64_t readerTaskId = 0) {
     const int32_t last = findPull(STRIGGER_PULL_LAST_TS);
     if (last >= 0 && processLastTs(last) != TSDB_CODE_SUCCESS) return -1;
-    return findPull(metaOnly ? STRIGGER_PULL_WAL_META_NEW : STRIGGER_PULL_WAL_META_DATA_NEW);
+    return findPull(metaOnly ? STRIGGER_PULL_WAL_META_NEW : STRIGGER_PULL_WAL_META_DATA_NEW, readerTaskId);
   }
 
   int32_t processMetadataSchema(int32_t index, int32_t blockKind, MetadataSchemaVariant variant, bool recovery = false,
@@ -5799,11 +5805,27 @@ class RealtimePipelineHarness {
     return processPull(index, TDMT_STREAM_TRIGGER_PULL_RSP, TSDB_CODE_SUCCESS, payload, len);
   }
 
-  int32_t processMetadataNoData(int32_t index, int32_t len, int64_t version = 2) {
-    const int64_t values[] = {version, version * 1000, 0};
+  int32_t processMetadataNoData(int32_t index, int32_t len, int64_t version = 2, int64_t scanFlag = 0) {
+    const int64_t values[] = {version, version * 1000, scanFlag};
     void*         payload = rpcMallocCont(len > 0 ? len : 1);
     if (payload == nullptr) return terrno;
     if (len > 0) memcpy(payload, values, len);
+    return processPull(index, TDMT_STREAM_TRIGGER_PULL_RSP, TSDB_CODE_STREAM_NO_DATA, payload, len);
+  }
+
+  int32_t respondArchivePages(bool separate, int64_t reader, std::initializer_list<int64_t> cursors) {
+    int32_t index = prepareMetadataResponse(separate, reader);
+    if (index < 0 || cursors.size() == 0) return TSDB_CODE_INVALID_PARA;
+    std::vector<int64_t> values;
+    for (int64_t cursor : cursors) {
+      values.push_back(cursor);
+      values.push_back(cursor * 1000);
+      if (values.size() == 2) values.push_back(1);
+    }
+    int32_t len = static_cast<int32_t>(values.size() * sizeof(int64_t));
+    void* payload = rpcMallocCont(len);
+    if (payload == nullptr) return terrno;
+    memcpy(payload, values.data(), len);
     return processPull(index, TDMT_STREAM_TRIGGER_PULL_RSP, TSDB_CODE_STREAM_NO_DATA, payload, len);
   }
 
@@ -6373,7 +6395,7 @@ class RealtimePipelineHarness {
   }
 
   int32_t processZeroRowWal(int32_t index, const std::vector<int64_t>& droppedGids, int64_t nextCursor = 0,
-                            int64_t checkedHistoryVersion = 0) {
+                            int64_t checkedHistoryVersion = 0, int8_t tableType = TABLE_BLOCK_DROP) {
     const int64_t version = nextCursor != 0 ? nextCursor : (droppedGids.empty() ? 2 : 4);
     SSDataBlock*  pDataBlock = nullptr;
     SSDataBlock*  pMetaBlock = nullptr;
@@ -6390,7 +6412,7 @@ class RealtimePipelineHarness {
       return TSDB_CODE_OUT_OF_MEMORY;
     }
     int32_t tableCode = droppedGids.empty() ? createDataBlock(&pTableBlock) : TSDB_CODE_SUCCESS;
-    if (!droppedGids.empty()) pTableBlock = makePipelineTableBlock(droppedGids, version);
+    if (!droppedGids.empty()) pTableBlock = makePipelineTableBlock(droppedGids, version, tableType);
     if (tableCode != TSDB_CODE_SUCCESS || pTableBlock == nullptr || pIndexHash == nullptr) {
       blockDataDestroy(pDataBlock);
       blockDataDestroy(pMetaBlock);
@@ -6472,7 +6494,7 @@ class RealtimePipelineHarness {
         const auto* pVersion = reinterpret_cast<const int64_t*>(colDataGetData(pVersionCol, i));
         const auto* pType = reinterpret_cast<const int8_t*>(colDataGetData(pTypeCol, i));
         legalRoundTrip = pUid != nullptr && *pUid == droppedGids[i] && pVersion != nullptr && *pVersion == version &&
-                         pType != nullptr && *pType == TABLE_BLOCK_DROP;
+                         pType != nullptr && *pType == tableType;
       }
     }
     blockDataDestroy(pDecodedData);
@@ -6489,7 +6511,8 @@ class RealtimePipelineHarness {
     return processPull(index, TDMT_STREAM_TRIGGER_PULL_RSP, TSDB_CODE_SUCCESS, pPayload, len);
   }
 
-  int32_t processGroupWal(int32_t index, const std::vector<PipelineWalGroup>& groups, int64_t nextCursor = 0) {
+  int32_t processGroupWal(int32_t index, const std::vector<PipelineWalGroup>& groups, int64_t nextCursor = 0,
+                          bool archiveIncomplete = false) {
     if (groups.empty()) return TSDB_CODE_INVALID_PARA;
     std::vector<TSKEY>   timestamps;
     std::vector<int32_t> values;
@@ -6533,10 +6556,13 @@ class RealtimePipelineHarness {
                                    .metaBlock = pMetaBlock,
                                    .ver = nextCursor != 0 ? nextCursor : groups.back().version,
                                    .verTime = groups.back().version * 1000};
+    response.walScanIncomplete = archiveIncomplete;
     // META_ONLY carries metadata without data rows or slice indexes, matching the reader wire format.
     if (pendingSends_[index].pullType == STRIGGER_PULL_WAL_META_NEW) {
       response.indexHash = nullptr;
       response.dataBlock = nullptr;
+    } else if (pendingSends_[index].pullType == STRIGGER_PULL_WAL_DATA_NEW) {
+      response.metaBlock = nullptr;
     }
     int32_t            len = tSerializeSStreamWalDataResponse(nullptr, 0, &response);
     void*              pPayload = len > 0 ? rpcMallocCont(len) : nullptr;
@@ -7473,6 +7499,423 @@ TEST(StreamWalMetadataValidation, NoDataRequiresCompleteScalars) {
       }
     }
   }
+}
+
+class ScopedWalCheckpointClock {
+ public:
+  ScopedWalCheckpointClock() = default;
+  ~ScopedWalCheckpointClock() { stTriggerTestSetClock(nullptr, nullptr); }
+  ScopedWalCheckpointClock(const ScopedWalCheckpointClock&) = delete;
+  ScopedWalCheckpointClock& operator=(const ScopedWalCheckpointClock&) = delete;
+
+  void set(int64_t now) {
+    wallNs = now;
+    stTriggerTestSetClock(&wallNs, &wallNs);
+  }
+
+  void set(int64_t wall, int64_t mono) {
+    wallNs = wall;
+    monoNs_ = mono;
+    stTriggerTestSetClock(&wallNs, &monoNs_);
+  }
+
+  int64_t wallNs = 0;
+
+ private:
+  int64_t monoNs_ = 0;
+};
+
+TEST(StreamWalMetadataValidation, ArchiveEmptyPageRepollsSingleReaderBeforeBatchCompletes) {
+  for (bool separateData : {true, false}) {
+    SCOPED_TRACE(separateData);
+    RealtimePipelineHarness harness;
+    if (separateData) harness.setDeployWatermark(10);
+    ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                             STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 1));
+    ASSERT_TRUE(harness.start());
+    const int64_t reader = RealtimePipelineHarness::kReaderTaskId;
+    ASSERT_TRUE(harness.feedLastTsForReader(reader, 1000));
+    const auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+    ASSERT_NE(nullptr, progress);
+    const auto type = separateData ? STRIGGER_PULL_WAL_META_NEW : STRIGGER_PULL_WAL_META_DATA_NEW;
+    ScopedWalCheckpointClock clock;
+    clock.set(taosGetTimestampNs(), taosGetMonoTimestampNs());
+    for (int64_t next : {4, 9}) {
+      int32_t index = harness.prepareMetadataResponse(separateData, reader);
+      ASSERT_GE(index, 0);
+      ASSERT_EQ(0, harness.processMetadataNoData(index, 3 * sizeof(int64_t), next, 1));
+      EXPECT_EQ(next, progress->lastScanVer);
+      EXPECT_EQ(next * 1000, progress->verTime);
+      EXPECT_EQ(next, separateData ? progress->pullReq.walMetaNewReq.lastVer
+                                   : progress->pullReq.walMetaDataNewReq.lastVer);
+      ASSERT_EQ(1, progress->pendingPulls);
+      EXPECT_EQ(1, harness.pendingPullCount(type));
+      EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+    }
+    int32_t index = harness.prepareMetadataResponse(separateData, reader);
+    ASSERT_GE(index, 0);
+    ASSERT_EQ(0, harness.processMetadataNoData(index, 2 * sizeof(int64_t), 9));
+    if (separateData) {
+      ASSERT_TRUE(harness.respondWalDataNoData(9));
+    }
+    EXPECT_EQ(0, harness.pendingPullCount(type));
+    EXPECT_TRUE(harness.context()->catchUp);
+    EXPECT_EQ(9, progress->doneVer);
+    EXPECT_EQ(0, harness.calcSendCount());
+  }
+}
+
+TEST(StreamWalMetadataValidation, ArchivePageWaitsForPeerInEitherResponseOrder) {
+  for (bool separateData : {true, false}) {
+    for (bool archiveFirst : {true, false}) {
+      SCOPED_TRACE(separateData);
+      SCOPED_TRACE(archiveFirst);
+      RealtimePipelineHarness harness;
+      if (separateData) harness.setDeployWatermark(10);
+      ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                               STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 2));
+      ASSERT_TRUE(harness.start());
+      const int64_t reader = RealtimePipelineHarness::kReaderTaskId;
+      ASSERT_TRUE(harness.feedLastTsForReader(reader, 1000));
+      ASSERT_TRUE(harness.feedLastTsForReader(reader + 1, 1000));
+      const auto type = separateData ? STRIGGER_PULL_WAL_META_NEW : STRIGGER_PULL_WAL_META_DATA_NEW;
+      for (bool archive : {archiveFirst, !archiveFirst}) {
+        const int32_t index = harness.prepareMetadataResponse(separateData, archive ? reader : reader + 1);
+        ASSERT_GE(index, 0);
+        ASSERT_EQ(0, harness.processMetadataNoData(index, (archive ? 3 : 2) * sizeof(int64_t), archive ? 4 : 2,
+                                                   archive ? 1 : 0));
+        if (archive == archiveFirst) ASSERT_EQ(1, harness.pendingPullCount(type));
+      }
+      if (separateData) {
+        ASSERT_EQ(0, harness.pendingPullCount(type));
+        ASSERT_TRUE(harness.respondWalDataNoData(4));
+        ASSERT_TRUE(harness.respondWalDataNoData(2));
+      }
+      ASSERT_EQ(2, harness.pendingPullCount(type));
+      EXPECT_FALSE(harness.context()->catchUp);
+      EXPECT_EQ(0, harness.context()->archiveRepollDeadlineNs);
+      const auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+      ASSERT_NE(nullptr, progress);
+      EXPECT_EQ(4, progress->doneVer);
+    }
+  }
+}
+
+TEST(StreamWalMetadataValidation, ArchiveReadAheadValidatesBeforeAdvancingSingleReader) {
+  for (bool separate : {false, true}) {
+    for (bool valid : {false, true}) {
+      RealtimePipelineHarness harness;
+      if (separate) harness.setDeployWatermark(10);
+      ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession));
+      ASSERT_TRUE(harness.start());
+      const int64_t reader = RealtimePipelineHarness::kReaderTaskId;
+      const auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+      ASSERT_NE(nullptr, progress);
+      const auto index = harness.prepareMetadataResponse(separate, reader);
+      ASSERT_GE(index, 0);
+      const int64_t before = progress->lastScanVer;
+      const int64_t time = progress->verTime;
+      const int32_t code = harness.respondArchivePages(separate, reader, {4, 8, valid ? 10 : 7});
+      EXPECT_EQ(valid ? 0 : TSDB_CODE_INVALID_MSG, code);
+      EXPECT_EQ(valid ? 10 : before, progress->lastScanVer);
+      EXPECT_EQ(valid ? 10000 : time, progress->verTime);
+      if (valid) {
+        EXPECT_EQ(1, progress->pendingPulls);
+      }
+    }
+  }
+}
+
+TEST(StreamWalMetadataValidation, ArchiveReadAheadUsesOnlyCommonPagesInEitherOrder) {
+  for (bool separate : {false, true}) {
+    for (bool fastFirst : {false, true}) {
+      SCOPED_TRACE(separate);
+      SCOPED_TRACE(fastFirst);
+      RealtimePipelineHarness harness;
+      if (separate) harness.setDeployWatermark(10);
+      ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                               STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 2));
+      ASSERT_TRUE(harness.start());
+      const int64_t a = RealtimePipelineHarness::kReaderTaskId;
+      const int64_t b = a + 1;
+      ASSERT_TRUE(harness.feedLastTsForReader(a, 1000));
+      ASSERT_TRUE(harness.feedLastTsForReader(b, 1000));
+      const auto* fast = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+      ASSERT_NE(nullptr, fast);
+      if (fastFirst) {
+        ASSERT_EQ(0, harness.respondArchivePages(separate, a, {4, 7, 12}));
+        EXPECT_EQ(4, fast->lastScanVer);
+      }
+      ASSERT_EQ(0, harness.respondArchivePages(separate, b, {6, 11}));
+      if (!fastFirst) ASSERT_EQ(0, harness.respondArchivePages(separate, a, {4, 7, 12}));
+      if (separate) {
+        ASSERT_TRUE(harness.respondWalDataNoData(7));
+        ASSERT_TRUE(harness.respondWalDataNoData(11));
+      }
+      // The next batch consumes A's prefetched third page locally, with B still pending.
+      EXPECT_EQ(7, fast->doneVer);
+      EXPECT_EQ(12, fast->lastScanVer);
+      EXPECT_EQ(12000, fast->verTime);
+      EXPECT_EQ(-1, harness.prepareMetadataResponse(separate, a));
+      ASSERT_EQ(0, harness.respondArchivePages(separate, b, {13}));
+      if (separate) {
+        ASSERT_TRUE(harness.respondWalDataNoData(12));
+        ASSERT_TRUE(harness.respondWalDataNoData(13));
+      }
+      EXPECT_EQ(12, fast->doneVer);
+      EXPECT_FALSE(harness.context()->catchUp);
+      EXPECT_EQ(0, harness.calcSendCount());
+    }
+  }
+}
+
+static void startArchiveVirtualCount(RealtimePipelineHarness& harness) {
+  harness.enableVirtualPeriodValueProjection();
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityCount, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 2));
+  auto* task = harness.task();
+  task->windowCount = 2;
+  task->placeHolderBitmap &= ~PLACE_HOLDER_PARTITION_ROWS;
+  ASSERT_TRUE(task->countStepForcesOrderedInput);
+  // Prebind the two value columns of one virtual table to different vgroups.
+  SSTriggerVirtTableInfo vt{};
+  vt.tbUid = 42;
+  vt.vgId = harness.reader(1)->nodeId;
+  vt.tbGids = taosArrayFromList(&vt.tbUid, 1, sizeof(vt.tbUid));
+  vt.pTrigColRefs = taosArrayInit(2, sizeof(SSTriggerTableColRef));
+  ASSERT_NE(nullptr, vt.tbGids);
+  ASSERT_NE(nullptr, vt.pTrigColRefs);
+  ASSERT_EQ(0, tSimpleHashPut(task->pVirtTableInfos, &vt.tbUid, sizeof(vt.tbUid), &vt, sizeof(vt)));
+  for (int i = 0; i < 2; ++i) {
+    SSTriggerOrigTableInfo source{};
+    source.tbUid = 1001 + i;
+    source.vgId = harness.reader(i)->nodeId;
+    source.pVtbUids = taosArrayFromList(&vt.tbUid, 1, sizeof(vt.tbUid));
+    ASSERT_NE(nullptr, source.pVtbUids);
+    ASSERT_EQ(0, tSimpleHashPut(task->pOrigTableInfos, &source.tbUid, sizeof(source.tbUid), &source, sizeof(source)));
+    SSTriggerTableColRef ref{};
+    ref.otbUid = source.tbUid;
+    ref.otbVgId = source.vgId;
+    ref.readerKey = stTriggerTaskInternalReaderDataKey(0, source.tbUid, source.vgId);
+    SSTriggerColMatch matches[2]{};
+    matches[1].otbSlotId = 1;
+    matches[1].vtbSlotId = static_cast<col_id_t>(i + 1);
+    ref.pNewColMatches = taosArrayFromList(matches, 2, sizeof(matches[0]));
+    ASSERT_NE(nullptr, ref.pNewColMatches);
+    ASSERT_NE(nullptr, taosArrayPush(vt.pTrigColRefs, &ref));
+  }
+  task->virTableInfoReady = true;
+  ASSERT_TRUE(harness.start());
+  const int64_t a = RealtimePipelineHarness::kReaderTaskId;
+  const int64_t b = a + 1;
+  ASSERT_TRUE(harness.feedLastTsForReader(a, 0, 1001));
+  ASSERT_TRUE(harness.feedLastTsForReader(b, 0, 1002));
+}
+
+TEST(StreamWalMetadataValidation, ArchivePageWaitsForVirtualRebindBeforeAdvancing) {
+  for (bool archiveFirst : {true, false}) {
+    SCOPED_TRACE(archiveFirst);
+    RealtimePipelineHarness harness;
+    ASSERT_NO_FATAL_FAILURE(startArchiveVirtualCount(harness));
+    const int64_t a = RealtimePipelineHarness::kReaderTaskId;
+    const int64_t b = a + 1;
+    if (!archiveFirst) ASSERT_EQ(0, harness.feedVirtualRebind(b, 42, 3));
+    ASSERT_EQ(0, harness.respondArchivePages(true, a, {4, 8}));
+    EXPECT_EQ(-1, harness.prepareMetadataResponse(true, a));
+    if (archiveFirst) ASSERT_EQ(0, harness.feedVirtualRebind(b, 42, 3));
+    ASSERT_EQ(2, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+    ASSERT_TRUE(harness.respondWalDataNoData(4));
+    ASSERT_TRUE(harness.respondWalDataNoData(3));
+    EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+    EXPECT_GT(harness.pendingPullCount(STRIGGER_PULL_VTABLE_INFO), 0);
+    const auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+    ASSERT_NE(nullptr, progress);
+    EXPECT_EQ(4, progress->lastScanVer);
+  }
+}
+
+TEST(StreamWalMetadataValidation, ArchiveReadAheadWaitsForRebindBehindPeerArchive) {
+  RealtimePipelineHarness harness;
+  ASSERT_NO_FATAL_FAILURE(startArchiveVirtualCount(harness));
+  const int64_t a = RealtimePipelineHarness::kReaderTaskId;
+  const int64_t b = a + 1;
+  ASSERT_EQ(0, harness.respondArchivePages(true, a, {4, 8}));
+  ASSERT_EQ(0, harness.respondArchivePages(true, b, {3}));
+  ASSERT_TRUE(harness.respondWalDataNoData(4));
+  ASSERT_TRUE(harness.respondWalDataNoData(3));
+
+  // A's next ordinary input belongs to the new binding. B announces it only on page two.
+  const auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+  ASSERT_NE(nullptr, progress);
+  EXPECT_EQ(4, progress->doneVer);
+  EXPECT_EQ(8, progress->lastScanVer);
+  EXPECT_EQ(-1, harness.prepareMetadataResponse(true, a));
+  ASSERT_EQ(0, harness.feedVirtualRebind(b, 42, 5));
+  ASSERT_TRUE(harness.respondWalDataNoData(8));
+  ASSERT_TRUE(harness.respondWalDataNoData(5));
+  EXPECT_GT(harness.pendingPullCount(STRIGGER_PULL_VTABLE_INFO), 0);
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  EXPECT_EQ(8, progress->lastScanVer);
+}
+
+TEST(StreamWalMetadataValidation, ArchivePageChecksIndirectRebindBeforeSourceAdvances) {
+  RealtimePipelineHarness harness;
+  ASSERT_NO_FATAL_FAILURE(startArchiveVirtualCount(harness));
+  const int64_t source = RealtimePipelineHarness::kReaderTaskId;
+  const int64_t root = source + 1;
+  ASSERT_EQ(0, harness.respondArchivePages(true, root, {4}));
+  ASSERT_EQ(0, harness.respondArchivePages(true, source, {3}));
+  ASSERT_TRUE(harness.respondWalDataNoData(3));
+  ASSERT_TRUE(harness.respondWalDataNoData(4));
+
+  // An intermediate table changed in another database. Only the root's periodic check can report it.
+  ASSERT_EQ(0, harness.feedVirtualRebind(root, 42, 4, TABLE_BLOCK_ADD_RECHECK));
+  ASSERT_EQ(0, harness.respondArchivePages(true, source, {6}));
+  ASSERT_TRUE(harness.respondWalDataNoData(6));
+  ASSERT_TRUE(harness.respondWalDataNoData(4));
+  EXPECT_GT(harness.pendingPullCount(STRIGGER_PULL_VTABLE_INFO), 0);
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  const auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+  ASSERT_NE(nullptr, progress);
+  EXPECT_EQ(6, progress->lastScanVer);
+}
+
+TEST(StreamWalMetadataValidation, ArchivePageKeepsVirtualCountGroupInOrder) {
+  RealtimePipelineHarness harness;
+  ASSERT_NO_FATAL_FAILURE(startArchiveVirtualCount(harness));
+  const int64_t a = RealtimePipelineHarness::kReaderTaskId;
+  const int64_t b = a + 1;
+  const PipelineWalGroup first = {1002, 1002, {10}, {1}, 2};
+  ASSERT_TRUE(harness.feedGroupsForReader(b, {first}, true));
+  ASSERT_EQ(0, harness.respondArchivePages(true, a, {4, 8}));
+  ASSERT_EQ(2, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+  ASSERT_TRUE(harness.respondWalDataNoData(4));
+  ASSERT_TRUE(harness.feedGroupsForReader(b, {first}));
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  // Only A could prefetch the second archive page. B still has a full page before timestamp 100.
+  const auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+  ASSERT_NE(nullptr, progress);
+  ASSERT_EQ(4, progress->doneVer);
+  ASSERT_EQ(8, progress->lastScanVer);
+  ASSERT_EQ(-1, harness.prepareMetadataResponse(true, a));
+  ASSERT_EQ(0, harness.respondArchivePages(true, b, {3}));
+  ASSERT_TRUE(harness.respondWalDataNoData(8));
+  ASSERT_TRUE(harness.respondWalDataNoData(3));
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  const PipelineWalGroup later = {1001, 1001, {200}, {3}, 9};
+  const PipelineWalGroup earlier = {1002, 1002, {100}, {2}, 4};
+  ASSERT_TRUE(harness.feedGroupsForReader(a, {later}));
+  ASSERT_TRUE(harness.feedGroupsForReader(b, {earlier}));
+  ASSERT_EQ(2, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+  ASSERT_TRUE(harness.feedGroupsForReader(a, {later}));
+  ASSERT_TRUE(harness.feedGroupsForReader(b, {earlier}));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  const auto* attempt = harness.calcAttempt(0);
+  ASSERT_NE(nullptr, attempt);
+  ASSERT_EQ(1, taosArrayGetSize(attempt->decoded.params));
+  const auto* param = static_cast<const SSTriggerCalcParam*>(taosArrayGet(attempt->decoded.params, 0));
+  ASSERT_NE(nullptr, param);
+  EXPECT_EQ(10, param->wstart);
+  EXPECT_EQ(100, param->wend);
+  auto* group = harness.group(42);
+  ASSERT_NE(nullptr, group);
+  ASSERT_EQ(1, group->windows.neles);
+  const auto* remaining = static_cast<const SSTriggerWindow*>(taosObjListGetHead(&group->windows));
+  ASSERT_NE(nullptr, remaining);
+  EXPECT_EQ(200, remaining->range.skey);
+  EXPECT_EQ(1, remaining->wrownum);
+}
+
+TEST(StreamWalMetadataValidation, ArchivePageFinishesPendingMetaBeforeLateInput) {
+  RealtimePipelineHarness harness;
+  harness.setDeployWatermark(10000);
+  harness.setDeployIgnoreDisorder(true);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityCount, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE));
+  harness.task()->windowCount = 2;
+  ASSERT_TRUE(harness.start());
+
+  // Each submit covers a single timestamp, so the requested versions reflect the exact watermark range.
+  auto submit = [](int64_t ver, TSKEY ts) { return PipelineWalGroup{42, 1001, {ts}, {1}, ver, false, 0, ts}; };
+  std::vector<PipelineWalGroup> rows;
+  rows.reserve(STREAM_RETURN_ROWS_NUM);
+  for (int64_t i = 1; i <= STREAM_RETURN_ROWS_NUM - 2; ++i) {
+    rows.push_back(submit(i, i));
+  }
+  const int64_t last = STREAM_RETURN_ROWS_NUM;
+  rows.push_back(submit(last - 1, 10000));
+  rows.push_back(submit(last, 100000));
+  ASSERT_TRUE(harness.feedVersionedRows(rows, last + 1));
+  ASSERT_EQ(STRIGGER_WAL_META_THEN_DATA, harness.context()->walMode);
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  ASSERT_EQ(0, harness.respondArchivePages(true, RealtimePipelineHarness::kReaderTaskId, {last + 2}));
+  ASSERT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+  ASSERT_NE(nullptr, harness.group());
+  EXPECT_EQ(90000, harness.group()->newThreshold);
+  const auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+  ASSERT_NE(nullptr, progress);
+  EXPECT_EQ(STREAM_RETURN_ROWS_NUM - 1, taosArrayGetSize(progress->pVersions));
+
+  rows.pop_back();  // 100s is above the watermark. Finish the first 2047 windows and leave 10s open.
+  ASSERT_TRUE(harness.feedVersionedRows(rows, last + 2));
+  for (int32_t i = 0; i < harness.calcAttemptCount(); ++i) {
+    ASSERT_EQ(0, harness.dispatchCalcAttempt(i, TSDB_CODE_SUCCESS));
+  }
+  const int32_t completed = harness.calcAttemptCount();
+  ASSERT_EQ(90000, harness.group()->oldThreshold);
+  ASSERT_TRUE(harness.feedVersionedRows({submit(last + 2, 50000)}, last + 3));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+  EXPECT_EQ(0, taosArrayGetSize(progress->pVersions));
+  ASSERT_TRUE(harness.respondWalDataNoData(last + 3));
+  ASSERT_EQ(completed, harness.calcAttemptCount());
+  ASSERT_TRUE(harness.context()->catchUp);
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_TRUE(harness.feedVersionedRows({submit(last + 3, 120000)}, last + 4));
+  ASSERT_EQ(1, taosArrayGetSize(progress->pVersions));
+  EXPECT_EQ(last, *static_cast<const int64_t*>(taosArrayGet(progress->pVersions, 0)));
+  ASSERT_TRUE(harness.feedVersionedRows({submit(last, 100000)}, last + 4));
+  ASSERT_EQ(completed + 1, harness.calcAttemptCount());
+  const auto* attempt = harness.calcAttempt(completed);
+  ASSERT_EQ(1, taosArrayGetSize(attempt->decoded.params));
+  const auto* window = static_cast<const SSTriggerCalcParam*>(taosArrayGet(attempt->decoded.params, 0));
+  ASSERT_NE(nullptr, window);
+  EXPECT_EQ(10000, window->wstart);
+  EXPECT_EQ(100000, window->wend);
+}
+
+TEST(StreamWalMetadataValidation, ArchiveRepollYieldsToNormalDataAndCheckpointProcessing) {
+  RealtimePipelineHarness harness;
+  harness.setDeployWatermark(10);
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession));
+  ASSERT_TRUE(harness.start());
+  int32_t index = harness.prepareMetadataResponse(true);
+  ASSERT_GE(index, 0);
+  const int64_t wall = taosGetTimestampNs();
+  const int64_t mono = taosGetMonoTimestampNs();
+  ScopedWalCheckpointClock clock;
+  clock.set(wall, mono);
+  ASSERT_EQ(0, harness.processMetadataNoData(index, 3 * sizeof(int64_t), 4, 1));
+  ASSERT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+  index = harness.prepareMetadataResponse(true);
+  ASSERT_GE(index, 0);
+  clock.set(wall, mono + NANOSECOND_PER_SEC);
+  ASSERT_EQ(0, harness.processMetadataNoData(index, 3 * sizeof(int64_t), 7, 1));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+  ASSERT_TRUE(harness.respondWalDataNoData(7));
+  const auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+  ASSERT_NE(nullptr, progress);
+  EXPECT_FALSE(harness.context()->catchUp);
+  EXPECT_EQ(7, progress->doneVer);
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  index = harness.prepareMetadataResponse(true);
+  ASSERT_GE(index, 0);
+  ASSERT_EQ(0, harness.processMetadataNoData(index, 3 * sizeof(int64_t), 10, 1));
+  EXPECT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
 }
 
 class StreamNestedRecoveryTest : public ::testing::Test {};
@@ -9876,30 +10319,6 @@ TEST(StreamCheckpointGenerationProbeTest, AllowsConcurrentHeapAllocations) {
 
   EXPECT_EQ(2000, completed.load());
 }
-
-class ScopedWalCheckpointClock {
- public:
-  ScopedWalCheckpointClock() = default;
-  ~ScopedWalCheckpointClock() { stTriggerTestSetClock(nullptr, nullptr); }
-  ScopedWalCheckpointClock(const ScopedWalCheckpointClock&) = delete;
-  ScopedWalCheckpointClock& operator=(const ScopedWalCheckpointClock&) = delete;
-
-  void set(int64_t now) {
-    wallNs = now;
-    stTriggerTestSetClock(&wallNs, &wallNs);
-  }
-
-  void set(int64_t wall, int64_t mono) {
-    wallNs = wall;
-    monoNs_ = mono;
-    stTriggerTestSetClock(&wallNs, &monoNs_);
-  }
-
-  int64_t wallNs = 0;
-
- private:
-  int64_t monoNs_ = 0;
-};
 
 static void startStateWalCheckpointTest(RealtimePipelineHarness& h, ScopedWalCheckpointClock& clock,
                                         bool lowLatency = true, int32_t runnerCount = 3) {
@@ -30727,6 +31146,57 @@ TEST_F(StreamNestedRealtimeTest, FreezesNonePolicyForCalcOnlyIdleAndResume) {
   EXPECT_EQ(TSDB_CODE_SUCCESS, tValidateSTriggerCalcRequestAncestorContext(pRequest, true));
 }
 
+TEST_F(StreamNestedRealtimeTest, ArchivePageObservesIdleBeforeResumingOnNewInput) {
+  ScopedStreamBatchRequestWait batchWait(10);
+  RealtimePipelineHarness      harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false,
+                           STRIGGER_EVENT_IDLE | STRIGGER_EVENT_RESUME, STRIGGER_EVENT_WINDOW_NONE, 0, 1, false, 1000));
+  ScopedWalCheckpointClock clock;
+  clock.set(NANOSECOND_PER_MSEC, NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedRows({1000}, {1}));
+  auto* group = harness.group();
+  ASSERT_NE(nullptr, group);
+  const int64_t due = 1001 * NANOSECOND_PER_MSEC;
+  // Use different wall and monotonic values to check that IDLE uses elapsed time.
+  clock.set(51 * NANOSECOND_PER_MSEC, due);
+  const int32_t index = harness.prepareMetadataResponse();
+  ASSERT_GE(index, 0);
+  ASSERT_EQ(0, harness.processMetadataNoData(index, 3 * sizeof(int64_t), 4, 1));
+  ASSERT_EQ(1, group->idleState);
+  ASSERT_EQ(1, listNEles(&group->pendingNestedEvents));
+  clock.set(52 * NANOSECOND_PER_MSEC, due + NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(harness.feedRows({1005}, {2}, 0, 5));
+  EXPECT_EQ(0, group->idleState);
+  EXPECT_EQ(2, listNEles(&group->pendingNestedEvents));
+}
+
+TEST_F(StreamNestedRealtimeTest, ArchivePageKeepsBoundaryWhenIdleExpiresWhileWaitingForPeer) {
+  ScopedStreamBatchRequestWait batchWait(10);
+  RealtimePipelineHarness      harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false,
+                           STRIGGER_EVENT_IDLE | STRIGGER_EVENT_RESUME, STRIGGER_EVENT_WINDOW_NONE, 0, 1, false, 1000,
+                           false, 2));
+  ScopedWalCheckpointClock clock;
+  clock.set(NANOSECOND_PER_MSEC, NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(harness.start());
+  const int64_t reader = RealtimePipelineHarness::kReaderTaskId;
+  ASSERT_TRUE(harness.feedLastTsForReader(reader, 1000));
+  ASSERT_TRUE(harness.feedLastTsForReader(reader + 1, 1000));
+  ASSERT_TRUE(harness.feedGroupsForReader(reader, {{42, 1001, {1000}, {1}, 2}}));
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(reader + 1));
+  ASSERT_NE(nullptr, harness.group(42));
+  clock.set(NANOSECOND_PER_SEC, NANOSECOND_PER_SEC);
+  const int32_t index = harness.prepareMetadataResponse(false, reader);
+  ASSERT_GE(index, 0);
+  ASSERT_EQ(0, harness.processMetadataNoData(index, 3 * sizeof(int64_t), 4, 1));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_DATA_NEW));
+  EXPECT_EQ(0, harness.group(42)->idleState);
+  clock.set(1001 * NANOSECOND_PER_MSEC, 1001 * NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(reader + 1));
+  EXPECT_EQ(1, harness.group(42)->idleState);
+}
+
 TEST_F(StreamNestedRealtimeTest, NestedIdleAndResumePullResponseTurnsSampleOneFrozenNow) {
   ScopedStreamBatchRequestWait batchWait(10);
   RealtimePipelineHarness      harness;
@@ -34531,10 +35001,9 @@ TEST_F(StreamNestedRealtimeTest, IgnoreDisorderUsesRangeAwareWalMode) {
 }
 
 TEST_F(StreamNestedRealtimeTest, KeepsSingleMaxDelayHeapNode) {
-  gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+  ScopedWalCheckpointClock clock;
+  clock.set(100 * NANOSECOND_PER_MSEC);
   RealtimePipelineHarness harness;
-  Stub                    clockStub;
-  clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
   ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedIntervalOverlap, false, STRIGGER_EVENT_WINDOW_CLOSE,
                            STRIGGER_EVENT_WINDOW_NONE, 1000));
   ASSERT_TRUE(harness.start());
@@ -34562,6 +35031,77 @@ TEST_F(StreamNestedRealtimeTest, KeepsSingleMaxDelayHeapNode) {
   EXPECT_EQ(INT64_C(1100000000), stWindowChainNextDelayDeadline(pSameGroup->pWindowChain));
   EXPECT_EQ(INT64_C(1100000000), pSameGroup->nextExecTime);
   EXPECT_EQ(0, harness.calcSendCount());
+}
+
+TEST_F(StreamNestedRealtimeTest, ArchivePagePreservesSplitDataRoundAcrossMaxDelay) {
+  RealtimePipelineHarness harness;
+  harness.setDeployWatermark(1000);
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityCount, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 3000));
+  harness.task()->windowCount = 2;
+  ScopedWalCheckpointClock clock;
+  clock.set(100 * NANOSECOND_PER_MSEC, NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedRangeAwareRows({1000, 2000}, {1, 2}, {1000}, {1}, 2000));
+  ASSERT_EQ(STRIGGER_WAL_META_THEN_DATA, harness.context()->walMode);
+  ASSERT_NE(nullptr, harness.group());
+  const int64_t deadline = harness.group()->nextExecTime;
+  ASSERT_EQ(3100 * NANOSECOND_PER_MSEC, deadline);
+  clock.set(deadline - NANOSECOND_PER_MSEC, 2 * NANOSECOND_PER_MSEC);
+  const int32_t index = harness.prepareMetadataResponse(true);
+  ASSERT_GE(index, 0);
+  ASSERT_EQ(0, harness.processMetadataNoData(index, 3 * sizeof(int64_t), 4, 1));
+  ASSERT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  clock.set(deadline, 3 * NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(harness.respondWalDataNoData(4));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  const auto* first = harness.calcAttempt(0);
+  ASSERT_NE(nullptr, first);
+  ASSERT_EQ(1, taosArrayGetSize(first->decoded.params));
+  const auto* partial = static_cast<const SSTriggerCalcParam*>(taosArrayGet(first->decoded.params, 0));
+  ASSERT_NE(nullptr, partial);
+  EXPECT_EQ(1, partial->wrownum);
+  EXPECT_EQ(deadline, partial->triggerTime);
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+  ASSERT_TRUE(harness.feedRows({3000}, {3}, 3000, 5));
+  ASSERT_TRUE(harness.feedRows({2000}, {2}, 2000, 2));
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  const auto* second = harness.calcAttempt(1);
+  ASSERT_NE(nullptr, second);
+  ASSERT_EQ(1, taosArrayGetSize(second->decoded.params));
+  const auto* closed = static_cast<const SSTriggerCalcParam*>(taosArrayGet(second->decoded.params, 0));
+  ASSERT_NE(nullptr, closed);
+  EXPECT_EQ(2, closed->wrownum);
+  EXPECT_EQ(2000, closed->wend);
+}
+
+TEST_F(StreamNestedRealtimeTest, ArchivePageDispatchesDueMaxDelayBeforeRepoll) {
+  RealtimePipelineHarness harness;
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedStateHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 1000, 1, false));
+  ScopedWalCheckpointClock clock;
+  clock.set(100 * NANOSECOND_PER_MSEC, NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedRows({1000}, {7}));
+  ASSERT_NE(nullptr, harness.group());
+  const int64_t deadline = harness.group()->nextExecTime;
+  ASSERT_EQ(1100 * NANOSECOND_PER_MSEC, deadline);
+  ASSERT_EQ(0, harness.calcAttemptCount());
+  clock.set(deadline, 2 * NANOSECOND_PER_MSEC);
+  const int32_t index = harness.prepareMetadataResponse();
+  ASSERT_GE(index, 0);
+  ASSERT_EQ(0, harness.processMetadataNoData(index, 3 * sizeof(int64_t), 4, 1));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  const auto* attempt = harness.calcAttempt(0);
+  ASSERT_NE(nullptr, attempt);
+  ASSERT_EQ(1, taosArrayGetSize(attempt->decoded.params));
+  const auto* param = static_cast<const SSTriggerCalcParam*>(taosArrayGet(attempt->decoded.params, 0));
+  ASSERT_NE(nullptr, param);
+  EXPECT_EQ(deadline, param->triggerTime);
 }
 
 TEST_F(StreamNestedRealtimeTest, StateHierarchyMaxDelayFiresAfterIdleWalPoll) {

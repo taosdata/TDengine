@@ -599,6 +599,7 @@ typedef struct SSTriggerWalProgress {
   int64_t                   doneVer;      // version already processed
   int64_t                   lastScanVer;  // version of the last committed record in previous scan
   int64_t                   verTime;      // commit time of the last commit record in previous scan
+  SStreamWalArchivePages    archivePages;  // current cursor and verified archive-only successors
   // Highest WAL version of a table-block row (virtual table add/retire) already applied by this
   // reader. The table block carries the WAL version of the record that produced the change, so it
   // shares the WAL timeline with savedVer, but it needs its own watermark: the WAL window ends at
@@ -1014,6 +1015,7 @@ struct SSTriggerRealtimeContext {
   bool                        catchUp;  // whether all readers have caught up the latest wal data
   bool                        continueToFetch;
   bool                        walScanIncomplete;  // archive skip budget exhausted on the current WAL page
+  int64_t                     archiveRepollDeadlineNs;  // monotonic, shared by the current reader batch
   SSTriggerVTablePatchContext patchContext;
   // Set when readers are added at runtime (e.g. calc readers deployed after the initial
   // binding publish). Their vnode-side task starts unbound and must receive SET_TABLE

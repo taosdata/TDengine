@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -1844,7 +1845,7 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
 
   void TearDown() override {
     stub_.reset(walFetchHead);
-    stub_.reset(walNextValidMsg);
+    stub_.reset(walNextStreamMsg);
     stub_.reset(walReaderSeekVer);
     stub_.reset(taosClockGetTime);
     blockDataDestroy(static_cast<SSDataBlock *>(reader_.metaBlock));
@@ -2115,11 +2116,19 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
     return code;
   }
 
-  static int32_t checkReadBeforeEnd(SWalReader *reader, bool meta) {
+  static int32_t checkReadBeforeEnd(SWalReader *reader, bool archiveOnly, bool *archive) {
     if (reader->curVersion >= 1) return TSDB_CODE_WAL_FILE_CORRUPTED;
-    active_->stub_.reset(walNextValidMsg);
-    int32_t code = walNextValidMsg(reader, meta);
-    active_->stub_.set(walNextValidMsg, checkReadBeforeEnd);
+    active_->stub_.reset(walNextStreamMsg);
+    int32_t code = walNextStreamMsg(reader, archiveOnly, archive);
+    active_->stub_.set(walNextStreamMsg, checkReadBeforeEnd);
+    return code;
+  }
+
+  static int32_t readWithOneMsElapsed(SWalReader *reader, bool archiveOnly, bool *archive) {
+    active_->stub_.reset(walNextStreamMsg);
+    int32_t code = walNextStreamMsg(reader, archiveOnly, archive);
+    active_->stub_.set(walNextStreamMsg, readWithOneMsElapsed);
+    active_->ingestUs_ += 1000;
     return code;
   }
 
@@ -2132,11 +2141,11 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
   }
 
   static int32_t failedHead(SWalReader *, int64_t) { return active_->headError_; }
-  static int32_t advanceAfterCaughtUp(SWalReader *reader, bool scanMeta) {
-    active_->stub_.reset(walNextValidMsg);
-    int32_t code = walNextValidMsg(reader, scanMeta);
+  static int32_t advanceAfterCaughtUp(SWalReader *reader, bool archiveOnly, bool *archive) {
+    active_->stub_.reset(walNextStreamMsg);
+    int32_t code = walNextStreamMsg(reader, archiveOnly, archive);
     if (code == TSDB_CODE_WAL_LOG_NOT_EXIST) walApplyVer(reader->pWal, 1);
-    active_->stub_.set(walNextValidMsg, advanceAfterCaughtUp);
+    active_->stub_.set(walNextStreamMsg, advanceAfterCaughtUp);
     return code;
   }
 
@@ -3220,6 +3229,77 @@ class VnodeStreamTimeAlignWalTest : public VnodeStreamWalRecoveryTest {
     response_.clear();
     return vnodeProcessStreamReaderMsg(&vnode_, &msg, nullptr);
   }
+
+  void expectRetiredArchiveProbe(ESTriggerPullType type) {
+    task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+    vnode_.pWal->cfg.segSize = 1;
+    std::vector<char> body(4 * 1024 * 1024, 0);
+    reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+    appendSubmitBody(0, body);
+    appendSubmitBody(1, body);
+    append(2, 101);
+    ingestUs_ = taosGetTimestampUs();
+    stub_.set(taosClockGetTime, ingestTime);
+    recycleAt_ = 2;
+    stub_.set(walFetchHead, fetchWithRetention);
+    SSTriggerPullRequestUnion page{};
+    page.base.type = type;
+    if (type == STRIGGER_PULL_WAL_META_NEW) page.walMetaNewReq.ctime = INT64_MAX;
+    page.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+    ASSERT_EQ(0, request(page));
+    EXPECT_EQ(2, headCalls_);
+    ASSERT_EQ(2, walGetFirstVer(vnode_.pWal));
+    ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+    int64_t values[3]{};
+    ASSERT_EQ(sizeof(values), response_.size());
+    memcpy(values, response_.data(), sizeof(values));
+    EXPECT_EQ(1, values[0]);
+    EXPECT_GT(values[1], 0);
+    EXPECT_EQ(1, values[2]);
+    if (type == STRIGGER_PULL_WAL_META_NEW) {
+      requestMeta(values[0], INT64_MAX, 0, 3, {2});
+      return;
+    }
+    page.walMetaDataNewReq.lastVer = values[0];
+    ASSERT_EQ(0, request(page));
+    ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+    ASSERT_EQ(2 * sizeof(int64_t), response_.size());
+    memcpy(&page.walMetaDataNewReq.lastVer, response_.data(), sizeof(int64_t));
+    ASSERT_EQ(2, page.walMetaDataNewReq.lastVer);
+    ASSERT_EQ(0, request(page));
+    ASSERT_EQ(0, gPullResponseCode);
+    ASSERT_NE(nullptr, reader_.metaBlock);
+    ASSERT_EQ(1, static_cast<SSDataBlock *>(reader_.metaBlock)->info.rows);
+  }
+
+  void expectArchivePage(int64_t first, int64_t next, bool incomplete, int32_t pages = 1) {
+    for (auto type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+      SCOPED_TRACE(type);
+      SSTriggerPullRequestUnion page{};
+      page.base.type = type;
+      page.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+      if (type == STRIGGER_PULL_WAL_META_NEW) {
+        page.walMetaNewReq.lastVer = first;
+        page.walMetaNewReq.ctime = INT64_MAX;
+      } else {
+        page.walMetaDataNewReq.lastVer = first;
+      }
+      ASSERT_EQ(0, request(page));
+      ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+      int64_t values[3] = {};
+      ASSERT_EQ((incomplete ? 3 : 2) * sizeof(int64_t) + (pages - 1) * 2 * sizeof(int64_t), response_.size());
+      memcpy(values, response_.data(), (incomplete ? 3 : 2) * sizeof(int64_t));
+      EXPECT_EQ(next, values[0]);
+      for (int32_t i = 1; i < pages; ++i) {
+        int64_t boundary[2] = {};
+        memcpy(boundary, response_.data() + (1 + 2 * i) * sizeof(int64_t), sizeof(boundary));
+        EXPECT_EQ(next + i, boundary[0]);
+        EXPECT_GT(boundary[1], 0);
+      }
+      EXPECT_GT(values[1], 0);
+      EXPECT_EQ(incomplete ? 1 : 0, values[2]);
+    }
+  }
 };
 
 TEST_F(VnodeStreamTimeAlignWalTest, ForeignSubmitsDeletesAndLaterRowsDoNotChangeTheFrozenPrefix) {
@@ -3581,10 +3661,302 @@ TEST_P(VnodeLocalWalLayoutTest, MixedPrecisionRowAndColumnSubmitsKeepPhysicalKey
 
 INSTANTIATE_TEST_SUITE_P(ReaderWidths, VnodeLocalWalLayoutTest, ::testing::Bool());
 
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveBudgetStopsBeforeLaterInput) {
+  task_.task.flags = STREAM_FLAG_TRIGGER_READER;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  appendSubmitBody(1, body);
+  append(2, 101);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  expectArchivePage(0, 1, true);
+  expectArchivePage(1, 2, true);
+
+  // The extension can combine both archive records, but cannot consume the first live input.
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  expectArchivePage(0, 1, true, 2);
+  requestMeta(2, INT64_MAX, 0, 3, {2});
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveReadAheadRequiresNoPeriodicVtableCheck) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 3; ++ver) appendSubmitBody(ver, body);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+
+  SStreamVTableInfoCache cache{};
+  ASSERT_EQ(0, streamVTableInfoCacheInit(&cache));
+  reader_.vtbCache = &cache;
+  expectArchivePage(0, 1, true, 3);
+  // The check is throttled now, but may become due before the next logical page.
+  cache.valid = true;
+  cache.lastCheckMs = taosGetTimestampMs();
+  expectArchivePage(0, 1, true);
+  cache.lastCheckMs = 0;
+  expectArchivePage(1, 2, true);
+  EXPECT_GT(cache.lastCheckMs, 0);
+  reader_.vtbCache = nullptr;
+  streamVTableInfoCacheDestroy(&cache);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveProbePropagatesRetainedReadErrors) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  appendSubmitBody(1, body);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  stub_.set(walNextStreamMsg, checkReadBeforeEnd);
+  for (auto type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+    SSTriggerPullRequestUnion page{};
+    page.base.type = type;
+    page.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+    if (type == STRIGGER_PULL_WAL_META_NEW) page.walMetaNewReq.ctime = INT64_MAX;
+    EXPECT_EQ(TSDB_CODE_WAL_FILE_CORRUPTED, request(page));
+  }
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveProbeReturnsCompletedMetaPageWhenNextSegmentIsRetired) {
+  expectRetiredArchiveProbe(STRIGGER_PULL_WAL_META_NEW);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveProbeReturnsCompletedCombinedPageWhenNextSegmentIsRetired) {
+  expectRetiredArchiveProbe(STRIGGER_PULL_WAL_META_DATA_NEW);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveBudgetYieldsAtFourMiBOnFastReadsAndMixedPages) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(2 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  appendSubmitBody(1, body);
+  append(2, 101);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  expectArchivePage(0, 2, true);
+  requestMeta(2, INT64_MAX, 0, 3, {2});
+
+  // The combined reader revisits the same versions to materialize live rows on a mixed page.
+  appendSubmitBody(3, body);
+  appendSubmitBody(4, body);
+  SSTriggerPullRequestUnion mixed{};
+  mixed.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+  mixed.walMetaDataNewReq.lastVer = 2;
+  ASSERT_EQ(0, request(mixed));
+  ASSERT_EQ(0, gPullResponseCode);
+  SSDataBlock        meta{}, data{};
+  SSTriggerWalNewRsp rsp{};
+  rsp.metaBlock = &meta;
+  rsp.dataBlock = &data;
+  SArray *slices = taosArrayInit(1, 3 * sizeof(int64_t));
+  ASSERT_NE(nullptr, slices);
+  EXPECT_EQ(0, tDeserializeSStreamWalDataResponse(response_.data(), response_.size(), &rsp, slices));
+  EXPECT_EQ(5, rsp.ver);
+  EXPECT_TRUE(rsp.walScanIncomplete);
+  EXPECT_EQ(1, meta.info.rows);
+  EXPECT_EQ(1, data.info.rows);
+  blockDataFreeRes(&meta);
+  blockDataFreeRes(&data);
+  taosArrayDestroy(slices);
+  taosArrayDestroy(rsp.groupInfos);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, StrictReplayDoesNotRereadRetiredArchivePrefix) {
+  vnode_.pWal->cfg.segSize = 1;
+  std::vector<char> body(64 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  appendSubmitBody(1, body);
+  append(2, 101);
+  recycleAt_ = 4;  // Retire versions 0 and 1 on the first read of the data pass.
+  stub_.set(walFetchHead, fetchWithRetention);
+  SSTriggerPullRequestUnion page{};
+  page.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+  page.walMetaDataNewReq.requireAllVersions = true;
+  ASSERT_EQ(0, request(page));
+  ASSERT_EQ(0, gPullResponseCode);
+  ASSERT_EQ(4, headCalls_);
+  ASSERT_EQ(2, walGetFirstVer(vnode_.pWal));
+  SSDataBlock        meta{}, data{};
+  SSTriggerWalNewRsp rsp{};
+  rsp.metaBlock = &meta;
+  rsp.dataBlock = &data;
+  SArray *slices = taosArrayInit(1, 3 * sizeof(int64_t));
+  ASSERT_NE(nullptr, slices);
+  EXPECT_EQ(0, tDeserializeSStreamWalDataResponse(response_.data(), response_.size(), &rsp, slices));
+  EXPECT_EQ(3, rsp.ver);
+  EXPECT_EQ(1, meta.info.rows);
+  EXPECT_EQ(1, data.info.rows);
+  EXPECT_EQ(1, taosArrayGetSize(slices));
+  blockDataFreeRes(&meta);
+  blockDataFreeRes(&data);
+  taosArrayDestroy(slices);
+  taosArrayDestroy(rsp.groupInfos);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, StrictReplayStillFailsWhenLiveInputIsRetired) {
+  vnode_.pWal->cfg.segSize = 1;
+  std::vector<char> body(64 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  append(1, 101);
+  append(2, 101);
+  recycleAt_ = 4;
+  stub_.set(walFetchHead, fetchWithRetention);
+  SSTriggerPullRequestUnion page{};
+  page.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+  page.walMetaDataNewReq.requireAllVersions = true;
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, request(page));
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, gPullResponseCode);
+  EXPECT_EQ(2, walGetFirstVer(vnode_.pWal));
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveBudgetResetsPerPollAndConsumesCrossingRecord) {
+  std::vector<char> body(3 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 5; ++ver) appendSubmitBody(ver, body);
+  expectArchivePage(0, 2, true);
+  expectArchivePage(2, 4, true);
+  expectArchivePage(4, 5, false);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveBudgetExtendsUntilTimeOrByteLimitAndResetsPerPoll) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  vnode_.pWal->cfg.segSize = 96 * 1024 * 1024;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 18; ++ver) appendSubmitBody(ver, body);
+
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  stub_.set(walNextStreamMsg, readWithOneMsElapsed);
+  expectArchivePage(0, 1, true, 2);  // 8 MiB in 2 ms
+  expectArchivePage(2, 3, true, 2);
+  stub_.reset(walNextStreamMsg);
+  expectArchivePage(0, 1, true, 16);  // 64 MiB even if the clock never advances
+  expectArchivePage(16, 17, true, 2);
+  expectArchivePage(18, 18, false);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveReadAheadPreservesPartialPageBeforeLiveInput) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(3 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 3; ++ver) appendSubmitBody(ver, body);
+  append(3, 101);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  // The first two records finish one page. The third belongs to the page containing the live row.
+  expectArchivePage(0, 2, true);
+  requestMeta(2, INT64_MAX, 0, 4, {3});
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, FullyReadArchiveBodiesKeepFourMiBBudget) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  vnode_.pWal->cfg.segSize = 8 * 1024 * 1024;
+  std::vector<char> body(32 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 129; ++ver) appendSubmitBody(ver, body);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  expectArchivePage(0, 128, true);
+  expectArchivePage(128, 129, false);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveReadAheadKeepsBoundedRequestsOnOriginalPages) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  appendSubmitBody(0, body);
+  const int64_t cutoffNs = ingestUs_ * 1000;
+  ++ingestUs_;
+  appendSubmitBody(1, body);
+  SSTriggerPullRequestUnion cutoff{};
+  cutoff.base.type = STRIGGER_PULL_WAL_META_NEW;
+  cutoff.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+  cutoff.walMetaNewReq.ctime = cutoffNs;
+  ASSERT_EQ(0, request(cutoff));
+  ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+  ASSERT_EQ(3 * sizeof(int64_t), response_.size());
+  int64_t cursor = 0;
+  memcpy(&cursor, response_.data(), sizeof(cursor));
+  EXPECT_EQ(1, cursor);
+  requestMeta(1, cutoffNs, TSDB_CODE_STREAM_NO_DATA, 1, {});
+
+  stub_.set(walNextStreamMsg, checkReadBeforeEnd);
+  SSTriggerPullRequestUnion page{};
+  page.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+  page.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+  page.walMetaDataNewReq.endVer = 1;
+  ASSERT_EQ(0, request(page));
+  ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+  ASSERT_EQ(3 * sizeof(int64_t), response_.size());
+  int64_t next = 0;
+  memcpy(&next, response_.data(), sizeof(next));
+  EXPECT_EQ(1, next);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, ArchiveProbeSkipsTxnPayloadAndPreservesOrdinarySubmit) {
+  vnode_.pWal->cfg.segSize = 16 * 1024 * 1024;
+  std::vector<char> body(5 * 1024 * 1024, 'x');
+  auto *submit = reinterpret_cast<SSubmitReq2Msg *>(body.data());
+  submit->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  SWalSyncInfo sync = {};
+  ASSERT_EQ(0, walAppendLog(vnode_.pWal, 0, TDMT_VND_SUBMIT, sync, body.data(), body.size(), 42, nullptr));
+  submit->version = htobe64(1);
+  appendSubmitBody(1, body);
+  std::unique_ptr<SWalReader, decltype(&walCloseReader)> reader(walOpenReader(vnode_.pWal, 0), walCloseReader);
+  ASSERT_NE(nullptr, reader.get());
+  ASSERT_EQ(0, walReaderSeekVer(reader.get(), 0));
+  bool archive = false;
+  ASSERT_EQ(0, walNextStreamMsg(reader.get(), false, &archive));
+  EXPECT_TRUE(archive);
+  EXPECT_EQ(1, reader->curVersion);
+  EXPECT_LT(reader->capacity, static_cast<int64_t>(body.size()));
+  ASSERT_EQ(0, walNextStreamMsg(reader.get(), true, &archive));
+  ASSERT_FALSE(archive);
+  EXPECT_EQ(1, reader->curVersion);
+  EXPECT_LT(reader->capacity, static_cast<int64_t>(body.size()));
+  ASSERT_EQ(0, walFetchBody(reader.get()));
+  EXPECT_EQ(2, reader->curVersion);
+  EXPECT_EQ(0, memcmp(walContBody(&reader->pHead->head), body.data(), body.size()));
+  ASSERT_EQ(0, walReaderSeekVer(reader.get(), 1));
+  ASSERT_EQ(0, walNextStreamMsg(reader.get(), false, &archive));
+  ASSERT_FALSE(archive);
+  EXPECT_EQ(2, reader->curVersion);
+  EXPECT_EQ(0, memcmp(walContBody(&reader->pHead->head), body.data(), body.size()));
+  // Other WAL consumers still get the original archive payload.
+  ASSERT_EQ(0, walReaderSeekVer(reader.get(), 0));
+  ASSERT_EQ(0, walNextValidMsg(reader.get(), false));
+  EXPECT_EQ(42, walContTxnId(&reader->pHead->head));
+  EXPECT_TRUE(walIsArchiveSubmit(&reader->pHead->head));
+  EXPECT_EQ('x', walContBody(&reader->pHead->head)[body.size() - 1]);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, TruncatedArchiveDoesNotAdvanceCursor) {
+  std::vector<char> body(1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  ASSERT_EQ(0, taosFtruncateFile(vnode_.pWal->pLogFile, sizeof(SWalCkHead) + body.size() - 1));
+  std::unique_ptr<SWalReader, decltype(&walCloseReader)> reader(walOpenReader(vnode_.pWal, 0), walCloseReader);
+  ASSERT_NE(nullptr, reader.get());
+  ASSERT_EQ(0, walReaderSeekVer(reader.get(), 0));
+  bool archive = false;
+  EXPECT_EQ(TSDB_CODE_WAL_FILE_CORRUPTED, walNextStreamMsg(reader.get(), false, &archive));
+  EXPECT_FALSE(archive);
+  EXPECT_EQ(0, reader->curVersion);
+}
+
 TEST_F(VnodeStreamTimeAlignWalTest, BoundedBodyNeverReadsTheNextRecord) {
   append(0, 101);
   append(1, 101);
-  stub_.set(walNextValidMsg, checkReadBeforeEnd);
+  stub_.set(walNextStreamMsg, checkReadBeforeEnd);
   SSTriggerPullRequestUnion page{};
   page.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
   page.walMetaDataNewReq.lastVer = 0;
@@ -3856,9 +4228,9 @@ TEST_F(VnodeStreamWalRecoveryTest, MetaAppliedVersionAdvanceAfterCaughtUpDoesNot
   append(0);
   append(1);
   vnode_.pWal->vers.appliedVer = 0;
-  stub_.set(walNextValidMsg, advanceAfterCaughtUp);
+  stub_.set(walNextStreamMsg, advanceAfterCaughtUp);
   requestMeta(0, INT64_MAX, 0, 1, {0});
-  stub_.reset(walNextValidMsg);
+  stub_.reset(walNextStreamMsg);
   walApplyVer(vnode_.pWal, 1);
   requestMeta(1, INT64_MAX, 0, 2, {1});
 }
