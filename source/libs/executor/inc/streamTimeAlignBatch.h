@@ -57,6 +57,9 @@ bool virtualScanTimeAlignBatchHasCarry(const SOperatorInfo* pOperator);
 uint64_t virtualScanTimeAlignBatchCarryPeak(const SOperatorInfo* pOperator);
 
 bool streamTimeAlignBatchPlanEligible(SExecTaskInfo* pTaskInfo);
+// Validates the per-request binding after the static plan check. A virtual
+// supertable is reusable only when this request is fixed to one tbname child.
+bool streamTimeAlignBatchRequestEligible(const SExecTaskInfo* pTaskInfo);
 
 // The returned view borrows all original parameter payloads. *ppParams owns
 // only the temporary array and its synthetic final envelope element.
