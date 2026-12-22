@@ -66,6 +66,12 @@ static void mmProcessRpcMsg(SQueueInfo *pInfo, SRpcMsg *pMsg) {
   dGTrace("msg:%p, get from mnode queue, type:%s", pMsg, TMSG_INFO(pMsg->msgType));
 
   int32_t code = mndProcessRpcMsg(pMsg, pInfo);
+  if (pMsg->msgType == TDMT_MND_STREAM_HANDOFF_UNDO) {
+    int32_t saved = terrno;
+    int32_t ret = mndTrackReloadUndo(pMgmt->pMnode, trace->msgId, false);
+    if (ret) dGWarn("failed to release queued reload undo: %s", tstrerror(ret));
+    terrno = saved;
+  }
 
   if (pInfo->timestamp != 0) {
     int64_t cost = taosGetTimestampUs() - pInfo->timestamp;
@@ -223,7 +229,14 @@ static inline int32_t mmPutMsgToWorker(SMnodeMgmt *pMgmt, SSingleWorker *pWorker
     else{
       dGTrace("msg:%p, put into %s queue, type:%s", pMsg, pWorker->name, TMSG_INFO(pMsg->msgType));
     }
-    code = taosWriteQitem(pWorker->queue, pMsg);
+    // Mark before publishing the queue item. The worker may finish and free pMsg immediately.
+    bool    undo = pMsg->msgType == TDMT_MND_STREAM_HANDOFF_UNDO;
+    int64_t msgId = trace->msgId;
+    if (undo) code = mndTrackReloadUndo(pMgmt->pMnode, msgId, true);
+    if (!code) {
+      code = taosWriteQitem(pWorker->queue, pMsg);
+      if (code && undo) TAOS_UNUSED(mndTrackReloadUndo(pMgmt->pMnode, msgId, false));
+    }
     mmRelease(pMgmt);
     return code;
   } else {
@@ -233,12 +246,19 @@ static inline int32_t mmPutMsgToWorker(SMnodeMgmt *pMgmt, SSingleWorker *pWorker
   }
 }
 
+// Only requests may wait for remote Trigger work. Replies and Raft proposals stay on mnode-write.
+static SSingleWorker *mmSelectWriteWorker(SMnodeMgmt *pMgmt, const SRpcMsg *pMsg) {
+  if (pMsg->msgType == TDMT_MND_STREAM_HANDOFF || pMsg->msgType == TDMT_MND_STREAM_HANDOFF_UNDO)
+    return &pMgmt->handoffWorker;
+  return &pMgmt->writeWorker;
+}
+
 int32_t mmPutMsgToWriteQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg) {
   pMsg->xnodeTaskCheckVersion = 0;
   pMsg->xnodeTaskCheckDeadline = 0;
   pMsg->xnodeTaskCheckId = 0;
   pMsg->xnodeTaskCheckAttempts = 0;
-  return mmPutMsgToWorker(pMgmt, &pMgmt->writeWorker, pMsg);
+  return mmPutMsgToWorker(pMgmt, mmSelectWriteWorker(pMgmt, pMsg), pMsg);
 }
 
 int32_t mmPutMsgToXnodeCallQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg) {
@@ -340,7 +360,7 @@ int32_t mmPutMsgToQueue(SMnodeMgmt *pMgmt, EQueueType qtype, SRpcMsg *pRpc) {
   SSingleWorker *pWorker = NULL;
   switch (qtype) {
     case WRITE_QUEUE:
-      pWorker = &pMgmt->writeWorker;
+      pWorker = mmSelectWriteWorker(pMgmt, pRpc);
       break;
     case XNODE_TASK_CHECK_QUEUE:
       pWorker = &pMgmt->xnodeTaskCheckWorker;
@@ -683,6 +703,19 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
   if (pMgmt->xnodeWriteQueue == NULL) return terrno;
   taosQueueSetFreeFp(pMgmt->xnodeWriteQueue, mmCancelXnodeWrite);
 
+  SSingleWorkerCfg handoffCfg = {
+      .min = 1,
+      .max = 1,
+      .name = "mnode-handoff",
+      .fp = (FItem)mmProcessRpcMsg,
+      .param = pMgmt,
+  };
+  if ((code = tSingleWorkerInit(&pMgmt->handoffWorker, &handoffCfg)) != 0) {
+    dError("failed to start mnode-handoff worker since %s", tstrerror(code));
+    return code;
+  }
+  taosQueueSetFreeFp(pMgmt->handoffWorker.queue, mmFreeRpcQitem);
+
   SSingleWorkerCfg xnodeCallCfg = {
       .min = 1,
       .max = 1,
@@ -791,6 +824,7 @@ void mmStopWorker(SMnodeMgmt *pMgmt) {
   tSingleWorkerCleanup(&pMgmt->queryWorker);
   tSingleWorkerCleanup(&pMgmt->mqueryWorker);
   tSingleWorkerCleanup(&pMgmt->fetchWorker);
+  tSingleWorkerCleanup(&pMgmt->handoffWorker);
   tSingleWorkerCleanup(&pMgmt->readWorker);
   tSingleWorkerCleanup(&pMgmt->statusWorker);
   tSingleWorkerCleanup(&pMgmt->xnodeCallWorker);

@@ -3189,7 +3189,7 @@ int32_t tDeserializeStreamReloadProbe(const void* buf, int32_t len, SStreamReloa
   if (!code) code = tDecodeI32(&dec, &probe->transaction);
   if (!code) code = tDecodeI32(&dec, &probe->version);
   if (!code && (!tDecodeIsEnd(&dec) || !probe->streamId || !probe->taskId || probe->mode < STREAM_RELOAD_OBSERVE ||
-                probe->mode > STREAM_RELOAD_VERIFY_START))
+                probe->mode > STREAM_RELOAD_VERIFY_CANDIDATE_STOP))
     code = TSDB_CODE_INVALID_MSG;
   tDecoderClear(&dec);
   return code;
