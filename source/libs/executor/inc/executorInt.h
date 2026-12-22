@@ -786,6 +786,11 @@ typedef struct SIndefRowsWindowState {
   SResultRow*  pRow;     // persistent function state for this logical window
   SList*       pSealedBlocks;  // SList<SSDataBlock*> - completed full blocks
   SSDataBlock* pCurBlock;      // block currently being filled
+  // Source row slices aligned with pSealedBlocks/pCurBlock; only kept when the
+  // projection contains nested window pseudo-columns that must be re-evaluated
+  // once the final window range is known.
+  SList*       pSealedSrcBlocks;
+  SSDataBlock* pCurSrcBlock;
 } SIndefRowsWindowState;
 
 typedef struct SIndefRowsStateKey {
@@ -801,6 +806,7 @@ typedef struct SIndefRowsRuntime {
   SSDataBlock*           pTmpBlock;       // reusable temp block for one segment copy
   int32_t                blockCapacity;   // max rows per output block
   SExprSupp              projSupp;        // projection expressions for pure raw-col/scalar window queries
+  SArray*                pRecomputeExprIdx;  // projection exprs with nested window pseudo-columns (int32_t indexes)
 } SIndefRowsRuntime;
 
 typedef struct SIntervalAggOperatorInfo {
@@ -1198,7 +1204,7 @@ int32_t projectApplyFunctions(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBloc
 int32_t projectApplyFunctionsWithSelect(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock,
                                         SqlFunctionCtx* pCtx, int32_t numOfOutput, SArray* pPseudoList,
                                         const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
-                                        SExecTaskInfo* pTaskInfo);
+                                        SExecTaskInfo* pTaskInfo, const SArray* pSkipExprIdx);
 
 int32_t setInputDataBlock(SExprSupp* pExprSupp, SSDataBlock* pBlock, int32_t order, int32_t scanFlag,
                           bool createDummyCol);

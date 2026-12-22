@@ -1513,6 +1513,19 @@ static void cleanupIndefRowsResultRow(SOperatorInfo* pOperator, SResultRow* pRow
   }
 }
 
+static void destroyIndefRowsBlockList(SList** ppList) {
+  if (NULL == ppList || NULL == *ppList) {
+    return;
+  }
+  SListNode* pNode = NULL;
+  while ((pNode = tdListPopHead(*ppList)) != NULL) {
+    SSDataBlock* pBlock = *(SSDataBlock**)pNode->data;
+    blockDataDestroy(pBlock);
+    taosMemoryFree(pNode);
+  }
+  *ppList = tdListFree(*ppList);
+}
+
 static void destroyIndefRowsWindowState(SOperatorInfo* pOperator, SIndefRowsWindowState* pState) {
   if (NULL == pState) {
     return;
@@ -1521,17 +1534,11 @@ static void destroyIndefRowsWindowState(SOperatorInfo* pOperator, SIndefRowsWind
   cleanupIndefRowsResultRow(pOperator, pState->pRow);
   taosMemoryFreeClear(pState->pRow);
 
-  if (pState->pSealedBlocks != NULL) {
-    SListNode* pNode = NULL;
-    while ((pNode = tdListPopHead(pState->pSealedBlocks)) != NULL) {
-      SSDataBlock* pBlock = *(SSDataBlock**)pNode->data;
-      blockDataDestroy(pBlock);
-      taosMemoryFree(pNode);
-    }
-    pState->pSealedBlocks = tdListFree(pState->pSealedBlocks);
-  }
+  destroyIndefRowsBlockList(&pState->pSealedBlocks);
+  destroyIndefRowsBlockList(&pState->pSealedSrcBlocks);
 
   blockDataDestroy(pState->pCurBlock);
+  blockDataDestroy(pState->pCurSrcBlock);
   taosMemoryFreeClear(pState);
 }
 
@@ -1563,6 +1570,11 @@ static int32_t createIndefRowsWindowState(SIndefRowsRuntime* pRuntime, SSDataBlo
   pState->pSealedBlocks = tdListNew(POINTER_BYTES);
   QUERY_CHECK_NULL(pState->pSealedBlocks, code, lino, _return, terrno);
 
+  if (pRuntime->pRecomputeExprIdx != NULL) {
+    pState->pSealedSrcBlocks = tdListNew(POINTER_BYTES);
+    QUERY_CHECK_NULL(pState->pSealedSrcBlocks, code, lino, _return, terrno);
+  }
+
   code = createOneDataBlock(pResultTemplate, false, &pState->pCurBlock);
   QUERY_CHECK_CODE(code, lino, _return);
 
@@ -1581,7 +1593,9 @@ _return:
   if (NULL != pState) {
     taosMemoryFree(pState->pRow);
     pState->pSealedBlocks = tdListFree(pState->pSealedBlocks);
+    pState->pSealedSrcBlocks = tdListFree(pState->pSealedSrcBlocks);
     blockDataDestroy(pState->pCurBlock);
+    blockDataDestroy(pState->pCurSrcBlock);
     taosMemoryFree(pState);
   }
 
@@ -1589,6 +1603,174 @@ _return:
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
 
+  return code;
+}
+
+static bool isWindowTimePseudoFunc(const SFunctionNode* pFunc) {
+  if (NULL == pFunc) {
+    return false;
+  }
+  return FUNCTION_TYPE_WSTART == pFunc->funcType || FUNCTION_TYPE_WEND == pFunc->funcType ||
+         FUNCTION_TYPE_WDURATION == pFunc->funcType;
+}
+
+static SNode* getIndefRowsScalarExprRoot(const SExprInfo* pExpr, bool* pIsScalarExpr) {
+  if (NULL == pIsScalarExpr) {
+    return NULL;
+  }
+  *pIsScalarExpr = false;
+  if (NULL == pExpr || NULL == pExpr->pExpr) {
+    return NULL;
+  }
+
+  tExprNode* pTe = pExpr->pExpr;
+  if (QUERY_NODE_OPERATOR == pTe->nodeType) {
+    *pIsScalarExpr = true;
+    return pTe->_optrRoot.pRootNode;
+  }
+  if (QUERY_NODE_FUNCTION == pTe->nodeType && fmIsScalarFunc(pTe->_function.functionId)) {
+    *pIsScalarExpr = true;
+    return (SNode*)pTe->_function.pFunctNode;
+  }
+  return NULL;
+}
+
+typedef struct SWinPseudoScanCtx {
+  SNode* pRoot;
+  bool   found;
+} SWinPseudoScanCtx;
+
+static EDealRes scanNestedWinPseudoColumn(SNode* pNode, void* pCtx) {
+  SWinPseudoScanCtx* pScan = (SWinPseudoScanCtx*)pCtx;
+  if (pNode == pScan->pRoot) {
+    return DEAL_RES_CONTINUE;
+  }
+  if (QUERY_NODE_FUNCTION == nodeType(pNode) && isWindowTimePseudoFunc((const SFunctionNode*)pNode)) {
+    pScan->found = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+// A projection expression such as cast(_wend as bigint) or TIMEDIFF(_wend, _wstart)
+// carries a window pseudo column inside a scalar expression tree. The scalar engine
+// evaluates those nodes itself, so the IndefRows path must (1) feed the window range
+// to scalar execution and (2) re-evaluate the result once the final window range is
+// known (dynamic windows may still grow while rows are being appended).
+static int32_t collectIndefRowsRecomputeExprs(SIndefRowsRuntime* pRuntime) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+  SExprSupp* pSupp = &pRuntime->projSupp;
+  if (pSupp->numOfExprs <= 0 || pSupp->pExprInfo == NULL) {
+    return code;
+  }
+
+  SArray* pExprIdx = taosArrayInit(4, sizeof(int32_t));
+  QUERY_CHECK_NULL(pExprIdx, code, lino, _return, terrno);
+  for (int32_t i = 0; i < pSupp->numOfExprs; ++i) {
+    bool   isScalar = false;
+    SNode* pRoot = getIndefRowsScalarExprRoot(&pSupp->pExprInfo[i], &isScalar);
+    if (!isScalar || NULL == pRoot) {
+      continue;
+    }
+    SWinPseudoScanCtx scan = {.pRoot = pRoot, .found = false};
+    nodesWalkExpr(pRoot, scanNestedWinPseudoColumn, &scan);
+    if (scan.found) {
+      QUERY_CHECK_NULL(taosArrayPush(pExprIdx, &i), code, lino, _return, terrno);
+    }
+  }
+
+  if (taosArrayGetSize(pExprIdx) > 0) {
+    pRuntime->pRecomputeExprIdx = pExprIdx;
+    return code;
+  }
+
+  taosArrayDestroy(pExprIdx);
+  return code;
+
+_return:
+  taosArrayDestroy(pExprIdx);
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
+  return code;
+}
+
+static int32_t recomputeIndefRowsProjection(SOperatorInfo* pOperator, SIndefRowsRuntime* pRuntime,
+                                            SSDataBlock* pOutBlock, SSDataBlock* pSrcBlock,
+                                            const STimeWindow* pWin) {
+  int32_t    code = TSDB_CODE_SUCCESS;
+  int32_t    lino = 0;
+  SExprSupp* pSupp = &pRuntime->projSupp;
+  if (NULL == pRuntime->pRecomputeExprIdx || taosArrayGetSize(pRuntime->pRecomputeExprIdx) == 0 ||
+      NULL == pOutBlock || NULL == pSrcBlock) {
+    return code;
+  }
+
+  SArray* pBlockList = taosArrayInit(4, POINTER_BYTES);
+  QUERY_CHECK_NULL(pBlockList, code, lino, _return, terrno);
+  QUERY_CHECK_NULL(taosArrayPush(pBlockList, &pSrcBlock), code, lino, _return, terrno);
+
+  SScalarExtraInfo extra = gTaskScalarExtra;
+  extra.pStreamInfo = NULL;
+  extra.pStreamRange = NULL;
+  extra.pTaskInfo = pOperator->pTaskInfo;
+  extra.isTaskKilled = isTaskKilled;
+  extra.pCorrelation = NULL;
+  extra.partitionEval = NULL;
+  extra.hasWinInfo = (NULL != pWin);
+  if (NULL != pWin) {
+    extra.winStartTs = pWin->skey;
+    extra.winEndTs = pWin->ekey;
+  }
+
+  int32_t numOfExprs = (int32_t)taosArrayGetSize(pRuntime->pRecomputeExprIdx);
+  for (int32_t i = 0; i < numOfExprs; ++i) {
+    int32_t* pExprIdx = taosArrayGet(pRuntime->pRecomputeExprIdx, i);
+    TSDB_CHECK_NULL(pExprIdx, code, lino, _return, TSDB_CODE_INVALID_PARA);
+    SExprInfo* pExpr = &pSupp->pExprInfo[*pExprIdx];
+    bool       isScalar = false;
+    SNode*     pRoot = getIndefRowsScalarExprRoot(pExpr, &isScalar);
+    if (!isScalar || NULL == pRoot) {
+      continue;
+    }
+
+    int32_t          outputSlotId = pExpr->base.resSchema.slotId;
+    SColumnInfoData* pResColData = taosArrayGet(pOutBlock->pDataBlock, outputSlotId);
+    TSDB_CHECK_NULL(pResColData, code, lino, _return, TSDB_CODE_INVALID_PARA);
+
+    SColumnInfoData idata = {.info = pResColData->info, .hasNull = true};
+    SScalarParam    dest = {.columnData = &idata};
+    code = scalarCalculate(pRoot, pBlockList, &dest, &extra);
+    if (TSDB_CODE_SUCCESS != code) {
+      colDataDestroy(&idata);
+      QUERY_CHECK_CODE(code, lino, _return);
+    }
+    if (dest.numOfRows != pOutBlock->info.rows) {
+      qError("%s expr:%d rows mismatch, computed:%d expected:%d", __func__, *pExprIdx, dest.numOfRows,
+             (int32_t)pOutBlock->info.rows);
+      colDataDestroy(&idata);
+      code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      goto _return;
+    }
+
+    SColumnInfo oriInfo = pResColData->info;
+    code = colInfoDataEnsureCapacity(pResColData, dest.numOfRows, false);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = colDataAssign(pResColData, &idata, dest.numOfRows, &pOutBlock->info);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      pResColData->info = oriInfo;
+    }
+    colDataDestroy(&idata);
+    QUERY_CHECK_CODE(code, lino, _return);
+  }
+
+_return:
+  taosArrayDestroy(pBlockList);
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
   return code;
 }
 
@@ -1680,12 +1862,16 @@ int32_t initIndefRowsRuntime(SIndefRowsRuntime* pRuntime, SqlFunctionCtx* pCtx, 
     QUERY_CHECK_CODE(code, lino, _return);
     code = initExprSupp(&pRuntime->projSupp, pProjExprInfo, numProjs, pFuncStore);
     QUERY_CHECK_CODE(code, lino, _return);
+    code = collectIndefRowsRecomputeExprs(pRuntime);
+    QUERY_CHECK_CODE(code, lino, _return);
   }
 
   return code;
 
 _return:
   qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  taosArrayDestroy(pRuntime->pRecomputeExprIdx);
+  pRuntime->pRecomputeExprIdx = NULL;
   cleanupExprSupp(&pRuntime->projSupp);
   pRuntime->pReadyBlocks = tdListFree(pRuntime->pReadyBlocks);
   tSimpleHashCleanup(pRuntime->pOpenStatesMap);
@@ -1738,6 +1924,8 @@ void cleanupIndefRowsRuntime(SIndefRowsRuntime* pRuntime, SOperatorInfo* pOperat
   pRuntime->pReadyBlocks = tdListFree(pRuntime->pReadyBlocks);
   taosArrayDestroy(pRuntime->pPseudoColInfo);
   pRuntime->pPseudoColInfo = NULL;
+  taosArrayDestroy(pRuntime->pRecomputeExprIdx);
+  pRuntime->pRecomputeExprIdx = NULL;
   cleanupExprSupp(&pRuntime->projSupp);
   blockDataDestroy(pRuntime->pTmpBlock);
   pRuntime->pTmpBlock = NULL;
@@ -1772,6 +1960,15 @@ int32_t applyIndefRowsFuncOnWindowState(SOperatorInfo* pOperator, SIndefRowsRunt
     return TSDB_CODE_INVALID_PARA;
   }
 
+  // Window pseudo columns referenced inside scalar expressions read the current
+  // window range from the thread-local scalar context.
+  bool    savedHasWin = gTaskScalarExtra.hasWinInfo;
+  int64_t savedWinStart = gTaskScalarExtra.winStartTs;
+  int64_t savedWinEnd = gTaskScalarExtra.winEndTs;
+  gTaskScalarExtra.hasWinInfo = true;
+  gTaskScalarExtra.winStartTs = pWin->skey;
+  gTaskScalarExtra.winEndTs = pWin->ekey;
+
   pState = findIndefRowsWindowState(pRuntime, groupId, pWin->skey);
   if (NULL == pState) {
     code = createIndefRowsWindowState(pRuntime, pResultTemplate, groupId, pWin, resultRowSize, &pState);
@@ -1802,6 +1999,18 @@ int32_t applyIndefRowsFuncOnWindowState(SOperatorInfo* pOperator, SIndefRowsRunt
   code = blockDataMergeNRows(pWindowBlock, pInputBlock, startRow, numRows);
   QUERY_CHECK_CODE(code, lino, _return);
 
+  if (pRuntime->pRecomputeExprIdx != NULL) {
+    if (NULL == pState->pCurSrcBlock) {
+      code = createOneDataBlock(pWindowBlock, false, &pState->pCurSrcBlock);
+      QUERY_CHECK_CODE(code, lino, _return);
+    }
+    code = blockDataEnsureCapacity(pState->pCurSrcBlock,
+                                   (uint32_t)(pState->pCurSrcBlock->info.rows + numRows));
+    QUERY_CHECK_CODE(code, lino, _return);
+    code = blockDataMergeNRows(pState->pCurSrcBlock, pWindowBlock, 0, numRows);
+    QUERY_CHECK_CODE(code, lino, _return);
+  }
+
   pWindowBlock->info.id = pInputBlock->info.id;
   pWindowBlock->info.window = *pWin;
   pWindowBlock->info.scanFlag = pInputBlock->info.scanFlag;
@@ -1823,14 +2032,17 @@ int32_t applyIndefRowsFuncOnWindowState(SOperatorInfo* pOperator, SIndefRowsRunt
   QUERY_CHECK_CODE(code, lino, _return);
 
   if (pRuntime->projSupp.numOfExprs > 0) {
-    // Projection path: evaluate scalar/column/pseudo-column expressions directly
+    // Projection path: evaluate scalar/column/pseudo-column expressions directly.
+    // Expressions with nested window pseudo columns are deferred until the window
+    // closes (see closeIndefRowsWindowState) so they never run against a temporary
+    // window range that may still change or fail validation.
     code = projectApplyFunctionsWithSelect(
         pRuntime->projSupp.pExprInfo, pState->pCurBlock, pWindowBlock,
         pRuntime->projSupp.pCtx, pRuntime->projSupp.numOfExprs,
         NULL, GET_STM_RTINFO(pOperator->pTaskInfo),
         true,   // doSelectFunc = true
         false, // hasIndefRowsFunc = false
-        pOperator->pTaskInfo);
+        pOperator->pTaskInfo, pRuntime->pRecomputeExprIdx);
   } else {
     // Existing function execution path
     code = projectApplyFunctions(pOperator->exprSupp.pExprInfo, pState->pCurBlock, pWindowBlock,
@@ -1847,6 +2059,11 @@ int32_t applyIndefRowsFuncOnWindowState(SOperatorInfo* pOperator, SIndefRowsRunt
     code = tdListAppend(pState->pSealedBlocks, &pState->pCurBlock);
     QUERY_CHECK_CODE(code, lino, _return);
     pState->pCurBlock = NULL;
+    if (pState->pCurSrcBlock != NULL) {
+      code = tdListAppend(pState->pSealedSrcBlocks, &pState->pCurSrcBlock);
+      QUERY_CHECK_CODE(code, lino, _return);
+      pState->pCurSrcBlock = NULL;
+    }
     code = createOneDataBlock(pResultTemplate, false, &pState->pCurBlock);
     QUERY_CHECK_CODE(code, lino, _return);
   }
@@ -1854,6 +2071,9 @@ int32_t applyIndefRowsFuncOnWindowState(SOperatorInfo* pOperator, SIndefRowsRunt
   *ppState = pState;
 
 _return:
+  gTaskScalarExtra.hasWinInfo = savedHasWin;
+  gTaskScalarExtra.winStartTs = savedWinStart;
+  gTaskScalarExtra.winEndTs = savedWinEnd;
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
@@ -1869,14 +2089,28 @@ int32_t closeIndefRowsWindowState(SOperatorInfo* pOperator, SIndefRowsRuntime* p
     return code;
   }
 
+  bool    savedHasWin = gTaskScalarExtra.hasWinInfo;
+  int64_t savedWinStart = gTaskScalarExtra.winStartTs;
+  int64_t savedWinEnd = gTaskScalarExtra.winEndTs;
+  gTaskScalarExtra.hasWinInfo = true;
+  gTaskScalarExtra.winStartTs = pState->win.skey;
+  gTaskScalarExtra.winEndTs = pState->win.ekey;
+
   // Phase 1: Seal current block into sealed list (so all blocks are in one place)
   if (pState->pCurBlock != NULL && pState->pCurBlock->info.rows > 0) {
     code = tdListAppend(pState->pSealedBlocks, &pState->pCurBlock);
     QUERY_CHECK_CODE(code, lino, _error);
     pState->pCurBlock = NULL;
+    if (pState->pCurSrcBlock != NULL) {
+      code = tdListAppend(pState->pSealedSrcBlocks, &pState->pCurSrcBlock);
+      QUERY_CHECK_CODE(code, lino, _error);
+      pState->pCurSrcBlock = NULL;
+    }
   } else {
     blockDataDestroy(pState->pCurBlock);
     pState->pCurBlock = NULL;
+    blockDataDestroy(pState->pCurSrcBlock);
+    pState->pCurSrcBlock = NULL;
   }
 
   // Phase 2: Process each block  -  fill pseudo cols, filter, push to readyBlocks
@@ -1884,6 +2118,24 @@ int32_t closeIndefRowsWindowState(SOperatorInfo* pOperator, SIndefRowsRuntime* p
   while ((pNode = tdListPopHead(pState->pSealedBlocks)) != NULL) {
     SSDataBlock* pBlock = *(SSDataBlock**)pNode->data;
     taosMemoryFree(pNode);
+
+    SSDataBlock* pSrcBlock = NULL;
+    if (pState->pSealedSrcBlocks != NULL) {
+      SListNode* pSrcNode = tdListPopHead(pState->pSealedSrcBlocks);
+      if (pSrcNode != NULL) {
+        pSrcBlock = *(SSDataBlock**)pSrcNode->data;
+        taosMemoryFree(pSrcNode);
+      }
+    }
+    if (pSrcBlock != NULL) {
+      code = recomputeIndefRowsProjection(pOperator, pRuntime, pBlock, pSrcBlock, &pState->win);
+      blockDataDestroy(pSrcBlock);
+      if (code != TSDB_CODE_SUCCESS) {
+        blockDataDestroy(pBlock);
+        qError("%s recompute projection failed since %s", __func__, tstrerror(code));
+        goto _cleanup;
+      }
+    }
 
     code = fillIndefRowsWindowPseudoCols(pOperator, pRuntime, pBlock, &pState->win, 0, pBlock->info.rows);
     if (code != TSDB_CODE_SUCCESS) {
@@ -1918,13 +2170,20 @@ int32_t closeIndefRowsWindowState(SOperatorInfo* pOperator, SIndefRowsRuntime* p
   cleanupIndefRowsResultRow(pOperator, pState->pRow);
   taosMemoryFreeClear(pState->pRow);
   pState->pSealedBlocks = tdListFree(pState->pSealedBlocks);
+  destroyIndefRowsBlockList(&pState->pSealedSrcBlocks);
   taosMemoryFreeClear(pState);
 
+  gTaskScalarExtra.hasWinInfo = savedHasWin;
+  gTaskScalarExtra.winStartTs = savedWinStart;
+  gTaskScalarExtra.winEndTs = savedWinEnd;
   return TSDB_CODE_SUCCESS;
 
 _error:
   // Seal failed  -  state still intact in openStates, let dropAll clean up
   qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  gTaskScalarExtra.hasWinInfo = savedHasWin;
+  gTaskScalarExtra.winStartTs = savedWinStart;
+  gTaskScalarExtra.winEndTs = savedWinEnd;
   return code;
 
 _cleanup:
@@ -1932,6 +2191,9 @@ _cleanup:
   // Remaining blocks still in pSealedBlocks  -  destroy them along with state.
   removeIndefRowsOpenState(pRuntime->pOpenStatesMap, pState);
   destroyIndefRowsWindowState(pOperator, pState);
+  gTaskScalarExtra.hasWinInfo = savedHasWin;
+  gTaskScalarExtra.winStartTs = savedWinStart;
+  gTaskScalarExtra.winEndTs = savedWinEnd;
   return code;
 }
 
