@@ -109,6 +109,7 @@ modified_tables:
   - status
   - request_time
   - message
+  - finish_time
 - table: INS_STREAM_TASKS
   added_columns:
   - input_rows_per_sec_1m

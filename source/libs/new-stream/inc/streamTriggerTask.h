@@ -474,6 +474,9 @@ typedef struct SSTriggerHistoryGroup {
   int64_t                         gid;
   TD_DLIST_NODE(SSTriggerHistoryGroup);
 
+  STimeWindow recalcDataBounds;
+  TSKEY       recalcLastScanTs;
+  TSKEY       recalcScanEnd;
   SArray    *pVirtTableInfos;  // SArray<SSTriggerVirtTableInfo *>
   SSHashObj *pTableMetas;      // SSHashObj<tbUid, SSTriggerTableMeta>
 
@@ -1145,6 +1148,7 @@ typedef struct SSTriggerTsdbProgress {
   SSHashObj                *pSourceGroups;
   SArray                   *pMetadatas;  // SArray<SSDataBlock*>
   bool                      metaHasMore;
+  bool                      metaScanRestarted;
   bool                      triggerDataHasMore;
   int64_t                   version;
   bool                      timeAlignBound;
@@ -1246,6 +1250,9 @@ typedef struct SSTriggerHistoryContext {
   int32_t                      bindingRoundRetries;
   SSHashObj *pReaderTsdbProgress;  // SSHashObj<vgId, SSTriggerTsdbProgress>
   int32_t    curReaderIdx;
+  size_t     historyPresencePageBytes;
+  int32_t    recalcBoundsReplies;
+  SArray    *recalcEnds;
 
   SSHashObj *pFirstTsMap;  // SSHashObj<gid, int64_t>, for sliding trigger
   int32_t    trigDataBlockIdx;

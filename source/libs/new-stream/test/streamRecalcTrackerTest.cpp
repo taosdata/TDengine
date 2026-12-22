@@ -238,7 +238,7 @@ TEST(StreamRecalcTrackerTest, ConfirmedEmptyPrefixLetsLaterGroupFinish) {
   ASSERT_NE(snapshots, nullptr);
   const auto *prefix = FindSnapshot(snapshots.get(), 700);
   ASSERT_NE(prefix, nullptr);
-  EXPECT_EQ(prefix->progressPct, 60);
+  EXPECT_EQ(prefix->progressPct, 55);
   EXPECT_EQ(prefix->status, STREAM_RECALC_STATUS_RUNNING);
 
   ASSERT_EQ(stRecalcTrackerBeginStep(tracker.get(), 20, {120, 200}, contributors.get(), &stepId), TSDB_CODE_SUCCESS);
@@ -267,6 +267,78 @@ TEST(StreamRecalcTrackerTest, ConfirmedNoDataGroupFinishesWithoutStep) {
   ASSERT_NE(finished, nullptr);
   EXPECT_EQ(finished->progressPct, 100);
   EXPECT_EQ(finished->status, STREAM_RECALC_STATUS_FINISHED);
+}
+
+TEST(StreamRecalcTrackerTest, ConfirmedPrefixUsesFirstDataAsProgressStart) {
+  auto tracker = MakeTracker();
+  ASSERT_NE(tracker, nullptr);
+  auto groups = MakeGroups({10});
+  ASSERT_NE(groups, nullptr);
+  ASSERT_EQ(stRecalcTrackerRegisterJob(tracker.get(), 702, {0, 20000}, groups.get()), TSDB_CODE_SUCCESS);
+  auto contributors = MakeContributors(tracker.get(), {{702, 0, {0, 20000}}});
+  ASSERT_NE(contributors, nullptr);
+
+  ASSERT_EQ(stRecalcTrackerConfirmGroupPrefix(tracker.get(), 10, 10000, contributors.get()), TSDB_CODE_SUCCESS);
+  auto snapshots = CopySnapshots(tracker.get());
+  ASSERT_NE(snapshots, nullptr);
+  const auto *prefix = FindSnapshot(snapshots.get(), 702);
+  ASSERT_NE(prefix, nullptr);
+  EXPECT_EQ(prefix->progressPct, 0);
+
+  uint64_t stepId = 0;
+  ASSERT_EQ(stRecalcTrackerBeginStep(tracker.get(), 10, {10000, 20000}, contributors.get(), &stepId),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerSetTriggerDone(tracker.get(), stepId, 0), TSDB_CODE_SUCCESS);
+  snapshots = CopySnapshots(tracker.get());
+  ASSERT_NE(snapshots, nullptr);
+  const auto *finished = FindSnapshot(snapshots.get(), 702);
+  ASSERT_NE(finished, nullptr);
+  EXPECT_EQ(finished->progressPct, 100);
+  EXPECT_EQ(finished->status, STREAM_RECALC_STATUS_FINISHED);
+}
+
+TEST(StreamRecalcTrackerAttemptTest, UsesActualDataBoundsAndWaitsForCompletion) {
+  auto tracker = MakeTracker();
+  auto groups = MakeGroups({10});
+  ASSERT_NE(tracker, nullptr);
+  ASSERT_NE(groups, nullptr);
+  constexpr int64_t jobId = 703;
+  const SStreamProgressRange requested = {0, 1000000};
+  ASSERT_EQ(stRecalcTrackerRegisterJob(tracker.get(), jobId, requested, groups.get()), TSDB_CODE_SUCCESS);
+  auto contributors = MakeContributors(tracker.get(), {{jobId, 0, requested}});
+  ASSERT_NE(contributors, nullptr);
+  SStreamRecalcAttemptRef attempt = {};
+  ActivateAttempt(tracker.get(), 10, requested, requested, contributors.get(), &attempt);
+  ASSERT_EQ(stRecalcTrackerSetGroupDataRange(tracker.get(), 10, {10000, 20000}, contributors.get()), TSDB_CODE_SUCCESS);
+
+  SStreamRecalcAttemptOutcome outcome = {};
+  uint64_t stepId = 0;
+  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(tracker.get(), attempt, 10, {10000, 15000}, contributors.get(), &stepId),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(tracker.get(), attempt, stepId, 0, TSDB_CODE_SUCCESS, &outcome),
+            TSDB_CODE_SUCCESS);
+  auto snapshots = CopySnapshots(tracker.get());
+  const auto *snapshot = FindSnapshot(snapshots.get(), jobId);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->progressPct, 50);
+  EXPECT_EQ(snapshot->start, requested.start);
+  EXPECT_EQ(snapshot->end, requested.end);
+
+  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(tracker.get(), attempt, 10, {15000, 20000}, contributors.get(), &stepId),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(tracker.get(), attempt, stepId, 0, TSDB_CODE_SUCCESS, &outcome),
+            TSDB_CODE_SUCCESS);
+  snapshots = CopySnapshots(tracker.get());
+  snapshot = FindSnapshot(snapshots.get(), jobId);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->progressPct, 99);
+  EXPECT_EQ(snapshot->status, STREAM_RECALC_STATUS_RUNNING);
+  ASSERT_EQ(stRecalcTrackerCompleteAttempt(tracker.get(), attempt, &outcome), TSDB_CODE_SUCCESS);
+  snapshots = CopySnapshots(tracker.get());
+  snapshot = FindSnapshot(snapshots.get(), jobId);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->progressPct, 100);
+  EXPECT_EQ(snapshot->status, STREAM_RECALC_STATUS_FINISHED);
 }
 
 TEST(StreamRecalcTrackerTest, BatchConfirmedNoDataGroupsRefreshProgressOnce) {
@@ -1200,6 +1272,53 @@ TEST(StreamRecalcTrackerTest, ConfirmedHistoryEndStillNeedsTerminalBarrier) {
   ASSERT_EQ(stRecalcTrackerCommitHistoryThrough(tracker.get(), 200, true), TSDB_CODE_SUCCESS);
   snapshots = CopySnapshots(tracker.get(), &historyValid, &historyPct);
   ASSERT_NE(snapshots, nullptr);
+  EXPECT_EQ(historyPct, 100);
+}
+
+TEST(StreamRecalcTrackerTest, UnboundedHistoryStartsProgressAtFirstTimestamp) {
+  auto tracker = MakeTracker();
+  ASSERT_NE(tracker, nullptr);
+  ASSERT_EQ(stRecalcTrackerInitHistory(tracker.get(), true, {TSKEY_MIN, 200}, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerConfirmHistoryPrefix(tracker.get(), 100), TSDB_CODE_SUCCESS);
+
+  bool historyValid = false;
+  int32_t historyPct = -1;
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_TRUE(historyValid);
+  EXPECT_EQ(historyPct, 0);
+
+  ASSERT_EQ(stRecalcTrackerCommitHistoryThrough(tracker.get(), 125, false), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_EQ(historyPct, 25);
+
+  ASSERT_EQ(stRecalcTrackerInitHistory(tracker.get(), true, {TSKEY_MIN, 200}, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerConfirmHistoryPrefix(tracker.get(), 150), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_EQ(historyPct, 50);
+
+  ASSERT_EQ(stRecalcTrackerCommitHistoryThrough(tracker.get(), 200, false), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_EQ(historyPct, 99);
+
+  ASSERT_EQ(stRecalcTrackerCommitHistoryThrough(tracker.get(), 200, true), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_EQ(historyPct, 100);
+}
+
+TEST(StreamRecalcTrackerTest, EmptyUnboundedHistoryWaitsForTerminalBarrier) {
+  auto tracker = MakeTracker();
+  ASSERT_NE(tracker, nullptr);
+  ASSERT_EQ(stRecalcTrackerInitHistory(tracker.get(), true, {TSKEY_MIN, 200}, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerConfirmHistoryPrefix(tracker.get(), 200), TSDB_CODE_SUCCESS);
+
+  bool historyValid = false;
+  int32_t historyPct = -1;
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_TRUE(historyValid);
+  EXPECT_EQ(historyPct, 0);
+
+  ASSERT_EQ(stRecalcTrackerCommitHistoryThrough(tracker.get(), 200, true), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
   EXPECT_EQ(historyPct, 100);
 }
 
