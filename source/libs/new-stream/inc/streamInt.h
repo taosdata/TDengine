@@ -154,7 +154,7 @@ typedef struct SStreamMgmtInfo {
 
   int8_t                 stmGrpIdx;
   SHashObj*              stmGrp[STREAM_MAX_GROUP_NUM];    // streamId => SStreamInfo
-  SRWLatch               reloadReceiptLock;
+  SRWLatch               reloadReceiptLock[64];
   SHashObj*              reloadReceipts;  // In-process freeze decisions, including an unconfirmed disk write.
   SHashObj*              taskMap;                         // streamId + taskId => SStreamTask*
   SHashObj*              vgroupMap;                       // vgId => SStreamVgReaderTasks
@@ -181,6 +181,10 @@ typedef struct SStreamMgmtInfo {
 } SStreamMgmtInfo;
 
 extern SStreamMgmtInfo gStreamMgmt;
+
+static inline SRWLatch* streamReloadReceiptLock(int64_t streamId) {
+  return &gStreamMgmt.reloadReceiptLock[(uint64_t)streamId % tListLen(gStreamMgmt.reloadReceiptLock)];
+}
 
 int32_t streamTimerInit(void** ppTimer);
 int32_t streamHbInit(SStreamHbInfo* pHb);
@@ -265,6 +269,7 @@ void    streamNoticeQueueCleanup(void);
 
 int32_t streamSaveReloadReceipt(const SStreamReloadProbe* probe);
 int32_t streamReadReloadReceipt(int64_t streamId, SStreamReloadProbe* receipt);
+int32_t stVerifyReloadRecovery(SStreamTriggerTask *task);
 int32_t stVerifyReloadStart(const SStreamTriggerTask* task);
 
 int32_t readStreamDataCache(SStreamCacheReadInfo* pInfo, bool* finished);

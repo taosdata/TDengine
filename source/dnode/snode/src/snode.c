@@ -264,8 +264,46 @@ static int32_t sndProbeReload(SRpcMsg* msg) {
     rsp.code = tDeserializeStreamReloadProbe((const SMsgHead*)msg->pCont + 1, msg->contLen - sizeof(SMsgHead), &probe);
   }
   int32_t version = 0;
-  if (!rsp.code) rsp.code = streamProbeReloadTrigger(&probe, &version);
+  int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  int32_t taskError = 0;
   if (!rsp.code) {
+    const char *body = (const char *)msg->pCont + sizeof(SMsgHead);
+    int32_t length = msg->contLen - sizeof(SMsgHead);
+    int32_t offset = tSerializeStreamReloadProbe(NULL, 0, &probe);
+    if (offset <= 0 || offset > length) {
+      rsp.code = TSDB_CODE_INVALID_MSG;
+    } else if (probe.mode == STREAM_RELOAD_PREPARE_TRIGGER || probe.mode == STREAM_RELOAD_VALIDATE_CHECKPOINT) {
+      SDecoder decoder = {0};
+      SStmTaskDeploy deployment = {0};
+      tDecoderInit(&decoder, (void *)(body + offset), length - offset);
+      rsp.code = tDecodeSStmTaskDeploy(&decoder, &deployment);
+      if (!rsp.code && (!tDecodeIsEnd(&decoder) || deployment.task.type != STREAM_TRIGGER_TASK ||
+                        deployment.task.streamId != probe.streamId || deployment.task.taskId != probe.taskId ||
+                        deployment.task.seriousId != probe.seriousId))
+        rsp.code = TSDB_CODE_INVALID_MSG;
+      if (!rsp.code && probe.mode == STREAM_RELOAD_VALIDATE_CHECKPOINT && probe.version <= 0)
+        rsp.code = TSDB_CODE_INVALID_MSG;
+      if (!rsp.code) {
+        version = probe.mode == STREAM_RELOAD_VALIDATE_CHECKPOINT ? probe.version : 0;
+        rsp.code = streamPrepareReloadTrigger(&deployment, &probe);
+      }
+      tFreeSStmTaskDeploy(&deployment);
+      tDecoderClear(&decoder);
+    } else if (offset != length) {
+      rsp.code = TSDB_CODE_INVALID_MSG;
+    } else {
+      rsp.code = streamProbeReloadTriggerWithStatus(&probe, &version, &wait, &taskError);
+    }
+  }
+  if (rsp.code && wait != STREAM_RELOAD_WAIT_UNKNOWN) {
+    int32_t detail[] = {htonl(wait), htonl(version), htonl(taskError)};
+    int32_t len = taskError ? sizeof(detail) : 2 * sizeof(int32_t);
+    rsp.pCont = rpcMallocCont(len);
+    if (rsp.pCont) {
+      memcpy(rsp.pCont, detail, len);
+      rsp.contLen = len;
+    }
+  } else if (!rsp.code) {
     rsp.pCont = rpcMallocCont(sizeof(version));
     if (!rsp.pCont) {
       rsp.code = terrno;

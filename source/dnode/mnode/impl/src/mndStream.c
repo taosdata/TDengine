@@ -658,7 +658,9 @@ static int32_t mndStreamActionUpdate(SSdb *pSdb, SStreamObj *pOldStream, SStream
   if (pNewStream->sdbRawUpdateKind == MND_STREAM_RAW_UPDATE_FULL ||
       pNewStream->sdbRawUpdateKind == MND_STREAM_RAW_LEGACY_FULL)
     atomic_store_32(&pOldStream->mainSnodeId, pNewStream->mainSnodeId);
-  atomic_store_8(&pOldStream->userStopped, atomic_load_8(&pNewStream->userStopped));
+  int8_t userStopped = atomic_load_8(&pNewStream->userStopped);
+  if (!userStopped && atomic_load_8(&pOldStream->userStopped)) pOldStream->reloadMessage[0] = 0;
+  atomic_store_8(&pOldStream->userStopped, userStopped);
   pOldStream->ownerId = pNewStream->ownerId;
   pOldStream->updateTime = pNewStream->updateTime;
   if (recalcMayWin && pNewStream->recalcRevision > pOldStream->recalcRevision) {
