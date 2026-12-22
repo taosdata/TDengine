@@ -89,13 +89,13 @@ stateDiagram-v2
 | `running` / `tick` | 正在执行 / 等待下一批数据 | `stopping`、`failed`、`completed` |
 | `stopping` | 已发出停止信号，等待执行退出 | `stopped` |
 | `stopped` | 已停止（用户停止，或 drain 造成） | `queued`（`START XNODE TASK`） |
-| `failed` | 执行失败；`desired_state=running` 时会自动重试 | `queued` |
+| `failed` | 执行失败；`desired_state=running` 时默认自动重试 | `queued`，或因不可重试的错误停在 `failed` |
 | `completed` | 一次性任务执行完成 | 删除 |
 | `deleting` | 正在清理订阅资源等 | 记录消失 |
 | `delete_failed` | 清理遇到永久错误，需按 `reason` 修复后再次 `DROP` | `deleting` |
 
 - **期望状态与执行状态是两件事**：`desired_state`（`running` / `stopped`）表示"要不要跑"，`status` 表示实际执行结果。`START` / `STOP` 修改 `desired_state`；`REBALANCE` / `DRAIN` 只改变位置，不改变 `desired_state`。
-- **自动重试**：`desired_state=running` 的任务执行失败后会自动重试，重试间隔逐次加长，状态在 `failed` 与 `queued`/`running` 之间往复；要彻底停下来请执行 `STOP XNODE TASK`。
+- **自动重试**：`desired_state=running` 的任务执行失败后默认自动重试，重试间隔逐次加长，状态在 `failed` 与 `queued`/`running` 之间往复。可以执行 `STOP XNODE TASK` 停止任务。遇到标记为不可重试的错误，例如 Kafka GSSAPI 的 `kinit` 无法加载共享库，执行状态停在 `failed`。查看 `reason` 并修复问题后，执行 `START XNODE TASK` 重新启动。
 - **任务状态由分片汇总**：任务被拆成多个 Job 时，任务级 `status` 取决于全部 Job——全部停止为 `stopped`，正在停止过程中为 `stopping`，否则为 `running`；单个 Job 的状态以 `SHOW XNODE JOBS` 为准。
 - `DRAIN XNODE` 会让该节点上的 Job 经历一次 `stopping`：运行中的 Job 在目标节点重新启动，已停止或已完成的 Job 只改变 `xnode_id`，状态不变。
 
