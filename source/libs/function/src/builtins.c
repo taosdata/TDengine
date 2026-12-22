@@ -2384,9 +2384,9 @@ static int32_t translateTrim(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
     resLen = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 1))->bytes;
     type = para1Type;
   }
-  if (type == TSDB_DATA_TYPE_NCHAR) {
-    resLen *= TSDB_NCHAR_SIZE;
-  }
+  // Input resType bytes are already storage-packed: NCHAR widths include both TSDB_NCHAR_SIZE and
+  // VARSTR_HEADER_SIZE. Scaling NCHAR again here turned NCHAR(1017) into 16280 bytes and made
+  // createStreamCheckOutCols reject matching output columns, e.g. trim(last(nchar_col)).
   uint8_t trimType = pFunc->trimType;
   int32_t code = addUint8Param(&pFunc->pParameterList, trimType);
   if (code != TSDB_CODE_SUCCESS) {
