@@ -1018,44 +1018,41 @@ typedef struct SFetchWhiteListInfo {
 } SFetchWhiteListInfo;
 
 int32_t fetchWhiteListCallbackFn(void *param, SDataBuf *pMsg, int32_t code) {
+  int32_t lino = 0;
+  int32_t numWhiteLists = 0;
+  uint64_t *pWhiteLists = NULL;
+
+  SGetUserIpWhiteListRsp wlRsp = {0};
+
   SFetchWhiteListInfo *pInfo = (SFetchWhiteListInfo *)param;
   TAOS                *taos = &pInfo->connId;
-  if (code != TSDB_CODE_SUCCESS) {
-    pInfo->userCbFn(pInfo->userParam, code, taos, 0, NULL);
-    taosMemoryFree(pMsg->pData);
-    taosMemoryFree(pMsg->pEpSet);
-    taosMemoryFree(pInfo);
-    return code;
-  }
 
-  SGetUserIpWhiteListRsp wlRsp;
-  if (TSDB_CODE_SUCCESS != tDeserializeSGetUserIpWhiteListRsp(pMsg->pData, pMsg->len, &wlRsp)) {
-    taosMemoryFree(pMsg->pData);
-    taosMemoryFree(pMsg->pEpSet);
-    taosMemoryFree(pInfo);
-    tFreeSGetUserIpWhiteListRsp(&wlRsp);
-    return terrno;
-  }
+  TAOS_CHECK_GOTO(code, &lino, _error);
+  TAOS_CHECK_GOTO(tDeserializeSGetUserIpWhiteListRsp(pMsg->pData, pMsg->len, &wlRsp), &lino, _error);
 
-  uint64_t *pWhiteLists = taosMemoryMalloc(wlRsp.numWhiteLists * sizeof(uint64_t));
+  pWhiteLists = taosMemoryMalloc(wlRsp.numWhiteLists * sizeof(uint64_t));
   if (pWhiteLists == NULL) {
-    taosMemoryFree(pMsg->pData);
-    taosMemoryFree(pMsg->pEpSet);
-    taosMemoryFree(pInfo);
-    tFreeSGetUserIpWhiteListRsp(&wlRsp);
-    return terrno;
+    code = terrno;
+    TAOS_CHECK_GOTO(code, &lino, _error);
   }
 
   for (int i = 0; i < wlRsp.numWhiteLists; ++i) {
-    pWhiteLists[i] = ((uint64_t)wlRsp.pWhiteLists[i].mask << 32) | wlRsp.pWhiteLists[i].ip;
+    pWhiteLists[numWhiteLists++] = ((uint64_t)wlRsp.pWhiteLists[i].mask << 32) | wlRsp.pWhiteLists[i].ip;
   }
 
-  pInfo->userCbFn(pInfo->userParam, code, taos, wlRsp.numWhiteLists, pWhiteLists);
-
-  taosMemoryFree(pWhiteLists);
+_error:
+  if (code == TSDB_CODE_SUCCESS) {
+    pInfo->userCbFn(pInfo->userParam, code, taos, numWhiteLists, pWhiteLists);
+  } else {
+    taosClearErrMsg();
+    terrno = code;
+    pInfo->userCbFn(pInfo->userParam, code, taos, 0, NULL);
+  }
+  if (pWhiteLists != NULL) {
+    taosMemoryFree(pWhiteLists);
+  }
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
-  taosMemoryFree(pInfo);
   tFreeSGetUserIpWhiteListRsp(&wlRsp);
   return code;
 }
@@ -1122,12 +1119,17 @@ void taos_fetch_whitelist_a(TAOS *taos, __taos_async_whitelist_fn_t fp, void *pa
   pSendInfo->requestId = generateRequestId();
   pSendInfo->requestObjRefId = 0;
   pSendInfo->param = pParam;
+  pSendInfo->paramFreeFp = taosAutoMemoryFree;
   pSendInfo->fp = fetchWhiteListCallbackFn;
   pSendInfo->msgType = TDMT_MND_GET_USER_IP_WHITELIST;
 
   SEpSet epSet = getEpSet_s(&pTsc->pAppInfo->mgmtEp);
-  if (TSDB_CODE_SUCCESS != asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo)) {
+  int32_t code = asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo);
+  if (code != TSDB_CODE_SUCCESS) {
     tscWarn("failed to async send msg to server");
+    taosClearErrMsg();
+    terrno = code;
+    fp(param, code, taos, 0, NULL);
   }
   releaseTscObj(connId);
   return;
@@ -1310,6 +1312,7 @@ typedef struct SFetchDateTimeWhiteListInfo {
 static const char *weekdays[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
 int32_t            fetchDateTimeWhiteListCallbackFn(void *param, SDataBuf *pMsg, int32_t code) {
   int32_t lino = 0;
+  int32_t numWhiteLists = 0;
   char  **pWhiteLists = NULL;
 
   SUserDateTimeWhiteList wlRsp = {0};
@@ -1317,13 +1320,8 @@ int32_t            fetchDateTimeWhiteListCallbackFn(void *param, SDataBuf *pMsg,
   SFetchDateTimeWhiteListInfo *pInfo = (SFetchDateTimeWhiteListInfo *)param;
   TAOS                        *taos = &pInfo->connId;
 
-  if (code != TSDB_CODE_SUCCESS) {
-    TAOS_CHECK_GOTO(code, &lino, _error);
-  }
-
-  if ((code = tDeserializeSUserDateTimeWhiteList(pMsg->pData, pMsg->len, &wlRsp)) != TSDB_CODE_SUCCESS) {
-    TAOS_CHECK_GOTO(code, &lino, _error);
-  }
+  TAOS_CHECK_GOTO(code, &lino, _error);
+  TAOS_CHECK_GOTO(tDeserializeSUserDateTimeWhiteList(pMsg->pData, pMsg->len, &wlRsp), &lino, _error);
 
   pWhiteLists = taosMemoryMalloc(wlRsp.numWhiteLists * sizeof(char *));
   if (pWhiteLists == NULL) {
@@ -1331,7 +1329,6 @@ int32_t            fetchDateTimeWhiteListCallbackFn(void *param, SDataBuf *pMsg,
     TAOS_CHECK_GOTO(code, &lino, _error);
   }
 
-  int32_t numWhiteLists = 0;
   for (int32_t i = 0; i < wlRsp.numWhiteLists; i++) {
     SDateTimeWhiteListItem *item = &wlRsp.pWhiteLists[i];
 
@@ -1364,9 +1361,12 @@ int32_t            fetchDateTimeWhiteListCallbackFn(void *param, SDataBuf *pMsg,
     pWhiteLists[numWhiteLists++] = p;
   }
 
-  pInfo->userCbFn(pInfo->userParam, code, taos, numWhiteLists, pWhiteLists);
 _error:
-  if (code != TSDB_CODE_SUCCESS) {
+  if (code == TSDB_CODE_SUCCESS) {
+    pInfo->userCbFn(pInfo->userParam, code, taos, numWhiteLists, pWhiteLists);
+  } else {
+    taosClearErrMsg();
+    terrno = code;
     pInfo->userCbFn(pInfo->userParam, code, taos, 0, NULL);
   }
   if (pWhiteLists != NULL) {
@@ -1377,7 +1377,6 @@ _error:
   }
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
-  taosMemoryFree(pInfo);
   tFreeSUserDateTimeWhiteList(&wlRsp);
   return code;
 }
@@ -1443,12 +1442,17 @@ void taos_fetch_datetime_whitelist_a(TAOS *taos, __taos_async_datetime_whitelist
   pSendInfo->requestId = generateRequestId();
   pSendInfo->requestObjRefId = 0;
   pSendInfo->param = pParam;
+  pSendInfo->paramFreeFp = taosAutoMemoryFree;
   pSendInfo->fp = fetchDateTimeWhiteListCallbackFn;
   pSendInfo->msgType = TDMT_MND_GET_USER_DATETIME_WHITELIST;
 
   SEpSet epSet = getEpSet_s(&pTsc->pAppInfo->mgmtEp);
-  if (TSDB_CODE_SUCCESS != asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo)) {
+  int32_t code = asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo);
+  if (code != TSDB_CODE_SUCCESS) {
     tscWarn("failed to async send msg to server");
+    taosClearErrMsg();
+    terrno = code;
+    fp(param, code, taos, 0, NULL);
   }
   releaseTscObj(connId);
   return;
