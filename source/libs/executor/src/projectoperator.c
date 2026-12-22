@@ -85,7 +85,8 @@ static int32_t      projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlo
                                                      SqlFunctionCtx* pCtx, int32_t numOfOutput, SArray* pPseudoList,
                                                      const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
                                                      SExecTaskInfo* pTaskInfo, const SArray* pInputWinIdx,
-                                                     SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo);
+                                                     SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo,
+                                                     const SArray* pSkipExprIdx);
 int32_t projectApplyOperator(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock, int32_t outputSlotId,
                              int64_t* numOfRows, bool createNewColModel, const void* pExtraParams,
                              const SScalarExtraInfo* pScalarExtra);
@@ -1545,7 +1546,7 @@ int32_t doProjectOperation(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
         code = projectApplyFunctionsWithLineage(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
                                                 pProjectInfo->pPseudoColInfo, GET_STM_RTINFO(pOperator->pTaskInfo),
                                                 false, true, pOperator->pTaskInfo, pProjectInfo->pInputWinIdx,
-                                                pProjectedWinIdx, pProjectInfo);
+                                                pProjectedWinIdx, pProjectInfo, NULL);
       } else {
         code = projectApplyFunctions(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
                                      pProjectInfo->pPseudoColInfo, GET_STM_RTINFO(pOperator->pTaskInfo),
@@ -2553,11 +2554,26 @@ int32_t projectApplyFunction(SqlFunctionCtx* pCtx, SqlFunctionCtx* pfCtx, SExprI
                                          doSelectFunc, NULL, NULL);
 }
 
+static bool projectExprIndexInList(const SArray* pExprIdx, int32_t idx) {
+  if (NULL == pExprIdx) {
+    return false;
+  }
+  int32_t num = (int32_t)taosArrayGetSize(pExprIdx);
+  for (int32_t i = 0; i < num; ++i) {
+    int32_t* pItem = taosArrayGet(pExprIdx, i);
+    if (NULL != pItem && *pItem == idx) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock,
                                                 SqlFunctionCtx* pCtx, int32_t numOfOutput, SArray* pPseudoList,
                                                 const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
                                                 SExecTaskInfo* pTaskInfo, const SArray* pInputWinIdx,
-                                                SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo) {
+                                                SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo,
+                                                const SArray* pSkipExprIdx) {
   int32_t lino = 0;
   int32_t code = TSDB_CODE_SUCCESS;
 
@@ -2626,6 +2642,9 @@ static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* p
   int64_t numOfRows = 0;
 
   for (int32_t k = 0; k < numOfOutput; ++k) {
+    if (projectExprIndexInList(pSkipExprIdx, k)) {
+      continue;
+    }
     int32_t         outputSlotId = pExpr[k].base.resSchema.slotId;
     SqlFunctionCtx* pfCtx = &pCtx[k];
     switch (pExpr[k].pExpr->nodeType) {
@@ -2763,6 +2782,10 @@ static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* p
   }
 
   if (!createNewColModel) {
+    if (numOfRows == 0 && NULL != pSkipExprIdx && taosArrayGetSize(pSkipExprIdx) > 0 && NULL != pSrcBlock) {
+      // Every projection expression was deferred; the input rows are still emitted.
+      numOfRows = pSrcBlock->info.rows;
+    }
     if (numOfRows > INT32_MAX - pResult->info.rows) {
       code = TSDB_CODE_OUT_OF_RANGE;
       qError("project output rows overflow, currentRows:%" PRId64 ", appendRows:%" PRId64,
@@ -2796,16 +2819,16 @@ _exit:
 int32_t projectApplyFunctionsWithSelect(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock,
                                         SqlFunctionCtx* pCtx, int32_t numOfOutput, SArray* pPseudoList,
                                         const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
-                                        SExecTaskInfo* pTaskInfo) {
+                                        SExecTaskInfo* pTaskInfo, const SArray* pSkipExprIdx) {
   return projectApplyFunctionsWithLineage(pExpr, pResult, pSrcBlock, pCtx, numOfOutput, pPseudoList, pExtraParams,
-                                          doSelectFunc, hasIndefRowsFunc, pTaskInfo, NULL, NULL, NULL);
+                                          doSelectFunc, hasIndefRowsFunc, pTaskInfo, NULL, NULL, NULL, pSkipExprIdx);
 }
 
 int32_t projectApplyFunctions(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock, SqlFunctionCtx* pCtx,
                               int32_t numOfOutput, SArray* pPseudoList, const void* pExtraParams,
                               SExecTaskInfo* pTaskInfo) {
   return projectApplyFunctionsWithSelect(pExpr, pResult, pSrcBlock, pCtx, numOfOutput, pPseudoList, pExtraParams,
-                                         false, true, pTaskInfo);
+                                         false, true, pTaskInfo, NULL);
 }
 
 int32_t projectResolveStreamJoinFilter(SOperatorInfo* pOperator, SStreamJoinFilterSpec* pSpec, bool* pEligible) {

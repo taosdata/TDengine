@@ -85,6 +85,10 @@ typedef struct SScalarExtraInfo {
   sclIsTaskKilled    isTaskKilled; // points to executor's isTaskKilled()
   const SCorrelationEvalContext*  pCorrelation;
   const SScalarPartitionEval     *partitionEval;
+  // Time window range used to evaluate window pseudo columns (_wstart/_wend/_wduration).
+  bool               hasWinInfo;
+  int64_t            winStartTs;
+  int64_t            winEndTs;
 } SScalarExtraInfo;
 
 int64_t scalarGetStatementTimestamp(const SFunctionNode *pFunc, int64_t statementTimeNs);
