@@ -69,6 +69,7 @@ TEST(SubQueryMsgTest, OrdinaryMessageAndIndexedProducerIdentity) {
   SSubQueryMsg oldDecoded = {0};
   ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSSubQueryMsg(oldWire.data(), oldWire.size(), &oldDecoded));
   EXPECT_EQ(0U, oldDecoded.correlation.rootExecutionId);
+  EXPECT_FALSE(oldDecoded.hasSubEndpoints);
   EXPECT_EQ(nullptr, oldDecoded.subEndPoints);
   tFreeSSubQueryMsg(&oldDecoded);
 
@@ -89,10 +90,19 @@ TEST(SubQueryMsgTest, OrdinaryMessageAndIndexedProducerIdentity) {
   EXPECT_EQ(QUERY_NODE_DOWNSTREAM_SOURCE,
             ((SDownstreamSourceNode*)taosArrayGetP(newDecoded.subEndPoints, 0))->type);
   EXPECT_TRUE(newDecoded.allowFollowerRead);
+  EXPECT_TRUE(newDecoded.hasSubEndpoints);
   SSubQueryMsg peek = {};
   EXPECT_EQ(0, tDeserializeSSubQueryMsgExt(newWire.data(), newWire.size(), &peek, TSDB_SUBQ_DEC_SKIP_ALL));
+  EXPECT_TRUE(peek.hasSubEndpoints);
+  EXPECT_EQ(nullptr, peek.subEndPoints);
   EXPECT_TRUE(peek.allowFollowerRead);
   tFreeSSubQueryMsg(&peek);
+  SSubQueryMsg skippedEndpoints = {};
+  ASSERT_EQ(0, tDeserializeSSubQueryMsgExt(newWire.data(), newWire.size(), &skippedEndpoints,
+                                          TSDB_SUBQ_DEC_SKIP_ENDPOINTS));
+  EXPECT_TRUE(skippedEndpoints.hasSubEndpoints);
+  EXPECT_EQ(nullptr, skippedEndpoints.subEndPoints);
+  tFreeSSubQueryMsg(&skippedEndpoints);
   EXPECT_EQ(0U, newDecoded.correlation.rootExecutionId);
   tFreeSSubQueryMsg(&newDecoded);
 }

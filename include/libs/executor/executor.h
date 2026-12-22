@@ -44,6 +44,7 @@ struct SSubplan;
 struct SSDataBlock;
 struct TdFile;
 struct SSpillCryptCtx;
+typedef struct SSubQQueryScope SSubQQueryScope;
 
 typedef int32_t (*localFetchFp)(void*, uint64_t, uint64_t, uint64_t, uint64_t, int64_t, int32_t, void**, SArray*);
 typedef int32_t (*localResultBlockFp)(void* param, struct SSDataBlock* pBlock, bool* pContinue);
@@ -88,6 +89,7 @@ typedef struct {
   bool               cacheSttStatis;
   int64_t            txnId;  // batch meta txn ID for same-txn visibility
   SCorrelationTaskSession* pCorrelationSession;
+  SSubQQueryScope* pSubQScope;  // Borrowed from the qworker task.
 } SReadHandle;
 
 typedef struct STrueForInfo {

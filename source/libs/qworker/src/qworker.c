@@ -1410,6 +1410,11 @@ int32_t qwPreprocessQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
     QW_ERR_JRET(qwInitSession(QW_FPARAMS(), ctx, &ctx->memPoolSession));
   }
 
+  if (qwMsg->hasSubEndpoints && NULL != mgmt->msgCb.pSubQCache) {
+    uint64_t rootQueryId = ctx->correlation.rootExecutionId ? ctx->correlation.rootQueryId : qId;
+    uint64_t rootClientId = ctx->correlation.rootExecutionId ? ctx->correlation.rootClientId : cId;
+    QW_ERR_JRET(qSubQCacheAttachQueryScope(mgmt->msgCb.pSubQCache, rootQueryId, rootClientId, &ctx->pSubQScope));
+  }
   QW_ERR_JRET(qwAddTaskStatus(QW_FPARAMS(), JOB_TASK_STATUS_INIT));
 
   QW_ERR_JRET(qwSendQueryRsp(QW_FPARAMS(), qwMsg->msgType + 1, ctx, code, true));
@@ -1660,6 +1665,9 @@ int32_t qwProcessQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg, char *sql) {
   QW_ERR_JRET(qwCreateCorrelationTaskSession(QW_FPARAMS(), qwMsg, ctx));
   if (NULL != ctx->pCorrelationSession) {
     ((SReadHandle*)qwMsg->node)->pCorrelationSession = ctx->pCorrelationSession;
+  }
+  if (NULL != ctx->pSubQScope) {
+    ((SReadHandle*)qwMsg->node)->pSubQScope = ctx->pSubQScope;
   }
 
   taosEnableMemPoolUsage(ctx->memPoolSession);

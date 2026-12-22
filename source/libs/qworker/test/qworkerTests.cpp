@@ -52,6 +52,7 @@
 #include "qwInt.h"
 #include "qwMsg.h"
 #include "qwSubQPreproc.h"
+#include "../../executor/inc/subqcacheInt.h"
 #include "stub.h"
 #include "taos.h"
 #include "tdatablock.h"
@@ -2381,6 +2382,129 @@ int main(int argc, char **argv) {
 }
 
 #pragma GCC diagnostic pop
+
+namespace {
+class SubqueryScopeTest : public testing::Test {
+ protected:
+  SQWorker worker = {};
+  Stub stub;
+  const uint64_t client = 42;
+  int32_t savedPolicy = 0;
+
+  void SetUp() override {
+    savedPolicy = tsQueryRspPolicy;
+    tsQueryRspPolicy = QUERY_RSP_POLICY_QUICK;
+    worker.cfg.maxSchTaskNum = 4;
+    worker.ctxHash = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
+    worker.schHash = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+    ASSERT_NE(nullptr, worker.ctxHash);
+    ASSERT_NE(nullptr, worker.schHash);
+    ASSERT_EQ(0, qSubQCacheCreate(0, &worker.msgCb.pSubQCache));
+    stub.set(qwRegisterQueryBrokenLinkArg, +[](QW_FPARAMS_DEF, SRpcHandleInfo*) -> int32_t { return 0; });
+    stub.set(qwBuildAndSendQueryRsp, +[](int32_t, SRpcHandleInfo*, int32_t, SQWTaskCtx*) -> int32_t { return 0; });
+  }
+
+  void TearDown() override {
+    tsQueryRspPolicy = savedPolicy;
+    auto* sch = static_cast<SQWSchStatus*>(taosHashGet(worker.schHash, &client, sizeof(client)));
+    if (sch) taosHashCleanup(sch->tasksHash);
+    taosHashCleanup(worker.schHash);
+    taosHashCleanup(worker.ctxHash);
+    qSubQCacheDestroy(worker.msgCb.pSubQCache);
+  }
+
+  int32_t preprocess(uint64_t task, bool endpoints) {
+    SQWMsg msg = {};
+    msg.hasSubEndpoints = endpoints;
+    msg.msgType = TDMT_SCH_QUERY;
+    return qwPreprocessQuery(&worker, 1, 7, client, task, 0, 1, &msg);
+  }
+
+  int32_t drop(uint64_t task) { return qwDropTask(&worker, 1, 7, client, task, 0, 1); }
+
+  SQWTaskCtx* acquire(uint64_t task) {
+    SQWTaskCtx* ctx = nullptr;
+    EXPECT_EQ(0, qwAcquireTaskCtx(&worker, 1, 7, client, task, 0, 1, &ctx));
+    return ctx;
+  }
+};
+
+TEST_F(SubqueryScopeTest, countsPreprocessedTasksAndRollsBackFailure) {
+  auto* cache = worker.msgCb.pSubQCache;
+  ASSERT_EQ(0, preprocess(1, false));
+  EXPECT_EQ(0, qSubQCacheTestGetScopeSize(cache));
+  ASSERT_EQ(0, drop(1));
+  ASSERT_EQ(0, preprocess(2, true));
+  ASSERT_EQ(0, preprocess(3, true));
+  EXPECT_EQ(1, qSubQCacheTestGetScopeSize(cache));
+  ASSERT_EQ(0, drop(2));
+  EXPECT_EQ(1, qSubQCacheTestGetScopeSize(cache));
+  ASSERT_EQ(0, drop(3));
+  EXPECT_EQ(0, qSubQCacheTestGetScopeSize(cache));
+
+  stub.reset(qwBuildAndSendQueryRsp);
+  stub.set(qwBuildAndSendQueryRsp, +[](int32_t, SRpcHandleInfo*, int32_t, SQWTaskCtx* ctx) -> int32_t {
+    EXPECT_NE(nullptr, ctx->pSubQScope);
+    return TSDB_CODE_RPC_NETWORK_UNAVAIL;
+  });
+  EXPECT_EQ(TSDB_CODE_RPC_NETWORK_UNAVAIL, preprocess(4, true));
+  EXPECT_EQ(0, taosHashGetSize(worker.ctxHash));
+  EXPECT_EQ(0, qSubQCacheTestGetScopeSize(cache));
+  EXPECT_EQ(0, qSubQCacheTestGetMapSize(cache));
+  EXPECT_EQ(0, qSubQCacheTestGetActiveEntries(cache));
+}
+
+TEST_F(SubqueryScopeTest, completedTaskHandleDetachesScopeBeforeContextDrop) {
+  auto* cache = worker.msgCb.pSubQCache;
+  stub.set(qDestroyTask, +[](qTaskInfo_t) {});
+
+  ASSERT_EQ(0, preprocess(10, true));
+  ASSERT_EQ(0, preprocess(11, true));
+  EXPECT_EQ(1, qSubQCacheTestGetScopeSize(cache));
+
+  SQWTaskCtx* c10 = acquire(10);
+  ASSERT_NE(nullptr, c10);
+  c10->needFetch = true;
+  c10->taskHandle = reinterpret_cast<qTaskInfo_t>(static_cast<uintptr_t>(0x10));
+  ASSERT_EQ(0, qwHandleTaskComplete(&worker, 1, 7, client, 10, 0, 1, c10));
+  EXPECT_EQ(nullptr, c10->taskHandle);
+  EXPECT_EQ(nullptr, c10->pSubQScope);
+  qwReleaseTaskCtx(&worker, c10);
+  EXPECT_EQ(1, qSubQCacheTestGetScopeSize(cache));
+
+  SQWTaskCtx* c11 = acquire(11);
+  ASSERT_NE(nullptr, c11);
+  c11->needFetch = true;
+  c11->taskHandle = reinterpret_cast<qTaskInfo_t>(static_cast<uintptr_t>(0x11));
+  ASSERT_EQ(0, qwHandleTaskComplete(&worker, 1, 7, client, 11, 0, 1, c11));
+  EXPECT_EQ(nullptr, c11->taskHandle);
+  EXPECT_EQ(nullptr, c11->pSubQScope);
+  qwReleaseTaskCtx(&worker, c11);
+  EXPECT_EQ(0, qSubQCacheTestGetScopeSize(cache));
+  EXPECT_EQ(0, qSubQCacheTestGetMapSize(cache));
+  EXPECT_EQ(0, qSubQCacheTestGetActiveEntries(cache));
+
+  ASSERT_EQ(0, drop(10));
+  ASSERT_EQ(0, drop(11));
+  EXPECT_EQ(0, qSubQCacheTestGetScopeSize(cache));
+
+  ASSERT_EQ(0, preprocess(12, true));
+  SQWTaskCtx* c12 = acquire(12);
+  ASSERT_NE(nullptr, c12);
+  c12->needFetch = true;
+  c12->delayFreeTask = true;
+  c12->taskHandle = reinterpret_cast<qTaskInfo_t>(static_cast<uintptr_t>(0x12));
+  ASSERT_EQ(0, qwHandleTaskComplete(&worker, 1, 7, client, 12, 0, 1, c12));
+  EXPECT_NE(nullptr, c12->taskHandle);
+  EXPECT_NE(nullptr, c12->pSubQScope);
+  qwReleaseTaskCtx(&worker, c12);
+  EXPECT_EQ(1, qSubQCacheTestGetScopeSize(cache));
+
+  ASSERT_EQ(0, drop(12));
+  EXPECT_EQ(0, qSubQCacheTestGetScopeSize(cache));
+  EXPECT_EQ(0, qSubQCacheTestGetActiveEntries(cache));
+}
+}  // namespace
 
 class SubqueryPreprocessTest : public testing::Test {
  protected:
