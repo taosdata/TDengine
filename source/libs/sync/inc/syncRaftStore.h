@@ -38,6 +38,8 @@ void raftStoreNextTerm(SSyncNode *pNode);
 void raftStoreSetTerm(SSyncNode *pNode, SyncTerm term);
 SyncTerm raftStoreGetTerm(SSyncNode *pNode);
 SyncTerm raftStoreTryGetTerm(SSyncNode *pNode);
+// Non-blocking lock-free read of the cached term. Never returns a contention sentinel.
+SyncTerm raftStoreGetTermFast(SSyncNode *pNode);
 
 #ifdef __cplusplus
 }
