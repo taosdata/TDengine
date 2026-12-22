@@ -15034,12 +15034,16 @@ static int32_t translateRealTable(STranslateContext* pCxt, SNode** pTable, bool 
           }
         }
         // Source not found: when federated query is enabled and the original error was
-        // "local database not exist", report a more specific "external source not found" error
-        // so that callers can distinguish missing ext sources from missing local databases.
+        // "local database not exist", the leading segment is neither a local database nor
+        // an external source.  Keep TSDB_CODE_EXT_SOURCE_NOT_FOUND for callers that
+        // distinguish this lookup path, but name both possibilities in the message so a
+        // mistyped database name is not reported as a bare "External source not found".
         if (localDbMissing) {
           parserDebug("translateRealTable remap error: local-db-missing -> ext-source-not-found, source:%s table:%s",
                       pRealTable->table.dbName, pRealTable->table.tableName);
-          code = TSDB_CODE_EXT_SOURCE_NOT_FOUND;
+          code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_EXT_SOURCE_NOT_FOUND,
+                                         "Database '%s' does not exist, and external source '%s' was not found",
+                                         pRealTable->table.dbName, pRealTable->table.dbName);
         }
       }
 #endif
@@ -50299,6 +50303,13 @@ int32_t translate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMe
         code = TSDB_CODE_SUCCESS;
       } else {
         nodesDestroyNode((SNode*)pExtStmt);
+        if (TSDB_CODE_EXT_SOURCE_NOT_FOUND == extCode) {
+          // The 1-seg name is neither a local database nor an external source:
+          // report both possibilities instead of a bare "External source not found".
+          extCode = generateSyntaxErrMsgExt(&cxt.msgBuf, TSDB_CODE_EXT_SOURCE_NOT_FOUND,
+                                            "Database '%s' does not exist, and external source '%s' was not found",
+                                            pUseDbStmt->dbName, pUseDbStmt->dbName);
+        }
         code = extCode;
       }
     }

@@ -41312,3 +41312,121 @@ TEST_F(ParaTablesSortMergeTest, GuardConditionsKeepBaselinePathsUnchanged) {
 }
 
 }  // namespace
+
+extern "C" int32_t dynQueryCtrlTestBuildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName* name,
+                                                    SUseDbOutput* output);
+
+namespace {
+
+std::vector<SMsgSendInfo*> gVtbUseDbRequests;
+
+int32_t vtbUseDbCaptureSend(void*, SEpSet*, int64_t*, SMsgSendInfo* message) {
+  gVtbUseDbRequests.push_back(message);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t vtbUseDbReplySend(void*, SEpSet*, int64_t*, SMsgSendInfo* message) {
+  SUseDbRsp rsp = {};
+  tstrncpy(rsp.db, "1.db", sizeof(rsp.db));
+  rsp.uid = 4838;
+  int32_t len = tSerializeSUseDbRsp(nullptr, 0, &rsp);
+  SDataBuf buf = {};
+  buf.pData = len > 0 ? taosMemoryCalloc(1, len) : nullptr;
+  buf.len = len;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (buf.pData == nullptr || tSerializeSUseDbRsp(buf.pData, len, &rsp) != len) {
+    code = TSDB_CODE_INVALID_MSG;
+  }
+  (void)message->fp(message->param, &buf, code);
+  destroySendMsgInfo(message);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t vtbUseDbBrokenLinkSend(void*, SEpSet*, int64_t*, SMsgSendInfo* message) {
+  SDataBuf buf = {};
+  (void)message->fp(message->param, &buf, TSDB_CODE_RPC_BROKEN_LINK);
+  destroySendMsgInfo(message);
+  return TSDB_CODE_SUCCESS;
+}
+
+struct VtbUseDbHarness {
+  SExecTaskInfo  task{};
+  SMsgCb         msgCb{};
+  SName          name{};
+  SOperatorInfo* op = nullptr;
+
+  VtbUseDbHarness() {
+    task.id.queryId = 0x4838;
+    msgCb.clientRpc = reinterpret_cast<void*>(0x1);
+    op = static_cast<SOperatorInfo*>(taosMemoryCalloc(1, sizeof(SOperatorInfo)));
+    if (op != nullptr) {
+      op->pTaskInfo = &task;
+      op->info = taosMemoryCalloc(1, sizeof(SDynQueryCtrlOperatorInfo));
+    }
+  }
+  ~VtbUseDbHarness() { destroyOperator(); }
+
+  bool ready() { return op != nullptr && op->info != nullptr && tNameSetDbName(&name, 1, "db", 2) == 0; }
+
+  void destroyOperator() {
+    if (op != nullptr) {
+      taosMemoryFree(op->info);
+      taosMemoryFreeClear(op);
+    }
+  }
+};
+
+}  // namespace
+
+TEST(DynQueryCtrlVtbRpcTest, UseDbRspIsDecodedByWaiter) {
+  VtbUseDbHarness h;
+  ASSERT_TRUE(h.ready());
+  Stub stub;
+  stub.set(asyncSendMsgToServer, vtbUseDbReplySend);
+  SUseDbOutput output = {};
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dynQueryCtrlTestBuildDbVgInfoMap(h.op, &h.msgCb, &h.name, &output));
+  stub.reset(asyncSendMsgToServer);
+  EXPECT_EQ(4838, output.dbId);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, h.task.code);
+  freeVgInfo(output.dbVgroup);
+}
+
+TEST(DynQueryCtrlVtbRpcTest, ErrorRspFailsWaiterFast) {
+  VtbUseDbHarness h;
+  ASSERT_TRUE(h.ready());
+  Stub stub;
+  stub.set(asyncSendMsgToServer, vtbUseDbBrokenLinkSend);
+  SUseDbOutput output = {};
+  EXPECT_EQ(TSDB_CODE_RPC_NETWORK_ERROR, dynQueryCtrlTestBuildDbVgInfoMap(h.op, &h.msgCb, &h.name, &output));
+  stub.reset(asyncSendMsgToServer);
+  EXPECT_EQ(TSDB_CODE_RPC_NETWORK_ERROR, h.task.code);
+  EXPECT_EQ(nullptr, output.dbVgroup);
+}
+
+// A killed task stops waiting and may free the dyn-query operator before the use-db rsp
+// arrives. The late callback must only touch its own context: ASan flags any access to the
+// freed operator, and LSan flags the context if the last reference is never dropped.
+TEST(DynQueryCtrlVtbRpcTest, LateUseDbRspAfterOperatorDestroyOnlyTouchesContext) {
+  VtbUseDbHarness h;
+  ASSERT_TRUE(h.ready());
+  h.task.code = TSDB_CODE_TSC_QUERY_KILLED;
+  gVtbUseDbRequests.clear();
+  Stub stub;
+  stub.set(asyncSendMsgToServer, vtbUseDbCaptureSend);
+  SUseDbOutput output = {};
+  EXPECT_EQ(TSDB_CODE_TSC_QUERY_KILLED, dynQueryCtrlTestBuildDbVgInfoMap(h.op, &h.msgCb, &h.name, &output));
+  stub.reset(asyncSendMsgToServer);
+  ASSERT_EQ(1u, gVtbUseDbRequests.size());
+  SMsgSendInfo* request = gVtbUseDbRequests[0];
+  gVtbUseDbRequests.clear();
+  EXPECT_NE(static_cast<void*>(h.op), request->param);
+
+  h.destroyOperator();
+
+  SDataBuf buf = {};
+  buf.len = 16;
+  buf.pData = taosMemoryCalloc(1, buf.len);
+  ASSERT_NE(nullptr, buf.pData);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, request->fp(request->param, &buf, TSDB_CODE_SUCCESS));
+  destroySendMsgInfo(request);
+}

@@ -618,7 +618,7 @@ class MockCatalogServiceImpl {
   int32_t catalogGetDBVgListImpl(const string& dbName, SArray** pVgList) const {
     DbMetaCache::const_iterator it = meta_.find(dbName);
     if (meta_.end() == it) {
-      return TSDB_CODE_FAILED;
+      return TSDB_CODE_MND_DB_NOT_EXIST;
     }
     std::set<int32_t> vgSet;
     *pVgList = taosArrayInit(it->second.size(), sizeof(SVgroupInfo));

@@ -51,7 +51,7 @@ def handle_series_diagnosis(request):
 
     Request format for the built-in algorithms (one series = one sample):
     {
-        "algo": "mad",
+        "algo": "diagnosis_iforest",
         "data": [[v1, v2, ...], [v1, v2, ...], ...],  # 5..256 series, <= 400000 points in total
         "schema": [["ts", "TIMESTAMP", 8], ["val", "DOUBLE", 8]],
         "option": "..."
@@ -59,7 +59,7 @@ def handle_series_diagnosis(request):
 
     Response for the built-in algorithms, one score per input series:
     {
-        "algo": "mad",
+        "algo": "diagnosis_iforest",
         "res": [<float>, ...],
         "rows": <number of series>
     }

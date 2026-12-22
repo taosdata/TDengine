@@ -3569,7 +3569,7 @@ taosd 会将监控指标上报给 taosKeeper，这些监控指标会被 taosKeep
 | code           | INT32_T   |         | sql 执行返回码，0 表示成功                               |
 | error\_info    | VARCHAR   |         | sql 执行失败时，记录的错误信息                           |
 | type           | INT8_T    |         | sql 语句的类型（1：查询，2：写入，4：其他）                  |
-| rows\_num      | INT64_T   |         | sql 执行结果的记录数目                                   |
+| rows\_num      | INT64_T   |         | 查询为客户端已拉取的行数；写入/删除为受影响行数                 |
 | sql            | VARCHAR   |         | sql 语句的字符串                                       |
 | process\_name  | VARCHAR   |         | 进程名称                                              |
 | process\_id    | VARCHAR   |         | 进程 id                                              |
@@ -3577,3 +3577,15 @@ taosd 会将监控指标上报给 taosKeeper，这些监控指标会被 taosKeep
 | user           | VARCHAR   | TAG     | 执行 sql 语句的用户                                    |
 | ip             | VARCHAR   | TAG     | 记录执行 sql 语句的 client 的 ip 地址                   |
 | cluster\_id    | VARCHAR   | TAG     | cluster id                                           |
+
+:::note
+
+`rows_num` 按语句类型区分：
+
+- 查询语句为历次拉取批次返回行数的累加值，不等于查询结果的总行数，仅统计请求结束前客户端已拉取的部分；
+- 写入/删除语句为服务端返回的受影响行数；
+- DDL 等不产生行数的语句为 0。
+
+由于慢查询在请求结束时上报，若查询中途结束或应用未拉取结果，查询语句的该值可能为 0 或偏小。
+
+:::
