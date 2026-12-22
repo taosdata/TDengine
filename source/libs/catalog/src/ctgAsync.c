@@ -6446,10 +6446,13 @@ int32_t ctgGetVStbRefDbsCb(SCtgTaskReq* pReq) {
     case CTG_TASK_GET_DB_VGROUP: {
       SDBVgInfo* pDb = (SDBVgInfo*)pTask->subRes.res;
 
-      pCtx->pVgroups = taosArrayDup(pDb->vgArray, NULL);
-      if (NULL == pCtx->pVgroups) {
-        CTG_ERR_JRET(terrno);
+      if (NULL == pDb || NULL == pDb->vgHash) {
+        CTG_ERR_JRET(TSDB_CODE_CTG_INTERNAL_ERROR);
       }
+
+      // cloneDbVgInfo leaves vgArray unset. The parent owns it across subtasks.
+      CTG_ERR_JRET(ctgMakeVgArray(pDb, pCtx->pNames->dbname, false));
+      TSWAP(pCtx->pVgroups, pDb->vgArray);
       pCtx->clonedVgroups = true;
       break;
     }
