@@ -31,7 +31,7 @@ KILL COMPACT compact_id FORCE;
 - You can specify the start time of the COMPACT data with the start with keyword
 - You can specify the end time of the COMPACT data with the end with keyword
 - You can specify the META_ONLY keyword to only compact the meta data which are not compacted by default. Meta data compaction can block write and the database compacting meta should stop write and query
-- A file group will not be compacted if no new data has been written since the last compaction, unless the FORCE keyword is specified  
+- A file set will not be compacted if no new data has been written since the last compaction, unless the FORCE keyword is specified
 - The COMPACT command will return the ID of the COMPACT task
 - COMPACT tasks are executed asynchronously in the background, and you can view the progress of COMPACT tasks using the SHOW COMPACTS command
 - The SHOW command will return the ID of the COMPACT task, and you can terminate the COMPACT task using the KILL COMPACT command
@@ -40,6 +40,8 @@ KILL COMPACT compact_id FORCE;
 
 - COMPACT is asynchronous; after executing the COMPACT command, it returns without waiting for the COMPACT to finish. If a previous COMPACT has not completed, it will wait for the previous task to finish before returning.
 - COMPACT may block writing, especially in databases where stt_trigger = 1, but it does not block queries.
+- Data compaction (excluding `META_ONLY`) operates on a file set (fileset) as its minimum unit: `start with` and `end with` only select the file sets that cover the time range; a file set is never partially compacted, and every selected file set is reorganized as a whole. `META_ONLY` rebuilds metadata and is not affected by these two time parameters.
+- `KILL COMPACT compact_id` sends a stop request to the vnodes involved in the compact: queued compact tasks are cancelled; a file-set compaction in progress detects the kill flag while processing and aborts, and its result is not committed. A running `COMPACT ... META_ONLY` metadata rebuild is not interrupted and runs to completion.
 - `KILL COMPACT compact_id FORCE` bypasses the normal mnode-driven cleanup of a compact task and forcefully removes the compact record from the SDB. This allows the task to be terminated immediately even when a dnode is offline, without waiting for it to recover. **This operation carries risk**: data files being modified during compaction may be left in an intermediate state, as forceful record deletion does not trigger cleanup on the offline node, which can result in data file corruption. **Use this command only when a node is completely broken and cannot be recovered.** If the node can still be started, it is strongly recommended to bring it back online first and then terminate the task with `KILL COMPACT` (without `FORCE`).
 
 ## Scanning Data

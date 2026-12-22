@@ -1597,7 +1597,7 @@ typedef struct SStreamTriggerTask {
 
   // runtime status
   volatile int8_t           checkpointSyncState;
-  volatile int64_t          reloadCheckpointRequestId;
+  volatile int64_t          checkpointSyncRequestId;  // in-flight startup request ID; 0 when idle
   volatile int8_t           historyFinished;
   bool                     stateTrueForHistoryReplay;
   bool                     stateTrueForHistoryCheckpoint;

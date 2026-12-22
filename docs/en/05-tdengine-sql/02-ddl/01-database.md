@@ -541,4 +541,13 @@ SHOW db_name.disk_info;
 
 View the compression ratio and disk usage of the database db_name
 
-This command is essentially equivalent to `select sum(data1 + data2 + data3)/sum(raw_data), sum(data1 + data2 + data3) from information_schema.ins_disk_usage where db_name="dbname"`
+This command is essentially equivalent to `select sum(data1 + data2 + data3)/sum(raw_data), sum(data1 + data2 + data3) from information_schema.ins_disk_usage where db_name="dbname"`.
+
+:::warning
+
+1. Each execution of `disk_info` traverses the disk directories and estimates every table. When the data volume is large (many `vnode`s or tables), it can take tens of seconds or longer, so do not run it frequently or during peak business hours.
+2. When querying `ins_disk_usage` directly, selecting any column from `wal_size` through `raw_data` triggers the same directory walks; if `raw_data` is also selected, the per-table estimate is triggered as well.
+3. If you only need total disk usage, querying `SUM(data1 + data2 + data3)` skips the per-table estimate.
+4. If S3 object storage is enabled, the command usually times out because of the higher latency of object storage; querying `ins_disk_usage` directly may time out as well.
+
+:::

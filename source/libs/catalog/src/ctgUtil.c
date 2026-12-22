@@ -914,10 +914,8 @@ void ctgFreeSubTaskRes(CTG_TASK_TYPE type, void** pRes) {
       break;
     }
     case CTG_TASK_GET_DB_VGROUP: {
-      if (*pRes) {
-        SDBVgInfo* pInfo = (SDBVgInfo*)*pRes;
-        freeVgInfo(pInfo);
-      }
+      freeVgInfo(*pRes);
+      *pRes = NULL;
       break;
     }
     case CTG_TASK_GET_DB_CFG: {

@@ -49,6 +49,7 @@ class TestWindowProjection:
         self.fill_inans()
         self.largedata_inans()
         self.partition_inans()
+        self.pseudo_col_nested_expr()
 
     # ==================================================================
     # Data preparation helpers
@@ -377,3 +378,175 @@ class TestWindowProjection:
         tdCom.compare_testcase_result(
             sqlFile, ansFile, "test_window_projection_partition"
         )
+
+    def pseudo_col_nested_expr(self):
+        """Nested window pseudo columns in scalar expressions
+
+        _wstart/_wend/_wduration used inside scalar expressions (CAST, arithmetic,
+        TIMEDIFF) together with raw columns must not crash taosd and must return the
+        same window bounds as the top-level pseudo columns. Covers fixed INTERVAL
+        windows, dynamic SESSION windows, expressions that only become valid under
+        the final dynamic window bounds, and 10000-row single windows (sealed blocks
+        plus tail block) for SESSION/COUNT/STATE/EVENT windows.
+        """
+        tdSql.execute("DROP DATABASE IF EXISTS test_wp_pseudo_nested")
+        tdSql.execute("CREATE DATABASE test_wp_pseudo_nested VGROUPS 1")
+        tdSql.execute("USE test_wp_pseudo_nested")
+        tdSql.execute("CREATE TABLE t_interval (ts TIMESTAMP, power INT)")
+        tdSql.execute(
+            "CREATE STABLE st_session (ts TIMESTAMP, power INT) TAGS (gid INT)"
+        )
+        tdSql.execute("CREATE TABLE t_session USING st_session TAGS (1)")
+        tdSql.execute("CREATE TABLE t_big (ts TIMESTAMP, v INT)")
+        tdSql.execute("CREATE TABLE t_state (ts TIMESTAMP, st INT)")
+
+        base = datetime.datetime(2026, 1, 1, 8, 0, 0)
+        vals = []
+        for i in range(1200):
+            ts = (base + datetime.timedelta(seconds=i)).strftime("%Y-%m-%d %H:%M:%S.000")
+            vals.append(f"('{ts}', {i % 100})")
+        for start in range(0, len(vals), 500):
+            tdSql.execute(
+                "INSERT INTO t_interval VALUES " + ",".join(vals[start:start + 500])
+            )
+
+        # 600 rows per session window with a gap of 11s after the 600th row.
+        vals = []
+        t = base
+        for i in range(1200):
+            if i == 600:
+                t += datetime.timedelta(seconds=10)
+            ts = t.strftime("%Y-%m-%d %H:%M:%S.000")
+            vals.append(f"('{ts}', {i % 100})")
+            t += datetime.timedelta(seconds=1)
+        for start in range(0, len(vals), 500):
+            tdSql.execute(
+                "INSERT INTO t_session VALUES " + ",".join(vals[start:start + 500])
+            )
+
+        # 10000 rows in one window: exceeds the 4096-row dynamic window output
+        # capacity so sealed blocks plus the tail block are exercised.
+        big_vals = []
+        state_vals = []
+        for i in range(10000):
+            ts = (base + datetime.timedelta(seconds=i)).strftime("%Y-%m-%d %H:%M:%S.000")
+            big_vals.append(f"('{ts}', {i})")
+            state_vals.append(f"('{ts}', 0)")
+        for start in range(0, len(big_vals), 500):
+            tdSql.execute("INSERT INTO t_big VALUES " + ",".join(big_vals[start:start + 500]))
+            tdSql.execute("INSERT INTO t_state VALUES " + ",".join(state_vals[start:start + 500]))
+
+        # 1200 rows cover two 10m windows (600 rows each, spanning output blocks).
+        tdSql.query(
+            "SELECT _wstart, _wend, "
+            "CAST(_wend AS BIGINT) - CAST(_wstart AS BIGINT) + 1 AS slot_ms, "
+            "TIMEDIFF(_wend, _wstart) AS td, _wduration AS wd, "
+            "TO_ISO8601(_wstart) AS iso_ws, "
+            "TO_ISO8601(CAST(CAST(_wstart AS BIGINT) AS TIMESTAMP)) AS iso_ws_nested, "
+            "TO_ISO8601(_wend) AS iso_we, "
+            "TO_ISO8601(CAST(CAST(_wend AS BIGINT) AS TIMESTAMP)) AS iso_we_nested, "
+            "ts, power "
+            "FROM t_interval "
+            "WHERE ts >= '2026-01-01 08:00:00' AND ts < '2026-01-01 08:20:00' "
+            "INTERVAL(10m)"
+        )
+        tdSql.checkRows(1200)
+        interval_windows = set()
+        for row in tdSql.queryResult:
+            slot_ms, td, wd = int(row[2]), int(row[3]), int(row[4])
+            assert slot_ms == 600000, row
+            assert td == 599999, row
+            assert wd == 599999, row
+            assert row[5] == row[6], row
+            assert row[7] == row[8], row
+            interval_windows.add((row[5], row[7]))
+        assert len(interval_windows) == 2, interval_windows
+
+        # Session windows close only after their final range is known; every row of
+        # a window must still report one consistent window range for nested casts.
+        tdSql.query(
+            "SELECT _wstart, _wend, CAST(_wstart AS BIGINT) AS ws, "
+            "CAST(_wend AS BIGINT) AS we, CAST(_wend AS BIGINT) - CAST(_wstart AS BIGINT) AS d, "
+            "TIMEDIFF(_wend, _wstart) AS td, _wduration AS wd, "
+            "TO_ISO8601(_wstart) AS iso_ws, "
+            "TO_ISO8601(CAST(CAST(_wstart AS BIGINT) AS TIMESTAMP)) AS iso_ws_nested, "
+            "TO_ISO8601(_wend) AS iso_we, "
+            "TO_ISO8601(CAST(CAST(_wend AS BIGINT) AS TIMESTAMP)) AS iso_we_nested, ts "
+            "FROM t_session SESSION(ts, 3s)"
+        )
+        tdSql.checkRows(1200)
+        session_counts = {}
+        for row in tdSql.queryResult:
+            ws, we = int(row[2]), int(row[3])
+            d, td, wd = int(row[4]), int(row[5]), int(row[6])
+            assert we - ws == d, row
+            assert d == td, row
+            assert d == wd, row
+            assert row[7] == row[8], row
+            assert row[9] == row[10], row
+            key = (ws, we)
+            session_counts[key] = session_counts.get(key, 0) + 1
+        assert len(session_counts) == 2, session_counts
+        assert sorted(session_counts.values()) == [600, 600], session_counts
+
+        # One 10000-row window across sealed blocks and the tail block for all
+        # dynamic window types: every row must report the final range.
+        def check_single_window(sql):
+            tdSql.query(sql)
+            tdSql.checkRows(10000)
+            cs_set = set()
+            cw_set = set()
+            ts_list = []
+            for row in tdSql.queryResult:
+                cs, cw, wd, ts_ms = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+                assert wd == 9999000, row
+                assert cw - cs == 9999000, row
+                cs_set.add(cs)
+                cw_set.add(cw)
+                ts_list.append(ts_ms)
+            assert len(cs_set) == 1, len(cs_set)
+            assert len(cw_set) == 1, len(cw_set)
+            assert cs_set.pop() == min(ts_list)
+            assert cw_set.pop() == max(ts_list)
+            assert max(ts_list) - min(ts_list) == 9999000
+
+        check_single_window(
+            "SELECT CAST(_wstart AS BIGINT) AS cs, CAST(_wend AS BIGINT) AS cw, "
+            "_wduration AS wd, CAST(ts AS BIGINT) AS ts_ms FROM t_big SESSION(ts, 3s)"
+        )
+        check_single_window(
+            "SELECT CAST(_wstart AS BIGINT) AS cs, CAST(_wend AS BIGINT) AS cw, "
+            "_wduration AS wd, CAST(ts AS BIGINT) AS ts_ms FROM t_big COUNT_WINDOW(10000)"
+        )
+        check_single_window(
+            "SELECT CAST(_wstart AS BIGINT) AS cs, CAST(_wend AS BIGINT) AS cw, "
+            "_wduration AS wd, CAST(ts AS BIGINT) AS ts_ms FROM t_state STATE_WINDOW(st)"
+        )
+        check_single_window(
+            "SELECT CAST(_wstart AS BIGINT) AS cs, CAST(_wend AS BIGINT) AS cw, "
+            "_wduration AS wd, CAST(ts AS BIGINT) AS ts_ms FROM t_big "
+            "event_window start with v = 0 end with v = 9999"
+        )
+
+        # Expressions whose temporary window value would fail must be evaluated only
+        # with the final window bounds (here _wduration is 9999000).
+        tdSql.query(
+            "SELECT ts, _wduration, "
+            "repeat('a', CASE WHEN _wduration < 5000000 THEN 100000 ELSE 1 END) AS r "
+            "FROM t_big SESSION(ts, 3s)"
+        )
+        tdSql.checkRows(10000)
+        for row in tdSql.queryResult:
+            assert int(row[1]) == 9999000, row
+            assert row[2] == "a", row
+
+        tdSql.query(
+            "SELECT ts, "
+            "mask_partial('abc', CAST(_wduration/1000-5000 AS INT), 0, 'x') AS m "
+            "FROM t_big SESSION(ts, 3s)"
+        )
+        tdSql.checkRows(10000)
+        for row in tdSql.queryResult:
+            assert row[1] == "xxx", row
+
+        tdSql.execute("DROP DATABASE IF EXISTS test_wp_pseudo_nested")

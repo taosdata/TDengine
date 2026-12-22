@@ -1271,6 +1271,39 @@ TEST_F(SnodeCheckpointRecoveryTest, ReloadRecoversLocalWalAfterPeerDisconnectAnd
   EXPECT_EQ(walCursor, recovered->doneVer);
 }
 
+TEST_F(SnodeCheckpointRecoveryTest, StartupPeerFailureFallsBackToLocalCheckpoint) {
+  int32_t checkpoint[7] = {};
+  checkpoint[0] = sizeof(checkpoint) - INT_BYTES;
+  checkpoint[4] = 1;
+  int32_t version = 1;
+  memcpy(reinterpret_cast<char*>(checkpoint) + INT_BYTES, &version, sizeof(version));
+  memcpy(reinterpret_cast<char*>(checkpoint) + 2 * INT_BYTES, &kStreamId, sizeof(kStreamId));
+  ASSERT_EQ(0, streamWriteCheckPoint(kStreamId, checkpoint, sizeof(checkpoint)));
+
+  trigger.checkpointSyncState = STREAM_CHECKPOINT_SYNC_PENDING;
+  ASSERT_EQ(0, streamSyncStartupCheckpoint(&trigger, &checkpointEndpoint));
+  ASSERT_EQ(1U, checkpointRequests.size());
+  const STraceId first = checkpointTrace;
+  ASSERT_EQ(kStreamId, first.rootId);
+  ASSERT_NE(0, first.msgId);
+
+  EXPECT_EQ(0, process(TDMT_STREAM_SYNC_CHECKPOINT_RSP, nullptr, 0, TSDB_CODE_RPC_NETWORK_UNAVAIL, first));
+  ASSERT_EQ(STREAM_CHECKPOINT_SYNC_READY, trigger.checkpointSyncState);
+
+  ASSERT_EQ(0, resume());
+  EXPECT_TRUE(context.haveReadCheckpoint);
+  EXPECT_EQ(1U, checkpointRequests.size());
+  EXPECT_EQ(version, trigger.checkpointVersion);
+}
+
+TEST_F(SnodeCheckpointRecoveryTest, StartupPeerSendFailureFallsBackToLocalCheckpoint) {
+  trigger.checkpointSyncState = STREAM_CHECKPOINT_SYNC_PENDING;
+  checkpointSendCode = TSDB_CODE_RPC_NETWORK_UNAVAIL;
+  ASSERT_EQ(0, streamSyncStartupCheckpoint(&trigger, &checkpointEndpoint));
+  ASSERT_EQ(1U, checkpointRequests.size());
+  EXPECT_EQ(STREAM_CHECKPOINT_SYNC_READY, trigger.checkpointSyncState);
+}
+
 TEST_F(SnodeCheckpointRecoveryTest, ReloadStillRejectsMissingLocalCheckpointAfterPeerTimeout) {
   trigger.reloadCheckpointVersion = 4;
   ASSERT_EQ(0, streamSyncStartupCheckpoint(&trigger, &checkpointEndpoint));
@@ -1415,10 +1448,30 @@ TEST_F(SnodeCheckpointRecoveryTest, CorruptBackgroundCheckpointDoesNotInvalidate
   EXPECT_EQ(trigger.task.errorCode, 0);
 }
 
-TEST_F(SnodeCheckpointRecoveryTest, RetrySendFailurePropagatesToTriggerErrorHandling) {
+TEST_F(SnodeCheckpointRecoveryTest, RetryPeerDisconnectFallsBackToLocalCheckpoint) {
+  int32_t checkpoint[7] = {};
+  checkpoint[0] = sizeof(checkpoint) - INT_BYTES;
+  checkpoint[1] = 1;
+  checkpoint[4] = 1;
+  memcpy(checkpoint + 2, &kStreamId, sizeof(kStreamId));
+  ASSERT_EQ(streamWriteCheckPoint(kStreamId, checkpoint, sizeof(checkpoint)), 0);
+
   trigger.checkpointSyncState = STREAM_CHECKPOINT_SYNC_RETRY;
   checkpointSendCode = TSDB_CODE_RPC_BROKEN_LINK;
-  EXPECT_EQ(resume(), TSDB_CODE_RPC_BROKEN_LINK);
+  ASSERT_EQ(resume(), 0);
+  ASSERT_EQ(checkpointRequests.size(), 1U);
+  ASSERT_EQ(trigger.checkpointSyncState, STREAM_CHECKPOINT_SYNC_READY);
+
+  ASSERT_EQ(resume(), 0);
+  EXPECT_TRUE(context.haveReadCheckpoint);
+  EXPECT_EQ(trigger.checkpointVersion, 1);
+  EXPECT_EQ(checkpointRequests.size(), 1U);
+}
+
+TEST_F(SnodeCheckpointRecoveryTest, RetrySendFailurePropagatesToTriggerErrorHandling) {
+  trigger.checkpointSyncState = STREAM_CHECKPOINT_SYNC_RETRY;
+  checkpointSendCode = TSDB_CODE_OUT_OF_MEMORY;
+  EXPECT_EQ(resume(), TSDB_CODE_OUT_OF_MEMORY);
   EXPECT_EQ(checkpointRequests.size(), 1U);
   EXPECT_EQ(checkpointWaits, 0);
   EXPECT_EQ(errorTaskId, trigger.task.taskId);

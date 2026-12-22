@@ -3173,4 +3173,32 @@ TEST_F(ParserSelectTest, FederatedUnknownColumnFailsAtEveryReferencedExpressionP
 #endif
 }
 
+TEST_F(ParserSelectTest, FederatedMissingDatabaseOrSourceMessage) {
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "Federated query parse path is gated by TD_ENTERPRISE";
+#else
+  useDb("root", "test");
+  {
+    FederatedFlagGuard guard;
+
+    // 2-segment reference whose first segment is neither a local database nor
+    // an external source reports both possibilities.
+    runAsyncOnly("SELECT * FROM information.ins_databases", TSDB_CODE_EXT_SOURCE_NOT_FOUND);
+    EXPECT_EQ(getLastMsg(),
+              "Database 'information' does not exist, and external source 'information' was not found");
+
+    runAsyncOnly("DESCRIBE nonexist_src.some_ns.path_t", TSDB_CODE_EXT_SOURCE_NOT_FOUND);
+    EXPECT_EQ(getLastMsg(), "External source 'nonexist_src' not found");
+
+    runAsyncOnly("SELECT * FROM nonexist_src.some_ns.path_t", TSDB_CODE_EXT_SOURCE_NOT_FOUND);
+    EXPECT_EQ(getLastMsg(), "External source 'nonexist_src' not found");
+  }
+
+  // Federated query disabled: the original local table/database error path is unchanged
+  // and no federated-query message is written.
+  runAsyncOnly("SELECT * FROM information.ins_databases", TSDB_CODE_PAR_TABLE_NOT_EXIST);
+  EXPECT_EQ(getLastMsg(), "");
+#endif
+}
+
 }  // namespace ParserTest

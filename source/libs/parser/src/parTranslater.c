@@ -4181,8 +4181,9 @@ static int32_t getOrCreateCorrelationColumnBinding(STranslateContext* pCxt, int3
   int32_t numOfBindings = (int32_t)taosArrayGetSize(pCxt->pCorrelation->pBindings);
   for (int32_t i = 0; i < numOfBindings; ++i) {
     SCorrelationBindingState* pBinding = taosArrayGet(pCxt->pCorrelation->pBindings, i);
+    // Derived columns share colId values (0 or PRIMARYKEY_TIMESTAMP_COL_ID).
     if (pBinding->binding.scopeId == scopeId && pBinding->binding.tableRefId == tableRefId &&
-        pBinding->binding.colId == pCol->colId) {
+        pBinding->binding.colId == pCol->colId && 0 == strcmp(pBinding->colName, pCol->colName)) {
       *ppBinding = pBinding;
       return TSDB_CODE_SUCCESS;
     }
@@ -15034,12 +15035,16 @@ static int32_t translateRealTable(STranslateContext* pCxt, SNode** pTable, bool 
           }
         }
         // Source not found: when federated query is enabled and the original error was
-        // "local database not exist", report a more specific "external source not found" error
-        // so that callers can distinguish missing ext sources from missing local databases.
+        // "local database not exist", the leading segment is neither a local database nor
+        // an external source.  Keep TSDB_CODE_EXT_SOURCE_NOT_FOUND for callers that
+        // distinguish this lookup path, but name both possibilities in the message so a
+        // mistyped database name is not reported as a bare "External source not found".
         if (localDbMissing) {
           parserDebug("translateRealTable remap error: local-db-missing -> ext-source-not-found, source:%s table:%s",
                       pRealTable->table.dbName, pRealTable->table.tableName);
-          code = TSDB_CODE_EXT_SOURCE_NOT_FOUND;
+          code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_EXT_SOURCE_NOT_FOUND,
+                                         "Database '%s' does not exist, and external source '%s' was not found",
+                                         pRealTable->table.dbName, pRealTable->table.dbName);
         }
       }
 #endif
@@ -31217,7 +31222,6 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
     int32_t         colIndex = createStreamFindOutSchemaIndex(pMeta, pColDef->colName, false);
     int8_t          scale = 0;
     int8_t          precision = 0;
-    int32_t         bytes = 0;
     if (colIndex < 0) {
       code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
                                      "Out table cols name mismatch: %s", pColDef->colName);
@@ -31225,13 +31229,11 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
     }
     if (pMeta->schemaExt) {
       extractTypeFromTypeMod(pMeta->schema[colIndex].type, pMeta->schemaExt[colIndex].typeMod, &precision, &scale,
-                             &bytes);
+                             NULL);
     }
 
     if (pColDef->dataType.type != pMeta->schema[colIndex].type ||
-        (IS_VAR_DATA_TYPE(pColDef->dataType.type) && bytes != pColDef->dataType.bytes &&
-         pMeta->schema[colIndex].bytes != pColDef->dataType.bytes &&
-         pColDef->dataType.bytes != calcTypeBytes(pColDef->dataType)) ||
+        (IS_VAR_DATA_TYPE(pColDef->dataType.type) && pColDef->dataType.bytes != pMeta->schema[colIndex].bytes) ||
         (IS_DECIMAL_TYPE(pColDef->dataType.type) &&
          (precision != pColDef->dataType.precision || scale != pColDef->dataType.scale))) {
       code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
@@ -50299,6 +50301,13 @@ int32_t translate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMe
         code = TSDB_CODE_SUCCESS;
       } else {
         nodesDestroyNode((SNode*)pExtStmt);
+        if (TSDB_CODE_EXT_SOURCE_NOT_FOUND == extCode) {
+          // The 1-seg name is neither a local database nor an external source:
+          // report both possibilities instead of a bare "External source not found".
+          extCode = generateSyntaxErrMsgExt(&cxt.msgBuf, TSDB_CODE_EXT_SOURCE_NOT_FOUND,
+                                            "Database '%s' does not exist, and external source '%s' was not found",
+                                            pUseDbStmt->dbName, pUseDbStmt->dbName);
+        }
         code = extCode;
       }
     }

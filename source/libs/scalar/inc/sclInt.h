@@ -71,6 +71,10 @@ typedef struct SScalarCtx {
   int32_t            correlationStart;
   int32_t            correlationEnd;
   int64_t            correlationChargedBytes;  // memory reserved for correlation result vectors
+  // Window range for window pseudo columns (_wstart/_wend/_wduration).
+  bool               hasWinInfo;
+  int64_t            winStartTs;
+  int64_t            winEndTs;
 } SScalarCtx;
 
 #define SCL_DATA_TYPE_DUMMY_HASH 9000

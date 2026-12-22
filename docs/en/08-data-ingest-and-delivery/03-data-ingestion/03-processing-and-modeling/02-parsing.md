@@ -15,7 +15,7 @@ import Link from '@docusaurus/Link';
 
 :::note
 
-Message parsing converts the message body into fields and records for mapping, using JSON, Regex, or an existing UDT. Some JSON syntax errors and UDT evaluation failures are logged and skipped. A successful preview does not prove all inputs are valid.
+For data ingestion tasks, JSON row parsing errors and supported mapping type conversion errors are handled by **Parse Error** under **Error Handling Policy**. The default is Archive; Skip and Break are also available. Some UDT evaluation failures or inputs not reported through row-error handling may still be logged or produce no output. A successful preview does not prove that runtime policies or every input are valid.
 
 :::
 
@@ -57,7 +57,7 @@ For an array of objects, for example:
 
 Expect two device records. Check field name and type consistency, then configure time and device mapping separately. The number of messages in an array is not directly the target record count.
 
-Also test invalid JSON, such as a missing closing bracket. The parser logs and skips some JSON syntax errors. A preview may be empty or retain only valid inputs from the same batch without displaying an error. If rows are missing, follow [Logs and performance](../../08-operations/03-logs-and-performance.md) and search for `Deserialize json from` and `Parse json row` on the actual parsing host. Compare the original and input/output counts. A successful preview request does not establish that all messages are valid. Do not assume missing records were automatically archived.
+Use an isolated task with JSON missing its closing bracket to verify the **Parse Error** policy. With Archive, confirm that the actual execution mode has an available archive channel and inspect the resulting archive file. With Skip, confirm that the abnormal row is skipped. With Break, confirm that the task stops as failed. Check task activity, logs, rejected-row metrics, and the next valid message. Archive and Skip do not replay Kafka messages automatically; a preview sample does not replace runtime verification.
 
 ### 2.1 Nested fields and aliases {#nested-fields-and-aliases}
 
