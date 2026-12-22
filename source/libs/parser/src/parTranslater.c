@@ -29920,7 +29920,6 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
     int32_t         colIndex = createStreamFindOutSchemaIndex(pMeta, pColDef->colName, false);
     int8_t          scale = 0;
     int8_t          precision = 0;
-    int32_t         bytes = 0;
     if (colIndex < 0) {
       code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
                                      "Out table cols name mismatch: %s", pColDef->colName);
@@ -29928,13 +29927,11 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
     }
     if (pMeta->schemaExt) {
       extractTypeFromTypeMod(pMeta->schema[colIndex].type, pMeta->schemaExt[colIndex].typeMod, &precision, &scale,
-                             &bytes);
+                             NULL);
     }
 
     if (pColDef->dataType.type != pMeta->schema[colIndex].type ||
-        (IS_VAR_DATA_TYPE(pColDef->dataType.type) && bytes != pColDef->dataType.bytes &&
-         pMeta->schema[colIndex].bytes != pColDef->dataType.bytes &&
-         pColDef->dataType.bytes != calcTypeBytes(pColDef->dataType)) ||
+        (IS_VAR_DATA_TYPE(pColDef->dataType.type) && pColDef->dataType.bytes != pMeta->schema[colIndex].bytes) ||
         (IS_DECIMAL_TYPE(pColDef->dataType.type) &&
          (precision != pColDef->dataType.precision || scale != pColDef->dataType.scale))) {
       code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
