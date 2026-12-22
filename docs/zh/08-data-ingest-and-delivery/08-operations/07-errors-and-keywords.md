@@ -64,7 +64,7 @@ Select-String -LiteralPath 'C:\TDengine\log\taosx_16_20261121.log' -SimpleMatch 
 
 | 关键字 | 含义 | 后续操作 |
 | --- | --- | --- |
-| `Deserialize json from`、`Parse json row` | JSON 原文反序列化失败；部分错误会记录后跳过，预览可能仅保留正常输入 | 在实际解析主机核对完整原文、编码及括号/转义，按 [JSON 解析](../03-data-ingestion/03-processing-and-modeling/02-parsing.md#json-最小解析) 比较输入输出；没有归档文件不能反证消息都有效 |
+| `Deserialize json from`、`Parse json row` | JSON 原文反序列化失败；数据写入任务中被识别为行错误的记录由“解析错误”策略处理，默认归档；预览可能只保留正常输入 | 在实际解析主机核对完整原文、编码及括号/转义，并确认任务配置的处理动作；选择归档时检查归档通道和文件，结合拒收指标核对范围。按 [JSON 解析](../03-data-ingestion/03-processing-and-modeling/02-parsing.md#json-最小解析) 验证；没有归档文件不能反证消息都有效 |
 | `udt parse data error`、`Failed to evaluate UDT` | UDT 输入解析或规则求值失败；默认可能跳过该输入，预览仍返回空结果 | 在实际解析主机核对消息格式、段数和数值，检查输出行数；不要假定已归档或重试，按 [UDT 排查](../03-data-ingestion/03-processing-and-modeling/02-parsing.md#三相电压拆行示例) 保留样例并确定补录范围 |
 | `Store offset error in partition` | Kafka 分区位点存储失败；完整日志可能说明分区分配已变化 | 核对 topic、分区、消费组和重平衡时段，检查是否重复出现及目标记录是否有缺口 |
 | `Commit timeout, commit error` | Kafka 提交位点超时或提交失败 | 检查 broker 连接和同期重平衡、认证及网络日志；恢复后核对重放范围 |

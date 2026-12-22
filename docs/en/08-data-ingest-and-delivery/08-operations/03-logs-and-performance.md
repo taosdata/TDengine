@@ -151,7 +151,7 @@ FROM log.taosx_task_opcua;
 
 ```sql
 SELECT _ts, start_time, received_batches, processed_batches,
-       failed_rows, total_written_rows
+       failed_rows, rejected_rows, total_rejected_rows, total_written_rows
 FROM log.taosx_task_opcua
 WHERE task_id = '123' AND taosx_id = 'taosx-host:6050'
   AND _ts > NOW - 15m
@@ -165,9 +165,11 @@ ORDER BY _ts DESC LIMIT 20;
 | `received_batches` | Batches received in this run; growth across consecutive samples indicates input activity |
 | `processed_batches` | Batches successfully processed in this run; assess with failures, filtering, and target records; this is not the number of new business rows |
 | `failed_rows` | Rows that failed processing in this run; if growing continuously, check errors and error archives first |
+| `rejected_rows` | Source rows rejected by the Parse Error policy in this run, deduplicated by original source row; not the number archived |
+| `total_rejected_rows` | Cumulative rejected source rows for the task; preserved when current-run statistics reset |
 | `total_written_rows` | Cumulative successful writes, including duplicate writes; not the number of unique target rows |
 
-Neither current-run counts nor historical totals are counts for the current sampling interval. Interpret `received_batches`, `processed_batches`, and `failed_rows` per run. `total_written_rows` is cumulative and is not guaranteed to reset on every restart. Compare two samples from the same task, instance, and run by subtracting the earlier value from the later one. Establish a new baseline if counts decrease, the run start changes, or the task changes nodes. Missing columns are not zero; first confirm whether the connector provides that metric. See [Metrics dictionary and alert recommendations](../09-reference/06-metrics-and-alerts.md) for other connector and resource counter definitions.
+Neither current-run counts nor historical totals are counts for the current sampling interval. Interpret `received_batches`, `processed_batches`, `failed_rows`, and `rejected_rows` per run. `total_written_rows` and `total_rejected_rows` are cumulative and are not guaranteed to reset on every restart. Compare two samples from the same task, instance, and run by subtracting the earlier value from the later one. Establish a new baseline if counts decrease, the run start changes, or the task changes nodes. Missing columns are not zero; first confirm whether the connector provides that metric. See [Metrics dictionary and alert recommendations](../09-reference/06-metrics-and-alerts.md) for other connector and resource counter definitions.
 
 For example, if two samples from the same run are 10 seconds apart and `total_written_rows` rises from 1000 to 1600, the write rate over that interval is about 60 rows/second. If `failed_rows` also increases, address errors first; throughput growth alone does not establish task health. The difference between `received_batches` and `processed_batches` is not an exact backlog count either, because error handling affects their relationship.
 

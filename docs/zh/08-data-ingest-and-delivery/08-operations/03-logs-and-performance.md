@@ -151,7 +151,7 @@ FROM log.taosx_task_opcua;
 
 ```sql
 SELECT _ts, start_time, received_batches, processed_batches,
-       failed_rows, total_written_rows
+       failed_rows, rejected_rows, total_rejected_rows, total_written_rows
 FROM log.taosx_task_opcua
 WHERE task_id = '123' AND taosx_id = 'taosx-host:6050'
   AND _ts > NOW - 15m
@@ -165,9 +165,11 @@ ORDER BY _ts DESC LIMIT 20;
 | `received_batches` | 本次运行收到的批次数；连续样本增长说明有输入活动 |
 | `processed_batches` | 本次运行成功处理的批次数；结合失败、过滤和目标记录判断，不代表新增业务行数 |
 | `failed_rows` | 本次运行处理失败的行数；持续增长时先查错误及异常归档 |
+| `rejected_rows` | 本次运行中由“解析错误”策略拒收的源行数，按原始源行去重；不是归档行数 |
+| `total_rejected_rows` | 任务累计拒收源行数；重置本次运行统计时保留累计值 |
 | `total_written_rows` | 累计成功写入行数，包含重复写入；不是目标表唯一行数 |
 
-本次运行计数与历史累计都不是“当前采样周期内的数量”。`received_batches`、`processed_batches`、`failed_rows` 按本次运行解释，`total_written_rows` 为累计量，不能承诺每次重启都会归零。比较同一任务、实例、运行的两个样本，用后一次值减前一次值。计数变小、运行起点变化或任务换节点后，要重新建立基线。缺失的列不能按零值处理，先确认连接器是否提供该指标。其他连接器与资源计数的口径见 [指标字典与告警建议](../09-reference/06-metrics-and-alerts.md)。
+本次运行计数与历史累计都不是“当前采样周期内的数量”。`received_batches`、`processed_batches`、`failed_rows`、`rejected_rows` 按本次运行解释；`total_written_rows`、`total_rejected_rows` 为累计量，不能承诺每次重启都会归零。比较同一任务、实例、运行的两个样本，用后一次值减前一次值。计数变小、运行起点变化或任务换节点后，要重新建立基线。缺失的列不能按零值处理，先确认连接器是否提供该指标。其他连接器与资源计数的口径见 [指标字典与告警建议](../09-reference/06-metrics-and-alerts.md)。
 
 例如，同一次运行的两个样本相隔 10 秒，`total_written_rows` 从 1000 增至 1600，则这段时间写入速率约为 60 行/秒；`failed_rows` 同期增加时，先处理错误，不要仅因吞吐增长认定任务健康。`received_batches` 与 `processed_batches` 的差额也不能直接作为精确积压量，失败处置会影响二者关系。
 
