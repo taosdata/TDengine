@@ -89,13 +89,13 @@ Both `running` and `tick` mean the job is executing (`tick` is the periodic phas
 | `running` / `tick` | Executing / waiting for the next batch | `stopping`, `failed`, `completed` |
 | `stopping` | Stop requested, waiting for the execution to exit | `stopped` |
 | `stopped` | Stopped by the user or by a drain | `queued` (`START XNODE TASK`) |
-| `failed` | Execution failed; retried automatically while `desired_state=running` | `queued` |
+| `failed` | Execution failed. Retries are enabled by default while `desired_state=running`. | `queued`, or remains `failed` for a non-retryable error |
 | `completed` | One-shot task finished | deleted |
 | `deleting` | Cleaning up subscription resources | row disappears |
 | `delete_failed` | Cleanup hit a permanent error; fix `reason` and `DROP` again | `deleting` |
 
 - **Desired state and execution status are different things.** `desired_state` (`running` / `stopped`) says whether the task should run; `status` is the execution result. `START` and `STOP` change `desired_state`; `REBALANCE` and `DRAIN` change placement only and leave `desired_state` untouched.
-- **Automatic retry**: after a failure of a task whose `desired_state` is `running`, the task is retried automatically with a growing interval and the status moves between `failed` and `queued`/`running`. Use `STOP XNODE TASK` to stop it for good.
+- **Automatic retry**. A task whose `desired_state` is `running` retries by default with a growing interval, moving between `failed` and `queued`/`running`. Use `STOP XNODE TASK` to stop the task. If an error is marked as non-retryable, such as a shared-library loading failure during Kafka GSSAPI `kinit`, the execution status stays `failed`. Check `reason`, resolve the error, and run `START XNODE TASK` to restart.
 - **Task status is summarized from its jobs**: when a task is split into jobs, the task-level `status` depends on all of them — `stopped` when every job stopped, `stopping` while they are exiting, otherwise `running`. Read `SHOW XNODE JOBS` for the status of an individual job.
 - `DRAIN XNODE` moves every job on the node through `stopping`: running jobs are restarted on a target, stopped or completed jobs only change their `xnode_id` and keep their status.
 
