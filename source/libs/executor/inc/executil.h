@@ -28,6 +28,7 @@ extern "C" {
 #include "plannodes.h"
 #include "query.h"
 #include "storageapi.h"
+#include "subqcache.h"
 #include "tcommon.h"
 #include "tpagedbuf.h"
 #include "tsimplehash.h"
@@ -96,6 +97,10 @@ typedef struct STaskSubJobCtx {
   SArray*            subResNodes;  // Borrowed response-handler nodes; never owned by this context.
   SArray*            subResCache;  // Owned snapshots for an ordinary query or a single-table stream scan.
   uint64_t           streamGen;    // incremented per runner invocation for cache invalidation
+  SSubQResultCache* pSubQCache;  // Borrowed from the dnode.
+  SSubQQueryScope*  pSubQScope;  // Borrowed from the qworker task.
+  SArray*           subCacheEntries;  // One owned reference per occupied slot.
+  SArray*           extraCacheEntries;  // Additional target types for occupied slots.
 } STaskSubJobCtx;
 
 typedef struct SScalarFetchParam {
@@ -416,6 +421,10 @@ bool    streamCanForwardRunnerContext(const SStreamRuntimeInfo* pRuntime, const 
                                       int32_t msgType, bool reset);
 int32_t buildStreamRunnerFetchRtInfo(const SStreamRuntimeFuncInfo* pSrc, SStreamRuntimeFuncInfo* pDst);
 void    cleanupStreamRunnerFetchRtInfo(SStreamRuntimeFuncInfo* pInfo);
+int32_t qApplyRemoteValueListRspBlock(char* idStr, SRemoteValueListNode* pRemote, SRetrieveTableRsp* pRsp,
+                                      int32_t rspLen, bool* pFetchDone);
+int32_t qApplyRemoteTableRspBlock(char* idStr, SRemoteTableNode* pRemote, SRetrieveTableRsp* pRsp,
+                                  int32_t rspLen, bool* pFetchDone);
 int32_t remoteNodeCopy(SNode* pSrc, SNode* pDst);
 const SNode* qPeekRemoteResult(void* pCtx, int32_t subQIdx);
 int32_t qFetchRemoteNode(void* pCtx, int32_t subQIdx, SNode* pRes);
