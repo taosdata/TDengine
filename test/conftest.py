@@ -1541,3 +1541,11 @@ def pytest_runtest_makereport(item, call):
     outcome = yield
     rep = outcome.get_result()
     setattr(item, "rep_" + rep.when, rep)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+    """Record the session result before LeakSanitizer runs at shutdown."""
+    path = os.environ.get("TSDB_PYTEST_STATUS")
+    if path and not hasattr(session.config, "workerinput"):
+        Path(path).write_text(f"{os.getpid()} {int(exitstatus)}\n")
