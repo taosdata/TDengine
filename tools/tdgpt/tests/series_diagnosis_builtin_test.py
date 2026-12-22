@@ -34,11 +34,6 @@ from lib.taosanalytics.algo.diagnosis.dataset_model import (  # noqa: E402
     _IForestDiagnosisService,
     _OCSVMDiagnosisService,
 )
-from lib.taosanalytics.algo.diagnosis.deviation import (  # noqa: E402
-    _MADDiagnosisService,
-    _ZScoreDiagnosisService,
-    deviation_score,
-)
 from lib.taosanalytics.algo.diagnosis.features import (  # noqa: E402
     CATCH22_DIM,
     CATCH22_FEATURE_NAMES,
@@ -98,92 +93,20 @@ def catch22_stub():
     )
 
 
-class DeviationScoreTest(unittest.TestCase):
-    def test_mad_scores_outlier_higher_than_inlier(self):
-        inlier = deviation_score([10.0, 10.1, 9.9, 10.05, 9.95], "mad")
-        outlier = deviation_score([10.0, 10.1, 9.9, 10.05, 40.0], "mad")
-
-        self.assertGreater(outlier, inlier)
-
-    def test_zscore_scores_outlier_higher_than_inlier(self):
-        inlier = deviation_score([10.0, 10.1, 9.9, 10.05, 9.95], "zscore")
-        outlier = deviation_score([10.0, 10.1, 9.9, 10.05, 40.0], "zscore")
-
-        self.assertGreater(outlier, inlier)
-
-    def test_constant_series_scores_zero(self):
-        self.assertEqual(deviation_score([5.0] * 12, "mad"), 0.0)
-        self.assertEqual(deviation_score([5.0] * 12, "zscore"), 0.0)
-
-    def test_mad_scores_flat_baseline_with_a_spike(self):
-        """MAD is zero on a flat baseline, so the scale must fall back to std"""
-        series = [5.0] * 49 + [1000.0]
-        mad_score = deviation_score(series, "mad")
-
-        self.assertGreater(mad_score, 0.0)
-        # median stays 5.0, so the deviation is scaled by the series std
-        self.assertAlmostEqual(mad_score, (1000.0 - 5.0) / np.std(series))
-
-    def test_clip_caps_the_score(self):
-        score = deviation_score([0.0] * 20 + [1000.0], "zscore", clip=2.0)
-
-        self.assertEqual(score, 2.0)
-
-    def test_overflowing_quotient_scores_zero(self):
-        """a finite but tiny scale must not leak Infinity into the response"""
-        series = [0.0] * 40 + [1e-300] * 41 + [2e-300] * 40 + [1e300]
-        score = deviation_score(series, "mad")
-
-        self.assertTrue(math.isfinite(score))
-        self.assertEqual(score, 0.0)
-
-
 class BuiltinServiceTest(unittest.TestCase):
-    def service(self, cls, series_list=None):
-        service = cls()
-        service.set_input_data(series_list if series_list is not None else dataset())
-        return service
-
-    def test_execute_is_deterministic(self):
-        first = self.service(_MADDiagnosisService).execute()
-        second = self.service(_MADDiagnosisService).execute()
-
-        self.assertEqual(first, second)
-
-    def test_execute_returns_one_score_per_series(self):
-        series_list = dataset(6)
-
-        for cls in (_MADDiagnosisService, _ZScoreDiagnosisService):
-            scores = self.service(cls, series_list).execute()
-
-            self.assertEqual(len(scores), len(series_list))
-            for score in scores:
-                self.assertIsInstance(score, float)
-                self.assertGreaterEqual(score, 0.0)
-
-    def test_outlier_series_scores_higher(self):
-        series_list = dataset(5)[:4] + [flat_series()]
-
-        for cls in (_MADDiagnosisService, _ZScoreDiagnosisService):
-            scores = self.service(cls, series_list).execute()
-
-            self.assertEqual(max(scores), scores[-1])
-
     def test_all_algorithms_are_marked_builtin(self):
         for cls in (
-            _MADDiagnosisService,
-            _ZScoreDiagnosisService,
             _IForestDiagnosisService,
             _OCSVMDiagnosisService,
         ):
             service = cls()
             self.assertTrue(service.is_builtins)
             self.assertEqual(service.type, "series_diagnosis")
-            self.assertIn(service.name, ("mad", "zscore", "diagnosis_iforest", "ocsvm"))
+            self.assertIn(service.name, ("diagnosis_iforest", "ocsvm"))
             self.assertTrue(service.dataset_input)
 
     def test_rejects_too_few_series(self):
-        service = _MADDiagnosisService()
+        service = _IForestDiagnosisService()
         service.set_input_data(dataset(4))
 
         with self.assertRaises(ValueError) as ctx:
@@ -191,18 +114,9 @@ class BuiltinServiceTest(unittest.TestCase):
 
         self.assertIn("at least 5 series", str(ctx.exception))
 
-    def test_rejects_short_series(self):
-        service = _MADDiagnosisService()
-        service.set_input_data(dataset(4) + [[1.0] * (MIN_SERIES_LENGTH - 1)])
-
-        with self.assertRaises(ValueError) as ctx:
-            service.execute()
-
-        self.assertIn("series 5 too short", str(ctx.exception))
-
     def test_rejects_non_finite_values(self):
         for value in (np.nan, np.inf, -np.inf):
-            service = _MADDiagnosisService()
+            service = _IForestDiagnosisService()
             service.set_input_data(dataset(4) + [flat_series()[:49] + [value]])
 
             with self.assertRaises(ValueError) as ctx:
@@ -211,10 +125,12 @@ class BuiltinServiceTest(unittest.TestCase):
             self.assertIn("series 5 contains NaN", str(ctx.exception))
 
     def test_params_are_converted_and_validated(self):
-        service = _MADDiagnosisService()
+        service = _IForestDiagnosisService()
         service.set_params({"min_points": "60", "clip": "3.5"})
 
-        self.assertEqual(service.get_params(), {"min_points": 60, "clip": 3.5})
+        params = service.get_params()
+        self.assertEqual(params["min_points"], 60)
+        self.assertEqual(params["clip"], 3.5)
 
         for params in (
             {"min_points": "abc"},
@@ -226,7 +142,7 @@ class BuiltinServiceTest(unittest.TestCase):
                 service.set_params(params)
 
     def test_min_points_accepts_only_integers(self):
-        service = _MADDiagnosisService()
+        service = _IForestDiagnosisService()
 
         for raw in ("50.99", "1e3", "abc"):
             with self.assertRaises(ValueError) as ctx:
@@ -237,7 +153,7 @@ class BuiltinServiceTest(unittest.TestCase):
         self.assertEqual(service.get_params()["min_points"], MIN_SERIES_LENGTH)
 
     def test_min_points_rejects_values_below_the_floor(self):
-        service = _MADDiagnosisService()
+        service = _IForestDiagnosisService()
 
         with self.assertRaises(ValueError) as ctx:
             service.set_params({"min_points": "9"})
@@ -535,19 +451,20 @@ class BuiltinRegistrationTest(unittest.TestCase):
         )
 
         for name in (
-            "mad",
-            "zscore",
             "diagnosis_iforest",
             "ocsvm",
         ):
             self.assertIn(name, registry.services)
+        for name in ("mad", "zscore"):
+            self.assertNotIn(name, registry.services)
 
         listing = {
             item["name"]: item
             for item in registry.get_typed_services("series_diagnosis")
         }
-        self.assertTrue(listing["mad"]["builtins"])
-        self.assertIn("min_points", listing["mad"]["params"])
+        for name in ("diagnosis_iforest", "ocsvm"):
+            self.assertTrue(listing[name]["builtins"])
+            self.assertIn("min_points", listing[name]["params"])
         self.assertIn("n_estimators", listing["diagnosis_iforest"]["params"])
         self.assertIn("nu", listing["ocsvm"]["params"])
 
@@ -561,32 +478,52 @@ class RouteTest(unittest.TestCase):
         with patch.object(handler.loader, "get_service", return_value=service):
             return handler.handle_series_diagnosis(self.request(payload))
 
+    @staticmethod
+    def dataset_service():
+        class DatasetService:
+            dataset_input = True
+
+            def __init__(self):
+                self.series_list = []
+                self.params = {}
+
+            def set_input_data(self, series_list):
+                self.series_list = series_list
+
+            def set_params(self, params):
+                self.params = params
+
+            def execute(self):
+                return [0.0] * len(self.series_list)
+
+        return DatasetService()
+
     def test_builtin_algo_returns_one_score_per_series(self):
         payload = {
-            "algo": "mad",
+            "algo": "diagnosis_iforest",
             "data": dataset(),
             "schema": [["ts", "TIMESTAMP", 8], ["val", "DOUBLE", 8]],
         }
 
-        result = self.handle(payload, _MADDiagnosisService())
+        result = self.handle(payload, self.dataset_service())
 
-        self.assertEqual(result["algo"], "mad")
+        self.assertEqual(result["algo"], "diagnosis_iforest")
         self.assertEqual(result["rows"], 5)
         self.assertEqual(len(result["res"]), 5)
         self.assertNotIn("score", result)
 
     def test_too_few_series_is_rejected(self):
-        payload = {"algo": "mad", "data": dataset(4)}
+        payload = {"algo": "diagnosis_iforest", "data": dataset(4)}
 
-        result = self.handle(payload, _MADDiagnosisService())
+        result = self.handle(payload, self.dataset_service())
 
         self.assertEqual(result["rows"], -1)
         self.assertIn("between 5 and 256 series, got 4", result["msg"])
 
     def test_too_many_series_is_rejected(self):
-        payload = {"algo": "mad", "data": [[1.0] * 50] * 257}
+        payload = {"algo": "diagnosis_iforest", "data": [[1.0] * 50] * 257}
 
-        result = self.handle(payload, _MADDiagnosisService())
+        result = self.handle(payload, self.dataset_service())
 
         self.assertEqual(result["rows"], -1)
         self.assertIn("between 5 and 256 series, got 257", result["msg"])
@@ -650,11 +587,22 @@ class RouteTest(unittest.TestCase):
 
         self.assertEqual(result["rows"], -1)
 
+    def test_retired_deviation_algos_are_unknown(self):
+        """mad and zscore are no longer registered built-ins."""
+        loader.load_all_services()
+        for algo in ("mad", "zscore"):
+            payload = {"algo": algo, "data": dataset()}
+
+            result = handler.handle_series_diagnosis(self.request(payload))
+
+            self.assertEqual(result["rows"], -1)
+            self.assertEqual(result["msg"], "failed to load model: %s" % algo)
+
     def test_non_list_column_is_rejected(self):
         for column in ([], 1.0):
-            payload = {"algo": "mad", "data": [dataset()[0], column]}
+            payload = {"algo": "diagnosis_iforest", "data": [dataset()[0], column]}
 
-            result = self.handle(payload, _MADDiagnosisService())
+            result = self.handle(payload, self.dataset_service())
 
             self.assertEqual(result["rows"], -1)
             self.assertIn(
@@ -662,43 +610,43 @@ class RouteTest(unittest.TestCase):
             )
 
     def test_non_numeric_values_are_rejected(self):
-        payload = {"algo": "mad", "data": [dataset()[0], ["abc"] * 50]}
+        payload = {"algo": "diagnosis_iforest", "data": [dataset()[0], ["abc"] * 50]}
 
-        result = self.handle(payload, _MADDiagnosisService())
+        result = self.handle(payload, self.dataset_service())
 
         self.assertEqual(result["rows"], -1)
         self.assertIn("invalid data values in series 2", result["msg"])
 
     def test_overlong_series_is_rejected(self):
-        payload = {"algo": "mad", "data": [[1.0] * 40001]}
+        payload = {"algo": "diagnosis_iforest", "data": [[1.0] * 40001]}
 
-        result = self.handle(payload, _MADDiagnosisService())
+        result = self.handle(payload, self.dataset_service())
 
         self.assertEqual(result["rows"], -1)
         self.assertIn("series 1 too long", result["msg"])
 
     def test_non_string_option_is_rejected(self):
         for option in (5, 1.5, True, {"min_points": 50}, ["clip=1"]):
-            payload = {"algo": "mad", "data": dataset(), "option": option}
+            payload = {"algo": "diagnosis_iforest", "data": dataset(), "option": option}
 
-            result = self.handle(payload, _MADDiagnosisService())
+            result = self.handle(payload, self.dataset_service())
 
             self.assertEqual(result["rows"], -1)
             self.assertEqual(result["msg"], "option must be a string")
 
     def test_dataset_total_points_are_capped(self):
-        payload = {"algo": "mad", "data": [[1.0] * 40000] * 11}
+        payload = {"algo": "diagnosis_iforest", "data": [[1.0] * 40000] * 11}
 
-        result = self.handle(payload, _MADDiagnosisService())
+        result = self.handle(payload, self.dataset_service())
 
         self.assertEqual(result["rows"], -1)
         self.assertIn("too large", result["msg"])
         self.assertNotIn("too long", result["msg"])
 
     def test_dataset_at_the_total_cap_is_accepted(self):
-        payload = {"algo": "mad", "data": [[1.0, 2.0] * 20000] * 10}
+        payload = {"algo": "diagnosis_iforest", "data": [[1.0, 2.0] * 20000] * 10}
 
-        result = self.handle(payload, _MADDiagnosisService())
+        result = self.handle(payload, self.dataset_service())
 
         self.assertEqual(result["rows"], 10)
 
@@ -715,7 +663,7 @@ class RouteTest(unittest.TestCase):
             def execute(self):
                 return [0.0, 0.0]
 
-        payload = {"algo": "mad", "data": dataset()}
+        payload = {"algo": "diagnosis_iforest", "data": dataset()}
         result = self.handle(payload, BrokenService())
 
         self.assertEqual(result["rows"], -1)
@@ -734,7 +682,7 @@ class RouteTest(unittest.TestCase):
             def execute(self):
                 return [0.0, float("inf"), 0.0, 0.0, 0.0]
 
-        payload = {"algo": "mad", "data": dataset()}
+        payload = {"algo": "diagnosis_iforest", "data": dataset()}
         result = self.handle(payload, InfiniteService())
 
         self.assertEqual(result["rows"], -1)
@@ -754,12 +702,12 @@ class BuiltinLoaderIsWiredTest(unittest.TestCase):
 
         entries = {item["name"]: item for item in groups[0]["algo"]}
         for name in (
-            "mad",
-            "zscore",
             "diagnosis_iforest",
             "ocsvm",
         ):
             self.assertIn(name, entries)
             self.assertTrue(entries[name]["builtins"])
             self.assertIn("min_points", entries[name]["params"])
+        for name in ("mad", "zscore"):
+            self.assertNotIn(name, entries)
 
