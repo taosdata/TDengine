@@ -784,7 +784,7 @@ static int32_t appendTsdbMetaRow(SStreamTriggerReaderInfo* sStreamReaderInfo, SS
   }
   STREAM_CHECK_RET_GOTO(addColData(pDstBlock, index++, (void*)&pSrcBlock->info.rows));
 
-  if (blockDataGetNumOfCols(pDstBlock) > index) {
+  if (isRollupMultiReader(sStreamReaderInfo)) {
     STREAM_CHECK_RET_GOTO(addColData(pDstBlock, index++, &rollupTbCount));
   }
 
@@ -3138,7 +3138,7 @@ end:
   return code;
 }
 
-static int32_t createBlockForTsdbMeta(SSDataBlock** pBlock, bool isVTable, bool withRollupTbCount) {
+static int32_t createBlockForTsdbMeta(SSDataBlock** pBlock, bool isVTable, bool withRollupTbCount, bool withPresence) {
   int32_t code = 0;
   int32_t lino = 0;
   SArray* schemas = taosArrayInit(8, sizeof(SSchema));
@@ -3154,6 +3154,10 @@ static int32_t createBlockForTsdbMeta(SSDataBlock** pBlock, bool isVTable, bool 
   STREAM_CHECK_RET_GOTO(qStreamBuildSchema(schemas, TSDB_DATA_TYPE_BIGINT, LONG_BYTES, index++))  // nrows
   if (withRollupTbCount) {
     STREAM_CHECK_RET_GOTO(qStreamBuildSchema(schemas, TSDB_DATA_TYPE_INT, INT_BYTES, index++))  // rollupTbCount
+  }
+  if (withPresence) {
+    STREAM_CHECK_RET_GOTO(qStreamBuildSchema(schemas, TSDB_DATA_TYPE_VARBINARY,
+        VARSTR_HEADER_SIZE + STREAM_HISTORY_PRESENCE_TIMES_PER_ROW * sizeof(TSKEY), index));
   }
 
   STREAM_CHECK_RET_GOTO(createDataBlockForStream(schemas, pBlock));
@@ -5906,6 +5910,72 @@ end:
   return code;
 }
 
+static int32_t readFirstTsSources(SVnode* vnode, SStreamTriggerReaderInfo* reader, SStreamReaderTaskInner* scan,
+                                  const SSTriggerFirstTsRequest* request, SStreamTsResponse* response) {
+  if (request->uids != NULL) {
+    if (!reader->isVtableStream || request->gid != 0) return TSDB_CODE_INVALID_MSG;
+    return processSelectedVtableFirstTs(vnode, response, reader, scan, request->uids);
+  }
+  if (request->gid != 0) return processTsOnce(vnode, response, reader, scan, request->gid);
+  return processTs(vnode, response, reader, scan);
+}
+
+static int32_t appendRecalcTails(SArray* tails, const SArray* points, TSKEY end) {
+  for (size_t index = 0; index < taosArrayGetSize(points); ++index) {
+    const STsInfo* point = taosArrayGet(points, index);
+    SStreamRecalcTail tail = {.point = *point, .end = end};
+    if (taosArrayPush(tails, &tail) == NULL) return terrno;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t readRecalcDataBounds(SVnode* vnode, SStreamTriggerReaderInfo* reader, SStreamReaderTaskInner* scan,
+                                    const SSTriggerFirstTsRequest* request, SStreamTsResponse* response) {
+  SStreamTsResponse first = {.ver = response->ver};
+  SStreamTsResponse last = {.ver = response->ver};
+  scan->options->twindows = request->recalcBounds;
+  int32_t code = readFirstTsSources(vnode, reader, scan, request, &first);
+  response->recalcFirst = first.tsInfo;
+  if (code != TSDB_CODE_SUCCESS) return code;
+  response->recalcLast = taosArrayInit(0, sizeof(SStreamRecalcTail));
+  if (response->recalcLast == NULL) return terrno;
+  scan->options->order = TSDB_ORDER_DESC;
+  code = readFirstTsSources(vnode, reader, scan, request, &last);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = appendRecalcTails(response->recalcLast, last.tsInfo, request->recalcBounds.ekey);
+  }
+  SArray* uids = NULL;
+  if (code == TSDB_CODE_SUCCESS && request->uids != NULL && taosArrayGetSize(request->recalcEnds) > 0) {
+    uids = taosArrayInit(0, sizeof(int64_t));
+    if (uids == NULL) code = terrno;
+  }
+  SSTriggerFirstTsRequest bounded = *request;
+  for (size_t index = 0; code == TSDB_CODE_SUCCESS && index < taosArrayGetSize(request->recalcEnds); ++index) {
+    TSKEY end = *(const TSKEY*)taosArrayGet(request->recalcEnds, index);
+    if (uids != NULL) {
+      taosArrayClear(uids);
+      for (size_t row = 0; row < taosArrayGetSize(last.tsInfo); ++row) {
+        const STsInfo* point = taosArrayGet(last.tsInfo, row);
+        if (point->ts > end && taosArrayPush(uids, &point->gId) == NULL) {
+          code = terrno;
+          break;
+        }
+      }
+      if (code != TSDB_CODE_SUCCESS || taosArrayGetSize(uids) == 0) continue;
+      bounded.uids = uids;
+    }
+    SStreamTsResponse tail = {.ver = response->ver};
+    scan->options->twindows.ekey = end;
+    code = readFirstTsSources(vnode, reader, scan, &bounded, &tail);
+    if (code == TSDB_CODE_SUCCESS) code = appendRecalcTails(response->recalcLast, tail.tsInfo, end);
+    taosArrayDestroy(tail.tsInfo);
+  }
+  taosArrayDestroy(uids);
+  taosArrayDestroy(last.tsInfo);
+  response->withRecalcBounds = code == TSDB_CODE_SUCCESS;
+  return code;
+}
+
 static int32_t vnodeProcessStreamFirstTsReq(SVnode* pVnode, SRpcMsg* pMsg, SSTriggerPullRequestUnion* req,
                                             SStreamTriggerReaderInfo*   sStreamReaderInfo,
                                             SStreamReaderResponseStats* pRspStats) {
@@ -5929,14 +5999,12 @@ static int32_t vnodeProcessStreamFirstTsReq(SVnode* pVnode, SRpcMsg* pMsg, SSTri
   BUILD_OPTION(options, 0, req->firstTsReq.ver, TSDB_ORDER_ASC, req->firstTsReq.startTime, INT64_MAX, NULL, false, NULL);
   STREAM_CHECK_RET_GOTO(createStreamTaskForTs(&options, &pTaskInner, &sStreamReaderInfo->storageApi));
 
-  if (req->firstTsReq.uids != NULL) {
-    STREAM_CHECK_CONDITION_GOTO(!sStreamReaderInfo->isVtableStream || req->firstTsReq.gid != 0, TSDB_CODE_INVALID_MSG);
-    STREAM_CHECK_RET_GOTO(processSelectedVtableFirstTs(pVnode, &tsRsp, sStreamReaderInfo, pTaskInner,
-                                                     req->firstTsReq.uids));
-  } else if (req->firstTsReq.gid != 0) {
-    STREAM_CHECK_RET_GOTO(processTsOnce(pVnode, &tsRsp, sStreamReaderInfo, pTaskInner, req->firstTsReq.gid));
-  } else {
-    STREAM_CHECK_RET_GOTO(processTs(pVnode, &tsRsp, sStreamReaderInfo, pTaskInner));
+  STREAM_CHECK_RET_GOTO(readFirstTsSources(pVnode, sStreamReaderInfo, pTaskInner, &req->firstTsReq, &tsRsp));
+  if (req->firstTsReq.withRecalcBounds) {
+    STREAM_CHECK_RET_GOTO(readRecalcDataBounds(pVnode, sStreamReaderInfo, pTaskInner, &req->firstTsReq, &tsRsp));
+    ST_TASK_DLOG("read recalc data bounds, from:%" PRId64 ", through:%" PRId64 ", first:%zu, last:%zu",
+                 req->firstTsReq.recalcBounds.skey, req->firstTsReq.recalcBounds.ekey,
+                 taosArrayGetSize(tsRsp.recalcFirst), taosArrayGetSize(tsRsp.recalcLast));
   }
 
 end:
@@ -5947,6 +6015,8 @@ end:
   STREAM_PRINT_LOG_END_WITHID(code, lino);
   sendTriggerPullRsp(pMsg, sStreamReaderInfo, buf, size, code, pRspStats);
   taosArrayDestroy(tsRsp.tsInfo);
+  taosArrayDestroy(tsRsp.recalcFirst);
+  taosArrayDestroy(tsRsp.recalcLast);
   taosMemoryFree(pTaskInner);
   return code;
 }
@@ -5990,6 +6060,44 @@ static int32_t nextTsdbMetaBlock(SVnode* pVnode, SStreamReaderTaskInner* task, b
   }
 }
 
+static int32_t appendTsdbWindowPresence(SStreamReaderTaskInner* cursor, SStreamTriggerReaderInfo* reader,
+                                        uint64_t gid, int32_t vgId) {
+  SSDataBlock* dst = cursor->pResBlockDst;
+  SSDataBlock* src = cursor->pResBlock;
+  SColumnInfoData* presence = taosArrayGetLast(dst->pDataBlock);
+  if (cursor->nextMetaRow == 0 && (src->info.rows <= 2 || src->info.window.skey == src->info.window.ekey)) {
+    cursor->storageApi->tsdReader.tsdReaderReleaseDataBlock(cursor->pReader);
+    TAOS_CHECK_RETURN(appendTsdbMetaRow(reader, dst, src, gid, 0, vgId));
+    return colDataSetVal(presence, dst->info.rows - 1, NULL, true);
+  }
+
+  if (cursor->nextMetaRow == 0) {
+    TAOS_CHECK_RETURN(getTableData(cursor, &src));
+  }
+  const SColumnInfoData* timestamp = taosArrayGet(src->pDataBlock, 0);
+  const TSKEY* times = (const TSKEY*)timestamp->pData;
+  SSDataBlock meta = {.info = src->info};
+  for (int64_t start = cursor->nextMetaRow; start < src->info.rows;) {
+    VarDataLenT payload[1 + STREAM_HISTORY_PRESENCE_TIMES_PER_ROW * sizeof(TSKEY) / sizeof(VarDataLenT)];
+    int32_t count = 0;
+    int64_t end = start;
+    while (end < src->info.rows && count < STREAM_HISTORY_PRESENCE_TIMES_PER_ROW) {
+      TSKEY ts = times[end++];
+      memcpy(varDataVal(payload) + count++ * sizeof(ts), &ts, sizeof(ts));
+      while (end < src->info.rows && times[end] == ts) ++end;
+    }
+    varDataSetLen(payload, count * sizeof(TSKEY));
+    meta.info.window = (STimeWindow){.skey = times[start], .ekey = times[end - 1]};
+    meta.info.rows = end - start;
+    TAOS_CHECK_RETURN(appendTsdbMetaRow(reader, dst, &meta, gid, 0, vgId));
+    TAOS_CHECK_RETURN(colDataSetVal(presence, dst->info.rows - 1, (const char*)payload, false));
+    cursor->nextMetaRow = end == src->info.rows ? 0 : end;
+    if (dst->info.rows >= STREAM_HISTORY_PRESENCE_PAGE_ROWS) break;
+    start = end;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTriggerPullRequestUnion* req,
                                              SStreamTriggerReaderInfo*   sStreamReaderInfo,
                                              SStreamReaderResponseStats* pRspStats) {
@@ -6014,6 +6122,8 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
   int64_t                 key = getSessionKey(req->base.sessionId, STRIGGER_PULL_TSDB_META);
   bool                    snapshotRollupMeta = isRollupMultiReader(sStreamReaderInfo);
   bool                    expandRollupMeta = snapshotRollupMeta && req->tsdbMetaReq.gid == 0;
+  bool                    withPresence = req->tsdbMetaReq.withWindowPresence && !snapshotRollupMeta;
+  int32_t                 pageRows = withPresence ? STREAM_HISTORY_PRESENCE_PAGE_ROWS : STREAM_RETURN_ROWS_NUM;
 
   if (req->base.type == STRIGGER_PULL_TSDB_META) {
     if (req->tsdbMetaReq.uids != NULL) {
@@ -6066,7 +6176,7 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
     }
     STREAM_CHECK_RET_GOTO(
         createBlockForTsdbMeta(&pTaskInner->pResBlockDst, sStreamReaderInfo->isVtableStream,
-                               isRollupMultiReader(sStreamReaderInfo)));
+                               snapshotRollupMeta, withPresence));
     STREAM_CHECK_RET_GOTO(
         taosHashPut(sStreamReaderInfo->streamTaskMap, &key, LONG_BYTES, &pTaskInner, sizeof(pTaskInner)));
     taskInMap = true;
@@ -6079,15 +6189,22 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
   }
 
   blockDataCleanup(pTaskInner->pResBlockDst);
-  STREAM_CHECK_RET_GOTO(blockDataEnsureCapacity(pTaskInner->pResBlockDst, STREAM_RETURN_ROWS_NUM));
+  STREAM_CHECK_RET_GOTO(blockDataEnsureCapacity(pTaskInner->pResBlockDst, pageRows));
   bool hasNext = true;
   while (true) {
-    STREAM_CHECK_RET_GOTO(nextTsdbMetaBlock(pVnode, pTaskInner, &hasNext));
+    if (pTaskInner->nextMetaRow == 0) {
+      STREAM_CHECK_RET_GOTO(nextTsdbMetaBlock(pVnode, pTaskInner, &hasNext));
+    }
     if (!hasNext) {
       break;
     }
-    pTaskInner->storageApi->tsdReader.tsdReaderReleaseDataBlock(pTaskInner->pReader);
-    if (isRollupMultiReader(sStreamReaderInfo)) {
+    if (withPresence) {
+      uint64_t gid = qStreamGetGroupIdFromSet(sStreamReaderInfo, pTaskInner->pResBlock->info.id.uid);
+      STREAM_CHECK_RET_GOTO(appendTsdbWindowPresence(pTaskInner, sStreamReaderInfo, gid, TD_VID(pVnode)));
+    } else {
+      pTaskInner->storageApi->tsdReader.tsdReaderReleaseDataBlock(pTaskInner->pReader);
+    }
+    if (snapshotRollupMeta) {
       if (req->tsdbMetaReq.gid != 0) {
         int32_t rollupTbCount = getRollupMetaCount(pTaskInner->pRollupMetaCount, req->tsdbMetaReq.gid);
         STREAM_CHECK_CONDITION_GOTO(rollupTbCount <= 0, TSDB_CODE_INTERNAL_ERROR);
@@ -6107,20 +6224,24 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
                                                   pInfo->groupId, rollupTbCount, TD_VID(pVnode)));
         }
       }
-    } else {
+    } else if (!withPresence) {
       uint64_t gid = qStreamGetGroupIdFromSet(sStreamReaderInfo, pTaskInner->pResBlock->info.id.uid);
       STREAM_CHECK_RET_GOTO(appendTsdbMetaRow(sStreamReaderInfo, pTaskInner->pResBlockDst, pTaskInner->pResBlock, gid,
                                               0, TD_VID(pVnode)));
     }
 
-    if (pTaskInner->pResBlockDst->info.rows >= STREAM_RETURN_ROWS_NUM) {
+    if (pTaskInner->pResBlockDst->info.rows >= pageRows) {
       break;
     }
   }
 
-  ST_TASK_DLOG("vgId:%d %s get result rows:%" PRId64, TD_VID(pVnode), __func__, pTaskInner->pResBlockDst->info.rows);
+  ST_TASK_DLOG("vgId:%d %s get result rows:%" PRId64 ", window presence:%d",
+               TD_VID(pVnode), __func__, pTaskInner->pResBlockDst->info.rows, withPresence);
   STREAM_CHECK_RET_GOTO(buildRsp(pTaskInner->pResBlockDst, &buf, &size));
-  printDataBlock(pTaskInner->pResBlockDst, __func__, "meta", ((SStreamTask *)sStreamReaderInfo->pTask)->streamId, ((SStreamTask*)sStreamReaderInfo->pTask)->charsetCxt);
+  if (!withPresence) {
+    printDataBlock(pTaskInner->pResBlockDst, __func__, "meta", ((SStreamTask *)sStreamReaderInfo->pTask)->streamId,
+                   ((SStreamTask*)sStreamReaderInfo->pTask)->charsetCxt);
+  }
   if (!hasNext) {
     STREAM_CHECK_RET_GOTO(taosHashRemove(sStreamReaderInfo->streamTaskMap, &key, LONG_BYTES));
     pTaskInner = NULL;
@@ -7213,7 +7334,7 @@ static int32_t readTimeAlignMetaPage(SVnode* vnode, SStreamTriggerReaderInfo* re
                                   .ekey = TMIN(scan->window.ekey, round->window.ekey),
                                   .order = TSDB_ORDER_ASC,
                                   .ver = round->maxVer};
-  if (!scan->page) TAOS_CHECK_EXIT(createBlockForTsdbMeta(&scan->page, true, false));
+  if (!scan->page) TAOS_CHECK_EXIT(createBlockForTsdbMeta(&scan->page, true, false, false));
   blockDataCleanup(scan->page);
   if (round->maxVer < 0 || raw.skey > raw.ekey) goto _exit;
   size_t sourceCount = taosArrayGetSize(scan->uids != NULL ? scan->uids : round->sources);

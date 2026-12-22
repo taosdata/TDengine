@@ -42,11 +42,19 @@ typedef struct SSTriggerWalMeta {
   int64_t ver;
 } SSTriggerWalMeta;
 
+typedef struct SSTriggerPresence {
+  int32_t refs;
+  TSKEY   times[];
+} SSTriggerPresence;
+
 typedef struct SSTriggerMetaData {
   int64_t skey;
   int64_t ekey;
   int64_t ver;
   int64_t nrows;
+  const TSKEY *pPresenceTimes;
+  int32_t      presenceCount;
+  SSTriggerPresence *pPresence;
 } SSTriggerMetaData;
 
 typedef struct SSTriggerTableMeta {
@@ -109,6 +117,7 @@ typedef struct SSTriggerTimestampSorter {
   int64_t     tbUid;
   int32_t     tsSlotId;
   int32_t     pkSlotId;
+  bool        windowPresenceOnly;
 
   SArray *pMetaNodeBuf;
   SArray *pMetaLists;
@@ -298,6 +307,7 @@ typedef struct SSTriggerVtableMerger {
   SSDataBlock               *pDataBlock;
   SFilterInfo               *pFilter;
   int32_t                    nVirDataCols;  // number of non-pseudo data columns in pDataBlock
+  bool                       windowPresenceOnly;
 
   STimeWindow  readRange;
   SArray      *pReaderInfos;  // SArray<SVtableMergerReaderInfo>
