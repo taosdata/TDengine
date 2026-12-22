@@ -8022,6 +8022,7 @@ static SSTriggerExtOrigTableRef *stTriggerTaskFindExtRefByVtableUid(SArray *pRef
 typedef struct {
   int32_t vgId;
   int64_t startVer;
+  int64_t replayStartVer;
   int64_t savedVer;
   int64_t stateHistoryStartVer;
 } SSTriggerCheckpointWalEntry;
@@ -8884,9 +8885,10 @@ static int32_t stTriggerTaskCreateNestedRecovery(SStreamTriggerTask *pTask, SArr
     SSTriggerNestedWalReader recoveryReader = {
         .addr = *pReader,
         .startVer = pEntry->startVer,
+        .replayStartVer = pEntry->replayStartVer,
         .savedVer = pEntry->savedVer,
-        .cursor = pEntry->startVer,
-        .completed = pEntry->startVer == pEntry->savedVer,
+        .cursor = pEntry->replayStartVer,
+        .completed = pEntry->replayStartVer == pEntry->savedVer,
     };
     recoveryReader.pValidateLedger = taosArrayInit(4, sizeof(SSTriggerNestedWalPage));
     QUERY_CHECK_NULL(recoveryReader.pValidateLedger, code, lino, _end, terrno);
@@ -9450,11 +9452,11 @@ static int32_t stTriggerTaskPrepareNestedReplay(SSTriggerNestedRecovery *pRecove
     if (pReader == NULL) {
       return TSDB_CODE_INVALID_PARA;
     }
-    pReader->cursor = pReader->startVer;
+    pReader->cursor = pReader->replayStartVer;
     pReader->nextPageSeq = 0;
     pReader->activeAttemptSerial = 0;
     pReader->expectedValid = false;
-    pReader->completed = pReader->startVer == pReader->savedVer;
+    pReader->completed = pReader->replayStartVer == pReader->savedVer;
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -9477,12 +9479,37 @@ static int32_t stTriggerTaskStartNestedReplay(SStreamTriggerTask *pTask, SSTrigg
             tSimpleHashGet(shadow->pReaderWalProgress, &reader->addr.nodeId, sizeof(reader->addr.nodeId));
         if (!progress) return TSDB_CODE_INVALID_MSG;
         progress->pTaskAddr = &reader->addr;
-        progress->startVer = progress->doneVer = progress->lastScanVer = reader->startVer;
+        progress->startVer = reader->startVer;
+        progress->replayStartVer = reader->replayStartVer;
+        progress->zeroStartConfirmed = reader->startVer == 0;
         progress->savedVer = reader->savedVer;
-        progress->savedTbVer = reader->savedVer - 1;
+        progress->doneVer = progress->lastScanVer = reader->replayStartVer;
+        progress->savedTbVer = reader->savedVer > 0 ? reader->savedVer - 1 : 0;
         TAOS_CHECK_RETURN(stOpenTimeAlignBoundary(shadow, progress));
       }
       return 0;
+    }
+  }
+  if (!stUsesTimeAlignRows(pTask) && pRecovery->replayRoundSeq == 0) {
+    SSTriggerRealtimeContext *shadow = pRecovery->pShadowBundle->pContext;
+    if (shadow == NULL) return TSDB_CODE_INVALID_PARA;
+    for (int32_t i = 0; i < TARRAY_SIZE(pRecovery->pWalReaders); ++i) {
+      SSTriggerNestedWalReader *reader = TARRAY_GET_ELEM(pRecovery->pWalReaders, i);
+      if (reader == NULL) {
+        return TSDB_CODE_INVALID_PARA;
+      }
+      SSTriggerWalProgress *progress =
+          tSimpleHashGet(shadow->pReaderWalProgress, &reader->addr.nodeId, sizeof(reader->addr.nodeId));
+      if (progress == NULL) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      progress->pTaskAddr = &reader->addr;
+      progress->startVer = reader->startVer;
+      progress->replayStartVer = reader->replayStartVer;
+      progress->zeroStartConfirmed = reader->startVer == 0;
+      progress->savedVer = reader->savedVer;
+      progress->doneVer = progress->lastScanVer = reader->replayStartVer;
+      progress->savedTbVer = reader->savedVer > 0 ? reader->savedVer - 1 : 0;
     }
   }
   pRecovery->phase = STRIGGER_NESTED_RECOVERY_REPLAY;
@@ -9868,10 +9895,33 @@ static void stTriggerTaskAdjustCheckpointTreePredecessors(const SStreamTriggerTa
   }
 }
 
+static bool stTriggerTaskFastRestartSkippedHistory(const SStreamTriggerTask *pTask) {
+  if (pTask == NULL || !pTask->fastRestartReplay) return false;
+  // A completed FILL_HISTORY skips the historical replay prefix even when the
+  // WAL cursor was not shortened (replayStartVer == startVer).
+  if (pTask->fillHistory) return true;
+  if (pTask->pRealtimeContext == NULL ||
+      pTask->pRealtimeContext->pReaderWalProgress == NULL) {
+    return false;
+  }
+
+  int32_t               iter = 0;
+  SSTriggerWalProgress *pProgress =
+      tSimpleHashIterate(pTask->pRealtimeContext->pReaderWalProgress, NULL, &iter);
+  while (pProgress != NULL) {
+    if (pProgress->replayStartVer > pProgress->startVer) {
+      return true;
+    }
+    pProgress = tSimpleHashIterate(pTask->pRealtimeContext->pReaderWalProgress, pProgress, &iter);
+  }
+  return false;
+}
+
 static int32_t stTriggerTaskCaptureCheckpointPredecessor(const SStreamTriggerTask *pTask,
                                                          const SSTriggerRealtimeGroup *pGroup,
                                                          SSTriggerCheckpointPrevWindow *pState,
-                                                         bool stateSnapshot) {
+                                                         bool stateSnapshot,
+                                                         bool fastRestartSkippedHistory) {
   *pState = (SSTriggerCheckpointPrevWindow){
       .prevWindow = pGroup->prevWindow,
       .prevParentWindow = pGroup->prevParentWindow,
@@ -9927,28 +9977,33 @@ static int32_t stTriggerTaskCaptureCheckpointPredecessor(const SStreamTriggerTas
         return terrno;
       }
     }
-    pState->stateReplay = pGroup->pStateTrueFor->progress;
-    pState->stateReplay.openThrough = TMAX(pState->stateReplay.openThrough, pGroup->stateReplay.openThrough);
-    pState->stateReplay.closeThrough = TMAX(pState->stateReplay.closeThrough, pGroup->stateReplay.closeThrough);
-    const SSTriggerWindow *pWindow = taosObjListGetHead((SObjList*)&pGroup->windows);
-    if (pWindow != NULL) {
-      pState->stateReplay.timerWindowId = pWindow->stateWindowId;
-      pState->stateReplay.timerNs = pWindow->prevProcTime;
-    }
-    // Preserve wall-clock qualification for hidden successors as well as the
-    // visible window. Evidence and raw rows are still reconstructed from input.
-    const SArray *pSegments = pGroup->pStateTrueFor->machine.pSegments;
-    if (!stateSnapshot) {
-      pState->pStateReplayClocks = taosArrayInit(taosArrayGetSize(pSegments), sizeof(SSTriggerStateClock));
-      if (pState->pStateReplayClocks == NULL) return terrno;
-    }
-    for (int32_t index = 0; !stateSnapshot && index < taosArrayGetSize(pSegments); ++index) {
-      const SStateWinTrueForSegment *pSegment = taosArrayGet(pSegments, index);
-      if (!pSegment->qualified) continue;
-      SSTriggerStateClock clock = {pSegment->startPos + 1, pSegment->qualifiedAtNs};
-      if (taosArrayPush(pState->pStateReplayClocks, &clock) == NULL) {
-        stTriggerTaskDestroyCheckpointPrevWindow(pState);
-        return terrno;
+    // A v19 summary describes the full original history prefix. Fast restart
+    // skips that prefix for bounded WAL replay or completed FILL_HISTORY, so a
+    // partial summary cannot remain valid.
+    if (stateSnapshot || !fastRestartSkippedHistory) {
+      pState->stateReplay = pGroup->pStateTrueFor->progress;
+      pState->stateReplay.openThrough = TMAX(pState->stateReplay.openThrough, pGroup->stateReplay.openThrough);
+      pState->stateReplay.closeThrough = TMAX(pState->stateReplay.closeThrough, pGroup->stateReplay.closeThrough);
+      const SSTriggerWindow *pWindow = taosObjListGetHead((SObjList*)&pGroup->windows);
+      if (pWindow != NULL) {
+        pState->stateReplay.timerWindowId = pWindow->stateWindowId;
+        pState->stateReplay.timerNs = pWindow->prevProcTime;
+      }
+      // Preserve wall-clock qualification for hidden successors as well as the
+      // visible window. Evidence and raw rows are still reconstructed from input.
+      const SArray *pSegments = pGroup->pStateTrueFor->machine.pSegments;
+      if (!stateSnapshot) {
+        pState->pStateReplayClocks = taosArrayInit(taosArrayGetSize(pSegments), sizeof(SSTriggerStateClock));
+        if (pState->pStateReplayClocks == NULL) return terrno;
+      }
+      for (int32_t index = 0; !stateSnapshot && index < taosArrayGetSize(pSegments); ++index) {
+        const SStateWinTrueForSegment *pSegment = taosArrayGet(pSegments, index);
+        if (!pSegment->qualified) continue;
+        SSTriggerStateClock clock = {pSegment->startPos + 1, pSegment->qualifiedAtNs};
+        if (taosArrayPush(pState->pStateReplayClocks, &clock) == NULL) {
+          stTriggerTaskDestroyCheckpointPrevWindow(pState);
+          return terrno;
+        }
       }
     }
   }
@@ -11088,6 +11143,7 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
   // groups and the per-scope state used by EVENT condition trees.
   int32_t nPrevWindows = 0;
   int32_t groupIter = 0;
+  bool    fastRestartSkippedHistory = stTriggerTaskFastRestartSkippedHistory(pTask);
   SSTriggerRealtimeGroup **ppGroup = tSimpleHashIterate(pTask->pRealtimeContext->pGroups, NULL, &groupIter);
   while (ppGroup != NULL) {
     SSTriggerRealtimeGroup *pGroup = *ppGroup;
@@ -11122,7 +11178,8 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
       continue;
     }
     SSTriggerCheckpointPrevWindow state = {0};
-    code = stTriggerTaskCaptureCheckpointPredecessor(pTask, pGroup, &state, stateSnapshot);
+    code = stTriggerTaskCaptureCheckpointPredecessor(pTask, pGroup, &state, stateSnapshot,
+                                                     fastRestartSkippedHistory);
     if (code == TSDB_CODE_SUCCESS) {
       code = stTriggerTaskEncodeCheckpointPredecessor(&encoder, pGroup->gid, &state, stateReplay, stateSnapshot);
     }
@@ -11191,6 +11248,16 @@ int32_t stTriggerTaskDoGenCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
 int32_t stTriggerTestGenLegacyStateCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t *pLen,
                                              int32_t version) {
   return stTriggerTaskDoGenCheckpointLocked(pTask, buf, pLen, version, false, true);
+}
+
+int64_t stTriggerTestRecoveredStateRows(const SStreamTriggerTask *pTask, int64_t gid) {
+  if (pTask == NULL || pTask->pRealtimeContext == NULL ||
+      pTask->pRealtimeContext->pRecoveredPrevWindows == NULL) {
+    return 0;
+  }
+  const SSTriggerCheckpointPrevWindow *pState =
+      tSimpleHashGet(pTask->pRealtimeContext->pRecoveredPrevWindows, &gid, sizeof(gid));
+  return pState == NULL ? 0 : (int64_t)pState->stateReplay.rows;
 }
 #endif
 
@@ -11462,6 +11529,26 @@ static SSTriggerExtProgress *stCheckpointSingleExtReader(const SStreamTriggerTas
   return reader != NULL ? *reader : NULL;
 }
 
+static bool stTriggerTaskCanFastRestartReplay(const SStreamTriggerTask *pTask, int8_t historyFinished) {
+  // Only an unfinished historical backfill must still restart from the original boundary.
+  return pTask != NULL && (!pTask->fillHistory || historyFinished == 1);
+}
+
+static int64_t stTriggerTaskCalcRestartReplayStart(int64_t startVer, int64_t savedVer, int32_t lookbackVersions) {
+  if (lookbackVersions < 0 || savedVer <= startVer) {
+    return startVer;
+  }
+  if (lookbackVersions == 0) {
+    return savedVer;
+  }
+
+  int64_t lookback = lookbackVersions;
+  if (savedVer - startVer <= lookback) {
+    return startVer;
+  }
+  return savedVer - lookback;
+}
+
 int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t len) {
   SDecoder                 decoder = {0};
   int32_t                  code = TSDB_CODE_SUCCESS;
@@ -11487,7 +11574,12 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   bool                     nested = BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
   bool                     needsRecovery = false;
   bool                     hasExtCheckpointProgress = false;
+  bool                     fastRestartReplay = false;
+  bool                     hasFastRestartReplayRange = false;
+  bool                     hasFastRestartSkippedHistory = false;
 
+  bool previousFastRestartReplay = pTask->fastRestartReplay;
+  pTask->fastRestartReplay = false;
   if (buf == NULL || len == 0) {
     QUERY_CHECK_CONDITION(pTask->reloadCheckpointVersion == 0, code, lino, _end, TSDB_CODE_MND_STREAM_NOT_AVAILABLE);
     goto _end;
@@ -11553,6 +11645,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
                                 entry.stateHistoryStartVer <= entry.startVer,
                             code, lino, _end, TSDB_CODE_INVALID_MSG);
     }
+    entry.replayStartVer = entry.startVer;
     QUERY_CHECK_NULL(taosArrayPush(pWalEntries, &entry), code, lino, _end, terrno);
   }
 
@@ -11584,6 +11677,19 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
                                !stStateTrueForRequiresWalReplay(pTask)),
                           code, lino, _end, TSDB_CODE_MND_STREAM_NOT_AVAILABLE);
   }
+  // Completed fills can use bounded replay; unfinished fills must resume from
+  // their original boundary so the remaining historical backfill is not skipped.
+  fastRestartReplay =
+      tsStreamRestartReplayVersions >= 0 && stTriggerTaskCanFastRestartReplay(pTask, historyFinished);
+  if (fastRestartReplay) {
+    for (int32_t i = 0; i < TARRAY_SIZE(pWalEntries); ++i) {
+      SSTriggerCheckpointWalEntry *pEntry = TARRAY_GET_ELEM(pWalEntries, i);
+      pEntry->replayStartVer =
+          stTriggerTaskCalcRestartReplayStart(pEntry->startVer, pEntry->savedVer, tsStreamRestartReplayVersions);
+    }
+  }
+  pTask->fastRestartReplay = fastRestartReplay;
+  hasFastRestartSkippedHistory = fastRestartReplay && pTask->fillHistory;
 
   if (formatVer >= STREAM_TRIGGER_CHECKPOINT_ADD_EXT_REGISTRY_VERSION) {
     int32_t nExtRegistries = 0;
@@ -12193,7 +12299,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
       QUERY_CHECK_CONDITION(found, code, lino, _end, TSDB_CODE_INVALID_PARA);
       QUERY_CHECK_NULL(tSimpleHashGet(pWalProgress, &pEntry->vgId, sizeof(pEntry->vgId)), code, lino, _end,
                        TSDB_CODE_INTERNAL_ERROR);
-      needsRecovery = needsRecovery || pEntry->startVer < pEntry->savedVer;
+      needsRecovery = needsRecovery || pEntry->replayStartVer < pEntry->savedVer;
     }
     QUERY_CHECK_CONDITION(pTask->pNestedRecovery == NULL, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
     if (needsRecovery) {
@@ -12214,12 +12320,23 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
       }
       continue;
     }
+    int64_t replayStartVer = pEntry->replayStartVer;
+    if (fastRestartReplay) {
+      hasFastRestartReplayRange = hasFastRestartReplayRange || replayStartVer < pEntry->savedVer;
+      hasFastRestartSkippedHistory =
+          hasFastRestartSkippedHistory || replayStartVer > pEntry->startVer;
+    }
+    ST_TASK_ILOG("stream restart replay, streamId:%" PRIx64 ", vgId:%d, startVer:%" PRId64
+                 ", savedVer:%" PRId64 ", replayStartVer:%" PRId64 ", lookbackVersions:%d, fastRestartReplay:%d",
+                 (uint64_t)pTask->task.streamId, pEntry->vgId, pEntry->startVer, pEntry->savedVer, replayStartVer,
+                 tsStreamRestartReplayVersions, fastRestartReplay);
     pProgress->startVer = pEntry->startVer;
+    pProgress->replayStartVer = replayStartVer;
     pProgress->stateHistoryStartVer = pEntry->stateHistoryStartVer;
     pProgress->zeroStartConfirmed = pEntry->startVer == 0;
     pProgress->savedVer = pEntry->savedVer;
-    pProgress->doneVer = pEntry->startVer;
-    pProgress->lastScanVer = pEntry->startVer;
+    pProgress->doneVer = replayStartVer;
+    pProgress->lastScanVer = replayStartVer;
     // The checkpoint stores the reader cursor, i.e. the version of the next WAL record to read, while
     // savedTbVer tracks the last table change already turned into a patch item. The last consumed
     // record is the cursor minus one, so start the watermark there: a table change that becomes the
@@ -12244,6 +12361,21 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     }
   }
   TSWAP(pTask->pRealtimeContext->pRecoveredPrevWindows, pDecodedPrevWindows);
+  if (hasFastRestartSkippedHistory && pTask->pRealtimeContext->pRecoveredPrevWindows != NULL) {
+    int32_t                        skippedIter = 0;
+    SSTriggerCheckpointPrevWindow *pRecovered =
+        tSimpleHashIterate(pTask->pRealtimeContext->pRecoveredPrevWindows, NULL, &skippedIter);
+    while (pRecovered != NULL) {
+      if (pRecovered->pStateRuntime == NULL) {
+        // Legacy summaries validate the full prefix that this bounded replay skipped.
+        pRecovered->stateReplay = (SSTriggerStateReplay){0};
+        taosArrayDestroy(pRecovered->pStateReplayClocks);
+        pRecovered->pStateReplayClocks = NULL;
+      }
+      pRecovered =
+          tSimpleHashIterate(pTask->pRealtimeContext->pRecoveredPrevWindows, pRecovered, &skippedIter);
+    }
+  }
   int32_t restoredGroupIter = 0;
   SSTriggerRealtimeGroup **ppRestoredGroup =
       tSimpleHashIterate(pTask->pRealtimeContext->pGroups, NULL, &restoredGroupIter);
@@ -12277,10 +12409,12 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
-  pTask->stateTrueForHistoryReplay = formatVer < STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION &&
+  pTask->stateTrueForHistoryReplay = !fastRestartReplay &&
+                                    formatVer < STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION &&
                                     stStateTrueForRequiresWalReplay(pTask) && pTask->fillHistory && historyFinished == 1;
   pTask->pRealtimeContext->stateTrueForHistoryApplied =
-      formatVer >= STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION && pTask->fillHistory && historyFinished == 1;
+      pTask->fillHistory && historyFinished == 1 &&
+      (formatVer >= STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION || fastRestartReplay);
   atomic_store_8(&pTask->historyFinished, pTask->stateTrueForHistoryReplay ? 0 : historyFinished);
   if (pTask->fillHistory && historyFinished == 1 && !pTask->stateTrueForHistoryReplay) {
     code = stTriggerTaskInitHistoryProgress(pTask, stTriggerTaskGetHistoryCutoff(pTask));
@@ -12288,7 +12422,8 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   }
   atomic_store_32(&pTask->checkpointVersion, ver);
   if (pTask->reloadCheckpointVersion > 0) pTask->parsedReloadVersion = ver;
-  pTask->pRealtimeContext->recovering = nested ? needsRecovery : (nBoundedVnodes > 0);
+  pTask->pRealtimeContext->recovering =
+      nested ? needsRecovery : (fastRestartReplay ? hasFastRestartReplayRange : (nBoundedVnodes > 0));
   pTask->pRealtimeContext->boundDetermined = (nBoundedVnodes > 0 || hasExtCheckpointProgress);
   pTask->pRealtimeContext->extCheckpointRecovered = hasExtCheckpointProgress;
   pTask->pRealtimeContext->stateTrueForInitialCheckpoint = true;
@@ -12322,6 +12457,7 @@ _end:
   tSimpleHashCleanup(pDecodedPrevWindows);
   stTriggerTaskDestroyNestedRecovery(&pRecovery);
   if (code != TSDB_CODE_SUCCESS) {
+    pTask->fastRestartReplay = previousFastRestartReplay;
     ST_TASK_ELOG("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
   return code;
@@ -14254,6 +14390,10 @@ static bool stTriggerTaskRepairHasPendingOutput(SSTriggerRealtimeGroup *pGroup,
   return false;
 }
 
+static bool stTriggerTaskFastHistoryReplay(const SStreamTriggerTask *pTask) {
+  return pTask != NULL && pTask->fillHistory && pTask->fastRestartReplay;
+}
+
 static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTriggerRealtimeGroup *pGroup,
                                                  STimeWindow *pCalcRange, bool isHistory, bool isUserRecalc,
                                                  bool isDetermined, int64_t recalcId, bool requestsLocked,
@@ -14380,7 +14520,18 @@ static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTr
     QUERY_CHECK_NULL(pCalcRange, code, lino, _end, TSDB_CODE_INVALID_PARA);
     pReq->gid = pGroup->gid;
     void *pHistoryCutoff = tSimpleHashGet(pTask->pHistoryCutoffTime, &pReq->gid, sizeof(int64_t));
-    if (pTask->fillHistory) {
+    bool  fastHistoryReplay = stTriggerTaskFastHistoryReplay(pTask) && !isUserRecalc;
+    TSKEY fastHistoryFloor = INT64_MIN;
+    if (fastHistoryReplay) {
+      TSKEY cutoffFloor = pTask->fillHistoryStartTime;
+      if (pHistoryCutoff != NULL) {
+        TSKEY cutoff = *(TSKEY *)pHistoryCutoff;
+        cutoffFloor = cutoff == TSKEY_MAX ? TSKEY_MAX : cutoff + 1;
+      }
+      fastHistoryFloor = cutoffFloor;
+      pReq->scanRange.skey =
+          pCalcRange->skey == INT64_MIN ? cutoffFloor : TMAX(cutoffFloor, pCalcRange->skey);
+    } else if (pTask->fillHistory) {
       pReq->scanRange.skey = pTask->fillHistoryStartTime;
     } else if (nestedPlan) {
       pReq->scanRange.skey = INT64_MIN;
@@ -14422,7 +14573,15 @@ static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTr
       bool needIntervalPrefix = alignedChange && stTimeAlignNeedsIntervalPrefix(pTask);
       if (!needIntervalPrefix && pCalcRange->skey != INT64_MIN) {
         STimeWindow win = stTriggerTaskGetTimeWindow(pTask, pCalcRange->skey);
-        pReq->scanRange.skey = isUserRecalc ? win.skey : TMAX(pReq->scanRange.skey, win.skey);
+        if (fastHistoryReplay) {
+          pReq->scanRange.skey = TMAX(fastHistoryFloor, win.skey);
+        } else {
+          pReq->scanRange.skey = isUserRecalc ? win.skey : TMAX(pReq->scanRange.skey, win.skey);
+        }
+      } else if (needIntervalPrefix && fastHistoryReplay && pCalcRange->skey != INT64_MIN) {
+        // An empty preceding interval cannot establish the output grid. Keep
+        // the bounded history prefix available for the existing prefix probe.
+        pReq->scanRange.skey = fastHistoryFloor;
       }
       STimeWindow win;
       if (pCalcRange->ekey != INT64_MAX && !openEndedUserRecalc &&
@@ -14438,6 +14597,21 @@ static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTr
         // full range; the pending queue waits for realtime output to catch up.
         pReq->scanRange.ekey = TMAX(pReq->scanRange.ekey, pCalcRange->ekey);
       }
+    } else if (!nestedPlan && fastHistoryReplay &&
+               pTask->triggerType == STREAM_TRIGGER_SESSION) {
+      // A deleted interior row can split or shorten a session whose first row is
+      // earlier than the change. Rebuild within the bounded replay floor and keep
+      // calcRange unchanged so output filtering still follows the change range.
+      pReq->scanRange.skey = fastHistoryFloor;
+    } else if (fastHistoryReplay && !isDetermined && !pReq->alignedFuture &&
+               (nestedPlan ||
+                pTask->triggerType == STREAM_TRIGGER_COUNT ||
+                pTask->triggerType == STREAM_TRIGGER_STATE ||
+                pTask->triggerType == STREAM_TRIGGER_EVENT)) {
+      // Count, state, event and nested windows cannot infer their rebuild start
+      // from the change alone. Keep calcRange for output filtering and replay
+      // from the bounded history floor.
+      pReq->scanRange.skey = fastHistoryFloor;
     } else if (!isUserRecalc && !stUsesTimeAlignRows(pTask) && pTask->fillHistoryStartTime > 0 &&
                pCalcRange->skey != INT64_MIN &&
                (pTask->placeHolderBitmap & (PLACE_HOLDER_PREV_WSTART | PLACE_HOLDER_PREV_WEND)) == 0) {
@@ -14448,7 +14622,8 @@ static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTr
       // Replay only the immediately preceding interval window to seed the predecessor.
       STimeWindow prevWindow = stTriggerTaskGetTimeWindow(pTask, pReq->scanRange.skey);
       stTriggerTaskPrevTimeWindow(pTask, &prevWindow);
-      pReq->scanRange.skey = isUserRecalc ? prevWindow.skey : TMAX(predecessorScanStart, prevWindow.skey);
+      TSKEY predecessorFloor = fastHistoryReplay ? fastHistoryFloor : predecessorScanStart;
+      pReq->scanRange.skey = isUserRecalc ? prevWindow.skey : TMAX(predecessorFloor, prevWindow.skey);
     }
     pReq->calcRange = *pCalcRange;
     pReq->isHistory = false;
@@ -19577,7 +19752,8 @@ static int32_t stStateTrueForCheckReplayExhaustion(SSTriggerRealtimeContext *pCo
   iter = 0;
   SSTriggerCheckpointPrevWindow *pSaved = tSimpleHashIterate(pContext->pRecoveredPrevWindows, NULL, &iter);
   while (pSaved != NULL) {
-    if (pSaved->stateReplay.rows != 0 && pSaved->pStateRuntime == NULL) {
+    if (pSaved->stateReplay.rows != 0 && pSaved->pStateRuntime == NULL &&
+        !stTriggerTaskFastHistoryReplay(pTask)) {
       ST_TASK_ELOG("%s", "state TRUE_FOR replay exhausted before saved group was reconstructed");
       return TSDB_CODE_WAL_LOG_NOT_EXIST;
     }
@@ -22279,11 +22455,13 @@ static int32_t stTriggerTaskConsumeNestedReplayRsp(SStreamTriggerTask *pTask, SS
   if (pAttempt->token.pageSeq == 0) {
     pProgress->pTaskAddr = &pReader->addr;
     pProgress->startVer = pReader->startVer;
+    pProgress->replayStartVer = pReader->replayStartVer;
     pProgress->savedVer = pReader->savedVer;
-    pProgress->doneVer = pReader->startVer;
-    pProgress->lastScanVer = pReader->startVer;
+    pProgress->doneVer = pReader->replayStartVer;
+    pProgress->lastScanVer = pReader->replayStartVer;
   } else if (pProgress->pTaskAddr != &pReader->addr || pProgress->startVer != pReader->startVer ||
-             pProgress->savedVer != pReader->savedVer || pProgress->lastScanVer != pAttempt->token.requestCursor) {
+             pProgress->replayStartVer != pReader->replayStartVer || pProgress->savedVer != pReader->savedVer ||
+             pProgress->lastScanVer != pAttempt->token.requestCursor) {
     return TSDB_CODE_INVALID_MSG;
   }
 
@@ -27479,6 +27657,11 @@ static int32_t stStateHistoryRecoveryGroups(SSTriggerRealtimeContext *pContext, 
       pProgress->stateHistoryStartVer == 0 ||
       !stStateTrueForRequiresWalReplay(pTask) ||
       BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)) return TSDB_CODE_SUCCESS;
+  if (stTriggerTaskFastHistoryReplay(pTask)) {
+    // Fast restart treats the persisted state snapshot as authoritative and accepts
+    // approximate state instead of replaying the full history prefix.
+    return TSDB_CODE_SUCCESS;
+  }
   if (pProgress->pHistoryValidateGroups == NULL) {
     pProgress->pHistoryValidateGroups = taosArrayInit(4, sizeof(int64_t));
     if (pProgress->pHistoryValidateGroups == NULL) return terrno;
@@ -32744,7 +32927,12 @@ static int32_t stQueueTimeAlignRepairs(SSTriggerRealtimeContext *ctx) {
     int64_t      gid = *(const int64_t *)tSimpleHashGetKey(end, NULL);
     const TSKEY *cutoff = tSimpleHashGet(task->pHistoryCutoffTime, &gid, sizeof(gid));
     if (!task->fillHistory && cutoff && *cutoff == INT64_MAX) continue;
-    TSKEY start = task->fillHistory ? task->fillHistoryStartTime : (cutoff ? *cutoff + 1 : INT64_MIN);
+    TSKEY start;
+    if (task->fillHistory && (!stTriggerTaskFastHistoryReplay(task) || cutoff == NULL)) {
+      start = task->fillHistoryStartTime;
+    } else {
+      start = cutoff ? (*cutoff == TSKEY_MAX ? TSKEY_MAX : *cutoff + 1) : INT64_MIN;
+    }
     if (start > *end) continue;
     SSTriggerRecalcRequest *req = taosMemoryCalloc(1, sizeof(*req));
     if (!req) return terrno;
@@ -32939,19 +33127,24 @@ static int32_t stRestartRealtimeTimeAlignRound(SStreamTriggerTask *task) {
     SSTriggerWalProgress *prior = tSimpleHashGet(old->pReaderWalProgress, &vg, sizeof(vg));
     if (stStateTrueForRequiresWalReplay(task) && prior != NULL &&
         (prior->startVer > 0 || prior->zeroStartConfirmed)) {
+      int64_t replayOrigin = prior->startVer;
+      if (task->fastRestartReplay && prior->replayStartVer > replayOrigin) {
+        replayOrigin = prior->replayStartVer;
+      }
       reader->startVer = prior->startVer;
+      reader->replayStartVer = replayOrigin;
       reader->stateHistoryStartVer = prior->stateHistoryStartVer;
       reader->zeroStartConfirmed = prior->zeroStartConfirmed;
       if (replayState) {
-        // Replay the original ordered WAL prefix, including buffered but not yet
-        // observed rows. Advancing to the new bound would bypass gap evidence;
-        // retaining lastScanVer alone would lose those buffered rows.
-        reader->doneVer = reader->lastScanVer = prior->startVer;
+        // Replay the WAL prefix that built the retained state, including buffered
+        // but not yet observed rows. A bounded restart starts that prefix at its
+        // runtime replayStartVer instead of the persisted original startVer.
+        reader->doneVer = reader->lastScanVer = replayOrigin;
         // savedVer must not make ordinary checkpoint recovery truncate a later
         // replay page: its unobserved suffix belongs to live input, even if an
         // earlier Reader had already fetched it. The retained-prefix digest and
         // the pinned TIME_ALIGN bound provide the validation/exhaustion fence.
-        reader->savedVer = prior->startVer;
+        reader->savedVer = replayOrigin;
         reader->savedTbVer = prior->savedTbVer;
       }
     }
@@ -33333,6 +33526,10 @@ int32_t stTriggerTestMoveAlignedRepairs(SSTriggerRealtimeContext *old, SSTrigger
 
 int32_t stTriggerTestRestartRealtimeTimeAlignRound(SStreamTriggerTask *task) {
   return stRestartRealtimeTimeAlignRound(task);
+}
+
+int32_t stTriggerTestQueueTimeAlignRepairs(SSTriggerRealtimeContext *ctx) {
+  return stQueueTimeAlignRepairs(ctx);
 }
 
 int32_t stTriggerTestScheduleAlignedFuture(SSTriggerRealtimeGroup *group, TSKEY frontier) {
@@ -42806,7 +43003,8 @@ static bool stRealtimeGroupNeedsFirstCloseRecalc(const SSTriggerRealtimeGroup *p
                        pTask->triggerType == STREAM_TRIGGER_EVENT ||
                        (pTask->triggerType == STREAM_TRIGGER_SLIDING && pTask->interval.interval > 0 &&
                         !pGroup->startupPending && !pGroup->hasStartupOverlap);
-  return !pGroup->pContext->recovering && pTask->fillHistory && !pTask->fillHistoryFirst && windowTrigger &&
+  return !pGroup->pContext->recovering && !stTriggerTaskFastHistoryReplay(pTask) && pTask->fillHistory &&
+         !pTask->fillHistoryFirst && windowTrigger &&
          !pGroup->hasClosedWindow && !pGroup->hasClosedParentWindow &&
          !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
 }
@@ -42816,6 +43014,7 @@ static int32_t stRealtimeGroupRestoreCheckpointPredecessor(SSTriggerRealtimeGrou
     return TSDB_CODE_SUCCESS;
   }
 
+  SStreamTriggerTask *pTask = pGroup->pContext->pTask;
   SSTriggerCheckpointPrevWindow *pState =
       tSimpleHashGet(pGroup->pContext->pRecoveredPrevWindows, &pGroup->gid, sizeof(pGroup->gid));
   if (pState == NULL) return TSDB_CODE_SUCCESS;
@@ -42861,7 +43060,15 @@ static int32_t stRealtimeGroupRestoreCheckpointPredecessor(SSTriggerRealtimeGrou
     pGroup->stateReplayValidated = true;
   }
 
-  if (pState->pStateRuntime == NULL && !pGroup->stateReplayValidated && pState->stateReplay.rows != 0) {
+  if (stTriggerTaskFastHistoryReplay(pTask) && pState->pStateRuntime == NULL) {
+    // Without a full state snapshot, a bounded replay cannot validate the original
+    // history prefix. Start from the bounded WAL state instead of blocking output.
+    pGroup->stateReplay = (SSTriggerStateReplay){0};
+    pGroup->stateReplayValidated = true;
+    taosArrayDestroy(pGroup->pStateReplayClocks);
+    pGroup->pStateReplayClocks = NULL;
+  } else if (pState->pStateRuntime == NULL && !pGroup->stateReplayValidated &&
+             pState->stateReplay.rows != 0) {
     pGroup->pContext->stateReplayExhaustionChecked = false;
     pGroup->stateReplay = pState->stateReplay;
     taosArrayDestroy(pGroup->pStateReplayClocks);
@@ -42892,6 +43099,19 @@ static int32_t stRealtimeGroupRestoreCheckpointPredecessor(SSTriggerRealtimeGrou
   }
   pGroup->recalcNextWindow = pGroup->recalcNextWindow || pGroup->recalcNextOpen ||
                             stEventTreeHasPendingPredecessorRepair(pGroup->eventTreePrevWindows);
+  if (stTriggerTaskFastHistoryReplay(pTask)) {
+    pGroup->recalcNextWindow = false;
+    pGroup->recalcNextOpen = false;
+    for (int32_t index = 0; pGroup->eventTreePrevWindows != NULL &&
+                            index < TARRAY_SIZE(pGroup->eventTreePrevWindows); ++index) {
+      SSTriggerPrevWindowState *pTreeState =
+          TARRAY_GET_ELEM(pGroup->eventTreePrevWindows, index);
+      if (pTreeState != NULL) {
+        pTreeState->recalcNextOpen = false;
+        pTreeState->recalcNextClose = false;
+      }
+    }
+  }
   TAOS_UNUSED(tSimpleHashRemove(pGroup->pContext->pRecoveredPrevWindows, &pGroup->gid, sizeof(pGroup->gid)));
   return TSDB_CODE_SUCCESS;
 }
@@ -42901,6 +43121,7 @@ static int32_t stRealtimeGroupInit(SSTriggerRealtimeGroup *pGroup, SSTriggerReal
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   SStreamTriggerTask *pTask = pContext->pTask;
+  bool                fastHistoryReplay = stTriggerTaskFastHistoryReplay(pTask);
 
   pGroup->pContext = pContext;
   pGroup->pWindowChain = NULL;
@@ -42911,12 +43132,13 @@ static int32_t stRealtimeGroupInit(SSTriggerRealtimeGroup *pGroup, SSTriggerReal
   }
   pGroup->timeAlignNestedRepair = (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN};
   bool repairHistoryPredecessor =
-      pTask->fillHistory &&
+      !fastHistoryReplay && pTask->fillHistory &&
       (pTask->placeHolderBitmap & (PLACE_HOLDER_PREV_WSTART | PLACE_HOLDER_PREV_WEND)) != 0 &&
       !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
   // Ignoring disorder does not remove the predecessor at the history boundary.
   pGroup->recalcNextWindow = repairHistoryPredecessor ||
-                            (pTask->fillHistory && !stTriggerTaskRequiresOrderedInput(pTask));
+                            (!fastHistoryReplay && pTask->fillHistory &&
+                             !stTriggerTaskRequiresOrderedInput(pTask));
   pGroup->recalcNextOpen = repairHistoryPredecessor &&
                           (pTask->pEventTree == NULL || stEventTreeIsSingleStartCondition(pTask->pEventTree)) &&
                           ((pTask->calcEventType & STRIGGER_EVENT_WINDOW_OPEN) != 0 ||
@@ -42952,9 +43174,11 @@ static int32_t stRealtimeGroupInit(SSTriggerRealtimeGroup *pGroup, SSTriggerReal
     if (pTask->fillHistoryStartTime != INT64_MIN) {
       pGroup->oldThreshold = pTask->fillHistoryStartTime - 1;
     }
-    void *px = tSimpleHashGet(pTask->pHistoryCutoffTime, &gid, sizeof(int64_t));
-    if (px != NULL) {
-      pGroup->oldThreshold = TMAX(pGroup->oldThreshold, *(int64_t *)px);
+    if (!fastHistoryReplay) {
+      void *px = tSimpleHashGet(pTask->pHistoryCutoffTime, &gid, sizeof(int64_t));
+      if (px != NULL) {
+        pGroup->oldThreshold = TMAX(pGroup->oldThreshold, *(int64_t *)px);
+      }
     }
   }
   pGroup->newThreshold = pGroup->oldThreshold;
@@ -42993,7 +43217,7 @@ static int32_t stRealtimeGroupInit(SSTriggerRealtimeGroup *pGroup, SSTriggerReal
   QUERY_CHECK_CODE(code, lino, _end);
   code = stRealtimeGroupRestoreCheckpointPredecessor(pGroup);
   QUERY_CHECK_CODE(code, lino, _end);
-  if (stHistoryTimeWindow(pTask)) {
+  if (stHistoryTimeWindow(pTask) && !fastHistoryReplay) {
     const TSKEY *last = tSimpleHashGet(pTask->pHistoryCutoffTime, &gid, sizeof(gid));
     if (last != NULL && *last != INT64_MIN && *last >= pTask->fillHistoryStartTime) {
       pGroup->recalcNextWindow = false;
@@ -47821,7 +48045,8 @@ static STimeWindow stStateTrueForRepairRange(const SSTriggerNotifyWindow *window
 
 static bool stStateTrueForWindowNeedsHistoryRecalc(const SSTriggerRealtimeGroup *pGroup, TSKEY start) {
   const SStreamTriggerTask *pTask = pGroup->pContext->pTask;
-  if (!pTask->fillHistory || !stStateTrueForRequiresWalReplay(pTask)) return false;
+  if (!pTask->fillHistory || !stStateTrueForRequiresWalReplay(pTask) ||
+      stTriggerTaskFastHistoryReplay(pTask)) return false;
   const TSKEY *cutoff = tSimpleHashGet(pTask->pHistoryCutoffTime, &pGroup->gid, sizeof(pGroup->gid));
   return cutoff != NULL && start <= *cutoff;
 }

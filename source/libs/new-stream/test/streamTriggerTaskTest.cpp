@@ -93,6 +93,7 @@ int32_t stTriggerTestStageTimeAlignSeeds(SSTriggerRealtimeContext* ctx);
 int32_t stTriggerTestTimeAlignInputCount(const STriggerTimeAlignGroup* group);
 int32_t stTriggerTestMoveAlignedRepairs(SSTriggerRealtimeContext* oldCtx, SSTriggerRealtimeContext* fresh);
 int32_t stTriggerTestRestartRealtimeTimeAlignRound(SStreamTriggerTask* task);
+int32_t stTriggerTestQueueTimeAlignRepairs(SSTriggerRealtimeContext* ctx);
 int32_t stTriggerTestScheduleAlignedFuture(SSTriggerRealtimeGroup* group, TSKEY frontier);
 bool    stTriggerTestCanCheckpointFinishedFuture(SStreamTriggerTask* task, SAlignedFutureRepair* future, bool checked,
                                                  bool outstanding);
@@ -101,6 +102,7 @@ int32_t stTriggerTestRestoreAlignedRepairs(SSTriggerRealtimeContext* ctx);
 int32_t stTriggerTestBeginOrdinaryInput(SSTriggerRealtimeGroup* group);
 TSKEY   stTriggerTestOrdinarySubmitFloor(SSTriggerRealtimeGroup* group, int32_t vgId, int64_t version);
 bool    stTriggerTestOrdinaryCheckpointPending(const SStreamTriggerTask* task);
+int64_t stTriggerTestRecoveredStateRows(const SStreamTriggerTask* task, int64_t gid);
 int32_t stTriggerTestRecheckAlignedBindings(SSTriggerRealtimeContext* ctx);
 int32_t stTestCalcRequestParamCount(const SSTriggerCalcRequest* pReq, int32_t* pCount);
 int32_t stTestFinalizeCalcRequest(SSTriggerCalcRequest* pReq);
@@ -6736,6 +6738,7 @@ struct RecoveryCheckpointWalEntry {
   int64_t startVer;
   int64_t savedVer;
   int64_t stateHistoryStartVer;
+  int64_t replayStartVer;
 };
 
 struct RecoveryCheckpointCutoffEntry {
@@ -27704,6 +27707,36 @@ TEST_F(StreamNestedRealtimeTest, StateTrueForTimeAlignReplacementReadsGapBeforeN
   }
 }
 
+TEST_F(StreamNestedRealtimeTest, FastRestartTimeAlignReplacementKeepsBoundedReplayFloor) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityState, false, STRIGGER_EVENT_WINDOW_NONE,
+                           STRIGGER_EVENT_WINDOW_OPEN));
+  harness.task()->stateExtend = 0;
+  harness.task()->stateTrueForInfo = {};
+  harness.task()->stateStartTrueForInfo = {TRUE_FOR_COUNT_ONLY, 2, 0};
+  harness.task()->stateEndTrueForInfo = {TRUE_FOR_COUNT_ONLY, 3, 0};
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  ASSERT_TRUE(startStateTimeAlignWal(harness, 3, 100));
+  ASSERT_TRUE(feedStateTimeAlignRows(harness, {{42, 1001, {100}, {1}, 2}}, 3));
+  ASSERT_TRUE(finishStateTimeAlignPage(harness));
+  auto* before = const_cast<SSTriggerWalProgress*>(
+      recoveryWalProgress(harness, RealtimePipelineHarness::kVgId));
+  ASSERT_NE(nullptr, before);
+  before->startVer = 5;
+  before->replayStartVer = 95;
+  before->savedVer = before->doneVer = before->lastScanVer = 105;
+  harness.task()->fastRestartReplay = true;
+
+  ASSERT_TRUE(replaceStateTimeAlignReader(harness));
+  const auto* after = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+  ASSERT_NE(nullptr, after);
+  EXPECT_EQ(5, after->startVer);
+  EXPECT_EQ(95, after->replayStartVer);
+  EXPECT_EQ(95, after->doneVer);
+  EXPECT_EQ(95, after->lastScanVer);
+  EXPECT_EQ(95, after->savedVer);
+}
+
 TEST_F(StreamNestedRealtimeTest, StateTrueForTimeAlignReplacementRejectsChangedOrMissingPrefix) {
   for (bool missing : {false, true}) {
     SCOPED_TRACE(missing);
@@ -40070,6 +40103,7 @@ static void destroyExternalCheckpointFixture(ExternalCheckpointFixture* fixture)
   tSimpleHashCleanup(fixture->context.pReaderExtProgress);
   tSimpleHashCleanup(fixture->context.pReaderWalProgress);
   tSimpleHashCleanup(fixture->task.pHistoryCutoffTime);
+  stRecalcTrackerDestroy(&fixture->task.pRecalcTracker);
   for (int32_t i = 0; i < TARRAY_SIZE(fixture->task.pExtOrigTableRefs); ++i) {
     auto* ref = static_cast<SSTriggerExtOrigTableRef*>(taosArrayGet(fixture->task.pExtOrigTableRefs, i));
     stTriggerTaskInvalidateExtRefBindingIndex(ref);
@@ -40078,6 +40112,606 @@ static void destroyExternalCheckpointFixture(ExternalCheckpointFixture* fixture)
     taosArrayDestroy(ref->vtableUids);
   }
   taosArrayDestroy(fixture->task.pExtOrigTableRefs);
+}
+
+class ScopedStreamRestartReplayVersions {
+ public:
+  explicit ScopedStreamRestartReplayVersions(int32_t value) : oldValue_(tsStreamRestartReplayVersions) {
+    tsStreamRestartReplayVersions = value;
+  }
+  ~ScopedStreamRestartReplayVersions() { tsStreamRestartReplayVersions = oldValue_; }
+
+  ScopedStreamRestartReplayVersions(const ScopedStreamRestartReplayVersions&) = delete;
+  ScopedStreamRestartReplayVersions& operator=(const ScopedStreamRestartReplayVersions&) = delete;
+
+ private:
+  int32_t oldValue_;
+};
+
+static void initOrdinaryIntervalCheckpointFixture(ExternalCheckpointFixture* fixture, int64_t streamId) {
+  initExternalCheckpointFixture(fixture, streamId);
+  fixture->task.isVirtualTable = false;
+  fixture->task.triggerType = STREAM_TRIGGER_SLIDING;
+  fixture->task.interval.interval = 1000;
+  fixture->task.interval.sliding = 1000;
+  fixture->task.interval.precision = TSDB_TIME_PRECISION_MILLI;
+  ASSERT_EQ(stRecalcTrackerCreate(&fixture->task.pRecalcTracker), TSDB_CODE_SUCCESS);
+  SSTriggerWalProgress progress = {};
+  int32_t              vgId = 7;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(fixture->context.pReaderWalProgress, &vgId, sizeof(vgId), &progress, sizeof(progress)));
+}
+
+static SSTriggerWalProgress* parseOrdinaryIntervalCheckpoint(ExternalCheckpointFixture* fixture, int64_t startVer,
+                                                             int64_t savedVer, int8_t historyFinished = 0) {
+  std::vector<uint8_t> checkpoint;
+  EXPECT_TRUE(makeRecoveryCheckpoint({{7, startVer, savedVer}}, {}, historyFinished, &checkpoint, 3, {},
+                                     fixture->task.task.streamId));
+  EXPECT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskParseCheckpoint(&fixture->task, checkpoint.data(), static_cast<int64_t>(checkpoint.size())));
+  const int32_t vgId = 7;
+  return static_cast<SSTriggerWalProgress*>(
+      tSimpleHashGet(fixture->context.pReaderWalProgress, &vgId, sizeof(vgId)));
+}
+
+TEST_F(StreamNestedRealtimeTest, FastRestartSkipsLegacyTrueForPrefixValidation) {
+  auto configure = [](RealtimePipelineHarness& harness) {
+    if (!harness.init(RealtimePipelinePlan::LegacyParityState, false, STRIGGER_EVENT_WINDOW_NONE,
+                      STRIGGER_EVENT_WINDOW_NONE)) return false;
+    harness.task()->stateExtend = 0;
+    harness.task()->stateTrueForInfo = {};
+    harness.task()->stateStartTrueForInfo = {TRUE_FOR_COUNT_ONLY, 2, 0};
+    harness.task()->stateEndTrueForInfo = {TRUE_FOR_COUNT_ONLY, 3, 0};
+    return true;
+  };
+  std::vector<uint8_t> checkpoint;
+  {
+    RealtimePipelineHarness original;
+    ASSERT_TRUE(configure(original));
+    ASSERT_TRUE(original.start());
+    ASSERT_TRUE(original.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 0));
+    ASSERT_TRUE(original.feedVersionedRows({{42, 1001, {100, 200}, {1, 1}, 2}}, 3));
+    auto* progress = const_cast<SSTriggerWalProgress*>(
+        recoveryWalProgress(original, RealtimePipelineHarness::kVgId));
+    ASSERT_NE(nullptr, progress);
+    progress->startVer = 5;
+    progress->savedVer = progress->doneVer = progress->lastScanVer = 10;
+    int64_t len = 0;
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(original.task(), nullptr, &len, 23));
+    ASSERT_GT(len, 0);
+    checkpoint.resize(len);
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(original.task(), checkpoint.data(), &len, 23));
+  }
+
+  for (int32_t lookback : {0, 1}) {
+    SCOPED_TRACE(lookback);
+    RealtimePipelineHarness restored;
+    ASSERT_TRUE(configure(restored));
+    restored.setCheckpointBytes(checkpoint);
+    ScopedStreamRestartReplayVersions scopedLookback(lookback);
+    ASSERT_TRUE(restored.start());
+    const auto* progress = recoveryWalProgress(restored, RealtimePipelineHarness::kVgId);
+    ASSERT_NE(nullptr, progress);
+    EXPECT_EQ(lookback == 0 ? 10 : 9, progress->replayStartVer);
+    EXPECT_EQ(TSDB_CODE_SUCCESS, restored.feedZeroRowWalCode(10));
+  }
+
+  RealtimePipelineHarness restored;
+  ASSERT_TRUE(configure(restored));
+  restored.setCheckpointBytes(checkpoint);
+  ScopedStreamRestartReplayVersions scopedLookback(100);
+  ASSERT_TRUE(restored.start());
+  const auto* progress = recoveryWalProgress(restored, RealtimePipelineHarness::kVgId);
+  ASSERT_NE(nullptr, progress);
+  EXPECT_EQ(5, progress->replayStartVer);
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, restored.feedZeroRowWalCode(10));
+}
+
+TEST_F(StreamNestedRealtimeTest, FastRestartDoesNotPersistPartialLegacyStateSummary) {
+  auto configure = [](RealtimePipelineHarness& harness) {
+    if (!harness.init(RealtimePipelinePlan::LegacyParityState, false, STRIGGER_EVENT_WINDOW_NONE,
+                      STRIGGER_EVENT_WINDOW_NONE)) return false;
+    harness.task()->stateExtend = 0;
+    harness.task()->stateTrueForInfo = {};
+    harness.task()->stateStartTrueForInfo = {TRUE_FOR_COUNT_ONLY, 2, 0};
+    harness.task()->stateEndTrueForInfo = {TRUE_FOR_COUNT_ONLY, 3, 0};
+    harness.task()->addOptions |= NOTIFY_ON_FAILURE_PAUSE;
+    return true;
+  };
+  std::vector<uint8_t> checkpoint;
+  {
+    RealtimePipelineHarness original;
+    ASSERT_TRUE(configure(original));
+    ASSERT_TRUE(original.start());
+    ASSERT_TRUE(original.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 0));
+    ASSERT_TRUE(original.feedVersionedRows({{42, 1001, {100}, {1}, 6}}, 10));
+    auto* progress = const_cast<SSTriggerWalProgress*>(
+        recoveryWalProgress(original, RealtimePipelineHarness::kVgId));
+    ASSERT_NE(nullptr, progress);
+    progress->startVer = 5;
+    progress->savedVer = progress->doneVer = progress->lastScanVer = 10;
+    int64_t len = 0;
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(original.task(), nullptr, &len, 25));
+    ASSERT_GT(len, 0);
+    checkpoint.resize(len);
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(original.task(), checkpoint.data(), &len, 25));
+  }
+
+  std::vector<uint8_t> fastCheckpoint;
+  {
+    RealtimePipelineHarness fast;
+    ASSERT_TRUE(configure(fast));
+    fast.setCheckpointBytes(checkpoint);
+    ScopedStreamRestartReplayVersions scopedLookback(0);
+    ASSERT_TRUE(fast.start());
+    ASSERT_TRUE(fast.feedVersionedRows({{42, 1001, {200}, {1}, 10}}, 11));
+    ASSERT_NE(nullptr, fast.group());
+    ASSERT_NE(nullptr, fast.group()->pStateTrueFor);
+    int64_t len = 0;
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(fast.task(), nullptr, &len, 26));
+    ASSERT_GT(len, 0);
+    fastCheckpoint.resize(len);
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(fast.task(), fastCheckpoint.data(), &len, 26));
+  }
+
+  {
+    RealtimePipelineHarness disabled;
+    ASSERT_TRUE(configure(disabled));
+    disabled.setCheckpointBytes(fastCheckpoint);
+    ScopedStreamRestartReplayVersions scopedLookback(-1);
+    ASSERT_TRUE(disabled.start());
+    EXPECT_EQ(TSDB_CODE_SUCCESS,
+              disabled.feedVersionedRowsCode({{42, 1001, {100}, {1}, 6}, {42, 1001, {200}, {1}, 10}}, 11));
+    ASSERT_NE(nullptr, disabled.group());
+    EXPECT_EQ(TSDB_CODE_SUCCESS, disabled.feedZeroRowWalCode(11));
+  }
+}
+
+TEST_F(StreamNestedRealtimeTest, FastRestartCompletedFillSkipsLegacySummaryWhenWalUnchanged) {
+  auto configure = [](RealtimePipelineHarness& harness) {
+    if (!harness.init(RealtimePipelinePlan::LegacyParityState, false, STRIGGER_EVENT_WINDOW_NONE,
+                      STRIGGER_EVENT_WINDOW_NONE)) return false;
+    harness.task()->stateExtend = 0;
+    harness.task()->stateTrueForInfo = {};
+    harness.task()->stateEndTrueForInfo = {TRUE_FOR_COUNT_ONLY, 2, 0};
+    return true;
+  };
+
+  std::vector<uint8_t> checkpoint;
+  {
+    RealtimePipelineHarness original;
+    ASSERT_TRUE(configure(original));
+    ASSERT_TRUE(original.start());
+    ASSERT_TRUE(original.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 0));
+    ASSERT_TRUE(original.feedVersionedRows({{42, 1001, {100}, {1}, 6}}, 10));
+    auto* progress = const_cast<SSTriggerWalProgress*>(
+        recoveryWalProgress(original, RealtimePipelineHarness::kVgId));
+    ASSERT_NE(nullptr, progress);
+    progress->startVer = 5;
+    progress->savedVer = progress->doneVer = progress->lastScanVer = 10;
+    original.task()->fillHistory = true;
+    original.task()->fillHistoryStartTime = 0;
+    original.task()->historyFinished = 1;
+    original.context()->stateTrueForHistoryApplied = true;
+    int64_t len = 0;
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(original.task(), nullptr, &len, 25));
+    ASSERT_GT(len, 0);
+    checkpoint.resize(len);
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(original.task(), checkpoint.data(), &len, 25));
+  }
+
+  std::vector<uint8_t> fastCheckpoint;
+  {
+    RealtimePipelineHarness fast;
+    ASSERT_TRUE(configure(fast));
+    fast.task()->fillHistory = true;
+    fast.task()->fillHistoryStartTime = 0;
+    fast.task()->historyOriginalRangeValid = true;
+    fast.task()->historyCalcStarted = false;
+    fast.setCheckpointBytes(checkpoint);
+    ScopedStreamRestartReplayVersions scopedLookback(100);
+    ASSERT_TRUE(fast.start());
+    const auto* progress = recoveryWalProgress(fast, RealtimePipelineHarness::kVgId);
+    ASSERT_NE(nullptr, progress);
+    EXPECT_EQ(5, progress->startVer);
+    EXPECT_EQ(5, progress->replayStartVer);
+    EXPECT_EQ(10, progress->savedVer);
+    EXPECT_EQ(0, stTriggerTestRecoveredStateRows(fast.task(), RealtimePipelineHarness::kGid));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fast.feedZeroRowWalCode(10));
+    ASSERT_TRUE(fast.dispatchSerializedRealtimeStart());
+    ASSERT_TRUE(fast.feedVersionedRows({{42, 1001, {200}, {1}, 10}}, 11));
+    ASSERT_NE(nullptr, fast.group());
+    ASSERT_NE(nullptr, fast.group()->pStateTrueFor);
+    int64_t len = 0;
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(fast.task(), nullptr, &len, 26));
+    ASSERT_GT(len, 0);
+    fastCheckpoint.resize(len);
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(fast.task(), fastCheckpoint.data(), &len, 26));
+  }
+
+  {
+    RealtimePipelineHarness disabled;
+    ASSERT_TRUE(configure(disabled));
+    disabled.task()->fillHistory = true;
+    disabled.task()->fillHistoryStartTime = 0;
+    disabled.task()->historyOriginalRangeValid = true;
+    disabled.task()->historyCalcStarted = false;
+    disabled.setCheckpointBytes(fastCheckpoint);
+    ScopedStreamRestartReplayVersions scopedLookback(-1);
+    ASSERT_TRUE(disabled.start());
+    EXPECT_TRUE(disabled.task()->stateTrueForHistoryReplay);
+    EXPECT_EQ(0, stTriggerTestRecoveredStateRows(disabled.task(), RealtimePipelineHarness::kGid));
+  }
+}
+
+TEST_F(StreamNestedRecoveryTest, MixedProgressNestedReadersInitializeAllShadowCursors) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 2));
+  std::vector<uint8_t> checkpoint;
+  const int32_t        vgId = RealtimePipelineHarness::kVgId;
+  ASSERT_TRUE(makeRecoveryCheckpoint({{vgId, 9, 9}, {vgId + 1, 5, 7}}, {}, 0, &checkpoint));
+  harness.setCheckpointBytes(std::move(checkpoint));
+
+  ScopedStreamRestartReplayVersions scopedLookback(1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startCode());
+  ASSERT_EQ(1, harness.pendingRecoverySendCount());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondRecoverySuccess(0, 7, 700));
+  ASSERT_EQ(1, harness.pendingRecoverySendCount());
+  EXPECT_EQ(STRIGGER_NESTED_RECOVERY_REPLAY, harness.pendingRecoverySend(0)->recoveryToken.phase);
+
+  SSTriggerNestedRecovery* pRecovery = harness.task()->pNestedRecovery;
+  ASSERT_NE(nullptr, pRecovery);
+  ASSERT_NE(nullptr, pRecovery->pShadowBundle);
+  SSTriggerRealtimeContext* pShadow = pRecovery->pShadowBundle->pContext;
+  ASSERT_NE(nullptr, pShadow);
+  struct ExpectedProgress {
+    int32_t vgId;
+    int64_t startVer;
+    int64_t replayStartVer;
+    int64_t savedVer;
+  };
+  const ExpectedProgress expectedProgress[] = {
+      {vgId, 9, 9, 9},
+      {vgId + 1, 5, 6, 7},
+  };
+  for (const auto& expected : expectedProgress) {
+    const auto* progress = static_cast<const SSTriggerWalProgress*>(
+        tSimpleHashGet(pShadow->pReaderWalProgress, &expected.vgId, sizeof(expected.vgId)));
+    ASSERT_NE(nullptr, progress);
+    EXPECT_EQ(expected.startVer, progress->startVer);
+    EXPECT_EQ(expected.replayStartVer, progress->replayStartVer);
+    EXPECT_EQ(expected.savedVer, progress->savedVer);
+    EXPECT_EQ(expected.replayStartVer, progress->doneVer);
+    EXPECT_EQ(expected.replayStartVer, progress->lastScanVer);
+  }
+
+  ASSERT_TRUE(setRecoveryCutoverRunningBlocker(harness.task(), true));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondRecoveryNoData(0, 7, 700));
+  EXPECT_EQ(STRIGGER_NESTED_RECOVERY_REPLAY_DRAINED, pRecovery->phase);
+  ASSERT_TRUE(setRecoveryCutoverRunningBlocker(harness.task(), false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedRealtimeStartCode());
+  EXPECT_EQ(nullptr, harness.task()->pNestedRecovery);
+
+  const auto* liveA = recoveryWalProgress(harness, vgId);
+  ASSERT_NE(nullptr, liveA);
+  EXPECT_EQ(9, liveA->startVer);
+  EXPECT_EQ(9, liveA->replayStartVer);
+  EXPECT_EQ(9, liveA->doneVer);
+  EXPECT_EQ(9, liveA->lastScanVer);
+  int64_t len = 0;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskDoGenCheckpoint(harness.task(), nullptr, &len, 1));
+  EXPECT_GT(len, 0);
+}
+
+TEST(StreamRestartReplayTest, DisabledKeepsCheckpointStartCursor) {
+  ScopedStreamRestartReplayVersions lookback(-1);
+  ExternalCheckpointFixture             fixture;
+  initOrdinaryIntervalCheckpointFixture(&fixture, 0x6001);
+
+  SSTriggerWalProgress* pProgress = parseOrdinaryIntervalCheckpoint(&fixture, 5, 105);
+  ASSERT_NE(nullptr, pProgress);
+  EXPECT_EQ(5, pProgress->startVer);
+  EXPECT_EQ(5, pProgress->replayStartVer);
+  EXPECT_EQ(5, pProgress->doneVer);
+  EXPECT_EQ(5, pProgress->lastScanVer);
+  EXPECT_EQ(105, pProgress->savedVer);
+  EXPECT_TRUE(fixture.context.recovering);
+
+  destroyExternalCheckpointFixture(&fixture);
+}
+
+TEST(StreamRestartReplayTest, ZeroSkipsCheckpointHistory) {
+  ScopedStreamRestartReplayVersions lookback(0);
+  ExternalCheckpointFixture             fixture;
+  initOrdinaryIntervalCheckpointFixture(&fixture, 0x6002);
+
+  SSTriggerWalProgress* pProgress = parseOrdinaryIntervalCheckpoint(&fixture, 5, 105);
+  ASSERT_NE(nullptr, pProgress);
+  EXPECT_EQ(5, pProgress->startVer);
+  EXPECT_EQ(105, pProgress->replayStartVer);
+  EXPECT_EQ(105, pProgress->doneVer);
+  EXPECT_EQ(105, pProgress->lastScanVer);
+  EXPECT_EQ(105, pProgress->savedVer);
+  EXPECT_FALSE(fixture.context.recovering);
+
+  destroyExternalCheckpointFixture(&fixture);
+}
+
+TEST(StreamRestartReplayTest, PositiveLookbackIsClampedToAvailableRange) {
+  struct Case {
+    int32_t lookback;
+    int64_t expectedReplayStart;
+    bool    recovering;
+  };
+  const Case cases[] = {
+      {1, 104, true},
+      {64, 41, true},
+      {100, 5, true},
+      {1000, 5, true},
+  };
+
+  for (const Case& testCase : cases) {
+    SCOPED_TRACE(testCase.lookback);
+    ScopedStreamRestartReplayVersions lookback(testCase.lookback);
+    ExternalCheckpointFixture             fixture;
+    initOrdinaryIntervalCheckpointFixture(&fixture, 0x6003);
+
+    SSTriggerWalProgress* pProgress = parseOrdinaryIntervalCheckpoint(&fixture, 5, 105);
+    ASSERT_NE(nullptr, pProgress);
+    EXPECT_EQ(5, pProgress->startVer);
+    EXPECT_EQ(testCase.expectedReplayStart, pProgress->replayStartVer);
+    EXPECT_EQ(testCase.expectedReplayStart, pProgress->doneVer);
+    EXPECT_EQ(testCase.expectedReplayStart, pProgress->lastScanVer);
+    EXPECT_EQ(105, pProgress->savedVer);
+    EXPECT_EQ(testCase.recovering, fixture.context.recovering);
+
+    destroyExternalCheckpointFixture(&fixture);
+  }
+}
+
+TEST(StreamRestartReplayTest, UnfinishedHistoryFillKeepsLegacyStartCursor) {
+  ScopedStreamRestartReplayVersions lookback(10);
+  ExternalCheckpointFixture             fixture;
+  initOrdinaryIntervalCheckpointFixture(&fixture, 0x6004);
+  fixture.task.fillHistory = true;
+
+  SSTriggerWalProgress* pProgress = parseOrdinaryIntervalCheckpoint(&fixture, 5, 105, 0);
+  ASSERT_NE(nullptr, pProgress);
+  EXPECT_EQ(5, pProgress->startVer);
+  EXPECT_EQ(5, pProgress->replayStartVer);
+  EXPECT_EQ(5, pProgress->doneVer);
+  EXPECT_EQ(5, pProgress->lastScanVer);
+  EXPECT_EQ(105, pProgress->savedVer);
+  EXPECT_FALSE(fixture.task.fastRestartReplay);
+
+  destroyExternalCheckpointFixture(&fixture);
+}
+
+TEST(StreamRestartReplayTest, CompletedHistoryFillUsesFastRestart) {
+  ScopedStreamRestartReplayVersions lookback(10);
+  ExternalCheckpointFixture             fixture;
+  initOrdinaryIntervalCheckpointFixture(&fixture, 0x6004);
+  fixture.task.fillHistory = true;
+
+  SSTriggerWalProgress* pProgress = parseOrdinaryIntervalCheckpoint(&fixture, 5, 105, 1);
+  ASSERT_NE(nullptr, pProgress);
+  EXPECT_EQ(5, pProgress->startVer);
+  EXPECT_EQ(95, pProgress->replayStartVer);
+  EXPECT_EQ(95, pProgress->doneVer);
+  EXPECT_EQ(95, pProgress->lastScanVer);
+  EXPECT_EQ(105, pProgress->savedVer);
+  EXPECT_TRUE(fixture.context.recovering);
+  EXPECT_TRUE(fixture.task.fastRestartReplay);
+
+  destroyExternalCheckpointFixture(&fixture);
+}
+
+TEST(StreamRestartReplayTest, FastRestartAppliesToAllNonHistoryModes) {
+  enum class EligibleTask {
+    Virtual,
+    TimeAlign,
+    Reload,
+    NonSliding,
+    NoInterval,
+    Rollup,
+    ExternalSource,
+  };
+  const EligibleTask cases[] = {
+      EligibleTask::Virtual,    EligibleTask::TimeAlign, EligibleTask::Reload, EligibleTask::NonSliding,
+      EligibleTask::NoInterval, EligibleTask::Rollup,    EligibleTask::ExternalSource,
+  };
+
+  for (EligibleTask testCase : cases) {
+    SCOPED_TRACE(static_cast<int32_t>(testCase));
+    ScopedStreamRestartReplayVersions lookback(10);
+    ExternalCheckpointFixture             fixture;
+    initOrdinaryIntervalCheckpointFixture(&fixture, 0x6005);
+    switch (testCase) {
+      case EligibleTask::Virtual:
+        fixture.task.isVirtualTable = true;
+        break;
+      case EligibleTask::TimeAlign:
+        fixture.task.addOptions |= STREAM_OPTION_TIME_ALIGN;
+        break;
+      case EligibleTask::Reload:
+        fixture.task.reloadCheckpointVersion = 17;
+        break;
+      case EligibleTask::NonSliding:
+        fixture.task.triggerType = STREAM_TRIGGER_SESSION;
+        break;
+      case EligibleTask::NoInterval:
+        fixture.task.interval.interval = 0;
+        break;
+      case EligibleTask::Rollup:
+        fixture.task.isRollup = true;
+        break;
+      case EligibleTask::ExternalSource:
+        fixture.task.task.flags |= STREAM_FLAG_REF_EXT_SOURCE;
+        break;
+    }
+
+    SSTriggerWalProgress* pProgress = parseOrdinaryIntervalCheckpoint(&fixture, 5, 105);
+    ASSERT_NE(nullptr, pProgress);
+    EXPECT_EQ(5, pProgress->startVer);
+    EXPECT_EQ(95, pProgress->replayStartVer);
+    EXPECT_EQ(95, pProgress->doneVer);
+    EXPECT_EQ(95, pProgress->lastScanVer);
+    EXPECT_EQ(105, pProgress->savedVer);
+    EXPECT_TRUE(fixture.context.recovering);
+
+    destroyExternalCheckpointFixture(&fixture);
+  }
+}
+
+TEST(StreamRestartReplayTest, NestedRecoveryUsesConfiguredReplayStart) {
+  ScopedStreamRestartReplayVersions lookback(10);
+  RealtimePipelineHarness           harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy));
+  std::vector<uint8_t> checkpoint;
+  ASSERT_TRUE(makeRecoveryCheckpoint({{RealtimePipelineHarness::kVgId, 5, 105}}, {}, 0, &checkpoint, 3, {},
+                                     RealtimePipelineHarness::kStreamId));
+  harness.setCheckpointBytes(std::move(checkpoint));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startCode());
+  ASSERT_NE(nullptr, harness.task()->pNestedRecovery);
+  ASSERT_EQ(1, taosArrayGetSize(harness.task()->pNestedRecovery->pWalReaders));
+  const auto* pReader = static_cast<const SSTriggerNestedWalReader*>(
+      taosArrayGet(harness.task()->pNestedRecovery->pWalReaders, 0));
+  ASSERT_NE(nullptr, pReader);
+  EXPECT_EQ(5, pReader->startVer);
+  EXPECT_EQ(95, pReader->replayStartVer);
+  EXPECT_EQ(105, pReader->savedVer);
+  EXPECT_EQ(95, pReader->cursor);
+  EXPECT_FALSE(pReader->completed);
+}
+
+TEST(StreamRestartReplayTest, FastRestartClearsLegacyStateSummariesWithoutBlockingCheckpoint) {
+  auto configure = [](RealtimePipelineHarness& harness) {
+    if (!harness.init(RealtimePipelinePlan::LegacyParityState, false, STRIGGER_EVENT_WINDOW_NONE,
+                      STRIGGER_EVENT_WINDOW_NONE)) return false;
+    harness.task()->stateExtend = 0;
+    harness.task()->stateTrueForInfo = {};
+    harness.task()->stateEndTrueForInfo = {TRUE_FOR_COUNT_ONLY, 2, 0};
+    return true;
+  };
+  std::vector<uint8_t> checkpoint;
+  {
+    RealtimePipelineHarness original;
+    ASSERT_TRUE(configure(original));
+    ASSERT_TRUE(original.start());
+    ASSERT_TRUE(original.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 0));
+    ASSERT_TRUE(original.feedGroups({{42, 1001, {100, 200}, {1, 1}, 2},
+                                     {43, 1002, {100, 200}, {1, 1}, 2}},
+                                    3));
+    auto* progress = const_cast<SSTriggerWalProgress*>(
+        recoveryWalProgress(original, RealtimePipelineHarness::kVgId));
+    ASSERT_NE(nullptr, progress);
+    progress->startVer = 5;
+    progress->savedVer = progress->doneVer = progress->lastScanVer = 7;
+    original.task()->fillHistory = true;
+    original.task()->historyFinished = 1;
+    int64_t len = 0;
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(original.task(), nullptr, &len, 24));
+    ASSERT_GT(len, 0);
+    checkpoint.resize(len);
+    ASSERT_EQ(0, stTriggerTestGenLegacyStateCheckpoint(original.task(), checkpoint.data(), &len, 24));
+  }
+
+  ScopedStreamRestartReplayVersions lookback(16);
+  ExternalCheckpointFixture             fixture;
+  initExternalCheckpointFixture(&fixture, RealtimePipelineHarness::kStreamId);
+  fixture.task.triggerType = STREAM_TRIGGER_STATE;
+  fixture.task.fillHistory = true;
+  fixture.task.stateExtend = 0;
+  fixture.task.stateTrueForInfo = {};
+  fixture.task.stateEndTrueForInfo = {TRUE_FOR_COUNT_ONLY, 2, 0};
+  SSTriggerWalProgress progress = {};
+  const int32_t        vgId = RealtimePipelineHarness::kVgId;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stRecalcTrackerCreate(&fixture.task.pRecalcTracker));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(fixture.context.pReaderWalProgress, &vgId, sizeof(vgId), &progress, sizeof(progress)));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskParseCheckpoint(&fixture.task, checkpoint.data(), static_cast<int64_t>(checkpoint.size())));
+
+  const auto* pProgress = static_cast<const SSTriggerWalProgress*>(
+      tSimpleHashGet(fixture.context.pReaderWalProgress, &vgId, sizeof(vgId)));
+  ASSERT_NE(nullptr, pProgress);
+  EXPECT_EQ(5, pProgress->startVer);
+  EXPECT_EQ(5, pProgress->replayStartVer);
+  EXPECT_EQ(7, pProgress->savedVer);
+  ASSERT_NE(nullptr, fixture.context.pRecoveredPrevWindows);
+  EXPECT_EQ(2, tSimpleHashGetSize(fixture.context.pRecoveredPrevWindows));
+  // Recovery has reached savedVer; the cleared silent-group summaries must not
+  // keep the stream from persisting a new checkpoint.
+  fixture.context.recovering = false;
+
+  int64_t len = 0;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskDoGenCheckpoint(&fixture.task, nullptr, &len, 2));
+  EXPECT_GT(len, 0);
+  destroyExternalCheckpointFixture(&fixture);
+}
+
+TEST_F(StreamNestedRealtimeTest, FastRestartSkipsTrueForHistoryValidationReplay) {
+  auto configure = [](RealtimePipelineHarness& harness) {
+    if (!harness.init(RealtimePipelinePlan::LegacyParityState, false, STRIGGER_EVENT_WINDOW_NONE,
+                      STRIGGER_EVENT_WINDOW_NONE)) return false;
+    harness.task()->stateExtend = 0;
+    harness.task()->stateTrueForInfo = {};
+    harness.task()->stateStartTrueForInfo = {TRUE_FOR_COUNT_ONLY, 2, 0};
+    harness.task()->stateEndTrueForInfo = {TRUE_FOR_COUNT_ONLY, 2, 0};
+    harness.task()->addOptions |= NOTIFY_ON_FAILURE_PAUSE;
+    return true;
+  };
+  std::vector<uint8_t> checkpoint;
+  {
+    RealtimePipelineHarness original;
+    ASSERT_TRUE(configure(original));
+    ASSERT_TRUE(original.start());
+    ASSERT_TRUE(original.feedVersionedRows({{42, 1001, {100, 200}, {1, 1}, 2}}, 8));
+    original.task()->fillHistory = true;
+    original.task()->fillHistoryStartTime = 100;
+    original.task()->historyFinished = 1;
+    original.context()->stateTrueForHistoryApplied = true;
+    const int64_t gid = RealtimePipelineHarness::kGid;
+    const TSKEY cutoff = 200;
+    ASSERT_EQ(0, tSimpleHashPut(original.task()->pHistoryCutoffTime, &gid, sizeof(gid), &cutoff, sizeof(cutoff)));
+    auto* progress = const_cast<SSTriggerWalProgress*>(recoveryWalProgress(original, RealtimePipelineHarness::kVgId));
+    ASSERT_NE(nullptr, progress);
+    progress->stateHistoryStartVer = 3;
+    progress->savedVer = progress->doneVer = progress->lastScanVer = 8;
+    int64_t length = 0;
+    ASSERT_EQ(0, stTriggerTaskDoGenCheckpoint(original.task(), nullptr, &length, 44));
+    ASSERT_GT(length, 0);
+    checkpoint.resize(length);
+    ASSERT_EQ(0, stTriggerTaskDoGenCheckpoint(original.task(), checkpoint.data(), &length, 44));
+  }
+
+  RealtimePipelineHarness restored;
+  ASSERT_TRUE(configure(restored));
+  restored.task()->fillHistory = true;
+  restored.task()->fillHistoryStartTime = 100;
+  restored.task()->historyOriginalRangeValid = true;
+  restored.task()->historyCalcStarted = false;
+  restored.setCheckpointBytes(checkpoint);
+  {
+    ScopedStreamRestartReplayVersions lookback(4);
+    ASSERT_TRUE(restored.start());
+  }
+  EXPECT_TRUE(restored.task()->fastRestartReplay);
+  EXPECT_TRUE(restored.context()->stateTrueForHistoryApplied);
+  const auto* progress = recoveryWalProgress(restored, RealtimePipelineHarness::kVgId);
+  ASSERT_NE(nullptr, progress);
+  EXPECT_EQ(8, progress->startVer);
+  EXPECT_EQ(8, progress->replayStartVer);
+  EXPECT_EQ(0, progress->pullReq.walMetaDataNewReq.historyVersion);
+  EXPECT_EQ(0, taosArrayGetSize(progress->pullReq.walMetaDataNewReq.historyGroups));
+  ASSERT_TRUE(restored.feedZeroRowWal(8));
+  ASSERT_NE(nullptr, restored.group());
+  const auto* window = static_cast<const SSTriggerWindow*>(taosObjListGetHead(&restored.group()->windows));
+  ASSERT_NE(nullptr, window);
+  EXPECT_EQ(100, window->range.skey);
+  EXPECT_EQ(2, window->wrownum);
 }
 
 // Records a LAST_TS_EXT bootstrap identity (uid -> reader gid) for a progress owned by the fixture.
@@ -52521,6 +53155,56 @@ TEST_F(StreamNestedRecalcTest, ManualRangeAndNestedBaselineRemainDistinct) {
   destroyTask14RecalcFixture(&fixture);
 }
 
+TEST_F(StreamNestedRecalcTest, FastHistoryManualRecalcKeepsUserRangeBaseline) {
+  CountRecalcFixture fixture;
+  configureTask14RecalcFixture(&fixture);
+  fixture.task_.fillHistory = true;
+  fixture.task_.fillHistoryStartTime = 100;
+  fixture.task_.fastRestartReplay = true;
+  const TSKEY cutoff = 999;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(fixture.task_.pHistoryCutoffTime, &fixture.group_.gid,
+                                              sizeof(fixture.group_.gid), &cutoff, sizeof(cutoff)));
+
+  STimeWindow requested = {200, 400};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &requested, false, true, true, 0));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(100, request->scanRange.skey);
+  EXPECT_EQ(200, request->calcRange.skey);
+  EXPECT_EQ(400, request->calcRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+  destroyTask14RecalcFixture(&fixture);
+}
+
+TEST_F(StreamNestedRecalcTest, FastHistoryDeleteNestedCountScansFromReplayFloor) {
+  CountRecalcFixture fixture;
+  configureTask14RecalcFixture(&fixture);
+  fixture.task_.fillHistory = true;
+  fixture.task_.fillHistoryStartTime = 0;
+  fixture.task_.fastRestartReplay = true;
+  fixture.task_.pRealtimeContext = &fixture.context_;
+  fixture.group_.oldThreshold = 3000;
+  fixture.group_.newThreshold = 3000;
+  const TSKEY cutoff = 999;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(fixture.task_.pHistoryCutoffTime, &fixture.group_.gid,
+                                              sizeof(fixture.group_.gid), &cutoff, sizeof(cutoff)));
+
+  STimeWindow deleted = {1200, 1200};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &deleted, false, false, false, 0));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(1000, request->scanRange.skey);
+  EXPECT_EQ(3000, request->scanRange.ekey);
+  EXPECT_EQ(1200, request->calcRange.skey);
+  EXPECT_EQ(1200, request->calcRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+  destroyTask14RecalcFixture(&fixture);
+}
+
 TEST_F(StreamNestedRecalcTest, NestedSlidingLeafKeepsChainReplayBaseline) {
   CountRecalcFixture fixture;
   configureTask14RecalcFixture(&fixture);
@@ -52579,6 +53263,266 @@ TEST(StreamTriggerTaskRecalcTest, NonNestedSlidingKeepsLegacyWindowAlignment) {
   EXPECT_EQ(110, request->scanRange.ekey);
   stTriggerTaskDestroyRecalcRequest(&request);
   tzfree(timezone);
+}
+
+TEST(StreamTriggerTaskRecalcTest, FastHistoryDeleteScansWholeAffectedIntervalWindow) {
+  CountRecalcFixture fixture;
+  timezone_t         timezone = tzalloc("UTC");
+  ASSERT_NE(timezone, nullptr);
+  fixture.task_.triggerType = STREAM_TRIGGER_SLIDING;
+  fixture.task_.fillHistory = true;
+  fixture.task_.fillHistoryStartTime = 0;
+  fixture.task_.fastRestartReplay = true;
+  fixture.task_.pRealtimeContext = &fixture.context_;
+  fixture.task_.interval.timezone = timezone;
+  fixture.task_.interval.intervalUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.slidingUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.offsetUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.precision = TSDB_TIME_PRECISION_MILLI;
+  fixture.task_.interval.firstDayOfWeek = 1;
+  fixture.task_.interval.interval = 1000;
+  fixture.task_.interval.sliding = 1000;
+  fixture.group_.oldThreshold = 3000;
+  fixture.group_.newThreshold = 3000;
+  const TSKEY cutoff = 999;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(fixture.task_.pHistoryCutoffTime, &fixture.group_.gid,
+                                              sizeof(fixture.group_.gid), &cutoff, sizeof(cutoff)));
+
+  STimeWindow deleted = {1500, 1500};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &deleted, false, false, false, 0));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(1000, request->scanRange.skey);
+  EXPECT_EQ(1999, request->scanRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+  tzfree(timezone);
+}
+
+TEST(StreamTriggerTaskRecalcTest, FastHistoryDeleteCountStateEventScansFromReplayFloor) {
+  for (const EStreamTriggerType triggerType :
+       {STREAM_TRIGGER_COUNT, STREAM_TRIGGER_STATE, STREAM_TRIGGER_EVENT}) {
+    SCOPED_TRACE(triggerType);
+    CountRecalcFixture fixture;
+    fixture.task_.triggerType = triggerType;
+    fixture.task_.fillHistory = true;
+    fixture.task_.fillHistoryStartTime = 0;
+    fixture.task_.fastRestartReplay = true;
+    fixture.task_.pRealtimeContext = &fixture.context_;
+    fixture.group_.oldThreshold = 3000;
+    fixture.group_.newThreshold = 3000;
+    const TSKEY cutoff = 999;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(fixture.task_.pHistoryCutoffTime, &fixture.group_.gid,
+                                                sizeof(fixture.group_.gid), &cutoff, sizeof(cutoff)));
+
+    STimeWindow deleted = {1200, 1200};
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &deleted, false, false, false, 0));
+    SSTriggerRecalcRequest* request = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+    ASSERT_NE(nullptr, request);
+    EXPECT_EQ(1000, request->scanRange.skey);
+    EXPECT_EQ(3000, request->scanRange.ekey);
+    EXPECT_EQ(1200, request->calcRange.skey);
+    EXPECT_EQ(1200, request->calcRange.ekey);
+    stTriggerTaskDestroyRecalcRequest(&request);
+  }
+}
+
+TEST(StreamTriggerTaskRecalcTest, FastHistoryDeleteWithPredecessorKeepsBoundedPrefix) {
+  CountRecalcFixture fixture;
+  timezone_t         timezone = tzalloc("UTC");
+  ASSERT_NE(timezone, nullptr);
+  fixture.task_.triggerType = STREAM_TRIGGER_SLIDING;
+  fixture.task_.fillHistory = true;
+  fixture.task_.fillHistoryStartTime = 0;
+  fixture.task_.fastRestartReplay = true;
+  fixture.task_.pRealtimeContext = &fixture.context_;
+  fixture.task_.placeHolderBitmap = PLACE_HOLDER_PREV_WSTART | PLACE_HOLDER_PREV_WEND;
+  fixture.task_.interval.timezone = timezone;
+  fixture.task_.interval.intervalUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.slidingUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.offsetUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.precision = TSDB_TIME_PRECISION_MILLI;
+  fixture.task_.interval.firstDayOfWeek = 1;
+  fixture.task_.interval.interval = 1000;
+  fixture.task_.interval.sliding = 1000;
+  fixture.group_.oldThreshold = 4100;
+  fixture.group_.newThreshold = 4100;
+  const TSKEY cutoff = 999;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(fixture.task_.pHistoryCutoffTime, &fixture.group_.gid,
+                                              sizeof(fixture.group_.gid), &cutoff, sizeof(cutoff)));
+
+  STimeWindow deleted = {2500, 2500};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &deleted, false, false, false, 0));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(1000, request->scanRange.skey);
+  EXPECT_EQ(3999, request->scanRange.ekey);
+  EXPECT_EQ(2500, request->calcRange.skey);
+  EXPECT_EQ(2500, request->calcRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+  tzfree(timezone);
+}
+
+TEST(StreamTriggerTaskRecalcTest, FastHistorySessionDeleteScansFromReplayFloor) {
+  CountRecalcFixture fixture;
+  fixture.task_.triggerType = STREAM_TRIGGER_SESSION;
+  fixture.task_.gap = 1000;
+  fixture.task_.fillHistory = true;
+  fixture.task_.fillHistoryStartTime = 0;
+  fixture.task_.fastRestartReplay = true;
+  fixture.task_.pRealtimeContext = &fixture.context_;
+  fixture.group_.oldThreshold = 3000;
+  fixture.group_.newThreshold = 3000;
+  const TSKEY cutoff = 999;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(fixture.task_.pHistoryCutoffTime, &fixture.group_.gid,
+                                              sizeof(fixture.group_.gid), &cutoff, sizeof(cutoff)));
+
+  STimeWindow deleted = {1200, 1200};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &deleted, false, false, false, 0));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(1000, request->scanRange.skey);
+  EXPECT_EQ(3000, request->scanRange.ekey);
+  EXPECT_EQ(1200, request->calcRange.skey);
+  EXPECT_EQ(1200, request->calcRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+}
+
+TEST(StreamTriggerTaskRecalcTest, FastHistoryTimeAlignDeleteKeepsIntervalPrefix) {
+  CountRecalcFixture fixture;
+  timezone_t         timezone = tzalloc("UTC");
+  ASSERT_NE(timezone, nullptr);
+  fixture.task_.triggerType = STREAM_TRIGGER_SLIDING;
+  fixture.task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  fixture.task_.fillHistory = true;
+  fixture.task_.fillHistoryStartTime = 0;
+  fixture.task_.fastRestartReplay = true;
+  fixture.task_.pRealtimeContext = &fixture.context_;
+  fixture.task_.interval.timezone = timezone;
+  fixture.task_.interval.intervalUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.slidingUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.offsetUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.precision = TSDB_TIME_PRECISION_MILLI;
+  fixture.task_.interval.firstDayOfWeek = 1;
+  fixture.task_.interval.interval = 10000;
+  fixture.task_.interval.sliding = 10000;
+  fixture.group_.oldThreshold = 31000;
+  fixture.group_.newThreshold = 31000;
+  const TSKEY cutoff = 999;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(fixture.task_.pHistoryCutoffTime, &fixture.group_.gid,
+                                              sizeof(fixture.group_.gid), &cutoff, sizeof(cutoff)));
+
+  STimeWindow deleted = {15000, 15000};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &deleted, false, false, false, 0));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(1000, request->scanRange.skey);
+  EXPECT_EQ(31000, request->scanRange.ekey);
+  EXPECT_EQ(15000, request->calcRange.skey);
+  EXPECT_EQ(31000, request->calcRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+  tzfree(timezone);
+}
+
+TEST(StreamTriggerTaskRecalcTest, FastHistoryTimeAlignDeleteWithEmptyPredecessorScansReplayFloor) {
+  CountRecalcFixture fixture;
+  timezone_t         timezone = tzalloc("UTC");
+  ASSERT_NE(timezone, nullptr);
+  fixture.task_.triggerType = STREAM_TRIGGER_SLIDING;
+  fixture.task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  fixture.task_.fillHistory = true;
+  fixture.task_.fillHistoryStartTime = 0;
+  fixture.task_.fastRestartReplay = true;
+  fixture.task_.pRealtimeContext = &fixture.context_;
+  fixture.task_.interval.timezone = timezone;
+  fixture.task_.interval.intervalUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.slidingUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.offsetUnit = TIME_UNIT_MILLISECOND;
+  fixture.task_.interval.precision = TSDB_TIME_PRECISION_MILLI;
+  fixture.task_.interval.firstDayOfWeek = 1;
+  fixture.task_.interval.interval = 10000;
+  fixture.task_.interval.sliding = 10000;
+  fixture.group_.oldThreshold = 41000;
+  fixture.group_.newThreshold = 41000;
+  const TSKEY cutoff = 999;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(fixture.task_.pHistoryCutoffTime, &fixture.group_.gid,
+                                              sizeof(fixture.group_.gid), &cutoff, sizeof(cutoff)));
+
+  STimeWindow deleted = {25000, 25000};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &deleted, false, false, false, 0));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(1000, request->scanRange.skey);
+  EXPECT_EQ(41000, request->scanRange.ekey);
+  EXPECT_EQ(25000, request->calcRange.skey);
+  EXPECT_EQ(41000, request->calcRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+  tzfree(timezone);
+}
+
+TEST(StreamTriggerTaskRecalcTest, FastHistoryTimeAlignRepairWithoutCutoffUsesFillStart) {
+  CountRecalcFixture fixture;
+  fixture.task_.fillHistory = true;
+  fixture.task_.fillHistoryStartTime = 100;
+  fixture.task_.fastRestartReplay = true;
+  fixture.task_.pRealtimeContext = &fixture.context_;
+  fixture.context_.pReaderWalProgress = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  fixture.context_.timeAlignRepairEnds = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(nullptr, fixture.context_.pReaderWalProgress);
+  ASSERT_NE(nullptr, fixture.context_.timeAlignRepairEnds);
+  const int64_t gid = fixture.group_.gid;
+  const int64_t end = 500;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(fixture.context_.timeAlignRepairEnds, &gid, sizeof(gid), &end, sizeof(end)));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTestQueueTimeAlignRepairs(&fixture.context_));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(100, request->scanRange.skey);
+  EXPECT_EQ(500, request->scanRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+  tSimpleHashCleanup(fixture.context_.pReaderWalProgress);
+  fixture.context_.pReaderWalProgress = nullptr;
+}
+
+TEST(StreamTriggerTaskRecalcTest, FastHistoryTimeAlignRepairWithoutStartKeepsBaseline) {
+  CountRecalcFixture fixture;
+  fixture.task_.fillHistory = true;
+  fixture.task_.fillHistoryStartTime = INT64_MIN;
+  fixture.task_.fastRestartReplay = true;
+  fixture.task_.pRealtimeContext = &fixture.context_;
+  fixture.context_.pReaderWalProgress = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  fixture.context_.timeAlignRepairEnds = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(nullptr, fixture.context_.pReaderWalProgress);
+  ASSERT_NE(nullptr, fixture.context_.timeAlignRepairEnds);
+  const int64_t gid = fixture.group_.gid;
+  const int64_t end = 500;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(fixture.context_.timeAlignRepairEnds, &gid, sizeof(gid), &end, sizeof(end)));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTestQueueTimeAlignRepairs(&fixture.context_));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  // Without an explicit FILL_HISTORY start, there is no finite time floor to
+  // retain; the baseline full-history repair range remains unchanged.
+  EXPECT_EQ(INT64_MIN, request->scanRange.skey);
+  EXPECT_EQ(500, request->scanRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+  tSimpleHashCleanup(fixture.context_.pReaderWalProgress);
+  fixture.context_.pReaderWalProgress = nullptr;
 }
 
 TEST(StreamTriggerTaskRecalcTest, DeferredIntervalBoundaryRepairScansTheCompleteWindow) {
@@ -52733,6 +53677,28 @@ TEST(StreamTriggerTaskRecalcTest, StatePreviousWindowReplayStartsAtFillHistoryBo
   ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
   ASSERT_NE(nullptr, request);
   EXPECT_EQ(fixture.task_.fillHistoryStartTime, request->scanRange.skey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+}
+
+TEST(StreamTriggerTaskRecalcTest, FastHistoryRestartBoundsPreviousWindowReplay) {
+  CountRecalcFixture fixture;
+  fixture.task_.triggerType = STREAM_TRIGGER_STATE;
+  fixture.task_.placeHolderBitmap = PLACE_HOLDER_PREV_WSTART;
+  fixture.task_.fillHistory = true;
+  fixture.task_.fastRestartReplay = true;
+  fixture.task_.fillHistoryStartTime = 100;
+  fixture.task_.historyStep = 10;
+  fixture.group_.oldThreshold = 1099;
+  fixture.group_.newThreshold = 1099;
+
+  STimeWindow requested = {1000, 1009};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &requested, false, false, true, 0));
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(1000, request->scanRange.skey);
+  EXPECT_EQ(1099, request->scanRange.ekey);
   stTriggerTaskDestroyRecalcRequest(&request);
 }
 
@@ -56649,6 +57615,21 @@ TEST_F(StreamTriggerManualRecalcTransactionTest, EmptyManualScanKeepsRealtimeThr
   ASSERT_NE(*ppGroup, nullptr);
   EXPECT_EQ((*ppGroup)->oldThreshold, INT64_MIN);
   EXPECT_EQ((*ppGroup)->newThreshold, INT64_MIN);
+}
+
+TEST_F(StreamTriggerManualRecalcTransactionTest, FastRestartNewGroupKeepsExplicitFillHistoryStart) {
+  task_.fillHistory = true;
+  task_.fillHistoryStartTime = 1000;
+  task_.fastRestartReplay = true;
+  AddVirtualTable();
+  QueueRecalc(9001, 1200, TSKEY_MAX);
+  RunRecalc(9001);
+
+  auto** ppGroup = static_cast<SSTriggerRealtimeGroup**>(tSimpleHashGet(context_.pGroups, &gid_, sizeof(gid_)));
+  ASSERT_NE(ppGroup, nullptr);
+  ASSERT_NE(*ppGroup, nullptr);
+  EXPECT_EQ(999, (*ppGroup)->oldThreshold);
+  EXPECT_EQ(999, (*ppGroup)->newThreshold);
 }
 
 TEST_F(StreamTriggerManualRecalcTransactionTest, EmptyManualScanAcceptsEarlierRealtimeWrite) {
