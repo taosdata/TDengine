@@ -285,8 +285,7 @@ typedef struct {
   tmsg_t        originRpcType;
   char          dbname[TSDB_TABLE_FNAME_LEN];
   char          stbname[TSDB_TABLE_FNAME_LEN];
-  char          notifyDb[TSDB_DB_FNAME_LEN];
-  char          streamDb[TSDB_DB_FNAME_LEN];
+  SArray*       pConflictDbs;
   SHashObj*     arbGroupIds;
   int32_t       startFunc;
   int32_t       stopFunc;
