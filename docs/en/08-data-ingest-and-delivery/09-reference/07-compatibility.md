@@ -24,7 +24,7 @@ This page distinguishes runtime modes, platform prerequisites, and version condi
 | taosX service | Enterprise data task service; Windows/Linux according to the package | Xnode registration, plugins and dependencies, source/target permissions, and data verification |
 | taosX CLI | Separate purposes for `run`, `serve`, `privileges`, and `archive` | Use help for the target version. A service connector does not imply support for all CLI combinations |
 | taosX-Agent | Windows/Linux according to the package; connectors may have further restrictions | Same version as the connected taosX; plugins, source dependencies, and service identity ready |
-| Xnode DSN protection | Linux; not supported on Windows | Aligned component versions, shared keys, and coordinated maintenance restarts |
+| Xnode DSN protection | Linux; Windows Enterprise only, not supported in Windows Community | Aligned component versions, shared keys, and coordinated maintenance restarts |
 | OpenAPI JSON | taosX `/api-doc/openapi.json` | A readable JSON definition does not make every route a stable external contract; Swagger UI depends on build conditions |
 | Resource budgets | Independent budgets for taosX and taosX-Agent | Linux features such as cgroup and nice do not extend to Windows; soft budgets are not hard resource isolation |
 

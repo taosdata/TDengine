@@ -91,6 +91,7 @@ int32_t smStartStreamTasks(SStreamTaskStart* pStart);
 int32_t stTriggerTaskAcquireDropTableRequest(SStreamTriggerTask* pTask, int64_t sessionId, int64_t gid,
                                              SSTriggerDropRequest** ppRequest);
 int32_t stTriggerTestStageTimeAlignSeeds(SSTriggerRealtimeContext* ctx);
+bool    stTriggerTestHistoryGroupHasSlidingWindows(const SSTriggerHistoryGroup* group);
 int32_t stTriggerTestTimeAlignInputCount(const STriggerTimeAlignGroup* group);
 int32_t stTriggerTestMoveAlignedRepairs(SSTriggerRealtimeContext* oldCtx, SSTriggerRealtimeContext* fresh);
 int32_t stTriggerTestRestartRealtimeTimeAlignRound(SStreamTriggerTask* task);
@@ -9960,6 +9961,7 @@ TEST_F(StreamNestedRecoveryTest, WalCheckRetryRetainsMetadataAndExpiredPageResee
   EXPECT_EQ(cursor, progress->lastScanVer);
   // Re-delivery of the old failure cannot release or retry the held META a second time.
   ASSERT_EQ(0, stTriggerTaskProcessRsp(&harness.task()->task, &reply, &errorTaskId));
+  harness.task()->reloadFreezeUntilNs = taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC;
   progress->timeAlignWalCheck.retryAt = ctx->timeAlignWalCheckRetryAt = 1;
   ASSERT_EQ(0, harness.dispatchSerializedRealtimeStartCode());
   EXPECT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_WAL_CHECK));
@@ -17262,6 +17264,20 @@ class NestedHistoryHarness {
     return code;
   }
 
+  int32_t respondRecalcFirstTs(CapturedPullAttempt& attempt, const std::vector<STsInfo>& first,
+                               const std::vector<SStreamRecalcTail>& last) {
+    std::unique_ptr<SArray, decltype(&taosArrayDestroy)> starts(
+        first.empty() ? nullptr : taosArrayFromList(first.data(), first.size(), sizeof(STsInfo)), taosArrayDestroy);
+    std::unique_ptr<SArray, decltype(&taosArrayDestroy)> tails(
+        last.empty() ? nullptr : taosArrayFromList(last.data(), last.size(), sizeof(SStreamRecalcTail)), taosArrayDestroy);
+    if ((!first.empty() && starts == nullptr) || (!last.empty() && tails == nullptr)) return terrno;
+    SStreamTsResponse response = {};
+    response.withRecalcBounds = true;
+    response.recalcFirst = starts.get();
+    response.recalcLast = tails.get();
+    return respondTsRows(attempt, first, 1, response);
+  }
+
   int32_t respondAllVirtualMetas(bool fullFirstPage = false, int64_t sessionId = kHistorySession) {
     int32_t code = TSDB_CODE_SUCCESS;
     while (CapturedPullAttempt* pAttempt = findPull(STRIGGER_PULL_TSDB_META, sessionId)) {
@@ -17401,6 +17417,40 @@ class NestedHistoryHarness {
         {kScanStart, kScanStart, virtualTable ? kPhysicalUidA : kTableUid, 1}};
     SSDataBlock* block = virtualTable ? makeVirtualHistoryMetaBlock(rows) : makeHistoryMetaBlock(rows, task_.isRollup);
     return respondBlock(*attempt, metadataSchemaVariant(block, variant));
+  }
+
+  int32_t respondWindowPresenceMeta(bool next) {
+    const ESTriggerPullType type = next ? STRIGGER_PULL_TSDB_META_NEXT : STRIGGER_PULL_TSDB_META;
+    auto* attempt = findPull(type, kHistorySession);
+    if (attempt == nullptr) return TSDB_CODE_INTERNAL_ERROR;
+
+    constexpr int32_t count = STREAM_HISTORY_PRESENCE_TIMES_PER_ROW;
+    std::vector<NestedHistoryMetaRow> rows;
+    for (int32_t row = 0; row < STREAM_HISTORY_PRESENCE_PAGE_ROWS; ++row) {
+      const TSKEY start = kScanStart + row * count;
+      rows.push_back({start, start + count - 1, kTableUid, count});
+    }
+    SSDataBlock* block = makeHistoryMetaBlock(rows);
+    if (block == nullptr) return TSDB_CODE_OUT_OF_MEMORY;
+
+    std::vector<char> payload(VARSTR_HEADER_SIZE + count * sizeof(TSKEY));
+    varDataSetLen(payload.data(), count * sizeof(TSKEY));
+    SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_VARBINARY, payload.size(), 0);
+    int32_t code = colInfoDataEnsureCapacity(&column, STREAM_HISTORY_PRESENCE_PAGE_ROWS, true);
+    for (int32_t row = 0; code == TSDB_CODE_SUCCESS && row < STREAM_HISTORY_PRESENCE_PAGE_ROWS; ++row) {
+      for (int32_t index = 0; index < count; ++index) {
+        TSKEY ts = rows[row].skey + index;
+        memcpy(varDataVal(payload.data()) + index * sizeof(ts), &ts, sizeof(ts));
+      }
+      code = colDataSetVal(&column, row, payload.data(), false);
+    }
+    if (code == TSDB_CODE_SUCCESS) code = blockDataAppendColInfo(block, &column);
+    if (code != TSDB_CODE_SUCCESS) {
+      colDataDestroy(&column);
+      blockDataDestroy(block);
+      return code;
+    }
+    return respondBlock(*attempt, block);
   }
 
   int32_t respondTriggerGroups(const std::vector<int64_t>& gids) {
@@ -18487,8 +18537,8 @@ class NestedHistoryHarness {
     return dispatchAttempt(attempt, TDMT_STREAM_TRIGGER_PULL_RSP, TSDB_CODE_SUCCESS, std::move(payload), len);
   }
 
-  int32_t respondTsRows(CapturedPullAttempt& attempt, const std::vector<STsInfo>& rows, int64_t cursor = 1) {
-    SStreamTsResponse response = {};
+  int32_t respondTsRows(CapturedPullAttempt& attempt, const std::vector<STsInfo>& rows, int64_t cursor = 1,
+                        SStreamTsResponse response = {}) {
     response.ver = cursor;
     if (attempt.request.value().base.type == STRIGGER_PULL_TIME_ALIGN_BOUND) {
       response.sourceId = attempt.request.value().base.readerTaskId;
@@ -22026,6 +22076,31 @@ TEST(StreamHistoryMetadataValidation, FillHistoryOnlyPagesFullReaders) {
                                               Harness::kOriginalReaderTaskA));
 }
 
+TEST(StreamHistoryMetadataValidation, PresenceBudgetKeepsMetadataAndPagination) {
+  using Harness = NestedHistoryHarness;
+  Harness harness;
+  ASSERT_TRUE(harness.deploy());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startAndCreateHistory());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startHistoryRequest());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondFirstTs());
+  auto*         context = harness.historyContext();
+  const int32_t vg = Harness::kReaderNodeId;
+  auto* progress = static_cast<SSTriggerTsdbProgress*>(tSimpleHashGet(context->pReaderTsdbProgress, &vg, sizeof(vg)));
+  ASSERT_NE(nullptr, progress);
+
+  for (int32_t page = 0; page < 5; ++page) {
+    progress->pullReq.tsdbMetaReq.withWindowPresence = true;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondWindowPresenceMeta(page != 0));
+  }
+  ASSERT_EQ(5u, taosArrayGetSize(progress->pMetadatas));
+  auto* first = *static_cast<SSDataBlock**>(taosArrayGet(progress->pMetadatas, 0));
+  auto* last = *static_cast<SSDataBlock**>(taosArrayGetLast(progress->pMetadatas));
+  EXPECT_EQ(6, blockDataGetNumOfCols(first));
+  EXPECT_EQ(5, blockDataGetNumOfCols(last));
+  EXPECT_EQ(STREAM_HISTORY_PRESENCE_PAGE_ROWS, blockDataGetNumOfRows(last));
+  EXPECT_TRUE(progress->metaHasMore);
+}
+
 TEST(StreamHistoryMetadataValidation, RejectsNextPageWithoutChangingEarlierMetadata) {
   NestedHistoryHarness harness;
   ASSERT_TRUE(harness.deployVirtual());
@@ -22540,7 +22615,7 @@ TEST_F(StreamHistoryBatchTest, VtableRetryDoesNotRepeatPendingGroupColumnPull) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondCalcAttempt(0, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY));
 
   ScopedNestedHistoryTimerTask timerTask(harness.task());
-  clockStub.set(streamAcquireTask, captureNestedHistoryTimerAcquire);
+  clockStub.set(streamAcquireTaskForReload, captureNestedHistoryTimerAcquire);
   clockStub.set(streamReleaseTask, captureNestedHistoryTimerRelease);
   clockStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -24852,7 +24927,7 @@ TEST_F(StreamNestedHistoryVirtualTest, NotReadyHistoryDataRestartsAfterBindingAc
   ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
   ScopedNestedHistoryTimerTask timerTask(harness.task());
   Stub timerStub;
-  timerStub.set(streamAcquireTask, captureNestedHistoryTimerAcquire);
+  timerStub.set(streamAcquireTaskForReload, captureNestedHistoryTimerAcquire);
   timerStub.set(streamReleaseTask, captureNestedHistoryTimerRelease);
   timerStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   auto* retryNode = TD_DLIST_HEAD(&harness.historyContext()->retryPullReqs);
@@ -24869,6 +24944,75 @@ TEST_F(StreamNestedHistoryVirtualTest, NotReadyHistoryDataRestartsAfterBindingAc
   ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchQueuedControl(Harness::kHistorySession));
   EXPECT_EQ(dataAttemptCount + 1, harness.pullAttemptCount(STRIGGER_PULL_TSDB_DATA, Harness::kHistorySession));
   EXPECT_EQ(0, listNEles(&harness.historyContext()->retryPullReqs));
+}
+
+TEST_F(StreamNestedHistoryVirtualTest, HistoryMetadataPageWaitsForBindingAck) {
+  using Harness = NestedHistoryHarness;
+  constexpr auto reader = Harness::kOriginalReaderTaskA;
+  constexpr auto session = Harness::kHistorySession;
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.driveVirtualDiscovery());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startHistoryRequest());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualFirstTs());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualMetas(true));
+  auto* page = harness.findPullForReader(STRIGGER_PULL_TSDB_META_NEXT, session, reader);
+  ASSERT_NE(nullptr, page);
+  const auto requestAddress = Harness::requestAddress(*page);
+  const int32_t realtimeWakes = harness.pendingControlCount(Harness::kRealtimeSession);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualPullError(*page, TSDB_CODE_STREAM_TASK_NOT_READY));
+  EXPECT_EQ(STREAM_STATUS_RUNNING, harness.task()->task.status);
+  EXPECT_EQ(1, harness.historyContext()->curReaderIdx);
+  EXPECT_EQ(1, listNEles(&harness.historyContext()->retryPullReqs));
+  EXPECT_EQ(1, harness.pullAttemptCount(STRIGGER_PULL_TSDB_META_NEXT, session));
+  for (int32_t wake = 0; wake <= realtimeWakes; ++wake) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchQueuedControl(Harness::kRealtimeSession));
+  }
+  for (auto type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+    if (auto* wal = harness.findPullForReader(type, Harness::kRealtimeSession, reader)) {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualWalPage(*wal, 14));
+    }
+  }
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_SET_TABLE, Harness::kRealtimeSession, reader));
+  EXPECT_EQ(1, harness.pullAttemptCount(STRIGGER_PULL_TSDB_META_NEXT, session));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllSetTable());
+  for (int32_t wake = 0; wake < 2 && harness.pendingControlCount(session) > 0; ++wake) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchQueuedControl(session));
+  }
+  auto* retry = harness.findPullForReader(STRIGGER_PULL_TSDB_META_NEXT, session, reader);
+  ASSERT_NE(nullptr, retry);
+  EXPECT_EQ(requestAddress, Harness::requestAddress(*retry));
+  EXPECT_EQ(2, harness.pullAttemptCount(STRIGGER_PULL_TSDB_META_NEXT, session));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMetaNextForReader(reader, {}));
+  EXPECT_NE(nullptr, harness.findVirtualDataPull());
+}
+
+TEST_F(StreamNestedHistoryVirtualTest, MissingHistoryMetadataCursorRestartsOnlyItsReader) {
+  using Harness = NestedHistoryHarness;
+  constexpr auto reader = Harness::kOriginalReaderTaskA;
+  constexpr auto session = Harness::kHistorySession;
+  NestedHistoryHarness harness;
+  ASSERT_TRUE(harness.deployVirtual());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.driveVirtualDiscovery());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startHistoryRequest());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualFirstTs());
+  const auto initial = harness.findPullForReader(STRIGGER_PULL_TSDB_META, session, reader)->request.value().tsdbMetaReq;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualMetas(true));
+  auto* page = harness.findPullForReader(STRIGGER_PULL_TSDB_META_NEXT, session, reader);
+  ASSERT_NE(nullptr, page);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualPullError(*page, TSDB_CODE_STREAM_NO_CONTEXT));
+  auto* restart = harness.findPullForReader(STRIGGER_PULL_TSDB_META, session, reader);
+  ASSERT_NE(nullptr, restart);
+  EXPECT_EQ(initial.startTime, restart->request.value().tsdbMetaReq.startTime);
+  EXPECT_EQ(initial.endTime, restart->request.value().tsdbMetaReq.endTime);
+  EXPECT_EQ(initial.ver, restart->request.value().tsdbMetaReq.ver);
+  EXPECT_EQ(nullptr, harness.findPullForReader(STRIGGER_PULL_TSDB_META, session, Harness::kOriginalReaderTaskB));
+  EXPECT_EQ(1, harness.historyContext()->curReaderIdx);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualMetas(true));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMetaNextForReader(reader, {}));
+  EXPECT_NE(nullptr, harness.findVirtualDataPull());
 }
 
 // A reader appended after the initial binding publish must still receive SET_TABLE even when no vtable
@@ -25149,7 +25293,7 @@ TEST_F(StreamNestedHistoryVirtualTest, FailedBindingDispatchKeepsWalBatchUntilTi
   EXPECT_EQ(nullptr, harness.findPullForReader(STRIGGER_PULL_WAL_DATA_NEW, session, reader));
   ScopedNestedHistoryTimerTask timerTask(harness.task());
   Stub timerStub;
-  timerStub.set(streamAcquireTask, captureNestedHistoryTimerAcquire);
+  timerStub.set(streamAcquireTaskForReload, captureNestedHistoryTimerAcquire);
   timerStub.set(streamReleaseTask, captureNestedHistoryTimerRelease);
   timerStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -31283,9 +31427,13 @@ TEST_F(StreamNestedRealtimeTest, LegacyPendingBatchWithoutLowLatencyWaitsForDead
 
   const int64_t expiredNow = firstDeadline + NANOSECOND_PER_MSEC;
   resetRealtimePipelineTurnClock(expiredNow, NANOSECOND_PER_MSEC, expiredNow);
+  // The pending batch must run, but its expired deadline must not restart WAL polling.
+  harness.task()->reloadFreezeUntilNs = expiredNow + 3 * NANOSECOND_PER_SEC;
   ASSERT_TRUE(harness.feedRows({4000}, {4}));
   EXPECT_EQ(1, harness.calcSendCount());
   EXPECT_NE(nullptr, harness.capturedCalc());
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_DATA_NEW));
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
 }
 
 TEST_F(StreamNestedRealtimeTest, LegacyPendingBatchKeepsEarliestDeadline) {
@@ -32575,7 +32723,7 @@ TEST_F(StreamTriggerTaskTest, OrdinaryRealtimeSameGroupRunsConcurrentlyWithoutTr
 }
 
 static void capturePartitionRetryTimer(Stub& clock) {
-  clock.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  clock.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   clock.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   clock.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -32904,7 +33052,7 @@ TEST(StreamStateWalCheckpointTest, FailedInitialTimerDispatchKeepsPreviousCut) {
     const int syncs = checkpoint.probe().syncs;
 
     // Keep A in flight while the checkpoint timer flushes B for the first time.
-    timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+    timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
     timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
     timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
     ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -32973,7 +33121,7 @@ TEST_F(StreamTriggerTaskTest, AutomaticRealtimeVtableRedeployRetriesWithoutDupli
                                                                     RealtimePipelineHarness::kGid, &dropRequest));
   EXPECT_EQ(nullptr, dropRequest);
   destroyPoolDropRequest(&dropRequest);
-  clockStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  clockStub.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   clockStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   clockStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33145,7 +33293,7 @@ TEST_F(StreamTriggerTaskTest, VtableRetryKeepsPeriodPollingAndDedicatedWake) {
   harness.task()->interval.slidingUnit = 's';
   harness.task()->interval.precision = TSDB_TIME_PRECISION_NANO;
   harness.retainCalcAttempts();
-  clockStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  clockStub.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   clockStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   clockStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33256,7 +33404,7 @@ TEST(StreamStateWalCheckpointTest, SlowMaxDelayRepliesLetWalResume) {
     ScopedWalCheckpointClock clock;
     Stub                     timer;
     ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock, true, 4));
-    timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+    timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
     timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
     timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
     ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33341,7 +33489,7 @@ TEST(StreamStateWalCheckpointTest, EarlyCheckpointCompletionCancelsPendingWakes)
   ScopedWalCheckpointClock clock;
   Stub                     timer;
   ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock));
-  timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33374,7 +33522,7 @@ TEST(StreamStateWalCheckpointTest, CancelledCheckpointWakeIsNotRequeuedAfterDeli
   ScopedWalCheckpointClock clock;
   Stub                     timer;
   ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock));
-  timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   h.task()->maxDelayNs = 31 * NANOSECOND_PER_MINUTE;
@@ -33408,7 +33556,7 @@ TEST(StreamStateWalCheckpointTest, QueuedCheckpointWakeExpiresAfterFinalAck) {
     Stub                         timer;
     ScopedStreamBatchRequestWait batchWait(1000);
     ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock, false));
-    timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+    timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
     timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
     timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
     ScopedCheckpointGenerationProbe checkpoint;
@@ -33462,7 +33610,7 @@ TEST(StreamStateWalCheckpointTest, ResumesOverdueWindowAfterAnotherSessionReturn
   ScopedWalCheckpointClock clock;
   Stub                     timer;
   ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock));
-  timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   ASSERT_NE(nullptr, gRealtimePipelineWaitTimerCallback);
@@ -33533,7 +33681,7 @@ TEST(StreamStateWalCheckpointTest, FailedWriteAdmitsHistoryAndRetriesOnMonotonic
   EXPECT_TRUE(foundHistory);
   EXPECT_EQ(0, h.pendingPullCount(STRIGGER_PULL_WAL_META_DATA_NEW));
 
-  timer.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timer.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timer.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timer.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   const int64_t wall = clock.wallNs - 10 * NANOSECOND_PER_MINUTE;
@@ -35081,6 +35229,26 @@ static void expectOverlapDelayedParams(const SSTriggerCalcRequest* pRequest) {
   EXPECT_EQ(1, secondLeafCount);
 }
 
+TEST_F(StreamNestedRealtimeTest, ReloadPauseFinishesCurrentWalBatchBeforeFetchingMoreMetadata) {
+  RealtimePipelineHarness harness;
+  harness.setDeployWatermark(10);
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityCount));
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+
+  // A full page from an earlier Reader requested another META pass. The last
+  // Reader completes the batch while the coordinator is waiting for a checkpoint.
+  harness.context()->continueToFetch = true;
+  harness.task()->reloadFreezeUntilNs = taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC;
+  ASSERT_TRUE(harness.feedRows({100, 1000}, {1, 1}));
+  EXPECT_FALSE(harness.context()->continueToFetch);
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_DATA_NEW));
+  ASSERT_TRUE(harness.respondWalDataNoData(2));
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+}
+
 TEST_F(StreamNestedRealtimeTest, CountContinuesAfterWalDataWasReclaimed) {
   RealtimePipelineHarness harness;
   harness.setDeployWatermark(10);  // Exercise separate META and DATA requests.
@@ -35133,6 +35301,37 @@ TEST_F(StreamNestedRealtimeTest, CountContinuesAfterWalDataWasReclaimed) {
       EXPECT_GT(meta->ver, 2);
     }
   }
+}
+
+TEST_F(StreamNestedRealtimeTest, ReloadDefersFreezeUntilAlignedCountValidationCompletes) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityCount, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE));
+  auto* task = harness.task();
+  task->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  task->task.nodeId = 1;
+  task->windowCount = 1;
+  task->windowSliding = 1;
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000,
+                                          RealtimePipelineHarness::kGid, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+  ASSERT_TRUE(harness.feedGroups({{42, 1001, {1005, 1020}, {2, 3}, 3}}));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_TIME_ALIGN_VALIDATE));
+  SStreamReloadProbe probe{};
+  probe.mode = STREAM_RELOAD_ARM;
+  probe.operation = 11;
+  probe.version = task->checkpointVersion + 1;
+  task->reloadObservedOperation = probe.operation;
+  task->reloadObservedUntilNs = taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC;
+  int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  task->task.entryLock = 1;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(task, &probe, &wait));
+  task->task.entryLock = 0;
+  EXPECT_EQ(STREAM_RELOAD_WAIT_WAL_REPLY, wait);
+  EXPECT_EQ(0, task->reloadHandoffOperation);
+  ASSERT_EQ(0, harness.respondPullCode(STRIGGER_PULL_TIME_ALIGN_VALIDATE, 0));
+  EXPECT_EQ(0U, harness.context()->timeAlignValidation.operation);
+  EXPECT_EQ(1, harness.calcSendCount());
 }
 
 TEST_F(StreamNestedRealtimeTest, CountAdapterConsumesOrderedInputWithoutOverridingDisorderAdmission) {
@@ -41749,18 +41948,46 @@ TEST(StreamTriggerAlignedCheckpointTest, OrdinaryCutSurvivesRestartAndReaderRetr
   }
 }
 
+struct ScopedTriggerCheckpointDirectory {
+  std::string previous = tsDataDir;
+  char        path[PATH_MAX] = {};
+  bool        previousKeyCheck = tsSkipKeyCheckMode;
+  ~ScopedTriggerCheckpointDirectory() {
+    tstrncpy(tsDataDir, previous.c_str(), TD_PATH_MAX);
+    tsSkipKeyCheckMode = previousKeyCheck;
+    taosRemoveDir(path);
+  }
+};
+
+TEST(StreamReloadTriggerTest, ClosedProbeHonorsDurableThawAfterLostReply) {
+  ScopedTriggerCheckpointDirectory directory;
+  taosGetTmpfilePath(tsTempDir, "reload-thaw", directory.path);
+  ASSERT_EQ(0, taosMulMkDir((std::string(directory.path) + TD_DIRSEP + "snode").c_str()));
+  tstrncpy(tsDataDir, directory.path, TD_PATH_MAX);
+  tsSkipKeyCheckMode = true;
+  SStreamReloadProbe decision{};
+  decision.streamId = 0x1357531;
+  decision.taskId = 11;
+  decision.seriousId = 12;
+  decision.transaction = 13;
+  decision.operation = 14;
+  decision.version = 15;
+  decision.mode = STREAM_RELOAD_ARM;
+  ASSERT_EQ(0, streamSaveReloadReceipt(&decision));
+  SStreamReloadProbe probe = decision;
+  probe.mode = STREAM_RELOAD_CLOSED;
+  int32_t version = 0;
+  ASSERT_EQ(0, streamProbeReloadTrigger(&probe, &version));
+  EXPECT_EQ(decision.version, version);
+  decision.mode = STREAM_RELOAD_THAW;
+  ASSERT_EQ(0, streamSaveReloadReceipt(&decision));
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, streamProbeReloadTrigger(&probe, &version));
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, streamProbeReloadTrigger(&probe, &version));
+}
+
 TEST_F(StreamNestedRecoveryTest, ClosingPendingBoundRestoresOnlyTheCompletedWalCursor) {
   using H = RealtimePipelineHarness;
-  struct CheckpointDirectory {
-    std::string previous = tsDataDir;
-    char        path[PATH_MAX] = {};
-    bool        previousKeyCheck = tsSkipKeyCheckMode;
-    ~CheckpointDirectory() {
-      tstrncpy(tsDataDir, previous.c_str(), TD_PATH_MAX);
-      tsSkipKeyCheckMode = previousKeyCheck;
-      taosRemoveDir(path);
-    }
-  } directory;
+  ScopedTriggerCheckpointDirectory directory;
   taosGetTmpfilePath(tsTempDir, "closing-bound", directory.path);
   ASSERT_EQ(0, taosMulMkDir((std::string(directory.path) + TD_DIRSEP + "snode").c_str()));
   tstrncpy(tsDataDir, directory.path, TD_PATH_MAX);
@@ -41963,9 +42190,65 @@ TEST(StreamTriggerExternalCheckpointTest, RunningOrdinaryCalculationDefersHandof
   EXPECT_GT(len, 0);
   EXPECT_TRUE(stTriggerTestHandoffCheckpointDeferred(&fixture.task));
   EXPECT_EQ(0, atomic_load_32(&fixture.task.checkpointVersion));
+
+  fixture.context.sessionId = sessionId;
+  fixture.context.haveReadCheckpoint = true;
+  fixture.task.reloadCheckpointRead = 1;
+  fixture.task.task.entryLock = 1;
+  fixture.task.reloadCheckpointVersion = 5;
+  fixture.task.checkpointVersion = 5;
+  SStreamReloadProbe probe{};
+  probe.operation = 101;
+  probe.mode = STREAM_RELOAD_ARM;
+  probe.version = 6;
+  fixture.task.reloadObservedOperation = probe.operation;
+  fixture.task.reloadObservedUntilNs = taosGetMonoTimestampNs() + NANOSECOND_PER_SEC;
+  int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&fixture.task, &probe, &wait));
+  EXPECT_EQ(STREAM_RELOAD_WAIT_CHECKPOINT_DRAIN, wait);
+  EXPECT_EQ(fixture.task.reloadObservedUntilNs, fixture.task.reloadFreezeUntilNs);
+  fixture.task.reloadObservedOperation = 0;
+  fixture.task.reloadFreezeUntilNs = 0;
+  probe.mode = STREAM_RELOAD_DRAIN_CANDIDATE;
+  probe.version = 5;
+  wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  int64_t before = taosGetMonoTimestampNs();
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&fixture.task, &probe, &wait));
+  EXPECT_EQ(STREAM_RELOAD_WAIT_CHECKPOINT_DRAIN, wait);
+  EXPECT_GT(fixture.task.reloadFreezeUntilNs, before);
+  EXPECT_LE(fixture.task.reloadFreezeUntilNs, taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC);
+  int64_t until = fixture.task.reloadFreezeUntilNs;
+  wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&fixture.task, &probe, &wait));
+  EXPECT_EQ(until, fixture.task.reloadFreezeUntilNs);
+  EXPECT_EQ(0, fixture.task.reloadHandoffOperation);
+  EXPECT_EQ(5, atomic_load_32(&fixture.task.checkpointVersion));
+  fixture.task.reloadFreezeUntilNs = 0;
+  fixture.task.task.entryLock = 2;
+  ++probe.version;
+  wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&fixture.task, &probe, &wait));
+  EXPECT_EQ(0, fixture.task.reloadFreezeUntilNs);
+  fixture.task.task.entryLock = 0;
   tSimpleHashCleanup(fixture.task.pSessionRunning);
   fixture.task.pSessionRunning = nullptr;
   destroyExternalCheckpointFixture(&fixture);
+}
+
+TEST(StreamTriggerExternalCheckpointTest, ReadOnlyRecoveryDrainsWithoutAdvancingTheCheckpoint) {
+  SStreamTriggerTask task{};
+  task.task.entryLock = 1;
+  task.reloadCheckpointRead = 1;
+  task.reloadStandby = 1;
+  task.reloadCheckpointVersion = task.checkpointVersion = 5;
+  SStreamReloadProbe probe{};
+  probe.mode = STREAM_RELOAD_DRAIN_CANDIDATE;
+  probe.version = 5;
+  probe.operation = 101;
+  int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  EXPECT_EQ(0, stTriggerTestFreezeReload(&task, &probe, &wait));
+  EXPECT_EQ(probe.operation, task.reloadHandoffOperation);
+  EXPECT_EQ(5, task.checkpointVersion);
 }
 
 TEST(StreamTriggerExternalCheckpointTest, SkippedSecondEncodeClearsPreviousLength) {
@@ -45368,6 +45651,52 @@ static int32_t waitForFirstGroupSeed(SStreamTriggerTask*, int64_t, int64_t gid, 
   *generation = 1;
   *waiting = gid == 43;
   return 0;
+}
+
+TEST_F(StreamTriggerSparseVirtualSlidingTest, ReloadWaitsForAlignedSeedWithoutPendingWalPulls) {
+  SetRows({110, 120});
+  group_.gid = 43;
+  BeginVirtualTables();
+  AddVirtualTable(0, 0, 2);
+  group_.oldThreshold = 50;
+  SStreamTimeAlignSpec spec = {};
+  task_.pTimeAlign = &spec;
+  task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  admittedSeedGroups.clear();
+  stub_.set(stTriggerTaskAcquireTimeAlignSeed, waitForFirstGroupSeed);
+
+  ASSERT_EQ(0, StartCheck());
+  ASSERT_EQ(1, group_.seedAdmission.pending);
+  ASSERT_EQ(0, progress_->pendingPulls);
+  ASSERT_EQ(0U, context_.timeAlignValidation.operation);
+  SStreamReloadProbe probe{};
+  probe.mode = STREAM_RELOAD_ARM;
+  probe.operation = 11;
+  probe.version = task_.checkpointVersion + 1;
+  task_.reloadObservedOperation = probe.operation;
+  task_.reloadObservedUntilNs = taosGetMonoTimestampNs() + 3 * NANOSECOND_PER_SEC;
+  auto expectWaiting = [&]() {
+    int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+    task_.task.entryLock = 1;
+    EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, stTriggerTestFreezeReload(&task_, &probe, &wait));
+    task_.task.entryLock = 0;
+    EXPECT_EQ(STREAM_RELOAD_WAIT_TIME_ALIGN_SEED, wait);
+    EXPECT_EQ(0, task_.reloadHandoffOperation);
+    EXPECT_EQ(probe.version - 1, task_.checkpointVersion);
+  };
+  expectWaiting();
+
+  // A merger can also wait for a seed after group admission.
+  --group_.seedAdmission.pending;
+  context_.timeAlignWaiting = true;
+  expectWaiting();
+
+  // Simulate the last reply. The current page must progress even during the pause.
+  context_.timeAlignWaiting = false;
+  EXPECT_EQ(0, StartCheck());
+  EXPECT_TRUE(group_.seedAdmission.ready);
+  EXPECT_EQ(STRIGGER_PULL_VTABLE_PSEUDO_COL, progress_->pullReq.base.type);
+  task_.pTimeAlign = nullptr;
 }
 
 TEST_F(StreamTriggerSparseVirtualSlidingTest, WaitingSeedLetsAnotherGroupAcquireTheBodyMerger) {
@@ -49159,7 +49488,7 @@ class StreamTriggerTaskManualRetryTest : public StreamTriggerRecalcBarrierTest {
   bool DriveWaitTimer() {
     if (gManualWaitCallback == nullptr) return false;
     gManualAcquiredTask = &task_.task;
-    stub_.set(streamAcquireTask, acquireManualTriggerTask);
+    stub_.set(streamAcquireTaskForReload, acquireManualTriggerTask);
     stub_.set(streamReleaseTask, releaseManualTriggerTask);
     PutToQueueFp previousPutToQueue = gStreamMgmt.msgCb.putToQueueFp;
     gStreamMgmt.msgCb.putToQueueFp = captureManualTriggerStart;
@@ -49994,6 +50323,129 @@ TEST_F(StreamTriggerTaskManualRetryIntegrationTest, ManualHistoryResendsTheSameR
   EXPECT_EQ(nullptr, context_.pManualRecalcRequest);
 }
 
+TEST_F(StreamTriggerTaskManualRetryIntegrationTest, ReloadPauseResumesIdleAlignedReaderAfterExpiry) {
+  gManualWallNs = taosGetTimestampNs();
+  gManualMonoNs = taosGetMonoTimestampNs();
+  stub_.set(taosClockGetTime, readManualClock);
+  task_.task.type = STREAM_TRIGGER_TASK;
+  task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  task_.reloadFreezeUntilNs = gManualMonoNs + 3 * NANOSECOND_PER_SEC;
+
+  // The old round completed and CLOSE woke the idle session during the pause.
+  realtime_.status = STRIGGER_CONTEXT_IDLE;
+  ASSERT_EQ(0, ProcessRealtimeStart());
+  EXPECT_EQ(0U, realtime_.timeAlignRound);
+  EXPECT_EQ(nullptr, gRecalcBarrierSendState.pullAhandle);
+  advanceManualClock(NANOSECOND_PER_SEC + NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  EXPECT_EQ(0U, realtime_.timeAlignRound);
+  advanceManualClock(2 * NANOSECOND_PER_SEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  EXPECT_NE(0U, realtime_.timeAlignRound);
+  EXPECT_NE(nullptr, gRecalcBarrierSendState.pullAhandle);
+}
+
+TEST(StreamReloadRecoveryTest, StandbyWaitsForLastDataPageAndExternalStateReplay) {
+  SStreamTriggerTask task{};
+  SSTriggerRealtimeContext context{};
+  task.pRealtimeContext = &context;
+  task.reloadStandby = 1;
+  context.pTask = &task;
+  context.haveReadCheckpoint = true;
+  SSTriggerRealtimeGroup group{};
+  TD_DLIST_APPEND(&context.groupsToCheck, &group);
+  EXPECT_FALSE(stTriggerTestReloadRecoveryComplete(&task));
+  TD_DLIST_POP(&context.groupsToCheck, &group);
+  context.metaPool.size = 1;  // Retained for %%trows until the candidate is allowed to dispatch.
+  EXPECT_TRUE(stTriggerTestReloadRecoveryComplete(&task));
+
+  task.triggerType = STREAM_TRIGGER_STATE;
+  task.stateStartTrueForInfo.count = 2;
+  task.stateStartTrueForInfo.trueForType = TRUE_FOR_COUNT_ONLY;
+  context.pReaderExtProgress = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  context.pGroups = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  auto *entry = &group;
+  int64_t id = 1;
+  ASSERT_EQ(0, tSimpleHashPut(context.pReaderExtProgress, &id, sizeof(id), &id, sizeof(id)));
+  ASSERT_EQ(0, tSimpleHashPut(context.pGroups, &id, sizeof(id), &entry, sizeof(entry)));
+  group.stateReplay.rows = 1;
+  EXPECT_FALSE(stTriggerTestReloadRecoveryComplete(&task));
+  group.stateReplayValidated = true;
+  EXPECT_TRUE(stTriggerTestReloadRecoveryComplete(&task));
+  tSimpleHashCleanup(context.pGroups);
+  tSimpleHashCleanup(context.pReaderExtProgress);
+}
+
+TEST_F(StreamTriggerTaskManualRetryIntegrationTest, ReloadThawReplacesLostHistoryWakeForManualRecalc) {
+  gManualWallNs = taosGetTimestampNs();
+  gManualMonoNs = taosGetMonoTimestampNs();
+  stub_.set(taosClockGetTime, readManualClock);
+  task_.task.type = STREAM_TRIGGER_TASK;
+  task_.task.status = STREAM_STATUS_RUNNING;
+  ASSERT_EQ(0, ProcessHistoryStart());
+  advanceManualClock(NANOSECOND_PER_SEC + NANOSECOND_PER_MSEC);
+  SStreamReloadProbe probe{};
+  probe.streamId = task_.task.streamId;
+  probe.taskId = task_.task.taskId;
+  probe.operation = 21;
+  probe.version = task_.checkpointVersion = 5;
+  probe.mode = STREAM_RELOAD_ARM;
+  auto* receipts = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, receipts);
+  ASSERT_EQ(0, taosHashPut(receipts, &probe.streamId, sizeof(probe.streamId), &probe, sizeof(probe)));
+  stub_.set(streamAcquireTaskForReload, acquireManualTriggerTask);
+  stub_.set(streamReleaseTask, releaseManualTriggerTask);
+  stub_.set(streamSaveReloadReceipt, +[](const SStreamReloadProbe*) -> int32_t { return 0; });
+  stub_.set(rpcSendRecvWithTimeout, +[](void*, SEpSet*, SRpcMsg* msg, SRpcMsg* rsp, int8_t*, int32_t) -> int32_t {
+    rpcFreeCont(msg->pCont);
+    rsp->contLen = sizeof(int32_t);
+    rsp->pCont = rpcMallocCont(rsp->contLen);
+    if (!rsp->pCont) return terrno;
+    *static_cast<int32_t*>(rsp->pCont) = htonl(5);
+    return 0;
+  });
+  auto savedCb = gStreamMgmt.msgCb;
+  auto savedGetMnode = gStreamMgmt.getMnode;
+  auto savedReceipts = gStreamMgmt.reloadReceipts;
+  gStreamMgmt.reloadReceipts = receipts;
+  gStreamMgmt.getMnode = +[](void*, SEpSet* eps) { eps->numOfEps = 1; };
+  gStreamMgmt.msgCb.clientRpc = &task_;
+  gStreamMgmt.msgCb.putToQueueFp = captureManualTriggerStart;
+  gManualAcquiredTask = &task_.task;
+  gManualWaitCallback(nullptr, nullptr);
+  EXPECT_NE(nullptr, gManualQueuedCtrl.pCont);
+  int64_t oldWake = task_.historyWakeId;
+  EXPECT_NE(0, oldWake);
+  task_.reloadHandoffOperation = probe.operation;
+  rpcFreeCont(gManualQueuedCtrl.pCont);  // Worker discarded the old HISTORY_WAKE while frozen.
+  gManualQueuedCtrl = {};
+  probe.mode = STREAM_RELOAD_THAW;
+  int32_t version = 0;
+  realtime_.timeAlignValidation.pending = 1;
+  EXPECT_EQ(TSDB_CODE_MND_STREAM_NOT_AVAILABLE, streamProbeReloadTrigger(&probe, &version));
+  EXPECT_EQ(probe.operation, task_.reloadHandoffOperation);
+  realtime_.timeAlignValidation.pending = 0;
+  EXPECT_EQ(0, streamProbeReloadTrigger(&probe, &version));
+  // The next PREPARE can fail before ARM. RESTORED must match the replicated STOP floor.
+  probe.mode = STREAM_RELOAD_RESTORED;
+  ++probe.operation;
+  EXPECT_EQ(0, streamProbeReloadTrigger(&probe, &version));
+  EXPECT_EQ(5, version);
+  gManualAcquiredTask = nullptr;
+  gStreamMgmt.msgCb = savedCb;
+  gStreamMgmt.getMnode = savedGetMnode;
+  gStreamMgmt.reloadReceipts = savedReceipts;
+  taosHashCleanup(receipts);
+  EXPECT_EQ(0, task_.reloadHandoffOperation);
+  EXPECT_NE(oldWake, task_.historyWakeId);
+  EXPECT_NE(0, task_.historyWakeId);
+  rpcFreeCont(gManualQueuedCtrl.pCont);  // Realtime START is driven by QueueManualRecalc.
+  gManualQueuedCtrl = {};
+  ASSERT_EQ(0, QueueManualRecalc(315));
+  ASSERT_TRUE(DriveWaitTimer());
+  EXPECT_NE(nullptr, context_.pManualRecalcRequest);
+}
+
 TEST_F(StreamTriggerTaskManualRetryIntegrationTest, HistoryGenericWaitCoalescesAndIgnoresConsumedControl) {
   gManualWallNs = taosGetTimestampNs();
   gManualMonoNs = taosGetMonoTimestampNs();
@@ -50003,7 +50455,7 @@ TEST_F(StreamTriggerTaskManualRetryIntegrationTest, HistoryGenericWaitCoalescesA
   advanceManualClock(NANOSECOND_PER_SEC + NANOSECOND_PER_MSEC);
 
   gManualAcquiredTask = &task_.task;
-  stub_.set(streamAcquireTask, acquireManualTriggerTask);
+  stub_.set(streamAcquireTaskForReload, acquireManualTriggerTask);
   stub_.set(streamReleaseTask, releaseManualTriggerTask);
   const auto previousPutToQueue = gStreamMgmt.msgCb.putToQueueFp;
   gStreamMgmt.msgCb.putToQueueFp = captureManualTriggerStart;
@@ -50169,7 +50621,7 @@ TEST(StreamHistoryMetadataValidation, ManualSlidingStartsFirstSliceAtFirstTimest
   EXPECT_EQ(STREAM_RECALC_STATUS_RUNNING, running.status);
   EXPECT_EQ(requested.skey, running.start);
   EXPECT_EQ(requested.ekey + 1, running.end);
-  EXPECT_EQ(990, running.progressTenths);
+  EXPECT_EQ(0, running.progressTenths);
 }
 
 TEST(StreamHistoryMetadataValidation, IndependentRecalcRetirementsShareOneHistoryWake) {
@@ -50211,7 +50663,7 @@ TEST(StreamHistoryMetadataValidation, IndependentRecalcRetirementsShareOneHistor
   EXPECT_EQ(nullptr, task->pRecalcContexts[0]);
   EXPECT_EQ(nullptr, task->pRecalcContexts[1]);
 
-  timerStub.set(streamAcquireTask, acquireManualTriggerTask);
+  timerStub.set(streamAcquireTaskForReload, acquireManualTriggerTask);
   timerStub.set(streamReleaseTask, releaseManualTriggerTask);
   gManualAcquiredTask = &task->task;
   advanceManualClock(NANOSECOND_PER_SEC + NANOSECOND_PER_MSEC);
@@ -50377,7 +50829,7 @@ TEST(StreamHistoryMetadataValidation, ManualTriggerRetriesFirstPageButDoesNotRet
   EXPECT_EQ(STREAM_RECALC_STATUS_FAILED, CopyRecalcSnapshot(task->pRecalcTracker, job).status);
 }
 
-static void startSharedHistoryMetadataScan(NestedHistoryHarness& harness, int64_t job) {
+static void startSharedHistoryFirstTs(NestedHistoryHarness& harness, int64_t job, TSKEY firstEnd = TSKEY_MAX) {
   using H = NestedHistoryHarness;
   ASSERT_TRUE(harness.deployVirtual(H::kScanStart, false, false, false, false, 3));
   harness.setVirtualTableBindings({{H::kVirtualUidA, H::kGid}}, {{H::kVirtualUidB, H::kGid + 1}});
@@ -50395,15 +50847,56 @@ static void startSharedHistoryMetadataScan(NestedHistoryHarness& harness, int64_
   std::unique_ptr<SArray, decltype(&taosArrayDestroy)> groups(taosArrayFromList(gids, 2, sizeof(gids[0])),
                                                              taosArrayDestroy);
   ASSERT_NE(nullptr, groups);
-  ASSERT_EQ(0, stRecalcTrackerRegisterJob(task->pRecalcTracker, job, {1000, 4000}, groups.get()));
-  for (int64_t gid : gids) {
-    ASSERT_NO_FATAL_FAILURE(queueManualHistoryAttempt(harness, job, {1000, 3999}, gid));
-  }
+  STimeWindow window = {1000, firstEnd == TSKEY_MAX ? 3999 : TSKEY_MAX - 1};
+  ASSERT_EQ(0, stRecalcTrackerRegisterJob(task->pRecalcTracker, job, {window.skey, window.ekey + 1}, groups.get()));
+  ASSERT_NO_FATAL_FAILURE(queueManualHistoryAttempt(harness, job, window, gids[0], firstEnd));
+  ASSERT_NO_FATAL_FAILURE(queueManualHistoryAttempt(harness, job, window, gids[1],
+                                                     firstEnd == TSKEY_MAX ? TSKEY_MAX : 3999));
   ASSERT_EQ(0, harness.startHistoryRequest());
   auto* history = harness.historyContext();
   ASSERT_EQ(2, tSimpleHashGetSize(history->pManualRecalcGroups));
+}
+
+static void startSharedHistoryMetadataScan(NestedHistoryHarness& harness, int64_t job) {
+  using H = NestedHistoryHarness;
+  ASSERT_NO_FATAL_FAILURE(startSharedHistoryFirstTs(harness, job));
   ASSERT_EQ(0, harness.respondAllVirtualFirstTs());
   ASSERT_NE(nullptr, harness.findPull(STRIGGER_PULL_TSDB_META, H::kHistorySession));
+}
+
+TEST(StreamHistoryMetadataValidation, SharedRecalcResolvesTailBeforeShortGroupCutoff) {
+  using H = NestedHistoryHarness;
+  H harness;
+  ASSERT_NO_FATAL_FAILURE(startSharedHistoryFirstTs(harness, 860, 1999));
+  for (int64_t reader : {H::kPartitionReaderTaskA, H::kPartitionReaderTaskB, H::kOriginalReaderTaskA,
+                         H::kOriginalReaderTaskB}) {
+    auto* attempt = harness.findPullForReader(STRIGGER_PULL_FIRST_TS, H::kHistorySession, reader);
+    ASSERT_NE(nullptr, attempt);
+    const auto& request = attempt->request.value().firstTsReq;
+    ASSERT_TRUE(request.withRecalcBounds);
+    ASSERT_EQ(3999, request.recalcBounds.ekey);
+    ASSERT_EQ(1, taosArrayGetSize(request.recalcEnds));
+    ASSERT_EQ(1999, *static_cast<const TSKEY*>(taosArrayGet(request.recalcEnds, 0)));
+    if (reader == H::kOriginalReaderTaskA) {
+      ASSERT_EQ(0, harness.respondRecalcFirstTs(*attempt, {{H::kPhysicalUidA, 1011}},
+                                               {{{H::kPhysicalUidA, 3500}, 3999}, {{H::kPhysicalUidA, 1555}, 1999}}));
+    } else if (reader == H::kOriginalReaderTaskB) {
+      ASSERT_EQ(0, harness.respondRecalcFirstTs(*attempt, {{H::kPhysicalUidB, 1022}},
+                                               {{{H::kPhysicalUidB, 3200}, 3999}}));
+    } else {
+      ASSERT_EQ(0, harness.respondRecalcFirstTs(*attempt, {}, {}));
+    }
+  }
+  auto* shortGroup = harness.historyGroup(H::kGid);
+  auto* longGroup = harness.historyGroup(H::kGid + 1);
+  ASSERT_NE(nullptr, shortGroup);
+  ASSERT_NE(nullptr, longGroup);
+  EXPECT_EQ(1011, shortGroup->recalcDataBounds.skey);
+  EXPECT_EQ(1555, shortGroup->recalcDataBounds.ekey);
+  EXPECT_EQ(1559, shortGroup->recalcScanEnd);
+  EXPECT_EQ(3200, longGroup->recalcDataBounds.ekey);
+  EXPECT_EQ(3209, longGroup->recalcScanEnd);
+  EXPECT_EQ(3209, harness.historyContext()->scanRange.ekey);
 }
 
 static int32_t respondSharedHistoryCalc(SStreamTriggerTask* task, SSTriggerCalcRequest* calc, int32_t code) {
@@ -50514,7 +51007,9 @@ TEST(StreamHistoryMetadataValidation, SharedHistoryMissingGroupValuesKeepsScanni
   EXPECT_EQ(2000, next.skey);
 }
 
-static void checkSharedHistoryGroupValueFailure(bool failOnRetry) {
+enum class SharedGroupValueFailure { Response, RetrySend, RetryAllocation };
+
+static void checkSharedHistoryGroupValueFailure(SharedGroupValueFailure failure) {
   using H = NestedHistoryHarness;
   NestedHistoryHarness harness;
   const int64_t job = 871;
@@ -50529,7 +51024,7 @@ static void checkSharedHistoryGroupValueFailure(bool failOnRetry) {
   auto* groupValues = harness.findPull(STRIGGER_PULL_GROUP_COL_VALUE, H::kHistorySession);
   ASSERT_NE(nullptr, groupValues);
   const int64_t failedGid = groupValues->request.value().groupColValueReq.gid;
-  if (failOnRetry) {
+  if (failure != SharedGroupValueFailure::Response) {
     auto* handle = static_cast<SSTriggerAHandle*>(groupValues->pSendInfo->param);
     auto* request = static_cast<SSTriggerPullRequest*>(handle->param);
     auto* history = harness.historyContext();
@@ -50538,8 +51033,28 @@ static void checkSharedHistoryGroupValueFailure(bool failOnRetry) {
     ASSERT_TRUE(history->notifyGroupColValuePending);
 
     request->retryDueNs = 0;
-    harness.failNextPullSend(STRIGGER_PULL_GROUP_COL_VALUE, TSDB_CODE_RPC_NETWORK_UNAVAIL);
-    ASSERT_EQ(0, harness.dispatchSerializedHistoryStart());
+    if (failure == SharedGroupValueFailure::RetrySend) {
+      harness.failNextPullSend(STRIGGER_PULL_GROUP_COL_VALUE, TSDB_CODE_RPC_NETWORK_UNAVAIL);
+      ASSERT_EQ(0, harness.dispatchSerializedHistoryStart());
+    } else {
+      SSTriggerCtrlRequest start = {.type = STRIGGER_CTRL_START,
+                                     .streamId = harness.task()->task.streamId,
+                                     .taskId = harness.task()->task.taskId,
+                                     .sessionId = H::kHistorySession};
+      const int32_t len = tSerializeSTriggerCtrlRequest(nullptr, 0, &start);
+      ASSERT_GT(len, 0);
+      auto payload = OwnedRpcPayload::allocate(len);
+      ASSERT_NE(nullptr, payload.get());
+      ASSERT_EQ(len, tSerializeSTriggerCtrlRequest(payload.get(), len, &start));
+      SRpcMsg msg = {.msgType = TDMT_STREAM_TRIGGER_CTRL, .pCont = payload.get(), .contLen = len};
+      int64_t errorTaskId = 0;
+      Stub stub;
+      stub.set(rpcMallocCont, +[](int64_t) -> void* {
+        terrno = TSDB_CODE_OUT_OF_MEMORY;
+        return nullptr;
+      });
+      ASSERT_EQ(0, stTriggerTaskProcessRsp(&harness.task()->task, &msg, &errorTaskId));
+    }
     EXPECT_EQ(0, listNEles(&history->retryPullReqs));
     EXPECT_FALSE(history->notifyGroupColValuePending);
     ASSERT_EQ(0, harness.dispatchSerializedHistoryStart());
@@ -50559,31 +51074,42 @@ static void checkSharedHistoryGroupValueFailure(bool failOnRetry) {
   for (int64_t reader : {H::kPartitionReaderTaskA, H::kPartitionReaderTaskB, H::kOriginalReaderTaskA}) {
     ASSERT_EQ(0, harness.respondVirtualMetaForReader(reader, {}));
   }
+  // Without presence timestamps, this block still requires a Reader pull.
   ASSERT_EQ(0, harness.respondVirtualMetaForReader(H::kOriginalReaderTaskB,
-                                                  {{2000, 2000, H::kPhysicalUidB, 1}}));
+                                                  {{2000, 2002, H::kPhysicalUidB, 3}}));
   auto* rows = harness.findVirtualDataPull(H::kPhysicalUidB);
   ASSERT_NE(nullptr, rows);
-  ASSERT_EQ(0, harness.respondVirtualRows(*rows, 2000, 1));
+  ASSERT_EQ(0, harness.respondVirtualRows(*rows, {2000, 2001, 2002}, {1, 2, 3}));
   ASSERT_EQ(1, harness.calcAttemptCount());
   ASSERT_EQ(0, harness.respondCalcAttempt(0));
   EXPECT_EQ(nullptr, harness.historyContext()->pManualRecalcGroups);
 }
 
 TEST(StreamHistoryMetadataValidation, SharedHistoryGroupValueFailureKeepsSiblingScanning) {
-  ASSERT_NO_FATAL_FAILURE(checkSharedHistoryGroupValueFailure(false));
+  ASSERT_NO_FATAL_FAILURE(checkSharedHistoryGroupValueFailure(SharedGroupValueFailure::Response));
 }
 
 TEST(StreamHistoryMetadataValidation, SharedHistoryGroupValueRetrySendFailureKeepsSiblingScanning) {
-  ASSERT_NO_FATAL_FAILURE(checkSharedHistoryGroupValueFailure(true));
+  ASSERT_NO_FATAL_FAILURE(checkSharedHistoryGroupValueFailure(SharedGroupValueFailure::RetrySend));
 }
 
-TEST(StreamHistoryMetadataValidation, SharedHistoryMissingMetadataCursorFailsScan) {
+TEST(StreamHistoryMetadataValidation, SharedHistoryGroupValueRetryAllocationFailureKeepsSiblingScanning) {
+  ASSERT_NO_FATAL_FAILURE(checkSharedHistoryGroupValueFailure(SharedGroupValueFailure::RetryAllocation));
+}
+
+TEST(StreamHistoryMetadataValidation, SharedHistoryMissingMetadataCursorRestartsReaderOnce) {
   using H = NestedHistoryHarness;
   H harness;
   const int64_t job = 88;
   ASSERT_NO_FATAL_FAILURE(startSharedHistoryMetadataScan(harness, job));
   ASSERT_EQ(0, harness.respondAllVirtualMetas(true));
   auto* next = harness.findPullForReader(STRIGGER_PULL_TSDB_META_NEXT, H::kHistorySession, H::kOriginalReaderTaskA);
+  ASSERT_NE(nullptr, next);
+  ASSERT_EQ(0, harness.respondVirtualPullError(*next, TSDB_CODE_STREAM_NO_CONTEXT));
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_TSDB_META, H::kHistorySession, H::kOriginalReaderTaskA));
+  EXPECT_EQ(STREAM_RECALC_STATUS_RUNNING, CopyRecalcSnapshot(harness.task()->pRecalcTracker, job).status);
+  ASSERT_EQ(0, harness.respondAllVirtualMetas(true));
+  next = harness.findPullForReader(STRIGGER_PULL_TSDB_META_NEXT, H::kHistorySession, H::kOriginalReaderTaskA);
   ASSERT_NE(nullptr, next);
   ASSERT_EQ(0, harness.respondVirtualPullError(*next, TSDB_CODE_STREAM_NO_CONTEXT));
   EXPECT_EQ(STREAM_RECALC_STATUS_FAILED, CopyRecalcSnapshot(harness.task()->pRecalcTracker, job).status);
@@ -51453,6 +51979,36 @@ TEST_F(StreamTriggerRecalcBarrierTest, FillHistoryStartsAtZero) {
   bool valid = false;
   EXPECT_EQ(CopyHistoryProgress(&valid), 0);
   EXPECT_TRUE(valid);
+}
+
+TEST_F(StreamTriggerRecalcBarrierTest, FillHistoryDoesNotRequeueWindowsPastGroupCutoff) {
+  constexpr TSKEY groupCutoff = 195;
+  constexpr TSKEY scanEnd = 200;
+  task_.fillHistory = true;
+  task_.triggerType = STREAM_TRIGGER_SLIDING;
+  context_.isHistory = true;
+  context_.scanRange = {100, scanEnd};
+  context_.stepRange = context_.scanRange;
+  SetHistoryCutoff(groupCutoff);
+
+  SSTriggerWindow openWindow = {};
+  openWindow.range = {190, 199};
+  SSTriggerHistoryGroup historyGroup = {};
+  historyGroup.pContext = &context_;
+  historyGroup.gid = group_.gid;
+  historyGroup.nextWindow = {scanEnd, 209};
+  historyGroup.winBuf.data = &openWindow;
+  historyGroup.winBuf.capacity = 1;
+  historyGroup.winBuf.size = 1;
+
+  EXPECT_FALSE(stTriggerTestHistoryGroupHasSlidingWindows(&historyGroup));
+
+  openWindow.range.ekey = groupCutoff;
+  EXPECT_TRUE(stTriggerTestHistoryGroupHasSlidingWindows(&historyGroup));
+
+  historyGroup.winBuf.size = 0;
+  historyGroup.nextWindow.skey = groupCutoff;
+  EXPECT_TRUE(stTriggerTestHistoryGroupHasSlidingWindows(&historyGroup));
 }
 
 TEST_F(StreamTriggerRecalcBarrierTest, CapturedEndDoesNotMoveAfterFirstRequest) {
@@ -56993,7 +57549,7 @@ class StreamPeriodPipelineTest : public ::testing::Test {
     task->interval.slidingUnit = 's';
     task->interval.precision = TSDB_TIME_PRECISION_NANO;
     harness_.retainCalcAttempts();
-    clock_.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+    clock_.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
     clock_.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
     clock_.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
     if (virtualRows && !BindVirtualSources(readers)) return false;
@@ -59212,7 +59768,7 @@ TEST(StreamTriggerRetainedBufferTest,
   ASSERT_NE(context->pNotifyParams, nullptr);
 
   Stub timerStub;
-  timerStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  timerStub.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   timerStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   timerStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
 
@@ -59586,7 +60142,7 @@ TEST_F(StreamTriggerTaskTest, TimeAlignBusyGroupArmsOpenOnlySuccessorWake) {
   harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
   Stub clockStub;
   clockStub.set(taosClockGetTime, captureRealtimePipelineClock);
-  clockStub.set(streamAcquireTask, captureRealtimePipelineTimerAcquire);
+  clockStub.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
   clockStub.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
   clockStub.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
   harness.retainCalcAttempts();

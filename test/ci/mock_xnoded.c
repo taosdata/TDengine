@@ -15,20 +15,31 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#define _POSIX_C_SOURCE 200809L
-
 #include <errno.h>
-#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+typedef SOCKET mock_socket_t;
+#define MOCK_INVALID_SOCKET INVALID_SOCKET
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <poll.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
+typedef int mock_socket_t;
+#define MOCK_INVALID_SOCKET (-1)
+#endif
 
 // The real xnoded binds its socket well after taosd's 100ms spawn check, so
 // the first CREATE XNODE must wait for readiness. Binding late keeps that path covered.
@@ -46,14 +57,42 @@ static void request_stop(int signal_number) {
   stop_requested = 1;
 }
 
-static int read_request(int client, char *method, char *path, int *owner_conflict, int *response_lost,
+static int mock_strncasecmp(const char *left, const char *right, size_t count) {
+#ifdef _WIN32
+  return _strnicmp(left, right, count);
+#else
+  return strncasecmp(left, right, count);
+#endif
+}
+
+static void mock_sleep_ms(long milliseconds) {
+  if (milliseconds <= 0) return;
+#ifdef _WIN32
+  Sleep((DWORD)milliseconds);
+#else
+  struct timespec delay = {.tv_sec = milliseconds / 1000,
+                           .tv_nsec = (milliseconds % 1000) * 1000000L};
+  while (nanosleep(&delay, &delay) != 0 && errno == EINTR && !stop_requested) {
+  }
+#endif
+}
+
+static void mock_close_socket(mock_socket_t socket_fd) {
+#ifdef _WIN32
+  closesocket(socket_fd);
+#else
+  close(socket_fd);
+#endif
+}
+
+static int read_request(mock_socket_t client, char *method, char *path, int *owner_conflict, int *response_lost,
                         int *xnode_id) {
   char request[16384];
   size_t received = 0;
   char *headers_end = NULL;
 
   while (received < sizeof(request) - 1) {
-    ssize_t count = recv(client, request + received, sizeof(request) - 1 - received, 0);
+    int count = (int)recv(client, request + received, (int)(sizeof(request) - 1 - received), 0);
     if (count <= 0) return -1;
     received += (size_t)count;
     request[received] = '\0';
@@ -66,7 +105,7 @@ static int read_request(int client, char *method, char *path, int *owner_conflic
   char *header = strstr(request, "\r\n");
   while (header != NULL && header < headers_end) {
     header += 2;
-    if (strncasecmp(header, "Content-Length:", 15) == 0) {
+    if (mock_strncasecmp(header, "Content-Length:", 15) == 0) {
       content_length = strtoul(header + 15, NULL, 10);
       break;
     }
@@ -77,9 +116,9 @@ static int read_request(int client, char *method, char *path, int *owner_conflic
   size_t body_received = received - body_offset;
   while (body_received < content_length) {
     char overflow[4096];
-    ssize_t count = received < sizeof(request) - 1
-                        ? recv(client, request + received, sizeof(request) - 1 - received, 0)
-                        : recv(client, overflow, sizeof(overflow), 0);
+    int count = received < sizeof(request) - 1
+                    ? (int)recv(client, request + received, (int)(sizeof(request) - 1 - received), 0)
+                    : (int)recv(client, overflow, (int)sizeof(overflow), 0);
     if (count <= 0) return -1;
     if (received < sizeof(request) - 1) {
       received += (size_t)count;
@@ -108,7 +147,7 @@ static int read_request(int client, char *method, char *path, int *owner_conflic
   return 0;
 }
 
-static void serve_client(int client, int syntax_mode, int busy_mode) {
+static void serve_client(mock_socket_t client, int syntax_mode, int busy_mode) {
   char method[16];
   char path[256];
   int owner_conflict = 0;
@@ -175,11 +214,107 @@ static void serve_client(int client, int syntax_mode, int busy_mode) {
   if (response_length > 0 && (size_t)response_length < sizeof(response)) {
     size_t sent = 0;
     while (sent < (size_t)response_length) {
-      ssize_t count = send(client, response + sent, (size_t)response_length - sent, 0);
+      int count = (int)send(client, response + sent, (int)((size_t)response_length - sent), 0);
       if (count <= 0) break;
       sent += (size_t)count;
     }
   }
+}
+
+static long read_optional_listen_delay(const char *socket_path) {
+  char delay_path[4096] = {0};
+  const char *override = getenv("XNODED_TEST_MOCK_DELAY_FILE");
+  if (override != NULL && override[0] != '\0') {
+    if (strlen(override) >= sizeof(delay_path)) {
+      fprintf(stderr, "mock xnoded delay file path is too long: %s\n", override);
+      return 0;
+    }
+    strcpy(delay_path, override);
+  } else {
+#ifdef _WIN32
+    (void)socket_path;
+    return 0;
+#else
+    if (snprintf(delay_path, sizeof(delay_path), "%s.listen-delay", socket_path) <= 0) return 0;
+#endif
+  }
+  FILE *delay_file = fopen(delay_path, "r");
+  if (delay_file == NULL) return 0;
+  long listen_delay_ms = 0;
+  int matched = fscanf(delay_file, "%ld", &listen_delay_ms);
+  fclose(delay_file);
+  return matched == 1 && listen_delay_ms > 0 ? listen_delay_ms : 0;
+}
+
+static mock_socket_t open_listener(const char *listen_target) {
+#ifdef _WIN32
+  WSADATA wsa_data;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
+    fprintf(stderr, "mock xnoded cannot initialize Winsock\n");
+    return MOCK_INVALID_SOCKET;
+  }
+  const char *colon = strrchr(listen_target, ':');
+  if (colon == NULL || colon == listen_target || colon[1] == '\0') {
+    fprintf(stderr, "mock xnoded requires host:port listen address: %s\n", listen_target);
+    WSACleanup();
+    return MOCK_INVALID_SOCKET;
+  }
+  char host[256] = {0};
+  size_t host_length = (size_t)(colon - listen_target);
+  if (host_length >= sizeof(host)) {
+    fprintf(stderr, "mock xnoded listen host is too long: %s\n", listen_target);
+    WSACleanup();
+    return MOCK_INVALID_SOCKET;
+  }
+  memcpy(host, listen_target, host_length);
+
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_protocol = IPPROTO_TCP;
+  struct addrinfo *addresses = NULL;
+  int address_code = getaddrinfo(host, colon + 1, &hints, &addresses);
+  if (address_code != 0 || addresses == NULL) {
+    fprintf(stderr, "mock xnoded cannot resolve %s: %d\n", listen_target, address_code);
+    WSACleanup();
+    return MOCK_INVALID_SOCKET;
+  }
+  mock_socket_t listener = socket(addresses->ai_family, addresses->ai_socktype, addresses->ai_protocol);
+  if (listener == INVALID_SOCKET) {
+    fprintf(stderr, "mock xnoded cannot create listener: %d\n", WSAGetLastError());
+    freeaddrinfo(addresses);
+    WSACleanup();
+    return MOCK_INVALID_SOCKET;
+  }
+#ifdef SO_EXCLUSIVEADDRUSE
+  BOOL exclusive = TRUE;
+  (void)setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&exclusive, sizeof(exclusive));
+#endif
+  if (bind(listener, addresses->ai_addr, (int)addresses->ai_addrlen) != 0) {
+    fprintf(stderr, "mock xnoded cannot bind %s: %d\n", listen_target, WSAGetLastError());
+    freeaddrinfo(addresses);
+    mock_close_socket(listener);
+    WSACleanup();
+    return MOCK_INVALID_SOCKET;
+  }
+  freeaddrinfo(addresses);
+  return listener;
+#else
+  struct sockaddr_un address = {.sun_family = AF_UNIX};
+  if (strlen(listen_target) >= sizeof(address.sun_path)) {
+    fprintf(stderr, "mock xnoded socket path is too long: %s\n", listen_target);
+    return MOCK_INVALID_SOCKET;
+  }
+  strcpy(address.sun_path, listen_target);
+  mock_socket_t listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0) {
+    fprintf(stderr, "mock xnoded cannot bind %s: %s\n", listen_target, strerror(errno));
+    if (listener >= 0) mock_close_socket(listener);
+    return MOCK_INVALID_SOCKET;
+  }
+  return listener;
+#endif
 }
 
 int main(void) {
@@ -191,53 +326,65 @@ int main(void) {
     return 1;
   }
 
-  struct sockaddr_un address = {.sun_family = AF_UNIX};
-  if (strlen(socket_path) >= sizeof(address.sun_path)) {
-    fprintf(stderr, "mock xnoded socket path is too long: %s\n", socket_path);
-    return 1;
-  }
-  strcpy(address.sun_path, socket_path);
-
+#ifndef _WIN32
   signal(SIGPIPE, SIG_IGN);
+#endif
   signal(SIGTERM, request_stop);
   signal(SIGINT, request_stop);
 
   const char *delay_env = getenv("XNODED_TEST_MOCK_BIND_DELAY_MS");
   long delay_ms = delay_env != NULL ? strtol(delay_env, NULL, 10) : MOCK_DEFAULT_BIND_DELAY_MS;
-  if (delay_ms > 0) {
-    struct timespec delay = {.tv_sec = delay_ms / 1000, .tv_nsec = (delay_ms % 1000) * 1000000L};
-    while (nanosleep(&delay, &delay) != 0 && errno == EINTR && !stop_requested) {
-    }
-  }
+  mock_sleep_ms(delay_ms);
   if (stop_requested) return 0;
 
-  int listener = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0) {
-    fprintf(stderr, "mock xnoded cannot bind %s: %s\n", socket_path, strerror(errno));
-    if (listener >= 0) close(listener);
+  mock_socket_t listener = open_listener(socket_path);
+  if (listener == MOCK_INVALID_SOCKET) return 1;
+
+#ifdef _WIN32
+  // taosd probes TCP xnoded readiness with connect-only. Match the real daemon
+  // by listening immediately; the configured delay still applies before HTTP
+  // requests are accepted and answered.
+  if (listen(listener, 16) != 0) {
+    fprintf(stderr, "mock xnoded cannot listen on %s: %d\n", socket_path, WSAGetLastError());
+    mock_close_socket(listener);
+    WSACleanup();
     return 1;
   }
+#endif
 
-  char delay_path[sizeof(address.sun_path) + sizeof(".listen-delay")];
-  snprintf(delay_path, sizeof(delay_path), "%s.listen-delay", socket_path);
-  FILE *delay_file = fopen(delay_path, "r");
-  if (delay_file != NULL) {
-    long listen_delay_ms = 0;
-    int matched = fscanf(delay_file, "%ld", &listen_delay_ms);
-    fclose(delay_file);
-    if (matched == 1 && listen_delay_ms > 0) {
-      struct timespec delay = {.tv_sec = listen_delay_ms / 1000, .tv_nsec = (listen_delay_ms % 1000) * 1000000L};
-      while (nanosleep(&delay, &delay) != 0 && errno == EINTR && !stop_requested) {
-      }
-    }
+  long listen_delay_ms = read_optional_listen_delay(socket_path);
+  mock_sleep_ms(listen_delay_ms);
+  if (stop_requested) {
+    mock_close_socket(listener);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 0;
   }
-  if (stop_requested || listen(listener, 16) != 0) {
-    close(listener);
-    return stop_requested ? 0 : 1;
+#ifndef _WIN32
+  if (listen(listener, 16) != 0) {
+    mock_close_socket(listener);
+    return 1;
   }
+#endif
   fprintf(stderr, "mock xnoded listening on %s (mode=%s)\n", socket_path, mode);
 
   while (!stop_requested) {
+#ifdef _WIN32
+    fd_set read_set;
+    FD_ZERO(&read_set);
+    FD_SET(listener, &read_set);
+    struct timeval timeout = {.tv_sec = 1, .tv_usec = 0};
+    int ready = select(0, &read_set, NULL, NULL, &timeout);
+    if (ready < 0) break;
+    if (ready > 0 && FD_ISSET(listener, &read_set)) {
+      mock_socket_t client = accept(listener, NULL, NULL);
+      if (client != INVALID_SOCKET) {
+        serve_client(client, strcmp(mode, "syntax") == 0, strcmp(mode, "busy") == 0);
+        mock_close_socket(client);
+      }
+    }
+#else
     struct pollfd descriptor = {.fd = listener, .events = POLLIN};
     int ready = poll(&descriptor, 1, 1000);
     if (ready < 0) {
@@ -248,11 +395,15 @@ int main(void) {
       int client = accept(listener, NULL, NULL);
       if (client >= 0) {
         serve_client(client, strcmp(mode, "syntax") == 0, strcmp(mode, "busy") == 0);
-        close(client);
+        mock_close_socket(client);
       }
     }
+#endif
   }
 
-  close(listener);
+  mock_close_socket(listener);
+#ifdef _WIN32
+  WSACleanup();
+#endif
   return 0;
 }

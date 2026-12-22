@@ -709,6 +709,7 @@ WHERE name = 'test';
 | 7   | `status`      | VARCHAR(16)  | 重算状态：`Pending`、`Running`、`Finished` 或 `Failed` |
 | 8   | `request_time` | TIMESTAMP   | mnode 接受重算请求的时间 |
 | 9   | `message`     | VARCHAR(256) | 重算状态或错误信息 |
+| 10  | `finish_time` | TIMESTAMP    | 重算进入 `Finished` 或 `Failed` 的时间。未结束或结束时间不可用时返回 `NULL`。 |
 
 已结束的重算记录从 mnode 首次观察到终态开始保留 1 小时，每个流最多保留 100 条。`Pending` 和 `Running` 记录不受该数量上限影响。记录仅保存在内存中，不保证跨进程重启保留。
 

@@ -352,6 +352,7 @@ typedef struct SStmStatus {
   int64_t           deployTimes;
   int64_t           lastActionTs;
   int32_t           fatalError;
+  int32_t           lastReaderError;
   char*             extraErrMsg;
   // Remote-side detail of the last external-reader schema failure.  The stop
   // path publishes it as extraErrMsg so information_schema shows the external
@@ -611,6 +612,7 @@ typedef struct SStmRuntime {
   SStmThreadCtx*    tCtx;
 
   // ST
+  SHashObj*        reloadHolds;  // streamId => frozen task generation during online reload
   SHashObj*        streamMap;  // streamId => SStmStatus
   SHashObj*        taskMap;    // streamId + taskId => SStmTaskStatus*
   SHashObj*        vgroupMap;  // vgId => SStmVgroupStatus (only reader tasks)
@@ -668,9 +670,15 @@ int32_t msmInitRuntimeInfo(SMnode *pMnode);
 int32_t mndStreamTransAppend(SStreamObj *pStream, STrans *pTrans, int32_t status);
 int32_t mndStreamTransAppendSnodeUpdate(SStreamObj *pStream, int32_t snodeId, STrans *pTrans);
 int32_t mndProcessStreamHandoff(SRpcMsg* rpc);
+void mndFormatReloadAction(const STrans *trans, char *buf, size_t capacity);
+void mndCancelReloadBatchChild(SMnode *mnode, STrans *parent);
 int32_t mndVerifyReloadProbe(SRpcMsg* rpc);
 int32_t mndGetReloadStepFailure(STrans* trans, bool* rollbackPending);
-int32_t mndBuildReloadStepFailure(int32_t error, bool rollbackPending, SRpcMsg* rsp);
+int32_t mndBuildReloadStepFailure(int32_t error, bool rollbackPending, bool safeStopped, SRpcMsg* rsp);
+bool mndCanStopReloadRecovery(const STrans* trans);
+int32_t mndCheckReloadRecoveryStop(SMnode* mnode, const STrans* trans);
+int32_t mndApplyReloadRecoveryStop(SMnode* mnode, const STrans* trans);
+int32_t mndWriteReloadRecoveryStopped(SSdb* db, SStreamObj* stream);
 int32_t mndAppendStreamHandoffRow(SStreamObj* row, SCMCreateStreamReq* plan, uint64_t revision, int64_t operation,
                                   int32_t floor, bool stop, int8_t kind, ETrnStage stage, STrans* trans);
 int32_t mndStreamTransAppendPlan(SStreamObj* stream, SCMCreateStreamReq* plan, int64_t operation, int32_t checkpointVersion, STrans* trans);
@@ -679,9 +687,12 @@ int32_t mndStreamGetExtTriggerSpec(const SCMCreateStreamReq* create, const SStre
 int32_t mndStreamValidateReloadPlan(const SCMCreateStreamReq* old, const SCMCreateStreamReq* plan, char* message,
                                     size_t capacity);
 int32_t mndStreamCheckReloadCheckpoint(SMnode* mnode, SStreamObj* stream, int32_t* version);
+int32_t mndAppendReloadTriggerPreparation(SMnode* mnode, const SStmTaskDeploy* task, STrans *trans);
+int32_t mndStreamCheckReloadDeployment(SMnode* mnode, SStreamObj* stream, SCMCreateStreamReq* plan, STrans *trans);
 int32_t mndProcessReloadStream(SRpcMsg* rpc);
 int32_t mndProcessReloadStreamStep(SRpcMsg* rpc);
 bool    mndReloadStepNeedsReceipt(SMnode *mnode, const STrans *child);
+void    mndLogReloadBatchSummary(const STrans* trans, int32_t accounted);
 void    mndLogReloadStepResult(const STrans* trans, const STransAction* action);
 int32_t mndStreamTransAppendLifecycleUpdate(SStreamObj* pStream, int8_t userStopped, int64_t updateTime,
                                             STrans* pTrans);
@@ -734,6 +745,17 @@ bool mndStreamActionDequeue(SStmActionQ* pQueue, SStmQNode **param);
 int32_t mstEnqueueAction(SStmActionQ* queue, const SStmQNode* action);
 void msmHandleBecomeLeader(SMnode *pMnode);
 void msmHandleBecomeNotLeader(SMnode *pMnode);
+typedef enum {
+  MST_RELOAD_RETAIN,
+  MST_RELOAD_REATTACH,
+  MST_RELOAD_RELEASE
+} EStmReloadAction;
+
+bool mndStreamReloadInProgress(SMnode* mnode, int64_t streamId);
+bool mndStreamOwnsFirstReloadFreeze(SMnode* mnode, const SStmTaskStatusMsg* task);
+int32_t msmSwitchReloadTasks(SMnode* mnode, SStreamObj* stream, const SStreamReloadProbe* probe,
+                             EStmReloadAction action);
+bool msmRetireReloadDeployment(SMnode* pMnode, int64_t streamId, const SStmTaskId* expected);
 void msmUndeployStream(SMnode* pMnode, int64_t streamId, char* streamName);
 int32_t msmRecalcStream(SMnode* pMnode, SStreamObj* pStream, const STimeWindow* pRange, const SRpcMsg* pReq);
 int32_t mstIsStreamDropped(SMnode *pMnode, int64_t streamId, bool* dropped);

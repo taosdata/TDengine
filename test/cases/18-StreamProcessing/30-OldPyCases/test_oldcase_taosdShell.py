@@ -238,7 +238,11 @@ class TestOthersOldCaseTaosdshell:
             "print('The daemon initialized successfully', flush=True); "
             "time.sleep(60)"
         )
-        with tempfile.TemporaryDirectory() as directory:
+        # Popen.wait() can return before Windows releases a duplicated stdout
+        # handle to this temporary file.  The child has already exited and
+        # been asserted above, so a delayed temp-directory cleanup must not turn
+        # a successful lifecycle check into a product failure.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             path = os.path.join(directory, "startup.log")
             with open(path, "w") as output, open(path) as reader:
                 with subprocess.Popen([sys.executable, "-c", script], stdout=output) as child:

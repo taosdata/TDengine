@@ -280,7 +280,7 @@ During a maintenance window, set `xnodeDsnProtection` back to `0` on all nodes r
 
 - The `taosd` protection switch and its two key paths can be modified through SQL; the corresponding settings for taosExplorer and taosX still require their configuration files. None of these changes or key-file replacements take effect until the corresponding service is restarted.
 - All related components (`taosd`, `taosExplorer`, `xnoded`, taosX) must be upgraded to the same version within the same maintenance window; running mixed versions is not supported.
-- This capability is not supported on Windows; explicitly enabling protection on Windows returns the `TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS` error.
+- XNODE DSN protection is available on Windows in TDengine Enterprise only. TDengine Community on Windows does not support enabling protection and returns the `TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS` error.
 - Key rotation can only be performed uniformly during a maintenance window: deploy the same new key to all instances, update the configuration, and restart together; online rotation or rotating only some instances is not supported, and in-progress management operations must be drained before rotation.
 - The private key content is read only by `taosExplorer`, `xnoded`, and taosX; `taosd` never reads it. Leakage of any private key copy invalidates the protection of the entire shared trust domain, so keep it safe.
 

@@ -64,11 +64,11 @@ DSN 可能包含用户名、密码、Token 和证书材料。URL 编码只解决
 
 ## 4. Xnode DSN 保护的部署边界 {#xnode-dsn-保护的部署边界}
 
-Linux 支持通过共享 RSA-2048 密钥保护指定管理输出与运行时下发：taosd 配置 `xnodeDsnProtection`、`xnodeDsnPublicKeyFile`、`xnodedDsnPrivateKeyFile`，Explorer 配置 `xnode_dsn_private_key_file`，taosX 在 `[serve]` 配置同名私钥路径。
+Linux 支持通过共享 RSA-2048 密钥保护指定管理输出与运行时下发；Windows 上仅 TDengine 企业版支持同一机制，Windows 社区版不支持开启保护。配置方式为 taosd 设置 `xnodeDsnProtection`、`xnodeDsnPublicKeyFile`、`xnodedDsnPrivateKeyFile`，Explorer 设置 `xnode_dsn_private_key_file`，taosX 在 `[serve]` 设置同名私钥路径。
 
 公钥部署到可能运行 mnode 的节点；同一私钥必须部署到需要读取它的 Explorer、管理守护进程和 taosX 主机，各自主机路径可以不同，内容必须一致。它不会自动复制，不改变服务器中 DSN 的存储方式。私钥为 PKCS#8 PEM，公钥为 SubjectPublicKeyInfo PEM；完整生成、分发和回退见 [Xnode DSN 保护](../../11-security-guide/08-security-hardening.md#xnode-dsn-protection)。
 
-启用、替换密钥或回退必须在统一维护窗口协调相关组件版本与重启，不支持热加载、部分实例轮换或混合版本运行。Windows 不启用该功能，也不照抄 Linux 密钥部署来绕过平台限制。
+启用、替换密钥或回退必须在统一维护窗口协调相关组件版本与重启，不支持热加载、部分实例轮换或混合版本运行。Windows 上仅可在 TDengine 企业版中启用该功能；Windows 社区版开启保护会返回 `TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS`。不要照抄 Linux 密钥部署来绕过平台或版本限制。
 
 启用后检查 `SHOW XNODE TASKS;`、`SHOW XNODE JOBS;` 输出中的敏感值是否已脱敏，并验收实际任务。输出中的 `******` 不是可直接用于命令行认证的真实密码；管理修改中的掩码可以表示保留原值，不能当作通用的秘密恢复方法。普通任务导出也可能保留这些掩码，导入和复制创建新任务时不能据此恢复凭证。真实凭证须另外受控备份，恢复前补齐；不要关闭保护来获取秘密。操作要求见 [导出与导入任务](../08-operations/01-daily-operations.md#导出与导入任务)。
 

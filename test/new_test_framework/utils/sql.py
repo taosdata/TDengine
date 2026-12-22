@@ -136,7 +136,13 @@ def _parse_datetime(timestr):
 
             else:
                 # Resolve the local offset at the event time, including DST.
-                return dt.astimezone()
+                try:
+                    return dt.astimezone()
+                except OSError:
+                    # Windows mktime cannot resolve some timestamps around the
+                    # epoch and reports them as OSError(EINVAL). Keep the parsed
+                    # wall time and attach the host's current local offset.
+                    return dt.replace(tzinfo=datetime.datetime.now().astimezone().tzinfo)
         except ValueError:
             continue  # if the current format does not match, try the next format
 
