@@ -1050,10 +1050,11 @@ static int32_t mndStreamNotifyPrepareCreate(SMnode *pMnode, STrans *pTrans, SCMC
     goto _OVER;
   }
   if (pCreate->streamDB != NULL) {
-    tstrncpy(pTrans->streamDb, pCreate->streamDB, sizeof(pTrans->streamDb));
-    tstrncpy(pTrans->notifyDb, pDb->name, sizeof(pTrans->notifyDb));
+    code = mndTransAddConflictDb(pTrans, pDb->name);
+    TSDB_CHECK_CODE(code, lino, _OVER);
+    code = mndTransAddConflictDb(pTrans, pCreate->streamDB);
+    TSDB_CHECK_CODE(code, lino, _OVER);
     if (pTrans->conflict == TRN_CONFLICT_NOTHING) pTrans->conflict = TRN_CONFLICT_DB_INSIDE;
-    mstDebug("trans:%d protects stream db:%s and notify db:%s", pTrans->id, pTrans->streamDb, pTrans->notifyDb);
   }
 
   // The shared super table is created in this transaction when absent, so the child table
