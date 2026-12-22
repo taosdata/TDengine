@@ -85,6 +85,7 @@ typedef struct {
 typedef struct {
   SStreamTaskAddr         addr;
   int64_t                 startVer;
+  int64_t                 replayStartVer;
   int64_t                 savedVer;
   int64_t                 cursor;
   uint32_t                nextPageSeq;
@@ -594,11 +595,13 @@ typedef struct SSTriggerWalProgress {
   int32_t                   timeAlignBoundLen;
   uint64_t                  timeAlignValidationAck;
   int64_t                   startVer;     // version to start realtime check
+  int64_t                   replayStartVer;  // runtime-only restart WAL cursor; not checkpointed
   int64_t                   stateHistoryStartVer;
   int64_t                   savedVer;     // version saved in checkpoint
   int64_t                   doneVer;      // version already processed
   int64_t                   lastScanVer;  // version of the last committed record in previous scan
   int64_t                   verTime;      // commit time of the last commit record in previous scan
+  SStreamWalArchivePages    archivePages;  // current cursor and verified archive-only successors
   // Highest WAL version of a table-block row (virtual table add/retire) already applied by this
   // reader. The table block carries the WAL version of the record that produced the change, so it
   // shares the WAL timeline with savedVer, but it needs its own watermark: the WAL window ends at
@@ -1014,6 +1017,7 @@ struct SSTriggerRealtimeContext {
   bool                        catchUp;  // whether all readers have caught up the latest wal data
   bool                        continueToFetch;
   bool                        walScanIncomplete;  // archive skip budget exhausted on the current WAL page
+  int64_t                     archiveRepollDeadlineNs;  // monotonic, shared by the current reader batch
   SSTriggerVTablePatchContext patchContext;
   // Set when readers are added at runtime (e.g. calc readers deployed after the initial
   // binding publish). Their vnode-side task starts unbound and must receive SET_TABLE
@@ -1599,6 +1603,7 @@ typedef struct SStreamTriggerTask {
   volatile int8_t           checkpointSyncState;
   volatile int64_t          checkpointSyncRequestId;  // in-flight startup request ID; 0 when idle
   volatile int8_t           historyFinished;
+  bool                     fastRestartReplay;  // runtime-only: replay uses a bounded checkpoint range
   bool                     stateTrueForHistoryReplay;
   bool                     stateTrueForHistoryCheckpoint;
   volatile int8_t           realtimeStarted;

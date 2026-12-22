@@ -43,6 +43,7 @@
 #include "decimal.h"
 #include "filterInt.h"
 #include "filter.h"
+#include "decimal.h"
 #include "functionMgt.h"
 #include "nodes.h"
 #include "parUtil.h"
@@ -5334,6 +5335,72 @@ TEST(ScalarFunctionTest, castJsonScalarToBigint) {
   scltDestroyScalarParam(&output);
   scltDestroyScalarParam(&input);
   for (int32_t i = 0; i < 3; ++i) {
+    taosMemoryFree(cells[i]);
+  }
+}
+
+static void scltMakeCastDecimalOutput(SScalarParam *pParam, int16_t type,
+                                      uint8_t precision, uint8_t scale,
+                                      int32_t rows) {
+  int32_t bytes = (type == TSDB_DATA_TYPE_DECIMAL64) ? DECIMAL64_BYTES
+                                                     : DECIMAL128_BYTES;
+  scltMakeCastOutput(pParam, type, bytes, rows);
+  pParam->columnData->info.precision = precision;
+  pParam->columnData->info.scale = scale;
+}
+
+static void scltCheckDecimalCell(const SScalarParam *pParam, int32_t row,
+                                 const char *expected) {
+  ASSERT_FALSE(colDataIsNull_s(pParam->columnData, row));
+  const char *data = colDataGetData(pParam->columnData, row);
+  char        buf[64] = {0};
+  int32_t     code = decimalToStr(data, pParam->columnData->info.type,
+                                  pParam->columnData->info.precision,
+                                  pParam->columnData->info.scale, buf,
+                                  sizeof(buf));
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  EXPECT_STREQ(buf, expected);
+}
+
+TEST(ScalarFunctionTest, castJsonScalarToDecimal64AndDecimal) {
+  int32_t lens[5] = {0};
+  char   *cells[5] = {
+      scltMakeJsonStringCell("12.5", &lens[0]),
+      scltMakeJsonDoubleCell(3.25, &lens[1]),
+      scltMakeJsonBoolCell(true, &lens[2]),
+      scltMakeJsonNullCell(&lens[3]),
+      scltMakeJsonStringCell("-7", &lens[4]),
+  };
+
+  SScalarParam input = {0};
+  scltMakeJsonParam(&input, cells, 5);
+  input.charsetCxt = taosConvInit("UTF-8");
+  ASSERT_NE(input.charsetCxt, nullptr);
+
+  SScalarParam dec64Out = {0};
+  scltMakeCastDecimalOutput(&dec64Out, TSDB_DATA_TYPE_DECIMAL64, 10, 2, 5);
+  ASSERT_EQ(castFunction(&input, 1, &dec64Out), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(dec64Out.numOfRows, 5);
+  scltCheckDecimalCell(&dec64Out, 0, "12.50");
+  scltCheckDecimalCell(&dec64Out, 1, "3.25");
+  scltCheckDecimalCell(&dec64Out, 2, "1.00");
+  EXPECT_TRUE(colDataIsNull_s(dec64Out.columnData, 3));
+  scltCheckDecimalCell(&dec64Out, 4, "-7.00");
+  scltDestroyScalarParam(&dec64Out);
+
+  SScalarParam decOut = {0};
+  scltMakeCastDecimalOutput(&decOut, TSDB_DATA_TYPE_DECIMAL, 20, 3, 5);
+  ASSERT_EQ(castFunction(&input, 1, &decOut), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(decOut.numOfRows, 5);
+  scltCheckDecimalCell(&decOut, 0, "12.500");
+  scltCheckDecimalCell(&decOut, 1, "3.250");
+  scltCheckDecimalCell(&decOut, 2, "1.000");
+  EXPECT_TRUE(colDataIsNull_s(decOut.columnData, 3));
+  scltCheckDecimalCell(&decOut, 4, "-7.000");
+  scltDestroyScalarParam(&decOut);
+
+  scltDestroyScalarParam(&input);
+  for (int32_t i = 0; i < 5; ++i) {
     taosMemoryFree(cells[i]);
   }
 }

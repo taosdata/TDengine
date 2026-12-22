@@ -157,7 +157,9 @@ _ci_pytest_start_ms=$(date +%s%3N)
 echo "[ci-timing] stage=pytest event=start (includes fixtures and external-service setup)"
 if [[ "$TD_OS" == "Alpine" ]]; then
   "$@"
+  pytest_rc=$?
   echo "[ci-timing] stage=pytest elapsed_ms=$(( $(date +%s%3N) - _ci_pytest_start_ms ))"
+  exit "$pytest_rc"
 else
   AsanFile="${ASAN_DIR}/psim.info"
   echo "AsanFile:" "$AsanFile"
@@ -182,6 +184,7 @@ else
       tee "${AsanStderrTmp}" <"${AsanStderrFifo}" >&2 &
       local tee_pid=$!
       "$@" 2>"${AsanStderrFifo}" | tee "${AsanStdoutTmp}"
+      pytest_rc=${PIPESTATUS[0]}
       # 等 stderr 全部落盘：正常情况 pytest 退出、写端全部关闭后 tee 立刻结束；
       # 若仍有子进程持有写端，最多等 2s 就收掉 tee，避免给用例墙钟额外加时间
       # （drain 阶段的收割窗口是按 CASE_TIMEOUT 预算算的，不能让这里拖长）。
@@ -200,9 +203,13 @@ else
       AsanStderrFifo=""
     else
       "$@" 2>"${AsanStderrTmp}" | tee "${AsanStdoutTmp}"
+      pytest_rc=${PIPESTATUS[0]}
     fi
   }
 
+  # LSan can replace a successful pytest exit with 1 at interpreter shutdown.
+  TSDB_PYTEST_STATUS=$(mktemp "${TMPDIR:-/tmp}/psim.status.XXXXXX") || exit 1
+  export TSDB_PYTEST_STATUS
   if [[ "${CI_ASAN_BUILD}" == "1" ]]; then
     # ASAN 构建（others:latest GCC14, libasan.so.8 与测试容器匹配）
     LD_PRELOAD="$(realpath "$(gcc -print-file-name=libasan.so)") $(realpath "$(gcc -print-file-name=libstdc++.so)")"
@@ -219,15 +226,24 @@ else
     echo "Preload AsanSo: LD_PRELOAD=${LD_PRELOAD}"
     run_case_pytest "$@" -A
   fi
+  unset LD_PRELOAD
   echo "[ci-timing] stage=pytest elapsed_ms=$(( $(date +%s%3N) - _ci_pytest_start_ms ))"
   # pytest --clean may recreate SIM_DIR while tee is running, so stage output
   # outside SIM_DIR and publish it after pytest exits.
   mkdir -p "${ASAN_DIR}"
   cat "${AsanStdoutTmp}" > "$AsanFile" 2>/dev/null
   cat "${AsanStderrTmp}" >> "$AsanFile" 2>/dev/null
-  rm -f "${AsanStdoutTmp}" "${AsanStderrTmp}"
-
-  unset LD_PRELOAD
+  read -r pytest_pid session_rc < "$TSDB_PYTEST_STATUS"
+  echo "[pytest.sh] session=${session_rc:-unknown} process=$pytest_rc"
+  leak="==${pytest_pid}==ERROR: LeakSanitizer: detected memory leaks"
+  if [[ "$pytest_rc" == 0 && -n "$session_rc" ]]; then
+    pytest_rc=$session_rc
+  elif [[ "$pytest_rc" == 1 && "$session_rc" == 0 ]] &&
+      grep -aFq "$leak" "$AsanStderrTmp"; then
+    # checkAsan.sh still checks the captured reports for TDengine leaks.
+    pytest_rc=0
+  fi
+  rm -f "$AsanStdoutTmp" "$AsanStderrTmp" "$TSDB_PYTEST_STATUS"
   for ((i = 1; i <= 20; i++)); do
     AsanFileLen=$(wc -l < "${AsanFile}")
     echo "AsanFileLen:" "${AsanFileLen}"
@@ -242,10 +258,14 @@ else
   echo "AsanFileSuccessLen:" "$AsanFileSuccessLen"
 
   if [[ "$AsanFileSuccessLen" -gt 0 ]]; then
-    echo "Execute script successfully and check asan"
+    echo "Checking sanitizer reports"
     # TODO: to be refactored, need to check if taos* process is closed successfully
     sleep 2
-    "$TEST_CODE_DIR"/ci/checkAsan.sh
+    "$TEST_CODE_DIR"/ci/checkAsan.sh || exit 1
+    if [[ "$pytest_rc" != 0 ]]; then
+      echo "[pytest.sh] pytest failed despite a class success marker"
+    fi
+    exit "$pytest_rc"
   else
     echo "Execute script failure"
     exit 1
