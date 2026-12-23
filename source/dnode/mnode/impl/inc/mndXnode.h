@@ -32,12 +32,43 @@ typedef enum {
 } EXnodeShowOutputMode;
 
 typedef enum {
-  HTTP_TYPE_GET = 0,
-  HTTP_TYPE_POST,
-  HTTP_TYPE_DELETE,
-} EHttpType;
+  XNODED_CREATE,
+  XNODED_CANCEL,
+  XNODED_DROP,
+  XNODED_DRAIN,
+  XNODED_UNDRAIN,
+  XNODED_STATUS,
+  XNODED_TARGET_CHECK,
+  XNODED_TASK_CHECK,
+  XNODED_TASK_START,
+  XNODED_TASK_STOP,
+  XNODED_TASK_DROP,
+  XNODED_TASK_CLEANUP,
+  XNODED_REBALANCE_MANUAL,
+  XNODED_REBALANCE_AUTO,
+  XNODED_AGENT_ADD,
+  XNODED_AGENT_DROP,
+  XNODED_OP_COUNT,
+} EXnodedOp;
 
-SJson  *mndSendReqRetJson(const char *url, EHttpType type, int64_t timeout, const char *buf, int64_t bufLen);
+typedef struct {
+  long        status;
+  bool        isJson;
+  const char *data;
+  size_t      dataLen;
+} SXnodedResponse;
+
+typedef struct {
+  int32_t xnodeId;
+  int32_t taskId;
+  int32_t jobId;
+  int32_t agentId;
+} SXnodedRequestTarget;
+
+int32_t mndXnodedRequest(EXnodedOp op, const char *url, SXnodedRequestTarget target, int64_t timeout, const char *body,
+                          SRpcMsg *pReq, SJson **ppJson);
+int32_t mndHandleXnodedResponse(EXnodedOp op, SXnodedRequestTarget target, const SXnodedResponse *pRsp, SRpcMsg *pReq,
+                                 SJson **ppJson);
 int32_t mndRunXnodeWrite(SMnode *pMnode, FMndXnodeWrite writeFp, void *arg);
 int32_t mndXnodeResolveShowMode(int32_t protection, int8_t requestMode, int8_t *effectiveMode);
 bool    mndXnodeShowFilterMatches(int8_t filterType, int64_t filterValue, int32_t taskId, int32_t jobTaskId);
@@ -187,7 +218,6 @@ typedef enum {
 } EXnodeTaskDesiredState;
 
 int32_t mndInitXnode(SMnode* pMnode);
-int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson);
 void    mndCleanupXnode(SMnode* pMnode);
 void    mndRetrieveTasks(SMnode* pMnode, SArray* pFc, SArray* pAd);
 void    mndXnodeHandleBecomeLeader(SMnode* pMnode);

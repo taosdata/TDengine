@@ -38,10 +38,14 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
 extern "C" {
+#include <cJSON.h>
 #include "mndDef.h"
 #include "mndInt.h"
 #include "mndPrivilege.h"
@@ -71,6 +75,7 @@ void    mndXnodeEncodeDsnPart(char* dst, int32_t* pOffset, const char* value, in
 
 SSdbRaw* mndXnodeJobActionEncode(SXnodeJobObj* pObj);
 SSdbRow* mndXnodeJobActionDecode(SSdbRaw* pRaw);
+SSdbRaw* mndXnodeAgentActionEncode(SXnodeAgentObj* pObj);
 
 SSdbRaw* mndXnodeUserPassActionEncode(SXnodeUserPassObj* pObj);
 SSdbRow* mndXnodeUserPassActionDecode(SSdbRaw* pRaw);
@@ -252,16 +257,239 @@ TEST_F(XnodeDeletionTransactionTest, CleanupNotificationUsesConfiguredTokenBefor
   EXPECT_TRUE(mndXnodeTaskControllerRequest(&node_, &request));
 }
 
-TEST(XnodeResponseTest, UndrainWithRemainingJobsReturnsCodeAndDetail) {
+static int32_t handleXnodedResponse(EXnodedOp op, const std::string &body, SRpcMsg *request = nullptr,
+                                    long status = 409, bool json = true, SXnodedRequestTarget target = {17, 0, 0, 0},
+                                    SJson **out = nullptr) {
+  SXnodedResponse response = {status, json, body.data(), body.size()};
+  int32_t code = mndHandleXnodedResponse(op, target, &response, request, out);
+  EXPECT_EQ(terrno, code);
+  return code;
+}
+
+TEST(XnodeResponseTest, RequiresAnEntryForEveryOperation) {
+  for (int32_t index = 0; index < XNODED_OP_COUNT; ++index) {
+    SCOPED_TRACE(index);
+    EXPECT_EQ(handleXnodedResponse(static_cast<EXnodedOp>(index), "{}", nullptr, 200), TSDB_CODE_SUCCESS);
+  }
+  EXPECT_EQ(handleXnodedResponse(XNODED_OP_COUNT, "{}", nullptr, 200), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(mndXnodedRequest(XNODED_OP_COUNT, "", {}, 0, nullptr, nullptr, nullptr), TSDB_CODE_INVALID_PARA);
+}
+
+TEST(XnodeResponseTest, MatchesXnodedFixturesAndKeepsBusinessDetailsIndependentOfMessage) {
+  std::ifstream input(XNODED_ERROR_FIXTURE_PATH, std::ios::binary);
+  ASSERT_TRUE(input.good());
+  const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  std::unique_ptr<cJSON, decltype(&cJSON_Delete)> fixtures(cJSON_Parse(text.c_str()), cJSON_Delete);
+  ASSERT_EQ(cJSON_GetArraySize(fixtures.get()), 4);
+  for (const cJSON *item = fixtures->child; item != nullptr; item = item->next) {
+    const std::string operation = cJSON_GetStringValue(cJSON_GetObjectItem(item, "operation"));
+    ASSERT_TRUE(operation == "create" || operation == "drain" || operation == "undrain");
+    EXnodedOp op = operation == "create" ? XNODED_CREATE : operation == "drain" ? XNODED_DRAIN : XNODED_UNDRAIN;
+    int32_t nodeId = cJSON_GetObjectItem(item, "node")->valueint;
+    long status = cJSON_GetObjectItem(item, "status")->valueint;
+    ASSERT_STREQ(cJSON_GetStringValue(cJSON_GetObjectItem(item, "content_type")), "application/json");
+    cJSON *payload = cJSON_GetObjectItem(item, "body");
+    ASSERT_TRUE(cJSON_IsString(cJSON_GetObjectItem(payload, "message")));
+    const auto expected = std::stoul(cJSON_GetStringValue(cJSON_GetObjectItem(item, "sql_code")), nullptr, 16);
+    const char *detail = cJSON_GetStringValue(cJSON_GetObjectItem(item, "detail"));
+    auto check = [&](const char *expectedDetail) {
+      std::unique_ptr<char, decltype(&cJSON_free)> body(cJSON_PrintUnformatted(payload), cJSON_free);
+      ASSERT_NE(body, nullptr);
+      SCOPED_TRACE(body.get());
+      SRpcMsg request = {};
+      int32_t code = handleXnodedResponse(op, body.get(), &request, status, true, {nodeId, 0, 0, 0});
+      EXPECT_EQ(static_cast<uint32_t>(code), expected);
+      EXPECT_STREQ(static_cast<const char *>(request.info.rsp), expectedDetail);
+      if (expectedDetail != nullptr) EXPECT_EQ(request.info.rspLen, static_cast<int32_t>(strlen(expectedDetail) + 1));
+      rpcFreeCont(request.info.rsp);
+    };
+    check(detail);
+    cJSON_DeleteItemFromObject(payload, "message");
+    if (expected == static_cast<uint32_t>(TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR)) {
+      check(nullptr);
+    } else {
+      check(detail);
+      ASSERT_NE(cJSON_AddStringToObject(payload, "message", "different summary"), nullptr);
+      check(detail);
+    }
+  }
+}
+
+TEST(XnodeResponseTest, ClassificationRequiresMatchingOperationStatusAndNode) {
+  const char busy[] = R"({"error_id":"XNODE_BUSY","params":{"xnode_id":17},"message":"owned by another cluster"})";
+  const char jobs[] = R"({"error_id":"XNODE_HAS_JOBS","params":{"xnode_id":17,"jobs":3},"message":"请先迁移分片"})";
+  const char owner[] = R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{},"message":false})";
+  EXPECT_EQ(handleXnodedResponse(XNODED_UNDRAIN, busy), TSDB_CODE_MND_XNODE_BUSY);
+  EXPECT_EQ(handleXnodedResponse(XNODED_UNDRAIN, jobs), TSDB_CODE_MND_XNODE_HAS_JOBS);
+  EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, owner), TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER);
+  EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, busy), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  EXPECT_EQ(handleXnodedResponse(XNODED_DRAIN, jobs), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  EXPECT_EQ(handleXnodedResponse(XNODED_UNDRAIN, owner), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  EXPECT_EQ(handleXnodedResponse(XNODED_UNDRAIN, busy, nullptr, 409, true, {18, 0, 0, 0}),
+            TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, owner, nullptr, 504), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, owner, nullptr, 409, false), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, owner, nullptr, 200), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+}
+
+TEST(XnodeResponseTest, InvalidErrorsDoNotBypassCreateCancellation) {
+  const std::string owner = R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{}})";
+  EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, owner + std::string(4096 - owner.size(), ' ')),
+            TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER);
+  const std::vector<std::string> invalid = {
+      "", "Xnode is already owned by another cluster", "[]", owner + "{}", owner + '\0' + "ignored",
+      owner.substr(0, owner.size() - 1), owner + std::string(4097 - owner.size(), ' '),
+      R"({"error_id":"UNKNOWN","params":{},"message":"owned by another cluster"})",
+      R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{},"message":"a","message":"b"})",
+      R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{"xnode_id":17}})",
+      R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER"})",
+      R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":null})",
+      R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{},"error_id":"UNKNOWN"})",
+      R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{},"params":{}})",
+      R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER\u0000suffix","params":{}})",
+      R"({"ERROR_ID":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{}})",
+      R"({"error_id":"xnode_owned_by_other_cluster","params":{}})",
+  };
+  for (const auto &body : invalid) {
+    SRpcMsg request = {};
+    SJson *output = &request;
+    EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, body, &request, 409, true, {17, 0, 0, 0}, &output),
+              TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR) << body;
+    EXPECT_EQ(output, nullptr);
+    EXPECT_EQ(request.info.rsp, nullptr);
+  }
+}
+
+TEST(XnodeResponseTest, IgnoresInvalidOrOversizedSummaries) {
+  for (const std::string &message : std::vector<std::string>{"null", "42", R"("first\nsecond")",
+                                                            "\"" + std::string(1025, 'a') + "\""}) {
+    SRpcMsg request = {};
+    const std::string body = R"({"error_id":"XNODED_ERROR","params":{},"message":)" + message + "}";
+    EXPECT_EQ(handleXnodedResponse(XNODED_TASK_CHECK, body, &request, 400), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+    EXPECT_EQ(request.info.rsp, nullptr);
+  }
+  const std::string large = R"({"status":"online","extension":")" + std::string(8192, 'x') + "\"}";
+  EXPECT_EQ(handleXnodedResponse(XNODED_STATUS, large, nullptr, 200), TSDB_CODE_SUCCESS);
+}
+
+TEST(XnodeResponseTest, IgnoresEscapedControlCharactersInSummaries) {
+  for (unsigned value = 0; value < 0x20; ++value) {
+    char escape[8] = {};
+    ASSERT_EQ(snprintf(escape, sizeof(escape), "\\u%04x", value), 6);
+    SCOPED_TRACE(escape);
+    const std::string body = std::string(R"({"error_id":"XNODED_ERROR","params":{},"message":"before)") + escape +
+                             R"(after"})";
+    SRpcMsg request = {};
+    EXPECT_EQ(handleXnodedResponse(XNODED_TASK_CHECK, body, &request, 400), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+    EXPECT_EQ(request.info.rsp, nullptr);
+    rpcFreeCont(request.info.rsp);
+  }
+}
+
+TEST(XnodeResponseTest, AcceptsUtf8SummaryAtByteLimit) {
+  std::string message = "请检查参数";
+  message.resize(1024, 'a');
+  const std::string body = R"({"error_id":"XNODED_ERROR","params":{},"message":")" + message + R"("})";
   SRpcMsg request = {};
-  const char detail[] = "Xnode 17 still has 3 job(s); drop or move them before undraining";
-  SJson *response = tjsonCreateObject();
-  ASSERT_NE(response, nullptr);
-  EXPECT_EQ(tjsonAddStringToObject(response, "__inner_error", detail), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(mndCheckXnodedResponse(&request, response), TSDB_CODE_MND_XNODE_HAS_JOBS);
-  EXPECT_STREQ(static_cast<const char *>(request.info.rsp), detail);
-  tjsonDelete(response);
+  EXPECT_EQ(handleXnodedResponse(XNODED_TASK_CHECK, body, &request, 400), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  ASSERT_NE(request.info.rsp, nullptr);
+  EXPECT_NE(strstr(static_cast<const char *>(request.info.rsp), message.c_str()), nullptr);
   rpcFreeCont(request.info.rsp);
+}
+
+TEST(XnodeResponseTest, RejectsInvalidNumbersAndDuplicateParameters) {
+  for (const char *params : {R"({"xnode_id":17})", R"({"xnode_id":"17","jobs":1})", R"({"xnode_id":17,"jobs":"3"})",
+                             R"({"xnode_id":17,"jobs":0})", R"({"xnode_id":17,"jobs":-1})", R"({"xnode_id":17,"jobs":1.5})",
+                             R"({"xnode_id":17.0000000000000001,"jobs":3})", R"({"xnode_id":17,"jobs":4294967295.0000001})",
+                             R"({"xnode_id":17,"jobs":3e0})", R"({"xnode_id":17,"jo\u0062s":1.0000000000000001})",
+                             R"({"xnode_id":17,"jobs":3,"jo\u0062s":4})", R"({"xnode_id":17,"jobs":18446744073709551617})",
+                             R"({"xnode_id":17,"jobs":4294967296})", R"({"xnode_id":17,"jobs":3,"jobs":4})",
+                             R"({"xnode_id":17,"xnode_id":18,"jobs":3})", R"({"xnode_id":17,"jobs":01})"}) {
+    std::string body = std::string(R"({"error_id":"XNODE_HAS_JOBS","params":)") + params + "}";
+    EXPECT_EQ(handleXnodedResponse(XNODED_UNDRAIN, body), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR) << params;
+  }
+  const char extended[] = R"({"error_id":"XNODE_HAS_JOBS","par\u0061ms":{"extra":{"jobs":0.1},)"
+                          R"("xnode_id":2147483647,"jo\u0062s":3}})";
+  EXPECT_EQ(handleXnodedResponse(XNODED_UNDRAIN, extended, nullptr, 409, true, {INT32_MAX, 0, 0, 0}),
+            TSDB_CODE_MND_XNODE_HAS_JOBS);
+  const char maxJobs[] = R"({"error_id":"XNODE_HAS_JOBS","params":{"xnode_id":17,"jobs":4294967295}})";
+  SRpcMsg request = {};
+  ASSERT_EQ(handleXnodedResponse(XNODED_UNDRAIN, maxJobs, &request), TSDB_CODE_MND_XNODE_HAS_JOBS);
+  ASSERT_NE(request.info.rsp, nullptr);
+  EXPECT_NE(strstr(static_cast<const char *>(request.info.rsp), "4294967295"), nullptr);
+  rpcFreeCont(request.info.rsp);
+}
+
+static void *failXnodedDetailAllocation(int64_t) {
+  terrno = TSDB_CODE_OUT_OF_MEMORY;
+  return nullptr;
+}
+
+TEST(XnodeResponseTest, MissingDetailDoesNotChangeOwnershipDecision) {
+  Stub stub;
+  stub.set(rpcMallocCont, failXnodedDetailAllocation);
+  SRpcMsg request = {};
+  const char owner[] = R"({"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{}})";
+  EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, owner, &request), TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER);
+  EXPECT_EQ(request.info.rsp, nullptr);
+  stub.reset(rpcMallocCont);
+}
+
+template <typename Action>
+static std::vector<std::string> captureXnodedFailures(Action action) {
+  static std::vector<std::string> messages;
+  messages.clear();
+  LogFp   previousLog = tsLogFp;
+  int32_t previousFlag = mDebugFlag;
+  tsLogFp = [](int64_t, ELogLevel, const char *text) {
+    if (strstr(text, "xnoded ") != nullptr) messages.emplace_back(text);
+  };
+  mDebugFlag |= DEBUG_ERROR;
+  action();
+  tsLogFp = previousLog;
+  mDebugFlag = previousFlag;
+  return messages;
+}
+
+TEST(XnodeResponseTest, LogsMalformedTaskNotificationWithoutBody) {
+  auto messages = captureXnodedFailures([] {
+    SXnodedRequestTarget target = {};
+    target.taskId = 42;
+    EXPECT_EQ(handleXnodedResponse(XNODED_TASK_STOP, "bad_private_payload", nullptr, 200, false, target),
+              TSDB_CODE_INVALID_JSON_FORMAT);
+    EXPECT_EQ(handleXnodedResponse(XNODED_TASK_STOP, "", nullptr, 200, false, target), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(handleXnodedResponse(XNODED_TASK_STOP, "{}", nullptr, 200, true, target), TSDB_CODE_SUCCESS);
+  });
+  ASSERT_EQ(messages.size(), 1u);
+  const std::string &message = messages.front();
+  EXPECT_NE(message.find("task stop"), std::string::npos);
+  EXPECT_NE(message.find("task:42"), std::string::npos);
+  EXPECT_NE(message.find("HTTP status:200"), std::string::npos);
+  char code[32] = {};
+  snprintf(code, sizeof(code), "code:0x%x", TSDB_CODE_INVALID_JSON_FORMAT);
+  EXPECT_NE(message.find(code), std::string::npos);
+  EXPECT_NE(message.find(tstrerror(TSDB_CODE_INVALID_JSON_FORMAT)), std::string::npos);
+  EXPECT_EQ(message.find("private_payload"), std::string::npos);
+}
+
+TEST(XnodeResponseTest, TaskCheckAndSuccessPayloadsRemainDistinct) {
+  SRpcMsg request = {};
+  const char error[] = R"({"error_id":"XNODED_ERROR","params":{},"message":"Data source validation failed"})";
+  EXPECT_EQ(handleXnodedResponse(XNODED_TASK_CHECK, error, &request, 400), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  ASSERT_NE(request.info.rsp, nullptr);
+  EXPECT_NE(strstr(static_cast<const char *>(request.info.rsp), "Data source validation failed"), nullptr);
+  rpcFreeCont(request.info.rsp);
+  EXPECT_EQ(handleXnodedResponse(XNODED_DROP, "", nullptr, 204), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, "", nullptr, 204), TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  EXPECT_EQ(handleXnodedResponse(XNODED_CREATE, "", nullptr, 200), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(handleXnodedResponse(XNODED_STATUS, "bad", nullptr, 200), TSDB_CODE_INVALID_JSON_FORMAT);
+  SJson *output = nullptr;
+  EXPECT_EQ(handleXnodedResponse(XNODED_TARGET_CHECK, R"({"conflict":true})", nullptr, 200, false, {}, &output), 0);
+  ASSERT_NE(output, nullptr);
+  bool conflict = false;
+  EXPECT_EQ(tjsonGetBoolValue(output, "conflict", &conflict), 0);
+  EXPECT_TRUE(conflict);
+  tjsonDelete(output);
 }
 
 static constexpr EQueueType kXnodeCallWorker = QUEUE_MAX;
@@ -336,27 +564,24 @@ static int32_t createFakeXnodeTaskToken(SMnode *, SRpcMsg *, const SUserObj *, c
   return *ppToken == nullptr ? terrno : TSDB_CODE_SUCCESS;
 }
 
-static SJson *captureXnodeTaskCheck(const char *url, EHttpType, int64_t, const char *, int64_t) {
+static int32_t captureXnodeTaskCheck(EXnodedOp op, const char *, SXnodedRequestTarget target, int64_t, const char *,
+                                     SRpcMsg *, SJson **out) {
   activeXnodeCreateHarness->writesAtHttp = activeXnodeCreateHarness->writes;
-  SJson *response = tjsonCreateObject();
-  if (response == nullptr) return nullptr;
-  if (strstr(url, "/task/rdb-target-conflict") != nullptr) {
+  if (op == XNODED_AGENT_DROP || op == XNODED_REBALANCE_MANUAL) {
+    return handleXnodedResponse(op, "bad_private_payload", nullptr, op == XNODED_AGENT_DROP ? 409 : 200, true, target);
+  }
+  if (op == XNODED_TARGET_CHECK) {
     ++activeXnodeCreateHarness->targetChecks;
     activeXnodeCreateHarness->targetCheckQueue = activeXnodeCreateHarness->activeQueue;
-    if (tjsonAddBoolToObject(response, "conflict", false) != TSDB_CODE_SUCCESS) {
-      tjsonDelete(response);
-      return nullptr;
-    }
+    return handleXnodedResponse(op, R"({"conflict":false})", nullptr, 200, true, target, out);
   } else {
     ++activeXnodeCreateHarness->taskChecks;
     activeXnodeCreateHarness->taskCheckQueue = activeXnodeCreateHarness->activeQueue;
     if (activeXnodeCreateHarness->taskCheckError != 0) {
-      tjsonDelete(response);
-      terrno = activeXnodeCreateHarness->taskCheckError;
-      return nullptr;
+      TAOS_RETURN(activeXnodeCreateHarness->taskCheckError);
     }
   }
-  return response;
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
 static STrans *captureXnodeCreateTransaction(SMnode *, ETrnPolicy, ETrnConflct, const SRpcMsg *, const char *) {
@@ -397,14 +622,14 @@ class XnodeCreateHandlerTest : public ::testing::Test {
     stub_.set(mndAcquireUser, acquireFakeXnodeCreateUser);
     stub_.set(mndReleaseUser, releaseFakeXnodeCreateUser);
     stub_.set(mndXnodeEnsureUserTaskToken, createFakeXnodeTaskToken);
-    stub_.set(mndSendReqRetJson, captureXnodeTaskCheck);
+    stub_.set(mndXnodedRequest, captureXnodeTaskCheck);
     stub_.set(mndTransCreate, captureXnodeCreateTransaction);
   }
 
   void TearDown() override {
     stub_.reset(mndIsLeader);
     stub_.reset(mndTransCreate);
-    stub_.reset(mndSendReqRetJson);
+    stub_.reset(mndXnodedRequest);
     stub_.reset(mndXnodeEnsureUserTaskToken);
     stub_.reset(mndReleaseUser);
     stub_.reset(mndAcquireUser);
@@ -590,6 +815,46 @@ TEST_F(XnodeCreateHandlerTest, AgentCreateRequiresSuccessfulWriteBeforeHttp) {
   EXPECT_EQ(harness_.transactions, 1);
   EXPECT_EQ(harness_.transactionQueue, WRITE_QUEUE);
   tFreeSMCreateXnodeAgentReq(&agent);
+}
+
+TEST_F(XnodeCreateHandlerTest, FailedNotificationsIdentifyAgentsAndRebalancedJob) {
+  SeedTask(XNODE_TASK_TYPE_NORMAL, "taos:///analytics");
+  SXnodeJobObj job = {};
+  job.id = 19;
+  job.taskId = 1;
+  job.xnodeId = 9;
+  SSdbRaw *raw = mndXnodeJobActionEncode(&job);
+  ASSERT_NE(raw, nullptr);
+  ASSERT_EQ(sdbSetRawStatus(raw, SDB_STATUS_READY), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(sdbWrite(node_.pSdb, raw), TSDB_CODE_SUCCESS);
+  auto messages = captureXnodedFailures([&] {
+    for (int32_t id : {7, 8}) {
+      SXnodeAgentObj agent = {};
+      agent.id = id;
+      SSdbRaw *agentRaw = mndXnodeAgentActionEncode(&agent);
+      ASSERT_NE(agentRaw, nullptr);
+      ASSERT_EQ(sdbSetRawStatus(agentRaw, SDB_STATUS_READY), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(sdbWrite(node_.pSdb, agentRaw), TSDB_CODE_SUCCESS);
+      SMDropXnodeAgentReq drop = {};
+      drop.id = id;
+      EXPECT_EQ(ProcessControl(TDMT_MND_DROP_XNODE_AGENT, &drop, tSerializeSMDropXnodeAgentReq),
+                TSDB_CODE_MND_TRANS_CONFLICT);
+    }
+    SMRebalanceXnodeJobReq rebalance = {};
+    rebalance.jid = job.id;
+    rebalance.xnodeId = 17;
+    EXPECT_EQ(ProcessControl(TDMT_MND_REBALANCE_XNODE_JOB, &rebalance, tSerializeSMRebalanceXnodeJobReq),
+              TSDB_CODE_SUCCESS);
+  });
+  EXPECT_EQ(harness_.transactions, 2);
+  ASSERT_EQ(messages.size(), 3u);
+  EXPECT_NE(messages[0].find("agent drop failed, agent:7,"), std::string::npos);
+  EXPECT_NE(messages[1].find("agent drop failed, agent:8,"), std::string::npos);
+  EXPECT_NE(messages[2].find("manual rebalance failed, task:1, job:19, node:17,"), std::string::npos);
+  for (const auto &message : messages) {
+    EXPECT_EQ(message.find("http://"), std::string::npos);
+    EXPECT_EQ(message.find("private_payload"), std::string::npos);
+  }
 }
 
 TEST_F(XnodeCreateHandlerTest, LeadershipLossPreventsDelegatedWrite) {

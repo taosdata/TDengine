@@ -83,7 +83,13 @@ class XnodedMockHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         if self.path == "/xnode" and b"mock-owner-conflict" in body:
-            self._send_json(b"Xnode is already owned by another cluster", 409, False)
+            self._send_json(b'{"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{}}', 409, False)
+        elif self.path == "/xnode" and b"mock-unknown-conflict" in body:
+            self._send_json(
+                b'{"error_id":"UNKNOWN_CONFLICT","params":{},"message":"Xnode is already owned by another cluster"}',
+                409,
+                False,
+            )
         elif self.path.startswith("/task/drop/"):
             self._send_json(b'{"cleanup_required":true}', read_body=False)
         else:
@@ -405,12 +411,28 @@ class TestXnodePriv:
     # Section 1: System-level Privileges - XNode Management
     # =============================================================================
 
+    def _assert_xnode_metadata_restored(self, before):
+        stable_since = None
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            after = {(row[0], row[1]) for row in tdSql.query("SHOW XNODES", row_tag=True)}
+            if after == before:
+                if stable_since is None:
+                    stable_since = time.monotonic()
+                elif time.monotonic() - stable_since >= 1:
+                    return
+            else:
+                stable_since = None
+            time.sleep(0.1)
+        raise AssertionError(f"Xnode metadata did not stabilize: expected {before}, got {after}")
+
     def test_create_xnode_owner_conflict_rolls_back(self):
         """Reject a conflicting registration without leaving xnode metadata.
 
         1. Register an initial xnode and record its metadata
         2. Make the mock reject a second xnode with HTTP 409
         3. Check the conflict code and unchanged xnode metadata
+        4. Confirm that an unknown conflict still requires forced cancellation
 
         Since: v3.4.3.0
 
@@ -425,20 +447,13 @@ class TestXnodePriv:
             f"CREATE XNODE '{conflict_url}'",
             expectedErrno=TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER,
         )
-        stable_since = None
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            after = {(row[0], row[1]) for row in tdSql.query("SHOW XNODES", row_tag=True)}
-            if after == before:
-                if stable_since is None:
-                    stable_since = time.monotonic()
-                elif time.monotonic() - stable_since >= 1:
-                    break
-            else:
-                stable_since = None
-            time.sleep(0.1)
-        assert after == before, f"Conflicting xnode left metadata: {after}"
+        self._assert_xnode_metadata_restored(before)
         assert self._mock_xnoded_state()["force_delete_count"] == force_deletes
+
+        unknown_url = f"mock-unknown-conflict-{self.suffix}:6055"
+        tdSql.error(f"CREATE XNODE '{unknown_url}'", expectedErrno=0x8000800C)
+        self._assert_xnode_metadata_restored(before)
+        assert self._mock_xnoded_state()["force_delete_count"] == force_deletes + 1
 
     def test_create_xnode_lost_response_cancels_connection(self):
         """Cancel an accepted registration when its HTTP response is lost.
@@ -461,13 +476,7 @@ class TestXnodePriv:
         assert state["delete_count"] == previous_deletes + 1, state
         assert not state["active"], state
 
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            after = {(row[0], row[1]) for row in tdSql.query("SHOW XNODES", row_tag=True)}
-            if after == before:
-                break
-            time.sleep(0.1)
-        assert after == before, f"Failed xnode left metadata: {after}"
+        self._assert_xnode_metadata_restored(before)
 
     def test_create_xnode_unconfirmed_cancel_keeps_metadata(self):
         """Keep the xnode row if both the create response and cancel reply are lost.

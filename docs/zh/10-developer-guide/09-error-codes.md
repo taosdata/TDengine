@@ -880,7 +880,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80008008 | Xnode xnoded exec failure                             | xnode 进程已退出                                      | 检查 xnoded 进程并重启 taosd                  |
 | 0x80008009 | Xnode xnoded URL is not accessible                    | xnoded 进程未运行                                     | 重启 taosd                                     |
 | 0x8000800A | Xnode xnoded response is null                         | xnoded 响应错误                                       | 重试                                            |
-| 0x8000800C | Xnode request action response not success code        | xnode 请求失败                                       | 检查配置并重试                                  |
+| 0x8000800C | Xnode request action response not success code | xnoded 返回未单独分类的错误，或响应格式不符合预期 | 检查 taosd 和 xnoded 日志，确认失败原因后再决定是否重试 |
 | 0x8000800D | Xnode first-time setup requires username and password | 创建 XNODE 时未提供用户名和密码的错误                | 修正 SQL                                        |
 | 0x8000800E | Xnode username or password error when setup           | 创建 XNODE 时用户名和密码错误                        | 检查用户名和密码                                |
 | 0x8000800F | Xnode task already exist                              | Xnode 任务已经存在                                    | 检查任务配置并修正                              |
@@ -902,15 +902,15 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80008025 | No privilege to access xnode task                     | 没有权限操作 xnode 的任务                             | 检查当前用户是否有权限操作 xnode 任务            |
 | 0x80008026 | Xnode DSN protection failed                           | Xnode DSN 保护校验失败                                | 检查 DSN 配置及数据源保护策略后重试              |
 | 0x80008027 | Connection info changed, please re-enter the password and other sensitive values | 连接信息已变更，请重新输入密码等敏感信息 | 修改连接地址等字段后重新输入密码等敏感信息再保存 |
-| 0x80008028 | Xnode is already owned by another cluster             | taosx 已被其他 TDengine 集群纳管                        | 在原集群执行 DROP XNODE 后再注册              |
+| 0x80008028 | Xnode is already owned by another cluster | `CREATE XNODE` 指定的 taosX 实例已被其他 TDengine 集群纳管 | 确需迁移时，先在原集群执行 `DROP XNODE`，再在新集群注册 |
 | 0x80008029 | Invalid xnode task type                               | 创建任务时，`TYPE` 的值不是 `replica`（不区分大小写）               | 创建双活任务时使用 `WITH TYPE 'replica'`，创建普通任务时省略 `TYPE` |
 | 0x8000802A | Option not supported by replica xnode task            | 创建或修改双活任务时，使用了 `FROM DATABASE`、`FROM TOPIC`、`TO DATABASE`、`PARSER` 或 `VIA` | 通过 `FROM` 和 `TO` 指定源端和目标端 DSN，并移除不支持的选项      |
 | 0x8000802B | DSN parameter %s is reserved for replica xnode task   | 创建或修改普通任务时，源端 DSN 包含保留参数 `replica` 或 `msg.consume.excluded` | 移除普通任务源端 DSN 中的保留参数；需要双活任务时，使用 `WITH TYPE 'replica'` 创建 |
 | 0x8000802C | Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it | `CREATE XNODE` 传入的用户名/密码或 token 与集群已有的 XNode 凭证不一致 | 使用 `ALTER XNODE SET USER ... PASS ...` 或 `ALTER XNODE SET TOKEN ...` 更新凭证；详见[修改密码的影响与操作](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md) |
 | 0x8000802D | A relational target table can be written by one task only. | 另一个任务已使用同一张关系数据库目标表 | 选择其他目标表，或删除占用该目标表的任务 |
-| 0x8000802E | Xnode is busy, please retry later | 同一 Xnode 上正在执行启动、DRAIN 或 UNDRAIN 等生命周期操作 | 等待当前操作完成后重试 |
+| 0x8000802E | Xnode is busy, please retry later | 执行 `DRAIN XNODE` 或 `UNDRAIN XNODE` 时，同一节点上仍有操作在进行 | 等待当前操作完成后重试；迁移进度可通过 `SHOW XNODE JOBS` 查看 |
 | 0x8000802F | No xnode job matches the condition | `REBALANCE XNODE JOBS` 的过滤条件没有匹配到任何 Job，或系统中还没有 Job | 检查过滤条件；Job 尚未创建时先创建任务或 Job |
-| 0x80008030 | Xnode still has jobs | 执行 `UNDRAIN XNODE` 时节点仍有 Job | 删除或迁移这些 Job 后重试 `UNDRAIN XNODE` |
+| 0x80008030 | Xnode still has jobs | 执行 `UNDRAIN XNODE` 时节点仍有 Job，节点保持 `drain` 状态 | 根据提示中的节点 ID 和剩余数量核对 `SHOW XNODE JOBS`，迁移或删除这些 Job 后重试 |
 
 #### 备份/恢复
 
