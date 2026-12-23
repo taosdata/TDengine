@@ -148,13 +148,30 @@ SResultRow* getNewResultRow(SDiskbasedBuf* pResultBuf, int32_t* currentPageId, i
 SResultRow* doSetResultOutBufByKey(SDiskbasedBuf* pResultBuf, SResultRowInfo* pResultRowInfo, char* pData,
                                    int32_t bytes, bool masterscan, uint64_t groupId, SExecTaskInfo* pTaskInfo,
                                    bool isIntervalQuery, SAggSupporter* pSup, bool keepGroup) {
+  if (bytes < 0 || bytes > INT32_MAX - (int32_t)sizeof(groupId)) {
+    pTaskInfo->code = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
   SET_RES_WINDOW_KEY(pSup->keyBuf, pData, bytes, groupId);
-  if (!keepGroup) {
-    *(uint64_t*)pSup->keyBuf = calcGroupId(pSup->keyBuf, GET_RES_WINDOW_KEY_LEN(bytes));
+  SCompactHashKey key;
+  key.data = pSup->keyBuf;
+  key.len = GET_RES_WINDOW_KEY_LEN(bytes);
+  const bool wide = pSup->indexMode != AGG_INDEX_RAW &&
+                    bytes >= TAOS_COMPACT_KEY_BYTES;
+  if (wide) {
+    // Use U || XXH3(U || K) only for ordinary GroupAggregate.
+    int32_t code = taosEncodeHashKey(pSup->keyBuf, key.len, sizeof(uint64_t),
+                                     &key);
+    if (code != TSDB_CODE_SUCCESS) {
+      pTaskInfo->code = code;
+      return NULL;
+    }
+  } else if (pSup->indexMode == AGG_INDEX_RAW && !keepGroup) {
+    *(uint64_t*)pSup->keyBuf = calcGroupId(pSup->keyBuf, key.len);
   }
 
   SResultRowPosition* p1 =
-      (SResultRowPosition*)tSimpleHashGet(pSup->pResultRowHashTable, pSup->keyBuf, GET_RES_WINDOW_KEY_LEN(bytes));
+      tSimpleHashGet(pSup->pResultRowHashTable, key.data, key.len);
 
   SResultRow* pResult = NULL;
 
@@ -213,9 +230,20 @@ SResultRow* doSetResultOutBufByKey(SDiskbasedBuf* pResultBuf, SResultRowInfo* pR
     }
 
     // add a new result set for a new group
-    SResultRowPosition pos = {.pageId = pResult->pageId, .offset = pResult->offset};
-     int32_t code = tSimpleHashPut(pSup->pResultRowHashTable, pSup->keyBuf, GET_RES_WINDOW_KEY_LEN(bytes), &pos,
-                                  sizeof(SResultRowPosition));
+    SResKeyPos row = {.pos = {pResult->pageId, pResult->offset}};
+    size_t valueLen = sizeof(row.pos);
+    if (pSup->indexMode == AGG_INDEX_PARTITION_GROUP) {
+      // The group columns travel with the row. Keep the outer partition
+      // in the block ID so the merge can still distinguish equal keys.
+      row.groupId = groupId;
+      valueLen = sizeof(row);
+    } else if (wide && pSup->indexMode == AGG_INDEX_GROUP) {
+      // Only unmerged output needs the original group boundary.
+      row.groupId = calcGroupId(pData, bytes);
+      valueLen = sizeof(row);
+    }
+    int32_t code = tSimpleHashPut(pSup->pResultRowHashTable, key.data, key.len,
+                                  &row, valueLen);
     if (code != TSDB_CODE_SUCCESS) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
       pTaskInfo->code = code;
@@ -1231,16 +1259,13 @@ void doCopyToSDataBlockByHash(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SEx
   int32_t*        rowEntryOffset = pSup->rowEntryInfoOffset;
   SqlFunctionCtx* pCtx = pSup->pCtx;
 
-  size_t  keyLen = 0;
   int32_t numOfRows = tSimpleHashGetSize(pHashmap);
 
   // begin from last iter
   void*   pData = pGroupResInfo->dataPos;
   int32_t iter = pGroupResInfo->iter;
   while ((pData = tSimpleHashIterate(pHashmap, pData, &iter)) != NULL) {
-    void*               key = tSimpleHashGetKey(pData, &keyLen);
     SResultRowPosition* pos = pData;
-    uint64_t            groupId = calcGroupId((char*)key + sizeof(uint64_t), keyLen - sizeof(uint64_t));
 
     SFilePage* page = getBufPage(pBuf, pos->pageId);
     if (page == NULL) {
@@ -1264,6 +1289,17 @@ void doCopyToSDataBlockByHash(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SEx
     }
 
     if (!ignoreGroup) {
+      // A raw key can be as long as a digest. Only the value tells us
+      // whether the output group ID was saved at insertion.
+      uint64_t groupId = 0;
+      if (tSimpleHashGetDataLen(pData) == sizeof(SResKeyPos)) {
+        groupId = ((SResKeyPos*)pData)->groupId;
+      } else {
+        size_t keyLen = 0;
+        char* key = tSimpleHashGetKey(pData, &keyLen);
+        groupId = calcGroupId(key + sizeof(uint64_t),
+                              keyLen - sizeof(uint64_t));
+      }
       if (pBlock->info.id.groupId == 0) {
         pBlock->info.id.groupId = groupId;
       } else {

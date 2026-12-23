@@ -959,7 +959,9 @@ int32_t doInitAggInfoSup(SAggSupporter* pAggSup, SqlFunctionCtx* pCtx, int32_t n
   code = getResultRowLayout(pCtx, numOfOutput, NULL, &pAggSup->resultRowSize);
   if (code != TSDB_CODE_SUCCESS) return code;
   pAggSup->keyBuf = taosMemoryCalloc(1, keyBufSize + POINTER_BYTES + sizeof(int64_t));
-  pAggSup->pResultRowHashTable = tSimpleHashInit(100, taosFastHash);
+  _hash_fn_t hashFn =
+      pAggSup->indexMode == AGG_INDEX_RAW ? taosFastHash : taosPrefixedKeyHash;
+  pAggSup->pResultRowHashTable = tSimpleHashInit(100, hashFn);
 
   if (pAggSup->keyBuf == NULL || pAggSup->pResultRowHashTable == NULL) {
     return terrno;

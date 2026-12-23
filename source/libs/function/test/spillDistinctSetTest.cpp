@@ -21,13 +21,17 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
 
+#include "builtinsimpl.h"
 #include "os.h"
 #include "osEnv.h"
 #include "spillDistinctSet.h"
 #include "taoserror.h"
 #include "tglobal.h"
+#include "thash.h"
 #include "tpagedbuf.h"
+#include "tsimplehash.h"
 
 namespace {
 
@@ -96,6 +100,104 @@ TEST(spillDistinctSetTest, residentExactMembership) {
   EXPECT_EQ(c.values.size(), 500u);
 
   spillDistinctSetDestroy(pSet);
+}
+
+TEST(spillDistinctSetTest, residentBudgetChargesOnlyUniqueKeys) {
+  SSHashObj* empty = tSimpleHashInit(64, MurmurHash3_32);
+  ASSERT_NE(empty, nullptr);
+  int64_t budget = tSimpleHashGetMemSize(empty) + sizeof(SHNode) +
+                   sizeof(int32_t);
+  tSimpleHashCleanup(empty);
+
+  SSpillDistinctSet* set = nullptr;
+  ASSERT_EQ(spillDistinctSetCreate(&set, TSDB_DATA_TYPE_INT, sizeof(int32_t),
+                                   budget, true, "keyOnly"),
+            TSDB_CODE_SUCCESS);
+  SpillSetPtr guard(set);
+  bool isNew = false;
+  ASSERT_EQ(addInt(set, 1, &isNew), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(isNew);
+  ASSERT_EQ(addInt(set, 1, &isNew), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(isNew);
+  EXPECT_FALSE(spillDistinctSetSpilled(set));
+  ASSERT_EQ(addInt(set, 2, &isNew), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(spillDistinctSetSpilled(set));
+}
+
+TEST(spillDistinctSetTest, countDistinctUsesFullBlobWithoutSpilling) {
+  // A single raw BLOB exceeds the group budget. Its 16-bit length would
+  // also wrap to zero and hide the only difference in the final byte.
+  constexpr int32_t kBytes = 65536 + BLOBSTR_HEADER_SIZE;
+  std::vector<char> data(2 * kBytes, 0);
+  blobDataSetLen(data.data(), 65536);
+  blobDataSetLen(data.data() + kBytes, 65536);
+  data.back() = 'x';
+  int32_t offsets[] = {0, kBytes, 0};
+  SColumnInfoData col = {};
+  col.info.type = TSDB_DATA_TYPE_BLOB;
+  col.info.bytes = TSDB_MAX_BLOB_LEN;
+  col.pData = data.data();
+  col.varmeta.offset = offsets;
+  SColumnInfoData* inputs[] = {&col};
+
+  SFunctionNode node = {};
+  node.isDistinct = true;
+  SFuncExecEnv env = {};
+  ASSERT_TRUE(getCountFuncEnv(&node, &env));
+  std::vector<char> result(sizeof(SResultRowEntryInfo) + env.calcMemSize);
+  SqlFunctionCtx ctx = {};
+  ctx.functionId = fmGetFuncId("count");
+  ASSERT_GE(ctx.functionId, 0);
+  ctx.isDistinctFunc = true;
+  ctx.hasWindowOrGroup = true;
+  ctx.resDataInfo.interBufSize = env.calcMemSize;
+  ctx.resultInfo = reinterpret_cast<SResultRowEntryInfo*>(result.data());
+  ctx.input.pData = inputs;
+  ctx.input.numOfRows = 3;
+  EXPECT_EQ(countFunction(&ctx), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(ctx.pDistinctBuf, nullptr);
+  int64_t count = 0;
+  memcpy(&count, GET_ROWCELL_INTERBUF(ctx.resultInfo), sizeof(count));
+  EXPECT_EQ(count, 2);
+  countFunctionCleanup(&ctx);
+  destroyDiskbasedBuf(ctx.pDistinctBuf);
+}
+
+TEST(spillDistinctSetTest, compactCountKeysRemainEncodedDuringReplay) {
+  SDiskbasedBuf* shared = nullptr;
+  ASSERT_EQ(createDiskbasedBuf(&shared, 4096, 9 * 4096, "count", tsTempDir),
+            TSDB_CODE_SUCCESS);
+  std::unique_ptr<SDiskbasedBuf, decltype(&destroyDiskbasedBuf)> buffer(
+      shared, destroyDiskbasedBuf);
+
+  for (int32_t budget : {1 << 20, 512}) {
+    SSpillDistinctSet* set = nullptr;
+    ASSERT_EQ(spillDistinctCountSetCreate(&set, TSDB_DATA_TYPE_VARCHAR, 40000,
+                                          budget, true, &shared),
+              TSDB_CODE_SUCCESS);
+    SpillSetPtr guard(set);
+    std::multiset<std::string> expected;
+    for (int round = 0; round < 2; ++round) {
+      for (int32_t width : {15, 16, 17, 40000}) {
+        std::string raw(width, 'x');
+        for (int32_t i = 0; i < 256; ++i) {
+          memcpy(&raw[width - sizeof(i)], &i, sizeof(i));
+          SCompactHashKey key;
+          ASSERT_EQ(taosEncodeHashKey(raw.data(), raw.size(), 0, &key),
+                    TSDB_CODE_SUCCESS);
+          const auto* data = static_cast<const char*>(key.data);
+          auto len = static_cast<int32_t>(key.len);
+          if (round == 0) expected.emplace(data, len);
+          ASSERT_EQ(spillDistinctSetAdd(set, data, len, nullptr),
+                    TSDB_CODE_SUCCESS);
+        }
+      }
+    }
+    EXPECT_EQ(spillDistinctSetSpilled(set), budget == 512);
+    Collector c;
+    ASSERT_EQ(spillDistinctSetFinalize(set, collect, &c), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(c.values, expected);
+  }
 }
 
 // A tiny budget forces the spill. Per-add answers stop being authoritative, but finalize must still
@@ -227,9 +329,9 @@ TEST(spillDistinctSetTest, normalizesVariableScalarWidth) {
 // that path for every partition, so this exercises the recursion rather than the fast path.
 TEST(spillDistinctSetTest, finalizeRepartitionsUnderTinyBudget) {
   SSpillDistinctSet* pSet = nullptr;
-  // 512 bytes: crossed almost immediately, both while accumulating and again inside finalize.
-  ASSERT_EQ(spillDistinctSetCreate(&pSet, TSDB_DATA_TYPE_INT, sizeof(int32_t), 512, false,
-                                   "repartition"),
+  // Finalize has a one-page budget floor, so use 4 KiB group pages.
+  ASSERT_EQ(spillDistinctSetCreate(&pSet, TSDB_DATA_TYPE_INT, sizeof(int32_t),
+                                   512, true, "repartition"),
             TSDB_CODE_SUCCESS);
 
   const int32_t kDistinct = 2048;

@@ -237,6 +237,7 @@ int32_t     collectTableAliasFromNodes(SNode* pNode, SSHashObj** ppRes);
 // Collect only aliases that identify scan sources, excluding expression references.
 int32_t     collectSourceTableAliasFromNodes(SNode* pNode, SSHashObj** ppRes);
 bool        isPartTableAgg(SAggLogicNode* pAgg);
+bool        isPartitionedGroupAgg(const SAggLogicNode* pAgg);
 bool        isLastRowPartTableAgg(SAggLogicNode* pAgg);
 bool        isPartTagAgg(SAggLogicNode* pAgg);
 bool        isPartTableWinodw(SWindowLogicNode* pWindow);

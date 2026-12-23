@@ -57,6 +57,7 @@ enum {
   PARTITION_MIN_PAGE_SIZE = 512,
   PARTITION_TARGET_PAGE_ROWS = 10,
   PARTITION_MAX_PAGE_SIZE = 16 * 1024,
+  PARTITION_MAX_OUTPUT_BYTES = 2 * 1024 * 1024,
   PARTITION_PAGE_CLASS_SHIFT = 28,
   PARTITION_PAGE_ID_MASK = 0x0fffffff,
   PARTITION_SPILL_BATCH_PERCENT = 20,
@@ -75,11 +76,39 @@ typedef struct SPartitionWritePage {
   const SPartitionPageClass* pClass;
 } SPartitionWritePage;
 
+struct SPartitionOutputKey {
+  int32_t size;
+  char    data[];
+};
+
+static SSDataBlock* partitionPageBlock(const SPartitionOperatorInfo* pInfo) {
+  return pInfo->pPageBlock ? pInfo->pPageBlock : pInfo->binfo.pRes;
+}
+
+// A downstream operator may materialize each broadcast value. Apply the
+// same 2 MiB target as Project using the full output width.
+static int32_t partitionOutputRows(const SPartitionOperatorInfo* pInfo) {
+  int32_t width = pInfo->binfo.pRes->info.rowSize;
+  if (!pInfo->pKeyBlock || width <= 0) {
+    return 4096;
+  }
+  return TMAX(1, TMIN(4096, PARTITION_MAX_OUTPUT_BYTES / width));
+}
+
+static int64_t partitionKeyBytes(const SPartitionDataInfo* pGroup) {
+  return pGroup->pKey ? sizeof(*pGroup->pKey) + pGroup->pKey->size : 0;
+}
+
+static int64_t partitionResidentBytes(const SPartitionOperatorInfo* pInfo) {
+  return pInfo->residentBytes + pInfo->residentKeyBytes;
+}
+
 #if defined(BUILD_TEST)
 static int32_t tsPartitionSpillWriteCalls = 0;
 static int32_t tsPartitionSpillReadCalls = 0;
 static int32_t tsPartitionSpillWriteBatchLimit = 0;
 static int32_t tsPartitionPrepareOutputFailure = TSDB_CODE_SUCCESS;
+static int32_t tsPartitionKeyEncodeFailure = TSDB_CODE_SUCCESS;
 static int32_t tsPartitionPageAllocationFailure = TSDB_CODE_SUCCESS;
 static int32_t tsPartitionPageAllocationFailuresRemaining = 0;
 static int32_t tsPartitionSpillReadFailure = TSDB_CODE_SUCCESS;
@@ -113,6 +142,10 @@ void partitionSpillTestSetWriteBatchLimit(int32_t writeBatchLimit) {
 
 void partitionTestSetPrepareOutputFailure(int32_t code) {
   tsPartitionPrepareOutputFailure = code;
+}
+
+void partitionTestSetKeyEncodeFailure(int32_t code) {
+  tsPartitionKeyEncodeFailure = code;
 }
 
 void partitionTestSetPageAllocationFailure(int32_t code) {
@@ -296,8 +329,9 @@ static void cleanupGroupbyRowState(void* param) {
   if (pInfo == NULL || pInfo->pOperator == NULL || pInfo->aggSup.pResultRowHashTable == NULL) {
     return;
   }
-  cleanupResultInfo(pInfo->pOperator->pTaskInfo, &pInfo->pOperator->exprSupp, &pInfo->groupResInfo, &pInfo->aggSup,
-                    false);
+  SOperatorInfo* op = pInfo->pOperator;
+  cleanupResultInfo(op->pTaskInfo, &op->exprSupp, &pInfo->groupResInfo,
+                    &pInfo->aggSup, pInfo->groupResInfo.pRows != NULL);
 }
 
 static int32_t getPartitionPageRowCapacity(const SSDataBlock* pBlock, size_t pageSize, int32_t extraSize) {
@@ -359,6 +393,16 @@ typedef struct SPartitionPageLayout {
   int32_t numFixCols;      // each contributes a bitmap bit per row
 } SPartitionPageLayout;
 
+static void partitionAddPageColumn(SPartitionPageLayout* pLayout,
+                                   const SColumnInfoData* pCol) {
+  pLayout->payloadRowSize += blockDataGetPagedColumnReservedBytes(pCol);
+  if (IS_VAR_DATA_TYPE(pCol->info.type)) {
+    pLayout->numVarCols += 1;
+  } else {
+    pLayout->numFixCols += 1;
+  }
+}
+
 static int32_t partitionGetPageLayout(const SSDataBlock*    pBlock,
                                       SPartitionPageLayout* pLayout) {
   size_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
@@ -370,12 +414,7 @@ static int32_t partitionGetPageLayout(const SSDataBlock*    pBlock,
       return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
     }
 
-    pLayout->payloadRowSize += blockDataGetPagedColumnReservedBytes(pCol);
-    if (IS_VAR_DATA_TYPE(pCol->info.type)) {
-      pLayout->numVarCols += 1;
-    } else {
-      pLayout->numFixCols += 1;
-    }
+    partitionAddPageColumn(pLayout, pCol);
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -843,6 +882,39 @@ static void doHashGroupbyAgg(SOperatorInfo* pOperator, SSDataBlock* pBlock) {
   }
 }
 
+static int32_t compareGroupPartitions(const void* left, const void* right) {
+  const SResKeyPos* a = *(SResKeyPos* const*)left;
+  const SResKeyPos* b = *(SResKeyPos* const*)right;
+  return (a->groupId > b->groupId) - (a->groupId < b->groupId);
+}
+
+// Limits consume consecutive blocks from one partition. Sort pointers to
+// the hash values only, so even wide keys need no second copy.
+static int32_t orderGroupPartitions(SGroupbyOperatorInfo* pInfo) {
+  SSHashObj* table = pInfo->aggSup.pResultRowHashTable;
+  int32_t    count = tSimpleHashGetSize(table);
+  if (count < 2) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SArray* rows = taosArrayInit(count, sizeof(SResKeyPos*));
+  if (rows == NULL) {
+    return terrno;
+  }
+
+  int32_t     iter = 0;
+  SResKeyPos* row = NULL;
+  while ((row = tSimpleHashIterate(table, row, &iter)) != NULL) {
+    if (taosArrayPush(rows, &row) == NULL) {
+      int32_t code = terrno;
+      taosArrayDestroy(rows);
+      return code;
+    }
+  }
+  taosArraySort(rows, compareGroupPartitions);
+  pInfo->groupResInfo.pRows = rows;
+  return TSDB_CODE_SUCCESS;
+}
+
 bool hasRemainResultByHash(SOperatorInfo* pOperator) {
   SGroupbyOperatorInfo* pInfo = pOperator->info;
   SSHashObj*            pHashmap = pInfo->aggSup.pResultRowHashTable;
@@ -940,7 +1012,15 @@ static SSDataBlock* buildGroupResultDataBlockByHash(SOperatorInfo* pOperator) {
 
   // after filter, if result block turn to null, get next from whole set
   while (1) {
-    doBuildResultDatablockByHash(pOperator, &pInfo->binfo, &pInfo->groupResInfo, pInfo->aggSup.pResultBuf);
+    if (pInfo->groupResInfo.pRows != NULL) {
+      pRes->info.id.baseGId = 0;
+      doBuildResultDatablock(pOperator, &pInfo->binfo, &pInfo->groupResInfo,
+                             pInfo->aggSup.pResultBuf);
+    } else {
+      doBuildResultDatablockByHash(pOperator, &pInfo->binfo,
+                                   &pInfo->groupResInfo,
+                                   pInfo->aggSup.pResultBuf);
+    }
 
     code = doFilterWithTaskCorrelation(pRes, pOperator->exprSupp.pFilterInfo, NULL, NULL, pTaskInfo);
     QUERY_CHECK_CODE(code, lino, _end);
@@ -954,8 +1034,8 @@ static SSDataBlock* buildGroupResultDataBlockByHash(SOperatorInfo* pOperator) {
       // left unemitted, and once the table is freed and NULLed below there is no way to reach them:
       // the teardown hook would find pResultRowHashTable == NULL and walk nothing, leaking each
       // row's DISTINCT dedup set along with its spill pages and temp file.
-      cleanupResultInfoInHashMap(pTaskInfo, &pOperator->exprSupp, pInfo->aggSup.pResultBuf,
-                                 &pInfo->groupResInfo, pInfo->aggSup.pResultRowHashTable);
+      cleanupGroupbyRowState(pInfo);
+      cleanupGroupResInfo(&pInfo->groupResInfo);
       // clean hash after completed
       tSimpleHashCleanup(pInfo->aggSup.pResultRowHashTable);
       pInfo->aggSup.pResultRowHashTable = NULL;
@@ -1021,19 +1101,13 @@ static int32_t hashGroupbyAggregateNext(SOperatorInfo* pOperator, SSDataBlock** 
 
   pOperator->status = OP_RES_TO_RETURN;
 
-  // initGroupedResultInfo(&pInfo->groupResInfo, pInfo->aggSup.pResultRowHashTable, 0);
-  if (pGroupResInfo->pRows != NULL) {
-    taosArrayDestroy(pGroupResInfo->pRows);
-  }
-
-  if (pGroupResInfo->pBuf) {
-    taosMemoryFree(pGroupResInfo->pBuf);
-    pGroupResInfo->pBuf = NULL;
-  }
-
-  pGroupResInfo->index = 0;
+  cleanupGroupResInfo(pGroupResInfo);
   pGroupResInfo->iter = 0;
   pGroupResInfo->dataPos = NULL;
+  if (pInfo->aggSup.indexMode == AGG_INDEX_PARTITION_GROUP) {
+    code = orderGroupPartitions(pInfo);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
 
 _end:
   if (code != TSDB_CODE_SUCCESS) {
@@ -1054,8 +1128,7 @@ static int32_t resetGroupOperState(SOperatorInfo* pOper) {
   resetBasicOperatorState(&pInfo->binfo);
   pOper->status = OP_NOT_OPENED;
 
-  cleanupResultInfo(pInfo->pOperator->pTaskInfo, &pInfo->pOperator->exprSupp, &pInfo->groupResInfo, &pInfo->aggSup,
-    false);
+  cleanupGroupbyRowState(pInfo);
 
   cleanupGroupResInfo(&pInfo->groupResInfo);
 
@@ -1128,6 +1201,11 @@ int32_t createGroupOperatorInfo(SOperatorInfo* downstream, SAggPhysiNode* pAggNo
   code = createExprInfo(pAggNode->pAggFuncs, pAggNode->pGroupKeys, &pExprInfo, &num);
   QUERY_CHECK_CODE(code, lino, _error);
 
+  pInfo->aggSup.indexMode =
+      pAggNode->mergeDataBlock ? AGG_INDEX_MERGED_GROUP : AGG_INDEX_GROUP;
+  if (!pAggNode->mergeDataBlock && pAggNode->groupKeyOptimized) {
+    pInfo->aggSup.indexMode = AGG_INDEX_PARTITION_GROUP;
+  }
   code = initAggSup(&pOperator->exprSupp, &pInfo->aggSup, pExprInfo, num, pInfo->groupKeyLen, pTaskInfo->id.str,
                     NULL, &pTaskInfo->storageAPI.functionStore);
   QUERY_CHECK_CODE(code, lino, _error);
@@ -1519,8 +1597,12 @@ static int32_t partitionEnsureSpillEncoder(SPartitionOperatorInfo* pInfo) {
     return code;
   }
 
+  if (pInfo->numPageClasses == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
   if (pInfo->spill.pBlock == NULL) {
-    code = createOneDataBlock(pInfo->binfo.pRes, false, &pInfo->spill.pBlock);
+    code = createOneDataBlock(partitionPageBlock(pInfo), false,
+                              &pInfo->spill.pBlock);
     QUERY_CHECK_CODE(code, lino, _end);
     code = blockDataEnsureCapacity(
         pInfo->spill.pBlock,
@@ -1587,6 +1669,27 @@ static int32_t partitionAppendSpillRecord(SPartitionOperatorInfo* pInfo,
   memcpy(pRecord + sizeof(writeSize), pWriteData, writeSize);
   *pBatchLength += (int32_t)sizeof(writeSize) + writeSize;
   return TSDB_CODE_SUCCESS;
+}
+
+// The first fragment starts with a single key record, followed by zero
+// or more data blocks. The in-memory key stays owned by the group until
+// the whole fragment commits, including retries through the stream path.
+static int32_t partitionAppendKeyRecord(SPartitionOperatorInfo* pInfo,
+                                        SPartitionDataInfo* pGroup,
+                                        int32_t* pBatchLength) {
+  if (!pGroup->pKey) {
+    return TSDB_CODE_SUCCESS;
+  }
+  char*   data = pGroup->pKey->data;
+  int32_t size = pGroup->pKey->size;
+  if (pInfo->spill.pCryptCtx) {
+    int32_t code = taosEncryptSpillBlock(pInfo->spill.pCryptCtx, data, size,
+                                         &data, &size);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+  return partitionAppendSpillRecord(pInfo, pBatchLength, data, size);
 }
 
 static int32_t partitionEncodeSpillPage(
@@ -1668,6 +1771,15 @@ static int32_t partitionEncodeSpillGroup(
   *pNeedsStreaming = false;
 
   int32_t writeBatchLimit = partitionGetSpillWriteBatchLimit();
+  int32_t keyCode = partitionAppendKeyRecord(pInfo, pGroup, pBatchLength);
+  if (keyCode != TSDB_CODE_SUCCESS) {
+    return keyCode;
+  }
+  if (*pBatchLength > writeBatchLimit) {
+    *pBatchLength = pPending->bufferOffset;
+    *pNeedsStreaming = true;
+    return TSDB_CODE_SUCCESS;
+  }
   for (int32_t i = 0; i < pPending->numPages; ++i) {
     SPartitionPageRef* pPageRef = taosArrayGet(pGroup->pPageList, i);
     int32_t  rows = 0;
@@ -1786,13 +1898,17 @@ static int32_t partitionCommitSpillGroup(SPartitionOperatorInfo* pInfo, const SP
   }
 
   taosArrayClear(pGroup->pPageList);
+  pInfo->residentKeyBytes -= partitionKeyBytes(pGroup);
+  taosMemoryFreeClear(pGroup->pKey);
   pInfo->spillStat.spillCount += 1;
   pInfo->spillStat.encryptedSpillCount += pInfo->spill.pCryptCtx != NULL ? 1 : 0;
   pInfo->spillStat.spillPages += pPending->numPages;
   pInfo->spillStat.spillRows += pPending->numRows;
   pInfo->spillStat.spillBytes += pPending->length;
-  pInfo->spillStat.residentRows -= pGroup->residentRows;
-  pGroup->residentRows = 0;
+  if (pInfo->numPageClasses > 0) {
+    pInfo->spillStat.residentRows -= pGroup->residentRows;
+    pGroup->residentRows = 0;
+  }
   partitionRemoveSpillGroup(pInfo, pGroup);
   return recycleCode;
 }
@@ -1870,11 +1986,17 @@ static int32_t partitionFlushPendingSpills(SPartitionOperatorInfo* pInfo, SParti
 
 static bool partitionSpillGroupMayExceedWriteLimit(
     SPartitionOperatorInfo* pInfo, SPartitionDataInfo* pGroup) {
-  int32_t maxBlockSize = partitionGetMaxPageClass(pInfo)->pageSize;
+  int32_t maxBlockSize = pInfo->numPageClasses > 0
+                             ? partitionGetMaxPageClass(pInfo)->pageSize
+                             : 0;
+  int32_t keySize = pGroup->pKey ? pGroup->pKey->size : 0;
   if (pInfo->spill.pCryptCtx != NULL) {
     int32_t maxEncodedSize = 0;
-    if (taosSpillCryptEncodedLen(maxBlockSize, &maxEncodedSize) !=
-        TSDB_CODE_SUCCESS) {
+    if (maxBlockSize > 0 &&
+        taosSpillCryptEncodedLen(maxBlockSize, &maxEncodedSize) != 0) {
+      return true;
+    }
+    if (keySize > 0 && taosSpillCryptEncodedLen(keySize, &keySize) != 0) {
       return true;
     }
     maxBlockSize = maxEncodedSize;
@@ -1885,6 +2007,9 @@ static bool partitionSpillGroupMayExceedWriteLimit(
   int64_t maxRecordSize = (int64_t)sizeof(int32_t) + maxBlockSize;
   int64_t maxGroupSize =
       (int64_t)taosArrayGetSize(pGroup->pPageList) * maxRecordSize;
+  if (keySize > 0) {
+    maxGroupSize += sizeof(int32_t) + keySize;
+  }
   return maxGroupSize > partitionGetSpillWriteBatchLimit();
 }
 
@@ -1923,6 +2048,14 @@ static int32_t partitionSpillGroupStreamed(
   pPending->numRows = 0;
   pPending->numPages = taosArrayGetSize(pGroup->pPageList);
 
+  // A streamed write can fail before partitionReservePendingFragments.
+  // Never roll back the previous fragment, which owns the only key copy.
+  pPending->fragmentCountBefore = taosArrayGetSize(pGroup->fragments);
+  code = partitionAppendKeyRecord(pInfo, pGroup, &batchLength);
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _rollback;
+  }
+  pPending->length = batchLength;
   for (int32_t i = 0; i < pPending->numPages; ++i) {
     SPartitionPageRef* pPageRef = taosArrayGet(pGroup->pPageList, i);
     int32_t  rows = 0;
@@ -2067,10 +2200,12 @@ bool partitionCheckResidentBytesInvariant(
     return false;
   }
   int64_t total = 0;
+  int64_t keys = 0;
   for (int32_t i = 0; i < numGroups; ++i) {
     total += partitionGetGroupResidentBytes(pInfo, pGroups[i]);
+    keys += partitionKeyBytes(pGroups[i]);
   }
-  return total == pInfo->residentBytes;
+  return total == pInfo->residentBytes && keys == pInfo->residentKeyBytes;
 }
 
 // Debug/test invariant: pInfo->numResidentPages must equal the page count
@@ -2090,10 +2225,8 @@ bool partitionCheckResidentPagesInvariant(
 }
 
 // Debug/test invariant: a group with resident pages must sit in the spill
-// bucket for its last page's class (partitionSetSpillGroupLevel keeps the
-// two in lockstep on every allocate/grow); a group with no resident pages
-// must not hold a bucket assignment, since partitionCommitSpillGroup and
-// partitionRemoveSpillGroup clear it together with pPageList.
+// bucket for its last page's class. A key-only group stays at level zero
+// until its key has been spilled.
 bool partitionCheckSpillBucketLevelInvariant(
     const SPartitionOperatorInfo* pInfo, const SPartitionDataInfo* pGroup) {
   if (pInfo == NULL || pGroup == NULL) {
@@ -2101,6 +2234,9 @@ bool partitionCheckSpillBucketLevelInvariant(
   }
   int32_t numPages = taosArrayGetSize(pGroup->pPageList);
   if (numPages == 0) {
+    if (pInfo->numPageClasses == 0 && pGroup->pKey) {
+      return pGroup->pSpillBucket && pGroup->pSpillBucket->growLevel == 0;
+    }
     return pGroup->pSpillBucket == NULL;
   }
   if (pGroup->pSpillBucket == NULL) {
@@ -2144,7 +2280,8 @@ static int32_t partitionCollectSpillGroups(SPartitionOperatorInfo* pInfo,
     while (pGroup != NULL && selectedBytes < targetBytes) {
       SPartitionDataInfo* pNext = pGroup->pSpillNext;
       int32_t             numPages = taosArrayGetSize(pGroup->pPageList);
-      if (numPages > 0 && pGroup != pInfo->pLastGroupInfo) {
+      bool keyOnly = pInfo->numPageClasses == 0 && pGroup->pKey;
+      if (keyOnly || (numPages > 0 && pGroup != pInfo->pLastGroupInfo)) {
         // numPages is filled in by the encoder that later claims the group,
         // so it is not seeded here.
         SPartitionPendingSpill pending = {.pGroup = pGroup};
@@ -2155,6 +2292,7 @@ static int32_t partitionCollectSpillGroups(SPartitionOperatorInfo* pInfo,
           return terrno;
         }
         selectedBytes += partitionGetGroupResidentBytes(pInfo, pGroup);
+        selectedBytes += partitionKeyBytes(pGroup);
       }
       pGroup = pNext;
     }
@@ -2176,7 +2314,7 @@ static int32_t partitionCollectSpillGroups(SPartitionOperatorInfo* pInfo,
 // while another candidate can satisfy the target.
 STATIC_EXCEPT_TEST int32_t partitionSpillGroupBatch(SPartitionOperatorInfo* pInfo) {
   int64_t targetBytes =
-      partitionGetSpillBatchTargetBytes(pInfo->residentBytes);
+      partitionGetSpillBatchTargetBytes(partitionResidentBytes(pInfo));
   pInfo->spillStat.spillBatchCount += 1;
   if (targetBytes == 0) {
     return TSDB_CODE_SUCCESS;
@@ -2261,7 +2399,8 @@ static int32_t partitionGetNewPage(SPartitionOperatorInfo* pInfo,
 
   SPartitionPageClass* pClass = &pInfo->pageClasses[classIndex];
   int32_t code = TSDB_CODE_SUCCESS;
-  if (pInfo->residentBytes + pClass->pageSize > pInfo->memBudgetBytes) {
+  if (partitionResidentBytes(pInfo) + pClass->pageSize >
+      pInfo->memBudgetBytes) {
     code = partitionSpillGroupBatch(pInfo);
     if (code != TSDB_CODE_SUCCESS) {
       return code;
@@ -2370,6 +2509,55 @@ static int32_t partitionFindRunEnd(SPartitionOperatorInfo* pInfo,
   return endRow;
 }
 
+static int32_t partitionSaveKey(SPartitionOperatorInfo* pInfo,
+                                SPartitionDataInfo* pGroup) {
+  SSDataBlock* pKeys = pInfo->pKeyBlock;
+  blockDataCleanup(pKeys);
+  pKeys->info.rows = 1;
+  int32_t numKeys = taosArrayGetSize(pKeys->pDataBlock);
+  for (int32_t i = 0; i < numKeys; ++i) {
+    SGroupKeys* pSrc =
+        taosArrayGet(pInfo->pGroupColVals, pInfo->pKeySlots[i].group);
+    SColumnInfoData* pDst = taosArrayGet(pKeys->pDataBlock, i);
+    int32_t code = colDataSetVal(pDst, 0, pSrc->pData, pSrc->isNull);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+
+  size_t size = blockDataGetBufSize(pKeys);
+  if (size > INT32_MAX) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SPartitionOutputKey* pKey = taosMemoryMalloc(sizeof(*pKey) + size);
+  if (pKey == NULL) {
+    return terrno;
+  }
+  pKey->size = (int32_t)size;
+  int32_t code = blockDataToBuf(pKey->data, pKeys);
+#if defined(BUILD_TEST)
+  if (tsPartitionKeyEncodeFailure != TSDB_CODE_SUCCESS) {
+    code = partitionTestConsumeFailure(&tsPartitionKeyEncodeFailure);
+  }
+#endif
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(pKey);
+    return code;
+  }
+  pGroup->pKey = pKey;
+  pInfo->residentKeyBytes += partitionKeyBytes(pGroup);
+  pInfo->spillStat.peakResidentKeyBytes =
+      TMAX(pInfo->spillStat.peakResidentKeyBytes, pInfo->residentKeyBytes);
+  if (pInfo->numPageClasses == 0) {
+    code = partitionSetSpillGroupLevel(pInfo, pGroup, 0);
+    if (code == TSDB_CODE_SUCCESS &&
+        pInfo->residentKeyBytes > pInfo->memBudgetBytes) {
+      code = partitionSpillGroupBatch(pInfo);
+    }
+  }
+  return code;
+}
+
 STATIC_EXCEPT_TEST void doHashPartition(SOperatorInfo* pOperator,
                                         SSDataBlock*   pBlock) {
   int32_t                 code = TSDB_CODE_SUCCESS;
@@ -2380,6 +2568,9 @@ STATIC_EXCEPT_TEST void doHashPartition(SOperatorInfo* pOperator,
   SPartitionWritePage     writePage = {0};
   int32_t                 numOfGroupCols = taosArrayGetSize(pInfo->pGroupCols);
   int32_t                 runEnd = 0;
+  SSDataBlock* pPageBlock = partitionPageBlock(pInfo);
+  int32_t numOfCols = pInfo->pPageBlock ? pInfo->numPageExprs
+                                        : pOperator->exprSupp.numOfExprs;
 
   for (int32_t j = 0; j < pBlock->info.rows; ++j) {
     int32_t             len = 0;
@@ -2404,8 +2595,6 @@ STATIC_EXCEPT_TEST void doHashPartition(SOperatorInfo* pOperator,
       pInfo->pLastGroupInfo = pGroupInfo;
     }
 
-    pGroupInfo->numOfRows += 1;
-
     // group id
     if (pGroupInfo->groupId == 0) {
       if (len == 0) {
@@ -2424,6 +2613,14 @@ STATIC_EXCEPT_TEST void doHashPartition(SOperatorInfo* pOperator,
     }
 
     if (pBlock->info.dataLoad) {
+      if (pInfo->pKeyBlock && !pGroupInfo->pKey && !pGroupInfo->fragments) {
+        code = partitionSaveKey(pInfo, pGroupInfo);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
+      if (pInfo->numPageClasses == 0) {
+        pGroupInfo->residentRows += 1;
+        continue;
+      }
       if (writePage.pPage != NULL &&
           (writePage.pGroup != pGroupInfo ||
            *(int32_t*)writePage.pPage >= writePage.pClass->rowCapacity)) {
@@ -2451,12 +2648,13 @@ STATIC_EXCEPT_TEST void doHashPartition(SOperatorInfo* pOperator,
       // number of rows
       int32_t* rows = (int32_t*)pPage;
 
-      size_t numOfCols = pOperator->exprSupp.numOfExprs;
       for (int32_t i = 0; i < numOfCols; ++i) {
-        SExprInfo* pExpr = &pOperator->exprSupp.pExprInfo[i];
+        int32_t expr = pInfo->pPageSlots ? pInfo->pPageSlots[i] : i;
+        SExprInfo* pExpr = &pOperator->exprSupp.pExprInfo[expr];
         int32_t    slotId = pExpr->base.pParam[0].pCol->slotId;
         SColumnInfoData* pSrcColInfoData = taosArrayGet(pBlock->pDataBlock, slotId);
-        SColumnInfoData* pDstColInfoData = taosArrayGet(pInfo->binfo.pRes->pDataBlock, i);
+        SColumnInfoData* pDstColInfoData =
+            taosArrayGet(pPageBlock->pDataBlock, i);
         QUERY_CHECK_NULL(pSrcColInfoData, code, lino, _end, terrno);
         QUERY_CHECK_NULL(pDstColInfoData, code, lino, _end, terrno);
 
@@ -2568,8 +2766,13 @@ _end:
 STATIC_EXCEPT_TEST int32_t
 partitionGetOrCreateGroupInfo(SPartitionOperatorInfo* pInfo,
                               SPartitionDataInfo** pGroupInfo, int32_t len) {
-  SPartitionDataInfo* p = taosHashGet(pInfo->pGroupSet, pInfo->keyBuf, len);
-  int32_t code = TSDB_CODE_SUCCESS;
+  SCompactHashKey key;
+  int32_t code = taosEncodeHashKey(pInfo->keyBuf, len, 0, &key);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  SPartitionDataInfo* p = taosHashGet(pInfo->pGroupSet, key.data, key.len);
   int32_t lino = 0;
   SArray* pPageListToFree = NULL;
   if (p == NULL) {  // it is a new group
@@ -2577,11 +2780,12 @@ partitionGetOrCreateGroupInfo(SPartitionOperatorInfo* pInfo,
     // A page grows in place until the maximum class. Full maximum-size pages
     // remain in this list and are compacted into one fragment when the group
     // spills.
-    gi.pPageList = taosArrayInit(1, sizeof(SPartitionPageRef));
-    QUERY_CHECK_NULL(gi.pPageList, code, lino, _end, terrno);
+    if (pInfo->numPageClasses > 0 || !pInfo->pKeyBlock) {
+      gi.pPageList = taosArrayInit(1, sizeof(SPartitionPageRef));
+      QUERY_CHECK_NULL(gi.pPageList, code, lino, _end, terrno);
+    }
 
-    code = taosHashPut(pInfo->pGroupSet, pInfo->keyBuf, len, &gi,
-                       sizeof(SPartitionDataInfo));
+    code = taosHashPut(pInfo->pGroupSet, key.data, key.len, &gi, sizeof(gi));
     if (code == TSDB_CODE_DUP_KEY) {
       taosArrayDestroy(gi.pPageList);
       code = TSDB_CODE_SUCCESS;
@@ -2590,7 +2794,7 @@ partitionGetOrCreateGroupInfo(SPartitionOperatorInfo* pInfo,
       QUERY_CHECK_CODE(code, lino, _end);
     }
 
-    p = taosHashGet(pInfo->pGroupSet, pInfo->keyBuf, len);
+    p = taosHashGet(pInfo->pGroupSet, key.data, key.len);
     if (p == NULL) {
       code = terrno != TSDB_CODE_SUCCESS
                  ? terrno
@@ -2649,10 +2853,10 @@ static int32_t partitionCopyPage(SPartitionOperatorInfo*    pInfo,
 
   memset(pNewPage, 0, pNewClass->pageSize);
   memcpy(pNewPage, pOldPage, sizeof(uint32_t) + sizeof(uint64_t));
-  int32_t numCols = taosArrayGetSize(pInfo->binfo.pRes->pDataBlock);
+  SArray* pColumns = partitionPageBlock(pInfo)->pDataBlock;
+  int32_t numCols = taosArrayGetSize(pColumns);
   for (int32_t i = 0; i < numCols; ++i) {
-    SColumnInfoData* pCol =
-        taosArrayGet(pInfo->binfo.pRes->pDataBlock, i);
+    SColumnInfoData* pCol = taosArrayGet(pColumns, i);
     if (pCol == NULL) {
       return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
     }
@@ -2948,6 +3152,7 @@ STATIC_EXCEPT_TEST void cleanupPartitionGroupInfo(SPartitionDataInfo* pGroup) {
 
   taosArrayDestroy(pGroup->pPageList);
   pGroup->pPageList = NULL;
+  taosMemoryFreeClear(pGroup->pKey);
   taosArrayDestroy(pGroup->fragments);
   pGroup->fragments = NULL;
 }
@@ -3020,13 +3225,15 @@ static void partitionClearOutputResources(SPartitionOperatorInfo* pInfo) {
   partitionClearPageClassBuffers(pInfo);
   pInfo->numResidentPages = 0;
   pInfo->residentBytes = 0;
+  pInfo->residentKeyBytes = 0;
   pInfo->spillStat.residentRows = 0;
 }
 
 STATIC_EXCEPT_TEST void clearPartitionOperator(
     SPartitionOperatorInfo* pInfo) {
-  if (pInfo->spillStat.spillCount > 0 || pInfo->spillStat.spillFailures > 0 ||
-      pInfo->extWinGroupBatch) {
+  if ((qDebugFlag & DEBUG_DEBUG) &&
+      (pInfo->spillStat.spillCount > 0 || pInfo->spillStat.spillFailures > 0 ||
+       pInfo->extWinGroupBatch)) {
     // This is the number of groups still held at clear time, not a total for
     // completed external-window batches (which release groups as they drain).
     int32_t size = taosArrayGetSize(pInfo->sortedGroupArray);
@@ -3054,17 +3261,21 @@ STATIC_EXCEPT_TEST void clearPartitionOperator(
     }
     qDebug("%s partition spill completed, pageSize:%d-%d, groups:%d, "
            "peakPages:%d, peakBytes:%" PRId64 ", peakRows:%" PRId64
-           ", spillBatches:%d, "
+           ", peakKeyBytes:%" PRId64 ", spillBatches:%d, "
            "spills:%d, spillPages:%" PRId64 ", spillRows:%" PRId64
            ", spillBytes:%" PRId64 ", fileSize:%" PRId64 ", loads:%d, "
            "loadBytes:%" PRId64 ", encryptedSpills:%d, "
            "pageFlush/load:%" PRId64 "/%" PRId64 ", failures:%d, "
            "grows:%s, forcedCurrentSpills:%d",
            GET_TASKID(pInfo->pTaskInfo), pInfo->pageClasses[0].pageSize,
-           partitionGetMaxPageClass(pInfo)->pageSize, size,
+           pInfo->numPageClasses > 0
+               ? partitionGetMaxPageClass(pInfo)->pageSize
+               : 0,
+           size,
            pInfo->spillStat.peakResidentPages,
            pInfo->spillStat.peakResidentBytes,
            pInfo->spillStat.peakResidentRows,
+           pInfo->spillStat.peakResidentKeyBytes,
            pInfo->spillStat.spillBatchCount, pInfo->spillStat.spillCount,
            pInfo->spillStat.spillPages, pInfo->spillStat.spillRows,
            pInfo->spillStat.spillBytes, reportedFileSize,
@@ -3072,6 +3283,12 @@ STATIC_EXCEPT_TEST void clearPartitionOperator(
            pInfo->spillStat.encryptedSpillCount, flushPages, loadPages,
            pInfo->spillStat.spillFailures, grows,
            pInfo->spillStat.forcedCurrentSpills);
+  } else if ((qDebugFlag & DEBUG_DEBUG) &&
+             pInfo->spillStat.peakResidentKeyBytes > 0) {
+    qDebug("%s partition key projection stats, peakBytes:%" PRId64
+           ", peakKeyBytes:%" PRId64, GET_TASKID(pInfo->pTaskInfo),
+           pInfo->spillStat.peakResidentBytes,
+           pInfo->spillStat.peakResidentKeyBytes);
   }
   partitionClearOutputResources(pInfo);
   partitionFreeSpillResources(&pInfo->spill);
@@ -3121,61 +3338,23 @@ static void partitionResetSpillBatchResources(SPartitionSpillInfo* pSpill) {
   partitionResetFragmentCursor(pSpill);
 }
 
-/*
- * Loads the next block from the current fragment and advances the read
- * cursor. A fragment's first read primes the cursor from the in-memory
- * fragment record; decoding and I/O errors are propagated to the caller.
- */
-STATIC_EXCEPT_TEST int32_t partitionReadFragmentBlock(
-    SPartitionOperatorInfo* pInfo, SPartitionDataInfo* pGroup) {
+static int32_t partitionReadSpillRecord(SPartitionOperatorInfo* pInfo,
+                                        const SPartitionFragment* pFragment,
+                                        char** ppData, int32_t* pSize) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
-  int64_t blockOffset = 0;
+  int64_t blockOffset = pInfo->spill.fragmentReadOffset;
   int64_t blockDataOffset = 0;
   int32_t blockSize = 0;
-  int32_t plainSize = 0;
-  int32_t blockRows = 0;
-  int64_t decodedRows = 0;
-  bool    lastBlock = false;
-
-  SPartitionFragment* pFragment =
-      taosArrayGet(pGroup->fragments, pInfo->spill.fragmentIndex);
-  QUERY_CHECK_CONDITION(
-      pFragment != NULL && pInfo->spill.pFile != NULL &&
-          pInfo->spill.pBlock != NULL,
-      code, lino, _end, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
-  QUERY_CHECK_CONDITION(
-      pFragment->offset >= 0 && pFragment->length > 0 &&
-          pFragment->offset <= INT64_MAX - pFragment->length,
-      code, lino, _end, TSDB_CODE_FILE_CORRUPTED);
-
-  // Small fragments are read once into spill.pBuf; every block of such a
-  // fragment is then parsed from memory instead of from the file.
-  bool fragmentBuffered =
-      pFragment->length <= PARTITION_SPILL_PREFETCH_LIMIT;
-
-  if (pInfo->spill.fragmentDecodedRows == 0) {
-    pInfo->spill.fragmentReadOffset = pFragment->offset;
-    pInfo->spillStat.loadCount += 1;
-    pInfo->spillStat.loadBytes += pFragment->length;
-    if (fragmentBuffered) {
-      code = partitionEnsureSpillBuffer(pInfo, pFragment->length);
-      QUERY_CHECK_CODE(code, lino, _end);
-      code = partitionReadAt(pInfo->spill.pFile, pFragment->offset,
-                             pInfo->spill.pBuf, pFragment->length);
-      QUERY_CHECK_CODE(code, lino, _end);
-    }
-  }
-
+  bool fragmentBuffered = pFragment->length <= PARTITION_SPILL_PREFETCH_LIMIT;
   int64_t fragmentEnd = pFragment->offset + pFragment->length;
   char*   pBufferedData = NULL;
-  blockOffset = pInfo->spill.fragmentReadOffset;
+  QUERY_CHECK_CONDITION(
+      blockOffset >= pFragment->offset &&
+          blockOffset <= fragmentEnd - (int32_t)sizeof(blockSize),
+      code, lino, _end, TSDB_CODE_FILE_CORRUPTED);
   if (fragmentBuffered) {
     int64_t bufferOffset = blockOffset - pFragment->offset;
-    QUERY_CHECK_CONDITION(
-        bufferOffset >= 0 &&
-            bufferOffset + (int32_t)sizeof(blockSize) <= pFragment->length,
-        code, lino, _end, TSDB_CODE_FILE_CORRUPTED);
     memcpy(&blockSize, pInfo->spill.pBuf + bufferOffset, sizeof(blockSize));
     pBufferedData = pInfo->spill.pBuf + bufferOffset + sizeof(blockSize);
   } else {
@@ -3214,16 +3393,100 @@ STATIC_EXCEPT_TEST int32_t partitionReadFragmentBlock(
   }
   pInfo->spill.fragmentReadOffset = blockDataOffset + blockSize;
 
-  char* pBlockData = pReadData;
-  plainSize = blockSize;
+  *ppData = pReadData;
+  *pSize = blockSize;
   if (encrypted) {
     code = taosDecryptSpillBlock(pInfo->spill.pCryptCtx, pReadData, blockSize,
-                                 &pBlockData, &plainSize);
+                                 ppData, pSize);
     QUERY_CHECK_CODE(code, lino, _end);
   }
+  return TSDB_CODE_SUCCESS;
+
+_end:
+  qError("%s %s failed at line %d, offset:%" PRId64 ", size:%d, since %s",
+         GET_TASKID(pInfo->pTaskInfo), __func__, lino, blockOffset,
+         blockSize, tstrerror(code));
+  return code;
+}
+
+static int32_t partitionDecodeKey(SSDataBlock* pKeys, const char* data,
+                                  int32_t size) {
+  int32_t rows = 0;
+  if (size < (int32_t)sizeof(rows)) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+  memcpy(&rows, data, sizeof(rows));
+  if (rows != 1) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+  blockDataCleanup(pKeys);
+  return blockDataFromBufBounded(pKeys, data, size);
+}
+
+// Only the first fragment owns a key record. Keep its decoded values
+// for all subsequent fragments and any resident pages of the same group.
+STATIC_EXCEPT_TEST int32_t partitionReadFragmentBlock(
+    SPartitionOperatorInfo* pInfo, SPartitionDataInfo* pGroup) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+  char* pBlockData = NULL;
+  SSDataBlock* pPage = partitionPageBlock(pInfo);
+  int32_t plainSize = 0;
+  int32_t blockRows = 0;
+  int64_t decodedRows = 0;
+  bool    lastBlock = false;
+
+  SPartitionFragment* pFragment =
+      taosArrayGet(pGroup->fragments, pInfo->spill.fragmentIndex);
+  QUERY_CHECK_CONDITION(
+      pFragment != NULL && pInfo->spill.pFile != NULL &&
+          (pInfo->numPageClasses == 0 || pInfo->spill.pBlock != NULL),
+      code, lino, _end, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+  QUERY_CHECK_CONDITION(
+      pFragment->offset >= 0 && pFragment->length > 0 &&
+          pFragment->offset <= INT64_MAX - pFragment->length,
+      code, lino, _end, TSDB_CODE_FILE_CORRUPTED);
+
+  // Small fragments are read once into spill.pBuf; every block of such a
+  // fragment is then parsed from memory instead of from the file.
+  bool fragmentBuffered =
+      pFragment->length <= PARTITION_SPILL_PREFETCH_LIMIT;
+
+  if (pInfo->spill.fragmentDecodedRows == 0) {
+    pInfo->spill.fragmentReadOffset = pFragment->offset;
+    pInfo->spillStat.loadCount += 1;
+    pInfo->spillStat.loadBytes += pFragment->length;
+    if (fragmentBuffered) {
+      code = partitionEnsureSpillBuffer(pInfo, pFragment->length);
+      QUERY_CHECK_CODE(code, lino, _end);
+      code = partitionReadAt(pInfo->spill.pFile, pFragment->offset,
+                             pInfo->spill.pBuf, pFragment->length);
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
+  }
+
+  int64_t fragmentEnd = pFragment->offset + pFragment->length;
+  if (pInfo->pKeyBlock && pInfo->spill.fragmentIndex == 0 &&
+      pInfo->spill.fragmentDecodedRows == 0) {
+    code = partitionReadSpillRecord(pInfo, pFragment, &pBlockData, &plainSize);
+    QUERY_CHECK_CODE(code, lino, _end);
+    code = partitionDecodeKey(pInfo->pKeyBlock, pBlockData, plainSize);
+    QUERY_CHECK_CODE(code, lino, _end);
+    if (pInfo->numPageClasses == 0) {
+      QUERY_CHECK_CONDITION(
+          pInfo->spill.fragmentReadOffset == fragmentEnd &&
+              pFragment->numRows == 0,
+          code, lino, _end, TSDB_CODE_FILE_CORRUPTED);
+      pInfo->spill.fragmentIndex += 1;
+      partitionResetFragmentCursor(&pInfo->spill);
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+  code = partitionReadSpillRecord(pInfo, pFragment, &pBlockData, &plainSize);
+  QUERY_CHECK_CODE(code, lino, _end);
   // A plainSize of zero (or any size below the fixed prefix) is corrupt, so
   // no separate non-positive check is needed after decryption.
-  int32_t numCols = taosArrayGetSize(pInfo->binfo.pRes->pDataBlock);
+  int32_t numCols = taosArrayGetSize(pPage->pDataBlock);
   QUERY_CHECK_CONDITION(
       plainSize >= (int32_t)(sizeof(uint32_t) + numCols * sizeof(int32_t)),
       code, lino, _end, TSDB_CODE_FILE_CORRUPTED);
@@ -3234,7 +3497,7 @@ STATIC_EXCEPT_TEST int32_t partitionReadFragmentBlock(
   // whose bytes end the fragment - and not before, which also makes a
   // separate end-of-fragment reconciliation unnecessary. Structural bounds
   // within the buffer are enforced by blockDataFromBufBounded below.
-  blockRows = *(int32_t*)pBlockData;
+  memcpy(&blockRows, pBlockData, sizeof(blockRows));
   lastBlock = pInfo->spill.fragmentReadOffset >= fragmentEnd;
   decodedRows = pInfo->spill.fragmentDecodedRows + blockRows;
   QUERY_CHECK_CONDITION(
@@ -3244,16 +3507,16 @@ STATIC_EXCEPT_TEST int32_t partitionReadFragmentBlock(
                      : decodedRows < pFragment->numRows),
       code, lino, _end, TSDB_CODE_FILE_CORRUPTED);
 
-  blockDataCleanup(pInfo->binfo.pRes);
-  // Spill records keep the full column layout. Decode every column so a
+  blockDataCleanup(pPage);
+  // Spill records keep the full page layout. Decode every column so a
   // reserved slot cannot shift the cursor, then restore its output schema.
   for (int32_t i = 0; i < numCols; ++i) {
-    SColumnInfoData* pCol = taosArrayGet(pInfo->binfo.pRes->pDataBlock, i);
+    SColumnInfoData* pCol = taosArrayGet(pPage->pDataBlock, i);
     pCol->info.noData = false;
   }
-  code = blockDataFromBufBounded(pInfo->binfo.pRes, pBlockData, plainSize);
+  code = blockDataFromBufBounded(pPage, pBlockData, plainSize);
   for (int32_t i = 0; i < numCols; ++i) {
-    SColumnInfoData* pCol = taosArrayGet(pInfo->binfo.pRes->pDataBlock, i);
+    SColumnInfoData* pCol = taosArrayGet(pPage->pDataBlock, i);
     SColumnInfoData* pEncoded = taosArrayGet(
         pInfo->spill.pBlock->pDataBlock, i);
     pCol->info.noData = pEncoded->info.noData;
@@ -3271,11 +3534,10 @@ STATIC_EXCEPT_TEST int32_t partitionReadFragmentBlock(
 
 _end:
   qError("%s %s failed at line %d, group:%" PRIu64 ", fragmentIndex:%d, "
-         "blockOffset:%" PRId64 ", blockDataOffset:%" PRId64
-         ", blockSize:%d, plainSize:%d, blockRows:%d, decodedRows:%"
+         "plainSize:%d, blockRows:%d, decodedRows:%"
          PRId64 ", lastBlock:%d, since %s", GET_TASKID(pInfo->pTaskInfo),
          __func__, lino, pGroup->groupId, pInfo->spill.fragmentIndex,
-         blockOffset, blockDataOffset, blockSize, plainSize, blockRows,
+         plainSize, blockRows,
          decodedRows, lastBlock, tstrerror(code));
   return code;
 }
@@ -3310,13 +3572,34 @@ static SSDataBlock* partitionLoadNextBlock(SOperatorInfo* pOperator) {
       T_LONG_JMP(pTaskInfo->env, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
     }
 
+    if (pGroup->pKey) {
+      int32_t code = partitionDecodeKey(pInfo->pKeyBlock, pGroup->pKey->data,
+                                        pGroup->pKey->size);
+      if (code != TSDB_CODE_SUCCESS) {
+        T_LONG_JMP(pTaskInfo->env, code);
+      }
+      pInfo->residentKeyBytes -= partitionKeyBytes(pGroup);
+      taosMemoryFreeClear(pGroup->pKey);
+    }
     if (pInfo->spill.fragmentIndex < taosArrayGetSize(pGroup->fragments)) {
       int32_t code = partitionReadFragmentBlock(pInfo, pGroup);
       if (code != TSDB_CODE_SUCCESS) {
         T_LONG_JMP(pTaskInfo->env, code);
       }
+      if (pInfo->numPageClasses > 0) {
+        pInfo->orderedRows = 0;
+        return pInfo->binfo.pRes;
+      }
+    }
+
+    if (pInfo->numPageClasses == 0 && pGroup->residentRows > 0) {
+      SSDataBlock* pRes = pInfo->binfo.pRes;
+      pRes->info.rows = TMIN(pGroup->residentRows, pRes->info.capacity);
+      pGroup->residentRows -= pRes->info.rows;
+      pRes->info.id.groupId = pGroup->groupId;
+      pRes->info.dataLoad = 1;
       pInfo->orderedRows = 0;
-      return pInfo->binfo.pRes;
+      return pRes;
     }
 
     if (pInfo->pageIndex < taosArrayGetSize(pGroup->pPageList)) {
@@ -3333,11 +3616,10 @@ static SSDataBlock* partitionLoadNextBlock(SOperatorInfo* pOperator) {
         continue;
       }
 
-      int32_t code = blockDataEnsureCapacity(pInfo->binfo.pRes,
-                                             pClass->rowCapacity);
+      SSDataBlock* pData = partitionPageBlock(pInfo);
+      int32_t code = blockDataEnsureCapacity(pData, pClass->rowCapacity);
       if (code == TSDB_CODE_SUCCESS) {
-        code = blockDataFromPagedBuf(pInfo->binfo.pRes, pPage,
-                                     pClass->rowCapacity);
+        code = blockDataFromPagedBuf(pData, pPage, pClass->rowCapacity);
       }
       releaseBufPage(pClass->pBuf, pPage);
       if (code != TSDB_CODE_SUCCESS) {
@@ -3361,6 +3643,54 @@ static SSDataBlock* partitionLoadNextBlock(SOperatorInfo* pOperator) {
   }
 }
 
+static int32_t partitionRestoreColumns(SPartitionOperatorInfo* pInfo) {
+  SSDataBlock* pRes = pInfo->binfo.pRes;
+  SSDataBlock* pPage = pInfo->pPageBlock;
+  if (pInfo->numPageClasses > 0) {
+    // Both blocks must still own buffers matching their capacity after
+    // the swap. No page data needs to be copied a second time.
+    int32_t capacity = TMAX(pPage->info.capacity, pRes->info.capacity);
+    int32_t code = blockDataEnsureCapacity(pRes, capacity);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    code = blockDataEnsureCapacity(pPage, capacity);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    int32_t numCols = taosArrayGetSize(pPage->pDataBlock);
+    for (int32_t i = 0; i < numCols; ++i) {
+      SColumnInfoData* pSrc = taosArrayGet(pPage->pDataBlock, i);
+      SColumnInfoData* pDst =
+          taosArrayGet(pRes->pDataBlock, pInfo->pPageSlots[i]);
+      SColumnInfoData tmp = *pDst;
+      *pDst = *pSrc;
+      *pSrc = tmp;
+    }
+    pRes->info.rows = pPage->info.rows;
+  }
+
+  SArray* pKeys = pInfo->pKeyBlock->pDataBlock;
+  int32_t numKeys = taosArrayGetSize(pKeys);
+  for (int32_t i = 0; i < numKeys; ++i) {
+    SColumnInfoData* pSrc = taosArrayGet(pKeys, i);
+    SColumnInfoData* pDst =
+        taosArrayGet(pRes->pDataBlock, pInfo->pKeySlots[i].output);
+    bool isNull = colDataIsNull_s(pSrc, 0);
+    char* data = isNull ? NULL : colDataGetData(pSrc, 0);
+    // colDataCopyNItems only updates the bitmap for fixed NULLs. A
+    // downstream serializer still writes every payload byte.
+    if (isNull && !IS_VAR_DATA_TYPE(pDst->info.type)) {
+      memset(pDst->pData, 0, (size_t)pRes->info.rows * pDst->info.bytes);
+    }
+    int32_t code = colDataCopyNItems(pDst, 0, data, pRes->info.rows, isNull);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static SSDataBlock* buildPartitionResult(SOperatorInfo* pOperator) {
   int32_t                 code = TSDB_CODE_SUCCESS;
   int32_t                 lino = 0;
@@ -3372,6 +3702,10 @@ static SSDataBlock* buildPartitionResult(SOperatorInfo* pOperator) {
     SSDataBlock* pBlock = partitionLoadNextBlock(pOperator);
     if (pBlock == NULL || pBlock != pInfo->binfo.pRes) {
       return pBlock;
+    }
+    if (pInfo->pKeyBlock) {
+      code = partitionRestoreColumns(pInfo);
+      QUERY_CHECK_CODE(code, lino, _end);
     }
   } else if (pInfo->pOrderInfoArr == NULL) {
     qError("Exception, remainRows not zero, but pOrderInfoArr is NULL");
@@ -3435,7 +3769,8 @@ static int32_t partitionPrepareOutput(SOperatorInfo* pOperator) {
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
 
-  int32_t code = blockDataEnsureCapacity(pInfo->binfo.pRes, 4096);
+  int32_t code =
+      blockDataEnsureCapacity(pInfo->binfo.pRes, partitionOutputRows(pInfo));
   if (code != TSDB_CODE_SUCCESS) {
     return code;
   }
@@ -3966,6 +4301,10 @@ STATIC_EXCEPT_TEST void destroyPartitionOperatorInfo(void* param) {
   cleanupExprSupp(&pInfo->scalarSup);
   partitionDestroyPageClasses(pInfo);
   partitionFreeSpillResources(&pInfo->spill);
+  blockDataDestroy(pInfo->pKeyBlock);
+  blockDataDestroy(pInfo->pPageBlock);
+  taosMemoryFree(pInfo->pPageSlots);
+  taosMemoryFree(pInfo->pKeySlots);
   taosArrayDestroy(pInfo->pOrderInfoArr);
   blockDataSortFreeScratch(&pInfo->pBlockSortScratch);
   taosMemoryFreeClear(param);
@@ -4007,11 +4346,121 @@ STATIC_EXCEPT_TEST int32_t resetPartitionOperState(SOperatorInfo* pOper) {
   return 0;
 }
 
+static int32_t partitionKeyIndex(const SPartitionOperatorInfo* pInfo,
+                                 const SExprSupp* pExprs, int32_t slot) {
+  if (slot >= pExprs->numOfExprs) {
+    return -1;
+  }
+  const SExprInfo* pExpr = &pExprs->pExprInfo[slot];
+  if (pExpr->pExpr->nodeType != QUERY_NODE_COLUMN) {
+    return -1;
+  }
+  const SColumn* pSrc = pExpr->base.pParam[0].pCol;
+  const SColumnInfoData* pDst =
+      taosArrayGet(pInfo->binfo.pRes->pDataBlock, slot);
+  if (pDst->info.noData || pSrc->type == TSDB_DATA_TYPE_JSON ||
+      IS_STR_DATA_BLOB(pSrc->type) || pSrc->type != pDst->info.type ||
+      pSrc->bytes != pDst->info.bytes) {
+    return -1;
+  }
+  int32_t numKeys = taosArrayGetSize(pInfo->pGroupCols);
+  for (int32_t i = 0; i < numKeys; ++i) {
+    const SColumn* pKey = taosArrayGet(pInfo->pGroupCols, i);
+    if (pKey->slotId == pSrc->slotId && pKey->type == pSrc->type &&
+        pKey->bytes == pSrc->bytes) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static int32_t partitionInitProjection(SPartitionOperatorInfo* pInfo,
+                                       const SExprSupp* pExprs) {
+  if (pInfo->scalarSup.pExprInfo != NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SArray* columns = pInfo->binfo.pRes->pDataBlock;
+  int32_t numCols = taosArrayGetSize(columns);
+  if (numCols < pExprs->numOfExprs) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  int32_t numKeys = 0;
+  int64_t keyBytes = 0;
+  SPartitionPageLayout payload = {0};
+  for (int32_t i = 0; i < numCols; ++i) {
+    const SColumnInfoData* pCol = taosArrayGet(columns, i);
+    if (partitionKeyIndex(pInfo, pExprs, i) >= 0) {
+      keyBytes += (int64_t)pCol->info.bytes + 1;
+      numKeys += 1;
+    } else {
+      partitionAddPageColumn(&payload, pCol);
+    }
+  }
+  if (numKeys == 0 ||
+      (numKeys < numCols && keyBytes < TAOS_COMPACT_KEY_BYTES)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // A one-row partition cannot amortize a key copy unless the first
+  // page shrinks by at least one size class. Key-only output needs no page.
+  if (numKeys < numCols) {
+    int32_t fullSize = 0;
+    int32_t code = partitionGetInitialPageSize(pInfo->binfo.pRes, &fullSize);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    int64_t compact = blockDataGetSerialMetaSize(numCols - numKeys) +
+                      partitionPagedSizeForRows(&payload,
+                                                PARTITION_TARGET_PAGE_ROWS);
+    if (compact > fullSize - PARTITION_MIN_PAGE_SIZE) {
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  int32_t code = createDataBlock(&pInfo->pKeyBlock);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  code = createDataBlock(&pInfo->pPageBlock);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  pInfo->pKeySlots = taosMemoryMalloc(numKeys * sizeof(SPartitionKeySlot));
+  if (!pInfo->pKeySlots) {
+    return terrno;
+  }
+  if (numCols > numKeys) {
+    pInfo->pPageSlots = taosMemoryMalloc((numCols - numKeys) * sizeof(int32_t));
+    if (!pInfo->pPageSlots) {
+      return terrno;
+    }
+  }
+  pInfo->numPageExprs = pExprs->numOfExprs - numKeys;
+  int32_t key = 0;
+  int32_t page = 0;
+  for (int32_t i = 0; i < numCols; ++i) {
+    SColumnInfoData* pCol = taosArrayGet(columns, i);
+    int32_t index = partitionKeyIndex(pInfo, pExprs, i);
+    if (index >= 0) {
+      pInfo->pKeySlots[key++] = (SPartitionKeySlot){index, i};
+      code = blockDataAppendColInfo(pInfo->pKeyBlock, pCol);
+    } else {
+      pInfo->pPageSlots[page++] = i;
+      code = blockDataAppendColInfo(pInfo->pPageBlock, pCol);
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+  return blockDataEnsureCapacity(pInfo->pKeyBlock, 1);
+}
+
 static int32_t partitionInitPageClasses(SPartitionOperatorInfo* pInfo,
                                         int32_t basePageSize,
                                         const char* id) {
   int32_t maxPageSize = TMAX(basePageSize, PARTITION_MAX_PAGE_SIZE);
   int32_t pageSize = basePageSize;
+  SSDataBlock* pPage = partitionPageBlock(pInfo);
 
   while (pInfo->numPageClasses < PARTITION_MAX_PAGE_CLASSES) {
     int32_t classIndex = pInfo->numPageClasses;
@@ -4029,16 +4478,18 @@ static int32_t partitionInitPageClasses(SPartitionOperatorInfo* pInfo,
 
     pClass->pageSize = pageSize;
     pClass->rowCapacity = getPartitionPageRowCapacity(
-        pInfo->binfo.pRes, pageSize,
-        blockDataGetSerialMetaSize(
-            taosArrayGetSize(pInfo->binfo.pRes->pDataBlock)));
+        pPage, pageSize,
+        blockDataGetSerialMetaSize(taosArrayGetSize(pPage->pDataBlock)));
     if (pClass->rowCapacity <= 0) {
       return pClass->rowCapacity < 0
                  ? terrno
                  : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
     }
-    pClass->columnOffset =
-        setupColumnOffset(pInfo->binfo.pRes, pClass->rowCapacity);
+    if (pInfo->pKeyBlock) {
+      pClass->rowCapacity =
+          TMIN(pClass->rowCapacity, partitionOutputRows(pInfo));
+    }
+    pClass->columnOffset = setupColumnOffset(pPage, pClass->rowCapacity);
     if (pClass->columnOffset == NULL) {
       return terrno;
     }
@@ -4108,8 +4559,7 @@ int32_t createPartitionOperatorInfo(SOperatorInfo* downstream, SPartitionPhysiNo
     QUERY_CHECK_CODE(code, lino, _error);
   }
 
-  _hash_fn_t hashFn = taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY);
-  pInfo->pGroupSet = taosHashInit(100, hashFn, false, HASH_NO_LOCK);
+  pInfo->pGroupSet = taosHashInit(100, taosCompactKeyHash, false, HASH_NO_LOCK);
   if (pInfo->pGroupSet == NULL) {
     goto _error;
   }
@@ -4118,10 +4568,8 @@ int32_t createPartitionOperatorInfo(SOperatorInfo* downstream, SPartitionPhysiNo
   pInfo->binfo.pRes = createDataBlockFromDescNode(pPartNode->node.pOutputDataBlockDesc);
   QUERY_CHECK_NULL(pInfo->binfo.pRes, code, lino, _error, terrno);
   blockDataGetRowSize(pInfo->binfo.pRes);
-  code = partitionGetInitialPageSize(pInfo->binfo.pRes, &pageSize);
-  if (code != TSDB_CODE_SUCCESS) {
-    goto _error;
-  }
+  code = partitionInitProjection(pInfo, &pOperator->exprSupp);
+  QUERY_CHECK_CODE(code, lino, _error);
 
   if (!osTempSpaceAvailable()) {
     terrno = TSDB_CODE_NO_DISKSPACE;
@@ -4129,9 +4577,12 @@ int32_t createPartitionOperatorInfo(SOperatorInfo* downstream, SPartitionPhysiNo
     goto _error;
   }
 
-  code = partitionInitPageClasses(pInfo, pageSize, pTaskInfo->id.str);
-  if (code != TSDB_CODE_SUCCESS) {
-    goto _error;
+  SSDataBlock* pPage = partitionPageBlock(pInfo);
+  if (!pInfo->pKeyBlock || taosArrayGetSize(pPage->pDataBlock) > 0) {
+    code = partitionGetInitialPageSize(pPage, &pageSize);
+    QUERY_CHECK_CODE(code, lino, _error);
+    code = partitionInitPageClasses(pInfo, pageSize, pTaskInfo->id.str);
+    QUERY_CHECK_CODE(code, lino, _error);
   }
 
   code = initGroupOptrInfo(&pInfo->pGroupColVals, &pInfo->groupKeyLen, &pInfo->keyBuf, pInfo->pGroupCols);

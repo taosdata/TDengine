@@ -42,15 +42,12 @@ typedef struct SSpillPartition {
 } SSpillPartition;
 
 struct SSpillDistinctSet {
-  int8_t         type;
-  int32_t        valueBytes;   // fixed width, or declared max for var types
-  bool           isVarType;
+  _hash_fn_t     hashFp;
   int64_t        memThreshold;  // resident byte budget before spilling
   int32_t        pageSize;
   char*          id;
 
   SSHashObj*     pHash;    // resident membership; released on spill
-  int64_t        entryBytes;  // key+data bytes in pHash, which tSimpleHashGetMemSize() omits
   bool           spilled;
   bool           finalized;
   SDiskbasedBuf* pBuf;
@@ -70,9 +67,10 @@ static uint32_t spillDistinctPartitionOf(const char* pData, int32_t len) {
   return spillDistinctPartitionAt(pData, len, 0);
 }
 
-int32_t spillDistinctSetCreateWithBuf(SSpillDistinctSet** ppSet, int8_t type, int32_t valueBytes,
-                                      int64_t memThreshold, bool perResultRow, const char* id,
-                                      SDiskbasedBuf** ppSharedBuf) {
+static int32_t createDistinctSet(SSpillDistinctSet** ppSet, int8_t type,
+                                 int32_t valueBytes, int64_t memThreshold,
+                                 bool perResultRow, const char* id,
+                                 SDiskbasedBuf** ppSharedBuf, bool compact) {
   if (ppSet == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
@@ -103,9 +101,10 @@ int32_t spillDistinctSetCreateWithBuf(SSpillDistinctSet** ppSet, int8_t type, in
     return terrno;
   }
 
-  pSet->type = type;
-  pSet->valueBytes = valueBytes;
-  pSet->isVarType = IS_VAR_DATA_TYPE(type);
+  pSet->hashFp = compact ? taosCompactKeyHash : MurmurHash3_32;
+  if (compact) {
+    valueBytes = TMIN(valueBytes, TAOS_COMPACT_KEY_BYTES);
+  }
   pSet->memThreshold =
       (memThreshold > 0) ? memThreshold : (int64_t)tsPQSortMemThreshold * 1024 * 1024;
   pSet->id = (id != NULL) ? taosStrdup(id) : taosStrdup("distinct");
@@ -137,7 +136,7 @@ int32_t spillDistinctSetCreateWithBuf(SSpillDistinctSet** ppSet, int8_t type, in
     return TSDB_CODE_INVALID_PARA;
   }
 
-  pSet->pHash = tSimpleHashInit(64, MurmurHash3_32);
+  pSet->pHash = tSimpleHashInit(64, pSet->hashFp);
   if (pSet->pHash == NULL) {
     taosMemoryFree(pSet->id);
     taosMemoryFree(pSet);
@@ -150,6 +149,22 @@ int32_t spillDistinctSetCreateWithBuf(SSpillDistinctSet** ppSet, int8_t type, in
 
   *ppSet = pSet;
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t spillDistinctSetCreateWithBuf(SSpillDistinctSet** ppSet, int8_t type,
+                                      int32_t valueBytes, int64_t memThreshold,
+                                      bool perResultRow, const char* id,
+                                      SDiskbasedBuf** ppSharedBuf) {
+  return createDistinctSet(ppSet, type, valueBytes, memThreshold, perResultRow,
+                           id, ppSharedBuf, false);
+}
+
+int32_t spillDistinctCountSetCreate(SSpillDistinctSet** ppSet, int8_t type,
+                                    int32_t valueBytes, int64_t memThreshold,
+                                    bool perResultRow,
+                                    SDiskbasedBuf** ppSharedBuf) {
+  return createDistinctSet(ppSet, type, valueBytes, memThreshold, perResultRow,
+                           "countDistinct", ppSharedBuf, true);
 }
 
 int32_t spillDistinctSetCreate(SSpillDistinctSet** ppSet, int8_t type, int32_t valueBytes,
@@ -332,9 +347,13 @@ static int32_t spillDistinctSpillResident(SSpillDistinctSet* pSet) {
 
   tSimpleHashCleanup(pSet->pHash);
   pSet->pHash = NULL;
-  pSet->entryBytes = 0;
   pSet->spilled = true;
   return TSDB_CODE_SUCCESS;
+}
+
+static int64_t distinctHashBytes(const SSHashObj* hash) {
+  return (int64_t)tSimpleHashGetMemSize(hash) +
+         (int64_t)tSimpleHashGetPayloadSize(hash);
 }
 
 int32_t spillDistinctSetAdd(SSpillDistinctSet* pSet, const char* pData, int32_t len, bool* pIsNew) {
@@ -350,26 +369,18 @@ int32_t spillDistinctSetAdd(SSpillDistinctSet* pSet, const char* pData, int32_t 
     return spillDistinctWriteValue(pSet, pData, len);
   }
 
-  if (tSimpleHashGet(pSet->pHash, pData, len) != NULL) {
-    return TSDB_CODE_SUCCESS;  // duplicate, *pIsNew stays false
-  }
-
-  int32_t dummy = 0;
-  int32_t code = tSimpleHashPut(pSet->pHash, pData, len, &dummy, sizeof(dummy));
-  if (code != TSDB_CODE_SUCCESS) {
+  const void* stored = NULL;
+  bool        inserted = false;
+  int32_t code = tSimpleHashGetOrPutKey(pSet->pHash, pData, len, &stored,
+                                        &inserted);
+  if (code != TSDB_CODE_SUCCESS || !inserted) {
     return code;
   }
   if (pIsNew != NULL) {
     *pIsNew = true;
   }
 
-  // Account for both halves of the hash's footprint. tSimpleHashGetMemSize() reports buckets, the
-  // fixed SHNode header and the hash object, but doCreateHashNode() allocates
-  // sizeof(SHNode) + keyLen + dataLen -- so the key bytes and the 4-byte payload are missing from
-  // its total. On wide VARCHAR/NCHAR that omission dominates, and the set would grow far past the
-  // budget before spilling. Add the per-entry payload we know we stored.
-  pSet->entryBytes += len + (int64_t)sizeof(int32_t);
-  if ((int64_t)tSimpleHashGetMemSize(pSet->pHash) + pSet->entryBytes > pSet->memThreshold) {
+  if (distinctHashBytes(pSet->pHash) > pSet->memThreshold) {
     return spillDistinctSpillResident(pSet);
   }
   return TSDB_CODE_SUCCESS;
@@ -384,17 +395,15 @@ int32_t spillDistinctSetAdd(SSpillDistinctSet* pSet, const char* pData, int32_t 
 // the bounded hash, which continues to suppress duplicates for the rest of the scan, and only
 // not-yet-seen values are pushed down.
 //
-// depth selects which 6-bit slice of the hash splits the data, so equal values always land in the
-// same sub-partition and per-partition dedup stays exact. At SPILL_DISTINCT_MAX_DEPTH the hash bits
-// are exhausted; the leaf is dedup'd in memory rather than rejected, preserving correctness for
-// high-cardinality skew at the cost of a bounded-depth memory spike.
+// Each level uses a different 3-bit slice. Fail if the last level also
+// exceeds its budget.
 static int32_t spillDistinctFinalizePartition(SSpillDistinctSet* pSet, SSpillPartition* pPart,
                                               int32_t depth, FSpillDistinctValueFn fn, void* param) {
   if (pPart->pPageIdList == NULL || taosArrayGetSize(pPart->pPageIdList) == 0) {
     return TSDB_CODE_SUCCESS;
   }
 
-  SSHashObj* pSeen = tSimpleHashInit(64, MurmurHash3_32);
+  SSHashObj* pSeen = tSimpleHashInit(64, pSet->hashFp);
   if (pSeen == NULL) {
     return terrno;
   }
@@ -404,7 +413,6 @@ static int32_t spillDistinctFinalizePartition(SSpillDistinctSet* pSet, SSpillPar
   // Scratch space for relocating a value out of its page before the write may evict that page.
   // Sized to the widest record a page can hold, which bounds any value the set accepted.
   char*            pScratch = NULL;
-  int64_t          seenBytes = 0;  // key+data bytes held in pSeen, omitted by tSimpleHashGetMemSize
   int64_t          hashThreshold = pSet->memThreshold;
   int32_t          scratchCap = pSet->pageSize - (int32_t)sizeof(SFilePage) - (int32_t)sizeof(int32_t);
   bool             overflowed = false;
@@ -442,22 +450,16 @@ static int32_t spillDistinctFinalizePartition(SSpillDistinctSet* pSet, SSpillPar
       char* pValue = pPage->data + offset;
       offset += len;
 
-      // Already emitted at this level: suppressed regardless of whether we have overflowed.
-      if (tSimpleHashGet(pSeen, pValue, len) != NULL) {
-        continue;
-      }
-
       if (!overflowed) {
-        int32_t dummy = 0;
-        code = tSimpleHashPut(pSeen, pValue, len, &dummy, sizeof(dummy));
+        const void* stored = NULL;
+        bool        inserted = false;
+        code = tSimpleHashGetOrPutKey(pSeen, pValue, len, &stored, &inserted);
         if (code != TSDB_CODE_SUCCESS) break;
+        if (!inserted) continue;
         code = fn(param, pValue, len);
         if (code != TSDB_CODE_SUCCESS) break;
 
-        // Same accounting caveat as the resident phase: add the key/data bytes that
-        // tSimpleHashGetMemSize() leaves out, or a wide-value partition blows the budget unnoticed.
-        seenBytes += len + (int64_t)sizeof(int32_t);
-        if ((int64_t)tSimpleHashGetMemSize(pSeen) + seenBytes > hashThreshold) {
+        if (distinctHashBytes(pSeen) > hashThreshold) {
           if (depth + 1 < SPILL_DISTINCT_MAX_DEPTH) {
             overflowed = true;
           } else {
@@ -470,7 +472,8 @@ static int32_t spillDistinctFinalizePartition(SSpillDistinctSet* pSet, SSpillPar
         continue;
       }
 
-      // Past the budget: push the value down to the next level instead of growing the hash.
+      // Freeze the set once full. Only unseen keys go to the next level.
+      if (tSimpleHashGet(pSeen, pValue, len) != NULL) continue;
       if (pSubParts == NULL) {
         pSubParts = taosMemoryCalloc(SPILL_DISTINCT_NUM_PARTITIONS, sizeof(SSpillPartition));
         if (pSubParts == NULL) {

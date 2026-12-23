@@ -628,7 +628,8 @@ TEST(StreamReaderTest, InfluxDemuxGrowsDestinationBlocksGeometrically) {
   ASSERT_EQ(tSimpleHashPut(reader.pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry)),
             TSDB_CODE_SUCCESS);
   const char *tagKey = "host=a";
-  ASSERT_EQ(tSimpleHashPut(reader.pTagsetIndex, tagKey, (int32_t)strlen(tagKey), &uid, sizeof(uid)),
+  ASSERT_EQ(tSimpleHashPut(reader.pTagsetIndex, tagKey, strlen(tagKey) + 1,
+                           &uid, sizeof(uid)),
             TSDB_CODE_SUCCESS);
   SSTriggerExtPullReq request = {};
   request.pUidWindow = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
@@ -701,7 +702,8 @@ TEST(StreamReaderTest, InfluxDemuxKeepsSparsePerUidCapacityBounded) {
               TSDB_CODE_SUCCESS);
     char tagKey[16] = {0};
     snprintf(tagKey, sizeof(tagKey), "host=%c", static_cast<int>('a' + uid - 1));
-    ASSERT_EQ(tSimpleHashPut(reader.pTagsetIndex, tagKey, (int32_t)strlen(tagKey), &uid, sizeof(uid)),
+    ASSERT_EQ(tSimpleHashPut(reader.pTagsetIndex, tagKey, strlen(tagKey) + 1,
+                             &uid, sizeof(uid)),
               TSDB_CODE_SUCCESS);
   }
 

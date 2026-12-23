@@ -216,6 +216,7 @@ typedef struct SHJoinOperatorInfo {
   // Owns variable keys referenced by unmatched row pages until group cleanup.
   SSHashObj*       pUnmatchedVarKeys;
   bool             keyHashBuilt;
+  bool             compactKeys;
   bool                  multiGroupJoin;
   SBlockID              probeId;
   bool                  probeIdSet;
@@ -240,6 +241,18 @@ typedef struct SHJoinOperatorInfo {
   hJoinBuildFp     buildFp;
   hJoinProbeEndFp  probeEndFp;
 } SHJoinOperatorInfo;
+
+// The original key and column offsets remain live for probe-side output.
+static FORCE_INLINE int32_t hJoinIndexKey(const SHJoinOperatorInfo* join,
+                                         const SHJoinTableCtx* table,
+                                         size_t len, SCompactHashKey* key) {
+  if (join->compactKeys) {
+    return taosEncodeHashKey(table->keyData, len, 0, key);
+  }
+  key->data = table->keyData;
+  key->len = len;
+  return TSDB_CODE_SUCCESS;
+}
 
 #define IS_HASH_JOIN_KEY_COL(_keyIdx) ((_keyIdx) >= 0)
 

@@ -71,6 +71,12 @@ int32_t tSimpleHashPrint(const SSHashObj *pHashObj);
 int32_t tSimpleHashPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
                        const void *data, size_t dataLen);
 
+// Only copy data on insertion. The returned value and its key remain valid
+// across resizes until the entry is removed or the table cleared or freed.
+int32_t tSimpleHashGetOrPut(SSHashObj *hash, const void *key, size_t keyLen,
+                            const void *data, size_t dataLen, void **storedData,
+                            bool *inserted);
+
 // The stored key remains valid across resizes until removal or cleanup.
 int32_t tSimpleHashGetOrPutKey(SSHashObj *pHashObj, const void *key,
                                size_t keyLen, const void **storedKey,
@@ -118,12 +124,11 @@ void tSimpleHashClear(SSHashObj *pHashObj);
  */
 void tSimpleHashCleanup(SSHashObj *pHashObj);
 
-/**
- * Get the hash table size
- * @param pHashObj
- * @return
- */
+// Table, buckets, node headers and extended length prefixes only.
 size_t tSimpleHashGetMemSize(const SSHashObj *pHashObj);
+
+// Allocated key and value bytes. A shorter update retains the old capacity.
+size_t tSimpleHashGetPayloadSize(const SSHashObj *pHashObj);
 
 #pragma pack(push, 4)
 typedef struct SHNode {
@@ -157,6 +162,11 @@ static FORCE_INLINE SHNodeLengths tSimpleHashNodeLengths(const SHNode *node) {
     memcpy(&lengths, (const char *)node - sizeof(lengths), sizeof(lengths));
   }
   return lengths;
+}
+
+static FORCE_INLINE size_t tSimpleHashGetDataLen(const void *data) {
+  const char *header = (const char *)data - offsetof(SHNode, data);
+  return (size_t)tSimpleHashNodeLengths((const SHNode *)header).dataLen;
 }
 
 /**

@@ -23,14 +23,14 @@ taos> SELECT tail(val, 2) FROM t_base;
            40 |
            20 |
 
-taos> SELECT unique(val) FROM t_base;
+taos> SELECT unique(val) FROM t_base ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT last(val) FROM (SELECT * FROM t_base ORDER BY ts DESC);
   last(val)  |
@@ -53,14 +53,14 @@ taos> SELECT tail(val, 2) FROM (SELECT * FROM t_base ORDER BY ts DESC);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY ts DESC);
+taos> SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY ts DESC) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT last(val) FROM (SELECT * FROM t_base ORDER BY val);
   last(val)  |
@@ -83,14 +83,14 @@ taos> SELECT tail(val, 2) FROM (SELECT * FROM t_base ORDER BY val);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY val);
+taos> SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY val) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT last(val) FROM (SELECT * FROM t_base ORDER BY t2);
   last(val)  |
@@ -113,14 +113,14 @@ taos> SELECT tail(val, 2) FROM (SELECT * FROM t_base ORDER BY t2);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY t2);
+taos> SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY t2) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT last(val) FROM t_dup;
   last(val)  |
@@ -143,14 +143,14 @@ taos> SELECT tail(val, 2) FROM t_dup;
            30 |
            25 |
 
-taos> SELECT unique(val) FROM t_dup;
+taos> SELECT unique(val) FROM t_dup ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          20 |
-          25 |
           10 |
           15 |
+          20 |
+          25 |
+          30 |
 
 taos> SELECT last(val) FROM (SELECT event_time, val, st FROM t_event);
   last(val)  |
@@ -173,14 +173,14 @@ taos> SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event);
+taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT elapsed(ts, 1s) FROM t_base;
       elapsed(ts, 1s)      |

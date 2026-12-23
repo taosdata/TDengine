@@ -107,10 +107,59 @@ TEST_F(SimpleHashTest, InternedKeysSurviveCollisionsAndResize) {
                                   &inserted), 0);
   EXPECT_FALSE(inserted);
   EXPECT_EQ(stored, second);
+  EXPECT_EQ(tSimpleHashGetPayloadSize(table), key.size() * 2 + 3);
   ASSERT_EQ(tSimpleHashRemove(table, key.data(), key.size()), 0);
+  EXPECT_EQ(tSimpleHashGetPayloadSize(table), key.size() + 3);
   key.back() = 'a';
   EXPECT_EQ(tSimpleHashGet(table, key.data(), key.size()), first);
   EXPECT_EQ(tSimpleHashGetSize(table), 4);
+}
+
+TEST_F(SimpleHashTest, GetOrPutKeepsExistingValueAndKey) {
+  const char key[] = "site=a";
+  uint64_t   uid = 17;
+  void      *value = nullptr;
+  bool       inserted = false;
+  ASSERT_EQ(0, tSimpleHashGetOrPut(table, key, sizeof(key), &uid, sizeof(uid),
+                                    &value, &inserted));
+  ASSERT_TRUE(inserted);
+  ASSERT_NE(nullptr, value);
+  size_t len = 0;
+  auto *stored = tSimpleHashGetKey(value, &len);
+  ASSERT_EQ(sizeof(key), len);
+  EXPECT_EQ(0, memcmp(key, stored, len));
+
+  for (int i = 0; i < 64; ++i) {
+    ASSERT_EQ(0, tSimpleHashPut(table, &i, sizeof(i), &i, sizeof(i)));
+  }
+  void *again = nullptr;
+  uid = 42;
+  ASSERT_EQ(0, tSimpleHashGetOrPut(table, key, sizeof(key), &uid, sizeof(uid),
+                                    &again, &inserted));
+  ASSERT_FALSE(inserted);
+  ASSERT_EQ(value, again);
+  EXPECT_EQ(stored, tSimpleHashGetKey(again, nullptr));
+  EXPECT_EQ(17u, *static_cast<uint64_t *>(again));
+  EXPECT_EQ(0, tSimpleHashPut(table, key, sizeof(key), &uid, sizeof(uid)));
+  EXPECT_EQ(uid, *static_cast<uint64_t *>(again));
+}
+
+TEST_F(SimpleHashTest, GetOrPutRejectsInsufficientValueSpace) {
+  const char *keys[] = {"empty", "short"};
+  const void *stored = nullptr;
+  uint64_t    uid = 42;
+  bool        inserted = false;
+  ASSERT_EQ(0, tSimpleHashGetOrPutKey(table, keys[0], 5, &stored, &inserted));
+  ASSERT_EQ(0, tSimpleHashPut(table, keys[1], 5, &uid, sizeof(uint32_t)));
+  for (const char *key : keys) {
+    void *value = nullptr;
+    EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+              tSimpleHashGetOrPut(table, key, 5, &uid, sizeof(uid), &value,
+                                  &inserted));
+    EXPECT_FALSE(inserted);
+    EXPECT_EQ(nullptr, value);
+    EXPECT_NE(nullptr, tSimpleHashGet(table, key, 5));
+  }
 }
 
 TEST_F(SimpleHashTest, UpdatesPreserveTheStoredValueCapacity) {
@@ -128,6 +177,7 @@ TEST_F(SimpleHashTest, UpdatesPreserveTheStoredValueCapacity) {
   EXPECT_EQ(memcmp(data, "abcd", 4), 0);
   ASSERT_EQ(tSimpleHashPut(table, key.data(), key.size(), "xy", 2), 0);
   EXPECT_EQ(memcmp(data, "xycd", 4), 0);
+  EXPECT_EQ(tSimpleHashGetPayloadSize(table), key.size() + 4);
   ASSERT_EQ(tSimpleHashPut(table, key.data(), key.size(), "wxyz", 4), 0);
   EXPECT_EQ(memcmp(data, "wxyz", 4), 0);
   EXPECT_EQ(tSimpleHashGetSize(table), 1);
@@ -156,10 +206,43 @@ TEST_F(SimpleHashTest, ValueOffsetsAndPrefixAccounting) {
     size_t prefix = key.size() == 3 ? 0 : sizeof(SHNodeLengths);
     EXPECT_EQ(tSimpleHashGetMemSize(table), emptySize + sizeof(SHNode) +
                                                 prefix);
+    EXPECT_EQ(tSimpleHashGetPayloadSize(table), key.size() + value.size());
     tSimpleHashClear(table);
     EXPECT_EQ(tSimpleHashGetMemSize(table), emptySize);
+    EXPECT_EQ(tSimpleHashGetPayloadSize(table), 0u);
   }
   EXPECT_EQ(freedValues, 4);
+}
+
+TEST_F(SimpleHashTest, IterateRemoveCommonPrefixInEitherOrder) {
+  const char key[] = "abcpefghijklmnop";
+  for (size_t first : {15u, 16u}) {
+    for (size_t remove : {15u, 16u}) {
+      SCOPED_TRACE(first);
+      SCOPED_TRACE(remove);
+      tSimpleHashClear(table);
+      for (size_t len : {first, 31 - first}) {
+        ASSERT_EQ(tSimpleHashPut(table, key, len, &len, sizeof(len)), 0);
+      }
+      int32_t slot = 0;
+      int visited = 0;
+      void *row = nullptr;
+      while ((row = tSimpleHashIterate(table, row, &slot))) {
+        ASSERT_LT(visited++, 2);
+        size_t len = 0;
+        void *stored = tSimpleHashGetKey(row, &len);
+        if (len == remove) {
+          ASSERT_EQ(tSimpleHashIterateRemove(table, stored, len, &row, &slot),
+                    0);
+        }
+      }
+      EXPECT_EQ(visited, 2);
+      EXPECT_EQ(tSimpleHashGetSize(table), 1);
+      EXPECT_EQ(tSimpleHashGetPayloadSize(table), 31 - remove + sizeof(size_t));
+      EXPECT_EQ(tSimpleHashGet(table, key, remove), nullptr);
+      EXPECT_NE(tSimpleHashGet(table, key, 31 - remove), nullptr);
+    }
+  }
 }
 
 TEST_F(SimpleHashTest, IterationRemovesOnlyTheMatchingLength) {

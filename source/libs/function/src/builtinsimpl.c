@@ -33,6 +33,7 @@
 #include "tdigest.h"
 #include "tfunctionInt.h"
 #include "tglobal.h"
+#include "thash.h"
 #include "thistogram.h"
 #include "tpercentile.h"
 #include "spillDistinctSet.h"
@@ -836,9 +837,10 @@ static int32_t countDistinctRows(SqlFunctionCtx* pCtx) {
   if (pState->pSet == NULL) {
     // One set per result row, so keep pages small when the query has windows or groups.
     int64_t threshold = pCtx->hasWindowOrGroup ? DISTINCT_PER_ROW_MEM_THRESHOLD : 0;
-    int32_t code = spillDistinctSetCreateWithBuf(&pState->pSet, pCol->info.type, pCol->info.bytes,
-                                                 threshold, pCtx->hasWindowOrGroup,
-                                                 "countDistinct", &pCtx->pDistinctBuf);
+    int32_t code = spillDistinctCountSetCreate(&pState->pSet, pCol->info.type,
+                                               pCol->info.bytes, threshold,
+                                               pCtx->hasWindowOrGroup,
+                                               &pCtx->pDistinctBuf);
     if (code != TSDB_CODE_SUCCESS) {
       return code;
     }
@@ -853,7 +855,12 @@ static int32_t countDistinctRows(SqlFunctionCtx* pCtx) {
     char*   pData = colDataGetData(pCol, i);
     int32_t keyLen = distinctKeyLen(pCol, pData);
     bool    isNew = false;
-    int32_t code = spillDistinctSetAdd(pState->pSet, pData, keyLen, &isNew);
+    SCompactHashKey key;
+    int32_t code = taosEncodeHashKey(pData, keyLen, 0, &key);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = spillDistinctSetAdd(pState->pSet, key.data, (int32_t)key.len,
+                                 &isNew);
+    }
     if (code != TSDB_CODE_SUCCESS) {
       spillDistinctSetDestroy(pState->pSet);
       pState->pSet = NULL;
@@ -10163,9 +10170,9 @@ int32_t modeFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResInfo) {
   pInfo->colType = pCtx->resDataInfo.type;
   pInfo->colBytes = pCtx->resDataInfo.bytes;
   if (pInfo->pHash != NULL) {
-    taosHashClear(pInfo->pHash);
+    tSimpleHashClear(pInfo->pHash);
   } else {
-    pInfo->pHash = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
+    pInfo->pHash = tSimpleHashInit(64, taosCompactKeyHash);
     if (NULL == pInfo->pHash) {
       return terrno;
     }
@@ -10181,7 +10188,7 @@ int32_t modeFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResInfo) {
 }
 
 static void modeFunctionCleanup(SModeInfo* pInfo) {
-  taosHashCleanup(pInfo->pHash);
+  tSimpleHashCleanup(pInfo->pHash);
   pInfo->pHash = NULL;
   pInfo->buf = NULL;  // scratch is part of the interbuf, nothing to free
 }
@@ -10232,38 +10239,25 @@ static int32_t doModeAdd(SModeInfo* pInfo, int32_t rowIndex, SqlFunctionCtx* pCt
     hashKeyBytes = pInfo->colBytes;
   }
 
-  SModeItem* pHashItem = (SModeItem*)taosHashGet(pInfo->pHash, data, hashKeyBytes);
-  if (pHashItem == NULL) {
-    int32_t   size = sizeof(SModeItem);
-    SModeItem item = {0};
-
-    item.count += 1;
-    code = saveModeTupleData(pCtx, data, pInfo, &item.dataPos);
-    if (code != TSDB_CODE_SUCCESS) {
-      return code;
-    }
-
+  // Only the index is compact. Output still reads the original tuple.
+  SCompactHashKey key;
+  TAOS_CHECK_RETURN(taosEncodeHashKey(data, hashKeyBytes, 0, &key));
+  SModeItem initial = {0};
+  void*     stored = NULL;
+  bool      inserted = false;
+  code = tSimpleHashGetOrPut(pInfo->pHash, key.data, key.len, &initial,
+                             sizeof(initial), &stored, &inserted);
+  TAOS_CHECK_RETURN(code);
+  SModeItem* item = stored;
+  ++item->count;
+  if (inserted) {
+    TAOS_CHECK_RETURN(saveModeTupleData(pCtx, data, pInfo, &item->dataPos));
     if (pCtx->subsidiaries.num > 0) {
-      code = saveTupleData(pCtx, rowIndex, pCtx->pSrcBlock, &item.tuplePos);
-      if (code != TSDB_CODE_SUCCESS) {
-        return code;
-      }
+      code = saveTupleData(pCtx, rowIndex, pCtx->pSrcBlock, &item->tuplePos);
     }
-
-    code = taosHashPut(pInfo->pHash, data, hashKeyBytes, &item, sizeof(SModeItem));
-    if (code != TSDB_CODE_SUCCESS) {
-      return code;
-    }
-  } else {
-    pHashItem->count += 1;
-    if (pCtx->subsidiaries.num > 0) {
-      code = updateTupleData(pCtx, rowIndex, pCtx->pSrcBlock, &pHashItem->tuplePos);
-      if (code != TSDB_CODE_SUCCESS) {
-        return code;
-      }
-    }
+  } else if (pCtx->subsidiaries.num > 0) {
+    code = updateTupleData(pCtx, rowIndex, pCtx->pSrcBlock, &item->tuplePos);
   }
-
   return code;
 }
 
@@ -10321,16 +10315,14 @@ int32_t modeFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
   STuplePos resDataPos, resTuplePos;
   int32_t   maxCount = 0;
 
-  void* pIter = taosHashIterate(pInfo->pHash, NULL);
-  while (pIter != NULL) {
-    SModeItem* pItem = (SModeItem*)pIter;
+  int32_t    iter = 0;
+  SModeItem* pItem = NULL;
+  while ((pItem = tSimpleHashIterate(pInfo->pHash, pItem, &iter)) != NULL) {
     if (pItem->count >= maxCount) {
       maxCount = pItem->count;
       resDataPos = pItem->dataPos;
       resTuplePos = pItem->tuplePos;
     }
-
-    pIter = taosHashIterate(pInfo->pHash, pIter);
   }
 
   if (maxCount != 0) {
