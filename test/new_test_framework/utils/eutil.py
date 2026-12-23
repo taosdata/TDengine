@@ -26,7 +26,6 @@ import datetime
 import psutil
 import glob
 import re
-import shutil
 import subprocess
 import signal
 from pathlib import Path
@@ -60,31 +59,33 @@ def signal_test_process(proc, interrupt=False):
         os.killpg(os.getpgid(proc.pid), signal.SIGINT if interrupt else signal.SIGKILL)
 
 
-def build_windows_test_program(source, name, build_dir):
-    source = Path(source).resolve()
-    community_dir = next((parent for parent in source.parents
-                          if (parent / 'include' / 'client' / 'taos.h').is_file()), None)
-    if community_dir is None:
-        raise RuntimeError(f'Cannot locate the community SDK headers for {source}')
-    bin_dir = Path(build_dir) / 'build' / 'bin'
-    destination = bin_dir / (name + '.exe')
-    compiler = shutil.which('gcc')
-    if compiler is None:
-        raise RuntimeError('Windows test helper requires gcc from the CI MSYS2 toolchain')
-    command = [compiler, '-DWINDOWS', '-o', str(destination), str(source),
-               '-I' + str(community_dir / 'include' / 'client'),
-               '-I' + str(community_dir / 'include' / 'util'),
-               str(bin_dir / 'taos.dll')]
-    compiler_env = os.environ.copy()
-    # GCC subprocesses must load their toolchain DLLs before application DLLs
-    # from build/bin, which the test runner puts first on PATH.
-    compiler_env['PATH'] = str(Path(compiler).parent) + os.pathsep + compiler_env.get('PATH', '')
-    result = subprocess.run(command, capture_output=True, text=True, errors='replace',
-                            timeout=120, env=compiler_env)
-    if result.returncode:
-        raise RuntimeError(f'Failed to compile {name} (exit {result.returncode}): '
-                           f'{subprocess.list2cmdline(command)}\n{result.stdout}\n{result.stderr}')
-    return str(destination)
+def find_built_test_program(name, build_dir=None):
+    filename = name + ('.exe' if os.name == 'nt' else '')
+    candidates = []
+    bin_path = os.environ.get('TAOS_BIN_PATH')
+    if bin_path:
+        candidates.append(Path(bin_path) / filename)
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+
+    if build_dir is None:
+        from .common import tdCom
+        build_dir = tdCom.getBuildPath()
+    if build_dir:
+        candidate = Path(build_dir) / 'build' / 'bin' / filename
+        candidates.append(candidate)
+        if candidate.is_file():
+            return str(candidate)
+
+    searched = ', '.join(str(candidate) for candidate in candidates)
+    if not searched:
+        searched = 'TAOS_BIN_PATH (unset) and repository-local build/bin'
+    raise RuntimeError(
+        f'{filename} was not found in the BUILD_TEST cmake output; searched: {searched}. '
+        'Set TAOS_BIN_PATH to the directory containing the BUILD_TEST binaries or '
+        'build with -DBUILD_TEST=ON.')
 
 # cpu frequent as random
 def cpuRand(max):
