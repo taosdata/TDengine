@@ -16488,6 +16488,28 @@ TEST_F(StreamNestedRealtimeTest, NestedInputMissingTaskRetriesRoute) {
   EXPECT_EQ(2U, harness.nestedAttemptCountFor(0, generation));
 }
 
+TEST_F(StreamNestedRealtimeTest, NestedInputMissingTaskUsesVnodeRecoveryWindow) {
+  NestedRouteRuntimeFixture harness;
+  ASSERT_TRUE(harness.deployNestedVirtualPair());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startThroughPublicExecute());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.driveUntilNestedAttempts(2));
+
+  CapturedPullAttempt* pAttempt = harness.findNestedAttempt(0);
+  ASSERT_NE(nullptr, pAttempt);
+  const uint64_t generation = pAttempt->route.generation;
+
+  for (uint32_t attempt = 0; attempt < STREAM_PULL_READER_RECOVERY_RETRY_LIMIT; ++attempt) {
+    ASSERT_NE(nullptr, pAttempt);
+    EXPECT_EQ(TSDB_CODE_SUCCESS, harness.respondError(*pAttempt, TSDB_CODE_STREAM_TASK_NOT_EXIST));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedRealtimeStart());
+    pAttempt = harness.findNestedAttempt(0, generation);
+  }
+
+  ASSERT_NE(nullptr, pAttempt);
+  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, harness.respondError(*pAttempt, TSDB_CODE_STREAM_TASK_NOT_EXIST));
+  EXPECT_EQ(nullptr, harness.findNestedAttempt(0, generation));
+}
+
 enum class NestedHistoryPlan {
   SessionCount,
   SessionUnitCount,
@@ -50088,7 +50110,7 @@ TEST_F(StreamTriggerTaskManualRetryIntegrationTest, RealtimeMissingReaderResends
   ExpectNoManualRecalcJobs();
 }
 
-TEST_F(StreamTriggerTaskManualRetryIntegrationTest, RealtimeMissingReaderReportsTriggerAfterRetryBudgetExhausted) {
+TEST_F(StreamTriggerTaskManualRetryIntegrationTest, RealtimeMissingReaderWaitsForVnodeRecoveryThenReportsFailure) {
   ExpectNoManualRecalcJobs();
   gManualWallNs = taosGetTimestampNs();
   gManualMonoNs = taosGetMonoTimestampNs();
@@ -50102,25 +50124,27 @@ TEST_F(StreamTriggerTaskManualRetryIntegrationTest, RealtimeMissingReaderReports
   EXPECT_EQ(ahandle->sessionId, kRealtimeSessionId);
   ASSERT_NE(request->readerTaskId, task_.task.taskId);
 
-  int64_t errorTaskId = 0;
-  EXPECT_EQ(ProcessCapturedPullResponse(TSDB_CODE_STREAM_TASK_NOT_EXIST, &errorTaskId), TSDB_CODE_SUCCESS);
-  for (uint32_t attempt = 1; attempt <= STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT; ++attempt) {
+  EXPECT_EQ(ProcessCapturedPullResponse(TSDB_CODE_STREAM_TASK_NOT_EXIST), TSDB_CODE_SUCCESS);
+  for (uint32_t attempt = 1; attempt < STREAM_PULL_READER_RECOVERY_RETRY_LIMIT; ++attempt) {
     ASSERT_EQ(listNEles(&realtime_.retryPullReqs), 1);
     EXPECT_EQ(request->retryCount, attempt);
     advanceManualClock(STREAM_ACT_MIN_DELAY_MSEC * NANOSECOND_PER_MSEC + NANOSECOND_PER_MSEC);
     ASSERT_TRUE(DriveWaitTimer());
     ASSERT_NE(gRecalcBarrierSendState.pullAhandle, nullptr);
-    if (attempt < STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT) {
-      EXPECT_EQ(ProcessCapturedPullResponse(TSDB_CODE_STREAM_TASK_NOT_EXIST, &errorTaskId), TSDB_CODE_SUCCESS);
-    }
+    EXPECT_EQ(ProcessCapturedPullResponse(TSDB_CODE_STREAM_TASK_NOT_EXIST), TSDB_CODE_SUCCESS);
   }
-  EXPECT_EQ(gManualTriggerNoticeDrops, 0);
+  EXPECT_EQ(request->retryCount, STREAM_PULL_READER_RECOVERY_RETRY_LIMIT);
+  EXPECT_EQ(listNEles(&realtime_.retryPullReqs), 1);
 
-  // The budget is exhausted: the next missing-reader reply is reported for recovery.
+  advanceManualClock(STREAM_ACT_MIN_DELAY_MSEC * NANOSECOND_PER_MSEC + NANOSECOND_PER_MSEC);
+  ASSERT_TRUE(DriveWaitTimer());
+  ASSERT_NE(gRecalcBarrierSendState.pullAhandle, nullptr);
+  int64_t errorTaskId = 0;
   EXPECT_EQ(ProcessCapturedPullResponse(TSDB_CODE_STREAM_TASK_NOT_EXIST, &errorTaskId),
             TSDB_CODE_STREAM_TASK_NOT_EXIST);
   EXPECT_EQ(errorTaskId, task_.task.taskId);
   EXPECT_EQ(listNEles(&realtime_.retryPullReqs), 0);
+  EXPECT_EQ(gManualTriggerNoticeDrops, 0);
   EXPECT_EQ(gManualStreamErrorCalls, 0);
   ExpectNoManualRecalcJobs();
 }
@@ -50190,7 +50214,7 @@ TEST_F(StreamTriggerTaskManualRetryIntegrationTest,
     EXPECT_EQ(1U, req.base.retryCount);
     ASSERT_EQ(1, listNEles(&realtime_.retryPullReqs));
 
-    for (uint32_t attempt = 1; attempt < STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT; ++attempt) {
+    for (uint32_t attempt = 1; attempt < STREAM_PULL_READER_RECOVERY_RETRY_LIMIT; ++attempt) {
       ASSERT_TRUE(resend());
       errorTaskId = 0;
       EXPECT_EQ(TSDB_CODE_SUCCESS,
@@ -50198,9 +50222,9 @@ TEST_F(StreamTriggerTaskManualRetryIntegrationTest,
       EXPECT_EQ(attempt + 1, req.base.retryCount);
       EXPECT_EQ(1, listNEles(&realtime_.retryPullReqs));
     }
-    EXPECT_EQ(STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT, req.base.retryCount);
+    EXPECT_EQ(STREAM_PULL_READER_RECOVERY_RETRY_LIMIT, req.base.retryCount);
 
-    // Transport failures after the missing-reader budget is exhausted still
+    // Transport failures after the reader recovery window is exhausted still
     // follow the original requeue path and can be sent again.
     ASSERT_TRUE(resend());
     EXPECT_EQ(0, listNEles(&realtime_.retryPullReqs));
@@ -50208,7 +50232,7 @@ TEST_F(StreamTriggerTaskManualRetryIntegrationTest,
     EXPECT_EQ(errorCase.transportCode,
               ProcessCapturedPullResponse(errorCase.transportCode, &errorTaskId));
     EXPECT_EQ(req.base.readerTaskId, errorTaskId);
-    EXPECT_EQ(STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT, req.base.retryCount);
+    EXPECT_EQ(STREAM_PULL_READER_RECOVERY_RETRY_LIMIT, req.base.retryCount);
     EXPECT_EQ(1, listNEles(&realtime_.retryPullReqs));
 
     ASSERT_TRUE(resend());
@@ -58028,6 +58052,25 @@ TEST_F(StreamPeriodPipelineTest, EightHourPeriodPollsWalBeforeTheFirstTick) {
   ASSERT_TRUE(Advance(1));
   EXPECT_EQ(harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW), 1);
   EXPECT_EQ(harness_.calcAttemptCount(), 0);
+}
+
+TEST_F(StreamPeriodPipelineTest, MissingReaderUsesVnodeRecoveryWindowThenFails) {
+  ASSERT_TRUE(Init(true));
+  ASSERT_TRUE(Advance(1));
+  ASSERT_EQ(1, harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+
+  int64_t nowSec = 1;
+  for (uint32_t attempt = 0; attempt < STREAM_PULL_READER_RECOVERY_RETRY_LIMIT; ++attempt) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              harness_.respondPullCode(STRIGGER_PULL_WAL_META_NEW, TSDB_CODE_STREAM_TASK_NOT_EXIST));
+    nowSec += STREAM_ACT_MIN_DELAY_MSEC / 1000;
+    ASSERT_TRUE(Advance(nowSec));
+    ASSERT_EQ(1, harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  }
+
+  EXPECT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST,
+            harness_.respondPullCode(STRIGGER_PULL_WAL_META_NEW, TSDB_CODE_STREAM_TASK_NOT_EXIST));
+  EXPECT_EQ(0, harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
 }
 
 TEST_F(StreamPeriodPipelineTest, PhysicalIdentityChangeFailsPeriodWithoutRetry) {
