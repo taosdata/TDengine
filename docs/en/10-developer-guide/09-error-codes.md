@@ -879,7 +879,7 @@ Below are the business error codes for each module.
 | 0x80008008 | Xnode xnoded exec failure                             | xnode process exited                                        | Check the xnoded process and restart taosd   |
 | 0x80008009 | Xnode xnoded URL is not accessible                    | xnoded process does not running                             | restart taosd                                |
 | 0x8000800A | Xnode xnoded response is null                         | xnoded response error                                       | Retry                                        |
-| 0x8000800C | Xnode request action response not success code        | xnode request failure                                       | Check the configuration and retry            |
+| 0x8000800C | Xnode request action response not success code | xnoded returned an unclassified error or an unexpected response format | Check the taosd and xnoded logs to determine the cause before retrying |
 | 0x8000800D | Xnode first-time setup requires username and password | Error when first create XNODE without username and password | Correct the SQL                              |
 | 0x8000800E | Xnode username or password error when setup           | Username and password error when creating XNODE             | Check the username and password              |
 | 0x8000800F | Xnode task already exist                              | Xnode task is already exist                                 | Check the task configuration and correct it  |
@@ -901,15 +901,15 @@ Below are the business error codes for each module.
 | 0x80008025 | No privilege to access xnode task                     | No privilege to create/alter/drop/show xnode task           | Check whether the current user has permission to operate xnode tasks |
 | 0x80008026 | Xnode DSN protection failed                           | Xnode DSN protection check failed                           | Check the DSN configuration and data source protection policy, then retry |
 | 0x80008027 | Connection info changed, please re-enter the password and other sensitive values | Connection info changed, please re-enter the password and other sensitive values | Re-enter the password and other sensitive values after changing connection fields such as the address, then save again |
-| 0x80008028 | Xnode is already owned by another cluster             | taosx is already managed by another TDengine cluster        | Run DROP XNODE in the owner cluster and retry |
+| 0x80008028 | Xnode is already owned by another cluster | Another TDengine cluster already manages the taosX instance specified in `CREATE XNODE` | To transfer ownership, run `DROP XNODE` in the original cluster before registering the instance in the new cluster |
 | 0x80008029 | Invalid xnode task type                               | `TYPE` is not `replica` (case-insensitive) when creating a task | Use `WITH TYPE 'replica'` for an active-active task, or omit `TYPE` for a normal task |
 | 0x8000802A | Option not supported by replica xnode task            | When creating or modifying an active-active task, `FROM DATABASE`, `FROM TOPIC`, `TO DATABASE`, `PARSER`, or `VIA` is used | Specify source and target DSNs through `FROM` and `TO`, and remove unsupported options |
 | 0x8000802B | DSN parameter %s is reserved for replica xnode task   | When creating or modifying a normal task, the source DSN contains the reserved parameter `replica` or `msg.consume.excluded` | Remove reserved parameters from the normal task's source DSN; use `WITH TYPE 'replica'` when creating an active-active task |
 | 0x8000802C | Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it | `CREATE XNODE` supplies a username/password or token that differs from the existing XNode credential | Update the credential with `ALTER XNODE SET USER ... PASS ...` or `ALTER XNODE SET TOKEN ...`; see [Password Change Impact and Remediation](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md) |
 | 0x8000802D | A relational target table can be written by one task only. | Another task already uses the same relational target table | Choose a different target table or drop the task that uses it |
-| 0x8000802E | Xnode is busy, please retry later | Another lifecycle operation such as start, DRAIN, or UNDRAIN is in progress on the same Xnode | Wait for the current operation to finish and retry |
+| 0x8000802E | Xnode is busy, please retry later | `DRAIN XNODE` or `UNDRAIN XNODE` encountered another operation in progress on the same node | Wait for the current operation to finish and retry. Use `SHOW XNODE JOBS` to track reassignment |
 | 0x8000802F | No xnode job matches the condition | The `REBALANCE XNODE JOBS` filter matched no job, or no job exists yet | Check the filter; create the task or job first when none exists |
-| 0x80008030 | Xnode still has jobs | The node still has jobs when `UNDRAIN XNODE` is requested | Drop or move the jobs, then retry `UNDRAIN XNODE` |
+| 0x80008030 | Xnode still has jobs | Jobs remain on the node when `UNDRAIN XNODE` runs, so the node stays in the `drain` state | Check the reported node ID and job count against `SHOW XNODE JOBS`. Move or drop the remaining jobs before retrying |
 
 #### backup/restore
 
