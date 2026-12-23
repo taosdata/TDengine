@@ -1103,6 +1103,117 @@ TEST_F(AsyncSlotEnv, invalidSlotIsRejected) {
   EXPECT_TRUE(gAsyncProbe.order.empty());
 }
 
+#ifdef BUILD_TEST_SEAM
+// Defect 7227765637: a partial async-pool init used to destroy the pool, set *pPool NULL
+// and still return 0, so callers continued with a NULL pool and dereferenced it. Failure
+// must return the error code, leave *pPool NULL, and close/drain handles registered in
+// earlier slots so the loop can be closed cleanly.
+void expectCreateFailureAtSlot(int32_t slot, ETransAsyncPoolFault fault, int32_t expectedCode) {
+  uv_loop_t loop;
+  ASSERT_EQ(0, uv_loop_init(&loop));
+
+  SAsyncPool  sentinel;
+  SAsyncPool* pool = &sentinel;
+
+  transAsyncPoolSetFaultForTest(slot, fault);
+  int32_t code = transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, &pool);
+  transAsyncPoolSetFaultForTest(-1, TRANS_ASYNC_POOL_FAULT_NONE);
+
+  EXPECT_EQ(expectedCode, code);
+  EXPECT_EQ(nullptr, pool);
+  EXPECT_EQ(0, uv_loop_close(&loop));
+}
+
+TEST(AsyncPoolCreateFailure, ItemAllocFailureAtEverySlotReportsErrorAndNullPool) {
+  for (int32_t slot = 0; slot < 8; slot++) {
+    expectCreateFailureAtSlot(slot, TRANS_ASYNC_POOL_FAULT_ITEM_ALLOC, TSDB_CODE_OUT_OF_MEMORY);
+  }
+}
+
+TEST(AsyncPoolCreateFailure, MutexInitFailureAtEverySlotReportsErrorAndNullPool) {
+  for (int32_t slot = 0; slot < 8; slot++) {
+    expectCreateFailureAtSlot(slot, TRANS_ASYNC_POOL_FAULT_MUTEX_INIT, TSDB_CODE_THIRDPARTY_ERROR);
+  }
+}
+
+TEST(AsyncPoolCreateFailure, UvAsyncInitFailureAtEverySlotReportsErrorAndNullPool) {
+  for (int32_t slot = 0; slot < 8; slot++) {
+    expectCreateFailureAtSlot(slot, TRANS_ASYNC_POOL_FAULT_UV_ASYNC_INIT, TSDB_CODE_THIRDPARTY_ERROR);
+  }
+}
+
+TEST(AsyncPoolCreateFailure, LoopStaysUsableAfterPartialInitFailure) {
+  uv_loop_t loop;
+  ASSERT_EQ(0, uv_loop_init(&loop));
+
+  SAsyncPool* pool = nullptr;
+  transAsyncPoolSetFaultForTest(3, TRANS_ASYNC_POOL_FAULT_UV_ASYNC_INIT);
+  ASSERT_NE(0, transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, &pool));
+  EXPECT_EQ(nullptr, pool);
+
+  // The one-shot fault is consumed; the same loop must still accept a full pool.
+  ASSERT_EQ(0, transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, &pool));
+  ASSERT_NE(nullptr, pool);
+  gAsyncProbe.pool = pool;
+  gAsyncProbe.order.clear();
+  transAsyncPoolDestroy(pool);
+  gAsyncProbe.pool = nullptr;
+  EXPECT_EQ(0, uv_loop_close(&loop));
+}
+
+TEST(AsyncPoolCreateFailure, InvalidArgsAreRejected) {
+  uv_loop_t loop;
+  ASSERT_EQ(0, uv_loop_init(&loop));
+
+  SAsyncPool  sentinel;
+  SAsyncPool* pool = &sentinel;
+  EXPECT_NE(0, transAsyncPoolCreate(NULL, 8, NULL, asyncSlotTestCb, &pool));
+  EXPECT_EQ(nullptr, pool);
+
+  pool = &sentinel;
+  EXPECT_NE(0, transAsyncPoolCreate(&loop, 0, NULL, asyncSlotTestCb, &pool));
+  EXPECT_EQ(nullptr, pool);
+
+  pool = &sentinel;
+  EXPECT_NE(0, transAsyncPoolCreate(&loop, -1, NULL, asyncSlotTestCb, &pool));
+  EXPECT_EQ(nullptr, pool);
+
+  EXPECT_NE(0, transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, NULL));
+  EXPECT_EQ(0, uv_loop_close(&loop));
+}
+
+TEST(AsyncPoolDestroy, ClosesLiveHandlesWithoutPriorWalk) {
+  uv_loop_t loop;
+  ASSERT_EQ(0, uv_loop_init(&loop));
+
+  SAsyncPool* pool = nullptr;
+  ASSERT_EQ(0, transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, &pool));
+  ASSERT_NE(nullptr, pool);
+  gAsyncProbe.pool = pool;
+  gAsyncProbe.order.clear();
+
+  // No uv_walk/uv_close first: destroy must close the handles and drain the loop itself.
+  transAsyncPoolDestroy(pool);
+  gAsyncProbe.pool = nullptr;
+  EXPECT_EQ(0, uv_loop_close(&loop));
+
+  transAsyncPoolDestroy(nullptr);  // idempotent on NULL
+}
+
+TEST(AsyncPoolDestroy, NullPoolOperationsAreRejected) {
+  AsyncSlotMsg* m = newAsyncSlotMsg(1);
+  ASSERT_NE(nullptr, m);
+
+  EXPECT_NE(0, transAsyncSend(nullptr, &m->q));
+  int32_t idx = -1;
+  EXPECT_NE(0, transAsyncSendWithIdx(nullptr, &m->q, &idx));
+  EXPECT_NE(0, transAsyncSendToIdx(nullptr, 0, &m->q));
+  EXPECT_TRUE(transAsyncPoolIsEmpty(nullptr));
+
+  taosMemoryFree(m);
+}
+#endif
+
 }  // namespace
 
 // Defect 7184497985: ASYNC_CHECK_HANDLE used to leave through _return1, which
