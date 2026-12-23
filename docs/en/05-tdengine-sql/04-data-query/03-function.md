@@ -3817,6 +3817,240 @@ taos> SELECT datediff('2010-11-30 23:59:59', '2010-12-31');
                                            -31 |
 ```
 
+### DATE_ADD
+
+```sql
+DATE_ADD(date, INTERVAL expr unit)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Adds a time interval to a date or date-time value. Supported single units are `MICROSECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK`, `MONTH`, `QUARTER`, and `YEAR`; supported compound units are `SECOND_MICROSECOND`, `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`, `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR`, and `YEAR_MONTH`.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: TIMESTAMP with the same precision when `date` is TIMESTAMP; `VARCHAR(26)` for date text or NULL.
+
+**Applicable Data Types**
+
+- `date`: TIMESTAMP, VARCHAR or NCHAR in date/date-time format, or NULL.
+- `expr`: integer, unsigned integer, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, or NULL.
+
+**Usage**:
+
+- Only `INTERVAL expr unit` is accepted; `unit` must be a bare keyword (unquoted and case-insensitive).
+- Month overflow clamps to the last day of the target month; negative intervals reverse the direction; `TIMESTAMP` uses wall-clock time in the connection timezone.
+- Date-only text plus `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, or `YEAR_MONTH` returns `YYYY-MM-DD`; otherwise returns `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+- Returns NULL when an argument is NULL, a date or interval is invalid, or the result is out of range.
+
+**Example**:
+
+```sql
+SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH);  -- 2024-02-29
+SELECT DATE_ADD('2024-01-01', INTERVAL '1 2' DAY_HOUR);  -- 2024-01-02 02:00:00
+```
+
+### DATE_SUB
+
+```sql
+DATE_SUB(date, INTERVAL expr unit)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Subtracts a time interval from a date or date-time value. It shares the `INTERVAL` syntax and return type rules with [DATE_ADD](#date_add).
+
+**Version**: `v3.5.0.0`
+
+**Applicable Data Types**: Same as [DATE_ADD](#date_add).
+
+**Usage**:
+
+- Month-end overflow, leap years, negative intervals, and range boundaries follow [DATE_ADD](#date_add).
+- Returns NULL when an argument is NULL, a date or interval is invalid, or the result is out of range.
+
+**Example**:
+
+```sql
+SELECT DATE_SUB('2024-03-31', INTERVAL 1 MONTH);  -- 2024-02-29
+SELECT DATE_SUB('2024-01-01', INTERVAL -1 DAY);   -- 2024-01-02
+```
+
+### GET_FORMAT
+
+```sql
+GET_FORMAT(DATE|TIME|DATETIME|TIMESTAMP, format_name)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the format string for a date type and region combination. It can be combined with [DATE_FORMAT](#date_format), [STR_TO_DATE](#str_to_date), and [TIME_FORMAT](#time_format).
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR(17)`.
+
+**Applicable Data Types**
+
+- The first argument must be the bare keyword `DATE`, `TIME`, `DATETIME`, or `TIMESTAMP` (`TIMESTAMP` is equivalent to `DATETIME`).
+- The second argument is VARCHAR, NCHAR, or NULL, with the case-insensitive value `USA`, `JIS`, `ISO`, `EUR`, or `INTERNAL`.
+
+**Usage**:
+
+- Returns NULL when the region is NULL or unsupported. Writing the first argument as a string, column, or expression raises a syntax error.
+- `DATE` with `ISO` and `JIS` both returns `%Y-%m-%d`; `DATETIME` with `USA` and `EUR` both returns `%Y-%m-%d %H.%i.%s`.
+
+**Example**:
+
+```sql
+SELECT GET_FORMAT(DATE, 'USA');  -- %m.%d.%Y
+SELECT DATE_FORMAT('2003-10-03', GET_FORMAT(DATE, 'EUR'));  -- 03.10.2003
+```
+
+### MAKEDATE
+
+```sql
+MAKEDATE(year, dayofyear)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Constructs a date from a year and the day of that year and returns the timestamp for midnight of that date in the connection timezone.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `TIMESTAMP`.
+
+**Applicable Data Types**
+
+- `year`, `dayofyear`: integer, unsigned integer, FLOAT, DOUBLE, DECIMAL, or NULL.
+
+**Usage**:
+
+- Valid `year` input is `0` through `9999`; years below 100 are mapped as two-digit years (`00` through `69` map to 2000 through 2069, `70` through `99` map to 1970 through 1999).
+- Returns NULL when `dayofyear` is not greater than 0. Values beyond the current year carry into the next year; results after year 9999 return NULL.
+- The result is the timestamp for `00:00:00` of that date in the connection timezone; its precision matches the current statement (the database precision when `FROM` is present, or millisecond precision by default without `FROM`).
+- When midnight of that date falls into a nonexistent interval created by a DST transition, the first valid instant after the transition is used; for example, in the `America/Sao_Paulo` timezone, `MAKEDATE(2018, 308)` corresponds to `2018-11-04 01:00:00`.
+- Returns NULL when the result is outside the representable `TIMESTAMP` range, for example `MAKEDATE(9999, 365)` in a nanosecond-precision database.
+
+**Differences from MySQL 8.0**
+
+- Return type: MySQL returns `DATE`; TDengine has no separate `DATE` type and returns `TIMESTAMP` (midnight in the connection timezone). The client type identifier and numeric context (such as `+0`) do not match MySQL. To get date-only text, use `DATE_FORMAT(MAKEDATE(...), '%Y-%m-%d')`.
+- Timezone and precision: MySQL `DATE` carries no timezone and is not limited by timestamp precision; the TDengine `TIMESTAMP` is interpreted and displayed in the connection timezone, and its precision and representable range depend on the database precision.
+- Argument types: TDengine accepts numeric types only; text arguments fail with an argument type error at translation time, whereas MySQL performs implicit string/numeric conversion.
+- Invalid input and out-of-range results: TDengine returns NULL without per-row warnings; MySQL warning behavior is not emulated.
+
+**Example**:
+
+```sql
+SELECT MAKEDATE(2011, 31);   -- 2011-01-31 00:00:00
+SELECT MAKEDATE(2011, 366);  -- 2012-01-01 00:00:00
+SELECT MAKEDATE(2024, 0);    -- NULL
+```
+
+### MAKETIME
+
+```sql
+MAKETIME(hour, minute, second)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Constructs a time from hours, minutes, and seconds and returns the timestamp for that time on the base date `1970-01-01` in the connection timezone. `second` may have a fractional part.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `TIMESTAMP`.
+
+**Applicable Data Types**
+
+- `hour`, `minute`, `second`: integer, unsigned integer, FLOAT, DOUBLE, DECIMAL, or NULL.
+
+**Usage**:
+
+- Valid `hour` input is `0` through `23`; negative values or values greater than 23 are not accepted. Valid `minute` input is `0` through `59`, and the integer part of `second` must be in `0` through `59` (`60` or greater is out of range); out-of-range input returns NULL.
+- The result is the timestamp for `1970-01-01 hour:minute:second` in the connection timezone; its precision matches the current statement (the database precision when `FROM` is present, or millisecond precision by default without `FROM`).
+- Fractional seconds are rounded to microseconds: the first six decimal digits are kept, and a seventh digit of 5 or greater rounds up. When the rounded second reaches `60`, it carries into minutes; when minutes reach `60`, they carry into hours. `23:59:59.9999995` carries into the next day and returns `1970-01-02 00:00:00`. For example, `MAKETIME(12, 15, 59.9999995)` returns `1970-01-01 12:16:00`.
+- When the midnight of the base date or the resulting time falls into a nonexistent interval created by a DST transition, the first valid instant after the transition is used. Displayed results depend on the connection timezone.
+
+**Differences from MySQL 8.0**
+
+- Return type and value range: MySQL returns `TIME`, which supports negative values and durations up to `838:59:59`; TDengine has no separate `TIME` type and returns `TIMESTAMP` based on `1970-01-01` in the connection timezone, so only `00:00:00` through `23:59:59.999999` are accepted and negative hours or hours greater than 23 return NULL. To obtain `HH:MM:SS` text, use `TIME_FORMAT(MAKETIME(...), '%H:%i:%s.%f')` or `DATE_FORMAT(MAKETIME(...), '%H:%i:%s')`.
+- Fractional second display: `TIMESTAMP` is displayed according to the database precision and client display rules; MySQL may display a different number of digits depending on the input scale or the `TIME` precision.
+- Argument types: TDengine accepts numeric types only; text arguments fail with an argument type error at translation time, whereas MySQL performs implicit string/numeric conversion.
+- Out-of-range and rounding: TDengine returns NULL without per-row warnings; MySQL produces a warning.
+
+**Example**:
+
+```sql
+SELECT MAKETIME(12, 15, 30.5);  -- 1970-01-01 12:15:30.500000
+SELECT MAKETIME(1, 2, 3);       -- 1970-01-01 01:02:03
+SELECT MAKETIME(24, 0, 0);      -- NULL
+```
+
+### SUBDATE
+
+```sql
+SUBDATE(date, INTERVAL expr unit)
+SUBDATE(date, days)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: The `INTERVAL` form is equivalent to [DATE_SUB](#date_sub); the `days` form subtracts a number of days and supports negative values.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: Same as [DATE_ADD](#date_add).
+
+**Applicable Data Types**: `date`, `days`, and `expr` follow [DATE_ADD](#date_add).
+
+**Usage**:
+
+- `SUBDATE(date, days)` is equivalent to `SUBDATE(date, INTERVAL days DAY)`; negative `days` adds days.
+- NULL handling, date validity, interval units, and output format follow [DATE_ADD](#date_add).
+
+**Example**:
+
+```sql
+SELECT SUBDATE('2024-03-01', 1);                  -- 2024-02-29
+SELECT SUBDATE('2024-03-01', -1);                 -- 2024-03-02
+SELECT SUBDATE('2024-03-31', INTERVAL 1 MONTH);   -- 2024-02-29
+```
+
+### TIME_FORMAT
+
+```sql
+TIME_FORMAT(time, format)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Formats a time value using `%` specifiers, similar to [DATE_FORMAT](#date_format), but supporting only hour, minute, second, and microsecond specifiers.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`, with width estimated from the format string.
+
+**Applicable Data Types**
+
+- `time`: TIMESTAMP, VARCHAR or NCHAR in time, date, or date-time format, or NULL.
+- `format`: VARCHAR, NCHAR, or NULL.
+
+**Usage**:
+
+- Supported specifiers: `%f`, `%H`, `%k`, `%h`, `%I`, `%l`, `%i`, `%p`, `%r`, `%S`, `%s`, `%T`, and `%%`.
+- Hours may exceed 23; `%h`, `%I`, `%l`, `%p`, and `%r` use `hour % 24`; negative times are prefixed with `-`.
+- Date specifiers follow MySQL's zero date-field behavior for time values: `%Y` outputs `0000`, `%y`, `%m`, and `%d` output `00`, `%c` and `%e` output `0`; `%M`, `%b`, `%W`, `%a`, `%D`, `%j`, `%U`, `%u`, `%V`, `%v`, `%X`, `%x`, and `%w` make the result NULL.
+- Unknown specifiers output the character itself; an empty format string or any NULL argument returns NULL.
+
+**Example**:
+
+```sql
+SELECT TIME_FORMAT('12:34:56', '%H:%i:%s');  -- 12:34:56
+SELECT TIME_FORMAT('100:00:00', '%H %h %p'); -- 100 04 AM
+```
+
 ### DAY
 
 ```sql

@@ -2709,6 +2709,47 @@ function_expression(A) ::= function_name(B) NK_LP function_from_args(C)
   A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C));
 }
 sample_args(A) ::= function_from_args(B). { A = B; }
+%type get_format_args { SNodeList* }
+%destructor get_format_args { nodesDestroyList($$); }
+get_format_args(A) ::= NK_ID(B) NK_COMMA expr_or_subquery(C). {
+  SNode* pType = createValueNode(pCxt, TSDB_DATA_TYPE_VARCHAR, &B);
+  if (pType != NULL) {
+    ((SValueNode*)pType)->notReserved = true;
+  }
+  A = createNodeList(pCxt, pType);
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+get_format_args(A) ::= TIMESTAMP(B) NK_COMMA expr_or_subquery(C). {
+  SNode* pType = createValueNode(pCxt, TSDB_DATA_TYPE_VARCHAR, &B);
+  if (pType != NULL) {
+    ((SValueNode*)pType)->notReserved = true;
+  }
+  A = createNodeList(pCxt, pType);
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+function_expression(A) ::= GET_FORMAT(B) NK_LP get_format_args(C) NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C));
+}
+%type mysql_interval_func { SToken }
+%destructor mysql_interval_func { }
+mysql_interval_func(A) ::= DATE_ADD(B). { A = B; }
+mysql_interval_func(A) ::= DATE_SUB(B). { A = B; }
+mysql_interval_func(A) ::= SUBDATE(B).  { A = B; }
+%type mysql_interval_args { SNodeList* }
+%destructor mysql_interval_args { nodesDestroyList($$); }
+mysql_interval_args(A) ::= expr_or_subquery(B) NK_COMMA INTERVAL expr_or_subquery(C) NK_ID(D). {
+  SNode* pUnit = createValueNode(pCxt, TSDB_DATA_TYPE_VARCHAR, &D);
+  A = createNodeList(pCxt, releaseRawExprNode(pCxt, B));
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+  A = addNodeToList(pCxt, A, pUnit);
+}
+mysql_interval_args(A) ::= expr_or_subquery(B) NK_COMMA expr_or_subquery(C). {
+  A = createNodeList(pCxt, releaseRawExprNode(pCxt, B));
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+function_expression(A) ::= mysql_interval_func(B) NK_LP mysql_interval_args(C) NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C));
+}
 function_expression(A) ::= star_func(B) NK_LP star_func_para_list(C) NK_RP(D).                        { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= star_func(B) NK_LP DISTINCT star_func_para_list(C) NK_RP(D).               { A = createRawExprNodeExt(pCxt, &B, &D, createDistinctFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= cols_func(B) NK_LP cols_func_para_list(C) NK_RP(D).                        { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
@@ -3719,7 +3760,7 @@ ext_alter_clause(A) ::= SCHEMA NK_EQ NK_ID(B).                                  
 ext_alter_clause(A) ::= OPTIONS NK_LP NK_RP.                                       { A = createAlterExtClause(pCxt, EXT_ALTER_OPTIONS, NULL, NULL); }
 ext_alter_clause(A) ::= OPTIONS NK_LP ext_option_list(B) NK_RP.                   { A = createAlterExtClause(pCxt, EXT_ALTER_OPTIONS, B, NULL); }
 
-%fallback NK_ID MOD FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP
+%fallback NK_ID MOD FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP GET_FORMAT DATE_ADD DATE_SUB SUBDATE
   FOLLOWING OPEN OVER PRECEDING ROWS UNBOUNDED HOST META VALUE
   EXTERNAL SOURCE SOURCES REFRESH OPTIONS SCHEMA TYPE PASSWORD REFERENCE UNKNOWN DIV.
 %fallback ABORT AFTER ATTACH BEFORE BEGIN BITAND BITNOT BITOR BLOCKS CHANGE COMMA CONCAT CONFLICT COPY DEFERRED DELIMITERS DETACH DIVIDE DOT EACH END FAIL

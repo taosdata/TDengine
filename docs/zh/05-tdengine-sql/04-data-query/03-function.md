@@ -4154,6 +4154,240 @@ taos> SELECT datediff('2010-11-30 23:59:59', '2010-12-31');
                                            -31 |
 ```
 
+### DATE_ADD
+
+```sql
+DATE_ADD(date, INTERVAL expr unit)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：按指定时间间隔单位给日期或日期时间加上间隔。支持的单值单位包括 `MICROSECOND`、`SECOND`、`MINUTE`、`HOUR`、`DAY`、`WEEK`、`MONTH`、`QUARTER`、`YEAR`；复合单位包括 `SECOND_MICROSECOND`、`MINUTE_MICROSECOND`、`MINUTE_SECOND`、`HOUR_MICROSECOND`、`HOUR_SECOND`、`HOUR_MINUTE`、`DAY_MICROSECOND`、`DAY_SECOND`、`DAY_MINUTE`、`DAY_HOUR`、`YEAR_MONTH`。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`date` 为 TIMESTAMP 时返回同精度 TIMESTAMP；为日期文本或 NULL 时返回 `VARCHAR(26)`。
+
+**适用数据类型**
+
+- `date`：TIMESTAMP，或日期/日期时间格式的 VARCHAR、NCHAR，也可为 NULL。
+- `expr`：整数、无符号整数、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR 或 NULL。
+
+**使用说明**
+
+- 仅支持 `INTERVAL expr unit` 形式，`unit` 必须是裸关键字（不加引号，大小写不敏感）。
+- 月末溢出取目标月最后一天；负间隔反向计算；`TIMESTAMP` 按连接时区墙钟时间计算。
+- 纯日期文本加 `YEAR`、`QUARTER`、`MONTH`、`WEEK`、`DAY`、`YEAR_MONTH` 返回 `YYYY-MM-DD`，其他情况返回 `YYYY-MM-DD HH:MM:SS[.ffffff]`。
+- 任一参数为 NULL、日期或间隔非法、结果越界时返回 NULL。
+
+**示例**
+
+```sql
+SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH);  -- 2024-02-29
+SELECT DATE_ADD('2024-01-01', INTERVAL '1 2' DAY_HOUR);  -- 2024-01-02 02:00:00
+```
+
+### DATE_SUB
+
+```sql
+DATE_SUB(date, INTERVAL expr unit)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：按指定时间间隔单位从日期或日期时间减去间隔，与 [DATE_ADD](#date_add) 共用 `INTERVAL` 语法和返回类型规则。
+
+**版本**：`v3.5.0.0`
+
+**适用数据类型**：同 [DATE_ADD](#date_add)。
+
+**使用说明**
+
+- 月末溢出、闰年、负间隔和结果边界规则与 [DATE_ADD](#date_add) 相同。
+- 任一参数为 NULL、日期或间隔非法、结果越界时返回 NULL。
+
+**示例**
+
+```sql
+SELECT DATE_SUB('2024-03-31', INTERVAL 1 MONTH);  -- 2024-02-29
+SELECT DATE_SUB('2024-01-01', INTERVAL -1 DAY);   -- 2024-01-02
+```
+
+### GET_FORMAT
+
+```sql
+GET_FORMAT(DATE|TIME|DATETIME|TIMESTAMP, format_name)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回与日期类型和区域名的组合对应的格式字符串，可与 [DATE_FORMAT](#date_format)、[STR_TO_DATE](#str_to_date) 和 [TIME_FORMAT](#time_format) 组合使用。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`VARCHAR(17)`。
+
+**适用数据类型**
+
+- 第一个参数必须是裸关键字 `DATE`、`TIME`、`DATETIME` 或 `TIMESTAMP`（`TIMESTAMP` 等价于 `DATETIME`）。
+- 第二个参数为 VARCHAR、NCHAR 或 NULL，取值 `USA`、`JIS`、`ISO`、`EUR`、`INTERNAL`，大小写不敏感。
+
+**使用说明**
+
+- 区域为 NULL 或不支持的取值时返回 NULL；第一个参数写成字符串、列或表达式时报语法错误。
+- `DATE` 的 `ISO` 与 `JIS` 均为 `%Y-%m-%d`，`DATETIME` 的 `USA` 与 `EUR` 均为 `%Y-%m-%d %H.%i.%s`。
+
+**示例**
+
+```sql
+SELECT GET_FORMAT(DATE, 'USA');  -- %m.%d.%Y
+SELECT DATE_FORMAT('2003-10-03', GET_FORMAT(DATE, 'EUR'));  -- 03.10.2003
+```
+
+### MAKEDATE
+
+```sql
+MAKEDATE(year, dayofyear)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：根据年份和一年中的第几天构造日期，返回连接时区下该日零点对应的时间戳。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`TIMESTAMP`。
+
+**适用数据类型**
+
+- `year`、`dayofyear`：整数、无符号整数、FLOAT、DOUBLE、DECIMAL 或 NULL。
+
+**使用说明**
+
+- `year` 有效范围为 `0`～`9999`；小于 100 时按两位年份映射（`00`～`69` 对应 2000～2069 年，`70`～`99` 对应 1970～1999 年）。
+- `dayofyear` 不大于 0 时返回 NULL；超过当年天数时自然进位到下一年；结果年份超出 `9999` 时返回 NULL。
+- 结果为连接时区下该日 `00:00:00` 对应的时间戳；结果精度与当前语句一致（有 `FROM` 时即数据库精度，无 `FROM` 时按缺省毫秒精度）。
+- 该日零点落在夏令时跳变产生的不存在区间时，取跳变后第一个有效时刻，例如在 `America/Sao_Paulo` 时区下 `MAKEDATE(2018, 308)` 对应 `2018-11-04 01:00:00`。
+- 结果超出 `TIMESTAMP` 可表示范围时返回 NULL，例如纳秒精度数据库中的 `MAKEDATE(9999, 365)`。
+
+**与 MySQL 8.0 的兼容性差异**
+
+- 返回类型：MySQL 返回 `DATE`；TDengine 没有独立的 `DATE` 类型，返回 `TIMESTAMP`（连接时区当日零点），客户端类型标识以及数值上下文（如 `+0`）与 MySQL 不一致。需要纯日期文本时，可配合 `DATE_FORMAT(MAKEDATE(...), '%Y-%m-%d')` 使用。
+- 时区与精度：MySQL `DATE` 不带时区，也不受时间戳精度限制；TDengine 的 `TIMESTAMP` 按连接时区解释和显示，精度和可表示范围由数据库精度决定。
+- 参数类型：TDengine 仅接受数值类型，文本参数在翻译阶段报参数类型错误；MySQL 会进行隐式字符串/数值转换。
+- 无效输入与越界：TDengine 返回 NULL，不产生逐行 warning；MySQL 的 warning 行为不模拟。
+
+**示例**
+
+```sql
+SELECT MAKEDATE(2011, 31);   -- 2011-01-31 00:00:00
+SELECT MAKEDATE(2011, 366);  -- 2012-01-01 00:00:00
+SELECT MAKEDATE(2024, 0);    -- NULL
+```
+
+### MAKETIME
+
+```sql
+MAKETIME(hour, minute, second)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：根据时、分、秒构造时间，返回以 `1970-01-01` 为基准日期、连接时区下对应的时间戳，秒可带小数部分。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`TIMESTAMP`。
+
+**适用数据类型**
+
+- `hour`、`minute`、`second`：整数、无符号整数、FLOAT、DOUBLE、DECIMAL 或 NULL。
+
+**使用说明**
+
+- `hour` 有效范围为 `0`～`23`，不允许负值或大于 23；`minute` 有效范围为 `0`～`59`；`second` 的整数部分有效范围为 `0`～`59`（输入 `60` 或更大视为越界）；越界返回 NULL。
+- 结果为连接时区下 `1970-01-01 hour:minute:second` 对应的时间戳；结果精度与当前语句一致（有 `FROM` 时即数据库精度，无 `FROM` 时按缺省毫秒精度）。
+- 小数秒四舍五入到微秒：保留前六位小数，第七位大于等于 5 时进位。进位后秒达到 `60` 时向分钟进位，分钟达到 `60` 时向小时进位；`23:59:59.9999995` 进位到次日，结果为 `1970-01-02 00:00:00`。例如 `MAKETIME(12, 15, 59.9999995)` 返回 `1970-01-01 12:16:00`。
+- 基准日期零点或该时间落在连接时区夏令时跳变产生的不存在区间时，取跳变后第一个有效时刻；显示结果随连接时区变化。
+
+**与 MySQL 8.0 的兼容性差异**
+
+- 返回类型与取值范围：MySQL 返回 `TIME`，支持负值和最大 `838:59:59` 的时长；TDengine 没有独立的 `TIME` 类型，返回 `TIMESTAMP`，以 `1970-01-01` 为基准日期并按连接时区解释，因此仅支持 `00:00:00`～`23:59:59.999999` 的输入，负小时和大于 23 的小时返回 NULL。需要 `HH:MM:SS` 文本时，可使用 `TIME_FORMAT(MAKETIME(...), '%H:%i:%s.%f')` 或 `DATE_FORMAT(MAKETIME(...), '%H:%i:%s')`。
+- 小数秒显示：`TIMESTAMP` 按数据库精度和客户端显示规则输出；MySQL 可能按输入的小数位数或 `TIME` 类型精度显示不同位数。
+- 参数类型：TDengine 仅接受数值类型，文本参数在翻译阶段报参数类型错误；MySQL 会进行隐式字符串/数值转换。
+- 越界与舍入：TDengine 越界返回 NULL，不产生逐行 warning；MySQL 会产生 warning。
+
+**示例**
+
+```sql
+SELECT MAKETIME(12, 15, 30.5);  -- 1970-01-01 12:15:30.500000
+SELECT MAKETIME(1, 2, 3);       -- 1970-01-01 01:02:03
+SELECT MAKETIME(24, 0, 0);      -- NULL
+```
+
+### SUBDATE
+
+```sql
+SUBDATE(date, INTERVAL expr unit)
+SUBDATE(date, days)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：`INTERVAL` 形式与 [DATE_SUB](#date_sub) 等价；`days` 形式按天减去指定天数，支持负数。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：同 [DATE_ADD](#date_add)。
+
+**适用数据类型**：`date` 与 `days`/`expr` 的规则同 [DATE_ADD](#date_add)。
+
+**使用说明**
+
+- `SUBDATE(date, days)` 等价于 `SUBDATE(date, INTERVAL days DAY)`；负 `days` 表示增加天数。
+- 其余 NULL、日期合法性、区间单位和输出格式规则同 [DATE_ADD](#date_add)。
+
+**示例**
+
+```sql
+SELECT SUBDATE('2024-03-01', 1);                  -- 2024-02-29
+SELECT SUBDATE('2024-03-01', -1);                 -- 2024-03-02
+SELECT SUBDATE('2024-03-31', INTERVAL 1 MONTH);   -- 2024-02-29
+```
+
+### TIME_FORMAT
+
+```sql
+TIME_FORMAT(time, format)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：类似 [DATE_FORMAT](#date_format)，按 `%` 格式符格式化时间值，仅支持时、分、秒、微秒相关格式符。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`VARCHAR`，宽度按格式串估算。
+
+**适用数据类型**
+
+- `time`：TIMESTAMP，时间、日期或日期时间格式的 VARCHAR、NCHAR，或 NULL。
+- `format`：VARCHAR、NCHAR 或 NULL。
+
+**使用说明**
+
+- 支持的格式符：`%f`、`%H`、`%k`、`%h`、`%I`、`%l`、`%i`、`%p`、`%r`、`%S`、`%s`、`%T`、`%%`。
+- 小时可大于 23；`%h`、`%I`、`%l`、`%p`、`%r` 按 `hour % 24` 转换；负时间在最前面输出 `-`。
+- 日期格式符按时间值的零日期字段处理：`%Y` 输出 `0000`，`%y`、`%m`、`%d` 输出 `00`，`%c`、`%e` 输出 `0`；`%M`、`%b`、`%W`、`%a`、`%D`、`%j`、`%U`、`%u`、`%V`、`%v`、`%X`、`%x`、`%w` 使结果为 NULL。
+- 未知格式符输出字符本身；空格式串返回 NULL；任一参数为 NULL 返回 NULL。
+
+**示例**
+
+```sql
+SELECT TIME_FORMAT('12:34:56', '%H:%i:%s');  -- 12:34:56
+SELECT TIME_FORMAT('100:00:00', '%H %h %p'); -- 100 04 AM
+```
+
 ### DAY
 
 ```sql

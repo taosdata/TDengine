@@ -7035,7 +7035,8 @@ static int32_t getFuncInfo(STranslateContext* pCxt, SFunctionNode* pFunc) {
     }
     // All other MySQL time functions may read the connection timezone, even with constant arguments.
     pCxt->hasMySqlContextFunc |= pFunc->funcType != FUNCTION_TYPE_MYSQL_FROM_DAYS &&
-                                pFunc->funcType != FUNCTION_TYPE_MYSQL_STR_TO_DATE;
+                                pFunc->funcType != FUNCTION_TYPE_MYSQL_STR_TO_DATE &&
+                                pFunc->funcType != FUNCTION_TYPE_MYSQL_GET_FORMAT;
     if (!pCxt->statementTimeSet) {
       pCxt->statementTimeNs = taosGetTimestamp(TSDB_TIME_PRECISION_NANO);
       pCxt->statementTimeSet = true;

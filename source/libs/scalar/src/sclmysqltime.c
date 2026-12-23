@@ -16,6 +16,7 @@
  */
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,7 +113,8 @@ static bool mysqlInputText(const SScalarParam* param, int32_t row, const char** 
   return true;
 }
 
-static bool mysqlFromTicks(int64_t ticks, int32_t precision, timezone_t zone, SMySqlCivilTime* civil) {
+static bool mysqlFromTicksExact(int64_t ticks, int32_t precision, timezone_t zone, SMySqlCivilTime* civil,
+                            int32_t* subMicroNanos) {
   if (precision < TSDB_TIME_PRECISION_MILLI || precision > TSDB_TIME_PRECISION_NANO) return false;
   int64_t ticksPerSecond = TICK_PER_SECOND[precision];
   int64_t seconds = ticks / ticksPerSecond;
@@ -125,16 +127,22 @@ static bool mysqlFromTicks(int64_t ticks, int32_t precision, timezone_t zone, SM
   struct tm converted = {0};
   if (taosLocalTime(&epochSeconds, &converted, NULL, 0, zone) == NULL) return false;
   if (converted.tm_year < -1900 || converted.tm_year > 8099) return false;
+  int64_t totalNs = fraction * (1000000000LL / ticksPerSecond);
+  if (subMicroNanos != NULL) *subMicroNanos = (int32_t)(totalNs % 1000);
   *civil = (SMySqlCivilTime){.year = converted.tm_year + 1900,
                              .month = converted.tm_mon + 1,
                              .day = converted.tm_mday,
                              .hour = converted.tm_hour,
                              .minute = converted.tm_min,
                              .second = converted.tm_sec,
-                             .microsecond = (int32_t)(fraction * (1000000000LL / ticksPerSecond) / 1000),
+                             .microsecond = (int32_t)(totalNs / 1000),
                              .hasDate = true,
                              .hasTime = true};
   return true;
+}
+
+static bool mysqlFromTicks(int64_t ticks, int32_t precision, timezone_t zone, SMySqlCivilTime* civil) {
+  return mysqlFromTicksExact(ticks, precision, zone, civil, NULL);
 }
 
 static bool mysqlWallSeconds(const SMySqlCivilTime* civil, int64_t* seconds) {
@@ -150,7 +158,40 @@ static bool mysqlLocalWallSeconds(int64_t seconds, timezone_t zone, int64_t* wal
          mysqlWallSeconds(&local, wallSeconds);
 }
 
-static bool mysqlToTicks(const SMySqlCivilTime* civil, int32_t precision, timezone_t zone, int64_t* ticks) {
+static bool mysqlSelectPreferredOffset(int64_t wallSeconds, int32_t precision, int32_t microsecond,
+                                       timezone_t zone, bool hasPreferredOffset, int64_t preferredOffset,
+                                       int64_t* ticks) {
+  if (!hasPreferredOffset) return true;
+  int64_t ticksPerSecond = TICK_PER_SECOND[precision];
+  int64_t baseSecond = *ticks / ticksPerSecond;
+  if (*ticks % ticksPerSecond < 0) --baseSecond;
+  int64_t fractionTicks = (int64_t)microsecond * ticksPerSecond / 1000000;
+  static const int64_t probes[] = {-2 * 86400, -86400, 0, 86400, 2 * 86400};
+  for (int32_t i = 0; i < (int32_t)(sizeof(probes) / sizeof(probes[0])); ++i) {
+    int64_t probe = baseSecond + probes[i];
+    int64_t probeWall = 0;
+    if (!mysqlLocalWallSeconds(probe, zone, &probeWall)) continue;
+    int64_t offset = probeWall - probe;
+    if (offset != preferredOffset) continue;
+    int64_t candidate = wallSeconds - offset;
+    int64_t candidateWall = 0;
+    if (!mysqlLocalWallSeconds(candidate, zone, &candidateWall) || candidateWall != wallSeconds) continue;
+    if (candidate > (INT64_MAX - fractionTicks) / ticksPerSecond ||
+        candidate < (INT64_MIN + fractionTicks) / ticksPerSecond) {
+      continue;
+    }
+    *ticks = candidate * ticksPerSecond + fractionTicks;
+    return true;
+  }
+  return true;
+}
+
+static bool mysqlToTicksExact(const SMySqlCivilTime* civil, int32_t precision, timezone_t zone,
+                              bool hasPreferredOffset, int64_t preferredOffset, int64_t* ticks) {
+  if (civil->year < 0 || civil->year > 9999 || precision < TSDB_TIME_PRECISION_MILLI ||
+      precision > TSDB_TIME_PRECISION_NANO) {
+    return false;
+  }
   int64_t wallSeconds = 0;
   if (!mysqlWallSeconds(civil, &wallSeconds)) return false;
   struct STm converted = {.tm = {.tm_year = civil->year - 1900,
@@ -165,7 +206,10 @@ static bool mysqlToTicks(const SMySqlCivilTime* civil, int32_t precision, timezo
   if (taosTm2Ts(&converted, ticks, precision, zone) == TSDB_CODE_SUCCESS) {
     SMySqlCivilTime actual = {0};
     if (mysqlFromTicks(*ticks, precision, zone, &actual) && mysqlWallSeconds(&actual, &actualWall) &&
-        actualWall == wallSeconds) return true;
+        actualWall == wallSeconds) {
+      return mysqlSelectPreferredOffset(wallSeconds, precision, civil->microsecond, zone, hasPreferredOffset,
+                                        preferredOffset, ticks);
+    }
   }
 
   // mktime may reject a spring gap or normalize it differently across platforms.
@@ -189,8 +233,29 @@ static bool mysqlToTicks(const SMySqlCivilTime* civil, int32_t precision, timezo
     }
   }
   if (lowWall >= wallSeconds || highWall <= wallSeconds || highWall - lowWall <= 1) return false;
-  *ticks = high * TICK_PER_SECOND[precision] +
-           (int64_t)civil->microsecond * TICK_PER_SECOND[precision] / 1000000;
+  int64_t ticksPerSecond = TICK_PER_SECOND[precision];
+  int64_t fractionTicks = (int64_t)civil->microsecond * ticksPerSecond / 1000000;
+  if (high > (INT64_MAX - fractionTicks) / ticksPerSecond ||
+      high < (INT64_MIN + fractionTicks) / ticksPerSecond) {
+    return false;
+  }
+  *ticks = high * ticksPerSecond + fractionTicks;
+  return true;
+}
+
+static bool mysqlToTicks(const SMySqlCivilTime* civil, int32_t precision, timezone_t zone, int64_t* ticks) {
+  return mysqlToTicksExact(civil, precision, zone, false, 0, ticks);
+}
+
+static bool mysqlOffsetAtTicks(int64_t ticks, int32_t precision, const SMySqlCivilTime* civil, int32_t* offset) {
+  int64_t ticksPerSecond = TICK_PER_SECOND[precision];
+  int64_t seconds = ticks / ticksPerSecond;
+  if (ticks % ticksPerSecond < 0) --seconds;
+  int64_t wallSeconds = 0;
+  if (!mysqlWallSeconds(civil, &wallSeconds)) return false;
+  int64_t delta = wallSeconds - seconds;
+  if (delta < INT32_MIN || delta > INT32_MAX) return false;
+  *offset = (int32_t)delta;
   return true;
 }
 
@@ -279,6 +344,29 @@ static int32_t mysqlWriteFormat(SScalarParam* output, int32_t row, const SMySqlC
     result = scratch->formatBuffer;
   }
   int32_t size = tMysqlFormatCivil(civil, format, length, result, capacity);
+  if (size == MYSQL_TIME_FORMAT_NULL) {
+    colDataSetNULL(output->columnData, row);
+    return TSDB_CODE_SUCCESS;
+  }
+  return size < 0 ? TSDB_CODE_FUNC_FUNTION_PARA_VALUE : mysqlWriteText(output, row, result, size, scratch);
+}
+
+static int32_t mysqlWriteTimeFormat(SScalarParam* output, int32_t row, const SMySqlCivilTime* civil,
+                                    const char* format, int32_t length, SMySqlTimeScratch* scratch) {
+  if (length < 0 || length > MYSQL_TIME_MAX_TEXT_BYTES) return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+  if (length == 0) {
+    colDataSetNULL(output->columnData, row);
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t capacity = (length / 2) * 11 + length % 2 + 2;
+  char    smallResult[MYSQL_TEXT_CAP];
+  char*   result = smallResult;
+  if (capacity > MYSQL_TEXT_CAP) {
+    int32_t code = mysqlGrowBuffer(&scratch->formatBuffer, &scratch->formatCapacity, capacity);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    result = scratch->formatBuffer;
+  }
+  int32_t size = tMysqlFormatTimeCivil(civil, format, length, result, capacity);
   if (size == MYSQL_TIME_FORMAT_NULL) {
     colDataSetNULL(output->columnData, row);
     return TSDB_CODE_SUCCESS;
@@ -1137,6 +1225,682 @@ static int32_t mysqlAddTimeRow(const SScalarParam* input, int32_t row, bool subt
   return mysqlWriteText(output, row, text, length, scratch);
 }
 
+#define MYSQL_DAY_USEC 86400000000LL
+
+typedef struct {
+  bool    isMonth;
+  bool    dateOnly;
+  int32_t fields;
+  int64_t weights[5];
+  bool    lastMicro;
+} SMySqlIntervalSpec;
+
+static const SMySqlIntervalSpec kMySqlIntervalSpecs[] = {
+    {false, false, 1, {1}, false},
+    {false, false, 1, {1000000}, false},
+    {false, false, 1, {60000000}, false},
+    {false, false, 1, {3600000000LL}, false},
+    {false, true, 1, {MYSQL_DAY_USEC}, false},
+    {false, true, 1, {7 * MYSQL_DAY_USEC}, false},
+    {true, true, 1, {1}, false},
+    {true, true, 1, {3}, false},
+    {true, true, 1, {12}, false},
+    {false, false, 2, {1000000, 1}, true},
+    {false, false, 3, {60000000, 1000000, 1}, true},
+    {false, false, 2, {60000000, 1000000}, false},
+    {false, false, 4, {3600000000LL, 60000000, 1000000, 1}, true},
+    {false, false, 3, {3600000000LL, 60000000, 1000000}, false},
+    {false, false, 2, {3600000000LL, 60000000}, false},
+    {false, false, 5, {MYSQL_DAY_USEC, 3600000000LL, 60000000, 1000000, 1}, true},
+    {false, false, 4, {MYSQL_DAY_USEC, 3600000000LL, 60000000, 1000000}, false},
+    {false, false, 3, {MYSQL_DAY_USEC, 3600000000LL, 60000000}, false},
+    {false, false, 2, {MYSQL_DAY_USEC, 3600000000LL}, false},
+    {true, true, 2, {12, 1}, false},
+};
+
+static uint64_t mysqlAbsU64(int64_t value) {
+  return value < 0 ? (uint64_t)(-(value + 1)) + 1ULL : (uint64_t)value;
+}
+
+static bool mysqlCheckedAdd(int64_t left, int64_t right, int64_t* result) {
+  if ((right > 0 && left > INT64_MAX - right) || (right < 0 && left < INT64_MIN - right)) return false;
+  *result = left + right;
+  return true;
+}
+
+static bool mysqlCheckedNeg(int64_t value, int64_t* result) {
+  if (value == INT64_MIN) return false;
+  *result = -value;
+  return true;
+}
+
+static bool mysqlCheckedMul(int64_t left, int64_t right, int64_t* result) {
+  bool     negative = (left < 0) != (right < 0);
+  uint64_t ul = mysqlAbsU64(left);
+  uint64_t ur = mysqlAbsU64(right);
+  uint64_t limit = negative ? (uint64_t)INT64_MAX + 1ULL : (uint64_t)INT64_MAX;
+  if (ul != 0 && ur > limit / ul) return false;
+  uint64_t product = ul * ur;
+  if (negative) {
+    if (product == (uint64_t)INT64_MAX + 1ULL) {
+      *result = INT64_MIN;
+    } else {
+      *result = -(int64_t)product;
+    }
+  } else {
+    *result = (int64_t)product;
+  }
+  return true;
+}
+
+static bool mysqlNumericInt64(const SScalarParam* param, int32_t row, int64_t* value) {
+  int8_t type = GET_PARAM_TYPE(param);
+  char*  data = colDataGetData(param->columnData, mysqlRow(param, row));
+  STypeMod typeMod = typeGetTypeModFromColInfo(&param->columnData->info);
+  if (IS_SIGNED_NUMERIC_TYPE(type) || type == TSDB_DATA_TYPE_BOOL) {
+    GET_TYPED_DATA(*value, int64_t, type, data, typeMod);
+    return true;
+  }
+  if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+    uint64_t unsignedValue = 0;
+    GET_TYPED_DATA(unsignedValue, uint64_t, type, data, typeMod);
+    *value = unsignedValue > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)unsignedValue;
+    return true;
+  }
+  if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+    double number = 0;
+    GET_TYPED_DATA(number, double, type, data, typeMod);
+    if (!isfinite(number)) return false;
+    if (number >= 9223372036854775808.0) {
+      *value = INT64_MAX;
+    } else if (number <= -9223372036854775808.0) {
+      *value = INT64_MIN;
+    } else {
+      *value = (int64_t)number;
+    }
+    return true;
+  }
+  if (IS_DECIMAL_TYPE(type)) {
+    *value = decimalToInt64(data, type, param->columnData->info.precision, param->columnData->info.scale);
+    return true;
+  }
+  return false;
+}
+
+static bool mysqlNumericInRange(const SScalarParam* param, int32_t row, int64_t minValue, int64_t maxValue) {
+  int8_t type = GET_PARAM_TYPE(param);
+  char*  data = colDataGetData(param->columnData, mysqlRow(param, row));
+  STypeMod typeMod = typeGetTypeModFromColInfo(&param->columnData->info);
+  if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+    double number = 0;
+    GET_TYPED_DATA(number, double, type, data, typeMod);
+    return isfinite(number) && number >= (double)minValue && number <= (double)maxValue;
+  }
+  if (IS_DECIMAL_TYPE(type)) {
+    char    text[160];
+    int32_t written = decimalToStr((DecimalType*)data, type, param->columnData->info.precision,
+                                   param->columnData->info.scale, text, (int32_t)sizeof(text));
+    if (written != TSDB_CODE_SUCCESS) return false;
+    // Compare the exact decimal text instead of converting to double, which can
+    // round values just outside the range back onto an integer boundary.
+    const char* cursor = text;
+    while (*cursor == ' ') ++cursor;
+    bool negative = false;
+    if (*cursor == '+' || *cursor == '-') {
+      negative = *cursor == '-';
+      ++cursor;
+    }
+    uint64_t intPart = 0;
+    bool     intOverflow = false;
+    int32_t  digits = 0;
+    while (isdigit((unsigned char)*cursor)) {
+      uint64_t digit = (uint64_t)(*cursor++ - '0');
+      if (intPart > (UINT64_MAX - digit) / 10) {
+        intOverflow = true;
+      } else {
+        intPart = intPart * 10 + digit;
+      }
+      ++digits;
+    }
+    bool fractionalNonZero = false;
+    if (*cursor == '.') {
+      ++cursor;
+      while (isdigit((unsigned char)*cursor)) {
+        if (*cursor != '0') fractionalNonZero = true;
+        ++cursor;
+      }
+    }
+    if (*cursor != '\0' || digits == 0) return false;
+    if (negative) {
+      // All current ranges start at 0 or above; only negative zero is in range.
+      return minValue <= 0 && maxValue >= 0 && intPart == 0 && !intOverflow && !fractionalNonZero;
+    }
+    if (intOverflow || (int64_t)intPart < minValue || (int64_t)intPart > maxValue) return false;
+    return (int64_t)intPart != maxValue || !fractionalNonZero;
+  }
+  int64_t value = 0;
+  if (!mysqlNumericInt64(param, row, &value)) return false;
+  return value >= minValue && value <= maxValue;
+}
+
+static bool mysqlDoubleToFixed(double value, char* output, int32_t capacity, int32_t* length) {
+  if (!isfinite(value) || capacity <= 0) return false;
+  if (value == 0) {
+    if (capacity < 2) return false;
+    output[0] = '0';
+    output[1] = '\0';
+    *length = 1;
+    return true;
+  }
+  char    text[128];
+  int32_t count = 0;
+  for (int32_t digits = DBL_DIG; digits <= DBL_DIG + 2; ++digits) {
+    count = snprintf(text, sizeof(text), "%.*g", digits, value);
+    if (count > 0 && count < (int32_t)sizeof(text) && taosStr2Double(text, NULL) == value) break;
+  }
+  if (count <= 0 || count >= (int32_t)sizeof(text)) return false;
+  char* exponentText = strpbrk(text, "eE");
+  if (exponentText == NULL) {
+    if (count >= capacity) return false;
+    memcpy(output, text, (size_t)count);
+    output[count] = '\0';
+    *length = count;
+    return true;
+  }
+  int32_t exponent = atoi(exponentText + 1);
+  *exponentText = '\0';
+  const char* cursor = text;
+  bool        negative = false;
+  if (*cursor == '-') {
+    negative = true;
+    ++cursor;
+  } else if (*cursor == '+') {
+    ++cursor;
+  }
+  char    digits[64];
+  int32_t digitCount = 0;
+  int32_t integerDigits = 0;
+  bool    seenDot = false;
+  for (; *cursor != '\0'; ++cursor) {
+    if (*cursor == '.') {
+      seenDot = true;
+    } else if (isdigit((unsigned char)*cursor)) {
+      if (digitCount >= (int32_t)sizeof(digits)) return false;
+      digits[digitCount++] = *cursor;
+      if (!seenDot) ++integerDigits;
+    }
+  }
+  if (digitCount == 0) return false;
+  int32_t decimalPos = integerDigits + exponent;
+  char    result[512];
+  int32_t pos = 0;
+  if (negative) result[pos++] = '-';
+  if (decimalPos <= 0) {
+    result[pos++] = '0';
+    result[pos++] = '.';
+    for (int32_t i = 0; i < -decimalPos; ++i) {
+      if (pos >= (int32_t)sizeof(result)) return false;
+      result[pos++] = '0';
+    }
+    for (int32_t i = 0; i < digitCount; ++i) {
+      if (pos >= (int32_t)sizeof(result)) return false;
+      result[pos++] = digits[i];
+    }
+  } else if (decimalPos >= digitCount) {
+    for (int32_t i = 0; i < digitCount; ++i) {
+      if (pos >= (int32_t)sizeof(result)) return false;
+      result[pos++] = digits[i];
+    }
+    for (int32_t i = digitCount; i < decimalPos; ++i) {
+      if (pos >= (int32_t)sizeof(result)) return false;
+      result[pos++] = '0';
+    }
+  } else {
+    for (int32_t i = 0; i < decimalPos; ++i) {
+      if (pos >= (int32_t)sizeof(result)) return false;
+      result[pos++] = digits[i];
+    }
+    if (pos >= (int32_t)sizeof(result)) return false;
+    result[pos++] = '.';
+    for (int32_t i = decimalPos; i < digitCount; ++i) {
+      if (pos >= (int32_t)sizeof(result)) return false;
+      result[pos++] = digits[i];
+    }
+  }
+  if (pos >= capacity) return false;
+  memcpy(output, result, (size_t)pos);
+  output[pos] = '\0';
+  *length = pos;
+  return true;
+}
+
+static bool mysqlIntervalExprText(const SScalarParam* param, int32_t row, char* output, int32_t capacity,
+                                  int32_t* length, SMySqlTimeScratch* scratch, int32_t* code) {
+  int8_t type = GET_PARAM_TYPE(param);
+  if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR || type == TSDB_DATA_TYPE_BINARY) {
+    return mysqlText(param, row, output, capacity, length, scratch, code);
+  }
+  if (IS_SIGNED_NUMERIC_TYPE(type)) {
+    int64_t value = 0;
+    GET_TYPED_DATA(value, int64_t, type, colDataGetData(param->columnData, mysqlRow(param, row)),
+                   typeGetTypeModFromColInfo(&param->columnData->info));
+    int32_t written = snprintf(output, capacity, "%lld", (long long)value);
+    if (written < 0 || written >= capacity) return false;
+    *length = written;
+    return true;
+  }
+  if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+    uint64_t value = 0;
+    GET_TYPED_DATA(value, uint64_t, type, colDataGetData(param->columnData, mysqlRow(param, row)),
+                   typeGetTypeModFromColInfo(&param->columnData->info));
+    int32_t written = snprintf(output, capacity, "%llu", (unsigned long long)value);
+    if (written < 0 || written >= capacity) return false;
+    *length = written;
+    return true;
+  }
+  if (IS_DECIMAL_TYPE(type)) {
+    int32_t written = decimalToStr((DecimalType*)colDataGetData(param->columnData, mysqlRow(param, row)), type,
+                                   param->columnData->info.precision, param->columnData->info.scale, output,
+                                   capacity);
+    if (written != TSDB_CODE_SUCCESS) return false;
+    *length = (int32_t)strlen(output);
+    return true;
+  }
+  if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+    double value = 0;
+    GET_TYPED_DATA(value, double, type, colDataGetData(param->columnData, mysqlRow(param, row)),
+                   typeGetTypeModFromColInfo(&param->columnData->info));
+    return mysqlDoubleToFixed(value, output, capacity, length);
+  }
+  return false;
+}
+
+static bool mysqlParseTextInt64(const char* text, int32_t length, int64_t* result) {
+  int32_t pos = 0;
+  while (pos < length && isspace((unsigned char)text[pos])) ++pos;
+  bool negative = false;
+  if (pos < length && (text[pos] == '+' || text[pos] == '-')) {
+    negative = text[pos] == '-';
+    ++pos;
+  }
+  uint64_t value = 0;
+  int32_t  digits = 0;
+  uint64_t limit = negative ? (uint64_t)INT64_MAX + 1ULL : (uint64_t)INT64_MAX;
+  while (pos < length && isdigit((unsigned char)text[pos])) {
+    uint64_t digit = (uint64_t)(text[pos++] - '0');
+    if (value > (limit - digit) / 10) return false;
+    value = value * 10 + digit;
+    ++digits;
+  }
+  if (digits == 0) return false;
+  if (negative) {
+    *result = value == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)value;
+  } else {
+    *result = (int64_t)value;
+  }
+  return true;
+}
+
+static bool mysqlParseTextSecondsMicros(const char* text, int32_t length, int64_t* result) {
+  int32_t pos = 0;
+  while (pos < length && isspace((unsigned char)text[pos])) ++pos;
+  bool negative = false;
+  if (pos < length && (text[pos] == '+' || text[pos] == '-')) {
+    negative = text[pos] == '-';
+    ++pos;
+  }
+  uint64_t seconds = 0;
+  int32_t  digits = 0;
+  while (pos < length && isdigit((unsigned char)text[pos])) {
+    uint64_t digit = (uint64_t)(text[pos++] - '0');
+    if (seconds > ((uint64_t)INT64_MAX - digit) / 10) return false;
+    seconds = seconds * 10 + digit;
+    ++digits;
+  }
+  uint64_t micros = 0;
+  if (pos < length && text[pos] == '.') {
+    ++pos;
+    int32_t count = 0;
+    int32_t fractionDigits = 0;
+    while (pos < length && isdigit((unsigned char)text[pos])) {
+      if (count < 6) {
+        micros = micros * 10 + (uint64_t)(text[pos] - '0');
+      }
+      ++count;
+      ++fractionDigits;
+      ++pos;
+    }
+    int32_t padded = count;
+    while (padded++ < 6) micros *= 10;
+    digits += fractionDigits;
+  }
+  if (digits == 0) return false;
+  uint64_t maxMicros = negative ? (uint64_t)INT64_MAX + 1ULL : (uint64_t)INT64_MAX;
+  if (seconds > maxMicros / 1000000ULL) return false;
+  uint64_t total = seconds * 1000000ULL;
+  if (micros > maxMicros - total) return false;
+  total += micros;
+  if (negative) {
+    *result = total == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)total;
+  } else {
+    *result = (int64_t)total;
+  }
+  return true;
+}
+
+static bool mysqlScaleIntervalValue(int64_t raw, EMySqlTimeUnit unit, int64_t* result) {
+  int64_t factor = 1;
+  switch (unit) {
+    case MYSQL_UNIT_MINUTE: factor = 60000000LL; break;
+    case MYSQL_UNIT_HOUR: factor = 3600000000LL; break;
+    case MYSQL_UNIT_DAY: factor = MYSQL_DAY_USEC; break;
+    case MYSQL_UNIT_WEEK: factor = 7 * MYSQL_DAY_USEC; break;
+    case MYSQL_UNIT_QUARTER: factor = 3; break;
+    case MYSQL_UNIT_YEAR: factor = 12; break;
+    case MYSQL_UNIT_MICROSECOND:
+    case MYSQL_UNIT_MONTH: factor = 1; break;
+    default: return false;
+  }
+  return mysqlCheckedMul(raw, factor, result);
+}
+
+static bool mysqlSingleIntervalValue(const SScalarParam* param, int32_t row, EMySqlTimeUnit unit,
+                                     SMySqlTimeScratch* scratch, int32_t* code, int64_t* result) {
+  int8_t type = GET_PARAM_TYPE(param);
+  bool   isSecond = unit == MYSQL_UNIT_SECOND;
+  int64_t raw = 0;
+  if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR || type == TSDB_DATA_TYPE_BINARY) {
+    char    text[MYSQL_TEXT_CAP];
+    int32_t length = 0;
+    if (!mysqlText(param, row, text, sizeof(text), &length, scratch, code)) return false;
+    if (!(isSecond ? mysqlParseTextSecondsMicros(text, length, &raw)
+                   : mysqlParseTextInt64(text, length, &raw))) {
+      return false;
+    }
+    if (isSecond) {
+      *result = raw;
+      return true;
+    }
+    return mysqlScaleIntervalValue(raw, unit, result);
+  }
+  if (isSecond) {
+    if (IS_DECIMAL_TYPE(type)) {
+      char    text[160];
+      int32_t written = decimalToStr((DecimalType*)colDataGetData(param->columnData, mysqlRow(param, row)), type,
+                                     param->columnData->info.precision, param->columnData->info.scale, text,
+                                     (int32_t)sizeof(text));
+      if (written != TSDB_CODE_SUCCESS) return false;
+      if (!mysqlParseTextSecondsMicros(text, (int32_t)strlen(text), &raw)) return false;
+      *result = raw;
+      return true;
+    }
+    if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+      double value = 0;
+      GET_TYPED_DATA(value, double, type, colDataGetData(param->columnData, mysqlRow(param, row)),
+                     typeGetTypeModFromColInfo(&param->columnData->info));
+      char    text[512];
+      int32_t length = 0;
+      if (!mysqlDoubleToFixed(value, text, (int32_t)sizeof(text), &length)) return false;
+      if (!mysqlParseTextSecondsMicros(text, length, &raw)) return false;
+      *result = raw;
+      return true;
+    }
+    if (!mysqlNumericInt64(param, row, &raw)) return false;
+    if (!mysqlCheckedMul(raw, 1000000LL, &raw)) return false;
+    *result = raw;
+    return true;
+  }
+  if (!mysqlNumericInt64(param, row, &raw)) return false;
+  return mysqlScaleIntervalValue(raw, unit, result);
+}
+
+static bool mysqlParseCompositeInterval(const char* text, int32_t length, const SMySqlIntervalSpec* spec,
+                                        int64_t* result) {
+  int32_t pos = 0;
+  while (pos < length && isspace((unsigned char)text[pos])) ++pos;
+  bool negative = false;
+  if (pos < length && (text[pos] == '-' || text[pos] == '+')) {
+    negative = text[pos] == '-';
+    ++pos;
+  }
+  int64_t values[8];
+  int32_t digitCounts[8];
+  char    previous[8];
+  int32_t count = 0;
+  while (pos < length) {
+    while (pos < length && !isdigit((unsigned char)text[pos])) ++pos;
+    if (pos >= length) break;
+    if (count >= 8) return false;
+    previous[count] = pos > 0 ? text[pos - 1] : '\0';
+    uint64_t value = 0;
+    int32_t  digits = 0;
+    while (pos < length && isdigit((unsigned char)text[pos])) {
+      uint64_t digit = (uint64_t)(text[pos++] - '0');
+      if (value > ((uint64_t)INT64_MAX - digit) / 10) return false;
+      value = value * 10 + digit;
+      ++digits;
+    }
+    values[count] = (int64_t)value;
+    digitCounts[count] = digits;
+    ++count;
+  }
+  if (count == 0 || count > spec->fields) return false;
+  int32_t start = spec->fields - count;
+  int64_t total = 0;
+  for (int32_t i = 0; i < count; ++i) {
+    int32_t field = start + i;
+    int64_t value = values[i];
+    if (field == spec->fields - 1 && spec->lastMicro && previous[i] == '.') {
+      int32_t digits = digitCounts[i];
+      if (digits <= 6) {
+        int64_t scale = 1;
+        for (int32_t j = digits; j < 6; ++j) scale *= 10;
+        if (!mysqlCheckedMul(value, scale, &value)) return false;
+      } else {
+        int64_t first = value;
+        for (int32_t j = 0; j < digits - 7; ++j) first /= 10;
+        int64_t keep = first / 10;
+        if (first % 10 >= 5) ++keep;
+        value = keep;
+      }
+    }
+    int64_t term = 0;
+    if (!mysqlCheckedMul(value, spec->weights[field], &term)) return false;
+    if (!mysqlCheckedAdd(total, term, &total)) return false;
+  }
+  if (negative) return mysqlCheckedNeg(total, result);
+  *result = total;
+  return true;
+}
+
+static bool mysqlIsLeapYear(int32_t year) {
+  return year != 0 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+static int32_t mysqlDaysInMonthValue(int32_t year, int32_t month) {
+  static const int8_t daysByMonth[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (month < 1 || month > 12) return 0;
+  return daysByMonth[month] + (month == 2 && mysqlIsLeapYear(year));
+}
+
+static bool mysqlCivilCompleteDate(const SMySqlCivilTime* civil) {
+  if (!civil->hasDate || civil->year < 0 || civil->year > 9999 || civil->month < 1 || civil->month > 12 ||
+      civil->day < 1) {
+    return false;
+  }
+  return civil->day <= mysqlDaysInMonthValue(civil->year, civil->month);
+}
+
+static bool mysqlCivilAddMonths(SMySqlCivilTime* civil, int64_t deltaMonths) {
+  int64_t base = (int64_t)civil->year * 12 + (civil->month - 1);
+  int64_t total = 0;
+  if (!mysqlCheckedAdd(base, deltaMonths, &total)) return false;
+  int64_t year = total / 12;
+  int64_t monthIndex = total % 12;
+  if (monthIndex < 0) {
+    monthIndex += 12;
+    --year;
+  }
+  if (year < 0 || year > 9999) return false;
+  int32_t month = (int32_t)monthIndex + 1;
+  int32_t days = mysqlDaysInMonthValue((int32_t)year, month);
+  int32_t day = civil->day;
+  if (day < 1) return false;
+  if (day > days) day = days;
+  civil->year = (int32_t)year;
+  civil->month = month;
+  civil->day = day;
+  civil->hasDate = true;
+  return true;
+}
+
+static bool mysqlCivilAddMicros(SMySqlCivilTime* civil, int64_t deltaMicros) {
+  int64_t dayNumber = tMysqlDayNumber(civil->year, civil->month, civil->day);
+  if (dayNumber < 0) return false;
+  int64_t base = 0;
+  if (!mysqlCheckedMul(dayNumber, MYSQL_DAY_USEC, &base)) return false;
+  int64_t timeMicros = (int64_t)civil->hour * 3600000000LL + (int64_t)civil->minute * 60000000LL +
+                       (int64_t)civil->second * 1000000LL + civil->microsecond;
+  int64_t total = 0;
+  if (!mysqlCheckedAdd(base, timeMicros, &total)) return false;
+  if (!mysqlCheckedAdd(total, deltaMicros, &total)) return false;
+  int64_t minDay = tMysqlDayNumber(1, 1, 1);
+  int64_t maxDay = tMysqlDayNumber(9999, 12, 31);
+  int64_t minTotal = 0;
+  int64_t maxTotal = 0;
+  if (!mysqlCheckedMul(minDay, MYSQL_DAY_USEC, &minTotal) ||
+      !mysqlCheckedMul(maxDay, MYSQL_DAY_USEC, &maxTotal)) {
+    return false;
+  }
+  maxTotal += MYSQL_DAY_USEC - 1;
+  if (total < minTotal || total > maxTotal) return false;
+  int64_t newDay = total / MYSQL_DAY_USEC;
+  int64_t remainder = total % MYSQL_DAY_USEC;
+  SMySqlCivilTime result = {0};
+  if (!tMysqlFromDayNumber(newDay, &result)) return false;
+  civil->year = result.year;
+  civil->month = result.month;
+  civil->day = result.day;
+  civil->hour = (int32_t)(remainder / 3600000000LL);
+  remainder %= 3600000000LL;
+  civil->minute = (int32_t)(remainder / 60000000LL);
+  remainder %= 60000000LL;
+  civil->second = (int32_t)(remainder / 1000000LL);
+  civil->microsecond = (int32_t)(remainder % 1000000LL);
+  civil->hasDate = true;
+  civil->hasTime = true;
+  return true;
+}
+
+static const char* mysqlGetFormatLookup(const char* type, const char* region) {
+  static const char* const formats[3][5] = {
+      {"%m.%d.%Y", "%Y-%m-%d", "%Y-%m-%d", "%d.%m.%Y", "%Y%m%d"},
+      {"%h:%i:%s %p", "%H:%i:%s", "%H:%i:%s", "%H.%i.%s", "%H%i%s"},
+      {"%Y-%m-%d %H.%i.%s", "%Y-%m-%d %H:%i:%s", "%Y-%m-%d %H:%i:%s", "%Y-%m-%d %H.%i.%s", "%Y%m%d%H%i%s"},
+  };
+  static const char* const regions[] = {"USA", "JIS", "ISO", "EUR", "INTERNAL"};
+  int32_t typeIndex = -1;
+  if (strcasecmp(type, "DATE") == 0) {
+    typeIndex = 0;
+  } else if (strcasecmp(type, "TIME") == 0) {
+    typeIndex = 1;
+  } else if (strcasecmp(type, "DATETIME") == 0 || strcasecmp(type, "TIMESTAMP") == 0) {
+    typeIndex = 2;
+  } else {
+    return NULL;
+  }
+  for (int32_t i = 0; i < 5; ++i) {
+    if (strcasecmp(region, regions[i]) == 0) return formats[typeIndex][i];
+  }
+  return NULL;
+}
+
+static bool mysqlParseSecondText(const char* text, int32_t length, int64_t* whole, int32_t* micro,
+                                 bool* negative, bool* carry) {
+  int32_t pos = 0;
+  while (pos < length && isspace((unsigned char)text[pos])) ++pos;
+  bool neg = false;
+  if (pos < length && (text[pos] == '+' || text[pos] == '-')) {
+    neg = text[pos] == '-';
+    ++pos;
+  }
+  uint64_t value = 0;
+  int32_t  digits = 0;
+  while (pos < length && isdigit((unsigned char)text[pos])) {
+    uint64_t digit = (uint64_t)(text[pos++] - '0');
+    if (value > ((uint64_t)INT64_MAX - digit) / 10) return false;
+    value = value * 10 + digit;
+    ++digits;
+  }
+  int32_t fraction = 0;
+  if (pos < length && text[pos] == '.') {
+    ++pos;
+    int32_t count = 0;
+    bool    roundUp = false;
+    while (pos < length && isdigit((unsigned char)text[pos])) {
+      if (count < 6) {
+        fraction = fraction * 10 + (text[pos] - '0');
+      } else if (count == 6) {
+        roundUp = text[pos] >= '5';
+      }
+      ++count;
+      ++pos;
+      ++digits;
+    }
+    while (count++ < 6) fraction *= 10;
+    if (roundUp) ++fraction;
+  }
+  if (digits == 0) return false;
+  int64_t resultWhole = (int64_t)value;
+  bool    roundedCarry = false;
+  if (fraction >= 1000000) {
+    fraction = 0;
+    if (!mysqlCheckedAdd(resultWhole, 1, &resultWhole)) return false;
+    roundedCarry = true;
+  }
+  *whole = resultWhole;
+  *micro = fraction;
+  *negative = neg;
+  if (carry != NULL) *carry = roundedCarry;
+  return true;
+}
+
+static bool mysqlMakeTimeValue(const SScalarParam* input, int32_t row, int64_t* hour, int64_t* minute,
+                               int64_t* second, int32_t* microsecond, bool* secondCarry) {
+  if (!mysqlNumericInRange(&input[0], row, 0, 23) || !mysqlNumericInRange(&input[1], row, 0, 59)) return false;
+  if (!mysqlNumericInt64(&input[0], row, hour) || !mysqlNumericInt64(&input[1], row, minute)) return false;
+  *secondCarry = false;
+  int8_t type = GET_PARAM_TYPE(&input[2]);
+  if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+    double value = 0;
+    GET_TYPED_DATA(value, double, type, colDataGetData(input[2].columnData, mysqlRow(&input[2], row)),
+                   typeGetTypeModFromColInfo(&input[2].columnData->info));
+    char    text[512];
+    int32_t length = 0;
+    if (!mysqlDoubleToFixed(value, text, (int32_t)sizeof(text), &length)) return false;
+    bool negative = false;
+    return mysqlParseSecondText(text, length, second, microsecond, &negative, secondCarry) && !negative;
+  }
+  if (IS_DECIMAL_TYPE(type)) {
+    char    text[160];
+    int32_t written = decimalToStr((DecimalType*)colDataGetData(input[2].columnData, mysqlRow(&input[2], row)), type,
+                                   input[2].columnData->info.precision, input[2].columnData->info.scale, text,
+                                   (int32_t)sizeof(text));
+    if (written != TSDB_CODE_SUCCESS) return false;
+    bool negative = false;
+    return mysqlParseSecondText(text, (int32_t)strlen(text), second, microsecond, &negative, secondCarry) &&
+           !negative;
+  }
+  if (IS_SIGNED_NUMERIC_TYPE(type) || IS_UNSIGNED_NUMERIC_TYPE(type)) {
+    int64_t value = 0;
+    if (!mysqlNumericInt64(&input[2], row, &value) || value < 0) return false;
+    *second = value;
+    *microsecond = 0;
+    return true;
+  }
+  return false;
+}
+
 static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SScalarParam* output,
                                      SMySqlTimeScratch* scratch) {
   if (inputNum < 3) return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
@@ -1161,7 +1925,10 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
   for (int32_t row = 0; row < rows; ++row) {
     bool nullValue = false;
     for (int32_t i = 0; i < argumentCount; ++i) {
-      if (colDataIsNull_s(input[i].columnData, mysqlRow(&input[i], row))) nullValue = true;
+      if (GET_PARAM_TYPE(&input[i]) == TSDB_DATA_TYPE_NULL ||
+          colDataIsNull_s(input[i].columnData, mysqlRow(&input[i], row))) {
+        nullValue = true;
+      }
     }
     if (nullValue) {
       colDataSetNULL(output->columnData, row);
@@ -1334,6 +2101,183 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
         if (valid) code = colDataSetVal(output->columnData, row, (char*)&value, false);
         break;
       }
+      case FUNCTION_TYPE_MYSQL_TIME_FORMAT: {
+        char    format[MYSQL_TEXT_CAP];
+        int32_t formatLen = 0;
+        valid = mysqlCivil(&input[0], row, true, &civil, scratch, &code, NULL);
+        if (valid) valid = mysqlText(&input[1], row, format, sizeof(format), &formatLen, scratch, &code);
+        if (valid) code = mysqlWriteTimeFormat(output, row, &civil, format, formatLen, scratch);
+        break;
+      }
+      case FUNCTION_TYPE_MYSQL_GET_FORMAT: {
+        char    typeText[32];
+        char    regionText[64];
+        int32_t typeLen = 0;
+        int32_t regionLen = 0;
+        valid = mysqlText(&input[0], row, typeText, sizeof(typeText), &typeLen, scratch, &code) &&
+                mysqlText(&input[1], row, regionText, sizeof(regionText), &regionLen, scratch, &code);
+        if (valid) {
+          const char* format = mysqlGetFormatLookup(typeText, regionText);
+          if (format == NULL) {
+            valid = false;
+          } else {
+            code = mysqlWriteText(output, row, format, (int32_t)strlen(format), scratch);
+          }
+        }
+        break;
+      }
+      case FUNCTION_TYPE_MYSQL_MAKETIME: {
+        int64_t hour = 0;
+        int64_t minute = 0;
+        int64_t second = 0;
+        int32_t microsecond = 0;
+        bool    secondCarry = false;
+        valid = mysqlMakeTimeValue(input, row, &hour, &minute, &second, &microsecond, &secondCarry);
+        if (valid && (second < 0 || second > 60)) valid = false;
+        if (valid && second == 60 && !secondCarry) valid = false;
+        if (valid) {
+          SMySqlCivilTime timeCivil = {.year = 1970, .month = 1, .day = 1, .hasDate = true, .hasTime = true};
+          int64_t         timeMicros = ((hour * 3600 + minute * 60 + second) * 1000000LL) + microsecond;
+          valid = mysqlCivilAddMicros(&timeCivil, timeMicros);
+          int64_t ticks = 0;
+          if (valid) valid = mysqlToTicks(&timeCivil, precision, input[0].tz, &ticks);
+          if (valid) code = colDataSetVal(output->columnData, row, (char*)&ticks, false);
+        }
+        break;
+      }
+      case FUNCTION_TYPE_MYSQL_MAKEDATE: {
+        int64_t year = 0;
+        int64_t dayOfYear = 0;
+        valid = mysqlNumericInRange(&input[0], row, 0, 9999) &&
+                mysqlNumericInt64(&input[0], row, &year) && mysqlNumericInt64(&input[1], row, &dayOfYear);
+        if (valid && (year < 0 || year > 9999 || dayOfYear <= 0)) valid = false;
+        if (valid) {
+          int32_t y = (int32_t)year;
+          if (y < 100) y += y < 70 ? 2000 : 1900;
+          int64_t base = tMysqlDayNumber(y, 1, 1);
+          int64_t maxDay = tMysqlDayNumber(9999, 12, 31);
+          if (base < 0 || dayOfYear > maxDay - base + 1 || !tMysqlFromDayNumber(base + dayOfYear - 1, &civil)) {
+            valid = false;
+          } else {
+            int64_t ticks = 0;
+            valid = mysqlToTicks(&civil, precision, input[0].tz, &ticks);
+            if (valid) code = colDataSetVal(output->columnData, row, (char*)&ticks, false);
+          }
+        }
+        break;
+      }
+      case FUNCTION_TYPE_MYSQL_DATE_ADD:
+      case FUNCTION_TYPE_MYSQL_DATE_SUB:
+      case FUNCTION_TYPE_MYSQL_SUBDATE: {
+        bool     isTimestamp = GET_PARAM_TYPE(&input[0]) == TSDB_DATA_TYPE_TIMESTAMP;
+        bool     hasInputTime = false;
+        int32_t  subMicroNanos = 0;
+        bool     hasPreferredOffset = false;
+        int32_t  preferredOffset = 0;
+        if (isTimestamp) {
+          int64_t rawTicks = mysqlInteger(&input[0], row);
+          int32_t inPrecision = input[0].columnData->info.precision;
+          valid = mysqlFromTicksExact(rawTicks, inPrecision, input[0].tz, &civil, &subMicroNanos);
+          if (valid) {
+            hasPreferredOffset = mysqlOffsetAtTicks(rawTicks, inPrecision, &civil, &preferredOffset);
+          }
+        } else {
+          valid = mysqlCivil(&input[0], row, false, &civil, scratch, &code, NULL);
+          hasInputTime = civil.hasTime;
+        }
+        if (valid && !mysqlCivilCompleteDate(&civil)) valid = false;
+        if (valid) {
+          char     unitBuffer[32];
+          const char* unitName = NULL;
+          bool     daysForm = op == FUNCTION_TYPE_MYSQL_SUBDATE && argumentCount == 2;
+          if (daysForm) {
+            unitName = "DAY";
+          } else {
+            int32_t unitLen = 0;
+            valid = mysqlText(&input[2], row, unitBuffer, sizeof(unitBuffer), &unitLen, scratch, &code);
+            if (valid) unitName = unitBuffer;
+          }
+          EMySqlTimeUnit unit = tMysqlParseTimeUnit(unitName);
+          if (valid && unit == MYSQL_UNIT_INVALID) valid = false;
+          if (valid) {
+            const SMySqlIntervalSpec* spec = &kMySqlIntervalSpecs[unit];
+            int64_t months = 0;
+            int64_t micros = 0;
+            int64_t value = 0;
+            if (spec->fields > 1) {
+              char    text[MYSQL_TEXT_CAP];
+              int32_t textLen = 0;
+              valid = mysqlIntervalExprText(&input[1], row, text, sizeof(text), &textLen, scratch, &code);
+              if (valid) valid = mysqlParseCompositeInterval(text, textLen, spec, &value);
+              if (valid) {
+                if (spec->isMonth) {
+                  months = value;
+                } else {
+                  micros = value;
+                }
+              }
+            } else {
+              valid = mysqlSingleIntervalValue(&input[1], row, unit, scratch, &code, &value);
+              if (valid) {
+                if (spec->isMonth) {
+                  months = value;
+                } else {
+                  micros = value;
+                }
+              }
+            }
+            if (valid && (op == FUNCTION_TYPE_MYSQL_DATE_SUB || op == FUNCTION_TYPE_MYSQL_SUBDATE)) {
+              if (spec->isMonth) {
+                valid = mysqlCheckedNeg(months, &months);
+              } else {
+                valid = mysqlCheckedNeg(micros, &micros);
+              }
+            }
+            if (valid) {
+              if (spec->isMonth) {
+                valid = mysqlCivilAddMonths(&civil, months);
+              } else {
+                valid = mysqlCivilAddMicros(&civil, micros);
+              }
+            }
+            if (valid) {
+              if (isTimestamp) {
+                int32_t outPrecision = input[0].columnData->info.precision;
+                int64_t ticks = 0;
+                valid = mysqlToTicksExact(&civil, outPrecision, input[0].tz, hasPreferredOffset, preferredOffset,
+                                          &ticks);
+                if (valid && subMicroNanos != 0) {
+                  if (ticks > INT64_MAX - subMicroNanos) {
+                    valid = false;
+                  } else {
+                    ticks += subMicroNanos;
+                  }
+                }
+                if (valid) code = colDataSetVal(output->columnData, row, (char*)&ticks, false);
+              } else {
+                bool    dateOnly = !hasInputTime && spec->dateOnly;
+                char    result[64];
+                int32_t len = 0;
+                if (dateOnly) {
+                  len = snprintf(result, sizeof(result), "%04d-%02d-%02d", civil.year, civil.month, civil.day);
+                } else {
+                  len = snprintf(result, sizeof(result), "%04d-%02d-%02d %02d:%02d:%02d", civil.year, civil.month,
+                                 civil.day, civil.hour, civil.minute, civil.second);
+                  if (len > 0 && civil.microsecond != 0) {
+                    len += snprintf(result + len, sizeof(result) - len, ".%06d", civil.microsecond);
+                  }
+                }
+                if (len < 0 || len >= (int32_t)sizeof(result)) {
+                  valid = false;
+                } else {
+                  code = mysqlWriteText(output, row, result, len, scratch);
+                }
+              }
+            }
+          }
+        }
+        break;
+      }
       default:
       mysql_date_path:
         valid = mysqlCivil(&input[0], row,
@@ -1407,7 +2351,15 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
             if (offsetInstant.parsed) {
               ticks = offsetInstant.ticks;
             } else {
-              valid = mysqlToTicks(&civil, TSDB_TIME_PRECISION_MICRO, input[0].tz, &ticks);
+              bool    hasPreferredOffset = false;
+              int32_t preferredOffset = 0;
+              if (GET_PARAM_TYPE(&input[0]) == TSDB_DATA_TYPE_TIMESTAMP) {
+                int64_t rawTicks = mysqlInteger(&input[0], row);
+                hasPreferredOffset = mysqlOffsetAtTicks(rawTicks, input[0].columnData->info.precision, &civil,
+                                                        &preferredOffset);
+              }
+              valid = mysqlToTicksExact(&civil, TSDB_TIME_PRECISION_MICRO, input[0].tz, hasPreferredOffset,
+                                        preferredOffset, &ticks);
             }
             if (valid) code = mysqlWriteUnixTimestamp(output, row, ticks);
             break;
