@@ -684,7 +684,12 @@ SPrivSetArgs privArgsSet(SAstCreateContext* pCxt, int32_t type, SToken* t1, STok
       }
     }
   } else if (type == 1) { // read
-    if (t1->n == 18) {
+    if (t1->n == 7) {
+      if (taosStrncasecmp(t1->z, TSDB_WORD_ADAPTER, 7) == 0 && t2 && t2->n == 7 &&
+          taosStrncasecmp(t2->z, TSDB_WORD_METRICS, 7) == 0) {
+        return PRIV_SET_TYPE(PRIV_ADAPTER_METRICS_READ);
+      }
+    } else if (t1->n == 18) {
       if (taosStrncasecmp(t1->z, TSDB_INFORMATION_SCHEMA_DB, 18) == 0) {
         if (!t2) goto _err;
         if (t2->n == 5) {
