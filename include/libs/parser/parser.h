@@ -156,6 +156,7 @@ typedef struct SParseContext {
     };
   };
   const char* svrVer;
+  bool        streamTriggerSourceCols;
   SArray*     pTableMetaPos;    // sql table pos => catalog data pos
   SArray*     pTableVgroupPos;  // sql table pos => catalog data pos
   int64_t     allocatorId;
