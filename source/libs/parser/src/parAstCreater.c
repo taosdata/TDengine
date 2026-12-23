@@ -19,6 +19,7 @@
 #include <uv.h>
 #endif
 
+#include <ctype.h>
 #include <regex.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -29,6 +30,7 @@
 #include "parUtil.h"
 #include "tglobal.h"
 #include "ttime.h"
+#include "tmysqltime.h"
 #include "cmdnodes.h"
 #include "osMemory.h"
 #include "osString.h"
@@ -1849,7 +1851,73 @@ _err:
   return NULL;
 }
 
+// TIMESTAMPDIFF / TIMESTAMPADD take an unquoted unit word in the first position. The grammar parses it as an
+// ordinary expression, so an unqualified identifier arrives here as a column node. Turn it into an upper-case
+// string constant (SQL_TSI_ prefix removed) before translation can resolve it as a column. Anything else in
+// that position (quoted string, number, NULL, placeholder) is a parameter type error; expressions and qualified
+// columns are left for the function translator to reject. Unit names are validated there.
+static int32_t rewriteMysqlTimeUnitParam(SAstCreateContext* pCxt, const SToken* pFuncName, SNodeList* pParameterList) {
+  static const char* const kNames[] = {"timestampdiff", "timestampadd"};
+  bool                     match = false;
+  for (int32_t i = 0; i < 2; ++i) {
+    if (pFuncName->n == strlen(kNames[i]) && 0 == strncasecmp(kNames[i], pFuncName->z, pFuncName->n)) {
+      match = true;
+      break;
+    }
+  }
+  if (!match || pParameterList == NULL) return TSDB_CODE_SUCCESS;
+  // A wrong argument count still rewrites the unit word, so that the translator reports the count error instead of
+  // resolving the word as a column ("Invalid column name: day"). Only the quoted-unit type error below needs 3 arguments.
+  bool countOk = LIST_LENGTH(pParameterList) == 3;
+
+  SListCell* pCell = nodesListGetCell(pParameterList, 0);
+  if (pCell == NULL || pCell->pNode == NULL) return TSDB_CODE_SUCCESS;
+  SNode* pFirst = pCell->pNode;
+  if (nodeType(pFirst) == QUERY_NODE_VALUE) {
+    if (!countOk) return TSDB_CODE_SUCCESS;
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_FUNC_FUNTION_PARA_TYPE,
+                                   "Invalid function para type: the unit of %.*s must be an unquoted word",
+                                   (int)pFuncName->n, pFuncName->z);
+  }
+  if (nodeType(pFirst) != QUERY_NODE_COLUMN) return TSDB_CODE_SUCCESS;
+  SColumnNode* pCol = (SColumnNode*)pFirst;
+  if (pCol->tableAlias[0] != '\0' || pCol->tableName[0] != '\0' || pCol->dbName[0] != '\0') return TSDB_CODE_SUCCESS;
+
+  char    unit[TSDB_COL_NAME_LEN] = {0};
+  int32_t n = (int32_t)strlen(pCol->colName);
+  const char* z = pCol->colName;
+  // MySQL 9.7.4 accepts only MICROSECOND for microseconds. Preserve the
+  // prefix on SQL_TSI_MICROSECOND so the translator rejects it.
+  int32_t skip = tMysqlTimeStampUnitPrefixLen(z, n);
+  if (skip > n) skip = n;
+  z += skip;
+  n -= skip;
+  // An over-long identifier cannot be a unit word (the longest is 11 bytes); keep its head so the translator reports a
+  // unit value error. `unit` is zero-filled, so the copy below always yields a NUL terminated string.
+  if (n >= (int32_t)sizeof(unit)) n = (int32_t)sizeof(unit) - 1;
+  for (int32_t i = 0; i < n; ++i) unit[i] = (char)toupper((unsigned char)z[i]);
+
+  SValueNode* pValue = NULL;
+  int32_t     code = nodesMakeNode(QUERY_NODE_VALUE, (SNode**)&pValue);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  pValue->literal = taosStrdup(unit);
+  if (pValue->literal == NULL) {
+    nodesDestroyNode((SNode*)pValue);
+    return generateSyntaxErrMsg(&pCxt->msgBuf, terrno, "Out of memory");
+  }
+  pValue->node.resType.type = TSDB_DATA_TYPE_BINARY;
+  pValue->node.resType.bytes = (int32_t)strlen(unit);
+  pValue->translate = false;
+  pValue->tz = pCxt->pQueryCxt->timezone;
+  pValue->charsetCxt = pCxt->pQueryCxt->charsetCxt;
+  nodesDestroyNode(pFirst);
+  pCell->pNode = (SNode*)pValue;
+  return TSDB_CODE_SUCCESS;
+}
+
 SNode* createFunctionNode(SAstCreateContext* pCxt, const SToken* pFuncName, SNodeList* pParameterList) {
+  CHECK_PARSER_STATUS(pCxt);
+  pCxt->errCode = rewriteMysqlTimeUnitParam(pCxt, pFuncName, pParameterList);
   CHECK_PARSER_STATUS(pCxt);
   // RECORD_RECV_TIME: _recv_time is a pseudo column keyword reading the hidden receive-time column (reserved column id).
   // The translator binds it to the table meta, or reports an error when the table does not record the receive time.

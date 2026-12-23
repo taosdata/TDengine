@@ -244,6 +244,17 @@ typedef enum EFunctionType {
   // fmValidateFuncNode / fmValidateFuncInputTypes / parTranslater, which require
   // the trailing (TINYINT, TINYINT, BIGINT) runtime context of time functions.
   FUNCTION_TYPE_MYSQL_FORMAT,
+  // MySQL TIMESTAMPDIFF family. The date-time group (TIMESTAMPDIFF..SUBTIME, contiguous) is an explicit
+  // member of the MySQL time function set (see fmIsMySqlTimeFunc) although it lies outside the
+  // [CURDATE, YEARWEEK] range. Appended after FORMAT (the last existing entry of this block) so serialized plans keep
+  // existing enum values.
+  FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF,
+  FUNCTION_TYPE_MYSQL_TIMESTAMPADD,
+  FUNCTION_TYPE_MYSQL_ADDTIME,
+  FUNCTION_TYPE_MYSQL_SUBTIME,
+  // Period group: plain integer functions, no hidden runtime context parameters.
+  FUNCTION_TYPE_MYSQL_PERIOD_ADD,
+  FUNCTION_TYPE_MYSQL_PERIOD_DIFF,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,

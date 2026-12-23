@@ -2492,6 +2492,161 @@ TEST(FunctionMgtTest, rejectsInvalidMySqlDateTimeRuntimeContext) {
   EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncNode(function, error, sizeof(error)));
 }
 
+TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // Serialized plans store funcType, so new members must follow the existing ones without shifting them.
+  static_assert(FUNCTION_TYPE_MYSQL_FORMAT == FUNCTION_TYPE_SYSDATE + 1, "existing enum values must not move");
+  static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF == FUNCTION_TYPE_MYSQL_FORMAT + 1, "append after FORMAT");
+  // The date-time group (TIMESTAMPDIFF..SUBTIME) must be contiguous and must end at SUBTIME: fmIsMySqlTimeFunc and the
+  // operation code below rely on that upper bound, so a member added inside the group fails to build here.
+  static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF + 3 == FUNCTION_TYPE_MYSQL_SUBTIME, "date-time group is contiguous");
+  // The operation code (funcType - FUNCTION_TYPE_MYSQL_CURDATE) is stored as a raw TINYINT and must fit.
+  static_assert(FUNCTION_TYPE_MYSQL_SUBTIME - FUNCTION_TYPE_MYSQL_CURDATE <= INT8_MAX, "operation code must fit");
+  static_assert(FUNCTION_TYPE_MYSQL_PERIOD_DIFF == FUNCTION_TYPE_MYSQL_SUBTIME + 2, "period group follows");
+
+  const struct {
+    const char*   name;
+    EFunctionType type;
+    bool          hiddenContext;
+  } functions[] = {
+      {"timestampdiff", FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF, true},
+      {"timestampadd", FUNCTION_TYPE_MYSQL_TIMESTAMPADD, true},
+      {"addtime", FUNCTION_TYPE_MYSQL_ADDTIME, true},
+      {"subtime", FUNCTION_TYPE_MYSQL_SUBTIME, true},
+      {"period_add", FUNCTION_TYPE_MYSQL_PERIOD_ADD, false},
+      {"period_diff", FUNCTION_TYPE_MYSQL_PERIOD_DIFF, false},
+  };
+  for (const auto& function : functions) {
+    SCOPED_TRACE(function.name);
+    const int32_t id = fmGetFuncId(function.name);
+    ASSERT_GE(id, 0);
+    EXPECT_EQ(function.type, fmGetFuncType(function.name));
+    EXPECT_EQ(function.hiddenContext, fmIsMySqlTimeFunc(function.type));
+    SScalarFuncExecFuncs execFuncs = {};
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmGetScalarFuncExecFuncs(id, &execFuncs));
+    EXPECT_NE(nullptr, execFuncs.process);
+    if (function.hiddenContext) {
+      // The date-time group shares one scalar callback; correctness relies on the hidden context being validated by the
+      // two context tests below, not on the callback differing per member.
+      SScalarFuncExecFuncs timestampdiffFuncs = {};
+      EXPECT_EQ(TSDB_CODE_SUCCESS, fmGetScalarFuncExecFuncs(fmGetFuncId("timestampdiff"), &timestampdiffFuncs));
+      EXPECT_EQ(timestampdiffFuncs.process, execFuncs.process);
+    }
+  }
+  EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_SYSDATE));
+  EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_FORMAT));
+  EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_CURDATE));
+  EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_YEARWEEK));
+}
+
+TEST(FunctionMgtTest, validatesMySqlTimestampAddRuntimeContext) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // unit, interval, expr, then the hidden (precision, operation, statement clock).
+  const int8_t types[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_VARCHAR,
+                          TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
+  std::unique_ptr<SNode, decltype(&nodesDestroyNode)> node(
+      reinterpret_cast<SNode*>(createFunctionNode("timestampadd", types, 6)), nodesDestroyNode);
+  ASSERT_NE(nullptr, node.get());
+  SFunctionNode* function = reinterpret_cast<SFunctionNode*>(node.get());
+  function->funcId = fmGetFuncId("timestampadd");
+  ASSERT_GE(function->funcId, 0);
+  auto* operation = reinterpret_cast<SValueNode*>(nodesListGetNode(function->pParameterList, 4));
+  char error[256] = {};
+  operation->datum.i = FUNCTION_TYPE_MYSQL_TIMESTAMPADD - FUNCTION_TYPE_MYSQL_CURDATE;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncNode(function, error, sizeof(error)));
+  operation->datum.i = FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF - FUNCTION_TYPE_MYSQL_CURDATE;
+  EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_VALUE, fmValidateFuncNode(function, error, sizeof(error)));
+}
+
+// TIMESTAMPDIFF / ADDTIME / SUBTIME share the timestampadd runtime contract: the hidden operation code must
+// carry exactly the value the shared scalar callback dispatches on. A mismatched code (here: another member of
+// the same date-time group) must fail validation instead of silently executing the wrong operation.
+TEST(FunctionMgtTest, validatesMySqlDateTimeOperationCodes) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  static const int8_t diffTypes[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR,
+                                     TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
+  static const int8_t timeTypes[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_TINYINT,
+                                     TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
+  const struct {
+    const char* name;
+    EFunctionType type;
+    const int8_t* types;
+    int32_t numOfTypes;
+    int32_t operationIndex;
+  } functions[] = {
+      {"timestampdiff", FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF, diffTypes, 6, 4},
+      {"addtime", FUNCTION_TYPE_MYSQL_ADDTIME, timeTypes, 5, 3},
+      {"subtime", FUNCTION_TYPE_MYSQL_SUBTIME, timeTypes, 5, 3},
+  };
+  for (const auto& function : functions) {
+    SCOPED_TRACE(function.name);
+    std::unique_ptr<SNode, decltype(&nodesDestroyNode)> node(
+        reinterpret_cast<SNode*>(createFunctionNode(function.name, function.types, function.numOfTypes)),
+        nodesDestroyNode);
+    ASSERT_NE(nullptr, node.get());
+    SFunctionNode* func = reinterpret_cast<SFunctionNode*>(node.get());
+    func->funcId = fmGetFuncId(function.name);
+    ASSERT_GE(func->funcId, 0);
+    auto* operation = reinterpret_cast<SValueNode*>(nodesListGetNode(func->pParameterList, function.operationIndex));
+    char error[256] = {};
+    operation->datum.i = function.type - FUNCTION_TYPE_MYSQL_CURDATE;
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncNode(func, error, sizeof(error)));
+    operation->datum.i = FUNCTION_TYPE_MYSQL_TIMESTAMPADD - FUNCTION_TYPE_MYSQL_CURDATE;
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_VALUE, fmValidateFuncNode(func, error, sizeof(error)));
+    // A second wrong code from the same group; it must differ from the function's own code.
+    EFunctionType otherType = function.type == FUNCTION_TYPE_MYSQL_SUBTIME ? FUNCTION_TYPE_MYSQL_ADDTIME
+                                                                           : FUNCTION_TYPE_MYSQL_SUBTIME;
+    operation->datum.i = otherType - FUNCTION_TYPE_MYSQL_CURDATE;
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_VALUE, fmValidateFuncNode(func, error, sizeof(error)));
+  }
+}
+
+// PERIOD_ADD / PERIOD_DIFF take exactly two numeric operands and carry none of the hidden time-context
+// parameters: arity above or below two fails, a non-numeric operand fails, and translation keeps the list
+// at two entries returning BIGINT.
+TEST(FunctionMgtTest, validatesMySqlPeriodTwoArgumentContract) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  const struct {
+    const char* name;
+    EFunctionType type;
+  } functions[] = {
+      {"period_add", FUNCTION_TYPE_MYSQL_PERIOD_ADD},
+      {"period_diff", FUNCTION_TYPE_MYSQL_PERIOD_DIFF},
+  };
+  const int8_t integers[] = {TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT};
+  const int8_t decimals[] = {TSDB_DATA_TYPE_DECIMAL, TSDB_DATA_TYPE_SMALLINT};
+  const int8_t strings[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_BIGINT};
+  const int8_t one[] = {TSDB_DATA_TYPE_BIGINT};
+  const int8_t three[] = {TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT};
+  for (const auto& function : functions) {
+    SCOPED_TRACE(function.name);
+    const int32_t id = fmGetFuncId(function.name);
+    ASSERT_GE(id, 0);
+    EXPECT_EQ(function.type, fmGetFuncType(function.name));
+    EXPECT_FALSE(fmIsMySqlTimeFunc(function.type));
+    // A hidden-context function reports PARA_NUM below three trailing runtime types; period functions keep the
+    // declared two-operand contract, so 0 and 1 arguments are rejected as an arity error.
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_NUM, fmValidateFuncInputTypes(id, integers, 0));
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_NUM, fmValidateFuncInputTypes(id, one, 1));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncInputTypes(id, integers, 2));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncInputTypes(id, decimals, 2));
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_TYPE, fmValidateFuncInputTypes(id, strings, 2));
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_NUM, fmValidateFuncInputTypes(id, three, 3));
+    std::unique_ptr<SNode, decltype(&nodesDestroyNode)> node(
+        reinterpret_cast<SNode*>(createFunctionNode(function.name, integers, 2)), nodesDestroyNode);
+    ASSERT_NE(nullptr, node.get());
+    SFunctionNode* func = reinterpret_cast<SFunctionNode*>(node.get());
+    func->funcId = id;
+    char error[256] = {};
+    // Period functions have no hidden time-context parameters; fmValidateFuncNode succeeds without them.
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncNode(func, error, sizeof(error)));
+    // Translation produces BIGINT and does not append hidden precision/operation parameters.
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(func, error, sizeof(error)));
+    EXPECT_EQ(TSDB_DATA_TYPE_BIGINT, func->node.resType.type);
+    EXPECT_EQ(2, LIST_LENGTH(func->pParameterList));
+  }
+}
+
 TEST(FunctionMgtTest, ValidatesFunctionNodeIdentityAndUdfIds) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
   char error[256] = {};

@@ -100,10 +100,21 @@ class TestMysqlDatetimeFunctions:
             ("to_days('0000-02-29')", None),
             ("to_days('0000-03-01')", 60),
             ("from_days(719528)", "1970-01-01"),
-            ("from_days(0)", "0000-00-00"),
-            ("from_days(-1)", "0000-00-00"),
-            ("from_days(1)", "0000-00-00"),
-            ("from_days(365)", "0000-00-00"),
+            ("from_days(0)", None),
+            ("from_days(-1)", None),
+            ("from_days(0.4)", None),
+            ("from_days(-0.4)", None),
+            ("from_days(0.6)", "0000-01-01"),
+            ("from_days(365.4)", "0000-12-31"),
+            ("from_days(365.6)", "0001-01-01"),
+            ("from_days(0.5)", "0000-01-01"),
+            ("from_days(364.5)", "0000-12-31"),
+            ("from_days(365.5)", "0001-01-01"),
+            ("from_days(-0.5)", None),
+            ("from_days(1)", "0000-01-01"),
+            ("from_days(59)", "0000-02-28"),
+            ("from_days(60)", "0000-03-01"),
+            ("from_days(365)", "0000-12-31"),
             ("from_days(366)", "0001-01-01"),
             ("to_seconds('0000-01-01')", 86400),
             ("to_days('9999-12-31')", 3652424),
@@ -229,6 +240,20 @@ class TestMysqlDatetimeFunctions:
         tdSql.query("select from_days(719528.9e0), from_days(719528.1e0)")
         tdSql.checkData(0, 0, "1970-01-02")
         tdSql.checkData(0, 1, "1970-01-01")
+
+        # All three values become 366.5 in DOUBLE, but only the last two round up.
+        tdSql.execute("create table from_days_decimal (ts timestamp, v decimal(18,15))")
+        tdSql.execute(
+            "insert into from_days_decimal values "
+            "('2024-01-01 00:00:00', '366.499999999999999') "
+            "('2024-01-01 00:00:01', '366.500000000000000') "
+            "('2024-01-01 00:00:02', '366.500000000000001')"
+        )
+        tdSql.query("select from_days(v) from from_days_decimal order by ts")
+        tdSql.checkRows(3)
+        tdSql.checkData(0, 0, "0001-01-01")
+        tdSql.checkData(1, 0, "0001-01-02")
+        tdSql.checkData(2, 0, "0001-01-02")
         print("from_days numeric bounds ............... [ passed ]")
 
     def do_extract(self):
