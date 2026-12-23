@@ -10429,10 +10429,47 @@ static bool sysTableFromDnode(const char* pTable) {
          0 == strcmp(pTable, TSDB_INS_TABLE_CPU_ALLOCATION);
 }
 
+// A full-database scan of a vnode-backed system table has to contact every
+// vgroup in the cluster. The catalog caches the system database's vgroup list
+// and only refreshes it on the heartbeat rent cycle, so a database created or
+// dropped by another client process would otherwise stay invisible until that
+// cycle runs. Refresh the system database vgroup info before planning the scan.
+static bool refreshSysDbVgroupInfo(STranslateContext* pCxt, const SName* pName) {
+  SParseContext* pParCxt = pCxt->pParseCxt;
+  if (pParCxt->pCatalog == NULL || pParCxt->pTransporter == NULL) {
+    return false;
+  }
+
+  char fullDbName[TSDB_DB_FNAME_LEN] = {0};
+  if (tNameGetFullDbName(pName, fullDbName) != TSDB_CODE_SUCCESS) {
+    return false;
+  }
+
+  SRequestConnInfo conn = {.pTrans = pParCxt->pTransporter,
+                           .requestId = pParCxt->requestId,
+                           .requestObjRefId = pParCxt->requestRid,
+                           .mgmtEps = pParCxt->mgmtEpSet};
+  int32_t code = catalogRefreshSysDbVgInfo(pParCxt->pCatalog, &conn, fullDbName);
+  if (TSDB_CODE_SUCCESS != code) {
+    parserWarn("%s failed to refresh vgroup info, db:%s, code:%s", __func__, fullDbName, tstrerror(code));
+    return false;
+  }
+  return true;
+}
+
 static int32_t getVnodeSysTableVgroupListImpl(STranslateContext* pCxt, SName* pTargetName, SName* pName,
                                               SArray** pVgroupList) {
   if (0 == pTargetName->type) {
-    return getDBVgInfoImpl(pCxt, pName, pVgroupList);
+    if (!IS_SYS_DBNAME(pName->dbname) || !refreshSysDbVgroupInfo(pCxt, pName)) {
+      return getDBVgInfoImpl(pCxt, pName, pVgroupList);
+    }
+    // The async metadata phase may have cached the pre-refresh vgroup list in
+    // pMetaCache, so read the refreshed catalog entry synchronously.
+    bool    savedAsync = pCxt->pParseCxt->async;
+    pCxt->pParseCxt->async = false;
+    int32_t code = getDBVgInfoImpl(pCxt, pName, pVgroupList);
+    pCxt->pParseCxt->async = savedAsync;
+    return code;
   }
 
   if (0 == strcmp(pTargetName->dbname, TSDB_INFORMATION_SCHEMA_DB) ||

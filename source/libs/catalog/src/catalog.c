@@ -103,6 +103,54 @@ int32_t ctgRefreshDBVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* 
   return TSDB_CODE_SUCCESS;
 }
 
+int32_t ctgRefreshSysDbVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName) {
+  int32_t      code = 0;
+  SCtgDBCache* dbCache = NULL;
+
+  CTG_ERR_RET(ctgAcquireVgInfoFromCache(pCtg, dbFName, &dbCache));
+
+  SUseDbOutput     DbOut = {0};
+  SBuildUseDBInput input = {0};
+  tstrncpy(input.db, dbFName, tListLen(input.db));
+  input.vgVersion = CTG_DEFAULT_INVALID_VERSION;
+  input.numOfTable = 0;
+
+  if (NULL != dbCache) {
+    input.dbId = dbCache->dbId;
+    input.vgVersion = dbCache->vgCache.vgInfo->vgVersion;
+    ctgReleaseVgInfoToCache(pCtg, dbCache);
+  }
+
+  code = ctgGetDBVgInfoFromMnode(pCtg, pConn, &input, &DbOut, NULL);
+  if (code) {
+    CTG_ERR_RET(code);
+  }
+
+  if (NULL == DbOut.dbVgroup) {
+    return TSDB_CODE_CTG_INTERNAL_ERROR;
+  }
+
+  if (NULL == DbOut.dbVgroup->vgHash) {
+    if (DbOut.dbVgroup->vgVersion == input.vgVersion) {
+      // mnode returns no vgroup list when the cached version is current.
+      freeVgInfo(DbOut.dbVgroup);
+      return TSDB_CODE_SUCCESS;
+    }
+    // The version changed but the cluster now has no user vgroups (e.g. the
+    // last database was dropped). Allocate an empty hash so the stale cached
+    // list is replaced instead of being ignored as an unchanged response.
+    DbOut.dbVgroup->vgHash = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_ENTRY_LOCK);
+    if (NULL == DbOut.dbVgroup->vgHash) {
+      int32_t oom = terrno;
+      freeVgInfo(DbOut.dbVgroup);
+      return oom;
+    }
+  }
+
+  CTG_ERR_RET(ctgUpdateVgroupEnqueue(pCtg, dbFName, DbOut.dbId, DbOut.dbVgroup, true));
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t ctgRefreshTbMeta(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgTbMetaCtx* ctx, STableMetaOutput** pOutput,
                          bool syncReq) {
   SVgroupInfo vgroupInfo = {0};
@@ -1583,6 +1631,16 @@ int32_t catalogRefreshDBVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const ch
   }
 
   CTG_API_LEAVE(ctgRefreshDBVgInfo(pCtg, pConn, dbFName));
+}
+
+int32_t catalogRefreshSysDbVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName) {
+  CTG_API_ENTER();
+
+  if (NULL == pCtg || NULL == pConn || NULL == dbFName) {
+    CTG_API_LEAVE(TSDB_CODE_CTG_INVALID_INPUT);
+  }
+
+  CTG_API_LEAVE(ctgRefreshSysDbVgInfo(pCtg, pConn, dbFName));
 }
 
 int32_t catalogRefreshTableMeta(SCatalog* pCtg, SRequestConnInfo* pConn, const SName* pTableName, int32_t isSTable) {
