@@ -119,6 +119,8 @@ int32_t stTestRealtimeGroupUpdateExecTime(SSTriggerRealtimeGroup* pGroup, int64_
 int32_t stTestRealtimeGroupRetrievePendingCalc(SSTriggerRealtimeGroup* pGroup);
 int32_t stTestRealtimeGroupRetrievePendingCalcAt(SSTriggerRealtimeGroup* pGroup, int64_t dispatchThrough);
 int32_t stTestTriggerTaskCountHistoryAlignFallbackWaits(SStreamTriggerTask* pTask, int64_t sessionId);
+void    stTriggerTestResetPendingRecalcScanSteps(void);
+int64_t stTriggerTestPendingRecalcScanSteps(void);
 void    stTestTriggerTaskCancelGenericWaits(SStreamTriggerTask* pTask, int64_t sessionId);
 void    stTestRealtimeGroupNoteWindowsChanged(SSTriggerRealtimeGroup* pGroup);
 int32_t stTestRealtimeContextDispatchNestedCalc(SSTriggerRealtimeContext* pContext, int64_t nowNs);
@@ -38956,13 +38958,25 @@ class CountRecalcFixture {
     taosArrayDestroy(task_.pCalcNodes);
     task_.pCalcNodes = nullptr;
     SListNode* requestNode = nullptr;
+    SSTriggerRecalcRequest* request = nullptr;
     while ((requestNode = tdListPopHead(task_.pRecalcRequests)) != nullptr) {
-      auto* request = *reinterpret_cast<SSTriggerRecalcRequest**>(requestNode->data);
+      request = *reinterpret_cast<SSTriggerRecalcRequest**>(requestNode->data);
       stTriggerTaskDestroyRecalcRequest(&request);
       taosMemoryFree(requestNode);
     }
     task_.pRecalcRequests = static_cast<SList*>(tdListFree(task_.pRecalcRequests));
     tSimpleHashCleanup(task_.pRecalcRequestMap);
+    int32_t iter = 0;
+    auto* pending =
+        static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashIterate(task_.pGroupPendingRecalcs, nullptr, &iter));
+    while (pending != nullptr) {
+      while ((request = TD_DLIST_HEAD(&pending->pendingRequests)) != nullptr) {
+        TD_DLIST_POP(&pending->pendingRequests, request);
+        stTriggerTaskDestroyRecalcRequest(&request);
+      }
+      pending =
+          static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashIterate(task_.pGroupPendingRecalcs, pending, &iter));
+    }
     tSimpleHashCleanup(task_.pGroupPendingRecalcs);
     tSimpleHashCleanup(task_.pGroupRunning);
     tSimpleHashCleanup(task_.pHistoryCutoffTime);
@@ -47985,7 +47999,14 @@ class StreamTriggerRecalcOwnershipTest : public ::testing::Test {
     taosArrayDestroy(context_.groupsToDelete);
     tSimpleHashCleanup(context_.pReaderWalProgress);
     tSimpleHashCleanup(context_.pGroups);
-    for (auto* group : groups_) taosMemoryFree(group);
+    for (auto* group : groups_) {
+      taosObjListClear(&group->windows);
+      taosObjListClear(&group->pPendingCalcParams);
+      taosObjListClear(&group->pPendingParWinCalcParams);
+      taosMemoryFree(group);
+    }
+    taosObjPoolDestroy(&context_.windowPool);
+    taosObjPoolDestroy(&context_.calcParamPool);
     tSimpleHashCleanup(task_.pSessionRunning);
     tSimpleHashCleanup(task_.pGroupRunning);
     taosArrayDestroy(task_.runnerList);
@@ -48206,6 +48227,409 @@ TEST_F(StreamTriggerRecalcOwnershipTest, PendingMergeKeepsDistinctContributors) 
   EXPECT_EQ(merged->calcRange.skey, 100);
   EXPECT_EQ(merged->calcRange.ekey, 299);
   EXPECT_EQ(taosArrayGetSize(merged->pContributors), 2);
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignRecalcCoalescesOverlappingRanges) {
+  task_.triggerType = STREAM_TRIGGER_COUNT;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 0;
+  groups_[0]->newThreshold = 1000;
+
+  STimeWindow first = {300, 309};
+  STimeWindow second = {250, 259};
+  STimeWindow third = {200, 209};
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &first, false, false, false, 0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &second, false, false, false, 0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &third, false, false, false, 0), TSDB_CODE_SUCCESS);
+  STimeWindow outOfOrder = {150, 160};
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &outOfOrder, false, false, false, 0),
+            TSDB_CODE_SUCCESS);
+
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 1);
+  auto* merged = TD_DLIST_HEAD(&pending->pendingRequests);
+  EXPECT_EQ(merged->calcRange.skey, 150);
+  EXPECT_EQ(merged->calcRange.ekey, 1000);
+  EXPECT_TRUE(merged->hasTimeAlignChange);
+  EXPECT_EQ(merged->timeAlignChange.skey, 150);
+  EXPECT_EQ(merged->timeAlignChange.ekey, 309);
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignRecalcKeepsIncreasingReplayAppendFast) {
+  task_.triggerType = STREAM_TRIGGER_COUNT;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 0;
+
+  constexpr int32_t kReplayChanges = 1024;
+  stTriggerTestResetPendingRecalcScanSteps();
+  for (int32_t i = 0; i < kReplayChanges; ++i) {
+    groups_[0]->newThreshold = 10000 + i;
+    STimeWindow change = {10000, 10001 + i};
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &change, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+  }
+
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), kReplayChanges);
+  int32_t index = 0;
+  for (auto* request = TD_DLIST_HEAD(&pending->pendingRequests); request != nullptr;
+       request = TD_DLIST_NODE_NEXT(request)) {
+    EXPECT_EQ(request->calcRange.skey, 10000);
+    EXPECT_EQ(request->calcRange.ekey, 10001 + index);
+    EXPECT_EQ(request->timeAlignChange.skey, 10000);
+    EXPECT_EQ(request->timeAlignChange.ekey, 10001 + index);
+    ++index;
+  }
+  EXPECT_EQ(index, kReplayChanges);
+  EXPECT_EQ(stTriggerTestPendingRecalcScanSteps(), 0);
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignRecalcKeepsDescendingReplayBounded) {
+  task_.triggerType = STREAM_TRIGGER_COUNT;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 0;
+  groups_[0]->newThreshold = 0;
+
+  constexpr int32_t kPerBlock = 1024;
+  stTriggerTestResetPendingRecalcScanSteps();
+  for (int32_t i = 0; i < kPerBlock; ++i) {
+    const int64_t end = kPerBlock - i;
+    STimeWindow change = {end, end};
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &change, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+  }
+  for (int32_t i = 0; i < kPerBlock; ++i) {
+    const int64_t end = 2 * kPerBlock - i;
+    STimeWindow change = {end, end};
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &change, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+  }
+
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 2 * kPerBlock);
+  EXPECT_LT(stTriggerTestPendingRecalcScanSteps(), 32 * kPerBlock);
+  int32_t expected = 1;
+  for (auto* request = TD_DLIST_HEAD(&pending->pendingRequests); request != nullptr;
+       request = TD_DLIST_NODE_NEXT(request)) {
+    EXPECT_EQ(request->calcRange.ekey, expected);
+    request->noMerge = true;
+    ++expected;
+  }
+  EXPECT_EQ(expected, 2 * kPerBlock + 1);
+
+  groups_[0]->oldThreshold = 2 * kPerBlock;
+  ASSERT_EQ(stTriggerTaskReadyRecalcRequest(&task_, groups_[0]), TSDB_CODE_SUCCESS);
+  for (int64_t ekey = 1; ekey <= 2 * kPerBlock; ++ekey) {
+    SSTriggerRecalcRequest* ready = nullptr;
+    ASSERT_EQ(stTriggerTaskFetchRecalcRequest(&task_, &ready), TSDB_CODE_SUCCESS);
+    ASSERT_NE(ready, nullptr);
+    EXPECT_EQ(ready->calcRange.ekey, ekey);
+    DestroyRecalcRequest(&ready);
+  }
+  EXPECT_EQ(pending->pendingIndex.n, 0);
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignRecalcInterleavedTailAndDescendingHeadsStayBounded) {
+  task_.triggerType = STREAM_TRIGGER_COUNT;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 0;
+  groups_[0]->newThreshold = 0;
+
+  constexpr int32_t kLowCount = 1024;
+  constexpr int64_t kHighEkey = kLowCount + 1;
+  stTriggerTestResetPendingRecalcScanSteps();
+  for (int32_t i = 0; i < kLowCount; ++i) {
+    STimeWindow high = {kHighEkey, kHighEkey};
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &high, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+    const int64_t lowEkey = kLowCount - i;
+    STimeWindow low = {lowEkey, lowEkey};
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &low, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+  }
+
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), kLowCount + 1);
+  EXPECT_EQ(pending->pendingIndex.n, kLowCount + 1);
+  EXPECT_EQ(stTriggerTestPendingRecalcScanSteps(), 0);
+  int64_t expectedEkey = 1;
+  for (auto* request = TD_DLIST_HEAD(&pending->pendingRequests); request != nullptr;
+       request = TD_DLIST_NODE_NEXT(request)) {
+    EXPECT_EQ(request->calcRange.ekey, expectedEkey++);
+  }
+  EXPECT_EQ(expectedEkey, kHighEkey + 1);
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignRecalcInterleavedBlocksStayBounded) {
+  task_.triggerType = STREAM_TRIGGER_COUNT;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 0;
+  groups_[0]->newThreshold = 0;
+
+  constexpr int32_t kBlockSize = 1024;
+  stTriggerTestResetPendingRecalcScanSteps();
+  for (int32_t i = 0; i < kBlockSize; ++i) {
+    const int64_t highEkey = 2 * kBlockSize - i;
+    STimeWindow high = {highEkey, highEkey};
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &high, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+    const int64_t lowEkey = kBlockSize - i;
+    STimeWindow low = {lowEkey, lowEkey};
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &low, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+  }
+
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 2 * kBlockSize);
+  EXPECT_EQ(pending->pendingIndex.n, 2 * kBlockSize);
+  EXPECT_LT(stTriggerTestPendingRecalcScanSteps(), 32 * kBlockSize);
+  int64_t expectedEkey = 1;
+  for (auto* request = TD_DLIST_HEAD(&pending->pendingRequests); request != nullptr;
+       request = TD_DLIST_NODE_NEXT(request)) {
+    EXPECT_EQ(request->calcRange.ekey, expectedEkey++);
+  }
+  EXPECT_EQ(expectedEkey, 2 * kBlockSize + 1);
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignRecalcKeepsCurrentThresholdReady) {
+  task_.triggerType = STREAM_TRIGGER_COUNT;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 100;
+  groups_[0]->newThreshold = 200;
+
+  STimeWindow correction = {50, 50};
+  STimeWindow deletion = {80, 210};
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &correction, false, false, false, 0),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &deletion, false, false, false, 0),
+            TSDB_CODE_SUCCESS);
+
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 2);
+  auto* first = TD_DLIST_HEAD(&pending->pendingRequests);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(first->calcRange.skey, 50);
+  EXPECT_EQ(first->calcRange.ekey, 200);
+  auto* second = TD_DLIST_NODE_NEXT(first);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(second->calcRange.skey, 80);
+  EXPECT_EQ(second->calcRange.ekey, 210);
+
+  groups_[0]->oldThreshold = 200;
+  ASSERT_EQ(stTriggerTaskReadyRecalcRequest(&task_, groups_[0]), TSDB_CODE_SUCCESS);
+
+  SSTriggerRecalcRequest* ready = nullptr;
+  ASSERT_EQ(stTriggerTaskFetchRecalcRequest(&task_, &ready), TSDB_CODE_SUCCESS);
+  ASSERT_NE(ready, nullptr);
+  EXPECT_EQ(ready->calcRange.skey, 50);
+  EXPECT_EQ(ready->calcRange.ekey, 200);
+  DestroyRecalcRequest(&ready);
+  ASSERT_EQ(stTriggerTaskFetchRecalcRequest(&task_, &ready), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(ready, nullptr);
+  EXPECT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 1);
+  EXPECT_EQ(TD_DLIST_HEAD(&pending->pendingRequests), second);
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignIntervalKeepsClosedWindowReady) {
+  task_.triggerType = STREAM_TRIGGER_SLIDING;
+  task_.interval.intervalUnit = 'a';
+  task_.interval.slidingUnit = 'a';
+  task_.interval.offsetUnit = 'a';
+  task_.interval.precision = TSDB_TIME_PRECISION_MILLI;
+  task_.interval.interval = 10000;
+  task_.interval.sliding = 10000;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 99999;
+  groups_[0]->newThreshold = 109999;
+  ASSERT_EQ(taosObjPoolInit(&context_.windowPool, 4, sizeof(SSTriggerWindow)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjPoolInit(&context_.calcParamPool, 4, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&groups_[0]->windows, &context_.windowPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&groups_[0]->pPendingCalcParams, &context_.calcParamPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&groups_[0]->pPendingParWinCalcParams, &context_.calcParamPool), TSDB_CODE_SUCCESS);
+
+  STimeWindow closedWindowCorrection = {50000, 50000};
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &closedWindowCorrection, false, false, false, 0),
+            TSDB_CODE_SUCCESS);
+  groups_[0]->newThreshold = 110001;
+  STimeWindow openWindowCorrection = {80000, 80000};
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &openWindowCorrection, false, false, false, 0),
+            TSDB_CODE_SUCCESS);
+
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 2);
+  auto* closedWindow = TD_DLIST_HEAD(&pending->pendingRequests);
+  ASSERT_NE(closedWindow, nullptr);
+  EXPECT_EQ(closedWindow->calcRange.ekey, 109999);
+  auto* openWindow = TD_DLIST_NODE_NEXT(closedWindow);
+  ASSERT_NE(openWindow, nullptr);
+  EXPECT_EQ(openWindow->calcRange.ekey, 110001);
+
+  groups_[0]->oldThreshold = 110001;
+  SSTriggerWindow win = {0};
+  win.range = STimeWindow{110000, 119999};
+  ASSERT_EQ(taosObjListAppend(&groups_[0]->windows, &win), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stTriggerTaskReadyRecalcRequest(&task_, groups_[0]), TSDB_CODE_SUCCESS);
+
+  SSTriggerRecalcRequest* ready = nullptr;
+  ASSERT_EQ(stTriggerTaskFetchRecalcRequest(&task_, &ready), TSDB_CODE_SUCCESS);
+  ASSERT_NE(ready, nullptr);
+  EXPECT_EQ(ready->calcRange.ekey, 109999);
+  DestroyRecalcRequest(&ready);
+  ASSERT_EQ(stTriggerTaskFetchRecalcRequest(&task_, &ready), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(ready, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 1);
+  EXPECT_EQ(TD_DLIST_HEAD(&pending->pendingRequests), openWindow);
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignRecalcMergeBoundaryAppliesToNeighbors) {
+  task_.triggerType = STREAM_TRIGGER_COUNT;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 100;
+  groups_[0]->newThreshold = 200;
+
+  STimeWindow low = {50, 50};
+  STimeWindow high = {200, 230};
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &low, false, false, false, 0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &high, false, false, false, 0), TSDB_CODE_SUCCESS);
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 2);
+
+  STimeWindow highOverlap = {230, 230};
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &highOverlap, false, false, false, 0),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 2);
+  auto* lowRequest = TD_DLIST_HEAD(&pending->pendingRequests);
+  auto* highRequest = TD_DLIST_NODE_NEXT(lowRequest);
+  ASSERT_NE(highRequest, nullptr);
+  EXPECT_EQ(lowRequest->calcRange.ekey, 200);
+  EXPECT_EQ(highRequest->calcRange.skey, 200);
+  EXPECT_EQ(highRequest->calcRange.ekey, 230);
+
+  STimeWindow lowOverlap = {150, 150};
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &lowOverlap, false, false, false, 0),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 2);
+  EXPECT_EQ(TD_DLIST_HEAD(&pending->pendingRequests)->calcRange.ekey, 200);
+  EXPECT_EQ(TD_DLIST_NODE_NEXT(TD_DLIST_HEAD(&pending->pendingRequests))->calcRange.ekey, 230);
+
+  STimeWindow futureDifferentEnd = {220, 220};
+  ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &futureDifferentEnd, false, false, false, 0),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 3);
+  auto* futureRequest = TD_DLIST_NODE_NEXT(TD_DLIST_HEAD(&pending->pendingRequests));
+  ASSERT_NE(futureRequest, nullptr);
+  EXPECT_EQ(futureRequest->calcRange.ekey, 220);
+  auto* futureHigh = TD_DLIST_NODE_NEXT(futureRequest);
+  ASSERT_NE(futureHigh, nullptr);
+  EXPECT_EQ(futureHigh->calcRange.ekey, 230);
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignRecalcKeepsOutputBarriersDistinct) {
+  task_.triggerType = STREAM_TRIGGER_COUNT;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 0;
+  groups_[0]->newThreshold = 1000;
+
+  constexpr int32_t kBarrierRequests = 32;
+  for (int32_t i = 0; i < kBarrierRequests; ++i) {
+    STimeWindow change = {100 + i, 101 + i};
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &change, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+    auto* pending =
+        static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+    ASSERT_NE(pending, nullptr);
+    for (auto* pReq = TD_DLIST_HEAD(&pending->pendingRequests); pReq != NULL;
+         pReq = TD_DLIST_NODE_NEXT(pReq)) {
+      pReq->noMerge = true;
+    }
+  }
+
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), kBarrierRequests);
+  TSKEY previousEnd = TSKEY_MIN;
+  for (auto* pReq = TD_DLIST_HEAD(&pending->pendingRequests); pReq != NULL;
+       pReq = TD_DLIST_NODE_NEXT(pReq)) {
+    EXPECT_TRUE(pReq->noMerge);
+    EXPECT_GE(pReq->calcRange.ekey, previousEnd);
+    previousEnd = pReq->calcRange.ekey;
+  }
+}
+
+TEST_F(StreamTriggerRecalcOwnershipTest, PendingTimeAlignRecalcOutputBarriersUseTailEndCache) {
+  task_.triggerType = STREAM_TRIGGER_COUNT;
+  BIT_FLAG_SET_MASK(task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  task_.placeHolderBitmap = PLACE_HOLDER_PREV_WSTART;
+  const int64_t gid = groups_[0]->gid;
+  groups_[0]->oldThreshold = 0;
+  ASSERT_EQ(taosObjListInit(&groups_[0]->windows, &context_.windowPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&groups_[0]->pPendingCalcParams, &context_.calcParamPool), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&groups_[0]->pPendingParWinCalcParams, &context_.calcParamPool), TSDB_CODE_SUCCESS);
+
+  constexpr int32_t kBarrierGroups = 256;
+  stTriggerTestResetPendingRecalcScanSteps();
+  for (int32_t i = 0; i < kBarrierGroups; ++i) {
+    const int64_t end = 10000 + i;
+    groups_[0]->newThreshold = end;
+    STimeWindow first = {end, end};
+    STimeWindow second = {end - 1000, end};
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &first, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+    ASSERT_EQ(stTriggerTaskAddRecalcRequest(&task_, groups_[0], &second, false, false, false, 0),
+              TSDB_CODE_SUCCESS);
+    auto* pending =
+        static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+    ASSERT_NE(pending, nullptr);
+    ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 2 * (i + 1));
+    ASSERT_NE(pending->tailEkeyHead, nullptr);
+    EXPECT_EQ(pending->tailEkeyHead->calcRange.skey, end - 1000);
+    EXPECT_EQ(pending->tailEkeyHead->calcRange.ekey, end);
+  }
+  EXPECT_EQ(stTriggerTestPendingRecalcScanSteps(), 0);
+
+  auto* pending =
+      static_cast<SSTriggerGroupPendingRecalc*>(tSimpleHashGet(task_.pGroupPendingRecalcs, &gid, sizeof(gid)));
+  ASSERT_NE(pending, nullptr);
+  ASSERT_EQ(TD_DLIST_NELES(&pending->pendingRequests), 2 * kBarrierGroups);
+  int32_t group = 0;
+  for (auto* pReq = TD_DLIST_HEAD(&pending->pendingRequests); pReq != NULL; pReq = TD_DLIST_NODE_NEXT(pReq)) {
+    const int64_t end = 10000 + group;
+    EXPECT_TRUE(pReq->waitForOutput);
+    EXPECT_TRUE(pReq->noMerge);
+    EXPECT_EQ(pReq->calcRange.ekey, end);
+    if ((pReq->calcRange.ekey - pReq->calcRange.skey) == 0) {
+      ++group;
+    } else {
+      EXPECT_EQ(pReq->calcRange.skey, end - 1000);
+    }
+  }
+  EXPECT_EQ(group, kBarrierGroups);
 }
 
 TEST_F(StreamTriggerRecalcOwnershipTest, SameContributorReplayIsDeduplicated) {
@@ -54267,6 +54691,47 @@ TEST_F(StreamNestedRecalcTest, PendingMergeUnionsImpactDomains) {
   EXPECT_EQ(0, TD_DLIST_NELES(&pendingOwners->pendingRequests));
   ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskFetchRecalcRequest(&fixture.task_, &merged));
   EXPECT_EQ(nullptr, merged);
+  destroyTask14RecalcFixture(&fixture);
+}
+
+TEST_F(StreamNestedRecalcTest, PendingTimeAlignKeepsNonAdjacentNestedRangesDistinct) {
+  CountRecalcFixture fixture;
+  configureTask14RecalcFixture(&fixture);
+  BIT_FLAG_SET_MASK(fixture.task_.addOptions, STREAM_OPTION_TIME_ALIGN);
+  fixture.task_.triggerType = STREAM_TRIGGER_COUNT;
+  fixture.group_.oldThreshold = 0;
+  fixture.group_.newThreshold = 1000;
+
+  const STimeWindow changes[] = {{1050, 1050}, {1250, 1250}, {1450, 1450}};
+  for (const STimeWindow change : changes) {
+    STimeWindow requested = change;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &requested, false, false, false, 0));
+  }
+
+  auto* pending = static_cast<SSTriggerGroupPendingRecalc*>(
+      tSimpleHashGet(fixture.task_.pGroupPendingRecalcs, &fixture.group_.gid, sizeof(fixture.group_.gid)));
+  ASSERT_NE(nullptr, pending);
+  ASSERT_EQ(3, TD_DLIST_NELES(&pending->pendingRequests));
+  int32_t index = 0;
+  for (auto* request = TD_DLIST_HEAD(&pending->pendingRequests); request != nullptr;
+       request = TD_DLIST_NODE_NEXT(request)) {
+    ASSERT_LT(index, 3);
+    EXPECT_EQ(request->calcRange.skey, changes[index].skey);
+    EXPECT_EQ(request->calcRange.ekey, changes[index].ekey);
+    EXPECT_TRUE(request->hasTimeAlignChange);
+    ++index;
+  }
+  EXPECT_EQ(index, 3);
+
+  STimeWindow overlappingTail = {1440, 1450};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &overlappingTail, false, false, false, 0));
+  EXPECT_EQ(3, TD_DLIST_NELES(&pending->pendingRequests));
+  auto* tail = TD_DLIST_TAIL(&pending->pendingRequests);
+  ASSERT_NE(nullptr, tail);
+  EXPECT_EQ(tail->calcRange.skey, 1440);
+  EXPECT_EQ(tail->calcRange.ekey, 1450);
   destroyTask14RecalcFixture(&fixture);
 }
 

@@ -27,6 +27,7 @@
 #include "tcompare.h"
 #include "theap.h"
 #include "tobjpool.h"
+#include "trbtree.h"
 #include "tringbuf.h"
 #include "tsimplehash.h"
 #include "ttrace.h"
@@ -1406,14 +1407,20 @@ typedef struct SSTriggerRecalcRequest {
   int32_t                    batchRunnerError;
   SStreamRecalcAttemptState *pPreparedAttempt;
   SStreamRecalcAttemptRef    attempt;
+  int64_t                    pendingSeq;
+  bool                       pendingIndexed;
+  SRBTreeNode                pendingIndexNode;
   TD_DLIST_NODE(SSTriggerRecalcRequest);
 } SSTriggerRecalcRequest;
 
 typedef TD_DLIST(SSTriggerRecalcRequest) SSTriggerRecalcReqList;
 
 typedef struct SSTriggerGroupPendingRecalc {
-  int64_t                progressTs;
-  SSTriggerRecalcReqList pendingRequests;
+  int64_t                 progressTs;
+  SSTriggerRecalcReqList  pendingRequests;
+  SSTriggerRecalcRequest *tailEkeyHead;  // first request in the trailing equal-ekey segment
+  int64_t                 nextPendingSeq;
+  SRBTree                 pendingIndex;  // ordered by calcRange.ekey, then descending insertion order
 } SSTriggerGroupPendingRecalc;
 
 typedef enum {
