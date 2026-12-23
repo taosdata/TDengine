@@ -28,8 +28,8 @@ extern "C" {
 /* Formatting buffers reserve one extra byte for the terminating NUL. */
 enum {
   MYSQL_TIME_MAX_TEXT_BYTES = 4095,
-  // %r expands two format bytes to eleven result bytes.
-  MYSQL_TIME_MAX_FORMAT_RESULT_BYTES = (MYSQL_TIME_MAX_TEXT_BYTES / 2) * 11 + MYSQL_TIME_MAX_TEXT_BYTES % 2,
+  // %r expands two format bytes to eleven result bytes, plus one sign for negative TIME.
+  MYSQL_TIME_MAX_FORMAT_RESULT_BYTES = (MYSQL_TIME_MAX_TEXT_BYTES / 2) * 11 + MYSQL_TIME_MAX_TEXT_BYTES % 2 + 1,
   MYSQL_TIME_FORMAT_NULL = -2,
 };
 
@@ -61,7 +61,7 @@ bool                  tMysqlFromDayNumber(int64_t dayNumber, SMySqlCivilTime* re
 // The single definition of every MySQL temporal unit word. Never serialized.
 // The first nine are the simple units accepted by TIMESTAMPDIFF / TIMESTAMPADD (MYSQL_UNIT_MICROSECOND..
 // MYSQL_UNIT_YEAR, in this order; they index the conversion tables in sclmysqltime.c). The compound units that follow
-// are accepted by EXTRACT only. Any function that takes a unit word must use this enum and tMysqlParseTimeUnit
+// are accepted by EXTRACT and date interval functions. Any function that takes a unit word must use this enum and tMysqlParseTimeUnit
 // instead of defining its own list.
 typedef enum {
   MYSQL_UNIT_MICROSECOND = 0,
@@ -73,7 +73,7 @@ typedef enum {
   MYSQL_UNIT_MONTH,
   MYSQL_UNIT_QUARTER,
   MYSQL_UNIT_YEAR,
-  // Compound units (EXTRACT only).
+  // Compound units.
   MYSQL_UNIT_SECOND_MICROSECOND,
   MYSQL_UNIT_MINUTE_MICROSECOND,
   MYSQL_UNIT_MINUTE_SECOND,
@@ -100,6 +100,8 @@ int32_t tMysqlTimeStampUnitPrefixLen(const char* text, int32_t len);
 bool    tMysqlWeekYearAndNumber(const SMySqlCivilTime* civil, int32_t mode, int32_t* weekYear, int32_t* weekNumber);
 int32_t tMysqlFormatCivil(const SMySqlCivilTime* civil, const char* format, int32_t formatLen, char* output,
                           int32_t capacity);
+int32_t tMysqlFormatTimeCivil(const SMySqlCivilTime* civil, const char* format, int32_t formatLen, char* output,
+                              int32_t capacity);
 
 #ifdef __cplusplus
 }

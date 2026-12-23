@@ -151,6 +151,8 @@ The reserved keywords are listed below:
 | --------------------- | --- |
 | `DATABASE`            | |
 | `DATABASES`           | |
+| `DATE_ADD`            | `v3.5.0.0`+, non-reserved |
+| `DATE_SUB`            | `v3.5.0.0`+, non-reserved |
 | `DAYS`                | |
 | `DBS`                 | |
 | `DB_KEY`              | |
@@ -240,6 +242,7 @@ The reserved keywords are listed below:
 | ----------- | --- |
 | `GE`        | |
 | `GEOMETRY`  | |
+| `GET_FORMAT`  | `v3.5.0.0`+, non-reserved |
 | `GLOB`      | |
 | `GRANT`     | |
 | `GRANTS`    | |
@@ -578,6 +581,7 @@ The reserved keywords are listed below:
 | `STT_TRIGGER`         | |
 | `SUBSCRIBE`           | |
 | `SUBSCRIPTIONS`       | |
+| `SUBDATE`             | `v3.5.0.0`+, non-reserved |
 | `SUBSTR`              | |
 | `SUBSTRING`           | |
 | `SUBTABLE`            | `v3.0.0.0` - `v3.3.7.0` |

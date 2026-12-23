@@ -462,8 +462,30 @@ int main(void) {
   longPattern[MYSQL_TIME_MAX_TEXT_BYTES - 1] = 'x';
   longPattern[MYSQL_TIME_MAX_TEXT_BYTES] = '\0';
   CHECK(tMysqlFormatCivil(&civil, longPattern, MYSQL_TIME_MAX_TEXT_BYTES, longResult, sizeof(longResult)) ==
-        MYSQL_TIME_MAX_FORMAT_RESULT_BYTES);
+        MYSQL_TIME_MAX_FORMAT_RESULT_BYTES - 1);
   CHECK(strncmp(longResult, "11:59:59 PM", 11) == 0);
+  CHECK(longResult[MYSQL_TIME_MAX_FORMAT_RESULT_BYTES - 2] == 'x');
+
+  SMySqlCivilTime time = {.hour = 100, .minute = 2, .second = 3, .microsecond = 456, .hasTime = true};
+  const char*     timePattern = "%H|%k|%h|%I|%i|%l|%p|%r|%S|%s|%T|%f|%%|%q";
+  CHECK(tMysqlFormatTimeCivil(&time, timePattern, (int32_t)strlen(timePattern), result, sizeof(result)) > 0);
+  CHECK(strcmp(result, "100|100|04|04|02|4|AM|04:02:03 AM|03|03|100:02:03|000456|%|q") == 0);
+  CHECK(tMysqlFormatTimeCivil(&time, "%Y-%m-%c-%d-%e-%y", 17, result, sizeof(result)) > 0);
+  CHECK(strcmp(result, "0000-00-0-00-0-00") == 0);
+  const char* nullTimePatterns[] = {"%M", "%b", "%W", "%a", "%D", "%j", "%U", "%u", "%V", "%v", "%X", "%x", "%w"};
+  for (int32_t i = 0; i < (int32_t)(sizeof(nullTimePatterns) / sizeof(nullTimePatterns[0])); ++i) {
+    CHECK(tMysqlFormatTimeCivil(&time, nullTimePatterns[i], 2, result, sizeof(result)) == MYSQL_TIME_FORMAT_NULL);
+  }
+  CHECK(tMysqlFormatTimeCivil(&time, "abc%", 4, result, sizeof(result)) == 4);
+  CHECK(strcmp(result, "abc%") == 0);
+  CHECK(tMysqlFormatTimeCivil(&time, timePattern, (int32_t)strlen(timePattern), result, 8) < 0);
+  SMySqlCivilTime negativeTime = time;
+  negativeTime.negativeTime = true;
+  CHECK(tMysqlFormatTimeCivil(&negativeTime, "%H:%i:%s", 8, result, sizeof(result)) == 10);
+  CHECK(strcmp(result, "-100:02:03") == 0);
+  CHECK(tMysqlFormatTimeCivil(&negativeTime, longPattern, MYSQL_TIME_MAX_TEXT_BYTES, longResult,
+                              sizeof(longResult)) == MYSQL_TIME_MAX_FORMAT_RESULT_BYTES);
+  CHECK(longResult[0] == '-');
   CHECK(longResult[MYSQL_TIME_MAX_FORMAT_RESULT_BYTES - 1] == 'x');
 
   CHECK(tMysqlParseCivilFormat("May 1, 2013extra", 16, "%M %d, %Y", 9, &civil) == MYSQL_TIME_PARSE_OK);

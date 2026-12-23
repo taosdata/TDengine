@@ -2391,6 +2391,8 @@ TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
     int32_t minArgs;
     std::vector<std::vector<int8_t>> types;
   };
+  std::vector<int8_t> intervalExprs = numbers;
+  intervalExprs.insert(intervalExprs.end(), strings.begin(), strings.end());
   const Signature signatures[] = {
       {"curdate", 0, {}}, {"current_date", 0, {}},
       {"curtime", 0, {integers}}, {"current_time", 0, {integers}},
@@ -2404,6 +2406,11 @@ TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
       {"str_to_date", 2, {strings, strings}}, {"to_days", 1, {dates}},
       {"to_seconds", 1, {dates}}, {"unix_timestamp", 0, {dates}},
       {"year", 1, {dates}}, {"yearweek", 1, {dates, modes}},
+      {"time_format", 2, {dates, strings}}, {"get_format", 2, {strings, strings}},
+      {"makedate", 2, {numbers, numbers}}, {"maketime", 3, {numbers, numbers, numbers}},
+      {"date_add", 3, {dates, intervalExprs, strings}},
+      {"date_sub", 3, {dates, intervalExprs, strings}},
+      {"subdate", 2, {dates, intervalExprs, strings}},
   };
   for (const auto& signature : signatures) {
     SCOPED_TRACE(signature.name);
@@ -2428,6 +2435,17 @@ TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
       if (std::strcmp(signature.name, "extract") == 0) {
         auto* unit = reinterpret_cast<SValueNode*>(nodesListGetNode(function->pParameterList, 0));
         unit->literal = taosStrdup("YEAR");
+        ASSERT_NE(nullptr, unit->literal);
+      } else if (std::strcmp(signature.name, "get_format") == 0) {
+        auto* type = reinterpret_cast<SValueNode*>(nodesListGetNode(function->pParameterList, 0));
+        type->literal = taosStrdup("DATE");
+        ASSERT_NE(nullptr, type->literal);
+        type->notReserved = true;
+      } else if ((std::strcmp(signature.name, "date_add") == 0 ||
+                  std::strcmp(signature.name, "date_sub") == 0 ||
+                  std::strcmp(signature.name, "subdate") == 0) && count == 3) {
+        auto* unit = reinterpret_cast<SValueNode*>(nodesListGetNode(function->pParameterList, 2));
+        unit->literal = taosStrdup("DAY");
         ASSERT_NE(nullptr, unit->literal);
       }
       char message[256] = {};

@@ -3813,6 +3813,12 @@ static bool mysqlTimeUnitValid(const char* unit) {
   return tMysqlParseTimeUnit(unit) != MYSQL_UNIT_INVALID;
 }
 
+static bool mysqlGetFormatTypeValid(const char* type) {
+  if (type == NULL) return false;
+  return strcasecmp(type, "DATE") == 0 || strcasecmp(type, "TIME") == 0 ||
+         strcasecmp(type, "DATETIME") == 0 || strcasecmp(type, "TIMESTAMP") == 0;
+}
+
 static int32_t mysqlTimeFormatBytes(SNode* format) {
   if (nodeType(format) != QUERY_NODE_VALUE) return MYSQL_TIME_MAX_FORMAT_RESULT_BYTES;
   SValueNode* value = (SValueNode*)format;
@@ -3843,11 +3849,27 @@ static int32_t translateMySqlPeriod(SFunctionNode* pFunc, char* pErrBuf, int32_t
 static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   int32_t op = pFunc->funcType - FUNCTION_TYPE_MYSQL_CURDATE;
   int32_t count = LIST_LENGTH(pFunc->pParameterList);
+  if ((pFunc->funcType == FUNCTION_TYPE_MYSQL_DATE_ADD || pFunc->funcType == FUNCTION_TYPE_MYSQL_DATE_SUB) &&
+      count == 2) {
+    return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_PAR_SYNTAX_ERROR, "Invalid parameter syntax : %s",
+                           pFunc->functionName);
+  }
+  if (pFunc->funcType == FUNCTION_TYPE_MYSQL_GET_FORMAT && count == 2) {
+    SNode* arg = nodesListGetNode(pFunc->pParameterList, 0);
+    SValueNode* type = nodeType(arg) == QUERY_NODE_VALUE ? (SValueNode*)arg : NULL;
+    if (type == NULL || type->isNull || type->placeholderNo > 0 || !type->notReserved ||
+        !mysqlGetFormatTypeValid(type->literal)) {
+      return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_PAR_SYNTAX_ERROR, "Invalid parameter syntax : %s",
+                             pFunc->functionName);
+    }
+    type->notReserved = false;
+  }
   // Share the declared type/arity contract with deserialized-plan validation.
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
   for (int32_t i = 0; i < count; ++i) {
     SNode* arg = nodesListGetNode(pFunc->pParameterList, i);
     bool valid = true;
+    bool valueError = false;
     if (pFunc->funcType == FUNCTION_TYPE_MYSQL_CURTIME ||
         pFunc->funcType == FUNCTION_TYPE_MYSQL_CURRENT_TIME ||
         pFunc->funcType == FUNCTION_TYPE_MYSQL_CURRENT_TIMESTAMP) {
@@ -3864,13 +3886,24 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
       if (!mysqlTimeStampUnitValid(((SValueNode*)arg)->literal)) {
         return invaildFuncParaValueErrMsg(pErrBuf, len, pFunc->functionName);
       }
+    } else if ((pFunc->funcType == FUNCTION_TYPE_MYSQL_DATE_ADD ||
+                pFunc->funcType == FUNCTION_TYPE_MYSQL_DATE_SUB ||
+                pFunc->funcType == FUNCTION_TYPE_MYSQL_SUBDATE) &&
+               count == 3 && i == 2) {
+      valid = nodeType(arg) == QUERY_NODE_VALUE && ((SValueNode*)arg)->literal != NULL &&
+              mysqlTimeUnitValid(((SValueNode*)arg)->literal);
+      valueError = !valid;
     }
-    if (!valid) return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
+    if (!valid) {
+      return valueError ? invaildFuncParaValueErrMsg(pErrBuf, len, pFunc->functionName)
+                        : invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
+    }
   }
 
   int16_t resultType = TSDB_DATA_TYPE_BIGINT;
   // Maximum content bytes; the variable-length header is added below.
   int32_t textBytes = 0;
+  uint8_t precision = pFunc->node.resType.precision;
   switch (pFunc->funcType) {
     case FUNCTION_TYPE_MYSQL_CURDATE:
     case FUNCTION_TYPE_MYSQL_CURRENT_DATE:
@@ -3880,6 +3913,17 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
     case FUNCTION_TYPE_MYSQL_CURTIME:
     case FUNCTION_TYPE_MYSQL_CURRENT_TIME:
       textBytes = sizeof("HH:MM:SS.ffffff") - 1;
+      break;
+    case FUNCTION_TYPE_MYSQL_MAKETIME:
+      resultType = TSDB_DATA_TYPE_TIMESTAMP;
+      break;
+    case FUNCTION_TYPE_MYSQL_TIME_FORMAT: {
+      int32_t bytes = mysqlTimeFormatBytes(nodesListGetNode(pFunc->pParameterList, 1));
+      textBytes = bytes < MYSQL_TIME_MAX_FORMAT_RESULT_BYTES ? bytes + 1 : MYSQL_TIME_MAX_FORMAT_RESULT_BYTES;
+      break;
+    }
+    case FUNCTION_TYPE_MYSQL_GET_FORMAT:
+      textBytes = sizeof("%Y-%m-%d %H.%i.%s") - 1;
       break;
     case FUNCTION_TYPE_MYSQL_DAYNAME:
     case FUNCTION_TYPE_MYSQL_MONTHNAME:
@@ -3902,7 +3946,23 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
     case FUNCTION_TYPE_MYSQL_DATE_FORMAT:
       textBytes = mysqlTimeFormatBytes(nodesListGetNode(pFunc->pParameterList, 1));
       break;
+    case FUNCTION_TYPE_MYSQL_DATE_ADD:
+    case FUNCTION_TYPE_MYSQL_DATE_SUB:
+    case FUNCTION_TYPE_MYSQL_SUBDATE: {
+      SDataType* dateType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+      if (dateType != NULL && dateType->type == TSDB_DATA_TYPE_TIMESTAMP) {
+        resultType = TSDB_DATA_TYPE_TIMESTAMP;
+        if (dateType->precision >= TSDB_TIME_PRECISION_MILLI &&
+            dateType->precision <= TSDB_TIME_PRECISION_NANO) {
+          precision = dateType->precision;
+        }
+      } else {
+        textBytes = sizeof("YYYY-MM-DD HH:MM:SS.ffffff") - 1;
+      }
+      break;
+    }
     case FUNCTION_TYPE_MYSQL_CURRENT_TIMESTAMP:
+    case FUNCTION_TYPE_MYSQL_MAKEDATE:
       resultType = TSDB_DATA_TYPE_TIMESTAMP;
       break;
     case FUNCTION_TYPE_MYSQL_UNIX_TIMESTAMP:
@@ -3917,7 +3977,6 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
       break;
   }
   if (textBytes > 0) resultType = TSDB_DATA_TYPE_VARCHAR;
-  uint8_t precision = pFunc->node.resType.precision;
   FUNC_ERR_RET(addUint8Param(&pFunc->pParameterList, precision));
   FUNC_ERR_RET(addUint8Param(&pFunc->pParameterList, (uint8_t)op));
   pFunc->node.resType = (SDataType){.type = resultType,
@@ -3940,6 +3999,8 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
   (MYSQL_TIME_STRING_TYPES | FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE)
 // The first operand may also be a number: HHMMSS up to 838:59:59, YYYYMMDD or a date-time number.
 #define MYSQL_TIME_ADDTIME_FIRST_TYPES (MYSQL_TIME_DATE_TYPES | FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE)
+#define MYSQL_TIME_INTERVAL_EXPR_TYPES \
+  (MYSQL_TIME_NUMBER_TYPES | FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE)
 #define MYSQL_TIME_BUILTIN(funcName, funcType, minArgs, maxArgs, firstTypes, secondTypes) \
   { .name = funcName, .type = funcType, .classification = FUNC_MGT_SCALAR_FUNC, \
     .fqPushCap = FQ_CAP_NONE, \
@@ -3948,6 +4009,18 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
                                        .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}, \
                                       {.isLastParam = true, .startParam = 2, .endParam = 2, \
                                        .validDataType = secondTypes, \
+                                       .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}}}}, \
+    .translateFunc = translateMySqlTime, .sprocessFunc = mysqlTimeFunction }
+#define MYSQL_TIME_BUILTIN3(funcName, funcType, minArgs, maxArgs, firstTypes, secondTypes, thirdTypes) \
+  { .name = funcName, .type = funcType, .classification = FUNC_MGT_SCALAR_FUNC, \
+    .fqPushCap = FQ_CAP_NONE, \
+    .parameters = {.minParamNum = minArgs, .maxParamNum = maxArgs, .paramInfoPattern = 1, \
+                   .inputParaInfo = {{{.startParam = 1, .endParam = 1, .validDataType = firstTypes, \
+                                       .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}, \
+                                      {.startParam = 2, .endParam = 2, .validDataType = secondTypes, \
+                                       .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}, \
+                                      {.isLastParam = true, .startParam = 3, .endParam = 3, \
+                                       .validDataType = thirdTypes, \
                                        .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}}}}, \
     .translateFunc = translateMySqlTime, .sprocessFunc = mysqlTimeFunction }
 
@@ -11556,6 +11629,20 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                      MYSQL_TIME_OPERAND_TYPES),
   MYSQL_PERIOD_BUILTIN("period_add", FUNCTION_TYPE_MYSQL_PERIOD_ADD, mysqlPeriodAddFunction),
   MYSQL_PERIOD_BUILTIN("period_diff", FUNCTION_TYPE_MYSQL_PERIOD_DIFF, mysqlPeriodDiffFunction),
+  MYSQL_TIME_BUILTIN3("time_format", FUNCTION_TYPE_MYSQL_TIME_FORMAT, 2, 2,
+                      MYSQL_TIME_DATE_TYPES, MYSQL_TIME_STRING_TYPES, 0),
+  MYSQL_TIME_BUILTIN3("get_format", FUNCTION_TYPE_MYSQL_GET_FORMAT, 2, 2,
+                      MYSQL_TIME_STRING_TYPES, MYSQL_TIME_STRING_TYPES, 0),
+  MYSQL_TIME_BUILTIN3("makedate", FUNCTION_TYPE_MYSQL_MAKEDATE, 2, 2,
+                      MYSQL_TIME_NUMBER_TYPES, MYSQL_TIME_NUMBER_TYPES, 0),
+  MYSQL_TIME_BUILTIN3("maketime", FUNCTION_TYPE_MYSQL_MAKETIME, 3, 3,
+                      MYSQL_TIME_NUMBER_TYPES, MYSQL_TIME_NUMBER_TYPES, MYSQL_TIME_NUMBER_TYPES),
+  MYSQL_TIME_BUILTIN3("date_add", FUNCTION_TYPE_MYSQL_DATE_ADD, 3, 3,
+                      MYSQL_TIME_DATE_TYPES, MYSQL_TIME_INTERVAL_EXPR_TYPES, MYSQL_TIME_STRING_TYPES),
+  MYSQL_TIME_BUILTIN3("date_sub", FUNCTION_TYPE_MYSQL_DATE_SUB, 3, 3,
+                      MYSQL_TIME_DATE_TYPES, MYSQL_TIME_INTERVAL_EXPR_TYPES, MYSQL_TIME_STRING_TYPES),
+  MYSQL_TIME_BUILTIN3("subdate", FUNCTION_TYPE_MYSQL_SUBDATE, 2, 3,
+                      MYSQL_TIME_DATE_TYPES, MYSQL_TIME_INTERVAL_EXPR_TYPES, MYSQL_TIME_STRING_TYPES),
 };
 
 // clang-format on
@@ -11564,9 +11651,11 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
 #undef MYSQL_PERIOD_BUILTIN
 #undef MYSQL_TIME_OPERAND_TYPES
 #undef MYSQL_TIME_ADDTIME_FIRST_TYPES
+#undef MYSQL_TIME_BUILTIN3
 #undef MYSQL_TIME_STRING_TYPES
 #undef MYSQL_TIME_DATE_TYPES
 #undef MYSQL_TIME_NUMBER_TYPES
 #undef MYSQL_TIME_MODE_TYPES
+#undef MYSQL_TIME_INTERVAL_EXPR_TYPES
 
 const int32_t funcMgtBuiltinsNum = (sizeof(funcMgtBuiltins) / sizeof(SBuiltinFuncDefinition));

@@ -481,6 +481,10 @@ char* functions[] = {
     "like_in_set(",    "regexp_in_set(",
     "bit_length(",     "character_length(",
     "octet_length(",
+    "time_format(",    "get_format(",
+    "date_add(",       "date_sub(",
+    "subdate(",        "maketime(",
+    "makedate(",
     "case ",           "when "
 };
 

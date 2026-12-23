@@ -149,6 +149,8 @@ description: 保留关键字列表
 | --------------------- | --- |
 | `DATABASE`            | |
 | `DATABASES`           | |
+| `DATE_ADD`            | `v3.5.0.0`+，非保留 |
+| `DATE_SUB`            | `v3.5.0.0`+，非保留 |
 | `DAYS`                | |
 | `DBS`                 | |
 | `DB_KEY`              | |
@@ -238,6 +240,7 @@ description: 保留关键字列表
 | ---------- | --- |
 | `GE`       | |
 | `GEOMETRY` | |
+| `GET_FORMAT` | `v3.5.0.0`+，非保留 |
 | `GLOB`     | |
 | `GRANT`    | |
 | `GRANTS`   | |
@@ -270,7 +273,7 @@ description: 保留关键字列表
 | `IMPORT`                | |
 | `IN`                    | |
 | `INACTIVE_ACCOUNT_TIME` | `v3.4.0.0`+ |
-| `INCREMENTAL`           | `v3.4.2.0`+（预留：`CREATE INCREMENTAL BACKUP` 语法层保留，当前版本尚不支持增量备份） |
+| `INCREMENTAL`           | `v3.4.2.0`+ |
 | `INDEX`                 | |
 | `INDEXES`               | |
 | `INHERITS`              | `v3.4.2.0`+ |
@@ -576,6 +579,7 @@ description: 保留关键字列表
 | `STT_TRIGGER`         | |
 | `SUBSCRIBE`           | |
 | `SUBSCRIPTIONS`       | |
+| `SUBDATE`             | `v3.5.0.0`+，非保留 |
 | `SUBSTR`              | |
 | `SUBSTRING`           | |
 | `SUBTABLE`            | `v3.0.0.0` - `v3.3.7.0` |

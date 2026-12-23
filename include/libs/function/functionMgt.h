@@ -255,6 +255,16 @@ typedef enum EFunctionType {
   // Period group: plain integer functions, no hidden runtime context parameters.
   FUNCTION_TYPE_MYSQL_PERIOD_ADD,
   FUNCTION_TYPE_MYSQL_PERIOD_DIFF,
+  // MySQL date/time functions (part 3). Appended after MYSQL_FORMAT so existing
+  // EFunctionType values stay unchanged; fmIsMySqlTimeFunc matches this range
+  // explicitly as well.
+  FUNCTION_TYPE_MYSQL_GET_FORMAT,
+  FUNCTION_TYPE_MYSQL_MAKEDATE,
+  FUNCTION_TYPE_MYSQL_MAKETIME,
+  FUNCTION_TYPE_MYSQL_TIME_FORMAT,
+  FUNCTION_TYPE_MYSQL_DATE_ADD,
+  FUNCTION_TYPE_MYSQL_DATE_SUB,
+  FUNCTION_TYPE_MYSQL_SUBDATE,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,

@@ -481,6 +481,103 @@ static bool mysqlFormatToken(char token, const SMySqlCivilTime* civil, char* out
   }
 }
 
+int32_t tMysqlFormatTimeCivil(const SMySqlCivilTime* civil, const char* format, int32_t formatLen, char* output,
+                              int32_t capacity) {
+  if (civil == NULL || format == NULL || output == NULL || formatLen < 0 || capacity < 1) return -1;
+  int32_t length = 0;
+  output[0] = '\0';
+  if (civil->negativeTime) {
+    if (!mysqlAppend(output, capacity, &length, "-", 1)) return -1;
+  }
+  int32_t hour24 = civil->hour % 24;
+  int32_t hour12 = civil->hour % 12;
+  if (hour12 == 0) hour12 = 12;
+  for (int32_t i = 0; i < formatLen; ++i) {
+    if (format[i] != '%' || i + 1 >= formatLen) {
+      if (!mysqlAppend(output, capacity, &length, format + i, 1)) return -1;
+      continue;
+    }
+    char token = format[++i];
+    switch (token) {
+      case 'M':
+      case 'b':
+      case 'W':
+      case 'a':
+      case 'D':
+      case 'j':
+      case 'U':
+      case 'u':
+      case 'V':
+      case 'v':
+      case 'X':
+      case 'x':
+      case 'w':
+        return MYSQL_TIME_FORMAT_NULL;
+      case 'Y':
+        if (!mysqlAppend(output, capacity, &length, "0000", 4)) return -1;
+        break;
+      case 'y':
+      case 'm':
+      case 'd':
+        if (!mysqlAppend(output, capacity, &length, "00", 2)) return -1;
+        break;
+      case 'c':
+      case 'e':
+        if (!mysqlAppend(output, capacity, &length, "0", 1)) return -1;
+        break;
+      case 'H':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->hour, 2)) return -1;
+        break;
+      case 'k':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->hour, 1)) return -1;
+        break;
+      case 'h':
+      case 'I':
+        if (!mysqlAppendNumber(output, capacity, &length, hour12, 2)) return -1;
+        break;
+      case 'l':
+        if (!mysqlAppendNumber(output, capacity, &length, hour12, 1)) return -1;
+        break;
+      case 'i':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->minute, 2)) return -1;
+        break;
+      case 's':
+      case 'S':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->second, 2)) return -1;
+        break;
+      case 'f':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->microsecond, 6)) return -1;
+        break;
+      case 'p':
+        if (!mysqlAppend(output, capacity, &length, hour24 < 12 ? "AM" : "PM", 2)) return -1;
+        break;
+      case 'T':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->hour, 2) ||
+            !mysqlAppend(output, capacity, &length, ":", 1) ||
+            !mysqlAppendNumber(output, capacity, &length, civil->minute, 2) ||
+            !mysqlAppend(output, capacity, &length, ":", 1) ||
+            !mysqlAppendNumber(output, capacity, &length, civil->second, 2)) {
+          return -1;
+        }
+        break;
+      case 'r':
+        if (!mysqlAppendNumber(output, capacity, &length, hour12, 2) ||
+            !mysqlAppend(output, capacity, &length, ":", 1) ||
+            !mysqlAppendNumber(output, capacity, &length, civil->minute, 2) ||
+            !mysqlAppend(output, capacity, &length, ":", 1) ||
+            !mysqlAppendNumber(output, capacity, &length, civil->second, 2) ||
+            !mysqlAppend(output, capacity, &length, hour24 < 12 ? " AM" : " PM", 3)) {
+          return -1;
+        }
+        break;
+      default:
+        if (!mysqlAppend(output, capacity, &length, &token, 1)) return -1;
+        break;
+    }
+  }
+  return length;
+}
+
 int32_t tMysqlFormatCivil(const SMySqlCivilTime* civil, const char* format, int32_t formatLen, char* output,
                           int32_t capacity) {
   if (civil == NULL || format == NULL || output == NULL || formatLen < 0 || capacity < 1) return -1;
