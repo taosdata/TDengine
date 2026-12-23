@@ -1414,8 +1414,15 @@ int32_t scalarAssignPlaceHolderRes(SColumnInfoData* pResColData, int64_t offset,
       for (int32_t i = 0; i < taosArrayGetSize(pInfo->pStreamPartColVals); ++i) {
         SStreamGroupValue *pValue = taosArrayGet(pInfo->pStreamPartColVals, i);
         if (pValue != NULL && pValue->isTbname) {
-          *(VarDataLenT *)(buf) = pValue->data.nData;
-          (void)memcpy(((char *)(buf) + sizeof(VarDataLenT)), pValue->data.pData, pValue->data.nData);
+          if (pValue->data.nData > TSDB_TABLE_FNAME_LEN ||
+              (pValue->data.nData > 0 && pValue->data.pData == NULL)) {
+            sclError("invalid placeholder tbname data length: %u", pValue->data.nData);
+            return TSDB_CODE_INVALID_MSG;
+          }
+          *(VarDataLenT *)(buf) = (VarDataLenT)pValue->data.nData;
+          if (pValue->data.nData > 0) {
+            (void)memcpy(((char *)(buf) + sizeof(VarDataLenT)), pValue->data.pData, pValue->data.nData);
+          }
           break;
         }
       }
