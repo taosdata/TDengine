@@ -583,81 +583,162 @@ int32_t transSetConnOption(uv_tcp_t* stream, int keepalive) {
   return ret;
 }
 
+#ifdef BUILD_TEST_SEAM
+static int32_t sAsyncPoolFaultSlot = -1;
+static int32_t sAsyncPoolFaultKind = TRANS_ASYNC_POOL_FAULT_NONE;
+
+void transAsyncPoolSetFaultForTest(int32_t failSlot, ETransAsyncPoolFault fault) {
+  sAsyncPoolFaultSlot = failSlot;
+  sAsyncPoolFaultKind = (int32_t)fault;
+}
+
+static bool transAsyncPoolTakeFault(int32_t slot, ETransAsyncPoolFault fault) {
+  if (sAsyncPoolFaultKind != TRANS_ASYNC_POOL_FAULT_NONE && sAsyncPoolFaultKind == (int32_t)fault &&
+      sAsyncPoolFaultSlot == slot) {
+    sAsyncPoolFaultSlot = -1;
+    sAsyncPoolFaultKind = TRANS_ASYNC_POOL_FAULT_NONE;
+    return true;
+  }
+  return false;
+}
+#else
+#define transAsyncPoolTakeFault(slot, fault) false
+#endif
+
 int32_t transAsyncPoolCreate(uv_loop_t* loop, int sz, void* arg, AsyncCB cb, SAsyncPool** pPool) {
+  if (pPool == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pPool = NULL;
+  if (loop == NULL || sz <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
   SAsyncPool* pool = taosMemoryCalloc(1, sizeof(SAsyncPool));
   if (pool == NULL) {
     return terrno;
-    // return NULL;
   }
   int32_t code = 0;
 
+  pool->loop = loop;
   pool->nAsync = sz;
-  pool->asyncs = taosMemoryCalloc(1, sizeof(uv_async_t) * pool->nAsync);
+  pool->asyncs = taosMemoryCalloc((size_t)pool->nAsync, sizeof(uv_async_t));
   if (pool->asyncs == NULL) {
+    code = terrno;
     taosMemoryFree(pool);
-    return terrno;
+    return code;
   }
 
   int i = 0, err = 0;
   for (i = 0; i < pool->nAsync; i++) {
     uv_async_t* async = &(pool->asyncs[i]);
 
+    if (transAsyncPoolTakeFault(i, TRANS_ASYNC_POOL_FAULT_ITEM_ALLOC)) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+      break;
+    }
     SAsyncItem* item = taosMemoryCalloc(1, sizeof(SAsyncItem));
     if (item == NULL) {
-      code = terrno;
+      code = (terrno != 0) ? terrno : TSDB_CODE_OUT_OF_MEMORY;
       break;
     }
     item->pThrd = arg;
     QUEUE_INIT(&item->qmsg);
+    if (transAsyncPoolTakeFault(i, TRANS_ASYNC_POOL_FAULT_MUTEX_INIT)) {
+      code = TSDB_CODE_THIRDPARTY_ERROR;
+      taosMemoryFree(item);
+      break;
+    }
     code = taosThreadMutexInit(&item->mtx, NULL);
     if (code) {
       taosMemoryFree(item);
       break;
     }
 
-    async->data = item;
-    err = uv_async_init(loop, async, cb);
-    if (err != 0) {
-      tError("failed to init async since %s", uv_err_name(err));
+    async->data = NULL;
+    if (transAsyncPoolTakeFault(i, TRANS_ASYNC_POOL_FAULT_UV_ASYNC_INIT)) {
+      tError("failed to init async since %s", "injected fault");
+      TAOS_UNUSED(taosThreadMutexDestroy(&item->mtx));
+      taosMemoryFree(item);
       code = TSDB_CODE_THIRDPARTY_ERROR;
       break;
     }
+    err = uv_async_init(loop, async, cb);
+    if (err != 0) {
+      tError("failed to init async since %s", uv_err_name(err));
+      TAOS_UNUSED(taosThreadMutexDestroy(&item->mtx));
+      taosMemoryFree(item);
+      code = TSDB_CODE_THIRDPARTY_ERROR;
+      break;
+    }
+    // async->data marks the slot as owned by the loop; set only after uv_async_init succeeds.
+    async->data = item;
   }
 
   if (i != pool->nAsync) {
     transAsyncPoolDestroy(pool);
-    pool = NULL;
+    if (code == 0) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+    }
+    return code;
   }
 
   *pPool = pool;
   return 0;
-  // return pool;
 }
 
 void transAsyncPoolDestroy(SAsyncPool* pool) {
   if (pool == NULL) return;
 
+  if (pool->asyncs != NULL && pool->loop != NULL) {
+    bool closedAny = false;
+    for (int i = 0; i < pool->nAsync; i++) {
+      uv_async_t* async = &(pool->asyncs[i]);
+      if (async->data == NULL) continue;  // slot never registered with the loop
+
+      if (!uv_is_closing((uv_handle_t*)async)) {
+        uv_close((uv_handle_t*)async, NULL);
+        closedAny = true;
+      }
+    }
+    // Even with a NULL close callback libuv keeps closing handles retained by the
+    // loop until a loop iteration drains them; free asyncs only after that drain.
+    // Callers destroy the pool while the loop is still open (before uv_loop_close),
+    // so a single non-blocking pass suffices. Do not read loop private fields here:
+    // they are platform-specific (e.g. libuv's unix.h vs win.h struct layouts).
+    if (closedAny) {
+      uv_run(pool->loop, UV_RUN_NOWAIT);
+    }
+  }
+
+  if (pool->asyncs != NULL) {
+    for (int i = 0; i < pool->nAsync; i++) {
+      uv_async_t* async = &(pool->asyncs[i]);
+      SAsyncItem* item = async->data;
+      if (item == NULL) continue;
+
+      TAOS_UNUSED(taosThreadMutexDestroy(&item->mtx));
+      taosMemoryFree(item);
+    }
+    taosMemoryFree(pool->asyncs);
+  }
+  taosMemoryFree(pool);
+}
+bool transAsyncPoolIsEmpty(SAsyncPool* pool) {
+  if (pool == NULL) return true;
   for (int i = 0; i < pool->nAsync; i++) {
     uv_async_t* async = &(pool->asyncs[i]);
     SAsyncItem* item = async->data;
     if (item == NULL) continue;
-
-    TAOS_UNUSED(taosThreadMutexDestroy(&item->mtx));
-    taosMemoryFree(item);
-  }
-  taosMemoryFree(pool->asyncs);
-  taosMemoryFree(pool);
-}
-bool transAsyncPoolIsEmpty(SAsyncPool* pool) {
-  for (int i = 0; i < pool->nAsync; i++) {
-    uv_async_t* async = &(pool->asyncs[i]);
-    SAsyncItem* item = async->data;
     if (!QUEUE_IS_EMPTY(&item->qmsg)) return false;
   }
   return true;
 }
 // Send the async message to the specified slot.
 int transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* q) {
+  if (pool == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   if (atomic_load_8(&pool->stop) == 1) {
     return TSDB_CODE_RPC_ASYNC_MODULE_QUIT;
   }
@@ -688,6 +769,9 @@ int transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* q) {
 
 // Round-robin send; outputs the slot used so callers can keep related messages in the same slot.
 int transAsyncSendWithIdx(SAsyncPool* pool, queue* q, int32_t* pIdx) {
+  if (pool == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   if (atomic_load_8(&pool->stop) == 1) {
     return TSDB_CODE_RPC_ASYNC_MODULE_QUIT;
   }

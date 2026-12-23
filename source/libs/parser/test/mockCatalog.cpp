@@ -552,6 +552,14 @@ int32_t __catalogChkColRefByPriv(SCatalog* pCtg, SRequestConnInfo* pConn, const 
   return g_chkColRefByPrivCode;
 }
 
+// Full-database scans of vnode-backed system tables refresh the system
+// database vgroup cache before planning. The parser unit-test harness has no
+// real catalog cache, so this stub accepts the refresh and the subsequent
+// catalogGetDBVgList call serves the mock catalog's vgroups.
+int32_t __catalogRefreshSysDbVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName) {
+  return TSDB_CODE_SUCCESS;
+}
+
 void initMetaDataEnv() {
   g_mockCatalogService.reset(new MockCatalogService());
 
@@ -571,6 +579,7 @@ void initMetaDataEnv() {
   stub.set(catalogChkAuth, __catalogChkAuth);
   stub.set(catalogChkAuthFromCache, __catalogChkAuthFromCache);
   stub.set(catalogChkColRefByPriv, __catalogChkColRefByPriv);
+  stub.set(catalogRefreshSysDbVgInfo, __catalogRefreshSysDbVgInfo);
   stub.set(catalogGetUdfInfo, __catalogGetUdfInfo);
   stub.set(catalogRefreshGetTableMeta, __catalogRefreshGetTableMeta);
   stub.set(catalogRemoveTableMeta, __catalogRemoveTableMeta);
