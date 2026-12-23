@@ -7,7 +7,28 @@ import subprocess
 import tempfile
 from unittest.mock import Mock, call, patch
 
-from stream_deploy_cli import HealthyHeartbeats, SnodeHealthScan, run_case, wait_dnode_ready
+from stream_deploy_cli import HealthyHeartbeats, SnodeHealthScan, available_ports, run_case, wait_dnode_ready
+
+
+class PortAllocationTest(unittest.TestCase):
+    @patch("stream_deploy_cli.socket.socket")
+    def test_accepts_nonconsecutive_listener_ports(self, socket_factory):
+        rpc, mqtt = (Mock(), Mock())
+        rpc.getsockname.return_value = ("0.0.0.0", 51000)
+        mqtt.getsockname.return_value = ("0.0.0.0", 52000)
+
+        def bind_mqtt(address):
+            if address[1] == 51001:
+                raise OSError("adjacent port unavailable")
+
+        mqtt.bind.side_effect = bind_mqtt
+        sockets = (Mock(), Mock())
+        for context, sock in zip(sockets, (rpc, mqtt)):
+            context.__enter__ = Mock(return_value=sock)
+            context.__exit__ = Mock(return_value=False)
+        socket_factory.side_effect = sockets * 128
+
+        self.assertEqual(available_ports(), (51000, 52000))
 
 
 class DnodeReadinessTest(unittest.TestCase):

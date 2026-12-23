@@ -115,20 +115,16 @@ class SnodeHealthScan:
 
 
 def available_ports():
-    # The server config accepts ports through 65056. Give the native and MQTT listeners
-    # separate ports in the same fixture, including when another taosd is already running.
+    # Keep both sockets bound while choosing distinct ports in the server's range.
     for _ in range(128):
         with socket.socket() as rpc, socket.socket() as mqtt:
             rpc.bind(("", 0))
+            mqtt.bind(("", 0))
             port = rpc.getsockname()[1]
-            if port >= 65056:
-                continue
-            try:
-                mqtt.bind(("", port + 1))
-            except OSError:
-                continue
-            return port, port + 1
-    raise RuntimeError("could not reserve two local test ports")
+            mqtt_port = mqtt.getsockname()[1]
+            if port <= 65056 and mqtt_port <= 65056:
+                return port, mqtt_port
+    raise RuntimeError("could not reserve two local test ports in the supported range (1-65056)")
 
 
 def run_case(root, daemon, shell):
