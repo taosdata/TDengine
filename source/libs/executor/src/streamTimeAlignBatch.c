@@ -650,13 +650,8 @@ int32_t streamTimeAlignBatchBuildFetchView(const SStreamRuntimeFuncInfo* pSrc, c
   }
 
   *ppParams = NULL;
-  int32_t nParams = taosArrayGetSize(pSrc->pStreamPesudoFuncVals);
-  SArray* pParams = taosArrayInit(nParams + 1, sizeof(SSTriggerCalcParam));
+  SArray* pParams = taosArrayInit(1, sizeof(SSTriggerCalcParam));
   if (pParams == NULL) return terrno;
-  if (taosArrayAddAll(pParams, pSrc->pStreamPesudoFuncVals) == NULL) {
-    taosArrayDestroy(pParams);
-    return terrno;
-  }
 
   SSTriggerCalcParam envelope = {.wstart = pEnvelope->skey,
                                  .wend = pEnvelope->ekey,
@@ -668,7 +663,7 @@ int32_t streamTimeAlignBatchBuildFetchView(const SStreamRuntimeFuncInfo* pSrc, c
 
   *pView = *pSrc;
   pView->pStreamPesudoFuncVals = pParams;
-  pView->curIdx = nParams;
+  pView->curIdx = 0;
   *ppParams = pParams;
   return TSDB_CODE_SUCCESS;
 }

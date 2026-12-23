@@ -17198,10 +17198,150 @@ TEST_F(StreamExchangeFetchRequestTest, HistoryReaderContinuationOmitsWindowBatch
     EXPECT_EQ(decoded.pStRtFuncInfo->sessionId, runtime_.sessionId);
     EXPECT_TRUE(decoded.pStRtFuncInfo->withExternalWindow);
     EXPECT_TRUE(decoded.pStRtFuncInfo->externalWindowNeedsPrevRow);
-    EXPECT_EQ(taosArrayGetSize(decoded.pStRtFuncInfo->pStreamPesudoFuncVals), reset ? 64U : 0U);
+    EXPECT_EQ(taosArrayGetSize(decoded.pStRtFuncInfo->pStreamPesudoFuncVals), reset ? 2U : 0U);
     tDestroySResFetchReq(&decoded);
   }
   EXPECT_EQ(taosArrayGetSize(runtime_.pStreamPesudoFuncVals), 64U);
+}
+
+TEST_F(StreamExchangeFetchRequestTest, TimeAlignVtableContinuationOmitsWindowBatch) {
+  runtime_.isMultiGroupCalc = false;
+  runtime_.withExternalWindow = false;
+  runtime_.externalWindowNeedsPrevRow = false;
+  runtime_.triggerType = STREAM_TRIGGER_SLIDING;
+  runtime_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  runtime_.pStreamPesudoFuncVals = taosArrayInit(64, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(runtime_.pStreamPesudoFuncVals, nullptr);
+  for (int32_t i = 0; i < 64; ++i) {
+    SSTriggerCalcParam param = makeExternalWindowParam(100 + i, 100 + i, 0, 0);
+    ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &param), nullptr);
+  }
+  STableScanOperatorParam scan = {};
+  scan.paramType = DYN_TYPE_SCAN_PARAM;
+  scan.dynType = DYN_TYPE_VSTB_SINGLE_SCAN;
+  scan.isNewParam = false;
+  SOperatorParam op = {};
+  op.opType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  op.value = &scan;
+  request_.pOpParam = &op;
+  request_.reset = false;
+
+  auto bytes = Encode(TDMT_STREAM_FETCH, true, false);
+  ASSERT_FALSE(bytes.empty());
+  SResFetchReq decoded = {};
+  ASSERT_EQ(tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded), TSDB_CODE_SUCCESS);
+  ASSERT_NE(decoded.pStRtFuncInfo, nullptr);
+  EXPECT_EQ(taosArrayGetSize(decoded.pStRtFuncInfo->pStreamPesudoFuncVals), 0);
+  ASSERT_NE(decoded.pOpParam, nullptr);
+  ASSERT_EQ(decoded.pOpParam->opType, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN);
+  const auto* decodedScan = static_cast<const STableScanOperatorParam*>(decoded.pOpParam->value);
+  ASSERT_NE(decodedScan, nullptr);
+  EXPECT_EQ(decodedScan->dynType, DYN_TYPE_VSTB_SINGLE_SCAN);
+  EXPECT_FALSE(decodedScan->isNewParam);
+  tDestroySResFetchReq(&decoded);
+  EXPECT_EQ(taosArrayGetSize(runtime_.pStreamPesudoFuncVals), 64);
+}
+
+TEST_F(StreamExchangeFetchRequestTest, SingleGroupReaderFetchSizeDoesNotGrowWithWindowBatch) {
+  runtime_.isMultiGroupCalc = false;
+  runtime_.withExternalWindow = false;
+  runtime_.externalWindowNeedsPrevRow = false;
+  runtime_.triggerType = STREAM_TRIGGER_SLIDING;
+  runtime_.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+  runtime_.curIdx = 0;
+  runtime_.pStreamPesudoFuncVals = taosArrayInit(64, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(runtime_.pStreamPesudoFuncVals, nullptr);
+  SSTriggerCalcParam first = makeExternalWindowParam(100, 200, 0, 0);
+  first.hasPrevWindow = true;
+  first.prevWstart = 50;
+  first.prevWend = 99;
+  ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &first), nullptr);
+
+  auto encodeAndDecode = [this](bool reset, std::vector<uint8_t>* pBytes, SResFetchReq* pDecoded) {
+    request_.reset = reset;
+    *pBytes = Encode(TDMT_STREAM_FETCH, true, true);
+    ASSERT_FALSE(pBytes->empty());
+    ASSERT_EQ(tDeserializeSResFetchReq(pBytes->data(), pBytes->size(), pDecoded), TSDB_CODE_SUCCESS);
+  };
+  for (bool reset : {true, false}) {
+    std::vector<uint8_t> small;
+    SResFetchReq         smallDecoded = {};
+    encodeAndDecode(reset, &small, &smallDecoded);
+    ASSERT_NE(smallDecoded.pStRtFuncInfo, nullptr);
+    EXPECT_EQ(taosArrayGetSize(smallDecoded.pStRtFuncInfo->pStreamPesudoFuncVals), reset ? 1 : 0);
+    if (reset) {
+      EXPECT_EQ(smallDecoded.pStRtFuncInfo->curIdx, 0);
+      const auto* param = static_cast<const SSTriggerCalcParam*>(
+          taosArrayGet(smallDecoded.pStRtFuncInfo->pStreamPesudoFuncVals, smallDecoded.pStRtFuncInfo->curIdx));
+      ASSERT_NE(param, nullptr);
+      EXPECT_TRUE(tEqualSTriggerCalcParamValues(param, &first));
+    }
+
+    for (int32_t i = 1; i < 40960; ++i) {
+      SSTriggerCalcParam param = makeExternalWindowParam(100 + i, 200 + i, 0, 0);
+      ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &param), nullptr);
+    }
+    runtime_.curIdx = 40959;
+    auto* last = static_cast<SSTriggerCalcParam*>(taosArrayGet(runtime_.pStreamPesudoFuncVals, runtime_.curIdx));
+    ASSERT_NE(last, nullptr);
+    last->hasPrevWindow = true;
+    last->prevWstart = 40000;
+    last->prevWend = 40049;
+    std::vector<uint8_t> large;
+    SResFetchReq         largeDecoded = {};
+    encodeAndDecode(reset, &large, &largeDecoded);
+    ASSERT_NE(largeDecoded.pStRtFuncInfo, nullptr);
+    EXPECT_EQ(large.size(), small.size());
+    EXPECT_LT(large.size(), 256);
+    EXPECT_EQ(taosArrayGetSize(largeDecoded.pStRtFuncInfo->pStreamPesudoFuncVals), reset ? 1 : 0);
+    if (reset) {
+      EXPECT_EQ(largeDecoded.pStRtFuncInfo->curIdx, 0);
+      const auto* param = static_cast<const SSTriggerCalcParam*>(
+          taosArrayGet(largeDecoded.pStRtFuncInfo->pStreamPesudoFuncVals, largeDecoded.pStRtFuncInfo->curIdx));
+      ASSERT_NE(param, nullptr);
+      EXPECT_TRUE(tEqualSTriggerCalcParamValues(param, last));
+    }
+    tDestroySResFetchReq(&smallDecoded);
+    tDestroySResFetchReq(&largeDecoded);
+    taosArrayClear(runtime_.pStreamPesudoFuncVals);
+    ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &first), nullptr);
+    runtime_.curIdx = 0;
+  }
+  EXPECT_EQ(runtime_.curIdx, 0);
+  EXPECT_EQ(taosArrayGetSize(runtime_.pStreamPesudoFuncVals), 1);
+}
+
+TEST_F(StreamExchangeFetchRequestTest, ExternalWindowReaderFetchSendsOnlyRangeEndpoints) {
+  runtime_.isMultiGroupCalc = false;
+  runtime_.withExternalWindow = true;
+  runtime_.triggerType = STREAM_TRIGGER_SLIDING;
+  runtime_.curIdx = 50;
+  runtime_.pStreamPesudoFuncVals = taosArrayInit(100, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(runtime_.pStreamPesudoFuncVals, nullptr);
+  for (int32_t i = 0; i < 100; ++i) {
+    SSTriggerCalcParam param = makeExternalWindowParam(100 + i, 200 + i, 0, 0);
+    ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &param), nullptr);
+  }
+
+  request_.reset = true;
+  auto bytes = Encode(TDMT_STREAM_FETCH, true, true);
+  ASSERT_FALSE(bytes.empty());
+  SResFetchReq decoded = {};
+  ASSERT_EQ(tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded), TSDB_CODE_SUCCESS);
+  ASSERT_NE(decoded.pStRtFuncInfo, nullptr);
+  ASSERT_EQ(taosArrayGetSize(decoded.pStRtFuncInfo->pStreamPesudoFuncVals), 2);
+  EXPECT_EQ(decoded.pStRtFuncInfo->curIdx, 0);
+  const auto* first =
+      static_cast<const SSTriggerCalcParam*>(taosArrayGet(decoded.pStRtFuncInfo->pStreamPesudoFuncVals, 0));
+  const auto* last =
+      static_cast<const SSTriggerCalcParam*>(taosArrayGet(decoded.pStRtFuncInfo->pStreamPesudoFuncVals, 1));
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(last, nullptr);
+  EXPECT_EQ(first->wstart, 100);
+  EXPECT_EQ(last->wend, 299);
+  tDestroySResFetchReq(&decoded);
+  EXPECT_EQ(runtime_.curIdx, 50);
+  EXPECT_EQ(taosArrayGetSize(runtime_.pStreamPesudoFuncVals), 100);
 }
 
 TEST_F(StreamExchangeFetchRequestTest, GroupedContinuationKeepsEnvelopeWithoutReplacingNestedContext) {
