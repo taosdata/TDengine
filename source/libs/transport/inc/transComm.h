@@ -299,6 +299,7 @@ typedef struct {
   int         index;
   int         nAsync;
   uv_async_t* asyncs;
+  uv_loop_t*  loop;
   int8_t      stop;
 } SAsyncPool;
 
@@ -309,11 +310,25 @@ int     transAsyncSendWithIdx(SAsyncPool* pool, queue* mq, int32_t* pIdx);
 int     transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* mq);
 bool    transAsyncPoolIsEmpty(SAsyncPool* pool);
 
+#ifdef BUILD_TEST_SEAM
+typedef enum {
+  TRANS_ASYNC_POOL_FAULT_NONE = 0,
+  TRANS_ASYNC_POOL_FAULT_ITEM_ALLOC = 1,
+  TRANS_ASYNC_POOL_FAULT_MUTEX_INIT = 2,
+  TRANS_ASYNC_POOL_FAULT_UV_ASYNC_INIT = 3,
+} ETransAsyncPoolFault;
+
+// One-shot fault injection for transAsyncPoolCreate: fail once on failSlot with failKind.
+// failSlot < 0 (or TRANS_ASYNC_POOL_FAULT_NONE) disables it.
+void transAsyncPoolSetFaultForTest(int32_t failSlot, ETransAsyncPoolFault fault);
+#endif
+
 #define TRANS_DESTROY_ASYNC_POOL_MSG(pool, msgType, freeFunc, param) \
   do {                                                               \
     for (int i = 0; i < pool->nAsync; i++) {                         \
       uv_async_t* async = &(pool->asyncs[i]);                        \
       SAsyncItem* item = async->data;                                \
+      if (item == NULL) continue;                                    \
       while (!QUEUE_IS_EMPTY(&item->qmsg)) {                         \
         tTrace("destroy msg in async pool ");                        \
         queue* h = QUEUE_HEAD(&item->qmsg);                          \
