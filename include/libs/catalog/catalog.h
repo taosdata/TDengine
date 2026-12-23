@@ -358,6 +358,17 @@ int32_t catalogGetCachedTableVgMeta(SCatalog* pCtg, const SName* pTableName,    
  */
 int32_t catalogRefreshDBVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName);
 
+/**
+ * Refresh a system database's cached vgroup info only when mnode reports that
+ * the cached vgroup version is stale. Passes the cached version to mnode so an
+ * unchanged cluster does not rebuild or serialize the full vgroup list.
+ * @param pCtg (input, got with catalogGetHandle)
+ * @param pConn (input, rpc info)
+ * @param dbFName (input, db full name)
+ * @return error code
+ */
+int32_t catalogRefreshSysDbVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName);
+
 int32_t catalogChkTbMetaVersion(SCatalog* pCtg, SRequestConnInfo* pConn, SArray* pTables);
 
 /**

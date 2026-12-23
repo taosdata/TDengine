@@ -159,6 +159,7 @@ typedef struct SWorkThrd {
 
   int64_t threadId;  // loop thread id, used to detect calls made from the loop thread
 
+  int8_t loopInited;
   int8_t inited;
 } SWorkThrd;
 
@@ -2091,6 +2092,7 @@ static int32_t addHandleToWorkloop(SWorkThrd* pThrd, char* pipeName) {
     tError("failed to init loop since %s", uv_err_name(code));
     return TSDB_CODE_THIRDPARTY_ERROR;
   }
+  pThrd->loopInited = 1;
 
 #if defined(WINDOWS) || defined(DARWIN)
   code = uv_pipe_init(pThrd->loop, pThrd->pipe, 1);
@@ -2688,7 +2690,6 @@ void* transInitServer(SIpAddr* addr, char* label, int numOfThreads, void* fp, vo
     thrd->fd = fds[0];
     srv->pThreadObj[i] = thrd;
 
-    thrd->inited = 1;
     if ((code = addHandleToWorkloop(thrd, pipeName)) != 0) {
       goto End;
     }
@@ -2701,6 +2702,7 @@ void* transInitServer(SIpAddr* addr, char* label, int numOfThreads, void* fp, vo
       tError("failed to create worker-thread:%d", i);
       goto End;
     }
+    thrd->inited = 1;
   }
 #endif
 
@@ -2890,6 +2892,7 @@ void destroyWorkThrdObj(SWorkThrd* pThrd) {
     return;
   }
   transAsyncPoolDestroy(pThrd->asyncPool);
+  pThrd->asyncPool = NULL;
   uvWhiteListDestroy(pThrd->pWhiteList);
   uvDataTimeWhiteListDestroy(pThrd->pDataTimeWhiteList);
   taosCloseRef(pThrd->connRefMgt);
@@ -2901,7 +2904,16 @@ void destroyWorkThrdObj(SWorkThrd* pThrd) {
     taosThreadMutexDestroy(&pThrd->qidSlotLock);
     pThrd->qidSlotInited = 0;
   }
-  taosMemoryFree(pThrd->loop);
+  if (pThrd->loop != NULL) {
+    // A worker that never started (inited == 0) can still own an initialized loop with
+    // already-opened handles (worker pipe / partially created async pool); close them
+    // before releasing the loop. The inited path has already released the loop.
+    if (pThrd->loopInited && !pThrd->inited) {
+      SRV_RELEASE_UV(pThrd->loop);
+    }
+    taosMemoryFree(pThrd->loop);
+    pThrd->loop = NULL;
+  }
   taosMemoryFree(pThrd);
 }
 void destroyWorkThrd(SWorkThrd* pThrd) {
@@ -2909,17 +2921,30 @@ void destroyWorkThrd(SWorkThrd* pThrd) {
     return;
   }
   if (pThrd->inited) {
-    sendQuitToWorkThrd(pThrd);
+    if (pThrd->asyncPool != NULL) {
+      sendQuitToWorkThrd(pThrd);
+    }
     if ((taosThreadJoin(pThrd->thread, NULL)) != 0) {
       tError("failed to join work-thread");
     }
 
-    SRV_RELEASE_UV(pThrd->loop);
-    TRANS_DESTROY_ASYNC_POOL_MSG(pThrd->asyncPool, SSvrRespMsg, destroySmsgWrapper, NULL);
+    // Destroy the async pool before releasing the loop so transAsyncPoolDestroy
+    // always closes/drains handles on an open loop.
+    if (pThrd->asyncPool != NULL) {
+      TRANS_DESTROY_ASYNC_POOL_MSG(pThrd->asyncPool, SSvrRespMsg, destroySmsgWrapper, NULL);
+      transAsyncPoolDestroy(pThrd->asyncPool);
+      pThrd->asyncPool = NULL;
+    }
+    if (pThrd->loop != NULL) {
+      SRV_RELEASE_UV(pThrd->loop);
+    }
   }
   destroyWorkThrdObj(pThrd);
 }
 void sendQuitToWorkThrd(SWorkThrd* pThrd) {
+  if (pThrd == NULL || pThrd->asyncPool == NULL) {
+    return;
+  }
   SSvrRespMsg* msg = taosMemoryCalloc(1, sizeof(SSvrRespMsg));
   if (msg == NULL) {
     tError("failed to send quit msg to work thread since %s", tstrerror(terrno));

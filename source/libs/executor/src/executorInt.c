@@ -1083,6 +1083,16 @@ int32_t copyResultrowToDataBlock(SExprInfo* pExprInfo, int32_t numOfExprs, SResu
             SStreamGroupValue* pValue = taosArrayGet(pVals, groupKeyIdx);
             if (pValue != NULL) {
               SGroupKeyInfo* pInfo = GET_ROWCELL_INTERBUF(pCtx[j].resultInfo);
+              if (!pValue->isNull &&
+                  (IS_VAR_DATA_TYPE(pValue->data.type) || pValue->data.type == TSDB_DATA_TYPE_DECIMAL) &&
+                  pValue->data.pData != NULL && pValue->data.nData > 0) {
+                int32_t bufCap = pCtx[j].resDataInfo.interBufSize - (int32_t)sizeof(SGroupKeyInfo);
+                if (bufCap < 0 || pValue->data.nData > (uint32_t)bufCap) {
+                  qError("group key value needs %u bytes, interbuf capacity is %d",
+                         pValue->data.nData, bufCap);
+                  return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+                }
+              }
               pInfo->hasResult = true;
               pInfo->isNull = pValue->isNull;
               if (!pValue->isNull) {
