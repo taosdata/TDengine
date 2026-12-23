@@ -2163,6 +2163,8 @@ static int32_t initNextGroupScan(STableScanInfo* pInfo, STableKeyInfo** pKeyInfo
 
   pInfo->tableStartIndex = TARRAY_ELEM_IDX(pInfo->base.pTableListInfo->pTableList, *pKeyInfo);
   pInfo->tableEndIndex = (pInfo->tableStartIndex + (*size) - 1);
+  pInfo->base.emptyScanCursor =
+      pInfo->base.pTableListInfo->groupOffset ? pInfo->tableStartIndex : 0;
   pInfo->pResBlock->info.blankFill = false;
   pInfo->pResBlock->pBlockAgg = NULL;
 
@@ -2180,7 +2182,8 @@ _end:
 }
 
 void markGroupProcessed(STableScanInfo* pInfo, uint64_t groupId) {
-  if (pInfo->countState == TABLE_COUNT_STATE_END) {
+  if (pInfo->countState == TABLE_COUNT_STATE_END ||
+      pInfo->base.pTableListInfo->pEmptyGroupBitmap) {
     return;
   }
   if (pInfo->base.pTableListInfo->groupOffset) {
@@ -2213,6 +2216,41 @@ static SSDataBlock* getOneRowResultBlock(SExecTaskInfo* pTaskInfo, STableScanBas
   terrno = doSetTagColumnData(pBase, pBlock, pTaskInfo, 1);
 
   return pBlock;
+}
+
+static uint32_t emptyGroupSlot(const STableListInfo* list, int32_t index) {
+  return list->pEmptyGroupSlot ? list->pEmptyGroupSlot[index] : (uint32_t)index;
+}
+
+// Mark before merging. The merged output can span several child tables.
+static int32_t markTagGroupSeen(STableListInfo* list, uint64_t uid) {
+  if (!list || !list->pEmptyGroupBitmap) return TSDB_CODE_SUCCESS;
+  int32_t* index = taosHashGet(list->map, &uid, sizeof(uid));
+  if (!index) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  uint32_t slot = emptyGroupSlot(list, *index);
+  list->pEmptyGroupBitmap[slot >> 3] |= 1u << (slot & 7);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t nextEmptyTagGroup(SExecTaskInfo* task, STableScanBase* base,
+                                 SSDataBlock* buf, int32_t end,
+                                 SSDataBlock** out) {
+  STableListInfo* list = base->pTableListInfo;
+  *out = NULL;
+  while (base->emptyScanCursor <= end) {
+    int32_t index = base->emptyScanCursor++;
+    uint32_t slot = emptyGroupSlot(list, index);
+    uint8_t mask = 1u << (slot & 7);
+    if (list->pEmptyGroupBitmap[slot >> 3] & mask) continue;
+
+    STableKeyInfo* table = tableListGetInfo(list, index);
+    if (!table) return terrno ? terrno : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    *out = getOneRowResultBlock(task, base, buf, table);
+    if (terrno) return terrno;
+    list->pEmptyGroupBitmap[slot >> 3] |= mask;
+    break;
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 static SSDataBlock* getBlockForEmptyTable(SOperatorInfo* pOperator, const STableKeyInfo* tbInfo) {
@@ -2572,6 +2610,9 @@ static int32_t doTableScanImplNext(SOperatorInfo* pOperator, SSDataBlock** ppRes
       pTableScanInfo->currentPhase = pBlock->info.scanPhase;
     }
 
+    code = markTagGroupSeen(pTableScanInfo->base.pTableListInfo,
+                            pBlock->info.id.uid);
+    QUERY_CHECK_CODE(code, lino, _end);
     if (pTableScanInfo->fastInterval) {
       int32_t tableIndex = tableListFind(pTableScanInfo->base.pTableListInfo, pBlock->info.id.uid, 0);
       if (tableIndex < 0) {
@@ -2678,7 +2719,16 @@ static int32_t doGroupedTableScan(SOperatorInfo* pOperator, SSDataBlock** pBlock
 
   if (pTableScanInfo->countState < TABLE_COUNT_STATE_END) {
     STableListInfo* pTableListInfo = pTableScanInfo->base.pTableListInfo;
-    if (pTableListInfo->groupOffset) {  // group by tbname, group by tag + sort
+    if (pTableListInfo->pEmptyGroupBitmap) {
+      int32_t end = pTableScanInfo->tableEndIndex;
+      if (pTableListInfo->groupOffset ||
+          end + 1 >= taosArrayGetSize(pTableListInfo->pTableList)) {
+        code = nextEmptyTagGroup(pTaskInfo, &pTableScanInfo->base,
+                                 pTableScanInfo->pResBlock, end, pBlock);
+        QUERY_CHECK_CODE(code, lino, _end);
+        if (*pBlock) return code;
+      }
+    } else if (pTableListInfo->groupOffset) {
       if (pTableScanInfo->countState < TABLE_COUNT_STATE_PROCESSED) {
         pTableScanInfo->countState = TABLE_COUNT_STATE_PROCESSED;
         STableKeyInfo* pStart =
@@ -5407,6 +5457,13 @@ _end:
 static int32_t rewindTwoPassScan(SOperatorInfo* op) {
   STableScanInfo* info = op->info;
   info->scanTimes = 0;
+  STableListInfo* list = info->base.pTableListInfo;
+  if (list && list->pEmptyGroupBitmap) {
+    memset(list->pEmptyGroupBitmap, 0, (list->numEmptyGroups + 7) / 8);
+    info->base.emptyScanCursor = list->groupOffset ? info->tableStartIndex : 0;
+    info->pResBlock->info.blankFill = false;
+    info->countState = TABLE_COUNT_STATE_SCAN;
+  }
   TAOS_CHECK_RETURN(resetScanReaderWindow(&info->base, &op->pTaskInfo->storageAPI.tsdReader));
   info->staticSeedPhase = ALIGN_BEFORE_SEED;
   op->status = OP_OPENED;
@@ -7582,6 +7639,8 @@ static int32_t doTagScanFromCtbIdxNext(SOperatorInfo* pOperator, SSDataBlock** p
   }
 
   pRes->info.rows = count;
+  // A tag scan materializes one row per table, possibly across partitions.
+  pRes->info.dataLoad = 1;
   bool bLimitReached = applyLimitOffset(&pInfo->limitInfo, pRes, pTaskInfo);
   if (bLimitReached) {
     setOperatorCompleted(pOperator);
@@ -7732,6 +7791,7 @@ static int32_t doTagScanFromMetaEntryNext(SOperatorInfo* pOperator, SSDataBlock*
     // empty intermediate block look like the end of the entire scan.
   } while (pRes->info.rows == 0 && pInfo->curPos < size);
 
+  pRes->info.dataLoad = 1;
   bool bLimitReached = applyLimitOffset(&pInfo->limitInfo, pRes, pTaskInfo);
   if (bLimitReached) {
     setOperatorCompleted(pOperator);
@@ -8182,6 +8242,9 @@ static int32_t fetchNextSubTableBlockFromReader(SOperatorInfo* pOperator, STmsSu
       continue;
     }
 
+    code = markTagGroupSeen(pInfo->base.pTableListInfo,
+                            pInput->pReaderBlock->info.id.uid);
+    QUERY_CHECK_CODE(code, lino, _end);
     if (pInfo->pAlignStage != NULL) {
       // Fill this per-table block before the merge tree interleaves its rows
       // with the other tables.
@@ -8254,6 +8317,10 @@ static int32_t setGroupStartEndIndex(STableMergeScanInfo* pInfo) {
     }
   }
   pInfo->tableEndIndex = i - 1;
+  pInfo->base.emptyScanCursor = pInfo->tableStartIndex;
+  if (pInfo->base.pTableListInfo->pEmptyGroupBitmap) {
+    pInfo->pResBlock->info.blankFill = false;
+  }
   return TSDB_CODE_SUCCESS;
 }
 
@@ -9048,8 +9115,14 @@ int32_t doTableMergeScanParaSubTablesNext(SOperatorInfo* pOperator, SSDataBlock*
       code = getSubTablesSortedBlock(pOperator, pInfo->pResBlock, pOperator->resultInfo.capacity, &pBlock);
       QUERY_CHECK_CODE(code, lino, _end);
 
-      if (pBlock == NULL && !pInfo->bGroupProcessed && pInfo->needCountEmptyTable) {
-        STableKeyInfo* tbInfo = tableListGetInfo(pInfo->base.pTableListInfo, pInfo->tableStartIndex);
+      if (!pBlock && pInfo->base.pTableListInfo->pEmptyGroupBitmap) {
+        code = nextEmptyTagGroup(pTaskInfo, &pInfo->base, pInfo->pResBlock,
+                                 pInfo->tableEndIndex, &pBlock);
+        QUERY_CHECK_CODE(code, lino, _end);
+      } else if (!pBlock && !pInfo->bGroupProcessed &&
+                 pInfo->needCountEmptyTable) {
+        STableKeyInfo* tbInfo = tableListGetInfo(pInfo->base.pTableListInfo,
+                                                 pInfo->tableStartIndex);
         QUERY_CHECK_NULL(tbInfo, code, lino, _end, terrno);
 
         pBlock = getOneRowResultBlock(pTaskInfo, &pInfo->base, pInfo->pResBlock, tbInfo);
@@ -9205,7 +9278,7 @@ static int32_t doGetBlockForTableMergeScan(SOperatorInfo* pOperator, bool* pFini
     return code;
   }
 
-  return code;
+  return markTagGroupSeen(pInfo->base.pTableListInfo, pBlock->info.id.uid);
 }
 
 static int32_t getBlockForTableMergeScan(void* param, SSDataBlock** ppBlock) {
@@ -9575,6 +9648,10 @@ static int32_t resolveTableMergeScanGroupRange(
     }
   }
   pInfo->tableEndIndex = tableIndex - 1;
+  pInfo->base.emptyScanCursor = pInfo->tableStartIndex;
+  if (pInfo->base.pTableListInfo->pEmptyGroupBitmap) {
+    pInfo->pResBlock->info.blankFill = false;
+  }
   return TSDB_CODE_SUCCESS;
 }
 
@@ -9989,8 +10066,14 @@ int32_t doTableMergeScanNext(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
         pOperator->resultInfo.capacity, pOperator);
     bool countEmptyTable = !pInfo->base.cond.mainFirst ||
                            pInfo->currentPhase == SCAN_PHASE_MAIN;
-    if (pBlock == NULL && !pInfo->bGroupProcessed &&
-        pInfo->needCountEmptyTable && countEmptyTable) {
+    if (!pBlock && pInfo->base.pTableListInfo->pEmptyGroupBitmap) {
+      if (countEmptyTable && !pInfo->bNewFilesetEvent) {
+        code = nextEmptyTagGroup(pTaskInfo, &pInfo->base, pInfo->pResBlock,
+                                 pInfo->tableEndIndex, &pBlock);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
+    } else if (!pBlock && !pInfo->bGroupProcessed &&
+               pInfo->needCountEmptyTable && countEmptyTable) {
       STableKeyInfo* tbInfo = tableListGetInfo(
           pInfo->base.pTableListInfo, pInfo->tableStartIndex);
       QUERY_CHECK_NULL(tbInfo, code, lino, _end, terrno);

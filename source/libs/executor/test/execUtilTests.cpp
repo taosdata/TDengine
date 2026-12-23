@@ -4089,9 +4089,10 @@ extern "C" int32_t doTableScanNext(SOperatorInfo* pOperator,
 extern "C" int32_t doTableMergeScanNext(SOperatorInfo* pOperator,
                                          SSDataBlock** ppRes);
 extern "C" int32_t openSortMergeOperator(SOperatorInfo* pOperator);
-extern "C" int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STableListInfo* pTableListInfo,
-                                              uint8_t* digest, SStorageAPI* pAPI, bool initRemainGroups,
-                                              SHashObj* groupIdMap, bool gIdFromBaseId);
+extern "C" int32_t getColInfoResultForGroupby(
+    SReadHandle* pHandle, SNodeList* group, STableListInfo* pTableListInfo,
+    uint8_t* digest, SStorageAPI* pAPI, bool initRemainGroups,
+    SHashObj* groupIdMap, bool gIdFromBaseId, int32_t innerCols);
 
 namespace {
 
@@ -8238,7 +8239,8 @@ TEST_F(StreamPartitionInputTest, RandSamplesMatchRegisteredRowsAndKeySlots) {
   }
   SReadHandle handle{};
   handle.vnode = this;
-  ASSERT_EQ(0, getColInfoResultForGroupby(&handle, partition_, &list, nullptr, &api_, false, groups_, false));
+  ASSERT_EQ(0, getColInfoResultForGroupby(&handle, partition_, &list, nullptr,
+                                         &api_, false, groups_, false, 0));
   for (size_t row = 0; row < 2; ++row) {
     auto *table = static_cast<STableKeyInfo *>(taosArrayGet(tables_, row));
     auto *snapshot = static_cast<SStreamPartitionInputs *>(taosHashGet(inputs_, &table->uid, sizeof(table->uid)));
@@ -9266,7 +9268,8 @@ TEST(execUtilTest, tableGroupCacheIsBypassedByTxnReadWithPendingEntries) {
     ASSERT_EQ(0, nodesListMakeAppend(&group, makeTagColumn(3, TSDB_DATA_TYPE_INT, sizeof(int32_t))));
 
     uint8_t digest[1 + 16] = {};
-    EXPECT_EQ(0, getColInfoResultForGroupby(&handle, group, &tables, digest, &api, false, nullptr, false));
+    EXPECT_EQ(0, getColInfoResultForGroupby(&handle, group, &tables, digest,
+                                           &api, false, nullptr, false, 0));
     EXPECT_EQ(c.expectReads, mock.getGroupCalls);
     EXPECT_EQ(c.expectWrites, mock.putGroupCalls);
 
@@ -9274,6 +9277,99 @@ TEST(execUtilTest, tableGroupCacheIsBypassedByTxnReadWithPendingEntries) {
     taosArrayDestroy(tables.pTableList);
   }
   tsTagFilterCache = oldNormal;
+}
+
+TEST(execUtilTest, emptyGroupInnerKeyRequiresOneColumn) {
+  SStorageAPI api = {};
+  api.metaFn.getTableTagsByUidVersion = mockGetTableTagsByUidVersion;
+  TxnGroupCacheMock mock;
+  SReadHandle handle = {};
+  handle.vnode = &mock;
+  std::unique_ptr<STableListInfo, decltype(&tableListDestroy)> list(
+      tableListCreate(), tableListDestroy);
+  ASSERT_NE(nullptr, list);
+  list->idInfo.suid = 42;
+  STableKeyInfo table = {};
+  table.uid = 1001;
+  ASSERT_NE(nullptr, taosArrayPush(list->pTableList, &table));
+
+  auto check = [&](SNode *inner, int32_t expected) {
+    SNodeList *group = nullptr;
+    auto *tag = makeTagColumn(3, TSDB_DATA_TYPE_INT, sizeof(int32_t));
+    ASSERT_EQ(0, nodesListMakeStrictAppend(&group, tag));
+    ASSERT_EQ(0, nodesListMakeStrictAppend(&group, inner));
+    int32_t code = getColInfoResultForGroupby(&handle, group, list.get(),
+                                              nullptr, &api, false, nullptr,
+                                              false, 1);
+    nodesDestroyList(group);
+    EXPECT_EQ(expected, code);
+  };
+  check(makeIntValue(1), TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+  EXPECT_EQ(nullptr, list->pEmptyGroupSlot);
+
+  SNode *node = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_LOGIC_CONDITION, &node));
+  auto *cond = reinterpret_cast<SLogicConditionNode *>(node);
+  cond->condType = LOGIC_COND_TYPE_OR;
+  cond->node.resType.type = TSDB_DATA_TYPE_BOOL;
+  cond->node.resType.bytes = sizeof(bool);
+  for (int value : {10, 20}) {
+    auto *kind = makeTagColumn(4, TSDB_DATA_TYPE_INT, sizeof(int32_t));
+    auto *eq = makeEqualCond(kind, makeIntValue(value));
+    ASSERT_EQ(0, nodesListMakeStrictAppend(&cond->pParameterList, eq));
+  }
+  check(node, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(1, list->numEmptyGroups);
+}
+
+TEST(execUtilTest, emptyTagGroupsBypassOnlyTheOuterGroupCache) {
+  STableScanPhysiNode scan = {};
+  scan.scan.node.type = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  scan.needCountEmptyTable = true;
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&scan.pGroupTags,
+                                         makeTagColumn(3, TSDB_DATA_TYPE_INT,
+                                                       sizeof(int32_t))));
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&scan.pEmptyGroupTags,
+                                         makeTagColumn(4, TSDB_DATA_TYPE_INT,
+                                                       sizeof(int32_t))));
+  SStorageAPI api = {};
+  api.metaFn.metaGetCachedTbGroup = mockMetaGetCachedTbGroup;
+  api.metaFn.metaPutTbGroupToCache = mockMetaPutTbGroupToCache;
+  api.metaFn.getTableTagsByUidVersion = mockGetTableTagsByUidVersion;
+  auto oldCache = tsTagFilterCache;
+  auto oldCount = tsCountAlwaysReturnValue;
+  for (bool enabled : {false, true}) {
+    TxnGroupCacheMock mock;
+    SReadHandle handle = {};
+    handle.vnode = &mock;
+    uint8_t digest[17] = {};
+    std::unique_ptr<STableListInfo, decltype(&tableListDestroy)> list(
+        tableListCreate(), tableListDestroy);
+    ASSERT_NE(nullptr, list);
+    list->idInfo.suid = 42;
+    for (int64_t uid : {1001, 1002}) {
+      STableKeyInfo table = {};
+      table.uid = uid;
+      ASSERT_NE(nullptr, taosArrayPush(list->pTableList, &table));
+    }
+    tsTagFilterCache = 1;
+    tsCountAlwaysReturnValue = enabled;
+    int32_t code =
+        buildGroupIdMapForAllTables(list.get(), &handle, &scan.scan,
+                                    scan.pGroupTags, false, digest, &api,
+                                    nullptr, false);
+    tsCountAlwaysReturnValue = oldCount;
+    tsTagFilterCache = oldCache;
+    ASSERT_EQ(0, code);
+    EXPECT_EQ(enabled ? 0 : 1, mock.getGroupCalls);
+    EXPECT_EQ(enabled ? 0 : 1, mock.putGroupCalls);
+    EXPECT_EQ(enabled, list->pEmptyGroupBitmap != nullptr);
+    EXPECT_EQ(enabled, list->pEmptyGroupSlot != nullptr);
+    EXPECT_EQ(enabled ? 1u : 0u, list->numEmptyGroups);
+    EXPECT_EQ(nullptr, list->remainGroups);
+  }
+  nodesDestroyList(scan.pEmptyGroupTags);
+  nodesDestroyList(scan.pGroupTags);
 }
 
 TEST(execUtilTest, stableTagFilterCacheKeepsAdjacentFloatingPointMatches) {
@@ -39041,6 +39137,8 @@ TEST(execUtilTest, invalidSubqueryEndpointsFailBeforeRpcOrWaiting) {
   ASSERT_NE(ctx.subEndPoints, nullptr);
   SRemoteValueNode remote = {};
   remote.val.node.type = QUERY_NODE_REMOTE_VALUE;
+  EXPECT_EQ(TSDB_CODE_QRY_SUBQ_NOT_FOUND,
+            qFetchRemoteNode(nullptr, 0, reinterpret_cast<SNode*>(&remote)));
   SDownstreamSourceNode empty = {};
   empty.type = QUERY_NODE_DOWNSTREAM_SOURCE;
   auto* pEmpty = &empty;

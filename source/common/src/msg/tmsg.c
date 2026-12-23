@@ -8611,21 +8611,49 @@ uint32_t tVctRefContentPutStr(SVctRefContent *pContent, uint32_t *pArenaPos, con
   return dst;
 }
 
-SVctRefContent *vctRefContentDedup(SHashObj *pContentHash, SVctRefContent *pCand) {
-  if (NULL == pContentHash || NULL == pCand) {
-    return pCand;
+static SVctRefContent *vctRefKeyContent(const void *key) {
+  SVctRefContent *content = NULL;
+  memcpy(&content, key, sizeof(content));
+  return content;
+}
+
+static uint32_t vctRefHash(const char *key, uint32_t len) {
+  (void)len;
+  const SVctRefContent *content = vctRefKeyContent(key);
+  return MurmurHash3_32((const char *)content, (uint32_t)content->bufLen);
+}
+
+static int32_t vctRefEqual(const void *a, const void *b, size_t len) {
+  (void)len;
+  const SVctRefContent *left = vctRefKeyContent(a);
+  const SVctRefContent *right = vctRefKeyContent(b);
+  if (left->bufLen != right->bufLen) return 1;
+  return memcmp(left, right, (size_t)left->bufLen);
+}
+
+SHashObj *tVctRefIndexCreate(void) {
+  SHashObj *index = taosHashInit(64, vctRefHash, false, HASH_NO_LOCK);
+  if (index != NULL) taosHashSetEqualFp(index, vctRefEqual);
+  return index;
+}
+
+int32_t tVctRefContentDedup(SHashObj *index, SVCTableRefCols *table) {
+  if (index == NULL || table == NULL || table->pContent == NULL) {
+    return TSDB_CODE_INVALID_PARA;
   }
 
-  SVctRefContent **ppKept = (SVctRefContent **)taosHashGet(pContentHash, pCand, (size_t)pCand->bufLen);
-  if (NULL != ppKept) {
-    SVctRefContent *pKept = *ppKept;
-    taosMemoryFree(pCand);
-    return pKept;
+  SVctRefContent *content = table->pContent;
+  void *found = taosHashGet(index, &content, sizeof(content));
+  if (found == NULL) {
+    return taosHashPut(index, &content, sizeof(content), NULL, 0);
   }
-  if (0 != taosHashPut(pContentHash, pCand, (size_t)pCand->bufLen, &pCand, sizeof(pCand))) {
-    return pCand;  // hash failure: keep the candidate unshared
+
+  SVctRefContent *kept = vctRefKeyContent(taosHashGetKey(found, NULL));
+  if (kept != content) {
+    taosMemoryFree(content);
+    table->pContent = kept;
   }
-  return pCand;
+  return TSDB_CODE_SUCCESS;
 }
 
 void vctRefColToInfo(const SVCTableRefCols *pTb, const SRefColEntry *pEntry, SRefColInfo *pInfo) {
@@ -9264,12 +9292,8 @@ int32_t tDeserializeSVSubTablesRspImpl(SDecoder *pDecoder, SVSubTablesRsp *pRsp)
   }
 
   if (numOfTables > 0) {
-    // Pass 3: share one content block across tables with identical ref
-    // patterns (whole content bytes as the dedup key). With many virtual
-    // children over few source tables the response collapses to one content
-    // block per unique pattern plus one small record per child. Runs last, on
-    // the fully-decoded content.
-    SHashObj *pContentHash = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
+    // Index only fully decoded blocks so their contents remain immutable.
+    SHashObj *pContentHash = tVctRefIndexCreate();
     if (NULL == pContentHash) {
       code = terrno;
       goto _exit;
@@ -9280,7 +9304,8 @@ int32_t tDeserializeSVSubTablesRspImpl(SDecoder *pDecoder, SVSubTablesRsp *pRsp)
       if (NULL == pTb || NULL == pTb->pContent) {
         continue;
       }
-      pTb->pContent = vctRefContentDedup(pContentHash, pTb->pContent);
+      // Decoding can still succeed with an unshared block on insertion failure.
+      (void)tVctRefContentDedup(pContentHash, pTb);
     }
     taosHashCleanup(pContentHash);
   }

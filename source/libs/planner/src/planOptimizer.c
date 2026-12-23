@@ -8564,8 +8564,25 @@ static bool partTagsOptCanSplitInterpPartition(SLogicNode* pNode) {
   return hasColumnKey && hasStaticKey;
 }
 
+static bool tagScanOptShouldBeOptimized(SLogicNode* pNode, void* pCtx);
+
 static bool partTagsOptMayBeOptimized(SLogicNode* pNode, void* pCtx) {
   if (!partTagsIsOptimizableNode(pNode)) {
+    return false;
+  }
+
+  // Keep the scan partition separate from its inner tag groups.
+  if (nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_AGG &&
+      pNode->groupAction == GROUP_ACTION_KEEP &&
+      isPartitionedGroupAgg((SAggLogicNode*)pNode)) {
+    return false;
+  }
+
+  // Tag Scan includes empty tables but cannot emit partitioned blocks.
+  // Leave Partition above it when the limit needs those boundaries.
+  SLogicNode* input = (SLogicNode*)nodesListGetNode(pNode->pChildren, 0);
+  if (nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_PARTITION &&
+      tagScanOptShouldBeOptimized(input, NULL)) {
     return false;
   }
 
@@ -9445,6 +9462,45 @@ static int32_t partTagsOptRollbackInterpSplit(
   return TSDB_CODE_SUCCESS;
 }
 
+// Keep the outer partition ID intact. Empty counts also need the tag
+// expressions that remain in the aggregate above the scan.
+static int32_t partTagsEmptyGroups(SScanLogicNode* scan, SAggLogicNode* agg) {
+  if (!scan->isCountByTag || agg->node.groupAction != GROUP_ACTION_KEEP ||
+      !isPartitionedGroupAgg(agg) || keysHasCol(agg->pGroupKeys) ||
+      keysHasTbname(scan->pGroupTags)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SNode* key = NULL;
+  FOREACH(key, agg->pGroupKeys) {
+    SNode* expr = key;
+    if (nodeType(key) == QUERY_NODE_GROUPING_SET) {
+      SGroupingSetNode* set = (SGroupingSetNode*)key;
+      expr = nodesListGetNode(set->pParameterList, 0);
+    }
+    // A scalar subquery alone is constant for this execution. An expression
+    // containing one can still depend on tags.
+    if (!expr || nodeType(expr) == QUERY_NODE_VALUE ||
+        nodeType(expr) == QUERY_NODE_REMOTE_VALUE) {
+      continue;
+    }
+    SNode* outer = NULL;
+    bool covered = false;
+    FOREACH(outer, scan->pGroupTags) {
+      if (nodesEqualNode(outer, expr)) {
+        covered = true;
+        break;
+      }
+    }
+    if (covered) continue;
+
+    SNode* copy = NULL;
+    PLAN_ERR_RET(nodesCloneNode(expr, &copy));
+    PLAN_ERR_RET(nodesListMakeStrictAppend(&scan->pEmptyGroupTags, copy));
+  }
+  return partTagsOptRebuildTbanme(scan->pEmptyGroupTags);
+}
+
 static int32_t partTagsOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubplan) {
   partTagsOptPreservePartitionOrder(pLogicSubplan->pNode);
 
@@ -9477,7 +9533,7 @@ static int32_t partTagsOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSub
     // partTagsIsOptimizableNode, add a pConditions guard here (migrate the
     // filter onto the scan) together with a regression case that reaches it.
     TSWAP(((SPartitionLogicNode*)pNode)->pPartitionKeys, pScan->pGroupTags);
-    int32_t code = replaceLogicNode(pLogicSubplan, pNode, (SLogicNode*)pScan);
+    code = replaceLogicNode(pLogicSubplan, pNode, (SLogicNode*)pScan);
     if (TSDB_CODE_SUCCESS == code) {
       code = adjustLogicNodeDataRequirement((SLogicNode*)pScan, pNode->resultDataOrder);
     }
@@ -9494,6 +9550,7 @@ static int32_t partTagsOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSub
         SAggLogicNode* pParent = (SAggLogicNode*)(pNode->pParent);
         scanPathOptSetGroupOrderScan(pScan);
         pParent->hasGroupKeyOptimized = true;
+        code = partTagsEmptyGroups(pScan, pParent);
       }
       if (pNode->pParent->pSlimit) pScan->groupOrderScan = true;
 
@@ -10549,6 +10606,7 @@ static int32_t rewriteUniqueOptCreateAgg(SIndefRowsFuncLogicNode* pIndef, SLogic
   if (LIST_LENGTH(pAgg->node.pChildren) == 1 &&
       QUERY_NODE_LOGIC_PLAN_PARTITION == nodeType(nodesListGetNode(pAgg->node.pChildren, 0))) {
     SPartitionLogicNode* pPart = (SPartitionLogicNode*)nodesListGetNode(pAgg->node.pChildren, 0);
+    pAgg->node.groupAction = pIndef->node.groupAction;
     pAgg->isPartTb = keysHasTbname(pPart->pPartitionKeys);
     pAgg->isGroupTb = pAgg->isPartTb;
   }
@@ -12400,12 +12458,18 @@ static bool tagScanOptShouldBeOptimized(SLogicNode* pNode, void* pCtx) {
   if (pScan->tableType == TSDB_SYSTEM_TABLE) {
     return false;
   }
-  if (NULL == pNode->pParent || QUERY_NODE_LOGIC_PLAN_AGG != nodeType(pNode->pParent) ||
-      1 != LIST_LENGTH(pNode->pParent->pChildren)) {
+  SLogicNode* parent = pNode->pParent;
+  if (parent && nodeType(parent) == QUERY_NODE_LOGIC_PLAN_PARTITION &&
+      !keysHasCol(((SPartitionLogicNode*)parent)->pPartitionKeys) &&
+      parent->pParent && parent->pParent->groupAction == GROUP_ACTION_KEEP) {
+    parent = parent->pParent;
+  }
+  if (!parent || nodeType(parent) != QUERY_NODE_LOGIC_PLAN_AGG ||
+      LIST_LENGTH(parent->pChildren) != 1) {
     return false;
   }
 
-  SAggLogicNode* pAgg = (SAggLogicNode*)(pNode->pParent);
+  SAggLogicNode* pAgg = (SAggLogicNode*)parent;
   if (NULL == pAgg->pGroupKeys || NULL != pAgg->pAggFuncs || keysHasCol(pAgg->pGroupKeys) ||
       !planOptNodeListHasTbname(pAgg->pGroupKeys)) {
     return false;
@@ -12432,10 +12496,16 @@ static int32_t tagScanOptimize(SOptimizeContext* pCxt, SLogicSubplan* pLogicSubp
 
   pScanNode->scanType = SCAN_TYPE_TAG;
   SNode* pTarget = NULL;
-  FOREACH(pTarget, pScanNode->node.pTargets) {
-    if (PRIMARYKEY_TIMESTAMP_COL_ID == ((SColumnNode*)(pTarget))->colId) {
+  // A tag scan never fills the default timestamp or second primary key.
+  WHERE_EACH(pTarget, pScanNode->node.pTargets) {
+    SNode* col = NULL;
+    FOREACH(col, pScanNode->pScanCols) {
+      if (nodesEqualNode(col, pTarget)) break;
+    }
+    if (col) {
       ERASE_NODE(pScanNode->node.pTargets);
-      break;
+    } else {
+      WHERE_NEXT;
     }
   }
 
@@ -12681,6 +12751,11 @@ static int32_t pushDownLimitTo(SLogicNode* pNodeWithLimit, SLogicNode* pNodeLimi
       return code;
     }
     case QUERY_NODE_LOGIC_PLAN_AGG: {
+      // GroupAggregate counts result rows. Only the projection can count
+      // complete partitions containing several groups.
+      if (isPartitionedGroupAgg((SAggLogicNode*)pNodeLimitPushTo)) {
+        break;
+      }
       if (nodeType(pNodeWithLimit) == QUERY_NODE_LOGIC_PLAN_PROJECT &&
           (isPartTagAgg((SAggLogicNode*)pNodeLimitPushTo) || isPartTableAgg((SAggLogicNode*)pNodeLimitPushTo))) {
         // when part by tag/tbname, slimit will be cloned to agg, and it will be pipelined.
@@ -14476,6 +14551,15 @@ static bool partColOptShouldBeOptimized(SLogicNode* pNode, void* pCtx) {
     // Preserve the explicit partition even under a different root SELECT.
     if (pPartition->partitionFirstAgg && pNode->pParent &&
         nodeType(pNode->pParent) == QUERY_NODE_LOGIC_PLAN_AGG) {
+      return false;
+    }
+    // Folding the partition columns into the group key loses the outer
+    // boundary required by per-partition limits.
+    SLogicNode* parent = pNode->pParent;
+    if (parent && nodeType(parent) == QUERY_NODE_LOGIC_PLAN_AGG &&
+        parent->groupAction == GROUP_ACTION_KEEP &&
+        ((SAggLogicNode*)parent)->pGroupKeys &&
+        !getSortForGroupOptHint(getLogicNodeRootNode(pNode)->pHint)) {
       return false;
     }
     if (keysHasCol(pPartition->pPartitionKeys)) return true;
@@ -22565,6 +22649,7 @@ static void fqWalkLogicExprFields(SLogicNode* pNode, FNodeWalker walker, void* p
       nodesWalkExpr(pScan->pTagIndexCond, walker, pContext);
       nodesWalkExprs(pScan->pDynamicScanFuncs, walker, pContext);
       nodesWalkExprs(pScan->pGroupTags, walker, pContext);
+      nodesWalkExprs(pScan->pEmptyGroupTags, walker, pContext);
       break;
     }
     case QUERY_NODE_LOGIC_PLAN_JOIN: {

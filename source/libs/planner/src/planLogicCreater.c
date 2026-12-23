@@ -12640,7 +12640,12 @@ static int32_t createDistinctLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSe
     return code;
   }
 
-  pAgg->node.groupAction = GROUP_ACTION_CLEAR;  // getDistinctGroupAction(pCxt, pSelect);
+  // Direct DISTINCT still has to deliver whole partitions to the limit.
+  pAgg->node.groupAction = GROUP_ACTION_CLEAR;
+  if ((pSelect->pLimit || pSelect->pSlimit) && pCxt->pCurrRoot &&
+      nodeType(pCxt->pCurrRoot) == QUERY_NODE_LOGIC_PLAN_PARTITION) {
+    pAgg->node.groupAction = GROUP_ACTION_KEEP;
+  }
   pAgg->node.requireDataOrder = DATA_ORDER_LEVEL_NONE;
   pAgg->node.resultDataOrder = DATA_ORDER_LEVEL_NONE;
 

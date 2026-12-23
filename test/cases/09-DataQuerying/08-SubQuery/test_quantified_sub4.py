@@ -16,7 +16,8 @@
 import time
 import math
 import os
-from new_test_framework.utils import tdLog, tdSql, tdCom
+from new_test_framework.utils import tdLog, tdSql
+from subquery_results import compare_subquery_results
 import datetime
 
 class TestQuantifiedSubQuery4:
@@ -358,7 +359,8 @@ class TestQuantifiedSubQuery4:
 
     def checkResultWithResultFile(self, sqlFile, resFile):
         tdLog.info(f"check result with sql: {sqlFile}")
-        tdCom.compare_testcase_result(sqlFile, resFile, self.caseName + "." + str(self.fileIdx))
+        compare_subquery_results(sqlFile, resFile,
+                                 f"{self.caseName}.{self.fileIdx}")
         tdLog.info("check result with result file succeed")
 
     def openSqlTmpFile(self):

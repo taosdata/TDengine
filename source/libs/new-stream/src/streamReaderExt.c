@@ -76,11 +76,6 @@
 #define EXT_BATCH_SQL_BUF_LEN   (4096 * 4)
 #define EXT_META_BLOCK_INITIAL_ROWS 64U
 
-/* Length limits for the tagset key string used as pTagsetIndex key
- * ("col1=val1|col2=val2|...").  EXT_TAGSET_KEY_MAX is the escaped storage size and
- * EXT_TAGSET_KEY_RAW_MAX the unescaped budget; both live in streamReaderExt.h because the
- * persistent SUidIndexEntry copies share them. */
-
 /* Bound the re-enumeration skip after an Influx SERIES condition matched no tag
  * combinations (see SStreamExtReaderInfo.influxEmptyEnumTsMs). */
 #define EXT_INFLUX_EMPTY_ENUM_RECHECK_MS 60000
@@ -1937,22 +1932,6 @@ static int32_t extEnsureGroupUidArray(SStreamExtReaderInfo *pInfo, uint64_t grou
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t extPublishTagsetUid(SStreamExtReaderInfo *pInfo, uint64_t uid,
-                                   const char *tagsetKey, int32_t tagsetKeyLen) {
-  const SStreamTask *pTask = pInfo->pTask;
-  if (tagsetKey == NULL || tagsetKeyLen <= 0) {
-    return TSDB_CODE_SUCCESS;
-  }
-
-  int32_t code = tSimpleHashPut(pInfo->pTagsetIndex, tagsetKey, tagsetKeyLen, &uid, sizeof(uid));
-  if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("ext: initTableList pTagsetIndex put failed uid=%" PRIu64, uid);
-  }
-  return code;
-}
-
-/* Insert one uid entry into all three hashes atomically.
- * uid == groupId for now (no separate groupId derivation needed). */
 static int32_t extTableListInsertEntry(SStreamExtReaderInfo *pInfo,
                                        uint64_t uid, uint64_t groupId,
                                        const char *tagsetKey, int32_t tagsetKeyLen,
@@ -1974,18 +1953,25 @@ static int32_t extTableListInsertEntry(SStreamExtReaderInfo *pInfo,
     goto _exit;
   }
 
-  code = extPublishTagsetUid(pInfo, uid, tagsetKey, tagsetKeyLen);
-  if (code != TSDB_CODE_SUCCESS) {
-    goto _exit;
-  }
-  tagsetInserted = (tagsetKey != NULL && tagsetKeyLen > 0);
-
-  SUidIndexEntry entry = {.groupId = groupId, .partitionValues = pPartitionValues};
+  SUidIndexEntry entry = {.groupId = groupId,
+                          .partitionValues = pPartitionValues};
   if (tagsetKey != NULL && tagsetKeyLen > 0) {
-    tstrncpy(entry.tagsetKey, tagsetKey,
-             TMIN((int32_t)sizeof(entry.tagsetKey), tagsetKeyLen + 1));
+    // Include the terminator only in the index key, never in the UID hash.
+    void *stored = NULL;
+    code = tSimpleHashGetOrPut(pInfo->pTagsetIndex, tagsetKey, tagsetKeyLen + 1,
+                               &uid, sizeof(uid), &stored, &tagsetInserted);
+    if (code != TSDB_CODE_SUCCESS) {
+      ST_TASK_ELOG("ext: index tagset failed uid=%" PRIu64, uid);
+      goto _exit;
+    }
+    if (*(uint64_t *)stored != uid) {
+      code = TSDB_CODE_INTERNAL_ERROR;
+      goto _exit;
+    }
+    entry.tagsetKey = tSimpleHashGetKey(stored, NULL);
   }
-  code = tSimpleHashPut(pInfo->pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry));
+  code = tSimpleHashPut(pInfo->pUidIndex, &uid, sizeof(uid), &entry,
+                        sizeof(entry));
   if (code != TSDB_CODE_SUCCESS) {
     ST_TASK_ELOG("ext: initTableList pUidIndex put failed uid=%" PRIu64 " code:%d", uid, code);
     goto _exit;
@@ -1998,7 +1984,8 @@ static int32_t extTableListInsertEntry(SStreamExtReaderInfo *pInfo,
 _exit:
   if (code != TSDB_CODE_SUCCESS) {
     if (tagsetInserted) {
-      int32_t rollbackCode = tSimpleHashRemove(pInfo->pTagsetIndex, tagsetKey, tagsetKeyLen);
+      int32_t rollbackCode = tSimpleHashRemove(pInfo->pTagsetIndex, tagsetKey,
+                                               tagsetKeyLen + 1);
       if (rollbackCode != TSDB_CODE_SUCCESS) {
         ST_TASK_ELOG("ext: initTableList pTagsetIndex rollback failed uid=%" PRIu64 " code:%d",
                      uid, rollbackCode);
@@ -4983,7 +4970,7 @@ static int32_t extResolveInfluxAccumSlot(SInfluxAccumCtx *pACtx, const char **co
     return keyLen;
   }
 
-  uint64_t *pUid = (uint64_t *)tSimpleHashGet(pInfo->pTagsetIndex, tagsetKey, keyLen);
+  uint64_t *pUid = tSimpleHashGet(pInfo->pTagsetIndex, tagsetKey, keyLen + 1);
   if (pUid == NULL) {
     return TSDB_CODE_SUCCESS;
   }
@@ -5386,7 +5373,7 @@ static int32_t extBuildInfluxFetchSql(SStreamExtReaderInfo *pInfo, const char *c
   SUidIndexEntry *pEntry = tSimpleHashGet(pInfo->pUidIndex, &uid, sizeof(uid));
   char tagWhere[EXT_TAG_WHERE_BUF_LEN] = {0};
 
-  if (pEntry != NULL && pEntry->tagsetKey[0] != '\0') {
+  if (pEntry != NULL && pEntry->tagsetKey != NULL) {
     int32_t tagCode = buildInfluxTagWhereClause(&pInfo->spec, pEntry->tagsetKey, tagWhere, sizeof(tagWhere));
     if (tagCode < 0) {
       ST_TASK_ELOG("ext: fetchDataForUid tag WHERE exceeds %d bytes uid=%" PRIu64,
@@ -5723,7 +5710,7 @@ static int32_t influxDataDemuxBlockCb(SSDataBlock *pBlk, void *pCtxArg) {
 
     int32_t keyLen = buildTagsetKey(tagsetKey, sizeof(tagsetKey), colNames, colVals, nt);
     if (keyLen < 0) continue;
-    int64_t *pUid = (int64_t *)tSimpleHashGet(pInfo->pTagsetIndex, tagsetKey, keyLen);
+    int64_t *pUid = tSimpleHashGet(pInfo->pTagsetIndex, tagsetKey, keyLen + 1);
     if (pUid == NULL) continue; /* row's tagset not in this stream's partition set */
 
     pCtx->code = influxDemuxAppendRow(pCtx, pBlk, r, *pUid);
@@ -5809,7 +5796,7 @@ static int32_t extBuildInfluxFetchBatchSql(SStreamExtReaderInfo *pInfo, const ch
     SUidIndexEntry *pEntry = tSimpleHashGet(pInfo->pUidIndex, &uid, sizeof(uid));
     char            tagWhere[EXT_TAG_WHERE_BUF_LEN] = {0};
 
-    if (pEntry != NULL && pEntry->tagsetKey[0] != '\0') {
+    if (pEntry != NULL && pEntry->tagsetKey != NULL) {
       int32_t twLen = buildInfluxTagWhereClause(&pInfo->spec, pEntry->tagsetKey, tagWhere, sizeof(tagWhere));
       if (twLen < 0) {
         ST_TASK_ELOG("ext: influx data batch tag WHERE exceeds %d bytes uid=%" PRIu64,
@@ -6931,7 +6918,7 @@ static int32_t handleGroupColValuePull(SStreamExtReaderInfo *pInfo,
   }
 
   SUidIndexEntry *pEntry = (SUidIndexEntry *)tSimpleHashGet(pInfo->pUidIndex, &ctx.uid, sizeof(ctx.uid));
-  bool hadTagsetKey = (pEntry != NULL && pEntry->tagsetKey[0] != '\0');
+  bool hadTagsetKey = (pEntry != NULL && pEntry->tagsetKey != NULL);
   if (!hadTagsetKey) {
     /* MySQL/PG (no tag concept) or no tag columns: nothing to report from
      * the tagsetKey path; still fall through to the tbname branch below. */

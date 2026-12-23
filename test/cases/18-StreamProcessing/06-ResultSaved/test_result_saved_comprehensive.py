@@ -735,9 +735,13 @@ class TestStreamResultSavedComprehensive:
                 ["name", "VARCHAR", 16, "TAG"],
             ],
         )
-        tdSql.query("select DISTINCT(tag_name) from information_schema.ins_tags where db_name = 'rdb' and stable_name = 'r17';")
-        tdSql.checkData(0, 0, "name")
-        tdSql.checkData(1, 0, "id")
+        tdSql.query(
+            "select DISTINCT(tag_name) from information_schema.ins_tags "
+            "where db_name = 'rdb' and stable_name = 'r17';"
+        )
+        tdSql.checkRows(2)
+        tdSql.checkKeyExist("id")
+        tdSql.checkKeyExist("name")
 
     def check18(self):
         # Test 4.1.2.2: Tag column name is tag_tbname when grouping by table

@@ -24,6 +24,7 @@
 #include "query.h"
 #include "querynodes.h"
 #include "taoserror.h"
+#include "talgo.h"
 #include "tarray.h"
 #include "tcompare.h"
 #include "tdatablock.h"
@@ -1755,8 +1756,34 @@ static bool txnReadBypassesTagCaches(SStorageAPI* pAPI, void* pVnode, int64_t tx
   return pAPI->metaFn.hasPendingTxnEntries == NULL || pAPI->metaFn.hasPendingTxnEntries(pVnode);
 }
 
-int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STableListInfo* pTableListInfo, uint8_t* digest,
-                                   SStorageAPI* pAPI, bool initRemainGroups, SHashObj* groupIdMap, bool gIdFromBaseId) {
+static void clearEmptyTagGroups(STableListInfo* list) {
+  taosMemoryFreeClear(list->pEmptyGroupSlot);
+  taosMemoryFreeClear(list->pEmptyGroupBitmap);
+  list->numEmptyGroups = 0;
+}
+
+static int32_t assignEmptyGroupSlot(STableListInfo* list, SSHashObj* slots,
+                                    int32_t row, void* buf, int32_t len) {
+  SCompactHashKey key = {0};
+  TAOS_CHECK_RETURN(taosEncodeHashKey(buf, len, sizeof(uint64_t), &key));
+  uint32_t* slot = tSimpleHashGet(slots, key.data, key.len);
+  if (slot) {
+    list->pEmptyGroupSlot[row] = *slot;
+  } else {
+    uint32_t next = list->numEmptyGroups;
+    TAOS_CHECK_RETURN(tSimpleHashPut(slots, key.data, key.len, &next,
+                                     sizeof(next)));
+    list->pEmptyGroupSlot[row] = next;
+    ++list->numEmptyGroups;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group,
+                                   STableListInfo* pTableListInfo,
+                                   uint8_t* digest, SStorageAPI* pAPI,
+                                   bool initRemainGroups, SHashObj* groupIdMap,
+                                   bool gIdFromBaseId, int32_t innerCols) {
   int32_t      code = TSDB_CODE_SUCCESS;
   int32_t      lino = 0;
   SArray*      pBlockList = NULL;
@@ -1779,6 +1806,7 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
   // txn may have changed child tag values (SET TAG) that are not committed yet. A group-by on tags has no tag
   // condition, so digest[0] alone does not tell: bypass the cache (read and write) when the txn's view can differ.
   const bool txnBypass = txnReadBypassesTagCaches(pAPI, pVnode, pHandle->txnId);
+  SSHashObj* slots = NULL;
   // The group-id-only cache cannot supply materialized scalar group outputs.
   if (tbGroupCacheAllowed(pTableListInfo, groupIdMap, digest, txnBypass)) {
     SNodeListNode* listNode = NULL;
@@ -1889,6 +1917,8 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
         break;
       case QUERY_NODE_COLUMN:
       case QUERY_NODE_OPERATOR:
+      case QUERY_NODE_CASE_WHEN:
+      case QUERY_NODE_LOGIC_CONDITION:
       case QUERY_NODE_FUNCTION: {
         SExprNode* expNode = (SExprNode*)pNode;
         code = createResultData(&expNode->resType, rows, &output);
@@ -1930,25 +1960,37 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
     QUERY_CHECK_NULL(tmp, code, lino, end, terrno);
   }
 
-  // groupData holds exactly one entry per non-VALUE group key: the grouping key
-  // buffer below, the materialized slot map and its per-table row map all index
-  // it by that position. Fail the build instead of grouping or answering with
-  // shifted columns if a future node kind stops producing an entry.
+  // Outer constants have no column. Every appended inner key needs one,
+  // or the split between the partition and group keys would shift.
   int32_t numOfGroupDataEntries = 0;
+  int32_t outerCols = 0;
+  int32_t remaining = LIST_LENGTH(group);
   FOREACH(pNode, group) {
-    if (QUERY_NODE_VALUE != nodeType(pNode)) {
+    if (nodeType(pNode) != QUERY_NODE_VALUE) {
       ++numOfGroupDataEntries;
+      if (remaining > innerCols) ++outerCols;
     }
+    --remaining;
   }
-  if ((int32_t)taosArrayGetSize(groupData) != numOfGroupDataEntries) {
-    qError("%s group data entries:%d do not match non-value group keys:%d, line:%d", __func__,
-           (int32_t)taosArrayGetSize(groupData), numOfGroupDataEntries, __LINE__);
+  int32_t entries = (int32_t)taosArrayGetSize(groupData);
+  if (entries != numOfGroupDataEntries ||
+      numOfGroupDataEntries - outerCols != innerCols) {
+    qError("%s group columns:%d expected:%d, inner columns:%d expected:%d",
+           __func__, entries, numOfGroupDataEntries,
+           numOfGroupDataEntries - outerCols, innerCols);
     code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
     goto end;
   }
 
   int32_t baseIdLen = gIdFromBaseId ? sizeof(int64_t) : 0;
   int32_t keyLen = baseIdLen;
+  if (innerCols > 0) {
+    keyLen += sizeof(uint64_t);
+    slots = tSimpleHashInit(64, taosPrefixedKeyHash);
+    QUERY_CHECK_NULL(slots, code, lino, end, terrno);
+    pTableListInfo->pEmptyGroupSlot = taosMemoryCalloc(rows, sizeof(uint32_t));
+    QUERY_CHECK_NULL(pTableListInfo->pEmptyGroupSlot, code, lino, end, terrno);
+  }
   SNode*  node;
   FOREACH(node, group) {
     SExprNode* pExpr = (SExprNode*)node;
@@ -1997,12 +2039,23 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
     if (baseIdLen > 0) {
       *(uint64_t*)keyBuf = info->baseGId;
     }
-    char* isNull = (char*)keyBuf + baseIdLen;
-    char* pStart = (char*)keyBuf + baseIdLen + sizeof(int8_t) * LIST_LENGTH(group);
+    char* keyStart = keyBuf;
+    char* isNull = keyStart + baseIdLen;
+    char* pStart = isNull + nullFlagSize - innerCols;
     // groupData skips QUERY_NODE_VALUE nodes while keyLen above sums the whole list, so
     // the per-column expression must be located with a cursor that skips them too.
     SListCell* pGroupCell = NULL != group ? group->pHead : NULL;
     for (int j = 0; j < taosArrayGetSize(groupData); j++) {
+      if (j == outerCols) {
+        // Append the inner key after the partition key. Its constant
+        // expressions can leave unused NULL flags that must stay zero.
+        info->groupId = calcGroupId(keyStart, pStart - keyStart);
+        keyStart = pStart;
+        memcpy(keyStart, &info->groupId, sizeof(info->groupId));
+        isNull = keyStart + sizeof(info->groupId);
+        pStart = isNull + innerCols;
+      }
+      int32_t nullIndex = j < outerCols ? j : j - outerCols;
       while (NULL != pGroupCell && nodeType(pGroupCell->pNode) == QUERY_NODE_VALUE) {
         pGroupCell = pGroupCell->pNext;
       }
@@ -2026,9 +2079,9 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
       // column's info.bytes (which a virtual table may have widened beyond the budget).
       int32_t colCap = (NULL != pGroupExprAligned) ? pGroupExprAligned->resType.bytes : pValue->info.bytes;
       if (colDataIsNull_s(pValue, i)) {
-        isNull[j] = 1;
+        isNull[nullIndex] = 1;
       } else {
-        isNull[j] = 0;
+        isNull[nullIndex] = 0;
         char* data = colDataGetData(pValue, i);
         if (pValue->info.type == TSDB_DATA_TYPE_JSON) {
           // if (tTagIsJson(data)) {
@@ -2036,7 +2089,7 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
           //   goto end;
           // }
           if (tTagIsJsonNull(data)) {
-            isNull[j] = 1;
+            isNull[nullIndex] = 1;
             continue;
           }
           int32_t len = getJsonValueLen(data);
@@ -2073,8 +2126,13 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
       }
     }
 
-    int32_t len = (int32_t)(pStart - (char*)keyBuf);
-    info->groupId = calcGroupId(keyBuf, len);
+    int32_t len = (int32_t)(pStart - keyStart);
+    if (slots) {
+      code = assignEmptyGroupSlot(pTableListInfo, slots, i, keyStart, len);
+      QUERY_CHECK_CODE(code, lino, end);
+    } else {
+      info->groupId = calcGroupId(keyBuf, len);
+    }
     if (groupIdMap != NULL && gInfo != NULL) {
       int32_t ret = taosHashPut(groupIdMap, &info->groupId, sizeof(info->groupId), &gInfo, POINTER_BYTES);
       if (ret != TSDB_CODE_SUCCESS) {
@@ -2115,6 +2173,7 @@ int32_t getColInfoResultForGroupby(SReadHandle* pHandle, SNodeList* group, STabl
   //  qDebug("calculate tag block rows:%d, cost:%ld us", rows, st2-st1);
 
 end:
+  tSimpleHashCleanup(slots);
   taosMemoryFreeClear(keyBuf);
   blockDataDestroy(pResBlock);
   taosArrayDestroy(pBlockList);
@@ -6411,6 +6470,7 @@ void tableListDestroy(STableListInfo* pTableListInfo) {
 
   taosArrayDestroy(pTableListInfo->pTableList);
   resetGroupData(pTableListInfo, false);
+  clearEmptyTagGroups(pTableListInfo);
   taosMemoryFreeClear(pTableListInfo->groupOffset);
 
   taosHashCleanup(pTableListInfo->map);
@@ -6429,6 +6489,7 @@ void tableListClear(STableListInfo* pTableListInfo) {
 
   taosArrayClear(pTableListInfo->pTableList);
   resetGroupData(pTableListInfo, false);
+  clearEmptyTagGroups(pTableListInfo);
   taosHashClear(pTableListInfo->map);
   taosHashClear(pTableListInfo->pTbnameMap);
   taosHashClear(pTableListInfo->remainGroups);
@@ -6557,10 +6618,56 @@ int32_t execUtilTestSortStreamTableGroups(STableListInfo* pTableListInfo) {
 }
 #endif
 
+static int32_t compareTableIndices(const void* a, const void* b,
+                                   const void* ctx) {
+  const STableKeyInfo* tables = ctx;
+  int32_t i = *(const int32_t*)a;
+  int32_t j = *(const int32_t*)b;
+  int32_t cmp = orderbyGroupIdComparFn(&tables[i], &tables[j]);
+  return cmp ? cmp : i - j;
+}
+
+static int32_t sortTablesWithSlots(STableListInfo* list, int32_t size) {
+  if (size < 2) return TSDB_CODE_SUCCESS;
+
+  int32_t* order = taosMemoryCalloc(size, sizeof(int32_t));
+  if (!order) return terrno;
+  for (int32_t i = 0; i < size; ++i) order[i] = i;
+  STableKeyInfo* tables = taosArrayGet(list->pTableList, 0);
+  uint32_t* slots = list->pEmptyGroupSlot;
+  int32_t code = taosqsort(order, size, sizeof(*order), tables,
+                           compareTableIndices);
+  if (code == TSDB_CODE_SUCCESS) {
+    // order[dst] is the source row. Close each cycle with its saved pair.
+    for (int32_t i = 0; i < size; ++i) {
+      if (order[i] == i) continue;
+      STableKeyInfo table = tables[i];
+      uint32_t slot = slots[i];
+      int32_t dst = i;
+      while (order[dst] != i) {
+        int32_t src = order[dst];
+        tables[dst] = tables[src];
+        slots[dst] = slots[src];
+        order[dst] = dst;
+        dst = src;
+      }
+      tables[dst] = table;
+      slots[dst] = slot;
+      order[dst] = dst;
+    }
+  }
+  taosMemoryFree(order);
+  return code;
+}
+
 int32_t sortTableGroup(STableListInfo* pTableListInfo) {
   int32_t code = TSDB_CODE_SUCCESS;
-  taosArraySort(pTableListInfo->pTableList, orderbyGroupIdComparFn);
   int32_t size = taosArrayGetSize(pTableListInfo->pTableList);
+  if (pTableListInfo->pEmptyGroupSlot) {
+    TAOS_CHECK_RETURN(sortTablesWithSlots(pTableListInfo, size));
+  } else {
+    taosArraySort(pTableListInfo->pTableList, orderbyGroupIdComparFn);
+  }
   if (size == 0) {
     pTableListInfo->numOfOuputGroups = 0;
     return code;
@@ -6722,10 +6829,46 @@ int32_t execUtilTestInitGroupDataSlotMap(STableListInfo* pTableListInfo, SScanPh
 }
 #endif
 
+static int32_t buildEmptyTagGroups(STableListInfo* list, SReadHandle* handle,
+                                    SStorageAPI* api, SNodeList* outer,
+                                    SNodeList* inner) {
+  int32_t n = LIST_LENGTH(inner);
+  SNode* expr = NULL;
+  FOREACH(expr, inner) {
+    // A bare tbname makes every table its own slot, even after sorting.
+    if (isTbnameNode(expr)) {
+      n = 0;
+      break;
+    }
+  }
+
+  SNodeList* all = NULL;
+  TAOS_CHECK_RETURN(nodesCloneList(outer, &all));
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (n) {
+    SNodeList* extra = NULL;
+    code = nodesCloneList(inner, &extra);
+    if (!code) code = nodesListStrictAppendList(all, extra);
+  }
+  if (!code) {
+    // A cached table list contains only the outer ID, never the slots.
+    code = getColInfoResultForGroupby(handle, all, list, NULL, api, false,
+                                      NULL, false, n);
+  }
+  nodesDestroyList(all);
+  if (code) return code;
+
+  if (!n) list->numEmptyGroups = taosArrayGetSize(list->pTableList);
+  list->pEmptyGroupBitmap = taosMemoryCalloc((list->numEmptyGroups + 7) / 8,
+                                             sizeof(uint8_t));
+  return list->pEmptyGroupBitmap ? TSDB_CODE_SUCCESS : terrno;
+}
+
 int32_t buildGroupIdMapForAllTables(STableListInfo* pTableListInfo, SReadHandle* pHandle, SScanPhysiNode* pScanNode,
                                     SNodeList* group, bool groupSort, uint8_t* digest, SStorageAPI* pAPI, SHashObj* groupIdMap, bool gIdFromBaseId) {
   int32_t code = TSDB_CODE_SUCCESS;
 
+  clearEmptyTagGroups(pTableListInfo);
   // Only stream Reader supplies groupIdMap; batch/TMQ retain their grouping path.
   bool   groupByTbname = groupIdMap != NULL ? qStreamPartitionByTbname(group) : groupbyTbname(group);
   size_t numOfTables = taosArrayGetSize(pTableListInfo->pTableList);
@@ -6810,18 +6953,27 @@ int32_t buildGroupIdMapForAllTables(STableListInfo* pTableListInfo, SReadHandle*
     }
   } else {
     bool initRemainGroups = false;
-    if (QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN == nodeType(pScanNode)) {
-      STableScanPhysiNode* pTableScanNode = (STableScanPhysiNode*)pScanNode;
-      if (tsCountAlwaysReturnValue && pTableScanNode->needCountEmptyTable &&
-          !(groupSort || pScanNode->groupOrderScan)) {
-        initRemainGroups = true;
+    SNodeList* inner = NULL;
+    bool tableScan = nodeType(pScanNode) == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+    if (tsCountAlwaysReturnValue &&
+        (tableScan ||
+         nodeType(pScanNode) == QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN)) {
+      STableScanPhysiNode* scan = (STableScanPhysiNode*)pScanNode;
+      if (scan->needCountEmptyTable) {
+        if (!groupIdMap && !gIdFromBaseId) inner = scan->pEmptyGroupTags;
+        initRemainGroups =
+            tableScan && !groupSort && !pScanNode->groupOrderScan;
       }
     }
 
-    code = getColInfoResultForGroupby(pHandle, group, pTableListInfo, digest, pAPI, initRemainGroups, groupIdMap, gIdFromBaseId);
-    if (code != TSDB_CODE_SUCCESS) {
-      return code;
+    if (inner) {
+      code = buildEmptyTagGroups(pTableListInfo, pHandle, pAPI, group, inner);
+    } else {
+      code = getColInfoResultForGroupby(pHandle, group, pTableListInfo, digest,
+                                        pAPI, initRemainGroups, groupIdMap,
+                                        gIdFromBaseId, 0);
     }
+    if (code != TSDB_CODE_SUCCESS) goto end;
 
     if (pScanNode->groupOrderScan) pTableListInfo->numOfOuputGroups = taosArrayGetSize(pTableListInfo->pTableList);
 
@@ -6836,21 +6988,26 @@ int32_t buildGroupIdMapForAllTables(STableListInfo* pTableListInfo, SReadHandle*
          pTableListInfo->oneTableForEachGroup, taosArrayGetSize(pTableListInfo->pTableList),
          pTableListInfo->numOfOuputGroups, code);
 
+  if (code != TSDB_CODE_SUCCESS) goto end;
   // add all table entry in the hash map
   size_t size = taosArrayGetSize(pTableListInfo->pTableList);
   for (int32_t i = 0; i < size; ++i) {
     STableKeyInfo* p = taosArrayGet(pTableListInfo->pTableList, i);
     if (!p) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
-      return terrno;
+      code = terrno;
+      goto end;
     }
     int32_t tempRes = taosHashPut(pTableListInfo->map, &p->uid, sizeof(uint64_t), &i, sizeof(int32_t));
     if (tempRes != TSDB_CODE_SUCCESS && tempRes != TSDB_CODE_DUP_KEY) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(tempRes));
-      return tempRes;
+      code = tempRes;
+      goto end;
     }
   }
 
+end:
+  if (code != TSDB_CODE_SUCCESS) clearEmptyTagGroups(pTableListInfo);
   return code;
 }
 
@@ -8862,6 +9019,8 @@ static int32_t restoreStreamScalarValue(const SValueNode* cached, SValueNode* co
 }
 
 int32_t qFetchRemoteNode(void* pCtx, int32_t subQIdx, SNode* pRes) {
+  if (!pCtx) return TSDB_CODE_QRY_SUBQ_NOT_FOUND;
+
   STaskSubJobCtx*  ctx = (STaskSubJobCtx*)pCtx;
   int32_t code = 0, lino = 0;
   int32_t       subEndPoinsNum = taosArrayGetSize(ctx->subEndPoints);

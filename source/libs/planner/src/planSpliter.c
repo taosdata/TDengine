@@ -1714,7 +1714,12 @@ _return:
 }
 
 static int32_t stbSplSplitAggNodeForPartTable(SSplitContext* pCxt, SStableSplitInfo* pInfo) {
-  int32_t code = splCreateExchangeNodeForSubplan(pCxt, pInfo->pSubplan, pInfo->pSplitNode, SUBPLAN_TYPE_MERGE, false,
+  // A table partition can span several responses from the same vgroup.
+  SLogicNode* node = pInfo->pSplitNode;
+  bool seq = isPartitionedGroupAgg((SAggLogicNode*)node) &&
+             stbSplNeedSeqRecvData(node);
+  int32_t code = splCreateExchangeNodeForSubplan(pCxt, pInfo->pSubplan, node,
+                                                 SUBPLAN_TYPE_MERGE, seq,
                                                  false);
   if (TSDB_CODE_SUCCESS == code) {
     code = nodesListMakeStrictAppend(&pInfo->pSubplan->pChildren,
@@ -3948,11 +3953,28 @@ static void setGroupMergeDecision(SPlanContext* pCxt, SLogicNode* pNode) {
       pNode->groupAction = GROUP_ACTION_KEEP;
     }
   } else if (QUERY_NODE_LOGIC_PLAN_AGG == nodeType(pNode)) {
-    setLastRowAggMergeDecision(pCxt, (SAggLogicNode*)pNode);
+    SAggLogicNode* pAgg = (SAggLogicNode*)pNode;
+    // Both stages need to know the input already supplies a partition ID.
+    // After splitting, the final stage only sees an Exchange.
+    if (isPartitionedGroupAgg(pAgg)) {
+      pAgg->hasGroupKeyOptimized = true;
+    }
+    setLastRowAggMergeDecision(pCxt, pAgg);
   }
 
   SNode* pChild = NULL;
   FOREACH(pChild, pNode->pChildren) {
+    // Check the final keys before a gather plan can insert a Merge
+    // between the scan and its aggregate.
+    if (nodeType(pChild) == QUERY_NODE_LOGIC_PLAN_SCAN) {
+      SScanLogicNode* scan = (SScanLogicNode*)pChild;
+      if (scan->pEmptyGroupTags &&
+          (scan->scanType == SCAN_TYPE_TAG ||
+           nodeType(pNode) != QUERY_NODE_LOGIC_PLAN_AGG ||
+           !isPartitionedGroupAgg((SAggLogicNode*)pNode))) {
+        NODES_DESTORY_LIST(scan->pEmptyGroupTags);
+      }
+    }
     setGroupMergeDecision(pCxt, (SLogicNode*)pChild);
   }
 }

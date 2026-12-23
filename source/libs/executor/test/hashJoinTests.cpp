@@ -944,6 +944,54 @@ class HashJoinMatchRangeTest : public HashJoinDetachedRowsTest {
   SHJoinOperatorInfo* info = nullptr;
 };
 
+TEST_F(HashJoinMatchRangeTest, compactIndexPreservesProbeKeysAcrossBlocks) {
+  constexpr int32_t bytes = 1024;
+  ASSERT_NO_FATAL_FAILURE(createPlan(0, nullptr, bytes));
+  plan->joinType = JOIN_TYPE_LEFT;
+  plan->timeRange = {INT64_MIN, INT64_MAX};
+  plan->timeRangeTarget = 0;
+  task->execModel = OPTR_EXEC_MODEL_BATCH;
+  std::vector<SHjtRow> build;
+  for (int id = 0; id < 7; ++id) {
+    build.push_back({1000, 'x', id, false});
+  }
+  const std::vector<SHjtRow> probe = {{1000, 'x', 1, false},
+                                     {1000, 'y', 2, false}};
+  SOperatorInfo* sources[] = {
+      hjtCreateSourceOperator(HJT_LEFT_BLK_ID, {probe}, task, bytes),
+      hjtCreateSourceOperator(HJT_RIGHT_BLK_ID, {build}, task, bytes),
+  };
+  ASSERT_NO_FATAL_FAILURE(openJoin(sources));
+  const std::string x(bytes - VARSTR_HEADER_SIZE, 'x');
+  const std::string y(bytes - VARSTR_HEADER_SIZE, 'y');
+  std::vector<std::string> expected;
+  for (int id = 0; id < 7; ++id) {
+    expected.push_back("1000|" + x + "|1|1000|" + x + "|" +
+                       std::to_string(id));
+  }
+  expected.push_back("1000|" + y + "|2|NULL|NULL|NULL");
+  SSDataBlock* first = nullptr;
+  ASSERT_EQ(hjtGetNext(join, &first), TSDB_CODE_SUCCESS);
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(tSimpleHashGetSize(info->pKeyHash), 1);
+  int32_t slot = 0;
+  void* group = tSimpleHashIterate(info->pKeyHash, nullptr, &slot);
+  ASSERT_NE(group, nullptr);
+  size_t len = 0;
+  ASSERT_NE(tSimpleHashGetKey(group, &len), nullptr);
+  EXPECT_EQ(len, 16u);
+  std::vector<std::string> actual;
+  for (int32_t i = 0; i < first->info.rows; ++i) {
+    actual.push_back(hjtRowToString(first, i));
+  }
+  int32_t blocks = 0;
+  auto rest = hjtDrain(join, &blocks);
+  EXPECT_GT(blocks, 0);
+  actual.insert(actual.end(), rest.begin(), rest.end());
+  std::sort(actual.begin(), actual.end());
+  hjtExpectRows(actual, expected);
+}
+
 class HashJoinPrefixTest
     : public HashJoinMatchRangeTest,
       public testing::WithParamInterface<std::pair<EJoinType, EJoinSubType>> {};

@@ -11,7 +11,7 @@ SELECT last_row(val) FROM t_base;
 ## A1d - tail 正序
 SELECT tail(val, 2) FROM t_base;
 ## A1e - unique 正序
-SELECT unique(val) FROM t_base;
+SELECT unique(val) FROM t_base ORDER BY 1;
 
 ## A2a - last 倒序
 SELECT last(val) FROM (SELECT * FROM t_base ORDER BY ts DESC);
@@ -22,7 +22,7 @@ SELECT last_row(val) FROM (SELECT * FROM t_base ORDER BY ts DESC);
 ## A2d - tail 倒序
 SELECT tail(val, 2) FROM (SELECT * FROM t_base ORDER BY ts DESC);
 ## A2e - unique 倒序
-SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY ts DESC);
+SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY ts DESC) ORDER BY 1;
 
 ## A3a - last 乱序 (ORDER BY val, ts still present but disordered)
 SELECT last(val) FROM (SELECT * FROM t_base ORDER BY val);
@@ -33,7 +33,7 @@ SELECT last_row(val) FROM (SELECT * FROM t_base ORDER BY val);
 ## A3d - tail 乱序
 SELECT tail(val, 2) FROM (SELECT * FROM t_base ORDER BY val);
 ## A3e - unique 乱序
-SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY val);
+SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY val) ORDER BY 1;
 
 ## A5a - last ORDER BY t2
 SELECT last(val) FROM (SELECT * FROM t_base ORDER BY t2);
@@ -44,7 +44,7 @@ SELECT last_row(val) FROM (SELECT * FROM t_base ORDER BY t2);
 ## A5d - tail ORDER BY t2
 SELECT tail(val, 2) FROM (SELECT * FROM t_base ORDER BY t2);
 ## A5e - unique ORDER BY t2
-SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY t2);
+SELECT unique(val) FROM (SELECT * FROM t_base ORDER BY t2) ORDER BY 1;
 
 ## A4a - last 重复ts
 SELECT last(val) FROM t_dup;
@@ -55,7 +55,7 @@ SELECT last_row(val) FROM t_dup;
 ## A4d - tail 重复ts
 SELECT tail(val, 2) FROM t_dup;
 ## A4e - unique 重复ts
-SELECT unique(val) FROM t_dup;
+SELECT unique(val) FROM t_dup ORDER BY 1;
 
 ## A6a - last 无主键，使用退化时间列
 SELECT last(val) FROM (SELECT event_time, val, st FROM t_event);
@@ -66,7 +66,7 @@ SELECT last_row(val) FROM (SELECT event_time, val, st FROM t_event);
 ## A6d - tail 无主键
 SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event);
 ## A6e - unique 无主键
-SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event);
+SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event) ORDER BY 1;
 
 ## ========================================
 ## Section B: elapsed (PK)

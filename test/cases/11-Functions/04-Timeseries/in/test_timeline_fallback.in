@@ -47,7 +47,7 @@ select last(val) from (select event_time, val from t1);
 select first(val) from (select event_time, val from t1);
 select last_row(val) from (select event_time, val from t1);
 select tail(val, 2) from (select event_time, val from t1);
-select unique(val) from (select event_time, val from t1);
+select unique(val) from (select event_time, val from t1) order by 1;
 ## ========================================================================
 ## B: Timeline functions with event_time fallback (single table)
 ## ========================================================================
@@ -143,7 +143,7 @@ select diff(val) from (select 1 blk, ts, val from t1 union all select 2 blk, ts,
 select csum(val) from (select 1 blk, ts, event_time, val from t1 union all select 2 blk, ts, event_time, val from t2 order by blk, ts);
 select fill_forward(val) from (select val from t1);
 select tail(val, 2) from (select val from t1);
-select unique(val) from (select val from t1);
+select unique(val) from (select val from t1) order by 1;
 ## ========================================================================
 ## K: No-TS NULL edge cases
 ## ========================================================================
@@ -498,7 +498,8 @@ select derivative(val, 1s, 0) from (select ts, event_time, val from t_rand_ts or
 select twa(val) from (select ts, event_time, val from t_rand_ts order by event_time);
 ## BA4: selection functions follow effective timeline
 select tail(val, 2) from (select event_time, ts, val from t1 order by event_time);
-select unique(val) from (select event_time, ts, val from t1 order by event_time);
+select unique(val) from (select event_time, ts, val\
+from t1 order by event_time) order by 1;
 ## BA5: SESSION with explicit non-primary col
 select _wstart, count(*) from (select event_time, ts, val from t1 order by event_time) session(event_time, 2s);
 ## BA6: INTERVAL uses effective timeline

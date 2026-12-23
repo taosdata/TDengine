@@ -29,6 +29,7 @@ extern "C" {
 #include "tdigest.h"
 #include "thistogram.h"
 #include "tpercentile.h"
+#include "tsimplehash.h"
 
 #define USE_ARRAYLIST
 
@@ -593,9 +594,9 @@ typedef struct SModeItem {
 } SModeItem;
 
 typedef struct SModeInfo {
-  uint8_t   colType;
-  uint16_t  colBytes;
-  SHashObj* pHash;
+  uint8_t    colType;
+  uint16_t   colBytes;
+  SSHashObj* pHash;
 
   STuplePos nullTuplePos;
   bool      nullTupleSaved;
