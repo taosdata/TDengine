@@ -50,6 +50,62 @@ class TestManualRecalcSharedScan:
         """
         self._check_shared_history_reads(request, open_ended=True, different_ends=True)
 
+    def test_single_virtual_group_reuses_presence_for_overlapping_windows(self, request):
+        """Recalculate overlapping windows without rereading the virtual table for presence.
+
+        Verify that a source row can trigger both overlapping windows, empty
+        windows are skipped, and LAST receives the original column values.
+
+        Since: v3.4.4.7
+
+        Catalog: Streams:Recalculation
+
+        Labels: stream,recalc,virtual-table,ci
+        """
+        db = "recalc_window_presence"
+        stream = "overlapping_presence"
+        hour = 3_600_000
+        start = (int(time.time() * 1000) // hour - 24) * hour
+        tdStream.ensureSnode(1)
+
+        def cleanup():
+            tdSql.execute(f"drop stream if exists {db}.{stream}")
+            tdSql.execute(f"drop database if exists {db}")
+
+        cleanup()
+        tdSql.execute(f"create database {db} vgroups 1")
+        request.addfinalizer(cleanup)
+        tdSql.execute(f"create table {db}.src (ts timestamp, val int)")
+        tdSql.execute(f"create vtable {db}.vt (ts timestamp, val int from {db}.src.val)")
+        tdSql.execute(f"insert into {db}.src values "
+                      f"({start + 1000},1) ({start + hour + 1000},2) ({start + 4 * hour + 1000},3)")
+        tdSql.execute(f"flush database {db}")
+        tdSql.execute(
+            f"create stream {db}.{stream} interval(2h) sliding(1h) from {db}.vt "
+            f"stream_options(ignore_nodata_trigger) into {db}.result as "
+            f"select _twstart as ts, last(val) as val from {db}.vt where ts >= _twstart and ts < _twend"
+        )
+        tdStream.checkStreamStatus(stream)
+        stream_id = self._stream_id(stream)
+        self._recalculate(db, stream, 0, f" to {start + 45 * 24 * hour}")
+        tdSql.query(f"select cast(ts as bigint), val from {db}.result order by ts")
+        assert list(tdSql.queryResult) == [
+            (start + offset * hour, value) for offset, value in ((-1, 1), (0, 2), (1, 2), (3, 3), (4, 3))
+        ]
+        self._check_no_history_data_reads(stream_id)
+        tdSql.query(f"select recalc_id from information_schema.ins_stream_recalculates where stream_name='{stream}'")
+        recalc_id = f"{int(str(tdSql.getData(0, 0)), 16):x}"
+        expected_range = f"range:[{start + 1000},{start + 4 * hour + 1001})"
+        log_dir = Path(tdDnodes.getDnodeDir(1)) / "log"
+        assert any(
+            f"recalc resolved data range, recalcId:{recalc_id}," in line and expected_range in line
+            for path in log_dir.glob("taosdlog.*")
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+        ), expected_range
+        _, metadata_reads = self._history_reads(stream_id)
+        assert metadata_reads
+        assert max(int(re.search(r",ekey:(\d+),gid:", line)[1]) for line in metadata_reads) == start + 6 * hour - 1
+
     def test_tag_groups_share_history_reads(self, request):
         """Share source probes across tag groups and retain empty windows.
 
@@ -70,11 +126,12 @@ class TestManualRecalcSharedScan:
         """
         self._check_tag_groups(request, ignore_nodata=True)
 
-    def test_virtual_cumulative_windows_read_each_window(self, request):
-        """Read overlapping cumulative windows independently.
+    def test_virtual_cumulative_windows_keep_independent_state(self, request):
+        """Keep independent state in overlapping cumulative windows.
 
-        Verify independent cumulative state and per-window Reader ranges for
-        multiple virtual groups with rows exactly on the window boundaries.
+        Check DIFF batch reads during recalculation and during fill history
+        when a history Runner slot is available. Preserve per-window scans
+        for DIFF on an expression, CSUM and MAVG.
 
         Since: v3.4.4.7
         """
@@ -82,7 +139,14 @@ class TestManualRecalcSharedScan:
 
     def _check_virtual_cumulative_windows(self, request):
         db = "recalc_cumulative_windows"
-        functions = {"d": "diff(val)", "c": "csum(val)", "m": "mavg(val, 2)"}
+        functions = {
+            "d": "diff(val)",
+            "expr": "diff(val + 1)",
+            "c": "csum(val)",
+            "m": "mavg(val, 2)",
+        }
+        if self.updatecfgDict["numOfStreamRunnerDeploys"] > 1:
+            functions["fill"] = "diff(val)"
         hour = 3_600_000
         start = 1_782_864_000_000
         tdStream.ensureSnode(1)
@@ -104,22 +168,39 @@ class TestManualRecalcSharedScan:
             tdSql.execute(f"insert into {db}.src{group} values {rows}")
 
         for name, expr in functions.items():
+            options = "ignore_disorder | fill_history" if name == "fill" else "ignore_disorder"
             tdSql.execute(
                 f"create stream {db}.cumulative_{name} interval(2h) sliding(1h) from {db}.meters partition by tbname "
-                f"stream_options(ignore_disorder) into {db}.out_{name} output_subtable(concat('{name}_', tbname)) "
+                f"stream_options({options}) into {db}.out_{name} output_subtable(concat('{name}_', tbname)) "
                 f"as select _twend+0s as ts, {expr} as val from %%tbname where ts > _twstart and ts <= _twend"
             )
             tdStream.checkStreamStatus(f"cumulative_{name}")
             stream_id = self._stream_id(f"cumulative_{name}")
-            self._recalculate(db, f"cumulative_{name}", start, f" to {start + 10 * hour}")
+            last_index = 11
+            if name == "fill":
+                tdSql.checkResultsByFunc(
+                    sql="select history_progress_pct from information_schema.ins_streams "
+                        "where stream_name='cumulative_fill'",
+                    func=lambda: list(tdSql.queryResult) == [(100,)],
+                    retry=90,
+                )
+                last_index = 10
+            else:
+                self._recalculate(db, f"cumulative_{name}", start, f" to {start + 10 * hour}")
             tdSql.query(f"select tbname, cast(ts as bigint), val from {db}.out_{name} "
-                        f"where ts between {start + hour} and {start + 11 * hour} order by tbname,ts")
-            tdSql.checkRows(22)
+                        f"where ts between {start + hour} and {start + last_index * hour} order by tbname,ts")
+            tdSql.checkRows(2 * last_index)
             for group in range(2):
-                for index in range(1, 12):
-                    row = group * 11 + index - 1
+                for index in range(1, last_index + 1):
+                    row = group * last_index + index - 1
                     prior, current = (index - 1) ** 2, index ** 2
-                    value = {"d": current - prior, "c": current + prior, "m": (current + prior) / 2}[name]
+                    value = {
+                        "d": current - prior,
+                        "fill": current - prior,
+                        "expr": current - prior,
+                        "c": current + prior,
+                        "m": (current + prior) / 2,
+                    }[name]
                     tdSql.checkData(row, 0, f"{name}_vt{group}")
                     tdSql.checkData(row, 1, start + index * hour)
                     tdSql.checkData(row, 2, (group + 1) * value)
@@ -132,7 +213,10 @@ class TestManualRecalcSharedScan:
                 with path.open(encoding="utf-8", errors="replace") as log:
                     reads.extend((int(mode), int(end) - int(begin))
                                  for line in log for mode, begin, end in read_range.findall(line))
-            assert reads and all(mode == 0 and span < 2 * hour for mode, span in reads), reads
+            if name in ("d", "fill"):
+                assert any(mode == 1 and span > 2 * hour for mode, span in reads), reads
+            else:
+                assert reads and all(mode == 0 and span < 2 * hour for mode, span in reads), reads
 
     def test_count_window_groups_recalculate_independently(self, request):
         """Verify per-group Reader scans and COUNT_WINDOW results.
@@ -256,13 +340,16 @@ class TestManualRecalcSharedScan:
             tdSql.execute(f"create vtable {db}.vt{group} (val from {db}.src{group}.val) "
                           f"using {db}.meters tags({group})")
             if group != 3:
-                tdSql.execute(f"insert into {db}.src{group} values ({start + 1000},{group + 1})")
+                tdSql.execute(f"insert into {db}.src{group} values "
+                              f"({start + 1000},{group}) ({start + 2000},{group + 1}) "
+                              f"({start + hour + 1000},{group + 21})")
                 if not different_ends or group != 0:
                     tdSql.execute(f"insert into {db}.src{group} values ({later + 1000},{group + 11})")
             if open_ended:
-                frontier = start + hour if different_ends and group == 0 else later + hour
+                frontier = start + 2 * hour if different_ends and group == 0 else later + hour
                 tdSql.execute(f"insert into {db}.src{group} values ({frontier},99)")
 
+        tdSql.execute(f"flush database {db}")
         tdSql.execute(
             f"create stream {db}.{stream} interval(1h) sliding(1h) from {db}.meters "
             f"partition by tbname stream_options(ignore_nodata_trigger) "
@@ -278,8 +365,8 @@ class TestManualRecalcSharedScan:
         expected = [
             (f"out_vt{group}", timestamp, value)
             for group in range(3)
-            for timestamp, value in ((start, group + 1), (later, group + 11))
-            if not different_ends or group != 0 or timestamp == start
+            for timestamp, value in ((start, group + 1), (start + hour, group + 21), (later, group + 11))
+            if not different_ends or group != 0 or timestamp < later
         ]
         tdSql.query(f"select tbname, cast(ts as bigint), val from {db}.result "
                     f"where ts < {later + hour} order by tbname,ts")
@@ -289,6 +376,16 @@ class TestManualRecalcSharedScan:
         if not open_ended:
             step = 10 * 24 * hour
             assert len(metadata_reads) == (later + hour - 1) // step - start // step + 1, metadata_reads
+        self._check_no_history_data_reads(stream_id)
+
+    @staticmethod
+    def _check_no_history_data_reads(stream_id):
+        history_reads = re.compile(rf"STREAM:{stream_id},.*pull data request for table:")
+        reads = []
+        for path in (Path(tdDnodes.getDnodeDir(1)) / "log").glob("taosdlog.*"):
+            with path.open(encoding="utf-8", errors="replace") as log:
+                reads.extend(line.rstrip() for line in log if history_reads.search(line))
+        assert not reads, reads
 
     @staticmethod
     def _stream_id(stream):

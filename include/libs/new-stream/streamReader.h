@@ -548,6 +548,7 @@ typedef struct {
   STableKeyInfo*                       pMetaTables;
   int32_t                              numMetaTables;
   int32_t                              nextMetaTable;
+  int64_t                              nextMetaRow;
   char*                                idStr;
   SQueryTableDataCond                  cond;
   SArray*                              rawColumnAliases;

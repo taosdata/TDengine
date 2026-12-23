@@ -133,10 +133,14 @@ class TestWrapperColocatedWindows:
         if bin_dir.is_file():
             bin_dir = bin_dir.parent
         build_dir = Path(os.environ.get("WIN_DEBUG_DIR", bin_dir.parent.parent))
+        rust_profile = os.environ.get("WIN_WS_PROFILE", "release")
         driver_name = "taosnative.dll" if driver == "native" else "taosws.dll"
         driver_source = bin_dir / driver_name
         if driver == "websocket":
-            driver_source = build_dir / "build" / "taos-connector-rust" / "target" / "release" / driver_name
+            driver_source = (
+                build_dir / "build" / "taos-connector-rust" / "target"
+                / rust_profile / driver_name
+            )
         if not driver_source.is_file():
             pytest.skip(f"driver not built: {driver_source}")
 

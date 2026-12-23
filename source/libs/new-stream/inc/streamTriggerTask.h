@@ -474,6 +474,9 @@ typedef struct SSTriggerHistoryGroup {
   int64_t                         gid;
   TD_DLIST_NODE(SSTriggerHistoryGroup);
 
+  STimeWindow recalcDataBounds;
+  TSKEY       recalcLastScanTs;
+  TSKEY       recalcScanEnd;
   SArray    *pVirtTableInfos;  // SArray<SSTriggerVirtTableInfo *>
   SSHashObj *pTableMetas;      // SSHashObj<tbUid, SSTriggerTableMeta>
 
@@ -1145,6 +1148,7 @@ typedef struct SSTriggerTsdbProgress {
   SSHashObj                *pSourceGroups;
   SArray                   *pMetadatas;  // SArray<SSDataBlock*>
   bool                      metaHasMore;
+  bool                      metaScanRestarted;
   bool                      triggerDataHasMore;
   int64_t                   version;
   bool                      timeAlignBound;
@@ -1246,6 +1250,9 @@ typedef struct SSTriggerHistoryContext {
   int32_t                      bindingRoundRetries;
   SSHashObj *pReaderTsdbProgress;  // SSHashObj<vgId, SSTriggerTsdbProgress>
   int32_t    curReaderIdx;
+  size_t     historyPresencePageBytes;
+  int32_t    recalcBoundsReplies;
+  SArray    *recalcEnds;
 
   SSHashObj *pFirstTsMap;  // SSHashObj<gid, int64_t>, for sliding trigger
   int32_t    trigDataBlockIdx;
@@ -1608,12 +1615,18 @@ typedef struct SStreamTriggerTask {
   bool                     stateTrueForHistoryCheckpoint;
   volatile int8_t           realtimeStarted;
   SRWLatch                  reloadAdmission;
+  bool                      reloadDetached;
+  int8_t                    reloadStandby;  // Recovery only. No output or checkpoint publication before commit.
   int8_t                    reloadCheckpointRead;
+  int32_t                   reloadRecoveryWait;
+  int64_t                   reloadFreezeUntilNs;
   int64_t                   reloadHandoffOperation;
   int64_t                   reloadObservedOperation;
   int64_t                   reloadObservedUntilNs;
   int32_t                   parsedReloadVersion;
   int32_t                   restoredReloadVersion;
+  int32_t                   reloadCheckpointError;
+  int32_t                   reloadReaderError;
   volatile int32_t          checkpointVersion;
   volatile int64_t          mgmtReqId;
   volatile int64_t          waitingMgmtReqId;
@@ -1705,7 +1718,9 @@ int32_t     stTriggerTaskDoGenCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf
 int32_t     stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t len);
 int32_t     streamSyncStartupCheckpoint(SStreamTriggerTask *pTask, SEpSet *epSet);
 #ifdef BUILD_TEST
+bool stTriggerTestReloadRecoveryComplete(SStreamTriggerTask *task);
 bool stTriggerTestHandoffCheckpointDeferred(SStreamTriggerTask *task);
+int32_t stTriggerTestFreezeReload(SStreamTriggerTask *task, const SStreamReloadProbe *probe, int32_t *wait);
 int32_t stTriggerTestGenLegacyStateCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t *pLen, int32_t version);
 #endif
 int32_t     stTriggerTaskValidateExtHistory(const SStreamTriggerTask *pTask);

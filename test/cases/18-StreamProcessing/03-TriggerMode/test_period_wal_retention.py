@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 import glob
-import json
 import os
 import re
 import time
 
 from new_test_framework.utils import clusterComCheck, sc, tdDnodes, tdLog, tdSql, tdStream
+from new_test_framework.utils.walUtil import read_current_wal_meta
 
 
 class TestPeriodWalRetention:
@@ -68,17 +68,11 @@ class TestPeriodWalRetention:
         tdSql.execute(f"insert into {self.SOURCE}.right_source values ({ts}, {right})")
 
     def _wal_meta(self):
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            files = [path for path in glob.glob(os.path.join(self.wal_path, "meta-ver*")) if not path.endswith(".tmp")]
-            for path in sorted(files, reverse=True):
-                try:
-                    with open(path, encoding="utf-8") as meta_file:
-                        return json.load(meta_file)["meta"]
-                except FileNotFoundError:
-                    continue  # A roll/trim may replace every file from this listing.
-            time.sleep(0.05)  # Rescan for the new metadata filename.
-        return None
+        try:
+            _, metadata = read_current_wal_meta(self.wal_path, timeout=2.0)
+            return metadata["meta"]
+        except FileNotFoundError:
+            return None
 
     def _rows(self, name):
         tdSql.query(f"select cast(ts as bigint), total from {self.RESULT}.{name}_out order by ts")

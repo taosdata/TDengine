@@ -44,6 +44,7 @@ from windows_case_utils import (
     windows_task_manifest,
     windows_fq_task_manifest,
 )
+from windows_sharding import select_windows_shard
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
@@ -64,12 +65,53 @@ STRAWBERRY_PERL_VERSION = "5.42.3.1"
 STRAWBERRY_PERL_ARCHIVE = f"strawberry-perl-{STRAWBERRY_PERL_VERSION}-64bit-portable.zip"
 STRAWBERRY_PERL_SHA256 = "6a081a811781c30aca51dbc036afd93092af91e3297901f02c17043795a10690"
 STRAWBERRY_PERL_URL = f"{EXTERNALS_MIRROR_URL}/{STRAWBERRY_PERL_ARCHIVE}"
+INNOEXTRACT_VERSION = "1.9"
+INNOEXTRACT_ARCHIVE = f"innoextract-{INNOEXTRACT_VERSION}-windows.zip"
+INNOEXTRACT_SHA256 = "6989342c9b026a00a72a38f23b62a8e6a22cc5de69805cf47d68ac2fec993065"
+INNOEXTRACT_URL = (
+    f"https://constexpr.org/innoextract/files/innoextract-{INNOEXTRACT_VERSION}/"
+    f"{INNOEXTRACT_ARCHIVE}"
+)
 SERIAL_CTEST_PATTERN = "timerTest|cunit_test|pcre.*|example.*|clientTest|connectOptionsTest|tmqTest|taoscTest|cosTest|tcs_test|osFileTests|idxFstTest"
 CTEST_READY_TIMEOUT_SECONDS = 300
 CTEST_HOST = "localhost"
 CTEST_PORT = 6030
 GIT_LOCK_WAIT_SECONDS = 60
 WINDOWS_CMAKE_BUILD_TYPE = "Debug"
+CARGO_GIT_MIRRORS = (
+    (
+        "https://github.com/taosdata/ring.git",
+        "https://git.tdengine.net/taosdata/rust-deps/ring.git",
+    ),
+    (
+        "https://github.com/taosdata/tungstenite-rs.git",
+        "https://git.tdengine.net/taosdata/rust-deps/tungstenite-rs.git",
+    ),
+    (
+        "https://github.com/taosdata/tokio-tungstenite.git",
+        "https://git.tdengine.net/taosdata/rust-deps/tokio-tungstenite.git",
+    ),
+    (
+        "https://github.com/acerDebugman/multi_index_map.git",
+        "https://git.tdengine.net/taosdata/rust-deps/multi_index_map.git",
+    ),
+    (
+        "https://github.com/polarsignals/rust-jemalloc-pprof.git",
+        "https://git.tdengine.net/taosdata/rust-deps/rust-jemalloc-pprof.git",
+    ),
+    (
+        "https://github.com/bitcapybara/TinyTemplate.git",
+        "https://git.tdengine.net/taosdata/rust-deps/TinyTemplate.git",
+    ),
+    (
+        "https://github.com/georust/geos.git",
+        "https://git.tdengine.net/taosdata/rust-deps/geos.git",
+    ),
+    (
+        "https://github.com/georust/geos",
+        "https://git.tdengine.net/taosdata/rust-deps/geos.git",
+    ),
+)
 
 # The runner console uses a legacy code page (GBK on a Chinese-locale
 # host) while parts of the harness relay text decoded with
@@ -181,7 +223,7 @@ def stop_process_images(names):
 
 def stop_processes():
     # Kill the server tree first, then catch UDF processes whose parent has exited.
-    stop_process_images(("taosd", "taosudf", "taos", "taosBenchmark", "taosadapter", "taoskeeper"))
+    stop_process_images(("taosd", "xnoded", "taosudf", "taos", "taosBenchmark", "taosadapter", "taoskeeper"))
 
 
 def stop_build_processes():
@@ -397,6 +439,7 @@ def visual_studio_environment():
     for line in reversed(result.stdout.splitlines()):
         if line.startswith("__TSDB_VS_ENV__"):
             environment = json.loads(line[len("__TSDB_VS_ENV__"):])
+            environment["WIN_VCVARS"] = str(vcvars)
             # Windows names are case-insensitive; callers consistently use PATH.
             path_key = next((key for key in environment if key.upper() == "PATH"), None)
             if path_key and path_key != "PATH":
@@ -529,6 +572,117 @@ def file_sha256(path):
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def add_path_entry(environment, directory, *, prepend=False):
+    """Add one directory to a child environment without altering its order elsewhere."""
+    directory = str(directory)
+    entries = environment.get("PATH", "").split(os.pathsep) if environment.get("PATH") else []
+    normalized = {os.path.normcase(os.path.normpath(entry)) for entry in entries if entry}
+    if os.path.normcase(os.path.normpath(directory)) in normalized:
+        return
+    entries.insert(0, directory) if prepend else entries.append(directory)
+    environment["PATH"] = os.pathsep.join(entries)
+
+
+def install_innoextract(source_dir):
+    """Install the pinned portable innoextract used by compatibility-package tests."""
+    cache_root = Path(os.environ.get(
+        "WIN_INNOEXTRACT_CACHE",
+        r"C:\ci-tools\windows-ci-runtime\innoextract",
+    ))
+    destination = cache_root / INNOEXTRACT_VERSION
+    executable = destination / "innoextract.exe"
+    if executable.is_file():
+        return executable
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    archive = cache_root / INNOEXTRACT_ARCHIVE
+    if not (archive.exists() and file_sha256(archive) == INNOEXTRACT_SHA256):
+        archive.unlink(missing_ok=True)
+        print(f"[windows-ci] downloading innoextract {INNOEXTRACT_VERSION}", flush=True)
+        try:
+            urllib.request.urlretrieve(INNOEXTRACT_URL, archive)
+        except OSError as error:
+            archive.unlink(missing_ok=True)
+            fail(f"cannot download {INNOEXTRACT_URL}: {error}")
+        digest = file_sha256(archive)
+        if digest != INNOEXTRACT_SHA256:
+            archive.unlink(missing_ok=True)
+            fail(f"{INNOEXTRACT_ARCHIVE} has SHA256 {digest}, expected {INNOEXTRACT_SHA256}")
+
+    staging = cache_root / f"{INNOEXTRACT_VERSION}.partial"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    with zipfile.ZipFile(archive) as bundle:
+        for member in bundle.infolist():
+            member_path = PurePosixPath(member.filename.replace("\\", "/"))
+            if member_path.is_absolute() or ".." in member_path.parts:
+                fail(f"unsafe path in {INNOEXTRACT_ARCHIVE}: {member.filename}")
+            bundle.extract(member, staging)
+    if not (staging / "innoextract.exe").is_file():
+        fail(f"{INNOEXTRACT_ARCHIVE} does not contain innoextract.exe")
+    shutil.rmtree(destination, ignore_errors=True)
+    staging.rename(destination)
+    print(f"[windows-ci] innoextract ready: {executable}", flush=True)
+    return executable
+
+
+def ensure_openssl_cli(environment):
+    """Make the OpenSSL command-line tool visible without putting all Git tools first."""
+    configured = os.environ.get("WIN_OPENSSL_EXECUTABLE")
+    candidates = [Path(configured)] if configured else []
+    on_path = shutil.which("openssl", path=environment.get("PATH", ""))
+    if on_path:
+        candidates.append(Path(on_path))
+    candidates.extend((
+        Path(r"C:\ci-tools\git\usr\bin\openssl.exe"),
+        Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
+        Path(r"C:\Program Files (x86)\Git\usr\bin\openssl.exe"),
+    ))
+    for candidate in candidates:
+        if candidate.is_file():
+            add_path_entry(environment, candidate.parent)
+            print(f"[windows-ci] using openssl: {candidate}", flush=True)
+            return candidate
+    fail(
+        "openssl command-line tool is not available. Install Git for Windows "
+        "or set WIN_OPENSSL_EXECUTABLE to openssl.exe."
+    )
+
+
+def ensure_innoextract(source_dir, environment):
+    executable = install_innoextract(source_dir)
+    add_path_entry(environment, executable.parent, prepend=True)
+    return executable
+
+
+def ensure_pyudf_runtime(source_dir, environment):
+    """Expose the CPython SDK linked into taospyudf to taosudf's child process."""
+    install_root = source_dir / ".externals" / "install"
+    candidates = []
+    for package_root in sorted(install_root.glob("ext_cpython_*")):
+        for configuration in ("Debug", "Release"):
+            python_root = package_root / configuration / "python"
+            minor_dlls = [
+                path for path in python_root.glob("python3*.dll")
+                if path.name.lower() != "python3.dll"
+            ]
+            if (
+                (python_root / "python3.dll").is_file()
+                and minor_dlls
+                and (python_root / "Lib" / "encodings").is_dir()
+            ):
+                candidates.append(python_root)
+    if not candidates:
+        fail(
+            "Python UDF runtime is missing under "
+            f"{install_root}; BUILD_PYUDF must provide ext_cpython_*/Debug/python"
+        )
+    runtime = sorted(candidates, key=lambda path: str(path).lower())[-1]
+    add_path_entry(environment, runtime, prepend=True)
+    print(f"[windows-ci] using Python UDF runtime: {runtime}", flush=True)
+    return runtime
 
 
 def install_strawberry_perl(source_dir):
@@ -783,9 +937,95 @@ def run_logged_build(jom, debug_dir, environment, artifact_dir):
             print(f"[windows-ci] could not preserve build log: {error}", flush=True)
 
 
+EXTERNAL_BUILD_MARKER = ".windows-ci-external-build-complete"
+
+
+def prepare_external_build(source_dir):
+    external_dir = source_dir / ".externals"
+    external_build = external_dir / "build"
+    marker = external_dir / EXTERNAL_BUILD_MARKER
+
+    if marker.is_file() and marker.read_text(encoding="ascii").strip() == "complete":
+        marker.unlink()
+        return
+
+    marker.unlink(missing_ok=True)
+    if external_build.exists():
+        print("[windows-ci] removing external build without a completion marker", flush=True)
+        remove_build_directory(external_build)
+
+
+def mark_external_build_complete(source_dir):
+    external_dir = source_dir / ".externals"
+    external_dir.mkdir(parents=True, exist_ok=True)
+    (external_dir / EXTERNAL_BUILD_MARKER).write_text("complete\n", encoding="ascii")
+
+
+def prefetch_cargo_dependencies(source_dir, debug_dir, environment, cargo, attempts=3):
+    connector_dir = source_dir / "source" / "taos-connector-rust"
+    manifest = connector_dir / "Cargo.toml"
+    rust_base_dir = debug_dir / "build" / "taos-connector-rust"
+    cargo_home = rust_base_dir / "cargo-home"
+    target_dir = rust_base_dir / "target"
+    cargo_home.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    builder_config_dir = source_dir / "tools" / "tsdb-builder" / ".cargo"
+    internal_config = builder_config_dir / "config.toml"
+    public_config = builder_config_dir / "config.toml.public"
+    config_source = next(
+        (path for path in (internal_config, public_config) if path.is_file()),
+        None,
+    )
+    config_file = cargo_home / "config.toml"
+    config_file.unlink(missing_ok=True)
+    if config_source is not None:
+        shutil.copy2(config_source, config_file)
+
+    git_config_file = cargo_home / "gitconfig"
+    git_config_file.write_text("", encoding="utf-8")
+    if internal_config.is_file():
+        git = shutil.which("git", path=environment.get("PATH")) or "git"
+        for upstream, mirror in CARGO_GIT_MIRRORS:
+            result = run([
+                git,
+                "config",
+                "--file",
+                str(git_config_file),
+                f"url.{mirror}.insteadOf",
+                upstream,
+            ], cwd=connector_dir, env=environment)
+            if result.returncode:
+                fail(f"unable to configure cargo git mirror for {upstream}")
+
+    prefetch_environment = environment.copy()
+    prefetch_environment.update({
+        "CARGO_HOME": str(cargo_home),
+        "CARGO_TARGET_DIR": str(target_dir),
+        "GIT_CONFIG_GLOBAL": str(git_config_file),
+        "CARGO_HTTP_TIMEOUT": "120",
+        "CARGO_NET_RETRY": "5",
+        "CARGO_HTTP_MULTIPLEXING": "false",
+    })
+    command = [str(cargo), "fetch", "--locked", "--manifest-path", str(manifest)]
+    for attempt in range(1, attempts + 1):
+        result = run(command, cwd=connector_dir, env=prefetch_environment)
+        if result.returncode == 0:
+            return
+        if attempt < attempts:
+            delay = 15 * attempt
+            print(
+                f"[windows-ci] cargo fetch attempt {attempt}/{attempts} failed; retrying in {delay}s",
+                flush=True,
+            )
+            time.sleep(delay)
+    fail(f"cargo dependency prefetch failed after {attempts} attempts")
+
+
 def build(source_dir, debug_dir, artifact_dir):
     require_env("TD_ENTERPRISE_EDITION_SIGNATURE_SALT")
     sync_source(source_dir)
+    prepare_external_build(source_dir)
     remove_build_directory(debug_dir)
     if debug_dir.exists():
         fail(f"unable to remove previous build directory: {debug_dir}")
@@ -799,6 +1039,9 @@ def build(source_dir, debug_dir, artifact_dir):
     install_go_toolchain(source_dir, environment)
     require_command("go", environment)
     ensure_rust_toolchain(environment)
+    require_command("cargo", environment)
+    cargo = shutil.which("cargo", path=environment["PATH"])
+    prefetch_cargo_dependencies(source_dir, debug_dir, environment, cargo)
     require_command("gcc", environment)
     ensure_libpq_runtime(environment)
     openssl_perl = ensure_openssl_perl(environment, source_dir)
@@ -839,6 +1082,7 @@ def build(source_dir, debug_dir, artifact_dir):
     if not taosws.exists():
         run([jom, "taos_connector_rust"], cwd=debug_dir, env=environment)
         fail("taosws.dll is missing from build output")
+    mark_external_build_complete(source_dir)
     ensure_oracle_client(source_dir, debug_dir)
 
 
@@ -1448,7 +1692,15 @@ def managed_fq_services(source_dir):
                 stop_owned_fq_influx(existing_influx)
 
 
-def run_pytest(source_dir, debug_dir, log_dir, only_fq=False, case_filter="", suite="smoke"):
+def run_pytest(
+    source_dir,
+    debug_dir,
+    log_dir,
+    only_fq=False,
+    case_filter="",
+    suite="smoke",
+    base_environment=None,
+):
     bin_dir = debug_dir / "build" / "bin"
     system_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     for name in ("taos.dll", "pthreadVC3.dll", "taosnative.dll"):
@@ -1460,12 +1712,32 @@ def run_pytest(source_dir, debug_dir, log_dir, only_fq=False, case_filter="", su
     stop_processes()
     time.sleep(3)
     log_dir.mkdir(parents=True, exist_ok=True)
-    environment = os.environ.copy()
-    environment["PATH"] = f"{bin_dir}{os.pathsep}{environment['PATH']}"
+    environment = (
+        base_environment.copy()
+        if base_environment is not None
+        else visual_studio_environment()
+    )
+    environment["PATH"] = environment.get("PATH", "")
+    ensure_pyudf_runtime(source_dir, environment)
+    ensure_innoextract(source_dir, environment)
+    ensure_openssl_cli(environment)
+    add_path_entry(environment, bin_dir, prepend=True)
     require_command("gcc", environment)
     environment["WIN_TEST_SUITE"] = suite
+    environment["WIN_WS_PROFILE"] = (
+        "debug" if WINDOWS_CMAKE_BUILD_TYPE.lower() == "debug" else "release"
+    )
+    environment["WIN_DEBUG_BIN_DIR"] = str(bin_dir)
     with managed_fq_services(source_dir):
-        return run_pytest_cases(source_dir, environment, log_dir, only_fq, case_filter, suite)
+        return run_pytest_cases(
+            source_dir,
+            environment,
+            log_dir,
+            only_fq,
+            case_filter,
+            suite,
+            debug_dir=debug_dir,
+        )
 
 
 def federated_query_influx_versions(task_text, environment):
@@ -1494,11 +1766,80 @@ def selected_federated_query_services(contents, environment):
     return services
 
 
-def run_pytest_cases(source_dir, environment, log_dir, only_fq, case_filter, suite="smoke"):
+def build_xnode_mock_binary(source_dir, debug_dir, environment):
+    """Build the Windows xnoded test stand-in used by Xnode pytest cases."""
+    compiler = shutil.which("gcc", path=environment.get("PATH", ""))
+    if compiler is None:
+        fail("Windows Xnode tests require gcc from the CI MSYS2 toolchain")
+    source = source_dir / "source" / "taos-community" / "test" / "ci" / "mock_xnoded.c"
+    if not source.is_file():
+        fail(f"Windows Xnode mock source is missing: {source}")
+    target_dir = debug_dir / "xnode-ci-mock"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "xnoded.exe"
+    command = [
+        compiler,
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        str(source),
+        "-o",
+        str(target),
+        "-lws2_32",
+    ]
+    if run(command, cwd=source.parent, env=environment).returncode:
+        fail(f"unable to build Windows Xnode mock xnoded.exe from {source}")
+    return target
+
+
+def run_pytest_cases(
+    source_dir,
+    environment,
+    log_dir,
+    only_fq,
+    case_filter,
+    suite="smoke",
+    debug_dir=None,
+):
     test_dir = source_dir / "source" / "taos-community" / "test"
     task_file = log_dir / "windows-cases.task"
     contents = windows_task_manifest(test_dir / "ci", suite, os.environ.get("WIN_TASK_FILE", ""))
     contents = windows_fq_task_manifest(contents)
+    shard_count_text = os.environ.get("WIN_SHARD_COUNT", "").strip()
+    shard_index_text = os.environ.get("WIN_SHARD_INDEX", "").strip()
+    if bool(shard_count_text) != bool(shard_index_text):
+        raise ValueError("WIN_SHARD_COUNT and WIN_SHARD_INDEX must be set together")
+    if shard_count_text:
+        if suite != "full":
+            raise ValueError("Windows sharding requires --suite full")
+        if (only_fq or case_filter or os.environ.get("WIN_CASE_SUBSET")
+                or os.environ.get("WIN_PYTEST_RESUME_FILE") or os.environ.get("WIN_TASK_FILE")):
+            raise ValueError("Windows sharding cannot be combined with targeted or resumed selections")
+        shard_count = int(shard_count_text)
+        shard_index = int(shard_index_text)
+        weights_file = Path(os.environ.get(
+            "WIN_SHARD_WEIGHTS_FILE",
+            Path(__file__).with_name("windows_case_durations.json"),
+        ))
+        source_manifest_sha256 = hashlib.sha256(contents.encode("utf-8")).hexdigest()
+        shard, plan = select_windows_shard(
+            test_dir / "ci", contents, shard_count, shard_index, weights_file,
+        )
+        contents = shard.manifest()
+        metadata = shard.metadata(plan, source_manifest_sha256)
+        metadata["weights_file"] = weights_file.name
+        (log_dir / "windows-shard.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(
+            f"[windows-ci] selected shard {shard_index + 1}/{shard_count}: "
+            f"{len(shard.cases)} cases, estimated {shard.estimated_seconds:.1f}s; "
+            f"formal plan={len(plan.cases)} unique cases",
+            flush=True,
+        )
     environment = dict(environment)
     # The PERIOD boundary regression uses one-second windows. InfluxDB 3's
     # default one-second WAL flush can make newly written rows visible only
@@ -1548,6 +1889,15 @@ def run_pytest_cases(source_dir, environment, log_dir, only_fq, case_filter, sui
         provision_environment = dict(environment)
         provision_environment["FQ_REQUIRED_SERVICES"] = ",".join(sorted(services))
         provision_federated_query_env(source_dir, provision_environment)
+    if any(
+        not line.lstrip().startswith("#") and "cases/42-Xnode/" in line
+        for line in contents.splitlines()
+    ):
+        if debug_dir is None:
+            debug_dir = Path(os.environ.get("WIN_DEBUG_DIR", source_dir / "debug"))
+        environment["WIN_XNODED_MOCK_BINARY"] = str(
+            build_xnode_mock_binary(source_dir, debug_dir, environment)
+        )
     task_file.write_text(contents, encoding="utf-8")
     result = run([sys.executable, "ci/run_win_cases.py", str(task_file), str(log_dir)], cwd=test_dir, env=environment).returncode
     if prior_failures:
@@ -1733,6 +2083,9 @@ def collect_artifacts(debug_dir, log_dir, artifact_dir):
     task_file = log_dir / "windows-cases.task"
     if task_file.exists():
         shutil.copy2(task_file, pytest_artifacts / task_file.name)
+    shard_file = log_dir / "windows-shard.json"
+    if shard_file.exists():
+        shutil.copy2(shard_file, pytest_artifacts / shard_file.name)
     checkpoint_file = log_dir / "resume-checkpoint.json"
     if checkpoint_file.exists():
         shutil.copy2(checkpoint_file, pytest_artifacts / checkpoint_file.name)
@@ -1857,6 +2210,7 @@ def main():
     parser.add_argument("--artifact-dir", type=Path, default=Path(os.environ.get("CI_PROJECT_DIR", REPOSITORY_ROOT)) / "ci-artifacts" / "windows")
     parser.add_argument("--skip-build", action="store_true", default=os.environ.get("WIN_SKIP_BUILD", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--skip-ctest", action="store_true", default=os.environ.get("WIN_SKIP_CTEST", "").lower() in {"1", "true", "yes"})
+    parser.add_argument("--skip-packaging-tests", action="store_true", default=os.environ.get("WIN_SKIP_PACKAGING_TESTS", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--skip-pytest", action="store_true", default=os.environ.get("WIN_SKIP_PYTEST", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--suite", choices=("smoke", "full"), default=os.environ.get("WIN_TEST_SUITE", "smoke"),
                         help="smoke: representative Windows gate; full: cases.task with Windows exclusions")
@@ -1903,8 +2257,10 @@ def main():
             TD_ALLOCATOR_BIN=str(arguments.debug_dir / "build/bin"),
             TD_ALLOCATOR_CACHE=str(arguments.debug_dir / "CMakeCache.txt"),
         )
-        if run([sys.executable, str(packaging_test), "-v"], cwd=arguments.source_dir,
-               env=packaging_env).returncode:
+        if arguments.skip_packaging_tests:
+            print("[windows-ci] packaging checks skipped for this non-primary shard")
+        elif run([sys.executable, str(packaging_test), "-v"], cwd=arguments.source_dir,
+                 env=packaging_env).returncode:
             fail("Windows mimalloc packaging checks failed")
         if arguments.skip_ctest:
             print("[windows-ci] ctest skipped for this explicit continuation run")
@@ -1921,7 +2277,8 @@ def main():
         else:
             pytest_result = run_pytest(arguments.source_dir, arguments.debug_dir, arguments.log_dir,
                                       only_fq=arguments.only_fq,
-                                      case_filter=arguments.case_filter, suite=arguments.suite)
+                                      case_filter=arguments.case_filter, suite=arguments.suite,
+                                      base_environment=packaging_env)
             pytest_failures = print_pytest_failure_logs(arguments.log_dir)
         result = 1 if ctest_result or pytest_result else 0
         print(f"[windows-ci] result: ctest={ctest_result}, pytest={pytest_result}")

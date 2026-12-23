@@ -205,12 +205,17 @@ static void mndStreamRecalcRunPostActions(SMnode *pMnode, SStreamRecalcPostActio
 }
 
 static int32_t mndStreamRecalcSnapshotWithRevision(const SStreamObj *pStream, SArray **ppRequests,
-                                                   uint64_t *pRevision) {
+                                                   uint64_t *pRevision, bool tryLock) {
   if (pStream == NULL || ppRequests == NULL || pRevision == NULL) return TSDB_CODE_INVALID_PARA;
   *ppRequests = NULL;
   *pRevision = 0;
 
-  taosRLockLatch((SRWLatch *)&pStream->lock);
+  // Reattachment already holds the runtime writer lock.
+  if (tryLock) {
+    if (taosRTryLockLatch((SRWLatch *)&pStream->lock)) return TSDB_CODE_MND_TRANS_CONFLICT;
+  } else {
+    taosRLockLatch((SRWLatch *)&pStream->lock);
+  }
   SArray *pCopy = pStream->pIncompleteRecalcs == NULL ? taosArrayInit(0, sizeof(SStreamRecalcPersistReq))
                                                       : taosArrayDup(pStream->pIncompleteRecalcs, NULL);
   if (pCopy != NULL) *pRevision = pStream->recalcRevision;
@@ -223,7 +228,7 @@ static int32_t mndStreamRecalcSnapshotWithRevision(const SStreamObj *pStream, SA
 
 int32_t mndStreamRecalcSnapshot(const SStreamObj *pStream, SArray **ppRequests) {
   uint64_t revision = 0;
-  return mndStreamRecalcSnapshotWithRevision(pStream, ppRequests, &revision);
+  return mndStreamRecalcSnapshotWithRevision(pStream, ppRequests, &revision, false);
 }
 
 static bool mndStreamRecalcRuntimeActive(const SStmRecalcRecord *pRecord) {
@@ -277,7 +282,8 @@ int32_t mndStreamRecalcPrepareRestore(const SStreamObj *pStream, SStreamRecalcRe
   SArray   *pRecords = NULL;
   SHashObj *pRequestIndex = NULL;
   SHashObj *pRuntimeIndex = NULL;
-  TAOS_CHECK_GOTO(mndStreamRecalcSnapshotWithRevision(pStream, &pRequests, &restore->revision), NULL, _exit);
+  TAOS_CHECK_GOTO(mndStreamRecalcSnapshotWithRevision(pStream, &pRequests, &restore->revision, restore->reattach),
+                  NULL, _exit);
 
 #ifdef BUILD_TEST_SEAM
   if (gTdSeam_msmDeployPhase) gTdSeam_msmDeployPhase("recalc-restore", pStream->name);
@@ -328,8 +334,10 @@ int32_t mndStreamRecalcPrepareRestore(const SStreamObj *pStream, SStreamRecalcRe
     // New triggers restart active work. The coordinator still owns uncommitted ACCEPT and FINISH records.
     bool pending =
         pExisting && (pExisting->hidden || pExisting->terminalCandidateValid || pExisting->terminalPersisting);
+    bool sameOwner = restore->reattach && pExisting && pExisting->triggerTaskId == triggerTaskId &&
+                     pExisting->triggerSeriousId == triggerSeriousId;
     const SStmRecalcRecord *pRecord =
-        pending && mndStreamRecalcSamePersistedTuple(pExisting, pRequest) ? pExisting : &restored;
+        (pending || sameOwner) && mndStreamRecalcSamePersistedTuple(pExisting, pRequest) ? pExisting : &restored;
     if (taosArrayPush(pRecords, pRecord) == NULL) {
       code = mndStreamRecalcErrorCode(terrno);
       goto _exit;
@@ -906,7 +914,7 @@ static int32_t mndStreamRecalcStartClaimed(SMnode *pMnode, SStmStatus *pStatus, 
   }
   mInfo(KEYOP("stream-recalc", "START") "streamId:%" PRIx64 " recalcId:%" PRIx64 " opType:%d start claimed recalc",
         op.streamId, op.recalcId, op.type);
-  TAOS_CHECK_GOTO(mndStreamRecalcSnapshotWithRevision(pStream, &pRequests, &baseRevision), NULL, _failed);
+  TAOS_CHECK_GOTO(mndStreamRecalcSnapshotWithRevision(pStream, &pRequests, &baseRevision, false), NULL, _failed);
 
   int32_t requestIndex = mndStreamRecalcFindRequest(pRequests, op.recalcId);
   if (op.type == MND_STREAM_RECALC_OP_ACCEPT) {

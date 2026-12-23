@@ -76,7 +76,7 @@ taosX 的配置按进程分散在命令行、环境变量和 TOML 文件中，�
 | `serve.ssl_cert`、`serve.ssl_key`、`serve.ssl_ca` | `serve --ssl-cert`、`--ssl-key`、`--ssl-ca` | 默认不启用 TLS，成组准备 |
 | `serve.grpc_ssl_cert`、`serve.grpc_ssl_key`、`serve.grpc_ssl_ca` | `GRPC_SSL_CERT`、`GRPC_SSL_KEY`、`GRPC_SSL_CA`；对应 `serve --grpc-ssl-*` | 独立配置 gRPC TLS，证书可回退复用 HTTP 配置 |
 | `serve.request_timeout` | `TAOSX_REQUEST_TIMEOUT`；`serve --request-timeout` | 默认 30 秒，仅对需要此设置的接口生效 |
-| `serve.xnode_dsn_private_key_file` | TOML 入口，无同名公开命令行选项 | 默认空；Linux DSN 保护私钥路径，要协调其他组件 |
+| `serve.xnode_dsn_private_key_file` | TOML 入口，无同名公开命令行选项 | 默认空；Linux 与 Windows 企业版 DSN 保护私钥路径，要协调其他组件 |
 | `serve.rest_api_threads` | TOML 配置 | REST 服务线程数；未指定或为 0 时自动计算 |
 | `serve.grpc_threads` | TOML 配置 | gRPC 服务线程数；未指定或为 0 时自动计算 |
 | `serve.scheduler_threads` | TOML 配置 | 任务调度服务线程数；未指定或为 0 时自动计算 |
