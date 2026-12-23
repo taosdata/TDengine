@@ -49,7 +49,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
         <dependency>
             <groupId>org.apache.kafka</groupId>
             <artifactId>kafka-clients</artifactId>
-            <version>3.9.2</version>
+            <version>4.2.2</version>
             <exclusions>
                 <exclusion>
                     <groupId>org.lz4</groupId>
