@@ -3027,15 +3027,18 @@ static void destroyThrdObj(SCliThrd* pThrd) {
     tTrace("failed to join thread since %s", tstrerror(terrno));
   }
 
+  // Destroy the async pool before releasing the loop so transAsyncPoolDestroy
+  // always closes/drains handles on an open loop.
+  if (pThrd->asyncPool) {
+    TRANS_DESTROY_ASYNC_POOL_MSG(pThrd->asyncPool, SCliReq, destroyReqWrapper, (void*)pThrd);
+    transAsyncPoolDestroy(pThrd->asyncPool);
+    pThrd->asyncPool = NULL;
+  }
+
   if (pThrd->loop && pThrd->loopInited) {
     CLI_RELEASE_UV(pThrd->loop);
   }
   TAOS_UNUSED(taosThreadMutexDestroy(&pThrd->msgMtx));
-
-  if (pThrd->asyncPool) {
-    TRANS_DESTROY_ASYNC_POOL_MSG(pThrd->asyncPool, SCliReq, destroyReqWrapper, (void*)pThrd);
-  }
-  transAsyncPoolDestroy(pThrd->asyncPool);
 
   transDQDestroy(pThrd->delayQueue, destroyReqAndAhanlde);
   transDQDestroy(pThrd->timeoutQueue, NULL);
