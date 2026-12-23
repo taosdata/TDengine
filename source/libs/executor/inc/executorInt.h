@@ -526,6 +526,10 @@ typedef struct STableScanInfo {
   int32_t         tableStartIndex;  // current group scan start
   int32_t         tableEndIndex;    // current group scan end
   int32_t         currentGroupId;
+  SArray*         pStreamScanBatch;
+  int32_t         streamScanBatchIndex;
+  bool            streamScanBatchCollecting;
+  bool            streamScanBatchDisabled;
   int32_t         currentTable;
   int8_t          scanMode;
   int8_t          assignBlockUid;

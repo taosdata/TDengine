@@ -29377,6 +29377,111 @@ TEST_F(ReaderGroupScanTest, MissingGroupsAreDeduplicatedUnsignedAndBatchedThroug
   EXPECT_FALSE(more_);
 }
 
+TEST_F(ReaderGroupScanTest, OrdinaryTableGroupsShareReadAndKeepGroupOrder) {
+  const STableKeyInfo keys[] = {{7001, 11, 7}, {7002, 12, 8}};
+  for (const auto &key : keys) {
+    appendStreamGroupRead(&runtime_.funcInfo, key.baseGId, {key.uid});
+    ASSERT_NE(nullptr, taosArrayPush(scan_.base.pTableListInfo->pTableList, &key));
+  }
+  ASSERT_EQ(0, execUtilTestSortStreamTableGroups(scan_.base.pTableListInfo));
+  ReaderGroupStorage storage;
+  scan_.base.readHandle.vnode = &storage;
+  scan_.base.readerAPI.tsdReaderOpen = readerGroupOpen;
+  scan_.base.readerAPI.tsdReaderClose = readerGroupClose;
+  scan_.base.readerAPI.tsdSetQueryTableList = readerGroupSetTables;
+  scan_.base.readerAPI.tsdReaderResetStatus = readerGroupReset;
+  task_.storageAPI.tsdReader = scan_.base.readerAPI;
+  task_.storageAPI.tsdReader.tsdNextDataBlock = +[](void *reader, bool *more) {
+    auto *storage = static_cast<ReaderGroupStorage *>(reader);
+    *more = storage->index < storage->tables.size() * 2;
+    if (*more) {
+      const auto &key = storage->tables[storage->tables.size() - 1 - storage->index++ % storage->tables.size()];
+      storage->block->info.id.uid = key.uid;
+      storage->block->info.rows = 1;
+    }
+    return 0;
+  };
+  task_.storageAPI.tsdReader.tsdReaderRetrieveDataBlock = readerGroupRetrieve;
+  task_.storageAPI.tsdReader.tsdReaderReleaseDataBlock = readerGroupRelease;
+  task_.execModel = OPTR_EXEC_MODEL_STREAM;
+  op_.pPhyNode = reinterpret_cast<SPhysiNode *>(&node_);
+  scan_.base.dataBlockLoadFlag = FUNC_DATA_REQUIRED_DATA_LOAD;
+  scan_.base.limitInfo.limit.limit = -1;
+  scan_.base.limitInfo.slimit.limit = -1;
+  scan_.base.cond.type = TIMEWINDOW_RANGE_CONTAINED;
+  scan_.base.cond.order = TSDB_ORDER_ASC;
+  scan_.base.cond.twindows = {100, 200};
+  scan_.sample.sampleRatio = 1;
+  scan_.ignoreTag = true;
+
+  ASSERT_EQ(0, fetch());
+  ASSERT_EQ(4, taosArrayGetSize(results_));
+  for (int i = 0; i < 4; ++i) {
+    const auto *block = static_cast<const SSDataBlock *>(taosArrayGetP(results_, i));
+    EXPECT_EQ(keys[i / 2].uid, block->info.id.uid);
+    EXPECT_EQ(keys[i / 2].baseGId, block->info.id.baseGId);
+  }
+  EXPECT_EQ(1, storage.sets);
+  EXPECT_FALSE(more_);
+  ASSERT_EQ(0, scanTestResetTableScanOperatorState(&op_));
+  EXPECT_EQ(nullptr, scan_.base.dataReader);
+  EXPECT_EQ(nullptr, scan_.pStreamScanBatch);
+}
+
+TEST_F(ReaderGroupScanTest, OrdinaryTableGroupsFallbackOnBatchLimitKeepsRowsAndOrder) {
+  const STableKeyInfo keys[] = {{7001, 11, 7}, {7002, 12, 8}};
+  for (const auto &key : keys) {
+    appendStreamGroupRead(&runtime_.funcInfo, key.baseGId, {key.uid});
+    ASSERT_NE(nullptr, taosArrayPush(scan_.base.pTableListInfo->pTableList, &key));
+  }
+  ASSERT_EQ(0, execUtilTestSortStreamTableGroups(scan_.base.pTableListInfo));
+  ReaderGroupStorage storage;
+  scan_.base.readHandle.vnode = &storage;
+  scan_.base.readerAPI.tsdReaderOpen = readerGroupOpen;
+  scan_.base.readerAPI.tsdReaderClose = readerGroupClose;
+  scan_.base.readerAPI.tsdSetQueryTableList = readerGroupSetTables;
+  scan_.base.readerAPI.tsdReaderResetStatus = readerGroupReset;
+  task_.storageAPI.tsdReader = scan_.base.readerAPI;
+  task_.storageAPI.tsdReader.tsdNextDataBlock = +[](void *reader, bool *more) {
+    auto *storage = static_cast<ReaderGroupStorage *>(reader);
+    const size_t total = storage->tables.size() * 600;
+    *more = storage->index < total;
+    if (*more) {
+      const auto &key = storage->tables[storage->index / 600];
+      ++storage->index;
+      storage->block->info.id.uid = key.uid;
+      storage->block->info.rows = 1;
+    }
+    return 0;
+  };
+  task_.storageAPI.tsdReader.tsdReaderRetrieveDataBlock = readerGroupRetrieve;
+  task_.storageAPI.tsdReader.tsdReaderReleaseDataBlock = readerGroupRelease;
+  task_.execModel = OPTR_EXEC_MODEL_STREAM;
+  op_.pPhyNode = reinterpret_cast<SPhysiNode *>(&node_);
+  scan_.base.dataBlockLoadFlag = FUNC_DATA_REQUIRED_DATA_LOAD;
+  scan_.base.limitInfo.limit.limit = -1;
+  scan_.base.limitInfo.slimit.limit = -1;
+  scan_.base.cond.type = TIMEWINDOW_RANGE_CONTAINED;
+  scan_.base.cond.order = TSDB_ORDER_ASC;
+  scan_.base.cond.twindows = {100, 200};
+  scan_.sample.sampleRatio = 1;
+  scan_.ignoreTag = true;
+
+  ASSERT_EQ(0, fetch());
+  ASSERT_EQ(1200, taosArrayGetSize(results_));
+  for (int i = 0; i < 1200; ++i) {
+    const auto *block = static_cast<const SSDataBlock *>(taosArrayGetP(results_, i));
+    EXPECT_EQ(keys[i / 600].uid, block->info.id.uid);
+    EXPECT_EQ(keys[i / 600].baseGId, block->info.id.baseGId);
+  }
+  EXPECT_FALSE(more_);
+  // The oversized batch is discarded and re-read group by group through the normal path.
+  EXPECT_EQ(3, storage.sets);
+  EXPECT_EQ(2, storage.resets);
+  ASSERT_EQ(0, scanTestResetTableScanOperatorState(&op_));
+  EXPECT_EQ(nullptr, scan_.pStreamScanBatch);
+}
+
 TEST_F(ReaderGroupScanTest, AllSubgroupsTablesBlocksAndRoundsFinishBeforeBoundary) {
   const uint64_t high = UINT64_C(0x8000000000000001);
   appendStreamGroupRead(&runtime_.funcInfo, high, {});
