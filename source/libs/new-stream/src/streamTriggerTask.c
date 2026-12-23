@@ -7031,6 +7031,29 @@ static bool stTriggerTaskConsumeMissingTaskRetry(SSTriggerPullRequest *pReq) {
   return true;
 }
 
+static bool stTriggerTaskConsumeReaderRecoveryRetry(SSTriggerPullRequest *pReq) {
+  if (pReq == NULL || pReq->retryCount >= STREAM_PULL_READER_RECOVERY_RETRY_LIMIT) {
+    return false;
+  }
+  ++pReq->retryCount;
+  return true;
+}
+
+static bool stTriggerTaskConsumeRealtimeMissingReaderRetry(SStreamTriggerTask *pTask, SSTriggerPullRequest *pReq,
+                                                           int32_t code) {
+  if (pReq == NULL) {
+    return false;
+  }
+  bool consumed = code == TSDB_CODE_STREAM_TASK_NOT_EXIST ? stTriggerTaskConsumeReaderRecoveryRetry(pReq)
+                                                          : stTriggerTaskConsumeMissingTaskRetry(pReq);
+  if (consumed && code == TSDB_CODE_STREAM_TASK_NOT_EXIST &&
+      pReq->retryCount == STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT) {
+    ST_TASK_WLOG("reader task still missing during realtime deployment recovery, keep waiting, "
+                 "readerTaskId:%" PRIx64, pReq->readerTaskId);
+  }
+  return consumed;
+}
+
 static bool stTriggerTaskIsPreSendCongestion(int32_t code) {
   return code == TSDB_CODE_OUT_OF_RPC_MEMORY_QUEUE || code == TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY ||
          code == TSDB_CODE_RPC_MAX_SESSIONS;
@@ -22398,7 +22421,8 @@ static int32_t stTriggerTaskProcNestedInputRspAt(SSTriggerRealtimeContext *pCont
     if (owner == STREAM_NESTED_INPUT_RECOVERY) {
       return pRsp->code;
     }
-    if (missingReaderTask && !stTriggerTaskConsumeMissingTaskRetry(&pSource->request.base)) {
+    if (missingReaderTask &&
+        !stTriggerTaskConsumeRealtimeMissingReaderRetry(pTask, &pSource->request.base, pRsp->code)) {
       pSource->inFlight = false;
       pSource->failed = true;
       pSource->errorCode = pRsp->code;
@@ -24234,13 +24258,16 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
         if (missingTask) {
           // A reader answers STREAM_TASK_NOT_EXIST while it is still being created - a deploy that adds
           // readers at runtime publishes them to the trigger before the vnode holds the task - or while it
-          // is being dropped. Retry such a pull within the missing-task budget so the race cannot stop the
-          // whole stream; only an exhausted budget is reported. Time-align rounds keep the fail-fast
-          // behavior because their round state is driven by the pull that failed.
-          bool retryQueued = pAhandle->timeAlignRound == 0 &&
-                             stTriggerTaskPullResendSafe(pReq, pTask->isVirtualTable) &&
-                             pReq->sessionId == STREAM_TRIGGER_REALTIME_SESSIONID &&
-                             stTriggerTaskConsumeMissingTaskRetry(pReq);
+          // is being dropped. A regular or virtual-table realtime stream also loses its local reader
+          // briefly when a vgroup changes leader and MNode redeploys it. MNode owns that reader lifecycle,
+          // so safe realtime pulls use a longer recovery window before turning the placement change into
+          // an all-stream failure. TASK_NOT_READY, virtual-table data pulls, and time-align rounds keep the
+          // shorter budget or fail-fast behavior so persistent binding and cursor problems still surface.
+          bool canRetry = pAhandle->timeAlignRound == 0 &&
+                          stTriggerTaskPullResendSafe(pReq, pTask->isVirtualTable) &&
+                          pReq->sessionId == STREAM_TRIGGER_REALTIME_SESSIONID;
+          canRetry = canRetry && stTriggerTaskConsumeRealtimeMissingReaderRetry(pTask, pReq, pRsp->code);
+          bool retryQueued = canRetry;
           if (!retryQueued) {
             *pErrTaskId = pStreamTask->taskId;
             code = pRsp->code;
@@ -34855,14 +34882,7 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
     }
     QUERY_CHECK_CODE(pTask->nestedRecoveryError, lino, _end);
     if (pContext->haveReadCheckpoint && pTask->pNestedRecovery != NULL) {
-      SSTriggerNestedRecovery *pRecovery = pTask->pNestedRecovery;
-      code = stTriggerTaskDriveNestedReplay(pTask, pRecovery, now);
-      if (code != TSDB_CODE_SUCCESS && pTask->pNestedRecovery == pRecovery) {
-        code = stTriggerTaskAbortNestedRecovery(pTask, pRecovery, code);
-        stTriggerTaskSweepRetiredNestedRecoveries(pTask);
-      }
-      QUERY_CHECK_CODE(code, lino, _end);
-      goto _end;
+      goto _drive_nested_replay;
     }
   }
 
@@ -35096,14 +35116,7 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
     }
     QUERY_CHECK_CODE(pTask->nestedRecoveryError, lino, _end);
     if (pTask->pNestedRecovery != NULL) {
-      SSTriggerNestedRecovery *pRecovery = pTask->pNestedRecovery;
-      code = stTriggerTaskDriveNestedReplay(pTask, pRecovery, now);
-      if (code != TSDB_CODE_SUCCESS && pTask->pNestedRecovery == pRecovery) {
-        code = stTriggerTaskAbortNestedRecovery(pTask, pRecovery, code);
-        stTriggerTaskSweepRetiredNestedRecoveries(pTask);
-      }
-      QUERY_CHECK_CODE(code, lino, _end);
-      goto _end;
+      goto _drive_nested_replay;
     }
   }
 
@@ -36142,6 +36155,22 @@ _calc_done:
       }
     }
   }
+  goto _end;
+
+_drive_nested_replay: {
+  SSTriggerNestedRecovery *pRecovery = pTask->pNestedRecovery;
+  code = stTriggerTaskDriveNestedReplay(pTask, pRecovery, now);
+  if (code == TSDB_CODE_SUCCESS && pTask->pNestedRecovery == NULL) {
+    ST_TASK_DLOG("nested recovery cutover retired the realtime context, sessionId:%" PRIx64,
+                 pTask->pRealtimeContext->sessionId);
+    goto _record_stats;
+  }
+  if (code != TSDB_CODE_SUCCESS && pTask->pNestedRecovery == pRecovery) {
+    code = stTriggerTaskAbortNestedRecovery(pTask, pRecovery, code);
+    stTriggerTaskSweepRetiredNestedRecoveries(pTask);
+  }
+  QUERY_CHECK_CODE(code, lino, _end);
+}
 
 _end:
   stRealtimeContextRestoreBusyGroups(pContext, &pBusyGroups);
@@ -36206,6 +36235,7 @@ _end:
     atomic_store_32(&pTask->restoredReloadVersion, pTask->parsedReloadVersion);
     pTask->parsedReloadVersion = 0;
   }
+_record_stats:
   checkEndMonoUs = streamTaskGetMonotonicUs();
   stTaskStatsRecordTriggerCheck(pTask->pStats, false,
                                 checkEndMonoUs >= checkStartMonoUs ? (uint64_t)(checkEndMonoUs - checkStartMonoUs) : 0,
@@ -54666,7 +54696,7 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
             !stTriggerTaskPullResendSafe(&pInput->request.base, pTask->isVirtualTable)) {
           return pRsp->code;
         }
-        if (!stTriggerTaskConsumeMissingTaskRetry(&pInput->request.base)) {
+        if (!stTriggerTaskConsumeRealtimeMissingReaderRetry(pTask, &pInput->request.base, pRsp->code)) {
           return pRsp->code;
         }
         // The batch retry is a relative delay, so its deadline stays on the monotonic clock while the
