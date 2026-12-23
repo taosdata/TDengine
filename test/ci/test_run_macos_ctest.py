@@ -26,6 +26,28 @@ from unittest.mock import patch
 import run_macos_ctest as runner
 
 
+class TestCtestEvidence(unittest.TestCase):
+    def test_preserves_last_test_log_for_both_groups(self):
+        with TemporaryDirectory() as directory:
+            debug = Path(directory) / "debug"
+            artifacts = Path(directory) / "artifacts"
+            last_test = debug / "Testing/Temporary/LastTest.log"
+            last_test.parent.mkdir(parents=True)
+            artifacts.mkdir()
+            last_test.write_text("stale")
+            for group in ("parallel", "serial"):
+                def run(*args, **kwargs):
+                    self.assertFalse(last_test.exists())
+                    last_test.write_text(f"{group} evidence")
+                    kwargs["stdout"].write("1/1 Test #1: Example .... Passed 0.01 sec\n")
+                    return SimpleNamespace(returncode=0)
+                with patch.object(runner.subprocess, "run", side_effect=run):
+                    rc, _ = runner.run_group(debug, artifacts, group, {})
+                self.assertEqual(rc, 0)
+            for group in ("parallel", "serial"):
+                self.assertEqual((artifacts / f"LastTest-{group}.log").read_text(), f"{group} evidence")
+
+
 class TestTempDirectory(unittest.TestCase):
     def test_creates_private_directory(self):
         with TemporaryDirectory() as directory:
