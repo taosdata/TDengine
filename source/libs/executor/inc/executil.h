@@ -213,6 +213,11 @@ typedef struct STableListInfo {
   SHashObj*        partitionInputs;  // borrowed from the TIME_ALIGN reader during registration
   SHashObj*        pTbnameMap;    // key: uid, value: an owned name resolved from a tbname condition
   SHashObj*        remainGroups;  // remaining group has not yet processed the empty group
+  // Slots follow table order. A NULL slot array with a bitmap means
+  // each table is its own inner group (GROUP BY tbname).
+  uint32_t*        pEmptyGroupSlot;
+  uint8_t*         pEmptyGroupBitmap;
+  uint32_t         numEmptyGroups;
   // Optional reusable scalar group results. pGroupDataSlots is derived from the
   // plan by initGroupDataSlotMap(); pGroupDataRows (table uid -> row) and
   // pGroupData are installed together by getColInfoResultForGroupby() and must

@@ -1986,6 +1986,14 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
   pTableScan->assignBlockUid = pCxt->pPlanCxt->rSmaQuery ? true : false;
   pTableScan->filesetDelimited = pScanLogicNode->filesetDelimited;
   pTableScan->needCountEmptyTable = pScanLogicNode->isCountByTag;
+  if (pTableScan->needCountEmptyTable && pScanLogicNode->pEmptyGroupTags) {
+    code = nodesCloneList(pScanLogicNode->pEmptyGroupTags,
+                          &pTableScan->pEmptyGroupTags);
+    if (code != TSDB_CODE_SUCCESS) {
+      nodesDestroyNode((SNode*)pTableScan);
+      return code;
+    }
+  }
   pTableScan->paraTablesSort = pScanLogicNode->paraTablesSort;
   pTableScan->smallDataTsSort = pScanLogicNode->smallDataTsSort;
 

@@ -573,6 +573,7 @@ static void planWalkLogicFieldsImpl(SLogicNode* pNode, FNodeWalker walker, void*
       nodesWalkExpr(pScan->pTagIndexCond, walker, pContext);
       nodesWalkExprs(pScan->pDynamicScanFuncs, walker, pContext);
       nodesWalkExprs(pScan->pGroupTags, walker, pContext);
+      nodesWalkExprs(pScan->pEmptyGroupTags, walker, pContext);
       break;
     }
     case QUERY_NODE_LOGIC_PLAN_JOIN: {

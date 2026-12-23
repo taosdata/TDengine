@@ -15,6 +15,7 @@
 
 import sys
 import os
+from collections import Counter
 
 from new_test_framework.utils import tdLog, tdSql
 
@@ -387,12 +388,9 @@ class TestFunElapsed:
                 "res": [(99,)]
             }
         ]
-        sql_list = []
-        res_list = []
         for item in query_list:
-            sql_list.append(item["sql"])
-            res_list.append(item["res"])
-        tdSql.queryAndCheckResult(sql_list, res_list)
+            tdSql.query(item["sql"])
+            tdSql.checkEqual(Counter(tdSql.queryResult), Counter(item["res"]))
 
     #def test_query_with_window(self):
     #    """test elapsed function with window

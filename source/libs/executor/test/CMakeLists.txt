@@ -163,7 +163,8 @@ TARGET_INCLUDE_DIRECTORIES(
         PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
 )
 
-ADD_EXECUTABLE(execUtilTests execUtilTests.cpp)
+ADD_EXECUTABLE(execUtilTests execUtilTests.cpp wideKeyTests.cpp
+               distinctFilterTests.cpp)
 DEP_ext_gtest(execUtilTests)
 DEP_ext_cppstub(execUtilTests)
 if(MSVC)

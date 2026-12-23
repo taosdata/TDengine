@@ -1087,11 +1087,26 @@ static SNodeList* stbGetPartKeys(SLogicNode* pNode) {
   }
 }
 
+bool isPartitionedGroupAgg(const SAggLogicNode* pAgg) {
+  if (!pAgg->pGroupKeys || LIST_LENGTH(pAgg->node.pChildren) != 1) {
+    return false;
+  }
+  SLogicNode* input = (SLogicNode*)nodesListGetNode(pAgg->node.pChildren, 0);
+  return stbGetPartKeys(input) != NULL ||
+         (nodeType(input) == QUERY_NODE_LOGIC_PLAN_SORT &&
+          ((SSortLogicNode*)input)->calcGroupId);
+}
+
 bool isPartTableAgg(SAggLogicNode* pAgg) {
   if (1 != LIST_LENGTH(pAgg->node.pChildren)) {
     return false;
   }
   if (NULL != pAgg->pGroupKeys) {
+    // A partition can span vgroups even if each inner group is one table.
+    if (pAgg->node.groupAction == GROUP_ACTION_KEEP &&
+        isPartitionedGroupAgg(pAgg) && !pAgg->isPartTb) {
+      return false;
+    }
     return (pAgg->isGroupTb || keysHasTbname(pAgg->pGroupKeys)) &&
            stbNotSystemScan((SLogicNode*)nodesListGetNode(pAgg->node.pChildren, 0));
   }

@@ -1013,6 +1013,7 @@ int32_t colDataMergeCol(SColumnInfoData* pColumnInfoData, int32_t numOfRow1, int
       memcpy(pColumnInfoData->pData + oldLen, pSource->pData, len);
     }
     pColumnInfoData->varmeta.length = len + oldLen;
+    pColumnInfoData->reassigned |= pSource->reassigned;
   } else {
     // The destination is sized by its own width while the copy below uses the source width (e.g. a CHAR_BYTES-wide
     // NULL-type source into a 0-byte destination), so refuse a wider source. A source without data is not copied, so
@@ -1654,6 +1655,34 @@ static void colDataRecalcReassignedVarLength(SColumnInfoData* pCol, size_t numOf
   pCol->varmeta.length = (uint32_t)newLength;
 }
 
+static void colDataKeepFirstVarRows(SColumnInfoData* pCol, size_t keep,
+                                    size_t total) {
+  int32_t* offsets = pCol->varmeta.offset;
+  if (offsets == NULL) {
+    return;
+  }
+
+  // A discarded row can share its payload with a retained row.
+  if (pCol->reassigned) {
+    colDataRecalcReassignedVarLength(pCol, keep);
+  } else if (pCol->varmeta.length > 0) {
+    int32_t end = offsets[keep];
+    if (end < 0) {
+      end = 0;
+      for (size_t i = keep; i > 0; --i) {
+        int32_t start = offsets[i - 1];
+        if (start >= 0) {
+          end = start + calcStrBytesByType(pCol->info.type,
+                                          pCol->pData + start);
+          break;
+        }
+      }
+    }
+    pCol->varmeta.length = end;
+  }
+  memset(offsets + keep, 0, (total - keep) * sizeof(*offsets));
+}
+
 void blockDataShrinkNRows(SSDataBlock* pBlock, int32_t numOfRows) {
   if (numOfRows == 0) {
     return;
@@ -1672,12 +1701,8 @@ void blockDataShrinkNRows(SSDataBlock* pBlock, int32_t numOfRows) {
     }
 
     if (IS_VAR_DATA_TYPE(pCol->info.type)) {
-      if (pCol->reassigned) {
-        colDataRecalcReassignedVarLength(pCol, (size_t)(pBlock->info.rows - numOfRows));
-      } else {
-        pCol->varmeta.length = pCol->varmeta.offset[pBlock->info.rows - numOfRows];
-      }
-      memset(pCol->varmeta.offset + pBlock->info.rows - numOfRows, 0, sizeof(*pCol->varmeta.offset) * numOfRows);
+      colDataKeepFirstVarRows(pCol, pBlock->info.rows - numOfRows,
+                              pBlock->info.rows);
     } else {
       int32_t i = pBlock->info.rows - numOfRows;
       for (; i < pBlock->info.rows; ++i) {
@@ -4784,11 +4809,16 @@ static int32_t colDataMoveVarData(SColumnInfoData* pColInfoData, size_t start, s
 
 static void colDataTrimFirstNRows(SColumnInfoData* pColInfoData, size_t n, size_t total) {
   if (IS_VAR_DATA_TYPE(pColInfoData->info.type)) {
-    // pColInfoData->varmeta.length = colDataMoveVarData(pColInfoData, n, total);
-    (void)memmove(pColInfoData->varmeta.offset, &pColInfoData->varmeta.offset[n], (total - n) * sizeof(int32_t));
-
-    // clear the offset value of the unused entries.
-    memset(&pColInfoData->varmeta.offset[total - n], 0, n);
+    int32_t* offsets = pColInfoData->varmeta.offset;
+    if (offsets == NULL) {
+      return;
+    }
+    (void)memmove(offsets, offsets + n, (total - n) * sizeof(*offsets));
+    memset(offsets + (total - n), 0, n * sizeof(*offsets));
+    // Merging this column can leave a gap before the first retained value.
+    if (pColInfoData->varmeta.length > 0) {
+      pColInfoData->reassigned = true;
+    }
   } else {
     int32_t bytes = pColInfoData->info.bytes;
     (void)memmove(pColInfoData->pData, ((char*)pColInfoData->pData + n * bytes), (total - n) * bytes);
@@ -4796,13 +4826,9 @@ static void colDataTrimFirstNRows(SColumnInfoData* pColInfoData, size_t n, size_
   }
 }
 
-// Trim the leading `n` rows of a variable-length column and reclaim the payload they occupy.
-// colDataTrimFirstNRows() only shifts the offset array, so the bytes of the dropped rows stay in
-// pData and are still handed to blockEncode(). Rows are stored back-to-back, so every kept row
-// can be moved towards the beginning of pData and rebased; a row is only ever moved to a position
-// that is not beyond its own source, so no row that is still to be moved can be overwritten.
-// Returns false when the column is not the expected contiguous layout, which leaves the column
-// untouched so the caller can fall back to the cheap offset-only trim.
+// Reclaim the skipped payload when rows are stored back-to-back. Each
+// retained row moves towards the start without overwriting unread rows.
+// On failure leave the column untouched for the offset-only fallback.
 static bool colDataTrimFirstNRowsCompact(SColumnInfoData* pColInfoData, size_t n, size_t total) {
   if (pColInfoData->pData == NULL || pColInfoData->varmeta.offset == NULL || pColInfoData->reassigned) {
     return false;
@@ -4901,37 +4927,7 @@ int32_t blockDataTrimFirstRowsCompact(SSDataBlock* pBlock, size_t n) {
 static void colDataKeepFirstNRows(SColumnInfoData* pColInfoData, size_t n, size_t total) {
   if (n >= total || n == 0) return;
   if (IS_VAR_DATA_TYPE(pColInfoData->info.type)) {
-    if (pColInfoData->reassigned) {
-      colDataRecalcReassignedVarLength(pColInfoData, n);
-    } else if (pColInfoData->varmeta.length != 0) {
-      int32_t newLen = pColInfoData->varmeta.offset[n];
-      if (-1 == newLen) {
-        for (int i = n - 1; i >= 0; --i) {
-          newLen = pColInfoData->varmeta.offset[i];
-          if (newLen != -1) {
-            newLen += calcStrBytesByType(pColInfoData->info.type, pColInfoData->pData + newLen);
-            // if (pColInfoData->info.type == TSDB_DATA_TYPE_JSON) {
-            //   newLen += getJsonValueLen(pColInfoData->pData + newLen);
-            // } else if (IS_STR_DATA_BLOB(pColInfoData->info.type)) {
-            //   newLen += blobDataTLen(pColInfoData->pData + newLen);
-            // } else {
-            //   newLen += varDataTLen(pColInfoData->pData + newLen);
-            // }
-            break;
-          }
-        }
-      }
-      if (newLen < 0) {
-        // All kept rows are NULL  -  no valid var data belongs to them.
-        uDebug("colDataKeepFirstNRows: all kept rows are NULL, newLen:%d old:%u, reset length to 0",
-               newLen, pColInfoData->varmeta.length);
-        pColInfoData->varmeta.length = 0;
-      } else {
-        pColInfoData->varmeta.length = newLen;
-      }
-    }
-    // pColInfoData->varmeta.length = colDataMoveVarData(pColInfoData, 0, n);
-    memset(&pColInfoData->varmeta.offset[n], 0, total - n);
+    colDataKeepFirstVarRows(pColInfoData, n, total);
   }
 }
 

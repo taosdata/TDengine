@@ -3059,10 +3059,11 @@ void    tDestroySVSubTablesRsp(void* rsp);
 // via tVctRefContentPutStr (sum of strlen+1 per non-empty name).
 SVctRefContent* tVctRefContentAlloc(int32_t numOfColRefs, int32_t numOfTagRefs, uint64_t arenaBytes);
 uint32_t        tVctRefContentPutStr(SVctRefContent* pContent, uint32_t* pArenaPos, const char* str);
-// Dedup pCand against previously kept contents keyed by full content bytes:
-// returns the owning block (pCand itself when new) and frees pCand when an
-// identical block already exists.
-SVctRefContent* vctRefContentDedup(SHashObj* pContentHash, SVctRefContent* pCand);
+// The index borrows immutable blocks owned by the response. Destroy it first.
+SHashObj* tVctRefIndexCreate(void);
+// A duplicate releases its private block and takes the shared pointer.
+// On insertion failure the record retains its private block.
+int32_t tVctRefContentDedup(SHashObj* index, SVCTableRefCols* table);
 SVCTableRefCols* tVctRefRecordNew(uint64_t uid, int32_t numOfSrcTbls, int32_t numOfColRefs,
                                   int32_t numOfTagRefs, SVctRefContent* pContent);
 SVCTableRefCols* tBuildSVCTableRefCols(uint64_t uid, int32_t numOfSrcTbls, const SRefColInfo* pColRefs,

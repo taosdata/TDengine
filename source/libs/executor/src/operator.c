@@ -1445,7 +1445,9 @@ int32_t resetAggSup(SExprSupp* pExprSupp, SAggSupporter* pSup, SExecTaskInfo* pT
   bool       hasWindowOrGroup = pExprSupp->hasWindowOrGroup;
   cleanupExprSuppWithoutFilter(pExprSupp);
   pExprSupp->hasWindowOrGroup = hasWindowOrGroup;
+  EAggIndexMode mode = pSup->indexMode;
   cleanupAggSup(pSup);
+  pSup->indexMode = mode;
   code = createExprInfo(pNodeList, pGroupKeys, &pExprInfo, &num);
   QUERY_CHECK_CODE(code, lino, _error);
   code = initAggSup(pExprSupp, pSup, pExprInfo, num, keyBufSize, pKey, pState, pStore);

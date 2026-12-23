@@ -450,7 +450,15 @@ typedef enum ETableCountState {
   TABLE_COUNT_STATE_END = 3,        // finish or noneed to process
 } ETableCountState;
 
+typedef enum {
+  AGG_INDEX_RAW = 0,
+  AGG_INDEX_GROUP,
+  AGG_INDEX_MERGED_GROUP,
+  AGG_INDEX_PARTITION_GROUP,
+} EAggIndexMode;
+
 struct SAggSupporter {
+  EAggIndexMode  indexMode;
   SSHashObj*     pResultRowHashTable;  // quick locate the window object for each result
   char*          keyBuf;               // window key buffer
   SDiskbasedBuf* pResultBuf;           // query result buffer based on blocked-wised disk file
@@ -493,6 +501,7 @@ typedef struct STableScanBase {
   // there are more than one table list exists in one task, if only one vnode exists.
   STableListInfo* pTableListInfo;
   TsdReader       readerAPI;
+  int32_t         emptyScanCursor;
 } STableScanBase;
 
 int32_t openOrRebindTableReader(STableScanBase* pBase, STableKeyInfo* pTables, int32_t numOfTables, SSDataBlock* pBlock,

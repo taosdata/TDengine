@@ -16,11 +16,60 @@
  */
 
 #define _DEFAULT_SOURCE
+#include "taoserror.h"
 #include "tcompare.h"
 #include "tutil.h"
 #include "thash.h"
 #include "types.h"
+// Keep XXH3 private to avoid resolving shared symbols from fast-lzma2.
+#define XXH_NO_STDLIB
+#define XXH_INLINE_ALL
 #include "xxhash.h"
+
+SHashKey128 taosHash128(const void *data, size_t len) {
+  XXH128_hash_t hash = XXH3_128bits(data, len);
+  return (SHashKey128){hash.low64, hash.high64};
+}
+
+int32_t taosEncodeHashKey(const void *raw, size_t len, size_t prefixLen,
+                          SCompactHashKey *key) {
+  if (!raw || !key || len <= prefixLen || len > INT32_MAX ||
+      (prefixLen != 0 && prefixLen != sizeof(uint64_t))) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  // Encode the boundary itself so a raw key can never alias a digest.
+  if (len - prefixLen < TAOS_COMPACT_KEY_BYTES) {
+    key->data = raw;
+    key->len = len;
+  } else {
+    SHashKey128 hash = taosHash128(raw, len);
+    if (prefixLen) memcpy(key->bytes, raw, prefixLen);
+    memcpy(key->bytes + prefixLen, &hash, sizeof(hash));
+    key->data = key->bytes;
+    key->len = prefixLen + sizeof(hash);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static uint32_t compactDigestBucket(const char *data) {
+  uint64_t lo = 0;
+  memcpy(&lo, data, sizeof(lo));
+  return (uint32_t)lo;
+}
+
+uint32_t taosCompactKeyHash(const char *data, uint32_t len) {
+  if (len == TAOS_COMPACT_KEY_BYTES) return compactDigestBucket(data);
+  return MurmurHash3_32(data, len);
+}
+
+uint32_t taosPrefixedKeyHash(const char *data, uint32_t len) {
+  if (len < sizeof(uint64_t)) return taosFastHash(data, len);
+  if (len == sizeof(uint64_t) + TAOS_COMPACT_KEY_BYTES) {
+    return compactDigestBucket(data + sizeof(uint64_t));
+  }
+  return (uint32_t)taosHash128(data, len).lo;
+}
 
 #ifndef __has_attribute
 #define __has_attribute(x) 0

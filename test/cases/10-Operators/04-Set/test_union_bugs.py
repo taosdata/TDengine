@@ -14,6 +14,7 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 import datetime
+from collections import Counter
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck
 
 PRIMARY_COL = "ts"
@@ -772,17 +773,13 @@ class TestUnionBugs:
         tdSql.checkData(0, 0, None)
         tdSql.checkData(1, 0, None)
 
-        sql = "select null union select 1"
-        tdSql.query(sql, queryTimes=1)
-        tdSql.checkRows(2)
-        tdSql.checkData(0, 0, None)
-        tdSql.checkData(1, 0, 1)
-
-        sql = "select null union select 'asd'"
-        tdSql.query(sql, queryTimes=1)
-        tdSql.checkRows(2)
-        tdSql.checkData(0, 0, None)
-        tdSql.checkData(1, 0, 'asd')
+        for sql, value in [
+            ("select null union select 1", 1),
+            ("select null union select 'asd'", "asd"),
+        ]:
+            tdSql.query(sql, queryTimes=1)
+            expected = [(None,), (value,)]
+            tdSql.checkEqual(Counter(tdSql.queryResult), Counter(expected))
 
     def test_union_bugs(self):
         """Operator union bugs

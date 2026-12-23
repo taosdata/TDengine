@@ -295,7 +295,7 @@ typedef struct SColumnInfoData {
   };
   SColumnInfo info;        // column info
   bool        hasNull;     // if current column data has null value.
-  bool        reassigned;  // if current column data is reassigned.
+  bool        reassigned;  // Offsets may be shared, reordered or have gaps.
 } SColumnInfoData;
 
 typedef struct SConstTagColumn {
