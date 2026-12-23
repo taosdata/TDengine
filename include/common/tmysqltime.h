@@ -57,6 +57,45 @@ EMySqlTimeParseResult tMysqlParseCivilFormat(const char* text, int32_t len, cons
                                              SMySqlCivilTime* result);
 int64_t               tMysqlDayNumber(int32_t year, int32_t month, int32_t day);
 bool                  tMysqlFromDayNumber(int64_t dayNumber, SMySqlCivilTime* result);
+
+// The single definition of every MySQL temporal unit word. Never serialized.
+// The first nine are the simple units accepted by TIMESTAMPDIFF / TIMESTAMPADD (MYSQL_UNIT_MICROSECOND..
+// MYSQL_UNIT_YEAR, in this order; they index the conversion tables in sclmysqltime.c). The compound units that follow
+// are accepted by EXTRACT only. Any function that takes a unit word must use this enum and tMysqlParseTimeUnit
+// instead of defining its own list.
+typedef enum {
+  MYSQL_UNIT_MICROSECOND = 0,
+  MYSQL_UNIT_SECOND,
+  MYSQL_UNIT_MINUTE,
+  MYSQL_UNIT_HOUR,
+  MYSQL_UNIT_DAY,
+  MYSQL_UNIT_WEEK,
+  MYSQL_UNIT_MONTH,
+  MYSQL_UNIT_QUARTER,
+  MYSQL_UNIT_YEAR,
+  // Compound units (EXTRACT only).
+  MYSQL_UNIT_SECOND_MICROSECOND,
+  MYSQL_UNIT_MINUTE_MICROSECOND,
+  MYSQL_UNIT_MINUTE_SECOND,
+  MYSQL_UNIT_HOUR_MICROSECOND,
+  MYSQL_UNIT_HOUR_SECOND,
+  MYSQL_UNIT_HOUR_MINUTE,
+  MYSQL_UNIT_DAY_MICROSECOND,
+  MYSQL_UNIT_DAY_SECOND,
+  MYSQL_UNIT_DAY_MINUTE,
+  MYSQL_UNIT_DAY_HOUR,
+  MYSQL_UNIT_YEAR_MONTH,
+  MYSQL_UNIT_INVALID
+} EMySqlTimeUnit;
+
+// Parses any unit word (case-insensitive, no SQL_TSI_ prefix). Returns MYSQL_UNIT_INVALID for anything else.
+EMySqlTimeUnit tMysqlParseTimeUnit(const char* unit);
+// Same, but only the nine simple units of TIMESTAMPDIFF / TIMESTAMPADD; a compound unit is MYSQL_UNIT_INVALID.
+// Used by the translator and by the executor, so the two cannot disagree.
+EMySqlTimeUnit tMysqlParseTimeStampUnit(const char* unit);
+// Length of the SQL_TSI_ prefix to strip from a unit word of `len` bytes (8), or 0 when there is none to strip.
+// SQL_TSI_MICROSECOND is not a MySQL unit, so its prefix is kept and the unit is rejected.
+int32_t tMysqlTimeStampUnitPrefixLen(const char* text, int32_t len);
 // Zero month/day fields are allowed; callers enforce any stricter date policy.
 bool    tMysqlWeekYearAndNumber(const SMySqlCivilTime* civil, int32_t mode, int32_t* weekYear, int32_t* weekNumber);
 int32_t tMysqlFormatCivil(const SMySqlCivilTime* civil, const char* format, int32_t formatLen, char* output,
