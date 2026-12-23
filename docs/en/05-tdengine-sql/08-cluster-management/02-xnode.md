@@ -128,7 +128,7 @@ CREATE XNODE 'url'
 `USER ... PASS ...` or `TOKEN ...` in `CREATE XNODE` only take effect when the cluster has no XNode daemon credential yet (first creation). When a credential already exists, supplying the **same** credential for a **new URL** passes the credential consistency check; the same URL still returns an already-exists error. A **different** credential, including switching between username/password and token, returns `0x8000802C` and does not create a node. Omitting the credential reuses the stored one. The credential is shared cluster-wide by the `xnoded` daemon. Dropping and recreating an XNode does not clear or update the credential; use [ALTER XNODE SET](#modify-authorization) to change it. For the full procedure after a database password change, see [Password Change Impact and Remediation](../07-user-and-privilege/03-password-change-impact.md).
 :::
 
-While the control connection is active, a taosX instance accepts xnoded connections from only one TDengine cluster. If another cluster tries to register it, `CREATE XNODE` returns an ownership conflict without interrupting the existing control connection. To migrate the taosX instance, first execute `DROP XNODE` in the original cluster and then execute `CREATE XNODE` in the new cluster. The current xnoded identity uses a compile-time static JWT secret and a client-declared `cluster_id`. This mechanism prevents accidental registration; it does not protect against forged identities or malicious takeover.
+While the control connection is active, a taosX instance accepts xnoded connections from only one TDengine cluster. If another cluster tries to register it, `CREATE XNODE` returns the ownership conflict error `0x80008028` without interrupting the existing control connection. To migrate the taosX instance, first execute `DROP XNODE` in the original cluster and then execute `CREATE XNODE` in the new cluster. The current xnoded identity uses a compile-time static JWT secret and a client-declared `cluster_id`. This mechanism prevents accidental registration; it does not protect against forged identities or malicious takeover.
 
 **Example**
 
@@ -229,14 +229,18 @@ DRAIN XNODE 4;
 
 - A successful return means the tasks on the node have been stopped and their reassignment has started, not that the reassignment has finished. The reassignment continues in the background; use `SHOW XNODES` to watch the node status and `SHOW XNODE JOBS` to watch where each job runs and its status.
 - Running tasks are restarted on a target node. Stopped or completed tasks only change their node and are never started, so the drained node keeps no jobs and a later `UNDRAIN XNODE` succeeds.
-- While the reassignment runs, the node stays in the `drain` status and receives no new tasks. Repeating `DRAIN XNODE` or running `UNDRAIN XNODE` on the same node returns a busy error until the reassignment settles.
+- While reassignment is in progress, the node stays in the `drain` state and receives no new tasks. Repeating `DRAIN XNODE` or running `UNDRAIN XNODE` on the same node returns the busy error `0x8000802E`. Wait for reassignment to finish before retrying.
 - Automation should poll `SHOW XNODE JOBS` instead of treating the command return as the completion signal.
 
 :::
 
 ### Undrain Xnode
 
-Clear the drain state so the node can be scheduled again. The command succeeds only when no jobs remain on the node; if jobs remain, move or drop them first. If the Xnode is not draining, the command has no effect.
+Clear the drain state so the node can be scheduled again. If the Xnode is not draining, the command has no effect.
+
+If jobs remain on the node after reassignment finishes, `UNDRAIN XNODE` returns `0x80008030` with the node ID and the number of remaining jobs. Use `SHOW XNODE JOBS` to identify those jobs, then move or drop them before retrying. The node stays in the `drain` state both when it is busy and when jobs remain.
+
+Automation scripts should check [Xnode error codes](../../10-developer-guide/09-error-codes.md#xnode) rather than match message text. The generic error `0x8000800C` does not establish that the node is busy or belongs to another cluster. Check the taosd and xnoded logs first.
 
 **Syntax**
 

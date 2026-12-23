@@ -55,6 +55,10 @@ static int last_lost_active = 0;
 static int lost_delete_count = 0;
 static int force_delete_count = 0;
 static int cancel_fail_pending = 0;
+static int draining_id = -1;
+static int undrain_attempt = 0;
+
+enum CreateResult { CREATE_OK, OWNER_CONFLICT, CREDENTIAL_MISMATCH, UNKNOWN_CONFLICT };
 
 static void request_stop(int signal_number) {
   (void)signal_number;
@@ -89,8 +93,8 @@ static void mock_close_socket(mock_socket_t socket_fd) {
 #endif
 }
 
-static int read_request(mock_socket_t client, char *method, char *path, int *owner_conflict, int *response_lost,
-                        int *xnode_id) {
+static int read_request(mock_socket_t client, char *method, char *path, enum CreateResult *create_result,
+                        int *response_lost, int *xnode_id) {
   char request[16384];
   size_t received = 0;
   char *headers_end = NULL;
@@ -130,20 +134,20 @@ static int read_request(mock_socket_t client, char *method, char *path, int *own
     }
     body_received += (size_t)count;
   }
-  *owner_conflict = strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 &&
-                    strstr(headers_end + 4, "mock-owner-conflict") != NULL;
+  if (strcmp(method, "POST") != 0 || strcmp(path, "/xnode") != 0) return 0;
+  const char *body = headers_end + 4;
   const char *token = getenv("XNODED_TOKEN");
-  int credential_mismatch = strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 &&
-                            strstr(headers_end + 4, "mock-rotated-credential") != NULL &&
-                            (token == NULL || *token == '\0');
-  if (credential_mismatch) *owner_conflict = 2;
-  *response_lost = strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 &&
-                   (strstr(headers_end + 4, "mock-response-lost") != NULL ||
-                    strstr(headers_end + 4, "mock-cancel-unavailable") != NULL);
-  *xnode_id = -1;
+  if (strstr(body, "mock-owner-conflict") != NULL) {
+    *create_result = OWNER_CONFLICT;
+  } else if (strstr(body, "mock-rotated-credential") != NULL && (token == NULL || *token == '\0')) {
+    *create_result = CREDENTIAL_MISMATCH;
+  } else if (strstr(body, "mock-unknown-conflict") != NULL) {
+    *create_result = UNKNOWN_CONFLICT;
+  }
+  *response_lost = strstr(body, "mock-response-lost") != NULL || strstr(body, "mock-cancel-unavailable") != NULL;
   if (*response_lost) {
-    cancel_fail_pending = strstr(headers_end + 4, "mock-cancel-unavailable") != NULL;
-    char *id_field = strstr(headers_end + 4, "\"id\"");
+    cancel_fail_pending = strstr(body, "mock-cancel-unavailable") != NULL;
+    const char *id_field = strstr(body, "\"id\"");
     if (id_field != NULL && (id_field = strchr(id_field, ':')) != NULL) {
       *xnode_id = (int)strtol(id_field + 1, NULL, 10);
     }
@@ -154,10 +158,10 @@ static int read_request(mock_socket_t client, char *method, char *path, int *own
 static void serve_client(mock_socket_t client, int syntax_mode, int busy_mode) {
   char method[16];
   char path[256];
-  int owner_conflict = 0;
+  enum CreateResult create_result = CREATE_OK;
   int response_lost = 0;
   int xnode_id = -1;
-  if (read_request(client, method, path, &owner_conflict, &response_lost, &xnode_id) != 0) return;
+  if (read_request(client, method, path, &create_result, &response_lost, &xnode_id) != 0) return;
 
   if (response_lost) {
     last_lost_id = xnode_id;
@@ -185,18 +189,64 @@ static void serve_client(mock_socket_t client, int syntax_mode, int busy_mode) {
     return;
   }
 
-  int  busy = 0;
-  int  undrain_id = -1;
-  char busy_body[128] = {0};
-  if (busy_mode && strcmp(method, "POST") == 0 && sscanf(path, "/xnode/undrain/%d", &undrain_id) == 1) {
-    busy = 1;
-    snprintf(busy_body, sizeof(busy_body), "Xnode %d is busy; retry later", undrain_id);
+  const char *body = "{}";
+  const char *content_type = "application/json; charset=utf-8";
+  const char *status = create_result == CREATE_OK ? "200 OK" : "409 Conflict";
+  if (create_result == OWNER_CONFLICT) {
+    body = "{\"error_id\":\"XNODE_OWNED_BY_OTHER_CLUSTER\",\"params\":{}}";
+  } else if (create_result == CREDENTIAL_MISMATCH) {
+    body = "{\"error_id\":\"XNODED_ERROR\",\"params\":{},\"message\":\"Previous credential still in use\"}";
+  } else if (create_result == UNKNOWN_CONFLICT) {
+    body = "{\"error_id\":\"UNKNOWN_CONFLICT\",\"params\":{},\"message\":\"Xnode is already owned by another cluster\"}";
   }
 
-  const char *body = owner_conflict == 2 ? "xnoded is still using the previous credential"
-                    : owner_conflict    ? "Xnode is already owned by another cluster"
-                    : busy              ? busy_body
-                                        : "{}";
+  char error_body[4097 + 1];
+  if (busy_mode && strcmp(method, "POST") == 0) {
+    int node = -1;
+    int drain = sscanf(path, "/xnode/drain/%d", &node) == 1;
+    int undrain = sscanf(path, "/xnode/undrain/%d", &node) == 1;
+    if (drain && draining_id != node) {
+      draining_id = node;
+      undrain_attempt = 0;
+    } else if ((drain || undrain) && node == draining_id) {
+      int attempt = undrain ? ++undrain_attempt : 0;
+      status = "409 Conflict";
+      body = error_body;
+      snprintf(error_body, sizeof(error_body), "{\"error_id\":\"XNODE_BUSY\",\"params\":{\"xnode_id\":%d}}", node);
+      switch (attempt) {
+        case 0:
+        case 1:
+          break;
+        case 2:
+          snprintf(error_body, sizeof(error_body),
+                   "{\"error_id\":\"XNODE_HAS_JOBS\",\"params\":{\"xnode_id\":%d,\"jobs\":3},\"message\":\"Move jobs\"}", node);
+          break;
+        case 3:
+          content_type = "text/plain";
+          break;
+        case 4:
+          snprintf(error_body, sizeof(error_body), "Xnode %d is busy; retry later", node);
+          break;
+        case 5:
+          status = "200 OK";
+          break;
+        case 6:
+          status = "504 Gateway Timeout";
+          break;
+        case 7: {
+          size_t length = strlen(error_body);
+          memset(error_body + length, ' ', sizeof(error_body) - length - 1);
+          error_body[sizeof(error_body) - 1] = '\0';
+          break;
+        }
+        default:
+          status = "200 OK";
+          body = "{}";
+          draining_id = -1;
+          break;
+      }
+    }
+  }
   if (strcmp(method, "POST") == 0 && strncmp(path, "/task/drop/", 11) == 0) {
     body = "{\"cleanup_required\":true}";
   }
@@ -210,11 +260,11 @@ static void serve_client(mock_socket_t client, int syntax_mode, int busy_mode) {
   if (strcmp(method, "GET") == 0 && strncmp(path, "/xnode/", 7) == 0) {
     body = syntax_mode ? "{\"status\":\"offline\"}" : "{\"status\":\"online\"}";
   }
-  char response[256];
+  char response[sizeof(error_body) + 256];
   int response_length = snprintf(response, sizeof(response),
-                                 "HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
+                                 "HTTP/1.1 %s\r\nContent-Type: %s\r\n"
                                  "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                                 (owner_conflict || busy) ? "409 Conflict" : "200 OK", strlen(body), body);
+                                 status, content_type, strlen(body), body);
   if (response_length > 0 && (size_t)response_length < sizeof(response)) {
     size_t sent = 0;
     while (sent < (size_t)response_length) {

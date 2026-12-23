@@ -111,6 +111,10 @@ add_test(
 
 # Production code tests - uses REAL encode/decode functions from mndXnode.c
 add_executable(xnodeProductionTest "xnodeProductionTest.cpp")
+configure_file(xnoded-errors.json xnoded-errors.json COPYONLY)
+target_compile_definitions(xnodeProductionTest PRIVATE
+  XNODED_ERROR_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/xnoded-errors.json"
+)
 DEP_ext_gtest(xnodeProductionTest)
 DEP_ext_cppstub(xnodeProductionTest)
 target_include_directories(
