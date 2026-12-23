@@ -417,7 +417,8 @@ bool fmIsDateTimeFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FU
 
 // Single predicate for the MySQL time function block; SYSDATE is intentionally outside it.
 bool fmIsMySqlTimeFunc(int32_t funcType) {
-  return funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK;
+  return (funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK) ||
+         (funcType >= FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF && funcType <= FUNCTION_TYPE_MYSQL_SUBTIME);
 }
 
 bool fmIsPseudoColumnFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_PSEUDO_COLUMN_FUNC); }

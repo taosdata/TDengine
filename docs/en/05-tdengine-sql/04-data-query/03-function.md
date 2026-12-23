@@ -3442,6 +3442,55 @@ Time and date functions operate on timestamp types and are all **scalar function
 
 All functions that return the current time, such as NOW, LOCALTIME, LOCALTIMESTAMP, TODAY, TIMEZONE, CURDATE, CURTIME, CURRENT_TIMESTAMP, and UNIX_TIMESTAMP without arguments, share one statement time (the translation time) in a SQL statement, no matter how many times they appear. SYSDATE is the exception: it reads the clock on every evaluation during execution, so multiple calls in one statement may return different values.
 
+### ADDTIME
+
+```sql
+ADDTIME(expr1, expr2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Adds the time interval `expr2` to the date-time or time value `expr1`.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`. A date-time result is `YYYY-MM-DD HH:MM:SS[.ffffff]`, and a time-only result is `[-]HH:MM:SS[.ffffff]`.
+
+**Applicable Data Types**
+
+- `expr1`: TIMESTAMP, VARCHAR and NCHAR in a date-time, date, or time format, or a numeric type (see Usage).
+- `expr2`: VARCHAR and NCHAR in a time format, or a numeric type (see Usage).
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- If `expr1` is a date or a date-time, the result is a date-time. If `expr1` is a time, the result is a time that is clipped to `-838:59:59` through `838:59:59`.
+- If either argument is NULL, cannot be parsed, or is an invalid date, the function returns NULL. A result whose year is outside `0` through `9999` also returns NULL.
+- A numeric `expr2` is read as `[-]HHMMSS[.ffffff]`, not as a number of seconds. `10000` is `01:00:00`, `3600` is `00:36:00`, and `130` is `00:01:30`. To add 3600 seconds, write `'01:00:00'`. A number whose minutes or seconds part is `60` or greater, such as `90`, returns NULL.
+- A numeric `expr1` up to `8385959` is read as a time in `HHMMSS`. `YYYYMMDD`, such as `20240101`, is read as a date, and `YYYYMMDDhhmmss`, such as `20240101120000`, is read as a date-time.
+- A text `expr2` accepts abbreviated forms: `'1234'` is `00:12:34`, and `'12:34'` is `12:34:00`.
+- Text must follow the formats above. Text in any other format, such as one with extra characters or the space-separated `'12 34 56'`, returns NULL.
+- A DOUBLE value has about 15 to 16 significant digits. A numeric literal with more than 16 significant digits loses precision before the function receives it. When you need the exact value, write it as a string, such as `'20240101125959.9999995'`.
+- The calculation uses the date and time fields in the current connection timezone. A `TIMESTAMP` input is converted to local fields first, and the result is local text that is not converted back to an instant. Therefore a result inside a daylight saving gap, such as `2024-03-10 02:30:00` in `America/New_York`, is returned as is, and two instants in a fall-back overlap can give the same text.
+- Text with `Z` is read as UTC, and text with an offset is resolved to an instant before the local fields are taken.
+
+**Example**:
+
+```sql
+taos> SELECT ADDTIME('2024-01-01 23:00:00', '02:30:00');
+ addtime('2024-01-01 23:00:00', '02:30:00') |
+=============================================
+ 2024-01-02 01:30:00                        |
+
+taos> SELECT ADDTIME('10:00:00', 3600);
+   addtime('10:00:00', 3600)    |
+=================================
+ 10:36:00                       |
+```
+
 ### CURDATE
 
 ```sql
@@ -4019,7 +4068,7 @@ FROM_DAYS(N)
 - The day number is counted from year 0.
 - A fractional `N` is rounded to an integer.
 - TDengine has no separate date or time data type, so the result is returned as `VARCHAR` text. It cannot be used directly as a `TIMESTAMP`, but it can be passed to other functions as date and time text.
-- When `N` is less than `366`, the function returns `0000-00-00`. `366` corresponds to `0001-01-01`. The largest supported value is `3652424` (`9999-12-31`); a larger value returns NULL.
+- For `N` from `1` to `365`, the function returns `0000-01-01` to `0000-12-31` (year 0 is not a leap year, consistent with MySQL 9.7.4). `366` corresponds to `0001-01-01`. When the rounded `N` is less than `1`, it returns NULL (for example, `FROM_DAYS(0)`, `FROM_DAYS(-1)` and `FROM_DAYS(0.4)` return NULL, while `FROM_DAYS(0.5)` rounds away from zero and returns `0000-01-01`). The largest supported value is `3652424` (`9999-12-31`); a larger value returns NULL.
 - If `N` is NULL, the function returns NULL.
 
 **Example**:
@@ -4033,7 +4082,7 @@ taos> SELECT from_days(730669);
 taos> SELECT from_days(365);
  from_days(365) |
 =================
- 0000-00-00     |
+ 0000-12-31     |
 ```
 
 ### FROM_UNIXTIME
@@ -4402,6 +4451,96 @@ taos> SELECT NOW(), NOW(3), NOW(0);
  2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.123000 | 2026-11-26 18:12:53.000000 |
 ```
 
+### PERIOD_ADD
+
+```sql
+PERIOD_ADD(P, N)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Adds `N` months to the period `P` and returns the new period in `YYYYMM` format.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `BIGINT`.
+
+**Applicable Data Types**
+
+- `P`: A numeric type in `YYMM` or `YYYYMM` format.
+- `N`: A numeric type. `N` may be negative.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- A two-digit year `00` through `69` maps to 2000 through 2069, and `70` through `99` maps to 1970 through 1999.
+- A non-integer `N` is rounded half away from zero.
+- If either argument is NULL, the function returns NULL.
+- If the month part of `P` is not `01` through `12`, the statement fails with the error `Invalid function para value`.
+- If `P` is valid but the result cannot be represented, the row returns NULL and the statement does not fail. This happens when the result year is greater than 9999 (for example `PERIOD_ADD(999912, 1)`), when the result month ordinal is negative, or when `N` is outside the INT32 range after rounding. MySQL returns a value such as `1000001` for a year above 9999.
+- `P` is a period, not a date. It is not affected by the timezone.
+
+**Example**:
+
+```sql
+taos> SELECT PERIOD_ADD(202401, 3);
+ period_add(202401, 3) |
+========================
+                202404 |
+
+taos> SELECT PERIOD_ADD(2412, 2);
+  period_add(2412, 2)  |
+========================
+                202502 |
+```
+
+### PERIOD_DIFF
+
+```sql
+PERIOD_DIFF(P1, P2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the number of months between the periods `P1` and `P2` (`P1` - `P2`). The result may be negative.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `BIGINT`.
+
+**Applicable Data Types**
+
+- `P1`: A numeric type in `YYMM` or `YYYYMM` format.
+- `P2`: A numeric type in `YYMM` or `YYYYMM` format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- A two-digit year `00` through `69` maps to 2000 through 2069, and `70` through `99` maps to 1970 through 1999.
+- If either argument is NULL, the function returns NULL.
+- If the month part of either period is not `01` through `12`, the statement fails with the error `Invalid function para value`.
+- The periods are not dates and are not affected by the timezone.
+
+**Example**:
+
+```sql
+taos> SELECT PERIOD_DIFF(202403, 202401);
+ period_diff(202403, 202401) |
+==============================
+                           2 |
+
+taos> SELECT PERIOD_DIFF(7001, 6912);
+ period_diff(7001, 6912) |
+==========================
+                   -1199 |
+```
+
 ### QUARTER
 
 ```sql
@@ -4535,6 +4674,39 @@ taos> SELECT str_to_date('2021-11-31', '%Y-%m-%d');
  NULL                                  |
 ```
 
+### SUBTIME
+
+```sql
+SUBTIME(expr1, expr2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Subtracts the time interval `expr2` from the date-time or time value `expr1`.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`.
+
+**Applicable Data Types**: The same as [ADDTIME](#addtime).
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `SUBTIME(expr1, expr2)` is the same as `ADDTIME(expr1, -expr2)`. All rules for NULL, numeric `expr2` (`HHMMSS`, not seconds), abbreviated text, clipping, timezone, and daylight saving time are the same as [ADDTIME](#addtime).
+
+**Example**:
+
+```sql
+taos> SELECT SUBTIME('2024-01-01 01:00:00', '02:30:00');
+ subtime('2024-01-01 01:00:00', '02:30:00') |
+=============================================
+ 2023-12-31 22:30:00                        |
+```
+
 ### SYSDATE
 
 ```sql
@@ -4625,6 +4797,99 @@ taos> SELECT TIMEDIFF('2022-01-01 08:00:01', '2022-01-01 08:00:00', 1s);
 ============================================================
                                                          1 |
 Query OK, 1 row(s) in set
+```
+
+### TIMESTAMPADD
+
+```sql
+TIMESTAMPADD(unit, interval, expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Adds `interval` units of `unit` to the date or date-time `expr`.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`. The result is `YYYY-MM-DD` when `expr` is a date and `unit` is `DAY`, `WEEK`, `MONTH`, `QUARTER`, or `YEAR`. Otherwise it is `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+
+**Applicable Data Types**
+
+- `unit`: A keyword written without quotes: `MICROSECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK`, `MONTH`, `QUARTER`, or `YEAR`. The `SQL_TSI_` prefix is also accepted, for example `SQL_TSI_DAY`, except for `SQL_TSI_MICROSECOND`, which is not supported. A quoted unit such as `'day'` is rejected.
+- `interval`: A numeric type. A text type is rejected.
+- `expr`: TIMESTAMP, or VARCHAR and NCHAR in a date-time or date format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- A non-integer `interval` is rounded half away from zero, so `1.5` becomes `2` and `-1.5` becomes `-2`.
+- If the day of the result does not exist in the target month, it is moved to the last day of that month. For example, adding 1 month to `2024-01-31` gives `2024-02-29`.
+- If any argument is NULL, `expr` cannot be parsed or is an invalid date, or the result year is outside `0` through `9999`, the function returns NULL.
+- The calculation uses the date and time fields in the current connection timezone. A `TIMESTAMP` input is converted to local fields first, and the result is local text that is not converted back to an instant. A result inside a daylight saving gap, such as `2024-03-10 02:30:00` in `America/New_York`, is returned as is.
+- Text with `Z` is read as UTC, and text with an offset is resolved to an instant before the local fields are taken.
+
+**Example**:
+
+```sql
+taos> SELECT TIMESTAMPADD(month, 1, '2024-01-31');
+ timestampadd(month, 1, '2024-01-31') |
+=======================================
+ 2024-02-29                           |
+
+taos> SELECT TIMESTAMPADD(hour, 36, '2024-01-01');
+ timestampadd(hour, 36, '2024-01-01') |
+=======================================
+ 2024-01-02 12:00:00                  |
+```
+
+### TIMESTAMPDIFF
+
+```sql
+TIMESTAMPDIFF(unit, expr1, expr2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns `expr2` - `expr1` as a whole number of `unit`. The result may be negative.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `BIGINT`.
+
+**Applicable Data Types**
+
+- `unit`: A keyword written without quotes: `MICROSECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK`, `MONTH`, `QUARTER`, or `YEAR`. The `SQL_TSI_` prefix is also accepted, for example `SQL_TSI_HOUR`, except for `SQL_TSI_MICROSECOND`, which is not supported. A quoted unit such as `'day'` is rejected.
+- `expr1`: TIMESTAMP, or VARCHAR and NCHAR in a date-time or date format.
+- `expr2`: TIMESTAMP, or VARCHAR and NCHAR in a date-time or date format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- Only complete units are counted, and the remainder is truncated toward zero. For example, `2024-01-01 12:00:00` to `2024-01-02 11:59:59` is 0 days.
+- For `MONTH`, `QUARTER`, and `YEAR`, the count is based on calendar fields. `2024-01-31` to `2024-03-30` is 1 month, because the second month is not complete.
+- A date without a time is treated as `00:00:00`.
+- If either argument is NULL, cannot be parsed, or is an invalid date (for example, `2024-02-30`), the function returns NULL.
+- The difference is measured on the date and time fields in the current connection timezone, not on elapsed time. Across a daylight saving change, the wall-clock difference is returned. For example, in `America/New_York` the instants `2024-03-10T06:59:59Z` and `2024-03-10T07:00:00Z` are 1 second apart, but their local times are `01:59:59` and `03:00:00`, so the difference in `SECOND` is `3601`.
+- Text with `Z` is read as UTC, and text with an offset is resolved to an instant before the local fields are taken.
+
+**Example**:
+
+```sql
+taos> SELECT TIMESTAMPDIFF(month, '2024-01-31', '2024-03-30');
+ timestampdiff(month, '2024-01-31', '2024-03-30') |
+===================================================
+                                                1 |
+
+taos> SELECT TIMESTAMPDIFF(day, '2024-01-01 12:00:00', '2024-01-02 11:59:59');
+ timestampdiff(day, '2024-01-01 12:00:00', '2024-01-02 11:59:59') |
+===================================================================
+                                                                0 |
 ```
 
 ### TIMETRUNCATE

@@ -3808,17 +3808,9 @@ static bool mysqlTimeStringType(int8_t type) {
          type == TSDB_DATA_TYPE_NCHAR || type == TSDB_DATA_TYPE_NULL;
 }
 
+// EXTRACT accepts all twenty units. The word table lives in tmysqltime.c, shared with the executor.
 static bool mysqlTimeUnitValid(const char* unit) {
-  static const char* const units[] = {
-      "MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR",
-      "SECOND_MICROSECOND", "MINUTE_MICROSECOND", "MINUTE_SECOND", "HOUR_MICROSECOND",
-      "HOUR_SECOND", "HOUR_MINUTE", "DAY_MICROSECOND", "DAY_SECOND", "DAY_MINUTE",
-      "DAY_HOUR", "YEAR_MONTH"};
-  if (unit == NULL) return false;
-  for (int32_t i = 0; i < (int32_t)(sizeof(units) / sizeof(units[0])); ++i) {
-    if (strcasecmp(unit, units[i]) == 0) return true;
-  }
-  return false;
+  return tMysqlParseTimeUnit(unit) != MYSQL_UNIT_INVALID;
 }
 
 static int32_t mysqlTimeFormatBytes(SNode* format) {
@@ -3833,6 +3825,19 @@ static int32_t mysqlTimeFormatBytes(SNode* format) {
   // NCHAR's UCS-4 storage length also bounds the converted format byte length.
   int32_t bytes = TMIN(varDataLen(value->datum.p), MYSQL_TIME_MAX_TEXT_BYTES);
   return TMAX(1, (bytes / 2) * 11 + bytes % 2);
+}
+
+// The nine units of TIMESTAMPDIFF / TIMESTAMPADD. The parser has already upper-cased the unit word and removed
+// an SQL_TSI_ prefix (rewriteMysqlTimeUnitParam in parAstCreater.c).
+static bool mysqlTimeStampUnitValid(const char* unit) {
+  // Same table as the executor (sclmysqltime.c), so translation and execution cannot disagree.
+  return tMysqlParseTimeStampUnit(unit) != MYSQL_UNIT_INVALID;
+}
+
+static int32_t translateMySqlPeriod(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+  pFunc->node.resType = (SDataType){.type = TSDB_DATA_TYPE_BIGINT, .bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes};
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
@@ -3852,6 +3857,13 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
     } else if (pFunc->funcType == FUNCTION_TYPE_MYSQL_EXTRACT && i == 0) {
       valid = nodeType(arg) == QUERY_NODE_VALUE &&
               mysqlTimeUnitValid(((SValueNode*)arg)->literal);
+    } else if ((pFunc->funcType == FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF ||
+                pFunc->funcType == FUNCTION_TYPE_MYSQL_TIMESTAMPADD) && i == 0) {
+      // A word that is not a unit is a value error; anything that is not a unit constant is a type error.
+      if (nodeType(arg) != QUERY_NODE_VALUE) return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
+      if (!mysqlTimeStampUnitValid(((SValueNode*)arg)->literal)) {
+        return invaildFuncParaValueErrMsg(pErrBuf, len, pFunc->functionName);
+      }
     }
     if (!valid) return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
   }
@@ -3876,6 +3888,13 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
     case FUNCTION_TYPE_MYSQL_STR_TO_DATE:
       textBytes = sizeof("YYYY-MM-DD HH:MM:SS.ffffff") - 1;
       break;
+    case FUNCTION_TYPE_MYSQL_TIMESTAMPADD:
+    case FUNCTION_TYPE_MYSQL_ADDTIME:
+    case FUNCTION_TYPE_MYSQL_SUBTIME: {
+      // 'YYYY-MM-DD HH:MM:SS.ffffff' is 26 bytes; '-838:59:59.ffffff' is 17 bytes. 32 covers both with margin.
+      textBytes = 32;
+      break;
+    }
     case FUNCTION_TYPE_MYSQL_FROM_UNIXTIME:
       textBytes = count == 2 ? mysqlTimeFormatBytes(nodesListGetNode(pFunc->pParameterList, 1))
                              : (int32_t)sizeof("YYYY-MM-DD HH:MM:SS.ffffff") - 1;
@@ -3916,6 +3935,11 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
 #define MYSQL_TIME_NUMBER_TYPES \
   (FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE)
 #define MYSQL_TIME_MODE_TYPES (FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE)
+// ADDTIME / SUBTIME: the second operand is TIME text, date-time text or a number read as HHMMSS (not TIMESTAMP).
+#define MYSQL_TIME_OPERAND_TYPES \
+  (MYSQL_TIME_STRING_TYPES | FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE)
+// The first operand may also be a number: HHMMSS up to 838:59:59, YYYYMMDD or a date-time number.
+#define MYSQL_TIME_ADDTIME_FIRST_TYPES (MYSQL_TIME_DATE_TYPES | FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE)
 #define MYSQL_TIME_BUILTIN(funcName, funcType, minArgs, maxArgs, firstTypes, secondTypes) \
   { .name = funcName, .type = funcType, .classification = FUNC_MGT_SCALAR_FUNC, \
     .fqPushCap = FQ_CAP_NONE, \
@@ -3926,6 +3950,36 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
                                        .validDataType = secondTypes, \
                                        .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}}}}, \
     .translateFunc = translateMySqlTime, .sprocessFunc = mysqlTimeFunction }
+
+// TIMESTAMPDIFF / TIMESTAMPADD: unit (parser-normalised string constant), then two operands. The unit is only ever
+// produced by rewriteMysqlTimeUnitParam (parAstCreater.c), which stores it as TSDB_DATA_TYPE_BINARY. That is an alias of
+// TSDB_DATA_TYPE_VARCHAR (taos.h), and it is the type parameter 1 declares here, so the build of the node and the mask
+// stay consistent: do not widen or narrow this mask without changing what the parser builds.
+#define MYSQL_TIME_UNIT_BUILTIN(funcName, funcType, secondTypes, thirdTypes) \
+  { .name = funcName, .type = funcType, .classification = FUNC_MGT_SCALAR_FUNC, \
+    .fqPushCap = FQ_CAP_NONE, \
+    .parameters = {.minParamNum = 3, .maxParamNum = 3, .paramInfoPattern = 1, \
+                   .inputParaInfo = {{{.startParam = 1, .endParam = 1, \
+                                       .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE, \
+                                       .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE | FUNC_PARAM_SUPPORT_EXPR_NODE}, \
+                                      {.startParam = 2, .endParam = 2, .validDataType = secondTypes, \
+                                       .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}, \
+                                      {.isLastParam = true, .startParam = 3, .endParam = 3, \
+                                       .validDataType = thirdTypes, \
+                                       .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}}}}, \
+    .translateFunc = translateMySqlTime, .sprocessFunc = mysqlTimeFunction }
+
+// PERIOD_ADD / PERIOD_DIFF: plain integer functions without the hidden time-context parameters.
+#define MYSQL_PERIOD_BUILTIN(funcName, funcType, sprocess) \
+  { .name = funcName, .type = funcType, .classification = FUNC_MGT_SCALAR_FUNC, \
+    .fqPushCap = FQ_CAP_NONE, \
+    .parameters = {.minParamNum = 2, .maxParamNum = 2, .paramInfoPattern = 1, \
+                   .inputParaInfo = {{{.startParam = 1, .endParam = 1, .validDataType = MYSQL_TIME_NUMBER_TYPES, \
+                                       .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}, \
+                                      {.isLastParam = true, .startParam = 2, .endParam = 2, \
+                                       .validDataType = MYSQL_TIME_NUMBER_TYPES, \
+                                       .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE}}}}, \
+    .translateFunc = translateMySqlPeriod, .sprocessFunc = sprocess }
 
 // clang-format off
 const SBuiltinFuncDefinition funcMgtBuiltins[] = {
@@ -11492,10 +11546,24 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .sprocessFunc = atanFunction,
     .finalizeFunc = NULL,
   },
+  MYSQL_TIME_UNIT_BUILTIN("timestampdiff", FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF, MYSQL_TIME_DATE_TYPES,
+                          MYSQL_TIME_DATE_TYPES),
+  MYSQL_TIME_UNIT_BUILTIN("timestampadd", FUNCTION_TYPE_MYSQL_TIMESTAMPADD, MYSQL_TIME_NUMBER_TYPES,
+                          MYSQL_TIME_DATE_TYPES),
+  MYSQL_TIME_BUILTIN("addtime", FUNCTION_TYPE_MYSQL_ADDTIME, 2, 2, MYSQL_TIME_ADDTIME_FIRST_TYPES,
+                     MYSQL_TIME_OPERAND_TYPES),
+  MYSQL_TIME_BUILTIN("subtime", FUNCTION_TYPE_MYSQL_SUBTIME, 2, 2, MYSQL_TIME_ADDTIME_FIRST_TYPES,
+                     MYSQL_TIME_OPERAND_TYPES),
+  MYSQL_PERIOD_BUILTIN("period_add", FUNCTION_TYPE_MYSQL_PERIOD_ADD, mysqlPeriodAddFunction),
+  MYSQL_PERIOD_BUILTIN("period_diff", FUNCTION_TYPE_MYSQL_PERIOD_DIFF, mysqlPeriodDiffFunction),
 };
 
 // clang-format on
 #undef MYSQL_TIME_BUILTIN
+#undef MYSQL_TIME_UNIT_BUILTIN
+#undef MYSQL_PERIOD_BUILTIN
+#undef MYSQL_TIME_OPERAND_TYPES
+#undef MYSQL_TIME_ADDTIME_FIRST_TYPES
 #undef MYSQL_TIME_STRING_TYPES
 #undef MYSQL_TIME_DATE_TYPES
 #undef MYSQL_TIME_NUMBER_TYPES
