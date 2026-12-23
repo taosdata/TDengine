@@ -61,8 +61,8 @@ bool streamTimeAlignBatchPlanEligible(SExecTaskInfo* pTaskInfo);
 // supertable is reusable only when this request is fixed to one tbname child.
 bool streamTimeAlignBatchRequestEligible(const SExecTaskInfo* pTaskInfo);
 
-// The returned view borrows all original parameter payloads. *ppParams owns
-// only the temporary array and its synthetic final envelope element.
+// The returned view borrows the remaining runtime metadata. *ppParams owns
+// one synthetic envelope; the original window array is neither copied nor modified.
 int32_t streamTimeAlignBatchBuildFetchView(const SStreamRuntimeFuncInfo* pSrc, const STimeWindow* pEnvelope,
                                            SArray** ppParams, SStreamRuntimeFuncInfo* pView);
 void    streamTimeAlignBatchFreeFetchView(SArray* pParams);

@@ -2959,40 +2959,64 @@ static int32_t serializeStreamFetchReq(void* buf, int32_t bufLen, SResFetchReq* 
     return tSerializeSResFetchReq(buf, bufLen, &request, false, false);
   }
   const SOperatorParam* op = pReq->pOpParam;
-  if (msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL &&
-      pInfo->sessionId >= STREAM_TRIGGER_HISTORY_SESSIONID && !pInfo->isMultiGroupCalc &&
-      !pReq->reset && op == NULL && !pReq->phase2Rescan && !pReq->readerGroupMode &&
+  const STableScanOperatorParam* scan =
+      op != NULL && op->opType == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN ? op->value : NULL;
+  const bool timeAlignVtableContinuation =
+      msgType == TDMT_STREAM_FETCH && pInfo != NULL && !pInfo->isMultiGroupCalc && !pInfo->withExternalWindow &&
+      (pInfo->addOptions & STREAM_OPTION_TIME_ALIGN) && scan != NULL && scan->paramType == DYN_TYPE_SCAN_PARAM &&
+      scan->dynType == DYN_TYPE_VSTB_SINGLE_SCAN && !scan->isNewParam;
+  if (msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL && !pInfo->isMultiGroupCalc &&
+      !pReq->reset && (op == NULL || timeAlignVtableContinuation) && !pReq->phase2Rescan && !pReq->readerGroupMode &&
       !pReq->readerDimensionBatch && pReq->readerFetchId == 0 && pReq->pContextFrames == NULL &&
       pInfo->pContextPolicy == NULL && pInfo->pAncestorContext == NULL &&
       !(pInfo->addOptions & STREAM_OPTION_NESTED_WINDOW_PLAN)) {
     if (buf != NULL) {
-      qTrace("continued history reader fetch, task:%" PRIu64 ", group:%" PRId64 ", window:%d",
-             pReq->taskId, pInfo->groupId, pInfo->curIdx);
+      qTrace("continued reader fetch, task:%" PRIu64 ", group:%" PRId64 ", window:%d", pReq->taskId,
+             pInfo->groupId, pInfo->curIdx);
     }
     return tSerializeSResFetchReq(buf, bufLen, pReq, false, needStreamGrpInfo);
   }
-  if (msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL &&
+  const bool plainReaderProjection =
+      msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL && !pInfo->isMultiGroupCalc && op == NULL &&
+      !pReq->phase2Rescan && pInfo->pContextPolicy == NULL && pInfo->pAncestorContext == NULL &&
+      !(pInfo->addOptions & (STREAM_OPTION_TIME_ALIGN | STREAM_OPTION_NESTED_WINDOW_PLAN)) &&
+      taosArrayGetSize(pInfo->pStreamPesudoFuncVals) > 1;
+  const bool legacyVtableProjection =
+      msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL &&
       pInfo->sessionId >= STREAM_TRIGGER_HISTORY_SESSIONID && pInfo->triggerType == STREAM_TRIGGER_SLIDING &&
       !pInfo->isMultiGroupCalc && !pInfo->withExternalWindow && !pReq->phase2Rescan &&
       pInfo->pContextPolicy == NULL && pInfo->pAncestorContext == NULL &&
       !(pInfo->addOptions & (STREAM_OPTION_TIME_ALIGN | STREAM_OPTION_NESTED_WINDOW_PLAN)) &&
-      taosArrayGetSize(pInfo->pStreamPesudoFuncVals) > 1) {
-    const STableScanOperatorParam* scan =
-        op != NULL && op->opType == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN ? op->value : NULL;
-    if ((op != NULL && op->opType == QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN) ||
+      taosArrayGetSize(pInfo->pStreamPesudoFuncVals) > 1;
+  if (plainReaderProjection || legacyVtableProjection) {
+    if (plainReaderProjection || (op != NULL && op->opType == QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN) ||
         (projectVtableWindow && ((op == NULL && !pReq->reset) ||
          (scan != NULL && scan->paramType == DYN_TYPE_SCAN_PARAM && scan->dynType == DYN_TYPE_VSTB_SINGLE_SCAN)))) {
-      SSTriggerCalcParam* window = taosArrayGet(pInfo->pStreamPesudoFuncVals, pInfo->curIdx);
-      if (window == NULL) return TSDB_CODE_INVALID_PARA;
-      SArray params = {.size = 1, .capacity = 1, .elemSize = sizeof(*window), .pData = window};
+      const int32_t windowCount = taosArrayGetSize(pInfo->pStreamPesudoFuncVals);
+      const int32_t firstIdx = pInfo->withExternalWindow ? 0 : pInfo->curIdx;
+      const int32_t lastIdx = pInfo->withExternalWindow ? windowCount - 1 : pInfo->curIdx;
+      if (firstIdx < 0 || lastIdx < firstIdx || lastIdx >= windowCount) return TSDB_CODE_INVALID_PARA;
+      const SSTriggerCalcParam* first = taosArrayGet(pInfo->pStreamPesudoFuncVals, firstIdx);
+      const SSTriggerCalcParam* last = taosArrayGet(pInfo->pStreamPesudoFuncVals, lastIdx);
+      if (first == NULL || last == NULL) return TSDB_CODE_INVALID_PARA;
+
+      // External-window Readers evaluate only the batch's first and last bounds.
+      // Other Readers need just the current window. These borrowed views are
+      // consumed synchronously by both the sizing and encoding passes.
+      SSTriggerCalcParam selected[2] = {0};
+      const int32_t selectedCount = firstIdx == lastIdx ? 1 : 2;
+      tCopySTriggerCalcParamValues(&selected[0], first);
+      if (selectedCount == 2) tCopySTriggerCalcParamValues(&selected[1], last);
+      SArray params = {
+          .size = selectedCount, .capacity = selectedCount, .elemSize = sizeof(selected[0]), .pData = selected};
       SStreamRuntimeFuncInfo runtime = *pInfo;
       runtime.pStreamPesudoFuncVals = &params;
       runtime.curIdx = 0;
       SResFetchReq request = *pReq;
       request.pStRtFuncInfo = &runtime;
       if (buf != NULL) {
-        qTrace("projected history reader fetch, task:%" PRIu64 ", group:%" PRId64 ", window:%d, reset:%d",
-               pReq->taskId, pInfo->groupId, pInfo->curIdx, pReq->reset);
+        qTrace("projected reader fetch, task:%" PRIu64 ", group:%" PRId64 ", window:%d, params:%d, reset:%d",
+               pReq->taskId, pInfo->groupId, pInfo->curIdx, selectedCount, pReq->reset);
       }
       return tSerializeSResFetchReq(buf, bufLen, &request, true, needStreamGrpInfo);
     }
