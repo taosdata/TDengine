@@ -14419,6 +14419,254 @@ static bool stTriggerTaskFastHistoryReplay(const SStreamTriggerTask *pTask) {
   return pTask != NULL && pTask->fillHistory && pTask->fastRestartReplay;
 }
 
+static bool stTriggerTaskPendingRecalcCanMerge(const SSTriggerRecalcRequest *pReq) {
+  return pReq != NULL && !pReq->isHistory && !pReq->frozen && !pReq->noMerge && !pReq->waitForOutput &&
+         !pReq->openWindowRepair && !pReq->stateWindowPreview && !pReq->stateWindowCloseRepair &&
+         !pReq->alignedCheckpointWork && pReq->alignedFuture == NULL && pReq->pFirstCloseDelivered == NULL &&
+         pReq->pOpenRepairOwner == NULL && pReq->timeAlignRepairOwner == NULL;
+}
+
+static bool stTriggerTaskPendingTimeAlignCanMerge(const SSTriggerRecalcRequest *pReq) {
+  return stTriggerTaskPendingRecalcCanMerge(pReq) && pReq->hasTimeAlignChange;
+}
+
+static bool stTriggerTaskPendingTimeAlignRangesMatch(const SSTriggerRecalcRequest *pLeft,
+                                                     const SSTriggerRecalcRequest *pRight) {
+  // Pending repairs become ready at different progress values. Only identical
+  // endpoints share an exact release point; merging across endpoints can let a
+  // newly opened window keep an earlier closed-window repair blocked.
+  return pLeft->calcRange.ekey == pRight->calcRange.ekey;
+}
+
+static bool stTriggerTaskPendingRecalcMergeable(const SSTriggerRecalcRequest *pTarget,
+                                                const SSTriggerRecalcRequest *pSource) {
+  if (!stTriggerTaskPendingRecalcCanMerge(pTarget) || !stTriggerTaskPendingRecalcCanMerge(pSource)) return false;
+  if ((pTarget->impactDomain.pRootExtents != NULL) != (pSource->impactDomain.pRootExtents != NULL)) return false;
+  if (pTarget->hasTimeAlignChange && pSource->hasTimeAlignChange) {
+    return stTriggerTaskPendingTimeAlignRangesMatch(pTarget, pSource);
+  }
+  // Preserve the existing pending-list rule for non-TIME_ALIGN requests: fold
+  // a new earlier request into the following request.
+  return pTarget->calcRange.skey >= pSource->calcRange.ekey;
+}
+
+static int32_t stTriggerTaskMergePendingRecalc(SStreamTriggerTask *pTask, SSTriggerRecalcRequest *pTarget,
+                                               const SSTriggerRecalcRequest *pSource) {
+  ST_TASK_DLOG("merge pending recalc request, gid: %" PRId64 ", calcRange1: [%" PRId64 ", %" PRId64
+               "], calcRange2: [%" PRId64 ", %" PRId64 "]",
+               pTarget->gid, pTarget->calcRange.skey, pTarget->calcRange.ekey, pSource->calcRange.skey,
+               pSource->calcRange.ekey);
+  return stTriggerTaskMergeRecalcRequest(pTarget, pSource, NULL);
+}
+
+#ifdef BUILD_TEST_SEAM
+// Count pending-list scan steps in test builds without affecting product paths.
+static int64_t volatile gPendingRecalcScanSteps = 0;
+
+void stTriggerTestResetPendingRecalcScanSteps(void) {
+  atomic_store_64(&gPendingRecalcScanSteps, 0);
+}
+
+int64_t stTriggerTestPendingRecalcScanSteps(void) {
+  return atomic_load_64(&gPendingRecalcScanSteps);
+}
+#endif
+
+static void stTriggerTaskCountPendingScanStep(void) {
+#ifdef BUILD_TEST_SEAM
+  (void)atomic_add_fetch_64(&gPendingRecalcScanSteps, 1);
+#endif
+}
+
+static int32_t stTriggerTaskPendingIndexCompare(const SRBTreeNode *pLeftNode, const SRBTreeNode *pRightNode) {
+  const SSTriggerRecalcRequest *pLeft =
+      container_of(pLeftNode, const SSTriggerRecalcRequest, pendingIndexNode);
+  const SSTriggerRecalcRequest *pRight =
+      container_of(pRightNode, const SSTriggerRecalcRequest, pendingIndexNode);
+  if (pLeft->calcRange.ekey < pRight->calcRange.ekey) return -1;
+  if (pLeft->calcRange.ekey > pRight->calcRange.ekey) return 1;
+  // New equal-end requests are inserted at the head of their endpoint segment,
+  // so a smaller insertion sequence must sort before older equal-end requests.
+  if (pLeft->pendingSeq < pRight->pendingSeq) return -1;
+  if (pLeft->pendingSeq > pRight->pendingSeq) return 1;
+  return 0;
+}
+
+static void stTriggerTaskPendingIndexEnsure(SSTriggerGroupPendingRecalc *pGroupRecalcs) {
+  if (pGroupRecalcs->pendingIndex.NIL != NULL) return;
+
+  tRBTreeCreate(&pGroupRecalcs->pendingIndex, stTriggerTaskPendingIndexCompare);
+  int64_t seq = 0;
+  for (SSTriggerRecalcRequest *pReq = TD_DLIST_HEAD(&pGroupRecalcs->pendingRequests); pReq != NULL;
+       pReq = TD_DLIST_NODE_NEXT(pReq)) {
+    pReq->pendingSeq = seq++;
+    pReq->pendingIndexed = tRBTreePut(&pGroupRecalcs->pendingIndex, &pReq->pendingIndexNode) != NULL;
+  }
+  pGroupRecalcs->nextPendingSeq = 0;
+}
+
+static bool stTriggerTaskPendingIndexInsert(SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                            SSTriggerRecalcRequest *pReq) {
+  stTriggerTaskPendingIndexEnsure(pGroupRecalcs);
+  if (pReq->pendingIndexed) return true;
+  if (tRBTreePut(&pGroupRecalcs->pendingIndex, &pReq->pendingIndexNode) == NULL) return false;
+  pReq->pendingIndexed = true;
+  return true;
+}
+
+static bool stTriggerTaskPendingIndexAdd(SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                         SSTriggerRecalcRequest *pReq) {
+  if (pReq->pendingIndexed) return true;
+  stTriggerTaskPendingIndexEnsure(pGroupRecalcs);
+  pReq->pendingSeq = --pGroupRecalcs->nextPendingSeq;
+  return stTriggerTaskPendingIndexInsert(pGroupRecalcs, pReq);
+}
+
+static void stTriggerTaskPendingIndexRemove(SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                            SSTriggerRecalcRequest *pReq) {
+  if (pGroupRecalcs->pendingIndex.NIL == NULL || !pReq->pendingIndexed) return;
+  tRBTreeDrop(&pGroupRecalcs->pendingIndex, &pReq->pendingIndexNode);
+  pReq->pendingIndexed = false;
+}
+
+static SSTriggerRecalcRequest *stTriggerTaskPendingFindSuccessor(SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                                                 TSKEY ekey) {
+  stTriggerTaskPendingIndexEnsure(pGroupRecalcs);
+  const SRBTree *pTree = &pGroupRecalcs->pendingIndex;
+  SRBTreeNode   *pNode = pTree->root;
+  SRBTreeNode   *pBest = pTree->NIL;
+  while (pNode != pTree->NIL) {
+    const SSTriggerRecalcRequest *pReq = container_of(pNode, const SSTriggerRecalcRequest, pendingIndexNode);
+    stTriggerTaskCountPendingScanStep();
+    if (pReq->calcRange.ekey >= ekey) {
+      pBest = pNode;
+      pNode = pNode->left;
+    } else {
+      pNode = pNode->right;
+    }
+  }
+  if (pBest == pTree->NIL) return NULL;
+  return container_of(pBest, SSTriggerRecalcRequest, pendingIndexNode);
+}
+
+static int32_t stTriggerTaskMergePendingSource(SStreamTriggerTask *pTask,
+                                               SSTriggerRecalcRequest **ppSource,
+                                               SSTriggerRecalcRequest *pTarget) {
+  int32_t code = stTriggerTaskMergePendingRecalc(pTask, pTarget, *ppSource);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  stTriggerTaskDestroyRecalcRequest(ppSource);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stTriggerTaskCoalescePendingTimeAlignRecalc(SStreamTriggerTask *pTask,
+                                                           SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                                           SSTriggerRecalcRequest *pTarget) {
+  if (pTarget == NULL || !stTriggerTaskPendingTimeAlignCanMerge(pTarget)) return TSDB_CODE_SUCCESS;
+  SSTriggerRecalcReqList *pList = &pGroupRecalcs->pendingRequests;
+
+  while (true) {
+    SSTriggerRecalcRequest *pLeft = TD_DLIST_NODE_PREV(pTarget);
+    if (!stTriggerTaskPendingTimeAlignCanMerge(pLeft) ||
+        !stTriggerTaskPendingRecalcMergeable(pTarget, pLeft)) {
+      break;
+    }
+    int32_t code = stTriggerTaskMergePendingRecalc(pTask, pTarget, pLeft);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    TD_DLIST_POP(pList, pLeft);
+    stTriggerTaskPendingIndexRemove(pGroupRecalcs, pLeft);
+    if (pGroupRecalcs->tailEkeyHead == pLeft) pGroupRecalcs->tailEkeyHead = pTarget;
+    stTriggerTaskDestroyRecalcRequest(&pLeft);
+  }
+
+  while (true) {
+    SSTriggerRecalcRequest *pRight = TD_DLIST_NODE_NEXT(pTarget);
+    if (!stTriggerTaskPendingTimeAlignCanMerge(pRight) ||
+        !stTriggerTaskPendingRecalcMergeable(pTarget, pRight)) {
+      break;
+    }
+    int32_t code = stTriggerTaskMergePendingRecalc(pTask, pTarget, pRight);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    TD_DLIST_POP(pList, pRight);
+    stTriggerTaskPendingIndexRemove(pGroupRecalcs, pRight);
+    if (pGroupRecalcs->tailEkeyHead == pRight) pGroupRecalcs->tailEkeyHead = pTarget;
+    stTriggerTaskDestroyRecalcRequest(&pRight);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Pending requests are ordered by calcRange.ekey. Keep monotonic appends and
+// equal-end barriers on the fast path while using the endpoint index to avoid
+// scanning the linked list for out-of-order replay.
+static int32_t stTriggerTaskInsertPendingRecalc(SStreamTriggerTask *pTask,
+                                                SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                                SSTriggerRecalcRequest **ppReq) {
+  if (pGroupRecalcs == NULL || ppReq == NULL || *ppReq == NULL) return TSDB_CODE_INVALID_PARA;
+
+  SSTriggerRecalcReqList   *pList = &pGroupRecalcs->pendingRequests;
+  SSTriggerRecalcRequest   *pReq = *ppReq;
+  SSTriggerRecalcRequest   *pTail = TD_DLIST_TAIL(pList);
+  SSTriggerRecalcRequest   *pNext = NULL;
+  SSTriggerRecalcRequest   *pTarget = NULL;
+  int32_t                   code = TSDB_CODE_SUCCESS;
+
+  if (pTail == NULL) {
+    if (!stTriggerTaskPendingIndexAdd(pGroupRecalcs, pReq)) return TSDB_CODE_INTERNAL_ERROR;
+    TD_DLIST_APPEND(pList, pReq);
+    pGroupRecalcs->tailEkeyHead = pReq;
+    *ppReq = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pTail->calcRange.ekey < pReq->calcRange.ekey) {
+    if (!stTriggerTaskPendingIndexAdd(pGroupRecalcs, pReq)) return TSDB_CODE_INTERNAL_ERROR;
+    TD_DLIST_APPEND(pList, pReq);
+    pGroupRecalcs->tailEkeyHead = pReq;
+    *ppReq = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pReq->calcRange.ekey == pTail->calcRange.ekey) {
+    SSTriggerRecalcRequest *pEqualHead = pGroupRecalcs->tailEkeyHead;
+    if (pEqualHead == NULL) pEqualHead = pTail;
+    if (stTriggerTaskPendingTimeAlignCanMerge(pTail) && stTriggerTaskPendingTimeAlignCanMerge(pReq) &&
+        stTriggerTaskPendingRecalcMergeable(pTail, pReq)) {
+      pTarget = pTail;
+    } else if (stTriggerTaskPendingRecalcMergeable(pEqualHead, pReq)) {
+      pTarget = pEqualHead;
+    }
+    if (pTarget != NULL) {
+      code = stTriggerTaskMergePendingSource(pTask, ppReq, pTarget);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      return stTriggerTaskCoalescePendingTimeAlignRecalc(pTask, pGroupRecalcs, pTarget);
+    }
+    if (!stTriggerTaskPendingIndexAdd(pGroupRecalcs, pReq)) return TSDB_CODE_INTERNAL_ERROR;
+    TD_DLIST_INSERT_BEFORE(pList, pEqualHead, pReq);
+    pGroupRecalcs->tailEkeyHead = pReq;
+    *ppReq = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SSTriggerRecalcRequest *pHead = TD_DLIST_HEAD(pList);
+  pNext = pHead->calcRange.ekey >= pReq->calcRange.ekey
+              ? pHead
+              : stTriggerTaskPendingFindSuccessor(pGroupRecalcs, pReq->calcRange.ekey);
+  if (pNext == NULL) return TSDB_CODE_INTERNAL_ERROR;
+  if (stTriggerTaskPendingRecalcMergeable(pNext, pReq)) {
+    pTarget = pNext;
+  }
+
+  if (pTarget != NULL) {
+    code = stTriggerTaskMergePendingSource(pTask, ppReq, pTarget);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    return stTriggerTaskCoalescePendingTimeAlignRecalc(pTask, pGroupRecalcs, pTarget);
+  }
+
+  if (!stTriggerTaskPendingIndexAdd(pGroupRecalcs, pReq)) return TSDB_CODE_INTERNAL_ERROR;
+  TD_DLIST_INSERT_BEFORE(pList, pNext, pReq);
+  *ppReq = NULL;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTriggerRealtimeGroup *pGroup,
                                                  STimeWindow *pCalcRange, bool isHistory, bool isUserRecalc,
                                                  bool isDetermined, int64_t recalcId, bool requestsLocked,
@@ -14745,39 +14993,8 @@ static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTr
     code = stTriggerTaskAddReadyRecalcImpl(pTask, &pReq, !requestsLocked, pMutations);
     QUERY_CHECK_CODE(code, lino, _end);
   } else {
-    SSTriggerRecalcRequest *pTmpReq = NULL;
-    for (pTmpReq = TD_DLIST_HEAD(&pGroupRecalcs->pendingRequests); pTmpReq != NULL;
-         pTmpReq = TD_DLIST_NODE_NEXT(pTmpReq)) {
-      if (pTmpReq->calcRange.ekey >= pReq->calcRange.ekey) {
-        break;
-      }
-    }
-    if (pTmpReq != NULL) {
-      if (!pTmpReq->noMerge && !pReq->noMerge && pTmpReq->calcRange.skey >= pReq->calcRange.ekey) {
-        STimeWindow newScanRange = {
-            .skey = TMIN(pTmpReq->scanRange.skey, pReq->scanRange.skey),
-            .ekey = TMAX(pTmpReq->scanRange.ekey, pReq->scanRange.ekey),
-        };
-        STimeWindow newCalcRange = {
-            .skey = TMIN(pTmpReq->calcRange.skey, pReq->calcRange.skey),
-            .ekey = TMAX(pTmpReq->calcRange.ekey, pReq->calcRange.ekey),
-        };
-        ST_TASK_DLOG("merge pending recalc request, gid: %" PRId64 ", calcRange1: [%" PRId64 ", %" PRId64
-                     "], calcRange2: [%" PRId64 ", %" PRId64 "] to scanRange: [%" PRId64 ", %" PRId64
-                     "], calcRange: [%" PRId64 ", %" PRId64 "]",
-                     pReq->gid, pTmpReq->calcRange.skey, pTmpReq->calcRange.ekey, pReq->calcRange.skey,
-                     pReq->calcRange.ekey, newScanRange.skey, newScanRange.ekey, newCalcRange.skey, newCalcRange.ekey);
-        code = stTriggerTaskMergeRecalcRequest(pTmpReq, pReq, NULL);
-        QUERY_CHECK_CODE(code, lino, _end);
-        stTriggerTaskDestroyRecalcRequest(&pReq);
-      } else {
-        TD_DLIST_INSERT_BEFORE(&pGroupRecalcs->pendingRequests, pTmpReq, pReq);
-        pReq = NULL;
-      }
-    } else {
-      TD_DLIST_APPEND(&pGroupRecalcs->pendingRequests, pReq);
-      pReq = NULL;
-    }
+    code = stTriggerTaskInsertPendingRecalc(pTask, pGroupRecalcs, &pReq);
+    QUERY_CHECK_CODE(code, lino, _end);
   }
 
   if (alignedRepairId) pGroup->alignedRepairId = alignedRepairId;
@@ -15080,10 +15297,25 @@ int32_t stTriggerTaskReadyRecalcRequest(SStreamTriggerTask *pTask, SSTriggerReal
                                      pTmpReq->stateWindowCloseRepair)
                                      ? outputProgress : progressTs) &&
         !stTriggerTaskRepairHasPendingOutput(pGroup, pTmpReq)) {
+      bool wasTailEkeyHead = pGroupRecalcs->tailEkeyHead == pTmpReq;
+      bool hadPendingIndex = pGroupRecalcs->pendingIndex.NIL != NULL;
+      SSTriggerRecalcRequest *pPrev = TD_DLIST_NODE_PREV(pTmpReq);
       TD_DLIST_POP(&pGroupRecalcs->pendingRequests, pTmpReq);
+      if (wasTailEkeyHead) pGroupRecalcs->tailEkeyHead = pNext;
+      stTriggerTaskPendingIndexRemove(pGroupRecalcs, pTmpReq);
       code = stTriggerTaskAddReadyRecalc(pTask, &pTmpReq);
       if (code != TSDB_CODE_SUCCESS) {
-        TD_DLIST_PREPEND(&pGroupRecalcs->pendingRequests, pTmpReq);
+        if (pPrev != NULL) {
+          TD_DLIST_APPEND_AFTER(&pGroupRecalcs->pendingRequests, pPrev, pTmpReq);
+        } else if (pNext != NULL) {
+          TD_DLIST_INSERT_BEFORE(&pGroupRecalcs->pendingRequests, pNext, pTmpReq);
+        } else {
+          TD_DLIST_APPEND(&pGroupRecalcs->pendingRequests, pTmpReq);
+        }
+        if (wasTailEkeyHead) pGroupRecalcs->tailEkeyHead = pTmpReq;
+        if (hadPendingIndex && !stTriggerTaskPendingIndexInsert(pGroupRecalcs, pTmpReq)) {
+          code = TSDB_CODE_INTERNAL_ERROR;
+        }
         pTmpReq = NULL;
         QUERY_CHECK_CODE(code, lino, _end);
       }
