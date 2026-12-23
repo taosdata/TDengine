@@ -48,11 +48,11 @@ void smFreeRpcQitem(void *pItem) {
   pMsg->pCont = NULL;
 }
 
-static void smProcessRunnerQueue(SQueueInfo *pInfo, SRpcMsg *pMsg) {
+static void smProcessSnodeQueue(SQueueInfo *pInfo, SRpcMsg *pMsg) {
   SSnodeMgmt     *pMgmt = pInfo->ahandle;
   const STraceId *trace = &pMsg->info.traceId;
 
-  dDebug("msg:%p %d, get from snode-stream-runner queue", pMsg, pMsg->msgType);
+  dDebug("msg:%p %d, get from snode worker queue", pMsg, pMsg->msgType);
   
   int32_t code = sndProcessStreamMsg(pMgmt->pSnode, pInfo->workerCb, pMsg);
   if (code < 0) {
@@ -359,7 +359,7 @@ int32_t smStartWorker(SSnodeMgmt *pMgmt) {
       .min = tsNumOfStreamRunnerThreads,
       .max = tsNumOfStreamRunnerThreads,
       .name = "snode-stream-runner",
-      .fp = (FItem)smProcessRunnerQueue,
+      .fp = (FItem)smProcessSnodeQueue,
       .param = pMgmt,
       .poolType = QUERY_AUTO_QWORKER_POOL,
       .stopNoWaitQueue = true,
@@ -370,6 +370,20 @@ int32_t smStartWorker(SSnodeMgmt *pMgmt) {
     return code;
   }
   taosQueueSetFreeFp(pMgmt->runnerWorker.queue, smFreeRpcQitem);
+
+  // A reload probe can synchronously validate or replicate a checkpoint through mnode.
+  // The receiving peer must be able to serve that I/O while a probe is in flight.
+  cfg.min = 1;
+  cfg.max = 1;
+  cfg.name = "snode-stream-checkpoint";
+  TAOS_CHECK_RETURN(tSingleWorkerInit(&pMgmt->checkpointWorker, &cfg));
+  taosQueueSetFreeFp(pMgmt->checkpointWorker.queue, smFreeRpcQitem);
+  cfg.name = "snode-stream-reload";
+  TAOS_CHECK_RETURN(tSingleWorkerInit(&pMgmt->reloadWorker, &cfg));
+  taosQueueSetFreeFp(pMgmt->reloadWorker.queue, smFreeRpcQitem);
+  cfg.name = "snode-stream-reload-status";
+  TAOS_CHECK_RETURN(tSingleWorkerInit(&pMgmt->reloadStatusWorker, &cfg));
+  taosQueueSetFreeFp(pMgmt->reloadStatusWorker.queue, smFreeRpcQitem);
 
   SDispatchWorkerPool* pTriggerPool = &pMgmt->triggerWorkerPool;
   pTriggerPool->max = tsNumOfStreamTriggerThreads;
@@ -393,6 +407,9 @@ int32_t smStartWorker(SSnodeMgmt *pMgmt) {
 }
 
 void smStopWorker(SSnodeMgmt *pMgmt) {
+  tSingleWorkerCleanup(&pMgmt->reloadStatusWorker);
+  tSingleWorkerCleanup(&pMgmt->reloadWorker);
+  tSingleWorkerCleanup(&pMgmt->checkpointWorker);
   tSingleWorkerCleanup(&pMgmt->runnerWorker);
   tDispatchWorkerCleanup(&pMgmt->triggerWorkerPool);
   dDebug("snode workers are closed");
@@ -448,6 +465,20 @@ int32_t smPutMsgToRunnerQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg) {
 
   dTrace("msg:%p, put into worker %s", pMsg, pWorker->name);
   return taosWriteQitem(pWorker->queue, pMsg);
+}
+
+int32_t smPutMsgToReloadQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg) {
+  // CLOSED and THAW must stay ordered with ARM. Only read-only, nonblocking checks bypass it.
+  SStreamReloadProbe probe = {0};
+  if (pMsg->pCont && pMsg->contLen > (int32_t)sizeof(SMsgHead) &&
+      !tDeserializeStreamReloadProbe((const SMsgHead *)pMsg->pCont + 1, pMsg->contLen - sizeof(SMsgHead), &probe) &&
+      (probe.mode == STREAM_RELOAD_RESTORED || probe.mode == STREAM_RELOAD_VERIFY_STOP))
+    return taosWriteQitem(pMgmt->reloadStatusWorker.queue, pMsg);
+  return taosWriteQitem(pMgmt->reloadWorker.queue, pMsg);
+}
+
+int32_t smPutMsgToCheckpointQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg) {
+  return taosWriteQitem(pMgmt->checkpointWorker.queue, pMsg);
 }
 
 int32_t smPutMsgToTriggerQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg) {

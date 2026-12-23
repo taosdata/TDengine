@@ -95,7 +95,16 @@ class TestStreamReload:
         tdSql.checkResultsByFunc(f"select count(*) {task_filter}", lambda: tdSql.queryResult == [(0,)], retry=120)
         tdSql.execute(f"reload streams in {self.db}")
         self.wait_batch()
-        tdSql.execute(f"reload stream {self.db}.b_stopped")
+        # Task rows disappear at STOP. The mnode may still own the deployment until its next health check.
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                tdSql.execute(f"reload stream {self.db}.b_stopped", queryTimes=1)
+                break
+            except Exception as exc:
+                if "waiting for the previous stream deployment to stop" not in str(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
         tdSql.query(f"select status,stream_id {stopped}")
         assert tdSql.queryResult == [("Stopped", stream_id)]
         tdSql.query(tasks)

@@ -3142,7 +3142,11 @@ static void syncNodeEqPeerHeartbeatTimer(void* param, void* tmrId) {
         SyncHeartbeat* pSyncMsg = rpcMsg.pCont;
         pSyncMsg->srcId = pSyncNode->myRaftId;
         pSyncMsg->destId = pData->destId;
-        pSyncMsg->term = raftStoreGetTerm(pSyncNode);
+        // Read the term from the lock-free cache: the raftStore mutex may be held by a
+        // term/vote file write, and a heartbeat must not block on it. Unlike
+        // raftStoreTryGetTerm, contention cannot turn this into a bogus term 0, which
+        // peers would treat as stale and skip election-timer reset / commit handling.
+        pSyncMsg->term = raftStoreGetTermFast(pSyncNode);
         pSyncMsg->commitIndex = pSyncNode->commitIndex;
         pSyncMsg->minMatchIndex = pSyncNode->minMatchIndex;
         pSyncMsg->privateTerm = 0;

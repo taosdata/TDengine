@@ -296,6 +296,8 @@ static void smDestroyUnpublishedTask(SStreamTask* pTask) {
   }
 }
 
+static void smRetireTriggerTasks(SStreamInfo* stream, int64_t streamId, bool keepFrozen);
+
 static int32_t smAddTasksToStreamMap(SStmStreamDeploy* pDeploy, SStreamInfo* pStream, const bool* claims,
                                      int32_t* staleReaders) {
   int32_t code = TSDB_CODE_SUCCESS;
@@ -369,19 +371,19 @@ static int32_t smAddTasksToStreamMap(SStmStreamDeploy* pDeploy, SStreamInfo* pSt
       pStream->triggerList = tdListNew(sizeof(SStreamTriggerTask));
       TSDB_CHECK_NULL(pStream->triggerList, code, lino, _exit, terrno);
     } else if (TD_DLIST_NELES(pStream->triggerList) > 0) {
-      stsWarn("%d trigger tasks already exist, will try to undeploy them", TD_DLIST_NELES(pStream->triggerList));      
-      smUndeployStreamTriggerTasks(pStream, streamId);
+      smRetireTriggerTasks(pStream, streamId, pDeploy->triggerTask->msg.trigger.reloadCheckpointVersion > 0);
     }
     
     SStreamTask* pSrc = &pDeploy->triggerTask->task;
     SStreamTriggerTask* pTask = tdListPreReserve(pStream->triggerList);
     TSDB_CHECK_NULL(pTask, code, lino, _exit, terrno);
     
-    pStream->triggerTaskId = pSrc->taskId;
+
     pTask->task = *pSrc;
     pTask->task.charsetCxt = taosConvInit(pTask->task.charset[0] ? pTask->task.charset : taosConvCharset(NULL));
 
     code = stTriggerTaskDeploy(pTask, &pDeploy->triggerTask->msg.trigger);
+    if (!code) atomic_store_64(&pStream->triggerTaskId, pSrc->taskId);
     if (code) {
       ST_TASK_ELOG("trigger task fail to deploy, error:%s", tstrerror(code));
       if (code == TSDB_CODE_STREAM_TIMEZONE_LOAD_FAILED) {
@@ -494,6 +496,7 @@ int32_t smStartStreamTasks(SStreamTaskStart* pStart) {
     // a START received after a negative drain must instead observe mnode's persisted undo decision.
     int32_t decision = pTask->seriousId == pStart->task.seriousId ? stVerifyReloadStart(trigger)
                                                                   : TSDB_CODE_STREAM_TASK_NOT_EXIST;
+    if (decision == TSDB_CODE_MND_TRANS_CONFLICT) decision = stVerifyReloadRecovery(trigger);
     if (decision) {
       ST_TASK_DLOG("defer checkpointed trigger START: %s", tstrerror(decision));
       streamReleaseTask(taskAddr);
@@ -923,6 +926,10 @@ void smUndeployVgTasks(int32_t vgId, bool cleanup) {
 }
 
 void smUndeployStreamTriggerTasks(SStreamInfo* pStream, int64_t streamId) {
+  smRetireTriggerTasks(pStream, streamId, false);
+}
+
+static void smRetireTriggerTasks(SStreamInfo* pStream, int64_t streamId, bool keepFrozen) {
   stsDebug("start to undeploy stream all trigger tasks, num:%d", TD_DLIST_NELES(pStream->triggerList));
 
   SStreamTaskUndeploy undeploy = {0};
@@ -934,6 +941,13 @@ void smUndeployStreamTriggerTasks(SStreamInfo* pStream, int64_t streamId) {
   tdListInitIter(pStream->triggerList, &iter, TD_LIST_FORWARD);
   while ((listNode = tdListNext(&iter)) != NULL) {
     SStreamTask* pTask = (SStreamTask*)listNode->data;
+    if (keepFrozen) {
+      SStreamTriggerTask* trigger = (SStreamTriggerTask*)pTask;
+      if (taosRTryLockLatch(&trigger->reloadAdmission)) continue;
+      bool frozen = trigger->reloadHandoffOperation != 0;
+      taosRUnLockLatch(&trigger->reloadAdmission);
+      if (frozen) continue;
+    }
     undeploy.task = *pTask;
     (void)smUndeployTask(&undeploy, false);
   }
@@ -960,6 +974,10 @@ void smHandleRemovedTask(SStreamInfo* pStream, int64_t streamId, int32_t gid, ES
                          : pTask->taskId == ((int64_t*)removed)[0] && pTask->seriousId == ((int64_t*)removed)[1];
       if (matches) {
         SListNode* tmp = tdListPopNode(pTaskList, listNode);
+        if (type == STREAM_TRIGGER_TASK && atomic_load_64(&pStream->triggerTaskId) == pTask->taskId) {
+          SListNode* head = TD_DLIST_HEAD(pTaskList);
+          atomic_store_64(&pStream->triggerTaskId, head ? ((SStreamTask*)head->data)->taskId : 0);
+        }
         // The caller holds pStream->lock, excluding heartbeat snapshots while the owner is removed.
         streamTaskStatsHandleLifecycle(streamTaskGetStatsSlot(pTask), STREAM_TASK_STATS_REMOVED);
         ST_TASK_DLOG("task %p removed from stream taskList, remain:%d", pTask, TD_DLIST_NELES(pTaskList));

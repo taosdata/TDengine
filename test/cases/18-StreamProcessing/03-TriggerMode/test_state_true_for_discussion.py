@@ -16,6 +16,7 @@
 from new_test_framework.utils import clusterComCheck, tdDnodes, tdLog, tdSql, etool
 from new_test_framework.utils import tdStream
 from new_test_framework.utils.log_reader import LogReader
+from new_test_framework.utils.walUtil import read_wal_meta_file
 import glob
 import json
 import os
@@ -338,10 +339,9 @@ class TestStateTrueForDiscussion:
                 paths = []
             for path in sorted(paths, key=lambda path: int(os.path.basename(path).removeprefix("meta-ver")), reverse=True):
                 try:
-                    with open(path, encoding="utf-8") as metadata_file:
-                        metadata = json.load(metadata_file)["meta"]
+                    metadata = read_wal_meta_file(path)["meta"]
                     return int(metadata["firstVer"]), int(metadata["lastVer"])
-                except (FileNotFoundError, json.JSONDecodeError) as error:
+                except (OSError, json.JSONDecodeError) as error:
                     last_error = f"{path}: {type(error).__name__}: {error}"
             remaining = deadline - time.monotonic()
             if remaining > 0:

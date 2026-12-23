@@ -36,6 +36,7 @@ typedef struct STimeAlignBatchPlanCtx {
   bool           hasLower;
   bool           hasUpper;
   bool           hasExchange;
+  bool           hasVirtualSuperTable;
 } STimeAlignBatchPlanCtx;
 
 typedef struct STimeAlignBatchExprCtx {
@@ -491,8 +492,12 @@ static bool streamTimeAlignBatchCommonAllowed(SOperatorInfo* pOper, STimeAlignBa
     }
     case QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL: {
       const SDynQueryCtrlPhysiNode* pDyn = (const SDynQueryCtrlPhysiNode*)pNode;
-      return pDyn->qType == DYN_QTYPE_VTB_SCAN && !pDyn->vtbScan.isSuperTable &&
-             LIST_LENGTH(pDyn->vtbScan.pRefTagCols) == 0 &&
+      if (pDyn->qType != DYN_QTYPE_VTB_SCAN) return false;
+      // A virtual supertable can span multiple children in one scan. Reuse is
+      // safe only when dynTbname binds each request to one fixed virtual child.
+      if (pDyn->vtbScan.isSuperTable && !pDyn->dynTbname) return false;
+      pCtx->hasVirtualSuperTable = pCtx->hasVirtualSuperTable || pDyn->vtbScan.isSuperTable;
+      return LIST_LENGTH(pDyn->vtbScan.pRefTagCols) == 0 &&
              pDyn->vtbScan.pTagFilterCond == NULL && !pDyn->vtbScan.hasLocalTag &&
              pDyn->vtbScan.tagRefSourceSuid == 0 &&
              streamTimeAlignBatchExprsAllowed(pDyn->vtbScan.pScanCols, pCtx);
@@ -599,13 +604,42 @@ bool streamTimeAlignBatchPlanEligible(SExecTaskInfo* pTaskInfo) {
   }
 
   pTaskInfo->timeAlignBatchHost = NULL;
+  pTaskInfo->timeAlignBatchSuperTable = false;
   STimeAlignBatchPlanCtx ctx = {0};
   streamTimeAlignBatchFindHost(pTaskInfo->pRoot, &ctx);
   if (ctx.invalid || ctx.hostCount != 1 || ctx.pHost == NULL) return false;
   if (!streamTimeAlignBatchValidateTree(pTaskInfo->pRoot, &ctx)) return false;
   if (ctx.forbiddenFunc || !ctx.hasLower || !ctx.hasUpper || !ctx.hasExchange) return false;
   pTaskInfo->timeAlignBatchHost = ctx.pHost;
+  pTaskInfo->timeAlignBatchSuperTable = ctx.hasVirtualSuperTable;
   return true;
+}
+
+static bool streamTimeAlignBatchHasFixedTbname(const SStreamRuntimeFuncInfo* pRuntime) {
+  if (pRuntime == NULL || pRuntime->isMultiGroupCalc || !pRuntime->stbPartByTbname ||
+      pRuntime->pStreamPartColVals == NULL) {
+    return false;
+  }
+
+  // A virtual supertable may still span multiple children even when the
+  // trigger is partitioned by tbname. Shared-scan reuse is safe only after
+  // the request binds to one child with a non-null tbname uid; otherwise an
+  // empty child can be mistaken for the window boundary and drop later rows.
+  int32_t tbnameCount = 0;
+  for (int32_t i = 0; i < taosArrayGetSize(pRuntime->pStreamPartColVals); ++i) {
+    const SStreamGroupValue* pValue = taosArrayGet(pRuntime->pStreamPartColVals, i);
+    if (pValue == NULL || !pValue->isTbname) continue;
+    if (pValue->isNull || pValue->uid == 0) return false;
+    ++tbnameCount;
+  }
+  return tbnameCount == 1;
+}
+
+bool streamTimeAlignBatchRequestEligible(const SExecTaskInfo* pTaskInfo) {
+  if (pTaskInfo == NULL) return false;
+  if (!pTaskInfo->timeAlignBatchSuperTable) return true;
+  if (pTaskInfo->pStreamRuntimeInfo == NULL) return false;
+  return streamTimeAlignBatchHasFixedTbname(&pTaskInfo->pStreamRuntimeInfo->funcInfo);
 }
 
 int32_t streamTimeAlignBatchBuildFetchView(const SStreamRuntimeFuncInfo* pSrc, const STimeWindow* pEnvelope,

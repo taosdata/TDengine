@@ -76,7 +76,7 @@ The following tables identify the main operational entry points. For complete co
 | `serve.ssl_cert`, `serve.ssl_key`, `serve.ssl_ca` | `serve --ssl-cert`, `--ssl-key`, `--ssl-ca` | TLS disabled by default; prepare as a set |
 | `serve.grpc_ssl_cert`, `serve.grpc_ssl_key`, `serve.grpc_ssl_ca` | `GRPC_SSL_CERT`, `GRPC_SSL_KEY`, `GRPC_SSL_CA`; corresponding `serve --grpc-ssl-*` | Separate gRPC TLS configuration; certificates can fall back to the HTTP configuration |
 | `serve.request_timeout` | `TAOSX_REQUEST_TIMEOUT`; `serve --request-timeout` | Default 30 seconds; applies only to interfaces using this setting |
-| `serve.xnode_dsn_private_key_file` | TOML entry, no public CLI option of the same name | Empty by default; Linux DSN protection private key path, requiring coordination with other components |
+| `serve.xnode_dsn_private_key_file` | TOML entry, no public CLI option of the same name | Empty by default; DSN protection private key path on Linux and Windows Enterprise, requiring coordination with other components |
 | `serve.rest_api_threads` | TOML configuration | REST service thread count; calculated automatically if unset or 0 |
 | `serve.grpc_threads` | TOML configuration | gRPC service thread count; calculated automatically if unset or 0 |
 | `serve.scheduler_threads` | TOML configuration | Task scheduling service thread count; calculated automatically if unset or 0 |

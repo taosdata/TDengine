@@ -323,6 +323,126 @@ class SourceSyncTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
+    def test_external_build_is_discarded_if_the_previous_build_did_not_complete(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            external_build = source / ".externals" / "build"
+            external_build.mkdir(parents=True)
+            (external_build / "builder.cc.obj").write_bytes(b"\0")
+            with patch.object(ci, "remove_build_directory", side_effect=ci.shutil.rmtree) as remove:
+                ci.prepare_external_build(source)
+            remove.assert_called_once_with(external_build)
+            self.assertFalse(external_build.exists())
+
+            external_build.mkdir(parents=True)
+            ci.mark_external_build_complete(source)
+            with patch.object(ci, "remove_build_directory") as remove:
+                ci.prepare_external_build(source)
+            remove.assert_not_called()
+            self.assertTrue(external_build.is_dir())
+            self.assertFalse((source / ".externals" / ci.EXTERNAL_BUILD_MARKER).exists())
+
+            with patch.object(ci, "remove_build_directory", side_effect=ci.shutil.rmtree) as remove:
+                ci.prepare_external_build(source)
+            remove.assert_called_once_with(external_build)
+
+    def test_cargo_prefetch_retries_the_whole_fetch_before_failing_the_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            debug_dir = source / "debug"
+            environment = {"PATH": "tools"}
+            connector_dir = source / "source" / "taos-connector-rust"
+            manifest = str(connector_dir / "Cargo.toml")
+            expected_environment = {
+                **environment,
+                "CARGO_HOME": str(debug_dir / "build" / "taos-connector-rust" / "cargo-home"),
+                "CARGO_TARGET_DIR": str(debug_dir / "build" / "taos-connector-rust" / "target"),
+                "GIT_CONFIG_GLOBAL": str(
+                    debug_dir / "build" / "taos-connector-rust" / "cargo-home" / "gitconfig"
+                ),
+                "CARGO_HTTP_TIMEOUT": "120",
+                "CARGO_NET_RETRY": "5",
+                "CARGO_HTTP_MULTIPLEXING": "false",
+            }
+            failures = [subprocess.CompletedProcess([], 1)] * 3
+            with patch.object(ci, "run", side_effect=failures) as run, \
+                 patch.object(ci.time, "sleep") as sleep:
+                with self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
+                    ci.prefetch_cargo_dependencies(
+                        source, debug_dir, environment, "cargo", attempts=3,
+                    )
+            self.assertEqual(run.call_count, 3)
+            self.assertEqual(
+                run.call_args.args[0],
+                ["cargo", "fetch", "--locked", "--manifest-path", manifest],
+            )
+            self.assertEqual(
+                run.call_args.kwargs,
+                {"cwd": connector_dir, "env": expected_environment},
+            )
+            self.assertEqual([call.args for call in sleep.call_args_list], [(15,), (30,)])
+
+            failures = [subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]
+            with patch.object(ci, "run", side_effect=failures) as run, \
+                 patch.object(ci.time, "sleep") as sleep:
+                ci.prefetch_cargo_dependencies(
+                    source, debug_dir, environment, "cargo", attempts=3,
+                )
+            self.assertEqual(run.call_count, 2)
+            sleep.assert_called_once_with(15)
+
+    def test_cargo_prefetch_uses_the_cmake_mirror_configuration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            debug_dir = source / "debug"
+            connector_dir = source / "source" / "taos-connector-rust"
+            connector_dir.mkdir(parents=True)
+            config_dir = source / "tools" / "tsdb-builder" / ".cargo"
+            config_dir.mkdir(parents=True)
+            internal_config = config_dir / "config.toml"
+            internal_config.write_text("[source.crates-io]\nreplace-with = \"fixture\"\n")
+            environment = {"PATH": os.environ.get("PATH", "")}
+            real_run = subprocess.run
+
+            def run(command, **kwargs):
+                if command[0] == "cargo":
+                    return subprocess.CompletedProcess(command, 0)
+                return real_run(command, **kwargs)
+
+            with patch.object(ci, "run", side_effect=run) as run_mock:
+                ci.prefetch_cargo_dependencies(
+                    source, debug_dir, environment, "cargo", attempts=1,
+                )
+
+            cargo_home = debug_dir / "build" / "taos-connector-rust" / "cargo-home"
+            self.assertEqual(
+                (cargo_home / "config.toml").read_text(encoding="utf-8"),
+                internal_config.read_text(encoding="utf-8"),
+            )
+            cargo_call = next(
+                call for call in run_mock.call_args_list
+                if call.args[0][0] == "cargo"
+            )
+            self.assertEqual(cargo_call.args[0][0], "cargo")
+            self.assertEqual(cargo_call.kwargs["cwd"], connector_dir)
+            self.assertEqual(
+                cargo_call.kwargs["env"]["CARGO_HOME"],
+                str(cargo_home),
+            )
+            self.assertEqual(
+                cargo_call.kwargs["env"]["GIT_CONFIG_GLOBAL"],
+                str(cargo_home / "gitconfig"),
+            )
+            mirror = subprocess.run(
+                [
+                    "git", "config", "--file", str(cargo_home / "gitconfig"),
+                    "--get-all", f"url.{ci.CARGO_GIT_MIRRORS[0][1]}.insteadOf",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(mirror.returncode, 0, mirror.stderr)
+            self.assertEqual(mirror.stdout.strip(), ci.CARGO_GIT_MIRRORS[0][0])
+
     def test_changing_shallow_runner_and_broken_workspace(self):
         with tempfile.TemporaryDirectory() as temporary, \
              patch.object(ci, "stop_build_processes"), patch.object(ci, "stop_processes"), \

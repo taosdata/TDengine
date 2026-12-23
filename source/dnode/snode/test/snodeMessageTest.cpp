@@ -373,7 +373,9 @@ TEST_F(SnodeMessageTest, LostFreezeReplyCanBeConfirmedOnlyForTheSameCheckpoint) 
   int32_t version = 0;
   gStreamMgmt.reloadReceipts = receipts;
   EXPECT_EQ(TSDB_CODE_NOT_FOUND, streamProbeReloadTrigger(&request, &version));
-  EXPECT_EQ(0, taosHashPut(receipts, &request.streamId, sizeof(request.streamId), &request, sizeof(request)));
+  SStreamReloadProbe receipt = request;
+  receipt.mode = STREAM_RELOAD_ARM;
+  EXPECT_EQ(0, taosHashPut(receipts, &request.streamId, sizeof(request.streamId), &receipt, sizeof(receipt)));
   EXPECT_EQ(0, streamProbeReloadTrigger(&request, &version));
   EXPECT_EQ(9, version);
   ++request.version;
@@ -382,10 +384,12 @@ TEST_F(SnodeMessageTest, LostFreezeReplyCanBeConfirmedOnlyForTheSameCheckpoint) 
   ++request.operation;
   EXPECT_EQ(TSDB_CODE_NOT_FOUND, streamProbeReloadTrigger(&request, &version));
   --request.operation;
-  request.mode = STREAM_RELOAD_ARM;
-  EXPECT_EQ(0, streamSaveReloadReceipt(&request));
+  receipt.mode = STREAM_RELOAD_THAW;
+  EXPECT_EQ(0, taosHashPut(receipts, &request.streamId, sizeof(request.streamId), &receipt, sizeof(receipt)));
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, streamProbeReloadTrigger(&request, &version));
+  receipt.mode = STREAM_RELOAD_ARM;
+  EXPECT_EQ(0, streamSaveReloadReceipt(&receipt));
   EXPECT_EQ(0, taosHashRemove(receipts, &request.streamId, sizeof(request.streamId)));
-  request.mode = STREAM_RELOAD_CLOSED;
   EXPECT_EQ(0, streamProbeReloadTrigger(&request, &version));
   ++request.seriousId;
   EXPECT_EQ(TSDB_CODE_NOT_FOUND, streamProbeReloadTrigger(&request, &version));

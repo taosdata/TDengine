@@ -155,11 +155,12 @@ class StreamMgmtLifecycleTest : public ::testing::Test {
     gStreamMgmt.snodeEnabled = savedSnodeEnabled_;
   }
 
-  int32_t TryDeployTrigger(int64_t streamId = kStreamId) {
+  int32_t TryDeployTrigger(int64_t streamId = kStreamId, int64_t taskId = kTaskId, int32_t floor = 0) {
     SStmTaskDeploy trigger = {};
     trigger.task.type = STREAM_TRIGGER_TASK;
     trigger.task.streamId = streamId;
-    trigger.task.taskId = kTaskId;
+    trigger.task.taskId = taskId;
+    trigger.msg.trigger.reloadCheckpointVersion = floor;
     trigger.task.seriousId = kSeriousId + gDeployCalls;
     trigger.task.nodeId = kNodeId;
     trigger.task.taskIdx = 0;
@@ -213,6 +214,76 @@ class StreamMgmtLifecycleTest : public ::testing::Test {
   bool      savedSnodeEnabled_ = false;
   Stub      stub_;
 };
+
+TEST_F(StreamMgmtLifecycleTest, ReloadFreezeOnlyMarksHeartbeatUntilThaw) {
+  DeployTrigger();
+  void *addr = nullptr;
+  auto *original = AcquireTrigger(&addr);
+  ASSERT_NE(nullptr, original);
+  original->task.status = STREAM_STATUS_RUNNING;
+  original->task.flags = STREAM_FLAG_REF_EXT_SOURCE;
+  streamReleaseTask(addr);
+  auto *stream = AcquireStream();
+  ASSERT_NE(nullptr, stream);
+  for (int64_t operation : {71, 0}) {
+    original->reloadHandoffOperation = operation;
+    SStreamHbMsg heartbeat{};
+    heartbeat.streamGId = gid_;
+    ASSERT_EQ(0, stmHbAddStreamStatus(&heartbeat, stream, kStreamId, false));
+    auto decoded = RoundTripHeartbeat(heartbeat);
+    ASSERT_EQ(1, taosArrayGetSize(decoded.pStreamStatus));
+    auto *status = static_cast<SStmTaskStatusMsg *>(taosArrayGet(decoded.pStreamStatus, 0));
+    EXPECT_EQ(kTaskId, status->taskId);
+    EXPECT_EQ(STREAM_STATUS_RUNNING, status->status);
+    EXPECT_EQ(STREAM_FLAG_REF_EXT_SOURCE | (operation ? STREAM_FLAG_RELOAD_FROZEN : 0), status->flags);
+    EXPECT_EQ(STREAM_FLAG_REF_EXT_SOURCE, original->task.flags);
+    tCleanupStreamHbMsg(&decoded, true);
+    tCleanupStreamHbMsg(&heartbeat, true);
+  }
+  ReleaseStream(stream);
+}
+
+TEST_F(StreamMgmtLifecycleTest, ReloadReportsBothGenerationsUntilExplicitRetirement) {
+  DeployTrigger();
+  void *addr = nullptr;
+  auto *original = AcquireTrigger(&addr);
+  ASSERT_NE(nullptr, original);
+  original->reloadHandoffOperation = 71;
+  streamReleaseTask(addr);
+  SStreamReloadProbe probe{};
+  probe.mode = STREAM_RELOAD_VERIFY_CANDIDATE_STOP;
+  probe.operation = 71;
+  probe.streamId = kStreamId;
+  probe.taskId = kTaskId;
+  probe.seriousId = kSeriousId;
+  int32_t version = 0;
+  EXPECT_EQ(0, streamProbeReloadTrigger(&probe, &version));
+  ++probe.seriousId;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, streamProbeReloadTrigger(&probe, &version));
+  --probe.seriousId;
+  probe.mode = STREAM_RELOAD_VERIFY_STOP;
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, streamProbeReloadTrigger(&probe, &version));
+  probe.mode = STREAM_RELOAD_VERIFY_CANDIDATE_STOP;
+  gSecondDeploySucceeds = true;
+  ASSERT_EQ(0, TryDeployTrigger(kStreamId, kTaskId + 1, 9));
+  auto *stream = AcquireStream();
+  ASSERT_NE(nullptr, stream);
+  EXPECT_EQ(0, gUndeployCalls);
+  EXPECT_EQ(kTaskId + 1, stream->triggerTaskId);
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, streamProbeReloadTrigger(&probe, &version));
+  SStreamHbMsg heartbeat{};
+  heartbeat.streamGId = gid_;
+  ASSERT_EQ(0, stmHbAddStreamStatus(&heartbeat, stream, kStreamId, false));
+  ASSERT_EQ(2, taosArrayGetSize(heartbeat.pStreamStatus));
+  auto *current = static_cast<SStmTaskStatusMsg *>(taosArrayGet(heartbeat.pStreamStatus, 0));
+  auto *retained = static_cast<SStmTaskStatusMsg *>(taosArrayGet(heartbeat.pStreamStatus, 1));
+  EXPECT_EQ(kTaskId + 1, current->taskId);
+  EXPECT_FALSE(current->flags & STREAM_FLAG_RELOAD_FROZEN);
+  EXPECT_EQ(kTaskId, retained->taskId);
+  EXPECT_TRUE(retained->flags & STREAM_FLAG_RELOAD_FROZEN);
+  tCleanupStreamHbMsg(&heartbeat, true);
+  ReleaseStream(stream);
+}
 
 TEST_F(StreamMgmtLifecycleTest, RetainsTimezoneLoadFailureThroughHeartbeatAndDestruction) {
   DeployTrigger();

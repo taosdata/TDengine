@@ -619,6 +619,28 @@ TEST_F(StreamTimeAlignWire, InvalidCreateJsonPreservesRpcConversionError) {
   EXPECT_EQ(0, dst.txnId);
 }
 
+TEST_F(StreamTimeAlignWire, HistoryMetadataPresenceUsesTheExistingFlagsByte) {
+  for (auto type : {STRIGGER_PULL_TSDB_META, STRIGGER_PULL_TSDB_META_NEXT}) {
+    SSTriggerPullRequestUnion request = {};
+    request.base.type = type;
+    int32_t size = tSerializeSTriggerPullRequest(nullptr, 0, &request.base);
+    ASSERT_GT(size, 0);
+    std::vector<char> bytes(size);
+    ASSERT_EQ(size, tSerializeSTriggerPullRequest(bytes.data(), size, &request.base));
+    EXPECT_EQ(1, bytes.back());
+    request.tsdbMetaReq.withWindowPresence = true;
+    ASSERT_EQ(size, tSerializeSTriggerPullRequest(bytes.data(), size, &request.base));
+    EXPECT_EQ(3, bytes.back());
+    SSTriggerPullRequestUnion decoded = {};
+    ASSERT_EQ(0, tDeserializeSTriggerPullRequest(bytes.data(), size, &decoded));
+    EXPECT_TRUE(decoded.base.supportsTaskNotReady);
+    EXPECT_TRUE(decoded.tsdbMetaReq.withWindowPresence);
+    bytes.back() = 1;
+    ASSERT_EQ(0, tDeserializeSTriggerPullRequest(bytes.data(), size, &decoded));
+    EXPECT_FALSE(decoded.tsdbMetaReq.withWindowPresence);
+  }
+}
+
 TEST_F(StreamTimeAlignWire, MetadataUidSelectionRoundTripsLegacyEmptyAndSelectedSources) {
   for (bool aligned : {false, true}) {
     for (int32_t count : {-1, 0, 2}) {

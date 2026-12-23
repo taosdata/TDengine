@@ -1047,6 +1047,13 @@ SMnode *mndOpen(const char *path, const SMnodeOpt *pOption) {
     return NULL;
   }
 
+  pMnode->pendingReloadUndo = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+  if (!pMnode->pendingReloadUndo) {
+    code = terrno;
+    mndClose(pMnode);
+    terrno = code;
+    return NULL;
+  }
   mInfo("mnode open successfully");
   return pMnode;
 }
@@ -1086,6 +1093,7 @@ void mndClose(SMnode *pMnode) {
     mndStopStreamSchemaWork(pMnode);
     mInfo("start to close mnode");
     mndCleanupSteps(pMnode, -1);
+    taosHashCleanup(pMnode->pendingReloadUndo);
     taosMemoryFreeClear(pMnode->path);
     taosMemoryFreeClear(pMnode);
     mInfo("mnode is closed");
