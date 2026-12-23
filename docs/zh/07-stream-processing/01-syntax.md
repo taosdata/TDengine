@@ -18,8 +18,8 @@ trigger_source: {[db_name.]table_name | TABLE(TIME_ALIGN(TABLE [db_name.]virtual
 
 trigger_type: {
     PERIOD(period_time[, offset_time])
-  | SLIDING(sliding_val[, offset_time]) 
-  | INTERVAL(interval_val[, interval_offset]) [SLIDING(sliding_val)]
+  | SLIDING(sliding_val[, offset_time][, col1[, ...]])
+  | INTERVAL(interval_val[, interval_offset][, col1[, ...]]) [SLIDING(sliding_val)]
   | SESSION(ts_col, session_val)
   | STATE_WINDOW(state_expr [, state_expr ...]) [EXTEND(extend_val)] [ZEROTH_STATE(zeroth_val [, zeroth_val ...])] [TRUE_FOR(true_for_expr)]
   | EVENT_WINDOW(START WITH start_condition END WITH end_condition) [TRUE_FOR(true_for_expr)]
@@ -139,7 +139,7 @@ PERIOD(period_time[, offset_time])
 ##### 滑动触发
 
 ```sql
-SLIDING(sliding_val[, offset_time])
+SLIDING(sliding_val[, offset_time][, col1[, ...]])
 ```
 
 滑动触发是指对触发表的写入数据按照事件时间的固定间隔来驱动的触发。滑动触发不属于窗口触发，必须指定触发表。滑动触发的触发时刻、时间偏移规则和定时触发相同，唯一的区别是系统时间变更为事件时间。
@@ -148,6 +148,7 @@ SLIDING(sliding_val[, offset_time])
 
 - sliding_val：必选，事件时间的滑动时长。
 - offset_time：可选，把滑动触发时刻从对齐点向后平移。不支持 `AUTO` 和负值，且必须严格小于 `sliding_val`。规则与查询语句中 `INTERVAL` 的偏移相同：月与天等不同单位一起比较时，按每月 28 天估算。
+- `col1[, ...]` 为可选的虚拟触发表数据列。列名写在时长和可选偏移之后，用于 [按列选择触发数据源](#按列选择触发数据源)。
 
 使用说明：
 
@@ -160,7 +161,7 @@ SLIDING(sliding_val[, offset_time])
 ##### 时间窗口触发
 
 ```sql
-INTERVAL(interval_val[, interval_offset]) [SLIDING(sliding_val)]
+INTERVAL(interval_val[, interval_offset][, col1[, ...]]) [SLIDING(sliding_val)]
 ```
 
 时间窗口触发是指对触发表的写入数据按照事件时间和固定窗口大小滑动而形成的触发，必须指定 `INTERVAL` 窗口，属于窗口触发，必须指定触发表。与仅使用 `SLIDING` 的 [滑动触发](#滑动触发) 不同，此处 `INTERVAL` 为构成该触发类型的必需部分。
@@ -169,6 +170,7 @@ INTERVAL(interval_val[, interval_offset]) [SLIDING(sliding_val)]
 
 - interval_val：必选，时间窗口的时长。
 - interval_offset：可选，把窗口划分起点向后平移。不支持 `AUTO` 和负值，且必须严格小于 `interval_val`。规则与查询语句中 `INTERVAL` 的偏移相同：月与天等不同单位一起比较时，按每月 28 天估算。
+- `col1[, ...]` 为可选的虚拟触发表数据列。列名写在 `INTERVAL` 的时长和可选偏移之后，用于 [按列选择触发数据源](#按列选择触发数据源)。
 - sliding_val：可选，事件时间的滑动步长。不写时，窗口步长等于窗口宽度，相邻窗口不重叠。
 
 使用说明：
@@ -180,6 +182,47 @@ INTERVAL(interval_val[, interval_offset]) [SLIDING(sliding_val)]
 - 写出 `INTERVAL(...) SLIDING(...)` 时，`SLIDING` 只能写滑动步长。需要移动窗口起点时，把偏移写在 `INTERVAL` 里：`INTERVAL(interval_val, interval_offset) SLIDING(sliding_val)`。
 
 适用场景：需要按照事件时间定时窗口计算的场景，例如每小时计算生成该小时内的统计数据，每隔 1 小时计算最后 5 分钟窗口内的数据等场景。
+
+#### 按列选择触发数据源
+
+自 `v3.5.0.0` 起，创建流时可在 `INTERVAL` 或独立的 `SLIDING` 中指定一个或多个虚拟数据列，例如 `INTERVAL(1h, 10m, current, voltage) SLIDING(5m)` 或 `SLIDING(5m, current)`。省略列清单时沿用原有触发规则。
+
+- 触发表必须是虚拟超级表，并使用 `PARTITION BY tbname`。列名须为该表的普通数据列，主时间戳列、标签和表达式均不可用。嵌套窗口和外部数据源不支持该列参数。
+- 每个虚拟子表根据所选列的引用确定驱动表。多列引用同一实体表时，该表的写入只参与一次触发判断。驱动表只更新其他列，或将所选列写为 `NULL` 时，该次写入仍参与触发判断。
+- 仅写入非驱动表时，该分组的事件时间不会推进，也不会因该次写入发起乱序重算。自动历史回填的输入时间范围由驱动表确定。手动重算和 `DELETE_RECALC` 沿用各自的规则。
+- 列清单只选择触发数据源。计算查询仍可通过 `FROM %%tbname` 读取虚拟子表中的回链结果列。
+
+例如，电表的采集表 `meter_raw` 存储电流，流的结果子表 `out_meter_v` 存储每小时平均电流。先创建结果子表，再创建引用这两张实体表的虚拟子表。
+
+```sql
+CREATE DATABASE power;
+USE power;
+
+CREATE TABLE meter_raw (ts TIMESTAMP, current FLOAT);
+CREATE STABLE hourly_current (ts TIMESTAMP, avg_current DOUBLE)
+    TAGS (tag_tbname VARCHAR(270));
+CREATE TABLE out_meter_v USING hourly_current TAGS ('meter_v');
+
+CREATE STABLE meters_v (ts TIMESTAMP, current FLOAT, hourly_avg_current DOUBLE)
+    TAGS (device INT) VIRTUAL 1;
+CREATE VTABLE meter_v (
+    current FROM power.meter_raw.current,
+    hourly_avg_current FROM power.out_meter_v.avg_current
+) USING meters_v TAGS (1);
+
+CREATE STREAM meter_hourly
+    INTERVAL(1h, current) SLIDING(1h)
+    FROM meters_v
+    PARTITION BY tbname
+    STREAM_OPTIONS(IGNORE_NODATA_TRIGGER)
+    INTO hourly_current
+    OUTPUT_SUBTABLE(CONCAT('out_', tbname))
+AS SELECT _twend + 0s AS ts, AVG(current) AS avg_current
+    FROM %%tbname
+    WHERE ts >= _twstart AND ts < _twend;
+```
+
+`meter_raw` 的写入可以推进 `meter_v` 分组的窗口。流写入 `out_meter_v` 的结果可以从 `meter_v.hourly_avg_current` 读取。由于结果表与驱动表分开，回写结果不会再次触发该分组。
 
 ##### 会话窗口触发
 

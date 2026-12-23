@@ -755,6 +755,7 @@ static int32_t mndProcessConnectReq(SRpcMsg *pReq) {
   connectRsp.minSecLevel = pUser->minSecLevel;
   connectRsp.maxSecLevel = pUser->maxSecLevel;
   connectRsp.sodInitial = (pMnode->sodPhase == TSDB_SOD_PHASE_INITIAL ? 1 : 0);
+  connectRsp.streamTriggerSourceCols = 1;
   connectRsp.macActive = (pMnode->macActive == MAC_MODE_MANDATORY ? 1 : 0);
   connectRsp.clusterId = pMnode->clusterId;
   connectRsp.connId = pConn->id;

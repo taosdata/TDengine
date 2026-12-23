@@ -18,8 +18,8 @@ trigger_source: {[db_name.]table_name | TABLE(TIME_ALIGN(TABLE [db_name.]virtual
 
 trigger_type: {
     PERIOD(period_time[, offset_time])
-  | SLIDING(sliding_val[, offset_time]) 
-  | INTERVAL(interval_val[, interval_offset]) [SLIDING(sliding_val)]
+  | SLIDING(sliding_val[, offset_time][, col1[, ...]])
+  | INTERVAL(interval_val[, interval_offset][, col1[, ...]]) [SLIDING(sliding_val)]
   | SESSION(ts_col, session_val)
   | STATE_WINDOW(state_expr [, state_expr ...]) [EXTEND(extend_val)] [ZEROTH_STATE(zeroth_val [, zeroth_val ...])] [TRUE_FOR(true_for_expr)]
   | EVENT_WINDOW(START WITH start_condition END WITH end_condition) [TRUE_FOR(true_for_expr)]
@@ -139,7 +139,7 @@ Applicable scenarios: Situations requiring scheduled computation driven continuo
 ##### Sliding Trigger
 
 ```sql
-SLIDING(sliding_val[, offset_time])
+SLIDING(sliding_val[, offset_time][, col1[, ...]])
 ```
 
 A sliding trigger drives execution based on a fixed interval of event time for data written to the trigger table. It is not considered a window trigger. A trigger table must be specified. The trigger times and time offset rules are the same as for scheduled triggers, with the only difference being that the system time is replaced by event time.
@@ -148,6 +148,7 @@ Parameter definitions are as follows:
 
 - sliding_val: Required. The sliding duration based on event time.
 - offset_time: Optional. Shifts the sliding trigger time later from the alignment point. `AUTO` and negative values are not supported, and the offset must be strictly less than `sliding_val`. The rules match offsets of `INTERVAL` in query statements: when months are compared with days or other units, a month is estimated as 28 days.
+- `col1[, ...]`: Optional data columns of a virtual trigger table. Specify the column names after the duration and optional offset to [select the trigger data source by column](#select-trigger-data-source-by-column).
 
 Usage Notes:
 
@@ -160,7 +161,7 @@ Applicable scenarios: Situations where calculations need to be driven continuous
 ##### Time Window Trigger
 
 ```sql
-INTERVAL(interval_val[, interval_offset]) [SLIDING(sliding_val)]
+INTERVAL(interval_val[, interval_offset][, col1[, ...]]) [SLIDING(sliding_val)]
 ```
 
 A time window trigger refers to triggering based on incoming data written to the trigger table, using event time and a fixed window size that slides over time. The INTERVAL window must be specified. This is a type of window trigger, and a trigger table must be specified.
@@ -169,6 +170,7 @@ The starting point for a time window trigger is the beginning of the window. By 
 
 - interval_val: Required. The duration of the interval window.
 - interval_offset: Optional. Shifts the window start later from the alignment point. `AUTO` and negative values are not supported, and the offset must be strictly less than `interval_val`. The rules match offsets of `INTERVAL` in query statements: when months are compared with days or other units, a month is estimated as 28 days.
+- `col1[, ...]`: Optional data columns of a virtual trigger table. Specify the column names after the duration and optional offset of `INTERVAL` to [select the trigger data source by column](#select-trigger-data-source-by-column).
 - sliding_val: Optional. The sliding step based on event time. If omitted, the step equals the window width and adjacent windows do not overlap.
 
 Usage Notes:
@@ -180,6 +182,60 @@ Usage Notes:
 - When you write `INTERVAL(...) SLIDING(...)`, `SLIDING` can only take the sliding step. To shift the window start, put the offset in `INTERVAL`: `INTERVAL(interval_val, interval_offset) SLIDING(sliding_val)`.
 
 Applicable Scenarios: Suitable for event-time-based scheduled window calculations, such as generating hourly statistics for that hour, or calculating data within the last 5-minute window every hour.
+
+#### Select Trigger Data Source by Column
+
+Starting from `v3.5.0.0`, when you create a stream, you can specify one or more virtual table data columns in `INTERVAL` or standalone `SLIDING`, for example `INTERVAL(1h, 10m, current, voltage) SLIDING(5m)` or `SLIDING(5m, current)`. If you omit the column list, the existing trigger rules apply.
+
+- The trigger table must be a virtual supertable and must use `PARTITION BY tbname`. Column names must be ordinary data columns of the table; the primary timestamp column, tags, and expressions are not supported. Nested windows and external data sources do not support this column parameter.
+- Each virtual child table determines its driving tables from the references of the selected columns. When multiple columns reference the same entity table, writes to that table participate in trigger evaluation only once. If a write updates only other columns of a driving table, or writes `NULL` to the selected columns, that write still participates in trigger evaluation.
+- When data is written only to a non-driving table, the event time of that group does not advance, and no out-of-order recalculation is initiated for that write. The input time range of automatic history backfill is determined by the driving tables. Manual recalculation and `DELETE_RECALC` follow their own rules.
+- The column list only selects the trigger data source. The calculation query can still read the back-reference result columns in the virtual child table through `FROM %%tbname`.
+
+For example, the raw meter table `meter_raw` stores current, and the result child table `out_meter_v` of the stream stores the hourly average current. First create the result child table, then create the virtual child table that references these two entity tables.
+
+```sql
+CREATE DATABASE power;
+USE power;
+
+CREATE TABLE meter_raw (ts TIMESTAMP, current FLOAT);
+CREATE STABLE hourly_current (ts TIMESTAMP, avg_current DOUBLE)
+  TAGS (tag_tbname VARCHAR(270));
+CREATE TABLE out_meter_v
+  USING hourly_current
+  TAGS ('meter_v');
+
+CREATE STABLE meters_v (
+  ts                 TIMESTAMP,
+  current            FLOAT,
+  hourly_avg_current DOUBLE
+) TAGS (
+  device INT
+)
+  VIRTUAL 1;
+CREATE VTABLE meter_v (
+  current FROM power.meter_raw.current,
+  hourly_avg_current FROM power.out_meter_v.avg_current
+)
+  USING meters_v
+  TAGS (1);
+
+CREATE STREAM meter_hourly
+  INTERVAL(1h, current) SLIDING(1h)
+  FROM meters_v
+  PARTITION BY tbname
+  STREAM_OPTIONS(IGNORE_NODATA_TRIGGER)
+  INTO hourly_current
+    OUTPUT_SUBTABLE(CONCAT('out_', tbname))
+  AS
+    SELECT
+      _twend + 0s AS ts,
+      AVG(current) AS avg_current
+    FROM %%tbname
+    WHERE ts >= _twstart AND ts < _twend;
+```
+
+Writes to `meter_raw` advance the windows of the `meter_v` group. Results written by the stream to `out_meter_v` can be read from `meter_v.hourly_avg_current`. Because the result table and the driving table are separate, writing back results does not trigger that group again.
 
 ##### Session Window Trigger
 

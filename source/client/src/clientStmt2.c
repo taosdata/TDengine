@@ -5184,6 +5184,7 @@ static int32_t createParseContext(const SRequestObj* pRequest, SParseContext** p
                            .privInfo = pWrapper->pParseCtx ? pWrapper->pParseCtx->privInfo : 0,
                            .async = true,
                            .svrVer = pTscObj->sVer,
+                           .streamTriggerSourceCols = pTscObj->streamTriggerSourceCols,
                            .nodeOffline = (pTscObj->pAppInfo->onlineDnodes < pTscObj->pAppInfo->totalDnodes),
                            .allocatorId = pRequest->allocatorRefId,
                            .parseSqlFp = clientParseSql,

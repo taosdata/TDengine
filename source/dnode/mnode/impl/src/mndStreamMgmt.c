@@ -964,6 +964,7 @@ _return:
   if (code == TSDB_CODE_SUCCESS && pDeploy->task.type == STREAM_TRIGGER_TASK) {
     pDeploy->msg.trigger.pWindowPlan = NULL;
     pDeploy->msg.trigger.pTimeAlign = NULL;
+    pDeploy->msg.trigger.triggerSourceColIds = NULL;
   }
 
   if (code) {
@@ -1578,6 +1579,13 @@ int32_t msmBuildTriggerDeployInfo(SMnode* pMnode, SStmStatus* pInfo, SStmTaskDep
   pMsg->expiredTime = pStream->pCreate->expiredTime;
   pMsg->idleTimeoutMs = pStream->pCreate->idleTimeoutMs;
   pMsg->trigger = pInfo->pCreate->trigger;
+  if (pInfo->pCreate->triggerSourceColIds != NULL) {
+    pMsg->triggerSourceColIds = taosArrayDup(pInfo->pCreate->triggerSourceColIds, NULL);
+    TSDB_CHECK_NULL(pMsg->triggerSourceColIds, code, lino, _exit, terrno);
+  }
+  if (pMsg->triggerSourceColIds != NULL && taosArrayGetSize(pMsg->triggerSourceColIds) > 0) {
+    BIT_FLAG_SET_MASK(pMsg->addOptions, STREAM_OPTION_TRIGGER_SOURCE_COLS);
+  }
 
   pMsg->eventTypes = pStream->pCreate->eventTypes;
   pMsg->placeHolderBitmap = pStream->pCreate->placeHolderBitmap;
@@ -1649,6 +1657,8 @@ _exit:
     pMsg->runnerList = NULL;
     tDestroyStreamWindowPlan(&pMsg->pWindowPlan);
     tDestroyStreamTimeAlignSpec(&pMsg->pTimeAlign);
+    taosArrayDestroy(pMsg->triggerSourceColIds);
+    pMsg->triggerSourceColIds = NULL;
     mstsError("%s failed at line %d, error:%s", __FUNCTION__, lino, tstrerror(code));
   } else {
     mstsDebug("trigger deploy info built, readerNum:%d, runnerNum:%d", (int32_t)taosArrayGetSize(pMsg->readerList), (int32_t)taosArrayGetSize(pMsg->runnerList));
@@ -5209,6 +5219,7 @@ static int32_t msmGrpAddDeployTask(SHashObj* pHash, SStmTaskDeploy* pDeploy) {
         if (pDeploy->task.type == STREAM_TRIGGER_TASK) {
           pDeploy->msg.trigger.pWindowPlan = NULL;
           pDeploy->msg.trigger.pTimeAlign = NULL;
+          pDeploy->msg.trigger.triggerSourceColIds = NULL;
         }
         goto _exit;
       }
@@ -5225,6 +5236,7 @@ static int32_t msmGrpAddDeployTask(SHashObj* pHash, SStmTaskDeploy* pDeploy) {
     if (pDeploy->task.type == STREAM_TRIGGER_TASK) {
       pDeploy->msg.trigger.pWindowPlan = NULL;
       pDeploy->msg.trigger.pTimeAlign = NULL;
+      pDeploy->msg.trigger.triggerSourceColIds = NULL;
     }
 
     break;
@@ -5502,6 +5514,14 @@ static int32_t msmGrpAddDeployTasks(SStmGrpCtx* ctx, SArray* pTasks, int32_t* de
       mstDestroySStmTaskToDeployExt(pExt);
       pExt->deployed = true;
       (void)atomic_add_fetch_32(deployed, 1);
+      continue;
+    }
+
+    if (pExt->deploy.task.type == STREAM_TRIGGER_TASK &&
+        taosArrayGetSize(pExt->deploy.msg.trigger.triggerSourceColIds) > 0 &&
+        !ctx->pReq->supportsTriggerSourceCols) {
+      mstDebug("defer trigger deployment to incompatible node %d, streamId:%" PRId64,
+               pExt->deploy.task.nodeId, streamId);
       continue;
     }
 
