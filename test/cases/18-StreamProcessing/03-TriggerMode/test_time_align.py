@@ -1547,6 +1547,7 @@ class TestTimeAlign:
 
         History:
             - 2026-12-20 Codex Add calculation-side reuse coverage
+            - 2026-12-23 Codex Verify single-envelope fetches and paged responses
         """
         self._prepare("calc_batch")
         tdSql.execute(f"insert into {self.a} values ({self.base + 10000}, 7)")
@@ -1616,8 +1617,8 @@ class TestTimeAlign:
                             window_count = int(fields["window_count"])
                             range_skey = int(fields["range_skey"])
                             range_ekey = int(fields["range_ekey"])
-                            if (window_count > 1 and
-                                    int(fields["window_index"]) == window_count - 1 and
+                            if (window_count == 1 and int(fields["reset"]) == 1 and
+                                    int(fields["window_index"]) == 0 and
                                     range_skey < range_ekey):
                                 reader_reset_count += 1
                                 reader_ranges.append((range_skey, range_ekey))
@@ -1869,22 +1870,19 @@ class TestTimeAlign:
                             paged_fetches.append(fields)
             for fields in paged_fetches:
                 reader = int(fields["reader_task_id"], 16)
-                if int(fields["window_count"]) == 5001:
-                    assert int(fields["reset"]) == 1
-                    assert (int(fields["range_skey"]), int(fields["range_ekey"])) == paged_full_range
+                range_value = (int(fields["range_skey"]), int(fields["range_ekey"]))
+                if int(fields["reset"]) == 1 and range_value == paged_full_range:
+                    assert int(fields["window_count"]) == 1
+                    assert int(fields["window_index"]) == 0
                     paged_initial += 1
                     paged_reader = reader
             assert paged_initial == 1, f"paged Reader sent {paged_initial} initial envelopes"
-            for fields in paged_fetches:
-                if (int(fields["reader_task_id"], 16) == paged_reader and
-                        int(fields["window_count"]) != 5001):
-                    assert int(fields["reset"]) == 0
-                    assert (int(fields["range_skey"]), int(fields["range_ekey"])) != paged_full_range
-                    paged_continuations += 1
             for fields in paged_results:
                 if (int(fields["reader_task_id"], 16) == paged_reader and
-                        int(fields["reset"]) == 0 and int(fields["response_rows"]) > 0):
-                    paged_data_continuations += 1
+                        int(fields["reset"]) == 0):
+                    paged_continuations += 1
+                    if int(fields["response_rows"]) > 0:
+                        paged_data_continuations += 1
             assert paged_continuations > 0, "paged request never exercised a Reader continuation"
             assert paged_data_continuations > 0, "Reader continuations returned no data"
 
