@@ -2,10 +2,13 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+import ast
 from contextlib import nullcontext
 import hashlib
 import importlib.util
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -150,6 +153,100 @@ class WindowsPytestEnvironmentTest(unittest.TestCase):
                 environment["PATH"].startswith(str(debug / "build" / "bin")),
             )
             self.assertEqual(base_environment["PATH"], "visual-studio-tools")
+
+
+class WindowsColocatedFixtureTest(unittest.TestCase):
+    def load_constants(self):
+        source = (
+            Path(__file__).parents[1] / "cases/50-Others"
+            / "test_wrapper_colocated_windows.py"
+        )
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        return {
+            node.targets[0].id: ast.literal_eval(node.value)
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in {
+                "DEPENDENT_DRIVER_FIXTURE_DIR",
+                "DEPENDENT_DRIVER_NAME",
+                "DEPENDENT_DRIVER_DEPENDENCY_NAME",
+            }
+        }
+
+    def load_stager(self):
+        source = (
+            Path(__file__).parents[1] / "cases/50-Others"
+            / "test_wrapper_colocated_windows.py"
+        )
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        function = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "stage_dependent_driver_fixture"
+        )
+        constants = self.load_constants()
+        namespace = {
+            "Path": Path,
+            "shutil": shutil,
+            **constants,
+        }
+        exec(
+            compile(
+                ast.Module(body=[function], type_ignores=[]),
+                str(source),
+                "exec",
+            ),
+            namespace,
+        )
+        return namespace["stage_dependent_driver_fixture"]
+
+    def test_fixture_names_match_cmake_targets(self):
+        constants = self.load_constants()
+        cmake_path = (
+            Path(__file__).resolve().parents[2]
+            / "source" / "client" / "test" / "CMakeLists.txt"
+        )
+        cmake = cmake_path.read_text(encoding="utf-8")
+        output_names = re.findall(
+            r'^\s*OUTPUT_NAME\s+"([^"]+)"\s*$', cmake, flags=re.MULTILINE,
+        )
+        expected_names = [
+            Path(constants["DEPENDENT_DRIVER_NAME"]).stem,
+            Path(constants["DEPENDENT_DRIVER_DEPENDENCY_NAME"]).stem,
+        ]
+        self.assertEqual(sorted(output_names), sorted(expected_names))
+
+        fixture_dir = re.search(
+            r'set\(TD_COLOCATED_FIXTURE_DIR\s+'
+            r'"\$\{CMAKE_RUNTIME_OUTPUT_DIRECTORY\}/([^"]+)"\)',
+            cmake,
+        )
+        self.assertIsNotNone(fixture_dir)
+        self.assertEqual(
+            fixture_dir.group(1), constants["DEPENDENT_DRIVER_FIXTURE_DIR"],
+        )
+
+    def test_dependent_driver_fixture_is_staged_from_build_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            constants = self.load_constants()
+            wrapper_dir = root / "wrapper"
+            wrapper_dir.mkdir()
+            fixture_dir = root / constants["DEPENDENT_DRIVER_FIXTURE_DIR"]
+            fixture_dir.mkdir()
+            fixtures = {
+                constants["DEPENDENT_DRIVER_NAME"]: b"driver",
+                constants["DEPENDENT_DRIVER_DEPENDENCY_NAME"]: b"dependency",
+            }
+            for name, contents in fixtures.items():
+                (fixture_dir / name).write_bytes(contents)
+
+            stager = self.load_stager()
+            stager(wrapper_dir, fixture_dir)
+
+            for name, contents in fixtures.items():
+                self.assertEqual((wrapper_dir / name).read_bytes(), contents)
 
 
 if __name__ == "__main__":
