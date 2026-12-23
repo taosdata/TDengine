@@ -15,6 +15,11 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+// Feature test macros must precede all system headers to expose nanosleep.
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <errno.h>
 #include <signal.h>
 #include <stddef.h>
@@ -31,7 +36,6 @@
 typedef SOCKET mock_socket_t;
 #define MOCK_INVALID_SOCKET INVALID_SOCKET
 #else
-#define _POSIX_C_SOURCE 200809L
 #include <poll.h>
 #include <strings.h>
 #include <sys/socket.h>
