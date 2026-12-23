@@ -126,8 +126,12 @@ def run_group(debug_dir, artifact_dir, name, environment, *, include=None, exclu
         command.extend(["-E", exclude])
     command.append(f"-j{jobs}")
     print(f"[macos-ci] running {name} ctest group (-j{jobs})", flush=True)
+    last_test = debug_dir / "Testing" / "Temporary" / "LastTest.log"
+    last_test.unlink(missing_ok=True)
     with log.open("w", encoding="utf-8") as output:
         result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, check=False, env=environment)
+    if last_test.is_file():
+        shutil.copyfile(last_test, artifact_dir / f"LastTest-{name}.log")
     if result.returncode:
         print(log.read_text(encoding="utf-8", errors="replace")[-8000:], end="", flush=True)
     results = parse_group_results(log)
