@@ -1242,6 +1242,84 @@ static int32_t mndValidateStreamPlan(const SCMCreateStreamReq *pCreate) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t mndStreamValidateTriggerSourceCols(SMnode *pMnode, const SCMCreateStreamReq *pCreate) {
+  int64_t       streamId = pCreate->streamId;
+  const SArray *pIds = pCreate->triggerSourceColIds;
+  if (pIds == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pCreate->triggerType != WINDOW_TYPE_INTERVAL ||
+      BIT_FLAG_TEST_MASK(pCreate->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) || pCreate->pWindowPlan != NULL ||
+      pCreate->rollupTagCols != NULL || pIds->elemSize != sizeof(col_id_t)) {
+    mstsError("stream:%s invalid trigger source columns: unsupported trigger type or nested window", pCreate->name);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  const int32_t num = (int32_t)taosArrayGetSize(pIds);
+  if (num <= 0 || num > TSDB_MAX_COLUMNS) {
+    mstsError("stream:%s invalid trigger source column count:%d", pCreate->name, num);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  if (pCreate->triggerDB == NULL || pCreate->triggerTblName == NULL) {
+    mstsError("stream:%s trigger source columns require a trigger table", pCreate->name);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  char stbFName[TSDB_TABLE_FNAME_LEN] = {0};
+  (void)snprintf(stbFName, sizeof(stbFName), "%s.%s", pCreate->triggerDB, pCreate->triggerTblName);
+  SStbObj *pStb = mndAcquireStb(pMnode, stbFName);
+  if (pStb == NULL || pStb->virtualStb == 0) {
+    if (pStb != NULL) mndReleaseStb(pMnode, pStb);
+    mstsError("stream:%s trigger source columns require a virtual supertable", pCreate->name);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  taosRLockLatch(&pStb->lock);
+  for (int32_t i = 0; i < num && code == TSDB_CODE_SUCCESS; ++i) {
+    col_id_t colId = *(const col_id_t *)TARRAY_GET_ELEM(pIds, i);
+    if (colId <= PRIMARYKEY_TIMESTAMP_COL_ID) {
+      code = TSDB_CODE_INVALID_MSG;
+      break;
+    }
+    for (int32_t j = 0; j < i; ++j) {
+      if (*(const col_id_t *)TARRAY_GET_ELEM(pIds, j) == colId) {
+        code = TSDB_CODE_INVALID_MSG;
+        break;
+      }
+    }
+    if (code != TSDB_CODE_SUCCESS) break;
+    bool found = false;
+    for (int32_t j = 0; pStb->pColumns != NULL && j < pStb->numOfColumns; ++j) {
+      if (pStb->pColumns[j].colId == colId) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      code = TSDB_CODE_INVALID_MSG;
+    }
+  }
+  taosRUnLockLatch(&pStb->lock);
+  mndReleaseStb(pMnode, pStb);
+  if (code != TSDB_CODE_SUCCESS) {
+    mstsError("stream:%s trigger source columns reference an invalid or duplicate column", pCreate->name);
+    return code;
+  }
+
+  SNodeList *pList = NULL;
+  if (pCreate->partitionCols == NULL || nodesStringToList(pCreate->partitionCols, &pList) != TSDB_CODE_SUCCESS ||
+      pList == NULL || LIST_LENGTH(pList) == 0 ||
+      !fmIsCanonicalTbnameFunction(nodesListGetNode(pList, 0))) {
+    nodesDestroyList(pList);
+    mstsError("stream:%s trigger source columns require PARTITION BY tbname", pCreate->name);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  nodesDestroyList(pList);
+  mstsDebug("stream:%s validated %d trigger source columns", pCreate->name, num);
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t mndStreamValidateDefinition(SMnode *pMnode, SRpcMsg *pReq, SCMCreateStreamReq* pCreate) {
   int32_t code = 0, lino = 0;
   int64_t streamId = pCreate->streamId;
@@ -1253,6 +1331,9 @@ int32_t mndStreamValidateDefinition(SMnode *pMnode, SRpcMsg *pReq, SCMCreateStre
   // Security hardening (see "item 194"): reject a malformed client plan before the
   // stream is committed to sdb, so a bad plan can never replay into a crash loop.
   code = mndValidateStreamPlan(pCreate);
+  TSDB_CHECK_CODE(code, lino, _OVER);
+
+  code = mndStreamValidateTriggerSourceCols(pMnode, pCreate);
   TSDB_CHECK_CODE(code, lino, _OVER);
 
 #ifdef TD_ENTERPRISE

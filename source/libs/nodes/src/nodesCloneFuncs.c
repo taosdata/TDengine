@@ -768,11 +768,13 @@ static int32_t sessionWindowNodeCopy(const SSessionWindowNode* pSrc, SSessionWin
 }
 
 static int32_t intervalWindowNodeCopy(const SIntervalWindowNode* pSrc, SIntervalWindowNode* pDst) {
+  pDst->pSourceCols = NULL;
   CLONE_NODE_FIELD(pCol);
   CLONE_NODE_FIELD(pInterval);
   CLONE_NODE_FIELD(pOffset);
   CLONE_NODE_FIELD(pSliding);
   CLONE_NODE_FIELD(pSOffset);
+  CLONE_NODE_LIST_FIELD(pSourceCols);
   CLONE_NODE_FIELD(pFill);
   COPY_OBJECT_FIELD(timeRange, sizeof(STimeWindow));
   pDst->timezone = NULL;

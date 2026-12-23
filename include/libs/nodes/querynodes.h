@@ -802,6 +802,7 @@ typedef struct SIntervalWindowNode {
   SNode*      pFill;
   STimeWindow timeRange;
   void*       timezone;
+  SNodeList*  pSourceCols; // SColumnNode list used to select trigger sources
 } SIntervalWindowNode;
 
 typedef struct SEventWindowNode {
@@ -861,6 +862,7 @@ typedef struct SSlidingWindowNode {
   ENodeType type;
   SNode*    pSlidingVal;
   SNode*    pOffset;
+  SNodeList* pSourceCols; // SColumnNode list used to select trigger sources
 } SSlidingWindowNode;
 
 typedef struct SExternalWindowNode {

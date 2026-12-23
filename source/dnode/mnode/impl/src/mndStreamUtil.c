@@ -474,6 +474,8 @@ void mstDestroySStmTaskToDeployExt(void* param) {
       pExt->deploy.msg.trigger.pCalcReadVgIds = NULL;
       tDestroyStreamWindowPlan(&pExt->deploy.msg.trigger.pWindowPlan);
       tDestroyStreamTimeAlignSpec(&pExt->deploy.msg.trigger.pTimeAlign);
+      taosArrayDestroy(pExt->deploy.msg.trigger.triggerSourceColIds);
+      pExt->deploy.msg.trigger.triggerSourceColIds = NULL;
       break;
     case STREAM_RUNNER_TASK:
       taosMemoryFreeClear(pExt->deploy.msg.runner.pPlan);

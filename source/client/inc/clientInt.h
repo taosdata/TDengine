@@ -253,6 +253,7 @@ typedef struct STscObj {
   char           db[TSDB_DB_FNAME_LEN];
   char           sVer[TSDB_VERSION_LEN];
   char           sDetailVer[128];
+  bool           streamTriggerSourceCols;
   int8_t         sysInfo;
   int8_t         connType;
   int8_t         dropped;
