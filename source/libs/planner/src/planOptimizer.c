@@ -6695,6 +6695,26 @@ int32_t sortPriKeyOptGetSequencingNodesImpl(SLogicNode* pNode, bool groupSort, S
       *pNotOptimize = true;
       return TSDB_CODE_SUCCESS;
     }
+    case QUERY_NODE_LOGIC_PLAN_WINDOW_FUNC: {
+      // A SQL window function computes each row from the input order, which is
+      // fixed by the window's own partition keys and ORDER BY keys.  Passing an
+      // outer primary-key Sort through it would flip the scan direction beneath
+      // the window and silently change the window results (for example, a
+      // window ORDER BY ts DESC combined with an outer ORDER BY ts ASC).  Only
+      // pass through when the window already orders by the same primary key in
+      // the same direction, in which case the outer Sort is redundant.
+      SWindowFuncLogicNode* pWindowFunc = (SWindowFuncLogicNode*)pNode;
+      bool winKeyIsPk = sortPriKeyOptIsPriKeyOrderBy(pWindowFunc->pOrderKeys);
+      SOrderByExprNode* pWinKey = winKeyIsPk
+          ? (SOrderByExprNode*)nodesListGetNode(pWindowFunc->pOrderKeys, 0) : NULL;
+      SOrderByExprNode* pSortKey = (SOrderByExprNode*)nodesListGetNode(pSort->pSortKeys, 0);
+      if (LIST_LENGTH(pWindowFunc->pPartitionKeys) > 0 || !winKeyIsPk || NULL == pWinKey || NULL == pSortKey ||
+          pWinKey->order != sortOrder || !nodesEqualNode(pWinKey->pExpr, pSortKey->pExpr)) {
+        *pNotOptimize = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      break;
+    }
     case QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN: {
       SVirtualScanLogicNode* pScan = (SVirtualScanLogicNode*)pNode;
       if (groupSort || pNode->dynamicOp ||
