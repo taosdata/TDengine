@@ -30311,6 +30311,30 @@ static int32_t createStreamReqBuildTriggerIntervalWindow(STranslateContext* pCxt
   pReq->trigger.sliding.offset = createStreamReqWindowGetBigInt(pTriggerWindow->pOffset);
   pReq->trigger.sliding.sliding = createStreamReqWindowGetBigInt(pSliding);
   pReq->trigger.sliding.soffset = createStreamReqWindowGetBigInt(pTriggerWindow->pSOffset);
+  if (pTriggerWindow->pSourceCols != NULL) {
+    pReq->triggerSourceColIds = taosArrayInit(0, sizeof(col_id_t));
+    if (pReq->triggerSourceColIds == NULL) return terrno;
+    SNode* pNode = NULL;
+    FOREACH(pNode, pTriggerWindow->pSourceCols) {
+      if (nodeType(pNode) != QUERY_NODE_COLUMN || ((SColumnNode*)pNode)->colType != COLUMN_TYPE_COLUMN ||
+          ((SColumnNode*)pNode)->colId <= PRIMARYKEY_TIMESTAMP_COL_ID) {
+        return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN,
+                                       "Trigger source must be a virtual data column");
+      }
+      col_id_t colId = ((SColumnNode*)pNode)->colId;
+      bool duplicate = false;
+      for (int32_t i = 0; i < TARRAY_SIZE(pReq->triggerSourceColIds); ++i) {
+        if (*(col_id_t*)TARRAY_GET_ELEM(pReq->triggerSourceColIds, i) == colId) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate && taosArrayPush(pReq->triggerSourceColIds, &colId) == NULL) {
+        return terrno;
+      }
+    }
+    parserDebug("stream trigger source columns collected, count:%d", (int32_t)TARRAY_SIZE(pReq->triggerSourceColIds));
+  }
   return TSDB_CODE_SUCCESS;
 }
 
@@ -32026,6 +32050,18 @@ static int32_t createStreamReqBuildTriggerAst(STranslateContext* pCxt, SCreateSt
 
   parserDebug("translate create stream req start build trigger info, streamId:%" PRId64, pReq->streamId);
 
+  bool hasSourceCols = nodeType(pTriggerWindow) == QUERY_NODE_INTERVAL_WINDOW &&
+                       ((SIntervalWindowNode*)pTriggerWindow)->pSourceCols != NULL;
+  if (hasSourceCols && pCxt->pParseCxt->svrVer != NULL && !pCxt->pParseCxt->streamTriggerSourceCols) {
+    parserDebug("connected server does not advertise stream trigger source columns");
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_VERSION_NOT_COMPATIBLE,
+                                   "Server does not support stream trigger source columns");
+  }
+  if (hasSourceCols && pTriggerTable == NULL) {
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_TRIGGER,
+                                   "Trigger source columns require a virtual supertable");
+  }
+
   if (!pTriggerTable) {
     // no trigger table, only translate trigger window
     parserDebug("no trigger table in create stream req, streamId:%" PRId64, pReq->streamId);
@@ -32153,6 +32189,13 @@ static int32_t createStreamReqBuildTriggerAst(STranslateContext* pCxt, SCreateSt
   PAR_ERR_JRET(createStreamReqBuildTriggerTranslatePartition(pCxt, pTriggerPartition, pMetaForHelpers,
                                                              pNested == NULL ? pTriggerWindow : pNested->pLeafWindow,
                                                              pTrigExtMeta, pNested != NULL));
+  if (hasSourceCols &&
+      (pTriggerTable->pExtTableNode != NULL || pMetaForHelpers->tableType != TSDB_SUPER_TABLE ||
+       !isVirtualSTable(pMetaForHelpers) || LIST_LENGTH(pTriggerPartition) != 1 ||
+       !isStreamPartitionTbnameKey(nodesListGetNode(pTriggerPartition, 0)) || LIST_LENGTH(pTrigger->pRollupTagList) != 0)) {
+    PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_TRIGGER,
+                                         "Trigger source columns require a virtual supertable partitioned by tbname"));
+  }
   PAR_ERR_JRET(createStreamReqBuildTriggerTranslateRollup(pCxt, pTrigger->pRollupTagList, pMetaForHelpers));
   if (pNested != NULL) {
     pNested->validation.partitionByTbname = hasTbnameFunction(pTriggerPartition);
@@ -35502,7 +35545,12 @@ int32_t qCompileStreamForReload(SParseContext* context, const SCMCreateStreamReq
     // CREATE also saves a partial mapping when SELECT aliases address a subset of an existing table.
     bool writesAllColumns = stmt->pCols == NULL && taosArrayGetSize(original->outStbFullCols) == 0;
     result->streamId = original->streamId;
+    bool clientSourceColumnSupport = context->streamTriggerSourceCols;
+    context->streamTriggerSourceCols = true;
+    parserDebug("compile stream reload plan with local trigger source column support, streamId:%" PRId64,
+                original->streamId);
     code = compileCreateStream(&translation, stmt, result, NULL);
+    context->streamTriggerSourceCols = clientSourceColumnSupport;
     if (!code && refs.code) code = refs.code;
     if (!code) code = checkReloadOutput(&translation, stmt, result, writesAllColumns);
   }

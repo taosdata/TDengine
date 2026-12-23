@@ -343,6 +343,7 @@ int32_t processConnectRsp(void* param, SDataBuf* pMsg, int32_t code) {
   } else {
     pTscObj->tokenName[0] = 0;
   }
+  pTscObj->streamTriggerSourceCols = connectRsp.streamTriggerSourceCols;
   tstrncpy(pTscObj->sVer, connectRsp.sVer, tListLen(pTscObj->sVer));
   // Expose the connected server's version to shared code (the parser gates features an older
   // server would silently drop, e.g. virtual child table owned columns/tags).

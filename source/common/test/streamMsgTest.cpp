@@ -963,6 +963,12 @@ TEST(StreamMsgTest, CreateRequestTimeConfigJsonRoundTrip) {
   SCMCreateStreamReq src = {0};
   src.triggerType = WINDOW_TYPE_INTERVAL;
   tstrncpy(src.charset, "GBK", sizeof(src.charset));
+  src.triggerSourceColIds = taosArrayInit(2, sizeof(col_id_t));
+  ASSERT_NE(nullptr, src.triggerSourceColIds);
+  col_id_t sourceCol = 2;
+  ASSERT_NE(nullptr, taosArrayPush(src.triggerSourceColIds, &sourceCol));
+  sourceCol = 3;
+  ASSERT_NE(nullptr, taosArrayPush(src.triggerSourceColIds, &sourceCol));
   tstrncpy(src.timeConfig.timezone, "Asia/Shanghai", sizeof(src.timeConfig.timezone));
   src.timeConfig.firstDayOfWeek = 1;
   char*   json = nullptr;
@@ -978,6 +984,10 @@ TEST(StreamMsgTest, CreateRequestTimeConfigJsonRoundTrip) {
   EXPECT_STREQ("Asia/Shanghai", dst.timeConfig.timezone);
   EXPECT_STREQ("GBK", dst.charset);
   EXPECT_EQ(1, dst.timeConfig.firstDayOfWeek);
+  ASSERT_NE(nullptr, dst.triggerSourceColIds);
+  ASSERT_EQ(2, taosArrayGetSize(dst.triggerSourceColIds));
+  EXPECT_EQ(2, *(col_id_t*)taosArrayGet(dst.triggerSourceColIds, 0));
+  EXPECT_EQ(3, *(col_id_t*)taosArrayGet(dst.triggerSourceColIds, 1));
 }
 
 TEST(StreamMsgTest, OldCreateRequestJsonKeepsEmptyTimeConfig) {
@@ -1099,6 +1109,12 @@ TEST(StreamMsgTest, TriggerDeployTimeConfigBinaryRoundTrip) {
   src.streamName = taosStrdup("s");
   ASSERT_NE(nullptr, src.streamName);
   src.addOptions = STREAM_OPTION_FLUSH_ON_OUTER_CLOSE;
+  src.triggerSourceColIds = taosArrayInit(2, sizeof(col_id_t));
+  ASSERT_NE(nullptr, src.triggerSourceColIds);
+  col_id_t sourceCol = 4;
+  ASSERT_NE(nullptr, taosArrayPush(src.triggerSourceColIds, &sourceCol));
+  sourceCol = 7;
+  ASSERT_NE(nullptr, taosArrayPush(src.triggerSourceColIds, &sourceCol));
   tstrncpy(src.timeConfig.timezone, "UTC+8", sizeof(src.timeConfig.timezone));
   src.timeConfig.firstDayOfWeek = 6;
 
@@ -1125,7 +1141,35 @@ TEST(StreamMsgTest, TriggerDeployTimeConfigBinaryRoundTrip) {
   EXPECT_STREQ("UTC+8", dst.timeConfig.timezone);
   EXPECT_EQ(6, dst.timeConfig.firstDayOfWeek);
   EXPECT_EQ(src.addOptions, dst.addOptions);
+  ASSERT_NE(nullptr, dst.triggerSourceColIds);
+  ASSERT_EQ(2, taosArrayGetSize(dst.triggerSourceColIds));
+  EXPECT_EQ(4, *(col_id_t*)taosArrayGet(dst.triggerSourceColIds, 0));
+  EXPECT_EQ(7, *(col_id_t*)taosArrayGet(dst.triggerSourceColIds, 1));
   EXPECT_EQ(nullptr, dst.pCalcReadVgIds);
+}
+
+TEST(StreamMsgTest, HeartbeatPreservesTriggerSourceColumnsCapability) {
+  for (bool supportsTriggerSourceCols : {false, true}) {
+    SStreamHbMsg source = {};
+    source.observabilityVersion = STREAM_HB_OBSERVABILITY_VERSION_V1;
+    source.supportsTriggerSourceCols = supportsTriggerSourceCols;
+    std::vector<uint8_t> bytes(256);
+    SEncoder encoder = {};
+    tEncoderInit(&encoder, bytes.data(), bytes.size());
+    int32_t encoded = tEncodeStreamHbMsg(&encoder, &source);
+    tEncoderClear(&encoder);
+    ASSERT_GT(encoded, 0);
+
+    SStreamHbMsg decoded = {};
+    SDecoder decoder = {};
+    tDecoderInit(&decoder, bytes.data(), encoded);
+    int32_t code = tDecodeStreamHbMsg(&decoder, &decoded);
+    EXPECT_EQ(TSDB_CODE_SUCCESS, code);
+    EXPECT_EQ(STREAM_HB_OBSERVABILITY_VERSION_V1, decoded.observabilityVersion);
+    EXPECT_EQ(supportsTriggerSourceCols, decoded.supportsTriggerSourceCols);
+    tCleanupStreamHbMsg(&decoded, true);
+    tDecoderClear(&decoder);
+  }
 }
 
 TEST(StreamMsgTest, TriggerDeployCalcReadVgroupsRoundTrip) {
@@ -1140,6 +1184,12 @@ TEST(StreamMsgTest, TriggerDeployCalcReadVgroupsRoundTrip) {
     ASSERT_NE(nullptr, src.pCalcReadVgIds);
     for (size_t idx = 0; idx < count; ++idx) {
       ASSERT_NE(nullptr, taosArrayPush(src.pCalcReadVgIds, &vgIds[idx]));
+    }
+    const col_id_t sourceColId = 4;
+    if (count > 0) {
+      src.triggerSourceColIds = taosArrayInit(1, sizeof(col_id_t));
+      ASSERT_NE(nullptr, src.triggerSourceColIds);
+      ASSERT_NE(nullptr, taosArrayPush(src.triggerSourceColIds, &sourceColId));
     }
 
     SEncoder sizeEncoder = {};
@@ -1163,6 +1213,14 @@ TEST(StreamMsgTest, TriggerDeployCalcReadVgroupsRoundTrip) {
     ASSERT_EQ(count, taosArrayGetSize(dst.pCalcReadVgIds));
     for (size_t idx = 0; idx < count; ++idx) {
       EXPECT_EQ(vgIds[idx], *static_cast<int32_t*>(taosArrayGet(dst.pCalcReadVgIds, idx)));
+    }
+    EXPECT_EQ(src.addOptions, dst.addOptions);
+    if (count > 0) {
+      ASSERT_NE(nullptr, dst.triggerSourceColIds);
+      ASSERT_EQ(1, taosArrayGetSize(dst.triggerSourceColIds));
+      EXPECT_EQ(sourceColId, *static_cast<col_id_t*>(taosArrayGet(dst.triggerSourceColIds, 0)));
+    } else {
+      EXPECT_EQ(nullptr, dst.triggerSourceColIds);
     }
   }
 }

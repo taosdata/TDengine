@@ -16518,6 +16518,8 @@ static void stTriggerTaskDestroyOrigTableInfo(void *ptr) {
     taosArrayDestroy(pTableInfo->pVtbUids);
     pTableInfo->pVtbUids = NULL;
   }
+  taosArrayDestroy(pTableInfo->pCalcVtbUids);
+  pTableInfo->pCalcVtbUids = NULL;
 }
 
 static void stTriggerTaskDestroyTableColRef(void *ptr) {
@@ -16552,6 +16554,8 @@ static void stTriggerTaskDestroyTableInfo(void *ptr) {
     taosArrayDestroyEx(pTableInfo->pCalcColRefs, stTriggerTaskDestroyTableColRef);
     pTableInfo->pCalcColRefs = NULL;
   }
+  taosArrayDestroy(pTableInfo->pSourceUids);
+  pTableInfo->pSourceUids = NULL;
   pTableInfo->colRefsInitialized = false;
 }
 
@@ -16837,6 +16841,77 @@ static int32_t stTriggerTaskInitVirtTableColRefs(SStreamTriggerTask *pTask, VTab
   code = stTriggerTaskNewGenVirColRefs(pTask, pInfo, false, pVirtInfo->pCalcColRefs);
   QUERY_CHECK_CODE(code, lino, _end);
 
+  if (taosArrayGetSize(pTask->pTriggerSourceColIds) > 0 &&
+      (pTask->placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS)) {
+    for (int32_t i = 0; i < taosArrayGetSize(pVirtInfo->pCalcColRefs); ++i) {
+      const SSTriggerTableColRef *pRef = TARRAY_GET_ELEM(pVirtInfo->pCalcColRefs, i);
+      SSTriggerOrigTableInfo *pOrigInfo = tSimpleHashGet(pTask->pOrigTableInfos, &pRef->otbUid, sizeof(int64_t));
+      if (pOrigInfo == NULL) {
+        continue;
+      }
+      if (pOrigInfo->pCalcVtbUids == NULL) {
+        pOrigInfo->pCalcVtbUids = taosArrayInit(0, sizeof(int64_t));
+        QUERY_CHECK_NULL(pOrigInfo->pCalcVtbUids, code, lino, _end, terrno);
+      }
+      bool exists = false;
+      for (int32_t j = 0; j < taosArrayGetSize(pOrigInfo->pCalcVtbUids); ++j) {
+        if (*(const int64_t *)TARRAY_GET_ELEM(pOrigInfo->pCalcVtbUids, j) == pInfo->uid) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        QUERY_CHECK_NULL(taosArrayPush(pOrigInfo->pCalcVtbUids, &pInfo->uid), code, lino, _end, terrno);
+      }
+    }
+  }
+
+  if (taosArrayGetSize(pTask->pTriggerSourceColIds) > 0) {
+    SArray *pSourceUids = taosArrayInit(0, sizeof(int64_t));
+    QUERY_CHECK_NULL(pSourceUids, code, lino, _end, terrno);
+    taosArrayDestroy(pVirtInfo->pSourceUids);
+    pVirtInfo->pSourceUids = pSourceUids;
+    for (int32_t i = 0; i < pInfo->cols.nCols; ++i) {
+      const SColRef *pCol = &pInfo->cols.pColRef[i];
+      bool selected = false;
+      for (int32_t j = 0; j < taosArrayGetSize(pTask->pTriggerSourceColIds); ++j) {
+        if (pCol->id == *(const col_id_t *)TARRAY_GET_ELEM(pTask->pTriggerSourceColIds, j)) {
+          selected = true;
+          break;
+        }
+      }
+      if (!selected || !pCol->hasRef) {
+        continue;
+      }
+      if (pCol->refType != 0) {
+        ST_TASK_DLOG("Skip external-referenced trigger source column, virtualUid:%" PRId64 ", colId:%d",
+                     pVirtInfo->tbUid, pCol->id);
+        continue;
+      }
+      SSHashObj *pColumns = pTask->pOrigTableCols;
+      if (pTask->pRealtimeContext != NULL && IS_PATCHING_VITRUAL_TABLE(pTask->pRealtimeContext)) {
+        pColumns = pTask->pRealtimeContext->patchContext.pOrigTableCols;
+      }
+      SSHashObj **ppDb = tSimpleHashGet(pColumns, pCol->refDbName, strlen(pCol->refDbName) + 1);
+      QUERY_CHECK_NULL(ppDb, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      SSTriggerOrigColumnInfo *pTable =
+          tSimpleHashGet(*ppDb, pCol->refTableName, strlen(pCol->refTableName) + 1);
+      QUERY_CHECK_NULL(pTable, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      bool exists = false;
+      for (int32_t j = 0; j < taosArrayGetSize(pSourceUids); ++j) {
+        if (pTable->uid == *(const int64_t *)TARRAY_GET_ELEM(pSourceUids, j)) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        QUERY_CHECK_NULL(taosArrayPush(pSourceUids, &pTable->uid), code, lino, _end, terrno);
+      }
+    }
+    ST_TASK_DLOG("Resolved trigger sources, virtualUid:%" PRId64 ", tables:%" PRIzu, pVirtInfo->tbUid,
+                 taosArrayGetSize(pSourceUids));
+  }
+
   pVirtInfo->colRefsInitialized = true;
 
 _end:
@@ -17008,6 +17083,10 @@ static int32_t stTriggerTaskCloneVirtTableInfo(SStreamTriggerTask *pTask, const 
   pDst->vgId = pSrc->vgId;
   tstrncpy(pDst->tbName, pSrc->tbName, sizeof(pDst->tbName));
   pDst->colRefsInitialized = pSrc->colRefsInitialized;
+  if (pSrc->pSourceUids != NULL) {
+    pDst->pSourceUids = taosArrayDup(pSrc->pSourceUids, NULL);
+    QUERY_CHECK_NULL(pDst->pSourceUids, code, lino, _end, terrno);
+  }
   if (pSrc->tbGids != NULL) {
     pDst->tbGids = taosArrayDup(pSrc->tbGids, NULL);
     QUERY_CHECK_NULL(pDst->tbGids, code, lino, _end, terrno);
@@ -17984,6 +18063,10 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   QUERY_CHECK_NULL(pTask->pReaderProgressSnapshots, code, lino, _end, terrno);
 
   pTask->maxDelayTagColId = 0;
+  if (pMsg->triggerSourceColIds != NULL) {
+    pTask->pTriggerSourceColIds = taosArrayDup(pMsg->triggerSourceColIds, NULL);
+    QUERY_CHECK_NULL(pTask->pTriggerSourceColIds, code, lino, _end, terrno);
+  }
   pTask->useDurationTagRuntime = false;
   memset(&pTask->eventTrueForInfo, 0, sizeof(pTask->eventTrueForInfo));
   memset(&pTask->startTrueForInfo, 0, sizeof(pTask->startTrueForInfo));
@@ -19047,6 +19130,8 @@ int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUnde
     taosArrayDestroy(pTask->pVirCalcSlots);
     pTask->pVirCalcSlots = NULL;
   }
+  taosArrayDestroy(pTask->pTriggerSourceColIds);
+  pTask->pTriggerSourceColIds = NULL;
   if (pTask->pVirtTrigBlock != NULL) {
     blockDataDestroy(pTask->pVirtTrigBlock);
     pTask->pVirtTrigBlock = NULL;
@@ -26118,10 +26203,11 @@ static void stTriggerTaskPruneOrigTableVtbUid(SStreamTriggerTask *pTask, int64_t
   int32_t                 iter = 0;
   SSTriggerOrigTableInfo *pInfo = tSimpleHashIterate(pTask->pOrigTableInfos, NULL, &iter);
   while (pInfo != NULL) {
-    if (pInfo->pVtbUids != NULL) {
-      for (int32_t i = 0; i < TARRAY_SIZE(pInfo->pVtbUids);) {
-        if (*(int64_t *)TARRAY_GET_ELEM(pInfo->pVtbUids, i) == vtbUid) {
-          taosArrayRemove(pInfo->pVtbUids, i);
+    SArray *refs[] = {pInfo->pVtbUids, pInfo->pCalcVtbUids};
+    for (int32_t j = 0; j < 2; ++j) {
+      for (int32_t i = 0; i < taosArrayGetSize(refs[j]);) {
+        if (*(int64_t *)TARRAY_GET_ELEM(refs[j], i) == vtbUid) {
+          taosArrayRemove(refs[j], i);
         } else {
           i++;
         }
@@ -27969,17 +28055,22 @@ _end:
   return code;
 }
 
+static SSHashObj *stRealtimeGroupCalcWalMetas(const SSTriggerRealtimeGroup *pGroup) {
+  return pGroup->pCalcWalMetas == NULL ? pGroup->pWalMetas : pGroup->pCalcWalMetas;
+}
+
 static int32_t stRealtimeContextCollectWalVersions(SSTriggerRealtimeContext *pContext, SSTriggerWalProgress *pProgress,
                                                    SSTriggerRealtimeGroup *pGroup, const STimeWindow *pRange,
-                                                   SArray *pVersions) {
+                                                   SArray *pVersions, bool isCalc) {
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   SStreamTriggerTask *pTask = pContext->pTask;
   int32_t             matchedMetas = 0;
 
+  SSHashObj *pWalMetas = isCalc ? stRealtimeGroupCalcWalMetas(pGroup) : pGroup->pWalMetas;
   if (pTask->isVirtualTable) {
     int32_t   iter = 0;
-    SObjList *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter);
+    SObjList *pMetas = tSimpleHashIterate(pWalMetas, NULL, &iter);
     while (pMetas != NULL) {
       SSTriggerReaderDataKey *pReaderKey = tSimpleHashGetKey(pMetas, NULL);
       QUERY_CHECK_NULL(pReaderKey, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
@@ -28000,7 +28091,7 @@ static int32_t stRealtimeContextCollectWalVersions(SSTriggerRealtimeContext *pCo
           }
         }
       }
-      pMetas = tSimpleHashIterate(pGroup->pWalMetas, pMetas, &iter);
+      pMetas = tSimpleHashIterate(pWalMetas, pMetas, &iter);
     }
   } else {
     SObjList *pMetas = tSimpleHashGet(pGroup->pWalMetas, &pProgress->pTaskAddr->nodeId, sizeof(int32_t));
@@ -28385,7 +28476,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       while (pGroup != NULL) {
         if (pGroup->oldThreshold < pGroup->newThreshold || pGroup->repairCountDisorder) {
           STimeWindow range = stRealtimeGroupInputRange(pGroup);
-          code = stRealtimeContextCollectWalVersions(pContext, pProgress, pGroup, &range, pReq->versions);
+          code = stRealtimeContextCollectWalVersions(pContext, pProgress, pGroup, &range, pReq->versions, false);
           QUERY_CHECK_CODE(code, lino, _end);
         }
         pGroup = TD_DLIST_NODE_NEXT(pGroup);
@@ -28482,7 +28573,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       if (handledNestedPull) break;
       SSTriggerRealtimeGroup *pGroup = stRealtimeContextGetCurrentGroup(pContext);
       QUERY_CHECK_NULL(pGroup, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-      code = stRealtimeContextCollectWalVersions(pContext, pProgress, pGroup, &pContext->calcRange, pReq->versions);
+      code = stRealtimeContextCollectWalVersions(pContext, pProgress, pGroup, &pContext->calcRange, pReq->versions, true);
       QUERY_CHECK_CODE(code, lino, _end);
       break;
     }
@@ -28534,6 +28625,20 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
         }
         if (!hasExist) {
           void *px = taosArrayPush(pReq->cids, &pCol->info.colId);
+          QUERY_CHECK_NULL(px, code, lino, _end, terrno);
+        }
+      }
+      for (int32_t i = 0; i < taosArrayGetSize(pTask->pTriggerSourceColIds); ++i) {
+        col_id_t sourceColId = *(col_id_t *)TARRAY_GET_ELEM(pTask->pTriggerSourceColIds, i);
+        bool     hasExist = false;
+        for (int32_t j = 0; j < taosArrayGetSize(pReq->cids); ++j) {
+          if (*(col_id_t *)TARRAY_GET_ELEM(pReq->cids, j) == sourceColId) {
+            hasExist = true;
+            break;
+          }
+        }
+        if (!hasExist) {
+          void *px = taosArrayPush(pReq->cids, &sourceColId);
           QUERY_CHECK_NULL(px, code, lino, _end, terrno);
         }
       }
@@ -28656,7 +28761,9 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
           pInfo = tSimpleHashIterate(pTask->pOrigTableInfos, pInfo, &iter1);
           continue;
         }
-        if (tSimpleHashGetSize(pInfo->pTrigColMap) > 0) {
+        bool calcWalSource = taosArrayGetSize(pInfo->pCalcVtbUids) > 0 &&
+                             tSimpleHashGetSize(pInfo->pCalcColMap) > 0;
+        if (tSimpleHashGetSize(pInfo->pTrigColMap) > 0 || calcWalSource) {
           SSHashObj *pMatch = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT));
           QUERY_CHECK_NULL(pMatch, code, lino, _end, terrno);
           int64_t id[2] = {pInfo->tbSuid, pInfo->tbUid};
@@ -28673,6 +28780,12 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
             code = tSimpleHashPut(pMatch, pSlotId, sizeof(col_id_t), pColId, sizeof(col_id_t));
             QUERY_CHECK_CODE(code, lino, _end);
             pSlotId = tSimpleHashIterate(pInfo->pTrigColMap, pSlotId, &iter2);
+          }
+          if (calcWalSource && tSimpleHashGetSize(pMatch) == 0) {
+            col_id_t tsColId = PRIMARYKEY_TIMESTAMP_COL_ID;
+            code = tSimpleHashPut(pMatch, &pTask->trigTsSlotId, sizeof(col_id_t), &tsColId, sizeof(tsColId));
+            QUERY_CHECK_CODE(code, lino, _end);
+            ST_TASK_DLOG("registered calc-only table for WAL metadata, uid:%" PRId64, pInfo->tbUid);
           }
         }
         if (tSimpleHashGetSize(pInfo->pCalcColMap) > 0) {
@@ -31487,7 +31600,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
       pContext->calcRange.ekey = pGroup->newThreshold;
       STimeWindow metaRange = {.skey = INT64_MAX, .ekey = INT64_MIN};
       int32_t     iter1 = 0;
-      SObjList   *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter1);
+      SObjList   *pMetas = tSimpleHashIterate(stRealtimeGroupCalcWalMetas(pGroup), NULL, &iter1);
       while (pMetas != NULL) {
         SSTriggerWalMeta *pMeta = NULL;
         SObjListIter       iter2 = {0};
@@ -31496,7 +31609,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
           metaRange.skey = TMIN(metaRange.skey, pMeta->skey);
           metaRange.ekey = TMAX(metaRange.ekey, pMeta->ekey);
         }
-        pMetas = tSimpleHashIterate(pGroup->pWalMetas, pMetas, &iter1);
+        pMetas = tSimpleHashIterate(stRealtimeGroupCalcWalMetas(pGroup), pMetas, &iter1);
       }
       ST_TASK_DLOG("meta range is [%" PRId64 ", %" PRId64 "] for groupId:%" PRId64, metaRange.skey, metaRange.ekey,
                    pGroup->gid);
@@ -31650,7 +31763,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
           pVirtTableInfo = tSimpleHashIterate(pTask->pVirtTableInfos, pVirtTableInfo, &iter);
         }
         int32_t   metaIter = 0;
-        SObjList *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &metaIter);
+        SObjList *pMetas = tSimpleHashIterate(stRealtimeGroupCalcWalMetas(pGroup), NULL, &metaIter);
         while (pMetas != NULL) {
           size_t                     keyLen = 0;
           const SSTriggerReaderDataKey *pReaderKey =
@@ -31669,7 +31782,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
                            pContext->calcRange.skey, pContext->calcRange.ekey);
             }
           }
-          pMetas = tSimpleHashIterate(pGroup->pWalMetas, pMetas, &metaIter);
+          pMetas = tSimpleHashIterate(stRealtimeGroupCalcWalMetas(pGroup), pMetas, &metaIter);
         }
         ST_TASK_DLOG("virtual calc WAL ranges prepared, groupId:%" PRId64 ", rangeCount:%d", pGroup->gid,
                      tSimpleHashGetSize(pContext->pRanges));
@@ -35872,6 +35985,58 @@ _end:
   return code;
 }
 
+static bool stTriggerTaskVirtTableUsesSourceColumn(const SStreamTriggerTask *pTask,
+                                                   const SSTriggerVirtTableInfo *pInfo, int64_t uid) {
+  if (taosArrayGetSize(pTask->pTriggerSourceColIds) == 0) {
+    return true;
+  }
+  for (int32_t i = 0; i < taosArrayGetSize(pInfo->pSourceUids); ++i) {
+    if (*(const int64_t *)TARRAY_GET_ELEM(pInfo->pSourceUids, i) == uid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static int32_t stRealtimeGroupAppendCalcWalMeta(SSTriggerRealtimeGroup *pGroup, const SSTriggerVirtTableInfo *pInfo,
+                                                const SSTriggerReaderDataKey *pKey, const SSTriggerWalMeta *pMeta) {
+  if (pGroup->pCalcWalMetas == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  for (int32_t i = 0; i < taosArrayGetSize(pInfo->pCalcColRefs); ++i) {
+    const SSTriggerTableColRef *pRef = TARRAY_GET_ELEM(pInfo->pCalcColRefs, i);
+    if (pRef->otbUid != pKey->logicalUid) {
+      continue;
+    }
+    SObjList *pMetas = tSimpleHashGet(pGroup->pCalcWalMetas, pKey, sizeof(*pKey));
+    if (pMetas == NULL) {
+      SObjList metas = {0};
+      int32_t code = taosObjListInit(&metas, &pGroup->pContext->metaPool);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      code = tSimpleHashPut(pGroup->pCalcWalMetas, pKey, sizeof(*pKey), &metas, sizeof(metas));
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      pMetas = tSimpleHashGet(pGroup->pCalcWalMetas, pKey, sizeof(*pKey));
+    }
+    return taosObjListAppend(pMetas, (void *)pMeta);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool stHistoryGroupUsesSourceTable(const SStreamTriggerTask *pTask, const SSTriggerHistoryGroup *pGroup,
+                                          int64_t otbUid) {
+  if (pTask->pTriggerSourceColIds == NULL || taosArrayGetSize(pTask->pTriggerSourceColIds) == 0) return true;
+  if (pGroup == NULL || pGroup->pVirtTableInfos == NULL) return false;
+  for (int32_t i = 0; i < TARRAY_SIZE(pGroup->pVirtTableInfos); ++i) {
+    const SSTriggerVirtTableInfo *pVirtInfo = *(SSTriggerVirtTableInfo **)TARRAY_GET_ELEM(pGroup->pVirtTableInfos, i);
+    if (stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtInfo, otbUid)) return true;
+  }
+  return false;
+}
+
 static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, SSTriggerWalProgress *pProgress,
                                             int64_t nowNs) {
   int32_t             code = TSDB_CODE_SUCCESS;
@@ -35950,6 +36115,24 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
           }
           continue;
         }
+        SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
+        SSTriggerReaderDataKey readerKey =
+            stTriggerTaskInternalReaderDataKey(pOrigTableInfo->tbSuid, pOrigTableInfo->tbUid, vgId);
+        for (int32_t j = 0; j < taosArrayGetSize(pOrigTableInfo->pCalcVtbUids); ++j) {
+          int64_t vtbUid = *(const int64_t *)TARRAY_GET_ELEM(pOrigTableInfo->pCalcVtbUids, j);
+          SSTriggerVirtTableInfo *pVirtInfo = tSimpleHashGet(pTask->pVirtTableInfos, &vtbUid, sizeof(vtbUid));
+          if (pVirtInfo == NULL) {
+            continue;
+          }
+          for (int32_t k = 0; k < taosArrayGetSize(pVirtInfo->tbGids); ++k) {
+            int64_t gid = *(const int64_t *)TARRAY_GET_ELEM(pVirtInfo->tbGids, k);
+            SSTriggerRealtimeGroup *pGroup = NULL;
+            code = stRealtimeContextGetOrCreateGroup(pContext, gid, pVirtInfo->vgId, &pGroup);
+            QUERY_CHECK_CODE(code, lino, _end);
+            code = stRealtimeGroupAppendCalcWalMeta(pGroup, pVirtInfo, &readerKey, &meta);
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+        }
         for (int32_t j = 0; j < TARRAY_SIZE(pOrigTableInfo->pVtbUids); j++) {
           int64_t                 vtbUid = *(int64_t *)TARRAY_GET_ELEM(pOrigTableInfo->pVtbUids, j);
           SSTriggerVirtTableInfo *pVirtTableInfo = tSimpleHashGet(pTask->pVirtTableInfos, &vtbUid, sizeof(int64_t));
@@ -35962,10 +36145,13 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
             SSTriggerRealtimeGroup *pGroup = NULL;
             code = stRealtimeContextGetOrCreateGroup(pContext, gid, pVirtTableInfo->vgId, &pGroup);
             QUERY_CHECK_CODE(code, lino, _end);
-            SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
-            SSTriggerReaderDataKey readerKey =
-                stTriggerTaskInternalReaderDataKey(pOrigTableInfo->tbSuid, pOrigTableInfo->tbUid, vgId);
-            code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, vtbUid);
+            SSTriggerWalMeta triggerMeta = meta;
+            if (!stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtTableInfo, otbUid)) {
+              ST_TASK_DLOG("Skipped non-driving WAL, virtualUid:%" PRId64 ", uid:%" PRId64 ", ver:%" PRId64,
+                           vtbUid, otbUid, triggerMeta.ver);
+              continue;
+            }
+            code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &triggerMeta, nowNs, vtbUid);
             QUERY_CHECK_CODE(code, lino, _end);
             if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) &&
                 stRealtimeGroupNeedCheck(pGroup) && !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -36884,6 +37070,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
                 ST_TASK_DLOG("skip history cutoff for retired virtual table %" PRId64, vtbUid);
                 continue;
               }
+              if (!stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtTableInfo, obtUid)) continue;
               for (int32_t k = 0; k < TARRAY_SIZE(pVirtTableInfo->tbGids); k++) {
                 int64_t  gid = *(int64_t *)TARRAY_GET_ELEM(pVirtTableInfo->tbGids, k);
                 int64_t *lastTs = tSimpleHashGet(pTask->pHistoryCutoffTime, &gid, sizeof(int64_t));
@@ -37124,6 +37311,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
                   STimeWindow range = {.skey = pGroup->oldThreshold + 1, .ekey = pGroup->newThreshold};
                   for (int32_t i = 0; i < TARRAY_SIZE(pVirtTableInfo->pTrigColRefs); i++) {
                     SSTriggerTableColRef *pRef = TARRAY_GET_ELEM(pVirtTableInfo->pTrigColRefs, i);
+                    if (!stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtTableInfo, pRef->otbUid)) {
+                      continue;
+                    }
                     ST_TASK_DLOG("virtual trigger range ref, virtualUid:%" PRId64 ", virtualGid:%" PRId64
                                  ", readerKind:%d, readerId:%" PRIu64 ", logicalUid:%" PRId64 ", vgId:%d",
                                  pVirtTableInfo->tbUid, gid, pRef->readerKey.readerKind,
@@ -37305,6 +37495,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
               ST_TASK_DLOG("skip wal trigger slice for retired virtual table %" PRId64, vtbUid);
               continue;
             }
+            if (!stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtTableInfo, otbUid)) {
+              continue;
+            }
             for (int32_t k = 0; k < TARRAY_SIZE(pVirtTableInfo->tbGids); k++) {
               int64_t virtualGid = *(int64_t *)TARRAY_GET_ELEM(pVirtTableInfo->tbGids, k);
               void   *px = tSimpleHashGet(pContext->pGroups, &virtualGid, sizeof(int64_t));
@@ -37465,8 +37658,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
           QUERY_CHECK_CODE(code, lino, _end);
           ST_TASK_DLOG("stored WAL calc slice, readerId:%" PRIu64 ", uid:%" PRId64 ", vgId:%d, rows:[%d,%d)",
                        readerKey.stableReaderId, readerKey.logicalUid, pOrigTableInfo->vgId, startIdx, endIdx);
-          for (int32_t j = 0; j < TARRAY_SIZE(pOrigTableInfo->pVtbUids); j++) {
-            int64_t                 vtbUid = *(int64_t *)TARRAY_GET_ELEM(pOrigTableInfo->pVtbUids, j);
+          SArray *pVirtUids = pGroup->pCalcWalMetas == NULL ? pOrigTableInfo->pVtbUids : pOrigTableInfo->pCalcVtbUids;
+          for (int32_t j = 0; j < taosArrayGetSize(pVirtUids); j++) {
+            int64_t                 vtbUid = *(int64_t *)TARRAY_GET_ELEM(pVirtUids, j);
             SSTriggerVirtTableInfo *pVirtTableInfo = tSimpleHashGet(pTask->pVirtTableInfos, &vtbUid, sizeof(int64_t));
             if (pVirtTableInfo == NULL) {
               ST_TASK_DLOG("skip wal calc slice for retired virtual table %" PRId64, vtbUid);
@@ -43018,6 +43212,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
             while (px != NULL) {
               SSTriggerHistoryGroup *pGroup = *(SSTriggerHistoryGroup **)px;
               bool inGroup = (tSimpleHashGet(pGroup->pTableMetas, &pGidData[i], sizeof(int64_t)) != NULL);
+              inGroup = inGroup && (!pContext->isHistory || stHistoryGroupUsesSourceTable(pTask, pGroup, pGidData[i]));
               if (inGroup && (pContext->gid == 0 || pContext->gid == pGroup->gid)) {
                 void *px2 = tSimpleHashGet(pContext->pFirstTsMap, &pGroup->gid, sizeof(int64_t));
                 if (px2 == NULL) {
@@ -44022,6 +44217,12 @@ static int32_t stRealtimeGroupInit(SSTriggerRealtimeGroup *pGroup, SSTriggerReal
   pGroup->pWalMetas = tSimpleHashInit(8, taosGetDefaultHashFunction(metaHashType));
   QUERY_CHECK_NULL(pGroup->pWalMetas, code, lino, _end, terrno);
   tSimpleHashSetFreeFp(pGroup->pWalMetas, (FDelete)taosObjListClear);
+  if (taosArrayGetSize(pTask->pTriggerSourceColIds) > 0 &&
+      BIT_FLAG_TEST_MASK(pTask->placeHolderBitmap, PLACE_HOLDER_PARTITION_ROWS)) {
+    pGroup->pCalcWalMetas = tSimpleHashInit(8, taosGetDefaultHashFunction(metaHashType));
+    QUERY_CHECK_NULL(pGroup->pCalcWalMetas, code, lino, _end, terrno);
+    tSimpleHashSetFreeFp(pGroup->pCalcWalMetas, (FDelete)taosObjListClear);
+  }
   code = taosObjListInit(&pGroup->tableUids, &pContext->tableUidPool);
   QUERY_CHECK_CODE(code, lino, _end);
   pGroup->pSeenTableUids = NULL;
@@ -44137,6 +44338,8 @@ static void stRealtimeGroupDestroy(void *ptr) {
     tSimpleHashCleanup(pGroup->pWalMetas);
     pGroup->pWalMetas = NULL;
   }
+  tSimpleHashCleanup(pGroup->pCalcWalMetas);
+  pGroup->pCalcWalMetas = NULL;
   taosObjListClear(&pGroup->tableUids);
   if (pGroup->pSeenTableUids != NULL) {
     tSimpleHashCleanup(pGroup->pSeenTableUids);
@@ -44600,6 +44803,22 @@ static void stRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
       }
     }
     pMetas = tSimpleHashIterate(pGroup->pWalMetas, pMetas, &iter);
+  }
+  if (pGroup->pCalcWalMetas != NULL && threshold != INT64_MIN) {
+    int32_t calcIter = 0;
+    SObjList *pCalcMetas = NULL;
+    while ((pCalcMetas = tSimpleHashIterate(pGroup->pCalcWalMetas, pCalcMetas, &calcIter)) != NULL) {
+      SObjListIter metaIter = {0};
+      taosObjListInitIter(pCalcMetas, &metaIter, TOBJLIST_ITER_FORWARD);
+      SSTriggerWalMeta *pMeta = NULL;
+      while ((pMeta = taosObjListIterNext(&metaIter)) != NULL) {
+        if (pMeta->ekey <= threshold) {
+          taosObjListPopObj(pCalcMetas, pMeta);
+        } else {
+          pMeta->skey = TMAX(pMeta->skey, threshold + 1);
+        }
+      }
+    }
   }
 
   taosObjListClear(&pGroup->tableUids);
@@ -46336,7 +46555,7 @@ static int32_t stRealtimeGroupNextDataBlock(SSTriggerRealtimeGroup *pGroup, SSDa
           code = stRealtimePeriodSetMerger(pContext, pGroup, vtbUid, &range);
         } else {
           code = stNewVtableMergerSetData(pContext->pCalcMerger, vtbUid, pTask->calcTsIndex, pTask->calcPkIndex, &range,
-                                          &pContext->pCalcTableUids, pInfo->pCalcColRefs, pGroup->pWalMetas,
+                                          &pContext->pCalcTableUids, pInfo->pCalcColRefs, stRealtimeGroupCalcWalMetas(pGroup),
                                           pContext->pSlices, NULL, stTriggerTaskRequiresOrderedInput(pTask));
         }
         QUERY_CHECK_CODE(code, lino, _end);
@@ -49794,6 +50013,15 @@ static int32_t stHistoryGroupAddVirtTableInfo(SSTriggerHistoryGroup *pGroup, con
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
+  if (pGroup->pContext->isHistory && taosArrayGetSize(pGroup->pContext->pTask->pTriggerSourceColIds) > 0) {
+    for (int32_t i = (int32_t)taosArrayGetSize(pInfoClone->pTrigColRefs) - 1; i >= 0; --i) {
+      SSTriggerTableColRef *pRef = TARRAY_GET_ELEM(pInfoClone->pTrigColRefs, i);
+      if (!stTriggerTaskVirtTableUsesSourceColumn(pGroup->pContext->pTask, pInfoClone, pRef->otbUid)) {
+        stTriggerTaskDestroyTableColRef(pRef);
+        taosArrayRemove(pInfoClone->pTrigColRefs, i);
+      }
+    }
+  }
   // The group owns the clone from this point, including on metadata allocation failure.
   SArray *pColRefs[] = {pInfoClone->pTrigColRefs, pInfoClone->pCalcColRefs};
   for (int32_t kind = 0; kind < 2; ++kind) {
@@ -50227,7 +50455,9 @@ static int32_t stHistoryGroupAddMetaDatas(SSTriggerHistoryGroup *pGroup, SArray 
         QUERY_CHECK_CODE(code, lino, _end);
       }
 
-      *pAdded = true;
+      if (!pContext->isHistory || stHistoryGroupUsesSourceTable(pTask, pGroup, pUids[i])) {
+        *pAdded = true;
+      }
 
       if (pTableMeta == NULL || pTableMeta->tbUid != pUids[i]) {
         pTableMeta = tSimpleHashGet(pGroup->pTableMetas, &pUids[i], sizeof(int64_t));
