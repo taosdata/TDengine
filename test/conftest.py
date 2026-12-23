@@ -1015,15 +1015,17 @@ def add_common_methods(request):
     request.cls.checkSame = checkSame
 
     # check except
-    def checkExcept(self, command):
+    def checkExcept(self, command, timeout=60):
         try:
-            code = eos.exe(command)
-            if code == 0:
-                tdLog.exit(f"Failed, not report error cmd:{command}")
-            else:
-                tdLog.info(f"Passed, report error code={code} is expect, cmd:{command}")
-        except:
-            tdLog.info(f"Passed, catch expect report error for command {command}")
+            code = eos.exe(command, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            tdLog.exit(f"Failed, command did not exit within {timeout}s, cmd:{command}")
+            return
+
+        if code == 0:
+            tdLog.exit(f"Failed, not report error cmd:{command}")
+        else:
+            tdLog.info(f"Passed, report error code={code} is expect, cmd:{command}")
 
     request.cls.checkExcept = checkExcept
     #
