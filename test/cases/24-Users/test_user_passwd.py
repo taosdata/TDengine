@@ -13,8 +13,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-from new_test_framework.utils import tdLog, tdSql, tdDnodes, tdCom, etool
-from new_test_framework.utils.eutil import build_windows_test_program
+from new_test_framework.utils import tdLog, tdSql, tdDnodes
+from new_test_framework.utils.eutil import find_built_test_program
 from pathlib import Path
 import os
 import platform
@@ -35,7 +35,7 @@ class TestPasswd:
     def test_passwd(self):
         """Password call c unit test
 
-        1. Compile script/api/passwdTest.c to passwdTest
+        1. Run the BUILD_TEST-built userOperTest helper backed by script/api/passwdTest.c
         2. Run passwdTest and check retcode is 0
         
         Since: v3.0.0.0
@@ -51,8 +51,7 @@ class TestPasswd:
         apiPath = self.apiPath()
         tdLog.info(f"api path: {apiPath}")
         if platform.system().lower() == 'windows':
-            test_program = build_windows_test_program(
-                Path(apiPath) / 'passwdTest.c', 'passwdTest', tdCom.getBuildPath())
+            test_program = find_built_test_program('userOperTest')
         elif platform.system().lower() == 'linux':
             p = subprocess.Popen(f"cd {apiPath} && make -f makefile_partial", shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             out, err = p.communicate()
