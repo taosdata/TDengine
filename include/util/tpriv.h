@@ -81,9 +81,11 @@ enum { TSDB_BUILTIN_ROLE_LIST(TSDB_BUILTIN_ROLE_SLOT) TSDB_BUILTIN_ROLE_NUM };
 
 extern const char* const __builtinRoles[TSDB_BUILTIN_ROLE_NUM];
 
+#define TSDB_WORD_ADAPTER     "adapter"
 #define TSDB_WORD_AUDIT       "audit"
 #define TSDB_WORD_BASIC       "basic"
 #define TSDB_WORD_DEBUG       "debug"
+#define TSDB_WORD_METRICS     "metrics"
 #define TSDB_WORD_PASS        "pass"
 #define TSDB_WORD_POLICY      "policy"
 #define TSDB_WORD_POLICIES    "policies"
@@ -95,7 +97,7 @@ extern const char* const __builtinRoles[TSDB_BUILTIN_ROLE_NUM];
 #define TSDB_WORD_VARIABLES   "variables"
 #define TSDB_WORD_INFORMATION "information"
 
-#define PRIV_INFO_TABLE_VERSION 7  // N.B. increase this version for any update of privInfoTable
+#define PRIV_INFO_TABLE_VERSION 8  // N.B. increase this version for any update of privInfoTable
 
 #define IS_WILDCARD_OBJ(objName) ((objName)[0] == '*' && (objName)[1] == '\0')
 #define IS_SPECIFIC_OBJ(objName) ((objName)[0] != '\0' && !IS_WILDCARD_OBJ(objName))
@@ -270,6 +272,7 @@ typedef enum {
   PRIV_GRANTS_SHOW,                   // SHOW GRANTS
   PRIV_CLUSTER_SHOW,                  // SHOW CLUSTER
   PRIV_APPS_SHOW,                     // SHOW APPS
+  PRIV_ADAPTER_METRICS_READ,          // READ ADAPTER METRICS
 
   // xnode task
   PRIV_XNODE_TASK_CREATE = 250,  // CREATE XNODE TASK
