@@ -61,13 +61,15 @@ static bool hJoinTestTakeFailure(bool* pFailure) {
 }
 #endif
 
-static SSHashObj* hJoinCreateKeyHash(size_t capacity) {
+static SSHashObj* hJoinCreateKeyHash(const SHJoinOperatorInfo* join,
+                                    size_t capacity) {
 #if defined(BUILD_TEST)
   if (hJoinTestTakeFailure(&gHJoinTestFailureHooks.failHashInitOnce)) {
     return NULL;
   }
 #endif
-  return tSimpleHashInit(capacity, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  return tSimpleHashInit(capacity, join->compactKeys ? taosCompactKeyHash
+                                                    : MurmurHash3_32);
 }
 
 bool hJoinBlkReachThreshold(SHJoinOperatorInfo* pInfo, int64_t blkRows) {
@@ -1950,8 +1952,10 @@ static void hJoinUpdateHashMemPeak(SHJoinOperatorInfo* pJoin) {
   }
 }
 
-static int32_t hJoinAddRowToHashImpl(SHJoinOperatorInfo* pJoin, SGroupData* pGroup, SHJoinTableCtx* pTable,
-                                     size_t keyLen, int32_t rowIdx) {
+static int32_t hJoinAddRowToHashImpl(SHJoinOperatorInfo* pJoin,
+                                     SGroupData* pGroup, SHJoinTableCtx* pTable,
+                                     const SCompactHashKey* key,
+                                     int32_t rowIdx) {
   SGroupData   group = {0};
   SBufRowInfo* pRow = NULL;
 
@@ -1980,13 +1984,14 @@ static int32_t hJoinAddRowToHashImpl(SHJoinOperatorInfo* pJoin, SGroupData* pGro
     pRow->keyPageId = HJOIN_INVALID_PAGE_ID;
     pRow->keyOffset = 0;
     group.rowsNum = 1;
-    code = tSimpleHashPut(pJoin->pKeyHash, pTable->keyData, keyLen, &group, sizeof(group));
+    code = tSimpleHashPut(pJoin->pKeyHash, key->data, key->len, &group,
+                          sizeof(group));
     if (code) {
       hJoinUpdateHashMemPeak(pJoin);
       taosMemoryFree(pRow);
       return code;
     }
-    pJoin->hashOwnedBytes += keyLen + sizeof(group);
+    pJoin->hashOwnedBytes += key->len + sizeof(group);
   } else {
     pRow->grpRowIdx = pGroup->rowsNum;
     pRow->next = pGroup->rows;
@@ -2037,8 +2042,10 @@ static int32_t hJoinAddRowToHash(SHJoinOperatorInfo* pJoin, size_t keyLen,
                                 int32_t rowIdx) {
   SHJoinTableCtx* pBuild = pJoin->pBuild;
 
-  SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, pBuild->keyData, keyLen);
-  int32_t code = hJoinAddRowToHashImpl(pJoin, pGroup, pBuild, keyLen, rowIdx);
+  SCompactHashKey key;
+  HJ_ERR_RET(hJoinIndexKey(pJoin, pBuild, keyLen, &key));
+  SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, key.data, key.len);
+  int32_t code = hJoinAddRowToHashImpl(pJoin, pGroup, pBuild, &key, rowIdx);
   if (code) {
     return code;
   }
@@ -2418,7 +2425,7 @@ static int32_t hJoinInitCurrentGroupHash(SHJoinOperatorInfo* pJoin) {
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
 
-  pJoin->pKeyHash = hJoinCreateKeyHash(0);
+  pJoin->pKeyHash = hJoinCreateKeyHash(pJoin, 0);
   if (pJoin->pKeyHash == NULL) {
     return terrno;
   }
@@ -3183,7 +3190,7 @@ static int32_t resetHashJoinOperState(SOperatorInfo* pOper) {
     return TSDB_CODE_SUCCESS;
   }
   size_t hashCap = pHjOper->pBuild->inputStat.inputRowNum > 0 ? (pHjOper->pBuild->inputStat.inputRowNum * 1.5) : 1024;
-  pHjOper->pKeyHash = hJoinCreateKeyHash(hashCap);
+  pHjOper->pKeyHash = hJoinCreateKeyHash(pHjOper, hashCap);
   if (pHjOper->pKeyHash == NULL) {
     return terrno;
   }
@@ -3214,6 +3221,10 @@ int32_t createHashJoinOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfDow
   pInfo->matchRangeOnly =
       pJoinNode->timeRangeTarget == HASH_JOIN_TIME_RANGE_MATCH_ONLY;
   pInfo->multiGroupJoin = pJoinNode->multiGroupJoin;
+  // FULL reconstructs unmatched build rows from the keys in this table.
+  pInfo->compactKeys = pTaskInfo->execModel == OPTR_EXEC_MODEL_BATCH &&
+                       !pInfo->multiGroupJoin && !pJoinNode->timeRangeTarget &&
+                       pJoinNode->joinType != JOIN_TYPE_FULL;
   pInfo->multiGroupPhase = HJOIN_MULTI_GROUP_BUILD;
 
   pInfo->ctx.limit = (pJoinNode->node.pLimit && ((SLimitNode*)pJoinNode->node.pLimit)->limit)
@@ -3238,7 +3249,7 @@ int32_t createHashJoinOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfDow
     HJ_ERR_JRET(hJoinInitBufPages(pInfo));
 
     size_t hashCap = pInfo->pBuild->inputStat.inputRowNum > 0 ? (pInfo->pBuild->inputStat.inputRowNum * 1.5) : 1024;
-    pInfo->pKeyHash = hJoinCreateKeyHash(hashCap);
+    pInfo->pKeyHash = hJoinCreateKeyHash(pInfo, hashCap);
     if (pInfo->pKeyHash == NULL) {
       code = terrno;
       goto _return;

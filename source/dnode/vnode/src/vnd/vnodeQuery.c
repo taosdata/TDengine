@@ -1083,7 +1083,7 @@ int32_t vnodeReadVSubtables(SReadHandle* pHandle, int64_t suid, SArray** ppRes) 
   int32_t                    refColsNum = 0;
   char                       tbFName[TSDB_TABLE_FNAME_LEN];
   SSHashObj*                 pSrcTbls = NULL;
-  SSHashObj*                 pContentDedup = NULL;
+  SHashObj*                  pContentDedup = NULL;
 
   SArray *pList = taosArrayInit(10, sizeof(uint64_t));
   QUERY_CHECK_NULL(pList, code, line, _return, terrno);
@@ -1095,7 +1095,7 @@ int32_t vnodeReadVSubtables(SReadHandle* pHandle, int64_t suid, SArray** ppRes) 
   QUERY_CHECK_NULL(*ppRes, code, line, _return, terrno);
   pSrcTbls = tSimpleHashInit(10, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
   QUERY_CHECK_NULL(pSrcTbls, code, line, _return, terrno);
-  pContentDedup = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  pContentDedup = tVctRefIndexCreate();
   QUERY_CHECK_NULL(pContentDedup, code, line, _return, terrno);
 
   for (int32_t i = 0; i < num; ++i) {
@@ -1231,29 +1231,21 @@ int32_t vnodeReadVSubtables(SReadHandle* pHandle, int64_t suid, SArray** ppRes) 
       tagIdx++;
     }
 
-    // Children over few source tables share one content block per unique
-    // ref pattern instead of carrying a private copy each.
-    SVctRefContent** ppKept = (SVctRefContent**)tSimpleHashGet(pContentDedup, pContent, (uint32_t)pContent->bufLen);
-    if (NULL != ppKept) {
-      taosMemoryFree(pContent);
-      pContent = *ppKept;
-    } else {
-      code = tSimpleHashPut(pContentDedup, pContent, (uint32_t)pContent->bufLen, &pContent, sizeof(pContent));
-      if (code) {
-        // the block is owned by no one else yet; release it on the way out
-        taosMemoryFree(pContent);
-        QUERY_CHECK_CODE(code, line, _return);
-      }
-    }
-
-    pTb = tVctRefRecordNew(mr.me.uid, tSimpleHashGetSize(pSrcTbls), refColsNum, tagRefColsNum, pContent);
+    pTb = tVctRefRecordNew(mr.me.uid, tSimpleHashGetSize(pSrcTbls), refColsNum,
+                           tagRefColsNum, pContent);
     if (NULL == pTb) {
       code = terrno;
+      taosMemoryFree(pContent);
       goto _return;
     }
 
     pTb->rversion = mr.me.colRef.version;
     QUERY_CHECK_NULL(taosArrayPush(*ppRes, &pTb), code, line, _return, terrno);
+    code = tVctRefContentDedup(pContentDedup, pTb);
+    if (code != TSDB_CODE_SUCCESS) {
+      taosArrayPop(*ppRes);
+      goto _return;
+    }
     pTb = NULL;
 
     pHandle->api.metaReaderFn.clearReader(&mr);
@@ -1267,9 +1259,10 @@ _return:
   }
 
   taosArrayDestroy(pList);
+  if (pTb != NULL) taosMemoryFree(pTb->pContent);
   taosMemoryFree(pTb);
   tSimpleHashCleanup(pSrcTbls);
-  tSimpleHashCleanup(pContentDedup);
+  taosHashCleanup(pContentDedup);
 
   if (code) {
     qError("%s failed since %s", __func__, tstrerror(code));

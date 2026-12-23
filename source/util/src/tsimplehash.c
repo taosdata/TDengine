@@ -33,7 +33,7 @@ struct SSHashObj {
   size_t          capacity;  // number of slots
   int64_t         size;      // number of elements in hash table
   _hash_fn_t      hashFp;    // hash function
-  _equal_fn_t     equalFp;   // equal function
+  size_t          payloadBytes;
   _hash_free_fn_t freeFp;    // free function
   size_t          extendedNodes;
 };
@@ -64,7 +64,7 @@ SSHashObj *tSimpleHashInit(size_t capacity, _hash_fn_t fn) {
   // the max slots is not defined by user
   pHashObj->hashFp = fn;
   pHashObj->capacity = taosHashCapacity((int32_t)capacity);
-  pHashObj->equalFp = memcmp;
+  pHashObj->payloadBytes = 0;
 
   pHashObj->freeFp = NULL;
   pHashObj->extendedNodes = 0;
@@ -124,6 +124,7 @@ static SHNode *doCreateHashNode(SSHashObj *pHashObj, const void *key,
   }
   pNewNode->next = NULL;
   pNewNode->hashVal = hashVal;
+  pHashObj->payloadBytes += keyLen + dataLen;
 
   if (data) {
     memcpy(pNewNode->data, data, dataLen);
@@ -133,6 +134,8 @@ static SHNode *doCreateHashNode(SSHashObj *pHashObj, const void *key,
 }
 
 static void freeHashNode(SSHashObj *pHashObj, SHNode *pNode) {
+  SHNodeLengths lengths = tSimpleHashNodeLengths(pNode);
+  pHashObj->payloadBytes -= (size_t)(lengths.keyLen + lengths.dataLen);
   char *allocation = (char *)pNode;
   if (tSimpleHashHasLengthPrefix(pNode->keyLen, pNode->dataLen)) {
     allocation -= sizeof(SHNodeLengths);
@@ -206,11 +209,11 @@ static int32_t tSimpleHashTableResize(SSHashObj *pHashObj) {
   return code;
 }
 
-static FORCE_INLINE bool nodeKeyMatches(SSHashObj *pHashObj, SHNode *pNode,
-                                        const void *key, size_t keyLen) {
+static FORCE_INLINE bool nodeKeyMatches(SHNode *pNode, const void *key,
+                                        size_t keyLen) {
   size_t storedLen;
   void  *stored = tSimpleHashGetKey(pNode->data, &storedLen);
-  return storedLen == keyLen && pHashObj->equalFp(stored, key, keyLen) == 0;
+  return storedLen == keyLen && memcmp(stored, key, keyLen) == 0;
 }
 
 static FORCE_INLINE SHNode *doSearchInEntryList(SSHashObj *pHashObj,
@@ -218,7 +221,7 @@ static FORCE_INLINE SHNode *doSearchInEntryList(SSHashObj *pHashObj,
                                                int32_t index) {
   SHNode *pNode = pHashObj->hashList[index];
   while (pNode) {
-    if (nodeKeyMatches(pHashObj, pNode, key, keyLen)) {
+    if (nodeKeyMatches(pNode, key, keyLen)) {
       break;
     }
     pNode = pNode->next;
@@ -254,7 +257,8 @@ static int32_t doPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
     if (dataLen > tSimpleHashNodeLengths(pNode).dataLen) {
       return TSDB_CODE_INVALID_PARA;
     }
-    memcpy(GET_SHASH_NODE_DATA(pNode), data, dataLen);
+    // Only unconditional Put replaces an existing value.
+    if (!inserted) memcpy(GET_SHASH_NODE_DATA(pNode), data, dataLen);
   }
   if (result) *result = pNode;
   return TSDB_CODE_SUCCESS;
@@ -263,6 +267,18 @@ static int32_t doPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
 int32_t tSimpleHashPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
                        const void *data, size_t dataLen) {
   return doPut(pHashObj, key, keyLen, data, dataLen, NULL, NULL);
+}
+
+int32_t tSimpleHashGetOrPut(SSHashObj *hash, const void *key, size_t keyLen,
+                            const void *data, size_t dataLen, void **storedData,
+                            bool *inserted) {
+  if (!storedData || !inserted || !data || !dataLen) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SHNode *node = NULL;
+  int32_t code = doPut(hash, key, keyLen, data, dataLen, &node, inserted);
+  if (code == TSDB_CODE_SUCCESS) *storedData = node->data;
+  return code;
 }
 
 int32_t tSimpleHashGetOrPutKey(SSHashObj *pHashObj, const void *key,
@@ -315,7 +331,7 @@ int32_t tSimpleHashRemove(SSHashObj *pHashObj, const void *key, size_t keyLen) {
   SHNode *pNode = pHashObj->hashList[slot];
   SHNode *pPrev = NULL;
   while (pNode) {
-    if (nodeKeyMatches(pHashObj, pNode, key, keyLen)) {
+    if (nodeKeyMatches(pNode, key, keyLen)) {
       if (!pPrev) {
         pHashObj->hashList[slot] = pNode->next;
       } else {
@@ -346,7 +362,7 @@ int32_t tSimpleHashIterateRemove(SSHashObj *pHashObj, const void *key, size_t ke
   SHNode *pNode = pHashObj->hashList[slot];
   SHNode *pPrev = NULL;
   while (pNode) {
-    if (nodeKeyMatches(pHashObj, pNode, key, keyLen)) {
+    if (nodeKeyMatches(pNode, key, keyLen)) {
       if (!pPrev) {
         pHashObj->hashList[slot] = pNode->next;
       } else {
@@ -410,6 +426,10 @@ size_t tSimpleHashGetMemSize(const SSHashObj *pHashObj) {
   return sizeof(SSHashObj) + pHashObj->capacity * sizeof(void *) +
          sizeof(SHNode) * pHashObj->size +
          sizeof(SHNodeLengths) * pHashObj->extendedNodes;
+}
+
+size_t tSimpleHashGetPayloadSize(const SSHashObj *pHashObj) {
+  return pHashObj ? pHashObj->payloadBytes : 0;
 }
 
 void *tSimpleHashIterate(const SSHashObj *pHashObj, void *data, int32_t *iter) {

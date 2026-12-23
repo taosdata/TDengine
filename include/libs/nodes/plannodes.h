@@ -195,6 +195,7 @@ typedef struct SScanLogicNode {
   SArray*            pTsmaTargetTbVgInfo;
   SArray*            pTsmaTargetTbInfo;
   SNodeList*         pGroupTags;
+  SNodeList*         pEmptyGroupTags;
   bool               groupSort;
   int8_t             cacheLastMode;
   bool               hasNormalCols;  // neither tag column nor primary key tag column
@@ -365,6 +366,8 @@ typedef struct SAggLogicNode {
   bool       hasLast;
   bool       hasTimeLineFunc;
   bool       onlyHasKeepOrderFunc;
+  // Without group keys, the scan groups by tag. With keys, its input
+  // already identifies the outer partition across aggregation stages.
   bool       hasGroupKeyOptimized;
   bool       isGroupTb;
   bool       isPartTb;  // true if partition keys has tbname
@@ -991,6 +994,7 @@ typedef struct STableScanPhysiNode {
   int8_t         igCheckUpdate;
   bool           filesetDelimited;
   bool           needCountEmptyTable;
+  SNodeList*     pEmptyGroupTags;  // Inner keys for empty tag groups only.
   bool           paraTablesSort;
   bool           smallDataTsSort;
   bool           twoPassRescanSource;  // vtable two-pass: qworker keeps task/sink/reader alive for phase-2 rescan
@@ -1304,6 +1308,7 @@ typedef struct SAggPhysiNode {
   SNodeList* pGroupKeys;
   SNodeList* pAggFuncs;
   bool       mergeDataBlock;
+  // See SAggLogicNode.hasGroupKeyOptimized.
   bool       groupKeyOptimized;
   bool       hasCountLikeFunc;
   bool       hasMixedDistinct;    // true when AGG has 2 children: child[0]=non-distinct, child[1]=distinct

@@ -4102,6 +4102,7 @@ enum {
   PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS,
   PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS,
   PHY_TABLE_SCAN_CODE_ALIGN_RANGE,
+  PHY_TABLE_SCAN_CODE_EMPTY_GROUP_TAGS,
 };
 
 static int32_t alignScanRangeToMsg(const void* obj, STlvEncoder* encoder) {
@@ -4238,6 +4239,10 @@ static int32_t physiTableScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) 
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_GROUP_TAGS, nodeListToMsg, pNode->pGroupTags);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->pEmptyGroupTags) {
+    code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_EMPTY_GROUP_TAGS,
+                        nodeListToMsg, pNode->pEmptyGroupTags);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_TAGS, nodeListToMsg, pNode->pTags);
@@ -4397,6 +4402,9 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_TABLE_SCAN_CODE_DYN_SCAN_FUNCS:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pDynamicScanFuncs);
+        break;
+      case PHY_TABLE_SCAN_CODE_EMPTY_GROUP_TAGS:
+        code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pEmptyGroupTags);
         break;
       case PHY_TABLE_SCAN_CODE_GROUP_TAGS:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pGroupTags);

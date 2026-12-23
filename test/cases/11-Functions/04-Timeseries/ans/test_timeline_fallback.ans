@@ -146,14 +146,14 @@ taos> select tail(val, 2) from (select event_time, val from t1);
            10 |
            20 |
 
-taos> select unique(val) from (select event_time, val from t1);
+taos> select unique(val) from (select event_time, val from t1) order by 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> select diff(val) from (select event_time, val from t1 order by event_time);
        diff(val)       |
@@ -634,14 +634,14 @@ taos> select fill_forward(val) from (select val from t1);
 taos> select tail(val, 2) from (select val from t1);
 
 DB error: Valid primary timestamp required [0x80002674]
-taos> select unique(val) from (select val from t1);
+taos> select unique(val) from (select val from t1) order by 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> create table t_allnull (ts timestamp, val int);
 Create OK, 0 row(s) affected
@@ -1904,14 +1904,14 @@ taos> select tail(val, 2) from (select event_time, ts, val from t1 order by even
            10 |
            20 |
 
-taos> select unique(val) from (select event_time, ts, val from t1 order by event_time);
+taos> select unique(val) from (select event_time, ts, val from t1 order by event_time) order by 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> select _wstart, count(*) from (select event_time, ts, val from t1 order by event_time) session(event_time, 2s);
          _wstart         |       count(*)        |

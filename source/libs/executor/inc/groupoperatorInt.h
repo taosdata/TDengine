@@ -15,10 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-// Internals of the partition operator, shared with the BUILD_TEST
-// scaffolding in groupoperatorTest.c. Nothing outside those two files may
-// include this header: these types and functions are implementation detail
-// and change with the operator.
+// Partition operator internals. Only groupoperator.c and its BUILD_TEST
+// scaffolding and fixtures may use this header.
 
 #ifndef _TD_EXECUTOR_GROUPOPERATOR_INT_H_
 #define _TD_EXECUTOR_GROUPOPERATOR_INT_H_
@@ -52,6 +50,7 @@ typedef struct SPartitionFragment {
 } SPartitionFragment;
 
 typedef struct SPartitionSpillBucket SPartitionSpillBucket;
+typedef struct SPartitionOutputKey SPartitionOutputKey;
 
 enum {
   PARTITION_MAX_PAGE_CLASSES = 6,
@@ -73,11 +72,11 @@ typedef struct SPartitionPageClass {
 
 typedef struct SPartitionDataInfo {
   uint64_t groupId;
-  int64_t  numOfRows;
+  SPartitionOutputKey* pKey;   // moved to the first fragment on spill
   SArray*  pPageList;
   SArray*  blockForNotLoaded;   // SSDataBlock that data is not loaded
   int32_t  offsetForNotLoaded;  // read offset into blockForNotLoaded
-  int64_t  residentRows;        // in-memory rows; excludes spilled fragments
+  int64_t  residentRows;        // rows in pages, or key-only rows to emit
   SArray*  fragments;           // SPartitionFragment entries in spill order
   SPartitionSpillBucket* pSpillBucket;
   struct SPartitionDataInfo* pSpillPrev;
@@ -118,6 +117,7 @@ typedef struct SPartitionSpillStat {
   int64_t spillBytes;
   int64_t loadBytes;
   int64_t peakResidentBytes;  // metric: high-water mark of residentBytes
+  int64_t peakResidentKeyBytes;
   int64_t growCount[PARTITION_MAX_PAGE_CLASSES];  // metric: page-grow
                                                   // count per target class
   int32_t forcedCurrentSpills;  // metric: spills forced by OOM on write
@@ -132,6 +132,11 @@ typedef enum EPartitionPhaseState {
   PARTITION_PHASE_DONE,
 } EPartitionPhaseState;
 
+typedef struct SPartitionKeySlot {
+  int32_t group;
+  int32_t output;
+} SPartitionKeySlot;
+
 typedef struct SPartitionOperatorInfo {
   SOptrBasicInfo binfo;
   SArray*        pGroupCols;
@@ -140,6 +145,15 @@ typedef struct SPartitionOperatorInfo {
   int32_t        groupKeyLen;       // total group by column width
   SHashObj*      pGroupSet;         // locates the result object per group
   SPartitionDataInfo* pLastGroupInfo;  // group used by previous input row
+
+  // Optional split projection. pKeyBlock contains one row of values for
+  // the current partition. Page and key slots map back to binfo.pRes.
+  SSDataBlock* pKeyBlock;
+  SSDataBlock* pPageBlock;
+  int32_t*     pPageSlots;
+  SPartitionKeySlot* pKeySlots;
+  int32_t      numPageExprs;
+  int64_t      residentKeyBytes;
 
   // Class 0 is the initial page pool for every group. A full page can grow
   // only into a later class with strictly greater row capacity. Only the
@@ -178,7 +192,7 @@ typedef struct SPartitionOperatorInfo {
 
   int32_t      numResidentPages;  // pages held by all groups, any class
   int64_t      residentBytes;     // bytes held by those pages; drives spilling
-  int64_t      memBudgetBytes;    // shared limit across all page classes
+  int64_t      memBudgetBytes;    // shared by page classes and projected keys
   SPartitionSpillBucket* pSpillBucketHead;
   SPartitionSpillBucket* pSpillBucketTail;
   SPartitionSpillInfo spill;
@@ -261,6 +275,7 @@ void partitionSpillTestResetIoCalls(void);
 void partitionSpillTestGetIoCalls(int32_t* pWriteCalls, int32_t* pReadCalls);
 void partitionSpillTestSetWriteBatchLimit(int32_t writeBatchLimit);
 void partitionTestSetPrepareOutputFailure(int32_t code);
+void partitionTestSetKeyEncodeFailure(int32_t code);
 void partitionTestSetPageAllocationFailure(int32_t code);
 void partitionTestSetSpillReadFailure(int32_t code);
 void partitionTestSetSpillCryptFailure(int32_t code);

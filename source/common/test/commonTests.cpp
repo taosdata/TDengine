@@ -1941,6 +1941,108 @@ TEST(testCase, blockDataFromBufPage_validates_length_of_skipped_fixed_column) {
   EXPECT_EQ(decoded->info.rows, 0);
 }
 
+TEST(testCase, blockDataTrimSharedOffsets) {
+  DataBlockGuard src;
+  DataBlockGuard dst;
+  ASSERT_EQ(createDataBlock(src.put()), TSDB_CODE_SUCCESS);
+  auto info = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  ASSERT_EQ(blockDataAppendColInfo(src.get(), &info), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(src.get(), 4), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(createOneDataBlock(src.get(), false, dst.put()), TSDB_CODE_SUCCESS);
+  SColumnInfoData* in = nullptr;
+  SColumnInfoData* out = nullptr;
+  ASSERT_EQ(bdGetColumnInfoData(src.get(), 0, &in), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(bdGetColumnInfoData(dst.get(), 0, &out), TSDB_CODE_SUCCESS);
+  char a[16] = {};
+  char b[16] = {};
+  STR_TO_VARSTR(a, "first")
+  STR_TO_VARSTR(b, "second")
+  ASSERT_EQ(colDataCopyNItems(in, 0, a, 2, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataCopyNItems(in, 2, b, 2, false), TSDB_CODE_SUCCESS);
+  src->info.rows = 4;
+
+  blockDataKeepFirstNRows(src.get(), 3);
+  ASSERT_EQ(in->varmeta.length, varDataTLen(a) + varDataTLen(b));
+  EXPECT_EQ(in->varmeta.offset[3], 0);
+  ASSERT_EQ(blockDataMerge(dst.get(), src.get()), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(out->reassigned);
+  EXPECT_EQ(getVarRow(out, 2), "second");
+
+  blockDataShrinkNRows(dst.get(), 2);
+  EXPECT_EQ(dst->info.rows, 1);
+  ASSERT_EQ(out->varmeta.length, varDataTLen(a));
+  EXPECT_EQ(colDataGetLength(out, 1), varDataTLen(a));
+  EXPECT_EQ(getVarRow(out, 0), "first");
+  blockDataCleanup(src.get());
+  setVarRow(in, 0, "last");
+  src->info.rows = 1;
+  ASSERT_EQ(blockDataMerge(dst.get(), src.get()), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(out->reassigned);
+  EXPECT_EQ(getVarRow(out, 0), "first");
+  EXPECT_EQ(getVarRow(out, 1), "last");
+}
+
+TEST(testCase, blockDataShrinkNullBoundary) {
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  auto var = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  auto fixed = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 2);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &var), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &fixed), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), 5), TSDB_CODE_SUCCESS);
+  // An unmaterialized column has no offsets to clear.
+  auto unused = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 3);
+  unused.info.noData = true;
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &unused), TSDB_CODE_SUCCESS);
+  SColumnInfoData* text = nullptr;
+  SColumnInfoData* number = nullptr;
+  ASSERT_EQ(bdGetColumnInfoData(block.get(), 0, &text), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(bdGetColumnInfoData(block.get(), 1, &number), TSDB_CODE_SUCCESS);
+  colDataSetNItemsNull(number, 0, 5);
+  colDataSetNItemsNull(text, 0, 2);
+  setVarRow(text, 2, "abc");
+  setVarRow(text, 3, nullptr);
+  setVarRow(text, 4, "tail");
+  block->info.rows = 5;
+
+  blockDataShrinkNRows(block.get(), 2);
+  EXPECT_EQ(text->varmeta.length, VARSTR_HEADER_SIZE + 3);
+  EXPECT_EQ(getVarRow(text, 2), "abc");
+  EXPECT_TRUE(colDataIsNull_s(number, 2));
+  EXPECT_FALSE(colDataIsNull_s(number, 3));
+  EXPECT_EQ(text->varmeta.offset[4], 0);
+  blockDataKeepFirstNRows(block.get(), 1);
+  EXPECT_EQ(text->varmeta.length, 0);
+  EXPECT_TRUE(colDataIsNull_s(text, 0));
+}
+
+TEST(testCase, blockDataTrimPrefixWithAndWithoutPayload) {
+  DataBlockGuard block;
+  ASSERT_EQ(createDataBlock(block.put()), TSDB_CODE_SUCCESS);
+  auto info = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &info), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), 3), TSDB_CODE_SUCCESS);
+  SColumnInfoData* col = nullptr;
+  ASSERT_EQ(bdGetColumnInfoData(block.get(), 0, &col), TSDB_CODE_SUCCESS);
+  setVarRow(col, 0, "skip");
+  setVarRow(col, 1, "keep");
+  setVarRow(col, 2, nullptr);
+  block->info.rows = 3;
+  ASSERT_EQ(blockDataTrimFirstRows(block.get(), 1), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(col->reassigned);
+  EXPECT_EQ(getVarRow(col, 0), "keep");
+  EXPECT_TRUE(colDataIsNull_s(col, 1));
+  EXPECT_EQ(col->varmeta.offset[2], 0);
+  EXPECT_EQ(colDataGetLength(col, 2), VARSTR_HEADER_SIZE + 4);
+
+  blockDataCleanup(block.get());
+  colDataSetNItemsNull(col, 0, 3);
+  block->info.rows = 3;
+  ASSERT_EQ(blockDataTrimFirstRows(block.get(), 1), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(col->reassigned);
+  EXPECT_TRUE(colDataIsNull_s(col, 0));
+}
+
 TEST(testCase, DatablockReassignedVarColumn_test) {
   SSDataBlock* src = NULL;
   SSDataBlock* dst = NULL;

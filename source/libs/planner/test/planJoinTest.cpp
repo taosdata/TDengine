@@ -3205,6 +3205,25 @@ TEST_F(PlanJoinTest, BroadcastScalarPlaceholderFamilies) {
   }
 }
 
+TEST_F(PlanJoinTest, BroadcastExcludesOffsetAndPartitionedInput) {
+  useDb("root", "stream_streamdb");
+  const string query =
+      "create stream stream_streamdb.s_broadcast interval(1s) sliding(1s) "
+      "from stream_triggerdb.st1 partition by tbname into "
+      "stream_outdb.stream_out as select ts, c2, _tgrpid "
+      "from stream_querydb.stream_t2";
+  runCreateStream(query);
+  ASSERT_TRUE(planContains("\"ExtWinInputMode\":\"1\""));
+
+  for (const char* suffix : {" offset 1", " limit 1 offset 1",
+                             " partition by c2",
+                             " partition by c2 limit 1 offset 1"}) {
+    SCOPED_TRACE(suffix);
+    runCreateStream(query + suffix);
+    EXPECT_FALSE(planContains("\"ExtWinInputMode\":\"1\""));
+  }
+}
+
 TEST_F(PlanJoinTest, BroadcastTriggerTimePlaceholders) {
   useDb("root", "stream_streamdb");
   runCreateStream(

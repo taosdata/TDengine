@@ -30,6 +30,13 @@
 #include "hashjoin.h"
 
 
+static int32_t hJoinProbeKey(SHJoinOperatorInfo* join, size_t len,
+                             SGroupData** group) {
+  SCompactHashKey key;
+  HJ_ERR_RET(hJoinIndexKey(join, join->pProbe, len, &key));
+  *group = tSimpleHashGet(join->pKeyHash, key.data, key.len);
+  return TSDB_CODE_SUCCESS;
+}
 
 int32_t hInnerJoinDo(struct SOperatorInfo* pOperator) {
   SHJoinOperatorInfo* pJoin = pOperator->info;
@@ -60,7 +67,8 @@ int32_t hInnerJoinDo(struct SOperatorInfo* pOperator) {
       continue;
     }
     
-    SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, pProbe->keyData, bufLen);
+    SGroupData* pGroup = NULL;
+    HJ_ERR_RET(hJoinProbeKey(pJoin, bufLen, &pGroup));
 /*
     size_t keySize = 0;
     int32_t* pKey = tSimpleHashGetKey(pGroup, &keySize);
@@ -136,7 +144,8 @@ int32_t hSemiJoinDo(struct SOperatorInfo* pOperator) {
       continue;
     }
 
-    SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, pProbe->keyData, bufLen);
+    SGroupData* pGroup = NULL;
+    HJ_ERR_RET(hJoinProbeKey(pJoin, bufLen, &pGroup));
     if (NULL == pGroup) {
       continue;
     }
@@ -215,7 +224,8 @@ int32_t hAntiJoinDo(struct SOperatorInfo* pOperator) {
       bool nullKey = false;
       HJ_ERR_RET(hJoinCopyKeyColsDataToBuf(pProbe, pCtx->probeStartIdx, &bufLen, &nullKey));
       if (!nullKey) {
-        SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, pProbe->keyData, bufLen);
+        SGroupData* pGroup = NULL;
+        HJ_ERR_RET(hJoinProbeKey(pJoin, bufLen, &pGroup));
         if (pGroup != NULL) {
           matched = true;
           if (pJoin->pPreFilter != NULL) {
@@ -360,7 +370,8 @@ int32_t hFullJoinHandleSeqProbeRows(struct SOperatorInfo* pOperator, SHJoinOpera
       continue;
     }
 
-    SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, pProbe->keyData, bufLen);
+    SGroupData* pGroup = NULL;
+    HJ_ERR_RET(hJoinProbeKey(pJoin, bufLen, &pGroup));
     if (NULL == pGroup) {
       HJ_ERR_RET(hJoinCopyNMatchRowsToBlock(pJoin, pJoin->finBlk, pCtx->probeStartIdx, 1));
       if (hJoinBlkReachThreshold(pJoin, pJoin->finBlk->info.rows)) {
@@ -469,7 +480,8 @@ int32_t hFullJoinHandleProbeRows(struct SOperatorInfo* pOperator, SHJoinOperator
       continue;
     }
 
-    SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, pProbe->keyData, bufLen);
+    SGroupData* pGroup = NULL;
+    HJ_ERR_RET(hJoinProbeKey(pJoin, bufLen, &pGroup));
     if (NULL == pGroup) {
       HJ_ERR_RET(hJoinCopyNMatchRowsToBlock(pJoin, pJoin->finBlk, pCtx->probeStartIdx, 1));
       if (hJoinBlkReachThreshold(pJoin, pJoin->finBlk->info.rows)) {
@@ -623,7 +635,8 @@ int32_t hLeftJoinHandleSeqProbeRows(struct SOperatorInfo* pOperator, SHJoinOpera
       continue;
     }
     
-    SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, pProbe->keyData, bufLen);
+    SGroupData* pGroup = NULL;
+    HJ_ERR_RET(hJoinProbeKey(pJoin, bufLen, &pGroup));
 /*
     size_t keySize = 0;
     int32_t* pKey = tSimpleHashGetKey(pGroup, &keySize);
@@ -737,7 +750,8 @@ int32_t hLeftJoinHandleProbeRows(struct SOperatorInfo* pOperator, SHJoinOperator
       continue;
     }
     
-    SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, pProbe->keyData, bufLen);
+    SGroupData* pGroup = NULL;
+    HJ_ERR_RET(hJoinProbeKey(pJoin, bufLen, &pGroup));
 /*
     size_t keySize = 0;
     int32_t* pKey = tSimpleHashGetKey(pGroup, &keySize);

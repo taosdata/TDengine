@@ -7653,6 +7653,69 @@ TEST(td_msg_test, vsubtables_rsp_decoder_rejects_truncated_tagref_section) {
   tDestroySVSubTablesRsp(&decoded);
 }
 
+TEST(td_msg_test, vsubtables_index_borrows_contents_across_resize) {
+  constexpr int kPatterns = 96;
+  SVSubTablesRsp rsp = {};
+  rsp.pTables = taosArrayInit(2 * kPatterns, sizeof(SVCTableRefCols*));
+  ASSERT_NE(nullptr, rsp.pTables);
+  auto* index = tVctRefIndexCreate();
+  ASSERT_NE(nullptr, index);
+  const std::string prefix(TSDB_TABLE_NAME_LEN - 4, 'x');
+  for (int i = 0; i < 2 * kPatterns; ++i) {
+    auto name = prefix + std::to_string(i % kPatterns);
+    auto ref = makeSubTableRef(2, "db0", name.c_str(), "c0", nullptr);
+    auto* tb = tBuildSVCTableRefCols(1000 + i, 1, &ref, 1, nullptr, 0);
+    ASSERT_NE(nullptr, tb);
+    ASSERT_NE(nullptr, taosArrayPush(rsp.pTables, &tb));
+    auto* first = static_cast<SVCTableRefCols*>(
+        taosArrayGetP(rsp.pTables, i % kPatterns));
+    if (i >= kPatterns) EXPECT_NE(first->pContent, tb->pContent);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tVctRefContentDedup(index, tb));
+    EXPECT_EQ(first->pContent, tb->pContent);
+  }
+  EXPECT_EQ(kPatterns, taosHashGetSize(index));
+  void* it = nullptr;
+  while ((it = taosHashIterate(index, it)) != nullptr) {
+    size_t len = 0;
+    (void)taosHashGetKey(it, &len);
+    EXPECT_EQ(sizeof(SVctRefContent*), len);
+    EXPECT_EQ(0, taosHashGetValueSize(it));
+  }
+  taosHashCleanup(index);
+
+  for (int i = 0; i < 2 * kPatterns; ++i) {
+    auto* tb = static_cast<SVCTableRefCols*>(taosArrayGetP(rsp.pTables, i));
+    SRefColInfo back = {};
+    vctRefColToInfo(tb, vctColRefAt(tb, 0), &back);
+    EXPECT_EQ(prefix + std::to_string(i % kPatterns), back.refTableName);
+  }
+  tDestroySVSubTablesRsp(&rsp);
+}
+
+static int32_t failVctRefPut(SHashObj*, const void*, size_t, const void*,
+                             size_t) {
+  return TSDB_CODE_OUT_OF_MEMORY;
+}
+
+TEST(td_msg_test, vsubtables_index_failed_insert_keeps_private_block) {
+  auto* index = tVctRefIndexCreate();
+  ASSERT_NE(nullptr, index);
+  SVCTableRefCols table = {};
+  auto* content = tVctRefContentAlloc(1, 0, 0);
+  ASSERT_NE(nullptr, content);
+  table.pContent = content;
+  Stub stub;
+  stub.set(taosHashPut, failVctRefPut);
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, tVctRefContentDedup(index, &table));
+  stub.reset(taosHashPut);
+  EXPECT_EQ(content, table.pContent);
+  EXPECT_EQ(0, taosHashGetSize(index));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tVctRefContentDedup(index, &table));
+  EXPECT_EQ(1, taosHashGetSize(index));
+  taosHashCleanup(index);
+  taosMemoryFree(table.pContent);
+}
+
 // Children sharing the same ref pattern must decode onto one shared content
 // block: N children over few source tables cost O(N) small records plus one
 // content block, not N copies of the ref payload.
