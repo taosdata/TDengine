@@ -1824,8 +1824,11 @@ nested_window_leaf(A) ::= trigger_type(B) AS table_alias(C).                    
 trigger_type(A) ::= SESSION NK_LP column_reference(B) NK_COMMA interval_sliding_duration_literal(C) NK_RP.                  { A = createSessionWindowNode(pCxt, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)); }
 trigger_type(A) ::= STATE_WINDOW NK_LP state_window_expr_list(B) NK_RP state_window_opt(C) true_for_opt(D).                 { A = createStateWindowNode(pCxt, B, C, D); }
 trigger_type(A) ::= INTERVAL NK_LP interval_sliding_duration_literal(B) NK_RP.                                              { A = createIntervalWindowNode(pCxt, releaseRawExprNode(pCxt, B), NULL, NULL, NULL); }
+trigger_type(A) ::= INTERVAL NK_LP interval_sliding_duration_literal(B) NK_COMMA column_name_list(C) NK_RP.                { A = setIntervalWindowSourceCols(pCxt, createIntervalWindowNode(pCxt, releaseRawExprNode(pCxt, B), NULL, NULL, NULL), C); }
 trigger_type(A) ::= INTERVAL NK_LP interval_sliding_duration_literal(B)
                     NK_COMMA interval_sliding_duration_literal(C) NK_RP.                                                    { A = createIntervalWindowNode(pCxt, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C), NULL, NULL); }
+trigger_type(A) ::= INTERVAL NK_LP interval_sliding_duration_literal(B)
+                    NK_COMMA interval_sliding_duration_literal(C) NK_COMMA column_name_list(D) NK_RP.                    { A = setIntervalWindowSourceCols(pCxt, createIntervalWindowNode(pCxt, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C), NULL, NULL), D); }
 trigger_type(A) ::= interval_opt(B) SLIDING NK_LP sliding_expr(C) NK_RP.                                                    { A = createIntervalWindowNodeExt(pCxt, B, C); }
 trigger_type(A) ::= EVENT_WINDOW NK_LP START WITH event_start_item(B) END WITH search_condition(C) NK_RP true_for_opt(D).   { A = createEventWindowNode(pCxt, B, C, D); }
 trigger_type(A) ::= EVENT_WINDOW NK_LP START WITH event_start_item(B) NK_RP true_for_opt(D).                               { A = createEventWindowNode(pCxt, B, NULL, D); }
@@ -1849,11 +1852,16 @@ event_leaf_true_for_opt(A) ::= TRUE_FOR NK_LP true_for_limit_expr(B) NK_RP.     
 
 interval_opt(A) ::= .                                                                                                       { A = NULL; }
 interval_opt(A) ::= INTERVAL NK_LP interval_sliding_duration_literal(C) NK_RP.                                              { A = createIntervalWindowNode(pCxt, releaseRawExprNode(pCxt, C), NULL, NULL, NULL); }
+interval_opt(A) ::= INTERVAL NK_LP interval_sliding_duration_literal(C) NK_COMMA column_name_list(D) NK_RP.                { A = setIntervalWindowSourceCols(pCxt, createIntervalWindowNode(pCxt, releaseRawExprNode(pCxt, C), NULL, NULL, NULL), D); }
 interval_opt(A) ::= INTERVAL NK_LP interval_sliding_duration_literal(C)
                     NK_COMMA interval_sliding_duration_literal(D) NK_RP.                                                    { A = createIntervalWindowNode(pCxt, releaseRawExprNode(pCxt, C), releaseRawExprNode(pCxt, D), NULL, NULL); }
+interval_opt(A) ::= INTERVAL NK_LP interval_sliding_duration_literal(C)
+                    NK_COMMA interval_sliding_duration_literal(D) NK_COMMA column_name_list(E) NK_RP.                    { A = setIntervalWindowSourceCols(pCxt, createIntervalWindowNode(pCxt, releaseRawExprNode(pCxt, C), releaseRawExprNode(pCxt, D), NULL, NULL), E); }
 
 sliding_expr(A) ::= interval_sliding_duration_literal(B).                                                                   { A = createSlidingWindowNode(pCxt, releaseRawExprNode(pCxt, B), NULL); }
 sliding_expr(A) ::= interval_sliding_duration_literal(B) NK_COMMA interval_sliding_duration_literal(C).                     { A = createSlidingWindowNode(pCxt, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)); }
+sliding_expr(A) ::= interval_sliding_duration_literal(B) NK_COMMA column_name_list(C).                                      { A = setSlidingWindowSourceCols(pCxt, createSlidingWindowNode(pCxt, releaseRawExprNode(pCxt, B), NULL), C); }
+sliding_expr(A) ::= interval_sliding_duration_literal(B) NK_COMMA interval_sliding_duration_literal(C) NK_COMMA column_name_list(D). { A = setSlidingWindowSourceCols(pCxt, createSlidingWindowNode(pCxt, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)), D); }
 
 %type sliding_val_opt                                                             { SToken }
 %destructor sliding_val_opt                                                       { }

@@ -586,7 +586,7 @@ bool    tsDisableStream = false;
 int32_t tsStreamBufferSize = 0;       // MB
 int32_t tsStreamTriggerMaxPendingParams = 1 * 1024 * 1024;
 int32_t tsStreamTimeAlignCalcMaxWindows = 512;
-bool    tsStreamTimeAlignBatchExec = false;
+bool    tsStreamTimeAlignBatchExec = true;
 int32_t tsStreamTriggerMaxMetas = 32768;              // per realtime context; 0 = unlimited
 int32_t tsStreamTriggerMetaPoolIdleTtlMs = 10000;     // empty meta pool idle TTL before shrinking to min
 int32_t tsStreamRestartReplayVersions = -1;            // -1: disabled; >=0: max WAL versions replayed before savedVer

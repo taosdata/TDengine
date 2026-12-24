@@ -481,7 +481,7 @@ int32_t  qStreamOperatorReleaseState(qTaskInfo_t tInfo);
 int32_t  qStreamOperatorReloadState(qTaskInfo_t tInfo);
 int32_t  streamCollectExprsForReplace(qTaskInfo_t tInfo, SArray* pExprs);
 int32_t  streamClearStatesForOperators(qTaskInfo_t tInfo);
-#define STREAM_TIME_ALIGN_BATCH_MAX_SPAN_MS 60000
+#define STREAM_TIME_ALIGN_BATCH_MAX_GAP_MS 60000
 bool     qStreamTimeAlignBatchSupported(qTaskInfo_t tInfo);
 int32_t  qStreamTimeAlignBatchBegin(qTaskInfo_t tInfo, int32_t firstWinIdx, int32_t endWinIdxExclusive);
 int32_t  qStreamTimeAlignBatchAdvance(qTaskInfo_t tInfo, int32_t nextWinIdx);

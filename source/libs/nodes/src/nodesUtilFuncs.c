@@ -2295,6 +2295,7 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyNode(pInterval->pOffset);
       nodesDestroyNode(pInterval->pSliding);
       nodesDestroyNode(pInterval->pSOffset);
+      nodesDestroyList(pInterval->pSourceCols);
       nodesDestroyNode(pInterval->pFill);
       break;
     }
@@ -2302,6 +2303,7 @@ void nodesDestroyNode(SNode* pNode) {
       SSlidingWindowNode* pSliding = (SSlidingWindowNode*)pNode;
       nodesDestroyNode(pSliding->pSlidingVal);
       nodesDestroyNode(pSliding->pOffset);
+      nodesDestroyList(pSliding->pSourceCols);
       break;
     }
     case QUERY_NODE_PERIOD_WINDOW: {

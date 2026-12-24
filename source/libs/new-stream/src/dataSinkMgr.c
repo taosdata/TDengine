@@ -2275,8 +2275,6 @@ int32_t getNextStreamDataCache(void** pIter, SSDataBlock** ppBlock) {
         if (*ppBlk != NULL) {
           *ppBlock = *ppBlk;
           *ppBlk = NULL;  // clear the block to avoid double free
-
-          goto _end;
         } else {
           code = TSDB_CODE_STREAM_INTERNAL_ERROR;
           stError("getNextStreamDataCache failed, groupId: %" PRId64 " start:%" PRId64 " end:%" PRId64

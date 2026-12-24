@@ -318,6 +318,7 @@ class ParserTestBaseImpl {
     pCxt->msgLen = stmtEnv_.msgBuf_.max_size();
     pCxt->async = async;
     pCxt->svrVer = "3.0.0.0";
+    pCxt->streamTriggerSourceCols = true;
     pCxt->pCatalog = (SCatalog*)&g_dummyCatalog;  // non-NULL dummy catalog for privilege checks
     // Non-NULL transporter so that normal/virtual-normal table RENAME COLUMN /
     // RENAME TAG reaches the (stubbed) catalogChkColRefByPriv mnode round trip

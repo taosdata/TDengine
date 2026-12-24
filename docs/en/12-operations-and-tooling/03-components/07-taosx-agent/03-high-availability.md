@@ -6,7 +6,7 @@ toc_max_heading_level: 4
 
 ## Overview
 
-taosX-Agent supports two high-availability deployments. A single Agent can connect to several taosX instances so tasks can move when a taosX instance fails. For OPC UA point collection, you can also [configure two Agents in hot standby](#opc-ua-agent-hot-standby) so the other Agent can take over when the current writer fails.
+taosX-Agent supports two high-availability deployments. A single Agent can connect to several taosX instances so tasks can move when a taosX instance fails. For OPC UA or OPC DA point collection, you can also [configure two Agents in hot standby](#opc-ua-agent-hot-standby) so the other Agent can take over when the current writer fails.
 
 One taosX-Agent can connect to multiple taosX instances at the same time. Each taosX instance in the cluster is registered as an xnode, and xnoded schedules a task that collects through this Agent onto one of those taosX instances. When a taosX instance stops, the task moves to another taosX instance that the same Agent is connected to and continues collecting. The task configuration does not need to change.
 
@@ -35,7 +35,7 @@ graph LR
 - When creating a collection task, select this Agent (choose it from the **Agent** drop-down in taosExplorer, or set the Agent ID with `VIA` in SQL).
 
 :::warning
-Deploying two Agents alone does not enable failover. A regular task stays bound to its selected Agent. To switch between Agents, connect both to the same taosX instance and configure hot standby on the same OPC UA point collection task.
+Deploying two Agents alone does not enable failover. A regular task stays bound to its selected Agent. To switch between Agents, connect both to the same taosX instance and configure hot standby on the same OPC UA or OPC DA point collection task.
 :::
 
 ## Configuration
@@ -88,16 +88,16 @@ Keep the following in mind:
 - Failover does not guarantee that no data is lost, and it does not guarantee that data is written only once. For local caching and replay when the network between taosX-Agent and taosX is interrupted, see [Store and Forward](./02-store-and-forward.md).
 - Confirming that the previous collection has exited before starting the new one takes effect only after taosX-Agent is upgraded. In a mixed deployment with older components, normal start and stop still work, but stale command replay is not strictly rejected.
 
-## OPC UA Agent Hot Standby {#opc-ua-agent-hot-standby}
+## Agent Hot Standby for OPC UA and OPC DA {#opc-ua-agent-hot-standby}
 
-When you configure two Agents for one OPC UA point collection task, both collect continuously and buffer data on their own disks. Only the current writer can write to the target database. Hot standby supports point polling and subscription. Alarms & Events tasks can continue to use a single Agent.
+When you configure two Agents for one point collection task, both collect continuously and buffer data on their own disks. Only the current writer can write to the target database. OPC UA hot standby supports point polling and subscriptions. Use a single Agent for Alarms & Events. OPC DA hot standby supports point polling only.
 
 ### Configure Hot Standby
 
 Automatic cleanup of hot standby tasks that have been deleted from SQL requires xnoded to connect to TDengine as a superuser. This lets xnoded distinguish deleted tasks from tasks hidden by SQL permissions.
 
-1. Deploy and register two Agents on separate hosts. Both must be able to reach the same OPC UA server and connect to the same taosX instance. Use compatible versions of taosX, taosX-Agent, and the OPC plugin that support hot standby.
-2. In the OPC UA task configuration in taosExplorer, select a **Primary Agent** and a **Standby Agent**. Selecting a standby turns on local disk queues on both Agents.
+1. Deploy and register two Agents on separate hosts. Both must be able to reach the same OPC server and connect to the same taosX instance. For OPC DA, both hosts must run Windows, and each service account needs COM/DCOM permissions to read the configured points. Use compatible versions of taosX, taosX-Agent, and the OPC plugin that support hot standby.
+2. In the OPC UA or OPC DA task configuration in taosExplorer, select different Agents for **Primary Agent** and **Standby Agent**. Selecting a standby turns on local disk queues on both Agents.
 3. Set the **Replay window (seconds)** or leave it blank to use the default of 30 seconds. Save and start the task. Before granting write access for the first time, taosX waits for both Agents to connect over their control links and report no collector startup failures. It then grants write access to the primary Agent, even if OPC UA session or subscription setup is still in progress.
 
 Each taosX-Agent stores its hot standby data under `<data_dir>/tasks/<task_id>/<job_id>/opc_ha/<agent_id>/`. The `registry/` directory identifies the queues. Within each `generation-<N>/` directory, `segments/` holds sample batches and `checkpoint/` tracks delivery progress and timestamps for removing old data. Hot standby uses the Agent's `data_dir`. Single-Agent tasks can still set a separate queue directory with `persist_data_dir`.
@@ -106,7 +106,7 @@ You cannot switch an existing task between single-Agent and hot standby modes. T
 
 When you edit a hot standby task, the **Primary Agent** and **Standby Agent** fields are greyed out and read-only. To change either Agent, delete the task and recreate it with the desired pair. You can still edit the task name, connection and collection options, points, transforms, target database, and replay window (`ha_replay_window_seconds`). Saving applies the changes through `ALTER XNODE TASK` followed by `START XNODE TASK`, which restarts a running task or starts a stopped task.
 
-To create a task with SQL, add `failover_agents=41,57&ha_replay_window_seconds=30` to the OPC UA source DSN in `FROM`. In this example, `41` and `57` are the primary and standby Agent IDs. Use two distinct registered Agent IDs and set `WITH VIA 41`. `ha_replay_window_seconds` accepts a positive integer and defaults to 30 seconds when omitted. Use `SHOW XNODE AGENTS` to find Agent IDs and `SHOW XNODE TASKS` to check the task status and `via`. See [Data Ingestion (Xnode)](../../../05-tdengine-sql/08-cluster-management/02-xnode.md) for syntax.
+To create a task with SQL, add `failover_agents=41,57&ha_replay_window_seconds=30` to the OPC UA or OPC DA source DSN in `FROM`. In this example, `41` and `57` are the primary and standby Agent IDs. Use two distinct registered Agent IDs and set `WITH VIA 41`. `ha_replay_window_seconds` accepts a positive integer and defaults to 30 seconds when omitted. Use `SHOW XNODE AGENTS` to find Agent IDs and `SHOW XNODE TASKS` to check the task status and `via`. See [Data Ingestion (Xnode)](../../../05-tdengine-sql/08-cluster-management/02-xnode.md) for syntax.
 
 Task export preserves `failover_agents` and `ha_replay_window_seconds` and strips the runtime `via` and write epoch (`agent_write_epoch`). When importing, select two distinct Agents in the target environment as the new primary and standby. Set `ha_replay_window_seconds` in the data source parameters (`from.data`). A value in the `endpoint` query string is rejected, so move it to `from.data` before importing an older export that uses that format.
 
@@ -123,7 +123,8 @@ When taosX monitoring is enabled, the `taosx_opc_ha_queue` supertable records `t
 ### Takeover and Replay
 
 - If the current writer stays disconnected or unhealthy for 30 seconds and the standby is online and collecting without errors, xnoded advances the write epoch and switches the writer to the standby. taosX rejects new batches from the old epoch. When the former writer recovers, it resumes collection as the standby.
-- In subscription mode, taosX-Agent monitors the standard OPC UA node `Server_ServerStatus_CurrentTime` as a heartbeat when the server supports it. A point that stops changing does not by itself trigger a switch. If the server rejects the heartbeat node, only actual collection, connection, Publish, or monitored-item errors can make the subscription unhealthy.
+- The OPC DA collector reports its health based on polling results. A failed read or a poll that returns no points indicates unhealthy collection. Unchanged point values alone do not indicate a failure.
+- In OPC UA subscription mode, taosX-Agent monitors the standard OPC UA node `Server_ServerStatus_CurrentTime` as a heartbeat when the server supports it. A point that stops changing does not by itself trigger a switch. If the server rejects the heartbeat node, only actual collection, connection, Publish, or monitored-item errors can make the subscription unhealthy.
 - Check the current writer in the **Agent** column of the task list.
 - If the receiver loses its local control journal and neither Agent can report a persisted write grant for the task, recovery waits for both Agents to be ready and then grants write access to the primary Agent. If either Agent remains unavailable, delivery stays paused.
 - The standby Agent calculates its local pruning cutoff by subtracting `ha_replay_window_seconds` from the highest primary timestamp it has added to its own queue. It uses the primary timestamp configured for each point (`original_ts`, `request_ts`, or `received_ts`) and skips transformed primary timestamps when calculating watermarks. Starting at the head of the queue, it deletes consecutive sealed segments whose known maximum timestamp is strictly earlier than the cutoff. It keeps the active segment, segments that reach or cross the cutoff, and segments with unknown watermarks. If the writer falls behind the standby by more than the replay window before failing, segments already pruned by the standby cannot be replayed. The replay window is separate from the 30-second failure detection interval. A longer window typically uses more disk space.

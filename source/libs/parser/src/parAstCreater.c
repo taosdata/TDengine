@@ -687,7 +687,12 @@ SPrivSetArgs privArgsSet(SAstCreateContext* pCxt, int32_t type, SToken* t1, STok
       }
     }
   } else if (type == 1) { // read
-    if (t1->n == 18) {
+    if (t1->n == 7) {
+      if (taosStrncasecmp(t1->z, TSDB_WORD_ADAPTER, 7) == 0 && t2 && t2->n == 7 &&
+          taosStrncasecmp(t2->z, TSDB_WORD_METRICS, 7) == 0) {
+        return PRIV_SET_TYPE(PRIV_ADAPTER_METRICS_READ);
+      }
+    } else if (t1->n == 18) {
       if (taosStrncasecmp(t1->z, TSDB_INFORMATION_SCHEMA_DB, 18) == 0) {
         if (!t2) goto _err;
         if (t2->n == 5) {
@@ -2716,6 +2721,13 @@ SNode* createIntervalWindowNodeExt(SAstCreateContext* pCxt, SNode* pInter, SNode
     CHECK_MAKE_NODE(pInterval);
     pInterval->pCol = createPrimaryKeyCol(pCxt, NULL);
     CHECK_MAKE_NODE(pInterval->pCol);
+    pInterval->pSourceCols = NULL;
+  }
+  if (pInter == NULL) {
+    TSWAP(pInterval->pSourceCols, pSlidingWin->pSourceCols);
+  } else if (pSlidingWin->pSourceCols != NULL || (pInterval->pSourceCols != NULL && pSlidingWin->pOffset != NULL)) {
+    pCxt->errCode = TSDB_CODE_PAR_SYNTAX_ERROR;
+    goto _err;
   }
   pInterval->pSliding = pSlidingWin->pSlidingVal;
   pInterval->pSOffset = pSlidingWin->pOffset;
@@ -9036,6 +9048,7 @@ SNode* createSlidingWindowNode(SAstCreateContext* pCxt, SNode* pSlidingVal, SNod
   CHECK_MAKE_NODE(pSliding);
   pSliding->pSlidingVal = pSlidingVal;
   pSliding->pOffset = pOffset;
+  pSliding->pSourceCols = NULL;
   return (SNode*)pSliding;
 _err:
   nodesDestroyNode(pSlidingVal);
@@ -9044,9 +9057,48 @@ _err:
   return NULL;
 }
 
+SNode* setIntervalWindowSourceCols(SAstCreateContext* pCxt, SNode* pWindow, SNodeList* pSourceCols) {
+  if (pCxt->errCode != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(pWindow);
+    nodesDestroyList(pSourceCols);
+    return NULL;
+  }
+  if (pWindow == NULL || nodeType(pWindow) != QUERY_NODE_INTERVAL_WINDOW) {
+    nodesDestroyNode(pWindow);
+    nodesDestroyList(pSourceCols);
+    pCxt->errCode = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  ((SIntervalWindowNode*)pWindow)->pSourceCols = pSourceCols;
+  return pWindow;
+}
+
+SNode* setSlidingWindowSourceCols(SAstCreateContext* pCxt, SNode* pWindow, SNodeList* pSourceCols) {
+  if (pCxt->errCode != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(pWindow);
+    nodesDestroyList(pSourceCols);
+    return NULL;
+  }
+  if (pWindow == NULL || nodeType(pWindow) != QUERY_NODE_SLIDING_WINDOW) {
+    nodesDestroyNode(pWindow);
+    nodesDestroyList(pSourceCols);
+    pCxt->errCode = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  ((SSlidingWindowNode*)pWindow)->pSourceCols = pSourceCols;
+  return pWindow;
+}
+
 SNode* createStreamWindowLayerNode(SAstCreateContext* pCxt, SNode* pWindow, SToken* pName) {
   SStreamWindowLayerNode* pLayer = NULL;
   CHECK_PARSER_STATUS(pCxt);
+  if (pWindow != NULL && nodeType(pWindow) == QUERY_NODE_INTERVAL_WINDOW &&
+      ((SIntervalWindowNode*)pWindow)->pSourceCols != NULL) {
+    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_TRIGGER,
+                                           "Trigger source columns are not supported in nested windows");
+    parserDebug("rejected trigger source columns in nested window");
+    goto _err;
+  }
   if (NULL != pName) {
     CHECK_NAME(checkTableName(pCxt, pName));
   }

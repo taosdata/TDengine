@@ -1187,6 +1187,46 @@ TEST_F(ParserStreamTest, NestedWindowParsesRootToLeafAndRoundTrips) {
                                     QUERY_NODE_COUNT_WINDOW);
 }
 
+TEST_F(ParserStreamTest, IntervalSourceColumnsArePreserved) {
+  pstParseStreamOnly(
+      "create stream stream_streamdb.s_source_cols interval(1h, 10m, current, voltage) sliding(5m) "
+      "from stream_triggerdb.meters partition by tbname into stream_outdb.stream_out "
+      "as select _twstart as ts, avg(current) as value from %%tbname",
+      [&](const SQuery* pQuery, ParserStage stage) {
+        if (stage != PARSER_STAGE_PARSE) return;
+        const auto* pStmt = (const SCreateStreamStmt*)pQuery->pRoot;
+        const auto* pTrigger = (const SStreamTriggerNode*)pStmt->pTrigger;
+        const auto* pWindow = (const SIntervalWindowNode*)pTrigger->pTriggerWindow;
+        ASSERT_EQ(QUERY_NODE_INTERVAL_WINDOW, nodeType((const SNode*)pWindow));
+        ASSERT_EQ(2, LIST_LENGTH(pWindow->pSourceCols));
+        ASSERT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pWindow->pSourceCols, 0)));
+        ASSERT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pWindow->pSourceCols, 1)));
+      });
+}
+
+TEST_F(ParserStreamTest, StandaloneSlidingSourceColumnsArePreserved) {
+  pstParseStreamOnly(
+      "create stream stream_streamdb.s_source_cols sliding(5m, current, voltage) "
+      "from stream_triggerdb.meters partition by tbname into stream_outdb.stream_out "
+      "as select _tcurrent_ts as ts, avg(current) as value from %%tbname",
+      [&](const SQuery* pQuery, ParserStage stage) {
+        if (stage != PARSER_STAGE_PARSE) return;
+        const auto* pStmt = (const SCreateStreamStmt*)pQuery->pRoot;
+        const auto* pTrigger = (const SStreamTriggerNode*)pStmt->pTrigger;
+        const auto* pWindow = (const SIntervalWindowNode*)pTrigger->pTriggerWindow;
+        ASSERT_EQ(QUERY_NODE_INTERVAL_WINDOW, nodeType((const SNode*)pWindow));
+        ASSERT_EQ(2, LIST_LENGTH(pWindow->pSourceCols));
+      });
+}
+
+TEST_F(ParserStreamTest, NestedWindowRejectsTriggerSourceColumns) {
+  pstExpectStreamParseCode(
+      "create stream stream_streamdb.s_nested_source window ("
+      "interval(4s) as w_outer, interval(2s, c1) as w_inner) from stream_triggerdb.stream_t1 "
+      "into stream_outdb.stream_out as select w_inner._twstart as ts, avg(c1) from stream_querydb.stream_t2",
+      TSDB_CODE_STREAM_INVALID_TRIGGER);
+}
+
 TEST_F(ParserStreamTest, NestedWindowPreservesSlidingOffsetAcrossLifecycle) {
   SNode* pWindowPlanClone = nullptr;
   pstParseStreamOnly(
@@ -19281,5 +19321,113 @@ TEST_F(TimeAlignTriggerContract, TimeAlignCalcPlaceholderAndNestedFallback) {
   run(base +
       "select _twstart as ts, avg(v) as v from stream_triggerdb.align_src_a "
       "where ts >= _twstart and ts <= _twend");
+}
+
+class TriggerSourceColumnsContract : public ParserDdlTest {
+ protected:
+  void registerTables() {
+    useDb("0", "stream_streamdb");
+    const SSysTableMeta* metadata = getSysTableMeta(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_VC_COLS);
+    ASSERT_NE(nullptr, metadata);
+    auto& metadataBuilder = g_mockCatalogService->createTableBuilder(
+        TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_VC_COLS, TSDB_SYSTEM_TABLE, metadata->colNum);
+    for (int32_t columnIndex = 0; columnIndex < metadata->colNum; ++columnIndex) {
+      metadataBuilder.addColumn(metadata->schema[columnIndex].name, metadata->schema[columnIndex].type,
+                                metadata->schema[columnIndex].bytes);
+    }
+    metadataBuilder.done();
+    g_mockCatalogService->createTableBuilder("stream_triggerdb", "meters_v", TSDB_SUPER_TABLE, 3, 1)
+        .setVgid(2)
+        .setVirtualSuperTable(true)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("current", TSDB_DATA_TYPE_FLOAT)
+        .addColumn("voltage", TSDB_DATA_TYPE_FLOAT)
+        .addTag("device", TSDB_DATA_TYPE_INT)
+        .done();
+    g_mockCatalogService->createTableBuilder("stream_triggerdb", "meters_plain", TSDB_SUPER_TABLE, 3, 1)
+        .setVgid(2)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("current", TSDB_DATA_TYPE_FLOAT)
+        .addColumn("voltage", TSDB_DATA_TYPE_FLOAT)
+        .addTag("device", TSDB_DATA_TYPE_INT)
+        .done();
+    qDebug("registered mock virtual supertable and virtual child column metadata for trigger source column tests");
+  }
+
+  static std::string streamSql(const std::string& trigger, const std::string& table = "meters_v",
+                               const std::string& partition = "partition by tbname",
+                               const std::string& query = "select _twstart as ts, avg(current) as value from %%tbname") {
+    return "create stream stream_streamdb.s_source_cols " + trigger + " from stream_triggerdb." + table + " " +
+           partition + " into stream_outdb.stream_out as " + query;
+  }
+};
+
+TEST_F(TriggerSourceColumnsContract, TranslatesIntervalAndSlidingSourceColumns) {
+  registerTables();
+  for (const auto& trigger : {"interval(1h, 10m, current, voltage) sliding(5m)", "sliding(5m, current)"}) {
+    const bool slidingOnly = strncmp(trigger, "sliding", 7) == 0;
+    setCheckDdlFunc([slidingOnly](const SQuery* query, ParserStage stage) {
+      if (stage != PARSER_STAGE_TRANSLATE) return;
+      SCMCreateStreamReq                                                 req = {};
+      unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> guard(&req, tFreeSCMCreateStreamReq);
+      ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &req));
+      ASSERT_NE(nullptr, req.triggerSourceColIds);
+      ASSERT_EQ(slidingOnly ? 1u : 2u, taosArrayGetSize(req.triggerSourceColIds));
+      EXPECT_EQ(2, *(col_id_t*)taosArrayGet(req.triggerSourceColIds, 0));
+      if (!slidingOnly) EXPECT_EQ(3, *(col_id_t*)taosArrayGet(req.triggerSourceColIds, 1));
+    });
+    run(streamSql(trigger, "meters_v", "partition by tbname",
+                  slidingOnly ? "select _tcurrent_ts as ts, avg(current) as value from %%tbname"
+                              : "select _twstart as ts, avg(current) as value from %%tbname"));
+  }
+}
+
+TEST_F(TriggerSourceColumnsContract, RejectsInvalidSourceColumns) {
+  registerTables();
+  run(streamSql("interval(1h, ts)"), TSDB_CODE_PAR_INVALID_COLUMN, PARSER_STAGE_TRANSLATE);
+  run(streamSql("interval(1h, device)"), TSDB_CODE_PAR_INVALID_COLUMN, PARSER_STAGE_TRANSLATE);
+  run(streamSql("interval(1h, current)", "meters_plain"), TSDB_CODE_STREAM_INVALID_TRIGGER, PARSER_STAGE_TRANSLATE);
+  run(streamSql("interval(1h, current)", "meters_v", "partition by device"), TSDB_CODE_STREAM_INVALID_TRIGGER,
+      PARSER_STAGE_TRANSLATE);
+  run(streamSql("interval(1h, current)", "meters_v", "rollup by device"), TSDB_CODE_STREAM_INVALID_TRIGGER,
+      PARSER_STAGE_TRANSLATE);
+  run(streamSql("interval(1h, current) sliding(1m, voltage)"), TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+}
+
+TEST_F(TriggerSourceColumnsContract, ReloadPreservesTriggerSourceColumns) {
+  registerTables();
+  Stub catalogStub;
+  catalogStub.set(catalogGetVStbRefsSync,
+                  +[](SCatalog*, SRequestConnInfo*, const SCatalogReq* request, SArray** refs) {
+                    SMetaData metadata{};
+                    int32_t code = g_mockCatalogService->catalogGetAllMeta(request, &metadata);
+                    *refs = metadata.pVStbRefDbs;
+                    return code;
+                  });
+  const std::string sql = "create stream stream_streamdb.s_source_cols interval(1h, current, voltage) "
+                          "from stream_triggerdb.meters_v partition by tbname stream_options(calc_notify_only) "
+                          "as select _twstart as ts, avg(current) as value from %%tbname";
+  std::array<char, 1024> detail{};
+  SParseContext context{};
+  context.db = "stream_streamdb";
+  context.pUser = "wangxiaoyu";
+  context.isSuperUser = true;
+  context.enableSysInfo = true;
+  context.privInfo = UINT16_MAX;
+  context.svrVer = "3.5.0.0";
+  context.pSql = sql.c_str();
+  context.sqlLen = sql.size();
+  context.pMsg = detail.data();
+  context.msgLen = detail.size();
+
+  SCMCreateStreamReq original{}, result{};
+  unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)> resultGuard(&result, tFreeSCMCreateStreamReq);
+  original.streamId = 1;
+  original.sql = const_cast<char*>(sql.c_str());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCompileStreamForReload(&context, &original, &result)) << detail.data();
+  ASSERT_EQ(2U, taosArrayGetSize(result.triggerSourceColIds));
+  EXPECT_EQ(2, *static_cast<col_id_t*>(taosArrayGet(result.triggerSourceColIds, 0)));
+  EXPECT_EQ(3, *static_cast<col_id_t*>(taosArrayGet(result.triggerSourceColIds, 1)));
+  EXPECT_FALSE(context.streamTriggerSourceCols);
 }
 }  // namespace ParserTest

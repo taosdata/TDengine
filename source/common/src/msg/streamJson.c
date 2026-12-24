@@ -664,6 +664,7 @@ static const char* jkStreamWindowLayerInputEventEndSlotId = "eventEndSlotId";
 static const char* jkStreamWindowLayerInputConditionSlotIds = "conditionSlotIds";
 
 static const char* jkCreateStreamReqColCids = "colCids";
+static const char* jkCreateStreamReqTriggerSourceColIds = "triggerSourceColIds";
 static const char* jkCreateStreamReqTagCids = "tagCids";
 static const char* jkCreateStreamReqNodelayCreateSubtable = "nodelayCreateSubtable";
 static const char* jkCreateStreamReqTimeConfig = "TimeConfig";
@@ -1214,6 +1215,11 @@ static int32_t scmCreateStreamReqToJsonImpl(const void* pObj, void* pJson) {
     pReq->calcDB ? TARRAY_GET_ELEM(pReq->calcDB, 0) : NULL,
     pReq->calcDB ? pReq->calcDB->elemSize : 0,
     pReq->calcDB ? pReq->calcDB->size : 0));
+  TAOS_CHECK_RETURN(tjsonAddArray(
+    pJson, jkCreateStreamReqTriggerSourceColIds, int16ToJson,
+    pReq->triggerSourceColIds ? TARRAY_GET_ELEM(pReq->triggerSourceColIds, 0) : NULL,
+    pReq->triggerSourceColIds ? pReq->triggerSourceColIds->elemSize : sizeof(col_id_t),
+    pReq->triggerSourceColIds ? pReq->triggerSourceColIds->size : 0));
   if (NULL != pReq->triggerTblName) {
     TAOS_CHECK_RETURN(tjsonAddStringToObject(
       pJson, jkCreateStreamReqTriggerTblName, pReq->triggerTblName));
@@ -1572,6 +1578,9 @@ int32_t jsonToSCMCreateStreamReq(const void* pJson, void* pObj) {
   TAOS_CHECK_RETURN(tjsonToTArray(
     pJson, jkCreateStreamReqCalcDB, jsonToString,
     &pReq->calcDB, POINTER_BYTES));
+  TAOS_CHECK_RETURN(tjsonToTArray(
+    pJson, jkCreateStreamReqTriggerSourceColIds, jsonToInt16,
+    &pReq->triggerSourceColIds, sizeof(col_id_t)));
   TAOS_CHECK_RETURN(tjsonDupStringValue(
     pJson, jkCreateStreamReqTriggerTblName, (char**)&pReq->triggerTblName));
   TAOS_CHECK_RETURN(tjsonDupStringValue(

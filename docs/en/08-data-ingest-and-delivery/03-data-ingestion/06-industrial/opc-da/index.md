@@ -103,6 +103,14 @@ Configuring standbys disables lower-level automatic reconnection to the current 
 
 :::
 
+### 2.4 Agent hot standby {#agent-hot-standby}
+
+Use **Failover Service Addresses** to switch between OPC DA servers. To continue collecting when a collection host fails, [configure two Agents in hot standby](../../../../12-operations-and-tooling/03-components/07-taosx-agent/03-high-availability.md#opc-ua-agent-hot-standby) for the same point polling task. Both Agents poll the source and buffer data on their own disks. Only the current writer writes to the target database.
+
+1. Register a taosX-Agent on each of two Windows hosts and connect both to the same taosX instance. On each host, verify that the service account can read the same test point from the same OPC DA server over COM/DCOM.
+2. Create an OPC DA task in taosExplorer. Select different Agents for **Primary Agent** and **Standby Agent**. Set **Replay window (seconds)** or leave it blank for the default of 30 seconds. You cannot convert an existing single-Agent task to hot standby in place.
+3. Start the task in a test environment and verify that both Agents are collecting. Identify the current writer in the **Agent** column of the task list. Stop the taosX-Agent service on that host. After the standby takes over, change the test point and check the value, timestamp, and quality in the target table. Restart the former writer's service and verify that it resumes collection as the standby.
+
 ## 3. Verification {#verification}
 
 For a complete single-Point CSV, executable queries, and wide-table checks, see [OPC DA Point mapping CSV](01-point-mapping.md). Query the latest records from the CSV-specified child table in the taosExplorer Data Browser or taos CLI. Check Point values, time, and quality encoding. Ask the administrator to change a Point approved for testing and confirm that its source timestamp updates, then check whether the corresponding value appears at the target. Retain table-name case. Do not assume that a new row every second is a fixed requirement.

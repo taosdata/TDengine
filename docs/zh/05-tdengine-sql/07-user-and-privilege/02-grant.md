@@ -420,6 +420,9 @@ priv_type: {
     -- 安全策略权限
   | SHOW SECURITY POLICIES | ALTER SECURITY POLICY
 
+   -- 组件权限
+  | READ ADAPTER METRICS
+
 }
 ```
 

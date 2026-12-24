@@ -2269,8 +2269,8 @@ int32_t tEncodeStreamHbMsg(SEncoder* pEncoder, const SStreamHbMsg* pReq) {
     TAOS_CHECK_EXIT(tEncodeCStr(pEncoder, pStatus->extraErrMsg));
   }
 
-  if (pReq->observabilityVersion != 0) {
-    if (pReq->observabilityVersion != STREAM_HB_OBSERVABILITY_VERSION_V1) {
+  if (pReq->observabilityVersion != 0 || pReq->supportsTriggerSourceCols) {
+    if (pReq->observabilityVersion != 0 && pReq->observabilityVersion != STREAM_HB_OBSERVABILITY_VERSION_V1) {
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     }
     int32_t tailLength = 0;
@@ -2296,6 +2296,10 @@ int32_t tEncodeStreamHbMsg(SEncoder* pEncoder, const SStreamHbMsg* pReq) {
     TAOS_CHECK_EXIT(tEncodeReaderDeployEpoch(pEncoder, pReq->readerDeployEpoch));
     TAOS_CHECK_EXIT(tEncodeStreamRecalcProgress(pEncoder, pReq->pTaskMetrics));
     TAOS_CHECK_EXIT(tEncodeStreamRecalcFinishTimes(pEncoder, pReq->pTaskMetrics));
+    if (pReq->supportsTriggerSourceCols) {
+      TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(pEncoder, STREAM_HB_TRIGGER_SOURCE_COLS_MAGIC, 1, 0));
+      tEndEncodeStreamTailFrame(pEncoder);
+    }
   }
 
   if (pEncoder->pos > INT32_MAX) {
@@ -2323,6 +2327,7 @@ int32_t tDecodeStreamHbMsg(SDecoder* pDecoder, SStreamHbMsg* pReq) {
   pReq->observabilityVersion = 0;
   pReq->readerDeployEpoch = 0;
   pReq->readerRuntime = (SStreamReaderRuntime){0};
+  pReq->supportsTriggerSourceCols = false;
   pReq->pTaskMetrics = NULL;
 
   TAOS_CHECK_EXIT(tStartDecode(pDecoder));
@@ -2470,6 +2475,8 @@ int32_t tDecodeStreamHbMsg(SDecoder* pDecoder, SStreamHbMsg* pReq) {
       } else if (frame.magic == STREAM_HB_RECALC_FINISH_TIME_MAGIC && frame.version == 1 &&
                  pReq->observabilityVersion == STREAM_HB_OBSERVABILITY_VERSION_V1) {
         code = tDecodeStreamRecalcFinishTimes(&frame, pReq->pTaskMetrics);
+      } else if (frame.magic == STREAM_HB_TRIGGER_SOURCE_COLS_MAGIC && frame.version == 1) {
+        pReq->supportsTriggerSourceCols = true;
       }
       (void)tFinishDecodeStreamTailFrame(&frame, false);
       TAOS_CHECK_EXIT(code);
@@ -2736,6 +2743,9 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
   if (pMsg->pCalcReadVgIds != NULL) {
     BIT_FLAG_SET_MASK(addOptions, STREAM_OPTION_CALC_READ_VGROUPS);
   }
+  if (pMsg->triggerSourceColIds != NULL && taosArrayGetSize(pMsg->triggerSourceColIds) > 0) {
+    BIT_FLAG_SET_MASK(addOptions, STREAM_OPTION_TRIGGER_SOURCE_COLS);
+  }
 
   TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pMsg->triggerType));
   TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pMsg->igDisorder));
@@ -2878,7 +2888,6 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
   TAOS_CHECK_EXIT(tEncodeBinary(pEncoder, pMsg->triggerScanPlan, triggerScanPlanLen));
   int32_t calcCacheScanPlanLen = (pMsg->calcCacheScanPlan == NULL) ? 0 : ((int32_t)strlen(pMsg->calcCacheScanPlan) + 1);
   TAOS_CHECK_EXIT(tEncodeBinary(pEncoder, pMsg->calcCacheScanPlan, calcCacheScanPlanLen));
-
   int32_t readerNum = taosArrayGetSize(pMsg->readerList);
   TAOS_CHECK_EXIT(tEncodeI32(pEncoder, readerNum));
   for (int32_t i = 0; i < readerNum; ++i) {
@@ -2917,6 +2926,13 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
     for (int32_t i = 0; i < vgCount; ++i) {
       const int32_t* pVgId = taosArrayGet(pMsg->pCalcReadVgIds, i);
       TAOS_CHECK_EXIT(tEncodeI32(pEncoder, *pVgId));
+    }
+  }
+  if (BIT_FLAG_TEST_MASK(addOptions, STREAM_OPTION_TRIGGER_SOURCE_COLS)) {
+    int32_t sourceColNum = taosArrayGetSize(pMsg->triggerSourceColIds);
+    TAOS_CHECK_EXIT(tEncodeI32(pEncoder, sourceColNum));
+    for (int32_t i = 0; i < sourceColNum; ++i) {
+      TAOS_CHECK_EXIT(tEncodeI16(pEncoder, *(col_id_t*)taosArrayGet(pMsg->triggerSourceColIds, i)));
     }
   }
 
@@ -4219,6 +4235,22 @@ int32_t tDecodeSStreamTriggerDeployMsg(SDecoder* pDecoder, SStreamTriggerDeployM
       prevVgId = vgId;
     }
   }
+  if (BIT_FLAG_TEST_MASK(pMsg->addOptions, STREAM_OPTION_TRIGGER_SOURCE_COLS)) {
+    int32_t sourceColNum = 0;
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &sourceColNum));
+    if (sourceColNum <= 0 || sourceColNum > TSDB_MAX_COLUMNS) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    pMsg->triggerSourceColIds = taosArrayInit(sourceColNum, sizeof(col_id_t));
+    TSDB_CHECK_NULL(pMsg->triggerSourceColIds, code, lino, _exit, terrno);
+    for (int32_t i = 0; i < sourceColNum; ++i) {
+      col_id_t colId = 0;
+      TAOS_CHECK_EXIT(tDecodeI16(pDecoder, &colId));
+      if (colId <= PRIMARYKEY_TIMESTAMP_COL_ID) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      TSDB_CHECK_NULL(taosArrayPush(pMsg->triggerSourceColIds, &colId), code, lino, _exit, terrno);
+    }
+    BIT_FLAG_UNSET_MASK(pMsg->addOptions, STREAM_OPTION_TRIGGER_SOURCE_COLS);
+  }
 
 _exit:
 
@@ -4797,6 +4829,7 @@ void tFreeSStreamTriggerDeployMsg(SStreamTriggerDeployMsg* pTrigger) {
   taosArrayDestroy(pTrigger->readerList);
   taosArrayDestroy(pTrigger->runnerList);
   taosArrayDestroy(pTrigger->pCalcReadVgIds);
+  taosArrayDestroy(pTrigger->triggerSourceColIds);
   taosMemoryFree(pTrigger->streamName);
   tDestroyStreamWindowPlan(&pTrigger->pWindowPlan);
   tDestroyStreamTimeAlignSpec(&pTrigger->pTimeAlign);
@@ -4884,6 +4917,7 @@ void tFreeSStmStreamDeploy(void* param) {
     taosArrayDestroy(pDeploy->triggerTask->msg.trigger.pCalcReadVgIds);
     tDestroyStreamWindowPlan(&pDeploy->triggerTask->msg.trigger.pWindowPlan);
     tDestroyStreamTimeAlignSpec(&pDeploy->triggerTask->msg.trigger.pTimeAlign);
+    taosArrayDestroy(pDeploy->triggerTask->msg.trigger.triggerSourceColIds);
     taosMemoryFree(pDeploy->triggerTask);
   }
 
@@ -6051,6 +6085,8 @@ void tFreeSCMCreateStreamReq(SCMCreateStreamReq *pReq) {
   pReq->colCids = NULL;
   taosArrayDestroy(pReq->tagCids);
   pReq->tagCids = NULL;
+  taosArrayDestroy(pReq->triggerSourceColIds);
+  pReq->triggerSourceColIds = NULL;
 
   // Federated query: free extSpecs SArray (each spec owns triggerColumns +
   // prefilter heap). Pt A6 / P1 B6 will also free those inner allocations
@@ -6461,6 +6497,11 @@ int32_t tCloneStreamCreateDeployPointers(SCMCreateStreamReq *pSrc, SCMCreateStre
   tstrncpy(pDst->charset, pSrc->charset, sizeof(pDst->charset));
 
   TAOS_CHECK_EXIT(tCloneStreamTimeAlignSpec(pSrc->pTimeAlign, &pDst->pTimeAlign));
+  if (pSrc->triggerSourceColIds != NULL) {
+    pDst->triggerSourceColIds = taosArrayDup(pSrc->triggerSourceColIds, NULL);
+    TSDB_CHECK_NULL(pDst->triggerSourceColIds, code, lino, _exit, terrno);
+  }
+
   if (pSrc->pWindowPlan != NULL) {
     TAOS_CHECK_EXIT(tCloneStreamWindowPlan(pSrc->pWindowPlan, &pDst->pWindowPlan));
   }

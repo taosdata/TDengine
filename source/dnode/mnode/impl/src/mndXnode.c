@@ -208,9 +208,42 @@ static int32_t mndXnodeParseDesiredState(const CowStr *value, int8_t *desiredSta
 #else
 #define XNODED_PIPE_SOCKET_URL "http://localhost"
 #endif
+#define XNODED_MAX_ERROR_BYTES   4096
+#define XNODED_MAX_MESSAGE_BYTES 1024
+
+typedef enum { XNODED_GET, XNODED_POST, XNODED_DELETE } EXnodedMethod;
+
+static const struct {
+  EXnodedMethod method;
+  const char   *name;
+} xnodedOps[XNODED_OP_COUNT] = {
+    [XNODED_CREATE] = {XNODED_POST, "create"},
+    [XNODED_CANCEL] = {XNODED_DELETE, "cancel"},
+    [XNODED_DROP] = {XNODED_DELETE, "drop"},
+    [XNODED_DRAIN] = {XNODED_POST, "drain"},
+    [XNODED_UNDRAIN] = {XNODED_POST, "undrain"},
+    [XNODED_STATUS] = {XNODED_GET, "status"},
+    [XNODED_TARGET_CHECK] = {XNODED_POST, "target check"},
+    [XNODED_TASK_CHECK] = {XNODED_POST, "task check"},
+    [XNODED_TASK_START] = {XNODED_POST, "task start"},
+    [XNODED_TASK_STOP] = {XNODED_DELETE, "task stop"},
+    [XNODED_TASK_DROP] = {XNODED_DELETE, "task drop"},
+    [XNODED_TASK_CLEANUP] = {XNODED_POST, "task cleanup"},
+    [XNODED_REBALANCE_MANUAL] = {XNODED_POST, "manual rebalance"},
+    [XNODED_REBALANCE_AUTO] = {XNODED_POST, "auto rebalance"},
+    [XNODED_AGENT_ADD] = {XNODED_POST, "agent add"},
+    [XNODED_AGENT_DROP] = {XNODED_DELETE, "agent drop"},
+};
+
+typedef enum { XNODED_WRITE_OK, XNODED_WRITE_NO_MEMORY, XNODED_WRITE_TOO_LARGE } EXnodedWriteResult;
+
 typedef struct {
-  char   *data;
-  int64_t dataLen;
+  CURL              *curl;
+  char              *data;
+  size_t             dataLen;
+  EXnodedWriteResult writeResult;
+  long               status;
+  bool               isJson;
 } SCurlResp;
 
 const int32_t defaultTimeout = 1000;
@@ -310,7 +343,8 @@ static void    mndCancelGetNextXnodeAgent(SMnode *pMnode, void *pIter);
 /** @section xnoded mgmt */
 int32_t mndStartXnoded(SMnode *pMnode, const char *user, const char *pass, const char *token);
 static int32_t mndRestartXnoded(SMnode *pMnode, const SMUpdateXnodeReq *pUpdate);
-static int32_t taosCurlGetRequest(const char *url, SCurlResp *pRsp, int64_t timeout, const char *socketPath);
+static int32_t mndXnodedPerform(EXnodedMethod method, const char *url, int64_t timeout, const char *body,
+                                 const char *socketPath, SCurlResp *pRsp);
 
 /** @section others */
 static int32_t mndGetXnodeStatus(SXnodeObj *pObj, char *status, int32_t statusLen);
@@ -1000,7 +1034,6 @@ _OVER:
 
 static int32_t httpCreateXnode(SRpcMsg *pReq, SXnodeObj *pObj, int64_t deadlineMs) {
   int32_t code = 0;
-  SJson  *pJson = NULL;
   SJson  *postContent = NULL;
   char   *pContStr = NULL;
 
@@ -1019,8 +1052,8 @@ static int32_t httpCreateXnode(SRpcMsg *pReq, SXnodeObj *pObj, int64_t deadlineM
     code = terrno;
     goto _OVER;
   }
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, createXnodeHttpTimeout, pContStr, strlen(pContStr));
-  code = mndCheckXnodedResponse(pReq, pJson);
+  code = mndXnodedRequest(XNODED_CREATE, xnodeUrl, (SXnodedRequestTarget){.xnodeId = pObj->id}, createXnodeHttpTimeout,
+                          pContStr, pReq, NULL);
 
 _OVER:
   if (postContent != NULL) {
@@ -1028,9 +1061,6 @@ _OVER:
   }
   if (pContStr != NULL) {
     taosMemFree(pContStr);
-  }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
   }
   TAOS_RETURN(code);
 }
@@ -1083,9 +1113,9 @@ static bool mndProbeXnodedListener(int64_t timeoutMs) {
 // response, proves that the HTTP service is running.
 static bool mndProbeXnodedService(const char *url, const char *socketPath, int64_t timeoutMs) {
   SCurlResp response = {0};
-  int32_t   code = taosCurlGetRequest(url, &response, timeoutMs, socketPath);
+  int32_t   code = mndXnodedPerform(XNODED_GET, url, timeoutMs, NULL, socketPath, &response);
   taosMemoryFree(response.data);
-  return code == TSDB_CODE_SUCCESS || code == TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  return code == TSDB_CODE_SUCCESS || response.writeResult == XNODED_WRITE_TOO_LARGE;
 }
 
 // Waits until xnoded's control endpoint exists (bind-level readiness).
@@ -1170,9 +1200,8 @@ static bool mndCancelCreatedXnode(int32_t id, int64_t deadlineMs) {
 
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, sizeof(xnodeUrl), "%s/xnode/%d?force=true", XNODED_PIPE_SOCKET_URL, id);
-  SJson *pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, createXnodeHttpTimeout, NULL, 0);
-  int32_t code = mndCheckXnodedResponse(NULL, pJson);
-  if (pJson != NULL) tjsonDelete(pJson);
+  int32_t code = mndXnodedRequest(XNODED_CANCEL, xnodeUrl, (SXnodedRequestTarget){.xnodeId = id},
+                                  createXnodeHttpTimeout, NULL, NULL, NULL);
   if (code != TSDB_CODE_SUCCESS) {
     mError("xnode:%d, failed to confirm xnoded cancellation since %s", id, tstrerror(code));
   }
@@ -1636,51 +1665,6 @@ static int32_t mndSetDropXnodeInfoToTrans(SMnode *pMnode, STrans *pTrans, SXnode
   return 0;
 }
 
-int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson) {
-  if (pJson == NULL) {
-    return terrno == TSDB_CODE_SUCCESS ? TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR : terrno;
-  }
-
-  SJson *errorJson = tjsonGetObjectItem(pJson, "__inner_error");
-  if (errorJson == NULL) {
-    return TSDB_CODE_SUCCESS;
-  }
-
-  const char *error = ((cJSON *)errorJson)->valuestring;
-  if (error != NULL) {
-    mError("xnoded request failed, reason:%s", error);
-    int32_t code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-    if (strstr(error, "owned by another cluster") != NULL) {
-      code = TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER;
-    } else if (strstr(error, "job(s); drop or move them before undraining") != NULL) {
-      // Keep this marker in sync with xnoded Error::XnodeHasJobs.
-      code = TSDB_CODE_MND_XNODE_HAS_JOBS;
-    } else if (strstr(error, "is busy; retry later") != NULL) {
-      // Keep this marker in sync with xnoded Error::XnodeBusy.
-      code = TSDB_CODE_MND_XNODE_BUSY;
-    }
-    if (pReq != NULL) {
-      bool isPassThrough = (code == TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER ||
-                            code == TSDB_CODE_MND_XNODE_HAS_JOBS ||
-                            code == TSDB_CODE_MND_XNODE_BUSY);
-      int32_t  contLen = isPassThrough ? strlen(error) + 1 : strlen(error) + strlen(tstrerror(code)) + 32;
-      void   *pRsp = rpcMallocCont(contLen);
-      if (pRsp == NULL) {
-        return terrno;
-      }
-      pReq->info.rspLen = contLen;
-      pReq->info.rsp = pRsp;
-      if (isPassThrough) {
-        snprintf(pReq->info.rsp, contLen, "%s", error);
-      } else {
-        snprintf(pReq->info.rsp, contLen, "%s, since: %s", tstrerror(code), error);
-      }
-    }
-    return code;
-  }
-  return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-}
-
 static int32_t mndDropXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj) {
   int32_t code = 0;
   int32_t lino = 0;
@@ -1849,7 +1833,6 @@ static int32_t mndProcessDropXnodeReq(SRpcMsg *pReq) {
   int32_t        code = -1;
   SXnodeObj     *pObj = NULL;
   SMDropXnodeReq dropReq = {0};
-  SJson         *pJson = NULL;
   bool           isSuperUser = false;
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_DROP_XNODE);
@@ -1883,8 +1866,8 @@ static int32_t mndProcessDropXnodeReq(SRpcMsg *pReq) {
   char xnodeUrl[TSDB_XNODE_URL_LEN] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN, "%s/xnode/%d?force=%s", XNODED_PIPE_SOCKET_URL, pObj->id,
            dropReq.force ? "true" : "false");
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, migrationTimeout, NULL, 0);
-  code = mndCheckXnodedResponse(dropReq.force ? NULL : pReq, pJson);
+  code = mndXnodedRequest(XNODED_DROP, xnodeUrl, (SXnodedRequestTarget){.xnodeId = pObj->id}, migrationTimeout, NULL,
+                          dropReq.force ? NULL : pReq, NULL);
   if (code != TSDB_CODE_SUCCESS) {
     if (!dropReq.force) goto _OVER;
     mWarn("xnode:%d, force drop continues after xnoded request failed, code:0x%x:%s", pObj->id, code,
@@ -1903,9 +1886,6 @@ _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode:%d, failed to drop since %s", dropReq.xnodeId, tstrerror(code));
   }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
-  }
   if (pObj != NULL) {
     mndReleaseXnode(pMnode, pObj);
   }
@@ -1918,7 +1898,6 @@ static int32_t mndProcessDrainXnodeReq(SRpcMsg *pReq) {
   int32_t         code = 0;
   SXnodeObj      *pObj = NULL;
   SMDrainXnodeReq drainReq = {0};
-  SJson          *pJson = NULL;
   SJson          *postContent = NULL;
   char           *pContStr = NULL;
   bool            isSuperUser = false;
@@ -1957,8 +1936,8 @@ static int32_t mndProcessDrainXnodeReq(SRpcMsg *pReq) {
     code = terrno;
     goto _OVER;
   }
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, migrationTimeout, pContStr, strlen(pContStr));
-  TAOS_CHECK_GOTO(mndCheckXnodedResponse(pReq, pJson), NULL, _OVER);
+  TAOS_CHECK_GOTO(mndXnodedRequest(XNODED_DRAIN, xnodeUrl, (SXnodedRequestTarget){.xnodeId = pObj->id},
+                                   migrationTimeout, pContStr, pReq, NULL), NULL, _OVER);
 
   SXnodeControlWrite write = {.req = pReq, .obj = pObj};
   code = mndRunXnodeWrite(pMnode, mndWriteXnodeControl, &write);
@@ -1980,9 +1959,6 @@ _OVER:
   if (pContStr != NULL) {
     taosMemoryFree(pContStr);
   }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
-  }
   mndReleaseXnode(pMnode, pObj);
   tFreeSMDrainXnodeReq(&drainReq);
   TAOS_RETURN(code);
@@ -1993,7 +1969,6 @@ static int32_t mndProcessUndrainXnodeReq(SRpcMsg *pReq) {
   int32_t         code = 0;
   SXnodeObj      *pObj = NULL;
   SMDrainXnodeReq undrainReq = {0};
-  SJson          *pJson = NULL;
   SJson          *postContent = NULL;
   char           *pContStr = NULL;
   int64_t         startMs = taosGetTimestampMs();
@@ -2031,8 +2006,8 @@ static int32_t mndProcessUndrainXnodeReq(SRpcMsg *pReq) {
     code = terrno;
     goto _OVER;
   }
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, migrationTimeout, pContStr, strlen(pContStr));
-  TAOS_CHECK_GOTO(mndCheckXnodedResponse(pReq, pJson), NULL, _OVER);
+  TAOS_CHECK_GOTO(mndXnodedRequest(XNODED_UNDRAIN, xnodeUrl, (SXnodedRequestTarget){.xnodeId = pObj->id},
+                                   migrationTimeout, pContStr, pReq, NULL), NULL, _OVER);
 
   SXnodeControlWrite write = {.req = pReq, .obj = pObj};
   code = mndRunXnodeWrite(pMnode, mndWriteXnodeControl, &write);
@@ -2054,9 +2029,6 @@ _OVER:
   }
   if (pContStr != NULL) {
     taosMemoryFree(pContStr);
-  }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
   }
   mndReleaseXnode(pMnode, pObj);
   tFreeSMDrainXnodeReq(&undrainReq);
@@ -2711,9 +2683,10 @@ static int32_t mndXnodeCheckRdbTargetBatch(const char *target, SJson *pTargets, 
     code = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
     goto _OVER;
   }
-  pResponse = mndSendReqRetJson(url, HTTP_TYPE_POST, timeout, body, strlen(body));
-  if (pResponse == NULL || tjsonGetObjectItem(pResponse, "conflict") == NULL) {
-    code = terrno != 0 ? terrno : TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  TAOS_CHECK_GOTO(mndXnodedRequest(XNODED_TARGET_CHECK, url, (SXnodedRequestTarget){0}, timeout, body, NULL,
+                                   &pResponse), NULL, _OVER);
+  if (tjsonGetObjectItem(pResponse, "conflict") == NULL) {
+    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
     goto _OVER;
   }
   TAOS_CHECK_GOTO(tjsonGetBoolValue(pResponse, "conflict", &conflict), NULL, _OVER);
@@ -3034,15 +3007,7 @@ static int32_t mndXnodeSendTaskCheck(SRpcMsg *pReq, const char *body) {
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN, "%s/task/check", XNODED_PIPE_SOCKET_URL);
   int64_t timeout = mndXnodeTaskCheckTimeout(pReq->xnodeTaskCheckDeadline, xnodeTaskCheckTimeoutMs);
   if (timeout <= 0) return TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
-  SJson *pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, timeout, body, strlen(body));
-  if (pJson == NULL) return terrno != 0 ? terrno : TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-  int32_t code = 0;
-  SJson *errorJson = tjsonGetObjectItem(pJson, "__inner_error");
-  if (errorJson != NULL) {
-    code = mndXnodeSetErrorResponse(pReq, TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR, cJSON_GetStringValue(errorJson));
-  }
-  tjsonDelete(pJson);
-  TAOS_RETURN(code);
+  return mndXnodedRequest(XNODED_TASK_CHECK, xnodeUrl, (SXnodedRequestTarget){0}, timeout, body, pReq, NULL);
 }
 
 static int32_t mndValidateXnodeTaskReq(SRpcMsg *pReq, SMCreateXnodeTaskReq *pCreateReq, int8_t type,
@@ -3223,10 +3188,9 @@ _OVER:
 // surfaced to the client.
 static void httpStartXnodeTask(const SXnodeTaskObj *pObj, const char *pContStr) {
   char   xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
-  SJson *pJson = NULL;
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/task/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, pContStr, strlen(pContStr));
-  if (pJson != NULL) tjsonDelete(pJson);
+  (void)mndXnodedRequest(XNODED_TASK_START, xnodeUrl, (SXnodedRequestTarget){.taskId = pObj->id}, defaultTimeout,
+                         pContStr, NULL, NULL);
 }
 
 typedef enum {
@@ -3349,7 +3313,6 @@ static int32_t mndProcessStopXnodeTaskReq(SRpcMsg *pReq) {
   SXnodeTaskObj     *pObj = NULL;
   SMStopXnodeTaskReq stopReq = {0};
   SXnodeTaskStateWrite write = {.req = pReq};
-  SJson             *pJson = NULL;
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_STOP_XNODE_TASK);
   if (code != TSDB_CODE_SUCCESS) {
@@ -3385,14 +3348,12 @@ static int32_t mndProcessStopXnodeTaskReq(SRpcMsg *pReq) {
   // send request
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/task/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, defaultTimeout, NULL, 0);
+  (void)mndXnodedRequest(XNODED_TASK_STOP, xnodeUrl, (SXnodedRequestTarget){.taskId = pObj->id}, defaultTimeout,
+                         NULL, NULL, NULL);
 
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode task:%d, failed to stop since %s", stopReq.tid, tstrerror(code));
-  }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
   }
   mndReleaseXnodeTask(pMnode, pObj);
   tFreeSMUpdateXnodeTaskReq(&write.update);
@@ -3892,7 +3853,8 @@ static int32_t mndProcessDropXnodeTaskReq(SRpcMsg *pReq) {
   write.cleanup = pObj->type == XNODE_TASK_TYPE_REPLICA || mndXnodeIsRdbTask(pObj);
   taosRUnLockLatch(&pObj->lock);
   if (!write.cleanup) {
-    pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, defaultTimeout, NULL, 0);
+    (void)mndXnodedRequest(XNODED_TASK_DROP, xnodeUrl, (SXnodedRequestTarget){.taskId = pObj->id}, defaultTimeout, NULL,
+                           NULL, NULL);
     code = mndRunXnodeWrite(pMnode, mndWriteXnodeTaskDrop, &write);
     if (code == 0) {
       code = TSDB_CODE_ACTION_IN_PROGRESS;
@@ -3901,8 +3863,9 @@ static int32_t mndProcessDropXnodeTaskReq(SRpcMsg *pReq) {
   }
 
   TAOS_CHECK_GOTO(mndRunXnodeWrite(pMnode, mndWriteXnodeTaskDrop, &write), NULL, _OVER);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, write.body, strlen(write.body));
-  TAOS_CHECK_GOTO(mndCheckXnodedResponse(pReq, pJson), NULL, _OVER);
+  TAOS_CHECK_GOTO(mndXnodedRequest(XNODED_TASK_CLEANUP, xnodeUrl, (SXnodedRequestTarget){.taskId = pObj->id},
+                                   defaultTimeout, write.body, pReq, &pJson),
+                  NULL, _OVER);
   cJSON *cleanup = (cJSON *)tjsonGetObjectItem(pJson, "cleanup_required");
   if (!cJSON_IsTrue(cleanup)) {
     code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
@@ -4320,7 +4283,14 @@ static int32_t mndXnodeSkipJsonLiteral(const char *input, int32_t len, int32_t *
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t mndXnodeSkipJsonValue(const char *input, int32_t len, int32_t *pos, int32_t depth) {
+typedef struct SXnodeJsonField {
+  const char             *name;
+  struct SXnodeJsonField *members;
+  SXnodeJsonSpan          span;
+} SXnodeJsonField;
+
+static int32_t mndXnodeScanJsonValue(const char *input, int32_t len, int32_t *pos, int32_t depth,
+                                     SXnodeJsonField *fields) {
   if (depth > XNODE_SHOW_JSON_MAX_DEPTH) return mndXnodeProtectionError();
   if (*pos >= len) return mndXnodeProtectionError();
   if (input[*pos] == '"') return mndXnodeSkipJsonString(input, len, pos);
@@ -4339,17 +4309,39 @@ static int32_t mndXnodeSkipJsonValue(const char *input, int32_t len, int32_t *po
         if (input[(*pos)++] != ',') return mndXnodeProtectionError();
         mndXnodeSkipJsonWhitespace(input, len, pos);
       }
+      SXnodeJsonField *field = NULL;
       if (open == '{') {
+        int32_t keyStart = *pos;
         if (mndXnodeSkipJsonString(input, len, pos) != TSDB_CODE_SUCCESS) return mndXnodeProtectionError();
+        if (fields != NULL) {
+          cJSON *key = cJSON_ParseWithLength(input + keyStart, *pos - keyStart);
+          if (key == NULL) return mndXnodeProtectionError();
+          for (SXnodeJsonField *entry = fields; entry->name != NULL; ++entry) {
+            if (strcmp(key->valuestring, entry->name) == 0) {
+              field = entry;
+              break;
+            }
+          }
+          cJSON_Delete(key);
+          if (field != NULL && field->span.present) return mndXnodeProtectionError();
+        }
         mndXnodeSkipJsonWhitespace(input, len, pos);
         if (*pos >= len || input[(*pos)++] != ':') return mndXnodeProtectionError();
         mndXnodeSkipJsonWhitespace(input, len, pos);
       }
-      if (mndXnodeSkipJsonValue(input, len, pos, depth + 1) != TSDB_CODE_SUCCESS) return mndXnodeProtectionError();
+      int32_t start = *pos;
+      if (mndXnodeScanJsonValue(input, len, pos, depth + 1, field != NULL ? field->members : NULL) != 0) {
+        return mndXnodeProtectionError();
+      }
+      if (field != NULL) field->span = (SXnodeJsonSpan){.start = start, .end = *pos, .present = true};
       first = false;
     }
   }
   return mndXnodeSkipJsonLiteral(input, len, pos);
+}
+
+static int32_t mndXnodeSkipJsonValue(const char *input, int32_t len, int32_t *pos, int32_t depth) {
+  return mndXnodeScanJsonValue(input, len, pos, depth, NULL);
 }
 
 static int32_t mndXnodeFindJobConfigSpans(const char *config, int32_t configLen, SXnodeJsonSpan *from,
@@ -7175,7 +7167,6 @@ static int32_t mndProcessRebalanceXnodeJobReq(SRpcMsg *pReq) {
   int32_t                code = -1;
   SXnodeJobObj          *pObj = NULL;
   SMRebalanceXnodeJobReq rebalanceReq = {0};
-  SJson                 *pJson = NULL;
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_REBALANCE_XNODE_JOB);
   if (code != TSDB_CODE_SUCCESS) {
@@ -7205,14 +7196,12 @@ static int32_t mndProcessRebalanceXnodeJobReq(SRpcMsg *pReq) {
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/rebalance/manual/%d/%d/%d", XNODED_PIPE_SOCKET_URL, pObj->taskId, pObj->id,
            rebalanceReq.xnodeId);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, NULL, 0);
+  SXnodedRequestTarget target = {.xnodeId = rebalanceReq.xnodeId, .taskId = pObj->taskId, .jobId = pObj->id};
+  (void)mndXnodedRequest(XNODED_REBALANCE_MANUAL, xnodeUrl, target, defaultTimeout, NULL, NULL, NULL);
 
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode:%d, failed to rebalance xnode job since %s", rebalanceReq.jid, tstrerror(code));
-  }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
   }
   mndReleaseXnodeJob(pMnode, pObj);
   tFreeSMRebalanceXnodeJobReq(&rebalanceReq);
@@ -7929,10 +7918,8 @@ void httpRebalanceAuto(SArray *pResult) {
   }
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/rebalance/auto", XNODED_PIPE_SOCKET_URL);
-  SJson* pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, pContStr, strlen(pContStr));
-  if (pJson) {
-    tjsonDelete(pJson);
-  }
+  (void)mndXnodedRequest(XNODED_REBALANCE_AUTO, xnodeUrl, (SXnodedRequestTarget){0}, defaultTimeout, pContStr, NULL,
+                         NULL);
 
 _OVER:
   if (pJsonArr != NULL) tjsonDelete(pJsonArr);
@@ -8297,255 +8284,303 @@ static void mndCancelGetNextXnodeJob(SMnode *pMnode, void *pIter) {
 
 static size_t taosCurlWriteData(char *pCont, size_t contLen, size_t nmemb, void *userdata) {
   SCurlResp *pRsp = userdata;
-  if (contLen == 0 || nmemb == 0 || pCont == NULL) {
-    pRsp->dataLen = 0;
-    pRsp->data = NULL;
-    uError("curl response is received, len:%" PRId64, pRsp->dataLen);
+  if (contLen == 0 || nmemb == 0) return 0;
+  if (nmemb > (SIZE_MAX - pRsp->dataLen - 1) / contLen) {
+    pRsp->writeResult = XNODED_WRITE_NO_MEMORY;
     return 0;
   }
-
-  int64_t newDataSize = (int64_t)contLen * nmemb;
-  int64_t size = pRsp->dataLen + newDataSize;
-
-  if (pRsp->data == NULL) {
-    pRsp->data = taosMemoryMalloc(size + 1);
-    if (pRsp->data == NULL) {
-      uError("failed to prepare recv buffer for post rsp, len:%d, code:%s", (int32_t)size + 1, tstrerror(terrno));
-      return 0;  // return the recv length, if failed, return 0
+  size_t bytes = contLen * nmemb;
+  size_t size = pRsp->dataLen + bytes;
+  if (pRsp->dataLen <= XNODED_MAX_ERROR_BYTES && size > XNODED_MAX_ERROR_BYTES) {
+    if (curl_easy_getinfo(pRsp->curl, CURLINFO_RESPONSE_CODE, &pRsp->status) != CURLE_OK) return 0;
+    if (pRsp->status != 200 && pRsp->status != 204) {
+      pRsp->writeResult = XNODED_WRITE_TOO_LARGE;
+      return 0;
     }
-  } else {
-    char *p = taosMemoryRealloc(pRsp->data, size + 1);
-    if (p == NULL) {
-      uError("failed to prepare recv buffer for post rsp, len:%d, code:%s", (int32_t)size + 1, tstrerror(terrno));
-      return 0;  // return the recv length, if failed, return 0
-    }
-
-    pRsp->data = p;
   }
-
-  if (pRsp->data != NULL) {
-    (void)memcpy(pRsp->data + pRsp->dataLen, pCont, newDataSize);
-
-    pRsp->dataLen = size;
-    pRsp->data[size] = 0;
-
-    uDebugL("curl response is received, len:%" PRId64 ", content:%s", size, pRsp->data);
-    return newDataSize;
-  } else {
-    pRsp->dataLen = 0;
-    uError("failed to malloc curl response");
+  char *data = taosMemoryRealloc(pRsp->data, size + 1);
+  if (data == NULL) {
+    pRsp->writeResult = XNODED_WRITE_NO_MEMORY;
     return 0;
   }
+  memcpy(data + pRsp->dataLen, pCont, bytes);
+  data[size] = 0;
+  pRsp->data = data;
+  pRsp->dataLen = size;
+  return bytes;
 }
 
-static int32_t taosCurlGetRequest(const char *url, SCurlResp *pRsp, int64_t timeout, const char *socketPath) {
-  CURL   *curl = NULL;
-  int32_t code = 0;
-  int32_t lino = 0;
-
-  curl = curl_easy_init();
-  if (curl == NULL) {
-    uError("failed to create curl handle");
-    return -1;
-  }
-
-  #ifndef WINDOWS
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socketPath), &lino, _OVER);
-  #endif
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_URL, url), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, taosCurlWriteData), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_WRITEDATA, pRsp), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout), &lino, _OVER);
-
-  uDebug("curl get request will sent, url:%s", url);
-  CURLcode curlCode = curl_easy_perform(curl);
-  if (curlCode != CURLE_OK) {
-    if (curlCode == CURLE_OPERATION_TIMEDOUT) {
-      mError("xnode failed to perform curl action, code:%d", curlCode);
-      code = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
-      goto _OVER;
-    }
-    uError("failed to perform curl action, code:%d", curlCode);
-    code = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
-    goto _OVER;
-  }
-
-  long http_code = 0;
-  TAOS_CHECK_GOTO(curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code), &lino, _OVER);
-  if (http_code != 200) {
-    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-  }
-
-_OVER:
-  if (curl != NULL) curl_easy_cleanup(curl);
-  XND_LOG_END(code, lino);
-  return code;
+static bool mndXnodedJsonType(const char *contentType) {
+  const char json[] = "application/json";
+  if (contentType == NULL) return false;
+  while (*contentType == ' ' || *contentType == '\t') ++contentType;
+  if (strncasecmp(contentType, json, sizeof(json) - 1) != 0) return false;
+  contentType += sizeof(json) - 1;
+  while (*contentType == ' ' || *contentType == '\t') ++contentType;
+  return *contentType == 0 || *contentType == ';';
 }
 
-static int32_t taosCurlPostRequest(const char *url, SCurlResp *pRsp, const char *buf, int64_t bufLen, int64_t timeout,
-                                   const char *socketPath) {
+static int32_t mndXnodedPerform(EXnodedMethod method, const char *url, int64_t timeout, const char *body,
+                                 const char *socketPath, SCurlResp *pRsp) {
+  int32_t            code = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
   struct curl_slist *headers = NULL;
-  CURL              *curl = NULL;
-  int32_t            code = 0;
-  int32_t            lino = 0;
-
-  curl = curl_easy_init();
-  if (curl == NULL) {
-    mError("xnode failed to create curl handle");
-    return -1;
-  }
-
-  headers = curl_slist_append(headers, "Content-Type:application/json;charset=UTF-8");
-  #ifndef WINDOWS
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socketPath), &lino, _OVER);
-  #endif
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_URL, url), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, taosCurlWriteData), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_WRITEDATA, pRsp), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_POST, 1L), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)bufLen), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_POSTFIELDS, buf), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_VERBOSE, 0L), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L), &lino, _OVER);
-
-  mDebug("xnode curl post request will sent, url:%s len:%" PRId64 " content:%s", url, bufLen, buf);
-  CURLcode curlCode = curl_easy_perform(curl);
-
-  if (curlCode != CURLE_OK) {
-    if (curlCode == CURLE_OPERATION_TIMEDOUT) {
-      mError("xnode failed to perform curl action, code:%d", curlCode);
-      code = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+  char              *contentType = NULL;
+  CURL              *curl = curl_easy_init();
+  if (curl == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+  pRsp->curl = curl;
+#ifndef WINDOWS
+  if (curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socketPath) != CURLE_OK) goto _OVER;
+#endif
+  if (curl_easy_setopt(curl, CURLOPT_URL, url) != CURLE_OK) goto _OVER;
+  if (curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, taosCurlWriteData) != CURLE_OK) goto _OVER;
+  if (curl_easy_setopt(curl, CURLOPT_WRITEDATA, pRsp) != CURLE_OK) goto _OVER;
+  if (curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout) != CURLE_OK) goto _OVER;
+  if (curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) != CURLE_OK) goto _OVER;
+  if (method == XNODED_POST) {
+    headers = curl_slist_append(NULL, "Content-Type:application/json;charset=UTF-8");
+    if (headers == NULL) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
       goto _OVER;
     }
-    uError("xnode failed to perform curl action, code:%d", curlCode);
-    code = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
+    if (curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) != CURLE_OK) goto _OVER;
+    if (curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body != NULL ? body : "") != CURLE_OK) goto _OVER;
+  } else if (method == XNODED_DELETE) {
+    if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE") != CURLE_OK) goto _OVER;
+  }
+
+  CURLcode result = curl_easy_perform(curl);
+  if (result != CURLE_OK) {
+    if (pRsp->writeResult == XNODED_WRITE_TOO_LARGE) {
+      code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+    } else if (pRsp->writeResult == XNODED_WRITE_NO_MEMORY) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+    } else {
+      code = result == CURLE_OPERATION_TIMEDOUT ? TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT
+                                                : TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
+    }
     goto _OVER;
   }
-
-  long http_code = 0;
-  TAOS_CHECK_GOTO(curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code), &lino, _OVER);
-  if (http_code != 200) {
-    mError("xnode failed to perform curl action, http code:%ld", http_code);
-    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-  }
+  if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &pRsp->status) != CURLE_OK) goto _OVER;
+  if (curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &contentType) != CURLE_OK) goto _OVER;
+  pRsp->isJson = mndXnodedJsonType(contentType);
+  code = TSDB_CODE_SUCCESS;
 
 _OVER:
-  if (curl != NULL) {
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-  }
-  XND_LOG_END(code, lino);
+  curl_slist_free_all(headers);
+  curl_easy_cleanup(curl);
+  pRsp->curl = NULL;
   return code;
 }
 
-static int32_t taosCurlDeleteRequest(const char *url, SCurlResp *pRsp, int64_t timeout, const char *socketPath) {
-  CURL   *curl = NULL;
-  int32_t code = 0;
-  int32_t lino = 0;
+typedef struct {
+  const char *id;
+  const char *reason;
+  const char *message;
+  uint32_t    nodeId;
+  uint32_t    jobs;
+} SXnodedError;
 
-  curl = curl_easy_init();
-  if (curl == NULL) {
-    uError("xnode failed to create curl handle");
-    return -1;
+static bool mndXnodedReadPositiveInt(const char *data, SXnodeJsonSpan span, uint32_t limit, uint32_t *value) {
+  if (!span.present) return true;
+  uint32_t result = 0;
+  for (int32_t pos = span.start; pos < span.end; ++pos) {
+    if (data[pos] < '0' || data[pos] > '9') return false;
+    uint32_t digit = (uint32_t)(data[pos] - '0');
+    if (result > (limit - digit) / 10) return false;
+    result = result * 10 + digit;
   }
-
-  #ifndef WINDOWS
-  if (curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socketPath)) goto _OVER;
-  #endif
-  if (curl_easy_setopt(curl, CURLOPT_URL, url) != 0) goto _OVER;
-  if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE") != 0) goto _OVER;
-  if (curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, taosCurlWriteData) != 0) goto _OVER;
-  if (curl_easy_setopt(curl, CURLOPT_WRITEDATA, pRsp) != 0) goto _OVER;
-  if (curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout) != 0) goto _OVER;
-
-  uDebug("xnode curl get request will sent, url:%s", url);
-  CURLcode curlCode = curl_easy_perform(curl);
-  if (curlCode != CURLE_OK) {
-    uError("xnode failed to perform curl action, curl code:%d", curlCode);
-    if (curlCode == CURLE_OPERATION_TIMEDOUT) {
-      code = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
-      goto _OVER;
-    }
-    code = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
-    goto _OVER;
-  }
-
-  long http_code = 0;
-  TAOS_CHECK_GOTO(curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code), &lino, _OVER);
-  if (http_code != 200 && http_code != 204) {
-    uError("xnode curl request response http code:%ld", http_code);
-    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-  }
-
-_OVER:
-  if (curl != NULL) curl_easy_cleanup(curl);
-  XND_LOG_END(code, lino);
-  return code;
+  if (result == 0) return false;
+  *value = result;
+  return true;
 }
 
-SJson *mndSendReqRetJson(const char *url, EHttpType type, int64_t timeout, const char *buf, int64_t bufLen) {
-  SJson    *pJson = NULL;
-  SCurlResp curlRsp = {0};
-  char      socketPath[PATH_MAX] = {0};
+static cJSON *mndParseXnodedError(const SXnodedResponse *pRsp, SXnodedError *error) {
+  if (!pRsp->isJson || pRsp->data == NULL || pRsp->dataLen == 0) return NULL;
+  enum { XNODED_PARAM_NODE_ID, XNODED_PARAM_JOBS, XNODED_PARAM_COUNT };
+  SXnodeJsonField params[XNODED_PARAM_COUNT + 1] = {
+      [XNODED_PARAM_NODE_ID] = {.name = "xnode_id"}, [XNODED_PARAM_JOBS] = {.name = "jobs"}};
+  SXnodeJsonField fields[] = {{.name = "error_id"}, {.name = "params", .members = params}, {.name = "message"}, {0}};
+  int32_t         len = (int32_t)pRsp->dataLen;
+  int32_t         pos = 0;
+  mndXnodeSkipJsonWhitespace(pRsp->data, len, &pos);
+  if (!mndXnodeUtf8Valid(pRsp->data, len) || mndXnodeScanJsonValue(pRsp->data, len, &pos, 0, fields) != 0 ||
+      !mndXnodedReadPositiveInt(pRsp->data, params[XNODED_PARAM_NODE_ID].span, INT32_MAX, &error->nodeId) ||
+      !mndXnodedReadPositiveInt(pRsp->data, params[XNODED_PARAM_JOBS].span, UINT32_MAX, &error->jobs)) {
+    return NULL;
+  }
+  mndXnodeSkipJsonWhitespace(pRsp->data, len, &pos);
+  return pos == len ? cJSON_ParseWithLength(pRsp->data, len) : NULL;
+}
 
+static bool mndXnodedMessageValid(const char *message) {
+  if (message == NULL) return false;
+  for (size_t pos = 0; message[pos] != '\0'; ++pos) {
+    if (pos >= XNODED_MAX_MESSAGE_BYTES || (unsigned char)message[pos] < 0x20) return false;
+  }
+  return true;
+}
+
+static int32_t mndDecodeXnodedError(EXnodedOp op, int32_t nodeId, long status, const cJSON *root, SXnodedError *error) {
+  error->reason = "invalid error object";
+  if (!cJSON_IsObject(root)) return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "error_id"));
+  if (name == NULL || !cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(root, "params"))) {
+    return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  }
+  size_t nameLen = strlen(name);
+  if (name[0] < 'A' || name[0] > 'Z' || nameLen > 64 || strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != nameLen) {
+    return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  }
+  error->id = name;
+  if (strcmp(name, "XNODED_ERROR") == 0) {
+    error->reason = "controller error";
+    const char *message = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "message"));
+    if (mndXnodedMessageValid(message)) error->message = message;
+    return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  }
+  error->reason = "unexpected HTTP status";
+  if (status != 409) return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  error->reason = "unexpected operation or parameters";
+  if (strcmp(name, "XNODE_OWNED_BY_OTHER_CLUSTER") == 0) {
+    if (op != XNODED_CREATE || error->nodeId != 0 || error->jobs != 0) return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+    return TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER;
+  }
+  bool matchesNode = nodeId > 0 && error->nodeId == (uint32_t)nodeId;
+  if (strcmp(name, "XNODE_BUSY") == 0) {
+    if ((op != XNODED_DRAIN && op != XNODED_UNDRAIN) || !matchesNode || error->jobs != 0) {
+      return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+    }
+    return TSDB_CODE_MND_XNODE_BUSY;
+  }
+  if (strcmp(name, "XNODE_HAS_JOBS") == 0) {
+    if (op != XNODED_UNDRAIN || !matchesNode || error->jobs == 0) {
+      return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+    }
+    return TSDB_CODE_MND_XNODE_HAS_JOBS;
+  }
+  error->reason = "unknown error id";
+  return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+}
+
+static void mndXnodedErrorDetail(SRpcMsg *pReq, int32_t code, int32_t nodeId, const SXnodedError *error) {
+  if (pReq == NULL) return;
+  char detail[XNODED_MAX_MESSAGE_BYTES + 128] = {0};
+  if (code == TSDB_CODE_MND_XNODE_BUSY) {
+    (void)snprintf(detail, sizeof(detail), "Xnode %d is busy; retry later", nodeId);
+  } else if (code == TSDB_CODE_MND_XNODE_HAS_JOBS) {
+    (void)snprintf(detail, sizeof(detail), "Xnode %d still has %" PRIu32 " job(s); drop or move them before undraining",
+                   nodeId, error->jobs);
+  } else if (code == TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER) {
+    tstrncpy(detail, tstrerror(code), sizeof(detail));
+  } else if (error->message != NULL && error->message[0] != 0) {
+    (void)snprintf(detail, sizeof(detail), "%s, since: %s", tstrerror(code), error->message);
+  } else {
+    return;
+  }
+  int32_t length = (int32_t)strlen(detail) + 1;
+  void   *response = rpcMallocCont(length);
+  if (response == NULL) return;
+  memcpy(response, detail, length);
+  pReq->info.rsp = response;
+  pReq->info.rspLen = length;
+}
+
+static void mndLogXnodedFailure(EXnodedOp op, SXnodedRequestTarget target, long status, int32_t code,
+                                const char *errorId, const char *reason) {
+  char context[80] = {0};
+  if (op == XNODED_REBALANCE_MANUAL) {
+    (void)snprintf(context, sizeof(context), ", task:%d, job:%d, node:%d", target.taskId, target.jobId, target.xnodeId);
+  } else if (op == XNODED_AGENT_ADD || op == XNODED_AGENT_DROP) {
+    (void)snprintf(context, sizeof(context), ", agent:%d", target.agentId);
+  } else if (target.taskId != 0) {
+    (void)snprintf(context, sizeof(context), ", task:%d", target.taskId);
+  } else if (target.xnodeId != 0) {
+    (void)snprintf(context, sizeof(context), ", node:%d", target.xnodeId);
+  }
+  mError("xnoded %s failed%s, HTTP status:%ld, error_id:%s, reason:%s, code:0x%x:%s", xnodedOps[op].name, context,
+         status, errorId != NULL ? errorId : "-", reason, code, tstrerror(code));
+}
+
+static void mndLogXnodedOversizedError(EXnodedOp op, SXnodedRequestTarget target, long status) {
+  char reason[64] = {0};
+  (void)snprintf(reason, sizeof(reason), "error body exceeds %d bytes", XNODED_MAX_ERROR_BYTES);
+  mndLogXnodedFailure(op, target, status, TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR, NULL, reason);
+}
+
+static bool mndXnodedOpValid(EXnodedOp op) {
+  return (unsigned)op < XNODED_OP_COUNT && xnodedOps[op].name != NULL;
+}
+
+int32_t mndHandleXnodedResponse(EXnodedOp op, SXnodedRequestTarget target, const SXnodedResponse *pRsp, SRpcMsg *pReq,
+                                 SJson **ppJson) {
+  if (ppJson != NULL) *ppJson = NULL;
+  if (!mndXnodedOpValid(op) || pRsp == NULL) TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  if (pRsp->status == 200 || (pRsp->status == 204 && xnodedOps[op].method == XNODED_DELETE)) {
+    if (pRsp->dataLen == 0 && ppJson == NULL) TAOS_RETURN(TSDB_CODE_SUCCESS);
+    cJSON *root = pRsp->dataLen == 0 ? cJSON_CreateObject() : cJSON_ParseWithLength(pRsp->data, pRsp->dataLen);
+    if (root == NULL) {
+      int32_t code = pRsp->dataLen == 0 ? TSDB_CODE_OUT_OF_MEMORY : TSDB_CODE_INVALID_JSON_FORMAT;
+      const char *reason = pRsp->dataLen == 0 ? "response allocation failed" : "failed to parse success response";
+      mndLogXnodedFailure(op, target, pRsp->status, code, NULL, reason);
+      TAOS_RETURN(code);
+    }
+    if (cJSON_IsObject(root) && cJSON_GetObjectItemCaseSensitive(root, "error_id") != NULL) {
+      mndLogXnodedFailure(op, target, pRsp->status, TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR, NULL,
+                          "error_id in success response");
+      cJSON_Delete(root);
+      TAOS_RETURN(TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+    }
+    if (ppJson != NULL) {
+      *ppJson = root;
+    } else {
+      cJSON_Delete(root);
+    }
+    TAOS_RETURN(TSDB_CODE_SUCCESS);
+  }
+
+  if (pRsp->dataLen > XNODED_MAX_ERROR_BYTES) {
+    mndLogXnodedOversizedError(op, target, pRsp->status);
+    TAOS_RETURN(TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+  }
+  SXnodedError error = {0};
+  cJSON       *root = mndParseXnodedError(pRsp, &error);
+  int32_t      code = mndDecodeXnodedError(op, target.xnodeId, pRsp->status, root, &error);
+  const char  *reason = !pRsp->isJson ? "unexpected media type" : error.reason;
+  mndLogXnodedFailure(op, target, pRsp->status, code, error.id,
+                      code == TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR ? reason : "business error");
+  mndXnodedErrorDetail(pReq, code, target.xnodeId, &error);
+  cJSON_Delete(root);
+  TAOS_RETURN(code);
+}
+
+int32_t mndXnodedRequest(EXnodedOp op, const char *url, SXnodedRequestTarget target, int64_t timeout, const char *body,
+                          SRpcMsg *pReq, SJson **ppJson) {
+  if (ppJson != NULL) *ppJson = NULL;
+  if (!mndXnodedOpValid(op)) TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  char socketPath[PATH_MAX] = {0};
   getXnodedPipeName(socketPath, sizeof(socketPath));
-  #ifndef WINDOWS
+#ifndef WINDOWS
   int32_t sockCode = taosCheckPrivateSocket(socketPath);
   if (sockCode != TSDB_CODE_SUCCESS) {
-    uError("xnode failed to send request, socket path:%s is unavailable or untrusted since %s", socketPath,
-           tstrerror(sockCode));
-    terrno = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
-    goto _EXIT;
+    char reason[256] = {0};
+    (void)snprintf(reason, sizeof(reason), "socket unavailable since %s", tstrerror(sockCode));
+    mndLogXnodedFailure(op, target, 0, TSDB_CODE_MND_XNODE_URL_CANT_ACCESS, NULL, reason);
+    TAOS_RETURN(TSDB_CODE_MND_XNODE_URL_CANT_ACCESS);
   }
-  #endif
-  if (type == HTTP_TYPE_GET) {
-    if ((terrno = taosCurlGetRequest(url, &curlRsp, timeout, socketPath)) != 0) {
-      goto _OVER;
-    }
-  } else if (type == HTTP_TYPE_POST) {
-    if ((terrno = taosCurlPostRequest(url, &curlRsp, buf, bufLen, timeout, socketPath)) != 0) {
-      goto _OVER;
-    }
-  } else if (type == HTTP_TYPE_DELETE) {
-    if ((terrno = taosCurlDeleteRequest(url, &curlRsp, timeout, socketPath)) != 0) {
-      goto _OVER;
-    }
+#endif
+  SCurlResp response = {0};
+  int32_t   code = mndXnodedPerform(xnodedOps[op].method, url, timeout, body, socketPath, &response);
+  if (code == TSDB_CODE_SUCCESS) {
+    SXnodedResponse result = {response.status, response.isJson, response.data, response.dataLen};
+    code = mndHandleXnodedResponse(op, target, &result, pReq, ppJson);
+  } else if (response.writeResult == XNODED_WRITE_TOO_LARGE) {
+    mndLogXnodedOversizedError(op, target, response.status);
   } else {
-    uError("xnode invalid http type:%d", type);
-    terrno = TSDB_CODE_MND_XNODE_INVALID_MSG;
-    goto _EXIT;
+    const char *reason = code == TSDB_CODE_OUT_OF_MEMORY ? "request allocation failed" : "HTTP transfer failed";
+    mndLogXnodedFailure(op, target, response.status, code, NULL, reason);
   }
-
-_OVER:
-  if (terrno == TSDB_CODE_SUCCESS) {
-    if (curlRsp.data == NULL || curlRsp.dataLen == 0) {
-      pJson = tjsonCreateObject();
-      goto _EXIT;
-    }
-    pJson = tjsonParse(curlRsp.data);
-    if (pJson == NULL) {
-      terrno = TSDB_CODE_INVALID_JSON_FORMAT;
-      goto _EXIT;
-    }
-  } else if (terrno == TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR) {
-    pJson = tjsonCreateObject();
-    char *buf = taosMemCalloc(1, curlRsp.dataLen + 1);
-    (void)memcpy(buf, curlRsp.data, curlRsp.dataLen);
-    if (tjsonAddStringToObject(pJson, "__inner_error", buf) != TSDB_CODE_SUCCESS) {
-      taosMemoryFreeClear(buf);
-      goto _EXIT;
-    }
-    taosMemoryFreeClear(buf);
-  }
-
-_EXIT:
-  if (curlRsp.data != NULL) taosMemoryFreeClear(curlRsp.data);
-  if (terrno != TSDB_CODE_SUCCESS) {
-    mError("xnode failed to send request, url: %s, since:%s", url, tstrerror(terrno));
-  }
-  return pJson;
+  taosMemoryFree(response.data);
+  TAOS_RETURN(code);
 }
 
 static int32_t mndGetXnodeStatus(SXnodeObj *pObj, char *status, int32_t statusLen) {
@@ -8554,11 +8589,8 @@ static int32_t mndGetXnodeStatus(SXnodeObj *pObj, char *status, int32_t statusLe
 
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/xnode/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_GET, defaultTimeout, NULL, 0);
-  if (pJson == NULL) {
-    code = terrno;
-    goto _OVER;
-  }
+  TAOS_CHECK_GOTO(mndXnodedRequest(XNODED_STATUS, xnodeUrl, (SXnodedRequestTarget){.xnodeId = pObj->id},
+                                   defaultTimeout, NULL, NULL, &pJson), NULL, _OVER);
 
   code = tjsonGetStringValue2(pJson, "status", status, statusLen);
   if (code < 0) {
@@ -9585,7 +9617,6 @@ _OVER:
 
 static int32_t httpCreateAgent(SXnodeAgentObj *pObj) {
   int32_t code = 0;
-  SJson  *pJson = NULL;
   SJson  *postContent = NULL;
   char   *pContStr = NULL;
 
@@ -9602,7 +9633,8 @@ static int32_t httpCreateAgent(SXnodeAgentObj *pObj) {
     code = terrno;
     goto _OVER;
   }
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, pContStr, strlen(pContStr));
+  (void)mndXnodedRequest(XNODED_AGENT_ADD, xnodeUrl, (SXnodedRequestTarget){.agentId = pObj->id}, defaultTimeout,
+                         pContStr, NULL, NULL);
 
 _OVER:
   if (postContent != NULL) {
@@ -9610,9 +9642,6 @@ _OVER:
   }
   if (pContStr != NULL) {
     taosMemFree(pContStr);
-  }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
   }
   TAOS_RETURN(code);
 }
@@ -9854,13 +9883,10 @@ static int32_t mndProcessDropXnodeAgentReq(SRpcMsg *pReq) {
     goto _OVER;
   }
 
-  // send request to drop xnode task
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/agent/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
-  SJson *pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, defaultTimeout, NULL, 0);
-  if (pJson) {
-    tjsonDelete(pJson);
-  }
+  (void)mndXnodedRequest(XNODED_AGENT_DROP, xnodeUrl, (SXnodedRequestTarget){.agentId = pObj->id}, defaultTimeout,
+                         NULL, NULL, NULL);
 
   SXnodeAgentWrite write = {.req = pReq, .agent = pObj};
   code = mndRunXnodeWrite(pMnode, mndWriteXnodeAgentDrop, &write);
