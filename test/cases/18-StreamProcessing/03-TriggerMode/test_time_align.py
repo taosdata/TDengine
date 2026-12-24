@@ -532,7 +532,7 @@ class TestTimeAlign:
 
         1. A filtered raw row supplies PREV to a later row from another vgroup.
         2. Unconsumed alignment definitions still contribute timestamps.
-        3. Output raw includes timestamps from unselected columns.
+        3. Raw output does not include timestamps from unselected columns.
 
         Catalog:
             - Streams:Trigger:TimeAlign
@@ -547,7 +547,7 @@ class TestTimeAlign:
             - 2026-11-17 OpenAI Created
         """
         self._prepare("rowset")
-        self._create("filtered", "a:PREV:_a", raw=True, predicate="a_a=7 and b is not null")
+        self._create("filtered", "a:PREV:_a;b:PREV:_b", raw=True, predicate="a_a=7 and b is not null")
         self._create("selected", "a:PREV:_a;b:PREV:_a")
         self._create("all_raw", "a:PREV:_a;b:PREV:_a", raw=True)
         tdSql.execute(f"insert into {self.a} values ({self.base + 10000}, 7)")
@@ -555,7 +555,7 @@ class TestTimeAlign:
         tdSql.execute(f"insert into {self.c} values ({self.base + 16000}, 1)")
         self._expect_windows("filtered", [15000])
         self._expect_windows("selected", [10000, 15000])
-        self._expect_windows("all_raw", [10000, 15000, 16000])
+        self._expect_windows("all_raw", [10000, 15000])
 
     @pytest.mark.parametrize("precision", ["ms", "us", "ns"])
     def test_duration_boundary_matrix(self, precision):
@@ -709,7 +709,7 @@ class TestTimeAlign:
         tdSql.execute(f"insert into {self.a} values ({self.base}, 10)")
         tdSql.execute(f"insert into {self.c} values ({self.base}, 30)")
         self._create(
-            "sibling_input", "a:PREV:_p;marker:PREV:_p", raw=True,
+            "sibling_input", "a:PREV:_p;marker:PREV:_p;pulse:PREV:_p", raw=True,
             predicate="(a=17 and marker_p=2) or (pulse is not null and pulse=a_p)",
             source="meters", partition="partition by g", window="session(ts, 1s)",
         )
@@ -814,7 +814,7 @@ class TestTimeAlign:
     def test_period_selected_sources(self):
         """PERIOD uses participating source rows without computing PREV values.
 
-        1. Exclude unrelated sources unless output raw includes them.
+        1. Exclude unrelated sources regardless of raw output.
         2. Count a NULL aligned column and a sibling-column write on the same table.
         3. Preserve empty scheduling, reject PRE_FILTER, and switch source bindings.
         4. Restart without replaying historical rows into new PERIOD input flags.
@@ -852,14 +852,14 @@ class TestTimeAlign:
         tdSql.execute(f"insert into {self.c} values ({self.base + 10000}, 1)")
         self._wait_period_ticks()
         assert self._period_count("selected_p") == 0
-        assert self._period_count("raw_p") == 1
+        assert self._period_count("raw_p") == 0
         assert self._period_count("pair_p") == 0
 
         tdSql.execute(f"insert into {self.a} values ({self.base + 11000}, NULL)")
         tdSql.execute(f"insert into pair(ts,b) values ({self.base + 12000}, 1)")
         self._wait_period_ticks()
         assert self._period_count("selected_p") == 1
-        assert self._period_count("raw_p") == 2
+        assert self._period_count("raw_p") == 1
         assert self._period_count("pair_p") == 1
 
         before = self._period_patch_counts()
@@ -1036,7 +1036,7 @@ class TestTimeAlign:
         for name, source, predicate in (
             ("ordinary_history", self.b, "v=1 or v=2"),
             ("virtual_history", "vt", "b in (1, 2)"),
-            ("aligned_history", "table(time_align(table vt, true, 'a:PREV:_p'))",
+            ("aligned_history", "table(time_align(table vt, true, 'a:PREV:_p;b:PREV:_raw_b'))",
              "(b=1 and a_p=7) or (b=2 and a_p=9)"),
         ):
             tdSql.execute(
@@ -1123,7 +1123,7 @@ class TestTimeAlign:
         wide = "cast('1234567890123456789012345678.1234' as decimal(38,4))"
         negative = "cast('-1234.56' as decimal(12,2))"
         replacement = "cast('87.65' as decimal(12,2))"
-        rules = "price:PREV(2s):_short;price:PREV:_carry;total:PREV:_carry"
+        rules = "price:PREV(2s):_short;price:PREV:_carry;total:PREV:_carry;beat:PREV:_p"
         predicate = (
             "(beat in (1,2) and price_short is null and price_carry is null and total_carry is null) or "
             f"(beat=3 and price_short={negative} and price_carry={negative} and total_carry={wide}) or "
@@ -1467,7 +1467,7 @@ class TestTimeAlign:
         tdSql.execute(f"insert into raw_values values ({self.base}, 7, 9)")
         name = "physical_slots"
         tdSql.execute(
-            f"create stream {name} count_window(1) from table(time_align(table meters, true, 'v:PREV:_p')) "
+            f"create stream {name} count_window(1) from table(time_align(table meters, true, 'v:PREV:_p;beat:PREV:_p')) "
             f"partition by tbname, site stream_options(pre_filter(beat is not null and v_p=7)) into {name}_out "
             "tags(source_site int as site) as select _twstart as ws, _twrownum as n from probe"
         )
@@ -1527,7 +1527,7 @@ class TestTimeAlign:
             f"as timestamp)) or (beat=2 and voltage_p=9 and sampled_p="
             f"cast({next_sample} as timestamp))"
         )
-        self._create("mixed_clock", "voltage:PREV:_p;sampled:PREV:_p",
+        self._create("mixed_clock", "voltage:PREV:_p;sampled:PREV:_p;beat:PREV:_p",
                      raw=True, source="mixed", predicate=predicate)
         tdSql.execute(f"insert into {source}.beats values ({base_ms+1000}, 1)")
         self._expect_windows("mixed_clock", [second])
@@ -1567,7 +1567,7 @@ class TestTimeAlign:
         name = "shared_binding"
         tdSql.execute(
             f"create stream {name} count_window(1) "
-            "from table(time_align(table meters, true, 'lhs:PREV:_p;rhs:PREV:_p')) partition by tbname, site "
+            "from table(time_align(table meters, true, 'lhs:PREV:_p;rhs:PREV:_p;beat:PREV:_p')) partition by tbname, site "
             f"stream_options(pre_filter(beat is not null and lhs_p=7 and rhs_p=9)) into {name}_out "
             "tags(source_site int as site) as select _twstart as ws, _twrownum as n from probe"
         )

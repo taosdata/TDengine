@@ -679,6 +679,7 @@ typedef struct STempTableNode {
   // TIME_ALIGN over a view/derived table.
   SArray*    pAlignCols;  // SArray<SAlignOutCol>
   bool       outputRaw;
+  bool       fromVstExpansion;  // generated from a non-leaf virtual super table's leaves
 } STempTableNode;
 
 typedef struct STextTableNode {

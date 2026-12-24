@@ -455,10 +455,10 @@ extern int32_t tsStreamTriggerMaxMetas;
 // Idle TTL for an empty trigger meta pool: after this long with no pending metas, the pool is
 // shrunk directly to its minimum capacity. 0 disables the idle shrink.
 extern int32_t tsStreamTriggerMetaPoolIdleTtlMs;
-// Maximum number of VNode WAL versions replayed before a checkpoint's savedVer when restarting a
-// stream with checkpoint WAL progress. -1 disables fast restart; 0 skips checkpoint history.
+// Maximum WAL ingestion lookback in seconds when restarting a stream with checkpoint WAL
+// progress. -1 disables fast restart; 0 skips checkpoint history.
 // Unfinished historical backfill keeps the original startVer.
-extern int32_t tsStreamRestartReplayVersions;
+extern int32_t tsStreamRestartReplaySeconds;
 extern int64_t tsStreamBufferSizeBytes;
 extern bool    tsFilterScalarMode;
 extern int32_t tsPQSortMemThreshold;

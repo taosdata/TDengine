@@ -267,8 +267,9 @@ int32_t tsdbSttFileReadBlockData(SSttFileReader *reader, const SSttBlk *sttBlk, 
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s, offset:%" PRId64 ", size:%d",
+              TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino, tstrerror(code), reader->fd->path,
+              sttBlk->bInfo.offset, sttBlk->bInfo.szBlock);
   }
   return code;
 }
@@ -390,8 +391,9 @@ int32_t tsdbSttFileReadBlockDataByColumn(SSttFileReader *reader, const SSttBlk *
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s, offset:%" PRId64 ", key size:%d",
+              TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino, tstrerror(code), reader->fd->path,
+              sttBlk->bInfo.offset, sttBlk->bInfo.szKey);
   }
   return code;
 }
