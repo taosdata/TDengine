@@ -22,12 +22,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -403,11 +405,41 @@ TEST(StreamNotifyPersistTest, NotifyPersistOversizeEventOnly) {
   EXPECT_EQ(st.numOfRejected, 1);
   EXPECT_EQ(st.numOfEvents, 2);
   EXPECT_EQ(st.numOfRows, 2);
+  EXPECT_EQ(st.numOfSubmitted, 2);
 
   std::vector<SubmittedRow> rows = sink.rows();
   ASSERT_EQ(rows.size(), 2u);
-  EXPECT_NE(rows[0].json.find("before"), std::string::npos);
-  EXPECT_NE(rows[1].json.find("after"), std::string::npos);
+  EXPECT_NE(rows[0].messageId, rows[1].messageId);
+  // The inserter sorts rows by (ts, messageId), not by append order. Equal
+  // timestamps or a realtime clock adjustment must not change this check.
+  std::vector<std::string> actualEvents;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const SubmittedRow &row = rows[i];
+    SCOPED_TRACE(::testing::Message() << "row=" << i << " ts=" << row.ts
+                                    << " messageId=" << row.messageId
+                                    << " len=" << row.len << " json=" << row.json);
+    EXPECT_EQ(row.len, static_cast<int32_t>(row.json.size()));
+    EXPECT_LE(row.len, STREAM_NOTIFY_PERSIST_ROW_MAX_BYTES);
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> parsed(
+        cJSON_Parse(row.json.c_str()), cJSON_Delete);
+    ASSERT_NE(parsed, nullptr);
+    const cJSON *streamName = cJSON_GetObjectItem(parsed.get(), "streamName");
+    ASSERT_TRUE(cJSON_IsString(streamName));
+    EXPECT_STREQ(streamName->valuestring, name);
+    const cJSON *events = cJSON_GetObjectItem(parsed.get(), "events");
+    ASSERT_TRUE(cJSON_IsArray(events));
+    ASSERT_EQ(cJSON_GetArraySize(events), 1);
+    char *event = cJSON_PrintUnformatted(cJSON_GetArrayItem(events, 0));
+    ASSERT_NE(event, nullptr);
+    actualEvents.emplace_back(event);
+    cJSON_free(event);
+  }
+  // Compare complete events, so duplicates, missing events and corrupted
+  // payloads still fail even when the sink receives the two rows in reverse.
+  std::vector<std::string> expectedEvents = {before, after};
+  std::sort(actualEvents.begin(), actualEvents.end());
+  std::sort(expectedEvents.begin(), expectedEvents.end());
+  EXPECT_EQ(actualEvents, expectedEvents);
 
   EXPECT_EQ(streamNotifyPersistClose(&pContext, false), TSDB_CODE_SUCCESS);
 }
