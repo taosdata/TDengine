@@ -1499,7 +1499,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/25-Privileges/test_priv_dac_mac.py
 ,,y,.,./ci/pytest.sh pytest cases/25-Privileges/test_priv_subscribe.py
 # Defect 7237907749 (jobs 1252450, 1251641): temporarily disabled; restore after fix merges.
-#,,n,.,pytest cases/25-Privileges/test_priv_upgrade.py
+,,n,.,pytest cases/25-Privileges/test_priv_upgrade.py
 ,,n,.,pytest cases/25-Privileges/test_priv_upgrade_regression.py
 # 26-NodeManager
 ## 01-Dnode
