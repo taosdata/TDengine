@@ -376,7 +376,7 @@ taos> explain verbose true select last(_c0), x, y from vtable_order_limit.vn int
                 Output: columns=2 width=12                                                                                                                                                                                                                                                                    |
                 Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                                                                                                                                                       |
 
-taos> explain verbose true select last(_c0), x, y from vtable_order_limit.vn_last_us;
+taos> explain verbose true select last(_c0), x, y from vt_last_us.vn_last_us;
                                                                                                                                                   QUERY_PLAN                                                                                                                                                  |
 ===============================================================================================================================================================================================================================================================================================================
  -> Aggregate (functions=3 width=16 input_order=asc)                                                                                                                                                                                                                                                          |
@@ -495,10 +495,10 @@ taos> select cast(last(_c0) as bigint), last(x), last(y) from vtable_order_limit
 ========================================================
              1750046600030 |       20002 |      -99999 |
 
-taos> select cast(last(_c0) as bigint), x, y from vtable_order_limit.vn_last_us;
+taos> select cast(last(_c0) as bigint), x, y from vt_last_us.vn_last_us;
  cast(last(_c0) as bigint) |      x      |      y      |
 ========================================================
-             1750046400001 |           3 | NULL        |
+          1750046400001900 |           3 | NULL        |
 
 taos> select 1 as idx, case when x <> 0 then y else null end as val, cast(last(_c0) as bigint) as ts from vtable_order_limit.vn;
           idx          |     val     |          ts           |

@@ -26,6 +26,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <utility>
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -8195,6 +8196,173 @@ TEST(ScalarStreamPlaceholderTest, autoTwendJoinRangeIncludesOnlyDegenerateStart)
   tDestroyStRtFuncInfo(&runtime);
 }
 
+static SNode *scltPrecisionBound(EOperatorType op, const char *name,
+                                 int8_t keyPrec, int8_t valuePrec) {
+  SNode *expr = scltMakeStreamPlaceholder(name);
+  auto *fn = reinterpret_cast<SFunctionNode *>(expr);
+  fn->node.resType.precision = valuePrec;
+  auto *arg = nodesListGetNode(fn->pParameterList, 0);
+  reinterpret_cast<SValueNode *>(arg)->node.resType = fn->node.resType;
+  SNode *node = scltMakeExternalBound(op, expr);
+  auto *cmp = reinterpret_cast<SOperatorNode *>(node);
+  reinterpret_cast<SColumnNode *>(cmp->pLeft)->node.resType.precision = keyPrec;
+  cmp->flag = OPERATOR_FLAG_TIMESTAMP_COMPARE;
+  return node;
+}
+
+TEST(ScalarStreamPlaceholderTest, mixedPrecisionWindowBounds) {
+  SStreamRuntimeFuncInfo rt = {};
+  rt.pStreamPesudoFuncVals = taosArrayInit(4, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(rt.pStreamPesudoFuncVals, nullptr);
+  const STimeWindow inputs[] = {{1000, 1000}, {1001, 1900}, {1000, 3001},
+                                {-1999, -1}};
+  for (auto input : inputs) {
+    SSTriggerCalcParam param = {};
+    param.wstart = input.skey;
+    param.wend = input.ekey;
+    ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+  }
+
+  STimeRangeNode range = {};
+  range.type = QUERY_NODE_TIME_RANGE;
+  range.needCalc = true;
+  range.pStart = scltPrecisionBound(OP_TYPE_GREATER_THAN, "_twstart", 0, 1);
+  range.pEnd = scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twend", 0, 1);
+  auto *start = reinterpret_cast<SOperatorNode *>(range.pStart);
+  const STimeWindow expected[] = {{2, 1}, {2, 1}, {2, 3}, {-1, -1}};
+  for (bool automatic : {false, true}) {
+    if (automatic) start->flag |= OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE;
+    SExtWinTimeWindow wins[4] = {};
+    ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &rt, wins), 0);
+    for (int32_t i = 0; i < 4; ++i) {
+      SCOPED_TRACE(i);
+      rt.curIdx = i;
+      STimeWindow result = {};
+      ASSERT_EQ(streamCalcClosedWinTimeRange(&range, &rt, &result), 0);
+      EXPECT_EQ(result.skey, automatic && i == 0 ? 1 : expected[i].skey);
+      EXPECT_EQ(result.ekey, expected[i].ekey);
+      EXPECT_EQ(wins[i].tw.skey, result.skey);
+      EXPECT_EQ(wins[i].tw.ekey, result.ekey + 1);
+    }
+  }
+  nodesDestroyNode(range.pStart);
+  nodesDestroyNode(range.pEnd);
+  tDestroyStRtFuncInfo(&rt);
+}
+
+TEST(ScalarStreamPlaceholderTest, mixedPrecisionIntersectsBroadcastBounds) {
+  SStreamRuntimeFuncInfo rt = {};
+  rt.pStreamPesudoFuncVals = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(rt.pStreamPesudoFuncVals, nullptr);
+  SSTriggerCalcParam param = {};
+  param.wstart = 1001;
+  param.wend = 3900;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+  param.wstart = 3999;
+  param.wend = 7000;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+
+  auto literal = [](EOperatorType op, int64_t value) {
+    SNode *rhs = nullptr;
+    EXPECT_EQ(nodesMakeValueNodeFromInt64(value, &rhs), 0);
+    return scltMakeExternalBound(op, rhs);
+  };
+  STimeRangeNode range = {};
+  range.type = QUERY_NODE_TIME_RANGE;
+  range.needCalc = true;
+  SNode *start = scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twstart", 0, 1);
+  auto *cmp = reinterpret_cast<SOperatorNode *>(start);
+  std::swap(cmp->pLeft, cmp->pRight);
+  range.pStart =
+      scltMakeAndCondition({start, literal(OP_TYPE_GREATER_THAN, 2)});
+  range.pEnd = scltMakeAndCondition({
+      literal(OP_TYPE_LOWER_THAN, 6),
+      scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twend", 0, 1)});
+  SExtWinTimeWindow wins[2] = {};
+  ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &rt, wins), 0);
+  const STimeWindow expected[] = {{3, 4}, {4, 6}};
+  for (int i = 0; i < 2; ++i) {
+    rt.curIdx = i;
+    STimeWindow result = {};
+    bool valid = false;
+    ASSERT_EQ(streamCalcCurrWinTimeRange(&range, &rt, &result, &valid, 3), 0);
+    EXPECT_TRUE(valid);
+    EXPECT_EQ(result.skey, expected[i].skey);
+    EXPECT_EQ(result.ekey, expected[i].ekey);
+    EXPECT_EQ(wins[i].tw.skey, result.skey);
+    EXPECT_EQ(wins[i].tw.ekey, result.ekey);
+  }
+  nodesDestroyNode(range.pStart);
+  nodesDestroyNode(range.pEnd);
+  tDestroyStRtFuncInfo(&rt);
+}
+
+TEST(ScalarStreamPlaceholderTest, mixedPrecisionMissingFirstLowerBound) {
+  SStreamRuntimeFuncInfo rt = {};
+  rt.pStreamPesudoFuncVals = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(rt.pStreamPesudoFuncVals, nullptr);
+  SSTriggerCalcParam param = {};
+  param.wend = 1900;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+  param.hasPrevWindow = true;
+  param.prevWend = param.wend;
+  param.wend = 3900;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+
+  STimeRangeNode range = {};
+  range.type = QUERY_NODE_TIME_RANGE;
+  range.needCalc = true;
+  range.pStart = scltPrecisionBound(OP_TYPE_GREATER_THAN, "_tpre_wend", 0, 1);
+  range.pEnd = scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twend", 0, 1);
+  SExtWinTimeWindow wins[2] = {};
+  ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &rt, wins), 0);
+  EXPECT_EQ(wins[0].tw.skey, wins[0].tw.ekey);
+  EXPECT_LE(wins[0].tw.skey, wins[1].tw.skey);
+  EXPECT_EQ(wins[1].tw.skey, 2);
+  EXPECT_EQ(wins[1].tw.ekey, 4);
+  nodesDestroyNode(range.pStart);
+  nodesDestroyNode(range.pEnd);
+  tDestroyStRtFuncInfo(&rt);
+}
+
+TEST(ScalarStreamPlaceholderTest, mixedPrecisionOutsideTimestampDomain) {
+  SStreamRuntimeFuncInfo rt = {};
+  rt.pStreamPesudoFuncVals = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(rt.pStreamPesudoFuncVals, nullptr);
+  SSTriggerCalcParam param = {};
+  param.wstart = INT64_MIN;
+  param.wend = INT64_MAX;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+  param.wstart = INT64_MAX;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+
+  STimeRangeNode range = {};
+  range.type = QUERY_NODE_TIME_RANGE;
+  range.needCalc = true;
+  range.pStart = scltPrecisionBound(OP_TYPE_GREATER_EQUAL, "_twstart", 2, 0);
+  range.pEnd = scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twend", 2, 0);
+  SExtWinTimeWindow wins[2] = {};
+  ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &rt, wins), 0);
+  EXPECT_EQ(wins[0].tw.skey, INT64_MIN);
+  EXPECT_EQ(wins[0].tw.ekey, INT64_MAX);
+  EXPECT_GE(wins[1].tw.skey, wins[1].tw.ekey);
+
+  STimeWindow result = {};
+  ASSERT_EQ(streamCalcClosedWinTimeRange(&range, &rt, &result), 0);
+  EXPECT_EQ(result.skey, INT64_MIN);
+  EXPECT_EQ(result.ekey, INT64_MAX);
+  rt.curIdx = 1;
+  ASSERT_EQ(streamCalcClosedWinTimeRange(&range, &rt, &result), 0);
+  EXPECT_GT(result.skey, result.ekey);
+  bool valid = false;
+  ASSERT_EQ(streamCalcCurrWinTimeRange(&range, &rt, &result, &valid, 1), 0);
+  EXPECT_TRUE(valid);
+  EXPECT_EQ(result.skey, INT64_MIN);
+  nodesDestroyNode(range.pStart);
+  nodesDestroyNode(range.pEnd);
+  tDestroyStRtFuncInfo(&rt);
+}
+
 TEST(ScalarStreamPlaceholderTest, externalWindowUsesMaxLowerAndMinUpper) {
   SStreamRuntimeFuncInfo runtime = {};
   runtime.pStreamPesudoFuncVals = taosArrayInit(1, sizeof(SSTriggerCalcParam));
@@ -9374,6 +9542,10 @@ TEST(ScalarStreamPlaceholderTest, ordinaryRangePreservesNullPredecessor) {
     EXPECT_TRUE(valid);
     EXPECT_GT(result.skey, result.ekey);
     EXPECT_GT(result.ekey, INT64_MIN);  // Safe conversion to a closed reader range.
+
+    SExtWinTimeWindow win = {};
+    ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &runtime, &win), 0);
+    EXPECT_GE(win.tw.skey, win.tw.ekey);
 
     // The reader uses partial ranges as a conservative multi-window envelope.
     const int partial = variant == 2 ? 2 : 1;

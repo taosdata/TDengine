@@ -218,6 +218,37 @@ TEST_F(StreamReaderExtRangeTest, CalcRangeInclusiveUpperBoundKeepsBoundaryRow) {
   EXPECT_EQ(2000, ekey);
 }
 
+TEST_F(StreamReaderExtRangeTest, RoundVirtualBoundsToScanPrecision) {
+  info.pCalcTimeRange = makeTimeRange(true, OP_TYPE_GREATER_EQUAL, "_twstart",
+                                      OP_TYPE_LOWER_EQUAL, "_twend");
+  auto *range = reinterpret_cast<STimeRangeNode *>(info.pCalcTimeRange);
+  ASSERT_NE(range, nullptr);
+  auto *start = reinterpret_cast<SOperatorNode *>(range->pStart);
+  auto *end = reinterpret_cast<SOperatorNode *>(range->pEnd);
+  for (auto *op : {start, end}) {
+    ASSERT_NE(op, nullptr);
+    op->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+    auto *column = reinterpret_cast<SColumnNode *>(op->pLeft);
+    column->node.resType.precision = TSDB_TIME_PRECISION_MILLI;
+    auto *func = reinterpret_cast<SFunctionNode *>(op->pRight);
+    func->node.resType.precision = TSDB_TIME_PRECISION_MICRO;
+    auto *value = nodesListGetNode(func->pParameterList, 0);
+    reinterpret_cast<SValueNode *>(value)->node.resType = func->node.resType;
+  }
+
+  // Only the ticks strictly inside (-2ms, 2ms) satisfy both comparisons.
+  rt.pStreamPesudoFuncVals = makeParams({{-1900, 1900}});
+  ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
+  EXPECT_EQ(-1, skey);
+  EXPECT_EQ(1, ekey);
+
+  start->opType = OP_TYPE_GREATER_THAN;
+  end->opType = OP_TYPE_LOWER_THAN;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
+  EXPECT_EQ(-1, skey);
+  EXPECT_EQ(1, ekey);
+}
+
 TEST_F(StreamReaderExtRangeTest, CalcRangeExternalWindowUsesFirstStartAndLastEnd) {
   info.pCalcTimeRange = makeTimeRange(true, OP_TYPE_GREATER_EQUAL, "_twstart", OP_TYPE_LOWER_THAN, "_twend");
   rt.withExternalWindow = true;
@@ -225,6 +256,22 @@ TEST_F(StreamReaderExtRangeTest, CalcRangeExternalWindowUsesFirstStartAndLastEnd
   ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
   EXPECT_EQ(1000, skey);
   EXPECT_EQ(3999, ekey);
+}
+
+TEST_F(StreamReaderExtRangeTest, StrictUpperAtMaxIsNotUnbounded) {
+  info.pCalcTimeRange = makeTimeRange(true, OP_TYPE_GREATER_EQUAL, "_twstart",
+                                      OP_TYPE_LOWER_THAN, "_twend");
+  rt.withExternalWindow = true;
+  rt.pStreamPesudoFuncVals = makeParams({{1, 10}, {10, INT64_MAX}});
+  ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
+  EXPECT_EQ(1, skey);
+  EXPECT_EQ(INT64_MAX - 1, ekey);
+
+  rt.withExternalWindow = false;
+  rt.curIdx = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
+  EXPECT_EQ(10, skey);
+  EXPECT_EQ(INT64_MAX - 1, ekey);
 }
 
 TEST_F(StreamReaderExtRangeTest, CalcRangeSentinelEndBoundIsError) {

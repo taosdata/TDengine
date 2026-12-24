@@ -14034,6 +14034,24 @@ TEST_F(MndStreamDeployOwnershipTest, StaleReaderRepairCannotStopNewDeployment) {
   mStreamMgmt.hCtx = saved;
 }
 
+TEST_F(MndStreamDeployOwnershipTest, PrecisionFailureWaitsForManualRestart) {
+  StreamFailureStubGuard guard;
+  auto *status = AddStatus(kStreamA);
+  ASSERT_NE(nullptr, status);
+  stub_.set(sdbCheckExists, reportStreamExists);
+  const auto saved = mStreamMgmt.hCtx;
+  const int32_t error = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  msmStopStreamByError(kStreamA, status, error, taosGetTimestampMs());
+  mStreamMgmt.hCtx.currentTs = status->fatalRetryTs + MST_MAX_RETRY_DURATION;
+  msmCheckLoopStreamMap(&mnode_);
+  EXPECT_TRUE(MST_IS_ERROR_STOPPED(status->stopped));
+  EXPECT_EQ(error, status->fatalError);
+  EXPECT_EQ(error, status->stat.lastError);
+  EXPECT_FALSE(status->retryQueued);
+  EXPECT_EQ(0u, actionQueue_.qRemainNum);
+  mStreamMgmt.hCtx = saved;
+}
+
 TEST_F(MndStreamDeployOwnershipTest, RetryIsClaimedOnceAcrossSuccessAndBackoff) {
   auto *status = AddStatus(kStreamA);
   ASSERT_NE(nullptr, status);

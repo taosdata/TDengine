@@ -1591,6 +1591,25 @@ TEST(TimeAlignBounds, ConservativeClosedInterval) {
   }
 }
 
+TEST(VtableScanBounds, CoarserSourceRoundsInwards) {
+  for (uint8_t src = 0; src < TSDB_TIME_PRECISION_NANO; ++src) {
+    for (uint8_t dst = src + 1; dst <= TSDB_TIME_PRECISION_NANO; ++dst) {
+      const int64_t factor = dst - src == 2 ? 1000000 : 1000;
+      for (int64_t tick = -2; tick <= 2; ++tick) {
+        const int64_t ts = tick * factor;
+        EXPECT_EQ(tick, convertVtableScanBound(ts, dst, src, false));
+        EXPECT_EQ(tick, convertVtableScanBound(ts, dst, src, true));
+        EXPECT_EQ(tick + 1, convertVtableScanBound(ts + 1, dst, src, false));
+        EXPECT_EQ(tick - 1, convertVtableScanBound(ts - 1, dst, src, true));
+        EXPECT_EQ(tick, convertVtableScanBound(ts - 1, dst, src, false));
+        EXPECT_EQ(tick, convertVtableScanBound(ts + 1, dst, src, true));
+      }
+      EXPECT_EQ(TSKEY_MIN, convertVtableScanBound(TSKEY_MIN, dst, src, false));
+      EXPECT_EQ(TSKEY_MAX, convertVtableScanBound(TSKEY_MAX, dst, src, true));
+    }
+  }
+}
+
 TEST(VtableScanBounds, FinerSourceCoversFullVirtualTick) {
   constexpr int64_t T = INT64_C(1704067200000);
   EXPECT_EQ(T * 1000, convertVtableScanBound(T, TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO, false));

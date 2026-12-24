@@ -249,10 +249,10 @@ class TestTimeAlignRecalc:
                 tdSql.execute(f"drop stream if exists {name}")
 
     def test_interval_repair_inside_one_trigger_tick(self):
-        """Recalculate an interval whose first two source rows share a trigger timestamp.
+        """Recalculate a window with two rows one nanosecond apart.
 
-        1. On a millisecond stream, close a ten-second window with two eligible
-           nanosecond rows just after its start.
+        1. Reject a millisecond virtual table over a nanosecond source, then
+           close a ten-second window on a nanosecond virtual table.
         2. Correct the preceding window's reading. The first row inherits the
            correction and the second row supplies its own value.
         3. Check the repaired row counts in both windows.
@@ -275,23 +275,31 @@ class TestTimeAlignRecalc:
         tdSql.execute(f"drop database if exists {src}")
         tdSql.execute(f"create database {src} vgroups 1 precision 'ns'")
         tdSql.execute(f"create table {src}.readings (ts timestamp, temp int)")
-        tdSql.execute(f"create vtable meter (ts timestamp, temp int from {src}.readings.temp)")
+        meter = (
+            "create vtable meter (ts timestamp, "
+            f"temp int from {src}.readings.temp)"
+        )
+        tdSql.error(meter, expectedErrno=0x268F)
+        tdSql.execute(f"use {src}")
+        tdSql.execute(meter)
         tdSql.execute("create table probe (ts timestamp, v int)")
-        base = (int(time.time()) // 60 - 2) * 60000
-        ns = base * 1_000_000
+        ns = (int(time.time()) // 60 - 2) * 60_000_000_000
         corrected = ns + 5_000_000_000
         boundary = ns + 10_000_000_000
-        tdSql.execute(f"insert into probe values ({base}, 1)")
+        tdSql.execute(f"insert into probe values ({ns}, 1)")
         tdSql.execute(
-            "create stream updated interval(10s) from table(time_align(table meter, true, 'temp:PREV:_p')) "
-            "stream_options(pre_filter(temp_p>50)) into updated_out as select _twstart as ws, _twrownum as n from probe"
+            "create stream updated interval(10s) from "
+            "table(time_align(table meter, true, 'temp:PREV:_p')) "
+            "stream_options(pre_filter(temp_p>50)) into updated_out "
+            "as select _twstart as ws, _twrownum as n from probe"
         )
 
         def check(first, second):
+            expected = [(ns, first), (boundary, second)]
             tdSql.checkResultsByFunc(
-                sql=(f"select cast(ws as bigint), n from updated_out "
-                     f"where ws between {base} and {base + 10000} order by ws"),
-                func=lambda: list(tdSql.queryResult) == [(base, first), (base + 10000, second)],
+                sql=("select cast(ws as bigint), n from updated_out "
+                     f"where ws between {ns} and {boundary} order by ws"),
+                func=lambda: list(tdSql.queryResult) == expected,
                 retry=40,
             )
 

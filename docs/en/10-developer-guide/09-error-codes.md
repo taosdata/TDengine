@@ -855,6 +855,7 @@ Below are the business error codes for each module.
 | 0x8000701F | Failed to load stream timezone | The configured timezone is unavailable on the executing node | Install the required timezone data or use an available IANA timezone |
 | 0x80007020 | Stream vtable redeploy timeout | A vtable runtime rebind triggered a stream redeploy that did not finish in time | Check the mnode deploy logs, then drop and recreate the stream |
 | 0x80007021 | Stream task is not ready | The stream task has not finished binding its virtual tables and cannot serve data yet | It usually recovers after the binding is republished; if it persists, check the binding republish and backoff records in the trigger logs on the snode that runs the stream, and the SET_TABLE receive and install results in the vnode logs |
+| 0x80007022 | Stream source precision exceeds virtual table precision | A virtual table in the stream references a source with finer timestamp precision | Run `STOP STREAM` and check each link in the reference chain. Use a source with equal or coarser precision or rebuild the virtual table in a database with sufficient precision. Then run `START STREAM` |
 | 0x80004100 | Stream task does not exist | The stream computing task does not exist                     | Check the server-side error logs |
 | 0x80004118 | Stream rollup tag path is illegal | The ROLLUP BY tag path is invalid | Check and correct the rollup tag path |
 | 0x80004119 | Invalid ROLLUP BY clause | The stream ROLLUP BY clause is invalid | Check and correct the stream creation statement |

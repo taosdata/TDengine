@@ -274,6 +274,7 @@ class TestVTablePlanAggOptimize:
         tdSql.execute(f"use {db}")
         tdSql.execute(f"create database {src} precision 'us' vgroups 1")
         try:
+            tdSql.execute(f"use {src}")
             tdSql.execute(f"create table {src}.samples(ts timestamp, a int)")
             tdSql.execute(build_vstable_sql(cols, stb="last_inputs"))
             tdSql.execute(build_vtable_child_sql(
@@ -287,11 +288,11 @@ class TestVTablePlanAggOptimize:
                 rows = "".join(f"({ts*1000},-1)" for ts in range(start, start + 1000))
                 tdSql.execute(f"insert into {src}.samples values {rows}")
             tdSql.execute(f"flush database {src}")
-            # The three samples in millisecond 1 produce a single value of -5.
-            # Its older positive sample must stay invisible to CASE.
+            # All three samples remain distinct. LAST skips the final NULL.
             tdSql.execute(
                 f"insert into {src}.samples values "
-                f"({base*1000+1100},30) ({base*1000+1500},-5) ({base*1000+1600},null)"
+                f"({base*1000+1100},-30) ({base*1000+1500},-5) "
+                f"({base*1000+1600},null)"
             )
             tdSql.execute(
                 "create stream last_edges count_window(1) from last_inputs partition by tbname "
@@ -303,14 +304,18 @@ class TestVTablePlanAggOptimize:
                 "from %%tbname where _c0 <= _twstart) where prev_b = 91"
             )
             self.wait_selector_stream("last_edges")
-            tdSql.execute(f"insert into vtb_org_tb_0 (ts,int_col) values ({base+2},91) ({base+3},92) ({base+4},93)")
-            tdSql.checkRowsLoop(1, "select wts, current_a, current_b, prev_b, positive_a from last_output", 60, 1)
-            for col, expected in enumerate((base+3, -5, 92, 91, 10)):
+            tdSql.execute(f"insert into {db}.vtb_org_tb_0 (ts,int_col) values "
+                          f"({base+2},91) ({base+3},92) ({base+4},93)")
+            result = ("select cast(wts as bigint), current_a, current_b, "
+                      "prev_b, positive_a from last_output")
+            tdSql.checkRowsLoop(1, result, 60, 1)
+            for col, expected in enumerate(((base+3)*1000, -5, 92, 91, 10)):
                 tdSql.checkData(0, col, expected)
         finally:
             tdSql.execute("drop stream if exists last_edges")
             tdSql.execute("drop stable if exists last_output")
             tdSql.execute("drop stable if exists last_inputs")
+            tdSql.execute(f"use {db}")
             tdSql.execute(f"delete from vtb_org_tb_0 where ts >= {base+2} and ts <= {base+4}")
             tdSql.execute(f"drop database {src}")
         print("Stream LAST with overlapping source timestamps [ passed ]")
@@ -318,7 +323,7 @@ class TestVTablePlanAggOptimize:
     def test_stream_last_cross_precision(self):
         """Stream: retain the previous value and filter after LAST across source precisions.
 
-        1. Merge microsecond samples at the same millisecond before evaluating CASE.
+        1. Keep microsecond samples distinct when evaluating CASE.
         2. Check the strict and inclusive window boundaries and filter the final result.
         3. Keep scanning for an alias whose last qualifying sample lies in an older block.
 
@@ -343,17 +348,20 @@ class TestVTablePlanAggOptimize:
         tdSql.execute(f"use {db}")
         tdSql.execute(f"create database {src} precision 'us' vgroups 1")
         try:
+            tdSql.execute(f"use {src}")
             tdSql.execute("create table sel_tick(ts timestamp, v int)")
             tdSql.execute("create table sel_raw(ts timestamp, v int)")
-            tdSql.execute(f"create table {src}.fine(ts timestamp, v int)")
+            tdSql.execute(f"create table {db}.coarse(ts timestamp, v int)")
             tdSql.execute(build_vstable_sql(cols, stb="sel_stb"))
             tdSql.execute(build_vtable_child_sql(
-                "sel_child", {"a": f"{db}.sel_raw.v", "b": f"{db}.sel_tick.v"},
+                "sel_child", {"a": f"{src}.sel_raw.v",
+                              "b": f"{src}.sel_tick.v"},
                 "0, false, 0, 0, 'sel', 'sel'", cols, stb="sel_stb"))
-            tdSql.execute(f"insert into sel_raw values ({base},99) ({base+1},100)")
+            us = base * 1000
+            tdSql.execute(f"insert into sel_raw values ({us},99) ({us+1},100)")
             tdSql.execute(
-                f"insert into {src}.fine values ({base*1000+100},80) ({base*1000+500},8) "
-                f"({base*1000+1200},20) ({base*1000+1500},-3)"
+                f"insert into {db}.coarse values ({base-2},8) ({base-1},80) "
+                f"({base},20) ({base+1},-3)"
             )
             tdSql.execute(
                 "create stream sel_rebind count_window(1) from sel_tick stream_options(ignore_disorder) "
@@ -362,10 +370,13 @@ class TestVTablePlanAggOptimize:
             )
             self.wait_selector_stream("sel_rebind")
             result = "select fa, la, lb from sel_out order by wts desc limit 1"
-            tdSql.execute(f"insert into sel_tick values ({base+2},51) ({base+3},52)")
+            tdSql.execute(f"insert into sel_tick values ({us+2000},51) "
+                          f"({us+3000},52)")
             tdSql.checkResultsByArray(result, [(99, 100, 52)], retry=60)
-            tdSql.execute(f"alter vtable sel_child alter column a set {src}.fine.v")
-            tdSql.execute(f"insert into sel_tick values ({base+4},53) ({base+5},54)")
+            tdSql.execute("alter vtable sel_child alter column a "
+                          f"set {db}.coarse.v")
+            tdSql.execute(f"insert into sel_tick values ({us+4000},53) "
+                          f"({us+5000},54)")
             tdSql.checkResultsByArray(result, [(8, -3, 54)], retry=60)
         finally:
             tdSql.execute("drop stream if exists sel_rebind")
@@ -373,13 +384,15 @@ class TestVTablePlanAggOptimize:
             tdSql.execute("drop stable if exists sel_stb")
             tdSql.execute("drop table if exists sel_raw")
             tdSql.execute("drop table if exists sel_tick")
+            tdSql.execute(f"use {db}")
+            tdSql.execute("drop table if exists coarse")
             tdSql.execute(f"drop database {src}")
 
     def test_stream_selector_rebind(self):
         """Stream: FIRST and LAST after changing source precision at runtime.
 
         1. Create a stream over sources with the same precision as the virtual table.
-        2. Rebind a column to a finer source and check both collapsed timestamps.
+        2. Rebind to a millisecond source and check both selector results.
 
         Catalog:
             - Streams:VirtualTable

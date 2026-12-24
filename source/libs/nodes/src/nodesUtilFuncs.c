@@ -4694,6 +4694,26 @@ static int32_t validateExternalFilterBinding(SExternalFilterCxt* pCxt, SNode* pF
                               "external column filters are supported only for direct MySQL, PostgreSQL, SQL Server or Oracle references");
       QUERY_CHECK_CODE(code, lino, _return);
     }
+    // Connector metadata may expose multiple keys before normalization.
+    for (int32_t i = 0; i < pExtMeta->numOfCols; ++i) {
+      const SExtColumnDef* col = &pExtMeta->pCols[i];
+      if (col->isTag || (!col->isPrimaryKey && !col->isRemotePrimaryKey)) {
+        continue;
+      }
+      SDataType type = {0};
+      code = extTypeNameToTDengineType(pCxt->sourceType, col->extTypeName,
+                                       col->extCharsetName, &type);
+      if (code == TSDB_CODE_EXT_TYPE_NOT_MAPPABLE) continue;
+      QUERY_CHECK_CODE(code, lino, _return);
+      if (IS_TIMESTAMP_TYPE(type.type)) {
+        *pTsPrimaryKeyIndex = i;
+        break;
+      }
+    }
+    if (*pTsPrimaryKeyIndex < 0) {
+      code = externalFilterError(pCxt, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY,
+                                 "external table has no timestamp primary key");
+    }
     goto _return;
   }
 

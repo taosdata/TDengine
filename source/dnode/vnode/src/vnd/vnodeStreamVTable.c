@@ -52,6 +52,7 @@
 #include "tlockfree.h"
 #include "tmsg.h"
 #include "tsimplehash.h"
+#include "ttime.h"
 #include "ttypes.h"
 #include "tutil.h"
 #include "vnd.h"
@@ -2881,6 +2882,7 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
       w.originCid    = cid;
       w.kind         = STREAM_VREF_KIND_COL;
       w.refType      = pRef->refType;
+      w.hostPrecision = pVnode->config.tsdbCfg.precision;
       tstrncpy(w.refSourceName, pRef->refSourceName, TSDB_EXT_SOURCE_NAME_LEN);
       tstrncpy(w.refSchemaName, pRef->refSchemaName, TSDB_EXT_SOURCE_SCHEMA_LEN);
       tstrncpy(w.refDbName,    pRef->refDbName,    TSDB_DB_NAME_LEN);
@@ -2920,6 +2922,7 @@ static int32_t streamPushInitialWorkItemsForUid(SVnode *pVnode, int64_t uid, SAr
       w.originCid    = cid;
       w.kind         = STREAM_VREF_KIND_COL;
       w.refType      = pFound->refType;
+      w.hostPrecision = pVnode->config.tsdbCfg.precision;
       tstrncpy(w.refSourceName, pFound->refSourceName, TSDB_EXT_SOURCE_NAME_LEN);
       tstrncpy(w.refSchemaName, pFound->refSchemaName, TSDB_EXT_SOURCE_SCHEMA_LEN);
       tstrncpy(w.refDbName,    pFound->refDbName,    TSDB_DB_NAME_LEN);
@@ -3071,8 +3074,13 @@ static int32_t streamProcessFetchDbVgRsp(void *param, SDataBuf *pMsg, int32_t co
     pCtx->pRsp = taosMemoryCalloc(1, sizeof(SUseDbRsp));
     if (pCtx->pRsp == NULL) {
       code = terrno;
-    } else if (tDeserializeSUseDbRsp(pMsg->pData, (int32_t)pMsg->len, pCtx->pRsp) != 0) {
-      code = TSDB_CODE_INVALID_MSG;
+    } else {
+      // Legacy responses can omit precision. Zero is a valid ms precision.
+      pCtx->pRsp->precision = -1;
+      if (tDeserializeSUseDbRsp(pMsg->pData, (int32_t)pMsg->len,
+                                pCtx->pRsp) != 0) {
+        code = TSDB_CODE_INVALID_MSG;
+      }
     }
   } else if (code == TSDB_CODE_SUCCESS) {
     code = TSDB_CODE_INVALID_MSG;
@@ -3172,6 +3180,10 @@ static int32_t streamFetchDbVgInfo(SVnode *pVnode, const char *dbFName, SUseDbRs
 
   if (pCtx->code != 0) { code = pCtx->code; goto _end; }
   if (pCtx->pRsp == NULL) { code = TSDB_CODE_INVALID_MSG; goto _end; }
+  if (pCtx->pRsp->errCode != TSDB_CODE_SUCCESS) {
+    code = pCtx->pRsp->errCode;
+    goto _end;
+  }
 
   // Sort vgroup array by hashBegin so we can binary-search for routing.
   if (pCtx->pRsp->pVgroupInfos != NULL) {
@@ -4069,9 +4081,6 @@ static int32_t streamBatchRouteToVgs(SVnode *pVnode, SStreamVTableInfoCache *pCa
   int32_t acctId = 0;
   if (sscanf(pVnode->config.dbname, "%d.", &acctId) != 1) return TSDB_CODE_INVALID_PARA;
 
-  // True when streamGetOrFetchDbVgInfo stores into / returns from the shared
-  // cache; otherwise the returned SUseDbRsp is owned by pMemo or by this item.
-  bool    cacheActive = (pCache != NULL && pCache->dbVgInfo != NULL);
   int32_t code        = TSDB_CODE_SUCCESS;
   int32_t dedupN      = (int32_t)taosArrayGetSize(dedupItems);
 
@@ -4085,7 +4094,12 @@ static int32_t streamBatchRouteToVgs(SVnode *pVnode, SStreamVTableInfoCache *pCa
     bool       owned = (pRsp != NULL);  // cache or memo already owns it
 
     if (pRsp == NULL) {
-      code = streamGetOrFetchDbVgInfo(pVnode, pCache, dbFName, &pRsp);
+      // A remote database can be recreated under the same name. Share its
+      // data-column route across this resolve only, including all uid chunks.
+      bool crossDb = w->kind == STREAM_VREF_KIND_COL &&
+                     strcmp(dbFName, pVnode->config.dbname) != 0;
+      SStreamVTableInfoCache *shared = crossDb ? NULL : pCache;
+      code = streamGetOrFetchDbVgInfo(pVnode, shared, dbFName, &pRsp);
       if (code != 0) {
         if (requireLocal && code == TSDB_CODE_MND_DB_NOT_EXIST) {
           streamLogTimeAlignRefError(pVnode, w, txnId, code);
@@ -4094,7 +4108,7 @@ static int32_t streamBatchRouteToVgs(SVnode *pVnode, SStreamVTableInfoCache *pCa
                 TD_VID(pVnode), __func__, w->originVtbUid, dbFName, code);
         goto _end;
       }
-      if (cacheActive) {
+      if (shared != NULL && shared->dbVgInfo != NULL) {
         owned = true;  // the shared cache owns the response
       } else {
         int32_t memoRc = streamDbRouteMemoPut(pMemo, dbFName, pRsp);
@@ -4591,6 +4605,46 @@ static void streamLogTimeAlignRefError(SVnode *vnode, const SResolveWorkItem *wo
           tstrerror(code));
 }
 
+static int32_t streamRefDbPrecision(SVnode *vnode, SStreamDbRouteMemo *memo,
+                                    const char *db, int8_t *precision) {
+  const char *sep = strchr(vnode->config.dbname, '.');
+  if (sep == NULL) return TSDB_CODE_INVALID_PARA;
+  if (strcmp(sep + 1, db) == 0) {
+    *precision = vnode->config.tsdbCfg.precision;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char name[TSDB_DB_FNAME_LEN] = {0};
+  int32_t len = (int32_t)(sep - vnode->config.dbname);
+  (void)tsnprintf(name, sizeof(name), "%.*s.%s", len, vnode->config.dbname, db);
+  SUseDbRsp *route = streamDbRouteMemoGet(memo, name);
+  if (route && route->precision >= TSDB_MIN_PRECISION &&
+      route->precision <= TSDB_MAX_PRECISION) {
+    *precision = route->precision;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // A legacy reply or a failed memo insert must not imply milliseconds.
+  SUseDbRsp *fresh = NULL;
+  int32_t code = streamFetchDbVgInfo(vnode, name, &fresh);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (fresh->precision < TSDB_MIN_PRECISION ||
+      fresh->precision > TSDB_MAX_PRECISION ||
+      (route && route->uid != fresh->uid)) {
+    code = TSDB_CODE_INVALID_MSG;
+  } else {
+    *precision = fresh->precision;
+    if (route) {
+      route->precision = fresh->precision;
+    } else if (streamDbRouteMemoPut(memo, name, fresh) == TSDB_CODE_SUCCESS) {
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+  tFreeSUsedbRsp(fresh);
+  taosMemoryFree(fresh);
+  return code;
+}
+
 // Consume one hop's rspItems[]: for each (workItem, rspItem) pair, either
 // propagate the per-item error, materialize the terminated result into
 // uid2Result (colMap or tagMap), or push the follow-up work item into
@@ -4599,7 +4653,9 @@ static void streamLogTimeAlignRefError(SVnode *vnode, const SResolveWorkItem *wo
 static int32_t streamConsumeOneHopResults(SVnode *pVnode, int32_t hop, SArray *workList, SArray *rspItems,
                                           SSHashObj *uid2Result, SArray *nextWorkList,
                                           SStreamVTableResolveFailureSet **ppFailures, int32_t *pFirstItemErr,
-                                          bool requireLocal, int64_t txnId) {
+                                          bool requireLocal, int64_t txnId,
+                                          SStreamDbRouteMemo *memo,
+                                          SStreamTriggerReaderInfo *reader) {
   int32_t bn = (int32_t)taosArrayGetSize(workList);
   if (requireLocal) {
     // Fail-fast still applies to the returned code, but scan the complete hop
@@ -4665,6 +4721,30 @@ static int32_t streamConsumeOneHopResults(SVnode *pVnode, int32_t hop, SArray *w
               TD_VID(pVnode), w->originVtbUid, w->originCid, r->nextRef.refSourceName, r->nextRef.refDbName,
               r->nextRef.refTableName, r->nextRef.refColName);
       return TSDB_CODE_STREAM_INVALID_TRIGGER;
+    }
+
+    // The same source can feed different hosts after dedup or a cache hit.
+    int8_t precision = -1;
+    if (w->kind == STREAM_VREF_KIND_COL && w->refType == 0) {
+      int32_t rc = streamRefDbPrecision(pVnode, memo, w->refDbName, &precision);
+      if (rc != TSDB_CODE_SUCCESS) return rc;
+      if (!isTimePrecisionCompatible(precision, w->hostPrecision,
+                                     TS_PRECISION_NO_LOSS)) {
+        if (precision < TSDB_MIN_PRECISION || precision > TSDB_MAX_PRECISION ||
+            w->hostPrecision < TSDB_MIN_PRECISION ||
+            w->hostPrecision > TSDB_MAX_PRECISION) {
+          return TSDB_CODE_INVALID_MSG;
+        }
+        const char *const units[] = {"ms", "us", "ns"};
+        SStreamReaderTask *task = reader ? reader->pTask : NULL;
+        int64_t streamId = task ? task->task.streamId : 0;
+        stError("vgId:%d stream:%" PRIx64 " vtable:%" PRId64
+                " cid:%d hop:%d host precision:%s source:%s.%s.%s precision:%s",
+                TD_VID(pVnode), streamId, w->originVtbUid, w->originCid,
+                hop + 1, units[w->hostPrecision], w->refDbName, w->refTableName,
+                w->refColName, units[precision]);
+        return TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+      }
     }
 
     if (r->terminated) {
@@ -4743,6 +4823,7 @@ static int32_t streamConsumeOneHopResults(SVnode *pVnode, int32_t hop, SArray *w
       SResolveWorkItem next = {0};
       next.originVtbUid = w->originVtbUid;
       next.originCid    = w->originCid;
+      next.hostPrecision = precision;
       next.kind         = r->nextRef.kind;
       next.refType      = r->nextRef.refType;
       tstrncpy(next.refSourceName, r->nextRef.refSourceName, TSDB_EXT_SOURCE_NAME_LEN);
@@ -5047,7 +5128,8 @@ static int32_t streamResolveVTableRefs(SVnode *pVnode, SStreamVTableInfoCache *p
       if (nextWorkList == NULL) { code = terrno; goto _end; }
 
       code = streamConsumeOneHopResults(pVnode, hop, workList, rspItems, uid2Result, nextWorkList, ppFailures,
-                                        &itemErr, requireLocal, txnId);
+                                        &itemErr, requireLocal, txnId,
+                                        &routeMemo, pReaderInfo);
       if (code != 0) goto _end;
 
       SVTableRefResolveRsp completedRsp = {.items = rspItems};
@@ -5089,7 +5171,14 @@ static int32_t streamResolveVTableRefs(SVnode *pVnode, SStreamVTableInfoCache *p
   uid2Result    = NULL;
 
 _end:
-  if (code != TSDB_CODE_SUCCESS && pReaderInfo != NULL && pReaderInfo->vtbCache != NULL && uid2Result != NULL) {
+  if (code == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH && pReaderInfo &&
+      pReaderInfo->vtbCache) {
+    SStreamVTableInfoCache *cache = pReaderInfo->vtbCache;
+    taosWLockLatch(&cache->lock);
+    cache->terminalError = code;
+    taosWUnLockLatch(&cache->lock);
+  } else if (code != TSDB_CODE_SUCCESS && pReaderInfo &&
+             pReaderInfo->vtbCache && uid2Result) {
     int32_t redeploy = streamCacheCheckPhysicalRedeploy(
         pReaderInfo, virtColCids, uid2Result, ppFailures != NULL ? *ppFailures : NULL,
         missingCandidates != NULL ? *missingCandidates : NULL);
@@ -5113,6 +5202,7 @@ _end:
   tSimpleHashCleanup(uid2Result);
   if (resolveCacheInited) streamResolveCacheDestroy(&resolveCache);
   streamDbRouteMemoDestroy(&routeMemo);
+  if (code == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH) terrno = code;
 
   return code;
 }

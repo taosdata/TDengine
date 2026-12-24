@@ -18203,6 +18203,8 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   }
   pTask->pPartitionCols = pPartitionCols;
   pPartitionCols = NULL;
+  pTask->useVirtualTime = pTask->isVirtualTable && !pMsg->pTimeAlign &&
+                          pTask->triggerType != STREAM_TRIGGER_PERIOD;
   pTask->ignoreNoDataTrigger = pMsg->igNoDataTrigger;
   pTask->hasTriggerFilter = pMsg->triggerHasPF;
   pTask->multiGroupBatch = pMsg->enableMultiGroupCalc;
@@ -18363,9 +18365,13 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   if (BIT_FLAG_TEST_MASK(pMsg->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)) {
     // Virtual nested plans serialize parent SELECT positions. The chain runs directly
     // on the merged block, whose raw columns and PREV outputs precede all predicates.
-    int32_t nextAlignedSlot =
-        pMsg->pTimeAlign ? blockDataGetNumOfCols(pTask->pVirtTrigBlock) + taosArrayGetSize(pMsg->pTimeAlign->pColumns)
-                         : -1;
+    int32_t nextAlignedSlot = -1;
+    if (pMsg->pTimeAlign || pTask->useVirtualTime) {
+      nextAlignedSlot = blockDataGetNumOfCols(pTask->pVirtTrigBlock);
+      if (pMsg->pTimeAlign) {
+        nextAlignedSlot += taosArrayGetSize(pMsg->pTimeAlign->pColumns);
+      }
+    }
     code =
         stTriggerTaskBuildNestedInputProjections(pMsg->pWindowPlan, nextAlignedSlot, &pTask->pNestedInputProjections);
     QUERY_CHECK_CODE(code, lino, _end);
@@ -20704,11 +20710,28 @@ static int32_t stRealtimeNestedPeerSourceLoad(SSTriggerNestedPeerSource *pSource
                                   pSource->pVtableMerger, NULL, &pSource->pOutputBlock, &pSource->rowIndex,
                                   &pSource->endRowIndex, &pSource->waitingForTimeAlignSeed);
     if (code == 0 && pSource->waitingForTimeAlignSeed) return 0;
+  } else if (pSource->pSorter) {
+    code = stNewTimestampSorterNextDataBlock(pSource->pSorter,
+                                             &pSource->pOutputBlock,
+                                             &pSource->rowIndex,
+                                             &pSource->endRowIndex);
   } else {
-    code = pSource->pSorter != NULL ? stNewTimestampSorterNextDataBlock(pSource->pSorter, &pSource->pOutputBlock,
-                                                                        &pSource->rowIndex, &pSource->endRowIndex)
-                                    : stNewVtableMergerNextDataBlock(pSource->pVtableMerger, &pSource->pOutputBlock,
-                                                                     &pSource->rowIndex, &pSource->endRowIndex);
+    SSTriggerNewVtableMerger *merger = pSource->pVtableMerger;
+    bool project = pTask && pTask->useVirtualTime &&
+                   pTask->pNestedInputProjections;
+    if (project) {
+      // The merger only owns slots for the unprojected trigger columns.
+      SArray *cols = merger->pDataBlock->pDataBlock;
+      int32_t raw = blockDataGetNumOfCols(pTask->pVirtTrigBlock);
+      while (taosArrayGetSize(cols) > raw) colDataDestroy(taosArrayPop(cols));
+    }
+    code = stNewVtableMergerNextDataBlock(merger, &pSource->pOutputBlock,
+                                          &pSource->rowIndex,
+                                          &pSource->endRowIndex);
+    if (!code && project && pSource->pOutputBlock) {
+      code = stAppendNestedInputProjectionCols(pTask, pSource->pOutputBlock,
+                                               true);
+    }
   }
   if (code != TSDB_CODE_SUCCESS) {
     pSource->pOutputBlock = NULL;
@@ -22170,6 +22193,11 @@ static int32_t stTriggerTaskProcNestedInputRspAt(SSTriggerRealtimeContext *pCont
   if (pRsp->code != TSDB_CODE_SUCCESS) {
     int32_t responseCode = pRsp->code;
     int32_t clearCode = stRealtimeGroupClearNestedInputOwner(pGroup, true, true, false);
+    if (responseCode == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+        clearCode != TSDB_CODE_SUCCESS) {
+      ST_TASK_ELOG("failed to clear nested input: %s", tstrerror(clearCode));
+      return responseCode;
+    }
     return clearCode != TSDB_CODE_SUCCESS ? clearCode : responseCode;
   }
 
@@ -23713,6 +23741,15 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       QUERY_CHECK_CONDITION(history->manualBatchReaderCount > 0, code, lino, _end, TSDB_CODE_INVALID_STATE);
       --history->manualBatchReaderCount;
     }
+    // A retry cannot change a bound database's precision. Report the
+    // failure on the trigger, including when a manual scan discovered it.
+    if (pRsp->code == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+        (!pAhandle->manualAttempt.chainId ||
+         stTriggerTaskIsCurrentManualResponse(pTask, pAhandle))) {
+      localFailure = true;
+      code = pRsp->code;
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
     if (history != NULL && (!pAhandle->manualAttempt.chainId || stTriggerTaskIsCurrentManualResponse(pTask, pAhandle))) {
       code = stHistoryContextQueuePullRetry(history, pReq, pAhandle, pRsp->code, &retryScheduled);
       if (code != TSDB_CODE_SUCCESS && (pAhandle->manualAttempt.chainId || history->pManualRecalcGroups != NULL)) {
@@ -24106,6 +24143,16 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     bool manual = pAhandle->manualAttempt.chainId != 0;
     SSTriggerHistoryContext *history = stHistoryContextForSession(pTask, pReq->sessionId);
     bool current = manual && stTriggerTaskIsCurrentManualResponse(pTask, pAhandle);
+    if (responseCode == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+        (!manual || current)) {
+      int32_t rc = stTriggerTaskReleaseRequest(pTask, &pReq, false);
+      if (rc != TSDB_CODE_SUCCESS) {
+        ST_TASK_ELOG("failed to release calc request: %s", tstrerror(rc));
+      }
+      localFailure = true;
+      code = responseCode;
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
     bool draining = (history != NULL && history->manualBatchError != TSDB_CODE_SUCCESS) ||
                     (current && history->pManualRecalcRequest->retryScheduled);
     // A Calc using partition rows may have consumed its cached input before the error.
@@ -24387,7 +24434,9 @@ _end:
                            (missingHistoryIndexReader || pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_SEED ||
                             pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_BODY ||
                             pAhandle->paramType == STRIGGER_AHANDLE_PARAM_RESULT_VALIDATE);
-      if (pAhandle != NULL && pAhandle->manualAttempt.chainId != 0 && !missingReader &&
+      if (code != TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+          pAhandle != NULL && pAhandle->manualAttempt.chainId != 0 &&
+          !missingReader &&
           pAhandle->paramType != STRIGGER_AHANDLE_PARAM_TIME_ALIGN_BOUND &&
           !(pTask->pHistoryContext && pTask->pHistoryContext->timeAlignValidation.error == code)) {
         int32_t trackerCode = stTriggerTaskRecordManualCallbackFailure(pTask, pAhandle, code);
@@ -28677,6 +28726,9 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       pReq->timeAlignPrecision = pTask->pTimeAlign ? pTask->pTimeAlign->precision + 1 : 0;
       pReq->physicalWalKeys = pTask->pTimeAlign && pTask->triggerType != STREAM_TRIGGER_PERIOD;
       pReq->physicalWalCells = pReq->physicalWalKeys;
+      if (pTask->useVirtualTime) {
+        pReq->timeAlignPrecision = pTask->precision + 1;
+      }
       pReq->physicalWidths[0] = pProgress->physicalWidths[0];
       pReq->physicalWidths[1] = pProgress->physicalWidths[1];
       pReq->physicalAliases[0] = pProgress->physicalAliases[0];
@@ -38821,10 +38873,13 @@ static int32_t stHistoryContextEnsureCalcDataCache(SSTriggerHistoryContext *pCon
       cleanMode = DATA_CLEAN_EXPIRED;
     }
   }
-  int32_t tsIndex =
-      BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) && stNestedUsesEagerCalcDataCache(pTask)
-          ? pTask->histTrigTsIndex
-          : pTask->histCalcTsIndex;
+  int32_t tsIndex = pTask->histCalcTsIndex;
+  if (BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) &&
+      stNestedUsesEagerCalcDataCache(pTask)) {
+    // The virtual view restores trigger slot order before caching rows.
+    tsIndex = pTask->isVirtualTable ? pTask->trigTsSlotId
+                                    : pTask->histTrigTsIndex;
+  }
   return initStreamDataCache(pTask->task.streamId, pTask->task.taskId, pContext->sessionId, cleanMode, tsIndex,
                              &pContext->pCalcDataCache);
 }
@@ -49826,7 +49881,7 @@ static void stHistoryGroupDestroyTableMeta(void *ptr) {
 static int32_t stHistoryGroupMetaDataSearch(const void *pLeft, const void *pRight) {
   int64_t                  ts = *(const int64_t *)pLeft;
   const SSTriggerMetaData *pMeta = (const SSTriggerMetaData *)pRight;
-  return ts - pMeta->ekey;
+  return (ts > pMeta->ekey) - (ts < pMeta->ekey);
 }
 
 static int32_t stHistoryGroupAddVirtTableInfo(SSTriggerHistoryGroup *pGroup, const SSTriggerVirtTableInfo *pInfo) {
@@ -51550,10 +51605,12 @@ static void stHistoryNestedClearAlignedView(SSTriggerHistoryPeerSource *source) 
   taosArrayClear(columns);
 }
 
-static int32_t stHistoryNestedProjectAlignedBlock(SSTriggerHistoryPeerSource *source, SStreamTriggerTask *task) {
+static int32_t stHistoryNestedProjectVirtualBlock(
+    SSTriggerHistoryPeerSource *source, SStreamTriggerTask *task) {
   SSDataBlock *block = source->pBlock;
   int32_t      raw = taosArrayGetSize(task->pVirTrigSlots);
-  int32_t      aligned = taosArrayGetSize(task->pTimeAlign->pColumns);
+  int32_t      aligned =
+      task->pTimeAlign ? taosArrayGetSize(task->pTimeAlign->pColumns) : 0;
   int32_t      firstAligned = blockDataGetNumOfCols(task->pVirDataBlock);
   if (!source->pAlignedTriggerView) {
     TAOS_CHECK_RETURN(createDataBlock(&source->pAlignedTriggerView));
@@ -51599,11 +51656,14 @@ static int32_t stHistoryNestedPeerSourcePeek(void *pSourcePtr, SStreamTriggerPee
           *pStatus = STREAM_TRIGGER_PEER_SOURCE_NEED_INPUT;
           return 0;
         }
-        if (code == 0 && pSource->pBlock != NULL) code = stHistoryNestedProjectAlignedBlock(pSource, pTask);
       } else {
         code = stVtableMergerNextDataBlock(pSource->pVtableMerger, &pSource->pBlock);
         pSource->rowIndex = 0;
         pSource->endRowIndex = pSource->pBlock == NULL ? 0 : blockDataGetNumOfRows(pSource->pBlock);
+      }
+      if (!code && pSource->pBlock &&
+          (pTask->pTimeAlign || pTask->useVirtualTime)) {
+        code = stHistoryNestedProjectVirtualBlock(pSource, pTask);
       }
     } else {
       code =
@@ -51754,7 +51814,9 @@ static bool stHistoryTableMetaHasStepData(const SSTriggerHistoryGroup *pGroup, c
   const STimeWindow *pRange = &pGroup->pContext->stepRange;
   for (int32_t i = 0; i < TARRAY_SIZE(pTableMeta->pMetas); ++i) {
     const SSTriggerMetaData *pMeta = TARRAY_GET_ELEM(pTableMeta->pMetas, i);
-    if (pMeta != NULL && pMeta->nrows > 0 && pMeta->ekey >= pRange->skey && pMeta->skey <= pRange->ekey) {
+    // A negative row count flags an estimate, including merged timestamps.
+    if (pMeta && pMeta->nrows != 0 && !IS_TRIGGER_META_DATA_EMPTY(pMeta) &&
+        pMeta->ekey >= pRange->skey && pMeta->skey <= pRange->ekey) {
       return true;
     }
   }
@@ -54242,6 +54304,7 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
       case TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST:
       case TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST:
       case TSDB_CODE_STREAM_VTB_REF_TOO_DEEP:
+      case TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH:
       case TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY:
         return pRsp->code;
       case TSDB_CODE_STREAM_TASK_NOT_EXIST:

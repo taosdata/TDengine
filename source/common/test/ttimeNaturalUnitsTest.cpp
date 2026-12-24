@@ -26,6 +26,19 @@ static_assert(PerformanceClock::is_steady, "Performance tests require a steady c
 constexpr int64_t kMaxMonthsAtMillisecondPrecision = 3509654504;
 constexpr int64_t kMaxYearsAtMillisecondPrecision = 292471208;
 
+TEST(TimePrecision, Compatibility) {
+  for (int8_t src = -1; src <= TSDB_MAX_PRECISION + 1; ++src) {
+    for (int8_t dst = -1; dst <= TSDB_MAX_PRECISION + 1; ++dst) {
+      bool valid = src >= 0 && dst >= 0 && src <= TSDB_MAX_PRECISION &&
+                   dst <= TSDB_MAX_PRECISION;
+      EXPECT_EQ(valid && src <= dst,
+                isTimePrecisionCompatible(src, dst, TS_PRECISION_NO_LOSS));
+      EXPECT_EQ(valid && src == dst,
+                isTimePrecisionCompatible(src, dst, TS_PRECISION_EXACT));
+    }
+  }
+}
+
 /**
  * Test suite for natural time unit boundary alignment
  *

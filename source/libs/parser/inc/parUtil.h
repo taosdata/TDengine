@@ -104,6 +104,8 @@ typedef struct SInsertTablesMetaReq {
 typedef struct SParseStreamInfo {
   int64_t          placeHolderBitmap;
   bool             calcClause;
+  bool             hasEventTime;
+  uint8_t          triggerPrecision;
   bool             triggerClause;
   bool             outTableClause;
   bool             extLeftEq; // used for external window, true means include left border

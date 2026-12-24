@@ -7024,27 +7024,17 @@ static int32_t extCalcParamsRange(STimeRangeNode *node, const SStreamRuntimeFunc
 
     STimeWindow cur   = {0};
     bool        valid = false;
-    int32_t     code  = streamCalcCurrWinTimeRange(node, &tmp, &cur, &valid, first == last ? 3 : 1);
+    int32_t code = streamCalcReaderWinTimeRange(node, &tmp, &cur, &valid,
+                                                first == last ? 3 : 1);
     if (code != TSDB_CODE_SUCCESS) return code;
     win.skey   = cur.skey;
     if (first != last) {
       tmp.curIdx = last;
-      code = streamCalcCurrWinTimeRange(node, &tmp, &cur, &valid, 2);
+      code = streamCalcReaderWinTimeRange(node, &tmp, &cur, &valid, 2);
       if (code != TSDB_CODE_SUCCESS) return code;
     }
-    /* streamCalcCurrWinTimeRange returns a half-open end; INT64_MAX = unbounded. */
+    if (!valid) return TSDB_CODE_STREAM_INTERNAL_ERROR;
     win.ekey = cur.ekey;
-    if (win.ekey != INT64_MAX) {
-      if (win.ekey == INT64_MIN) {
-        /* The evaluated end bound collapsed to the sentinel: the window is
-         * invalid.  Fail loudly instead of silently fetching an empty range,
-         * mirroring vnodeCalculateNodeGroupReadRange's !currentValid ||
-         * current.ekey == INT64_MIN check. */
-        stError("ext: extCalcParamsRange evaluated end bound is INT64_MIN, invalid window");
-        return TSDB_CODE_STREAM_INTERNAL_ERROR;
-      }
-      win.ekey--;
-    }
   }
 
   *pEmpty = win.skey > win.ekey;

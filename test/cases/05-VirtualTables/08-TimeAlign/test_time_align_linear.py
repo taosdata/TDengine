@@ -51,6 +51,7 @@ PAR_PERMISSION_DENIED = 0x80002644
 PAR_NOT_ALLOWED_FUNC = 0x8000264F
 PAR_INVALID_OPTR_USAGE = 0x80002667
 PAR_INVALID_TABLE_TYPE = 0x8000268E
+PAR_INVALID_REF_COLUMN_TYPE = 0x8000268F
 VTABLE_TOPIC_REJECT = 0x80002639
 STREAM_INVALID_TRIGGER = 0x410E
 
@@ -3713,9 +3714,9 @@ class TestTimeAlignLinear:
     def test_cross_precision_virtual_tables(self):
         """FS 4.3.3 / L-08: cross-precision virtual tables and boundary buckets.
 
-        ms/us/ns source tables feed virtual tables in each destination
-        precision; LINEAR interpolates the sub-tick middle row and a filtered
-        scan over the boundary bucket agrees with the full query.
+        Reject references to finer sources. For coarser sources, verify
+        LINEAR interpolation and compare the filtered boundary bucket with
+        the full query.
 
         Catalog:
             - VirtualTable
@@ -3748,13 +3749,24 @@ class TestTimeAlignLinear:
                     if src == dst:
                         continue
                     ref = f"ta_align_linear_xp_{src}.src"
-                    tdSql.execute(f"create vtable vn_{src}(ts timestamp, v double from {ref}.v)")
-                    tdSql.execute(
-                        f"create stable vs_{src}(ts timestamp, v double) tags(site int) virtual 1"
+                    normal = (
+                        f"create vtable vn_{src}(ts timestamp, "
+                        f"v double from {ref}.v)"
                     )
                     tdSql.execute(
-                        f"create vtable vc_{src}(v from {ref}.v) using vs_{src} tags(1)"
+                        f"create stable vs_{src}(ts timestamp, v double) "
+                        "tags(site int) virtual 1"
                     )
+                    child = (
+                        f"create vtable vc_{src}(v from {ref}.v) "
+                        f"using vs_{src} tags(1)"
+                    )
+                    if units[src] > factor:
+                        tdSql.error(normal, PAR_INVALID_REF_COLUMN_TYPE)
+                        tdSql.error(child, PAR_INVALID_REF_COLUMN_TYPE)
+                        continue
+                    tdSql.execute(normal)
+                    tdSql.execute(child)
                     bound = ts(2000) * factor + factor // 2
                     for table in (f"vn_{src}", f"vs_{src}"):
                         sql = (
@@ -3777,7 +3789,8 @@ class TestTimeAlignLinear:
                         assert full[0][0] == ts(0) * factor
                         assert full[2][0] == ts(2003) * factor
                         assert full[3][0] == ts(4000) * factor
-                        assert ts(2000) * factor <= full[1][0] <= ts(2001) * factor
+                        middle = ts(2000) * factor if src == "ms" else bound
+                        assert full[1][0] == middle
                         assert full[0][0] < full[1][0] < full[2][0] < full[3][0]
                         expected = [row for row in full if row[0] <= bound]
                         tdSql.query(sql + f" where ts <= {bound} order by ts")

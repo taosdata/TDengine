@@ -137,6 +137,7 @@ int32_t stTestRealtimeGroupSetStatePreviewDue(SSTriggerRealtimeGroup* pGroup, ui
 void    stTestRealtimeGroupDestroyStateTrueFor(SSTriggerRealtimeGroup* pGroup);
 int32_t stTestTriggerTaskApplyCompleteOpenRepair(SStreamTriggerTask* pTask, int64_t gid);
 int32_t stTestHistoryGroupAppendPendingCalc(SObjList* pPending, int32_t limit, int32_t* pAppended);
+void    stTestHistoryGroupClearMetadatas(SSTriggerHistoryGroup* pGroup);
 int32_t stTestDrainAlignedSuffixBatch(SSTriggerHistoryContext* ctx, bool* waiting);
 int32_t stTestHistoryContextCheck(SSTriggerHistoryContext* ctx);
 int32_t stTestFreezeDurationTags(SStreamTriggerTask* pTask, SSTriggerGroupDurationState* pDur,
@@ -11025,6 +11026,19 @@ TEST(StreamStateWalCheckpointTest, FirstPageFailureWithFullSlotsKeepsPreviousCut
   EXPECT_EQ(0, checkpoint.probe().writes);
 }
 
+TEST(StreamStateWalCheckpointTest, CalcPrecisionFailureKeepsPreviousCut) {
+  RealtimePipelineHarness h;
+  ScopedWalCheckpointClock clock;
+  ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock));
+  ScopedCheckpointGenerationProbe checkpoint;
+  ASSERT_TRUE(h.feedGroups({{42, 1001, {100, 101}, {1, 2}, 1}}, 2));
+  const int32_t error = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  ASSERT_EQ(error, h.dispatchCalcAttempt(0, error));
+  EXPECT_EQ(1, recoveryWalProgress(h, h.kVgId)->doneVer);
+  EXPECT_EQ(0, checkpoint.probe().writes);
+  EXPECT_EQ(1, h.calcAttemptCount());
+}
+
 TEST(StreamStateWalCheckpointTest, LocalResendFailureKeepsPreviousCut) {
   RealtimePipelineHarness h;
   ScopedWalCheckpointClock clock;
@@ -16592,6 +16606,20 @@ TEST_F(StreamNestedRealtimeTest, NestedNeedRedeployResponseFailsWithoutReplaceme
 
   EXPECT_NE(TSDB_CODE_SUCCESS, harness.dispatchSerializedRealtimeStart());
   EXPECT_EQ(nullptr, harness.findNewerNestedAttempt(0, oldGeneration));
+}
+
+TEST_F(StreamNestedRealtimeTest, PrecisionFailureDoesNotReplaceNestedInput) {
+  NestedRouteRuntimeFixture harness;
+  ASSERT_TRUE(harness.deployNestedVirtualPair());
+  ASSERT_EQ(0, harness.startThroughPublicExecute());
+  ASSERT_EQ(0, harness.driveUntilNestedAttempts(2));
+  auto *attempt = harness.findNestedAttempt(0);
+  ASSERT_NE(nullptr, attempt);
+  const uint64_t generation = attempt->route.generation;
+  const int32_t error = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  EXPECT_EQ(error, harness.respondError(*attempt, error));
+  EXPECT_NE(0, harness.dispatchSerializedRealtimeStart());
+  EXPECT_EQ(nullptr, harness.findNewerNestedAttempt(0, generation));
 }
 
 TEST_F(StreamNestedRealtimeTest, NestedInputMissingTaskRetriesRoute) {
@@ -48028,6 +48056,23 @@ TEST_F(StreamTriggerNotifyOnlyMaxDelayTest, PhysicalIdentityChangeFailsTriggerWi
   }
 }
 
+TEST_F(StreamTriggerNotifyOnlyMaxDelayTest, PrecisionFailureDoesNotRetry) {
+  progress_->pullReq.base.type = STRIGGER_PULL_VTABLE_INFO;
+  SSTriggerAHandle handle = {};
+  handle.param = &progress_->pullReq.base;
+  SMsgSendInfo info = {};
+  info.param = &handle;
+  SRpcMsg response = {};
+  response.msgType = TDMT_STREAM_TRIGGER_PULL_RSP;
+  response.code = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  response.info.ahandle = &info;
+  int64_t taskId = 0;
+  EXPECT_EQ(response.code, stTriggerTaskProcessRsp(&task_.task, &response,
+                                                  &taskId));
+  EXPECT_EQ(task_.task.taskId, taskId);
+  EXPECT_EQ(0, gListAppendCalls);
+}
+
 TEST_F(StreamTriggerNotifyOnlyMaxDelayTest, LegacyWalReplayFailureKeepsReaderRetry) {
   SSTriggerAHandle responseAhandle = {};
   responseAhandle.param = &progress_->pullReq.base;
@@ -52165,6 +52210,33 @@ TEST_F(StreamTriggerRecalcBarrierTest, MaximumHistoryCutoffUsesSaturatedRange) {
   bool valid = false;
   EXPECT_EQ(CopyHistoryProgress(&valid), 0);
   EXPECT_TRUE(valid);
+}
+
+TEST_F(StreamTriggerRecalcBarrierTest, HistoryMetadataUsesFullTimestamp) {
+  historyGroup_.pContext = &context_;
+  historyGroup_.pTableMetas =
+      tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(historyGroup_.pTableMetas, nullptr);
+  SSTriggerTableMeta table = {};
+  table.pMetas = taosArrayInit(1, sizeof(SSTriggerMetaData));
+  ASSERT_NE(table.pMetas, nullptr);
+  SSTriggerMetaData page = {};
+  page.ekey = 30000000000LL;
+  ASSERT_NE(taosArrayPush(table.pMetas, &page), nullptr);
+  const int64_t uid = 11;
+  ASSERT_EQ(tSimpleHashPut(historyGroup_.pTableMetas, &uid, sizeof(uid), &table,
+                           sizeof(table)), TSDB_CODE_SUCCESS);
+
+  context_.stepRange.ekey = -1;
+  stTestHistoryGroupClearMetadatas(&historyGroup_);
+  EXPECT_EQ(1, taosArrayGetSize(table.pMetas));
+  context_.stepRange.ekey = 60000000000LL;
+  stTestHistoryGroupClearMetadatas(&historyGroup_);
+  EXPECT_EQ(0, taosArrayGetSize(table.pMetas));
+
+  taosArrayDestroy(table.pMetas);
+  tSimpleHashCleanup(historyGroup_.pTableMetas);
+  historyGroup_.pTableMetas = nullptr;
 }
 
 TEST_F(StreamTriggerRecalcBarrierTest, FirstTsConfirmedPrefixCountsAsComplete) {
@@ -57835,6 +57907,16 @@ TEST_F(StreamPeriodPipelineTest, PhysicalIdentityChangeFailsPeriodWithoutRetry) 
   EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
             harness_.respondPullCode(STRIGGER_PULL_WAL_META_NEW, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY));
   EXPECT_EQ(0, harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+}
+
+TEST_F(StreamPeriodPipelineTest, PrecisionFailureStopsPeriodInput) {
+  ASSERT_TRUE(Init(true));
+  ASSERT_TRUE(Advance(1));
+  const int32_t error = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  ASSERT_EQ(1, harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  EXPECT_EQ(error, harness_.respondPullCode(STRIGGER_PULL_WAL_META_NEW, error));
+  EXPECT_EQ(0, harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  EXPECT_EQ(0, harness_.calcAttemptCount());
 }
 
 TEST_F(StreamPeriodPipelineTest, PendingParamLimitDoesNotCapPeriodGroups) { CheckGroupsAbovePendingLimit(false); }

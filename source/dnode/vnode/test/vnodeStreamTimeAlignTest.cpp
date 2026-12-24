@@ -1030,6 +1030,38 @@ TEST_F(TimeAlignDataReaderTest, RawTimestampScanReusesStatisticsAcrossWindows) {
   ASSERT_EQ(0, historyPull(raw));
 }
 
+TEST_F(TimeAlignDataReaderTest, OrdinaryVirtualPagesCloseSamePrecisionCursor) {
+  info.timeAlignConsumer = false;
+  longNullRun();
+  SSTriggerPullRequestUnion raw{};
+  raw.tsdbDataReq = {};
+  raw.base = req.base;
+  raw.base.type = STRIGGER_PULL_TSDB_DATA;
+  raw.tsdbDataReq.uid = 7;
+  raw.tsdbDataReq.order = TSDB_ORDER_ASC;
+  raw.tsdbDataReq.cids = req.timeAlignDataReq.cids;
+  raw.tsdbDataReq.ekey = STREAM_RETURN_ROWS_NUM + 1;
+  raw.tsdbDataReq.ver = 10;
+
+  for (int count : {STREAM_RETURN_ROWS_NUM, 2}) {
+    ASSERT_EQ(0, historyPull(raw));
+    EXPECT_EQ(0, taosHashGetSize(info.streamTaskMap));
+    EXPECT_EQ(opened, closed);
+    SSDataBlock block{};
+    const char* end = nullptr;
+    ASSERT_FALSE(responseWire.empty());
+    ASSERT_EQ(0, blockDecode(&block, responseWire.data(), &end));
+    ASSERT_EQ(count, block.info.rows);
+    auto* ts = static_cast<SColumnInfoData*>(taosArrayGet(block.pDataBlock, 0));
+    auto* data = reinterpret_cast<const int64_t*>(ts->pData);
+    EXPECT_EQ(raw.tsdbDataReq.skey, data[0]);
+    EXPECT_EQ(data[0] + count - 1, data[count - 1]);
+    raw.tsdbDataReq.skey = data[count - 1] + 1;
+    blockDataFreeRes(&block);
+  }
+  EXPECT_EQ(2, opened);
+}
+
 TEST_F(TimeAlignDataReaderTest, RawProjectionPreservesAliasOrderForBothReaders) {
   col_id_t alias = 3;
   ASSERT_NE(nullptr, taosArrayPush(req.timeAlignDataReq.cids, &alias));

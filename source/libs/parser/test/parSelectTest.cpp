@@ -690,6 +690,62 @@ TEST_F(ParserSelectDdlTest, oracleVtableBindingKeepsExactRules) {
 #endif
 }
 
+TEST_F(ParserSelectDdlTest, virtualDataReferencesRequireLosslessTime) {
+  useDb("root", "test");
+  g_mockCatalogService->createTableBuilder("testus", "vt_ns",
+                                           TSDB_NORMAL_TABLE, 2, 1)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
+      .setVgid(2)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .addTag("site", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vt_old",
+                                           TSDB_VIRTUAL_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(2)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vt_parent",
+                                           TSDB_SUPER_TABLE, 2, 1)
+      .setVirtualSuperTable(true)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .addTag("site", TSDB_DATA_TYPE_INT)
+      .done();
+
+  runAsyncOnly("create vtable testus.vt_up (ts timestamp, "
+               "v int from test.t1.c1)");
+  runAsyncOnly("create vtable vt_tags (ts timestamp, v int from test.t1.c1) "
+               "tags (site int from testus.vt_ns.site)");
+  runAsyncOnly("create vtable vt_mixed (ts timestamp, v int from test.t1.c1, "
+               "bad int from testus.vt_ns.v)",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("create vtable vt_child (v from testus.vt_ns.v) "
+               "using test.vt_parent tags(1)",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("alter vtable vt_old add column bad int from testus.vt_ns.v",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("alter vtable vt_old alter column v set testus.vt_ns.v",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+
+  SColRef ref{};
+  ref.hasRef = true;
+  ref.id = 2;
+  tstrncpy(ref.refDbName, "testus", sizeof(ref.refDbName));
+  tstrncpy(ref.refTableName, "vt_ns", sizeof(ref.refTableName));
+  tstrncpy(ref.refColName, "v", sizeof(ref.refColName));
+  g_mockCatalogService->setTableRefs("test", "vt_old", {ref}, {});
+  runAsyncOnly("create vtable testus.vt_nested (ts timestamp, "
+               "v int from test.vt_old.v)",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("select ts from vt_old", TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("alter vtable vt_old alter column v set test.t1.c1");
+  runAsyncOnly("alter vtable vt_old alter column v set null");
+}
+
 TEST_F(ParserSelectDdlTest, nonCorrelatedAggregateKeepsRemoteValue) {
   useDb("root", "test");
   setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
@@ -1191,6 +1247,9 @@ TEST_F(ParserSelectDdlTest, externalColumnFilterValidation) {
                                         "fake_user", "fake_db", "");
   g_mockCatalogService->createExtTable("ext_filter_influx", "fake_db", "", "metrics", influxColumns,
                                        TSDB_TIME_PRECISION_NANO);
+  runAsyncOnly("create vtable v_influx_ns (ts timestamp, value double from "
+               "ext_filter_influx.fake_db.metrics.value)",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
   runAsyncOnly("create vtable v_filter_influx (ts timestamp, value double from "
                "ext_filter_influx.fake_db.metrics.value where device = 'd1')",
                TSDB_CODE_VTABLE_EXT_FILTER_NOT_SUPPORTED);

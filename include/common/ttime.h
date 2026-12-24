@@ -71,6 +71,21 @@ extern "C" {
 #define AUTO_DURATION_LITERAL "auto"
 #define AUTO_DURATION_VALUE   -1
 
+typedef enum {
+  TS_PRECISION_NO_LOSS,
+  TS_PRECISION_EXACT,
+} ETsPrecisionPolicy;
+
+static inline bool isTimePrecisionCompatible(int8_t src, int8_t dst,
+                                             ETsPrecisionPolicy policy) {
+  if (src < TSDB_MIN_PRECISION || src > TSDB_MAX_PRECISION ||
+      dst < TSDB_MIN_PRECISION || dst > TSDB_MAX_PRECISION) {
+    return false;
+  }
+  return (policy == TS_PRECISION_NO_LOSS && src <= dst) ||
+         (policy == TS_PRECISION_EXACT && src == dst);
+}
+
 /*
  * @return timestamp decided by global conf variable, tsTimePrecision
  * if precision == TSDB_TIME_PRECISION_MICRO, it returns timestamp in microsecond.

@@ -448,6 +448,15 @@ static int32_t createRootLogicNode(SLogicPlanContext* pCxt, void* pStmt, uint8_t
   int32_t     code = func(pCxt, pStmt, &pNode);
   if (TSDB_CODE_SUCCESS == code && NULL != pNode) {
     pNode->precision = precision;
+    // A JOIN's statement precision can differ from the window's time key.
+    if (nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_WINDOW) {
+      SWindowLogicNode* window = (SWindowLogicNode*)pNode;
+      if (window->winType != WINDOW_TYPE_EXTERNAL && window->pTspk) {
+        pNode->precision = ((SExprNode*)window->pTspk)->resType.precision;
+      }
+    } else if (nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_FILL && *pRoot) {
+      pNode->precision = (*pRoot)->precision;
+    }
     code = pushLogicNode(pCxt, pRoot, pNode);
     pCxt->pCurrRoot = pNode;
   }
@@ -1815,6 +1824,21 @@ static int32_t retainTemporalScanCandidates(SSelectStmt* pSelect,
                                             bool tags,
                                             SNodeList** ppCols);
 
+typedef struct SRangeOwner {
+  const char* alias;
+  bool        matches;
+} SRangeOwner;
+
+static EDealRes checkRangeOwner(SNode* node, void* context) {
+  SRangeOwner* owner = context;
+  if (nodeType(node) == QUERY_NODE_COLUMN &&
+      strcmp(((SColumnNode*)node)->tableAlias, owner->alias) != 0) {
+    owner->matches = false;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
 // True when every column referenced by a stream-calc SELECT time range belongs
 // to the table alias pAlias.  A range without column references (only window
 // placeholders such as _twstart/_twend) also qualifies: it carries no table
@@ -1825,36 +1849,20 @@ static int32_t retainTemporalScanCandidates(SSelectStmt* pSelect,
 //   WHERE a.ts >= _twstart AND a.ts < _twend
 // the range is owned by a; pushing it onto b's scan would clip b rows that
 // still match within WINDOW_OFFSET, so b must stay unconstrained.
-static bool extTimeRangeOwnedByAlias(SNode* pTimeRange, const char* pAlias) {
+static bool timeRangeOwnedByAlias(SNode* pTimeRange, const char* pAlias) {
   if (NULL == pTimeRange || NULL == pAlias || '\0' == pAlias[0] ||
       QUERY_NODE_TIME_RANGE != nodeType(pTimeRange)) {
     return false;
   }
 
-  // nodesWalkExpr does not descend into STimeRangeNode, so collect from the
-  // two bound expressions directly.
+  // nodesWalkExpr does not descend into STimeRangeNode.
   STimeRangeNode* pRange = (STimeRangeNode*)pTimeRange;
-  SNode*          bounds[2] = {pRange->pStart, pRange->pEnd};
-  SNodeList*      pCols = NULL;
-  if (TSDB_CODE_SUCCESS !=
-      nodesCollectColumnsFromMultiNodes(bounds, 2, NULL, COLLECT_COL_TYPE_ALL, &pCols)) {
-    return false;
+  SRangeOwner owner = {.alias = pAlias, .matches = true};
+  if (pRange->pStart) nodesWalkExpr(pRange->pStart, checkRangeOwner, &owner);
+  if (owner.matches && pRange->pEnd) {
+    nodesWalkExpr(pRange->pEnd, checkRangeOwner, &owner);
   }
-
-  bool owned = true;
-  SNode* pCol = NULL;
-  FOREACH(pCol, pCols) {
-    if (QUERY_NODE_COLUMN != nodeType(pCol)) {
-      continue;
-    }
-    SColumnNode* pColumn = (SColumnNode*)pCol;
-    if (0 != strcmp(pColumn->tableAlias, pAlias)) {
-      owned = false;
-      break;
-    }
-  }
-  nodesDestroyList(pCols);
-  return owned;
+  return owner.matches;
 }
 
 
@@ -2060,7 +2068,8 @@ static int32_t createExternalScanLogicNode(SLogicPlanContext* pCxt, SSelectStmt*
   // carry the range; the other side stays unconstrained (full scan).
   if (TSDB_CODE_SUCCESS == code && inStreamCalcClause(pCxt->pPlanCxt) &&
       (NULL == pSelect->pTimeRange ||
-       extTimeRangeOwnedByAlias(pSelect->pTimeRange, pRealTable->table.tableAlias))) {
+       timeRangeOwnedByAlias(pSelect->pTimeRange,
+                             pRealTable->table.tableAlias))) {
     code = nodesCloneNode(pSelect->pTimeRange, (SNode**)&pScan->pTimeRange);
   }
 
@@ -2362,7 +2371,10 @@ static int32_t createScanLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect
   pScan->node.groupAction = GROUP_ACTION_NONE;
   pScan->node.resultDataOrder = (pRealTable->pMeta->tableType == TSDB_SUPER_TABLE) ? DATA_ORDER_LEVEL_IN_BLOCK : DATA_ORDER_LEVEL_GLOBAL;
 
-  if (TSDB_CODE_SUCCESS == code) {
+  if (pSelect->pTimeRange &&
+      (nodeType(pSelect->pFromTable) != QUERY_NODE_JOIN_TABLE ||
+       timeRangeOwnedByAlias(pSelect->pTimeRange,
+                             pRealTable->table.tableAlias))) {
     code = nodesCloneNode(pSelect->pTimeRange, (SNode**)&pScan->pTimeRange);
   }
 
@@ -3606,13 +3618,16 @@ typedef enum EStreamExtPredicateClass {
 
 typedef struct SStreamExtJoinCondInfo {
   EStreamExtJoinKey timeKey;
+  uint8_t           keyPrecision;
   bool              hasTimeEquality;
   int32_t           ordinaryEqualityNum;
 } SStreamExtJoinCondInfo;
 
 static bool              streamExtJoinSourceIsSafe(const SPlanStreamContext* pStreamCxt, SNode* pTable);
 static bool              streamExtJoinTableIsSafe(const SPlanStreamContext* pStreamCxt, SJoinTableNode* pJoinTable);
-static EStreamExtJoinKey streamExtJoinTableKeyType(const SPlanStreamContext* pStreamCxt, SJoinTableNode* pJoinTable);
+static EStreamExtJoinKey streamExtJoinTableKeyType(
+    const SPlanStreamContext* pStreamCxt, SJoinTableNode* pJoinTable,
+    uint8_t* pPrecision);
 static int32_t           conditionHasPlaceHolder(SNode* pNode, bool* pHasPlaceHolder);
 static bool    streamDirectBaseTableIsBroadcastSafe(const SPlanStreamContext* pStreamCxt, SSelectStmt* pSelect,
                                                     bool allowGroupStaticDimensionFilter);
@@ -3786,6 +3801,7 @@ static bool streamExtJoinCollectCond(const SPlanStreamContext* pStreamCxt, SJoin
       return false;
     }
     pInfo->timeKey = key;
+    pInfo->keyPrecision = ((SColumnNode*)pOp->pLeft)->node.resType.precision;
     pInfo->hasTimeEquality = true;
     return true;
   }
@@ -3826,10 +3842,13 @@ static bool streamExtJoinSourceIsSafe(const SPlanStreamContext* pStreamCxt, SNod
 }
 
 static bool streamExtJoinTableIsSafe(const SPlanStreamContext* pStreamCxt, SJoinTableNode* pJoinTable) {
-  return STREAM_EXT_JOIN_KEY_NONE != streamExtJoinTableKeyType(pStreamCxt, pJoinTable);
+  return STREAM_EXT_JOIN_KEY_NONE !=
+         streamExtJoinTableKeyType(pStreamCxt, pJoinTable, NULL);
 }
 
-static EStreamExtJoinKey streamExtJoinTableKeyType(const SPlanStreamContext* pStreamCxt, SJoinTableNode* pJoinTable) {
+static EStreamExtJoinKey streamExtJoinTableKeyType(
+    const SPlanStreamContext* pStreamCxt, SJoinTableNode* pJoinTable,
+    uint8_t* pPrecision) {
   if (NULL == pJoinTable || JOIN_TYPE_INNER != pJoinTable->joinType || JOIN_STYPE_NONE != pJoinTable->subType ||
       !streamExtJoinSourceIsSafe(pStreamCxt, pJoinTable->pLeft) ||
       !streamExtJoinSourceIsSafe(pStreamCxt, pJoinTable->pRight)) {
@@ -3839,6 +3858,9 @@ static EStreamExtJoinKey streamExtJoinTableKeyType(const SPlanStreamContext* pSt
   SStreamExtJoinCondInfo info = {0};
   if (!streamExtJoinCollectCond(pStreamCxt, pJoinTable, pJoinTable->pOnCond, &info) || !info.hasTimeEquality) {
     return STREAM_EXT_JOIN_KEY_NONE;
+  }
+  if (pPrecision) {
+    *pPrecision = info.keyPrecision;
   }
   return info.timeKey;
 }
@@ -10743,6 +10765,7 @@ static int32_t makeStreamExtWindowPseudoFunc(const char* pFuncName, int32_t func
   pFunc->node.resType = (SDataType){.type = TSDB_DATA_TYPE_TIMESTAMP, .bytes = TSDB_KEYSIZE, .precision = precision};
 
   PLAN_ERR_JRET(nodesMakeValueNodeFromTimestamp(0, &pParam));
+  ((SValueNode*)pParam)->node.resType.precision = precision;
   ((SValueNode*)pParam)->notReserved = true;
   PLAN_ERR_JRET(nodesListMakePushFront(&pFunc->pParameterList, pParam));
   paramAppended = true;
@@ -10758,8 +10781,11 @@ _return:
   return code;
 }
 
-static int32_t makeStreamExtWindowTimeRangeOp(EOperatorType opType, const char* pFuncName, int32_t funcType,
-                                              int32_t funcId, uint8_t precision, SNode** ppOp) {
+static int32_t makeStreamExtWindowTimeRangeOp(EOperatorType opType,
+                                              const char* pFuncName,
+                                              int32_t funcType, int32_t funcId,
+                                              uint8_t keyPrec, uint8_t winPrec,
+                                              SNode** ppOp) {
   int32_t        code = TSDB_CODE_SUCCESS;
   SOperatorNode* pOp = NULL;
   SNode*         pTsCol = NULL;
@@ -10767,10 +10793,15 @@ static int32_t makeStreamExtWindowTimeRangeOp(EOperatorType opType, const char* 
 
   PLAN_ERR_JRET(nodesMakeNode(QUERY_NODE_OPERATOR, (SNode**)&pOp));
   pOp->opType = opType;
-  pOp->node.resType = (SDataType){.type = TSDB_DATA_TYPE_BOOL, .bytes = sizeof(bool), .precision = precision};
+  pOp->node.resType = (SDataType){.type = TSDB_DATA_TYPE_BOOL,
+                                 .bytes = sizeof(bool), .precision = keyPrec};
+  if (keyPrec != winPrec) {
+    pOp->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+  }
 
-  PLAN_ERR_JRET(makeStreamExtWindowTsCol(precision, &pTsCol));
-  PLAN_ERR_JRET(makeStreamExtWindowPseudoFunc(pFuncName, funcType, funcId, precision, &pFunc));
+  PLAN_ERR_JRET(makeStreamExtWindowTsCol(keyPrec, &pTsCol));
+  PLAN_ERR_JRET(makeStreamExtWindowPseudoFunc(pFuncName, funcType, funcId,
+                                              winPrec, &pFunc));
   pOp->pLeft = pTsCol;
   pOp->pRight = pFunc;
   pTsCol = NULL;
@@ -10787,9 +10818,13 @@ _return:
 }
 
 static int32_t buildStreamExtJoinTwendTimeRange(const SPlanStreamContext* pStreamCxt, SSelectStmt* pSelect) {
+  uint8_t keyPrec = 0;
   if (NULL == pSelect || NULL == pSelect->pFromTable || QUERY_NODE_JOIN_TABLE != nodeType(pSelect->pFromTable) ||
       NULL != pSelect->pTimeRange ||
-      STREAM_EXT_JOIN_KEY_TWEND != streamExtJoinTableKeyType(pStreamCxt, (SJoinTableNode*)pSelect->pFromTable)) {
+      STREAM_EXT_JOIN_KEY_TWEND !=
+          streamExtJoinTableKeyType(pStreamCxt,
+                                    (SJoinTableNode*)pSelect->pFromTable,
+                                    &keyPrec)) {
     return TSDB_CODE_SUCCESS;
   }
 
@@ -10801,11 +10836,17 @@ static int32_t buildStreamExtJoinTwendTimeRange(const SPlanStreamContext* pStrea
   PLAN_ERR_JRET(nodesMakeNode(QUERY_NODE_TIME_RANGE, (SNode**)&pTimeRange));
   pTimeRange->needCalc = true;
 
-  PLAN_ERR_JRET(makeStreamExtWindowTimeRangeOp(OP_TYPE_GREATER_THAN, "_twstart", FUNCTION_TYPE_TWSTART,
-                                               fmGetTwstartFuncId(), pSelect->precision, &pStartOp));
+  // The derived key can be a projected _twend from another database.
+  uint8_t winPrec = pStreamCxt->triggerWinType == QUERY_NODE_PERIOD_WINDOW
+                        ? pSelect->precision
+                        : pStreamCxt->triggerPrecision;
+  PLAN_ERR_JRET(makeStreamExtWindowTimeRangeOp(
+      OP_TYPE_GREATER_THAN, "_twstart", FUNCTION_TYPE_TWSTART,
+      fmGetTwstartFuncId(), keyPrec, winPrec, &pStartOp));
   ((SOperatorNode*)pStartOp)->flag |= OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE;
-  PLAN_ERR_JRET(makeStreamExtWindowTimeRangeOp(OP_TYPE_LOWER_EQUAL, "_twend", FUNCTION_TYPE_TWEND, fmGetTwendFuncId(),
-                                               pSelect->precision, &pEndOp));
+  PLAN_ERR_JRET(makeStreamExtWindowTimeRangeOp(
+      OP_TYPE_LOWER_EQUAL, "_twend", FUNCTION_TYPE_TWEND, fmGetTwendFuncId(),
+      keyPrec, winPrec, &pEndOp));
 
   pTimeRange->pStart = pStartOp;
   pTimeRange->pEnd = pEndOp;
