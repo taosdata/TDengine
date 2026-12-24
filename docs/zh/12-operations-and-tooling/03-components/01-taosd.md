@@ -2641,6 +2641,18 @@ ALTER ALL DNODES 'snapshotMediumOnIncomplete' '1';
 - 动态修改：支持；仅影响新建立的共享窗口段
 - 支持版本：从 `v3.5.0.0` 版本开始引入
 
+#### streamRestartReplaySeconds
+
+- 说明：静态参数，修改配置文件后需重启 `taosd` 生效。流任务重启恢复时，按 WAL 记录头中的写入时间向前回看的秒数。仅适用于存在 WAL checkpoint 且无需历史回填或历史回填已完成的流；未完成 `FILL_HISTORY` 或 `FILL_HISTORY_FIRST` 的流即使配置为 `0` 仍从原 `startVer` 恢复。配置为 `-1` 时关闭时间查找并保持原有恢复行为；配置为 `0` 时以 `savedVer` 作为候选恢复起点；配置为正数时，各 Reader 在 checkpoint 的 `[startVer, savedVer)` 内查找首个 WAL 写入时间不早于“本次流任务恢复启动时刻减配置秒数”的版本作为候选恢复起点，未找到时使用 `savedVer`，且不跳过 `savedVer` 之后尚未处理的 WAL。只有任一 Reader 最终得到的 `replayStartVer` 大于 `startVer`、确实跳过 WAL 前缀时，才启用快速历史恢复并跳过旧状态校验和修复；若最终等于 `startVer`，恢复结果、状态校验和修复行为与配置为 `-1` 一致。`STOP STREAM` 后 `START STREAM` 与 `taosd` 重启复用同一恢复逻辑。该口径使用 WAL 写入事件时间，不使用源数据业务时间；实际跳过后不保证重启前后的窗口结果或组级状态完全一致。混合版本滚动升级时，新 Trigger 会发送旧 VNode 无法识别的扩展字段，应先在新 Trigger 节点保持 `-1`，确认所有参与恢复的 VNode 均已升级后再改为非负值并重启
+- 类型：整数
+- 单位：秒
+- 默认值：86400（1 天）
+- 最小值：-1
+- 最大值：INT32_MAX
+- 参数类型：局部配置参数
+- 动态修改：不支持，重启 taosd 后生效
+- 支持版本：从 `v3.5.0.0` 版本开始引入
+
 #### streamPerfLogEnabled
 
 - 说明：是否记录 `TIME_ALIGN` 结构化性能样本。顶层、单组、非仅通知且不使用外部窗口的 Runner 请求完成时记录 `time_align_request`，用于分析来源读取、计算和重置开销；Trigger 在计算准入或重试结束时按轮次记录 `time_align_admission`。仅在计算查询中使用 `TIME_ALIGN`，但不满足上述 Runner 条件时，不保证产生请求样本

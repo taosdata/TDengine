@@ -92,6 +92,7 @@ typedef struct {
   uint32_t                nextPageSeq;
   uint64_t                activeAttemptSerial;
   bool                    completed;
+  bool                    restartReplayLookupPending;
   bool                    expectedValid;
   bool                    roundParticipant;
   bool                    roundResponded;
@@ -603,6 +604,13 @@ typedef struct SSTriggerWalProgress {
   uint64_t                  timeAlignValidationAck;
   int64_t                   startVer;     // version to start realtime check
   int64_t                   replayStartVer;  // runtime-only restart WAL cursor; not checkpointed
+  bool                      restartReplayLookupPending;  // replayStartVer awaits WAL ingest-time lookup
+  void                     *restartReplayRsp;            // bounded first-page copy while lookup decides
+  int32_t                   restartReplayRspLen;
+  int32_t                   restartReplayRspCode;
+  uint64_t                  restartReplayRspSeq;
+  bool                      restartReplayResponseExpected;
+  bool                      restartReplayRspStaged;
   int64_t                   stateHistoryStartVer;
   int64_t                   savedVer;     // version saved in checkpoint
   int64_t                   doneVer;      // version already processed
@@ -1122,7 +1130,12 @@ struct SSTriggerRealtimeContext {
   SSTriggerTimeAlignValidation timeAlignValidation;
   struct STriggerResultChecks *resultChecks;  // pending destination checks owned by this session
   bool                         timeAlignRestart;
-  bool    boundDetermined;
+  // Restart lookups are task-wide. Hold every Reader's first WAL page until
+  // all ingests resolve so no group or recalc consumes a provisional range.
+  bool     restartReplayDecisionPending;
+  bool     restartReplayDeferredForStateHistory;
+  uint64_t nextRestartReplayRspSeq;
+  bool     boundDetermined;
   bool    recovering;
   bool    extCheckpointRecovered;
   bool    needAlignWalForExtTrigger;  // Mixed WAL/EXT trigger data must pull WAL rows before checking groups.
@@ -1624,7 +1637,9 @@ typedef struct SStreamTriggerTask {
   volatile int8_t           checkpointSyncState;
   volatile int64_t          checkpointSyncRequestId;  // in-flight startup request ID; 0 when idle
   volatile int8_t           historyFinished;
-  bool                     fastRestartReplay;  // runtime-only: replay uses a bounded checkpoint range
+  bool                     fastRestartReplay;  // runtime-only: recovery allows a bounded WAL lookup
+  int64_t                  fastRestartReplayCutoffUs;  // runtime-only WAL ingest cutoff for fast replay
+  bool                     fastRestartRangeShortened;   // runtime-only: a reader actually skipped WAL prefix
   bool                     stateTrueForHistoryReplay;
   bool                     stateTrueForHistoryCheckpoint;
   volatile int8_t           realtimeStarted;

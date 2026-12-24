@@ -1982,3 +1982,72 @@ TEST_F(WalKeepEnv, walScanTerminatesOnLongGarbageTail) {
   ASSERT_NE(pFileInfo, nullptr);
   ASSERT_EQ(pFileInfo->fileSize, realFileSize);
 }
+
+TEST_F(WalKeepEnv, walReaderFindVerByIngestTsUsesHeaderLowerBound) {
+  walResetEnv();
+  for (int i = 0; i < 6; ++i) {
+    taosMsleep(2);
+    char body[64];
+    snprintf(body, sizeof(body), "%s-%d", ranStr, i);
+    ASSERT_EQ(walAppendLog(pWal, i, 0, syncMeta, body, (int32_t)strlen(body), 0, NULL), 0);
+  }
+  ASSERT_EQ(walCommit(pWal, 5), 0);
+
+  SWalReader* reader = walOpenReader(pWal, 0);
+  ASSERT_NE(reader, nullptr);
+
+  int64_t ingestTs[6] = {0};
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_EQ(walReadVer(reader, i), 0);
+    ingestTs[i] = reader->pHead->head.ingestTs;
+    if (i > 0) ASSERT_LE(ingestTs[i - 1], ingestTs[i]);
+  }
+
+  auto expectedStart = [&](int64_t beginVer, int64_t endVer, int64_t cutoffUs) {
+    for (int64_t ver = beginVer; ver < endVer; ++ver) {
+      if (ingestTs[ver] >= cutoffUs) return ver;
+    }
+    return endVer;
+  };
+
+  struct Case {
+    int64_t beginVer;
+    int64_t endVer;
+    int64_t cutoffUs;
+  };
+  const Case cases[] = {
+      {0, 6, INT64_MIN},
+      {0, 6, ingestTs[2]},
+      {0, 6, ingestTs[4] + 1},
+      {0, 6, INT64_MAX},
+      {2, 5, ingestTs[1]},
+      {2, 5, ingestTs[4]},
+      {2, 5, ingestTs[4] + 1},
+  };
+  for (const Case& testCase : cases) {
+    SWalIngestTsLookupResult result = {};
+    ASSERT_EQ(walReaderFindVerByIngestTs(reader, testCase.beginVer, testCase.endVer,
+                                         testCase.cutoffUs, &result),
+              0);
+    EXPECT_EQ(expectedStart(testCase.beginVer, testCase.endVer, testCase.cutoffUs), result.ver);
+    EXPECT_FALSE(result.requiredPrefixMissing);
+  }
+
+  SWalIngestTsLookupResult result = {};
+  ASSERT_EQ(walReaderFindVerByIngestTs(reader, 3, 3, INT64_MAX, &result), 0);
+  EXPECT_EQ(3, result.ver);
+  ASSERT_EQ(walReaderFindVerByIngestTs(reader, 6, 10, INT64_MIN, &result), 0);
+  EXPECT_EQ(6, result.ver);
+
+  // Reusing the reader after a lookup must not continue from the header cursor
+  // left by the binary search. Repeat a single-version lookup and then seek/read
+  // the returned record through the normal body path.
+  ASSERT_EQ(walReaderFindVerByIngestTs(reader, 2, 3, ingestTs[2], &result), 0);
+  EXPECT_EQ(2, result.ver);
+  ASSERT_EQ(walReaderFindVerByIngestTs(reader, 2, 3, ingestTs[2], &result), 0);
+  EXPECT_EQ(2, result.ver);
+  ASSERT_EQ(walReaderSeekVer(reader, 2), 0);
+  ASSERT_EQ(walReadVer(reader, 2), 0);
+  EXPECT_EQ(ingestTs[2], reader->pHead->head.ingestTs);
+  walCloseReader(reader);
+}

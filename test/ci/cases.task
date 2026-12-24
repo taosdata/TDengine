@@ -1236,7 +1236,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_options_us.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_options_vtable.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_stream_time_config.py
-,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_stream_restart_replay_versions.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_stream_restart_replay_seconds.py
 ## 05-Notify
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_event_history_notify.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_event_history_first_tail.py
