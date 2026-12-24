@@ -437,7 +437,7 @@ extern int32_t tsStreamTriggerMaxPendingParams;
 // occupying an SNode result-writer slot for an unbounded number of windows.
 extern int32_t tsStreamTimeAlignCalcMaxWindows;
 // Reuse a bounded scan/alignment segment only when both Trigger and Runner enable it.
-// Disabled by default; old or ineligible peers retain the legacy per-window path.
+// Enabled by default; set to 0 to disable. Old or ineligible peers retain the legacy per-window path.
 extern bool    tsStreamTimeAlignBatchExec;
 // Emit samples for top-level single-group non-notify-only TIME_ALIGN requests (external windows excluded),
 // plus Trigger admission records.

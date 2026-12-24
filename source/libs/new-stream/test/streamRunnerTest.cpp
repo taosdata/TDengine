@@ -7136,8 +7136,8 @@ bool prepareRunnerOutputRequest(SSTriggerCalcRequest *request) {
   return gRunnerResultBlock != nullptr;
 }
 
-TEST_F(StreamRunnerTest, TimeAlignBatchExecReusesExecutorAcrossCountWindows) {
-  ScopedStreamTimeAlignBatchExec batchExec(true);
+TEST_F(StreamRunnerTest, TimeAlignBatchExecEnabledByDefaultReusesExecutorAcrossCountWindows) {
+  ASSERT_TRUE(atomic_load_8((int8_t volatile*)&tsStreamTimeAlignBatchExec) != 0);
   stub_.set(streamExecuteTask, mockRunnerExecuteTask);
   task_.lowLatencyCalc = true;
   request_.params = taosArrayInit(3, sizeof(SSTriggerCalcParam));
@@ -7304,8 +7304,8 @@ TEST_F(StreamRunnerTest, TimeAlignBatchSelectionCoversDefinitionRecalcAndOrderFa
 
   setWindows({1000, 2000, 3000});
   ScopedStreamTimeAlignCalcMaxWindows maxWindows(2);
-  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 2);
-  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackLimit, 1u);
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 3);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackLimit, 0u);
 
   auto checkFirstPairFallback = [&](std::initializer_list<int64_t> timestamps) {
     paramFallbacks = pExec->runtimeInfo.timeAlignStats.batchFallbackParam;
@@ -7315,15 +7315,38 @@ TEST_F(StreamRunnerTest, TimeAlignBatchSelectionCoversDefinitionRecalcAndOrderFa
   };
   checkFirstPairFallback({1000, 1000, 2000});
   checkFirstPairFallback({2000, 1000, 2000});
+
+  setWindows({1000, 61000, 121000, 600000});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 4), 3);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 1u);
+
+  setWindows({1000, 1001, 61001, 61002});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 4), 2);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 2u);
+
+  setWindows({1000, 1001, 31001, 61001, 61002});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 5), 3);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 3u);
+
+  setWindows({1000, 61000, 62000, 63000, 63001, 122001, 122002});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 7), 3);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 4u);
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 3, 7), 5);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 5u);
+
+  setWindows({INT64_MIN, INT64_MIN + 1, INT64_MAX});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 2);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 6u);
 }
 
-TEST_F(StreamRunnerTest, TimeAlignBatchExecStopsAtGapBeyondLimit) {
+TEST_F(StreamRunnerTest, TimeAlignBatchExecReusesScanBeyondInternalSegmentLimits) {
   ScopedStreamTimeAlignBatchExec batchExec(true);
+  ScopedStreamTimeAlignCalcMaxWindows maxWindows(2);
   stub_.set(streamExecuteTask, mockRunnerExecuteTask);
   task_.lowLatencyCalc = true;
   request_.params = taosArrayInit(3, sizeof(SSTriggerCalcParam));
   ASSERT_NE(request_.params, nullptr);
-  for (int64_t timestamp : {1000, 61000, 121001}) {
+  for (int64_t timestamp : {1000, 61000, 121000}) {
     SSTriggerCalcParam param = {};
     param.wstart = timestamp;
     param.wend = timestamp;
@@ -7346,15 +7369,17 @@ TEST_F(StreamRunnerTest, TimeAlignBatchExecStopsAtGapBeyondLimit) {
 
   ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
 
-  EXPECT_EQ(gCalls.timeAlignBatchSupportedCalls, 2);
+  EXPECT_EQ(gCalls.timeAlignBatchSupportedCalls, 1);
   EXPECT_EQ(gCalls.timeAlignBatchBeginCalls, 1);
-  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 2);
   EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 1);
   EXPECT_EQ(gCalls.timeAlignBatchBegins, (std::vector<int32_t>{0}));
-  EXPECT_EQ(gCalls.timeAlignBatchEnds, (std::vector<int32_t>{2}));
-  EXPECT_EQ(gCalls.timeAlignBatchAdvanceIndexes, (std::vector<int32_t>{1}));
+  EXPECT_EQ(gCalls.timeAlignBatchEnds, (std::vector<int32_t>{3}));
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceIndexes, (std::vector<int32_t>{1, 2}));
   EXPECT_EQ(gCalls.executedWindowIndexes, (std::vector<int32_t>{0, 1, 2}));
-  EXPECT_EQ(gCalls.resetCalls, 3);
+  EXPECT_EQ(gCalls.resetCalls, 2);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackLimit, 0u);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 0u);
   EXPECT_EQ(gCalls.sinkCalls, 3);
 }
 
@@ -7446,13 +7471,13 @@ TEST_F(StreamRunnerTest, TimeAlignBatchExecFailureEndsBatchAndResetsTree) {
   EXPECT_EQ(gCalls.notifyCalls, 1);
 }
 
-TEST_F(StreamRunnerTest, TimeAlignBatchExecBudgetStopStartsNewRangeForNextWindow) {
+TEST_F(StreamRunnerTest, TimeAlignBatchExecBudgetStopUsesPerWindowForRemainingRequest) {
   ScopedStreamTimeAlignBatchExec batchExec(true);
   stub_.set(streamExecuteTask, mockRunnerExecuteTask);
   task_.lowLatencyCalc = true;
-  request_.params = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  request_.params = taosArrayInit(3, sizeof(SSTriggerCalcParam));
   ASSERT_NE(request_.params, nullptr);
-  for (int32_t i = 0; i < 2; ++i) {
+  for (int32_t i = 0; i < 3; ++i) {
     SSTriggerCalcParam param = {};
     param.wstart = 1000 + i * 1000;
     param.wend = param.wstart;
@@ -7464,7 +7489,7 @@ TEST_F(StreamRunnerTest, TimeAlignBatchExecBudgetStopStartsNewRangeForNextWindow
   request_.createTable = 0;
   request_.streamId = task_.task.streamId;
   request_.runnerTaskId = task_.task.taskId;
-  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 2};
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
   task_.addOptions = STREAM_OPTION_TIME_ALIGN;
   gCalls.timeAlignBatchSupported = true;
   gCalls.timeAlignBatchStopRequested = true;
@@ -7476,14 +7501,15 @@ TEST_F(StreamRunnerTest, TimeAlignBatchExecBudgetStopStartsNewRangeForNextWindow
 
   ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
 
-  EXPECT_EQ(gCalls.executedWindowIndexes, (std::vector<int32_t>{0, 1}));
+  EXPECT_EQ(gCalls.executedWindowIndexes, (std::vector<int32_t>{0, 1, 2}));
   EXPECT_EQ(gCalls.timeAlignBatchBegins, (std::vector<int32_t>{0}));
-  EXPECT_EQ(gCalls.timeAlignBatchEnds, (std::vector<int32_t>{2}));
+  EXPECT_EQ(gCalls.timeAlignBatchEnds, (std::vector<int32_t>{3}));
   EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 0);
   EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 1);
-  EXPECT_EQ(gCalls.resetCalls, 3);
-  EXPECT_EQ(gCalls.sinkCalls, 2);
-  EXPECT_EQ(gCalls.notifyCalls, 2);
+  EXPECT_EQ(gCalls.timeAlignBatchSupportedCalls, 1);
+  EXPECT_EQ(gCalls.resetCalls, 4);
+  EXPECT_EQ(gCalls.sinkCalls, 3);
+  EXPECT_EQ(gCalls.notifyCalls, 3);
 }
 
 TEST_F(StreamRunnerTest, TimeAlignBatchExecQuitEndsBatchAndResetsTree) {

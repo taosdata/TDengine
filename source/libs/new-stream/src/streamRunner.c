@@ -121,6 +121,7 @@ struct SStreamRunnerResultState {
   SStreamDataInserterInfo     insert;
   int32_t                     timeAlignBatchEnd;
   int32_t                     timeAlignBatchChecked;
+  bool                        timeAlignBatchBlocked;
 };
 
 typedef enum {
@@ -2565,15 +2566,18 @@ static bool stRunnerTimeAlignBatchParamEligible(const SSTriggerCalcParam* pParam
          pParam->pExternalWindowData == NULL && pParam->stateEndKey == NULL;
 }
 
-static int64_t stRunnerTimeAlignBatchMaxSpanTicks(int8_t precision) {
+static int64_t stRunnerTimeAlignBatchMaxGapTicks(int8_t precision) {
   if (precision < TSDB_TIME_PRECISION_MILLI || precision > TSDB_TIME_PRECISION_NANO) return 1;
-  int64_t span = convertTimePrecision(STREAM_TIME_ALIGN_BATCH_MAX_SPAN_MS, TSDB_TIME_PRECISION_MILLI, precision);
-  return TMAX(1, span);
+  int64_t gap = convertTimePrecision(STREAM_TIME_ALIGN_BATCH_MAX_GAP_MS, TSDB_TIME_PRECISION_MILLI, precision);
+  return TMAX(1, gap);
 }
+
+enum { STREAM_TIME_ALIGN_BATCH_SPARSE_GAP_RATIO = 4 };
 
 static int32_t stRunnerSelectTimeAlignBatchEnd(const SStreamRunnerTask* pTask, const SSTriggerCalcRequest* pReq,
                                                SStreamRunnerTaskExecution* pExec, int32_t startWinIdx,
-                                               int32_t winNum) {
+                                               int32_t winNum, bool carryBlocked) {
+  if (carryBlocked) return 0;
   if (pTask == NULL || !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_TIME_ALIGN)) return 0;
   if (pExec != NULL && atomic_load_8((int8_t volatile*)&tsStreamTimeAlignBatchExec) == 0) {
     stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackDisabled, 1);
@@ -2596,21 +2600,20 @@ static int32_t stRunnerSelectTimeAlignBatchEnd(const SStreamRunnerTask* pTask, c
     return 0;
   }
 
-  int32_t maxWin = TMIN(TMAX(1, atomic_load_32(&tsStreamTimeAlignCalcMaxWindows)), STREAM_CALC_REQ_MAX_WIN_NUM);
-  if (maxWin < 2) {
-    stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackLimit, 1);
-    return 0;
-  }
-  int64_t maxSpan = stRunnerTimeAlignBatchMaxSpanTicks(pExec->runtimeInfo.funcInfo.precision);
   const SArray* pParams = pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals;
   const SSTriggerCalcParam* pFirst = taosArrayGet(pParams, startWinIdx);
+  const SSTriggerCalcParam* pDensityFirst = taosArrayGet(pParams, 0);
   if (!stRunnerTimeAlignBatchParamEligible(pFirst)) {
     stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackParam, 1);
     return 0;
   }
 
+  // The Trigger already bounds this wire request. A second Runner-local limit
+  // would split a monotonic sequence into fresh Reader/seed scans even though
+  // input remains streamed and carry has its own memory budget.
   int32_t end = startWinIdx;
-  while (end < winNum && end - startWinIdx < maxWin) {
+  int64_t maxGap = stRunnerTimeAlignBatchMaxGapTicks(pExec->runtimeInfo.funcInfo.precision);
+  while (end < winNum) {
     const SSTriggerCalcParam* pParam = taosArrayGet(pParams, end);
     if (!stRunnerTimeAlignBatchParamEligible(pParam)) break;
     if (end > startWinIdx) {
@@ -2621,10 +2624,42 @@ static int32_t stRunnerSelectTimeAlignBatchEnd(const SStreamRunnerTask* pTask, c
         }
         break;
       }
-      uint64_t span = (uint64_t)pParam->wstart - (uint64_t)pFirst->wstart;
-      if (span > (uint64_t)maxSpan) {
+      uint64_t gap = (uint64_t)pParam->wstart - (uint64_t)pPrev->wstart;
+      if (gap > (uint64_t)maxGap) {
+        // Without source-density statistics, bound each sparse gap as a
+        // conservative proxy for the cost of merging and aligning unused rows.
         stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 1);
         break;
+      }
+      uint64_t span = (uint64_t)pParam->wstart - (uint64_t)pFirst->wstart;
+      if (span > INT64_MAX) {
+        // The synthetic envelope stores this span in a signed wduration.
+        stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 1);
+        break;
+      }
+      bool densityActive = span > (uint64_t)maxGap;
+      if (!densityActive && startWinIdx > 0 && stRunnerTimeAlignBatchParamEligible(pDensityFirst) &&
+          pParam->wstart >= pDensityFirst->wstart) {
+        uint64_t requestSpan = (uint64_t)pParam->wstart - (uint64_t)pDensityFirst->wstart;
+        densityActive = requestSpan > (uint64_t)maxGap;
+      }
+      if (end > startWinIdx + 1 && densityActive) {
+        const SSTriggerCalcParam* pPrevPrev = taosArrayGet(pParams, end - 2);
+        uint64_t prevGap = (uint64_t)pPrev->wstart - (uint64_t)pPrevPrev->wstart;
+        bool densityJump = prevGap > 0 && gap / prevGap >= STREAM_TIME_ALIGN_BATCH_SPARSE_GAP_RATIO;
+        if (!densityJump && end + 1 < winNum) {
+          const SSTriggerCalcParam* pNext = taosArrayGet(pParams, end + 1);
+          if (stRunnerTimeAlignBatchParamEligible(pNext) && pNext->wstart > pParam->wstart) {
+            uint64_t nextGap = (uint64_t)pNext->wstart - (uint64_t)pParam->wstart;
+            densityJump = nextGap > 0 && gap / nextGap >= STREAM_TIME_ALIGN_BATCH_SPARSE_GAP_RATIO;
+          }
+        }
+        if (densityJump) {
+          // The request-level span keeps density checks active after an early
+          // split; compare both neighbors to protect a following dense cluster.
+          stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 1);
+          break;
+        }
       }
     }
     ++end;
@@ -2632,9 +2667,6 @@ static int32_t stRunnerSelectTimeAlignBatchEnd(const SStreamRunnerTask* pTask, c
   if (end - startWinIdx < 2) {
     stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackParam, 1);
     return 0;
-  }
-  if (end < winNum && end - startWinIdx >= maxWin) {
-    stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackLimit, 1);
   }
   return end;
 }
@@ -3309,7 +3341,8 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
         frame->timeAlignBatchChecked != pExec->runtimeInfo.funcInfo.curOutIdx) {
       frame->timeAlignBatchChecked = pExec->runtimeInfo.funcInfo.curOutIdx;
       int32_t batchEnd = stRunnerSelectTimeAlignBatchEnd(pTask, pReq, pExec,
-                                                         pExec->runtimeInfo.funcInfo.curOutIdx, frame->winNum);
+                                                         pExec->runtimeInfo.funcInfo.curOutIdx, frame->winNum,
+                                                         frame->timeAlignBatchBlocked);
       if (batchEnd > 0) {
         code = qStreamTimeAlignBatchBegin(pExec->pExecutor, pExec->runtimeInfo.funcInfo.curOutIdx, batchEnd);
         if (code != TSDB_CODE_SUCCESS) {
@@ -3443,6 +3476,7 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
       }
       if (frame->timeAlignBatchEnd > 0 && qStreamTimeAlignBatchStopRequested(pExec->pExecutor)) {
         stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackCarry, 1);
+        frame->timeAlignBatchBlocked = true;
       }
       if (frame->timeAlignBatchEnd > 0) {
         qStreamTimeAlignBatchEnd(pExec->pExecutor);
@@ -4077,7 +4111,7 @@ _exit:
 int32_t stRunnerTestBuildTaskMgmtReq(SStreamRunnerTask* pTask) { return stRunnerBuildTaskMgmtReq(pTask); }
 int32_t stRunnerTestSelectTimeAlignBatchEnd(const SStreamRunnerTask* pTask, const SSTriggerCalcRequest* pReq,
                                             SStreamRunnerTaskExecution* pExec, int32_t startWinIdx, int32_t winNum) {
-  return stRunnerSelectTimeAlignBatchEnd(pTask, pReq, pExec, startWinIdx, winNum);
+  return stRunnerSelectTimeAlignBatchEnd(pTask, pReq, pExec, startWinIdx, winNum, false);
 }
 #endif
 
