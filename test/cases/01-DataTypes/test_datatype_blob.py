@@ -17,7 +17,7 @@ import re
 from new_test_framework.utils import tdLog, tdSql
 import zlib
 
-from new_test_framework.utils import tdLog, tdSql, tdStmt2
+from new_test_framework.utils import tdLog, tdSql, tdStmt2, sc, clusterComCheck
 
 
 class TestDatatypeBlob:
@@ -598,6 +598,29 @@ class TestDatatypeBlob:
         self.do_blob_cast_functions()
         self.do_blob_unsupported_functions()
 
+    def test_datatype_blob_overwrite_same_ts(self):
+        """DataTypes: overwrite a BLOB value at an existing timestamp
+
+        1. Overwrite a flushed BLOB row in the memtable and read the new value back before flush
+        2. Flush the merged row and overwrite the same timestamp again
+        3. Restart taosd and verify the overwritten values are still intact
+        4. Overwrite a row with an empty BLOB and verify it is stored as zero bytes
+
+        Catalog:
+            - DataTypes
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-22 Copilot Add same-timestamp BLOB overwrite regression
+
+        """
+        self.do_blob_overwrite_same_ts()
+
     # --- large BLOB cases ---
 
     def do_blob_size_boundary(self):
@@ -1063,6 +1086,74 @@ class TestDatatypeBlob:
 
         tdSql.execute(f"drop database if exists {db}")
         tdLog.info("blob unsupported functions ................. [ passed ]")
+
+    def do_blob_overwrite_same_ts(self):
+        db = "blob_overwrite"
+        tb = "t_overwrite"
+        ts0 = 1735689600000
+        ts1 = 1735689601000
+
+        tdSql.execute(f"drop database if exists {db}")
+        tdSql.execute(f"create database {db} vgroups 1 keep 3650")
+        tdSql.execute(f"create table {db}.{tb} (ts timestamp, b blob)")
+
+        # baseline flushed row
+        tdSql.execute(f"insert into {db}.{tb} values ({ts0}, 'old')")
+        tdSql.flushDb(db)
+        tdSql.query(f"select b from {db}.{tb} order by ts")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, b"old")
+
+        # Overwrite the flushed row in the memtable and add a new row in one batch. Reading
+        # ts0 merges the two row versions in the memtable; a merge that only keeps the
+        # payload length of the 8-byte BSE sequence turns the overwritten value into an
+        # empty blob.
+        tdSql.execute(f"insert into {db}.{tb} values ({ts0}, 'updated') ({ts1}, 'new')")
+        tdSql.query(f"select b from {db}.{tb} order by ts")
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, b"updated")
+        tdSql.checkData(1, 0, b"new")
+        tdSql.query(f"select length(b) from {db}.{tb} order by ts")
+        tdSql.checkData(0, 0, len(b"updated"))
+        tdSql.checkData(1, 0, len(b"new"))
+
+        # Flushing moves the merged rows to a data file, and an overwrite on top of the
+        # file block has to merge the file row with the new memtable row as well.
+        tdSql.flushDb(db)
+        tdSql.query(f"select b from {db}.{tb} order by ts")
+        tdSql.checkData(0, 0, b"updated")
+        tdSql.checkData(1, 0, b"new")
+
+        tdSql.execute(f"insert into {db}.{tb} values ({ts1}, 'newer')")
+        tdSql.flushDb(db)
+        tdSql.query(f"select b from {db}.{tb} order by ts")
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, b"updated")
+        tdSql.checkData(1, 0, b"newer")
+
+        # The overwritten values must still be identical after taosd reads them back from disk
+        sc.dnodeStop(1)
+        sc.dnodeStart(1)
+        clusterComCheck.checkDnodes(1)
+        tdSql.query(f"select b from {db}.{tb} order by ts")
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, b"updated")
+        tdSql.checkData(1, 0, b"newer")
+
+        # Overwriting with an empty blob is a change to zero bytes, not a lost value
+        tdSql.execute(f"insert into {db}.{tb} values ({ts0}, '')")
+        tdSql.query(f"select b from {db}.{tb} where ts = {ts0}")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, b"")
+        tdSql.flushDb(db)
+        tdSql.query(f"select b from {db}.{tb} where ts = {ts0}")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, b"")
+        tdSql.query(f"select length(b) from {db}.{tb} where ts = {ts0}")
+        tdSql.checkData(0, 0, 0)
+
+        tdSql.execute(f"drop database if exists {db}")
+        tdLog.info("blob same-timestamp overwrite ................. [ passed ]")
 
     def check_auto_create_table(self):
         tdLog.info(f"case 6: check auto create table with blob cols")
