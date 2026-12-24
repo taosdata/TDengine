@@ -285,6 +285,23 @@ TEST(StreamTimeAlignBatchFetchViewTest, BuildsEnvelopeOnlyWithoutMutatingSource)
   taosArrayDestroy(pParams);
 }
 
+TEST(StreamTimeAlignBatchFetchViewTest, RejectsUnrepresentableEnvelopeDuration) {
+  SArray* pParams = taosArrayInit(1, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(pParams, nullptr);
+  SSTriggerCalcParam param = {};
+  ASSERT_NE(taosArrayPush(pParams, &param), nullptr);
+
+  SStreamRuntimeFuncInfo src = {};
+  src.pStreamPesudoFuncVals = pParams;
+  SStreamRuntimeFuncInfo view = {};
+  SArray*                pViewParams = nullptr;
+  STimeWindow            envelope = makeWindow(INT64_MIN, INT64_MAX);
+  EXPECT_EQ(streamTimeAlignBatchBuildFetchView(&src, &envelope, &pViewParams, &view), TSDB_CODE_OUT_OF_RANGE);
+  EXPECT_EQ(pViewParams, nullptr);
+
+  taosArrayDestroy(pParams);
+}
+
 bool makeBlockDesc(const std::vector<std::pair<int8_t, int32_t>>& slots, SDataBlockDescNode** ppDesc) {
   if (ppDesc == nullptr || nodesMakeNode(QUERY_NODE_DATABLOCK_DESC, reinterpret_cast<SNode**>(ppDesc)) !=
                               TSDB_CODE_SUCCESS) {

@@ -178,7 +178,7 @@ toc_max_heading_level: 4
 | streamNotifyParamPoolSize | taosd | 异步事件通知 pending 项对象池总容量上限（所有 stream 共享） |
 | streamTriggerMaxPendingParams | taosd | 流计算触发时允许积攒的待计算参数个数软上限，达到后通常暂停积攒；`TIME_ALIGN` 的 `MAX_DELAY` 到期轮次原子接纳可暂时越限 |
 | `streamTimeAlignCalcMaxWindows` | taosd | 适用于触发计划使用 `TIME_ALIGN` 的非 `PERIOD` 计算请求（包括嵌套窗口触发计划），单个请求最多携带的窗口数，实际不超过协议上限 40960，默认 512 |
-| `streamTimeAlignBatchExec` | taosd | 控制是否在单个 Runner 请求内复用合格连续窗口的扫描与 PREV 状态，Trigger 与目标 Runner 均需开启，默认 0；仅影响新建立的共享窗口段 |
+| `streamTimeAlignBatchExec` | taosd | 控制是否在单个 Runner 请求内复用合格连续窗口的扫描与 PREV 状态，Trigger 与目标 Runner 均需开启，默认 1，设为 0 可关闭；仅影响新建立的共享窗口段 |
 | `streamPerfLogEnabled` | taosd | 控制 TIME_ALIGN 性能样本：顶层、单组、非仅通知且不使用外部窗口的 Runner 请求完成时记录 `time_align_request`，Trigger 按轮次记录 `time_align_admission`；不满足上述条件时不保证产生请求样本，默认 0 |
 | **日志相关** | | |
 | logDir | both | 日志文件目录，运行日志将写入该目录 |
