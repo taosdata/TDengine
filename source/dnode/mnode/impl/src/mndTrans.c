@@ -45,6 +45,11 @@
 
 #define TRANS_ARRAY_SIZE     8
 #define TRANS_RESERVE_SIZE   35
+// sver<=2 records had no groupParallelNum/reload fields: their trailing bytes are pure reserve,
+// whose size varied across releases (48 for 3.0-3.3.0 and 3.2, 44 for 3.3.1-3.3.5, 42 for
+// 3.3.6.0-3.3.6.12). Decoding them with the current fixed tail leaves at most 48 - 43 = 5 zero
+// bytes unread (3 bytes for 3.3.6.0 v2 records, 5 bytes for 3.3.0-3.3.5/3.2 v1 records).
+#define TRANS_LEGACY_PADDING_MAX 5
 #define TRANS_FLAG_POST_COMMIT_DONE 0x10
 #define TRANS_ACTION_TIMEOUT (1000 * 1000 * 60 * 15)
 
@@ -747,6 +752,8 @@ SSdbRow *mndTransDecode(SSdbRaw *pRaw) {
   SDB_GET_INT64(pRaw, dataPos, &pTrans->reloadDnodeVersion, _OVER)
   SDB_GET_INT32(pRaw, dataPos, &pTrans->reloadBatchAccounted, _OVER)
   SDB_GET_RESERVE(pRaw, dataPos, TRANS_RESERVE_SIZE - 3 * sizeof(int64_t) - sizeof(int32_t), _OVER)
+  const char legacyPaddingZero[TRANS_LEGACY_PADDING_MAX] = {0};
+  const int32_t tailLen = pRaw->dataLen - dataPos;
   int32_t conflictDbCount = 0;
   if (sver >= TRANS_VER_CONFLICT_DBS) {
     SDB_GET_INT32(pRaw, dataPos, &conflictDbCount, _OVER)
@@ -755,8 +762,13 @@ SSdbRow *mndTransDecode(SSdbRaw *pRaw) {
       terrno = TSDB_CODE_SDB_INVALID_DATA_LEN;
       goto _OVER;
     }
-  } else if (dataPos < pRaw->dataLen) {
-    if (pRaw->dataLen - dataPos != TRANS_LEGACY_CONFLICT_DB_COUNT * TSDB_DB_FNAME_LEN) {
+  } else if ((sver == TRANS_VER1_NUMBER || sver == TRANS_VER2_NUMBER) && tailLen > 0 &&
+             tailLen <= TRANS_LEGACY_PADDING_MAX &&
+             memcmp(pRaw->pData + dataPos, legacyPaddingZero, tailLen) == 0) {
+    dataPos += tailLen;
+    mDebug("trans:%d, consumed %d bytes of legacy transaction padding", pTrans->id, tailLen);
+  } else if (tailLen > 0) {
+    if (tailLen != TRANS_LEGACY_CONFLICT_DB_COUNT * TSDB_DB_FNAME_LEN) {
       terrno = TSDB_CODE_SDB_INVALID_DATA_LEN;
       goto _OVER;
     }

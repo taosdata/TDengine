@@ -1334,6 +1334,140 @@ TEST_F(MndTxnPendingStreamCreateTest, RestoredLegacyNotifyCreateImportsBothDatab
   }
 }
 
+TEST_F(MndTxnPendingStreamCreateTest, RestoredVersion2TransactionAcceptsLegacyReserve) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+  trans->ableToBeKilled = 1;
+  trans->killMode = TRN_KILL_MODE_INTERUPT;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  ASSERT_EQ(4, base->sver);
+  constexpr int32_t version4Reserve = 35;
+  constexpr int32_t version4Suffix = 3 * sizeof(int32_t) + version4Reserve;
+  const int32_t prefixLen = base->dataLen - version4Suffix;
+  ASSERT_GT(prefixLen, 0);
+  constexpr int32_t version2Reserve = 42;
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 2, prefixLen + version2Reserve), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, prefixLen));
+  ASSERT_TRUE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+  STrans *restored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, restored);
+  EXPECT_EQ(trans->killMode, restored->killMode);
+  EXPECT_EQ(trans->ableToBeKilled, restored->ableToBeKilled);
+  EXPECT_EQ(0, restored->groupParallelNum);
+  EXPECT_EQ(0, taosArrayGetSize(restored->pConflictDbs));
+  mndReleaseTrans(&node_, restored);
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredVersion1TransactionAcceptsLegacyReserve) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  ASSERT_EQ(4, base->sver);
+  // 3.3.0-3.3.5 v1 records: no prepare action count, no ableToBeKilled/killMode, 44-byte reserve.
+  constexpr int32_t headerLen = sizeof(int32_t) + 6 * sizeof(int8_t) + sizeof(int16_t) + sizeof(int64_t) +
+                                2 * TSDB_TABLE_FNAME_LEN + sizeof(int32_t);
+  constexpr int32_t v1BodyLen =
+      3 * sizeof(int32_t) + 3 * sizeof(int32_t) + TSDB_TRANS_OPER_LEN + sizeof(int32_t);
+  constexpr int32_t version1Reserve = 44;
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 1, headerLen + v1BodyLen + version1Reserve), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, headerLen));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), headerLen,
+                                               base->pData + headerLen + sizeof(int32_t), v1BodyLen));
+  ASSERT_TRUE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+  STrans *restored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, restored);
+  EXPECT_EQ(0, restored->ableToBeKilled);
+  EXPECT_EQ(0, restored->killMode);
+  EXPECT_EQ(0, restored->groupParallelNum);
+  EXPECT_EQ(0, taosArrayGetSize(restored->pConflictDbs));
+  mndReleaseTrans(&node_, restored);
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredPreArbGroupVersion1TransactionAcceptsLegacyReserve) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  ASSERT_EQ(4, base->sver);
+  // 3.0-3.3.0 and 3.2 v1 records: no arbGroupNum either, 48-byte reserve.
+  constexpr int32_t headerLen = sizeof(int32_t) + 6 * sizeof(int8_t) + sizeof(int16_t) + sizeof(int64_t) +
+                                2 * TSDB_TABLE_FNAME_LEN + sizeof(int32_t);
+  constexpr int32_t v1BodyLen = 3 * sizeof(int32_t) + 3 * sizeof(int32_t) + TSDB_TRANS_OPER_LEN;
+  constexpr int32_t legacyReserve = 48;
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 1, headerLen + v1BodyLen + legacyReserve), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, headerLen));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), headerLen,
+                                               base->pData + headerLen + sizeof(int32_t), v1BodyLen));
+  ASSERT_TRUE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+  STrans *restored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, restored);
+  EXPECT_EQ(0, restored->ableToBeKilled);
+  EXPECT_EQ(0, restored->killMode);
+  EXPECT_EQ(0, restored->groupParallelNum);
+  EXPECT_EQ(0, taosArrayGetSize(restored->pConflictDbs));
+  mndReleaseTrans(&node_, restored);
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RejectsNonZeroLegacyTransactionPadding) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  ASSERT_EQ(4, base->sver);
+  constexpr int32_t version4Reserve = 35;
+  constexpr int32_t version4Suffix = 3 * sizeof(int32_t) + version4Reserve;
+  const int32_t prefixLen = base->dataLen - version4Suffix;
+  ASSERT_GT(prefixLen, 0);
+  constexpr int32_t version2Reserve = 42;
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 2, prefixLen + version2Reserve), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, prefixLen));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawInt8(legacy.get(), legacy->dataLen - 1, 1));
+  EXPECT_FALSE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+  EXPECT_EQ(nullptr, mndAcquireTrans(&node_, trans->id));
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredVersion4TransactionWithoutConflictDbTail) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+  trans->groupParallelNum = 3;
+  trans->reloadRollbackAt = 42;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> raw(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, raw);
+  ASSERT_EQ(4, raw->sver);
+  ASSERT_TRUE(WriteRaw(raw.release(), SDB_STATUS_READY));
+  STrans *restored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, restored);
+  EXPECT_EQ(trans->groupParallelNum, restored->groupParallelNum);
+  EXPECT_EQ(trans->reloadRollbackAt, restored->reloadRollbackAt);
+  EXPECT_EQ(0, taosArrayGetSize(restored->pConflictDbs));
+  mndReleaseTrans(&node_, restored);
+}
+
 TEST_F(MndTxnPendingStreamCreateTest, RestoredNotifyDropProtectsDatabasesWithoutVnodeParticipants) {
   std::unique_ptr<STrans, decltype(&mndTransDrop)> pending(createTestTrans(), mndTransDrop);
   ASSERT_NE(pending, nullptr);
