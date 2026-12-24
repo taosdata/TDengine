@@ -1021,6 +1021,9 @@ struct SSTriggerRealtimeContext {
   // every registry per group; invalidated when the task's refs array is replaced (registry patch).
   SSHashObj                   *pGidToExtRefs;
   int32_t                     curReaderIdx;
+  int32_t                     metaPullReaderIdx;
+  int32_t                     metaPullRoundRemaining;
+  bool                        metaPullRoundHasMore;
   bool                        catchUp;  // whether all readers have caught up the latest wal data
   bool                        continueToFetch;
   bool                        walScanIncomplete;  // archive skip budget exhausted on the current WAL page
@@ -1785,6 +1788,7 @@ int32_t stTriggerTestTryPublishDirtyBindings(SSTriggerRealtimeContext *ctx);
 void stTriggerTestShrinkWalBlocks(SSTriggerRealtimeContext *ctx, int64_t nowMonoUs);
 bool stTriggerTestShouldResetWalBlockBeforePull(const SSDataBlock *pBlock, int64_t *pAllocBytes);
 int32_t stTriggerTestResetWalBlock(SSDataBlock **ppBlock, size_t *pDiscardedBytes);
+bool stTriggerTestCanResumeFromSavedCursor(const SStreamTriggerTask *pTask);
 #endif
 
 #ifdef __cplusplus
