@@ -17956,8 +17956,9 @@ TEST_F(TimeAlignTriggerContract, DefersVirtualSuperTableMappings) {
 TEST_F(TimeAlignTriggerContract, RowsetSurvivesProjectionPruning) {
   AsyncFlagGuard asyncGuard(false);
   registerTables();
-  int expectedRowset = 2;
-  int expectedRules = 2;
+  int  expectedRowset = 2;
+  int  expectedRules = 2;
+  bool expectedOutputRaw = false;
   setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
     ASSERT_EQ(PARSER_STAGE_TRANSLATE, stage);
     SCMCreateStreamReq                                                 req = {};
@@ -17974,7 +17975,7 @@ TEST_F(TimeAlignTriggerContract, RowsetSurvivesProjectionPruning) {
     EXPECT_EQ(2, first->srcColId);
     EXPECT_STREQ("a_a", first->outName);
     EXPECT_EQ(TSDB_DATA_TYPE_INT, first->type.type);
-    EXPECT_EQ(expectedRowset == 3, req.pTimeAlign->outputRaw);
+    EXPECT_EQ(expectedOutputRaw, req.pTimeAlign->outputRaw);
     EXPECT_STREQ(req.timeConfig.timezone, req.pTimeAlign->timezone);
     SNode* plan = nullptr;
     ASSERT_EQ(0, nodesStringToNode(static_cast<char*>(req.triggerScanPlan), &plan));
@@ -18009,8 +18010,9 @@ TEST_F(TimeAlignTriggerContract, RowsetSurvivesProjectionPruning) {
   run(sql("state_window(a_a)", "align_vn", "'a:PREV:_a;b:PREV:_a'", "stream_options(pre_filter(a_a > 0))"));
   run(sql("state_window(a_a)", "align_vn", "'a:PREV:_a;b:PREV:_a'", "stream_options(pre_filter(1=0))"));
   run(sql("state_window(a_a)", "align_vn", "'a:PREV:_a;b:PREV:_a'", "stream_options(pre_filter(ts > 1000))"));
-  expectedRowset = 3;
+  expectedOutputRaw = true;
   run(sql("state_window(a_a)", "align_vn", "true, 'a:PREV:_a;b:PREV:_a'", "stream_options(pre_filter(a > 0))"));
+  expectedOutputRaw = false;
   expectedRowset = 1;
   run(sql("state_window(a_a)", "align_vn", "'a:PREV:_a;a:PREV(8s):_b'", "stream_options(pre_filter(a_a > 0))"));
 }
@@ -18535,7 +18537,7 @@ TEST_F(TimeAlignTriggerContract, InheritedCalcProjectsLeafValuesAndPreservesUnio
             if (ctrl->qType != DYN_QTYPE_VTB_SCAN) return;
             ++controls;
             EXPECT_EQ(shape.timestampOnly ? 1 : 3, ctrl->vtbScan.numValueCols);
-            EXPECT_EQ(leafCount == 1 || shape.timestampOnly ? 5 : 3, LIST_LENGTH(ctrl->vtbScan.pScanCols));
+            EXPECT_EQ(3, LIST_LENGTH(ctrl->vtbScan.pScanCols));
           }
           if (nodeType(node) != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) return;
           auto* scan = reinterpret_cast<STableScanPhysiNode*>(node);
@@ -18616,9 +18618,43 @@ TEST_F(TimeAlignTriggerContract, InheritedCalcProjectsLeafValuesAndPreservesUnio
   });
   run("create stream stream_streamdb.s_align interval(10s) from stream_triggerdb.align_src_a "
       "into stream_outdb.stream_out as select v.ts, v.a_p, r.v from "
-      "table(time_align(table stream_triggerdb.align_parent, true, 'a:PREV:_p')) v "
+      "table(time_align(table stream_triggerdb.align_parent, true, 'a:PREV:_p;unused_b:PREV:_ub')) v "
       "left window join stream_triggerdb.align_src_b r window_time(cast(v.unused_b as timestamp), r.ts) "
       "window_offset(0s, 0s)");
+}
+
+TEST_F(TimeAlignTriggerContract, InheritedTempAlignKeepsPrimaryTsOutsideStream) {
+  AsyncFlagGuard asyncGuard(false);
+  registerTables();
+  for (const char* name : {"align_parent", "align_leaf_a", "align_leaf_b"}) {
+    g_mockCatalogService->createTableBuilder("stream_triggerdb", name, TSDB_SUPER_TABLE, 5)
+        .setVirtualSuperTable(true, strcmp(name, "align_parent") == 0)
+        .setVgid(2)
+        .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+        .addColumn("unused_a", TSDB_DATA_TYPE_INT)
+        .addColumn("a", TSDB_DATA_TYPE_INT)
+        .addColumn("unused_b", TSDB_DATA_TYPE_INT)
+        .addColumn("b", TSDB_DATA_TYPE_INT)
+        .done();
+  }
+  catalogStub.set(
+      catalogGetVstLeaves, +[](SCatalog*, SRequestConnInfo*, const char* db, int64_t, SVstLeavesRsp* rsp) -> int32_t {
+        rsp->numLeaves = 2;
+        rsp->pLeaves = static_cast<SVstLeafInfo*>(taosMemoryCalloc(rsp->numLeaves, sizeof(SVstLeafInfo)));
+        if (!rsp->pLeaves) return terrno;
+        for (int i = 0; i < rsp->numLeaves; ++i) {
+          auto& leaf = rsp->pLeaves[i];
+          tstrncpy(leaf.dbFName, db, sizeof(leaf.dbFName));
+          tstrncpy(leaf.stbName, i == 0 ? "align_leaf_a" : "align_leaf_b", sizeof(leaf.stbName));
+        }
+        return 0;
+      });
+  const char* source =
+      "table(time_align(table stream_triggerdb.align_parent, true, 'a:PREV(1s):_p;unused_a:PREV:_raw_unused_a'))";
+  run(std::string("select count(*), count(a_p), sum(a_p), count(unused_a) from ") + source +
+      " where ts >= 10000 and ts < 20000");
+  run(std::string("select unused_b from ") + source + " where ts >= 10000 and ts < 20000",
+      TSDB_CODE_PAR_INVALID_COLUMN);
 }
 
 TEST_F(TimeAlignTriggerContract, InheritedCalcFetchesOnlyConsumedTagRefs) {
@@ -18792,7 +18828,7 @@ TEST_F(TimeAlignTriggerContract, CalcWideProjectionKeepsRowset) {
   values.insert(8);
   run(base + "false, 'c71:PREV:_p;c91:PREV:_p;c7:PREV:_p')) where c7_p > 0");
   values.erase(8);
-  for (int i = 1; i <= width; ++i) rowset.insert(i);
+  rowset.erase(8);
   run(base + "true, 'c71:PREV:_p;c91:PREV:_p'))");
 }
 

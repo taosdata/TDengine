@@ -15,6 +15,10 @@ Expression functions are divided into three categories based on the **input-to-o
 
 3. **Set Functions**: Multiple input rows produce one or more result rows (N → M, where M ≥ 1). The number of output rows is determined by the function semantics, parameters, or data. M=1 is a degenerate case (e.g., `TOP(col,1)`); the difference from aggregate functions is that aggregate functions always output exactly 1 row while set functions may output more than 1. The difference from scalar functions is that each output row of a set function may depend on multiple input rows (e.g., neighboring row context), whereas scalar functions depend only on the current row.
 
+### Window Function Description
+
+Window functions with an `OVER` clause preserve one output row for each input row (N → N) and can compute within partitions and window frames. Some existing aggregate, selection, and cumulative functions support this usage; dedicated window functions require `OVER`. The ordinary function classification, nesting rules, and co-location rules on this page apply to calls without `OVER`. For the syntax, execution order, and restrictions of calls with `OVER`, see [Window Functions](./07-window-function.md). Dedicated functions are described under [Window Functions](#window-functions) below.
+
 ### Table Function Classification
 
 In addition to the three expression function types above, functions also include **table functions**. A table function returns a row set and is used as a query table source; its parameters (including whether it accepts a table) are defined by the specific function. It is independent of the scalar, aggregate, and set classification based on the input-to-output row relationship.
@@ -4291,9 +4295,12 @@ GROUP BY location;
 
 ```sql
 AVG(expr)
+AVG(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `AVG` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the average value of the specified field.
 
@@ -4309,9 +4316,12 @@ AVG(expr)
 
 ```sql
 COUNT({* | expr})
+COUNT({* | expr}) OVER(window_spec)
 ```
 
 **Function Classification**: Aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `COUNT` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Counts the number of record rows for the specified field.
 
@@ -4330,9 +4340,12 @@ COUNT({* | expr})
 
 ```sql
 SUM(expr)
+SUM(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `SUM` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the sum of a column in a table/supertable.
 
@@ -4597,9 +4610,12 @@ HYPERLOGLOG(expr)
 
 ```sql
 PERCENTILE(expr, p [, p1] ... )
+PERCENTILE(expr, p) OVER(window_spec)
 ```
 
 **Function Classification**: Aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `PERCENTILE` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the percentile values for a column in a table.
 
@@ -4829,9 +4845,12 @@ BOTTOM(expr, k)
 
 ```sql
 FIRST(expr)
+FIRST(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `FIRST` returns the first non-`NULL` value in the current frame, with a result for each input row. The window `ORDER BY` determines the selection order. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Returns the non-NULL value of the column on the earliest row of the effective timeline. The comparison uses the effective timeline, not the argument column. An argument that is a non-primary-key `TIMESTAMP` is not sorted by that column's value.
 
@@ -4898,9 +4917,12 @@ This statement returns the row whose `pub_ts` is `2026-01-01 00:00:00.000` and w
 
 ```sql
 LAST(expr)
+LAST(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `LAST` returns the last non-`NULL` value in the current frame, with a result for each input row. The window `ORDER BY` determines the selection order. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Same as [FIRST](#first), but returns the non-NULL value of the column on the latest row of the effective timeline. The argument column is not used for ordering, and this is not equivalent to `ORDER BY expr DESC LIMIT 1`.
 
@@ -4922,9 +4944,12 @@ LAST(expr)
 
 ```sql
 LAST_ROW(expr)
+LAST_ROW(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `LAST_ROW` returns the value from the last row in the current frame, including `NULL`, with a result for each input row. The window `ORDER BY` determines the selection order. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Returns the last record of a table/supertable.
 
@@ -4945,9 +4970,12 @@ LAST_ROW(expr)
 
 ```sql
 MAX(expr)
+MAX(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `MAX` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the maximum value of a column in a table/supertable.
 
@@ -4965,9 +4993,12 @@ MAX(expr)
 
 ```sql
 MIN(expr)
+MIN(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `MIN` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the minimum value of a column in a table/supertable.
 
@@ -5101,6 +5132,208 @@ COLS (func(expr), output_expr1, [, output_expr2] ... )
 - When there is only one column in the output, you can set an alias for the function. For example, you can do it like this: "select cols(first (ts), c1) as c11 from ...".
 - Output one or more columns, and you can set an alias for each output column of the function. For example, you can do it like this: "select (first (ts), c1 as c11, c2 as c22) from ...".
 
+## Window Functions
+
+The following eight dedicated window functions require an `OVER` clause with a window `ORDER BY`. `window_spec` denotes a window specification with optional `PARTITION BY`, required `ORDER BY`, and an optional frame. To reference a named window, use `OVER window_name`. For the full syntax and restrictions, see [Window Functions](./07-window-function.md).
+
+Ranking and distribution functions ignore the window frame and compute over the entire partition. Value functions compute over the current frame. For value functions, the current implementation defaults to `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` when no frame is specified. This does not automatically include subsequent peer rows, so `LAST_VALUE` returns the value from the current row by default. To select values from the first or last row of the entire partition, explicitly use `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`.
+
+### ROW_NUMBER
+
+```sql
+ROW_NUMBER() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the row number of the current row within its partition, starting at `1` and increasing consecutively. Rows with equal ordering values receive different row numbers. For stable numbering, add ordering columns that uniquely determine the row order to the window `ORDER BY`.
+
+**Return Result Type**: `BIGINT`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  ROW_NUMBER() OVER(PARTITION BY groupid ORDER BY voltage, ts) AS row_number_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### RANK
+
+```sql
+RANK() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the rank of the current row within its partition, starting at `1`. Rows with equal values for all window `ORDER BY` expressions (peer rows) receive the same rank; subsequent ranks skip the positions occupied by tied rows. For ordering values `10, 10, 20`, the ranks are `1, 1, 3`.
+
+**Return Result Type**: `BIGINT`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### DENSE_RANK
+
+```sql
+DENSE_RANK() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the consecutive rank of the current row within its partition, starting at `1`. Rows with equal values for all window `ORDER BY` expressions receive the same rank; subsequent ranks have no gaps. For ordering values `10, 10, 20`, the ranks are `1, 1, 2`.
+
+**Return Result Type**: `BIGINT`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  DENSE_RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS dense_rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### PERCENT_RANK
+
+```sql
+PERCENT_RANK() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the relative rank of the current row within its partition, calculated as `(RANK() - 1) / (partition row count - 1)`. Returns `0` for a partition containing one row. Peer rows receive the same result. For ordering values `10, 10, 20`, the results are `0, 0, 1`.
+
+**Return Result Type**: `DOUBLE`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  PERCENT_RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS percent_rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### CUME_DIST
+
+```sql
+CUME_DIST() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the cumulative distribution of the current row within its partition: the number of rows preceding or tied with the current row in the window ordering, divided by the total partition row count. Peer rows receive the same result. Returns `1` for a partition containing one row. For ordering values `10, 10, 20`, the results are `2/3, 2/3, 1`.
+
+**Return Result Type**: `DOUBLE`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  CUME_DIST() OVER(PARTITION BY groupid ORDER BY voltage) AS cume_dist_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### FIRST_VALUE
+
+```sql
+FIRST_VALUE(expr) OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the value of `expr` from the first row in the current window frame. Returns `NULL` if the target value is `NULL`, without skipping nulls, or if the frame is empty. The window `ORDER BY` determines the row order.
+
+**Return Result Type**: Same as `expr`.
+
+Unlike `FIRST`, `FIRST_VALUE` does not skip a `NULL` value in the first row of the frame.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  FIRST_VALUE(current) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS first_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
+### LAST_VALUE
+
+```sql
+LAST_VALUE(expr) OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the value of `expr` from the last row in the current window frame. Returns `NULL` if the target value is `NULL`, without skipping nulls, or if the frame is empty. The window `ORDER BY` determines the row order.
+
+**Return Result Type**: Same as `expr`.
+
+Unlike `LAST`, `LAST_VALUE` does not skip a `NULL` value in the last row of the frame.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  LAST_VALUE(current) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS last_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
+### NTH_VALUE
+
+```sql
+NTH_VALUE(expr, n) OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the value of `expr` from row `n` in the current window frame, counting from the start of the frame in window order. `n` must be an integer constant greater than or equal to `1`. Returns `NULL` if the target value is `NULL` or the frame contains fewer than `n` rows. Rows with null values also occupy a position.
+
+**Return Result Type**: Same as `expr`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  NTH_VALUE(current, 2) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS nth_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
 ## Sequential Analysis Functions
 
 Sequential analysis functions are tailor-made by TDengine to meet the query scenarios of time-series data. In general databases, implementing similar functionalities usually requires complex query syntax and is inefficient. TDengine has built these functionalities into functions, greatly reducing the user's cost of use.
@@ -5111,9 +5344,12 @@ When the input result set contains no `TIMESTAMP` column, `DIFF`, `CSUM`, `MAVG`
 
 ```sql
 CSUM(expr)
+CSUM(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline set function.
+
+**Window Usage**: `CSUM(expr) OVER(window_spec)` requires a window `ORDER BY` and accumulates independently within each window partition. Only the `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` frame is supported; this frame is used automatically when omitted. For the full syntax and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Cumulative sum, ignoring NULL values.
 
@@ -5361,14 +5597,13 @@ LAG(expr, offset[, default_val])
 
 **Usage Instructions**:
 
-- `offset` must be an integer greater than 0.
+- `offset` must be an integer greater than 0. When used as a SQL standard window function with an `OVER` clause, `offset` may be 0, which refers to the current row. See [Window Functions](./07-window-function.md#value-window-functions).
 - `default_val` is optional. It is returned when the target row does not exist; if omitted, `NULL` is returned.
 - `default_val` must be type-compatible with `expr`.
 - `LAG` is evaluated on the row order of the input result set; you can use `ORDER BY` to change the evaluation order.
 - When the input result set contains no `TIMESTAMP` column, `LAG` still returns the value from the row that is `offset` rows before the current row in input row order.
 - It can be used together with `_rowts`, `tbname`, tag columns, and also in subqueries and `PARTITION BY` scenarios.
 - When used with a window clause, `LAG` is evaluated only within the current window in window-local row order and does not carry state across windows.
-- `LAG` can also be used as a SQL standard window function together with an `OVER` clause, in which case the parameter rules differ slightly (`offset` may be 0). See [Window Functions](./07-window-function.md#value-window-functions).
 
 ### LEAD
 
@@ -5388,14 +5623,13 @@ LEAD(expr, offset[, default_val])
 
 **Usage Instructions**:
 
-- `offset` must be an integer greater than 0.
+- `offset` must be an integer greater than 0. When used as a SQL standard window function with an `OVER` clause, `offset` may be 0, which refers to the current row. See [Window Functions](./07-window-function.md#value-window-functions).
 - `default_val` is optional. It is returned when the target row does not exist; if omitted, `NULL` is returned.
 - `default_val` must be type-compatible with `expr`.
 - `LEAD` is evaluated on the row order of the input result set; you can use `ORDER BY` to change the evaluation order.
 - When the input result set contains no `TIMESTAMP` column, `LEAD` still returns the value from the row that is `offset` rows after the current row in input row order.
 - It can be used together with `_rowts`, `tbname`, tag columns, and also in subqueries and `PARTITION BY` scenarios.
 - When used with a window clause, `LEAD` is evaluated only within the current window in window-local row order and does not read rows from the next window.
-- `LEAD` can also be used as a SQL standard window function together with an `OVER` clause, in which case the parameter rules differ slightly (`offset` may be 0). See [Window Functions](./07-window-function.md#value-window-functions).
 
 ## Time-Series Special Aggregate Functions
 
@@ -5789,7 +6023,7 @@ time_unit:
 | Parameter | Required | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | `table_name` | Yes | `[db_name.]table_name` | None | Input table. Write the table name directly, optionally qualified by a database name or an external table reference path. |
-| `output_raw` | No | `TRUE` / `FALSE` | `FALSE` | Whether to output the original data columns. |
+| `output_raw` | No | `TRUE` / `FALSE` | `FALSE` | Whether to output the original data columns referenced by the column definitions. |
 | `column_list` | No | String | `*:PREV:` | Column definition list. Multiple definitions are separated by `;`. |
 
 - Parameter order is fixed: `output_raw`, then `column_list`.
@@ -5836,18 +6070,18 @@ column_def:
 - A column definition has at most three segments; a fourth segment or later reports an error.
 - The same source column can be defined multiple times, but every output column name must be unique.
 - For table input, the primary timestamp column and tag columns cannot be used as aligned columns. For view input, every output column can be used as an aligned column. An external table without a primary key is treated as view input, so every output column can be used.
-- For table input, output column names cannot conflict with original columns (when `output_raw=TRUE`), tag columns, or the primary timestamp column. For view input and an external table without a primary key, output column names cannot conflict with the original output columns (when `output_raw=TRUE`).
+- For table input, output column names cannot conflict with original columns included in the output (when `output_raw=TRUE`), tag columns, or the primary timestamp column. For view input and an external table without a primary key, output column names cannot conflict with original columns included in the output (when `output_raw=TRUE`).
 
 #### Output Columns
 
 For table input, the output columns are ordered as follows:
 
 1. Primary timestamp column: always output exactly once, as the first column. Its name and type match the input table. It is not aligned or suffixed.
-2. Original columns: when `output_raw=TRUE`, all data columns of the input table are output in input-table order. Columns not named in the column definitions are also output, without renaming or suffixing.
+2. Original columns: when `output_raw=TRUE`, only original data columns referenced by `column_list` are output, in input-table order, without renaming or suffixing. Each source column is output once even if referenced by multiple definitions. Unreferenced original data columns are not output.
 3. Aligned columns: output in column-definition order. `*` expands in input-table column order. The same source column can produce multiple aligned columns.
 4. Tag columns: when `output_raw=TRUE` and the input is a supertable, tag columns are output at the end. When the input is a subtable, tag columns are not output.
 
-An external table without a primary key is treated as view input: no timestamp column is forced; `output_raw=TRUE` outputs all external columns followed by the aligned columns, and `output_raw=FALSE` outputs only the aligned columns. See "View Input" below.
+An external table without a primary key is treated as view input: no timestamp column is forced; `output_raw=TRUE` outputs the referenced original columns once in external-table order, followed by the aligned columns, and `output_raw=FALSE` outputs only the aligned columns. See "View Input" below.
 
 Tag columns in table input are not aligned and cannot be referenced by column definitions. Regardless of `output_raw`, table-input tag columns can be queried, filtered, and grouped by name on the table function result. When `output_raw=FALSE`, `SELECT *` does not include table-input tag columns. The `tbname` pseudocolumn of a supertable can be used for grouping (for example, `PARTITION BY tbname`).
 
@@ -5889,12 +6123,11 @@ Table input:
 
 | Configuration | Columns That Contribute to the Row Set |
 | --- | --- |
-| `output_raw=TRUE` | All data columns; for a virtual table, the union of the source timestamps of all original data columns |
-| `output_raw=FALSE` | Source columns referenced by column definitions; repeated definitions of the same source column count once |
-| `output_raw=FALSE` with `*` in the column definitions | All data columns, that is, the complete input row set |
+| `output_raw=TRUE` or `FALSE` | Source columns referenced by column definitions, counted once per source; for a virtual table, the union of their source timestamps |
+| Column definitions containing `*` | All data columns, that is, the complete input row set |
 
 - For a basic table, all data columns share the same timeline, so `output_raw` does not change the row set.
-- For a virtual table, the timeline is the union of referenced columns, so different `output_raw` values or column definitions may produce different row counts.
+- For a virtual table, the timeline is the union of timestamps from sources referenced by the column definitions. Changing the definitions may change the row count; changing only `output_raw` does not change the row set or alignment results.
 - If a column referenced by a column definition has no data in the input table, the output is an empty set.
 - With the default arguments, `*` covers all data columns, so the complete input row set is output.
 - Output row order is not guaranteed to follow timestamp order. Use `ORDER BY` when a stable order is required.
@@ -5906,7 +6139,7 @@ A view does not distinguish column types. Every output column can be used as an 
 An external table without a primary key follows the same rules as view input: a `TIMESTAMP` column is not required, interpolation follows the external scan output row order, and the time range parameter is ignored. Such input also does not support the `LINEAR` method; using `LINEAR` reports an error.
 
 - `PREV` uses the previous output row (skipping `NULL`), and `NEXT` uses the next output row (skipping `NULL`). A timestamp-descending view output is also processed in that descending row order, with no direction compensation.
-- When `output_raw=TRUE`, all view output columns (including tag columns) are output first in view output order, followed by the aligned columns.
+- When `output_raw=TRUE`, referenced original columns are output once in view output order, followed by the aligned columns. Unreferenced original columns are not output.
 - When `output_raw=FALSE`, only the aligned columns produced by the column definitions are output. `*` expands to all view output columns (including timestamp and tag columns); explicit definitions expose only the referenced columns.
 - The view's own filtering, `LIMIT`, `ORDER BY`, aggregation, and windows execute first. `TIME_ALIGN` runs on the view output rows, and a view `LIMIT` limits the rows that participate in alignment.
 - If the view declares `PARTITION BY` or `GROUP BY` and the view itself has no `ORDER BY` or `DISTINCT`, each group is an independent series, and `PREV` and `NEXT` do not take values across groups.

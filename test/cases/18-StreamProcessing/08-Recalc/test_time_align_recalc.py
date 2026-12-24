@@ -148,7 +148,7 @@ class TestTimeAlignRecalc:
             for name, options in (("apply_delete", "delete_recalc|"), ("skip_delete", "")):
                 tdSql.execute(
                     f"create stream {name} interval(10s) from "
-                    "table(time_align(table meter, true, 'temp:PREV:_p')) "
+                    "table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) "
                     f"stream_options({options}pre_filter(beat=1 and temp_p>=100)) "
                     f"into {name}_out as select _twstart as ws, _twrownum as n from probe"
                 )
@@ -202,7 +202,7 @@ class TestTimeAlignRecalc:
         tdSql.execute("create table probe (ts timestamp, v int)")
         base = (int(time.time()) // 60 - 3) * 60000
         tdSql.execute(f"insert into probe values ({base}, 1)")
-        source = "table(time_align(table meter, true, 'temp:PREV:_p'))"
+        source = "table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat'))"
         names = []
 
         def start(name, options=""):
@@ -332,7 +332,7 @@ class TestTimeAlignRecalc:
         base = (int(time.time()) // 86400 - 90) * day
         tdSql.execute(f"insert into probe values ({base}, 1)")
         tdSql.execute(
-            "create stream updated interval(1d) from table(time_align(table meter, true, 'temp:PREV:_p')) "
+            "create stream updated interval(1d) from table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) "
             "stream_options(config(timezone='UTC')|pre_filter(temp_p>50)) into updated_out "
             "as select _twstart as ws, _twrownum as n from probe"
         )
@@ -460,7 +460,7 @@ class TestTimeAlignRecalc:
                       f"({base+5000},null,1) ({base+8000},0,1)")
         tdSql.execute("create stream replay_slots window(session(ts,120s) as parent_win, "
                       "event_window(start with (temp_p=100 or temp_p=101) end with temp_p=0) as leaf_win) "
-                      "from table(time_align(table meter,true,'temp:PREV:_p')) "
+                      "from table(time_align(table meter,true,'temp:PREV:_p;beat:PREV:_raw_beat')) "
                       f"stream_options(fill_history({base})|pre_filter(beat=1)) into replay_slots_out as select "
                       "leaf_win._twstart as ws, leaf_win._twend as we, leaf_win._twrownum as n, "
                       "parent_win._twstart as parent_ws from probe")
@@ -653,7 +653,7 @@ class TestTimeAlignRecalc:
         def start(name, history=""):
             tdSql.execute(
                 f"create stream {name} session(ts,5s) from "
-                "table(time_align(table meter, true, 'temp:PREV:_p;humidity:PREV:_p')) "
+                "table(time_align(table meter, true, 'temp:PREV:_p;humidity:PREV:_p;beat:PREV:_raw_beat')) "
                 f"stream_options({history}pre_filter(temp_p > 50 and humidity_p is null)) "
                 f"into {name}_out as select _twstart as ws, _twend as we, "
                 f"_twrownum as n{previous_column} from probe"
@@ -732,7 +732,7 @@ class TestTimeAlignRecalc:
         tdSql.execute(f"insert into probe values ({base}, 1)")
         tdSql.execute(
             "create stream open_session session(ts,5s) from "
-            "table(time_align(table meter, true, 'temp:PREV:_p')) "
+            "table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) "
             "stream_options(pre_filter(temp_p > 50)) into session_out "
             "as select _twstart as ws, _twend as we, _twrownum as n from probe"
         )
@@ -788,7 +788,7 @@ class TestTimeAlignRecalc:
         tdSql.execute(f"insert into probe values ({base}, 1)")
         window = "count_window(3,1)" if count_window else "session(ts,5s)"
         tdSql.execute(
-            f"create stream updated {window} from table(time_align(table meter, true, 'temp:PREV:_p')) "
+            f"create stream updated {window} from table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) "
             "stream_options(delete_recalc|pre_filter(temp_p>50)) into updated_out as select "
             "_twstart as ws, _twend as we, _twrownum as n from probe"
         )
@@ -856,7 +856,7 @@ class TestTimeAlignRecalc:
         tdSql.execute(f"insert into probe values ({base}, 1)")
         tdSql.execute(
             "create stream aligned_count count_window(3,1) from "
-            "table(time_align(table meter, true, 'temp:PREV:_p')) "
+            "table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) "
             "stream_options(pre_filter(temp_p > 50)) into count_out "
             "as select _twstart as ws, _twend as we, _twrownum as n, _tpre_wstart as ps from probe"
         )
@@ -919,7 +919,7 @@ class TestTimeAlignRecalc:
         def start(name, history=""):
             tdSql.execute(
                 f"create stream {name} interval(2d) sliding(1d) from "
-                "table(time_align(table meter, true, 'temp:PREV:_p')) "
+                "table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) "
                 f"stream_options({history}pre_filter(temp_p > 50 and beat = 1)) "
                 f"into {name}_out as select _twstart as ws, _twrownum as n, "
                 "_tpre_wstart as ps from probe"
@@ -994,7 +994,7 @@ class TestTimeAlignRecalc:
         def start(name, history=""):
             tdSql.execute(
                 f"create stream {name} interval(1n) sliding(1d) from "
-                "table(time_align(table meter, true, 'temp:PREV:_p')) "
+                "table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) "
                 f"stream_options({history}pre_filter(temp_p > 50 and beat = 1)) into {name}_out "
                 "as select _twstart as ws, _twrownum as n, _tpre_wstart as ps from probe"
             )
@@ -1061,7 +1061,7 @@ class TestTimeAlignRecalc:
         tdSql.execute(f"insert into probe values ({base}, 1)")
         tdSql.execute(
             "create stream bounded_session session(ts,5s) from "
-            "table(time_align(table meter, true, 'temp:PREV(2s):_short;temp:PREV(5s):_long')) "
+            "table(time_align(table meter, true, 'temp:PREV(2s):_short;temp:PREV(5s):_long;beat:PREV:_raw_beat')) "
             "stream_options(pre_filter(temp_short>50 or temp_long>50 or beat=2)) "
             "into bounded_out as select _twstart as ws, _twend as we, _twrownum as n from probe"
         )
@@ -1130,7 +1130,7 @@ class TestTimeAlignRecalc:
         try:
             for name, option, _ in policies:
                 tdSql.execute(
-                    f"create stream {name} interval(10s) from table(time_align(table meter, true, 'temp:PREV:_p')) "
+                    f"create stream {name} interval(10s) from table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) "
                     f"stream_options({option}pre_filter(beat=1 and temp_p=100)) "
                     f"into {name}_out as select _twstart as ws, _twrownum as n from probe"
                 )
