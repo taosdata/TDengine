@@ -1860,8 +1860,8 @@ SUBSTRING/SUBSTR(expr FROM pos [FOR len])
 **适用数据类型**
 
 - `expr`：VARCHAR、NCHAR。
-- `pos`：整数类型。
-- `len`：整数类型。
+- `pos`：整数类型，非整数时截断取整。
+- `len`：整数类型，非整数时截断取整。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
