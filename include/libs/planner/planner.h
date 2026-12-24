@@ -49,6 +49,7 @@ typedef struct SPlanStreamContext {
   SArray*     calcScanPlanArray;
   SNode*      triggerScanSubplan;
   ENodeType   triggerWinType;
+  uint8_t     triggerPrecision;
   bool        isNestedWindow;
   SNodeList*  triggerScanList;
 } SPlanStreamContext;

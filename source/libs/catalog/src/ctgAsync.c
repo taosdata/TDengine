@@ -25,6 +25,7 @@
 #include "tname.h"
 #include "tref.h"
 #include "trpc.h"
+#include "ttime.h"
 
 typedef struct SCtgViewTaskParam {
   bool    forceFetch;
@@ -38,6 +39,7 @@ typedef struct SCtgVStbLayerRef {
   char colName[TSDB_COL_NAME_LEN];
   char refSchemaName[TSDB_EXT_SOURCE_SCHEMA_LEN];  // external schema carried by external leaf refs (SQL Server)
   bool isTagRef;
+  int8_t hostPrecision;
 } SCtgVStbLayerRef;
 
 int32_t ctgHandleTaskEnd(SCtgTask* pTask, int32_t rspCode);
@@ -364,14 +366,18 @@ static void ctgDestroyVStbLayerReqs(SArray* pReqs) {
  */
 static int32_t ctgAddVStbLayerRef(SArray** ppRefs, col_id_t rootColId, const char* pDbName, const char* pTbName,
                                   const char* pColName, const char* pRefSourceName, const char* pRefSchemaName,
-                                  SHashObj* pDedup, SHashObj** ppRefDbs, SHashObj** ppRefExtSources, bool isTagRef) {
+                                  SHashObj* pDedup, SHashObj** ppRefDbs,
+                                  SHashObj** ppRefExtSources, bool isTagRef,
+                                  int8_t hostPrecision) {
   char             refKey[TSDB_EXT_SOURCE_NAME_LEN + TSDB_EXT_SOURCE_SCHEMA_LEN + TSDB_DB_NAME_LEN + TSDB_TABLE_NAME_LEN + TSDB_COL_NAME_LEN + 32] = {0};
   uint8_t          exists = 1;
   SCtgVStbLayerRef ref = {0};
   bool             isExternal = (NULL != pRefSourceName && '\0' != pRefSourceName[0]);
 
-  tsnprintf(refKey, sizeof(refKey), "%c%d.%s.%s.%s.%s.%s", isTagRef ? 'T' : 'C', rootColId,
-            pRefSourceName ? pRefSourceName : "", pRefSchemaName ? pRefSchemaName : "", pDbName, pTbName, pColName);
+  tsnprintf(refKey, sizeof(refKey), "%c%d.%d.%s.%s.%s.%s.%s",
+            isTagRef ? 'T' : 'C', rootColId, hostPrecision,
+            pRefSourceName ? pRefSourceName : "",
+            pRefSchemaName ? pRefSchemaName : "", pDbName, pTbName, pColName);
   if (NULL != taosHashGet(pDedup, refKey, strlen(refKey) + 1)) {
     return TSDB_CODE_SUCCESS;
   }
@@ -395,6 +401,7 @@ static int32_t ctgAddVStbLayerRef(SArray** ppRefs, col_id_t rootColId, const cha
 
   ref.rootColId = rootColId;
   ref.isTagRef = isTagRef;
+  ref.hostPrecision = hostPrecision;
   tstrncpy(ref.dbName, pDbName, sizeof(ref.dbName));
   tstrncpy(ref.tbName, pTbName, sizeof(ref.tbName));
   tstrncpy(ref.colName, pColName, sizeof(ref.colName));
@@ -551,6 +558,7 @@ static int32_t ctgSetResolvedVStbLeafColRef(int32_t numOfColRefs, SRefColInfo* p
     }
 
     ctgSetResolvedReferenceBinding(&pColRefCols[i], pLeafMeta, pLeafColRef->id);
+    pColRefCols[i].leafPrecision = pLeafMeta->tableInfo.precision + 1;
     pColRefCols[i].hasFilterCond = pLeafColRef->filterCondLen > 0;
     if (NULL == pResolvedColRefs || pLeafColRef->filterCondLen == 0) {
       return TSDB_CODE_SUCCESS;
@@ -667,7 +675,7 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
         CTG_ERR_JRET(ctgAddVStbLayerRef(ppLayerRefs, pEntry->colId, vctRefStr(pTb, pEntry->dbOff),
                                         vctRefStr(pTb, pEntry->tbOff), vctRefStr(pTb, pEntry->colOff),
                                         vctRefStr(pTb, pEntry->srcOff), vctRefStr(pTb, pEntry->schemaOff), pDedup,
-                                        ppRefDbs, ppRefExtSources, false));
+                                        ppRefDbs, ppRefExtSources, false, -1));
         if (pNumOfColRefs && ppColRefCols) {
           // expand and merge through the colId-keyed array: the append helper
           // also OR-merges hasFilterCond on a colId hit, which must happen
@@ -684,7 +692,7 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
         CTG_ERR_JRET(ctgAddVStbLayerRef(ppLayerRefs, pEntry->colId, vctRefStr(pTb, pEntry->dbOff),
                                         vctRefStr(pTb, pEntry->tbOff), vctRefStr(pTb, pEntry->colOff),
                                         vctRefStr(pTb, pEntry->srcOff), vctRefStr(pTb, pEntry->schemaOff), pDedup,
-                                        ppRefDbs, ppRefExtSources, true));
+                                        ppRefDbs, ppRefExtSources, true, -1));
       }
 
       // Extract and merge tag ref info across all children, keyed by colId.
@@ -819,7 +827,7 @@ static int32_t ctgBuildVTableFirstLayerRefs(const STableMeta* pMeta, SArray** pp
 
       CTG_ERR_JRET(ctgAddVStbLayerRef(ppLayerRefs, pColRef->id, pColRef->refDbName, pColRef->refTableName,
                                       pColRef->refColName, pColRef->refSourceName, pColRef->refSchemaName, pDedup,
-                                      ppRefDbs, ppRefExtSources, false));
+                                      ppRefDbs, ppRefExtSources, false, -1));
       if ('\0' != pColRef->refSourceName[0]) {
         CTG_ERR_JRET(ctgSetResolvedVStbColRef(*pNumOfColRefs, *ppColRefCols, pColRef->id, pColRef->refDbName,
                                               pColRef->refTableName, pColRef->refColName,
@@ -838,7 +846,7 @@ static int32_t ctgBuildVTableFirstLayerRefs(const STableMeta* pMeta, SArray** pp
 
       CTG_ERR_JRET(ctgAddVStbLayerRef(ppLayerRefs, pTagRef->id, pTagRef->refDbName, pTagRef->refTableName,
                                       pTagRef->refColName, pTagRef->refSourceName, pTagRef->refSchemaName, pDedup,
-                                      ppRefDbs, ppRefExtSources, true));
+                                      ppRefDbs, ppRefExtSources, true, -1));
       if ('\0' != pTagRef->refSourceName[0]) {
         CTG_ERR_JRET(ctgSetResolvedVStbTagRef(*pNumOfTagRefs, *ppTagRefCols, pTagRef->id, pTagRef->refDbName,
                                               pTagRef->refTableName, pTagRef->refColName,
@@ -1089,12 +1097,14 @@ static bool ctgDeferMissingVStbSource(const SCtgJob* job, int32_t code) {
 
 /*
  * Resolve one layer of referenced tables into either referenced dbs or next-hop refs.
- * curLayer is the current layer number, starting from 1 for the first-hop table metas.
+ * pCtx holds the root precision and the first incompatible data reference.
  * pLayerRefs/pLayerReqs describe the current layer input, and pMetaRes is the batch-meta rsp.
  * ppFinalDbs accumulates all referenced dbs, while ppNextLayerRefs receives next-hop refs.
  * Return success on success, otherwise an error code.
  */
-static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray* pLayerRefs, SArray* pLayerReqs, SArray* pMetaRes,
+static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, SCtgVStbRefDbsCtx* pCtx,
+                                         SArray* pLayerRefs, SArray* pLayerReqs,
+                                         SArray* pMetaRes,
                                          SHashObj** ppFinalDbs, SHashObj** ppFinalExtSources, int32_t numOfColRefs,
                                          SRefColInfo* pColRefCols, SColRef* pResolvedColRefs,
                                          int32_t numOfTagRefs, SRefColInfo* pTagRefCols, SArray** ppNextLayerRefs) {
@@ -1174,7 +1184,8 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
         if (NULL != pTagRef) {
           CTG_ERR_JRET(ctgAddVStbLayerRef(ppNextLayerRefs, pRef->rootColId, pTagRef->refDbName, pTagRef->refTableName,
                                           pTagRef->refColName, pTagRef->refSourceName, pTagRef->refSchemaName,
-                                          pNextDedup, ppFinalDbs, ppFinalExtSources, true));
+                                          pNextDedup, ppFinalDbs,
+                                          ppFinalExtSources, true, -1));
           if ('\0' != pTagRef->refSourceName[0]) {
             CTG_ERR_JRET(ctgSetResolvedVStbTagRef(numOfTagRefs, pTagRefCols, pRef->rootColId, pTagRef->refDbName,
                                                   pTagRef->refTableName, pTagRef->refColName,
@@ -1189,6 +1200,18 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
                                               pRef->colName, NULL, pRef->refSchemaName));
       }
     } else {
+      int8_t src = (*ppMeta)->tableInfo.precision;
+      int8_t dst = pCtx->refLayer == 1 ? pCtx->pMeta->tableInfo.precision
+                                      : pRef->hostPrecision;
+      SVtbRefPrecisionError* err = &pCtx->precisionError;
+      if (!err->source[0] &&
+          !isTimePrecisionCompatible(src, dst, TS_PRECISION_NO_LOSS)) {
+        err->rootColId = pRef->rootColId;
+        err->src = src;
+        err->dst = dst;
+        tsnprintf(err->source, sizeof(err->source), "%s.%s.%s", pRef->dbName,
+                  pRef->tbName, pRef->colName);
+      }
       if (hasColRef((*ppMeta)->tableType)) {
         SColRef* pColRef = NULL;
 
@@ -1196,7 +1219,8 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
         if (NULL != pColRef) {
           CTG_ERR_JRET(ctgAddVStbLayerRef(ppNextLayerRefs, pRef->rootColId, pColRef->refDbName, pColRef->refTableName,
                                           pColRef->refColName, pColRef->refSourceName, pColRef->refSchemaName,
-                                          pNextDedup, ppFinalDbs, ppFinalExtSources, false));
+                                          pNextDedup, ppFinalDbs,
+                                          ppFinalExtSources, false, src));
           if ('\0' != pColRef->refSourceName[0]) {
             CTG_ERR_JRET(ctgSetResolvedVStbColRef(numOfColRefs, pColRefCols, pRef->rootColId, pColRef->refDbName,
                                                   pColRef->refTableName, pColRef->refColName,
@@ -1372,6 +1396,8 @@ static int32_t ctgFinalizeVStbRefDbsTask(SCtgTask* pTask) {
                               pCtx->pColRefCols, &pCtx->pResolvedColRefs, pCtx->numOfTagRefs,
                               pCtx->pTagRefCols);
   if (TSDB_CODE_SUCCESS == code) {
+    SVStbRefDbsRsp* rsp = taosArrayGet(pCtx->pResList, 0);
+    rsp->precisionError = pCtx->precisionError;
     TSWAP(pTask->res, pCtx->pResList);
   }
 
@@ -6461,7 +6487,9 @@ int32_t ctgGetVStbRefDbsCb(SCtgTaskReq* pReq) {
       SArray* pNextLayerRefs = NULL;
 
       CTG_ERR_JRET(
-          ctgBuildVStbNextLayerReqs(pTask->pJob, pCtx->refLayer, pCtx->pLayerRefs, pCtx->pLayerReqs, pMetaRes, &pCtx->pFinalDbs,
+          ctgBuildVStbNextLayerReqs(pTask->pJob, pCtx, pCtx->pLayerRefs,
+                                    pCtx->pLayerReqs, pMetaRes,
+                                    &pCtx->pFinalDbs,
                                     &pCtx->pFinalExtSources, pCtx->numOfColRefs, pCtx->pColRefCols,
                                     pCtx->pResolvedColRefs, pCtx->numOfTagRefs, pCtx->pTagRefCols,
                                     &pNextLayerRefs));

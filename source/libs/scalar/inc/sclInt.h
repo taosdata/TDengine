@@ -39,6 +39,21 @@ typedef struct SOperatorValueType {
   bool     binaryLiteralCompare;
 } SOperatorValueType;
 
+typedef enum {
+  SCL_BOUND_VALUE,
+  SCL_BOUND_EMPTY,
+  SCL_BOUND_FULL,
+} ESclBoundKind;
+
+typedef struct {
+  EOperatorType op;
+  int64_t       value;
+  ESclBoundKind kind;
+} SSclTimestampBound;
+
+int32_t sclNormalizeTimestampBound(int8_t keyPrec, int8_t valuePrec,
+                                   SSclTimestampBound *bound);
+
 typedef struct SScalarStreamCtx {
   const SStreamRuntimeFuncInfo* pStreamRuntimeFuncInfo; // used for stream pesudo funcs, it contains the output values for pesudo-funcs
   void*              streamTsRange;

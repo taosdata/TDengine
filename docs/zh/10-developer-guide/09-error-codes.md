@@ -856,6 +856,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x8000701F | Failed to load stream timezone | 执行节点无法加载流任务配置的时区 | 安装所需时区数据，或改用节点支持的 IANA 时区 |
 | 0x80007020 | Stream vtable redeploy timeout | 虚拟表运行期改绑触发的流重部署未在限期内完成 | 检查 mnode 部署日志，DROP 后重建该流 |
 | 0x80007021 | Stream task is not ready | 流式计算任务尚未完成虚拟表绑定，暂不能取数 | 通常会自动补发绑定后恢复；若持续出现，在运行该流的 snode 上检查 Trigger 日志中的绑定补发与退避记录，并在 vnode 日志中检查 SET_TABLE 的接收与安装结果 |
+| 0x80007022 | Stream source precision exceeds virtual table precision | 流依赖的虚拟表引用了时间戳精度更高的来源 | 执行 `STOP STREAM`，逐层检查引用链。将来源改为精度相同或更低的表，或在精度足够的数据库中重建虚拟表，然后执行 `START STREAM` |
 | 0x80004100 | Stream task does not exist            | 流式计算任务不存在                    | 具体查看 server 端的错误日志       |
 | 0x80004118 | Stream rollup tag path is illegal     | ROLLUP BY 标签路径非法              | 检查并修正 rollup 标签路径         |
 | 0x80004119 | Invalid ROLLUP BY clause              | 流的 ROLLUP BY 子句非法             | 检查并修正建流语句                 |

@@ -110,6 +110,67 @@ class ExternalFilterTest : public testing::TestWithParam<EExtSourceType> {
   int32_t       tsIndex_ = -1;
 };
 
+TEST(ExternalTimeAxisTest, ResolvesInfluxTimeByMappedType) {
+  SExtColumnDef cols[2] = {};
+  SExtTableMeta meta = {};
+  meta.pCols = cols;
+  meta.numOfCols = 2;
+  tstrncpy(cols[0].extTypeName, "Float64", sizeof(cols[0].extTypeName));
+  tstrncpy(cols[1].extTypeName, "Timestamp", sizeof(cols[1].extTypeName));
+  cols[0].isRemotePrimaryKey = true;
+  cols[1].isPrimaryKey = true;
+  char    message[256] = {};
+  int32_t index = -1;
+  auto validate = [&]() {
+    return nodesValidateExternalFilterCurrentMeta(
+        EXT_SOURCE_INFLUXDB, &meta, nullptr, 0, nullptr, nullptr, message,
+        sizeof(message), &index);
+  };
+  ASSERT_EQ(validate(), TSDB_CODE_SUCCESS) << message;
+  EXPECT_EQ(index, 1);
+  cols[1].isPrimaryKey = false;
+  cols[1].isRemotePrimaryKey = true;
+  ASSERT_EQ(validate(), TSDB_CODE_SUCCESS) << message;
+  EXPECT_EQ(index, 1);
+  cols[1].isRemotePrimaryKey = false;
+  EXPECT_EQ(validate(), TSDB_CODE_EXT_SCHEMA_CHANGED);
+  EXPECT_EQ(index, -1);
+}
+
+TEST(ExternalTimeAxisTest, SkipsUnmappableKeyButRequiresTimestampDataKey) {
+  SExtColumnDef cols[2] = {};
+  SExtTableMeta meta = {};
+  meta.pCols = cols;
+  meta.numOfCols = 2;
+  tstrncpy(cols[0].extTypeName, "Unmapped", sizeof(cols[0].extTypeName));
+  cols[0].isPrimaryKey = true;
+  tstrncpy(cols[1].extTypeName, "Timestamp(Nanosecond, None)",
+           sizeof(cols[1].extTypeName));
+  cols[1].isPrimaryKey = true;
+  char    message[256] = {};
+  int32_t index = -1;
+  auto bind = [&]() {
+    return nodesValidateExternalFilter(EXT_SOURCE_INFLUXDB, &meta, nullptr,
+                                       nullptr, nullptr, message,
+                                       sizeof(message), &index);
+  };
+  auto rebind = [&]() {
+    return nodesValidateExternalFilterCurrentMeta(
+        EXT_SOURCE_INFLUXDB, &meta, nullptr, 0, nullptr, nullptr, message,
+        sizeof(message), &index);
+  };
+  ASSERT_EQ(bind(), TSDB_CODE_SUCCESS) << message;
+  EXPECT_EQ(index, 1);
+  ASSERT_EQ(rebind(), TSDB_CODE_SUCCESS) << message;
+  EXPECT_EQ(index, 1);
+
+  cols[1].isTag = true;
+  EXPECT_EQ(bind(), TSDB_CODE_EXT_NO_TS_PRIMARY_KEY);
+  EXPECT_EQ(index, -1);
+  EXPECT_EQ(rebind(), TSDB_CODE_EXT_SCHEMA_CHANGED);
+  EXPECT_EQ(index, -1);
+}
+
 TEST_P(ExternalFilterTest, NormalizesAndRevalidatesSavedFilter) {
   auto filter = makeComparison(GetParam() == EXT_SOURCE_MYSQL ? "DEVICE" : "device", "d1");
   ASSERT_NE(filter, nullptr);

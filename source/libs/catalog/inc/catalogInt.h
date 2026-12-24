@@ -368,6 +368,7 @@ typedef struct SCtgVStbRefDbsCtx {
   // Synthesized tag ref info from first child table
   int32_t         numOfTagRefs;
   SRefColInfo*    pTagRefCols;
+  SVtbRefPrecisionError precisionError;
 } SCtgVStbRefDbsCtx;
 
 typedef STableIndexRsp STableIndex;

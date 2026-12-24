@@ -2256,37 +2256,54 @@ _return:
   SCL_RET(code);
 }
 
-static int32_t sclGetFirstTsFromParam(SScalarParam* param, int64_t* ts,
-                                      bool* isNull) {
-  int32_t code = 0, lino = 0;
-  int64_t skey = 0;
-  char* buf = NULL;
-  
-  *isNull = colDataIsNull_s(param->columnData, 0);
-  if (*isNull) return TSDB_CODE_SUCCESS;
+// Reduce a timestamp comparison to an equivalent predicate on integer keys.
+// Test the domain first so neither scaling nor a strict endpoint can overflow.
+int32_t sclNormalizeTimestampBound(int8_t keyPrec, int8_t valuePrec,
+                                   SSclTimestampBound *bound) {
+  int64_t value = bound->value;
+  int32_t minCmp = 0;
+  int32_t maxCmp = 0;
+  SCL_ERR_RET(compareTimestampPrecision(INT64_MIN, keyPrec, value, valuePrec,
+                                        &minCmp));
+  SCL_ERR_RET(compareTimestampPrecision(INT64_MAX, keyPrec, value, valuePrec,
+                                        &maxCmp));
 
-  void* p = colDataGetData(param->columnData, 0);
-  if (IS_VAR_DATA_TYPE(param->columnData->info.type)){
-    buf = taosMemoryCalloc(1, varDataTLen(p));
-    if (buf != NULL){
-      memcpy(buf, varDataVal(p), varDataLen(p));
-      TAOS_CHECK_EXIT(taosParseTime(buf, &skey, strlen(buf), param->columnData->info.precision, param->tz));
-    } 
+  EOperatorType op = bound->op;
+  bool lower = op == OP_TYPE_GREATER_THAN || op == OP_TYPE_GREATER_EQUAL;
+  bool upper = op == OP_TYPE_LOWER_THAN || op == OP_TYPE_LOWER_EQUAL;
+  bool strict = op == OP_TYPE_GREATER_THAN || op == OP_TYPE_LOWER_THAN;
+  bound->kind = SCL_BOUND_VALUE;
+  if (lower) {
+    if (minCmp > 0 || (!strict && minCmp == 0)) bound->kind = SCL_BOUND_FULL;
+    if (maxCmp < 0 || (strict && maxCmp == 0)) bound->kind = SCL_BOUND_EMPTY;
+  } else if (upper) {
+    if (maxCmp < 0 || (!strict && maxCmp == 0)) bound->kind = SCL_BOUND_FULL;
+    if (minCmp > 0 || (strict && minCmp == 0)) bound->kind = SCL_BOUND_EMPTY;
+  } else if (op == OP_TYPE_EQUAL || op == OP_TYPE_NOT_EQUAL) {
+    if (minCmp > 0 || maxCmp < 0) {
+      bound->kind = op == OP_TYPE_EQUAL ? SCL_BOUND_EMPTY : SCL_BOUND_FULL;
+    }
   } else {
-    skey = *(int64_t*)p;
+    return TSDB_CODE_QRY_INVALID_INPUT;
   }
-  
-  *ts = skey;
+  if (bound->kind != SCL_BOUND_VALUE) return TSDB_CODE_SUCCESS;
 
-_exit:
-
-  taosMemoryFree(buf);
-
-  if (code) {
-    sclError("%s failed at line %d, error:%s", __FUNCTION__, lino, tstrerror(code));
+  SCL_ERR_RET(convertTimePrecisionChecked(value, valuePrec, keyPrec,
+                                          &bound->value));
+  // Truncation is toward zero, so compare again before rounding negative ticks.
+  int32_t cmp = 0;
+  SCL_ERR_RET(compareTimestampPrecision(bound->value, keyPrec, value,
+                                        valuePrec, &cmp));
+  if (lower) {
+    if (cmp < 0 || (strict && cmp == 0)) ++bound->value;
+    bound->op = OP_TYPE_GREATER_EQUAL;
+  } else if (upper) {
+    if (cmp > 0 || (strict && cmp == 0)) --bound->value;
+    bound->op = OP_TYPE_LOWER_EQUAL;
+  } else if (cmp != 0) {
+    bound->kind = op == OP_TYPE_EQUAL ? SCL_BOUND_EMPTY : SCL_BOUND_FULL;
   }
-
-  return code;
+  return TSDB_CODE_SUCCESS;
 }
 
 static bool sclIsPrimTimeStampCol(SNode *pNode) {
@@ -2314,111 +2331,28 @@ static bool sclIsStreamRangeReq(SOperatorNode *node) {
   return false;
 }
 
-static int32_t sclGetExprTSValue(SScalarCtx *ctx, SNode *pNode,
-                                 int64_t *tsValue, bool *isNull) {
-  int32_t code = TSDB_CODE_SUCCESS, lino = 0;
-  if (nodeType(pNode) == QUERY_NODE_OPERATOR || nodeType(pNode) == QUERY_NODE_FUNCTION) {
-    SScalarParam *res = (SScalarParam *)taosHashGet(ctx->pRes, (void *)&pNode, POINTER_BYTES);
-    if (res == NULL || res->columnData == NULL) {
-      sclError("no result for node, type:%d, node:%p", nodeType(pNode), pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    if (res->columnData->pData == NULL) {
-      sclError("invalid column data for ts range expr, type:%d, node:%p", res->columnData->info.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    if (res->columnData->info.type == TSDB_DATA_TYPE_TIMESTAMP) {
-      TAOS_CHECK_EXIT(sclGetFirstTsFromParam(res, tsValue, isNull));
-    } else {
-      sclError("invalid type for ts range expr, type:%d, node:%p", res->columnData->info.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-  } else if (nodeType(pNode) == QUERY_NODE_VALUE) {
-    SValueNode *valueNode = (SValueNode *)pNode;
-    *isNull = valueNode->isNull;
-    if (*isNull) return TSDB_CODE_SUCCESS;
-    if (IS_INTEGER_TYPE(valueNode->node.resType.type) || IS_TIMESTAMP_TYPE(valueNode->node.resType.type)) {
-      *tsValue = valueNode->datum.i;
-    } else {
-      sclError("invalid type for ts range expr, type:%d, node:%p", valueNode->node.resType.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-  } else {
-    sclError("invalid node type for ts range expr, type:%d, node:%p", nodeType(pNode), pNode);
-    return TSDB_CODE_QRY_INVALID_INPUT;
+static void sclMergeStreamBound(SStreamTSRangeParas *range,
+                                const SSclTimestampBound *bound, bool lower) {
+  if (bound->kind == SCL_BOUND_EMPTY) {
+    range->isNull = true;
+    return;
+  }
+  if (bound->kind == SCL_BOUND_FULL) {
+    if (!range->opType) range->opType = OP_TYPE_IS_NOT_NULL;
+    return;
   }
 
-_exit:
-
-  if (code) {
-    sclError("%s failed at line %d, error:%s", __FUNCTION__, lino, tstrerror(code));
+  // Keep the operator of the winning bound. At a tie the strict one wins,
+  // including when the first condition equals a sentinel.
+  bool tighter = lower ? bound->value > range->timeValue
+                       : bound->value < range->timeValue;
+  bool strict = bound->op == OP_TYPE_GREATER_THAN ||
+                bound->op == OP_TYPE_LOWER_THAN;
+  bool unset = !range->opType || range->opType == OP_TYPE_IS_NOT_NULL;
+  if (unset || tighter || (strict && bound->value == range->timeValue)) {
+    range->timeValue = bound->value;
+    range->opType = bound->op;
   }
-
-  return code;
-}
-
-static bool sclIsValidStreamRangeOpType(int32_t opType) {
-  return opType == OP_TYPE_GREATER_EQUAL || opType == OP_TYPE_GREATER_THAN || opType == OP_TYPE_LOWER_EQUAL ||
-         opType == OP_TYPE_LOWER_THAN;
-}
-
-static int32_t sclCalcStreamCurrWinTimeRange(SScalarCtx *ctx, SStreamTSRangeParas *streamTsRange,
-                                                SOperatorNode *node, SScalarParam *params) {
-  int32_t code = 0;
-  int64_t timeValue = 0;
-  bool    isNull = false;
-
-  if (sclIsPrimTimeStampCol(node->pRight)) {
-    code = sclGetExprTSValue(ctx, node->pLeft, &timeValue, &isNull);
-  } else if (sclIsPrimTimeStampCol(node->pLeft)) {
-    code = sclGetExprTSValue(ctx, node->pRight, &timeValue, &isNull);
-
-  } else {
-    sclError("invalid stream timerange start expr, opType:%d, nodeType left:%d, nodeType right:%d", node->opType,
-             nodeType(node->pLeft), nodeType(node->pRight));
-    return TSDB_CODE_STREAM_INTERNAL_ERROR;         
-  }
-
-  if (code != TSDB_CODE_SUCCESS) return code;
-  streamTsRange->isNull = streamTsRange->isNull || isNull;
-  if (streamTsRange->isNull) return TSDB_CODE_SUCCESS;
-
-  /*
-   * One bound (start or end) may be constrained by more than one condition, e.g.
-   * "ts >= _twstart and ts > now - 30d" for the start, or
-   * "ts <= _twend and ts < cast(_tlocaltime/1000 + 1h as timestamp)" for the end.
-   * The effective bound is the most restrictive one, and the inclusive/exclusive
-   * semantics MUST come from the condition that owns that bound: the caller turns
-   * opType into the final scan key (skey = value + 1 for '>', ekey = value + 1 for
-   * '<=', then 'ekey--'), so letting the *last evaluated* condition overwrite opType
-   * applies the +/-1 adjustment of an unrelated condition to the value of the binding
-   * one.  For a window trigger whose windows satisfy _twstart == _twend that silently
-   * turns the scan range into an empty interval (skey > ekey) and the stream never
-   * emits any row.
-   * Hence: keep the most restrictive value and take its operator; on a tie prefer the
-   * strict operator, because "ts > M" is stronger than "ts >= M" (same for '<' vs '<=').
-   * Exception: when opType has not been claimed by any condition yet (it starts at the
-   * zero-initialized value and the caller's sentinel bounds are INT64_MIN/INT64_MAX), a
-   * non-strict tie against the sentinel (e.g. "ts >= INT64_MIN") must still take
-   * ownership, otherwise the caller sees an unknown operator and fails with
-   * TSDB_CODE_STREAM_INTERNAL_ERROR.
-   */
-  if (node->opType == OP_TYPE_GREATER_EQUAL || node->opType == OP_TYPE_GREATER_THAN) {
-    bool isStrict = (node->opType == OP_TYPE_GREATER_THAN);
-    bool canTakeOver = isStrict || !sclIsValidStreamRangeOpType(streamTsRange->opType);
-    if (timeValue > streamTsRange->timeValue || (timeValue == streamTsRange->timeValue && canTakeOver)) {
-      streamTsRange->timeValue = timeValue;
-      streamTsRange->opType = node->opType;
-    }
-  } else {
-    bool isStrict = (node->opType == OP_TYPE_LOWER_THAN);
-    bool canTakeOver = isStrict || !sclIsValidStreamRangeOpType(streamTsRange->opType);
-    if (timeValue < streamTsRange->timeValue || (timeValue == streamTsRange->timeValue && canTakeOver)) {
-      streamTsRange->timeValue = timeValue;
-      streamTsRange->opType = node->opType;
-    }
-  }
-  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t sclCheckedTimestampAdd(TSKEY base, int64_t delta, TSKEY *pResult) {
@@ -2429,132 +2363,111 @@ static int32_t sclCheckedTimestampAdd(TSKEY base, int64_t delta, TSKEY *pResult)
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t sclCalcStreamExtWinsTimeRange(SScalarCtx *ctx, SOperatorNode *node) {
-  int32_t code = 0;
-  int64_t timeValue = 0;
-  SNode* pNode = NULL;
-  int64_t* pTsValList = NULL;
-  int32_t tsValRows = 0;
-  int32_t winNum = 0;
+static int32_t sclMergeExtBound(SExtWinTimeWindow *win,
+                                const SSclTimestampBound *bound, bool lower) {
+  enum { LOWER_SET = -1, UPPER_SET = -2, EMPTY_START = -3 };
+  // Anchor a missing start at the actual end. A MAX start would make the
+  // executor skip the whole block, including rows for later windows.
+  if (bound->kind == SCL_BOUND_EMPTY) {
+    if (lower) win->tw.skey = INT64_MIN + 1;
+    win->tw.ekey = win->tw.skey;
+    win->resWinIdx = lower ? EMPTY_START : UPPER_SET;
+    return TSDB_CODE_SUCCESS;
+  }
 
-  if (!ctx->stream.pStreamRuntimeFuncInfo || !ctx->stream.pStreamRuntimeFuncInfo->pStreamPesudoFuncVals) {
-    sclError("invalid stream runtime func info for ext window range calc");
+  // External windows consume [start, end).
+  int64_t key = bound->value;
+  if (bound->kind == SCL_BOUND_FULL) {
+    key = lower ? INT64_MIN : INT64_MAX;
+  } else if (bound->op == OP_TYPE_GREATER_THAN ||
+             bound->op == OP_TYPE_LOWER_EQUAL) {
+    SCL_ERR_RET(sclCheckedTimestampAdd(key, 1, &key));
+  }
+
+  if (win->resWinIdx == EMPTY_START) {
+    if (!lower) {
+      if (bound->kind != SCL_BOUND_FULL) {
+        win->tw.skey = key;
+        win->tw.ekey = key;
+      }
+      win->resWinIdx = UPPER_SET;
+    }
+  } else if (lower) {
+    if (win->resWinIdx == LOWER_SET) key = TMAX(key, win->tw.skey);
+    win->tw.skey = key;
+    win->resWinIdx = LOWER_SET;
+  } else {
+    if (win->resWinIdx == UPPER_SET) key = TMIN(key, win->tw.ekey);
+    win->tw.ekey = key;
+    win->resWinIdx = UPPER_SET;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t sclCalcStreamTimeRange(SScalarCtx *ctx, SOperatorNode *node,
+                                      SScalarParam *params) {
+  bool left = sclIsPrimTimeStampCol(node->pLeft);
+  SExprNode *key = (SExprNode *)(left ? node->pLeft : node->pRight);
+  SNode *expr = left ? node->pRight : node->pLeft;
+  SScalarParam *param = &params[left ? 1 : 0];
+  SColumnInfoData *data = param->columnData;
+  if (!data || !data->pData) return TSDB_CODE_QRY_INVALID_INPUT;
+  bool literal = nodeType(expr) == QUERY_NODE_VALUE;
+  if (!IS_TIMESTAMP_TYPE(data->info.type) &&
+      !(literal && IS_INTEGER_TYPE(data->info.type))) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
 
-  winNum = taosArrayGetSize(ctx->stream.pStreamRuntimeFuncInfo->pStreamPesudoFuncVals);
-  if (winNum <= 0) {
-    sclError("invalid ext window count:%d", winNum);
+  EOperatorType op = left ? node->opType
+                          : (EOperatorType)getAsofJoinReverseOp(node->opType);
+  bool lower = op == OP_TYPE_GREATER_THAN || op == OP_TYPE_GREATER_EQUAL;
+  int8_t keyPrec = key->resType.precision;
+  int8_t exprPrec = IS_TIMESTAMP_TYPE(data->info.type)
+                        ? ((SExprNode *)expr)->resType.precision
+                        : keyPrec;
+  const SStreamRuntimeFuncInfo *rt = ctx->stream.pStreamRuntimeFuncInfo;
+  bool autoStart = op == OP_TYPE_GREATER_THAN &&
+                   (node->flag & OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE);
+  if ((ctx->stream.pWins || autoStart) &&
+      (!rt || !rt->pStreamPesudoFuncVals)) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
-
-  if (sclIsPrimTimeStampCol(node->pRight)) {
-    pNode = node->pLeft;
-  } else if (sclIsPrimTimeStampCol(node->pLeft)) {
-    pNode = node->pRight;
-  } else {
-    sclError("invalid stream ext win timerange expr, opType:%d, nodeType left:%d, nodeType right:%d", node->opType,
-             nodeType(node->pLeft), nodeType(node->pRight));
-    return TSDB_CODE_STREAM_INTERNAL_ERROR;         
-  }
-
-  if (nodeType(pNode) == QUERY_NODE_VALUE) {
-    SValueNode* pVal = (SValueNode*)pNode;
-    if (!IS_INTEGER_TYPE(pVal->node.resType.type) && !IS_TIMESTAMP_TYPE(pVal->node.resType.type)) {
-      sclError("invalid value type for ts range expr, type:%d, node:%p", pVal->node.resType.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    timeValue = pVal->datum.i;
-    pTsValList = &timeValue;
-    tsValRows = 1;
-  } else {
-    SScalarParam *res = (SScalarParam *)taosHashGet(ctx->pRes, (void *)&pNode, POINTER_BYTES);
-    if (res == NULL || res->columnData == NULL) {
-      sclError("no result for node, type:%d, node:%p", nodeType(pNode), pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    if (res->columnData->pData == NULL) {
-      sclError("invalid column data for ts range expr, type:%d, node:%p", res->columnData->info.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    if (res->columnData->info.type != TSDB_DATA_TYPE_TIMESTAMP) {
-      sclError("invalid type for ts range expr, type:%d, node:%p", res->columnData->info.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-
-    pTsValList = (int64_t*)res->columnData->pData;
-    tsValRows = res->numOfRows;
-    if (tsValRows != 1 && tsValRows != winNum) {
-      sclError("invalid ts range rows:%d, ext window count:%d, node:%p", tsValRows, winNum, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-  }
-
-  if (1 == ctx->stream.extWinType) {
-    if (node->opType == OP_TYPE_GREATER_THAN) {
-      for (int32_t i = 0; i < winNum; ++i) {
-        int64_t             tsVal = pTsValList[(tsValRows == 1) ? 0 : i];
-        SSTriggerCalcParam *pParam = taosArrayGet(ctx->stream.pStreamRuntimeFuncInfo->pStreamPesudoFuncVals, i);
-        int64_t             skey = tsVal;
-        if (!((node->flag & OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE) && pParam->wstart == pParam->wend)) {
-          SCL_ERR_RET(sclCheckedTimestampAdd(tsVal, 1, &skey));
-        }
-        ctx->stream.pWins[i].tw.skey =
-            (-1 == ctx->stream.pWins[i].resWinIdx) ? TMAX(skey, ctx->stream.pWins[i].tw.skey) : skey;
-        ctx->stream.pWins[i].resWinIdx = -1;
-      }
-    } else if (node->opType == OP_TYPE_GREATER_EQUAL) {
-      for (int32_t i = 0; i < winNum; ++i) {
-        int64_t tsVal = pTsValList[(tsValRows == 1) ? 0 : i];
-        ctx->stream.pWins[i].tw.skey = (-1 == ctx->stream.pWins[i].resWinIdx) ? TMAX(tsVal, ctx->stream.pWins[i].tw.skey) : tsVal;
-        ctx->stream.pWins[i].resWinIdx = -1;
-      }
-    } else {
-      qError("invalid op type:%d in ext win range start expr", node->opType);
+  int32_t count = 1;
+  if (ctx->stream.pWins) {
+    count = taosArrayGetSize(rt->pStreamPesudoFuncVals);
+    if (ctx->stream.extWinType != (lower ? 1 : 2)) {
       return TSDB_CODE_STREAM_INTERNAL_ERROR;
     }
   }
+  if (count <= 0 || (param->numOfRows != 1 && param->numOfRows != count)) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
 
-  if (2 == ctx->stream.extWinType) {
-    //if (ctx->stream.pStreamRuntimeFuncInfo->triggerType != STREAM_TRIGGER_SLIDING) {
-      // consider triggerType and keep the ekey exclude
-      if (node->opType == OP_TYPE_LOWER_THAN) {
-        for (int32_t i = 0; i < winNum; ++i) {
-          int64_t tsVal = pTsValList[(tsValRows == 1) ? 0 : i];
-          ctx->stream.pWins[i].tw.ekey = (-2 == ctx->stream.pWins[i].resWinIdx) ? TMIN(tsVal, ctx->stream.pWins[i].tw.ekey) : tsVal;
-          ctx->stream.pWins[i].resWinIdx = -2;
-        }
-      } else if (node->opType == OP_TYPE_LOWER_EQUAL) {
-        for (int32_t i = 0; i < winNum; ++i) {
-          int64_t tsVal = pTsValList[(tsValRows == 1) ? 0 : i];
-          int64_t ekey = 0;
-          SCL_ERR_RET(sclCheckedTimestampAdd(tsVal, 1, &ekey));
-          ctx->stream.pWins[i].tw.ekey =
-              (-2 == ctx->stream.pWins[i].resWinIdx) ? TMIN(ekey, ctx->stream.pWins[i].tw.ekey) : ekey;
-          ctx->stream.pWins[i].resWinIdx = -2;
-        }
-      } else {
-        qError("invalid op type:%d in ext win range end expr", node->opType);
-        return TSDB_CODE_STREAM_INTERNAL_ERROR;
-      }
-    /*
+  for (int32_t i = 0; i < count; ++i) {
+    int32_t row = param->numOfRows == 1 ? 0 : i;
+    SSclTimestampBound bound = {.op = op};
+    if (colDataIsNull_s(data, row)) {
+      bound.kind = SCL_BOUND_EMPTY;
     } else {
-      if (node->opType == OP_TYPE_LOWER_THAN) {
-        for (int32_t i = 0; i < res->numOfRows; ++i) {
-          ctx->stream.pWins[i].tw.ekey = ((int64_t*)res->columnData->pData)[i];
-        }
-      } else if (node->opType == OP_TYPE_LOWER_EQUAL) {
-        for (int32_t i = 0; i < res->numOfRows; ++i) {
-          ctx->stream.pWins[i].tw.ekey = ((int64_t*)res->columnData->pData)[i] + 1;
-        }
-      } else {
-        qError("invalid op type:%d in ext win range end expr", node->opType);
-        return TSDB_CODE_STREAM_INTERNAL_ERROR;
+      bound.value = literal ? ((SValueNode *)expr)->datum.i
+                            : ((int64_t *)data->pData)[row];
+      if (autoStart) {
+        int32_t index = ctx->stream.pWins ? i : rt->curIdx;
+        SSTriggerCalcParam *win = taosArrayGet(rt->pStreamPesudoFuncVals,
+                                               index);
+        if (!win) return TSDB_CODE_QRY_INVALID_INPUT;
+        if (win->wstart == win->wend) bound.op = OP_TYPE_GREATER_EQUAL;
+      }
+      if (keyPrec != exprPrec) {
+        SCL_ERR_RET(sclNormalizeTimestampBound(keyPrec, exprPrec, &bound));
       }
     }
-    */
+    if (ctx->stream.pWins) {
+      SCL_ERR_RET(sclMergeExtBound(&ctx->stream.pWins[i], &bound, lower));
+    } else {
+      sclMergeStreamBound(ctx->stream.streamTsRange, &bound, lower);
+    }
   }
-  
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2594,6 +2507,10 @@ static int32_t sclCalcStreamExtWinOffset(SOperatorNode *node, SScalarParam *para
   SCL_ERR_RET(sclCreateColumnInfoData(&node->node.resType, rowNum, output));
   for (int32_t i = 0; i < rowNum; ++i) {
     int32_t sourceRow = params[0].numOfRows == 1 ? 0 : i;
+    if (colDataIsNull_s(params[0].columnData, sourceRow)) {
+      colDataSetNULL(output->columnData, i);
+      continue;
+    }
     TSKEY   base = ((TSKEY *)params[0].columnData->pData)[sourceRow];
     SCL_ERR_RET(sclCheckedTimestampAdd(base, delta, &((TSKEY *)output->columnData->pData)[i]));
   }
@@ -2774,13 +2691,9 @@ int32_t sclExecOperator(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *outp
   SCL_ERR_JRET(sclInitOperatorParams(&params, node, ctx, &rowNum));
   SCL_ERR_JRET(sclConvertOpParamsNchar(node, params, paramNum));
   
-  if (ctx->stream.streamTsRange != NULL && sclIsStreamRangeReq(node)) {
-    code = sclCalcStreamCurrWinTimeRange(ctx, ctx->stream.streamTsRange, node, params);
-    goto _return;
-  }
-
-  if (ctx->stream.pWins && sclIsStreamRangeReq(node)) {
-    code = sclCalcStreamExtWinsTimeRange(ctx, node);
+  if ((ctx->stream.streamTsRange || ctx->stream.pWins) &&
+      sclIsStreamRangeReq(node)) {
+    code = sclCalcStreamTimeRange(ctx, node, params);
     goto _return;
   }
 

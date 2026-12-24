@@ -18,9 +18,10 @@ from new_test_framework.utils import tdSql, tdStream
 
 class TestStreamSelectWithoutFrom:
     def test_idle_timestamp_precision(self):
-        """Stream output: convert nanosecond IDLE timestamps in a microsecond database
+        """Stream output: keep raw IDLE timestamps in a microsecond database
 
-        Compare the elapsed time and projected trigger time with the raw IDLE endpoints.
+        Check elapsed times in microseconds and the stored trigger timestamp
+        in nanoseconds against the raw IDLE endpoints.
 
         Catalog:
             - Streams:02-Stream
@@ -49,14 +50,16 @@ class TestStreamSelectWithoutFrom:
         tdStream.checkStreamStatus("s_idle")
         tdSql.execute("insert into input1 values(now, 1)")
         tdSql.checkResultsByArray("select count(*) from out_idle", [(1,)])
-        (start_ns, end_ns, elapsed_us, trigger_elapsed_us, trigger_us), = tdSql.getResult(
-            "select start_ns, end_ns, elapsed_us, trigger_elapsed_us, cast(trigger_ts as bigint) from out_idle"
+        rows = tdSql.getResult(
+            "select start_ns, end_ns, elapsed_us, trigger_elapsed_us, "
+            "cast(trigger_ts as bigint) from out_idle"
         )
+        (start_ns, end_ns, elapsed_us, trigger_elapsed_us, trigger_ns), = rows
         expected_us = (end_ns - start_ns) // 1000
         assert expected_us > 0
         assert elapsed_us == expected_us
         assert trigger_elapsed_us == expected_us
-        assert trigger_us == end_ns // 1000
+        assert trigger_ns == end_ns
 
     def test_stream_select_without_from(self):
         """Stream output: evaluate SELECT without FROM at each closed window

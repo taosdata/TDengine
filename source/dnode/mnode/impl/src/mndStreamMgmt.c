@@ -10771,6 +10771,10 @@ void msmCheckLoopStreamMap(SMnode *pMnode) {
     }
 
     if (MST_IS_ERROR_STOPPED(stopped)) {
+      // Restart after the user repairs the reference and stops the stream.
+      if (pStatus->fatalError == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH) {
+        continue;
+      }
       if (mStreamMgmt.hCtx.currentTs < pStatus->fatalRetryTs) {
         mstsDebug("stream already stopped by error %s, retried times:%" PRId64 ", next time not reached, currTs:%" PRId64 ", nextRetryTs:%" PRId64,
             tstrerror(pStatus->fatalError), pStatus->fatalRetryTimes, mStreamMgmt.hCtx.currentTs, pStatus->fatalRetryTs);

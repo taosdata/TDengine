@@ -1511,6 +1511,7 @@ typedef struct SStreamTriggerTask {
   bool    hasPartitionBy;
   bool    isRollup;
   bool    isVirtualTable;
+  bool    useVirtualTime;
   bool    isSuperTable;
   bool    stbPartByTbname;
   bool               partitionByTbname;  // Actual partition expression, including direct child sources.

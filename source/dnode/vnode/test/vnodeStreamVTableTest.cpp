@@ -584,6 +584,60 @@ TEST(VnodeStreamGroupReadTest, EmptyAndEndpointRanges) {
   }
 }
 
+TEST(VnodeStreamGroupReadTest, RoundsEachGroupBeforeCombiningRanges) {
+  SStreamRuntimeFuncInfo runtime = {};
+  runtime.isMultiGroupCalc = true;
+  runtime.curGrpRead = taosArrayInit_s(sizeof(SSTriggerGroupReadInfo), 2);
+  ASSERT_NE(nullptr, runtime.curGrpRead);
+  setNodeGroupReadRange(&runtime, 0, 101, 100, 900);
+  setNodeGroupReadRange(&runtime, 1, 202, 1100, 2900);
+  STimeRangeNode node = {};
+  node.type = QUERY_NODE_TIME_RANGE;
+  node.needCalc = true;
+  node.pStart = makeStreamRangeBound(OP_TYPE_GREATER_EQUAL, "_twstart");
+  node.pEnd = makeStreamRangeBound(OP_TYPE_LOWER_EQUAL, "_twend");
+  for (auto *bound : {node.pStart, node.pEnd}) {
+    ASSERT_NE(nullptr, bound);
+    auto *op = reinterpret_cast<SOperatorNode *>(bound);
+    op->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+    auto *column = reinterpret_cast<SColumnNode *>(op->pLeft);
+    column->node.resType.precision = TSDB_TIME_PRECISION_MILLI;
+    auto *func = reinterpret_cast<SFunctionNode *>(op->pRight);
+    func->node.resType.precision = TSDB_TIME_PRECISION_MICRO;
+    auto *value = nodesListGetNode(func->pParameterList, 0);
+    reinterpret_cast<SValueNode *>(value)->node.resType = func->node.resType;
+  }
+  SStreamRuntimeFuncInfo tmp = {};
+  tmp.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+  ASSERT_NE(nullptr, tmp.pStreamPesudoFuncVals);
+  STimeWindow combined = {};
+  bool valid = false;
+  SArray *ranges = nullptr;
+  int32_t code = vnodeCalculateNodeGroupReadRanges(&node, &runtime, &tmp, 7,
+                                                   &combined, &valid, &ranges);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+  ASSERT_TRUE(valid);
+  ASSERT_EQ(2, taosArrayGetSize(ranges));
+  auto *rows = static_cast<SReaderReadRange *>(TARRAY_DATA(ranges));
+  EXPECT_FALSE(rows[0].valid);
+  EXPECT_TRUE(rows[1].valid);
+  EXPECT_EQ(2, combined.skey);
+  EXPECT_EQ(2, combined.ekey);
+  taosArrayDestroy(ranges);
+
+  nodesDestroyNode(node.pEnd);
+  node.pEnd = nullptr;
+  code = vnodeCalculateNodeGroupReadRange(&node, &runtime, &tmp, 7, &combined,
+                                          &valid);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+  EXPECT_TRUE(valid);
+  EXPECT_EQ(1, combined.skey);
+  EXPECT_EQ(INT64_MAX, combined.ekey);
+  nodesDestroyNode(node.pStart);
+  tDestroyStRtFuncInfo(&tmp);
+  taosArrayDestroy(runtime.curGrpRead);
+}
+
 TEST(VnodeStreamGroupReadTest, RejectsRawSlidingEqualAndReversedRanges) {
   SStreamRuntimeFuncInfo runtime = {};
   runtime.triggerType = STREAM_TRIGGER_SLIDING;
@@ -669,6 +723,41 @@ TEST(VnodeStreamGroupReadTest, RejectsCalculatedExclusiveLowerOverflow) {
   nodesDestroyNode(node.pStart);
   nodesDestroyNode(node.pEnd);
   tDestroyStRtFuncInfo(&temporary);
+  taosArrayDestroy(runtime.curGrpRead);
+}
+
+TEST(VnodeStreamGroupReadTest, StrictUpperAtMaxIsNotUnbounded) {
+  SStreamRuntimeFuncInfo runtime = {};
+  runtime.isMultiGroupCalc = true;
+  runtime.curGrpRead = taosArrayInit_s(sizeof(SSTriggerGroupReadInfo), 2);
+  ASSERT_NE(nullptr, runtime.curGrpRead);
+  setNodeGroupReadRange(&runtime, 0, 101, 1, 10);
+  setNodeGroupReadRange(&runtime, 1, 102, 10, INT64_MAX);
+  STimeRangeNode node = {};
+  node.type = QUERY_NODE_TIME_RANGE;
+  node.needCalc = true;
+  node.pStart = makeStreamRangeBound(OP_TYPE_GREATER_EQUAL, "_twstart");
+  node.pEnd = makeStreamRangeBound(OP_TYPE_LOWER_THAN, "_twend");
+  ASSERT_NE(nullptr, node.pStart);
+  ASSERT_NE(nullptr, node.pEnd);
+  SStreamRuntimeFuncInfo tmp = {};
+  tmp.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+  ASSERT_NE(nullptr, tmp.pStreamPesudoFuncVals);
+  STimeWindow combined = {};
+  SArray *ranges = nullptr;
+  bool valid = false;
+  ASSERT_EQ(0, vnodeCalculateNodeGroupReadRanges(&node, &runtime, &tmp, 7,
+                                                &combined, &valid, &ranges));
+  ASSERT_TRUE(valid);
+  ASSERT_EQ(2, taosArrayGetSize(ranges));
+  auto *groups = static_cast<SReaderReadRange *>(TARRAY_DATA(ranges));
+  EXPECT_EQ(9, groups[0].window.ekey);
+  EXPECT_EQ(INT64_MAX - 1, groups[1].window.ekey);
+  EXPECT_EQ(INT64_MAX - 1, combined.ekey);
+  taosArrayDestroy(ranges);
+  nodesDestroyNode(node.pStart);
+  nodesDestroyNode(node.pEnd);
+  tDestroyStRtFuncInfo(&tmp);
   taosArrayDestroy(runtime.curGrpRead);
 }
 
@@ -4800,6 +4889,11 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
   }
   static void clearReader(SMetaReader *) {}
   static void getMnodeEps(SEpSet *eps) { memset(eps, 0, sizeof(*eps)); }
+  static int32_t failFirstMemoPut(SStreamDbRouteMemo *, const char *,
+                                  SUseDbRsp *) {
+    active_->stub_.reset(streamDbRouteMemoPut);
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
   static int32_t lookupTableByName(SMetaReader *, const char *) { return active_->tableLookupError_; }
   static int32_t lookupPhysicalTableByName(SMetaReader *reader, const char *name) {
     auto *self = active_;
@@ -4881,6 +4975,10 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
     if (info->msgType == TDMT_MND_GET_DB_INFO) {
       ++self->routeRequests_;
       SUseDbRsp route = {};
+      SUseDbReq req = {};
+      EXPECT_EQ(0, tDeserializeSUseDbReq(info->msgInfo.pData,
+                                         info->msgInfo.len, &req));
+      route.precision = self->dbPrecision_[req.db];
       bool       splitRoute = self->splitLocalRemoteRoute_ || self->allRemoteSplit_;
       route.vgNum = splitRoute ? 2 : 1;
       route.pVgroupInfos = taosArrayInit(route.vgNum, sizeof(SVgroupInfo));
@@ -5007,7 +5105,11 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
                                                                        : intermediateTarget->second.col;
             item.terminated = false;
             item.nextRef.hasRef = true;
-            tstrncpy(item.nextRef.refDbName, group->dbName, sizeof(item.nextRef.refDbName));
+            const char *db = self->intermediateNextDb_.empty()
+                                 ? group->dbName
+                                 : self->intermediateNextDb_.c_str();
+            tstrncpy(item.nextRef.refDbName, db,
+                     sizeof(item.nextRef.refDbName));
             tstrncpy(item.nextRef.refTableName, nextTable.c_str(), sizeof(item.nextRef.refTableName));
             tstrncpy(item.nextRef.refColName, nextCol.c_str(), sizeof(item.nextRef.refColName));
             taosArrayPush(reply.items, &item);
@@ -5362,6 +5464,8 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
   int8_t transientErrorKind_ = -1;
   int32_t transientErrorCode_ = 0;
   std::string intermediateTable_;
+  std::string intermediateNextDb_;
+  std::unordered_map<std::string, int8_t> dbPrecision_;
   std::string intermediateNextTable_;
   std::string intermediateNextCol_;
   std::unordered_map<std::string, SIntermediateResolveTarget> intermediateTargets_;
@@ -5401,6 +5505,136 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
 };
 
 VnodeSparseRefResolveTest *VnodeSparseRefResolveTest::active_ = nullptr;
+
+TEST_F(VnodeSparseRefResolveTest, ChecksDeduplicatedSourceAgainstBothHosts) {
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_NANO;
+  dbPrecision_["1.coarse"] = TSDB_TIME_PRECISION_MILLI;
+  dbPrecision_["1.fine"] = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MICRO;
+  intermediateNextDb_ = "source";
+  int64_t uid = 2;
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  for (const char *name : {"fine", "coarse"}) {
+    SColRef ref = makePhysicalRef(columnList_.size() + 1, name, "v");
+    tstrncpy(ref.refDbName, name, sizeof(ref.refDbName));
+    columnList_.push_back(ref);
+    intermediateTargets_[name] = {"leaf", "v"};
+  }
+  for (int i = 0; i < 2; ++i) {
+    expectResolveRequest({columnList_[0].refTableName,
+                          columnList_[1].refTableName}, {1, 1});
+    expectResolveRequest({"leaf"}, {1});
+    int32_t rc = streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1,
+                                            uids_, nullptr, nullptr, &results_,
+                                            0);
+    EXPECT_EQ(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH, rc);
+    EXPECT_EQ(nullptr, results_);
+    std::swap(columnList_[0], columnList_[1]);
+  }
+  EXPECT_EQ(6, routeRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, RechecksSourceOnAllCachedHop) {
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.middle"] = TSDB_TIME_PRECISION_MILLI;
+  intermediateNextDb_ = "source";
+  intermediateTargets_["mid"] = {"leaf", "v"};
+  int64_t uid = 2;
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  for (const char *db : {"source", "middle"}) {
+    col_id_t cid = (col_id_t)columnList_.size() + 1;
+    auto ref = makePhysicalRef(cid, cid == 1 ? "leaf" : "mid", "v");
+    tstrncpy(ref.refDbName, db, sizeof(ref.refDbName));
+    columnList_.push_back(ref);
+    ASSERT_NE(nullptr, taosArrayPush(cols_, &cid));
+  }
+  expectResolveRequest({"leaf", "mid"}, {1, 1});
+  SStreamTriggerReaderInfo reader{};
+  reader.vtbCache = &shared_;
+  int32_t rc = streamResolveVTableGroupRefs(&vnode_, &reader, -1, uids_, cols_,
+                                           nullptr, &results_);
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH, rc);
+  EXPECT_EQ(rc, shared_.terminalError);
+  EXPECT_EQ(nullptr, results_);
+  EXPECT_EQ(2, routeRequests_);
+  EXPECT_EQ(1, resolveRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, RechecksCachedSourceAcrossUidBatches) {
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.middle"] = TSDB_TIME_PRECISION_MILLI;
+  intermediateNextDb_ = "source";
+  intermediateTargets_["mid"] = {"leaf", "v"};
+  int64_t last = STREAM_VTB_RESOLVE_UID_CHUNK + 1;
+  for (int64_t uid = 1; uid <= last; ++uid) {
+    ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  }
+  auto direct = makePhysicalRef(1, "leaf", "v");
+  auto indirect = makePhysicalRef(1, "mid", "v");
+  tstrncpy(direct.refDbName, "source", sizeof(direct.refDbName));
+  tstrncpy(indirect.refDbName, "middle", sizeof(indirect.refDbName));
+  uidRefs_[1].cols.push_back(direct);
+  uidRefs_[last].cols.push_back(indirect);
+  expectResolveRequest({"leaf"}, {1});
+  expectResolveRequest({"mid"}, {1});
+  auto rc = streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_,
+                                       nullptr, nullptr, &results_, 0);
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH, rc);
+  EXPECT_EQ(nullptr, results_);
+  EXPECT_EQ(2, routeRequests_);
+  EXPECT_EQ(2, resolveRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, RouteMemoReusesPrecisionAfterMiss) {
+  // The first route is usable even if the memo fails to retain it.
+  stub_.set(streamDbRouteMemoPut, failFirstMemoPut);
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MICRO;
+  auto ref = makePhysicalRef(1, "leaf", "v");
+  tstrncpy(ref.refDbName, "source", sizeof(ref.refDbName));
+  int64_t last = STREAM_VTB_RESOLVE_UID_CHUNK + 1;
+  for (int64_t uid = 1; uid <= last; ++uid) {
+    ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  }
+  uidRefs_[1].cols.push_back(ref);
+  uidRefs_[last].cols.push_back(ref);
+  expectResolveRequest({"leaf"}, {1});
+
+  auto rc = streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_,
+                                       nullptr, nullptr, &results_, 0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, rc);
+  EXPECT_NE(nullptr, tSimpleHashGet(results_, &last, sizeof(last)));
+  EXPECT_EQ(1, resolveRequests_);
+  EXPECT_EQ(2, routeRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, RefreshesPrecisionAndIgnoresTagPrecision) {
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MILLI;
+  dbPrecision_["1.tags"] = TSDB_TIME_PRECISION_NANO;
+  int64_t uid = 1;
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  column_ = makePhysicalRef(1, "remote", "v");
+  columnCount_ = 1;
+  tstrncpy(column_.refDbName, "source", sizeof(column_.refDbName));
+  tstrncpy(ref_.refDbName, "tags", sizeof(ref_.refDbName));
+  auto resolveRefs = [&] {
+    expectResolveRequest({"remote", "remote"}, {1, 1});
+    return streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_,
+                                      nullptr, tags_, &results_, 0);
+  };
+  ASSERT_EQ(0, resolveRefs());
+  tSimpleHashCleanup(results_);
+  results_ = nullptr;
+  dbPrecision_["1.source"] = -1;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, resolveRefs());
+  EXPECT_EQ(nullptr, results_);
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_NANO;
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH, resolveRefs());
+  EXPECT_EQ(nullptr, results_);
+}
 
 class VnodeInitialPartitionTest : public VnodeSparseRefResolveTest,
                                   public testing::WithParamInterface<std::tuple<bool, bool>> {
