@@ -1480,8 +1480,8 @@ SUBSTRING/SUBSTR(expr FROM pos [FOR len])
 **Applicable Data Types**:
 
 - `expr`: VARCHAR, NCHAR.
-- `pos`: Integer type.
-- `len`: Integer type.
+- `pos`: Integer type; non-integer values are truncated.
+- `len`: Integer type; non-integer values are truncated.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 

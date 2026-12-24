@@ -221,6 +221,14 @@ int32_t createPhysiPlan(SPlanContext* pCxt, SQueryLogicPlan* pLogicPlan, SQueryP
 int32_t validateQueryPlan(SPlanContext* pCxt, SQueryPlan* pPlan);
 int32_t planCheckRequiredExtColumns(const SExtTableNode* pExtNode, const SNodeList* pScanCols);
 bool    planFqOuterJoinNeedsNestedFallback(const SJoinLogicNode* pJoin);
+bool    planFqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan,
+                             const SExtSourceCapability* pCap,
+                             const SExtCapSessionOverlay* pOverlay,
+                             const SPlanContext* pPlanCxt);
+bool    planFqWindowIntervalIsPushable(const SWindowLogicNode* pWin, SScanLogicNode* pScan,
+                                     const SExtSourceCapability* pCap,
+                                     const SExtCapSessionOverlay* pOverlay,
+                                     const SPlanContext* pPlanCxt);
 bool    planFqInflux18ExprIsPushable(SNode* pExpr, SScanLogicNode* pScan,
                                     const SExtSourceCapability* pCap, const SExtCapSessionOverlay* pOverlay);
 
