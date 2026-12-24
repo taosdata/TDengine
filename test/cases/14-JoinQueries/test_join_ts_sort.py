@@ -3926,13 +3926,30 @@ class TestJoinTsSort:
                     assert [v for v in values if v is not None] == [
                         1767225600123,
                     ]
-            tdSql.execute(
-                f"create table {db}.joined (ts timestamp, t timestamp)"
-            )
-            tdSql.execute(f"insert into {db}.joined {sql}")
+            dest = f"{ms_db}.joined_{precision}"
+            tdSql.execute(f"create table {dest}(ts timestamp,t timestamp)")
+            tdSql.execute(f"insert into {dest} {sql}")
             tdSql.checkResultsByArray(
-                f"select cast(t as bigint) from {db}.joined order by ts",
+                f"select cast(t as bigint) from {dest} order by ts",
                 [(ticks,), (None,)], retry=1,
+            )
+            # Bind the primary key by its position in the target list.
+            tdSql.error(
+                f"insert into {dest}(t,ts) {sql}", expectedErrno=0x0200,
+            )
+            tdSql.execute(
+                f"create table {db}.joined (ts timestamp,t timestamp)"
+            )
+            tdSql.error(
+                f"insert into {db}.joined {sql}", expectedErrno=0x0200,
+            )
+            tdSql.execute(
+                f"insert into {db}.joined(t,ts) select a.ts,b.ts {join} "
+                "where b.v=1"
+            )
+            tdSql.checkResultsByArray(
+                f"select cast(ts as bigint),cast(t as bigint) from {db}.joined",
+                [(ticks, 1767225600123)], retry=1,
             )
             second = 1000 ** (precision + 1)
             tdSql.checkResultsByArray(
@@ -3963,6 +3980,117 @@ class TestJoinTsSort:
             [(1767225600000000,)], retry=1,
         )
 
+    def check_stream_event_time(self, ms_db, us_db, ns_db, streams):
+        from new_test_framework.utils.streamUtil import tdStream
+
+        ms = 1767225600123
+        us = ms * 1000
+        ns = us * 1000
+        for db, factor in ((ms_db, 1), (us_db, 1000)):
+            tdSql.execute(f"create table {db}.samples(ts timestamp,v int)")
+            values = " ".join(
+                f"({(ms + i) * factor},{10 + i})" for i in range(3)
+            )
+            tdSql.execute(f"insert into {db}.samples values {values}")
+        for db in (us_db, ns_db):
+            tdSql.execute(f"create table {db}.events(ts timestamp,v int)")
+
+        tdSql.execute(
+            f"create table {us_db}.clock_b_out("
+            "ws timestamp, wall timestamp, measured bigint, later bigint)"
+        )
+        queries = {
+            "clock_b": (
+                "select _twstart ws, _tlocaltime wall, "
+                "cast(_tlocaltime as bigint) measured, "
+                "cast(_tlocaltime+1s as bigint) later"
+            ),
+            "external_b": (
+                "select _twstart ws, z.lo, z.hi, z.inc from "
+                "(select cast(_wstart as bigint) lo, "
+                "cast(_wend as bigint) hi, cast(_wstart+1s as bigint) inc, "
+                f"count(*) n from {ms_db}.samples external_window("
+                f"(select ts,ts+1s from {ms_db}.samples) w)) z"
+            ),
+            "lower_b": (
+                f"select _twstart ws,_twstart+1s later,_twduration dur,"
+                f"_tpre_wstart prev_t,min(v) val from {ms_db}.samples "
+                "where _twstart <= ts"
+            ),
+            "upper_b": (
+                f"select _twstart ws,_twduration dur,max(v) val "
+                f"from {ms_db}.samples where ts <= _twstart"
+            ),
+            "closed_b": (
+                f"select ts ws,v val from {ms_db}.samples "
+                "where ts >= _twstart and ts <= _twend"
+            ),
+        }
+        left = (
+            "select _twstart ws,a.ts ats,b.ts bts,a.v val "
+            f"from {ms_db}.samples a "
+        )
+        joins = {
+            "exact_j": (
+                left + f"join {us_db}.samples b on a.ts=b.ts "
+                "where a.ts >= _twstart and b.ts < _twend"
+            ),
+            "window_j": (
+                left + f"left window join {us_db}.samples b on a.v=b.v "
+                "window_offset(0u,0u) "
+                "where a.ts >= _twstart and a.ts < _twend"
+            ),
+        }
+        for name, query in {**queries, **joins}.items():
+            trigger = ns_db if name in joins else us_db
+            target = ms_db if name == "closed_b" else trigger
+            tdSql.execute(
+                f"create stream {ms_db}.{name} count_window(2) "
+                f"from {trigger}.events into {target}.{name}_out as {query}"
+            )
+            streams.append(name)
+        for name in (*queries, *joins):
+            tdStream.waitStreamStatus(ms_db, name, "Running")
+        tdSql.execute(
+            f"insert into {us_db}.events values "
+            f"({us+100},1) ({us+900},2) ({us+1100},3) ({us+2100},4)"
+        )
+        tdSql.execute(
+            f"insert into {ns_db}.events values ({ns+1},1) ({ns+1000001},2)"
+        )
+        tdSql.checkResultsByArray(
+            "select cast(wall as bigint)-measured, later-measured "
+            f"from {us_db}.clock_b_out order by ws",
+            [(0, 1000000000), (0, 1000000000)], retry=30,
+        )
+        tdSql.checkResultsByArray(
+            "select cast(ws as bigint),lo,hi,inc "
+            f"from {us_db}.external_b_out order by ws",
+            [(us+100, us+100, us+900, us+1000100),
+             (us+1100, us+1100, us+2100, us+1001100)], retry=30,
+        )
+        tdSql.checkResultsByArray(
+            "select cast(ws as bigint),cast(later as bigint),dur,"
+            f"cast(prev_t as bigint),val from {us_db}.lower_b_out order by ws",
+            [(us+100, us+1000100, 800, None, 11),
+             (us+1100, us+1001100, 1000, us+100, 12)], retry=30,
+        )
+        tdSql.checkResultsByArray(
+            f"select cast(ws as bigint),dur,val from {us_db}.upper_b_out "
+            "order by ws", [(us+100, 800, 10), (us+1100, 1000, 11)], retry=30,
+        )
+        # The first window contains no millisecond key.
+        tdSql.checkResultsByArray(
+            f"select cast(ws as bigint),val from {ms_db}.closed_b_out",
+            [(ms+2, 12)], retry=30,
+        )
+        for name in joins:
+            tdSql.checkResultsByArray(
+                "select cast(ws as bigint),cast(ats as bigint),"
+                f"cast(bts as bigint),val from {ns_db}.{name}_out",
+                [(ns+1, ms+1, us+1000, 11)], retry=30,
+            )
+
     def check_stream_timestamp_projection(self, ms_db, us_db, ns_db):
         from new_test_framework.utils.streamUtil import tdStream
 
@@ -3983,10 +4111,18 @@ class TestJoinTsSort:
             )
             # The second branch makes both UNION columns microsecond outputs.
             union = f"{calc} union select ts,ts from {us_db}.t where v<0"
-            for stream, target in (("auto_dst", ms_db), ("existing", us_db)):
+            for target, query in ((ms_db, union), (us_db, calc)):
+                tdSql.error(
+                    f"create stream {ms_db}.bad count_window(1) "
+                    f"from {ms_db}.trigger_t into {target}.dst as {query}",
+                    expectedErrno=0x4110,
+                )
+            for stream, target, query in (
+                ("auto_dst", ms_db, calc), ("existing", us_db, union),
+            ):
                 tdSql.execute(
                     f"create stream {ms_db}.{stream} count_window(1) "
-                    f"from {ms_db}.trigger_t into {target}.dst as {union}"
+                    f"from {ms_db}.trigger_t into {target}.dst as {query}"
                 )
                 streams.append(stream)
             for stream, projection, union_op in (
@@ -3995,7 +4131,7 @@ class TestJoinTsSort:
             ):
                 tdSql.execute(
                     f"create stream {ms_db}.{stream} count_window(1) "
-                    f"from {ms_db}.trigger_t into {ms_db}.{stream}_out as "
+                    f"from {ms_db}.trigger_t into {us_db}.{stream}_out as "
                     f"select ts,{projection} from {us_db}.t "
                     f"where ts=1767225600123456 {union_op} "
                     f"select ts,v from {us_db}.t where v=9"
@@ -4005,19 +4141,18 @@ class TestJoinTsSort:
                 ("cast_us", us_db, 1000, 1767225600123456),
                 ("cast_ns", ns_db, 1000000, 1767225600123456001),
             ):
-                tdSql.execute(
+                tdSql.error(
                     f"create stream {ms_db}.{stream} count_window(1) "
                     f"from {ms_db}.trigger_t into {ms_db}.{stream}_out as "
                     f"select cast(ts/{ratio} as timestamp) as ats, "
                     f"cast(ts as timestamp) as bts from {source}.t "
-                    f"where ts={ticks}"
+                    f"where ts={ticks}", expectedErrno=0x4110,
                 )
-                streams.append(stream)
             for stream in streams:
                 tdStream.waitStreamStatus(ms_db, stream, "Running")
             tdSql.execute(f"insert into {ms_db}.trigger_t values(now,1)")
             for db, values in (
-                (ms_db, (1767225600123, 1767225600123)),
+                (ms_db, (1767225600123, 1767225600123456)),
                 (us_db, (1767225600123000, 1767225600123456)),
             ):
                 tdSql.checkResultsByArray(
@@ -4027,21 +4162,75 @@ class TestJoinTsSort:
             for stream, first in (("all_dst", 1), ("subq_dst", 9)):
                 tdSql.checkResultsByArray(
                     f"select cast(ts as bigint),v "
-                    f"from {ms_db}.{stream}_out order by ts",
-                    [(1767225600123, first), (1767225600126, 9)],
+                    f"from {us_db}.{stream}_out order by ts",
+                    [(1767225600123456, first), (1767225600126456, 9)],
                     retry=30,
                 )
-            for stream in ("cast_us", "cast_ns"):
-                tdSql.checkResultsByArray(
-                    "select cast(ats as bigint),cast(bts as bigint) "
-                    f"from {ms_db}.{stream}_out",
-                    [(1767225600123, 1767225600123)], retry=30,
-                )
+            self.check_stream_output_selection(ms_db, us_db, streams)
+            self.check_stream_event_time(ms_db, us_db, ns_db, streams)
         finally:
             for stream in streams:
                 tdSql.execute(f"drop stream {ms_db}.{stream}")
             if create_snode:
                 tdSql.execute("drop snode on dnode 1")
+
+    def check_stream_output_selection(self, ms_db, us_db, streams):
+        import json
+        from new_test_framework.utils.streamUtil import tdStream
+
+        tdSql.execute(f"create table {us_db}.trig(ts timestamp,v int)")
+        tdSql.execute(f"create table {us_db}.pre_out(ws timestamp,val int)")
+        # The first four rows share the same millisecond and value.
+        distinct = (
+            f"select distinct ts as ws,v as val from {us_db}.t "
+            "order by ws limit 1 offset 1"
+        )
+        plain = distinct.replace("distinct ", "")
+        empty = (
+            f"select _twstart as ws,v as val from {us_db}.t "
+            "where v<0 limit 1"
+        )
+        notify = (
+            "notify () on(window_close) where {} "
+            f"notify_persist('{us_db}')"
+        )
+        true_filter = notify.format("cast(ws as bigint)>1767225600123455")
+        false_filter = notify.format("val>1")
+        force = "stream_options(force_output) " + notify.format("val>0")
+        raw = (
+            f"select _twstart ws,ts val from {ms_db}.t order by ts limit 1"
+        )
+        fine = (1767225600123456, 1)
+        cases = (
+            ("pre", us_db, distinct, "", fine),
+            ("auto_us", us_db, distinct, true_filter, fine),
+            ("limited", us_db, plain, false_filter, fine),
+            ("forced", us_db, empty, force, (fine[0], None)),
+            ("raw_ts", us_db, raw, "", (fine[0], 1767225600123)),
+        )
+        for name, target, query, options, _ in cases:
+            tdSql.execute(
+                f"create stream {ms_db}.{name} count_window(1) "
+                f"from {us_db}.trig {options} into {target}.{name}_out "
+                f"as {query}"
+            )
+            streams.append(name)
+        for name, *_ in cases:
+            tdStream.waitStreamStatus(ms_db, name, "Running")
+        tdSql.execute(f"insert into {us_db}.trig values (1767225600123456,1)")
+        for name, target, _, _, expected in cases:
+            tdSql.checkResultsByArray(
+                f"select cast(ws as bigint),cast(val as bigint) "
+                f"from {target}.{name}_out", [expected], retry=30,
+            )
+        table = f"{us_db}.stream_notifications"
+        tdSql.checkResultsByArray(
+            f"select stream_name from {table}", [(f"{ms_db}.auto_us",)],
+            retry=30,
+        )
+        tdSql.query(f"select msg from {table}")
+        events = json.loads(tdSql.getData(0, 0))["events"]
+        assert events[0]["result"]["data"] == [{"ws": fine[0], "val": 1}]
 
     def check_join_timestamp_keys(self, ms_db, ns_db):
         origin = 1767225600000
@@ -4314,6 +4503,8 @@ class TestJoinTsSort:
         Verify cross-precision ASOF ordering and ordinary JOIN comparisons.
         Verify matched and unmatched rows at both integer boundaries.
         Match the first row of the next build block in descending order.
+        Require matching primary timestamps for stream and query inserts.
+        Preserve ordinary timestamp ticks, selection and notification filters.
         Reject overflowing offsets even in UNION ALL branches with LIMIT 0.
         Reject invalid units with and without LIMIT 0.
 

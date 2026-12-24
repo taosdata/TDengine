@@ -2087,9 +2087,9 @@ static STimeWindow fedScanGetVStbScanRange(
   return scanRange;
 }
 
-static int32_t fedScanValidateVStbCurrentMeta(SFederatedScanOperatorInfo*      pInfo,
-                                              const SForeignScanOperatorParam* pFsParam, const SExtTableMeta* pMeta,
-                                              int32_t* pTsIdx) {
+static int32_t fedScanValidateVStbCurrentMeta(
+    SFederatedScanOperatorInfo* pInfo, const SExtTableMeta* pMeta,
+    const SForeignScanOperatorParam* pFsParam, int32_t* pTsIdx, bool stream) {
   int32_t    code = TSDB_CODE_SUCCESS;
   int32_t    lino = 0;
   char       reason[256] = {0};
@@ -2112,6 +2112,24 @@ static int32_t fedScanValidateVStbCurrentMeta(SFederatedScanOperatorInfo*      p
                                                   pFsParam->filterCondJson, pFsParam->filterCondLen,
                                                   timezone, NULL, reason, sizeof(reason), pTsIdx, &binding);
   QUERY_CHECK_CODE(code, lino, _return);
+  QUERY_CHECK_CONDITION(*pTsIdx >= 0 && *pTsIdx < pMeta->numOfCols, code, lino,
+                        _return, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY);
+  int8_t src = fedScanGetCondPrecision((EExtSourceType)pFedNode->sourceType,
+                                       pMeta, *pTsIdx);
+  int8_t dst = pFsParam->dstPrecision;
+  if (!isTimePrecisionCompatible(src, dst, TS_PRECISION_NO_LOSS)) {
+    const char* units[] = {TSDB_TIME_PRECISION_MILLI_STR,
+                           TSDB_TIME_PRECISION_MICRO_STR,
+                           TSDB_TIME_PRECISION_NANO_STR};
+    tsnprintf(reason, sizeof(reason),
+              "column %s precision %s exceeds virtual table precision %s",
+              pMeta->pCols[*pTsIdx].colName,
+              fedScanValidTimePrecision(src) ? units[src] : "unknown",
+              fedScanValidTimePrecision(dst) ? units[dst] : "unknown");
+    code = stream ? TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH
+                  : TSDB_CODE_EXT_SCHEMA_CHANGED;
+    QUERY_CHECK_CODE(code, lino, _return);
+  }
 
 _return:
   if (NULL != timezone) {
@@ -2128,8 +2146,10 @@ _return:
   return code;
 }
 
-static int32_t fedScanBuildVStbQueryAndMappings(SFederatedScanOperatorInfo* pInfo, SForeignScanOperatorParam* pFsParam,
-                                                char** ppSQL, SExtColTypeMapping** ppMappings, int32_t* pNumMappings) {
+static int32_t fedScanBuildVStbQueryAndMappings(
+    SFederatedScanOperatorInfo* pInfo, SForeignScanOperatorParam* pFsParam,
+    char** ppSQL, SExtColTypeMapping** ppMappings, int32_t* pNumMappings,
+    bool stream) {
   int32_t                  code = TSDB_CODE_SUCCESS;
   int32_t                  lino = 0;
   SExtTableMeta*           pMeta = NULL;
@@ -2208,7 +2228,7 @@ static int32_t fedScanBuildVStbQueryAndMappings(SFederatedScanOperatorInfo* pInf
   }
 
   int32_t tsIdx = -1;
-  code = fedScanValidateVStbCurrentMeta(pInfo, pFsParam, pMeta, &tsIdx);
+  code = fedScanValidateVStbCurrentMeta(pInfo, pMeta, pFsParam, &tsIdx, stream);
   QUERY_CHECK_CODE(code, lino, _return);
 
   const char* clientTimezone =
@@ -2232,36 +2252,6 @@ static int32_t fedScanBuildVStbQueryAndMappings(SFederatedScanOperatorInfo* pInf
   }
 
   int32_t numDataCols = (int32_t)taosArrayGetSize(pFsParam->colMap);
-
-  if (VTABLE_BINDING_REFERENCE != pFsParam->bindingKind &&
-      EXT_SOURCE_MYSQL != srcType && EXT_SOURCE_POSTGRESQL != srcType) {
-    // Non-relational connectors retain their existing selected timestamp key.
-    for (int32_t j = 0; j < pMeta->numOfCols; j++) {
-      SExtColumnDef* pCol = &pMeta->pCols[j];
-      if (pCol->isPrimaryKey) {
-        tsIdx = j;
-        break;
-      }
-    }
-    if (tsIdx < 0) {
-      // Fallback: use the first column (usually ts for time-series external tables)
-      tsIdx = 0;
-    }
-  }
-
-  QUERY_CHECK_CONDITION(tsIdx >= 0 && tsIdx < pMeta->numOfCols, code, lino, _return,
-                        TSDB_CODE_EXT_NO_TS_PRIMARY_KEY);
-  if ((VTABLE_BINDING_REFERENCE == pFsParam->bindingKind ||
-       EXT_SOURCE_MYSQL == srcType || EXT_SOURCE_POSTGRESQL == srcType) &&
-      fedScanValidTimePrecision(pFsParam->dstPrecision) &&
-      fedScanGetCondPrecision(srcType, pMeta, tsIdx) > pFsParam->dstPrecision) {
-    snprintf(pInfo->extErrMsg, sizeof(pInfo->extErrMsg),
-             "external column binding invalid [source=%s, table=%s.%s]: virtual table precision is lower than "
-             "the remote timestamp primary-key precision",
-             pFsParam->sourceName, pFsParam->dbName, pFsParam->tableName);
-    code = TSDB_CODE_EXT_SCHEMA_CHANGED;
-    QUERY_CHECK_CODE(code, lino, _return);
-  }
 
   // Total columns = 1 (ts) + numDataCols
   int32_t totalCols = 1 + numDataCols;
@@ -2882,12 +2872,17 @@ static int32_t fedScanPrepareInfluxV1(SFederatedScanOperatorInfo* pInfo, SExecTa
       fedScanSetConnectorError(pInfo, pTaskInfo, code, &schemaErr);
       goto _return;
     }
+    int32_t tsIdx = -1;
+    bool stream = pTaskInfo->pStreamRuntimeInfo != NULL;
+    code = fedScanValidateVStbCurrentMeta(pInfo, meta, param, &tsIdx, stream);
+    if (code != TSDB_CODE_SUCCESS) goto _return;
     int32_t numColumns = 1 + (int32_t)taosArrayGetSize(param->colMap);
     mappings = taosMemoryCalloc(numColumns, sizeof(*mappings));
     if (mappings == NULL) { code = TSDB_CODE_OUT_OF_MEMORY; goto _return; }
     for (int32_t i = 0; i < numColumns; ++i) {
       const SColIdNameKV* reference = i > 0 ? taosArrayGet(param->colMap, i - 1) : NULL;
-      const char* name = reference != NULL ? reference->colName : "time";
+      const char* name =
+          reference != NULL ? reference->colName : meta->pCols[tsIdx].colName;
       SExtColumnDef* column = NULL;
       for (int32_t j = 0; j < meta->numOfCols; ++j) {
         if (strcasecmp(meta->pCols[j].colName, name) == 0) { column = &meta->pCols[j]; break; }
@@ -3321,8 +3316,8 @@ _restart:  // Entry point for phase-2 re-execution in twoPassMode
     } else if (pFedNode->pRemotePlan == NULL && pInfo->pActiveVStbParam != NULL) {
       // VStb dynamic path: build SQL + col type mappings from ext table schema
       code = fedScanBuildVStbQueryAndMappings(
-          pInfo, pInfo->pActiveVStbParam,
-          &remoteSql, &pInfo->pDynColMappings, &pInfo->numDynColMappings);
+          pInfo, pInfo->pActiveVStbParam, &remoteSql, &pInfo->pDynColMappings,
+          &pInfo->numDynColMappings, pTaskInfo->pStreamRuntimeInfo != NULL);
       if (code != TSDB_CODE_SUCCESS) {
         qError("FederatedScan VStb: build query failed, source=%s, code=0x%x %s",
                cfg.source_name, code, tstrerror(code));

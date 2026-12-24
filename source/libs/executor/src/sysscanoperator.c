@@ -45,6 +45,7 @@
 #include "thash.h"
 #include "tref.h"
 #include "trpc.h"
+#include "ttime.h"
 #include "ttypes.h"
 
 typedef int (*__optSysFilter)(void* a, void* b, int16_t dtype);
@@ -7776,8 +7777,10 @@ static int32_t vtbRefValidateExternal(const SSysTableScanInfo *pInfo, SExecTaskI
         NULL, pInfo->charsetCxt, NULL, 0, &timeIndex, &binding);
     if (code == TSDB_CODE_SUCCESS && timeIndex >= 0) {
       int8_t precision = pTaskInfo->storageAPI.metaFn.getVnodePrecision(pInfo->readHandle.vnode);
-      if (extTimestampTypePrecision(sourceType, metadata->pCols[timeIndex].extTypeName,
-                                    metadata->tsPrecision) > precision) {
+      const SExtColumnDef* axis = &metadata->pCols[timeIndex];
+      int8_t src = extTimestampTypePrecision(sourceType, axis->extTypeName,
+                                             metadata->tsPrecision);
+      if (!isTimePrecisionCompatible(src, precision, TS_PRECISION_NO_LOSS)) {
         code = TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE;
       }
     }

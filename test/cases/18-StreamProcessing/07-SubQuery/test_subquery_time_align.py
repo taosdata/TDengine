@@ -26,16 +26,20 @@ class TestSubqueryTimeAlign:
         for stream in reversed(self.streams):
             tdSql.execute(f"drop stream if exists {stream}")
 
-    def _prepare(self, db):
-        tdSql.prepare(dbname=db, drop=True, vgroups=1, precision="ms")
+    def _prepare(self, db, precision="ms"):
+        tdSql.prepare(dbname=db, drop=True, vgroups=1, precision=precision)
         tdSql.execute("create table temperatures (ts timestamp, v int)")
         tdSql.execute("create table pulses (ts timestamp, v int)")
         tdSql.execute(
             "create vtable sensor (ts timestamp, temperature int from temperatures.v, "
             "heartbeat int from pulses.v)"
         )
-        self.base = (int(time.time()) // 60 - 2) * 60000
-        tdSql.execute(f"insert into temperatures values ({self.base + 8000}, 80)")
+        second = {"ms": 1000, "us": 1_000_000, "ns": 1_000_000_000}[precision]
+        self.base = (int(time.time()) // 60 - 2) * 60 * second
+        tdSql.execute(
+            f"insert into temperatures values ({self.base + 8 * second}, 80)"
+        )
+        return second
 
     def _start(self, stream, source, expr, options="", trigger="sensor"):
         tdSql.execute(
@@ -569,7 +573,7 @@ class TestSubqueryTimeAlign:
         assert sorted(windows) == sorted(expected_windows * 2), windows
 
     def test_consecutive_runtime_align_ranges(self):
-        """Read each window's aligned values through the last microsecond of its final tick.
+        """Read each window through the last microsecond before its end.
 
         Compare the two calculations with independent queries and known values. A new
         temperature arrives only in the second window and the pressure expires in the first.
@@ -586,18 +590,27 @@ class TestSubqueryTimeAlign:
         History:
             - 2026-12-02 OpenAI Created
         """
-        self._prepare("align_dynamic_calc")
+        sec = self._prepare("align_dynamic_calc", precision="ns")
         tdSql.execute("drop database if exists align_dynamic_fine")
         tdSql.execute("create database align_dynamic_fine vgroups 1 precision 'us'")
         tdSql.execute("create table align_dynamic_fine.edges (ts timestamp, p int)")
         tdSql.execute("create vtable readings (ts timestamp, temp int from temperatures.v, "
                       "press int from align_dynamic_fine.edges.p, pulse int from pulses.v)")
         tdSql.execute("create table ticks (ts timestamp, v int)")
-        first, second = self.base + 10000, self.base + 20000
-        tdSql.execute(f"insert into align_dynamic_fine.edges values ({(first - 3000)*1000}, 50) "
-                      f"({(first + 9999)*1000 + 999}, null) ({(second + 9999)*1000 + 999}, 90)")
-        tdSql.execute(f"insert into temperatures values ({second + 4000}, 100)")
-        tdSql.execute(f"insert into pulses values ({first + 2000}, 1) ({second + 1000}, 2)")
+        first, second = self.base + 10 * sec, self.base + 20 * sec
+        tdSql.execute(
+            f"insert into align_dynamic_fine.edges values "
+            f"({(first - 3 * sec) // 1000}, 50) "
+            f"({second // 1000 - 1}, null) "
+            f"({(second + 10 * sec) // 1000 - 1}, 90)"
+        )
+        tdSql.execute(
+            f"insert into temperatures values ({second + 4 * sec}, 100)"
+        )
+        tdSql.execute(
+            f"insert into pulses values ({first + 2 * sec}, 1) "
+            f"({second + sec}, 2)"
+        )
         cases = (("dynamic_mixed", "PREV", True), ("dynamic_finite", "PREV(5s)", True), ("dynamic_all", "PREV", False))
         for name, rule, bounded in cases:
             source = f"table(time_align(table readings, true, 'temp:{rule}:_p;press:PREV(5s):_p'))"
@@ -606,12 +619,18 @@ class TestSubqueryTimeAlign:
                           f"select _twstart as ws, count(*) as n, sum(temp_p) as t, sum(press_p) as p from {source} {predicate}")
             self.streams.append(name)
             tdStream.checkStreamStatus(name)
-        tdSql.execute(f"insert into ticks values ({first + 1000}, 1) ({second + 1000}, 2) ({second + 11000}, 3)")
+        tdSql.execute(
+            f"insert into ticks values ({first + sec}, 1) "
+            f"({second + sec}, 2) ({second + 11 * sec}, 3)"
+        )
         for name, rule, bounded in cases:
             source = f"table(time_align(table readings, true, 'temp:{rule}:_p;press:PREV(5s):_p'))"
             expected = []
             for start in (first, second):
-                predicate = f"where ts >= {start} and ts < {start + 10000}" if bounded else ""
+                upper = start + 10 * sec
+                predicate = (
+                    f"where ts >= {start} and ts < {upper}" if bounded else ""
+                )
                 tdSql.query(f"select count(*), sum(temp_p), sum(press_p) from {source} {predicate}")
                 expected.append((start, *tdSql.queryResult[0]))
             if name == "dynamic_mixed":
@@ -625,8 +644,8 @@ class TestSubqueryTimeAlign:
     def test_finite_prev_pages_within_final_virtual_tick(self):
         """Read all source pages that contribute to the final millisecond.
 
-        The only non-NULL sample is on the last nanosecond page. All 513
-        samples merge into one virtual row at the closed upper bound.
+        The only non-NULL sample is on the last page. All 513 microseconds
+        remain distinct in the nanosecond virtual table.
 
         Catalog:
             - Streams:Subquery:TimeAlign
@@ -640,15 +659,20 @@ class TestSubqueryTimeAlign:
         History:
             - 2026-12-02 OpenAI Created
         """
-        self._prepare("align_page_calc")
+        sec = self._prepare("align_page_calc", precision="ns")
         tdSql.execute("drop database if exists align_page_fine")
-        tdSql.execute("create database align_page_fine vgroups 1 precision 'ns' minrows 100 maxrows 200")
+        tdSql.execute(
+            "create database align_page_fine vgroups 1 precision 'us' "
+            "minrows 100 maxrows 200"
+        )
         tdSql.execute("create table align_page_fine.samples (ts timestamp, v int)")
         tdSql.execute("create vtable readings (ts timestamp, v int from align_page_fine.samples.v)")
-        start = self.base + 10000
-        end = start + 9999
+        start = self.base + 10 * sec
+        end = start + 10 * sec
+        last_us = end // 1000 - 1
         tdSql.execute("insert into align_page_fine.samples values " + " ".join(
-            f"({end * 1000000 + i}, {'90' if i == 512 else 'null'})" for i in range(513)
+            f"({last_us - 512 + i}, {'90' if i == 512 else 'null'})"
+            for i in range(513)
         ))
         tdSql.execute(
             "create stream page_calc interval(10s) from pulses into page_out as "
@@ -658,10 +682,10 @@ class TestSubqueryTimeAlign:
         )
         self.streams.append("page_calc")
         tdStream.checkStreamStatus("page_calc")
-        tdSql.execute(f"insert into pulses values ({start}, 1) ({end + 1}, 2)")
+        tdSql.execute(f"insert into pulses values ({start}, 1) ({end}, 2)")
         tdSql.checkResultsByFunc(
             sql=f"select n, v from page_out where ws = {start}",
-            func=lambda: list(tdSql.queryResult) == [(1, 90)],
+            func=lambda: list(tdSql.queryResult) == [(513, 90)],
             retry=10,
         )
 

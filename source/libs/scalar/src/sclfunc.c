@@ -10901,7 +10901,7 @@ int32_t streamPseudoScalarFunction(SScalarParam *pInput, int32_t inputNum, SScal
 }
 
 static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STimeWindow *pWinRange,
-                                  bool *winRangeValid, int32_t type, bool closed) {
+                                  bool *boundedEnd, int32_t type, bool closed) {
   SStreamTSRangeParas timeStartParas = {.eType = SCL_VALUE_TYPE_START, .timeValue = INT64_MIN};
   SStreamTSRangeParas timeEndParas = {.eType = SCL_VALUE_TYPE_END, .timeValue = INT64_MAX};
   int32_t             code = 0, lino = 0;
@@ -10917,7 +10917,8 @@ static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STi
       if (closed && timeStartParas.timeValue == INT64_MAX) goto _empty;
       TAOS_CHECK_EXIT(timeStartParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
       pWinRange->skey = timeStartParas.timeValue + 1;
-    } else if (timeStartParas.opType == OP_TYPE_GREATER_EQUAL) {
+    } else if (timeStartParas.opType == OP_TYPE_GREATER_EQUAL ||
+               timeStartParas.opType == OP_TYPE_IS_NOT_NULL) {
       pWinRange->skey = timeStartParas.timeValue;
     } else {
       qError("start time range error, opType:%d", timeStartParas.opType);
@@ -10934,9 +10935,12 @@ static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STi
 
     if (timeEndParas.isNull) goto _empty;
 
+    if (boundedEnd) *boundedEnd = timeEndParas.opType != OP_TYPE_IS_NOT_NULL;
     if (timeEndParas.opType == OP_TYPE_LOWER_THAN) {
       if (closed && timeEndParas.timeValue == INT64_MIN) goto _empty;
       pWinRange->ekey = timeEndParas.timeValue - (closed ? 1 : 0);
+    } else if (timeEndParas.opType == OP_TYPE_IS_NOT_NULL) {
+      pWinRange->ekey = INT64_MAX;
     } else if (timeEndParas.opType == OP_TYPE_LOWER_EQUAL) {
       TAOS_CHECK_EXIT(!closed && timeEndParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
       pWinRange->ekey = timeEndParas.timeValue + (closed ? 0 : 1);
@@ -10946,6 +10950,7 @@ static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STi
     }
   } else {
     pWinRange->ekey = INT64_MAX;
+    if (boundedEnd) *boundedEnd = false;
   }
 
   goto _done;
@@ -10955,13 +10960,11 @@ _empty:
   // explicitly empty; false validity restores the original reader range.
   // Partial bounds build a batch envelope from different windows: a NULL in
   // the first/last window must not exclude other windows in that batch.
+  if (boundedEnd) *boundedEnd = type == 3;
   *pWinRange = type == 3 ? (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN + (closed ? 0 : 1)}
                          : (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MAX};
 _done:
   qDebug("%s, stream curr win calc range, skey:%" PRId64 ", ekey:%" PRId64, __func__, pWinRange->skey, pWinRange->ekey);
-  if (winRangeValid) {
-    *winRangeValid = true;
-  }
 
 _exit:
 
@@ -10974,7 +10977,23 @@ _exit:
 
 int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window, bool *valid,
                                    int32_t type) {
-  return calcStreamWinRange(node, runtime, window, valid, type, false);
+  TAOS_CHECK_RETURN(calcStreamWinRange(node, runtime, window, NULL, type,
+                                       false));
+  if (valid) *valid = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t streamCalcReaderWinTimeRange(STimeRangeNode *node, void *runtime,
+                                      STimeWindow *window, bool *valid,
+                                      int32_t type) {
+  // A strict upper bound can equal INT64_MAX. Only a missing bound or
+  // a full-domain comparison should keep MAX as the inclusive end.
+  bool boundedEnd = false;
+  TAOS_CHECK_RETURN(calcStreamWinRange(node, runtime, window, &boundedEnd,
+                                       type, false));
+  *valid = !boundedEnd || window->ekey != INT64_MIN;
+  if (*valid && boundedEnd) --window->ekey;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t streamCalcClosedWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window) {

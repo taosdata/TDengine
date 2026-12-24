@@ -649,7 +649,8 @@ Details are as follows:
 
 A computation task is the calculation executed by the stream after an event is triggered. It can be a common query statement (table functions `TABLE(...)` are not supported), and can operate on the trigger table or on other databases and tables. Computation tasks are highly flexible and should be carefully designed before creating the stream. Notes:
 
-- The first column in the query output will serve as the primary key column of the output table: The first column in the query output must be a valid primary key value (TIMESTAMP). If the column type does not match, an error will occur when creating the stream. If a NULL value appears during execution, the corresponding computation result will be discarded.
+- **Primary timestamp**. The first result column must be a `TIMESTAMP` with the same precision as the output database. A mismatch prevents stream creation for both automatically created and existing output tables. Rows with a `NULL` first column are discarded at runtime. For example, if an event-time window on a microsecond trigger table outputs `_twstart` first, the output database must also use microsecond precision.
+- **Other timestamp columns** retain the integer values from the calculation. Reads use the output database precision, so a unit mismatch changes the instant represented. To preserve the instant, use timestamp expressions that match the output database precision. See [Insert from a Query](../05-tdengine-sql/03-data-write/01-insert.md#insert-from-a-query).
 - Each trigger group’s computation results are written into the same output table (subtable or regular table) for that group: If the query also contains a GROUP BY clause, records with the same primary key in the grouped results will overwrite each other. If grouping is required, it is recommended to define a composite primary key for the output table.
 - **Table functions are not supported in computation tasks**: A `TABLE(...)` table function cannot be used in the `FROM` clause of a computation task.
 
@@ -665,7 +666,9 @@ Adding `WHERE 1 = 0` to this computation query gives zero rows. A condition that
 
 #### Placeholders
 
-When performing calculations, you may need to use contextual information from the trigger event. In SQL statements, these are represented as placeholders, which are replaced with constant values at execution time for each calculation. Placeholders include:
+When performing calculations, you may need to use contextual information from the trigger event. In SQL statements, these are represented as placeholders, which are replaced with constant values at execution time for each calculation.
+
+Event-time placeholders such as `_twstart`, `_twend`, and `_tcurrent_ts`, as well as the duration `_twduration`, use the precision of the trigger table. A virtual trigger table uses the precision of its own database. Referencing tables with other precisions in the calculation query does not change these units.
 
 | Trigger Type      | Placeholder      | Description                                                  |
 | ----------------- | ---------------- | ------------------------------------------------------------ |
@@ -1170,6 +1173,8 @@ Reload preserves the stream ID, output table, subtable names, watermarks, and ch
 Before reloading, upgrade the client, all mnodes, and the primary and paired snodes that can run the stream's trigger. During a rolling upgrade, also wait until every mnode is upgraded before running `DROP SNODE` on a node that hosts streams. If a running stream's old trigger is outside its configured snode pair, reload copies the handoff checkpoint to both nodes and verifies its contents before stopping the old trigger. If the transfer or verification fails, the old stream keeps running. A later reload ignores provisional copies left by that attempt. The trigger can resume only if its checkpoint is at least as recent as the one accepted by `RELOAD` and contains recoverable progress. Streams with a `PERIOD` trigger cannot be reloaded because the trigger resumes on its wall-clock schedule without loading a checkpoint. Streams that use `NOTIFY_PERSIST` also cannot be reloaded. A single-stream reload returns `NOTIFY_PERSIST streams cannot be reloaded` and keeps the old plan. A database-wide reload still accepts the batch, and the mnode log records that stream as failed.
 
 For streams triggered by an external table, reload checks the source name, type, host and port, the remote database, schema and table, and the timestamp column before reusing the checkpoint. For InfluxDB sources, reload also checks the configured InfluxDB version (1.8 or 3) and any explicit 1.8 retention policy. When the source uses the remote default retention policy, reload cannot detect a change to that default.
+
+The precision of the first result column must match the output database precision. If they differ, recompilation fails and the stream keeps its previous plan. Reload leaves historical rows unchanged. If the previous plan converted other timestamp columns, check their units before reloading to avoid mixing units in a column.
 
 Reload checks the output table name and the original column mapping. If the stream definition contains an output table UID, the current table must also have that UID. For older streams with no recorded normal table UID and streams that automatically create a normal output table after stream creation, the first successful reload records the current table's UID. Until then, a normal table dropped and recreated with the same name and column mapping can pass validation.
 

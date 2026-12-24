@@ -217,6 +217,12 @@ TAGS (2) FILE '/tmp/csvfile_21002.csv';
 
 `INSERT ... SELECT` writes the result of a query into an existing basic table or subtable, without exporting and importing the rows. The query may filter, compute expressions, aggregate, and use windows. Result columns are written into the target columns by position. The query may reference external tables from federated queries and write the results to a local table; all external source types are supported. However, an external table cannot be the write target.
 
+**The primary timestamp precision must match the target database.** For a `TIMESTAMP` expression mapped to the primary timestamp column, `INSERT ... SELECT` checks the result precision using the target column list. A higher or lower precision causes an error, even when all current values can be represented exactly at the target precision.
+
+For example, truncating the microsecond timestamps `12:00:00.123100` and `12:00:00.123900` to milliseconds would turn both into `12:00:00.123`. One row could overwrite the other if the timestamp were the only primary key. The statement therefore rejects these microsecond timestamps as primary keys in a millisecond database. Use a microsecond database to preserve both timestamps.
+
+**Other timestamp columns retain the raw integer values from the query without unit conversion.** Reads interpret these values at the target database precision. For example, the millisecond value `1767225600000` represents a time in 2026. The same integer in a microsecond database represents a time in 1970. To preserve the instant, make sure these timestamp expressions also match the target database precision.
+
 To copy a whole table, the result columns must be in the same order as the target table:
 
 ```sql

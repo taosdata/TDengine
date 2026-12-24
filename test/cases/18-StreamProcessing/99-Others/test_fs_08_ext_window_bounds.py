@@ -47,6 +47,8 @@ from federated_query_common import (  # noqa: E402
 
 sys.path.insert(0, "cases/18-StreamProcessing/99-Others")
 from fs_common import (  # noqa: E402
+    create_sink_dbs,
+    drop_sink_dbs,
     ensure_snode,
     wait_stream_window_closed,
     verify_sink_rows,
@@ -89,15 +91,6 @@ def _src_ts_col(src_name: str) -> str:
 class TestFsExtWindowBounds(FsSharedFixtureMixin, FederatedQueryTestMixin):
     """FS §9 — external-calc fetch bounds driven by time-returning expressions."""
 
-    DB = "fs_extbnd"
-
-    # Sink database for FS-BND-003: the derived-table wrapper loses the inner
-    # cast's column precision, so the sink table is auto-created with the
-    # database's default precision and a mismatched ts value is rejected as
-    # "Timestamp data out of range".  MySQL/PG casts produce microsecond
-    # values; InfluxDB casts produce nanosecond values.
-    # TODO: the precision loss is a separate planner bug; once it
-    # is fixed, write FS-BND-003 into cls.DB and drop these databases.
     US_DB = "fs_extbnd_us"
     NS_DB = "fs_extbnd_ns"
 
@@ -111,19 +104,12 @@ class TestFsExtWindowBounds(FsSharedFixtureMixin, FederatedQueryTestMixin):
         cls.env = ExtSrcEnv()
         cls.env.ensure_env()
         ensure_snode()
-        tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'ms'")
-        tdSql.execute(f"DROP DATABASE IF EXISTS {cls.US_DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.US_DB} PRECISION 'us'")
-        tdSql.execute(f"DROP DATABASE IF EXISTS {cls.NS_DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.NS_DB} PRECISION 'ns'")
+        create_sink_dbs(cls.US_DB, cls.NS_DB)
 
     @classmethod
     def teardown_class(cls):
         try:
-            tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
-            tdSql.execute(f"DROP DATABASE IF EXISTS {cls.US_DB}")
-            tdSql.execute(f"DROP DATABASE IF EXISTS {cls.NS_DB}")
+            drop_sink_dbs(cls.US_DB, cls.NS_DB)
         finally:
             cls.env.teardown_env()
 
@@ -176,6 +162,7 @@ class TestFsExtWindowBounds(FsSharedFixtureMixin, FederatedQueryTestMixin):
         def body(src_name: str):
             mid = _mid_segment(prefix, src_name)
             suffix = src_name[-1]
+            db = self.NS_DB if suffix == "i" else self.US_DB
             db_or_bucket = f"{prefix}_{suffix}db"
             stream = f"s_{src_name}"
             sink = f"sink_{src_name}"
@@ -183,14 +170,14 @@ class TestFsExtWindowBounds(FsSharedFixtureMixin, FederatedQueryTestMixin):
             ts_col = _src_ts_col(src_name)
             offset = offset_ms * div
 
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {db}")
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
             tdSql.execute(
                 f"CREATE STREAM {stream} INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src_name}.{mid}.src_t "
-                f"INTO {self.DB}.{sink} AS "
-                f"SELECT cast(_twstart/{div} as timestamp) AS ts, "
+                f"INTO {db}.{sink} AS "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val "
                 f"FROM {src_name}.{mid}.src_t "
                 f"WHERE {ts_col} >= _twstart - {offset} "
@@ -205,18 +192,20 @@ class TestFsExtWindowBounds(FsSharedFixtureMixin, FederatedQueryTestMixin):
             # before the measured rows are written.
             canary_ts = self._wait_reader_bootstrap(
                 src_name=src_name, db_or_bucket=db_or_bucket, stream=stream,
-                result_db=self.DB, result_tbl=sink, before_ms=self._BASE_MS)
+                result_db=db, result_tbl=sink, before_ms=self._BASE_MS)
 
             self._insert_rows(suffix, db_or_bucket, rows, src_name)
             # The canary windows stay out of the comparison: a window that closes
             # without input still emits a COUNT row (cnt=0, avg_val=NULL), so the
             # canary slot and the minutes after it would otherwise be compared too.
             # The measured windows are still compared exactly.
-            verify_sink_rows(self.DB, stream, sink, EXPECTED, src_name,
-                             since_ms=None if canary_ts is None else self._BASE_MS)
+            verify_sink_rows(db, stream, sink, EXPECTED, src_name,
+                             nano=suffix == "i",
+                             since_ms=(None if canary_ts is None
+                                       else self._BASE_MS))
 
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}", queryTimes=30)
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
 
         # Oracle is supported by the ext trigger reader, so every standard
         # source (MySQL/PostgreSQL/InfluxDB/SQL Server/Oracle) is provisioned.
@@ -267,6 +256,7 @@ class TestFsExtWindowBounds(FsSharedFixtureMixin, FederatedQueryTestMixin):
         def body(src_name: str):
             mid = _mid_segment(prefix, src_name)
             suffix = src_name[-1]
+            db = self.NS_DB if suffix == "i" else self.US_DB
             db_or_bucket = f"{prefix}_{suffix}db"
             stream = f"s_{src_name}"
             sink = f"sink_{src_name}"
@@ -274,14 +264,14 @@ class TestFsExtWindowBounds(FsSharedFixtureMixin, FederatedQueryTestMixin):
             ts_col = _src_ts_col(src_name)
             offset = offset_ms * div
 
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {db}")
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
             tdSql.execute(
                 f"CREATE STREAM {stream} INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src_name}.{mid}.src_t "
-                f"INTO {self.DB}.{sink} AS "
-                f"SELECT cast(_twstart/{div} as timestamp) AS ts, "
+                f"INTO {db}.{sink} AS "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val "
                 f"FROM {src_name}.{mid}.src_t "
                 f"WHERE {ts_col} >= _twstart "
@@ -291,17 +281,19 @@ class TestFsExtWindowBounds(FsSharedFixtureMixin, FederatedQueryTestMixin):
 
             canary_ts = self._wait_reader_bootstrap(
                 src_name=src_name, db_or_bucket=db_or_bucket, stream=stream,
-                result_db=self.DB, result_tbl=sink, before_ms=self._BASE_MS)
+                result_db=db, result_tbl=sink, before_ms=self._BASE_MS)
 
             self._insert_rows(suffix, db_or_bucket, rows, src_name)
             # Same as FS-BND-001: the canary windows (including the ones that close
             # without input and still emit a COUNT row) are excluded, the measured
             # windows are compared exactly.
-            verify_sink_rows(self.DB, stream, sink, EXPECTED, src_name,
-                             since_ms=None if canary_ts is None else self._BASE_MS)
+            verify_sink_rows(db, stream, sink, EXPECTED, src_name,
+                             nano=suffix == "i",
+                             since_ms=(None if canary_ts is None
+                                       else self._BASE_MS))
 
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}", queryTimes=30)
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
 
         # Oracle is supported by the ext trigger reader, so every standard
         # source (MySQL/PostgreSQL/InfluxDB/SQL Server/Oracle) is provisioned.
@@ -517,7 +509,7 @@ class TestFsExtWindowBounds(FsSharedFixtureMixin, FederatedQueryTestMixin):
             ts_col = _src_ts_col(src_name)
 
             def recreate_and_warmup():
-                tdSql.execute(f"USE {self.DB}")
+                tdSql.execute(f"USE {sink_db}")
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
                 tdSql.execute(f"DROP TABLE IF EXISTS {sink_db}.{sink}")
                 tdSql.execute(
