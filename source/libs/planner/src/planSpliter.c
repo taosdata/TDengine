@@ -833,6 +833,8 @@ static int32_t stbSplAppendPlaceHolder(SNodeList* pFuncs, int32_t* pIndex, uint8
   PLAN_ERR_JRET(fmGetFuncInfo(pPlaceHolder, NULL, 0));
   PLAN_ERR_RET(nodesMakeValueNodeFromTimestamp(0, &extraValue));
   needFreeExtra = true;
+  ((SValueNode*)extraValue)->node.resType.precision =
+      pPlaceHolder->node.resType.precision;
   ((SValueNode*)extraValue)->notReserved = true;
   PLAN_ERR_JRET(nodesListMakePushFront(&pPlaceHolder->pParameterList, extraValue));
   needFreeExtra = false;
@@ -877,9 +879,10 @@ static int32_t stbSplCreatePartWindowNode(SSplitContext* pCxt, SWindowLogicNode*
       For stream calc query, we need the _twstart or _tprev_ts placeholder
       in the part window to merge part results together.
     */
+    const SPlanStreamContext* stream = &pCxt->pPlanCxt->streamCxt;
     PLAN_ERR_JRET(stbSplAppendPlaceHolder(pPartWin->pFuncs, &indexExt,
-                                          pMergeTspk->node.resType.precision,
-                                          pCxt->pPlanCxt->streamCxt.triggerWinType));
+                                          stream->triggerPrecision,
+                                          stream->triggerWinType));
   }
   if (pMergeWindow->winType == WINDOW_TYPE_EXTERNAL && !inStreamCalcClause(pCxt->pPlanCxt)) {
     /**

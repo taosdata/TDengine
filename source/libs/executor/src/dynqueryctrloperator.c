@@ -65,6 +65,7 @@ typedef struct SDynResolvedColRef {
   int32_t  leafVgId;
   col_id_t leafColId;
   int32_t  leafRversion;
+  int8_t   hostPrecision;
 } SDynResolvedColRef;
 
 struct SDynVtbRefResolveCtx {
@@ -80,6 +81,7 @@ struct SDynVtbRefResolveCtx {
 
 typedef struct SDynRefKey {
   char colRef[DYN_COL_REF_NAME_LEN];
+  bool isTag;
   const char* virtualColName;  // borrowed from the root metadata or scan plan during aligned stream resolution
 } SDynRefKey;
 
@@ -141,6 +143,8 @@ enum {
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
 static int32_t getDbVgInfo(SOperatorInfo* pOperator, SName* name, SDBVgInfo** dbVgInfo);
+static int32_t getDbPrecision(SOperatorInfo* pOperator, const char* dbName,
+                              uint8_t* pPrecision);
 static int32_t getVgId(SDBVgInfo* dbInfo, char* dbFName, int32_t* vgId, char* tbName);
 static int32_t parseColRefNameView(const char* colRef, SColRefNameView* pView);
 static int8_t  dynColRefSourceType(const SArray* pColumns, int32_t row, const char* colRef);
@@ -3865,6 +3869,7 @@ static int32_t buildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName*
   pRsp = taosMemoryCalloc(1, sizeof(SUseDbRsp));
   QUERY_CHECK_NULL(pRsp, code, lino, _return, terrno)
 
+  pRsp->precision = -1;
   code = tDeserializeSUseDbRsp(pCtx->pRsp, pCtx->rspLen, pRsp);
   QUERY_CHECK_CODE(code, lino, _return);
 
@@ -4421,8 +4426,10 @@ static int32_t dynParseExternalColRef(const char* colRef, int8_t sourceType, SDy
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
-static int32_t dynPutResolvedColRef(SVtbScanDynCtrlInfo* pVtbScan, const char* rootRef, const char* fullColRef,
-                                    int32_t vgId, const SDynRefEdge* pLeafEdge) {
+static int32_t dynPutResolvedColRef(SVtbScanDynCtrlInfo* pVtbScan,
+                                    const char* rootRef, const char* fullColRef,
+                                    int32_t vgId, const SDynRefEdge* pLeafEdge,
+                                    int8_t hostPrecision) {
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             line = 0;
   SDynResolvedColRef* pResolved = NULL;
@@ -4431,6 +4438,7 @@ static int32_t dynPutResolvedColRef(SVtbScanDynCtrlInfo* pVtbScan, const char* r
   pResolved = taosMemoryCalloc(1, sizeof(SDynResolvedColRef));
   QUERY_CHECK_NULL(pResolved, code, line, _return, terrno);
 
+  pResolved->hostPrecision = hostPrecision;
   if (pLeafEdge != NULL) {
     code = dynParseExternalColRef(fullColRef, pLeafEdge->sourceType, pResolved);
     QUERY_CHECK_CODE(code, line, _return);
@@ -4689,6 +4697,28 @@ _return:
   return code;
 }
 
+static int32_t dynCheckRefPrecision(SOperatorInfo* op, const char* ref,
+                                    int8_t src, int8_t dst, int32_t error) {
+  if (isTimePrecisionCompatible(src, dst, TS_PRECISION_NO_LOSS)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  const SVtbScanDynCtrlInfo* scan =
+      &((SDynQueryCtrlOperatorInfo*)op->info)->vtbScan;
+  SExecTaskInfo* task = op->pTaskInfo;
+  const char* units[] = {TSDB_TIME_PRECISION_MILLI_STR,
+                         TSDB_TIME_PRECISION_MICRO_STR,
+                         TSDB_TIME_PRECISION_NANO_STR};
+  tsnprintf(task->extErrMsg, sizeof(task->extErrMsg),
+            "Virtual table %s.%s references %s with incompatible timestamp "
+            "precision, source %s, destination %s",
+            scan->dbName, scan->tbName, ref,
+            (uint8_t)src <= TSDB_MAX_PRECISION ? units[src] : "unknown",
+            (uint8_t)dst <= TSDB_MAX_PRECISION ? units[dst] : "unknown");
+  qError("%s, %s", GET_TASKID(task), task->extErrMsg);
+  return task->pStreamRuntimeInfo ? TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH
+                                  : error;
+}
+
 /*
  * Walk the discovered ref graph from every root ref and fill the final raw-ref cache.
  *
@@ -4710,20 +4740,38 @@ static int32_t dynBuildResolvedColRefsFromEdgeMap(SOperatorInfo* pOperator, SHas
 
     QUERY_CHECK_NULL(pRootRef, code, line, _return, terrno);
     currentRef = pRootRef->colRef;
+    int8_t hostPrecision = pVtbScan->dstPrecision;
 
     for (int32_t depth = 0; depth < TSDB_MAX_VTABLE_REF_DEPTH; ++depth) {
       SDynRefEdge* pEdge = (SDynRefEdge*)taosHashGet(pEdgeMap, currentRef, strlen(currentRef));
       int32_t      vgId = 0;
 
       QUERY_CHECK_NULL(pEdge, code, line, _return, terrno);
+      if (!pRootRef->isTag) {
+        SColRefNameView view = {0};
+        code = parseColRefNameView(currentRef, &view);
+        QUERY_CHECK_CODE(code, line, _return);
+        char db[TSDB_DB_NAME_LEN] = {0};
+        memcpy(db, view.dbName, view.dbNameLen);
+        uint8_t src = UINT8_MAX;
+        code = getDbPrecision(pOperator, db, &src);
+        QUERY_CHECK_CODE(code, line, _return);
+        code = dynCheckRefPrecision(pOperator, currentRef, src, hostPrecision,
+                                    TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+        QUERY_CHECK_CODE(code, line, _return);
+        hostPrecision = src;
+      }
       if (pEdge->isNullRef) {
-        code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, "", 0, NULL);
+        code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, "", 0, NULL,
+                                    hostPrecision);
         QUERY_CHECK_CODE(code, line, _return);
         break;
       }
       if (pEdge->nextRef.colRef[0] != 0) {
         if (pEdge->sourceType != VCTB_SOURCE_LOCAL) {
-          code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, pEdge->nextRef.colRef, 0, pEdge);
+          code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef,
+                                      pEdge->nextRef.colRef, 0, pEdge,
+                                      hostPrecision);
           QUERY_CHECK_CODE(code, line, _return);
           break;
         }
@@ -4733,7 +4781,8 @@ static int32_t dynBuildResolvedColRefsFromEdgeMap(SOperatorInfo* pOperator, SHas
 
       code = dynGetRefVgId(pOperator, currentRef, pRootRef->virtualColName, &vgId);
       QUERY_CHECK_CODE(code, line, _return);
-      code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, currentRef, vgId, NULL);
+      code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, currentRef, vgId,
+                                  NULL, hostPrecision);
       QUERY_CHECK_CODE(code, line, _return);
       break;
     }
@@ -4946,6 +4995,7 @@ static int32_t dynAddPendingRootRef(SOperatorInfo* pOperator, SHashObj* pPending
   }
 
   tstrncpy(pending.colRef, rootRef, sizeof(pending.colRef));
+  pending.isTag = pColRef->refType == 1;
 
   code = taosHashPut(pPendingMap, rootRef, strlen(rootRef), &pending, sizeof(pending));
   QUERY_CHECK_CODE(code, line, _return);
@@ -5118,6 +5168,7 @@ static int32_t getDbPrecision(SOperatorInfo* pOperator, const char* dbName, uint
   QUERY_CHECK_NULL(pOutput, code, lino, _return, TSDB_CODE_FAILED);
   QUERY_CHECK_NULL(*pOutput, code, lino, _return, TSDB_CODE_FAILED);
   *pPrecision = (uint8_t)(*pOutput)->precision;
+  if (*pPrecision > TSDB_MAX_PRECISION) return TSDB_CODE_QRY_INVALID_MSG;
   return code;
 
 _return:
@@ -6128,9 +6179,14 @@ _return:
   return code;
 }
 
-static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator, const SColRefInfo* pRef, const char* sourceName,
-                                        const char* dbName, const char* schemaName, const char* tableName,
-                                        const char* colName) {
+static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator,
+                                        const SColRefInfo* pRef,
+                                        const char* sourceName,
+                                        const char* dbName,
+                                        const char* schemaName,
+                                        const char* tableName,
+                                        const char* colName,
+                                        int8_t hostPrecision) {
   int32_t                        code = TSDB_CODE_SUCCESS;
   int32_t                        lino = 0;
   int32_t                        tsIdx = -1;
@@ -6144,11 +6200,6 @@ static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator, const SColRefI
   const SFederatedScanPhysiNode* pScan = dynFindForeignScan((const SPhysiNode*)pOperator->pPhyNode, sourceName);
   QUERY_CHECK_NULL(pScan, code, lino, _return, TSDB_CODE_EXT_SOURCE_NOT_FOUND);
   EExtSourceType sourceType = (EExtSourceType)pScan->sourceType;
-  if (EXT_SOURCE_MYSQL != sourceType && EXT_SOURCE_POSTGRESQL != sourceType &&
-      EXT_SOURCE_SQLSERVER != sourceType && EXT_SOURCE_ORACLE != sourceType) {
-    QUERY_CHECK_CONDITION(0 == pRef->filterCondLen, code, lino, _return, TSDB_CODE_VTABLE_EXT_FILTER_NOT_SUPPORTED);
-    return code;
-  }
   // A 4-part runtime ref (source.<middle>.table.column) carries the schema in
   // the middle segment for SQL Server and Oracle (DS 5.3.4); SQL Server then
   // falls back to the source's configured database while Oracle has no
@@ -6179,9 +6230,12 @@ static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator, const SColRefI
                                                   sizeof(reason), &tsIdx, &binding);
   QUERY_CHECK_CODE(code, lino, _return);
   QUERY_CHECK_CONDITION(tsIdx >= 0 && tsIdx < pMeta->numOfCols, code, lino, _return, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY);
-  QUERY_CHECK_CONDITION(extTimestampTypePrecision(sourceType, pMeta->pCols[tsIdx].extTypeName, pMeta->tsPrecision) <=
-                            pInfo->vtbScan.dstPrecision,
-                        code, lino, _return, TSDB_CODE_EXT_SCHEMA_CHANGED);
+  int8_t src = extTimestampTypePrecision(sourceType,
+                                         pMeta->pCols[tsIdx].extTypeName,
+                                         pMeta->tsPrecision);
+  code = dynCheckRefPrecision(pOperator, pRef->colrefName, src, hostPrecision,
+                              TSDB_CODE_EXT_SCHEMA_CHANGED);
+  QUERY_CHECK_CODE(code, lino, _return);
 
   const SExtColumnDef* pExtCol = NULL;
   for (int32_t i = 0; i < pMeta->numOfCols; ++i) {
@@ -6220,9 +6274,14 @@ _return:
   return code;
 }
 
-static int32_t addForeignSourceColRef(SOperatorInfo* pOperator, const SColRefInfo* pKV,
-                                      const char* refSourceName, const char* refDbName, const char* refSchemaName,
-                                      const char* refTbName, const char* refColName) {
+static int32_t addForeignSourceColRef(SOperatorInfo* pOperator,
+                                      const SColRefInfo* pKV,
+                                      const SDynResolvedColRef* ref) {
+  const char* refSourceName = ref->sourceName;
+  const char* refDbName = ref->dbName;
+  const char* refSchemaName = ref->schemaName;
+  const char* refTbName = ref->tbName;
+  const char* refColName = ref->colName;
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            line = 0;
   uint8_t*           foreignKey = NULL;
@@ -6249,10 +6308,10 @@ static int32_t addForeignSourceColRef(SOperatorInfo* pOperator, const SColRefInf
     }
   }
 
-  if (NULL == pOperator->pTaskInfo->pStreamRuntimeInfo) {
-    code = dynValidateForeignColRef(pOperator, pKV, refSourceName, useDb, useSchema, refTbName, refColName);
-    QUERY_CHECK_CODE(code, line, _return);
-  }
+  code = dynValidateForeignColRef(pOperator, pKV, refSourceName, useDb,
+                                  useSchema, refTbName, refColName,
+                                  ref->hostPrecision);
+  QUERY_CHECK_CODE(code, line, _return);
 
   code = buildForeignSourceKey(pKV, refSourceName, useDb, useSchema, refTbName, &foreignKey, &keyLen);
   QUERY_CHECK_CODE(code, line, _return);
@@ -6335,6 +6394,7 @@ int32_t virtualTableScanProcessColRefInfo(SOperatorInfo* pOperator, SArray* pCol
       SDynResolvedColRef directRef;
       if (pKV->extRefType != VCTB_SOURCE_LOCAL) {
         directRef = (SDynResolvedColRef){0};
+        directRef.hostPrecision = pVtbScan->dstPrecision;
         code = dynParseExternalColRef(pKV->colrefName, pKV->extRefType, &directRef);
         QUERY_CHECK_CODE(code, line, _return);
         pResolved = &directRef;
@@ -6347,8 +6407,7 @@ int32_t virtualTableScanProcessColRefInfo(SOperatorInfo* pOperator, SArray* pCol
       }
 
       if (pResolved->extRefType != VCTB_SOURCE_LOCAL) {
-        code = addForeignSourceColRef(pOperator, pKV, pResolved->sourceName, pResolved->dbName,
-                                      pResolved->schemaName, pResolved->tbName, pResolved->colName);
+        code = addForeignSourceColRef(pOperator, pKV, pResolved);
         QUERY_CHECK_CODE(code, line, _return);
         continue;
       }
@@ -6381,17 +6440,17 @@ int32_t virtualTableScanProcessColRefInfo(SOperatorInfo* pOperator, SArray* pCol
         SOrgTbInfo orgTbInfo = {0};
         orgTbInfo.vgId = pResolved->vgId;
         tstrncpy(orgTbInfo.tbName, orgTbFName, sizeof(orgTbInfo.tbName));
+        orgTbInfo.dstPrecision = pVtbScan->dstPrecision;
+        code = getDbPrecision(pOperator, pResolved->dbName,
+                              &orgTbInfo.srcPrecision);
+        QUERY_CHECK_CODE(code, line, _return);
+        code = dynCheckRefPrecision(pOperator, pResolved->fullColRef,
+                                    orgTbInfo.srcPrecision,
+                                    orgTbInfo.dstPrecision,
+                                    TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+        QUERY_CHECK_CODE(code, line, _return);
         orgTbInfo.colMap = taosArrayInit(10, sizeof(SColIdNameKV));
         QUERY_CHECK_NULL(orgTbInfo.colMap, code, line, _return, terrno)
-        orgTbInfo.srcPrecision = UINT8_MAX;
-        orgTbInfo.dstPrecision = UINT8_MAX;
-        code = getDbPrecision(pOperator, pResolved->dbName, &orgTbInfo.srcPrecision);
-        QUERY_CHECK_CODE(code, line, _return);
-        if (NULL != pOperator->pPhyNode &&
-            NULL != ((SPhysiNode*)pOperator->pPhyNode)->pOutputDataBlockDesc) {
-          orgTbInfo.dstPrecision =
-              ((SPhysiNode*)pOperator->pPhyNode)->pOutputDataBlockDesc->precision;
-        }
         SColIdNameKV colIdNameKV = {0};
         colIdNameKV.colId = pKV->colId;
         tstrncpy(colIdNameKV.colName, pResolved->colName, sizeof(colIdNameKV.colName));
@@ -8556,6 +8615,12 @@ static int32_t resetDynQueryCtrlOperState(SOperatorInfo* pOper) {
       }
       if (pVtbScan->resolvedColRefMap) {
         taosHashClear(pVtbScan->resolvedColRefMap);
+      }
+      // A recreated source database can change precision between triggers.
+      if (pTaskInfo->pStreamRuntimeInfo && pVtbScan->dbVgInfoMap &&
+          !pTaskInfo->pStreamRuntimeInfo->keepVtableRootRefsOnReset) {
+        taosHashSetFreeFp(pVtbScan->dbVgInfoMap, freeUseDbOutput);
+        taosHashClear(pVtbScan->dbVgInfoMap);
       }
       // Table configurations include terminal tag values used by tag-ref chains.
       // They must be refetched for every stream trigger so ALTER TABLE tag changes

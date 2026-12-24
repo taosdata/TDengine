@@ -1351,6 +1351,8 @@ TAOS_DEFINE_ERROR(TSDB_CODE_MND_STREAM_INVALID_TIME_CONFIG, "Invalid stream time
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_TIMEZONE_LOAD_FAILED,    "Failed to load stream timezone")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_VTABLE_REDEPLOY_TIMEOUT, "Stream vtable redeploy timeout")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_TASK_NOT_READY,          "Stream task is not ready")
+TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH,
+                  "Stream source precision exceeds virtual table precision")
 
 // Xnode
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_ALREADY_EXIST,            "Xnode already exists")

@@ -1975,14 +1975,6 @@ static int32_t translateOutFirstIn(SFunctionNode* pFunc, char* pErrBuf, int32_t 
 static int32_t translatePlaceHolderPseudoColumn(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   // pseudo column do not need to check parameters
   switch (pFunc->funcType) {
-    case FUNCTION_TYPE_TLOCALTIME:
-    case FUNCTION_TYPE_TIDLESTART:
-    case FUNCTION_TYPE_TIDLEEND:
-      if (pFunc->dual) {
-        // Source-less expressions consume the trigger's wall clock in nanoseconds.
-        pFunc->node.resType.precision = TSDB_TIME_PRECISION_NANO;
-      }
-      // fall through
     case FUNCTION_TYPE_TPREV_TS:
     case FUNCTION_TYPE_TCURRENT_TS:
     case FUNCTION_TYPE_TNEXT_TS:
@@ -1995,6 +1987,10 @@ static int32_t translatePlaceHolderPseudoColumn(SFunctionNode* pFunc, char* pErr
                                         .precision = pFunc->node.resType.precision};
       break;
     }
+    // Wall clock values arrive in nanoseconds regardless of the FROM clause.
+    case FUNCTION_TYPE_TLOCALTIME:
+    case FUNCTION_TYPE_TIDLESTART:
+    case FUNCTION_TYPE_TIDLEEND:
     case FUNCTION_TYPE_TPREV_LOCALTIME:
     case FUNCTION_TYPE_TNEXT_LOCALTIME: {
       pFunc->node.resType = (SDataType){.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes,

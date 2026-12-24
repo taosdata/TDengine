@@ -3194,15 +3194,21 @@ TEST_F(PlanBroadcastReuseTest, FixedReuseRemainsIndependent) {
 
 TEST_F(PlanJoinTest, BroadcastScalarPlaceholderFamilies) {
   useDb("root", "stream_streamdb");
-  for (const char* projection : {"_tgrpid", "%%1", "%%tbname", "_tlocaltime, _tgrpid", "c1, _tgrpid, %%1, %%tbname"}) {
+  auto checkBroadcast = [&](const string& db, const string& projection) {
     SCOPED_TRACE(projection);
-    runCreateStream(string("create stream stream_streamdb.s_broadcast interval(1s) sliding(1s) ") +
-                    "from stream_triggerdb.st1 partition by tbname into stream_outdb.stream_out as select " +
-                    (string(projection) == "_tlocaltime, _tgrpid" ? "" : "ts, ") + projection +
-                    " from stream_querydb.stream_t2");
+    runCreateStream(
+        "create stream stream_streamdb.s_broadcast interval(1s) sliding(1s) "
+        "from stream_triggerdb.st1 partition by tbname into " +
+        db + ".stream_out as select " + projection +
+        " from stream_querydb.stream_t2");
     EXPECT_TRUE(findPlanNode("ExternalWindow"));
     EXPECT_TRUE(planContains("\"ExtWinInputMode\":\"1\""));
-  }
+  };
+  checkBroadcast("stream_outdb", "ts, _tgrpid");
+  checkBroadcast("stream_outdb", "ts, %%1");
+  checkBroadcast("stream_outdb", "ts, %%tbname");
+  checkBroadcast("clock_out_db", "_tlocaltime, _tgrpid");
+  checkBroadcast("stream_outdb", "ts, c1, _tgrpid, %%1, %%tbname");
 }
 
 TEST_F(PlanJoinTest, BroadcastExcludesOffsetAndPartitionedInput) {
@@ -3238,7 +3244,8 @@ TEST_F(PlanJoinTest, BroadcastIdlePlaceholders) {
   runCreateStream(
       "create stream stream_streamdb.s_broadcast interval(1s) sliding(1s) "
       "from stream_triggerdb.stream_t1 stream_options(idle_timeout(5s) | event_type(idle)) "
-      "into stream_outdb.stream_out as select _tidlestart, _tidleend, c1 from stream_querydb.stream_t2");
+      "into clock_out_db.stream_out as select _tidlestart, _tidleend, c1 "
+      "from stream_querydb.stream_t2");
   EXPECT_TRUE(findPlanNode("ExternalWindow"));
 }
 
@@ -3290,7 +3297,7 @@ TEST_F(PlanJoinTest, BroadcastPeriodPlaceholders) {
   useDb("root", "stream_streamdb");
   runCreateStream(
       "create stream stream_streamdb.s_broadcast period(1s) "
-      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+      "from stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tprev_localtime, _tnext_localtime, _tlocaltime, c1 from stream_querydb.stream_t2");
   EXPECT_TRUE(findPlanNode("ExternalWindow"));
 }
@@ -3689,7 +3696,8 @@ TEST_F(PlanJoinTest, StreamPureLastVirtualStableUsesVtbAggWithoutExternalWindow)
       .done();
   runCreateStream(
       "create stream stream_streamdb.s_h3002_micro interval(1s) sliding(1s) "
-      "from stream_triggerdb.vst_h3002_last_us partition by tbname into stream_outdb.stream_out as "
+      "from stream_triggerdb.vst_h3002_last_us partition by tbname "
+      "into out_us.stream_out as "
       "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
       "where ts > _twend - 2d and ts <= _twend");
   EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
@@ -3802,15 +3810,17 @@ TEST_F(PlanJoinTest, crossPrecisionStateWindowKeepsVirtualScan) {
       .addColumn("v", TSDB_DATA_TYPE_INT)
       .done();
   g_mockCatalogService
-      ->createTableBuilder("test", "state_vt_us_single", TSDB_VIRTUAL_NORMAL_TABLE, 2)
-      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      ->createTableBuilder("test", "state_vt_ns_single",
+                           TSDB_VIRTUAL_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
       .setVgid(1)
       .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
       .addColumn("status", TSDB_DATA_TYPE_INT)
       .done();
   g_mockCatalogService
-      ->createTableBuilder("test", "state_vt_ms_multi", TSDB_VIRTUAL_NORMAL_TABLE, 3)
-      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      ->createTableBuilder("test", "state_vt_ns_multi",
+                           TSDB_VIRTUAL_NORMAL_TABLE, 3)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
       .setVgid(1)
       .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
       .addColumn("s", TSDB_DATA_TYPE_INT)
@@ -3834,9 +3844,9 @@ TEST_F(PlanJoinTest, crossPrecisionStateWindowKeepsVirtualScan) {
     tstrncpy(ref.refColName, refCol, sizeof(ref.refColName));
     return ref;
   };
-  g_mockCatalogService->setTableRefs("test", "state_vt_us_single",
+  g_mockCatalogService->setTableRefs("test", "state_vt_ns_single",
                                      {makeRef(2, "state_src_us", "status")}, {});
-  g_mockCatalogService->setTableRefs("test", "state_vt_ms_multi",
+  g_mockCatalogService->setTableRefs("test", "state_vt_ns_multi",
                                      {makeRef(2, "state_src_us", "status"),
                                       makeRef(3, "state_src_ms_b", "v")},
                                      {});
@@ -3845,12 +3855,12 @@ TEST_F(PlanJoinTest, crossPrecisionStateWindowKeepsVirtualScan) {
                                       makeRef(3, "state_src_ms_b", "v")},
                                      {});
 
-  run("SELECT _wstart, _wend, SUM(status) FROM state_vt_us_single "
-      "WHERE ts = 1704067201000 AND status = 8 STATE_WINDOW(status)");
+  run("SELECT _wstart, _wend, SUM(status) FROM state_vt_ns_single "
+      "WHERE ts = 1704067201000000000 AND status = 8 STATE_WINDOW(status)");
   EXPECT_TRUE(findPlanNode("VirtualTableScan"));
 
-  run("SELECT _wstart, _wend, SUM(v) FROM state_vt_ms_multi "
-      "WHERE ts = 1704067201000 AND s = 8 STATE_WINDOW(s)");
+  run("SELECT _wstart, _wend, SUM(v) FROM state_vt_ns_multi "
+      "WHERE ts = 1704067201000000000 AND s = 8 STATE_WINDOW(s)");
   EXPECT_TRUE(findPlanNode("VirtualTableScan"));
 
   run("SELECT _wstart, _wend, SUM(v) FROM state_vt_ms_same "

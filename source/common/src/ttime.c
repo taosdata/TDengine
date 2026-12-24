@@ -754,7 +754,11 @@ int64_t convertVtableScanBound(int64_t ts, uint8_t vtablePrecision, uint8_t sour
     // source interval that maps to this inclusive virtual bound.
     return convertTimeAlignBound(ts, (int8_t)vtablePrecision, (int8_t)sourcePrecision, upper);
   }
-  return convertTimePrecision(ts, vtablePrecision, sourcePrecision);
+  // On a coarser source, only ticks inside the closed range are valid.
+  // Reverse TIME_ALIGN's outward rounding to ceil the lower bound and
+  // floor the upper bound, including for pre-epoch timestamps.
+  return convertTimeAlignBound(ts, (int8_t)vtablePrecision,
+                               (int8_t)sourcePrecision, !upper);
 }
 
 int32_t makeTimestampKey(int64_t ts, int32_t precision, STimestampKey* key) {

@@ -17023,10 +17023,9 @@ static bool vtableWindowMayBeOptimized(SLogicNode* pNode, void* pCtx) {
     if (QUERY_NODE_LOGIC_PLAN_SCAN == nodeType(pOrigin)) {
       SScanLogicNode* pOriginScan = (SScanLogicNode*)pOrigin;
       if (SCAN_TYPE_EXTERNAL != pOriginScan->scanType &&
-          pOriginScan->node.precision > pVScan->node.precision) {
-        // A finer source can emit several physical rows for one virtual tick.
-        // State-window pushdown would filter and open windows on those raw rows
-        // before VirtualScan merges them, so keep the merged path.
+          pOriginScan->node.precision != pVScan->node.precision) {
+        // Split state windows pass raw boundaries to the other scans.
+        // Keep VirtualScan to convert local timestamps before windowing.
         return false;
       }
       if (!externalScanSafeForVtableWindow(pOriginScan)) {

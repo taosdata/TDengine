@@ -35,6 +35,8 @@ from federated_query_common import (  # noqa: E402
 
 sys.path.insert(0, "cases/18-StreamProcessing/99-Others")
 from fs_common import (  # noqa: E402
+    create_sink_dbs,
+    drop_sink_dbs,
     ensure_snode,
     wait_stream_window_closed,
     wait_influx18_reader_bootstrap,
@@ -49,6 +51,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
     """FS §4.5 — STREAM_OPTIONS x external source compatibility."""
 
     DB = "fs_opt"
+    US_DB = DB + "_us"
 
     _BASE_MS = FS_BASE_MS
 
@@ -58,13 +61,12 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
         cls.env = ExtSrcEnv()
         cls.env.ensure_env()
         ensure_snode()
-        tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'ms'")
+        create_sink_dbs(cls.US_DB, cls.DB)
 
     @classmethod
     def teardown_class(cls):
         try:
-            tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
+            drop_sink_dbs(cls.US_DB, cls.DB)
         finally:
             cls.env.teardown_env()
 
@@ -72,8 +74,9 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
     _ms_to_dt = staticmethod(ms_to_dt)
 
     def _verify(self, stream: str, sink: str, expected: list, label: str,
-                cols: str = "ts, cnt, avg_val"):
-        verify_sink_rows(self.DB, stream, sink, expected, label, cols)
+                cols: str = "cnt, avg_val", *, nano=True):
+        db = self.DB if nano else self.US_DB
+        verify_sink_rows(db, stream, sink, expected, label, cols, nano=nano)
         tdLog.info(
             f"stream result: stream={stream}, sink={sink}, rows={expected}"
         )
@@ -100,9 +103,9 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
             ExtSrcEnv.mysql_exec_cfg(
                 self._mysql_cfg(), remote_db, ["DELETE FROM `src_t`"]
             )
-        tdSql.execute(f"USE {self.DB}")
+        tdSql.execute(f"USE {self.US_DB}")
         tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-        tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+        tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
         option_clause = (
             f"STREAM_OPTIONS({options}) " if options is not None else ""
         )
@@ -110,8 +113,8 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
             f"CREATE STREAM {stream} {trigger} "
             f"FROM {src_name}.{ref_mid}.src_t "
             f"{option_clause}"
-            f"INTO {self.DB}.{sink} AS "
-            "SELECT cast(_twstart/1000 as timestamp) AS ts, "
+            f"INTO {self.US_DB}.{sink} AS "
+            "SELECT _twstart AS ts, "
             "COUNT(*) AS cnt, AVG(val) AS avg_val FROM %%trows"
         )
         option_label = options if options is not None else "NO_OPTIONS"
@@ -126,31 +129,32 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
             )
         finally:
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
 
-    def _sink_count(self, sink: str) -> int:
+    def _sink_count(self, db: str, sink: str) -> int:
         try:
-            tdSql.query(f"SELECT COUNT(*) FROM {self.DB}.{sink}")
+            tdSql.query(f"SELECT COUNT(*) FROM {db}.{sink}")
             return tdSql.getData(0, 0) or 0
         except Exception as err:
             if "not exist" in str(err).lower():
                 return 0
             raise
 
-    def _assert_sink_stays(self, sink: str, expected: int, seconds: float = 4):
+    def _assert_sink_stays(self, db: str, sink: str, expected: int,
+                           seconds: float = 4):
         tdLog.debug(
-            f"observe sink stability: sink={sink}, expected={expected}, "
+            f"observe sink stability: sink={db}.{sink}, expected={expected}, "
             f"seconds={seconds}"
         )
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            actual = self._sink_count(sink)
+            actual = self._sink_count(db, sink)
             assert actual == expected, (
-                f"sink {sink} changed unexpectedly: {actual} != {expected}"
+                f"sink {db}.{sink} changed unexpectedly: {actual} != {expected}"
             )
             time.sleep(0.5)
         tdLog.info(
-            f"sink remained stable: sink={sink}, rows={expected}, "
+            f"sink remained stable: sink={db}.{sink}, rows={expected}, "
             f"seconds={seconds}"
         )
 
@@ -183,15 +187,15 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
 
         def exercise(stream: str, sink: str, remote_db: str):
             self._insert_rows(src_name[-1], remote_db, normal_data, src_name)
-            self._assert_sink_stays(sink, 1)
+            self._assert_sink_stays(self.US_DB, sink, 1)
             tdLog.info(
                 f"{option_label} result: normal data produced one sink row"
             )
 
             self._insert_rows(src_name[-1], remote_db, old_data, src_name)
             self._insert_rows(src_name[-1], remote_db, fresh_data, src_name)
-            wait_stream_window_closed(stream, self.DB, sink, 3, timeout=20)
-            self._verify(stream, sink, expected, src_name)
+            wait_stream_window_closed(stream, self.US_DB, sink, 3, timeout=20)
+            self._verify(stream, sink, expected, src_name, nano=False)
             tdLog.info(
                 f"{option_label} result: disorder behavior verified, rows=3"
             )
@@ -217,15 +221,15 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
 
         def exercise(stream: str, sink: str, remote_db: str):
             self._insert_rows(src_name[-1], remote_db, normal_data, src_name)
-            self._assert_sink_stays(sink, 1)
+            self._assert_sink_stays(self.US_DB, sink, 1)
             tdLog.info(
                 "DELETE_RECALC result: initial data produced one closed window"
             )
 
             self._delete_rows(src_name[-1], remote_db, base + 10_000, src_name)
             self._insert_rows(src_name[-1], remote_db, fresh_data, src_name)
-            wait_stream_window_closed(stream, self.DB, sink, 3, timeout=20)
-            self._verify(stream, sink, expected, src_name)
+            wait_stream_window_closed(stream, self.US_DB, sink, 3, timeout=20)
+            self._verify(stream, sink, expected, src_name, nano=False)
             tdLog.info("DELETE_RECALC result: delete behavior verified, rows=3")
 
         self._run_option_case(src_name, "delrecalc", "DELETE_RECALC", exercise)
@@ -240,15 +244,15 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
 
         def exercise(stream: str, sink: str, remote_db: str):
             self._insert_rows(src_name[-1], remote_db, normal_data, src_name)
-            self._assert_sink_stays(sink, 1)
+            self._assert_sink_stays(self.US_DB, sink, 1)
             tdLog.info(
                 "DELETE_OUTPUT_TABLE result: initial data produced one sink row"
             )
 
             self._drop_table(src_name[-1], remote_db, src_name)
             time.sleep(5)
-            wait_stream_window_closed(stream, self.DB, sink, 1, timeout=20)
-            self._verify(stream, sink, expected, src_name)
+            wait_stream_window_closed(stream, self.US_DB, sink, 1, timeout=20)
+            self._verify(stream, sink, expected, src_name, nano=False)
             tdLog.info(
                 "DELETE_OUTPUT_TABLE result: source drop behavior verified, rows=1"
             )
@@ -324,13 +328,13 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"CREATE STREAM {stream} COUNT_WINDOW(1) "
                 f"FROM {src_name}.{ref_mid}.src_t "
                 f"{option_clause}"
-                f"INTO {self.DB}.{sink} AS "
-                "SELECT cast(_twstart/1000 as timestamp) AS ts, "
+                f"INTO {self.US_DB}.{sink} AS "
+                "SELECT _twstart AS ts, "
                 "COUNT(*) AS cnt, AVG(val) AS avg_val FROM %%trows"
             )
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.US_DB}")
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
             tdLog.info(
                 f"=== COUNT_WINDOW option case start: {option_label} ==="
             )
@@ -340,14 +344,14 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 tdStream.checkStreamStatus(stream)
                 for batch_index, (rows, expected) in enumerate(batches, start=1):
                     self._insert_rows(src_name[-1], remote_db, rows, src_name)
-                    self._verify(stream, sink, expected, src_name)
+                    self._verify(stream, sink, expected, src_name, nano=False)
                     tdLog.info(
                         f"{option_label} batch verified: "
                         f"batch={batch_index}, sink_rows={len(expected)}"
                     )
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-                tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+                tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
 
         # Same pending gap as the control-option matrix above: the body builds
         # a per-source remote database name and middle segment, which Oracle
@@ -524,7 +528,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
             f"FROM {src}.{i_db}.src_t PARTITION BY host "
             f"STREAM_OPTIONS(PRE_FILTER(host='a')) "
             f"INTO {self.DB}.{sink_stb} AS "
-            "SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+            "SELECT _twstart AS ts, "
             "COUNT(*) AS cnt, AVG(val) AS avg_val FROM %%trows"
         )
 
@@ -615,7 +619,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     f"FROM {source}.{remote_db}.trigger_m "
                     "STREAM_OPTIONS(PRE_FILTER(val > 7)) "
                     f"INTO {self.DB}.{sink} AS "
-                    "SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                    "SELECT _twstart AS ts, "
                     "COUNT(*) AS cnt, SUM(val) AS total "
                     f"FROM {source}.{remote_db}.calc_m "
                     "WHERE time >= _twstart AND time < _twend",
@@ -649,7 +653,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     sink,
                     [(self._ms_to_dt(self._BASE_MS), 2, 14)],
                     "influx18 trigger PRE_FILTER vs explicit calc source",
-                    "ts, cnt, total",
+                    "cnt, total",
                 )
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
@@ -696,7 +700,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     f"FROM {source}.{remote_db}.metrics PARTITION BY tbname "
                     "STREAM_OPTIONS(PRE_FILTER(val > 7)) "
                     f"INTO {self.DB}.{sink} AS "
-                    "SELECT cast(_twstart/1000000 as timestamp) AS ts, COUNT(*) AS cnt "
+                    "SELECT _twstart AS ts, COUNT(*) AS cnt "
                     "FROM %%trows",
                     queryTimes=1,
                 )
@@ -723,7 +727,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     sink,
                     [(self._ms_to_dt(self._BASE_MS), 1)],
                     "influx18 field PRE_FILTER discovers an existing series later",
-                    "ts, cnt",
+                    "cnt",
                 )
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
@@ -773,7 +777,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     "EVENT_WINDOW(START WITH val > 0 END WITH val < 0) "
                     f"FROM {source}.{remote_db}.metrics PARTITION BY tbname "
                     f"INTO {self.DB}.{sink} AS "
-                    "SELECT cast(_twstart/1000000 as timestamp) AS ts, COUNT(*) AS cnt "
+                    "SELECT _twstart AS ts, COUNT(*) AS cnt "
                     "FROM %%trows",
                     queryTimes=1,
                 )
@@ -805,7 +809,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     sink,
                     [(self._ms_to_dt(self._BASE_MS), 2), (self._ms_to_dt(self._BASE_MS + 60_000), 2)],
                     "influx18 EVENT_WINDOW with a pure COUNT(*) calculation",
-                    "ts, cnt",
+                    "cnt",
                 )
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
@@ -849,7 +853,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     f"FROM {source}.{remote_db}.metrics PARTITION BY tbname "
                     "STREAM_OPTIONS(PRE_FILTER(val > 7)) "
                     f"INTO {self.DB}.{sink} AS "
-                    "SELECT cast(_twstart/1000000 as timestamp) AS ts, COUNT(*) AS cnt "
+                    "SELECT _twstart AS ts, COUNT(*) AS cnt "
                     "FROM %%trows",
                     queryTimes=1,
                 )
@@ -870,7 +874,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     remote_db,
                     [f"metrics,host=a val=0i {base_ns}"],
                 )
-                self._assert_sink_stays(sink, 0, seconds=3)
+                self._assert_sink_stays(self.DB, sink, 0, seconds=3)
 
                 ExtSrcEnv.influx_write_cfg(
                     cfg,
@@ -882,7 +886,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     sink,
                     [(self._ms_to_dt(self._BASE_MS + 60_000), 1)],
                     "influx18 PRE_FILTER emits after a matching update",
-                    "ts, cnt",
+                    "cnt",
                 )
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
@@ -926,7 +930,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     f"FROM {source}.{remote_db}.metrics PARTITION BY tbname "
                     "STREAM_OPTIONS(PRE_FILTER(val > 7)) "
                     f"INTO {self.DB}.{sink} AS "
-                    "SELECT cast(_twstart/1000000 as timestamp) AS ts, COUNT(*) AS cnt "
+                    "SELECT _twstart AS ts, COUNT(*) AS cnt "
                     "FROM %%trows",
                     queryTimes=1,
                 )
@@ -953,7 +957,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     sink,
                     [(self._ms_to_dt(self._BASE_MS), 1)],
                     "influx18 new series after stream start",
-                    "ts, cnt",
+                    "cnt",
                 )
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
@@ -999,7 +1003,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     f"FROM {source}.{remote_db}.metrics PARTITION BY tbname "
                     "STREAM_OPTIONS(PRE_FILTER(val > 7)) "
                     f"INTO {self.DB}.{sink} AS "
-                    "SELECT cast(_twstart/1000000 as timestamp) AS ts, COUNT(*) AS cnt "
+                    "SELECT _twstart AS ts, COUNT(*) AS cnt "
                     "FROM %%trows",
                     queryTimes=1,
                 )
@@ -1026,7 +1030,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     sink,
                     [(self._ms_to_dt(self._BASE_MS), 1)],
                     "influx18 tag schema change after stream start",
-                    "ts, cnt",
+                    "cnt",
                 )
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
@@ -1075,7 +1079,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     f"FROM {source}.{remote_db}.metrics PARTITION BY tbname "
                     "STREAM_OPTIONS(PRE_FILTER(val > 7)) "
                     f"INTO {self.DB}.{sink} AS "
-                    "SELECT cast(_twstart/1000000 as timestamp) AS ts, COUNT(*) AS cnt "
+                    "SELECT _twstart AS ts, COUNT(*) AS cnt "
                     "FROM %%trows",
                     queryTimes=1,
                 )
@@ -1102,10 +1106,10 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     sink,
                     [(self._ms_to_dt(self._BASE_MS), 1)],
                     "influx18 first tag key keeps the untagged series uid",
-                    "ts, cnt",
+                    "cnt",
                 )
                 # A replayed history point would land after the first window closed.
-                self._assert_sink_stays(sink, 1, seconds=8)
+                self._assert_sink_stays(self.DB, sink, 1, seconds=8)
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
                 tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
@@ -1151,7 +1155,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     f"FROM {source}.{remote_db}.metrics PARTITION BY tbname "
                     "STREAM_OPTIONS(PRE_FILTER(val > 7)) "
                     f"INTO {self.DB}.{sink} AS "
-                    "SELECT cast(_twstart/1000000 as timestamp) AS ts, COUNT(*) AS cnt "
+                    "SELECT _twstart AS ts, COUNT(*) AS cnt "
                     "FROM %%trows",
                     queryTimes=1,
                 )
@@ -1178,7 +1182,7 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     sink,
                     [(self._ms_to_dt(self._BASE_MS), 1)],
                     "influx18 multi-page series enumeration",
-                    "ts, cnt",
+                    "cnt",
                 )
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
@@ -1208,10 +1212,9 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
             return
 
         remote_db = "fs_opt_series_identity_db"
-        vtable = "vt_influx18_series_identity"
+        vtable = f"{self.DB}.vt_influx18_series_identity"
         stream = "s_influx18_series_identity"
         sink = "sink_influx18_series_identity"
-        vdb = "fs_opt_series_identity_vdb"
         base_ns = self._BASE_MS * 1_000_000
         seed = [
             f"metrics,host=a val=0i {base_ns - 60_000_000_000}",
@@ -1222,22 +1225,18 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 tdSql.execute(f"USE {self.DB}")
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
                 tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
-                tdSql.execute(f"DROP DATABASE IF EXISTS {vdb}")
-                # InfluxDB 1.8 timestamps are nanosecond-precision; the SERIES
-                # vtable must live in an ns-precision DB so its ts column can
-                # hold the referenced external ts without truncation.
-                tdSql.execute(f"CREATE DATABASE {vdb} PRECISION 'ns'")
+                tdSql.execute(f"DROP VTABLE IF EXISTS {vtable}")
                 tdSql.execute(
-                    f"CREATE VTABLE {vdb}.{vtable} ("
+                    f"CREATE VTABLE {vtable} ("
                     "  ts TIMESTAMP,"
                     "  val BIGINT FROM s.val"
                     f") SERIES s AS {source}.{remote_db}.metrics (host='a')"
                 )
                 tdSql.execute(
                     f"CREATE STREAM {stream} INTERVAL(1m) SLIDING(1m) "
-                    f"FROM {vdb}.{vtable} "
+                    f"FROM {vtable} "
                     f"INTO {self.DB}.{sink} AS "
-                    "SELECT cast(_twstart/1000000 as timestamp) AS ts, COUNT(*) AS cnt "
+                    "SELECT _twstart AS ts, COUNT(*) AS cnt "
                     "FROM %%trows",
                     queryTimes=1,
                 )
@@ -1290,9 +1289,9 @@ class TestFsOptionsMatrix(FsSharedFixtureMixin, FederatedQueryTestMixin):
                     sink,
                     [(self._ms_to_dt(self._BASE_MS), 1)],
                     "influx18 SERIES identity excludes host b",
-                    "ts, cnt",
+                    "cnt",
                 )
             finally:
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
                 tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
-                tdSql.execute(f"DROP DATABASE IF EXISTS {vdb}")
+                tdSql.execute(f"DROP VTABLE IF EXISTS {vtable}")

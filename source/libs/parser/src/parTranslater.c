@@ -652,6 +652,7 @@ static int32_t translateExprList(STranslateContext* pCxt, SNodeList* pList);
 static int32_t setCurrLevelNsFromParent(STranslateContext* pSrc, STranslateContext* pDst);
 static bool    getJoinContais(SNode* pNode);
 static uint8_t getStmtPrecision(SNode* pStmt);
+static SColumnNode* getWindowTimestampColumn(SNode* pWindow);
 static bool    stmtIsSingleTable(SNode* pStmt);
 
 typedef struct SCorrelationBindingState {
@@ -1552,38 +1553,103 @@ typedef struct SReloadVstRefs {
 
 static void freeReloadVstRefs(void* data) { catalogFreeMetaData(data); }
 
-static int32_t getTranslationVstRefs(STranslateContext* ctx, const SName* name, SArray** refs) {
+static int32_t lookupVstRefs(STranslateContext* ctx, const SName* name,
+                             SArray** refs, bool vstScan) {
   SReloadVstRefs* lookup = ctx->pParseCxt->reloadVstRefs;
   int32_t code = getVStbRefDbsFromCache(ctx->pMetaCache, name, refs);
-  if (!lookup || code != TSDB_CODE_PAR_TABLE_NOT_EXIST) return code;
-  if (lookup->code) return lookup->code;
+  if (!code && taosArrayGetSize(*refs)) return TSDB_CODE_SUCCESS;
+  if (code && code != TSDB_CODE_PAR_TABLE_NOT_EXIST) return code;
+  SSHashObj* tables = lookup ? lookup->tables : ctx->fetchedVstRefs;
+  if (!tables) return TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  if (lookup && lookup->code) return lookup->code;
 
-  // TIME_ALIGN can defer a missing source. Keep that result separate from strict lookups.
-  char key[1 + TSDB_TABLE_FNAME_LEN] = {ctx->streamTimeAlignInput};
+  // VST scans diagnose missing sources on demand. Precision checks and
+  // routing must both see the remaining children, even across databases.
+  bool deferMissing = ctx->streamTimeAlignInput || (vstScan && !lookup);
+  char key[1 + TSDB_TABLE_FNAME_LEN] = {deferMissing};
   code = tNameExtractFullName(name, key + 1);
   if (!code) {
     size_t keyLen = 1 + strlen(key + 1);
-    SMetaData* cached = tSimpleHashGet(lookup->tables, key, keyLen);
+    SMetaData* cached = tSimpleHashGet(tables, key, keyLen);
     if (!cached) {
       SRequestConnInfo conn = {0};
       parseCxtToConnInfo(ctx->pParseCxt, &conn);
-      SCatalogReq req = {.pVStbRefDbs = taosArrayFromList(name, 1, sizeof(*name)),
-                         .deferMissingVtableSources = ctx->streamTimeAlignInput};
+      SCatalogReq req = {
+          .pVStbRefDbs = taosArrayFromList(name, 1, sizeof(*name)),
+          .deferMissingVtableSources = deferMissing};
       SMetaData meta = {0};
       code = req.pVStbRefDbs ? catalogGetVStbRefsSync(ctx->pParseCxt->pCatalog, &conn, &req, &meta.pVStbRefDbs) : terrno;
       taosArrayDestroy(req.pVStbRefDbs);
-      if (!code) code = tSimpleHashPut(lookup->tables, key, keyLen, &meta, sizeof(meta));
+      if (!code) {
+        code = tSimpleHashPut(tables, key, keyLen, &meta, sizeof(meta));
+      }
       if (code) {
         catalogFreeMetaData(&meta);
       } else {
-        cached = tSimpleHashGet(lookup->tables, key, keyLen);
+        cached = tSimpleHashGet(tables, key, keyLen);
       }
     }
     if (!code) *refs = ((SMetaRes*)taosArrayGet(cached->pVStbRefDbs, 0))->pRes;
   }
   // Several ordinary translation paths allow absent references. A reload must keep the old plan on lookup failure.
-  lookup->code = code;
+  if (lookup) lookup->code = code;
   return code;
+}
+
+static int32_t getTranslationVstRefs(STranslateContext* ctx, const SName* name,
+                                     SArray** refs) {
+  return lookupVstRefs(ctx, name, refs, false);
+}
+
+static const char* getPrecisionStr(uint8_t precision);
+
+static int32_t checkRefTimePrecision(STranslateContext* ctx, const char* db,
+                                     const char* table, const char* col,
+                                     int8_t src, int8_t dst, int32_t error) {
+  if (isTimePrecisionCompatible(src, dst, TS_PRECISION_NO_LOSS)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  return generateSyntaxErrMsgExt(
+      &ctx->msgBuf, error,
+      "source %s.%s.%s has %s precision, virtual table requires %s or coarser",
+      db, table, col, getPrecisionStr(src), getPrecisionStr(dst));
+}
+
+static int32_t checkVtableRefPrecision(STranslateContext* ctx,
+                                       const SName* name,
+                                       const STableMeta* meta) {
+  SArray* refs = NULL;
+  bool vstScan = meta->tableType == TSDB_SUPER_TABLE;
+  int32_t code = lookupVstRefs(ctx, name, &refs, vstScan);
+  if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST && !ctx->fetchedVstRefs &&
+      !ctx->pParseCxt->reloadVstRefs) {
+    // Synchronous preparation may not have collected the reference graph.
+    ctx->fetchedVstRefs =
+        tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+    if (!ctx->fetchedVstRefs) return terrno;
+    tSimpleHashSetFreeFp(ctx->fetchedVstRefs, freeReloadVstRefs);
+    code = lookupVstRefs(ctx, name, &refs, vstScan);
+  }
+  PAR_ERR_RET(code);
+  if (!taosArrayGetSize(refs)) return TSDB_CODE_CTG_INTERNAL_ERROR;
+  for (size_t i = 0; i < taosArrayGetSize(refs); ++i) {
+    const SVStbRefDbsRsp* rsp = taosArrayGet(refs, i);
+    const SVtbRefPrecisionError* err = &rsp->precisionError;
+    if (!err->source[0]) continue;
+    const char* col = "";
+    for (int32_t j = 0; j < meta->tableInfo.numOfColumns; ++j) {
+      if (meta->schema[j].colId == err->rootColId) {
+        col = meta->schema[j].name;
+        break;
+      }
+    }
+    return generateSyntaxErrMsgExt(
+        &ctx->msgBuf, TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE,
+        "virtual column %s.%s.%s references %s (%s) through a %s time axis",
+        name->dbname, name->tname, col, err->source, getPrecisionStr(err->src),
+        getPrecisionStr(err->dst));
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t getTargetMeta(STranslateContext* pCxt, const SName* pName, STableMeta** pMeta, bool couldBeView) {
@@ -2194,6 +2260,7 @@ static void initStreamInfo(SParseStreamInfo* pInfo) {
 static int32_t initTranslateContext(SParseContext* pParseCxt, SParseMetaCache* pMetaCache, bool isSubCtx,
                                     STranslateContext* pCxt) {
   pCxt->pParseCxt = pParseCxt;
+  pCxt->fetchedVstRefs = NULL;
   pCxt->errCode = TSDB_CODE_SUCCESS;
   pCxt->msgBuf.buf = pParseCxt->pMsg;
   pCxt->msgBuf.len = pParseCxt->msgLen;
@@ -2293,6 +2360,7 @@ static void destroyTranslateContext(STranslateContext* pCxt) {
   taosHashCleanup(pCxt->pDbs);
   taosHashCleanup(pCxt->pTables);
   taosHashCleanup(pCxt->pTargetTables);
+  tSimpleHashCleanup(pCxt->fetchedVstRefs);
   taosHashCleanup(pCxt->streamInfo.extSourceNames);
   nodesDestroyList(pCxt->streamInfo.derivativeTagCols);
   nodesDestroyList(pCxt->streamInfo.derivativeInjectedCols);
@@ -6536,6 +6604,7 @@ static int32_t alignTimestampDuration(STranslateContext* pCxt, SExprNode* ts,
       if (translateDurationValue(pCxt, value) == DEAL_RES_ERROR) {
         return pCxt->errCode;
       }
+      value->node.resType.scale = value->unit;
     }
   }
   return TSDB_CODE_SUCCESS;
@@ -7636,6 +7705,22 @@ static bool externalWindowColumnFunc(SFunctionNode* pFunc) {
   return pFunc->funcType == FUNCTION_TYPE_EXTERNAL_WINDOW_COLUMN;
 }
 
+static void bindPlaceholderTime(const STranslateContext* pCxt,
+                                SFunctionNode* func, SValueNode* value) {
+  if (!IS_TIMESTAMP_TYPE(value->node.resType.type)) {
+    return;
+  }
+  int32_t type = func->funcType;
+  if (pCxt->streamInfo.hasEventTime &&
+      (type == FUNCTION_TYPE_TWSTART || type == FUNCTION_TYPE_TWEND ||
+       type == FUNCTION_TYPE_TPREV_WSTART || type == FUNCTION_TYPE_TPREV_WEND ||
+       type == FUNCTION_TYPE_TPREV_TS || type == FUNCTION_TYPE_TCURRENT_TS ||
+       type == FUNCTION_TYPE_TNEXT_TS)) {
+    func->node.resType.precision = pCxt->streamInfo.triggerPrecision;
+  }
+  value->node.resType.precision = func->node.resType.precision;
+}
+
 static EDealRes translatePlaceHolderFunc(STranslateContext* pCxt, SNode** pFunc) {
   int32_t        code = TSDB_CODE_SUCCESS;
   SNode*         extraValue = NULL;
@@ -7819,9 +7904,7 @@ static EDealRes translatePlaceHolderFunc(STranslateContext* pCxt, SNode** pFunc)
   }
 
   SValueNode* pValue = (SValueNode*)extraValue;
-  if (pCxt->dual && pValue->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP) {
-    pValue->node.resType.precision = pFuncNode->node.resType.precision;
-  }
+  bindPlaceholderTime(pCxt, pFuncNode, pValue);
   pValue->notReserved = true;
   PAR_ERR_JRET(nodesListMakePushFront(&pFuncNode->pParameterList, extraValue));
   return DEAL_RES_CONTINUE;
@@ -8199,6 +8282,7 @@ static EDealRes translateExternalWindowPlaceHolderFunc(STranslateContext* pCxt, 
                                            "unsupported placeholder function %s in external window", pFuncNode->functionName));
   }
 
+  bindPlaceholderTime(pCxt, pFuncNode, (SValueNode*)extraValue);
   ((SValueNode*)extraValue)->notReserved = true;
   PAR_ERR_JRET(nodesListMakePushFront(&pFuncNode->pParameterList, extraValue));
   parserDebug("external window placeholder rewritten: oldType:%d newType:%d func:%s", oldType, pFuncNode->funcType,
@@ -8710,6 +8794,14 @@ static int32_t translateWindowPseudoColumnFunc(STranslateContext* pCxt, SNode** 
     *pRewriteToColumn = true;
     return rewriteToColumnAndRetranslate(pCxt, ppNode, TSDB_CODE_PAR_INVALID_WINDOW_PC);
   }
+  if (pFunc->funcType == FUNCTION_TYPE_WSTART ||
+      pFunc->funcType == FUNCTION_TYPE_WEND) {
+    SSelectStmt* select = (SSelectStmt*)pCxt->pCurrStmt;
+    SColumnNode* key = getWindowTimestampColumn(select->pWindow);
+    if (key && IS_TIMESTAMP_TYPE(key->node.resType.type)) {
+      pFunc->node.resType.precision = key->node.resType.precision;
+    }
+  }
   return TSDB_CODE_SUCCESS;
 }
 
@@ -8886,6 +8978,12 @@ static int32_t rewriteQdurationFunc(STranslateContext* pCxt, SNode** pNode) {
   return rewriteQueryTimeFunc(pCxt, (int64_t)((uint64_t)range.ekey - (uint64_t)range.skey + 1), pNode);
 }
 
+static bool isJoinInterval(const SSelectStmt* select) {
+  return select->pFromTable && select->pWindow &&
+         nodeType(select->pFromTable) == QUERY_NODE_JOIN_TABLE &&
+         nodeType(select->pWindow) == QUERY_NODE_INTERVAL_WINDOW;
+}
+
 static int32_t rewriteClientPseudoColumnFunc(STranslateContext* pCxt, SNode** pNode) {
   if (NULL == pCxt->pCurrStmt || QUERY_NODE_SELECT_STMT != nodeType(pCxt->pCurrStmt) ||
       pCxt->currClause <= SQL_CLAUSE_WHERE) {
@@ -8897,9 +8995,20 @@ static int32_t rewriteClientPseudoColumnFunc(STranslateContext* pCxt, SNode** pN
   }
   switch (((SFunctionNode*)*pNode)->funcType) {
     case FUNCTION_TYPE_QSTART:
-      return rewriteQstartFunc(pCxt, pNode);
-    case FUNCTION_TYPE_QEND:
-      return rewriteQendFunc(pCxt, pNode);
+    case FUNCTION_TYPE_QEND: {
+      bool start = ((SFunctionNode*)*pNode)->funcType == FUNCTION_TYPE_QSTART;
+      PAR_ERR_RET(start ? rewriteQstartFunc(pCxt, pNode)
+                        : rewriteQendFunc(pCxt, pNode));
+      // Literal translation defaults to the statement precision.
+      SSelectStmt* select = (SSelectStmt*)pCxt->pCurrStmt;
+      if (isJoinInterval(select)) {
+        SColumnNode* key = getWindowTimestampColumn(select->pWindow);
+        if (key && IS_TIMESTAMP_TYPE(key->node.resType.type)) {
+          ((SExprNode*)*pNode)->resType.precision = key->node.resType.precision;
+        }
+      }
+      return TSDB_CODE_SUCCESS;
+    }
     case FUNCTION_TYPE_QDURATION:
       return rewriteQdurationFunc(pCxt, pNode);
     default:
@@ -11746,7 +11855,7 @@ static int32_t setVSuperTableRefScanVgroupList(STranslateContext* pCxt, SName* p
   QUERY_CHECK_NULL(vgroupList, code, lino, _return, terrno);
 
   SArray* pVStbRefs = NULL;
-  code = getTranslationVstRefs(pCxt, pName, &pVStbRefs);
+  code = lookupVstRefs(pCxt, pName, &pVStbRefs, true);
   // Some callers reserve metadata slots without filling them (e.g. statement preparation).
   if (TSDB_CODE_PAR_TABLE_NOT_EXIST == code) {
     pVStbRefs = NULL;
@@ -13146,7 +13255,7 @@ static int32_t collectVStbExternalSourceList(STranslateContext* pCxt, SName* pNa
   SSHashObj* sourceNameHash = NULL;
 
   SArray* pVStbRefs = NULL;
-  code = getTranslationVstRefs(pCxt, pName, &pVStbRefs);
+  code = lookupVstRefs(pCxt, pName, &pVStbRefs, true);
   if (TSDB_CODE_PAR_TABLE_NOT_EXIST == code) {
     pVStbRefs = NULL;
     code = TSDB_CODE_SUCCESS;
@@ -13276,7 +13385,7 @@ static int32_t translateVirtualSuperTable(STranslateContext* pCxt, SNode** pTabl
   // Synthesize tagRef for super table from catalog-collected tag ref info
   if (pVTable->pMeta->tagRef == NULL || pVTable->pMeta->numOfTagRefs == 0) {
     SArray* pVStbRefs = NULL;
-    code = getTranslationVstRefs(pCxt, pName, &pVStbRefs);
+    code = lookupVstRefs(pCxt, pName, &pVStbRefs, true);
     if (code == TSDB_CODE_SUCCESS && pVStbRefs && taosArrayGetSize(pVStbRefs) > 0) {
       SVStbRefDbsRsp* pRsp = taosArrayGet(pVStbRefs, 0);
       if (pRsp && pRsp->numOfTagRefs > 0 && pRsp->pTagRefCols) {
@@ -13925,8 +14034,11 @@ _return:
   return code;
 }
 
-static int32_t validateExternalColRefCurrentMeta(STranslateContext* pCxt, const STableMeta* pMeta,
-                                                 const SColRef* pColRef, SExtTableNode* pExtNode) {
+static int32_t validateExternalColRefCurrentMeta(STranslateContext* pCxt,
+                                                 const STableMeta* pMeta,
+                                                 const SColRef* pColRef,
+                                                 SExtTableNode* pExtNode,
+                                                 int8_t hostPrecision) {
   int32_t code = TSDB_CODE_SUCCESS;
 
   if (pExtNode == NULL || pExtNode->pExtMeta == NULL) {
@@ -13997,20 +14109,18 @@ static int32_t validateExternalColRefCurrentMeta(STranslateContext* pCxt, const 
   PAR_ERR_JRET(nodesValidateExternalFilterCurrentMetaEx(
       sourceType, pExtNode->pExtMeta, pColRef->filterCondJson, pColRef->filterCondLen, pCxt->pParseCxt->timezone,
       pCxt->pParseCxt->charsetCxt, pCxt->msgBuf.buf, pCxt->msgBuf.len, &tsPrimaryKeyIndex, &binding));
-  if (isRelationalSource) {
-    if (tsPrimaryKeyIndex < 0 || tsPrimaryKeyIndex >= pExtNode->pExtMeta->numOfCols) {
-      PAR_ERR_JRET(TSDB_CODE_EXT_SCHEMA_CHANGED);
-    }
-    const SExtColumnDef* pTsPk = &pExtNode->pExtMeta->pCols[tsPrimaryKeyIndex];
-    if (extTimestampTypePrecision(sourceType, pTsPk->extTypeName, pExtNode->pExtMeta->tsPrecision) >
-        pMeta->tableInfo.precision) {
-      PAR_ERR_JRET(
-          generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_EXT_SCHEMA_CHANGED,
-                                  "virtual table precision cannot be lower than referenced external table precision"));
-    }
-    // The shared object node retains its catalog primary time column. Each
-    // REFERENCE scan selects its own time column after cloning this node.
+  if (tsPrimaryKeyIndex < 0 ||
+      tsPrimaryKeyIndex >= pExtNode->pExtMeta->numOfCols) {
+    PAR_ERR_JRET(TSDB_CODE_EXT_SCHEMA_CHANGED);
   }
+  // The shared table node may be used by several distinct REFERENCE axes.
+  const SExtColumnDef* axis = &pExtNode->pExtMeta->pCols[tsPrimaryKeyIndex];
+  int8_t src = extTimestampTypePrecision(sourceType, axis->extTypeName,
+                                         pExtNode->pExtMeta->tsPrecision);
+  PAR_ERR_JRET(checkRefTimePrecision(pCxt, pColRef->refDbName,
+                                     pColRef->refTableName, axis->colName,
+                                     src, hostPrecision,
+                                     TSDB_CODE_EXT_SCHEMA_CHANGED));
 
 _return:
   return code;
@@ -14090,6 +14200,14 @@ static int32_t translateVirtualNormalChildTable(STranslateContext* pCxt, SNode**
           PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_REAL_TABLE, (SNode**)&pRTNode));
           setTableNameByColRef(pRTNode, &pMeta->colRef[i]);
           code = translateTable(pCxt, (SNode**)&pRTNode, false);
+          if (!code) {
+            const SColRef* ref = &pMeta->colRef[i];
+            code = checkRefTimePrecision(pCxt, ref->refDbName,
+                                         ref->refTableName, ref->refColName,
+                                         pRTNode->table.precision,
+                                         pMeta->tableInfo.precision,
+                                         TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+          }
           if (TSDB_CODE_SUCCESS != code) {
             vtbRefSetSrcTableErrMsg(pCxt, code, &pMeta->colRef[i], pVTable->table.dbName, pVTable->table.tableName);
             pCxt->refTable = false;
@@ -14268,8 +14386,24 @@ static int32_t validateUsedExternalColRef(STranslateContext* pCxt, SVirtualTable
 
   SExtTableNode* pExtTable = NULL;
   PAR_ERR_RET(ensureExternalRefTable(pCxt, pVTable, pColRef, &pExtTable));
-  PAR_ERR_RET(validateExternalColRefCurrentMeta(pCxt, pVTable->pMeta, pColRef, pExtTable));
-  return TSDB_CODE_SUCCESS;
+  int8_t precision = pVTable->pMeta->tableInfo.precision;
+  SName name = {0};
+  toName(pCxt->pParseCxt->acctId, pVTable->table.dbName,
+         pVTable->table.tableName, &name);
+  SArray* refs = NULL;
+  PAR_ERR_RET(getTranslationVstRefs(pCxt, &name, &refs));
+  if (taosArrayGetSize(refs)) {
+    const SVStbRefDbsRsp* rsp = taosArrayGet(refs, 0);
+    for (int32_t i = 0; i < rsp->numOfColRefs; ++i) {
+      const SRefColInfo* ref = &rsp->pColRefCols[i];
+      if (ref->colId == colId && ref->leafPrecision) {
+        precision = ref->leafPrecision - 1;
+        break;
+      }
+    }
+  }
+  return validateExternalColRefCurrentMeta(pCxt, pVTable->pMeta, pColRef,
+                                           pExtTable, precision);
 }
 
 static int32_t validateUsedExternalColRefs(STranslateContext* pCxt, SSelectStmt* pSelect) {
@@ -15100,6 +15234,19 @@ static int32_t translateRealTable(STranslateContext* pCxt, SNode** pTable, bool 
     PAR_ERR_JRET(translateAudit(pCxt, pRealTable, &name));
 #endif
     PAR_ERR_JRET(setTableVgroupList(pCxt, &name, pRealTable));
+
+    if (!pCxt->refTable && pRealTable->placeholderType != SP_PARTITION_ROWS &&
+        (isVirtualTable(pRealTable->pMeta) ||
+         isVirtualSTable(pRealTable->pMeta))) {
+      code = checkVtableRefPrecision(pCxt, &name, pRealTable->pMeta);
+      if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST &&
+          isVirtualTable(pRealTable->pMeta) &&
+          !inStreamTriggerClause(pCxt) && !inStreamCalcClause(pCxt)) {
+        // Direct translation below names the missing table at the failing hop.
+        code = TSDB_CODE_SUCCESS;
+      }
+      PAR_ERR_JRET(code);
+    }
 
     // create stream trigger's plan will treat virtual table as real table
     if (pRealTable->placeholderType != SP_PARTITION_ROWS && !inStreamTriggerClause(pCxt) &&
@@ -18842,7 +18989,105 @@ static int32_t translateGroupBy(STranslateContext* pCxt, SSelectStmt* pSelect) {
   return code;
 }
 
-static int32_t getTimeRange(SNode** pPrimaryKeyCond, STimeWindow* pTimeRange, bool* pIsStrict) {
+static bool isRangeTimeColumn(SNode* pNode, bool primaryOnly);
+
+typedef struct SWindowRangeKey {
+  SNode*     key;
+  SNodeList* peers;
+  int32_t    code;
+} SWindowRangeKey;
+
+static bool isWindowRangeKey(const SWindowRangeKey* range, SNode* col) {
+  if (nodesEqualNode(range->key, col)) return true;
+  SNode* peer = NULL;
+  FOREACH(peer, range->peers) {
+    if (nodesEqualNode(peer, col)) return true;
+  }
+  return false;
+}
+
+// Only mandatory equalities between unmodified timestamps imply a common
+// time axis. Equal buckets and temporal matches can span different times.
+static EDealRes collectWindowRangeKeys(SNode* node, void* context) {
+  if (nodeType(node) == QUERY_NODE_JOIN_TABLE) {
+    SJoinTableNode* join = (SJoinTableNode*)node;
+    return IS_ASOF_JOIN(join->subType) || IS_WINDOW_JOIN(join->subType)
+               ? DEAL_RES_IGNORE_CHILD
+               : DEAL_RES_CONTINUE;
+  }
+  if (nodeType(node) == QUERY_NODE_LOGIC_CONDITION) {
+    return ((SLogicConditionNode*)node)->condType == LOGIC_COND_TYPE_AND
+               ? DEAL_RES_CONTINUE
+               : DEAL_RES_IGNORE_CHILD;
+  }
+  if (nodeType(node) != QUERY_NODE_OPERATOR) return DEAL_RES_IGNORE_CHILD;
+  SOperatorNode* op = (SOperatorNode*)node;
+  if (op->opType != OP_TYPE_EQUAL || !isRangeTimeColumn(op->pLeft, true) ||
+      !isRangeTimeColumn(op->pRight, true)) {
+    return DEAL_RES_IGNORE_CHILD;
+  }
+  SWindowRangeKey* range = context;
+  bool left = isWindowRangeKey(range, op->pLeft);
+  if (left != isWindowRangeKey(range, op->pRight)) {
+    SNode* peer = left ? op->pRight : op->pLeft;
+    range->code = nodesListMakeAppend(&range->peers, peer);
+    if (range->code != TSDB_CODE_SUCCESS) return DEAL_RES_ERROR;
+  }
+  return DEAL_RES_IGNORE_CHILD;
+}
+
+// The partitioner uses the primary column ID to identify time bounds.
+// Mark unrelated timestamps as ordinary columns only on its private copy.
+static EDealRes markWindowRangeColumns(SNode* node, void* context) {
+  if (nodeType(node) == QUERY_NODE_COLUMN) {
+    SColumnNode* col = (SColumnNode*)node;
+    if (col->colId == PRIMARYKEY_TIMESTAMP_COL_ID &&
+        !isWindowRangeKey(context, node)) {
+      col->isPrimTs = false;
+      col->colId = 0;
+    }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+// Only the range copy belongs to the window. The scan keeps its original
+// column and integer literals are ticks of that column.
+static EDealRes bindWindowRangeKey(SNode* node, void* context) {
+  if (nodeType(node) != QUERY_NODE_OPERATOR) return DEAL_RES_CONTINUE;
+  SOperatorNode* op = (SOperatorNode*)node;
+  if (op->opType < OP_TYPE_GREATER_THAN || op->opType > OP_TYPE_EQUAL ||
+      !op->pLeft || !op->pRight) {
+    return DEAL_RES_IGNORE_CHILD;
+  }
+  bool left = nodeType(op->pLeft) == QUERY_NODE_COLUMN;
+  SNode** col = left ? &op->pLeft : &op->pRight;
+  SExprNode* value = (SExprNode*)(left ? op->pRight : op->pLeft);
+  SWindowRangeKey* range = context;
+  if (nodeType(*col) != QUERY_NODE_COLUMN ||
+      nodeType(value) == QUERY_NODE_COLUMN ||
+      nodesEqualNode(*col, range->key)) {
+    return DEAL_RES_IGNORE_CHILD;
+  }
+  SDataType source = ((SExprNode*)*col)->resType;
+  if (!IS_TIMESTAMP_TYPE(source.type)) return DEAL_RES_IGNORE_CHILD;
+  if (nodeType(value) == QUERY_NODE_VALUE &&
+      IS_INTEGER_TYPE(value->resType.type)) {
+    value->resType = source;
+  }
+  if (!IS_TIMESTAMP_TYPE(value->resType.type)) return DEAL_RES_IGNORE_CHILD;
+  SNode* key = NULL;
+  range->code = nodesCloneNode(range->key, &key);
+  if (range->code != TSDB_CODE_SUCCESS) return DEAL_RES_ERROR;
+  nodesDestroyNode(*col);
+  *col = key;
+  if (value->resType.precision != ((SExprNode*)key)->resType.precision) {
+    op->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+  }
+  return DEAL_RES_IGNORE_CHILD;
+}
+
+static int32_t getTimeRange(SNode** pPrimaryKeyCond, STimeWindow* pTimeRange,
+                            bool* pIsStrict, SNode* windowKey) {
   SNode*  pNew = NULL;
   int32_t code = scalarCalculateConstants(*pPrimaryKeyCond, &pNew);
   if (TSDB_CODE_SUCCESS == code) {
@@ -18850,6 +19095,11 @@ static int32_t getTimeRange(SNode** pPrimaryKeyCond, STimeWindow* pTimeRange, bo
     if (nodeType(pNew) == QUERY_NODE_VALUE) {
       TAOS_SET_OBJ_ALIGNED(pTimeRange, TSWINDOW_INITIALIZER);
     } else {
+      if (windowKey) {
+        SWindowRangeKey range = {.key = windowKey};
+        nodesWalkExpr(pNew, bindWindowRangeKey, &range);
+        PAR_ERR_RET(range.code);
+      }
       code = filterGetTimeRange(*pPrimaryKeyCond, pTimeRange, pIsStrict, NULL);
     }
   }
@@ -18900,12 +19150,14 @@ static EDealRes conditionOnlyPhAndConstImpl(SNode* pNode, void* pContext) {
 }
 
 typedef struct SFilterExtractTsContext {
+  const SWindowRangeKey* windowRange;
   SNodeList*  pStart;
   SNodeList*  pEnd;
   bool        onlyTsConst;
   bool        alignedInput;
   bool        inheritedInput;
   const char* pCacheTableAlias;
+  char        rangeAlias[TSDB_TABLE_NAME_LEN];
 } SFilterExtractTsContext;
 
 static bool filterExtractTsNeedCollect(SNode* pLeft, SNode* pRight, SFilterExtractTsContext* pCxt) {
@@ -18915,6 +19167,9 @@ static bool filterExtractTsNeedCollect(SNode* pLeft, SNode* pRight, SFilterExtra
     // primary timestamp. Its synthetic column has no storage column type.
     bool primary = pCxt->inheritedInput ? pCol->isPrimTs && !pCol->isAlignOut : pCol->colType == COLUMN_TYPE_COLUMN;
     if (!primary || pCol->colId != PRIMARYKEY_TIMESTAMP_COL_ID) {
+      return false;
+    }
+    if (pCxt->windowRange && !isWindowRangeKey(pCxt->windowRange, pLeft)) {
       return false;
     }
 
@@ -18927,6 +19182,12 @@ static bool filterExtractTsNeedCollect(SNode* pLeft, SNode* pRight, SFilterExtra
       return false;
     }
     if (cxt.onlyPhAndConst && cxt.hasPhOrConst && (((SExprNode*)pRight)->resType.type == TSDB_DATA_TYPE_TIMESTAMP)) {
+      // A scan range has one time key. Keep predicates on the other
+      // JOIN inputs in WHERE, where each column retains its precision.
+      if (pCxt->rangeAlias[0]) {
+        return strcmp(pCxt->rangeAlias, pCol->tableAlias) == 0;
+      }
+      tstrncpy(pCxt->rangeAlias, pCol->tableAlias, sizeof(pCxt->rangeAlias));
       return true;
     } else {
       return false;
@@ -19050,11 +19311,16 @@ static bool tsRangeSameToWindowRange(SNode* pCond, bool start, bool equal) {
     pOperator = (SOperatorNode*)pCond;
   }
 
-  if (!pOperator->pRight || nodeType(pOperator->pRight) != QUERY_NODE_FUNCTION) {
+  if ((pOperator->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) ||
+      !pOperator->pRight ||
+      nodeType(pOperator->pRight) != QUERY_NODE_FUNCTION) {
     return false;
   }
 
   SFunctionNode* pFunc = (SFunctionNode*)pOperator->pRight;
+
+  // A named layer has an extra argument and may refer to a parent window.
+  if (LIST_LENGTH(pFunc->pParameterList) != 1) return false;
 
   if (start) {
     if (pFunc->funcType != FUNCTION_TYPE_TWSTART) {
@@ -19104,8 +19370,10 @@ _return:
 
 static bool streamQueryHasTimeAlign(const SNode* pQuery);
 
-static int32_t getQueryTimeRange(STranslateContext* pCxt, SNode** pWhere, STimeWindow* pTimeRange,
-                                 SNode** pTimeRangeExpr, SNode* pFromTable) {
+static int32_t getQueryTimeRange(STranslateContext* pCxt, SNode** pWhere,
+                                 STimeWindow* pTimeRange,
+                                 SNode** pTimeRangeExpr, SNode* pFromTable,
+                                 SNode* windowKey) {
   if (NULL == *pWhere) {
     TAOS_SET_OBJ_ALIGNED(pTimeRange, TSWINDOW_INITIALIZER);
     return TSDB_CODE_SUCCESS;
@@ -19114,9 +19382,20 @@ static int32_t getQueryTimeRange(STranslateContext* pCxt, SNode** pWhere, STimeW
   SNode*  pCond = NULL;
   SNode*  pPrimaryKeyCond = NULL;
   int32_t code = TSDB_CODE_SUCCESS;
+  SWindowRangeKey range = {.key = windowKey};
   PAR_ERR_JRET(nodesCloneNode(*pWhere, &pCond));
 
   SFilterExtractTsContext extractCxt = {.onlyTsConst = true};
+  if (windowKey) {
+    // Equality chains may be presented in either direction in a nested JOIN.
+    int32_t count = 0;
+    do {
+      count = LIST_LENGTH(range.peers);
+      nodesWalkExpr(pFromTable, collectWindowRangeKeys, &range);
+      PAR_ERR_JRET(range.code);
+    } while (count != LIST_LENGTH(range.peers));
+    extractCxt.windowRange = &range;
+  }
   bool                    extractJoinCond = true;
   bool                    keepJoinWhere = false;
   if (nodeType(pFromTable) == QUERY_NODE_JOIN_TABLE) {
@@ -19127,12 +19406,12 @@ static int32_t getQueryTimeRange(STranslateContext* pCxt, SNode** pWhere, STimeW
       extractJoinCond = false;
     }
     const SNode* pInputs[] = {pJoinTable->pLeft, pJoinTable->pRight};
+    keepJoinWhere = pJoinTable->joinType != JOIN_TYPE_INNER;
     for (int32_t i = 0; i < 2; ++i) {
+      keepJoinWhere |= nodeType(pInputs[i]) == QUERY_NODE_TEMP_TABLE;
       if (QUERY_NODE_REAL_TABLE == nodeType(pInputs[i]) &&
           SP_PARTITION_ROWS == ((const SRealTableNode*)pInputs[i])->placeholderType) {
         extractCxt.pCacheTableAlias = ((const SRealTableNode*)pInputs[i])->table.tableAlias;
-        keepJoinWhere = JOIN_TYPE_INNER != pJoinTable->joinType ||
-                        QUERY_NODE_TEMP_TABLE == nodeType(pInputs[1 - i]);
       }
     }
   }
@@ -19158,16 +19437,19 @@ static int32_t getQueryTimeRange(STranslateContext* pCxt, SNode** pWhere, STimeW
     }
   }
 
+  if (windowKey) nodesWalkExpr(pCond, markWindowRangeColumns, &range);
   PAR_ERR_JRET(filterPartitionCond(&pCond, &pPrimaryKeyCond, NULL, NULL, NULL));
 
   if (NULL != pPrimaryKeyCond) {
     bool isStrict = false;
-    PAR_ERR_JRET(getTimeRange(&pPrimaryKeyCond, pTimeRange, &isStrict));
+    PAR_ERR_JRET(getTimeRange(&pPrimaryKeyCond, pTimeRange, &isStrict,
+                              windowKey));
   } else {
     TAOS_SET_OBJ_ALIGNED(pTimeRange, TSWINDOW_INITIALIZER);
   }
 
 _return:
+  nodesClearList(range.peers);
   nodesDestroyNode(pCond);
   nodesDestroyNode(pPrimaryKeyCond);
   return code;
@@ -19325,15 +19607,30 @@ static int32_t translateFill(STranslateContext* pCxt, SSelectStmt* pSelect, SInt
   }
 
   SFillNode* pFill = (SFillNode*)pInterval->pFill;
+  SExprNode* key = (SExprNode*)pInterval->pCol;
 
+  // The interval's hidden FILL expression is visited before its time key.
+  if (pFill->pWStartTs) {
+    ((SExprNode*)pFill->pWStartTs)->resType.precision = key->resType.precision;
+  }
+  PAR_ERR_RET(alignTimestampDuration(pCxt, key, pFill->pSurroundingTime));
   pFill->timeRange = pSelect->timeRange;
   PAR_ERR_RET(nodesCloneNode(pSelect->pTimeRange, &pFill->pTimeRange));
+  if (pFill->pTimeRange && isJoinInterval(pSelect)) {
+    STimeRangeNode* expr = (STimeRangeNode*)pFill->pTimeRange;
+    SWindowRangeKey range = {.key = pInterval->pCol};
+    nodesWalkExpr(expr->pStart, bindWindowRangeKey, &range);
+    PAR_ERR_RET(range.code);
+    nodesWalkExpr(expr->pEnd, bindWindowRangeKey, &range);
+    PAR_ERR_RET(range.code);
+  }
   PAR_ERR_RET(translateSurroundingTime(pCxt, pFill->pSurroundingTime));
   // COUNT is identified after translateSelectList(), so validate unbounded
   // FILL(NEAR) there after its dedicated error rule has run.
   bool allowNoTimeRange = allowFillWithoutTimeRange(pSelect) || FILL_MODE_NEAR == pFill->mode;
   pSelect->deferredFillAllowNoTimeRange = allowNoTimeRange;
-  return checkFill(pCxt, pFill, (SValueNode*)pInterval->pInterval, false, allowNoTimeRange, pSelect->precision,
+  return checkFill(pCxt, pFill, (SValueNode*)pInterval->pInterval, false,
+                   allowNoTimeRange, key->resType.precision,
                    pSelect->timeRangeParamDependent);
 }
 
@@ -19750,6 +20047,18 @@ static int32_t translateIntervalWindow(STranslateContext* pCxt, SSelectStmt* pSe
   SIntervalWindowNode* pInterval = (SIntervalWindowNode*)pSelect->pWindow;
   int32_t              code = TSDB_CODE_SUCCESS;
 
+  // Reparse literals against the resolved key, preserving sub-tick offsets
+  // that were rounded to zero at the coarser JOIN precision.
+  SExprNode* key = (SExprNode*)pInterval->pCol;
+  PAR_ERR_RET(alignTimestampDuration(pCxt, key, pInterval->pInterval));
+  PAR_ERR_RET(alignTimestampDuration(pCxt, key, pInterval->pOffset));
+  PAR_ERR_RET(alignTimestampDuration(pCxt, key, pInterval->pSliding));
+  PAR_ERR_RET(alignTimestampDuration(pCxt, key, pInterval->pSOffset));
+  if (isJoinInterval(pSelect)) {
+    PAR_ERR_RET(getQueryTimeRange(pCxt, &pSelect->pWhere, &pSelect->timeRange,
+                                  &pSelect->pTimeRange, pSelect->pFromTable,
+                                  pInterval->pCol));
+  }
   pInterval->timeRange = pSelect->timeRange;
   if (!pSelect->timeRangeParamDependent) {
     tryCalcIntervalAutoOffset(pInterval);
@@ -20229,6 +20538,12 @@ static int32_t checkTrueForLimit(STranslateContext* pCxt, SNode* pNode) {
   }
 
   if (pTrueForDuration != NULL) {
+    if (isSelectStmt(pCxt->pCurrStmt)) {
+      SSelectStmt* select = (SSelectStmt*)pCxt->pCurrStmt;
+      SColumnNode* key = getWindowTimestampColumn(select->pWindow);
+      PAR_ERR_RET(alignTimestampDuration(pCxt, (SExprNode*)key,
+                                         (SNode*)pTrueForDuration));
+    }
     if (pTrueForDuration->datum.i < 0) {
       return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_TRUE_FOR_NEGATIVE);
     }
@@ -20702,9 +21017,9 @@ static bool sessionWindowOrderedByWindowCol(SSessionWindowNode* pSession, SNode*
 }
 
 static int32_t translateSessionWindow(STranslateContext* pCxt, SSelectStmt* pSelect) {
+  SSessionWindowNode* pSession = (SSessionWindowNode*)pSelect->pWindow;
   if (QUERY_NODE_TEMP_TABLE == nodeType(pSelect->pFromTable)) {
     SNode* pSubquery = ((STempTableNode*)pSelect->pFromTable)->pSubquery;
-    SSessionWindowNode* pSession = (SSessionWindowNode*)pSelect->pWindow;
     SNodeList* pOrderByList = getOrderByList(pSubquery);
     if (NULL != pOrderByList && pOrderByList->length > 0) {
       if (!sessionWindowOrderedByWindowCol(pSession, pSubquery, pSelect->pPartitionByList) &&
@@ -20717,7 +21032,9 @@ static int32_t translateSessionWindow(STranslateContext* pCxt, SSelectStmt* pSel
                                      "SESSION requires valid time series input");
     }
   }
-  return checkSessionWindow(pCxt, (SSessionWindowNode*)pSelect->pWindow);
+  PAR_ERR_RET(alignTimestampDuration(pCxt, (SExprNode*)pSession->pCol,
+                                     (SNode*)pSession->pGap));
+  return checkSessionWindow(pCxt, pSession);
 }
 
 static EDealRes collectWindowsPseudocolumns(SNode* pNode, void* pContext) {
@@ -21310,7 +21627,8 @@ static int32_t translateInterpFill(STranslateContext* pCxt, SSelectStmt* pSelect
     code = translateExpr(pCxt, (SNode**)&pFill);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = getQueryTimeRange(pCxt, &pSelect->pRange, &pFill->timeRange, &pFill->pTimeRange, pSelect->pFromTable);
+    code = getQueryTimeRange(pCxt, &pSelect->pRange, &pFill->timeRange,
+                             &pFill->pTimeRange, pSelect->pFromTable, NULL);
   }
   // For degraded timeline interp, RANGE clause has a non-primary timestamp col.
   // getQueryTimeRange returns TSWINDOW_INITIALIZER since filterPartitionCond won't
@@ -21321,7 +21639,8 @@ static int32_t translateInterpFill(STranslateContext* pCxt, SSelectStmt* pSelect
       code = nodesCloneNode(pSelect->pRange, &pCondCopy);
       if (TSDB_CODE_SUCCESS == code && NULL != pCondCopy) {
         bool isStrict = false;
-        int32_t rc = getTimeRange(&pCondCopy, &pFill->timeRange, &isStrict);
+        int32_t rc = getTimeRange(&pCondCopy, &pFill->timeRange, &isStrict,
+                                  NULL);
         nodesDestroyNode(pCondCopy);
         if (TSDB_CODE_SUCCESS != rc) {
           TAOS_SET_OBJ_ALIGNED(&pFill->timeRange, TSWINDOW_INITIALIZER);
@@ -22018,8 +22337,13 @@ static int32_t translateWhere(STranslateContext* pCxt, SSelectStmt* pSelect) {
   }
   PAR_ERR_RET(translateExpr(pCxt, &pSelect->pWhere));
   pSelect->timeRangeParamDependent = queryTimeRangeDependsOnParam(pSelect->pWhere, true);
-  PAR_ERR_RET(
-      getQueryTimeRange(pCxt, &pSelect->pWhere, &pSelect->timeRange, &pSelect->pTimeRange, pSelect->pFromTable));
+  // JOIN bounds can use a different unit on each side. Wait for INTERVAL
+  // to resolve its implicit timestamp before intersecting those bounds.
+  if (!isJoinInterval(pSelect)) {
+    PAR_ERR_RET(getQueryTimeRange(pCxt, &pSelect->pWhere, &pSelect->timeRange,
+                                  &pSelect->pTimeRange, pSelect->pFromTable,
+                                  NULL));
+  }
   if (pSelect->pWhere != NULL && pCxt->pParseCxt->topicQuery == false) {
     PAR_ERR_RET(setTableVgroupsFromEqualTbnameCond(pCxt, pSelect));
   }
@@ -24165,7 +24489,8 @@ static int32_t partitionDeleteWhere(STranslateContext* pCxt, SDeleteStmt* pDelet
   if (TSDB_CODE_SUCCESS == code) {
     bool isStrict = false;
     if (NULL != pPrimaryKeyCond) {
-      code = getTimeRange(&pPrimaryKeyCond, &pDelete->timeRange, &isStrict);
+      code = getTimeRange(&pPrimaryKeyCond, &pDelete->timeRange, &isStrict,
+                          NULL);
       if (TSDB_CODE_SUCCESS == code && !isStrict) {
         code = generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_DELETE_WHERE);
       }
@@ -24278,6 +24603,18 @@ static int32_t addOrderByPrimaryKeyToQuery(STranslateContext* pCxt, SNode* pPrim
   return addOrderByPrimaryKeyToQueryImpl(pCxt, pPrimaryKeyExpr, &((SSetOperator*)pStmt)->pOrderByList);
 }
 
+static int32_t checkWriteTimePrecision(STranslateContext* ctx, int8_t src,
+                                       int8_t dst, const char* db,
+                                       const char* table, int32_t error) {
+  if (isTimePrecisionCompatible(src, dst, TS_PRECISION_EXACT)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  return generateSyntaxErrMsgExt(
+      &ctx->msgBuf, error,
+      "Primary timestamp precision %s must match %s.%s precision %s",
+      getPrecisionStr(src), db, table, getPrecisionStr(dst));
+}
+
 static int32_t translateInsertProject(STranslateContext* pCxt, SInsertStmt* pInsert) {
   SNodeList* pProjects = getProjectList(pInsert->pQuery);
   if (LIST_LENGTH(pInsert->pCols) != LIST_LENGTH(pProjects)) {
@@ -24298,19 +24635,23 @@ static int32_t translateInsertProject(STranslateContext* pCxt, SInsertStmt* pIns
     }
     SColumnNode* pCol = (SColumnNode*)pBoundCol;
     SExprNode*   pExpr = (SExprNode*)pProj;
+    if (pCol->colId == PRIMARYKEY_TIMESTAMP_COL_ID &&
+        IS_TIMESTAMP_TYPE(pExpr->resType.type)) {
+      STableNode* target = (STableNode*)pInsert->pTable;
+      PAR_ERR_RET(checkWriteTimePrecision(
+          pCxt, pExpr->resType.precision, pCol->node.resType.precision,
+          target->dbName, target->tableName, TSDB_CODE_TSC_INVALID_OPERATION));
+    }
     bool binaryBlobLiteral = nodeType(pProj) == QUERY_NODE_VALUE &&
                              nodesIsBinaryLiteralDatum((SValueNode*)pProj) &&
                              IS_STR_DATA_BLOB(pExpr->resType.type) && pCol->node.resType.type == pExpr->resType.type;
-    if (!dataTypeEqual(&pCol->node.resType, &pExpr->resType) && !binaryBlobLiteral) {
-      SNode*  pFunc = NULL;
-      int32_t code = TSDB_CODE_SUCCESS;
-      if (pCol->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
-          pExpr->resType.type == TSDB_DATA_TYPE_TIMESTAMP &&
-          pCol->node.resType.precision != pExpr->resType.precision) {
-        code = createTimestampScaleNode(pProj, (int8_t)pCol->node.resType.precision, &pFunc);
-      } else {
-        code = createCastFunc(pCxt, pProj, pCol->node.resType, &pFunc);
-      }
+    // TIMESTAMP columns keep their ticks, including non-key columns.
+    bool timestamp = IS_TIMESTAMP_TYPE(pCol->node.resType.type) &&
+                     IS_TIMESTAMP_TYPE(pExpr->resType.type);
+    if (!timestamp && !binaryBlobLiteral &&
+        !dataTypeEqual(&pCol->node.resType, &pExpr->resType)) {
+      SNode* pFunc = NULL;
+      int32_t code = createCastFunc(pCxt, pProj, pCol->node.resType, &pFunc);
       if (TSDB_CODE_SUCCESS != code) {
         return code;
       }
@@ -24319,12 +24660,7 @@ static int32_t translateInsertProject(STranslateContext* pCxt, SInsertStmt* pIns
     }
     snprintf(pExpr->aliasName, sizeof(pExpr->aliasName), "%s", pCol->colName);
     if (PRIMARYKEY_TIMESTAMP_COL_ID == pCol->colId) {
-      if (QUERY_NODE_FUNCTION == nodeType(pExpr) &&
-          strcmp(((SFunctionNode*)pExpr)->functionName, "__timestamp_scale") == 0) {
-        pPrimaryKeyExpr = nodesListGetNode(((SFunctionNode*)pExpr)->pParameterList, 0);
-      } else {
-        pPrimaryKeyExpr = (SNode*)pExpr;
-      }
+      pPrimaryKeyExpr = (SNode*)pExpr;
       numOfTargetPKs = pCol->numOfPKs;
     }
     if (pCol->isPk) ++numOfBoundPKs;
@@ -31280,14 +31616,16 @@ static int32_t createStreamCheckOutCols(STranslateContext* pCxt, SNodeList* pCol
       goto _return;
     }
 
-    if (pColDef->dataType.type == TSDB_DATA_TYPE_TIMESTAMP &&
-        pColDef->dataType.precision != pMeta->tableInfo.precision) {
-      code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
-                                       "Out table cols timestamp precision mismatch");
+    col_id_t colId = pMeta->schema[colIndex].colId;
+    if (colId == PRIMARYKEY_TIMESTAMP_COL_ID &&
+        !isTimePrecisionCompatible(pColDef->dataType.precision,
+                                   pMeta->tableInfo.precision,
+                                   TS_PRECISION_EXACT)) {
+      code = generateSyntaxErrMsgExt(&pCxt->msgBuf,
+                                     TSDB_CODE_STREAM_INVALID_OUT_TABLE,
+                                     "Primary timestamp precision mismatch");
       goto _return;
     }
-
-    col_id_t colId = pMeta->schema[colIndex].colId;
     if (taosArrayGetSize(*pcolCids) == 0 && colId != PRIMARYKEY_TIMESTAMP_COL_ID) {
       code = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
                                      "Out table first col must be primary timestamp column");
@@ -32202,7 +32540,10 @@ static void resolveStreamNestedProjectionRefs(SPhysiNode* pRoot, const SScanPhys
   }
 }
 
-static SColumnNode* getStreamWindowTimestampColumn(SNode* pWindow) {
+static SColumnNode* getWindowTimestampColumn(SNode* pWindow) {
+  if (pWindow == NULL) {
+    return NULL;
+  }
   switch (nodeType(pWindow)) {
     case QUERY_NODE_INTERVAL_WINDOW:
       return (SColumnNode*)((SIntervalWindowNode*)pWindow)->pCol;
@@ -32214,6 +32555,8 @@ static SColumnNode* getStreamWindowTimestampColumn(SNode* pWindow) {
       return (SColumnNode*)((SCountWindowNode*)pWindow)->pCol;
     case QUERY_NODE_EVENT_WINDOW:
       return (SColumnNode*)((SEventWindowNode*)pWindow)->pCol;
+    case QUERY_NODE_ANOMALY_WINDOW:
+      return (SColumnNode*)((SAnomalyWindowNode*)pWindow)->pCol;
     default:
       return NULL;
   }
@@ -32472,7 +32815,7 @@ static int32_t createStreamReqBuildTriggerBuildPlan(STranslateContext* pCxt, SSe
   // above assigned to its clone in pTriggerCols, so match on that.
   if (pNested == NULL && nodeType(pScanNode) == QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN &&
       pReq->triTsSlotId != -1) {
-    SColumnNode* pWindowTsCol = getStreamWindowTimestampColumn(pTriggerWindow);
+    SColumnNode* pWindowTsCol = getWindowTimestampColumn(pTriggerWindow);
     int16_t      tsSlotId = (pWindowTsCol != NULL) ? pWindowTsCol->slotId : (int16_t)-1;
     int16_t      blockIdx = 0;
     bool         found = false;
@@ -32493,7 +32836,8 @@ static int32_t createStreamReqBuildTriggerBuildPlan(STranslateContext* pCxt, SSe
     SColumnNode* pTs = NULL;
     SNode*       pLayerNode = NULL;
     FOREACH(pLayerNode, pNested->pPlanAst->pLayers) {
-      pTs = getStreamWindowTimestampColumn(((SStreamWindowLayerNode*)pLayerNode)->pWindow);
+      SStreamWindowLayerNode* layer = (SStreamWindowLayerNode*)pLayerNode;
+      pTs = getWindowTimestampColumn(layer->pWindow);
       if (pTs != NULL) break;
     }
     if (pTs != NULL) pReq->triTsSlotId = pTs->slotId;
@@ -32666,10 +33010,13 @@ static void setStreamCalcColumnName(SExprNode* pExpr, SColumnDefNode* pColDef) {
   }
 }
 
-static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt, SCreateStreamStmt* pStmt,
-                                                SNodeList* pCalcProjection, SCMCreateStreamReq* pReq,
+static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt,
+                                                SCreateStreamStmt* pStmt,
+                                                int8_t precision,
+                                                SCMCreateStreamReq* pReq,
                                                 SNodeList** ppResultCols) {
   int32_t code = TSDB_CODE_SUCCESS;
+  SNodeList* pCalcProjection = getProjectList(pStmt->pQuery);
   SNode*  pNode = NULL;
   int32_t index = 0;
   bool    pColExists = false;
@@ -32698,16 +33045,20 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt, SCreate
   FOREACH(pNode, pCalcProjection) {
     SExprNode*      pExpr = (SExprNode*)pNode;
     SColumnDefNode* pColDef = NULL;
-    // TODO(smj) : maybe remove this, since this will be checked later
-    if (index == 0) {
-      if (pExpr->resType.type != TSDB_DATA_TYPE_TIMESTAMP) {
-        PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
-                                             "The first column of stream output must be timestamp"));
-      }
-    }
+    if (index >= bound) break;
 
-    if (index >= bound) {
-      break;
+    SDataType outputType = pExpr->resType;
+    if (index == 0) {
+      if (!IS_TIMESTAMP_TYPE(outputType.type)) {
+        PAR_ERR_JRET(generateSyntaxErrMsgExt(
+            &pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_OUT_TABLE,
+            "The first column of stream output must be timestamp"));
+      }
+      if (precision >= 0) {
+        PAR_ERR_JRET(checkWriteTimePrecision(
+            pCxt, outputType.precision, precision, pStmt->targetDbName,
+            pStmt->targetTabName, TSDB_CODE_STREAM_INVALID_OUT_TABLE));
+      }
     }
 
     if (ppResultCols != NULL) {
@@ -32715,7 +33066,7 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt, SCreate
       PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN_DEF, (SNode**)&pResult));
       // The parser preserves both explicit aliases and bare placeholder display names in userAlias.
       tstrncpy(pResult->colName, pExpr->userAlias, sizeof(pResult->colName));
-      pResult->dataType = getProjectionResultType(pExpr->resType);
+      pResult->dataType = getProjectionResultType(outputType);
       PAR_ERR_JRET(nodesListMakeStrictAppend(ppResultCols, (SNode*)pResult));
     }
 
@@ -32729,7 +33080,7 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt, SCreate
       setStreamCalcColumnName(pExpr, pColDef);
     }
 
-    pColDef->dataType = pExpr->resType;
+    pColDef->dataType = outputType;
 
     if (!pColExists) {
       code = nodesListMakeAppend(&pStmt->pCols, (SNode*)pColDef);
@@ -32779,12 +33130,12 @@ static EDealRes placeHolderNeedFill(SNode* pNode, void* pContext) {
   return DEAL_RES_CONTINUE;
 }
 
-static int32_t createStreamReqBuildForceOutput(STranslateContext* pCxt, SCreateStreamStmt* pStmt,
+static int32_t createStreamReqBuildForceOutput(SCreateStreamStmt* pStmt,
                                                SCMCreateStreamReq* pReq) {
   int32_t                code = TSDB_CODE_SUCCESS;
   SNode*                 pNode = NULL;
-  SValueNode*            pVal = NULL;
-  SNodeList*             pProjection = ((SSelectStmt*)pStmt->pQuery)->pProjectionList;
+  SNode*                 pTmp = NULL;
+  SNodeList*             pProjection = getProjectList(pStmt->pQuery);
   SStreamTriggerOptions* pOptions = (SStreamTriggerOptions*)((SStreamTriggerNode*)pStmt->pTrigger)->pOptions;
   bool                   forceOut = pOptions ? pOptions->forceOutput : false;
 
@@ -32797,36 +33148,35 @@ static int32_t createStreamReqBuildForceOutput(STranslateContext* pCxt, SCreateS
     PAR_ERR_JRET(terrno);
   }
 
-  int32_t index = 0;
   FOREACH(pNode, pProjection) {
     SStreamOutCol         pOutCol = {0};
     SStreamForceOutputCxt cxt = {.needFill = true};
+    pOutCol.type = ((SExprNode*)pNode)->resType;
     nodesWalkExpr(pNode, placeHolderNeedFill, &cxt);
-    if (cxt.needFill) {
-      PAR_ERR_JRET(nodesNodeToString(pNode, false, (char**)&pOutCol.expr, NULL));
-    } else {
-      if (index == 0) {
+    if (!cxt.needFill) {
+      if (taosArrayGetSize(pReq->forceOutCols) == 0) {
         taosArrayDestroyEx(pReq->forceOutCols, tFreeStreamOutCol);
         pReq->forceOutCols = NULL;
         return code;
       }
-      PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_VALUE, (SNode**)&pVal));
-      pVal->node.resType = ((SExprNode*)pNode)->resType;
-      pVal->isNull = true;
-      PAR_ERR_JRET(nodesNodeToString((SNode*)pVal, false, (char**)&pOutCol.expr, NULL));
-      nodesDestroyNode((SNode*)pVal);
+      PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_VALUE, &pTmp));
+      ((SValueNode*)pTmp)->node.resType = pOutCol.type;
+      ((SValueNode*)pTmp)->isNull = true;
     }
-    pOutCol.type = ((SExprNode*)pNode)->resType;
+    PAR_ERR_JRET(nodesNodeToString(pTmp ? pTmp : pNode, false,
+                                   (char**)&pOutCol.expr, NULL));
+    nodesDestroyNode(pTmp);
+    pTmp = NULL;
     if (NULL == taosArrayPush(pReq->forceOutCols, &pOutCol)) {
+      tFreeStreamOutCol(&pOutCol);
       PAR_ERR_JRET(terrno);
     }
-    index++;
   }
 
   return code;
 _return:
   parserError("createStreamReqBuildForceOutput failed, code:%d", code);
-  nodesDestroyNode((SNode*)pVal);
+  nodesDestroyNode(pTmp);
   return code;
 }
 
@@ -33672,7 +34022,7 @@ static int32_t fillStreamNestedLayerInput(const SStreamNestedWindowContext* pNes
   pSpec->input.pConditionSlotIds = taosArrayInit(0, sizeof(int16_t));
   if (pSpec->input.pConditionSlotIds == NULL) return terrno;
 
-  SColumnNode* pTs = getStreamWindowTimestampColumn(pWindow);
+  SColumnNode* pTs = getWindowTimestampColumn(pWindow);
   if (pTs == NULL) {
     if (nodeType(pWindow) != QUERY_NODE_PERIOD_WINDOW) return TSDB_CODE_PLAN_SLOT_NOT_FOUND;
   } else {
@@ -34689,56 +35039,6 @@ static int32_t wrapSetQuery(SNode** ppQuery, bool translated) {
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t scaleStreamOutput(SNode** query, uint8_t precision) {
-  SNodeList* projections = getProjectList(*query);
-  SNode* node;
-  FOREACH(node, projections) {
-    SExprNode* expr = (SExprNode*)node;
-    if (!IS_TIMESTAMP_TYPE(expr->resType.type) ||
-        expr->resType.precision == precision) {
-      continue;
-    }
-    if (nodeType(node) == QUERY_NODE_FUNCTION) {
-      SFunctionNode* pFunc = (SFunctionNode*)node;
-      int32_t type = pFunc->funcType;
-      if (type == FUNCTION_TYPE_TPREV_LOCALTIME ||
-          type == FUNCTION_TYPE_TNEXT_LOCALTIME) {
-        continue;
-      }
-      if (type == FUNCTION_TYPE_CAST) {
-        const SExprNode* pArg = (const SExprNode*)
-            nodesListGetNode(pFunc->pParameterList, 0);
-        if (pArg && IS_NUMERIC_TYPE(pArg->resType.type)) {
-          // Numeric casts already supply ticks in the destination unit.
-          expr->resType.precision = precision;
-          continue;
-        }
-      }
-    }
-    if (nodeType(*query) == QUERY_NODE_SET_OPERATOR) {
-      // Preserve UNION's comparison keys until its result reaches the sink.
-      PAR_ERR_RET(wrapSetQuery(query, true));
-      return scaleStreamOutput(query, precision);
-    }
-    SNode* scaled = NULL;
-    PAR_ERR_RET(createTimestampScaleNode(node, precision, &scaled));
-    SExprNode* output = (SExprNode*)scaled;
-    tstrncpy(output->aliasName, expr->aliasName, sizeof(output->aliasName));
-    tstrncpy(output->userAlias, expr->userAlias, sizeof(output->userAlias));
-    tstrncpy(output->srcTable, expr->srcTable, sizeof(output->srcTable));
-    output->asAlias = expr->asAlias;
-    output->asParam = expr->asParam;
-    output->asPosition = expr->asPosition;
-    output->joinSrc = expr->joinSrc;
-    output->hasNull = expr->hasNull;
-    output->projIdx = expr->projIdx;
-    output->relatedTo = expr->relatedTo;
-    output->bindExprID = expr->bindExprID;
-    REPLACE_NODE(scaled);
-  }
-  return TSDB_CODE_SUCCESS;
-}
-
 // Build calculate part in create stream request
 static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamStmt* pStmt, SNodeList* pTriggerPartition,
                                         SSelectStmt* pTriggerSelect, SNode* pTriggerWindow, bool isNestedWindow,
@@ -34748,7 +35048,7 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
   SPlanContext calcCxt = {0};
   SArray*     pScanPlanArray = NULL;
   SHashObj*   pDbs = NULL;
-  SNodeList*  pProjectionList = NULL;
+  int8_t      outputPrecision = -1;
 
   parserDebug("translate create stream req start build calculate part, streamId:%" PRId64, pReq->streamId);
 
@@ -34775,6 +35075,11 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
     PAR_ERR_JRET(wrapSetQuery(&pStmt->pQuery, false));
   }
   SNode* triggerTable = pTriggerSelect ? pTriggerSelect->pFromTable : NULL;
+  // Window bounds belong to the trigger, even for a different FROM table.
+  pCxt->streamInfo.hasEventTime =
+      triggerTable && pTriggerWindow &&
+      nodeType(pTriggerWindow) != QUERY_NODE_PERIOD_WINDOW;
+  pCxt->streamInfo.triggerPrecision = pReq->triggerPrec;
   PAR_ERR_JRET(translateStreamCalcQuery(pCxt, triggerTable, pStmt->pQuery,
                                         ppNotifyCond, pTriggerWindow,
                                         notifySetCols));
@@ -34802,13 +35107,11 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
   if (pStmt->targetDbName[0]) {
     SDbCfgInfo dbCfg = {0};
     PAR_ERR_JRET(getDBCfg(pCxt, pStmt->targetDbName, &dbCfg));
-    PAR_ERR_JRET(scaleStreamOutput(&pStmt->pQuery, dbCfg.precision));
+    outputPrecision = dbCfg.precision;
   }
-  pProjectionList = getProjectList(pStmt->pQuery);
-  PAR_ERR_JRET(createStreamReqSetDefaultOutCols(pCxt, pStmt, pProjectionList,
+  PAR_ERR_JRET(createStreamReqSetDefaultOutCols(pCxt, pStmt, outputPrecision,
                                                 pReq, ppResultCols));
-
-  PAR_ERR_JRET(createStreamReqBuildForceOutput(pCxt, pStmt, pReq));
+  PAR_ERR_JRET(createStreamReqBuildForceOutput(pStmt, pReq));
 
   calcCxt = (SPlanContext){
       .acctId = pCxt->pParseCxt->acctId,
@@ -34823,6 +35126,7 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
       .streamCxt.pTriggerTable = getStreamTriggerBaseNode(((SStreamTriggerNode*)pStmt->pTrigger)->pTrigerTable),
       .streamCxt.pTriggerPartitionList = pTriggerPartition,
       .streamCxt.triggerWinType = nodeType(pTriggerWindow),
+      .streamCxt.triggerPrecision = pReq->triggerPrec,
       .streamCxt.isNestedWindow = isNestedWindow,
       .streamCxt.calcScanPlanArray = pScanPlanArray,
       .streamCxt.triggerScanList = NULL,
@@ -45153,6 +45457,7 @@ static int32_t checkRefChainDepthAndCircular(STranslateContext* pCxt, const char
   tstrncpy(curDb, pRefDbName, TSDB_DB_NAME_LEN);
   tstrncpy(curTable, pRefTableName, TSDB_TABLE_NAME_LEN);
   tstrncpy(curCol, pRefColName, TSDB_COL_NAME_LEN);
+  int8_t hostPrecision = -1;
 
   for (int32_t depth = 1; depth <= TSDB_MAX_VTABLE_REF_DEPTH + 1; ++depth) {
     char    visitKey[TSDB_DB_NAME_LEN + TSDB_TABLE_NAME_LEN + 2];
@@ -45168,6 +45473,12 @@ static int32_t checkRefChainDepthAndCircular(STranslateContext* pCxt, const char
 
     code = getChainTableMeta(pCxt, curDb, curTable, &pMeta);
     if (TSDB_CODE_SUCCESS != code) goto _return;
+    if (!isTagRef && depth > 1) {
+      PAR_ERR_JRET(checkRefTimePrecision(
+          pCxt, curDb, curTable, curCol, pMeta->tableInfo.precision,
+          hostPrecision, TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE));
+    }
+    hostPrecision = pMeta->tableInfo.precision;
 
     if (pMeta->tableType != TSDB_VIRTUAL_NORMAL_TABLE && pMeta->tableType != TSDB_VIRTUAL_CHILD_TABLE) {
       break;
@@ -45197,6 +45508,17 @@ static int32_t checkRefChainDepthAndCircular(STranslateContext* pCxt, const char
     for (int32_t i = 0; refs && i < nRefs; ++i) {
       if (refs[i].hasRef && refs[i].id == colId) {
         if ('\0' != refs[i].refSourceName[0]) {
+          if (!isTagRef) {
+            SVirtualTableNode table = {.pMeta = pMeta};
+            SExtTableNode* ext = NULL;
+            code = ensureExternalRefTable(pCxt, &table, &refs[i], &ext);
+            if (!code) {
+              code = validateExternalColRefCurrentMeta(pCxt, pMeta, &refs[i],
+                                                        ext, hostPrecision);
+            }
+            nodesDestroyList(table.refTables);
+            PAR_ERR_JRET(code);
+          }
           found = false;
           break;
         }
@@ -45268,6 +45590,12 @@ static int32_t checkColRef(STranslateContext* pCxt, const char* pSrcDbName, cons
         &pCxt->msgBuf, TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE,
         "virtual table's column:\"%s\"'s type and reference column:\"%s\"'s type do not match", colName, pRefColName));
   }
+
+  PAR_ERR_JRET(checkRefTimePrecision(pCxt, pRefDbName, pRefTableName,
+                                     pRefColName,
+                                     pRefTableMeta->tableInfo.precision,
+                                     precision,
+                                     TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE));
 
   if (pRefTableMeta->tableType == TSDB_VIRTUAL_NORMAL_TABLE || pRefTableMeta->tableType == TSDB_VIRTUAL_CHILD_TABLE) {
     PAR_ERR_JRET(checkRefChainDepthAndCircular(pCxt, pSrcDbName, pSrcTableName, pRefDbName, pRefTableName, pRefColName, false));
@@ -45345,25 +45673,23 @@ static int32_t checkSeriesExtColRef(STranslateContext* pCxt, const char* sourceN
                                     refCol, sourceName, refDb, refTable));
   }
 
-  for (int32_t i = 0; i < pExtMeta->numOfCols; ++i) {
-    if (!pExtMeta->pCols[i].isPrimaryKey && !pExtMeta->pCols[i].isRemotePrimaryKey) {
-      continue;
-    }
-    int8_t sourcePrecision = extTimestampTypePrecision((EExtSourceType)pExtInfo->type,
-                                                       pExtMeta->pCols[i].extTypeName,
-                                                       pExtMeta->tsPrecision);
-    if (sourcePrecision > precision) {
-      PAR_ERR_JRET(generateSyntaxErrMsgExt(
-          &pCxt->msgBuf, TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE,
-          "virtual table precision cannot be lower than referenced external table precision"));
-    }
-    break;
-  }
+  int32_t tsIndex = -1;
+  PAR_ERR_JRET(nodesValidateExternalFilter(
+      srcType, pExtMeta, NULL, pCxt->pParseCxt->timezone,
+      pCxt->pParseCxt->charsetCxt, pCxt->msgBuf.buf, pCxt->msgBuf.len,
+      &tsIndex));
+  const SExtColumnDef* axis = &pExtMeta->pCols[tsIndex];
+  int8_t src = extTimestampTypePrecision(srcType, axis->extTypeName,
+                                         pExtMeta->tsPrecision);
+  PAR_ERR_JRET(checkRefTimePrecision(pCxt, refDb, refTable, axis->colName,
+                                     src, precision,
+                                     TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE));
 
   extConnectorFreeTableSchema(pExtMeta);
   freeExtSourceInfo(pExtInfo);
   return code;
 _return:
+  pCxt->pParseCxt->async = savedAsync;
   extConnectorFreeTableSchema(pExtMeta);
   freeExtSourceInfo(pExtInfo);
   parserError("%s failed, code: %d", __func__ , code);
@@ -45538,53 +45864,23 @@ static int32_t checkExternalColRefWithTime(STranslateContext* pCxt, const char* 
   // every non-timestamp primary-key column to be fixed by the stored
   // external-column filter; this call also converts the filter literals to the
   // remote column types, which the rendering depends on.
-  const SExtColumnDef* pTsPk = NULL;
-  if (EXT_SOURCE_MYSQL == sourceType || EXT_SOURCE_POSTGRESQL == sourceType ||
-      EXT_SOURCE_SQLSERVER == sourceType || EXT_SOURCE_ORACLE == sourceType) {
-    int32_t tsPrimaryKeyIndex = -1;
-    SExternalBindingContext binding = {
-        .bindingKind = timeColumn != NULL && timeColumn[0] != '\0' ? VTABLE_BINDING_REFERENCE : VTABLE_BINDING_LEGACY,
-        .timeColumn = timeColumn};
-    PAR_ERR_JRET(nodesValidateExternalFilterEx(sourceType, pExtMeta, pFilterCond, pCxt->pParseCxt->timezone,
-                                               pCxt->pParseCxt->charsetCxt, pCxt->msgBuf.buf, pCxt->msgBuf.len,
-                                               &tsPrimaryKeyIndex, &binding));
-    pTsPk = &pExtMeta->pCols[tsPrimaryKeyIndex];
-  } else {
-    for (int32_t i = 0; i < pExtMeta->numOfCols; i++) {
-      // Providers normalize the TDengine timestamp marker into isPrimaryKey, but
-      // this validation also runs before that normalization (vtable DDL), so the
-      // raw remote-key flag counts too.  Only a primary-key column that maps to
-      // TIMESTAMP can serve as the virtual table's time axis.
-      const SExtColumnDef* pCol = &pExtMeta->pCols[i];
-      if (!pCol->isPrimaryKey && !pCol->isRemotePrimaryKey) {
-        continue;
-      }
-      SDataType pkMapped = {0};
-      if (TSDB_CODE_SUCCESS != extTypeNameToTDengineType((EExtSourceType)pInfo->type, pCol->extTypeName,
-                                                         pCol->extCharsetName, &pkMapped) ||
-          TSDB_DATA_TYPE_TIMESTAMP == pkMapped.type) {
-        pTsPk = pCol;
-        break;
-      }
-    }
-  }
-  if (NULL == pTsPk) {
-    if (refDb[0] != '\0') {
-      PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY,
-                                            "external table '%s.%s.%s' has no timestamp primary key",
-                                            sourceName, refDb, refTable));
-    }
-    PAR_ERR_JRET(generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY,
-                                          "external table '%s.%s' has no timestamp primary key",
-                                          sourceName, refTable));
-  }
+  int32_t tsPrimaryKeyIndex = -1;
+  bool explicitTime = timeColumn != NULL && timeColumn[0] != '\0';
+  SExternalBindingContext binding = {
+      .bindingKind = explicitTime ? VTABLE_BINDING_REFERENCE
+                                  : VTABLE_BINDING_LEGACY,
+      .timeColumn = timeColumn};
+  PAR_ERR_JRET(nodesValidateExternalFilterEx(
+      sourceType, pExtMeta, pFilterCond, pCxt->pParseCxt->timezone,
+      pCxt->pParseCxt->charsetCxt, pCxt->msgBuf.buf, pCxt->msgBuf.len,
+      &tsPrimaryKeyIndex, &binding));
+  const SExtColumnDef* pTsPk = &pExtMeta->pCols[tsPrimaryKeyIndex];
 
-  if (extTimestampTypePrecision((EExtSourceType)pInfo->type, pTsPk->extTypeName,
-                                pExtMeta->tsPrecision) > precision) {
-    PAR_ERR_JRET(generateSyntaxErrMsgExt(
-        &pCxt->msgBuf, TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE,
-        "virtual table precision cannot be lower than referenced external table precision"));
-  }
+  int8_t src = extTimestampTypePrecision(sourceType, pTsPk->extTypeName,
+                                         pExtMeta->tsPrecision);
+  PAR_ERR_JRET(checkRefTimePrecision(pCxt, refDb, refTable, pTsPk->colName,
+                                     src, precision,
+                                     TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE));
 
   pCxt->pParseCxt->async = savedAsync;
   extConnectorFreeTableSchema(pExtMeta);
@@ -47716,10 +48012,12 @@ static int32_t checkReferenceDecl(STranslateContext* pCxt, SReferenceDeclNode* p
   PAR_ERR_JRET(nodesValidateExternalFilterEx(sourceType, pMeta, NULL, pCxt->pParseCxt->timezone,
                                              pCxt->pParseCxt->charsetCxt, pCxt->msgBuf.buf, pCxt->msgBuf.len,
                                              &tsIndex, &binding));
-  if (extTimestampTypePrecision(sourceType, pMeta->pCols[tsIndex].extTypeName, pMeta->tsPrecision) > precision) {
-    code = TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE;
-    goto _return;
-  }
+  const SExtColumnDef* axis = &pMeta->pCols[tsIndex];
+  int8_t src = extTimestampTypePrecision(sourceType, axis->extTypeName,
+                                         pMeta->tsPrecision);
+  PAR_ERR_JRET(checkRefTimePrecision(pCxt, dbName, pEntry->objectName,
+                                     axis->colName, src, precision,
+                                     TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE));
   pEntry->sourceType = sourceType;
   tstrncpy(pEntry->timeColumn, pMeta->pCols[tsIndex].colName, sizeof(pEntry->timeColumn));
 _return:

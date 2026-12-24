@@ -1469,6 +1469,7 @@ typedef struct {
   SEpSet referenceEpSet;
   char referenceDbFName[TSDB_DB_FNAME_LEN];
   bool    hasFilterCond;  // saved external-column filter, including resolved leaf refs
+  int8_t  leafPrecision;  // nested external binding's host precision + 1
 } SRefColInfo;
 
 // Compact ref entry stored inside a SVctRefContent block. Names live in the
@@ -3079,6 +3080,14 @@ typedef struct {
 int32_t tSerializeSVStbRefDbsReq(void* buf, int32_t bufLen, SVStbRefDbsReq* pReq);
 int32_t tDeserializeSVStbRefDbsReq(void* buf, int32_t bufLen, SVStbRefDbsReq* pReq);
 
+// Keep the first incompatible edge for the parser, before flattening refs.
+typedef struct {
+  col_id_t rootColId;
+  int8_t   src;
+  int8_t   dst;
+  char     source[TSDB_TABLE_FNAME_LEN + TSDB_COL_NAME_LEN + 1];
+} SVtbRefPrecisionError;
+
 typedef struct {
   int32_t vgId;
   SArray* pDbs;         // SArray<char* (db name)>
@@ -3091,6 +3100,7 @@ typedef struct {
   // Tag ref info synthesized from first child (local only, not serialized in vnode wire format)
   int32_t      numOfTagRefs;
   SRefColInfo* pTagRefCols;  // Array[numOfTagRefs]
+  SVtbRefPrecisionError precisionError;
 } SVStbRefDbsRsp;
 
 int32_t tSerializeSVStbRefDbsRsp(void* buf, int32_t bufLen, SVStbRefDbsRsp* pRsp);

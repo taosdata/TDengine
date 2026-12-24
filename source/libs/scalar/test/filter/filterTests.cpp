@@ -44,6 +44,7 @@
 #include "filterInt.h"
 #include "nodes.h"
 #include "scalar.h"
+#include "sclInt.h"
 #include "stub.h"
 #include "taos.h"
 #include "tcompare.h"
@@ -52,6 +53,7 @@
 #include "tglobal.h"
 #include "thash.h"
 #include "tlog.h"
+#include "ttime.h"
 #include "tvariant.h"
 
 namespace {
@@ -1292,6 +1294,48 @@ TEST(scalarOrRangeTest, crossPrecisionTimestampBounds) {
     EXPECT_EQ(window.skey, testCase.start);
     EXPECT_EQ(window.ekey, testCase.end);
     nodesDestroyNode(condition);
+  }
+}
+
+TEST(scalarOrRangeTest, timestampBoundMatchesExactComparison) {
+  const int64_t ticks[] = {INT64_MIN, -1000001, -1000000, -1001, -1000, -999,
+                           -2, -1, 0, 1, 2, 999, 1000, 1001, 1000000, 1000001,
+                           INT64_MAX};
+  const EOperatorType ops[] = {OP_TYPE_GREATER_EQUAL, OP_TYPE_GREATER_THAN,
+                               OP_TYPE_LOWER_EQUAL, OP_TYPE_LOWER_THAN,
+                               OP_TYPE_EQUAL, OP_TYPE_NOT_EQUAL};
+  auto matches = [](EOperatorType op, int32_t cmp) {
+    switch (op) {
+      case OP_TYPE_GREATER_EQUAL: return cmp >= 0;
+      case OP_TYPE_GREATER_THAN: return cmp > 0;
+      case OP_TYPE_LOWER_EQUAL: return cmp <= 0;
+      case OP_TYPE_LOWER_THAN: return cmp < 0;
+      case OP_TYPE_EQUAL: return cmp == 0;
+      case OP_TYPE_NOT_EQUAL: return cmp != 0;
+      default: return false;
+    }
+  };
+  for (int8_t keyPrec = 0; keyPrec <= TSDB_TIME_PRECISION_NANO; ++keyPrec) {
+    for (int8_t prec = 0; prec <= TSDB_TIME_PRECISION_NANO; ++prec) {
+      for (auto op : ops) {
+        for (auto value : ticks) {
+          SSclTimestampBound bound = {op, value, SCL_BOUND_VALUE};
+          ASSERT_EQ(sclNormalizeTimestampBound(keyPrec, prec, &bound), 0);
+          for (auto key : ticks) {
+            int32_t cmp = 0;
+            ASSERT_EQ(compareTimestampPrecision(key, keyPrec, value, prec,
+                                                &cmp), 0);
+            int32_t local = (key > bound.value) - (key < bound.value);
+            bool match = bound.kind == SCL_BOUND_FULL ||
+                         (bound.kind == SCL_BOUND_VALUE &&
+                          matches(bound.op, local));
+            EXPECT_EQ(match, matches(op, cmp))
+                << key << "@" << int(keyPrec) << " op " << op << " "
+                << value << "@" << int(prec);
+          }
+        }
+      }
+    }
   }
 }
 

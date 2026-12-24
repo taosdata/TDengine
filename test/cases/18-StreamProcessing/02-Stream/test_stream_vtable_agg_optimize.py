@@ -779,16 +779,13 @@ class TestStreamVtableAggOptimize:
             )
 
     # ================================================================== #
-    # Review: closer virtual-table bound covers the full finer source tick
+    # Review the last source tick before an exclusive virtual window bound.
     # ================================================================== #
     class ReviewCrossPrecisionWindowBound(StreamCheckItem):
-        """A closer virtual-table bound must cover the full finer source tick.
+        """Include the last microsecond before a nanosecond window closes.
 
-        A millisecond virtual supertable can reference a microsecond source
-        table. For window [T, T+10s), the inclusive virtual upper bound
-        T+9.999s represents source rows through T+9.999999s. The first window
-        must therefore include the row at T+9.9995s when two adjacent windows
-        are evaluated in one recalculation request.
+        Recalculate both adjacent windows and check the row at T+9.999999s
+        stays in the first one.
         """
 
         def __init__(self):
@@ -798,7 +795,7 @@ class TestStreamVtableAggOptimize:
             self.srctb = "src"
 
         def create(self):
-            TestStreamVtableAggOptimize._make_dbs([self.db], "ms")
+            TestStreamVtableAggOptimize._make_dbs([self.db], "ns")
             TestStreamVtableAggOptimize._make_dbs([self.src_db], "us")
             tdSql.execute(f"use {self.db}")
             tdSql.execute(
@@ -820,7 +817,7 @@ class TestStreamVtableAggOptimize:
             tdSql.executes([
                 f"insert into {self.src_db}.{self.srctb} values "
                 "('2025-01-01 00:00:08.000000', 1) "
-                "('2025-01-01 00:00:09.999500', 2) "
+                "('2025-01-01 00:00:09.999999', 2) "
                 "('2025-01-01 00:00:12.000000', 3);",
             ])
 
@@ -828,24 +825,24 @@ class TestStreamVtableAggOptimize:
             tdSql.execute(
                 f"recalculate stream {self.db}.s_cross_prec "
                 "from '2025-01-01 00:00:00' to '2025-01-01 00:00:20'")
+            first = "2025-01-01 00:00:10.000000000"
+            second = "2025-01-01 00:00:20.000000000"
             tdSql.checkResultsByFunc(
                 sql=f"select * from {self.db}.res_cross_prec order by ts",
                 func=lambda: tdSql.getRows() == 2
-                             and tdSql.compareData(0, 0, "2025-01-01 00:00:10.000")
+                             and tdSql.compareData(0, 0, first)
                              and tdSql.compareData(0, 1, 2)
-                             and tdSql.compareData(1, 0, "2025-01-01 00:00:20.000")
+                             and tdSql.compareData(1, 0, second)
                              and tdSql.compareData(1, 1, 3),
             )
 
     # ================================================================== #
-    # Review: finer source rows sharing one virtual millisecond keep the last value
+    # Review two distinct rows within the same millisecond.
     # ================================================================== #
     class ReviewCrossPrecisionSameTickLast(StreamCheckItem):
-        """Two finer-source rows in one virtual millisecond must merge for LAST.
+        """Preserve both source rows and use the later value for LAST.
 
-        Both physical timestamps truncate to the same virtual millisecond. The
-        virtual row keeps the later non-NULL value, so the stream's LAST result
-        must be 2 rather than the first physical value 1.
+        COUNT checks the two microseconds stay distinct in virtual time.
         """
 
         def __init__(self):
@@ -855,7 +852,7 @@ class TestStreamVtableAggOptimize:
             self.srctb = "src"
 
         def create(self):
-            TestStreamVtableAggOptimize._make_dbs([self.db], "ms")
+            TestStreamVtableAggOptimize._make_dbs([self.db], "ns")
             TestStreamVtableAggOptimize._make_dbs([self.src_db], "us")
             tdSql.execute(f"use {self.db}")
             tdSql.execute(
@@ -870,7 +867,8 @@ class TestStreamVtableAggOptimize:
             tdSql.execute(
                 f"create stream {self.db}.s_tick_last interval(10s) sliding(10s) "
                 f"from {self.db}.{self.vstb} partition by tbname into res_tick_last "
-                f"as select _twend+0s ts, last(c1) c1 from %%tbname "
+                "as select _twend+0s ts, last(c1) c1, count(c1) n "
+                "from %%tbname "
                 f"where cts >= _twstart and cts < _twend;")
 
         def insert1(self):
@@ -885,13 +883,17 @@ class TestStreamVtableAggOptimize:
             tdSql.execute(
                 f"recalculate stream {self.db}.s_tick_last "
                 "from '2025-01-01 00:00:00' to '2025-01-01 00:00:20'")
+            first = "2025-01-01 00:00:10.000000000"
+            second = "2025-01-01 00:00:20.000000000"
             tdSql.checkResultsByFunc(
                 sql=f"select * from {self.db}.res_tick_last order by ts",
                 func=lambda: tdSql.getRows() == 2
-                             and tdSql.compareData(0, 0, "2025-01-01 00:00:10.000")
+                             and tdSql.compareData(0, 0, first)
                              and tdSql.compareData(0, 1, 2)
-                             and tdSql.compareData(1, 0, "2025-01-01 00:00:20.000")
-                             and tdSql.compareData(1, 1, 3),
+                             and tdSql.compareData(0, 2, 2)
+                             and tdSql.compareData(1, 0, second)
+                             and tdSql.compareData(1, 1, 3)
+                             and tdSql.compareData(1, 2, 1),
             )
 
     # ================================================================== #

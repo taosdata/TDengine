@@ -64,7 +64,7 @@ class TestFsRuntimeErrors(FederatedQueryTestMixin):
         cls.env.ensure_env()
         ensure_snode()
         tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'ms'")
+        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'us'")
 
     @classmethod
     def teardown_class(cls):
@@ -139,7 +139,7 @@ class TestFsRuntimeErrors(FederatedQueryTestMixin):
                 f"CREATE STREAM s_rerr003 INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src}.{db}.src_t "
                 f"INTO {self.DB}.sink_rerr003 AS "
-                f"SELECT cast(_twstart/1000 as timestamp) AS ts, AVG(val) AS a FROM %%trows"
+                f"SELECT _twstart AS ts, AVG(val) AS a FROM %%trows"
             )
             tdStream.checkStreamStatus("s_rerr003")
 
