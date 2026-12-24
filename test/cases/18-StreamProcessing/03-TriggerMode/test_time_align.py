@@ -74,7 +74,8 @@ class TestTimeAlign:
             retry=60,
         )
 
-    def _align_batch_request_metrics(self, reader, stream_name, windows_per_group):
+    def _align_batch_request_metrics(
+            self, reader, stream_name, windows_per_group, require_full_request=False):
         tdSql.query(
             "select stream_id from information_schema.ins_streams "
             f"where db_name='{self.db}' and stream_name='{stream_name}'"
@@ -86,7 +87,9 @@ class TestTimeAlign:
         segments = 0
         selected = 0
         plan_fallbacks = 0
+        span_fallbacks = 0
         window_counts = {}
+        full_request_gids = set()
         deadline = time.monotonic() + 60
         while True:
             for line in reader.read().splitlines():
@@ -100,38 +103,126 @@ class TestTimeAlign:
                 segments += int(fields.get("batch_segment_count", "0"))
                 selected += int(fields.get("batch_selected_window_count", "0"))
                 plan_fallbacks += int(fields.get("batch_fallback_plan", "0"))
+                span_fallbacks += int(fields.get("batch_fallback_span", "0"))
                 gid = int(fields["gid"])
-                window_counts[gid] = window_counts.get(gid, 0) + int(fields["window_count"])
+                window_count = int(fields["window_count"])
+                window_counts[gid] = window_counts.get(gid, 0) + window_count
+                if (window_count == windows_per_group and
+                        int(fields.get("batch_selected_window_count", "0")) == windows_per_group and
+                        int(fields.get("batch_segment_count", "0")) == 1):
+                    full_request_gids.add(gid)
             if (len(window_counts) == 2 and
-                    all(count >= windows_per_group for count in window_counts.values())):
+                    all(count >= windows_per_group for count in window_counts.values()) and
+                    (not require_full_request or len(full_request_gids) == 2)):
                 break
             assert time.monotonic() < deadline, (
                 f"{stream_name} request logs did not cover two groups with "
-                f"{windows_per_group} windows each: {window_counts}"
+                f"{windows_per_group} windows each: {window_counts}; "
+                f"full-request groups: {full_request_gids}"
             )
             time.sleep(0.2)
-        return requests, segments, selected, plan_fallbacks
+        return requests, segments, selected, plan_fallbacks, span_fallbacks
+
+    def _calc_batch_reuse_sparse_gap(self):
+        tdSql.execute("alter dnode 1 'streamTimeAlignCalcMaxWindows 64'")
+        tdSql.execute("create table sparse_gap_ticks (ts timestamp, v int)")
+        tdSql.execute("create table sparse_gap_dense (ts timestamp, v int)")
+        tdSql.execute(
+            "create vtable sparse_gap_vt (ts timestamp, "
+            "tick int from sparse_gap_ticks.v, v int from sparse_gap_dense.v)"
+        )
+        start = self.base + 200000
+        dense_offsets = [0, 60000, 61000, 62000] + list(range(62001, 121003))
+        dense_count = len(dense_offsets)
+        for batch_start in range(0, dense_count, 1000):
+            tdSql.execute(
+                "insert into sparse_gap_dense values " + " ".join(
+                    f"({start + dense_offsets[index]}, 1)"
+                    for index in range(batch_start, min(batch_start + 1000, dense_count))
+                )
+            )
+        trigger_offsets = (0, 60000, 61000, 62000, 62001, 121001, 121002)
+        tdSql.execute(
+            "insert into sparse_gap_ticks values " + " ".join(
+                f"({start + offset}, 1)" for offset in trigger_offsets
+            )
+        )
+        reader = LogReader([
+            os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.[0-9]*")
+        ])
+        name = "calc_batch_sparse_gap"
+        tdSql.execute(
+            f"create stream {name} count_window(1) "
+            "from table(time_align(table sparse_gap_vt, false, 'tick:PREV:_p')) "
+            "partition by tbname stream_options(fill_history|pre_filter(tick_p=1)) "
+            f"into {name}_out (ws, v) as "
+            "select _twstart as ws, sum(v_p) as v "
+            "from table(time_align(table %%tbname, false, 'tick:PREV:_p;v:PREV:_p')) "
+            "where ts >= _twstart and ts <= _twend"
+        )
+        self.streams.append(name)
+        tdStream.checkStreamStatus(name)
+        expected = [(start + offset, 1) for offset in trigger_offsets]
+        tdSql.checkResultsByFunc(
+            sql=f"select cast(ws as bigint), v from {name}_out order by ws",
+            func=lambda: list(tdSql.queryResult) == expected,
+            retry=60,
+        )
+        tdSql.query(
+            "select stream_id from information_schema.ins_streams "
+            f"where db_name='{self.db}' and stream_name='{name}'"
+        )
+        stream_id = format(int(str(tdSql.queryResult[0][0]), 16), "x")
+        field_pattern = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)=([^\s]+)")
+        request = None
+        deadline = time.monotonic() + 60
+        while request is None:
+            for line in reader.read().splitlines():
+                if (f"STREAM:{stream_id}," not in line or
+                        "record=time_align_request" not in line):
+                    continue
+                fields = dict(field_pattern.findall(line))
+                if int(fields.get("code", "-1")) == 0 and int(fields["window_count"]) == 7:
+                    request = fields
+                    break
+            if request is not None:
+                break
+            assert time.monotonic() < deadline, "sparse-gap request log did not arrive"
+            time.sleep(0.2)
+        assert int(request["batch_fallback_span"]) == 2, request
+        assert int(request["batch_selected_window_count"]) == 7, request
+        assert int(request["batch_segment_count"]) == 3, request
+        # Point reads may include boundary PREV seeds in addition to the seven
+        # trigger rows, but must not return the dense interval.
+        assert int(request["source_rows"]) <= 30, (
+            f"seven sparse point windows returned {request['source_rows']} rows "
+            f"from {dense_count} dense calculation rows"
+        )
+        print("sparse triggers with dense calculation inputs ... [ passed ]")
 
     def _calc_batch_reuse_virtual_supertable(self):
+        tdSql.execute("alter dnode 1 'streamTimeAlignCalcMaxWindows 64'")
         tdSql.execute("create table vstb_batch_left_a (ts timestamp, v int)")
         tdSql.execute("create table vstb_batch_left_b (ts timestamp, v int)")
         tdSql.execute("create table vstb_batch_right_a (ts timestamp, v int)")
         tdSql.execute("create table vstb_batch_right_b (ts timestamp, v int)")
         tdSql.execute(
             "insert into vstb_batch_left_a values "
-            f"({self.base + 50000}, 7) ({self.base + 59000}, 7) ({self.base + 64000}, 7)"
+            f"({self.base}, 7) ({self.base + 45000}, 7) ({self.base + 60000}, 7)"
         )
         tdSql.execute(
             "insert into vstb_batch_left_b values "
-            f"({self.base + 50000}, 5) ({self.base + 55000}, 8) ({self.base + 60000}, 8)"
+            f"({self.base}, 5) ({self.base + 15000}, 8) ({self.base + 30000}, 8) "
+            f"({self.base + 75000}, 10)"
         )
         tdSql.execute(
             "insert into vstb_batch_right_a values "
-            f"({self.base + 50000}, 70) ({self.base + 59000}, 70) ({self.base + 64000}, 70)"
+            f"({self.base}, 70) ({self.base + 45000}, 70) ({self.base + 60000}, 70)"
         )
         tdSql.execute(
             "insert into vstb_batch_right_b values "
-            f"({self.base + 50000}, 50) ({self.base + 55000}, 80) ({self.base + 60000}, 80)"
+            f"({self.base}, 50) ({self.base + 15000}, 80) ({self.base + 30000}, 80) "
+            f"({self.base + 75000}, 100)"
         )
         tdSql.execute(
             "create stable vstb_batch_children (ts timestamp, a int, b int) tags(g int) virtual 1"
@@ -146,11 +237,13 @@ class TestTimeAlign:
         )
         expected = sorted(
             [("vstb_batch_child_l", self.base + offset, 15)
-             for offset in (55000, 59000, 60000, 64000)] +
-            [("vstb_batch_child_l", self.base + 50000, 12)] +
+             for offset in (15000, 30000, 45000, 60000)] +
+            [("vstb_batch_child_l", self.base, 12)] +
+            [("vstb_batch_child_l", self.base + 75000, 17)] +
             [("vstb_batch_child_r", self.base + offset, 150)
-             for offset in (55000, 59000, 60000, 64000)] +
-            [("vstb_batch_child_r", self.base + 50000, 120)]
+             for offset in (15000, 30000, 45000, 60000)] +
+            [("vstb_batch_child_r", self.base, 120)] +
+            [("vstb_batch_child_r", self.base + 75000, 170)]
         )
         for enabled, suffix in ((0, "legacy"), (1, "batch")):
             tdSql.execute(f"alter dnode 1 'streamTimeAlignBatchExec {enabled}'")
@@ -160,11 +253,11 @@ class TestTimeAlign:
             ])
             tdSql.execute(
                 f"create stream {name} count_window(1) "
-                "from table(time_align(table vstb_batch_children, false, 'a:PREV:_a;b:PREV:_b')) "
+                "from table(time_align(table vstb_batch_children, false, 'a:PREV(70s):_a;b:PREV:_b')) "
                 "partition by tbname stream_options(fill_history) "
                 f"into {name}_out (ws, v) tags(origin_name varchar(64) as tbname) as "
                 "select _twstart as ws, sum(a_a + b_b) as v "
-                "from table(time_align(table %%tbname, false, 'a:PREV:_a;b:PREV:_b')) "
+                "from table(time_align(table %%tbname, false, 'a:PREV(70s):_a;b:PREV:_b')) "
                 "where ts >= _twstart and ts <= _twend"
             )
             self.streams.append(name)
@@ -176,8 +269,10 @@ class TestTimeAlign:
                 retry=60,
             )
             if enabled:
-                requests, segments, selected, plan_fallbacks = (
-                    self._align_batch_request_metrics(reader, name, len(expected) // 2)
+                requests, segments, selected, plan_fallbacks, span_fallbacks = (
+                    self._align_batch_request_metrics(
+                        reader, name, len(expected) // 2, require_full_request=True
+                    )
                 )
                 assert requests >= 2, f"expected two fixed-child requests, got {requests}"
                 assert segments >= 2, (
@@ -188,6 +283,10 @@ class TestTimeAlign:
                 )
                 assert plan_fallbacks == 0, (
                     f"fixed tbname virtual supertable fell back by plan {plan_fallbacks} times"
+                )
+                assert span_fallbacks == 0, (
+                    "monotonic request split at the former 60-second boundary "
+                    f"{span_fallbacks} times"
                 )
         tdSql.execute("alter dnode 1 'streamTimeAlignBatchExec 1'")
         print("virtual supertable fixed-tbname calc batch reuse ... [ passed ]")
@@ -1532,9 +1631,10 @@ class TestTimeAlign:
         """Reuse one calculation scan across eligible point windows.
 
         1. Replay fixed multi-source history through an explicit calculation TIME_ALIGN.
-        2. Verify every point result and confirm reuse from the request metrics.
-        3. Rebind a calculation column between requests and verify recovery uses the replacement.
-        4. Verify fixed-tbname virtual supertables enter reuse while direct scans fall back.
+        2. Verify points across the former 60-second segment and confirm reuse from request metrics.
+        3. Verify sparse triggers split large gaps without scanning dense calculation inputs.
+        4. Rebind a calculation column between requests and verify recovery uses the replacement.
+        5. Verify fixed-tbname virtual supertables enter reuse while direct scans fall back.
 
         Catalog:
             - Streams:Trigger:TimeAlign
@@ -1548,6 +1648,8 @@ class TestTimeAlign:
         History:
             - 2026-12-20 Codex Add calculation-side reuse coverage
             - 2026-12-23 Codex Verify single-envelope fetches and paged responses
+            - 2026-12-23 Codex Cover monotonic scans across internal segment limits
+            - 2026-12-23 Codex Cover sparse gaps and require full cross-segment requests
         """
         self._prepare("calc_batch")
         tdSql.execute(f"insert into {self.a} values ({self.base + 10000}, 7)")
@@ -1599,29 +1701,41 @@ class TestTimeAlign:
             selected_pattern = re.compile(r"batch_selected_window_count=(\d+)")
             reset_pattern = re.compile(r"source_reset_count=(\d+)")
             field_pattern = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)=([^\s]+)")
-            for path in glob.glob(os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.*")):
-                opener = gzip.open if path.endswith(".gz") else open
-                with opener(path, "rt", encoding="utf-8", errors="replace") as log:
-                    for line in log:
-                        if f"STREAM:{stream_id}," not in line:
-                            continue
-                        if "record=time_align_request" in line:
-                            match = selected_pattern.search(line)
-                            if match:
-                                selected += int(match.group(1))
-                            match = reset_pattern.search(line)
-                            if match:
-                                source_resets += int(match.group(1))
-                        elif "record=time_align_reader_fetch " in line:
-                            fields = dict(field_pattern.findall(line))
-                            window_count = int(fields["window_count"])
-                            range_skey = int(fields["range_skey"])
-                            range_ekey = int(fields["range_ekey"])
-                            if (window_count == 1 and int(fields["reset"]) == 1 and
-                                    int(fields["window_index"]) == 0 and
-                                    range_skey < range_ekey):
-                                reader_reset_count += 1
-                                reader_ranges.append((range_skey, range_ekey))
+            metrics_deadline = time.monotonic() + 60
+            while selected < len(expected):
+                selected = 0
+                source_resets = 0
+                reader_ranges = []
+                reader_reset_count = 0
+                for path in glob.glob(os.path.join(tdDnodes.getDnodeDir(1), "log", "taosdlog.*")):
+                    opener = gzip.open if path.endswith(".gz") else open
+                    with opener(path, "rt", encoding="utf-8", errors="replace") as log:
+                        for line in log:
+                            if f"STREAM:{stream_id}," not in line:
+                                continue
+                            if "record=time_align_request" in line:
+                                match = selected_pattern.search(line)
+                                if match:
+                                    selected += int(match.group(1))
+                                match = reset_pattern.search(line)
+                                if match:
+                                    source_resets += int(match.group(1))
+                            elif "record=time_align_reader_fetch " in line:
+                                fields = dict(field_pattern.findall(line))
+                                window_count = int(fields["window_count"])
+                                range_skey = int(fields["range_skey"])
+                                range_ekey = int(fields["range_ekey"])
+                                if (window_count == 1 and int(fields["reset"]) == 1 and
+                                        int(fields["window_index"]) == 0 and
+                                        range_skey < range_ekey):
+                                    reader_reset_count += 1
+                                    reader_ranges.append((range_skey, range_ekey))
+                if selected >= len(expected):
+                    break
+                assert time.monotonic() < metrics_deadline, (
+                    f"calculation request metrics did not arrive: {selected}"
+                )
+                time.sleep(0.2)
             assert selected == len(expected), f"calculation reuse did not cover every window: {selected}"
             expected_range = (self.base + 10000, self.base + 21000)
             assert reader_ranges == [expected_range] * 2, (
@@ -1673,7 +1787,7 @@ class TestTimeAlign:
                     retry=60,
                 )
                 if enabled:
-                    requests, segments, selected, plan_fallbacks = (
+                    requests, segments, selected, plan_fallbacks, span_fallbacks = (
                         self._align_batch_request_metrics(
                             reader, child_name, len(child_expected) // 2
                         )
@@ -1688,8 +1802,10 @@ class TestTimeAlign:
                     assert plan_fallbacks > 0, (
                         "direct virtual supertable did not record plan fallback"
                     )
+                    assert span_fallbacks == 0
 
             self._calc_batch_reuse_virtual_supertable()
+            self._calc_batch_reuse_sparse_gap()
             tdSql.execute("alter dnode 1 'streamTimeAlignBatchExec 1'")
             tdSql.execute(
                 "create stream calc_batch_count2 count_window(2) "
@@ -1997,15 +2113,22 @@ class TestTimeAlign:
                 retry=60,
             )
             repair_requests = 0
-            repair_text = repair_reader.read()
-            for line in repair_text.splitlines():
-                if (f"STREAM:{delete_stream_id}," not in line or
-                        "record=time_align_request" not in line):
-                    continue
-                fields = dict(field_pattern.findall(line))
-                if int(fields["code"]) == 0 and int(fields["window_count"]) > 0:
-                    repair_requests += 1
-                    assert int(fields["batch_selected_window_count"]) == 0, line
+            repair_deadline = time.monotonic() + 30
+            while repair_requests == 0:
+                for line in repair_reader.read().splitlines():
+                    if (f"STREAM:{delete_stream_id}," not in line or
+                            "record=time_align_request" not in line):
+                        continue
+                    fields = dict(field_pattern.findall(line))
+                    if int(fields["code"]) == 0 and int(fields["window_count"]) > 0:
+                        repair_requests += 1
+                        assert int(fields["batch_selected_window_count"]) == 0, line
+                if repair_requests > 0:
+                    break
+                assert time.monotonic() < repair_deadline, (
+                    "seed deletion produced no completed repair request"
+                )
+                time.sleep(0.2)
             assert repair_requests > 0, "seed deletion produced no completed repair request"
         finally:
             restore_errors = []
