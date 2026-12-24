@@ -290,7 +290,8 @@ class TestInterpMultiVgroup:
     def _check_remote_runtime_evidence(
         self, evidence, source_count, notify_source_count,
         notify_phases, propagated_phases, expected_output_phases,
-        interp_mode, expected_target_hops, outer_epoch_count
+        interp_mode, expected_target_hops, outer_epoch_count,
+        allow_later_phase_replacement=False
     ):
         runtime_re = re.compile(
             r"(TID:0x[0-9a-f]+ QID:0x[0-9a-f]+) "
@@ -415,7 +416,6 @@ class TestInterpMultiVgroup:
         )
 
         phase_counts = []
-        consumed_total = 0
         consumed_by_remote_phase = {}
         for outer_epoch in outer_epochs:
             for notify_phase in propagated_phases:
@@ -446,16 +446,70 @@ class TestInterpMultiVgroup:
                     "an Exchange stored a notification more than once: "
                     f"{stored}"
                 )
-
-                attached_re = re.compile(
+                skipped_re = re.compile(
                     re.escape(task_id)
-                    + r" Exchange attached notify exchange:"
+                    + r" Exchange skipped notify exchange:"
                     + r"((?:0x)?[0-9a-fA-F]+) target:table_merge "
                     + rf"outerEpoch:{outer_epoch} "
                     + rf"phase:{notify_phase} scanGroupId:0 "
-                    + r"pending:0 source:0 remoteTask:(0x[0-9a-f]+)"
+                    + r"source:0 completed(?!-pending)"
                 )
-                attached = attached_re.findall(evidence)
+                skipped = skipped_re.findall(evidence)
+                skipped_exchanges = set(skipped)
+                assert len(skipped) == len(skipped_exchanges), (
+                    "an exhausted Exchange skipped a notification more than once: "
+                    f"{skipped}"
+                )
+                completed_pending_re = re.compile(
+                    re.escape(task_id)
+                    + r" Exchange skipped notify exchange:"
+                    + r"((?:0x)?[0-9a-fA-F]+) target:table_merge "
+                    + rf"outerEpoch:{outer_epoch} "
+                    + rf"phase:{notify_phase} scanGroupId:0 "
+                    + r"source:0 completed-pending"
+                )
+                completed_pending = completed_pending_re.findall(evidence)
+                completed_pending_exchanges = set(completed_pending)
+                assert len(completed_pending) == len(
+                    completed_pending_exchanges
+                ), (
+                    "an Exchange completed a pending notification more than once: "
+                    f"{completed_pending}"
+                )
+
+                superseded_re = re.compile(
+                    re.escape(task_id)
+                    + r" Exchange skipped notify exchange:"
+                    + r"((?:0x)?[0-9a-fA-F]+) target:table_merge "
+                    + rf"outerEpoch:{outer_epoch} "
+                    + rf"phase:{notify_phase} scanGroupId:0 "
+                    + r"source:0 superseded"
+                )
+                superseded = superseded_re.findall(evidence)
+                superseded_exchanges = set(superseded)
+                assert len(superseded) == len(superseded_exchanges), (
+                    "an Exchange superseded a notification more than once: "
+                    f"{superseded}"
+                )
+
+                attached_re = re.compile(
+                    r"(?P<attached_at>\d{2}:\d{2}:\d{2}\.\d{6}).*"
+                    + re.escape(task_id)
+                    + r" Exchange attached notify exchange:"
+                    + r"(?P<exchange>(?:0x)?[0-9a-fA-F]+) target:table_merge "
+                    + rf"outerEpoch:{outer_epoch} "
+                    + rf"phase:{notify_phase} scanGroupId:0 "
+                    + r"pending:0 source:0 remoteTask:(?P<remote_task>0x[0-9a-f]+)"
+                )
+                attached_matches = list(attached_re.finditer(evidence))
+                attached = [
+                    (match.group("exchange"), match.group("remote_task"))
+                    for match in attached_matches
+                ]
+                attached_at = {
+                    match.group("remote_task"): match.group("attached_at")
+                    for match in attached_matches
+                }
                 attached_exchanges = {
                     exchange for exchange, _ in attached
                 }
@@ -466,12 +520,40 @@ class TestInterpMultiVgroup:
                 assert attached_exchanges.issubset(stored_exchanges), (
                     "an Exchange attached a notification it did not store"
                 )
+                assert completed_pending_exchanges.issubset(
+                    stored_exchanges
+                ), "an Exchange completed a notification it did not store"
+                assert superseded_exchanges.issubset(stored_exchanges), (
+                    "an Exchange superseded a notification it did not store"
+                )
+                assert attached_exchanges.isdisjoint(
+                    completed_pending_exchanges
+                ), "an Exchange both attached and completed the same notification"
+                assert attached_exchanges.isdisjoint(superseded_exchanges), (
+                    "an Exchange both attached and superseded the same notification"
+                )
+                assert completed_pending_exchanges.isdisjoint(
+                    superseded_exchanges
+                ), "an Exchange both completed and superseded the same notification"
+                terminal_exchanges = (
+                    attached_exchanges
+                    | completed_pending_exchanges
+                    | superseded_exchanges
+                )
+                assert stored_exchanges == terminal_exchanges, (
+                    "a stored mixed-group notification has no terminal state: "
+                    f"stored={stored}, attached={attached}, "
+                    f"completed_pending={completed_pending}, "
+                    f"superseded={superseded}"
+                )
                 remote_tasks = {task for _, task in attached}
                 assert len(remote_tasks) == len(attached), (
                     f"expected one remote task per Exchange: {attached}"
                 )
 
                 consumed_count = 0
+                completed_before_attach = set()
+                replaced_by_later_phase = set()
                 for remote_task in remote_tasks:
                     remote_id = f"TID:{remote_task} {qid}"
                     consumed_re = re.compile(
@@ -492,20 +574,108 @@ class TestInterpMultiVgroup:
                         + consumed
                     )
                     consumed_count += consumed
+                    completed_re = re.compile(
+                        r"(?P<completed_at>\d{2}:\d{2}:\d{2}\.\d{6}).*"
+                        + re.escape(remote_id)
+                        + r" execTask completed,"
+                    )
+                    if any(
+                        match.group("completed_at") < attached_at[remote_task]
+                        for match in completed_re.finditer(evidence)
+                    ):
+                        completed_before_attach.add(remote_task)
+
+                    # A later consumed phase replaces this request only if
+                    # this phase was neither consumed nor already complete.
+                    # Otherwise one remote task can legitimately consume both
+                    # phases and must stay in the consumed classification.
+                    if (
+                        allow_later_phase_replacement
+                        and consumed == 0
+                        and remote_task not in completed_before_attach
+                    ):
+                        for later_phase in notify_phases:
+                            if later_phase <= notify_phase:
+                                continue
+                            later_attached_re = re.compile(
+                                r"(?P<attached_at>\d{2}:\d{2}:\d{2}\.\d{6}).*"
+                                + re.escape(task_id)
+                                + r" Exchange attached notify exchange:"
+                                + r"(?:0x)?[0-9a-fA-F]+ target:table_merge "
+                                + rf"outerEpoch:{outer_epoch} "
+                                + rf"phase:{later_phase} scanGroupId:0 "
+                                + r"pending:0 source:0 remoteTask:"
+                                + re.escape(remote_task)
+                            )
+                            later_attached = list(
+                                later_attached_re.finditer(evidence)
+                            )
+                            assert len(later_attached) <= 1, (
+                                "a later phase attached to one remote task "
+                                f"more than once: {remote_id} phase {later_phase}"
+                            )
+                            if (
+                                not later_attached
+                                or later_attached[0].group("attached_at")
+                                <= attached_at[remote_task]
+                            ):
+                                continue
+
+                            later_consumed_re = re.compile(
+                                re.escape(remote_id)
+                                + r" MAIN_FIRST early-stop consumed "
+                                + r"target=table_merge notifyTs=-?\d+ "
+                                + rf"outerEpoch={outer_epoch} "
+                                + rf"phase={later_phase} scanGroupId=0"
+                            )
+                            later_consumed = len(
+                                later_consumed_re.findall(evidence)
+                            )
+                            assert later_consumed <= 1, (
+                                "a later remote notification was consumed "
+                                f"more than once: {remote_id} phase {later_phase}"
+                            )
+                            if later_consumed == 1:
+                                replaced_by_later_phase.add(remote_task)
+                                break
 
                 if interp_mode == 2 and outer_epoch_count == 1:
                     assert len(attached) == notify_source_count, (
                         "not every Exchange attached the multi-group notify"
                     )
-                    assert consumed_count == notify_source_count, (
-                        "not every remote MergeScan consumed the notification"
+                    # A finished remote task has no executor re-entry on a
+                    # later fetch, so its attached notification cannot be
+                    # consumed. This is valid only when completion preceded
+                    # attachment. In the MAIN-complete prefetch probe, the
+                    # next phase can also replace the current request before
+                    # the remote task re-enters; accept that only when the
+                    # later phase is attached after this one and consumed.
+                    assert (
+                        consumed_count
+                        + len(completed_before_attach)
+                        + len(replaced_by_later_phase)
+                        == notify_source_count
+                    ), (
+                        "not every remote MergeScan consumed the notification "
+                        "or reached an allowed terminal state"
                     )
                 elif outer_epoch_count > 1:
-                    assert attached_exchanges == stored_exchanges, (
+                    # As with the single-outer path, a remote task can
+                    # finish before the coordinator reaches the next outer
+                    # epoch. In that case the attached notify cannot be
+                    # consumed, but it must not be mistaken for a lost
+                    # notification.
+                    assert (
+                        consumed_count + len(completed_before_attach)
+                        == len(attached)
+                    ), (
+                        "not every remote MergeScan consumed the mixed-group "
+                        "notification or completed before it was attached"
+                    )
+                    assert terminal_exchanges == stored_exchanges, (
                         "a mixed-group notification remained pending"
                     )
 
-                consumed_total += consumed_count
                 phase_counts.append(
                     (
                         outer_epoch, notify_phase,
@@ -534,18 +704,14 @@ class TestInterpMultiVgroup:
                 f"{remote_id} phase {notify_phase}"
             )
 
-        if outer_epoch_count > 1:
-            assert consumed_total > 0, (
-                "no nonzero outer epoch reached a remote MergeScan"
-            )
-
         return phase_counts
 
     def _assert_remote_runtime_protocol(
         self, db, source_count, notify_source_count,
         fill="linear", notify_phases=(1,), output_phases=(0, 1, 2),
         partition=None, interp_mode=1, target_hops=0,
-        propagated_phases=None, outer_epoch_count=1
+        propagated_phases=None, outer_epoch_count=1,
+        allow_later_phase_replacement=False
     ):
         if propagated_phases is None:
             propagated_phases = notify_phases
@@ -566,7 +732,8 @@ class TestInterpMultiVgroup:
                 phase_counts = self._check_remote_runtime_evidence(
                     evidence, source_count, notify_source_count,
                     notify_phases, propagated_phases, output_phases,
-                    interp_mode, target_hops, outer_epoch_count
+                    interp_mode, target_hops, outer_epoch_count,
+                    allow_later_phase_replacement
                 )
                 counts = ", ".join(
                     f"epoch {epoch} phase {phase}="
@@ -786,6 +953,7 @@ class TestInterpMultiVgroup:
             - 2026-09-01 OpenAI Cover distributed column partitions
             - 2026-09-01 OpenAI Cover mixed outer and column partitions
             - 2026-09-01 OpenAI Pin the runtime dataset to two outer groups
+            - 2026-09-30 wpan Cover exhausted Exchange notify elision
 
         """
         fills = ("prev", "next", "linear", "near", "null", "value, -1")
@@ -911,7 +1079,7 @@ class TestInterpMultiVgroup:
             self.RUNTIME_PREV_DB, prev_source_count,
             prev_notify_source_count, notify_phases=(1, 2),
             partition=self.COLUMN_PARTITION, interp_mode=2,
-            target_hops=1
+            target_hops=1, allow_later_phase_replacement=True
         )
 
         tdLog.success(

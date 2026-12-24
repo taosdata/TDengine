@@ -86,6 +86,15 @@ class TestTsdbForceRepairSmaE2E(TsdbForceRepairBase):
             stats[key] = int(matched.group(1))
         return stats
 
+    def _wait_scan_stats(self, sql, timeout_sec=30):
+        """Wait for the background SMA rewrite to become visible to queries."""
+        deadline = time.time() + timeout_sec
+        stats = self._scan_stats(sql)
+        while stats["sma_load_blocks"] <= 0 and time.time() < deadline:
+            time.sleep(1)
+            stats = self._scan_stats(sql)
+        return stats
+
     def _append_block_to_t(self, dbname, ts_offset, value_base, w):
         values = ",".join(
             f"({self.base_ts + ts_offset + i},{value_base + i},{w})"
@@ -180,7 +189,7 @@ class TestTsdbForceRepairSmaE2E(TsdbForceRepairBase):
         tdSql.checkEqual(self._parse_fid_from_tsdb_path(sma_after), fid)
 
         self._assert_answers_after_append(dbname)
-        stats = self._scan_stats(f"select top(v,2) from {dbname}.t")
+        stats = self._wait_scan_stats(f"select top(v,2) from {dbname}.t")
         tdLog.info("stats after same-table append: %s" % stats)
         tdSql.checkEqual(stats["sma_load_blocks"] > 0, True)
         tdSql.execute(f"drop database if exists {dbname}")
@@ -208,7 +217,7 @@ class TestTsdbForceRepairSmaE2E(TsdbForceRepairBase):
         fixture = self._prepare_sma_fixture()
         dbname = fixture["dbname"]
         self._assert_expected_results()
-        baseline = self._scan_stats(f"select top(v,2) from {dbname}.t")
+        baseline = self._wait_scan_stats(f"select top(v,2) from {dbname}.t")
         tdSql.checkEqual(baseline["sma_load_blocks"] > 0, True)
 
         tdSql.execute(f"create table {dbname}.t2(ts timestamp, v int) sma(v)")
@@ -221,7 +230,7 @@ class TestTsdbForceRepairSmaE2E(TsdbForceRepairBase):
         tdSql.execute(f"flush database {dbname}")
         time.sleep(2)
         self._assert_answers_after_append(dbname)
-        stats = self._scan_stats(f"select top(v,2) from {dbname}.t")
+        stats = self._wait_scan_stats(f"select top(v,2) from {dbname}.t")
         tdLog.info("stats after normal appends: %s" % stats)
         tdSql.checkEqual(stats["sma_load_blocks"] > 0, True)
         tdSql.execute(f"drop database if exists {dbname}")
@@ -339,7 +348,7 @@ class TestTsdbForceRepairSmaE2E(TsdbForceRepairBase):
 
         # The carried blocks were rewritten with recomputed statistics, so the
         # block SMA is usable again (no permanent loss of pruning after a repair).
-        stats = self._scan_stats(f"select top(v,2) from {dbname}.t")
+        stats = self._wait_scan_stats(f"select top(v,2) from {dbname}.t")
         tdLog.info("stats after sma recreation: %s" % stats)
         tdSql.checkEqual(stats["sma_load_blocks"] > 0, True)
 

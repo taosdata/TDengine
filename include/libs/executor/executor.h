@@ -42,19 +42,42 @@ typedef void* DataSinkHandle;
 struct SRpcMsg;
 struct SSubplan;
 struct SSDataBlock;
+struct SOperatorParam;
 struct TdFile;
 struct SSpillCryptCtx;
 typedef struct SSubQQueryScope SSubQQueryScope;
 
-typedef int32_t (*localFetchFp)(void*, uint64_t, uint64_t, uint64_t, uint64_t, int64_t, int32_t, void**, SArray*);
+typedef int32_t (*localFetchFp)(void*, uint64_t, uint64_t, uint64_t, uint64_t, int64_t, int32_t, int32_t, uint64_t,
+                                uint64_t, void**, SArray*);
 typedef int32_t (*localResultBlockFp)(void* param, struct SSDataBlock* pBlock, bool* pContinue);
+
+/*
+ * Delivery of a handed-over block, in process and without a reply channel of its own: pData is a
+ * result frame owned by the consumer from the call on, and the call is made on whichever thread
+ * produced the block, exactly like an RPC response callback would be.
+ */
+typedef void (*localFetchDeliveryFp)(void* param, void* pData, int32_t len, int32_t code);
+
+/*
+ * Pull one handed-over block from a producer in this process. The call never runs the producer:
+ * if its sink holds no block, the request is parked and the delivery fires when one arrives, so
+ * the consumer and the producer keep running on their own threads. A SUCCESS return hands the
+ * delivery callback to the producer; any failure leaves it with the caller.
+ */
+typedef int32_t (*localBlockFetchFp)(void* handle, uint64_t, uint64_t, uint64_t, uint64_t, int64_t, int32_t,
+                                     int32_t outputShardId, uint64_t outputShardVersion, uint64_t exchangeId,
+                                     struct SOperatorParam* pParam, localFetchDeliveryFp deliverFp,
+                                     void* deliverParam, void (*freeParam)(void*));
 
 typedef struct {
   void*              handle;
   bool               localExec;
   localFetchFp       fp;
+  localBlockFetchFp  blockFp;
   SArray*            explainRes;
-  bool               directBlock;
+  // Present only when the sink was created for the root operator's block handoff. Its presence is
+  // a protocol fact, not a hint: a task whose plan says the root transfers blocks must provide it,
+  // and a task whose plan says copy must not. qExecTaskOpt() enforces both directions.
   localResultBlockFp putBlockFp;
   void*              putBlockParam;
   bool               continueExec;
@@ -360,6 +383,26 @@ void qRemoveOperatorParam(qTaskInfo_t tinfo, void* pParam);
  * @param qId
  * @return
  */
+typedef struct {
+  int32_t    paraId;
+  int32_t    inputShardId;
+  uint64_t   paraGeneration;
+  SParaRange inputRange;
+  SHashObj*  pScanSlices;  // ownership transfers to the created executor task
+  bool       createDataSink;
+  void*      localMergeHeader;  // borrowed for the lifetime of the task context
+  SLocalMergeMemberIdentity localMergeMember;
+  bool       localMergeProducer;
+  /* Dynamic-shard subplan: borrowed qworker context for runtime shard growth. NULL for every
+   * ordinary task, so the growth hook is never reachable from a plan that did not ask for it. */
+  void*      growHandle;
+} SExecTaskPara;
+
+int32_t qCreateExecTaskWithParam(SReadHandle* readHandle, int32_t vgId, uint64_t taskId, struct SSubplan* pSubplan,
+                                 const SExecTaskPara* pPara, qTaskInfo_t* pTaskInfo, DataSinkHandle* handle,
+                                 int8_t compressResult, char* sql, EOPTR_EXEC_MODEL model, SArray** subEndPoints,
+                                 bool enableExplain);
+
 int32_t qCreateExecTask(SReadHandle* readHandle, int32_t vgId, uint64_t taskId, struct SSubplan* pSubplan,
                         qTaskInfo_t* pTaskInfo, DataSinkHandle* handle, int8_t compressResult, char* sql,
                         EOPTR_EXEC_MODEL model, SArray** subEndPoints, bool enableExplain);
@@ -419,6 +462,88 @@ int32_t qDetachExecTaskResultBlock(qTaskInfo_t tinfo, SSDataBlock* pBlock, int32
  */
 int32_t qRestoreExecTaskResultBlock(qTaskInfo_t tinfo, int32_t blockIndex, SSDataBlock* pBlock);
 
+/*
+ * Identity of the task whose block pool a handed-off block belongs to.
+ *
+ * It is ids, never a task pointer. Producer and consumer are two separate tasks with separate
+ * lifetimes, so a handle captured when the block was handed over can be freed while the block is
+ * still in flight; the ids survive that, because resolving them either finds a live producer or
+ * finds nothing at all, and "nothing at all" has a well-defined meaning (see
+ * qReturnHandoffBlockByIds). These are the same ids the scheduler keys a task context by, plus the
+ * parallel executor id, since one context may own several executors with one pool each.
+ */
+typedef struct SLocalBlockOrigin {
+  uint64_t qId;
+  uint64_t cId;
+  uint64_t tId;
+  int32_t  eId;
+  int32_t  paraId;  // the parallel executor that produced the block; ignored when that task has none
+} SLocalBlockOrigin;
+
+/**
+ * Looks the producer up by ids and takes the block back into its pool.
+ *
+ * Returns TSDB_CODE_SUCCESS when the block now belongs to the producer's pool. Any other result
+ * means the producer could not be reached, and the caller still owns the block.
+ *
+ * The scheduler owns the only table that can answer this, so it installs the implementation; the
+ * executor just forwards. With no implementation installed every call reports "not found", which
+ * makes the caller destroy the block -- the safe answer, never a leak.
+ */
+typedef int32_t (*qBlockOriginReturnFp)(const SLocalBlockOrigin* pOrigin, SSDataBlock* pBlock);
+void qSetBlockOriginReturnFn(qBlockOriginReturnFp fp);
+
+/**
+ * Borrow one recycled output block from the task named by pOrigin.
+ *
+ * A consumer returns every handed-off block to the producer's pool. A sink that hands batches
+ * over can keep using that memory: this call pops one free block from the producer's pool, and
+ * returns NULL when the pool is empty or the producer is unreachable (the caller then allocates).
+ * The returned block has the producer's output layout and no capacity guarantee.
+ */
+typedef SSDataBlock* (*qBlockOriginGetFp)(const SLocalBlockOrigin* pOrigin);
+void qSetBlockOriginGetFn(qBlockOriginGetFp fp);
+SSDataBlock* qGetHandoffBlockByIds(const SLocalBlockOrigin* pOrigin);
+
+/*
+ * Runtime shard growth for a subplan the plan marked dynamicShards. The executor owns the
+ * decision point (the DQC), qworker owns the tasks, so the two meet at this installed function.
+ * requestedShardCount is the shard count the decision arrived at; the result is how many shards
+ * actually run (admission may grant fewer). A subplan without the flag has no grow handle and
+ * this call reports unavailable -- it is not a silent fallback, because only flagged plans are
+ * allowed to grow.
+ */
+typedef int32_t (*qGrowParaShardsFp)(void* growHandle, int32_t requestedShardCount);
+void qSetGrowParaShardsFn(qGrowParaShardsFp fp);
+int32_t qGrowParaShards(qTaskInfo_t tinfo, int32_t requestedShardCount);
+
+/**
+ * Give a handed-off block back to the task that produced it.
+ *
+ * Used inside one task, where the producer handle is still valid: an operator that took a block from
+ * its own task's pool puts it back there so the next round reuses the memory instead of allocating.
+ *
+ * tinfo may be NULL, which happens when the producer task has already been destroyed; the block
+ * is then destroyed here because there is no pool left to own it.
+ */
+void qReturnHandoffBlock(qTaskInfo_t tinfo, SSDataBlock* pBlock);
+
+/* Pop one free block from this task's pool; NULL when the pool is empty. */
+SSDataBlock* qGetHandoffBlock(qTaskInfo_t tinfo);
+
+/**
+ * Give a handed-off block back to the task named by pOrigin, or destroy it.
+ *
+ * This is the only release path for a block that has left its producer task. The holder does not
+ * need to remember anything about the producer beyond pOrigin: the ids are resolved against the
+ * live task contexts, and the block goes back into that task's pool when they resolve. When they do
+ * not, the producer is gone and no pool can take the block, so ownership transfers to the caller
+ * and the block is destroyed here -- callers must not touch pBlock afterwards in either case.
+ *
+ * pOrigin may be NULL, which means the block never had a producer to return to; it is destroyed.
+ */
+void qReturnHandoffBlockByIds(const SLocalBlockOrigin* pOrigin, SSDataBlock* pBlock);
+
 int32_t qExecutorInit(void);
 void    qResetTaskCode(qTaskInfo_t tinfo);
 bool    qStreamResetTaskForRetry(qTaskInfo_t tinfo);
@@ -436,6 +561,12 @@ int32_t qKillTask(qTaskInfo_t tinfo, int32_t rspCode, int64_t waitDuration);
 
 bool qTaskIsExecuting(qTaskInfo_t qinfo);
 
+/** Whether an updated operator parameter is still waiting for the next execution to consume it. */
+bool qIsOperatorParamPending(qTaskInfo_t qinfo);
+
+/** Wait until an executor task is no longer owned by an execution thread. */
+int32_t qWaitTaskIdle(qTaskInfo_t qinfo, int64_t waitDurationMs);
+
 /**
  * destroy query info structure
  * @param qHandle
@@ -448,6 +579,34 @@ int32_t qGetTaskMemorySize(qTaskInfo_t tinfo, int64_t *pBytes);
 void qProcessRspMsg(void* parent, struct SRpcMsg* pMsg, struct SEpSet* pEpSet);
 
 int32_t qGetExplainExecInfo(qTaskInfo_t tinfo, SArray* pExecInfoList);
+int32_t qGetParaExplainExecInfo(qTaskInfo_t tinfo, SArray* pExecInfoList);
+int32_t qCreateTaskParaLocalMerge(uint64_t queryId, uint64_t clientId, int32_t functionId, int32_t memberCount,
+                                  void** ppHandle);
+/** Cancel a task-private local-merge attempt without touching the node registry. */
+int32_t qCancelTaskParaLocalMerge(void* handle);
+int32_t qCompleteTaskParaLocalMerge(void* handle, int32_t paraId);
+void    qFailTaskParaLocalMerge(void* handle, int32_t paraId, int32_t code);
+void    qReleaseTaskParaLocalMerge(void* handle, bool cancel);
+int32_t qAcquireNodeLocalMergeState(const SLocalMergeRuntimeContract* pContract, int32_t reducerId, void** ppHandle);
+/** Cancel a node-scope local-merge attempt without exposing its registry header type. */
+int32_t qCancelNodeLocalMergeState(void* handle);
+int32_t qRegisterNodeLocalMergeProducer(void* handle, const SLocalMergeMemberIdentity* pIdentity);
+int32_t qCompleteNodeLocalMergeProducer(void* handle, const SLocalMergeMemberIdentity* pIdentity);
+void    qFailNodeLocalMergeProducer(void* handle, const SLocalMergeMemberIdentity* pIdentity, int32_t code);
+void    qReleaseNodeLocalMergeState(void* handle, bool cancel);
+/** Initialize or validate the reducer payload attached to a local-merge header. */
+int32_t qInitLocalMergeReducer(void* handle, const SLocalMergeReducerOps* pOps, const void* pParam, void** ppPayload);
+/** Merge one producer partial into the header payload. */
+int32_t qPutLocalMergeData(void* handle, const SLocalMergeMemberIdentity* pIdentity, const void* pInput);
+/** Borrow the immutable reducer payload after all expected producers complete. */
+int32_t qReadLocalMergeResult(void* handle, const void** ppPayload);
+/**
+ * Fence an existing node-scope local-merge header before its runtime contract
+ * is replaced. This API never creates a header. A non-released fence returns
+ * TSDB_CODE_ACTION_IN_PROGRESS and keeps the cancelled registry tombstone
+ * until every old task reference is released.
+ */
+int32_t qFenceNodeLocalMergeState(const SLocalMergeRuntimeContract* pContract, bool* pReleased);
 
 // Pass a complete window computed with this interval and timezone.
 void getNextTimeWindow(const SInterval* pInterval, STimeWindow* tw,
@@ -456,6 +615,43 @@ void        getInitialStartTimeWindow(SInterval* pInterval, TSKEY ts, STimeWindo
 STimeWindow getAlignQueryTimeWindow(const SInterval* pInterval, int64_t key);
 
 SArray* qGetQueriedTableListInfo(qTaskInfo_t tinfo);
+int32_t qCreateParaTableListSnapshot(qTaskInfo_t tinfo, int64_t* pScanNodeId, void** ppList);
+int32_t qGetParaTableListCount(const void* pList, int32_t* pCount);
+int32_t qGetParaTableListTableUid(const void* pList, int32_t index, uint64_t* pUid);
+int32_t qGetParaTableListIsSuper(const void* pList, bool* pIsSuper);
+int32_t qGetParaTableListGroupCount(const void* pList, int32_t* pCount);
+int32_t qGetParaTableListSnapshotInfo(const void* pList, uint64_t* pCatalogEpoch, uint64_t* pTableListVersion);
+int32_t qCreateParaScanTableListSlice(void* pList, int64_t scanNodeId, const SParaRange* pRange, void** ppSlices);
+/*
+ * Converts the reader's inclusive window at the executor boundary only.
+ *
+ * pBounded is false when the scan has no upper bound (ekey == INT64_MAX). The range is still
+ * returned with endExclusive == INT64_MAX as the "no upper bound" sentinel; FILE_SET sharding
+ * derives the real upper bound from file-set metadata instead of the scan predicate.
+ */
+int32_t qGetParaTaskTimeRange(qTaskInfo_t tinfo, SParaTimeRange* pRange, bool* pBounded);
+/* Applies a validated half-open parallel range to one reader instance. */
+int32_t qApplyParaTimeRangeToReadHandle(SReadHandle* pHandle, const SParaTimeRange* pRange);
+/*
+ * Samples a fixed-width column of the plan's table scan (tables spread across the list, up to 64
+ * blocks) and returns its observed [min, max]. Preprocess uses it to bound a group key's
+ * cardinality before deciding how many producer shards to create. An expression key, a
+ * variable-width column, or a scan that yields no sample reports *pHave = false; callers must
+ * treat that as "unknown", not as a small domain.
+ */
+int32_t qSampleScanColumnRange(SReadHandle* pHandle, SSubplan* pSubplan, qTaskInfo_t tinfo, int16_t slot, int8_t type,
+                               double* pMin, double* pMax, bool* pHave);
+/*
+ * Counts the distinct values a fixed-width column shows in a bounded sample of the plan's table
+ * scan. The count saturates at maxDistinct and pRows reports the sampled row count, so the caller
+ * can compare occupancy (distinct/sampled rows): a high ratio means a high-cardinality key.
+ * *pHave is false when the scan yields no sample.
+ */
+int32_t qSampleScanColumnDistinct(SReadHandle* pHandle, SSubplan* pSubplan, qTaskInfo_t tinfo, int16_t slot,
+                                  int8_t type, int32_t maxBlocks, int64_t maxRows, int32_t* pDistinct,
+                                  int64_t* pRows, bool* pHave);
+void    qReleaseParaTableListSnapshot(void* pList);
+void    qDestroyParaScanTableListSlices(void* pSlices);
 
 int32_t qStreamPrepareScan(qTaskInfo_t tinfo, STqOffsetVal* pOffset, int8_t subType);
 
@@ -638,6 +834,13 @@ SNode*  getTagCondNodeForQueryTmq(void* tinfo);
 // Pre-initialize external-window runtime (batch mode) from subquery results so that
 // downstream scan can build table list with baseGId via stream multi-group path.
 int32_t extWinPreInitFromSubquery(SPhysiNode* pNode, SExecTaskInfo* pTaskInfo);
+/*
+ * Copy the batch external-window list initialized from the subquery: one entry per window row,
+ * [skey, ekey] = [wstart, wend]. The caller owns *ppWindows (taosMemoryFree). A task without a
+ * non-grouped external-window list (partitioned/grouped or not initialized yet) returns a
+ * non-success code, which lets the caller keep the serial plan.
+ */
+int32_t qGetExtWinWindows(qTaskInfo_t tinfo, STimeWindow** ppWindows, int32_t* pCount);
 void    qCleanupExternalWindowGroupCtx(SSHashObj* pGroupCalcInfos);
 
 // Federated query: retrieve the remote-side error message stored in the task info.

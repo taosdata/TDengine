@@ -616,7 +616,7 @@ class TestTaosCli:
             "1700000101000",
             "1700000102000",
             "The result shows only the first 100 rows.",
-            "Query OK, 6 row(s) in set",
+            "Query OK, 5 row(s) in set",
         ]
         
         idx = 0

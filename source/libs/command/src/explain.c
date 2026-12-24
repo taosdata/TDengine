@@ -29,12 +29,13 @@
 #include "extConnector.h"
 #include "influxql.h"
 #include "tmsg.h"
+#include "tglobal.h"
 #include "ttime.h"
 #include "tutil.h"
 
 char *gJoinTypeStr[JOIN_TYPE_MAX_VALUE][JOIN_STYPE_MAX_VALUE] = {
            /* NONE                OUTER                  SEMI                  ANTI                   ASOF                   WINDOW */
-/*INNER*/  {"Inner Join",         NULL,                  NULL,                 NULL,                  NULL,                  NULL},
+/*INNER*/  {"Inner Join",         NULL,                  NULL,                 NULL,                  "Inner ASOF Join",     "Inner Window Join"},
 /*LEFT*/   {"Left Join",          "Left Join",           "Left Semi Join",     "Left Anti Join",      "Left ASOF Join",      "Left Window Join"},
 /*RIGHT*/  {"Right Join",         "Right Join",          "Right Semi Join",    "Right Anti Join",     "Right ASOF Join",     "Right Window Join"},
 /*FULL*/   {"Full Join",          "Full Join",           NULL,                 NULL,                  NULL,                  NULL},
@@ -101,6 +102,111 @@ static int32_t qExplainAppendGroupResRowsByVgIds(void *pCtx, int32_t groupId, in
                                                  bool grpSingleChannel, const SArray* pVgIds);
 static int32_t qExplainAppendCorrelationPlan(const SCorrelationTemplateNode* pTemplate, SExplainCtx* pCtx,
                                              int32_t level);
+static int32_t qExplainResAppendRow(SExplainCtx* ctx, char* tbuf, int32_t len, int32_t level);
+static int32_t qExplainGenerateResNodeParaExecInfo(SPhysiNode* pNode, SArray** ppExecInfo, SExplainGroup* group);
+static int32_t qExplainAppendOrdinalRow(const SExplainResNode* pResNode, SExplainCtx* ctx, int32_t level);
+static int32_t qExplainAppendParaPlanRow(const SExplainResNode* pResNode, SExplainCtx* ctx, int32_t level);
+
+static const char* qExplainOutputShardModeName(EOutputShardMode outputMode) {
+  switch (outputMode) {
+    case OUTPUT_SHARD_KEEP_INPUT:
+      return "keep_input";
+    case OUTPUT_SHARD_STATIC_ROUTE:
+      return "static_route";
+    case OUTPUT_SHARD_HASH_GROUP:
+      return "hash_group";
+    case OUTPUT_SHARD_ROUND_ROBIN:
+      return "round_robin";
+    case OUTPUT_SHARD_RANGE:
+      return "range";
+    case OUTPUT_SHARD_NONE:
+    default:
+      return "none";
+  }
+}
+
+/* Plan-level names of the parallelism contract fields, used by the "Parallel:" row. */
+static const char* qExplainParaInputName(const SParaExecDesc* pDesc) {
+  switch (pDesc->inputType) {
+    case PARA_EXEC_TABLE:
+      return "table";
+    case PARA_EXEC_GROUP:
+      return "group";
+    case PARA_EXEC_TIME_RANGE:
+      // The transport is always a time range. FILE_SET splits at physical file starts, DURATION
+      // at file-window boundaries, and a plain TIME split has neither flag.
+      if (pDesc->fileSetDimension) return "file_set";
+      return pDesc->durationDimension ? "duration" : "time";
+    case PARA_EXEC_BLOCK_RANGE:
+      return "block_range";
+    case PARA_EXEC_EXCHANGE:
+      return "exchange";
+    case PARA_EXEC_NONE:
+    default:
+      return "none";
+  }
+}
+
+/* Name of one executor's actual input-range type, in the plan contract's vocabulary. */
+static const char* qExplainParaRuntimeInputName(EParaExecInput type, bool durationDimension,
+                                                bool fileSetDimension) {
+  if (PARA_EXEC_TIME_RANGE == type) {
+    if (fileSetDimension) return "file_set";
+    return durationDimension ? "duration" : "time";
+  }
+  switch (type) {
+    case PARA_EXEC_TABLE:
+      return "table";
+    case PARA_EXEC_GROUP:
+      return "group";
+    case PARA_EXEC_BLOCK_RANGE:
+      return "block_range";
+    case PARA_EXEC_EXCHANGE:
+      return "exchange";
+    default:
+      return "none";
+  }
+}
+
+static const char* qExplainParaMethodName(EParaExecMethod method) {
+  switch (method) {
+    case PARA_METHOD_HASH:
+      return "hash";
+    case PARA_METHOD_METADATA:
+      return "metadata";
+    case PARA_METHOD_RANGE:
+    default:
+      return "range";
+  }
+}
+
+static const char* qExplainParaOutputDimName(EOutputDimType dimType) {
+  switch (dimType) {
+    case OUTPUT_DIM_TABLE:
+      return "table";
+    case OUTPUT_DIM_COLUMN:
+      return "column";
+    case OUTPUT_DIM_TAG:
+      return "tag";
+    case OUTPUT_DIM_NONE:
+    default:
+      return "none";
+  }
+}
+
+static int32_t qExplainExchangeOutputShardCount(const SExchangePhysiNode* pExchange, int32_t producerCount) {
+  if (NULL == pExchange || !pExchange->paraContract.outputShardRequired ||
+      pExchange->paraContract.para.outputMode == OUTPUT_SHARD_NONE) {
+    return 1;
+  }
+
+  const SParaExecDesc* pPara = &pExchange->paraContract.para;
+  if ((pPara->outputMode == OUTPUT_SHARD_HASH_GROUP || pPara->outputMode == OUTPUT_SHARD_ROUND_ROBIN) &&
+      pPara->maxParaCount > 0) {
+    return pPara->maxParaCount;
+  }
+  return producerCount;
+}
 
 static void qExplainStripRemoteSqlAliasPattern(char *sql, const char *quoteToken) {
   if (sql == NULL || quoteToken == NULL || quoteToken[0] == '\0') {
@@ -317,6 +423,7 @@ void qExplainFreeResNode(SExplainResNode *resNode) {
   }
 
   taosArrayDestroy(resNode->pExecInfo);
+  taosArrayDestroy(resNode->pParaExecInfo);
 
   SNode *node = NULL;
   FOREACH(node, resNode->pChildren) { qExplainFreeResNode((SExplainResNode *)node); }
@@ -500,6 +607,53 @@ static int32_t qExplainGenerateResNodeExecInfo(SPhysiNode *pNode, SArray **pExec
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t qExplainGenerateResNodeParaExecInfo(SPhysiNode* pNode, SArray** ppExecInfo, SExplainGroup* group) {
+  if (NULL == pNode || NULL == ppExecInfo || NULL == group) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppExecInfo = NULL;
+  /*
+   * Only the cut point of a fragment carries the parallel descriptor, but every operator inside
+   * the fragment runs once per executor and reports its own record under the identity assigned
+   * to it by the planner. Match on the identity alone: a node without its own descriptor (a scan
+   * fused below its partial aggregate, for example) still owns per-executor records, and the
+   * per-vnode totals cannot be reconstructed from the single response record it would otherwise
+   * fall back to.
+   */
+  if (!pNode->paraPlan.operatorIdentity.assigned || NULL == group->nodeExecInfo) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SArray* pRecords = taosArrayInit(4, sizeof(SExplainParaExecInfo));
+  if (NULL == pRecords) {
+    return terrno;
+  }
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(group->nodeExecInfo); ++i) {
+    const SExplainRsp* pRsp = taosArrayGet(group->nodeExecInfo, i);
+    if (NULL == pRsp || pRsp->numOfParaExecInfo < 0 ||
+        (pRsp->numOfParaExecInfo > 0 && NULL == pRsp->paraExecInfo)) {
+      taosArrayDestroy(pRecords);
+      return TSDB_CODE_INVALID_MSG;
+    }
+    for (int32_t j = 0; j < pRsp->numOfParaExecInfo; ++j) {
+      const SExplainParaExecInfo* pRecord = &pRsp->paraExecInfo[j];
+      if (pRecord->operatorOrdinal == pNode->paraPlan.operatorIdentity.ordinal &&
+          (pRecord->operatorType == 0 || pRecord->operatorType == nodeType((const SNode*)pNode)) &&
+          NULL == taosArrayPush(pRecords, pRecord)) {
+        int32_t code = terrno;
+        taosArrayDestroy(pRecords);
+        return code;
+      }
+    }
+  }
+  if (taosArrayGetSize(pRecords) == 0) {
+    taosArrayDestroy(pRecords);
+  } else {
+    *ppExecInfo = pRecords;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t qExplainGenerateResNode(SSubplan *plan, SPhysiNode *pNode, SExplainGroup *group, SExplainResNode **pResNode) {
   if (NULL == pNode) {
     *pResNode = NULL;
@@ -519,6 +673,7 @@ static int32_t qExplainGenerateResNode(SSubplan *plan, SPhysiNode *pNode, SExpla
 
   if (group->nodeExecInfo) {
     QRY_ERR_JRET(qExplainGenerateResNodeExecInfo(pNode, &resNode->pExecInfo, group));
+    QRY_ERR_JRET(qExplainGenerateResNodeParaExecInfo(pNode, &resNode->pParaExecInfo, group));
   }
 
   QRY_ERR_JRET(qExplainGenerateResChildren(plan, pNode, group, &resNode->pChildren));
@@ -601,6 +756,171 @@ static int32_t qExplainResAppendRow(SExplainCtx *ctx, char *tbuf, int32_t len, i
   }
 
   return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * The operator ordinal is the identifier users write into PARA_CONTROL position rules. It is shown
+ * only when the client asked for it (queryExplainOrdinal) and only for nodes the planner actually
+ * numbered; the row sits directly under the operator it belongs to, like the other auxiliary rows.
+ */
+static int32_t qExplainAppendOrdinalRow(const SExplainResNode* pResNode, SExplainCtx* ctx, int32_t level) {
+  if (!tsQueryExplainOrdinal || NULL == pResNode || NULL == ctx || NULL == pResNode->pNode) {
+    return TSDB_CODE_SUCCESS;
+  }
+  const SParaOperatorIdentity* pIdentity = &pResNode->pNode->paraPlan.operatorIdentity;
+  if (!pIdentity->assigned) {
+    return TSDB_CODE_SUCCESS;
+  }
+  bool    isVerboseLine = true;
+  char*   tbuf = ctx->tbuf;
+  int32_t tlen = 0;
+  EXPLAIN_ROW_NEW(level + 1, "Operator #%d", pIdentity->ordinal);
+  EXPLAIN_ROW_END();
+  return qExplainResAppendRow(ctx, tbuf, tlen, level + 1);
+}
+
+/*
+ * The plan-level parallel contract of a subplan, printed once under its top operator. A parallel
+ * subplan holds exactly one enabled descriptor (the cut point), and every operator in the
+ * fragment runs under that contract. The plan-time row states the requested executor cap
+ * (`maxExecutors`); under EXPLAIN ANALYZE the actual executor count (`executors`) and the
+ * distribution of the executors' real input dimensions (`inputs`) are appended to the same row.
+ * Serial subplans print nothing.
+ */
+static const SArray* qExplainFindOwnerExecInfo(const SExplainResNode* pResNode, const SSubplan* pPlan) {
+  if (NULL == pResNode || pResNode->pPlan != pPlan) {
+    return NULL;
+  }
+  if (pResNode->pNode != NULL && pResNode->pNode->paraPlan.para.enabled && pResNode->pParaExecInfo != NULL) {
+    return pResNode->pParaExecInfo;
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pResNode->pChildren) {
+    const SArray* pFound = qExplainFindOwnerExecInfo((const SExplainResNode*)pChild, pPlan);
+    if (pFound != NULL) {
+      return pFound;
+    }
+  }
+  return NULL;
+}
+
+static int32_t qExplainAppendParaPlanRow(const SExplainResNode* pResNode, SExplainCtx* ctx, int32_t level) {
+  if (NULL == pResNode || NULL == pResNode->pPlan || NULL == pResNode->pNode) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pResNode->pNode != pResNode->pPlan->pNode) {
+    return TSDB_CODE_SUCCESS;
+  }
+  const SParaExecDesc* pDesc = &pResNode->pPlan->para;
+  if (!pDesc->enabled) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (!ctx->verbose && EXPLAIN_MODE_ANALYZE != ctx->mode) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  bool    isVerboseLine = true;
+  char*   tbuf = ctx->tbuf;
+  int32_t tlen = 0;
+  EXPLAIN_ROW_NEW(level + 1, "Parallel: maxExecutors=%d", pDesc->maxParaCount);
+  if (EXPLAIN_MODE_ANALYZE == ctx->mode) {
+    // The descriptor may sit on an inner operator (an InitPlan's scan under its projection). The
+    // plan-level row stays on the subplan top; the runtime counts come from the owning operator.
+    const SArray* pExecInfo = qExplainFindOwnerExecInfo(pResNode, pResNode->pPlan);
+    int32_t      numExecutors = (NULL != pExecInfo) ? (int32_t)taosArrayGetSize(pExecInfo) : 0;
+    if (numExecutors > 0) {
+      /*
+       * The records are one per executor per producing task. Like every other runtime figure,
+       * report the average with the maximum beside it -- the number of executors a task ran --
+       * instead of summing the shards of every vnode.
+       */
+      int32_t taskNum = 0;
+      int32_t maxPerTask = 0;
+      for (int32_t i = 0; i < numExecutors; ++i) {
+        const SExplainParaExecInfo* pRecord = taosArrayGet(pExecInfo, i);
+        if (NULL == pRecord) {
+          continue;
+        }
+        bool    countedBefore = false;
+        int32_t perTask = 0;
+        for (int32_t j = 0; j < numExecutors; ++j) {
+          const SExplainParaExecInfo* pPeer = taosArrayGet(pExecInfo, j);
+          if (NULL == pPeer || pPeer->taskId != pRecord->taskId) {
+            continue;
+          }
+          if (j < i) {
+            countedBefore = true;
+          }
+          ++perTask;
+        }
+        if (countedBefore) {
+          continue;
+        }
+        ++taskNum;
+        maxPerTask = TMAX(maxPerTask, perTask);
+      }
+      if (taskNum > 0) {
+        EXPLAIN_ROW_APPEND(" executors=%.1f(%d)", (double)numExecutors / taskNum, maxPerTask);
+      } else {
+        EXPLAIN_ROW_APPEND(" executors=%d", numExecutors);
+      }
+    }
+    /*
+     * The final input dimension is the one preprocess chose. The server may have switched the
+     * plan's candidate (for example to BLOCK), so derive the dimension from the executors'
+     * actual input ranges: a fragment with real shards reports the single dimension its
+     * executors received. A dynamic virtual-stable DQC decides its TABLE shards at run time,
+     * so the dimension comes from the DQC's ANALYZE payload instead (ctx->dqcTableShards).
+     * The consumer side of an exchange reports `exchange`; a single-executor producer is the
+     * serial path and reports no dimension.
+     */
+    EParaExecInput dim = PARA_EXEC_NONE;
+    bool          unique = false;
+    bool          dimDuration = pDesc->durationDimension;
+    bool          dimFileSet = pDesc->fileSetDimension;
+    if (pExecInfo != NULL) {
+      for (int32_t i = 0; i < taosArrayGetSize(pExecInfo); ++i) {
+        const SExplainParaExecInfo* pRecord = taosArrayGet(pExecInfo, i);
+        if (NULL == pRecord || PARA_EXEC_NONE == pRecord->inputRange.type) {
+          continue;
+        }
+        if (!unique) {
+          dim = pRecord->inputRange.type;
+          // The coordinator's plan copy may carry the planner's structural candidate, while
+          // preprocess may have replaced it (single-input TABLE -> DURATION, TIME -> DURATION).
+          // The executor record carries the final dimension actually used.
+          dimDuration = pRecord->durationDimension;
+          dimFileSet = pRecord->fileSetDimension;
+          unique = true;
+        } else if (dim != pRecord->inputRange.type || dimDuration != pRecord->durationDimension ||
+                   dimFileSet != pRecord->fileSetDimension) {
+          unique = false;
+          dim = PARA_EXEC_NONE;
+          break;
+        }
+      }
+    }
+    if (unique && numExecutors > 1) {
+      EXPLAIN_ROW_APPEND(" inputDim=%s", qExplainParaRuntimeInputName(dim, dimDuration, dimFileSet));
+    } else if (numExecutors > 1 && (pDesc->dynamicShards || ctx->dqcTableShards)) {
+      // A dynamic virtual-stable DQC has no plan-time input range for its producer fragments;
+      // its ANALYZE payload reports the TABLE shards it dispatched at run time (one per virtual
+      // child), and the DQC's own descriptor carries the same dimension when it is the producer.
+      EXPLAIN_ROW_APPEND(" inputDim=table");
+    } else if (PARA_EXEC_EXCHANGE == pDesc->inputType) {
+      EXPLAIN_ROW_APPEND(" inputDim=%s", qExplainParaInputName(pDesc));
+    }
+  }
+  EXPLAIN_ROW_APPEND(" inputMethod=%s outputMode=%s outputDim=%s",
+                     qExplainParaMethodName(pDesc->inputMethod),
+                     qExplainOutputShardModeName(pDesc->outputMode),
+                     qExplainParaOutputDimName(pDesc->outputDim.type));
+  if (OUTPUT_DIM_NONE != pDesc->outputDim.type && pDesc->outputDim.numColumns > 0) {
+    EXPLAIN_ROW_APPEND("(%d cols)", (int)pDesc->outputDim.numColumns);
+  }
+  if (pDesc->dynamicShards) EXPLAIN_ROW_APPEND(" dynamic=1");
+  EXPLAIN_ROW_END();
+  return qExplainResAppendRow(ctx, tbuf, tlen, level + 1);
 }
 
 static int32_t qExplainAppendFilterRow(SExplainCtx *ctx, int32_t level,
@@ -948,11 +1268,115 @@ static int32_t compareExecInfo(const void* p1, const void* p2) {
   return p11->execElapsed <= p22->execElapsed ? -1 : 1;
 }
 
+/*
+ * Row totals at the vnode level.
+ *
+ * A parallel vnode runs several executors and every executor reports the rows it handled, so the
+ * rows of one vnode add up. The line describes one vnode, exactly like the original multi-vnode
+ * output did: the average vnode with the largest one in parentheses. Averaging the executor
+ * records instead would print a fraction of what the vnode actually scanned.
+ *
+ * pParaRecords, when given, holds the parallel-executor records: their task id names the vnode.
+ * Otherwise the response record's vnode id is the key.
+ */
+static void qExplainRowTotalsPerVnode(const SArray *pSamples, const SArray *pParaRecords, bool input,
+                                      double *pAvg, uint64_t *pMax) {
+  *pAvg = 0;
+  *pMax = 0;
+  int32_t n = (int32_t)taosArrayGetSize(pSamples);
+  if (n <= 0) {
+    return;
+  }
+
+  bool *pVisited = taosMemoryCalloc(n, sizeof(bool));
+  if (NULL == pVisited) {
+    return;
+  }
+
+  uint64_t total = 0;
+  uint64_t maxSum = 0;
+  int32_t  groups = 0;
+  for (int32_t i = 0; i < n; ++i) {
+    if (pVisited[i]) {
+      continue;
+    }
+    const SExplainExecInfo *pSample = taosArrayGet(pSamples, i);
+    if (NULL == pSample) {
+      continue;
+    }
+    int64_t key = 0;
+    if (NULL != pParaRecords) {
+      const SExplainParaExecInfo *pPara = taosArrayGet(pParaRecords, i);
+      key = (NULL != pPara) ? (int64_t)pPara->taskId : 0;
+    } else {
+      key = (int64_t)pSample->vgId;
+    }
+
+    uint64_t sum = input ? pSample->inputRows : pSample->numOfRows;
+    pVisited[i] = true;
+    for (int32_t j = i + 1; j < n; ++j) {
+      if (pVisited[j]) {
+        continue;
+      }
+      const SExplainExecInfo *pPeer = taosArrayGet(pSamples, j);
+      if (NULL == pPeer) {
+        continue;
+      }
+      int64_t peerKey = 0;
+      if (NULL != pParaRecords) {
+        const SExplainParaExecInfo *pPara = taosArrayGet(pParaRecords, j);
+        peerKey = (NULL != pPara) ? (int64_t)pPara->taskId : 0;
+      } else {
+        peerKey = (int64_t)pPeer->vgId;
+      }
+      if (peerKey != key) {
+        continue;
+      }
+      sum += input ? pPeer->inputRows : pPeer->numOfRows;
+      pVisited[j] = true;
+    }
+    total += sum;
+    maxSum = TMAX(maxSum, sum);
+    ++groups;
+  }
+
+  taosMemoryFree(pVisited);
+  if (groups > 0) {
+    *pAvg = (double)total / groups;
+    *pMax = maxSum;
+  }
+}
+
 static int32_t qExplainExecAnalyze(const SExplainResNode *pResNode,
                                    SExplainCtx *ctx, int32_t level) {
   if (NULL == pResNode || NULL == pResNode->pExecInfo ||
       taosArrayGetSize(pResNode->pExecInfo) == 0) {
     return TSDB_CODE_SUCCESS;
+  }
+
+  /*
+   * An operator that owns the parallel descriptor reports its timing through the per-executor
+   * records instead of the per-response one. Sample those executors exactly like the ordinary
+   * line samples the responses: every field is the average of the samples with the maximum
+   * beside it, never a sum across the shards.
+   */
+  SArray*       pParaSamples = NULL;
+  const SArray* pSamples = pResNode->pExecInfo;
+  if (NULL != pResNode->pParaExecInfo && taosArrayGetSize(pResNode->pParaExecInfo) > 0) {
+    int32_t count = (int32_t)taosArrayGetSize(pResNode->pParaExecInfo);
+    pParaSamples = taosArrayInit(count, sizeof(SExplainExecInfo));
+    if (NULL == pParaSamples) {
+      return terrno;
+    }
+    for (int32_t i = 0; i < count; ++i) {
+      const SExplainParaExecInfo* pRecord = taosArrayGet(pResNode->pParaExecInfo, i);
+      if (NULL == pRecord || taosArrayPush(pParaSamples, &pRecord->execInfo) == NULL) {
+        int32_t code = (NULL == pRecord) ? TSDB_CODE_INVALID_PARA : terrno;
+        taosArrayDestroy(pParaSamples);
+        QRY_RET(code);
+      }
+    }
+    pSamples = pParaSamples;
   }
 
   bool    isVerboseLine = true;
@@ -962,23 +1386,26 @@ static int32_t qExplainExecAnalyze(const SExplainResNode *pResNode,
   char    createMaxTs[32] = {0};
   EXPLAIN_ROW_NEW(level + 1, EXPLAIN_EXEC_COST_FORMAT);
 
-  int32_t nodeNum = (int32_t)taosArrayGetSize(pResNode->pExecInfo);
+  int32_t nodeNum = (int32_t)taosArrayGetSize(pSamples);
   SExplainExecInfo execInfo = {0};
   SExplainExecInfo maxExecInfo = {0};
   maxExecInfo.execCreate = INT64_MIN;
   maxExecInfo.execStart = INT64_MIN;
 
   for (int32_t i = 0; i < nodeNum; ++i) {
-    const SExplainExecInfo *pExecInfo = taosArrayGet(pResNode->pExecInfo, i);
+    const SExplainExecInfo *pExecInfo = taosArrayGet(pSamples, i);
     if (pExecInfo == NULL) {
       qError("%s failed at line %d, execInfo is NULL",
              __func__, __LINE__);
-      return TSDB_CODE_INVALID_PARA;
+      taosArrayDestroy(pParaSamples);
+      QRY_RET(TSDB_CODE_INVALID_PARA);
     }
     execInfo.execElapsed += pExecInfo->execElapsed;
     execInfo.execCreate += pExecInfo->execCreate;
     execInfo.execStart += pExecInfo->execStart;
     execInfo.execTimes += pExecInfo->execTimes;
+    execInfo.inputRows += pExecInfo->inputRows;
+    execInfo.numOfRows += pExecInfo->numOfRows;
     execInfo.inputWaitElapsed += pExecInfo->inputWaitElapsed;
     execInfo.outputWaitElapsed += pExecInfo->outputWaitElapsed;
 
@@ -986,6 +1413,8 @@ static int32_t qExplainExecAnalyze(const SExplainResNode *pResNode,
     maxExecInfo.execCreate = TMAX(maxExecInfo.execCreate, pExecInfo->execCreate);
     maxExecInfo.execStart = TMAX(maxExecInfo.execStart, pExecInfo->execStart);
     maxExecInfo.execTimes = TMAX(maxExecInfo.execTimes, pExecInfo->execTimes);
+    maxExecInfo.inputRows = TMAX(maxExecInfo.inputRows, pExecInfo->inputRows);
+    maxExecInfo.numOfRows = TMAX(maxExecInfo.numOfRows, pExecInfo->numOfRows);
     maxExecInfo.inputWaitElapsed = TMAX(maxExecInfo.inputWaitElapsed, pExecInfo->inputWaitElapsed);
     maxExecInfo.outputWaitElapsed = TMAX(maxExecInfo.outputWaitElapsed, pExecInfo->outputWaitElapsed);
   }
@@ -1045,30 +1474,154 @@ static int32_t qExplainExecAnalyze(const SExplainResNode *pResNode,
                        EXPLAIN_CONVERT_TS_US_TO_MS(execInfo.outputWaitElapsed) / nodeNum,
                        EXPLAIN_CONVERT_TS_US_TO_MS(maxExecInfo.outputWaitElapsed));
   }
+  /* Row counts are vnode totals: the executors of one vnode add up. */
+  double   inputRowsAvg = 0, outputRowsAvg = 0;
+  uint64_t inputRowsMax = 0, outputRowsMax = 0;
+  qExplainRowTotalsPerVnode(pSamples, pParaSamples != NULL ? pResNode->pParaExecInfo : NULL, true, &inputRowsAvg,
+                            &inputRowsMax);
+  qExplainRowTotalsPerVnode(pSamples, pParaSamples != NULL ? pResNode->pParaExecInfo : NULL, false, &outputRowsAvg,
+                            &outputRowsMax);
+  if (nodeNum == 1) {
+    EXPLAIN_ROW_APPEND(EXPLAIN_INPUT_ROWS_FORMAT, inputRowsMax);
+    EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
+    EXPLAIN_ROW_APPEND(EXPLAIN_OUTPUT_ROWS_FORMAT, outputRowsMax);
+  } else {
+    EXPLAIN_ROW_APPEND(EXPLAIN_INPUT_ROWS_FORMAT_EXT, inputRowsAvg, inputRowsMax);
+    EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
+    EXPLAIN_ROW_APPEND(EXPLAIN_OUTPUT_ROWS_FORMAT_EXT, outputRowsAvg, outputRowsMax);
+  }
   EXPLAIN_ROW_END();
-  QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level+1));
-
-  return TSDB_CODE_SUCCESS;
+  int32_t rc = qExplainResAppendRow(ctx, tbuf, tlen, level+1);
+  taosArrayDestroy(pParaSamples);
+  QRY_RET(rc);
 }
 
 /**
   @brief Analyze the IO of the scan nodes and append the result to the
   explain results.
 */
-static int32_t qExplainIOAnalyze(const SExplainResNode *pResNode,
-                                 SExplainCtx *ctx, int32_t level) {
+/*
+ * Per-vnode scan counters. The block and row counters of one vnode's executors add up, so the
+ * I/O line reports one vnode like the original multi-vnode output did: the average vnode with
+ * the largest in parentheses. Elapsed times stay per executor: they run concurrently, so adding
+ * them would count the same wall time once per executor.
+ */
+static uint64_t qExplainSampleGroupKey(const SArray *pParaRecords, int32_t idx, int32_t vgId) {
+  if (pParaRecords == NULL) {
+    return (uint64_t)(int64_t)vgId;
+  }
+  const SExplainParaExecInfo *pPara = taosArrayGet(pParaRecords, idx);
+  return pPara == NULL ? 0 : pPara->taskId;
+}
+
+static void qExplainScanCountsPerVnode(const SArray *pExecInfo, const SArray *pParaRecords,
+                                       STableScanAnalyzeInfo *pAvg, STableScanAnalyzeInfo *pMax) {
+  if (NULL == pExecInfo || NULL == pAvg || NULL == pMax) {
+    return;
+  }
+  int32_t n = (int32_t)taosArrayGetSize(pExecInfo);
+  if (n <= 0 || (pParaRecords != NULL && (int32_t)taosArrayGetSize(pParaRecords) != n)) {
+    return;
+  }
+
+  bool *pVisited = taosMemoryCalloc(n, sizeof(bool));
+  if (NULL == pVisited) {
+    return;
+  }
+
+  int64_t  total[6] = {0};
+  int64_t  maxSum[6] = {0};
+  uint64_t checkTotal = 0;
+  uint64_t checkMax = 0;
+  int32_t  groups = 0;
+  for (int32_t i = 0; i < n; ++i) {
+    if (pVisited[i]) {
+      continue;
+    }
+    const SExplainExecInfo *pSample = taosArrayGet(pExecInfo, i);
+    if (NULL == pSample || NULL == pSample->verboseInfo ||
+        pSample->verboseLen < sizeof(STableScanAnalyzeInfo)) {
+      continue;
+    }
+    const STableScanAnalyzeInfo *pScan = (const STableScanAnalyzeInfo *)pSample->verboseInfo;
+    uint64_t key = qExplainSampleGroupKey(pParaRecords, i, pSample->vgId);
+
+    int64_t  sum[6] = {pScan->totalBlocks,     pScan->fileLoadBlocks, pScan->sttLoadBlocks,
+                       pScan->memLoadBlocks,   pScan->smaLoadBlocks,  pScan->composedBlocks};
+    uint64_t checkRows = pScan->checkRows;
+    pVisited[i] = true;
+
+    for (int32_t j = i + 1; j < n; ++j) {
+      if (pVisited[j]) {
+        continue;
+      }
+      const SExplainExecInfo *pPeer = taosArrayGet(pExecInfo, j);
+      if (NULL == pPeer || qExplainSampleGroupKey(pParaRecords, j, pPeer->vgId) != key ||
+          NULL == pPeer->verboseInfo || pPeer->verboseLen < sizeof(STableScanAnalyzeInfo)) {
+        continue;
+      }
+      const STableScanAnalyzeInfo *pPeerScan = (const STableScanAnalyzeInfo *)pPeer->verboseInfo;
+      sum[0] += pPeerScan->totalBlocks;
+      sum[1] += pPeerScan->fileLoadBlocks;
+      sum[2] += pPeerScan->sttLoadBlocks;
+      sum[3] += pPeerScan->memLoadBlocks;
+      sum[4] += pPeerScan->smaLoadBlocks;
+      sum[5] += pPeerScan->composedBlocks;
+      checkRows += pPeerScan->checkRows;
+      pVisited[j] = true;
+    }
+
+    for (int32_t k = 0; k < 6; ++k) {
+      total[k] += sum[k];
+      maxSum[k] = TMAX(maxSum[k], sum[k]);
+    }
+    checkTotal += checkRows;
+    checkMax = TMAX(checkMax, checkRows);
+    ++groups;
+  }
+
+  taosMemoryFree(pVisited);
+  if (groups <= 0) {
+    return;
+  }
+
+  pAvg->totalBlocks = total[0] / groups;
+  pAvg->fileLoadBlocks = total[1] / groups;
+  pAvg->sttLoadBlocks = total[2] / groups;
+  pAvg->memLoadBlocks = total[3] / groups;
+  pAvg->smaLoadBlocks = total[4] / groups;
+  pAvg->composedBlocks = total[5] / groups;
+  pAvg->checkRows = checkTotal / groups;
+
+  pMax->totalBlocks = maxSum[0];
+  pMax->fileLoadBlocks = maxSum[1];
+  pMax->sttLoadBlocks = maxSum[2];
+  pMax->memLoadBlocks = maxSum[3];
+  pMax->smaLoadBlocks = maxSum[4];
+  pMax->composedBlocks = maxSum[5];
+  pMax->checkRows = checkMax;
+}
+
+/*
+ * The scan's per-executor records live in pParaExecInfo when the scan runs inside a parallel
+ * fragment; the response-level array only holds what one executor (or the task itself)
+ * reported. Render the I/O line from the per-executor samples so one vnode's blocks and
+ * checkRows add up, and group the counters by the producing task.
+ */
+static int32_t qExplainIOAnalyzeSamples(SArray *pSamples, const SArray *pParaRecords,
+                                        SExplainCtx *ctx, int32_t level) {
   bool    isVerboseLine = true;
   char    *tbuf = ctx->tbuf;
   int32_t tlen = 0;
 
   /* sort groups' ExecInfo according to compute time in asc order */
-  taosArraySort(pResNode->pExecInfo, compareExecInfo);
-  int32_t nodeNum = (int32_t)taosArrayGetSize(pResNode->pExecInfo);
+  taosArraySort(pSamples, compareExecInfo);
+  int32_t nodeNum = (int32_t)taosArrayGetSize(pSamples);
   STableScanAnalyzeInfo analyzeInfo = {0};
   STableScanAnalyzeInfo maxAnalyzeInfo = {0};
 
   for (int32_t i = 0; i < nodeNum; ++i) {
-    const SExplainExecInfo *pExecInfo = taosArrayGet(pResNode->pExecInfo, i);
+    const SExplainExecInfo *pExecInfo = taosArrayGet(pSamples, i);
     if (pExecInfo == NULL || pExecInfo->verboseInfo == NULL ||
         pExecInfo->verboseLen < sizeof(STableScanAnalyzeInfo)) {
       qError("%s failed at line %d, scan verboseInfo is missing or too short",
@@ -1104,6 +1657,8 @@ static int32_t qExplainIOAnalyze(const SExplainResNode *pResNode,
     maxAnalyzeInfo.checkRows = TMAX(maxAnalyzeInfo.checkRows, pScanInfo->checkRows);
   }
 
+  qExplainScanCountsPerVnode(pSamples, pParaRecords, &analyzeInfo, &maxAnalyzeInfo);
+
   EXPLAIN_ROW_NEW(level + 1, EXPLAIN_IO_FORMAT);
   if (nodeNum == 1) {
     EXPLAIN_ROW_APPEND(EXPLAIN_TOTAL_BLOCKS_FORMAT, analyzeInfo.totalBlocks);
@@ -1135,22 +1690,22 @@ static int32_t qExplainIOAnalyze(const SExplainResNode *pResNode,
     EXPLAIN_ROW_NEW(level+2, EXPLAIN_CHECK_ROWS_FORMAT, analyzeInfo.checkRows);
   } else if (nodeNum > 1) {
     EXPLAIN_ROW_APPEND(EXPLAIN_TOTAL_BLOCKS_FORMAT_EXT,
-                       (double)analyzeInfo.totalBlocks / nodeNum, maxAnalyzeInfo.totalBlocks);
+                       (double)analyzeInfo.totalBlocks, maxAnalyzeInfo.totalBlocks);
     EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
     EXPLAIN_ROW_APPEND(EXPLAIN_FILE_LOAD_BLOCKS_FORMAT_EXT,
-                       (double)analyzeInfo.fileLoadBlocks / nodeNum, maxAnalyzeInfo.fileLoadBlocks);
+                       (double)analyzeInfo.fileLoadBlocks, maxAnalyzeInfo.fileLoadBlocks);
     EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
     EXPLAIN_ROW_APPEND(EXPLAIN_STT_LOAD_BLOCKS_FORMAT_EXT,
-                       (double)analyzeInfo.sttLoadBlocks / nodeNum, maxAnalyzeInfo.sttLoadBlocks);
+                       (double)analyzeInfo.sttLoadBlocks, maxAnalyzeInfo.sttLoadBlocks);
     EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
     EXPLAIN_ROW_APPEND(EXPLAIN_MEM_LOAD_BLOCKS_FORMAT_EXT,
-                       (double)analyzeInfo.memLoadBlocks / nodeNum, maxAnalyzeInfo.memLoadBlocks);
+                       (double)analyzeInfo.memLoadBlocks, maxAnalyzeInfo.memLoadBlocks);
     EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
     EXPLAIN_ROW_APPEND(EXPLAIN_SMA_LOAD_BLOCKS_FORMAT_EXT,
-                       (double)analyzeInfo.smaLoadBlocks / nodeNum, maxAnalyzeInfo.smaLoadBlocks);
+                       (double)analyzeInfo.smaLoadBlocks, maxAnalyzeInfo.smaLoadBlocks);
     EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
     EXPLAIN_ROW_APPEND(EXPLAIN_COMPOSED_BLOCKS_FORMAT_EXT,
-                       (double)analyzeInfo.composedBlocks / nodeNum, maxAnalyzeInfo.composedBlocks);
+                       (double)analyzeInfo.composedBlocks, maxAnalyzeInfo.composedBlocks);
     EXPLAIN_ROW_END();
     QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level+1));
 
@@ -1172,15 +1727,15 @@ static int32_t qExplainIOAnalyze(const SExplainResNode *pResNode,
     QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level+2));
 
     EXPLAIN_ROW_NEW(level+2, EXPLAIN_CHECK_ROWS_FORMAT_EXT,
-                     (double)analyzeInfo.checkRows / nodeNum, maxAnalyzeInfo.checkRows);
+                     (double)analyzeInfo.checkRows, maxAnalyzeInfo.checkRows);
 
     /* slowest query node information */
-    const SExplainExecInfo* slowestExecInfo = taosArrayGetLast(pResNode->pExecInfo);
+    const SExplainExecInfo* slowestExecInfo = taosArrayGetLast(pSamples);
     if (slowestExecInfo) {
       EXPLAIN_ROW_APPEND(EXPLAIN_BLANK_FORMAT);
       int32_t midIndex = (nodeNum - 1) / 2;
-      const SExplainExecInfo* midExecInfo = taosArrayGet(pResNode->pExecInfo, midIndex);
-      const SExplainExecInfo* fastestExecInfo = taosArrayGet(pResNode->pExecInfo, 0);
+      const SExplainExecInfo* midExecInfo = taosArrayGet(pSamples, midIndex);
+      const SExplainExecInfo* fastestExecInfo = taosArrayGet(pSamples, 0);
       double slowDeviation = midExecInfo->execElapsed > 0 ?
         ((double)slowestExecInfo->execElapsed - (double)midExecInfo->execElapsed) * 100.0 /
         (double)midExecInfo->execElapsed : 0;
@@ -1197,6 +1752,37 @@ static int32_t qExplainIOAnalyze(const SExplainResNode *pResNode,
   QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level+2));
 
   return TSDB_CODE_SUCCESS;
+}
+
+static int32_t qExplainIOAnalyze(const SExplainResNode *pResNode,
+                                 SExplainCtx *ctx, int32_t level) {
+  if (NULL == pResNode || NULL == pResNode->pExecInfo) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SArray*       pParaSamples = NULL;
+  SArray*       pSamples = pResNode->pExecInfo;
+  const SArray* pParaRecords = NULL;
+  if (NULL != pResNode->pParaExecInfo && taosArrayGetSize(pResNode->pParaExecInfo) > 0) {
+    int32_t count = (int32_t)taosArrayGetSize(pResNode->pParaExecInfo);
+    pParaSamples = taosArrayInit(count, sizeof(SExplainExecInfo));
+    if (NULL == pParaSamples) {
+      return terrno;
+    }
+    for (int32_t i = 0; i < count; ++i) {
+      const SExplainParaExecInfo* pRecord = taosArrayGet(pResNode->pParaExecInfo, i);
+      if (NULL == pRecord || NULL == taosArrayPush(pParaSamples, &pRecord->execInfo)) {
+        int32_t code = (NULL == pRecord) ? TSDB_CODE_INVALID_PARA : terrno;
+        taosArrayDestroy(pParaSamples);
+        return code;
+      }
+    }
+    pSamples = pParaSamples;
+    pParaRecords = pResNode->pParaExecInfo;
+  }
+
+  int32_t code = qExplainIOAnalyzeSamples(pSamples, pParaRecords, ctx, level);
+  taosArrayDestroy(pParaSamples);
+  return code;
 }
 
 static int32_t qExplainAppendAnalysisFuncRow(SExplainResNode *pResNode, SExplainCtx *ctx,
@@ -1909,6 +2495,15 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
     }
     case QUERY_NODE_PHYSICAL_PLAN_EXCHANGE: {
       SExchangePhysiNode *pExchNode = (SExchangePhysiNode *)pNode;
+      /*
+       * A local hand-off exchange of a compute fragment is cloned once per producer vgroup, and
+       * every clone has its source endpoint rewritten to its own paired producer task, so one
+       * exchange instance reads exactly one source. The source count is therefore reported as
+       * 1 (the per-clone meaning every other exchange line has); the cloned exec info is
+       * aggregated below as one group per vnode, not narrowed per childrenVgIds.
+       */
+      bool perCloneSources = NULL != pResNode->pPlan && SUBPLAN_TYPE_COMPUTE == pResNode->pPlan->subplanType &&
+                             pResNode->pPlan->execOnChildNode && pExchNode->localBlockExchange;
       int32_t nodeNum = 0;
       for (int32_t gid = pExchNode->srcStartGroupId; gid <= pExchNode->srcEndGroupId; ++gid) {
         SExplainGroup *group = taosHashGet(ctx->pCurrPlanCtx->groupHash, &gid, sizeof(gid));
@@ -1917,7 +2512,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
           QRY_ERR_RET(TSDB_CODE_APP_ERROR);
         }
 
-        if (pExchNode->childrenVgIds && group->nodeExecInfo) {
+        if (pExchNode->childrenVgIds && group->nodeExecInfo && !perCloneSources) {
           int32_t matchedCnt = 0;
           int32_t rspCnt = (int32_t)taosArrayGetSize(group->nodeExecInfo);
           for (int32_t j = 0; j < rspCnt; ++j) {
@@ -1933,8 +2528,25 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
         nodeNum += group->nodeNum;
       }
 
-      int32_t srcCount = pExchNode->singleSrc ? 1 : nodeNum;
-      EXPLAIN_ROW_NEW(level, EXPLAIN_EXCHANGE_FORMAT, srcCount);
+      int32_t srcCount = (pExchNode->singleSrc || pExchNode->localBlockExchange) ? 1 : nodeNum;
+      int32_t outputShardCount = qExplainExchangeOutputShardCount(pExchNode, srcCount);
+      /*
+       * Only a sharded exchange publishes an independent shard fan-out: its output shard count
+       * is the routing modulus (hash group) or the cut count (round robin). A keep-input producer
+       * publishes one shard per source, so repeating the source count as a second number is not
+       * information; those exchanges keep the original vnode-level "sources:1" form. The shard
+       * detail stays in the verbose "Data Shards" row below, and only where the mode actually has
+       * shards to report.
+       */
+      bool shardFanout =
+          pExchNode->paraContract.outputShardRequired &&
+          (pExchNode->paraContract.para.outputMode == OUTPUT_SHARD_HASH_GROUP ||
+           pExchNode->paraContract.para.outputMode == OUTPUT_SHARD_ROUND_ROBIN);
+      if (shardFanout) {
+        EXPLAIN_ROW_NEW(level, "Data Exchange %d:%d", srcCount, outputShardCount);
+      } else {
+        EXPLAIN_ROW_NEW(level, EXPLAIN_EXCHANGE_FORMAT, srcCount);
+      }
       EXPLAIN_ROW_APPEND(EXPLAIN_LEFT_PARENTHESIS_FORMAT);
       if (pResNode->pExecInfo) {
         QRY_ERR_RET(qExplainBufAppendExecInfo(pResNode->pExecInfo, tbuf, &tlen, &filterEfficiency));
@@ -1958,6 +2570,17 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
 
         QRY_ERR_RET(qExplainAppendFilterRow(ctx, level, pExchNode->node.pConditions,
                                             &tlen, hasEfficiency ? &filterEfficiency : NULL));
+
+        if (shardFanout) {
+          EXPLAIN_ROW_NEW(level + 1, "Data Shards: mode=%s producerTasks=%d outputShards=%d",
+                          qExplainOutputShardModeName(pExchNode->paraContract.para.outputMode), srcCount,
+                          outputShardCount);
+          if (pExchNode->paraContract.para.outputMode == OUTPUT_SHARD_HASH_GROUP) {
+            EXPLAIN_ROW_APPEND(" routing=groupId %% %d", outputShardCount);
+          }
+          EXPLAIN_ROW_END();
+          QRY_ERR_RET(qExplainResAppendRow(ctx, tbuf, tlen, level + 1));
+        }
 
         if (pResNode->pExecInfo) {
           const SExplainExecInfo *execInfo = taosArrayGet(pResNode->pExecInfo, 0);
@@ -1996,7 +2619,7 @@ static int32_t qExplainResNodeToRowsImpl(SExplainResNode *pResNode, SExplainCtx 
 
       for (int32_t i = pExchNode->srcStartGroupId; i <= pExchNode->srcEndGroupId; ++i) {
         int32_t nlevel = level + 1;
-        if (pExchNode->childrenVgIds) {
+        if (pExchNode->childrenVgIds && !perCloneSources) {
           QRY_ERR_RET(qExplainAppendGroupResRowsByVgIds(ctx, i, &nlevel, pExchNode->grpSingleChannel,
                                                         pExchNode->childrenVgIds));
         } else {
@@ -3461,23 +4084,168 @@ _return:
   return code;
 }
 
+/*
+ * Report block handoff counts for one physical node.
+ *
+ * This is appended by the walker rather than by each node's rendering branch: only some node
+ * types print execution counters of their own (and several of them print them inside the node's
+ * own parenthesised line), so a per-branch hook would leave most node types unreported and the
+ * end-to-end assertion would silently pass on a query that never transferred a block.
+ *
+ * A count of zero is still printed for a node that was planned for copy: that is the proof the
+ * decision was honoured, and it distinguishes "not applicable" from "should have transferred but
+ * did not". The planned mode is printed with the count for exactly that reason -- without it a
+ * zero cannot be told apart from a transfer that was planned and never happened.
+ */
+static const char *qExplainGetBlockHandoffMode(EBlockHandoffMode mode) {
+  switch (mode) {
+    case BLOCK_HANDOFF_COPY:
+      return "copy";
+    case BLOCK_HANDOFF_TRANSFER:
+      return "transfer";
+    default:
+      break;
+  }
+
+  // A finished plan never carries this; printing it rather than a plausible mode keeps a plan
+  // that skipped validation from looking decided.
+  return "unset";
+}
+
+static int32_t qExplainAppendBlockHandoffRow(SExplainResNode *pResNode, SExplainCtx *ctx, int32_t level) {
+  bool hasExec = NULL != pResNode->pExecInfo && taosArrayGetSize(pResNode->pExecInfo) > 0;
+  bool hasPara = NULL != pResNode->pParaExecInfo && taosArrayGetSize(pResNode->pParaExecInfo) > 0;
+  if (ctx->mode != EXPLAIN_MODE_ANALYZE || (!hasExec && !hasPara) || NULL == pResNode->pNode) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  uint64_t total = 0;
+  uint64_t max = 0;
+  uint64_t returned = 0;
+  uint64_t returnedMax = 0;
+  uint64_t reused = 0;
+  uint64_t reusedMax = 0;
+  int32_t  nodeNum = 0;
+  if (hasPara) {
+    nodeNum = (int32_t)taosArrayGetSize(pResNode->pParaExecInfo);
+    for (int32_t i = 0; i < nodeNum; ++i) {
+      const SExplainParaExecInfo *pPara = taosArrayGet(pResNode->pParaExecInfo, i);
+      if (NULL == pPara) {
+        return TSDB_CODE_INVALID_PARA;
+      }
+      const SExplainExecInfo *pExec = &pPara->execInfo;
+      total += pExec->numOfBlockHandoffs;
+      max = TMAX(max, pExec->numOfBlockHandoffs);
+      returned += pExec->numOfBlockReturns;
+      returnedMax = TMAX(returnedMax, pExec->numOfBlockReturns);
+      reused += pExec->numOfBlockPoolHits;
+      reusedMax = TMAX(reusedMax, pExec->numOfBlockPoolHits);
+    }
+  } else {
+    nodeNum = (int32_t)taosArrayGetSize(pResNode->pExecInfo);
+    for (int32_t i = 0; i < nodeNum; ++i) {
+      const SExplainExecInfo *pExec = taosArrayGet(pResNode->pExecInfo, i);
+      if (NULL == pExec) {
+        return TSDB_CODE_INVALID_PARA;
+      }
+      total += pExec->numOfBlockHandoffs;
+      max = TMAX(max, pExec->numOfBlockHandoffs);
+      returned += pExec->numOfBlockReturns;
+      returnedMax = TMAX(returnedMax, pExec->numOfBlockReturns);
+      reused += pExec->numOfBlockPoolHits;
+      reusedMax = TMAX(reusedMax, pExec->numOfBlockPoolHits);
+    }
+  }
+
+  int32_t tlen = 0;
+  char   *tbuf = ctx->tbuf;
+  bool    isVerboseLine = true;
+  EXPLAIN_ROW_NEW(level + 1, "Block Handoff: ");
+  if (nodeNum == 1) {
+    EXPLAIN_ROW_APPEND(EXPLAIN_HANDOFF_FORMAT, qExplainGetBlockHandoffMode(pResNode->pNode->blockHandoff), total);
+  } else {
+    EXPLAIN_ROW_APPEND(EXPLAIN_HANDOFF_FORMAT_EXT, qExplainGetBlockHandoffMode(pResNode->pNode->blockHandoff),
+                       (double)total / nodeNum, max);
+  }
+  // The recycle half, printed only where it means something: an operator that handed nothing off
+  // has no pool activity of its own to report, and the pool is task-scoped, so printing it on
+  // every node would just repeat the producer's numbers. `returned` below `handoff` is a block
+  // that never came home; `reused == 0` means nothing was recycled.
+  if (total > 0) {
+    if (nodeNum == 1) {
+      EXPLAIN_ROW_APPEND(EXPLAIN_HANDOFF_RECYCLE_FORMAT, returned, reused);
+    } else {
+      EXPLAIN_ROW_APPEND(EXPLAIN_HANDOFF_RECYCLE_FORMAT_EXT, (double)returned / nodeNum, returnedMax,
+                         (double)reused / nodeNum, reusedMax);
+    }
+  }
+  EXPLAIN_ROW_END();
+  return qExplainResAppendRow(ctx, tbuf, tlen, level + 1);
+}
+
+static int32_t qExplainResNodeToRows(SExplainResNode *pResNode, SExplainCtx *ctx, int32_t *level);
+
+/*
+ * Read the DQC operator's ANALYZE payload: the TABLE shards it dispatched at run time. The DQC
+ * executes as one task, so its producer fragments have no per-executor range that names this
+ * dimension; the payload is where EXPLAIN learns it.
+ */
+static void qExplainLoadDqcExecInfo(const SExplainResNode *pResNode, SExplainCtx *ctx) {
+  ctx->dqcTableShards = false;
+  ctx->dqcShardCount = 0;
+  if (NULL == pResNode->pExecInfo) {
+    return;
+  }
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pResNode->pExecInfo); ++i) {
+    const SExplainExecInfo *pExec = taosArrayGet(pResNode->pExecInfo, i);
+    if (NULL == pExec || NULL == pExec->verboseInfo || pExec->verboseLen < sizeof(SDynQueryCtrlExplainInfo)) {
+      continue;
+    }
+    const SDynQueryCtrlExplainInfo *pDqc = (const SDynQueryCtrlExplainInfo *)pExec->verboseInfo;
+    if (0 != pDqc->inputDim) {
+      ctx->dqcTableShards = true;
+      ctx->dqcShardCount = pDqc->shardCount;
+      return;
+    }
+  }
+}
+
+static int32_t qExplainResNodeToRowsInner(SExplainResNode *pResNode, SExplainCtx *ctx, int32_t *level) {
+  int32_t code = 0;
+  QRY_ERR_RET(qExplainResNodeToRowsImpl(pResNode, ctx, level));
+  QRY_ERR_RET(qExplainAppendOrdinalRow(pResNode, ctx, *level));
+  QRY_ERR_RET(qExplainAppendParaPlanRow(pResNode, ctx, *level));
+  QRY_ERR_RET(qExplainAppendBlockHandoffRow(pResNode, ctx, *level));
+  QRY_ERR_RET(qExplainAppendCorrelationRows(pResNode, ctx, *level));
+
+  SNode *pNode = NULL;
+  FOREACH(pNode, pResNode->pChildren) {
+    int32_t nlevel = *level + 1;
+    QRY_ERR_RET(qExplainResNodeToRows((SExplainResNode *)pNode, ctx, &nlevel));
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t qExplainResNodeToRows(SExplainResNode *pResNode, SExplainCtx *ctx, int32_t *level) {
   if (NULL == pResNode) {
     qError("explain res node is NULL");
     QRY_ERR_RET(TSDB_CODE_APP_ERROR);
   }
 
-  int32_t code = 0;
-  QRY_ERR_RET(qExplainResNodeToRowsImpl(pResNode, ctx, level));
-  QRY_ERR_RET(qExplainAppendCorrelationRows(pResNode, ctx, *level));
-
-  SNode *pNode = NULL;
-  FOREACH(pNode, pResNode->pChildren) { 
-    int32_t nlevel = *level + 1;
-    QRY_ERR_RET(qExplainResNodeToRows((SExplainResNode *)pNode, ctx, &nlevel)); 
+  bool    savedTableShards = ctx->dqcTableShards;
+  int32_t savedShardCount = ctx->dqcShardCount;
+  if (NULL != pResNode->pNode &&
+      QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL == nodeType((const SNode *)pResNode->pNode)) {
+    // The DQC's runtime dimension covers every row of its subtree, including the producer rows
+    // appended through the exchange's source-group rendering.
+    qExplainLoadDqcExecInfo(pResNode, ctx);
   }
 
-  return TSDB_CODE_SUCCESS;
+  int32_t code = qExplainResNodeToRowsInner(pResNode, ctx, level);
+  ctx->dqcTableShards = savedTableShards;
+  ctx->dqcShardCount = savedShardCount;
+  QRY_RET(code);
 }
 
 static int32_t qExplainAppendGroupResRows(void *pCtx, int32_t groupId, int32_t *level, bool grpSingleChannel) {
@@ -3707,7 +4475,12 @@ static int32_t qExplainBuildPlanCtx(SQueryPlan *pDag, SExplainPlanCtx *pCtx) {
     }
 
     if (0 == i) {
-      if (taskNum > 1 || subplanGetTargetCount(plan) > 1) {
+      /*
+       * One root subplan is the invariant: the unit's answer is one logical stream. It may run
+       * as several execution targets (a stable scan fetched from every vgroup), but a second
+       * root subplan would leave the root group undefined.
+       */
+      if (taskNum > 1) {
         qError("invalid taskNum %d for level 0", taskNum);
         QRY_ERR_JRET(TSDB_CODE_QRY_INVALID_INPUT);
       }
@@ -3849,6 +4622,7 @@ static int32_t qExplainBuildCtx(SQueryPlan *pDag, SExplainCtx **pCtx) {
   }
 
   QRY_ERR_JRET(qExplainInitCtx(&ctx, pDag->explainInfo.verbose, pDag->explainInfo.ratio, pDag->explainInfo.mode, pDag->explainInfo.tz));
+  ctx->pDag = pDag;
 
   QRY_ERR_JRET(qExplainBuildPlanCtx(pDag, &ctx->planCtx));
   ctx->groupNum = ctx->planCtx.groupNum;
@@ -3905,6 +4679,46 @@ static int32_t qExplainAppendPlanRows(SExplainCtx *pCtx) {
   QRY_ERR_RET(qExplainResAppendRow(pCtx, tbuf, tlen, 0));
 
   return TSDB_CODE_SUCCESS;
+}
+
+/* Physical operator -> the logical coefficient row it calibrates. 0 means "not calibrated". */
+static int32_t qExplainCalibrationOpType(int32_t physType) {
+  switch (physType) {
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+      return QUERY_NODE_LOGIC_PLAN_SCAN;
+    case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
+      return QUERY_NODE_LOGIC_PLAN_PROJECT;
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_AGG:
+      return QUERY_NODE_LOGIC_PLAN_AGG;
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
+      return QUERY_NODE_LOGIC_PLAN_WINDOW;
+    case QUERY_NODE_PHYSICAL_PLAN_SORT:
+    case QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT:
+      return QUERY_NODE_LOGIC_PLAN_SORT;
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN:
+      return QUERY_NODE_LOGIC_PLAN_JOIN;
+    case QUERY_NODE_PHYSICAL_PLAN_EXCHANGE:
+      return QUERY_NODE_LOGIC_PLAN_EXCHANGE;
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE:
+      return QUERY_NODE_LOGIC_PLAN_MERGE;
+    case QUERY_NODE_PHYSICAL_PLAN_PARTITION:
+      return QUERY_NODE_LOGIC_PLAN_PARTITION;
+    case QUERY_NODE_PHYSICAL_PLAN_INDEF_ROWS_FUNC:
+      return QUERY_NODE_LOGIC_PLAN_INDEF_ROWS_FUNC;
+    default:
+      return 0;
+  }
 }
 
 static int32_t qExplainGenerateRsp(SExplainCtx *pCtx, SRetrieveTableRsp **pRsp) {

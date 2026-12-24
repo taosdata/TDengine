@@ -121,6 +121,11 @@ void execUtilTestFailStreamGroupSortHashPutAfter(int32_t successfulPuts) {
 }
 #endif
 
+/* This sequence identifies the immutable catalog/table-list view captured for
+ * parallel preprocessing. It is intentionally independent from legacy mutable
+ * STableListInfo instances. */
+static int64_t gQueryTableListSnapshotVersion = 0;
+
 static int32_t optimizeTbnameInCondImpl(void* pVnode, SArray* list, SNode* pTagCond, SStorageAPI* pStoreAPI,
                                         uint64_t suid, int64_t txnId);
 static int32_t doTbnameEqWithOr(SNode* cond, void* pVnode, SArray* list, SStorageAPI* pAPI, uint64_t suid,
@@ -5715,7 +5720,11 @@ static int32_t initQueryTableDataCondImpl(SQueryTableDataCond* pCond, STableScan
   pCond->endVersion = -1;
   pCond->mainFirst = false;
   pCond->skipRollup = readHandle->skipRollup;
-  if (readHandle->winRangeValid) {
+  if (pTableScanNode->temporalWinExpand) {
+    STimeWindow base = readHandle->winRangeValid ? readHandle->winRange : pTableScanNode->scanRange;
+    pCond->twindows = taosOffsetTimeWindow(base, pTableScanNode->temporalWinBeginOffset,
+                                           pTableScanNode->temporalWinEndOffset);
+  } else if (readHandle->winRangeValid) {
     pCond->twindows = readHandle->winRange;
     if (pTableScanNode->alignSourceRange) {
       TAOS_CHECK_RETURN(extendStreamAlignSourceRange(pTableScanNode, &pCond->twindows));
@@ -6128,7 +6137,11 @@ void getInitialStartTimeWindow(SInterval* pInterval, TSKEY ts, STimeWindow* w, b
     int64_t key = w->skey;
     TSKEY   end = w->ekey;
     while (key < ts) {  // moving towards end
-      key = taosTimeNextFromEnd(pInterval, key, end, TSDB_ORDER_ASC);
+      int64_t next = taosTimeNextFromEnd(pInterval, key, end, TSDB_ORDER_ASC);
+      if (next <= key) {  // the time addition overflowed; the window can no longer advance
+        break;
+      }
+      key = next;
       // The aligned end belongs only to the first probe.
       end = TSKEY_MIN;
       if (key > ts) {
@@ -6156,6 +6169,9 @@ STimeWindow getFirstQualifiedTimeWindow(int64_t ts, STimeWindow* pWindow, SInter
     save = win;
     // get previous time window
     getNextTimeWindow(pInterval, &win, order == TSDB_ORDER_DESC ? TSDB_ORDER_ASC : TSDB_ORDER_DESC);
+    if (win.skey == save.skey) {  // time addition overflowed: no further window exists
+      break;
+    }
   }
 
   return save;
@@ -6383,6 +6399,482 @@ _end:
   return code;
 }
 
+int32_t qCreateQueryTableListFromLegacy(const STableListInfo* pLegacy, SQueryTableList** ppList) {
+  if (pLegacy == NULL || ppList == NULL || pLegacy->pTableList == NULL) {
+    qError("%s invalid parameter, legacy:%p, output:%p", __func__, pLegacy, ppList);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SQueryTableList* pList = taosMemoryCalloc(1, sizeof(*pList));
+  if (pList == NULL) {
+    qError("%s failed to allocate table-list snapshot, code:%s", __func__, tstrerror(terrno));
+    return terrno;
+  }
+  pList->refCount = 1;
+  int64_t snapshotVersion = atomic_add_fetch_64(&gQueryTableListSnapshotVersion, 1);
+  if (snapshotVersion <= 0) {
+    qError("%s table-list snapshot version overflow", __func__);
+    taosMemoryFree(pList);
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  pList->version = (uint64_t)snapshotVersion;
+  pList->catalogEpoch = (uint64_t)snapshotVersion;
+  pList->idInfo = pLegacy->idInfo;
+  pList->oneTableForEachGroup = pLegacy->oneTableForEachGroup;
+  pList->numOfGroups = pLegacy->numOfOuputGroups;
+  pList->pTableList = taosArrayDup(pLegacy->pTableList, NULL);
+  if (pList->pTableList == NULL) {
+    qError("%s failed to clone table list, code:%s", __func__, tstrerror(terrno));
+    qReleaseQueryTableList(pList);
+    return terrno;
+  }
+  if (pLegacy->groupOffset != NULL && pLegacy->numOfOuputGroups > 0) {
+    size_t bytes = sizeof(int32_t) * (size_t)pLegacy->numOfOuputGroups;
+    pList->pGroupOffset = taosMemoryMalloc(bytes);
+    if (pList->pGroupOffset == NULL) {
+      qError("%s failed to clone group offsets, code:%s", __func__, tstrerror(terrno));
+      qReleaseQueryTableList(pList);
+      return terrno;
+    }
+    memcpy(pList->pGroupOffset, pLegacy->groupOffset, bytes);
+  }
+  pList->pTableMap = taosHashInit(1024, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+  if (pList->pTableMap == NULL) {
+    qError("%s failed to create table map, code:%s", __func__, tstrerror(terrno));
+    qReleaseQueryTableList(pList);
+    return terrno;
+  }
+  pList->pGroupIdMap = taosHashInit(TMAX(pList->numOfGroups, 1),
+                                    taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT), false, HASH_ENTRY_LOCK);
+  if (pList->pGroupIdMap == NULL) {
+    qError("%s failed to create group map, code:%s", __func__, tstrerror(terrno));
+    qReleaseQueryTableList(pList);
+    return terrno;
+  }
+  for (int32_t i = 0; i < taosArrayGetSize(pList->pTableList); ++i) {
+    STableKeyInfo* pKey = taosArrayGet(pList->pTableList, i);
+    if (pKey == NULL || taosHashPut(pList->pTableMap, &pKey->uid, sizeof(pKey->uid), &i, sizeof(i)) != TSDB_CODE_SUCCESS) {
+      qError("%s failed to build table map at index:%d", __func__, i);
+      qReleaseQueryTableList(pList);
+      return terrno;
+    }
+    if (taosHashGet(pList->pGroupIdMap, &pKey->groupId, sizeof(pKey->groupId)) == NULL &&
+        taosHashPut(pList->pGroupIdMap, &pKey->groupId, sizeof(pKey->groupId), &i, sizeof(i)) != TSDB_CODE_SUCCESS) {
+      qError("%s failed to build group map at index:%d", __func__, i);
+      qReleaseQueryTableList(pList);
+      return terrno;
+    }
+  }
+  *ppList = pList;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qCreateQueryTableListSlice(const SQueryTableList* pList, int32_t tableBegin, int32_t tableEnd,
+                                   int32_t groupBegin, int32_t groupEnd, SQueryTableListSlice* pSlice) {
+  if (pList == NULL || pSlice == NULL || tableBegin < 0 || tableEnd < tableBegin ||
+      tableEnd > taosArrayGetSize(pList->pTableList) || groupBegin < 0 || groupEnd < groupBegin ||
+      groupEnd > pList->numOfGroups) {
+    qError("%s invalid slice, list:%p, table:[%d,%d), group:[%d,%d)", __func__, pList, tableBegin, tableEnd,
+           groupBegin, groupEnd);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  pSlice->pList = (SQueryTableList*)pList;
+  pSlice->tableBegin = tableBegin;
+  pSlice->tableEnd = tableEnd;
+  pSlice->groupBegin = groupBegin;
+  pSlice->groupEnd = groupEnd;
+  qAcquireQueryTableList(pSlice->pList);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qCreateScanTableListSliceMap(SQueryTableList* pList, int64_t scanNodeId, const SParaRange* pRange,
+                                     SHashObj** ppSlices) {
+  if (pList == NULL || pRange == NULL || ppSlices == NULL) {
+    qError("%s invalid parameter, list:%p, range:%p, output:%p", __func__, pList, pRange, ppSlices);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if ((pRange->type == PARA_EXEC_TABLE || pRange->type == PARA_EXEC_GROUP) &&
+      pRange->tableListVersion != pList->version) {
+    qError("%s table-list version mismatch, range:%" PRIu64 ", snapshot:%" PRIu64, __func__,
+           pRange->tableListVersion, pList->version);
+    return TSDB_CODE_CTG_VG_META_MISMATCH;
+  }
+
+  int32_t tableCount = (int32_t)taosArrayGetSize(pList->pTableList);
+  int32_t code = qValidateParaRange(pRange, tableCount, pList->numOfGroups);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  SScanTableListSlice scanSlice = {.scanNodeId = scanNodeId};
+  int32_t tableBegin = 0;
+  int32_t tableEnd = tableCount;
+  int32_t groupBegin = 0;
+  int32_t groupEnd = pList->numOfGroups;
+  if (pRange->type == PARA_EXEC_TABLE) {
+    tableBegin = pRange->range.ordinal.begin;
+    tableEnd = pRange->range.ordinal.end;
+    if (pList->pGroupOffset != NULL && tableBegin != tableEnd && (tableBegin != 0 || tableEnd != tableCount)) {
+      qError("%s table range splits immutable output groups, tables:[%d,%d), total:%d", __func__, tableBegin,
+             tableEnd, tableCount);
+      return TSDB_CODE_INVALID_PARA;
+    }
+  } else if (pRange->type == PARA_EXEC_GROUP) {
+    groupBegin = pRange->range.ordinal.begin;
+    groupEnd = pRange->range.ordinal.end;
+    if (pList->pGroupOffset == NULL) {
+      qError("%s group range requires immutable group offsets, groups:[%d,%d)", __func__, groupBegin, groupEnd);
+      return TSDB_CODE_INVALID_PARA;
+    }
+    if (groupBegin == groupEnd) {
+      tableBegin = groupBegin == pList->numOfGroups ? tableCount : pList->pGroupOffset[groupBegin];
+      tableEnd = tableBegin;
+    } else {
+      tableBegin = pList->pGroupOffset[groupBegin];
+      tableEnd = groupEnd == pList->numOfGroups ? tableCount : pList->pGroupOffset[groupEnd];
+    }
+  } else {
+    qError("%s unsupported scan input type:%d", __func__, pRange->type);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  code = qCreateQueryTableListSlice(pList, tableBegin, tableEnd, groupBegin, groupEnd, &scanSlice.slice);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  SHashObj* pSlices = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+  if (pSlices == NULL) {
+    qReleaseQueryTableList(scanSlice.slice.pList);
+    return terrno;
+  }
+  code = taosHashPut(pSlices, &scanNodeId, sizeof(scanNodeId), &scanSlice, sizeof(scanSlice));
+  if (code != TSDB_CODE_SUCCESS) {
+    qReleaseQueryTableList(scanSlice.slice.pList);
+    taosHashCleanup(pSlices);
+    return code;
+  }
+
+  *ppSlices = pSlices;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qGetQueryTableListSnapshotInfo(const SQueryTableList* pList, uint64_t* pCatalogEpoch,
+                                       uint64_t* pTableListVersion) {
+  if (pList == NULL || pCatalogEpoch == NULL || pTableListVersion == NULL || pList->catalogEpoch == 0 ||
+      pList->version == 0) {
+    qError("%s invalid snapshot, list:%p, epoch:%p, version:%p", __func__, pList, pCatalogEpoch,
+           pTableListVersion);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pCatalogEpoch = pList->catalogEpoch;
+  *pTableListVersion = pList->version;
+  return TSDB_CODE_SUCCESS;
+}
+
+void qDestroyScanTableListSliceMap(SHashObj* pSlices) {
+  if (pSlices == NULL) {
+    return;
+  }
+
+  void* iter = taosHashIterate(pSlices, NULL);
+  while (iter != NULL) {
+    SScanTableListSlice* pSlice = iter;
+    if (pSlice->slice.pList != NULL) {
+      qReleaseQueryTableList(pSlice->slice.pList);
+      pSlice->slice.pList = NULL;
+    }
+    iter = taosHashIterate(pSlices, iter);
+  }
+  taosHashCleanup(pSlices);
+}
+
+static int32_t qResetScanRuntimeRemainGroups(STableListInfo* pTableList) {
+  if (NULL == pTableList || NULL == pTableList->pTableList) {
+    qError("%s invalid table list:%p", __func__, pTableList);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  if (NULL != pTableList->groupOffset || 0 == taosArrayGetSize(pTableList->pTableList)) {
+    taosHashCleanup(pTableList->remainGroups);
+    pTableList->remainGroups = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (NULL == pTableList->remainGroups) {
+    int32_t capacity = TMAX(1, TMIN(pTableList->numOfOuputGroups,
+                                    (int32_t)taosArrayGetSize(pTableList->pTableList)));
+    pTableList->remainGroups = taosHashInit(capacity, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false,
+                                            HASH_NO_LOCK);
+    if (NULL == pTableList->remainGroups) {
+      qError("%s failed to create remaining-group map, code:%s", __func__, tstrerror(terrno));
+      return terrno;
+    }
+  } else {
+    taosHashClear(pTableList->remainGroups);
+  }
+
+  /*
+   * A plain table list gives every table the same groupId (0 unless a grouped
+   * scan assigned one). Detecting that common case first turns the per-executor
+   * 125k-table hash rebuild into a single entry, without changing the map for
+   * real grouped slices.
+   */
+  int32_t tableCount = (int32_t)taosArrayGetSize(pTableList->pTableList);
+  STableKeyInfo* first = tableCount > 0 ? (STableKeyInfo*)taosArrayGet(pTableList->pTableList, 0) : NULL;
+  if (first == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  bool singleGroup = true;
+  for (int32_t i = 1; i < tableCount; ++i) {
+    STableKeyInfo* pKey = (STableKeyInfo*)taosArrayGet(pTableList->pTableList, i);
+    if (pKey == NULL) {
+      qError("%s invalid table key at index:%d", __func__, i);
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    if (pKey->groupId != first->groupId) {
+      singleGroup = false;
+      break;
+    }
+  }
+  if (singleGroup) {
+    int32_t code = taosHashPut(pTableList->remainGroups, &first->groupId, sizeof(first->groupId), &first->uid,
+                               sizeof(first->uid));
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("%s failed to record remaining group:%" PRIu64 ", code:%s", __func__, first->groupId,
+             tstrerror(code));
+    }
+    return code;
+  }
+  for (int32_t i = 0; i < tableCount; ++i) {
+    STableKeyInfo* pKey = taosArrayGet(pTableList->pTableList, i);
+    if (NULL == pKey) {
+      qError("%s invalid table key at index:%d", __func__, i);
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    int32_t code = taosHashPut(pTableList->remainGroups, &pKey->groupId, sizeof(pKey->groupId), &pKey->uid,
+                               sizeof(pKey->uid));
+    if (TSDB_CODE_DUP_KEY == code) {
+      continue;
+    }
+    if (TSDB_CODE_SUCCESS != code) {
+      qError("%s failed to record remaining group:%" PRIu64 ", code:%s", __func__, pKey->groupId,
+             tstrerror(code));
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qCreateTableListInfoFromQuerySlice(const SQueryTableListSlice* pSlice, STableListInfo** ppTableList) {
+  if (pSlice == NULL || pSlice->pList == NULL || ppTableList == NULL || pSlice->tableBegin < 0 ||
+      pSlice->tableEnd < pSlice->tableBegin || pSlice->tableEnd > taosArrayGetSize(pSlice->pList->pTableList) ||
+      pSlice->groupBegin < 0 || pSlice->groupEnd < pSlice->groupBegin || pSlice->groupEnd > pSlice->pList->numOfGroups) {
+    qError("%s invalid parameter, slice:%p, list:%p, output:%p", __func__, pSlice,
+           pSlice == NULL ? NULL : pSlice->pList, ppTableList);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  STableListInfo* pTableList = tableListCreate();
+  if (pTableList == NULL) {
+    return terrno;
+  }
+  pTableList->idInfo = pSlice->pList->idInfo;
+  pTableList->oneTableForEachGroup = pSlice->pList->oneTableForEachGroup;
+  taosArrayClear(pTableList->pTableList);
+  taosHashClear(pTableList->map);
+
+  /*
+   * A full-range slice shares the snapshot's immutable uid map instead of rebuilding it:
+   * every parallel scan task of a vgroup materializes the same full table list, and the
+   * per-task rebuild costs O(tables) (tens of ms for a large stable) per execution slice.
+   * Partial slices keep their own map because the slots are slice-relative.
+   */
+  int32_t tableCount = pSlice->tableEnd - pSlice->tableBegin;
+  bool    fullRange = tableCount == taosArrayGetSize(pSlice->pList->pTableList) && pSlice->tableBegin == 0;
+  if (fullRange && pSlice->pList->pTableMap != NULL &&
+      taosHashGetSize(pSlice->pList->pTableMap) == tableCount) {
+    taosHashCleanup(pTableList->map);
+    pTableList->map = pSlice->pList->pTableMap;
+    pTableList->sharedMap = true;
+    if (fullRange && tableCount > 0) {
+      void* data = taosArrayGet(pSlice->pList->pTableList, 0);
+      if (data == NULL || taosArrayAddBatch(pTableList->pTableList, data, tableCount) == NULL) {
+        tableListDestroy(pTableList);
+        return data == NULL ? TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR : terrno;
+      }
+    } else {
+      for (int32_t i = pSlice->tableBegin; i < pSlice->tableEnd; ++i) {
+        STableKeyInfo* pKey = taosArrayGet(pSlice->pList->pTableList, i);
+        if (pKey == NULL || taosArrayPush(pTableList->pTableList, pKey) == NULL) {
+          tableListDestroy(pTableList);
+          return pKey == NULL ? TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR : terrno;
+        }
+      }
+    }
+  } else {
+    for (int32_t i = pSlice->tableBegin; i < pSlice->tableEnd; ++i) {
+      STableKeyInfo* pKey = taosArrayGet(pSlice->pList->pTableList, i);
+      if (pKey == NULL || taosArrayPush(pTableList->pTableList, pKey) == NULL) {
+        tableListDestroy(pTableList);
+        return pKey == NULL ? TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR : terrno;
+      }
+      int32_t slot = i - pSlice->tableBegin;
+      int32_t code = taosHashPut(pTableList->map, &pKey->uid, sizeof(pKey->uid), &slot, sizeof(slot));
+      if (code != TSDB_CODE_SUCCESS) {
+        tableListDestroy(pTableList);
+        return code;
+      }
+    }
+  }
+
+  if (tableCount == 0) {
+    pTableList->numOfOuputGroups = 0;
+  } else if (pSlice->pList->pGroupOffset != NULL && pSlice->groupEnd > pSlice->groupBegin) {
+    int32_t expectedTableBegin = pSlice->pList->pGroupOffset[pSlice->groupBegin];
+    int32_t expectedTableEnd = pSlice->groupEnd == pSlice->pList->numOfGroups
+                                   ? taosArrayGetSize(pSlice->pList->pTableList)
+                                   : pSlice->pList->pGroupOffset[pSlice->groupEnd];
+    if (pSlice->tableBegin != expectedTableBegin || pSlice->tableEnd != expectedTableEnd) {
+      qError("%s slice cuts immutable output groups, tables:[%d,%d), groups:[%d,%d)", __func__,
+             pSlice->tableBegin, pSlice->tableEnd, pSlice->groupBegin, pSlice->groupEnd);
+      tableListDestroy(pTableList);
+      return TSDB_CODE_INVALID_PARA;
+    }
+    int32_t groupCount = pSlice->groupEnd - pSlice->groupBegin;
+    pTableList->groupOffset = taosMemoryCalloc(groupCount, sizeof(int32_t));
+    if (pTableList->groupOffset == NULL) {
+      tableListDestroy(pTableList);
+      return terrno;
+    }
+    for (int32_t i = 0; i < groupCount; ++i) {
+      pTableList->groupOffset[i] = pSlice->pList->pGroupOffset[pSlice->groupBegin + i] - pSlice->tableBegin;
+    }
+    pTableList->numOfOuputGroups = groupCount;
+  } else {
+    pTableList->numOfOuputGroups = 1;
+  }
+
+  int32_t code = qResetScanRuntimeRemainGroups(pTableList);
+  if (TSDB_CODE_SUCCESS != code) {
+    tableListDestroy(pTableList);
+    return code;
+  }
+
+  *ppTableList = pTableList;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qCreateScanTableRuntime(const SQueryTableListSlice* pSlice, SScanTableRuntime** ppRuntime) {
+  if (NULL == pSlice || NULL == pSlice->pList || NULL == ppRuntime) {
+    qError("%s invalid parameter, slice:%p, list:%p, output:%p", __func__, pSlice,
+           NULL == pSlice ? NULL : pSlice->pList, ppRuntime);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  SScanTableRuntime* pRuntime = taosMemoryCalloc(1, sizeof(*pRuntime));
+  if (NULL == pRuntime) {
+    return terrno;
+  }
+
+  pRuntime->slice = *pSlice;
+  qAcquireQueryTableList(pRuntime->slice.pList);
+  code = qCreateTableListInfoFromQuerySlice(&pRuntime->slice, &pRuntime->pLegacy);
+  if (TSDB_CODE_SUCCESS != code) {
+    qDestroyScanTableRuntime(pRuntime);
+    return code;
+  }
+
+  *ppRuntime = pRuntime;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qResetScanTableRuntime(SScanTableRuntime* pRuntime) {
+  if (NULL == pRuntime || NULL == pRuntime->slice.pList || NULL == pRuntime->pLegacy) {
+    qError("%s invalid runtime:%p", __func__, pRuntime);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  return qResetScanRuntimeRemainGroups(pRuntime->pLegacy);
+}
+
+void qDestroyScanTableRuntime(SScanTableRuntime* pRuntime) {
+  if (NULL == pRuntime) {
+    return;
+  }
+  tableListDestroy(pRuntime->pLegacy);
+  pRuntime->pLegacy = NULL;
+  qReleaseQueryTableList(pRuntime->slice.pList);
+  pRuntime->slice.pList = NULL;
+  taosMemoryFree(pRuntime);
+}
+
+int32_t qValidateParaRange(const SParaRange* pRange, int32_t tableCount, int32_t groupCount) {
+  if (pRange == NULL || tableCount < 0 || groupCount < 0) {
+    qError("%s invalid parameter, range:%p, tables:%d, groups:%d", __func__, pRange, tableCount, groupCount);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  switch (pRange->type) {
+    case PARA_EXEC_TABLE:
+      if (pRange->tableListVersion == 0 || pRange->range.ordinal.begin < 0 ||
+          pRange->range.ordinal.end < pRange->range.ordinal.begin || pRange->range.ordinal.end > tableCount) {
+        qError("%s invalid table range [%d,%d), count:%d, version:%" PRIu64, __func__,
+               pRange->range.ordinal.begin, pRange->range.ordinal.end, tableCount, pRange->tableListVersion);
+        return TSDB_CODE_INVALID_PARA;
+      }
+      return TSDB_CODE_SUCCESS;
+    case PARA_EXEC_GROUP:
+      if (pRange->tableListVersion == 0 || pRange->range.ordinal.begin < 0 ||
+          pRange->range.ordinal.end < pRange->range.ordinal.begin || pRange->range.ordinal.end > groupCount) {
+        qError("%s invalid group range [%d,%d), count:%d, version:%" PRIu64, __func__,
+               pRange->range.ordinal.begin, pRange->range.ordinal.end, groupCount, pRange->tableListVersion);
+        return TSDB_CODE_INVALID_PARA;
+      }
+      return TSDB_CODE_SUCCESS;
+    case PARA_EXEC_TIME_RANGE:
+      if (pRange->tableListVersion != 0 || pRange->range.timeRange.begin >= pRange->range.timeRange.endExclusive) {
+        qError("%s invalid time range [%" PRId64 ",%" PRId64 "), version:%" PRIu64, __func__,
+               pRange->range.timeRange.begin, pRange->range.timeRange.endExclusive, pRange->tableListVersion);
+        return TSDB_CODE_INVALID_PARA;
+      }
+      return TSDB_CODE_SUCCESS;
+    default:
+      qError("%s unsupported input type:%d", __func__, pRange->type);
+      return TSDB_CODE_INVALID_PARA;
+  }
+}
+
+void qAcquireQueryTableList(SQueryTableList* pList) {
+  if (pList == NULL) {
+    qError("%s received NULL list", __func__);
+    return;
+  }
+  int32_t refCount = atomic_add_fetch_32(&pList->refCount, 1);
+  if (refCount <= 1) {
+    qError("%s invalid reference count:%d", __func__, refCount);
+  }
+}
+
+void qReleaseQueryTableList(SQueryTableList* pList) {
+  if (pList == NULL) {
+    qError("%s received NULL list", __func__);
+    return;
+  }
+  int32_t refCount = atomic_sub_fetch_32(&pList->refCount, 1);
+  if (refCount > 0) {
+    return;
+  }
+  if (refCount < 0) {
+    qError("%s invalid reference count:%d", __func__, refCount);
+    return;
+  }
+  taosArrayDestroy(pList->pTableList);
+  taosHashCleanup(pList->pTableMap);
+  taosHashCleanup(pList->pGroupIdMap);
+  taosMemoryFreeClear(pList->pGroupOffset);
+  taosMemoryFree(pList);
+}
+
 int32_t tableListGetGroupList(const STableListInfo* pTableList, int32_t ordinalGroupIndex, STableKeyInfo** pKeyInfo,
                               int32_t* size) {
   int32_t totalGroups = tableListGetOutputGroups(pTableList);
@@ -6474,7 +6966,9 @@ void tableListDestroy(STableListInfo* pTableListInfo) {
   clearEmptyTagGroups(pTableListInfo);
   taosMemoryFreeClear(pTableListInfo->groupOffset);
 
-  taosHashCleanup(pTableListInfo->map);
+  if (!pTableListInfo->sharedMap) {
+    taosHashCleanup(pTableListInfo->map);
+  }
   taosHashCleanup(pTableListInfo->pTbnameMap);
   taosHashCleanup(pTableListInfo->remainGroups);
   pTableListInfo->pTableList = NULL;
@@ -6491,7 +6985,9 @@ void tableListClear(STableListInfo* pTableListInfo) {
   taosArrayClear(pTableListInfo->pTableList);
   resetGroupData(pTableListInfo, false);
   clearEmptyTagGroups(pTableListInfo);
-  taosHashClear(pTableListInfo->map);
+  if (!pTableListInfo->sharedMap) {
+    taosHashClear(pTableListInfo->map);
+  }
   taosHashClear(pTableListInfo->pTbnameMap);
   taosHashClear(pTableListInfo->remainGroups);
   taosMemoryFreeClear(pTableListInfo->groupOffset);
@@ -6604,7 +7100,9 @@ static int32_t sortStreamTableGroups(STableListInfo* pTableListInfo) {
   }
 
   taosArrayDestroy(pTableListInfo->pTableList);
-  taosHashCleanup(pTableListInfo->map);
+  if (!pTableListInfo->sharedMap) {
+    taosHashCleanup(pTableListInfo->map);
+  }
   taosMemoryFree(pTableListInfo->groupOffset);
   pTableListInfo->pTableList = pSortedTableList;
   pTableListInfo->map = pMap;
@@ -6983,7 +7481,7 @@ int32_t buildGroupIdMapForAllTables(STableListInfo* pTableListInfo, SReadHandle*
     }
   }
 
-  qTrace("EXEC_GROUP_TRACE build_group_map done scanType:%d group:%p groupByTbname:%d groupSort:%d groupOrderScan:%d "
+  qDebug("EXEC_GROUP_TRACE build_group_map done scanType:%d group:%p groupByTbname:%d groupSort:%d groupOrderScan:%d "
          "oneTableEachGroup:%d numTables:%zu numOutputGroups:%d code:%d",
          nodeType((SNode*)pScanNode), group, groupByTbname, groupSort, pScanNode->groupOrderScan,
          pTableListInfo->oneTableForEachGroup, taosArrayGetSize(pTableListInfo->pTableList),
@@ -7682,16 +8180,15 @@ int32_t buildKeys(char* keyBuf, const SArray* pSortGroupCols, const SSDataBlock*
 }
 
 uint64_t calcGroupId(char* pData, int32_t len) {
-  T_MD5_CTX context;
-  tMD5Init(&context);
-  tMD5Update(&context, (uint8_t*)pData, len);
-  tMD5Final(&context);
-
-  // NOTE: only extract the initial 8 bytes of the final MD5 digest
-  uint64_t id = 0;
-  memcpy(&id, context.digest, sizeof(uint64_t));
-  if (0 == id) memcpy(&id, context.digest + 8, sizeof(uint64_t));
-  return id;
+  /*
+   * The id only names a group inside this query (block packing and result display). It is never
+   * persisted and no result depends on its exact value, only on it being the same for the same
+   * key. A 64-bit murmur is that and is far cheaper than the MD5 this used to be: a
+   * high-cardinality group-by calls this once per group run, so the digest was a measurable
+   * share of the query.
+   */
+  uint64_t id = MurmurHash3_64(pData, (uint32_t)len);
+  return id == 0 ? 1 : id;
 }
 
 SNodeList* makeColsNodeArrFromSortKeys(SNodeList* pSortKeys) {
@@ -8778,7 +9275,7 @@ int32_t sendFetchRemoteNodeReq(STaskSubJobCtx* ctx, int32_t subQIdx, SNode* pRes
   pMsgSendInfo->paramFreeFp = taosAutoMemoryFree;
   pMsgSendInfo->msgInfo.pData = msg;
   pMsgSendInfo->msgInfo.len = msgSize;
-  pMsgSendInfo->msgType = DOWNSTREAM_SOURCE_FETCH_TYPE(pSource->fetchMsgType);
+  pMsgSendInfo->msgType = pSource->fetchMsgType;
   pMsgSendInfo->fp = remoteFetchCallBack;
   pMsgSendInfo->requestId = ctx->queryId;
 
@@ -9047,6 +9544,10 @@ int32_t qFetchRemoteNode(void* pCtx, int32_t subQIdx, SNode* pRes) {
 
   STaskSubJobCtx*  ctx = (STaskSubJobCtx*)pCtx;
   int32_t code = 0, lino = 0;
+  if (NULL == ctx || NULL == ctx->subEndPoints) {
+    qError("%s no subquery context (endpoint array missing), subQIdx:%d", __func__, subQIdx);
+    return TSDB_CODE_QRY_SUBQ_NOT_FOUND;
+  }
   int32_t       subEndPoinsNum = taosArrayGetSize(ctx->subEndPoints);
   if (subQIdx < 0 || subQIdx >= subEndPoinsNum) {
     qError("%s invalid subQIdx %d, subEndPointsNum:%d", ctx->idStr, subQIdx, subEndPoinsNum);

@@ -78,6 +78,565 @@ int32_t tDecodeSSTriggerRuntimeStatus(SDecoder* pDecoder, SSTriggerRuntimeStatus
 void    tFreeSSTriggerRuntimeStatus(void* param);
 }
 
+TEST(td_msg_test, task_notify_para_set_update_round_trip) {
+  STaskNotifyReq source = {0};
+  source.sId = 1;
+  source.queryId = 2;
+  source.clientId = 3;
+  source.taskId = 4;
+  source.refId = 5;
+  source.execId = 6;
+  source.type = TASK_NOTIFY_PARA_SET_UPDATE;
+  source.paraSetVersion = 7;
+  source.pNewInputShards = taosArrayInit(1, sizeof(SQueryParaReq));
+  source.pRetireParaIds = taosArrayInit(1, sizeof(int32_t));
+  ASSERT_NE(nullptr, source.pNewInputShards);
+  ASSERT_NE(nullptr, source.pRetireParaIds);
+
+  SQueryParaReq input = {.paraId = 8, .inputShardId = 9};
+  input.range.type = PARA_EXEC_TABLE;
+  input.range.tableListVersion = 1;
+  input.range.range.ordinal.begin = 2;
+  input.range.range.ordinal.end = 5;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildQueryParaReqChecksum(&input));
+  int32_t retiredParaId = 10;
+  ASSERT_NE(nullptr, taosArrayPush(source.pNewInputShards, &input));
+  ASSERT_NE(nullptr, taosArrayPush(source.pRetireParaIds, &retiredParaId));
+
+  int32_t size = tSerializeSTaskNotifyReq(nullptr, 0, &source);
+  ASSERT_GT(size, 0);
+  std::vector<uint8_t> buf(size);
+  ASSERT_EQ(size, tSerializeSTaskNotifyReq(buf.data(), size, &source));
+
+  STaskNotifyReq decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTaskNotifyReq(buf.data(), size, &decoded));
+  ASSERT_EQ(TASK_NOTIFY_PARA_SET_UPDATE, decoded.type);
+  ASSERT_EQ(7U, decoded.paraSetVersion);
+  ASSERT_EQ(1, taosArrayGetSize(decoded.pNewInputShards));
+  ASSERT_EQ(1, taosArrayGetSize(decoded.pRetireParaIds));
+  const auto* decodedInput = static_cast<const SQueryParaReq*>(taosArrayGet(decoded.pNewInputShards, 0));
+  ASSERT_NE(nullptr, decodedInput);
+  EXPECT_EQ(8, decodedInput->paraId);
+  EXPECT_EQ(2, decodedInput->range.range.ordinal.begin);
+  EXPECT_EQ(5, decodedInput->range.range.ordinal.end);
+  EXPECT_EQ(input.rangeChecksum, decodedInput->rangeChecksum);
+  EXPECT_EQ(10, *static_cast<const int32_t*>(taosArrayGet(decoded.pRetireParaIds, 0)));
+
+  tFreeSTaskNotifyReq(&decoded);
+  tFreeSTaskNotifyReq(&source);
+}
+
+TEST(td_msg_test, task_notify_para_set_update_rejects_tampered_range_checksum) {
+  STaskNotifyReq source = {0};
+  source.type = TASK_NOTIFY_PARA_SET_UPDATE;
+  source.paraSetVersion = 1;
+  source.pNewInputShards = taosArrayInit(1, sizeof(SQueryParaReq));
+  source.pRetireParaIds = taosArrayInit(1, sizeof(int32_t));
+  ASSERT_NE(nullptr, source.pNewInputShards);
+  ASSERT_NE(nullptr, source.pRetireParaIds);
+
+  SQueryParaReq input = {.paraId = 1, .inputShardId = 2};
+  input.range.type = PARA_EXEC_TABLE;
+  input.range.tableListVersion = 3;
+  input.range.range.ordinal.begin = 4;
+  input.range.range.ordinal.end = 6;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildQueryParaReqChecksum(&input));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tValidateQueryParaReqChecksum(&input));
+
+  ++input.range.range.ordinal.end;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, tValidateQueryParaReqChecksum(&input));
+  ASSERT_NE(nullptr, taosArrayPush(source.pNewInputShards, &input));
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, tSerializeSTaskNotifyReq(nullptr, 0, &source));
+
+  tFreeSTaskNotifyReq(&source);
+}
+
+TEST(td_msg_test, query_table_response_round_trip_parallel_output_shards) {
+  SQueryTableRsp source = {0};
+  source.code = TSDB_CODE_SUCCESS;
+  source.affectedRows = 7;
+  source.paraOutputShardsCapable = true;
+  source.hasOutputShards = true;
+  source.outputShardVersion = 1;
+  source.pOutputShards = taosArrayInit(1, sizeof(SOutputShardInfo));
+  ASSERT_NE(source.pOutputShards, nullptr);
+
+  SOutputShardInfo shard = {0};
+  shard.outputShardId = 3;
+  shard.routeId = 8;
+  shard.routeVersion = 2;
+  shard.sourceRange.type = PARA_EXEC_TABLE;
+  shard.sourceRange.tableListVersion = 5;
+  shard.sourceRange.range.ordinal.begin = 2;
+  shard.sourceRange.range.ordinal.end = 6;
+  ASSERT_NE(taosArrayPush(source.pOutputShards, &shard), nullptr);
+
+  int32_t size = tSerializeSQueryTableRsp(nullptr, 0, &source);
+  ASSERT_GT(size, 0);
+  std::vector<uint8_t> buf(size);
+  ASSERT_EQ(size, tSerializeSQueryTableRsp(buf.data(), size, &source));
+
+  SQueryTableRsp decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSQueryTableRsp(buf.data(), size, &decoded));
+  ASSERT_TRUE(decoded.paraOutputShardsCapable);
+  ASSERT_TRUE(decoded.hasOutputShards);
+  ASSERT_EQ(1U, decoded.outputShardVersion);
+  ASSERT_EQ(1, taosArrayGetSize(decoded.pOutputShards));
+  SOutputShardInfo* decodedShard = static_cast<SOutputShardInfo*>(taosArrayGet(decoded.pOutputShards, 0));
+  ASSERT_NE(decodedShard, nullptr);
+  ASSERT_EQ(3, decodedShard->outputShardId);
+  ASSERT_EQ(PARA_EXEC_TABLE, decodedShard->sourceRange.type);
+  ASSERT_EQ(2, decodedShard->sourceRange.range.ordinal.begin);
+  ASSERT_EQ(6, decodedShard->sourceRange.range.ordinal.end);
+  tFreeSQueryTableRsp(&decoded);
+  tFreeSQueryTableRsp(&source);
+}
+
+TEST(td_msg_test, query_table_response_rejects_overflowing_exchange_shard_range) {
+  SQueryTableRsp source = {0};
+  source.code = TSDB_CODE_SUCCESS;
+  source.paraOutputShardsCapable = true;
+  source.hasOutputShards = true;
+  source.outputShardVersion = 1;
+  source.pOutputShards = taosArrayInit(1, sizeof(SOutputShardInfo));
+  ASSERT_NE(source.pOutputShards, nullptr);
+
+  SOutputShardInfo shard = {0};
+  shard.outputShardId = 0;
+  shard.routeId = 1;
+  shard.routeVersion = 1;
+  shard.sourceRange.type = PARA_EXEC_EXCHANGE;
+  shard.sourceRange.range.ordinal.begin = INT32_MAX;
+  shard.sourceRange.range.ordinal.end = INT32_MIN;
+  ASSERT_NE(taosArrayPush(source.pOutputShards, &shard), nullptr);
+
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, tSerializeSQueryTableRsp(nullptr, 0, &source));
+  tFreeSQueryTableRsp(&source);
+}
+
+TEST(td_msg_test, explain_response_round_trip_with_empty_parallel_input_range) {
+  SExplainRsp source = {0};
+  SExplainParaExecInfo info = {.taskId = 1, .paraId = 0, .paraGeneration = 1, .operatorOrdinal = 0};
+  source.numOfParaExecInfo = 1;
+  source.paraExecInfo = &info;
+
+  const int32_t size = tSerializeSExplainRsp(nullptr, 0, &source);
+  ASSERT_GT(size, 0);
+  std::vector<uint8_t> buf(size);
+  ASSERT_EQ(size, tSerializeSExplainRsp(buf.data(), size, &source));
+
+  SExplainRsp decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSExplainRsp(buf.data(), size, &decoded));
+  ASSERT_EQ(1, decoded.numOfParaExecInfo);
+  ASSERT_EQ(PARA_EXEC_NONE, decoded.paraExecInfo[0].inputRange.type);
+  ASSERT_EQ(0U, decoded.paraExecInfo[0].inputRange.tableListVersion);
+  tFreeSExplainRsp(&decoded);
+}
+
+TEST(td_msg_test, fetch_request_round_trip_parallel_output_shard_frame) {
+  SResFetchReq source = {0};
+  source.sId = 1;
+  source.queryId = 2;
+  source.taskId = 3;
+  source.outputShardId = 4;
+  source.outputShardVersion = 5;
+  int32_t size = tSerializeSResFetchReq(nullptr, 0, &source, false, false);
+  ASSERT_GT(size, 0);
+  std::vector<uint8_t> buf(size);
+  ASSERT_EQ(size, tSerializeSResFetchReq(buf.data(), size, &source, false, false));
+  SResFetchReq decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSResFetchReq(buf.data(), size, &decoded));
+  ASSERT_EQ(4, decoded.outputShardId);
+  ASSERT_EQ(5U, decoded.outputShardVersion);
+  tDestroySResFetchReq(&decoded);
+}
+
+TEST(td_msg_test, fetch_request_rejects_null_and_short_payloads) {
+  SResFetchReq request = {0};
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, tDeserializeSResFetchReq(nullptr, 0, &request));
+
+  std::vector<uint8_t> shortBuffer(sizeof(SMsgHead) - 1, 0);
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG,
+            tDeserializeSResFetchReq(shortBuffer.data(), static_cast<int32_t>(shortBuffer.size()), &request));
+  EXPECT_EQ(nullptr, request.pOpParam);
+  EXPECT_EQ(nullptr, request.pStRtFuncInfo);
+}
+
+static int32_t appendFetchTailFrame(std::vector<uint8_t>* pBuffer, int32_t messageLen, uint32_t magic,
+                                    uint16_t version, uint16_t flags, bool writeShardPayload) {
+  if (nullptr == pBuffer || messageLen < static_cast<int32_t>(sizeof(SMsgHead))) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  pBuffer->resize(messageLen + 64);
+  SEncoder encoder = {0};
+  tEncoderInit(&encoder, pBuffer->data() + messageLen,
+               static_cast<int32_t>(pBuffer->size()) - messageLen);
+  int32_t code = tStartEncodeStreamTailFrame(&encoder, magic, version, flags);
+  if (TSDB_CODE_SUCCESS == code && writeShardPayload) {
+    code = tEncodeI32(&encoder, 9);
+  }
+  if (TSDB_CODE_SUCCESS == code && writeShardPayload) {
+    code = tEncodeU64(&encoder, 1);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    tEndEncodeStreamTailFrame(&encoder);
+  }
+  const int32_t frameLen = encoder.pos;
+  tEncoderClear(&encoder);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  pBuffer->resize(messageLen + frameLen);
+  int32_t rootPayloadLen = 0;
+  std::memcpy(&rootPayloadLen, pBuffer->data() + sizeof(SMsgHead), sizeof(rootPayloadLen));
+  if (rootPayloadLen < 0 || rootPayloadLen != messageLen - static_cast<int32_t>(sizeof(SMsgHead)) -
+                                                  static_cast<int32_t>(sizeof(rootPayloadLen))) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  rootPayloadLen += frameLen;
+  std::memcpy(pBuffer->data() + sizeof(SMsgHead), &rootPayloadLen, sizeof(rootPayloadLen));
+  reinterpret_cast<SMsgHead*>(pBuffer->data())->contLen = htonl(messageLen + frameLen);
+  return messageLen + frameLen;
+}
+
+TEST(td_msg_test, fetch_request_accepts_legacy_and_unknown_tail_frames) {
+  SResFetchReq source = {.sId = 1, .queryId = 2, .taskId = 3};
+  const int32_t messageLen = tSerializeSResFetchReq(nullptr, 0, &source, false, false);
+  ASSERT_GT(messageLen, 0);
+  std::vector<uint8_t> legacy(messageLen);
+  ASSERT_EQ(messageLen, tSerializeSResFetchReq(legacy.data(), messageLen, &source, false, false));
+
+  SResFetchReq decoded = {.outputShardId = 23, .outputShardVersion = 42};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSResFetchReq(legacy.data(), messageLen, &decoded));
+  EXPECT_EQ(0, decoded.outputShardId);
+  EXPECT_EQ(0U, decoded.outputShardVersion);
+  tDestroySResFetchReq(&decoded);
+
+  const int32_t extendedLen = appendFetchTailFrame(&legacy, messageLen, UINT32_C(0x7fffffff), 1, 0, false);
+  ASSERT_GT(extendedLen, messageLen);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSResFetchReq(legacy.data(), extendedLen, &decoded));
+  EXPECT_EQ(0, decoded.outputShardId);
+  EXPECT_EQ(0U, decoded.outputShardVersion);
+  tDestroySResFetchReq(&decoded);
+}
+
+TEST(td_msg_test, fetch_request_accepts_exchange_id_without_shard_version) {
+  SResFetchReq source = {.sId = 1, .queryId = 2, .taskId = 3, .outputShardId = 4, .exchangeId = 9};
+  const int32_t messageLen = tSerializeSResFetchReq(nullptr, 0, &source, false, false);
+  ASSERT_GT(messageLen, 0);
+  std::vector<uint8_t> buffer(messageLen);
+  ASSERT_EQ(messageLen, tSerializeSResFetchReq(buffer.data(), messageLen, &source, false, false));
+
+  SResFetchReq decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSResFetchReq(buffer.data(), messageLen, &decoded));
+  EXPECT_EQ(4, decoded.outputShardId);
+  EXPECT_EQ(9U, decoded.exchangeId);
+  EXPECT_EQ(0U, decoded.outputShardVersion);
+  tDestroySResFetchReq(&decoded);
+}
+
+TEST(td_msg_test, fetch_request_rejects_invalid_parallel_tail_frames) {
+  SResFetchReq source = {.sId = 1, .queryId = 2, .taskId = 3, .outputShardId = 4, .outputShardVersion = 5};
+  const int32_t messageLen = tSerializeSResFetchReq(nullptr, 0, &source, false, false);
+  ASSERT_GT(messageLen, 0);
+  std::vector<uint8_t> duplicate(messageLen);
+  ASSERT_EQ(messageLen, tSerializeSResFetchReq(duplicate.data(), messageLen, &source, false, false));
+  const int32_t duplicateLen = appendFetchTailFrame(&duplicate, messageLen, PARA_FETCH_SHARD_FRAME_MAGIC,
+                                                     PARA_FETCH_SHARD_FRAME_VERSION, 0, true);
+  ASSERT_GT(duplicateLen, messageLen);
+  SResFetchReq decoded = {0};
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, tDeserializeSResFetchReq(duplicate.data(), duplicateLen, &decoded));
+  EXPECT_EQ(nullptr, decoded.pOpParam);
+
+  source.outputShardId = 0;
+  source.outputShardVersion = 0;
+  const int32_t legacyLen = tSerializeSResFetchReq(nullptr, 0, &source, false, false);
+  ASSERT_GT(legacyLen, 0);
+  std::vector<uint8_t> invalidVersion(legacyLen);
+  ASSERT_EQ(legacyLen, tSerializeSResFetchReq(invalidVersion.data(), legacyLen, &source, false, false));
+  const int32_t invalidVersionLen =
+      appendFetchTailFrame(&invalidVersion, legacyLen, PARA_FETCH_SHARD_FRAME_MAGIC, PARA_FETCH_SHARD_FRAME_VERSION + 1, 0, true);
+  ASSERT_GT(invalidVersionLen, legacyLen);
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, tDeserializeSResFetchReq(invalidVersion.data(), invalidVersionLen, &decoded));
+
+  std::vector<uint8_t> malformed(legacyLen);
+  ASSERT_EQ(legacyLen, tSerializeSResFetchReq(malformed.data(), legacyLen, &source, false, false));
+  const int32_t malformedLen = appendFetchTailFrame(&malformed, legacyLen, PARA_FETCH_SHARD_FRAME_MAGIC,
+                                                     PARA_FETCH_SHARD_FRAME_VERSION, 0, false);
+  ASSERT_GT(malformedLen, legacyLen);
+  EXPECT_NE(TSDB_CODE_SUCCESS, tDeserializeSResFetchReq(malformed.data(), malformedLen, &decoded));
+  EXPECT_EQ(nullptr, decoded.pOpParam);
+}
+
+TEST(td_msg_test, fetch_request_rejects_invalid_parallel_shard_before_serialization) {
+  SResFetchReq request = {.sId = 1, .queryId = 2, .taskId = 3, .outputShardId = -1, .outputShardVersion = 1};
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, tSerializeSResFetchReq(nullptr, 0, &request, false, false));
+
+  // A shard id alone selects a shard: exchange sources carry no version, so version 0 is valid.
+  request.outputShardId = 1;
+  request.outputShardVersion = 0;
+  EXPECT_GT(tSerializeSResFetchReq(nullptr, 0, &request, false, false), 0);
+}
+
+TEST(td_msg_test, fetch_request_rejects_invalid_operator_param_count) {
+  SResFetchReq source = {.sId = 1, .queryId = 2, .taskId = 3};
+  const int32_t messageLen = tSerializeSResFetchReq(nullptr, 0, &source, false, false);
+  ASSERT_GT(messageLen, 0);
+  std::vector<uint8_t> message(messageLen);
+  ASSERT_EQ(messageLen, tSerializeSResFetchReq(message.data(), messageLen, &source, false, false));
+
+  // tEncodeI32 stores its fixed-width payload in host byte order.
+  const int32_t invalidParamNum = -1;
+  const size_t paramNumOffset = sizeof(SMsgHead) + sizeof(int32_t) + sizeof(uint64_t) * 5 + sizeof(int32_t);
+  ASSERT_LE(paramNumOffset + sizeof(invalidParamNum), message.size());
+  std::memcpy(message.data() + paramNumOffset, &invalidParamNum, sizeof(invalidParamNum));
+
+  SResFetchReq decoded = {0};
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, tDeserializeSResFetchReq(message.data(), messageLen, &decoded));
+  EXPECT_EQ(nullptr, decoded.pOpParam);
+  EXPECT_EQ(nullptr, decoded.pStRtFuncInfo);
+}
+
+TEST(td_msg_test, query_table_response_rejects_invalid_parallel_output_shards) {
+  SQueryTableRsp source = {0};
+  SOutputShardInfo shard = {0};
+  source.paraOutputShardsCapable = true;
+  source.hasOutputShards = true;
+  source.outputShardVersion = 1;
+  source.pOutputShards = taosArrayInit(2, sizeof(SOutputShardInfo));
+  ASSERT_NE(nullptr, source.pOutputShards);
+
+  shard.outputShardId = 1;
+  shard.routeVersion = 1;
+  shard.sourceRange.type = PARA_EXEC_TABLE;
+  shard.sourceRange.tableListVersion = 1;
+  shard.sourceRange.range.ordinal.begin = 0;
+  shard.sourceRange.range.ordinal.end = 1;
+  ASSERT_NE(nullptr, taosArrayPush(source.pOutputShards, &shard));
+  ASSERT_NE(nullptr, taosArrayPush(source.pOutputShards, &shard));
+  EXPECT_LT(tSerializeSQueryTableRsp(nullptr, 0, &source), 0);
+
+  taosArrayPopTailBatch(source.pOutputShards, 1);
+  shard.sourceRange.range.ordinal.begin = 1;
+  shard.sourceRange.range.ordinal.end = 0;
+  taosArraySet(source.pOutputShards, 0, &shard);
+  EXPECT_LT(tSerializeSQueryTableRsp(nullptr, 0, &source), 0);
+  tFreeSQueryTableRsp(&source);
+}
+
+TEST(td_msg_test, query_table_response_rejects_unnegotiated_parallel_output_shards) {
+  SQueryTableRsp source = {0};
+  SOutputShardInfo shard = {0};
+  source.hasOutputShards = true;
+  source.outputShardVersion = 1;
+  source.pOutputShards = taosArrayInit(1, sizeof(SOutputShardInfo));
+  ASSERT_NE(nullptr, source.pOutputShards);
+
+  shard.outputShardId = 1;
+  shard.routeVersion = 1;
+  shard.sourceRange.type = PARA_EXEC_TABLE;
+  shard.sourceRange.tableListVersion = 1;
+  shard.sourceRange.range.ordinal.begin = 0;
+  shard.sourceRange.range.ordinal.end = 1;
+  ASSERT_NE(nullptr, taosArrayPush(source.pOutputShards, &shard));
+
+  EXPECT_LT(tSerializeSQueryTableRsp(nullptr, 0, &source), 0);
+  tFreeSQueryTableRsp(&source);
+}
+
+TEST(td_msg_test, query_table_response_frees_partial_parallel_output_shards) {
+  SQueryTableRsp source = {0};
+  SOutputShardInfo shard = {0};
+  source.paraOutputShardsCapable = true;
+  source.hasOutputShards = true;
+  source.outputShardVersion = 1;
+  source.pOutputShards = taosArrayInit(1, sizeof(SOutputShardInfo));
+  ASSERT_NE(nullptr, source.pOutputShards);
+
+  shard.outputShardId = 1;
+  shard.routeVersion = 1;
+  shard.sourceRange.type = PARA_EXEC_TABLE;
+  shard.sourceRange.tableListVersion = 1;
+  shard.sourceRange.range.ordinal.begin = 0;
+  shard.sourceRange.range.ordinal.end = 1;
+  ASSERT_NE(nullptr, taosArrayPush(source.pOutputShards, &shard));
+
+  const int32_t size = tSerializeSQueryTableRsp(nullptr, 0, &source);
+  ASSERT_GT(size, 1);
+  std::vector<uint8_t> buf(size);
+  ASSERT_EQ(size, tSerializeSQueryTableRsp(buf.data(), size, &source));
+
+  SQueryTableRsp decoded = {0};
+  EXPECT_NE(TSDB_CODE_SUCCESS, tDeserializeSQueryTableRsp(buf.data(), size - 1, &decoded));
+  EXPECT_EQ(nullptr, decoded.pOutputShards);
+  EXPECT_EQ(nullptr, decoded.tbVerInfo);
+  tFreeSQueryTableRsp(&source);
+}
+
+TEST(td_msg_test, subquery_message_round_trip_parallel_output_shard_capability) {
+  SSubQueryMsg source = {0};
+  char         plan[] = "{}";
+  source.header.vgId = 1;
+  source.sId = 2;
+  source.queryId = 3;
+  source.clientId = 4;
+  source.taskId = 5;
+  source.refId = 6;
+  source.execId = 7;
+  source.msgLen = sizeof(plan) - 1;
+  source.msg = plan;
+  source.paraOutputShardsCapable = true;
+  source.paraPreprocessEnabled = true;
+
+  const int32_t size = tSerializeSSubQueryMsg(nullptr, 0, &source);
+  ASSERT_GT(size, 0);
+  std::vector<uint8_t> buf(size);
+  ASSERT_EQ(size, tSerializeSSubQueryMsg(buf.data(), size, &source));
+
+  SSubQueryMsg decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSSubQueryMsg(buf.data(), size, &decoded));
+  EXPECT_TRUE(decoded.paraOutputShardsCapable);
+  EXPECT_TRUE(decoded.paraPreprocessEnabled);
+  EXPECT_EQ(3U, decoded.queryId);
+  EXPECT_EQ(sizeof(plan) - 1, decoded.msgLen);
+  tFreeSSubQueryMsg(&decoded);
+}
+
+TEST(td_msg_test, subquery_message_parallel_preprocess_defaults_to_false) {
+  SSubQueryMsg source = {0};
+  char         plan[] = "{}";
+  source.header.vgId = 1;
+  source.msgLen = sizeof(plan) - 1;
+  source.msg = plan;
+
+  const int32_t size = tSerializeSSubQueryMsg(nullptr, 0, &source);
+  ASSERT_GT(size, 0);
+  std::vector<uint8_t> buf(size);
+  ASSERT_EQ(size, tSerializeSSubQueryMsg(buf.data(), size, &source));
+
+  SSubQueryMsg decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSSubQueryMsg(buf.data(), size, &decoded));
+  EXPECT_FALSE(decoded.paraPreprocessEnabled);
+  tFreeSSubQueryMsg(&decoded);
+}
+
+TEST(td_msg_test, subquery_message_capability_tail_preserves_legacy_follower_read_encoding) {
+  const bool flagCombinations[][2] = {{false, false}, {true, false}, {false, true}, {true, true}};
+  int32_t    baseSizes[2] = {0, 0};
+
+  for (int outputShard = 0; outputShard < 2; ++outputShard) {
+    for (const auto& flags : flagCombinations) {
+      SSubQueryMsg source = {0};
+      char         plan[] = "{}";
+      source.header.vgId = 1;
+      source.msgLen = sizeof(plan) - 1;
+      source.msg = plan;
+      source.paraOutputShardsCapable = outputShard != 0;
+      source.allowFollowerRead = flags[0];
+      source.paraPreprocessEnabled = flags[1];
+
+      const int32_t size = tSerializeSSubQueryMsg(nullptr, 0, &source);
+      ASSERT_GT(size, 0);
+      std::vector<uint8_t> buf(size);
+      ASSERT_EQ(size, tSerializeSSubQueryMsg(buf.data(), size, &source));
+
+      if (flags[0] == false && flags[1] == false) {
+        baseSizes[outputShard] = size;
+      } else {
+        const int32_t expectedDelta = flags[1] ? 2 : 1;
+        EXPECT_EQ(size - baseSizes[outputShard], expectedDelta);
+      }
+
+      SSubQueryMsg decoded = {0};
+      ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSSubQueryMsg(buf.data(), size, &decoded));
+      EXPECT_EQ(decoded.allowFollowerRead, flags[0]);
+      EXPECT_EQ(decoded.paraPreprocessEnabled, flags[1]);
+      EXPECT_EQ(decoded.paraOutputShardsCapable, outputShard != 0);
+      tFreeSSubQueryMsg(&decoded);
+    }
+  }
+}
+
+TEST(td_msg_test, subquery_message_old_format_defaults_parallel_preprocess_to_false) {
+  SSubQueryMsg source = {0};
+  char         plan[] = "{}";
+  source.header.vgId = 1;
+  source.msgLen = sizeof(plan) - 1;
+  source.msg = plan;
+  source.paraOutputShardsCapable = true;
+  source.paraPreprocessEnabled = true;
+
+  const int32_t size = tSerializeSSubQueryMsg(nullptr, 0, &source);
+  ASSERT_GT(size, static_cast<int32_t>(sizeof(SMsgHead) + sizeof(int32_t) + sizeof(bool)));
+  std::vector<uint8_t> buf(size);
+  ASSERT_EQ(size, tSerializeSSubQueryMsg(buf.data(), size, &source));
+
+  int32_t frameLen = 0;
+  memcpy(&frameLen, buf.data() + sizeof(SMsgHead), sizeof(frameLen));
+  ASSERT_GT(frameLen, 0);
+  --frameLen;
+  memcpy(buf.data() + sizeof(SMsgHead), &frameLen, sizeof(frameLen));
+  auto* header = reinterpret_cast<SMsgHead*>(buf.data());
+  header->contLen = htonl(size - 1);
+
+  SSubQueryMsg decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSSubQueryMsg(buf.data(), size - 1, &decoded));
+  EXPECT_TRUE(decoded.paraOutputShardsCapable);
+  EXPECT_FALSE(decoded.paraPreprocessEnabled);
+  tFreeSSubQueryMsg(&decoded);
+}
+
+TEST(td_msg_test, explain_response_round_trip_parallel_input_ranges) {
+  SExplainParaExecInfo sourceInfo = {0};
+  STableScanAnalyzeInfo scanInfo = {0};
+  sourceInfo.taskId = 9;
+  sourceInfo.paraId = 2;
+  sourceInfo.paraGeneration = 3;
+  sourceInfo.operatorOrdinal = 4;
+  sourceInfo.operatorType = 1024;
+  sourceInfo.inputShardId = 5;
+  sourceInfo.inputRange.type = PARA_EXEC_TABLE;
+  sourceInfo.inputRange.tableListVersion = 6;
+  sourceInfo.inputRange.range.ordinal.begin = 7;
+  sourceInfo.inputRange.range.ordinal.end = 8;
+  sourceInfo.execInfo.numOfRows = 11;
+  sourceInfo.execInfo.vgId = 12;
+  scanInfo.totalBlocks = 13;
+  scanInfo.fileLoadBlocks = 14;
+  scanInfo.memLoadBlocks = 15;
+  scanInfo.checkRows = 16;
+  sourceInfo.execInfo.verboseLen = sizeof(scanInfo);
+  sourceInfo.execInfo.verboseInfo = &scanInfo;
+
+  SExplainRsp source = {.numOfParaExecInfo = 1, .paraExecInfo = &sourceInfo};
+  int32_t size = tSerializeSExplainRsp(nullptr, 0, &source);
+  ASSERT_GT(size, 0);
+  std::vector<uint8_t> buf(size);
+  ASSERT_EQ(size, tSerializeSExplainRsp(buf.data(), size, &source));
+
+  SExplainRsp decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSExplainRsp(buf.data(), size, &decoded));
+  ASSERT_EQ(1, decoded.numOfParaExecInfo);
+  ASSERT_NE(nullptr, decoded.paraExecInfo);
+  EXPECT_EQ(9U, decoded.paraExecInfo[0].taskId);
+  EXPECT_EQ(2, decoded.paraExecInfo[0].paraId);
+  EXPECT_EQ(1024, decoded.paraExecInfo[0].operatorType);
+  EXPECT_EQ(5, decoded.paraExecInfo[0].inputShardId);
+  EXPECT_EQ(PARA_EXEC_TABLE, decoded.paraExecInfo[0].inputRange.type);
+  EXPECT_EQ(6U, decoded.paraExecInfo[0].inputRange.tableListVersion);
+  EXPECT_EQ(7, decoded.paraExecInfo[0].inputRange.range.ordinal.begin);
+  EXPECT_EQ(8, decoded.paraExecInfo[0].inputRange.range.ordinal.end);
+  EXPECT_EQ(11U, decoded.paraExecInfo[0].execInfo.numOfRows);
+  ASSERT_EQ(sizeof(STableScanAnalyzeInfo), decoded.paraExecInfo[0].execInfo.verboseLen);
+  ASSERT_NE(nullptr, decoded.paraExecInfo[0].execInfo.verboseInfo);
+  const auto* decodedScan = static_cast<const STableScanAnalyzeInfo*>(decoded.paraExecInfo[0].execInfo.verboseInfo);
+  EXPECT_EQ(13, decodedScan->totalBlocks);
+  EXPECT_EQ(14, decodedScan->fileLoadBlocks);
+  EXPECT_EQ(15, decodedScan->memLoadBlocks);
+  EXPECT_EQ(16U, decodedScan->checkRows);
+  tFreeSExplainRsp(&decoded);
+}
+
 using namespace std;
 
 enum class ParseStatus {

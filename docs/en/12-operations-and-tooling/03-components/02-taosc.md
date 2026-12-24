@@ -53,6 +53,8 @@ The following configuration parameters only take effect for Native connections.
 |compareAsStrInGreatest           | v3.3.6.0 |Supported, effective immediately  |When the greatest and least functions have both numeric and string types as parameters, the comparison type conversion rules are as follows: Integer; 1: uniformly converted to string comparison, 0: uniformly converted to numeric type comparison.|
 |ignoreNullInGreatest             | v3.4.2.0 |Supported, effective immediately  |Whether the GREATEST and LEAST functions skip NULL arguments. Integer; 0 (default): MySQL-compatible — any NULL argument makes the result NULL; 1: skip NULL arguments and compare only non-NULL values, returning NULL only when every argument is NULL. Orthogonal to compareAsStrInGreatest.|
 |showFullCreateTableColumn        | Added in 3.3.7.1 | Supported                          | Whether show column compress info while execute `show create table tablname`, range 0/1, default: 0.|
+|queryParaMaxTaskCount            | v3.5.0.0 |Supported, effective immediately  |Maximum number of parallel requests for a single query; range 1-1024; default value: 64|
+|queryParaAutoEnable              | v3.5.0.0 |Supported, effective immediately  |Whether to enable automatic parallel query execution; 0: disabled, 1: enabled; default value: 0|
 
 ### Federated Query Related
 

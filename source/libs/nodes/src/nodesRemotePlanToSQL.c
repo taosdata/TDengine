@@ -8840,9 +8840,29 @@ static const SColumnNode* findRuntimePrimaryTsCol(const SScanLogicNode* pScan) {
   }
   SNode* pCol = NULL;
   FOREACH(pCol, pScan->pScanCols) {
-    if (QUERY_NODE_COLUMN == nodeType(pCol) &&
-        (((SColumnNode*)pCol)->isPrimTs || ((SColumnNode*)pCol)->colId == PRIMARYKEY_TIMESTAMP_COL_ID)) {
-      return (const SColumnNode*)pCol;
+    SNode* pExpr = pCol;
+    if (QUERY_NODE_TARGET == nodeType(pExpr)) {
+      pExpr = ((const STargetNode*)pExpr)->pExpr;
+    }
+    if (QUERY_NODE_COLUMN == nodeType(pExpr) &&
+        (((SColumnNode*)pExpr)->isPrimTs || ((SColumnNode*)pExpr)->colId == PRIMARYKEY_TIMESTAMP_COL_ID)) {
+      return (const SColumnNode*)pExpr;
+    }
+  }
+  /*
+   * A direct external scan's remote plan may carry the timestamp as an
+   * ordinary projected column (isPrimTs is a native-scan attribute).  Fall
+   * back to the first timestamp-typed column so a TIME_RANGE shard can still
+   * render its remote bound.
+   */
+  FOREACH(pCol, pScan->pScanCols) {
+    SNode* pExpr = pCol;
+    if (QUERY_NODE_TARGET == nodeType(pExpr)) {
+      pExpr = ((const STargetNode*)pExpr)->pExpr;
+    }
+    if (QUERY_NODE_COLUMN == nodeType(pExpr) &&
+        TSDB_DATA_TYPE_TIMESTAMP == ((const SColumnNode*)pExpr)->node.resType.type) {
+      return (const SColumnNode*)pExpr;
     }
   }
   return NULL;

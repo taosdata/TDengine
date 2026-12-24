@@ -818,6 +818,11 @@ static int32_t hJoinInitBufPages(SHJoinOperatorInfo* pInfo) {
     return terrno;
   }
 
+  if (pInfo->countRowOnly) {
+    // Pure count mode stores only per-key row counts; no build row data is copied, so no row
+    // page is needed.
+    return TSDB_CODE_SUCCESS;
+  }
   return hJoinAddPageToBufs(pInfo);
 }
 
@@ -849,23 +854,27 @@ static void hJoinFreeBufPage(void* param) {
   taosMemoryFree(pInfo->data);
 }
 
-static void hJoinDestroyKeyHash(SSHashObj** ppHash) {
+static void hJoinDestroyKeyHash(SHJoinOperatorInfo* pJoin) {
+  SSHashObj** ppHash = &pJoin->pKeyHash;
   if (NULL == ppHash || NULL == (*ppHash)) {
     return;
   }
 
-  void*   pIte = NULL;
-  int32_t iter = 0;
-  while ((pIte = tSimpleHashIterate(*ppHash, pIte, &iter)) != NULL) {
-    SGroupData* pGroup = pIte;
-    taosMemoryFreeClear(pGroup->bitmap);
-    taosMemoryFreeClear(pGroup->keyOffsets);
-    SBufRowInfo* pRow = pGroup->rows;
-    SBufRowInfo* pNext = NULL;
-    while (pRow) {
-      pNext = pRow->next;
-      taosMemoryFree(pRow);
-      pRow = pNext;
+  if (!pJoin->countRowOnly) {
+    // count-only groups carry no payload: bitmap, key offsets and the row list are never set.
+    void*   pIte = NULL;
+    int32_t iter = 0;
+    while ((pIte = tSimpleHashIterate(*ppHash, pIte, &iter)) != NULL) {
+      SGroupData* pGroup = pIte;
+      taosMemoryFreeClear(pGroup->bitmap);
+      taosMemoryFreeClear(pGroup->keyOffsets);
+      SBufRowInfo* pRow = pGroup->rows;
+      SBufRowInfo* pNext = NULL;
+      while (pRow) {
+        pNext = pRow->next;
+        taosMemoryFree(pRow);
+        pRow = pNext;
+      }
     }
   }
 
@@ -1087,6 +1096,11 @@ static void hJoinSetStoredKeyOffsets(SHJoinTableCtx* pBuild,
 }
 
 static int32_t hJoinCopyResRowsToBlock(SHJoinOperatorInfo* pJoin, int32_t rowNum, SBufRowInfo* pStart, SSDataBlock* pRes) {
+  if (pJoin->countRowOnly) {
+    pRes->info.rows += rowNum;
+    return TSDB_CODE_SUCCESS;
+  }
+
   SHJoinTableCtx* pBuild = pJoin->pBuild;
   SHJoinTableCtx* pProbe = pJoin->pProbe;
   int32_t buildIdx = 0, buildValIdx = 0;
@@ -1184,6 +1198,12 @@ int32_t hJoinCopyNMatchRowsToBlock(SHJoinOperatorInfo* pJoin, SSDataBlock* pRes,
   if (startIdx < 0 || startIdx > pJoin->ctx.pProbeData->info.rows - rows ||
       pRes->info.rows > (int64_t)pRes->info.capacity - rows) {
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  if (pJoin->countRowOnly) {
+    // The rows are only counted; the probe/build column copies are not needed.
+    pRes->info.rows += rows;
+    pJoin->execInfo.resRows += rows;
+    return TSDB_CODE_SUCCESS;
   }
   // Only a complete output batch can retain a broadcast across emitters.
   bool allowShared = pRes->info.rows == 0 && pJoin->pFinFilter == NULL &&
@@ -1363,6 +1383,24 @@ int32_t hJoinEmitBuildNMatchRows(SHJoinOperatorInfo* pJoin) {
   }
 
   SHJoinCtx* pCtx = &pJoin->ctx;
+  if (pJoin->countRowOnly) {
+    // Add every build row that no probe row matched: per-group matched flags plus the
+    // null-key/out-of-range rows kept on the unmatched list.
+    SGroupData* pGrp = NULL;
+    int32_t     iter = 0;
+    while ((pGrp = tSimpleHashIterate(pJoin->pKeyHash, pGrp, &iter)) != NULL) {
+      if (pGrp->rowsMatchNum < pGrp->rowsNum) {
+        pJoin->countRows += (int64_t)(pGrp->rowsNum - pGrp->rowsMatchNum);
+      }
+    }
+    pJoin->countRows += pJoin->buildNullRowCount;
+    for (SBufRowInfo* pRow = pCtx->pBuildNullRows; pRow != NULL; pRow = pRow->next) {
+      ++pJoin->countRows;
+    }
+    pCtx->buildNMatchDone = true;
+    pCtx->rowRemains = false;
+    return TSDB_CODE_SUCCESS;
+  }
   SSDataBlock* pRes = pJoin->finBlk;
 
   while (pCtx->pBuildNullRows != NULL && !hJoinBlkReachThreshold(pJoin, pRes->info.rows) &&
@@ -1944,7 +1982,17 @@ static FORCE_INLINE int32_t hJoinGetValBufSize(SHJoinTableCtx* pTable, int32_t r
 static void hJoinUpdateHashMemPeak(SHJoinOperatorInfo* pJoin) {
   uint64_t pages =
       pJoin->pRowBufs == NULL ? 0 : (uint64_t)taosArrayGetSize(pJoin->pRowBufs) * HASH_JOIN_DEFAULT_PAGE_SIZE;
-  uint64_t bytes = pages + pJoin->hashOwnedBytes +
+  uint64_t tsBytes = 0;
+  if (pJoin->tsSetMode) {
+    tsBytes = (uint64_t)pJoin->tsSlotCap * sizeof(int64_t);
+    if (pJoin->tsSetCounted) {
+      tsBytes += (uint64_t)pJoin->tsSlotCap * sizeof(uint32_t);
+    }
+    if (pJoin->tsMatched != NULL) {
+      tsBytes += (uint64_t)pJoin->tsSlotCap;
+    }
+  }
+  uint64_t bytes = pages + pJoin->hashOwnedBytes + tsBytes +
       tSimpleHashGetMemSize(pJoin->pKeyHash) +
       tSimpleHashGetMemSize(pJoin->pUnmatchedVarKeys);
   if (bytes > pJoin->execInfo.hashMemPeakBytes) {
@@ -2008,6 +2056,12 @@ static int32_t hJoinAddUnmatchedBuildRow(SHJoinOperatorInfo* pJoin,
                                          int32_t rowIdx) {
   SHJoinTableCtx* pBuild = pJoin->pBuild;
 
+  if (pJoin->countRowOnly) {
+    // NULL keys and out-of-range build rows of a FULL count join are only counted.
+    ++pJoin->buildNullRowCount;
+    return TSDB_CODE_SUCCESS;
+  }
+
   SBufRowInfo* pRow = NULL;
   pRow = taosMemoryMalloc(sizeof(SBufRowInfo));
   if (NULL == pRow) {
@@ -2044,6 +2098,29 @@ static int32_t hJoinAddRowToHash(SHJoinOperatorInfo* pJoin, size_t keyLen,
 
   SCompactHashKey key;
   HJ_ERR_RET(hJoinIndexKey(pJoin, pBuild, keyLen, &key));
+
+  if (pJoin->countRowOnly) {
+    // The build side of a pure count join keeps only key -> row count. No row data, key offsets
+    // or value pages are stored; the probe reads pGroup->rowsNum. One get-or-insert search per
+    // row replaces the separate Get and Put (each of which hashes and walks the chain).
+    void*   pData = NULL;
+    bool    inserted = false;
+    int32_t code = tSimpleHashGetOrPut(pJoin->pKeyHash, key.data, key.len, NULL, sizeof(SGroupData),
+                                       &pData, &inserted);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+    SGroupData* pGroup = pData;
+    if (inserted) {
+      memset(pGroup, 0, sizeof(SGroupData));
+      pGroup->rowsNum = 1;
+      pJoin->hashOwnedBytes += key.len + sizeof(SGroupData);
+    } else {
+      ++pGroup->rowsNum;
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+
   SGroupData* pGroup = tSimpleHashGet(pJoin->pKeyHash, key.data, key.len);
   int32_t code = hJoinAddRowToHashImpl(pJoin, pGroup, pBuild, &key, rowIdx);
   if (code) {
@@ -2321,6 +2398,202 @@ static int32_t hJoinInstallStreamFilter(SOperatorInfo* pOperator) {
   return TSDB_CODE_SUCCESS;
 }
 
+/*
+ * Primary-ts set used by the countOnlyTsSet build. Slots hold the ts itself: the low bits locate
+ * the home slot, an empty slot is INT64_MIN (timestamps are never negative in practice; a NULL
+ * key is rejected before insertion), and probing resolves collisions. Values are not stored:
+ * both sides scan the same sub-table, so each build key has multiplicity one.
+ *
+ * Probing is quadratic, not linear. Real timestamps are affine sequences (a fixed sampling
+ * interval), so masking the raw value maps consecutive ts to consecutive slots and the table
+ * fills in long contiguous runs. Linear probing then walks an entire run on every collision --
+ * measured at 254-721 probe steps per row on a super-table self-join (7 s between child tables).
+ * The triangular sequence h0, h0+1, h0+3, h0+6, ... visits every slot of a power-of-two table
+ * exactly once, so a key that collides inside a run jumps out of it within a probe or two, while
+ * the dense case (1 ms sampling) still lands at the home slot immediately and stays
+ * cache-friendly. A full-value hash mix would also spread the runs, but it turns that dense
+ * sequential access into random accesses and measurably slows the single-table count joins.
+ */
+#define HJOIN_TS_SET_EMPTY INT64_MIN
+#define HJOIN_TS_SET_MIN_CAP 4096
+
+static int32_t hJoinTsSetRowKey(SHJoinTableCtx* pTable, int32_t rowIdx, bool* pNull, int64_t* pTs) {
+  /*
+   * A NULL in ANY join key column makes the key non-matching, exactly like the generic hash
+   * build/probe (hJoinCopyKeyColsDataToBuf). The set stores ts only, but the id (or any other
+   * key column) must still turn the row into an unmatched key, not into a ts hit.
+   */
+  for (int32_t i = 0; i < pTable->keyNum; ++i) {
+    SColumnInfoData* pKeyCol = pTable->keyCols[i].colData;
+    if (NULL == pKeyCol) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    if (colDataIsNull_s(pKeyCol, rowIdx)) {
+      *pNull = true;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  SHJoinColInfo*   pKey = &pTable->keyCols[0];
+  SColumnInfoData* pCol = pKey->colData;
+  if (NULL == pKey->data) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+
+  int64_t ts = *(int64_t*)(pKey->data + (int64_t)pKey->bytes * rowIdx);
+  if (pKey->type == TSDB_DATA_TYPE_TIMESTAMP && pKey->sourcePrecision != pKey->precision) {
+    ts = convertTimePrecision(ts, pKey->sourcePrecision, pKey->precision);
+  }
+  *pNull = false;
+  *pTs = ts;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t hJoinTsSetGrow(SHJoinOperatorInfo* pJoin) {
+  int32_t  newCap = pJoin->tsSlotCap > 0 ? pJoin->tsSlotCap * 2 : HJOIN_TS_SET_MIN_CAP;
+  int64_t* pSlots = taosMemoryMalloc(sizeof(int64_t) * newCap);
+  if (NULL == pSlots) {
+    return terrno;
+  }
+  // FULL needs a matched mark per key to count unmatched build rows at probe end.
+  bool     needMatched = (pJoin->tsMatched != NULL) || JOIN_TYPE_FULL == pJoin->joinType;
+  uint8_t* pMatched = NULL;
+  if (needMatched) {
+    pMatched = taosMemoryCalloc(newCap, 1);
+    if (NULL == pMatched) {
+      taosMemoryFree(pSlots);
+      return terrno;
+    }
+  }
+  uint32_t* pCounts = NULL;
+  if (pJoin->tsSetCounted) {
+    pCounts = taosMemoryCalloc(newCap, sizeof(uint32_t));
+    if (NULL == pCounts) {
+      taosMemoryFree(pMatched);
+      taosMemoryFree(pSlots);
+      return terrno;
+    }
+  }
+  for (int32_t i = 0; i < newCap; ++i) {
+    pSlots[i] = HJOIN_TS_SET_EMPTY;
+  }
+
+  int32_t mask = newCap - 1;
+  for (int32_t i = 0; i < pJoin->tsSlotCap; ++i) {
+    int64_t ts = pJoin->tsSlots[i];
+    if (HJOIN_TS_SET_EMPTY == ts) {
+      continue;
+    }
+    int32_t slot = (int32_t)((uint64_t)ts & (uint64_t)mask);
+    int32_t step = 1;
+    while (HJOIN_TS_SET_EMPTY != pSlots[slot]) {
+      slot = (slot + step) & mask;
+      ++step;
+    }
+    pSlots[slot] = ts;
+    if (pCounts != NULL) {
+      pCounts[slot] = pJoin->tsCounts[i];
+    }
+    if (pMatched != NULL && pJoin->tsMatched[i]) {
+      pMatched[slot] = 1;
+    }
+  }
+
+  taosMemoryFree(pJoin->tsSlots);
+  taosMemoryFree(pJoin->tsMatched);
+  taosMemoryFree(pJoin->tsCounts);
+  pJoin->tsSlots = pSlots;
+  pJoin->tsMatched = pMatched;
+  pJoin->tsCounts = pCounts;
+  pJoin->tsSlotCap = newCap;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t hJoinTsSetInsert(SHJoinOperatorInfo* pJoin, int64_t ts) {
+  if (0 == pJoin->tsSlotCap || (pJoin->tsSlotUsed + 1) * 4 >= (int64_t)pJoin->tsSlotCap * 3) {
+    int32_t code = hJoinTsSetGrow(pJoin);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+  }
+
+  int32_t mask = pJoin->tsSlotCap - 1;
+  int32_t slot = (int32_t)((uint64_t)ts & (uint64_t)mask);
+  int32_t step = 1;
+  while (HJOIN_TS_SET_EMPTY != pJoin->tsSlots[slot]) {
+    if (pJoin->tsSlots[slot] == ts) {
+      if (!pJoin->tsSetCounted) {
+        return TSDB_CODE_SUCCESS;  // the plan proof rules this out; tolerate it defensively
+      }
+      // Same-stable proof: duplicate ts values are expected (different child tables); the slot
+      // remembers how many build rows carry this ts. A ts repeated more than 2^32 times cannot be
+      // represented and would silently under-count the join, so reject it.
+      if (pJoin->tsCounts[slot] == UINT32_MAX) {
+        qError("hash join ts-count set overflow, ts:%" PRId64, ts);
+        return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      }
+      ++pJoin->tsCounts[slot];
+      return TSDB_CODE_SUCCESS;
+    }
+    slot = (slot + step) & mask;
+    ++step;
+  }
+  pJoin->tsSlots[slot] = ts;
+  if (pJoin->tsSetCounted) {
+    pJoin->tsCounts[slot] = 1;
+  }
+  ++pJoin->tsSlotUsed;
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * Returns the number of build rows that carry ts (0 = no match). The plain set mode has
+ * multiplicity one; the counted mode returns the slot's row count.
+ */
+static int64_t hJoinTsSetProbe(SHJoinOperatorInfo* pJoin, int64_t ts, bool markMatched) {
+  if (0 == pJoin->tsSlotCap || 0 == pJoin->tsSlotUsed) {
+    return 0;
+  }
+  int32_t mask = pJoin->tsSlotCap - 1;
+  int32_t slot = (int32_t)((uint64_t)ts & (uint64_t)mask);
+  int32_t steps = 0;
+  int32_t step = 1;
+  while (HJOIN_TS_SET_EMPTY != pJoin->tsSlots[slot]) {
+    if (pJoin->tsSlots[slot] == ts) {
+      if (markMatched && pJoin->tsMatched != NULL) {
+        pJoin->tsMatched[slot] = 1;
+      }
+      return pJoin->tsSetCounted ? (int64_t)pJoin->tsCounts[slot] : 1;
+    }
+    slot = (slot + step) & mask;
+    ++step;
+    if (++steps >= pJoin->tsSlotCap) {
+      break;
+    }
+  }
+  return 0;
+}
+
+static void hJoinTsSetRelease(SHJoinOperatorInfo* pJoin) {
+  taosMemoryFreeClear(pJoin->tsSlots);
+  taosMemoryFreeClear(pJoin->tsCounts);
+  taosMemoryFreeClear(pJoin->tsMatched);
+  pJoin->tsSlotCap = 0;
+  pJoin->tsSlotUsed = 0;
+  pJoin->tsBuildRows = 0;
+}
+
+static int64_t hJoinTsSetMatchedCount(const SHJoinOperatorInfo* pJoin) {
+  int64_t matched = 0;
+  if (NULL == pJoin->tsMatched) {
+    return 0;
+  }
+  for (int32_t i = 0; i < pJoin->tsSlotCap; ++i) {
+    matched += pJoin->tsMatched[i] != 0;
+  }
+  return matched;
+}
+
 static int32_t hJoinAddBlockRowsToHash(SSDataBlock* pBlock, SHJoinOperatorInfo* pJoin) {
   if (pBlock->info.rows <= 0) {
     return TSDB_CODE_SUCCESS;
@@ -2339,7 +2612,9 @@ static int32_t hJoinAddBlockRowsToHash(SSDataBlock* pBlock, SHJoinOperatorInfo* 
   HJ_ERR_RET(hJoinLaunchPrimExpr(pBlock, pBuild, startIdx, endIdx));
   HJ_ERR_RET(hJoinLaunchKeyExprs(pBlock, pBuild));
   HJ_ERR_RET(hJoinSetKeyColsData(pBlock, pBuild));
-  HJ_ERR_RET(hJoinSetValColsData(pBlock, pBuild));
+  if (!pJoin->countRowOnly) {
+    HJ_ERR_RET(hJoinSetValColsData(pBlock, pBuild));
+  }
 
   if (pJoin->matchRangeOnly && pJoin->joinType == JOIN_TYPE_FULL) {
     for (int32_t i = 0; i < startIdx; ++i) {
@@ -2348,6 +2623,26 @@ static int32_t hJoinAddBlockRowsToHash(SSDataBlock* pBlock, SHJoinOperatorInfo* 
     for (int32_t i = endIdx + 1; i < pBlock->info.rows; ++i) {
       HJ_ERR_RET(hJoinAddUnmatchedBuildRow(pJoin, i));
     }
+  }
+
+  if (pJoin->tsSetMode) {
+    // countOnlyTsSet: the hash key reduces to the unique primary ts of a single sub-table scan,
+    // so the build keeps a set of ts values and never copies keys or allocates hash nodes.
+    for (int32_t i = startIdx; i <= endIdx; ++i) {
+      bool    nullKey = false;
+      int64_t ts = 0;
+      HJ_ERR_RET(hJoinTsSetRowKey(pBuild, i, &nullKey, &ts));
+      if (nullKey) {
+        if (JOIN_TYPE_FULL == pJoin->joinType) {
+          HJ_ERR_RET(hJoinAddUnmatchedBuildRow(pJoin, i));
+        }
+        continue;
+      }
+      HJ_ERR_RET(hJoinCollectStreamFilterRow(pJoin, pBlock, i));
+      HJ_ERR_RET(hJoinTsSetInsert(pJoin, ts));
+      ++pJoin->tsBuildRows;
+    }
+    return TSDB_CODE_SUCCESS;
   }
 
   size_t bufLen = 0;
@@ -2399,7 +2694,12 @@ int32_t hJoinBuildHash(struct SOperatorInfo* pOperator, bool* queryDone) {
     }
   }
 
-  if (IS_INNER_NONE_JOIN(pJoin->joinType, pJoin->subType) && tSimpleHashGetSize(pJoin->pKeyHash) <= 0) {
+  if (pJoin->countRowOnly) {
+    hJoinUpdateHashMemPeak(pJoin);
+  }
+
+  int64_t buildKeys = pJoin->tsSetMode ? pJoin->tsSlotUsed : tSimpleHashGetSize(pJoin->pKeyHash);
+  if (IS_INNER_NONE_JOIN(pJoin->joinType, pJoin->subType) && buildKeys <= 0) {
     hJoinSetDone(pOperator);
     *queryDone = true;
   }
@@ -2414,7 +2714,8 @@ int32_t hFullJoinBuildHash(struct SOperatorInfo* pOperator, bool* queryDone) {
 }
 
 static void hJoinReleaseHashMemory(SHJoinOperatorInfo* pJoin) {
-  hJoinDestroyKeyHash(&pJoin->pKeyHash);
+  hJoinDestroyKeyHash(pJoin);
+  hJoinTsSetRelease(pJoin);
   taosArrayDestroyEx(pJoin->pRowBufs, hJoinFreeBufPage);
   pJoin->pRowBufs = NULL;
   pJoin->hashOwnedBytes = 0;
@@ -2521,7 +2822,8 @@ void hJoinSetDone(struct SOperatorInfo* pOperator) {
   setOperatorCompleted(pOperator);
 
   SHJoinOperatorInfo* pInfo = pOperator->info;
-  hJoinDestroyKeyHash(&pInfo->pKeyHash);
+  hJoinDestroyKeyHash(pInfo);
+  hJoinTsSetRelease(pInfo);
   hJoinFreeUnmatchedBuildRows(pInfo);
 
   qDebug("hash Join done");
@@ -2690,6 +2992,7 @@ static void hJoinReleaseCurrentGroup(SHJoinOperatorInfo* pJoin) {
   pJoin->pPendingProbe = NULL;
   pJoin->ctx = (SHJoinCtx){0};
   pJoin->ctx.limit = limit;
+  pJoin->buildNullRowCount = 0;
   blockDataCleanup(pJoin->midBlk);
   taosArrayDestroy(pJoin->pProbeWinIdx);
   pJoin->pProbeWinIdx = NULL;
@@ -3009,6 +3312,247 @@ _end:
   return code;
 }
 
+static int32_t hJoinEmitCountBlock(SHJoinOperatorInfo* pJoin, SSDataBlock** ppRes) {
+  SSDataBlock* pBlk = pJoin->pCountBlk;
+  if (NULL == pBlk) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  int32_t      numCols = taosArrayGetSize(pBlk->pDataBlock);
+  if (pJoin->countSlotId < 0 || pJoin->countSlotId >= numCols) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+
+  blockDataCleanup(pBlk);
+  for (int32_t i = 0; i < numCols; ++i) {
+    SColumnInfoData* pCol = taosArrayGet(pBlk->pDataBlock, i);
+    colDataSetNItemsNull(pCol, 0, 1);
+  }
+
+  SColumnInfoData* pCnt = taosArrayGet(pBlk->pDataBlock, pJoin->countSlotId);
+  int64_t          cnt = pJoin->countRows;
+  HJ_ERR_RET(colDataSetVal(pCnt, 0, (const char*)&cnt, false));
+
+  pBlk->info.rows = 1;
+  pBlk->info.id.blockId = pJoin->outBlkId;
+  pBlk->info.dataLoad = 1;
+  *ppRes = pBlk;
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * Count-only variant of the single-group process: run the ordinary build/probe/join state
+ * machine, but count every block the join would have returned instead of handing it out.
+ * When no filter is present the strategies count matched groups directly (countRowOnly), so
+ * finBlk only accumulates one row per unmatched probe/build row; otherwise finBlk holds the
+ * process rows the pre/post filters need, and is cleared right after they are counted.
+ */
+static int32_t hJoinCountOnlyMainProcess(struct SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
+  SHJoinOperatorInfo* pJoin = pOperator->info;
+  SExecTaskInfo*      pTaskInfo = pOperator->pTaskInfo;
+  SSDataBlock*        pRes = pJoin->finBlk;
+  int32_t             code = TSDB_CODE_SUCCESS;
+  int32_t             lino = 0;
+
+  QRY_PARAM_CHECK(pResBlock);
+  *pResBlock = NULL;
+
+  if (isTaskKilled(pTaskInfo)) {
+    code = pTaskInfo->code;
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
+  if (pOperator->status == OP_EXEC_DONE) {
+    pRes->info.rows = 0;
+    goto _end;
+  }
+
+  if (!pJoin->keyHashBuilt) {
+    pJoin->keyHashBuilt = true;
+    bool queryDone = false;
+    code = pJoin->buildFp(pOperator, &queryDone);
+    QUERY_CHECK_CODE(code, lino, _end);
+    if (queryDone) {
+      code = hJoinEmitCountBlock(pJoin, pResBlock);
+      QUERY_CHECK_CODE(code, lino, _end);
+      goto _end;
+    }
+  }
+
+  while (true) {
+    if (isTaskKilled(pTaskInfo)) {
+      code = pTaskInfo->code;
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
+
+    if (pJoin->ctx.rowRemains) {
+      code = (*pJoin->joinFp)(pOperator);
+      QUERY_CHECK_CODE(code, lino, _end);
+    } else {
+      SSDataBlock* pBlock = NULL;
+      code = hJoinGetNextDownstreamBlock(pOperator, pJoin->pProbe->downStreamIdx, &pBlock);
+      QUERY_CHECK_CODE(code, lino, _end);
+      if (pBlock != NULL) {
+        pJoin->execInfo.probeBlkNum++;
+        pJoin->execInfo.probeBlkRows += pBlock->info.rows;
+        code = hJoinPrepareStart(pOperator, pBlock);
+        QUERY_CHECK_CODE(code, lino, _end);
+        if (!hJoinBlkReachThreshold(pJoin, pRes->info.rows)) {
+          continue;
+        }
+      } else {
+        bool needBreak = false;
+        bool needContinue = false;
+        if (pJoin->probeEndFp != NULL) {
+          code = pJoin->probeEndFp(pJoin, &needBreak, &needContinue);
+          QUERY_CHECK_CODE(code, lino, _end);
+        }
+        if (needContinue) {
+          continue;
+        }
+        if (!needBreak) {
+          hJoinSetDone(pOperator);
+        }
+      }
+    }
+
+    if (pRes->info.rows > 0 && pJoin->pFinFilter != NULL) {
+      code = doFilterWithTaskCorrelation(pRes, pJoin->pFinFilter, NULL, NULL, pTaskInfo);
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
+    pJoin->countRows += pRes->info.rows;
+    blockDataCleanup(pRes);
+
+    if (pOperator->status == OP_EXEC_DONE) {
+      break;
+    }
+  }
+
+  code = hJoinEmitCountBlock(pJoin, pResBlock);
+  QUERY_CHECK_CODE(code, lino, _end);
+
+_end:
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+    pTaskInfo->code = code;
+    T_LONG_JMP(pTaskInfo->env, code);
+  }
+  return code;
+}
+
+/*
+ * Count a probe block against the primary-ts set. Mirrors the no-filter count strategies:
+ * INNER/SEMI count in-range hits; ANTI counts every row without a hit (out-of-range rows are
+ * unmatched); LEFT OUTER and FULL count every probe row once because the set carries
+ * multiplicity one.
+ */
+static int32_t hJoinTsSetCountProbeBlock(SHJoinOperatorInfo* pJoin, SSDataBlock* pBlock) {
+  int32_t rows = (int32_t)pBlock->info.rows;
+  if (rows <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t startIdx = 0;
+  int32_t endIdx = rows - 1;
+  bool    hasRange = hJoinGetMatchRows(pJoin, pJoin->pProbe, pBlock, &startIdx, &endIdx);
+
+  EJoinType jt = pJoin->joinType;
+  bool inner = (JOIN_TYPE_INNER == jt);
+  bool semi = (JOIN_TYPE_LEFT == jt && JOIN_STYPE_SEMI == pJoin->subType);
+  bool anti = (JOIN_TYPE_LEFT == jt && JOIN_STYPE_ANTI == pJoin->subType);
+  bool keepAll = (JOIN_TYPE_LEFT == jt && JOIN_STYPE_OUTER == pJoin->subType) || JOIN_TYPE_FULL == jt;
+  bool mark = (JOIN_TYPE_FULL == jt);
+
+  int64_t hits = 0;
+  if (hasRange) {
+    for (int32_t i = startIdx; i <= endIdx; ++i) {
+      bool    nullKey = false;
+      int64_t ts = 0;
+      HJ_ERR_RET(hJoinTsSetRowKey(pJoin->pProbe, i, &nullKey, &ts));
+      if (nullKey) {
+        continue;
+      }
+      hits += hJoinTsSetProbe(pJoin, ts, mark);
+    }
+  }
+
+  if (inner || semi) {
+    pJoin->countRows += hits;
+  } else if (anti) {
+    pJoin->countRows += (int64_t)rows - hits;
+  } else if (keepAll) {
+    pJoin->countRows += rows;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t hJoinTsSetMainProcess(struct SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
+  SHJoinOperatorInfo* pJoin = pOperator->info;
+  SExecTaskInfo*      pTaskInfo = pOperator->pTaskInfo;
+  int32_t             code = TSDB_CODE_SUCCESS;
+  int32_t             lino = 0;
+
+  QRY_PARAM_CHECK(pResBlock);
+  *pResBlock = NULL;
+
+  if (isTaskKilled(pTaskInfo)) {
+    code = pTaskInfo->code;
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
+  if (pOperator->status == OP_EXEC_DONE) {
+    goto _end;
+  }
+
+  if (!pJoin->keyHashBuilt) {
+    pJoin->keyHashBuilt = true;
+    bool queryDone = false;
+    code = pJoin->buildFp(pOperator, &queryDone);
+    QUERY_CHECK_CODE(code, lino, _end);
+    if (queryDone) {
+      code = hJoinEmitCountBlock(pJoin, pResBlock);
+      QUERY_CHECK_CODE(code, lino, _end);
+      goto _end;
+    }
+  }
+
+  while (true) {
+    if (isTaskKilled(pTaskInfo)) {
+      code = pTaskInfo->code;
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
+
+    SSDataBlock* pBlock = NULL;
+    code = hJoinGetNextDownstreamBlock(pOperator, pJoin->pProbe->downStreamIdx, &pBlock);
+    QUERY_CHECK_CODE(code, lino, _end);
+    if (NULL == pBlock) {
+      break;
+    }
+
+    pJoin->execInfo.probeBlkNum++;
+    pJoin->execInfo.probeBlkRows += pBlock->info.rows;
+    code = hJoinSetKeyColsData(pBlock, pJoin->pProbe);
+    QUERY_CHECK_CODE(code, lino, _end);
+    code = hJoinTsSetCountProbeBlock(pJoin, pBlock);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
+
+  if (JOIN_TYPE_FULL == pJoin->joinType && !pJoin->ctx.buildNMatchDone) {
+    pJoin->ctx.buildNMatchDone = true;
+    // Each build key has multiplicity one: unmatched = inserted - matched distinct keys.
+    pJoin->countRows += pJoin->tsBuildRows - hJoinTsSetMatchedCount(pJoin);
+    pJoin->countRows += pJoin->buildNullRowCount;
+  }
+
+  hJoinSetDone(pOperator);
+  code = hJoinEmitCountBlock(pJoin, pResBlock);
+  QUERY_CHECK_CODE(code, lino, _end);
+
+_end:
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+    pTaskInfo->code = code;
+    T_LONG_JMP(pTaskInfo->env, code);
+  }
+  return code;
+}
+
 static int32_t hJoinMainProcess(struct SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
   SHJoinOperatorInfo* pJoin = pOperator->info;
   SStreamRuntimeFuncInfo* pRuntime = pOperator->pTaskInfo == NULL ? NULL : GET_STM_RTINFO(pOperator->pTaskInfo);
@@ -3019,6 +3563,12 @@ static int32_t hJoinMainProcess(struct SOperatorInfo* pOperator, SSDataBlock** p
   }
   if (pJoin->multiGroupJoin && runtimeMultiGroup) {
     return hJoinMultiGroupMainProcess(pOperator, pResBlock);
+  }
+  if (pJoin->countOnly) {
+    if (pJoin->tsSetMode) {
+      return hJoinTsSetMainProcess(pOperator, pResBlock);
+    }
+    return hJoinCountOnlyMainProcess(pOperator, pResBlock);
   }
   return hJoinSingleGroupMainProcess(pOperator, pResBlock);
 }
@@ -3048,6 +3598,8 @@ static void destroyHashJoinOperator(void* param) {
   pJoinOperator->midBlk = NULL;
   blockDataDestroy(pJoinOperator->finBlk);
   pJoinOperator->finBlk = NULL;
+  blockDataDestroy(pJoinOperator->pCountBlk);
+  pJoinOperator->pCountBlk = NULL;
   taosMemoryFreeClear(pJoinOperator->pResColMap);
   taosArrayDestroy(pJoinOperator->pProbeWinIdx);
   pJoinOperator->pProbeWinIdx = NULL;
@@ -3113,9 +3665,16 @@ int32_t hJoinInitResBlocks(SHJoinOperatorInfo* pJoin, SHashJoinPhysiNode* pJoinN
     QRY_ERR_RET(terrno);
   }
 
-  int32_t code = blockDataEnsureCapacity(pJoin->finBlk, hJoinGetFinBlkCapacity(pJoin, pJoinNode));
-  if (TSDB_CODE_SUCCESS != code) {
-    QRY_ERR_RET(code);
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pJoin->countRowOnly) {
+    // The strategies only add to finBlk->info.rows (no column is written), so the block is a row
+    // counter, not a data buffer. Keep a fixed chunk size and skip the column allocations.
+    pJoin->finBlk->info.capacity = HJOIN_DEFAULT_BLK_ROWS_NUM;
+  } else {
+    code = blockDataEnsureCapacity(pJoin->finBlk, hJoinGetFinBlkCapacity(pJoin, pJoinNode));
+    if (TSDB_CODE_SUCCESS != code) {
+      QRY_ERR_RET(code);
+    }
   }
   
   if (NULL != pJoin->pPreFilter) {
@@ -3153,6 +3712,9 @@ static int32_t resetHashJoinOperState(SOperatorInfo* pOper) {
   pHjOper->pPendingProbe = NULL;
   blockDataCleanup(pHjOper->midBlk);
   blockDataCleanup(pHjOper->finBlk);
+  pHjOper->countRows = 0;
+  pHjOper->buildNullRowCount = 0;
+  blockDataCleanup(pHjOper->pCountBlk);
   if (pHjOper->midBlk != NULL) {
     pHjOper->midBlk->info.id = (SBlockID){0};
     pHjOper->midBlk->info.id.blockId = pHjOper->outBlkId;
@@ -3193,6 +3755,12 @@ static int32_t resetHashJoinOperState(SOperatorInfo* pOper) {
   pHjOper->pKeyHash = hJoinCreateKeyHash(pHjOper, hashCap);
   if (pHjOper->pKeyHash == NULL) {
     return terrno;
+  }
+  if (pHjOper->countOnly) {
+    int32_t arenaCode = tSimpleHashEnableArena(pHjOper->pKeyHash, 1 << 20);
+    if (TSDB_CODE_SUCCESS != arenaCode) {
+      return arenaCode;
+    }
   }
   hJoinUpdateHashMemPeak(pHjOper);
 
@@ -3254,10 +3822,85 @@ int32_t createHashJoinOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfDow
       code = terrno;
       goto _return;
     }
+    if (pJoinNode->countOnly) {
+      // Count-only groups are tiny and uniform and never removed, so the per-node malloc/free
+      // dominates. Arena pages make every insert a bump and the teardown a page release.
+      code = tSimpleHashEnableArena(pInfo->pKeyHash, 1 << 20);
+      if (TSDB_CODE_SUCCESS != code) {
+        goto _return;
+      }
+    }
     hJoinUpdateHashMemPeak(pInfo);
   }
 
   HJ_ERR_JRET(hJoinHandleConds(pInfo, pJoinNode, pTaskInfo));
+
+  pInfo->countOnly = pJoinNode->countOnly;
+  pInfo->countRowOnly = pInfo->countOnly && pInfo->pPreFilter == NULL && pInfo->pFinFilter == NULL;
+  if (pInfo->countOnly) {
+    if (pInfo->multiGroupJoin) {
+      code = TSDB_CODE_OPS_NOT_SUPPORT;
+      goto _return;
+    }
+    pInfo->countSlotId = pJoinNode->countSlotId;
+    int32_t numCols = pJoinNode->node.pOutputDataBlockDesc == NULL
+                          ? 0
+                          : (int32_t)LIST_LENGTH(pJoinNode->node.pOutputDataBlockDesc->pSlots);
+    if (pInfo->countSlotId < 0 || pInfo->countSlotId >= numCols) {
+      code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      goto _return;
+    }
+    pInfo->pCountBlk = createDataBlockFromDescNode(pJoinNode->node.pOutputDataBlockDesc);
+    if (NULL == pInfo->pCountBlk) {
+      code = terrno;
+      goto _return;
+    }
+    HJ_ERR_JRET(blockDataEnsureCapacity(pInfo->pCountBlk, 1));
+  }
+
+  /*
+   * countOnlyTsSet: the planner proved both inputs are the same sub-table with the same bounded
+   * range and the first hash key is that table's plain primary timestamp. Equal ts then means the
+   * same physical row, so a pure count join can build a set of ts values (multiplicity one, the
+   * other key columns implied) instead of a key -> rows hash. Only countRowOnly is handled here:
+   * with filters the join needs actual build rows to test them.
+   */
+  if (pInfo->countRowOnly && pJoinNode->countOnlyTsSet && !pInfo->multiGroupJoin &&
+      pInfo->pStreamFilter == NULL &&
+      (JOIN_TYPE_INNER == pInfo->joinType || JOIN_TYPE_LEFT == pInfo->joinType ||
+       JOIN_TYPE_FULL == pInfo->joinType)) {
+    SHJoinTableCtx* pBuild = pInfo->pBuild;
+    SHJoinTableCtx* pProbe = pInfo->pProbe;
+    bool plainKeys = pBuild->keyNum >= 1 && pProbe->keyNum >= 1;
+    for (int32_t i = 0; plainKeys && i < pBuild->keyNum; ++i) {
+      plainKeys = !pBuild->keyCols[i].isExpr;
+    }
+    for (int32_t i = 0; plainKeys && i < pProbe->keyNum; ++i) {
+      plainKeys = !pProbe->keyCols[i].isExpr;
+    }
+    /*
+     * The same-stable counted form only makes sense when ts equality is the entire match
+     * condition, so the build and probe each hash exactly one key column and the join is INNER.
+     * If the plan flag arrives with a wider shape, keep the generic key hash: a set keyed on ts
+     * alone would ignore the remaining key columns.
+     */
+    bool countedOk = !pJoinNode->countOnlyTsCounted ||
+                     (JOIN_TYPE_INNER == pInfo->joinType && 1 == pBuild->keyNum && 1 == pProbe->keyNum);
+    if (plainKeys && countedOk && TSDB_DATA_TYPE_TIMESTAMP == pBuild->keyCols[0].type &&
+        8 == pBuild->keyCols[0].bytes && TSDB_DATA_TYPE_TIMESTAMP == pProbe->keyCols[0].type &&
+        8 == pProbe->keyCols[0].bytes) {
+      pInfo->tsSetMode = true;
+      pInfo->tsSetCounted = pJoinNode->countOnlyTsCounted;
+      pInfo->tsMatched = NULL;
+      pInfo->tsSlots = NULL;
+      pInfo->tsCounts = NULL;
+      pInfo->tsSlotCap = 0;
+      pInfo->tsSlotUsed = 0;
+      pInfo->tsBuildRows = 0;
+      qDebug("hash join count-only primary-ts set mode, joinType:%d subType:%d counted:%d", pInfo->joinType,
+             pInfo->subType, (int)pInfo->tsSetCounted);
+    }
+  }
 
   HJ_ERR_JRET(hJoinInitResBlocks(pInfo, pJoinNode));
 
@@ -3268,6 +3911,15 @@ int32_t createHashJoinOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfDow
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, hJoinMainProcess, NULL, destroyHashJoinOperator, optrDefaultBufFn,
                                          NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorResetStateFn(pOperator, resetHashJoinOperState);
+  // The join hands out whichever of its two result blocks currently holds rows; hJoinHandleMidRemains
+  // swaps them, so both addresses must be tracked and only the one still holding the handed-off
+  // pointer is replaced.
+  if (pInfo->countOnly) {
+    optrRegisterResField(pOperator, &pInfo->pCountBlk);
+  } else {
+    optrRegisterResField(pOperator, &pInfo->finBlk);
+    optrRegisterResField(pOperator, &pInfo->midBlk);
+  }
 
   qDebug("create hash Join operator done");
 

@@ -591,7 +591,11 @@ int32_t createCountwindowOperatorInfo(SOperatorInfo* downstream, SPhysiNode* phy
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, countWindowAggregateNext, NULL, destroyCountWindowOperatorInfo,
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorRowStateCleanupFn(pOperator, cleanupCountWindowOperatorState);
-  setOperatorResetStateFn(pOperator, resetCountWindowOperatorState);                                    
+  setOperatorResetStateFn(pOperator, resetCountWindowOperatorState);
+  // binfo.pRes carries the window output; countWindowAggregateNext returns either it or (in
+  // indef-rows mode) a block from the indef-rows runtime, whose field is registered separately.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
+  optrRegisterDetachField(pOperator, &pInfo->indefRows.pReturnedBlock);
   code = appendDownstream(pOperator, &downstream, 1);
   if (code != TSDB_CODE_SUCCESS) {
     goto _error;

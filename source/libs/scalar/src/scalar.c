@@ -2998,7 +2998,8 @@ EDealRes sclRewriteNonConstOperator(SNode **pNode, SScalarCtx *ctx) {
 
   if (node->pLeft && (QUERY_NODE_VALUE == nodeType(node->pLeft))) {
     SValueNode *valueNode = (SValueNode *)node->pLeft;
-    if (SCL_IS_NULL_VALUE_NODE(valueNode) && (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
+    if (SCL_IS_NULL_VALUE_NODE(valueNode) && 0 == valueNode->placeholderNo &&
+        (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
         (!sclContainsAggFuncNode(node->pRight)) && !SCL_IS_REMOTE_NODE(node->pRight)) {
       return sclRewriteNullInOptr(pNode, ctx, node->opType);
     }
@@ -3010,7 +3011,8 @@ EDealRes sclRewriteNonConstOperator(SNode **pNode, SScalarCtx *ctx) {
 
   if (node->pRight && (QUERY_NODE_VALUE == nodeType(node->pRight))) {
     SValueNode *valueNode = (SValueNode *)node->pRight;
-    if (SCL_IS_NULL_VALUE_NODE(valueNode) && (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
+    if (SCL_IS_NULL_VALUE_NODE(valueNode) && 0 == valueNode->placeholderNo &&
+        (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
         (!sclContainsAggFuncNode(node->pLeft)) && !SCL_IS_REMOTE_NODE(node->pLeft)) {
       return sclRewriteNullInOptr(pNode, ctx, node->opType);
     }
@@ -4311,6 +4313,376 @@ int32_t scalarCalculateRemoteConstants(SNode *pNode, SNode **pRes) {
 
 int32_t scalarCalculate(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, SScalarExtraInfo* pExtra) {
   return scalarCalculateInRange(pNode, pBlockList, pDst, -1, -1, pExtra);
+}
+
+static bool scalarDirectIsFixedNumeric(int32_t type) {
+  return type > TSDB_DATA_TYPE_NULL && type < TSDB_DATA_TYPE_MAX && !IS_VAR_DATA_TYPE(type) &&
+         type != TSDB_DATA_TYPE_JSON && tDataTypes[type].bytes > 0 && tDataTypes[type].bytes <= 8;
+}
+
+static void scalarDirectFillFixed(char *pData, int32_t numRows, const void *pValue, int32_t bytes) {
+  if (bytes == 8) {
+    uint64_t v = 0;
+    memcpy(&v, pValue, 8);
+    uint64_t *dst = (uint64_t *)pData;
+    for (int32_t i = 0; i < numRows; ++i) {
+      dst[i] = v;
+    }
+  } else if (bytes == 4) {
+    uint32_t v = 0;
+    memcpy(&v, pValue, 4);
+    uint32_t *dst = (uint32_t *)pData;
+    for (int32_t i = 0; i < numRows; ++i) {
+      dst[i] = v;
+    }
+  } else if (bytes == 2) {
+    uint16_t v = 0;
+    memcpy(&v, pValue, 2);
+    uint16_t *dst = (uint16_t *)pData;
+    for (int32_t i = 0; i < numRows; ++i) {
+      dst[i] = v;
+    }
+  } else if (bytes == 1) {
+    memset(pData, *(const uint8_t *)pValue, (size_t)numRows);
+  } else {
+    for (int32_t i = 0; i < numRows; ++i) {
+      memcpy(pData + (size_t)i * bytes, pValue, (size_t)bytes);
+    }
+  }
+}
+
+static bool scalarDirectAnyNull(const char *nullbitmap, int32_t numRows) {
+  if (nullbitmap == NULL) {
+    return false;
+  }
+  int32_t n = BitmapLen(numRows);
+  for (int32_t i = 0; i < n; ++i) {
+    if (nullbitmap[i] != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool scalarDirectBindColumn(SNode *pNode, SSDataBlock *pSrcBlock, int32_t numRows, SScalarParam *pParam,
+                                   SColumnInfoData **ppCol) {
+  if (nodeType(pNode) != QUERY_NODE_COLUMN) {
+    return false;
+  }
+  SColumnNode *pColNode = (SColumnNode *)pNode;
+  if (pColNode->slotId < 0 || pColNode->slotId >= (int32_t)taosArrayGetSize(pSrcBlock->pDataBlock)) {
+    return false;
+  }
+  SColumnInfoData *pCol = taosArrayGet(pSrcBlock->pDataBlock, pColNode->slotId);
+  if (pCol == NULL || pCol->pData == NULL || !scalarDirectIsFixedNumeric(pCol->info.type)) {
+    return false;
+  }
+  pParam->columnData = pCol;
+  pParam->numOfRows = numRows;
+  *ppCol = pCol;
+  return true;
+}
+
+static bool scalarDirectBindValue(SNode *pNode, SScalarParam *pParam, SColumnInfoData *pValCol, uint8_t *pBuf,
+                                  SColumnInfoData **ppCol) {
+  if (nodeType(pNode) != QUERY_NODE_VALUE) {
+    return false;
+  }
+  SValueNode *pVal = (SValueNode *)pNode;
+  int32_t     type = pVal->node.resType.type;
+  if (pVal->isNull || !scalarDirectIsFixedNumeric(type)) {
+    return false;
+  }
+  int32_t bytes = tDataTypes[type].bytes;
+  void   *vp = nodesGetValueFromNode(pVal);
+  if (vp == NULL) {
+    return false;
+  }
+  memset(pValCol, 0, sizeof(*pValCol));
+  pValCol->info.type = pVal->node.resType.type;
+  pValCol->info.precision = pVal->node.resType.precision;
+  pValCol->info.scale = pVal->node.resType.scale;
+  pValCol->info.bytes = bytes;
+  memset(pBuf, 0, 16);
+  memcpy(pBuf, vp, (size_t)bytes);
+  pValCol->pData = (char *)pBuf;
+  pValCol->hasNull = false;
+  pParam->columnData = pValCol;
+  pParam->numOfRows = 1;
+  *ppCol = pValCol;
+  return true;
+}
+
+/*
+ * Direct evaluation of CAST(<double column> <op> <numeric constant> AS BIGINT). The generic
+ * scalar path builds an intermediate column for the arithmetic node and then runs castFunction,
+ * which allocates three buffers per block and dispatches per row. For this shape the operation
+ * and the cast are constant across the block, so one loop reads the column, applies the double
+ * arithmetic and truncates to int64 exactly as castFunction does.
+ */
+/*
+ * A block column's hasNull flag is a conservative cache: decoded and merged blocks can carry
+ * hasNull even when every row of the block is non-NULL. Check the actual bitmap once per block so
+ * the direct loops can skip the per-row NULL probe when the block is clean.
+ */
+static bool scalarDirectColHasNull(const SColumnInfoData *pCol, int32_t numRows) {
+  if (!pCol->hasNull) {
+    return false;
+  }
+  if (IS_VAR_DATA_TYPE(pCol->info.type)) {
+    return true;
+  }
+  if (pCol->nullbitmap == NULL) {
+    return false;
+  }
+  const unsigned char *bm = (const unsigned char *)pCol->nullbitmap;
+  int32_t              fullBytes = numRows >> 3;
+  for (int32_t i = 0; i < fullBytes; ++i) {
+    if (bm[i] != 0) {
+      return true;
+    }
+  }
+  int32_t rem = numRows & 7;
+  if (rem != 0) {
+    unsigned char mask = (unsigned char)(0xFFu << (8 - rem));
+    if ((bm[fullBytes] & mask) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool scalarDirectCompileCast(SNode *pNode, SScalarDirectCastDesc *pDesc) {
+  if (pDesc == NULL) {
+    return false;
+  }
+  memset(pDesc, 0, sizeof(*pDesc));
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_FUNCTION) {
+    return false;
+  }
+  SFunctionNode *pFunc = (SFunctionNode *)pNode;
+  bool isCast = (fmGetFuncTypeFromId(pFunc->funcId) == FUNCTION_TYPE_CAST) ||
+                (pFunc->funcType == FUNCTION_TYPE_CAST);
+  if (!isCast || pFunc->pParameterList == NULL || LIST_LENGTH(pFunc->pParameterList) < 1 ||
+      pFunc->node.resType.type != TSDB_DATA_TYPE_BIGINT ||
+      pFunc->node.resType.bytes != tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes) {
+    return false;
+  }
+  SNode *pArg = nodesListGetNode(pFunc->pParameterList, 0);
+  if (pArg == NULL || nodeType(pArg) != QUERY_NODE_OPERATOR) {
+    return false;
+  }
+  SOperatorNode *pOp = (SOperatorNode *)pArg;
+  if (pOp->node.resType.type != TSDB_DATA_TYPE_DOUBLE ||
+      (pOp->opType != OP_TYPE_MULTI && pOp->opType != OP_TYPE_ADD && pOp->opType != OP_TYPE_SUB)) {
+    return false;
+  }
+  ENodeType leftType = nodeType(pOp->pLeft);
+  ENodeType rightType = nodeType(pOp->pRight);
+  bool      leftCol = (QUERY_NODE_COLUMN == leftType && QUERY_NODE_VALUE == rightType);
+  bool      rightCol = (QUERY_NODE_VALUE == leftType && QUERY_NODE_COLUMN == rightType);
+  if (!leftCol && !rightCol) {
+    return false;
+  }
+  SNode *pColNode = leftCol ? pOp->pLeft : pOp->pRight;
+  SNode *pValNode = leftCol ? pOp->pRight : pOp->pLeft;
+  if (nodeType(pColNode) != QUERY_NODE_COLUMN) {
+    return false;
+  }
+  SColumnNode *pColumnNode = (SColumnNode *)pColNode;
+  if (pColumnNode->slotId < 0) {
+    return false;
+  }
+  if (pColumnNode->node.resType.type != TSDB_DATA_TYPE_DOUBLE &&
+      pColumnNode->node.resType.type != 0) {
+    return false;
+  }
+  SValueNode *pVal = (SValueNode *)pValNode;
+  int32_t     valType = pVal->node.resType.type;
+  if (pVal->isNull || !scalarDirectIsFixedNumeric(valType) || IS_DECIMAL_TYPE(valType) ||
+      IS_STR_DATA_BLOB(valType)) {
+    return false;
+  }
+  void *vp = nodesGetValueFromNode(pVal);
+  if (vp == NULL) {
+    return false;
+  }
+  double constVal = 0;
+  GET_TYPED_DATA(constVal, double, valType, vp, 0);
+  pDesc->valid = true;
+  pDesc->srcSlot = pColumnNode->slotId;
+  pDesc->srcType = TSDB_DATA_TYPE_DOUBLE;
+  pDesc->opType = (int32_t)pOp->opType;
+  pDesc->colOnLeft = leftCol;
+  pDesc->constVal = constVal;
+  return true;
+}
+
+static int32_t scalarDirectCastColumn(SNode *pNode, SSDataBlock *pSrcBlock, SColumnInfoData *pDst, int32_t numRows,
+                                      bool *pHandled) {
+  SScalarDirectCastDesc desc;
+  if (!scalarDirectCompileCast(pNode, &desc) ||
+      pDst->info.type != TSDB_DATA_TYPE_BIGINT ||
+      pDst->info.bytes != tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes ||
+      desc.srcSlot >= (int32_t)taosArrayGetSize(pSrcBlock->pDataBlock)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SColumnInfoData *pCol = taosArrayGet(pSrcBlock->pDataBlock, desc.srcSlot);
+  if (pCol == NULL || pCol->pData == NULL || pCol->info.type != TSDB_DATA_TYPE_DOUBLE ||
+      pCol->info.bytes != (int32_t)sizeof(double)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  bool          colMayNull = scalarDirectColHasNull(pCol, numRows);
+  const double *pData = (const double *)pCol->pData;
+  int64_t      *pOut = (int64_t *)pDst->pData;
+  bool          colOnLeft = desc.colOnLeft;
+  double        constVal = desc.constVal;
+  EOperatorType op = (EOperatorType)desc.opType;
+
+  memset(pDst->nullbitmap, 0, BitmapLen(numRows));
+  pDst->hasNull = false;
+
+#define SCALAR_DIRECT_CAST_APPLY_OP(lv, rv) \
+  ((OP_TYPE_MULTI == op) ? ((lv) * (rv)) : ((OP_TYPE_ADD == op) ? ((lv) + (rv)) : ((lv) - (rv))))
+
+  if (!colMayNull) {
+    for (int32_t r = 0; r < numRows; ++r) {
+      double cv = pData[r];
+      double lv = colOnLeft ? cv : constVal;
+      double rv = colOnLeft ? constVal : cv;
+      pOut[r] = (int64_t)SCALAR_DIRECT_CAST_APPLY_OP(lv, rv);
+    }
+  } else {
+    for (int32_t r = 0; r < numRows; ++r) {
+      if (colDataIsNull_s(pCol, r)) {
+        colDataSetNULL(pDst, r);
+        continue;
+      }
+      double cv = pData[r];
+      double lv = colOnLeft ? cv : constVal;
+      double rv = colOnLeft ? constVal : cv;
+      pOut[r] = (int64_t)SCALAR_DIRECT_CAST_APPLY_OP(lv, rv);
+    }
+  }
+#undef SCALAR_DIRECT_CAST_APPLY_OP
+  pDst->reassigned = false;
+  *pHandled = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+/* Fast path for the common scalar expressions produced by projection and
+ * window pre-calculation: a binary arithmetic operator over columns/constants,
+ * or a constant assignment. It writes directly into the output column without
+ * building the per-node scalar result table.
+ */
+int32_t scalarCalculateDirectColumn(SNode *pNode, SSDataBlock *pSrcBlock, SColumnInfoData *pDst, int32_t numRows,
+                                    bool *pHandled) {
+  if (pHandled == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pHandled = false;
+  if (pNode == NULL || pSrcBlock == NULL || pDst == NULL || numRows <= 0 ||
+      !scalarDirectIsFixedNumeric(pDst->info.type) || pDst->pData == NULL || pDst->nullbitmap == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  ENodeType rootType = nodeType(pNode);
+  if (rootType != QUERY_NODE_OPERATOR && rootType != QUERY_NODE_FUNCTION) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (nodesExprHasCorrelation(pNode)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (rootType == QUERY_NODE_FUNCTION) {
+    return scalarDirectCastColumn(pNode, pSrcBlock, pDst, numRows, pHandled);
+  }
+  SOperatorNode *pOp = (SOperatorNode *)pNode;
+
+  if (OP_TYPE_ASSIGN == pOp->opType) {
+    if (nodeType(pOp->pLeft) != QUERY_NODE_LEFT_VALUE || nodeType(pOp->pRight) != QUERY_NODE_VALUE) {
+      return TSDB_CODE_SUCCESS;
+    }
+    SValueNode *pVal = (SValueNode *)pOp->pRight;
+    int32_t     type = pVal->node.resType.type;
+    if (pVal->isNull || !scalarDirectIsFixedNumeric(type) || pDst->info.type != type ||
+        pDst->info.bytes != tDataTypes[type].bytes) {
+      return TSDB_CODE_SUCCESS;
+    }
+    void *vp = nodesGetValueFromNode(pVal);
+    if (vp == NULL) {
+      return TSDB_CODE_SUCCESS;
+    }
+    memset(pDst->nullbitmap, 0, BitmapLen(numRows));
+    scalarDirectFillFixed(pDst->pData, numRows, vp, pDst->info.bytes);
+    pDst->hasNull = false;
+    pDst->reassigned = false;
+    *pHandled = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  switch (pOp->opType) {
+    case OP_TYPE_ADD:
+    case OP_TYPE_SUB:
+    case OP_TYPE_MULTI:
+    case OP_TYPE_DIV:
+    case OP_TYPE_INT_DIV:
+    case OP_TYPE_REM:
+      break;
+    default:
+      return TSDB_CODE_SUCCESS;
+  }
+
+  if (pDst->info.type != pOp->node.resType.type || pDst->info.bytes != tDataTypes[pDst->info.type].bytes) {
+    return TSDB_CODE_SUCCESS;
+  }
+  ENodeType leftType = nodeType(pOp->pLeft);
+  ENodeType rightType = nodeType(pOp->pRight);
+  bool      leftCol = (QUERY_NODE_COLUMN == leftType);
+  bool      rightCol = (QUERY_NODE_COLUMN == rightType);
+  bool      leftVal = (QUERY_NODE_VALUE == leftType);
+  bool      rightVal = (QUERY_NODE_VALUE == rightType);
+  // Constant-only expressions produce one result independent of the input rows; let the generic
+  // scalar path broadcast it instead of running a single-row operator over a numRows column.
+  if (!((leftCol && (rightCol || rightVal)) || (leftVal && rightCol))) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SScalarParam left = {0};
+  SScalarParam right = {0};
+  SColumnInfoData valCols[2] = {0};
+  uint8_t         valBufs[2][16] = {{0}};
+  SColumnInfoData *pLeftCol = NULL;
+  SColumnInfoData *pRightCol = NULL;
+  bool okLeft = leftCol ? scalarDirectBindColumn(pOp->pLeft, pSrcBlock, numRows, &left, &pLeftCol)
+                        : scalarDirectBindValue(pOp->pLeft, &left, &valCols[0], valBufs[0], &pLeftCol);
+  if (!okLeft) {
+    return TSDB_CODE_SUCCESS;
+  }
+  bool okRight = rightCol ? scalarDirectBindColumn(pOp->pRight, pSrcBlock, numRows, &right, &pRightCol)
+                          : scalarDirectBindValue(pOp->pRight, &right, &valCols[1], valBufs[1], &pRightCol);
+  if (!okRight) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pLeftCol == pDst || pRightCol == pDst) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  _bin_scalar_fn_t operatorFn = getBinScalarOperatorFn(pOp->opType);
+  if (operatorFn == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  memset(pDst->nullbitmap, 0, BitmapLen(numRows));
+  pDst->hasNull = false;
+  SScalarParam out = {.columnData = pDst, .numOfRows = numRows};
+  int32_t      code = operatorFn(&left, &right, &out, TSDB_ORDER_ASC);
+  if (code != TSDB_CODE_SUCCESS) {
+    *pHandled = true;
+    return code;
+  }
+  pDst->hasNull = scalarDirectAnyNull(pDst->nullbitmap, numRows);
+  pDst->reassigned = false;
+  *pHandled = true;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, int32_t rowStartIdx,

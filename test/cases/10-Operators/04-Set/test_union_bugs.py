@@ -64,6 +64,7 @@ class TestUnionBugs:
 
         Labels: common,ci,integration,functional
 
+
         Jira: https://jira.taosdata.com:18080/browse/TS-6660
 
         History:
@@ -170,6 +171,7 @@ class TestUnionBugs:
 
         Labels: order by,pseudo function,set operator,integration,functional
 
+
         Jira: TS-7311
 
         History:
@@ -247,6 +249,7 @@ class TestUnionBugs:
         Since: v3.0.0.0
 
         Labels: normal function,order by,set operator,integration,functional
+
 
         Jira: TS-7311
 
@@ -344,6 +347,7 @@ class TestUnionBugs:
         Since: v3.8.0.0
 
         Labels: common,ci,integration,functional
+
 
         Jira: https://jira.taosdata.com:18080/browse/TD-38544
 
@@ -792,6 +796,7 @@ class TestUnionBugs:
 
         Labels: common,ci,integration,functional
 
+
         Jira: None
 
         History:
@@ -832,6 +837,7 @@ class TestUnionBugs:
         Since: v3.0.0.0
 
         Labels: common,ci,regression,integration,functional
+
         Jira: None
 
         History:

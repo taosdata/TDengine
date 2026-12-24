@@ -402,6 +402,7 @@ typedef enum EHintOption {
   HINT_NO_CONCURRENT_LAST_SCAN,
   HINT_NO_GROUP_KEY_REUSE,
   HINT_NO_DECORRELATE,
+  HINT_PARA_CONTROL,
 } EHintOption;
 
 // A Hint parameter keeps the original token type and text for later consumers.
@@ -411,11 +412,108 @@ typedef struct SHintParam {
   char*    value;
 } SHintParam;
 
+typedef enum {
+  PARA_INPUT_AUTO = 0,
+  PARA_INPUT_TABLE,
+  PARA_INPUT_GROUP,
+  PARA_INPUT_TIME,
+  PARA_INPUT_DURATION,
+  PARA_INPUT_FILESET,
+  PARA_INPUT_STORAGE,
+  PARA_INPUT_COLUMN,
+  PARA_INPUT_TAG,
+  PARA_INPUT_UID,
+  PARA_INPUT_TBNAME,
+  /* Full-tree dimension names. Only KEY_HASH has an execution path in this milestone. */
+  PARA_INPUT_KEY_HASH,
+  PARA_INPUT_KEY_RANGE,
+  PARA_INPUT_TAG_VALUE,
+  PARA_INPUT_TAG_INDEX,
+  PARA_INPUT_BLOCK_RANGE,
+  PARA_INPUT_PARTITION_OUTPUT,
+} EParaInputDimension;
+
+/* Rule-local values for PARA_CONTROL. Each has* bit records whether the
+ * corresponding trailing argument was written rather than inherited. */
+typedef struct {
+  bool                hasMaxParaCount;
+  int32_t             maxParaCount;
+  bool                hasDimension;
+  EParaInputDimension dimension;
+  bool                hasMethod;
+  EParaExecMethod     method;
+  bool                hasForce;
+  bool                force;
+  bool                hasOutputMode;
+  EOutputShardMode    outputMode;
+  bool                hasFetchMode;
+  EParaFetchMode      fetchMode;
+  bool                hasAllowAdjust;
+  bool                allowAdjust;
+  /*
+   * Split this operator from its input subtree: the operator keeps its own stage and the input
+   * runs as a separate fragment, wherever a split path for this operator exists. It is a
+   * property of the operator, so it is written as one of the operator's own rule arguments.
+   */
+  bool                hasSplit;
+  bool                split;
+  /*
+   * Generic operator-local option string carried as one trailing rule argument
+   * ("key=value;key=value", optionally quoted). It keeps one-off knobs out of the positional
+   * grammar: the planner recognizes the keys it needs and ignores the rest, so new options do
+   * not change the rule syntax. Recognized today:
+   *   lo=<int64>;hi=<int64>        override the value-range domain of an aggregate key_range rule
+   *   bounds=<int64>,<int64>,...   explicit interior range boundaries (implies the shard count)
+   */
+  bool                hasOptionText;
+  char                optionText[1024];
+} SParaOperatorControl;
+
+typedef enum {
+  PARA_HINT_OPERATOR_SCAN = 0,
+  PARA_HINT_OPERATOR_INTERVAL,
+  PARA_HINT_OPERATOR_WINDOW,
+  PARA_HINT_OPERATOR_AGGREGATE,
+  PARA_HINT_OPERATOR_SORT,
+  PARA_HINT_OPERATOR_DISTINCT,
+  PARA_HINT_OPERATOR_JOIN,
+  PARA_HINT_OPERATOR_EXCHANGE,
+  PARA_HINT_OPERATOR_LOCAL_MERGE,
+  PARA_HINT_OPERATOR_PARTITION,
+} EParaHintOperator;
+
+/* Parsed operator rule kept in the PARA_CONTROL AST. pOrdinals owns
+ * SArray<int32_t>; allOperators and pOrdinals are mutually exclusive. */
+typedef struct {
+  EParaHintOperator     operatorType;
+  bool                  allOperators;
+  SArray*               pOrdinals;
+  SParaOperatorControl  control;
+} SParaOperatorRuleHint;
+
+typedef struct {
+  int32_t             paramNum;
+  bool                specified;
+  bool                enabled;
+  int32_t             requestedParaCount;
+  EParaInputDimension dimension;
+  EParaExecMethod     method;
+  bool                force;
+  EOutputShardMode    outputMode;
+  EParaFetchMode      fetchMode;
+  bool                allowAdjust;
+  bool                forceDownstreamSameNode;
+  char*               rawRules;
+  SArray*             pOperatorRules;  // SArray<SParaOperatorRuleHint>
+} SParaControlHint;
+
 typedef struct SHintNode {
   ENodeType   type;
   EHintOption option;
   // SArray<SHintParam>; owned by this node and NULL when no parameters exist.
   SArray* pParams;
+  // Owned option-specific payload. Currently used by HINT_PARA_CONTROL.
+  void* value;
 } SHintNode;
 
 #define OPERATOR_FLAG_NEGATIVE_OP      (1 << 0)
@@ -513,6 +611,10 @@ typedef struct SFunctionNode {
   ETrimType  trimType;
   bool       dual; // whether select stmt without from stmt, true for without.
   bool       isDistinct; // DISTINCT modifier in function arg, e.g. COUNT(DISTINCT col)
+  // The function was produced by rewriting COUNT(*)/COUNT(<non-null constant>) from a row count.
+  // Its result is exactly the number of input rows even though its argument now names a
+  // primary timestamp (the parser rewrites such counts to count(ts) for scan optimization).
+  bool       isCountStar;
   timezone_t tz;
   char       tzName[TD_TIMEZONE_LEN]; // IANA timezone name (for serialization to taosd)
   bool       tzAllocated;             // true if tz was allocated by us and must be freed

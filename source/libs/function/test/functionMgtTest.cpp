@@ -1338,6 +1338,22 @@ TEST(FunctionMgtTest, rejectsUnexpectedArgumentsForZeroArgSqlWindowFunctions) {
   nodesDestroyNode((SNode*)pFunc);
 }
 
+TEST(FunctionMgtTest, rejectsTimestampScaleWithMissingParameters) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+
+  const int8_t parameterTypes[] = {TSDB_DATA_TYPE_TIMESTAMP};
+  for (int32_t parameterCount = 0; parameterCount < 2; ++parameterCount) {
+    SFunctionNode* pFunc =
+        createFunctionNode("__timestamp_scale", parameterTypes, parameterCount);
+    ASSERT_NE(nullptr, pFunc);
+
+    char message[128] = {0};
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_NUM,
+              fmGetFuncInfo(pFunc, message, sizeof(message)));
+    nodesDestroyNode((SNode*)pFunc);
+  }
+}
+
 TEST(FunctionMgtTest, defersNonAsciiVarcharRegexpValidation) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
 

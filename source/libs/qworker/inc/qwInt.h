@@ -39,7 +39,11 @@ extern "C" {
 #define QW_DEFAULT_SHORT_RUN_TIMES  2
 #define QW_DEFAULT_HEARTBEAT_MSEC   5000
 #define QW_SCH_TIMEOUT_MSEC         180000
-#define QW_MIN_RES_ROWS             16384
+#define QW_MIN_RES_ROWS             4096
+/* Handed-over blocks travel as tiny per-block frame units; a fetch response packs a batch of
+ * them under the same row budget as encoded blocks, capped here so a stream of tiny blocks
+ * cannot grow one response without bound. */
+#define QW_HANDOFF_BATCH_BLOCKS     64
 
 #define QW_THREAD_MAX_SCHED_TASK_NUM     10
 
@@ -180,8 +184,143 @@ typedef struct SQWSubQRes {
   SArray*  waitList;  // SArray<SQWWaitItem>
 } SQWSubQRes;
 
+typedef enum {
+  QW_TASK_ACTIVATING = 0,
+  QW_TASK_ACTIVE,
+  QW_TASK_RETIRING,
+  QW_TASK_RETIRED,
+} EQWTaskActivation;
+
+typedef enum {
+  QW_PARA_NEW = 0,
+  QW_PARA_QUEUED,
+  QW_PARA_RUNNING,
+  QW_PARA_BLOCKED,
+  QW_PARA_FINISHED,
+  QW_PARA_FAILED,
+  QW_PARA_DROPPED,
+} EQWParaPhase;
+
+typedef enum {
+  QW_RSP_WAIT_OUTPUT = 0,
+  QW_RSP_SENDING,
+  QW_RSP_SENT,
+  QW_RSP_ERROR_SENT,
+} EQWQueryRspState;
+
+typedef struct SQWParaCtx {
+  SRWLatch              lock;
+  int32_t               paraId;
+  uint64_t              generation;
+  SQueryParaReq         inputShard;
+  EQWParaPhase          phase;
+  bool                  queryInQueue;
+  bool                  queryContinue;
+  bool                  queryEnd;
+  bool                  outputReady;
+  /* A new-child parameter arrived while this shard's executor was still unwinding; the stream
+   * must be reset and the shard restarted as soon as that execution ends. */
+  bool                  restartAfterExec;
+  /* A deferred new-child parameter is waiting on the task, and the output stream still belongs
+   * to the child before it. The next execution resets the stream before consuming the parameter,
+   * whichever entry point (queued CQUERY or local fetch) runs it. */
+  bool                  streamResetPending;
+  /* The current virtual-scan child has already published its output stream end. A continuation
+   * fetch for that stream must only drain the remaining blocks/end; restarting the executor there
+   * would reopen the same child from scratch and append duplicate rows. */
+  bool                  streamEnded;
+  /* Deferrals taken but not yet restarted or found unnecessary. It stays set across the gap
+   * between qwSettleParaExec clearing restartAfterExec and the shard being queued again, so a
+   * fetch walk cannot mistake the previous child's end for the stream's final end there. */
+  int32_t               restartPending;
+  bool                  producerEnded;
+  bool                  retired;
+  int32_t               messageRefs;
+  int32_t               executionRefs;
+  int32_t               errCode;
+  void*                 taskHandle;
+  SHashObj*             pScanSlices;
+  void*                 operatorState;
+  void*                 producer;
+} SQWParaCtx;
+
+/* A fetch waiting for a specific output shard.  The connection is retained
+ * until that shard produces a response or the task is dropped. */
+typedef struct SQWPendingShardFetch {
+  int32_t        outputShardId;
+  uint64_t       exchangeId;
+  uint64_t       outputShardVersion;
+  int32_t        fetchMsgType;
+  SRpcHandleInfo connInfo;
+  /* In-process delivery, used by a consumer in this process so the block travels as a pointer
+   * and never touches a connection. When localDeliver is set the entry is answered through it
+   * instead of connInfo, and localFreeParam releases localDeliverParam when the request is
+   * dropped (the task ends) instead of delivered. */
+  void (*localDeliver)(void *param, void *pData, int32_t len, int32_t code);
+  void *localDeliverParam;
+  void (*localFreeParam)(void *param);
+} SQWPendingShardFetch;
+
+/*
+ * A client fetch that arrived while the task still owned an unanswered one.  The connection is
+ * retained until a response is produced or the task ends; the queue is FIFO because a client
+ * fetches one stream and expects the responses in request order.  The window exists so the
+ * server can prepare the next block while the client is still consuming the previous one; its
+ * depth is bounded by the client's request and TSDB_FETCH_WINDOW_MAX.
+ */
+typedef struct SQWPendingClientFetch {
+  int32_t        outputShardId;
+  uint64_t       outputShardVersion;
+  uint64_t       exchangeId;
+  int32_t        fetchMsgType;
+  SRpcHandleInfo connInfo;
+} SQWPendingClientFetch;
+
+
+/*
+ * A private task-local para-set update.  The input arrays are borrowed for
+ * the duration of qwApplyParaSetUpdate(): pNewInputShards stores
+ * SQueryParaReq and pRetireParaIds stores int32_t para ids.
+ */
+typedef struct {
+  uint64_t      version;
+  const SArray* pNewInputShards;
+  const SArray* pRetireParaIds;
+} SQWParaSetUpdate;
+
+typedef struct {
+  int32_t  paraId;
+  uint64_t generation;
+  bool     retired;
+  bool     terminal;
+} SQWExplainParaIdentity;
+
+typedef struct {
+  uint64_t      version;
+  const SArray* pIdentities;  // SArray<SQWExplainParaIdentity>
+} SQWExplainParaSetUpdate;
+
 typedef struct SQWTaskCtx {
   SRWLatch      lock;
+  /* Serialises "a block is being given back into this task's pool" against "this task is being torn
+   * down". A returner holds it for read while it resolves the task handle and puts the block; every
+   * path that clears a task handle holds it for write, so a return either finishes before the clear
+   * or finds nothing and releases the block itself.
+   *
+   * It is a latch of its own rather than ctx->lock on purpose: ctx->lock is already held by several
+   * paths that reach task destruction, and an SRWLatch that is taken twice for write spins forever
+   * instead of failing loudly. */
+  SRWLatch      blockReturnLock;
+  EQWTaskActivation activation;
+  uint64_t       generation;
+  /* Monotonic identity generation for dynamically added para contexts. */
+  uint64_t       nextParaGeneration;
+  /* Number of CQUERY handlers that may still access task-owned resources. */
+  int32_t        refCount;
+  /* A retire that found query handlers still running defers the parallel resource teardown to
+   * the last handler that leaves. */
+  bool           paraTeardownPending;
+  int32_t        paraTeardownCode;
   int8_t        phase;
   int8_t        inFetch;
   int8_t        inQuickFetch;
@@ -194,11 +333,41 @@ typedef struct SQWTaskCtx {
   volatile int8_t phase2RescanPending;  // set on phase-2 fetch msg; triggers qwStartTwoPassRescanExec
   int8_t        subQuery;
   ESubQueryType subQType;
+  bool          paraOutputShardsCapable;
+  /* Subquery result pre-reducer. Created before the first execution of a task whose result a
+   * consumer reduces, and owned (destroyed) by this context until the execution completes. */
   struct SQWSubQPreproc* pSubQPreproc;
   int32_t       queryMsgType;
   int32_t       fetchMsgType;
+  /* Serialises the sink-read + response-send critical section of this stream. Several qworker
+   * handlers (one per client FETCH) can otherwise read the same sink and send their responses at
+   * once: the loser sees the handoff entry owned by the winner, decides the stream is empty, and
+   * sends the end marker ahead of a block that is still being copied out. The lock keeps the
+   * responses in block order no matter how many fetches the client keeps in flight. */
+  TdThreadMutex *fetchSvcLock;
   int32_t       level;
   int32_t       dynExecId;
+  /* Frozen identity used by the runtime shard-growth callback. The handle is the context
+   * itself, so the callback needs the ids to create further executor tasks and messages. */
+  struct SQWorker* pGrowMgmt;
+  uint64_t      growSId;
+  uint64_t      growQId;
+  uint64_t      growCId;
+  uint64_t      growTId;
+  int64_t       growRId;
+  int32_t       growEId;
+  int32_t       activeParaId;
+  int32_t       admissionLeases;
+  uint64_t      admissionQueryId;
+  /* The stable-join tag producer's split was decided before the executor task was created: the
+   * plan carries the bucket marker and this task owns the executor leases for it. */
+  bool          stbTagSplitApproved;
+  void*         localMergeHeader;
+  void*         nodeLocalMergeHeader;
+  SLocalMergeMemberIdentity nodeLocalMergeMember;
+  bool          nodeLocalMergeProducer;
+  bool          nodeLocalMergeRegistered;
+  bool          nodeLocalMergeTerminal;
   uint64_t      sId;
   SCorrelationExecution correlation;
   SCorrelationTaskSession* pCorrelationSession;
@@ -212,21 +381,113 @@ typedef struct SQWTaskCtx {
   bool    delayFreeTask;
   bool    queryInQueue;
   bool    explainRsped;
+  bool    explainSending;
   bool    sinkWithMemPool;
+  /* The sink copies a handoff put's rows into its own batches; the put caller keeps the input
+   * block and gives it back to the pool after a successful put. */
+  bool    sinkCopiesInput;
+  volatile int8_t localFetchWaiting;
+  /* Stale parallel-message diagnostics: a stuck query can generate one per retry round, so the log
+   * is throttled and the sink state is dumped once, on the first stale message. */
+  bool    staleDumpDone;
+  int64_t staleMsgCount;
+  tsem_t *pLocalFetchReady;  // Wakes a local fetch when a parallel producer makes progress.
+  /* Number of parked in-process shard fetches. Read without the ctx lock on the put fast path:
+   * a producer that produces nothing the consumers want must not serialize on the task lock. */
+  volatile int32_t pendingShardFetchCount;
+  /* Bumped at the start and end of every pending-shard-fetch walk. A fetch that parks itself
+   * reads it before and after the registration to learn whether a walk could have passed the
+   * list in between; only then is the registration guaranteed to be seen by a later walk. */
+  volatile int64_t shardFetchWalkSeq;
+  /* Number of walks currently inside qwProcessPendingShardFetchesPass. A fetch that registers
+   * while one runs may be missed by the list that walk already copied; its re-read must not
+   * park the request before that walk finishes. */
+  volatile int32_t shardFetchWalking;
+  // The plan's decision, not the sink's type: this task's root operator hands its result blocks over
+  // instead of copying them. qworker needs it for two reasons that have nothing to do with what the
+  // blocks contain -- a handed-over block outlives the producing call, so it must not come from the
+  // task's mempool session, and the fetch response that carries one is that block's payload rather
+  // than a framed result set.
+  bool    blockTransfer;
+  // True when this task actually runs a parallel split, so its sink publishes output shards.
+  // A parallel plan can still fall back to the single pre-created task (e.g. a vnode with no
+  // data files), and that serial task must not advertise shards it does not produce.
+  bool    paraSplitActive;
+  // The plan's local-exchange decision (plan->localBlockExchange), as opposed to blockTransfer
+  // which also covers the merge handoff. This is the one that makes the task a subquery result
+  // reducer: its rows go to a local dispatcher, so a supported subquery type can be reduced here.
   bool    localBlockSink;
+  // Set when the subquery pre-reducer reached a decisive row: stop producing.
   bool    subQEarlyStop;
+  // A non-subquery child executed over RPC for a local-exchange plan: rows are produced serially
+  // but may still be reduced by this task before they are handed back.
   bool    preprocExchangeChild;
   int32_t rspCode;
   int64_t affectedRows;  // for insert ...select stmt
 
   SRpcHandleInfo ctrlConnInfo;
   SRpcHandleInfo dataConnInfo;
+  SArray        *pPendingShardFetches;  // SArray<SQWPendingShardFetch>
+  /* In-process handoff latency accounting, logged when the task is freed under
+   * TSDB_TRACE_TASK_TIME. The fetch fields are consumer-side; sinkPut and serve are
+   * producer-side. */
+  int64_t        dbgFetchCalls;
+  int64_t        dbgFetchFindUs;
+  int64_t        dbgFetchAcquireUs;
+  int64_t        dbgFetchCodeUs;
+  int64_t        dbgFetchReadUs;
+  int64_t        dbgFetchDeliverUs;
+  int64_t        dbgSinkPutUs;
+  int64_t        dbgReturnUs;
+
+  int64_t        dbgServeUs;
+  int64_t        dbgFetchSync;
+  int64_t        dbgFetchDeferred;
+  /* Extra client fetches queued behind the one in dataConnInfo. fetchWindow is the depth the
+   * client asked for; 0/1 keeps the historical single-outstanding-fetch behaviour. */
+  SArray        *pPendingClientFetches;  // SArray<SQWPendingClientFetch>
+  int32_t        fetchWindow;
 
   int8_t events[QW_EVENT_MAX];
 
   SArray    *explainRes;
   void      *taskHandle;
   void      *sinkHandle;
+  SParaExecDesc paraDesc;
+  SParaPreprocessSnapshot snapshot;
+  SHashObj   *pParas;  // key: paraId, value: SQWParaCtx*
+  SArray     *pParaOrder;
+  SArray     *pExplainParaSet;  // SArray<SQWExplainParaIdentity>, immutable identities for the current version
+  SArray     *pExplainCompletionSet;  // frozen terminal/retired set used by the response bound to completion version
+  SArray     *pStagedParaMsgs;  // SArray<SRpcMsg>, owns messages before activation publishes them
+  SHashObj   *pReadyParas;  // key: paraId, value: uint8_t
+  SArray     *pOutputShards;
+  SSubplan   *pPreprocessedPlan;  // decoded during opted-in preprocess, transferred to query processing
+  /* Immutable inputs retained for dynamic creation of a new para executor. */
+  char       *pParaPlanMsg;
+  struct SSubplan* pDynamicPlan;  // decoded template for runtime shard growth (owned)
+  int32_t     paraPlanMsgLen;
+  SReadHandle paraReadHandle;
+  /* Subquery endpoints of the query message (SArray<SDownstreamSourceNode*>), retained because
+   * every runtime-created execution shard needs its own copy: task creation takes the array. */
+  SArray     *paraSubEndPoints;
+  void       *pParaTableList;
+  /* Batch EXTERNAL_WINDOW: the subquery's window rows, fetched once while the task that owns
+   * the subquery context still exists and reused to cut the scan into window-run shards. */
+  STimeWindow *pExtWinWindows;
+  int32_t      extWinWindowNum;
+  int64_t     paraScanNodeId;
+  SParaTimeRange paraTimeRange;
+  int8_t      paraCompressMsg;
+  uint64_t   paraSetVersion;
+  uint64_t   runtimeParaSetVersion;
+  uint64_t   explainCompletionVersion;
+  EQWQueryRspState rspState;
+  int32_t    expectedParas;
+  int32_t    outputReadyParas;
+  int32_t    finishedParas;
+  int32_t    firstErrCode;
+  int32_t    firstErrParaId;
   SArray    *tbInfo; // STbVerInfo
   char       extErrMsg[TSDB_EXT_ERR_MSG_LEN];  // survives taskHandle destruction on executor error
   SRWLatch   extErrLock;      // guards extErrMsg only; NEVER nested inside ctx->lock
@@ -290,6 +551,9 @@ typedef struct SQWMsgStat {
   uint64_t   notifyProcessed;
   uint64_t   hbProcessed;
   uint64_t   deleteProcessed;
+  uint64_t   paraFirstOutputReady;
+  uint64_t   paraCqueryWakeups;
+  uint64_t   paraSinkBackpressure;
 } SQWMsgStat;
 
 typedef struct SQWRTStat {
@@ -303,6 +567,19 @@ typedef struct SQWStat {
 } SQWStat;
 
 // Qnode/Vnode level task management
+/*
+ * The first and last data-bearing file window of one vnode, used to anchor the aligned
+ * time-window split. The file-set walk only reads metadata; a short-lived cache keeps later
+ * queries on the same vnode from repeating it.
+ */
+typedef struct SQWFileSetExtentCache {
+  int32_t firstFid;
+  int32_t lastFid;
+  int64_t expireMs;
+} SQWFileSetExtentCache;
+
+#define QW_FILE_SET_EXTENT_TTL_MS (10 * 60 * 1000LL)
+
 typedef struct SQWorker {
   int64_t     refId;
   SQWorkerCfg cfg;
@@ -314,6 +591,11 @@ typedef struct SQWorker {
   // SRWLatch ctxLock;
   SHashObj *schHash;  // key: schedulerId,    value: SQWSchStatus
   SHashObj *ctxHash;  // key: queryId+taskId, value: SQWTaskCtx
+  TdThreadMutex paraAdmissionLock;
+  SHashObj      *paraQueryLeases;  // key: queryId, value: active para count
+  int32_t       activeParaLeases;
+  TdThreadMutex fileSetExtentLock;
+  SHashObj      *fileSetExtentCache;  // key: vgId, value: SQWFileSetExtentCache
   SMsgCb    msgCb;
   SQWStat   stat;
   int32_t  *destroyed;
@@ -326,6 +608,10 @@ typedef struct SQWorkerMgmt {
   SRWLatch   lock;
   int32_t    qwRef;
   int32_t    qwNum;
+  /* Global index of every task context keyed by its QTID, mapping to the owning worker's ref id.
+   * Without it every local fetch and every handed-off block return had to walk the whole worker
+   * ref set, taking two spin-lock operations per candidate. */
+  SHashObj  *ctxReg;
   SQWHbParam param[1024];
   int32_t    paramIdx;
 } SQWorkerMgmt;
@@ -358,16 +644,24 @@ typedef struct SQueryMgmt {
 
 extern SQueryMgmt gQueryMgmt;
 
+static FORCE_INLINE bool qwTaskSupportsShardFetch(const SQWTaskCtx* ctx) {
+  /* A subplan that was planned with a parallel-output contract is the only kind whose sink can be
+   * asked about output shards: it either publishes a shard catalogue (the routed sink) or answers
+   * through the compatibility dispatcher. Whether the sink is one or the other is the sink's own
+   * business, so nothing about the sink type is recorded here. */
+  return ctx != NULL && ctx->paraDesc.enabled;
+}
+
 #define QW_SINK_ENABLE_MEMPOOL(_ctx)                                              \
   do {                                                                            \
-    if ((_ctx)->sinkWithMemPool && !(_ctx)->localBlockSink) {                     \
+    if ((_ctx)->sinkWithMemPool) {                                                \
       taosEnableMemPoolUsage((_ctx)->memPoolSession);        \
     }                                                                             \
   } while (0)
 
 #define QW_SINK_DISABLE_MEMPOOL(_ctx)                                             \
   do {                                                                            \
-    if ((_ctx)->sinkWithMemPool && !(_ctx)->localBlockSink) {                     \
+    if ((_ctx)->sinkWithMemPool) {                                                \
       taosDisableMemPoolUsage();                                                  \
     }                                                                             \
   } while (0)
@@ -605,6 +899,10 @@ static FORCE_INLINE SQWorker *qwAcquire(int64_t refId) {
 }
 static FORCE_INLINE int32_t qwRelease(int64_t refId) { return taosReleaseRef(gQwMgmt.qwRef, refId); }
 
+int32_t qwCtxRegPut(const void *id, int32_t len, int64_t refId);
+void    qwCtxRegRemove(const void *id, int32_t len);
+int32_t qwCtxRegGet(const void *id, int32_t len, int64_t *pRefId);
+
 char   *qwPhaseStr(int32_t phase);
 char   *qwBufStatusStr(int32_t bufStatus);
 int32_t qwAcquireAddScheduler(SQWorker *mgmt, uint64_t clientId, int32_t rwType, SQWSchStatus **sch);
@@ -626,9 +924,57 @@ int64_t qwGetTimeInQueue(SQWorker *mgmt, EQueueType type);
 void    qwClearExpiredSch(SQWorker *mgmt, SArray *pExpiredSch);
 int32_t qwAcquireScheduler(SQWorker *mgmt, uint64_t clientId, int32_t rwType, SQWSchStatus **sch);
 void    qwFreeTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx *ctx);
+int32_t qwRegisterPendingShardFetch(SQWTaskCtx *ctx, const SQWPendingShardFetch *fetch, bool *duplicate);
+int32_t qwGetPendingShardFetches(SQWTaskCtx *ctx, SArray **fetches);
+int32_t qwRemovePendingShardFetch(SQWTaskCtx *ctx, int32_t outputShardId, uint64_t exchangeId,
+                                  uint64_t outputShardVersion, SQWPendingShardFetch *fetch);
+int32_t qwFailPendingShardFetches(QW_FPARAMS_DEF, SQWTaskCtx *ctx, int32_t code);
+/*
+ * The client fetch window: fetches beyond the one already owned by the task context wait here in
+ * arrival order. Registration fails with TSDB_CODE_QRY_DUPLICATED_OPERATION when the window is
+ * full, which the caller answers with that code instead of parking the fetch.
+ */
+int32_t qwRegisterPendingClientFetch(SQWTaskCtx *ctx, const SQWPendingClientFetch *fetch);
+int32_t qwPopPendingClientFetch(SQWTaskCtx *ctx, SQWPendingClientFetch *fetch);
+int32_t qwPendingClientFetchCount(SQWTaskCtx *ctx);
+/* Answer every queued client fetch: `queryEnd` sends a completed empty response (the stream is
+ * over), otherwise `code` reports why the fetch will never be served. */
+int32_t qwFailPendingClientFetches(QW_FPARAMS_DEF, SQWTaskCtx *ctx, int32_t code, bool queryEnd);
 int32_t qwHandleTaskComplete(QW_FPARAMS_DEF, SQWTaskCtx *ctx);
+int32_t qwCompleteNodeLocalMergeMember(SQWTaskCtx *ctx);
+void    qwFailNodeLocalMergeMember(SQWTaskCtx *ctx, int32_t code);
+/*
+ * Preprocess one block produced by a block-transferring execution and put what survives into the
+ * sink. `direct` says the executor handed the block over (transfer path); false means the block is
+ * still in the executor's result list and is detached before the put (legacy callers/tests).
+ * `*more` is false when the sink asked to stop or the pre-reducer reached a decisive row.
+ */
 int32_t qwProcessLocalBlock(SQWTaskCtx* ctx, SSDataBlock* input, bool direct, bool* more);
 int32_t qwExecTask(QW_FPARAMS_DEF, SQWTaskCtx *ctx, bool *queryStop, bool processOneBlock);
+int32_t qwExecParaTask(QW_FPARAMS_DEF, SQWTaskCtx *ctx, int32_t paraId, bool *queryStop, bool processOneBlock);
+/* Allocate a unique generation for a newly added para context. */
+uint64_t qwAllocateParaGeneration(SQWTaskCtx* ctx);
+int32_t qwPrepareInitialParaQueries(QW_FPARAMS_DEF, SQWTaskCtx *ctx, SRpcHandleInfo *pConn);
+int32_t qwPublishInitialParaQueries(QW_FPARAMS_DEF, SQWTaskCtx *ctx);
+int32_t qwApplyParaSetUpdate(QW_FPARAMS_DEF, SQWTaskCtx* ctx, const SQWParaSetUpdate* pUpdate);
+int32_t qwAdjustUnstartedParas(QW_FPARAMS_DEF, SQWTaskCtx* ctx, const SArray* pNewInputShards);
+int32_t qwAcquirePreprocessSnapshot(SQWorker* mgmt, SQWTaskCtx* ctx, const void* pTableList);
+int32_t qwValidatePreprocessSnapshot(const SQWorker* mgmt, const SQWTaskCtx* ctx);
+/**
+ * Consume a queued CQUERY for a retired para. The caller must hold pPara->lock.
+ * The message is discarded in FIFO order because its queue may be worker-owned.
+ */
+void    qwDiscardRetiredParaCQueryLocked(SQWParaCtx *pPara);
+void    qwReleaseParaLeases(SQWorker* mgmt, uint64_t queryId, int32_t leaseCount);
+int32_t qwReserveParaAdmission(SQWorker* mgmt, uint64_t queryId, int32_t requested, bool force, int32_t* pGranted);
+void    qwReleaseParaAdmission(SQWorker* mgmt, uint64_t queryId, int32_t leaseCount);
+int32_t qwResizeParaAdmission(SQWorker* mgmt, uint64_t queryId, int32_t oldCount, int32_t newCount, bool force,
+                              int32_t* pGranted);
+int32_t qwBuildTimeRangeShards(const SParaTimeRange* pRange, int32_t paraCount, SArray** ppShards);
+/* Contiguous closed hash intervals over [0, UINT64_MAX], one SQueryParaReq per shard. */
+int32_t qwBuildBlockHashShards(int32_t paraCount, uint64_t tableListVersion, SArray** ppShards);
+int32_t qwApplyExplainParaSetUpdate(SQWTaskCtx* ctx, const SQWExplainParaSetUpdate* pUpdate);
+int32_t qwRetireExplainPara(SQWTaskCtx* ctx, int32_t paraId, uint64_t generation);
 
 void    qwDbgDumpJobsInfo(void);
 void    qwDbgDumpMgmtInfo(SQWorker *mgmt);
@@ -642,12 +988,16 @@ int32_t qwSendExplainResponse(QW_FPARAMS_DEF, SQWTaskCtx *ctx);
 int32_t qwInitQueryPool(void);
 void    qwDestroyJobInfo(void* job);
 bool    qwStopTask(QW_FPARAMS_DEF, SQWTaskCtx    *ctx, bool forceStop, int32_t errCode);
+/* Caller holds ctx->lock and refCount is zero: release what a deferred retire left behind. */
+void    qwFinishDeferredParaTeardown(QW_FPARAMS_DEF, SQWTaskCtx *ctx);
 void    qwStopAllTasks(SQWorker *mgmt);
 void    qwChkDropTimeoutQuery(SQWorker *mgmt, int32_t currTs);
 bool    qwRetireJob(SQWJobInfo* pJob);
 void    qwDestroySession(QW_FPARAMS_DEF, SQWJobInfo *pJobInfo, void* session, bool needRemoveHashKey);
 int32_t qwInitSession(QW_FPARAMS_DEF, SQWTaskCtx *ctx, void** ppSession);
 void    qwFreeTaskHandle(SQWTaskCtx *ctx);
+/* Same, for a caller that already holds ctx->blockReturnLock for write. */
+void    qwFreeTaskHandleLocked(SQWTaskCtx *ctx);
 void    qwFreeSinkHandle(SQWTaskCtx *ctx);
 int32_t qwChkSaveSubQFetchRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, void* rsp, int32_t dataLen, int32_t code, bool queryEnd);
 int32_t qwCloneSubQRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, void** ppRes, int32_t* dataLen, bool* toFetch, SQWRspItem* pItem);

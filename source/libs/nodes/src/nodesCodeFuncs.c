@@ -55,13 +55,15 @@ static int32_t jsonGetLastScanType(const SJson* pJson, const char* name,
 static bool isPhysiOperatorType(ENodeType type) {
   return type >= QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN && type <= QUERY_NODE_PHYSICAL_PLAN_SCALAR_CHECK &&
          type != QUERY_NODE_PHYSICAL_SUBPLAN && type != QUERY_NODE_PHYSICAL_PLAN &&
-         type != QUERY_NODE_PHYSICAL_PLAN_DISPATCH && type != QUERY_NODE_PHYSICAL_PLAN_INSERT &&
-         type != QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT && type != QUERY_NODE_PHYSICAL_PLAN_DELETE;
+         type != QUERY_NODE_PHYSICAL_PLAN_DISPATCH && type != QUERY_NODE_PHYSICAL_PLAN_SHARDER &&
+         type != QUERY_NODE_PHYSICAL_PLAN_INSERT && type != QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT &&
+         type != QUERY_NODE_PHYSICAL_PLAN_DELETE;
 }
 
 static bool isPhysiSinkType(ENodeType type) {
-  return type == QUERY_NODE_PHYSICAL_PLAN_DISPATCH || type == QUERY_NODE_PHYSICAL_PLAN_INSERT ||
-         type == QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT || type == QUERY_NODE_PHYSICAL_PLAN_DELETE;
+  return type == QUERY_NODE_PHYSICAL_PLAN_DISPATCH || type == QUERY_NODE_PHYSICAL_PLAN_SHARDER ||
+         type == QUERY_NODE_PHYSICAL_PLAN_INSERT || type == QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT ||
+         type == QUERY_NODE_PHYSICAL_PLAN_DELETE;
 }
 
 static bool isPhysiExpr(const SNode* pNode) {
@@ -709,6 +711,8 @@ const char* nodesNodeName(ENodeType type) {
       return "PhysiRowsetSource";
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       return "PhysiDispatch";
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER:
+      return "PhysiSharder";
     case QUERY_NODE_PHYSICAL_PLAN_INSERT:
       return "PhysiInsert";
     case QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT:
@@ -1228,6 +1232,10 @@ static const char* jkScanLogicPlanGroupTags = "GroupTags";
 static const char* jkEmptyGroupTags = "EmptyGroupTags";
 static const char* jkScanLogicPlanOnlyMetaCtbIdx = "OnlyMetaCtbIdx";
 static const char* jkScanLogicPlanFilesetDelimited = "FilesetDelimited";
+static const char* jkScanLogicPlanTemporalCarry = "TemporalCarry";
+static const char* jkScanLogicPlanTemporalWinExpand = "TemporalWinExpand";
+static const char* jkScanLogicPlanTemporalWinBeginOffset = "TemporalWinBeginOffset";
+static const char* jkScanLogicPlanTemporalWinEndOffset = "TemporalWinEndOffset";
 static const char* jkScanLogicPlanParaTablesSort = "ParaTablesSort";
 static const char* jkScanLogicPlanSmallDataTsSort = "SmallDataTsSort";
 // FQ (federated query) external-scan extension fields.
@@ -1342,6 +1350,18 @@ static int32_t logicScanNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkScanLogicPlanFilesetDelimited, pNode->filesetDelimited);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkScanLogicPlanTemporalCarry, pNode->temporalCarry);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkScanLogicPlanTemporalWinExpand, pNode->temporalWinExpand);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkScanLogicPlanTemporalWinBeginOffset, pNode->temporalWinBeginOffset);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkScanLogicPlanTemporalWinEndOffset, pNode->temporalWinEndOffset);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkScanLogicPlanParaTablesSort, pNode->paraTablesSort);
@@ -1482,6 +1502,18 @@ static int32_t jsonToLogicScanNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkScanLogicPlanFilesetDelimited, &pNode->filesetDelimited);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkScanLogicPlanTemporalCarry, &pNode->temporalCarry);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkScanLogicPlanTemporalWinExpand, &pNode->temporalWinExpand);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBigIntValue(pJson, jkScanLogicPlanTemporalWinBeginOffset, &pNode->temporalWinBeginOffset);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBigIntValue(pJson, jkScanLogicPlanTemporalWinEndOffset, &pNode->temporalWinEndOffset);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkScanLogicPlanParaTablesSort, &pNode->smallDataTsSort);
@@ -1631,6 +1663,7 @@ static const char* jkExchangeLogicPlanSrcStartGroupId = "SrcStartGroupId";
 static const char* jkExchangeLogicPlanSrcEndGroupId = "SrcEndGroupId";
 static const char* jkExchangeLogicPlanFastInterval = "FastInterval";
 static const char* jkExchangeLogicPlanLocalBlockExchange = "LocalBlockExchange";
+static const char* jkExchangeLogicPlanBroadcastSources = "BroadcastSources";
 
 static int32_t logicExchangeNodeToJson(const void* pObj, SJson* pJson) {
   const SExchangeLogicNode* pNode = (const SExchangeLogicNode*)pObj;
@@ -1647,6 +1680,9 @@ static int32_t logicExchangeNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code && pNode->localBlockExchange) {
     code = tjsonAddBoolToObject(pJson, jkExchangeLogicPlanLocalBlockExchange, pNode->localBlockExchange);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->broadcastSources) {
+    code = tjsonAddBoolToObject(pJson, jkExchangeLogicPlanBroadcastSources, true);
   }
 
   return code;
@@ -1668,6 +1704,9 @@ static int32_t jsonToLogicExchangeNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkExchangeLogicPlanLocalBlockExchange) != NULL) {
     code = tjsonGetBoolValue(pJson, jkExchangeLogicPlanLocalBlockExchange, &pNode->localBlockExchange);
   }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkExchangeLogicPlanBroadcastSources) != NULL) {
+    code = tjsonGetBoolValue(pJson, jkExchangeLogicPlanBroadcastSources, &pNode->broadcastSources);
+  }
 
   return code;
 }
@@ -1677,6 +1716,7 @@ static const char* jkMergeLogicPlanInputs = "Inputs";
 static const char* jkMergeLogicPlanNumOfChannels = "NumOfChannels";
 static const char* jkMergeLogicPlanSrcGroupId = "SrcGroupId";
 static const char* jkMergeLogicPlanSrcEndGroupId = "SrcEndGroupId";
+static const char* jkMergeLogicPlanLocalBlockExchange = "LocalBlockExchange";
 
 static int32_t logicMergeNodeToJson(const void* pObj, SJson* pJson) {
   const SMergeLogicNode* pNode = (const SMergeLogicNode*)pObj;
@@ -1696,6 +1736,9 @@ static int32_t logicMergeNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkMergeLogicPlanSrcEndGroupId, pNode->srcEndGroupId);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->localBlockExchange) {
+    code = tjsonAddBoolToObject(pJson, jkMergeLogicPlanLocalBlockExchange, pNode->localBlockExchange);
   }
   return code;
 }
@@ -1718,6 +1761,9 @@ static int32_t jsonToLogicMergeNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetIntValue(pJson, jkMergeLogicPlanSrcEndGroupId, &pNode->srcEndGroupId);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkMergeLogicPlanLocalBlockExchange)) {
+    code = tjsonGetBoolValue(pJson, jkMergeLogicPlanLocalBlockExchange, &pNode->localBlockExchange);
   }
   return code;
 }
@@ -3136,6 +3182,46 @@ static const char* jkPhysiPlanRequireDataOrder = "RequireDataOrder";
 static const char* jkPhysiPlanResultDataOrder = "ResultDataOrder";
 static const char* jkPhysiPlanDynamicOp = "DynamicOp";
 static const char* jkPhysiPlanForceCreateNonBlockingOptr = "ForceCreateNonBlockingOptr";
+static const char* jkPhysiPlanBlockHandoff = "BlockHandoff";
+static const char* jkPhysiPlanParaOrdinal = "ParaOrdinal";
+static const char* jkPhysiPlanParaOrdinalAssigned = "ParaOrdinalAssigned";
+static const char* jkPhysiPlanParaEnabled = "ParaEnabled";
+static const char* jkPhysiPlanParaForce = "ParaForce";
+static const char* jkPhysiPlanParaInputType = "ParaInputType";
+static const char* jkPhysiPlanParaInputMethod = "ParaInputMethod";
+static const char* jkPhysiPlanParaMaxCount = "ParaMaxCount";
+static const char* jkPhysiPlanParaServerSelectDimension = "ParaServerSelectDimension";
+static const char* jkPhysiPlanParaServerSelectOutputMode = "ParaServerSelectOutputMode";
+static const char* jkPhysiPlanParaAllowAdjust = "ParaAllowAdjust";
+static const char* jkPhysiPlanParaForceDownstreamSameNode = "ParaForceDownstreamSameNode";
+static const char* jkPhysiPlanParaOutputMode = "ParaOutputMode";
+static const char* jkPhysiPlanParaSelfOutputValid = "ParaSelfOutputValid";
+static const char* jkPhysiPlanParaSelfOutputMode = "ParaSelfOutputMode";
+static const char* jkPhysiPlanParaSelfOutputShardCount = "ParaSelfOutputShardCount";
+static const char* jkPhysiPlanParaDurationDimension = "ParaDurationDimension";
+static const char* jkPhysiPlanParaFileSetDimension = "ParaFileSetDimension";
+static const char* jkPhysiPlanParaFileDurationMs = "ParaFileDurationMs";
+static const char* jkPhysiPlanParaOutputDimValid = "ParaOutputDimValid";
+static const char* jkPhysiPlanParaOutputDimType = "ParaOutputDimType";
+static const char* jkPhysiPlanParaOutputDimColumns = "ParaOutputDimColumns";
+static const char* jkPhysiPlanParaParentSuggestValid = "ParaParentSuggestValid";
+static const char* jkPhysiPlanParaParentSuggestType = "ParaParentSuggestType";
+static const char* jkPhysiPlanParaParentSuggestColumns = "ParaParentSuggestColumns";
+static const char* jkPhysiPlanParaIsRoot = "ParaIsRoot";
+
+
+static const char* jkPhysiPlanParaFetchMode = "ParaFetchMode";
+static const char* jkPhysiPlanLocalMergeScope = "LocalMergeScope";
+static const char* jkPhysiPlanLocalMergeRole = "LocalMergeRole";
+static const char* jkPhysiPlanLocalMergeFunctionId = "LocalMergeFunctionId";
+static const char* jkPhysiPlanLocalMergeReducerId = "LocalMergeReducerId";
+static const char* jkPhysiPlanLocalMergeRangeType = "LocalMergeRangeType";
+static const char* jkPhysiPlanLocalMergeRangeVersion = "LocalMergeRangeVersion";
+static const char* jkPhysiPlanLocalMergeRangeBegin = "LocalMergeRangeBegin";
+static const char* jkPhysiPlanLocalMergeRangeEnd = "LocalMergeRangeEnd";
+
+static void    paraOutputDimColumnsToStr(const SOutputDimSuggest* pDim, char* buf, size_t cap);
+static int32_t paraOutputDimFromStr(const char* str, SOutputDimSuggest* pDim);
 
 static int32_t physicPlanNodeToJson(const void* pObj, SJson* pJson) {
   const SPhysiNode* pNode = (const SPhysiNode*)pObj;
@@ -3170,6 +3256,137 @@ static int32_t physicPlanNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkPhysiPlanForceCreateNonBlockingOptr, pNode->forceCreateNonBlockingOptr);
+  }
+  // Written unconditionally so a plan serialised to JSON and read back keeps the exact mode,
+  // including UNSET (which the plan validator treats as an error rather than a default).
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanBlockHandoff, pNode->blockHandoff);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaOrdinal, pNode->paraPlan.operatorIdentity.ordinal);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaOrdinalAssigned, pNode->paraPlan.operatorIdentity.assigned);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaEnabled, pNode->paraPlan.para.enabled);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaForce, pNode->paraPlan.para.force);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaInputType, pNode->paraPlan.para.inputType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaInputMethod, pNode->paraPlan.para.inputMethod);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaMaxCount, pNode->paraPlan.para.maxParaCount);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.serverSelectDimension) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaServerSelectDimension,
+                                pNode->paraPlan.para.serverSelectDimension);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.serverSelectOutputMode) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaServerSelectOutputMode,
+                                pNode->paraPlan.para.serverSelectOutputMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaAllowAdjust, pNode->paraPlan.para.allowAdjust);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.forceDownstreamSameNode) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaForceDownstreamSameNode,
+                                pNode->paraPlan.para.forceDownstreamSameNode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaOutputMode, pNode->paraPlan.para.outputMode);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.selfOutputValid) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaSelfOutputValid, pNode->paraPlan.para.selfOutputValid);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaSelfOutputMode, pNode->paraPlan.para.selfOutputMode);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaSelfOutputShardCount,
+                                     pNode->paraPlan.para.selfOutputShardCount);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.durationDimension) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaDurationDimension, pNode->paraPlan.para.durationDimension);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaFileDurationMs,
+                                     pNode->paraPlan.para.fileDurationMs);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.fileSetDimension) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaFileSetDimension, pNode->paraPlan.para.fileSetDimension);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaFetchMode, pNode->paraPlan.para.fetchMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeScope, pNode->paraPlan.para.localMergeScope);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeRole, pNode->paraPlan.para.localMergeRole);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeFunctionId, pNode->paraPlan.para.localMergeFunctionId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeReducerId, pNode->paraPlan.para.localMergeReducerId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeRangeType, pNode->paraPlan.para.localMergeRange.type);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeRangeVersion,
+                                   pNode->paraPlan.para.localMergeRange.tableListVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (pNode->paraPlan.para.localMergeRange.type == PARA_EXEC_TIME_RANGE) {
+      code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeRangeBegin,
+                                     pNode->paraPlan.para.localMergeRange.range.timeRange.begin);
+    } else {
+      code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeRangeBegin,
+                                     pNode->paraPlan.para.localMergeRange.range.ordinal.begin);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (pNode->paraPlan.para.localMergeRange.type == PARA_EXEC_TIME_RANGE) {
+      code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeRangeEnd,
+                                     pNode->paraPlan.para.localMergeRange.range.timeRange.endExclusive);
+    } else {
+      code = tjsonAddIntegerToObject(pJson, jkPhysiPlanLocalMergeRangeEnd,
+                                     pNode->paraPlan.para.localMergeRange.range.ordinal.end);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.outputDimValid) {
+    char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+    paraOutputDimColumnsToStr(&pNode->paraPlan.para.outputDim, cols, sizeof(cols));
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaOutputDimValid, true);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaOutputDimType,
+                                     pNode->paraPlan.para.outputDim.type);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddStringToObject(pJson, jkPhysiPlanParaOutputDimColumns, cols);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.parentParaSuggestValid) {
+    char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+    paraOutputDimColumnsToStr(&pNode->paraPlan.para.parentParaSuggest, cols, sizeof(cols));
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaParentSuggestValid, true);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddIntegerToObject(pJson, jkPhysiPlanParaParentSuggestType,
+                                     pNode->paraPlan.para.parentParaSuggest.type);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddStringToObject(pJson, jkPhysiPlanParaParentSuggestColumns, cols);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.isRoot) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiPlanParaIsRoot, true);
   }
 
   return code;
@@ -3211,6 +3428,138 @@ static int32_t jsonToPhysicPlanNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkPhysiPlanForceCreateNonBlockingOptr, &pNode->forceCreateNonBlockingOptr);
   }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiPlanBlockHandoff)) {
+    code = tjsonGetIntValue(pJson, jkPhysiPlanBlockHandoff, (int32_t*)&pNode->blockHandoff);
+  } else if (TSDB_CODE_SUCCESS == code) {
+    // No value on the wire means the plan was serialized before this field existed. Such plans
+    // were executed with every block copied, so restore that mode instead of leaving the node
+    // UNSET: a persisted plan can outlive its writer (e.g. a TMQ topic plan created by an older
+    // release and replayed by a newer server after a cold upgrade) and would otherwise fail
+    // execution as an undecided plan. An explicit UNSET still travels as "BlockHandoff": 0 and
+    // stays undecided, so the plan validator keeps rejecting it.
+    pNode->blockHandoff = BLOCK_HANDOFF_COPY;
+  }
+#define TJSON_GET_OPTIONAL(_key, _expr) \
+  do { \
+    if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, (_key))) { \
+      code = (_expr); \
+    } \
+  } while (0)
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaOrdinal,
+                     tjsonGetIntValue(pJson, jkPhysiPlanParaOrdinal, &pNode->paraPlan.operatorIdentity.ordinal));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaOrdinalAssigned,
+                     tjsonGetBoolValue(pJson, jkPhysiPlanParaOrdinalAssigned, &pNode->paraPlan.operatorIdentity.assigned));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaEnabled,
+                     tjsonGetBoolValue(pJson, jkPhysiPlanParaEnabled, &pNode->paraPlan.para.enabled));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaForce,
+                     tjsonGetBoolValue(pJson, jkPhysiPlanParaForce, &pNode->paraPlan.para.force));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaInputType,
+                     tjsonGetIntValue(pJson, jkPhysiPlanParaInputType, (int32_t*)&pNode->paraPlan.para.inputType));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaInputMethod,
+                     tjsonGetIntValue(pJson, jkPhysiPlanParaInputMethod, (int32_t*)&pNode->paraPlan.para.inputMethod));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaMaxCount,
+                     tjsonGetIntValue(pJson, jkPhysiPlanParaMaxCount, &pNode->paraPlan.para.maxParaCount));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaServerSelectDimension,
+                     tjsonGetBoolValue(pJson, jkPhysiPlanParaServerSelectDimension,
+                                       &pNode->paraPlan.para.serverSelectDimension));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaServerSelectOutputMode,
+                     tjsonGetBoolValue(pJson, jkPhysiPlanParaServerSelectOutputMode,
+                                       &pNode->paraPlan.para.serverSelectOutputMode));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaAllowAdjust,
+                     tjsonGetBoolValue(pJson, jkPhysiPlanParaAllowAdjust, &pNode->paraPlan.para.allowAdjust));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaForceDownstreamSameNode,
+                     tjsonGetBoolValue(pJson, jkPhysiPlanParaForceDownstreamSameNode,
+                                       &pNode->paraPlan.para.forceDownstreamSameNode));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaOutputMode,
+                     tjsonGetIntValue(pJson, jkPhysiPlanParaOutputMode, (int32_t*)&pNode->paraPlan.para.outputMode));
+  if (NULL != tjsonGetObjectItem(pJson, jkPhysiPlanParaSelfOutputValid)) {
+    TJSON_GET_OPTIONAL(jkPhysiPlanParaSelfOutputValid,
+                       tjsonGetBoolValue(pJson, jkPhysiPlanParaSelfOutputValid,
+                                         &pNode->paraPlan.para.selfOutputValid));
+    TJSON_GET_OPTIONAL(jkPhysiPlanParaSelfOutputMode,
+                       tjsonGetIntValue(pJson, jkPhysiPlanParaSelfOutputMode,
+                                        (int32_t*)&pNode->paraPlan.para.selfOutputMode));
+    TJSON_GET_OPTIONAL(jkPhysiPlanParaSelfOutputShardCount,
+                       tjsonGetIntValue(pJson, jkPhysiPlanParaSelfOutputShardCount,
+                                        &pNode->paraPlan.para.selfOutputShardCount));
+  }
+  if (NULL != tjsonGetObjectItem(pJson, jkPhysiPlanParaDurationDimension)) {
+    TJSON_GET_OPTIONAL(jkPhysiPlanParaDurationDimension,
+                       tjsonGetBoolValue(pJson, jkPhysiPlanParaDurationDimension,
+                                         &pNode->paraPlan.para.durationDimension));
+    TJSON_GET_OPTIONAL(jkPhysiPlanParaFileDurationMs,
+                       tjsonGetBigIntValue(pJson, jkPhysiPlanParaFileDurationMs,
+                                           &pNode->paraPlan.para.fileDurationMs));
+  }
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaFileSetDimension,
+                     tjsonGetBoolValue(pJson, jkPhysiPlanParaFileSetDimension,
+                                       &pNode->paraPlan.para.fileSetDimension));
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaFetchMode,
+                     tjsonGetIntValue(pJson, jkPhysiPlanParaFetchMode, (int32_t*)&pNode->paraPlan.para.fetchMode));
+  TJSON_GET_OPTIONAL(jkPhysiPlanLocalMergeScope,
+                     tjsonGetIntValue(pJson, jkPhysiPlanLocalMergeScope, (int32_t*)&pNode->paraPlan.para.localMergeScope));
+  TJSON_GET_OPTIONAL(jkPhysiPlanLocalMergeRole,
+                     tjsonGetIntValue(pJson, jkPhysiPlanLocalMergeRole, (int32_t*)&pNode->paraPlan.para.localMergeRole));
+  TJSON_GET_OPTIONAL(jkPhysiPlanLocalMergeFunctionId,
+                     tjsonGetIntValue(pJson, jkPhysiPlanLocalMergeFunctionId, &pNode->paraPlan.para.localMergeFunctionId));
+  TJSON_GET_OPTIONAL(jkPhysiPlanLocalMergeReducerId,
+                     tjsonGetIntValue(pJson, jkPhysiPlanLocalMergeReducerId, &pNode->paraPlan.para.localMergeReducerId));
+  TJSON_GET_OPTIONAL(jkPhysiPlanLocalMergeRangeType,
+                     tjsonGetIntValue(pJson, jkPhysiPlanLocalMergeRangeType,
+                                      (int32_t*)&pNode->paraPlan.para.localMergeRange.type));
+  TJSON_GET_OPTIONAL(jkPhysiPlanLocalMergeRangeVersion,
+                     tjsonGetUBigIntValue(pJson, jkPhysiPlanLocalMergeRangeVersion,
+                                          &pNode->paraPlan.para.localMergeRange.tableListVersion));
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiPlanLocalMergeRangeBegin)) {
+    if (pNode->paraPlan.para.localMergeRange.type == PARA_EXEC_TIME_RANGE) {
+      code = tjsonGetBigIntValue(pJson, jkPhysiPlanLocalMergeRangeBegin,
+                                 &pNode->paraPlan.para.localMergeRange.range.timeRange.begin);
+    } else {
+      code = tjsonGetIntValue(pJson, jkPhysiPlanLocalMergeRangeBegin,
+                              &pNode->paraPlan.para.localMergeRange.range.ordinal.begin);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiPlanLocalMergeRangeEnd)) {
+    if (pNode->paraPlan.para.localMergeRange.type == PARA_EXEC_TIME_RANGE) {
+      code = tjsonGetBigIntValue(pJson, jkPhysiPlanLocalMergeRangeEnd,
+                                 &pNode->paraPlan.para.localMergeRange.range.timeRange.endExclusive);
+    } else {
+      code = tjsonGetIntValue(pJson, jkPhysiPlanLocalMergeRangeEnd,
+                              &pNode->paraPlan.para.localMergeRange.range.ordinal.end);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiPlanParaOutputDimValid)) {
+    code = tjsonGetBoolValue(pJson, jkPhysiPlanParaOutputDimValid, &pNode->paraPlan.para.outputDimValid);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonGetIntValue(pJson, jkPhysiPlanParaOutputDimType,
+                              (int32_t*)&pNode->paraPlan.para.outputDim.type);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+      code = tjsonGetStringValue1(pJson, jkPhysiPlanParaOutputDimColumns, cols, sizeof(cols));
+      if (TSDB_CODE_SUCCESS == code) {
+        code = paraOutputDimFromStr(cols, &pNode->paraPlan.para.outputDim);
+      }
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiPlanParaParentSuggestValid)) {
+    code = tjsonGetBoolValue(pJson, jkPhysiPlanParaParentSuggestValid,
+                             &pNode->paraPlan.para.parentParaSuggestValid);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonGetIntValue(pJson, jkPhysiPlanParaParentSuggestType,
+                              (int32_t*)&pNode->paraPlan.para.parentParaSuggest.type);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+      code = tjsonGetStringValue1(pJson, jkPhysiPlanParaParentSuggestColumns, cols, sizeof(cols));
+      if (TSDB_CODE_SUCCESS == code) {
+        code = paraOutputDimFromStr(cols, &pNode->paraPlan.para.parentParaSuggest);
+      }
+    }
+  }
+  TJSON_GET_OPTIONAL(jkPhysiPlanParaIsRoot,
+                     tjsonGetBoolValue(pJson, jkPhysiPlanParaIsRoot, &pNode->paraPlan.para.isRoot));
+#undef TJSON_GET_OPTIONAL
 
   if (TSDB_CODE_SUCCESS == code &&
       ((pNode->pOutputDataBlockDesc &&
@@ -3546,6 +3895,10 @@ static const char* jkTableScanPhysiPlanSubtable = "Subtable";
 static const char* jkTableScanPhysiPlanAssignBlockUid = "AssignBlockUid";
 static const char* jkTableScanPhysiPlanIgnoreUpdate = "IgnoreUpdate";
 static const char* jkTableScanPhysiPlanFilesetDelimited = "FilesetDelimited";
+static const char* jkTableScanPhysiPlanTemporalCarry = "TemporalCarry";
+static const char* jkTableScanPhysiPlanTemporalWinExpand = "TemporalWinExpand";
+static const char* jkTableScanPhysiPlanTemporalWinBeginOffset = "TemporalWinBeginOffset";
+static const char* jkTableScanPhysiPlanTemporalWinEndOffset = "TemporalWinEndOffset";
 static const char* jkTableScanPhysiPlanNeedCountEmptyTable = "NeedCountEmptyTable";
 static const char* jkTableScanPhysiPlanParaTablesSort = "ParaTablesSort";
 static const char* jkTableScanPhysiPlanSmallDataTsSort = "SmallDataTsSort";
@@ -3677,6 +4030,18 @@ static int32_t physiTableScanNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkTableScanPhysiPlanFilesetDelimited, pNode->filesetDelimited);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkTableScanPhysiPlanTemporalCarry, pNode->temporalCarry);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkTableScanPhysiPlanTemporalWinExpand, pNode->temporalWinExpand);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanTemporalWinBeginOffset, pNode->temporalWinBeginOffset);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkTableScanPhysiPlanTemporalWinEndOffset, pNode->temporalWinEndOffset);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkTableScanPhysiPlanNeedCountEmptyTable, pNode->needCountEmptyTable);
@@ -3844,6 +4209,18 @@ static int32_t jsonToPhysiTableScanNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkTableScanPhysiPlanFilesetDelimited, &pNode->filesetDelimited);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkTableScanPhysiPlanTemporalCarry, &pNode->temporalCarry);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkTableScanPhysiPlanTemporalWinExpand, &pNode->temporalWinExpand);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBigIntValue(pJson, jkTableScanPhysiPlanTemporalWinBeginOffset, &pNode->temporalWinBeginOffset);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBigIntValue(pJson, jkTableScanPhysiPlanTemporalWinEndOffset, &pNode->temporalWinEndOffset);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkTableScanPhysiPlanNeedCountEmptyTable, &pNode->needCountEmptyTable);
@@ -4846,6 +5223,10 @@ static const char* jkJoinPhysiPlanRightOnCond = "RightOnCond";
 static const char* jkJoinPhysiPlanTimeRangeSKey = "TimeRangeSKey";
 static const char* jkJoinPhysiPlanTimeRangeEKey = "TimeRangeEKey";
 static const char* jkJoinPhysiPlanTimeRangeTarget = "TimeRangeTarget";
+static const char* jkJoinPhysiPlanCountOnly = "CountOnly";
+static const char* jkJoinPhysiPlanCountSlotId = "CountSlotId";
+static const char* jkJoinPhysiPlanCountTsSet = "CountTsSet";
+static const char* jkJoinPhysiPlanCountTsCounted = "CountTsCounted";
 
 static int32_t physiMergeJoinNodeToJson(const void* pObj, SJson* pJson) {
   const SSortMergeJoinPhysiNode* pNode = (const SSortMergeJoinPhysiNode*)pObj;
@@ -4910,6 +5291,12 @@ static int32_t physiMergeJoinNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkJoinPhysiPlanGroupJoin, pNode->grpJoin);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkJoinPhysiPlanCountOnly, pNode->countOnly);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkJoinPhysiPlanCountSlotId, pNode->countSlotId);
   }
 
   return code;
@@ -4982,6 +5369,14 @@ static int32_t jsonToPhysiMergeJoinNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkJoinPhysiPlanGroupJoin, &pNode->grpJoin);
   }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkJoinPhysiPlanCountOnly)) {
+    code = tjsonGetBoolValue(pJson, jkJoinPhysiPlanCountOnly, &pNode->countOnly);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkJoinPhysiPlanCountSlotId)) {
+    int64_t countSlotId = 0;
+    tjsonGetNumberValue(pJson, jkJoinPhysiPlanCountSlotId, countSlotId, code);
+    pNode->countSlotId = (int16_t)countSlotId;
+  }
 
   return code;
 }
@@ -5049,6 +5444,18 @@ static int32_t physiHashJoinNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkMultiGroupJoin, pNode->multiGroupJoin);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkJoinPhysiPlanCountOnly, pNode->countOnly);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkJoinPhysiPlanCountSlotId, pNode->countSlotId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkJoinPhysiPlanCountTsSet, pNode->countOnlyTsSet);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkJoinPhysiPlanCountTsCounted, pNode->countOnlyTsCounted);
   }
 
   return code;
@@ -5121,6 +5528,20 @@ static int32_t jsonToPhysiHashJoinNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkMultiGroupJoin, &pNode->multiGroupJoin);
   }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkJoinPhysiPlanCountOnly)) {
+    code = tjsonGetBoolValue(pJson, jkJoinPhysiPlanCountOnly, &pNode->countOnly);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkJoinPhysiPlanCountSlotId)) {
+    int64_t countSlotId = 0;
+    tjsonGetNumberValue(pJson, jkJoinPhysiPlanCountSlotId, countSlotId, code);
+    pNode->countSlotId = (int16_t)countSlotId;
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkJoinPhysiPlanCountTsSet)) {
+    code = tjsonGetBoolValue(pJson, jkJoinPhysiPlanCountTsSet, &pNode->countOnlyTsSet);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkJoinPhysiPlanCountTsCounted)) {
+    code = tjsonGetBoolValue(pJson, jkJoinPhysiPlanCountTsCounted, &pNode->countOnlyTsCounted);
+  }
 
   return code;
 }
@@ -5131,6 +5552,7 @@ static const char* jkAggPhysiPlanAggFuncs = "AggFuncs";
 static const char* jkAggPhysiPlanMergeDataBlock = "MergeDataBlock";
 static const char* jkAggPhysiPlanGroupKeyOptimized = "GroupKeyOptimized";
 static const char* jkAggPhysiPlanHasCountLikeFunc = "HasCountFunc";
+static const char* jkAggPhysiPlanPartialAgg = "PartialAgg";
 
 static int32_t physiAggNodeToJson(const void* pObj, SJson* pJson) {
   const SAggPhysiNode* pNode = (const SAggPhysiNode*)pObj;
@@ -5153,6 +5575,9 @@ static int32_t physiAggNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkAggPhysiPlanHasCountLikeFunc, pNode->hasCountLikeFunc);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkAggPhysiPlanPartialAgg, pNode->partialAgg);
   }
 
   return code;
@@ -5180,6 +5605,9 @@ static int32_t jsonToPhysiAggNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBoolValue(pJson, jkAggPhysiPlanHasCountLikeFunc, &pNode->hasCountLikeFunc);
   }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkAggPhysiPlanPartialAgg, &pNode->partialAgg);
+  }
 
   return code;
 }
@@ -5194,7 +5622,23 @@ static const char* jkExchangePhysiPlanDynTbname = "DynTbname";
 static const char* jkExchangePhysiPlanSingleChannel = "GrpSingleChannel";
 static const char* jkExchangePhysiPlanSingleSrc = "SingleSource";
 static const char* jkExchangePhysiPlanFastInterval = "FastInterval";
+static const char* jkExchangePhysiPlanParaEnabled = "ParaContractEnabled";
+static const char* jkExchangePhysiPlanParaForce = "ParaContractForce";
+static const char* jkExchangePhysiPlanParaInputType = "ParaContractInputType";
+static const char* jkExchangePhysiPlanParaInputMethod = "ParaContractInputMethod";
+static const char* jkExchangePhysiPlanParaMaxCount = "ParaContractMaxCount";
+static const char* jkExchangePhysiPlanParaAllowAdjust = "ParaContractAllowAdjust";
+static const char* jkExchangePhysiPlanParaForceDownstreamSameNode = "ParaContractForceDownstreamSameNode";
+static const char* jkExchangePhysiPlanParaOutputMode = "ParaContractOutputMode";
+static const char* jkExchangePhysiPlanParaFetchMode = "ParaContractFetchMode";
+static const char* jkExchangePhysiPlanOutputShardRequired = "OutputShardRequired";
+static const char* jkExchangePhysiPlanOutputShardCanKeepInput = "OutputShardCanKeepInput";
+static const char* jkExchangePhysiPlanOutputShardCanStaticRoute = "OutputShardCanStaticRoute";
+static const char* jkExchangePhysiPlanDynamicAdjustAllowed = "DynamicAdjustAllowed";
+static const char* jkExchangePhysiPlanFetchConcurrent = "ExchangeFetchConcurrent";
+static const char* jkExchangePhysiPlanFetchOrdered = "ExchangeFetchOrdered";
 static const char* jkExchangePhysiPlanLocalBlockExchange = "LocalBlockExchange";
+static const char* jkExchangePhysiPlanBroadcastSources = "BroadcastSources";
 
 static int32_t vgIdToJson(const void* pObj, SJson* pJson) {
   return tjsonAddIntegerToObject(pJson, jkExchangePhysiPlanChildrenVgId, *(const int32_t*)pObj);
@@ -5235,8 +5679,61 @@ static int32_t physiExchangeNodeToJson(const void* pObj, SJson* pJson) {
   if (TSDB_CODE_SUCCESS == code && pNode->fastInterval) {
     code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanFastInterval, true);
   }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanParaEnabled, pNode->paraContract.para.enabled);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanParaForce, pNode->paraContract.para.force);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkExchangePhysiPlanParaInputType, pNode->paraContract.para.inputType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkExchangePhysiPlanParaInputMethod, pNode->paraContract.para.inputMethod);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkExchangePhysiPlanParaMaxCount, pNode->paraContract.para.maxParaCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanParaAllowAdjust, pNode->paraContract.para.allowAdjust);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraContract.para.forceDownstreamSameNode) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanParaForceDownstreamSameNode,
+                                pNode->paraContract.para.forceDownstreamSameNode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkExchangePhysiPlanParaOutputMode, pNode->paraContract.para.outputMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkExchangePhysiPlanParaFetchMode, pNode->paraContract.para.fetchMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanOutputShardRequired, pNode->paraContract.outputShardRequired);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanOutputShardCanKeepInput,
+                                pNode->paraContract.outputShardCanKeepInput);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanOutputShardCanStaticRoute,
+                                pNode->paraContract.outputShardCanStaticRoute);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanDynamicAdjustAllowed,
+                                pNode->paraContract.dynamicAdjustAllowed);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanFetchConcurrent,
+                                pNode->paraContract.exchangeFetchConcurrent);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanFetchOrdered, pNode->paraContract.exchangeFetchOrdered);
+  }
   if (TSDB_CODE_SUCCESS == code && pNode->localBlockExchange) {
     code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanLocalBlockExchange, pNode->localBlockExchange);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->broadcastSources) {
+    code = tjsonAddBoolToObject(pJson, jkExchangePhysiPlanBroadcastSources, true);
   }
 
   return code;
@@ -5274,8 +5771,61 @@ static int32_t jsonToPhysiExchangeNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkExchangePhysiPlanFastInterval) != NULL) {
     code = tjsonGetBoolValue(pJson, jkExchangePhysiPlanFastInterval, &pNode->fastInterval);
   }
+#define TJSON_GET_EXCHANGE_OPTIONAL(_key, _expr) \
+  do { \
+    if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, (_key))) { \
+      code = (_expr); \
+    } \
+  } while (0)
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanParaEnabled,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanParaEnabled, &pNode->paraContract.para.enabled));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanParaForce,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanParaForce, &pNode->paraContract.para.force));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanParaInputType,
+                              tjsonGetIntValue(pJson, jkExchangePhysiPlanParaInputType,
+                                               (int32_t*)&pNode->paraContract.para.inputType));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanParaInputMethod,
+                              tjsonGetIntValue(pJson, jkExchangePhysiPlanParaInputMethod,
+                                               (int32_t*)&pNode->paraContract.para.inputMethod));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanParaMaxCount,
+                              tjsonGetIntValue(pJson, jkExchangePhysiPlanParaMaxCount,
+                                               &pNode->paraContract.para.maxParaCount));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanParaAllowAdjust,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanParaAllowAdjust,
+                                                &pNode->paraContract.para.allowAdjust));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanParaForceDownstreamSameNode,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanParaForceDownstreamSameNode,
+                                                &pNode->paraContract.para.forceDownstreamSameNode));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanParaOutputMode,
+                              tjsonGetIntValue(pJson, jkExchangePhysiPlanParaOutputMode,
+                                               (int32_t*)&pNode->paraContract.para.outputMode));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanParaFetchMode,
+                              tjsonGetIntValue(pJson, jkExchangePhysiPlanParaFetchMode,
+                                               (int32_t*)&pNode->paraContract.para.fetchMode));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanOutputShardRequired,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanOutputShardRequired,
+                                                &pNode->paraContract.outputShardRequired));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanOutputShardCanKeepInput,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanOutputShardCanKeepInput,
+                                                &pNode->paraContract.outputShardCanKeepInput));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanOutputShardCanStaticRoute,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanOutputShardCanStaticRoute,
+                                                &pNode->paraContract.outputShardCanStaticRoute));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanDynamicAdjustAllowed,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanDynamicAdjustAllowed,
+                                                &pNode->paraContract.dynamicAdjustAllowed));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanFetchConcurrent,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanFetchConcurrent,
+                                                &pNode->paraContract.exchangeFetchConcurrent));
+  TJSON_GET_EXCHANGE_OPTIONAL(jkExchangePhysiPlanFetchOrdered,
+                              tjsonGetBoolValue(pJson, jkExchangePhysiPlanFetchOrdered,
+                                                &pNode->paraContract.exchangeFetchOrdered));
+#undef TJSON_GET_EXCHANGE_OPTIONAL
   if (TSDB_CODE_SUCCESS == code && tjsonGetObjectItem(pJson, jkExchangePhysiPlanLocalBlockExchange) != NULL) {
     code = tjsonGetBoolValue(pJson, jkExchangePhysiPlanLocalBlockExchange, &pNode->localBlockExchange);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkExchangePhysiPlanBroadcastSources)) {
+    code = tjsonGetBoolValue(pJson, jkExchangePhysiPlanBroadcastSources, &pNode->broadcastSources);
   }
 
   return code;
@@ -5292,6 +5842,7 @@ static const char* jkMergePhysiPlanInputWithGroupId = "InputWithGroupId";
 static const char* jkMergePhysiPlanOuterGroupPhaseMode =
     "OuterGroupPhaseMode";
 static const char* jkMergePhysiPlanType = "Type";
+static const char* jkMergePhysiPlanLocalBlockExchange = "LocalBlockExchange";
 
 static int32_t physiMergeNodeToJson(const void* pObj, SJson* pJson) {
   const SMergePhysiNode* pNode = (const SMergePhysiNode*)pObj;
@@ -5328,6 +5879,9 @@ static int32_t physiMergeNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkMergePhysiPlanType, pNode->type);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->localBlockExchange) {
+    code = tjsonAddBoolToObject(pJson, jkMergePhysiPlanLocalBlockExchange, pNode->localBlockExchange);
   }
 
   return code;
@@ -5370,6 +5924,9 @@ static int32_t jsonToPhysiMergeNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetIntValue(pJson, jkMergePhysiPlanType, (int32_t*)&pNode->type);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkMergePhysiPlanLocalBlockExchange)) {
+    code = tjsonGetBoolValue(pJson, jkMergePhysiPlanLocalBlockExchange, &pNode->localBlockExchange);
   }
 
   return code;
@@ -6823,6 +7380,88 @@ static int32_t jsonToPhysiDispatchNode(const SJson* pJson, void* pObj) {
   return code;
 }
 
+static const char* jkPhysiSharderLocalBlockExchange = "LocalBlockExchange";
+static const char* jkPhysiSharderReplayOutput = "ReplayOutput";
+static const char* jkPhysiSharderDynamicSchema = "DynamicSchema";
+static const char* jkPhysiSharderOutputMode = "OutputMode";
+static const char* jkPhysiSharderOutputShardCount = "OutputShardCount";
+static const char* jkPhysiSharderInputShardCount = "InputShardCount";
+static const char* jkPhysiSharderGroupKeySlots = "GroupKeySlots";
+
+static int32_t physiSharderGroupKeySlotToJson(const void* pObj, SJson* pJson) {
+  return tjsonAddIntegerToObject(pJson, "SlotId", *(const int16_t*)pObj);
+}
+
+static int32_t jsonToPhysiSharderGroupKeySlot(const SJson* pJson, void* pObj) {
+  return tjsonGetSmallIntValue(pJson, "SlotId", pObj);
+}
+
+static int32_t physiSharderNodeToJson(const void* pObj, SJson* pJson) {
+  const SDataSharderNode* pNode = (const SDataSharderNode*)pObj;
+
+  int32_t code = physicDataSinkNodeToJson(pObj, pJson);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiSharderLocalBlockExchange, pNode->localBlockExchange);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->replayOutput) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiSharderReplayOutput, true);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkPhysiSharderDynamicSchema, pNode->dynamicSchema);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiSharderOutputMode, pNode->outputMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiSharderOutputShardCount, pNode->outputShardCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkPhysiSharderInputShardCount, pNode->inputShardCount);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pNode->pGroupKeySlots) {
+    code = tjsonAddTArray(pJson, jkPhysiSharderGroupKeySlots, physiSharderGroupKeySlotToJson,
+                          pNode->pGroupKeySlots);
+  }
+  return code;
+}
+
+static int32_t jsonToPhysiSharderNode(const SJson* pJson, void* pObj) {
+  SDataSharderNode* pNode = (SDataSharderNode*)pObj;
+
+  int32_t code = jsonToPhysicDataSinkNode(pJson, pObj);
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiSharderLocalBlockExchange)) {
+    code = tjsonGetBoolValue(pJson, jkPhysiSharderLocalBlockExchange, &pNode->localBlockExchange);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiSharderReplayOutput)) {
+    code = tjsonGetBoolValue(pJson, jkPhysiSharderReplayOutput, &pNode->replayOutput);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiSharderDynamicSchema)) {
+    code = tjsonGetBoolValue(pJson, jkPhysiSharderDynamicSchema, &pNode->dynamicSchema);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiSharderOutputMode)) {
+    int32_t mode = OUTPUT_SHARD_NONE;
+    code = tjsonGetIntValue(pJson, jkPhysiSharderOutputMode, &mode);
+    if (TSDB_CODE_SUCCESS == code && (mode < OUTPUT_SHARD_NONE || mode > OUTPUT_SHARD_ROUND_ROBIN)) {
+      nodesError("invalid sharder output mode:%d", mode);
+      code = TSDB_CODE_INVALID_JSON_FORMAT;
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      pNode->outputMode = (EOutputShardMode)mode;
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiSharderOutputShardCount)) {
+    code = tjsonGetIntValue(pJson, jkPhysiSharderOutputShardCount, &pNode->outputShardCount);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiSharderInputShardCount)) {
+    code = tjsonGetIntValue(pJson, jkPhysiSharderInputShardCount, &pNode->inputShardCount);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPhysiSharderGroupKeySlots)) {
+    code = tjsonToTArray(pJson, jkPhysiSharderGroupKeySlots, jsonToPhysiSharderGroupKeySlot,
+                         &pNode->pGroupKeySlots, sizeof(int16_t));
+  }
+  return code;
+}
+
 static const char* jkQueryInsertPhysiPlanInsertCols = "InsertCols";
 static const char* jkQueryInsertPhysiPlanStableId = "StableId";
 static const char* jkQueryInsertPhysiPlanTableId = "TableId";
@@ -7517,6 +8156,282 @@ static const char* jkSubplanInheritedMultiGroupJoin = "InheritedMultiGroupJoin";
 static const char* jkSubplanLocalBlockExchange = "LocalBlockExchange";
 static const char* jkSubplanExecOnChildNode = "ExecOnChildNode";
 static const char* jkSubplanUserAppId = "UserAppId";
+static const char* jkSubplanParaExec = "ParaExecution";
+static const char* jkSubplanParaEnabled = "Enabled";
+static const char* jkSubplanParaForce = "Force";
+static const char* jkSubplanParaInputType = "InputType";
+static const char* jkSubplanParaInputMethod = "InputMethod";
+static const char* jkSubplanParaMaxCount = "MaxCount";
+static const char* jkSubplanParaServerSelectDimension = "ServerSelectDimension";
+static const char* jkSubplanParaServerSelectOutputMode = "ServerSelectOutputMode";
+static const char* jkSubplanParaAllowAdjust = "AllowAdjust";
+static const char* jkSubplanParaForceDownstreamSameNode = "ForceDownstreamSameNode";
+static const char* jkSubplanParaOutputMode = "OutputMode";
+static const char* jkSubplanParaFetchMode = "FetchMode";
+static const char* jkSubplanParaLocalMergeScope = "LocalMergeScope";
+static const char* jkSubplanParaLocalMergeRole = "LocalMergeRole";
+static const char* jkSubplanParaLocalMergeFunctionId = "LocalMergeFunctionId";
+static const char* jkSubplanParaLocalMergeReducerId = "LocalMergeReducerId";
+static const char* jkSubplanParaLocalMergeRangeType = "LocalMergeRangeType";
+static const char* jkSubplanParaLocalMergeRangeVersion = "LocalMergeRangeVersion";
+static const char* jkSubplanParaLocalMergeRangeBegin = "LocalMergeRangeBegin";
+static const char* jkSubplanParaLocalMergeRangeEnd = "LocalMergeRangeEnd";
+static const char* jkSubplanParaGroupKeySlots = "GroupKeySlots";
+static const char* jkSubplanParaSelfOutputValid = "SelfOutputValid";
+static const char* jkSubplanParaSelfOutputMode = "SelfOutputMode";
+static const char* jkSubplanParaSelfOutputShardCount = "SelfOutputShardCount";
+static const char* jkSubplanParaDurationDimension = "DurationDimension";
+static const char* jkSubplanParaFileSetDimension = "FileSetDimension";
+static const char* jkSubplanParaFileDurationMs = "FileDurationMs";
+static const char* jkSubplanParaOutputDimValid = "OutputDimValid";
+static const char* jkSubplanParaOutputDimType = "OutputDimType";
+static const char* jkSubplanParaOutputDimColumns = "OutputDimColumns";
+static const char* jkSubplanParaParentSuggestValid = "ParentSuggestValid";
+static const char* jkSubplanParaParentSuggestType = "ParentSuggestType";
+static const char* jkSubplanParaParentSuggestColumns = "ParentSuggestColumns";
+static const char* jkSubplanParaIsRoot = "IsRoot";
+static const char* jkSubplanParaReplayOutput = "ReplayOutput";
+static const char* jkSubplanParaDurationTimeSplit = "DurationTimeSplit";
+
+
+
+static int32_t paraGroupKeySlotToJson(const void* pObj, SJson* pJson) {
+  const int16_t* pSlotId = pObj;
+  return tjsonAddIntegerToObject(pJson, "SlotId", *pSlotId);
+}
+
+static int32_t jsonToParaGroupKeySlot(const SJson* pJson, void* pObj) {
+  return tjsonGetSmallIntValue(pJson, "SlotId", pObj);
+}
+
+static void paraOutputDimColumnsToStr(const SOutputDimSuggest* pDim, char* buf, size_t cap) {
+  size_t off = 0;
+  if (buf == NULL || cap == 0) return;
+  buf[0] = '\0';
+  for (int32_t i = 0; i < pDim->numColumns && i < PARA_OUTPUT_DIM_MAX_COLUMNS; ++i) {
+    int32_t n = snprintf(buf + off, cap - off, i == 0 ? "%d" : ",%d", (int)pDim->columns[i]);
+    if (n < 0 || (size_t)n >= cap - off) {
+      buf[cap - 1] = '\0';
+      return;
+    }
+    off += (size_t)n;
+  }
+}
+
+static int32_t paraOutputDimFromStr(const char* str, SOutputDimSuggest* pDim) {
+  pDim->numColumns = 0;
+  if (str == NULL || str[0] == '\0') return TSDB_CODE_SUCCESS;
+  const char* p = str;
+  while (*p != '\0' && pDim->numColumns < PARA_OUTPUT_DIM_MAX_COLUMNS) {
+    char* end = NULL;
+    int64_t v = taosStr2Int64(p, &end, 10);
+    if (end == p) return TSDB_CODE_INVALID_PARA;
+    pDim->columns[pDim->numColumns++] = (int16_t)v;
+    if (*end == ',') {
+      p = end + 1;
+    } else if (*end == '\0') {
+      break;
+    } else {
+      return TSDB_CODE_INVALID_PARA;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t paraExecDescToJson(const void* pObj, SJson* pJson) {
+  const SParaExecDesc* pPara = (const SParaExecDesc*)pObj;
+  int32_t code = tjsonAddBoolToObject(pJson, jkSubplanParaEnabled, pPara->enabled);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddBoolToObject(pJson, jkSubplanParaForce, pPara->force);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaInputType, pPara->inputType);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaInputMethod, pPara->inputMethod);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaMaxCount, pPara->maxParaCount);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaServerSelectDimension, pPara->serverSelectDimension);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaServerSelectOutputMode, pPara->serverSelectOutputMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddBoolToObject(pJson, jkSubplanParaAllowAdjust, pPara->allowAdjust);
+  if (TSDB_CODE_SUCCESS == code && pPara->forceDownstreamSameNode) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaForceDownstreamSameNode, pPara->forceDownstreamSameNode);
+  }
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaOutputMode, pPara->outputMode);
+  if (TSDB_CODE_SUCCESS == code && pPara->selfOutputValid) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaSelfOutputValid, pPara->selfOutputValid);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddIntegerToObject(pJson, jkSubplanParaSelfOutputMode, pPara->selfOutputMode);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddIntegerToObject(pJson, jkSubplanParaSelfOutputShardCount, pPara->selfOutputShardCount);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->durationDimension) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaDurationDimension, pPara->durationDimension);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonAddIntegerToObject(pJson, jkSubplanParaFileDurationMs, pPara->fileDurationMs);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->fileSetDimension) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaFileSetDimension, pPara->fileSetDimension);
+  }
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaFetchMode, pPara->fetchMode);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeScope, pPara->localMergeScope);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeRole, pPara->localMergeRole);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeFunctionId, pPara->localMergeFunctionId);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeReducerId, pPara->localMergeReducerId);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeRangeType, pPara->localMergeRange.type);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeRangeVersion, pPara->localMergeRange.tableListVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (PARA_EXEC_TIME_RANGE == pPara->localMergeRange.type) {
+      code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeRangeBegin,
+                                     pPara->localMergeRange.range.timeRange.begin);
+    } else {
+      code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeRangeBegin,
+                                     pPara->localMergeRange.range.ordinal.begin);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (PARA_EXEC_TIME_RANGE == pPara->localMergeRange.type) {
+      code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeRangeEnd,
+                                     pPara->localMergeRange.range.timeRange.endExclusive);
+    } else {
+      code = tjsonAddIntegerToObject(pJson, jkSubplanParaLocalMergeRangeEnd,
+                                     pPara->localMergeRange.range.ordinal.end);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pPara->pGroupKeySlots) {
+    code = tjsonAddTArray(pJson, jkSubplanParaGroupKeySlots, paraGroupKeySlotToJson, pPara->pGroupKeySlots);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->outputDimValid) {
+    char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+    paraOutputDimColumnsToStr(&pPara->outputDim, cols, sizeof(cols));
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaOutputDimValid, true);
+    if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaOutputDimType, pPara->outputDim.type);
+    if (TSDB_CODE_SUCCESS == code) code = tjsonAddStringToObject(pJson, jkSubplanParaOutputDimColumns, cols);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->parentParaSuggestValid) {
+    char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+    paraOutputDimColumnsToStr(&pPara->parentParaSuggest, cols, sizeof(cols));
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaParentSuggestValid, true);
+    if (TSDB_CODE_SUCCESS == code) code = tjsonAddIntegerToObject(pJson, jkSubplanParaParentSuggestType, pPara->parentParaSuggest.type);
+    if (TSDB_CODE_SUCCESS == code) code = tjsonAddStringToObject(pJson, jkSubplanParaParentSuggestColumns, cols);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->isRoot) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaIsRoot, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->replayOutput) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaReplayOutput, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->durationTimeSplit) {
+    code = tjsonAddBoolToObject(pJson, jkSubplanParaDurationTimeSplit, true);
+  }
+  return code;
+}
+
+static int32_t jsonToParaExecDesc(const SJson* pJson, void* pObj) {
+  SParaExecDesc* pPara = (SParaExecDesc*)pObj;
+  int32_t code = tjsonGetBoolValue(pJson, jkSubplanParaEnabled, &pPara->enabled);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetBoolValue(pJson, jkSubplanParaForce, &pPara->force);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetIntValue(pJson, jkSubplanParaInputType, (int32_t*)&pPara->inputType);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetIntValue(pJson, jkSubplanParaInputMethod, (int32_t*)&pPara->inputMethod);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetIntValue(pJson, jkSubplanParaMaxCount, &pPara->maxParaCount);
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaServerSelectDimension)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaServerSelectDimension, &pPara->serverSelectDimension);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaServerSelectOutputMode)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaServerSelectOutputMode, &pPara->serverSelectOutputMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetBoolValue(pJson, jkSubplanParaAllowAdjust, &pPara->allowAdjust);
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaForceDownstreamSameNode)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaForceDownstreamSameNode, &pPara->forceDownstreamSameNode);
+  }
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetIntValue(pJson, jkSubplanParaOutputMode, (int32_t*)&pPara->outputMode);
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaSelfOutputValid)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaSelfOutputValid, &pPara->selfOutputValid);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonGetIntValue(pJson, jkSubplanParaSelfOutputMode, (int32_t*)&pPara->selfOutputMode);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonGetIntValue(pJson, jkSubplanParaSelfOutputShardCount, &pPara->selfOutputShardCount);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaDurationDimension)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaDurationDimension, &pPara->durationDimension);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonGetBigIntValue(pJson, jkSubplanParaFileDurationMs, &pPara->fileDurationMs);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaFileSetDimension)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaFileSetDimension, &pPara->fileSetDimension);
+  }
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetIntValue(pJson, jkSubplanParaFetchMode, (int32_t*)&pPara->fetchMode);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetIntValue(pJson, jkSubplanParaLocalMergeScope, (int32_t*)&pPara->localMergeScope);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetIntValue(pJson, jkSubplanParaLocalMergeRole, (int32_t*)&pPara->localMergeRole);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetIntValue(pJson, jkSubplanParaLocalMergeFunctionId, &pPara->localMergeFunctionId);
+  if (TSDB_CODE_SUCCESS == code) code = tjsonGetIntValue(pJson, jkSubplanParaLocalMergeReducerId, &pPara->localMergeReducerId);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetIntValue(pJson, jkSubplanParaLocalMergeRangeType, (int32_t*)&pPara->localMergeRange.type);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetUBigIntValue(pJson, jkSubplanParaLocalMergeRangeVersion, &pPara->localMergeRange.tableListVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (PARA_EXEC_TIME_RANGE == pPara->localMergeRange.type) {
+      code = tjsonGetBigIntValue(pJson, jkSubplanParaLocalMergeRangeBegin,
+                                 &pPara->localMergeRange.range.timeRange.begin);
+    } else {
+      code = tjsonGetIntValue(pJson, jkSubplanParaLocalMergeRangeBegin,
+                              &pPara->localMergeRange.range.ordinal.begin);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (PARA_EXEC_TIME_RANGE == pPara->localMergeRange.type) {
+      code = tjsonGetBigIntValue(pJson, jkSubplanParaLocalMergeRangeEnd,
+                                 &pPara->localMergeRange.range.timeRange.endExclusive);
+    } else {
+      code = tjsonGetIntValue(pJson, jkSubplanParaLocalMergeRangeEnd,
+                              &pPara->localMergeRange.range.ordinal.end);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaGroupKeySlots)) {
+    code = tjsonToTArray(pJson, jkSubplanParaGroupKeySlots, jsonToParaGroupKeySlot, &pPara->pGroupKeySlots,
+                         sizeof(int16_t));
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaOutputDimValid)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaOutputDimValid, &pPara->outputDimValid);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonGetIntValue(pJson, jkSubplanParaOutputDimType, (int32_t*)&pPara->outputDim.type);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+      code = tjsonGetStringValue1(pJson, jkSubplanParaOutputDimColumns, cols, sizeof(cols));
+      if (TSDB_CODE_SUCCESS == code) code = paraOutputDimFromStr(cols, &pPara->outputDim);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaParentSuggestValid)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaParentSuggestValid, &pPara->parentParaSuggestValid);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tjsonGetIntValue(pJson, jkSubplanParaParentSuggestType, (int32_t*)&pPara->parentParaSuggest.type);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+      code = tjsonGetStringValue1(pJson, jkSubplanParaParentSuggestColumns, cols, sizeof(cols));
+      if (TSDB_CODE_SUCCESS == code) code = paraOutputDimFromStr(cols, &pPara->parentParaSuggest);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaIsRoot)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaIsRoot, &pPara->isRoot);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaReplayOutput)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaReplayOutput, &pPara->replayOutput);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaDurationTimeSplit)) {
+    code = tjsonGetBoolValue(pJson, jkSubplanParaDurationTimeSplit, &pPara->durationTimeSplit);
+  }
+  return code;
+}
 
 static int32_t subqueryDependencyToJson(const void* pObj, SJson* pJson) {
   return tjsonAddIntegerToObject(pJson, "SubqueryId", *(const int32_t*)pObj);
@@ -7568,6 +8483,9 @@ static int32_t subplanToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddObject(pJson, jkSubplanTagIndexCond, nodeToJson, pNode->pTagIndexCond);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddObject(pJson, jkSubplanParaExec, paraExecDescToJson, &pNode->para);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddObject(pJson, jkSubplanVTables, vtablesHashToJson, pNode->pVTables);
@@ -7773,6 +8691,9 @@ static int32_t jsonToSubplan(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeObject(pJson, jkSubplanTagIndexCond, (SNode**)&pNode->pTagIndexCond);
   }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkSubplanParaExec)) {
+    code = tjsonToObject(pJson, jkSubplanParaExec, jsonToParaExecDesc, &pNode->para);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonToObject(pJson, jkSubplanVTables, jsonToVtablesHash, &pNode->pVTables);
   }
@@ -7904,6 +8825,7 @@ static const char* jkPlanExplainVerbose = "ExplainVerbose";
 static const char* jkPlanExplainRatio = "ExplainRatio";
 static const char* jkPlanHasFederatedScan = "HasFederatedScan";
 static const char* jkPlanHasScan = "HasScan";
+static const char* jkPlanParaExecution = "ParaExecution";
 
 static int32_t subplanLevelsToJson(const SQueryPlan* pPlan, SJson* pJson) {
   SJson* pJsonLevels = tjsonAddArrayToObject(pJson, jkPlanSubplanLevels);
@@ -8036,6 +8958,9 @@ static int32_t extendedPlanToJson(const SQueryPlan* pPlan, SJson* pJson) {
   NODES_ERR_JRET(tjsonAddDoubleToObject(pJson, jkPlanExplainRatio, pPlan->explainInfo.ratio));
   NODES_ERR_JRET(tjsonAddBoolToObject(pJson, jkPlanHasFederatedScan, pPlan->hasFederatedScan));
   NODES_ERR_JRET(tjsonAddBoolToObject(pJson, jkPlanHasScan, pPlan->hasScan));
+  if (pPlan->paraExecution) {
+    NODES_ERR_JRET(tjsonAddBoolToObject(pJson, jkPlanParaExecution, true));
+  }
   NODES_ERR_JRET(subplanLevelsToJson(pPlan, pJson));
   NODES_ERR_JRET(subplanLinksToJson(pPlan, pJson));
 
@@ -8070,6 +8995,10 @@ static int32_t planToJsonImpl(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code && !extended) {
     code = tjsonAddObject(pJson, jkPlanSubplans, nodeToJson, nodesListGetNode(pNode->pSubplans, 0));
+  }
+  /* Written only when set: an existing serial plan keeps its exact legacy JSON shape. */
+  if (TSDB_CODE_SUCCESS == code && !extended && pNode->paraExecution) {
+    code = tjsonAddBoolToObject(pJson, jkPlanParaExecution, true);
   }
   if (TSDB_CODE_SUCCESS == code && pNode->pChildren) {
     code = tjsonAddIntegerToObject(pJson, jkPlanSubQueriesNum, pNode->pChildren->length);
@@ -8334,6 +9263,9 @@ static int32_t jsonToPlan(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPlanHasScan)) {
     code = tjsonGetBoolValue(pJson, jkPlanHasScan, &pNode->hasScan);
   }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkPlanParaExecution)) {
+    code = tjsonGetBoolValue(pJson, jkPlanParaExecution, &pNode->paraExecution);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     const char* pSql = tjsonGetStringPointer(pJson, jkPlanSubSql);
     if (NULL != pSql) {
@@ -8356,9 +9288,13 @@ static int32_t jsonToPlan(const SJson* pJson, void* pObj) {
     code = jsonToNodeList(pJson, jkPlanSubplanLevels, &pNode->pSubplans);
   }
   if (TSDB_CODE_SUCCESS == code && hasSubplanLevels) {
+    code = nodesGetLocalSubplanNum(pNode, &pNode->numOfSubplans);
+  }
+  if (TSDB_CODE_SUCCESS == code && hasSubplanLevels) {
     code = hasSubplanLinks ? restoreSubplanLinks(pJson, pNode) : rebuildSubplanRelations(pNode);
   }
   if (TSDB_CODE_SUCCESS == code && !hasSubplanLevels) {
+    pNode->numOfSubplans = 0;
     code = jsonToNodeObject(pJson, jkPlanSubplans, (SNode**)&pTopSubplan);
   }
   if (!hasSubplanLevels &&
@@ -8430,21 +9366,6 @@ static int32_t jsonToPlan(const SJson* pJson, void* pObj) {
     pTopSubplan->pNodeList = NULL;
     nodesDestroyNode((SNode*)pTopSubplan);
   }
-  if (TSDB_CODE_SUCCESS == code) {
-    int32_t actualNumOfSubplans = 0;
-    SNode* pLevel = NULL;
-    FOREACH(pLevel, pNode->pSubplans) {
-      if (nodeType(pLevel) == QUERY_NODE_NODE_LIST) {
-        actualNumOfSubplans += LIST_LENGTH(((SNodeListNode*)pLevel)->pNodeList);
-      }
-    }
-    pNode->numOfSubplans = actualNumOfSubplans;
-    if (numOfSubplan != actualNumOfSubplans) {
-      code = TSDB_CODE_PLAN_INTERNAL_ERROR;
-      nodesError("%s toNode error numOfSubplan %d != %d", nodesNodeName(pNode->type), numOfSubplan,
-                 actualNumOfSubplans);
-    }
-  }
   int32_t numOfSubQueries = 0;
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetIntValue(pJson, jkPlanSubQueriesNum, &numOfSubQueries);
@@ -8471,6 +9392,20 @@ static int32_t jsonToPlan(const SJson* pJson, void* pObj) {
       code = nodesListMakeStrictAppend(&pNode->pChildren, pPlan);
       if (code) {
         break;
+      }
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    int32_t localNumOfSubplans = pNode->numOfSubplans;
+    int32_t actualNumOfSubplans = 0;
+    code = nodesGetTotalSubplanNum(pNode, &actualNumOfSubplans);
+    if (TSDB_CODE_SUCCESS == code) {
+      pNode->numOfSubplans = numOfSubplan;
+      if (numOfSubplan != localNumOfSubplans && numOfSubplan != actualNumOfSubplans) {
+        code = TSDB_CODE_PLAN_INTERNAL_ERROR;
+        nodesError("%s toNode error numOfSubplan %d != local %d or total %d",
+                   nodesNodeName(pNode->type), numOfSubplan, localNumOfSubplans,
+                   actualNumOfSubplans);
       }
     }
   }
@@ -10977,8 +11912,20 @@ static const char* jkDownstreamSourceSeriousId = "SeriousId";
 static const char* jkDownstreamSourceExecId = "ExecId";
 static const char* jkDownstreamSourceFetchMsgType = "FetchMsgType";
 static const char* jkDownstreamSourceProducerQueryId = "ProducerQueryId";
+static const char* jkDownstreamSourceOutputShardId = "OutputShardId";
+static const char* jkDownstreamSourceExchangeId = "ExchangeId";
+static const char* jkDownstreamSourceOutputShardVersion = "OutputShardVersion";
+static const char* jkDownstreamSourceRouteId = "RouteId";
+static const char* jkDownstreamSourceRouteVersion = "RouteVersion";
+static const char* jkDownstreamSourceRangeType = "SourceRangeType";
+static const char* jkDownstreamSourceRangeTableListVersion = "SourceRangeTableListVersion";
+static const char* jkDownstreamSourceRangeOrdinalBegin = "SourceRangeOrdinalBegin";
+static const char* jkDownstreamSourceRangeOrdinalEnd = "SourceRangeOrdinalEnd";
+static const char* jkDownstreamSourceRangeTimeBegin = "SourceRangeTimeBegin";
+static const char* jkDownstreamSourceRangeTimeEnd = "SourceRangeTimeEnd";
 static const char* jkDownstreamSourceLocalExec = "LocalExec";
 static const char* jkDownstreamSourceFollowerRead = "AllowFollowerRead";
+static const char* jkDownstreamSourceBlockHandoff = "BlockHandoff";
 
 static int32_t downstreamSourceNodeToJson(const void* pObj, SJson* pJson) {
   const SDownstreamSourceNode* pNode = (const SDownstreamSourceNode*)pObj;
@@ -11003,10 +11950,53 @@ static int32_t downstreamSourceNodeToJson(const void* pObj, SJson* pJson) {
     code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceProducerQueryId, pNode->producerQueryId);
   }
   if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceOutputShardId, pNode->outputShardId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceExchangeId, pNode->exchangeId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceOutputShardVersion, pNode->outputShardVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceRouteId, pNode->routeId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceRouteVersion, pNode->routeVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceRangeType, pNode->sourceRange.type);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceRangeTableListVersion,
+                                   pNode->sourceRange.tableListVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code &&
+      (pNode->sourceRange.type == PARA_EXEC_TABLE || pNode->sourceRange.type == PARA_EXEC_GROUP)) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceRangeOrdinalBegin,
+                                   pNode->sourceRange.range.ordinal.begin);
+  }
+  if (TSDB_CODE_SUCCESS == code &&
+      (pNode->sourceRange.type == PARA_EXEC_TABLE || pNode->sourceRange.type == PARA_EXEC_GROUP)) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceRangeOrdinalEnd,
+                                   pNode->sourceRange.range.ordinal.end);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->sourceRange.type == PARA_EXEC_TIME_RANGE) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceRangeTimeBegin,
+                                   pNode->sourceRange.range.timeRange.begin);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->sourceRange.type == PARA_EXEC_TIME_RANGE) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceRangeTimeEnd,
+                                   pNode->sourceRange.range.timeRange.endExclusive);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkDownstreamSourceLocalExec, pNode->localExec);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddBoolToObject(pJson, jkDownstreamSourceFollowerRead, pNode->allowFollowerRead);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkDownstreamSourceBlockHandoff, pNode->blockHandoff);
   }
 
   return code;
@@ -11014,6 +12004,7 @@ static int32_t downstreamSourceNodeToJson(const void* pObj, SJson* pJson) {
 
 static int32_t jsonToDownstreamSourceNode(const SJson* pJson, void* pObj) {
   SDownstreamSourceNode* pNode = (SDownstreamSourceNode*)pObj;
+  int32_t                rangeType = 0;
 
   int32_t code = tjsonToObject(pJson, jkDownstreamSourceAddr, jsonToQueryNodeAddr, &pNode->addr);
   if (TSDB_CODE_SUCCESS == code) {
@@ -11034,11 +12025,59 @@ static int32_t jsonToDownstreamSourceNode(const SJson* pJson, void* pObj) {
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkDownstreamSourceProducerQueryId)) {
     code = tjsonGetUBigIntValue(pJson, jkDownstreamSourceProducerQueryId, &pNode->producerQueryId);
   }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetIntValue(pJson, jkDownstreamSourceOutputShardId, &pNode->outputShardId) !=
+                                       TSDB_CODE_SUCCESS) {
+    pNode->outputShardId = 0;
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkDownstreamSourceExchangeId)) {
+    code = tjsonGetUBigIntValue(pJson, jkDownstreamSourceExchangeId, &pNode->exchangeId);
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetUBigIntValue(pJson, jkDownstreamSourceOutputShardVersion,
+                                                         &pNode->outputShardVersion) != TSDB_CODE_SUCCESS) {
+    pNode->outputShardVersion = 0;
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetIntValue(pJson, jkDownstreamSourceRouteId, &pNode->routeId) !=
+                                      TSDB_CODE_SUCCESS) {
+    pNode->routeId = 0;
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetUBigIntValue(pJson, jkDownstreamSourceRouteVersion,
+                                                         &pNode->routeVersion) != TSDB_CODE_SUCCESS) {
+    pNode->routeVersion = 0;
+  }
+  if (TSDB_CODE_SUCCESS == code && tjsonGetIntValue(pJson, jkDownstreamSourceRangeType, &rangeType) ==
+                                      TSDB_CODE_SUCCESS) {
+    pNode->sourceRange.type = rangeType;
+    code = tjsonGetUBigIntValue(pJson, jkDownstreamSourceRangeTableListVersion,
+                                &pNode->sourceRange.tableListVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code &&
+      (pNode->sourceRange.type == PARA_EXEC_TABLE || pNode->sourceRange.type == PARA_EXEC_GROUP)) {
+    code = tjsonGetIntValue(pJson, jkDownstreamSourceRangeOrdinalBegin, &pNode->sourceRange.range.ordinal.begin);
+  }
+  if (TSDB_CODE_SUCCESS == code &&
+      (pNode->sourceRange.type == PARA_EXEC_TABLE || pNode->sourceRange.type == PARA_EXEC_GROUP)) {
+    code = tjsonGetIntValue(pJson, jkDownstreamSourceRangeOrdinalEnd, &pNode->sourceRange.range.ordinal.end);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->sourceRange.type == PARA_EXEC_TIME_RANGE) {
+    code = tjsonGetBigIntValue(pJson, jkDownstreamSourceRangeTimeBegin,
+                               &pNode->sourceRange.range.timeRange.begin);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->sourceRange.type == PARA_EXEC_TIME_RANGE) {
+    code = tjsonGetBigIntValue(pJson, jkDownstreamSourceRangeTimeEnd,
+                               &pNode->sourceRange.range.timeRange.endExclusive);
+  }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkDownstreamSourceLocalExec)) {
     code = tjsonGetBoolValue(pJson, jkDownstreamSourceLocalExec, &pNode->localExec);
   }
   if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkDownstreamSourceFollowerRead)) {
     code = tjsonGetBoolValue(pJson, jkDownstreamSourceFollowerRead, &pNode->allowFollowerRead);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkDownstreamSourceBlockHandoff)) {
+    code = tjsonGetIntValue(pJson, jkDownstreamSourceBlockHandoff, (int32_t*)&pNode->blockHandoff);
+  } else if (TSDB_CODE_SUCCESS == code) {
+    // Same backward compatibility as the physical node decoder above: a source serialized by a
+    // release that predates block handoff was always consumed by copying the block.
+    pNode->blockHandoff = BLOCK_HANDOFF_COPY;
   }
   return code;
 }
@@ -16003,6 +17042,8 @@ static int32_t specificNodeToJson(const void* pObj, SJson* pJson) {
       return physiRowsetSourceNodeToJson(pObj, pJson);
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       return physiDispatchNodeToJson(pObj, pJson);
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER:
+      return physiSharderNodeToJson(pObj, pJson);
     case QUERY_NODE_PHYSICAL_PLAN_INSERT:
       break;
     case QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT:
@@ -16564,6 +17605,8 @@ static int32_t jsonToSpecificNode(const SJson* pJson, void* pObj) {
       return jsonToPhysiRowsetSourceNode(pJson, pObj);
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       return jsonToPhysiDispatchNode(pJson, pObj);
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER:
+      return jsonToPhysiSharderNode(pJson, pObj);
     case QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT:
       return jsonToPhysiQueryInsertNode(pJson, pObj);
     case QUERY_NODE_PHYSICAL_PLAN_DELETE:

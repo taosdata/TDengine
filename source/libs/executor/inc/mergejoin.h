@@ -153,7 +153,10 @@ typedef struct SMJoinTableCtx {
   int32_t            blkRowIdx;
 
   // merge join
-  
+
+  // Pure count mode: row appends only advance info.rows (no column data is written).
+  bool               countRowOnly;
+
   int64_t            grpTotalRows;
   int32_t            grpIdx;
   bool               noKeepEqGrpRows;
@@ -371,6 +374,13 @@ typedef struct SMJoinOperatorInfo {
 #if defined(BUILD_TEST)
   bool              testMatchSelected;
 #endif
+  // Count-only join: publish one BIGINT row holding the joined row count.
+  bool              countOnly;
+  bool              countRowOnly;
+  bool              keyOnlyInner;
+  int16_t           countSlotId;
+  int64_t           countRows;
+  SSDataBlock*      pCountBlk;
 } SMJoinOperatorInfo;
 
 #define MJOIN_DS_REQ_INIT(_pOp) ((_pOp)->pOperatorGetParam && ((SSortMergeJoinOperatorParam*)(_pOp)->pOperatorGetParam->value)->initDownstream)

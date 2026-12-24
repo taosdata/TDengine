@@ -1547,6 +1547,136 @@ static int32_t sclIntegerArithOp(int64_t left, int64_t right, bool leftUnsigned,
   }
 }
 
+static bool vectorMathIntegerFast(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord,
+                                  EOperatorType opType) {
+  SColumnInfoData *pOutCol = pOut->columnData;
+  SColumnInfoData *pLeftCol = pLeft->columnData;
+  SColumnInfoData *pRightCol = pRight->columnData;
+  if (pOutCol->info.type != TSDB_DATA_TYPE_BIGINT || pOutCol->pData == NULL) {
+    return false;
+  }
+  if (IS_UNSIGNED_NUMERIC_TYPE(pLeftCol->info.type) || IS_UNSIGNED_NUMERIC_TYPE(pRightCol->info.type)) {
+    return false;
+  }
+  int32_t lt = pLeftCol->info.type;
+  int32_t rt = pRightCol->info.type;
+  if ((lt != TSDB_DATA_TYPE_INT && lt != TSDB_DATA_TYPE_BIGINT) ||
+      (rt != TSDB_DATA_TYPE_INT && rt != TSDB_DATA_TYPE_BIGINT)) {
+    return false;
+  }
+  if (pRight->numOfRows != 1 || pLeft->numOfRows <= 0) {
+    return false;
+  }
+  if (lt == TSDB_DATA_TYPE_BIGINT && OP_TYPE_REM != opType) {
+    return false;
+  }
+  if (OP_TYPE_REM != opType && OP_TYPE_MULTI != opType && OP_TYPE_ADD != opType && OP_TYPE_SUB != opType) {
+    return false;
+  }
+
+  int32_t numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
+  pOut->numOfRows = numOfRows;
+  bool rightNull = colDataIsNull_f(pRightCol, 0);
+  if (rightNull || pLeftCol->pData == NULL) {
+    colDataSetNNULL(pOutCol, 0, numOfRows);
+    return true;
+  }
+
+  int64_t rightVal = 0;
+  if (rt == TSDB_DATA_TYPE_INT) {
+    int32_t v = 0;
+    memcpy(&v, pRightCol->pData, sizeof(v));
+    rightVal = v;
+  } else {
+    memcpy(&rightVal, pRightCol->pData, sizeof(rightVal));
+  }
+  if (lt == TSDB_DATA_TYPE_INT && rt == TSDB_DATA_TYPE_BIGINT &&
+      (rightVal < INT32_MIN || rightVal > INT32_MAX)) {
+    return false;
+  }
+
+  bool    asc = (TSDB_ORDER_ASC == _ord);
+  int32_t i = asc ? 0 : numOfRows - 1;
+  int32_t step = asc ? 1 : -1;
+  int64_t *out = (int64_t *)pOutCol->pData;
+  bool leftScalar = (pLeft->numOfRows == 1);
+  const char *lbm = pLeftCol->nullbitmap;
+
+  if (lt == TSDB_DATA_TYPE_INT) {
+    const int32_t *lp = (const int32_t *)pLeftCol->pData;
+    int32_t        rv32 = (int32_t)rightVal;
+    if (OP_TYPE_REM == opType && rv32 == 0) {
+      colDataSetNNULL(pOutCol, 0, numOfRows);
+      return true;
+    }
+    if (OP_TYPE_REM == opType) {
+      for (; i < numOfRows && i >= 0; i += step, out += 1) {
+        int32_t li = leftScalar ? 0 : i;
+        if (lbm != NULL && BMIsNull(lbm, li)) {
+          colDataSetNULL(pOutCol, i);
+        } else {
+          *out = (int64_t)lp[li] % (int64_t)rv32;
+        }
+      }
+    } else if (OP_TYPE_MULTI == opType) {
+      for (; i < numOfRows && i >= 0; i += step, out += 1) {
+        int32_t li = leftScalar ? 0 : i;
+        if (lbm != NULL && BMIsNull(lbm, li)) {
+          colDataSetNULL(pOutCol, i);
+        } else {
+          *out = (int64_t)lp[li] * (int64_t)rv32;
+        }
+      }
+    } else if (OP_TYPE_ADD == opType) {
+      for (; i < numOfRows && i >= 0; i += step, out += 1) {
+        int32_t li = leftScalar ? 0 : i;
+        if (lbm != NULL && BMIsNull(lbm, li)) {
+          colDataSetNULL(pOutCol, i);
+        } else {
+          *out = (int64_t)lp[li] + (int64_t)rv32;
+        }
+      }
+    } else {
+      for (; i < numOfRows && i >= 0; i += step, out += 1) {
+        int32_t li = leftScalar ? 0 : i;
+        if (lbm != NULL && BMIsNull(lbm, li)) {
+          colDataSetNULL(pOutCol, i);
+        } else {
+          *out = (int64_t)lp[li] - (int64_t)rv32;
+        }
+      }
+    }
+    return true;
+  }
+
+  const int64_t *lp64 = (const int64_t *)pLeftCol->pData;
+  if (rightVal == 0) {
+    colDataSetNNULL(pOutCol, 0, numOfRows);
+    return true;
+  }
+  if (rightVal == -1 || rightVal == 1) {
+    int64_t zero = 0;
+    for (; i < numOfRows && i >= 0; i += step, out += 1) {
+      int32_t li = leftScalar ? 0 : i;
+      if (lbm != NULL && BMIsNull(lbm, li)) {
+        colDataSetNULL(pOutCol, i);
+      } else {
+        *out = zero;
+      }
+    }
+    return true;
+  }
+  for (; i < numOfRows && i >= 0; i += step, out += 1) {
+    int32_t li = leftScalar ? 0 : i;
+    if (lbm != NULL && BMIsNull(lbm, li)) {
+      colDataSetNULL(pOutCol, i);
+    } else {
+      *out = lp64[li] % rightVal;
+    }
+  }
+  return true;
+}
+
 // Binary integer arithmetic shared by +, -, * and %.
 static int32_t vectorMathIntegerOp(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord,
                                    EOperatorType opType) {
@@ -1558,6 +1688,10 @@ static int32_t vectorMathIntegerOp(SScalarParam *pLeft, SScalarParam *pRight, SS
   bool             rightUnsigned = IS_UNSIGNED_NUMERIC_TYPE(pRightCol->info.type);
   int32_t          numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
   pOut->numOfRows = numOfRows;
+
+  if (vectorMathIntegerFast(pLeft, pRight, pOut, _ord, opType)) {
+    return TSDB_CODE_SUCCESS;
+  }
 
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t i = ((_ord) == TSDB_ORDER_ASC) ? 0 : numOfRows - 1;

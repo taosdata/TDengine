@@ -2235,7 +2235,6 @@ class TestCase:
         if scan_rows:
             scan_id = scan_rows[0][0]
             tdSql.connect("u_oper_noperm", self.test_pass)
-            time.sleep(2)
             tdSql.error(f"kill scan {scan_id}", expectErrInfo="Insufficient privilege for operation", fullMatched=False)
             # sysdba can kill it
             tdSql.connect("u_oper_sysdba", self.test_pass)
@@ -2250,7 +2249,6 @@ class TestCase:
         if ssmigrate_rows:
             ssmigrate_id = ssmigrate_rows[0][0]
             tdSql.connect("u_oper_noperm", self.test_pass)
-            time.sleep(2)
             tdSql.error(f"kill ssmigrate {ssmigrate_id}",
                         expectErrInfo="Insufficient privilege for operation", fullMatched=False)
             # sysdba can kill it

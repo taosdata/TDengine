@@ -81,6 +81,10 @@ typedef struct SPartitionDataInfo {
   SPartitionSpillBucket* pSpillBucket;
   struct SPartitionDataInfo* pSpillPrev;
   struct SPartitionDataInfo* pSpillNext;
+  // Pinned writable page cached for this group while rows are appended. Released before any spill,
+  // output preparation, reset, or cleanup.
+  void*                      cachedWritePage;
+  const SPartitionPageClass* cachedWriteClass;
 } SPartitionDataInfo;
 
 // Resources and cursors used exclusively while partition data is spilled.
@@ -193,11 +197,16 @@ typedef struct SPartitionOperatorInfo {
   int32_t      numResidentPages;  // pages held by all groups, any class
   int64_t      residentBytes;     // bytes held by those pages; drives spilling
   int64_t      memBudgetBytes;    // shared by page classes and projected keys
+  // Groups that currently pin a cached writable page. Kept as a compact list so releasing
+  // them does not walk the (potentially large) group hash table.
+  SPartitionDataInfo* cachedWriteGroups[64];
+  int32_t      numCachedWriteGroups;
   SPartitionSpillBucket* pSpillBucketHead;
   SPartitionSpillBucket* pSpillBucketTail;
   SPartitionSpillInfo spill;
   SExecTaskInfo*      pTaskInfo;
   SPartitionSpillStat spillStat;
+  int64_t             inputRowsTotal;  // rows accepted from the downstream since creation
 } SPartitionOperatorInfo;
 
 #if defined(BUILD_TEST)

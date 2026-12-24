@@ -1134,6 +1134,11 @@ typedef enum ENodeType {
   QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL,  // INACTIVE
   QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL,
   QUERY_NODE_PHYSICAL_PLAN_UNUSED_1,
+  // Output-shard sink. A peer of DISPATCH rather than a mode of it: a subplan whose sink has to
+  // split its result across output shards is planned with this node, and every other subplan with
+  // DISPATCH. It takes the value of the reserved UNUSED_1 slot, so every other physical node
+  // number stays unchanged.
+  QUERY_NODE_PHYSICAL_PLAN_SHARDER = QUERY_NODE_PHYSICAL_PLAN_UNUSED_1,
   QUERY_NODE_PHYSICAL_PLAN_UNUSED_2,
   QUERY_NODE_PHYSICAL_PLAN_UNUSED_3,
   QUERY_NODE_PHYSICAL_PLAN_FILL,
@@ -2944,17 +2949,398 @@ typedef struct STbVerInfo {
   int32_t rversion;  // virtual table's column ref's version
 } STbVerInfo;
 
+typedef enum {
+  PARA_EXEC_NONE = 0,
+  PARA_EXEC_GENERIC,
+  PARA_EXEC_TABLE,
+  PARA_EXEC_GROUP,
+  PARA_EXEC_TIME_RANGE,
+  // A fixed exchange-output bucket selected by inputShardId.
+  PARA_EXEC_EXCHANGE,
+  /*
+   * A shard of a scan's data blocks. The block identifier (table uid + first timestamp) is
+   * hashed into 64 bits and each shard owns a contiguous part of that hash space, so any
+   * identifier that names a block works; the scan skips blocks outside its hash range.
+   */
+  PARA_EXEC_BLOCK_RANGE,
+} EParaExecInput;
+
+typedef enum {
+  PARA_METHOD_RANGE = 0,
+  PARA_METHOD_HASH,
+  PARA_METHOD_METADATA,
+} EParaExecMethod;
+
+typedef enum {
+  PARA_FETCH_SINGLE = 0,
+  PARA_FETCH_CONCURRENT,
+  PARA_FETCH_ORDERED,
+} EParaFetchMode;
+
+typedef enum {
+  OUTPUT_SHARD_NONE = 0,
+  OUTPUT_SHARD_KEEP_INPUT,
+  OUTPUT_SHARD_STATIC_ROUTE,
+  // Route each PARTITION BY key group to groupId % maxParaCount.
+  OUTPUT_SHARD_HASH_GROUP,
+  /*
+   * Route each row to the output whose sort-key value range contains it. Shard ids ascend with
+   * the ranges, and the root sink serves its outputs in shard-id order, so fetching the outputs
+   * back to back yields the globally sorted stream without a merging sort stage.
+   */
+  OUTPUT_SHARD_RANGE,
+  /*
+   * Split every input block into outputCount contiguous row slices and give each slice to one
+   * output shard. Any partition of the rows is valid for the consumers this serves (each output
+   * row belongs to its own input row), and unlike hashing the split is exactly balanced.
+   */
+  OUTPUT_SHARD_ROUND_ROBIN,
+} EOutputShardMode;
+
+/*
+ * Output partition object. NONE means "no output-dimension suggestion". The result slots are
+ * plan slot ids (int16_t); they identify the downstream result columns that form the partition
+ * key. A fixed inline array keeps SParaExecDesc trivially copyable and avoids another owned
+ * allocation in every plan clone.
+ */
+typedef enum {
+  OUTPUT_DIM_NONE = 0,
+  OUTPUT_DIM_TABLE,
+  OUTPUT_DIM_COLUMN,
+  OUTPUT_DIM_TAG,
+} EOutputDimType;
+
+#define PARA_OUTPUT_DIM_MAX_COLUMNS 16
+
+typedef struct {
+  EOutputDimType type;
+  int16_t        numColumns;
+  int16_t        columns[PARA_OUTPUT_DIM_MAX_COLUMNS];
+} SOutputDimSuggest;
+
+typedef enum {
+  LOCAL_MERGE_NONE = 0,
+  LOCAL_MERGE_TASK_PARAS,
+  LOCAL_MERGE_DNODE_VNODE_TASKS,
+} ELocalMergeScope;
+
+typedef enum {
+  LOCAL_MERGE_ROLE_NONE = 0,
+  LOCAL_MERGE_ROLE_PRODUCER,
+  LOCAL_MERGE_ROLE_CONSUMER,
+} ELocalMergeRole;
+
+typedef enum {
+  LOCAL_MERGE_REDUCER_NONE = 0,
+  LOCAL_MERGE_REDUCER_EX_INTERVAL,
+} ELocalMergeReducerId;
+
+typedef struct {
+  TSKEY begin;
+  TSKEY endExclusive;
+} SParaTimeRange;
+
+/* Closed hash interval; [0, UINT64_MAX] covers every block. */
+typedef struct {
+  uint64_t begin;
+  uint64_t end;
+} SParaBlockRange;
+
+typedef struct {
+  int32_t ordinal;
+  bool    assigned;
+} SParaOperatorIdentity;
+
+typedef struct {
+  EParaExecInput type;
+  uint64_t       tableListVersion;
+  union {
+    struct {
+      int32_t begin;
+      int32_t end;
+    } ordinal;
+    SParaTimeRange timeRange;
+    SParaBlockRange blockRange;
+  } range;
+} SParaRange;
+
+/* Immutable catalog/table-list view captured while preprocessing one task. */
+typedef struct {
+  uint64_t catalogEpoch;
+  uint64_t tableListVersion;
+  uint64_t taskGeneration;
+  int32_t  nodeId;
+} SParaPreprocessSnapshot;
+
+typedef struct {
+  bool               enabled;
+  bool               force;
+  /*
+   * True when the planner only produced a structural candidate and the executing node may
+   * choose the input dimension from its local metadata. Hinted plans set this false so a user
+   * dimension is never overridden.
+   */
+  bool               serverSelectDimension;
+  /* The executing node may choose the output mode and rebuild the sink before task creation. */
+  bool               serverSelectOutputMode;
+  /*
+   * Subplan-level dynamic concurrency. A flagged subplan starts with one execution shard and
+   * grows further shards at run time: a scan subplan creates a shard when a fetch names one it
+   * does not have yet, and the subplan that owns the decision (the DQC of a virtual stable)
+   * applies its own shard count the same way. Only flagged subplans take this path; every other
+   * subplan keeps the fixed preprocess-time shard set.
+   */
+  bool               dynamicShards;
+  /*
+   * The dynamic consumer side: this subplan's execution shards are created on demand by fetches
+   * that name them, and its own output shards are addressed by those same fetches instead of
+   * being advertised to the scheduler. The dynamic producer side (a DQC fragment growing its own
+   * shards in preprocess order) leaves it false and publishes its shards normally.
+   */
+  bool               dynamicScanSource;
+  EParaExecInput     inputType;
+  EParaExecMethod    inputMethod;
+  int32_t            maxParaCount;
+  bool               allowAdjust;
+  EOutputShardMode   outputMode;
+  /*
+   * Output partition object selected by preprocess. outputDimValid is false for legacy plans and
+   * for a stage that does not publish output shards.
+   */
+  bool               outputDimValid;
+  SOutputDimSuggest  outputDim;
+  /*
+   * Downstream-to-upstream suggestion. The field is on the producer descriptor: the downstream
+   * consumer writes what partition it wants to receive. parentParaSuggestValid distinguishes
+   * "no suggestion" from a valid OUTPUT_DIM_NONE.
+   */
+  bool               parentParaSuggestValid;
+  SOutputDimSuggest  parentParaSuggest;
+  /* True only for the final query root subplan; a subquery root is not a query root. */
+  bool               isRoot;
+  /*
+   * The stage's own published shards, separate from outputMode. For an exchange consumer,
+   * outputMode describes what the upstream published; a stage that must also repartition its
+   * result (a partial aggregate over a co-partitioned join, or an independent sharder stage) sets
+   * these fields instead of overloading outputMode.
+   */
+  bool               selfOutputValid;
+  EOutputShardMode   selfOutputMode;
+  int32_t            selfOutputShardCount;
+  // DURATION dimension: the shards are database file windows of fileDurationMs.
+  bool               durationDimension;
+  // FILE_SET dimension: the shards are physical file ranges (data + STT) of the scanned table.
+  bool               fileSetDimension;
+  /*
+   * TIME windows anchored to the plan's bounded scan range and the database file duration:
+   * the last whole file windows ending at the upper bound run in parallel, and one prefix shard
+   * carries anything older. Every vnode derives the same absolute boundaries from the same plan,
+   * which the cross-vnode merge of a time-partitioned super-table join requires.
+   */
+  bool               alignedTimeWindows;
+  /*
+   * Optional observed primary-timestamp domain (from the catalog column-range sample) for
+   * alignedTimeWindows.  Planner-only values; only valid when alignedTimeDomainValid is set.
+   * The server cuts interior boundaries inside the clipped domain while the first and last
+   * shards still extend to the statement's scan-range edges so no row is dropped.
+   */
+  bool               alignedTimeDomainValid;
+  int64_t            alignedTimeLo;
+  int64_t            alignedTimeHi;
+  /*
+   * A time-partitioned join build/probe pair whose duration block plan has many blocks per
+   * duration window: the server may split each window into block-balanced time shards. Both
+   * sides derive the same boundaries from their shared normalized scan range.
+   */
+  bool               durationTimeSplit;
+  int64_t            fileDurationMs;
+  /*
+   * The output shard is replayed: every consumer of it reads the whole stream from its own
+   * cursor instead of consuming it once. The sharded sink retains the queued blocks until the
+   * task ends (there is no per-consumer release frontier to reach), so a late consumer still
+   * sees the earlier blocks. Used by a single-producer materialisation that several join
+   * clones replay.
+   */
+  bool               replayOutput;
+  EParaFetchMode     fetchMode;
+  // Require the direct downstream subplan to execute on this subplan's node.
+  bool               forceDownstreamSameNode;
+  ELocalMergeScope   localMergeScope;
+  ELocalMergeRole    localMergeRole;
+  int32_t            localMergeFunctionId;
+  int32_t            localMergeReducerId;
+  SParaRange         localMergeRange;
+  /* SArray<int16_t>; input slots used to partition raw rows by GROUP BY key. */
+  SArray*            pGroupKeySlots;
+  /*
+   * Value-range output sharding for a non-pushdown sort (OUTPUT_SHARD_RANGE). Each raw row goes
+   * to the output whose interval contains the sort-key value; the interval bounds ascend with the
+   * output shard id, and when shardOrderedOutput is set the root sink hands the outputs out in
+   * that id order, so the stream comes back globally sorted without a merging stage.
+   *
+   * pRangeBounds holds the rangeShardCount - 1 interior boundaries, each encoded as int64_t by
+   * rangeKeyType (integers/timestamps as themselves; DOUBLE through the order-preserving IEEE
+   * mapping). When rangeBoundsSampled is set the plan carries no bounds and the executing side
+   * samples the sort column's SMA to fill them; the outer shards stay open-ended so a missed
+   * extreme still lands in the correct edge shard.
+   */
+  int16_t            rangeKeySlot;
+  int8_t             rangeKeyType;
+  int32_t            rangeShardCount;
+  bool               rangeBoundsSampled;
+  bool               shardOrderedOutput;
+  /*
+   * A range stage whose consumers are not CPU-bound sorters (a group aggregate over value
+   * ranges) runs one consumer per range: its per-shard work is row-wise aggregation, so the
+   * whole task budget pays off instead of the sort's half.
+   */
+  bool               rangeShardsFull;
+  SArray*            pRangeBounds;
+  /*
+   * The observed value domain of the range key. When the client cannot know the executing
+   * node's final shard count it passes the domain instead of the boundaries; preprocess clamps
+   * the count and then generates the outputShardCount - 1 boundaries evenly over
+   * [rangeDomainLo, rangeDomainHi] (order-preserving integer key encoding). Ignored when
+   * pRangeBounds carries an explicit boundary set.
+   */
+  bool               rangeDomainValid;
+  int64_t            rangeDomainLo;
+  int64_t            rangeDomainHi;
+  /* Locally owned marker: decoded/cloned descriptors own their copied bounds, while a
+   * descriptor borrowed from another owner leaves this false. Not serialized. */
+  bool               pRangeBoundsOwned;
+} SParaExecDesc;
+
+/* Upper bound of interior value-range boundaries a manual rule may spell out. */
+#define PARA_RANGE_HINT_MAX_BOUNDS 64
+
+typedef struct {
+  SParaOperatorIdentity operatorIdentity;
+  SParaExecDesc         para;
+  /*
+   * Planner-only: how the producer stage of a two-phase rewrite (aggregate today) splits its
+   * input. The consumer descriptor above is always EXCHANGE/HASH; this field keeps the chosen
+   * producer dimension from the hint or the stage selector until the rewrite consumes it in the
+   * same planning pass. It is never serialized and never read at execution time.
+   */
+  EParaExecInput producerInputType;
+  EParaExecMethod producerInputMethod;
+  bool           producerDurationDimension;
+  bool           producerFileSetDimension;
+  /*
+   * Planner-only: the operator's own PARA_CONTROL rule asked to split it from its input subtree
+   * (the rule's split argument). Recorded when the rule is applied, consumed by the parallel
+   * aggregate rewrite in the same planning pass; never serialized.
+   */
+  bool           splitFromInput;
+  /*
+   * Planner-only: a grouped aggregate rule spelled its output as group_hash, asking for
+   * shuffle-first execution (raw rows routed to the consumers by the group key) instead of the
+   * default two-phase partial aggregate. Recorded from the matched operator rule and consumed by
+   * the parallel aggregate rewrite in the same planning pass; never serialized.
+   */
+  bool           shuffleFirst;
+  /*
+   * Planner-only: a grouped aggregate rule spelled its output as key_range, asking for the
+   * value-range routing of the shuffle-first shape: raw rows are routed to the consumers by the
+   * group key's value instead of by a hash of the key tuple, so every consumer owns a disjoint
+   * range of groups and its aggregate is final. The rewrite takes the same boundaries the
+   * automatic plan uses (the catalog sample), or the task-creation sample for a single-vgroup
+   * scan. Never serialized.
+   */
+  bool           rangeShuffleFirst;
+  /*
+   * Planner-only: a position rule named this aggregate operator explicitly. Its presence means
+   * the user configured this stage by hand, so the automatic value-range rewrite leaves the
+   * shape alone and only an explicit group_hash / key_range selects shuffle-first. Never
+   * serialized.
+   */
+  bool           ruleSpecifiedAggregate;
+  /*
+   * Planner-only: value-range geometry supplied by the matched operator rule's generic option
+   * text ("lo=..;hi=..;bounds=.."). A lo/hi pair replaces the client sample's domain; bounds
+   * replaces the whole interior boundary set (and the shard count). Consumed by the parallel
+   * aggregate rewrite in the same planning pass; never serialized.
+   */
+  bool           rangeHintValid;
+  int64_t        rangeHintLo;
+  int64_t        rangeHintHi;
+  bool           rangeHintBoundsValid;
+  int32_t        rangeHintBoundCount;
+  int64_t        rangeHintBounds[PARA_RANGE_HINT_MAX_BOUNDS];
+  /*
+   * Planner-only: tag-bucket count for the stable-join parallel cut, taken from the matched
+   * operator rule's generic option text ("buckets=N"). Zero keeps the default. Never
+   * serialized.
+   */
+  int32_t        stbJoinBuckets;
+} SParaOperatorPlanInfo;
+
+/* Planner-only analysis state. The pointed-to containers are owned by one
+ * planning invocation and must not be serialized into physical plans. */
+typedef struct {
+  SHashObj* pNextOrdinalByType;
+  SHashObj* pNumberedNodes;
+  SHashObj* pUnresolvedOrdinals;
+  SHashObj* pPendingAllTargets;
+  SArray*   pSplitAddedNodes;
+  bool      numberingTriggered;
+  bool      userRulePresent;
+} SParaAnalysisContext;
+
+/* Static output-shard contract attached to a downstream exchange node. */
+typedef struct {
+  SParaExecDesc para;
+  bool          outputShardRequired;
+  bool          outputShardCanKeepInput;
+  bool          outputShardCanStaticRoute;
+  bool          dynamicAdjustAllowed;
+  bool          exchangeFetchConcurrent;
+  bool          exchangeFetchOrdered;
+} SExchangeParaContract;
+
+typedef struct {
+  int32_t    outputShardId;
+  int32_t    routeId;
+  uint64_t   routeVersion;
+  SParaRange sourceRange;
+} SOutputShardInfo;
+
+typedef struct {
+  int32_t      paraId;
+  int32_t      inputShardId;
+  SParaRange   range;
+  uint64_t     rangeChecksum;
+} SQueryParaReq;
+
+/**
+ * Calculate and store the canonical checksum for a runtime parallel input
+ * shard. The checksum covers every logical range field and excludes struct
+ * padding and inactive union bytes.
+ */
+int32_t tBuildQueryParaReqChecksum(SQueryParaReq* pReq);
+
+/**
+ * Validate a runtime parallel input shard and its canonical checksum.
+ */
+int32_t tValidateQueryParaReqChecksum(const SQueryParaReq* pReq);
+
 typedef struct {
   int32_t code;
   int64_t affectedRows;
   SArray* tbVerInfo;    // STbVerInfo
   char*   extErrMsg;    // federated query remote-side error string (NULL if no ext error)
   SExtPushdownDiagnostic* extPushdownDiag;  // optional structured pushdown diagnostic (NULL if absent)
+  bool    paraOutputShardsCapable;  // negotiated request/session capability, echoed in response
+  bool    hasOutputShards;
+  uint64_t outputShardVersion;
+  SArray* pOutputShards;  // SArray<SOutputShardInfo>, owned by the response
 } SQueryTableRsp;
 
 int32_t tSerializeSQueryTableRsp(void* buf, int32_t bufLen, SQueryTableRsp* pRsp);
 
 int32_t tDeserializeSQueryTableRsp(void* buf, int32_t bufLen, SQueryTableRsp* pRsp);
+void    tFreeSQueryTableRsp(SQueryTableRsp* pRsp);
 
 typedef struct {
   SMsgHead header;
@@ -3497,6 +3883,55 @@ typedef struct SQueryNodeAddr {
 } SQueryNodeAddr;
 
 typedef struct {
+  uint64_t       sId;
+  uint64_t       queryId;
+  uint64_t       clientId;
+  uint64_t       taskId;
+  int64_t        refId;
+  int32_t        execId;
+  SQueryNodeAddr addr;
+} SLocalMergeProducerIdentity;
+
+typedef struct {
+  bool                        isTaskPara;
+  int32_t                     paraId;
+  SLocalMergeProducerIdentity producer;
+} SLocalMergeMemberIdentity;
+
+typedef int32_t (*FLocalMergeStateCreate)(const void* pParam, void** ppState);
+typedef int32_t (*FLocalMergeReducePut)(void* pState, const SLocalMergeMemberIdentity* pIdentity,
+                                        const void* pInput);
+typedef int32_t (*FLocalMergeReduceEnd)(void* pState, const SLocalMergeMemberIdentity* pIdentity);
+typedef void (*FLocalMergeStateFree)(void* pState);
+
+// Reducer callbacks are process-local runtime state, not wire data. Keep function pointers naturally aligned.
+#pragma pack(push, 8)
+typedef struct {
+  int32_t                reducerId;
+  FLocalMergeStateCreate fpCreateState;
+  FLocalMergeReducePut   fpReducePut;
+  FLocalMergeReduceEnd   fpReduceEnd;
+  FLocalMergeStateFree   fpFreeState;
+} SLocalMergeReducerOps;
+#pragma pack(pop)
+
+typedef struct {
+  uint64_t queryId;
+  uint64_t clientId;
+  int32_t  functionId;
+} SLocalMergeNodeKey;
+
+typedef struct {
+  SLocalMergeNodeKey registryKey;
+  uint64_t           membershipVersion;
+  SArray*            pProducerIds;  // SArray<SLocalMergeProducerIdentity>, immutable contract ownership
+} SLocalMergeRuntimeContract;
+
+// Builds the stable local-merge membership version from canonical producer
+// identity fields. The value is independent of input order and C struct layout.
+int32_t tBuildLocalMergeMembershipVersion(const SArray* pProducerIds, uint64_t* pVersion);
+
+typedef struct {
   SQueryNodeAddr addr;
   uint64_t       load;
 } SQueryNodeLoad;
@@ -3510,6 +3945,27 @@ int32_t tDeserializeSQnodeListRsp(void* buf, int32_t bufLen, SQnodeListRsp* pRsp
 void    tFreeSQnodeListRsp(SQnodeListRsp* pRsp);
 
 
+/**
+ * How an operator's output block crosses the boundary to its consumer.
+ *
+ * This is a *plan* decision, not a runtime inference. Every physical operator node
+ * (SPhysiNode.blockHandoff) and every downstream source (SDownstreamSourceNode.blockHandoff)
+ * must be assigned one of COPY/TRANSFER by the planner. UNSET means "the planner never
+ * decided" and is rejected by both the planner validator and the executor.
+ *
+ *  - COPY:     the consumer receives a private copy, exactly like the legacy path.
+ *  - TRANSFER: the producer hands the block pointer to the consumer in-process. The
+ *              producer must refill its output block before the next getNext(), and the
+ *              consumer must return the block instead of destroying it.
+ *
+ * TRANSFER is only legal when the producer and the consumer run in the same process.
+ */
+typedef enum EBlockHandoffMode {
+  BLOCK_HANDOFF_UNSET = 0,     // never valid in a finished plan
+  BLOCK_HANDOFF_COPY = 1,      // consumer gets a copy
+  BLOCK_HANDOFF_TRANSFER = 2,  // ownership of the producer block moves to the consumer
+} EBlockHandoffMode;
+
 typedef struct SDownstreamSourceNode {
   ENodeType      type;
   SQueryNodeAddr addr;
@@ -3521,11 +3977,15 @@ typedef struct SDownstreamSourceNode {
   int32_t        fetchMsgType;
   bool           localExec;
   uint64_t       producerQueryId;  // Zero means the legacy same-query producer.
+  int32_t        outputShardId;
+  uint64_t       exchangeId;  /* consumer exchange instance; unique within the sink's consumers */
+  uint64_t       outputShardVersion;
+  int32_t        routeId;
+  uint64_t       routeVersion;
+  SParaRange     sourceRange;
   bool           allowFollowerRead;
+  EBlockHandoffMode blockHandoff;  // how this source's blocks travel from producer to consumer
 } SDownstreamSourceNode;
-
-#define DOWNSTREAM_SOURCE_LOCAL_BLOCK_FLAG (1U << 30)
-#define DOWNSTREAM_SOURCE_FETCH_TYPE(type) ((type) & ~DOWNSTREAM_SOURCE_LOCAL_BLOCK_FLAG)
 
 
 
@@ -4613,6 +5073,46 @@ typedef struct {
 int32_t tSerializeSTableInfoReq(void* buf, int32_t bufLen, STableInfoReq* pReq);
 int32_t tDeserializeSTableInfoReq(void* buf, int32_t bufLen, STableInfoReq* pReq);
 
+/*
+ * Optional column-range sample that travels next to a table-meta request/response by appending
+ * its own frame after the table-meta body. The table metadata structures stay untouched, so a
+ * reader that does not know the sample still decodes exactly the bytes it always did. The
+ * sampler is the same one the value-range plan uses (block SMA folded into an observed
+ * [min, max]), and its result feeds the plan-time choice between the value-range and the hash
+ * output routing.
+ */
+#define TABLE_COLUMN_RANGE_VERSION 1
+
+#define TABLE_COLUMN_RANGE_FLAG_DISTINCT ((uint8_t)0x1)
+/* Sort-key sample for multi-vgroup value-range sort; individual vgroups sample at task creation. */
+#define TABLE_COLUMN_RANGE_FLAG_SORT_KEY ((uint8_t)0x2)
+/* Primary timestamp sample for aligned time windows of a super-table merge join. */
+#define TABLE_COLUMN_RANGE_FLAG_TIME_RANGE ((uint8_t)0x4)
+
+typedef struct {
+  int32_t version;
+  uint8_t flags;  // TABLE_COLUMN_RANGE_FLAG_*
+  int8_t  reserved[3];
+  char    colName[TSDB_COL_NAME_LEN];
+} STableColumnRangeReq;
+
+typedef struct {
+  int32_t version;
+  int32_t code;
+  int8_t  have;      // 1 when lo/hi describe an observed domain
+  int8_t  type;      // column type
+  int16_t colId;     // resolved column id, -1 when unresolved
+  int64_t lo;        // raw key bits of the observed minimum
+  int64_t hi;        // raw key bits of the observed maximum
+  int64_t rows;      // rows the sample observed
+  int64_t distinct;  // distinct key values observed, saturating at the sample budget
+} STableColumnRangeRsp;
+
+int32_t tSerializeSTableColumnRangeReq(void* buf, int32_t bufLen, STableColumnRangeReq* pReq);
+int32_t tDeserializeSTableColumnRangeReq(void* buf, int32_t bufLen, STableColumnRangeReq* pReq);
+int32_t tSerializeSTableColumnRangeRsp(void* buf, int32_t bufLen, STableColumnRangeRsp* pRsp);
+int32_t tDeserializeSTableColumnRangeRsp(void* buf, int32_t bufLen, STableColumnRangeRsp* pRsp);
+
 typedef struct {
   int8_t  metaClone;  // create local clone of the cached table meta
   int32_t numOfVgroups;
@@ -4868,11 +5368,36 @@ typedef struct SExplainExecInfo {
   int32_t  vgId;
   uint32_t correlationStatNum;
   SExplainCorrelationStat* pCorrelationStats;
+  /* the number of output blocks this operator handed to a consumer by ownership transfer */
+  uint64_t numOfBlockHandoffs;
+  /* blocks returned to this operator's task pool, and pops that found one there. Together with
+     numOfBlockHandoffs these prove the recycle loop closed instead of only that it started:
+     returns < handoffs means blocks went missing, hits == 0 means nothing was ever reused. */
+  uint64_t numOfBlockReturns;
+  uint64_t numOfBlockPoolHits;
 } SExplainExecInfo;
+
+typedef struct {
+  uint64_t taskId;
+  int32_t  paraId;
+  uint64_t paraGeneration;
+  int32_t  operatorOrdinal;
+  int32_t  operatorType;
+  int32_t  inputShardId;
+  SParaRange inputRange;
+  // Final server-selected dimension of this executor's TIME_RANGE input. Preprocess may
+  // replace the planner's structural candidate, so the plan copy on the coordinator can
+  // be stale; the runtime record is what EXPLAIN must report.
+  bool     durationDimension;
+  bool     fileSetDimension;
+  SExplainExecInfo execInfo;
+} SExplainParaExecInfo;
 
 typedef struct {
   int32_t           numOfPlans;
   SExplainExecInfo* subplanInfo;
+  int32_t           numOfParaExecInfo;
+  SExplainParaExecInfo* paraExecInfo;
 } SExplainRsp;
 
 typedef struct {
@@ -5770,6 +6295,12 @@ typedef struct SCorrelationExecution {
   char     charsetName[TD_LOCALE_LEN];
 } SCorrelationExecution;
 
+/* Upper bound on the client-declared in-flight fetch depth. The client sizes its prefetch
+ * window to it, the scheduler admits that many outstanding fetch waits, and the qworker and
+ * sink size the result pipeline from the value carried in the query message. One definition
+ * keeps all three sides in agreement. */
+#define TSDB_FETCH_WINDOW_MAX 64
+
 typedef struct SSubQueryMsg {
   SMsgHead header;
   uint64_t sId;
@@ -5799,6 +6330,11 @@ typedef struct SSubQueryMsg {
   uint32_t correlationTimeInitLen;
   char*    pCorrelationTimeInit;     // Owned on decode; borrowed on send.
   SArray*  pCorrelationNodeList;     // SQueryNodeLoad candidates inherited by nested jobs.
+  bool     paraOutputShardsCapable;  // peer supports parallel output-shard responses
+  bool     paraPreprocessEnabled;    // peer requests parallel plan preprocessing
+  /* Number of FETCH messages the peer keeps in flight on one result stream. 0/1 is the legacy
+   * one-at-a-time client; values > 1 ask the server to park that many and answer in order. */
+  int32_t  fetchWindow;
   // Set only by the scheduler for a pure VNode scan eligible for replica execution.
   bool     allowFollowerRead;
   bool hasSubEndpoints;  // Decode-only, including when endpoint allocation is skipped.
@@ -5831,6 +6367,8 @@ typedef struct {
   uint64_t taskId;
   int32_t  execId;
   int32_t  taskType;
+  int32_t  paraId;
+  uint64_t paraGeneration;
 } SQueryContinueReq;
 
 typedef struct {
@@ -6139,6 +6677,9 @@ typedef struct {
   bool                           forceFetchCompleted;
   bool                           phase2Rescan;  // vtable two-pass: remote origin reuses reader and rescans
   bool                           reuseReader;
+  int32_t                        outputShardId;
+  uint64_t                       exchangeId;
+  uint64_t                       outputShardVersion;
   bool                           readerGroupMode;
   bool                           readerDimensionBatch;
   bool                           runnerEogBatch;
@@ -6149,6 +6690,10 @@ typedef struct {
   // used for new-stream
 } SResFetchReq;
 
+#define PARA_FETCH_SHARD_FRAME_MAGIC   UINT32_C(0x4e575053)
+#define PARA_FETCH_SHARD_FRAME_VERSION 1
+#define PARA_FETCH_EXCHANGE_FRAME_MAGIC UINT32_C(0x4e575045)
+#define PARA_FETCH_EXCHANGE_FRAME_VERSION 1
 #define SRES_FETCH_FOLLOWER_READ_FRAME_VERSION 1
 #define SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC UINT32_C(0x5652434c)
 #define SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC   UINT32_C(0x46525244)
@@ -6242,6 +6787,10 @@ int32_t tDeserializeSTaskDropReq(void* buf, int32_t bufLen, STaskDropReq* pReq);
 
 typedef enum {
   TASK_NOTIFY_FINISHED = 1,
+  /* Scheduler requests the worker to fence the current local-merge attempt before retry. */
+  TASK_NOTIFY_LOCAL_MERGE_FENCE = 2,
+  /* Scheduler or a local controller changes only unstarted execution paras. */
+  TASK_NOTIFY_PARA_SET_UPDATE = 3,
 } ETaskNotifyType;
 
 typedef struct {
@@ -6253,10 +6802,14 @@ typedef struct {
   int64_t         refId;
   int32_t         execId;
   ETaskNotifyType type;
+  uint64_t        paraSetVersion;
+  SArray*         pNewInputShards;  // SArray<SQueryParaReq>, update notification only
+  SArray*         pRetireParaIds;   // SArray<int32_t>, update notification only
 } STaskNotifyReq;
 
 int32_t tSerializeSTaskNotifyReq(void* buf, int32_t bufLen, STaskNotifyReq* pReq);
 int32_t tDeserializeSTaskNotifyReq(void* buf, int32_t bufLen, STaskNotifyReq* pReq);
+void    tFreeSTaskNotifyReq(STaskNotifyReq* pReq);
 
 int32_t tSerializeSQueryTableRsp(void* buf, int32_t bufLen, SQueryTableRsp* pRsp);
 int32_t tDeserializeSQueryTableRsp(void* buf, int32_t bufLen, SQueryTableRsp* pRsp);

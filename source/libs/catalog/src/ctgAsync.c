@@ -2391,6 +2391,7 @@ int32_t ctgInitJob(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob** job, const
   pJob->pCtg = pCtg;
   pJob->conn = *pConn;
   pJob->userParam = param;
+  pJob->pTableRanges = pReq->pTableRanges;
 
   pJob->tbMetaNum = tbMetaNum;
   pJob->tbHashNum = tbHashNum;
@@ -3272,6 +3273,87 @@ int32_t ctgHandleTaskEnd(SCtgTask* pTask, int32_t rspCode) {
   return ctgHandleTaskEndByReq(&tReq, rspCode);
 }
 
+/*
+ * The optional column-range frame follows the table-meta frame in the same response. Returns
+ * true and fills pRange when this task asked for a sample and the response carried one.
+ */
+static bool ctgParseColumnRangeRsp(SCtgTask* pTask, const SName* pName, const SDataBuf* pMsg,
+                                   SCtgColumnRange* pRange) {
+  if (NULL == pTask || NULL == pName || NULL == pMsg || NULL == pMsg->pData || NULL == pRange ||
+      pMsg->len < (int32_t)(2 * sizeof(int32_t))) {
+    return false;
+  }
+  SCatalog* pCtg = pTask->pJob->pCtg;
+  STableRangeReq* pReq = ctgFindTableRangeReq(pTask->pJob, pName);
+  int32_t frameLen = 0;
+  memcpy(&frameLen, pMsg->pData, sizeof(frameLen));
+  int32_t off = frameLen + (int32_t)sizeof(frameLen);
+  if (NULL == pReq) {
+    return false;
+  }
+  if (frameLen < 0 || off + (int32_t)sizeof(int32_t) > pMsg->len) {
+    return false;
+  }
+  STableColumnRangeRsp rsp = {0};
+  int32_t              dcode = tDeserializeSTableColumnRangeRsp((char*)pMsg->pData + off, pMsg->len - off, &rsp);
+  if (dcode != 0 || rsp.version != TABLE_COLUMN_RANGE_VERSION) {
+    return false;
+  }
+  memset(pRange, 0, sizeof(*pRange));
+  pRange->colId = rsp.colId;
+  pRange->type = rsp.type;
+  pRange->have = rsp.have != 0;
+  pRange->lo = rsp.lo;
+  pRange->hi = rsp.hi;
+  pRange->rows = rsp.rows;
+  pRange->distinct = rsp.distinct;
+  pRange->sampledAtMs = taosGetTimestampMs();
+  tstrncpy(pRange->colName, pReq->colName, sizeof(pRange->colName));
+  /* Store it right away: the response that carried it may trigger a follow-up fetch and return
+   * before the common cache-update step. A skipped sort-key sample on a non-super table is not
+   * a real observation, so it must not hide a later sampling request for another query. */
+  if (!((pReq->flags & (TABLE_COLUMN_RANGE_FLAG_SORT_KEY | TABLE_COLUMN_RANGE_FLAG_TIME_RANGE)) && !rsp.have)) {
+    (void)catalogPutCachedColumnRange(pCtg, pName, pReq->colName, &rsp);
+  }
+  return true;
+}
+
+/*
+ * A stable's schema comes from mnode while its data lives on the vnodes. When such a meta fetch
+ * asked for a sample, follow it with the same vnode table-meta request (carrying the sample) for
+ * one vgroup; the vnode response completes the task through the regular handler.
+ */
+static int32_t ctgFetchStableSampleFromVnode(SCtgTask* pTask, SCtgTaskReq* tReq, const SName* pName, int32_t flag,
+                                             bool* pLaunched) {
+  *pLaunched = false;
+  SCatalog* pCtg = pTask->pJob->pCtg;
+  STableRangeReq* pRangeReq = ctgFindTableRangeReq(pTask->pJob, pName);
+  if (NULL == pRangeReq || !CTG_FLAG_IS_STB(flag)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SCatalogColumnRange cached = {0};
+  if (catalogGetCachedColumnRange(pCtg, pName, pRangeReq->colName, &cached) == TSDB_CODE_SUCCESS && !cached.expired) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char dbFName[TSDB_DB_FNAME_LEN] = {0};
+  (void)tNameGetFullDbName(pName, dbFName);
+  SCtgDBCache* dbCache = NULL;
+  CTG_ERR_RET(ctgAcquireVgInfoFromCache(pCtg, dbFName, &dbCache));
+  if (NULL == dbCache) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SVgroupInfo vgInfo = {0};
+  int32_t     code = ctgGetVgInfoFromHashValue(pCtg, &pTask->pJob->conn.mgmtEps, dbCache->vgCache.vgInfo, pName, &vgInfo);
+  ctgReleaseVgInfoToCache(pCtg, dbCache);
+  CTG_ERR_RET(code);
+
+  *pLaunched = true;
+  return ctgGetTbMetaFromVnode(pCtg, &pTask->pJob->conn, pName, &vgInfo, NULL, tReq);
+}
+
 int32_t ctgHandleGetTbMetaRsp(SCtgTaskReq* tReq, int32_t reqType, const SDataBuf* pMsg, int32_t rspCode) {
   int32_t           code = 0;
   SCtgDBCache*      dbCache = NULL;
@@ -3290,6 +3372,10 @@ int32_t ctgHandleGetTbMetaRsp(SCtgTaskReq* tReq, int32_t reqType, const SDataBuf
   }
 
   CTG_ERR_JRET(ctgProcessRspMsg(pMsgCtx->out, reqType, pMsg->pData, pMsg->len, rspCode, pMsgCtx->target));
+
+  SCtgColumnRange range = {0};
+  bool            hasRange = ctgParseColumnRangeRsp(pTask, pName, pMsg, &range);
+  (void)hasRange;
 
   switch (reqType) {
     case TDMT_MND_USE_DB: {
@@ -3582,6 +3668,10 @@ int32_t ctgHandleGetTbMetasRsp(SCtgTaskReq* tReq, int32_t reqType, const SDataBu
 
   CTG_ERR_JRET(ctgProcessRspMsg(pMsgCtx->out, reqType, pMsg->pData, pMsg->len, rspCode, pMsgCtx->target));
 
+  SCtgColumnRange range = {0};
+  bool            hasRange = ctgParseColumnRangeRsp(pTask, pName, pMsg, &range);
+  (void)hasRange;
+
   switch (reqType) {
     case TDMT_MND_USE_DB: {
       SUseDbOutput* pOut = (SUseDbOutput*)pMsgCtx->out;
@@ -3638,6 +3728,18 @@ int32_t ctgHandleGetTbMetasRsp(SCtgTaskReq* tReq, int32_t reqType, const SDataBu
         TSWAP(pMsgCtx->out, pMsgCtx->lastOut);
         STableMetaOutput* pLastOut = (STableMetaOutput*)pMsgCtx->out;
         TSWAP(pLastOut->tbMeta, pOut->tbMeta);
+      }
+
+      if (CTG_IS_META_TABLE(pOut->metaType) && NULL != pOut->tbMeta &&
+          TSDB_SUPER_TABLE == pOut->tbMeta->tableType && !pOut->tbMeta->virtualStb) {
+        bool    launched = false;
+        int32_t sampleCode = ctgFetchStableSampleFromVnode(pTask, tReq, pName, flag, &launched);
+        if (TSDB_CODE_SUCCESS != sampleCode) {
+          CTG_ERR_JRET(sampleCode);
+        }
+        if (launched) {
+          return TSDB_CODE_SUCCESS;
+        }
       }
 
       break;
@@ -5244,7 +5346,7 @@ int32_t ctgLaunchGetTbMetasTask(SCtgTask* pTask) {
 
     ctgDebug("QID:0x%" PRIx64 ", job:0x%" PRIx64 ", check tb metas in db:%s, tbNum:%d", pTask->pJob->queryId,
              pTask->pJob->refId, pReq->dbFName, (int32_t)taosArrayGetSize(pReq->pTables));
-    CTG_ERR_RET(ctgGetTbMetasFromCache(pCtg, pConn, pCtx, i, &fetchIdx, baseResIdx, pReq->pTables, autoCreate));
+    CTG_ERR_RET(ctgGetTbMetasFromCache(pCtg, pConn, pCtx, pTask->pJob, i, &fetchIdx, baseResIdx, pReq->pTables, autoCreate));
 
     baseResIdx += taosArrayGetSize(pReq->pTables);
   }

@@ -6682,11 +6682,108 @@ static int32_t castDecodeJsonInput(const char *data, int16_t *pType, const char 
   return TSDB_CODE_QRY_JSON_NOT_SUPPORT_ERROR;
 }
 
+#define CAST_FIXED_SRC_TYPES(X) \
+  X(TSDB_DATA_TYPE_BOOL, bool) \
+  X(TSDB_DATA_TYPE_TINYINT, int8_t) \
+  X(TSDB_DATA_TYPE_UTINYINT, uint8_t) \
+  X(TSDB_DATA_TYPE_SMALLINT, int16_t) \
+  X(TSDB_DATA_TYPE_USMALLINT, uint16_t) \
+  X(TSDB_DATA_TYPE_INT, int32_t) \
+  X(TSDB_DATA_TYPE_UINT, uint32_t) \
+  X(TSDB_DATA_TYPE_BIGINT, int64_t) \
+  X(TSDB_DATA_TYPE_UBIGINT, uint64_t) \
+  X(TSDB_DATA_TYPE_TIMESTAMP, int64_t) \
+  X(TSDB_DATA_TYPE_FLOAT, float) \
+  X(TSDB_DATA_TYPE_DOUBLE, double)
+
+#define CAST_FIXED_DST_TYPES(X, SRC_C) \
+  X(TSDB_DATA_TYPE_BOOL, bool, SRC_C) \
+  X(TSDB_DATA_TYPE_TINYINT, int8_t, SRC_C) \
+  X(TSDB_DATA_TYPE_UTINYINT, uint8_t, SRC_C) \
+  X(TSDB_DATA_TYPE_SMALLINT, int16_t, SRC_C) \
+  X(TSDB_DATA_TYPE_USMALLINT, uint16_t, SRC_C) \
+  X(TSDB_DATA_TYPE_INT, int32_t, SRC_C) \
+  X(TSDB_DATA_TYPE_UINT, uint32_t, SRC_C) \
+  X(TSDB_DATA_TYPE_BIGINT, int64_t, SRC_C) \
+  X(TSDB_DATA_TYPE_UBIGINT, uint64_t, SRC_C) \
+  X(TSDB_DATA_TYPE_TIMESTAMP, int64_t, SRC_C) \
+  X(TSDB_DATA_TYPE_FLOAT, float, SRC_C) \
+  X(TSDB_DATA_TYPE_DOUBLE, double, SRC_C)
+
+#define CAST_FIXED_OUT(DST_ENUM, DST_C, SRC_C) \
+  case DST_ENUM: { \
+    if ((int32_t)sizeof(DST_C) != out->info.bytes) break; \
+    const SRC_C* src = (const SRC_C*)in->pData; \
+    DST_C*       dst = (DST_C*)out->pData; \
+    if (!inNull) { \
+      for (int32_t i = 0; i < rows; ++i) { \
+        dst[i] = (DST_C)src[i]; \
+      } \
+    } else { \
+      for (int32_t i = 0; i < rows; ++i) { \
+        if (BMIsNull(inBm, i)) { \
+          BMCharPos(outBm, i) |= (uint8_t)(1u << (7u - BitPos(i))); \
+          memset((char*)out->pData + out->info.bytes * i, 0, out->info.bytes); \
+          out->hasNull = true; \
+        } else { \
+          dst[i] = (DST_C)src[i]; \
+        } \
+      } \
+    } \
+    handled = true; \
+  } break;
+
+#define CAST_FIXED_SRC_CASE(SRC_ENUM, SRC_C) \
+  case SRC_ENUM: { \
+    if ((int32_t)sizeof(SRC_C) != in->info.bytes) break; \
+    switch (outType) { \
+      CAST_FIXED_DST_TYPES(CAST_FIXED_OUT, SRC_C) \
+      default: break; \
+    } \
+  } break;
+
+static bool castFixedNumericFast(SScalarParam *pInput, SScalarParam *pOutput, int16_t inType,
+                                 int16_t outType) {
+  const SColumnInfoData *in = pInput[0].columnData;
+  SColumnInfoData       *out = pOutput->columnData;
+  int32_t                rows = pInput[0].numOfRows;
+  if (in == NULL || out == NULL || in->pData == NULL || out->pData == NULL || out->nullbitmap == NULL) {
+    return false;
+  }
+  if (rows <= 0) {
+    return rows == 0;
+  }
+  bool                   inNull = in->hasNull && in->nullbitmap != NULL;
+  const unsigned char   *inBm = (const unsigned char*)in->nullbitmap;
+  unsigned char         *outBm = (unsigned char*)out->nullbitmap;
+  memset(outBm, 0, BitmapLen(rows));
+
+  bool handled = false;
+  switch (inType) {
+    CAST_FIXED_SRC_TYPES(CAST_FIXED_SRC_CASE)
+    default: break;
+  }
+  if (!handled) {
+    return false;
+  }
+  pOutput->numOfRows = rows;
+  return true;
+}
+
+#undef CAST_FIXED_SRC_CASE
+#undef CAST_FIXED_OUT
+#undef CAST_FIXED_DST_TYPES
+#undef CAST_FIXED_SRC_TYPES
+
 int32_t castFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   int16_t colInputType = GET_PARAM_TYPE(&pInput[0]);
   int32_t inputLen = GET_PARAM_BYTES(&pInput[0]);
   int16_t outputType = GET_PARAM_TYPE(&pOutput[0]);
   int64_t outputLen = GET_PARAM_BYTES(&pOutput[0]);
+
+  if (castFixedNumericFast(pInput, pOutput, colInputType, outputType)) {
+    return TSDB_CODE_SUCCESS;
+  }
 
   int32_t code = TSDB_CODE_SUCCESS;
   char   *convBuf = taosMemoryMalloc(inputLen);

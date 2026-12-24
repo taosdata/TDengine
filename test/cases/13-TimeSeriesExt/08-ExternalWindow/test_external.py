@@ -246,6 +246,44 @@ class TestExternal:
             assert tdSql.queryResult == expected, function
             natural_results[function] = list(expected)
 
+        # An external window without aggregate functions must still bind its window
+        # pseudo columns and the ORDER BY key through the window's own output block.
+        # The planner used to resolve such projections only against the child scan and
+        # failed with "Planner slot key not found (0x80002704)".
+        tdSql.query(f"select _wstart, _wend from samples {clause} order by _wstart")
+        tdSql.checkRows(7)
+        assert len({row[1] for row in tdSql.queryResult}) == 2
+
+        # An ORDER BY key above an aggregate-free external window comes in three shapes:
+        # a selected pseudo column, a pseudo column or expression the projection list does
+        # not carry (the window has to materialize it), and an input column the projection
+        # list does not carry (the window has to pass it through). The hidden key used to be
+        # bound to the window's own output slot, which the executor then resolved against the
+        # input block: "Out of range" for the second slot, "invalid order by expr type" for a
+        # pseudo-column key that was not selected, and a wrong input column whenever the slot
+        # indexes happened to overlap. Ties inside one window are unordered, so the assertions
+        # compare the key values or the multiset, never the order within a window.
+        tdSql.query(f"select cast(_wstart as bigint), cast(_wend as bigint) from samples {clause} order by _wend")
+        assert tdSql.queryResult == [(base, base + 2999)] * 3 + [(base + 2000, base + 5999)] * 4
+
+        tdSql.query(f"select cast(_wstart as bigint) from samples {clause} order by _wend")
+        assert [row[0] for row in tdSql.queryResult] == [base] * 3 + [base + 2000] * 4
+
+        tdSql.query(f"select cast(_wstart as bigint) from samples {clause} order by cast(_wstart as bigint)")
+        assert [row[0] for row in tdSql.queryResult] == [base] * 3 + [base + 2000] * 4
+
+        tdSql.query(f"select cast(ts as bigint) from samples {clause} order by ts")
+        assert [row[0] for row in tdSql.queryResult] == [
+            base, base + 1000, base + 2000, base + 2000, base + 3000, base + 4000, base + 5000]
+
+        tdSql.query(f"select v from samples {clause} order by v")
+        tdSql.checkRows(7)
+        assert [row[0] for row in tdSql.queryResult if row[0] is not None] == [1, 2, 4, 4, 8, 16]
+
+        tdSql.query(f"select v from samples {clause} order by _wstart")
+        tdSql.checkRows(7)
+        assert sorted(row[0] for row in tdSql.queryResult if row[0] is not None) == [1, 2, 4, 4, 8, 16]
+
         tdSql.query(f"select w.label, cast(ts as bigint), sample(v, 2) from samples {clause}")
         tdSql.checkRows(4)
         values_by_ts = {base + i * 1000: value for i, value in enumerate(values)}
@@ -1219,7 +1257,8 @@ class TestExternal:
         
         self.sqlFile = os.path.join(os.path.dirname(__file__), "in", "no_partition_in_subquery.in")
         self.ansFile = os.path.join(os.path.dirname(__file__), "ans", "no_partition_in_subquery.ans")
-        tdCom.compare_testcase_result(self.sqlFile, self.ansFile, "no_partition_in_subquery")
+        # A partition-by query in this file has no ORDER BY; compare its rows as a set.
+        tdCom.compare_testcase_result(self.sqlFile, self.ansFile, "no_partition_in_subquery", sort_rows=True)
 
         self.sqlFile = os.path.join(os.path.dirname(__file__), "in", "partition_group_and_subquery.in")
         self.ansFile = os.path.join(os.path.dirname(__file__), "ans", "partition_group_and_subquery.ans")

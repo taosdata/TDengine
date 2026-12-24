@@ -411,6 +411,11 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80000744 | Invalid correlation node                                                   | 相关子查询节点不符合数据契约。                                                                                | 保留现场和日志，github 上报 issue                                                                                                 |
 | 0x80000745 | Correlated subquery active call limit exceeded | 当前节点上同一根查询的活动相关调用数达到上限。 | 减少并发相关子查询调用。 |
 | 0x80000746 | Correlated subquery blocking call limit exceeded | 当前节点的新增阻塞相关调用数达到上限。 | 降低查询负载后重试。 |
+| 0x80000747 | Invalid block handoff plan: mode not decided or inconsistent | 查询计划的块交接模式未确定或前后不一致 | 保留现场和日志，github 上报 issue |
+| 0x80000748 | Operator does not implement block handoff | 查询计划要求块交接的算子未实现该能力 | 保留现场和日志，github 上报 issue |
+| 0x80000749 | Block handoff requires same-process execution | 块交接要求在同一进程内执行，当前并行计划跨进程 | 保留现场和日志，github 上报 issue |
+| 0x8000074A | Block handoff is not allowed in stream execution | 流式计算中不允许使用块交接 | 保留现场和日志，github 上报 issue |
+| 0x8000074B | Block handoff protocol mismatch | 块交接的生产者与消费者协议不一致 | 保留现场和日志，github 上报 issue |
 
 #### grant
 

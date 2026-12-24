@@ -20,6 +20,7 @@
 #include "taoserror.h"
 #include "tglobal.h"
 
+
 #define SPLIT_FLAG_MASK(n) (1 << n)
 
 #define SPLIT_FLAG_STABLE_SPLIT SPLIT_FLAG_MASK(0)
@@ -31,6 +32,13 @@
 // readers directly, so the org-vgId-keyed agg exchange param matches the source nodeId.
 #define SPLIT_FLAG_VTB_AGG_PUSHDOWN SPLIT_FLAG_MASK(2)
 #define SPLIT_FLAG_LOCAL_BLOCK_EXCHANGE SUBPLAN_SPLIT_FLAG_LOCAL_BLOCK_EXCHANGE
+/*
+ * The parallel stage owns this fragment end to end: it generated the vgroup/reader/storage
+ * boundaries together with the exchange, so the generic split must not reinterpret any part of
+ * it. The flag lives on every subplan of the fragment; splMatch() stops at the fragment root so a
+ * parent's split rule cannot descend into it either.
+ */
+#define SPLIT_FLAG_PARALLEL_OWNED SPLIT_FLAG_MASK(4)
 #define FAST_INTERVAL_MAX_PARTIAL_ROW_BYTES 500
 
 #define SPLIT_FLAG_SET_MASK(val, mask)  (val) |= (mask)
@@ -43,6 +51,13 @@ typedef struct SSplitContext {
   bool          localBlockExchange;
   bool          split;
 } SSplitContext;
+
+/* The query reached parallel-execution analysis (auto-enable or an effective PARA_CONTROL
+ * hint). Only such queries may use the parallel-only split shapes; everything else keeps the
+ * serial plan. */
+static bool splParaExecution(const SSplitContext* pCxt) {
+  return NULL != pCxt && NULL != pCxt->pPlanCxt && pCxt->pPlanCxt->paraExecution;
+}
 
 typedef int32_t (*FSplit)(SSplitContext* pCxt, SLogicSubplan* pSubplan);
 
@@ -92,14 +107,15 @@ static void splSetSubplanVgroups(SLogicSubplan* pSubplan, SLogicNode* pNode) {
   }
 }
 
-static SLogicSubplan* splCreateScanSubplan(SSplitContext* pCxt, SLogicNode* pNode, int32_t flag) {
+static SLogicSubplan* splCreateScanSubplanWithGroup(uint64_t queryId, SLogicNode* pNode, int32_t groupId,
+                                                    int32_t flag) {
   SLogicSubplan* pSubplan = NULL;
   terrno = nodesMakeNode(QUERY_NODE_LOGIC_SUBPLAN, (SNode**)&pSubplan);
   if (NULL == pSubplan) {
     return NULL;
   }
-  pSubplan->id.queryId = pCxt->queryId;
-  pSubplan->id.groupId = pCxt->groupId;
+  pSubplan->id.queryId = queryId;
+  pSubplan->id.groupId = groupId;
   // External scans and virtual-table scans do not bind directly to vnode
   // endpoints, so they must enter the scheduler as MERGE subplans.
   if (nodeType(pNode) == QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN ||
@@ -115,6 +131,37 @@ static SLogicSubplan* splCreateScanSubplan(SSplitContext* pCxt, SLogicNode* pNod
   splSetSubplanVgroups(pSubplan, pNode);
   SPLIT_FLAG_SET_MASK(pSubplan->splitFlag, flag);
   return pSubplan;
+}
+
+static SLogicSubplan* splCreateScanSubplan(SSplitContext* pCxt, SLogicNode* pNode, int32_t flag) {
+  return splCreateScanSubplanWithGroup(pCxt->queryId, pNode, pCxt->groupId, flag);
+}
+
+/*
+ * Builds the producer half of a parallel aggregate: the stage hands over the subtree it detached
+ * from the aggregate and the group id it allocated, and gets a scan subplan back. The stable-split
+ * flag keeps the generic split from peeling the producer again; the stage already decided this
+ * shape.
+ */
+SLogicSubplan* splCreateParaProducerSubplan(SPlanContext* pCxt, SLogicNode* pNode, int32_t groupId) {
+  return splCreateScanSubplanWithGroup(pCxt->queryId, pNode, groupId, SPLIT_FLAG_STABLE_SPLIT);
+}
+
+bool splSubplanIsParaOwned(const SLogicSubplan* pSubplan) {
+  return NULL != pSubplan && SPLIT_FLAG_TEST_MASK(pSubplan->splitFlag, SPLIT_FLAG_PARALLEL_OWNED);
+}
+
+void splMarkParaOwnedFragment(SLogicSubplan* pSubplan, const char* pReason) {
+  if (NULL == pSubplan) {
+    return;
+  }
+
+  SPLIT_FLAG_SET_MASK(pSubplan->splitFlag, SPLIT_FLAG_PARALLEL_OWNED);
+  planDebug("QID:0x%" PRIx64 ", parallel stage owns fragment, groupId:%d, subplanType:%d, rootType:%d, reason:%s",
+            pSubplan->id.queryId, pSubplan->id.groupId, (int)pSubplan->subplanType,
+            NULL == pSubplan->pNode ? -1 : (int)nodeType((SNode*)pSubplan->pNode),
+            NULL == pReason ? "" : pReason);
+
 }
 
 static bool splHasScan(SLogicNode* pNode) {
@@ -161,14 +208,15 @@ static int32_t splCreateSubplan(SSplitContext* pCxt, SLogicNode* pNode, SLogicSu
   return code;
 }
 
-static int32_t splCreateExchangeNode(SSplitContext* pCxt, SLogicNode* pChild, SExchangeLogicNode** pOutput) {
+static int32_t splCreateExchangeNodeWithGroup(SLogicNode* pChild, int32_t groupId,
+                                              SExchangeLogicNode** pOutput) {
   SExchangeLogicNode* pExchange = NULL;
   int32_t code = TSDB_CODE_SUCCESS;
 
   PLAN_ERR_JRET(nodesMakeNode(QUERY_NODE_LOGIC_PLAN_EXCHANGE, (SNode**)&pExchange));
 
-  pExchange->srcStartGroupId = pCxt->groupId;
-  pExchange->srcEndGroupId = pCxt->groupId;
+  pExchange->srcStartGroupId = groupId;
+  pExchange->srcEndGroupId = groupId;
   pExchange->node.precision = pChild->precision;
   pExchange->node.dynamicOp = pChild->dynamicOp;
   pExchange->node.inputTsOrder = pChild->inputTsOrder;
@@ -199,6 +247,84 @@ _return:
   return code;
 }
 
+static int32_t splCreateExchangeNode(SSplitContext* pCxt, SLogicNode* pChild, SExchangeLogicNode** pOutput) {
+  return splCreateExchangeNodeWithGroup(pChild, pCxt->groupId, pOutput);
+}
+
+/*
+ * Attaches the exchange the stage asked for under the consumer node and points it at the group id
+ * the stage allocated. No decision is made here: the consumer's descriptor already says it takes
+ * an exchange input, and the stage builds the contract from the producer descriptor.
+ */
+int32_t splCreateParaProducerExchange(SLogicNode* pParent, SLogicNode* pChild, int32_t groupId,
+                                      SExchangeLogicNode** ppExchange) {
+  SExchangeLogicNode* pExchange = NULL;
+  int32_t             code = splCreateExchangeNodeWithGroup(pChild, groupId, &pExchange);
+  if (TSDB_CODE_SUCCESS == code) {
+    pExchange->node.pParent = pParent;
+    code = nodesListMakeAppend(&pParent->pChildren, (SNode*)pExchange);
+  }
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyNode((SNode*)pExchange);
+    return code;
+  }
+  *ppExchange = pExchange;
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * The stage hands over a node that is still attached to its consumer (the virtual-stable DQC
+ * under its projection, for instance): its former parent becomes the exchange consumer and the
+ * node itself is about to become the producer subplan root. The exchange takes exactly the
+ * node's place, so a parent with several inputs keeps the others untouched.
+ */
+int32_t splReplaceWithParaProducerExchange(SLogicSubplan* pSubplan, SLogicNode* pChild, int32_t groupId,
+                                           SExchangeLogicNode** ppExchange) {
+  if (NULL == pSubplan || NULL == pChild || NULL == ppExchange) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SExchangeLogicNode* pExchange = NULL;
+  int32_t             code = splCreateExchangeNodeWithGroup(pChild, groupId, &pExchange);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  code = replaceLogicNode(pSubplan, pChild, (SLogicNode*)pExchange);
+  if (TSDB_CODE_SUCCESS != code) {
+    planError("%s failed to replace the node with its parallel producer exchange, code:%s", __func__,
+              tstrerror(code));
+    nodesDestroyNode((SNode*)pExchange);
+    return code;
+  }
+  *ppExchange = pExchange;
+  return TSDB_CODE_SUCCESS;
+}
+
+// LEASTSQUARES(expr, start_val, step_val) derives its synthetic independent
+// variable from row processing order. Cross-vgroup exchange must therefore
+// consume sources in a stable sequence to keep slope/intercept deterministic.
+static bool splAggHasLeastSquares(SLogicNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+
+  for (SLogicNode* pCur = pNode; NULL != pCur; pCur = pCur->pParent) {
+    if (QUERY_NODE_LOGIC_PLAN_AGG != nodeType(pCur)) {
+      continue;
+    }
+
+    SAggLogicNode* pAgg = (SAggLogicNode*)pCur;
+    SNode*         pFunc = NULL;
+    FOREACH(pFunc, pAgg->pAggFuncs) {
+      if (QUERY_NODE_FUNCTION == nodeType(pFunc) &&
+          FUNCTION_TYPE_LEASTSQUARES == ((SFunctionNode*)pFunc)->funcType) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 static int32_t splCreateExchangeNodeForSubplan(SSplitContext* pCxt, SLogicSubplan* pSubplan, SLogicNode* pSplitNode,
                                                ESubplanType subplanType, bool seqScan, bool localBlockExchange) {
   SExchangeLogicNode* pExchange = NULL;
@@ -213,7 +339,19 @@ static int32_t splCreateExchangeNodeForSubplan(SSplitContext* pCxt, SLogicSubpla
   }
 
   pExchange->dynTbname = nodeType(pSplitNode) == QUERY_NODE_LOGIC_PLAN_SCAN ? ((SScanLogicNode*)pSplitNode)->phTbnameScan : false;
-  pExchange->seqRecvData = seqScan;
+  // The exchange owns the externally visible output-shard fetch contract; its
+  // own execution descriptor stays disabled because it does not create paras.
+  // The contract is a projection of the producer descriptor the stage decided:
+  // derive it through the one shared rule instead of re-deciding it here.
+  if (pSplitNode->paraPlan.para.enabled && pSplitNode->paraPlan.para.outputMode != OUTPUT_SHARD_NONE) {
+    planBuildExchangeParaContract(&pSplitNode->paraPlan.para, &pExchange->paraContract);
+  }
+  // Only force sequential receive for static (non-dynamic) exchanges. Dynamic
+  // exchanges (virtual-table, federated, stream, ...) discover their sources at
+  // runtime; forcing seqRecvData there drops or misorders rows. See
+  // splAggHasLeastSquares().
+  pExchange->seqRecvData = seqScan || pExchange->paraContract.exchangeFetchOrdered ||
+                           (splAggHasLeastSquares(pSplitNode) && !pExchange->node.dynamicOp);
   pExchange->localBlockExchange = localBlockExchange;
 
   PLAN_ERR_JRET(replaceLogicNode(pSubplan, pSplitNode, (SLogicNode*)pExchange));
@@ -283,6 +421,11 @@ static bool splMatchByNode(SSplitContext* pCxt, SLogicSubplan* pSubplan, SLogicN
 }
 
 static bool splMatch(SSplitContext* pCxt, SLogicSubplan* pSubplan, int32_t flag, FSplFindSplitNode func, void* pInfo) {
+  if (splSubplanIsParaOwned(pSubplan)) {
+    planDebug("QID:0x%" PRIx64 ", split skips parallel-owned fragment, groupId:%d, ruleFlag:%d", pCxt->queryId,
+              pSubplan->id.groupId, flag);
+    return false;
+  }
   if (!SPLIT_FLAG_TEST_MASK(pSubplan->splitFlag, flag)) {
     if (splMatchByNode(pCxt, pSubplan, pSubplan->pNode, func, pInfo)) {
       return true;
@@ -291,6 +434,104 @@ static bool splMatch(SSplitContext* pCxt, SLogicSubplan* pSubplan, int32_t flag,
   SNode* pChild;
   FOREACH(pChild, pSubplan->pChildren) {
     if (splMatch(pCxt, (SLogicSubplan*)pChild, flag, func, pInfo)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*
+ * A parallel-owned fragment marked dynamicShards is the virtual-stable producer. Its DQC must
+ * still hand its scans to vnode subplans: exchange parameters are only understood by exchange
+ * operators, so the DQC cannot run over local scans. The virtual-table rules may therefore
+ * enter such a fragment; every other rule keeps skipping it.
+ */
+static bool splSubplanIsDynamicShards(const SLogicSubplan* pSubplan) {
+  return NULL != pSubplan && NULL != pSubplan->pNode && pSubplan->pNode->paraPlan.para.dynamicShards;
+}
+
+/*
+ * Mark a scan subplan produced inside a dynamic parallel fragment. It executes like any other
+ * parallel scan producer -- execution shards sharing one sink -- except that the shard count is
+ * a runtime capacity decided by the DQC above it: it starts with one shard and the others are
+ * materialised when a fetch names them.
+ */
+static void splMarkDynamicShardSource(SLogicSubplan* pSubplan, const SLogicSubplan* pParent) {
+  if (NULL == pSubplan || NULL == pSubplan->pNode || NULL == pParent || NULL == pParent->pNode) {
+    return;
+  }
+  /*
+   * Only a fragment that actually runs in parallel can grow scan shards. A descriptor can be
+   * dynamic and disabled at the same time -- the DQC's copy inside a producer whose real
+   * descriptor sits on an ancestor -- and that fragment stays at one execution shard, so its
+   * children must stay one stream too.
+   */
+  if (!pParent->pNode->paraPlan.para.enabled) {
+    return;
+  }
+  int32_t capacity = pParent->pNode->paraPlan.para.maxParaCount;
+  if (capacity < 2) {
+    return;
+  }
+  SParaExecDesc* pPara = &pSubplan->pNode->paraPlan.para;
+  pPara->enabled = true;
+  pPara->dynamicShards = true;
+  /* Consumer side of the dynamic flow: fetches name the shards, so they are not advertised. */
+  pPara->dynamicScanSource = true;
+  pPara->inputType = PARA_EXEC_TABLE;
+  pPara->inputMethod = PARA_METHOD_METADATA;
+  pPara->outputMode = OUTPUT_SHARD_KEEP_INPUT;
+  pPara->maxParaCount = capacity;
+  pPara->outputDimValid = false;
+  pPara->parentParaSuggestValid = false;
+  pPara->selfOutputValid = false;
+  pPara->isRoot = false;
+}
+
+static bool splSubplanHasDynamicShards(const SLogicSubplan* pSubplan) {
+  if (NULL == pSubplan) {
+    return false;
+  }
+  if (splSubplanIsDynamicShards(pSubplan)) {
+    return true;
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pSubplan->pChildren) {
+    if (splSubplanHasDynamicShards((const SLogicSubplan*)pChild)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool splMatchInDynamicFragment(SSplitContext* pCxt, SLogicSubplan* pSubplan, int32_t flag,
+                                      FSplFindSplitNode func, void* pInfo) {
+  if (splSubplanIsParaOwned(pSubplan) && !splSubplanIsDynamicShards(pSubplan)) {
+    /*
+     * A chained outer stage (sort/window/join) can own a wrapper fragment whose child
+     * subplan is the dynamic virtual-stable producer. Descend into such children without
+     * matching the wrapper's own node tree; other parallel-owned fragments stay skipped.
+     */
+    SNode* pChild = NULL;
+    FOREACH(pChild, pSubplan->pChildren) {
+      SLogicSubplan* pChildSubplan = (SLogicSubplan*)pChild;
+      if (splSubplanHasDynamicShards(pChildSubplan) &&
+          splMatchInDynamicFragment(pCxt, pChildSubplan, flag, func, pInfo)) {
+        return true;
+      }
+    }
+    planDebug("QID:0x%" PRIx64 ", split skips parallel-owned fragment, groupId:%d, ruleFlag:%d", pCxt->queryId,
+              pSubplan->id.groupId, flag);
+    return false;
+  }
+  if (!SPLIT_FLAG_TEST_MASK(pSubplan->splitFlag, flag)) {
+    if (splMatchByNode(pCxt, pSubplan, pSubplan->pNode, func, pInfo)) {
+      return true;
+    }
+  }
+  SNode* pChild;
+  FOREACH(pChild, pSubplan->pChildren) {
+    if (splMatchInDynamicFragment(pCxt, (SLogicSubplan*)pChild, flag, func, pInfo)) {
       return true;
     }
   }
@@ -622,6 +863,18 @@ static bool stbSplNeedSplit(SFindSplitNodeCtx* pCtx, SLogicNode* pNode) {
     case QUERY_NODE_LOGIC_PLAN_PARTITION:
       return stbSplIsMultiTbScanChild(pNode);
     case QUERY_NODE_LOGIC_PLAN_AGG:
+      /*
+       * A parallel aggregate was already turned into its exchange topology by
+       * the parallel stage and is marked splitDone, so it never reaches here.
+       * An enabled descriptor that still does is not a split candidate: the
+       * split does not know how to build the producer contract, and splitting
+       * it as an ordinary aggregate would contradict the descriptor.
+       */
+      if (pNode->paraPlan.para.enabled) {
+        planError("%s parallel aggregate reached the generic split without its exchange topology, node:%p",
+                  __func__, pNode);
+        return false;
+      }
       return (!stbSplHasGatherExecFunc(((SAggLogicNode*)pNode)->pAggFuncs) ||
               isPartTableAgg((SAggLogicNode*)pNode)) &&
              (stbSplHasMultiTbScan(pNode) && !stbSplIsTableCountQuery(pNode));
@@ -849,8 +1102,41 @@ _return:
   return code;
 }
 
-static int32_t stbSplCreatePartWindowNode(SSplitContext* pCxt, SWindowLogicNode* pMergeWindow,
-                                          SLogicNode** pPartWindow, SNodeList** pMergeKeys) {
+static int32_t stbSplCreateMergeKeysByPrimaryKey(SNode* pPrimaryKey, EOrder order, SNodeList** pMergeKeys);
+static int32_t stbSplAppendSecondPrimaryKeyMergeKey(SLogicNode* pChild, EOrder order, SNodeList** pMergeKeys);
+
+/*
+ * Order keys for a window consumer that merges producer shards: group tags first so every group
+ * stays contiguous, then the primary timestamp (and the second primary key for state windows).
+ * The caller owns the returned list.
+ */
+int32_t splCreateWindowOrderKeys(SWindowLogicNode* pWindow, const SNodeList* pGroupTags, SLogicNode* pChild,
+                                 SNodeList** pOrderKeys) {
+  if (NULL == pWindow || NULL == pChild || NULL == pOrderKeys) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (NULL != pGroupTags) {
+    SNode* pTag = NULL;
+    FOREACH(pTag, pGroupTags) {
+      code = stbSplCreateMergeKeysByExpr(pTag, ORDER_ASC, pOrderKeys);
+      if (TSDB_CODE_SUCCESS != code) {
+        return code;
+      }
+    }
+  }
+  code = stbSplCreateMergeKeysByPrimaryKey(pWindow->pTspk, pWindow->node.inputTsOrder, pOrderKeys);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  if (WINDOW_TYPE_STATE == pWindow->winType) {
+    code = stbSplAppendSecondPrimaryKeyMergeKey(pChild, pWindow->node.inputTsOrder, pOrderKeys);
+  }
+  return code;
+}
+
+int32_t splCreatePartWindowNode(SPlanContext* pPlanCxt, SWindowLogicNode* pMergeWindow, SLogicNode** pPartWindow,
+                                SNodeList** pMergeKeys) {
   int32_t    code = TSDB_CODE_SUCCESS;
   SNodeList* pFunc = pMergeWindow->pFuncs;
   pMergeWindow->pFuncs = NULL;
@@ -874,17 +1160,17 @@ static int32_t stbSplCreatePartWindowNode(SSplitContext* pCxt, SWindowLogicNode*
   int32_t indexExt = -1;
   const SColumnNode* pMergeTspk = (const SColumnNode*)pMergeWindow->pTspk;
   PLAN_ERR_JRET(stbSplRewriteFuns(pFunc, &pPartWin->pFuncs, NULL, &pMergeWindow->pFuncs));
-  if (inStreamCalcClause(pCxt->pPlanCxt)) {
+  if (inStreamCalcClause(pPlanCxt)) {
     /**
       For stream calc query, we need the _twstart or _tprev_ts placeholder
       in the part window to merge part results together.
     */
-    const SPlanStreamContext* stream = &pCxt->pPlanCxt->streamCxt;
+    const SPlanStreamContext* stream = &pPlanCxt->streamCxt;
     PLAN_ERR_JRET(stbSplAppendPlaceHolder(pPartWin->pFuncs, &indexExt,
                                           stream->triggerPrecision,
                                           stream->triggerWinType));
   }
-  if (pMergeWindow->winType == WINDOW_TYPE_EXTERNAL && !inStreamCalcClause(pCxt->pPlanCxt)) {
+  if (pMergeWindow->winType == WINDOW_TYPE_EXTERNAL && !inStreamCalcClause(pPlanCxt)) {
     /**
       For external window query, we still need an explicit _wstart placeholder
       on the partial window output so merged external-window aggregation can
@@ -893,7 +1179,7 @@ static int32_t stbSplCreatePartWindowNode(SSplitContext* pCxt, SWindowLogicNode*
     */
     PLAN_ERR_JRET(stbSplAppendWStart(&pPartWin->pFuncs, &index,
                                      pMergeTspk->node.resType.precision));
-  } else if (!pCxt->pPlanCxt->streamCxt.hasExtWindow) {
+  } else if (!pPlanCxt->streamCxt.hasExtWindow) {
     /**
       If the query is not an external window query, we need the _wstart
       placeholder for the merged INTERVAL window to do aggregation.
@@ -1333,6 +1619,25 @@ static int32_t stbSplMarkIntervalTableScan(SLogicNode* pNode, bool fastInterval,
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t stbSplSetExIntervalLocalMerge(SSplitContext* pCxt, SLogicNode* pProducer, SLogicNode* pConsumer) {
+  if (NULL == pCxt || NULL == pProducer || NULL == pConsumer || pCxt->groupId <= 0 ||
+      pProducer->paraPlan.para.localMergeScope != LOCAL_MERGE_NONE || pConsumer->paraPlan.para.localMergeScope != LOCAL_MERGE_NONE) {
+    qError("%s invalid EX_INTERVAL local-merge topology, groupId:%d, producer:%p, consumer:%p", __func__,
+           NULL == pCxt ? -1 : pCxt->groupId, pProducer, pConsumer);
+    return TSDB_CODE_PLAN_INTERNAL_ERROR;
+  }
+
+  pProducer->paraPlan.para.localMergeScope = LOCAL_MERGE_DNODE_VNODE_TASKS;
+  pProducer->paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_PRODUCER;
+  pProducer->paraPlan.para.localMergeFunctionId = pCxt->groupId;
+  pProducer->paraPlan.para.localMergeReducerId = LOCAL_MERGE_REDUCER_EX_INTERVAL;
+  pConsumer->paraPlan.para.localMergeScope = LOCAL_MERGE_DNODE_VNODE_TASKS;
+  pConsumer->paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_CONSUMER;
+  pConsumer->paraPlan.para.localMergeFunctionId = pCxt->groupId;
+  pConsumer->paraPlan.para.localMergeReducerId = LOCAL_MERGE_REDUCER_EX_INTERVAL;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stbSplSplitIntervalForBatch(SSplitContext* pCxt, SStableSplitInfo* pInfo) {
   SWindowLogicNode* pWindow = (SWindowLogicNode*)pInfo->pSplitNode;
   if (pWindow->winType == WINDOW_TYPE_EXTERNAL) {
@@ -1353,8 +1658,39 @@ static int32_t stbSplSplitIntervalForBatch(SSplitContext* pCxt, SStableSplitInfo
                                     ((!(pWindow->partType & WINDOW_PART_HAS) && !hasTsmaSubplans) ||
                                      stbSplFastGroupedMergeEligible(pWindow));
   bool        exInterval = !isStreamCalc && stbSplExIntervalEligible(pWindow);
-  int32_t     code = stbSplCreatePartWindowNode(pCxt, pWindow,
-                                                &pPartWindow, &pMergeKeys);
+  int32_t     code = splCreatePartWindowNode(pCxt->pPlanCxt, pWindow, &pPartWindow, &pMergeKeys);
+  if (TSDB_CODE_SUCCESS == code && WINDOW_TYPE_EXTERNAL == pWindow->winType &&
+      pWindow->node.paraPlan.para.enabled && PARA_EXEC_TIME_RANGE == pWindow->node.paraPlan.para.inputType) {
+    /*
+     * Window-run contract of a batch external window. The partial windows keep the producer
+     * contract: each vgroup task cuts its own local scan into the subquery's contiguous window
+     * runs and publishes one output shard per run. The merge-aligned coordinator becomes an
+     * exchange consumer cloned once per published run: every clone aligns its run's partials
+     * from all vgroups and outputs that run's final windows, so the shards concatenate to the
+     * serial result and no global merge stage remains.
+     */
+    int32_t      shards = pWindow->node.paraPlan.para.maxParaCount;
+    SParaExecDesc merge = {0};
+    merge.enabled = true;
+    merge.inputType = PARA_EXEC_EXCHANGE;
+    merge.inputMethod = PARA_METHOD_HASH;
+    merge.maxParaCount = shards;
+    merge.allowAdjust = false;
+    merge.force = false;
+    merge.outputMode = OUTPUT_SHARD_KEEP_INPUT;
+    merge.selfOutputValid = true;
+    merge.selfOutputMode = OUTPUT_SHARD_KEEP_INPUT;
+    merge.selfOutputShardCount = shards;
+    /* The client reads one stream: the sink concatenates the run shards in id order. */
+    merge.shardOrderedOutput = true;
+    merge.fetchMode = PARA_FETCH_CONCURRENT;
+    merge.outputDimValid = true;
+    merge.outputDim.type = OUTPUT_DIM_COLUMN;
+    merge.outputDim.numColumns = 0;
+    merge.serverSelectDimension = false;
+    merge.serverSelectOutputMode = false;
+    pWindow->node.paraPlan.para = merge;
+  }
   if (TSDB_CODE_SUCCESS == code) {
     fastInterval = fastInterval && stbSplFastIntervalPartialRowEligible(pPartWindow);
     fastMergeInterval = fastMergeInterval && fastInterval;
@@ -1368,6 +1704,13 @@ static int32_t stbSplSplitIntervalForBatch(SSplitContext* pCxt, SStableSplitInfo
     ((SWindowLogicNode*)pPartWindow)->exInterval = exInterval;
     pWindow->fastInterval = fastMergeInterval;
     pWindow->exInterval = exInterval;
+    if (exInterval) {
+      code = stbSplSetExIntervalLocalMerge(pCxt, pPartWindow, pInfo->pSplitNode);
+      if (TSDB_CODE_SUCCESS != code) {
+        nodesDestroyList(pMergeKeys);
+        return code;
+      }
+    }
     if (fastInterval || exInterval) {
       int32_t numOfScans = 0;
       code = stbSplMarkIntervalTableScan(pPartWindow, fastInterval, exInterval, &numOfScans);
@@ -1431,7 +1774,7 @@ static int32_t stbSplSplitIntervalForBatch(SSplitContext* pCxt, SStableSplitInfo
         // TSMA leaf windows retain group ids for the cross-source merge and
         // use the owning SELECT's hint for their local partial state.
         bool tsmaFastInterval = fastHint && stbSplFastIntervalShapeEligible(pTsmaWindow, true);
-        code = stbSplCreatePartWindowNode(pCxt, pTsmaWindow, &pPartWindow, NULL);
+        code = splCreatePartWindowNode(pCxt->pPlanCxt, pTsmaWindow, &pPartWindow, NULL);
         if (TSDB_CODE_SUCCESS != code) {
           return code;
         }
@@ -1666,7 +2009,7 @@ static int32_t stbSplSplitWindowNode(SSplitContext* pCxt, SStableSplitInfo* pInf
   }
 }
 
-static int32_t stbSplCreatePartAggNode(SAggLogicNode* pMergeAgg, SLogicNode** pOutput) {
+int32_t splCreatePartAggNode(SAggLogicNode* pMergeAgg, bool partialAgg, SLogicNode** pOutput) {
   SNodeList* pFunc = pMergeAgg->pAggFuncs;
   pMergeAgg->pAggFuncs = NULL;
   SNodeList* pGroupKeys = pMergeAgg->pGroupKeys;
@@ -1685,6 +2028,14 @@ static int32_t stbSplCreatePartAggNode(SAggLogicNode* pMergeAgg, SLogicNode** pO
   PLAN_ERR_JRET(nodesCloneNode((SNode*)pMergeAgg, (SNode**)&pPartAgg));
 
   pPartAgg->node.groupAction = GROUP_ACTION_KEEP;
+  /*
+   * The partial half publishes mergeable per-group states. In parallel execution marking it
+   * lets the executing aggregate bound its group table and flush those states in batches; the
+   * final aggregate merges every batch, so repeated rows per group are expected. The serial
+   * split keeps the ordinary aggregate path: the paced flush is a parallel-execution feature.
+   */
+  pPartAgg->partialAgg = partialAgg;
+  pMergeAgg->partialAgg = false;
 
   if (NULL != pGroupKeys) {
     pPartAgg->pGroupKeys = pGroupKeys;
@@ -1823,7 +2174,7 @@ static int32_t stbSplSplitAggNodeForCrossTableMulSubplan(SSplitContext* pCxt, SS
   bool             hasExchange = false;
   SMergeLogicNode* pMergeNode = NULL;
   SLogicSubplan*   pFirstScanSubplan = NULL;
-  int32_t          code = stbSplCreatePartAggNode((SAggLogicNode*)pInfo->pSplitNode, &pPartAgg);
+  int32_t          code = splCreatePartAggNode((SAggLogicNode*)pInfo->pSplitNode, splParaExecution(pCxt), &pPartAgg);
 
   if (TSDB_CODE_SUCCESS == code) {
     if (pInfo->pSplitNode->forceCreateNonBlockingOptr) {
@@ -1854,7 +2205,7 @@ static int32_t stbSplSplitAggNodeForCrossTableMulSubplan(SSplitContext* pCxt, SS
         pSubplan->id.queryId = pCxt->queryId;
         //pSubplan->splitFlag = SPLIT_FLAG_STABLE_SPLIT;
         splSetSubplanVgroups(pSubplan, pSubplan->pNode);
-        code = stbSplCreatePartAggNode((SAggLogicNode*)pSubplan->pNode, &pPartAgg);
+        code = splCreatePartAggNode((SAggLogicNode*)pSubplan->pNode, splParaExecution(pCxt), &pPartAgg);
         if (code) break;
         nodesDestroyNode((SNode*)pSubplan->pNode);
         pSubplan->pNode = pPartAgg;
@@ -1880,7 +2231,7 @@ static int32_t stbSplSplitAggNodeForCrossTableMulSubplan(SSplitContext* pCxt, SS
 
 static int32_t stbSplSplitAggNodeForCrossTable(SSplitContext* pCxt, SStableSplitInfo* pInfo) {
   SLogicNode* pPartAgg = NULL;
-  int32_t     code = stbSplCreatePartAggNode((SAggLogicNode*)pInfo->pSplitNode, &pPartAgg);
+  int32_t     code = splCreatePartAggNode((SAggLogicNode*)pInfo->pSplitNode, splParaExecution(pCxt), &pPartAgg);
   if (TSDB_CODE_SUCCESS == code) {
     // if slimit was pushed down to agg, agg will be pipelined mode, add sort merge before parent agg
     if (pInfo->pSplitNode->forceCreateNonBlockingOptr)
@@ -2050,7 +2401,7 @@ static int32_t stbSplCreateMergeKeys(SNodeList* pSortKeys, SNodeList* pTargets, 
   return code;
 }
 
-static int32_t stbSplCreatePartSortNode(SSortLogicNode* pSort, SLogicNode** pOutputPartSort,
+int32_t splCreatePartSortNode(SSortLogicNode* pSort, SLogicNode** pOutputPartSort,
                                         SNodeList** pOutputMergeKeys) {
   SNodeList* pSortKeys = pSort->pSortKeys;
   pSort->pSortKeys = NULL;
@@ -2098,7 +2449,7 @@ static int32_t stbSplSplitSortNode(SSplitContext* pCxt, SStableSplitInfo* pInfo)
   SLogicNode* pPartSort = NULL;
   SNodeList*  pMergeKeys = NULL;
   bool        groupSort = ((SSortLogicNode*)pInfo->pSplitNode)->groupSort;
-  int32_t     code = stbSplCreatePartSortNode((SSortLogicNode*)pInfo->pSplitNode, &pPartSort, &pMergeKeys);
+  int32_t     code = splCreatePartSortNode((SSortLogicNode*)pInfo->pSplitNode, &pPartSort, &pMergeKeys);
   if (TSDB_CODE_SUCCESS == code) {
     code = stbSplCreateMergeNode(pCxt, pInfo->pSubplan, pInfo->pSplitNode, pMergeKeys, pPartSort, groupSort, true);
   }
@@ -2142,13 +2493,71 @@ static int32_t stbSplGetSplitNodeForScan(SStableSplitInfo* pInfo, SLogicNode** p
   return TSDB_CODE_SUCCESS;
 }
 
+/*
+ * A query whose whole plan is one native super-table scan needs no client-facing merge
+ * exchange. Every vgroup scan produces one ordered stream of its own; the scheduler fetches
+ * them all and their union is the answer. Keeping the exchange would funnel every row through
+ * one task on one vnode, which is the bottleneck of a full-table scan.
+ *
+ * The scan then stays the root of its subplan and the split only binds its vgroups, exactly
+ * what the exchange path's child scan subplan would have carried. Only the unambiguous shape
+ * is taken here: the root query unit (a subquery result is consumed through a single task
+ * endpoint), the scan at the root of its subplan with nothing above it, no limit (the exchange
+ * is what would enforce one limit across all vgroups), and no partition tags (a group-ordered
+ * merge needs the merge scan).
+ */
+static bool splSuperScanKeepsClientStreams(const SSplitContext* pCxt, const SStableSplitInfo* pInfo,
+                                           const SLogicNode* pSplitNode) {
+  if (NULL == pCxt || NULL == pCxt->pPlanCxt || NULL == pInfo || NULL == pInfo->pSubplan ||
+      NULL == pSplitNode || pInfo->pSubplan->pNode != pSplitNode) {
+    return false;
+  }
+  /*
+   * Multi-root scan streams are a parallel-execution topology: the scheduler had to learn to
+   * fetch several sources and the client to pipeline them. A serial query keeps the original
+   * exchange path, where one vnode merges the vgroup streams before they reach the client.
+   */
+  if (!pCxt->pPlanCxt->paraExecution) {
+    return false;
+  }
+  if (-1 != pCxt->pPlanCxt->subqueryIndex || inStreamCalcClause(pCxt->pPlanCxt) ||
+      inStreamTriggerClause(pCxt->pPlanCxt)) {
+    return false;
+  }
+  if (QUERY_NODE_LOGIC_PLAN_SCAN != nodeType(pSplitNode) || NULL != pSplitNode->pParent ||
+      NULL != pSplitNode->pLimit || NULL != pSplitNode->pSlimit) {
+    return false;
+  }
+  const SScanLogicNode* pScan = (const SScanLogicNode*)pSplitNode;
+  /* A scan that was promoted to the query's sequencing operator (its sort was absorbed) owes
+   * the client one globally ordered stream; separate per-vgroup streams would interleave. */
+  if (pScan->sortPrimaryKey) {
+    return false;
+  }
+  return SCAN_TYPE_TABLE == pScan->scanType && TSDB_SUPER_TABLE == pScan->tableType &&
+         NULL == pScan->pGroupTags && !pScan->groupSort && NULL != pScan->pVgroupList &&
+         pScan->pVgroupList->numOfVgroups > 1;
+}
+
 static int32_t stbSplSplitScanNodeWithoutPartTags(SSplitContext* pCxt, SStableSplitInfo* pInfo) {
   SLogicNode* pSplitNode = NULL;
   int32_t     code = stbSplGetSplitNodeForScan(pInfo, &pSplitNode);
-  if (TSDB_CODE_SUCCESS == code) {
-    code = splCreateExchangeNodeForSubplan(pCxt, pInfo->pSubplan, pSplitNode, pInfo->pSubplan->subplanType, false,
-                                           false);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
   }
+  if (splSuperScanKeepsClientStreams(pCxt, pInfo, pSplitNode)) {
+    /* The scan itself is the unit root's node: it keeps the vgroups and the scheduler reads one
+     * stream per vgroup. No child subplan is created, so no group id is consumed. */
+    splSetSubplanVgroups(pInfo->pSubplan, pSplitNode);
+    pInfo->pSubplan->subplanType = SUBPLAN_TYPE_SCAN;
+    SPLIT_FLAG_SET_MASK(pInfo->pSubplan->splitFlag, SPLIT_FLAG_STABLE_SPLIT);
+    planDebug("QID:0x%" PRIx64 ", super-table scan keeps one client stream per vgroup, groupId:%d, vgroups:%d",
+              pCxt->queryId, pInfo->pSubplan->id.groupId,
+              pInfo->pSubplan->pVgroupList == NULL ? 0 : pInfo->pSubplan->pVgroupList->numOfVgroups);
+    return TSDB_CODE_SUCCESS;
+  }
+  code = splCreateExchangeNodeForSubplan(pCxt, pInfo->pSubplan, pSplitNode, pInfo->pSubplan->subplanType, false,
+                                         false);
   if (TSDB_CODE_SUCCESS == code) {
     splSetSubplanType(pInfo->pSubplan);
     code = nodesListMakeStrictAppend(&pInfo->pSubplan->pChildren,
@@ -2512,6 +2921,9 @@ static int32_t stableSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
       code = stbSplSplitPartitionNode(pCxt, &info);
       break;
     case QUERY_NODE_LOGIC_PLAN_AGG:
+      // A parallel aggregate is rewritten into its exchange topology by the
+      // parallel stage before the split runs, and is marked splitDone there.
+      // Anything reaching this point is an ordinary aggregate split.
       code = stbSplSplitAggNode(pCxt, &info);
       break;
     case QUERY_NODE_LOGIC_PLAN_WINDOW:
@@ -2804,8 +3216,9 @@ static int32_t singleTableJoinSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan
       nodesDestroyNode((SNode*)info.pSplitNode);
       return code;
     }
-    // Earlier parallel cuts can leave a JOIN with only Exchange inputs.
-    if (joinParSplInputHasJoin(info.pSplitNode)) {
+    // Earlier parallel cuts can leave the split input with only an Exchange (the scan moved
+    // into its own parallel producer subplan below it), so it is no longer a scan subplan.
+    if (joinParSplInputHasJoin(info.pSplitNode) || !splHasScan(info.pSplitNode)) {
       splSetSubplanType(pChild);
     }
     code = nodesListMakeStrictAppend(&info.pSubplan->pChildren, (SNode*)pChild);
@@ -2818,6 +3231,27 @@ static int32_t singleTableJoinSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan
   return code;
 }
 
+static bool splNodeHasLocalBlockExchange(const SLogicNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+  if (QUERY_NODE_LOGIC_PLAN_EXCHANGE == nodeType((const SNode*)pNode) &&
+      ((const SExchangeLogicNode*)pNode)->localBlockExchange) {
+    return true;
+  }
+  if (QUERY_NODE_LOGIC_PLAN_MERGE == nodeType((const SNode*)pNode) &&
+      ((const SMergeLogicNode*)pNode)->localBlockExchange) {
+    return true;
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    if (splNodeHasLocalBlockExchange((const SLogicNode*)pChild)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int32_t unionSplitSubplan(SSplitContext* pCxt, SLogicSubplan* pUnionSubplan, SLogicNode* pSplitNode) {
   SNodeList* pSubplanChildren = pUnionSubplan->pChildren;
   pUnionSubplan->pChildren = NULL;
@@ -2826,9 +3260,16 @@ static int32_t unionSplitSubplan(SSplitContext* pCxt, SLogicSubplan* pUnionSubpl
 
   SNode* pChild = NULL;
   FOREACH(pChild, pSplitNode->pChildren) {
+    bool branchHasLocalBlock = splNodeHasLocalBlockExchange((const SLogicNode*)pChild);
     SLogicSubplan* pNewSubplan = NULL;
     code = splCreateSubplan(pCxt, (SLogicNode*)pChild, &pNewSubplan);
     if (TSDB_CODE_SUCCESS == code) {
+      /*
+       * A branch may already own a local block exchange (a parallel aggregate producer was cut
+       * into it while the whole set operation still lived in this subplan). The new subplan now
+       * hosts that exchange and must inherit the same-node pin.
+       */
+      pNewSubplan->execOnChildNode = branchHasLocalBlock;
       code = nodesListMakeStrictAppend(&pUnionSubplan->pChildren, (SNode*)pNewSubplan);
     }
     if (TSDB_CODE_SUCCESS == code) {
@@ -2849,6 +3290,9 @@ static int32_t unionSplitSubplan(SSplitContext* pCxt, SLogicSubplan* pUnionSubpl
       }
     }
     NODES_DESTORY_LIST(pSplitNode->pChildren);
+    if (TSDB_CODE_SUCCESS == code) {
+      pUnionSubplan->execOnChildNode = splNodeHasLocalBlockExchange(pUnionSubplan->pNode);
+    }
   }
   return code;
 }
@@ -2922,6 +3366,10 @@ static int32_t unionAllSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
   int32_t code = unionSplitSubplan(pCxt, info.pSubplan, (SLogicNode*)info.pProject);
   if (TSDB_CODE_SUCCESS == code) {
     code = unAllSplCreateExchangeNode(pCxt, startGroupId, info.pSubplan, info.pProject);
+    if (TSDB_CODE_SUCCESS == code && info.pSubplan->execOnChildNode &&
+        !splNodeHasLocalBlockExchange(info.pSubplan->pNode)) {
+      info.pSubplan->execOnChildNode = false;
+    }
   }
   pCxt->split = true;
   return code;
@@ -2975,6 +3423,10 @@ static int32_t unionDistinctSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) 
   int32_t code = unionSplitSubplan(pCxt, info.pSubplan, (SLogicNode*)info.pAgg);
   if (TSDB_CODE_SUCCESS == code) {
     code = unDistSplCreateExchangeNode(pCxt, startGroupId, info.pSubplan, info.pAgg);
+    if (TSDB_CODE_SUCCESS == code && info.pSubplan->execOnChildNode &&
+        !splNodeHasLocalBlockExchange(info.pSubplan->pNode)) {
+      info.pSubplan->execOnChildNode = false;
+    }
   }
   pCxt->split = true;
   return code;
@@ -3056,7 +3508,7 @@ static bool needProcessOneBlockEachTime(SVirtualScanLogicNode* pVirtual) {
 static int32_t virtualTableSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
   int32_t                code = TSDB_CODE_SUCCESS;
   SVirtualTableSplitInfo info = {0};
-  if (!splMatch(pCxt, pSubplan, 0, (FSplFindSplitNode)virtualTableFindSplitNode, &info)) {
+  if (!splMatchInDynamicFragment(pCxt, pSubplan, 0, (FSplFindSplitNode)virtualTableFindSplitNode, &info)) {
     return TSDB_CODE_SUCCESS;
   }
   bool    didSplit = false;
@@ -3088,6 +3540,9 @@ static int32_t virtualTableSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
 
     SLogicSubplan *sub = splCreateScanSubplan(pCxt, (SLogicNode*)pChild, 0);
     sub->processOneBlock = needProcessOneBlockEachTime(info.pVirtual);
+    if (splSubplanIsDynamicShards(info.pSubplan)) {
+      splMarkDynamicShardSource(sub, info.pSubplan);
+    }
     PLAN_ERR_JRET(nodesListMakeStrictAppend(&info.pSubplan->pChildren, (SNode*)sub));
     ++(pCxt->groupId);
     didSplit = true;
@@ -3410,6 +3865,17 @@ static void qndSplSetLocalBlockExchange(SLogicNode* pNode, int32_t groupId) {
     if (groupId >= pExchange->srcStartGroupId && groupId <= pExchange->srcEndGroupId) {
       pExchange->localBlockExchange = true;
     }
+  } else if (QUERY_NODE_LOGIC_PLAN_MERGE == nodeType(pNode)) {
+    // A merge over the groups a split just created stands in for the exchange a split normally
+    // creates. Its physical form synthesizes one exchange per channel, and those synthesized
+    // exchanges are what build the downstream sources. Marking the merge here is what keeps them
+    // agreeing with the mode the producers below were planned for; without it the sources are
+    // stamped COPY while the producer transfers, and the consumer parses a handoff wrapper as if
+    // it were an ordinary fetch response.
+    SMergeLogicNode* pMerge = (SMergeLogicNode*)pNode;
+    if (groupId >= pMerge->srcGroupId && groupId <= pMerge->srcEndGroupId) {
+      pMerge->localBlockExchange = true;
+    }
   }
 
   SNode* pChild = NULL;
@@ -3549,7 +4015,7 @@ static int32_t dynVirtualScanSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan)
   int32_t                  code = TSDB_CODE_SUCCESS;
   SDynVirtualScanSplitInfo info = {0};
   SLogicSubplan*           pScanSubplan = NULL;
-  if (!splMatch(pCxt, pSubplan, 0, (FSplFindSplitNode)dynVirtualScanFindSplitNode, &info)) {
+  if (!splMatchInDynamicFragment(pCxt, pSubplan, 0, (FSplFindSplitNode)dynVirtualScanFindSplitNode, &info)) {
     return TSDB_CODE_SUCCESS;
   }
 
@@ -3558,6 +4024,9 @@ static int32_t dynVirtualScanSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan)
   pScanSubplan = splCreateScanSubplan(pCxt, (SLogicNode*)info.pDyn, 0);
   if (NULL == pScanSubplan) {
     PLAN_ERR_JRET(terrno);
+  }
+  if (splSubplanIsDynamicShards(info.pSubplan)) {
+    splMarkDynamicShardSource(pScanSubplan, info.pSubplan);
   }
 
   // The system scan already carries the merged root and transitive-reference
@@ -3645,7 +4114,7 @@ static int32_t vstbAggSplit(SSplitContext* pCxt, SLogicSubplan* pSubplan) {
   int32_t scanSubplanFlag = inStreamCalcClause(pCxt->pPlanCxt) ? SPLIT_FLAG_VTB_AGG_PUSHDOWN : 0;
 
   if (info.needPartAgg) {
-    PLAN_ERR_JRET(stbSplCreatePartAggNode((SAggLogicNode*)info.pAgg, &pPartAgg));
+    PLAN_ERR_JRET(splCreatePartAggNode((SAggLogicNode*)info.pAgg, splParaExecution(pCxt), &pPartAgg));
     PLAN_ERR_JRET(stbSplCreateExchangeNode(pCxt, info.pAgg, pPartAgg));
     PLAN_ERR_JRET(nodesListMakeStrictAppend(&info.pSubplan->pChildren,
                                             (SNode*)splCreateScanSubplan(pCxt, pPartAgg, scanSubplanFlag)));
@@ -3860,10 +4329,59 @@ static int32_t dumpLogicSubplan(const char* pRuleName, SLogicSubplan* pSubplan) 
   return code;
 }
 
+/*
+ * Whether the split_scan path may use in-process block handoff.
+ *
+ * The handoff is automatic for eligible queries -- there is no client configuration gate:
+ *
+ *   1. The query is an in-process split (the SPLIT_SCAN() hint).
+ *   2. The block can stay in one process: stream and topic queries never qualify. Their tasks are
+ *      torn down and recreated by the stream scheduler, so a block owned by a consumer could
+ *      outlive the producer task that has to take it back.
+ *
+ * Deciding here keeps the logic plan from ever growing a local block exchange in the first place,
+ * so the physical plan cannot end up with a consumer that expects transferred blocks and a
+ * producer that was forced back to copying.
+ */
+static bool splitAllowsLocalBlockExchange(const SPlanContext* pCxt) {
+  return pCxt->splitScan && !pCxt->topicQuery && !inStreamCalcClause((SPlanContext*)pCxt) &&
+         !inStreamTriggerClause((SPlanContext*)pCxt);
+}
+
+static bool logicNodeHasTimeAlign(const SLogicNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+  ENodeType type = nodeType(pNode);
+  if (QUERY_NODE_LOGIC_PLAN_SCAN == type) {
+    const SScanLogicNode* pScan = (const SScanLogicNode*)pNode;
+    if (NULL != pScan->pAlignCols || pScan->alignSourceRange || 0 != pScan->alignSeedMode) {
+      return true;
+    }
+  } else if (QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN == type) {
+    const SVirtualScanLogicNode* pScan = (const SVirtualScanLogicNode*)pNode;
+    if (NULL != pScan->pAlignCols) {
+      return true;
+    }
+  } else if (QUERY_NODE_LOGIC_PLAN_PROJECT == type) {
+    const SProjectLogicNode* pProject = (const SProjectLogicNode*)pNode;
+    if (pProject->timeAlignProject || pProject->timeAlignOutputOrder) {
+      return true;
+    }
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    if (logicNodeHasTimeAlign((const SLogicNode*)pChild)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int32_t applySplitRule(SPlanContext* pCxt, SLogicSubplan* pSubplan) {
   SSplitContext cxt = {
       .pPlanCxt = pCxt, .queryId = pSubplan->id.queryId, .groupId = pCxt->groupId + 1, .split = false};
-  cxt.localBlockExchange = pCxt->splitScan;
+  cxt.localBlockExchange = splitAllowsLocalBlockExchange(pCxt) && !logicNodeHasTimeAlign(pSubplan->pNode);
   bool    split = false;
   int32_t code =TSDB_CODE_SUCCESS;
   PLAN_ERR_RET(dumpLogicSubplan(NULL, pSubplan));
@@ -3988,6 +4506,12 @@ int32_t splitLogicPlan(SPlanContext* pCxt, SLogicSubplan* pLogicSubplan) {
   // Only terminal output through projections or global sorts can lose groups
   // and their timestamp ordering guarantees.
   setGroupMergeDecision(pCxt, pLogicSubplan->pNode);
+
+  if (splSubplanIsParaOwned(pLogicSubplan)) {
+    planDebug("QID:0x%" PRIx64 ", split skips the whole parallel-owned fragment, groupId:%d", pCxt->queryId,
+              pLogicSubplan->id.groupId);
+    return TSDB_CODE_SUCCESS;
+  }
 
   if (!needSplitSubplan(pLogicSubplan)) {
     setVgroupsInfo(pLogicSubplan->pNode, pLogicSubplan);

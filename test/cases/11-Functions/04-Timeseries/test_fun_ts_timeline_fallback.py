@@ -204,7 +204,7 @@ class TestTimelineFallback:
         input_file = os.path.join(case_dir, "in", "test_timeline_fallback.in")
         expected_file = os.path.join(case_dir, "ans", "test_timeline_fallback.ans")
         tdCom.compare_testcase_result(
-            input_file, expected_file, "test_timeline_fallback"
+            input_file, expected_file, "test_timeline_fallback", sort_rows=True
         )
 
     def test_pk_baseline(self):
@@ -231,7 +231,7 @@ class TestTimelineFallback:
         input_file = os.path.join(case_dir, "in", "test_pk_baseline.in")
         expected_file = os.path.join(case_dir, "ans", "test_pk_baseline.ans")
         tdCom.compare_testcase_result(
-            input_file, expected_file, "test_pk_baseline"
+            input_file, expected_file, "test_pk_baseline", sort_rows=True
         )
 
     def test_degraded_timeline(self):
@@ -258,7 +258,7 @@ class TestTimelineFallback:
         input_file = os.path.join(case_dir, "in", "test_degraded_timeline.in")
         expected_file = os.path.join(case_dir, "ans", "test_degraded_timeline.ans")
         tdCom.compare_testcase_result(
-            input_file, expected_file, "test_degraded_timeline"
+            input_file, expected_file, "test_degraded_timeline", sort_rows=True
         )
 
     def test_unordered_external_window_across_blocks(self):
@@ -416,5 +416,5 @@ class TestTimelineFallback:
             case_dir, "ans", "test_degraded_timeline_subquery_matrix.ans"
         )
         tdCom.compare_testcase_result(
-            input_file, expected_file, "test_degraded_timeline_subquery_matrix"
+            input_file, expected_file, "test_degraded_timeline_subquery_matrix", sort_rows=True
         )

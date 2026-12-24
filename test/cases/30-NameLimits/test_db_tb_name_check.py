@@ -58,6 +58,19 @@ class TestDbTbNameCheck:
             dbname_1 = ''.join(new_dbname)
             tdSql.error(f'create database if not exists `{dbname_1}`')
 
+    def trim_database(self, dbname):
+        # The hourly auto-trim timer can already hold a retention for this
+        # database; wait for it to finish instead of failing the explicit trim.
+        for _ in range(90):
+            try:
+                tdSql.execute(f'trim database `{dbname}`', queryTimes=1)
+                return
+            except Exception as e:
+                if 'Trim or rollup already exist' not in str(e):
+                    raise
+                time.sleep(2)
+        raise Exception(f'trim database `{dbname}`: retention still active')
+
     def tb_name_check(self):
         dbname = tdCom.getLongName(10)
         tdSql.execute(f'create database if not exists `{dbname}` vgroups 1 replica 1')
@@ -80,7 +93,7 @@ class TestDbTbNameCheck:
             new_tbname = ''.join(tbname1)
             for sql in [f'`{dbname}`.`{new_tbname}`',f'`{new_tbname}`']:
                 tdSql.error(f'create table {sql} (ts timestamp,c0 int)')
-        tdSql.execute(f'trim database `{dbname}`')
+        self.trim_database(dbname)
         tdSql.execute(f'drop database `{dbname}`')
 
     def tb_name_len_check(self):
@@ -103,7 +116,7 @@ class TestDbTbNameCheck:
         tdSql.checkRows(1)
         tdSql.execute(f'drop table {tbname}')
        
-        tdSql.execute(f'trim database `{dbname}`')
+        self.trim_database(dbname)
         tdSql.execute(f'drop database `{dbname}`')
 
     def test_db_tb_name_check(self):

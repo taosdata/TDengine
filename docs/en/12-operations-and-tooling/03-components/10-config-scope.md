@@ -80,6 +80,8 @@ This document compares the configuration parameters of taosd (server-side) and t
 | compareAsStrInGreatest | taosc | Comparison type conversion rules for greatest and least functions |
 | ignoreNullInGreatest | taosc | Whether greatest and least functions skip NULL arguments |
 | showFullCreateTableColumn | taosc | Whether show create table returns column compression information |
+| queryParaMaxTaskCount | taosc | Maximum number of parallel requests for a single query |
+| queryParaAutoEnable | taosc | Whether to enable automatic parallel query execution |
 | rpcRecvLogThreshold| taosd| The threshold for warning logs in the RPC module |
 | **Region Related** | | |
 | timezone | both | Time zone |

@@ -809,6 +809,9 @@ int32_t createFunctionWithSrcFunc(const char* pName, const SFunctionNode* pSrcFu
   (*ppFunc)->ignoreResultRowCount = pSrcFunc->ignoreResultRowCount;
   (*ppFunc)->pkBytes = pSrcFunc->pkBytes;
   (*ppFunc)->pSrcFuncRef = pSrcFunc;
+  // Preserve the time precision the source function was translated for so a derived
+  // partial/merge function appends the same precision parameter.
+  (*ppFunc)->node.resType.precision = pSrcFunc->node.resType.precision;
 
   (void)snprintf((*ppFunc)->functionName, sizeof((*ppFunc)->functionName), "%s", pName);
   (*ppFunc)->pParameterList = pParameterList;

@@ -273,10 +273,10 @@ typedef struct SSDataBlock {
   SArray*         pDataBlock;  // SArray<SColumnInfoData>
   SArray*         pConstTagCols;  // owned values for a local scan and its immediate aggregate/window consumer.
   SDataBlockInfo  info;
-  uint64_t        recycleKey;
-  int64_t         recycleTime;
-  struct SSDataBlock* recycleNext;
-  bool            recycleEnabled;
+  // Free-list link of the block pool (SOptrBlockPool) that currently holds this block, or NULL when
+  // the block is owned by an operator or a consumer. A block is never on two lists at once, and the
+  // pool is its only retainer: there is no process-wide recycle stack any more.
+  struct SSDataBlock* poolNext;
 } SSDataBlock;
 
 typedef struct SVarColAttr {
@@ -489,6 +489,16 @@ typedef struct SExchangeExplainInfo {
 typedef struct SNonSortExecInfo {
   int32_t blkNums;
 } SNonSortExecInfo;
+
+/*
+ * Dynamic virtual-stable DQC explain payload. The DQC runs as one task while it dispatches its
+ * virtual children as table-granularity shards at run time, so the producer fragments around it
+ * have no per-executor input range to report; this is where EXPLAIN learns the final dimension.
+ */
+typedef struct SDynQueryCtrlExplainInfo {
+  int8_t  inputDim;    // 0 = none, 1 = table
+  int32_t shardCount;  // runtime table shard/child count backing that dimension
+} SDynQueryCtrlExplainInfo;
 
 typedef struct SFederatedScanExplainInfo {
   int64_t fetchedRows;

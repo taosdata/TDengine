@@ -4005,6 +4005,13 @@ int32_t createTimeSliceOperatorInfo(SOperatorInfo* downstream,
   }
 
   setOperatorResetStateFn(pOperator, resetTimeSliceOperState);
+  // pRes is the primary output; pMergedRes is the merge-accumulation output used by the merged
+  // protocol. pNextGroupRes / pRemainRes are downstream blocks the operator borrows and never
+  // returns, so they must not be registered.
+  optrRegisterResField(pOperator, &pInfo->pRes);
+  if (pInfo->pMergedRes != NULL) {
+    optrRegisterResField(pOperator, &pInfo->pMergedRes);
+  }
 
   code = appendDownstream(pOperator, &downstream, 1);
   QUERY_CHECK_CODE(code, lino, _error);

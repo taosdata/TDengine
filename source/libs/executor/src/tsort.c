@@ -126,6 +126,10 @@ struct SSortHandle {
   void* abortCheckParam;
 
   bool          bSortByRowId;
+  bool          directBlockMerge;
+  bool          fetchBlockOwned;
+  int32_t*      pSrcHeap;
+  int32_t       srcHeapSize;
   SSortMemFile* pExtRowsMemFile;
   // reused block-sort scratch (tuple index + gather column buffers) owned by
   // this handle; keeps steady-state block sorts allocation-free
@@ -165,6 +169,9 @@ void tsortSetAbortCheckFn(SSortHandle* pHandle, bool (*checkFn)(void*), void* pa
 }
 
 static int32_t msortComparFn(const void* pLeft, const void* pRight, void* param);
+static int32_t msortBlockTsComparFn(const void* pLeft, const void* pRight, void* param);
+static int32_t msortSingle64ComparFn(const void* pLeft, const void* pRight, void* param);
+static int32_t directBlockSrcComparFn(const void* pLeft, const void* pRight, void* param);
 static int32_t msortCachedTsComparFn(const void* pLeft, const void* pRight,
                                     void* param);
 
@@ -377,6 +384,11 @@ int32_t tsortCreateSortHandle(SArray* pSortInfo, int32_t type, int32_t pageSize,
     pSortHandle->cmpParam.tsSlotId = pTsOrder->slotId;
     pSortHandle->cmpParam.tsOrder = pTsOrder->order;
     pSortHandle->cmpParam.cmpTsFn = pTsOrder->compFn;
+    pSortHandle->cmpParam.tsCmpInline =
+        pTsOrder->compFn != NULL &&
+        (pTsOrder->compFn == (void*)getKeyComparFunc(TSDB_DATA_TYPE_TIMESTAMP, pTsOrder->order) ||
+         pTsOrder->compFn == (void*)getWindowKeyComparFunc(TSDB_DATA_TYPE_TIMESTAMP, pTsOrder->order));
+
     if (taosArrayGetSize(pSortHandle->pSortInfo) == 2) {
       pSortHandle->cmpParam.pPkOrder = taosArrayGet(pSortHandle->pSortInfo, 1);
       pSortHandle->bSortPk = true;
@@ -385,7 +397,25 @@ int32_t tsortCreateSortHandle(SArray* pSortInfo, int32_t type, int32_t pageSize,
       pSortHandle->bSortPk = false;
     }
   }
-  tsortSetComparFp(pSortHandle, msortComparFn);
+  if (type == SORT_BLOCK_TS_MERGE && pSortHandle->cmpParam.tsCmpInline) {
+    tsortSetComparFp(pSortHandle, msortBlockTsComparFn);
+  } else if (type == SORT_MULTISOURCE_MERGE && taosArrayGetSize(pSortHandle->pSortInfo) == 1) {
+    SBlockOrderInfo* pKey0 = TARRAY_GET_ELEM(pSortHandle->pSortInfo, 0);
+    bool known64 = pKey0 != NULL && pKey0->compFn != NULL &&
+                   (pKey0->compFn == (void*)getKeyComparFunc(TSDB_DATA_TYPE_TIMESTAMP, pKey0->order) ||
+                    pKey0->compFn == (void*)getKeyComparFunc(TSDB_DATA_TYPE_BIGINT, pKey0->order));
+    bool maybe64 = pKey0 != NULL && pKey0->compFn == NULL;
+    if (known64 || maybe64) {
+      pSortHandle->cmpParam.tsSlotId = pKey0->slotId;
+      pSortHandle->cmpParam.tsOrder = pKey0->order;
+      pSortHandle->cmpParam.single64State = known64 ? TSORT_FASTKEY_ENABLED : TSORT_FASTKEY_UNKNOWN;
+      tsortSetComparFp(pSortHandle, msortSingle64ComparFn);
+    } else {
+      tsortSetComparFp(pSortHandle, msortComparFn);
+    }
+  } else {
+    tsortSetComparFp(pSortHandle, msortComparFn);
+  }
 
   if (idstr != NULL) {
     pSortHandle->idStr = taosStrdup(idstr);
@@ -467,6 +497,11 @@ void tsortDestroySortHandle(SSortHandle* pSortHandle) {
   blockDataDestroy(pSortHandle->pDataBlock);
 
   if (pSortHandle->pBoundedQueue) destroyBoundedQueue(pSortHandle->pBoundedQueue);
+  taosMemoryFreeClear(pSortHandle->pSrcHeap);
+  if (pSortHandle->singleTableMerge && pSortHandle->fetchBlockOwned && pSortHandle->tupleHandle.pBlock != NULL) {
+    blockDataDestroy(pSortHandle->tupleHandle.pBlock);
+    pSortHandle->tupleHandle.pBlock = NULL;
+  }
 
   int64_t fetchUs = 0, fetchNum = 0;
   tsortClearOrderedSource(pSortHandle->pOrderedSource, &fetchUs, &fetchNum);
@@ -684,7 +719,7 @@ static int32_t sortComparInit(SMsortComparParam* pParam, SArray* pSources, int32
   int32_t code = 0;
 
   // multi-pass internal merge sort is required
-  if (pHandle->pBuf == NULL) {
+  if (pHandle->pBuf == NULL && !pHandle->directBlockMerge) {
     if (!osTempSpaceAvailable()) {
       code = terrno = TSDB_CODE_NO_DISKSPACE;
       qError("Sort compare init failed since %s, tempDir:%s, idStr:%s", terrstr(), tsTempDir, pHandle->idStr);
@@ -700,12 +735,22 @@ static int32_t sortComparInit(SMsortComparParam* pParam, SArray* pSources, int32
     }
   }
 
-  if (pHandle->type == SORT_SINGLESOURCE_SORT) {
+  if (pHandle->directBlockMerge) {
+    for (int32_t i = 0; i < pParam->numOfSources; ++i) {
+      SSortSource* pSource = pParam->pSources[i];
+      if (pSource->src.pBlock == NULL || pSource->src.pBlock->info.rows == 0) {
+        setCurrentSourceDone(pSource, pHandle);
+        continue;
+      }
+      pSource->src.rowIndex = 0;
+      pSource->pageIndex = -1;
+    }
+  } else if (pHandle->type == SORT_SINGLESOURCE_SORT) {
     for (int32_t i = 0; i < pParam->numOfSources; ++i) {
       SSortSource* pSource = pParam->pSources[i];
 
       // set current source is done
-      if (taosArrayGetSize(pSource->pageIdList) == 0) {
+      if (pSource->pageIdList == NULL || taosArrayGetSize(pSource->pageIdList) == 0) {
         setCurrentSourceDone(pSource, pHandle);
         continue;
       }
@@ -745,12 +790,12 @@ static int32_t appendOneRowToDataBlock(SSDataBlock* pBlock, const SSDataBlock* p
   int32_t code = 0;
 
   for (int32_t i = 0; i < taosArrayGetSize(pBlock->pDataBlock); ++i) {
-    SColumnInfoData* pColInfo = taosArrayGet(pBlock->pDataBlock, i);
+    SColumnInfoData* pColInfo = TARRAY_GET_ELEM(pBlock->pDataBlock, i);
     if (pColInfo == NULL) {
       return terrno;
     }
 
-    SColumnInfoData* pSrcColInfo = taosArrayGet(pSource->pDataBlock, i);
+    SColumnInfoData* pSrcColInfo = TARRAY_GET_ELEM(pSource->pDataBlock, i);
     if (pSrcColInfo == NULL) {
       return terrno;
     }
@@ -801,6 +846,147 @@ static int32_t appendOneRowToDataBlock(SSDataBlock* pBlock, const SSDataBlock* p
   return code;
 }
 
+/*
+ * Append a contiguous row range from pSrc to pDst with the shared bulk column
+ * copy. The common case (fixed-width columns without NULLs) becomes one memcpy
+ * per column per range instead of a type-dispatching call per value, and the
+ * merge loops call this once per sorted run rather than once per row.
+ */
+static int32_t appendRowRangeToDataBlock(SSDataBlock* pBlock, int32_t dstRow, const SSDataBlock* pSource,
+                                         int32_t srcRow, int32_t numOfRows) {
+  if (numOfRows <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t numOfCols = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
+  if (numOfCols != (int32_t)taosArrayGetSize(pSource->pDataBlock)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (1 == numOfRows) {
+    for (int32_t i = 0; i < numOfCols; ++i) {
+      SColumnInfoData* pColInfo = TARRAY_GET_ELEM(pBlock->pDataBlock, i);
+      SColumnInfoData* pSrcColInfo = TARRAY_GET_ELEM(pSource->pDataBlock, i);
+      if (pColInfo == NULL || pSrcColInfo == NULL ||
+          pColInfo->info.type != pSrcColInfo->info.type ||
+          pColInfo->info.bytes != pSrcColInfo->info.bytes ||
+          pColInfo->info.scale != pSrcColInfo->info.scale) {
+        return TSDB_CODE_INVALID_PARA;
+      }
+      if (!IS_VAR_DATA_TYPE(pColInfo->info.type) && !pSrcColInfo->reassigned &&
+          pColInfo->pData != NULL) {
+        bool isNull = pSrcColInfo->hasNull && colDataIsNull_s(pSrcColInfo, srcRow);
+        if (isNull) {
+          if (pColInfo->nullbitmap != NULL) {
+            colDataSetNull_f(pColInfo->nullbitmap, dstRow);
+          }
+          pColInfo->hasNull = true;
+          continue;
+        }
+        if (pColInfo->nullbitmap != NULL) {
+          colDataClearNull_f(pColInfo->nullbitmap, dstRow);
+        }
+        if (pSrcColInfo->pData != NULL) {
+          int32_t     bytes = pColInfo->info.bytes;
+          char*       dst = pColInfo->pData + (size_t)dstRow * bytes;
+          const char* src = pSrcColInfo->pData + (size_t)srcRow * bytes;
+          if (8 == bytes) {
+            uint64_t v = 0;
+            memcpy(&v, src, 8);
+            memcpy(dst, &v, 8);
+          } else if (4 == bytes) {
+            uint32_t v = 0;
+            memcpy(&v, src, 4);
+            memcpy(dst, &v, 4);
+          } else if (2 == bytes) {
+            uint16_t v = 0;
+            memcpy(&v, src, 2);
+            memcpy(dst, &v, 2);
+          } else if (1 == bytes) {
+            dst[0] = src[0];
+          } else {
+            memcpy(dst, src, (size_t)bytes);
+          }
+        }
+        continue;
+      }
+      int32_t code = colDataAssignNRows(pColInfo, dstRow, pSrcColInfo, srcRow, 1);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+    }
+  } else {
+    for (int32_t i = 0; i < numOfCols; ++i) {
+      SColumnInfoData* pColInfo = TARRAY_GET_ELEM(pBlock->pDataBlock, i);
+      SColumnInfoData* pSrcColInfo = TARRAY_GET_ELEM(pSource->pDataBlock, i);
+      if (pColInfo == NULL || pSrcColInfo == NULL ||
+          pColInfo->info.type != pSrcColInfo->info.type ||
+          pColInfo->info.bytes != pSrcColInfo->info.bytes ||
+          pColInfo->info.scale != pSrcColInfo->info.scale) {
+        return TSDB_CODE_INVALID_PARA;
+      }
+      int32_t code = colDataAssignNRows(pColInfo, dstRow, pSrcColInfo, srcRow, numOfRows);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+    }
+  }
+  if (pSource->info.hasVarCol) {
+    pBlock->info.hasVarCol = true;
+  }
+  pBlock->info.rows += numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
+/* Fixed-width, no-var schema only: byte growth for appending numRows at dstRow. */
+static inline size_t appendFixedRowsBytes(const SSDataBlock* pBlock, int32_t dstRow, int32_t numRows) {
+  if (numRows <= 0) {
+    return 0;
+  }
+  size_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
+  size_t rowSize = blockDataGetRowSize((SSDataBlock*)pBlock);
+  size_t bitmapBytes = (size_t)(((dstRow + numRows + 7) >> 3) - ((dstRow + 7) >> 3));
+  return (size_t)numRows * rowSize + bitmapBytes * numOfCols;
+}
+
+/* Largest row count n in [0, maxRows] whose byte growth fits in availBytes. */
+static int32_t fitFixedRowsInPage(const SSDataBlock* pBlock, int32_t dstRow, int32_t maxRows, size_t availBytes) {
+  if (maxRows <= 0) {
+    return 0;
+  }
+  int32_t lo = 0;
+  int32_t hi = maxRows;
+  while (lo < hi) {
+    int32_t mid = lo + (hi - lo + 1) / 2;
+    if (appendFixedRowsBytes(pBlock, dstRow, mid) <= availBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
+static void sortSourceHeapSiftDown(int32_t* heap, int32_t heapSize, int32_t pos, __merge_compare_fn_t cmp,
+                                   void* param) {
+  while (true) {
+    int32_t left = pos * 2 + 1;
+    if (left >= heapSize) {
+      return;
+    }
+    int32_t smallest = left;
+    int32_t right = left + 1;
+    if (right < heapSize && cmp(&heap[right], &heap[left], param) < 0) {
+      smallest = right;
+    }
+    if (cmp(&heap[smallest], &heap[pos], param) >= 0) {
+      return;
+    }
+    int32_t tmp = heap[pos];
+    heap[pos] = heap[smallest];
+    heap[smallest] = tmp;
+    pos = smallest;
+  }
+}
+
 static int32_t adjustMergeTreeForNextTuple(SSortSource* pSource, SMultiwayMergeTreeInfo* pTree, SSortHandle* pHandle,
                                            int32_t* numOfCompleted) {
   /*
@@ -811,8 +997,13 @@ static int32_t adjustMergeTreeForNextTuple(SSortSource* pSource, SMultiwayMergeT
     pSource->src.rowIndex = 0;
 
     if (pHandle->type == SORT_SINGLESOURCE_SORT) {
-      pSource->pageIndex++;
-      if (pSource->pageIndex >= taosArrayGetSize(pSource->pageIdList)) {
+      if (pSource->pageIdList == NULL) {
+        (*numOfCompleted) += 1;
+        pSource->src.rowIndex = -1;
+        pSource->pageIndex = -1;
+        blockDataDestroy(pSource->src.pBlock);
+        pSource->src.pBlock = NULL;
+      } else if (++pSource->pageIndex >= taosArrayGetSize(pSource->pageIdList)) {
         qDebug("adjust merge tree. %d source completed %d", *numOfCompleted, pSource->pageIndex);
         (*numOfCompleted) += 1;
         pSource->src.rowIndex = -1;
@@ -967,9 +1158,43 @@ enum {
   TSORT_KEY_CMP_U16,
   TSORT_KEY_CMP_U32,
   TSORT_KEY_CMP_U64,
+  TSORT_KEY_CMP_F32,
+  TSORT_KEY_CMP_F64,
 };
 
 #define TSORT_CMP3(lv, rv) ((lv) > (rv) ? 1 : ((lv) < (rv) ? -1 : 0))
+
+static FORCE_INLINE int32_t tsortCompareSingleKeyFloat(float p1, float p2) {
+  if (isnan(p1) && isnan(p2)) {
+    return 0;
+  }
+  if (isnan(p1)) {
+    return -1;
+  }
+  if (isnan(p2)) {
+    return 1;
+  }
+  if (FLT_EQUAL(p1, p2)) {
+    return 0;
+  }
+  return FLT_GREATER(p1, p2) ? 1 : -1;
+}
+
+static FORCE_INLINE int32_t tsortCompareSingleKeyDouble(double p1, double p2) {
+  if (isnan(p1) && isnan(p2)) {
+    return 0;
+  }
+  if (isnan(p1)) {
+    return -1;
+  }
+  if (isnan(p2)) {
+    return 1;
+  }
+  if (DBL_EQUAL(p1, p2)) {
+    return 0;
+  }
+  return DBL_GREATER(p1, p2) ? 1 : -1;
+}
 
 static int8_t tsortKeyCmpKind(int8_t type) {
   switch (type) {
@@ -991,6 +1216,10 @@ static int8_t tsortKeyCmpKind(int8_t type) {
       return TSORT_KEY_CMP_I64;
     case TSDB_DATA_TYPE_UBIGINT:
       return TSORT_KEY_CMP_U64;
+    case TSDB_DATA_TYPE_FLOAT:
+      return TSORT_KEY_CMP_F32;
+    case TSDB_DATA_TYPE_DOUBLE:
+      return TSORT_KEY_CMP_F64;
     default:
       return TSORT_KEY_CMP_NONE;
   }
@@ -1011,10 +1240,37 @@ static int32_t tsortKeyCmpWidth(int8_t kind) {
       return 4;
     case TSORT_KEY_CMP_I64:
     case TSORT_KEY_CMP_U64:
+    case TSORT_KEY_CMP_F64:
       return 8;
+    case TSORT_KEY_CMP_F32:
+      return 4;
     default:
       return 0;
   }
+}
+
+/* True when the block order carries the stock comparator for its column type and
+ * direction (or no stored comparator). A custom comparator (window partition keys,
+ * JSON, signed-zero float ordering) must keep using the function pointer path. */
+static bool tsortComparUsesDefaultKeyFn(const SBlockOrderInfo* pOrder, int8_t dataType) {
+  if (pOrder->compFn == NULL) {
+    return true;
+  }
+  switch (tsortKeyCmpKind(dataType)) {
+    case TSORT_KEY_CMP_I8:
+    case TSORT_KEY_CMP_U8:
+    case TSORT_KEY_CMP_I16:
+    case TSORT_KEY_CMP_U16:
+    case TSORT_KEY_CMP_I32:
+    case TSORT_KEY_CMP_U32:
+    case TSORT_KEY_CMP_I64:
+    case TSORT_KEY_CMP_U64:
+      break;
+    default:
+      return false;
+  }
+  return pOrder->compFn == (void*)getKeyComparFunc(dataType, pOrder->order) ||
+         pOrder->compFn == (void*)getWindowKeyComparFunc(dataType, pOrder->order);
 }
 
 static int32_t tsortComparFixedKeyVal(const SColumnInfoData* pLeft, int32_t leftRow, const SColumnInfoData* pRight,
@@ -1039,6 +1295,12 @@ static int32_t tsortComparFixedKeyVal(const SColumnInfoData* pLeft, int32_t left
       return TSORT_CMP3(*(const int64_t*)(l + (int64_t)leftRow * 8), *(const int64_t*)(r + (int64_t)rightRow * 8));
     case TSORT_KEY_CMP_U64:
       return TSORT_CMP3(*(const uint64_t*)(l + (int64_t)leftRow * 8), *(const uint64_t*)(r + (int64_t)rightRow * 8));
+    case TSORT_KEY_CMP_F32:
+      return tsortCompareSingleKeyFloat(*(const float*)(l + (int64_t)leftRow * 4),
+                                        *(const float*)(r + (int64_t)rightRow * 4));
+    case TSORT_KEY_CMP_F64:
+      return tsortCompareSingleKeyDouble(*(const double*)(l + (int64_t)leftRow * 8),
+                                         *(const double*)(r + (int64_t)rightRow * 8));
     default:
       // Unreachable: the caller only enters the fast path with a kind whose
       // tsortKeyCmpWidth() matches the column width, so every value produced by
@@ -1053,6 +1315,101 @@ static FORCE_INLINE int32_t compareOrderedTs(int64_t leftTs, int64_t rightTs,
                                              int32_t order) {
   int32_t ret = TSORT_CMP3(leftTs, rightTs);
   return order == TSDB_ORDER_DESC ? -ret : ret;
+}
+
+static int32_t msortSingle64ComparFn(const void* pLeft, const void* pRight, void* param) {
+  SMsortComparParam* pParam = (SMsortComparParam*)param;
+  SSortSource* pLeftSource = pParam->pSources[*(const int32_t*)pLeft];
+  SSortSource* pRightSource = pParam->pSources[*(const int32_t*)pRight];
+  if (UNLIKELY(pLeftSource->src.rowIndex == -1)) {
+    return 1;
+  }
+  if (UNLIKELY(pRightSource->src.rowIndex == -1)) {
+    return -1;
+  }
+  SSDataBlock* pLeftBlock = pLeftSource->src.pBlock;
+  SSDataBlock* pRightBlock = pRightSource->src.pBlock;
+  if (pParam->single64State == TSORT_FASTKEY_UNKNOWN) {
+    SColumnInfoData* pKey = NULL;
+    if (pParam->tsSlotId >= 0 &&
+        pParam->tsSlotId < (int32_t)taosArrayGetSize(pLeftBlock->pDataBlock)) {
+      pKey = TARRAY_GET_ELEM(pLeftBlock->pDataBlock, pParam->tsSlotId);
+    }
+    bool ok = pKey != NULL && pKey->info.bytes == 8 &&
+              (pKey->info.type == TSDB_DATA_TYPE_TIMESTAMP || pKey->info.type == TSDB_DATA_TYPE_BIGINT);
+    pParam->single64State = ok ? TSORT_FASTKEY_ENABLED : TSORT_FASTKEY_DISABLED;
+  }
+  if (UNLIKELY(pParam->single64State == TSORT_FASTKEY_DISABLED)) {
+    return msortComparFn(pLeft, pRight, param);
+  }
+  if (pParam->cmpGroupId) {
+    if (pLeftBlock->info.id.baseGId != pRightBlock->info.id.baseGId) {
+      return pLeftBlock->info.id.baseGId < pRightBlock->info.id.baseGId ? -1 : 1;
+    }
+    if (pLeftBlock->info.id.groupId != pRightBlock->info.id.groupId) {
+      return pLeftBlock->info.id.groupId < pRightBlock->info.id.groupId ? -1 : 1;
+    }
+  }
+  if (UNLIKELY(pParam->tsSlotId < 0 ||
+               pParam->tsSlotId >= (int32_t)taosArrayGetSize(pLeftBlock->pDataBlock) ||
+               pParam->tsSlotId >= (int32_t)taosArrayGetSize(pRightBlock->pDataBlock) ||
+               pLeftBlock->pBlockAgg != NULL || pRightBlock->pBlockAgg != NULL)) {
+    return msortComparFn(pLeft, pRight, param);
+  }
+  SColumnInfoData* pLeftKey = TARRAY_GET_ELEM(pLeftBlock->pDataBlock, pParam->tsSlotId);
+  SColumnInfoData* pRightKey = TARRAY_GET_ELEM(pRightBlock->pDataBlock, pParam->tsSlotId);
+  if (UNLIKELY(pLeftKey == NULL || pRightKey == NULL || pLeftKey->pData == NULL || pRightKey->pData == NULL ||
+               pLeftKey->info.type != pRightKey->info.type || pLeftKey->info.bytes != 8 ||
+               pRightKey->info.bytes != 8 ||
+               (pLeftKey->info.type != TSDB_DATA_TYPE_TIMESTAMP && pLeftKey->info.type != TSDB_DATA_TYPE_BIGINT))) {
+    return msortComparFn(pLeft, pRight, param);
+  }
+  int32_t lrow = pLeftSource->src.rowIndex;
+  int32_t rrow = pRightSource->src.rowIndex;
+  if (UNLIKELY(lrow < 0 || lrow >= (int32_t)pLeftBlock->info.rows ||
+               rrow < 0 || rrow >= (int32_t)pRightBlock->info.rows)) {
+    return msortComparFn(pLeft, pRight, param);
+  }
+  if (UNLIKELY((pLeftKey->hasNull && colDataIsNull_t(pLeftKey, lrow, false)) ||
+               (pRightKey->hasNull && colDataIsNull_t(pRightKey, rrow, false)))) {
+    return msortComparFn(pLeft, pRight, param);
+  }
+  int64_t leftVal = ((const int64_t*)pLeftKey->pData)[lrow];
+  int64_t rightVal = ((const int64_t*)pRightKey->pData)[rrow];
+  return compareOrderedTs(leftVal, rightVal, pParam->tsOrder);
+}
+
+static int32_t msortBlockTsComparFn(const void* pLeft, const void* pRight, void* param) {
+  SMsortComparParam* pParam = (SMsortComparParam*)param;
+
+  SSortSource* pLeftSource = pParam->pSources[*(const int32_t*)pLeft];
+  SSortSource* pRightSource = pParam->pSources[*(const int32_t*)pRight];
+  if (UNLIKELY(pLeftSource->src.rowIndex == -1)) {
+    return 1;
+  }
+  if (UNLIKELY(pRightSource->src.rowIndex == -1)) {
+    return -1;
+  }
+  SSDataBlock* pLeftBlock = pLeftSource->src.pBlock;
+  SSDataBlock* pRightBlock = pRightSource->src.pBlock;
+  if (pParam->cmpGroupId) {
+    if (pLeftBlock->info.id.baseGId != pRightBlock->info.id.baseGId) {
+      return pLeftBlock->info.id.baseGId < pRightBlock->info.id.baseGId ? -1 : 1;
+    }
+    if (pLeftBlock->info.id.groupId != pRightBlock->info.id.groupId) {
+      return pLeftBlock->info.id.groupId < pRightBlock->info.id.groupId ? -1 : 1;
+    }
+  }
+  SColumnInfoData* pLeftTsCol = TARRAY_GET_ELEM(pLeftBlock->pDataBlock, pParam->tsSlotId);
+  SColumnInfoData* pRightTsCol = TARRAY_GET_ELEM(pRightBlock->pDataBlock, pParam->tsSlotId);
+  int64_t          leftTs = ((const int64_t*)pLeftTsCol->pData)[pLeftSource->src.rowIndex];
+  int64_t          rightTs = ((const int64_t*)pRightTsCol->pData)[pRightSource->src.rowIndex];
+  int32_t          ret = compareOrderedTs(leftTs, rightTs, pParam->tsOrder);
+  if (ret == 0 && pParam->pPkOrder) {
+    ret = tsortComparBlockCell(pLeftBlock, pRightBlock, pLeftSource->src.rowIndex,
+                               pRightSource->src.rowIndex, (SBlockOrderInfo*)pParam->pPkOrder);
+  }
+  return ret;
 }
 
 static int32_t msortCachedTsComparFn(const void* pLeft, const void* pRight,
@@ -1086,6 +1443,7 @@ int32_t msortComparFn(const void* pLeft, const void* pRight, void* param) {
 
   SArray* pInfo = pParam->orderInfo;
 
+
   SSortSource* pLeftSource = pParam->pSources[pLeftIdx];
   SSortSource* pRightSource = pParam->pSources[pRightIdx];
 
@@ -1116,7 +1474,8 @@ int32_t msortComparFn(const void* pLeft, const void* pRight, void* param) {
     int64_t*         leftTs = (int64_t*)(pLeftTsCol->pData) + pLeftSource->src.rowIndex;
     int64_t*         rightTs = (int64_t*)(pRightTsCol->pData) + pRightSource->src.rowIndex;
 
-    int32_t ret = pParam->cmpTsFn(leftTs, rightTs);
+    int32_t ret = pParam->tsCmpInline ? compareOrderedTs(*leftTs, *rightTs, pParam->tsOrder)
+                                      : pParam->cmpTsFn(leftTs, rightTs);
     if (ret == 0 && pParam->pPkOrder) {
       ret = tsortComparBlockCell(pLeftBlock, pRightBlock, pLeftSource->src.rowIndex, pRightSource->src.rowIndex,
                                  (SBlockOrderInfo*)pParam->pPkOrder);
@@ -1171,6 +1530,111 @@ int32_t msortComparFn(const void* pLeft, const void* pRight, void* param) {
 
     return fn(leftTs, rightTs);
   } else {
+    // Multi-key fixed-width fast path: the common merge shapes order by a group
+    // id and timestamp (or a small column tuple). Resolve the small key table
+    // once and compare fixed-width values directly; anything nullable, variable
+    // length, expression-keyed or carrying block aggregates falls back to the
+    // generic loop below.
+    if (pInfo != NULL && pInfo->size >= 2 && pInfo->size <= 4 &&
+        pParam->fastMultiState != TSORT_FASTKEY_DISABLED) {
+      int32_t nKeys = pInfo->size;
+      if (pParam->fastMultiState == TSORT_FASTKEY_UNKNOWN) {
+        bool invalid = false;
+        bool ready = true;
+        for (int32_t i = 0; i < nKeys; ++i) {
+          SBlockOrderInfo* pOrder = TARRAY_GET_ELEM(pInfo, i);
+          if (pOrder == NULL || pOrder->jsonQueryKey) {
+            invalid = true;
+            break;
+          }
+          if (pOrder->slotId < 0 ||
+              pOrder->slotId >= (int32_t)taosArrayGetSize(pLeftBlock->pDataBlock)) {
+            ready = false;
+            break;
+          }
+          SColumnInfoData* pCol = TARRAY_GET_ELEM(pLeftBlock->pDataBlock, pOrder->slotId);
+          if (pCol == NULL) {
+            ready = false;
+            break;
+          }
+          int8_t kind = tsortKeyCmpKind(pCol->info.type);
+          if (IS_VAR_DATA_TYPE(pCol->info.type) || kind == TSORT_KEY_CMP_NONE ||
+              tsortKeyCmpWidth(kind) != pCol->info.bytes) {
+            invalid = true;
+            break;
+          }
+          if (pCol->pData == NULL) {
+            ready = false;
+            break;
+          }
+          if (!tsortComparUsesDefaultKeyFn(pOrder, pCol->info.type)) {
+            invalid = true;
+            break;
+          }
+          pParam->fastMultiSlots[i] = pOrder->slotId;
+          pParam->fastMultiKinds[i] = kind;
+          pParam->fastMultiDescs[i] = (pOrder->order == TSDB_ORDER_DESC);
+        }
+        if (invalid) {
+          pParam->fastMultiState = TSORT_FASTKEY_DISABLED;
+        } else if (ready) {
+          pParam->fastMultiCount = (int8_t)nKeys;
+          pParam->fastMultiState = TSORT_FASTKEY_ENABLED;
+        }
+      }
+      if (pParam->fastMultiState == TSORT_FASTKEY_ENABLED) {
+        bool usable = pParam->fastMultiCount == nKeys;
+        for (int32_t i = 0; usable && i < nKeys; ++i) {
+          SBlockOrderInfo* pOrder = TARRAY_GET_ELEM(pInfo, i);
+          if (pOrder == NULL || pOrder->jsonQueryKey ||
+              pOrder->slotId != pParam->fastMultiSlots[i] ||
+              (pOrder->order == TSDB_ORDER_DESC) != pParam->fastMultiDescs[i]) {
+            pParam->fastMultiState = TSORT_FASTKEY_DISABLED;
+            usable = false;
+            break;
+          }
+          int32_t slot = pParam->fastMultiSlots[i];
+          if (slot < 0 || slot >= (int32_t)taosArrayGetSize(pLeftBlock->pDataBlock) ||
+              slot >= (int32_t)taosArrayGetSize(pRightBlock->pDataBlock)) {
+            usable = false;
+            break;
+          }
+          SColumnInfoData* l = TARRAY_GET_ELEM(pLeftBlock->pDataBlock, slot);
+          SColumnInfoData* r = TARRAY_GET_ELEM(pRightBlock->pDataBlock, slot);
+          if (l == NULL || r == NULL || l->pData == NULL || r->pData == NULL ||
+              pLeftBlock->pBlockAgg != NULL || pRightBlock->pBlockAgg != NULL ||
+              colDataIsNull_t(l, pLeftSource->src.rowIndex, false) ||
+              colDataIsNull_t(r, pRightSource->src.rowIndex, false))
+          {
+            usable = false;
+            break;
+          }
+          int8_t kind = pParam->fastMultiKinds[i];
+          if (l->info.type != r->info.type || l->info.bytes != r->info.bytes ||
+              tsortKeyCmpKind(l->info.type) != kind || tsortKeyCmpWidth(kind) != l->info.bytes ||
+              !tsortComparUsesDefaultKeyFn(pOrder, l->info.type) ||
+              pLeftSource->src.rowIndex < 0 || pLeftSource->src.rowIndex >= (int32_t)pLeftBlock->info.rows ||
+              pRightSource->src.rowIndex < 0 || pRightSource->src.rowIndex >= (int32_t)pRightBlock->info.rows) {
+            usable = false;
+            break;
+          }
+        }
+        if (usable) {
+          for (int32_t i = 0; i < nKeys; ++i) {
+            int32_t slot = pParam->fastMultiSlots[i];
+            SColumnInfoData* l = TARRAY_GET_ELEM(pLeftBlock->pDataBlock, slot);
+            SColumnInfoData* r = TARRAY_GET_ELEM(pRightBlock->pDataBlock, slot);
+            int32_t ret = tsortComparFixedKeyVal(l, pLeftSource->src.rowIndex, r,
+                                                 pRightSource->src.rowIndex,
+                                                 pParam->fastMultiKinds[i]);
+            if (pParam->fastMultiDescs[i]) ret = -ret;
+            if (ret != 0) return ret;
+          }
+          return 0;
+        }
+      }
+    }
+
     // Single fixed-length key without NULLs: compare the values directly and
     // skip the generic per-key loop that re-reads the order array and calls a
     // function pointer for every comparison.
@@ -1194,14 +1658,15 @@ int32_t msortComparFn(const void* pLeft, const void* pRight, void* param) {
           pParam->fastKeyState = TSORT_FASTKEY_DISABLED;
         } else {
           SBlockOrderInfo* pOrder0 = TARRAY_GET_ELEM(pInfo, 0);
-          if (pOrder0 == NULL || pOrder0->compFn != NULL) {
+          if (pOrder0 == NULL) {
             pParam->fastKeyState = TSORT_FASTKEY_DISABLED;
           } else if (pOrder0->slotId >= 0 &&
                      pOrder0->slotId < (int32_t)taosArrayGetSize(pLeftBlock->pDataBlock)) {
             SColumnInfoData* pCol0 = TARRAY_GET_ELEM(pLeftBlock->pDataBlock, pOrder0->slotId);
             if (pCol0 != NULL && pCol0->pData != NULL) {
               int8_t kind = tsortKeyCmpKind(pCol0->info.type);
-              if (IS_VAR_DATA_TYPE(pCol0->info.type) || kind == TSORT_KEY_CMP_NONE) {
+              if (IS_VAR_DATA_TYPE(pCol0->info.type) || kind == TSORT_KEY_CMP_NONE ||
+                  !tsortComparUsesDefaultKeyFn(pOrder0, pCol0->info.type)) {
                 pParam->fastKeyState = TSORT_FASTKEY_DISABLED;
               } else {
                 pParam->fastKeySlotId = pOrder0->slotId;
@@ -1239,14 +1704,16 @@ int32_t msortComparFn(const void* pLeft, const void* pRight, void* param) {
       bool fastUsable = pParam->fastKeyState == TSORT_FASTKEY_ENABLED && pParam->fastKeySlotId >= 0 &&
                         pParam->fastKeySlotId < (int32_t)taosArrayGetSize(pLeftBlock->pDataBlock) &&
                         pParam->fastKeySlotId < (int32_t)taosArrayGetSize(pRightBlock->pDataBlock);
+
       if (fastUsable) {
         SColumnInfoData* pLeftKey = TARRAY_GET_ELEM(pLeftBlock->pDataBlock, pParam->fastKeySlotId);
         SColumnInfoData* pRightKey = TARRAY_GET_ELEM(pRightBlock->pDataBlock, pParam->fastKeySlotId);
         if (pLeftKey != NULL && pRightKey != NULL && pLeftKey->pData != NULL && pRightKey->pData != NULL &&
-            !pLeftKey->hasNull && !pRightKey->hasNull && pLeftBlock->pBlockAgg == NULL &&
+            pLeftBlock->pBlockAgg == NULL &&
             pRightBlock->pBlockAgg == NULL && pLeftKey->info.type == pRightKey->info.type &&
             pLeftKey->info.bytes == pRightKey->info.bytes &&
             tsortKeyCmpKind(pLeftKey->info.type) == pParam->fastKeyKind &&
+            tsortComparUsesDefaultKeyFn(TARRAY_GET_ELEM(pInfo, 0), pLeftKey->info.type) &&
             // the typed load advances by the kind's width: refuse a column whose
             // declared width does not match it instead of reading at the wrong
             // offset (a zero width also means an unknown kind)
@@ -1255,10 +1722,14 @@ int32_t msortComparFn(const void* pLeft, const void* pRight, void* param) {
             // inside the block the column actually holds
             pLeftSource->src.rowIndex >= 0 && pLeftSource->src.rowIndex < (int32_t)pLeftBlock->info.rows &&
             pRightSource->src.rowIndex >= 0 && pRightSource->src.rowIndex < (int32_t)pRightBlock->info.rows) {
-          int32_t ret = tsortComparFixedKeyVal(pLeftKey, pLeftSource->src.rowIndex, pRightKey,
-                                               pRightSource->src.rowIndex, pParam->fastKeyKind);
-          return pParam->fastKeyDesc ? -ret : ret;
+          if (!colDataIsNull_t(pLeftKey, pLeftSource->src.rowIndex, false) &&
+              !colDataIsNull_t(pRightKey, pRightSource->src.rowIndex, false)) {
+            int32_t ret = tsortComparFixedKeyVal(pLeftKey, pLeftSource->src.rowIndex, pRightKey,
+                                                 pRightSource->src.rowIndex, pParam->fastKeyKind);
+            return pParam->fastKeyDesc ? -ret : ret;
+          }
         }
+
       }
     }
 
@@ -1335,6 +1806,10 @@ int32_t msortComparFn(const void* pLeft, const void* pRight, void* param) {
   }
 
   return 0;
+}
+
+static int32_t directBlockSrcComparFn(const void* pLeft, const void* pRight, void* param) {
+  return msortComparFn(pLeft, pRight, param);
 }
 
 static int32_t doSortForEachGroup(SSortHandle* pHandle, int32_t sortTimes, int32_t numOfSorted,
@@ -2521,16 +2996,58 @@ static int32_t sortBlocksToExtSource(SSortHandle* pHandle, SArray* aBlk, SArray*
 
   int32_t totalRows = getTotalRows(aBlk);
 
-  SMultiwayMergeTreeInfo* pTree = NULL;
-  __merge_compare_fn_t    mergeCompareFn = (!pHandle->bSortPk) ? blockCompareTsFn : blockCompareTsPkFn;
-
-  code = tMergeTreeCreate(&pTree, taosArrayGetSize(aBlk), &sup, mergeCompareFn);
-  if (TSDB_CODE_SUCCESS != code) {
-    taosMemoryFree(sup.aCursors);
-    return code;
+  __merge_compare_fn_t mergeCompareFn = (!pHandle->bSortPk) ? blockCompareTsFn : blockCompareTsPkFn;
+  /*
+   * Fixed-width block merge fast path: copy whole sorted runs from the winning
+   * block at once (strictly ahead of every other source's head timestamp). The
+   * source heads live in a binary heap so each run costs O(log k) instead of
+   * scanning every source. Child-table blocks in a super-table merge scan have
+   * disjoint time ranges, so a run is usually the whole block; overlapping
+   * data falls back to single rows.
+   */
+  bool batchEligible = !pHandle->bSortByRowId && pHandle->mergeLimit == -1 &&
+                       !pHandle->pDataBlock->info.hasVarCol && pOrigBlockTsOrder->slotId >= 0 &&
+                       pOrigBlockTsOrder->slotId < (int32_t)taosArrayGetSize(pHandle->pDataBlock->pDataBlock) &&
+                       taosArrayGetSize(aBlk) > 0;
+  if (batchEligible) {
+    SColumnInfoData* pTsCol = TARRAY_GET_ELEM(pHandle->pDataBlock->pDataBlock, pOrigBlockTsOrder->slotId);
+    batchEligible = pTsCol != NULL && pTsCol->info.type == TSDB_DATA_TYPE_TIMESTAMP && pTsCol->info.bytes == 8;
+    for (int32_t i = 0; batchEligible && i < taosArrayGetSize(aBlk); ++i) {
+      SSDataBlock* pBlk = taosArrayGetP(aBlk, i);
+      SColumnInfoData* pSrcTs = pBlk == NULL ? NULL : TARRAY_GET_ELEM(pBlk->pDataBlock, pOrigBlockTsOrder->slotId);
+      if (pSrcTs == NULL || pSrcTs->pData == NULL || pSrcTs->hasNull || pBlk->info.hasVarCol ||
+          (int32_t)taosArrayGetSize(pBlk->pDataBlock) != (int32_t)taosArrayGetSize(pHandle->pDataBlock->pDataBlock)) {
+        batchEligible = false;
+        continue;
+      }
+      for (int32_t c = 0; batchEligible && c < (int32_t)taosArrayGetSize(pBlk->pDataBlock); ++c) {
+        SColumnInfoData* pSrcCol = TARRAY_GET_ELEM(pBlk->pDataBlock, c);
+        SColumnInfoData* pDstCol = TARRAY_GET_ELEM(pHandle->pDataBlock->pDataBlock, c);
+        if (pSrcCol == NULL || pDstCol == NULL || IS_VAR_DATA_TYPE(pSrcCol->info.type) ||
+            pSrcCol->info.type != pDstCol->info.type || pSrcCol->info.bytes != pDstCol->info.bytes ||
+            pSrcCol->info.scale != pDstCol->info.scale) {
+          batchEligible = false;
+        }
+      }
+    }
+    if (batchEligible &&
+        fitFixedRowsInPage(pHandle->pDataBlock, 0, 1, (size_t)pHandle->pageSize - pageHeaderSize) <= 0) {
+      batchEligible = false;
+    }
   }
 
-  SArray* aPgId = taosArrayInit(8, sizeof(int32_t));
+  SMultiwayMergeTreeInfo* pTree = NULL;
+  if (!batchEligible) {
+    code = tMergeTreeCreate(&pTree, taosArrayGetSize(aBlk), &sup, mergeCompareFn);
+    if (TSDB_CODE_SUCCESS != code) {
+      taosMemoryFree(sup.aCursors);
+      return code;
+    }
+  }
+
+  int32_t* heap = NULL;
+  int32_t  heapSize = 0;
+  SArray*  aPgId = taosArrayInit(8, sizeof(int32_t));
   if (aPgId == NULL) {
     code = terrno;
     goto _error;
@@ -2542,11 +3059,113 @@ static int32_t sortBlocksToExtSource(SSortHandle* pHandle, SArray* aBlk, SArray*
   size_t  blkPgSz = pageHeaderSize;
   int64_t lastPageBufTs = (pHandleBlockTsOrder->order == TSDB_ORDER_ASC) ? INT64_MAX : INT64_MIN;
 
+  bool ascOrder = pOrigBlockTsOrder->order == TSDB_ORDER_ASC;
+  if (batchEligible) {
+    int32_t numSources = (int32_t)taosArrayGetSize(aBlk);
+    heap = taosMemoryMalloc(sizeof(int32_t) * numSources);
+    if (heap == NULL) {
+      code = terrno;
+      goto _error;
+    }
+    heapSize = numSources;
+    for (int32_t i = 0; i < numSources; ++i) {
+      heap[i] = i;
+    }
+    for (int32_t i = heapSize / 2 - 1; i >= 0; --i) {
+      sortSourceHeapSiftDown(heap, heapSize, i, mergeCompareFn, &sup);
+    }
+  }
+
   while (nRows < totalRows) {
-    int32_t          minIdx = tMergeTreeGetChosenIndex(pTree);
+    int32_t minIdx;
+    if (batchEligible) {
+      if (heapSize == 0) {
+        break;
+      }
+      minIdx = heap[0];
+    } else {
+      minIdx = tMergeTreeGetChosenIndex(pTree);
+    }
     SBlkMergeCursor* pCursor = &sup.aCursors[minIdx];
     SSDataBlock*     minBlk = pCursor->pBlock;
     int32_t          minRow = pCursor->rowIdx;
+
+    if (batchEligible) {
+      const int64_t* ts = pCursor->pTs;
+      int32_t  runRows = 0;
+      if (heapSize < 2) {
+        runRows = minBlk->info.rows - minRow;
+      } else {
+        int32_t secondIdx = heap[1];
+        if (heapSize >= 3 && mergeCompareFn(&heap[2], &heap[1], &sup) < 0) {
+          secondIdx = heap[2];
+        }
+        int64_t otherBound = sup.aCursors[secondIdx].ts;
+        int32_t lo = minRow;
+        int32_t hi = minBlk->info.rows;
+        while (lo < hi) {
+          int32_t mid = lo + (hi - lo) / 2;
+          bool strictlyBefore = ascOrder ? (ts[mid] < otherBound) : (ts[mid] > otherBound);
+          if (strictlyBefore) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        runRows = lo - minRow;
+        if (runRows == 0) {
+          runRows = 1;
+        }
+      }
+      int32_t dstRows = pHandle->pDataBlock->info.rows;
+      int32_t maxFit = fitFixedRowsInPage(pHandle->pDataBlock, dstRows, runRows,
+                                          blkPgSz <= (size_t)pHandle->pageSize
+                                              ? (size_t)pHandle->pageSize - blkPgSz
+                                              : 0);
+      if (runRows > 0 && maxFit == 0 && dstRows > 0) {
+        SColumnInfoData* tsCol =
+            TARRAY_GET_ELEM(pHandle->pDataBlock->pDataBlock, pHandleBlockTsOrder->slotId);
+        lastPageBufTs = ((int64_t*)tsCol->pData)[dstRows - 1];
+        code = appendDataBlockToPageBuf(pHandle, pHandle->pDataBlock, aPgId, blkPgSz);
+        if (code != TSDB_CODE_SUCCESS) {
+          goto _error;
+        }
+        nMergedRows += dstRows;
+        blockDataCleanup(pHandle->pDataBlock);
+        blkPgSz = pageHeaderSize;
+        dstRows = 0;
+        maxFit = fitFixedRowsInPage(pHandle->pDataBlock, 0, runRows, (size_t)pHandle->pageSize - blkPgSz);
+      }
+      if (runRows > 0 && maxFit > 0) {
+        int32_t fitRows = TMIN(runRows, maxFit);
+        code = blockDataEnsureCapacity(pHandle->pDataBlock, dstRows + fitRows);
+        if (code) {
+          goto _error;
+        }
+        code = appendRowRangeToDataBlock(pHandle->pDataBlock, dstRows, minBlk, minRow, fitRows);
+        if (code) {
+          goto _error;
+        }
+        blkPgSz += appendFixedRowsBytes(pHandle->pDataBlock, dstRows, fitRows);
+        nRows += fitRows;
+        if (minRow + fitRows == minBlk->info.rows) {
+          pCursor->rowIdx = -1;
+        } else {
+          pCursor->rowIdx = minRow + fitRows;
+          pCursor->ts = pCursor->pTs[pCursor->rowIdx];
+        }
+        if (pCursor->rowIdx < 0) {
+          --heapSize;
+          if (heapSize > 0) {
+            heap[0] = heap[heapSize];
+            sortSourceHeapSiftDown(heap, heapSize, 0, mergeCompareFn, &sup);
+          }
+        } else {
+          sortSourceHeapSiftDown(heap, heapSize, 0, mergeCompareFn, &sup);
+        }
+        continue;
+      }
+    }
 
     int32_t bufInc = getBufIncForNewRow(pHandle, pHandle->pDataBlock->info.rows, minBlk, minRow);
 
@@ -2637,12 +3256,14 @@ static int32_t sortBlocksToExtSource(SSortHandle* pHandle, SArray* aBlk, SArray*
     goto _error;
   }
 
+  taosMemoryFree(heap);
   taosMemoryFree(sup.aCursors);
   tMergeTreeDestroy(&pTree);
 
   return code;
 
 _error:
+  taosMemoryFree(heap);
   tMergeTreeDestroy(&pTree);
   taosMemoryFree(sup.aCursors);
   if (aPgId) taosArrayDestroy(aPgId);
@@ -2842,6 +3463,54 @@ static void freeHelp(void* param) {
   }
 }
 
+static bool canUseDirectBlockSources(SSortHandle* pHandle, SArray* aExtSrc, SArray* aBlkSort, size_t maxBufSize) {
+  if (taosArrayGetSize(aExtSrc) != 0 || pHandle->bSortByRowId || pHandle->mergeLimit != -1 ||
+      pHandle->singleTableMerge || pHandle->cmpParam.sortType != SORT_BLOCK_TS_MERGE ||
+      pHandle->pDataBlock == NULL || pHandle->pDataBlock->info.hasVarCol || pHandle->pSortInfo == NULL ||
+      taosArrayGetSize(pHandle->pSortInfo) == 0 || taosArrayGetSize(pHandle->pSortInfo) > 2) {
+    return false;
+  }
+  SBlockOrderInfo* pTsOrder = TARRAY_GET_ELEM(pHandle->pSortInfo, 0);
+  if (pTsOrder == NULL || pTsOrder->slotId < 0 ||
+      pTsOrder->slotId >= (int32_t)taosArrayGetSize(pHandle->pDataBlock->pDataBlock)) {
+    return false;
+  }
+  SColumnInfoData* pTsCol = TARRAY_GET_ELEM(pHandle->pDataBlock->pDataBlock, pTsOrder->slotId);
+  if (pTsCol == NULL || pTsCol->info.type != TSDB_DATA_TYPE_TIMESTAMP || pTsCol->info.bytes != 8) {
+    return false;
+  }
+  size_t numCols = taosArrayGetSize(pHandle->pDataBlock->pDataBlock);
+  for (size_t c = 0; c < numCols; ++c) {
+    SColumnInfoData* pCol = TARRAY_GET_ELEM(pHandle->pDataBlock->pDataBlock, c);
+    if (pCol == NULL || IS_VAR_DATA_TYPE(pCol->info.type)) {
+      return false;
+    }
+  }
+  int32_t nBlk = (int32_t)taosArrayGetSize(aBlkSort);
+  if (nBlk <= 0 || nBlk > 65536) {
+    return false;
+  }
+  size_t total = 0;
+  for (int32_t i = 0; i < nBlk; ++i) {
+    SSDataBlock* pBlk = taosArrayGetP(aBlkSort, i);
+    if (pBlk == NULL || pBlk->info.rows <= 0 || pBlk->info.hasVarCol ||
+        taosArrayGetSize(pBlk->pDataBlock) != numCols) {
+      return false;
+    }
+    for (size_t c = 0; c < numCols; ++c) {
+      SColumnInfoData* pSrcCol = TARRAY_GET_ELEM(pBlk->pDataBlock, c);
+      SColumnInfoData* pDstCol = TARRAY_GET_ELEM(pHandle->pDataBlock->pDataBlock, c);
+      if (pSrcCol == NULL || IS_VAR_DATA_TYPE(pSrcCol->info.type) ||
+          pSrcCol->info.type != pDstCol->info.type || pSrcCol->info.bytes != pDstCol->info.bytes ||
+          pSrcCol->info.scale != pDstCol->info.scale) {
+        return false;
+      }
+    }
+    total += (size_t)pBlk->info.rows * blockDataGetRowSize(pBlk);
+  }
+  return total <= maxBufSize;
+}
+
 static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
   size_t           szSort = 0;
   int32_t          code = 0;
@@ -2862,7 +3531,7 @@ static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
   aBlkSort = taosArrayInit(8, POINTER_BYTES);
   QUERY_CHECK_NULL(aBlkSort, code, lino, _err, terrno);
 
-  mUidBlk = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
+  mUidBlk = tSimpleHashInit(8192, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
   QUERY_CHECK_NULL(mUidBlk, code, lino, _err, terrno);
 
   size_t maxBufSize = (pHandle->bSortByRowId) ? pHandle->extRowsMemSize : (pHandle->numOfPages * pHandle->pageSize);
@@ -2926,6 +3595,9 @@ static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
         if (pHandle->mergeLimitReachedFn) {
           pHandle->mergeLimitReachedFn(pBlk->info.id.uid, pHandle->mergeLimitReachedParam);
         }
+        if (pHandle->fetchBlockOwned) {
+          blockDataDestroy(pBlk);
+        }
         ++prunedBlocks;
         continue;
       }
@@ -2947,12 +3619,23 @@ static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
       admittedRows += keepRows;
 
       if (keepRows == 0) {
+        if (pHandle->fetchBlockOwned) {
+          blockDataDestroy(pBlk);
+        }
         continue;
       }
       if (keepRows != pBlk->info.rows) {
         SSDataBlock* p = NULL;
         code = blockDataExtractBlock(pBlk, 0, keepRows, &p);
-        QUERY_CHECK_CODE(code, lino, _err);
+        if (code != TSDB_CODE_SUCCESS) {
+          if (pHandle->fetchBlockOwned) {
+            blockDataDestroy(pBlk);
+          }
+          QUERY_CHECK_CODE(code, lino, _err);
+        }
+        if (pHandle->fetchBlockOwned) {
+          blockDataDestroy(pBlk);
+        }
         pBlk = p;
         bExtractedBlock = true;
       }
@@ -2960,8 +3643,9 @@ static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
 
     if (pBlk != NULL) {
       size_t blockSize = blockDataGetSize(pBlk);
+      bool fetchOwned = pHandle->fetchBlockOwned;
       if (blockSize == SIZE_MAX) {
-        if (bExtractedBlock) {
+        if (bExtractedBlock || fetchOwned) {
           blockDataDestroy(pBlk);
         }
         code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
@@ -2969,7 +3653,7 @@ static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
         goto _err;
       }
       if (blockSize > SIZE_MAX - szSort) {
-        if (bExtractedBlock) {
+        if (bExtractedBlock || fetchOwned) {
           blockDataDestroy(pBlk);
         }
         terrno = TSDB_CODE_OUT_OF_BUFFER;
@@ -2982,19 +3666,19 @@ static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
       if (ppBlk != NULL) {
         SSDataBlock* tBlk = *(SSDataBlock**)(ppBlk);
         code = blockDataMerge(tBlk, pBlk);
-        if (code != TSDB_CODE_SUCCESS && bExtractedBlock) {
-          // The extracted block never reached aBlkSort/mUidBlk, so the freeHelp
+        if (code != TSDB_CODE_SUCCESS && (bExtractedBlock || fetchOwned)) {
+          // The extracted/owned block never reached aBlkSort/mUidBlk, so the freeHelp
           // cleanup of aBlkSort cannot release it.
           blockDataDestroy(pBlk);
         }
         QUERY_CHECK_CODE(code, lino, _err);
 
-        if (bExtractedBlock) {
+        if (bExtractedBlock || fetchOwned) {
           blockDataDestroy(pBlk);
         }
       } else {
         SSDataBlock* tBlk = NULL;
-        if (bExtractedBlock) {
+        if (bExtractedBlock || fetchOwned) {
           tBlk = pBlk;
         } else {
           code = createOneDataBlock(pBlk, true, &tBlk);
@@ -3015,7 +3699,45 @@ static int32_t createBlocksMergeSortInitialSources(SSortHandle* pHandle) {
       }
     }
 
-    if ((pBlk != NULL && szSort > maxBufSize) || (pBlk == NULL && szSort > 0)) {
+    bool directCandidate = false;
+    if (pBlk == NULL && szSort > 0) {
+      directCandidate = canUseDirectBlockSources(pHandle, aExtSrc, aBlkSort, maxBufSize);
+      if (directCandidate) {
+        int32_t nBlk = (int32_t)taosArrayGetSize(aBlkSort);
+        int32_t built = 0;
+        for (int32_t bi = 0; bi < nBlk; ++bi) {
+          SSortSource* ps = taosMemoryCalloc(1, sizeof(SSortSource));
+          if (ps == NULL) {
+            code = terrno;
+            break;
+          }
+          ps->src.pBlock = taosArrayGetP(aBlkSort, bi);
+          ps->src.rowIndex = 0;
+          ps->onlyRef = false;
+          if (taosArrayPush(aExtSrc, &ps) == NULL) {
+            taosMemoryFree(ps);
+            code = terrno;
+            break;
+          }
+          ++built;
+        }
+        if (code != TSDB_CODE_SUCCESS || built != nBlk) {
+          for (int32_t bi = 0; bi < (int32_t)taosArrayGetSize(aExtSrc); ++bi) {
+            SSortSource** pps = taosArrayGet(aExtSrc, bi);
+            if (pps != NULL) taosMemoryFree(*pps);
+          }
+          taosArrayClear(aExtSrc);
+          code = terrno;
+          goto _err;
+        }
+        // Ownership of the blocks moved into the sources; clear pointers only.
+        taosArrayClear(aBlkSort);
+        pHandle->directBlockMerge = true;
+        pHandle->comparFn = pHandle->cmpParam.tsCmpInline ? msortBlockTsComparFn : directBlockSrcComparFn;
+        szSort = 0;
+      }
+    }
+    if (!directCandidate && ((pBlk != NULL && szSort > maxBufSize) || (pBlk == NULL && szSort > 0))) {
       tSimpleHashClear(mUidBlk);
 
       int64_t p = taosGetTimestampUs();
@@ -3082,7 +3804,11 @@ _err:
     taosArrayDestroy(aExtSrc);
   }
   if (aBlkSort) {
-    taosArrayDestroyEx(aBlkSort, freeHelp);
+    if (pHandle->directBlockMerge) {
+      taosArrayDestroy(aBlkSort);
+    } else {
+      taosArrayDestroyEx(aBlkSort, freeHelp);
+    }
   }
   if (mTableStates) {
     tSimpleHashCleanup(mTableStates);
@@ -3290,13 +4016,17 @@ static int32_t tsortOpenForBufMergeSort(SSortHandle* pHandle) {
   }
 
   // do internal sort
-  code = doInternalMergeSort(pHandle);
-  if (code != TSDB_CODE_SUCCESS) {
-    return code;
+  if (pHandle->directBlockMerge) {
+    pHandle->loops = 1;
+  } else {
+    code = doInternalMergeSort(pHandle);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
   }
 
   int32_t numOfSources = taosArrayGetSize(pHandle->pOrderedSource);
-  if (pHandle->pBuf != NULL) {
+  if (!pHandle->directBlockMerge && pHandle->pBuf != NULL) {
     if (numOfSources > getNumOfInMemBufPages(pHandle->pBuf)) {
       qError("sort failed at: %s:%d", __func__, __LINE__);
       return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
@@ -3428,6 +4158,12 @@ void tsortSetFetchRawDataFp(SSortHandle* pHandle, _sort_fetch_block_fn_t fetchFp
   pHandle->param = param;
 }
 
+void tsortSetFetchBlockOwned(SSortHandle* pHandle, bool owned) {
+  if (pHandle != NULL) {
+    pHandle->fetchBlockOwned = owned;
+  }
+}
+
 void tsortSetComparFp(SSortHandle* pHandle, _sort_merge_compar_fn_t fp) {
   if (pHandle) {
     pHandle->comparFn = fp;
@@ -3496,6 +4232,230 @@ static int32_t tsortBufMergeSortNextTuple(SSortHandle* pHandle, STupleHandle** p
 
   *pTupleHandle = &pHandle->tupleHandle;
   return code;
+}
+
+/*
+ * Whether tsortAppendSortedRows() can take its batch path. It needs the
+ * external single-source / multisource merge state over fixed-width timestamp
+ * ordered sources; in-memory sorts and grouped merges keep the tuple API.
+ */
+static int32_t ensureDirectSourceHeap(SSortHandle* pHandle) {
+  if (pHandle->pSrcHeap != NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t n = pHandle->cmpParam.numOfSources;
+  if (n <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t* heap = taosMemoryMalloc((size_t)n * sizeof(int32_t));
+  if (heap == NULL) {
+    return terrno;
+  }
+  for (int32_t i = 0; i < n; ++i) {
+    heap[i] = i;
+  }
+  for (int32_t i = n / 2 - 1; i >= 0; --i) {
+    sortSourceHeapSiftDown(heap, n, i, pHandle->comparFn, &pHandle->cmpParam);
+  }
+  pHandle->pSrcHeap = heap;
+  pHandle->srcHeapSize = n;
+  return TSDB_CODE_SUCCESS;
+}
+
+bool tsortBatchAppendSupported(const SSortHandle* pHandle) {
+  if (pHandle == NULL || pHandle->bSortByRowId || pHandle->inMemSort || pHandle->singleTableMerge ||
+      pHandle->pBoundedQueue != NULL || pHandle->cmpParam.cmpGroupId || pHandle->pDataBlock == NULL ||
+      pHandle->pSortInfo == NULL || taosArrayGetSize(pHandle->pSortInfo) == 0) {
+    return false;
+  }
+  if (pHandle->cmpParam.sortType == SORT_BLOCK_TS_MERGE) {
+    if (pHandle->cmpParam.tsSlotId < 0 ||
+        pHandle->cmpParam.tsSlotId >= (int32_t)taosArrayGetSize(pHandle->pDataBlock->pDataBlock)) {
+      return false;
+    }
+    SColumnInfoData* col = TARRAY_GET_ELEM(pHandle->pDataBlock->pDataBlock, pHandle->cmpParam.tsSlotId);
+    return col != NULL && col->info.type == TSDB_DATA_TYPE_TIMESTAMP && col->info.bytes == 8;
+  }
+  SBlockOrderInfo* pOrder = TARRAY_GET_ELEM(pHandle->pSortInfo, 0);
+  if (pOrder == NULL || pOrder->slotId < 0 ||
+      pOrder->slotId >= (int32_t)taosArrayGetSize(pHandle->pDataBlock->pDataBlock)) {
+    return false;
+  }
+  SColumnInfoData* col = TARRAY_GET_ELEM(pHandle->pDataBlock->pDataBlock, pOrder->slotId);
+  return col != NULL && col->info.type == TSDB_DATA_TYPE_TIMESTAMP && col->info.bytes == 8;
+}
+
+/*
+ * Append up to capacity - pBlock->info.rows sorted rows directly from the merge
+ * tree into pBlock. Rows from the winning source block that are strictly ahead
+ * of every other source's head timestamp are copied as one columnar range; ties
+ * and non-schema-matching cases copy one row at a time. Returns the number of
+ * appended rows in *pRowsAdded; zero means the sort stream is exhausted.
+ */
+int32_t tsortAppendSortedRows(SSortHandle* pHandle, SSDataBlock* pBlock, int32_t capacity, int32_t* pRowsAdded) {
+  if (pHandle == NULL || pBlock == NULL || pRowsAdded == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pRowsAdded = 0;
+  if (!tsortBatchAppendSupported(pHandle) || capacity <= pBlock->info.rows || tsortIsClosed(pHandle)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t batchSlot = -1;
+  int32_t batchOrder = TSDB_ORDER_ASC;
+  if (pHandle->cmpParam.sortType == SORT_BLOCK_TS_MERGE) {
+    batchSlot = pHandle->cmpParam.tsSlotId;
+    batchOrder = pHandle->cmpParam.tsOrder;
+  } else {
+    SBlockOrderInfo* pOrder = TARRAY_GET_ELEM(pHandle->pSortInfo, 0);
+    batchSlot = pOrder->slotId;
+    batchOrder = pOrder->order;
+  }
+  bool    asc = batchOrder == TSDB_ORDER_ASC;
+  int32_t numSources = (int32_t)taosArrayGetSize(pHandle->pOrderedSource);
+  SSortSource** pSources = (SSortSource**)pHandle->cmpParam.pSources;
+  if (numSources <= 0 || pSources == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pHandle->directBlockMerge) {
+    code = ensureDirectSourceHeap(pHandle);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+
+  if (pHandle->needAdjust) {
+    int32_t index = tMergeTreeGetChosenIndex(pHandle->pMergeTree);
+    SSortSource* pSource = pSources[index];
+    if (pSource == NULL) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    code = adjustMergeTreeForNextTuple(pSource, pHandle->pMergeTree, pHandle, &pHandle->numOfCompletedSources);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    pHandle->needAdjust = false;
+  }
+
+  while (pBlock->info.rows < capacity && pHandle->cmpParam.numOfSources != pHandle->numOfCompletedSources) {
+    int32_t      index = tMergeTreeGetChosenIndex(pHandle->pMergeTree);
+    SSortSource* pSource = pSources[index];
+    if (pSource == NULL || pSource->src.pBlock == NULL) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    SSDataBlock* pSrcBlock = pSource->src.pBlock;
+    int32_t      srcRow = pSource->src.rowIndex;
+    if (srcRow < 0 || srcRow >= (int32_t)pSrcBlock->info.rows) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+
+    int32_t runRows = 0;
+    SColumnInfoData* pTsCol = batchSlot >= 0 && batchSlot < (int32_t)taosArrayGetSize(pSrcBlock->pDataBlock)
+                                  ? TARRAY_GET_ELEM(pSrcBlock->pDataBlock, batchSlot)
+                                  : NULL;
+    if (pTsCol != NULL && pTsCol->pData != NULL && !pTsCol->hasNull) {
+      const int64_t* ts = (const int64_t*)pTsCol->pData;
+      bool           haveOther = false;
+      bool           otherClean = true;
+      int64_t        otherBound = 0;
+      bool           heapRoot = pHandle->pSrcHeap != NULL && pHandle->srcHeapSize > 1;
+      bool           useHeap = heapRoot && pHandle->pSrcHeap[0] == index;
+      if (useHeap) {
+        int32_t secondIdx = pHandle->pSrcHeap[1];
+        if (pHandle->srcHeapSize >= 3 &&
+            pHandle->comparFn(&pHandle->pSrcHeap[2], &pHandle->pSrcHeap[1], &pHandle->cmpParam) < 0) {
+          secondIdx = pHandle->pSrcHeap[2];
+        }
+        SSortSource* pOther = pSources[secondIdx];
+        if (pOther != NULL && pOther->src.pBlock != NULL && pOther->src.rowIndex >= 0 &&
+            pOther->src.rowIndex < (int32_t)pOther->src.pBlock->info.rows) {
+          SColumnInfoData* pOtherTs = batchSlot < (int32_t)taosArrayGetSize(pOther->src.pBlock->pDataBlock)
+                                          ? TARRAY_GET_ELEM(pOther->src.pBlock->pDataBlock, batchSlot)
+                                          : NULL;
+          if (pOtherTs == NULL || pOtherTs->pData == NULL || pOtherTs->hasNull) {
+            otherClean = false;
+          } else {
+            otherBound = ((const int64_t*)pOtherTs->pData)[pOther->src.rowIndex];
+            haveOther = true;
+          }
+        }
+      } else {
+        for (int32_t j = 0; j < pHandle->cmpParam.numOfSources; ++j) {
+          if (j == index) {
+            continue;
+          }
+          SSortSource* pOther = pSources[j];
+          if (pOther == NULL || pOther->src.pBlock == NULL || pOther->src.rowIndex < 0 ||
+              pOther->src.rowIndex >= (int32_t)pOther->src.pBlock->info.rows) {
+            continue;
+          }
+          SColumnInfoData* pOtherTs = batchSlot < (int32_t)taosArrayGetSize(pOther->src.pBlock->pDataBlock)
+                                          ? TARRAY_GET_ELEM(pOther->src.pBlock->pDataBlock, batchSlot)
+                                          : NULL;
+          if (pOtherTs == NULL || pOtherTs->pData == NULL || pOtherTs->hasNull) {
+            otherClean = false;
+            break;
+          }
+          int64_t otherTs = ((const int64_t*)pOtherTs->pData)[pOther->src.rowIndex];
+          if (!haveOther || (asc ? otherTs < otherBound : otherTs > otherBound)) {
+            otherBound = otherTs;
+            haveOther = true;
+          }
+        }
+      }
+      if (otherClean) {
+        if (!haveOther) {
+          runRows = (int32_t)pSrcBlock->info.rows - srcRow;
+        } else {
+          int32_t lo = srcRow;
+          int32_t hi = (int32_t)pSrcBlock->info.rows;
+          while (lo < hi) {
+            int32_t mid = lo + (hi - lo) / 2;
+            bool strictlyBefore = asc ? (ts[mid] < otherBound) : (ts[mid] > otherBound);
+            if (strictlyBefore) {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          runRows = lo - srcRow;
+        }
+        int32_t maxAdd = capacity - pBlock->info.rows;
+        if (runRows > maxAdd) {
+          runRows = maxAdd;
+        }
+      }
+    }
+    if (runRows <= 0) {
+      runRows = 1;
+    }
+
+    int32_t dstRow = pBlock->info.rows;
+    code = blockDataEnsureCapacity(pBlock, dstRow + runRows);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    code = appendRowRangeToDataBlock(pBlock, dstRow, pSrcBlock, srcRow, runRows);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    pBlock->info.dataLoad = 1;
+    pBlock->info.scanFlag = pSrcBlock->info.scanFlag;
+    pBlock->info.scanPhase = pSrcBlock->info.scanPhase;
+
+    pSource->src.rowIndex = srcRow + runRows;
+    code = adjustMergeTreeForNextTuple(pSource, pHandle->pMergeTree, pHandle, &pHandle->numOfCompletedSources);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    if (pHandle->pSrcHeap != NULL && pHandle->srcHeapSize > 0 && pHandle->pSrcHeap[0] == index) {
+      sortSourceHeapSiftDown(pHandle->pSrcHeap, pHandle->srcHeapSize, 0, pHandle->comparFn, &pHandle->cmpParam);
+    }
+    *pRowsAdded += runRows;
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 static bool tsortIsForceUsePQSort(SSortHandle* pHandle) { return pHandle->forceUsePQSort == true; }
@@ -4122,10 +5082,17 @@ static int32_t tsortSingleTableMergeNextTuple(SSortHandle* pHandle, STupleHandle
     }
 
     SSortSource* source = *pSource;
+    if (pHandle->fetchBlockOwned && pHandle->tupleHandle.pBlock != NULL) {
+      blockDataDestroy(pHandle->tupleHandle.pBlock);
+      pHandle->tupleHandle.pBlock = NULL;
+    }
     SSDataBlock* pBlock = NULL;
     TAOS_CHECK_RETURN(pHandle->fetchfp(source->param, &pBlock));
 
     if (!pBlock || pBlock->info.rows == 0) {
+      if (pHandle->fetchBlockOwned && pBlock != NULL) {
+        blockDataDestroy(pBlock);
+      }
       setCurrentSourceDone(source, pHandle);
       pHandle->tupleHandle.pBlock = NULL;
       return code;

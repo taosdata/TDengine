@@ -54,7 +54,7 @@ typedef struct SSubQCacheKey {
   uint64_t taskId;           // pSource->taskId
   int32_t  execId;           // pSource->execId
   int32_t  nodeId;           // pSource->addr.nodeId
-  int32_t  fetchMsgType;     // DOWNSTREAM_SOURCE_FETCH_TYPE(pSource->fetchMsgType)
+  int32_t  fetchMsgType;     // pSource->fetchMsgType
   int32_t  nodeType;         // QUERY_NODE_REMOTE_VALUE_LIST or QUERY_NODE_REMOTE_TABLE
   int32_t  targetType;       // VALUE_LIST: pRemote->targetType; TABLE: 0
   STypeMod targetTypeMod;    // VALUE_LIST: pRemote->targetTypeMod; TABLE: 0
@@ -195,7 +195,7 @@ static void subqBuildProducerKey(const STaskSubJobCtx* pCtx, const SDownstreamSo
   pKey->taskId = pSource->taskId;
   pKey->execId = pSource->execId;
   pKey->nodeId = pSource->addr.nodeId;
-  pKey->fetchMsgType = DOWNSTREAM_SOURCE_FETCH_TYPE(pSource->fetchMsgType);
+  pKey->fetchMsgType = pSource->fetchMsgType;
 }
 
 static int32_t subqBuildCacheKey(SSubQFetchReq* pReq) {

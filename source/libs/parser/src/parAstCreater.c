@@ -1070,8 +1070,475 @@ static bool appendHintParam(SAstCreateContext* pCxt, SArray** ppParams, const ST
   return true;
 }
 
-static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, EHintOption opt, SArray** ppParams) {
-  size_t paramNum = NULL == *ppParams ? 0 : taosArrayGetSize(*ppParams);
+static bool appendHintToken(SAstCreateContext* pCxt, SArray** ppTokens, const SToken* pToken) {
+  if (NULL == *ppTokens) {
+    *ppTokens = taosArrayInit(TARRAY_MIN_SIZE, sizeof(SToken));
+    if (NULL == *ppTokens) {
+      pCxt->errCode = terrno;
+      return false;
+    }
+  }
+
+  if (NULL == taosArrayPush(*ppTokens, pToken)) {
+    pCxt->errCode = terrno;
+    return false;
+  }
+  return true;
+}
+
+static bool paraHintTokenEquals(const SToken* pToken, const char* pValue) {
+  int32_t length = (int32_t)strlen(pValue);
+  return pToken->n == length && 0 == taosStrncasecmp(pToken->z, pValue, length);
+}
+
+static bool parseParaHintBool(const SToken* pToken, bool* pValue) {
+  if (paraHintTokenEquals(pToken, "true")) {
+    *pValue = true;
+    return true;
+  }
+  if (paraHintTokenEquals(pToken, "false")) {
+    *pValue = false;
+    return true;
+  }
+  return false;
+}
+
+static bool parseParaHintPositiveInt(const SToken* pToken, int32_t* pValue) {
+  int64_t value = 0;
+  for (int32_t i = 0; i < pToken->n; ++i) {
+    if (pToken->z[i] < '0' || pToken->z[i] > '9' || value > (INT32_MAX - (pToken->z[i] - '0')) / 10) {
+      return false;
+    }
+    value = value * 10 + pToken->z[i] - '0';
+  }
+  if (value <= 0) {
+    return false;
+  }
+  *pValue = (int32_t)value;
+  return true;
+}
+
+
+static bool parseParaHintMethod(const SToken* pToken, EParaExecMethod* pMethod) {
+  if (paraHintTokenEquals(pToken, "range")) {
+    *pMethod = PARA_METHOD_RANGE;
+  } else if (paraHintTokenEquals(pToken, "hash")) {
+    *pMethod = PARA_METHOD_HASH;
+  } else if (paraHintTokenEquals(pToken, "metadata")) {
+    *pMethod = PARA_METHOD_METADATA;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintOutputMode(const SToken* pToken, EOutputShardMode* pMode) {
+  if (paraHintTokenEquals(pToken, "none")) {
+    *pMode = OUTPUT_SHARD_NONE;
+  } else if (paraHintTokenEquals(pToken, "keep")) {
+    *pMode = OUTPUT_SHARD_KEEP_INPUT;
+  } else if (paraHintTokenEquals(pToken, "static_route")) {
+    *pMode = OUTPUT_SHARD_STATIC_ROUTE;
+  } else if (paraHintTokenEquals(pToken, "group_hash")) {
+    *pMode = OUTPUT_SHARD_HASH_GROUP;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintFetchMode(const SToken* pToken, EParaFetchMode* pMode) {
+  if (paraHintTokenEquals(pToken, "single")) {
+    *pMode = PARA_FETCH_SINGLE;
+  } else if (paraHintTokenEquals(pToken, "concurrent")) {
+    *pMode = PARA_FETCH_CONCURRENT;
+  } else if (paraHintTokenEquals(pToken, "ordered")) {
+    *pMode = PARA_FETCH_ORDERED;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+typedef struct {
+  const char* p;
+  int32_t     len;
+} SParaHintText;
+
+static SParaHintText trimParaHintText(SParaHintText text) {
+  while (text.len > 0 && isspace((unsigned char)text.p[0])) {
+    ++text.p;
+    --text.len;
+  }
+  while (text.len > 0 && isspace((unsigned char)text.p[text.len - 1])) {
+    --text.len;
+  }
+  return text;
+}
+
+static bool paraHintTextEquals(SParaHintText text, const char* pValue) {
+  int32_t length = (int32_t)strlen(pValue);
+  return text.len == length && 0 == taosStrncasecmp(text.p, pValue, length);
+}
+
+static bool splitParaHintText(SParaHintText text, SParaHintText* pParts, int32_t maxParts, int32_t* pPartNum) {
+  int32_t begin = 0;
+  int32_t depth = 0;
+  char    quote = 0;
+  int32_t count = 0;
+  for (int32_t i = 0; i <= text.len; ++i) {
+    char ch = i == text.len ? ',' : text.p[i];
+    if (quote != 0) {
+      if (ch == quote && (i == 0 || text.p[i - 1] != '\\')) quote = 0;
+      continue;
+    }
+    if (ch == '\'' || ch == '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch == '(') {
+      ++depth;
+      continue;
+    }
+    if (ch == ')') {
+      if (--depth < 0) return false;
+      continue;
+    }
+    if (ch != ',' || depth != 0) continue;
+    if (count >= maxParts) return false;
+    pParts[count] = trimParaHintText((SParaHintText){.p = text.p + begin, .len = i - begin});
+    if (pParts[count].len <= 0) return false;
+    ++count;
+    begin = i + 1;
+  }
+  if (quote != 0 || depth != 0) return false;
+  *pPartNum = count;
+  return true;
+}
+
+static bool parseParaHintTextPositiveInt(SParaHintText text, int32_t* pValue) {
+  int64_t value = 0;
+  if (text.len <= 0) return false;
+  for (int32_t i = 0; i < text.len; ++i) {
+    if (text.p[i] < '0' || text.p[i] > '9' || value > (INT32_MAX - (text.p[i] - '0')) / 10) return false;
+    value = value * 10 + text.p[i] - '0';
+  }
+  if (value <= 0) return false;
+  *pValue = (int32_t)value;
+  return true;
+}
+
+static bool parseParaHintTextBool(SParaHintText text, bool* pValue) {
+  if (paraHintTextEquals(text, "true")) {
+    *pValue = true;
+    return true;
+  }
+  if (paraHintTextEquals(text, "false")) {
+    *pValue = false;
+    return true;
+  }
+  return false;
+}
+
+static bool parseParaHintRuleOperator(SParaHintText text, EParaHintOperator* pOperator) {
+  if (paraHintTextEquals(text, "scan")) {
+    *pOperator = PARA_HINT_OPERATOR_SCAN;
+  } else if (paraHintTextEquals(text, "interval")) {
+    *pOperator = PARA_HINT_OPERATOR_INTERVAL;
+  } else if (paraHintTextEquals(text, "window")) {
+    *pOperator = PARA_HINT_OPERATOR_WINDOW;
+  } else if (paraHintTextEquals(text, "aggregate")) {
+    *pOperator = PARA_HINT_OPERATOR_AGGREGATE;
+  } else if (paraHintTextEquals(text, "sort")) {
+    *pOperator = PARA_HINT_OPERATOR_SORT;
+  } else if (paraHintTextEquals(text, "distinct")) {
+    *pOperator = PARA_HINT_OPERATOR_DISTINCT;
+  } else if (paraHintTextEquals(text, "join")) {
+    *pOperator = PARA_HINT_OPERATOR_JOIN;
+  } else if (paraHintTextEquals(text, "exchange")) {
+    *pOperator = PARA_HINT_OPERATOR_EXCHANGE;
+  } else if (paraHintTextEquals(text, "local_merge")) {
+    *pOperator = PARA_HINT_OPERATOR_LOCAL_MERGE;
+  } else if (paraHintTextEquals(text, "partition")) {
+    *pOperator = PARA_HINT_OPERATOR_PARTITION;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintRuleDimension(SParaHintText text, EParaInputDimension* pDimension) {
+  if (paraHintTextEquals(text, "table")) {
+    *pDimension = PARA_INPUT_TABLE;
+  } else if (paraHintTextEquals(text, "group")) {
+    *pDimension = PARA_INPUT_GROUP;
+  } else if (paraHintTextEquals(text, "time")) {
+    *pDimension = PARA_INPUT_TIME;
+  } else if (paraHintTextEquals(text, "key_hash")) {
+    *pDimension = PARA_INPUT_KEY_HASH;
+  } else if (paraHintTextEquals(text, "key_range")) {
+    *pDimension = PARA_INPUT_KEY_RANGE;
+  } else if (paraHintTextEquals(text, "tag_value")) {
+    *pDimension = PARA_INPUT_TAG_VALUE;
+  } else if (paraHintTextEquals(text, "tag_index")) {
+    *pDimension = PARA_INPUT_TAG_INDEX;
+  } else if (paraHintTextEquals(text, "block_range")) {
+    *pDimension = PARA_INPUT_BLOCK_RANGE;
+  } else if (paraHintTextEquals(text, "storage") || paraHintTextEquals(text, "data_source") ||
+             paraHintTextEquals(text, "datasource")) {
+    *pDimension = PARA_INPUT_STORAGE;
+  } else if (paraHintTextEquals(text, "partition_output")) {
+    *pDimension = PARA_INPUT_PARTITION_OUTPUT;
+  } else if (paraHintTextEquals(text, "file_set")) {
+    *pDimension = PARA_INPUT_FILESET;
+  } else if (paraHintTextEquals(text, "duration")) {
+    *pDimension = PARA_INPUT_DURATION;
+  } else if (paraHintTextEquals(text, "column")) {
+    *pDimension = PARA_INPUT_COLUMN;
+  } else if (paraHintTextEquals(text, "tag")) {
+    *pDimension = PARA_INPUT_TAG;
+  } else if (paraHintTextEquals(text, "uid")) {
+    *pDimension = PARA_INPUT_UID;
+  } else if (paraHintTextEquals(text, "tbname")) {
+    *pDimension = PARA_INPUT_TBNAME;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintDimension(const SToken* pToken, EParaInputDimension* pDimension) {
+  // Legacy spellings keep their historical meaning; every other name (the operator-rule spelling
+  // "file_set", plus key_hash/key_range/tag_*/block_range/partition_output) is shared with the
+  // operator rules so the top-level control accepts the same vocabulary.
+  static const struct {
+    const char*        name;
+    EParaInputDimension dimension;
+  } legacy[] = {
+      {"auto", PARA_INPUT_AUTO},         {"table", PARA_INPUT_TABLE},   {"group", PARA_INPUT_GROUP},
+      {"time", PARA_INPUT_TIME},         {"duration", PARA_INPUT_DURATION}, {"fileset", PARA_INPUT_FILESET},
+      {"storage", PARA_INPUT_STORAGE},   {"data_source", PARA_INPUT_STORAGE},
+      {"datasource", PARA_INPUT_STORAGE}, {"column", PARA_INPUT_COLUMN}, {"tag", PARA_INPUT_TAG},
+      {"uid", PARA_INPUT_UID},           {"tbname", PARA_INPUT_TBNAME},
+  };
+  for (int32_t i = 0; i < (int32_t)(sizeof(legacy) / sizeof(legacy[0])); ++i) {
+    if (paraHintTokenEquals(pToken, legacy[i].name)) {
+      *pDimension = legacy[i].dimension;
+      return true;
+    }
+  }
+  return parseParaHintRuleDimension((SParaHintText){.p = pToken->z, .len = pToken->n}, pDimension);
+}
+
+static bool parseParaHintRuleMethod(SParaHintText text, EParaExecMethod* pMethod) {
+  if (paraHintTextEquals(text, "range")) {
+    *pMethod = PARA_METHOD_RANGE;
+  } else if (paraHintTextEquals(text, "hash")) {
+    *pMethod = PARA_METHOD_HASH;
+  } else if (paraHintTextEquals(text, "metadata")) {
+    *pMethod = PARA_METHOD_METADATA;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintRuleOutputMode(SParaHintText text, EOutputShardMode* pMode) {
+  if (paraHintTextEquals(text, "none")) {
+    *pMode = OUTPUT_SHARD_NONE;
+  } else if (paraHintTextEquals(text, "keep")) {
+    *pMode = OUTPUT_SHARD_KEEP_INPUT;
+  } else if (paraHintTextEquals(text, "static_route")) {
+    *pMode = OUTPUT_SHARD_STATIC_ROUTE;
+  } else if (paraHintTextEquals(text, "group_hash")) {
+    *pMode = OUTPUT_SHARD_HASH_GROUP;
+  } else if (paraHintTextEquals(text, "key_range")) {
+    /* A grouped aggregate asks for value-range routing of its raw rows. */
+    *pMode = OUTPUT_SHARD_RANGE;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintRuleFetchMode(SParaHintText text, EParaFetchMode* pMode) {
+  if (paraHintTextEquals(text, "single")) {
+    *pMode = PARA_FETCH_SINGLE;
+  } else if (paraHintTextEquals(text, "concurrent")) {
+    *pMode = PARA_FETCH_CONCURRENT;
+  } else if (paraHintTextEquals(text, "ordered")) {
+    *pMode = PARA_FETCH_ORDERED;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static void destroyParaHintOperatorRule(SParaOperatorRuleHint* pRule) {
+  if (NULL != pRule) {
+    taosArrayDestroy(pRule->pOrdinals);
+    pRule->pOrdinals = NULL;
+  }
+}
+
+static int32_t parseParaHintRuleTargets(SParaHintText text, SParaOperatorRuleHint* pRule) {
+  if (paraHintTextEquals(text, "all")) {
+    pRule->allOperators = true;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (text.len >= 2 && text.p[0] == '(' && text.p[text.len - 1] == ')') {
+    ++text.p;
+    text.len -= 2;
+  }
+  SParaHintText parts[16] = {0};
+  int32_t partNum = 0;
+  if (!splitParaHintText(text, parts, 16, &partNum)) return TSDB_CODE_INVALID_PARA;
+  pRule->pOrdinals = taosArrayInit(partNum, sizeof(int32_t));
+  if (NULL == pRule->pOrdinals) return terrno;
+  for (int32_t i = 0; i < partNum; ++i) {
+    int32_t ordinal = 0;
+    if (!parseParaHintTextPositiveInt(parts[i], &ordinal)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    bool duplicated = false;
+    for (int32_t j = 0; j < taosArrayGetSize(pRule->pOrdinals); ++j) {
+      if (*(int32_t*)taosArrayGet(pRule->pOrdinals, j) == ordinal) {
+        duplicated = true;
+        break;
+      }
+    }
+    if (!duplicated && NULL == taosArrayPush(pRule->pOrdinals, &ordinal)) return terrno;
+  }
+  return taosArrayGetSize(pRule->pOrdinals) > 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_PARA;
+}
+
+static SParaHintText stripParaHintQuotes(SParaHintText text) {
+  text = trimParaHintText(text);
+  if (text.len >= 2 && (text.p[0] == '\'' || text.p[0] == '"') && text.p[text.len - 1] == text.p[0]) {
+    ++text.p;
+    text.len -= 2;
+  }
+  return trimParaHintText(text);
+}
+
+static bool paraHintTextLooksLikeOption(SParaHintText text) {
+  SParaHintText opt = stripParaHintQuotes(text);
+  for (int32_t i = 0; i < opt.len; ++i) {
+    if (opt.p[i] == '=') return true;
+  }
+  return false;
+}
+
+static int32_t parseParaHintOperatorRule(SParaHintText text, SParaOperatorRuleHint* pRule) {
+  text = trimParaHintText(text);
+  int32_t leftParen = -1;
+  for (int32_t i = 0; i < text.len; ++i) {
+    if (text.p[i] == '(') {
+      leftParen = i;
+      break;
+    }
+  }
+  if (leftParen <= 0 || text.p[text.len - 1] != ')') return TSDB_CODE_INVALID_PARA;
+  if (!parseParaHintRuleOperator(trimParaHintText((SParaHintText){.p = text.p, .len = leftParen}),
+                                 &pRule->operatorType)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SParaHintText parts[10] = {0};
+  int32_t partNum = 0;
+  SParaHintText params = {.p = text.p + leftParen + 1, .len = text.len - leftParen - 2};
+  if (!splitParaHintText(params, parts, 10, &partNum) || partNum < 1 || partNum > 9) return TSDB_CODE_INVALID_PARA;
+  int32_t code = parseParaHintRuleTargets(parts[0], pRule);
+  if (TSDB_CODE_SUCCESS != code) return code;
+  if (partNum > 1) {
+    pRule->control.hasMaxParaCount = parseParaHintTextPositiveInt(parts[1], &pRule->control.maxParaCount);
+    if (!pRule->control.hasMaxParaCount) return TSDB_CODE_INVALID_PARA;
+  }
+  if (partNum > 2) {
+    pRule->control.hasDimension = parseParaHintRuleDimension(parts[2], &pRule->control.dimension);
+    if (!pRule->control.hasDimension) return TSDB_CODE_INVALID_PARA;
+  }
+  if (partNum > 3) {
+    pRule->control.hasMethod = parseParaHintRuleMethod(parts[3], &pRule->control.method);
+    if (!pRule->control.hasMethod) return TSDB_CODE_INVALID_PARA;
+  }
+  if (partNum > 4) {
+    pRule->control.hasOutputMode = parseParaHintRuleOutputMode(parts[4], &pRule->control.outputMode);
+    if (!pRule->control.hasOutputMode) return TSDB_CODE_INVALID_PARA;
+  }
+  /*
+   * The trailing arguments accept the generic option string ("key=value;...", optionally
+   * quoted so comma-separated value lists survive the split) in any position; the positional
+   * fetch/allowAdjust/split arguments keep their order around it.
+   */
+  int32_t slot = 0;
+  for (int32_t i = 5; i < partNum; ++i) {
+    if (!pRule->control.hasOptionText && paraHintTextLooksLikeOption(parts[i])) {
+      SParaHintText opt = stripParaHintQuotes(parts[i]);
+      if (opt.len <= 0 || opt.len >= (int32_t)sizeof(pRule->control.optionText)) return TSDB_CODE_INVALID_PARA;
+      memcpy(pRule->control.optionText, opt.p, (size_t)opt.len);
+      pRule->control.optionText[opt.len] = '\0';
+      pRule->control.hasOptionText = true;
+      continue;
+    }
+    switch (slot) {
+      case 0:
+        pRule->control.hasFetchMode = parseParaHintRuleFetchMode(parts[i], &pRule->control.fetchMode);
+        if (!pRule->control.hasFetchMode) return TSDB_CODE_INVALID_PARA;
+        ++slot;
+        break;
+      case 1:
+        pRule->control.hasAllowAdjust = parseParaHintTextBool(parts[i], &pRule->control.allowAdjust);
+        if (!pRule->control.hasAllowAdjust) return TSDB_CODE_INVALID_PARA;
+        ++slot;
+        break;
+      case 2:
+        // The split flag is a property of the operator itself: split it from its input subtree.
+        pRule->control.hasSplit = parseParaHintTextBool(parts[i], &pRule->control.split);
+        if (!pRule->control.hasSplit) return TSDB_CODE_INVALID_PARA;
+        ++slot;
+        break;
+      default:
+        return TSDB_CODE_INVALID_PARA;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t parseParaHintOperatorRules(const char* pRules, SArray** ppRules) {
+  if (NULL == pRules || NULL == ppRules) return TSDB_CODE_INVALID_PARA;
+  SParaHintText parts[16] = {0};
+  int32_t partNum = 0;
+  SParaHintText text = trimParaHintText((SParaHintText){.p = pRules, .len = (int32_t)strlen(pRules)});
+  if (0 == text.len) return TSDB_CODE_SUCCESS;
+  if (!splitParaHintText(text, parts, 16, &partNum)) return TSDB_CODE_SUCCESS;
+  SArray* rules = taosArrayInit(partNum, sizeof(SParaOperatorRuleHint));
+  if (NULL == rules) return terrno;
+  for (int32_t i = 0; i < partNum; ++i) {
+    SParaOperatorRuleHint rule = {0};
+    int32_t code = parseParaHintOperatorRule(parts[i], &rule);
+    if (TSDB_CODE_SUCCESS != code) {
+      destroyParaHintOperatorRule(&rule);
+      if (TSDB_CODE_INVALID_PARA != code) {
+        for (int32_t j = 0; j < taosArrayGetSize(rules); ++j) destroyParaHintOperatorRule(taosArrayGet(rules, j));
+        taosArrayDestroy(rules);
+        return code;
+      }
+      continue;
+    }
+    if (NULL == taosArrayPush(rules, &rule)) {
+      destroyParaHintOperatorRule(&rule);
+      for (int32_t j = 0; j < taosArrayGetSize(rules); ++j) destroyParaHintOperatorRule(taosArrayGet(rules, j));
+      taosArrayDestroy(rules);
+      return terrno;
+    }
+  }
+  *ppRules = rules;
+  return TSDB_CODE_SUCCESS;
+}
+
+bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, EHintOption opt, SToken* paramList,
+                       int32_t paramNum) {
+  void* value = NULL;
   switch (opt) {
     case HINT_SKIP_TSMA:
     case HINT_BATCH_SCAN:
@@ -1079,6 +1546,70 @@ static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, E
     case HINT_FAST_INTERVAL:
     case HINT_EX_INTERVAL:
       break;
+    case HINT_PARA_CONTROL: {
+      SParaControlHint* paraHint = taosMemoryCalloc(1, sizeof(*paraHint));
+      if (paraHint == NULL) {
+        pCxt->errCode = terrno;
+        return true;
+      }
+      paraHint->specified = true;
+      if (paramNum != 9 && paramNum != 10) {
+        paraHint->paramNum = 9;
+        paraHint->enabled = false;
+        value = paraHint;
+        break;
+      }
+      paraHint->paramNum = paramNum;
+      int32_t offset = 0;
+      bool    parsed = true;
+      if (paramNum == 10) {
+        if (!parseParaHintBool(&paramList[0], &paraHint->forceDownstreamSameNode)) {
+          parsed = false;
+        } else {
+          offset = 1;
+        }
+      }
+      if (parsed && !parseParaHintBool(&paramList[offset], &paraHint->enabled)) {
+        parsed = false;
+      }
+      if (parsed && !paraHint->enabled) {
+        value = paraHint;
+        break;
+      }
+      if (parsed &&
+          (!parseParaHintPositiveInt(&paramList[offset + 1], &paraHint->requestedParaCount) ||
+           !parseParaHintDimension(&paramList[offset + 2], &paraHint->dimension) ||
+           !parseParaHintMethod(&paramList[offset + 3], &paraHint->method) ||
+           !parseParaHintBool(&paramList[offset + 4], &paraHint->force) ||
+           !parseParaHintOutputMode(&paramList[offset + 5], &paraHint->outputMode) ||
+           !parseParaHintFetchMode(&paramList[offset + 6], &paraHint->fetchMode) ||
+           !parseParaHintBool(&paramList[offset + 7], &paraHint->allowAdjust) || paramList[offset + 8].n < 2 ||
+           (paramList[offset + 8].z[0] != '\'' && paramList[offset + 8].z[0] != '"') ||
+           paramList[offset + 8].z[paramList[offset + 8].n - 1] != paramList[offset + 8].z[0])) {
+        parsed = false;
+      }
+      if (!parsed) {
+        paraHint->enabled = false;
+        paraHint->paramNum = 9;
+        value = paraHint;
+        break;
+      }
+      paraHint->rawRules = taosStrndup(paramList[offset + 8].z + 1, paramList[offset + 8].n - 2);
+      if (paraHint->rawRules == NULL) {
+        pCxt->errCode = terrno;
+        taosMemoryFree(paraHint);
+        return true;
+      }
+      int32_t code = parseParaHintOperatorRules(paraHint->rawRules, &paraHint->pOperatorRules);
+      if (TSDB_CODE_SUCCESS != code) {
+        taosMemoryFree(paraHint->rawRules);
+        taosMemoryFree(paraHint);
+        pCxt->errCode = code;
+        return true;
+      }
+      value = paraHint;
+      break;
+    }
     case HINT_EXTWIN_PARTITION_BATCH:
     case HINT_NO_EXTWIN_PARTITION_BATCH:
       if (paramNum != 0) return true;
@@ -1097,7 +1628,7 @@ static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, E
       if (paramNum != 0 || hasHint(*ppHintList, opt)) return true;
       break;
     case HINT_SPLIT_SCAN:
-      if (NULL != *ppParams) return true;
+      if (paramNum > 0) return true;
       break;
     case HINT_SORT_FOR_GROUP:
       if (hasHint(*ppHintList, HINT_PARTITION_FIRST)) return true;
@@ -1134,9 +1665,8 @@ static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, E
       if (paramNum != 1) {
         return true;
       }
-      const SHintParam* pParam = taosArrayGet(*ppParams, 0);
-      if (0 != taosStrcasecmp(pParam->value, "HASH") && 0 != taosStrcasecmp(pParam->value, "MERGE") &&
-          0 != taosStrcasecmp(pParam->value, "THETA")) {
+      if (!paraHintTokenEquals(&paramList[0], "HASH") && !paraHintTokenEquals(&paramList[0], "MERGE") &&
+          !paraHintTokenEquals(&paramList[0], "THETA")) {
         return true;
       }
       if (getHintJoinAlgo(*ppHintList) != JOIN_ALGO_UNKNOWN) {
@@ -1154,14 +1684,23 @@ static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, E
       return true;
   }
 
+  SArray* pParams = NULL;
+  for (int32_t i = 0; i < paramNum; ++i) {
+    if (!appendHintParam(pCxt, &pParams, &paramList[i])) {
+      taosArrayDestroyEx(pParams, destroyHintParam);
+      return true;
+    }
+  }
+
   SHintNode* hint = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_HINT, (SNode**)&hint);
   if (!hint) {
+    taosArrayDestroyEx(pParams, destroyHintParam);
     return true;
   }
   hint->option = opt;
-  hint->pParams = *ppParams;
-  *ppParams = NULL;
+  hint->pParams = pParams;
+  hint->value = value;
 
   if (NULL == *ppHintList) {
     pCxt->errCode = nodesMakeList(ppHintList);
@@ -1193,7 +1732,8 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
   bool        inParamList = false;
   bool        lastComma = false;
   EHintOption opt = 0;
-  SArray*     pParams = NULL;
+  SArray*     pParamList = NULL;
+  int32_t     paramNum = 0;
   while (!quit) {
     SToken t0 = {0};
     if (hint[i] == 0) {
@@ -1206,7 +1746,11 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
     if (inParamList && TK_NK_LP != t0.type && TK_NK_RP != t0.type && TK_NK_COMMA != t0.type &&
         TK_NK_SPACE != t0.type) {
       lastComma = false;
-      quit = !appendHintParam(pCxt, &pParams, &t0);
+      if (!appendHintToken(pCxt, &pParamList, &t0)) {
+        quit = true;
+        continue;
+      }
+      ++paramNum;
       continue;
     }
 
@@ -1271,10 +1815,15 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
       case TK_MERGE_JOIN:
       case TK_JOIN_ALGO:
         if (0 != opt || inParamList) {
-          if (inParamList || !lastComma || addHintNodeToList(pCxt, &pHintList, opt, &pParams)) {
+          if (inParamList || !lastComma ||
+              addHintNodeToList(pCxt, &pHintList, opt,
+                                NULL == pParamList ? NULL : taosArrayGet(pParamList, 0), paramNum)) {
             quit = true;
             break;
           }
+          taosArrayDestroy(pParamList);
+          pParamList = NULL;
+          paramNum = 0;
           opt = 0;
         }
         lastComma = false;
@@ -1285,6 +1834,14 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
         } else {
           opt = HINT_JOIN_ALGO;
         }
+        break;
+      case TK_PARA_CONTROL:
+        lastComma = false;
+        if (0 != opt || inParamList) {
+          quit = true;
+          break;
+        }
+        opt = HINT_PARA_CONTROL;
         break;
       case TK_SKIP_TSMA:
         lastComma = false;
@@ -1322,19 +1879,27 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
         if (0 == opt || !inParamList) {
           quit = true;
         } else {
-          quit = addHintNodeToList(pCxt, &pHintList, opt, &pParams);
+          quit = addHintNodeToList(pCxt, &pHintList, opt,
+                                   NULL == pParamList ? NULL : taosArrayGet(pParamList, 0), paramNum);
+          taosArrayDestroy(pParamList);
+          pParamList = NULL;
           inParamList = false;
           opt = 0;
+          paramNum = 0;
         }
         break;
       case TK_NK_ID:
         lastComma = false;
         // A bare join alias can precede an identifier hint such as NO_DECORRELATE().
         if (opt == HINT_HASH_JOIN || opt == HINT_MERGE_JOIN) {
-          if (addHintNodeToList(pCxt, &pHintList, opt, &pParams)) {
+          if (addHintNodeToList(pCxt, &pHintList, opt,
+                                NULL == pParamList ? NULL : taosArrayGet(pParamList, 0), paramNum)) {
             quit = true;
             break;
           }
+          taosArrayDestroy(pParamList);
+          pParamList = NULL;
+          paramNum = 0;
           opt = 0;
         }
         if (opt != 0 || inParamList) {
@@ -1348,8 +1913,23 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
         lastComma = false;
         if (0 == opt || !inParamList) {
           quit = true;
+        } else if (!appendHintToken(pCxt, &pParamList, &t0)) {
+          quit = true;
         } else {
-          quit = !appendHintParam(pCxt, &pParams, &t0);
+          ++paramNum;
+        }
+        break;
+      case TK_NK_INTEGER:
+      case TK_NK_FLOAT:
+      case TK_NK_STRING:
+      case TK_NK_BOOL:
+        lastComma = false;
+        if (0 == opt || !inParamList) {
+          quit = true;
+        } else if (!appendHintToken(pCxt, &pParamList, &t0)) {
+          quit = true;
+        } else {
+          ++paramNum;
         }
         break;
       case TK_NK_COMMA:
@@ -1361,6 +1941,15 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
       case TK_NK_SPACE:
         break;
       default:
+        if (HINT_PARA_CONTROL == opt && inParamList) {
+          if (!appendHintToken(pCxt, &pParamList, &t0)) {
+            quit = true;
+          } else {
+            ++paramNum;
+            lastComma = false;
+          }
+          break;
+        }
         lastComma = false;
         quit = true;
         break;
@@ -1368,13 +1957,15 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
   }
 
   if (!quit && !inParamList && (HINT_HASH_JOIN == opt || HINT_MERGE_JOIN == opt || HINT_JOIN_ALGO == opt)) {
-    quit = addHintNodeToList(pCxt, &pHintList, opt, &pParams);
+    quit = addHintNodeToList(pCxt, &pHintList, opt,
+                             NULL == pParamList ? NULL : taosArrayGet(pParamList, 0), paramNum);
   }
+  taosArrayDestroy(pParamList);
 
   taosMemoryFree(hint);
-  taosArrayDestroyEx(pParams, destroyHintParam);
   return pHintList;
 _err:
+  taosArrayDestroy(pParamList);
   return NULL;
 }
 

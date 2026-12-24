@@ -278,6 +278,8 @@ int32_t createAnomalywindowOperatorInfo(SOperatorInfo* downstream, SPhysiNode* p
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
 
   setOperatorResetStateFn(pOperator, resetAnomalyWindowOperState);
+  // anomalyAggregateNext always returns binfo.pRes.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
 
   code = appendDownstream(pOperator, &downstream, 1);
   QUERY_CHECK_CODE(code, lino, _error);

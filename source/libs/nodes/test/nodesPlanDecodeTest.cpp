@@ -552,6 +552,7 @@ const JoinCase kValidJoins[] = {
     {JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, false}, {JOIN_TYPE_RIGHT, JOIN_STYPE_OUTER, false},
     {JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, false}, {JOIN_TYPE_RIGHT, JOIN_STYPE_SEMI, false},
     {JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, false}, {JOIN_TYPE_RIGHT, JOIN_STYPE_ANTI, false},
+    {JOIN_TYPE_INNER, JOIN_STYPE_ASOF, true}, {JOIN_TYPE_INNER, JOIN_STYPE_WIN, true},
     {JOIN_TYPE_LEFT, JOIN_STYPE_ASOF, true}, {JOIN_TYPE_RIGHT, JOIN_STYPE_ASOF, true},
     {JOIN_TYPE_LEFT, JOIN_STYPE_WIN, true}, {JOIN_TYPE_RIGHT, JOIN_STYPE_WIN, true},
 };
@@ -633,6 +634,127 @@ std::string legacyPlanJson(int32_t childLevel, int32_t siblingLevel) {
   nodesClearList(level.pNodeList);
   for (auto& subplan : subplans) nodesClearList(subplan.pChildren);
   return json;
+}
+
+TEST(PlanDecodeTest, SubplanParaOutputDimRoundTrip) {
+  SNode* subplanNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, &subplanNode));
+  NodePtr subplan(subplanNode, nodesDestroyNode);
+  auto* pSubplan = reinterpret_cast<SSubplan*>(subplanNode);
+
+  SNode* aggNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_AGG, &aggNode));
+  pSubplan->pNode = reinterpret_cast<SPhysiNode*>(aggNode);
+
+  SParaExecDesc& para = reinterpret_cast<SPhysiNode*>(aggNode)->paraPlan.para;
+  para.enabled = true;
+  para.inputType = PARA_EXEC_TABLE;
+  para.inputMethod = PARA_METHOD_RANGE;
+  para.maxParaCount = 4;
+  para.outputMode = OUTPUT_SHARD_NONE;
+  para.fetchMode = PARA_FETCH_SINGLE;
+  para.outputDimValid = true;
+  para.outputDim.type = OUTPUT_DIM_TABLE;
+  para.outputDim.numColumns = 2;
+  para.outputDim.columns[0] = 0;
+  para.outputDim.columns[1] = 1;
+  para.parentParaSuggestValid = true;
+  para.parentParaSuggest.type = OUTPUT_DIM_COLUMN;
+  para.parentParaSuggest.numColumns = 1;
+  para.parentParaSuggest.columns[0] = 2;
+  para.isRoot = true;
+  pSubplan->para = para;
+
+  char*   msg = nullptr;
+  int32_t len = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg(subplanNode, &msg, &len));
+  SNode* decoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMsgToNode(msg, len, &decoded));
+  taosMemoryFree(msg);
+  NodePtr decodedPlan(decoded, nodesDestroyNode);
+
+  auto* pDecodedSubplan = reinterpret_cast<SSubplan*>(decoded);
+  EXPECT_TRUE(pDecodedSubplan->para.outputDimValid);
+  EXPECT_EQ(OUTPUT_DIM_TABLE, pDecodedSubplan->para.outputDim.type);
+  EXPECT_EQ(2, pDecodedSubplan->para.outputDim.numColumns);
+  EXPECT_EQ(0, pDecodedSubplan->para.outputDim.columns[0]);
+  EXPECT_EQ(1, pDecodedSubplan->para.outputDim.columns[1]);
+  EXPECT_TRUE(pDecodedSubplan->para.parentParaSuggestValid);
+  EXPECT_EQ(OUTPUT_DIM_COLUMN, pDecodedSubplan->para.parentParaSuggest.type);
+  EXPECT_EQ(1, pDecodedSubplan->para.parentParaSuggest.numColumns);
+  EXPECT_EQ(2, pDecodedSubplan->para.parentParaSuggest.columns[0]);
+  EXPECT_TRUE(pDecodedSubplan->para.isRoot);
+
+  ASSERT_NE(nullptr, pDecodedSubplan->pNode);
+  const SParaExecDesc& decodedPara = reinterpret_cast<SPhysiNode*>(pDecodedSubplan->pNode)->paraPlan.para;
+  EXPECT_TRUE(decodedPara.outputDimValid);
+  EXPECT_EQ(OUTPUT_DIM_TABLE, decodedPara.outputDim.type);
+  EXPECT_EQ(2, decodedPara.outputDim.numColumns);
+  EXPECT_EQ(0, decodedPara.outputDim.columns[0]);
+  EXPECT_EQ(1, decodedPara.outputDim.columns[1]);
+  EXPECT_TRUE(decodedPara.parentParaSuggestValid);
+  EXPECT_EQ(OUTPUT_DIM_COLUMN, decodedPara.parentParaSuggest.type);
+  EXPECT_EQ(2, decodedPara.parentParaSuggest.columns[0]);
+  EXPECT_TRUE(decodedPara.isRoot);
+}
+
+TEST(PlanDecodeTest, SubplanParaOutputDimJsonRoundTrip) {
+  SNode* subplanNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, &subplanNode));
+  NodePtr subplan(subplanNode, nodesDestroyNode);
+  auto* pSubplan = reinterpret_cast<SSubplan*>(subplanNode);
+
+  SNode* aggNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_AGG, &aggNode));
+  pSubplan->pNode = reinterpret_cast<SPhysiNode*>(aggNode);
+
+  SParaExecDesc& para = reinterpret_cast<SPhysiNode*>(aggNode)->paraPlan.para;
+  para.enabled = true;
+  para.inputType = PARA_EXEC_TABLE;
+  para.inputMethod = PARA_METHOD_RANGE;
+  para.maxParaCount = 4;
+  para.outputMode = OUTPUT_SHARD_NONE;
+  para.fetchMode = PARA_FETCH_SINGLE;
+  para.outputDimValid = true;
+  para.outputDim.type = OUTPUT_DIM_TABLE;
+  para.outputDim.numColumns = 2;
+  para.outputDim.columns[0] = 3;
+  para.outputDim.columns[1] = 4;
+  para.parentParaSuggestValid = true;
+  para.parentParaSuggest.type = OUTPUT_DIM_COLUMN;
+  para.parentParaSuggest.numColumns = 1;
+  para.parentParaSuggest.columns[0] = 5;
+  para.isRoot = true;
+  pSubplan->para = para;
+
+  char*   json = nullptr;
+  int32_t len = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(subplanNode, false, &json, &len));
+  SNode* decoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(json, &decoded));
+  taosMemoryFree(json);
+  NodePtr decodedPlan(decoded, nodesDestroyNode);
+
+  auto* pDecodedSubplan = reinterpret_cast<SSubplan*>(decoded);
+  EXPECT_TRUE(pDecodedSubplan->para.outputDimValid);
+  EXPECT_EQ(OUTPUT_DIM_TABLE, pDecodedSubplan->para.outputDim.type);
+  EXPECT_EQ(2, pDecodedSubplan->para.outputDim.numColumns);
+  EXPECT_EQ(3, pDecodedSubplan->para.outputDim.columns[0]);
+  EXPECT_EQ(4, pDecodedSubplan->para.outputDim.columns[1]);
+  EXPECT_TRUE(pDecodedSubplan->para.parentParaSuggestValid);
+  EXPECT_EQ(OUTPUT_DIM_COLUMN, pDecodedSubplan->para.parentParaSuggest.type);
+  EXPECT_EQ(5, pDecodedSubplan->para.parentParaSuggest.columns[0]);
+  EXPECT_TRUE(pDecodedSubplan->para.isRoot);
+
+  ASSERT_NE(nullptr, pDecodedSubplan->pNode);
+  const SParaExecDesc& decodedPara = reinterpret_cast<SPhysiNode*>(pDecodedSubplan->pNode)->paraPlan.para;
+  EXPECT_TRUE(decodedPara.outputDimValid);
+  EXPECT_EQ(OUTPUT_DIM_TABLE, decodedPara.outputDim.type);
+  EXPECT_EQ(2, decodedPara.outputDim.numColumns);
+  EXPECT_EQ(4, decodedPara.outputDim.columns[1]);
+  EXPECT_TRUE(decodedPara.parentParaSuggestValid);
+  EXPECT_EQ(5, decodedPara.parentParaSuggest.columns[0]);
+  EXPECT_TRUE(decodedPara.isRoot);
 }
 
 TEST(PlanDecodeTest, LegacySubplanTreeRoundTrip) {

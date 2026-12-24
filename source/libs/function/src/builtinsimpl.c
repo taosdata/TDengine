@@ -107,16 +107,26 @@ typedef enum {
     }                                                                    \
   } while (0)
 
-#define LIST_ADD_N(_res, _col, _start, _rows, _t, numOfElem)  \
-  do {                                                        \
-    _t* d = (_t*)(_col->pData);                               \
-    for (int32_t i = (_start); i < (_rows) + (_start); ++i) { \
-      if (((_col)->hasNull) && colDataIsNull_f(_col, i)) {    \
-        continue;                                             \
-      };                                                      \
-      (_res) += (d)[i];                                       \
-      (numOfElem)++;                                          \
-    }                                                         \
+#define LIST_ADD_N(_res, _col, _start, _rows, _t, numOfElem)                  \
+  do {                                                                        \
+    _t*        d = (_t*)(_col->pData);                                        \
+    int32_t    start_ = (_start);                                             \
+    int32_t    end_ = start_ + (_rows);                                       \
+    bool       hasNull_ = (_col)->hasNull;                                    \
+    if (!hasNull_) {                                                          \
+      for (int32_t i = start_; i < end_; ++i) {                               \
+        (_res) += (d)[i];                                                     \
+        (numOfElem)++;                                                        \
+      }                                                                       \
+    } else {                                                                  \
+      for (int32_t i = start_; i < end_; ++i) {                               \
+        if (colDataIsNull_f(_col, i)) {                                       \
+          continue;                                                           \
+        }                                                                     \
+        (_res) += (d)[i];                                                     \
+        (numOfElem)++;                                                        \
+      }                                                                       \
+    }                                                                         \
   } while (0)
 
 #define LIST_ADD_DECIMAL_N(_res, _col, _start, _rows, _t, numOfElem)                                  \
@@ -8718,7 +8728,11 @@ int32_t hllFunctionMerge(SqlFunctionCtx* pCtx) {
   SColumnInfoData*      pCol = pInput->pData[0];
 
   if (IS_NULL_TYPE(pCol->info.type)) {
-    SET_VAL(GET_RES_INFO(pCtx), 0, 1);
+    if (tsCountAlwaysReturnValue) {
+      SET_VAL(GET_RES_INFO(pCtx), 1, 1);
+    } else {
+      SET_VAL(GET_RES_INFO(pCtx), 0, 1);
+    }
     return TSDB_CODE_SUCCESS;
   }
 
@@ -8908,7 +8922,11 @@ int32_t stateCountFunction(SqlFunctionCtx* pCtx) {
     numOfElems++;
 
     if (colDataIsNull_f(pInputCol, i)) {
-      colDataSetNULL(pOutput, i);
+      // The input index is not the output index: pCtx->offset is the first
+      // output slot owned by this call, and numOfElems counts the rows this
+      // call has consumed. Marking the NULL at the input index leaves the
+      // real output slot uninitialized.
+      colDataSetNULL(pOutput, pCtx->offset + numOfElems - 1);
       // handle selectivity
       if (pCtx->subsidiaries.num > 0) {
         code = appendSelectivityValue(pCtx, i, pCtx->offset + numOfElems - 1);
@@ -9006,7 +9024,9 @@ int32_t stateDurationFunction(SqlFunctionCtx* pCtx) {
     numOfElems++;
 
     if (colDataIsNull_f(pInputCol, i)) {
-      colDataSetNULL(pOutput, i);
+      // See stateCountFunction: the NULL belongs to the output slot for this
+      // consumed row, not to the input row index.
+      colDataSetNULL(pOutput, pCtx->offset + numOfElems - 1);
       // handle selectivity
       if (pCtx->subsidiaries.num > 0) {
         code = appendSelectivityValue(pCtx, i, pCtx->offset + numOfElems - 1);

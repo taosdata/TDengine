@@ -338,6 +338,79 @@ TEST(testCase, colDataAssignNRows_clears_stale_null_bitmap) {
   colDataDestroy(&dst);
 }
 
+TEST(testCase, doCopyNItems_clears_stale_null_bits_for_fixed_width_rows) {
+  const int32_t totalRows = 300;
+  SColumnInfoData col = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 1);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&col, totalRows, true), TSDB_CODE_SUCCESS);
+  colDataSetNItemsNull(&col, 0, totalRows);
+  for (int32_t row = 0; row < totalRows; ++row) {
+    ASSERT_TRUE(colDataIsNull_s(&col, row));
+  }
+
+  // Overwrite an unaligned range crossing several bitmap bytes; only that range becomes
+  // non-NULL and the stale bits outside it must remain untouched.
+  const int32_t start = 3;
+  const int32_t count = 70;
+  int64_t value = 0x1122334455667788LL;
+  ASSERT_EQ(doCopyNItems(&col, start, (const char*)&value, sizeof(value), count, false),
+            TSDB_CODE_SUCCESS);
+  for (int32_t row = 0; row < totalRows; ++row) {
+    if (row >= start && row < start + count) {
+      EXPECT_FALSE(colDataIsNull_s(&col, row)) << row;
+      EXPECT_EQ(value, *(const int64_t*)colDataGetData(&col, row)) << row;
+    } else {
+      EXPECT_TRUE(colDataIsNull_s(&col, row)) << row;
+    }
+  }
+
+  // colDataSetNItems routes through the same copy path and must also clear stale NULL bits.
+  const int32_t start2 = 128;
+  const int32_t count2 = 129;
+  int64_t value2 = 42;
+  ASSERT_EQ(colDataSetNItems(&col, start2, (const char*)&value2, count2, 1, false),
+            TSDB_CODE_SUCCESS);
+  for (int32_t row = 0; row < totalRows; ++row) {
+    if ((row >= start && row < start + count) || (row >= start2 && row < start2 + count2)) {
+      EXPECT_FALSE(colDataIsNull_s(&col, row)) << row;
+    } else {
+      EXPECT_TRUE(colDataIsNull_s(&col, row)) << row;
+    }
+  }
+  for (int32_t row = start2; row < start2 + count2; ++row) {
+    EXPECT_EQ(value2, *(const int64_t*)colDataGetData(&col, row)) << row;
+  }
+
+  // A single-row tail overwrite beyond the previous range still clears its own bit only.
+  int64_t tail = 7;
+  ASSERT_EQ(colDataSetNItems(&col, totalRows - 1, (const char*)&tail, 1, 1, false),
+            TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(colDataIsNull_s(&col, totalRows - 1));
+  EXPECT_TRUE(colDataIsNull_s(&col, totalRows - 2));
+  colDataDestroy(&col);
+}
+
+TEST(testCase, colDataSetNItems_variable_rows_clear_stale_null_offsets) {
+  // Variable-width columns store NULL as an offset of -1; writing a non-NULL value must replace
+  // the stale marker and restore a valid payload offset.
+  SColumnInfoData col = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 1);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&col, 8, true), TSDB_CODE_SUCCESS);
+  colDataSetNItemsNull(&col, 0, 8);
+  char text[32] = {0};
+  STR_TO_VARSTR(text, "meter_42")
+  ASSERT_EQ(colDataSetNItems(&col, 2, text, 3, 1, false), TSDB_CODE_SUCCESS);
+  for (int32_t row = 0; row < 8; ++row) {
+    if (row >= 2 && row < 5) {
+      EXPECT_FALSE(colDataIsNull_s(&col, row)) << row;
+      const char* actual = colDataGetData(&col, row);
+      ASSERT_NE(actual, nullptr) << row;
+      EXPECT_EQ(0, memcmp(actual, text, varDataTLen(text))) << row;
+    } else {
+      EXPECT_TRUE(colDataIsNull_s(&col, row)) << row;
+    }
+  }
+  colDataDestroy(&col);
+}
+
 namespace {
 
 // TDengine stores a length header in front of every variable-length value.
@@ -1382,153 +1455,6 @@ TEST(testCase, DatablockSmaCleanup_test) {
   EXPECT_FALSE(pVarCol->hasNull);
 
   blockDataDestroy(b);
-}
-
-static SSDataBlock* createRecycleTestBlock(uint32_t capacity) {
-  SSDataBlock* pBlock = nullptr;
-  if (createDataBlock(&pBlock) != TSDB_CODE_SUCCESS) {
-    return nullptr;
-  }
-
-  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
-  if (blockDataAppendColInfo(pBlock, &column) != TSDB_CODE_SUCCESS ||
-      blockDataEnsureCapacity(pBlock, capacity) != TSDB_CODE_SUCCESS) {
-    blockDataDestroy(pBlock);
-    return nullptr;
-  }
-
-  pBlock->info.rows = capacity;
-  return pBlock;
-}
-
-TEST(testCase, DatablockRecycleExpiration_test) {
-  constexpr uint32_t kRecycleCapacity = 100001;
-
-  blockDataRecycleCleanup();
-  blockDataRecycleSetCurrentTime(1000);
-
-  SSDataBlock* pRecycled = createRecycleTestBlock(kRecycleCapacity);
-  ASSERT_NE(pRecycled, nullptr);
-  pRecycled->recycleEnabled = true;
-  blockDataRecycle(pRecycled);
-
-  SSDataBlock* pTemplate = createRecycleTestBlock(kRecycleCapacity);
-  ASSERT_NE(pTemplate, nullptr);
-  SSDataBlock* pResult = nullptr;
-  bool         reused = false;
-
-  blockDataRecycleTrimExpired(1000 + BLOCK_RECYCLE_TIMEOUT_MS - 1);
-  ASSERT_EQ(createOneDataBlockFromRecycle(pTemplate, &pResult, &reused), TSDB_CODE_SUCCESS);
-  ASSERT_TRUE(reused);
-  blockDataRecycle(pResult);
-
-  blockDataRecycleTrimExpired(1000 + BLOCK_RECYCLE_TIMEOUT_MS);
-  pResult = nullptr;
-  reused = true;
-  ASSERT_EQ(createOneDataBlockFromRecycle(pTemplate, &pResult, &reused), TSDB_CODE_SUCCESS);
-  ASSERT_FALSE(reused);
-  blockDataDestroy(pResult);
-
-  blockDataDestroy(pTemplate);
-  blockDataRecycleCleanup();
-}
-
-struct SBlockRecycleRaceContext {
-  const SSDataBlock*    pTemplate = nullptr;
-  std::atomic<int32_t>  errorCode{TSDB_CODE_SUCCESS};
-  std::atomic<int32_t>  ready{0};
-  std::atomic<bool>     start{false};
-};
-
-static void setBlockRecycleRaceError(SBlockRecycleRaceContext* pContext) {
-  int32_t expected = TSDB_CODE_SUCCESS;
-  pContext->errorCode.compare_exchange_strong(expected, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
-}
-
-static void waitForBlockRecycleRaceStart(SBlockRecycleRaceContext* pContext) {
-  pContext->ready.fetch_add(1);
-  while (!pContext->start.load()) {
-    std::this_thread::yield();
-  }
-}
-
-static void recycleBlocksConcurrently(SBlockRecycleRaceContext* pContext) {
-  constexpr uint32_t kRecycleCapacity = 100001;
-  waitForBlockRecycleRaceStart(pContext);
-
-  for (int32_t i = 0; i < 128; ++i) {
-    if (pContext->errorCode.load() != TSDB_CODE_SUCCESS) {
-      return;
-    }
-
-    SSDataBlock* pBlock = createRecycleTestBlock(kRecycleCapacity);
-    if (pBlock == nullptr) {
-      setBlockRecycleRaceError(pContext);
-      return;
-    }
-
-    pBlock->recycleEnabled = true;
-    blockDataRecycle(pBlock);
-  }
-}
-
-static void takeRecycledBlocksConcurrently(SBlockRecycleRaceContext* pContext) {
-  waitForBlockRecycleRaceStart(pContext);
-
-  for (int32_t i = 0; i < 128; ++i) {
-    if (pContext->errorCode.load() != TSDB_CODE_SUCCESS) {
-      return;
-    }
-
-    SSDataBlock* pBlock = nullptr;
-    bool         reused = false;
-    if (createOneDataBlockFromRecycle(pContext->pTemplate, &pBlock, &reused) != TSDB_CODE_SUCCESS || pBlock == nullptr) {
-      setBlockRecycleRaceError(pContext);
-      return;
-    }
-
-    blockDataRecycle(pBlock);
-  }
-}
-
-static void trimRecycledBlocksConcurrently(SBlockRecycleRaceContext* pContext) {
-  waitForBlockRecycleRaceStart(pContext);
-
-  for (int32_t i = 0; i < 128; ++i) {
-    if (pContext->errorCode.load() != TSDB_CODE_SUCCESS) {
-      return;
-    }
-
-    blockDataRecycleTrimExpired(1000 + BLOCK_RECYCLE_TIMEOUT_MS + i);
-  }
-}
-
-TEST(testCase, DatablockRecycleConcurrentTrim_test) {
-  constexpr uint32_t kRecycleCapacity = 100001;
-
-  blockDataRecycleCleanup();
-  blockDataRecycleSetCurrentTime(1000);
-
-  SSDataBlock* pTemplate = createRecycleTestBlock(kRecycleCapacity);
-  ASSERT_NE(pTemplate, nullptr);
-
-  SBlockRecycleRaceContext context;
-  context.pTemplate = pTemplate;
-  std::thread              recycleThread(recycleBlocksConcurrently, &context);
-  std::thread              takeThread(takeRecycledBlocksConcurrently, &context);
-  std::thread              trimThread(trimRecycledBlocksConcurrently, &context);
-  while (context.ready.load() != 3) {
-    std::this_thread::yield();
-  }
-  context.start.store(true);
-
-  recycleThread.join();
-  takeThread.join();
-  trimThread.join();
-
-  EXPECT_EQ(context.errorCode.load(), TSDB_CODE_SUCCESS);
-  blockDataRecycleCleanup();
-  blockDataDestroy(pTemplate);
 }
 
 TEST(testCase, colDataAssignNRows_preserves_rows_after_middle_overwrite) {

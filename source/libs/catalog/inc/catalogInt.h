@@ -374,11 +374,24 @@ typedef struct SCtgVStbRefDbsCtx {
 typedef STableIndexRsp STableIndex;
 typedef STableTSMAInfo STSMACache;
 
+typedef struct SCtgColumnRange {
+  int16_t colId;
+  int8_t  type;
+  bool    have;
+  int64_t lo;
+  int64_t hi;
+  int64_t rows;
+  int64_t distinct;
+  int64_t sampledAtMs;
+  char    colName[TSDB_COL_NAME_LEN];
+} SCtgColumnRange;
+
 typedef struct SCtgTbCache {
   SRWLatch     metaLock;
   SRWLatch     indexLock;
   STableMeta*  pMeta;
   STableIndex* pIndex;
+  SArray*      pColumnRanges;  // SArray<SCtgColumnRange>; optional sampled key domains by column
 } SCtgTbCache;
 
 typedef struct SCtgVgCache {
@@ -555,6 +568,7 @@ typedef struct SCtgJob {
   uint64_t         queryId;
   SCatalog*        pCtg;
   SRequestConnInfo conn;
+  SArray*          pTableRanges;  // borrowed from the SCatalogReq; element STableRangeReq
   void*            userParam;
   catalogCallback  userFp;
   int32_t          tbMetaNum;
@@ -689,6 +703,8 @@ typedef struct SCtgUpdateDbCfgMsg {
 typedef struct SCtgUpdateTbMetaMsg {
   SCatalog*         pCtg;
   STableMetaOutput* pMeta;
+  bool              hasRange;
+  SCtgColumnRange   range;
 } SCtgUpdateTbMetaMsg;
 
 typedef struct SCtgDropDBMsg {
@@ -1221,8 +1237,9 @@ void    ctgdShowCacheAndStatLocked(void);
 
 int32_t ctgRemoveTbMetaFromCache(SCatalog* pCtg, SName* pTableName, bool syncReq, bool related);
 int32_t ctgGetTbMetaFromCache(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgTbMetaCtx* ctx, STableMeta** pTableMeta);
-int32_t ctgGetTbMetasFromCache(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgTbMetasCtx* ctx, int32_t dbIdx,
-                               int32_t* fetchIdx, int32_t baseResIdx, SArray* pList, bool autoCreate);
+int32_t ctgGetTbMetasFromCache(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgTbMetasCtx* ctx, SCtgJob* pJob,
+                               int32_t dbIdx, int32_t* fetchIdx, int32_t baseResIdx, SArray* pList,
+                               bool autoCreate);
 int32_t ctgGetTbNamesFromCache(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgTbNamesCtx* ctx, int32_t dbIdx,
                                int32_t* fetchIdx, int32_t baseResIdx, SArray* pList);
 int32_t ctgCloneDbCfgInfo(void* pSrc, SDbCfgInfo** ppDst);
@@ -1257,6 +1274,8 @@ int32_t ctgDropTbMetaEnqueue(SCatalog* pCtg, const char* dbFName, int64_t dbId, 
 int32_t ctgUpdateVgroupEnqueue(SCatalog* pCtg, const char* dbFName, int64_t dbId, SDBVgInfo* dbInfo, bool syncReq);
 int32_t ctgUpdateDbCfgEnqueue(SCatalog* pCtg, const char* dbFName, int64_t dbId, SDbCfgInfo* cfgInfo, bool syncOp);
 int32_t ctgUpdateTbMetaEnqueue(SCatalog* pCtg, STableMetaOutput* output, bool syncReq);
+/* The optional column-range request recorded for this table in the current catalog job. */
+STableRangeReq* ctgFindTableRangeReq(const SCtgJob* pJob, const SName* pName);
 int32_t ctgUpdateUserEnqueue(SCatalog* pCtg, SGetUserAuthRsp* pAuth, bool syncReq);
 int32_t ctgUpdateVgEpsetEnqueue(SCatalog* pCtg, char* dbFName, int32_t vgId, SEpSet* pEpSet);
 int32_t ctgUpdateTbIndexEnqueue(SCatalog* pCtg, STableIndex** pIndex, bool syncOp);

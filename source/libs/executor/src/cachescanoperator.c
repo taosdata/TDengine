@@ -245,6 +245,9 @@ int32_t createCacherowsScanOperator(SLastRowScanPhysiNode* pScanNode, SReadHandl
 
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, doScanCacheNext, NULL, destroyCacheScanOperator, optrDefaultBufFn,
                                          NULL, optrDefaultGetNextExtFn, NULL);
+  // pRes is refilled in place on the buffered path and replaced outright on the batch path, so a
+  // handed-off block always needs a replacement.
+  optrRegisterResField(pOperator, &pInfo->pRes);
 
   *pOptrInfo = pOperator;
   return code;

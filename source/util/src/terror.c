@@ -722,6 +722,11 @@ TAOS_DEFINE_ERROR(TSDB_CODE_QRY_TWO_PASS_RESCAN_STALLED,  "Virtual table two-pas
 TAOS_DEFINE_ERROR(TSDB_CODE_QRY_INVALID_CORRELATION_NODE, "Invalid correlation node")
 TAOS_DEFINE_ERROR(TSDB_CODE_QRY_CORRELATION_CALL_LIMIT,   "Correlated subquery active call limit exceeded")
 TAOS_DEFINE_ERROR(TSDB_CODE_QRY_CORRELATION_BLOCK_LIMIT,  "Correlated subquery blocking call limit exceeded")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN,  "Invalid block handoff plan: mode not decided or inconsistent")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_UNSUPPORTED,   "Operator does not implement block handoff")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_LOCALITY_LOST, "Block handoff requires same-process execution")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_NOT_IN_STREAM, "Block handoff is not allowed in stream execution")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_PROTOCOL,      "Block handoff protocol mismatch")
 
 // grant
 TAOS_DEFINE_ERROR(TSDB_CODE_GRANT_EXPIRED,                "License expired")

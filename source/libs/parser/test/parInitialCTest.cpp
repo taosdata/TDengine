@@ -1215,6 +1215,99 @@ TEST_F(ParserInitialCTest, createVSubTableBatchAst) {
   }
 }
 
+TEST_F(ParserInitialCTest, paraControlHintBuildsTypedOperatorRules) {
+  QueryGuard query = parseInitialSql(
+      "SELECT /*+ PARA_CONTROL(true, true, 4, table, range, false, keep, concurrent, false, "
+      "'interval((1, 2, 2), 3, time, range, static_route, ordered, true), scan(all, 2, table, metadata)') */ "
+      "v FROM meters");
+  ASSERT_NE(query, nullptr);
+  ASSERT_EQ(QUERY_NODE_SELECT_STMT, nodeType(query->pRoot));
+  const SSelectStmt* pSelect = (const SSelectStmt*)query->pRoot;
+  ASSERT_NE(nullptr, pSelect->pHint);
+  ASSERT_EQ(1, LIST_LENGTH(pSelect->pHint));
+  const SHintNode* pHintNode = (const SHintNode*)nodesListGetNode(pSelect->pHint, 0);
+  ASSERT_EQ(HINT_PARA_CONTROL, pHintNode->option);
+  const SParaControlHint* pHint = (const SParaControlHint*)pHintNode->value;
+  ASSERT_NE(nullptr, pHint);
+  EXPECT_TRUE(pHint->forceDownstreamSameNode);
+  ASSERT_NE(nullptr, pHint->pOperatorRules);
+  ASSERT_EQ(2, (int32_t)taosArrayGetSize(pHint->pOperatorRules));
+
+  const SParaOperatorRuleHint* intervalRule =
+      (const SParaOperatorRuleHint*)taosArrayGet(pHint->pOperatorRules, 0);
+  ASSERT_NE(nullptr, intervalRule);
+  EXPECT_EQ(PARA_HINT_OPERATOR_INTERVAL, intervalRule->operatorType);
+  ASSERT_NE(nullptr, intervalRule->pOrdinals);
+  EXPECT_EQ(2, (int32_t)taosArrayGetSize(intervalRule->pOrdinals));
+  EXPECT_TRUE(intervalRule->control.hasMaxParaCount);
+  EXPECT_EQ(3, intervalRule->control.maxParaCount);
+  EXPECT_TRUE(intervalRule->control.hasDimension);
+  EXPECT_EQ(PARA_INPUT_TIME, intervalRule->control.dimension);
+  EXPECT_TRUE(intervalRule->control.hasOutputMode);
+  EXPECT_EQ(OUTPUT_SHARD_STATIC_ROUTE, intervalRule->control.outputMode);
+  EXPECT_TRUE(intervalRule->control.hasFetchMode);
+  EXPECT_EQ(PARA_FETCH_ORDERED, intervalRule->control.fetchMode);
+  EXPECT_TRUE(intervalRule->control.hasAllowAdjust);
+  EXPECT_TRUE(intervalRule->control.allowAdjust);
+
+  SNode* pClone = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pHintNode, &pClone));
+  ASSERT_NE(nullptr, pClone);
+  const SParaControlHint* pClonedHint = (const SParaControlHint*)((SHintNode*)pClone)->value;
+  ASSERT_NE(nullptr, pClonedHint->pOperatorRules);
+  ASSERT_NE(pHint->pOperatorRules, pClonedHint->pOperatorRules);
+  const SParaOperatorRuleHint* clonedIntervalRule =
+      (const SParaOperatorRuleHint*)taosArrayGet(pClonedHint->pOperatorRules, 0);
+  ASSERT_NE(nullptr, clonedIntervalRule);
+  ASSERT_NE(intervalRule->pOrdinals, clonedIntervalRule->pOrdinals);
+  EXPECT_EQ(3, clonedIntervalRule->control.maxParaCount);
+  nodesDestroyNode(pClone);
+}
+
+TEST_F(ParserInitialCTest, paraControlAcceptsFileSetAndFullTreeDimensionNames) {
+  struct Case {
+    const char*       name;
+    EParaInputDimension expected;
+  } cases[] = {
+      {"file_set", PARA_INPUT_FILESET},   {"fileset", PARA_INPUT_FILESET},
+      {"key_hash", PARA_INPUT_KEY_HASH},  {"partition_output", PARA_INPUT_PARTITION_OUTPUT},
+      {"block_range", PARA_INPUT_BLOCK_RANGE},
+      {"storage", PARA_INPUT_STORAGE},    {"data_source", PARA_INPUT_STORAGE},
+      {"datasource", PARA_INPUT_STORAGE},
+  };
+  for (const Case& item : cases) {
+    std::string sql = std::string("SELECT /*+ PARA_CONTROL(true, 4, ") + item.name +
+                      ", range, false, keep, concurrent, false, '') */ v FROM meters";
+    QueryGuard query = parseInitialSql(sql.c_str());
+    ASSERT_NE(query, nullptr) << item.name;
+    const SSelectStmt* pSelect = (const SSelectStmt*)query->pRoot;
+    ASSERT_NE(nullptr, pSelect->pHint) << item.name;
+    const SHintNode* pHintNode = (const SHintNode*)nodesListGetNode(pSelect->pHint, 0);
+    ASSERT_EQ(HINT_PARA_CONTROL, pHintNode->option) << item.name;
+    const SParaControlHint* pHint = (const SParaControlHint*)pHintNode->value;
+    ASSERT_NE(nullptr, pHint) << item.name;
+    EXPECT_TRUE(pHint->specified) << item.name;
+    EXPECT_EQ(item.expected, pHint->dimension) << item.name;
+  }
+}
+
+TEST_F(ParserInitialCTest, disabledParaControlIgnoresInactiveArguments) {
+  QueryGuard query = parseInitialSql(
+      "SELECT /*+ PARA_CONTROL(false, 0, invalid, invalid, invalid, invalid, invalid, invalid, invalid) */ v FROM meters");
+  ASSERT_NE(query, nullptr);
+  const SSelectStmt* pSelect = (const SSelectStmt*)query->pRoot;
+  ASSERT_NE(nullptr, pSelect->pHint);
+  ASSERT_EQ(1, LIST_LENGTH(pSelect->pHint));
+  const SHintNode* pHintNode = (const SHintNode*)nodesListGetNode(pSelect->pHint, 0);
+  ASSERT_EQ(HINT_PARA_CONTROL, pHintNode->option);
+  const SParaControlHint* pHint = (const SParaControlHint*)pHintNode->value;
+  ASSERT_NE(nullptr, pHint);
+  EXPECT_TRUE(pHint->specified);
+  EXPECT_FALSE(pHint->enabled);
+  EXPECT_FALSE(pHint->forceDownstreamSameNode);
+  EXPECT_EQ(nullptr, pHint->pOperatorRules);
+}
+
 TEST_F(ParserInitialCTest, createVSubTableBatchSyntaxError) {
   runParseOnly("CREATE VTABLE v1 USING vst TAGS (1), v2 USING vst TAGS (2)", TSDB_CODE_PAR_SYNTAX_ERROR);
   runParseOnly("CREATE VTABLE v1 (ts TIMESTAMP) v2 (ts TIMESTAMP)", TSDB_CODE_PAR_SYNTAX_ERROR);

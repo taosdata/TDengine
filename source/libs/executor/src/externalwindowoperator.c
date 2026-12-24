@@ -2244,7 +2244,7 @@ static int32_t mergeAlignExtWinSetOutputBuf(SOperatorInfo* pOperator, SResultRow
                                             SExprSupp* pExprSup, SAggSupporter* pAggSup) {
   SMergeAlignedExternalWindowOperator* pMAExtW = pOperator->info;
   if (*pResult == NULL) {
-    *pResult = getNewResultRow(pAggSup->pResultBuf, &pAggSup->currentPageId, pAggSup->resultRowSize);
+    *pResult = getNewResultRow(pAggSup->pResultBuf, pAggSup, pAggSup->resultRowSize);
     if (!*pResult) {
       qError("get new resultRow failed, err:%s", tstrerror(terrno));
       return terrno;
@@ -2327,7 +2327,13 @@ static int32_t mergeAlignExtWinFinalizeResult(SOperatorInfo* pOperator, SResultR
   SExprSupp*                           pSup = &pOperator->exprSupp;
   int32_t                              resultRows = pResultBlock->info.rows;
 
-  finalizeResultRows(pExtW->aggSup.pResultBuf, &pResultRowInfo->cur, pSup, pResultBlock, pOperator->pTaskInfo);
+  finalizeResultRowDirect(pMAExtW->pResultRow, pSup, pResultBlock, pOperator->pTaskInfo);
+  /*
+   * finalizeResultRowDirect does not release the per-function state (for example the binary
+   * accumulator buffer of bit_and/bit_or/bit_xor); callers reset the row immediately after this
+   * returns, so release that state while the row entries are still intact.
+   */
+  cleanupResultRowFunctionState(pSup, pMAExtW->pResultRow);
   resultRows = pResultBlock->info.rows - resultRows;
 
   if (resultRows > 0) {
@@ -9783,6 +9789,16 @@ static int32_t extWinBuildExternalWindowDataForRow(SSDataBlock* pBlock, int32_t 
                                                    SArray** ppExternalData) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
+  TSDB_CHECK_NULL(ppExternalData, code, lino, _exit, TSDB_CODE_INVALID_PARA);
+  /*
+   * A subquery that only returns the window boundaries (ts, end_ts) has no extra window
+   * columns. NULL and an empty array are equivalent to every consumer, and skipping the
+   * allocation keeps the per-window cost of building the trigger list at one array push.
+   */
+  if (numCols <= 2) {
+    *ppExternalData = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
   SArray* pExternalData = taosArrayInit(numCols - 2, sizeof(SStreamGroupValue));
   TSDB_CHECK_NULL(pBlock, code, lino, _exit, TSDB_CODE_INVALID_PARA);
   TSDB_CHECK_NULL(pBlock->pDataBlock, code, lino, _exit, TSDB_CODE_INVALID_PARA);
@@ -9957,7 +9973,8 @@ _exit:
 }
 
 static int32_t extWinBuildNonGroupedCalcInfosFromBlocks(SArray* pBlocks, SStreamRuntimeFuncInfo* pRt,
-                                                        STimeWindow* pExtWinTimeRange) {
+                                                        STimeWindow* pExtWinTimeRange, int64_t rowStart,
+                                                        int64_t rowCount) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   SColumnInfoData* pStartCol = NULL;
@@ -9968,6 +9985,14 @@ static int32_t extWinBuildNonGroupedCalcInfosFromBlocks(SArray* pBlocks, SStream
   int64_t prevStart = 0;
   uint64_t prevGroupId = UINT64_MAX;
   int32_t blockNum = taosArrayGetSize(pBlocks);
+  /*
+   * Parallel external-window shards apply one contiguous run of the subquery's window rows
+   * (rowCount == 0 keeps every row). The run is cut by row count while the scan shards are
+   * prepared, so a window list whose starts repeat still assigns each window to exactly one
+   * shard.
+   */
+  int64_t globalRow = 0;
+  int64_t rowEnd = (rowCount > 0) ? rowStart + rowCount : INT64_MAX;
 
   for (int32_t blockIdx = 0; blockIdx < blockNum; ++blockIdx) {
     SSDataBlock** ppOne = taosArrayGet(pBlocks, blockIdx);
@@ -9983,7 +10008,13 @@ static int32_t extWinBuildNonGroupedCalcInfosFromBlocks(SArray* pBlocks, SStream
       prevGroupId = groupId;
     }
 
-    for (int32_t row = 0; row < numRows; ++row) {
+    for (int32_t row = 0; row < numRows; ++row, ++globalRow) {
+      if (globalRow < rowStart) {
+        continue;
+      }
+      if (globalRow >= rowEnd) {
+        break;
+      }
       SSTriggerCalcParam param = {0};
       TAOS_CHECK_EXIT(extWinBuildTriggerParamForRow(pBlock, pStartCol, pEndCol, numCols, row, &param));
 
@@ -9995,6 +10026,9 @@ static int32_t extWinBuildNonGroupedCalcInfosFromBlocks(SArray* pBlocks, SStream
         tDestroySSTriggerCalcParam(&param);
         TAOS_CHECK_EXIT(code);
       }
+    }
+    if (globalRow >= rowEnd) {
+      break;
     }
   }
 
@@ -10040,6 +10074,48 @@ _exit:
   return code;
 }
 
+/*
+ * Build the trigger list from the window rows the qworker already fetched. The run range
+ * (extWinRowStart/Count) selects this shard's contiguous slice of the full list, exactly like
+ * the block path selects rows out of the subquery result.
+ */
+static int32_t extWinBuildCalcInfosFromInjected(SExternalWindowPhysiNode* pPhynode, SStreamRuntimeFuncInfo* pRt,
+                                                STimeWindow* pExtWinTimeRange) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+
+  const STimeWindow* pWins = pPhynode->extWinInjected;
+  int64_t            winNum = pPhynode->extWinInjectedNum;
+  int64_t            rowStart = pPhynode->extWinRowStart;
+  int64_t            rowEnd = pPhynode->extWinRowCount > 0 ? rowStart + pPhynode->extWinRowCount : INT64_MAX;
+  bool               hasPrevStart = false;
+  int64_t            prevStart = 0;
+
+  for (int64_t row = 0; row < winNum && TSDB_CODE_SUCCESS == code; ++row) {
+    if (row < rowStart) {
+      continue;
+    }
+    if (row >= rowEnd) {
+      break;
+    }
+    SSTriggerCalcParam param = {0};
+    param.wstart = pWins[row].skey;
+    param.wend = pWins[row].ekey;
+    param.wduration = param.wend - param.wstart;
+
+    pExtWinTimeRange->skey = TMIN(pExtWinTimeRange->skey, param.wstart);
+    pExtWinTimeRange->ekey = TMAX(pExtWinTimeRange->ekey, param.wend);
+
+    code = extWinAppendNonGroupedCalcParam(pRt, &param, &hasPrevStart, &prevStart, (int32_t)row);
+    if (TSDB_CODE_SUCCESS != code) {
+      tDestroySSTriggerCalcParam(&param);
+    }
+  }
+
+_exit:
+  return code;
+}
+
 static int32_t extWinInitNonStreamWindowDataFromBlock(SExternalWindowPhysiNode* pPhynode, SExecTaskInfo* pTaskInfo, STimeWindow* pTimeRange) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t     lino = 0;
@@ -10067,6 +10143,31 @@ static int32_t extWinInitNonStreamWindowDataFromBlock(SExternalWindowPhysiNode* 
   pRt->triggerType = STREAM_TRIGGER_SESSION;
   pRt->precision = 0;
   pRt->curIdx = 0;
+
+  /*
+   * A parallel shard gets the window rows from its qworker (already fetched for the shard
+   * preparation) instead of fetching the same subquery over RPC once more.
+   */
+  if (NULL != pPhynode->extWinInjected && pPhynode->extWinInjectedNum > 0) {
+    if (pRt->pStreamPesudoFuncVals == NULL) {
+      pRt->pStreamPesudoFuncVals = taosArrayInit(4, sizeof(SSTriggerCalcParam));
+      TSDB_CHECK_NULL(pRt->pStreamPesudoFuncVals, code, lino, _exit, terrno);
+    } else {
+      taosArrayClearEx(pRt->pStreamPesudoFuncVals, tDestroySSTriggerCalcParam);
+    }
+    pRt->isMultiGroupCalc = 0;
+    pRt->curGrpCalc = NULL;
+    pRt->groupId = 0;
+    if (pRt->pGroupCalcInfos != NULL) {
+      tSimpleHashCleanup(pRt->pGroupCalcInfos);
+      pRt->pGroupCalcInfos = NULL;
+    }
+    TAOS_CHECK_EXIT(extWinBuildCalcInfosFromInjected(pPhynode, pRt, &extWinTimeRange));
+    if (pTimeRange != NULL) {
+      *pTimeRange = extWinTimeRange;
+    }
+    return code;
+  }
 
 #if defined(BUILD_TEST)
   // Test-only path:
@@ -10123,7 +10224,8 @@ static int32_t extWinInitNonStreamWindowDataFromBlock(SExternalWindowPhysiNode* 
     taosArrayDestroy(pRt->pStreamPesudoFuncVals);
     pRt->pStreamPesudoFuncVals = NULL;
   } else {
-    TAOS_CHECK_EXIT(extWinBuildNonGroupedCalcInfosFromBlocks(pBlocks, pRt, &extWinTimeRange));
+    TAOS_CHECK_EXIT(extWinBuildNonGroupedCalcInfosFromBlocks(pBlocks, pRt, &extWinTimeRange,
+                                                             pPhynode->extWinRowStart, pPhynode->extWinRowCount));
   }
 
   if (pTimeRange != NULL) {
@@ -10153,6 +10255,40 @@ _exit:
     taosArrayDestroy(pBlocks);
   }
   return code;
+}
+
+int32_t qGetExtWinWindows(qTaskInfo_t tinfo, STimeWindow** ppWindows, int32_t* pCount) {
+  if (tinfo == NULL || ppWindows == NULL || pCount == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)tinfo;
+  if (pTaskInfo->pStreamRuntimeInfo == NULL) {
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  SStreamRuntimeFuncInfo* pRt = &pTaskInfo->pStreamRuntimeInfo->funcInfo;
+  if (!pRt->withExternalWindow || pRt->pGroupCalcInfos != NULL || pRt->pStreamPesudoFuncVals == NULL) {
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  int32_t count = (int32_t)taosArrayGetSize(pRt->pStreamPesudoFuncVals);
+  if (count <= 0) {
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  STimeWindow* pWindows = taosMemoryMalloc(sizeof(STimeWindow) * (size_t)count);
+  if (NULL == pWindows) {
+    return terrno;
+  }
+  for (int32_t i = 0; i < count; ++i) {
+    const SSTriggerCalcParam* pParam = taosArrayGet(pRt->pStreamPesudoFuncVals, i);
+    if (NULL == pParam) {
+      taosMemoryFree(pWindows);
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    pWindows[i].skey = pParam->wstart;
+    pWindows[i].ekey = pParam->wend;
+  }
+  *ppWindows = pWindows;
+  *pCount = count;
+  return TSDB_CODE_SUCCESS;
 }
 
 #if defined(BUILD_TEST)

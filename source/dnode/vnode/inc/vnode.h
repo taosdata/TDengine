@@ -247,6 +247,7 @@ int32_t  tsdbReaderSetBlockSmaMode(void *pReader, ETsdReaderBlockSmaMode mode);
 int32_t  tsdbGetFileBlocksDistInfo2(STsdbReader *pReader, STableBlockDistInfo *pTableBlockInfo);
 void     tsdbGetDataBlock(STsdbReader* pReader, SSDataBlock** pBlock);
 int32_t  tsdbSetDataBlock(STsdbReader* pReader, SSDataBlock* pBlock);
+int32_t  tsdbSetReaderCapacity(void* pReader, int32_t capacity);
 int64_t  tsdbGetNumOfRowsInMemTable2(STsdbReader *pHandle, uint32_t *rows);
 void    *tsdbGetIdx2(SMeta *pMeta);
 void    *tsdbGetIvtIdx2(SMeta *pMeta);
@@ -478,6 +479,12 @@ int32_t tsdbFileSetReaderOpen(void *pVnode, struct SFileSetReader **ppReader);
 int32_t tsdbFileSetReaderNext(struct SFileSetReader *pReader);
 int32_t tsdbFileSetGetEntryField(struct SFileSetReader *pReader, const char *field, void *value);
 void    tsdbFileSetReaderClose(struct SFileSetReader **ppReader);
+/* Collect the key ranges of the physical files (data + STT) that hold rows of `uid` in
+ * [begin, endExclusive).  Returns an SArray<SFileRangeUnit> owned by the caller. */
+int32_t tsdbCollectTableFileRanges(void *pVnode, uint64_t uid, int64_t begin, int64_t endExclusive,
+                                   SArray **ppRanges);
+/* Data blocks whose key range intersects [begin, endExclusive), across this vnode's file sets. */
+int32_t tsdbCountBlocksInRange(void *pVnode, int64_t begin, int64_t endExclusive, int64_t *pBlocks);
 
 int32_t metaFetchEntryByUid(SMeta *pMeta, int64_t uid, SMetaEntry **ppEntry);
 int32_t metaFetchEntryByName(SMeta *pMeta, const char *name, SMetaEntry **ppEntry);

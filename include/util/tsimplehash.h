@@ -83,6 +83,33 @@ int32_t tSimpleHashGetOrPutKey(SSHashObj *pHashObj, const void *key,
                                bool *inserted);
 
 /**
+ * @brief single search that inserts when the key is absent and returns the node payload.
+ *
+ * The payload is overwritten only when data != NULL. When inserted is true and data == NULL,
+ * the payload bytes are uninitialized and belong to the caller.
+ */
+int32_t tSimpleHashGetOrPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
+                            const void *data, size_t dataLen, void **ppData,
+                            bool *pInserted);
+/*
+ * Fetch the node payload for key, inserting a zeroed payload of dataLen bytes when the key is
+ * absent. Unlike tSimpleHashGetOrPut a payload already stored for the key is never overwritten.
+ */
+int32_t tSimpleHashGetOrInsert(SSHashObj *pHashObj, const void *key, size_t keyLen,
+                               size_t dataLen, void **ppData, bool *pInserted);
+
+/**
+ * @brief opt-in arena allocation for hash nodes.
+ *
+ * Nodes are bump-allocated from pages of pageSize bytes and released in bulk by
+ * tSimpleHashCleanup; tSimpleHashClear resets the bump cursor so the pages are reused.
+ * Must be called before the first insert. Removal does not reclaim node memory in this mode.
+ */
+int32_t tSimpleHashEnableArena(SSHashObj *pHashObj, size_t pageSize);
+void   *tSimpleHashGetUserData(const SSHashObj *pHashObj);
+void    tSimpleHashSetUserData(SSHashObj *pHashObj, void *userData);
+
+/**
  * return the payload data with the specified key
  *
  * @param pHashObj

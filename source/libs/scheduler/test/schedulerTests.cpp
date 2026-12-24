@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -106,6 +107,37 @@ bool    schtTestDeadLoop = false;
 int32_t schtTestMTRunSec = 1;
 int32_t schtTestPrintNum = 1000;
 int32_t schtStartFetch = 0;
+bool    schtCaptureParaSetNotify = false;
+bool    schtCapturedNotifyTransport = false;
+int32_t schtCapturedNotifyMsgType = -1;
+int32_t schtCapturedNotifyCode = TSDB_CODE_SUCCESS;
+ETaskNotifyType schtCapturedNotifyType = TASK_NOTIFY_FINISHED;
+uint64_t schtCapturedParaSetVersion = 0;
+int32_t schtCapturedNewShardCount = 0;
+int32_t schtCapturedRetireCount = 0;
+SQueryParaReq schtCapturedNewShard = {};
+int32_t schtCapturedRetiredParaId = -1;
+Stub    schtExecNodeStub;
+int32_t schtFenceNotifyCount = 0;
+bool    schtFenceNotifiedRoot = false;
+bool    schtFenceNotifiedFirstProducer = false;
+bool    schtFenceNotifiedSecondProducer = false;
+
+int32_t schtAckLocalMergeFence(SSchJob* pJob, SSchTask* pTask, ETaskNotifyType type) {
+  if (TASK_NOTIFY_LOCAL_MERGE_FENCE != type) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  ++schtFenceNotifyCount;
+  if (201 == pTask->taskId) {
+    schtFenceNotifiedRoot = true;
+  } else if (202 == pTask->taskId) {
+    schtFenceNotifiedFirstProducer = true;
+  } else if (203 == pTask->taskId) {
+    schtFenceNotifiedSecondProducer = true;
+  }
+  schRecordLocalMergeFenceAck(pJob, pTask->pendingNotifyGeneration, TSDB_CODE_SUCCESS);
+  return TSDB_CODE_SUCCESS;
+}
 
 void schtInitLogFile() {
   const char   *defaultLogFileNamePrefix = "taoslog";
@@ -123,26 +155,53 @@ void schtQueryCb(SExecResult *pResult, void *param, int32_t code) { *(int32_t *)
 
 int32_t schtBuildQueryRspMsg(uint32_t *msize, void **rspMsg) {
   SQueryTableRsp rsp = {0};
+  SOutputShardInfo outputShard = {0};
   rsp.code = 0;
   rsp.affectedRows = 0;
   rsp.tbVerInfo = NULL;
+  rsp.paraOutputShardsCapable = true;
+  rsp.hasOutputShards = true;
+  rsp.outputShardVersion = 1;
+  rsp.pOutputShards = taosArrayInit(1, sizeof(SOutputShardInfo));
+  if (NULL == rsp.pOutputShards) {
+    return terrno;
+  }
+
+  outputShard.outputShardId = 1;
+  outputShard.routeId = 1;
+  outputShard.routeVersion = 1;
+  outputShard.sourceRange.type = PARA_EXEC_TABLE;
+  outputShard.sourceRange.tableListVersion = 1;
+  outputShard.sourceRange.range.ordinal.begin = 0;
+  outputShard.sourceRange.range.ordinal.end = 1;
+  if (NULL == taosArrayPush(rsp.pOutputShards, &outputShard)) {
+    int32_t code = terrno;
+    taosArrayDestroy(rsp.pOutputShards);
+    return code;
+  }
 
   int32_t msgSize = tSerializeSQueryTableRsp(NULL, 0, &rsp);
   if (msgSize < 0) {
     qError("tSerializeSQueryTableRsp failed");
+    taosArrayDestroy(rsp.pOutputShards);
     return TSDB_CODE_OUT_OF_MEMORY;
   }
 
   void *pRsp = taosMemoryCalloc(msgSize, 1);
   if (NULL == pRsp) {
     qError("rpcMallocCont %d failed", msgSize);
+    taosArrayDestroy(rsp.pOutputShards);
     return TSDB_CODE_OUT_OF_MEMORY;
   }
 
   if (tSerializeSQueryTableRsp(pRsp, msgSize, &rsp) < 0) {
     qError("tSerializeSQueryTableRsp %d failed", msgSize);
+    taosArrayDestroy(rsp.pOutputShards);
+    taosMemoryFree(pRsp);
     return TSDB_CODE_OUT_OF_MEMORY;
   }
+
+  taosArrayDestroy(rsp.pOutputShards);
 
   *rspMsg = pRsp;
   *msize = msgSize;
@@ -528,8 +587,7 @@ void schtSetPlanToString() {
 }
 
 void schtSetExecNode() {
-  static Stub stub;
-  stub.set(qSetSubplanExecutionNode, schtExecNode);
+  schtExecNodeStub.set(qSetSubplanExecutionNode, schtExecNode);
   {
 #ifdef WINDOWS
     AddrAny                       any;
@@ -542,7 +600,7 @@ void schtSetExecNode() {
     any.get_global_func_addr_dynsym("^qSetSubplanExecutionNode$", result);
 #endif
     for (const auto &f : result) {
-      stub.set(f.second, schtExecNode);
+      schtExecNodeStub.set(f.second, schtExecNode);
     }
   }
 }
@@ -569,6 +627,33 @@ void schtSetRpcSendRequest() {
 
 int32_t schtAsyncSendMsgToServer(void *pTransporter, SEpSet *epSet, int64_t *pTransporterId, SMsgSendInfo *pInfo,
                                  bool persistHandle, void *rpcCtx) {
+  if (schtCaptureParaSetNotify && pInfo != nullptr) {
+    schtCapturedNotifyTransport = true;
+    schtCapturedNotifyMsgType = pInfo->msgType;
+  }
+  if (schtCaptureParaSetNotify && pInfo != nullptr && pInfo->msgType == TDMT_SCH_TASK_NOTIFY) {
+    STaskNotifyReq req = {};
+    schtCapturedNotifyCode = tDeserializeSTaskNotifyReq(pInfo->msgInfo.pData, pInfo->msgInfo.len, &req);
+    if (TSDB_CODE_SUCCESS == schtCapturedNotifyCode) {
+      schtCapturedNotifyType = req.type;
+      schtCapturedParaSetVersion = req.paraSetVersion;
+      schtCapturedNewShardCount = static_cast<int32_t>(taosArrayGetSize(req.pNewInputShards));
+      schtCapturedRetireCount = static_cast<int32_t>(taosArrayGetSize(req.pRetireParaIds));
+      if (schtCapturedNewShardCount > 0) {
+        const auto *pInput = static_cast<const SQueryParaReq *>(taosArrayGet(req.pNewInputShards, 0));
+        if (pInput != nullptr) {
+          schtCapturedNewShard = *pInput;
+        }
+      }
+      if (schtCapturedRetireCount > 0) {
+        const auto *pParaId = static_cast<const int32_t *>(taosArrayGet(req.pRetireParaIds, 0));
+        if (pParaId != nullptr) {
+          schtCapturedRetiredParaId = *pParaId;
+        }
+      }
+    }
+    tFreeSTaskNotifyReq(&req);
+  }
   if (pInfo) {
     taosMemoryFreeClear(pInfo->param);
     taosMemoryFreeClear(pInfo->msgInfo.pData);
@@ -1520,6 +1605,797 @@ TEST(otherTest, function) {
   schMgmt.jobRef = -1;
 }
 
+TEST(otherTest, outputShardResponse) {
+  SSchTask       task = {0};
+  SSchTask       emptyTask = {0};
+  SQueryTableRsp rsp = {0};
+  SQueryTableRsp emptyRsp = {0};
+  SOutputShardInfo outputShard = {0};
+
+  taosInitRWLatch(&task.lock);
+  taosInitRWLatch(&emptyTask.lock);
+  task.taskId = 1;
+  emptyTask.taskId = 2;
+
+  rsp.paraOutputShardsCapable = true;
+  rsp.hasOutputShards = true;
+  rsp.outputShardVersion = 1;
+  rsp.pOutputShards = taosArrayInit(1, sizeof(SOutputShardInfo));
+  ASSERT_NE(nullptr, rsp.pOutputShards);
+
+  outputShard.outputShardId = 1;
+  outputShard.routeId = 1;
+  outputShard.routeVersion = 1;
+  outputShard.sourceRange.type = PARA_EXEC_TABLE;
+  outputShard.sourceRange.tableListVersion = 1;
+  outputShard.sourceRange.range.ordinal.begin = 0;
+  outputShard.sourceRange.range.ordinal.end = 1;
+  ASSERT_NE(nullptr, taosArrayPush(rsp.pOutputShards, &outputShard));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schStoreTaskOutputShards(&task, &rsp));
+  ASSERT_TRUE(task.queryRspAccepted);
+  ASSERT_EQ(1, task.outputShardVersion);
+  ASSERT_NE(nullptr, task.pOutputShards);
+  ASSERT_NE(rsp.pOutputShards, task.pOutputShards);
+
+  outputShard.routeId = 2;
+  taosArraySet(rsp.pOutputShards, 0, &outputShard);
+  SOutputShardInfo *storedShard = (SOutputShardInfo *)taosArrayGet(task.pOutputShards, 0);
+  ASSERT_NE(nullptr, storedShard);
+  ASSERT_EQ(1, storedShard->routeId);
+  ASSERT_EQ(TSDB_CODE_INVALID_MSG, schStoreTaskOutputShards(&task, &rsp));
+
+  SSchTask unnegotiatedTask = {0};
+  taosInitRWLatch(&unnegotiatedTask.lock);
+  unnegotiatedTask.taskId = 3;
+  rsp.paraOutputShardsCapable = false;
+  ASSERT_EQ(TSDB_CODE_INVALID_MSG, schStoreTaskOutputShards(&unnegotiatedTask, &rsp));
+
+  SSchTask timeRangeTask = {0};
+  taosInitRWLatch(&timeRangeTask.lock);
+  timeRangeTask.taskId = 4;
+  SQueryTableRsp timeRangeRsp = {.paraOutputShardsCapable = true,
+                                 .hasOutputShards = true,
+                                 .outputShardVersion = 1};
+  timeRangeRsp.pOutputShards = taosArrayInit(1, sizeof(SOutputShardInfo));
+  ASSERT_NE(nullptr, timeRangeRsp.pOutputShards);
+  SOutputShardInfo invalidTimeRange = {.outputShardId = 0, .routeId = 0, .routeVersion = 1};
+  invalidTimeRange.sourceRange.type = PARA_EXEC_TIME_RANGE;
+  invalidTimeRange.sourceRange.tableListVersion = 1;
+  invalidTimeRange.sourceRange.range.timeRange.begin = 10;
+  invalidTimeRange.sourceRange.range.timeRange.endExclusive = 11;
+  ASSERT_NE(nullptr, taosArrayPush(timeRangeRsp.pOutputShards, &invalidTimeRange));
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, schStoreTaskOutputShards(&timeRangeTask, &timeRangeRsp));
+  taosArrayDestroy(timeRangeRsp.pOutputShards);
+
+  SQueryTableRsp exchangeRangeRsp = {.paraOutputShardsCapable = true,
+                                     .hasOutputShards = true,
+                                     .outputShardVersion = 1};
+  exchangeRangeRsp.pOutputShards = taosArrayInit(1, sizeof(SOutputShardInfo));
+  ASSERT_NE(nullptr, exchangeRangeRsp.pOutputShards);
+  SOutputShardInfo invalidExchangeRange = {.outputShardId = 0, .routeId = 0, .routeVersion = 1};
+  invalidExchangeRange.sourceRange.type = PARA_EXEC_EXCHANGE;
+  invalidExchangeRange.sourceRange.range.ordinal.begin = INT32_MAX;
+  invalidExchangeRange.sourceRange.range.ordinal.end = INT32_MIN;
+  ASSERT_NE(nullptr, taosArrayPush(exchangeRangeRsp.pOutputShards, &invalidExchangeRange));
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, schStoreTaskOutputShards(&timeRangeTask, &exchangeRangeRsp));
+  taosArrayDestroy(exchangeRangeRsp.pOutputShards);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schStoreTaskOutputShards(&emptyTask, &emptyRsp));
+  ASSERT_TRUE(emptyTask.queryRspAccepted);
+  ASSERT_EQ(0, emptyTask.outputShardVersion);
+  ASSERT_EQ(nullptr, emptyTask.pOutputShards);
+  ASSERT_EQ(TSDB_CODE_INVALID_MSG, schStoreTaskOutputShards(&emptyTask, &emptyRsp));
+
+  taosArrayDestroy(rsp.pOutputShards);
+  taosArrayDestroy(task.pOutputShards);
+}
+
+TEST(otherTest, serializesParaSetUpdateNotifyFromScheduler) {
+  schtSetAsyncSendMsgToServer();
+  schtCaptureParaSetNotify = true;
+  schtCapturedNotifyTransport = false;
+  schtCapturedNotifyMsgType = -1;
+  schtCapturedNotifyCode = TSDB_CODE_SUCCESS;
+  schtCapturedNotifyType = TASK_NOTIFY_FINISHED;
+  schtCapturedParaSetVersion = 0;
+  schtCapturedNewShardCount = 0;
+  schtCapturedRetireCount = 0;
+  schtCapturedNewShard = {};
+  schtCapturedRetiredParaId = -1;
+
+  SSchJob job = {};
+  job.queryId = 101;
+  job.seriesId = 102;
+  job.refId = 103;
+  job.conn.pTrans = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
+  SSchTask task = {};
+  task.clientId = 104;
+  task.taskId = 105;
+  task.seriesId = 106;
+  task.execId = 7;
+  task.execNodes = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_ENTRY_LOCK);
+  ASSERT_NE(nullptr, task.execNodes);
+  SSchNodeInfo node = {};
+  node.handle = reinterpret_cast<void *>(static_cast<uintptr_t>(2));
+  int32_t execId = task.execId;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosHashPut(task.execNodes, &execId, sizeof(execId), &node, sizeof(node)));
+
+  SArray *newShards = taosArrayInit(1, sizeof(SQueryParaReq));
+  SArray *retiredParaIds = taosArrayInit(1, sizeof(int32_t));
+  ASSERT_NE(nullptr, newShards);
+  ASSERT_NE(nullptr, retiredParaIds);
+  SQueryParaReq input = {.paraId = 9, .inputShardId = 10};
+  input.range.type = PARA_EXEC_TABLE;
+  input.range.tableListVersion = 1;
+  input.range.range.ordinal.begin = 2;
+  input.range.range.ordinal.end = 4;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildQueryParaReqChecksum(&input));
+  int32_t retiredParaId = 3;
+  ASSERT_NE(nullptr, taosArrayPush(newShards, &input));
+  ASSERT_NE(nullptr, taosArrayPush(retiredParaIds, &retiredParaId));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schNotifyTaskParaSetUpdate(&job, &task, newShards, retiredParaIds));
+  EXPECT_TRUE(schtCapturedNotifyTransport);
+  EXPECT_EQ(TDMT_SCH_TASK_NOTIFY, schtCapturedNotifyMsgType);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, schtCapturedNotifyCode);
+  EXPECT_EQ(TASK_NOTIFY_PARA_SET_UPDATE, schtCapturedNotifyType);
+  EXPECT_EQ(1U, schtCapturedParaSetVersion);
+  EXPECT_EQ(1, schtCapturedNewShardCount);
+  EXPECT_EQ(1, schtCapturedRetireCount);
+  EXPECT_EQ(input.paraId, schtCapturedNewShard.paraId);
+  EXPECT_EQ(input.inputShardId, schtCapturedNewShard.inputShardId);
+  EXPECT_EQ(input.range.range.ordinal.begin, schtCapturedNewShard.range.range.ordinal.begin);
+  EXPECT_EQ(input.range.range.ordinal.end, schtCapturedNewShard.range.range.ordinal.end);
+  EXPECT_EQ(input.rangeChecksum, schtCapturedNewShard.rangeChecksum);
+  EXPECT_EQ(retiredParaId, schtCapturedRetiredParaId);
+  EXPECT_EQ(1U, task.runtimeParaSetVersion);
+  EXPECT_EQ(task.execId, task.runtimeParaSetExecId);
+
+  schtCaptureParaSetNotify = false;
+  taosArrayDestroy(newShards);
+  taosArrayDestroy(retiredParaIds);
+  taosHashCleanup(task.execNodes);
+}
+
+TEST(otherTest, outputShardRouteReplacement) {
+  schtExecNodeStub.clear();
+
+  SExchangePhysiNode exchange = {};
+  exchange.node.type = QUERY_NODE_PHYSICAL_PLAN_EXCHANGE;
+  exchange.srcStartGroupId = 7;
+  exchange.srcEndGroupId = 7;
+
+  SSubplan srcPlan = {};
+  srcPlan.id.queryId = 1;
+  srcPlan.id.groupId = 7;
+  SSubplan dstPlan = {};
+  dstPlan.id.queryId = 1;
+  dstPlan.pNode = &exchange.node;
+
+  SSchTask srcTask = {};
+  srcTask.clientId = 10;
+  srcTask.taskId = 20;
+  srcTask.seriesId = 1;
+  srcTask.execId = 2;
+  srcTask.plan = &srcPlan;
+  srcTask.succeedAddr.nodeId = 3;
+  srcTask.outputShardVersion = 1;
+  srcTask.pOutputShards = taosArrayInit(1, sizeof(SOutputShardInfo));
+  ASSERT_NE(nullptr, srcTask.pOutputShards);
+
+  SSchTask dstTask = {};
+  dstTask.taskId = 30;
+  dstTask.seriesId = srcTask.seriesId;
+  dstTask.plan = &dstPlan;
+  taosInitRWLatch(&dstTask.lock);
+  taosInitRWLatch(&dstTask.planLock);
+
+  SOutputShardInfo shard = {};
+  shard.outputShardId = 1;
+  shard.routeId = 1;
+  shard.routeVersion = 1;
+  shard.sourceRange.type = PARA_EXEC_TABLE;
+  shard.sourceRange.tableListVersion = 1;
+  shard.sourceRange.range.ordinal.begin = 0;
+  shard.sourceRange.range.ordinal.end = 1;
+  ASSERT_NE(nullptr, taosArrayPush(srcTask.pOutputShards, &shard));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schFillExchangeOutputShards(&srcTask, &dstTask, false));
+  ASSERT_EQ(1, LIST_LENGTH(exchange.pSrcEndPoints));
+
+  srcTask.outputShardVersion = 2;
+  shard.outputShardId = 2;
+  shard.routeVersion = 2;
+  taosArraySet(srcTask.pOutputShards, 0, &shard);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schFillExchangeOutputShards(&srcTask, &dstTask, false));
+  ASSERT_EQ(1, LIST_LENGTH(exchange.pSrcEndPoints));
+  const auto* pRoute = reinterpret_cast<const SDownstreamSourceNode*>(nodesListGetNode(exchange.pSrcEndPoints, 0));
+  ASSERT_NE(nullptr, pRoute);
+  EXPECT_EQ(srcTask.clientId, pRoute->clientId);
+  EXPECT_EQ(srcTask.taskId, pRoute->taskId);
+  EXPECT_EQ(2, pRoute->outputShardId);
+  EXPECT_NE(0U, pRoute->exchangeId);
+  EXPECT_EQ(0U, pRoute->outputShardVersion);
+  EXPECT_EQ(0, pRoute->routeId);
+  EXPECT_EQ(0U, pRoute->routeVersion);
+  EXPECT_EQ(0, pRoute->sourceRange.type);
+
+  dstTask.status = JOB_TASK_STATUS_EXEC;
+  srcTask.outputShardVersion = 3;
+  shard.outputShardId = 3;
+  shard.routeVersion = 3;
+  taosArraySet(srcTask.pOutputShards, 0, &shard);
+  EXPECT_EQ(TSDB_CODE_QRY_IN_EXEC, schFillExchangeOutputShards(&srcTask, &dstTask, false));
+  pRoute = reinterpret_cast<const SDownstreamSourceNode*>(nodesListGetNode(exchange.pSrcEndPoints, 0));
+  ASSERT_NE(nullptr, pRoute);
+  EXPECT_EQ(2, pRoute->outputShardId);
+  EXPECT_EQ(0U, pRoute->outputShardVersion);
+
+  SSchJob   job = {};
+  SSchLevel level = {};
+  job.execTasks = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT), false, HASH_ENTRY_LOCK);
+  dstTask.execNodes = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_ENTRY_LOCK);
+  ASSERT_NE(nullptr, job.execTasks);
+  ASSERT_NE(nullptr, dstTask.execNodes);
+  SSchTask* pDstTask = &dstTask;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            taosHashPut(job.execTasks, &dstTask.taskId, sizeof(dstTask.taskId), &pDstTask, sizeof(pDstTask)));
+  level.taskLaunchedNum = 1;
+  dstTask.level = &level;
+  dstTask.childReady = 2;
+  dstTask.status = JOB_TASK_STATUS_EXEC;
+  srcTask.outputShardVersion = 4;
+  shard.outputShardId = 4;
+  shard.routeVersion = 4;
+  taosArraySet(srcTask.pOutputShards, 0, &shard);
+  bool restarted = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schFillExchangeOutputShardsForJob(&job, &srcTask, &dstTask, false, &restarted));
+  EXPECT_TRUE(restarted);
+  EXPECT_EQ(JOB_TASK_STATUS_INIT, dstTask.status);
+  EXPECT_TRUE(dstTask.waitRetry);
+  EXPECT_EQ(0, level.taskLaunchedNum);
+  EXPECT_EQ(2, dstTask.childReady);
+  EXPECT_EQ(nullptr, taosHashGet(job.execTasks, &dstTask.taskId, sizeof(dstTask.taskId)));
+  pRoute = reinterpret_cast<const SDownstreamSourceNode*>(nodesListGetNode(exchange.pSrcEndPoints, 0));
+  ASSERT_NE(nullptr, pRoute);
+  EXPECT_EQ(4, pRoute->outputShardId);
+  EXPECT_EQ(0U, pRoute->outputShardVersion);
+
+  job.seriesId = 2;
+  srcTask.seriesId = 2;
+  dstTask.seriesId = 1;
+  dstTask.status = JOB_TASK_STATUS_EXEC;
+  dstTask.waitRetry = true;
+  dstTask.childReady = 0;
+  srcTask.outputShardVersion = 5;
+  shard.outputShardId = 5;
+  shard.routeVersion = 5;
+  taosArraySet(srcTask.pOutputShards, 0, &shard);
+  restarted = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schFillExchangeOutputShardsForJob(&job, &srcTask, &dstTask, false, &restarted));
+  EXPECT_FALSE(restarted);
+  EXPECT_TRUE(dstTask.waitRetry);
+  EXPECT_EQ(1, dstTask.seriesId);
+  EXPECT_EQ(0, dstTask.childReady);
+  EXPECT_EQ(0, level.taskLaunchedNum);
+  pRoute = reinterpret_cast<const SDownstreamSourceNode*>(nodesListGetNode(exchange.pSrcEndPoints, 0));
+  ASSERT_NE(nullptr, pRoute);
+  EXPECT_EQ(2, pRoute->sId);
+  EXPECT_EQ(0U, pRoute->outputShardVersion);
+
+  NODES_DESTORY_LIST(exchange.pSrcEndPoints);
+  taosArrayDestroy(exchange.childrenVgIds);
+  taosArrayDestroy(srcTask.pOutputShards);
+  taosHashCleanup(dstTask.execNodes);
+  taosHashCleanup(job.execTasks);
+}
+
+TEST(otherTest, exchangeSourcesDoNotRequireContiguousShardIds) {
+  schtExecNodeStub.clear();
+
+  SExchangePhysiNode exchange = {};
+  exchange.node.type = QUERY_NODE_PHYSICAL_PLAN_EXCHANGE;
+  exchange.srcStartGroupId = 19;
+  exchange.srcEndGroupId = 19;
+
+  SSubplan sourcePlan = {};
+  sourcePlan.id.groupId = 19;
+  SSubplan destinationPlan = {};
+  destinationPlan.pNode = &exchange.node;
+  SSchTask source = {.clientId = 1, .taskId = 2, .seriesId = 3, .execId = 4, .plan = &sourcePlan,
+                     .outputShardVersion = 1};
+  source.succeedAddr.nodeId = 5;
+  source.pOutputShards = taosArrayInit(2, sizeof(SOutputShardInfo));
+  ASSERT_NE(nullptr, source.pOutputShards);
+  SOutputShardInfo first = {.outputShardId = 0, .routeId = 0, .routeVersion = 1};
+  SOutputShardInfo second = {.outputShardId = 1, .routeId = 1, .routeVersion = 1};
+  ASSERT_NE(nullptr, taosArrayPush(source.pOutputShards, &first));
+  ASSERT_NE(nullptr, taosArrayPush(source.pOutputShards, &second));
+
+  SSchTask destination = {.plan = &destinationPlan};
+  taosInitRWLatch(&destination.lock);
+  taosInitRWLatch(&destination.planLock);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schFillExchangeOutputShards(&source, &destination, false));
+  ASSERT_EQ(2, LIST_LENGTH(exchange.pSrcEndPoints));
+  const auto* routed = reinterpret_cast<const SDownstreamSourceNode*>(nodesListGetNode(exchange.pSrcEndPoints, 0));
+  ASSERT_NE(nullptr, routed);
+  EXPECT_EQ(0, routed->outputShardId);
+
+  second.outputShardId = 2;
+  taosArraySet(source.pOutputShards, 1, &second);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, schFillExchangeOutputShards(&source, &destination, false));
+  EXPECT_EQ(2, LIST_LENGTH(exchange.pSrcEndPoints));
+  const auto* secondRouted =
+      reinterpret_cast<const SDownstreamSourceNode*>(nodesListGetNode(exchange.pSrcEndPoints, 1));
+  ASSERT_NE(nullptr, secondRouted);
+  EXPECT_EQ(2, secondRouted->outputShardId);
+
+  NODES_DESTORY_LIST(exchange.pSrcEndPoints);
+  taosArrayDestroy(source.pOutputShards);
+}
+
+TEST(otherTest, installsNodeLocalMergeRuntimeContractBeforeTaskLaunch) {
+  SProjectPhysiNode consumerNode = {};
+  consumerNode.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  consumerNode.node.paraPlan.para.localMergeScope = LOCAL_MERGE_DNODE_VNODE_TASKS;
+  consumerNode.node.paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_CONSUMER;
+  consumerNode.node.paraPlan.para.localMergeFunctionId = 41;
+  consumerNode.node.paraPlan.para.localMergeReducerId = 7;
+
+  SProjectPhysiNode firstProducerNode = {};
+  firstProducerNode.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  firstProducerNode.node.paraPlan.para.localMergeScope = LOCAL_MERGE_DNODE_VNODE_TASKS;
+  firstProducerNode.node.paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_PRODUCER;
+  firstProducerNode.node.paraPlan.para.localMergeFunctionId = 41;
+  firstProducerNode.node.paraPlan.para.localMergeReducerId = 7;
+
+  SProjectPhysiNode secondProducerNode = firstProducerNode;
+
+  SSubplan consumerPlan = {};
+  consumerPlan.pNode = &consumerNode.node;
+  SSubplan firstProducerPlan = {};
+  firstProducerPlan.pNode = &firstProducerNode.node;
+  firstProducerPlan.execNode.nodeId = 9;
+  addEpIntoEpSet(&firstProducerPlan.execNode.epSet, "local-merge", 6030);
+  SSubplan secondProducerPlan = {};
+  secondProducerPlan.pNode = &secondProducerNode.node;
+  secondProducerPlan.execNode = firstProducerPlan.execNode;
+  secondProducerPlan.execNode.nodeId = 10;
+
+  SSchTask firstProducer = {};
+  firstProducer.clientId = 21;
+  firstProducer.taskId = 22;
+  firstProducer.seriesId = 23;
+  firstProducer.execId = -1;
+  firstProducer.plan = &firstProducerPlan;
+  taosInitRWLatch(&firstProducer.planLock);
+  SSchTask secondProducer = {};
+  secondProducer.clientId = 21;
+  secondProducer.taskId = 24;
+  secondProducer.seriesId = 23;
+  secondProducer.execId = -1;
+  secondProducer.plan = &secondProducerPlan;
+  taosInitRWLatch(&secondProducer.planLock);
+  SSchTask consumer = {};
+  consumer.clientId = 21;
+  consumer.taskId = 25;
+  consumer.plan = &consumerPlan;
+  consumer.children = taosArrayInit(2, POINTER_BYTES);
+  ASSERT_NE(nullptr, consumer.children);
+  SSchTask* firstProducerPtr = &firstProducer;
+  SSchTask* secondProducerPtr = &secondProducer;
+  ASSERT_NE(nullptr, taosArrayPush(consumer.children, &firstProducerPtr));
+  ASSERT_NE(nullptr, taosArrayPush(consumer.children, &secondProducerPtr));
+  taosInitRWLatch(&consumer.planLock);
+
+  SSchJob job = {};
+  job.queryId = 26;
+  job.refId = 27;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schInstallLocalMergeRuntimeContracts(&job, &consumer));
+  EXPECT_EQ(firstProducerPlan.execNode.nodeId, consumerPlan.execNode.nodeId);
+  EXPECT_STREQ(SCH_GET_CUR_EP(&firstProducerPlan.execNode)->fqdn, SCH_GET_CUR_EP(&consumerPlan.execNode)->fqdn);
+  EXPECT_EQ(SCH_GET_CUR_EP(&firstProducerPlan.execNode)->port, SCH_GET_CUR_EP(&consumerPlan.execNode)->port);
+  ASSERT_NE(nullptr, consumerPlan.pLocalMergeContract);
+  ASSERT_NE(nullptr, firstProducerPlan.pLocalMergeContract);
+  ASSERT_NE(nullptr, secondProducerPlan.pLocalMergeContract);
+  EXPECT_NE(consumerPlan.pLocalMergeContract, firstProducerPlan.pLocalMergeContract);
+  EXPECT_NE(firstProducerPlan.pLocalMergeContract, secondProducerPlan.pLocalMergeContract);
+  EXPECT_NE(consumerPlan.pLocalMergeContract->pProducerIds, firstProducerPlan.pLocalMergeContract->pProducerIds);
+  EXPECT_EQ(job.queryId, consumerPlan.pLocalMergeContract->registryKey.queryId);
+  EXPECT_EQ(consumer.clientId, consumerPlan.pLocalMergeContract->registryKey.clientId);
+  EXPECT_EQ(41, consumerPlan.pLocalMergeContract->registryKey.functionId);
+  EXPECT_EQ(2, taosArrayGetSize(consumerPlan.pLocalMergeContract->pProducerIds));
+  EXPECT_EQ(consumerPlan.pLocalMergeContract->membershipVersion,
+            firstProducerPlan.pLocalMergeContract->membershipVersion);
+  EXPECT_EQ(consumerPlan.pLocalMergeContract->membershipVersion,
+            secondProducerPlan.pLocalMergeContract->membershipVersion);
+  const auto* firstIdentity = static_cast<const SLocalMergeProducerIdentity*>(
+      taosArrayGet(consumerPlan.pLocalMergeContract->pProducerIds, 0));
+  ASSERT_NE(nullptr, firstIdentity);
+  EXPECT_EQ(firstProducer.taskId, firstIdentity->taskId);
+  EXPECT_EQ(firstProducer.clientId, firstIdentity->clientId);
+  EXPECT_EQ(firstProducer.execId + 1, firstIdentity->execId);
+  EXPECT_EQ(firstProducerPlan.execNode.nodeId, firstIdentity->addr.nodeId);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schInstallLocalMergeRuntimeContracts(&job, &consumer));
+
+  firstProducer.msg = const_cast<char*>("serialized-first");
+  secondProducer.msg = const_cast<char*>("serialized-second");
+  ++firstProducer.execId;
+  ++secondProducer.execId;
+  firstProducer.status = JOB_TASK_STATUS_EXEC;
+  secondProducer.status = JOB_TASK_STATUS_EXEC;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, schInstallLocalMergeRuntimeContracts(&job, &consumer));
+
+  ++firstProducer.execId;
+  EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, schInstallLocalMergeRuntimeContracts(&job, &consumer));
+
+  taosArrayDestroy(consumerPlan.pLocalMergeContract->pProducerIds);
+  taosMemoryFree(consumerPlan.pLocalMergeContract);
+  consumerPlan.pLocalMergeContract = nullptr;
+  taosArrayDestroy(firstProducerPlan.pLocalMergeContract->pProducerIds);
+  taosMemoryFree(firstProducerPlan.pLocalMergeContract);
+  firstProducerPlan.pLocalMergeContract = nullptr;
+  taosArrayDestroy(secondProducerPlan.pLocalMergeContract->pProducerIds);
+  taosMemoryFree(secondProducerPlan.pLocalMergeContract);
+  secondProducerPlan.pLocalMergeContract = nullptr;
+
+  secondProducer.taskId = 24;
+  secondProducer.seriesId = 23;
+  memset(&secondProducerPlan.execNode.epSet, 0, sizeof(secondProducerPlan.execNode.epSet));
+  addEpIntoEpSet(&secondProducerPlan.execNode.epSet, "other-dnode", 6031);
+  memset(&consumerPlan.execNode, 0, sizeof(consumerPlan.execNode));
+  taosArraySet(consumer.children, 1, &secondProducerPtr);
+  EXPECT_EQ(TSDB_CODE_QRY_INVALID_INPUT, schInstallLocalMergeRuntimeContracts(&job, &consumer));
+
+  secondProducerPlan.execNode = firstProducerPlan.execNode;
+  firstProducer.msg = nullptr;
+  secondProducer.msg = nullptr;
+  secondProducer.taskId = firstProducer.taskId;
+  secondProducer.seriesId = firstProducer.seriesId + 1;
+  taosArraySet(consumer.children, 1, &secondProducerPtr);
+  EXPECT_EQ(TSDB_CODE_QRY_INVALID_INPUT, schInstallLocalMergeRuntimeContracts(&job, &consumer));
+
+  taosArrayDestroy(consumer.children);
+}
+
+TEST(otherTest, localMergeContractUsesCurrentExecIdForLaunchingProducer) {
+  SProjectPhysiNode consumerNode = {};
+  consumerNode.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  consumerNode.node.paraPlan.para.localMergeScope = LOCAL_MERGE_DNODE_VNODE_TASKS;
+  consumerNode.node.paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_CONSUMER;
+  consumerNode.node.paraPlan.para.localMergeFunctionId = 61;
+  consumerNode.node.paraPlan.para.localMergeReducerId = 8;
+
+  SProjectPhysiNode firstProducerNode = {};
+  firstProducerNode.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  firstProducerNode.node.paraPlan.para.localMergeScope = LOCAL_MERGE_DNODE_VNODE_TASKS;
+  firstProducerNode.node.paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_PRODUCER;
+  firstProducerNode.node.paraPlan.para.localMergeFunctionId = 61;
+  firstProducerNode.node.paraPlan.para.localMergeReducerId = 8;
+  SProjectPhysiNode secondProducerNode = firstProducerNode;
+
+  SSubplan consumerPlan = {};
+  consumerPlan.pNode = &consumerNode.node;
+  SSubplan firstProducerPlan = {};
+  firstProducerPlan.pNode = &firstProducerNode.node;
+  firstProducerPlan.execNode.nodeId = 11;
+  addEpIntoEpSet(&firstProducerPlan.execNode.epSet, "local-merge", 6030);
+  SSubplan secondProducerPlan = {};
+  secondProducerPlan.pNode = &secondProducerNode.node;
+  secondProducerPlan.execNode = firstProducerPlan.execNode;
+  secondProducerPlan.execNode.nodeId = 12;
+
+  SSchTask firstProducer = {};
+  firstProducer.clientId = 31;
+  firstProducer.taskId = 32;
+  firstProducer.seriesId = 33;
+  firstProducer.execId = -1;
+  firstProducer.plan = &firstProducerPlan;
+  taosInitRWLatch(&firstProducer.planLock);
+  SSchTask secondProducer = {};
+  secondProducer.clientId = 31;
+  secondProducer.taskId = 34;
+  secondProducer.seriesId = 33;
+  secondProducer.execId = -1;
+  secondProducer.plan = &secondProducerPlan;
+  taosInitRWLatch(&secondProducer.planLock);
+  SSchTask consumer = {};
+  consumer.clientId = 31;
+  consumer.taskId = 35;
+  consumer.plan = &consumerPlan;
+  consumer.children = taosArrayInit(2, POINTER_BYTES);
+  ASSERT_NE(nullptr, consumer.children);
+  SSchTask* firstProducerPtr = &firstProducer;
+  SSchTask* secondProducerPtr = &secondProducer;
+  ASSERT_NE(nullptr, taosArrayPush(consumer.children, &firstProducerPtr));
+  ASSERT_NE(nullptr, taosArrayPush(consumer.children, &secondProducerPtr));
+  taosInitRWLatch(&consumer.planLock);
+
+  SSchJob job = {};
+  job.queryId = 36;
+  job.refId = 37;
+  taosInitRWLatch(&job.localMergeFenceLock);
+  taosInitRWLatch(&job.localMergeContractLock);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schInstallLocalMergeRuntimeContracts(&job, &consumer));
+  // First producer has started its attempt (execId incremented and status EXEC), but its message
+  // has not been serialized yet. The contract must still identify that attempt as execId 0.
+  firstProducer.execId = 0;
+  firstProducer.status = JOB_TASK_STATUS_EXEC;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schInstallLocalMergeRuntimeContracts(&job, &consumer));
+  ASSERT_NE(nullptr, firstProducerPlan.pLocalMergeContract);
+  const auto* firstIdentity = static_cast<const SLocalMergeProducerIdentity*>(
+      taosArrayGet(firstProducerPlan.pLocalMergeContract->pProducerIds, 0));
+  ASSERT_NE(nullptr, firstIdentity);
+  EXPECT_EQ(firstProducer.taskId, firstIdentity->taskId);
+  EXPECT_EQ(0, firstIdentity->execId);
+
+  auto destroyContract = [](SSubplan& plan) {
+    if (plan.pLocalMergeContract != nullptr) {
+      taosArrayDestroy(plan.pLocalMergeContract->pProducerIds);
+      taosMemoryFree(plan.pLocalMergeContract);
+      plan.pLocalMergeContract = nullptr;
+    }
+  };
+  destroyContract(consumerPlan);
+  destroyContract(firstProducerPlan);
+  destroyContract(secondProducerPlan);
+  taosArrayDestroy(consumer.children);
+}
+
+
+int32_t releaseStaleLaunchJob(int64_t refId) { return TSDB_CODE_SUCCESS; }
+
+TEST(otherTest, staleQueuedLaunchLeavesContractLockUntouched) {
+#ifndef LINUX
+  GTEST_SKIP() << "Scheduler address stubs are supported by this Linux test";
+#endif
+  Stub stub;
+  stub.set(schReleaseJob, releaseStaleLaunchJob);
+
+  struct StaleLaunchCase {
+    uint64_t ctxSeries;
+    int32_t  ctxExec;
+    uint64_t ctxSeq;
+    uint64_t taskSeries;
+    int32_t  taskExec;
+    uint64_t taskSeq;
+    uint64_t jobSeries;
+  };
+  const StaleLaunchCase cases[] = {
+      {2, 0, 0, 1, 0, 0, 1},
+      {1, 7, 0, 1, 0, 0, 1},
+      {1, 0, 1, 1, 0, 0, 1},
+      {1, 0, 0, 1, 0, 0, 2},
+  };
+  constexpr int32_t kRwLatchWrite = 0x40000000;
+
+  for (const auto& c : cases) {
+    SSchJob job = {};
+    job.attr.type = JOB_TYPE_QUERY;
+    job.subJobId = -1;
+    job.refId = 37;
+    job.seriesId = c.jobSeries;
+    taosInitRWLatch(&job.localMergeContractLock);
+
+    SSchTask task = {};
+    task.seriesId = c.taskSeries;
+    task.execId = c.taskExec;
+    task.launchSequence = c.taskSeq;
+
+    taosWLockLatch(&job.localMergeContractLock);
+    ASSERT_EQ(kRwLatchWrite, atomic_load_32(&job.localMergeContractLock));
+
+    SSchTaskCtx* ctx = (SSchTaskCtx*)taosMemoryCalloc(1, sizeof(SSchTaskCtx));
+    ASSERT_NE(nullptr, ctx);
+    ctx->jobRid = job.refId;
+    ctx->subJobId = -1;
+    ctx->pTask = &task;
+    ctx->lockTask = false;
+    ctx->pParent = &job;
+    ctx->seriesId = c.ctxSeries;
+    ctx->execId = c.ctxExec;
+    ctx->launchSequence = c.ctxSeq;
+
+    EXPECT_EQ(TSDB_CODE_SUCCESS, schLaunchTaskImpl(ctx));
+    bool stillLocked = atomic_load_32(&job.localMergeContractLock) == kRwLatchWrite;
+    if (stillLocked) {
+      taosWUnLockLatch(&job.localMergeContractLock);
+    }
+    EXPECT_TRUE(stillLocked);
+  }
+}
+TEST(otherTest, fencesAllNodeLocalMergeMembersOnSameDnode) {
+  SProjectPhysiNode rootNode = {};
+  rootNode.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  rootNode.node.paraPlan.para.localMergeScope = LOCAL_MERGE_DNODE_VNODE_TASKS;
+  rootNode.node.paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_CONSUMER;
+  rootNode.node.paraPlan.para.localMergeFunctionId = 51;
+
+  SProjectPhysiNode firstProducerNode = rootNode;
+  firstProducerNode.node.paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_PRODUCER;
+  SProjectPhysiNode secondProducerNode = firstProducerNode;
+
+  SSubplan rootPlan = {};
+  rootPlan.pNode = &rootNode.node;
+  rootPlan.execNode.nodeId = 2;
+  addEpIntoEpSet(&rootPlan.execNode.epSet, "local-merge", 6030);
+  SSubplan firstProducerPlan = {};
+  firstProducerPlan.pNode = &firstProducerNode.node;
+  firstProducerPlan.execNode = rootPlan.execNode;
+  SSubplan secondProducerPlan = {};
+  secondProducerPlan.pNode = &secondProducerNode.node;
+  secondProducerPlan.execNode = rootPlan.execNode;
+  secondProducerPlan.execNode.nodeId = 3;
+
+  SSchTask root = {.taskId = 201, .plan = &rootPlan};
+  SSchTask firstProducer = {.taskId = 202, .plan = &firstProducerPlan};
+  SSchTask secondProducer = {.taskId = 203, .plan = &secondProducerPlan};
+  SSchTask* tasks[] = {&root, &firstProducer, &secondProducer};
+  for (SSchTask* pTask : tasks) {
+    pTask->execNodes = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_ENTRY_LOCK);
+    ASSERT_NE(nullptr, pTask->execNodes);
+    SSchNodeInfo node = {.addr = pTask->plan->execNode, .handle = pTask};
+    int32_t execId = 0;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, taosHashPut(pTask->execNodes, &execId, sizeof(execId), &node, sizeof(node)));
+  }
+
+  SSchJob job = {};
+  job.taskList = taosHashInit(3, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT), false, HASH_ENTRY_LOCK);
+  ASSERT_NE(nullptr, job.taskList);
+  taosInitRWLatch(&job.localMergeFenceLock);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tsem_init(&job.localMergeFenceSem, 0, 0));
+  for (SSchTask* pTask : tasks) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              taosHashPut(job.taskList, &pTask->taskId, sizeof(pTask->taskId), &pTask, sizeof(pTask)));
+  }
+
+  schtFenceNotifyCount = 0;
+  schtFenceNotifiedRoot = false;
+  schtFenceNotifiedFirstProducer = false;
+  schtFenceNotifiedSecondProducer = false;
+  Stub notifyStub;
+  notifyStub.set(schNotifyTaskOnExecNode, schtAckLocalMergeFence);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schFenceLocalMergeTask(&job, &root));
+  EXPECT_EQ(3, schtFenceNotifyCount);
+  EXPECT_TRUE(schtFenceNotifiedRoot);
+  EXPECT_TRUE(schtFenceNotifiedFirstProducer);
+  EXPECT_TRUE(schtFenceNotifiedSecondProducer);
+
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tsem_destroy(&job.localMergeFenceSem));
+  taosHashCleanup(job.taskList);
+  for (SSchTask* pTask : tasks) {
+    taosHashCleanup(pTask->execNodes);
+  }
+}
+
+TEST(otherTest, aggregatesLocalMergeFenceAcknowledgements) {
+  SSchJob failed = {};
+  taosInitRWLatch(&failed.localMergeFenceLock);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tsem_init(&failed.localMergeFenceSem, 0, 0));
+  failed.localMergeFenceActive = true;
+  failed.localMergeFenceGeneration = 7;
+  failed.localMergeFencePending = 2;
+  failed.localMergeFenceCode = TSDB_CODE_SUCCESS;
+
+  schRecordLocalMergeFenceAck(&failed, 6, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(2, failed.localMergeFencePending);
+  schRecordLocalMergeFenceAck(&failed, 7, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(1, failed.localMergeFencePending);
+  schRecordLocalMergeFenceAck(&failed, 7, TSDB_CODE_QRY_TASK_STATUS_ERROR);
+  EXPECT_EQ(0, failed.localMergeFencePending);
+  EXPECT_TRUE(failed.localMergeFenceActive);
+  EXPECT_EQ(TSDB_CODE_QRY_TASK_STATUS_ERROR, failed.localMergeFenceCode);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tsem_timewait(&failed.localMergeFenceSem, 100));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tsem_destroy(&failed.localMergeFenceSem));
+
+  SSchJob succeeded = {};
+  taosInitRWLatch(&succeeded.localMergeFenceLock);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tsem_init(&succeeded.localMergeFenceSem, 0, 0));
+  succeeded.localMergeFenceActive = true;
+  succeeded.localMergeFenceGeneration = 8;
+  succeeded.localMergeFencePending = 2;
+  succeeded.localMergeFenceCode = TSDB_CODE_SUCCESS;
+
+  schRecordLocalMergeFenceAck(&succeeded, 8, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(1, succeeded.localMergeFencePending);
+  EXPECT_TRUE(succeeded.localMergeFenceActive);
+  schRecordLocalMergeFenceAck(&succeeded, 8, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(0, succeeded.localMergeFencePending);
+  EXPECT_FALSE(succeeded.localMergeFenceActive);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, succeeded.localMergeFenceCode);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tsem_timewait(&succeeded.localMergeFenceSem, 100));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tsem_destroy(&succeeded.localMergeFenceSem));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Locality of an in-process block exchange
+// ---------------------------------------------------------------------------------------------
+//
+// A plan that carries a local block exchange puts the consumer on the producer's execution node
+// so the blocks can travel as pointers. These tests pin down what that pinning accepts and what it
+// rejects, and that a rejection is reported as a locality loss rather than as a generic error a
+// caller might retry on.
+
+namespace {
+
+SQueryNodeAddr schtMakeAddr(const char* fqdn, uint16_t port, int32_t nodeId) {
+  SQueryNodeAddr addr = {};
+  addr.nodeId = nodeId;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, addEpIntoEpSet(&addr.epSet, fqdn, port));
+  return addr;
+}
+
+}  // namespace
+
+TEST(otherTest, blockHandoffPinsTheConsumerToTheProducersProcess) {
+  SSchJob   job = {};
+  SSubplan  plan = {};
+  SSchTask  consumer = {};
+  consumer.plan = &plan;
+  taosInitRWLatch(&consumer.planLock);
+
+  const SQueryNodeAddr producer = schtMakeAddr("dnode-a", 6030, 7);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schPinConsumerToProducer(&job, &consumer, &producer));
+
+  EXPECT_EQ(producer.nodeId, plan.execNode.nodeId);
+  EXPECT_STREQ(SCH_GET_CUR_EP(&producer)->fqdn, SCH_GET_CUR_EP(&plan.execNode)->fqdn);
+  EXPECT_EQ(SCH_GET_CUR_EP(&producer)->port, SCH_GET_CUR_EP(&plan.execNode)->port);
+}
+
+TEST(otherTest, blockHandoffAcceptsAProducerInAnotherVnodeOfTheSameProcess) {
+  SSchJob  job = {};
+  SSubplan plan = {};
+  // The consumer was pinned to vgroup 7; this producer runs in vgroup 9 of the same taosd. A
+  // handoff needs one process, not one vnode, so this is not a conflict.
+  plan.execNode = schtMakeAddr("dnode-a", 6030, 7);
+
+  SSchTask consumer = {};
+  consumer.plan = &plan;
+  taosInitRWLatch(&consumer.planLock);
+
+  const SQueryNodeAddr producer = schtMakeAddr("dnode-a", 6030, 9);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, schPinConsumerToProducer(&job, &consumer, &producer));
+  EXPECT_EQ(7, plan.execNode.nodeId);
+}
+
+TEST(otherTest, blockHandoffFailsWhenTheProducerRunsInAnotherProcess) {
+  SSchJob  job = {};
+  SSubplan plan = {};
+  plan.execNode = schtMakeAddr("dnode-a", 6030, 7);
+
+  SSchTask consumer = {};
+  consumer.plan = &plan;
+  consumer.taskId = 41;
+  taosInitRWLatch(&consumer.planLock);
+
+  // Different host, and the same host on a different port: both are a different taosd.
+  const SQueryNodeAddr producers[] = {schtMakeAddr("dnode-b", 6030, 7), schtMakeAddr("dnode-a", 6031, 7)};
+  for (const SQueryNodeAddr& producer : producers) {
+    EXPECT_EQ(TSDB_CODE_QRY_BLOCK_HANDOFF_LOCALITY_LOST, schPinConsumerToProducer(&job, &consumer, &producer))
+        << SCH_GET_CUR_EP(&producer)->fqdn << ":" << SCH_GET_CUR_EP(&producer)->port;
+    // The failed pin must leave the consumer where it was, so a retry can still succeed.
+    EXPECT_EQ(7, plan.execNode.nodeId);
+    EXPECT_STREQ("dnode-a", SCH_GET_CUR_EP(&plan.execNode)->fqdn);
+    EXPECT_EQ(6030, SCH_GET_CUR_EP(&plan.execNode)->port);
+  }
+}
+
+TEST(otherTest, blockHandoffReportsALocalityLossInsteadOfAProducerLessAddress) {
+  SSchJob  job = {};
+  SSubplan plan = {};
+  SSchTask consumer = {};
+  consumer.plan = &plan;
+  taosInitRWLatch(&consumer.planLock);
+
+  // No address at all: there is nothing to pin to, which is still a locality loss rather than a
+  // success that would leave the consumer unpinned and the exchange non-local.
+  EXPECT_EQ(TSDB_CODE_QRY_BLOCK_HANDOFF_LOCALITY_LOST, schPinConsumerToProducer(&job, &consumer, nullptr));
+  EXPECT_EQ(0, plan.execNode.epSet.numOfEps);
+}
+
 TEST(otherTest, templateTargetsValidateAndBuildTaskRelations) {
   auto* job = static_cast<SSchJob*>(taosMemoryCalloc(1, sizeof(SSchJob)));
   ASSERT_NE(nullptr, job);
@@ -1691,6 +2567,21 @@ TEST(otherTest, taskRetryConfig) {
   schMgmt.cfg.schPolicy = originalSchPolicy;
 }
 
+TEST(otherTest, retriesMetadataMismatchFromPreprocessSnapshot) {
+  SSchJob   job = {};
+  SSchTask  task = {};
+  SSchLevel level = {};
+  bool      needRetry = false;
+
+  task.level = &level;
+  task.lastMsgType = TDMT_SCH_QUERY;
+  task.maxRetryTimes = 1;
+  task.maxExecTimes = 2;
+  EXPECT_EQ(TSDB_CODE_SUCCESS,
+            schTaskCheckSetRetry(&job, &task, TSDB_CODE_CTG_VG_META_MISMATCH, &needRetry));
+  EXPECT_TRUE(needRetry);
+}
+
 TEST(otherTest, branch) {
   SSchJob job = {0};
   SSchTask task = {0};
@@ -1711,11 +2602,11 @@ TEST(otherTest, branch) {
   task.lastMsgType = TDMT_SCH_QUERY_RSP - 1;
   schValidateRspMsgType(&job, &task, TDMT_SCH_QUERY_RSP);
 
-  schProcessFetchRsp(&job, &task, NULL, -1);
-  schProcessFetchRsp(&job, &task, NULL, 0);
+  schProcessFetchRsp(&job, &task, NULL, -1, 0, 0);
+  schProcessFetchRsp(&job, &task, NULL, 0, 0, 0);
 
   job.fetchRes = (void*)0x1;
-  schProcessFetchRsp(&job, &task, (char*)taosMemoryMalloc(0), 0);
+  schProcessFetchRsp(&job, &task, (char*)taosMemoryMalloc(0), 0, 0, 0);
   job.fetchRes = NULL;
 
   SDataBuf databuf = {0};
@@ -2840,6 +3731,11 @@ void recordSubqueryCompletion(SSchJob* job, int32_t op) {
 class SubquerySchedulingTest : public testing::Test {
  protected:
   void SetUp() override {
+    // A real job is built by schInitJob(), which initializes these two mutexes; this fixture owns
+    // the job object directly and exercises the fetch entry, so initialize them the same way.
+    ASSERT_EQ(0, taosThreadMutexInit(&parent.fetchBeginLock, NULL));
+    ASSERT_EQ(0, taosThreadMutexInit(&parent.fetchDeliverLock, NULL));
+    ASSERT_EQ(0, taosThreadCondInit(&parent.fetchDeliverCond, NULL));
     subqueryLaunches.clear();
     subqueryDrops.clear();
     subqueryAsyncWork.clear();
@@ -2985,6 +3881,9 @@ class SubquerySchedulingTest : public testing::Test {
     nodesDestroyNode(reinterpret_cast<SNode*>(parent.pDag));
     schMgmt.cfg.maxNodeTableNum = savedQuota;
     subqueryParent = nullptr;
+    (void)taosThreadMutexDestroy(&parent.fetchBeginLock);
+    (void)taosThreadMutexDestroy(&parent.fetchDeliverLock);
+    (void)taosThreadCondDestroy(&parent.fetchDeliverCond);
   }
 
   Stub stub;
@@ -3189,10 +4088,14 @@ TEST_F(SubquerySchedulingTest, firstFetchRetriesPublishedRootScanAndLaterFetchDo
   std::vector<int32_t> results;
   SSchedulerReq req = {};
   req.cbParam = &results;
-  req.fetchFp = +[](void* data, void* param, int32_t code) {
+  req.fetchFp = +[](void* data, void* param, int32_t code, int8_t rpcOwned) {
     auto* rows = static_cast<SRetrieveTableRsp*>(data);
     static_cast<std::vector<int32_t>*>(param)->push_back(code ? code : static_cast<int32_t>(be64toh(rows->numOfRows)));
-    taosMemoryFree(data);
+    if (rpcOwned) {
+      rpcFreeCont(data);
+    } else {
+      taosMemoryFree(data);
+    }
   };
   auto deliver = [&](SDataBuf& response, int32_t code) {
     SSchTaskCallbackParam param = {};
@@ -3253,14 +4156,151 @@ TEST_F(SubquerySchedulingTest, fetchDispatchFailureCompletesPendingRequest) {
   std::vector<int32_t> errors;
   SSchedulerReq req = {};
   req.cbParam = &errors;
-  req.fetchFp = +[](void* data, void* param, int32_t code) {
+  req.fetchFp = +[](void* data, void* param, int32_t code, int8_t rpcOwned) {
     static_cast<std::vector<int32_t>*>(param)->push_back(code);
-    taosMemoryFree(data);
+    if (rpcOwned) {
+      rpcFreeCont(data);
+    } else {
+      taosMemoryFree(data);
+    }
   };
   EXPECT_EQ(schedulerFetchRows(parent.refId, &req), TSDB_CODE_RPC_BROKEN_LINK);
   EXPECT_EQ(errors, (std::vector<int32_t>{TSDB_CODE_RPC_BROKEN_LINK}));
   EXPECT_EQ(parent.opStatus.op, SCH_OP_NULL);
   EXPECT_EQ(parent.seriesId, 1);
+}
+
+TEST_F(SubquerySchedulingTest, windowedFetchDispatchFailureReleasesSourceInFlight) {
+  SPhysiNode scan = {};
+  ASSERT_NO_FATAL_FAILURE(publishRootScanForFetch(scan));
+  ASSERT_EQ(schRegisterFetchSource(&parent, parent.fetchTask), 0);
+  ASSERT_NE(parent.pFetchSources, nullptr);
+  ASSERT_EQ(taosArrayGetSize(parent.pFetchSources), 1);
+  auto* source = static_cast<SQWFetchSource*>(taosArrayGet(parent.pFetchSources, 0));
+  ASSERT_NE(source, nullptr);
+  EXPECT_EQ(source->inFlight, 0);
+
+  stub.set(schBuildAndSendMsg, +[](SSchJob*, SSchTask* task, SQueryNodeAddr*, int32_t type, void*) -> int32_t {
+    task->lastMsgType = type;
+    return TSDB_CODE_OUT_OF_MEMORY;
+  });
+
+  std::vector<int32_t> errors;
+  SSchedulerReq req = {};
+  req.cbParam = &errors;
+  req.fetchFp = +[](void* data, void* param, int32_t code, int8_t rpcOwned) {
+    static_cast<std::vector<int32_t>*>(param)->push_back(code);
+    if (rpcOwned) {
+      rpcFreeCont(data);
+    } else {
+      taosMemoryFree(data);
+    }
+  };
+  EXPECT_EQ(schedulerFetchRows(parent.refId, &req), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(errors, (std::vector<int32_t>{TSDB_CODE_OUT_OF_MEMORY}));
+  EXPECT_EQ(source->inFlight, 0);
+  EXPECT_EQ(parent.fetchPendingSourceIdx, -1);
+  EXPECT_EQ(parent.opStatus.op, SCH_OP_NULL);
+
+  taosArrayDestroy(parent.pFetchSources);
+  parent.pFetchSources = nullptr;
+}
+
+namespace {
+struct FetchBeginDeadlockProbe {
+  SSchJob*           job = nullptr;
+  std::atomic<bool>  tokenHeld{false};
+  std::atomic<bool>  requestProbe{false};
+  std::atomic<bool>  probeStarted{false};
+  std::atomic<bool>  beginAcquired{false};
+  std::atomic<bool>  timedOut{false};
+};
+
+FetchBeginDeadlockProbe* gFetchBeginDeadlockProbe = nullptr;
+
+int32_t failFetchSendWithDeliveryTokenProbe(SSchJob*, SSchTask* task, SQueryNodeAddr*, int32_t type, void*) {
+  task->lastMsgType = type;
+  auto* probe = gFetchBeginDeadlockProbe;
+  if (probe != nullptr) {
+    probe->requestProbe.store(true);
+    while (!probe->probeStarted.load()) {
+      std::this_thread::yield();
+    }
+  }
+  return TSDB_CODE_RPC_BROKEN_LINK;
+}
+}  // namespace
+
+TEST_F(SubquerySchedulingTest, fetchDispatchFailureReleasesBeginLockBeforeWaitingForDelivery) {
+  SPhysiNode scan = {};
+  ASSERT_NO_FATAL_FAILURE(publishRootScanForFetch(scan));
+
+  FetchBeginDeadlockProbe probe;
+  probe.job = &parent;
+  gFetchBeginDeadlockProbe = &probe;
+  stub.set(schBuildAndSendMsg, failFetchSendWithDeliveryTokenProbe);
+
+  std::thread responder([&probe]() {
+    auto* job = probe.job;
+    const int64_t self = taosGetSelfPthreadId();
+    (void)taosThreadMutexLock(&job->fetchDeliverLock);
+    job->fetchDeliverOwner = self;
+    job->fetchDeliverDepth = 1;
+    (void)taosThreadMutexUnlock(&job->fetchDeliverLock);
+    probe.tokenHeld.store(true);
+    while (!probe.requestProbe.load()) {
+      std::this_thread::yield();
+    }
+    probe.probeStarted.store(true);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool acquired = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (taosThreadMutexTryLock(&job->fetchBeginLock) == 0) {
+        (void)taosThreadMutexUnlock(&job->fetchBeginLock);
+        acquired = true;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    probe.beginAcquired.store(acquired);
+    probe.timedOut.store(!acquired);
+    (void)taosThreadMutexLock(&job->fetchDeliverLock);
+    if (job->fetchDeliverDepth > 0) {
+      --job->fetchDeliverDepth;
+    }
+    if (job->fetchDeliverDepth == 0) {
+      job->fetchDeliverOwner = 0;
+      if (job->fetchDeliverWaiters > 0) {
+        (void)taosThreadCondBroadcast(&job->fetchDeliverCond);
+      }
+    }
+    (void)taosThreadMutexUnlock(&job->fetchDeliverLock);
+  });
+
+  while (!probe.tokenHeld.load()) {
+    std::this_thread::yield();
+  }
+
+  std::vector<int32_t> errors;
+  SSchedulerReq req = {};
+  req.cbParam = &errors;
+  req.fetchFp = +[](void* data, void* param, int32_t code, int8_t rpcOwned) {
+    static_cast<std::vector<int32_t>*>(param)->push_back(code);
+    if (rpcOwned) {
+      rpcFreeCont(data);
+    } else {
+      taosMemoryFree(data);
+    }
+  };
+  int32_t fetchCode = schedulerFetchRows(parent.refId, &req);
+  responder.join();
+  gFetchBeginDeadlockProbe = nullptr;
+
+  EXPECT_EQ(fetchCode, TSDB_CODE_RPC_BROKEN_LINK);
+  EXPECT_FALSE(probe.timedOut.load());
+  EXPECT_TRUE(probe.beginAcquired.load());
+  EXPECT_EQ(errors, (std::vector<int32_t>{TSDB_CODE_RPC_BROKEN_LINK}));
+  EXPECT_EQ(parent.opStatus.op, SCH_OP_NULL);
 }
 
 TEST_F(SubquerySchedulingTest, lateExchangeInputCannotEnterResetParent) {
@@ -4119,4 +5159,150 @@ TEST(correlationTest, joinRetryReenrollsRunningTasksForResultCleanup) {
     taosArrayDestroy(task.profile.execTime);
   }
   retryCleanupJob = nullptr;
+}
+
+namespace {
+struct FetchCallbackDropState {
+  SSchJob* job;
+  int32_t  delivered;
+  int32_t  failed;
+  int32_t  failedCode;
+};
+
+void onWindowedFetchDelivered(void* data, void* param, int32_t code, int8_t rpcOwned) {
+  auto* state = static_cast<FetchCallbackDropState*>(param);
+  ++state->delivered;
+  (void)schProcessOnJobFailure(state->job, TSDB_CODE_TSC_QUERY_KILLED);
+}
+
+void onWindowedFetchFailed(void* data, void* param, int32_t code, int8_t rpcOwned) {
+  auto* state = static_cast<FetchCallbackDropState*>(param);
+  ++state->failed;
+  state->failedCode = code;
+}
+}  // namespace
+
+TEST(schedulerTest, windowedFetchCallbackCanDropJobWithoutSelfDeadlock) {
+#ifndef LINUX
+  GTEST_SKIP() << "This scheduler fetch delivery test runs only on Linux";
+#endif
+  for (bool ordered : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "ordered=" << ordered);
+    FetchCallbackDropState state = {};
+    SSchJob                job = {};
+    ASSERT_EQ(0, taosThreadMutexInit(&job.fetchBeginLock, NULL));
+    ASSERT_EQ(0, taosThreadMutexInit(&job.fetchDeliverLock, NULL));
+    ASSERT_EQ(0, taosThreadCondInit(&job.fetchDeliverCond, NULL));
+    state.job = &job;
+    job.subJobId = -1;
+    job.attr.keepResultOrder = ordered;
+    job.opStatus.op = SCH_OP_FETCH;
+    job.pFetchWaits = taosArrayInit(2, sizeof(SQWFetchWait));
+    ASSERT_NE(nullptr, job.pFetchWaits);
+
+    SQWFetchWait current = {};
+    current.fetchFp = onWindowedFetchDelivered;
+    current.cbParam = &state;
+    current.reqId = 7;
+    current.sourceIdx = -1;
+    SQWFetchWait pending = {};
+    pending.fetchFp = onWindowedFetchFailed;
+    pending.cbParam = &state;
+    pending.reqId = 8;
+    pending.sourceIdx = -1;
+    ASSERT_NE(nullptr, taosArrayPush(job.pFetchWaits, &current));
+    ASSERT_NE(nullptr, taosArrayPush(job.pFetchWaits, &pending));
+
+    ASSERT_EQ(0, schHandleWindowedFetchRsp(&job, nullptr, nullptr, 0, 7, 0));
+    EXPECT_EQ(1, state.delivered);
+    EXPECT_EQ(1, state.failed);
+    EXPECT_EQ(TSDB_CODE_TSC_QUERY_KILLED, state.failedCode);
+    EXPECT_EQ(nullptr, job.pFetchWaits);
+    EXPECT_EQ(0, job.fetchDeliverDepth);
+    EXPECT_EQ(0, job.fetchDeliverOwner);
+    EXPECT_EQ(SCH_OP_NULL, atomic_load_32(&job.opStatus.op));
+
+    if (job.pFetchWaits != nullptr) {
+      taosArrayDestroy(job.pFetchWaits);
+    }
+    (void)taosThreadMutexDestroy(&job.fetchBeginLock);
+    (void)taosThreadMutexDestroy(&job.fetchDeliverLock);
+    (void)taosThreadCondDestroy(&job.fetchDeliverCond);
+  }
+}
+
+namespace {
+struct PumpFailureState {
+  int32_t calls = 0;
+  int32_t code = 0;
+};
+
+void onPumpFailureFetch(void* data, void* param, int32_t code, int8_t rpcOwned) {
+  auto* state = static_cast<PumpFailureState*>(param);
+  ++state->calls;
+  state->code = code;
+  EXPECT_EQ(data, nullptr);
+  (void)rpcOwned;
+}
+}  // namespace
+
+TEST(schedulerTest, queuedFetchPumpFailureFailsEveryAcceptedWait) {
+#ifndef LINUX
+  GTEST_SKIP() << "This scheduler fetch delivery test runs only on Linux";
+#endif
+  for (bool ordered : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "ordered=" << ordered);
+    PumpFailureState state = {};
+    SSchJob          job = {};
+    SSchTask         task = {};
+    ASSERT_EQ(0, taosThreadMutexInit(&job.fetchBeginLock, NULL));
+    ASSERT_EQ(0, taosThreadMutexInit(&job.fetchDeliverLock, NULL));
+    ASSERT_EQ(0, taosThreadCondInit(&job.fetchDeliverCond, NULL));
+    job.subJobId = -1;
+    job.attr.type = JOB_TYPE_QUERY;
+    job.attr.paraExecution = true;
+    job.attr.keepResultOrder = ordered;
+    job.opStatus.op = SCH_OP_FETCH;
+    job.pFetchWaits = taosArrayInit(2, sizeof(SQWFetchWait));
+    job.pFetchSources = taosArrayInit(1, sizeof(SQWFetchSource));
+    ASSERT_NE(nullptr, job.pFetchWaits);
+    ASSERT_NE(nullptr, job.pFetchSources);
+    SQWFetchSource source = {.pTask = &task, .inFlight = 1, .open = true};
+    ASSERT_NE(nullptr, taosArrayPush(job.pFetchSources, &source));
+
+    SQWFetchWait matched = {};
+    matched.fetchFp = onPumpFailureFetch;
+    matched.cbParam = &state;
+    matched.reqId = 7;
+    matched.sourceIdx = 0;
+    SQWFetchWait queued = {};
+    queued.fetchFp = onPumpFailureFetch;
+    queued.cbParam = &state;
+    queued.reqId = 0;
+    queued.sourceIdx = -1;
+    ASSERT_NE(nullptr, taosArrayPush(job.pFetchWaits, &matched));
+    ASSERT_NE(nullptr, taosArrayPush(job.pFetchWaits, &queued));
+
+    Stub stub;
+    stub.set(schLaunchFetchTask, +[](SSchJob*) -> int32_t { return TSDB_CODE_OUT_OF_MEMORY; });
+    auto* rsp = static_cast<SRetrieveTableRsp*>(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)));
+    ASSERT_NE(rsp, nullptr);
+    rsp->numOfRows = htobe64(1);
+
+    EXPECT_EQ(schHandleWindowedFetchRsp(&job, nullptr, rsp, 0, 7, 0), TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_EQ(state.calls, 2);
+    EXPECT_EQ(state.code, TSDB_CODE_OUT_OF_MEMORY);
+    EXPECT_EQ(job.pFetchWaits, nullptr);
+    EXPECT_EQ(atomic_load_32(&job.opStatus.op), SCH_OP_NULL);
+    EXPECT_EQ(job.fetchDeliverDepth, 0);
+    EXPECT_EQ(job.fetchDeliverOwner, 0);
+
+    if (job.pFetchWaits != nullptr) {
+      taosArrayDestroy(job.pFetchWaits);
+    }
+    taosArrayDestroy(job.pFetchSources);
+    (void)taosThreadMutexDestroy(&job.fetchBeginLock);
+    (void)taosThreadMutexDestroy(&job.fetchDeliverLock);
+    (void)taosThreadCondDestroy(&job.fetchDeliverCond);
+  }
 }
