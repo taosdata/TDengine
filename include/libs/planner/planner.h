@@ -56,8 +56,29 @@ typedef struct SPlanStreamContext {
 
 typedef struct SJoinPropsStore SJoinPropsStore;
 
+/*
+ * The column-range sample the client obtained together with the table metadata. It is the
+ * observed [min, max] and distinct count of the statement's single group/partition key column;
+ * the planner uses it to choose the value-range, hash, or two-phase shape. A valid range is
+ * injected into the plan as the routing boundaries, so every producer uses the same shard set.
+ */
+typedef struct SSampleColumnRange {
+  bool    requested;  // the client asked the catalog for this sample
+  bool    valid;      // the sample carried an observed domain
+  int8_t  type;
+  int64_t lo;
+  int64_t hi;
+  int64_t rows;
+  int64_t distinct;
+  char    colName[TSDB_COL_NAME_LEN];
+} SSampleColumnRange;
+
 typedef struct SPlanContext {
   uint64_t    queryId;
+  uint64_t    costSignature;  // normalized SQL hash; key for same-process calibration
+  uint64_t    planFingerprint;  // logical plan shape hash (op types, edges, output widths)
+  uint64_t    dataEpoch;         // catalog epoch / block version of the metadata used to plan
+  const char* pSql;           // borrowed original SQL, set by the client for calibration
   int32_t     acctId;
   int32_t     groupId;
   SEpSet      mgmtEpSet;
@@ -66,10 +87,15 @@ typedef struct SPlanContext {
   bool        rSmaQuery;
   bool        showRewrite;
   int8_t      xnodeDsnOutputMode;
+  int32_t     daysPerFile;  // db duration in minutes; FILE_SET shards align to these file windows
   bool        isView;
   bool        isAudit;
   bool        hasScan;
   bool        splitScan;
+  // Planner-set: this query runs the parallel-execution analysis (auto-enable or an effective
+  // PARA_CONTROL hint). Shared by the split and fetch stages; false means every stage must keep
+  // the serial implementation. See qCreateQueryPlan.
+  bool        paraExecution;
   bool        forceNoMergeDataBlock;
   int32_t     sysScanFlag;
   char*       pMsg;
@@ -96,6 +122,7 @@ typedef struct SPlanContext {
   int64_t            userId;
   SExtSourceCapability* pExtCapability;
   SExtCapSessionOverlay* pExtSessionOverlay;
+  const SSampleColumnRange* pSampleRange;  // optional; borrowed, NULL when the client did not sample
   int32_t*              pExtPushdownAttempt;
   SJoinPropsStore*      pJoinPropsStore;
   void*              pSubqueryState;  // shared planner-only subquery registry for one qCreateQueryPlan run
@@ -134,6 +161,15 @@ int32_t qValidateWindowJoinOffsets(const SPlanContext* pCxt,
 // @groupId id of a group of datasource subplans of this @pSubplan
 // @pSource one execution location of this group of datasource subplans
 int32_t qSetSubplanExecutionNode(SSubplan* pSubplan, int32_t groupId, SDownstreamSourceNode* pSource);
+
+/* Rebuild the subplan's data sink for a server-selected output mode. */
+int32_t planRebuildParaSink(SSubplan* pSubplan, EOutputShardMode mode);
+
+// Replace the runtime routes belonging to one producer while retaining every
+// static route and every route installed by other producers. pSources contains
+// SDownstreamSourceNode values and is copied by this call.
+int32_t qReplaceSubplanExecutionNodeForTask(SSubplan* pSubplan, int32_t groupId, uint64_t clientId, uint64_t taskId,
+                                            const SArray* pSources, bool* pReplaced);
 int32_t qContinuePlanPostQuery(void *pPostPlan);
 
 /** Annotate Runner input reuse before child references are rewritten; Readers are borrowed and read-only. */

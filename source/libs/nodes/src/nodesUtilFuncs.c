@@ -70,6 +70,64 @@ static threadlocal bool g_nodesTestCollectColumnsHashFailOnce = false;
 static threadlocal int64_t g_nodesTestLiveAllocations = 0;
 #endif
 
+int32_t nodesGetLocalSubplanNum(const SQueryPlan* pPlan, int32_t* pNum) {
+  if (NULL == pPlan || NULL == pNum) {
+    return TSDB_CODE_PLAN_INTERNAL_ERROR;
+  }
+
+  int64_t      num = 0;
+  const SNode* pLevel = NULL;
+  FOREACH(pLevel, pPlan->pSubplans) {
+    if (QUERY_NODE_NODE_LIST != nodeType(pLevel)) {
+      nodesError("invalid subplan level node type %d, queryId:%" PRIu64, nodeType(pLevel), pPlan->queryId);
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+
+    const SNode* pSubplan = NULL;
+    FOREACH(pSubplan, ((const SNodeListNode*)pLevel)->pNodeList) {
+      if (QUERY_NODE_PHYSICAL_SUBPLAN != nodeType(pSubplan)) {
+        nodesError("invalid subplan node type %d, queryId:%" PRIu64, nodeType(pSubplan), pPlan->queryId);
+        return TSDB_CODE_PLAN_INTERNAL_ERROR;
+      }
+      if (num >= INT32_MAX) {
+        nodesError("too many local subplans, queryId:%" PRIu64, pPlan->queryId);
+        return TSDB_CODE_PLAN_INTERNAL_ERROR;
+      }
+      ++num;
+    }
+  }
+
+  *pNum = (int32_t)num;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t nodesGetTotalSubplanNum(const SQueryPlan* pPlan, int32_t* pNum) {
+  int32_t code = nodesGetLocalSubplanNum(pPlan, pNum);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+
+  int64_t      num = *pNum;
+  const SNode* pChild = NULL;
+  FOREACH(pChild, pPlan->pChildren) {
+    if (QUERY_NODE_PHYSICAL_PLAN != nodeType(pChild)) {
+      nodesError("invalid child query plan node type %d, queryId:%" PRIu64, nodeType(pChild), pPlan->queryId);
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+
+    int32_t childNum = ((const SQueryPlan*)pChild)->numOfSubplans;
+    if (childNum < 0 || num > INT32_MAX - childNum) {
+      nodesError("invalid total subplan number, queryId:%" PRIu64 ", childSubplans:%d", pPlan->queryId,
+                 childNum);
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+    num += childNum;
+  }
+
+  *pNum = (int32_t)num;
+  return TSDB_CODE_SUCCESS;
+}
+
 bool nodesIsValidPhysiJoin(ENodeType type, int32_t joinType, int32_t subType) {
   if ((QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN != type && QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN != type &&
        QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN != type) ||
@@ -79,7 +137,11 @@ bool nodesIsValidPhysiJoin(ENodeType type, int32_t joinType, int32_t subType) {
   }
   switch (joinType) {
     case JOIN_TYPE_INNER:
-      return JOIN_STYPE_NONE == subType;
+      /* A null-rejecting post-join filter rewrites a LEFT ASOF to INNER; the ASOF match
+       * itself is merge-only and does not depend on the join type. */
+      return JOIN_STYPE_NONE == subType ||
+             (QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN == type &&
+              (JOIN_STYPE_ASOF == subType || JOIN_STYPE_WIN == subType));
     case JOIN_TYPE_FULL:
       return JOIN_STYPE_OUTER == subType;
     case JOIN_TYPE_LEFT:
@@ -207,6 +269,182 @@ int32_t nodesBuildPlanExportView(const SQueryPlan* plan, SPlanExportView* view) 
 _return:
   taosHashCleanup(byPlan);
   return code;
+}
+
+/*
+ * The one place that answers "may this physical operator hand its output blocks over by
+ * ownership transfer?".
+ *
+ * A node is listed here only when its executor constructor registers the output-block fields its
+ * getNextFn hands out (optrRegisterResField) or installs a bespoke refill hook
+ * (setOperatorRefillResultFn). The two must move together: the planner uses this table to decide
+ * whether to write BLOCK_HANDOFF_TRANSFER, and the executor fails the query when a TRANSFER node
+ * turns out to have no refill hook. There is no fallback -- a missing implementation is an
+ * error, not a silent copy.
+ *
+ * Deliberately absent:
+ *   - sinks and control nodes (DISPATCH / INSERT / QUERY_INSERT / DELETE / DYN_QUERY_CTRL):
+ *     they never return a block, so there is nothing to hand over;
+ *   - operators whose result block belongs to a child or to an external component and is
+ *     therefore not theirs to transfer (DISTINCT_FILTER pass-through, GROUP_CACHE, MERGE_JOIN,
+ *     ROWSET_SOURCE, FEDERATED_SCAN);
+ *   - the external-window family (HASH_EXTERNAL / MERGE_ALIGNED_EXTERNAL):
+ *     a scalar external window returns blocks popped from pOutputBlocks, which the window owns
+ *     and recycles through pLastBlkNode, so the pointer that reaches getNext is not a per-operator
+ *     output field and needs a bespoke refill hook;
+ *   - TABLE_SEQ_SCAN: no constructor path creates it (its factory has no callers), so there is
+ *     nothing that could implement a refill hook;
+ *   - every stream-only operator (STREAM_SCAN, STREAM_INSERT, EXCHANGE): stream tasks are forced
+ *     to COPY by the planner and rejected by the executor, so they must never appear here.
+ */
+bool qNodeSupportsBlockHandoff(ENodeType type) {
+  switch (type) {
+    // scans
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN_BY_TYPE:
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_REF_SOURCE:
+    // projection and aggregation
+    case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_AGG:
+    case QUERY_NODE_PHYSICAL_PLAN_PARTITION:
+    // window operators
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_SESSION:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_STATE:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_EVENT:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_COUNT:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ANOMALY:
+    case QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_INDEF_ROWS_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_INTERP_FUNC:
+    // merge / sort / join / fill
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE:
+    case QUERY_NODE_PHYSICAL_PLAN_SORT:
+    case QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_FILL:
+    // function operators
+    case QUERY_NODE_PHYSICAL_PLAN_FORECAST_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_ANALYSIS_FUNC:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int32_t qPlanValidateBlockHandoffNode(const SPhysiNode* pNode, const SSubplan* pSub) {
+  if (pNode == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pNode->blockHandoff == BLOCK_HANDOFF_UNSET) {
+    nodesError("physical node %s(%d) left the planner with an undecided block handoff mode",
+               nodesNodeName(nodeType(pNode)), (int32_t)nodeType(pNode));
+    return TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN;
+  }
+
+  if (pNode->blockHandoff == BLOCK_HANDOFF_TRANSFER && !qNodeSupportsBlockHandoff(nodeType(pNode))) {
+    nodesError("physical node %s(%d) is planned for block handoff but does not implement it",
+               nodesNodeName(nodeType(pNode)), (int32_t)nodeType(pNode));
+    return TSDB_CODE_QRY_BLOCK_HANDOFF_UNSUPPORTED;
+  }
+
+  if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
+    // An exchange is the consumer half of the contract. Every source it will build must carry a
+    // decided mode, and all of them must agree with the exchange's own decision: half a source list
+    // transferring blocks and half copying them is not a mode, it is a bug.
+    const SExchangePhysiNode* pExchange = (const SExchangePhysiNode*)pNode;
+    EBlockHandoffMode         expected =
+        pExchange->localBlockExchange ? BLOCK_HANDOFF_TRANSFER : BLOCK_HANDOFF_COPY;
+
+    if (pExchange->localBlockExchange && (pSub == NULL || !pSub->execOnChildNode)) {
+      // The consumer must run where the producer runs, otherwise a transferred block would have to
+      // cross a process boundary and could not stay a pointer. The scheduler reads this flag off
+      // the subplan that owns the exchange (schTask.c), so the requirement belongs to that subplan
+      // -- not to the producer below it, which carries localBlockExchange instead.
+      nodesError("subplan %d hosts a local block exchange but is not pinned to its child's execution node",
+                 pSub == NULL ? -1 : pSub->id.groupId);
+      return TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN;
+    }
+
+    const SNode* pSource = NULL;
+    FOREACH(pSource, pExchange->pSrcEndPoints) {
+      const SDownstreamSourceNode* pSrc = (const SDownstreamSourceNode*)pSource;
+      if (pSrc->blockHandoff == BLOCK_HANDOFF_UNSET) {
+        nodesError("exchange source %" PRId64 " left the planner with an undecided block handoff mode",
+                   pSrc->taskId);
+        return TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN;
+      }
+      if (pSrc->blockHandoff != expected) {
+        nodesError("exchange source %" PRId64 " is planned for %d but the exchange is planned for %d", pSrc->taskId,
+                   (int32_t)pSrc->blockHandoff, (int32_t)expected);
+        return TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN;
+      }
+    }
+  }
+
+  const SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    int32_t code = qPlanValidateBlockHandoffNode((const SPhysiNode*)pChild, pSub);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t qPlanValidateBlockHandoffPlan(const SQueryPlan* pPlan) {
+  if (pPlan == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const SNode* pLevel = NULL;
+  FOREACH(pLevel, pPlan->pSubplans) {
+    if (nodeType(pLevel) != QUERY_NODE_NODE_LIST) {
+      continue;
+    }
+
+    const SNode* pSubplan = NULL;
+    FOREACH(pSubplan, ((const SNodeListNode*)pLevel)->pNodeList) {
+      if (nodeType(pSubplan) != QUERY_NODE_PHYSICAL_SUBPLAN) {
+        continue;
+      }
+
+      const SSubplan* pSub = (const SSubplan*)pSubplan;
+      // The producer (scan) subplan carries localBlockExchange; the consumer above it carries
+      // execOnChildNode and hosts the exchange. They are never the same subplan, so the locality
+      // requirement is checked where the exchange actually lives -- inside the node walk below.
+      int32_t code = qPlanValidateBlockHandoffNode(pSub->pNode, pSub);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+    }
+  }
+
+  const SNode* pChildPlan = NULL;
+  FOREACH(pChildPlan, pPlan->pChildren) {
+    int32_t code = qPlanValidateBlockHandoffPlan((const SQueryPlan*)pChildPlan);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qPlanValidateBlockHandoff(const SQueryPlan* pPlan) {
+  return qPlanValidateBlockHandoffPlan(pPlan);
 }
 
 int32_t nodesRestoreSubplanDag(SQueryPlan* pPlan, const SArray* pLinks) {
@@ -1758,6 +1996,9 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       code = makeNode(type, sizeof(SDataDispatcherNode), &pNode);
       break;
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER:
+      code = makeNode(type, sizeof(SDataSharderNode), &pNode);
+      break;
     case QUERY_NODE_PHYSICAL_PLAN_INSERT:
       code = makeNode(type, sizeof(SDataInserterNode), &pNode);
       break;
@@ -1935,6 +2176,11 @@ static void destroyLogicNode(SLogicNode* pNode) {
   nodesDestroyNode(pNode->pLimit);
   nodesDestroyNode(pNode->pSlimit);
   nodesDestroyList(pNode->pHint);
+  if (pNode->paraPlan.para.pRangeBoundsOwned && pNode->paraPlan.para.pRangeBounds != NULL) {
+    taosArrayDestroy(pNode->paraPlan.para.pRangeBounds);
+    pNode->paraPlan.para.pRangeBounds = NULL;
+    pNode->paraPlan.para.pRangeBoundsOwned = false;
+  }
 }
 
 static void destroyPhysiNode(SPhysiNode* pNode) {
@@ -1943,6 +2189,11 @@ static void destroyPhysiNode(SPhysiNode* pNode) {
   nodesDestroyNode((SNode*)pNode->pOutputDataBlockDesc);
   nodesDestroyNode(pNode->pLimit);
   nodesDestroyNode(pNode->pSlimit);
+  if (pNode->paraPlan.para.pRangeBoundsOwned && pNode->paraPlan.para.pRangeBounds != NULL) {
+    taosArrayDestroy(pNode->paraPlan.para.pRangeBounds);
+    pNode->paraPlan.para.pRangeBounds = NULL;
+    pNode->paraPlan.para.pRangeBoundsOwned = false;
+  }
 }
 
 static void destroyWinodwPhysiNode(SWindowPhysiNode* pNode) {
@@ -1997,6 +2248,30 @@ static void destroyTableCfg(STableCfg* pCfg) {
 void destroyFuncParam(void* pValue) { taosMemoryFree(((SFunctParam*)pValue)->pCol); }
 
 static void destroyHintParam(void* pParam) { taosMemoryFree(((SHintParam*)pParam)->value); }
+
+static void destroyHintValue(EHintOption option, void* value) {
+  switch (option) {
+    case HINT_PARA_CONTROL: {
+      SParaControlHint* hint = (SParaControlHint*)value;
+      if (hint != NULL) {
+        taosMemoryFreeClear(hint->rawRules);
+        if (hint->pOperatorRules != NULL) {
+          for (int32_t i = 0; i < taosArrayGetSize(hint->pOperatorRules); ++i) {
+            SParaOperatorRuleHint* pRule = taosArrayGet(hint->pOperatorRules, i);
+            taosArrayDestroy(pRule->pOrdinals);
+          }
+          taosArrayDestroy(hint->pOperatorRules);
+          hint->pOperatorRules = NULL;
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  taosMemoryFree(value);
+}
 
 void destroySSDataBlock(void* param) {
   if (NULL == param) {
@@ -2498,6 +2773,7 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_HINT: {
       SHintNode* pHint = (SHintNode*)pNode;
       taosArrayDestroyEx(pHint->pParams, destroyHintParam);
+      destroyHintValue(pHint->option, pHint->value);
       break;
     }
     case QUERY_NODE_VIEW: {
@@ -3362,7 +3638,12 @@ void nodesDestroyNode(SNode* pNode) {
       taosMemoryFreeClear(((SSystemTableScanPhysiNode*)pNode)->pTxnStbSchemas);
       destroyScanPhysiNode((SScanPhysiNode*)pNode);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN: {
+      STagScanPhysiNode* pPhyNode = (STagScanPhysiNode*)pNode;
+      destroyScanPhysiNode((SScanPhysiNode*)pNode);
+      nodesDestroyList(pPhyNode->pGroupTags);
+      break;
+    }
     case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
       destroyScanPhysiNode((SScanPhysiNode*)pNode);
       break;
@@ -3670,6 +3951,15 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       destroyDataSinkNode((SDataSinkNode*)pNode);
       break;
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER: {
+      SDataSharderNode* pSharder = (SDataSharderNode*)pNode;
+      destroyDataSinkNode((SDataSinkNode*)pSharder);
+      taosArrayDestroy(pSharder->pGroupKeySlots);
+      pSharder->pGroupKeySlots = NULL;
+      taosArrayDestroy(pSharder->pRangeBounds);
+      pSharder->pRangeBounds = NULL;
+      break;
+    }
     case QUERY_NODE_PHYSICAL_PLAN_INSERT: {
       SDataInserterNode* pSink = (SDataInserterNode*)pNode;
       destroyDataSinkNode((SDataSinkNode*)pSink);
@@ -3730,6 +4020,16 @@ void nodesDestroyNode(SNode* pNode) {
       taosArrayDestroy(pSubplan->pSubqueryDeps);
       nodesDestroyNode((SNode*)pSubplan->pTagCond);
       nodesDestroyNode((SNode*)pSubplan->pTagIndexCond);
+      taosArrayDestroy(pSubplan->para.pGroupKeySlots);
+      if (pSubplan->para.pRangeBoundsOwned) {
+        taosArrayDestroy(pSubplan->para.pRangeBounds);
+      }
+      pSubplan->para.pRangeBounds = NULL;
+      pSubplan->para.pRangeBoundsOwned = false;
+      if (NULL != pSubplan->pLocalMergeContract) {
+        taosArrayDestroy(pSubplan->pLocalMergeContract->pProducerIds);
+        taosMemoryFreeClear(pSubplan->pLocalMergeContract);
+      }
       tSimpleHashCleanup(pSubplan->pVTables);
       nodesClearList(pSubplan->pParents);
       break;

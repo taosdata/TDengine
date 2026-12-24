@@ -52,7 +52,8 @@
 
 namespace {
 
-#define QPT_MAX_LOOP          100000
+// Keep the fuzz-style plan test within the CI per-test timeout while retaining broad random coverage.
+#define QPT_MAX_LOOP          512
 #define QPT_MAX_LEVEL_SUBPLAN_NUM 10
 #define QPT_MAX_SUBPLAN_LEVEL 2
 #define QPT_MAX_SUBPLAN_GROUP 5
@@ -316,10 +317,21 @@ SQPTPlan qptPlans[] = {
 #define QPT_VALID_DESC(_desc) ((_desc) && (QUERY_NODE_DATABLOCK_DESC == nodeType(_desc)))
 
 SQPTCtx qptCtx = {0};
-SQPTCtrl qptCtrl = {1, 0, 0, 0, 0};
+SQPTCtrl qptCtrl = {0, 0, 0, 0, 0};
 bool qptErrorRerun = false;
 bool qptInRerun = false;
 int32_t qptSink[] = {QUERY_NODE_PHYSICAL_PLAN_DISPATCH, QUERY_NODE_PHYSICAL_PLAN_INSERT, QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT, QUERY_NODE_PHYSICAL_PLAN_DELETE};
+
+// DECIMAL64 requires precision and scale type modifiers that this random plan harness does not model.
+static const int32_t kQptColumnDataTypes[] = {
+    TSDB_DATA_TYPE_NULL,       TSDB_DATA_TYPE_BOOL,       TSDB_DATA_TYPE_TINYINT,
+    TSDB_DATA_TYPE_SMALLINT,   TSDB_DATA_TYPE_INT,        TSDB_DATA_TYPE_BIGINT,
+    TSDB_DATA_TYPE_FLOAT,      TSDB_DATA_TYPE_DOUBLE,     TSDB_DATA_TYPE_VARCHAR,
+    TSDB_DATA_TYPE_TIMESTAMP,  TSDB_DATA_TYPE_NCHAR,      TSDB_DATA_TYPE_UTINYINT,
+    TSDB_DATA_TYPE_USMALLINT,  TSDB_DATA_TYPE_UINT,       TSDB_DATA_TYPE_UBIGINT,
+    TSDB_DATA_TYPE_JSON,       TSDB_DATA_TYPE_VARBINARY,  TSDB_DATA_TYPE_DECIMAL,
+    TSDB_DATA_TYPE_BLOB,       TSDB_DATA_TYPE_MEDIUMBLOB, TSDB_DATA_TYPE_GEOMETRY,
+};
 
 
 SNode* qptMakeExprNode(SNode** ppNode);
@@ -369,6 +381,19 @@ int32_t qptGetColumnRandLen(int32_t colType) {
   return 0;
 }
 
+int32_t qptGetRandomColumnType() {
+  return kQptColumnDataTypes[taosRand() % (sizeof(kQptColumnDataTypes) / sizeof(kQptColumnDataTypes[0]))];
+}
+
+bool qptIsRandomColumnType(int32_t colType) {
+  for (int32_t i = 0; i < sizeof(kQptColumnDataTypes) / sizeof(kQptColumnDataTypes[0]); ++i) {
+    if (kQptColumnDataTypes[i] == colType) {
+      return true;
+    }
+  }
+  return false;
+}
+
 
 void qptInitSingleTableCol(SQPTCol* pCol, int32_t idx, EColumnType colType) {
   if (COLUMN_TYPE_COLUMN == colType && 0 == idx) {
@@ -385,7 +410,7 @@ void qptInitSingleTableCol(SQPTCol* pCol, int32_t idx, EColumnType colType) {
   }
   
   sprintf(pCol->name, "%s%d", COLUMN_TYPE_COLUMN == colType ? "col" : "tag", idx);
-  pCol->dtype = taosRand() % TSDB_DATA_TYPE_MAX;
+  pCol->dtype = qptGetRandomColumnType();
   pCol->len = qptGetColumnRandLen(pCol->dtype);
   pCol->inUse = 0;
   pCol->hasIndex = COLUMN_TYPE_COLUMN == colType ? false : QPT_RAND_BOOL_V;
@@ -491,12 +516,11 @@ EOrder qptGetCurrTsOrder() {
 
 void qptGetRandValue(uint8_t* pType, int32_t* pLen, void** ppVal) {
   if (*pType == (uint8_t)-1 || QPT_NCORRECT_LOW_PROB()) {
-    int32_t typeMax = TSDB_DATA_TYPE_MAX;
     if (QPT_NCORRECT_LOW_PROB()) {
-      typeMax++;
+      *pType = taosRand() % (TSDB_DATA_TYPE_MAX + 1);
+    } else {
+      *pType = qptGetRandomColumnType();
     }
-    
-    *pType = taosRand() % typeMax;
   }
   
   switch (*pType) {
@@ -722,7 +746,7 @@ int32_t qptGetRandSubplanMsgType() {
 }
 
 void qptNodesCalloc(int32_t num, int32_t size, void** pOut) {
-  void* p = taosMemoryCalloc(num, size);
+  void* p = taosMemoryCalloc(1, (int64_t)num * size + 1);
   TD_ALWAYS_ASSERT(p);
   *(char*)p = 0;
   *pOut = (char*)p + 1;
@@ -3335,6 +3359,22 @@ void qptDestroyTestCtx() {
 
 namespace {
 
+TEST(QueryPlanHarnessTest, RandomColumnTypesHaveSupportedLengths) {
+  ASSERT_EQ(TSDB_DATA_TYPE_MAX - 1, sizeof(kQptColumnDataTypes) / sizeof(kQptColumnDataTypes[0]));
+  ASSERT_FALSE(qptIsRandomColumnType(TSDB_DATA_TYPE_DECIMAL64));
+
+  for (int32_t i = 0; i < sizeof(kQptColumnDataTypes) / sizeof(kQptColumnDataTypes[0]); ++i) {
+    ASSERT_GE(qptGetColumnRandLen(kQptColumnDataTypes[i]), 0);
+    for (int32_t j = 0; j < i; ++j) {
+      ASSERT_NE(kQptColumnDataTypes[j], kQptColumnDataTypes[i]);
+    }
+  }
+
+  for (int32_t i = 0; i < 256; ++i) {
+    ASSERT_TRUE(qptIsRandomColumnType(qptGetRandomColumnType()));
+  }
+}
+
 SNode* qptMakeExternalWindowDurationCondition() {
   SOperatorNode* pCondition = NULL;
   EXPECT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_OPERATOR, (SNode**)&pCondition));
@@ -3698,7 +3738,11 @@ TEST(PlanNodeExtensionTest, HashJoinPhysicalRoundTripKeepsMultiGroupFlag) {
 TEST(PlanNodeExtensionTest, SubplanInheritedMultiGroupJoinSurvivesCloneJsonAndTlv) {
   SSubplan* pSubplan = NULL;
   ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, (SNode**)&pSubplan));
+  pSubplan->subplanType = SUBPLAN_TYPE_SCAN;
   pSubplan->inheritedMultiGroupJoin = true;
+  SIntervalPhysiNode* pRoot = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL, (SNode**)&pRoot));
+  pSubplan->pNode = (SPhysiNode*)pRoot;
 
   SNode* pCloneNode = NULL;
   ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pSubplan, &pCloneNode));

@@ -75,6 +75,7 @@ void initTsdbReaderAPI(TsdReader* pReader) {
   pReader->tsdReaderGetDataBlockDistInfo = tsdbGetFileBlocksDistInfo2;
   pReader->tsdReaderGetDatablock = tsdbGetDataBlock;
   pReader->tsdReaderSetDatablock = tsdbSetDataBlock;
+  pReader->tsdReaderSetCapacity = tsdbSetReaderCapacity;
   pReader->tsdReaderGetNumOfInMemRows = tsdbGetNumOfRowsInMemTable2;  // todo this function should be moved away
 
   pReader->tsdSetQueryTableList = tsdbSetTableList2;
@@ -88,6 +89,8 @@ void initTsdbReaderAPI(TsdReader* pReader) {
   pReader->fileSetReadNext = tsdbFileSetReaderNext;
   pReader->fileSetGetEntryField = tsdbFileSetGetEntryField;
   pReader->fileSetReaderClose = tsdbFileSetReaderClose;
+  pReader->collectTableFileRanges = tsdbCollectTableFileRanges;
+  pReader->countBlocksInRange = tsdbCountBlocksInRange;
 
   // retrieve first/last ts for each table
   pReader->tsdCreateFirstLastTsIter = tsdbCreateFirstLastTsIter;

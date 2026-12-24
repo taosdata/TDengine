@@ -663,6 +663,9 @@ int32_t createFillOperatorInfo(SOperatorInfo* downstream, SFillPhysiNode* pPhyFi
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, doFillNext, NULL, destroyFillOperatorInfo, optrDefaultBufFn, NULL,
                                          optrDefaultGetNextExtFn, NULL);
   setOperatorResetStateFn(pOperator, resetFillOperState);
+  // doFillNext always returns pFinalRes; pRes is only the accumulation scratch and is never
+  // published, so it is deliberately not registered.
+  optrRegisterResField(pOperator, &pInfo->pFinalRes);
 
   code = appendDownstream(pOperator, &downstream, 1);
   if (code != TSDB_CODE_SUCCESS) {

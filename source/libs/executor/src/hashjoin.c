@@ -78,6 +78,11 @@ int32_t hInnerJoinDo(struct SOperatorInfo* pOperator) {
     qTrace("hash_key:%d, rows:%" PRId64, *pKey, rows);
 */
     if (pGroup) {
+      if (pJoin->countRowOnly) {
+        // No column data is needed: every build row of the group pairs with this probe row.
+        pJoin->countRows += pGroup->rowsNum;
+        continue;
+      }
       pCtx->pBuildRow = pGroup->rows;
       HJ_ERR_RET(hJoinAppendResToBlock(pOperator, pRes, &allFetched));
       if (pRes->info.rows >= pRes->info.capacity) {
@@ -152,14 +157,19 @@ int32_t hSemiJoinDo(struct SOperatorInfo* pOperator) {
 
     bool matched = false;
     if (pJoin->pPreFilter == NULL) {
-      // SEMI JOIN emits one row per probe row, but projected build columns
-      // must come from an actual matching build row. The NMatch helper is
-      // only for NULL-padded unmatched rows.
-      pCtx->pBuildRow = pGroup->rows;
-      bool allFetched = false;
-      int32_t rowsBefore = pJoin->finBlk->info.rows;
-      HJ_ERR_RET(hJoinAppendResRowsToBlock(pOperator, pJoin->finBlk, 1, NULL, &allFetched));
-      matched = pJoin->finBlk->info.rows > rowsBefore;
+      if (pJoin->countRowOnly) {
+        pJoin->countRows += 1;
+        matched = true;
+      } else {
+        // SEMI JOIN emits one row per probe row, but projected build columns
+        // must come from an actual matching build row. The NMatch helper is
+        // only for NULL-padded unmatched rows.
+        pCtx->pBuildRow = pGroup->rows;
+        bool allFetched = false;
+        int32_t rowsBefore = pJoin->finBlk->info.rows;
+        HJ_ERR_RET(hJoinAppendResRowsToBlock(pOperator, pJoin->finBlk, 1, NULL, &allFetched));
+        matched = pJoin->finBlk->info.rows > rowsBefore;
+      }
     } else {
       // Find one actual build row satisfying the residual ON condition.
       pCtx->pBuildRow = pGroup->rows;
@@ -235,6 +245,10 @@ int32_t hAntiJoinDo(struct SOperatorInfo* pOperator) {
       }
 
       if (!matched) {
+        if (pJoin->countRowOnly) {
+          pJoin->countRows += 1;
+          continue;
+        }
         HJ_ERR_RET(hJoinCopyNMatchRowsToBlock(pJoin, pJoin->finBlk, pCtx->probeStartIdx, 1));
         if (hJoinBlkReachThreshold(pJoin, pJoin->finBlk->info.rows)) {
           ++pCtx->probeStartIdx;
@@ -493,6 +507,11 @@ int32_t hFullJoinHandleProbeRows(struct SOperatorInfo* pOperator, SHJoinOperator
       continue;
     }
 
+    if (pJoin->countRowOnly) {
+      pJoin->countRows += pGroup->rowsNum;
+      hFullJoinMarkGroupMatched(pGroup);
+      continue;
+    }
     pCtx->pBuildNMatchGrp = pGroup;
     pCtx->pBuildRow = pGroup->rows;
     HJ_ERR_RET(hJoinAppendResToBlock(pOperator, pJoin->finBlk, &allFetched));
@@ -773,6 +792,10 @@ int32_t hLeftJoinHandleProbeRows(struct SOperatorInfo* pOperator, SHJoinOperator
       continue;
     }
     
+    if (pJoin->countRowOnly) {
+      pJoin->countRows += pGroup->rowsNum;
+      continue;
+    }
     pCtx->pBuildRow = pGroup->rows;
 
     HJ_ERR_RET(hJoinAppendResToBlock(pOperator, pJoin->finBlk, &allFetched));

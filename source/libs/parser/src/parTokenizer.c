@@ -168,6 +168,7 @@ static SKeyword keywordTable[] = {
     {"MACHINES",             TK_MACHINES},
     {"GROUP",                TK_GROUP},
     {"HASH_JOIN",            TK_HASH_JOIN},
+    {"PARA_CONTROL",         TK_PARA_CONTROL},
     {"MERGE_JOIN",           TK_MERGE_JOIN},
     {"JOIN_ALGO",            TK_JOIN_ALGO},
     {"HAVING",               TK_HAVING},

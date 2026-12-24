@@ -325,7 +325,8 @@ SThetaJoinPhysiNode* hjtCreateThetaJoinNode(EJoinType joinType, EJoinSubType sub
 }
 
 SHashJoinPhysiNode* hjtCreateHashJoinNode(EJoinType joinType, EJoinSubType subType, int64_t leftRows,
-                                          int64_t rightRows, int64_t limit) {
+                                          int64_t rightRows, int64_t limit, int32_t keySlot = HJT_KEY_SLOT,
+                                          bool secondKey = false) {
   auto* pJoin = hjtCreateJoinNode(QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN, joinType, subType);
   if (pJoin == nullptr) return nullptr;
   pJoin->leftPrimSlotId = HJT_TS_SLOT;
@@ -335,8 +336,12 @@ SHashJoinPhysiNode* hjtCreateHashJoinNode(EJoinType joinType, EJoinSubType subTy
   pJoin->inputStat[0].inputRowNum = leftRows;
   pJoin->inputStat[1].inputRowNum = rightRows;
 
-  hjtAppendKey(&pJoin->pOnLeft, HJT_LEFT_BLK_ID, HJT_KEY_SLOT);
-  hjtAppendKey(&pJoin->pOnRight, HJT_RIGHT_BLK_ID, HJT_KEY_SLOT);
+  hjtAppendKey(&pJoin->pOnLeft, HJT_LEFT_BLK_ID, keySlot);
+  hjtAppendKey(&pJoin->pOnRight, HJT_RIGHT_BLK_ID, keySlot);
+  if (secondKey) {
+    hjtAppendKey(&pJoin->pOnLeft, HJT_LEFT_BLK_ID, HJT_KEY_SLOT);
+    hjtAppendKey(&pJoin->pOnRight, HJT_RIGHT_BLK_ID, HJT_KEY_SLOT);
+  }
 
   if (limit > 0) {
     SLimitNode* pLimit = nullptr;
@@ -472,7 +477,8 @@ std::vector<std::string> hjtRunHashJoin(EJoinType joinType, EJoinSubType subType
                                         const std::vector<std::vector<SHjtRow>>& rightBlocks, int64_t limit,
                                         int32_t* pBlockNum, const char* taskId, int32_t forcedResultCapacity = 0,
                                         SNode* pFullOnCond = nullptr, int64_t estimatedLeftRows = -1,
-                                        int64_t estimatedRightRows = -1) {
+                                        int64_t estimatedRightRows = -1, int32_t keySlot = HJT_KEY_SLOT,
+                                        bool secondKey = false) {
   SExecTaskInfo* pTask = hjtCreateTaskInfo(taskId);
   if (pTask == nullptr) {
     nodesDestroyNode(pFullOnCond);
@@ -494,8 +500,8 @@ std::vector<std::string> hjtRunHashJoin(EJoinType joinType, EJoinSubType subType
     return {};
   }
   SOperatorInfo* downstream[] = {pLeft, pRight};
-  SHashJoinPhysiNode* pJoinNode =
-      hjtCreateHashJoinNode(joinType, subType, hjtCountRows(leftBlocks), hjtCountRows(rightBlocks), limit);
+  SHashJoinPhysiNode* pJoinNode = hjtCreateHashJoinNode(joinType, subType, hjtCountRows(leftBlocks),
+                                                       hjtCountRows(rightBlocks), limit, keySlot, secondKey);
   if (pJoinNode == nullptr) {
     destroyOperator(pLeft);
     destroyOperator(pRight);
@@ -541,6 +547,197 @@ std::vector<std::string> hjtRunHashJoin(EJoinType joinType, EJoinSubType subType
 void hjtExpectRows(const std::vector<std::string>& actual, std::vector<std::string> expected) {
   std::sort(expected.begin(), expected.end());
   EXPECT_EQ(actual, expected);
+}
+constexpr int32_t HJT_COUNT_SLOT = HJT_COL_NUM * 2;
+
+void hjtEnableCountOnly(SHashJoinPhysiNode* pJoin) {
+  SSlotDescNode* pSlot = nullptr;
+  EXPECT_EQ(nodesMakeNode(QUERY_NODE_SLOT_DESC, reinterpret_cast<SNode**>(&pSlot)), TSDB_CODE_SUCCESS);
+  EXPECT_NE(pSlot, nullptr);
+  pSlot->slotId = HJT_COUNT_SLOT;
+  pSlot->dataType.type = TSDB_DATA_TYPE_BIGINT;
+  pSlot->dataType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+  EXPECT_EQ(nodesListMakeStrictAppend(&pJoin->node.pOutputDataBlockDesc->pSlots,
+                                      reinterpret_cast<SNode*>(pSlot)),
+            TSDB_CODE_SUCCESS);
+  pJoin->node.pOutputDataBlockDesc->totalRowSize += pSlot->dataType.bytes;
+  pJoin->node.pOutputDataBlockDesc->outputRowSize += pSlot->dataType.bytes;
+  pJoin->countOnly = true;
+  pJoin->countSlotId = HJT_COUNT_SLOT;
+}
+
+int64_t hjtRunHashJoinCount(EJoinType joinType, EJoinSubType subType,
+                            const std::vector<std::vector<SHjtRow>>& leftBlocks,
+                            const std::vector<std::vector<SHjtRow>>& rightBlocks, const char* taskId,
+                            SNode* pFullOnCond = nullptr, int32_t keySlot = HJT_KEY_SLOT,
+                            bool tsSet = false, bool secondKey = false) {
+  SExecTaskInfo* pTask = hjtCreateTaskInfo(taskId);
+  if (pTask == nullptr) {
+    nodesDestroyNode(pFullOnCond);
+    return -1;
+  }
+
+  SOperatorInfo* pLeft = hjtCreateSourceOperator(HJT_LEFT_BLK_ID, leftBlocks, pTask);
+  SOperatorInfo* pRight = hjtCreateSourceOperator(HJT_RIGHT_BLK_ID, rightBlocks, pTask);
+  if (pLeft == nullptr || pRight == nullptr) {
+    if (pLeft != nullptr) destroyOperator(pLeft);
+    if (pRight != nullptr) destroyOperator(pRight);
+    taosMemoryFree(pTask);
+    nodesDestroyNode(pFullOnCond);
+    return -1;
+  }
+  SOperatorInfo* downstream[] = {pLeft, pRight};
+  SHashJoinPhysiNode* pJoinNode = hjtCreateHashJoinNode(joinType, subType, hjtCountRows(leftBlocks),
+                                                       hjtCountRows(rightBlocks), 0, keySlot, secondKey);
+  if (pJoinNode == nullptr) {
+    destroyOperator(pLeft);
+    destroyOperator(pRight);
+    taosMemoryFree(pTask);
+    nodesDestroyNode(pFullOnCond);
+    return -1;
+  }
+  pJoinNode->pFullOnCond = pFullOnCond;
+  pJoinNode->countOnlyTsSet = tsSet;
+  hjtEnableCountOnly(pJoinNode);
+
+  SOperatorInfo* pJoin = nullptr;
+  int32_t createCode = createHashJoinOperatorInfo(downstream, 2, pJoinNode, pTask, &pJoin);
+  EXPECT_EQ(createCode, TSDB_CODE_SUCCESS);
+  EXPECT_NE(pJoin, nullptr);
+
+  int64_t count = -1;
+  if (pJoin != nullptr) {
+    int32_t      blockNum = 0;
+    SSDataBlock* pBlock = nullptr;
+    while (hjtGetNext(pJoin, &pBlock) == TSDB_CODE_SUCCESS && pBlock != nullptr) {
+      ++blockNum;
+      EXPECT_EQ(pBlock->info.rows, 1);
+      SColumnInfoData* pCol = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, HJT_COUNT_SLOT));
+      EXPECT_NE(pCol, nullptr);
+      if (pCol != nullptr) {
+        count = *reinterpret_cast<int64_t*>(colDataGetData(pCol, 0));
+      }
+    }
+    EXPECT_EQ(blockNum, 1);
+    destroyOperator(pJoin);
+  }
+
+  nodesDestroyNode(reinterpret_cast<SNode*>(pJoinNode));
+  taosMemoryFree(pTask);
+  return count;
+}
+
+TEST(HashJoinCountOnly, matchesRowModeForEveryJoinType) {
+  const struct {
+    EJoinType    joinType;
+    EJoinSubType subType;
+  } cases[] = {
+      {JOIN_TYPE_INNER, JOIN_STYPE_NONE},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_RIGHT, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_FULL, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_SEMI},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_ANTI},
+      {JOIN_TYPE_RIGHT, JOIN_STYPE_SEMI},
+      {JOIN_TYPE_RIGHT, JOIN_STYPE_ANTI},
+  };
+
+  auto left = hjtDefaultLeftBlocks();
+  auto right = hjtDefaultRightBlocks();
+
+  for (const auto& c : cases) {
+    for (int32_t fullCond = 0; fullCond < 2; ++fullCond) {
+      int32_t blocks = 0;
+      std::vector<std::string> rows =
+          hjtRunHashJoin(c.joinType, c.subType, left, right, 0, &blocks, "hashCountRow", 0,
+                         fullCond ? hjtCreateRightValueEqualsCond(100) : nullptr);
+      int64_t count = hjtRunHashJoinCount(c.joinType, c.subType, left, right, "hashCountOnly",
+                                          fullCond ? hjtCreateRightValueEqualsCond(100) : nullptr);
+      EXPECT_EQ(count, static_cast<int64_t>(rows.size()))
+          << "join=" << c.joinType << " sub=" << c.subType << " fullCond=" << fullCond;
+    }
+  }
+}
+
+TEST(HashJoinCountOnly, primaryTsSetMatchesRowMode) {
+  const struct {
+    EJoinType    joinType;
+    EJoinSubType subType;
+  } cases[] = {
+      {JOIN_TYPE_INNER, JOIN_STYPE_NONE},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_FULL, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_SEMI},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_ANTI},
+  };
+
+  // Same sub-table semantics: each side carries unique primary timestamps, and matching ts
+  // values imply equal rows for every other join key.
+  std::vector<std::vector<SHjtRow>> left = {{
+      {1000, 1, 10, false},
+      {1001, 1, 11, false},
+      {1002, 2, 20, false},
+      {1003, 3, 30, false},
+  }};
+  std::vector<std::vector<SHjtRow>> overlapping = {{
+      {1000, 9, 90, false},
+      {1003, 9, 93, false},
+      {2000, 9, 200, false},
+  }};
+  std::vector<std::vector<SHjtRow>> disjoint = {{
+      {5000, 5, 50, false},
+  }};
+
+  for (const auto& c : cases) {
+    for (int32_t variant = 0; variant < 2; ++variant) {
+      const auto& right = variant == 0 ? overlapping : disjoint;
+      int32_t blocks = 0;
+      std::vector<std::string> rows =
+          hjtRunHashJoin(c.joinType, c.subType, left, right, 0, &blocks, "tsSetRow", 0, nullptr, -1, -1,
+                         HJT_TS_SLOT);
+      int64_t count =
+          hjtRunHashJoinCount(c.joinType, c.subType, left, right, "tsSetCount", nullptr, HJT_TS_SLOT, true);
+      EXPECT_EQ(count, static_cast<int64_t>(rows.size()))
+          << "join=" << c.joinType << " sub=" << c.subType << " variant=" << variant;
+    }
+  }
+}
+
+TEST(HashJoinCountOnly, primaryTsSetTreatsNullSecondKeyAsUnmatched) {
+  const struct {
+    EJoinType    joinType;
+    EJoinSubType subType;
+  } cases[] = {
+      {JOIN_TYPE_INNER, JOIN_STYPE_NONE},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_FULL, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_SEMI},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_ANTI},
+  };
+
+  // The key is (ts, id); rows with equal ts carry the same id, including NULL. A NULL id must
+  // keep the row out of the set (build) and count as a probe miss, like the generic hash join.
+  std::vector<std::vector<SHjtRow>> left = {{
+      {1000, 1, 10, false},
+      {1001, 7, 11, true},
+      {1002, 2, 20, false},
+  }};
+  std::vector<std::vector<SHjtRow>> right = {{
+      {1000, 1, 90, false},
+      {1001, 7, 91, true},
+      {2000, 9, 200, false},
+  }};
+
+  for (const auto& c : cases) {
+    int32_t blocks = 0;
+    std::vector<std::string> rows =
+        hjtRunHashJoin(c.joinType, c.subType, left, right, 0, &blocks, "tsSetNullRow", 0, nullptr, -1, -1,
+                       HJT_TS_SLOT, true);
+    int64_t count = hjtRunHashJoinCount(c.joinType, c.subType, left, right, "tsSetNullCount", nullptr,
+                                        HJT_TS_SLOT, true, true);
+    EXPECT_EQ(count, static_cast<int64_t>(rows.size()))
+        << "join=" << c.joinType << " sub=" << c.subType;
+  }
 }
 
 void hjtExpectHashJoinJumpCode(SOperatorInfo* pJoin, SExecTaskInfo* pTask,

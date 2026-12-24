@@ -42,7 +42,9 @@
 
 #include "../../test/scopedTempDir.h"
 #include "../../function/inc/builtinsimpl.h"
+#include "blockHandoff.h"
 #include "dataSinkMgt.h"
+#include "dataSinkInt.h"
 #include "dynqueryctrl.h"
 #include "executil.h"
 #include "executor.h"
@@ -56,6 +58,7 @@
 #include "libs/new-stream/streamReader.h"
 #include "monitor.h"
 #include "nodes.h"
+#include "localmerge.h"
 #include "operator.h"
 #include "osEnv.h"
 #include "osMemory.h"
@@ -125,16 +128,17 @@ TEST(AggregateResultLayout, RepresentablePageStart) {
 TEST(AggregateResultLayout, ReopenRowAfterPageRotation) {
   SDiskbasedBuf* buf = nullptr;
   ASSERT_EQ(createDiskbasedBuf(&buf, 256, 512, "sample-page", tsTempDir), 0);
-  int32_t page = -1;
-  SResultRow* first = getNewResultRow(buf, &page, 192);
+  SAggSupporter sup = {};
+  sup.currentPageId = -1;
+  SResultRow* first = getNewResultRow(buf, &sup, 192);
   ASSERT_NE(first, nullptr);
   first->numOfRows = 7;
   SResultRowPosition pos = {first->pageId, first->offset};
-  releaseBufPage(buf, (char*)first - pos.offset);
-  SResultRow* second = getNewResultRow(buf, &page, 192);
+  SResultRow* second = getNewResultRow(buf, &sup, 192);
   ASSERT_NE(second, nullptr);
   EXPECT_NE(second->pageId, pos.pageId);
   releaseBufPage(buf, (char*)second - second->offset);
+  sup.currentPage = NULL;
   first = getResultRowByPos(buf, &pos, false);
   ASSERT_NE(first, nullptr);
   EXPECT_EQ(first->numOfRows, 7u);
@@ -146,9 +150,9 @@ TEST(AggregateResultLayout, PageSizeRoundingAndBounds) {
   uint32_t page = 0;
   int64_t budget = 0;
   ASSERT_EQ(getBufferPgSize(1024, &page, &budget), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(page, 4096u);
-  ASSERT_EQ(getBufferPgSize(1025, &page, &budget), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(page, 8192u);
+  EXPECT_EQ(page, 64u * 1024u);
+  ASSERT_EQ(getBufferPgSize(16385, &page, &budget), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(page, 128u * 1024u);
   EXPECT_EQ(budget, 24 * 1024 * 1024);
   EXPECT_EQ(getBufferPgSize(INT32_MAX, &page, &budget), TSDB_CODE_INVALID_PARA);
 }
@@ -200,6 +204,7 @@ TEST(VcColsCache, StreamRootLookupDoesNotEnumerateChildren) {
   scan.scan.node.pOutputDataBlockDesc = &desc;
   scan.scan.virtualStableScan = true;
   scan.scan.suid = 42;
+  scan.scan.node.blockHandoff = BLOCK_HANDOFF_COPY;
   const char table[] = "ins_virtual_child_columns";
   ASSERT_EQ(0, tNameAddTbName(&scan.scan.tableName, table, sizeof(table) - 1));
 
@@ -3020,6 +3025,53 @@ using ScopedDataBlock = std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)
 
 }  // namespace
 
+#if defined(BUILD_TEST)
+TEST(StreamExchangeSourceTest, InitializesPoisonedStorageForRuntimeReader) {
+  for (bool deployed : {false, true}) {
+    SExchangeOperatorBasicParam basic = {};
+    // Reproduce ASAN's malloc fill without relying on allocator behaviour.
+    memset(&basic.newDeployedSrc, 0xbe, sizeof(basic.newDeployedSrc));
+    SDownstreamSourceNode source = {};
+    source.clientId = 17;
+    source.taskId = 23;
+    source.addr.nodeId = 5;
+    source.addr.epSet.numOfEps = 1;
+    source.addr.epSet.eps[0].port = 6030;
+    tstrncpy(source.addr.epSet.eps[0].fqdn, "localhost", TSDB_FQDN_LEN);
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              dynQueryTestBuildStreamExchangeParam(
+                  &basic, deployed ? &source : nullptr));
+    const SDownstreamSourceNode &result = basic.newDeployedSrc;
+    EXPECT_EQ(deployed, basic.isNewDeployed);
+    EXPECT_EQ(deployed ? QUERY_NODE_DOWNSTREAM_SOURCE : 0, result.type);
+    EXPECT_EQ(deployed ? source.clientId : 0, result.clientId);
+    EXPECT_EQ(deployed ? source.taskId : 0, result.taskId);
+    EXPECT_EQ(deployed ? source.addr.nodeId : 0, result.addr.nodeId);
+    EXPECT_EQ(deployed ? TDMT_STREAM_FETCH : 0, result.fetchMsgType);
+    if (deployed) {
+      EXPECT_EQ(6030, result.addr.epSet.eps[0].port);
+      EXPECT_STREQ("localhost", result.addr.epSet.eps[0].fqdn);
+    }
+    EXPECT_FALSE(result.localExec);
+    EXPECT_EQ(0, result.sId);
+    EXPECT_EQ(0, result.srcTaskId);
+    EXPECT_EQ(0, result.execId);
+    EXPECT_EQ(0, result.producerQueryId);
+    EXPECT_EQ(0, result.outputShardId);
+    EXPECT_EQ(0, result.outputShardVersion);
+    EXPECT_EQ(0, result.routeId);
+    EXPECT_EQ(0, result.routeVersion);
+    EXPECT_EQ(0, result.sourceRange.type);
+    EXPECT_EQ(0, result.sourceRange.tableListVersion);
+    EXPECT_EQ(0, result.sourceRange.range.timeRange.begin);
+    EXPECT_EQ(0, result.sourceRange.range.timeRange.endExclusive);
+    EXPECT_FALSE(result.allowFollowerRead);
+    freeExchangeGetBasicOperatorParam(&basic);
+  }
+}
+#endif
+
 TEST(execUtilTest, LongJumpReleasesTaskOwnerForRunnerAndReader) {
   for (bool reader : {false, true}) {
     SStreamRuntimeInfo runtime = {};
@@ -3948,8 +4000,8 @@ extern "C" int32_t dataInserterTestUpdateTableInfo(SStreamDataInserterInfo* pInf
 extern "C" int32_t dataInserterTestRemoveTableInfo(int64_t streamId, int64_t groupId, int8_t tbType);
 extern "C" int64_t dataInserterTestSharedSchemaCount(void);
 extern "C" bool scanTestCanMaterializeSmaAsOneRow(const SOperatorInfo* pOperator, const STableScanBase* pTableScanInfo);
-extern "C" bool scanTestCanRecycleRawDirectBlock(const SOperatorInfo* pOperator, const SSDataBlock* pBlock);
 #endif
+extern "C" int32_t inserterCallback(void* param, SDataBuf* pMsg, int32_t code);
 extern "C" char      tsStableTagFilterCache;
 extern "C" int32_t getTableList(void *pVnode, SScanPhysiNode *pScanNode, SNode *pTagCond, SNode *pTagIndexCond,
                                 STableListInfo *pListInfo, uint8_t *digest, const char *idstr, SStorageAPI *pStorageAPI,
@@ -4025,6 +4077,7 @@ extern "C" int32_t   exchangeTestGetDecompBufferState(void *pOwner, int32_t sour
 extern "C" int32_t   fillTestCopyCurrentValIntoBuf(const SRowVal *pRowVal, int32_t colIdx, const char *src,
                                                     bool isNull, TSKEY rowTs);
 extern "C" void      exchangeTestDestroyMultiGroupOwner(void *pOwner);
+extern "C" int32_t   exchangeTestInitNotifySourceState(SExchangeInfo *pExchangeInfo);
 extern "C" void      exchangeTestSetRuntimeLineageAlias(void *pOwner, SArray *pLineage);
 extern "C" const SArray *exchangeTestGetRuntimeLineageAlias(void *pOwner);
 extern "C" int32_t       exchangeTestNormalizeFetchHeader(const void *pRsp, int32_t rspLen, int64_t *pNumOfCols);
@@ -4096,9 +4149,1422 @@ extern "C" int32_t getColInfoResultForGroupby(
 
 namespace {
 
+void prepareDataSharderInput(SQueryParaReq* pInput) {
+  ASSERT_NE(nullptr, pInput);
+  pInput->range.type = PARA_EXEC_TABLE;
+  pInput->range.tableListVersion = 1;
+  pInput->range.range.ordinal.begin = pInput->inputShardId;
+  pInput->range.range.ordinal.end = pInput->inputShardId + 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildQueryParaReqChecksum(pInput));
+}
+
+/*
+ * Create a sharder sink the way the planner does: one plan node, one sink factory, no special entry
+ * point. The input ranges only say how many producers the test is going to register -- a producer's
+ * range is validated where its request is authored, not when the sink is built.
+ */
+int32_t dsCreateDataSharderSink(const SParaExecDesc* pDesc, SArray* inputs, DataSinkHandle* pSink,
+                                 bool localBlockExchange = false) {
+  if (pDesc == nullptr || pSink == nullptr) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SDataSharderNode* pNode = nullptr;
+  int32_t           code = nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_SHARDER, (SNode**)&pNode);
+  if (code != TSDB_CODE_SUCCESS || pNode == nullptr) {
+    return code == TSDB_CODE_SUCCESS ? terrno : code;
+  }
+  pNode->outputMode = pDesc->outputMode;
+  // Keyed and static-route routing fix their shard count in the plan; every other mode has one output
+  // per producer.
+  pNode->outputShardCount = (pDesc->outputMode == OUTPUT_SHARD_HASH_GROUP ||
+                             pDesc->outputMode == OUTPUT_SHARD_STATIC_ROUTE) &&
+                                    pDesc->maxParaCount > 0
+                                ? pDesc->maxParaCount
+                                : (inputs == nullptr ? 0 : (int32_t)taosArrayGetSize(inputs));
+  pNode->inputShardCount = inputs == nullptr ? 0 : (int32_t)taosArrayGetSize(inputs);
+  pNode->localBlockExchange = localBlockExchange;
+  if (pDesc->pGroupKeySlots != nullptr) {
+    pNode->pGroupKeySlots = taosArrayDup(pDesc->pGroupKeySlots, nullptr);
+    if (pNode->pGroupKeySlots == nullptr) {
+      nodesDestroyNode((SNode*)pNode);
+      return terrno;
+    }
+  }
+
+  SDataSinkManager* pManager = (SDataSinkManager*)taosMemoryCalloc(1, sizeof(SDataSinkManager));
+  if (pManager == nullptr) {
+    nodesDestroyNode((SNode*)pNode);
+    return terrno;
+  }
+
+  SDataSinkNode* pSinkNode = (SDataSinkNode*)pNode;
+  return dsCreateDataSinker(pManager, &pSinkNode, pSink, nullptr, "test-sharder", false);
+}
+
+struct LocalMergeReducerState {
+  int32_t value = 0;
+  int32_t ended = 0;
+};
+
+int32_t createLocalMergeReducerState(const void* pParam, void** ppState) {
+  if (pParam == nullptr || ppState == nullptr) return TSDB_CODE_INVALID_PARA;
+  auto* state = static_cast<LocalMergeReducerState*>(taosMemoryCalloc(1, sizeof(LocalMergeReducerState)));
+  if (state == nullptr) return terrno;
+  state->value = *static_cast<const int32_t*>(pParam);
+  *ppState = state;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t putLocalMergeReducerState(void* pState, const SLocalMergeMemberIdentity*, const void* pInput) {
+  if (pState == nullptr || pInput == nullptr) return TSDB_CODE_INVALID_PARA;
+  static_cast<LocalMergeReducerState*>(pState)->value += *static_cast<const int32_t*>(pInput);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t endLocalMergeReducerState(void* pState, const SLocalMergeMemberIdentity*) {
+  if (pState == nullptr) return TSDB_CODE_INVALID_PARA;
+  ++static_cast<LocalMergeReducerState*>(pState)->ended;
+  return TSDB_CODE_SUCCESS;
+}
+
+void freeLocalMergeReducerState(void* pState) { taosMemoryFree(pState); }
+
+std::atomic<int32_t> gBlockingReducerCreateCalls{0};
+std::atomic<bool>    gBlockingReducerCreateRelease{false};
+
+int32_t createBlockingLocalMergeReducerState(const void* pParam, void** ppState) {
+  gBlockingReducerCreateCalls.fetch_add(1, std::memory_order_release);
+  while (!gBlockingReducerCreateRelease.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  return createLocalMergeReducerState(pParam, ppState);
+}
+
 int32_t         gStreamGroupTableListExistsCalls = 0;
 SScanPhysiNode *gStreamGroupTableListScan = nullptr;
 Stub           *gExternalWindowActiveStub = nullptr;
+
+/* Producer lifecycle tests use the zero-initialized optional producer callback. */
+struct ProducerSinkTestHandle {
+  SDataSinkHandle sink;
+  int32_t         putCalls = 0;
+  int32_t         endCalls = 0;
+};
+
+struct ProducerAwareSinkTestHandle {
+  SDataSinkHandle sink;
+  int32_t         firstPara = -1;
+  int32_t         secondPara = -1;
+  int32_t         putCalls = 0;
+};
+
+struct BlockingProducerSinkState {
+  std::atomic<bool>    putEntered{false};
+  std::atomic<bool>    releasePut{false};
+  std::atomic<bool>    destroyStarted{false};
+  std::atomic<int32_t> destroyCalls{0};
+};
+
+struct BlockingProducerSinkHandle {
+  SDataSinkHandle           sink;
+  BlockingProducerSinkState* state = nullptr;
+};
+
+struct BlockingProducerPutArg {
+  DataSinkProducerHandle producer;
+  std::atomic<int32_t>*   code;
+};
+
+int32_t blockingProducerSinkPut(SDataSinkHandle* pHandle, const SInputData*, bool* pContinue) {
+  auto* sink = reinterpret_cast<BlockingProducerSinkHandle*>(pHandle);
+  if (NULL == sink || NULL == sink->state || NULL == pContinue) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  sink->state->putEntered.store(true, std::memory_order_release);
+  while (!sink->state->releasePut.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  *pContinue = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t blockingProducerSinkDestroy(SDataSinkHandle* pHandle) {
+  auto* sink = reinterpret_cast<BlockingProducerSinkHandle*>(pHandle);
+  if (NULL == sink || NULL == sink->state) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  sink->state->destroyCalls.fetch_add(1, std::memory_order_release);
+  return TSDB_CODE_SUCCESS;
+}
+
+void* putBlockingProducerData(void* param) {
+  auto* putArg = static_cast<BlockingProducerPutArg*>(param);
+  SInputData input = {};
+  bool       shouldContinue = false;
+  putArg->code->store(dsPutDataBlockByProducer(putArg->producer, &input, &shouldContinue),
+                      std::memory_order_release);
+  return NULL;
+}
+
+void* destroyBlockingProducerSink(void* param) {
+  auto* sink = static_cast<BlockingProducerSinkHandle*>(param);
+  sink->state->destroyStarted.store(true, std::memory_order_release);
+  dsDestroyDataSinker(&sink->sink);
+  return NULL;
+}
+
+int32_t producerSinkTestPut(SDataSinkHandle* pHandle, const SInputData*, bool* pContinue) {
+  auto* pSink = reinterpret_cast<ProducerSinkTestHandle*>(pHandle);
+  ++pSink->putCalls;
+  *pContinue = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t producerAwareSinkTestPut(SDataSinkHandle* pHandle, int32_t paraId, const SInputData*, bool* pContinue) {
+  auto* pSink = reinterpret_cast<ProducerAwareSinkTestHandle*>(pHandle);
+  if (pSink->putCalls == 0) {
+    pSink->firstPara = paraId;
+  } else {
+    pSink->secondPara = paraId;
+  }
+  ++pSink->putCalls;
+  *pContinue = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t producerSinkTestGet(SDataSinkHandle*, SOutputData* pOutput) {
+  pOutput->queryEnd = true;
+  pOutput->bufStatus = DS_BUF_EMPTY;
+  return TSDB_CODE_SUCCESS;
+}
+
+void producerSinkTestEnd(SDataSinkHandle* pHandle, uint64_t) {
+  auto* pSink = reinterpret_cast<ProducerSinkTestHandle*>(pHandle);
+  ++pSink->endCalls;
+}
+
+TEST(DataSinkProducerTest, EndsSharedSinkAfterAllPreparedProducersFinish) {
+  ProducerSinkTestHandle sink = {};
+  sink.sink.fPut = producerSinkTestPut;
+  sink.sink.fEndPut = producerSinkTestEnd;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(&sink.sink, 2));
+
+  DataSinkProducerHandle first = nullptr;
+  DataSinkProducerHandle second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(&sink.sink, 0, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(&sink.sink, 1, &second));
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, second);
+
+  SInputData input = {};
+  bool       shouldContinue = false;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(first, &input, &shouldContinue));
+  EXPECT_TRUE(shouldContinue);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(first, 10));
+  EXPECT_EQ(0, sink.endCalls);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(second, &input, &shouldContinue));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(second, 20));
+  EXPECT_EQ(1, sink.endCalls);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(second, 30));
+  EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, dsFailProducer(second, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(second, 40));
+  EXPECT_EQ(1, sink.endCalls);
+  EXPECT_EQ(TSDB_CODE_QRY_INVALID_INPUT, dsPutDataBlockByProducer(first, &input, &shouldContinue));
+  EXPECT_EQ(2, sink.putCalls);
+
+  dsReleaseProducer(first);
+  dsReleaseProducer(second);
+}
+
+TEST(DataInserterCallbackTest, RejectsNullCallbackContextAndMessage) {
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, inserterCallback(nullptr, nullptr, TSDB_CODE_SUCCESS));
+}
+
+TEST(DataSinkProducerTest, PreservesProducerFailureForRepeatedEnd) {
+  ProducerSinkTestHandle sink = {};
+  sink.sink.fPut = producerSinkTestPut;
+  sink.sink.fEndPut = producerSinkTestEnd;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(&sink.sink, 1));
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(&sink.sink, 0, &producer));
+
+  const int32_t failureCode = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  ASSERT_EQ(failureCode, dsFailProducer(producer, failureCode));
+  EXPECT_EQ(failureCode, dsEndPutByProducer(producer, 0));
+  EXPECT_EQ(failureCode, dsEndPutByProducer(producer, 1));
+  EXPECT_EQ(0, sink.endCalls);
+
+  dsReleaseProducer(producer);
+}
+
+TEST(DataSinkProducerTest, DispatchesPutThroughProducerAwareSinkWithParaId) {
+  ProducerAwareSinkTestHandle sink = {};
+  sink.sink.fPut = producerSinkTestPut;
+  sink.sink.fPutByProducer = producerAwareSinkTestPut;
+  sink.sink.producerPutEnabled = true;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(&sink.sink, 2));
+  DataSinkProducerHandle first = nullptr;
+  DataSinkProducerHandle second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(&sink.sink, 11, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(&sink.sink, 22, &second));
+
+  SInputData input = {};
+  bool shouldContinue = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(first, &input, &shouldContinue));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(second, &input, &shouldContinue));
+  EXPECT_EQ(2, sink.putCalls);
+  EXPECT_EQ(11, sink.firstPara);
+  EXPECT_EQ(22, sink.secondPara);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(first, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(second, 0));
+  dsReleaseProducer(first);
+  dsReleaseProducer(second);
+}
+
+TEST(DataSinkProducerTest, OutputShardMetadataValidatesFetchAndSelectsOpenParas) {
+  ProducerSinkTestHandle sink = {};
+  sink.sink.fPut = producerSinkTestPut;
+  sink.sink.fEndPut = producerSinkTestEnd;
+  sink.sink.fGetData = producerSinkTestGet;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsConfigureOutputShards(&sink.sink, OUTPUT_SHARD_KEEP_INPUT, 2, 7));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(&sink.sink, 2));
+  DataSinkProducerHandle first = nullptr;
+  DataSinkProducerHandle second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(&sink.sink, 0, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(&sink.sink, 1, &second));
+
+  SArray* paraIds = taosArrayInit(2, sizeof(int32_t));
+  ASSERT_NE(nullptr, paraIds);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsSelectWakeupParas(&sink.sink, paraIds));
+  ASSERT_EQ(2, (int32_t)taosArrayGetSize(paraIds));
+  SOutputData output = {};
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShard(&sink.sink, 0, &output));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShard(&sink.sink, 1, &output));
+  EXPECT_EQ(TSDB_CODE_QRY_INVALID_INPUT, dsGetOutputShard(&sink.sink, 2, &output));
+
+  taosArrayDestroy(paraIds);
+  dsReleaseProducer(first);
+  dsReleaseProducer(second);
+}
+
+TEST(DataSinkProducerTest, DataSharderOwnsIndependentShardFetchState) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_KEEP_INPUT};
+  SArray* inputs = taosArrayInit(2, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq firstInput = {.paraId = 0, .inputShardId = 0};
+  SQueryParaReq secondInput = {.paraId = 1, .inputShardId = 1};
+  prepareDataSharderInput(&firstInput);
+  prepareDataSharderInput(&secondInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &firstInput));
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &secondInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_NE(nullptr, sink);
+  uint64_t flags = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetSinkFlags(sink, &flags));
+  // The sink reports what the caller must do differently, not what kind of sink it is: a sharder is
+  // asked for a mempool allocation just like a dispatcher that copies.
+  EXPECT_NE(0U, flags & DS_FLAG_USE_MEMPOOL);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 2));
+  DataSinkProducerHandle first = nullptr;
+  DataSinkProducerHandle second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 1, &second));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(first, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(second, 0));
+
+  SOutputData firstOutput = {};
+  SOutputData secondOutput = {};
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShard(sink, 0, &firstOutput));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShard(sink, 1, &secondOutput));
+  EXPECT_TRUE(firstOutput.queryEnd);
+  EXPECT_TRUE(secondOutput.queryEnd);
+
+  dsReleaseProducer(first);
+  dsReleaseProducer(second);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, StaticRouteShardsWaitForEveryPotentialProducer) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_STATIC_ROUTE};
+  SArray* inputs = taosArrayInit(2, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq firstInput = {.paraId = 0, .inputShardId = 0};
+  SQueryParaReq secondInput = {.paraId = 1, .inputShardId = 1};
+  prepareDataSharderInput(&firstInput);
+  prepareDataSharderInput(&secondInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &firstInput));
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &secondInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 2));
+  DataSinkProducerHandle first = nullptr;
+  DataSinkProducerHandle second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 1, &second));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(first, 0));
+
+  int64_t len = -1;
+  bool queryEnd = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, nullptr, &queryEnd));
+  EXPECT_EQ(0, len);
+  EXPECT_FALSE(queryEnd);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(second, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, nullptr, &queryEnd));
+  EXPECT_TRUE(queryEnd);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 1, &len, nullptr, &queryEnd));
+  EXPECT_TRUE(queryEnd);
+
+  dsReleaseProducer(first);
+  dsReleaseProducer(second);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, GroupHashRoutesEachPartitionGroupToOneBucket) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_HASH_GROUP};
+  SArray* inputs = taosArrayInit(2, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq firstInput = {.paraId = 0, .inputShardId = 0};
+  SQueryParaReq secondInput = {.paraId = 1, .inputShardId = 1};
+  prepareDataSharderInput(&firstInput);
+  prepareDataSharderInput(&secondInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &firstInput));
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &secondInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 2));
+  DataSinkProducerHandle first = nullptr;
+  DataSinkProducerHandle second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 1, &second));
+
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &column));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(block, 1));
+  int32_t value = 7;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char*>(&value), false));
+  block->info.rows = 1;
+  block->info.id.groupId = 17;
+  SInputData inputData = {.pData = block};
+  bool shouldContinue = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(first, &inputData, &shouldContinue));
+  EXPECT_TRUE(shouldContinue);
+  block->info.id.groupId = 18;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(second, &inputData, &shouldContinue));
+  EXPECT_TRUE(shouldContinue);
+
+  int64_t len = 0;
+  bool queryEnd = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 1, &len, nullptr, &queryEnd));
+  EXPECT_GT(len, 0);
+  EXPECT_FALSE(queryEnd);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, nullptr, &queryEnd));
+  EXPECT_GT(len, 0);
+  EXPECT_FALSE(queryEnd);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(first, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, nullptr, &queryEnd));
+  EXPECT_FALSE(queryEnd);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(second, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, nullptr, &queryEnd));
+  EXPECT_FALSE(queryEnd);
+
+  SOutputData output = {.pData = static_cast<char*>(taosMemoryMalloc((size_t)len))};
+  ASSERT_NE(nullptr, output.pData);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShard(sink, 0, &output));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, nullptr, &queryEnd));
+  EXPECT_TRUE(queryEnd);
+  taosMemoryFree(output.pData);
+  blockDataDestroy(block);
+  dsReleaseProducer(first);
+  dsReleaseProducer(second);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, GroupHashUsesGroupKeySlotsInsteadOfBlockGroupId) {
+  SParaExecDesc desc = {.enabled = true, .maxParaCount = 4, .outputMode = OUTPUT_SHARD_HASH_GROUP};
+  desc.pGroupKeySlots = taosArrayInit(1, sizeof(int16_t));
+  ASSERT_NE(nullptr, desc.pGroupKeySlots);
+  int16_t slotId = 0;
+  ASSERT_NE(nullptr, taosArrayPush(desc.pGroupKeySlots, &slotId));
+
+  SArray* inputs = taosArrayInit(1, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq producerInput = {.paraId = 0, .inputShardId = 0};
+  prepareDataSharderInput(&producerInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &producerInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 1));
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &producer));
+
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &column));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(block, 1));
+  int32_t groupKey = 42;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char*>(&groupKey), false));
+  block->info.rows = 1;
+  SInputData inputData = {.pData = block};
+  bool shouldContinue = false;
+  block->info.id.groupId = 3;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(producer, &inputData, &shouldContinue));
+  EXPECT_TRUE(shouldContinue);
+  block->info.id.groupId = 19;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(producer, &inputData, &shouldContinue));
+  EXPECT_TRUE(shouldContinue);
+
+  int32_t routedShardCount = 0;
+  for (int32_t shardId = 0; shardId < 4; ++shardId) {
+    int64_t len = 0;
+    bool queryEnd = true;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, shardId, &len, nullptr, &queryEnd));
+    if (len > 0) {
+      ++routedShardCount;
+    }
+  }
+  EXPECT_EQ(1, routedShardCount);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(producer, 0));
+  blockDataDestroy(block);
+  dsReleaseProducer(producer);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+  taosArrayDestroy(desc.pGroupKeySlots);
+}
+
+TEST(DataSinkProducerTest, GroupHashEncodesEachOutputShardOncePerInputBlock) {
+  SParaExecDesc desc = {.enabled = true, .maxParaCount = 4, .outputMode = OUTPUT_SHARD_HASH_GROUP};
+  desc.pGroupKeySlots = taosArrayInit(1, sizeof(int16_t));
+  ASSERT_NE(nullptr, desc.pGroupKeySlots);
+  int16_t groupKeySlot = 0;
+  ASSERT_NE(nullptr, taosArrayPush(desc.pGroupKeySlots, &groupKeySlot));
+
+  SArray* inputs = taosArrayInit(1, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq producerInput = {.paraId = 0, .inputShardId = 0};
+  prepareDataSharderInput(&producerInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &producerInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 1));
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &producer));
+
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData groupColumn = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  SColumnInfoData valueColumn = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 2);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &groupColumn));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &valueColumn));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(block, 8));
+  auto* groupData = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  auto* valueData = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+  ASSERT_NE(nullptr, groupData);
+  ASSERT_NE(nullptr, valueData);
+  for (int32_t row = 0; row < 8; ++row) {
+    int32_t group = row;
+    int32_t value = row + 100;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(groupData, row, reinterpret_cast<const char*>(&group), false));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(valueData, row, reinterpret_cast<const char*>(&value), false));
+  }
+  block->info.rows = 8;
+
+  SInputData inputData = {.pData = block};
+  bool shouldContinue = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(producer, &inputData, &shouldContinue));
+  EXPECT_TRUE(shouldContinue);
+  /* Put rows are batched in the producer's per-shard streams; ending the producer flushes the
+   * batches so the shards can be read. */
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(producer, 0));
+
+  int32_t totalRows = 0;
+  for (int32_t shardId = 0; shardId < 4; ++shardId) {
+    int64_t len = 0;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, shardId, &len, nullptr, nullptr));
+    if (len == 0) {
+      continue;
+    }
+    SOutputData output = {.pData = static_cast<char*>(taosMemoryMalloc((size_t)len))};
+    ASSERT_NE(nullptr, output.pData);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShard(sink, shardId, &output));
+    totalRows += output.numOfRows;
+
+    SSDataBlock* decoded = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&decoded));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(decoded, &groupColumn));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(decoded, &valueColumn));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, blockDecode(decoded, output.pData, nullptr));
+    auto* decodedGroup = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 0));
+    auto* decodedValue = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 1));
+    ASSERT_NE(nullptr, decodedGroup);
+    ASSERT_NE(nullptr, decodedValue);
+    for (int32_t row = 0; row < decoded->info.rows; ++row) {
+      int32_t group = *reinterpret_cast<int32_t*>(colDataGetData(decodedGroup, row));
+      int32_t value = *reinterpret_cast<int32_t*>(colDataGetData(decodedValue, row));
+      EXPECT_EQ(group + 100, value);
+    }
+    blockDataDestroy(decoded);
+    taosMemoryFree(output.pData);
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, shardId, &len, nullptr, nullptr));
+    EXPECT_EQ(0, len);
+  }
+  EXPECT_EQ(8, totalRows);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(producer, 0));
+  blockDataDestroy(block);
+  dsReleaseProducer(producer);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+  taosArrayDestroy(desc.pGroupKeySlots);
+}
+
+TEST(DataSinkProducerTest, EncodesSelectedRowsWithoutIntermediateBlock) {
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData intColumn = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  SColumnInfoData binaryColumn = createColumnInfoData(TSDB_DATA_TYPE_BINARY, 32, 2);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &intColumn));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &binaryColumn));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(block, 4));
+  auto* intData = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  auto* binaryData = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 1));
+  ASSERT_NE(nullptr, intData);
+  ASSERT_NE(nullptr, binaryData);
+  const char* values[] = {"zero", "one", "two", "three"};
+  for (int32_t row = 0; row < 4; ++row) {
+    int32_t value = row * 10;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(intData, row, reinterpret_cast<const char*>(&value), false));
+    if (row == 2) {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(binaryData, row, nullptr, true));
+      continue;
+    }
+    std::vector<char> encoded(strlen(values[row]) + VARSTR_HEADER_SIZE);
+    varDataLen(encoded.data()) = static_cast<VarDataLenT>(strlen(values[row]));
+    memcpy(varDataVal(encoded.data()), values[row], strlen(values[row]));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, colDataSetVal(binaryData, row, encoded.data(), false));
+  }
+  block->info.rows = 4;
+  const int32_t selectedRows[] = {3, 1, 2};
+  int32_t encodedSize = blockGetEncodeSizeOfSelectedRows(block, selectedRows, 3);
+  ASSERT_GT(encodedSize, 0);
+  std::vector<char> encoded(encodedSize);
+  int32_t encodedLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            blockEncodeSelectedRows(block, encoded.data(), encoded.size(), 2, selectedRows, 3, &encodedLen));
+  ASSERT_EQ(encodedSize, encodedLen);
+
+  SSDataBlock* decoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&decoded));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(decoded, &intColumn));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(decoded, &binaryColumn));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDecode(decoded, encoded.data(), nullptr));
+  ASSERT_EQ(3, decoded->info.rows);
+  auto* decodedInt = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 0));
+  auto* decodedBinary = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 1));
+  ASSERT_NE(nullptr, decodedInt);
+  ASSERT_NE(nullptr, decodedBinary);
+  EXPECT_EQ(30, *reinterpret_cast<int32_t*>(colDataGetData(decodedInt, 0)));
+  EXPECT_EQ(10, *reinterpret_cast<int32_t*>(colDataGetData(decodedInt, 1)));
+  EXPECT_EQ(20, *reinterpret_cast<int32_t*>(colDataGetData(decodedInt, 2)));
+  EXPECT_EQ("three", std::string(varDataVal(colDataGetData(decodedBinary, 0)),
+                                  varDataLen(colDataGetData(decodedBinary, 0))));
+  EXPECT_EQ("one", std::string(varDataVal(colDataGetData(decodedBinary, 1)),
+                                varDataLen(colDataGetData(decodedBinary, 1))));
+  EXPECT_TRUE(colDataIsNull_s(decodedBinary, 2));
+
+  blockDataDestroy(decoded);
+  blockDataDestroy(block);
+}
+
+TEST(DataSinkProducerTest, GroupHashUsesConfiguredOutputShardCountForOneProducer) {
+  SParaExecDesc desc = {.enabled = true, .maxParaCount = 4, .outputMode = OUTPUT_SHARD_HASH_GROUP};
+  SArray* inputs = taosArrayInit(1, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq input = {.paraId = 0, .inputShardId = 0};
+  prepareDataSharderInput(&input);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &input));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  // The shard catalogue is published when the producer set is known, not when the sink is built.
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 1));
+  SArray* outputShards = nullptr;
+  uint64_t version = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardList(sink, &outputShards, &version));
+  ASSERT_NE(nullptr, outputShards);
+  ASSERT_EQ(4, (int32_t)taosArrayGetSize(outputShards));
+  ASSERT_EQ(1, version);
+  for (int32_t i = 0; i < 4; ++i) {
+    const SOutputShardInfo* shard = static_cast<const SOutputShardInfo*>(taosArrayGet(outputShards, i));
+    ASSERT_NE(nullptr, shard);
+    EXPECT_EQ(i, shard->outputShardId);
+  }
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &producer));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsAddProducerRoutes(sink, 1, 0));
+
+  dsReleaseProducer(producer);
+  taosArrayDestroy(outputShards);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, StaticRouteHonorsPlannedShardCountAboveProducerCount) {
+  SParaExecDesc desc = {.enabled = true, .maxParaCount = 4, .outputMode = OUTPUT_SHARD_STATIC_ROUTE};
+  SArray* inputs = taosArrayInit(2, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq firstInput = {.paraId = 0, .inputShardId = 0};
+  SQueryParaReq secondInput = {.paraId = 1, .inputShardId = 1};
+  prepareDataSharderInput(&firstInput);
+  prepareDataSharderInput(&secondInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &firstInput));
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &secondInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 2));
+  SArray* outputShards = nullptr;
+  uint64_t version = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardList(sink, &outputShards, &version));
+  ASSERT_NE(nullptr, outputShards);
+  EXPECT_EQ(4, (int32_t)taosArrayGetSize(outputShards));
+  taosArrayDestroy(outputShards);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, AddedProducerKeepsExistingOutputShardRoutes) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_STATIC_ROUTE};
+  SArray* inputs = taosArrayInit(2, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq firstInput = {.paraId = 0, .inputShardId = 0};
+  SQueryParaReq secondInput = {.paraId = 1, .inputShardId = 1};
+  prepareDataSharderInput(&firstInput);
+  prepareDataSharderInput(&secondInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &firstInput));
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &secondInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  /* Producer 2 is added after the initial set; size the per-producer streams for the plan's
+   * upper bound before they are created. */
+  dsSetProducerCapacity(sink, 4);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 2));
+
+  DataSinkProducerHandle first = nullptr;
+  DataSinkProducerHandle second = nullptr;
+  DataSinkProducerHandle added = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 1, &second));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsAddProducerRoutes(sink, 2, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 2, &added));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(first, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(second, 0));
+
+  int64_t len = -1;
+  bool queryEnd = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, nullptr, &queryEnd));
+  EXPECT_FALSE(queryEnd);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(added, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, nullptr, &queryEnd));
+  EXPECT_TRUE(queryEnd);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 1, &len, nullptr, &queryEnd));
+  EXPECT_TRUE(queryEnd);
+
+  dsReleaseProducer(first);
+  dsReleaseProducer(second);
+  dsReleaseProducer(added);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, RemovesUnregisteredDynamicRoutesWithoutChangingOutputShards) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_STATIC_ROUTE};
+  SArray* inputs = taosArrayInit(1, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq input = {.paraId = 0, .inputShardId = 0};
+  prepareDataSharderInput(&input);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &input));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 1));
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &producer));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsAddProducerRoutes(sink, 1, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRemoveProducerRoutes(sink, 1));
+  DataSinkProducerHandle removed = nullptr;
+  EXPECT_EQ(TSDB_CODE_QRY_INVALID_INPUT, dsRegisterProducer(sink, 1, &removed));
+  EXPECT_EQ(nullptr, removed);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(producer, 0));
+  int64_t len = -1;
+  bool queryEnd = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, nullptr, &queryEnd));
+  EXPECT_TRUE(queryEnd);
+
+  dsReleaseProducer(producer);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, RemovesRegisteredStaticRouteProducerFromEveryOutputShard) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_STATIC_ROUTE};
+  SArray* inputs = taosArrayInit(2, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq firstInput = {.paraId = 0, .inputShardId = 0};
+  SQueryParaReq secondInput = {.paraId = 1, .inputShardId = 1};
+  prepareDataSharderInput(&firstInput);
+  prepareDataSharderInput(&secondInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &firstInput));
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &secondInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 2));
+  DataSinkProducerHandle first = nullptr;
+  DataSinkProducerHandle second = nullptr;
+  DataSinkProducerHandle added = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 1, &second));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsAddProducerRoutes(sink, 2, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 2, &added));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRemoveProducerRoutes(sink, 2));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(first, 0));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(second, 0));
+  for (int32_t shardId = 0; shardId < 2; ++shardId) {
+    int64_t len = -1;
+    bool queryEnd = false;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, shardId, &len, nullptr, &queryEnd));
+    EXPECT_TRUE(queryEnd);
+  }
+
+  dsReleaseProducer(first);
+  dsReleaseProducer(second);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, ActiveProducersFenceOutputShardVersion) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_KEEP_INPUT};
+  SArray* inputs = taosArrayInit(1, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq input = {.paraId = 0, .inputShardId = 0};
+  prepareDataSharderInput(&input);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &input));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 1));
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &producer));
+  EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, dsConfigureOutputShards(sink, OUTPUT_SHARD_KEEP_INPUT, 1, 2));
+
+  SArray* shards = nullptr;
+  uint64_t version = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardList(sink, &shards, &version));
+  ASSERT_NE(nullptr, shards);
+  EXPECT_EQ(1, (int32_t)taosArrayGetSize(shards));
+  EXPECT_EQ(1U, version);
+  taosArrayDestroy(shards);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(producer, 0));
+  dsReleaseProducer(producer);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, DefersSinkDestroyUntilRegisteredProducersRelease) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_KEEP_INPUT};
+  SArray* inputs = taosArrayInit(1, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq input = {.paraId = 0, .inputShardId = 0};
+  prepareDataSharderInput(&input);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &input));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 1));
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &producer));
+
+  dsDestroyDataSinker(sink);
+
+  SInputData inputData = {};
+  bool shouldContinue = true;
+  EXPECT_EQ(TSDB_CODE_QRY_INVALID_INPUT, dsPutDataBlockByProducer(producer, &inputData, &shouldContinue));
+  dsReleaseProducer(producer);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, DefersDestroyWhileProducerPutIsInFlight) {
+  BlockingProducerSinkState state = {};
+  auto* sink = static_cast<BlockingProducerSinkHandle*>(taosMemoryCalloc(1, sizeof(BlockingProducerSinkHandle)));
+  ASSERT_NE(nullptr, sink);
+  sink->sink.fPut = blockingProducerSinkPut;
+  sink->sink.fDestroy = blockingProducerSinkDestroy;
+  sink->state = &state;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(&sink->sink, 1));
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(&sink->sink, 0, &producer));
+
+  std::atomic<int32_t> putCode{TSDB_CODE_APP_ERROR};
+  BlockingProducerPutArg putArg = {.producer = producer, .code = &putCode};
+  TdThread putThread = {};
+  TdThread destroyThread = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosThreadCreate(&putThread, NULL, putBlockingProducerData, &putArg));
+  while (!state.putEntered.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosThreadCreate(&destroyThread, NULL, destroyBlockingProducerSink, sink));
+  while (!state.destroyStarted.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  EXPECT_EQ(0, state.destroyCalls.load(std::memory_order_acquire));
+
+  state.releasePut.store(true, std::memory_order_release);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosThreadJoin(putThread, NULL));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosThreadJoin(destroyThread, NULL));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, putCode.load(std::memory_order_acquire));
+  EXPECT_EQ(0, state.destroyCalls.load(std::memory_order_acquire));
+
+  dsReleaseProducer(producer);
+  EXPECT_EQ(1, state.destroyCalls.load(std::memory_order_acquire));
+}
+
+TEST(DataSinkProducerTest, TracksSharderCachedBytesUntilShardFetchConsumesBlock) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_KEEP_INPUT};
+  SArray* inputs = taosArrayInit(1, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq paraInput = {.paraId = 0, .inputShardId = 0};
+  prepareDataSharderInput(&paraInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &paraInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 1));
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &producer));
+
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &column));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(block, 1));
+  int32_t value = 42;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char*>(&value), false));
+  block->info.rows = 1;
+
+  SInputData inputData = {.pData = block};
+  bool shouldContinue = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(producer, &inputData, &shouldContinue));
+  EXPECT_TRUE(shouldContinue);
+  /* The put parks its rows in the producer's staging batch; ending the producer flushes the
+   * batch into the shard's cache. */
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(producer, 0));
+  uint64_t cachedBytes = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetCacheSize(sink, &cachedBytes));
+  ASSERT_GT(cachedBytes, 0U);
+
+  SOutputData output = {};
+  output.pData = static_cast<char*>(taosMemoryMalloc(cachedBytes));
+  ASSERT_NE(nullptr, output.pData);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShard(sink, 0, &output));
+  EXPECT_EQ(1, output.numOfRows);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetCacheSize(sink, &cachedBytes));
+  EXPECT_EQ(0U, cachedBytes);
+
+  taosMemoryFree(output.pData);
+  blockDataDestroy(block);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsEndPutByProducer(producer, 0));
+  dsReleaseProducer(producer);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+
+/* Records what the sink gives back, so a test can tell "returned to its producer" from "destroyed". */
+static int32_t gSharderReturnCount = 0;
+static SLocalBlockOrigin gSharderReturnOrigin = {0};
+static SSDataBlock* gSharderReturnBlock = nullptr;
+
+static int32_t captureSharderReturn(const SLocalBlockOrigin* pOrigin, SSDataBlock* pBlock) {
+  ++gSharderReturnCount;
+  gSharderReturnOrigin = *pOrigin;
+  gSharderReturnBlock = pBlock;
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * A sharder planned for block handoff must hand the pointer over instead of encoding it.
+ *
+ * The sink is asked for the same things an encoded fetch asks for -- a length, then that many bytes
+ * -- and what comes back is the block itself plus the ids needed to give it back. The routing sink
+ * is the one sink whose put must name a producer, so this also covers the entry a handoff has to go
+ * through; the copying path already used it.
+ */
+TEST(DataSinkProducerTest, SharderHandsOverBlockPointersInLocalExchangeMode) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_KEEP_INPUT};
+  SArray* inputs = taosArrayInit(1, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq paraInput = {.paraId = 0, .inputShardId = 0};
+  prepareDataSharderInput(&paraInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &paraInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink, true));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 1));
+  DataSinkProducerHandle producer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &producer));
+
+  qSetBlockOriginReturnFn(captureSharderReturn);
+
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(block, &column));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(block, 1));
+  int32_t value = 7;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char*>(&value), false));
+  block->info.rows = 1;
+
+  SLocalBlockOrigin origin = {.qId = 11, .cId = 22, .tId = 33, .eId = 4, .paraId = 0};
+  SInputData        inputData = {.pData = block, .pOrigin = &origin};
+  bool              shouldContinue = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(producer, &inputData, &shouldContinue));
+  EXPECT_TRUE(shouldContinue);
+
+  int64_t len = 0;
+  int64_t rawLen = 0;
+  bool    queryEnd = false;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShardLength(sink, 0, &len, &rawLen, &queryEnd));
+  ASSERT_EQ((int64_t)sizeof(SLocalFetchBlock), len);
+  ASSERT_EQ((int64_t)sizeof(SLocalFetchBlock), rawLen);
+
+  SOutputData output = {};
+  output.pData = static_cast<char*>(taosMemoryCalloc(1, (size_t)len));
+  ASSERT_NE(nullptr, output.pData);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsGetOutputShard(sink, 0, &output));
+  EXPECT_EQ(1, output.numOfBlocks);
+
+  SLocalFetchBlock handed = {};
+  TAOS_MEMCPY(&handed, output.pData, sizeof(handed));
+  EXPECT_EQ(LOCAL_FETCH_BLOCK_MAGIC, handed.magic);
+  EXPECT_EQ(block, handed.pBlock);
+  EXPECT_EQ(origin.qId, handed.origin.qId);
+  EXPECT_EQ(origin.cId, handed.origin.cId);
+  EXPECT_EQ(origin.tId, handed.origin.tId);
+  EXPECT_EQ(origin.eId, handed.origin.eId);
+
+  // Dropped instead of delivered: the payload still knows where it belongs, and the sink is asked.
+  dsReleaseOutputData(sink, output.pData);
+  EXPECT_EQ(1, gSharderReturnCount);
+  EXPECT_EQ(block, gSharderReturnBlock);
+  EXPECT_EQ(origin.tId, gSharderReturnOrigin.tId);
+
+  // A block still queued at teardown takes the same path, so the sink never destroys what a
+  // producer can still reuse.
+  SSDataBlock* queued = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&queued));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(queued, &column));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataEnsureCapacity(queued, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            colDataSetVal(static_cast<SColumnInfoData*>(taosArrayGet(queued->pDataBlock, 0)), 0,
+                          reinterpret_cast<const char*>(&value), false));
+  queued->info.rows = 1;
+  SInputData queuedInput = {.pData = queued, .pOrigin = &origin};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPutDataBlockByProducer(producer, &queuedInput, &shouldContinue));
+
+  int32_t beforeDestroy = gSharderReturnCount;
+  dsReleaseProducer(producer);
+  dsDestroyDataSinker(sink);
+  EXPECT_EQ(beforeDestroy + 1, gSharderReturnCount);
+  EXPECT_EQ(queued, gSharderReturnBlock);
+
+  qSetBlockOriginReturnFn(nullptr);
+  taosMemoryFree(output.pData);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, SharderWakeupSelectionFollowsRoutes) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_KEEP_INPUT};
+  SArray* inputs = taosArrayInit(2, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq firstInput = {.paraId = 10, .inputShardId = 0};
+  SQueryParaReq secondInput = {.paraId = 20, .inputShardId = 1};
+  prepareDataSharderInput(&firstInput);
+  prepareDataSharderInput(&secondInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &firstInput));
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &secondInput));
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 2));
+  DataSinkProducerHandle firstProducer = nullptr;
+  DataSinkProducerHandle secondProducer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &firstProducer));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 1, &secondProducer));
+
+  SArray* wakeups = taosArrayInit(2, sizeof(int32_t));
+  ASSERT_NE(nullptr, wakeups);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsSelectWakeupParas(sink, wakeups));
+  ASSERT_EQ(2, (int32_t)taosArrayGetSize(wakeups));
+  int32_t first = *(int32_t*)taosArrayGet(wakeups, 0);
+  int32_t second = *(int32_t*)taosArrayGet(wakeups, 1);
+  EXPECT_TRUE((first == 0 && second == 1) || (first == 1 && second == 0));
+
+  dsReleaseProducer(firstProducer);
+  dsReleaseProducer(secondProducer);
+
+  taosArrayDestroy(wakeups);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(DataSinkProducerTest, SharderWakeupSelectionCanTargetOneOutputShard) {
+  SParaExecDesc desc = {.enabled = true, .outputMode = OUTPUT_SHARD_KEEP_INPUT};
+  SArray* inputs = taosArrayInit(2, sizeof(SQueryParaReq));
+  ASSERT_NE(nullptr, inputs);
+  SQueryParaReq firstInput = {.paraId = 10, .inputShardId = 0};
+  SQueryParaReq secondInput = {.paraId = 20, .inputShardId = 1};
+  prepareDataSharderInput(&firstInput);
+  prepareDataSharderInput(&secondInput);
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &firstInput));
+  ASSERT_NE(nullptr, taosArrayPush(inputs, &secondInput));
+
+  DataSinkHandle sink = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsCreateDataSharderSink(&desc, inputs, &sink));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsPrepareProducers(sink, 2));
+  DataSinkProducerHandle firstProducer = nullptr;
+  DataSinkProducerHandle secondProducer = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 0, &firstProducer));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsRegisterProducer(sink, 1, &secondProducer));
+
+  SArray* wakeups = taosArrayInit(1, sizeof(int32_t));
+  ASSERT_NE(nullptr, wakeups);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, dsSelectWakeupParasByOutputShard(sink, 1, wakeups));
+  ASSERT_EQ(1, (int32_t)taosArrayGetSize(wakeups));
+  EXPECT_EQ(1, *(int32_t*)taosArrayGet(wakeups, 0));
+  EXPECT_EQ(TSDB_CODE_QRY_INVALID_INPUT, dsSelectWakeupParasByOutputShard(sink, 2, wakeups));
+
+  dsReleaseProducer(firstProducer);
+  dsReleaseProducer(secondProducer);
+
+  taosArrayDestroy(wakeups);
+  dsDestroyDataSinker(sink);
+  taosArrayDestroy(inputs);
+}
+
+TEST(ParaRangeTest, ValidatesHalfOpenOrdinalAndTimeRanges) {
+  SParaRange table = {.type = PARA_EXEC_TABLE, .tableListVersion = 3};
+  table.range.ordinal.begin = 1;
+  table.range.ordinal.end = 4;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, qValidateParaRange(&table, 4, 0));
+  table.range.ordinal.end = 5;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, qValidateParaRange(&table, 4, 0));
+  table.range.ordinal.begin = 4;
+  table.range.ordinal.end = 4;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, qValidateParaRange(&table, 4, 0));
+
+  SParaRange group = {.type = PARA_EXEC_GROUP, .tableListVersion = 3};
+  group.range.ordinal.begin = 2;
+  group.range.ordinal.end = 2;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, qValidateParaRange(&group, 0, 2));
+
+  SParaRange time = {.type = PARA_EXEC_TIME_RANGE};
+  time.range.timeRange.begin = 10;
+  time.range.timeRange.endExclusive = 20;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, qValidateParaRange(&time, 0, 0));
+  time.range.timeRange.endExclusive = 10;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, qValidateParaRange(&time, 0, 0));
+
+  SParaRange none = {.type = PARA_EXEC_NONE};
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, qValidateParaRange(&none, 0, 0));
+}
+
+TEST(QueryTableListTest, CreatesImmutableHalfOpenSlice) {
+  STableListInfo* legacy = tableListCreate();
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 101, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 102, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 103, 2));
+
+  SQueryTableList* list = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateQueryTableListFromLegacy(legacy, &list));
+  ASSERT_NE(nullptr, list);
+  EXPECT_NE(legacy->pTableList, list->pTableList);
+  EXPECT_EQ(3, (int32_t)taosArrayGetSize(list->pTableList));
+  ASSERT_NE(nullptr, list->pGroupIdMap);
+  uint64_t groupId = 2;
+  int32_t* groupSlot = static_cast<int32_t*>(taosHashGet(list->pGroupIdMap, &groupId, sizeof(groupId)));
+  ASSERT_NE(nullptr, groupSlot);
+  EXPECT_EQ(2, *groupSlot);
+
+  SQueryTableListSlice slice = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateQueryTableListSlice(list, 1, 3, 0, 0, &slice));
+  EXPECT_EQ(list, slice.pList);
+  EXPECT_EQ(1, slice.tableBegin);
+  EXPECT_EQ(3, slice.tableEnd);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, qCreateQueryTableListSlice(list, 3, 1, 0, 0, &slice));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, qCreateQueryTableListSlice(list, 0, 4, 0, 0, &slice));
+
+  qReleaseQueryTableList(slice.pList);
+  qReleaseQueryTableList(list);
+  tableListDestroy(legacy);
+}
+
+TEST(QueryTableListTest, BuildsIndependentRuntimeListFromParaSlice) {
+  STableListInfo* legacy = tableListCreate();
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 101, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 102, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 103, 2));
+
+  SQueryTableList* list = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateQueryTableListFromLegacy(legacy, &list));
+  ASSERT_NE(nullptr, list);
+
+  SParaRange range = {.type = PARA_EXEC_TABLE, .tableListVersion = list->version};
+  range.range.ordinal.begin = 1;
+  range.range.ordinal.end = 3;
+  SHashObj* slices = nullptr;
+  constexpr int64_t kScanNodeId = 73;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateScanTableListSliceMap(list, kScanNodeId, &range, &slices));
+  ASSERT_NE(nullptr, slices);
+
+  auto* scanSlice = static_cast<SScanTableListSlice*>(taosHashGet(slices, &kScanNodeId, sizeof(kScanNodeId)));
+  ASSERT_NE(nullptr, scanSlice);
+  EXPECT_EQ(1, scanSlice->slice.tableBegin);
+  EXPECT_EQ(3, scanSlice->slice.tableEnd);
+
+  STableListInfo* runtime = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateTableListInfoFromQuerySlice(&scanSlice->slice, &runtime));
+  ASSERT_NE(nullptr, runtime);
+  EXPECT_NE(legacy->pTableList, runtime->pTableList);
+  ASSERT_EQ(2, (int32_t)taosArrayGetSize(runtime->pTableList));
+  auto* first = static_cast<STableKeyInfo*>(taosArrayGet(runtime->pTableList, 0));
+  auto* second = static_cast<STableKeyInfo*>(taosArrayGet(runtime->pTableList, 1));
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, second);
+  EXPECT_EQ(102, first->uid);
+  EXPECT_EQ(103, second->uid);
+
+  tableListDestroy(runtime);
+  qDestroyScanTableListSliceMap(slices);
+  qReleaseQueryTableList(list);
+  tableListDestroy(legacy);
+}
+
+TEST(QueryTableListTest, ScanRuntimeOwnsOneImmutableSliceReference) {
+  STableListInfo* legacy = tableListCreate();
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 101, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 102, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 103, 2));
+
+  SQueryTableList* list = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateQueryTableListFromLegacy(legacy, &list));
+  SQueryTableListSlice slice = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateQueryTableListSlice(list, 1, 3, 0, 0, &slice));
+
+  SScanTableRuntime* runtime = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateScanTableRuntime(&slice, &runtime));
+  ASSERT_NE(nullptr, runtime);
+  ASSERT_NE(nullptr, runtime->pLegacy);
+  EXPECT_EQ(slice.pList, runtime->slice.pList);
+  EXPECT_EQ(1, runtime->slice.tableBegin);
+  EXPECT_EQ(3, runtime->slice.tableEnd);
+  EXPECT_EQ(2, (int32_t)taosArrayGetSize(runtime->pLegacy->pTableList));
+  EXPECT_EQ(102, static_cast<STableKeyInfo*>(taosArrayGet(runtime->pLegacy->pTableList, 0))->uid);
+  STableListInfo* legacyView = runtime->pLegacy;
+  ASSERT_NE(nullptr, legacyView->remainGroups);
+  EXPECT_EQ(2, (int32_t)taosHashGetSize(legacyView->remainGroups));
+  uint64_t removedGroupId = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosHashRemove(legacyView->remainGroups, &removedGroupId, sizeof(removedGroupId)));
+  EXPECT_EQ(1, (int32_t)taosHashGetSize(legacyView->remainGroups));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, qResetScanTableRuntime(runtime));
+  EXPECT_EQ(legacyView, runtime->pLegacy);
+  EXPECT_EQ(2, (int32_t)taosHashGetSize(legacyView->remainGroups));
+
+  qDestroyScanTableRuntime(runtime);
+  qReleaseQueryTableList(slice.pList);
+  qReleaseQueryTableList(list);
+  tableListDestroy(legacy);
+}
+
+TEST(QueryTableListTest, BuildsGroupSliceFromImmutableSnapshot) {
+  STableListInfo* legacy = tableListCreate();
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 101, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 102, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 103, 2));
+  legacy->numOfOuputGroups = 2;
+  legacy->groupOffset = static_cast<int32_t*>(taosMemoryCalloc(2, sizeof(int32_t)));
+  ASSERT_NE(nullptr, legacy->groupOffset);
+  legacy->groupOffset[0] = 0;
+  legacy->groupOffset[1] = 2;
+
+  SQueryTableList* list = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateQueryTableListFromLegacy(legacy, &list));
+  ASSERT_NE(nullptr, list);
+  int32_t groupCount = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qGetParaTableListGroupCount(list, &groupCount));
+  EXPECT_EQ(2, groupCount);
+
+  SParaRange range = {.type = PARA_EXEC_GROUP, .tableListVersion = list->version};
+  range.range.ordinal.begin = 1;
+  range.range.ordinal.end = 2;
+  SHashObj* slices = nullptr;
+  constexpr int64_t kScanNodeId = 74;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateScanTableListSliceMap(list, kScanNodeId, &range, &slices));
+  auto* scanSlice = static_cast<SScanTableListSlice*>(taosHashGet(slices, &kScanNodeId, sizeof(kScanNodeId)));
+  ASSERT_NE(nullptr, scanSlice);
+  EXPECT_EQ(2, scanSlice->slice.tableBegin);
+  EXPECT_EQ(3, scanSlice->slice.tableEnd);
+  EXPECT_EQ(1, scanSlice->slice.groupBegin);
+  EXPECT_EQ(2, scanSlice->slice.groupEnd);
+
+  STableListInfo* runtime = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateTableListInfoFromQuerySlice(&scanSlice->slice, &runtime));
+  ASSERT_NE(nullptr, runtime);
+  EXPECT_EQ(1, (int32_t)taosArrayGetSize(runtime->pTableList));
+  EXPECT_EQ(1, runtime->numOfOuputGroups);
+  ASSERT_NE(nullptr, runtime->groupOffset);
+  EXPECT_EQ(0, runtime->groupOffset[0]);
+  tableListDestroy(runtime);
+  qDestroyScanTableListSliceMap(slices);
+  qReleaseQueryTableList(list);
+  tableListDestroy(legacy);
+}
+
+TEST(QueryTableListTest, RejectsTableSliceThatSplitsImmutableGroups) {
+  STableListInfo* legacy = tableListCreate();
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 101, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 102, 1));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 103, 2));
+  legacy->numOfOuputGroups = 2;
+  legacy->groupOffset = static_cast<int32_t*>(taosMemoryCalloc(2, sizeof(int32_t)));
+  ASSERT_NE(nullptr, legacy->groupOffset);
+  legacy->groupOffset[0] = 0;
+  legacy->groupOffset[1] = 2;
+
+  SQueryTableList* list = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateQueryTableListFromLegacy(legacy, &list));
+  SParaRange range = {.type = PARA_EXEC_TABLE, .tableListVersion = list->version};
+  range.range.ordinal.begin = 1;
+  range.range.ordinal.end = 3;
+  SHashObj* slices = nullptr;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, qCreateScanTableListSliceMap(list, 75, &range, &slices));
+  EXPECT_EQ(nullptr, slices);
+
+  qReleaseQueryTableList(list);
+  tableListDestroy(legacy);
+}
+
+TEST(QueryTableListTest, FindsTableScanBelowNonScanRoot) {
+  STableListInfo* legacy = tableListCreate();
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 201, 11));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 202, 12));
+
+  SDataBlockDescNode scanDesc = {.dataBlockId = 91};
+  STableScanPhysiNode scanNode = {};
+  scanNode.scan.node.pOutputDataBlockDesc = &scanDesc;
+  STableScanInfo scanInfo = {};
+  scanInfo.base.pTableListInfo = legacy;
+  SOperatorInfo scanOperator = {};
+  scanOperator.operatorType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  scanOperator.info = &scanInfo;
+  scanOperator.pPhyNode = &scanNode;
+
+  SOperatorInfo* downstream[] = {&scanOperator};
+  SOperatorInfo root = {};
+  root.operatorType = QUERY_NODE_PHYSICAL_PLAN_SORT;
+  root.pDownstream = downstream;
+  root.numOfDownstream = 1;
+  SExecTaskInfo task = {};
+  task.pRoot = &root;
+  task.id.str = const_cast<char*>("snapshot-test");
+
+  int64_t scanNodeId = 0;
+  void* snapshot = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateParaTableListSnapshot(&task, &scanNodeId, &snapshot));
+  ASSERT_NE(nullptr, snapshot);
+  EXPECT_EQ(91, scanNodeId);
+  int32_t tableCount = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qGetParaTableListCount(snapshot, &tableCount));
+  EXPECT_EQ(2, tableCount);
+
+  qReleaseParaTableListSnapshot(snapshot);
+  tableListDestroy(legacy);
+}
+
+TEST(QueryTableListTest, AssignsUniqueSnapshotVersionAndRejectsStaleRange) {
+  STableListInfo* legacy = tableListCreate();
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tableListAddTableInfo(legacy, 301, 21));
+
+  SQueryTableList* first = nullptr;
+  SQueryTableList* second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateQueryTableListFromLegacy(legacy, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateQueryTableListFromLegacy(legacy, &second));
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, second);
+  EXPECT_GT(first->version, 0U);
+  EXPECT_EQ(first->version, first->catalogEpoch);
+  EXPECT_GT(second->version, first->version);
+
+  uint64_t catalogEpoch = 0;
+  uint64_t tableListVersion = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qGetQueryTableListSnapshotInfo(first, &catalogEpoch, &tableListVersion));
+  EXPECT_EQ(first->catalogEpoch, catalogEpoch);
+  EXPECT_EQ(first->version, tableListVersion);
+
+  SParaRange staleRange = {.type = PARA_EXEC_TABLE, .tableListVersion = second->version};
+  staleRange.range.ordinal.end = 1;
+  SHashObj* slices = nullptr;
+  EXPECT_EQ(TSDB_CODE_CTG_VG_META_MISMATCH,
+            qCreateScanTableListSliceMap(first, 75, &staleRange, &slices));
+  EXPECT_EQ(nullptr, slices);
+
+  qReleaseQueryTableList(second);
+  qReleaseQueryTableList(first);
+  tableListDestroy(legacy);
+}
 
 TEST(ExecTaskResultBlockTest, DiscardsStaleBlockWhenSlotHasReplacement) {
   SExecTaskInfo task = {};
@@ -4161,8 +5627,9 @@ TEST(SmaOneRowMaterializationTest, IsRestrictedToLocalBatchSmaScans) {
   STableScanBase scan = {};
 
   operatorInfo.pTaskInfo = &task;
+  operatorInfo.blockHandoff = BLOCK_HANDOFF_TRANSFER;
+  task.pRoot = &operatorInfo;
   task.execModel = OPTR_EXEC_MODEL_BATCH;
-  task.localFetch.directBlock = true;
   scan.dataBlockLoadFlag = FUNC_DATA_REQUIRED_SMA_LOAD;
 
   EXPECT_TRUE(scanTestCanMaterializeSmaAsOneRow(&operatorInfo, &scan));
@@ -4171,10 +5638,10 @@ TEST(SmaOneRowMaterializationTest, IsRestrictedToLocalBatchSmaScans) {
   EXPECT_FALSE(scanTestCanMaterializeSmaAsOneRow(&operatorInfo, &scan));
 
   task.execModel = OPTR_EXEC_MODEL_BATCH;
-  task.localFetch.directBlock = false;
+  operatorInfo.blockHandoff = BLOCK_HANDOFF_COPY;
   EXPECT_FALSE(scanTestCanMaterializeSmaAsOneRow(&operatorInfo, &scan));
 
-  task.localFetch.directBlock = true;
+  operatorInfo.blockHandoff = BLOCK_HANDOFF_TRANSFER;
   scan.dataBlockLoadFlag = FUNC_DATA_REQUIRED_DATA_LOAD;
   EXPECT_FALSE(scanTestCanMaterializeSmaAsOneRow(&operatorInfo, &scan));
 }
@@ -4313,29 +5780,6 @@ TEST(ConstantInputMaterializationTest, MaterializesOnlyDataParams) {
   taosMemoryFree(ctx.input.pData[0]);
   taosMemoryFree(ctx.input.pData);
   taosMemoryFree(ctx.input.pColumnDataAgg);
-}
-
-TEST(RawDirectBlockRecycleTest, IsRestrictedToLocalBatchRawScans) {
-  SExecTaskInfo task = {};
-  SOperatorInfo operatorInfo = {};
-  SSDataBlock   block = {};
-
-  operatorInfo.pTaskInfo = &task;
-  task.execModel = OPTR_EXEC_MODEL_BATCH;
-  task.localFetch.directBlock = true;
-
-  EXPECT_TRUE(scanTestCanRecycleRawDirectBlock(&operatorInfo, &block));
-
-  task.execModel = OPTR_EXEC_MODEL_STREAM;
-  EXPECT_FALSE(scanTestCanRecycleRawDirectBlock(&operatorInfo, &block));
-
-  task.execModel = OPTR_EXEC_MODEL_BATCH;
-  task.localFetch.directBlock = false;
-  EXPECT_FALSE(scanTestCanRecycleRawDirectBlock(&operatorInfo, &block));
-
-  task.localFetch.directBlock = true;
-  block.info.smaSourceRows = 1;
-  EXPECT_FALSE(scanTestCanRecycleRawDirectBlock(&operatorInfo, &block));
 }
 
 struct ExternalWindowStoreCreateSpyState {
@@ -4656,9 +6100,22 @@ TEST(VirtualAlignScanTest, DirectExchangeTakesOnlyThePublishedBlock) {
   root.pPhyNode = reinterpret_cast<SPhysiNode*>(&node);
   root.resultInfo.capacity = 2;
   node.alignSeedMode = ALIGN_SEED_PREV | ALIGN_SEED_NEXT;
-  local.directBlock = true;
+  // Ownership transfer is the plan's decision, and a transferring task must supply the sink
+  // callback; every published block is then handed over through putBlockFp unchanged.
+  root.blockHandoff = BLOCK_HANDOFF_TRANSFER;
   SArray* results = taosArrayInit(1, sizeof(SSDataBlock*));
   ASSERT_NE(nullptr, results);
+  local.putBlockFp = [](void* param, SSDataBlock* pBlock, bool* pContinue) -> int32_t {
+    SArray* collected = static_cast<SArray*>(param);
+    void*   tmp = taosArrayPush(collected, &pBlock);
+    if (tmp == NULL) {
+      blockDataDestroy(pBlock);
+      return terrno;
+    }
+    *pContinue = true;
+    return TSDB_CODE_SUCCESS;
+  };
+  local.putBlockParam = results;
   ASSERT_EQ(0, createInterpStoreTestBlock(1, 11, &scan.pBoundaryBlock));
   ASSERT_EQ(0, createInterpStoreTestBlock(1, 22, &scan.pResBlock));
   ASSERT_EQ(0, createInterpStoreTestBlock(1, 33, &scan.pVstbOutputBlock));
@@ -6266,6 +7723,9 @@ class OperatorParamOwnershipTest : public testing::Test {
     task = static_cast<SExecTaskInfo*>(
         taosMemoryCalloc(1, sizeof(SExecTaskInfo)));
     ASSERT_NE(task, nullptr);
+    // A real task is built by doCreateTask(), which initializes its block pool; this fixture builds
+    // one by hand and still destroys it through doDestroyTask(), so the pool needs the same setup.
+    optrBlockPoolInit(&task->blockPool);
     root.operatorType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
     task->pRoot = &root;
     for (size_t i = 0; i < 2; ++i) {
@@ -6581,6 +8041,373 @@ TEST(execUtilTest, federatedScanInitializesResultBlockCapacity) {
   EXPECT_EQ(pOperator->resultInfo.threshold, 3072);
 
   destroyOperator(pOperator);
+}
+
+TEST(execUtilTest, localMergeMembershipLifecycle) {
+  SLocalMergeNodeKey key = {.queryId = 41, .clientId = 42, .functionId = 43};
+  SLocalMergeMemberIdentity firstMember = {.isTaskPara = true, .paraId = 0};
+  SLocalMergeMemberIdentity secondMember = {.isTaskPara = true, .paraId = 1};
+  SLocalMergeHeader *first = nullptr;
+  SLocalMergeHeader *second = nullptr;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qGetNodeLocalMergeState(&key, 2, 1, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qGetNodeLocalMergeState(&key, 2, 1, &second));
+  ASSERT_EQ(TSDB_CODE_INVALID_PARA, qGetNodeLocalMergeState(&key, 2, 0, &second));
+  ASSERT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qCompleteLocalMergeMember(first, &firstMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qRegisterLocalMergeMember(first, &firstMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qRegisterLocalMergeMember(first, &secondMember));
+  ASSERT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qRegisterLocalMergeMember(first, &firstMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCompleteLocalMergeMember(first, &firstMember));
+  ASSERT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qCompleteLocalMergeMember(first, &firstMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCompleteLocalMergeMember(first, &secondMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCancelLocalMerge(first));
+
+  qReleaseLocalMergeState(first);
+  qReleaseLocalMergeState(second);
+
+  first = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qGetNodeLocalMergeState(&key, 1, 2, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCancelLocalMerge(first));
+  ASSERT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qRegisterLocalMergeMember(first, &firstMember));
+  qReleaseLocalMergeState(first);
+}
+
+TEST(execUtilTest, taskParaLocalMergeDoesNotShareNodeRegistryState) {
+  void *first = nullptr;
+  void *second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateTaskParaLocalMerge(81, 82, 83, 1, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCreateTaskParaLocalMerge(81, 82, 83, 1, &second));
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, second);
+  EXPECT_NE(first, second);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, qCompleteTaskParaLocalMerge(first, 0));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, qCompleteTaskParaLocalMerge(second, 0));
+  qReleaseTaskParaLocalMerge(first, false);
+  qReleaseTaskParaLocalMerge(second, false);
+}
+
+TEST(execUtilTest, localMergeNodeContractRejectsUnknownProducerAndFencesRetry) {
+  SArray *producers = taosArrayInit(2, sizeof(SLocalMergeProducerIdentity));
+  ASSERT_NE(nullptr, producers);
+  SLocalMergeProducerIdentity firstProducer = {.sId = 1, .queryId = 51, .clientId = 52, .taskId = 53, .refId = 54,
+                                                .execId = 55, .addr = {.nodeId = 56}};
+  SLocalMergeProducerIdentity secondProducer = {.sId = 2, .queryId = 51, .clientId = 52, .taskId = 57, .refId = 58,
+                                                 .execId = 59, .addr = {.nodeId = 60}};
+  ASSERT_NE(nullptr, taosArrayPush(producers, &secondProducer));
+  ASSERT_NE(nullptr, taosArrayPush(producers, &firstProducer));
+
+  uint64_t membershipVersion = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qBuildLocalMergeMembershipVersion(producers, &membershipVersion));
+  ASSERT_NE(0U, membershipVersion);
+  SLocalMergeRuntimeContract contract = {
+      .registryKey = {.queryId = 51, .clientId = 52, .functionId = 61},
+      .membershipVersion = membershipVersion,
+      .pProducerIds = producers,
+  };
+  SLocalMergeHeader *first = nullptr;
+  SLocalMergeHeader *second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qGetNodeLocalMergeStateByContract(&contract, 62, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qGetNodeLocalMergeStateByContract(&contract, 62, &second));
+  ASSERT_EQ(first, second);
+  EXPECT_EQ(LOCAL_MERGE_DNODE_VNODE_TASKS, first->scope);
+  EXPECT_EQ(2, first->expectedMembers);
+
+  SLocalMergeMemberIdentity firstMember = {.isTaskPara = false, .producer = firstProducer};
+  SLocalMergeMemberIdentity secondMember = {.isTaskPara = false, .producer = secondProducer};
+  SLocalMergeMemberIdentity unknownMember = {.isTaskPara = false, .producer = firstProducer};
+  unknownMember.producer.taskId = 63;
+  ASSERT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qRegisterLocalMergeMember(first, &unknownMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qRegisterLocalMergeMember(first, &firstMember));
+  ASSERT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qCompleteLocalMergeMember(first, &secondMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCompleteLocalMergeMember(first, &firstMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qRegisterLocalMergeMember(first, &secondMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCompleteLocalMergeMember(first, &secondMember));
+  EXPECT_EQ(LOCAL_MERGE_COMPLETE, first->state);
+
+  qReleaseLocalMergeState(first);
+  qReleaseLocalMergeState(second);
+
+  first = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qGetNodeLocalMergeStateByContract(&contract, 62, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCancelLocalMerge(first));
+  ASSERT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, qGetNodeLocalMergeStateByContract(&contract, 62, &second));
+  qReleaseLocalMergeState(first);
+  taosArrayDestroy(producers);
+}
+
+TEST(execUtilTest, localMergeNodeContractRejectsMismatchedMembership) {
+  SArray *producers = taosArrayInit(1, sizeof(SLocalMergeProducerIdentity));
+  ASSERT_NE(nullptr, producers);
+  SLocalMergeProducerIdentity producer = {.queryId = 71, .clientId = 72, .taskId = 73};
+  ASSERT_NE(nullptr, taosArrayPush(producers, &producer));
+  uint64_t membershipVersion = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qBuildLocalMergeMembershipVersion(producers, &membershipVersion));
+  SLocalMergeRuntimeContract contract = {
+      .registryKey = {.queryId = 71, .clientId = 72, .functionId = 74},
+      .membershipVersion = membershipVersion + 1,
+      .pProducerIds = producers,
+  };
+  SLocalMergeHeader *header = nullptr;
+  ASSERT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qGetNodeLocalMergeStateByContract(&contract, 75, &header));
+
+  contract.membershipVersion = membershipVersion;
+  contract.registryKey.clientId = 76;
+  ASSERT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qGetNodeLocalMergeStateByContract(&contract, 75, &header));
+  taosArrayDestroy(producers);
+}
+
+TEST(execUtilTest, nodeLocalMergeOpaqueProducerLifecycle) {
+  SArray* producers = taosArrayInit(2, sizeof(SLocalMergeProducerIdentity));
+  ASSERT_NE(nullptr, producers);
+  SLocalMergeProducerIdentity firstProducer = {.sId = 101, .queryId = 102, .clientId = 103, .taskId = 104,
+                                                .refId = 105, .execId = 106, .addr = {.nodeId = 107}};
+  SLocalMergeProducerIdentity secondProducer = firstProducer;
+  secondProducer.taskId = 108;
+  secondProducer.execId = 109;
+  ASSERT_NE(nullptr, taosArrayPush(producers, &firstProducer));
+  ASSERT_NE(nullptr, taosArrayPush(producers, &secondProducer));
+
+  uint64_t membershipVersion = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildLocalMergeMembershipVersion(producers, &membershipVersion));
+  SLocalMergeRuntimeContract contract = {
+      .registryKey = {.queryId = 102, .clientId = 103, .functionId = 110},
+      .membershipVersion = membershipVersion,
+      .pProducerIds = producers,
+  };
+  void* handle = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qAcquireNodeLocalMergeState(&contract, 111, &handle));
+  ASSERT_NE(nullptr, handle);
+
+  SLocalMergeMemberIdentity firstMember = {.isTaskPara = false, .producer = firstProducer};
+  SLocalMergeMemberIdentity secondMember = {.isTaskPara = false, .producer = secondProducer};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qRegisterNodeLocalMergeProducer(handle, &firstMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qRegisterNodeLocalMergeProducer(handle, &secondMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCompleteNodeLocalMergeProducer(handle, &firstMember));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCompleteNodeLocalMergeProducer(handle, &secondMember));
+  qFailNodeLocalMergeProducer(handle, &firstMember, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+
+  SLocalMergeHeader* header = static_cast<SLocalMergeHeader*>(handle);
+  EXPECT_EQ(LOCAL_MERGE_COMPLETE, header->state);
+  EXPECT_EQ(2, header->completedMembers);
+  qReleaseNodeLocalMergeState(handle, false);
+  taosArrayDestroy(producers);
+}
+
+TEST(execUtilTest, nodeLocalMergeFenceWaitsForOldReferences) {
+  SArray* producers = taosArrayInit(1, sizeof(SLocalMergeProducerIdentity));
+  ASSERT_NE(nullptr, producers);
+  SLocalMergeProducerIdentity oldProducer = {.sId = 121, .queryId = 122, .clientId = 123, .taskId = 124,
+                                              .refId = 125, .execId = 126, .addr = {.nodeId = 127}};
+  ASSERT_NE(nullptr, taosArrayPush(producers, &oldProducer));
+  uint64_t oldVersion = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildLocalMergeMembershipVersion(producers, &oldVersion));
+  SLocalMergeRuntimeContract oldContract = {
+      .registryKey = {.queryId = 122, .clientId = 123, .functionId = 128},
+      .membershipVersion = oldVersion,
+      .pProducerIds = producers,
+  };
+
+  void* first = nullptr;
+  void* second = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qAcquireNodeLocalMergeState(&oldContract, 129, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qAcquireNodeLocalMergeState(&oldContract, 129, &second));
+  bool released = true;
+  ASSERT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, qFenceNodeLocalMergeState(&oldContract, &released));
+  ASSERT_FALSE(released);
+  void* blocked = nullptr;
+  ASSERT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, qAcquireNodeLocalMergeState(&oldContract, 129, &blocked));
+
+  qReleaseNodeLocalMergeState(first, false);
+  ASSERT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, qFenceNodeLocalMergeState(&oldContract, &released));
+  ASSERT_FALSE(released);
+  qReleaseNodeLocalMergeState(second, false);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qFenceNodeLocalMergeState(&oldContract, &released));
+  ASSERT_TRUE(released);
+
+  SLocalMergeProducerIdentity newProducer = oldProducer;
+  newProducer.execId++;
+  taosArraySet(producers, 0, &newProducer);
+  uint64_t newVersion = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildLocalMergeMembershipVersion(producers, &newVersion));
+  SLocalMergeRuntimeContract newContract = oldContract;
+  newContract.membershipVersion = newVersion;
+  void* replacement = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qAcquireNodeLocalMergeState(&newContract, 129, &replacement));
+  SLocalMergeMemberIdentity staleMember = {.isTaskPara = false, .producer = oldProducer};
+  ASSERT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qRegisterNodeLocalMergeProducer(replacement, &staleMember));
+  qReleaseNodeLocalMergeState(replacement, true);
+  taosArrayDestroy(producers);
+}
+
+TEST(execUtilTest, localMergeReducerPayloadIsPublishedOnlyAfterCompletion) {
+  SArray* producers = taosArrayInit(2, sizeof(SLocalMergeProducerIdentity));
+  ASSERT_NE(nullptr, producers);
+  SLocalMergeProducerIdentity firstProducer = {.sId = 131, .queryId = 132, .clientId = 133, .taskId = 134,
+                                                .refId = 135, .execId = 136, .addr = {.nodeId = 137}};
+  SLocalMergeProducerIdentity secondProducer = firstProducer;
+  secondProducer.taskId++;
+  secondProducer.execId++;
+  ASSERT_NE(nullptr, taosArrayPush(producers, &firstProducer));
+  ASSERT_NE(nullptr, taosArrayPush(producers, &secondProducer));
+  uint64_t version = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildLocalMergeMembershipVersion(producers, &version));
+  SLocalMergeRuntimeContract contract = {
+      .registryKey = {.queryId = 132, .clientId = 133, .functionId = 138},
+      .membershipVersion = version,
+      .pProducerIds = producers,
+  };
+  void* handle = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qAcquireNodeLocalMergeState(&contract, 139, &handle));
+  SLocalMergeMemberIdentity first = {.isTaskPara = false, .producer = firstProducer};
+  SLocalMergeMemberIdentity second = {.isTaskPara = false, .producer = secondProducer};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qRegisterNodeLocalMergeProducer(handle, &first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qRegisterNodeLocalMergeProducer(handle, &second));
+
+  SLocalMergeReducerOps ops = {.reducerId = 139,
+                               .fpCreateState = createLocalMergeReducerState,
+                               .fpReducePut = putLocalMergeReducerState,
+                               .fpReduceEnd = endLocalMergeReducerState,
+                               .fpFreeState = freeLocalMergeReducerState};
+  int32_t initial = 10;
+  void* payload = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qInitLocalMergeReducer(handle, &ops, &initial, &payload));
+  ASSERT_NE(nullptr, payload);
+  void* samePayload = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qInitLocalMergeReducer(handle, &ops, &initial, &samePayload));
+  EXPECT_EQ(payload, samePayload);
+
+  int32_t firstValue = 3;
+  int32_t secondValue = 4;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qPutLocalMergeData(handle, &first, &firstValue));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qPutLocalMergeData(handle, &second, &secondValue));
+  const void* result = nullptr;
+  EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, qReadLocalMergeResult(handle, &result));
+  EXPECT_EQ(nullptr, result);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCompleteNodeLocalMergeProducer(handle, &first));
+  EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, qReadLocalMergeResult(handle, &result));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qCompleteNodeLocalMergeProducer(handle, &second));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qReadLocalMergeResult(handle, &result));
+  ASSERT_NE(nullptr, result);
+  const auto* state = static_cast<const LocalMergeReducerState*>(result);
+  EXPECT_EQ(17, state->value);
+  EXPECT_EQ(2, state->ended);
+
+  void* consumerHandle = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qAcquireNodeLocalMergeState(&contract, 139, &consumerHandle));
+  ASSERT_NE(nullptr, consumerHandle);
+  void* consumerPayload = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qInitLocalMergeReducer(consumerHandle, &ops, &initial, &consumerPayload));
+  EXPECT_EQ(payload, consumerPayload);
+  qReleaseNodeLocalMergeState(consumerHandle, false);
+
+  EXPECT_EQ(TSDB_CODE_QRY_INVALID_INPUT, qPutLocalMergeData(handle, &first, &firstValue));
+  qReleaseNodeLocalMergeState(handle, false);
+  taosArrayDestroy(producers);
+}
+
+TEST(execUtilTest, localMergeReducerConcurrentInitCreatesOnePayload) {
+  SArray* producers = taosArrayInit(1, sizeof(SLocalMergeProducerIdentity));
+  ASSERT_NE(nullptr, producers);
+  SLocalMergeProducerIdentity producer = {.sId = 141, .queryId = 142, .clientId = 143, .taskId = 144,
+                                           .refId = 145, .execId = 146, .addr = {.nodeId = 147}};
+  ASSERT_NE(nullptr, taosArrayPush(producers, &producer));
+  uint64_t version = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildLocalMergeMembershipVersion(producers, &version));
+  SLocalMergeRuntimeContract contract = {
+      .registryKey = {.queryId = 142, .clientId = 143, .functionId = 148},
+      .membershipVersion = version,
+      .pProducerIds = producers,
+  };
+  void* handle = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qAcquireNodeLocalMergeState(&contract, 149, &handle));
+
+  SLocalMergeReducerOps ops = {.reducerId = 149,
+                               .fpCreateState = createBlockingLocalMergeReducerState,
+                               .fpReducePut = putLocalMergeReducerState,
+                               .fpReduceEnd = endLocalMergeReducerState,
+                               .fpFreeState = freeLocalMergeReducerState};
+  int32_t initial = 10;
+  int32_t firstCode = TSDB_CODE_SUCCESS;
+  int32_t secondCode = TSDB_CODE_SUCCESS;
+  void* firstPayload = nullptr;
+  void* secondPayload = nullptr;
+  gBlockingReducerCreateCalls.store(0, std::memory_order_release);
+  gBlockingReducerCreateRelease.store(false, std::memory_order_release);
+
+  std::thread first([&]() { firstCode = qInitLocalMergeReducer(handle, &ops, &initial, &firstPayload); });
+  while (0 == gBlockingReducerCreateCalls.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::thread second([&]() { secondCode = qInitLocalMergeReducer(handle, &ops, &initial, &secondPayload); });
+  gBlockingReducerCreateRelease.store(true, std::memory_order_release);
+  first.join();
+  second.join();
+
+  EXPECT_EQ(TSDB_CODE_SUCCESS, firstCode);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, secondCode);
+  EXPECT_EQ(firstPayload, secondPayload);
+  EXPECT_EQ(1, gBlockingReducerCreateCalls.load(std::memory_order_acquire));
+  qReleaseNodeLocalMergeState(handle, true);
+  taosArrayDestroy(producers);
+}
+
+TEST(execUtilTest, localMergeMembershipVersionUsesCanonicalProducerFields) {
+  SLocalMergeProducerIdentity first = {};
+  SLocalMergeProducerIdentity second = {};
+  first.sId = 81;
+  first.queryId = 82;
+  first.clientId = 83;
+  first.taskId = 84;
+  first.refId = 85;
+  first.execId = 86;
+  first.addr.nodeId = 87;
+  first.addr.epSet.inUse = 0;
+  first.addr.epSet.numOfEps = 1;
+  TAOS_STRCPY(first.addr.epSet.eps[0].fqdn, "vnode-a");
+  first.addr.epSet.eps[0].port = 6030;
+  second = first;
+  second.taskId = 88;
+  second.addr.nodeId = 89;
+  TAOS_STRCPY(second.addr.epSet.eps[0].fqdn, "vnode-b");
+  second.addr.epSet.eps[0].port = 6040;
+
+  SArray* firstOrder = taosArrayInit(2, sizeof(SLocalMergeProducerIdentity));
+  SArray* reverseOrder = taosArrayInit(2, sizeof(SLocalMergeProducerIdentity));
+  ASSERT_NE(nullptr, firstOrder);
+  ASSERT_NE(nullptr, reverseOrder);
+  ASSERT_NE(nullptr, taosArrayPush(firstOrder, &first));
+  ASSERT_NE(nullptr, taosArrayPush(firstOrder, &second));
+
+  ASSERT_NE(nullptr, taosArrayPush(reverseOrder, &second));
+  ASSERT_NE(nullptr, taosArrayPush(reverseOrder, &first));
+
+  uint64_t firstVersion = 0;
+  uint64_t reverseVersion = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qBuildLocalMergeMembershipVersion(firstOrder, &firstVersion));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qBuildLocalMergeMembershipVersion(reverseOrder, &reverseVersion));
+  EXPECT_EQ(firstVersion, reverseVersion);
+
+  second.addr.epSet.eps[0].port = 6041;
+  taosArraySet(firstOrder, 1, &second);
+  uint64_t changedVersion = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qBuildLocalMergeMembershipVersion(firstOrder, &changedVersion));
+  EXPECT_NE(firstVersion, changedVersion);
+
+  SArray* emptyEndpoints = taosArrayInit(1, sizeof(SLocalMergeProducerIdentity));
+  ASSERT_NE(nullptr, emptyEndpoints);
+  SLocalMergeProducerIdentity localProducer = {.sId = 91, .queryId = 92, .clientId = 93, .taskId = 94,
+                                                .refId = 95, .execId = 96, .addr = {.nodeId = 97}};
+  ASSERT_NE(nullptr, taosArrayPush(emptyEndpoints, &localProducer));
+  uint64_t localVersion = 0;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tBuildLocalMergeMembershipVersion(emptyEndpoints, &localVersion));
+  EXPECT_NE(0U, localVersion);
+
+  localProducer.addr.epSet.inUse = 1;
+  taosArraySet(emptyEndpoints, 0, &localProducer);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tBuildLocalMergeMembershipVersion(emptyEndpoints, &localVersion));
+  taosArrayDestroy(emptyEndpoints);
+  taosArrayDestroy(firstOrder);
+  taosArrayDestroy(reverseOrder);
 }
 
 TEST(execUtilTest, referenceStaticMappingUsesPhysicalSlotsForTimestampValues) {
@@ -7865,6 +9692,9 @@ TEST_F(ReaderTableRangeOwnershipTest, TaskDestructionReleasesRanges) {
   ASSERT_EQ(0, qInstallReaderTableRanges(&task_, ranges_));
   auto *task = static_cast<SExecTaskInfo *>(taosMemoryCalloc(1, sizeof(SExecTaskInfo)));
   ASSERT_NE(nullptr, task);
+  // doDestroyTask() tears the block pool down even though this task never went through
+  // doCreateTask(), so initialize it exactly as the real constructor would.
+  optrBlockPoolInit(&task->blockPool);
   task->pReaderTableRanges = task_.pReaderTableRanges;
   task_.pReaderTableRanges = nullptr;
   task->pRoot = static_cast<SOperatorInfo *>(taosMemoryCalloc(1, sizeof(SOperatorInfo)));
@@ -13893,6 +15723,15 @@ struct ExternalWindowRoundTripOwner {
       goto _error;
     }
 
+    // A finished plan always carries a decided handoff mode; the executor rejects an undecided
+    // node rather than guessing. The planner writes this in setSubplanBlockHandoff(), but this
+    // fixture builds the plan by hand and hands it straight to the executor, so it must do the
+    // same before the plan is serialised.
+    pJoin->node.blockHandoff = BLOCK_HANDOFF_COPY;
+    pExternal->window.node.blockHandoff = BLOCK_HANDOFF_COPY;
+    pExternalInput->node.blockHandoff = BLOCK_HANDOFF_COPY;
+    pOtherInput->node.blockHandoff = BLOCK_HANDOFF_COPY;
+
     code = nodesListMakeStrictAppend(&pExternal->window.node.pChildren, reinterpret_cast<SNode *>(pExternalInput));
     if (code != TSDB_CODE_SUCCESS) {
       goto _error;
@@ -17841,7 +19680,7 @@ TEST_F(ExternalWindowOperatorTest, BroadcastSecondAppendFailureAllowsDirectDestr
 }
 
 TEST_F(ExternalWindowOperatorTest, BroadcastSecondPageReplayFailureAllowsRepeatedReset) {
-  constexpr int32_t          kRows = 20;
+  constexpr int32_t          kRows = 128;
   constexpr int32_t          kBinaryBytes = 1024;
   ExternalWindowFactoryOwner owner;
   ASSERT_EQ(owner.init({kRows}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, nullptr, true, false, 1, false, false, false,
@@ -17930,7 +19769,7 @@ TEST_F(ExternalWindowOperatorTest, BroadcastBenchmarkSelectsLegacyWithoutChangin
                   TSDB_CODE_SUCCESS);
         ASSERT_EQ(compact, !legacy);
         ASSERT_EQ(observations, 0);
-        ASSERT_EQ(pages, legacy ? 1000 : 4);
+        ASSERT_EQ(pages, legacy ? 1000 : 1);
       }
       EXPECT_EQ(rows, 4000);
       EXPECT_EQ(checksum, 4 * 999 * 1000 / 2);
@@ -17942,7 +19781,7 @@ TEST_F(ExternalWindowOperatorTest, BroadcastBenchmarkSelectsLegacyWithoutChangin
                 TSDB_CODE_SUCCESS);
       EXPECT_EQ(scans, 1000);
       EXPECT_EQ(scanRows, 1000);
-      EXPECT_EQ(replays, legacy ? 4000 : 16);
+      EXPECT_EQ(replays, legacy ? 4000 : 4);
       ASSERT_EQ(streamClearStatesForOperators(owner.pTaskInfo), TSDB_CODE_SUCCESS);
       ASSERT_EQ(extWinTestGetBroadcastBenchmarkState(owner.pTaskInfo->pRoot, &compact, &payload, &observations, &stage,
                                                      &pages),
@@ -18218,8 +20057,8 @@ TEST_F(ExternalWindowOperatorTest, BroadcastCompactsFragmentsLikeDensePhysicalPa
 }
 
 TEST_F(ExternalWindowOperatorTest, BroadcastCompactPageCapacityAndTailRespectInputOwnership) {
-  // A 4 KiB page holds 333 timestamp/int rows: 12 header + 3996 data + 84 bitmap bytes.
-  for (int32_t inputRows : {333, 334, 666}) {
+  // A 64 KiB page holds 5348 timestamp/int rows: 12 header + 64176 data + 1338 bitmap bytes.
+  for (int32_t inputRows : {5348, 5349, 10696}) {
     for (bool reusable : {false, true}) {
       SCOPED_TRACE(::testing::Message() << "rows=" << inputRows << " reusable=" << reusable);
       ExternalWindowFactoryOwner owner;
@@ -18244,7 +20083,7 @@ TEST_F(ExternalWindowOperatorTest, BroadcastCompactPageCapacityAndTailRespectInp
                 TSDB_CODE_SUCCESS);
       EXPECT_EQ(scanBlocks, inputRows * (reusable ? 1 : 2));
       EXPECT_EQ(scanRows, scanBlocks);
-      EXPECT_EQ(replayBlocks, 2 * ((inputRows + 332) / 333));
+      EXPECT_EQ(replayBlocks, 2 * ((inputRows + 5347) / 5348));
       EXPECT_EQ(replayRows, 2 * inputRows);
     }
   }
@@ -27171,6 +29010,9 @@ TEST(execUtilTest, interpMainFirstExchangeNotifyRequiresSingleSource) {
   op.pTaskInfo = &task;
   op.pPhyNode = reinterpret_cast<SPhysiNode*>(&exchangeNode);
   op.pOperatorGetParam = &getParam;
+  EXPECT_EQ(storeExchangeNotifyInfo(&op), TSDB_CODE_INVALID_PARA);
+  EXPECT_FALSE(info.notifyToSend);
+  ASSERT_EQ(exchangeTestInitNotifySourceState(&info), TSDB_CODE_SUCCESS);
   ASSERT_EQ(storeExchangeNotifyInfo(&op), TSDB_CODE_SUCCESS);
   EXPECT_TRUE(info.notifyToSend);
   EXPECT_EQ(info.notifySrcOpType,
@@ -27185,6 +29027,7 @@ TEST(execUtilTest, interpMainFirstExchangeNotifyRequiresSingleSource) {
   EXPECT_EQ(storeExchangeNotifyInfo(&op), TSDB_CODE_INVALID_PARA);
   EXPECT_FALSE(info.notifyToSend);
   taosArrayDestroy(info.pSources);
+  taosArrayDestroy(info.pSourceDataInfo);
 }
 
 TEST(execUtilTest, interpLegacyExchangeNotifyAllowsMultipleTableScans) {
@@ -30424,7 +32267,7 @@ TEST_F(ReaderGroupScanTest, DimensionCreateSetsGenerationBeforeScalarEvaluation)
     SExecTaskInfo *created = nullptr;
     EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY,
               createExecTaskInfo(plan, &created, &handle, 1, 7, nullptr,
-                                 stream ? OPTR_EXEC_MODEL_STREAM : OPTR_EXEC_MODEL_BATCH, &endpoints, false));
+                                 stream ? OPTR_EXEC_MODEL_STREAM : OPTR_EXEC_MODEL_BATCH, &endpoints, false, nullptr));
     EXPECT_EQ(nullptr, created);
     EXPECT_EQ(nullptr, dimensionCreateContext);
   }
@@ -30460,7 +32303,8 @@ TEST(ExecTaskPlanTest, creationFailuresPreserveOnlySchedulerOwnedPlans) {
           });
         }
         EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY,
-                  createExecTaskInfo(plan, &task, &handle, 1, 7, nullptr, OPTR_EXEC_MODEL_BATCH, nullptr, false));
+                  createExecTaskInfo(plan, &task, &handle, 1, 7, nullptr, OPTR_EXEC_MODEL_BATCH, nullptr, false,
+                                     nullptr));
       }
       EXPECT_EQ(nullptr, task);
       ASSERT_EQ(local ? withPlan : before, nodesTestGetLiveAllocations());
@@ -35017,7 +36861,6 @@ class StreamReaderDynamicFetchTest : public StreamReaderFetchReceiveTest {
       EXPECT_EQ(taosArrayGetSize(param->pUidList), 1);
       EXPECT_EQ(*static_cast<uint64_t *>(taosArrayGet(param->pUidList, 0)), 9101);
     }
-    qDestroyOperatorParam(decoded.pOpParam);
     tDestroySResFetchReq(&decoded);
   }
   void         *owner = nullptr;
@@ -35110,10 +36953,8 @@ TEST(execUtilTest, PartialTableScanParamDecodeCanBeDestroyed) {
   }
   EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, code);
   EXPECT_TRUE(gTableScanValueCallocFailed);
-  ASSERT_NE(nullptr, decoded.pOpParam);
-  EXPECT_EQ(nullptr, decoded.pOpParam->value);
-  qDestroyOperatorParam(decoded.pOpParam);
-  decoded.pOpParam = nullptr;
+  // The deserializer releases partial operator-param state on failure.
+  EXPECT_EQ(nullptr, decoded.pOpParam);
   tDestroySResFetchReq(&decoded);
 }
 

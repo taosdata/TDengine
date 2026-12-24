@@ -17,7 +17,159 @@
 
 // Compile the implementation in this test-only translation unit to use its private state without duplicating layouts.
 #ifndef TD_ASTRA_RPC
+#include "os.h"
+#include "trpc.h"
+
+static int32_t testCliFailThreadCreates = 0;
+static int32_t testCliThreadCreate(TdThread* tid, const TdThreadAttr* attr, void* (*start)(void*), void* arg);
+
+static int32_t g_testCliRpcFreeCalls = 0;
+static void*   g_testCliRpcFreeLast = NULL;
+void testCliRpcFreeContWrapper(void* cont);
+
+#define taosThreadCreate testCliThreadCreate
+#define rpcFreeCont testCliRpcFreeContWrapper
 #include "../src/transCli.c"
+#undef rpcFreeCont
+#undef taosThreadCreate
+
+void testCliRpcFreeContWrapper(void* cont) {
+  ++g_testCliRpcFreeCalls;
+  g_testCliRpcFreeLast = cont;
+  rpcFreeCont(cont);
+}
+
+static int32_t testCliThreadCreate(TdThread* tid, const TdThreadAttr* attr, void* (*start)(void*), void* arg) {
+  if (testCliFailThreadCreates > 0) {
+    --testCliFailThreadCreates;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
+  return taosThreadCreate(tid, attr, start, arg);
+}
+
+// Returns 0 when a failed first worker creation leaves the pool unavailable and
+// cliCrcPoolSubmit reports "not submitted" instead of queueing to a dead pool.
+int32_t testCliCrcPoolSubmitAfterThreadCreateFailure(int32_t failCount) {
+  testCliFailThreadCreates = failCount;
+  g_crcOnce = (TdThreadOnce)PTHREAD_ONCE_INIT;
+  g_crcHead = NULL;
+  g_crcTail = NULL;
+  g_crcStop = 0;
+  g_crcWorkers = 0;
+  g_crcPoolReady = 0;
+  (void)taosThreadOnce(&g_crcOnce, cliCrcPoolInit);
+  if (g_crcPoolReady) {
+    return -1;
+  }
+  bool submitted = cliCrcPoolSubmit(NULL, NULL, NULL, NULL, 0, 0, 0);
+  if (submitted) {
+    return 2;
+  }
+  return g_crcWorkers == 0 ? 0 : 3;
+}
+
+typedef struct {
+  STrans   instance;
+  SCliThrd thread;
+  SCliConn conn;
+  int32_t  callbacks;
+  int32_t  lastCode;
+  void*    lastCont;
+  void*    freedCont;
+  int32_t  freeCalls;
+} SInlineCrcPeer;
+
+static void inlineCrcCallback(void* arg, SRpcMsg* msg, SEpSet* eps) {
+  SInlineCrcPeer* peer = arg;
+  ++peer->callbacks;
+  peer->lastCode = msg->code;
+  peer->lastCont = msg->pCont;
+}
+
+// Drives a fetch response through cliHandleResp() with the CRC pool unavailable so the inline
+// fallback verifies it, and asserts that a failed checksum releases the response buffer.
+int32_t testCliInlineCrcFailureReleasesResponse(int32_t* callbacks, int32_t* lastCode, int32_t* contNull,
+                                                int32_t* freeCalls, int32_t* freedExpected) {
+  if (testCliCrcPoolSubmitAfterThreadCreateFailure(1) != 0) {
+    return -1;
+  }
+
+  SInlineCrcPeer* peer = taosMemoryCalloc(1, sizeof(SInlineCrcPeer));
+  if (peer == NULL) {
+    return -2;
+  }
+  int32_t code = 0;
+  peer->instance.cfp = inlineCrcCallback;
+  peer->instance.parent = peer;
+  peer->thread.pInst = &peer->instance;
+  peer->conn.hostThrd = &peer->thread;
+  transQueueInit(&peer->conn.reqsToSend, NULL);
+  transQueueInit(&peer->conn.reqsSentOut, NULL);
+  peer->conn.pQTable = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  if (peer->conn.pQTable == NULL) {
+    code = terrno;
+    goto _exit;
+  }
+  code = transInitBuffer(&peer->conn.readBuf);
+  if (code != 0) {
+    goto _exit;
+  }
+  int64_t   qid = 7;
+  STransCtx context = {.st = 12345};
+  code = taosHashPut(peer->conn.pQTable, &qid, sizeof(qid), &context, sizeof(context));
+  if (code != 0) {
+    goto _exit;
+  }
+
+  SCliReq* req = taosMemoryCalloc(1, sizeof(*req));
+  if (req == NULL) {
+    code = terrno;
+    goto _exit;
+  }
+  req->seq = 100;
+  req->msg.msgType = TDMT_SCH_FETCH;
+  transQueuePush(&peer->conn.reqsSentOut, &req->q);
+
+  STransMsgHead head = {0};
+  head.version = TRANS_VER;
+  head.msgLen = htonl(sizeof(head));
+  head.seqNum = taosHton64(100);
+  head.msgType = TDMT_SCH_FETCH_RSP;
+  head.code = htonl(0);
+  head.magicNum = htonl(0xdeadbeefu);
+  code = transConnBufferAppend(&peer->conn.readBuf, (char*)&head, sizeof(head));
+  if (code != 0) {
+    goto _exit;
+  }
+  if (!transReadComplete(&peer->conn.readBuf)) {
+    code = TSDB_CODE_INVALID_MSG;
+    goto _exit;
+  }
+  void* expectedCont = peer->conn.readBuf.buf + sizeof(STransMsgHead);
+  g_testCliRpcFreeCalls = 0;
+  g_testCliRpcFreeLast = NULL;
+
+  cliHandleResp(&peer->conn);
+
+  *callbacks = peer->callbacks;
+  *lastCode = peer->lastCode;
+  *contNull = peer->lastCont == NULL ? 1 : 0;
+  *freeCalls = g_testCliRpcFreeCalls;
+  *freedExpected = g_testCliRpcFreeLast == expectedCont ? 1 : 0;
+
+_exit:
+  while (transQueueSize(&peer->conn.reqsSentOut) > 0) {
+    queue* item = transQueuePop(&peer->conn.reqsSentOut);
+    destroyReq(QUEUE_DATA(item, SCliReq, q));
+  }
+  transDestroyBuffer(&peer->conn.readBuf);
+  if (peer->conn.pQTable != NULL) {
+    taosHashCleanup(peer->conn.pQTable);
+  }
+  taosMemoryFree(peer);
+  return code;
+}
 
 int32_t sendOnStoppedNativeQueue(void* client, SEpSet* eps, SRpcMsg* req, SRpcMsg* rsp, int32_t* sendCode) {
   STrans* inst = transInstAcquire(transGetInstMgt(), (int64_t)(intptr_t)client);

@@ -2262,7 +2262,8 @@ static int32_t translateAddPrecOutDouble(SFunctionNode* pFunc, char* pErrBuf, in
     return code;
   }
 
-  pFunc->node.resType = (SDataType){.bytes = tDataTypes[TSDB_DATA_TYPE_DOUBLE].bytes, .type = TSDB_DATA_TYPE_DOUBLE};
+  pFunc->node.resType =
+      (SDataType){.bytes = tDataTypes[TSDB_DATA_TYPE_DOUBLE].bytes, .type = TSDB_DATA_TYPE_DOUBLE, .precision = dbPrec};
   return TSDB_CODE_SUCCESS;
 }
 
@@ -3090,6 +3091,8 @@ static int32_t translateTimestampJoinKey(SFunctionNode* pFunc, char* pErrBuf,
 }
 
 static int32_t translateTimestampScale(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
   // TIMESTAMP expr, TINYINT target precision, optional BOOL range check.
   SNode* pPrecNode = nodesListGetNode(pFunc->pParameterList, 1);
   if (QUERY_NODE_VALUE != nodeType(pPrecNode)) {
@@ -5388,7 +5391,7 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
                    .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
-    .classification = FUNC_MGT_AGG_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_COUNT_LIKE_FUNC,
     .fqPushCap = 0x0,  // FQ_CAP_NONE
     .translateFunc = translateOutVarchar,
     .getEnvFunc   = getHLLFuncEnv,
@@ -5411,7 +5414,7 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
                    .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_BIGINT_TYPE}},
-    .classification = FUNC_MGT_AGG_FUNC,
+    .classification = FUNC_MGT_AGG_FUNC | FUNC_MGT_COUNT_LIKE_FUNC,
     .fqPushCap = 0x0,  // FQ_CAP_NONE
     .translateFunc = translateOutBigInt,
     .getEnvFunc   = getHLLFuncEnv,
@@ -9963,7 +9966,7 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                    .inputParaInfo[0][1] = {.isLastParam = false,
                                            .startParam = 2,
                                            .endParam = 2,
-                                           .validDataType = FUNC_PARAM_SUPPORT_TINYINT_TYPE,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_TINYINT_TYPE,
                                            .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
                                            .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
                                            .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},

@@ -25,6 +25,166 @@
 #include "tmisce.h"
 
 static int32_t schUpdateCurrentEpset(SSchTask *pTask, SSchJob* pJob);
+int32_t schNotifyTaskOnExecNode(SSchJob *pJob, SSchTask *pTask, ETaskNotifyType type);
+static int32_t schLocalMergeFunctionIdForTask(const SSchTask *pTask);
+
+enum { SCH_MAX_OUTPUT_SHARDS = 1000000 };
+
+static void schDestroyLocalMergeContract(SLocalMergeRuntimeContract* pContract) {
+  if (NULL != pContract) {
+    taosArrayDestroy(pContract->pProducerIds);
+    taosMemoryFree(pContract);
+  }
+}
+
+static SPhysiNode* schFindLocalMergeNode(SPhysiNode* pNode, ELocalMergeRole role, int32_t functionId) {
+  if (NULL == pNode) {
+    return NULL;
+  }
+  if (pNode->paraPlan.para.localMergeScope == LOCAL_MERGE_DNODE_VNODE_TASKS && pNode->paraPlan.para.localMergeRole == role &&
+      pNode->paraPlan.para.localMergeFunctionId == functionId) {
+    return pNode;
+  }
+
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    SPhysiNode* pFound = schFindLocalMergeNode((SPhysiNode*)pChild, role, functionId);
+    if (NULL != pFound) {
+      return pFound;
+    }
+  }
+  return NULL;
+}
+
+static SPhysiNode* schFindFirstLocalMergeNode(SPhysiNode* pNode, ELocalMergeRole role) {
+  if (NULL == pNode) {
+    return NULL;
+  }
+  if (pNode->paraPlan.para.localMergeScope == LOCAL_MERGE_DNODE_VNODE_TASKS && pNode->paraPlan.para.localMergeRole == role) {
+    return pNode;
+  }
+
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    SPhysiNode* pFound = schFindFirstLocalMergeNode((SPhysiNode*)pChild, role);
+    if (NULL != pFound) {
+      return pFound;
+    }
+  }
+  return NULL;
+}
+
+static int32_t schCompareLocalMergeTaskPtr(const void* pLeft, const void* pRight) {
+  const SSchTask* pLeftTask = *(SSchTask* const*)pLeft;
+  const SSchTask* pRightTask = *(SSchTask* const*)pRight;
+  if (pLeftTask->clientId != pRightTask->clientId) {
+    return pLeftTask->clientId < pRightTask->clientId ? -1 : 1;
+  }
+  if (pLeftTask->taskId != pRightTask->taskId) {
+    return pLeftTask->taskId < pRightTask->taskId ? -1 : 1;
+  }
+  return 0;
+}
+
+static bool schHasLocalMergeAddress(const SQueryNodeAddr* pAddr) {
+  return NULL != pAddr && pAddr->nodeId != 0 && pAddr->epSet.numOfEps > 0 &&
+         pAddr->epSet.numOfEps <= TSDB_MAX_REPLICA && pAddr->epSet.inUse >= 0 &&
+         pAddr->epSet.inUse < pAddr->epSet.numOfEps;
+}
+
+static bool schIsSameLocalMergeDnode(const SQueryNodeAddr* pLeft, const SQueryNodeAddr* pRight) {
+  if (!schHasLocalMergeAddress(pLeft) || !schHasLocalMergeAddress(pRight)) {
+    return false;
+  }
+  const SEp* pLeftEp = SCH_GET_CUR_EP(pLeft);
+  const SEp* pRightEp = SCH_GET_CUR_EP(pRight);
+  return pLeftEp->port == pRightEp->port && 0 == strcmp(pLeftEp->fqdn, pRightEp->fqdn);
+}
+
+static int32_t schGetLocalMergeTaskAddr(const SSchTask* pTask, SQueryNodeAddr* pAddr) {
+  if (NULL == pTask || NULL == pAddr || NULL == pTask->plan) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (schHasLocalMergeAddress(&pTask->succeedAddr)) {
+    *pAddr = pTask->succeedAddr;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (schHasLocalMergeAddress(&pTask->plan->execNode)) {
+    *pAddr = pTask->plan->execNode;
+    return TSDB_CODE_SUCCESS;
+  }
+  qError("%s cannot resolve local-merge execution address, taskId:%" PRIu64, __func__, pTask->taskId);
+  return TSDB_CODE_QRY_INVALID_INPUT;
+}
+
+static int32_t schCloneLocalMergeContract(const SLocalMergeRuntimeContract* pSrc,
+                                          SLocalMergeRuntimeContract** ppContract) {
+  if (NULL == pSrc || NULL == ppContract || NULL == pSrc->pProducerIds) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppContract = NULL;
+  SLocalMergeRuntimeContract* pContract = taosMemoryCalloc(1, sizeof(*pContract));
+  if (NULL == pContract) {
+    return terrno;
+  }
+  *pContract = *pSrc;
+  pContract->pProducerIds = taosArrayDup(pSrc->pProducerIds, NULL);
+  if (NULL == pContract->pProducerIds) {
+    taosMemoryFree(pContract);
+    return terrno;
+  }
+  *ppContract = pContract;
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool schLocalMergeContractsEqual(const SLocalMergeRuntimeContract* pLeft,
+                                        const SLocalMergeRuntimeContract* pRight) {
+  if (NULL == pLeft || NULL == pRight || NULL == pLeft->pProducerIds || NULL == pRight->pProducerIds ||
+      pLeft->registryKey.queryId != pRight->registryKey.queryId ||
+      pLeft->registryKey.clientId != pRight->registryKey.clientId ||
+      pLeft->registryKey.functionId != pRight->registryKey.functionId ||
+      pLeft->membershipVersion != pRight->membershipVersion ||
+      taosArrayGetSize(pLeft->pProducerIds) != taosArrayGetSize(pRight->pProducerIds)) {
+    return false;
+  }
+  uint64_t leftVersion = 0;
+  uint64_t rightVersion = 0;
+  return TSDB_CODE_SUCCESS == tBuildLocalMergeMembershipVersion(pLeft->pProducerIds, &leftVersion) &&
+         TSDB_CODE_SUCCESS == tBuildLocalMergeMembershipVersion(pRight->pProducerIds, &rightVersion) &&
+         leftVersion == pLeft->membershipVersion && rightVersion == pRight->membershipVersion &&
+         leftVersion == rightVersion;
+}
+
+/*
+ * A subplan's execution address is replaced with the serving endpoint when its response comes
+ * back, so a producer identity recomputed after the member ran can name another vnode of the
+ * same dnode than the one recorded when the contract was installed. Local-merge membership is
+ * scoped to the dnode, and the members already carry the installed contract in their serialized
+ * subplans; moving between vnodes of that dnode must therefore be treated as "same membership"
+ * instead of trying to replace contracts the in-flight messages cannot accept.
+ */
+static bool schLocalMergeContractsSameMembership(const SLocalMergeRuntimeContract* pLeft,
+                                                 const SLocalMergeRuntimeContract* pRight) {
+  if (NULL == pLeft || NULL == pRight || NULL == pLeft->pProducerIds || NULL == pRight->pProducerIds ||
+      pLeft->registryKey.queryId != pRight->registryKey.queryId ||
+      pLeft->registryKey.clientId != pRight->registryKey.clientId ||
+      pLeft->registryKey.functionId != pRight->registryKey.functionId ||
+      taosArrayGetSize(pLeft->pProducerIds) != taosArrayGetSize(pRight->pProducerIds)) {
+    return false;
+  }
+  for (int32_t i = 0; i < taosArrayGetSize(pLeft->pProducerIds); ++i) {
+    const SLocalMergeProducerIdentity* pLeftIdentity = taosArrayGet(pLeft->pProducerIds, i);
+    const SLocalMergeProducerIdentity* pRightIdentity = taosArrayGet(pRight->pProducerIds, i);
+    if (NULL == pLeftIdentity || NULL == pRightIdentity || pLeftIdentity->sId != pRightIdentity->sId ||
+        pLeftIdentity->queryId != pRightIdentity->queryId || pLeftIdentity->clientId != pRightIdentity->clientId ||
+        pLeftIdentity->taskId != pRightIdentity->taskId || pLeftIdentity->refId != pRightIdentity->refId ||
+        pLeftIdentity->execId != pRightIdentity->execId ||
+        !schIsSameLocalMergeDnode(&pLeftIdentity->addr, &pRightIdentity->addr)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 bool schTaskAllowFollowerRead(const SSchJob *pJob, const SSchTask *pTask) {
   return tsEnableFollowerRead && NULL != pJob && NULL != pTask && NULL != pTask->plan &&
@@ -54,6 +214,586 @@ void schFreeTask(SSchJob *pJob, SSchTask *pTask) {
   }
 
   taosArrayDestroy(pTask->profile.execTime);
+  taosArrayDestroy(pTask->pOutputShards);
+  pTask->pOutputShards = NULL;
+}
+
+int32_t schStoreTaskOutputShards(SSchTask *pTask, const SQueryTableRsp *pRsp) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pTask == NULL || pRsp == NULL) {
+    qError("%s invalid parameter, task:%p, response:%p", __func__, pTask, pRsp);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pRsp->hasOutputShards && !pRsp->paraOutputShardsCapable) {
+    qError("%s unnegotiated output shard response, taskId:%" PRIu64, __func__, pTask->taskId);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (pRsp->hasOutputShards &&
+      (pRsp->outputShardVersion == 0 || pRsp->pOutputShards == NULL || taosArrayGetSize(pRsp->pOutputShards) == 0)) {
+    qError("%s invalid output shard response, taskId:%" PRIu64 ", version:%" PRIu64 ", shards:%p", __func__,
+           pTask->taskId, pRsp->outputShardVersion, pRsp->pOutputShards);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (pRsp->hasOutputShards) {
+    int32_t shardCount = (int32_t)taosArrayGetSize(pRsp->pOutputShards);
+    if (shardCount <= 0 || shardCount > SCH_MAX_OUTPUT_SHARDS) {
+      qError("%s output shard count out of range, taskId:%" PRIu64 ", count:%d", __func__, pTask->taskId,
+             shardCount);
+      return TSDB_CODE_INVALID_MSG;
+    }
+    for (int32_t i = 0; i < shardCount; ++i) {
+      const SOutputShardInfo* pShard = taosArrayGet(pRsp->pOutputShards, i);
+      if (NULL == pShard || pShard->outputShardId < 0 || pShard->routeId < 0 || pShard->routeVersion == 0) {
+        qError("%s invalid output shard at index:%d, taskId:%" PRIu64, __func__, i, pTask->taskId);
+        return TSDB_CODE_INVALID_MSG;
+      }
+      if (pShard->sourceRange.type != PARA_EXEC_TABLE && pShard->sourceRange.type != PARA_EXEC_GROUP &&
+          pShard->sourceRange.type != PARA_EXEC_TIME_RANGE && pShard->sourceRange.type != PARA_EXEC_EXCHANGE &&
+          pShard->sourceRange.type != PARA_EXEC_BLOCK_RANGE) {
+        qError("%s invalid output shard range type:%d, taskId:%" PRIu64, __func__, pShard->sourceRange.type,
+               pTask->taskId);
+        return TSDB_CODE_INVALID_MSG;
+      }
+      if ((pShard->sourceRange.type == PARA_EXEC_TABLE || pShard->sourceRange.type == PARA_EXEC_GROUP) &&
+          (pShard->sourceRange.tableListVersion == 0 || pShard->sourceRange.range.ordinal.begin < 0 ||
+           pShard->sourceRange.range.ordinal.end < pShard->sourceRange.range.ordinal.begin)) {
+        qError("%s invalid ordinal output shard range, taskId:%" PRIu64 ", index:%d", __func__, pTask->taskId, i);
+        return TSDB_CODE_INVALID_MSG;
+      }
+      if (pShard->sourceRange.type == PARA_EXEC_TIME_RANGE &&
+          (pShard->sourceRange.tableListVersion != 0 ||
+           pShard->sourceRange.range.timeRange.begin >= pShard->sourceRange.range.timeRange.endExclusive)) {
+        qError("%s invalid time output shard range, taskId:%" PRIu64 ", index:%d", __func__, pTask->taskId, i);
+        return TSDB_CODE_INVALID_MSG;
+      }
+      /* A consumer may own more than one of the upstream's published shards, in which case
+       * its output shard reports the whole slice it consumed. The range only has to be a
+       * non-empty ordinal interval; its width is the consumer's share, not a single shard. */
+      if (pShard->sourceRange.type == PARA_EXEC_EXCHANGE &&
+          (pShard->sourceRange.tableListVersion != 0 || pShard->sourceRange.range.ordinal.begin < 0 ||
+           pShard->sourceRange.range.ordinal.end <= pShard->sourceRange.range.ordinal.begin)) {
+        qError("%s invalid exchange output shard range, taskId:%" PRIu64 ", index:%d", __func__, pTask->taskId, i);
+        return TSDB_CODE_INVALID_MSG;
+      }
+      if (pShard->sourceRange.type == PARA_EXEC_BLOCK_RANGE &&
+          (pShard->sourceRange.tableListVersion == 0 ||
+           pShard->sourceRange.range.blockRange.begin > pShard->sourceRange.range.blockRange.end)) {
+        qError("%s invalid block output shard range, taskId:%" PRIu64 ", index:%d", __func__, pTask->taskId, i);
+        return TSDB_CODE_INVALID_MSG;
+      }
+      for (int32_t j = 0; j < i; ++j) {
+        const SOutputShardInfo* pPrevious = taosArrayGet(pRsp->pOutputShards, j);
+        if (NULL != pPrevious && pPrevious->outputShardId == pShard->outputShardId) {
+          qError("%s duplicate output shard id:%d, taskId:%" PRIu64, __func__, pShard->outputShardId, pTask->taskId);
+          return TSDB_CODE_INVALID_MSG;
+        }
+      }
+    }
+  }
+  if (!pRsp->hasOutputShards && (pRsp->outputShardVersion != 0 || pRsp->pOutputShards != NULL)) {
+    qError("%s invalid empty output shard response, taskId:%" PRIu64 ", version:%" PRIu64 ", shards:%p", __func__,
+           pTask->taskId, pRsp->outputShardVersion, pRsp->pOutputShards);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  if (pTask->queryRspAccepted) {
+    qError("%s duplicate query response, taskId:%" PRIu64, __func__, pTask->taskId);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  SArray *pShards = NULL;
+  if (pRsp->hasOutputShards) {
+    pShards = taosArrayDup(pRsp->pOutputShards, NULL);
+    if (pShards == NULL) {
+      code = terrno;
+      qError("%s failed to clone output shards, taskId:%" PRIu64 ", code:%s", __func__, pTask->taskId,
+             tstrerror(code));
+      return code;
+    }
+  }
+
+  taosArrayDestroy(pTask->pOutputShards);
+  pTask->pOutputShards = pShards;
+  pTask->outputShardVersion = pRsp->hasOutputShards ? pRsp->outputShardVersion : 0;
+  pTask->queryRspAccepted = true;
+
+  return TSDB_CODE_SUCCESS;
+}
+
+typedef struct {
+  uint64_t        clientId;
+  uint64_t        taskId;
+  uint64_t        seriesId;
+  uint64_t        producerQueryId;
+  int32_t         execId;
+  int32_t         groupId;
+  SQueryNodeAddr  addr;
+  int32_t         fetchMsgType;
+  SArray*         pOutputShards;
+} SSchOutputShardRouteSnapshot;
+
+/*
+ * Copy the complete route generation under the source task lock before
+ * touching a consumer plan so every downstream source installed by one call
+ * observes one immutable generation.
+ */
+static int32_t schSnapshotOutputShardRoutes(SSchTask* pSrcTask, SSchOutputShardRouteSnapshot* pSnapshot) {
+  if (NULL == pSrcTask || NULL == pSrcTask->plan || NULL == pSnapshot) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  *pSnapshot = (SSchOutputShardRouteSnapshot){0};
+  pSnapshot->clientId = pSrcTask->clientId;
+  pSnapshot->taskId = pSrcTask->taskId;
+  pSnapshot->seriesId = pSrcTask->seriesId;
+  pSnapshot->execId = pSrcTask->execId;
+  pSnapshot->groupId = pSrcTask->plan->id.groupId;
+  pSnapshot->addr = pSrcTask->succeedAddr;
+  pSnapshot->fetchMsgType = SCH_FETCH_TYPE(pSrcTask);
+  if (NULL != pSrcTask->pOutputShards) {
+    pSnapshot->pOutputShards = taosArrayDup(pSrcTask->pOutputShards, NULL);
+    if (NULL == pSnapshot->pOutputShards) {
+      return terrno;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t schApplyParaDownstreamAffinity(SSchJob* pJob, const SSchTask* pSrcTask, SSchTask* pDstTask,
+                                              const SQueryNodeAddr* pSourceAddr) {
+  if (NULL == pSrcTask || NULL == pSrcTask->plan || NULL == pDstTask || NULL == pDstTask->plan ||
+      NULL == pSourceAddr) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  /*
+   * Same-node placement is a per-subplan property. The planner only marks a consumer when its
+   * construction guarantees that every upstream runs on the same node; the scheduler's job is to
+   * honour the mark, not to validate or clear it. A conflict therefore means the plan is wrong and
+   * is reported as a locality loss instead of silently copying across processes.
+   */
+  if (!pDstTask->plan->execOnChildNode) {
+    return TSDB_CODE_SUCCESS;
+  }
+  return schPinConsumerToProducer(pJob, pDstTask, pSourceAddr);
+}
+
+/*
+ * taskLockHeld says the caller already owns pDstTask->lock. Callers that hold it
+ * (the early-main-task registration path) must pass true because the lock is a
+ * non-recursive latch: taking it again here would deadlock.
+ */
+static int32_t schFillExchangeOutputShardsImpl(SSchJob* pJob, SSchTask* pSrcTask, SSchTask* pDstTask, bool localExec,
+                                               bool* pConsumerRestarted, bool taskLockHeld) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  SArray* pSources = NULL;
+  SSchOutputShardRouteSnapshot snapshot = {0};
+  bool    restarted = false;
+  if (NULL == pConsumerRestarted || NULL == pSrcTask || NULL == pDstTask || NULL == pSrcTask->plan ||
+      NULL == pDstTask->plan) {
+    qError("%s invalid parameter, job:%p, source:%p, destination:%p, restarted:%p", __func__, pJob, pSrcTask,
+           pDstTask, pConsumerRestarted);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pConsumerRestarted = false;
+  code = schSnapshotOutputShardRoutes(pSrcTask, &snapshot);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  snapshot.producerQueryId = pJob ? pJob->queryId : 0;
+  int32_t shardCount = snapshot.pOutputShards == NULL ? 0 : (int32_t)taosArrayGetSize(snapshot.pOutputShards);
+  uint64_t exchangeId = (pDstTask->taskId * 0x9E3779B97F4A7C15ULL) ^
+                        ((uint64_t)(uint32_t)snapshot.groupId << 1) ^ snapshot.producerQueryId;
+  if (0 == exchangeId) {
+    exchangeId = 1;
+  }
+  SDownstreamSourceNode source = {.type = QUERY_NODE_DOWNSTREAM_SOURCE,
+                                  .exchangeId = shardCount > 0 ? exchangeId : 0,
+                                  .clientId = snapshot.clientId,
+                                  .taskId = snapshot.taskId,
+                                  .sId = snapshot.seriesId,
+                                  .producerQueryId = snapshot.producerQueryId,
+                                  .execId = snapshot.execId,
+                                  .addr = snapshot.addr,
+                                  .fetchMsgType = snapshot.fetchMsgType,
+                                  .localExec = localExec,
+                                  .allowFollowerRead = schTaskAllowFollowerRead(pJob, pSrcTask)};
+  pSources = taosArrayInit(TMAX(shardCount, 1), sizeof(SDownstreamSourceNode));
+  if (NULL == pSources) {
+    code = terrno;
+    goto _return;
+  }
+  for (int32_t i = 0; i < TMAX(shardCount, 1); ++i) {
+    SDownstreamSourceNode routed = source;
+    if (shardCount > 0) {
+      SOutputShardInfo* shard = taosArrayGet(snapshot.pOutputShards, i);
+      if (shard == NULL) {
+        code = TSDB_CODE_SCH_INTERNAL_ERROR;
+        break;
+      }
+      routed.outputShardId = shard->outputShardId;
+      /* Version/route/range stay in the producer response for diagnostics; exchange sources
+       * only need the sink-local shard id and the exchange id. */
+    }
+    if (NULL == taosArrayPush(pSources, &routed)) {
+      code = terrno;
+      break;
+    }
+  }
+
+  if (TSDB_CODE_SUCCESS == code) {
+    bool replaced = false;
+    if (!taskLockHeld) SCH_LOCK_TASK(pDstTask);
+    SCH_LOCK(SCH_WRITE, &pDstTask->planLock);
+    code = schApplyParaDownstreamAffinity(pJob, pSrcTask, pDstTask, &snapshot.addr);
+    if (TSDB_CODE_SUCCESS != code) {
+      SCH_UNLOCK(SCH_WRITE, &pDstTask->planLock);
+      if (!taskLockHeld) SCH_UNLOCK_TASK(pDstTask);
+      goto _return;
+    }
+    if (SCH_TASK_ALREADY_LAUNCHED(pDstTask) && pDstTask->seriesId == snapshot.seriesId) {
+      if (NULL == pJob || SCH_GET_TASK_STATUS(pDstTask) != JOB_TASK_STATUS_EXEC || NULL == pDstTask->level) {
+        code = TSDB_CODE_QRY_IN_EXEC;
+      } else {
+        int32_t childReady = pDstTask->childReady;
+        code = schResetTaskForRetry(pJob, pDstTask);
+        if (TSDB_CODE_SUCCESS != code) {
+          SCH_UNLOCK(SCH_WRITE, &pDstTask->planLock);
+          if (!taskLockHeld) SCH_UNLOCK_TASK(pDstTask);
+          goto _return;
+        }
+        pDstTask->childReady = childReady;
+        SCH_SET_TASK_STATUS(pDstTask, JOB_TASK_STATUS_INIT);
+        (void)atomic_sub_fetch_32(&pDstTask->level->taskLaunchedNum, 1);
+        restarted = true;
+      }
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = qReplaceSubplanExecutionNodeForTask(pDstTask->plan, snapshot.groupId, snapshot.clientId,
+                                                  snapshot.taskId, pSources, &replaced);
+      if (TSDB_CODE_SUCCESS == code && !replaced) {
+        for (int32_t i = 0; i < taosArrayGetSize(pSources); ++i) {
+          SDownstreamSourceNode* pRouted = taosArrayGet(pSources, i);
+          if (NULL == pRouted) {
+            code = TSDB_CODE_SCH_INTERNAL_ERROR;
+            break;
+          }
+          code = qSetSubplanExecutionNode(pDstTask->plan, snapshot.groupId, pRouted);
+          if (TSDB_CODE_SUCCESS != code) {
+            break;
+          }
+        }
+      }
+    }
+    SCH_UNLOCK(SCH_WRITE, &pDstTask->planLock);
+    if (!taskLockHeld) SCH_UNLOCK_TASK(pDstTask);
+  }
+_return:
+  taosArrayDestroy(pSources);
+  taosArrayDestroy(snapshot.pOutputShards);
+  if (TSDB_CODE_SUCCESS == code && restarted) {
+    *pConsumerRestarted = true;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed to fill source:%" PRIu64 ", destination:%" PRIu64 ", code:%s", __func__, pSrcTask->taskId,
+           pDstTask->taskId, tstrerror(code));
+  }
+  return code;
+}
+
+int32_t schFillExchangeOutputShardsForJob(SSchJob* pJob, SSchTask* pSrcTask, SSchTask* pDstTask, bool localExec,
+                                          bool* pConsumerRestarted) {
+  return schFillExchangeOutputShardsImpl(pJob, pSrcTask, pDstTask, localExec, pConsumerRestarted, false);
+}
+
+int32_t schFillExchangeOutputShards(SSchTask* pSrcTask, SSchTask* pDstTask, bool localExec) {
+  bool restarted = false;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (NULL == pSrcTask) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  code = schFillExchangeOutputShardsForJob(NULL, pSrcTask, pDstTask, localExec, &restarted);
+
+  return code;
+}
+
+static int32_t schInstallLocalMergeRuntimeContractsLocked(SSchJob* pJob, SSchTask* pConsumerTask) {
+  if (NULL == pJob || NULL == pConsumerTask || NULL == pConsumerTask->plan || NULL == pConsumerTask->plan->pNode) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SCH_LOCK(SCH_READ, &pJob->localMergeFenceLock);
+  bool fenceActive = pJob->localMergeFenceActive &&
+                     pJob->localMergeFenceFunctionId == schLocalMergeFunctionIdForTask(pConsumerTask);
+  SCH_UNLOCK(SCH_READ, &pJob->localMergeFenceLock);
+  if (fenceActive) {
+    qError("%s local-merge group is fenced, consumer:%" PRIu64, __func__, pConsumerTask->taskId);
+    return TSDB_CODE_ACTION_IN_PROGRESS;
+  }
+
+  SPhysiNode* pConsumerNode = schFindFirstLocalMergeNode(pConsumerTask->plan->pNode, LOCAL_MERGE_ROLE_CONSUMER);
+  if (NULL == pConsumerNode) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pConsumerNode->paraPlan.para.localMergeFunctionId <= 0 || pConsumerNode->paraPlan.para.localMergeReducerId < 0 ||
+      NULL == pConsumerTask->children || taosArrayGetSize(pConsumerTask->children) <= 0) {
+    qError("%s invalid node local-merge consumer, taskId:%" PRIu64 ", functionId:%d, reducerId:%d, children:%d",
+           __func__, pConsumerTask->taskId, pConsumerNode->paraPlan.para.localMergeFunctionId, pConsumerNode->paraPlan.para.localMergeReducerId,
+           NULL == pConsumerTask->children ? 0 : (int32_t)taosArrayGetSize(pConsumerTask->children));
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t childNum = (int32_t)taosArrayGetSize(pConsumerTask->children);
+  SArray* pProducerTasks = taosArrayInit(childNum, POINTER_BYTES);
+  SArray* pLockedTasks = NULL;
+  SArray* pContracts = NULL;
+  SLocalMergeRuntimeContract contract = {0};
+  SQueryNodeAddr consumerAddr = {0};
+  if (NULL == pProducerTasks) {
+    return terrno;
+  }
+  SQueryNodeAddr firstProducerAddr = {0};
+  bool bindConsumerAddr = false;
+  for (int32_t i = 0; i < childNum; ++i) {
+    SSchTask** ppChild = taosArrayGet(pConsumerTask->children, i);
+    SQueryNodeAddr childAddr = {0};
+    if (NULL == ppChild || NULL == *ppChild || NULL == (*ppChild)->plan || NULL == (*ppChild)->plan->pNode) {
+      code = TSDB_CODE_SCH_INTERNAL_ERROR;
+      goto _return;
+    }
+    SPhysiNode* pProducerNode = schFindLocalMergeNode((*ppChild)->plan->pNode, LOCAL_MERGE_ROLE_PRODUCER,
+                                                       pConsumerNode->paraPlan.para.localMergeFunctionId);
+    if (NULL == pProducerNode || pProducerNode->paraPlan.para.localMergeReducerId != pConsumerNode->paraPlan.para.localMergeReducerId ||
+        TSDB_CODE_SUCCESS != (code = schGetLocalMergeTaskAddr(*ppChild, &childAddr))) {
+      qError("%s invalid node local-merge producer, consumer:%" PRIu64 ", child:%" PRIu64 ", functionId:%d",
+             __func__, pConsumerTask->taskId, (*ppChild)->taskId, pConsumerNode->paraPlan.para.localMergeFunctionId);
+      code = TSDB_CODE_QRY_INVALID_INPUT;
+      goto _return;
+    }
+    if (0 == i) {
+      firstProducerAddr = childAddr;
+    } else if (!schIsSameLocalMergeDnode(&firstProducerAddr, &childAddr)) {
+      qError("%s local-merge producers are on different dnodes, consumer:%" PRIu64 ", first:%" PRIu64
+             ", child:%" PRIu64,
+             __func__, pConsumerTask->taskId, (*(SSchTask**)taosArrayGet(pProducerTasks, 0))->taskId,
+             (*ppChild)->taskId);
+      code = TSDB_CODE_QRY_INVALID_INPUT;
+      goto _return;
+    }
+    if (NULL == taosArrayPush(pProducerTasks, ppChild)) {
+      code = terrno;
+      goto _return;
+    }
+  }
+
+  if (schHasLocalMergeAddress(&pConsumerTask->succeedAddr)) {
+    consumerAddr = pConsumerTask->succeedAddr;
+  } else if (schHasLocalMergeAddress(&pConsumerTask->plan->execNode)) {
+    consumerAddr = pConsumerTask->plan->execNode;
+  } else {
+    consumerAddr = firstProducerAddr;
+    bindConsumerAddr = true;
+  }
+  if (!schIsSameLocalMergeDnode(&consumerAddr, &firstProducerAddr)) {
+    qError("%s local-merge consumer is not colocated with producers, consumer:%" PRIu64
+           ", consumerNode:%d, producerNode:%d",
+           __func__, pConsumerTask->taskId, consumerAddr.nodeId, firstProducerAddr.nodeId);
+    code = TSDB_CODE_QRY_INVALID_INPUT;
+    goto _return;
+  }
+
+  contract.registryKey.queryId = pJob->queryId;
+  contract.registryKey.clientId = pConsumerTask->clientId;
+  contract.registryKey.functionId = pConsumerNode->paraPlan.para.localMergeFunctionId;
+  contract.pProducerIds = taosArrayInit(childNum, sizeof(SLocalMergeProducerIdentity));
+  if (NULL == contract.pProducerIds) {
+    code = terrno;
+    goto _return;
+  }
+
+  for (int32_t i = 0; i < childNum; ++i) {
+    SSchTask* pChild = *(SSchTask**)taosArrayGet(pProducerTasks, i);
+    SQueryNodeAddr childAddr = {0};
+    if (NULL == pChild || TSDB_CODE_SUCCESS != (code = schGetLocalMergeTaskAddr(pChild, &childAddr)) ||
+        !schIsSameLocalMergeDnode(&consumerAddr, &childAddr)) {
+      code = TSDB_CODE_QRY_INVALID_INPUT;
+      goto _return;
+    }
+    SLocalMergeProducerIdentity identity = {
+        .sId = pChild->seriesId,
+        .queryId = pJob->queryId,
+        .clientId = pChild->clientId,
+        .taskId = pChild->taskId,
+        .refId = pJob->refId,
+        // Before a producer starts its attempt schLaunchTaskImpl increments execId and marks the
+        // task EXEC atomically with respect to this installation. A task that has not started
+        // yet will use execId + 1; one already executing (serialized or between the increment
+        // and serialization) uses its current execId.
+        .execId = SCH_GET_TASK_STATUS(pChild) >= JOB_TASK_STATUS_EXEC ? pChild->execId
+                                                                     : pChild->execId + 1,
+        .addr = childAddr,
+    };
+    if (NULL == taosArrayPush(contract.pProducerIds, &identity)) {
+      code = terrno;
+      goto _return;
+    }
+  }
+  code = tBuildLocalMergeMembershipVersion(contract.pProducerIds, &contract.membershipVersion);
+  if (TSDB_CODE_SUCCESS != code) {
+    goto _return;
+  }
+
+  pLockedTasks = taosArrayInit(childNum + 1, POINTER_BYTES);
+  if (NULL == pLockedTasks || NULL == taosArrayPush(pLockedTasks, &pConsumerTask)) {
+    code = terrno;
+    goto _return;
+  }
+  for (int32_t i = 0; i < childNum; ++i) {
+    SSchTask* pChild = *(SSchTask**)taosArrayGet(pProducerTasks, i);
+    if (NULL == taosArrayPush(pLockedTasks, &pChild)) {
+      code = terrno;
+      goto _return;
+    }
+  }
+  // A task may join multiple groups, so every group must acquire plan locks in one order.
+  taosArraySort(pLockedTasks, schCompareLocalMergeTaskPtr);
+  for (int32_t i = 1; i < taosArrayGetSize(pLockedTasks); ++i) {
+    SSchTask* pPrevious = *(SSchTask**)taosArrayGet(pLockedTasks, i - 1);
+    SSchTask* pCurrent = *(SSchTask**)taosArrayGet(pLockedTasks, i);
+    if (0 == schCompareLocalMergeTaskPtr(&pPrevious, &pCurrent)) {
+      qError("%s duplicated local-merge member, consumer:%" PRIu64 ", task:%" PRIu64 ", client:%" PRIu64,
+             __func__, pConsumerTask->taskId, pCurrent->taskId, pCurrent->clientId);
+      code = TSDB_CODE_QRY_INVALID_INPUT;
+      goto _return;
+    }
+  }
+
+  pContracts = taosArrayInit(childNum + 1, POINTER_BYTES);
+  if (NULL == pContracts) {
+    code = terrno;
+    goto _return;
+  }
+  for (int32_t i = 0; i <= childNum; ++i) {
+    SLocalMergeRuntimeContract* pCopy = NULL;
+    code = schCloneLocalMergeContract(&contract, &pCopy);
+    if (TSDB_CODE_SUCCESS != code || NULL == taosArrayPush(pContracts, &pCopy)) {
+      schDestroyLocalMergeContract(pCopy);
+      if (TSDB_CODE_SUCCESS == code) {
+        code = terrno;
+      }
+      goto _return;
+    }
+  }
+
+  for (int32_t i = 0; i < taosArrayGetSize(pLockedTasks); ++i) {
+    SSchTask* pTask = *(SSchTask**)taosArrayGet(pLockedTasks, i);
+    SCH_LOCK(SCH_WRITE, &pTask->planLock);
+  }
+  SLocalMergeRuntimeContract* pInstalled = pConsumerTask->plan->pLocalMergeContract;
+  bool allInstalled = schLocalMergeContractsEqual(pInstalled, &contract);
+  for (int32_t i = 0; allInstalled && i < childNum; ++i) {
+    SSchTask* pChild = *(SSchTask**)taosArrayGet(pProducerTasks, i);
+    allInstalled = schLocalMergeContractsEqual(pChild->plan->pLocalMergeContract, &contract);
+  }
+  if (!allInstalled && schLocalMergeContractsSameMembership(pInstalled, &contract)) {
+    // The group was installed together with the consumer and only an endpoint recorded on one of
+    // its members moved within the dnode. Every serialized member message still carries
+    // pInstalled, so keep it: replacing contracts now is what the in-flight members refuse.
+    allInstalled = true;
+    for (int32_t i = 0; allInstalled && i < childNum; ++i) {
+      SSchTask* pChild = *(SSchTask**)taosArrayGet(pProducerTasks, i);
+      allInstalled = schLocalMergeContractsEqual(pChild->plan->pLocalMergeContract, pInstalled);
+    }
+  }
+  if (!allInstalled) {
+    if (bindConsumerAddr && NULL != pConsumerTask->candidateAddrs) {
+      code = TSDB_CODE_ACTION_IN_PROGRESS;
+    }
+    if (TSDB_CODE_SUCCESS == code && NULL != pConsumerTask->msg) {
+      code = TSDB_CODE_ACTION_IN_PROGRESS;
+    }
+    for (int32_t i = 0; TSDB_CODE_SUCCESS == code && i < childNum; ++i) {
+      SSchTask* pChild = *(SSchTask**)taosArrayGet(pProducerTasks, i);
+      if (NULL != pChild->msg) {
+        code = TSDB_CODE_ACTION_IN_PROGRESS;
+      }
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && !allInstalled) {
+    if (bindConsumerAddr) {
+      pConsumerTask->plan->execNode = consumerAddr;
+    }
+    SLocalMergeRuntimeContract* pCopy = *(SLocalMergeRuntimeContract**)taosArrayGet(pContracts, 0);
+    SLocalMergeRuntimeContract* pNull = NULL;
+    schDestroyLocalMergeContract(pConsumerTask->plan->pLocalMergeContract);
+    pConsumerTask->plan->pLocalMergeContract = pCopy;
+    taosArraySet(pContracts, 0, &pNull);
+    for (int32_t i = 0; i < childNum; ++i) {
+      SSchTask* pChild = *(SSchTask**)taosArrayGet(pProducerTasks, i);
+      pCopy = *(SLocalMergeRuntimeContract**)taosArrayGet(pContracts, i + 1);
+      schDestroyLocalMergeContract(pChild->plan->pLocalMergeContract);
+      pChild->plan->pLocalMergeContract = pCopy;
+      taosArraySet(pContracts, i + 1, &pNull);
+    }
+  }
+  for (int32_t i = (int32_t)taosArrayGetSize(pLockedTasks) - 1; i >= 0; --i) {
+    SSchTask* pTask = *(SSchTask**)taosArrayGet(pLockedTasks, i);
+    SCH_UNLOCK(SCH_WRITE, &pTask->planLock);
+  }
+
+_return:
+  if (NULL != pContracts) {
+    for (int32_t i = 0; i < taosArrayGetSize(pContracts); ++i) {
+      SLocalMergeRuntimeContract** ppContract = taosArrayGet(pContracts, i);
+      if (NULL != ppContract) {
+        schDestroyLocalMergeContract(*ppContract);
+      }
+    }
+  }
+  taosArrayDestroy(pContracts);
+  taosArrayDestroy(pLockedTasks);
+  taosArrayDestroy(contract.pProducerIds);
+  taosArrayDestroy(pProducerTasks);
+  if (TSDB_CODE_SUCCESS != code) {
+    qError("%s failed to install node local-merge contract, consumer:%" PRIu64 ", code:%s", __func__,
+           pConsumerTask->taskId, tstrerror(code));
+  }
+  return code;
+}
+
+int32_t schInstallLocalMergeRuntimeContracts(SSchJob* pJob, SSchTask* pConsumerTask) {
+  if (NULL == pJob || NULL == pConsumerTask || NULL == pConsumerTask->plan || NULL == pConsumerTask->plan->pNode) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SCH_LOCK(SCH_WRITE, &pJob->localMergeContractLock);
+  int32_t code = schInstallLocalMergeRuntimeContractsLocked(pJob, pConsumerTask);
+  SCH_UNLOCK(SCH_WRITE, &pJob->localMergeContractLock);
+  return code;
+}
+
+static int32_t schPrepareTaskLocalMergeContracts(SSchJob* pJob, SSchTask* pTask) {
+  if (NULL == pJob || NULL == pTask || NULL == pTask->plan) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  // Modify subplans are valid without an operator root and cannot carry a
+  // local-merge contract.
+  if (NULL == pTask->plan->pNode) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (NULL != schFindFirstLocalMergeNode(pTask->plan->pNode, LOCAL_MERGE_ROLE_CONSUMER)) {
+    return schInstallLocalMergeRuntimeContracts(pJob, pTask);
+  }
+  if (NULL == schFindFirstLocalMergeNode(pTask->plan->pNode, LOCAL_MERGE_ROLE_PRODUCER) || NULL == pTask->parents) {
+    return TSDB_CODE_SUCCESS;
+  }
+  for (int32_t i = 0; i < taosArrayGetSize(pTask->parents); ++i) {
+    SSchTask** ppParent = taosArrayGet(pTask->parents, i);
+    if (NULL != ppParent && NULL != *ppParent && NULL != (*ppParent)->plan && NULL != (*ppParent)->plan->pNode &&
+        NULL != schFindFirstLocalMergeNode((*ppParent)->plan->pNode, LOCAL_MERGE_ROLE_CONSUMER)) {
+      SCH_ERR_RET(schInstallLocalMergeRuntimeContracts(pJob, *ppParent));
+    }
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 void schInitTaskRetryInfo(SSchJob *pJob, SSchTask *pTask, SSchLevel *pLevel) {
@@ -136,19 +876,46 @@ int32_t schRecordTaskSucceedNode(SSchJob *pJob, SSchTask *pTask) {
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t schBindParentToChildNode(SSchJob* pJob, SSchTask* pParent, const SQueryNodeAddr* pChildAddr) {
+/*
+ * Whether two addresses name the same taosd process.
+ *
+ * A block handoff is a pointer handed across tasks, so what it needs is one process, not one
+ * vnode: a merge task and the scan tasks it consumes routinely run in different vnodes of the
+ * same taosd (nodeId is a vgroup id, epSet is the dnode). The local fetch channel reaches a
+ * producer task through the qworker registry of the whole process for exactly that reason.
+ */
+static bool schIsSameExecProcess(const SQueryNodeAddr* pLeft, const SQueryNodeAddr* pRight) {
+  if (NULL == pLeft || NULL == pRight) {
+    return false;
+  }
+  if (pLeft->epSet.numOfEps <= 0 || pRight->epSet.numOfEps <= 0) {
+    return false;
+  }
+  const SEp* pLeftEp = SCH_GET_CUR_EP(pLeft);
+  const SEp* pRightEp = SCH_GET_CUR_EP(pRight);
+  return pLeftEp->port == pRightEp->port && 0 == strcmp(pLeftEp->fqdn, pRightEp->fqdn);
+}
+
+int32_t schBindParentToChildNode(SSchJob* pJob, SSchTask* pParent, const SQueryNodeAddr* pChildAddr) {
   SSchTask* pTask = pParent;
 
   if (NULL == pParent || NULL == pChildAddr) {
     return TSDB_CODE_SCH_INTERNAL_ERROR;
   }
 
-  if (pParent->plan->execNode.epSet.numOfEps > 0 &&
-      (pParent->plan->execNode.nodeId != pChildAddr->nodeId ||
-       !isEpsetEqual(&pParent->plan->execNode.epSet, &pChildAddr->epSet))) {
-    SCH_TASK_ELOG("parent task has conflicting child execution nodes, parent:0x%" PRIx64 ", child node:%d",
-                  pParent->taskId, pChildAddr->nodeId);
-    return TSDB_CODE_SCH_INTERNAL_ERROR;
+  if (pParent->plan->execNode.epSet.numOfEps > 0) {
+    if (!schIsSameExecProcess(&pParent->plan->execNode, pChildAddr)) {
+      SCH_TASK_ELOG("parent task has conflicting child execution nodes, parent:0x%" PRIx64 ", child node:%d"
+                    ", parent node:%d, parent ep0:%s:%d, child ep0:%s:%d, parent type:%d gid:%d",
+                    pParent->taskId, pChildAddr->nodeId, pParent->plan->execNode.nodeId,
+                    SCH_GET_CUR_EP(&pParent->plan->execNode)->fqdn, SCH_GET_CUR_EP(&pParent->plan->execNode)->port,
+                    SCH_GET_CUR_EP(pChildAddr)->fqdn, SCH_GET_CUR_EP(pChildAddr)->port,
+                    (int32_t)pParent->plan->subplanType, pParent->plan->id.groupId);
+      return TSDB_CODE_SCH_INTERNAL_ERROR;
+    }
+
+    // The parent is already bound to the producer's process; a second producer merely confirms it.
+    return TSDB_CODE_SUCCESS;
   }
 
   pParent->plan->execNode = *pChildAddr;
@@ -163,6 +930,28 @@ static int32_t schBindParentToChildNode(SSchJob* pJob, SSchTask* pParent, const 
   }
 
   return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * Pin a consumer task to the process running one of its producers.
+ *
+ * A plan that carries an in-process block exchange expects the producer's blocks as pointers, so
+ * the two tasks have to share a taosd. When they cannot -- the producer succeeded somewhere else,
+ * or the consumer is already pinned to a different process -- there is no way to honour the plan,
+ * and copying instead would silently turn the query into something the plan does not describe.
+ * That is a locality loss, not a scheduling hiccup, so it gets its own code and fails the query.
+ *
+ * Caller must hold pConsumer->planLock.
+ */
+int32_t schPinConsumerToProducer(SSchJob* pJob, SSchTask* pConsumer, const SQueryNodeAddr* pProducerAddr) {
+  int32_t code = schBindParentToChildNode(pJob, pConsumer, pProducerAddr);
+  if (TSDB_CODE_SUCCESS == code) {
+    return code;
+  }
+
+  qError("QID:0x%" PRIx64 ", consumer task 0x%" PRIx64 " cannot be co-located with its producer, code:%x - %s",
+         pJob != NULL ? pJob->queryId : 0, SCH_TASK_ID(pConsumer), code, tstrerror(code));
+  return TSDB_CODE_QRY_BLOCK_HANDOFF_LOCALITY_LOST;
 }
 
 int32_t schAllocTaskExecNode(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr) {
@@ -445,36 +1234,26 @@ static int32_t schRegisterExchangeInput(SSchJob* pJob, SSchTask* pTask, SSchTask
   if (pJob->earlyMainTasks && pTask->seriesId != atomic_load_64(&pJob->seriesId)) {
     return TSDB_CODE_SCH_IGNORE_ERROR;
   }
-  SCH_LOCK(SCH_WRITE, &pParent->planLock);
-  if (pParent->plan->execOnChildNode) {
-    code = schBindParentToChildNode(pJob, pParent, &pTask->succeedAddr);
-    if (TSDB_CODE_SUCCESS != code) {
-      SCH_TASK_ELOG("bind parent task to child execution node failed, child:0x%" PRIx64 ", parent:0x%" PRIx64,
-                    pTask->taskId, pParent->taskId);
-    }
-  }
-  SDownstreamSourceNode source = {
-      .type = QUERY_NODE_DOWNSTREAM_SOURCE,
-      .clientId = pTask->clientId,
-      .taskId = pTask->taskId,
-      .sId = pTask->seriesId,
-      .execId = pTask->execId,
-      .addr = pTask->succeedAddr,
-      .fetchMsgType = SCH_FETCH_TYPE(pTask),
-      .localExec = SCH_IS_LOCAL_EXEC_TASK(pJob, pTask),
-      .producerQueryId = pJob->queryId,
-      .allowFollowerRead = schTaskAllowFollowerRead(pJob, pTask),
-  };
 
-  if (TSDB_CODE_SUCCESS == code) {
-    code = qSetSubplanExecutionNode(pParent->plan, pTask->plan->id.groupId, &source);
-  }
-  if (TSDB_CODE_SUCCESS != code) {
-    SCH_TASK_ELOG("qSetSubplanExecutionNode failed, groupId: %d", pTask->plan->id.groupId);
-  }
+  // Installing the exchange input binds the consumer to the producer's process
+  // and replaces its downstream sources with the producer's current output
+  // shard routes. The early-main-task caller already owns the consumer's task
+  // lock, and that lock is not recursive, so the fill must be told about it.
+  bool consumerRestarted = false;
+  SCH_ERR_RET(schFillExchangeOutputShardsImpl(pJob, pTask, pParent, SCH_IS_LOCAL_EXEC_TASK(pJob, pTask),
+                                              &consumerRestarted, pJob->earlyMainTasks));
 
-  SCH_UNLOCK(SCH_WRITE, &pParent->planLock);
-  SCH_ERR_RET(code);
+  if (consumerRestarted) {
+    SCH_TASK_DLOG("restart consumer task after output shard update, source:%" PRIu64 ", consumer:%" PRIu64,
+                  pTask->taskId, pParent->taskId);
+    SCH_ERR_RET(schDelayLaunchTask(pJob, pParent));
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pParent->waitRetry && pParent->seriesId == pJob->seriesId) {
+    SCH_TASK_DLOG("consumer task is being rebuilt after output shard update, source:%" PRIu64 ", consumer:%" PRIu64,
+                  pTask->taskId, pParent->taskId);
+    return TSDB_CODE_SUCCESS;
+  }
 
   int32_t readyNum = atomic_add_fetch_32(&pParent->childReady, 1);
 
@@ -524,6 +1303,27 @@ int32_t schProcessOnTaskSuccess(SSchJob *pJob, SSchTask *pTask) {
     }
   }
   if (parentNum == 0) {
+    /* A query whose level 0 carries several result tasks (every vgroup of a stable scan) fetches
+     * one stream per task: register the task before the job is announced as fetchable. A
+     * single-task level keeps the plain single-stream fetch untouched, unless that task publishes
+     * independent output shards: each shard then becomes its own fetch stream and the client
+     * fetches them concurrently. */
+    bool multiRoot = (0 == pTask->level->level && pTask->level->taskNum > 1 && SCH_IS_QUERY_JOB(pJob) &&
+                      SCH_JOB_NEED_FETCH(pJob) && SCH_TASK_NEED_FETCH(pTask));
+    bool orderedOutput = false;
+    if (NULL != pTask->plan && NULL != pTask->plan->pDataSink &&
+        QUERY_NODE_PHYSICAL_PLAN_SHARDER == nodeType((SNode*)pTask->plan->pDataSink)) {
+      orderedOutput = ((const SDataSharderNode*)pTask->plan->pDataSink)->shardOrderedOutput;
+    }
+    bool shardRoot = (0 == pTask->level->level && 1 == pTask->level->taskNum && SCH_IS_QUERY_JOB(pJob) &&
+                      SCH_JOB_NEED_FETCH(pJob) && SCH_TASK_NEED_FETCH(pTask) && !orderedOutput &&
+                      NULL != pTask->pOutputShards && taosArrayGetSize(pTask->pOutputShards) > 1);
+    if (multiRoot) {
+      SCH_ERR_RET(schRegisterFetchSource(pJob, pTask));
+    } else if (shardRoot) {
+      SCH_ERR_RET(schRegisterOutputShardFetchSources(pJob, pTask));
+    }
+
     int32_t taskDone = 0;
     if (SCH_JOB_NEED_WAIT(pJob)) {
       SCH_LOCK(SCH_WRITE, &pTask->level->lock);
@@ -535,7 +1335,7 @@ int32_t schProcessOnTaskSuccess(SSchJob *pJob, SSchTask *pTask) {
         SCH_TASK_DLOG("wait all tasks, done:%d, all:%d", taskDone, pTask->level->taskNum);
         return TSDB_CODE_SUCCESS;
       }
-      
+
       SCH_TASK_TLOG("taskDone number reach level task number, done:%d, total:%d", taskDone, pTask->level->taskNum);
 
       if (pTask->level->taskFailed > 0) {
@@ -544,9 +1344,11 @@ int32_t schProcessOnTaskSuccess(SSchJob *pJob, SSchTask *pTask) {
 
       SCH_RET(schSwitchJobStatus(pJob, JOB_TASK_STATUS_PART_SUCC, NULL));
     }
-    
+
+    if (!multiRoot || NULL == pJob->fetchTask) {
+      pJob->fetchTask = pTask;
+    }
     pJob->resNode = pTask->succeedAddr;
-    pJob->fetchTask = pTask;
 
     if (SCH_IS_PARENT_JOB(pJob)) {
       if (pJob->earlyMainTasks) {
@@ -562,6 +1364,14 @@ int32_t schProcessOnTaskSuccess(SSchJob *pJob, SSchTask *pTask) {
         }
         SCH_UNLOCK(SCH_WRITE, &pJob->subJobLock);
         return pending ? TSDB_CODE_SUCCESS : schPublishMainResult(pJob, result);
+      }
+      /* The first root stream makes the job fetchable; later ones only add a source. Switching
+       * FETCHING back to PARTIAL_SUCCEED is not a legal transition and would fail the job. */
+      if (multiRoot && JOB_TASK_STATUS_EXEC != SCH_GET_JOB_STATUS(pJob)) {
+        /* The first root stream already announced the job as fetchable and returned, the same
+         * way the single-root path returns from its status switch below. */
+        SCH_TASK_DLOG("root task ready after the job became fetchable, taskId:%" PRIu64, pTask->taskId);
+        return TSDB_CODE_SUCCESS;
       }
       SCH_RET(schSwitchJobStatus(pJob, JOB_TASK_STATUS_PART_SUCC, NULL));
     } else {
@@ -601,9 +1411,8 @@ int32_t schRescheduleTask(SSchJob *pJob, SSchTask *pTask) {
   if (SCH_TASK_TIMEOUT(pTask) && JOB_TASK_STATUS_EXEC == pTask->status && pJob->fetchTask != pTask &&
       taosArrayGetSize(pTask->candidateAddrs) > 1) {
     SCH_TASK_DLOG("task execId %d will be rescheduled now", pTask->execId);
-    schDropTaskOnExecNode(pJob, pTask);
-    taosHashClear(pTask->execNodes);
-
+    // The retry reset fences the entire local-merge group before it clears
+    // remote execution nodes, so the old attempt remains observable here.
     SCH_ERR_RET(schProcessOnTaskFailure(pJob, pTask, TSDB_CODE_SCH_TIMEOUT_ERROR));
   }
 
@@ -637,18 +1446,23 @@ int32_t schChkUpdateRedirectCtx(SSchJob *pJob, SSchTask *pTask, bool resetRetry)
   return TSDB_CODE_SUCCESS;
 }
 
-void schResetTaskForRetry(SSchJob *pJob, SSchTask *pTask) {
-  if (pJob->earlyMainTasks) {
-    SCH_LOCK(SCH_WRITE, &pJob->subJobLock);
-    pTask->waitingSubquery = false;
-    pTask->nextSubqueryDep = 0;
-    atomic_store_8(&pTask->outputPublished, 0);
-    SCH_UNLOCK(SCH_WRITE, &pJob->subJobLock);
-  }
-  (void)atomic_add_fetch_64(&pTask->launchSequence, 1);
-  int32_t flowCode = schLaunchTasksInFlowCtrlList(pJob, pTask);
-  if (TSDB_CODE_SUCCESS != flowCode) {
-    (void)schHandleJobFailure(pJob, flowCode);
+int32_t schResetTaskForRetry(SSchJob *pJob, SSchTask *pTask) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  // A NULL job reaches here from the standalone exchange-fill path, where no
+  // job-level subquery bookkeeping or flow control exists to reset.
+  if (pJob != NULL) {
+    if (pJob->earlyMainTasks) {
+      SCH_LOCK(SCH_WRITE, &pJob->subJobLock);
+      pTask->waitingSubquery = false;
+      pTask->nextSubqueryDep = 0;
+      atomic_store_8(&pTask->outputPublished, 0);
+      SCH_UNLOCK(SCH_WRITE, &pJob->subJobLock);
+    }
+    (void)atomic_add_fetch_64(&pTask->launchSequence, 1);
+    int32_t flowCode = schLaunchTasksInFlowCtrlList(pJob, pTask);
+    if (TSDB_CODE_SUCCESS != flowCode) {
+      (void)schHandleJobFailure(pJob, flowCode);
+    }
   }
   pTask->waitRetry = true;
 
@@ -656,6 +1470,20 @@ void schResetTaskForRetry(SSchJob *pJob, SSchTask *pTask) {
     UNUSED(taosTmrStop(pTask->delayTimer));
   }
 
+  /* Fence every member before dropping execution nodes.  A failed or timed
+   * out fence deliberately leaves the job fenced and prevents stale launch. */
+  int32_t functionId = schLocalMergeFunctionIdForTask(pTask);
+  if (functionId > 0 &&
+      (NULL == pJob || pJob->localMergeFencePreparedSeries != pJob->seriesId ||
+       pJob->localMergeFencePreparedFunctionId != functionId)) {
+    code = schFenceLocalMergeTask(pJob, pTask);
+    if (TSDB_CODE_SUCCESS != code) {
+      qError("%s local-merge fence failed, taskId:%" PRIu64 ", code:%s", __func__, pTask->taskId, tstrerror(code));
+      return code;
+    }
+    pJob->localMergeFencePreparedSeries = pJob->seriesId;
+    pJob->localMergeFencePreparedFunctionId = functionId;
+  }
   schDropTaskOnExecNode(pJob, pTask);
   taosHashClear(pTask->execNodes);
   (void)schRemoveTaskFromExecList(pJob, pTask);  // ignore error
@@ -668,7 +1496,14 @@ void schResetTaskForRetry(SSchJob *pJob, SSchTask *pTask) {
   }
   pTask->lastMsgType = 0;
   pTask->childReady = 0;
+  taosArrayDestroy(pTask->pOutputShards);
+  pTask->pOutputShards = NULL;
+  pTask->outputShardVersion = 0;
+  pTask->queryRspAccepted = false;
+  pTask->runtimeParaSetVersion = 0;
+  pTask->runtimeParaSetExecId = -1;
   TAOS_MEMSET(&pTask->succeedAddr, 0, sizeof(pTask->succeedAddr));
+  return TSDB_CODE_SUCCESS;
 }
 
 #if 0
@@ -684,7 +1519,7 @@ int32_t schDoTaskRedirect(SSchJob *pJob, SSchTask *pTask, SDataBuf *pData, int32
 
   SCH_ERR_JRET(schChkUpdateRedirectCtx(pJob, pTask, pData ? pData->pEpSet : NULL, rspCode));
 
-  schResetTaskForRetry(pJob, pTask);
+  SCH_ERR_RET(schResetTaskForRetry(pJob, pTask));
 
   if (SCH_IS_DATA_BIND_TASK(pTask)) {
     if (pData && pData->pEpSet) {
@@ -1197,6 +2032,198 @@ void schDropTaskOnExecNode(SSchJob *pJob, SSchTask *pTask) {
   SCH_TASK_DLOG("task has been dropped on %d exec nodes", size);
 }
 
+static int32_t schLocalMergeFunctionIdForTask(const SSchTask *pTask) {
+  if (NULL == pTask || NULL == pTask->plan || NULL == pTask->plan->pNode) {
+    return 0;
+  }
+  SPhysiNode *pNode = schFindFirstLocalMergeNode(pTask->plan->pNode, LOCAL_MERGE_ROLE_CONSUMER);
+  if (NULL == pNode) {
+    pNode = schFindFirstLocalMergeNode(pTask->plan->pNode, LOCAL_MERGE_ROLE_PRODUCER);
+  }
+  if (NULL == pNode || pNode->paraPlan.para.localMergeScope != LOCAL_MERGE_DNODE_VNODE_TASKS) {
+    return 0;
+  }
+  return pNode->paraPlan.para.localMergeFunctionId;
+}
+
+void schRecordLocalMergeFenceAck(SSchJob *pJob, uint64_t generation, int32_t code) {
+  if (NULL == pJob) {
+    return;
+  }
+  SCH_LOCK(SCH_WRITE, &pJob->localMergeFenceLock);
+  if (!pJob->localMergeFenceActive || pJob->localMergeFenceGeneration != generation) {
+    SCH_UNLOCK(SCH_WRITE, &pJob->localMergeFenceLock);
+    return;
+  }
+  if (TSDB_CODE_SUCCESS != code && TSDB_CODE_SUCCESS == pJob->localMergeFenceCode) {
+    pJob->localMergeFenceCode = code;
+  }
+  if (pJob->localMergeFencePending > 0) {
+    --pJob->localMergeFencePending;
+  }
+  if (0 == pJob->localMergeFencePending) {
+    if (TSDB_CODE_SUCCESS == pJob->localMergeFenceCode) {
+      pJob->localMergeFenceActive = false;
+    }
+    int32_t postCode = tsem_post(&pJob->localMergeFenceSem);
+    if (TSDB_CODE_SUCCESS != postCode) {
+      qError("%s failed to wake fence waiter, generation:%" PRIu64 ", code:%s", __func__, generation,
+             tstrerror(postCode));
+      if (TSDB_CODE_SUCCESS == pJob->localMergeFenceCode) {
+        pJob->localMergeFenceCode = postCode;
+        pJob->localMergeFenceActive = true;
+      }
+    }
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->localMergeFenceLock);
+}
+
+static int32_t schCountFenceTargets(const SSchTask *pTask) {
+  if (NULL == pTask || NULL == pTask->execNodes) {
+    return 0;
+  }
+  int32_t count = 0;
+  SSchNodeInfo *pNode = taosHashIterate(pTask->execNodes, NULL);
+  while (NULL != pNode) {
+    if (NULL != pNode->handle) {
+      ++count;
+    }
+    pNode = taosHashIterate(pTask->execNodes, pNode);
+  }
+  return count;
+}
+
+int32_t schFenceLocalMergeJob(SSchJob *pJob) {
+  if (NULL == pJob || NULL == pJob->taskList) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SArray *pFunctions = taosArrayInit(4, sizeof(int32_t));
+  if (NULL == pFunctions) {
+    return terrno;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  void *pIter = taosHashIterate(pJob->taskList, NULL);
+  while (NULL != pIter) {
+    SSchTask *pTask = *(SSchTask **)pIter;
+    int32_t functionId = schLocalMergeFunctionIdForTask(pTask);
+    bool seen = false;
+    for (int32_t i = 0; functionId > 0 && i < taosArrayGetSize(pFunctions); ++i) {
+      int32_t *pValue = taosArrayGet(pFunctions, i);
+      if (pValue != NULL && *pValue == functionId) {
+        seen = true;
+        break;
+      }
+    }
+    if (functionId > 0 && !seen) {
+      if (NULL == taosArrayPush(pFunctions, &functionId)) {
+        code = terrno;
+        break;
+      }
+      code = schFenceLocalMergeTask(pJob, pTask);
+      if (TSDB_CODE_SUCCESS != code) {
+        break;
+      }
+    }
+    pIter = taosHashIterate(pJob->taskList, pIter);
+  }
+  taosArrayDestroy(pFunctions);
+  return code;
+}
+
+int32_t schFenceLocalMergeTask(SSchJob *pJob, SSchTask *pTask) {
+  int32_t functionId = schLocalMergeFunctionIdForTask(pTask);
+  if (functionId <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (NULL == pJob || NULL == pJob->taskList) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  SQueryNodeAddr fenceAddr = {0};
+  code = schGetLocalMergeTaskAddr(pTask, &fenceAddr);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  SArray *pMembers = taosArrayInit(1, POINTER_BYTES);
+  if (NULL == pMembers) {
+    return terrno;
+  }
+  void *pIter = taosHashIterate(pJob->taskList, NULL);
+  while (NULL != pIter) {
+    SSchTask *pMember = *(SSchTask **)pIter;
+    SQueryNodeAddr memberAddr = {0};
+    if (NULL != pMember && functionId == schLocalMergeFunctionIdForTask(pMember) &&
+        TSDB_CODE_SUCCESS == schGetLocalMergeTaskAddr(pMember, &memberAddr) &&
+        schIsSameLocalMergeDnode(&memberAddr, &fenceAddr) && schCountFenceTargets(pMember) > 0) {
+      if (NULL == taosArrayPush(pMembers, &pMember)) {
+        code = terrno;
+        break;
+      }
+    }
+    pIter = taosHashIterate(pJob->taskList, pIter);
+  }
+  if (TSDB_CODE_SUCCESS != code || taosArrayGetSize(pMembers) <= 0) {
+    taosArrayDestroy(pMembers);
+    return code;
+  }
+
+  int32_t targetCount = 0;
+  for (int32_t i = 0; i < taosArrayGetSize(pMembers); ++i) {
+    SSchTask *pMember = *(SSchTask **)taosArrayGet(pMembers, i);
+    targetCount += schCountFenceTargets(pMember);
+  }
+  SCH_LOCK(SCH_WRITE, &pJob->localMergeFenceLock);
+  if (pJob->localMergeFenceActive) {
+    SCH_UNLOCK(SCH_WRITE, &pJob->localMergeFenceLock);
+    taosArrayDestroy(pMembers);
+    return TSDB_CODE_ACTION_IN_PROGRESS;
+  }
+  pJob->localMergeFenceGeneration++;
+  pJob->localMergeFenceFunctionId = functionId;
+  pJob->localMergeFencePending = targetCount;
+  pJob->localMergeFenceCode = TSDB_CODE_SUCCESS;
+  pJob->localMergeFenceActive = true;
+  uint64_t generation = pJob->localMergeFenceGeneration;
+  if (targetCount <= 0) {
+    pJob->localMergeFenceActive = false;
+    SCH_UNLOCK(SCH_WRITE, &pJob->localMergeFenceLock);
+    taosArrayDestroy(pMembers);
+    return TSDB_CODE_SUCCESS;
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->localMergeFenceLock);
+
+  for (int32_t i = 0; i < taosArrayGetSize(pMembers); ++i) {
+    SSchTask *pMember = *(SSchTask **)taosArrayGet(pMembers, i);
+    bool locked = pMember != pTask;
+    if (locked) {
+      SCH_LOCK_TASK(pMember);
+    }
+    pMember->pendingNotifyType = TASK_NOTIFY_LOCAL_MERGE_FENCE;
+    pMember->pendingNotifyGeneration = generation;
+    code = schNotifyTaskOnExecNode(pJob, pMember, TASK_NOTIFY_LOCAL_MERGE_FENCE);
+    if (locked) {
+      SCH_UNLOCK_TASK(pMember);
+    }
+    if (TSDB_CODE_SUCCESS != code) {
+      qError("%s failed to send fence, taskId:%" PRIu64 ", code:%s", __func__, pMember->taskId, tstrerror(code));
+    }
+  }
+
+  int32_t waitCode = tsem_timewait(&pJob->localMergeFenceSem, 5000);
+  SCH_LOCK(SCH_WRITE, &pJob->localMergeFenceLock);
+  if (waitCode == TSDB_CODE_TIMEOUT_ERROR && pJob->localMergeFencePending > 0) {
+    pJob->localMergeFenceCode = TSDB_CODE_SCH_TIMEOUT_ERROR;
+  }
+  code = pJob->localMergeFenceCode;
+  if (TSDB_CODE_SUCCESS == code && 0 == pJob->localMergeFencePending) {
+    pJob->localMergeFenceActive = false;
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->localMergeFenceLock);
+  taosArrayDestroy(pMembers);
+  return code;
+}
+
 int32_t schNotifyTaskOnExecNode(SSchJob *pJob, SSchTask *pTask, ETaskNotifyType type) {
   int32_t size = (int32_t)taosHashGetSize(pTask->execNodes);
   if (size <= 0) {
@@ -1209,7 +2236,19 @@ int32_t schNotifyTaskOnExecNode(SSchJob *pJob, SSchTask *pTask, ETaskNotifyType 
   while (nodeInfo) {
     if (nodeInfo->handle && !nodeInfo->dropSent) {
       SCH_SET_TASK_HANDLE(pTask, nodeInfo->handle);
-      SCH_ERR_RET(schBuildAndSendMsg(pJob, pTask, &nodeInfo->addr, TDMT_SCH_TASK_NOTIFY, &type));
+      SSchTaskNotifyParam notify = {.type = type};
+      int32_t sendCode = schBuildAndSendMsg(pJob, pTask, &nodeInfo->addr, TDMT_SCH_TASK_NOTIFY, &notify);
+      if (TSDB_CODE_SUCCESS != sendCode) {
+        if (TASK_NOTIFY_LOCAL_MERGE_FENCE == type) {
+          schRecordLocalMergeFenceAck(pJob, pTask->pendingNotifyGeneration, sendCode);
+          qError("%s failed to send fence notify, taskId:%" PRIu64 ", code:%s", __func__, pTask->taskId,
+                 tstrerror(sendCode));
+          nodeInfo = taosHashIterate(pTask->execNodes, nodeInfo);
+          ++i;
+          continue;
+        }
+        SCH_ERR_RET(sendCode);
+      }
       SCH_TASK_DLOG("start to notify %d to task's %dth execNode", type, i);
     } else {
       SCH_TASK_DLOG("no need to notify %d to task %dth execNode", type, i);
@@ -1220,6 +2259,51 @@ int32_t schNotifyTaskOnExecNode(SSchJob *pJob, SSchTask *pTask, ETaskNotifyType 
   }
 
   SCH_TASK_DLOG("task has been notified %d on %d exec nodes", type, size);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t schNotifyTaskParaSetUpdate(SSchJob *pJob, SSchTask *pTask, const SArray *pNewInputShards,
+                                   const SArray *pRetireParaIds) {
+  if (NULL == pJob || NULL == pTask || (NULL == pNewInputShards && NULL == pRetireParaIds)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t addCount = NULL == pNewInputShards ? 0 : (int32_t)taosArrayGetSize(pNewInputShards);
+  int32_t retireCount = NULL == pRetireParaIds ? 0 : (int32_t)taosArrayGetSize(pRetireParaIds);
+  if (addCount < 0 || retireCount < 0 || addCount + retireCount <= 0 ||
+      (pTask->runtimeParaSetExecId != pTask->execId && pTask->runtimeParaSetVersion != 0) ||
+      pTask->runtimeParaSetVersion == UINT64_MAX) {
+    return TSDB_CODE_QRY_TASK_STATUS_ERROR;
+  }
+
+  int32_t size = (int32_t)taosHashGetSize(pTask->execNodes);
+  if (size <= 0) {
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  uint64_t version = pTask->runtimeParaSetVersion + 1;
+  SSchTaskNotifyParam notify = {.type = TASK_NOTIFY_PARA_SET_UPDATE,
+                                 .paraSetVersion = version,
+                                 .pNewInputShards = pNewInputShards,
+                                 .pRetireParaIds = pRetireParaIds};
+  SSchNodeInfo *nodeInfo = taosHashIterate(pTask->execNodes, NULL);
+  int32_t sentCount = 0;
+  while (NULL != nodeInfo) {
+    if (NULL != nodeInfo->handle) {
+      SCH_SET_TASK_HANDLE(pTask, nodeInfo->handle);
+      int32_t code = schBuildAndSendMsg(pJob, pTask, &nodeInfo->addr, TDMT_SCH_TASK_NOTIFY, &notify);
+      if (TSDB_CODE_SUCCESS != code) {
+        SCH_TASK_ELOG("failed to send para-set update, taskId:%" PRIu64 ", version:%" PRIu64 ", code:%s",
+                      pTask->taskId, version, tstrerror(code));
+        return code;
+      }
+      ++sentCount;
+    }
+    nodeInfo = taosHashIterate(pTask->execNodes, nodeInfo);
+  }
+  if (sentCount <= 0) {
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  pTask->runtimeParaSetVersion = version;
+  pTask->runtimeParaSetExecId = pTask->execId;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1379,6 +2463,8 @@ static int32_t schTaskPlanToString(SSchTask *pTask, char **msg, int32_t *len) {
 int32_t schLaunchRemoteTask(SSchJob *pJob, SSchTask *pTask) {
   SSubplan *plan = pTask->plan;
   int32_t   code = 0;
+  qDebug("sch launch remote task, subplanId:%d level:%d msgType:%d ts:%" PRId64, plan != NULL ? plan->id.subplanId : -1,
+        (pTask->level != NULL) ? pTask->level->level : -1, plan != NULL ? plan->msgType : -1, taosGetTimestampUs());
 
   if (NULL == pTask->msg) {  // TODO add more detailed reason for failure
     SCH_LOCK(SCH_WRITE, &pTask->planLock);
@@ -1502,6 +2588,7 @@ int32_t schLaunchTaskImpl(void *param) {
 
   int8_t  status = 0;
   int32_t code = 0;
+  bool    contractLocked = false;
 
   if (NULL != pCtx->pParent &&
       (pCtx->seriesId != pTask->seriesId || pCtx->execId != pTask->execId ||
@@ -1513,6 +2600,11 @@ int32_t schLaunchTaskImpl(void *param) {
     SCH_TASK_DLOG("task seriesId:0x%" PRIx64 " is smaller than job seriesId:0x%" PRIx64 ", skip launch",
                   pTask->seriesId, pJob->seriesId);
     goto _return;
+  }
+
+  if (SCH_IS_QUERY_JOB(pJob) && schLocalMergeFunctionIdForTask(pTask) > 0) {
+    SCH_LOCK(SCH_WRITE, &pJob->localMergeContractLock);
+    contractLocked = true;
   }
 
   pTask->execId++;
@@ -1535,6 +2627,10 @@ int32_t schLaunchTaskImpl(void *param) {
     SCH_ERR_JRET(schPushTaskToExecList(pJob, pTask));
     SCH_SET_TASK_STATUS(pTask, JOB_TASK_STATUS_EXEC);
   }
+  if (contractLocked) {
+    SCH_UNLOCK(SCH_WRITE, &pJob->localMergeContractLock);
+    contractLocked = false;
+  }
 
   if (SCH_IS_LOCAL_EXEC_TASK(pJob, pTask)) {
     SCH_ERR_JRET(schLaunchLocalTask(pJob, pTask));
@@ -1550,6 +2646,10 @@ int32_t schLaunchTaskImpl(void *param) {
 
 _return:
 
+  if (contractLocked) {
+    SCH_UNLOCK(SCH_WRITE, &pJob->localMergeContractLock);
+    contractLocked = false;
+  }
   if (SCH_PARENT_JOB(pJob)->concurrentSubJobs && schJobNeedToStop(pJob, NULL)) {
     schDropTaskOnExecNode(pJob, pTask);
   }
@@ -1730,6 +2830,17 @@ int32_t schDelayLaunchTask(SSchJob *pJob, SSchTask *pTask) {
     SCH_ERR_RET(schWaitForTaskSubqueries(pJob, pTask, &waiting));
     if (waiting) return TSDB_CODE_SUCCESS;
   }
+
+  SCH_LOCK(SCH_READ, &pJob->localMergeFenceLock);
+  bool fenceActive = pJob->localMergeFenceActive &&
+                     pJob->localMergeFenceFunctionId == schLocalMergeFunctionIdForTask(pTask);
+  SCH_UNLOCK(SCH_READ, &pJob->localMergeFenceLock);
+  if (fenceActive) {
+    SCH_TASK_DLOG("task launch blocked by local-merge fence, taskId:%" PRIu64, pTask->taskId);
+    return TSDB_CODE_ACTION_IN_PROGRESS;
+  }
+  SCH_ERR_RET(schPrepareTaskLocalMergeContracts(pJob, pTask));
+
   if (pTask->delayExecMs > 0) {
     pTask->delayLaunchPar.rId = pJob->refId;
     pTask->delayLaunchPar.queryId = pJob->queryId;
@@ -1773,8 +2884,11 @@ int32_t schLaunchLevelTasks(SSchJob *pJob, SSchLevel *level) {
     SSchTask *pTask = taosArrayGet(level->subTasks, i);
     pTask->failedSeriesId = pJob->seriesId - 1;
     pTask->seriesId = pJob->seriesId;
-    
     SCH_TASK_TLOG("task sId is set:%" PRIx64, pTask->seriesId);
+  }
+
+  for (int32_t i = 0; i < level->taskNum; ++i) {
+    SSchTask *pTask = taosArrayGet(level->subTasks, i);
     SCH_ERR_RET(schDelayLaunchTask(pJob, pTask));
   }
 
@@ -1829,13 +2943,49 @@ int32_t schNotifyTaskInHashList(SSchJob *pJob, SHashObj *list, ETaskNotifyType t
 }
 
 int32_t schExecRemoteFetch(SSchJob *pJob, SSchTask *pTask) {
-  SCH_RET(schBuildAndSendMsg(pJob, pJob->fetchTask, &pJob->resNode, SCH_FETCH_TYPE(pJob->fetchTask), NULL));
+  /* A multi-root job spreads its requests over the per-vgroup result tasks or output shards;
+   * the wait records which stream its answer belongs to. Otherwise the one result task answers
+   * all of them. */
+  int32_t   sourceIdx = -1;
+  bool      allBusy = false;
+  SSchTask *pSource = schPickFetchSourceEx(pJob, &sourceIdx, &allBusy);
+  if (allBusy) {
+    /* Every open source already has a request in flight; the wait stays untagged and
+     * schPumpQueuedFetches sends it once a response frees a source. */
+    pJob->fetchPendingSourceIdx = -1;
+    SCH_RET(TSDB_CODE_SUCCESS);
+  }
+  if (NULL != pSource) {
+    pJob->fetchPendingSourceIdx = sourceIdx;
+    pJob->fetchLegacySourceIdx = sourceIdx;
+    int32_t sendCode = schBuildAndSendMsg(pJob, pSource, &pSource->succeedAddr, SCH_FETCH_TYPE(pSource), NULL);
+    if (TSDB_CODE_SUCCESS != sendCode) {
+      pJob->fetchPendingSourceIdx = -1;
+      pJob->fetchLegacySourceIdx = -1;
+      schFetchSourceReleaseInFlight(pJob, sourceIdx);
+    }
+    SCH_RET(sendCode);
+  }
+  SCH_RET(schBuildAndSendMsg(pJob, pTask, &pJob->resNode, SCH_FETCH_TYPE(pTask), NULL));
 }
 
-int32_t schExecLocalFetch(SSchJob *pJob, SSchTask *pTask) {
+static int32_t schExecLocalFetch(SSchJob *pJob, SSchTask *pTask) {
   void   *pRsp = NULL;
   int32_t code = 0;
   SArray *explainRes = NULL;
+  int32_t sourceIdx = -1;
+  bool    allBusy = false;
+  bool    releaseSource = false;
+  int32_t shardId = 0;
+  uint64_t shardVersion = 0;
+  SSchTask *pSource = schPickFetchSourceEx(pJob, &sourceIdx, &allBusy);
+  if (NULL != pSource) {
+    pTask = pSource;
+    releaseSource = true;
+    (void)schFetchSourceShard(pJob, sourceIdx, &shardId, &shardVersion);
+  }
+  pJob->fetchLegacySourceIdx = sourceIdx;
+  (void)allBusy;
 
   if (SCH_IS_EXPLAIN_JOB(pJob)) {
     explainRes = taosArrayInit(pJob->taskNum, sizeof(SExplainLocalRsp));
@@ -1845,17 +2995,23 @@ int32_t schExecLocalFetch(SSchJob *pJob, SSchTask *pTask) {
   }
 
   SCH_ERR_JRET(qWorkerProcessLocalFetch(schMgmt.queryMgmt, pJob->seriesId, pJob->queryId, pTask->clientId, pTask->taskId,
-                                        pJob->refId, pTask->execId, &pRsp, explainRes));
+                                        pJob->refId, pTask->execId, shardId, shardVersion, 0, &pRsp, explainRes));
 
   if (SCH_IS_EXPLAIN_JOB(pJob)) {
     SCH_ERR_RET(schHandleExplainRes(explainRes));
     explainRes = NULL;
   }
 
-  SCH_ERR_RET(schProcessFetchRsp(pJob, pTask, pRsp, TSDB_CODE_SUCCESS));
+  /* From here the response path owns releasing the source's in-flight slot. */
+  releaseSource = false;
+  SCH_ERR_RET(schProcessFetchRsp(pJob, pTask, pRsp, TSDB_CODE_SUCCESS, 0, 0));
 
 _return:
 
+  if (releaseSource) {
+    pJob->fetchPendingSourceIdx = -1;
+    schFetchSourceReleaseInFlight(pJob, sourceIdx);
+  }
   taosArrayDestroy(explainRes);
 
   SCH_RET(code);

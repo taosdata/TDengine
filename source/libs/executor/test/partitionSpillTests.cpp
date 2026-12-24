@@ -392,14 +392,19 @@ TEST(partitionPhaseTest, rejectsMetadataOnlyInput) {
 }
 
 TEST(partitionPhaseTest, invalidOutputDoesNotPartiallyUpdateResult) {
-  SPartitionPhaseTestBlock block = {
-      SCAN_PHASE_MAIN, 1, 3, 10, 1,
+  // The valid group is emitted by the MAIN batch; the invalid NULL-key row arrives in the
+  // NEXT phase, which is collected as its own batch. Keeping the two groups in separate
+  // batches pins the output order: inside one batch the group order follows the group-id
+  // hash and would make this test depend on the hash implementation.
+  SPartitionPhaseTestBlock blocks[2] = {
+      {SCAN_PHASE_MAIN, 1, 2, 10, 1},
+      {SCAN_PHASE_NEXT, 1, 1, 20, 1},
   };
-  block.nullGroupRowMask = uint64_t{1} << 1;
+  blocks[1].nullGroupRowMask = uint64_t{1} << 0;
   auto resultOwner = makePartitionPhaseResult();
   SPartitionPhaseTestResult& result = *resultOwner;
 
-  EXPECT_EQ(partitionTestRunPhased(&block, 1, &result),
+  EXPECT_EQ(partitionTestRunPhased(blocks, 2, &result),
             TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
   EXPECT_EQ(result.outputCount, 1);
   EXPECT_EQ(result.rowCount, 2);

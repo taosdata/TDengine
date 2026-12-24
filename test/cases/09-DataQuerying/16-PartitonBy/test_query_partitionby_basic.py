@@ -488,7 +488,7 @@ class TestPartitionByBasic:
         tdSql.execute(sql2)
 
     def basic_query(self):
-        tdSql.query(f"select groupid, count(*) from {self.dbname}.{self.stable} partition by groupid interval(1d) limit 100")
+        tdSql.query(f"select groupid, count(*) from {self.dbname}.{self.stable} partition by groupid interval(1d) order by groupid limit 100")
         tdSql.checkRows(8)
         tdSql.checkData(0, 1, 1005)
         

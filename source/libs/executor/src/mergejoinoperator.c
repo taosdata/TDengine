@@ -628,7 +628,15 @@ int32_t mJoinCopyMergeMidBlk(SMJoinMergeCtx* pCtx, SSDataBlock** ppMid, SSDataBl
   int32_t totalRows = pMore->info.rows + pLess->info.rows;
   if (totalRows <= pMore->info.capacity) {
     MJ_ERR_RET(blockDataMerge(pMore, pLess));
-    blockDataCleanup(pLess);
+    /*
+     * pLess is drained and refilled row by row; blockDataReset is enough (rows/id/flags and the
+     * variable-length payload lengths). A blockDataCleanup here would clear the null bitmaps of
+     * the whole capacity on every call. The mid block is sized by MJOIN_BLK_SIZE_LIMIT (up to
+     * hundreds of thousands of rows), and this path runs once per equal-timestamp group: a
+     * keyed merge join with one-row groups clears ~200KB per group, which made the match loop an
+     * order of magnitude slower than its actual work.
+     */
+    blockDataReset(pLess);
     pCtx->midRemains = false;
   } else {
     int32_t copyRows = pMore->info.capacity - pMore->info.rows;
@@ -663,6 +671,21 @@ int32_t mJoinNonEqGrpCart(SMJoinOperatorInfo* pJoin, SSDataBlock* pRes, bool app
   SMJoinTableCtx* build = probeGrp ? pJoin->build : pJoin->probe;
   int32_t         currRows = append ? pRes->info.rows : 0;
   int32_t         firstRows = GRP_REMAIN_ROWS(pGrp);
+
+  /*
+   * An inner join has no one-sided rows. The ASOF state machines call this for a probe group
+   * without a match; those rows produce nothing (the LEFT form would have null-extended them).
+   */
+  if (JOIN_TYPE_INNER == pJoin->joinType) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pJoin->probe->countRowOnly) {
+    // One-sided rows (outer join unmatched side); the other side stays NULL and is irrelevant
+    // to the count.
+    pRes->info.rows = currRows + firstRows;
+    return TSDB_CODE_SUCCESS;
+  }
 
   for (int32_t c = 0; c < probe->finNum; ++c) {
     SMJoinColMap*    pFirstCol = probe->finCols + c;
@@ -727,6 +750,55 @@ int32_t mJoinMergeGrpCart(SMJoinOperatorInfo* pJoin, SSDataBlock* pRes, bool app
   int32_t         firstRows = GRP_REMAIN_ROWS(pFirst);
   int32_t         secondRows = GRP_REMAIN_ROWS(pSecond);
 
+  if (probe->countRowOnly) {
+    // The cartesian is recorded, not built. Callers still cap firstRows * secondRows by the
+    // block capacity so the state machine advances exactly as it does in row mode.
+    pRes->info.rows = currRows + (int64_t)firstRows * secondRows;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pRes->info.capacity < (currRows + firstRows * secondRows)) {
+    qError("capacity:%d not enough, rows:%" PRId64 ", firstRows:%d, secondRows:%d", pRes->info.capacity,
+           pRes->info.rows, firstRows, secondRows);
+    MJ_ERR_RET(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+  }
+
+  /*
+   * The common merge-join shape is a unique left/right timestamp (secondRows == 1):
+   * each probe row is copied as one contiguous range and the single build row is
+   * repeated across them, avoiding one function call per column per output row.
+   */
+  if (secondRows == 1) {
+    for (int32_t c = 0; c < probe->finNum; ++c) {
+      SMJoinColMap*    pFirstCol = probe->finCols + c;
+      SColumnInfoData* pInCol = taosArrayGet(pFirst->blk->pDataBlock, pFirstCol->srcSlot);
+      SColumnInfoData* pOutCol = taosArrayGet(pRes->pDataBlock, pFirstCol->dstSlot);
+      if (NULL == pInCol || NULL == pOutCol) {
+        MJ_ERR_RET(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+      }
+      MJ_ERR_RET(colDataAssignNRows(pOutCol, currRows, pInCol, pFirst->readIdx, firstRows));
+    }
+
+    for (int32_t c = 0; c < build->finNum; ++c) {
+      SMJoinColMap*    pSecondCol = build->finCols + c;
+      SColumnInfoData* pInCol = taosArrayGet(pSecond->blk->pDataBlock, pSecondCol->srcSlot);
+      SColumnInfoData* pOutCol = taosArrayGet(pRes->pDataBlock, pSecondCol->dstSlot);
+      if (NULL == pInCol || NULL == pOutCol) {
+        MJ_ERR_RET(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+      }
+      if (firstRows == 1) {
+        MJ_ERR_RET(colDataAssignNRows(pOutCol, currRows, pInCol, pSecond->readIdx, 1));
+      } else if (colDataIsNull_s(pInCol, pSecond->readIdx)) {
+        colDataSetNItemsNull(pOutCol, currRows, firstRows);
+      } else {
+        MJ_ERR_RET(colDataSetNItems(pOutCol, currRows, colDataGetData(pInCol, pSecond->readIdx), firstRows, 1, true));
+      }
+    }
+
+    pRes->info.rows = append ? (currRows + firstRows) : firstRows;
+    return TSDB_CODE_SUCCESS;
+  }
+
   for (int32_t c = 0; c < probe->finNum; ++c) {
     SMJoinColMap*    pFirstCol = probe->finCols + c;
     SColumnInfoData* pInCol = taosArrayGet(pFirst->blk->pDataBlock, pFirstCol->srcSlot);
@@ -739,11 +811,6 @@ int32_t mJoinMergeGrpCart(SMJoinOperatorInfo* pJoin, SSDataBlock* pRes, bool app
       if (colDataIsNull_s(pInCol, pFirst->readIdx + r)) {
         colDataSetNItemsNull(pOutCol, currRows + r * secondRows, secondRows);
       } else {
-        if (pRes->info.capacity < (pRes->info.rows + firstRows * secondRows)) {
-          qError("capacity:%d not enough, rows:%" PRId64 ", firstRows:%d, secondRows:%d", pRes->info.capacity,
-                 pRes->info.rows, firstRows, secondRows);
-          MJ_ERR_RET(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
-        }
         uint32_t startOffset = (IS_VAR_DATA_TYPE(pOutCol->info.type))
                                    ? pOutCol->varmeta.length
                                    : ((currRows + r * secondRows) * pOutCol->info.bytes);
@@ -799,6 +866,19 @@ int32_t mJoinHashGrpCart(SSDataBlock* pBlk, SMJoinGrpRows* probeGrp, bool append
 
   int32_t actRows = TMIN(grpRows, rowsLeft);
   int32_t currRows = append ? pBlk->info.rows : 0;
+
+  if (probe->countRowOnly) {
+    pBlk->info.rows += actRows;
+    if (actRows == grpRows) {
+      build->grpRowIdx = -1;
+    } else {
+      build->grpRowIdx += actRows;
+    }
+    if (actRows != rowsLeft && NULL != cont) {
+      *cont = true;
+    }
+    return TSDB_CODE_SUCCESS;
+  }
 
   for (int32_t c = 0; c < probe->finNum; ++c) {
     SMJoinColMap*    pFirstCol = probe->finCols + c;
@@ -887,7 +967,7 @@ int32_t mJoinProcessEqualGrp(SMJoinMergeCtx* pCtx, int64_t probeTs,
     pJoin->build->grpIdx = 0;
   }
 
-  if (pCtx->hashCan && REACH_HJOIN_THRESHOLD(pJoin->probe, pJoin->build)) {
+  if (pCtx->hashCan && (pJoin->keyOnlyInner || REACH_HJOIN_THRESHOLD(pJoin->probe, pJoin->build))) {
     if (!lastBuildGrp || !pCtx->hashJoin) {
       if (pJoin->build->rowBitmapSize > 0) {
         MJ_ERR_RET(mJoinCreateFullBuildTbHash(pJoin, pJoin->build));
@@ -2217,13 +2297,94 @@ void mJoinResetOperator(struct SOperatorInfo* pOperator) {
 
   pJoin->errCode = 0;
   pJoin->execInfo = (SMJoinExecInfo){0};
+  pJoin->countRows = 0;
+  blockDataCleanup(pJoin->pCountBlk);
 
   pOperator->status = OP_OPENED;
+}
+
+static int32_t mJoinEmitCountBlock(SMJoinOperatorInfo* pJoin, SSDataBlock** ppRes) {
+  SSDataBlock* pBlk = pJoin->pCountBlk;
+  if (NULL == pBlk) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  int32_t      numCols = taosArrayGetSize(pBlk->pDataBlock);
+  if (pJoin->countSlotId < 0 || pJoin->countSlotId >= numCols) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+
+  blockDataCleanup(pBlk);
+  for (int32_t i = 0; i < numCols; ++i) {
+    SColumnInfoData* pCol = taosArrayGet(pBlk->pDataBlock, i);
+    colDataSetNItemsNull(pCol, 0, 1);
+  }
+
+  SColumnInfoData* pCnt = taosArrayGet(pBlk->pDataBlock, pJoin->countSlotId);
+  int64_t          cnt = pJoin->countRows;
+  MJ_ERR_RET(colDataSetVal(pCnt, 0, (const char*)&cnt, false));
+
+  pBlk->info.rows = 1;
+  pBlk->info.id.blockId = pJoin->outBlkId;
+  pBlk->info.dataLoad = 1;
+  *ppRes = pBlk;
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * Count-only process: the ordinary joinFp state machines still decide which rows exist; here the
+ * produced blocks are counted instead of being returned. Block column data is only written when a
+ * pre/post filter must be evaluated (countRowOnly is then false).
+ */
+static int32_t mJoinCountOnlyMainProcess(struct SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
+  SMJoinOperatorInfo* pJoin = pOperator->info;
+  int32_t             code = TSDB_CODE_SUCCESS;
+
+  QRY_PARAM_CHECK(pResBlock);
+  *pResBlock = NULL;
+  if (pOperator->status == OP_EXEC_DONE) {
+    return code;
+  }
+
+  while (true) {
+    SSDataBlock* pBlock = (*pJoin->joinFp)(pOperator);
+    if (NULL == pBlock) {
+      if (pJoin->errCode) {
+        T_LONG_JMP(pOperator->pTaskInfo->env, pJoin->errCode);
+      }
+      break;
+    }
+
+    if (pJoin->pFinFilter != NULL && pBlock->info.rows > 0) {
+      code = doFilterWithTaskCorrelation(pBlock, pJoin->pFinFilter, NULL, NULL, pOperator->pTaskInfo);
+      if (code) {
+        qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
+        pJoin->errCode = code;
+        T_LONG_JMP(pOperator->pTaskInfo->env, pJoin->errCode);
+      }
+    }
+
+    pJoin->countRows += pBlock->info.rows;
+    /* The count strategies record rows only; the next Do call resets the block for the round
+     * (mJoinResetFinBlk). Clearing the full capacity here just repeats that work. */
+    pBlock->info.rows = 0;
+
+    if (pOperator->status == OP_EXEC_DONE) {
+      break;
+    }
+  }
+
+  return mJoinEmitCountBlock(pJoin, pResBlock);
 }
 
 int32_t mJoinMainProcess(struct SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
   SMJoinOperatorInfo* pJoin = pOperator->info;
   int32_t             code = TSDB_CODE_SUCCESS;
+  /*
+   * The stable-join controller drives one join round per group session. A finished round is
+   * reset here before the next one -- count-only rounds included: the count-only branch emits
+   * one count block per session and never returns to the row loop, so resetting anywhere else
+   * would leave every session after the first one producing nothing.
+   */
   if (pOperator->status == OP_EXEC_DONE) {
     if (NULL == pOperator->pDownstreamGetParams || NULL == pOperator->pDownstreamGetParams[0] ||
         NULL == pOperator->pDownstreamGetParams[1]) {
@@ -2233,6 +2394,9 @@ int32_t mJoinMainProcess(struct SOperatorInfo* pOperator, SSDataBlock** pResBloc
       mJoinResetOperator(pOperator);
       qDebug("%s start new round merge join", GET_TASKID(pOperator->pTaskInfo));
     }
+  }
+  if (pJoin->countOnly) {
+    return mJoinCountOnlyMainProcess(pOperator, pResBlock);
   }
 
   SSDataBlock* pBlock = NULL;
@@ -2330,6 +2494,8 @@ void destroyMergeJoinOperator(void* param) {
 
   destroyMergeJoinTableCtx(pJoin->probe);
   destroyMergeJoinTableCtx(pJoin->build);
+  blockDataDestroy(pJoin->pCountBlk);
+  pJoin->pCountBlk = NULL;
 
   taosMemoryFreeClear(pJoin);
 #if defined(BUILD_TEST)
@@ -2353,6 +2519,8 @@ int32_t mJoinHandleConds(SMJoinOperatorInfo* pJoin, SSortMergeJoinPhysiNode* pJo
       }
 
       MJ_ERR_RET(filterInitFromNode(pCond, &pJoin->pFinFilter, 0, pTaskInfo->pStreamRuntimeInfo));
+      pJoin->keyOnlyInner = (NULL == pCond && NULL != pJoinNode->pEqLeft && NULL != pJoinNode->pEqRight &&
+                             LIST_LENGTH(pJoinNode->pEqLeft) > 0);
       break;
     }
     case JOIN_TYPE_LEFT:
@@ -2382,11 +2550,26 @@ int32_t mJoinHandleConds(SMJoinOperatorInfo* pJoin, SSortMergeJoinPhysiNode* pJo
 }
 
 int32_t mJoinSetImplFp(SMJoinOperatorInfo* pJoin) {
-  if (!nodesIsValidPhysiJoin(QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN, pJoin->joinType, pJoin->subType)) {
+  /* An ASOF equality join runs through the merge ctx, which turns its subtype into OUTER.
+   * An inner join of that shape is still a valid INNER ASOF plan. */
+  bool asofMergeOuter = JOIN_TYPE_INNER == pJoin->joinType && JOIN_STYPE_OUTER == pJoin->subType &&
+                        pJoin->ctx.mergeCtxInUse;
+  if (!asofMergeOuter &&
+      !nodesIsValidPhysiJoin(QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN, pJoin->joinType, pJoin->subType)) {
     return TSDB_CODE_OPS_NOT_SUPPORT;
   }
   switch (pJoin->joinType) {
     case JOIN_TYPE_INNER:
+      /* ASOF drives its own implementation from the window ctx; keep the fp it selected. A
+       * WINDOW join selects its implementation here (the window ctx only carries the offsets). */
+      if (JOIN_STYPE_ASOF == pJoin->subType) {
+        break;
+      }
+      if (JOIN_STYPE_WIN == pJoin->subType) {
+        pJoin->joinFp = mWinJoinDo;
+        pJoin->grpResetFp = mWinJoinGroupReset;
+        break;
+      }
       pJoin->joinFp = mInnerJoinDo;
       break;
     case JOIN_TYPE_LEFT:
@@ -2471,6 +2654,39 @@ int32_t createMergeJoinOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfDo
            "join handle conds failed",
            __func__, __LINE__, code, tstrerror(code), GET_TASKID(pTaskInfo));
     MJ_ERR_JRET(code);
+  }
+
+  pInfo->countOnly = pJoinNode->countOnly;
+  pInfo->countRowOnly =
+      pInfo->countOnly && pInfo->pFPreFilter == NULL && pInfo->pPreFilter == NULL && pInfo->pFinFilter == NULL;
+  if (pInfo->countOnly) {
+    /*
+     * ASOF count rounds are driven by the stable-join per-pair clone: one table pair per
+     * session, no group join, and the post-join filter is evaluated on the materialized rows
+     * (countRowOnly is false then). WINDOW rounds and group joins keep their per-left-row
+     * aggregation and stay unsupported here.
+     */
+    if (JOIN_STYPE_WIN == pJoinNode->subType || pJoinNode->grpJoin) {
+      code = TSDB_CODE_OPS_NOT_SUPPORT;
+      MJ_ERR_JRET(code);
+    }
+    pInfo->countSlotId = pJoinNode->countSlotId;
+    int32_t numCols = pJoinNode->node.pOutputDataBlockDesc == NULL
+                          ? 0
+                          : (int32_t)LIST_LENGTH(pJoinNode->node.pOutputDataBlockDesc->pSlots);
+    if (pInfo->countSlotId < 0 || pInfo->countSlotId >= numCols) {
+      code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      MJ_ERR_JRET(code);
+    }
+    pInfo->pCountBlk = createDataBlockFromDescNode(pJoinNode->node.pOutputDataBlockDesc);
+    if (NULL == pInfo->pCountBlk) {
+      code = terrno;
+      MJ_ERR_JRET(code);
+    }
+    code = blockDataEnsureCapacity(pInfo->pCountBlk, 1);
+    MJ_ERR_JRET(code);
+    pInfo->tbs[0].countRowOnly = pInfo->countRowOnly;
+    pInfo->tbs[1].countRowOnly = pInfo->countRowOnly;
   }
 
   code = mJoinInitTableInfo(pInfo, pJoinNode, pDownstream, 0, &pJoinNode->inputStat[0], newDownstreams, pTaskInfo);

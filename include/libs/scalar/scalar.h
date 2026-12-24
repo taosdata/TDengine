@@ -112,6 +112,17 @@ pDst need to freed in caller
 */
 int32_t scalarCalculate(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, SScalarExtraInfo* pExtra);
 int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, int32_t rowStartIdx, int32_t rowEndIdx, SScalarExtraInfo* pExtra);
+int32_t scalarCalculateDirectColumn(SNode *pNode, SSDataBlock *pSrcBlock, SColumnInfoData *pDst, int32_t numRows,
+                                    bool *pHandled);
+typedef struct SScalarDirectCastDesc {
+  bool    valid;
+  int16_t srcSlot;
+  int8_t  srcType;
+  int32_t opType;
+  bool    colOnLeft;
+  double  constVal;
+} SScalarDirectCastDesc;
+bool    scalarDirectCompileCast(SNode *pNode, SScalarDirectCastDesc *pDesc);
 int32_t sclCreateColumnInfoData(SDataType *pType, int32_t numOfRows, SScalarParam *pParam);
 void    sclFreeParam(SScalarParam* param);
 int32_t scalarAssignPlaceHolderRes(SColumnInfoData* pResColData, int64_t offset, int64_t rows, int16_t funcId, const void* pExtraParams, SNode* pParamNode);

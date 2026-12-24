@@ -885,6 +885,39 @@ TEST(CorrelationContractTest, MembershipModesRoundTripInJsonAndTlv) {
   }
 }
 
+TEST(CorrelationContractTest, QueryPlanRoundTripKeepsParaExecution) {
+  NodePtr plan = makeNode(QUERY_NODE_PHYSICAL_PLAN);
+  reinterpret_cast<SQueryPlan*>(plan.get())->paraExecution = true;
+  for (bool json : {true, false}) {
+    SCOPED_TRACE(json ? "json" : "tlv");
+    SNode* node = nullptr;
+    if (json) {
+      auto encoded = saveJson(plan.get());
+      ASSERT_EQ(0, nodesStringToNode(encoded.c_str(), &node));
+    } else {
+      auto encoded = saveMsg(plan.get());
+      ASSERT_EQ(0, nodesMsgToNode(encoded.data(), encoded.size(), &node));
+    }
+    NodePtr decoded(node, nodesDestroyNode);
+    EXPECT_TRUE(reinterpret_cast<SQueryPlan*>(node)->paraExecution);
+  }
+
+  // A writer without the marker leaves the plan serial.
+  NodePtr serial = makeNode(QUERY_NODE_PHYSICAL_PLAN);
+  for (bool json : {true, false}) {
+    SNode* node = nullptr;
+    if (json) {
+      auto encoded = saveJson(serial.get());
+      ASSERT_EQ(0, nodesStringToNode(encoded.c_str(), &node));
+    } else {
+      auto encoded = saveMsg(serial.get());
+      ASSERT_EQ(0, nodesMsgToNode(encoded.data(), encoded.size(), &node));
+    }
+    NodePtr decoded(node, nodesDestroyNode);
+    EXPECT_FALSE(reinterpret_cast<SQueryPlan*>(node)->paraExecution);
+  }
+}
+
 TEST(CorrelationContractTest, QueryPlanRoundTripKeepsTemplatesSeparateFromJobs) {
   NodePtr plan = makeNode(QUERY_NODE_PHYSICAL_PLAN);
   auto* pPlan = reinterpret_cast<SQueryPlan*>(plan.get());
@@ -939,6 +972,73 @@ TEST(CorrelationContractTest, SingleLevelPlanJsonKeepsLegacyShape) {
   EXPECT_EQ(std::string::npos, json.find("\"SubplanLinks\":"));
   EXPECT_EQ(std::string::npos, json.find("\"ExecNodeTableNum\":"));
   EXPECT_EQ(std::string::npos, json.find("\"ExplainMode\":"));
+}
+
+TEST(CorrelationContractTest, QueryPlanRoundTripCountsChildPlansOutsideLocalDag) {
+  auto appendSubplan = [](SQueryPlan* pPlan, int32_t subplanId) {
+    NodePtr level = makeNode(QUERY_NODE_NODE_LIST);
+    NodePtr subplan = makeNode(QUERY_NODE_PHYSICAL_SUBPLAN);
+    auto* pSubplan = reinterpret_cast<SSubplan*>(subplan.get());
+    pSubplan->id = {pPlan->queryId, 1, subplanId};
+    pSubplan->pDataSink = reinterpret_cast<SDataSinkNode*>(makeNode(QUERY_NODE_PHYSICAL_PLAN_DISPATCH).release());
+    EXPECT_EQ(TSDB_CODE_SUCCESS,
+              nodesListMakeStrictAppend(&reinterpret_cast<SNodeListNode*>(level.get())->pNodeList, subplan.release()));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, nodesListMakeStrictAppend(&pPlan->pSubplans, level.release()));
+    ++pPlan->numOfSubplans;
+  };
+
+  NodePtr plan = makeNode(QUERY_NODE_PHYSICAL_PLAN);
+  auto* pPlan = reinterpret_cast<SQueryPlan*>(plan.get());
+  pPlan->queryId = 456;
+  appendSubplan(pPlan, 1);
+
+  NodePtr child = makeNode(QUERY_NODE_PHYSICAL_PLAN);
+  auto* pChild = reinterpret_cast<SQueryPlan*>(child.get());
+  pChild->queryId = 456;
+  appendSubplan(pChild, 2);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeStrictAppend(&pPlan->pChildren, child.release()));
+  ++pPlan->numOfSubplans;
+
+  std::string json = saveJson(plan.get());
+  EXPECT_NE(std::string::npos, json.find("\"Subplans\":"));
+  EXPECT_EQ(std::string::npos, json.find("\"SubplanLevels\":"));
+
+  for (bool useJson : {true, false}) {
+    SNode* pDecoded = nullptr;
+    if (useJson) {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(json.c_str(), &pDecoded));
+    } else {
+      std::vector<char> msg = saveMsg(plan.get());
+      ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMsgToNode(msg.data(), msg.size(), &pDecoded));
+    }
+    NodePtr decoded(pDecoded, nodesDestroyNode);
+    auto* pBack = reinterpret_cast<SQueryPlan*>(decoded.get());
+    ASSERT_EQ(2, pBack->numOfSubplans);
+    ASSERT_EQ(1, LIST_LENGTH(pBack->pSubplans));
+    ASSERT_EQ(1, LIST_LENGTH(pBack->pChildren));
+    auto* pBackChild = reinterpret_cast<SQueryPlan*>(nodesListGetNode(pBack->pChildren, 0));
+    ASSERT_EQ(1, pBackChild->numOfSubplans);
+    ASSERT_EQ(1, LIST_LENGTH(pBackChild->pSubplans));
+  }
+
+  pPlan->numOfSubplans = 1;
+  json = saveJson(plan.get());
+  SNode* pDecoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(json.c_str(), &pDecoded));
+  NodePtr legacyDecoded(pDecoded, nodesDestroyNode);
+  auto* pLegacyPlan = reinterpret_cast<SQueryPlan*>(legacyDecoded.get());
+  EXPECT_EQ(1, pLegacyPlan->numOfSubplans);
+  ASSERT_EQ(1, LIST_LENGTH(pLegacyPlan->pChildren));
+  EXPECT_EQ(1, reinterpret_cast<SQueryPlan*>(nodesListGetNode(pLegacyPlan->pChildren, 0))->numOfSubplans);
+
+  for (int32_t invalidCount : {0, -1, 3}) {
+    pPlan->numOfSubplans = invalidCount;
+    // The exporter validates the serialized count against the plan's local levels and children
+    // before emitting anything, so an inconsistent count never reaches a decoder.
+    char* pJson = nullptr;
+    EXPECT_EQ(TSDB_CODE_PLAN_INTERNAL_ERROR, nodesNodeToString(plan.get(), false, &pJson, nullptr));
+    EXPECT_EQ(nullptr, pJson);
+  }
 }
 
 TEST(CorrelationContractTest, SubqueryCountsRoundTripForStreamAndSchedulerPlans) {

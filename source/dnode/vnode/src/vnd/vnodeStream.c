@@ -9562,11 +9562,13 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
                  req.readerGroupMode, sStreamReaderCalcInfo->readerGroupAccepted, scanType, req.execId);
   }
 
+  const bool hasOpParam = req.pOpParam != NULL;
   fetchStateTouched = true;
   sStreamReaderCalcInfo->rtInfo.execId = req.execId;
-  if (req.pOpParam != NULL) {
+  if (hasOpParam) {
     qUpdateOperatorParam(sStreamReaderCalcInfo->pTaskInfo, (void*)req.pOpParam);
-    opParamTransferred = true;
+    // qUpdateOperatorParam() takes ownership or destroys the parameter.
+    req.pOpParam = NULL;
   }
 
   qSetStreamGen(sStreamReaderCalcInfo->pTaskInfo, sStreamReaderCalcInfo->rtInfo.funcInfo.streamGen);
@@ -9580,7 +9582,7 @@ static int32_t vnodeProcessStreamFetchMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueI
   // (SELECT last_row(ts) FROM ref)) fail with "no subJob ctx" on whichever
   // event happens to land on a fresh worker thread.
   setTaskScalarExtraInfo(sStreamReaderCalcInfo->pTaskInfo);
-  code = qExecTaskOpt(sStreamReaderCalcInfo->pTaskInfo, pResList, &ts, &hasNext, NULL, req.pOpParam != NULL);
+  code = qExecTaskOpt(sStreamReaderCalcInfo->pTaskInfo, pResList, &ts, &hasNext, NULL, hasOpParam);
   STREAM_CHECK_RET_GOTO(code);
   if ((stDebugFlag & DEBUG_TRACE) != 0) {
     uint64_t responseRows = 0;

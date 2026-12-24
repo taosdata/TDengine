@@ -410,6 +410,11 @@ Below are the business error codes for each module.
 | 0x80000744 | Invalid correlation node             | A correlated-subquery node does not satisfy its data contract.                                                                                                                                                                                                                                   | Preserve the scene and logs, report issue on GitHub                                                                                                                                                                                                                                                                              |
 | 0x80000745 | Correlated subquery active call limit exceeded | Too many correlated subquery calls are active for one root query on this node. | Reduce concurrent correlated subquery work. |
 | 0x80000746 | Correlated subquery blocking call limit exceeded | The node has reached its limit for additional blocking correlated subquery calls. | Retry when query load is lower. |
+| 0x80000747 | Invalid block handoff plan: mode not decided or inconsistent | The block handoff mode of the plan is not decided or is inconsistent | Report the issue to developers |
+| 0x80000748 | Operator does not implement block handoff | An operator in the plan does not implement block handoff | Report the issue to developers |
+| 0x80000749 | Block handoff requires same-process execution | Block handoff requires same-process execution, but the parallel plan crosses processes | Report the issue to developers |
+| 0x8000074A | Block handoff is not allowed in stream execution | Block handoff is not allowed in stream execution | Report the issue to developers |
+| 0x8000074B | Block handoff protocol mismatch | The block handoff producer and consumer protocols do not match | Report the issue to developers |
 
 #### grant
 

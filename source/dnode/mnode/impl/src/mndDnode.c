@@ -1165,6 +1165,18 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
     TAOS_CHECK_GOTO(code, &lino, _OVER);
   }
 
+  // While ensure-default is still recreating the core metadata (for example after a redeploy
+  // with wiped mnode/dnode identity), the cluster id and mnode objects do not exist yet.
+  // Answering a status request now would return an empty-mnode ep list and clusterId 0, and
+  // the dnode would drop its mnode ep set and never be able to retry. Keep it retrying on the
+  // existing endpoint until the core metadata is ready.
+  if (clusterid == 0 || sdbGetSize(pMnode->pSdb, SDB_MNODE) == 0) {
+    code = TSDB_CODE_MND_RETURN_VALUE_NULL;
+    mDebug("dnode:%d, %s is not ready for status, clusterId:%" PRId64 ", mnode size:%d", statusReq.dnodeId,
+          statusReq.dnodeEp, clusterid, sdbGetSize(pMnode->pSdb, SDB_MNODE));
+    TAOS_CHECK_GOTO(code, &lino, _OVER);
+  }
+
   if (statusReq.dnodeId == 0) {
     pDnode = mndAcquireDnodeByEp(pMnode, statusReq.dnodeEp);
     if (pDnode == NULL) {

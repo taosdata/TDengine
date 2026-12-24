@@ -343,6 +343,7 @@ typedef struct SResultColumn {
 typedef struct SReqResultInfo {
   SExecResult    execRes;
   const char*    pRspMsg;
+  int8_t         pRspRpcOwned;  /* pRspMsg is a transport buffer, released with rpcFreeCont */
   const char*    pData;
   TAOS_FIELD_E*  fields;      // todo, column names are not needed.
   TAOS_FIELD*    userFields;  // the fields info that return to user
@@ -402,6 +403,16 @@ typedef struct SReqRelInfo {
   uint64_t prevRefId;
   uint64_t nextRefId;
 } SReqRelInfo;
+
+/* Results FETCH can run ahead of the consumer by TSDB_FETCH_WINDOW_MAX blocks at most. */
+/*
+ * A batched answer is split into at most TSC_FETCH_CHUNK_MAX block chunks, and every in-flight
+ * fetch can return one such answer, so the prefetch queue must hold window x chunks entries.
+ * Sizing it smaller lets the arrival path silently drop a data answer when the consumer lags
+ * behind a server that batches aggressively.
+ */
+#define TSC_FETCH_CHUNK_MAX  64
+#define TSDB_FETCH_QUEUE_MAX (TSDB_FETCH_WINDOW_MAX * (TSC_FETCH_CHUNK_MAX + 1))
 
 typedef struct SRequestObj {
   int8_t               resType;  // query or tmq
@@ -466,6 +477,33 @@ typedef struct SRequestObj {
   bool                 stmtExecStarted;
   bool                 isSubReq;
   bool                 inCallback;
+  /*
+   * One result block is fetched ahead of the consumer. When a fetch response is delivered, the
+   * next fetch is issued immediately so the server and the network work while the application
+   * processes the block it already owns; the prefetched response stays raw (unparsed) until a
+   * consumer asks for it. Only scheduler-executed queries use this.
+   */
+  void*                prefetchRsp[TSDB_FETCH_QUEUE_MAX];
+  int32_t              prefetchCode[TSDB_FETCH_QUEUE_MAX];
+  int8_t               prefetchOwned[TSDB_FETCH_QUEUE_MAX];  /* rsp came from the transport buffer */
+  int32_t              prefetchCount;
+  int32_t              prefetchInFlight;
+  int32_t              prefetchActiveCallbacks;
+  bool                 prefetchRefHeld;
+  bool                 prefetchStopped;
+  bool                 prefetchStarted;      /* a first block arrived: fill the whole window */
+  bool                 prefetchDelivering;
+  /* The stream-end marker is held here until every issued fetch has been answered and every
+   * queued response consumed; only then is it handed to the consumer. A marker that overtook a
+   * still-in-flight data response would end the result early and drop that data. */
+  bool                 prefetchEndSeen;
+  void*                prefetchEndRsp;
+  int32_t              prefetchEndCode;
+  int8_t               prefetchEndOwned;
+  __taos_async_fn_t    prefetchUserFp;
+  void*                prefetchUserParam;
+  tsem_t               prefetchSem;
+  TdThreadMutex        prefetchLock;
   bool                 txnChecked;  // txn check done for this statement: launchAsyncQuery skips it, a retry does not charge again
   bool                 txnIdFixed;  // txnId below is fixed (see tscReqFixTxnId)
   uint8_t              stmtBindVersion;  // 0 for not stmt; 1 for stmt1; 2 for stmt2
@@ -508,6 +546,9 @@ typedef struct SRequestObj {
   int32_t              extPushdownAttemptCount;
   SExtCapSessionOverlay extSessionOverlay;
   uint32_t             extPoolRetry;  // pool-exhaustion retry count (client-side delayed retry)
+  bool                 explainCalibDone;  // EXPLAIN result already scanned for cost samples
+  uint64_t             planFingerprint;   // logical plan shape of this request's plan
+  uint64_t             planDataEpoch;     // metadata epoch the plan was built from
 } SRequestObj;
 
 /* Request phase writers and the consistent snapshot reader used by the
@@ -525,16 +566,25 @@ typedef struct SSyncQueryParam {
 } SSyncQueryParam;
 
 void* doAsyncFetchRows(SRequestObj* pRequest, bool setupOneRowPtr, bool convertUcs4);
+/* True when the current thread is running this request's completion callback. */
+bool  tscIsInRequestCallback(const SRequestObj* pRequest);
 void* doFetchRows(SRequestObj* pRequest, bool setupOneRowPtr, bool convertUcs4);
+/* Stop the fetch-ahead window: wake a blocked consumer and drop an unconsumed response. */
+void  tscPrefetchStop(SRequestObj* pRequest);
 
 void    doSetOneRowPtr(SReqResultInfo* pResultInfo);
 void    setResPrecision(SReqResultInfo* pResInfo, int32_t precision);
 int32_t setQueryResultFromRsp(SReqResultInfo* pResultInfo, const SRetrieveTableRsp* pRsp, bool convertUcs4, bool isStmt);
+/* Same, when the response buffer came from the transport (released with rpcFreeCont) or not. */
+int32_t setQueryResultFromRspOwned(SReqResultInfo* pResultInfo, const SRetrieveTableRsp* pRsp, bool convertUcs4,
+                                   bool isStmt, int8_t rpcOwned);
 int32_t setResultDataPtr(SReqResultInfo* pResultInfo, bool convertUcs4, bool isStmt);
 int32_t setResSchemaInfo(SReqResultInfo* pResInfo, const SSchema* pSchema, int32_t numOfCols, const SExtSchema* pExtSchema, bool isStmt);
 void    doFreeReqResultInfo(SReqResultInfo* pResInfo);
 int32_t transferTableNameList(const char* tbList, int32_t acctId, char* dbName, SArray** pReq);
 void    syncCatalogFn(SMetaData* pResult, void* param, int32_t code);
+
+/* Extract cost samples from a completed EXPLAIN result once. Safe to call on every result. */
 
 TAOS_RES* taosQueryImpl(TAOS* taos, const char* sql, bool validateOnly, int8_t source);
 TAOS_RES* taosQueryImplWithReqid(TAOS* taos, const char* sql, bool validateOnly, int64_t reqid);

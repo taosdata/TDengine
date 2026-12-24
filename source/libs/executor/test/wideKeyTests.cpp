@@ -303,7 +303,8 @@ TEST(WideKey, GroupLookupStoresTheOriginalOutputIdOnlyWhenNeeded) {
       block.info.capacity = 1;
       doCopyToSDataBlockByHash(&task, &block, &expr, sup.pResultBuf, &cursor,
                                sup.pResultRowHashTable, 1,
-                               mode == AGG_INDEX_MERGED_GROUP);
+                               mode == AGG_INDEX_MERGED_GROUP,
+                               sup.resultRowSize);
       ASSERT_EQ(block.info.rows, 1);
       actualIds.insert(block.info.id.groupId);
     }

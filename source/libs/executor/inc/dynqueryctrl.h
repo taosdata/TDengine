@@ -75,6 +75,7 @@ typedef struct SStbJoinDynCtrlInfo {
   SStbJoinDynCtrlBasic  basic;
   SStbJoinDynCtrlCtx    ctx;
   SDataBlockDescNode*   pOutputDataBlockDesc;
+  SSDataBlock*          pEmptyCountBlock;
 } SStbJoinDynCtrlInfo;
 
 typedef struct {
@@ -132,6 +133,10 @@ typedef struct SVtbScanDynCtrlInfo {
   int8_t           dstPrecision;
   int32_t          curTableIdx;
   int32_t          lastTableIdx;
+  /* Runtime shard decision for a dynamic virtual-stable scan: the modulus every child hash is
+   * taken against, and this execution shard's index (-1 = the task owns every child). */
+  int32_t          paraShardCount;
+  int32_t          paraShardId;
   uint64_t         clientId; // current DynQueryCtrl task id, used as clientId when wiring a runtime-added org-vg agg reader into the merge exchange
   STimeWindow      window;
   SArray*          readColList;
@@ -186,6 +191,9 @@ typedef struct SVtbWindowDynCtrlInfo {
 
 typedef struct SDynQueryCtrlOperatorInfo {
   EDynQueryType         qType;
+  /* The parallel consumer shard this DQC executor owns, -1 when the DQC runs as a single task.
+   * The stable join's scan fetches name it so concurrent consumers read their own scan shards. */
+  int32_t               paraShardId;
   SStbJoinDynCtrlInfo   stbJoin;
   SVtbScanDynCtrlInfo   vtbScan;
   SVtbWindowDynCtrlInfo vtbWindow;

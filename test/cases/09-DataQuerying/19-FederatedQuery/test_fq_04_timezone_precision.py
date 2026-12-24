@@ -73,6 +73,80 @@ from federated_time_types import (
     mixed_types as _ttp_mixed_types,
 )
 
+
+def _enable_per_column_timestamp_precision():
+    """Let the published taospy decode mixed-precision TIMESTAMP result columns.
+
+    Published taospy 2.8.10 uses the query-level precision for every timestamp
+    column, while the engine returns each column at its own precision. When the
+    installed connector has the extended field API, use it in the block decoder.
+    """
+    try:
+        import ctypes as _ctypes
+        import taos.cinterface as _ci
+        import taos.cursor as _cursor_mod
+    except Exception:
+        return
+    if hasattr(_ci, "taos_get_field_precision") or not hasattr(_ci, "taos_fetch_fields_e"):
+        return
+
+    def _fetch_fields(result):
+        return _ci.taos_fetch_fields_e(result)
+
+    def _fetch_block(result, fields=None, field_count=None, decode_binary=True):
+        if fields is None:
+            fields = _ci.taos_fetch_fields_e(result)
+        if field_count is None:
+            field_count = _ci.taos_field_count(result)
+        pblock = _ctypes.c_void_p(0)
+        num_of_rows = _ci._libtaos.taos_fetch_block(result, _ctypes.byref(pblock))
+        if num_of_rows == 0:
+            return None, 0
+        result_precision = _ci.taos_result_precision(result)
+        blocks = [None] * field_count
+        for i in range(len(fields)):
+            field = fields[i]
+            field_type = field["type"]
+            if field_type not in _ci.CONVERT_FUNC_BLOCK_v3 and field_type not in _ci.CONVERT_FUNC_BLOCK:
+                raise _ci.DatabaseError("Invalid data type returned from database")
+            data = _ctypes.cast(pblock, _ctypes.POINTER(_ctypes.c_void_p))[i]
+            precision = result_precision
+            if field_type == _ci.FieldType.C_TIMESTAMP:
+                field_precision = getattr(field, "precision", None)
+                if field_precision in (0, 1, 2):
+                    precision = field_precision
+            is_null = []
+            if field_type in (
+                _ci.FieldType.C_VARCHAR,
+                _ci.FieldType.C_NCHAR,
+                _ci.FieldType.C_JSON,
+                _ci.FieldType.C_VARBINARY,
+                _ci.FieldType.C_GEOMETRY,
+                _ci.FieldType.C_BLOB,
+            ):
+                offsets = _ci.taos_get_column_data_offset(result, i, num_of_rows)
+                f = _ci.convert_block_func_v3(field_type, decode_binary=decode_binary)
+                blocks[i] = f(data, is_null, num_of_rows, offsets, precision)
+            else:
+                if getattr(_ci, "_can_get_is_null_by_column", False):
+                    is_null = _ci.taos_is_null_by_column(result, num_of_rows, i)
+                else:
+                    is_null = [_ci.taos_is_null(result, j, i) for j in range(num_of_rows)]
+                f = _ci.convert_block_func(field_type, decode_binary=decode_binary)
+                blocks[i] = f(data, is_null, num_of_rows, [], precision)
+        return blocks, abs(num_of_rows)
+
+    _ci.taos_fetch_fields = _fetch_fields
+    _ci.taos_fetch_block = _fetch_block
+    _ci.taos_fetch_block_v3 = _fetch_block
+    if hasattr(_cursor_mod, "taos_fetch_fields"):
+        _cursor_mod.taos_fetch_fields = _fetch_fields
+    if hasattr(_cursor_mod, "taos_fetch_block"):
+        _cursor_mod.taos_fetch_block = _fetch_block
+
+
+_enable_per_column_timestamp_precision()
+
 # ── Error codes for negative cases ──
 TSDB_CODE_PAR_WRONG_VALUE_TYPE = _code('TSDB_CODE_PAR_WRONG_VALUE_TYPE')
 TSDB_CODE_INVALID_TIMESTAMP = _code('TSDB_CODE_INVALID_TIMESTAMP')
@@ -1351,12 +1425,16 @@ _TPC_PARITY_CASES = [
      {"ordered": False}),
     ("tpc-13", "SELECT CAST(_wstart AS BIGINT), COUNT(*) FROM {tbl} INTERVAL(1m) ORDER BY _wstart"),
     ("tpc-14", "SELECT _wstart, _wend, COUNT(*) FROM {tbl} EXTERNAL_WINDOW ((SELECT _wstart, _wend FROM {tbl} INTERVAL(1m)) w) ORDER BY _wstart"),
-    ("tpc-15", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val SESSION(ts, 30s)"),
-    ("tpc-16", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val EVENT_WINDOW START WITH val > 1 END WITH val >= 3"),
+    ("tpc-15", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val SESSION(ts, 30s)",
+     {"ordered": False}),
+    ("tpc-16", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val EVENT_WINDOW START WITH val > 1 END WITH val >= 3",
+     {"ordered": False}),
     ("tpc-17", "SELECT _wstart, COUNT(*), FIRST(val) FROM {tbl} WHERE ts >= '2024-01-01 00:00:00' AND ts < '2024-01-01 00:05:00' INTERVAL(1m) FILL(PREV) ORDER BY _wstart"),
     ("tpc-18", "SELECT _wstart, AVG(val) FROM {tbl} WHERE ts >= '2024-01-01 00:00:00' AND ts < '2024-01-01 00:05:00' INTERVAL(1m) FILL(LINEAR) ORDER BY _wstart"),
-    ("tpc-19", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val COUNT_WINDOW(2)"),
-    ("tpc-20", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val STATE_WINDOW(val)"),
+    ("tpc-19", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val COUNT_WINDOW(2)",
+     {"ordered": False}),
+    ("tpc-20", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val STATE_WINDOW(val)",
+     {"ordered": False}),
 ]
 
 # ── TMULTI-TZ group (TZ-sensitive multi-timestamp cases; tested in test_timezone) ──

@@ -6886,6 +6886,10 @@ STableNode* getJoinProbeTable(STranslateContext* pCxt) {
 // count(*) is rewritten as count(ts) for scannning optimization
 static int32_t rewriteCountStar(STranslateContext* pCxt, SFunctionNode* pCount) {
   SColumnNode* pCol = (SColumnNode*)nodesListGetNode(pCount->pParameterList, 0);
+  // Only a bare COUNT(*) counts input rows. A table-qualified star (t.*) counts the non-NULL
+  // rows of that table's side, which an outer join can NULL-extend, so rewrite it to the
+  // table's primary timestamp without the row-count flag used by join count-only rewrites.
+  pCount->isCountStar = ('\0' == pCol->tableAlias[0]);
   STableNode*  pTable = NULL;
   SArray*      pTables = taosArrayGetP(pCxt->pNsLevel, pCxt->currLevel);
   size_t       nums = taosArrayGetSize(pTables);
@@ -6999,6 +7003,8 @@ static int32_t rewriteCountNotNullValue(STranslateContext* pCxt, SFunctionNode* 
   NODES_DESTORY_LIST(pCount->pParameterList);
   PAR_ERR_JRET(nodesListMakeAppend(&pCount->pParameterList, (SNode*)pCol));
   freeCol = false;
+  // count(<non-NULL constant>) counts every input row; mark it as a row count for the planner.
+  pCount->isCountStar = true;
 
   return code;
 _return:
@@ -13620,6 +13626,7 @@ static void setTableNameByColRef(SRealTableNode* pTable, SColRef* pRef) {
   tstrncpy(pTable->table.tableAlias, pRef->refTableName, sizeof(pTable->table.tableAlias));
 }
 
+#ifdef TD_ENTERPRISE
 static int32_t createExtTableRefNode(STranslateContext* pCxt, const SColRef* pColRef,
                                       bool explicitReference, SNode** ppNode) {
   int32_t         code = TSDB_CODE_SUCCESS;
@@ -13747,6 +13754,16 @@ _return:
   freeExtSourceInfo(pExtInfo);
   return code;
 }
+#else
+static int32_t createExtTableRefNode(STranslateContext* pCxt, const SColRef* pColRef,
+                                      bool explicitReference, SNode** ppNode) {
+  TAOS_UNUSED(pCxt);
+  TAOS_UNUSED(pColRef);
+  TAOS_UNUSED(explicitReference);
+  TAOS_UNUSED(ppNode);
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+}
+#endif
 
 static int32_t translateVirtualNormalChildTableInStream(STranslateContext* pCxt, SNode** pTable, SName* pName,
                                                         SVirtualTableNode* pVTable) {
@@ -14515,7 +14532,14 @@ static int32_t translateVirtualTable(STranslateContext* pCxt, SNode** pTable, SN
       break;
   }
 
-  ((SVirtualTableNode*)*pTable)->table.singleTable = true;
+  /*
+   * A virtual child/normal table resolves to exactly one underlying table. A virtual super
+   * table owns a run-time child list, so it is multi-table -- the same answer isSingleTable()
+   * gives a real super table. Marking it single would, for one, make its self-join look like a
+   * single-table join and veto every parallel join rewrite.
+   */
+  ((SVirtualTableNode*)*pTable)->table.singleTable =
+      (TSDB_VIRTUAL_CHILD_TABLE == pMeta->tableType || TSDB_VIRTUAL_NORMAL_TABLE == pMeta->tableType);
   pCxt->refTable = savedRefTable;
   if (!savedRefTable) {
     PAR_ERR_JRET(addNamespace(pCxt, *pTable));
@@ -14837,6 +14861,8 @@ static bool isVirtualTable(STableMeta* meta) {
 }
 
 static bool isVirtualSTable(STableMeta* meta) { return meta->virtualStb; }
+
+
 
 #ifdef TD_ENTERPRISE
 static bool transBypassSysTablePrivForShow(STranslateContext* pCxt, ENodeType stmtType) {
@@ -33204,6 +33230,8 @@ static int32_t extractCondFromCountWindow(STranslateContext* pCxt, SCountWindowN
   PAR_ERR_RET(nodesMakeNode(QUERY_NODE_LOGIC_CONDITION, &pLogicCond));
   ((SLogicConditionNode*)pLogicCond)->pParameterList = pCondList;
   ((SLogicConditionNode*)pLogicCond)->condType = LOGIC_COND_TYPE_OR;
+  ((SLogicConditionNode*)pLogicCond)->node.resType.type = TSDB_DATA_TYPE_BOOL;
+  ((SLogicConditionNode*)pLogicCond)->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes;
 
   *pCond = pLogicCond;
   return TSDB_CODE_SUCCESS;
@@ -42215,6 +42243,12 @@ static int32_t insertCondIntoSelectStmt(SSelectStmt* pSelect, SNode** pCond) {
       if (pWhere) {
         pWhere->condType = LOGIC_COND_TYPE_AND;
         pWhere->pParameterList = pLogicCondListWhere;
+        // The WHERE clause was already translated when a later clause (COUNT_WINDOW's
+        // isolated column checks) appends a condition, so this new AND node never goes
+        // through translateLogicCond and would keep resType 0 ("invalid input" when the
+        // condition is evaluated).
+        pWhere->node.resType.type = TSDB_DATA_TYPE_BOOL;
+        pWhere->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes;
 
         pSelect->pWhere = (SNode*)pWhere;
       }

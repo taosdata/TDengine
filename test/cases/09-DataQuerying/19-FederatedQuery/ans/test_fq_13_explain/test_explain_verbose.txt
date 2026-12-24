@@ -1866,12 +1866,11 @@ RESULT
       Output: columns=3 width=20
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_mysql`.`m`.`time` = `fq_exp_pg`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_pg`.`p`.`region`)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -6056,12 +6055,11 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
-         Output: columns=4 width=65661
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+         Output: columns=2 width=12
          Join Prim Cond: (`fq_exp_mysql`.`m`.`time` = `fq_exp_pg`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_pg`.`p`.`region`)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -6114,12 +6112,11 @@ SQL: select csum(m.voltage), p.current from fq_exp_mysql.sensor m join fq_exp_pg
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
       Output: columns=2 width=12
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_mysql`.`m`.`time` = `fq_exp_pg`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_pg`.`p`.`region`)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -32715,12 +32712,11 @@ RESULT
       Output: columns=3 width=20
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
-         Output: columns=5 width=280
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_mysql`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -32737,12 +32733,11 @@ RESULT
       Output: columns=3 width=20
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_pg`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres
@@ -32778,12 +32773,11 @@ RESULT
       Output: columns=3 width=20
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
-         Output: columns=5 width=280
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_sqlserver`.`m`.`time` = `fq_exp_oracle`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_sqlserver`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:1433 user=sa
@@ -33900,12 +33894,11 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=272 input_order=asc algo=Merge)
-         Output: columns=4 width=272
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+         Output: columns=2 width=12
          Join Prim Cond: (`fq_exp_mysql`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -33922,12 +33915,11 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
-         Output: columns=4 width=65661
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+         Output: columns=2 width=12
          Join Prim Cond: (`fq_exp_pg`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres
@@ -33963,12 +33955,11 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=272 input_order=asc algo=Merge)
-         Output: columns=4 width=272
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+         Output: columns=2 width=12
          Join Prim Cond: (`fq_exp_sqlserver`.`m`.`time` = `fq_exp_oracle`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_sqlserver`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:1433 user=sa
@@ -33983,12 +33974,11 @@ SQL: select csum(m.voltage), p.current from fq_exp_mysql.sensor m join fq_exp_sq
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
       Output: columns=2 width=12
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
-         Output: columns=5 width=280
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_mysql`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -34003,12 +33993,11 @@ SQL: select csum(m.voltage), p.current from fq_exp_pg.sensor m join fq_exp_sqlse
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
       Output: columns=2 width=12
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_pg`.`m`.`time` = `fq_exp_sqlserver`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_sqlserver`.`p`.`region`)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres
@@ -34040,12 +34029,11 @@ SQL: select csum(m.voltage), p.current from fq_exp_sqlserver.sensor m join fq_ex
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
       Output: columns=2 width=12
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
-         Output: columns=5 width=280
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_sqlserver`.`m`.`time` = `fq_exp_oracle`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_sqlserver`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:1433 user=sa
@@ -38532,12 +38520,11 @@ RESULT
       Output: columns=3 width=20
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
-         Output: columns=5 width=280
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_mysql`.`m`.`time` = `fq_exp_oracle`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -38554,12 +38541,11 @@ RESULT
       Output: columns=3 width=20
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_pg`.`m`.`time` = `fq_exp_oracle`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres
@@ -40047,12 +40033,11 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=272 input_order=asc algo=Merge)
-         Output: columns=4 width=272
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+         Output: columns=2 width=12
          Join Prim Cond: (`fq_exp_mysql`.`m`.`time` = `fq_exp_oracle`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -40069,12 +40054,11 @@ RESULT
       Output: columns=2 width=12
       Output: Ignore Group Id: true
       Merge ResBlocks: True
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
-         Output: columns=4 width=65661
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
+         Output: columns=2 width=12
          Join Prim Cond: (`fq_exp_pg`.`m`.`time` = `fq_exp_oracle`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres
@@ -40108,12 +40092,11 @@ SQL: select csum(m.voltage), p.current from fq_exp_mysql.sensor m join fq_exp_or
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
       Output: columns=2 width=12
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
-         Output: columns=5 width=280
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_mysql`.`m`.`time` = `fq_exp_oracle`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_mysql`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
             Output: columns=3 width=146
             Source: 127.0.0.1:13306 user=root
@@ -40128,12 +40111,11 @@ SQL: select csum(m.voltage), p.current from fq_exp_pg.sensor m join fq_exp_oracl
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
       Output: columns=2 width=12
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
-         Output: columns=5 width=65669
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
+         Output: columns=3 width=20
          Join Prim Cond: (`fq_exp_pg`.`m`.`time` = `fq_exp_oracle`.`p`.`time`)
          Left Equal Cond: `m`.`region`
          Right Equal Cond: `p`.`region`
-         Join Full Cond: (`fq_exp_pg`.`m`.`region` = `fq_exp_oracle`.`p`.`region`)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
             Output: columns=3 width=65535
             Source: 127.0.0.1:15434 user=postgres

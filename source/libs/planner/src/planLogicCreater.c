@@ -62,6 +62,7 @@ typedef struct SLogicPlanContext {
   int32_t       nextExtScanAliasId;
   bool          streamExtWindowTreeChecked;
   bool          streamExtWindowTreeEnabled;
+  int32_t       setOpDepth;
 } SLogicPlanContext;
 
 typedef int32_t (*FCreateLogicNode)(SLogicPlanContext*, void*, SLogicNode**);
@@ -1561,6 +1562,7 @@ static int32_t makeScanLogicNode(SLogicPlanContext* pCxt, SRealTableNode* pRealT
   pScan->tableId = pRealTable->pMeta->uid;
   pScan->stableId = pRealTable->pMeta->suid;
   pScan->tableType = pRealTable->pMeta->tableType;
+  pScan->tableHasPk = hasPkInTable(pRealTable->pMeta);
   pScan->scanSeq[0] = hasRepeatScanFuncs ? 2 : 1;
   pScan->scanSeq[1] = 0;
   TAOS_SET_OBJ_ALIGNED(&pScan->scanRange, TSWINDOW_INITIALIZER);
@@ -2077,6 +2079,7 @@ static int32_t createExternalScanLogicNode(SLogicPlanContext* pCxt, SSelectStmt*
   pScan->tableId     = pRealTable->pMeta->uid;
   pScan->stableId    = pRealTable->pMeta->suid;
   pScan->tableType   = pRealTable->pMeta->tableType;
+  pScan->tableHasPk  = hasPkInTable(pRealTable->pMeta);
   pScan->showRewrite = pCxt->pPlanCxt->showRewrite;
   pScan->xnodeDsnOutputMode = pCxt->pPlanCxt->xnodeDsnOutputMode;
   pScan->placeholderType = pRealTable->placeholderType;
@@ -2220,6 +2223,7 @@ static bool joinTreeHasTemporal(SNode* pTable) {
 }
 
 static bool logicTreeHasJoin(const SLogicNode* pNode) {
+  if (NULL == pNode) return false;
   if (QUERY_NODE_LOGIC_PLAN_JOIN == nodeType(pNode)) return true;
   SNode* pChild = NULL;
   FOREACH(pChild, pNode->pChildren) {
@@ -2329,6 +2333,78 @@ static int32_t collectTemporalJoinTimeColumns(SSelectStmt* pSelect,
   }
   return mergeTemporalJoinTimeCols(pJoin->addPrimCond, pAlias, colType, false,
                                    ppCols, NULL);
+}
+
+typedef struct SPlanTsFilterCtx {
+  bool found;
+} SPlanTsFilterCtx;
+
+static EDealRes planFindPrimaryTsColumnInWhere(SNode* pNode, void* pContext) {
+  if (QUERY_NODE_COLUMN == nodeType(pNode)) {
+    const SColumnNode* pCol = (const SColumnNode*)pNode;
+    if (COLUMN_TYPE_COLUMN == pCol->colType &&
+        (pCol->isPrimTs || PRIMARYKEY_TIMESTAMP_COL_ID == pCol->colId ||
+         TSDB_DATA_TYPE_TIMESTAMP == pCol->node.resType.type)) {
+      ((SPlanTsFilterCtx*)pContext)->found = true;
+      return DEAL_RES_END;
+    }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static bool planSelectWhereHasPrimaryTs(SSelectStmt* pSelect) {
+  if (NULL == pSelect || NULL == pSelect->pWhere) {
+    return false;
+  }
+  SPlanTsFilterCtx ctx = {.found = false};
+  nodesWalkExpr(pSelect->pWhere, planFindPrimaryTsColumnInWhere, &ctx);
+  return ctx.found;
+}
+
+typedef struct SPlanTbnameOrderCtx {
+  bool found;
+} SPlanTbnameOrderCtx;
+
+static EDealRes planFindTbnameInOrderExpr(SNode* pNode, void* pContext) {
+  if ((QUERY_NODE_FUNCTION == nodeType(pNode) &&
+       FUNCTION_TYPE_TBNAME == ((const SFunctionNode*)pNode)->funcType) ||
+      (QUERY_NODE_COLUMN == nodeType(pNode) &&
+       COLUMN_TYPE_TBNAME == ((const SColumnNode*)pNode)->colType)) {
+    ((SPlanTbnameOrderCtx*)pContext)->found = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static bool planSelectOrdersByPrimaryTsOnly(SSelectStmt* pSelect) {
+  if (NULL == pSelect || NULL == pSelect->pOrderByList || LIST_LENGTH(pSelect->pOrderByList) <= 0 ||
+      pSelect->joinContains) {
+    return false;
+  }
+  SNode* pKey = nodesListGetNode(pSelect->pOrderByList, 0);
+  if (NULL == pKey || QUERY_NODE_ORDER_BY_EXPR != nodeType(pKey)) {
+    return false;
+  }
+  SNode* pExpr = ((const SOrderByExprNode*)pKey)->pExpr;
+  if (NULL == pExpr || QUERY_NODE_COLUMN != nodeType(pExpr) || !((const SColumnNode*)pExpr)->isPrimTs) {
+    return false;
+  }
+  bool first = true;
+  FOREACH(pKey, pSelect->pOrderByList) {
+    if (first) {
+      first = false;
+      continue;
+    }
+    if (QUERY_NODE_ORDER_BY_EXPR != nodeType(pKey)) {
+      return false;
+    }
+    SPlanTbnameOrderCtx ctx = {.found = false};
+    nodesWalkExpr(((const SOrderByExprNode*)pKey)->pExpr, planFindTbnameInOrderExpr, &ctx);
+    if (ctx.found) {
+      return false;
+    }
+  }
+  return true;
 }
 
 static int32_t createScanLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect, SRealTableNode* pRealTable,
@@ -2512,6 +2588,12 @@ static int32_t createScanLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect
     nodesWalkExprs(pSelect->pOrderByList, detectDistinctAggregate, &hasDistinct);
     if (pSelect->pGroupByList != NULL) {
       if (!hasDistinct) {
+        /*
+         * A child table is a single group identity even when the group keys include an ordinary
+         * data column: its empty rows still answer with the tag-filled placeholder row, which is
+         * the serial semantic PARTITION BY a constant key and HAVING rely on. A parallel
+         * producer's empty shard is kept from fabricating a NULL-key group in the aggregate.
+         */
         isCountByTag = pScan->tableType == TSDB_CHILD_TABLE || !keysHasCol(pSelect->pGroupByList);
       }
     } else if (pSelect->pPartitionByList != NULL) {
@@ -2528,7 +2610,32 @@ static int32_t createScanLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSelect
     *pLogicNode = (SLogicNode*)pScan;
     pScan->paraTablesSort = getParaTablesSortOptHint(pSelect->pHint);
     pScan->smallDataTsSort = getSmallDataTsSortOptHint(pSelect->pHint);
-    pScan->smallDataScanSort = getSmallDataScanSortOptHint(pSelect->pHint);
+    /*
+     * A PARA_CONTROL hint wants the scan sharded even when an ordered consumer sits above it.
+     * Turn a would-be table-merge scan into a plain scan plus a Sort: the Sort then orders the
+     * merged shard stream and the scan can publish shards through an exchange.  Only a hint
+     * that actually enables parallel execution may do that; a specified-but-disabled or
+     * malformed hint must leave the serial plan untouched (it also suppresses auto mode, just
+     * like planNeedParaExecutionAnalysis). In auto mode the same conversion is safe only for
+     * plain ORDER BY / projection / aggregate shapes: a window clause, INTERP/FORECAST/analysis
+     * and the indefinite-row functions rely on the ordered table-merge plan as their semantic
+     * carrier, so those keep it.
+     */
+    const SParaControlHint* pParaHint = getParaControlHintFromHintList(pSelect->pHint);
+    bool paraHintSpecified = planParaControlHintSpecified(pParaHint);
+    bool paraHintEffective = planParaControlHintEffective(pParaHint);
+    bool paraAuto = !paraHintSpecified && 0 != tsQueryParaAutoEnable && 0 == pCxt->setOpDepth &&
+                    (IS_TSWINDOW_SPECIFIED(pSelect->timeRange) || planSelectWhereHasPrimaryTs(pSelect)) &&
+                    !pCxt->pPlanCxt->topicQuery && !pCxt->pPlanCxt->rSmaQuery &&
+                    !inStreamCalcClause(pCxt->pPlanCxt) && !inStreamTriggerClause(pCxt->pPlanCxt) &&
+                    !pCxt->pPlanCxt->splitScan;
+    pScan->smallDataScanSort = getSmallDataScanSortOptHint(pSelect->pHint) || paraHintEffective ||
+                               (paraAuto && NULL == pSelect->pWindow &&
+                                NULL == pSelect->pWindowList && !pSelect->hasInterpFunc &&
+                                !pSelect->hasForecastFunc && !pSelect->hasGenericAnalysisFunc &&
+                                !pSelect->hasIndefiniteRowsFunc &&
+                                !(pSelect->joinContains && pScan->tableHasPk) &&
+                                !(pScan->tableHasPk && planSelectOrdersByPrimaryTsOnly(pSelect)));
     // pCxt->hasScan = true;
     pScan->virtualStableScan = false;
   } else {
@@ -4300,6 +4407,14 @@ static int32_t finalizeTemporalJoinNode(SPlanContext* pCxt,
   }
   SJoinLogicNode* pJoin = (SJoinLogicNode*)pNode;
   if (!IS_ASOF_JOIN(pJoin->subType) && !IS_WINDOW_JOIN(pJoin->subType)) {
+    return buildJoinInputProps(pStore, pNode);
+  }
+  /*
+   * A stable-join per-pair temporal clone has a single input (the group cache): the table pair
+   * is already fixed and its time condition was bound before the rewrite, so default key
+   * selection and the input null filters do not apply to it.
+   */
+  if (2 != LIST_LENGTH(pNode->pChildren)) {
     return buildJoinInputProps(pStore, pNode);
   }
   SLogicNode* pLeftInput =
@@ -10028,6 +10143,7 @@ static int32_t createWindowLogicNodeFinalize(SLogicPlanContext* pCxt, SSelectStm
       pSelect->pWindow != NULL && nodeType(pSelect->pWindow) == QUERY_NODE_INTERVAL_WINDOW &&
       ((SIntervalWindowNode*)pSelect->pWindow)->pFill != NULL;
 
+  pWindow->node.precision = pSelect->precision;
   pWindow->node.inputTsOrder = ORDER_UNKNOWN;
   pWindow->node.outputTsOrder = ORDER_ASC;
   pWindow->indefRowsFunc = (int8_t)(pSelect->hasIndefiniteRowsFunc || pSelect->hasScalarExpr);
@@ -10247,6 +10363,7 @@ static int32_t extWindowAddOutputPartitionKeys(SSelectStmt* pSelect, SWindowLogi
 
 static int32_t createExternalWindowLogicNodeFinalize(SLogicPlanContext* pCxt, SSelectStmt* pSelect, SWindowLogicNode* pWindow,
                                                      SLogicNode** pLogicNode) {
+  pWindow->node.precision = pSelect->precision;
   pWindow->node.inputTsOrder = ORDER_ASC;
   pWindow->node.outputTsOrder = ORDER_ASC;
 
@@ -10296,63 +10413,145 @@ static int32_t createExternalWindowLogicNodeFinalize(SLogicPlanContext* pCxt, SS
         }
         PLAN_ERR_RET(rewriteExprsForSelect(pWindow->pProjs, pSelect, SQL_CLAUSE_EXT_WINDOW, NULL));
 
-        // Supplement projection with ORDER BY simple columns (COLUMN) as hidden columns,
-        // so upper Sort can bind keys above external_window using child output slots.
+        // Supplement the projection with ORDER BY keys the select-expression rewrite did not
+        // resolve to an existing projection.  The Sort above external_window needs every key to
+        // be a column of the window's output block:
+        //   * a key rewritten to a projection reference (unqualified column named after a
+        //     projection alias) already reads a window output slot and needs nothing else;
+        //   * a plain input column is passed through by the window; its column reference binds
+        //     against the child scan, never against the window's own output;
+        //   * a window pseudo column or scalar expression that is not selected is materialized
+        //     by the window, and the ORDER BY item is rewritten to reference that output.
+        // Emitting a pass-through for a key the window already produces binds the reference to
+        // one of the window's own output slots; the executor then resolves it against the input
+        // rows and fails with "Out of range" or silently reads an unrelated input column when
+        // the slot indexes happen to overlap.
         if (pSelect->pOrderByList && LIST_LENGTH(pSelect->pOrderByList) > 0) {
-          SNode* pOB = NULL;
+          bool    materialized = false;
+          int32_t obIdx = 0;
+          SNode*  pOB = NULL;
           FOREACH(pOB, pSelect->pOrderByList) {
             SNode* pExpr = (nodeType(pOB) == QUERY_NODE_ORDER_BY_EXPR) ? ((SOrderByExprNode*)pOB)->pExpr : pOB;
-            if (pExpr == NULL || QUERY_NODE_COLUMN != nodeType(pExpr)) {
+            if (pExpr == NULL) {
               continue;
             }
 
-            SColumnNode* pCol = (SColumnNode*)pExpr;
-            if (0 == strcmp(pCol->colName, "*")) {
-              continue;
-            }
-
-            // Deduplicate: skip when pProjs already contains same column name or alias.
-            bool exists = false;
-            SNode* pProj = NULL;
-            FOREACH(pProj, pWindow->pProjs) {
-              if (!nodesIsExprNode(pProj)) {
+            if (QUERY_NODE_COLUMN == nodeType(pExpr)) {
+              SColumnNode* pCol = (SColumnNode*)pExpr;
+              if (0 == strcmp(pCol->colName, "*")) {
                 continue;
               }
 
-              const char* a1 = ((SExprNode*)pProj)->aliasName;
-              const char* a2 = ((SExprNode*)pExpr)->aliasName;
-              if (a1[0] != '\0' && a2[0] != '\0' && strcasecmp(a1, a2) == 0) {
-                exists = true;
-                break;
+              // A key rewritten from a selected expression carries no table qualifier and its
+              // column name is the producing projection's alias.
+              if ('\0' == pCol->tableAlias[0]) {
+                bool   produced = false;
+                SNode* pProj = NULL;
+                FOREACH(pProj, pWindow->pProjs) {
+                  if (nodesIsExprNode(pProj) && 0 == strcmp(((SExprNode*)pProj)->aliasName, pCol->colName)) {
+                    produced = true;
+                    break;
+                  }
+                }
+                if (produced) {
+                  continue;
+                }
               }
 
-              if (QUERY_NODE_COLUMN == nodeType(pProj)) {
-                const char* c1 = ((SColumnNode*)pProj)->colName;
-                if (strcasecmp(c1, pCol->colName) == 0) {
+              // Deduplicate: skip when pProjs already contains same column name or alias.
+              bool exists = false;
+              SNode* pProj = NULL;
+              FOREACH(pProj, pWindow->pProjs) {
+                if (!nodesIsExprNode(pProj)) {
+                  continue;
+                }
+
+                const char* a1 = ((SExprNode*)pProj)->aliasName;
+                const char* a2 = ((SExprNode*)pExpr)->aliasName;
+                if (a1[0] != '\0' && a2[0] != '\0' && strcasecmp(a1, a2) == 0) {
                   exists = true;
                   break;
                 }
+
+                if (QUERY_NODE_COLUMN == nodeType(pProj)) {
+                  const char* c1 = ((SColumnNode*)pProj)->colName;
+                  if (strcasecmp(c1, pCol->colName) == 0) {
+                    exists = true;
+                    break;
+                  }
+                }
               }
+
+              if (exists) {
+                continue;
+              }
+
+              // A pass-through column: the physical plan resolves it against the child scan.
+              SNode* pClone = NULL;
+              PLAN_ERR_RET(nodesCloneNode(pExpr, &pClone));
+              if (nodesIsExprNode(pClone)) {
+                SExprNode* pE = (SExprNode*)pClone;
+                if (pE->aliasName[0] == '\0') {
+                  tstrncpy(pE->aliasName, ((SColumnNode*)pClone)->colName, TSDB_COL_NAME_LEN);
+                }
+                if (pE->userAlias[0] == '\0') {
+                  tstrncpy(pE->userAlias, ((SColumnNode*)pClone)->colName, TSDB_COL_NAME_LEN);
+                }
+              }
+
+              PLAN_ERR_RET(nodesListMakeStrictAppend(&pWindow->pProjs, pClone));
+              continue;
             }
 
+            if (QUERY_NODE_VALUE == nodeType(pExpr)) {
+              // Constant keys are handled by the sort operator's precalculated expressions.
+              continue;
+            }
+
+            // Function/operator key: materialize it unless an equivalent projection exists.
+            bool exists = false;
+            SNode* pProj = NULL;
+            FOREACH(pProj, pWindow->pProjs) {
+              if (nodesIsExprNode(pProj) && nodesEqualNode(pProj, pExpr)) {
+                exists = true;
+                break;
+              }
+            }
             if (exists) {
               continue;
             }
 
-            // Append a cloned column and backfill stable aliases.
             SNode* pClone = NULL;
             PLAN_ERR_RET(nodesCloneNode(pExpr, &pClone));
             if (nodesIsExprNode(pClone)) {
               SExprNode* pE = (SExprNode*)pClone;
-              if (pE->aliasName[0] == '\0') {
-                tstrncpy(pE->aliasName, ((SColumnNode*)pClone)->colName, TSDB_COL_NAME_LEN);
+              bool unique = (pE->aliasName[0] != '\0');
+              if (unique) {
+                SNode* pOther = NULL;
+                FOREACH(pOther, pWindow->pProjs) {
+                  if (nodesIsExprNode(pOther) && 0 == strcmp(((SExprNode*)pOther)->aliasName, pE->aliasName)) {
+                    unique = false;
+                    break;
+                  }
+                }
+              }
+              if (!unique) {
+                char name[TSDB_COL_NAME_LEN] = {0};
+                snprintf(name, sizeof(name), "#extwin_ob_%d", obIdx++);
+                tstrncpy(pE->aliasName, name, TSDB_COL_NAME_LEN);
               }
               if (pE->userAlias[0] == '\0') {
-                tstrncpy(pE->userAlias, ((SColumnNode*)pClone)->colName, TSDB_COL_NAME_LEN);
+                tstrncpy(pE->userAlias, pE->aliasName, TSDB_COL_NAME_LEN);
               }
             }
 
             PLAN_ERR_RET(nodesListMakeStrictAppend(&pWindow->pProjs, pClone));
+            materialized = true;
+          }
+
+          if (materialized) {
+            // Turn the materialized ORDER BY items into references to the new window outputs.
+            PLAN_ERR_RET(rewriteExprsForSelect(pWindow->pProjs, pSelect, SQL_CLAUSE_EXT_WINDOW, NULL));
           }
         }
 
@@ -10874,9 +11073,15 @@ static int32_t createWindowLogicNodeByExternal(SLogicPlanContext* pCxt, SExterna
   pWindow->winType = WINDOW_TYPE_EXTERNAL;
   pWindow->extFill.mode = FILL_MODE_NONE;
   pWindow->node.groupAction = GROUP_ACTION_NONE;
-  // Outer PARTITION BY already regroups the data stream for calcWithPartition, so
-  // external_window only needs timestamp order within each partition here.
+  // The external-window operator assigns rows to the subquery's windows with its
+  // unordered-block fallback (extWinGetNumOfRows), so it only needs timestamp order
+  // inside each input block; the outer PARTITION BY regroups for calcWithPartition
+  // and needs in-group order. Requiring GLOBAL here promoted every multi-table scan
+  // to a table merge scan, whose per-reader table state dominates the scan cost.
   pWindow->node.requireDataOrder = getRequireDataOrder(true, pSelect);
+  if (DATA_ORDER_LEVEL_GLOBAL == pWindow->node.requireDataOrder) {
+    pWindow->node.requireDataOrder = DATA_ORDER_LEVEL_IN_BLOCK;
+  }
   pWindow->node.resultDataOrder = (NULL != pSelect->pPartitionByList ? DATA_ORDER_LEVEL_IN_GROUP : DATA_ORDER_LEVEL_GLOBAL);
   pWindow->calcWithPartition = (NULL != pSelect->pPartitionByList);
   pWindow->needGroupSort = false;
@@ -13195,6 +13400,7 @@ static int32_t createSetOpLogicNode(SLogicPlanContext* pCxt, SSetOperator* pSetO
   // width per output column (see widenSetOpProjectionsByChildren).
   SNodeList* pChildren = NULL;
   int32_t    code = nodesMakeList(&pChildren);
+  ++pCxt->setOpDepth;
   for (int32_t i = 0; TSDB_CODE_SUCCESS == code && i < setOperatorChildCount(pSetOperator); ++i) {
     SLogicNode* pChild = NULL;
     code = createQueryLogicNode(pCxt, setOperatorChildAt(pSetOperator, i), &pChild);
@@ -13202,6 +13408,7 @@ static int32_t createSetOpLogicNode(SLogicPlanContext* pCxt, SSetOperator* pSetO
       code = nodesListStrictAppend(pChildren, (SNode*)pChild);
     }
   }
+  --pCxt->setOpDepth;
 
   if (TSDB_CODE_SUCCESS == code) {
     widenSetOpProjectionsByChildren(pSetOperator, pChildren);

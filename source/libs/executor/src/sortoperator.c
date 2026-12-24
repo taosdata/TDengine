@@ -182,7 +182,18 @@ int32_t createSortOperatorInfo(SOperatorInfo* downstream, SSortPhysiNode* pSortN
   pOperator->exprSupp.pCtx =
       createSqlFunctionCtx(pOperator->exprSupp.pExprInfo, numOfCols, &pOperator->exprSupp.rowEntryInfoOffset, &pTaskInfo->storageAPI.functionStore);
   QUERY_CHECK_NULL(pOperator->exprSupp.pCtx, code, lino, _error, terrno);
-  initResultSizeInfo(&pOperator->resultInfo, 1024);
+  /*
+   * Result blocks are what the consumer pulls one at a time, so their size sets the fetch count
+   * of the whole query: a sorted stream of narrow rows is batched up to 8K rows (bounded to about
+   * 1 MB by the row width) instead of the historical 1K.
+   */
+  int32_t sortResultCapacity = 1024;
+  if (pDescNode != NULL && pDescNode->totalRowSize > 0) {
+    int64_t rowsByBytes = (int64_t)(1024 * 1024) / pDescNode->totalRowSize;
+    if (rowsByBytes > 8192) rowsByBytes = 8192;
+    if (rowsByBytes > sortResultCapacity) sortResultCapacity = (int32_t)rowsByBytes;
+  }
+  initResultSizeInfo(&pOperator->resultInfo, sortResultCapacity);
   code = filterInitFromNode((SNode*)pSortNode->node.pConditions, &pOperator->exprSupp.pFilterInfo, 0,
                             pTaskInfo->pStreamRuntimeInfo);
   if (code != TSDB_CODE_SUCCESS) {
@@ -256,6 +267,9 @@ int32_t createSortOperatorInfo(SOperatorInfo* downstream, SSortPhysiNode* pSortN
       createOperatorFpSet(doOpenSortOperator, doSort, NULL, destroySortOperatorInfo, optrDefaultBufFn, getExplainExecInfo, optrDefaultGetNextExtFn, NULL);
 
   setOperatorResetStateFn(pOperator, resetSortOperState);
+  // getSortedBlockData() fills binfo.pRes in place and doSort returns it; the sort handle only
+  // hands out tuples, never blocks, so nothing outside the operator owns the output.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
   code = appendDownstream(pOperator, &downstream, 1);
   if (code != TSDB_CODE_SUCCESS) {
     goto _error;
@@ -1414,7 +1428,9 @@ int32_t createGroupSortOperatorInfo(SOperatorInfo* downstream, SGroupSortPhysiNo
                                          optrDefaultBufFn, getGroupSortExplainExecInfo, optrDefaultGetNextExtFn, NULL);
 
   setOperatorResetStateFn(pOperator, resetGroupSortOperState);
-                                         
+  // GroupSort fills its own binfo.pRes and returns it.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
+
   code = appendDownstream(pOperator, &downstream, 1);
   if (code != TSDB_CODE_SUCCESS) {
     goto _error;

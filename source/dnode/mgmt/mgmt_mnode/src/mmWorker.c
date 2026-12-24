@@ -524,6 +524,8 @@ static int32_t mmProcessStreamFetchMsg(SMnodeMgmt *pMgmt, SRpcMsg* pMsg) {
 
   if (req.pOpParam != NULL) {
     qUpdateOperatorParam(sStreamReaderCalcInfo->pTaskInfo, (void*)req.pOpParam);
+    // qUpdateOperatorParam() takes ownership or destroys the parameter.
+    req.pOpParam = NULL;
   }
   
   pResList = taosArrayInit(4, POINTER_BYTES);
@@ -620,6 +622,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .fp = (FItem)mmProcessRpcMsg,
       .param = pMgmt,
       .poolType = QUERY_AUTO_QWORKER_POOL,
+      .preferContinuousQuery = true,
   };
   if ((code = tSingleWorkerInit(&pMgmt->queryWorker, &qCfg)) != 0) {
     dError("failed to start mnode-query worker since %s", tstrerror(code));
@@ -636,6 +639,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .fp = (FItem)mmProcessRpcMsg,
       .param = pMgmt,
       .poolType = QUERY_AUTO_QWORKER_POOL,
+      .preferContinuousQuery = true,
   };
   if ((code = tSingleWorkerInit(&pMgmt->mqueryWorker, &mqCfg)) != 0) {
     dError("failed to start mnode-mquery worker since %s", tstrerror(code));

@@ -488,6 +488,291 @@ TEST_F(RemotePlanTlvTest, indefRowsFuncRoundTrip) {
   nodesDestroyNode((SNode*)pIndef);
 }
 
+TEST_F(RemotePlanTlvTest, physicalParaContractRoundTrip) {
+  SProjectPhysiNode* pProject = NULL;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, (SNode**)&pProject), TSDB_CODE_SUCCESS);
+  pProject->node.paraPlan.operatorIdentity.ordinal = 19;
+  pProject->node.paraPlan.operatorIdentity.assigned = true;
+  pProject->node.paraPlan.para.enabled = true;
+  pProject->node.paraPlan.para.force = true;
+  pProject->node.paraPlan.para.inputType = PARA_EXEC_TABLE;
+  pProject->node.paraPlan.para.inputMethod = PARA_METHOD_RANGE;
+  pProject->node.paraPlan.para.maxParaCount = 5;
+  pProject->node.paraPlan.para.allowAdjust = true;
+  pProject->node.paraPlan.para.forceDownstreamSameNode = true;
+  pProject->node.paraPlan.para.outputMode = OUTPUT_SHARD_STATIC_ROUTE;
+  pProject->node.paraPlan.para.fetchMode = PARA_FETCH_CONCURRENT;
+  pProject->node.paraPlan.para.localMergeScope = LOCAL_MERGE_DNODE_VNODE_TASKS;
+  pProject->node.paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_PRODUCER;
+  pProject->node.paraPlan.para.localMergeFunctionId = 23;
+  pProject->node.paraPlan.para.localMergeReducerId = 29;
+  pProject->node.paraPlan.para.localMergeRange.type = PARA_EXEC_TIME_RANGE;
+  pProject->node.paraPlan.para.localMergeRange.range.timeRange.begin = 100;
+  pProject->node.paraPlan.para.localMergeRange.range.timeRange.endExclusive = 200;
+
+  char* pMsg = NULL;
+  int32_t len = 0;
+  ASSERT_EQ(nodesNodeToMsg((SNode*)pProject, &pMsg, &len), TSDB_CODE_SUCCESS);
+  SNode* pBack = NULL;
+  ASSERT_EQ(nodesMsgToNode(pMsg, len, &pBack), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(nodeType(pBack), QUERY_NODE_PHYSICAL_PLAN_PROJECT);
+  SProjectPhysiNode* pDecoded = (SProjectPhysiNode*)pBack;
+  EXPECT_EQ(19, pDecoded->node.paraPlan.operatorIdentity.ordinal);
+  EXPECT_TRUE(pDecoded->node.paraPlan.operatorIdentity.assigned);
+  EXPECT_TRUE(pDecoded->node.paraPlan.para.enabled);
+  EXPECT_TRUE(pDecoded->node.paraPlan.para.force);
+  EXPECT_EQ(PARA_EXEC_TABLE, pDecoded->node.paraPlan.para.inputType);
+  EXPECT_EQ(PARA_METHOD_RANGE, pDecoded->node.paraPlan.para.inputMethod);
+  EXPECT_EQ(5, pDecoded->node.paraPlan.para.maxParaCount);
+  EXPECT_TRUE(pDecoded->node.paraPlan.para.allowAdjust);
+  EXPECT_TRUE(pDecoded->node.paraPlan.para.forceDownstreamSameNode);
+  EXPECT_EQ(OUTPUT_SHARD_STATIC_ROUTE, pDecoded->node.paraPlan.para.outputMode);
+  EXPECT_EQ(PARA_FETCH_CONCURRENT, pDecoded->node.paraPlan.para.fetchMode);
+  EXPECT_EQ(LOCAL_MERGE_DNODE_VNODE_TASKS, pDecoded->node.paraPlan.para.localMergeScope);
+  EXPECT_EQ(LOCAL_MERGE_ROLE_PRODUCER, pDecoded->node.paraPlan.para.localMergeRole);
+  EXPECT_EQ(23, pDecoded->node.paraPlan.para.localMergeFunctionId);
+  EXPECT_EQ(29, pDecoded->node.paraPlan.para.localMergeReducerId);
+  EXPECT_EQ(PARA_EXEC_TIME_RANGE, pDecoded->node.paraPlan.para.localMergeRange.type);
+  EXPECT_EQ(100, pDecoded->node.paraPlan.para.localMergeRange.range.timeRange.begin);
+  EXPECT_EQ(200, pDecoded->node.paraPlan.para.localMergeRange.range.timeRange.endExclusive);
+
+  taosMemoryFree(pMsg);
+  nodesDestroyNode(pBack);
+  nodesDestroyNode((SNode*)pProject);
+}
+
+TEST_F(RemotePlanTlvTest, exchangeParallelContractRoundTrip) {
+  SExchangePhysiNode* pExchange = NULL;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, (SNode**)&pExchange), TSDB_CODE_SUCCESS);
+  pExchange->paraContract.para.enabled = true;
+  pExchange->paraContract.para.force = true;
+  pExchange->paraContract.para.inputType = PARA_EXEC_TABLE;
+  pExchange->paraContract.para.inputMethod = PARA_METHOD_RANGE;
+  pExchange->paraContract.para.maxParaCount = 4;
+  pExchange->paraContract.para.allowAdjust = true;
+  pExchange->paraContract.para.outputMode = OUTPUT_SHARD_STATIC_ROUTE;
+  pExchange->paraContract.para.fetchMode = PARA_FETCH_ORDERED;
+  pExchange->paraContract.outputShardRequired = true;
+  pExchange->paraContract.outputShardCanStaticRoute = true;
+  pExchange->paraContract.dynamicAdjustAllowed = true;
+  pExchange->paraContract.exchangeFetchOrdered = true;
+
+  SNode* pClone = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pExchange, &pClone));
+  ASSERT_NE(nullptr, pClone);
+  SExchangePhysiNode* pClonedExchange = (SExchangePhysiNode*)pClone;
+  EXPECT_TRUE(pClonedExchange->paraContract.para.enabled);
+  EXPECT_EQ(OUTPUT_SHARD_STATIC_ROUTE, pClonedExchange->paraContract.para.outputMode);
+  EXPECT_TRUE(pClonedExchange->paraContract.outputShardCanStaticRoute);
+  nodesDestroyNode(pClone);
+
+  char* pMsg = NULL;
+  int32_t len = 0;
+  ASSERT_EQ(nodesNodeToMsg((SNode*)pExchange, &pMsg, &len), TSDB_CODE_SUCCESS);
+  SNode* pBack = NULL;
+  ASSERT_EQ(nodesMsgToNode(pMsg, len, &pBack), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, nodeType(pBack));
+  SExchangePhysiNode* pDecoded = (SExchangePhysiNode*)pBack;
+  EXPECT_TRUE(pDecoded->paraContract.para.enabled);
+  EXPECT_TRUE(pDecoded->paraContract.para.force);
+  EXPECT_EQ(PARA_EXEC_TABLE, pDecoded->paraContract.para.inputType);
+  EXPECT_EQ(PARA_METHOD_RANGE, pDecoded->paraContract.para.inputMethod);
+  EXPECT_EQ(4, pDecoded->paraContract.para.maxParaCount);
+  EXPECT_TRUE(pDecoded->paraContract.para.allowAdjust);
+  EXPECT_EQ(OUTPUT_SHARD_STATIC_ROUTE, pDecoded->paraContract.para.outputMode);
+  EXPECT_EQ(PARA_FETCH_ORDERED, pDecoded->paraContract.para.fetchMode);
+  EXPECT_TRUE(pDecoded->paraContract.outputShardRequired);
+  EXPECT_TRUE(pDecoded->paraContract.outputShardCanStaticRoute);
+  EXPECT_TRUE(pDecoded->paraContract.dynamicAdjustAllowed);
+  EXPECT_TRUE(pDecoded->paraContract.exchangeFetchOrdered);
+
+  taosMemoryFree(pMsg);
+  nodesDestroyNode(pBack);
+  nodesDestroyNode((SNode*)pExchange);
+}
+
+TEST_F(RemotePlanTlvTest, rejectsInvalidPhysicalParallelContract) {
+  SProjectPhysiNode* pProject = NULL;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, (SNode**)&pProject), TSDB_CODE_SUCCESS);
+  pProject->node.paraPlan.para.enabled = true;
+  pProject->node.paraPlan.para.inputType = (EParaExecInput)99;
+  pProject->node.paraPlan.para.inputMethod = PARA_METHOD_RANGE;
+  pProject->node.paraPlan.para.maxParaCount = 2;
+  pProject->node.paraPlan.para.outputMode = OUTPUT_SHARD_KEEP_INPUT;
+  pProject->node.paraPlan.para.fetchMode = PARA_FETCH_CONCURRENT;
+
+  char* pMsg = NULL;
+  int32_t len = 0;
+  ASSERT_EQ(nodesNodeToMsg((SNode*)pProject, &pMsg, &len), TSDB_CODE_SUCCESS);
+  SNode* pBack = NULL;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, nodesMsgToNode(pMsg, len, &pBack));
+  EXPECT_EQ(nullptr, pBack);
+
+  taosMemoryFree(pMsg);
+  nodesDestroyNode((SNode*)pProject);
+}
+
+TEST_F(RemotePlanTlvTest, autoParallelCountRoundTripsAndNegativeIsRejected) {
+  SProjectPhysiNode* pProject = NULL;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, (SNode**)&pProject), TSDB_CODE_SUCCESS);
+  pProject->node.paraPlan.para.enabled = true;
+  pProject->node.paraPlan.para.inputType = PARA_EXEC_TABLE;
+  pProject->node.paraPlan.para.inputMethod = PARA_METHOD_RANGE;
+  // 0 means "this node decides how many": a legal enabled contract, unlike a negative count.
+  pProject->node.paraPlan.para.maxParaCount = 0;
+  pProject->node.paraPlan.para.outputMode = OUTPUT_SHARD_NONE;
+  pProject->node.paraPlan.para.fetchMode = PARA_FETCH_SINGLE;
+
+  char* pMsg = NULL;
+  int32_t len = 0;
+  ASSERT_EQ(nodesNodeToMsg((SNode*)pProject, &pMsg, &len), TSDB_CODE_SUCCESS);
+  SNode* pBack = NULL;
+  ASSERT_EQ(nodesMsgToNode(pMsg, len, &pBack), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(nodeType(pBack), QUERY_NODE_PHYSICAL_PLAN_PROJECT);
+  const SProjectPhysiNode* pDecoded = (const SProjectPhysiNode*)pBack;
+  EXPECT_TRUE(pDecoded->node.paraPlan.para.enabled);
+  EXPECT_EQ(0, pDecoded->node.paraPlan.para.maxParaCount);
+  taosMemoryFree(pMsg);
+  nodesDestroyNode(pBack);
+  nodesDestroyNode((SNode*)pProject);
+
+  pProject = NULL;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, (SNode**)&pProject), TSDB_CODE_SUCCESS);
+  pProject->node.paraPlan.para.enabled = true;
+  pProject->node.paraPlan.para.inputType = PARA_EXEC_TABLE;
+  pProject->node.paraPlan.para.inputMethod = PARA_METHOD_RANGE;
+  pProject->node.paraPlan.para.maxParaCount = -1;
+  pProject->node.paraPlan.para.outputMode = OUTPUT_SHARD_NONE;
+  pProject->node.paraPlan.para.fetchMode = PARA_FETCH_SINGLE;
+
+  pMsg = NULL;
+  len = 0;
+  ASSERT_EQ(nodesNodeToMsg((SNode*)pProject, &pMsg, &len), TSDB_CODE_SUCCESS);
+  pBack = NULL;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, nodesMsgToNode(pMsg, len, &pBack));
+  EXPECT_EQ(nullptr, pBack);
+  taosMemoryFree(pMsg);
+  nodesDestroyNode((SNode*)pProject);
+}
+
+TEST_F(RemotePlanTlvTest, rejectsInconsistentExchangeParallelContract) {
+  SExchangePhysiNode* pExchange = NULL;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, (SNode**)&pExchange), TSDB_CODE_SUCCESS);
+  pExchange->paraContract.para.enabled = true;
+  pExchange->paraContract.para.inputType = PARA_EXEC_TABLE;
+  pExchange->paraContract.para.inputMethod = PARA_METHOD_RANGE;
+  pExchange->paraContract.para.maxParaCount = 2;
+  pExchange->paraContract.para.outputMode = OUTPUT_SHARD_KEEP_INPUT;
+  pExchange->paraContract.para.fetchMode = PARA_FETCH_CONCURRENT;
+  pExchange->paraContract.outputShardRequired = true;
+  pExchange->paraContract.outputShardCanKeepInput = false;
+  pExchange->paraContract.exchangeFetchConcurrent = true;
+
+  char* pMsg = NULL;
+  int32_t len = 0;
+  ASSERT_EQ(nodesNodeToMsg((SNode*)pExchange, &pMsg, &len), TSDB_CODE_SUCCESS);
+  SNode* pBack = NULL;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, nodesMsgToNode(pMsg, len, &pBack));
+  EXPECT_EQ(nullptr, pBack);
+
+  taosMemoryFree(pMsg);
+  nodesDestroyNode((SNode*)pExchange);
+}
+
+TEST_F(RemotePlanTlvTest, subplanLocalMergeContractRoundTrip) {
+  SSubplan* pSubplan = NULL;
+  SProjectPhysiNode* pProject = NULL;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, (SNode**)&pSubplan), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, (SNode**)&pProject), TSDB_CODE_SUCCESS);
+  pSubplan->id.queryId = 101;
+  pSubplan->pNode = &pProject->node;
+  pSubplan->pLocalMergeContract = (SLocalMergeRuntimeContract*)taosMemoryCalloc(1, sizeof(*pSubplan->pLocalMergeContract));
+  ASSERT_NE(nullptr, pSubplan->pLocalMergeContract);
+  pSubplan->pLocalMergeContract->registryKey.queryId = 101;
+  pSubplan->pLocalMergeContract->registryKey.clientId = 102;
+  pSubplan->pLocalMergeContract->registryKey.functionId = 103;
+  pSubplan->pLocalMergeContract->pProducerIds = taosArrayInit(1, sizeof(SLocalMergeProducerIdentity));
+  ASSERT_NE(nullptr, pSubplan->pLocalMergeContract->pProducerIds);
+  SLocalMergeProducerIdentity producer = {0};
+  producer.sId = 105;
+  producer.queryId = 101;
+  producer.clientId = 102;
+  producer.taskId = 106;
+  producer.refId = 107;
+  producer.execId = 108;
+  producer.addr.nodeId = 109;
+  producer.addr.epSet.inUse = 0;
+  producer.addr.epSet.numOfEps = 1;
+  TAOS_STRCPY(producer.addr.epSet.eps[0].fqdn, "local-merge-vnode");
+  producer.addr.epSet.eps[0].port = 6030;
+  ASSERT_NE(nullptr, taosArrayPush(pSubplan->pLocalMergeContract->pProducerIds, &producer));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tBuildLocalMergeMembershipVersion(pSubplan->pLocalMergeContract->pProducerIds,
+                                                                  &pSubplan->pLocalMergeContract->membershipVersion));
+
+  char* pInvalidMsg = nullptr;
+  int32_t invalidLen = 0;
+  ++pSubplan->pLocalMergeContract->membershipVersion;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, nodesNodeToMsg((SNode*)pSubplan, &pInvalidMsg, &invalidLen));
+  EXPECT_EQ(nullptr, pInvalidMsg);
+  --pSubplan->pLocalMergeContract->membershipVersion;
+
+  char* pMsg = NULL;
+  int32_t len = 0;
+  ASSERT_EQ(nodesNodeToMsg((SNode*)pSubplan, &pMsg, &len), TSDB_CODE_SUCCESS);
+  SNode* pBack = NULL;
+  ASSERT_EQ(nodesMsgToNode(pMsg, len, &pBack), TSDB_CODE_SUCCESS);
+  SSubplan* pDecoded = (SSubplan*)pBack;
+  ASSERT_NE(nullptr, pDecoded->pLocalMergeContract);
+  EXPECT_EQ(101U, pDecoded->pLocalMergeContract->registryKey.queryId);
+  EXPECT_EQ(102U, pDecoded->pLocalMergeContract->registryKey.clientId);
+  EXPECT_EQ(103, pDecoded->pLocalMergeContract->registryKey.functionId);
+  EXPECT_EQ(pSubplan->pLocalMergeContract->membershipVersion, pDecoded->pLocalMergeContract->membershipVersion);
+  ASSERT_NE(nullptr, pDecoded->pLocalMergeContract->pProducerIds);
+  ASSERT_EQ(1, taosArrayGetSize(pDecoded->pLocalMergeContract->pProducerIds));
+  const auto* pProducer = (const SLocalMergeProducerIdentity*)taosArrayGet(pDecoded->pLocalMergeContract->pProducerIds, 0);
+  ASSERT_NE(nullptr, pProducer);
+  EXPECT_EQ(105U, pProducer->sId);
+  EXPECT_EQ(106U, pProducer->taskId);
+  EXPECT_EQ(109, pProducer->addr.nodeId);
+  EXPECT_EQ(1, pProducer->addr.epSet.numOfEps);
+  EXPECT_STREQ("local-merge-vnode", pProducer->addr.epSet.eps[0].fqdn);
+  EXPECT_EQ(6030, pProducer->addr.epSet.eps[0].port);
+
+  taosMemoryFree(pMsg);
+  nodesDestroyNode(pBack);
+  nodesDestroyNode((SNode*)pSubplan);
+}
+
+TEST_F(RemotePlanTlvTest, subplanParallelAffinityContractRoundTrip) {
+  SSubplan* pSubplan = NULL;
+  SProjectPhysiNode* pProject = NULL;
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, (SNode**)&pSubplan), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, (SNode**)&pProject), TSDB_CODE_SUCCESS);
+  pSubplan->pNode = &pProject->node;
+  pSubplan->para.enabled = true;
+  pSubplan->para.inputType = PARA_EXEC_TABLE;
+  pSubplan->para.inputMethod = PARA_METHOD_RANGE;
+  pSubplan->para.maxParaCount = 2;
+  pSubplan->para.outputMode = OUTPUT_SHARD_KEEP_INPUT;
+  pSubplan->para.fetchMode = PARA_FETCH_CONCURRENT;
+  pSubplan->para.forceDownstreamSameNode = true;
+  pProject->node.paraPlan.para = pSubplan->para;
+
+  char* pMsg = NULL;
+  int32_t len = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg((SNode*)pSubplan, &pMsg, &len));
+  SNode* pBack = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMsgToNode(pMsg, len, &pBack));
+  SSubplan* pDecoded = (SSubplan*)pBack;
+  EXPECT_TRUE(pDecoded->para.enabled);
+  EXPECT_TRUE(pDecoded->para.forceDownstreamSameNode);
+  EXPECT_TRUE(((SProjectPhysiNode*)pDecoded->pNode)->node.paraPlan.para.forceDownstreamSameNode);
+
+  taosMemoryFree(pMsg);
+  nodesDestroyNode(pBack);
+  nodesDestroyNode((SNode*)pSubplan);
+}
+
 TEST_F(RemotePlanTlvTest, escapesQuotedIdentifiersForEveryFederatedDialect) {
   struct RenderCase {
     int8_t      sourceType;

@@ -25,6 +25,8 @@ target_include_directories(
     qworker
     PUBLIC "${TD_SOURCE_DIR}/include/libs/qworker"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/inc"
+    PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
+    PRIVATE "${TD_SOURCE_DIR}/include/libs/function"
 )
 
 TARGET_LINK_LIBRARIES(qworker

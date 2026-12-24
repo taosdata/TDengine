@@ -131,6 +131,26 @@ void    nodesDestroyAllocator(int64_t allocatorId);
 
 int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut);
 bool   nodesIsValidPhysiJoin(ENodeType type, int32_t joinType, int32_t subType);
+
+/*
+ * Single source of truth for "can this physical operator hand its output blocks over by
+ * ownership transfer?". The planner consults it before it writes BLOCK_HANDOFF_TRANSFER, and
+ * the executor's contract tests assert against it. Adding support for an operator means adding
+ * it here *and* registering the operator's result fields (or a bespoke refill hook) in its
+ * constructor -- never one without the other.
+ */
+bool qNodeSupportsBlockHandoff(ENodeType type);
+
+/*
+ * Every physical plan node must leave the planner with a decided handoff mode. UNSET reaching
+ * the executor is a plan defect, so the planner validates the whole tree before returning it.
+ * SQueryPlan is defined in plannodes.h, which includes this header, hence the forward
+ * declaration here and the struct-tag spelling in the prototype.
+ */
+struct SQueryPlan;
+
+int32_t qPlanValidateBlockHandoff(const struct SQueryPlan* pPlan);
+
 void   nodesDestroyNode(SNode* pNode);
 void   nodesFree(void* p);
 

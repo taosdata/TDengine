@@ -5071,6 +5071,16 @@ int32_t createFederatedScanOperatorInfo(SOperatorInfo*           pDownstream,
   // Store reference to physi node (not owned  -  lifetime managed by plan)
   pInfo->pFedScanNode = pFedScanNode;
   pInfo->underVTableScan = pFedScanNode->underVTableScan;
+  /*
+   * A TIME_RANGE shard task must apply its half-open range to the remote SQL.
+   * The connector's SQL renderer consumes this runtime range for direct
+   * federated scans as well as dynamic VStb scans.
+   */
+  if (pTaskInfo->paraRange.type == PARA_EXEC_TIME_RANGE) {
+    pInfo->runtimeTimeRange.skey = pTaskInfo->paraRange.range.timeRange.begin;
+    pInfo->runtimeTimeRange.ekey = pTaskInfo->paraRange.range.timeRange.endExclusive;
+    pInfo->hasRuntimeTimeRange = true;
+  }
   if (pFedScanNode->pRemotePlan != NULL) {
     SLogicNode* pRemoteRoot = (SLogicNode*)pFedScanNode->pRemotePlan;
     if (pRemoteRoot->pTargets == NULL || LIST_LENGTH(pRemoteRoot->pTargets) == 0) {

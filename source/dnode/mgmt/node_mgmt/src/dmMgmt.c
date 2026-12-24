@@ -146,7 +146,6 @@ void dmCleanupDnode(SDnode *pDnode) {
   dmCleanupSyncClient(pDnode);
   dmCleanupServer(pDnode);
 
-  blockDataRecycleCleanup();
   dmClearVars(pDnode);
   rpcCleanup();
   streamCleanup();

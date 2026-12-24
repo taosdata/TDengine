@@ -21,6 +21,7 @@
 #include "scalar.h"
 #include "executor.h"
 #include "ttime.h"
+#include "tglobal.h"
 #include "os.h"
 #include "mockCatalogService.h"
 #include "influxql.h"

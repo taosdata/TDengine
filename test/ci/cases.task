@@ -769,6 +769,45 @@
 100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_oracle_window_order.py
 ## 20-Charset
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/20-Charset/test_query_client_charset.py
+
+## 21-ParallelQuery
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_01_config.py
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_02_hint_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_02_hint_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_02_hint_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_02_hint_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_03_hint_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_03_hint_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_03_hint_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_03_hint_virtual.py --timeout=1800
+,,y,.,env PQ_EXT_ENABLED=1 FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_04_hint_external.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_05_auto_native.py
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_06_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_06_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_06_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_06_auto_virtual.py --timeout=1800
+,,y,.,env PQ_EXT_ENABLED=1 FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_07_auto_external.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_08_explain_native.py
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_09_explain_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_09_explain_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_09_explain_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_09_explain_virtual.py --timeout=1800
+,,y,.,env PQ_EXT_ENABLED=1 FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_10_explain_external.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_11_unsupported.py
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_13_explain_auto_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_13_explain_auto_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_13_explain_auto_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_13_explain_auto_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_14_explain_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_14_explain_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_14_explain_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_14_explain_auto_virtual.py --timeout=1800
+,,y,.,env PQ_EXT_ENABLED=1 FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_15_explain_auto_external.py
+,,y,.,env FQ_REQUIRED_SERVICES=influx ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_16_influx_tag.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_18_parallel_join_features.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_19_manual_hint_matrix.py
+
+
 # 10-Operators
 ## 01-Arithmetic
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/01-Arithmetic/test_arithmetic.py
@@ -912,6 +951,7 @@
 ## 08-Window
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_fun_win_fill_forward.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_fun_win_keep_order.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_fun_win_count_window.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_window_over_function.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_window_over_primary_key_order.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_window_group_order.py

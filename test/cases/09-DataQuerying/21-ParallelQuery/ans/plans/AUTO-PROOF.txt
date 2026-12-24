@@ -1,0 +1,294 @@
+===== AUTO-PROOF-normal-QF-AGG_normal-auto =====
+-- SQL: SELECT COUNT(*), SUM(CAST(c2*1000 AS BIGINT)), MAX(id), MIN(val) FROM pq_native.n1 WHERE ts >= 1735689600000 AND ts < 1739289600000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=4 width=32 input_order=asc)
+      Output: columns=4 width=32 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=64 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=32)
+         Output: columns=4 width=32
+      -> Aggregate (functions=4 width=32 input_order=asc)
+            Output: columns=4 width=32 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=64 inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on n1 (columns=4 width=40 order=[asc|1 desc|0] mode=ts_order data_load=data)
+               Output: columns=5 width=40
+               Time Range: [1735689600000, 1739289599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=4 width=32 input_order=asc)
+      Output: columns=4 width=32 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=4  output_rows=1
+      Parallel: maxExecutors=64 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=4 width=32)
+         Output: columns=4 width=32
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=5 input_wait=<T> output_wait=<T> input_rows=4  output_rows=4
+      -> Aggregate (cost=<C> rows=1 functions=4 width=32 input_order=asc)
+            Output: columns=4 width=32 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=2048.0(2048)  output_rows=4.0(4)
+            Parallel: maxExecutors=64 executors=4.0(4) inputDim=block_range inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on n1 (cost=<C> rows=384 columns=4 width=40 order=[asc|1 desc|0] mode=ts_order data_load=data)
+               Output: columns=5 width=40
+               Time Range: [1735689600000, 1739289599999]
+               Exec cost: compute=<T> create=<T> start=<T> times=17.0(20) input_wait=<T> output_wait=<T> input_rows=7968.0(7968)  output_rows=2048.0(2048)
+               I/O cost: total_blocks=256.0(256) file_load_blocks=0.0(0) stt_load_blocks=256.0(256) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=256.0(256)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=8192.0(8192) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-PROOF-normal-QF-INTERVAL_normal-auto =====
+-- SQL: SELECT _wstart, COUNT(*), SUM(CAST(val AS BIGINT)) FROM pq_native.n1 WHERE ts >= 1735689600000 AND ts < 1739289600000 INTERVAL(5s)
+-- EXPLAIN VERBOSE TRUE
+-> Merge Aligned Interval on Column  (functions=3 width=24 input_order=asc output_order=asc)
+      Output: columns=3 width=24
+      Time Window: interval=5s offset=0a sliding=5s
+      Merge ResBlocks: True
+      Parallel: maxExecutors=64 inputMethod=hash outputMode=keep_input outputDim=none
+   -> Sort input_order=asc output_order=asc  (columns=3 width=24)
+         Output: columns=3 width=24
+      -> Data Exchange 1:1 (width=24)
+            Output: columns=3 width=24
+         -> Interval on Column ts (functions=3 width=24 input_order=asc output_order=asc)
+               Output: columns=3 width=24
+               Time Range: [1735689600000, 1739289599999]
+               Time Window: interval=5s offset=0a sliding=5s
+               Merge ResBlocks: False
+               Parallel: maxExecutors=64 inputMethod=range outputMode=range outputDim=column
+            -> Table Scan on n1 (columns=2 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                  Output: columns=2 width=16
+                  Time Range: [1735689600000, 1739289599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Merge Aligned Interval on Column  (cost=<C> rows=52 functions=3 width=24 input_order=asc output_order=asc)
+      Output: columns=3 width=24
+      Time Window: interval=5s offset=0a sliding=5s
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=2048.0(2048)  output_rows=2048.0(2048)
+      Parallel: maxExecutors=64 executors=64.0(64) inputDim=exchange inputMethod=hash outputMode=keep_input outputDim=none
+   -> Sort input_order=asc output_order=asc  (cost=<C> rows=52 columns=3 width=24)
+         Sort Key:
+         Sort Method: quicksort  Buffers:4.00 Mb  loops:1
+         Output: columns=3 width=24
+         Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=52  output_rows=52
+         Block Handoff: handoff=copy:0
+      -> Data Exchange 1:1 (cost=<C> rows=52 width=24)
+            Output: columns=3 width=24
+            Network: mode=concurrent fetch_times=1 fetch_rows=52 fetch_cost=<C>
+            Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=52  output_rows=52
+         -> Interval on Column ts (cost=<C> rows=2048 functions=3 width=24 input_order=asc output_order=asc)
+               Output: columns=3 width=24
+               Time Range: [1735689600000, 1739289599999]
+               Time Window: interval=5s offset=0a sliding=5s
+               Merge ResBlocks: False
+               Exec cost: compute=<T> create=<T> start=<T> times=7 input_wait=<T> output_wait=<T> input_rows=2048  output_rows=2048
+               Parallel: maxExecutors=64 executors=1.0(1) inputMethod=range outputMode=range outputDim=column
+            -> Table Scan on n1 (cost=<C> rows=2048 columns=2 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                  Output: columns=2 width=16
+                  Time Range: [1735689600000, 1739289599999]
+                  Exec cost: compute=<T> create=<T> start=<T> times=65 input_wait=<T> output_wait=<T> input_rows=2048  output_rows=2048
+                  I/O cost: total_blocks=64 file_load_blocks=0 stt_load_blocks=64 mem_load_blocks=0 sma_load_blocks=0 composed_blocks=64
+                     file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                     check_rows=2048
+            Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-PROOF-child-QF-AGG_child-auto =====
+-- SQL: SELECT COUNT(*), SUM(CAST(c2*1000 AS BIGINT)), MAX(id), MIN(val) FROM pq_native.d0 WHERE ts >= 1735689600000 AND ts < 1739289600000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=4 width=32 input_order=asc)
+      Output: columns=4 width=32 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=64 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=32)
+         Output: columns=4 width=32
+      -> Aggregate (functions=4 width=32 input_order=asc)
+            Output: columns=4 width=32 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=64 inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on d0 (columns=4 width=40 order=[asc|1 desc|0] mode=ts_order data_load=data)
+               Output: columns=5 width=40
+               Time Range: [1735689600000, 1739289599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=4 width=32 input_order=asc)
+      Output: columns=4 width=32 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=4  output_rows=1
+      Parallel: maxExecutors=64 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=4 width=32)
+         Output: columns=4 width=32
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=5 input_wait=<T> output_wait=<T> input_rows=4  output_rows=4
+      -> Aggregate (cost=<C> rows=1 functions=4 width=32 input_order=asc)
+            Output: columns=4 width=32 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=256.0(256)  output_rows=4.0(4)
+            Parallel: maxExecutors=64 executors=4.0(4) inputDim=block_range inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on d0 (cost=<C> rows=64 columns=4 width=40 order=[asc|1 desc|0] mode=ts_order data_load=data)
+               Output: columns=5 width=40
+               Time Range: [1735689600000, 1739289599999]
+               Exec cost: compute=<T> create=<T> start=<T> times=17.0(18) input_wait=<T> output_wait=<T> input_rows=980.0(980)  output_rows=256.0(256)
+               I/O cost: total_blocks=256.0(256) file_load_blocks=0.0(0) stt_load_blocks=256.0(256) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=256.0(256)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=1024.0(1024) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-PROOF-child-QF-INTERVAL_child-auto =====
+-- SQL: SELECT _wstart, COUNT(*), SUM(CAST(val AS BIGINT)) FROM pq_native.d0 WHERE ts >= 1735689600000 AND ts < 1739289600000 INTERVAL(5s)
+-- EXPLAIN VERBOSE TRUE
+-> Merge Aligned Interval on Column  (functions=3 width=24 input_order=asc output_order=asc)
+      Output: columns=3 width=24
+      Time Window: interval=5s offset=0a sliding=5s
+      Merge ResBlocks: True
+      Parallel: maxExecutors=64 inputMethod=hash outputMode=keep_input outputDim=none
+   -> Sort input_order=asc output_order=asc  (columns=3 width=24)
+         Output: columns=3 width=24
+      -> Data Exchange 1:1 (width=24)
+            Output: columns=3 width=24
+         -> Interval on Column ts (functions=3 width=24 input_order=asc output_order=asc)
+               Output: columns=3 width=24
+               Time Range: [1735689600000, 1739289599999]
+               Time Window: interval=5s offset=0a sliding=5s
+               Merge ResBlocks: False
+               Parallel: maxExecutors=64 inputMethod=range outputMode=range outputDim=column
+            -> Table Scan on d0 (columns=2 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                  Output: columns=2 width=16
+                  Time Range: [1735689600000, 1739289599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Merge Aligned Interval on Column  (cost=<C> rows=7 functions=3 width=24 input_order=asc output_order=asc)
+      Output: columns=3 width=24
+      Time Window: interval=5s offset=0a sliding=5s
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=256.0(256)  output_rows=256.0(256)
+      Parallel: maxExecutors=64 executors=64.0(64) inputDim=exchange inputMethod=hash outputMode=keep_input outputDim=none
+   -> Sort input_order=asc output_order=asc  (cost=<C> rows=7 columns=3 width=24)
+         Sort Key:
+         Sort Method: quicksort  Buffers:4.00 Mb  loops:1
+         Output: columns=3 width=24
+         Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=7  output_rows=7
+         Block Handoff: handoff=copy:0
+      -> Data Exchange 1:1 (cost=<C> rows=7 width=24)
+            Output: columns=3 width=24
+            Network: mode=concurrent fetch_times=1 fetch_rows=7 fetch_cost=<C>
+            Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=7  output_rows=7
+         -> Interval on Column ts (cost=<C> rows=256 functions=3 width=24 input_order=asc output_order=asc)
+               Output: columns=3 width=24
+               Time Range: [1735689600000, 1739289599999]
+               Time Window: interval=5s offset=0a sliding=5s
+               Merge ResBlocks: False
+               Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=256  output_rows=256
+               Parallel: maxExecutors=64 executors=1.0(1) inputMethod=range outputMode=range outputDim=column
+            -> Table Scan on d0 (cost=<C> rows=256 columns=2 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                  Output: columns=2 width=16
+                  Time Range: [1735689600000, 1739289599999]
+                  Exec cost: compute=<T> create=<T> start=<T> times=65 input_wait=<T> output_wait=<T> input_rows=256  output_rows=256
+                  I/O cost: total_blocks=64 file_load_blocks=0 stt_load_blocks=64 mem_load_blocks=0 sma_load_blocks=0 composed_blocks=64
+                     file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                     check_rows=256
+            Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-PROOF-super-QF-AGG_super-auto =====
+-- SQL: SELECT COUNT(*), SUM(CAST(c2*1000 AS BIGINT)), MAX(id), MIN(val) FROM pq_native.st WHERE ts >= 1735689600000 AND ts < 1739289600000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=4 width=32 input_order=asc)
+      Output: columns=4 width=32 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=64 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=32)
+         Output: columns=4 width=32
+      -> Aggregate (functions=4 width=32 input_order=asc)
+            Output: columns=4 width=32 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=64 inputMethod=range outputMode=keep_input outputDim=table
+         -> Table Scan on st (columns=4 width=40 order=[asc|1 desc|0] mode=ts_order data_load=data)
+               Output: columns=5 width=40
+               Time Range: [1735689600000, 1739289599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=4 width=32 input_order=asc)
+      Output: columns=4 width=32 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=1
+      Parallel: maxExecutors=64 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=8 width=32)
+         Output: columns=4 width=32
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=8  output_rows=8
+      -> Aggregate (cost=<C> rows=0.8(1) functions=4 width=32 input_order=asc)
+            Output: columns=4 width=32 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=1.9(2) input_wait=<T> output_wait=<T> input_rows=512.0(768)  output_rows=2.0(3)
+            Parallel: maxExecutors=64 executors=2.2(3) inputDim=table inputMethod=range outputMode=keep_input outputDim=table
+         -> Table Scan on st (cost=<C> rows=192.0(256) columns=4 width=40 order=[asc|1 desc|0] mode=ts_order data_load=data)
+               Output: columns=5 width=40
+               Time Range: [1735689600000, 1739289599999]
+               Exec cost: compute=<T> create=<T> start=<T> times=57.9(65) input_wait=<T> output_wait=<T> input_rows=512.0(768)  output_rows=512.0(768)
+               I/O cost: total_blocks=128.0(192) file_load_blocks=0.0(0) stt_load_blocks=128.0(192) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=128.0(192)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=512.0(768) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-PROOF-super-QF-INTERVAL_super-auto =====
+-- SQL: SELECT _wstart, COUNT(*), SUM(CAST(val AS BIGINT)) FROM pq_native.st WHERE ts >= 1735689600000 AND ts < 1739289600000 INTERVAL(5s)
+-- EXPLAIN VERBOSE TRUE
+-> Merge Aligned Interval on Column  (functions=3 width=24 input_order=asc output_order=asc)
+      Output: columns=3 width=24
+      Time Window: interval=5s offset=0a sliding=5s
+      Merge ResBlocks: True
+      Parallel: maxExecutors=64 inputMethod=hash outputMode=keep_input outputDim=none
+   -> Sort input_order=asc output_order=asc  (columns=3 width=24)
+         Output: columns=3 width=24
+      -> Data Exchange 1:1 (width=24)
+            Output: columns=3 width=24
+         -> Interval on Column ts (functions=3 width=24 input_order=asc output_order=asc)
+               Output: columns=3 width=24
+               Time Range: [1735689600000, 1739289599999]
+               Time Window: interval=5s offset=0a sliding=5s
+               Merge ResBlocks: False
+               Parallel: maxExecutors=64 inputMethod=range outputMode=range outputDim=column
+            -> Table Scan on st (columns=2 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                  Output: columns=2 width=16
+                  Time Range: [1735689600000, 1739289599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Merge Aligned Interval on Column  (cost=<C> rows=7 functions=3 width=24 input_order=asc output_order=asc)
+      Output: columns=3 width=24
+      Time Window: interval=5s offset=0a sliding=5s
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=2048.0(2048)  output_rows=256.0(256)
+      Parallel: maxExecutors=64 executors=64.0(64) inputDim=exchange inputMethod=hash outputMode=keep_input outputDim=none
+   -> Sort input_order=asc output_order=asc  (cost=<C> rows=56 columns=3 width=24)
+         Sort Key:
+         Sort Method: quicksort  Buffers:4.00 Mb  loops:1
+         Output: columns=3 width=24
+         Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=56  output_rows=56
+         Block Handoff: handoff=copy:0
+      -> Data Exchange 1:1 (cost=<C> rows=56 width=24)
+            Output: columns=3 width=24
+            Network: mode=concurrent fetch_times=1 fetch_rows=14 fetch_cost=<C>
+            Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=56  output_rows=56
+         -> Interval on Column ts (cost=<C> rows=192.0(256) functions=3 width=24 input_order=asc output_order=asc)
+               Output: columns=3 width=24
+               Time Range: [1735689600000, 1739289599999]
+               Time Window: interval=5s offset=0a sliding=5s
+               Merge ResBlocks: False
+               Exec cost: compute=<T> create=<T> start=<T> times=1.9(2) input_wait=<T> output_wait=<T> input_rows=512.0(768)  output_rows=512.0(768)
+               Parallel: maxExecutors=64 executors=2.2(3) inputDim=table inputMethod=range outputMode=range outputDim=column
+            -> Table Scan on st (cost=<C> rows=192.0(256) columns=2 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)
+                  Output: columns=2 width=16
+                  Time Range: [1735689600000, 1739289599999]
+                  Exec cost: compute=<T> create=<T> start=<T> times=57.9(65) input_wait=<T> output_wait=<T> input_rows=512.0(768)  output_rows=512.0(768)
+                  I/O cost: total_blocks=128.0(192) file_load_blocks=0.0(0) stt_load_blocks=128.0(192) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=128.0(192)
+                     file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                     check_rows=512.0(768) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+            Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+

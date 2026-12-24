@@ -215,6 +215,10 @@ int32_t createEventwindowOperatorInfo(SOperatorInfo* downstream, SPhysiNode* phy
 
   setOperatorResetStateFn(pOperator, resetEventWindowOperState);
   setOperatorRowStateCleanupFn(pOperator, cleanupEventWindowRowState);
+  // binfo.pRes is the ordinary output; in indef-rows mode the runtime's own block is what gets
+  // published, and it frees that block on the next call unless the field was detached first.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
+  optrRegisterDetachField(pOperator, &pInfo->indefRows.pReturnedBlock);
   code = appendDownstream(pOperator, &downstream, 1);
   if (code != TSDB_CODE_SUCCESS) {
     goto _error;

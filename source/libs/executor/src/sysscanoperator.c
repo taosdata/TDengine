@@ -11751,6 +11751,9 @@ int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNo
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorResetStateFn(pOperator, resetSysTableScanOperState);
 
+  // The system table scan refills pRes in place, so a handed-off block needs a replacement.
+  optrRegisterResField(pOperator, &pInfo->pRes);
+
   *pOptrInfo = pOperator;
   return code;
 
@@ -12486,6 +12489,9 @@ int32_t createDataBlockInfoScanOperator(SReadHandle* readHandle, SBlockDistScanP
                   OP_NOT_OPENED, pInfo, pTaskInfo);
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, doBlockInfoScanNext, NULL, destroyBlockDistScanOperatorInfo,
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
+  // This operator produces exactly one block and then completes, so after a handoff the field is
+  // simply cleared: destroying it at teardown would free memory the consumer owns.
+  optrRegisterDetachField(pOperator, &pInfo->pResBlock);
   *pOptrInfo = pOperator;
   return code;
 

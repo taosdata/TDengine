@@ -120,6 +120,48 @@ typedef struct SJoinInputProps {
 
 #define IMPLICIT_PARTITION_KEY_ALIAS "#implicit_partition"
 
+/*
+ * Output slot of a count-only join. The join publishes one BIGINT row holding the number of
+ * rows it would otherwise have materialized; the aggregate above it reads this column. The
+ * name only has to be unique inside the join's output descriptor (real join columns carry a
+ * table alias, this one does not).
+ */
+#define PLAN_JOIN_COUNT_COL_NAME "__join_row_count"
+
+/* Rewrite an eligible COUNT(*) aggregate over a join into SUM(__join_row_count) and mark the join
+ * count-only. Used before the stable-join rewrite clones the join, where the later global pass
+ * cannot see the original aggregate-over-join shape any more. */
+int32_t planRewriteAggOverJoinCountOnly(SAggLogicNode* pAgg, SJoinLogicNode* pJoin, bool* pRewritten);
+
+/*
+ * Count-only same-stable primary-ts self-join: both inputs scan the same super table over the
+ * same bounded time range and the only match condition is primary-timestamp equality. COUNT(*)
+ * is then the sum over left rows of the number of right rows holding the same ts, which the
+ * hash join computes by probing a per-ts row count; no join row pairs are formed and no input
+ * order is needed, so the hash algorithm is the only one that can express this shape.
+ */
+bool planJoinTsCountSuperShape(const SJoinLogicNode* pJoin);
+
+/* The join-side shape alone (same checks without the count-only marker). */
+bool planJoinTsCountSuperCandidate(const SJoinLogicNode* pJoin);
+
+/*
+ * Self-match proof for LEFT/FULL/SEMI/ANTI self-joins: both inputs scan the same table or
+ * stable, every ON condition is a same-column equality (so the pair (x, x) satisfies it), and
+ * the build scan covers the probe's whole time range without filtering. Every probe row then
+ * has the matching "self" row in the build stream, which makes the outer forms equivalent to
+ * the inner one and lets SEMI count the probe input directly (ANTI nothing).
+ */
+bool planJoinHasSelfMatch(const SJoinLogicNode* pJoin);
+bool planJoinCollectNullableSelfMatchKeys(const SJoinLogicNode* pJoin, SNodeList** ppNullableKeys);
+int32_t planRewriteNullableSelfMatchOuterCountSubplan(SLogicSubplan* pSubplan, SPlanContext* pPlanCxt,
+                                                         bool* pChanged);
+int32_t planNormalizeSelfMatchInnerJoin(SJoinLogicNode* pJoin);
+int32_t planReoptimizeJoinedCountScan(SPlanContext* pPlanCxt, SLogicNode* pAgg, SLogicNode* pScanNode);
+
+/* The join sits directly under a global COUNT(*) aggregate the count-only rewrite accepts. */
+bool planJoinParentAggCountsRows(const SJoinLogicNode* pJoin);
+
 #define PLAN_ERR_RET(c)                \
   do {                                 \
     int32_t _code = c;                 \
@@ -216,6 +258,42 @@ int32_t planMaterializeVirtualScanSources(SVirtualScanLogicNode* pScan);
 int32_t planMaterializeVirtualSourcesInTree(SLogicNode* pRoot);
 int32_t splitLogicPlan(SPlanContext* pCxt, SLogicSubplan* pLogicSubplan);
 int32_t postSplitOptimize(SPlanContext* pCxt, SLogicSubplan* pLogicSubplan);
+
+/*
+ * Boundary between the parallel stage and the generic split.
+ *
+ * The parallel stage decides every parallel property (dimension, output mode, counts, contract);
+ * the split only executes the mechanical steps it asks for. These three helpers are that
+ * mechanical half: they build the producer subplan and its exchange, and they derive an
+ * exchange's pull contract from a descriptor that was already decided. None of them may choose
+ * or override a dimension or an output mode.
+ */
+SLogicSubplan* splCreateParaProducerSubplan(SPlanContext* pCxt, SLogicNode* pNode, int32_t groupId);
+int32_t        splCreateParaProducerExchange(SLogicNode* pParent, SLogicNode* pChild, int32_t groupId,
+                                             SExchangeLogicNode** ppExchange);
+int32_t        splReplaceWithParaProducerExchange(SLogicSubplan* pSubplan, SLogicNode* pChild, int32_t groupId,
+                                                  SExchangeLogicNode** ppExchange);
+void           planBuildExchangeParaContract(const SParaExecDesc* pProducer, SExchangeParaContract* pContract);
+// Fragment ownership: the parallel stage generated the whole fragment, so Split skips it intact.
+bool splSubplanIsParaOwned(const SLogicSubplan* pSubplan);
+void splMarkParaOwnedFragment(SLogicSubplan* pSubplan, const char* pReason);
+// Mechanically splits one aggregate into a partial input and a final input: the caller decides
+// that a two-phase aggregate is wanted, this only applies the existing stable-split shape.
+// partialAgg asks the executor for the bounded, batched partial-aggregate mode; it belongs to
+// parallel execution only, the serial split uses the ordinary aggregate path.
+int32_t splCreatePartAggNode(SAggLogicNode* pMergeAgg, bool partialAgg, SLogicNode** pOutput);
+// Mechanically splits one sort into a local sort over the input and the merge keys for its final
+// stage; the caller owns the returned key list and decides whether to merge or sort again.
+int32_t splCreatePartSortNode(SSortLogicNode* pSort, SLogicNode** pOutputPartSort, SNodeList** pOutputMergeKeys);
+// Mechanically splits one window into a partial window over its input plus the merge keys and the
+// wstart/tspk rewiring the final merge window needs; the caller decides that a two-phase window is
+// wanted and owns the returned key list.
+int32_t splCreatePartWindowNode(SPlanContext* pPlanCxt, SWindowLogicNode* pMergeWindow, SLogicNode** pOutputPartWindow,
+                                SNodeList** pOutputMergeKeys);
+// Builds the order keys a window consumer needs to merge producer shards: group tags, the primary
+// timestamp and, for state windows, the second primary key. The caller owns the returned list.
+int32_t splCreateWindowOrderKeys(SWindowLogicNode* pWindow, const SNodeList* pGroupTags, SLogicNode* pChild,
+                                 SNodeList** pOutputOrderKeys);
 int32_t scaleOutLogicPlan(SPlanContext* pCxt, SLogicSubplan* pLogicSubplan, bool disableTemplateScaleOut,
                           SQueryLogicPlan** pLogicPlan);
 int32_t createPhysiPlan(SPlanContext* pCxt, SQueryLogicPlan* pLogicPlan, SQueryPlan** pPlan, SArray* pExecNodeList);
@@ -230,7 +308,21 @@ bool        getSortForGroupOptHint(SNodeList* pList);
 bool        getParaTablesSortOptHint(SNodeList* pList);
 bool        getSmallDataTsSortOptHint(SNodeList* pList);
 bool        getSmallDataScanSortOptHint(SNodeList* pList);
+bool        getParaControlOptHint(SNodeList* pList);
 EJoinAlgorithm getJoinAlgoHint(SNodeList* pList);
+// PARA_CONTROL parameter counts the planner understands. A hint with any other count is not a
+// usable parallel request and must not change the serial plan.
+#define PLAN_PARA_CONTROL_PARAM_NUM_LEGACY 9
+#define PLAN_PARA_CONTROL_PARAM_NUM        10
+// The PARA_CONTROL hint of a SELECT's hint list, or NULL when the list has none.
+const SParaControlHint* getParaControlHintFromHintList(SNodeList* pList);
+// A specified hint owns the query: even when it is disabled or malformed it suppresses the
+// auto-enable path. An effective hint is specified, enabled and carries a supported parameter
+// count -- only such a hint actually enables parallel execution.
+SNode* planGetTopLevelAstRoot(const SPlanContext* pCxt);
+const SParaControlHint* planGetTopLevelParaControlHint(const SPlanContext* pCxt);
+bool planParaControlHintSpecified(const SParaControlHint* pHint);
+bool planParaControlHintEffective(const SParaControlHint* pHint);
 bool        getOptHint(SNodeList* pList, EHintOption hint);
 SLogicNode* getLogicNodeRootNode(SLogicNode* pCurr);
 int32_t     collectTableAliasFromNodes(SNode* pNode, SSHashObj** ppRes);

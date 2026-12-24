@@ -283,6 +283,17 @@ void ctgFreeTbCacheImpl(SCtgTbCache* pCache, bool lock) {
       CTG_UNLOCK(CTG_WRITE, &pCache->indexLock);
     }
   }
+
+  if (pCache->pColumnRanges) {
+    if (lock) {
+      CTG_LOCK(CTG_WRITE, &pCache->metaLock);
+    }
+    taosArrayDestroy(pCache->pColumnRanges);
+    pCache->pColumnRanges = NULL;
+    if (lock) {
+      CTG_UNLOCK(CTG_WRITE, &pCache->metaLock);
+    }
+  }
 }
 
 void ctgFreeViewCacheImpl(SCtgViewCache* pCache, bool lock) {
