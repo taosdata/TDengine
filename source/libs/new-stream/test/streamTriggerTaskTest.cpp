@@ -104,6 +104,7 @@ int32_t stTriggerTestBeginOrdinaryInput(SSTriggerRealtimeGroup* group);
 TSKEY   stTriggerTestOrdinarySubmitFloor(SSTriggerRealtimeGroup* group, int32_t vgId, int64_t version);
 bool    stTriggerTestOrdinaryCheckpointPending(const SStreamTriggerTask* task);
 int64_t stTriggerTestRecoveredStateRows(const SStreamTriggerTask* task, int64_t gid);
+bool    stTriggerTestCanResumeFromSavedCursor(const SStreamTriggerTask* task);
 int32_t stTriggerTestRecheckAlignedBindings(SSTriggerRealtimeContext* ctx);
 int32_t stTestCalcRequestParamCount(const SSTriggerCalcRequest* pReq, int32_t* pCount);
 int32_t stTestFinalizeCalcRequest(SSTriggerCalcRequest* pReq);
@@ -36220,6 +36221,154 @@ TEST_F(StreamNestedRealtimeTest, NestedTrowsVirtualTableBuildsDifferentCalcProje
       static_cast<const SColumnInfoData*>(taosArrayGet(harness.task()->pNestedCalcCacheBlock->pDataBlock, 1));
   ASSERT_NE(nullptr, pPseudo);
   EXPECT_EQ(-1, pPseudo->info.colId);
+}
+
+TEST(StreamTriggerCheckpointResumeTest, EmptyOrdinaryGridCanResumeFromSavedCursor) {
+  SStreamTriggerTask task = {};
+  SSTriggerRealtimeContext context = {};
+  task.triggerType = STREAM_TRIGGER_SLIDING;
+  task.pRealtimeContext = &context;
+  context.pTask = &task;
+  context.pGroups = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(nullptr, context.pGroups);
+  EXPECT_TRUE(stTriggerTestCanResumeFromSavedCursor(&task));
+  tSimpleHashCleanup(context.pGroups);
+}
+
+TEST(StreamTriggerCheckpointResumeTest, OpenOrdinaryGridCannotResumeFromSavedCursor) {
+  SStreamTriggerTask task = {};
+  SSTriggerRealtimeContext context = {};
+  SSTriggerRealtimeGroup group = {};
+  SSTriggerRealtimeGroup* pGroup = &group;
+  int64_t gid = 1;
+  task.triggerType = STREAM_TRIGGER_SLIDING;
+  task.pRealtimeContext = &context;
+  context.pTask = &task;
+  context.pGroups = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(nullptr, context.pGroups);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(context.pGroups, &gid, sizeof(gid), &pGroup, POINTER_BYTES));
+  group.windows.neles = 1;
+  EXPECT_FALSE(stTriggerTestCanResumeFromSavedCursor(&task));
+  tSimpleHashCleanup(context.pGroups);
+}
+
+TEST(StreamTriggerCheckpointResumeTest, ClosedOrdinaryGridCannotResumeFromSavedCursor) {
+  SStreamTriggerTask task = {};
+  SSTriggerRealtimeContext context = {};
+  SSTriggerRealtimeGroup group = {};
+  SSTriggerRealtimeGroup* pGroup = &group;
+  int64_t gid = 1;
+  task.triggerType = STREAM_TRIGGER_SLIDING;
+  task.pRealtimeContext = &context;
+  context.pTask = &task;
+  context.pGroups = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(nullptr, context.pGroups);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(context.pGroups, &gid, sizeof(gid), &pGroup, POINTER_BYTES));
+  group.hasClosedWindow = true;
+  group.prevWindow = {.skey = 1000, .ekey = 1999};
+  EXPECT_FALSE(stTriggerTestCanResumeFromSavedCursor(&task));
+  tSimpleHashCleanup(context.pGroups);
+}
+
+TEST(StreamTriggerCheckpointResumeTest, UnfinishedHistoryFillCannotResumeFromSavedCursor) {
+  SStreamTriggerTask task = {};
+  SSTriggerRealtimeContext context = {};
+  task.triggerType = STREAM_TRIGGER_SLIDING;
+  task.fillHistory = true;
+  task.historyFinished = 0;
+  task.pRealtimeContext = &context;
+  context.pTask = &task;
+  EXPECT_FALSE(stTriggerTestCanResumeFromSavedCursor(&task));
+  context.pGroups = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(nullptr, context.pGroups);
+  EXPECT_FALSE(stTriggerTestCanResumeFromSavedCursor(&task));
+  task.historyFinished = 1;
+  EXPECT_TRUE(stTriggerTestCanResumeFromSavedCursor(&task));
+  tSimpleHashCleanup(context.pGroups);
+}
+
+TEST(StreamTriggerCheckpointResumeTest, RecoveryDoesNotEmitClosedWindowsFromUncommittedReplay) {
+  using Harness = RealtimePipelineHarness;
+  Harness harness;
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 2));
+  harness.task()->triggerType = STREAM_TRIGGER_SLIDING;
+  harness.task()->interval.interval = 1000;
+  harness.task()->interval.sliding = 1000;
+  harness.task()->interval.intervalUnit = 'a';
+  harness.task()->interval.slidingUnit = 'a';
+  harness.task()->interval.precision = TSDB_TIME_PRECISION_MILLI;
+
+  std::vector<uint8_t> checkpoint;
+  ASSERT_TRUE(makeRecoveryCheckpoint({{Harness::kVgId, 1, 10}, {Harness::kVgId + 1, 1, 10}}, {}, 1, &checkpoint));
+  harness.setCheckpointBytes(std::move(checkpoint));
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.context()->recovering);
+
+  ASSERT_TRUE(harness.feedGroups({{Harness::kGid, Harness::kUid, {1000, 3000}, {1, 1}, 9}}, 11));
+  const auto* reader = recoveryWalProgress(harness, Harness::kVgId);
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(10, reader->lastScanVer);
+  ASSERT_LT(reader->doneVer, reader->savedVer);
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(Harness::kReaderTaskId + 1, 9));
+  EXPECT_TRUE(harness.context()->recovering);
+  EXPECT_EQ(0, harness.calcSendCount());
+
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(Harness::kReaderTaskId, 10));
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(Harness::kReaderTaskId + 1, 10));
+  ASSERT_FALSE(harness.context()->recovering);
+  EXPECT_EQ(0, harness.calcSendCount());
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_TRUE(harness.feedGroups({{Harness::kGid, Harness::kUid, {5000}, {1}, 10}}, 11));
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(Harness::kReaderTaskId + 1, 10));
+  EXPECT_GT(harness.calcSendCount(), 0);
+}
+
+TEST(StreamTriggerCheckpointResumeTest, ReplayContinuesWhenWatermarkRetainsMetadataAtLimit) {
+  struct RestoreMetaLimit {
+    int32_t previous = tsStreamTriggerMaxMetas;
+    ~RestoreMetaLimit() { tsStreamTriggerMaxMetas = previous; }
+  } restoreLimit;
+  tsStreamTriggerMaxMetas = 1;
+
+  using Harness = RealtimePipelineHarness;
+  Harness harness;
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 2));
+  harness.task()->triggerType = STREAM_TRIGGER_SLIDING;
+  harness.task()->interval.interval = 1000;
+  harness.task()->interval.sliding = 1000;
+  harness.task()->interval.intervalUnit = 'a';
+  harness.task()->interval.slidingUnit = 'a';
+  harness.task()->interval.precision = TSDB_TIME_PRECISION_MILLI;
+  harness.task()->watermark = 1000;
+
+  std::vector<uint8_t> checkpoint;
+  ASSERT_TRUE(makeRecoveryCheckpoint({{Harness::kVgId, 1, 10}, {Harness::kVgId + 1, 1, 10}}, {}, 1, &checkpoint));
+  harness.setCheckpointBytes(std::move(checkpoint));
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.context()->recovering);
+
+  ASSERT_TRUE(harness.feedGroups({{Harness::kGid, Harness::kUid, {1000, 3000}, {1, 1}, 2}}, 3));
+  ASSERT_GE(harness.context()->metaPool.size, tsStreamTriggerMaxMetas);
+  EXPECT_EQ(0, harness.calcSendCount());
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(Harness::kReaderTaskId + 1, 10));
+  EXPECT_TRUE(harness.context()->recovering);
+  EXPECT_EQ(0, harness.calcSendCount());
+  EXPECT_EQ(STRIGGER_CONTEXT_IDLE, harness.context()->status);
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(Harness::kReaderTaskId, 10));
+  EXPECT_FALSE(harness.context()->recovering);
+  EXPECT_EQ(0, harness.calcSendCount());
+
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  ASSERT_TRUE(harness.feedGroups({{Harness::kGid, Harness::kUid, {6000}, {1}, 10}}, 11));
+  ASSERT_TRUE(harness.feedZeroRowWalForReader(Harness::kReaderTaskId + 1, 10));
+  EXPECT_GT(harness.calcSendCount(), 0);
 }
 
 TEST_F(StreamNestedRealtimeTest, IgnoreNoDataOnlyFiltersLeafEvents) {

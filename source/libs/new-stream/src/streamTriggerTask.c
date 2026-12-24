@@ -10825,6 +10825,52 @@ static int32_t stEncodeFirstCloseRepairs(SEncoder *encoder, SStreamTriggerTask *
   return TSDB_CODE_SUCCESS;
 }
 
+static bool stTriggerTaskCanResumeFromSavedCursor(const SStreamTriggerTask *pTask) {
+  if (pTask == NULL || pTask->pRealtimeContext == NULL ||
+      (pTask->triggerType != STREAM_TRIGGER_SLIDING && pTask->triggerType != STREAM_TRIGGER_PERIOD)) {
+    return false;
+  }
+  if (BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) || pTask->isVirtualTable) return false;
+  if (pTask->fillHistory && atomic_load_8((int8_t volatile *)&pTask->historyFinished) != 1) return false;
+  if (pTask->pRealtimeContext->pGroups == NULL) return true;
+  if (TD_DLIST_NELES(&pTask->pRealtimeContext->groupsToCheck) != 0 || pTask->pRealtimeContext->metaPool.size != 0 ||
+      stRealtimeContextHasPendingWalPulls(pTask->pRealtimeContext)) {
+    return false;
+  }
+
+  int32_t iter = 0;
+  SSTriggerWalProgress *pProgress =
+      tSimpleHashIterate(pTask->pRealtimeContext->pReaderWalProgress, NULL, &iter);
+  while (pProgress != NULL) {
+    if (pProgress->pendingPulls != 0 || pProgress->lastScanVer < pProgress->savedVer ||
+        pProgress->doneVer < pProgress->savedVer) {
+      return false;
+    }
+    pProgress = tSimpleHashIterate(pTask->pRealtimeContext->pReaderWalProgress, pProgress, &iter);
+  }
+  iter = 0;
+  SSTriggerRealtimeGroup **ppGroup = tSimpleHashIterate(pTask->pRealtimeContext->pGroups, NULL, &iter);
+  while (ppGroup != NULL) {
+    const SSTriggerRealtimeGroup *pGroup = *ppGroup;
+    if (pGroup == NULL || pGroup->windows.neles != 0 || pGroup->pPendingCalcParams.neles != 0 ||
+        pGroup->pPendingParWinCalcParams.neles != 0 || pGroup->startupPending || pGroup->hasStartupOverlap ||
+        pGroup->recalcNextWindow || pGroup->recalcNextOpen || pGroup->hasClosedWindow ||
+        pGroup->hasClosedParentWindow || pGroup->prevWindow.skey != INT64_MIN ||
+        pGroup->prevWindow.ekey != INT64_MIN || pGroup->prevParentWindow.skey != INT64_MIN ||
+        pGroup->prevParentWindow.ekey != INT64_MIN || stTriggerTaskGroupHasCheckpointPredecessor(pGroup)) {
+      return false;
+    }
+    ppGroup = tSimpleHashIterate(pTask->pRealtimeContext->pGroups, ppGroup, &iter);
+  }
+  return true;
+}
+
+#if defined(BUILD_TEST)
+bool stTriggerTestCanResumeFromSavedCursor(const SStreamTriggerTask *pTask) {
+  return stTriggerTaskCanResumeFromSavedCursor(pTask);
+}
+#endif
+
 static int32_t stDecodeFirstCloseRepairs(SDecoder *decoder, int64_t len, bool includeStateWindowId,
                                          SSHashObj **repairs) {
   int32_t count = 0;
@@ -10903,6 +10949,7 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
   bool    stateSnapshot = stateReplay && (!pTask->fillHistory || !pTask->isVirtualTable) &&
                           !pTask->stateTrueForHistoryCheckpoint && !hasExtProgress && !legacyState &&
                            !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
+  bool    cursorSnapshot = !stateSnapshot && stTriggerTaskCanResumeFromSavedCursor(pTask);
   code = tEncodeI32(&encoder, stateSnapshot   ? STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION
                               : stateReplay   ? STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION
                               : firstClose    ? STREAM_TRIGGER_CHECKPOINT_FIRST_CLOSE_VERSION
@@ -10948,7 +10995,11 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
     QUERY_CHECK_CODE(code, lino, _end);
     // the stream may be recovering; doneVer already accounts for any in-progress streak rewind
     int64_t doneVer = TMAX(pProgress->savedVer, pProgress->doneVer);
-    int64_t resumeVer = stateSnapshot ? doneVer : pProgress->startVer;
+    int64_t resumeVer = (stateSnapshot || cursorSnapshot) ? doneVer : pProgress->startVer;
+    if (cursorSnapshot) {
+      ST_TASK_DLOG("[checkpoint] resume ordinary grid reader from saved cursor, vgId:%d, cursor:%" PRId64, vgId,
+                   resumeVer);
+    }
     code = tEncodeI64(&encoder, resumeVer);
     QUERY_CHECK_CODE(code, lino, _end);
     code = tEncodeI64(&encoder, doneVer);
@@ -29178,6 +29229,53 @@ static int32_t stTriggerPendingCreateTableCompareGid(const void *pLeft, const vo
   return compareInt64Val(&pLeftEntry->gid, &pRightEntry->gid);
 }
 
+static int32_t stRealtimeContextSendWalMetaPulls(SSTriggerRealtimeContext *pContext, ESTriggerPullType type) {
+  SStreamTriggerTask *pTask = pContext->pTask;
+  int32_t readerCount = TARRAY_SIZE(pTask->readerList);
+  if (readerCount <= 0) return TSDB_CODE_SUCCESS;
+
+  int32_t maxPendingMetas = atomic_load_32(&tsStreamTriggerMaxMetas);
+  bool boundedRecovery = maxPendingMetas > 0 && pContext->recovering && !pContext->nestedWindowPlan &&
+                         (pTask->triggerType == STREAM_TRIGGER_SLIDING || pTask->triggerType == STREAM_TRIGGER_PERIOD);
+  if (!boundedRecovery) {
+    pContext->metaPullRoundRemaining = 0;
+    for (pContext->curReaderIdx = 0; pContext->curReaderIdx < readerCount; ++pContext->curReaderIdx) {
+      TAOS_CHECK_RETURN(stRealtimeContextSendPullReq(pContext, type));
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+
+  bool atHighWatermark = pContext->metaPool.size >= maxPendingMetas;
+  if (atHighWatermark || pContext->metaPullRoundRemaining <= 0) {
+    pContext->metaPullRoundRemaining = readerCount;
+  }
+  while (pContext->metaPullRoundRemaining > 0) {
+    int32_t readerIdx = pContext->metaPullReaderIdx++ % readerCount;
+    pContext->metaPullRoundRemaining--;
+    SStreamTaskAddr *pReader = taosArrayGet(pTask->readerList, readerIdx);
+    if (pReader == NULL) return TSDB_CODE_INVALID_PARA;
+    SSTriggerWalProgress *pProgress =
+        tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(pReader->nodeId));
+    if (pProgress == NULL || pProgress->pendingPulls != 0 ||
+        (atHighWatermark && pProgress->lastScanVer >= pProgress->savedVer)) continue;
+    if (atHighWatermark) {
+      ST_TASK_DLOG("continue WAL recovery at META high watermark, vgId:%d, scan:%" PRId64 ", saved:%" PRId64
+                   ", size:%" PRId64 ", max:%d",
+                   pReader->nodeId, pProgress->lastScanVer, pProgress->savedVer, pContext->metaPool.size,
+                   maxPendingMetas);
+    }
+    pContext->curReaderIdx = readerIdx;
+    return stRealtimeContextSendPullReq(pContext, type);
+  }
+  if (!atHighWatermark && pContext->metaPullRoundHasMore) {
+    pContext->metaPullRoundHasMore = false;
+    pContext->metaPullRoundRemaining = readerCount;
+    return stRealtimeContextSendWalMetaPulls(pContext, type);
+  }
+  pContext->continueToFetch = false;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stRealtimeContextQueueVirtualCreateTables(SSTriggerRealtimeContext *pContext) {
   SStreamTriggerTask     *pTask = pContext->pTask;
   SSHashObj              *pQueuedGids = NULL;
@@ -35276,15 +35374,12 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
         goto _end;
       }
       if (hasWalProgress) {
-        for (pContext->curReaderIdx = 0; pContext->curReaderIdx < TARRAY_SIZE(pTask->readerList);
-             pContext->curReaderIdx++) {
-          code = stRealtimeContextSendPullReq(pContext, (pContext->walMode == STRIGGER_WAL_META_WITH_DATA)
-                                                            ? STRIGGER_PULL_WAL_META_DATA_NEW
-                                                            : STRIGGER_PULL_WAL_META_NEW);
-          if (code) {
-            code = stAbortIdleAlignedPoll(pContext, code);
-            goto _end;
-          }
+        code = stRealtimeContextSendWalMetaPulls(
+            pContext, (pContext->walMode == STRIGGER_WAL_META_WITH_DATA) ? STRIGGER_PULL_WAL_META_DATA_NEW
+                                                                          : STRIGGER_PULL_WAL_META_NEW);
+        if (code) {
+          code = stAbortIdleAlignedPoll(pContext, code);
+          goto _end;
         }
       }
       if (hasExtProgress) {
@@ -35325,12 +35420,8 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
         goto _end;
       }
       if (hasWalProgress) {
-        // fetch wal meta from all readers
-        for (pContext->curReaderIdx = 0; pContext->curReaderIdx < TARRAY_SIZE(pTask->readerList);
-             pContext->curReaderIdx++) {
-          code = stRealtimeContextSendPullReq(pContext, STRIGGER_PULL_WAL_META_NEW);
-          QUERY_CHECK_CODE(code, lino, _end);
-        }
+        code = stRealtimeContextSendWalMetaPulls(pContext, STRIGGER_PULL_WAL_META_NEW);
+        QUERY_CHECK_CODE(code, lino, _end);
         if (hasExtProgress) {
           ST_TASK_DLOG("ext: mixed period trigger, dispatching external meta pulls %s", "");
           code = stRealtimeContextCheckExt(pContext, now);
@@ -35357,13 +35448,10 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
     pContext->needAlignWalForExtTrigger = false;
     ST_TASK_DLOG("ext: align mixed WAL trigger data before checking groups:%" PRId64,
                  (int64_t)TD_DLIST_NELES(&pContext->groupsToCheck));
-    for (pContext->curReaderIdx = 0; pContext->curReaderIdx < TARRAY_SIZE(pTask->readerList);
-         pContext->curReaderIdx++) {
-      code = stRealtimeContextSendPullReq(pContext, (pContext->walMode == STRIGGER_WAL_META_WITH_DATA)
-                                                        ? STRIGGER_PULL_WAL_META_DATA_NEW
-                                                        : STRIGGER_PULL_WAL_META_NEW);
-      QUERY_CHECK_CODE(code, lino, _end);
-    }
+    code = stRealtimeContextSendWalMetaPulls(
+        pContext, (pContext->walMode == STRIGGER_WAL_META_WITH_DATA) ? STRIGGER_PULL_WAL_META_DATA_NEW
+                                                                      : STRIGGER_PULL_WAL_META_NEW);
+    QUERY_CHECK_CODE(code, lino, _end);
     goto _end;
   }
 
@@ -36139,13 +36227,10 @@ _calc_done:
           ST_TASK_DLOG("wal: skip duplicate post-calc pull while an in-flight WAL pull exists, status:%d",
                        pContext->status);
         } else {
-          for (pContext->curReaderIdx = 0; pContext->curReaderIdx < TARRAY_SIZE(pTask->readerList);
-               pContext->curReaderIdx++) {
-            code = stRealtimeContextSendPullReq(pContext, (pContext->walMode == STRIGGER_WAL_META_WITH_DATA)
-                                                              ? STRIGGER_PULL_WAL_META_DATA_NEW
-                                                              : STRIGGER_PULL_WAL_META_NEW);
-            QUERY_CHECK_CODE(code, lino, _end);
-          }
+          code = stRealtimeContextSendWalMetaPulls(
+              pContext, (pContext->walMode == STRIGGER_WAL_META_WITH_DATA) ? STRIGGER_PULL_WAL_META_DATA_NEW
+                                                                            : STRIGGER_PULL_WAL_META_NEW);
+          QUERY_CHECK_CODE(code, lino, _end);
         }
       }
       if (hasExtProgress) {
@@ -37452,6 +37537,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         if (taosArrayGetSize(rsp.groupInfos) > 0 &&
             blockDataGetNumOfRows(pContext->pMetaBlock) == 0) {
           pContext->continueToFetch = true;
+          pContext->metaPullRoundHasMore = true;
         }
         taosArrayDestroyEx(rsp.groupInfos, stRealtimeContextDestroyGroupInfoWithId);
         rsp.groupInfos = NULL;
@@ -37471,6 +37557,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       // A mixed page must finish processing its rows before the reader can advance.
       if (blockDataGetNumOfRows(pContext->pMetaBlock) >= STREAM_RETURN_ROWS_NUM) {
         pContext->continueToFetch = true;
+        pContext->metaPullRoundHasMore = true;
       }
 
       code = stRealtimeContextWaitForWalBatch(pContext, STRIGGER_PULL_WAL_META_NEW, &waitingForWalBatch);
@@ -37479,6 +37566,17 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         ST_TASK_DLOG("wal: wait for remaining META responses after reader task:%" PRIx64,
                      pProgress->pTaskAddr != NULL ? pProgress->pTaskAddr->taskId : 0);
         goto _end;
+      }
+
+      int32_t maxPendingMetas = atomic_load_32(&tsStreamTriggerMaxMetas);
+      bool boundedRecovery = maxPendingMetas > 0 && pContext->recovering &&
+                             !pContext->nestedWindowPlan &&
+                             (pTask->triggerType == STREAM_TRIGGER_SLIDING || pTask->triggerType == STREAM_TRIGGER_PERIOD);
+      if (boundedRecovery && pContext->metaPool.size < maxPendingMetas && pContext->metaPullRoundRemaining > 0 &&
+          (pReq->type == STRIGGER_PULL_WAL_META_NEW || pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW)) {
+        code = stRealtimeContextSendWalMetaPulls(pContext, pReq->type);
+        QUERY_CHECK_CODE(code, lino, _end);
+        if (stRealtimeContextHasPendingWalPulls(pContext)) goto _end;
       }
 
     _resumeWalMetaIdle:;
@@ -37512,10 +37610,10 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         }
         ST_TASK_DLOG("stop fetch wal metas since recovery is done, pool size: %" PRId64, pContext->metaPool.size);
         pContext->continueToFetch = false;
+        pContext->metaPullRoundHasMore = false;
       }
-      int64_t maxPendingMetas = atomic_load_32(&tsStreamTriggerMaxMetas);
       if (maxPendingMetas > 0 && pContext->metaPool.size >= maxPendingMetas) {
-        ST_TASK_DLOG("stop fetch wal metas since meta pool reached high watermark, size:%" PRId64 " max:%" PRId64,
+        ST_TASK_DLOG("stop fetch wal metas since meta pool reached high watermark, size:%" PRId64 " max:%" PRId32,
                      pContext->metaPool.size, maxPendingMetas);
         pContext->continueToFetch = false;
       }
@@ -37527,13 +37625,13 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       if (pContext->continueToFetch) {
         ST_TASK_DLOG("continue to fetch wal metas since some readers are not exhausted: %" PRIzu,
                      TARRAY_SIZE(pTask->readerList));
+        code = stRealtimeContextSendWalMetaPulls(pContext, STRIGGER_PULL_WAL_META_NEW);
+        QUERY_CHECK_CODE(code, lino, _end);
+        bool boundedRecovery = atomic_load_32(&tsStreamTriggerMaxMetas) > 0 && pContext->recovering &&
+                               !pContext->nestedWindowPlan &&
+                               (pTask->triggerType == STREAM_TRIGGER_SLIDING || pTask->triggerType == STREAM_TRIGGER_PERIOD);
+        if (!boundedRecovery) pContext->continueToFetch = false;
         pContext->walScanIncomplete = false;
-        for (pContext->curReaderIdx = 0; pContext->curReaderIdx < TARRAY_SIZE(pTask->readerList);
-             pContext->curReaderIdx++) {
-          code = stRealtimeContextSendPullReq(pContext, STRIGGER_PULL_WAL_META_NEW);
-          QUERY_CHECK_CODE(code, lino, _end);
-        }
-        pContext->continueToFetch = false;
         goto _end;
       }
 
@@ -44476,7 +44574,8 @@ static int32_t stRealtimeGroupInit(SSTriggerRealtimeGroup *pGroup, SSTriggerReal
   }
 
   int8_t metaHashType = pContext->pTask->isVirtualTable ? TSDB_DATA_TYPE_BINARY : TSDB_DATA_TYPE_INT;
-  pGroup->pWalMetas = tSimpleHashInit(8, taosGetDefaultHashFunction(metaHashType));
+  int32_t metaHashCapacity = pContext->pTask->isVirtualTable ? 8 : 1;
+  pGroup->pWalMetas = tSimpleHashInit(metaHashCapacity, taosGetDefaultHashFunction(metaHashType));
   QUERY_CHECK_NULL(pGroup->pWalMetas, code, lino, _end, terrno);
   tSimpleHashSetFreeFp(pGroup->pWalMetas, (FDelete)taosObjListClear);
   if (taosArrayGetSize(pTask->pTriggerSourceColIds) > 0 &&
@@ -49404,11 +49503,40 @@ static bool stStateTrueForWindowNeedsHistoryRecalc(const SSTriggerRealtimeGroup 
   return cutoff != NULL && start <= *cutoff;
 }
 
+static bool stRealtimeGroupOutputAllowedDuringRecovery(const SSTriggerRealtimeGroup *pGroup) {
+  SSTriggerRealtimeContext *pContext = pGroup->pContext;
+  SStreamTriggerTask       *pTask = pContext->pTask;
+  if (!pContext->recovering) return true;
+  if (pContext->pTask->triggerType != STREAM_TRIGGER_SLIDING && pContext->pTask->triggerType != STREAM_TRIGGER_PERIOD) {
+    return false;
+  }
+  if (stStateTrueForRequiresWalReplay(pContext->pTask) || pContext->pTask->isVirtualTable ||
+      pContext->pReaderWalProgress == NULL) {
+    return false;
+  }
+  if (pGroup->pWalMetas == NULL || tSimpleHashGetSize(pGroup->pWalMetas) == 0) return false;
+  int32_t iter = 0;
+  SObjList *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter);
+  while (pMetas != NULL) {
+    int32_t vgId = *(int32_t *)tSimpleHashGetKey(pMetas, NULL);
+    const SSTriggerWalProgress *pProgress = tSimpleHashGet(pContext->pReaderWalProgress, &vgId, sizeof(vgId));
+    if (pProgress == NULL || pProgress->lastScanVer < pProgress->savedVer) return false;
+    if (pProgress->doneVer < pProgress->savedVer) {
+      ST_TASK_DLOG("defer recovery output, gid:%" PRId64 ", vgId:%d, doneVer:%" PRId64 ", savedVer:%" PRId64,
+                   pGroup->gid, vgId, pProgress->doneVer, pProgress->savedVer);
+      return false;
+    }
+    pMetas = tSimpleHashIterate(pGroup->pWalMetas, pMetas, &iter);
+  }
+  return true;
+}
+
 static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int32_t nInitWins) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
   SStreamTriggerTask       *pTask = pContext->pTask;
+  bool                      outputAllowed = stRealtimeGroupOutputAllowedDuringRecovery(pGroup);
   int64_t                   now = taosGetTimestampNs();
   int64_t                   gap = 0;
   bool                      calcOpen = false;
@@ -49457,7 +49585,7 @@ static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int3
     const SSTriggerNotifyWindow *windows = TARRAY_DATA(pContext->pWindows);
     while (historyOpens < numWin && windows[historyOpens].range.skey <= pGroup->startupLastTs) ++historyOpens;
     // A range query can use the normal live batch. Only trigger rows need a history read.
-    if (calcClose && stStartupNeedsRows(pTask) && !pContext->recovering) {
+    if (calcClose && stStartupNeedsRows(pTask) && outputAllowed) {
       startupCloses = TMIN(historyOpens, numClosed);
       if (startupCloses > 0) {
         code = stTriggerTaskRecalcStartupCloses(pGroup, &windows[0].range, &windows[startupCloses - 1].range);
@@ -49522,7 +49650,7 @@ static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int3
                                  pWin->range.skey == pGroup->parentWindow.range.skey);
     bool emitOpen = (calcOpen || notifyOpen) && !ignore && !deferFirstSubWinOpen;
     bool saveOpen = delayedPrev && i >= numClosed && !pWin->collapsedParent && !pWin->stateZeroPending;
-    if ((emitOpen || saveOpen) && !pContext->recovering && !stateReplayPending && !stateOpenReplayed) {
+    if ((emitOpen || saveOpen) && outputAllowed && !stateReplayPending && !stateOpenReplayed) {
       SSTriggerCalcParam    param = {.triggerTime = now,
                                      .notifyType = (notifyOpen ? STRIGGER_EVENT_WINDOW_OPEN : STRIGGER_EVENT_WINDOW_NONE),
                                      .extraNotifyContent = pWin->pWinOpenNotify};
@@ -49602,7 +49730,7 @@ static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int3
     bool historyCloseRepair = calcClose && stStateTrueForWindowNeedsHistoryRecalc(pGroup, repairRange.skey);
     ignore = (i < startupCloses || i >= numClosed) || (!meetTrueFor && !historyCloseRepair) || pWin->collapsedParent ||
              pWin->stateZeroPending || (pTask->ignoreNoDataTrigger && i >= historyOpens && pWin->wrownum == 0);
-    if ((calcClose || notifyClose) && !ignore && !pContext->recovering &&
+    if ((calcClose || notifyClose) && !ignore && outputAllowed &&
         !stateReplayPending && !stateCloseReplayed) {
       SSTriggerCalcParam param = {
           .triggerTime = now,
@@ -49651,7 +49779,7 @@ static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int3
                        isTrueForSatisfied(&trueForInfo, pWin->range.skey,
                                           pWin->range.ekey & (~TRIGGER_GROUP_UNCLOSED_WINDOW_MASK), pWin->wrownum);
     bool ignore = (pWin->range.skey <= pGroup->prevParentWinStart) || !meetTrueFor;
-    if ((calcOpen || notifyOpen) && !ignore && !pContext->recovering) {
+    if ((calcOpen || notifyOpen) && !ignore && outputAllowed) {
       SSTriggerCalcParam    param = {.triggerTime = now,
                                      .notifyType = (notifyOpen ? STRIGGER_EVENT_WINDOW_OPEN : STRIGGER_EVENT_WINDOW_NONE),
                                      .extraNotifyContent = pWin->pWinOpenNotify};
@@ -49678,7 +49806,7 @@ static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int3
     }
 
     ignore = (!meetTrueFor) || (pTask->ignoreNoDataTrigger && pWin->wrownum == 0);
-    if ((calcClose || notifyClose) && !ignore && !pContext->recovering) {
+    if ((calcClose || notifyClose) && !ignore && outputAllowed) {
       SSTriggerCalcParam param = {
           .triggerTime = now,
           .notifyType = (notifyClose ? STRIGGER_EVENT_WINDOW_CLOSE : STRIGGER_EVENT_WINDOW_NONE),
@@ -49707,7 +49835,7 @@ static int32_t stRealtimeGroupGenCalcParams(SSTriggerRealtimeGroup *pGroup, int3
                        isTrueForSatisfied(&trueForInfo, pWin->range.skey,
                                           pWin->range.ekey & (~TRIGGER_GROUP_UNCLOSED_WINDOW_MASK), pWin->wrownum);
     bool ignore = (pWin->range.skey <= pGroup->prevParentWinStart) || !meetTrueFor;
-    if ((calcOpen || notifyOpen) && !ignore && !pContext->recovering) {
+    if ((calcOpen || notifyOpen) && !ignore && outputAllowed) {
       SSTriggerCalcParam    param = {.triggerTime = now,
                                      .notifyType = (notifyOpen ? STRIGGER_EVENT_WINDOW_OPEN : STRIGGER_EVENT_WINDOW_NONE),
                                      .extraNotifyContent = pWin->pWinOpenNotify};
