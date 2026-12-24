@@ -42392,6 +42392,64 @@ TEST(StreamRestartReplayTest, MultiReaderReplayKeepsCompletedReaderCappedUntilRe
   }
 }
 
+TEST(StreamRestartReplayTest, MultiReaderSlidingLookupContinuesWithinBoundedRecovery) {
+  struct RestoreMetaLimit {
+    int32_t previous = tsStreamTriggerMaxMetas;
+    ~RestoreMetaLimit() { tsStreamTriggerMaxMetas = previous; }
+  } restoreLimit;
+  tsStreamTriggerMaxMetas = 32768;
+
+  ScopedWalCheckpointClock scopedClock;
+  scopedClock.set(100 * NANOSECOND_PER_SEC);
+  ScopedStreamRestartReplaySeconds lookback(10);
+  RealtimePipelineHarness           harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_NONE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 2));
+  harness.task()->triggerType = STREAM_TRIGGER_SLIDING;
+  harness.task()->interval.interval = 1000;
+  harness.task()->interval.sliding = 1000;
+  harness.task()->interval.intervalUnit = 'a';
+  harness.task()->interval.slidingUnit = 'a';
+  harness.task()->interval.precision = TSDB_TIME_PRECISION_MILLI;
+  std::vector<uint8_t> checkpoint;
+  ASSERT_TRUE(makeRecoveryCheckpoint(
+      {{RealtimePipelineHarness::kVgId, 5, 105}, {RealtimePipelineHarness::kVgId + 1, 5, 105}}, {}, 0, &checkpoint, 3,
+      {}, RealtimePipelineHarness::kStreamId));
+  harness.setCheckpointBytes(std::move(checkpoint));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startCode());
+  const int64_t readerA = harness.reader(0)->taskId;
+  const int64_t readerB = harness.reader(1)->taskId;
+  auto*         progressA =
+      const_cast<SSTriggerWalProgress*>(recoveryWalProgress(harness, RealtimePipelineHarness::kVgId));
+  auto* progressB =
+      const_cast<SSTriggerWalProgress*>(recoveryWalProgress(harness, RealtimePipelineHarness::kVgId + 1));
+  ASSERT_NE(nullptr, progressA);
+  ASSERT_NE(nullptr, progressB);
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  ASSERT_TRUE(progressA->restartReplayLookupPending);
+  ASSERT_TRUE(progressB->restartReplayLookupPending);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.feedEmptyWalCodeForReader(readerA, 105, 105000, false, true, 95));
+  EXPECT_EQ(95, progressA->replayStartVer);
+  EXPECT_TRUE(progressA->restartReplayRspStaged);
+  EXPECT_TRUE(harness.context()->restartReplayDecisionPending);
+  EXPECT_TRUE(harness.context()->recovering);
+  EXPECT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  EXPECT_TRUE(progressB->restartReplayLookupPending);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.feedEmptyWalCodeForReader(readerB, 105, 105000, false, true, 95));
+  EXPECT_FALSE(harness.context()->restartReplayDecisionPending);
+  EXPECT_FALSE(harness.context()->recovering);
+  EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  EXPECT_EQ(95, progressA->replayStartVer);
+  EXPECT_EQ(105, progressA->lastScanVer);
+  EXPECT_EQ(95, progressB->replayStartVer);
+  EXPECT_EQ(105, progressB->lastScanVer);
+  EXPECT_FALSE(progressA->restartReplayRspStaged);
+  EXPECT_FALSE(progressB->restartReplayRspStaged);
+}
+
 TEST(StreamRestartReplayTest, MultiReaderPositiveLookbackRequiresAnyActualTruncation) {
   ScopedWalCheckpointClock scopedClock;
   scopedClock.set(100 * NANOSECOND_PER_SEC);
