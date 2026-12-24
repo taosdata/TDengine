@@ -524,6 +524,120 @@ TEST(log, sync_concurrent_write_survives_signals) {
   taosRemoveDir(logDir);
   alarm(0);
 }
+
+static bool logTestFileContains(const char *path, const char *needle) {
+  int64_t size = 0;
+  if (taosStatFile(path, &size, NULL, NULL) != 0 || size <= 0) {
+    return false;
+  }
+  TdFilePtr pFile = taosOpenFile(path, TD_FILE_READ);
+  if (pFile == nullptr) {
+    return false;
+  }
+  char *contents = (char *)taosMemoryCalloc(1, (size_t)size + 1);
+  if (contents == nullptr) {
+    (void)taosCloseFile(&pFile);
+    return false;
+  }
+  int64_t nRead = taosReadFile(pFile, contents, size);
+  (void)taosCloseFile(&pFile);
+  bool found = nRead > 0 && strstr(contents, needle) != nullptr;
+  taosMemoryFree(contents);
+  return found;
+}
+
+static void logFlushTestChildRun(const char *mode) {
+  const char *logDir = getenv("TD_LOG_FLUSH_TEST_DIR");
+  if (logDir == nullptr) {
+    _exit(2);
+  }
+  bool        doFlush = (strcmp(mode, "flush") == 0);
+  const char *logName = doFlush ? "flushTest" : "noFlushTest";
+
+  tstrncpy(tsLogDir, logDir, PATH_MAX);
+  tsAsyncLog = true;
+  uDebugFlag = 143;
+  if (taosInitLog(logName, 1, false) != 0) {
+    _exit(3);
+  }
+
+  // Wait until the async log thread is between two polling intervals so this
+  // process can exit before its own 25ms poll wakes up.
+  taosMsleep(110);
+  taosPrintLog("TSD FATAL ", DEBUG_FATAL, 255, "fatal-log-preserved-by-flush");
+  if (doFlush) {
+    taosFlushLog();
+  }
+  // Simulate exit() without flushing the async log buffer.
+  _exit(0);
+}
+
+static int logFlushTestSpawn(const char *exePath, const char *filter) {
+  pid_t pid = fork();
+  if (pid == 0) {
+    char *argv[] = {(char *)exePath, (char *)filter, nullptr};
+    execve(exePath, argv, environ);
+    _exit(127);
+  }
+  if (pid < 0) {
+    return -1;
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid) {
+    return -1;
+  }
+  if (WIFSIGNALED(status)) {
+    return 128 + WTERMSIG(status);
+  }
+  if (!WIFEXITED(status)) {
+    return -1;
+  }
+  return WEXITSTATUS(status);
+}
+
+// Fatal logs must survive process exit when the fatal path flushes the logger.
+// The no-flush child models the old exit() path and loses the line, while the
+// flush child models the fixed path and keeps it.
+TEST(log, flush_log_before_exit) {
+  const char *mode = getenv("TD_LOG_FLUSH_TEST_MODE");
+  if (mode != nullptr) {
+    logFlushTestChildRun(mode);
+    return;
+  }
+
+  char logDir[PATH_MAX] = {0};
+  taosGetTmpfilePath(TD_TMP_DIR_PATH, "logFlushTest", logDir);
+  ASSERT_EQ(taosMkDir(logDir), 0) << terrstr();
+
+  char exePath[PATH_MAX] = {0};
+  ASSERT_TRUE(syncLogGetSelfPath(exePath, sizeof(exePath)));
+  const char *filter = "--gtest_filter=log.flush_log_before_exit";
+
+  auto spawnChild = [&](const char *childMode) {
+    if (setenv("TD_LOG_FLUSH_TEST_DIR", logDir, 1) != 0 ||
+        setenv("TD_LOG_FLUSH_TEST_MODE", childMode, 1) != 0) {
+      unsetenv("TD_LOG_FLUSH_TEST_DIR");
+      unsetenv("TD_LOG_FLUSH_TEST_MODE");
+      return -1;
+    }
+    int rc = logFlushTestSpawn(exePath, filter);
+    unsetenv("TD_LOG_FLUSH_TEST_DIR");
+    unsetenv("TD_LOG_FLUSH_TEST_MODE");
+    return rc;
+  };
+
+  EXPECT_EQ(spawnChild("noflush"), 0);
+  char noFlushLog[PATH_MAX + 32] = {0};
+  snprintf(noFlushLog, sizeof(noFlushLog), "%s/noFlushTest.0", logDir);
+  EXPECT_FALSE(logTestFileContains(noFlushLog, "fatal-log-preserved-by-flush"));
+
+  EXPECT_EQ(spawnChild("flush"), 0);
+  char flushLog[PATH_MAX + 32] = {0};
+  snprintf(flushLog, sizeof(flushLog), "%s/flushTest.0", logDir);
+  EXPECT_TRUE(logTestFileContains(flushLog, "fatal-log-preserved-by-flush"));
+
+  taosRemoveDir(logDir);
+}
 #endif
 
 TEST(log, misc) {

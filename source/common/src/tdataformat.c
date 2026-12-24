@@ -7757,11 +7757,18 @@ int32_t tDecompressData(void                *input,       // input
     );
     if (decompressedSize < 0) {
       tBufferDestroy(&local);
+      uError("failed to decompress data at line %d, alg:0x%x, type:%d, origSize:%d, compSize:%d, "
+             "decompressedSize:%d",
+             __LINE__, info->cmprAlg, info->dataType, info->originalSize, info->compressedSize, decompressedSize);
       return TSDB_CODE_COMPRESS_ERROR;
     }
 
     if (!(decompressedSize == info->originalSize)) {
-      return TSDB_CODE_COMPRESS_ERROR;
+      tBufferDestroy(&local);
+      uError("decompressed size mismatch at line %d, alg:0x%x, type:%d, origSize:%d, compSize:%d, "
+             "decompressedSize:%d",
+             __LINE__, info->cmprAlg, info->dataType, info->originalSize, info->compressedSize, decompressedSize);
+      return TSDB_CODE_FILE_CORRUPTED;
     }
     tBufferDestroy(&local);
   } else {
@@ -7826,12 +7833,18 @@ int32_t tDecompressData(void                *input,       // input
 
     if (decompressedSize < 0) {
       tBufferDestroy(&local);
+      uError("failed to decompress data at line %d, alg:0x%x, type:%d, origSize:%d, compSize:%d, "
+             "decompressedSize:%d",
+             __LINE__, info->cmprAlg, info->dataType, info->originalSize, info->compressedSize, decompressedSize);
       return TSDB_CODE_COMPRESS_ERROR;
     }
 
     if (!(decompressedSize == info->originalSize)) {
       tBufferDestroy(&local);
-      return TSDB_CODE_COMPRESS_ERROR;
+      uError("decompressed size mismatch at line %d, alg:0x%x, type:%d, origSize:%d, compSize:%d, "
+             "decompressedSize:%d",
+             __LINE__, info->cmprAlg, info->dataType, info->originalSize, info->compressedSize, decompressedSize);
+      return TSDB_CODE_FILE_CORRUPTED;
     }
     tBufferDestroy(&local);
   }
