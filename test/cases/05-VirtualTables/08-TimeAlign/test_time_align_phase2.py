@@ -611,10 +611,10 @@ class TestTimeAlignPhase2:
         # A view's timestamp column is an ordinary output column and is only
         # visible through output_raw or when named by a definition.
         self._expect("select ts, `v_q` from "
-                     "table(time_align(table vw, TRUE, '`v`::_q')) order by ts",
+                     "table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;`v`::_q')) order by ts",
                      [[ts(off), pv[i]] for i, off in enumerate(offsets)])
         self._expect("select v.ts, v.v_n from "
-                     "table(time_align(table vw, TRUE, 'v:NEXT:_n')) v order by v.ts",
+                     "table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n')) v order by v.ts",
                      [[ts(off), next_values(V)[i]] for i, off in enumerate(offsets)])
 
     def test_super_table(self):
@@ -904,36 +904,36 @@ class TestTimeAlignPhase2:
         nv, nw = next_values(V), next_values(W)
         expected = [[ts(off), nv[i], nw[i]] for i, off in enumerate(offsets)]
         self._expect(
-            "select ts, v_n, w_n from table(time_align(table vw, TRUE, 'v:NEXT:_n;w:NEXT:_n')) "
+            "select ts, v_n, w_n from table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n;w:NEXT:_n')) "
             "order by ts", expected)
 
         self._expect(
-            "select ts, v_p from table(time_align(table vw, TRUE, 'v:PREV:_p')) order by ts",
+            "select ts, v_p from table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:PREV:_p')) order by ts",
             [[ts(off), prev_values(V)[i]] for i, off in enumerate(offsets)])
 
         # The view filter removes ts=3000/4000 before interpolation: the row at
         # ts=2000 has no successor inside the view and stays NULL.  The outer
         # WHERE is applied afterwards and does not change values.
         self._expect(
-            "select ts, v_n from table(time_align(table vfw, TRUE, 'v:NEXT:_n')) order by ts",
+            "select ts, v_n from table(time_align(table vfw, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n')) order by ts",
             [[ts(0), 1], [ts(1000), None], [ts(2000), None]])
         self._expect(
-            "select ts, v_n from table(time_align(table vfw, TRUE, 'v:NEXT:_n')) "
+            "select ts, v_n from table(time_align(table vfw, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n')) "
             f"where ts >= {ts(1000)} order by ts",
             [[ts(1000), None], [ts(2000), None]])
 
         self._expect(
-            "select ts, sv_p from table(time_align(table vwin, TRUE, 'sv:PREV:_p')) order by ts",
+            "select ts, sv_p from table(time_align(table vwin, TRUE, 'ts:PREV:_raw_ts;sv:PREV:_p')) order by ts",
             [[ts(0), 1], [ts(2000), 3], [ts(4000), 3]])
         self._expect(
-            "select ts, sv_n from table(time_align(table vwin, TRUE, 'sv:NEXT:_n')) order by ts",
+            "select ts, sv_n from table(time_align(table vwin, TRUE, 'ts:PREV:_raw_ts;sv:NEXT:_n')) order by ts",
             [[ts(0), 1], [ts(2000), 3], [ts(4000), None]])
 
         # The ordered view over the super table is one sequence in its own
         # output order (site 1, then site 2); tags stay available for
         # filtering and grouping above the align stage.
         self._expect(
-            "select site, ts, v_n from table(time_align(table vs, TRUE, 'v:NEXT:_n')) "
+            "select site, ts, v_n from table(time_align(table vs, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;v:NEXT:_n')) "
             "order by site, ts",
             [[1, ts(0), 1], [1, ts(1000), 3], [1, ts(3000), 3],
              [2, ts(0), 10], [2, ts(2000), 20], [2, ts(4000), None]])
@@ -944,13 +944,13 @@ class TestTimeAlignPhase2:
             "group by site order by site",
             [[1, 7], [2, 30]])
         self._expect(
-            "select ts, v_n from table(time_align(table vs, TRUE, 'v:NEXT:_n')) "
+            "select ts, v_n from table(time_align(table vs, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;v:NEXT:_n')) "
             "where site = 1 order by ts",
             [[ts(0), 1], [ts(1000), 3], [ts(3000), 3]])
 
         # Partition-by view: each site is its own series.
         self._expect(
-            "select site, ts, v_n from table(time_align(table vpart, TRUE, 'v:NEXT:_n')) "
+            "select site, ts, v_n from table(time_align(table vpart, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;v:NEXT:_n')) "
             "order by site, ts",
             [[1, ts(0), 1], [1, ts(1000), 3], [1, ts(3000), 3],
              [2, ts(0), 10], [2, ts(2000), 20], [2, ts(4000), None]])
@@ -958,65 +958,65 @@ class TestTimeAlignPhase2:
         # The view's own LIMIT bounds the interpolation input: ts=3000/4000
         # are not in the view and cannot fill the tail.
         self._expect(
-            "select ts, v_n from table(time_align(table vasc, TRUE, 'v:NEXT:_n')) order by ts",
+            "select ts, v_n from table(time_align(table vasc, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n')) order by ts",
             [[ts(0), 1], [ts(1000), None], [ts(2000), None]])
         self._expect(
-            "select ts, v_p from table(time_align(table vasc, TRUE, 'v:PREV:_p')) order by ts",
+            "select ts, v_p from table(time_align(table vasc, TRUE, 'ts:PREV:_raw_ts;v:PREV:_p')) order by ts",
             [[ts(0), 1], [ts(1000), 1], [ts(2000), 1]])
 
         # Expression view: the aligned source may be a computed column.
         self._expect(
             "select ts, v2_p, w1_p from "
-            "table(time_align(table vexpr, TRUE, 'v2:PREV:_p;w1:PREV:_p')) order by ts",
+            "table(time_align(table vexpr, TRUE, 'ts:PREV:_raw_ts;v2:PREV:_p;w1:PREV:_p')) order by ts",
             [[ts(0), 2, 11], [ts(1000), 2, 11], [ts(2000), 2, 21],
              [ts(3000), 6, 21], [ts(4000), 6, 41]])
 
         # Nested view over an expression view.
         self._expect(
-            "select ts, v2_n from table(time_align(table vnest, TRUE, 'v2:NEXT:_n')) order by ts",
+            "select ts, v2_n from table(time_align(table vnest, TRUE, 'ts:PREV:_raw_ts;v2:NEXT:_n')) order by ts",
             [[ts(0), 2], [ts(1000), 6], [ts(2000), 6], [ts(3000), 6], [ts(4000), None]])
 
         # Window views: FILL inside the view, gap windows, sliding windows,
         # count windows, state windows and session windows.
         self._expect(
-            "select ts, aw_n from table(time_align(table vfill, TRUE, 'aw:NEXT:_n')) order by ts",
+            "select ts, aw_n from table(time_align(table vfill, TRUE, 'ts:PREV:_raw_ts;aw:NEXT:_n')) order by ts",
             [[ts(0), 10], [ts(1000), 10], [ts(2000), 20], [ts(3000), 20], [ts(4000), 40]])
         self._expect(
-            "select ts, aw_n from table(time_align(table vfilln, TRUE, 'aw:NEXT:_n')) order by ts",
+            "select ts, aw_n from table(time_align(table vfilln, TRUE, 'ts:PREV:_raw_ts;aw:NEXT:_n')) order by ts",
             [[ts(0), 10], [ts(1000), 20], [ts(2000), 20], [ts(3000), 40], [ts(4000), 40]])
         self._expect(
-            "select ts, aw_p from table(time_align(table vfilln, TRUE, 'aw:PREV:_p')) order by ts",
+            "select ts, aw_p from table(time_align(table vfilln, TRUE, 'ts:PREV:_raw_ts;aw:PREV:_p')) order by ts",
             [[ts(0), 10], [ts(1000), 10], [ts(2000), 20], [ts(3000), 20], [ts(4000), 40]])
         # SLIDING(1s): the window starting at ts=1000 only contains NULL
         # values, so its sum is NULL and NEXT takes the next window's 3.
         self._expect(
             "select ts, cnt_n, sv_n from "
-            "table(time_align(table vslide, TRUE, 'cnt:NEXT:_n;sv:NEXT:_n')) order by ts",
+            "table(time_align(table vslide, TRUE, 'ts:PREV:_raw_ts;cnt:NEXT:_n;sv:NEXT:_n')) order by ts",
             [[ts(-1000), 1, 1], [ts(0), 2, 1], [ts(1000), 2, 3],
              [ts(2000), 2, 3], [ts(3000), 2, 3], [ts(4000), 1, None]])
         self._expect(
             "select ts, cnt_n, sv_n from "
-            "table(time_align(table vcw, TRUE, 'cnt:NEXT:_n;sv:NEXT:_n')) order by ts",
+            "table(time_align(table vcw, TRUE, 'ts:PREV:_raw_ts;cnt:NEXT:_n;sv:NEXT:_n')) order by ts",
             [[ts(0), 2, 1], [ts(2000), 2, 3], [ts(4000), 1, None]])
         # STATE_WINDOW skips NULL states: rows at ts=0 and ts=3000.
         self._expect(
             "select ts, cnt_n, fv_n from "
-            "table(time_align(table vstate, TRUE, 'cnt:NEXT:_n;fv:NEXT:_n')) order by ts",
+            "table(time_align(table vstate, TRUE, 'ts:PREV:_raw_ts;cnt:NEXT:_n;fv:NEXT:_n')) order by ts",
             [[ts(0), 1, 1], [ts(3000), 1, 3]])
         self._expect(
             "select ts, cnt_n, sv_n from "
-            "table(time_align(table vses, TRUE, 'cnt:NEXT:_n;sv:NEXT:_n')) order by ts",
+            "table(time_align(table vses, TRUE, 'ts:PREV:_raw_ts;cnt:NEXT:_n;sv:NEXT:_n')) order by ts",
             [[ts(off), 1, nv[i]] for i, off in enumerate(offsets)])
         self._expect(
             "select ts, te_p, dur_p, cnt_p from "
-            "table(time_align(table vtime, TRUE, 'te:PREV:_p;dur:PREV:_p;cnt:PREV:_p')) order by ts",
+            "table(time_align(table vtime, TRUE, 'ts:PREV:_raw_ts;te:PREV:_p;dur:PREV:_p;cnt:PREV:_p')) order by ts",
             [[ts(0), ts(2000), 2000, 2], [ts(2000), ts(4000), 2000, 2],
              [ts(4000), ts(6000), 2000, 1]])
 
         # Left-join view: unmatched rows keep their own timeline.
         self._expect(
             "select ts, av_n, bw_n from "
-            "table(time_align(table vleft, TRUE, 'av:NEXT:_n;bw:NEXT:_n')) order by ts",
+            "table(time_align(table vleft, TRUE, 'ts:PREV:_raw_ts;av:NEXT:_n;bw:NEXT:_n')) order by ts",
             [[ts(0), 1, 10], [ts(1000), 3, 20], [ts(2000), 3, 20],
              [ts(3000), 3, 40], [ts(4000), None, 40]])
 
@@ -1024,7 +1024,7 @@ class TestTimeAlignPhase2:
         # joined rows, so both sides see the same successor timeline.
         self._expect(
             "select ts, va_n, wb_n from "
-            "table(time_align(table vj, TRUE, 'va:NEXT:_n;wb:NEXT:_n')) order by ts",
+            "table(time_align(table vj, TRUE, 'ts:PREV:_raw_ts;va:NEXT:_n;wb:NEXT:_n')) order by ts",
             expected)
 
         # A view can be wrapped around a TIME_ALIGN result and aligned again
@@ -1033,14 +1033,14 @@ class TestTimeAlignPhase2:
             "select ts, v_p from table(time_align(table va)) order by ts",
             [[ts(off), prev_values(V)[i]] for i, off in enumerate(offsets)])
         self._expect(
-            "select ts, v_p_n from table(time_align(table va, TRUE, 'v_p:NEXT:_n')) order by ts",
+            "select ts, v_p_n from table(time_align(table va, TRUE, 'ts:PREV:_raw_ts;v_p:NEXT:_n')) order by ts",
             [[ts(off), prev_values(V)[i]] for i, off in enumerate(offsets)])
 
         # UNION ALL view: the row set is the union of both branches.  Series
         # identity across branches depends on the set-op plan shape, so only
         # the row-set contract is asserted here.
         tdSql.query("select ts, v_n from "
-                    "table(time_align(table vu, TRUE, 'v:NEXT:_n')) order by ts")
+                    "table(time_align(table vu, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n')) order by ts")
         tdSql.checkRows(10)
         counts = {}
         for row in tdSql.queryResult:
@@ -1052,16 +1052,16 @@ class TestTimeAlignPhase2:
         # Aligned view joined with a plain table.
         self._expect(
             "select x.ts, x.v_n, s.label from "
-            "table(time_align(table vw, TRUE, 'v:NEXT:_n')) x "
+            "table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n')) x "
             "join tside s on x.ts = s.ts order by x.ts",
             [[ts(0), 1, 100], [ts(2000), 3, 200]])
 
         # Multi-consumer view: the same view feeds two align stages.  UNION
         # ALL keeps both branches' row sets, and a self-join of two aligned
         # references pairs them by timestamp without leaking state.
-        tdSql.query("select ts, v_n from table(time_align(table vw, TRUE, 'v:NEXT:_n')) "
+        tdSql.query("select ts, v_n from table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n')) "
                     "union all select ts, w_n from "
-                    "table(time_align(table vw, TRUE, 'w:NEXT:_n')) order by ts")
+                    "table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;w:NEXT:_n')) order by ts")
         tdSql.checkRows(10)
         per_ts = {}
         for row in tdSql.queryResult:
@@ -1072,8 +1072,8 @@ class TestTimeAlignPhase2:
 
         self._expect(
             "select a.ts, a.v_n, b.w_n from "
-            "table(time_align(table vw, TRUE, 'v:NEXT:_n')) a "
-            "join table(time_align(table vw, TRUE, 'w:NEXT:_n')) b on a.ts = b.ts "
+            "table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n')) a "
+            "join table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;w:NEXT:_n')) b on a.ts = b.ts "
             "order by a.ts",
             [[ts(off), nv[i], nw[i]] for i, off in enumerate(offsets)])
 
@@ -1096,7 +1096,7 @@ class TestTimeAlignPhase2:
         # A window above the align host groups on the raw ts column that
         # output_raw=TRUE exposes; interpolation itself still runs per row.
         tdSql.query("select _wstart, count(*), sum(v_n) from "
-                    "table(time_align(table vw, TRUE, 'v:NEXT:_n')) interval(2s) "
+                    "table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n')) interval(2s) "
                     "order by _wstart")
         tdSql.checkRows(3)
         assert [row[1] for row in tdSql.queryResult] == [2, 2, 1]
@@ -1126,7 +1126,7 @@ class TestTimeAlignPhase2:
         # DISTINCT + ORDER BY v: the three NULL rows come first, then v=1 and
         # v=3.  NEXT must therefore be 1 for every NULL row and for ts=0;
         # ordering by the table timestamp would give 3/3/NULL instead.
-        tdSql.query("select ts, v_n from table(time_align(table vdist, TRUE, 'v:NEXT:_n'))")
+        tdSql.query("select ts, v_n from table(time_align(table vdist, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n'))")
         tdSql.checkRows(5)
         got = {ts_ms(row[0]): row[1] for row in tdSql.queryResult}
         assert got == {ts(0): 1, ts(1000): 1, ts(2000): 1, ts(3000): 3, ts(4000): 1}, got
@@ -1135,7 +1135,7 @@ class TestTimeAlignPhase2:
         # so they refer to the previous and next output rows; no timestamp
         # direction compensation is applied.
         tdSql.query("select ts, v_n, v_p from "
-                    "table(time_align(table vdasc, TRUE, 'v:NEXT:_n;v:PREV:_p'))")
+                    "table(time_align(table vdasc, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n;v:PREV:_p'))")
         tdSql.checkRows(5)
         expected = [[ts(4000), 3, None], [ts(3000), 3, 3], [ts(2000), 1, 3],
                     [ts(1000), 1, 3], [ts(0), 1, 1]]
@@ -1151,11 +1151,11 @@ class TestTimeAlignPhase2:
         # site 2's value and NEXT resolves to 10.
         self._expect(
             "select site, ts, sv_n from "
-            "table(time_align(table vpartgap, TRUE, 'sv:NEXT:_n')) order by site, ts",
+            "table(time_align(table vpartgap, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;sv:NEXT:_n')) order by site, ts",
             [[1, ts(0), 1], [1, ts(2000), 3], [1, ts(4000), 10], [2, ts(0), 10]])
         self._expect(
             "select site, ts, sv_p from "
-            "table(time_align(table vpartgap, TRUE, 'sv:PREV:_p')) order by site, ts",
+            "table(time_align(table vpartgap, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;sv:PREV:_p')) order by site, ts",
             [[1, ts(0), 1], [1, ts(2000), 3], [1, ts(4000), 3], [2, ts(0), 10]])
 
         # Without a view-level ORDER BY the view keeps one block per
@@ -1166,11 +1166,11 @@ class TestTimeAlignPhase2:
         try:
             self._expect(
                 "select site, ts, sv_n from "
-                "table(time_align(table vpartgap2, TRUE, 'sv:NEXT:_n')) order by site, ts",
+                "table(time_align(table vpartgap2, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;sv:NEXT:_n')) order by site, ts",
                 [[1, ts(0), 1], [1, ts(2000), 3], [1, ts(4000), None], [2, ts(0), 10]])
             self._expect(
                 "select site, ts, sv_p from "
-                "table(time_align(table vpartgap2, TRUE, 'sv:PREV:_p')) order by site, ts",
+                "table(time_align(table vpartgap2, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;sv:PREV:_p')) order by site, ts",
                 [[1, ts(0), 1], [1, ts(2000), 3], [1, ts(4000), 3], [2, ts(0), 10]])
         finally:
             tdSql.execute("drop view if exists vpartgap2")
@@ -1197,7 +1197,7 @@ class TestTimeAlignPhase2:
         tdSql.execute(f"create view v_partblk as select site, ts, v from {table} partition by site")
         try:
             tdSql.query("select site, count(*), first(v_n), last(v_n) from "
-                        "table(time_align(table v_partblk, TRUE, 'v:NEXT:_n')) "
+                        "table(time_align(table v_partblk, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;v:NEXT:_n')) "
                         "group by site order by site")
             tdSql.checkRows(2)
             for row_index, base in enumerate((7, 70)):
@@ -1220,8 +1220,7 @@ class TestTimeAlignPhase2:
                      [[1], [3], [3], [3], [None]])
         self._expect(
             "select * from table(time_align(table vnots, TRUE, 'v:NEXT:_n'))",
-            [[1, 10, 'aa', 1], [None, None, None, 3], [None, 20, '', 3],
-             [3, None, None, 3], [None, 40, 'bb', None]])
+            [[1, 1], [None, 3], [None, 3], [3, 3], [None, None]])
 
     def test_window_and_group_grouping(self):
         """Every window type and GROUP BY keeps its partition grouping.
@@ -1240,7 +1239,7 @@ class TestTimeAlignPhase2:
 
         def check(view, expected):
             self._expect(
-                f"select site, ts, sv_n from table(time_align(table {view}, TRUE, 'sv:NEXT:_n')) "
+                f"select site, ts, sv_n from table(time_align(table {view}, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;sv:NEXT:_n')) "
                 "order by site, ts", expected)
 
         # INTERVAL: site 1 produces two trailing NULL windows.
@@ -1269,7 +1268,7 @@ class TestTimeAlignPhase2:
                [2, ts(1800000), None]])
         # GROUP BY: one row per group; site 1's value is NULL.
         self._expect(
-            "select site, sv_n from table(time_align(table vgrp, TRUE, 'sv:NEXT:_n')) "
+            "select site, sv_n from table(time_align(table vgrp, TRUE, 'site:PREV:_raw_site;sv:NEXT:_n')) "
             "order by site",
             [[1, None], [2, 10]])
 
@@ -1430,7 +1429,7 @@ class TestTimeAlignPhase2:
         """
         tdSql.query("explain select ts, v_n from table(time_align(table t, 'v:NEXT:_n'))")
         real_plan = "\n".join(str(row[0]) for row in tdSql.queryResult)
-        tdSql.query("explain select ts, v_n from table(time_align(table vw, TRUE, 'v:NEXT:_n'))")
+        tdSql.query("explain select ts, v_n from table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n'))")
         view_plan = "\n".join(str(row[0]) for row in tdSql.queryResult)
         assert view_plan.count("Projection") == real_plan.count("Projection") + 1, \
             f"real plan:\n{real_plan}\nview plan:\n{view_plan}"
@@ -1497,7 +1496,7 @@ class TestTimeAlignPhase2:
         tdSql.error("select v from table(time_align(table t, 'w:PREV:_p'))", PAR_INVALID_COLUMN)
         tdSql.error("select w from table(time_align(table vw, 'v:PREV:_p'))", PAR_INVALID_COLUMN)
         # A view's timestamp column is not emitted unless a definition names it
-        # (or output_raw is TRUE); it has no primary-timestamp fallback.
+        # including when output_raw is TRUE; there is no primary-ts fallback.
         tdSql.error("select ts from table(time_align(table vw, 'v:PREV:_p'))", PAR_INVALID_COLUMN)
         tdSql.error("select ts from table(time_align(table vnots, 'v:PREV:_p'))",
                     PAR_INVALID_COLUMN)
@@ -1810,7 +1809,7 @@ class TestTimeAlignPhase2:
         # View input follows the view's output order; the range is ignored and
         # no time axis is required.
         expect_second_col(
-            "select ts, v_n from table(time_align(table vw, TRUE, 'v:NEXT(2s):_n')) order by ts",
+            "select ts, v_n from table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT(2s):_n')) order by ts",
             [1, 3, 3, 3, None])
         tdSql.query("select v_n from table(time_align(table vw, 'v:NEXT(2s):_n'))")
         tdSql.checkRows(5)
@@ -1818,16 +1817,16 @@ class TestTimeAlignPhase2:
             tdSql.checkData(i, 0, value)
         # The outer DESC sort runs above the view align stage too.
         expect_second_col(
-            "select ts, v_n from table(time_align(table vw, TRUE, 'v:NEXT(2s):_n')) order by ts desc",
+            "select ts, v_n from table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT(2s):_n')) order by ts desc",
             [None, 3, 3, 3, 1])
         # The range is ignored for views: NEXT(1s) still crosses a 2s gap.
         expect_second_col(
-            "select ts, v_n from table(time_align(table vw, TRUE, 'v:NEXT(1s):_n')) order by ts",
+            "select ts, v_n from table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT(1s):_n')) order by ts",
             [1, 3, 3, 3, None])
 
         # Partition-by view keeps per-group state: site 1 resolves inside its
         # group and site 2's trailing NULL stays NULL.
-        tdSql.query("select site, ts, v_n from table(time_align(table vpart, TRUE, 'v:NEXT(2s):_n')) "
+        tdSql.query("select site, ts, v_n from table(time_align(table vpart, TRUE, 'site:PREV:_raw_site;ts:PREV:_raw_ts;v:NEXT(2s):_n')) "
                     "order by site, ts")
         tdSql.checkRows(6)
         expected = [(1, ts(0), 1), (1, ts(1000), 3), (1, ts(3000), 3),
@@ -1840,7 +1839,7 @@ class TestTimeAlignPhase2:
         # INTERVAL and GROUP BY views keep one sequence per group: the range
         # never fills a NULL group from another group's value.
         tdSql.query("select site, ts, sv_n from table(time_align(table vwin_int, TRUE, "
-                    "'sv:NEXT(2s):_n')) order by site, ts")
+                    "'site:PREV:_raw_site;ts:PREV:_raw_ts;sv:NEXT(2s):_n')) order by site, ts")
         tdSql.checkRows(4)
         expected = [(1, ts(0), 1), (1, ts(2000), None), (1, ts(4000), None), (2, ts(0), 10)]
         for i, (site, timestamp, value) in enumerate(expected):
@@ -1850,7 +1849,7 @@ class TestTimeAlignPhase2:
 
         # The range is ignored for view input: a GROUP BY view without a
         # TIMESTAMP column still interpolates in output-row order.
-        tdSql.query("select site, sv_n from table(time_align(table vgrp, TRUE, 'sv:NEXT(2s):_n')) "
+        tdSql.query("select site, sv_n from table(time_align(table vgrp, TRUE, 'site:PREV:_raw_site;sv:NEXT(2s):_n')) "
                     "order by site")
         tdSql.checkRows(2)
         tdSql.checkData(0, 0, 1)
@@ -1861,7 +1860,7 @@ class TestTimeAlignPhase2:
         # group: site 1's NULL never takes site 2's value.
         tdSql.execute("create view vgrp2 as select site, max(ts) as ts, max(v) as sv "
                       "from stgrp group by site")
-        tdSql.query("select site, sv_n from table(time_align(table vgrp2, TRUE, 'sv:NEXT(2s):_n')) "
+        tdSql.query("select site, sv_n from table(time_align(table vgrp2, TRUE, 'site:PREV:_raw_site;sv:NEXT(2s):_n')) "
                     "order by site")
         tdSql.checkRows(2)
         tdSql.checkData(0, 0, 1)
@@ -1983,15 +1982,15 @@ class TestTimeAlignPhase2:
         # the next output row and no direction compensation is applied.
         vn2 = fill_range(ts5, V, "NEXT", 2000)
         self._expect(
-            "select ts, v_n from table(time_align(table vw, TRUE, 'v:NEXT(2s):_n')) order by ts desc",
+            "select ts, v_n from table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT(2s):_n')) order by ts desc",
             [[ts5[i], vn2[i]] for i in range(4, -1, -1)])
         self._expect(
-            "select ts, v_n from table(time_align(table vdasc, TRUE, 'v:NEXT(2s):_n')) order by ts desc",
+            "select ts, v_n from table(time_align(table vdasc, TRUE, 'ts:PREV:_raw_ts;v:NEXT(2s):_n')) order by ts desc",
             [[ts5[4], 3], [ts5[3], 3], [ts5[2], 1], [ts5[1], 1], [ts5[0], 1]])
         # The outer DESC sort stays above the view align stage: it must not
         # change the view output row order used by PREV/NEXT.
         assert "Sort" in plan_of(
-            "select ts, v_n from table(time_align(table vw, TRUE, 'v:NEXT(2s):_n')) order by ts desc")
+            "select ts, v_n from table(time_align(table vw, TRUE, 'ts:PREV:_raw_ts;v:NEXT(2s):_n')) order by ts desc")
 
         # DESC + LIMIT: the limit stays above the align stage (plain scan) or
         # is applied by VirtualScan after it; the window rows stay correct.
@@ -2068,13 +2067,13 @@ class TestTimeAlignPhase2:
                       f"({ts(2000)}, NULL, 20) ({ts(3000)}, 3, 40) ({ts(4000)}, NULL, 50)")
         tdSql.execute("create view d_vw_val as select ts, v, w from d_valw order by w desc")
         tdSql.query("select ts, v_n, v_p from "
-                    "table(time_align(table d_vw_val, TRUE, 'v:NEXT:_n;v:PREV:_p'))")
+                    "table(time_align(table d_vw_val, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n;v:PREV:_p'))")
         tdSql.checkRows(5)
         got = {ts_ms(row[0]): (row[1], row[2]) for row in tdSql.queryResult}
         assert got == {ts(0): (1, 1), ts(1000): (1, 3), ts(2000): (1, 3),
                        ts(3000): (3, 3), ts(4000): (3, None)}, got
         assert "Sort" in plan_of(
-            "select ts, v_n from table(time_align(table d_vw_val, TRUE, 'v:NEXT:_n'))")
+            "select ts, v_n from table(time_align(table d_vw_val, TRUE, 'ts:PREV:_raw_ts;v:NEXT:_n'))")
 
         # Outer WHERE stays above the align stage and does not truncate input.
         self._expect(
@@ -2154,7 +2153,7 @@ class TestTimeAlignPhase2:
 
         expect = {key: (prev_all[i], next_all[i]) for i, key in enumerate(keys)}
         got = pk_map("select ts, pk, v_p, v_n from "
-                     "table(time_align(table d_pk1, TRUE, 'v:PREV:_p;v:NEXT:_n')) order by ts desc", 2)
+                     "table(time_align(table d_pk1, TRUE, 'pk:PREV:_raw_pk;v:PREV:_p;v:NEXT:_n')) order by ts desc", 2)
         assert got == expect, got
         # DESC delivery is pushed into the scan (no Sort above the align stage).
         tdSql.query("explain select ts, v_p from table(time_align(table d_pk1, 'v:PREV:_p')) "
@@ -2163,7 +2162,7 @@ class TestTimeAlignPhase2:
         assert "Sort" not in plan, plan
         # Unordered publication keeps the ascending composite-key order.
         got = pk_map("select ts, pk, v_p, v_n from "
-                     "table(time_align(table d_pk1, TRUE, 'v:PREV:_p;v:NEXT:_n'))", 2)
+                     "table(time_align(table d_pk1, TRUE, 'pk:PREV:_raw_pk;v:PREV:_p;v:NEXT:_n'))", 2)
         assert got == expect, got
 
         # Range 0 accepts only the same-timestamp neighbours in pk order.
@@ -2171,14 +2170,14 @@ class TestTimeAlignPhase2:
         next0 = [10, 30, 30, 20, 20, None, None]
         expect = {key: (prev0[i], next0[i]) for i, key in enumerate(keys)}
         got = pk_map("select ts, pk, v_p, v_n from "
-                     "table(time_align(table d_pk1, TRUE, 'v:PREV(0s):_p;v:NEXT(0s):_n')) "
+                     "table(time_align(table d_pk1, TRUE, 'pk:PREV:_raw_pk;v:PREV(0s):_p;v:NEXT(0s):_n')) "
                      "order by ts desc", 2)
         assert got == expect, got
 
         # Range 2 reaches the previous/next timestamp as well.
         expect = {key: (prev_all[i], next_all[i]) for i, key in enumerate(keys)}
         got = pk_map("select ts, pk, v_p, v_n from "
-                     "table(time_align(table d_pk1, TRUE, 'v:PREV(2s):_p;v:NEXT(2s):_n')) "
+                     "table(time_align(table d_pk1, TRUE, 'pk:PREV:_raw_pk;v:PREV(2s):_p;v:NEXT(2s):_n')) "
                      "order by ts desc", 2)
         assert got == expect, got
 
@@ -2197,7 +2196,7 @@ class TestTimeAlignPhase2:
         sn = [1, 3, 3, 2, 2, 100, 300, 300, 200, 200]
 
         tdSql.query("select site, ts, pk, v_p, v_n from "
-                    "table(time_align(table d_pks, TRUE, 'v:PREV:_p;v:NEXT:_n')) order by ts desc")
+                    "table(time_align(table d_pks, TRUE, 'pk:PREV:_raw_pk;v:PREV:_p;v:NEXT:_n')) order by ts desc")
         tdSql.checkRows(len(sk))
         got = {}
         for row in tdSql.queryResult:
@@ -2215,11 +2214,11 @@ class TestTimeAlignPhase2:
         expected.sort(key=lambda r: (r[0], -r[1], -r[2]))
         self._expect(
             "select site, ts, pk, v_p, v_n from "
-            "table(time_align(table d_pks, TRUE, 'v:PREV:_p;v:NEXT:_n')) "
+            "table(time_align(table d_pks, TRUE, 'pk:PREV:_raw_pk;v:PREV:_p;v:NEXT:_n')) "
             "partition by site order by site, ts desc, pk desc",
             [[r[0], r[1], r[2], r[3], r[4]] for r in expected])
         assert "Sort" in plan_of(
-            "select site, ts, pk, v_p from table(time_align(table d_pks, TRUE, 'v:PREV:_p')) "
+            "select site, ts, pk, v_p from table(time_align(table d_pks, TRUE, 'pk:PREV:_raw_pk;v:PREV:_p')) "
             "partition by site order by site, ts desc, pk desc")
         # A virtual table cannot reference a composite-key source (engine
         # constraint): the scenario exists on table/super-table scans only.
@@ -2245,13 +2244,15 @@ class TestTimeAlignPhase2:
         # t: v=[1,None,None,3,None], w=[10,None,20,None,40].
         self._expect(
             "select count(*), count(v), count(w), count(v_p), count(v_n) from "
-            "table(time_align(table t, TRUE, 'v:PREV:_p;v:NEXT:_n'))",
+            "table(time_align(table t, TRUE, 'v:PREV:_p;v:NEXT:_n;w:PREV:_p'))",
             [[5, 2, 3, 5, 4]])
-        # A column named by no definition stays raw; only v is interpolated.
+        # Raw columns not named by a definition are unavailable.
+        tdSql.error("select count(w) from table(time_align(table t, TRUE, 'v:PREV:_p'))",
+                    PAR_INVALID_COLUMN)
         self._expect(
-            "select count(*), count(v), count(w), count(v_p) from "
+            "select count(*), count(v), count(v_p) from "
             "table(time_align(table t, TRUE, 'v:PREV:_p'))",
-            [[5, 2, 3, 5]])
+            [[5, 2, 5]])
         # Ranges reduce the aligned count without touching the raw count:
         # PREV(2s) fills all five rows, NEXT(1s) keeps its own value, the 2s
         # successor and the 1s successor but not the row two seconds later.
@@ -2339,7 +2340,7 @@ class TestTimeAlignPhase2:
                           f"({ts(1000)},1,NULL) ({ts(1000)},2,NULL) ({ts(2000)},1,{site + 10})")
         for hint in ("", "/*+ para_tables_sort() */"):
             for order in ("asc", "desc"):
-                source = "table(time_align(table pk_st, TRUE, 'v:PREV:_p;v:NEXT:_n'))"
+                source = "table(time_align(table pk_st, TRUE, 'pk:PREV:_raw_pk;v:PREV:_p;v:NEXT:_n'))"
                 sql = f"select {hint} cast(ts as bigint),site,pk,v_p,v_n from {source}"
                 sort = f" order by ts {order},site,pk"
                 tdSql.query(sql + sort)
@@ -2478,3 +2479,133 @@ class TestTimeAlignPhase2:
             - 2026-11-27 Joey Sima Added sparse TIME_ALIGN scan regression.
         """
         self.do_wide_boundary_scans()
+
+
+RAW_COLUMNS_DB = "ta_align_raw_columns"
+RAW_COLUMNS_BASE_TS = 1767261600000
+
+
+class TestTimeAlignRawColumns:
+    @classmethod
+    def setup_class(cls):
+        tdSql.execute(f"drop database if exists {RAW_COLUMNS_DB}")
+        tdSql.execute(f"create database {RAW_COLUMNS_DB} vgroups 1")
+        tdSql.execute(f"use {RAW_COLUMNS_DB}")
+        tdSql.execute("create table scada_p(ts timestamp, power double)")
+        tdSql.execute("create table met_ws(ts timestamp, wind_speed double)")
+        tdSql.execute(
+            f"insert into scada_p values ({RAW_COLUMNS_BASE_TS},2.0) ({RAW_COLUMNS_BASE_TS + 20000},NULL) "
+            f"({RAW_COLUMNS_BASE_TS + 40000},2.4) ({RAW_COLUMNS_BASE_TS + 80000},2.6)")
+        tdSql.execute(
+            f"insert into met_ws values ({RAW_COLUMNS_BASE_TS + 10000},8.0) "
+            f"({RAW_COLUMNS_BASE_TS + 50000},9.5) ({RAW_COLUMNS_BASE_TS + 90000},10.0)")
+        tdSql.execute(
+            "create vtable vt(ts timestamp, power double from scada_p.power, "
+            "wind_speed double from met_ws.wind_speed)")
+        tdSql.execute("create table rt(ts timestamp, power double, power_p double, other int)")
+        tdSql.execute(f"insert into rt values ({RAW_COLUMNS_BASE_TS},2,9,1) ({RAW_COLUMNS_BASE_TS + 20000},NULL,8,2)")
+        tdSql.execute("create view vw as select ts,power,power_p,other from rt order by ts")
+
+    @classmethod
+    def teardown_class(cls):
+        tdSql.execute(f"drop database if exists {RAW_COLUMNS_DB}")
+
+    @staticmethod
+    def expect(sql, expected):
+        tdSql.query(sql)
+        tdSql.checkRows(len(expected))
+        assert tdSql.queryCols == len(expected[0]), (sql, tdSql.queryCols, expected)
+        for row_index, row in enumerate(expected):
+            for col_index, value in enumerate(row):
+                tdSql.checkData(row_index, col_index, value)
+
+    def test_sparse_virtual_raw_rowset(self):
+        """Raw output preserves only listed sources, including explicit NULL rows.
+
+        比较原始列开关两种设置，检查稀疏源时间轴、原始 NULL 与显式引用第二来源的行数。
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: virtual, time_align, raw, ci
+        """
+        aligned = [[RAW_COLUMNS_BASE_TS,2.0], [RAW_COLUMNS_BASE_TS + 20000,2.0],
+                   [RAW_COLUMNS_BASE_TS + 40000,2.4], [RAW_COLUMNS_BASE_TS + 80000,2.6]]
+        for raw in ("FALSE", "TRUE"):
+            source = f"table(time_align(vt,{raw},'power:PREV:_p'))"
+            self.expect(f"select ts,power_p from {source} order by ts", aligned)
+            self.expect(f"select count(*) from {source}", [[4]])
+        self.expect(
+            "select * from table(time_align(vt,TRUE,'power:PREV:_p')) order by ts",
+            [[RAW_COLUMNS_BASE_TS,2.0,2.0], [RAW_COLUMNS_BASE_TS + 20000,None,2.0],
+             [RAW_COLUMNS_BASE_TS + 40000,2.4,2.4], [RAW_COLUMNS_BASE_TS + 80000,2.6,2.6]])
+        self.expect(
+            "select ts,power from table(time_align(vt,TRUE,'power:PREV:_p')) order by ts",
+            [[RAW_COLUMNS_BASE_TS,2.0], [RAW_COLUMNS_BASE_TS + 20000,None],
+             [RAW_COLUMNS_BASE_TS + 40000,2.4], [RAW_COLUMNS_BASE_TS + 80000,2.6]])
+        self.expect("select count(*) from table(time_align(vt,TRUE,'wind_speed:PREV:_p'))", [[3]])
+        # The second rule contributes timestamps even if its values are not projected.
+        for raw in ("FALSE", "TRUE"):
+            self.expect(
+                f"select count(*) from table(time_align(vt,{raw},'power:PREV:_p;wind_speed:PREV:_p'))",
+                [[7]])
+            self.expect(f"select count(*) from table(time_align(vt,{raw},'*:PREV:_p'))", [[7]])
+
+    def test_raw_visibility(self):
+        """Unlisted raw columns cannot leak through expressions or predicates.
+
+        检查虚拟表、普通表和视图中未引用列在投影、过滤、排序和分组中均不可见。
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: virtual, time_align, raw, negative, ci
+        """
+        for table, unlisted in (("vt", "wind_speed"), ("rt", "other"), ("vw", "other")):
+            source = f"table(time_align({table},TRUE,'power:PREV:_a'))"
+            for query in (
+                f"select {unlisted} from {source}",
+                f"select power_a from {source} where {unlisted} is not null",
+                f"select power_a from {source} order by {unlisted}",
+                f"select count(*) from {source} group by {unlisted}",
+            ):
+                tdSql.error(query, PAR_INVALID_COLUMN)
+        self.expect("select * from table(time_align(rt,TRUE,'power:PREV:_a')) order by ts",
+                    [[RAW_COLUMNS_BASE_TS,2.0,2.0], [RAW_COLUMNS_BASE_TS + 20000,None,2.0]])
+        self.expect("select * from table(time_align(vw,TRUE,'power:PREV:_a'))",
+                    [[2.0,2.0], [None,2.0]])
+
+    def test_raw_order_deduplication_and_names(self):
+        """Raw columns use input order and appear once regardless of rule order.
+
+        检查原始列去重及顺序，并验证名称冲突根据完整规则集判断，不受规则顺序影响。
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: virtual, time_align, raw, schema, ci
+        """
+        self.expect(
+            "select * from table(time_align(rt,TRUE,'other:PREV:_a;power:PREV:_a;power:NEXT:_n')) order by ts",
+            [[RAW_COLUMNS_BASE_TS,2.0,1,1,2.0,2.0], [RAW_COLUMNS_BASE_TS + 20000,None,2,2,2.0,None]])
+        self.expect(
+            "select * from table(time_align(vw,TRUE,'other:PREV:_a;power:PREV:_a;power:NEXT:_n'))",
+            [[2.0,1,1,2.0,2.0], [None,2,2,2.0,None]])
+        # An unlisted input column name can be used by an aligned output.
+        self.expect("select * from table(time_align(rt,TRUE,'power:PREV:_p')) order by ts",
+                    [[RAW_COLUMNS_BASE_TS,2.0,2.0], [RAW_COLUMNS_BASE_TS + 20000,None,2.0]])
+        self.expect("select * from table(time_align(vw,TRUE,'power:PREV:_p'))",
+                    [[2.0,2.0], [None,2.0]])
+        for table in ("rt", "vw"):
+            # The collision must be rejected even when the raw source is listed later.
+            for rules in ("power:PREV:_p;power_p:PREV:_a",
+                          "power_p:PREV:_a;power:PREV:_p", "power:PREV:", "*:PREV:_p"):
+                tdSql.error(f"select * from table(time_align({table},TRUE,'{rules}'))",
+                            PAR_DUPLICATED_COLUMN)
+        self.expect("select count(*) from table(time_align(vt,TRUE,'*:PREV:_p;power:NEXT:_n'))", [[7]])

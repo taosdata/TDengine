@@ -85,7 +85,9 @@ frame_bound:
 | --- | --- |
 | 没有 `ORDER BY` | 整个分区（`ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`） |
 | 有 `ORDER BY`，聚合类窗口函数 | `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`（从分区起点到当前行及其 peer rows） |
-| 有 `ORDER BY`，序号 / 分布 / 取值类窗口函数 | 这些函数不依赖帧，按整个分区的排序结果计算 |
+| 有 `ORDER BY`，`CSUM` | `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`（也是唯一支持的帧） |
+| 有 `ORDER BY`，`FIRST_VALUE` / `LAST_VALUE` / `NTH_VALUE` | 当前实现使用 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`，不会自动包含当前行之后的 peer rows |
+| 有 `ORDER BY`，序号 / 分布函数及 `LAG` / `LEAD` | 这些函数不依赖帧，按整个分区的排序结果计算 |
 
 ### RANGE 帧的约束
 

@@ -271,9 +271,7 @@ def build_frame(shape, referenced_cols, output_raw):
     """Per-row raw and PREV-aligned values for every child of a shape."""
     frame = []
     for child in shape["children"]:
-        used = child["columns"] if output_raw else [
-            column for column in child["columns"] if column[0] in referenced_cols
-        ]
+        used = [column for column in child["columns"] if column[0] in referenced_cols]
         offsets = sorted({offset for _, source, _ in used for offset in SOURCE_ROWS[source]})
         aligned = {}
         for vcol in referenced_cols:
@@ -298,13 +296,13 @@ def build_frame(shape, referenced_cols, output_raw):
 
 
 def natural_rows(shape, entries, output_raw):
-    referenced = set(shape["columns"]) if output_raw else {src for src, _ in entries}
+    referenced = {src for src, _ in entries}
     frame = build_frame(shape, referenced, output_raw)
     rows = []
     for row in frame:
         out = [row["ts"]]
         if output_raw:
-            out.extend(row["raw"][col] for col in shape["columns"])
+            out.extend(row["raw"][col] for col in shape["columns"] if col in referenced)
         out.extend(row["align"][src] for src, _ in entries)
         if output_raw and shape["kind"] == "vstable":
             out.append(row["site"])
@@ -1333,7 +1331,7 @@ class TestTimeAlign:
                 expected = natural_rows(shape, entries, output_raw)
                 expected_cols = (
                     1
-                    + (len(shape["columns"]) if output_raw else 0)
+                    + (len({src for src, _ in entries}) if output_raw else 0)
                     + len(entries)
                     + (1 if output_raw and shape["kind"] == "vstable" else 0)
                 )
@@ -2551,7 +2549,7 @@ class TestTimeAlign:
         for i, value in enumerate([1, 1, 1, 1, 9, 9, 9]):
             tdSql.checkData(i, 0, value)
         expect_second_col(
-            "select ts, v_p from table(time_align(table tr_vw, TRUE, 'v:PREV(2s):_p')) order by ts",
+            "select ts, v_p from table(time_align(table tr_vw, TRUE, 'ts:PREV:_raw_ts;v:PREV(2s):_p')) order by ts",
             [1, 1, 1, 1, 9, 9, 9])
 
         # A view without a TIMESTAMP data column also accepts the range

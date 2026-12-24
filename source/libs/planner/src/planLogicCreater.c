@@ -55,7 +55,7 @@ typedef struct SLogicPlanContext {
   SLogicNode*   pCurrRoot;
   SSHashObj*    pChildTables;
   SSHashObj*    pInheritedPrunedCols;
-  SSHashObj*    pInheritedRowsetCols;  // explicit TIME_ALIGN timestamp sources when output_raw is false
+  SSHashObj*    pInheritedRowsetCols;  // explicit TIME_ALIGN timestamp sources
   bool          inheritedPrunedData;  // pruned data columns still contribute timestamps
   const SArray* pInheritedAlignRules;
   const SNode*  pInheritedRange;
@@ -739,13 +739,6 @@ static int32_t prepareTimeAlignScanCols(SVirtualTableNode* pTable, SNodeList** p
   }
 
   if (pTable->outputRaw && !prune) {
-    for (int32_t i = 1; i < pMeta->tableInfo.numOfColumns; ++i) {
-      if (timeAlignScanColExists(*ppScanCols, pMeta->schema[i].colId)) continue;
-      SNode* pCol = createVtbDataCol(pTable, &pMeta->schema[i]);
-      if (pCol == NULL) return terrno;
-      int32_t code = nodesListStrictAppend(*ppScanCols, pCol);
-      if (code != TSDB_CODE_SUCCESS) { nodesDestroyNode(pCol); return code; }
-    }
     if (TSDB_SUPER_TABLE == pMeta->tableType) {
       if (*ppScanPseudoCols == NULL) {
         int32_t code = nodesMakeList(ppScanPseudoCols);
@@ -901,6 +894,15 @@ static int32_t appendTimeAlignRawScanCols(SRealTableNode* pTable, SNodeList* pSc
     const SSchema* pSchema = &pTable->pMeta->schema[i];
     uint16_t       id = (uint16_t)pSchema->colId;
     if (GET_BIT1(seen, id)) continue;
+    bool referenced = false;
+    for (int32_t j = 0; j < taosArrayGetSize(pTable->pAlignCols); ++j) {
+      const SAlignOutCol* pOut = taosArrayGet(pTable->pAlignCols, j);
+      if (pOut->srcColId == pSchema->colId) {
+        referenced = true;
+        break;
+      }
+    }
+    if (!referenced) continue;
     SNode* pCol = createRealTableDataCol(pTable, pSchema);
     if (pCol == NULL) return terrno;
     TAOS_CHECK_RETURN(nodesListStrictAppend(pScanCols, pCol));
@@ -2614,11 +2616,8 @@ static int32_t createInheritedAlignInput(SLogicPlanContext* pCxt, SSelectStmt* p
     nodesDestroyList(required);
     return terrno;
   }
-  SSHashObj* rowset = NULL;
-  if (!pTable->outputRaw) {
-    rowset = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
-    if (!rowset) PLAN_ERR_JRET(terrno);
-  }
+  SSHashObj* rowset = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  if (!rowset) PLAN_ERR_JRET(terrno);
   PLAN_ERR_JRET(collectInheritedJoinTimeCols(pSelect->pFromTable, pTable->table.tableAlias, &required));
   // Generated leaves expose the parent schema in order, with the primary timestamp first.
   // A nested temporal JOIN inherits a different driving key only from an input that consumes it.
@@ -2635,11 +2634,7 @@ static int32_t createInheritedAlignInput(SLogicPlanContext* pCxt, SSelectStmt* p
     if (rowset) {
       hasDataRule = hasDataRule || getNormalColSchemaIndex(leafMeta, rule->srcName) > 0;
       PLAN_ERR_JRET(tSimpleHashPut(rowset, rule->srcName, strlen(rule->srcName), NULL, 0));
-      // A rule that shadows a projected column retains its timestamps even when only count(*) consumes the row.
-      if (strcmp(rule->srcName, rule->outName) != 0) {
-        SColumnNode* shadow = (SColumnNode*)findAlignInputTarget(firstLeaf->pProjectionList, rule->outName);
-        if (shadow) PLAN_ERR_JRET(tSimpleHashPut(rowset, shadow->colName, strlen(shadow->colName), NULL, 0));
-      }
+      // Output names do not add timestamps from hidden namesakes; only referenced sources define the rowset.
     }
     if (!used) taosArrayRemove(pTable->pAlignCols, j);
   }
@@ -2708,7 +2703,7 @@ static int32_t createSubqueryLogicNode(SLogicPlanContext* pCxt, SSelectStmt* pSe
   }
 
   SLogicNode* pRoot = NULL;
-  if (inStreamCalcClause(pCxt->pPlanCxt)) {
+  if (inStreamCalcClause(pCxt->pPlanCxt) || pTable->fromVstExpansion) {
     PLAN_ERR_RET(createInheritedAlignInput(pCxt, pSelect, pTable, &pRoot));
   } else {
     PLAN_ERR_RET(createQueryLogicNode(pCxt, pTable->pSubquery, &pRoot));
@@ -8042,7 +8037,7 @@ static int32_t createVirtualSuperTableLogicNode(SLogicPlanContext* pCxt, SSelect
     for (int32_t i = 1; i < pVirtualTable->pMeta->tableInfo.numOfColumns; ++i) {
       const SSchema* schema = &pVirtualTable->pMeta->schema[i];
       if (timeAlignScanColExists(cols, schema->colId)) continue;
-      bool contributes = inheritedAllSources || pVirtualTable->outputRaw ||
+      bool contributes = inheritedAllSources ||
                          (inheritedSources && tSimpleHashGet(inheritedSources, schema->name, strlen(schema->name)));
       for (int32_t j = 0; !contributes && j < taosArrayGetSize(pVirtualTable->pAlignCols); ++j) {
         const SAlignOutCol* out = taosArrayGet(pVirtualTable->pAlignCols, j);

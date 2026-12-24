@@ -51,6 +51,120 @@ class TestWindowProjection:
         self.partition_inans()
         self.pseudo_col_nested_expr()
 
+    def test_interval_pseudo_column_boundaries(self):
+        """INTERVAL 窗口伪列边界
+
+        1. 验证三种时间精度下聚合、明细和多行函数的结束边界及窗口长度一致。
+        2. 覆盖窗口边界数据、滑动窗口、分区及自然月窗口。
+        3. 验证其他四种窗口仍使用闭区间终点及原有持续时间。
+
+        Catalog:
+            - Timeseries:WindowProjection
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-22 wpan 添加 INTERVAL 伪列边界回归测试
+        """
+        self.do_interval_pseudo_column_boundaries()
+        self.do_calendar_interval_pseudo_columns()
+        self.do_other_window_pseudo_columns()
+
+    def check_pseudo_column_rows(self, sql, expected):
+        tdSql.query(sql)
+        tdSql.checkRows(len(expected))
+        for row, values in enumerate(expected):
+            for col, value in enumerate(values):
+                tdSql.checkData(row, col, value)
+
+    def do_interval_pseudo_column_boundaries(self):
+        for precision, scale in (("ms", 1000), ("us", 1000000), ("ns", 1000000000)):
+            dbname = f"test_wp_pseudo_{precision}"
+            tdSql.execute(f"DROP DATABASE IF EXISTS {dbname}")
+            tdSql.execute(f"CREATE DATABASE {dbname} PRECISION '{precision}' VGROUPS 2")
+            try:
+                tdSql.execute(f"USE {dbname}")
+                tdSql.execute("CREATE STABLE meters (ts TIMESTAMP, v INT) TAGS (gid INT)")
+                base = 1767225600 * scale
+                width = 600 * scale
+                offsets = (120 * scale, 420 * scale, 540 * scale, width - 1, width, 1440 * scale)
+                for table in ("d1", "d2"):
+                    tdSql.execute(f"CREATE TABLE {table} USING meters TAGS (1)")
+                    values = " ".join(f"({base + offset}, {i + 1})" for i, offset in enumerate(offsets))
+                    tdSql.execute(f"INSERT INTO {table} VALUES {values}")
+
+                columns = ("_wstart, _wend, _wduration, CAST(_wstart AS BIGINT), "
+                           "CAST(_wend AS BIGINT), _wduration + 0")
+                for source in ("d1", "meters PARTITION BY tbname"):
+                    copies = 1 if source == "d1" else 2
+                    for clause, step in (("INTERVAL(10m)", width), ("INTERVAL(10m) SLIDING(5m)", width // 2)):
+                        detail = []
+                        counts = {}
+                        for i, offset in enumerate(offsets):
+                            start = (offset // step) * step
+                            while start + width > offset:
+                                key = (base + start, base + start + width, width)
+                                detail.append((*key, *key, base + offset))
+                                counts[key] = counts.get(key, 0) + 1
+                                start -= step
+                        for mode in ("", "SCALAR "):
+                            for value in ("v", "csum(v)"):
+                                sql = (f"SELECT {mode}{columns}, ts, {value} "
+                                       f"FROM {source} {clause} ORDER BY 1, 7")
+                                self.check_pseudo_column_rows(sql, sorted(detail * copies))
+                        expected = sorted([(*key, *key, count) for key, count in counts.items()] * copies)
+                        for mode in ("", "AGG "):
+                            sql = f"SELECT {mode}{columns}, COUNT(*) FROM {source} {clause} ORDER BY 1"
+                            self.check_pseudo_column_rows(sql, expected)
+            finally:
+                tdSql.execute(f"DROP DATABASE IF EXISTS {dbname}")
+        print("INTERVAL 各精度及执行模式伪列检查 [ passed ]")
+
+    def do_calendar_interval_pseudo_columns(self):
+        tdSql.execute("DROP DATABASE IF EXISTS test_wp_pseudo_month")
+        tdSql.execute("CREATE DATABASE test_wp_pseudo_month VGROUPS 1")
+        try:
+            tdSql.execute("USE test_wp_pseudo_month")
+            tdSql.execute("CREATE TABLE t (ts TIMESTAMP, v INT)")
+            tdSql.execute("INSERT INTO t VALUES ('2026-01-15 12:00:00', 1) ('2026-02-15 12:00:00', 2)")
+            expected = [
+                ("2026-01-01 00:00:00.000", "2026-02-01 00:00:00.000", 31 * 86400000),
+                ("2026-02-01 00:00:00.000", "2026-03-01 00:00:00.000", 28 * 86400000),
+            ]
+            for value in ("v", "csum(v)", "count(*)"):
+                sql = (f"SELECT _wstart, _wend, _wduration, "
+                       f"CAST(_wend AS BIGINT) - CAST(_wstart AS BIGINT), _wduration + 0, "
+                       f"{value} FROM t INTERVAL(1n) ORDER BY 1")
+                self.check_pseudo_column_rows(sql, [(*row, row[2], row[2]) for row in expected])
+        finally:
+            tdSql.execute("DROP DATABASE IF EXISTS test_wp_pseudo_month")
+        print("自然月 INTERVAL 伪列检查 [ passed ]")
+
+    def do_other_window_pseudo_columns(self):
+        tdSql.execute("DROP DATABASE IF EXISTS test_wp_pseudo_other")
+        tdSql.execute("CREATE DATABASE test_wp_pseudo_other VGROUPS 1")
+        try:
+            tdSql.execute("USE test_wp_pseudo_other")
+            tdSql.execute("CREATE TABLE t (ts TIMESTAMP, v INT)")
+            base = 1767225600000
+            tdSql.execute(f"INSERT INTO t VALUES ({base}, 1) ({base + 1000}, 1) ({base + 2000}, 1)")
+            columns = ("_wstart, _wend, _wduration, CAST(_wstart AS BIGINT), "
+                           "CAST(_wend AS BIGINT), _wduration + 0")
+            for clause in ("STATE_WINDOW(v)", "SESSION(ts, 2s)", "COUNT_WINDOW(3)",
+                           f"EVENT_WINDOW START WITH v = 1 END WITH ts = {base + 2000}"):
+                for value, rows in (("v", 3), ("csum(v)", 3), ("count(*)", 1)):
+                    expected = [(base, base + 2000, 2000, base, base + 2000, 2000)] * rows
+                    mode = "AGG " if value == "count(*)" else "SCALAR "
+                    sql = f"SELECT {mode}{columns}, {value} FROM t {clause} ORDER BY 1"
+                    self.check_pseudo_column_rows(sql, expected)
+        finally:
+            tdSql.execute("DROP DATABASE IF EXISTS test_wp_pseudo_other")
+        print("非 INTERVAL 窗口伪列检查 [ passed ]")
+
     # ==================================================================
     # Data preparation helpers
     # ==================================================================
@@ -439,7 +553,7 @@ class TestWindowProjection:
         # 1200 rows cover two 10m windows (600 rows each, spanning output blocks).
         tdSql.query(
             "SELECT _wstart, _wend, "
-            "CAST(_wend AS BIGINT) - CAST(_wstart AS BIGINT) + 1 AS slot_ms, "
+            "CAST(_wend AS BIGINT) - CAST(_wstart AS BIGINT) AS slot_ms, "
             "TIMEDIFF(_wend, _wstart) AS td, _wduration AS wd, "
             "TO_ISO8601(_wstart) AS iso_ws, "
             "TO_ISO8601(CAST(CAST(_wstart AS BIGINT) AS TIMESTAMP)) AS iso_ws_nested, "
@@ -455,8 +569,8 @@ class TestWindowProjection:
         for row in tdSql.queryResult:
             slot_ms, td, wd = int(row[2]), int(row[3]), int(row[4])
             assert slot_ms == 600000, row
-            assert td == 599999, row
-            assert wd == 599999, row
+            assert td == 600000, row
+            assert wd == 600000, row
             assert row[5] == row[6], row
             assert row[7] == row[8], row
             interval_windows.add((row[5], row[7]))
