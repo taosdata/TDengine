@@ -44,7 +44,7 @@ class TestTimeAlignRecovery:
         else:
             tdSql.execute(f"insert into temperatures values ({seed_ts - 1000}, 7) ({seed_ts}, 10)")
         fields = f"temp {value_type} from {temperatures}.v, beat int from heartbeats.beat"
-        rules = "temp:PREV:_p"
+        rules = "temp:PREV:_p;beat:PREV:_raw_beat"
         if shared_pressure:
             fields += ", pressure int from temperatures.pressure"
             rules += ";pressure:PREV:_p"
@@ -200,7 +200,7 @@ class TestTimeAlignRecovery:
         self._first_round()
         tdSql.execute(f"alter database {db} keep 365")
         tdSql.checkResultsByFunc(
-            sql=("select temp_p from table(time_align(table meter, true, 'temp:PREV:_p')) "
+            sql=("select temp_p from table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) "
                  f"where ts={self.base + 1000}"),
             func=lambda: list(tdSql.queryResult) == [(None,)],
             retry=45,
@@ -406,7 +406,7 @@ class TestTimeAlignRecovery:
         self._heartbeat(1)
         self._heartbeat(3)
         tdSql.execute(
-            "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'shape:PREV:_p')) "
+            "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'shape:PREV:_p;beat:PREV:_raw_beat')) "
             f"stream_options(fill_history({self.base})|pre_filter(beat=1 and "
             "st_equals(shape_p, st_geomfromtext('POINT (1 2)'))=true or "
             "beat=3 and st_equals(shape_p, st_geomfromtext('POINT (3 4)'))=true)) into beats_out "
@@ -454,7 +454,7 @@ class TestTimeAlignRecovery:
 
         def start(options=""):
             tdSql.execute(
-                "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p')) "
+                "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p;seq:PREV:_raw_seq;beat:PREV:_raw_beat')) "
                 f"stream_options({options}pre_filter(beat=0 or beat=2 and sample_p=37 or beat=3 and seq=3)) "
                 "into beats_out as select _twstart as ws, _twrownum as n from probe"
             )
@@ -507,7 +507,7 @@ class TestTimeAlignRecovery:
 
         def start(options=""):
             tdSql.execute(
-                "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p')) "
+                "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p;seq:PREV:_raw_seq;beat:PREV:_raw_beat')) "
                 f"stream_options({options}watermark(5s)|"
                 "pre_filter(beat=0 or beat=11 and sample_p=37 or beat=20 and sample=37 "
                 "or beat=21 and sample=38 or beat=30)) into beats_out as select _twstart as ws, _twrownum as n from probe"
@@ -575,7 +575,7 @@ class TestTimeAlignRecovery:
 
         def start(options=""):
             tdSql.execute("create stream heartbeat count_window(1) from table(time_align(table meter, true, "
-                          f"'sample:PREV:_p;seq:PREV:_p')) stream_options({options}watermark(5s)|"
+                          f"'sample:PREV:_p;seq:PREV:_p;beat:PREV:_raw_beat')) stream_options({options}watermark(5s)|"
                           "pre_filter(beat in (0, 30) or (beat in (11, 21) and sample_p=37 and seq_p=2))) "
                           "into beats_out as select _twstart as ws, _twrownum as n from probe")
             tdStream.checkStreamStatus("heartbeat")
@@ -637,7 +637,7 @@ class TestTimeAlignRecovery:
         tdSql.execute(f"insert into {src}.samples values ({ts - 1000000000}, 7)")
         expected = 7 if same_cell else 37
         tdSql.execute("create stream heartbeat count_window(1) from table(time_align(table meter, true, "
-                      "'sample:PREV:_p')) stream_options(pre_filter(beat=0 or beat=1 and sample_p=37 or "
+                      "'sample:PREV:_p;beat:PREV:_raw_beat')) stream_options(pre_filter(beat=0 or beat=1 and sample_p=37 or "
                       f"beat=2 and sample_p={expected} or beat=3)) into beats_out "
                       "as select _twstart as ws, _twrownum as n from probe")
         tdStream.checkStreamStatus("heartbeat")
@@ -708,7 +708,7 @@ class TestTimeAlignRecovery:
         self._heartbeat(0)
         self._heartbeat(2)
         tdSql.execute(
-            "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p')) "
+            "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p;beat:PREV:_raw_beat')) "
             f"stream_options(fill_history({self.base})|pre_filter(beat=2 and sample_p=37)) into beats_out "
             "as select _twstart as ws, _twrownum as n from probe"
         )
@@ -763,7 +763,7 @@ class TestTimeAlignRecovery:
             name = f"seed_pages_{beat}"
             tdSql.execute(
                 f"create stream {name} count_window(1) from table(time_align(table meter, true, "
-                f"'sample:PREV{span}:_p;sample:PREV(1s):_short')) "
+                f"'sample:PREV{span}:_p;sample:PREV(1s):_short;beat:PREV:_raw_beat')) "
                 f"stream_options(pre_filter(beat={beat} and sample_p is null and sample_short is null)) "
                 f"into {name}_out as select _twstart as ws, _twrownum as n from probe"
             )
@@ -864,7 +864,7 @@ class TestTimeAlignRecovery:
             values = " ".join(f"({base + i}, {i})" for i in range(start, start + 500))
             tdSql.execute(f"insert into heartbeats values {values}")
 
-        query = "select beat, temp_p from table(time_align(table meter, true, 'temp:PREV:_p')) order by ts"
+        query = "select beat, temp_p from table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_raw_beat')) order by ts"
         with closing(tdCom.newcon(database=database)) as conn, closing(conn.cursor()) as cur:
             cur.execute(query)
             assert next(cur) == (0, 10)
