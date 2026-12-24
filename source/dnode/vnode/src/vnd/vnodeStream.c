@@ -3322,7 +3322,9 @@ static int32_t fillWalEmptyRsp(void** ppBuf, size_t* pSize, bool cacheable, cons
   bool   hasPages = !boundedEmpty && pages && pages->count > 0;
   bool   incomplete = rsp->walScanIncomplete || hasPages;
   size_t extra = hasPages ? (pages->count - 1) * sizeof(pages->cursors[0]) : 0;
-  size_t size = boundedEmpty ? sizeof(int64_t) : (incomplete ? 3 : 2) * sizeof(int64_t) + extra;
+  size_t payloadSize = boundedEmpty ? sizeof(int64_t) : (incomplete ? 3 : 2) * sizeof(int64_t) + extra;
+  size_t replayExtra = rsp->restartReplayResolved ? 2 * sizeof(int64_t) : 0;
+  size_t size = payloadSize + replayExtra;
   void*  buf = cacheable ? taosMemoryMalloc(size) : rpcMallocCont(size);
   if (buf == NULL) {
     *ppBuf = NULL;
@@ -3336,13 +3338,70 @@ static int32_t fillWalEmptyRsp(void** ppBuf, size_t* pSize, bool cacheable, cons
     if (incomplete) values[2] = 1;
     if (extra) memcpy(values + 3, pages->cursors + 1, extra);
   }
+  if (rsp->restartReplayResolved) {
+    size_t replayWord = payloadSize / sizeof(int64_t);
+    values[replayWord] = STREAM_WAL_EMPTY_REPLAY_MARKER;
+    values[replayWord + 1] = rsp->replayStartVer;
+  }
   *ppBuf = buf;
   *pSize = size;
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t processWalVerMetaNew(SVnode* pVnode, SSTriggerWalNewRsp* rsp, SStreamTriggerReaderInfo* sStreamReaderInfo,
-                       int64_t ctime, bool requireAllVersions) {
+static int32_t finishRestartReplayAtEnd(SWalReader* pWalReader, SSTriggerWalNewRsp* rsp, int64_t endVer,
+                                        bool requireAllVersions) {
+  if (requireAllVersions && walGetFirstVer(pWalReader->pWal) > endVer) {
+    return TSDB_CODE_WAL_LOG_NOT_EXIST;
+  }
+
+  rsp->ver = endVer;
+  if (walGetAppliedVer(pWalReader->pWal) < endVer) {
+    rsp->verTime = taosGetTimestampUs();
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // Applied WAL exists beyond the checkpoint bound. Preserve a verifiable
+  // progress timestamp and ask Trigger to continue the realtime scan promptly.
+  rsp->walScanIncomplete = true;
+  int32_t code = walFetchHead(pWalReader, endVer);
+  if (code == TSDB_CODE_SUCCESS) {
+    rsp->verTime = pWalReader->pHead->head.ingestTs;
+  } else if (walRecordUnavailable(code)) {
+    rsp->verTime = 0;
+  } else {
+    walReadReset(pWalReader);
+    return code;
+  }
+  walReadReset(pWalReader);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t resolveRestartReplayStart(SVnode* pVnode, SSTriggerWalNewRsp* rsp, int64_t endVer,
+                                         bool requireAllVersions, int64_t cutoffUs) {
+  if (endVer <= 0 || rsp->ver >= endVer) return TSDB_CODE_SUCCESS;
+  SWalReader* pWalReader = walOpenReader(pVnode->pWal, 0);
+  if (pWalReader == NULL) return terrno;
+
+  SWalIngestTsLookupResult replayLookup = {.ver = rsp->ver};
+  int32_t                 code = walReaderFindVerByIngestTs(pWalReader, rsp->ver, endVer, cutoffUs, &replayLookup);
+  if (code == TSDB_CODE_SUCCESS && requireAllVersions && replayLookup.requiredPrefixMissing) {
+    code = TSDB_CODE_WAL_LOG_NOT_EXIST;
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    int64_t replayStartVer = replayLookup.ver;
+    if (replayStartVer > endVer) replayStartVer = endVer;
+    rsp->replayStartVer = replayStartVer;
+    rsp->restartReplayResolved = true;
+    rsp->ver = replayStartVer;
+  }
+  walCloseReader(pWalReader);
+  return code;
+}
+
+static int32_t processWalVerMetaNew(SVnode* pVnode, SSTriggerWalNewRsp* rsp,
+                                    SStreamTriggerReaderInfo* sStreamReaderInfo, int64_t ctime,
+                                    bool requireAllVersions, int64_t restartReplayCutoffUs,
+                                    int64_t restartReplayEndVer, bool restartReplayLookup) {
   int32_t code = 0;
   int32_t lino = 0;
   SStreamWalArchiveBudget budget = {.startNs = taosGetMonoTimestampNs()};
@@ -3350,6 +3409,33 @@ static int32_t processWalVerMetaNew(SVnode* pVnode, SSTriggerWalNewRsp* rsp, SSt
 
   SWalReader* pWalReader = walOpenReader(pVnode->pWal, 0);
   STREAM_CHECK_NULL_GOTO(pWalReader, terrno);
+
+  int64_t scanEndVer = 0;
+  if (restartReplayEndVer > 0) {
+    if (rsp->ver >= restartReplayEndVer) {
+      STREAM_CHECK_RET_GOTO(finishRestartReplayAtEnd(pWalReader, rsp, restartReplayEndVer, requireAllVersions));
+      code = TSDB_CODE_SUCCESS;
+      goto end;
+    }
+    scanEndVer = restartReplayEndVer;
+    if (restartReplayLookup) {
+      SWalIngestTsLookupResult replayLookup = {.ver = rsp->ver};
+      STREAM_CHECK_RET_GOTO(walReaderFindVerByIngestTs(pWalReader, rsp->ver, scanEndVer,
+                                                       restartReplayCutoffUs, &replayLookup));
+      STREAM_CHECK_CONDITION_GOTO(requireAllVersions && replayLookup.requiredPrefixMissing,
+                                  TSDB_CODE_WAL_LOG_NOT_EXIST);
+      int64_t replayStartVer = replayLookup.ver;
+      if (replayStartVer > scanEndVer) replayStartVer = scanEndVer;
+      rsp->replayStartVer = replayStartVer;
+      rsp->restartReplayResolved = true;
+      rsp->ver = replayStartVer;
+      if (rsp->ver >= scanEndVer) {
+        STREAM_CHECK_RET_GOTO(finishRestartReplayAtEnd(pWalReader, rsp, scanEndVer, requireAllVersions));
+        code = TSDB_CODE_SUCCESS;
+        goto end;
+      }
+    }
+  }
 
 seek:
   STREAM_CHECK_CONDITION_GOTO(requireAllVersions && rsp->ver < walGetFirstVer(pWalReader->pWal),
@@ -3377,6 +3463,10 @@ seek:
   STimeWindow win = getDbTimeRange(pVnode);
   while (1) {
     int64_t nextVer = pWalReader->curVersion;
+    if (scanEndVer > 0 && nextVer >= scanEndVer) {
+      STREAM_CHECK_RET_GOTO(finishRestartReplayAtEnd(pWalReader, rsp, scanEndVer, requireAllVersions));
+      break;
+    }
     // Applied versions only advance while this Reader is active. Check before
     // walNextStreamMsg so a later advance cannot misclassify a caught-up result.
     if (nextVer > walGetAppliedVer(pWalReader->pWal)) {
@@ -4794,7 +4884,8 @@ end:
 
 static int32_t processWalVerMetaDataNew(SVnode* pVnode, SStreamTriggerReaderInfo* sStreamReaderInfo,
                                         SSTriggerWalNewRsp* resultRsp, int64_t endVer,
-                                        bool requireAllVersions) {
+                                        bool requireAllVersions, int64_t restartReplayCutoffUs,
+                                        int64_t restartReplayEndVer, bool restartReplayLookup) {
   int32_t      code = 0;
   int32_t      lino = 0;
   void* pTask = sStreamReaderInfo->pTask;
@@ -4803,11 +4894,44 @@ static int32_t processWalVerMetaDataNew(SVnode* pVnode, SStreamTriggerReaderInfo
   STREAM_CHECK_NULL_GOTO(pWalReader, terrno);
   blockDataEmpty(resultRsp->dataBlock);
   blockDataEmpty(resultRsp->metaBlock);
+  if (restartReplayEndVer > 0 && (endVer <= 0 || restartReplayEndVer < endVer)) {
+    endVer = restartReplayEndVer;
+  }
+  if (endVer > 0 && resultRsp->ver >= endVer) {
+    if (restartReplayEndVer > 0) {
+      STREAM_CHECK_RET_GOTO(finishRestartReplayAtEnd(pWalReader, resultRsp, endVer, requireAllVersions));
+    } else {
+      resultRsp->ver = endVer;
+      resultRsp->verTime = taosGetTimestampUs();
+    }
+    code = TSDB_CODE_SUCCESS;
+    goto end;
+  }
+  if (restartReplayLookup && endVer > resultRsp->ver) {
+    SWalIngestTsLookupResult replayLookup = {.ver = resultRsp->ver};
+    STREAM_CHECK_RET_GOTO(walReaderFindVerByIngestTs(pWalReader, resultRsp->ver, endVer,
+                                                     restartReplayCutoffUs, &replayLookup));
+    STREAM_CHECK_CONDITION_GOTO(requireAllVersions && replayLookup.requiredPrefixMissing,
+                                TSDB_CODE_WAL_LOG_NOT_EXIST);
+    int64_t replayStartVer = replayLookup.ver;
+    if (replayStartVer > endVer) replayStartVer = endVer;
+    resultRsp->replayStartVer = replayStartVer;
+    resultRsp->restartReplayResolved = true;
+    resultRsp->ver = replayStartVer;
+    if (resultRsp->ver >= endVer) {
+      STREAM_CHECK_RET_GOTO(finishRestartReplayAtEnd(pWalReader, resultRsp, endVer, requireAllVersions));
+      code = TSDB_CODE_SUCCESS;
+      goto end;
+    }
+  }
   int64_t firstDataVer = resultRsp->ver;
   STREAM_CHECK_CONDITION_GOTO(requireAllVersions && resultRsp->ver < walGetFirstVer(pWalReader->pWal),
                               TSDB_CODE_WAL_LOG_NOT_EXIST);
   STREAM_CHECK_RET_GOTO(prepareIndexMetaData(pWalReader, sStreamReaderInfo, resultRsp, endVer,
                                               requireAllVersions, &firstDataVer));
+  if (restartReplayEndVer > 0 && resultRsp->ver >= endVer) {
+    STREAM_CHECK_RET_GOTO(finishRestartReplayAtEnd(pWalReader, resultRsp, endVer, requireAllVersions));
+  }
   STREAM_CHECK_CONDITION_GOTO(resultRsp->totalRows == 0, TDB_CODE_SUCCESS);
 
   buildIndexHash(resultRsp->indexHash, pTask);
@@ -7969,11 +8093,14 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
                                         sStreamReaderInfo->tableType != TD_NORMAL_TABLE);
   bool               cacheable = withGroupColVals && req->walMetaNewReq.requestId != 0;
   bool               continuedBulk = false;
+  const bool         restartReplayLookup = req->walMetaNewReq.restartReplayLookup;
 
   void* pTask = sStreamReaderInfo->pTask;
   ST_TASK_DLOG("vgId:%d %s start, request paras lastVer:%" PRId64, TD_VID(pVnode), __func__, req->walMetaNewReq.lastVer);
-  STREAM_CHECK_RET_GOTO(validateStateHistoryMembers(pVnode, sStreamReaderInfo, req->walMetaNewReq.historyVersion,
-                                                    req->walMetaNewReq.historyGroups, req->base.sessionId));
+  if (!restartReplayLookup) {
+    STREAM_CHECK_RET_GOTO(validateStateHistoryMembers(pVnode, sStreamReaderInfo, req->walMetaNewReq.historyVersion,
+                                                      req->walMetaNewReq.historyGroups, req->base.sessionId));
+  }
   code = replayWalMetaRspCache(pMsg, sStreamReaderInfo, &req->base, req->walMetaNewReq.requestId, pRspStats,
                                &replayed);
   if (replayed) {
@@ -8006,8 +8133,22 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
           !bulkDone || resultRsp.totalRows > 0 || taosArrayGetSize(sStreamReaderInfo->pendingGroupColRefresh) > 0;
     }
   }
-  STREAM_CHECK_CONDITION_GOTO(req->walMetaNewReq.requireAllVersions && resultRsp.ver < walGetFirstVer(pVnode->pWal),
-                              TSDB_CODE_WAL_LOG_NOT_EXIST);
+  STREAM_CHECK_CONDITION_GOTO(
+      !req->walMetaNewReq.restartReplayLookup && req->walMetaNewReq.requireAllVersions &&
+          resultRsp.ver < walGetFirstVer(pVnode->pWal),
+      TSDB_CODE_WAL_LOG_NOT_EXIST);
+  if (restartReplayLookup && !skipWalScan) {
+    code = resolveRestartReplayStart(pVnode, &resultRsp, req->walMetaNewReq.restartReplayEndVer,
+                                     req->walMetaNewReq.requireAllVersions,
+                                     req->walMetaNewReq.restartReplayCutoffUs);
+    if (code != TSDB_CODE_SUCCESS) goto end;
+  }
+  if (restartReplayLookup &&
+      (!resultRsp.restartReplayResolved || resultRsp.replayStartVer <= req->walMetaNewReq.lastVer)) {
+    // Only a resolved prefix skip may bypass full historical member validation.
+    STREAM_CHECK_RET_GOTO(validateStateHistoryMembers(pVnode, sStreamReaderInfo, req->walMetaNewReq.historyVersion,
+                                                      req->walMetaNewReq.historyGroups, req->base.sessionId));
+  }
   {
     int32_t hookRc = streamMaybeRecheckVTableCache(pVnode, sStreamReaderInfo, resultRsp.ver, &resultRsp);
     ST_TASK_DLOG("vgId:%d %s hook rc=0x%x ver=%" PRId64, TD_VID(pVnode), __func__, hookRc, resultRsp.ver);
@@ -8016,9 +8157,17 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
     // the trigger via rsp.code so it can fail-fast and request a redeploy.
     if (hookRc != 0) { code = hookRc; goto end; }
   }
+  bool keepRestartReplayEnd =
+      !restartReplayLookup ||
+      (resultRsp.restartReplayResolved &&
+       resultRsp.replayStartVer > req->walMetaNewReq.lastVer);
+  // If the lookup resolved to the original cursor, keep the baseline scan.
   if (!skipWalScan) {
-    STREAM_CHECK_RET_GOTO(processWalVerMetaNew(pVnode, &resultRsp, sStreamReaderInfo, req->walMetaNewReq.ctime,
-                                               req->walMetaNewReq.requireAllVersions));
+    STREAM_CHECK_RET_GOTO(processWalVerMetaNew(
+        pVnode, &resultRsp, sStreamReaderInfo, req->walMetaNewReq.ctime, req->walMetaNewReq.requireAllVersions,
+        req->walMetaNewReq.restartReplayCutoffUs,
+        keepRestartReplayEnd ? req->walMetaNewReq.restartReplayEndVer : 0,
+        false));
   }
   if (withGroupColVals) {
     STREAM_CHECK_RET_GOTO(appendWalMetaGroupColInfos(sStreamReaderInfo, resultRsp.metaBlock, &resultRsp.groupInfos,
@@ -8102,6 +8251,7 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
       (!req->walMetaDataNewReq.requireAllVersions || sStreamReaderInfo->tableType != TD_NORMAL_TABLE);
   bool               cacheable = withGroupColVals && req->walMetaDataNewReq.requestId != 0;
   bool               continuedBulk = false;
+  const bool         restartReplayLookup = req->walMetaDataNewReq.restartReplayLookup;
 
   bool boundedEmpty =
       req->base.timeAlignWalRound &&
@@ -8110,8 +8260,12 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
   void* pTask = sStreamReaderInfo->pTask;
   ST_TASK_DLOG("vgId:%d %s start, request paras lastVer:%" PRId64 ", endVer:%" PRId64, TD_VID(pVnode), __func__,
                req->walMetaDataNewReq.lastVer, req->walMetaDataNewReq.endVer);
-  STREAM_CHECK_RET_GOTO(validateStateHistoryMembers(pVnode, sStreamReaderInfo, req->walMetaDataNewReq.historyVersion,
-                                                    req->walMetaDataNewReq.historyGroups, req->base.sessionId));
+  if (!restartReplayLookup) {
+    STREAM_CHECK_RET_GOTO(validateStateHistoryMembers(pVnode, sStreamReaderInfo,
+                                                      req->walMetaDataNewReq.historyVersion,
+                                                      req->walMetaDataNewReq.historyGroups,
+                                                      req->base.sessionId));
+  }
   code = replayWalMetaRspCache(pMsg, sStreamReaderInfo, &req->base, req->walMetaDataNewReq.requestId, pRspStats,
                                &replayed);
   if (replayed) {
@@ -8155,9 +8309,24 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
           !bulkDone || resultRsp.totalRows > 0 || taosArrayGetSize(sStreamReaderInfo->pendingGroupColRefresh) > 0;
     }
   }
-  STREAM_CHECK_CONDITION_GOTO(req->walMetaDataNewReq.requireAllVersions &&
-                                  resultRsp.ver < walGetFirstVer(pVnode->pWal),
-                              TSDB_CODE_WAL_LOG_NOT_EXIST);
+  STREAM_CHECK_CONDITION_GOTO(
+      !req->walMetaDataNewReq.restartReplayLookup && req->walMetaDataNewReq.requireAllVersions &&
+          resultRsp.ver < walGetFirstVer(pVnode->pWal),
+      TSDB_CODE_WAL_LOG_NOT_EXIST);
+  if (restartReplayLookup && !skipWalScan && !boundedEmpty) {
+    code = resolveRestartReplayStart(pVnode, &resultRsp, req->walMetaDataNewReq.restartReplayEndVer,
+                                     req->walMetaDataNewReq.requireAllVersions,
+                                     req->walMetaDataNewReq.restartReplayCutoffUs);
+    if (code != TSDB_CODE_SUCCESS) goto end;
+  }
+  if (restartReplayLookup &&
+      (!resultRsp.restartReplayResolved || resultRsp.replayStartVer <= req->walMetaDataNewReq.lastVer)) {
+    // Only a resolved prefix skip may bypass full historical member validation.
+    STREAM_CHECK_RET_GOTO(validateStateHistoryMembers(pVnode, sStreamReaderInfo,
+                                                      req->walMetaDataNewReq.historyVersion,
+                                                      req->walMetaDataNewReq.historyGroups,
+                                                      req->base.sessionId));
+  }
   resultRsp.indexHash = tSimpleHashInit(8, taosGetDefaultHashFunction(getWalDataSliceHashType(sStreamReaderInfo)));
   STREAM_CHECK_NULL_GOTO(resultRsp.indexHash, terrno);
   {
@@ -8167,10 +8336,16 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
     if (hookRc != 0) { code = hookRc; goto end; }
   }
 
+  bool keepRestartReplayEnd =
+      !restartReplayLookup ||
+      (resultRsp.restartReplayResolved &&
+       resultRsp.replayStartVer > req->walMetaDataNewReq.lastVer);
+  // If the lookup resolved to the original cursor, keep the baseline scan.
   if (!skipWalScan && !boundedEmpty) {
-    STREAM_CHECK_RET_GOTO(
-        processWalVerMetaDataNew(pVnode, sStreamReaderInfo, &resultRsp, req->walMetaDataNewReq.endVer,
-                                 req->walMetaDataNewReq.requireAllVersions));
+    STREAM_CHECK_RET_GOTO(processWalVerMetaDataNew(
+        pVnode, sStreamReaderInfo, &resultRsp, req->walMetaDataNewReq.endVer,
+        req->walMetaDataNewReq.requireAllVersions, req->walMetaDataNewReq.restartReplayCutoffUs,
+        keepRestartReplayEnd ? req->walMetaDataNewReq.restartReplayEndVer : 0, false));
   }
   if (withGroupColVals) {
     STREAM_CHECK_RET_GOTO(appendWalMetaGroupColInfos(sStreamReaderInfo, resultRsp.metaBlock, &resultRsp.groupInfos,

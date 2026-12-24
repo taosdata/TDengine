@@ -284,6 +284,162 @@ TEST(StreamMsgTest, WalHistoryValidationAcknowledgmentIsOptional) {
   }
 }
 
+TEST(StreamMsgTest, WalRestartReplayRequestRoundTrip) {
+  for (ESTriggerPullType type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+    SSTriggerPullRequestUnion src = {};
+    src.base.type = type;
+    int64_t *lastVer = type == STRIGGER_PULL_WAL_META_NEW ? &src.walMetaNewReq.lastVer
+                                                         : &src.walMetaDataNewReq.lastVer;
+    int64_t *cutoffUs = type == STRIGGER_PULL_WAL_META_NEW
+                            ? &src.walMetaNewReq.restartReplayCutoffUs
+                            : &src.walMetaDataNewReq.restartReplayCutoffUs;
+    int64_t *endVer = type == STRIGGER_PULL_WAL_META_NEW ? &src.walMetaNewReq.restartReplayEndVer
+                                                        : &src.walMetaDataNewReq.restartReplayEndVer;
+    bool *lookup = type == STRIGGER_PULL_WAL_META_NEW ? &src.walMetaNewReq.restartReplayLookup
+                                                     : &src.walMetaDataNewReq.restartReplayLookup;
+    bool *requireAllVersions = type == STRIGGER_PULL_WAL_META_NEW ? &src.walMetaNewReq.requireAllVersions
+                                                               : &src.walMetaDataNewReq.requireAllVersions;
+    *lastVer = 42;
+    *cutoffUs = 123456;
+    *endVer = 77;
+    for (bool strict : {false, true}) {
+      *requireAllVersions = strict;
+      for (bool restartLookup : {false, true}) {
+        *lookup = restartLookup;
+        int32_t len = tSerializeSTriggerPullRequest(nullptr, 0, &src.base);
+        ASSERT_GT(len, 0);
+        std::vector<uint8_t> bytes(len);
+        ASSERT_EQ(len, tSerializeSTriggerPullRequest(bytes.data(), len, &src.base));
+        SSTriggerPullRequestUnion dst = {};
+        ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerPullRequest(bytes.data(), len, &dst));
+        if (type == STRIGGER_PULL_WAL_META_NEW) {
+          EXPECT_EQ(*cutoffUs, dst.walMetaNewReq.restartReplayCutoffUs);
+          EXPECT_EQ(*endVer, dst.walMetaNewReq.restartReplayEndVer);
+          EXPECT_EQ(restartLookup, dst.walMetaNewReq.restartReplayLookup);
+          EXPECT_EQ(strict, dst.walMetaNewReq.requireAllVersions);
+        } else {
+          EXPECT_EQ(*cutoffUs, dst.walMetaDataNewReq.restartReplayCutoffUs);
+          EXPECT_EQ(*endVer, dst.walMetaDataNewReq.restartReplayEndVer);
+          EXPECT_EQ(restartLookup, dst.walMetaDataNewReq.restartReplayLookup);
+          EXPECT_EQ(strict, dst.walMetaDataNewReq.requireAllVersions);
+        }
+        tDestroySTriggerPullRequest(&dst);
+      }
+    }
+
+    *endVer = 0;
+    *lookup = true;
+    EXPECT_LT(tSerializeSTriggerPullRequest(nullptr, 0, &src.base), 0);
+  }
+}
+
+TEST(StreamMsgTest, WalRestartReplayDecodeResetsAbsentFieldsOnReuse) {
+  auto setReplayFields = [](SSTriggerPullRequestUnion* pReq, int64_t cutoffUs, int64_t endVer, bool lookup) {
+    if (pReq->base.type == STRIGGER_PULL_WAL_META_NEW) {
+      pReq->walMetaNewReq.restartReplayCutoffUs = cutoffUs;
+      pReq->walMetaNewReq.restartReplayEndVer = endVer;
+      pReq->walMetaNewReq.restartReplayLookup = lookup;
+    } else {
+      pReq->walMetaDataNewReq.restartReplayCutoffUs = cutoffUs;
+      pReq->walMetaDataNewReq.restartReplayEndVer = endVer;
+      pReq->walMetaDataNewReq.restartReplayLookup = lookup;
+    }
+  };
+  auto expectReplayFields = [](const SSTriggerPullRequestUnion& req, int64_t cutoffUs, int64_t endVer, bool lookup) {
+    if (req.base.type == STRIGGER_PULL_WAL_META_NEW) {
+      EXPECT_EQ(cutoffUs, req.walMetaNewReq.restartReplayCutoffUs);
+      EXPECT_EQ(endVer, req.walMetaNewReq.restartReplayEndVer);
+      EXPECT_EQ(lookup, req.walMetaNewReq.restartReplayLookup);
+    } else {
+      EXPECT_EQ(cutoffUs, req.walMetaDataNewReq.restartReplayCutoffUs);
+      EXPECT_EQ(endVer, req.walMetaDataNewReq.restartReplayEndVer);
+      EXPECT_EQ(lookup, req.walMetaDataNewReq.restartReplayLookup);
+    }
+  };
+
+  for (ESTriggerPullType type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+    SCOPED_TRACE(type);
+    SSTriggerPullRequestUnion replay{};
+    replay.base.type = type;
+    setReplayFields(&replay, 123456, 105, true);
+    int32_t replayLen = tSerializeSTriggerPullRequest(nullptr, 0, &replay.base);
+    ASSERT_GT(replayLen, 0);
+    std::vector<uint8_t> replayBytes(replayLen);
+    ASSERT_EQ(replayLen, tSerializeSTriggerPullRequest(replayBytes.data(), replayLen, &replay.base));
+
+    SSTriggerPullRequestUnion reused{};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerPullRequest(replayBytes.data(), replayLen, &reused));
+    expectReplayFields(reused, 123456, 105, true);
+    tDestroySTriggerPullRequest(&reused);
+
+    SSTriggerPullRequestUnion legacy{};
+    legacy.base.type = type;
+    int32_t legacyLen = tSerializeSTriggerPullRequest(nullptr, 0, &legacy.base);
+    ASSERT_GT(legacyLen, 0);
+    std::vector<uint8_t> legacyBytes(legacyLen);
+    ASSERT_EQ(legacyLen, tSerializeSTriggerPullRequest(legacyBytes.data(), legacyLen, &legacy.base));
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerPullRequest(legacyBytes.data(), legacyLen, &reused));
+    expectReplayFields(reused, 0, 0, false);
+    int32_t reencodedLen = tSerializeSTriggerPullRequest(nullptr, 0, &reused.base);
+    ASSERT_EQ(legacyLen, reencodedLen);
+    std::vector<uint8_t> reencoded(reencodedLen);
+    ASSERT_EQ(reencodedLen, tSerializeSTriggerPullRequest(reencoded.data(), reencodedLen, &reused.base));
+    SSTriggerPullRequestUnion decoded{};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerPullRequest(reencoded.data(), reencodedLen, &decoded));
+    expectReplayFields(decoded, 0, 0, false);
+    tDestroySTriggerPullRequest(&decoded);
+    tDestroySTriggerPullRequest(&reused);
+  }
+}
+
+TEST(StreamMsgTest, WalRestartReplayResponseIsOptional) {
+  for (bool resolved : {false, true}) {
+    for (int64_t replayStartVer : {int64_t{0}, int64_t{42}}) {
+      if (!resolved && replayStartVer != 0) continue;
+      SSTriggerWalNewRsp src = {};
+      src.ver = 100;
+      src.verTime = 1000;
+      src.restartReplayResolved = resolved;
+      src.replayStartVer = replayStartVer;
+      int32_t len = tSerializeSStreamWalDataResponse(nullptr, 0, &src);
+      ASSERT_GT(len, 0);
+      std::vector<uint8_t> bytes(len);
+      ASSERT_EQ(len, tSerializeSStreamWalDataResponse(bytes.data(), len, &src));
+
+      SSTriggerWalNewRsp dst = {};
+      ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSStreamWalDataResponse(bytes.data(), len, &dst, nullptr));
+      EXPECT_EQ(resolved, dst.restartReplayResolved);
+      EXPECT_EQ(replayStartVer, dst.replayStartVer);
+      EXPECT_EQ(100, dst.ver);
+      EXPECT_EQ(1000, dst.verTime);
+      taosArrayDestroy(dst.groupInfos);
+    }
+  }
+}
+
+TEST(StreamMsgTest, WalRestartReplayResponseRejectsUnknownBlockFlags) {
+  SSTriggerWalNewRsp src = {};
+  src.ver = 100;
+  src.verTime = 1000;
+  src.restartReplayResolved = true;
+  src.replayStartVer = 42;
+  int32_t len = tSerializeSStreamWalDataResponse(nullptr, 0, &src);
+  ASSERT_GT(len, 0);
+  std::vector<uint8_t> bytes(len);
+  ASSERT_EQ(len, tSerializeSStreamWalDataResponse(bytes.data(), len, &src));
+
+  for (uint8_t unknown : {uint8_t{0x10}, uint8_t{0x18}, uint8_t{0x80}}) {
+    SCOPED_TRACE(unknown);
+    std::vector<uint8_t> invalid = bytes;
+    invalid[sizeof(int32_t)] = unknown;
+    SSTriggerWalNewRsp dst = {};
+    EXPECT_EQ(TSDB_CODE_INVALID_MSG,
+              tDeserializeSStreamWalDataResponse(invalid.data(), len, &dst, nullptr));
+    taosArrayDestroy(dst.groupInfos);
+  }
+}
+
 TEST(StreamMsgTest, WalDataResponseRejectsBlockSizeOverflow) {
   SSDataBlock* block = nullptr;
   ASSERT_EQ(TSDB_CODE_SUCCESS, createDataBlock(&block));
