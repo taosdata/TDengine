@@ -17,6 +17,10 @@ toc_max_heading_level: 4
 
 3. **集合函数（Set）**：多行输入产出一行或多行结果（N → M，其中 M ≥ 1）。输出行数由函数语义、参数或数据决定；M=1 是退化情形（如 `TOP(col,1)`）。与聚合函数的区别是：聚合函数输出行数固定为 1，集合函数的 M 可以大于 1。与标量函数的区别是：集合函数每行结果可能依赖多行输入（如相邻行上下文），标量函数每行仅依赖当前行。
 
+### 窗口函数（Window Function）说明
+
+带 `OVER` 子句的窗口函数为每个输入行保留一行输出（N → N），可在分区和窗口帧内计算。部分既有聚合、选择和累积函数也支持这一用法，另有只能与 `OVER` 一起使用的专用窗口函数。本页的普通函数分类、嵌套与并列共存规则适用于不带 `OVER` 的调用；带 `OVER` 时的语法、执行顺序及限制见 [窗口函数](./07-window-function.md)。专用函数的条目见下文 [窗口函数](#窗口函数)。
+
 ### 表函数（Table Function）
 
 除上述三类用于表达式的函数外，函数还包含 **表函数**。表函数返回一个行集，作为查询表源使用；其参数（包括是否接收表）由具体函数定义，与标量、聚合、集合函数按行数关系的分类相互独立。
@@ -2069,8 +2073,8 @@ SUBSTRING/SUBSTR(expr FROM pos [FOR len])
 **适用数据类型**
 
 - `expr`：VARCHAR、NCHAR。
-- `pos`：整数类型。
-- `len`：整数类型。
+- `pos`：整数类型，非整数时截断取整。
+- `len`：整数类型，非整数时截断取整。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
@@ -6063,9 +6067,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 FIRST(expr)
+FIRST(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`FIRST` 返回帧内第一个非 `NULL` 值，并为每个输入行返回结果。取值顺序由窗口 `ORDER BY` 决定。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：返回有效时间线上最早一行中、该列的非 NULL 值。比较的是有效时间线，不是参数列本身。参数列即使是非主键 `TIMESTAMP`，也不会按该列的值排序。
 
@@ -6132,9 +6139,12 @@ LIMIT 1;
 
 ```sql
 LAST(expr)
+LAST(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`LAST` 返回帧内最后一个非 `NULL` 值，并为每个输入行返回结果。取值顺序由窗口 `ORDER BY` 决定。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：与 [FIRST](#first) 相同，但取有效时间线上最晚一行中该列的非 NULL 值。参数列不参与排序，也不等价于 `ORDER BY expr DESC LIMIT 1`。
 
@@ -6166,9 +6176,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 LAST_ROW(expr)
+LAST_ROW(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`LAST_ROW` 返回帧内最后一行的值，不忽略 `NULL`，并为每个输入行返回结果。取值顺序由窗口 `ORDER BY` 决定。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：返回表/超级表的最后一条记录。
 
@@ -6199,9 +6212,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 MAX(expr)
+MAX(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`MAX` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计表/超级表中某列的值最大值。
 
@@ -6229,9 +6245,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 MIN(expr)
+MIN(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`MIN` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计表/超级表中某列的值最小值。
 
@@ -6592,9 +6611,12 @@ GROUP BY location;
 
 ```sql
 AVG(expr)
+AVG(expr) OVER(window_spec)
 ```
 
 **函数分类**：聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`AVG` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计指定字段的平均值。
 
@@ -6620,9 +6642,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 COUNT({* | expr})
+COUNT({* | expr}) OVER(window_spec)
 ```
 
 **函数分类**：聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`COUNT` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计指定字段的记录行数。
 
@@ -6755,9 +6780,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 SUM(expr)
+SUM(expr) OVER(window_spec)
 ```
 
 **函数分类**：聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`SUM` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计表/超级表中某列的和。
 
@@ -7061,9 +7089,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 PERCENTILE(expr, p [, p1] ... )
+PERCENTILE(expr, p) OVER(window_spec)
 ```
 
 **函数分类**：聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`PERCENTILE` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计表中某列的值百分比分位数。
 
@@ -7306,6 +7337,208 @@ taos> SELECT NVL2(NULL, 1, 2);
 Query OK, 1 row(s) in set
 ```
 
+## 窗口函数
+
+以下八个函数均为专用窗口函数，必须带 `OVER` 子句，并在窗口中指定 `ORDER BY`。`window_spec` 表示包含可选 `PARTITION BY`、必选 `ORDER BY` 及可选窗口帧的窗口规范；引用命名窗口时写作 `OVER window_name`。完整语法和使用限制见 [窗口函数](./07-window-function.md)。
+
+序号与分布函数忽略窗口帧，按整个分区计算；取值函数按当前窗口帧计算。取值函数未显式指定帧时，当前实现默认使用 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`，不会自动包含当前行之后的并列行（peer rows），因此 `LAST_VALUE` 默认返回当前行的值。要取整个分区的首尾值，可显式使用 `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`。
+
+### ROW_NUMBER
+
+```sql
+ROW_NUMBER() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的行号，从 `1` 开始连续递增。排序值相同的行仍分配不同的行号；需要稳定的行号时，应在窗口 `ORDER BY` 中添加能唯一确定行序的排序列。
+
+**返回结果类型**：`BIGINT`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  ROW_NUMBER() OVER(PARTITION BY groupid ORDER BY voltage, ts) AS row_number_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### RANK
+
+```sql
+RANK() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的名次，从 `1` 开始。窗口 `ORDER BY` 的全部排序值相同的行（peer rows）名次相同，后续名次跳过并列行占据的位置。例如，排序值为 `10、10、20` 时，名次为 `1、1、3`。
+
+**返回结果类型**：`BIGINT`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### DENSE_RANK
+
+```sql
+DENSE_RANK() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的连续名次，从 `1` 开始。窗口 `ORDER BY` 的全部排序值相同的行名次相同，后续名次连续、不跳号。例如，排序值为 `10、10、20` 时，名次为 `1、1、2`。
+
+**返回结果类型**：`BIGINT`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  DENSE_RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS dense_rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### PERCENT_RANK
+
+```sql
+PERCENT_RANK() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的相对名次，计算公式为 `(RANK() - 1) / (分区行数 - 1)`。分区只有一行时返回 `0`；并列行的结果相同。例如，排序值为 `10、10、20` 时，结果为 `0、0、1`。
+
+**返回结果类型**：`DOUBLE`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  PERCENT_RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS percent_rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### CUME_DIST
+
+```sql
+CUME_DIST() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的累计分布，等于按窗口排序位于当前行之前以及与当前行并列的行数之和，除以分区总行数。并列行的结果相同；分区只有一行时返回 `1`。例如，排序值为 `10、10、20` 时，结果为 `2/3、2/3、1`。
+
+**返回结果类型**：`DOUBLE`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  CUME_DIST() OVER(PARTITION BY groupid ORDER BY voltage) AS cume_dist_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### FIRST_VALUE
+
+```sql
+FIRST_VALUE(expr) OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前窗口帧内第一行的 `expr` 值。目标行的值为 `NULL` 时返回 `NULL`，不跳过空值；窗口帧为空时也返回 `NULL`。取值顺序由窗口 `ORDER BY` 决定。
+
+**返回结果类型**：同 `expr`。
+
+与 `FIRST` 不同，`FIRST_VALUE` 不会跳过帧首行的 `NULL` 值。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  FIRST_VALUE(current) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS first_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
+### LAST_VALUE
+
+```sql
+LAST_VALUE(expr) OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前窗口帧内最后一行的 `expr` 值。目标行的值为 `NULL` 时返回 `NULL`，不跳过空值；窗口帧为空时也返回 `NULL`。取值顺序由窗口 `ORDER BY` 决定。
+
+**返回结果类型**：同 `expr`。
+
+与 `LAST` 不同，`LAST_VALUE` 不会跳过帧末行的 `NULL` 值。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  LAST_VALUE(current) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS last_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
+### NTH_VALUE
+
+```sql
+NTH_VALUE(expr, n) OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前窗口帧内第 `n` 行的 `expr` 值，从帧首行开始按窗口排序计数。`n` 必须为大于等于 `1` 的整数常量。目标行的值为 `NULL`，或帧内不足 `n` 行时，返回 `NULL`。空值行也占据一个位置。
+
+**返回结果类型**：同 `expr`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  NTH_VALUE(current, 2) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS nth_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
 ## 序列分析函数
 
 序列分析函数均为 **集合函数**，也均为 **管道函数**，按输入行序对序列进行逐行变换或滑动计算。
@@ -7316,9 +7549,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 CSUM(expr)
+CSUM(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道集合函数。
+
+**窗口用法**：`CSUM(expr) OVER(window_spec)` 必须在窗口中指定 `ORDER BY`，在每个窗口分区内独立累加。仅支持 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 帧；省略帧时自动使用该帧。`window_spec` 的完整语法和限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：累加和（Cumulative sum），忽略 NULL 值。
 
@@ -7527,14 +7763,13 @@ LAG(expr, offset[, default_val])
 
 **使用说明**
 
-- `offset` 必须为大于 0 的整数。
+- `offset` 必须为大于 0 的整数。作为 SQL 标准窗口函数配合 `OVER` 子句使用时，`offset` 可以为 0，表示当前行，详见 [窗口函数](./07-window-function.md#取值类窗口函数)。
 - `default_val` 可选；当目标行不存在时返回该值，未指定时返回 `NULL`。
 - `default_val` 需要与 `expr` 类型兼容。
 - `LAG` 按输入结果集的行序计算；可以结合 `ORDER BY` 改变计算顺序。
 - 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，`LAG` 仍按输入行序取前第 `offset` 行。
 - 支持与 `_rowts`、`tbname`、标签列等一起查询，也支持在子查询和 `PARTITION BY` 场景中使用。
 - 与窗口一起使用时，`LAG` 仅在当前窗口内部按窗口内结果顺序计算，不会跨窗口继承上一窗口的状态。
-- `LAG` 也可以作为 SQL 标准窗口函数，配合 `OVER` 子句使用，此时参数规则略有不同（`offset` 可以为 0），详见[窗口函数](./07-window-function.md#取值类窗口函数)。
 
 **示例**
 
@@ -7566,14 +7801,13 @@ LEAD(expr, offset[, default_val])
 
 **使用说明**
 
-- `offset` 必须为大于 0 的整数。
+- `offset` 必须为大于 0 的整数。作为 SQL 标准窗口函数配合 `OVER` 子句使用时，`offset` 可以为 0，表示当前行，详见 [窗口函数](./07-window-function.md#取值类窗口函数)。
 - `default_val` 可选；当目标行不存在时返回该值，未指定时返回 `NULL`。
 - `default_val` 需要与 `expr` 类型兼容。
 - `LEAD` 按输入结果集的行序计算；可以结合 `ORDER BY` 改变计算顺序。
 - 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，`LEAD` 仍按输入行序取后第 `offset` 行。
 - 支持与 `_rowts`、`tbname`、标签列等一起查询，也支持在子查询和 `PARTITION BY` 场景中使用。
 - 与窗口一起使用时，`LEAD` 仅在当前窗口内部按窗口内结果顺序计算，不会跨窗口读取下一窗口的数据。
-- `LEAD` 也可以作为 SQL 标准窗口函数，配合 `OVER` 子句使用，此时参数规则略有不同（`offset` 可以为 0），详见[窗口函数](./07-window-function.md#取值类窗口函数)。
 
 **示例**
 
@@ -8150,7 +8384,7 @@ time_unit:
 | 参数 | 必选 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `table_name` | 是 | `[db_name.]table_name` | 无 | 输入表，直接写表名，可带数据库名或外部表引用路径。 |
-| `output_raw` | 否 | `TRUE` / `FALSE` | `FALSE` | 是否输出原始数据列。 |
+| `output_raw` | 否 | `TRUE` / `FALSE` | `FALSE` | 是否输出列定义引用的原始数据列。 |
 | `column_list` | 否 | 字符串 | `*:PREV:` | 列定义列表，多个列定义用 `;` 分隔。 |
 
 - 参数顺序固定为 `output_raw`、`column_list`。
@@ -8197,18 +8431,18 @@ column_def:
 - 列定义最多三段，第 4 段及以后报错。
 - 同一源列可以定义多次，但每个定义产生的输出列名必须唯一。
 - 表输入中，主键时间戳列和标签列不能作为插值列；视图输入中，所有输出列都可以作为插值列；外部表没有主键时按视图输入处理，所有输出列都可以作为插值列。
-- 表输入的输出列名不能与原始列（`output_raw=TRUE` 时）、标签列或主键时间戳列重名；视图输入和没有主键的外部表，输出列名不能与原始输出列重名（`output_raw=TRUE` 时）。
+- 表输入的输出列名不能与实际输出的原始列（`output_raw=TRUE` 时）、标签列或主键时间戳列重名；视图输入和没有主键的外部表，输出列名不能与实际输出的原始列重名（`output_raw=TRUE` 时）。
 
 #### 输出列
 
 表输入的输出列顺序如下：
 
 1. 主键时间戳列：始终输出且只输出一次，位于第一列；列名和类型与输入表一致，不参与插值，不加后缀。
-2. 原始列：`output_raw=TRUE` 时输出输入表的全部数据列，顺序与输入表一致；未在列定义中出现的列也输出，不改名、不加后缀。
+2. 原始列：`output_raw=TRUE` 时仅输出 `column_list` 引用的原始数据列，按输入表的列顺序排列，不改名、不加后缀；同一源列被多次引用时，原始列只输出一次。未被列定义引用的原始数据列不输出。
 3. 插值列：按列定义顺序输出；`*` 按输入表列顺序展开；同一源列可以产生多个插值列。
 4. 标签列：`output_raw=TRUE` 且输入为超级表时，在末尾输出标签列；输入为子表时不输出标签列。
 
-外部表没有主键时按视图输入处理：不强制输出时间戳列；`output_raw=TRUE` 时先输出外部表的全部列，再输出插值列；`output_raw=FALSE` 时只输出插值列。具体规则见下文“视图输入”。
+外部表没有主键时按视图输入处理：不强制输出时间戳列；`output_raw=TRUE` 时先按外部表列顺序输出列定义引用的原始列（去重），再输出插值列；`output_raw=FALSE` 时只输出插值列。具体规则见下文“视图输入”。
 
 表输入中的标签列不参与插值，也不能被列定义引用。无论 `output_raw` 取值如何，标签列都可以在表函数结果上按列名查询、过滤和分组；`output_raw=FALSE` 时 `SELECT *` 不包含表输入的标签列。超级表的 `tbname` 伪列可以用于分组（例如 `PARTITION BY tbname`）。
 
@@ -8250,12 +8484,11 @@ column_def:
 
 | 配置 | 参与行集的列 |
 | --- | --- |
-| `output_raw=TRUE` | 全部数据列；对虚拟表，是全部原始数据列对应源表时间戳的并集 |
-| `output_raw=FALSE` | 列定义引用的源列；同一源列重复定义只计一次 |
-| `output_raw=FALSE` 且列定义包含 `*` | 全部数据列，即输入表的完整行集 |
+| `output_raw=TRUE` 或 `FALSE` | 列定义引用的源列；同一源列重复定义只计一次。对虚拟表，是这些源列对应源表时间戳的并集 |
+| 列定义包含 `*` | 全部数据列，即输入表的完整行集 |
 
 - 普通表的所有数据列共享同一时间轴，`output_raw` 不改变行集。
-- 虚拟表的时间轴是所引用列的并集，`output_raw` 或列定义不同可能得到不同行数。
+- 虚拟表的时间轴是列定义所引用源列的时间戳并集；改变列定义可能改变行数，仅改变 `output_raw` 不改变行集或插值结果。
 - 列定义引用的列在输入表中没有数据时，输出为空集。
 - 默认参数下 `*` 覆盖全部数据列，因此默认输出完整行集。
 - 输出行顺序不保证按时间戳有序；需要稳定顺序时，使用 `ORDER BY`。
@@ -8267,7 +8500,7 @@ column_def:
 外部表没有主键时与视图输入规则相同：不要求存在 `TIMESTAMP` 列，按外部扫描的输出行序插值，时间范围参数被忽略；这类输入也不支持 `LINEAR` 方法，使用 `LINEAR` 报错。
 
 - `PREV` 取当前输出行的前一行（跳过 `NULL`），`NEXT` 取后一行（跳过 `NULL`）。视图输出为时间戳降序时，也按该降序行序计算，不做方向补偿。
-- `output_raw=TRUE` 时，先按视图输出顺序输出视图的全部列（含标签列），再输出插值列。
+- `output_raw=TRUE` 时，先按视图输出顺序输出列定义引用的原始列（去重），再输出插值列；未被列定义引用的原始列不输出。
 - `output_raw=FALSE` 时，只输出列定义产生的插值列。`*` 展开视图的全部输出列（含时间戳列和标签列）；显式列定义只输出被引用的列。
 - 视图自身的过滤、`LIMIT`、`ORDER BY`、聚合和窗口先执行，`TIME_ALIGN` 在视图输出行上执行；视图的 `LIMIT` 会限制参与插值的行。
 - 视图声明了 `PARTITION BY` 或 `GROUP BY`，且视图自身没有 `ORDER BY` 或 `DISTINCT` 时，每个分组是独立的序列，`PREV` 和 `NEXT` 不跨分组取值。

@@ -1506,16 +1506,17 @@ int32_t tRowGet(SRow *pRow, STSchema *pTSchema, int32_t iCol, SColVal *pColVal) 
           pColVal->flag = CV_FLAG_VALUE;
 
           if (IS_VAR_DATA_TYPE(pTColumn->type)) {
-            int8_t isBlob = IS_STR_DATA_BLOB(pTColumn->type) ? 1 : 0;
-
             pData += tGetU32v(pData, &pColVal->value.nData);
             if (pColVal->value.nData > 0) {
               pColVal->value.pData = pData;
+              // A non-empty BLOB row cell holds the 8-byte BSE sequence; the row header only carries the payload
+              // length as the non-empty marker. Report the value the way column-format values do (pData -> seq,
+              // nData == BSE_SEQUECE_SIZE), so generic var-length copies keep the whole sequence.
+              if (IS_STR_DATA_BLOB(pTColumn->type)) {
+                pColVal->value.nData = BSE_SEQUECE_SIZE;
+              }
             } else {
               pColVal->value.pData = NULL;
-            }
-            if (isBlob == 1) {
-              pData += BSE_SEQUECE_SIZE;  // skip seq
             }
           } else {
             valueSetDatum(&pColVal->value, pTColumn->type, pData, pTColumn->bytes);
@@ -1566,12 +1567,16 @@ int32_t tRowGet(SRow *pRow, STSchema *pTSchema, int32_t iCol, SColVal *pColVal) 
     pColVal->value.type = pTColumn->type;
     pColVal->flag = CV_FLAG_VALUE;
     if (IS_VAR_DATA_TYPE(pTColumn->type)) {
-      int8_t isBlob = IS_STR_DATA_BLOB(pTColumn->type) ? 1 : 0;
       pColVal->value.pData = varlen + *(int32_t *)(fixed + pTColumn->offset);
       pColVal->value.pData += tGetU32v(pColVal->value.pData, &pColVal->value.nData);
-      // TODO(yhDeng): support tuple
-      //  if (isBlob) pColVal->value.pData += sizeof(uint64_t);  // skip seq
-      //  }
+      if (IS_STR_DATA_BLOB(pTColumn->type)) {
+        // Same convention as the KV row path: pData points at the 8-byte BSE sequence and nData is its size.
+        if (pColVal->value.nData > 0) {
+          pColVal->value.nData = BSE_SEQUECE_SIZE;
+        } else {
+          pColVal->value.pData = NULL;
+        }
+      }
     } else {
       valueSetDatum(&pColVal->value, pTColumn->type, fixed + pTColumn->offset, TYPE_BYTES[pTColumn->type]);
     }
@@ -2339,11 +2344,11 @@ SColVal *tRowIterNext(SRowIter *pIter) {
             pData += tGetU32v(pData, &pIter->cv.value.nData);
             if (pIter->cv.value.nData > 0) {
               pIter->cv.value.pData = pData;
+              if (IS_STR_DATA_BLOB(pTColumn->type)) {
+                pIter->cv.value.nData = BSE_SEQUECE_SIZE;
+              }
             } else {
               pIter->cv.value.pData = NULL;
-              // if (IS_STR_DATA_BLOB(pTColumn->type)) {
-              //   pIter->cv.value.pData = pData;
-              // }
             }
           } else {
             valueSetDatum(&pIter->cv.value, pTColumn->type, pData, pTColumn->bytes);
@@ -2401,11 +2406,11 @@ SColVal *tRowIterNext(SRowIter *pIter) {
       pData += tGetU32v(pData, &pIter->cv.value.nData);
       if (pIter->cv.value.nData > 0) {
         pIter->cv.value.pData = pData;
+        if (IS_STR_DATA_BLOB(pTColumn->type)) {
+          pIter->cv.value.nData = BSE_SEQUECE_SIZE;
+        }
       } else {
         pIter->cv.value.pData = NULL;
-        // if (IS_STR_DATA_BLOB(pTColumn->type)) {
-        //   pIter->cv.value.pData = pData;
-        // }
       }
     } else {
       valueSetDatum(&pIter->cv.value, pTColumn->type, pIter->pf + pTColumn->offset, TYPE_BYTES[pTColumn->type]);
@@ -7764,11 +7769,18 @@ int32_t tDecompressData(void                *input,       // input
     );
     if (decompressedSize < 0) {
       tBufferDestroy(&local);
+      uError("failed to decompress data at line %d, alg:0x%x, type:%d, origSize:%d, compSize:%d, "
+             "decompressedSize:%d",
+             __LINE__, info->cmprAlg, info->dataType, info->originalSize, info->compressedSize, decompressedSize);
       return TSDB_CODE_COMPRESS_ERROR;
     }
 
     if (!(decompressedSize == info->originalSize)) {
-      return TSDB_CODE_COMPRESS_ERROR;
+      tBufferDestroy(&local);
+      uError("decompressed size mismatch at line %d, alg:0x%x, type:%d, origSize:%d, compSize:%d, "
+             "decompressedSize:%d",
+             __LINE__, info->cmprAlg, info->dataType, info->originalSize, info->compressedSize, decompressedSize);
+      return TSDB_CODE_FILE_CORRUPTED;
     }
     tBufferDestroy(&local);
   } else {
@@ -7833,12 +7845,18 @@ int32_t tDecompressData(void                *input,       // input
 
     if (decompressedSize < 0) {
       tBufferDestroy(&local);
+      uError("failed to decompress data at line %d, alg:0x%x, type:%d, origSize:%d, compSize:%d, "
+             "decompressedSize:%d",
+             __LINE__, info->cmprAlg, info->dataType, info->originalSize, info->compressedSize, decompressedSize);
       return TSDB_CODE_COMPRESS_ERROR;
     }
 
     if (!(decompressedSize == info->originalSize)) {
       tBufferDestroy(&local);
-      return TSDB_CODE_COMPRESS_ERROR;
+      uError("decompressed size mismatch at line %d, alg:0x%x, type:%d, origSize:%d, compSize:%d, "
+             "decompressedSize:%d",
+             __LINE__, info->cmprAlg, info->dataType, info->originalSize, info->compressedSize, decompressedSize);
+      return TSDB_CODE_FILE_CORRUPTED;
     }
     tBufferDestroy(&local);
   }

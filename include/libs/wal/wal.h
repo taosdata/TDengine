@@ -291,6 +291,20 @@ void        walCloseReader(SWalReader *pRead);
 void        walReadReset(SWalReader *pReader);
 int32_t     walReadVer(SWalReader *pRead, int64_t ver);
 int32_t     walReaderSeekVer(SWalReader *pRead, int64_t ver);
+typedef struct SWalIngestTsLookupResult {
+  int64_t ver;
+  bool    requiredPrefixMissing;
+} SWalIngestTsLookupResult;
+// Binary-searches [beginVer, endVer) using record headers only and returns the
+// first version whose WAL ingest time is at least ingestTs (microseconds).
+// Ingest times are expected to be non-decreasing by version. When no committed
+// record qualifies, returns endVer, or the first version beyond the committed
+// range when commit progress is still behind endVer. requiredPrefixMissing is
+// set when recycling removed part of [beginVer, ver) that cannot be proven to
+// precede ingestTs; strict callers must reject such a result. On success, the
+// reader cursor is reset; callers must seek before scanning the body.
+int32_t     walReaderFindVerByIngestTs(SWalReader *pReader, int64_t beginVer, int64_t endVer,
+                                       int64_t ingestTs, SWalIngestTsLookupResult *pResult);
 int32_t     walNextValidMsg(SWalReader *pRead, bool scanMeta);
 // Stream scans only. When *archive is true, use only the WAL header.
 // In archiveOnly mode, a failed match leaves the body unread and the version unchanged.

@@ -120,6 +120,9 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION  1
 #define STREAM_COUNT_WINDOW_DEF_FRAME_MAGIC         UINT32_C(0x4e574357)
 #define STREAM_COUNT_WINDOW_DEF_FRAME_VERSION       1
+// Negative marker that cannot collide with a WAL version. Empty WAL responses
+// append [marker, replayStartVer] only when restart replay was resolved.
+#define STREAM_WAL_EMPTY_REPLAY_MARKER INT64_MIN
 
 typedef enum EStreamRunnerFetchType {
   STREAM_RUNNER_FETCH_LEGACY = 0,
@@ -1836,6 +1839,9 @@ typedef struct SSTriggerWalMetaNewRequest {
   bool                 requireAllVersions;
   int64_t              historyVersion;
   SArray*              historyGroups;
+  int64_t              restartReplayCutoffUs;  // WAL ingest-time lower bound, microseconds
+  int64_t              restartReplayEndVer;    // checkpoint savedVer exclusive recovery bound
+  bool                 restartReplayLookup;    // resolve the start version from restartReplayCutoffUs
 } SSTriggerWalMetaNewRequest;
 
 typedef enum {
@@ -1877,6 +1883,8 @@ typedef struct SSTriggerWalNewRsp {
   int64_t              verTime;  // us
   int64_t              checkedHistoryVersion;
   bool                 walScanIncomplete;  // archive skip budget exhausted; reader has not caught up
+  bool                 restartReplayResolved;
+  int64_t              replayStartVer;     // resolved restart replay boundary; 0 when unchanged or absent
 
   // The following fields are not serialized and only used by the reader task
   SSHashObj*           uidHash;
@@ -1904,6 +1912,9 @@ typedef struct SSTriggerWalMetaDataNewRequest {
   bool                 requireAllVersions;
   int64_t              historyVersion;
   SArray*              historyGroups;
+  int64_t              restartReplayCutoffUs;  // WAL ingest-time lower bound, microseconds
+  int64_t              restartReplayEndVer;    // exclusive recovery bound, 0 when absent
+  bool                 restartReplayLookup;    // resolve the start version from restartReplayCutoffUs
 } SSTriggerWalMetaDataNewRequest;
 
 typedef struct SSTriggerGroupColValueRequest {
@@ -2543,6 +2554,8 @@ typedef struct SStreamWalDataResponse {
 
 int32_t tSerializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWalNewRsp* metaBlock);
 int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWalNewRsp* pRsp, SArray* pSlices);
+int32_t tDecodeSStreamWalDataRestartReplay(const void* buf, int32_t bufLen, bool* pResolved,
+                                           int64_t* pReplayStartVer);
 
 typedef struct SStreamGroupValue {
   SValue        data;

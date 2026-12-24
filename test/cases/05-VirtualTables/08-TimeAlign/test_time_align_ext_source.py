@@ -182,6 +182,19 @@ class TestTimeAlignExtSource:
         tdSql.checkData(0, 1, 3)
         tdSql.checkData(1, 1, 3)
 
+        # Repeated definitions retain one raw source and exclude other columns.
+        tdSql.query(
+            f"select * from table(time_align(table {qualified}, TRUE, "
+            f"'voltage:PREV:_p;voltage:NEXT:_n')) order by ts")
+        tdSql.checkRows(len(raw))
+        assert tdSql.queryCols == 4, f"expected ts, raw voltage and two aligned columns, got {tdSql.queryCols}"
+        for row_index, row in enumerate(raw):
+            for col_index, value in enumerate([row[0], row[1], prev(values)[row_index], nxt(values)[row_index]]):
+                tdSql.checkData(row_index, col_index, value)
+        tdSql.error(
+            f"select current from table(time_align(table {qualified}, TRUE, 'voltage:PREV:_p'))",
+            PAR_INVALID_COLUMN)
+
         # The align barrier keeps an explicit Projection above FederatedScan.
         tdSql.query(f"explain select ts, voltage_n from "
                     f"table(time_align(table {qualified}, 'voltage:NEXT:_n'))")
@@ -262,7 +275,7 @@ class TestTimeAlignExtSource:
         tdSql.execute(f"create view v_ext as select ts, voltage, metric, note from {qualified}")
         expected = [[raw[i][0], nxt(voltages)[i], prev(ratios)[i]] for i in range(4)]
         tdSql.query("select ts, voltage_n, metric_p from "
-                    "table(time_align(table v_ext, TRUE, 'voltage:NEXT:_n;metric:PREV:_p')) "
+                    "table(time_align(table v_ext, TRUE, 'ts:PREV:_raw_ts;voltage:NEXT:_n;metric:PREV:_p')) "
                     "order by ts")
         tdSql.checkRows(4)
         for row_index, row in enumerate(expected):
@@ -902,26 +915,26 @@ class TestTimeAlignExtSource:
         tdSql.checkData(1, 0, self._ts_ms(datetime.fromisoformat('2024-01-01 00:00:02')))
         tdSql.checkData(1, 1, 1)
         tdSql.checkData(1, 2, 'a')
-        # output_raw=TRUE exposes the input columns in schema order, followed
-        # by the aligned columns.
+        # Raw output includes only referenced sources, in schema order.
         tdSql.query(
             f"select * from table(time_align(table {self.SOURCE}.public.t_nopk, TRUE, "
             f"'voltage:PREV:_a'))")
         tdSql.checkRows(2)
-        assert tdSql.queryCols == 4, f"expected raw columns + aligned voltage, got {tdSql.queryCols}"
-        tdSql.checkData(0, 0, self._ts_ms(datetime.fromisoformat('2024-01-01 00:00:00')))
+        assert tdSql.queryCols == 2, f"expected raw and aligned voltage, got {tdSql.queryCols}"
+        tdSql.checkData(0, 0, 1)
         tdSql.checkData(0, 1, 1)
-        tdSql.checkData(0, 2, 'a')
-        tdSql.checkData(0, 3, 1)
-        tdSql.checkData(1, 0, self._ts_ms(datetime.fromisoformat('2024-01-01 00:00:02')))
-        tdSql.checkData(1, 1, None)
-        tdSql.checkData(1, 2, None)
-        tdSql.checkData(1, 3, 1)
-        # Explicit projection of the raw TIMESTAMP column uses the same
-        # view-like resolution (it is not a primary timestamp).
+        tdSql.checkData(1, 0, None)
+        tdSql.checkData(1, 1, 1)
+        for column in ("ts", "note"):
+            tdSql.error(
+                f"select {column} from table(time_align("
+                f"table {self.SOURCE}.public.t_nopk, TRUE, 'voltage:PREV:_a'))",
+                PAR_INVALID_COLUMN)
+        # A raw TIMESTAMP column is visible when explicitly referenced.
         tdSql.query(
             f"select ts, voltage, note, voltage_a from table(time_align("
-            f"table {self.SOURCE}.public.t_nopk, TRUE, 'voltage:PREV:_a'))")
+            f"table {self.SOURCE}.public.t_nopk, TRUE, "
+            f"'ts:PREV:_a;voltage:PREV:_a;note:PREV:_a'))")
         tdSql.checkRows(2)
         tdSql.checkData(0, 0, self._ts_ms(datetime.fromisoformat('2024-01-01 00:00:00')))
         tdSql.checkData(0, 3, 1)
@@ -953,13 +966,14 @@ class TestTimeAlignExtSource:
             f"select * from table(time_align(table {self.SOURCE}.public.t_nots, TRUE, "
             f"'voltage:PREV:_a'))")
         tdSql.checkRows(2)
-        assert tdSql.queryCols == 3, f"expected raw columns + aligned voltage, got {tdSql.queryCols}"
+        assert tdSql.queryCols == 2, f"expected raw and aligned voltage, got {tdSql.queryCols}"
         tdSql.checkData(0, 0, 1)
-        tdSql.checkData(0, 1, 'a')
-        tdSql.checkData(0, 2, 1)
+        tdSql.checkData(0, 1, 1)
         tdSql.checkData(1, 0, None)
-        tdSql.checkData(1, 1, None)
-        tdSql.checkData(1, 2, 1)
+        tdSql.checkData(1, 1, 1)
+        tdSql.error(
+            f"select note from table(time_align(table {self.SOURCE}.public.t_nots, TRUE, "
+            f"'voltage:PREV:_a'))", PAR_INVALID_COLUMN)
         tdSql.error(
             f"create vtable vt_nots (ts timestamp, voltage double from "
             f"{self.SOURCE}.{self.REMOTE_DB}.t_nots.voltage)", 0x6406)

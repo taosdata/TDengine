@@ -2600,6 +2600,50 @@ static int32_t findPosBytes(char *orgStr, char *delimStr, int32_t orgLen,
   return result;
 }
 
+// Negative positions outside the int32 range cannot address any TDengine
+// string (the maximum field length is far below 2^31), and remote dialects
+// such as MySQL return an empty string for them.  Map them to position 0 so
+// local evaluation returns an empty string as well.
+static int32_t substrParamToInt32(const SScalarParam *pParam, SColumnInfoData *pData, int32_t row) {
+  int16_t    type = GET_PARAM_TYPE(pParam);
+  const void *data = colDataGetData(pData, row);
+  STypeMod   typeMod = typeGetTypeModFromColInfo(&pData->info);
+
+  if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+    double v = (type == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(data) : GET_DOUBLE_VAL(data);
+    if (isnan(v)) return 0;
+    if (v >= (double)INT32_MAX) return INT32_MAX;
+    if (v <= (double)INT32_MIN) return 0;
+    return (int32_t)v;
+  }
+
+  if (IS_DECIMAL_TYPE(type)) {
+    uint8_t prec = 0, scale = 0;
+    extractTypeFromTypeMod((uint8_t)type, typeMod, &prec, &scale, NULL);
+    char buf[64] = {0};
+    if (decimalToStr((const DecimalType *)data, (int8_t)type, (int8_t)prec, (int8_t)scale, buf,
+                     (int32_t)sizeof(buf)) != TSDB_CODE_SUCCESS) {
+      return 0;
+    }
+    int64_t v = taosStr2Int64(buf, NULL, 10);
+    if (v > INT32_MAX) return INT32_MAX;
+    if (v <= INT32_MIN) return 0;
+    return (int32_t)v;
+  }
+
+  if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+    uint64_t v = 0;
+    GET_TYPED_DATA(v, uint64_t, type, data, typeMod);
+    return v > (uint64_t)INT32_MAX ? INT32_MAX : (int32_t)v;
+  }
+
+  int64_t v = 0;
+  GET_TYPED_DATA(v, int64_t, type, data, typeMod);
+  if (v > INT32_MAX) return INT32_MAX;
+  if (v <= INT32_MIN) return 0;
+  return (int32_t)v;
+}
+
 int32_t substrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   int32_t          code = TSDB_CODE_SUCCESS;
   SColumnInfoData *pInputData[3];
@@ -2654,13 +2698,10 @@ int32_t substrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
       continue;
     }
 
-    int32_t subPos = 0;
+    int32_t subPos = substrParamToInt32(&pInput[1], pInputData[1], colIdx[1]);
     int32_t subLen = INT16_MAX;
-    GET_TYPED_DATA(subPos, int32_t, GET_PARAM_TYPE(&pInput[1]), colDataGetData(pInputData[1], colIdx[1]),
-                   typeGetTypeModFromColInfo(&pInput[1].columnData->info));
     if (inputNum == 3) {
-      GET_TYPED_DATA(subLen, int32_t, GET_PARAM_TYPE(&pInput[2]), colDataGetData(pInputData[2], colIdx[2]),
-                     typeGetTypeModFromColInfo(&pInput[2].columnData->info));
+      subLen = substrParamToInt32(&pInput[2], pInputData[2], colIdx[2]);
     }
 
     if (subPos == 0 || subLen < 1) {
@@ -2694,40 +2735,48 @@ int32_t substrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
     if (IS_STR_DATA_BLOB(inputType)) {
       // BLOB uses byte positions (similar to VARCHAR)
       if (subPos > 0) {
-        startPosBytes = TMIN(subPos - 1, len);
+        startPosBytes = (int32_t)TMIN((int64_t)subPos - 1, (int64_t)len);
       } else {
-        startPosBytes = TMAX(len + subPos, 0);
+        startPosBytes = (int32_t)TMAX((int64_t)len + subPos, 0);
       }
 
       if (inputNum == 3) {
-        endPosBytes = TMIN(startPosBytes + subLen, len);
+        endPosBytes = (int32_t)TMIN((int64_t)startPosBytes + subLen, (int64_t)len);
       }
     } else {
       // VARCHAR/NCHAR character position logic
       if (subPos > 0) {
-        startPosBytes = (inputType == TSDB_DATA_TYPE_VARCHAR)
-                            ? findPosBytes(dataStart, NULL, len, -1, subPos, false, pInput->charsetCxt)
-                            : (subPos - 1) * TSDB_NCHAR_SIZE;
-        if (startPosBytes < 0 && inputType == TSDB_DATA_TYPE_VARCHAR) SCL_ERR_JRET(startPosBytes);
-        startPosBytes = TMIN(startPosBytes, len);
+        if (inputType == TSDB_DATA_TYPE_VARCHAR) {
+          startPosBytes = findPosBytes(dataStart, NULL, len, -1, subPos, false, pInput->charsetCxt);
+          if (startPosBytes < 0) SCL_ERR_JRET(startPosBytes);
+          startPosBytes = TMIN(startPosBytes, len);
+        } else {
+          startPosBytes = (int32_t)TMIN(((int64_t)subPos - 1) * TSDB_NCHAR_SIZE, (int64_t)len);
+        }
       } else {
-        startPosBytes = (inputType == TSDB_DATA_TYPE_VARCHAR)
-                            ? findPosBytes(dataStart, NULL, len, -1, subPos, false, pInput->charsetCxt)
-                            : len + subPos * TSDB_NCHAR_SIZE;
-        if (startPosBytes < 0 && inputType == TSDB_DATA_TYPE_VARCHAR) SCL_ERR_JRET(startPosBytes);
-        startPosBytes = TMAX(startPosBytes, 0);
+        if (inputType == TSDB_DATA_TYPE_VARCHAR) {
+          startPosBytes = findPosBytes(dataStart, NULL, len, -1, subPos, false, pInput->charsetCxt);
+          if (startPosBytes < 0) SCL_ERR_JRET(startPosBytes);
+          startPosBytes = TMAX(startPosBytes, 0);
+        } else {
+          startPosBytes = (int32_t)TMAX((int64_t)len + (int64_t)subPos * TSDB_NCHAR_SIZE, 0);
+        }
       }
       if (inputNum == 3) {
         if (inputType == TSDB_DATA_TYPE_VARCHAR) {
-          int32_t bytes = findPosBytes(dataStart + startPosBytes, NULL,
-                                       len - startPosBytes, -1, subLen + 1,
-                                       false, pInput->charsetCxt);
-          if (bytes < 0) SCL_ERR_JRET(bytes);
-          endPosBytes = startPosBytes + bytes;
+          int32_t remaining = len - startPosBytes;
+          if (subLen >= remaining) {
+            endPosBytes = len;
+          } else {
+            int32_t bytes = findPosBytes(dataStart + startPosBytes, NULL,
+                                         remaining, -1, subLen + 1,
+                                         false, pInput->charsetCxt);
+            if (bytes < 0) SCL_ERR_JRET(bytes);
+            endPosBytes = TMIN(startPosBytes + bytes, len);
+          }
         } else {
-          endPosBytes = startPosBytes + subLen * TSDB_NCHAR_SIZE;
+          endPosBytes = (int32_t)TMIN((int64_t)startPosBytes + (int64_t)subLen * TSDB_NCHAR_SIZE, (int64_t)len);
         }
-        endPosBytes = TMIN(endPosBytes, len);
       }
     }
 

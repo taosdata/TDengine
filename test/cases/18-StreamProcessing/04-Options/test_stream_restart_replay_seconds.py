@@ -10,17 +10,20 @@ from new_test_framework.utils import clusterComCheck, tdDnodes, tdLog, tdSql, td
 from new_test_framework.utils.log_reader import LogReader
 
 
-class TestStreamRestartReplayVersions:
-    LOOKBACK = 4
-    updatecfgDict = {"streamRestartReplayVersions": LOOKBACK}
+class _StreamRestartReplayTestBase:
+    # Keep one config for all classes in this file: dataDir persists the local
+    # config across class-level taosd restarts, so a later class with a
+    # different static value would still observe the first class's setting.
+    LOOKBACK_SECONDS = 30
+    updatecfgDict = {"streamRestartReplaySeconds": LOOKBACK_SECONDS}
 
     @classmethod
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
         tdStream.ensureSnode(1)
-        tdSql.query("show dnode 1 variables like 'streamRestartReplayVersions'")
+        tdSql.query("show dnode 1 variables like 'streamRestartReplaySeconds'")
         tdSql.checkRows(1)
-        tdSql.checkData(0, 2, str(cls.LOOKBACK))
+        tdSql.checkData(0, 2, str(cls.LOOKBACK_SECONDS))
 
     def _prepare_db(self, db):
         tdStream.dropAllStreamsAndDbs()
@@ -52,11 +55,11 @@ class TestStreamRestartReplayVersions:
         log_id = re.sub(r"^0x", "", query_id, flags=re.IGNORECASE).lower()
         return query_id, log_id
 
-    def _wait_replay_log(self, logs, stream_id, timeout=60):
+    def _wait_replay_log(self, logs, stream_id, timeout=60, min_saved_ver=0):
         pattern = re.compile(
             rf"stream restart replay, streamId:{re.escape(stream_id)}, vgId:\d+, "
             r"startVer:(\d+), savedVer:(\d+), replayStartVer:(\d+), "
-            r"lookbackVersions:(\d+), fastRestartReplay:(\d+)"
+            r"lookbackSeconds:(\d+), fastRestartReplay:(\d+)"
         )
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -64,20 +67,24 @@ class TestStreamRestartReplayVersions:
             for line in logs.read().splitlines():
                 match = pattern.search(line)
                 if match:
-                    matches.append(tuple(int(value) for value in match.groups()))
+                    values = tuple(int(value) for value in match.groups())
+                    if values[1] >= min_saved_ver:
+                        matches.append(values)
             if matches:
                 return matches
             time.sleep(0.2)
         raise AssertionError(f"no restart replay log found for stream {stream_id}")
 
-    def _restart_and_check_replay(self, db, stream, require_span):
+    def _restart_and_check_replay(self, db, stream, require_skip, settle_seconds=None):
         query_id, stream_id = self._stream_identity(db, stream)
         log_dir = os.path.join(tdDnodes.getDnodeDir(1), "log")
         logs = LogReader([os.path.join(log_dir, "taosdlog.*")])
 
-        # Let the trigger finish its current check so STOP STREAM can persist
-        # a checkpoint newer than the initial deployment checkpoint.
-        time.sleep(3)
+        # Let earlier test data age beyond the configured lookback while also
+        # giving the trigger time to persist a checkpoint before STOP STREAM.
+        if settle_seconds is None:
+            settle_seconds = self.LOOKBACK_SECONDS + 1
+        time.sleep(settle_seconds)
         tdSql.execute(f"stop stream {db}.{stream}")
         tdStream.waitStreamStatus(db, stream, "Stopped")
         # Wait for Reader/Trigger undeploy before taking taosd down.
@@ -96,16 +103,16 @@ class TestStreamRestartReplayVersions:
         tdStream.waitStreamStatus(db, stream, "Running")
 
         matches = self._wait_replay_log(logs, stream_id)
-        has_bounded_span = False
+        has_skipped_history = False
         for start_ver, saved_ver, replay_start, lookback, fast_restart in matches:
-            assert lookback == self.LOOKBACK, matches
-            assert fast_restart == 1, matches
+            assert lookback == self.LOOKBACK_SECONDS, matches
+            assert fast_restart == int(replay_start > start_ver), matches
             assert start_ver <= replay_start <= saved_ver, matches
-            assert saved_ver - replay_start <= self.LOOKBACK, matches
-            if saved_ver - start_ver > self.LOOKBACK and saved_ver - replay_start == self.LOOKBACK:
-                has_bounded_span = True
-        if require_span:
-            assert has_bounded_span, f"expected a bounded replay span: {matches}"
+            if replay_start > start_ver:
+                has_skipped_history = True
+        if require_skip:
+            assert has_skipped_history, f"expected restart replay to skip old WAL: {matches}"
+        return matches
 
     def _wait_output(self, sql, expected, retry=60):
         tdSql.checkResultsByFunc(
@@ -142,7 +149,7 @@ class TestStreamRestartReplayVersions:
         )
         tdStream.checkStreamStatus(stream)
 
-        # Separate statements advance more than LOOKBACK WAL versions.
+        # Separate statements create WAL writes; restart waits past the configured lookback.
         for index in range(12):
             tdSql.execute(f"insert into src values({base + index * 1000}, {index + 1})")
         expected = [(base + index * 1000, 1, index + 1) for index in range(11)]
@@ -152,7 +159,7 @@ class TestStreamRestartReplayVersions:
             expected,
         )
 
-        self._restart_and_check_replay(db, stream, require_span=True)
+        self._restart_and_check_replay(db, stream, require_skip=True)
 
         values, expected, _ = self._interval_batch(base, range(20, 24), 100)
         tdSql.execute(f"insert into src values {values}")
@@ -196,7 +203,7 @@ class TestStreamRestartReplayVersions:
         self._wait_history_complete(db, stream)
 
         # Advance realtime WAL after history completion so a restart checkpoint
-        # exercises bounded replay on a completed FILL_HISTORY stream.
+        # exercises time-bounded replay on a completed FILL_HISTORY stream.
         for index in range(8, 18):
             tdSql.execute(f"insert into src values({base + index * 1000}, {index + 1})")
         self._wait_output(
@@ -205,7 +212,7 @@ class TestStreamRestartReplayVersions:
             [(1, 9)],
         )
 
-        self._restart_and_check_replay(db, stream, require_span=True)
+        self._restart_and_check_replay(db, stream, require_skip=True)
 
         values, expected, _ = self._interval_batch(base, range(30, 34), 300)
         tdSql.execute(f"insert into src values {values}")
@@ -264,7 +271,7 @@ class TestStreamRestartReplayVersions:
             retry=60,
         )
 
-        self._restart_and_check_replay(db, stream, require_span=False)
+        self._restart_and_check_replay(db, stream, require_skip=False)
         tdSql.checkResultsByFunc(
             sql="select history_progress_pct from information_schema.ins_streams "
                 f"where db_name='{db}' and stream_name='{stream}'",
@@ -325,7 +332,7 @@ class TestStreamRestartReplayVersions:
             [(1, 9)],
         )
 
-        self._restart_and_check_replay(db, stream, require_span=True)
+        self._restart_and_check_replay(db, stream, require_skip=True)
 
         values, expected, sentinel = self._interval_batch(base, range(30, 34), 500)
         tdSql.execute(f"insert into src values {values}")
@@ -399,7 +406,7 @@ class TestStreamRestartReplayVersions:
             ],
         )
 
-        self._restart_and_check_replay(db, stream, require_span=False)
+        self._restart_and_check_replay(db, stream, require_skip=False)
         tdSql.checkResultsByFunc(
             sql="select history_progress_pct from information_schema.ins_streams "
                 f"where db_name='{db}' and stream_name='{stream}'",
@@ -459,7 +466,7 @@ class TestStreamRestartReplayVersions:
             before,
         )
 
-        self._restart_and_check_replay(db, stream, require_span=True)
+        self._restart_and_check_replay(db, stream, require_skip=True)
 
         after_rows = []
         for index in range(100, 109):
@@ -511,7 +518,7 @@ class TestStreamRestartReplayVersions:
             [(base + second * 1000, 1) for second in range(1, 9)],
         )
 
-        self._restart_and_check_replay(db, stream, require_span=True)
+        self._restart_and_check_replay(db, stream, require_skip=True)
 
         for second in range(20, 28):
             tdSql.execute(f"insert into heartbeats values({base + second * 1000}, 1)")
@@ -549,7 +556,7 @@ class TestStreamRestartReplayVersions:
             [(base + 8000, base + 10000, 3)],
         )
 
-        self._restart_and_check_replay(db, stream, require_span=True)
+        self._restart_and_check_replay(db, stream, require_skip=True)
 
         post_rows = " ".join(
             f"({base + index * 1000}, {index + 1})" for index in range(30, 36)
@@ -609,7 +616,7 @@ class TestStreamRestartReplayVersions:
             [(base - 20000, 1)],
         )
 
-        self._restart_and_check_replay(db, stream, require_span=True)
+        self._restart_and_check_replay(db, stream, require_skip=True)
 
         for second in (1, 25, 41, 61):
             tdSql.execute(
@@ -677,7 +684,7 @@ class TestStreamRestartReplayVersions:
             [(fill_start + 10000, 1)],
         )
 
-        self._restart_and_check_replay(db, stream, require_span=True)
+        self._restart_and_check_replay(db, stream, require_skip=True)
 
         tdSql.execute(f"insert into src_b values({fill_start - 1500}, 1)")
         tdSql.execute(f"insert into src_b values({fill_start + 1100}, 2)")
@@ -689,11 +696,13 @@ class TestStreamRestartReplayVersions:
         )
         print("fast restart new group fill_history start ......... [ passed ]")
 
-    def test_stream_restart_replay_interval(self):
-        """Restart an interval stream with bounded replay enabled.
 
-        1. Enable streamRestartReplayVersions and advance more WAL versions than the lookback.
-        2. Restart taosd, verify the bounded replay log, and check multiple post-restart windows by value.
+class TestStreamRestartReplaySeconds(_StreamRestartReplayTestBase):
+    def test_stream_restart_replay_interval(self):
+        """Restart an interval stream with time-bounded replay enabled.
+
+        1. Enable streamRestartReplaySeconds and advance WAL over several seconds.
+        2. Restart taosd, verify the time-bounded replay log, and check post-restart windows by value.
 
         Catalog:
             - Streams:Options
@@ -713,7 +722,7 @@ class TestStreamRestartReplayVersions:
     def test_stream_restart_replay_fill_history(self):
         """Restart a completed FILL_HISTORY stream with bounded replay enabled.
 
-        1. Complete historical backfill, then advance realtime WAL versions.
+        1. Complete historical backfill, then advance realtime WAL writes.
         2. Restart taosd and verify bounded replay and multiple exact post-restart windows.
 
         Catalog:
@@ -734,7 +743,7 @@ class TestStreamRestartReplayVersions:
     def test_stream_restart_replay_true_for_history(self):
         """Restart a completed TRUE_FOR plus FILL_HISTORY stream with bounded replay.
 
-        1. Complete a TRUE_FOR historical state window and advance realtime WAL versions.
+        1. Complete a TRUE_FOR historical state window and advance realtime WAL writes.
         2. Restart taosd and confirm reopened TRUE_FOR state windows close with exact counts.
 
         Catalog:
@@ -796,7 +805,7 @@ class TestStreamRestartReplayVersions:
     def test_stream_restart_replay_nested(self):
         """Continue nested window processing after bounded replay restart.
 
-        1. Advance WAL versions on a nested state and count window stream.
+        1. Advance WAL writes on a nested state and count window stream.
         2. Restart taosd with bounded replay and verify exact post-restart leaf windows.
 
         Catalog:
@@ -816,7 +825,7 @@ class TestStreamRestartReplayVersions:
     def test_stream_restart_replay_time_align(self):
         """Continue TIME_ALIGN processing after bounded replay restart.
 
-        1. Advance WAL versions through a TIME_ALIGN count stream.
+        1. Advance WAL writes through a TIME_ALIGN count stream.
         2. Restart taosd with bounded replay and verify exact post-restart aligned windows.
 
         Catalog:
@@ -895,3 +904,133 @@ class TestStreamRestartReplayVersions:
             - 2026-12-22 Codex Added explicit fill-history start new-group coverage
         """
         self.do_fast_restart_new_group_fill_start()
+
+
+class TestStreamRestartReplayRecentTail(_StreamRestartReplayTestBase):
+    def test_stream_restart_replay_recent_tail(self):
+        """Verify a bounded recent WAL suffix is retained and still applies to task restarts.
+
+        1. Write old rows, age them beyond the configured lookback, then write
+           recent rows whose WAL ingest time remains inside the window.
+        2. Restart taosd and verify the same Reader resolves
+           ``startVer < replayStartVer < savedVer``.
+        3. Close the rebuilt window, restart only the stream task, and verify the
+           configured lookback is applied again and the open window is rebuilt
+           from WAL before consuming post-checkpoint data.
+
+        Catalog:
+            - Streams:Options
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-23 Codex Added non-empty suffix and task-restart coverage
+        """
+        db = "stream_replay_recent_tail"
+        stream = "s_recent_tail"
+        out = "out_recent_tail"
+        base = 1750000000000
+        self._prepare_db(db)
+        tdSql.execute("create table src(ts timestamp, v int)")
+        tdSql.execute(
+            f"create stream {stream} interval(10s) sliding(10s) from src "
+            f"into {out} (ts, cnt, total) as "
+            "select _twstart, count(*), sum(v) from %%trows"
+        )
+        tdStream.checkStreamStatus(stream)
+
+        # Seed WAL before the configured lookback and close its first window.
+        for ts, value in ((base, 1), (base + 500, 2), (base + 10000, 3)):
+            tdSql.execute(f"insert into src values({ts}, {value})")
+        self._wait_output(
+            f"select cast(ts as bigint), cast(cnt as bigint), cast(total as bigint) "
+            f"from {out} where ts={base}",
+            [(base, 2, 3)],
+        )
+        time.sleep(self.LOOKBACK_SECONDS + 3)
+
+        # These rows close the first window and advance the checkpoint.
+        tdSql.execute(f"insert into src values({base + 100000}, 10)")
+        tdSql.execute(f"insert into src values({base + 100500}, 20)")
+        tdSql.execute(f"insert into src values({base + 102000}, 30)")
+        tdSql.execute(f"insert into src values({base + 110000}, 40)")
+        self._wait_output(
+            f"select cast(ts as bigint), cast(cnt as bigint), cast(total as bigint) "
+            f"from {out} where ts={base + 100000}",
+            [(base + 100000, 3, 60)],
+        )
+
+        matches = self._restart_and_check_replay(db, stream, require_skip=True, settle_seconds=3)
+        assert matches, "expected a restart replay log after taosd restart"
+        for start_ver, saved_ver, replay_start, lookback, fast_restart in matches:
+            assert lookback == self.LOOKBACK_SECONDS, matches
+            assert fast_restart == 1, matches
+            assert start_ver < replay_start < saved_ver, matches
+        first_saved_ver = max(match[1] for match in matches)
+
+        # The recent window survived the restart and remains queryable.
+        self._wait_output(
+            f"select cast(ts as bigint), cast(cnt as bigint), cast(total as bigint) "
+            f"from {out} where ts={base + 100000}",
+            [(base + 100000, 3, 60)],
+        )
+
+        # Row 110000 was open before the first restart. Closing it after the
+        # restart must retain that row together with new input.
+        tdSql.execute(f"insert into src values({base + 111000}, 50)")
+        tdSql.execute(f"insert into src values({base + 120000}, 60)")
+        self._wait_output(
+            f"select cast(ts as bigint), cast(cnt as bigint), cast(total as bigint) "
+            f"from {out} where ts={base + 110000}",
+            [(base + 110000, 2, 90)],
+        )
+
+        # Restart only the stream task (without restarting taosd) after the new
+        # checkpoint. The stream-scoped configuration must still cap this replay.
+        query_id, stream_id = self._stream_identity(db, stream)
+        log_dir = os.path.join(tdDnodes.getDnodeDir(1), "log")
+        logs = LogReader([os.path.join(log_dir, "taosdlog.*")])
+        time.sleep(1)
+        tdSql.execute(f"stop stream {db}.{stream}")
+        tdStream.waitStreamStatus(db, stream, "Stopped")
+        tdSql.checkResultsByFunc(
+            sql="select count(*) from information_schema.ins_stream_tasks "
+            f"where stream_id='{query_id}' and type in ('Reader', 'Trigger')",
+            func=lambda: tdSql.queryResult == [(0,)],
+            retry=60,
+        )
+        tdSql.execute(f"start stream {db}.{stream}")
+        tdStream.waitStreamStatus(db, stream, "Running")
+
+        task_matches = self._wait_replay_log(
+            logs, stream_id, min_saved_ver=first_saved_ver + 1
+        )
+        assert task_matches, "expected a restart replay log after stream task restart"
+        for start_ver, saved_ver, replay_start, lookback, fast_restart in task_matches:
+            assert lookback == self.LOOKBACK_SECONDS, task_matches
+            assert fast_restart == 1, task_matches
+            assert start_ver < replay_start < saved_ver, task_matches
+
+        # Row 120000 was open before the stream-only restart. Replaying the
+        # retained suffix must preserve it when row 121000 is appended and row
+        # 130000 closes the window.
+        tdSql.execute(f"insert into src values({base + 121000}, 70)")
+        tdSql.execute(f"insert into src values({base + 130000}, 80)")
+        self._wait_output(
+            f"select cast(ts as bigint), cast(cnt as bigint), cast(total as bigint) "
+            f"from {out} where ts={base + 120000}",
+            [(base + 120000, 2, 130)],
+        )
+
+        # Continue consuming input after the rebuilt window.
+        tdSql.execute(f"insert into src values({base + 140000}, 90)")
+        self._wait_output(
+            f"select cast(ts as bigint), cast(cnt as bigint), cast(total as bigint) "
+            f"from {out} where ts={base + 130000}",
+            [(base + 130000, 1, 80)],
+        )
+        print("fast restart recent WAL suffix and task restart ......... [ passed ]")
