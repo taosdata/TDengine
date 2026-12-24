@@ -581,6 +581,7 @@ static int32_t tempTableNodeCopy(const STempTableNode* pSrc, STempTableNode* pDs
     if (NULL == pDst->pAlignCols) return terrno;
   }
   COPY_SCALAR_FIELD(outputRaw);
+  COPY_SCALAR_FIELD(fromVstExpansion);
   return TSDB_CODE_SUCCESS;
 }
 

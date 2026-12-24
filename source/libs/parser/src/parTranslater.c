@@ -3096,18 +3096,29 @@ static const SSchema* findRealAlignSchema(const SRealTableNode* pTable, col_id_t
   return NULL;
 }
 
+// Raw output is restricted to the sources named by the complete column list.
+static bool timeAlignHasSource(const SArray* pAlignCols, const char* pName) {
+  for (int32_t i = 0; i < taosArrayGetSize(pAlignCols); ++i) {
+    const SAlignOutCol* pOut = taosArrayGet(pAlignCols, i);
+    if (0 == strcasecmp(pOut->srcName, pName)) return true;
+  }
+  return false;
+}
+
 static int32_t createColumnsByRealTimeAlignTable(STranslateContext* pCxt, const SRealTableNode* pTable, bool igTags,
                                                  SNodeList* pList) {
   int32_t           code = TSDB_CODE_SUCCESS;
+  // Retain column ownership until append succeeds; the common error path frees untransferred nodes.
   SColumnNode*      pCol = NULL;
   const STableMeta* pMeta = pTable->pMeta;
 
   // External table without a remote primary key: view-like output.  There is
-  // no forced primary timestamp column; output_raw=TRUE exposes the input
-  // columns in schema order, followed by the aligned columns.
+  // no forced primary timestamp column; output_raw=TRUE exposes referenced
+  // input columns in schema order, followed by the aligned columns.
   if (pTable->timeAlignRowOrder) {
     if (pTable->outputRaw) {
       for (int32_t i = 0; i < pMeta->tableInfo.numOfColumns; ++i) {
+        if (!timeAlignHasSource(pTable->pAlignCols, pMeta->schema[i].name)) continue;
         const SSchemaExt* pExt = (pMeta->schemaExt != NULL) ? &pMeta->schemaExt[i] : NULL;
         PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
         setColumnInfoBySchema(pTable, &pMeta->schema[i], -1, pCol, pExt);
@@ -3116,7 +3127,7 @@ static int32_t createColumnsByRealTimeAlignTable(STranslateContext* pCxt, const 
         pCol->isPk = false;
         pCol->tableHasPk = false;
         pCol->numOfPKs = 0;
-        PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+        PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
         pCol = NULL;
       }
     }
@@ -3143,7 +3154,7 @@ static int32_t createColumnsByRealTimeAlignTable(STranslateContext* pCxt, const 
       pCol->isAlignOut = true;
       pCol->alignMethod = pOut->method;
       setTimeAlignOutSpan(pCol, pOut);
-      PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+      PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
       pCol = NULL;
     }
     return code;
@@ -3158,17 +3169,18 @@ static int32_t createColumnsByRealTimeAlignTable(STranslateContext* pCxt, const 
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
   setColumnInfoBySchema(pTable, pPrimTs, -1, pCol, NULL);
   setColumnPrimTs(pCxt, pCol, &pTable->table);
-  PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+  PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
   pCol = NULL;
 
   // 2. raw data columns
   if (pTable->outputRaw) {
     for (int32_t i = 0; i < pMeta->tableInfo.numOfColumns; ++i) {
       if (timeAlignIsPrimTsSchema(&pMeta->schema[i])) continue;
+      if (!timeAlignHasSource(pTable->pAlignCols, pMeta->schema[i].name)) continue;
       const SSchemaExt* pExt = (pMeta->schemaExt != NULL) ? &pMeta->schemaExt[i] : NULL;
       PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
       setColumnInfoBySchema(pTable, &pMeta->schema[i], -1, pCol, pExt);
-      PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+      PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
       pCol = NULL;
     }
   }
@@ -3192,7 +3204,7 @@ static int32_t createColumnsByRealTimeAlignTable(STranslateContext* pCxt, const 
     pCol->isAlignOut = true;
     pCol->alignMethod = pOut->method;
     setTimeAlignOutSpan(pCol, pOut);
-    PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+    PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
     pCol = NULL;
   }
 
@@ -3202,7 +3214,7 @@ static int32_t createColumnsByRealTimeAlignTable(STranslateContext* pCxt, const 
          i < pMeta->tableInfo.numOfColumns + pMeta->tableInfo.numOfTags; ++i) {
       PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
       setColumnInfoBySchema(pTable, &pMeta->schema[i], i - pMeta->tableInfo.numOfColumns, pCol, NULL);
-      PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+      PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
       pCol = NULL;
     }
   }
@@ -3334,6 +3346,7 @@ static int32_t createColumnsByTimeAlignTable(STranslateContext* pCxt, const STab
   int32_t                  lino = 0;
   const SVirtualTableNode* pVTable = (const SVirtualTableNode*)pTable;
   const STableMeta*        pMeta = pVTable->pMeta;
+  // Retain column ownership until append succeeds; the common error path frees untransferred nodes.
   SColumnNode*             pCol = NULL;
   SHashObj*                pColRefMap = NULL;
 
@@ -3359,15 +3372,16 @@ static int32_t createColumnsByTimeAlignTable(STranslateContext* pCxt, const STab
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
   setVtbColumnInfoBySchema(pVTable, pMeta->schema, -1, pColRefMap, pCol);
   setColumnPrimTs(pCxt, pCol, pTable);
-  PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+  PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
   pCol = NULL;
 
   // 2. raw data columns
   if (pVTable->outputRaw) {
     for (int32_t i = 1; i < pMeta->tableInfo.numOfColumns; ++i) {
+      if (!timeAlignHasSource(pVTable->pAlignCols, pMeta->schema[i].name)) continue;
       PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
       setVtbColumnInfoBySchema(pVTable, pMeta->schema + i, -1, pColRefMap, pCol);
-      PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+      PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
       pCol = NULL;
     }
   }
@@ -3392,7 +3406,7 @@ static int32_t createColumnsByTimeAlignTable(STranslateContext* pCxt, const STab
     tstrncpy(pCol->node.userAlias, pOut->outName, sizeof(pCol->node.userAlias));
     pCol->hasRef = false;
     pCol->isAlignOut = true;
-    PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+    PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
     pCol = NULL;
   }
 
@@ -3402,7 +3416,7 @@ static int32_t createColumnsByTimeAlignTable(STranslateContext* pCxt, const STab
          i < pMeta->tableInfo.numOfColumns + pMeta->tableInfo.numOfTags; ++i) {
       PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
       setVtbColumnInfoBySchema(pVTable, pMeta->schema + i, i - pMeta->tableInfo.numOfColumns, pColRefMap, pCol);
-      PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+      PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
       pCol = NULL;
     }
   }
@@ -3678,15 +3692,15 @@ static int32_t findAndSetRealTableColumn(STranslateContext* pCxt, SColumnNode** 
       if (invisibleColumn(pCxt->pParseCxt->enableSysInfo, pMeta->tableType, pMeta->schema[i].flags)) {
         return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_COL_PERMISSION_DENIED, pCol->colName);
       }
-      // TIME_ALIGN output_raw=FALSE exposes only ts + the aligned columns (and
-      // tags for filtering).  Row-order input has no forced ts, so every data
-      // column outside the alignment is rejected.  A data column must not fall
-      // back to the unaligned source value.
+      // Only referenced source columns are visible as raw output. Tags remain
+      // available for filtering, and table input always exposes its primary ts.
+      // An unexposed column must not fall back to its unaligned source value.
       bool rawNotExposed =
           pRealTable->timeAlignRowOrder
               ? (i < pMeta->tableInfo.numOfColumns)
               : (i < pMeta->tableInfo.numOfColumns && !timeAlignIsPrimTsSchema(&pMeta->schema[i]));
-      if (pRealTable->pAlignCols != NULL && !pRealTable->outputRaw && rawNotExposed) {
+      if (pRealTable->pAlignCols != NULL && rawNotExposed &&
+          (!pRealTable->outputRaw || !timeAlignHasSource(pRealTable->pAlignCols, pMeta->schema[i].name))) {
         return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN, pCol->colName);
       }
       SSchemaExt* pSchemaExt =
@@ -3710,6 +3724,12 @@ static int32_t findAndSetRealTableColumn(STranslateContext* pCxt, SColumnNode** 
       pCxt->skipCheck = true;
       ((SSelectStmt*)pCxt->pCurrStmt)->mixSysTableAndActualTable = true;
     }
+  }
+
+  // All TIME_ALIGN output sources have already been resolved while building
+  // the column list. Metadata refresh must not expose additional raw columns.
+  if (!*pFound && pRealTable->pAlignCols != NULL) {
+    return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN, pCol->colName);
   }
 
 #ifdef TD_ENTERPRISE
@@ -3964,13 +3984,16 @@ static int32_t findAndSetTempTableColumn(STranslateContext* pCxt, SColumnNode** 
     }
   }
   if (pFoundExpr) {
-    // TIME_ALIGN on a view has no primary timestamp column: with
-    // output_raw=FALSE only the aligned columns are exposed; tag columns stay
+    // TIME_ALIGN on a view has no primary timestamp column.
+    // Raw output exposes only referenced sources; tag columns stay
     // available for grouping and filtering, matching the direct super-table
     // rules.  Every other view column must be named by a column definition.
     bool foundIsTag = QUERY_NODE_COLUMN == nodeType((SNode*)pFoundExpr) &&
                       COLUMN_TYPE_TAG == ((SColumnNode*)pFoundExpr)->colType;
-    if (pTempTable->pAlignCols != NULL && !pTempTable->outputRaw && !foundIsTag) {
+    // A parent virtual table expanded into a temp table retains its primary timestamp.
+    bool foundIsPrimary = pTempTable->fromVstExpansion && isPrimaryKeyImpl((SNode*)pFoundExpr);
+    if (pTempTable->pAlignCols != NULL && !foundIsTag && !foundIsPrimary &&
+        (!pTempTable->outputRaw || !timeAlignHasSource(pTempTable->pAlignCols, pFoundExpr->aliasName))) {
       return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN, pCol->colName);
     }
     code = setColumnInfoByExpr(pTempTable, pFoundExpr, pColRef, SQL_CLAUSE_FROM != pCxt->currClause);
@@ -4024,12 +4047,10 @@ static int32_t findAndSetVirtualTableColumn(STranslateContext* pCxt, SColumnNode
   int32_t nums = pMeta->tableInfo.numOfTags + pMeta->tableInfo.numOfColumns;
   for (int32_t i = 0; i < nums; ++i) {
     if (0 == strcmp(pCol->colName, pMeta->schema[i].name)) {
-      // TIME_ALIGN output_raw=FALSE exposes only ts + the aligned columns (and
-      // tags for reference/filtering).  A data column that is not part of the
-      // output must not silently fall back to the source column -- that would
-      // make e.g. PARTITION BY/sum() read unaligned values.
-      if (pVTable->pAlignCols != NULL && !pVTable->outputRaw && i > 0 &&
-          i < pMeta->tableInfo.numOfColumns) {
+      // Raw output exposes only referenced source columns. Other data columns
+      // must not silently fall back to their unaligned source values.
+      if (pVTable->pAlignCols != NULL && i > 0 && i < pMeta->tableInfo.numOfColumns &&
+          (!pVTable->outputRaw || !timeAlignHasSource(pVTable->pAlignCols, pMeta->schema[i].name))) {
         return generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN, pCol->colName);
       }
       setVtbColumnInfoBySchema((SVirtualTableNode*)pTable, pMeta->schema + i, (i - pMeta->tableInfo.numOfColumns), NULL,
@@ -12080,6 +12101,7 @@ static int32_t rewriteNonLeafVstQuery(STranslateContext* pCxt, SNode** pTable, S
       return code;
     }
     pTempTable->pSubquery = pSubquery;
+    pTempTable->fromVstExpansion = true;
     tstrncpy(pTempTable->table.tableAlias, pRealTable->table.tableAlias, sizeof(pTempTable->table.tableAlias));
     tstrncpy(pTempTable->table.dbName, pRealTable->table.dbName, sizeof(pTempTable->table.dbName));
     // The subquery's stmtName becomes the tableAlias of its output columns (see createColumnByExpr).
@@ -12114,6 +12136,7 @@ static int32_t rewriteNonLeafVstQuery(STranslateContext* pCxt, SNode** pTable, S
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_TEMP_TABLE, (SNode**)&pTempTable));
   pTempTable->pSubquery = pSetOp;
   pSetOp = NULL;
+  pTempTable->fromVstExpansion = true;
   tstrncpy(pTempTable->table.tableAlias, pRealTable->table.tableAlias, sizeof(pTempTable->table.tableAlias));
   tstrncpy(pTempTable->table.dbName, pRealTable->table.dbName, sizeof(pTempTable->table.dbName));
   // The set operator's stmtName becomes the tableAlias of the union's output columns; the outer
@@ -15641,13 +15664,6 @@ static bool timeAlignOutNameExists(const SArray* pCols, const char* name) {
   return false;
 }
 
-static bool timeAlignNameIsDataCol(const STableMeta* pMeta, const char* name) {
-  for (int32_t i = 0; i < pMeta->tableInfo.numOfColumns; ++i) {
-    if (0 == strcasecmp(pMeta->schema[i].name, name)) return true;
-  }
-  return false;
-}
-
 static bool timeAlignNameIsTag(const STableMeta* pMeta, const char* name) {
   for (int32_t i = pMeta->tableInfo.numOfColumns;
        i < pMeta->tableInfo.numOfColumns + pMeta->tableInfo.numOfTags; ++i) {
@@ -15656,8 +15672,47 @@ static bool timeAlignNameIsTag(const STableMeta* pMeta, const char* name) {
   return false;
 }
 
+// Validate against the final set of raw columns, independent of rule order.
+static int32_t checkTimeAlignRawNames(STranslateContext* pCxt, const SArray* pAlignCols, bool outputRaw) {
+  if (!outputRaw) return TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < taosArrayGetSize(pAlignCols); ++i) {
+    const SAlignOutCol* pOut = taosArrayGet(pAlignCols, i);
+    if (timeAlignHasSource(pAlignCols, pOut->outName)) {
+      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_DUPLICATED_COLUMN,
+                                     "TIME_ALIGN: output column '%s' conflicts with an original column", pOut->outName);
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// The expanded parent virtual table retains its primary timestamp and tag names.
+// Aligned output names must not shadow them, regardless of output_raw.
+static int32_t checkTimeAlignInheritedNames(STranslateContext* pCxt, SNodeList* pProjectList,
+                                            const SArray* pAlignCols) {
+  for (int32_t i = 0; i < taosArrayGetSize(pAlignCols); ++i) {
+    const SAlignOutCol* pOut = taosArrayGet(pAlignCols, i);
+    SNode*              pNode = NULL;
+    FOREACH(pNode, pProjectList) {
+      const SExprNode* pExpr = (const SExprNode*)pNode;
+      if (isPrimaryKeyImpl(pNode)) {
+        if (0 == strcasecmp(pExpr->aliasName, pOut->outName)) {
+          return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_DUPLICATED_COLUMN,
+                                         "TIME_ALIGN: output column '%s' conflicts with the primary timestamp column",
+                                         pOut->outName);
+        }
+      } else if (QUERY_NODE_COLUMN == nodeType(pNode) && COLUMN_TYPE_TAG == ((const SColumnNode*)pNode)->colType) {
+        if (0 == strcasecmp(pExpr->aliasName, pOut->outName)) {
+          return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_DUPLICATED_COLUMN,
+                                         "TIME_ALIGN: output column '%s' conflicts with a tag column", pOut->outName);
+        }
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t appendTimeAlignCol(STranslateContext* pCxt, const STableMeta* pMeta, SArray* pAlignCols,
-                                  bool outputRaw, bool rowOrder, const SSchema* pSchema, const char* suffix,
+                                  bool rowOrder, const SSchema* pSchema, const char* suffix,
                                   const STimeAlignMethod* pMethod) {
   char          outName[TSDB_COL_NAME_LEN];
   int32_t       n = snprintf(outName, sizeof(outName), "%s%s", pSchema->name, suffix);
@@ -15669,23 +15724,12 @@ static int32_t appendTimeAlignCol(STranslateContext* pCxt, const STableMeta* pMe
     return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_DUPLICATED_COLUMN,
                                    "TIME_ALIGN: duplicate output column '%s'", outName);
   }
-  // FS 4.4.3: the final aligned name must not collide with any tag, with a
-  // raw data column when raw output is requested, or with the always-output
-  // primary timestamp column.  Row-order input has no forced timestamp and
-  // follows the view rules: only raw output columns can collide.
-  if (rowOrder) {
-    if (outputRaw && timeAlignNameIsDataCol(pMeta, outName)) {
-      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_DUPLICATED_COLUMN,
-                                     "TIME_ALIGN: output column '%s' conflicts with an original column", outName);
-    }
-  } else {
+  // Tags and the primary timestamp remain reserved for table input.
+  // Raw-column conflicts are checked after the complete column list is built.
+  if (!rowOrder) {
     if (timeAlignNameIsTag(pMeta, outName)) {
       return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_DUPLICATED_COLUMN,
                                      "TIME_ALIGN: output column '%s' conflicts with a tag column", outName);
-    }
-    if (outputRaw && timeAlignNameIsDataCol(pMeta, outName)) {
-      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_DUPLICATED_COLUMN,
-                                     "TIME_ALIGN: output column '%s' conflicts with an original column", outName);
     }
     const SSchema* pPrimTs = findTimeAlignPrimTs(pMeta);
     if (pPrimTs != NULL && 0 == strcasecmp(pPrimTs->name, outName)) {
@@ -15791,7 +15835,7 @@ static int32_t buildTimeAlignCols(STranslateContext* pCxt, const STableMeta* pMe
     if (0 == strcmp(colName, "*")) {
       for (int32_t i = 0; i < pMeta->tableInfo.numOfColumns; ++i) {
         if (!rowOrder && timeAlignIsPrimTsSchema(&pMeta->schema[i])) continue;
-        PAR_ERR_JRET(appendTimeAlignCol(pCxt, pMeta, *ppAlignCols, *pOutputRaw, rowOrder, &pMeta->schema[i], suffix,
+        PAR_ERR_JRET(appendTimeAlignCol(pCxt, pMeta, *ppAlignCols, rowOrder, &pMeta->schema[i], suffix,
                                         &alignMethod));
       }
     } else {
@@ -15826,7 +15870,7 @@ static int32_t buildTimeAlignCols(STranslateContext* pCxt, const STableMeta* pMe
         return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN,
                                        "TIME_ALIGN: column '%s' does not exist", colName);
       }
-      PAR_ERR_JRET(appendTimeAlignCol(pCxt, pMeta, *ppAlignCols, *pOutputRaw, rowOrder, pSchema, suffix,
+      PAR_ERR_JRET(appendTimeAlignCol(pCxt, pMeta, *ppAlignCols, rowOrder, pSchema, suffix,
                                       &alignMethod));
     }
 
@@ -15837,7 +15881,7 @@ static int32_t buildTimeAlignCols(STranslateContext* pCxt, const STableMeta* pMe
     return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
                                    "TIME_ALIGN: column list is empty");
   }
-  return TSDB_CODE_SUCCESS;
+  return checkTimeAlignRawNames(pCxt, *ppAlignCols, *pOutputRaw);
 
 _return:
   return code;
@@ -15852,12 +15896,8 @@ static SExprNode* findTempAlignProjection(SNodeList* pProjectList, const char* n
   return NULL;
 }
 
-static bool tempAlignOutNameIsProjection(SNodeList* pProjectList, const char* name) {
-  return findTempAlignProjection(pProjectList, name) != NULL;
-}
-
-static int32_t appendTempTimeAlignCol(STranslateContext* pCxt, SNodeList* pProjectList, SArray* pAlignCols,
-                                      bool outputRaw, SExprNode* pSrc, int32_t srcIdx, const char* suffix,
+static int32_t appendTempTimeAlignCol(STranslateContext* pCxt, SArray* pAlignCols,
+                                      SExprNode* pSrc, int32_t srcIdx, const char* suffix,
                                       const STimeAlignMethod* pMethod) {
   char    outName[TSDB_COL_NAME_LEN];
   int32_t n = snprintf(outName, sizeof(outName), "%s%s", pSrc->aliasName, suffix);
@@ -15868,10 +15908,6 @@ static int32_t appendTempTimeAlignCol(STranslateContext* pCxt, SNodeList* pProje
   if (timeAlignOutNameExists(pAlignCols, outName)) {
     return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_DUPLICATED_COLUMN,
                                    "TIME_ALIGN: duplicate output column '%s'", outName);
-  }
-  if (outputRaw && tempAlignOutNameIsProjection(pProjectList, outName)) {
-    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_DUPLICATED_COLUMN,
-                                   "TIME_ALIGN: output column '%s' conflicts with an original column", outName);
   }
   SAlignOutCol col = {0};
   col.srcColId = srcIdx + 1;
@@ -15890,7 +15926,8 @@ static int32_t appendTempTimeAlignCol(STranslateContext* pCxt, SNodeList* pProje
 }
 
 static int32_t buildTimeAlignColsForTempTable(STranslateContext* pCxt, SNodeList* pProjectList, SArray** ppAlignCols,
-                                              bool* pOutputRaw, bool outputRaw, const char* pColumnList) {
+                                              bool* pOutputRaw, bool outputRaw, const char* pColumnList,
+                                              bool inheritedInput) {
   int32_t code = TSDB_CODE_SUCCESS;
   if (pColumnList != NULL && pColumnList[0] == '\0') {
     return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
@@ -15968,8 +16005,17 @@ static int32_t buildTimeAlignColsForTempTable(STranslateContext* pCxt, SNodeList
       SNode*  pNode = NULL;
       FOREACH(pNode, pProjectList) {
         SExprNode* pExpr = (SExprNode*)pNode;
-        PAR_ERR_JRET(appendTempTimeAlignCol(pCxt, pProjectList, *ppAlignCols, *pOutputRaw, pExpr, idx, suffix,
-                                            &alignMethod));
+        // A view expands every output column. The expanded parent virtual table
+        // expands only its data columns, matching the table input rules; its
+        // primary timestamp and tags stay reserved for explicit output names.
+        bool inheritedMetadata =
+            inheritedInput &&
+            (isPrimaryKeyImpl(pNode) ||
+             (QUERY_NODE_COLUMN == nodeType(pNode) && COLUMN_TYPE_TAG == ((SColumnNode*)pNode)->colType));
+        if (!inheritedMetadata) {
+          PAR_ERR_JRET(appendTempTimeAlignCol(pCxt, *ppAlignCols, pExpr, idx, suffix,
+                                              &alignMethod));
+        }
         ++idx;
       }
     } else {
@@ -15988,7 +16034,7 @@ static int32_t buildTimeAlignColsForTempTable(STranslateContext* pCxt, SNodeList
         return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_INVALID_COLUMN,
                                        "TIME_ALIGN: column '%s' does not exist", colName);
       }
-      PAR_ERR_JRET(appendTempTimeAlignCol(pCxt, pProjectList, *ppAlignCols, *pOutputRaw, pSrc, idx, suffix,
+      PAR_ERR_JRET(appendTempTimeAlignCol(pCxt, *ppAlignCols, pSrc, idx, suffix,
                                           &alignMethod));
     }
 
@@ -15999,7 +16045,10 @@ static int32_t buildTimeAlignColsForTempTable(STranslateContext* pCxt, SNodeList
     return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
                                    "TIME_ALIGN: column list is empty");
   }
-  return TSDB_CODE_SUCCESS;
+  if (inheritedInput) {
+    PAR_ERR_RET(checkTimeAlignInheritedNames(pCxt, pProjectList, *ppAlignCols));
+  }
+  return checkTimeAlignRawNames(pCxt, *ppAlignCols, *pOutputRaw);
 
 _return:
   return code;
@@ -16008,22 +16057,26 @@ _return:
 static int32_t createColumnsByTempTimeAlignTable(STranslateContext* pCxt, const STempTableNode* pTable,
                                                  SNodeList* pList) {
   int32_t    code = TSDB_CODE_SUCCESS;
+  // Retain column ownership until append succeeds; the common error path frees untransferred nodes.
   SColumnNode* pCol = NULL;
   SNodeList* pProjectList = getProjectList(pTable->pSubquery);
 
-  // Views follow output order: there is no primary timestamp column and no
-  // forced ts output.  output_raw=TRUE exposes the view's output columns in
-  // view order, followed by the aligned columns.
-  if (pTable->outputRaw) {
-    SNode* pNode = NULL;
-    FOREACH(pNode, pProjectList) {
-      SExprNode* pExpr = (SExprNode*)pNode;
-      PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
-      PAR_ERR_JRET(setColumnInfoByExpr((STempTableNode*)pTable, pExpr, &pCol, true));
-      pCol->projRefIdx = pExpr->projIdx;
-      PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
-      pCol = NULL;
-    }
+  // Views have no forced timestamp. An internally expanded parent virtual
+  // table retains its primary timestamp.
+  bool inheritedInput = pTable->fromVstExpansion;
+  SNode* pNode = NULL;
+  FOREACH(pNode, pProjectList) {
+    SExprNode* pExpr = (SExprNode*)pNode;
+    bool primary = inheritedInput && isPrimaryKeyImpl(pNode);
+    bool tag = inheritedInput && QUERY_NODE_COLUMN == nodeType(pNode) &&
+               COLUMN_TYPE_TAG == ((SColumnNode*)pNode)->colType;
+    if (tag) continue;
+    if (!primary && (!pTable->outputRaw || !timeAlignHasSource(pTable->pAlignCols, pExpr->aliasName))) continue;
+    PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
+    PAR_ERR_JRET(setColumnInfoByExpr((STempTableNode*)pTable, pExpr, &pCol, true));
+    pCol->projRefIdx = pExpr->projIdx;
+    PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
+    pCol = NULL;
   }
 
   for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pTable->pAlignCols); ++i) {
@@ -16045,8 +16098,21 @@ static int32_t createColumnsByTempTimeAlignTable(STranslateContext* pCxt, const 
     pCol->numOfPKs = 0;
     pCol->alignMethod = pOut->method;
     setTimeAlignOutSpan(pCol, pOut);
-    PAR_ERR_JRET(nodesListStrictAppend(pList, (SNode*)pCol));
+    PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
     pCol = NULL;
+  }
+  // Keep inherited table order: primary key, referenced raw columns, aligned columns, tags.
+  if (inheritedInput && pTable->outputRaw) {
+    FOREACH(pNode, pProjectList) {
+      if (QUERY_NODE_COLUMN != nodeType(pNode) ||
+          COLUMN_TYPE_TAG != ((SColumnNode*)pNode)->colType) continue;
+      SExprNode* pExpr = (SExprNode*)pNode;
+      PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol));
+      PAR_ERR_JRET(setColumnInfoByExpr((STempTableNode*)pTable, pExpr, &pCol, true));
+      pCol->projRefIdx = pExpr->projIdx;
+      PAR_ERR_JRET(nodesListAppend(pList, (SNode*)pCol));
+      pCol = NULL;
+    }
   }
   return code;
 
@@ -16172,13 +16238,11 @@ static int32_t widenStreamTimeAlignColumns(STranslateContext* pCxt, SRealTableNo
     if (!IS_VAR_DATA_TYPE(col->type)) continue;
     if (!index) {
       PAR_ERR_JRET(buildColRefIndex(meta, NULL, &index, &maxId));
-      if (!table->outputRaw) {
-        used = taosMemoryCalloc(maxId + 1, sizeof(*used));
-        if (!used) PAR_ERR_JRET(terrno);
-        for (int32_t j = 0; j < taosArrayGetSize(table->pAlignCols); ++j) {
-          const SAlignOutCol* rule = taosArrayGet(table->pAlignCols, j);
-          if (rule->srcColId > 0 && rule->srcColId <= maxId) used[rule->srcColId] = true;
-        }
+      used = taosMemoryCalloc(maxId + 1, sizeof(*used));
+      if (!used) PAR_ERR_JRET(terrno);
+      for (int32_t j = 0; j < taosArrayGetSize(table->pAlignCols); ++j) {
+        const SAlignOutCol* rule = taosArrayGet(table->pAlignCols, j);
+        if (rule->srcColId > 0 && rule->srcColId <= maxId) used[rule->srcColId] = true;
       }
       sources = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
       if (!sources) PAR_ERR_JRET(terrno);
@@ -16276,7 +16340,7 @@ static int32_t translateTimeAlignTable(STranslateContext* pCxt, SNode** pTable, 
                                   "TIME_ALIGN: view has no output columns");
     }
     code = buildTimeAlignColsForTempTable(pCxt, pProjectList, &pTempTable->pAlignCols, &pTempTable->outputRaw,
-                                          pAlign->outputRaw, pAlign->columnList);
+                                          pAlign->outputRaw, pAlign->columnList, pTempTable->fromVstExpansion);
     if (TSDB_CODE_SUCCESS == code) {
       // Constant folding prunes unused subquery projections; keep the view's
       // full output so the alignment Projection still sees its timestamp and
@@ -22613,10 +22677,14 @@ static int32_t translateSetOperProject(STranslateContext* pCxt, SSetOperator* pS
     pBaseExpr = (SExprNode*)nodesListGetNode(pBaseProjections, index);
     pBaseExpr->resType = targetType;
     bool allPrimaryTs = isPrimaryKeyImpl((SNode*)pBaseExpr);
+    bool allTags = QUERY_NODE_COLUMN == nodeType((SNode*)pBaseExpr) &&
+                   COLUMN_TYPE_TAG == ((SColumnNode*)pBaseExpr)->colType;
     for (int32_t operand = 1; operand < setOperatorChildCount(pSetOperator); ++operand) {
       SNodeList* pProjections = getProjectList(setOperatorChildAt(pSetOperator, operand));
       SExprNode* pExpr = (SExprNode*)nodesListGetNode(pProjections, index);
       allPrimaryTs = allPrimaryTs && isPrimaryKeyImpl((SNode*)pExpr);
+      allTags = allTags && QUERY_NODE_COLUMN == nodeType((SNode*)pExpr) &&
+                COLUMN_TYPE_TAG == ((SColumnNode*)pExpr)->colType;
       tstrncpy(pExpr->aliasName, pBaseExpr->aliasName, TSDB_COL_NAME_LEN);
       if (!isPrimaryKeyImpl((SNode*)pExpr)) {
         if ('\0' != pBaseExpr->userAlias[0]) {
@@ -22628,6 +22696,9 @@ static int32_t translateSetOperProject(STranslateContext* pCxt, SSetOperator* pS
     }
     SNode* pProj = createSetOperProject(pSetOperator->stmtName, (SNode*)pBaseExpr);
     if (NULL == pProj) return TSDB_CODE_OUT_OF_MEMORY;
+    if (allTags) {
+      ((SColumnNode*)pProj)->colType = COLUMN_TYPE_TAG;
+    }
     int32_t code = nodesListMakeAppend(&pSetOperator->pProjectionList, pProj);
     if (TSDB_CODE_SUCCESS != code) {
       nodesDestroyNode(pProj);
@@ -30976,7 +31047,7 @@ static int32_t createStreamTimeAlignSpec(SSelectStmt* pSelect, SScanPhysiNode* p
                           type);
       if (type->type == TSDB_DATA_TYPE_TIMESTAMP) type->precision = pSpec->precision;
     }
-    if ((pTable->outputRaw || type) && !taosArrayPush(pSpec->pRowsetColIds, &cid)) TAOS_CHECK_EXIT(terrno);
+    if (type && !taosArrayPush(pSpec->pRowsetColIds, &cid)) TAOS_CHECK_EXIT(terrno);
   }
   STableScanPhysiNode* pTableScan = (STableScanPhysiNode*)pScan;
   for (int32_t i = 0; i < taosArrayGetSize(pTable->pAlignCols); ++i) {

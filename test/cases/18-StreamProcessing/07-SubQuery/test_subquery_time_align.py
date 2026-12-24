@@ -353,7 +353,7 @@ class TestSubqueryTimeAlign:
             tdSql.execute(
                 f"create stream {name} interval(10s) from ticks into {name}_out as "
                 "select last_row(ts) as sample_ts, last_row(temp) as raw_temp "
-                f"from table(time_align(table meters, true, 'temp:PREV:_p')){window}"
+                f"from table(time_align(table meters, true, 'temp:PREV:_p;beat:PREV:_raw_beat')){window}"
             )
             self.streams.append(name)
             tdStream.checkStreamStatus(name)
@@ -366,7 +366,7 @@ class TestSubqueryTimeAlign:
             )
 
     def test_calc_projection_preserves_timestamp_sources(self):
-        """Keep timestamps from unprojected rules and raw inputs in aligned calculations.
+        """Keep timestamps from unprojected rules in aligned calculations.
 
         A source with explicit NULL rows contributes two timestamps only when
         included in the row set. Both projected columns retain their own values.
@@ -391,7 +391,7 @@ class TestSubqueryTimeAlign:
         cases = [
             ("only_values", "false", "", 1),
             ("extra_rule", "false", ";pulse:PREV:_p", 3),
-            ("all_raw", "true", "", 3),
+            ("all_raw", "true", "", 1),
         ]
         for name, raw, extra, _ in cases:
             tdSql.execute(
@@ -439,7 +439,7 @@ class TestSubqueryTimeAlign:
             tdSql.execute(
                 f"create stream {name} interval(10s) from pulses into {name}_out as "
                 "select ts, temp_p, press_p, missing_p "
-                f"from table(time_align(table readings, true, 'temp:{temp_rule}:_p;press:PREV(6s):_p;missing:PREV(2s):_p')) "
+                f"from table(time_align(table readings, true, 'temp:{temp_rule}:_p;press:PREV(6s):_p;missing:PREV(2s):_p;pulse:PREV:_raw_pulse')) "
                 f"where ts >= {self.base + 10000} and ts <= {self.base + 19999} "
                 "and (temp_p > 0 or temp_p is null)"
             )
@@ -452,7 +452,7 @@ class TestSubqueryTimeAlign:
         tdSql.execute(f"insert into pressure values ({february}, 6, null) ({february + 1}, 7, null)")
         tdSql.execute(
             "create stream calendar_prev interval(10s) from pulses into calendar_out as "
-            "select ts, temp_p from table(time_align(table readings, true, 'temp:PREV(1n):_p')) "
+            "select ts, temp_p from table(time_align(table readings, true, 'temp:PREV(1n):_p;press:PREV:_raw_press')) "
             f"where ts >= {february} and ts <= {february + 1}"
         )
         self.streams.append("calendar_prev")
@@ -517,7 +517,7 @@ class TestSubqueryTimeAlign:
         tdSql.execute(
             "create stream bounded_or interval(10s) from ticks into bounded_or_out as "
             f"select _twstart as ws, count(*) as n, sum({expr}) as total "
-            f"from table(time_align(table {source}, true, 'temperature:PREV(5s):_p')) "
+            f"from table(time_align(table {source}, true, 'temperature:PREV(5s):_p;heartbeat:PREV:_raw_heartbeat')) "
             f"where {lower}(ts = {first} or ts = {second})"
         )
         self.streams.append("bounded_or")
@@ -600,7 +600,7 @@ class TestSubqueryTimeAlign:
         tdSql.execute(f"insert into pulses values ({first + 2000}, 1) ({second + 1000}, 2)")
         cases = (("dynamic_mixed", "PREV", True), ("dynamic_finite", "PREV(5s)", True), ("dynamic_all", "PREV", False))
         for name, rule, bounded in cases:
-            source = f"table(time_align(table readings, true, 'temp:{rule}:_p;press:PREV(5s):_p'))"
+            source = f"table(time_align(table readings, true, 'temp:{rule}:_p;press:PREV(5s):_p;pulse:PREV:_raw_pulse'))"
             predicate = "where ts >= _twstart and ts < _twstart + 10s" if bounded else ""
             tdSql.execute(f"create stream {name} interval(10s) from ticks into {name}_out as "
                           f"select _twstart as ws, count(*) as n, sum(temp_p) as t, sum(press_p) as p from {source} {predicate}")
@@ -608,7 +608,7 @@ class TestSubqueryTimeAlign:
             tdStream.checkStreamStatus(name)
         tdSql.execute(f"insert into ticks values ({first + 1000}, 1) ({second + 1000}, 2) ({second + 11000}, 3)")
         for name, rule, bounded in cases:
-            source = f"table(time_align(table readings, true, 'temp:{rule}:_p;press:PREV(5s):_p'))"
+            source = f"table(time_align(table readings, true, 'temp:{rule}:_p;press:PREV(5s):_p;pulse:PREV:_raw_pulse'))"
             expected = []
             for start in (first, second):
                 predicate = f"where ts >= {start} and ts < {start + 10000}" if bounded else ""
@@ -689,7 +689,7 @@ class TestSubqueryTimeAlign:
                       "base on align_nonleaf_calc.parent_vst virtual 1")
         tdSql.execute("create vtable leaf_input (temperature from temperatures.v, heartbeat from pulses.v) "
                       "using leaf_vst tags(1, 2)")
-        source = "table(time_align(table parent_vst, true, 'temperature:PREV:_p'))"
+        source = "table(time_align(table parent_vst, true, 'temperature:PREV:_p;heartbeat:PREV:_raw_heartbeat'))"
         self._start("nonleaf_calc", source, "temperature_p")
         tdSql.execute("create stable empty_leaf (ts timestamp, other int) tags(zone int) "
                       "base on align_nonleaf_calc.parent_vst virtual 1")
@@ -732,7 +732,7 @@ class TestSubqueryTimeAlign:
                           f"using leaf_{name} tags(1, 2)")
             tdSql.execute(f"insert into {name}_ticks values ({self.base + 12000}, null)")
             tdSql.execute(f"insert into {name}_reading values ({self.base + 25000}, 90)")
-        source = "table(time_align(table parent_vst, true, 'reading:PREV(1s):_p'))"
+        source = "table(time_align(table parent_vst, true, 'reading:PREV(1s):_p;unused:PREV:_raw_unused'))"
         window = self.base + 10000
         tdSql.query(f"select count(*), count(reading_p), sum(reading_p), count(unused) from {source} "
                     f"where ts >= {window} and ts < {window + 10000}")
@@ -754,8 +754,8 @@ class TestSubqueryTimeAlign:
         """Preserve the row set produced by single and multiple inherited leaf projections.
 
         A NULL heartbeat at second 12 shares a window with a reading at second
-        15. A single leaf projects that heartbeat. The generated UNION prunes
-        the unused column from both its operands before it plans their scans.
+        15. The referenced unused column contributes that heartbeat timestamp,
+        so each leaf emits two rows; the two-leaf streams include both leaves.
 
         Catalog:
             - Streams:Subquery:TimeAlign
@@ -784,15 +784,16 @@ class TestSubqueryTimeAlign:
                 stream = f"{leaf}_{calc}"
                 tdSql.execute(f"create stream {stream} interval(10s) from pulses into out_{stream} as "
                               f"select _twstart as ws, count(*) as n, sum({value}) as total "
-                              "from table(time_align(table parent_vst, true, 'reading:PREV:_p')) "
+                              "from table(time_align(table parent_vst, true, 'reading:PREV:_p;unused:PREV:_raw_unused')) "
                               "where ts >= _twstart and ts <= _twend")
                 self.streams.append(stream)
                 tdStream.checkStreamStatus(stream)
         self._pulses()
-        for stream, total in (("first_filled", 60), ("first_raw", 40), ("second_filled", 80), ("second_raw", 80)):
+        for stream, expected in (("first_filled", (2, 60)), ("first_raw", (2, 40)),
+                                 ("second_filled", (4, 120)), ("second_raw", (4, 80))):
             tdSql.checkResultsByFunc(
                 sql=f"select n, total from out_{stream} where ws = {self.base + 10000}",
-                func=lambda total=total: list(tdSql.queryResult) == [(2, total)],
+                func=lambda expected=expected: list(tdSql.queryResult) == [expected],
                 retry=60,
             )
 
@@ -864,8 +865,8 @@ class TestSubqueryTimeAlign:
     def test_inherited_align_output_shadows_raw_column(self, request):
         """Read the source of a PREV output that shares a hidden column's name.
 
-        The hidden column supplies two timestamps. Its values are required
-        only when another rule or an explicit raw reference consumes them.
+        隐藏列提供两个独立时间点。输出名与该列同名时，不应引入这些时间点；
+        只有 column_list 明确引用它，才使用它的值和时间点。
 
         Catalog:
             - Streams:Subquery:TimeAlign
@@ -889,9 +890,10 @@ class TestSubqueryTimeAlign:
         tdSql.execute(f"insert into temperatures values ({self.base + 15000}, 20)")
         tdSql.execute(f"insert into pulses values ({self.base + 12000}, 901) ({self.base + 13000}, 907)")
         self._log_scan_plans(request)
-        cases = (("aligned", "false", "reading:PREV:_p", "", (4, 65)),
+        cases = (("aligned", "false", "reading:PREV:_p", "", (2, 50)),
+                 ("aligned_raw", "true", "reading:PREV:_p", "", (2, 50)),
                  ("other_rule", "false", "reading:PREV:_p;reading_p:PREV:_f", " where v.reading_p_f > 905", (2, 50)),
-                 ("direct_raw", "true", "reading:PREV:_f", " where v.reading_f > 25", (3, 904)))
+                 ("direct_raw", "true", "reading:PREV:_f;reading_p:PREV:_raw_p", " where v.reading_f > 25", (3, 904)))
         tdSql.execute("create stream count_only interval(10s) from ticks into count_only_out as "
                       "select _twstart as ws, count(*) as n "
                       "from table(time_align(table parent_vst, false, 'reading:PREV:_p')) v")
@@ -910,8 +912,9 @@ class TestSubqueryTimeAlign:
                 func=lambda expected=expected: list(tdSql.queryResult) == [expected],
                 retry=30,
             )
-        tdSql.checkResultsByArray(f"select n from count_only_out where ws = {self.base + 10000}", [(4,)], retry=30)
+        tdSql.checkResultsByArray(f"select n from count_only_out where ws = {self.base + 10000}", [(2,)], retry=30)
         self._check_leaf_scan_columns(db, {"count_only": {"ts"}, "aligned": {"ts", "reading"},
+                                           "aligned_raw": {"ts", "reading"},
                                            "other_rule": {"ts", "reading", "reading_p"},
                                            "direct_raw": {"ts", "reading", "reading_p"}})
 
@@ -952,7 +955,7 @@ class TestSubqueryTimeAlign:
         for name, condition, _ in cases:
             tdSql.execute(f"create stream {name} interval(10s) from trigger_ticks into {name}_out as "
                           "select v.ts as sample_ts, v.reading_p "
-                          "from table(time_align(table parent_vst, true, 'reading:PREV:_p')) v "
+                          "from table(time_align(table parent_vst, true, 'reading:PREV:_p;heartbeat:PREV:_raw_heartbeat')) v "
                           f"join ticks t on v.ts=t.ts{condition}")
             self.streams.append(name)
             tdStream.checkStreamStatus(name)
@@ -972,8 +975,8 @@ class TestSubqueryTimeAlign:
         """Read the timestamp selected by each level of a window join.
 
         The default key matches seconds 1 and 2. An explicit event time matches
-        seconds 5 and 6, including when an outer join inherits that key. A third
-        sample comes only from an unused source and keeps its filled reading.
+        seconds 5 and 6, including when an outer join inherits that key.
+        未引用源列独立提供的第三个时间点不会进入 TIME_ALIGN 行集。
 
         Catalog:
             - Streams:Subquery:TimeAlign
@@ -1027,7 +1030,7 @@ class TestSubqueryTimeAlign:
                 retry=30,
             )
         tdSql.query(f"select reading_p, hit from out_nested_default where sample_ts={tick}")
-        assert list(tdSql.queryResult) == [(22, None)]
+        assert list(tdSql.queryResult) == []
 
         expected_columns = {"nested_default": ["ts", "reading"], "nested_explicit": ["ts", "reading", "event_ts"],
                             "inherited_explicit": ["ts", "reading", "event_ts"]}
@@ -1045,7 +1048,7 @@ class TestSubqueryTimeAlign:
                         columns = [col["Column"]["ColName"] for col in scan["ScanCols"]]
                         count = int(scan["NumValueCols"])
                         assert columns[:count] == expected_columns[name], name
-                        assert "spare_ts" in columns[count:], name
+                        assert "spare_ts" not in columns[count:], name
                         checked_streams.add(name)
                     pending.extend(node.values())
         assert checked_streams == expected_columns.keys()
@@ -1083,7 +1086,7 @@ class TestSubqueryTimeAlign:
                 f"create stream {stream} interval(10s) from {trigger} partition by tbname "
                 f"into {stream}_out (ws, n, avg_temp) tags(origin_name varchar(64) as tbname) as "
                 "select _twstart, count(heartbeat), avg(temperature_p) "
-                "from table(time_align(table %%tbname, true, 'temperature:PREV:_p')) "
+                "from table(time_align(table %%tbname, true, 'temperature:PREV:_p;heartbeat:PREV:_raw_heartbeat')) "
                 "where ts >= _twstart and ts <= _twend"
             )
             self.streams.append(stream)
@@ -1116,11 +1119,11 @@ class TestSubqueryTimeAlign:
             - 2026-11-19 OpenAI Created
         """
         self._prepare("align_partition_calc")
-        trigger = "table(time_align(table sensor, true, 'temperature:PREV:_p'))"
+        trigger = "table(time_align(table sensor, true, 'temperature:PREV:_p;heartbeat:PREV:_raw_heartbeat'))"
         options = "stream_options(pre_filter(temperature_p = 80))"
         self._start("raw_partition", "%%tbname", "temperature", options, trigger)
         self._start(
-            "aligned_partition", "table(time_align(table %%tbname, true, 'temperature:PREV:_p'))",
+            "aligned_partition", "table(time_align(table %%tbname, true, 'temperature:PREV:_p;heartbeat:PREV:_raw_heartbeat'))",
             "temperature_p", options, trigger,
         )
         self._pulses()
@@ -1204,7 +1207,7 @@ def destroy():
 """, encoding="utf-8")
             tdSql.execute(f"create function {function} as '{script}' outputtype int language 'python'")
             try:
-                self._start("snap_calc", "table(time_align(table %%tbname, true, 'temperature:PREV:_p'))",
+                self._start("snap_calc", "table(time_align(table %%tbname, true, 'temperature:PREV:_p;heartbeat:PREV:_raw_heartbeat'))",
                             f"{function}(temperature_p, heartbeat)")
                 self._pulses()
                 limit = time.monotonic() + 60
@@ -1227,3 +1230,273 @@ def destroy():
                 if "snap_calc" in self.streams:
                     self.streams.remove("snap_calc")
                 tdSql.execute(f"drop function {function}")
+
+    def test_inherited_raw_selected_sources(self):
+        """Keep the same selected-source timeline with and without raw output.
+
+        An inherited virtual table contributes one temperature row and two
+        heartbeat rows in the window. Only the temperature is referenced by
+        the column list, so both modes count one row and retain the primary ts.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+        """
+        self._prepare("align_inherited_raw")
+        tdSql.execute("create stable parent_raw (ts timestamp, temperature int, heartbeat int) tags(site int) virtual 1")
+        tdSql.execute("create stable leaf_raw (ts timestamp, auxiliary int) tags(zone int) "
+                      "base on align_inherited_raw.parent_raw virtual 1")
+        tdSql.execute("create vtable input_raw (temperature from temperatures.v, heartbeat from pulses.v) "
+                      "using leaf_raw tags(1, 2)")
+        tdSql.execute("create table ticks (ts timestamp, v int)")
+        tdSql.execute(f"insert into temperatures values ({self.base + 15000}, 100)")
+        tdSql.execute(f"insert into pulses values ({self.base + 12000}, 1) ({self.base + 16000}, 2)")
+        for name, raw in (("aligned_only", "false"), ("selected_raw", "true")):
+            tdSql.execute(
+                f"create stream {name} interval(10s) from ticks into {name}_out as "
+                "select _twstart as ws, count(*) as n, sum(temperature_p) as total "
+                f"from table(time_align(table parent_raw, {raw}, 'temperature:PREV:_p')) "
+                "where ts >= _twstart and ts < _twstart + 10s")
+            self.streams.append(name)
+            tdStream.checkStreamStatus(name)
+            star_name = name + "_star"
+            tdSql.execute(
+                f"create stream {star_name} interval(10s) from ticks into {star_name}_out as "
+                f"select * from table(time_align(table parent_raw, {raw}, 'temperature:PREV:_p')) "
+                "where ts >= _twstart and ts < _twstart + 10s")
+            self.streams.append(star_name)
+            tdStream.checkStreamStatus(star_name)
+        tdSql.execute(f"insert into ticks values ({self.base + 11000}, 1) ({self.base + 21000}, 2)")
+        for name in ("aligned_only", "selected_raw"):
+            tdSql.checkResultsByFunc(
+                sql=f"select n, total from {name}_out where ws = {self.base + 10000}",
+                func=lambda: list(tdSql.queryResult) == [(1, 100)],
+                retry=30,
+            )
+        for name, expected_cols in (("aligned_only_star", 2), ("selected_raw_star", 4)):
+            tdSql.checkResultsByFunc(
+                sql=f"select cast(ts as bigint), temperature_p from {name}_out order by ts",
+                func=lambda: list(tdSql.queryResult) == [(self.base + 15000, 100)],
+                retry=30,
+            )
+            tdSql.query(f"select * from {name}_out")
+            assert tdSql.queryCols == expected_cols
+            tdSql.checkData(0, 0, self.base + 15000)
+            if name == "aligned_only_star":
+                tdSql.checkData(0, 1, 100)
+            else:
+                names = [column[0].lower() for column in tdSql.cursor.description]
+                assert names == ["ts", "temperature", "temperature_p", "site"]
+                tdSql.checkData(0, 1, 100)
+                tdSql.checkData(0, 2, 100)
+                tdSql.checkData(0, 3, 1)
+
+    @pytest.mark.parametrize("leaf_count", [1, 2])
+    def test_inherited_output_names_reject_reserved_columns(self, leaf_count):
+        """Reject aligned outputs that shadow the inherited primary timestamp or tag.
+
+        The expanded parent virtual table keeps its own primary timestamp and
+        tag names reserved, matching the direct leaf table rules for both
+        output_raw modes and both single and multiple leaves.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+        """
+        self._prepare("align_inherited_names")
+        tdSql.execute("create table data (ts timestamp, v int)")
+        tdSql.execute("create stable parent (ts timestamp, t int, spare int) tags(t_p int) virtual 1")
+        tdSql.execute("create stable leaf (ts timestamp, extra int) tags(zone int) "
+                      "base on align_inherited_names.parent virtual 1")
+        tdSql.execute("create vtable input_v (t from data.v, spare from data.v) using leaf tags(7, 8)")
+        if leaf_count > 1:
+            tdSql.execute("create stable leaf2 (ts timestamp, extra int) tags(zone int) "
+                          "base on align_inherited_names.parent virtual 1")
+            tdSql.execute("create vtable input_v2 (t from data.v, spare from data.v) using leaf2 tags(9, 10)")
+        tdSql.execute(f"insert into data values ({self.base + 15000}, 100)")
+        tdSql.checkResultsByFunc(
+            sql="select count(*) from table(time_align(table parent, true, 't:PREV:_a'))",
+            func=lambda: list(tdSql.queryResult) == [(leaf_count,)],
+            retry=60,
+        )
+        for raw in ("false", "true"):
+            tdSql.error(f"select * from table(time_align(table parent, {raw}, 't:PREV:s'))",
+                        expectedErrno=0x263C)
+            tdSql.error(f"select * from table(time_align(table parent, {raw}, 't:PREV:_p'))",
+                        expectedErrno=0x263C)
+            tdSql.error(f"select * from table(time_align(table parent, {raw}, 't:PREV:_a;t:PREV:_a'))",
+                        expectedErrno=0x263C)
+
+    @pytest.mark.parametrize("leaf_count", [1, 2])
+    def test_inherited_plain_select_prunes_unreferenced_sources(self, leaf_count):
+        """Keep only the referenced source timestamps in a direct SELECT.
+
+        A virtual table contributes temperature and heartbeat rows; only the
+        temperature is named by the column list, so heartbeat rows must not
+        extend the timeline in either output_raw mode.  Covers single and
+        multiple leaves, detail rows and aggregates.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+        """
+        self._prepare("align_inherited_select")
+        tdSql.execute("create table temp_a (ts timestamp, v int)")
+        tdSql.execute("create table pulse_a (ts timestamp, v int)")
+        tdSql.execute("create stable parent_raw (ts timestamp, temperature int, heartbeat int) "
+                      "tags(site int) virtual 1")
+        tdSql.execute("create stable leaf_raw (ts timestamp, auxiliary int) tags(zone int) "
+                      "base on align_inherited_select.parent_raw virtual 1")
+        tdSql.execute("create vtable input_raw (temperature from temp_a.v, heartbeat from pulse_a.v) "
+                      "using leaf_raw tags(1, 2)")
+        tdSql.execute(f"insert into temp_a values ({self.base + 15000}, 100)")
+        tdSql.execute(f"insert into pulse_a values ({self.base + 12000}, 1) ({self.base + 16000}, 2)")
+        if leaf_count > 1:
+            tdSql.execute("create table temp_b (ts timestamp, v int)")
+            tdSql.execute("create table pulse_b (ts timestamp, v int)")
+            tdSql.execute("create stable leaf_raw2 (ts timestamp, auxiliary int) tags(zone int) "
+                          "base on align_inherited_select.parent_raw virtual 1")
+            tdSql.execute("create vtable input_raw2 (temperature from temp_b.v, heartbeat from pulse_b.v) "
+                          "using leaf_raw2 tags(9, 10)")
+            tdSql.execute(f"insert into temp_b values ({self.base + 14000}, 200)")
+            tdSql.execute(f"insert into pulse_b values ({self.base + 12000}, 3) ({self.base + 16000}, 4)")
+        expected_detail = [(self.base + 15000, 100)]
+        expected_agg = [(1, 100)]
+        if leaf_count > 1:
+            expected_detail = [(self.base + 14000, 200), (self.base + 15000, 100)]
+            expected_agg = [(2, 300)]
+        for raw in ("false", "true"):
+            source = f"table(time_align(table parent_raw, {raw}, 'temperature:PREV:_p'))"
+            tdSql.checkResultsByFunc(
+                sql=f"select cast(ts as bigint) as sample_ts, temperature_p from {source} "
+                    "order by sample_ts, temperature_p",
+                func=lambda expected=expected_detail: list(tdSql.queryResult) == expected,
+                retry=60,
+            )
+            tdSql.checkResultsByFunc(
+                sql=f"select count(*), sum(temperature_p) from {source}",
+                func=lambda expected=expected_agg: list(tdSql.queryResult) == expected,
+                retry=60,
+            )
+
+    @pytest.mark.parametrize("leaf_count", [1, 2])
+    def test_inherited_select_star_keeps_parent_tag(self, leaf_count):
+        """Keep the inherited parent tag in SELECT * for single and multiple leaves.
+
+        The expanded parent virtual table exposes the same schema with its
+        primary timestamp and parent tag regardless of how many leaf tables
+        are currently visible, and the tag remains selectable and filterable.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+        """
+        self._prepare("align_inherited_star")
+        tdSql.execute("create table data (ts timestamp, v int)")
+        tdSql.execute("create stable parent (ts timestamp, t int, spare int) tags(t_p int) virtual 1")
+        tdSql.execute("create stable leaf (ts timestamp, extra int) tags(zone int) "
+                      "base on align_inherited_star.parent virtual 1")
+        tdSql.execute("create vtable input_v (t from data.v, spare from data.v) using leaf tags(7, 8)")
+        if leaf_count > 1:
+            tdSql.execute("create stable leaf2 (ts timestamp, extra int) tags(zone int) "
+                          "base on align_inherited_star.parent virtual 1")
+            tdSql.execute("create vtable input_v2 (t from data.v, spare from data.v) using leaf2 tags(9, 10)")
+        tdSql.execute(f"insert into data values ({self.base + 15000}, 100)")
+        tdSql.checkResultsByFunc(
+            sql="select count(*) from table(time_align(table parent, true, 't:PREV:_a'))",
+            func=lambda: list(tdSql.queryResult) == [(leaf_count,)],
+            retry=60,
+        )
+        tdSql.query("select * from table(time_align(table parent, true, 't:PREV:_a')) order by t_p")
+        names = [column[0].lower() for column in tdSql.cursor.description]
+        assert names == ["ts", "t", "t_a", "t_p"], names
+        expected_tags = [7] if leaf_count == 1 else [7, 9]
+        assert tdSql.queryRows == len(expected_tags)
+        for row, tag in enumerate(expected_tags):
+            tdSql.checkData(row, 0, self.base + 15000)
+            tdSql.checkData(row, 1, 100)
+            tdSql.checkData(row, 2, 100)
+            tdSql.checkData(row, 3, tag)
+        target_tag = expected_tags[-1]
+        tdSql.checkResultsByFunc(
+            sql="select cast(ts as bigint), t_a, t_p from "
+                f"table(time_align(table parent, true, 't:PREV:_a')) where t_p = {target_tag} order by ts",
+            func=lambda expected=target_tag: list(tdSql.queryResult) == [(self.base + 15000, 100, expected)],
+            retry=60,
+        )
+
+    @pytest.mark.parametrize("leaf_count", [1, 2])
+    def test_inherited_default_star_rules_cover_data_columns(self, leaf_count):
+        """Expand default and star TIME_ALIGN rules over the parent data columns.
+
+        Omitting the column list, passing FALSE explicitly and passing an
+        explicit '*:PREV:' must all succeed for an expanded parent virtual
+        table.  Its primary timestamp and tags stay out of the implicit rule
+        expansion while a non-empty suffix keeps the normal output order.
+
+        Catalog:
+            - Streams:Subquery:TimeAlign
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+        """
+        self._prepare("align_inherited_default_star")
+        tdSql.execute("create table data_a (ts timestamp, v int)")
+        tdSql.execute("insert into data_a values (" + str(self.base + 15000) + ", 100)")
+        tdSql.execute("create stable parent_star (ts timestamp, reading int) tags(site int) virtual 1")
+        tdSql.execute("create stable leaf_star_a (ts timestamp, extra int) tags(zone int) "
+                      "base on align_inherited_default_star.parent_star virtual 1")
+        tdSql.execute("create vtable input_a (reading from data_a.v) using leaf_star_a tags(1, 0)")
+        if leaf_count > 1:
+            tdSql.execute("create table data_b (ts timestamp, v int)")
+            tdSql.execute("insert into data_b values (" + str(self.base + 14000) + ", 200)")
+            tdSql.execute("create stable leaf_star_b (ts timestamp, extra int) tags(zone int) "
+                          "base on align_inherited_default_star.parent_star virtual 1")
+            tdSql.execute("create vtable input_b (reading from data_b.v) using leaf_star_b tags(9, 0)")
+        expected_rows = [(self.base + 15000, 100)]
+        if leaf_count > 1:
+            expected_rows = [(self.base + 14000, 200), (self.base + 15000, 100)]
+        forms = (
+            "table(time_align(table parent_star))",
+            "table(time_align(table parent_star, false))",
+            "table(time_align(table parent_star, false, '*:PREV:'))",
+        )
+        for source in forms:
+            tdSql.checkResultsByFunc(
+                sql=f"select count(*) from {source}",
+                func=lambda: list(tdSql.queryResult) == [(leaf_count,)],
+                retry=60,
+            )
+            tdSql.checkResultsByFunc(
+                sql=f"select cast(ts as bigint) as sample_ts, reading from {source} order by sample_ts",
+                func=lambda expected=expected_rows: list(tdSql.queryResult) == expected,
+                retry=60,
+            )
+        tdSql.query(f"select * from {forms[2]} order by ts")
+        names = [column[0].lower() for column in tdSql.cursor.description]
+        assert names == ["ts", "reading"], names
+        assert tdSql.queryRows == leaf_count
+        suffixed = "table(time_align(table parent_star, true, '*:PREV:_a'))"
+        tdSql.query(f"select * from {suffixed} order by ts")
+        names = [column[0].lower() for column in tdSql.cursor.description]
+        assert names == ["ts", "reading", "reading_a", "site"], names
+        assert tdSql.queryRows == leaf_count
+        site_by_row = [1] if leaf_count == 1 else [9, 1]
+        for row, (sample_ts, value) in enumerate(expected_rows):
+            tdSql.checkData(row, 0, sample_ts)
+            tdSql.checkData(row, 1, value)
+            tdSql.checkData(row, 2, value)
+            tdSql.checkData(row, 3, site_by_row[row])
