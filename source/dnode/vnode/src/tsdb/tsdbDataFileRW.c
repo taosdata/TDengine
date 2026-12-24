@@ -426,8 +426,9 @@ int32_t tsdbDataFileReadBrinBlock(SDataFileReader *reader, const SBrinBlk *brinB
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
-              __FILE__, lino, tstrerror(code), reader->fd[TSDB_FTYPE_HEAD] ? reader->fd[TSDB_FTYPE_HEAD]->path : "n/a");
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s, offset:%" PRId64 ", size:%" PRId64,
+              TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino, tstrerror(code),
+              reader->fd[TSDB_FTYPE_HEAD]->path, brinBlk->dp->offset, brinBlk->dp->size);
   }
   return code;
 }
@@ -463,9 +464,10 @@ int32_t tsdbDataFileReadBlockData(SDataFileReader *reader, const SBrinRecord *re
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s fid %d failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
-              fid, __FILE__, lino, tstrerror(code),
-              reader->fd[TSDB_FTYPE_DATA] ? reader->fd[TSDB_FTYPE_DATA]->path : "n/a");
+    tsdbError("vgId:%d %s fid %d failed at %s:%d since %s, fname:%s, uid:%" PRId64
+              ", block offset:%" PRId64 ", block size:%d",
+              TD_VID(reader->config->tsdb->pVnode), __func__, fid, __FILE__, lino, tstrerror(code),
+              reader->fd[TSDB_FTYPE_DATA]->path, record->uid, record->blockOffset, record->blockSize);
   }
   return code;
 }
