@@ -19,6 +19,8 @@ Entry point: taosExplorer → Data Ingestion → OPC-DA.
 
 Ask the source administrator for the Server host, ProgID, one readable Point, its type, current value, quality, and timestamp. Confirm that the actual service account has COM/DCOM launch, activation, and access permissions. An interactive logon user being able to browse does not mean the taosX-Agent service account can do so.
 
+If the Windows collection host and the OPC DA server are on different subnets, checking DCOM permissions and RPC ports alone is not enough. Ask the network administrator to verify that firewalls, security gateways, and access control lists (ACLs) along the path allow traffic in both directions: requests from the collection host and responses from the server. If the deployment uses DCOM callbacks, also allow callbacks from the server to the collection host.
+
 Have an authorized TDengine TSDB administrator create a separate target database in the taosExplorer Data Browser or taos CLI, for example `CREATE DATABASE opcda_demo PRECISION 'ms';`. Confirm that the OPC plugin matches. Configure remote DCOM permissions and firewalls according to source policy. Do not troubleshoot by granting access to all users or opening all ports.
 
 ## 2. Minimal configuration {#minimal-configuration}
