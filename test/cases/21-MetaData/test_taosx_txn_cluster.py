@@ -41,10 +41,11 @@ Covers three gaps not addressed by existing single-node taosx tests:
        have their first WAL entry correctly marked with IS_BEGIN, and the
        taosx consumer delivers their DDL messages atomically.
 
-Requires: ./ci/pytest.sh pytest ... -N 3 -M 3
+Requires: -DBUILD_TEST=ON (provides tmq_taosx_txn); ./ci/pytest.sh pytest ... -N 3 -M 3
 """
 
-from new_test_framework.utils import tdLog, tdSql, tdCom, sc, clusterComCheck
+from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck
+from new_test_framework.utils.eutil import find_built_test_program
 import subprocess
 import os
 import time
@@ -58,50 +59,13 @@ TMQ_TAOSX_TXN_BIN = None
 
 
 def _find_binary():
-    """Find the tmq_taosx_txn binary in build-dir or compile it."""
+    """Find the tmq_taosx_txn binary produced by BUILD_TEST."""
     global TMQ_TAOSX_TXN_BIN
     if TMQ_TAOSX_TXN_BIN is not None:
         return TMQ_TAOSX_TXN_BIN
 
-    _root = os.path.normpath(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../../")
-    )
-    search_paths = [
-        os.path.join(_root, "debug/build/bin/tmq_taosx_txn"),
-        os.path.join(os.environ.get("TDENGINE_DIR", ""), "debug/build/bin/tmq_taosx_txn"),
-    ]
-    for p in search_paths:
-        if os.name == "nt":
-            p += ".exe"
-        if os.path.isfile(p) and os.access(p, os.X_OK):
-            TMQ_TAOSX_TXN_BIN = p
-            return p
-
-    src = os.path.join(
-        os.path.dirname(__file__), "../../../utils/test/c/tmq_taosx_txn.c"
-    )
-    src = os.path.normpath(src)
-    if not os.path.isfile(src):
-        raise RuntimeError("Cannot find tmq_taosx_txn.c source: %s" % src)
-    if os.name == 'nt':
-        from new_test_framework.utils.eutil import build_windows_test_program
-        TMQ_TAOSX_TXN_BIN = build_windows_test_program(src, 'tmq_taosx_txn', tdCom.getBuildPath())
-        return TMQ_TAOSX_TXN_BIN
-    dst = "/tmp/tmq_taosx_txn"
-    cmd = [
-        "gcc", "-o", dst, src,
-        "-I/usr/local/taos/include", "-L/usr/lib", "-ltaos", "-lpthread", "-lm",
-    ]
-    compile_env = os.environ.copy()
-    compile_env["ASAN_OPTIONS"] = (
-        compile_env.get("ASAN_OPTIONS", "").replace("detect_leaks=1", "")
-        + ":detect_leaks=0"
-    )
-    ret = subprocess.run(cmd, capture_output=True, text=True, errors="backslashreplace", env=compile_env)
-    if ret.returncode != 0 and not os.path.isfile(dst):
-        raise RuntimeError("Failed to compile tmq_taosx_txn: %s" % ret.stderr)
-    TMQ_TAOSX_TXN_BIN = dst
-    return dst
+    TMQ_TAOSX_TXN_BIN = find_built_test_program('tmq_taosx_txn')
+    return TMQ_TAOSX_TXN_BIN
 
 
 def _run_scenario(scenario, expect_pass=True):

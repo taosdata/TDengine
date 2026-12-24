@@ -27,6 +27,7 @@
 #include "tcompare.h"
 #include "theap.h"
 #include "tobjpool.h"
+#include "trbtree.h"
 #include "tringbuf.h"
 #include "tsimplehash.h"
 #include "ttrace.h"
@@ -154,6 +155,7 @@ typedef struct SSTriggerVirtTableInfo {
   SArray *pTrigColRefs;  // SArray<SSTriggerTableColRef>
   SArray *pCalcColRefs;  // SArray<SSTriggerTableColRef>
   SArray *tbGids;        // SArray<int64_t>
+  SArray *pSourceUids;   // SArray<int64_t>, resolved from selected virtual columns
   // True after trigger and calculation column references are built for this table.
   // Reset whenever either reference array is discarded and rebuilt.
   bool    colRefsInitialized;
@@ -176,6 +178,7 @@ typedef struct SSTriggerOrigTableInfo {
   SSHashObj *physicalSlots[2];      // physical colId -> STPhysicalWalSlot
   SSHashObj *walLogicalColumns[2];  // logical slot -> dense array of STPhysicalWalSlot pointers
   SArray    *pVtbUids;     // SArray<int64_t>
+  SArray    *pCalcVtbUids; // SArray<int64_t>
 } SSTriggerOrigTableInfo;
 
 typedef struct SSTriggerWindow {
@@ -367,6 +370,7 @@ typedef struct SSTriggerRealtimeGroup {
   TD_DLIST_NODE(SSTriggerRealtimeGroup);
 
   SSHashObj *pWalMetas;  // Virtual: reader key; non-virtual: vgId
+  SSHashObj *pCalcWalMetas;  // Virtual reader key, for source-selected streams using trigger rows
   // Virtual EXT trigger readers only: consumed ekey per reader key. INT64_MIN
   // marks a reader that has been seen but has nothing consumed yet. Lets a
   // reader that has not yet delivered rows past the group threshold accept its
@@ -1403,14 +1407,20 @@ typedef struct SSTriggerRecalcRequest {
   int32_t                    batchRunnerError;
   SStreamRecalcAttemptState *pPreparedAttempt;
   SStreamRecalcAttemptRef    attempt;
+  int64_t                    pendingSeq;
+  bool                       pendingIndexed;
+  SRBTreeNode                pendingIndexNode;
   TD_DLIST_NODE(SSTriggerRecalcRequest);
 } SSTriggerRecalcRequest;
 
 typedef TD_DLIST(SSTriggerRecalcRequest) SSTriggerRecalcReqList;
 
 typedef struct SSTriggerGroupPendingRecalc {
-  int64_t                progressTs;
-  SSTriggerRecalcReqList pendingRequests;
+  int64_t                 progressTs;
+  SSTriggerRecalcReqList  pendingRequests;
+  SSTriggerRecalcRequest *tailEkeyHead;  // first request in the trailing equal-ekey segment
+  int64_t                 nextPendingSeq;
+  SRBTree                 pendingIndex;  // ordered by calcRange.ekey, then descending insertion order
 } SSTriggerGroupPendingRecalc;
 
 typedef enum {
@@ -1504,6 +1514,7 @@ typedef struct SStreamTriggerTask {
   bool    isSuperTable;
   bool    stbPartByTbname;
   bool               partitionByTbname;  // Actual partition expression, including direct child sources.
+  SArray             *pTriggerSourceColIds;  // SArray<col_id_t>, empty preserves legacy source selection.
   bool    ignoreNoDataTrigger;
   bool    hasTriggerFilter;
   int8_t  precision;

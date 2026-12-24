@@ -289,6 +289,8 @@ SNode*     createIntervalWindowNodeExt(SAstCreateContext* pCxt, SNode* pInter, S
 SNode*     createIntervalWindowNode(SAstCreateContext* pCxt, SNode* pInterval, SNode* pOffset, SNode* pSliding,
                                     SNode* pFill);
 SNode*     createSlidingWindowNode(SAstCreateContext* pCxt, SNode* pSlidingVal, SNode* pOffset);
+SNode*     setIntervalWindowSourceCols(SAstCreateContext* pCxt, SNode* pWindow, SNodeList* pSourceCols);
+SNode*     setSlidingWindowSourceCols(SAstCreateContext* pCxt, SNode* pWindow, SNodeList* pSourceCols);
 SNode*     createPeriodWindowNode(SAstCreateContext* pCxt, SNode* pPeriodTime, SNode* pOffset);
 SNode*     createWindowOffsetNode(SAstCreateContext* pCxt, SNode* pStartOffset, SNode* pEndOffset);
 SNode*          createSqlWindowSpecNode(SAstCreateContext* pCxt, SNodeList* pPartitionByList, SNodeList* pOrderByList,

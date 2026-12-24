@@ -253,33 +253,52 @@ TEST(StreamTimeAlignBatchSliceTest, CarryBudgetStopsOnlyAfterCurrentWindow) {
   blockDataDestroy(pBlock);
 }
 
-TEST(StreamTimeAlignBatchFetchViewTest, AppendsEnvelopeWithoutMutatingSource) {
-  SArray* pParams = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+TEST(StreamTimeAlignBatchFetchViewTest, BuildsEnvelopeOnlyWithoutMutatingSource) {
+  constexpr int32_t kWindowCount = 40960;
+  SArray*           pParams = taosArrayInit(kWindowCount, sizeof(SSTriggerCalcParam));
   ASSERT_NE(pParams, nullptr);
-  for (int64_t ts : {100, 200}) {
+  for (int32_t i = 0; i < kWindowCount; ++i) {
     SSTriggerCalcParam param = {};
+    const int64_t      ts = 100 + i;
     param.wstart = param.wend = ts;
     ASSERT_NE(taosArrayPush(pParams, &param), nullptr);
   }
 
   SStreamRuntimeFuncInfo src = {};
   src.pStreamPesudoFuncVals = pParams;
-  src.curIdx = 0;
+  src.curIdx = 123;
   SStreamRuntimeFuncInfo view = {};
   SArray*                pViewParams = nullptr;
   STimeWindow            envelope = makeWindow(100, 200);
   ASSERT_EQ(streamTimeAlignBatchBuildFetchView(&src, &envelope, &pViewParams, &view), TSDB_CODE_SUCCESS);
   ASSERT_NE(pViewParams, nullptr);
-  EXPECT_EQ(taosArrayGetSize(pViewParams), 3);
-  EXPECT_EQ(view.curIdx, 2);
-  EXPECT_EQ(src.curIdx, 0);
-  EXPECT_EQ(taosArrayGetSize(src.pStreamPesudoFuncVals), 2);
-  const auto* pEnvelope = static_cast<const SSTriggerCalcParam*>(taosArrayGet(pViewParams, 2));
+  EXPECT_EQ(taosArrayGetSize(pViewParams), 1);
+  EXPECT_EQ(view.curIdx, 0);
+  EXPECT_EQ(src.curIdx, 123);
+  EXPECT_EQ(taosArrayGetSize(src.pStreamPesudoFuncVals), kWindowCount);
+  const auto* pEnvelope = static_cast<const SSTriggerCalcParam*>(taosArrayGet(pViewParams, view.curIdx));
   ASSERT_NE(pEnvelope, nullptr);
   EXPECT_EQ(pEnvelope->wstart, 100);
   EXPECT_EQ(pEnvelope->wend, 200);
 
   streamTimeAlignBatchFreeFetchView(pViewParams);
+  taosArrayDestroy(pParams);
+}
+
+TEST(StreamTimeAlignBatchFetchViewTest, RejectsUnrepresentableEnvelopeDuration) {
+  SArray* pParams = taosArrayInit(1, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(pParams, nullptr);
+  SSTriggerCalcParam param = {};
+  ASSERT_NE(taosArrayPush(pParams, &param), nullptr);
+
+  SStreamRuntimeFuncInfo src = {};
+  src.pStreamPesudoFuncVals = pParams;
+  SStreamRuntimeFuncInfo view = {};
+  SArray*                pViewParams = nullptr;
+  STimeWindow            envelope = makeWindow(INT64_MIN, INT64_MAX);
+  EXPECT_EQ(streamTimeAlignBatchBuildFetchView(&src, &envelope, &pViewParams, &view), TSDB_CODE_OUT_OF_RANGE);
+  EXPECT_EQ(pViewParams, nullptr);
+
   taosArrayDestroy(pParams);
 }
 

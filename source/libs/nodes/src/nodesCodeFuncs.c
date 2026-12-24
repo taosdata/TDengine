@@ -10707,6 +10707,9 @@ static int32_t intervalWindowNodeToJson(const void* pObj, SJson* pJson) {
     code = tjsonAddObject(pJson, jkIntervalWindowSlidingOffset, nodeToJson, pNode->pSOffset);
   }
   if (TSDB_CODE_SUCCESS == code) {
+    code = nodeListToJson(pJson, "SourceCols", pNode->pSourceCols);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddObject(pJson, jkIntervalWindowFill, nodeToJson, pNode->pFill);
   }
   if (TSDB_CODE_SUCCESS == code) {
@@ -10724,6 +10727,7 @@ static int32_t intervalWindowNodeToJson(const void* pObj, SJson* pJson) {
 
 static int32_t jsonToIntervalWindowNode(const SJson* pJson, void* pObj) {
   SIntervalWindowNode* pNode = (SIntervalWindowNode*)pObj;
+  pNode->pSourceCols = NULL;
 
   int32_t code = jsonToNodeObject(pJson, jkIntervalWindowInterval, &pNode->pInterval);
   if (TSDB_CODE_SUCCESS == code) {
@@ -10734,6 +10738,9 @@ static int32_t jsonToIntervalWindowNode(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeObject(pJson, jkIntervalWindowSlidingOffset, &pNode->pSOffset);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeList(pJson, "SourceCols", &pNode->pSourceCols);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeObject(pJson, jkIntervalWindowFill, &pNode->pFill);

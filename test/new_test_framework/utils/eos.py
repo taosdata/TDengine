@@ -26,6 +26,7 @@ import datetime
 import platform
 import subprocess
 import shutil
+import signal
 
 #
 #  platform
@@ -56,12 +57,45 @@ def isArm64Cpu():
 #  execute programe
 #
 
-# wait util execute file finished 
-def exe(command, show = False):
-    code = os.system(command)
+# wait util execute file finished
+def _kill_process_tree(proc):
+    if isWin():
+        subprocess.call(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+# wait util execute file finished, optionally bounded by timeout in seconds
+def exe(command, show = False, timeout = None):
+    if timeout is None:
+        code = os.system(command)
+        if show:
+            print(f"eos retcode={code} command:{command}")
+        return code
+
+    if isWin():
+        proc = subprocess.Popen(command, shell=True)
+    else:
+        # Own process group so a timeout also terminates child processes.
+        proc = subprocess.Popen(command, shell=True, start_new_session=True)
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if show:
+            print(f"eos timeout after {timeout}s, killing command:{command}")
+        _kill_process_tree(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
     if show:
         print(f"eos retcode={code} command:{command}")
-    return code    
+    return code
 
 # execute file and return immediately
 def exeNoWait(file):

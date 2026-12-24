@@ -7047,6 +7047,29 @@ static bool stTriggerTaskConsumeMissingTaskRetry(SSTriggerPullRequest *pReq) {
   return true;
 }
 
+static bool stTriggerTaskConsumeReaderRecoveryRetry(SSTriggerPullRequest *pReq) {
+  if (pReq == NULL || pReq->retryCount >= STREAM_PULL_READER_RECOVERY_RETRY_LIMIT) {
+    return false;
+  }
+  ++pReq->retryCount;
+  return true;
+}
+
+static bool stTriggerTaskConsumeRealtimeMissingReaderRetry(SStreamTriggerTask *pTask, SSTriggerPullRequest *pReq,
+                                                           int32_t code) {
+  if (pReq == NULL) {
+    return false;
+  }
+  bool consumed = code == TSDB_CODE_STREAM_TASK_NOT_EXIST ? stTriggerTaskConsumeReaderRecoveryRetry(pReq)
+                                                          : stTriggerTaskConsumeMissingTaskRetry(pReq);
+  if (consumed && code == TSDB_CODE_STREAM_TASK_NOT_EXIST &&
+      pReq->retryCount == STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT) {
+    ST_TASK_WLOG("reader task still missing during realtime deployment recovery, keep waiting, "
+                 "readerTaskId:%" PRIx64, pReq->readerTaskId);
+  }
+  return consumed;
+}
+
 static bool stTriggerTaskIsPreSendCongestion(int32_t code) {
   return code == TSDB_CODE_OUT_OF_RPC_MEMORY_QUEUE || code == TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY ||
          code == TSDB_CODE_RPC_MAX_SESSIONS;
@@ -14439,6 +14462,254 @@ static bool stTriggerTaskFastHistoryReplay(const SStreamTriggerTask *pTask) {
   return pTask != NULL && pTask->fillHistory && pTask->fastRestartReplay;
 }
 
+static bool stTriggerTaskPendingRecalcCanMerge(const SSTriggerRecalcRequest *pReq) {
+  return pReq != NULL && !pReq->isHistory && !pReq->frozen && !pReq->noMerge && !pReq->waitForOutput &&
+         !pReq->openWindowRepair && !pReq->stateWindowPreview && !pReq->stateWindowCloseRepair &&
+         !pReq->alignedCheckpointWork && pReq->alignedFuture == NULL && pReq->pFirstCloseDelivered == NULL &&
+         pReq->pOpenRepairOwner == NULL && pReq->timeAlignRepairOwner == NULL;
+}
+
+static bool stTriggerTaskPendingTimeAlignCanMerge(const SSTriggerRecalcRequest *pReq) {
+  return stTriggerTaskPendingRecalcCanMerge(pReq) && pReq->hasTimeAlignChange;
+}
+
+static bool stTriggerTaskPendingTimeAlignRangesMatch(const SSTriggerRecalcRequest *pLeft,
+                                                     const SSTriggerRecalcRequest *pRight) {
+  // Pending repairs become ready at different progress values. Only identical
+  // endpoints share an exact release point; merging across endpoints can let a
+  // newly opened window keep an earlier closed-window repair blocked.
+  return pLeft->calcRange.ekey == pRight->calcRange.ekey;
+}
+
+static bool stTriggerTaskPendingRecalcMergeable(const SSTriggerRecalcRequest *pTarget,
+                                                const SSTriggerRecalcRequest *pSource) {
+  if (!stTriggerTaskPendingRecalcCanMerge(pTarget) || !stTriggerTaskPendingRecalcCanMerge(pSource)) return false;
+  if ((pTarget->impactDomain.pRootExtents != NULL) != (pSource->impactDomain.pRootExtents != NULL)) return false;
+  if (pTarget->hasTimeAlignChange && pSource->hasTimeAlignChange) {
+    return stTriggerTaskPendingTimeAlignRangesMatch(pTarget, pSource);
+  }
+  // Preserve the existing pending-list rule for non-TIME_ALIGN requests: fold
+  // a new earlier request into the following request.
+  return pTarget->calcRange.skey >= pSource->calcRange.ekey;
+}
+
+static int32_t stTriggerTaskMergePendingRecalc(SStreamTriggerTask *pTask, SSTriggerRecalcRequest *pTarget,
+                                               const SSTriggerRecalcRequest *pSource) {
+  ST_TASK_DLOG("merge pending recalc request, gid: %" PRId64 ", calcRange1: [%" PRId64 ", %" PRId64
+               "], calcRange2: [%" PRId64 ", %" PRId64 "]",
+               pTarget->gid, pTarget->calcRange.skey, pTarget->calcRange.ekey, pSource->calcRange.skey,
+               pSource->calcRange.ekey);
+  return stTriggerTaskMergeRecalcRequest(pTarget, pSource, NULL);
+}
+
+#ifdef BUILD_TEST_SEAM
+// Count pending-list scan steps in test builds without affecting product paths.
+static int64_t volatile gPendingRecalcScanSteps = 0;
+
+void stTriggerTestResetPendingRecalcScanSteps(void) {
+  atomic_store_64(&gPendingRecalcScanSteps, 0);
+}
+
+int64_t stTriggerTestPendingRecalcScanSteps(void) {
+  return atomic_load_64(&gPendingRecalcScanSteps);
+}
+#endif
+
+static void stTriggerTaskCountPendingScanStep(void) {
+#ifdef BUILD_TEST_SEAM
+  (void)atomic_add_fetch_64(&gPendingRecalcScanSteps, 1);
+#endif
+}
+
+static int32_t stTriggerTaskPendingIndexCompare(const SRBTreeNode *pLeftNode, const SRBTreeNode *pRightNode) {
+  const SSTriggerRecalcRequest *pLeft =
+      container_of(pLeftNode, const SSTriggerRecalcRequest, pendingIndexNode);
+  const SSTriggerRecalcRequest *pRight =
+      container_of(pRightNode, const SSTriggerRecalcRequest, pendingIndexNode);
+  if (pLeft->calcRange.ekey < pRight->calcRange.ekey) return -1;
+  if (pLeft->calcRange.ekey > pRight->calcRange.ekey) return 1;
+  // New equal-end requests are inserted at the head of their endpoint segment,
+  // so a smaller insertion sequence must sort before older equal-end requests.
+  if (pLeft->pendingSeq < pRight->pendingSeq) return -1;
+  if (pLeft->pendingSeq > pRight->pendingSeq) return 1;
+  return 0;
+}
+
+static void stTriggerTaskPendingIndexEnsure(SSTriggerGroupPendingRecalc *pGroupRecalcs) {
+  if (pGroupRecalcs->pendingIndex.NIL != NULL) return;
+
+  tRBTreeCreate(&pGroupRecalcs->pendingIndex, stTriggerTaskPendingIndexCompare);
+  int64_t seq = 0;
+  for (SSTriggerRecalcRequest *pReq = TD_DLIST_HEAD(&pGroupRecalcs->pendingRequests); pReq != NULL;
+       pReq = TD_DLIST_NODE_NEXT(pReq)) {
+    pReq->pendingSeq = seq++;
+    pReq->pendingIndexed = tRBTreePut(&pGroupRecalcs->pendingIndex, &pReq->pendingIndexNode) != NULL;
+  }
+  pGroupRecalcs->nextPendingSeq = 0;
+}
+
+static bool stTriggerTaskPendingIndexInsert(SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                            SSTriggerRecalcRequest *pReq) {
+  stTriggerTaskPendingIndexEnsure(pGroupRecalcs);
+  if (pReq->pendingIndexed) return true;
+  if (tRBTreePut(&pGroupRecalcs->pendingIndex, &pReq->pendingIndexNode) == NULL) return false;
+  pReq->pendingIndexed = true;
+  return true;
+}
+
+static bool stTriggerTaskPendingIndexAdd(SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                         SSTriggerRecalcRequest *pReq) {
+  if (pReq->pendingIndexed) return true;
+  stTriggerTaskPendingIndexEnsure(pGroupRecalcs);
+  pReq->pendingSeq = --pGroupRecalcs->nextPendingSeq;
+  return stTriggerTaskPendingIndexInsert(pGroupRecalcs, pReq);
+}
+
+static void stTriggerTaskPendingIndexRemove(SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                            SSTriggerRecalcRequest *pReq) {
+  if (pGroupRecalcs->pendingIndex.NIL == NULL || !pReq->pendingIndexed) return;
+  tRBTreeDrop(&pGroupRecalcs->pendingIndex, &pReq->pendingIndexNode);
+  pReq->pendingIndexed = false;
+}
+
+static SSTriggerRecalcRequest *stTriggerTaskPendingFindSuccessor(SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                                                 TSKEY ekey) {
+  stTriggerTaskPendingIndexEnsure(pGroupRecalcs);
+  const SRBTree *pTree = &pGroupRecalcs->pendingIndex;
+  SRBTreeNode   *pNode = pTree->root;
+  SRBTreeNode   *pBest = pTree->NIL;
+  while (pNode != pTree->NIL) {
+    const SSTriggerRecalcRequest *pReq = container_of(pNode, const SSTriggerRecalcRequest, pendingIndexNode);
+    stTriggerTaskCountPendingScanStep();
+    if (pReq->calcRange.ekey >= ekey) {
+      pBest = pNode;
+      pNode = pNode->left;
+    } else {
+      pNode = pNode->right;
+    }
+  }
+  if (pBest == pTree->NIL) return NULL;
+  return container_of(pBest, SSTriggerRecalcRequest, pendingIndexNode);
+}
+
+static int32_t stTriggerTaskMergePendingSource(SStreamTriggerTask *pTask,
+                                               SSTriggerRecalcRequest **ppSource,
+                                               SSTriggerRecalcRequest *pTarget) {
+  int32_t code = stTriggerTaskMergePendingRecalc(pTask, pTarget, *ppSource);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  stTriggerTaskDestroyRecalcRequest(ppSource);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stTriggerTaskCoalescePendingTimeAlignRecalc(SStreamTriggerTask *pTask,
+                                                           SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                                           SSTriggerRecalcRequest *pTarget) {
+  if (pTarget == NULL || !stTriggerTaskPendingTimeAlignCanMerge(pTarget)) return TSDB_CODE_SUCCESS;
+  SSTriggerRecalcReqList *pList = &pGroupRecalcs->pendingRequests;
+
+  while (true) {
+    SSTriggerRecalcRequest *pLeft = TD_DLIST_NODE_PREV(pTarget);
+    if (!stTriggerTaskPendingTimeAlignCanMerge(pLeft) ||
+        !stTriggerTaskPendingRecalcMergeable(pTarget, pLeft)) {
+      break;
+    }
+    int32_t code = stTriggerTaskMergePendingRecalc(pTask, pTarget, pLeft);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    TD_DLIST_POP(pList, pLeft);
+    stTriggerTaskPendingIndexRemove(pGroupRecalcs, pLeft);
+    if (pGroupRecalcs->tailEkeyHead == pLeft) pGroupRecalcs->tailEkeyHead = pTarget;
+    stTriggerTaskDestroyRecalcRequest(&pLeft);
+  }
+
+  while (true) {
+    SSTriggerRecalcRequest *pRight = TD_DLIST_NODE_NEXT(pTarget);
+    if (!stTriggerTaskPendingTimeAlignCanMerge(pRight) ||
+        !stTriggerTaskPendingRecalcMergeable(pTarget, pRight)) {
+      break;
+    }
+    int32_t code = stTriggerTaskMergePendingRecalc(pTask, pTarget, pRight);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    TD_DLIST_POP(pList, pRight);
+    stTriggerTaskPendingIndexRemove(pGroupRecalcs, pRight);
+    if (pGroupRecalcs->tailEkeyHead == pRight) pGroupRecalcs->tailEkeyHead = pTarget;
+    stTriggerTaskDestroyRecalcRequest(&pRight);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Pending requests are ordered by calcRange.ekey. Keep monotonic appends and
+// equal-end barriers on the fast path while using the endpoint index to avoid
+// scanning the linked list for out-of-order replay.
+static int32_t stTriggerTaskInsertPendingRecalc(SStreamTriggerTask *pTask,
+                                                SSTriggerGroupPendingRecalc *pGroupRecalcs,
+                                                SSTriggerRecalcRequest **ppReq) {
+  if (pGroupRecalcs == NULL || ppReq == NULL || *ppReq == NULL) return TSDB_CODE_INVALID_PARA;
+
+  SSTriggerRecalcReqList   *pList = &pGroupRecalcs->pendingRequests;
+  SSTriggerRecalcRequest   *pReq = *ppReq;
+  SSTriggerRecalcRequest   *pTail = TD_DLIST_TAIL(pList);
+  SSTriggerRecalcRequest   *pNext = NULL;
+  SSTriggerRecalcRequest   *pTarget = NULL;
+  int32_t                   code = TSDB_CODE_SUCCESS;
+
+  if (pTail == NULL) {
+    if (!stTriggerTaskPendingIndexAdd(pGroupRecalcs, pReq)) return TSDB_CODE_INTERNAL_ERROR;
+    TD_DLIST_APPEND(pList, pReq);
+    pGroupRecalcs->tailEkeyHead = pReq;
+    *ppReq = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pTail->calcRange.ekey < pReq->calcRange.ekey) {
+    if (!stTriggerTaskPendingIndexAdd(pGroupRecalcs, pReq)) return TSDB_CODE_INTERNAL_ERROR;
+    TD_DLIST_APPEND(pList, pReq);
+    pGroupRecalcs->tailEkeyHead = pReq;
+    *ppReq = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pReq->calcRange.ekey == pTail->calcRange.ekey) {
+    SSTriggerRecalcRequest *pEqualHead = pGroupRecalcs->tailEkeyHead;
+    if (pEqualHead == NULL) pEqualHead = pTail;
+    if (stTriggerTaskPendingTimeAlignCanMerge(pTail) && stTriggerTaskPendingTimeAlignCanMerge(pReq) &&
+        stTriggerTaskPendingRecalcMergeable(pTail, pReq)) {
+      pTarget = pTail;
+    } else if (stTriggerTaskPendingRecalcMergeable(pEqualHead, pReq)) {
+      pTarget = pEqualHead;
+    }
+    if (pTarget != NULL) {
+      code = stTriggerTaskMergePendingSource(pTask, ppReq, pTarget);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      return stTriggerTaskCoalescePendingTimeAlignRecalc(pTask, pGroupRecalcs, pTarget);
+    }
+    if (!stTriggerTaskPendingIndexAdd(pGroupRecalcs, pReq)) return TSDB_CODE_INTERNAL_ERROR;
+    TD_DLIST_INSERT_BEFORE(pList, pEqualHead, pReq);
+    pGroupRecalcs->tailEkeyHead = pReq;
+    *ppReq = NULL;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SSTriggerRecalcRequest *pHead = TD_DLIST_HEAD(pList);
+  pNext = pHead->calcRange.ekey >= pReq->calcRange.ekey
+              ? pHead
+              : stTriggerTaskPendingFindSuccessor(pGroupRecalcs, pReq->calcRange.ekey);
+  if (pNext == NULL) return TSDB_CODE_INTERNAL_ERROR;
+  if (stTriggerTaskPendingRecalcMergeable(pNext, pReq)) {
+    pTarget = pNext;
+  }
+
+  if (pTarget != NULL) {
+    code = stTriggerTaskMergePendingSource(pTask, ppReq, pTarget);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    return stTriggerTaskCoalescePendingTimeAlignRecalc(pTask, pGroupRecalcs, pTarget);
+  }
+
+  if (!stTriggerTaskPendingIndexAdd(pGroupRecalcs, pReq)) return TSDB_CODE_INTERNAL_ERROR;
+  TD_DLIST_INSERT_BEFORE(pList, pNext, pReq);
+  *ppReq = NULL;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTriggerRealtimeGroup *pGroup,
                                                  STimeWindow *pCalcRange, bool isHistory, bool isUserRecalc,
                                                  bool isDetermined, int64_t recalcId, bool requestsLocked,
@@ -14765,39 +15036,8 @@ static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTr
     code = stTriggerTaskAddReadyRecalcImpl(pTask, &pReq, !requestsLocked, pMutations);
     QUERY_CHECK_CODE(code, lino, _end);
   } else {
-    SSTriggerRecalcRequest *pTmpReq = NULL;
-    for (pTmpReq = TD_DLIST_HEAD(&pGroupRecalcs->pendingRequests); pTmpReq != NULL;
-         pTmpReq = TD_DLIST_NODE_NEXT(pTmpReq)) {
-      if (pTmpReq->calcRange.ekey >= pReq->calcRange.ekey) {
-        break;
-      }
-    }
-    if (pTmpReq != NULL) {
-      if (!pTmpReq->noMerge && !pReq->noMerge && pTmpReq->calcRange.skey >= pReq->calcRange.ekey) {
-        STimeWindow newScanRange = {
-            .skey = TMIN(pTmpReq->scanRange.skey, pReq->scanRange.skey),
-            .ekey = TMAX(pTmpReq->scanRange.ekey, pReq->scanRange.ekey),
-        };
-        STimeWindow newCalcRange = {
-            .skey = TMIN(pTmpReq->calcRange.skey, pReq->calcRange.skey),
-            .ekey = TMAX(pTmpReq->calcRange.ekey, pReq->calcRange.ekey),
-        };
-        ST_TASK_DLOG("merge pending recalc request, gid: %" PRId64 ", calcRange1: [%" PRId64 ", %" PRId64
-                     "], calcRange2: [%" PRId64 ", %" PRId64 "] to scanRange: [%" PRId64 ", %" PRId64
-                     "], calcRange: [%" PRId64 ", %" PRId64 "]",
-                     pReq->gid, pTmpReq->calcRange.skey, pTmpReq->calcRange.ekey, pReq->calcRange.skey,
-                     pReq->calcRange.ekey, newScanRange.skey, newScanRange.ekey, newCalcRange.skey, newCalcRange.ekey);
-        code = stTriggerTaskMergeRecalcRequest(pTmpReq, pReq, NULL);
-        QUERY_CHECK_CODE(code, lino, _end);
-        stTriggerTaskDestroyRecalcRequest(&pReq);
-      } else {
-        TD_DLIST_INSERT_BEFORE(&pGroupRecalcs->pendingRequests, pTmpReq, pReq);
-        pReq = NULL;
-      }
-    } else {
-      TD_DLIST_APPEND(&pGroupRecalcs->pendingRequests, pReq);
-      pReq = NULL;
-    }
+    code = stTriggerTaskInsertPendingRecalc(pTask, pGroupRecalcs, &pReq);
+    QUERY_CHECK_CODE(code, lino, _end);
   }
 
   if (alignedRepairId) pGroup->alignedRepairId = alignedRepairId;
@@ -15100,10 +15340,25 @@ int32_t stTriggerTaskReadyRecalcRequest(SStreamTriggerTask *pTask, SSTriggerReal
                                      pTmpReq->stateWindowCloseRepair)
                                      ? outputProgress : progressTs) &&
         !stTriggerTaskRepairHasPendingOutput(pGroup, pTmpReq)) {
+      bool wasTailEkeyHead = pGroupRecalcs->tailEkeyHead == pTmpReq;
+      bool hadPendingIndex = pGroupRecalcs->pendingIndex.NIL != NULL;
+      SSTriggerRecalcRequest *pPrev = TD_DLIST_NODE_PREV(pTmpReq);
       TD_DLIST_POP(&pGroupRecalcs->pendingRequests, pTmpReq);
+      if (wasTailEkeyHead) pGroupRecalcs->tailEkeyHead = pNext;
+      stTriggerTaskPendingIndexRemove(pGroupRecalcs, pTmpReq);
       code = stTriggerTaskAddReadyRecalc(pTask, &pTmpReq);
       if (code != TSDB_CODE_SUCCESS) {
-        TD_DLIST_PREPEND(&pGroupRecalcs->pendingRequests, pTmpReq);
+        if (pPrev != NULL) {
+          TD_DLIST_APPEND_AFTER(&pGroupRecalcs->pendingRequests, pPrev, pTmpReq);
+        } else if (pNext != NULL) {
+          TD_DLIST_INSERT_BEFORE(&pGroupRecalcs->pendingRequests, pNext, pTmpReq);
+        } else {
+          TD_DLIST_APPEND(&pGroupRecalcs->pendingRequests, pTmpReq);
+        }
+        if (wasTailEkeyHead) pGroupRecalcs->tailEkeyHead = pTmpReq;
+        if (hadPendingIndex && !stTriggerTaskPendingIndexInsert(pGroupRecalcs, pTmpReq)) {
+          code = TSDB_CODE_INTERNAL_ERROR;
+        }
         pTmpReq = NULL;
         QUERY_CHECK_CODE(code, lino, _end);
       }
@@ -16538,6 +16793,8 @@ static void stTriggerTaskDestroyOrigTableInfo(void *ptr) {
     taosArrayDestroy(pTableInfo->pVtbUids);
     pTableInfo->pVtbUids = NULL;
   }
+  taosArrayDestroy(pTableInfo->pCalcVtbUids);
+  pTableInfo->pCalcVtbUids = NULL;
 }
 
 static void stTriggerTaskDestroyTableColRef(void *ptr) {
@@ -16572,6 +16829,8 @@ static void stTriggerTaskDestroyTableInfo(void *ptr) {
     taosArrayDestroyEx(pTableInfo->pCalcColRefs, stTriggerTaskDestroyTableColRef);
     pTableInfo->pCalcColRefs = NULL;
   }
+  taosArrayDestroy(pTableInfo->pSourceUids);
+  pTableInfo->pSourceUids = NULL;
   pTableInfo->colRefsInitialized = false;
 }
 
@@ -16857,6 +17116,77 @@ static int32_t stTriggerTaskInitVirtTableColRefs(SStreamTriggerTask *pTask, VTab
   code = stTriggerTaskNewGenVirColRefs(pTask, pInfo, false, pVirtInfo->pCalcColRefs);
   QUERY_CHECK_CODE(code, lino, _end);
 
+  if (taosArrayGetSize(pTask->pTriggerSourceColIds) > 0 &&
+      (pTask->placeHolderBitmap & PLACE_HOLDER_PARTITION_ROWS)) {
+    for (int32_t i = 0; i < taosArrayGetSize(pVirtInfo->pCalcColRefs); ++i) {
+      const SSTriggerTableColRef *pRef = TARRAY_GET_ELEM(pVirtInfo->pCalcColRefs, i);
+      SSTriggerOrigTableInfo *pOrigInfo = tSimpleHashGet(pTask->pOrigTableInfos, &pRef->otbUid, sizeof(int64_t));
+      if (pOrigInfo == NULL) {
+        continue;
+      }
+      if (pOrigInfo->pCalcVtbUids == NULL) {
+        pOrigInfo->pCalcVtbUids = taosArrayInit(0, sizeof(int64_t));
+        QUERY_CHECK_NULL(pOrigInfo->pCalcVtbUids, code, lino, _end, terrno);
+      }
+      bool exists = false;
+      for (int32_t j = 0; j < taosArrayGetSize(pOrigInfo->pCalcVtbUids); ++j) {
+        if (*(const int64_t *)TARRAY_GET_ELEM(pOrigInfo->pCalcVtbUids, j) == pInfo->uid) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        QUERY_CHECK_NULL(taosArrayPush(pOrigInfo->pCalcVtbUids, &pInfo->uid), code, lino, _end, terrno);
+      }
+    }
+  }
+
+  if (taosArrayGetSize(pTask->pTriggerSourceColIds) > 0) {
+    SArray *pSourceUids = taosArrayInit(0, sizeof(int64_t));
+    QUERY_CHECK_NULL(pSourceUids, code, lino, _end, terrno);
+    taosArrayDestroy(pVirtInfo->pSourceUids);
+    pVirtInfo->pSourceUids = pSourceUids;
+    for (int32_t i = 0; i < pInfo->cols.nCols; ++i) {
+      const SColRef *pCol = &pInfo->cols.pColRef[i];
+      bool selected = false;
+      for (int32_t j = 0; j < taosArrayGetSize(pTask->pTriggerSourceColIds); ++j) {
+        if (pCol->id == *(const col_id_t *)TARRAY_GET_ELEM(pTask->pTriggerSourceColIds, j)) {
+          selected = true;
+          break;
+        }
+      }
+      if (!selected || !pCol->hasRef) {
+        continue;
+      }
+      if (pCol->refType != 0) {
+        ST_TASK_DLOG("Skip external-referenced trigger source column, virtualUid:%" PRId64 ", colId:%d",
+                     pVirtInfo->tbUid, pCol->id);
+        continue;
+      }
+      SSHashObj *pColumns = pTask->pOrigTableCols;
+      if (pTask->pRealtimeContext != NULL && IS_PATCHING_VITRUAL_TABLE(pTask->pRealtimeContext)) {
+        pColumns = pTask->pRealtimeContext->patchContext.pOrigTableCols;
+      }
+      SSHashObj **ppDb = tSimpleHashGet(pColumns, pCol->refDbName, strlen(pCol->refDbName) + 1);
+      QUERY_CHECK_NULL(ppDb, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      SSTriggerOrigColumnInfo *pTable =
+          tSimpleHashGet(*ppDb, pCol->refTableName, strlen(pCol->refTableName) + 1);
+      QUERY_CHECK_NULL(pTable, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      bool exists = false;
+      for (int32_t j = 0; j < taosArrayGetSize(pSourceUids); ++j) {
+        if (pTable->uid == *(const int64_t *)TARRAY_GET_ELEM(pSourceUids, j)) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        QUERY_CHECK_NULL(taosArrayPush(pSourceUids, &pTable->uid), code, lino, _end, terrno);
+      }
+    }
+    ST_TASK_DLOG("Resolved trigger sources, virtualUid:%" PRId64 ", tables:%" PRIzu, pVirtInfo->tbUid,
+                 taosArrayGetSize(pSourceUids));
+  }
+
   pVirtInfo->colRefsInitialized = true;
 
 _end:
@@ -17028,6 +17358,10 @@ static int32_t stTriggerTaskCloneVirtTableInfo(SStreamTriggerTask *pTask, const 
   pDst->vgId = pSrc->vgId;
   tstrncpy(pDst->tbName, pSrc->tbName, sizeof(pDst->tbName));
   pDst->colRefsInitialized = pSrc->colRefsInitialized;
+  if (pSrc->pSourceUids != NULL) {
+    pDst->pSourceUids = taosArrayDup(pSrc->pSourceUids, NULL);
+    QUERY_CHECK_NULL(pDst->pSourceUids, code, lino, _end, terrno);
+  }
   if (pSrc->tbGids != NULL) {
     pDst->tbGids = taosArrayDup(pSrc->tbGids, NULL);
     QUERY_CHECK_NULL(pDst->tbGids, code, lino, _end, terrno);
@@ -18004,6 +18338,10 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   QUERY_CHECK_NULL(pTask->pReaderProgressSnapshots, code, lino, _end, terrno);
 
   pTask->maxDelayTagColId = 0;
+  if (pMsg->triggerSourceColIds != NULL) {
+    pTask->pTriggerSourceColIds = taosArrayDup(pMsg->triggerSourceColIds, NULL);
+    QUERY_CHECK_NULL(pTask->pTriggerSourceColIds, code, lino, _end, terrno);
+  }
   pTask->useDurationTagRuntime = false;
   memset(&pTask->eventTrueForInfo, 0, sizeof(pTask->eventTrueForInfo));
   memset(&pTask->startTrueForInfo, 0, sizeof(pTask->startTrueForInfo));
@@ -19083,6 +19421,8 @@ int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUnde
     taosArrayDestroy(pTask->pVirCalcSlots);
     pTask->pVirCalcSlots = NULL;
   }
+  taosArrayDestroy(pTask->pTriggerSourceColIds);
+  pTask->pTriggerSourceColIds = NULL;
   if (pTask->pVirtTrigBlock != NULL) {
     blockDataDestroy(pTask->pVirtTrigBlock);
     pTask->pVirtTrigBlock = NULL;
@@ -22117,7 +22457,8 @@ static int32_t stTriggerTaskProcNestedInputRspAt(SSTriggerRealtimeContext *pCont
     if (owner == STREAM_NESTED_INPUT_RECOVERY) {
       return pRsp->code;
     }
-    if (missingReaderTask && !stTriggerTaskConsumeMissingTaskRetry(&pSource->request.base)) {
+    if (missingReaderTask &&
+        !stTriggerTaskConsumeRealtimeMissingReaderRetry(pTask, &pSource->request.base, pRsp->code)) {
       pSource->inFlight = false;
       pSource->failed = true;
       pSource->errorCode = pRsp->code;
@@ -23953,13 +24294,16 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
         if (missingTask) {
           // A reader answers STREAM_TASK_NOT_EXIST while it is still being created - a deploy that adds
           // readers at runtime publishes them to the trigger before the vnode holds the task - or while it
-          // is being dropped. Retry such a pull within the missing-task budget so the race cannot stop the
-          // whole stream; only an exhausted budget is reported. Time-align rounds keep the fail-fast
-          // behavior because their round state is driven by the pull that failed.
-          bool retryQueued = pAhandle->timeAlignRound == 0 &&
-                             stTriggerTaskPullResendSafe(pReq, pTask->isVirtualTable) &&
-                             pReq->sessionId == STREAM_TRIGGER_REALTIME_SESSIONID &&
-                             stTriggerTaskConsumeMissingTaskRetry(pReq);
+          // is being dropped. A regular or virtual-table realtime stream also loses its local reader
+          // briefly when a vgroup changes leader and MNode redeploys it. MNode owns that reader lifecycle,
+          // so safe realtime pulls use a longer recovery window before turning the placement change into
+          // an all-stream failure. TASK_NOT_READY, virtual-table data pulls, and time-align rounds keep the
+          // shorter budget or fail-fast behavior so persistent binding and cursor problems still surface.
+          bool canRetry = pAhandle->timeAlignRound == 0 &&
+                          stTriggerTaskPullResendSafe(pReq, pTask->isVirtualTable) &&
+                          pReq->sessionId == STREAM_TRIGGER_REALTIME_SESSIONID;
+          canRetry = canRetry && stTriggerTaskConsumeRealtimeMissingReaderRetry(pTask, pReq, pRsp->code);
+          bool retryQueued = canRetry;
           if (!retryQueued) {
             *pErrTaskId = pStreamTask->taskId;
             code = pRsp->code;
@@ -26154,10 +26498,11 @@ static void stTriggerTaskPruneOrigTableVtbUid(SStreamTriggerTask *pTask, int64_t
   int32_t                 iter = 0;
   SSTriggerOrigTableInfo *pInfo = tSimpleHashIterate(pTask->pOrigTableInfos, NULL, &iter);
   while (pInfo != NULL) {
-    if (pInfo->pVtbUids != NULL) {
-      for (int32_t i = 0; i < TARRAY_SIZE(pInfo->pVtbUids);) {
-        if (*(int64_t *)TARRAY_GET_ELEM(pInfo->pVtbUids, i) == vtbUid) {
-          taosArrayRemove(pInfo->pVtbUids, i);
+    SArray *refs[] = {pInfo->pVtbUids, pInfo->pCalcVtbUids};
+    for (int32_t j = 0; j < 2; ++j) {
+      for (int32_t i = 0; i < taosArrayGetSize(refs[j]);) {
+        if (*(int64_t *)TARRAY_GET_ELEM(refs[j], i) == vtbUid) {
+          taosArrayRemove(refs[j], i);
         } else {
           i++;
         }
@@ -28005,17 +28350,22 @@ _end:
   return code;
 }
 
+static SSHashObj *stRealtimeGroupCalcWalMetas(const SSTriggerRealtimeGroup *pGroup) {
+  return pGroup->pCalcWalMetas == NULL ? pGroup->pWalMetas : pGroup->pCalcWalMetas;
+}
+
 static int32_t stRealtimeContextCollectWalVersions(SSTriggerRealtimeContext *pContext, SSTriggerWalProgress *pProgress,
                                                    SSTriggerRealtimeGroup *pGroup, const STimeWindow *pRange,
-                                                   SArray *pVersions) {
+                                                   SArray *pVersions, bool isCalc) {
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   SStreamTriggerTask *pTask = pContext->pTask;
   int32_t             matchedMetas = 0;
 
+  SSHashObj *pWalMetas = isCalc ? stRealtimeGroupCalcWalMetas(pGroup) : pGroup->pWalMetas;
   if (pTask->isVirtualTable) {
     int32_t   iter = 0;
-    SObjList *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter);
+    SObjList *pMetas = tSimpleHashIterate(pWalMetas, NULL, &iter);
     while (pMetas != NULL) {
       SSTriggerReaderDataKey *pReaderKey = tSimpleHashGetKey(pMetas, NULL);
       QUERY_CHECK_NULL(pReaderKey, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
@@ -28036,7 +28386,7 @@ static int32_t stRealtimeContextCollectWalVersions(SSTriggerRealtimeContext *pCo
           }
         }
       }
-      pMetas = tSimpleHashIterate(pGroup->pWalMetas, pMetas, &iter);
+      pMetas = tSimpleHashIterate(pWalMetas, pMetas, &iter);
     }
   } else {
     SObjList *pMetas = tSimpleHashGet(pGroup->pWalMetas, &pProgress->pTaskAddr->nodeId, sizeof(int32_t));
@@ -28421,7 +28771,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       while (pGroup != NULL) {
         if (pGroup->oldThreshold < pGroup->newThreshold || pGroup->repairCountDisorder) {
           STimeWindow range = stRealtimeGroupInputRange(pGroup);
-          code = stRealtimeContextCollectWalVersions(pContext, pProgress, pGroup, &range, pReq->versions);
+          code = stRealtimeContextCollectWalVersions(pContext, pProgress, pGroup, &range, pReq->versions, false);
           QUERY_CHECK_CODE(code, lino, _end);
         }
         pGroup = TD_DLIST_NODE_NEXT(pGroup);
@@ -28518,7 +28868,7 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       if (handledNestedPull) break;
       SSTriggerRealtimeGroup *pGroup = stRealtimeContextGetCurrentGroup(pContext);
       QUERY_CHECK_NULL(pGroup, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-      code = stRealtimeContextCollectWalVersions(pContext, pProgress, pGroup, &pContext->calcRange, pReq->versions);
+      code = stRealtimeContextCollectWalVersions(pContext, pProgress, pGroup, &pContext->calcRange, pReq->versions, true);
       QUERY_CHECK_CODE(code, lino, _end);
       break;
     }
@@ -28570,6 +28920,20 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
         }
         if (!hasExist) {
           void *px = taosArrayPush(pReq->cids, &pCol->info.colId);
+          QUERY_CHECK_NULL(px, code, lino, _end, terrno);
+        }
+      }
+      for (int32_t i = 0; i < taosArrayGetSize(pTask->pTriggerSourceColIds); ++i) {
+        col_id_t sourceColId = *(col_id_t *)TARRAY_GET_ELEM(pTask->pTriggerSourceColIds, i);
+        bool     hasExist = false;
+        for (int32_t j = 0; j < taosArrayGetSize(pReq->cids); ++j) {
+          if (*(col_id_t *)TARRAY_GET_ELEM(pReq->cids, j) == sourceColId) {
+            hasExist = true;
+            break;
+          }
+        }
+        if (!hasExist) {
+          void *px = taosArrayPush(pReq->cids, &sourceColId);
           QUERY_CHECK_NULL(px, code, lino, _end, terrno);
         }
       }
@@ -28692,7 +29056,9 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
           pInfo = tSimpleHashIterate(pTask->pOrigTableInfos, pInfo, &iter1);
           continue;
         }
-        if (tSimpleHashGetSize(pInfo->pTrigColMap) > 0) {
+        bool calcWalSource = taosArrayGetSize(pInfo->pCalcVtbUids) > 0 &&
+                             tSimpleHashGetSize(pInfo->pCalcColMap) > 0;
+        if (tSimpleHashGetSize(pInfo->pTrigColMap) > 0 || calcWalSource) {
           SSHashObj *pMatch = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_SMALLINT));
           QUERY_CHECK_NULL(pMatch, code, lino, _end, terrno);
           int64_t id[2] = {pInfo->tbSuid, pInfo->tbUid};
@@ -28709,6 +29075,12 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
             code = tSimpleHashPut(pMatch, pSlotId, sizeof(col_id_t), pColId, sizeof(col_id_t));
             QUERY_CHECK_CODE(code, lino, _end);
             pSlotId = tSimpleHashIterate(pInfo->pTrigColMap, pSlotId, &iter2);
+          }
+          if (calcWalSource && tSimpleHashGetSize(pMatch) == 0) {
+            col_id_t tsColId = PRIMARYKEY_TIMESTAMP_COL_ID;
+            code = tSimpleHashPut(pMatch, &pTask->trigTsSlotId, sizeof(col_id_t), &tsColId, sizeof(tsColId));
+            QUERY_CHECK_CODE(code, lino, _end);
+            ST_TASK_DLOG("registered calc-only table for WAL metadata, uid:%" PRId64, pInfo->tbUid);
           }
         }
         if (tSimpleHashGetSize(pInfo->pCalcColMap) > 0) {
@@ -31523,7 +31895,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
       pContext->calcRange.ekey = pGroup->newThreshold;
       STimeWindow metaRange = {.skey = INT64_MAX, .ekey = INT64_MIN};
       int32_t     iter1 = 0;
-      SObjList   *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &iter1);
+      SObjList   *pMetas = tSimpleHashIterate(stRealtimeGroupCalcWalMetas(pGroup), NULL, &iter1);
       while (pMetas != NULL) {
         SSTriggerWalMeta *pMeta = NULL;
         SObjListIter       iter2 = {0};
@@ -31532,7 +31904,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
           metaRange.skey = TMIN(metaRange.skey, pMeta->skey);
           metaRange.ekey = TMAX(metaRange.ekey, pMeta->ekey);
         }
-        pMetas = tSimpleHashIterate(pGroup->pWalMetas, pMetas, &iter1);
+        pMetas = tSimpleHashIterate(stRealtimeGroupCalcWalMetas(pGroup), pMetas, &iter1);
       }
       ST_TASK_DLOG("meta range is [%" PRId64 ", %" PRId64 "] for groupId:%" PRId64, metaRange.skey, metaRange.ekey,
                    pGroup->gid);
@@ -31686,7 +32058,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
           pVirtTableInfo = tSimpleHashIterate(pTask->pVirtTableInfos, pVirtTableInfo, &iter);
         }
         int32_t   metaIter = 0;
-        SObjList *pMetas = tSimpleHashIterate(pGroup->pWalMetas, NULL, &metaIter);
+        SObjList *pMetas = tSimpleHashIterate(stRealtimeGroupCalcWalMetas(pGroup), NULL, &metaIter);
         while (pMetas != NULL) {
           size_t                     keyLen = 0;
           const SSTriggerReaderDataKey *pReaderKey =
@@ -31705,7 +32077,7 @@ static int32_t stRealtimeContextSendCalcReq(SSTriggerRealtimeContext *pContext, 
                            pContext->calcRange.skey, pContext->calcRange.ekey);
             }
           }
-          pMetas = tSimpleHashIterate(pGroup->pWalMetas, pMetas, &metaIter);
+          pMetas = tSimpleHashIterate(stRealtimeGroupCalcWalMetas(pGroup), pMetas, &metaIter);
         }
         ST_TASK_DLOG("virtual calc WAL ranges prepared, groupId:%" PRId64 ", rangeCount:%d", pGroup->gid,
                      tSimpleHashGetSize(pContext->pRanges));
@@ -34552,14 +34924,7 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
     }
     QUERY_CHECK_CODE(pTask->nestedRecoveryError, lino, _end);
     if (pContext->haveReadCheckpoint && pTask->pNestedRecovery != NULL) {
-      SSTriggerNestedRecovery *pRecovery = pTask->pNestedRecovery;
-      code = stTriggerTaskDriveNestedReplay(pTask, pRecovery, now);
-      if (code != TSDB_CODE_SUCCESS && pTask->pNestedRecovery == pRecovery) {
-        code = stTriggerTaskAbortNestedRecovery(pTask, pRecovery, code);
-        stTriggerTaskSweepRetiredNestedRecoveries(pTask);
-      }
-      QUERY_CHECK_CODE(code, lino, _end);
-      goto _end;
+      goto _drive_nested_replay;
     }
   }
 
@@ -34793,14 +35158,7 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
     }
     QUERY_CHECK_CODE(pTask->nestedRecoveryError, lino, _end);
     if (pTask->pNestedRecovery != NULL) {
-      SSTriggerNestedRecovery *pRecovery = pTask->pNestedRecovery;
-      code = stTriggerTaskDriveNestedReplay(pTask, pRecovery, now);
-      if (code != TSDB_CODE_SUCCESS && pTask->pNestedRecovery == pRecovery) {
-        code = stTriggerTaskAbortNestedRecovery(pTask, pRecovery, code);
-        stTriggerTaskSweepRetiredNestedRecoveries(pTask);
-      }
-      QUERY_CHECK_CODE(code, lino, _end);
-      goto _end;
+      goto _drive_nested_replay;
     }
   }
 
@@ -35839,6 +36197,22 @@ _calc_done:
       }
     }
   }
+  goto _end;
+
+_drive_nested_replay: {
+  SSTriggerNestedRecovery *pRecovery = pTask->pNestedRecovery;
+  code = stTriggerTaskDriveNestedReplay(pTask, pRecovery, now);
+  if (code == TSDB_CODE_SUCCESS && pTask->pNestedRecovery == NULL) {
+    ST_TASK_DLOG("nested recovery cutover retired the realtime context, sessionId:%" PRIx64,
+                 pTask->pRealtimeContext->sessionId);
+    goto _record_stats;
+  }
+  if (code != TSDB_CODE_SUCCESS && pTask->pNestedRecovery == pRecovery) {
+    code = stTriggerTaskAbortNestedRecovery(pTask, pRecovery, code);
+    stTriggerTaskSweepRetiredNestedRecoveries(pTask);
+  }
+  QUERY_CHECK_CODE(code, lino, _end);
+}
 
 _end:
   streamFinishNotifyRound(&pTask->task, &pNotifyRound);
@@ -35904,6 +36278,7 @@ _end:
     atomic_store_32(&pTask->restoredReloadVersion, pTask->parsedReloadVersion);
     pTask->parsedReloadVersion = 0;
   }
+_record_stats:
   checkEndMonoUs = streamTaskGetMonotonicUs();
   stTaskStatsRecordTriggerCheck(pTask->pStats, false,
                                 checkEndMonoUs >= checkStartMonoUs ? (uint64_t)(checkEndMonoUs - checkStartMonoUs) : 0,
@@ -35913,6 +36288,58 @@ _end:
     ST_TASK_ELOG("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
   return code;
+}
+
+static bool stTriggerTaskVirtTableUsesSourceColumn(const SStreamTriggerTask *pTask,
+                                                   const SSTriggerVirtTableInfo *pInfo, int64_t uid) {
+  if (taosArrayGetSize(pTask->pTriggerSourceColIds) == 0) {
+    return true;
+  }
+  for (int32_t i = 0; i < taosArrayGetSize(pInfo->pSourceUids); ++i) {
+    if (*(const int64_t *)TARRAY_GET_ELEM(pInfo->pSourceUids, i) == uid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static int32_t stRealtimeGroupAppendCalcWalMeta(SSTriggerRealtimeGroup *pGroup, const SSTriggerVirtTableInfo *pInfo,
+                                                const SSTriggerReaderDataKey *pKey, const SSTriggerWalMeta *pMeta) {
+  if (pGroup->pCalcWalMetas == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  for (int32_t i = 0; i < taosArrayGetSize(pInfo->pCalcColRefs); ++i) {
+    const SSTriggerTableColRef *pRef = TARRAY_GET_ELEM(pInfo->pCalcColRefs, i);
+    if (pRef->otbUid != pKey->logicalUid) {
+      continue;
+    }
+    SObjList *pMetas = tSimpleHashGet(pGroup->pCalcWalMetas, pKey, sizeof(*pKey));
+    if (pMetas == NULL) {
+      SObjList metas = {0};
+      int32_t code = taosObjListInit(&metas, &pGroup->pContext->metaPool);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      code = tSimpleHashPut(pGroup->pCalcWalMetas, pKey, sizeof(*pKey), &metas, sizeof(metas));
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      pMetas = tSimpleHashGet(pGroup->pCalcWalMetas, pKey, sizeof(*pKey));
+    }
+    return taosObjListAppend(pMetas, (void *)pMeta);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool stHistoryGroupUsesSourceTable(const SStreamTriggerTask *pTask, const SSTriggerHistoryGroup *pGroup,
+                                          int64_t otbUid) {
+  if (pTask->pTriggerSourceColIds == NULL || taosArrayGetSize(pTask->pTriggerSourceColIds) == 0) return true;
+  if (pGroup == NULL || pGroup->pVirtTableInfos == NULL) return false;
+  for (int32_t i = 0; i < TARRAY_SIZE(pGroup->pVirtTableInfos); ++i) {
+    const SSTriggerVirtTableInfo *pVirtInfo = *(SSTriggerVirtTableInfo **)TARRAY_GET_ELEM(pGroup->pVirtTableInfos, i);
+    if (stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtInfo, otbUid)) return true;
+  }
+  return false;
 }
 
 static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, SSTriggerWalProgress *pProgress,
@@ -35994,6 +36421,24 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
           }
           continue;
         }
+        SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
+        SSTriggerReaderDataKey readerKey =
+            stTriggerTaskInternalReaderDataKey(pOrigTableInfo->tbSuid, pOrigTableInfo->tbUid, vgId);
+        for (int32_t j = 0; j < taosArrayGetSize(pOrigTableInfo->pCalcVtbUids); ++j) {
+          int64_t vtbUid = *(const int64_t *)TARRAY_GET_ELEM(pOrigTableInfo->pCalcVtbUids, j);
+          SSTriggerVirtTableInfo *pVirtInfo = tSimpleHashGet(pTask->pVirtTableInfos, &vtbUid, sizeof(vtbUid));
+          if (pVirtInfo == NULL) {
+            continue;
+          }
+          for (int32_t k = 0; k < taosArrayGetSize(pVirtInfo->tbGids); ++k) {
+            int64_t gid = *(const int64_t *)TARRAY_GET_ELEM(pVirtInfo->tbGids, k);
+            SSTriggerRealtimeGroup *pGroup = NULL;
+            code = stRealtimeContextGetOrCreateGroup(pContext, gid, pVirtInfo->vgId, &pGroup);
+            QUERY_CHECK_CODE(code, lino, _end);
+            code = stRealtimeGroupAppendCalcWalMeta(pGroup, pVirtInfo, &readerKey, &meta);
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+        }
         for (int32_t j = 0; j < TARRAY_SIZE(pOrigTableInfo->pVtbUids); j++) {
           int64_t                 vtbUid = *(int64_t *)TARRAY_GET_ELEM(pOrigTableInfo->pVtbUids, j);
           SSTriggerVirtTableInfo *pVirtTableInfo = tSimpleHashGet(pTask->pVirtTableInfos, &vtbUid, sizeof(int64_t));
@@ -36006,10 +36451,13 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
             SSTriggerRealtimeGroup *pGroup = NULL;
             code = stRealtimeContextGetOrCreateGroup(pContext, gid, pVirtTableInfo->vgId, &pGroup);
             QUERY_CHECK_CODE(code, lino, _end);
-            SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
-            SSTriggerReaderDataKey readerKey =
-                stTriggerTaskInternalReaderDataKey(pOrigTableInfo->tbSuid, pOrigTableInfo->tbUid, vgId);
-            code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, vtbUid, &pNotifyRound);
+            SSTriggerWalMeta triggerMeta = meta;
+            if (!stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtTableInfo, otbUid)) {
+              ST_TASK_DLOG("Skipped non-driving WAL, virtualUid:%" PRId64 ", uid:%" PRId64 ", ver:%" PRId64,
+                           vtbUid, otbUid, triggerMeta.ver);
+              continue;
+            }
+            code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &triggerMeta, nowNs, vtbUid, &pNotifyRound);
             QUERY_CHECK_CODE(code, lino, _end);
             if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) &&
                 stRealtimeGroupNeedCheck(pGroup) && !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -36929,6 +37377,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
                 ST_TASK_DLOG("skip history cutoff for retired virtual table %" PRId64, vtbUid);
                 continue;
               }
+              if (!stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtTableInfo, obtUid)) continue;
               for (int32_t k = 0; k < TARRAY_SIZE(pVirtTableInfo->tbGids); k++) {
                 int64_t  gid = *(int64_t *)TARRAY_GET_ELEM(pVirtTableInfo->tbGids, k);
                 int64_t *lastTs = tSimpleHashGet(pTask->pHistoryCutoffTime, &gid, sizeof(int64_t));
@@ -37169,6 +37618,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
                   STimeWindow range = {.skey = pGroup->oldThreshold + 1, .ekey = pGroup->newThreshold};
                   for (int32_t i = 0; i < TARRAY_SIZE(pVirtTableInfo->pTrigColRefs); i++) {
                     SSTriggerTableColRef *pRef = TARRAY_GET_ELEM(pVirtTableInfo->pTrigColRefs, i);
+                    if (!stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtTableInfo, pRef->otbUid)) {
+                      continue;
+                    }
                     ST_TASK_DLOG("virtual trigger range ref, virtualUid:%" PRId64 ", virtualGid:%" PRId64
                                  ", readerKind:%d, readerId:%" PRIu64 ", logicalUid:%" PRId64 ", vgId:%d",
                                  pVirtTableInfo->tbUid, gid, pRef->readerKey.readerKind,
@@ -37350,6 +37802,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
               ST_TASK_DLOG("skip wal trigger slice for retired virtual table %" PRId64, vtbUid);
               continue;
             }
+            if (!stTriggerTaskVirtTableUsesSourceColumn(pTask, pVirtTableInfo, otbUid)) {
+              continue;
+            }
             for (int32_t k = 0; k < TARRAY_SIZE(pVirtTableInfo->tbGids); k++) {
               int64_t virtualGid = *(int64_t *)TARRAY_GET_ELEM(pVirtTableInfo->tbGids, k);
               void   *px = tSimpleHashGet(pContext->pGroups, &virtualGid, sizeof(int64_t));
@@ -37510,8 +37965,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
           QUERY_CHECK_CODE(code, lino, _end);
           ST_TASK_DLOG("stored WAL calc slice, readerId:%" PRIu64 ", uid:%" PRId64 ", vgId:%d, rows:[%d,%d)",
                        readerKey.stableReaderId, readerKey.logicalUid, pOrigTableInfo->vgId, startIdx, endIdx);
-          for (int32_t j = 0; j < TARRAY_SIZE(pOrigTableInfo->pVtbUids); j++) {
-            int64_t                 vtbUid = *(int64_t *)TARRAY_GET_ELEM(pOrigTableInfo->pVtbUids, j);
+          SArray *pVirtUids = pGroup->pCalcWalMetas == NULL ? pOrigTableInfo->pVtbUids : pOrigTableInfo->pCalcVtbUids;
+          for (int32_t j = 0; j < taosArrayGetSize(pVirtUids); j++) {
+            int64_t                 vtbUid = *(int64_t *)TARRAY_GET_ELEM(pVirtUids, j);
             SSTriggerVirtTableInfo *pVirtTableInfo = tSimpleHashGet(pTask->pVirtTableInfos, &vtbUid, sizeof(int64_t));
             if (pVirtTableInfo == NULL) {
               ST_TASK_DLOG("skip wal calc slice for retired virtual table %" PRId64, vtbUid);
@@ -43065,6 +43521,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
             while (px != NULL) {
               SSTriggerHistoryGroup *pGroup = *(SSTriggerHistoryGroup **)px;
               bool inGroup = (tSimpleHashGet(pGroup->pTableMetas, &pGidData[i], sizeof(int64_t)) != NULL);
+              inGroup = inGroup && (!pContext->isHistory || stHistoryGroupUsesSourceTable(pTask, pGroup, pGidData[i]));
               if (inGroup && (pContext->gid == 0 || pContext->gid == pGroup->gid)) {
                 void *px2 = tSimpleHashGet(pContext->pFirstTsMap, &pGroup->gid, sizeof(int64_t));
                 if (px2 == NULL) {
@@ -44069,6 +44526,12 @@ static int32_t stRealtimeGroupInit(SSTriggerRealtimeGroup *pGroup, SSTriggerReal
   pGroup->pWalMetas = tSimpleHashInit(8, taosGetDefaultHashFunction(metaHashType));
   QUERY_CHECK_NULL(pGroup->pWalMetas, code, lino, _end, terrno);
   tSimpleHashSetFreeFp(pGroup->pWalMetas, (FDelete)taosObjListClear);
+  if (taosArrayGetSize(pTask->pTriggerSourceColIds) > 0 &&
+      BIT_FLAG_TEST_MASK(pTask->placeHolderBitmap, PLACE_HOLDER_PARTITION_ROWS)) {
+    pGroup->pCalcWalMetas = tSimpleHashInit(8, taosGetDefaultHashFunction(metaHashType));
+    QUERY_CHECK_NULL(pGroup->pCalcWalMetas, code, lino, _end, terrno);
+    tSimpleHashSetFreeFp(pGroup->pCalcWalMetas, (FDelete)taosObjListClear);
+  }
   code = taosObjListInit(&pGroup->tableUids, &pContext->tableUidPool);
   QUERY_CHECK_CODE(code, lino, _end);
   pGroup->pSeenTableUids = NULL;
@@ -44184,6 +44647,8 @@ static void stRealtimeGroupDestroy(void *ptr) {
     tSimpleHashCleanup(pGroup->pWalMetas);
     pGroup->pWalMetas = NULL;
   }
+  tSimpleHashCleanup(pGroup->pCalcWalMetas);
+  pGroup->pCalcWalMetas = NULL;
   taosObjListClear(&pGroup->tableUids);
   if (pGroup->pSeenTableUids != NULL) {
     tSimpleHashCleanup(pGroup->pSeenTableUids);
@@ -44647,6 +45112,22 @@ static void stRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
       }
     }
     pMetas = tSimpleHashIterate(pGroup->pWalMetas, pMetas, &iter);
+  }
+  if (pGroup->pCalcWalMetas != NULL && threshold != INT64_MIN) {
+    int32_t calcIter = 0;
+    SObjList *pCalcMetas = NULL;
+    while ((pCalcMetas = tSimpleHashIterate(pGroup->pCalcWalMetas, pCalcMetas, &calcIter)) != NULL) {
+      SObjListIter metaIter = {0};
+      taosObjListInitIter(pCalcMetas, &metaIter, TOBJLIST_ITER_FORWARD);
+      SSTriggerWalMeta *pMeta = NULL;
+      while ((pMeta = taosObjListIterNext(&metaIter)) != NULL) {
+        if (pMeta->ekey <= threshold) {
+          taosObjListPopObj(pCalcMetas, pMeta);
+        } else {
+          pMeta->skey = TMAX(pMeta->skey, threshold + 1);
+        }
+      }
+    }
   }
 
   taosObjListClear(&pGroup->tableUids);
@@ -46390,7 +46871,7 @@ static int32_t stRealtimeGroupNextDataBlock(SSTriggerRealtimeGroup *pGroup, SSDa
           code = stRealtimePeriodSetMerger(pContext, pGroup, vtbUid, &range);
         } else {
           code = stNewVtableMergerSetData(pContext->pCalcMerger, vtbUid, pTask->calcTsIndex, pTask->calcPkIndex, &range,
-                                          &pContext->pCalcTableUids, pInfo->pCalcColRefs, pGroup->pWalMetas,
+                                          &pContext->pCalcTableUids, pInfo->pCalcColRefs, stRealtimeGroupCalcWalMetas(pGroup),
                                           pContext->pSlices, NULL, stTriggerTaskRequiresOrderedInput(pTask));
         }
         QUERY_CHECK_CODE(code, lino, _end);
@@ -49842,6 +50323,15 @@ static int32_t stHistoryGroupAddVirtTableInfo(SSTriggerHistoryGroup *pGroup, con
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
+  if (pGroup->pContext->isHistory && taosArrayGetSize(pGroup->pContext->pTask->pTriggerSourceColIds) > 0) {
+    for (int32_t i = (int32_t)taosArrayGetSize(pInfoClone->pTrigColRefs) - 1; i >= 0; --i) {
+      SSTriggerTableColRef *pRef = TARRAY_GET_ELEM(pInfoClone->pTrigColRefs, i);
+      if (!stTriggerTaskVirtTableUsesSourceColumn(pGroup->pContext->pTask, pInfoClone, pRef->otbUid)) {
+        stTriggerTaskDestroyTableColRef(pRef);
+        taosArrayRemove(pInfoClone->pTrigColRefs, i);
+      }
+    }
+  }
   // The group owns the clone from this point, including on metadata allocation failure.
   SArray *pColRefs[] = {pInfoClone->pTrigColRefs, pInfoClone->pCalcColRefs};
   for (int32_t kind = 0; kind < 2; ++kind) {
@@ -50275,7 +50765,9 @@ static int32_t stHistoryGroupAddMetaDatas(SSTriggerHistoryGroup *pGroup, SArray 
         QUERY_CHECK_CODE(code, lino, _end);
       }
 
-      *pAdded = true;
+      if (!pContext->isHistory || stHistoryGroupUsesSourceTable(pTask, pGroup, pUids[i])) {
+        *pAdded = true;
+      }
 
       if (pTableMeta == NULL || pTableMeta->tbUid != pUids[i]) {
         pTableMeta = tSimpleHashGet(pGroup->pTableMetas, &pUids[i], sizeof(int64_t));
@@ -54252,7 +54744,7 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
             !stTriggerTaskPullResendSafe(&pInput->request.base, pTask->isVirtualTable)) {
           return pRsp->code;
         }
-        if (!stTriggerTaskConsumeMissingTaskRetry(&pInput->request.base)) {
+        if (!stTriggerTaskConsumeRealtimeMissingReaderRetry(pTask, &pInput->request.base, pRsp->code)) {
           return pRsp->code;
         }
         // The batch retry is a relative delay, so its deadline stays on the monotonic clock while the

@@ -648,19 +648,16 @@ int32_t streamTimeAlignBatchBuildFetchView(const SStreamRuntimeFuncInfo* pSrc, c
       pSrc->pStreamPesudoFuncVals == NULL || pSrc->isMultiGroupCalc || pEnvelope->skey > pEnvelope->ekey) {
     return TSDB_CODE_INVALID_PARA;
   }
+  uint64_t duration = (uint64_t)pEnvelope->ekey - (uint64_t)pEnvelope->skey;
+  if (duration > INT64_MAX) return TSDB_CODE_OUT_OF_RANGE;
 
   *ppParams = NULL;
-  int32_t nParams = taosArrayGetSize(pSrc->pStreamPesudoFuncVals);
-  SArray* pParams = taosArrayInit(nParams + 1, sizeof(SSTriggerCalcParam));
+  SArray* pParams = taosArrayInit(1, sizeof(SSTriggerCalcParam));
   if (pParams == NULL) return terrno;
-  if (taosArrayAddAll(pParams, pSrc->pStreamPesudoFuncVals) == NULL) {
-    taosArrayDestroy(pParams);
-    return terrno;
-  }
 
   SSTriggerCalcParam envelope = {.wstart = pEnvelope->skey,
                                  .wend = pEnvelope->ekey,
-                                 .wduration = pEnvelope->ekey - pEnvelope->skey};
+                                 .wduration = (int64_t)duration};
   if (taosArrayPush(pParams, &envelope) == NULL) {
     taosArrayDestroy(pParams);
     return terrno;
@@ -668,7 +665,7 @@ int32_t streamTimeAlignBatchBuildFetchView(const SStreamRuntimeFuncInfo* pSrc, c
 
   *pView = *pSrc;
   pView->pStreamPesudoFuncVals = pParams;
-  pView->curIdx = nParams;
+  pView->curIdx = 0;
   *ppParams = pParams;
   return TSDB_CODE_SUCCESS;
 }

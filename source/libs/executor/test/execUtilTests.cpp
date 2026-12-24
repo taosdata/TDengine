@@ -17456,10 +17456,150 @@ TEST_F(StreamExchangeFetchRequestTest, HistoryReaderContinuationOmitsWindowBatch
     EXPECT_EQ(decoded.pStRtFuncInfo->sessionId, runtime_.sessionId);
     EXPECT_TRUE(decoded.pStRtFuncInfo->withExternalWindow);
     EXPECT_TRUE(decoded.pStRtFuncInfo->externalWindowNeedsPrevRow);
-    EXPECT_EQ(taosArrayGetSize(decoded.pStRtFuncInfo->pStreamPesudoFuncVals), reset ? 64U : 0U);
+    EXPECT_EQ(taosArrayGetSize(decoded.pStRtFuncInfo->pStreamPesudoFuncVals), reset ? 2U : 0U);
     tDestroySResFetchReq(&decoded);
   }
   EXPECT_EQ(taosArrayGetSize(runtime_.pStreamPesudoFuncVals), 64U);
+}
+
+TEST_F(StreamExchangeFetchRequestTest, TimeAlignVtableContinuationOmitsWindowBatch) {
+  runtime_.isMultiGroupCalc = false;
+  runtime_.withExternalWindow = false;
+  runtime_.externalWindowNeedsPrevRow = false;
+  runtime_.triggerType = STREAM_TRIGGER_SLIDING;
+  runtime_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  runtime_.pStreamPesudoFuncVals = taosArrayInit(64, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(runtime_.pStreamPesudoFuncVals, nullptr);
+  for (int32_t i = 0; i < 64; ++i) {
+    SSTriggerCalcParam param = makeExternalWindowParam(100 + i, 100 + i, 0, 0);
+    ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &param), nullptr);
+  }
+  STableScanOperatorParam scan = {};
+  scan.paramType = DYN_TYPE_SCAN_PARAM;
+  scan.dynType = DYN_TYPE_VSTB_SINGLE_SCAN;
+  scan.isNewParam = false;
+  SOperatorParam op = {};
+  op.opType = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  op.value = &scan;
+  request_.pOpParam = &op;
+  request_.reset = false;
+
+  auto bytes = Encode(TDMT_STREAM_FETCH, true, false);
+  ASSERT_FALSE(bytes.empty());
+  SResFetchReq decoded = {};
+  ASSERT_EQ(tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded), TSDB_CODE_SUCCESS);
+  ASSERT_NE(decoded.pStRtFuncInfo, nullptr);
+  EXPECT_EQ(taosArrayGetSize(decoded.pStRtFuncInfo->pStreamPesudoFuncVals), 0);
+  ASSERT_NE(decoded.pOpParam, nullptr);
+  ASSERT_EQ(decoded.pOpParam->opType, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN);
+  const auto* decodedScan = static_cast<const STableScanOperatorParam*>(decoded.pOpParam->value);
+  ASSERT_NE(decodedScan, nullptr);
+  EXPECT_EQ(decodedScan->dynType, DYN_TYPE_VSTB_SINGLE_SCAN);
+  EXPECT_FALSE(decodedScan->isNewParam);
+  tDestroySResFetchReq(&decoded);
+  EXPECT_EQ(taosArrayGetSize(runtime_.pStreamPesudoFuncVals), 64);
+}
+
+TEST_F(StreamExchangeFetchRequestTest, SingleGroupReaderFetchSizeDoesNotGrowWithWindowBatch) {
+  runtime_.isMultiGroupCalc = false;
+  runtime_.withExternalWindow = false;
+  runtime_.externalWindowNeedsPrevRow = false;
+  runtime_.triggerType = STREAM_TRIGGER_SLIDING;
+  runtime_.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+  runtime_.curIdx = 0;
+  runtime_.pStreamPesudoFuncVals = taosArrayInit(64, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(runtime_.pStreamPesudoFuncVals, nullptr);
+  SSTriggerCalcParam first = makeExternalWindowParam(100, 200, 0, 0);
+  first.hasPrevWindow = true;
+  first.prevWstart = 50;
+  first.prevWend = 99;
+  ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &first), nullptr);
+
+  auto encodeAndDecode = [this](bool reset, std::vector<uint8_t>* pBytes, SResFetchReq* pDecoded) {
+    request_.reset = reset;
+    *pBytes = Encode(TDMT_STREAM_FETCH, true, true);
+    ASSERT_FALSE(pBytes->empty());
+    ASSERT_EQ(tDeserializeSResFetchReq(pBytes->data(), pBytes->size(), pDecoded), TSDB_CODE_SUCCESS);
+  };
+  for (bool reset : {true, false}) {
+    std::vector<uint8_t> small;
+    SResFetchReq         smallDecoded = {};
+    encodeAndDecode(reset, &small, &smallDecoded);
+    ASSERT_NE(smallDecoded.pStRtFuncInfo, nullptr);
+    EXPECT_EQ(taosArrayGetSize(smallDecoded.pStRtFuncInfo->pStreamPesudoFuncVals), reset ? 1 : 0);
+    if (reset) {
+      EXPECT_EQ(smallDecoded.pStRtFuncInfo->curIdx, 0);
+      const auto* param = static_cast<const SSTriggerCalcParam*>(
+          taosArrayGet(smallDecoded.pStRtFuncInfo->pStreamPesudoFuncVals, smallDecoded.pStRtFuncInfo->curIdx));
+      ASSERT_NE(param, nullptr);
+      EXPECT_TRUE(tEqualSTriggerCalcParamValues(param, &first));
+    }
+
+    for (int32_t i = 1; i < 40960; ++i) {
+      SSTriggerCalcParam param = makeExternalWindowParam(100 + i, 200 + i, 0, 0);
+      ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &param), nullptr);
+    }
+    runtime_.curIdx = 40959;
+    auto* last = static_cast<SSTriggerCalcParam*>(taosArrayGet(runtime_.pStreamPesudoFuncVals, runtime_.curIdx));
+    ASSERT_NE(last, nullptr);
+    last->hasPrevWindow = true;
+    last->prevWstart = 40000;
+    last->prevWend = 40049;
+    std::vector<uint8_t> large;
+    SResFetchReq         largeDecoded = {};
+    encodeAndDecode(reset, &large, &largeDecoded);
+    ASSERT_NE(largeDecoded.pStRtFuncInfo, nullptr);
+    EXPECT_EQ(large.size(), small.size());
+    EXPECT_LT(large.size(), 256);
+    EXPECT_EQ(taosArrayGetSize(largeDecoded.pStRtFuncInfo->pStreamPesudoFuncVals), reset ? 1 : 0);
+    if (reset) {
+      EXPECT_EQ(largeDecoded.pStRtFuncInfo->curIdx, 0);
+      const auto* param = static_cast<const SSTriggerCalcParam*>(
+          taosArrayGet(largeDecoded.pStRtFuncInfo->pStreamPesudoFuncVals, largeDecoded.pStRtFuncInfo->curIdx));
+      ASSERT_NE(param, nullptr);
+      EXPECT_TRUE(tEqualSTriggerCalcParamValues(param, last));
+    }
+    tDestroySResFetchReq(&smallDecoded);
+    tDestroySResFetchReq(&largeDecoded);
+    taosArrayClear(runtime_.pStreamPesudoFuncVals);
+    ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &first), nullptr);
+    runtime_.curIdx = 0;
+  }
+  EXPECT_EQ(runtime_.curIdx, 0);
+  EXPECT_EQ(taosArrayGetSize(runtime_.pStreamPesudoFuncVals), 1);
+}
+
+TEST_F(StreamExchangeFetchRequestTest, ExternalWindowReaderFetchSendsOnlyRangeEndpoints) {
+  runtime_.isMultiGroupCalc = false;
+  runtime_.withExternalWindow = true;
+  runtime_.triggerType = STREAM_TRIGGER_SLIDING;
+  runtime_.curIdx = 50;
+  runtime_.pStreamPesudoFuncVals = taosArrayInit(100, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(runtime_.pStreamPesudoFuncVals, nullptr);
+  for (int32_t i = 0; i < 100; ++i) {
+    SSTriggerCalcParam param = makeExternalWindowParam(100 + i, 200 + i, 0, 0);
+    ASSERT_NE(taosArrayPush(runtime_.pStreamPesudoFuncVals, &param), nullptr);
+  }
+
+  request_.reset = true;
+  auto bytes = Encode(TDMT_STREAM_FETCH, true, true);
+  ASSERT_FALSE(bytes.empty());
+  SResFetchReq decoded = {};
+  ASSERT_EQ(tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded), TSDB_CODE_SUCCESS);
+  ASSERT_NE(decoded.pStRtFuncInfo, nullptr);
+  ASSERT_EQ(taosArrayGetSize(decoded.pStRtFuncInfo->pStreamPesudoFuncVals), 2);
+  EXPECT_EQ(decoded.pStRtFuncInfo->curIdx, 0);
+  const auto* first =
+      static_cast<const SSTriggerCalcParam*>(taosArrayGet(decoded.pStRtFuncInfo->pStreamPesudoFuncVals, 0));
+  const auto* last =
+      static_cast<const SSTriggerCalcParam*>(taosArrayGet(decoded.pStRtFuncInfo->pStreamPesudoFuncVals, 1));
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(last, nullptr);
+  EXPECT_EQ(first->wstart, 100);
+  EXPECT_EQ(last->wend, 299);
+  tDestroySResFetchReq(&decoded);
+  EXPECT_EQ(runtime_.curIdx, 50);
+  EXPECT_EQ(taosArrayGetSize(runtime_.pStreamPesudoFuncVals), 100);
 }
 
 TEST_F(StreamExchangeFetchRequestTest, GroupedContinuationKeepsEnvelopeWithoutReplacingNestedContext) {
@@ -30463,6 +30603,111 @@ TEST_F(ReaderGroupScanTest, MissingGroupsAreDeduplicatedUnsignedAndBatchedThroug
   ASSERT_EQ(0, fetch());
   EXPECT_EQ(0, taosArrayGetSize(results_));
   EXPECT_FALSE(more_);
+}
+
+TEST_F(ReaderGroupScanTest, OrdinaryTableGroupsShareReadAndKeepGroupOrder) {
+  const STableKeyInfo keys[] = {{7001, 11, 7}, {7002, 12, 8}};
+  for (const auto &key : keys) {
+    appendStreamGroupRead(&runtime_.funcInfo, key.baseGId, {key.uid});
+    ASSERT_NE(nullptr, taosArrayPush(scan_.base.pTableListInfo->pTableList, &key));
+  }
+  ASSERT_EQ(0, execUtilTestSortStreamTableGroups(scan_.base.pTableListInfo));
+  ReaderGroupStorage storage;
+  scan_.base.readHandle.vnode = &storage;
+  scan_.base.readerAPI.tsdReaderOpen = readerGroupOpen;
+  scan_.base.readerAPI.tsdReaderClose = readerGroupClose;
+  scan_.base.readerAPI.tsdSetQueryTableList = readerGroupSetTables;
+  scan_.base.readerAPI.tsdReaderResetStatus = readerGroupReset;
+  task_.storageAPI.tsdReader = scan_.base.readerAPI;
+  task_.storageAPI.tsdReader.tsdNextDataBlock = +[](void *reader, bool *more) {
+    auto *storage = static_cast<ReaderGroupStorage *>(reader);
+    *more = storage->index < storage->tables.size() * 2;
+    if (*more) {
+      const auto &key = storage->tables[storage->tables.size() - 1 - storage->index++ % storage->tables.size()];
+      storage->block->info.id.uid = key.uid;
+      storage->block->info.rows = 1;
+    }
+    return 0;
+  };
+  task_.storageAPI.tsdReader.tsdReaderRetrieveDataBlock = readerGroupRetrieve;
+  task_.storageAPI.tsdReader.tsdReaderReleaseDataBlock = readerGroupRelease;
+  task_.execModel = OPTR_EXEC_MODEL_STREAM;
+  op_.pPhyNode = reinterpret_cast<SPhysiNode *>(&node_);
+  scan_.base.dataBlockLoadFlag = FUNC_DATA_REQUIRED_DATA_LOAD;
+  scan_.base.limitInfo.limit.limit = -1;
+  scan_.base.limitInfo.slimit.limit = -1;
+  scan_.base.cond.type = TIMEWINDOW_RANGE_CONTAINED;
+  scan_.base.cond.order = TSDB_ORDER_ASC;
+  scan_.base.cond.twindows = {100, 200};
+  scan_.sample.sampleRatio = 1;
+  scan_.ignoreTag = true;
+
+  ASSERT_EQ(0, fetch());
+  ASSERT_EQ(4, taosArrayGetSize(results_));
+  for (int i = 0; i < 4; ++i) {
+    const auto *block = static_cast<const SSDataBlock *>(taosArrayGetP(results_, i));
+    EXPECT_EQ(keys[i / 2].uid, block->info.id.uid);
+    EXPECT_EQ(keys[i / 2].baseGId, block->info.id.baseGId);
+  }
+  EXPECT_EQ(1, storage.sets);
+  EXPECT_FALSE(more_);
+  ASSERT_EQ(0, scanTestResetTableScanOperatorState(&op_));
+  EXPECT_EQ(nullptr, scan_.base.dataReader);
+  EXPECT_EQ(nullptr, scan_.pStreamScanBatch);
+}
+
+TEST_F(ReaderGroupScanTest, OrdinaryTableGroupsFallbackOnBatchLimitKeepsRowsAndOrder) {
+  const STableKeyInfo keys[] = {{7001, 11, 7}, {7002, 12, 8}};
+  for (const auto &key : keys) {
+    appendStreamGroupRead(&runtime_.funcInfo, key.baseGId, {key.uid});
+    ASSERT_NE(nullptr, taosArrayPush(scan_.base.pTableListInfo->pTableList, &key));
+  }
+  ASSERT_EQ(0, execUtilTestSortStreamTableGroups(scan_.base.pTableListInfo));
+  ReaderGroupStorage storage;
+  scan_.base.readHandle.vnode = &storage;
+  scan_.base.readerAPI.tsdReaderOpen = readerGroupOpen;
+  scan_.base.readerAPI.tsdReaderClose = readerGroupClose;
+  scan_.base.readerAPI.tsdSetQueryTableList = readerGroupSetTables;
+  scan_.base.readerAPI.tsdReaderResetStatus = readerGroupReset;
+  task_.storageAPI.tsdReader = scan_.base.readerAPI;
+  task_.storageAPI.tsdReader.tsdNextDataBlock = +[](void *reader, bool *more) {
+    auto *storage = static_cast<ReaderGroupStorage *>(reader);
+    const size_t total = storage->tables.size() * 600;
+    *more = storage->index < total;
+    if (*more) {
+      const auto &key = storage->tables[storage->index / 600];
+      ++storage->index;
+      storage->block->info.id.uid = key.uid;
+      storage->block->info.rows = 1;
+    }
+    return 0;
+  };
+  task_.storageAPI.tsdReader.tsdReaderRetrieveDataBlock = readerGroupRetrieve;
+  task_.storageAPI.tsdReader.tsdReaderReleaseDataBlock = readerGroupRelease;
+  task_.execModel = OPTR_EXEC_MODEL_STREAM;
+  op_.pPhyNode = reinterpret_cast<SPhysiNode *>(&node_);
+  scan_.base.dataBlockLoadFlag = FUNC_DATA_REQUIRED_DATA_LOAD;
+  scan_.base.limitInfo.limit.limit = -1;
+  scan_.base.limitInfo.slimit.limit = -1;
+  scan_.base.cond.type = TIMEWINDOW_RANGE_CONTAINED;
+  scan_.base.cond.order = TSDB_ORDER_ASC;
+  scan_.base.cond.twindows = {100, 200};
+  scan_.sample.sampleRatio = 1;
+  scan_.ignoreTag = true;
+
+  ASSERT_EQ(0, fetch());
+  ASSERT_EQ(1200, taosArrayGetSize(results_));
+  for (int i = 0; i < 1200; ++i) {
+    const auto *block = static_cast<const SSDataBlock *>(taosArrayGetP(results_, i));
+    EXPECT_EQ(keys[i / 600].uid, block->info.id.uid);
+    EXPECT_EQ(keys[i / 600].baseGId, block->info.id.baseGId);
+  }
+  EXPECT_FALSE(more_);
+  // The oversized batch is discarded and re-read group by group through the normal path.
+  EXPECT_EQ(3, storage.sets);
+  EXPECT_EQ(2, storage.resets);
+  ASSERT_EQ(0, scanTestResetTableScanOperatorState(&op_));
+  EXPECT_EQ(nullptr, scan_.pStreamScanBatch);
 }
 
 TEST_F(ReaderGroupScanTest, AllSubgroupsTablesBlocksAndRoundsFinishBeforeBoundary) {

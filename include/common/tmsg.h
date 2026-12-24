@@ -2245,7 +2245,8 @@ typedef struct {
       uint32_t maxSecLevel : 3;  // per-user
       uint32_t sodInitial  : 1;  // cluster-wide: 1 = SoD still in initial phase
       uint32_t macActive   : 1;  // cluster-wide: 1 = MAC mandatory mode activated
-      uint32_t reserved    : 24;
+      uint32_t streamTriggerSourceCols : 1;
+      uint32_t reserved    : 23;
     };
   };
 } SConnectRsp;

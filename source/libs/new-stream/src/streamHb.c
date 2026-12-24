@@ -137,6 +137,7 @@ int32_t streamHbBuildRequestMsg(SStreamHbMsg* pMsg, bool* skipHb) {
 
   pMsg->dnodeId = (*gStreamMgmt.getDnode)(gStreamMgmt.dnode);
   pMsg->runnerThreadNum = tsNumOfStreamRunnerThreads;
+  pMsg->supportsTriggerSourceCols = true;
   pMsg->streamGId = stmAddFetchStreamGid();
 
   TAOS_CHECK_EXIT(stmBuildHbStreamsStatusReq(pMsg));

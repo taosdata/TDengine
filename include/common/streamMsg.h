@@ -106,10 +106,11 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_OPTION_PRECREATE_OUTPUT_ANALYZED     BIT_FLAG_MASK(10)
 #define STREAM_OPTION_OUTPUT_NEEDS_GROUP_VALUES     BIT_FLAG_MASK(11)
 #define STREAM_OPTION_TSMA                          BIT_FLAG_MASK(12)
+#define STREAM_OPTION_TRIGGER_SOURCE_COLS           BIT_FLAG_MASK(13)
+#define STREAM_OPTION_CALC_READ_VGROUPS             BIT_FLAG_MASK(14)
 // Set on a trigger/runner deploy entry that must carry a notification record in the heartbeat
 // response deploy extension. A set bit with no record rejects the whole response.
-#define STREAM_OPTION_NOTIFY_PERSIST                BIT_FLAG_MASK(13)
-#define STREAM_OPTION_CALC_READ_VGROUPS             BIT_FLAG_MASK(14)
+#define STREAM_OPTION_NOTIFY_PERSIST                BIT_FLAG_MASK(15)
 #define STREAM_TIME_ALIGN_FRAME_MAGIC               UINT32_C(0x4e575441)
 #define STREAM_TIME_ALIGN_FRAME_VERSION             1
 #define STREAM_RESULT_ADMISSION_FRAME_MAGIC         UINT32_C(0x4e575241)
@@ -651,6 +652,9 @@ typedef struct SCMCreateStreamReq {
   // txnId baked in there would outlive the txn. The authoritative persisted copy
   // is SStreamObj.txnId.
   txn_id_t txnId;
+
+  // Virtual trigger columns whose referenced entities drive window input.
+  SArray* triggerSourceColIds;  // SArray<col_id_t>
 
   // batch-meta-txn (stream phase 2): 1 when the INTO target already exists, whatever
   // its type. Needed because outStbExists above is only set for an existing SUPER
@@ -1197,6 +1201,7 @@ typedef SStreamTask SStmTaskStatusMsg;
 #define STREAM_HB_OBSERVABILITY_VERSION_V1 1
 #define STREAM_HB_READER_DEPLOY_EPOCH_MAGIC UINT32_C(0x52444550)  // RDEP
 #define STREAM_HB_READER_RUNTIME_MAGIC      UINT32_C(0x5252554E)  // RRUN
+#define STREAM_HB_TRIGGER_SOURCE_COLS_MAGIC UINT32_C(0x5453434c)  // TSCL
 #define STREAM_HB_SCHEMA_ACK_MAGIC         UINT32_C(0x5341434B)  // SACK
 #define STREAM_HB_NOTIFY_PERSIST_MAGIC     UINT32_C(0x4E504453)  // NPDS
 #define STREAM_NOTIFY_PERSIST_VERSION      2
@@ -1294,6 +1299,7 @@ typedef struct SStreamHbMsg {
   SArray* pTaskMetrics;  // SArray<SStreamTaskMetricsEntry>
   int64_t readerDeployEpoch;  // Nonzero when the target can discard a retired remote Reader deployment.
   SStreamReaderRuntime readerRuntime;
+  bool    supportsTriggerSourceCols;
 } SStreamHbMsg;
 
 int32_t tEncodeStreamHbMsg(SEncoder* pEncoder, const SStreamHbMsg* pReq);
@@ -1404,6 +1410,7 @@ typedef struct {
   int8_t  nodelayCreateSubtable;  // 1 = create sub-tables at stream create time; 0 = create on the fly during trigger
   SStreamTimeConfig timeConfig;
   SArray* pCalcReadVgIds;
+  SArray* triggerSourceColIds;  // SArray<col_id_t>
 } SStreamTriggerDeployMsg;
 
 typedef struct SStreamRunnerDeployMsg {

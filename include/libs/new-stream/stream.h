@@ -37,6 +37,10 @@ extern "C" {
 
 #define STREAM_ACT_MIN_DELAY_MSEC (STREAM_MAX_GROUP_NUM * STREAM_HB_INTERVAL_MS)
 #define STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT 10
+// MNode detects a stale Reader after one 30-second isolation window and may need
+// a second vgroup health-check slot before it can redeploy the Reader.  Forty
+// pull retries cover two health-check cycles and leave deployment time to spare.
+#define STREAM_PULL_READER_RECOVERY_RETRY_LIMIT 40
 
 #define STREAM_FLAG_TRIGGER_READER  (1 << 0)
 #define STREAM_FLAG_TOP_RUNNER      (1 << 1)

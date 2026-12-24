@@ -2462,7 +2462,7 @@ _end:
 
 static int32_t setTableScanBlockGroupId(const STableScanInfo* pInfo, SSDataBlock* pBlock) {
   STableListInfo* pTableList = pInfo->base.pTableListInfo;
-  if (pTableList->groupOffset != NULL) {
+  if (pTableList->groupOffset != NULL && !pInfo->streamScanBatchCollecting) {
     const STableKeyInfo* pGroup = tableListGetInfo(pTableList, pInfo->tableStartIndex);
     if (pGroup == NULL) return TSDB_CODE_INVALID_PARA;
     pBlock->info.id.groupId = pGroup->groupId;
@@ -4548,6 +4548,170 @@ static int32_t readerGroupTableScan(SOperatorInfo* pOperator, SSDataBlock** ppRe
   return code;
 }
 
+enum {
+  STREAM_SCAN_BATCH_TABLES = 128,
+  STREAM_SCAN_BATCH_BLOCKS = 1024,
+  STREAM_SCAN_BATCH_BYTES = 8 * 1024 * 1024,
+};
+
+typedef struct {
+  SSDataBlock* block;
+  int32_t      tableIndex;
+  int32_t      sequence;
+} SStreamScanBatchBlock;
+
+static void destroyStreamScanBatchBlock(void* value) {
+  blockDataDestroy(((SStreamScanBatchBlock*)value)->block);
+}
+
+static void clearStreamScanBatch(STableScanInfo* info) {
+  taosArrayClearEx(info->pStreamScanBatch, destroyStreamScanBatchBlock);
+  info->streamScanBatchIndex = 0;
+  info->streamScanBatchCollecting = false;
+}
+
+static void destroyStreamScanBatch(STableScanInfo* info) {
+  taosArrayDestroyEx(info->pStreamScanBatch, destroyStreamScanBatchBlock);
+  info->pStreamScanBatch = NULL;
+  info->streamScanBatchIndex = 0;
+  info->streamScanBatchCollecting = false;
+}
+
+static int32_t compareStreamScanBatchBlocks(const void* left, const void* right) {
+  const SStreamScanBatchBlock* first = left;
+  const SStreamScanBatchBlock* second = right;
+  return first->tableIndex == second->tableIndex ? first->sequence - second->sequence
+                                                : (first->tableIndex < second->tableIndex ? -1 : 1);
+}
+
+static bool canBatchStreamTableScan(const SOperatorInfo* op) {
+  const STableScanInfo* info = op->info;
+  const SExecTaskInfo* task = op->pTaskInfo;
+  const STableScanPhysiNode* node = op->pPhyNode;
+  const SStreamRuntimeFuncInfo* runtime = task->pStreamRuntimeInfo == NULL ? NULL : GET_STM_RTINFO(task);
+  if (task->execModel != OPTR_EXEC_MODEL_STREAM || task->pRoot != op ||
+      task->localFetch.directBlock || node == NULL || !node->scan.useTriggerTableList || op->dynamicTask ||
+      node->scan.node.dynamicOp || node->scan.node.pLimit || node->scan.node.pSlimit || info->virtualStableScan ||
+      info->fastInterval || info->filesetDelimited || info->needCountEmptyTable || info->intervalLimit > 0 ||
+      info->pAlignStage != NULL || info->base.remoteFilter != NULL || info->base.cond.type != TIMEWINDOW_RANGE_CONTAINED ||
+      info->base.cond.order != TSDB_ORDER_ASC || info->scanInfo.numOfAsc != 1 || info->scanInfo.numOfDesc != 0 ||
+      info->sample.sampleRatio != 1 || info->base.dataBlockLoadFlag != FUNC_DATA_REQUIRED_DATA_LOAD ||
+      runtime == NULL || !runtime->isMultiGroupCalc || taosArrayGetSize(runtime->curGrpRead) < 2) {
+    return false;
+  }
+  const SSTriggerGroupReadInfo* first = taosArrayGet(runtime->curGrpRead, 0);
+  for (int32_t index = 1; index < taosArrayGetSize(runtime->curGrpRead); ++index) {
+    const SSTriggerGroupReadInfo* group = taosArrayGet(runtime->curGrpRead, index);
+    if (group->firstParam.wstart != first->firstParam.wstart || group->firstParam.wend != first->firstParam.wend ||
+        group->lastParam.wstart != first->lastParam.wstart || group->lastParam.wend != first->lastParam.wend) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static int32_t collectStreamScanBatch(SOperatorInfo* op, int32_t first, int32_t count) {
+  STableScanInfo* info = op->info;
+  STableListInfo* tables = info->base.pTableListInfo;
+  STableKeyInfo* keys = tableListGetInfo(tables, first);
+  bool opened = false;
+  if (info->pStreamScanBatch == NULL) {
+    info->pStreamScanBatch = taosArrayInit(count, sizeof(SStreamScanBatchBlock));
+    if (info->pStreamScanBatch == NULL) return terrno;
+  }
+  TAOS_CHECK_RETURN(openOrRebindTableReader(&info->base, keys, count, info->pResBlock, GET_TASKID(op->pTaskInfo),
+                                          &info->pIgnoreTables, &opened));
+  taosHashClear(info->pIgnoreTables);
+  info->streamScanBatchCollecting = true;
+  size_t bytes = 0;
+  for (;;) {
+    SSDataBlock* block = NULL;
+    TAOS_CHECK_RETURN(doTableScanImplNext(op, &block));
+    if (block == NULL) break;
+    int32_t* index = taosHashGet(tables->map, &block->info.id.uid, sizeof(block->info.id.uid));
+    if (index == NULL || *index < first || *index >= first + count) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    int32_t sequence = taosArrayGetSize(info->pStreamScanBatch);
+    if (sequence >= STREAM_SCAN_BATCH_BLOCKS || blockDataGetSize(block) > STREAM_SCAN_BATCH_BYTES - bytes) {
+      qDebug("%s stream table scan batch exceeded buffer limit, first:%d, tables:%d",
+             GET_TASKID(op->pTaskInfo), first, count);
+      info->streamScanBatchDisabled = true;
+      clearStreamScanBatch(info);
+      return TSDB_CODE_SUCCESS;
+    }
+    SStreamScanBatchBlock entry = {.tableIndex = *index, .sequence = sequence};
+    TAOS_CHECK_RETURN(createOneDataBlock(block, true, &entry.block));
+    size_t memory = blockDataGetMemorySize(entry.block);
+    if (memory > STREAM_SCAN_BATCH_BYTES - bytes) {
+      blockDataDestroy(entry.block);
+      qDebug("%s stream table scan batch exceeded memory limit, first:%d, tables:%d",
+             GET_TASKID(op->pTaskInfo), first, count);
+      info->streamScanBatchDisabled = true;
+      clearStreamScanBatch(info);
+      return TSDB_CODE_SUCCESS;
+    }
+    if (taosArrayPush(info->pStreamScanBatch, &entry) == NULL) {
+      blockDataDestroy(entry.block);
+      return terrno;
+    }
+    bytes += memory;
+  }
+  info->streamScanBatchCollecting = false;
+  taosArraySort(info->pStreamScanBatch, compareStreamScanBatchBlocks);
+  qDebug("%s stream table scan batch read tables:%d, blocks:%d, bytes:%" PRIzu, GET_TASKID(op->pTaskInfo), count,
+         (int32_t)taosArrayGetSize(info->pStreamScanBatch), bytes);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t nextStreamScanBatch(SOperatorInfo* op, SSDataBlock** result, bool* handled) {
+  STableScanInfo* info = op->info;
+  *handled = false;
+  *result = NULL;
+  if (info->streamScanBatchDisabled || (info->currentGroupId >= 0 && info->pStreamScanBatch == NULL)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (info->pStreamScanBatch == NULL && !canBatchStreamTableScan(op)) {
+    info->streamScanBatchDisabled = true;
+    const SStreamRuntimeFuncInfo* runtime =
+        op->pTaskInfo->pStreamRuntimeInfo == NULL ? NULL : GET_STM_RTINFO(op->pTaskInfo);
+    if (runtime != NULL && runtime->isMultiGroupCalc && taosArrayGetSize(runtime->curGrpRead) > 1) {
+      const STableScanPhysiNode* node = op->pPhyNode;
+      qDebug("%s stream table scan batch ineligible, triggerTables:%d, dynamic:%d, order:%d, loadFlag:%d, groups:%d",
+             GET_TASKID(op->pTaskInfo), node != NULL && node->scan.useTriggerTableList, op->dynamicTask,
+             info->base.cond.order, info->base.dataBlockLoadFlag, (int32_t)taosArrayGetSize(runtime->curGrpRead));
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+  // The batch path drives every group itself. Keep the per-group empty-table counter inactive so
+  // a mid-scan fallback to the sequential path does not emit a blank block for an earlier group.
+  info->countState = TABLE_COUNT_STATE_END;
+  STableListInfo* tables = info->base.pTableListInfo;
+  int32_t groups = tableListGetOutputGroups(tables);
+  while (info->streamScanBatchIndex >= taosArrayGetSize(info->pStreamScanBatch)) {
+    clearStreamScanBatch(info);
+    int32_t firstGroup = info->currentGroupId + 1;
+    if (firstGroup >= groups) {
+      setOperatorCompleted(op);
+      *handled = true;
+      return TSDB_CODE_SUCCESS;
+    }
+    int32_t total = taosArrayGetSize(tables->pTableList);
+    if (tables->groupOffset == NULL || groups != total || taosHashGetSize(tables->map) != total ||
+        groups - firstGroup < 2) {
+      info->streamScanBatchDisabled = true;
+      return TSDB_CODE_SUCCESS;
+    }
+    int32_t count = TMIN(groups - firstGroup, STREAM_SCAN_BATCH_TABLES);
+    TAOS_CHECK_RETURN(collectStreamScanBatch(op, firstGroup, count));
+    if (info->streamScanBatchDisabled) return TSDB_CODE_SUCCESS;
+    info->currentGroupId += count;
+    info->scanTimes = 1;
+  }
+  SStreamScanBatchBlock* entry = taosArrayGet(info->pStreamScanBatch, info->streamScanBatchIndex++);
+  *result = entry->block;
+  *handled = true;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t groupSeqTableScan(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         lino = 0;
@@ -4564,6 +4728,11 @@ static int32_t groupSeqTableScan(SOperatorInfo* pOperator, SSDataBlock** pResBlo
   if (isMainFirstGroupSort(pInfo)) {
     return mainFirstGroupSeqTableScan(pOperator, pResBlock);
   }
+
+  bool batchHandled = false;
+  code = nextStreamScanBatch(pOperator, pResBlock, &batchHandled);
+  QUERY_CHECK_CODE(code, lino, _end);
+  if (batchHandled) return TSDB_CODE_SUCCESS;
 
   if (pInfo->currentGroupId == -1) {
     if ((++pInfo->currentGroupId) >= tableListGetOutputGroups(pInfo->base.pTableListInfo)) {
@@ -6048,6 +6217,7 @@ static void cleanReaderForVTable(STableScanInfo* pInfo){
 
 static void destroyTableScanOperatorInfo(void* param) {
   STableScanInfo* pTableScanInfo = (STableScanInfo*)param;
+  destroyStreamScanBatch(pTableScanInfo);
   clearReaderGroupOutput(pTableScanInfo);
   streamTagLookupDestroy(pTableScanInfo->pTagLookupPlan);
   clearVstbBatchDynamicTableScanInfo(pTableScanInfo);
@@ -6110,6 +6280,8 @@ static int32_t resetTableScanOperatorState(SOperatorInfo* pOper) {
   pOper->status = OP_NOT_OPENED;
   pTaskInfo->readerGroupOutput = false;
   clearReaderGroupOutput(pInfo);
+  destroyStreamScanBatch(pInfo);
+  pInfo->streamScanBatchDisabled = false;
 
   pInfo->scanTimes = 0;
   if (pInfo->pVtableReaderStates != NULL) {

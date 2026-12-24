@@ -1,0 +1,42 @@
+[
+  {
+    "variant": "XnodeBusy",
+    "operation": "drain",
+    "node": 17,
+    "status": 409,
+    "content_type": "application/json",
+    "body": {"error_id": "XNODE_BUSY", "params": {"xnode_id": 17}, "message": "Xnode is busy; retry later"},
+    "sql_code": "0x8000802E",
+    "detail": "Xnode 17 is busy; retry later"
+  },
+  {
+    "variant": "XnodeHasJobs",
+    "operation": "undrain",
+    "node": 17,
+    "status": 409,
+    "content_type": "application/json",
+    "body": {"error_id": "XNODE_HAS_JOBS", "params": {"xnode_id": 17, "jobs": 3}, "message": "Drop or move the remaining jobs before undraining"},
+    "sql_code": "0x80008030",
+    "detail": "Xnode 17 still has 3 job(s); drop or move them before undraining"
+  },
+  {
+    "variant": "XnodeOwnedByOtherCluster",
+    "operation": "create",
+    "node": 17,
+    "status": 409,
+    "content_type": "application/json",
+    "body": {"error_id": "XNODE_OWNED_BY_OTHER_CLUSTER", "params": {}, "message": "Xnode is already owned by another cluster"},
+    "sql_code": "0x80008028",
+    "detail": "Xnode is already owned by another cluster"
+  },
+  {
+    "variant": "AgentFailoverConflict",
+    "operation": "create",
+    "node": 17,
+    "status": 409,
+    "content_type": "application/json",
+    "body": {"error_id": "XNODED_ERROR", "params": {}, "message": "The task changed or has a pending operation"},
+    "sql_code": "0x8000800C",
+    "detail": "Xnode request action response not success code, since: The task changed or has a pending operation"
+  }
+]

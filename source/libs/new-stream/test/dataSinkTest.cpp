@@ -705,6 +705,143 @@ TEST(dataSinkTest, allWriteToFileTest) {
   destroyDataSinkMgr();
 }
 
+TEST(dataSinkTest, slidingFileBlockMultipleWindowsPartTmp) {
+  INIT_DATA_SINK();
+  int64_t savedMemSize = tsStreamBufferSizeBytes;
+  setDataSinkMaxMemSize(DS_MEM_SIZE_RESERVED + 256 * 1024 * 1024);
+  int64_t streamId = 10;
+  int64_t taskId = 1;
+  int64_t groupID = 1;
+  void*   pCache = NULL;
+  int32_t code = initStreamDataCache(streamId, taskId, 0, DATA_CLEAN_EXPIRED, 0, &pCache);
+  ASSERT_EQ(code, 0);
+
+  std::vector<SSDataBlock*> refBlocks;
+  for (int32_t i = 0; i < 4; ++i) {
+    SSDataBlock* pBlock = createTestBlock(baseTestTime1, i * 100);
+    ASSERT_NE(pBlock, nullptr);
+    refBlocks.push_back(pBlock);
+    TSKEY wstart = baseTestTime1 + i * 100;
+    code = putStreamDataCache(pCache, groupID, wstart, wstart + 99, pBlock, 0, 99);
+    ASSERT_EQ(code, 0);
+  }
+
+  SSlidingTaskDSMgr* pTaskMgr = (SSlidingTaskDSMgr*)pCache;
+  SSlidingGrpMgr**   ppGrpMgr = (SSlidingGrpMgr**)taosHashGet(pTaskMgr->pSlidingGrpList, &groupID, sizeof(groupID));
+  ASSERT_NE(ppGrpMgr, nullptr);
+  code = moveSlidingGrpMemCache(pTaskMgr, *ppGrpMgr);
+  ASSERT_EQ(code, 0);
+  ASSERT_EQ(taosArrayGetSize((*ppGrpMgr)->blocksInFile), 1);
+
+  // One more window in a second file block to verify advancing to the next block.
+  SSDataBlock* pTailBlock = createTestBlock(baseTestTime1, 400);
+  ASSERT_NE(pTailBlock, nullptr);
+  refBlocks.push_back(pTailBlock);
+  TSKEY tailStart = baseTestTime1 + 400;
+  code = putStreamDataCache(pCache, groupID, tailStart, tailStart + 99, pTailBlock, 0, 99);
+  ASSERT_EQ(code, 0);
+  code = moveSlidingGrpMemCache(pTaskMgr, *ppGrpMgr);
+  ASSERT_EQ(code, 0);
+  ASSERT_EQ(taosArrayGetSize((*ppGrpMgr)->blocksInFile), 2);
+
+  void* pIter = NULL;
+  code = getStreamDataCache(pCache, groupID, baseTestTime1, baseTestTime1 + 499, &pIter);
+  ASSERT_EQ(code, 0);
+  ASSERT_NE(pIter, nullptr);
+
+  std::vector<SSDataBlock*> gotBlocks;
+  while (pIter != NULL) {
+    SSDataBlock* pBlock = NULL;
+    code = getNextStreamDataCache(&pIter, &pBlock);
+    ASSERT_EQ(code, 0);
+    if (pBlock == NULL) {
+      break;
+    }
+    gotBlocks.push_back(pBlock);
+  }
+
+  ASSERT_EQ(gotBlocks.size(), refBlocks.size());
+  for (size_t i = 0; i < gotBlocks.size(); ++i) {
+    ASSERT_EQ(gotBlocks[i]->info.rows, 100);
+    SColumnInfoData* pTs = (SColumnInfoData*)taosArrayGet(gotBlocks[i]->pDataBlock, 0);
+    ASSERT_EQ(*(TSKEY*)colDataGetData(pTs, 0), baseTestTime1 + (int64_t)i * 100);
+    ASSERT_EQ(*(TSKEY*)colDataGetData(pTs, gotBlocks[i]->info.rows - 1), baseTestTime1 + (int64_t)i * 100 + 99);
+    ASSERT_EQ(compareBlockRow(refBlocks[i], gotBlocks[i], 0, 0), true);
+    blockDataDestroy(gotBlocks[i]);
+  }
+
+  for (SSDataBlock* pBlock : refBlocks) {
+    blockDataDestroy(pBlock);
+  }
+  destroyStreamDataCache(pCache);
+  destroyDataSinkMgr();
+  setDataSinkMaxMemSize(savedMemSize);
+}
+
+TEST(dataSinkTest, slidingFileBlockMultipleWindowsAllTmp) {
+  INIT_DATA_SINK();
+  int64_t savedMemSize = tsStreamBufferSizeBytes;
+  setDataSinkMaxMemSize(DS_MEM_SIZE_RESERVED + 256 * 1024 * 1024);
+  int64_t streamId = 11;
+  int64_t taskId = 1;
+  int64_t groupID = 1;
+  void*   pCache = NULL;
+  int32_t code = initStreamDataCache(streamId, taskId, 0, DATA_CLEAN_EXPIRED, 0, &pCache);
+  ASSERT_EQ(code, 0);
+
+  std::vector<SSDataBlock*> refBlocks;
+  for (int32_t i = 0; i < 4; ++i) {
+    SSDataBlock* pBlock = createTestBlock(baseTestTime1, i * 100);
+    ASSERT_NE(pBlock, nullptr);
+    refBlocks.push_back(pBlock);
+    TSKEY wstart = baseTestTime1 + i * 100;
+    code = putStreamDataCache(pCache, groupID, wstart, wstart + 99, pBlock, 0, 99);
+    ASSERT_EQ(code, 0);
+  }
+
+  SSlidingTaskDSMgr* pTaskMgr = (SSlidingTaskDSMgr*)pCache;
+  SSlidingGrpMgr**   ppGrpMgr = (SSlidingGrpMgr**)taosHashGet(pTaskMgr->pSlidingGrpList, &groupID, sizeof(groupID));
+  ASSERT_NE(ppGrpMgr, nullptr);
+  code = moveSlidingGrpMemCache(pTaskMgr, *ppGrpMgr);
+  ASSERT_EQ(code, 0);
+  ASSERT_EQ(taosArrayGetSize((*ppGrpMgr)->blocksInFile), 1);
+
+  // The query end falls before the 4th window starts, so the file read finishes with
+  // three matching windows buffered as DATA_SINK_ALL_TMP.
+  void* pIter = NULL;
+  code = getStreamDataCache(pCache, groupID, baseTestTime1, baseTestTime1 + 299, &pIter);
+  ASSERT_EQ(code, 0);
+  ASSERT_NE(pIter, nullptr);
+
+  std::vector<SSDataBlock*> gotBlocks;
+  while (pIter != NULL) {
+    SSDataBlock* pBlock = NULL;
+    code = getNextStreamDataCache(&pIter, &pBlock);
+    ASSERT_EQ(code, 0);
+    if (pBlock == NULL) {
+      break;
+    }
+    gotBlocks.push_back(pBlock);
+  }
+
+  ASSERT_EQ(gotBlocks.size(), 3);
+  for (size_t i = 0; i < gotBlocks.size(); ++i) {
+    ASSERT_EQ(gotBlocks[i]->info.rows, 100);
+    SColumnInfoData* pTs = (SColumnInfoData*)taosArrayGet(gotBlocks[i]->pDataBlock, 0);
+    ASSERT_EQ(*(TSKEY*)colDataGetData(pTs, 0), baseTestTime1 + (int64_t)i * 100);
+    ASSERT_EQ(*(TSKEY*)colDataGetData(pTs, gotBlocks[i]->info.rows - 1), baseTestTime1 + (int64_t)i * 100 + 99);
+    ASSERT_EQ(compareBlockRow(refBlocks[i], gotBlocks[i], 0, 0), true);
+    blockDataDestroy(gotBlocks[i]);
+  }
+
+  for (SSDataBlock* pBlock : refBlocks) {
+    blockDataDestroy(pBlock);
+  }
+  destroyStreamDataCache(pCache);
+  destroyDataSinkMgr();
+  setDataSinkMaxMemSize(savedMemSize);
+}
+
 TEST(dataSinkTest, allWriteMultiStreamToFileTest) {
   INIT_DATA_SINK(); 
   setDataSinkMaxMemSize(0);
