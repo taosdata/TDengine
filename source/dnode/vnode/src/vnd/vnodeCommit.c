@@ -346,8 +346,8 @@ static int32_t vnodeCommit(void *arg) {
   // commit
   METRICS_TIMING_BLOCK(pVnode->writeMetrics.commit_time, METRIC_LEVEL_HIGH, {
     if ((code = vnodeCommitImpl(pInfo))) {
-      vFatal("vgId:%d, failed to commit vnode since %s", TD_VID(pVnode), terrstr());
-      taosMsleep(100);
+      vFatal("vgId:%d, failed to commit vnode, code:0x%x, err:%s", TD_VID(pVnode), code, tstrerror(code));
+      taosFlushLog();
       exit(EXIT_FAILURE);
       goto _exit;
     }
