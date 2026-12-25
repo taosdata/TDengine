@@ -4674,6 +4674,12 @@ int32_t tDecodeSStreamMgmtRsp(SDecoder* pDecoder, SStreamMgmtRsp* pRsp) {
   TAOS_CHECK_EXIT(tDecodeSStreamMgmtRspCont(pDecoder, pRsp->header.msgType, &pRsp->cont));
 
 _exit:
+  // The task in a management reply is a wire-compatibility snapshot; only the
+  // live task owns pMgmtReq, so drop any decoded copy on success and failure.
+  if (pRsp->task.pMgmtReq != NULL) {
+    tFreeSStreamMgmtReq(pRsp->task.pMgmtReq);
+    taosMemoryFreeClear(pRsp->task.pMgmtReq);
+  }
 
   return code;
 }
