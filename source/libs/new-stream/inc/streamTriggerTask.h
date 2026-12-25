@@ -831,7 +831,7 @@ typedef struct SSTriggerExtProgress {
                                          // freed in stExtProgressDestroy and on next trigger
                                          // data response.
   SSDataBlock     *pCalcDataBlock;       // owned data block returned by CALC_DATA_EXT;
-                                         // borrowed by pSlices during %%trows calc;
+                                         // borrowed by pCalcSlices during %%trows calc;
                                          // freed in stExtProgressDestroy and on next CALC_DATA_EXT.
   int64_t          lastTsNs;             // driver-internal heuristic only;
                                          // NOT persisted, NOT in heartbeat,
@@ -1051,7 +1051,8 @@ struct SSTriggerRealtimeContext {
   SSDataBlock *pDeleteBlock;
   SSDataBlock *pTableBlock;
   SArray      *pTempSlices;  // SSArray<{gid, uid, startIdx, endIdx}>
-  SArray      *pStaleExtDataBlocks;  // SArray<SSDataBlock*>; owns EXT blocks still borrowed by pSlices after rebind
+  // Owns EXT blocks still borrowed by pSlices or pCalcSlices after a rebind.
+  SArray      *pStaleExtDataBlocks;
   SSHashObj   *pRanges;      // SSHashObj<gid, STimeWindow>
 
   SSHashObj *pGroups;  // SSHashObj<gid, SSTriggerRealtimeGroup*>
@@ -1074,7 +1075,8 @@ struct SSTriggerRealtimeContext {
 
   // these fields need to be cleared each round
   bool       needCheckAgain;
-  SSHashObj *pSlices;  // SSHashObj<uid, SSTriggerDataSlice>
+  SSHashObj *pSlices;  // Trigger slices retained until every group on the page is checked.
+  SSHashObj *pCalcSlices;  // Calc responses must not replace unchecked trigger input.
   SObjList   dumpTableUids;  // SObjList<{uid, vgId}>, backup ids for repeated check in one round
   // these fields are shared by all groups and need to reset for each group
   bool                         needPseudoCols;
@@ -1223,6 +1225,7 @@ typedef struct SSTriggerHistoryContext {
   STimeWindow          openRepairPrevWindow;  // captured OPEN predecessor, possibly NULL
   bool                 isHistory;
   bool                           startupCloses;  // calcRange holds the first and last inclusive close timestamps
+  int32_t                        startupVgId;  // captured by the realtime worker
   STimeWindow                    startupStarts;
   STimeWindow                    startupPrev;
   SArray                        *pStartupLimits;
@@ -1402,6 +1405,7 @@ typedef struct SSTriggerRecalcRequest {
   bool                       frozen;
   bool                       noMerge;
   bool                         startupCloses;
+  int32_t                      startupVgId;
   STimeWindow                  startupStarts;
   STimeWindow                  startupPrev;
   SArray                      *pStartupLimits;

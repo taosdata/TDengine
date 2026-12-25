@@ -1615,3 +1615,21 @@ TEST_F(StreamAlignedMergerTest, FailedMiddleColumnCopyDoesNotPublishPartialRawSl
   blockDataDestroy(extracted);
 }
 }  // namespace
+
+TEST_F(StreamPeriodSnapshotSorterTest, RejectsSliceBeyondReusedWalBlockRows) {
+  SSDataBlock *block = nullptr;
+  ASSERT_EQ(0, createDataBlock(&block));
+  auto column = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1);
+  ASSERT_EQ(0, blockDataAppendColInfo(block, &column));
+  ASSERT_EQ(0, blockDataEnsureCapacity(block, 3));
+  block->info.rows = 3;
+  SSTriggerDataSlice slice = {};
+  slice.pDataBlock = block;
+  slice.endIdx = 6;
+  auto key = stTriggerReaderDataKey(STRIGGER_READER_KIND_INTERNAL, 7, 17);
+  STimeWindow range = {TSKEY_MIN, TSKEY_MAX};
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            stNewTimestampSorterSetData(sorter_, &key, 0, -1, &range, nullptr, &slice, false));
+  EXPECT_FALSE(sorter_->inUse);
+  blockDataDestroy(block);
+}

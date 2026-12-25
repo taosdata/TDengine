@@ -31157,6 +31157,7 @@ TEST_F(StreamNestedRealtimeTest, NegativeIntervalAndExplicitEventFirstCloseQueue
     EXPECT_FALSE(request->openWindowRepair);
     if (interval) {
       EXPECT_TRUE(request->startupCloses);
+      EXPECT_EQ(RealtimePipelineHarness::kVgId, request->startupVgId);
       EXPECT_EQ(-4000, request->startupStarts.skey);
       EXPECT_EQ(-4000, request->startupStarts.ekey);
       EXPECT_EQ(-4000, request->scanRange.skey);
@@ -53710,6 +53711,99 @@ TEST_F(StreamTriggerRecalcBarrierTest, UnmatchedCheckpointDefersDenominatorUntil
   EXPECT_TRUE(valid);
 }
 
+TEST_F(StreamTriggerRecalcBarrierTest, EmptyLastTsSentinelDoesNotCreateHistoryCutoff) {
+  task_.fillHistory = true;
+  task_.fillHistoryStartTime = 100;
+  realtime_.haveReadCheckpoint = false;
+  realtime_.status = STRIGGER_CONTEXT_IDLE;
+  atomic_store_8(&task_.checkpointSyncState, STREAM_CHECKPOINT_SYNC_READY);
+  EncodeHistoryCheckpoint(false, 8);
+  stub_.set(streamReadCheckPoint, readRecalcBarrierCheckpoint);
+
+  ASSERT_EQ(ProcessRealtimeStart(), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tSimpleHashGetSize(task_.pHistoryCutoffTime), 0);
+  ASSERT_NE(gRecalcBarrierSendState.pullAhandle, nullptr);
+  auto* lastTsRequest = static_cast<SSTriggerAHandle*>(gRecalcBarrierSendState.pullAhandle->param);
+  ASSERT_EQ(static_cast<SSTriggerPullRequest*>(lastTsRequest->param)->type, STRIGGER_PULL_LAST_TS);
+  SMsgSendInfo* lastTsAhandle = gRecalcBarrierSendState.pullAhandle;
+  gRecalcBarrierSendState.pullAhandle = nullptr;
+
+  SStreamTsResponse lastTs = {};
+  lastTs.ver = 1;
+  lastTs.tsInfo = taosArrayInit(1, sizeof(STsInfo));
+  ASSERT_NE(lastTs.tsInfo, nullptr);
+  // processTsNonVTable retains empty tbname groups as descending-order sentinels.
+  STsInfo entry = {};
+  entry.gId = 11;
+  entry.ts = TSKEY_MIN;
+  ASSERT_NE(taosArrayPush(lastTs.tsInfo, &entry), nullptr);
+  const int32_t len = tSerializeSStreamTsResponse(nullptr, 0, &lastTs);
+  ASSERT_GT(len, 0);
+  void* data = rpcMallocCont(len);
+  ASSERT_NE(data, nullptr);
+  ASSERT_EQ(tSerializeSStreamTsResponse(data, len, &lastTs), len);
+  SRpcMsg response = {};
+  response.msgType = TDMT_STREAM_TRIGGER_PULL_RSP;
+  response.pCont = data;
+  response.contLen = len;
+  response.code = TSDB_CODE_SUCCESS;
+  response.info.ahandle = lastTsAhandle;
+  int64_t errorTaskId = 0;
+  ASSERT_EQ(stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(tSimpleHashGetSize(task_.pHistoryCutoffTime), 0);
+
+  destroyAhandle(lastTsAhandle);
+  rpcFreeCont(data);
+  taosArrayDestroy(lastTs.tsInfo);
+}
+
+TEST_F(StreamTriggerRecalcBarrierTest, EmptyFirstTsSentinelIsIgnoredAlongsideRealFirstTs) {
+  ASSERT_EQ(QueueFillHistory(100, 199), TSDB_CODE_SUCCESS);
+  context_.isHistory = true;
+  task_.isVirtualTable = false;
+  ASSERT_EQ(ProcessHistoryStart(), TSDB_CODE_SUCCESS);
+  ASSERT_NE(gRecalcBarrierSendState.pullAhandle, nullptr);
+  SMsgSendInfo* firstTsAhandle = gRecalcBarrierSendState.pullAhandle;
+  gRecalcBarrierSendState.pullAhandle = nullptr;
+
+  SStreamTsResponse firstTs = {};
+  firstTs.ver = 1;
+  firstTs.tsInfo = taosArrayInit(1, sizeof(STsInfo));
+  ASSERT_NE(firstTs.tsInfo, nullptr);
+  // processTsNonVTable retains empty tbname groups as ascending-order sentinels.
+  STsInfo realEntry = {};
+  realEntry.gId = 11;
+  realEntry.ts = 150;
+  STsInfo emptyEntry = {};
+  emptyEntry.gId = 12;
+  emptyEntry.ts = TSKEY_MAX;
+  ASSERT_NE(taosArrayPush(firstTs.tsInfo, &realEntry), nullptr);
+  ASSERT_NE(taosArrayPush(firstTs.tsInfo, &emptyEntry), nullptr);
+  const int32_t len = tSerializeSStreamTsResponse(nullptr, 0, &firstTs);
+  ASSERT_GT(len, 0);
+  void* data = rpcMallocCont(len);
+  ASSERT_NE(data, nullptr);
+  ASSERT_EQ(tSerializeSStreamTsResponse(data, len, &firstTs), len);
+  SRpcMsg response = {};
+  response.msgType = TDMT_STREAM_TRIGGER_PULL_RSP;
+  response.pCont = data;
+  response.contLen = len;
+  response.code = TSDB_CODE_SUCCESS;
+  response.info.ahandle = firstTsAhandle;
+  int64_t errorTaskId = 0;
+  ASSERT_EQ(stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId), TSDB_CODE_SUCCESS);
+  EXPECT_NE(nullptr, tSimpleHashGet(context_.pGroups, &realEntry.gId, sizeof(realEntry.gId)));
+  EXPECT_EQ(nullptr, tSimpleHashGet(context_.pGroups, &emptyEntry.gId, sizeof(emptyEntry.gId)));
+  ASSERT_NE(nullptr, context_.pFirstTsMap);
+  EXPECT_EQ(1, tSimpleHashGetSize(context_.pFirstTsMap));
+  EXPECT_NE(nullptr, tSimpleHashGet(context_.pFirstTsMap, &realEntry.gId, sizeof(realEntry.gId)));
+  EXPECT_EQ(nullptr, tSimpleHashGet(context_.pFirstTsMap, &emptyEntry.gId, sizeof(emptyEntry.gId)));
+
+  destroyAhandle(firstTsAhandle);
+  rpcFreeCont(data);
+  taosArrayDestroy(firstTs.tsInfo);
+}
+
 TEST_F(StreamTriggerRecalcBarrierTest, CheckpointHistoryFinishedRestoresOneHundred) {
   task_.fillHistory = true;
   task_.fillHistoryStartTime = 100;
@@ -61697,6 +61791,212 @@ TEST_F(StreamNestedHistoryVirtualTest, BindingRepublishFailureBudgetReportsRecov
   EXPECT_EQ(STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT, attempts);
 }
 
+
+TEST_F(StreamNestedRealtimeTest, LegacyCalcPullPreservesTriggerSliceAcrossShorterResponse) {
+  struct PendingLimitGuard {
+    int32_t saved = tsStreamTriggerMaxPendingParams;
+    ~PendingLimitGuard() { tsStreamTriggerMaxPendingParams = saved; }
+  } pendingLimitGuard;
+  tsStreamTriggerMaxPendingParams = 1;
+  RealtimePipelineHarness harness;
+  harness.enableNestedValueCacheProjection();
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityCount, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE));
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(harness.feedGroups({
+      {RealtimePipelineHarness::kGid, RealtimePipelineHarness::kUid, {1000, 2000, 3000, 4000, 5000, 6000},
+       {1, 2, 3, 4, 5, 6}, 2},
+      {RealtimePipelineHarness::kGid + 1, RealtimePipelineHarness::kUid + 1, {7000, 8000, 9000}, {7, 8, 9}, 2},
+  }));
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_CALC_DATA_NEW));
+  // Backpressure leaves the second group on this same trigger page unchecked.
+  ASSERT_EQ(1, TD_DLIST_NELES(&harness.context()->groupsToCheck));
+  ASSERT_EQ(RealtimePipelineHarness::kGid + 1, TD_DLIST_HEAD(&harness.context()->groupsToCheck)->gid);
+  const int64_t uid = RealtimePipelineHarness::kUid;
+  auto* slices = harness.context()->pSlices;
+  auto* trigger = static_cast<SSTriggerDataSlice*>(tSimpleHashGet(slices, &uid, sizeof(uid)));
+  ASSERT_NE(nullptr, trigger);
+  const SSTriggerDataSlice saved = *trigger;
+  ASSERT_TRUE(harness.respondCalcRows({1000, 2000, 3000}, {1, 2, 3}));
+  // Resuming after the short response consumes the pending group's retained trigger slice.
+  ASSERT_EQ(0, TD_DLIST_NELES(&harness.context()->groupsToCheck));
+  trigger = static_cast<SSTriggerDataSlice*>(tSimpleHashGet(slices, &uid, sizeof(uid)));
+  ASSERT_NE(nullptr, trigger);
+  EXPECT_EQ(saved.pDataBlock, trigger->pDataBlock);
+  EXPECT_EQ(saved.startIdx, trigger->startIdx);
+  EXPECT_EQ(saved.endIdx, trigger->endIdx);
+  EXPECT_EQ(9, trigger->pDataBlock->info.rows);
+  SStreamCacheScope scope = {};
+  scope.gid = RealtimePipelineHarness::kGid;
+  EXPECT_EQ((std::vector<TSKEY>{1000, 2000, 3000}), harness.readScopeTimestamps(scope));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+  harness.cleanupCalcAttemptTransport(0);
+  // Releasing the runner permits the next calc pull without another WAL trigger response.
+  ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_WAL_CALC_DATA_NEW));
+  ASSERT_TRUE(harness.respondCalcVersionedRows({
+      {RealtimePipelineHarness::kGid + 1, RealtimePipelineHarness::kUid + 1, {7000, 8000, 9000}, {7, 8, 9}, 2},
+  }));
+  ASSERT_EQ(2, harness.calcAttemptCount());
+  const auto& calc = harness.calcAttempt(1)->decoded;
+  EXPECT_EQ(RealtimePipelineHarness::kGid + 1, calc.gid);
+  ASSERT_EQ(1, taosArrayGetSize(calc.params));
+  const auto* window = static_cast<const SSTriggerCalcParam*>(taosArrayGet(calc.params, 0));
+  EXPECT_EQ(7000, window->wstart);
+  EXPECT_EQ(9000, window->wend);
+  EXPECT_EQ(3, window->wrownum);
+  scope.gid = RealtimePipelineHarness::kGid + 1;
+  EXPECT_EQ((std::vector<TSKEY>{7000, 8000, 9000}), harness.readScopeTimestamps(scope));
+  EXPECT_EQ((std::vector<int32_t>{7, 8, 9}), harness.readScope(scope));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchCalcAttempt(1, TSDB_CODE_SUCCESS));
+  harness.cleanupCalcAttemptTransport(1);
+}
+
+TEST_F(StreamNestedHistoryRangeTest, StartupEmptyWindowUsesQueuedOwnerAfterRealtimeChanges) {
+  for (bool emptyFirstTs : {true, false}) {
+    SCOPED_TRACE(emptyFirstTs ? "empty FIRST_TS" : "nonempty FIRST_TS for discovered group");
+    NestedHistoryHarness harness;
+    ASSERT_TRUE(harness.deploy(NestedHistoryPlan::PureSliding, 0, 0, false, 0, false, false, 2, false, false));
+    // Use a one-tick interval so [1000, 1000] is a complete startup window.
+    harness.task()->interval.interval = 1;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startAndCreateHistory());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondRealtimeWal(2000, 99));
+    auto* group = harness.realtimeGroup();
+    ASSERT_NE(nullptr, group);
+    STimeWindow requested = {1000, 1000};
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              stTriggerTaskAddRecalcRequest(harness.task(), group, &requested, false, true, true, 0));
+    auto* request = *reinterpret_cast<SSTriggerRecalcRequest**>(listHead(harness.task()->pRecalcRequests)->data);
+    ASSERT_NE(nullptr, request);
+    request->startupCloses = true;
+    request->startupVgId = group->vgId;
+    request->startupStarts = {1000, 1000};
+    request->startupPrev = {INT64_MIN, INT64_MIN};
+    atomic_add_fetch_32(&harness.task()->startupCloseRequests, 1);
+    // Realtime can change its owner while the startup-close request is queued.
+    // The history worker must keep using the reader captured by the request.
+    ASSERT_EQ(NestedHistoryHarness::kReaderNodeId, request->startupVgId);
+    group->vgId = NestedHistoryHarness::kReaderNodeId + 1;
+    harness.task()->hasPartitionBy = true;
+    harness.task()->multiGroupBatch = false;
+    if (!emptyFirstTs) {
+      // Discovery can retain a group before FIRST_TS supplies any table metadata.
+      // Nonvirtual deployment leaves this array unallocated; task teardown owns it.
+      if (harness.task()->pVirTableInfoRsp == nullptr) {
+        harness.task()->pVirTableInfoRsp = taosArrayInit(0, sizeof(VTableInfo));
+      }
+      ASSERT_NE(nullptr, harness.task()->pVirTableInfoRsp);
+      VTableInfo discovered = {};
+      discovered.gId = NestedHistoryHarness::kGid;
+      ASSERT_NE(nullptr, taosArrayPush(harness.task()->pVirTableInfoRsp, &discovered));
+    }
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedHistoryStart());
+    tSimpleHashClear(harness.historyContext()->pGroupColVals);
+    ASSERT_FALSE(harness.historyContext()->needTsdbMeta);
+    if (emptyFirstTs) {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondEmptyFirstTs());
+    } else {
+      auto* existing = harness.historyGroup();
+      ASSERT_NE(nullptr, existing);
+      ASSERT_EQ(0, tSimpleHashGetSize(existing->pTableMetas));
+      ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondFirstTs());
+      ASSERT_EQ(existing, harness.historyGroup());
+      const int64_t uid = 0;
+      auto* route = static_cast<SSTriggerTableMeta*>(
+          tSimpleHashGet(existing->pTableMetas, &uid, sizeof(uid)));
+      ASSERT_NE(nullptr, route);
+      EXPECT_EQ(NestedHistoryHarness::kReaderNodeId, route->vgId);
+    }
+    EXPECT_NE(STREAM_STATUS_FAILED, harness.task()->task.status);
+    EXPECT_EQ(0, harness.task()->task.errorCode);
+    auto* values = harness.findPullForReader(STRIGGER_PULL_GROUP_COL_VALUE, NestedHistoryHarness::kHistorySession,
+                                            NestedHistoryHarness::kReaderTaskId);
+    ASSERT_NE(nullptr, values);
+    EXPECT_EQ(NestedHistoryHarness::kReaderNodeId, harness.historyContext()->startupVgId);
+    EXPECT_NE(group->vgId, harness.historyContext()->startupVgId);
+    ASSERT_EQ(0, harness.calcAttemptCount());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondGroupColValue(*values, 42));
+    ASSERT_EQ(1, harness.calcAttemptCount());
+    const auto& calc = harness.calcAttempt(0)->decoded;
+    EXPECT_EQ(NestedHistoryHarness::kHistorySession, calc.sessionId);
+    EXPECT_EQ(NestedHistoryHarness::kGid, calc.gid);
+    ASSERT_EQ(1, taosArrayGetSize(calc.groupColVals));
+    EXPECT_EQ(42, static_cast<SStreamGroupValue*>(taosArrayGet(calc.groupColVals, 0))->data.val);
+    ASSERT_EQ(1, taosArrayGetSize(calc.params));
+    const auto* window = static_cast<const SSTriggerCalcParam*>(taosArrayGet(calc.params, 0));
+    // The runner receives the half-open interval for the internal [1000, 1000] window.
+    EXPECT_EQ(1000, window->wstart);
+    EXPECT_EQ(1001, window->wend);
+    EXPECT_EQ(1, atomic_load_32(&harness.task()->startupCloseRequests));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondCalcAttempt(0));
+    EXPECT_EQ(0, atomic_load_32(&harness.task()->startupCloseRequests));
+    EXPECT_FALSE(harness.task()->recalcInProgress);
+    EXPECT_EQ(0, listNEles(harness.task()->pRecalcRequests));
+    EXPECT_NE(STREAM_STATUS_FAILED, harness.task()->task.status);
+    EXPECT_EQ(0, harness.task()->task.errorCode);
+  }
+}
+
+TEST_F(StreamNestedHistoryRangeTest, StartupIntervalRowCountUsesMetadataAndQueuedOwner) {
+  for (bool withRows : {false, true}) {
+    SCOPED_TRACE(withRows ? "five trigger rows" : "empty metadata");
+    NestedHistoryHarness harness;
+    ASSERT_TRUE(harness.deploy(NestedHistoryPlan::PureSliding, 0, 0, false, 0, false, false, 2, false, false));
+    auto* task = harness.task();
+    task->interval.interval = task->interval.sliding = 5000;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startAndCreateHistory());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondRealtimeWal(20000, 99));
+    auto* group = harness.realtimeGroup();
+    ASSERT_NE(nullptr, group);
+    STimeWindow requested = {10000, 14999};
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              stTriggerTaskAddRecalcRequest(task, group, &requested, false, true, true, 0));
+    auto* request = *reinterpret_cast<SSTriggerRecalcRequest**>(listHead(task->pRecalcRequests)->data);
+    ASSERT_NE(nullptr, request);
+    request->startupCloses = true;
+    request->startupVgId = group->vgId;
+    // Startup requests scan raw rows, but calcRange contains inclusive close timestamps.
+    request->scanRange = {10000, 14999};
+    request->calcRange = {14999, 14999};
+    request->startupStarts = {10000, 10000};
+    request->startupPrev = {INT64_MIN, INT64_MIN};
+    atomic_add_fetch_32(&task->startupCloseRequests, 1);
+    // _twrownum in the failing SQL requires metadata and trigger-row reads.
+    task->placeHolderBitmap |= PLACE_HOLDER_WROWNUM;
+    task->hasPartitionBy = true;
+    task->multiGroupBatch = false;
+    group->vgId = NestedHistoryHarness::kReaderNodeId + 1;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.dispatchSerializedHistoryStart());
+    ASSERT_TRUE(harness.historyContext()->needTsdbMeta);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondEmptyFirstTs());
+    if (withRows) {
+      ASSERT_EQ(TSDB_CODE_SUCCESS,
+                harness.respondMetas({{10000, 14000, NestedHistoryHarness::kTableUid, 5}}));
+      ASSERT_EQ(TSDB_CODE_SUCCESS,
+                harness.respondRows({10000, 11000, 12000, 13000, 14000}, {10, 10, 10, 10, 10}));
+    } else {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondEmptyMeta());
+    }
+    auto* values = harness.findPullForReader(STRIGGER_PULL_GROUP_COL_VALUE, NestedHistoryHarness::kHistorySession,
+                                            NestedHistoryHarness::kReaderTaskId);
+    ASSERT_NE(nullptr, values);
+    ASSERT_EQ(0, harness.calcAttemptCount());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondGroupColValue(*values, 42));
+    ASSERT_EQ(1, harness.calcAttemptCount());
+    const auto& calc = harness.calcAttempt(0)->decoded;
+    ASSERT_EQ(1, taosArrayGetSize(calc.params));
+    const auto* window = static_cast<const SSTriggerCalcParam*>(taosArrayGet(calc.params, 0));
+    EXPECT_EQ(10000, window->wstart);
+    EXPECT_EQ(15000, window->wend);
+    EXPECT_EQ(withRows ? 5 : 0, window->wrownum);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondCalcAttempt(0));
+    EXPECT_EQ(0, atomic_load_32(&task->startupCloseRequests));
+    EXPECT_FALSE(task->recalcInProgress);
+    EXPECT_NE(STREAM_STATUS_FAILED, task->task.status);
+    EXPECT_EQ(0, task->task.errorCode);
+  }
+}
 TEST(StreamCalcRequestCountTest, TimeAlignCalcBatchLimitIsScopedToTimeAlignRows) {
   ScopedTimeAlignCalcMaxWindows configured(3);
   SStreamTriggerTask             task = {};
