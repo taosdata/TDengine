@@ -58280,21 +58280,132 @@ TEST_F(StreamPeriodPipelineTest, EmptyPeriodStillFiresWhenNoDataIsAllowed) {
   EXPECT_EQ(harness_.calcAttemptCount(), 2);
 }
 
-TEST_F(StreamPeriodPipelineTest, EmptySourceDoesNotInventDefaultGroup) {
+TEST_F(StreamPeriodPipelineTest, EmptySourceFiresDefaultGroupWhenNoDataIsAllowed) {
   ASSERT_TRUE(Init(false));
   ASSERT_TRUE(Advance(1));
   ASSERT_TRUE(harness_.feedPeriodInput({}, 2));
   ASSERT_TRUE(Advance(28800));
   ASSERT_TRUE(harness_.feedPeriodInput({}, 2));
-  EXPECT_EQ(harness_.calcAttemptCount(), 0);
-  EXPECT_EQ(tSimpleHashGetSize(harness_.context()->pGroups), 0);
-
-  ASSERT_TRUE(Advance(28801));
-  ASSERT_TRUE(harness_.feedPeriodInput({{42, 1001, {1001}, {10}, 2}}, 3));
-  ASSERT_TRUE(Advance(57600));
-  ASSERT_TRUE(harness_.feedPeriodInput({}, 3));
   ASSERT_EQ(harness_.calcAttemptCount(), 1);
+  ASSERT_NE(harness_.calcAttempt(0), nullptr);
+  EXPECT_EQ(harness_.calcAttempt(0)->decoded.gid, 0);
+  const auto* request = &harness_.calcAttempt(0)->decoded;
+  ASSERT_EQ(taosArrayGetSize(request->params), 1);
+  const auto* param = static_cast<const SSTriggerCalcParam*>(taosArrayGet(request->params, 0));
+  EXPECT_EQ(param->triggerTime, INT64_C(28800) * NANOSECOND_PER_SEC);
+}
+
+TEST_F(StreamPeriodPipelineTest, VirtualSourceWithoutRowsFiresKnownGroupAtBoundary) {
+  ASSERT_TRUE(Init(false, 1, false, true));
+  ASSERT_TRUE(Advance(1));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 2));
+  ASSERT_TRUE(Advance(28800));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 2));
+  ASSERT_EQ(harness_.calcAttemptCount(), 1);
+  ASSERT_NE(harness_.calcAttempt(0), nullptr);
   EXPECT_EQ(harness_.calcAttempt(0)->decoded.gid, 42);
+  const auto* request = &harness_.calcAttempt(0)->decoded;
+  ASSERT_EQ(taosArrayGetSize(request->params), 1);
+  const auto* param = static_cast<const SSTriggerCalcParam*>(taosArrayGet(request->params, 0));
+  EXPECT_EQ(param->triggerTime, INT64_C(28800) * NANOSECOND_PER_SEC);
+}
+
+TEST_F(StreamPeriodPipelineTest, RestoredReaderFiresEachEmptyBoundaryOnce) {
+  ASSERT_TRUE(Init(false));
+  ASSERT_TRUE(Advance(1));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 2));
+  auto* progress = static_cast<SSTriggerWalProgress*>(
+      tSimpleHashGet(harness_.context()->pReaderWalProgress, &RealtimePipelineHarness::kVgId,
+                     sizeof(RealtimePipelineHarness::kVgId)));
+  ASSERT_NE(progress, nullptr);
+  // A restarted trigger context comes up with no groups but with restored WAL progress.
+  progress->startVer = 0;
+  progress->zeroStartConfirmed = true;
+  progress->savedVer = 7;
+  progress->doneVer = 7;
+  progress->lastScanVer = 7;
+  ASSERT_EQ(tSimpleHashGetSize(harness_.context()->pGroups), 0);
+
+  ASSERT_TRUE(Advance(28800));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 7));
+  ASSERT_EQ(harness_.calcAttemptCount(), 1);
+  auto* attempt = harness_.calcAttempt(0);
+  ASSERT_NE(attempt, nullptr);
+  EXPECT_EQ(attempt->decoded.gid, 0);
+  auto* group = harness_.group(0);
+  ASSERT_NE(group, nullptr);
+  EXPECT_EQ(group->vgId, RealtimePipelineHarness::kVgId);
+  ASSERT_EQ(taosArrayGetSize(attempt->decoded.params), 1);
+  auto* param = static_cast<const SSTriggerCalcParam*>(taosArrayGet(attempt->decoded.params, 0));
+  EXPECT_EQ(param->triggerTime, INT64_C(28800) * NANOSECOND_PER_SEC);
+  ASSERT_EQ(harness_.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS), 0);
+
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 7));
+  ASSERT_TRUE(Advance(57600));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 7));
+  ASSERT_EQ(harness_.calcAttemptCount(), 2);
+  attempt = harness_.calcAttempt(1);
+  ASSERT_NE(attempt, nullptr);
+  EXPECT_EQ(attempt->decoded.gid, 0);
+  ASSERT_EQ(taosArrayGetSize(attempt->decoded.params), 1);
+  param = static_cast<const SSTriggerCalcParam*>(taosArrayGet(attempt->decoded.params, 0));
+  EXPECT_EQ(param->triggerTime, INT64_C(57600) * NANOSECOND_PER_SEC);
+}
+
+TEST_F(StreamPeriodPipelineTest, VirtualSourceWithEmptyGidsFallsBackToGroupZero) {
+  ASSERT_TRUE(Init(false, 1, false, true));
+  const int64_t           virtualUid = 5001;
+  SSTriggerVirtTableInfo* info =
+      static_cast<SSTriggerVirtTableInfo*>(tSimpleHashGet(harness_.task()->pVirtTableInfos, &virtualUid,
+                                                          sizeof(virtualUid)));
+  ASSERT_NE(info, nullptr);
+  taosArrayDestroy(info->tbGids);
+  info->tbGids = nullptr;
+
+  ASSERT_TRUE(Advance(1));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 2));
+  ASSERT_TRUE(Advance(28800));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 2));
+  ASSERT_EQ(harness_.calcAttemptCount(), 1);
+  ASSERT_NE(harness_.calcAttempt(0), nullptr);
+  EXPECT_EQ(harness_.calcAttempt(0)->decoded.gid, 0);
+  auto* group = harness_.group(0);
+  ASSERT_NE(group, nullptr);
+  EXPECT_EQ(group->vgId, info->vgId);
+}
+
+TEST_F(StreamPeriodPipelineTest, VirtualSourceSeedsMultipleAndDuplicateGidsOnce) {
+  ASSERT_TRUE(Init(false, 1, false, true));
+  harness_.task()->multiGroupBatch = true;
+  const int64_t           virtualUid = 5001;
+  SSTriggerVirtTableInfo* info =
+      static_cast<SSTriggerVirtTableInfo*>(tSimpleHashGet(harness_.task()->pVirtTableInfos, &virtualUid,
+                                                          sizeof(virtualUid)));
+  ASSERT_NE(info, nullptr);
+  const int64_t gid43 = 43;
+  const int64_t gid42 = 42;
+  ASSERT_NE(taosArrayPush(info->tbGids, &gid43), nullptr);
+  ASSERT_NE(taosArrayPush(info->tbGids, &gid42), nullptr);
+
+  ASSERT_TRUE(Advance(1));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 2));
+  ASSERT_TRUE(Advance(28800));
+  ASSERT_TRUE(harness_.feedPeriodInput({}, 2));
+  EXPECT_EQ(tSimpleHashGetSize(harness_.context()->pGroups), 2);
+  ASSERT_EQ(harness_.calcAttemptCount(), 1);
+  const auto* request = &harness_.calcAttempt(0)->decoded;
+  EXPECT_TRUE(request->isMultiGroupCalc);
+  std::vector<int64_t> gids;
+  for (int64_t gid : {INT64_C(42), INT64_C(43)}) {
+    const auto* multi = pipelineGroupCalcInfo(request, gid);
+    ASSERT_NE(multi, nullptr);
+    ASSERT_EQ(taosArrayGetSize(multi->pParams), 1);
+    const auto* param = static_cast<const SSTriggerCalcParam*>(taosArrayGet(multi->pParams, 0));
+    EXPECT_EQ(param->triggerTime, INT64_C(28800) * NANOSECOND_PER_SEC);
+    gids.push_back(gid);
+  }
+  std::sort(gids.begin(), gids.end());
+  EXPECT_EQ(gids, (std::vector<int64_t>{42, 43}));
 }
 
 TEST_F(StreamPeriodPipelineTest, ReplyCrossingBoundaryRequiresAnotherCutoffRead) {
@@ -58865,6 +58976,33 @@ static void destroyCollectedRecalcGroup(void* ptr) {
   taosObjListClear(&pGroup->pPendingCalcParams);
   taosMemoryFree(*ppGroup);
   *ppGroup = nullptr;
+}
+
+TEST(StreamTriggerPeriodSeedTest, FallsBackToReaderListWhenWalProgressMissing) {
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_PERIOD;
+  task.readerList = taosArrayInit(1, sizeof(SStreamTaskAddr));
+  ASSERT_NE(task.readerList, nullptr);
+  SStreamTaskAddr reader = {.taskId = 0x910, .nodeId = 7};
+  ASSERT_NE(taosArrayPush(task.readerList, &reader), nullptr);
+
+  SSTriggerRealtimeContext context = {};
+  context.pTask = &task;
+  context.pGroups = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(context.pGroups, nullptr);
+  tSimpleHashSetFreeFp(context.pGroups, destroyCollectedRecalcGroup);
+
+  ASSERT_EQ(stTriggerTestPeriodSeedGroups(&context), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tSimpleHashGetSize(context.pGroups), 1);
+  const int64_t gid = 0;
+  auto** ppGroup = static_cast<SSTriggerRealtimeGroup**>(tSimpleHashGet(context.pGroups, &gid, sizeof(gid)));
+  ASSERT_NE(ppGroup, nullptr);
+  ASSERT_NE(*ppGroup, nullptr);
+  EXPECT_EQ((*ppGroup)->gid, 0);
+  EXPECT_EQ((*ppGroup)->vgId, 7);
+
+  tSimpleHashCleanup(context.pGroups);
+  taosArrayDestroy(task.readerList);
 }
 
 TEST(StreamTriggerManualRecalcGidsTest, CollectsVirtualTableGroupsWhenNoLiveGroup) {

@@ -19285,10 +19285,10 @@ int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUnde
    * pStateVals) BEFORE tearing down task-level descriptors like
    * pStateSlotIds / pStateExprs.
    */
-  if (pTask->pRealtimeBundle != NULL) {
+  if (pTask->pRealtimeBundle != NULL && pTask->pRealtimeContext == pTask->pRealtimeBundle->pContext) {
     pTask->pRealtimeContext = NULL;
-    stRealtimeContextDestroy(&pTask->pRealtimeBundle->pContext);
-  } else if (pTask->pRealtimeContext != NULL) {
+  }
+  if (pTask->pRealtimeContext != NULL) {
     stRealtimeContextDestroy(&pTask->pRealtimeContext);
   }
   if (pTask->pHistoryContext != NULL) {
@@ -54755,6 +54755,47 @@ int32_t stRealtimePeriodMerge(SSTriggerPeriodCycle *pPending, SSTriggerPeriodCyc
   return TSDB_CODE_SUCCESS;
 }
 
+// A PERIOD trigger without ignore-no-data semantics must still run a calculation for every
+// tick even when the reader has produced no rows yet, or resumed from a checkpoint without
+// new input. Seed the known group set so the cycle has a group to dispatch: virtual-table
+// streams take their gids from the vtable metadata, while an ungrouped table stream always
+// has the implicit group 0.
+static int32_t stRealtimePeriodSeedGroups(SSTriggerRealtimeContext *pContext) {
+  SStreamTriggerTask *pTask = pContext->pTask;
+  int32_t             code = TSDB_CODE_SUCCESS;
+  if (pTask->isVirtualTable) {
+    if (IS_PATCHING_VITRUAL_TABLE(pContext)) return code;
+    int32_t                 iter = 0;
+    SSTriggerVirtTableInfo *pInfo = tSimpleHashIterate(pTask->pVirtTableInfos, NULL, &iter);
+    while (pInfo != NULL) {
+      int32_t nGids = pInfo->tbGids != NULL ? (int32_t)taosArrayGetSize(pInfo->tbGids) : 0;
+      int32_t count = nGids > 0 ? nGids : 1;
+      for (int32_t i = 0; i < count; ++i) {
+        int64_t gid = nGids > 0 ? *(int64_t *)TARRAY_GET_ELEM(pInfo->tbGids, i) : 0;
+        SSTriggerRealtimeGroup *pGroup = NULL;
+        code = stRealtimeContextGetOrCreateGroup(pContext, gid, pInfo->vgId, &pGroup);
+        if (code != TSDB_CODE_SUCCESS) return code;
+      }
+      pInfo = tSimpleHashIterate(pTask->pVirtTableInfos, pInfo, &iter);
+    }
+    return code;
+  }
+  if (pTask->hasPartitionBy || pTask->isRollup || tSimpleHashGetSize(pContext->pGroups) != 0) return code;
+  int32_t vgId = 0;
+  if (pContext->pReaderWalProgress != NULL) {
+    int32_t               iter = 0;
+    SSTriggerWalProgress *pProgress = tSimpleHashIterate(pContext->pReaderWalProgress, NULL, &iter);
+    if (pProgress != NULL && pProgress->pTaskAddr != NULL) vgId = pProgress->pTaskAddr->nodeId;
+  }
+  if (vgId == 0 && pTask->readerList != NULL && TARRAY_SIZE(pTask->readerList) > 0) {
+    SStreamTaskAddr *pReader = TARRAY_GET_ELEM(pTask->readerList, 0);
+    if (pReader != NULL) vgId = pReader->nodeId;
+  }
+  if (vgId <= 0) return code;
+  SSTriggerRealtimeGroup *pGroup = NULL;
+  return stRealtimeContextGetOrCreateGroup(pContext, 0, vgId, &pGroup);
+}
+
 static int32_t stRealtimePeriodFreeze(SSTriggerRealtimeContext *pContext) {
   SStreamTriggerTask   *pTask = pContext->pTask;
   SSTriggerPeriodState *pState = pContext->pPeriod;
@@ -54763,6 +54804,8 @@ static int32_t stRealtimePeriodFreeze(SSTriggerRealtimeContext *pContext) {
   int32_t               code = stRealtimePeriodSeal(pCycle, &sealed);
   if (code != TSDB_CODE_SUCCESS || !sealed) return code;
   if (!pTask->ignoreNoDataTrigger) {
+    code = stRealtimePeriodSeedGroups(pContext);
+    if (code != TSDB_CODE_SUCCESS) return code;
     int32_t                  iter = 0;
     SSTriggerRealtimeGroup **ppGroup = tSimpleHashIterate(pContext->pGroups, NULL, &iter);
     while (ppGroup != NULL) {
@@ -54799,6 +54842,10 @@ void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t
     *pCycles = 1;
     *pGroups = tSimpleHashGetSize(pContext->pPeriod->pPending->pGroups);
   }
+}
+
+int32_t stTriggerTestPeriodSeedGroups(SSTriggerRealtimeContext *pContext) {
+  return stRealtimePeriodSeedGroups(pContext);
 }
 #endif
 
