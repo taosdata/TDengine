@@ -1637,6 +1637,8 @@ typedef struct SStreamTriggerTask {
   volatile int8_t           checkpointSyncState;
   volatile int64_t          checkpointSyncRequestId;  // in-flight startup request ID; 0 when idle
   volatile int8_t           historyFinished;
+  int32_t                  restartReplaySeconds;  // runtime-only snapshot fixed for one task activation
+  bool                     restartReplaySecondsValid;
   bool                     fastRestartReplay;  // runtime-only: recovery allows a bounded WAL lookup
   int64_t                  fastRestartReplayCutoffUs;  // runtime-only WAL ingest cutoff for fast replay
   bool                     fastRestartRangeShortened;   // runtime-only: a reader actually skipped WAL prefix
