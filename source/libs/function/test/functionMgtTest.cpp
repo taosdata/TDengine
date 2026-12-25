@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -1879,6 +1880,19 @@ TEST(FunctionMgtTest, appendsMySqlStringFunctionsAtTail) {
     EXPECT_GT(id, prev) << name;
     prev = id;
   }
+}
+
+TEST(FunctionMgtTest, appendsTimeToSecAtTailWithValidOpOffset) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // funcId is the registry index: TIME_TO_SEC must stay after the previously
+  // last builtin, otherwise persisted plans would resolve to a different function.
+  EXPECT_GT(fmGetFuncId("time_to_sec"), fmGetFuncId("atan2"));
+  EXPECT_EQ(FUNCTION_TYPE_MYSQL_TIME_TO_SEC, fmGetFuncTypeFromId(fmGetFuncId("time_to_sec")));
+  // translateMySqlTime encodes op as funcType minus CURDATE into a uint8 hidden
+  // parameter; the value must be representable and round-trip in scalar evaluation.
+  int32_t op = FUNCTION_TYPE_MYSQL_TIME_TO_SEC - FUNCTION_TYPE_MYSQL_CURDATE;
+  EXPECT_GE(op, 0);
+  EXPECT_LE(op, UINT8_MAX);
 }
 
 // INSERT(str, pos, len, newstr): the result holds at most the characters of str plus those of newstr, with a
