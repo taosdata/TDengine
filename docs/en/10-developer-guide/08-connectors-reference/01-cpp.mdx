@@ -369,7 +369,7 @@ This section introduces APIs that are all synchronous interfaces. After being ca
   - **Interface Description**: Fetches data from the query result set row by row.
   - **Parameter Description**:
     - res: [Input] Result set.
-  - **Return Value**: Non-`NULL`: success, `NULL`: failure, you can call taos_errstr(NULL) for more detailed error information.
+  - **Return Value**: A row on success, or `NULL` at the end of the result set or on a read failure. Use `taos_errno(res)` and `taos_errstr(res)` to check for errors on the result. If calling this function before an asynchronous query callback returns causes a call error, use `taos_errno(NULL)` to retrieve the error code from the current thread.
 
 - `int taos_fetch_block(TAOS_RES *res, TAOS_ROW *rows)`
 
@@ -443,10 +443,10 @@ This section introduces APIs that are all synchronous interfaces. After being ca
   - **Return Value**: A string indicating the error message.
 
 - `int taos_errno(TAOS_RES *res)`
-  - **Interface Description**: Retrieves the error code of the last API call failure.
+  - **Interface Description**: Retrieves the error code for a query result. For `TMQ_RES_DATA` and `TMQ_RES_METADATA` messages, it returns the error code for reading rows from that message.
   - **Parameter Description**:
-    - res: [Input] Result set.
-  - **Return Value**: String indicating the error message.
+    - res: [Input] Result set. Pass `NULL` to read the error code from the current thread.
+  - **Return Value**: `0` on success, or a nonzero error code on failure.
 
 :::note
 From version 2.0, TDengine recommends that each thread in a database application establishes its own connection, or builds a connection pool based on the thread, rather than sharing the connection (TAOS\*) structure across different threads in the application. Operations such as queries and writes based on the TAOS structure are thread-safe, but stateful statements like "USE statement" may interfere with each other across threads. Additionally, the C language connector can dynamically establish new database-oriented connections as needed (this process is invisible to users), and it is recommended to call `taos_close()` to close the connection only when the program is about to exit.
@@ -1078,9 +1078,12 @@ Description:
     TMQ_RES_INVALID = -1,   // Invalid
     TMQ_RES_DATA = 1,       // Data type
     TMQ_RES_TABLE_META = 2, // Metadata type
-    TMQ_RES_METADATA = 3    // Both metadata and data types, i.e., automatic table creation
+    TMQ_RES_METADATA = 3    // Automatic table creation, optionally with data rows
   } tmq_res_t;
   ```
+
+  - **Native client behavior change**: For `TMQ_RES_DATA` and `TMQ_RES_METADATA` messages, check `taos_errno(res)` when `taos_fetch_row(res)` returns `NULL`. A return value of `0` means there are no more rows in the message. A nonzero value indicates a block read failure. Call `taos_errstr(res)` for details. Further row reads on the same message return `NULL` and preserve the error. Previously, these two error functions always returned `0` and `success`, respectively, for these message types.
+  - **Committing offsets**: To commit offsets manually after successful processing, set `enable.auto.commit=false` before creating the consumer. After a row read fails, wait until you have processed that message successfully before committing its offset or any later offset in the same vgroup. Passing `NULL` as the message to `tmq_commit_sync` or `tmq_commit_async` commits the current offsets for all consumed vgroups, including the affected vgroup.
 
 - `const char *tmq_get_topic_name(TAOS_RES *res)`
 
