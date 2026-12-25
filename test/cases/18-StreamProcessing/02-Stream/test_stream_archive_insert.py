@@ -229,7 +229,8 @@ class TestStreamArchiveInsert:
         )
         self._wait_stream_ready("s_period")
         tdSql.execute(f"insert into dst_per values ({self.BASE_TS}, 1)")
-        self._wait_rows("select * from s_period_out", 1)
+        # PERIOD emits an empty-cycle row every tick (cnt=0); wait for the row carrying the insert.
+        self._wait_rows("select * from s_period_out where cnt > 0", 1)
 
         tdSql.execute("insert into dst_big archive select * from src_big")
         tdSql.execute(f"insert into dst_per values ({self.BASE_TS + 1000}, 2)")
