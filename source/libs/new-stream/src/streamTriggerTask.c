@@ -29647,6 +29647,14 @@ static int32_t stRealtimeContextSendWalMetaPulls(SSTriggerRealtimeContext *pCont
   return TSDB_CODE_SUCCESS;
 }
 
+static bool stRealtimeContextCanContinueBoundedWalRecovery(const SSTriggerRealtimeContext *pContext) {
+  int32_t maxPendingMetas = atomic_load_32(&tsStreamTriggerMaxMetas);
+  return maxPendingMetas > 0 && pContext->recovering && !pContext->nestedWindowPlan &&
+         (pContext->pTask->triggerType == STREAM_TRIGGER_SLIDING ||
+          pContext->pTask->triggerType == STREAM_TRIGGER_PERIOD) &&
+         pContext->metaPool.size < maxPendingMetas && pContext->metaPullRoundRemaining > 0;
+}
+
 static int32_t stRealtimeContextQueueVirtualCreateTables(SSTriggerRealtimeContext *pContext) {
   SStreamTriggerTask     *pTask = pContext->pTask;
   SSHashObj              *pQueuedGids = NULL;
@@ -38056,6 +38064,11 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         code = stRealtimeContextDrainRestartReplayResponses(pContext, nowNs);
         QUERY_CHECK_CODE(code, lino, _end);
       }
+    } else if (stRealtimeContextCanContinueBoundedWalRecovery(pContext)) {
+      // Bounded recovery pulls Readers one at a time. The staged response still owns its pending marker,
+      // so this sends the next Reader without reusing the current response before the lookup batch resolves.
+      code = stRealtimeContextSendWalMetaPulls(pContext, pReq->type);
+      QUERY_CHECK_CODE(code, lino, _end);
     }
     goto _end;
   }
@@ -38313,10 +38326,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       }
 
       int32_t maxPendingMetas = atomic_load_32(&tsStreamTriggerMaxMetas);
-      bool boundedRecovery = maxPendingMetas > 0 && pContext->recovering &&
-                             !pContext->nestedWindowPlan &&
-                             (pTask->triggerType == STREAM_TRIGGER_SLIDING || pTask->triggerType == STREAM_TRIGGER_PERIOD);
-      if (boundedRecovery && pContext->metaPool.size < maxPendingMetas && pContext->metaPullRoundRemaining > 0 &&
+      if (stRealtimeContextCanContinueBoundedWalRecovery(pContext) &&
           (pReq->type == STRIGGER_PULL_WAL_META_NEW || pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW)) {
         code = stRealtimeContextSendWalMetaPulls(pContext, pReq->type);
         QUERY_CHECK_CODE(code, lino, _end);
