@@ -1787,6 +1787,7 @@ def build_xnode_mock_binary(source_dir, debug_dir, environment):
         str(source),
         "-o",
         str(target),
+        "-lcrypto",
         "-lws2_32",
     ]
     if run(command, cwd=source.parent, env=environment).returncode:

@@ -97,9 +97,14 @@ typedef struct {
 
   // txn-atomic CDC: when tqFetchLog encounters TXN_COMMIT, the cached message
   // sequence is parked here and consumed one-by-one on subsequent poll iterations.
-  SArray* pTxnPendingMsgs;     // SArray<SWalContCopy*>*; NULL when no pending txn
-  int32_t txnPendingIdx;       // next index to consume from pTxnPendingMsgs
-  int64_t txnPendingFetchVer;  // fetchVer to advance to after pending queue drains
+  // pTxnPendingMsgs is borrowed (pinned) from the STxnWalManager slot identified by
+  // pTxnPendingMgr/txnPendingTxnId; the handle must release it via
+  // tqHandleClearTxnPending and must never free the array or its elements.
+  SArray*          pTxnPendingMsgs;     // SArray<SWalContCopy*>*; NULL when no pending txn
+  STxnWalManager*  pTxnPendingMgr;      // manager owning the pinned slot
+  txn_id_t         txnPendingTxnId;     // txnId of the pinned slot
+  int32_t          txnPendingIdx;       // next index to consume from pTxnPendingMsgs
+  int64_t          txnPendingFetchVer;  // fetchVer to advance to after pending queue drains
 
   // retry tracking for txn cache miss: counts consecutive NOT_READY polls
   // for the same TXN_COMMIT offset.  Reset to 0 whenever offset advances.
@@ -122,6 +127,8 @@ struct STQ {
 int32_t tqEncodeSTqHandle(SEncoder* pEncoder, const STqHandle* pHandle);
 int32_t tqDecodeSTqHandle(SDecoder* pDecoder, STqHandle* pHandle);
 void    tqDestroySTqHandle(void* data);
+// Release the borrowed txn pending msg array (unpin without freeing it).
+void    tqHandleClearTxnPending(STqHandle* pHandle);
 
 // tqMeta - meta store operations
 int32_t tqMetaOpen(STQ* pTq);

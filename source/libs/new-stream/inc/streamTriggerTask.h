@@ -1638,6 +1638,8 @@ typedef struct SStreamTriggerTask {
   volatile int8_t           checkpointSyncState;
   volatile int64_t          checkpointSyncRequestId;  // in-flight startup request ID; 0 when idle
   volatile int8_t           historyFinished;
+  int32_t                  restartReplaySeconds;  // runtime-only snapshot fixed for one task activation
+  bool                     restartReplaySecondsValid;
   bool                     fastRestartReplay;  // runtime-only: recovery allows a bounded WAL lookup
   int64_t                  fastRestartReplayCutoffUs;  // runtime-only WAL ingest cutoff for fast replay
   bool                     fastRestartRangeShortened;   // runtime-only: a reader actually skipped WAL prefix
@@ -1776,6 +1778,7 @@ void stTriggerTestShrinkWalVersions(SSTriggerRealtimeContext *ctx,
                                     int64_t nowMonoUs);
 void stTriggerTestSetShadowCalloc(void *(*allocate)(int64_t, int64_t));
 void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t *pCycles, int64_t *pGroups);
+int32_t stTriggerTestPeriodSeedGroups(SSTriggerRealtimeContext *pContext);
 void stTriggerTestTrimRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
 void stTriggerTestClearRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
 const SArray *stTriggerTestStateOrigins(const SSTriggerStateTrueForRuntime *pRuntime);

@@ -31,6 +31,7 @@
 extern "C" {
 #include "mmInt.h"
 #include "mndInt.h"
+#include "mndTrans.h"
 #include "streamReader.h"
 #include "tglobal.h"
 #include "tmsgcb.h"
@@ -74,6 +75,14 @@ TEST(MgmtMnodeXnodeDispatchTest, ControlCallsNeverShareTheWriteWorker) {
     ASSERT_NE(pHandle, nullptr) << "missing dispatch entry for message type " << msgType;
     EXPECT_EQ(pHandle->msgFp, (NodeMsgFp)mmPutMsgToXnodeCallQueue)
         << "xnode control call " << msgType << " must not run on mnode-write";
+  }
+
+  // Confirmation cannot wait behind XNode lifecycle calls, and soliciting
+  // peer votes must never block metadata writes.
+  for (tmsg_t msgType : {TDMT_MND_XNODE_CONFIRM_CONTROLLER, TDMT_MND_XNODE_CHECK_REPLICA}) {
+    SMgmtHandle *pHandle = findHandle(msgType);
+    ASSERT_NE(pHandle, nullptr);
+    EXPECT_EQ(pHandle->msgFp, (NodeMsgFp)mmPutMsgToReadQueue);
   }
 
   // Messages xnoded itself sends as SQL to persist job/task state. They only
@@ -300,6 +309,7 @@ TEST_F(MgmtMnodeWorkerTest, XnodeWritesUseTheSingleWriteThreadAndReturnItsResult
     ++probe->calls;
     probe->onWriteThread = node == probe->mgmt->pMnode && pool->num == 1 &&
                            taosThreadEqual(taosThreadSelf(), pool->workers[0].thread);
+    EXPECT_TRUE(mndWriteContextActive());
     probe->nestedResult = mmRunXnodeWrite(probe->mgmt, [](SMnode *, void *) -> int32_t { return 0; }, nullptr);
     return TSDB_CODE_MND_TRANS_CONFLICT;
   };

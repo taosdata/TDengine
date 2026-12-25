@@ -182,6 +182,23 @@ typedef struct {
   int64_t           txnSeqAllocTime; // timestamp (ms) of the last alloc trigger, for stuck detection
 } STxnMgmt;
 
+enum { MND_XNODE_NOTICE_CAPACITY = 128 };
+
+typedef struct {
+  int32_t tasks[MND_XNODE_NOTICE_CAPACITY];
+  int32_t count;
+  bool    nodes;
+  bool    allTasks;
+} SXnodeChanges;
+
+typedef struct {
+  TdThread      thread;
+  tsem_t        wake;
+  SRWLatch      lock;
+  SXnodeChanges pending;
+  int8_t        running;
+} SXnodeNotifier;
+
 typedef struct SMnode {
   int32_t        selfDnodeId;
   int64_t        clusterId;
@@ -207,6 +224,7 @@ typedef struct SMnode {
   bool           deploy;
   int8_t         sodPhase;
   int8_t         macActive;
+  bool           walReplayOnly;
   char          *path;
   SyncIndex      applied;
   SSdb          *pSdb;
@@ -237,8 +255,13 @@ typedef struct SMnode {
   int64_t        ipWhiteVer;
   int64_t        timeWhiteVer;
   int64_t        xnodeRdbTargetVersion;
+  int64_t        xnodeDrainRevision;
   int32_t        version;
   int32_t        encrypted;
+  int32_t        xnodeJobHighWater;
+  // Rebuilt from applied Task rows, never from an uncommitted probe.
+  int8_t         xnodeExecFormatSeen;
+  SXnodeNotifier xnodeNotifier;
 } SMnode;
 
 void    mndSetMsgHandle(SMnode *pMnode, tmsg_t msgType, MndMsgFp fp);

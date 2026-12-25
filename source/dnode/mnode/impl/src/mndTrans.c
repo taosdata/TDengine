@@ -32,6 +32,7 @@
 #include "mndUser.h"
 #include "mndVgroup.h"
 #include "mndView.h"
+#include "mndXnode.h"
 #include "osTime.h"
 #include "tlogKeyOp.h"
 
@@ -137,6 +138,93 @@ static bool    mndTransPerformRollbackStage(SMnode *pMnode, STrans *pTrans, bool
 static bool    mndTransPerformFinishStage(SMnode *pMnode, STrans *pTrans, bool topHalf);
 static bool    mndTransIsStreamStopCallback(ETrnFunc stopFunc);
 static void    mndTransDropDataImpl(STrans *pTrans, bool destroyMutex);
+
+// This context is set only while the mnode-write worker is consuming an item.
+// It is deliberately thread-local and non-persistent: it protects the local
+// transaction entry point without adding another distributed lifecycle state.
+static threadlocal bool tsMndWriteContext = false;
+
+bool mndWriteContextEnter(void) {
+  bool previous = tsMndWriteContext;
+  tsMndWriteContext = true;
+  return previous;
+}
+
+void mndWriteContextLeave(bool previous) { tsMndWriteContext = previous; }
+
+bool mndWriteContextActive(void) { return tsMndWriteContext; }
+
+static bool mndTransIsXnodeOper(EOperType oper) {
+  switch (oper) {
+    case MND_OPER_CREATE_XNODE:
+    case MND_OPER_UPDATE_XNODE:
+    case MND_OPER_DROP_XNODE:
+    case MND_OPER_DRAIN_XNODE:
+    case MND_OPER_CREATE_XNODE_TASK:
+    case MND_OPER_START_XNODE_TASK:
+    case MND_OPER_STOP_XNODE_TASK:
+    case MND_OPER_UPDATE_XNODE_TASK:
+    case MND_OPER_DROP_XNODE_TASK:
+    case MND_OPER_CREATE_XNODE_JOB:
+    case MND_OPER_UPDATE_XNODE_JOB:
+    case MND_OPER_REBALANCE_XNODE_JOB:
+    case MND_OPER_DROP_XNODE_JOB:
+    case MND_OPER_CREATE_XNODE_AGENT:
+    case MND_OPER_UPDATE_XNODE_AGENT:
+    case MND_OPER_DROP_XNODE_AGENT:
+    case MND_OPER_RESTART_XNODE:
+    case MND_OPER_UNDRAIN_XNODE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Transactions written before the XNode operation marker was added have oper == 0.
+// Keep a compatibility-only fallback for those already-persisted rows; all new XNode
+// transactions are marked explicitly by mndXnodeTransCreate in mndXnode.c.
+static bool mndTransIsLegacyXnodeName(const char *opername) {
+  if (opername == NULL) return false;
+  const size_t len = sizeof("xnode") - 1;
+  for (size_t pos = 0; pos + len <= TSDB_TRANS_OPER_LEN && opername[pos] != 0; ++pos) {
+    if (strncmp(opername + pos, "xnode", len) == 0) return true;
+  }
+  return false;
+}
+
+static bool mndTransIsXnode(const STrans *pTrans) {
+  if (pTrans == NULL) return false;
+  return mndTransIsXnodeOper(pTrans->oper) ||
+         (pTrans->oper == (EOperType)0 && mndTransIsLegacyXnodeName(pTrans->opername));
+}
+
+static int32_t mndTransRequireWriteContext(const STrans *pTrans) {
+  if (!mndTransIsXnode(pTrans) || mndWriteContextActive()) return TSDB_CODE_SUCCESS;
+
+  mError("xnode transaction:%d operation:%.*s was attempted outside mnode-write", pTrans->id,
+         TSDB_TRANS_OPER_LEN, pTrans->opername);
+  return TSDB_CODE_INTERNAL_ERROR;
+}
+
+// XNode transactions contain only local metadata. Never admit callbacks
+// or message actions that would turn a replay into a lifecycle command.
+static int32_t mndTransCheckXnodeLogs(const STrans *pTrans) {
+  if (!mndTransIsXnode(pTrans)) return TSDB_CODE_SUCCESS;
+  if (pTrans->startFunc || pTrans->stopFunc ||
+      (pTrans->exec != TRN_EXEC_SERIAL && pTrans->exec != TRN_EXEC_PARALLEL)) {
+    return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  }
+  SArray *logs[] = {pTrans->prepareActions, pTrans->redoActions, pTrans->undoActions, pTrans->commitActions};
+  for (size_t stage = 0; stage < sizeof(logs) / sizeof(logs[0]); ++stage) {
+    for (size_t pos = 0; pos < taosArrayGetSize(logs[stage]); ++pos) {
+      const STransAction *action = taosArrayGet(logs[stage], pos);
+      if (action == NULL || action->actionType != TRANS_ACTION_RAW || action->pRaw == NULL) {
+        return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
 
 static inline bool mndTransIsInSyncContext(bool topHalf) { return !topHalf; }
 
@@ -978,6 +1066,7 @@ static int32_t mndTransActionInsert(SSdb *pSdb, STrans *pTrans) {
         mndTransStr(pTrans->stage), pTrans->startFunc);
 
   (void)taosThreadMutexInit(&pTrans->mutex, NULL);
+  TAOS_CHECK_RETURN(mndTransCheckXnodeLogs(pTrans));
 
   // A delayed handoff wakeup cannot recreate a finished transaction.
   if (pTrans->originRpcType == TDMT_MND_STREAM_HANDOFF) return TSDB_CODE_SDB_OBJ_NOT_THERE;
@@ -1263,6 +1352,11 @@ void mndReleaseTrans(SMnode *pMnode, STrans *pTrans) {
 // create the trans in its handler.
 STrans *mndTransCreate(SMnode *pMnode, ETrnPolicy policy, ETrnConflct conflict, const SRpcMsg *pReq,
                        const char *opername) {
+  if (!mndWriteContextActive() && mndTransIsLegacyXnodeName(opername)) {
+    mError("cannot allocate transaction for %s outside mnode-write", opername);
+    terrno = TSDB_CODE_INTERNAL_ERROR;
+    return NULL;
+  }
   STrans *pTrans = taosMemoryCalloc(1, sizeof(STrans));
   if (pTrans == NULL) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -1602,6 +1696,7 @@ void mndTransSetOper(STrans *pTrans, EOperType oper) { pTrans->oper = oper; }
 
 static int32_t mndTransSync(SMnode *pMnode, STrans *pTrans, bool *pSyncStarted) {
   int32_t  code = 0;
+  TAOS_CHECK_RETURN(mndTransRequireWriteContext(pTrans));
   SSdbRaw *pRaw = mndTransEncode(pTrans);
   if (pRaw == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
@@ -1948,6 +2043,8 @@ int32_t mndTransPrepareWithSyncStatus(SMnode *pMnode, STrans *pTrans, bool *pSyn
   if (pTrans == NULL) {
     TAOS_CHECK_RETURN(TSDB_CODE_INVALID_PARA);
   }
+  TAOS_CHECK_RETURN(mndTransRequireWriteContext(pTrans));
+  TAOS_CHECK_RETURN(mndTransCheckXnodeLogs(pTrans));
 
   mDebug("trans:%d, action list:", pTrans->id);
   int32_t index = 0;
@@ -2311,6 +2408,9 @@ int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
     mError("trans:%d, failed to get transId from vnode rsp since %s", transId, tstrerror(code));
     goto _OVER;
   }
+
+  code = mndTransRequireWriteContext(pTrans);
+  if (code != TSDB_CODE_SUCCESS) goto _OVER;
 
   bool postCommit = action < 0;
   if (postCommit != (pTrans->stage == TRN_STAGE_POST_COMMIT_ACTION)) {
@@ -3725,22 +3825,25 @@ static bool mndTransPerformPreFinishStage(SMnode *pMnode, STrans *pTrans, bool t
   return continueExec;
 }
 
-static bool mndTransPerformFinishStage(SMnode *pMnode, STrans *pTrans, bool topHalf) {
-  bool continueExec = false;
-  if (topHalf) return continueExec;
-
+static int32_t mndTransRemoveFinished(SMnode *pMnode, STrans *pTrans) {
   SSdbRaw *pRaw = mndTransEncode(pTrans);
   if (pRaw == NULL) {
     mError("trans:%d, failed to encode while finish trans since %s", pTrans->id, terrstr());
-    return false;
+    return terrno != 0 ? terrno : TSDB_CODE_MND_RETURN_VALUE_NULL;
   }
-  TAOS_CHECK_RETURN(sdbSetRawStatus(pRaw, SDB_STATUS_DROPPED));
+  int32_t code = sdbSetRawStatus(pRaw, SDB_STATUS_DROPPED);
+  if (code != 0) {
+    sdbFreeRaw(pRaw);
+    return code;
+  }
 
-  int32_t code = sdbWrite(pMnode->pSdb, pRaw);
+  code = sdbWrite(pMnode->pSdb, pRaw);
   if (code != 0) {
     mError("trans:%d, failed to write sdb since %s", pTrans->id, terrstr());
-  } else {
+  } else if (mndTransIsStreamStopCallback(pTrans->stopFunc)) {
     mndTransPublishStreamBeforeRsp(pMnode->pSdb, pTrans);
+  } else if (mndTransIsXnode(pTrans) && pTrans->code == 0) {
+    mndXnodeCommitted(pMnode, pTrans->commitActions);
   }
 
   mInfo("trans:%d, execute finished, code:0x%x, failedTimes:%d createTime:%" PRId64, pTrans->id, pTrans->code,
@@ -3753,10 +3856,15 @@ static bool mndTransPerformFinishStage(SMnode *pMnode, STrans *pTrans, bool topH
           pTrans->id, keyOpCategory, pTrans->code, pTrans->failedTimes);
   }
 
-  return continueExec;
+  return code;
 }
 
-void mndTransExecuteImp(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend) {
+static bool mndTransPerformFinishStage(SMnode *pMnode, STrans *pTrans, bool topHalf) {
+  if (!topHalf) (void)mndTransRemoveFinished(pMnode, pTrans);
+  return false;
+}
+
+static void mndTransExecuteImp(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend) {
   bool continueExec = true;
 
   while (continueExec) {
@@ -3802,14 +3910,72 @@ void mndTransExecuteImp(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSe
 
 // start trans, pullup, receive rsp, kill
 void mndTransExecute(SMnode *pMnode, STrans *pTrans, bool notSend) {
-  bool topHalf = true;
-  mndTransExecuteImp(pMnode, pTrans, topHalf, notSend);
+  if (pTrans == NULL || mndTransRequireWriteContext(pTrans) != 0) return;
+  mndTransExecuteImp(pMnode, pTrans, true, notSend);
 }
 
-// update trans
 void mndTransRefresh(SMnode *pMnode, STrans *pTrans) {
-  bool topHalf = false;
-  mndTransExecuteImp(pMnode, pTrans, topHalf, false);
+  if (pTrans == NULL || mndTransIsXnode(pTrans)) return;
+  mndTransExecuteImp(pMnode, pTrans, false, false);
+}
+
+// The committed actionPos selects exactly one serial action. Only the
+// writer can advance it by proposing the next position. Prepare and commit
+// logs, in contrast, are applied together even for serial transactions.
+static int32_t mndTransApplyXnodeLogs(SMnode *pMnode, STrans *pTrans, SArray *logs, bool serial) {
+  int32_t first = serial ? pTrans->actionPos : 0;
+  int32_t end = taosArrayGetSize(logs);
+  if (first < 0 || first > end) return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  if (serial && first < end) end = first + 1;
+  for (int32_t pos = first; pos < end; ++pos) {
+    STransAction *action = taosArrayGet(logs, pos);
+    if (action == NULL || action->actionType != TRANS_ACTION_RAW || action->pRaw == NULL) {
+      return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+    }
+    TAOS_CHECK_RETURN(mndTransWriteSingleLog(pMnode, pTrans, action, false));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndTransApplyXnode(SMnode *pMnode, STrans *pTrans) {
+  bool serial = pTrans->exec == TRN_EXEC_SERIAL;
+  if (!serial && pTrans->exec != TRN_EXEC_PARALLEL) return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  if (pTrans->stage == TRN_STAGE_PREPARE) {
+    TAOS_CHECK_RETURN(mndTransApplyXnodeLogs(pMnode, pTrans, pTrans->prepareActions, false));
+    pTrans->stage = TRN_STAGE_REDO_ACTION;
+  }
+  // SDB insert/update maps committed COMMIT, ROLLBACK and PRE_FINISH
+  // records to COMMIT_ACTION, UNDO_ACTION and FINISH respectively.
+  switch (pTrans->stage) {
+    case TRN_STAGE_REDO_ACTION:
+      return mndTransApplyXnodeLogs(pMnode, pTrans, pTrans->redoActions, serial);
+    case TRN_STAGE_UNDO_ACTION:
+      return mndTransApplyXnodeLogs(pMnode, pTrans, pTrans->undoActions, serial);
+    case TRN_STAGE_COMMIT_ACTION:
+      TAOS_CHECK_RETURN(mndTransApplyXnodeLogs(pMnode, pTrans, pTrans->commitActions, false));
+      break;
+    case TRN_STAGE_FINISH:
+      break;
+    default:
+      return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  }
+
+  ETrnStage retry = pTrans->stage == TRN_STAGE_FINISH ? TRN_STAGE_PRE_FINISH : TRN_STAGE_COMMIT;
+  pTrans->stage = TRN_STAGE_FINISH;
+  int32_t code = mndTransRemoveFinished(pMnode, pTrans);
+  if (code != 0) pTrans->stage = retry;
+  return code;
+}
+
+int32_t mndTransApplySync(SMnode *pMnode, STrans *pTrans) {
+  if (pTrans == NULL) return TSDB_CODE_INVALID_PARA;
+  if (mndTransIsXnode(pTrans)) return mndTransApplyXnode(pMnode, pTrans);
+
+  if (pTrans->stage == TRN_STAGE_PREPARE && !mndTransPerformPrepareStage(pMnode, pTrans, false)) {
+    return terrno != 0 ? terrno : TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  }
+  mndTransRefresh(pMnode, pTrans);
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t mndProcessTransTimer(SRpcMsg *pReq) {
@@ -3835,6 +4001,7 @@ int32_t mndRequestReloadCancel(SMnode *pMnode, STrans *pTrans) {
 }
 
 int32_t mndKillTrans(SMnode *pMnode, STrans *pTrans) {
+  TAOS_CHECK_RETURN(mndTransRequireWriteContext(pTrans));
   if (mndTransIsReload(pTrans)) {
     if (pTrans->stage != TRN_STAGE_UNDO_ACTION && pTrans->stage != TRN_STAGE_ROLLBACK)
       return mndRequestReloadCancel(pMnode, pTrans);
@@ -3982,12 +4149,24 @@ void mndTransPullup(SMnode *pMnode) {
   for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
     int32_t *pTransId = taosArrayGet(pArray, i);
     STrans  *pTrans = mndAcquireTrans(pMnode, *pTransId);
-    if (pTrans != NULL) {
+    if (pTrans != NULL && mndTransRequireWriteContext(pTrans) == TSDB_CODE_SUCCESS) {
       mDebug("trans:%d, execute transaction in trans pullup", pTrans->id);
       if (pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH) mndCancelReloadBatchChild(pMnode, pTrans);
-      mndTransExecute(pMnode, pTrans, false);
-
-      mndTransResumeHandoffRaw(pMnode, pTrans);
+      // Snapshots omit CREATING rows and rawWritten. Rebuild the local
+      // effect at the durable cursor before the writer advances it; a
+      // normal in-memory action is already marked and is not reapplied.
+      int32_t code = 0;
+      if (mndTransIsXnode(pTrans) &&
+          (pTrans->stage == TRN_STAGE_REDO_ACTION || pTrans->stage == TRN_STAGE_UNDO_ACTION)) {
+        code = mndTransApplyXnode(pMnode, pTrans);
+      }
+      if (code == 0) {
+        mndTransExecute(pMnode, pTrans, false);
+        mndTransResumeHandoffRaw(pMnode, pTrans);
+      } else {
+        mError("trans:%d, failed to restore xnode action:%d since %s",
+               pTrans->id, pTrans->actionPos, tstrerror(code));
+      }
     }
     mndReleaseTrans(pMnode, pTrans);
   }

@@ -20,6 +20,7 @@
 #include "os.h"
 #include "tarray.h"
 #include "tglobal.h"
+#include "tlockfree.h"
 #include "tutil.h"
 #include "txnode.h"
 #include "txnodeInt.h"
@@ -34,6 +35,7 @@
 #define XNODED_RESTART_BASE_DELAY_MS  500
 #define XNODED_RESTART_MAX_DELAY_MS   30000
 #define XNODED_STABLE_RUN_MS          60000
+// Keep the SHOW freshness bound aligned with ha_core::HEARTBEAT_WINDOW.
 
 typedef struct {
   bool         isStarted;
@@ -55,12 +57,82 @@ typedef struct {
   int32_t      isStopped;
   int32_t      dnodeId;
   int64_t      clusterId;
+  int64_t      leaderTerm;
+  SRWLatch     sessionLatch;
+  int64_t      lastConfirmationMs;
+  char         launchId[XNODED_LAUNCH_ID_LEN + 1];
   char         userPass[XNODE_USER_PASS_LEN];
   char         token[TSDB_TOKEN_LEN + 1];
   SEp          leaderEp;
 } SXnodedData;
 
 SXnodedData xnodedGlobal = {0};
+
+bool xnodeMgmtCaptureSession(int64_t clusterId, int64_t leaderTerm, char launchId[XNODED_LAUNCH_ID_LEN + 1]) {
+  SXnodedData *pData = &xnodedGlobal;
+  if (launchId == NULL) return false;
+  taosRLockLatch(&pData->sessionLatch);
+  bool active = pData->clusterId == clusterId && pData->leaderTerm == leaderTerm && pData->launchId[0] != '\0' &&
+                !atomic_load_32(&pData->isStopped);
+  if (active) {
+    memcpy(launchId, pData->launchId, sizeof(pData->launchId));
+  } else {
+    launchId[0] = '\0';
+  }
+  taosRUnLockLatch(&pData->sessionLatch);
+  return active;
+}
+
+bool xnodeMgmtMatchesSession(int64_t clusterId, int64_t leaderTerm, const char *launchId) {
+  SXnodedData *pData = &xnodedGlobal;
+  if (launchId == NULL || launchId[0] == '\0') return false;
+
+  taosRLockLatch(&pData->sessionLatch);
+  bool matches = pData->clusterId == clusterId && pData->leaderTerm == leaderTerm && !atomic_load_32(&pData->isStopped) &&
+                 strcmp(pData->launchId, launchId) == 0;
+  taosRUnLockLatch(&pData->sessionLatch);
+  return matches;
+}
+
+void xnodeMgmtRecordConfirmation(int64_t clusterId, int64_t leaderTerm, const char *launchId, int64_t startedMs) {
+  SXnodedData *pData = &xnodedGlobal;
+  if (launchId == NULL || launchId[0] == '\0') return;
+  taosWLockLatch(&pData->sessionLatch);
+  if (pData->clusterId == clusterId && pData->leaderTerm == leaderTerm && !atomic_load_32(&pData->isStopped) &&
+      strcmp(pData->launchId, launchId) == 0 && startedMs > pData->lastConfirmationMs) {
+    pData->lastConfirmationMs = startedMs;
+  }
+  taosWUnLockLatch(&pData->sessionLatch);
+}
+
+bool xnodeMgmtConfirmationFresh(int64_t clusterId, int64_t leaderTerm, int64_t nowMs) {
+  SXnodedData *pData = &xnodedGlobal;
+  taosRLockLatch(&pData->sessionLatch);
+  int64_t start = pData->lastConfirmationMs;
+  bool fresh = pData->clusterId == clusterId && pData->leaderTerm == leaderTerm && !atomic_load_32(&pData->isStopped) &&
+               start > 0 && nowMs >= start && nowMs - start < XNODED_SHOW_WINDOW_MS;
+  taosRUnLockLatch(&pData->sessionLatch);
+  return fresh;
+}
+
+static void xnodeMgmtSetLaunchId(SXnodedData *pData, const char *launchId) {
+  taosWLockLatch(&pData->sessionLatch);
+  pData->lastConfirmationMs = 0;
+  if (launchId != NULL && !atomic_load_32(&pData->isStopped)) {
+    memcpy(pData->launchId, launchId, sizeof(pData->launchId));
+  } else {
+    pData->launchId[0] = '\0';
+  }
+  taosWUnLockLatch(&pData->sessionLatch);
+}
+
+static int32_t xnodeMgmtNewLaunchId(char *launchId, size_t size) {
+  uint64_t nonce[2] = {0};
+  int32_t  code = uv_random(NULL, NULL, nonce, sizeof(nonce), 0, NULL);
+  if (code != 0) return code;
+  int32_t len = snprintf(launchId, size, "%016" PRIx64 "%016" PRIx64, nonce[0], nonce[1]);
+  return len == XNODED_LAUNCH_ID_LEN ? 0 : TSDB_CODE_XNODE_UV_EXEC_FAILURE;
+}
 
 static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData);
 static void    xnodeMgmtScheduleRestart(SXnodedData *pData);
@@ -252,6 +324,7 @@ static void xnodeMgmtCloseCtrlPipe(SXnodedData *pData) {
     return;
   }
   uv_pipe_t *pipe = pData->ctrlPipe;
+  xnodeMgmtSetLaunchId(pData, NULL);
   pData->ctrlPipe = NULL;
   if (!uv_is_closing((uv_handle_t *)pipe)) {
     uv_close((uv_handle_t *)pipe, xnodeMgmtCtrlPipeCloseCb);
@@ -541,12 +614,18 @@ static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData) {
   } else {
     xndDebug("xnode mgmt spawn xnoded path: %s", path);
   }
-  // char *argsXnoded[] = {path, "-c", configDir, "-d", dnodeId, NULL};
-  char *argsXnoded[] = {path, NULL};
+  // Older children would ignore a new environment variable and resume
+  // unversioned work. Require an argument they reject before initialization.
+  char *argsXnoded[] = {path, "--xnode-control-v2", NULL};
   options.args = argsXnoded;
   options.file = path;
 
   options.exit_cb = xnodeMgmtXnodedExit;
+
+  // The watchdog can spawn again without a new mnode term or a new endpoint.
+  char launchId[XNODED_LAUNCH_ID_LEN + 1] = {0};
+  err = xnodeMgmtNewLaunchId(launchId, sizeof(launchId));
+  if (err != 0) return err;
 
   killPreXnoded();
 
@@ -599,6 +678,9 @@ static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData) {
   }
   char xnodeClusterId[64] = {0};
   snprintf(xnodeClusterId, 64, "%s=%" PRIu64, "XNODED_CLUSTER_ID", pData->clusterId);
+  char controlSession[96] = {0};
+  snprintf(controlSession, sizeof(controlSession), "XNODED_CONTROL_SESSION=%" PRId64 ":%s",
+           pData->leaderTerm, launchId);
   char xnodePipeSocket[PATH_MAX + 32] = {0};
 #ifdef WINDOWS
   snprintf(xnodePipeSocket, sizeof(xnodePipeSocket), "%s=%s", "XNODED_LISTEN", "127.0.0.1:6051");
@@ -628,7 +710,7 @@ static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData) {
   const char *envXnoded[] = {xnodedCfgDir,           xnodedLogDir,   dnodeIdEnvItem,
                              xnodedUserPass,         xnodedToken,    xnodeClusterId,
                              xnodePipeSocket,        xnodedLogLevel, xnodedDsnPrivateKeyFile,
-                             NULL};
+                             controlSession,         NULL};
 
   char **envXnodedWithPEnv = NULL;
   char **inheritedEnvironment = NULL;
@@ -673,6 +755,7 @@ static int32_t xnodeMgmtSpawnXnoded(SXnodedData *pData) {
     process = NULL;
   } else {
     pData->process = process;
+    xnodeMgmtSetLaunchId(pData, launchId);
     pData->lastSpawnMs = taosGetTimestampMs();
     if (firstSpawn) {
       xndInfo("xnoded is initialized, xnoded pid: %d", process->pid);
@@ -794,12 +877,13 @@ int32_t xnodeMgmtStartXnoded(SXnode *pXnode) {
   bool    canRetry = true;
 
   SXnodedData *pData = &xnodedGlobal;
-  pData->leaderEp = pXnode->ep;
   if (pData->isStarted) {
     xndInfo("dnode start xnoded already called");
     return atomic_load_32(&pData->spawnErr);
   }
   atomic_store_32(&pData->spawnErr, 0);
+  atomic_store_32(&pData->isStopped, 0);
+  pData->leaderEp = pXnode->ep;
   pData->isStarted = true;
   pData->process = NULL;
   pData->ctrlPipe = NULL;
@@ -812,7 +896,11 @@ int32_t xnodeMgmtStartXnoded(SXnode *pXnode) {
   snprintf(dnodeId, sizeof(dnodeId), "%d", pXnode->dnodeId);
   TAOS_CHECK_GOTO(uv_os_setenv("DNODE_ID", dnodeId), &lino, _exit);
   pData->dnodeId = pXnode->dnodeId;
+  taosWLockLatch(&pData->sessionLatch);
   pData->clusterId = pXnode->clusterId;
+  pData->leaderTerm = pXnode->leaderTerm;
+  pData->launchId[0] = '\0';
+  taosWUnLockLatch(&pData->sessionLatch);
   memset(pData->userPass, 0, sizeof(pData->userPass));
   memcpy(pData->userPass, pXnode->userPass, pXnode->upLen);
   memset(pData->token, 0, sizeof(pData->token));
@@ -845,7 +933,6 @@ int32_t xnodeMgmtStartXnoded(SXnode *pXnode) {
     TAOS_CHECK_GOTO(err, &lino, _exit);
   } else {
     pData->needCleanUp = true;
-    atomic_store_32(&pData->isStopped, 0);
   }
 
   return 0;
@@ -882,6 +969,7 @@ void xnodeMgmtStopXnoded(void) {
     return;
   }
   atomic_store_32(&pData->isStopped, 1);
+  xnodeMgmtSetLaunchId(pData, NULL);
   pData->needCleanUp = false;
 
   // The loop thread owns the process handle. Only wake it here; it either

@@ -784,7 +784,8 @@ xnode_resource_type(A) ::= NK_ID(B).                                            
 %type xnode_dsn_output_opt                                                        { int8_t }
 %destructor xnode_dsn_output_opt                                                  { }
 xnode_dsn_output_opt(A) ::= .                                                     { A = XNODE_DSN_OUTPUT_DEFAULT; }
-xnode_dsn_output_opt(A) ::= WITH NK_ID(B).                                        { A = parseXnodeDsnOutputMode(pCxt, &B); }
+xnode_dsn_output_opt(A) ::= WITH NK_ID(B).                                        { A = parseXnodeShowMode(pCxt, &B, NULL); }
+xnode_dsn_output_opt(A) ::= WITH NK_ID(B) NK_COMMA NK_ID(C).                      { A = parseXnodeShowMode(pCxt, &B, &C); }
 
 /* create xnode agent 'a1' */
 cmd ::= CREATE XNODE xnode_resource_type(A) NK_STRING(B) with_task_options_opt(E).
@@ -822,7 +823,7 @@ cmd ::= DROP XNODE xnode_resource_type(A) NK_INTEGER(B).                        
 cmd ::= DROP XNODE xnode_resource_type(A) WHERE search_condition(B).              { pCxt->pRootNode = dropXnodeResourceWhere(pCxt, A, B); }
 
 /* show xnodes; or show xnodes where ...*/
-cmd ::= SHOW XNODES where_clause_opt(B).                                          { pCxt->pRootNode = createShowXnodeStmtWithCond(pCxt, QUERY_NODE_SHOW_XNODES_STMT, B); }
+cmd ::= SHOW XNODES xnode_dsn_output_opt(A) where_clause_opt(B).                  { pCxt->pRootNode = createShowXnodeStmtWithCond(pCxt, QUERY_NODE_SHOW_XNODES_STMT, A, B); }
 /* show xnode tasks; or show xnode tasks where ...*/
 /* show xnode agents; show xnode agents where ... */
 /* show xnode jobs; show xnode jobs where ... */

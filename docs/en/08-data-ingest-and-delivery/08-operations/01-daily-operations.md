@@ -72,12 +72,12 @@ START XNODE TASK 'your_task_name';
 STOP XNODE TASK 'your_task_name';
 ```
 
-Requery status after issuing the operation. After starting, send or select an identifiable source record and check its timestamp, value, and tags in the target table. After stopping, confirm stopped status and check whether previously in-flight data is still being written. If the source continues generating data, stopping the task may increase backlog or miss data that cannot be replayed.
+Requery status after issuing the operation. After starting, send or select an identifiable source record and check its timestamp, value, and tags in the target table. After requesting a stop for a task that has started, check `status`: `stopped` means it stopped as requested, `completed` means it finished, and `failed` means execution failed. For `failed`, record `reason` and report the failure. After execution ends, check for writes from in-flight batches. If the source continues generating data, stopping the task may increase backlog or miss data that cannot be replayed.
 
 A successful command response is not the end of verification:
 
 - Desired state is running after startup, but actual state is not running: read `reason` and the corresponding host logs. Fix connections, permissions, or dependencies, then start the original task. Avoid repeatedly issuing start commands.
-- Actual state is not stopped after a stop request: save task, job, and node states, and check for unreachable nodes or processing that has not finished. Do not immediately start a second task with the same source and target.
+- The status is still `stopping` or unknown after a stop request: save task, job, and node states, and check for unreachable nodes or processing that has not finished. Do not immediately start a second task with the same source and target.
 - Status is stopped but target records briefly keep increasing: first compare in-flight batches read before stopping. If writes continue, check for other tasks or programs writing to the same target. Do not immediately conclude that stopping failed.
 
 Whether stopping and restarting resumes progress depends on the connector, source retention policy, and recovery state saved on the execution host. See [Restarts, checkpoints, and store-and-forward](04-restart-and-recovery.md) before operating.
@@ -125,12 +125,12 @@ After export, confirm that the file is readable, contains the expected tasks, an
 
 ## 7. Checks before deleting tasks {#checks-before-deleting-tasks}
 
-First confirm that the task and its original recovery progress are no longer needed. Save its configuration and record the last verified target data position. Deletion behavior differs for ordinary and dual-active tasks:
+Confirm that you no longer need the task or its recovery progress. Save its configuration and record the last verified target data position. Both ordinary and dual-active tasks are deleted asynchronously. A successful `DROP XNODE TASK` means only that the request was accepted. Poll `SHOW XNODE TASKS` by the original task ID until the query succeeds and returns no matching row.
 
 | Task type | Post-deletion observation and handling |
 | --- | --- |
-| Ordinary task | Successful deletion removes the task record; background execution still needs to stop. If the node is unreachable, residual processes may stop only after it reconnects. |
-| Dual-active task | Cleanup is asynchronous and may show `deleting` or `delete_failed`. Check status and `reason`, fix connection or permission issues, then retry deletion according to the SQL manual. |
+| Ordinary task | `deleting` means execution is stopping or jobs are being cleaned up. If it persists, check `reason` and connectivity to the execution node and any associated taosX-Agent. |
+| Dual-active task | Cleanup also covers dedicated source subscriptions. If the status is `delete_failed`, resolve the problem indicated by `reason` and run `DROP XNODE TASK` again. |
 
 Deleting a dual-active task cleans up its dedicated subscription resources. Recreating it does not inherit original progress. Do not delete and recreate instead of restarting, and do not manually delete topics, consumer groups, or task directories of unknown ownership.
 

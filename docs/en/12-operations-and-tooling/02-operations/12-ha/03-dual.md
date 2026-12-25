@@ -97,7 +97,7 @@ START XNODE TASK 'aa_power_td2_td1';
 
 A newly created task is stopped; run `START XNODE TASK` to start it. When creating a task, you can set subscription start parameters in `FROM`, such as `auto.offset.reset`, `experimental.snapshot.enable`, and `msg.consume.start.ts`, to control where replication starts. These parameters cannot be changed later. To change them, drop and recreate the task. The new task does not inherit the old task's progress.
 
-Unlike normal tasks, active-active tasks are deleted asynchronously. A successful `DROP XNODE TASK` only means the deletion request has been accepted. The task first enters the `deleting` state and disappears from `SHOW XNODE TASKS` only after the source topic, consumer group, and positions have been cleaned up. If cleanup hits a permanent error, such as a permission or credential failure, the task enters the `delete_failed` state; fix the problem and run `DROP XNODE TASK` again. A task with the same mapping cannot be recreated until cleanup completes.
+Both normal and active-active tasks are deleted asynchronously. Active-active tasks also require cleanup of dedicated subscription resources. A successful `DROP XNODE TASK` only means the deletion request has been accepted. The task first enters the `deleting` state and disappears from `SHOW XNODE TASKS` only after the source topic, consumer group, and positions have been cleaned up. If cleanup hits a permanent error, such as a permission or credential failure, the task enters the `delete_failed` state; fix the problem and run `DROP XNODE TASK` again. A task with the same mapping cannot be recreated until cleanup completes.
 
 ### View Synchronization Progress
 

@@ -152,6 +152,8 @@ void getVisibleInfosTablesNum(bool sysInfo, size_t* size);
 bool invisibleColumn(bool sysInfo, int8_t tableType, int8_t flags);
 
 const SSysTableMeta* getSysTableMeta(const char* dbName, const char* tbName);
+struct SSchema;
+int32_t getXnodeControlColumns(const char* tbName, const struct SSchema** columns);
 
 #ifdef __cplusplus
 }
