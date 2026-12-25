@@ -28,6 +28,7 @@
 #include "osMemPool.h"
 #include "osFile.h"
 #include "osString.h"
+#include "osSysinfo.h"
 #include "plannodes.h"
 #include "scalar.h"
 #include "streamInt.h"
@@ -2543,6 +2544,7 @@ static int32_t stHistoryContextInit(SSTriggerHistoryContext *pContext, SStreamTr
 static bool    stHistoryContextMetadataReady(const SStreamTriggerTask *pTask);
 static int32_t stHistoryContextPrepareExecution(SSTriggerHistoryContext *pContext, bool isHistory, int64_t gid);
 static void    stHistoryContextClearExecution(SSTriggerHistoryContext *pContext);
+static void    stHistoryDestroyPresencePage(SSDataBlock *block);
 static void    stHistoryContextDestroy(void *ptr);
 static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext);
 static int32_t stHistoryContextStartRecalcSessions(SSTriggerHistoryContext *pContext, bool *pActive);
@@ -2567,6 +2569,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
 static int32_t stHistoryContextProcCalcRsp(SSTriggerHistoryContext *pContext, SRpcMsg *pRsp, bool completed);
 static int32_t stHistoryContextDistributeSharedMeta(SSTriggerHistoryContext *pContext, SSTriggerTsdbProgress *progress,
                                                     const SSDataBlock *block, bool hasPresence, size_t *pPresenceBudget);
+static int32_t stHistoryFinishIndexedMetadata(SSTriggerHistoryContext *context);
 static int32_t stTriggerTaskStoreReaderProgressSnapshot(SStreamTriggerTask                  *pTask,
                                                         const SStreamReaderProgressSnapshot *pSnapshot);
 static void    stTriggerTaskUpdateReaderProgress(SStreamTriggerTask *pTask, const SSTriggerWalProgress *pProgress);
@@ -13347,7 +13350,9 @@ static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t s
   const SSTriggerHistoryContext *history = stHistoryContextForSession(pTask, sessionId);
   bool manualHistory = history != NULL &&
                        (history->pManualRecalcRequest != NULL || history->pManualRecalcGroups != NULL);
-  int32_t reservedSlots = nTotalSlots == 1 && (virtualPrecreate || manualHistory) ? 0 : 1;
+  bool virtualHistory = sessionId == STREAM_TRIGGER_HISTORY_SESSIONID && history != NULL && history->isHistory &&
+                        pTask->isVirtualTable;
+  int32_t reservedSlots = nTotalSlots == 1 && (virtualPrecreate || manualHistory || virtualHistory) ? 0 : 1;
   int64_t sessionRunning = *pRunningCnt;
   if (sessionId == STREAM_TRIGGER_HISTORY_SESSIONID || stIsRecalcSession(sessionId)) {
     const int64_t historySession = STREAM_TRIGGER_HISTORY_SESSIONID;
@@ -13422,6 +13427,7 @@ static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t s
           ? pTask->windowCount
           : 0;
   pReq->assembledParamCount = 0;
+  pReq->historySourceReadUnits = 0;
   pReq->calcBatchLimit = stTriggerTaskCalcBatchLimit(pTask);
   pReq->progressStepId = 0;
   pReq->progressRequestToken = 0;
@@ -39890,7 +39896,7 @@ static void stHistoryContextDestroyTsdbProgress(void *ptr) {
     pProgress->reqCids = NULL;
   }
   if (pProgress->pMetadatas != NULL) {
-    taosArrayDestroyP(pProgress->pMetadatas, (FDelete)blockDataDestroy);
+    taosArrayDestroyP(pProgress->pMetadatas, (FDelete)stHistoryDestroyPresencePage);
     pProgress->pMetadatas = NULL;
   }
 }
@@ -40261,12 +40267,55 @@ static bool stManualRecalcBatchSupportsParallel(const SStreamTriggerTask *pTask)
 enum {
   STREAM_HISTORY_SLIDING_MAX_WINDOWS = 1024,
   STREAM_HISTORY_PRESENCE_BUDGET = 8 * 1024 * 1024,
+  STREAM_HISTORY_COMPACT_PRESENCE_BUDGET = 192 * 1024 * 1024,
+  STREAM_HISTORY_SHARED_PRESENCE_BUDGET = 512 * 1024 * 1024,
 };
 
+static int64_t stHistoryPresenceBytesInUse;
+
+static bool stHistoryReservePresence(size_t bytes, size_t limit) {
+  int64_t used = atomic_load_64(&stHistoryPresenceBytesInUse);
+  while (used <= (int64_t)limit && bytes <= limit - (size_t)used) {
+    int64_t observed = atomic_val_compare_exchange_64(&stHistoryPresenceBytesInUse, used, used + bytes);
+    if (observed == used) return true;
+    used = observed;
+  }
+  return false;
+}
+
+static void stHistoryReleasePresence(size_t bytes) {
+  if (bytes != 0) (void)atomic_sub_fetch_64(&stHistoryPresenceBytesInUse, (int64_t)bytes);
+}
+
+static size_t stHistoryPresenceMemoryLimit(SSTriggerHistoryContext *context) {
+  if (context->historyPresenceMemoryLimit == 0) {
+    int64_t usedKB = 0, freeKB = 0, cacheKB = 0;
+    int64_t budget = STREAM_HISTORY_PRESENCE_BUDGET;
+    if (taosGetSysMemory(&usedKB, &freeKB, &cacheKB) == TSDB_CODE_SUCCESS && (freeKB > 0 || cacheKB > 0)) {
+      int64_t availableKB = TMAX(freeKB, 0) + TMAX(cacheKB, 0) / 2;
+      budget = TMIN(availableKB, STREAM_HISTORY_SHARED_PRESENCE_BUDGET / 64) * 64;
+    }
+    context->historyPresenceMemoryLimit = (size_t)budget;
+    SStreamTriggerTask *pTask = context->pTask;
+    ST_TASK_DLOG("sample history presence budget, session:%" PRId64 ", free_kb:%" PRId64 ", cache_kb:%" PRId64
+                 ", limit:%" PRId64 ", reserved:%" PRId64,
+                 context->sessionId, freeKB, cacheKB, budget, atomic_load_64(&stHistoryPresenceBytesInUse));
+  }
+  return context->historyPresenceMemoryLimit;
+}
+
 static size_t stHistoryPresencePageBytes(const SSDataBlock *block) {
+  if (block->pDataBlock == NULL) return 0;
   const SColumnInfoData *presence = taosArrayGetLast(block->pDataBlock);
   if (presence == NULL || presence->info.type != TSDB_DATA_TYPE_VARBINARY) return 0;
   return presence->varmeta.allocLen + sizeof(int32_t) * block->info.rows;
+}
+
+static void stHistoryDestroyPresencePage(SSDataBlock *block) {
+  if (block == NULL) return;
+  size_t bytes = stHistoryPresencePageBytes(block);
+  blockDataDestroy(block);
+  stHistoryReleasePresence(bytes);
 }
 
 static bool stHistoryContextSliceSliding(const SSTriggerHistoryContext *context) {
@@ -40651,6 +40700,14 @@ static void stHistoryContextClearExecution(SSTriggerHistoryContext *pContext) {
   pContext->manualBatchError = TSDB_CODE_SUCCESS;
   pContext->manualBatchReaderCount = 0;
   pContext->manualBatchRunnerFailurePending = false;
+  pContext->historyMetadataPrefetched = false;
+  pContext->historyPrefetchStartUs = 0;
+  pContext->historyPresencePageBytes = 0;
+  pContext->historyPresenceMemoryLimit = 0;
+  pContext->historyMetaStartUs = 0;
+  pContext->historyMetaReadyUs = 0;
+  pContext->historyFirstDispatchUs = 0;
+  pContext->historyPresenceReaderFetches = 0;
   if (pTask != NULL && pTask->pHistoryContext == pContext) {
     stTriggerTaskClearHistoryDebugGauges(pTask);
   }
@@ -41002,6 +41059,19 @@ static int32_t stHistoryContextCommitProgressStep(SSTriggerHistoryContext *pCont
     TAOS_CHECK_RETURN(stHistoryContextHandleManualAttemptOutcome(pContext, request, &outcome));
   } else {
     TAOS_CHECK_RETURN(stRecalcTrackerCommitHistoryThrough(tracker, pContext->historyProgressStepRange.end, false));
+    if (pContext->historyMetaReadyUs != 0) {
+      int64_t finishUs = streamTaskGetMonotonicUs();
+      int64_t dispatchUs = pContext->historyFirstDispatchUs;
+      ST_TASK_DLOG("fill history step committed, session:%" PRId64 ", step:%" PRIu64
+                   ", first_dispatch_us:%" PRId64 ", dispatch_to_commit_us:%" PRId64 ", presence_fetches:%zu",
+                   pContext->sessionId, pContext->progressStepId,
+                   dispatchUs != 0 ? dispatchUs - pContext->historyMetaReadyUs : 0,
+                   dispatchUs != 0 ? finishUs - dispatchUs : 0, pContext->historyPresenceReaderFetches);
+      pContext->historyMetaStartUs = 0;
+      pContext->historyMetaReadyUs = 0;
+      pContext->historyFirstDispatchUs = 0;
+      pContext->historyPresenceReaderFetches = 0;
+    }
   }
   ST_TASK_DLOG("committed history step, session:%" PRId64 ", gid:%" PRId64,
                pContext->sessionId, pContext->gid);
@@ -41324,14 +41394,23 @@ static void stHistoryDestroySourceGroups(void *entry) {
   taosArrayDestroy(*(SArray **)entry);
 }
 
+static bool stHistoryUsesSourceIndex(const SSTriggerHistoryContext *context) {
+  const SStreamTriggerTask *task = context->pTask;
+  return context->isHistory && task->isVirtualTable && task->partitionByTbname && !task->isRollup &&
+         task->pTimeAlign == NULL && !stUsesTimeAlignRows(task) &&
+         (stHistoryTimeWindow(task) || BIT_FLAG_TEST_MASK(task->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)) &&
+         !stTriggerTaskHasExternalRefsForHistory(task);
+}
+
 static int32_t stHistoryContextPreparePreviewMeta(SSTriggerHistoryContext *context) {
+  bool indexGroups = context->pManualRecalcGroups != NULL || stHistoryUsesSourceIndex(context);
   int32_t iter = 0;
   SSTriggerTsdbProgress *progress = tSimpleHashIterate(context->pReaderTsdbProgress, NULL, &iter);
   while (progress != NULL) {
     if (progress->metaUids == NULL) progress->metaUids = taosArrayInit(1, sizeof(int64_t));
     if (progress->metaUids == NULL) return terrno;
     taosArrayClear(progress->metaUids);
-    if (context->pManualRecalcGroups != NULL) {
+    if (indexGroups) {
       if (progress->pSourceGroups == NULL) {
         progress->pSourceGroups = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
         if (progress->pSourceGroups == NULL) return terrno;
@@ -41371,14 +41450,127 @@ static int32_t stHistoryContextPreparePreviewMeta(SSTriggerHistoryContext *conte
       if (taosArrayPush(progress->metaUids, &table->tbUid) == NULL) return terrno;
     }
   }
-  if (context->pManualRecalcGroups != NULL) {
+  if (indexGroups) {
     SStreamTriggerTask *pTask = context->pTask;
-    ST_TASK_DLOG("indexed shared history sources, groups:%d", tSimpleHashGetSize(context->pManualRecalcGroups));
+    ST_TASK_DLOG("indexed shared history sources, session:%" PRId64 ", groups:%d", context->sessionId,
+                 tSimpleHashGetSize(context->pGroups));
   }
   return TSDB_CODE_SUCCESS;
 }
 
 static bool stHistoryChecksOnlyWindowPresence(const SSTriggerHistoryContext *pContext);
+
+static bool stHistoryCanCompactWindowPresence(const SSTriggerHistoryContext *context) {
+  const SStreamTriggerTask *task = context->pTask;
+  return stHistoryUsesSourceIndex(context) && stHistoryChecksOnlyWindowPresence(context) &&
+         !stNeedsHistoryTimeWindow(task) && task->interval.interval == task->interval.sliding &&
+         task->interval.intervalUnit == 'h' && task->interval.slidingUnit == 'h' &&
+         task->interval.interval == convertTimePrecision(MILLISECOND_PER_HOUR, TSDB_TIME_PRECISION_MILLI,
+                                                         task->precision);
+}
+
+static void stHistoryFindCommonEnd(SSTriggerHistoryContext *context) {
+  SStreamTriggerTask *pTask = context->pTask;
+  context->historyCommonEnd = TSKEY_MAX;
+  context->historyCommonExecution = false;
+  bool nested = BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
+  if (nested ? !stHistoryUsesSourceIndex(context) : !stHistoryCanCompactWindowPresence(context)) return;
+  TSKEY firstCutoff = TSKEY_MAX;
+  TSKEY lastCutoff = TSKEY_MIN;
+  int32_t iter = 0;
+  SSTriggerHistoryGroup **group = NULL;
+  while ((group = tSimpleHashIterate(context->pGroups, group, &iter)) != NULL) {
+    TSKEY cutoff = stHistoryGroupSlidingCutoff(*group);
+    if (nested) {
+      const int64_t *captured = tSimpleHashGet(pTask->pHistoryCutoffTime, &(*group)->gid, sizeof((*group)->gid));
+      if (captured == NULL) continue;
+      cutoff = *captured;
+    }
+    if (cutoff < context->scanRange.skey) continue;
+    firstCutoff = TMIN(firstCutoff, cutoff);
+    lastCutoff = TMAX(lastCutoff, cutoff);
+  }
+  if (firstCutoff == TSKEY_MAX) return;
+  TSKEY end = firstCutoff;
+  if (!nested) {
+    STimeWindow window = stTriggerTaskGetTimeWindow(pTask, firstCutoff);
+    end = window.ekey;
+    if (end > firstCutoff) {
+      if (window.skey == TSKEY_MIN) return;
+      end = window.skey - 1;
+    }
+  }
+  if (end < context->scanRange.skey) return;
+  context->historyCommonEnd = firstCutoff == lastCutoff ? context->scanRange.ekey : TMIN(end, context->scanRange.ekey);
+  context->historyCommonExecution = true;
+  ST_TASK_DLOG("bounded common fill history range, session:%" PRId64 ", end:%" PRId64 ", last_cutoff:%" PRId64,
+               context->sessionId, context->historyCommonEnd, lastCutoff);
+}
+
+static bool stHistoryUsesSharedCalc(const SSTriggerHistoryContext *context) {
+  return context->pManualRecalcGroups != NULL ||
+         (context->historyCommonExecution && context->stepRange.ekey <= context->historyCommonEnd);
+}
+
+static int32_t stHistoryAppendCalcWithSourceLimit(SSTriggerHistoryGroup *group, int32_t requestLimit,
+                                                 int32_t requestCount, int32_t *appended, bool *sourceBatchFull) {
+  SSTriggerHistoryContext *context = group->pContext;
+  SStreamTriggerTask *pTask = context->pTask;
+  *appended = 0;
+  *sourceBatchFull = false;
+  if (!context->isHistory && context->pManualRecalcRequest == NULL && context->pManualRecalcGroups == NULL) {
+    return stHistoryGroupAppendPendingCalc(group, requestLimit - requestCount, appended);
+  }
+
+  SSTriggerCalcRequest *request = context->pCalcReq;
+  int32_t sources = TMAX(1, tSimpleHashGetSize(group->pTableMetas));
+  int32_t remaining = requestLimit - request->historySourceReadUnits;
+  int32_t windows = remaining / sources;
+  if (windows > 0 || requestCount == 0) {
+    int32_t limit = TMIN(requestLimit - requestCount, TMAX(windows, 1));
+    int32_t before = request->assembledParamCount;
+    TAOS_CHECK_RETURN(stHistoryGroupAppendPendingCalc(group, limit, appended));
+    int64_t reads = request->historySourceReadUnits + (int64_t)sources * (request->assembledParamCount - before);
+    request->historySourceReadUnits = TMIN(requestLimit, reads);
+  }
+  *sourceBatchFull = request->assembledParamCount > 0 && requestLimit - request->historySourceReadUnits < sources;
+  if (*sourceBatchFull) {
+    ST_TASK_DLOG("dispatch fill history source batch, session:%" PRId64 ", windows:%d, reads:%d, sources:%d",
+                 context->sessionId, request->assembledParamCount, request->historySourceReadUnits, sources);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static void stHistoryPrepareIndexedStep(SSTriggerHistoryContext *context, STimeWindow *range) {
+  if (!context->historyCommonExecution || context->historyCommonEnd == TSKEY_MAX) return;
+  if (range->skey <= context->historyCommonEnd) {
+    range->ekey = TMIN(range->ekey, context->historyCommonEnd);
+    return;
+  }
+  if (!stHistoryCanCompactWindowPresence(context)) return;
+  SStreamTriggerTask *pTask = context->pTask;
+  int32_t iter = 0;
+  SSTriggerTsdbProgress *progress = NULL;
+  while ((progress = tSimpleHashIterate(context->pReaderTsdbProgress, progress, &iter)) != NULL) {
+    SArray *uids = progress->metaUids;
+    size_t retained = 0;
+    for (size_t index = 0; index < taosArrayGetSize(uids); ++index) {
+      int64_t uid = *(const int64_t *)TARRAY_GET_ELEM(uids, index);
+      SArray **groups = tSimpleHashGet(progress->pSourceGroups, &uid, sizeof(uid));
+      for (size_t position = 0; groups != NULL && position < taosArrayGetSize(*groups); ++position) {
+        const int64_t *gid = TARRAY_GET_ELEM(*groups, position);
+        const TSKEY *cutoff = tSimpleHashGet(pTask->pHistoryCutoffTime, gid, sizeof(*gid));
+        if (cutoff != NULL && *cutoff >= range->skey) {
+          *(int64_t *)TARRAY_GET_ELEM(uids, retained++) = uid;
+          break;
+        }
+      }
+    }
+    ST_TASK_DLOG("selected fill history tail sources, session:%" PRId64 ", reader:%d, sources:%zu",
+                 context->sessionId, progress->taskAddr.nodeId, retained);
+    uids->size = retained;
+  }
+}
 
 static int32_t stHistoryPrepareRecalcEnds(SSTriggerHistoryContext *context, STimeWindow bounds) {
   if (context->recalcEnds != NULL) return TSDB_CODE_SUCCESS;
@@ -41437,7 +41629,8 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
         QUERY_CHECK_CODE(code, lino, _end);
         pReq->recalcEnds = pContext->recalcEnds;
       }
-      pReq->uids = (pContext->pManualRecalcRequest != NULL || pContext->pManualRecalcGroups != NULL)
+      pReq->uids = (pContext->pManualRecalcRequest != NULL || pContext->pManualRecalcGroups != NULL ||
+                    stHistoryUsesSourceIndex(pContext))
                        ? pProgress->metaUids
                        : NULL;
       break;
@@ -41450,29 +41643,37 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
       pProgress = tSimpleHashGet(pContext->pReaderTsdbProgress, &pReader->nodeId, sizeof(int32_t));
       QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       if (type == STRIGGER_PULL_TSDB_META) pProgress->metaScanRestarted = false;
+      if (pContext->isHistory && type == STRIGGER_PULL_TSDB_META && !pContext->historyMetadataPrefetched &&
+          pContext->historyMetaStartUs == 0) {
+        pContext->historyMetaStartUs = streamTaskGetMonotonicUs();
+        pContext->historyPresenceAllocMisses = 0;
+      }
       SSTriggerTsdbMetaRequest *pReq = &pProgress->pullReq.tsdbMetaReq;
       pReq->uids = NULL;
       if ((pContext->stateWindowPreview || pContext->pManualRecalcRequest != NULL ||
-           pContext->pManualRecalcGroups != NULL) && pTask->isVirtualTable &&
+           pContext->pManualRecalcGroups != NULL || stHistoryUsesSourceIndex(pContext)) && pTask->isVirtualTable &&
           (type == STRIGGER_PULL_TSDB_META || stUsesTimeAlignRows(pTask))) {
         pReq->uids = pProgress->metaUids;
       }
-      pReq->startTime = pContext->stepRange.skey;
-      pReq->endTime = pContext->stepRange.ekey;
+      STimeWindow range = pContext->historyMetadataPrefetched ? pContext->historyPrefetchRange : pContext->stepRange;
+      pReq->startTime = range.skey;
+      pReq->endTime = range.ekey;
       pReq->gid = pTask->isVirtualTable ? 0 : pContext->gid;
       pReq->order = TSDB_ORDER_ASC;
       pReq->ver = stStartupVersion(pContext->pStartupLimits, pProgress, pReq->startTime);
       pReq->roundId = pContext->timeAlignRound;
       pReq->requestId = pReq->roundId ? stNextTimeAlignId(pTask) : 0;
       pReq->withWindowPresence = pReq->roundId == 0 && stHistoryChecksOnlyWindowPresence(pContext);
+      pReq->batchPresencePages = pReq->withWindowPresence && stHistoryUsesSourceIndex(pContext);
       if (pReq->withWindowPresence &&
-          (pContext->pManualRecalcRequest != NULL || pContext->pManualRecalcGroups != NULL)) {
+          (pContext->pManualRecalcRequest != NULL || pContext->pManualRecalcGroups != NULL ||
+           stHistoryCanCompactWindowPresence(pContext))) {
         pReq->endTime = TMIN(pReq->endTime, pContext->scanRange.ekey);
       }
       ST_TASK_DLOG("pull tsdb meta from vgId:%d, gid:%" PRId64 ", time range:[%" PRId64 ", %" PRId64
-                   "], session:%" PRId64 ", with window presence:%d",
+                   "], session:%" PRId64 ", with window presence:%d, selected sources:%zu",
                    pReader->nodeId, pReq->gid, pReq->startTime, pReq->endTime, pContext->sessionId,
-                   pReq->withWindowPresence);
+                   pReq->withWindowPresence, taosArrayGetSize(pReq->uids));
       break;
     }
 
@@ -41588,6 +41789,9 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
       int32_t nCols = pContext->pMerger != NULL && pContext->pMerger->windowPresenceOnly
                           ? 0
                           : taosArrayGetSize(pColRefToFetch->pColMatches);
+      if (pContext->historyMetaReadyUs != 0 && pContext->pMerger != NULL && pContext->pMerger->windowPresenceOnly) {
+        ++pContext->historyPresenceReaderFetches;
+      }
       for (int32_t i = 0; i < nCols; i++) {
         SSTriggerColMatch *pColMatch = TARRAY_GET_ELEM(pColRefToFetch->pColMatches, i);
         void              *px = taosArrayPush(pDataReq->cids, &pColMatch->otbColId);
@@ -41705,7 +41909,7 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
   pReq->progressStepId = 0;
   pReq->progressRequestToken = 0;
   pReq->manualAttempt = (SStreamManualRecalcAttemptId){0};
-  if (pContext->progressStepId != 0) {
+  if (pContext->progressStepId != 0 && !pContext->historyMetadataPrefetched) {
     QUERY_CHECK_CONDITION(pContext->nextProgressRequestToken != UINT64_MAX, code, lino, _end, TSDB_CODE_OUT_OF_RANGE);
     pReq->progressStepId = pContext->progressStepId;
     pReq->progressRequestToken = ++pContext->nextProgressRequestToken;
@@ -41971,6 +42175,9 @@ static int32_t stHistoryContextSendCalcReq(SSTriggerHistoryContext *pContext) {
   stTriggerTaskRecordCalcDispatch(pCalcReq);
   code = tmsgSendReq(&pCalcRunner->addr.epset, &msg);
   QUERY_CHECK_CODE(code, lino, _end);
+  if (pContext->historyMetaReadyUs != 0 && pContext->historyFirstDispatchUs == 0) {
+    pContext->historyFirstDispatchUs = streamTaskGetMonotonicUs();
+  }
   if (tSimpleHashGetSize(pCalcReq->pGroupCalcInfos) > 1) {
     ST_TASK_DLOG("sent history calc batch, session:%" PRId64 ", groups:%d, runner:%" PRIx64,
                  pContext->sessionId, tSimpleHashGetSize(pCalcReq->pGroupCalcInfos), pCalcReq->runnerTaskId);
@@ -43165,6 +43372,17 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
     code = stHistoryContextCommitProgressStep(pContext, &progressCommitted);
     QUERY_CHECK_CODE(code, lino, _end);
     if (!progressCommitted) goto _end;
+    if (pContext->historyMetadataPrefetched) {
+      pContext->historyMetadataPrefetched = false;
+      pContext->stepRange = pContext->historyPrefetchRange;
+      pContext->historyMetaStartUs = pContext->historyPrefetchStartUs;
+      pContext->historyPrefetchStartUs = 0;
+      pContext->historyPresenceAllocMisses = 0;
+      code = stHistoryContextBeginProgressStep(pContext);
+      QUERY_CHECK_CODE(code, lino, _end);
+      code = stHistoryFinishIndexedMetadata(pContext);
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
   }
 
   if (pContext->status == STRIGGER_CONTEXT_WAIT_RECALC_REQ) {
@@ -43258,6 +43476,10 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
     }
     pContext->status = STRIGGER_CONTEXT_ADJUST_START;
     if (pContext->pFirstTsMap == NULL) {
+      if (stHistoryUsesSourceIndex(pContext)) {
+        code = stHistoryContextPreparePreviewMeta(pContext);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
       // forward start time to the firstTs of each group
       pContext->pFirstTsMap = tSimpleHashInit(256, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
       QUERY_CHECK_NULL(pContext->pFirstTsMap, code, lino, _end, terrno);
@@ -43286,6 +43508,17 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
       pContext->stepRange.skey = pContext->scanRange.skey;
       TSKEY stepBase = pContext->scanRange.skey / step * step;
       pContext->stepRange.ekey = stepBase > TSKEY_MAX - (step - 1) ? TSKEY_MAX : stepBase + step - 1;
+      if (stHistoryCanCompactWindowPresence(pContext)) {
+        STimeWindow first = stTriggerTaskGetTimeWindow(pTask, pContext->stepRange.skey);
+        if (first.ekey >= pContext->stepRange.skey && first.ekey < pContext->stepRange.ekey &&
+            first.ekey < pContext->scanRange.ekey) {
+          pContext->stepRange.ekey = first.ekey;
+          ST_TASK_DLOG("bounded first fill history step, session:%" PRId64 ", start:%" PRId64 ", end:%" PRId64,
+                       pContext->sessionId, pContext->stepRange.skey, pContext->stepRange.ekey);
+        }
+      }
+      stHistoryFindCommonEnd(pContext);
+      stHistoryPrepareIndexedStep(pContext, &pContext->stepRange);
       stHistoryContextProbeAlignedInterval(pContext);
       stStartAlignedPrefixProbe(pContext);
       code = stHistoryContextBeginProgressStep(pContext);
@@ -43375,7 +43608,7 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
               pContext->pMinGroup = NULL;
               goto _end;
             }
-            if (pContext->pManualRecalcGroups == NULL) goto _end;
+            if (!stHistoryUsesSharedCalc(pContext)) goto _end;
             TD_DLIST_POP(&pContext->groupsToCheck, pGroup);
             TD_DLIST_APPEND(&pContext->groupsToCheck, pGroup);
             if (++waitingRunnerGroups >= TD_DLIST_NELES(&pContext->groupsToCheck)) {
@@ -43472,7 +43705,8 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
           code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
           QUERY_CHECK_CODE(code, lino, _end);
           int32_t appended = 0;
-          code = stHistoryGroupAppendPendingCalc(pGroup, requestLimit - requestCount, &appended);
+          bool sourceBatchFull = false;
+          code = stHistoryAppendCalcWithSourceLimit(pGroup, requestLimit, requestCount, &appended, &sourceBatchFull);
           if (code == TSDB_CODE_STREAM_NO_CONTEXT) {
             pContext->notifyGroupColValuePending = true;
             pContext->notifyGroupColValueGid = pGroup->gid;
@@ -43492,7 +43726,7 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
             code = stTriggerTaskReleaseRequest(pTask, &pContext->pCalcReq, false);
             QUERY_CHECK_CODE(code, lino, _end);
           }
-          if (requestCount >= requestLimit) {
+          if (requestCount >= requestLimit || sourceBatchFull) {
             code = stHistoryContextFlushCalcRequest(pContext);
             QUERY_CHECK_CODE(code, lino, _end);
             if (stHistoryGroupPendingCalcCount(pGroup) > 0) {
@@ -43827,7 +44061,8 @@ _history_force_close:
     }
 
     int32_t appended = 0;
-    code = stHistoryGroupAppendPendingCalc(pGroup, requestLimit - requestCount, &appended);
+    bool sourceBatchFull = false;
+    code = stHistoryAppendCalcWithSourceLimit(pGroup, requestLimit, requestCount, &appended, &sourceBatchFull);
     if (code == TSDB_CODE_STREAM_NO_CONTEXT) {
       pContext->status = STRIGGER_CONTEXT_SEND_CALC_REQ;
       pContext->notifyGroupColValuePending = true;
@@ -43850,7 +44085,7 @@ _history_force_close:
       QUERY_CHECK_CODE(code, lino, _end);
       pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
     }
-    if (requestCount >= requestLimit) {
+    if (requestCount >= requestLimit || sourceBatchFull) {
       code = stHistoryContextFlushCalcRequest(pContext);
       QUERY_CHECK_CODE(code, lino, _end);
       pContext->status = STRIGGER_CONTEXT_ACQUIRE_REQUEST;
@@ -43988,7 +44223,26 @@ _history_force_close:
       bool progressCommitted = false;
       code = stHistoryContextCommitProgressStep(pContext, &progressCommitted);
       QUERY_CHECK_CODE(code, lino, _end);
-      if (!progressCommitted) goto _end;
+      if (!progressCommitted) {
+        if (pContext->needTsdbMeta && stHistoryCanCompactWindowPresence(pContext) &&
+            !pContext->historyProgressReaderCompleting && !stHistoryHasPendingCalc(pContext)) {
+          TSKEY next = pContext->stepRange.ekey + 1;
+          int64_t span = pTask->historyStep - 1;
+          pContext->historyPrefetchRange = (STimeWindow){next, next > TSKEY_MAX - span ? TSKEY_MAX : next + span};
+          stHistoryPrepareIndexedStep(pContext, &pContext->historyPrefetchRange);
+          if (pContext->pStartupLimits) stClipStartupRead(pContext->pStartupLimits, &pContext->historyPrefetchRange);
+          pContext->historyMetadataPrefetched = true;
+          pContext->historyPrefetchStartUs = streamTaskGetMonotonicUs();
+          pContext->status = STRIGGER_CONTEXT_FETCH_META;
+          ST_TASK_DLOG("prefetch fill history metadata while runners drain, session:%" PRId64 ", start:%" PRId64,
+                       pContext->sessionId, next);
+          for (pContext->curReaderIdx = 0; pContext->curReaderIdx < TARRAY_SIZE(readers); ++pContext->curReaderIdx) {
+            code = stHistoryContextSendPullReq(pContext, STRIGGER_PULL_TSDB_META);
+            QUERY_CHECK_CODE(code, lino, _end);
+          }
+        }
+        goto _end;
+      }
     }
     pContext->status = STRIGGER_CONTEXT_FETCH_META;
     if (pContext->needTsdbMeta) {
@@ -44012,6 +44266,7 @@ _history_force_close:
       } else {
         pContext->stepRange.skey = next;
         pContext->stepRange.ekey = next > TSKEY_MAX - (step - 1) ? TSKEY_MAX : next + (step - 1);
+        stHistoryPrepareIndexedStep(pContext, &pContext->stepRange);
       }
       code = stHistoryContextBeginProgressStep(pContext);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -44177,6 +44432,114 @@ static int32_t stHistoryConfirmRecalcRange(SSTriggerHistoryContext *context, con
   return stRecalcTrackerSetGroupDataRange(tracker, request->gid, range, request->pContributors);
 }
 
+static int32_t stHistoryCompactPresenceRow(SStreamTriggerTask *task, const char *value, TSKEY first, TSKEY last,
+                                           int64_t rows, TSKEY *kept, int32_t *keptCount) {
+  const int32_t bytes = varDataLen(value);
+  const int32_t count = bytes / sizeof(TSKEY);
+  if (bytes % sizeof(TSKEY) || count < 1 || count > STREAM_HISTORY_PRESENCE_TIMES_PER_ROW || count > rows) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  const char *data = varDataVal(value);
+  TSKEY previous = 0;
+  TSKEY windowEnd = 0;
+  *keptCount = 0;
+  for (int32_t index = 0; index < count; ++index) {
+    TSKEY ts;
+    memcpy(&ts, data + index * sizeof(ts), sizeof(ts));
+    if ((index == 0 && ts != first) || (index > 0 && ts <= previous)) return TSDB_CODE_INVALID_MSG;
+    if (index == 0 || ts > windowEnd) {
+      if (index > 0 && kept[*keptCount - 1] != previous) kept[(*keptCount)++] = previous;
+      kept[(*keptCount)++] = ts;
+      windowEnd = stTriggerTaskGetTimeWindow(task, ts).ekey;
+    }
+    previous = ts;
+  }
+  if (previous != last) return TSDB_CODE_INVALID_MSG;
+  if (kept[*keptCount - 1] != last) kept[(*keptCount)++] = last;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stHistoryCompactPresencePage(SSTriggerHistoryContext *context, SSTriggerTsdbProgress *progress,
+                                            SSDataBlock *block) {
+  if (block->info.rows == 0 || progress->pSourceGroups == NULL) return TSDB_CODE_SUCCESS;
+  SColumnInfoData *presence = taosArrayGetLast(block->pDataBlock);
+  SColumnInfoData compact = {.info = presence->info};
+  compact.varmeta.offset = taosMemoryCalloc(block->info.rows, sizeof(int32_t));
+  if (compact.varmeta.offset == NULL) return terrno;
+
+  const TSKEY *starts = (const TSKEY *)((SColumnInfoData *)TARRAY_GET_ELEM(block->pDataBlock, 0))->pData;
+  const TSKEY *ends = (const TSKEY *)((SColumnInfoData *)TARRAY_GET_ELEM(block->pDataBlock, 1))->pData;
+  const int64_t *uids = (const int64_t *)((SColumnInfoData *)TARRAY_GET_ELEM(block->pDataBlock, 2))->pData;
+  const int64_t *counts = (const int64_t *)((SColumnInfoData *)TARRAY_GET_ELEM(block->pDataBlock, 3))->pData;
+  TSKEY kept[STREAM_HISTORY_PRESENCE_TIMES_PER_ROW];
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t row = 0; row < block->info.rows; ++row) {
+    const char *value = colDataIsNull_s(presence, row) ? NULL : colDataGetVarData(presence, row);
+    SArray **groups = tSimpleHashGet(progress->pSourceGroups, &uids[row], sizeof(uids[row]));
+    bool crossesCutoff = false;
+    for (int32_t index = 0; groups != NULL && index < TARRAY_SIZE(*groups); ++index) {
+      const int64_t *gid = TARRAY_GET_ELEM(*groups, index);
+      const TSKEY *cutoff = tSimpleHashGet(context->pTask->pHistoryCutoffTime, gid, sizeof(*gid));
+      if (cutoff != NULL && starts[row] < *cutoff && *cutoff < ends[row]) {
+        crossesCutoff = true;
+        break;
+      }
+    }
+    if (value == NULL || crossesCutoff) {
+      code = colDataSetVal(&compact, row, value, value == NULL);
+    } else {
+      int32_t keptCount = 0;
+      code = stHistoryCompactPresenceRow(context->pTask, value, starts[row], ends[row], counts[row], kept, &keptCount);
+      if (code == TSDB_CODE_SUCCESS) {
+        code = varColSetVarData(&compact, row, (const char *)kept, keptCount * sizeof(TSKEY), false);
+      }
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      colDataDestroy(&compact);
+      return code;
+    }
+  }
+  colDataDestroy(presence);
+  *presence = compact;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stHistoryFinishIndexedMetadata(SSTriggerHistoryContext *context) {
+  const SArray *readers = stHistoryContextReaders(context);
+  bool compact = stHistoryCanCompactWindowPresence(context);
+  size_t limit = TMIN(stHistoryPresenceMemoryLimit(context),
+                      compact ? STREAM_HISTORY_COMPACT_PRESENCE_BUDGET : STREAM_HISTORY_PRESENCE_BUDGET);
+  size_t budget = limit;
+  int64_t readyUs = streamTaskGetMonotonicUs();
+  for (int32_t index = 0; index < TARRAY_SIZE(readers); ++index) {
+    const SStreamTaskAddr *reader = TARRAY_GET_ELEM(readers, index);
+    SSTriggerTsdbProgress *progress =
+        tSimpleHashGet(context->pReaderTsdbProgress, &reader->nodeId, sizeof(reader->nodeId));
+    if (progress == NULL) return TSDB_CODE_INTERNAL_ERROR;
+    for (size_t page = 0; page < taosArrayGetSize(progress->pMetadatas); ++page) {
+      SSDataBlock **entry = taosArrayGet(progress->pMetadatas, page);
+      SSDataBlock *block = *entry;
+      TAOS_CHECK_RETURN(stHistoryContextDistributeSharedMeta(context, progress, block,
+                                                            blockDataGetNumOfCols(block) == 5, &budget));
+      context->historyPresencePageBytes -= stHistoryPresencePageBytes(block);
+      stHistoryDestroyPresencePage(block);
+      *entry = NULL;
+    }
+    taosArrayClear(progress->pMetadatas);
+  }
+  context->historyPresencePageBytes = 0;
+  context->historyPresenceMemoryLimit = 0;
+  context->historyMetaReadyUs = streamTaskGetMonotonicUs();
+  SStreamTriggerTask *pTask = context->pTask;
+  ST_TASK_DLOG("fill history metadata indexed, session:%" PRId64 ", step:%" PRIu64
+               ", reader_us:%" PRId64 ", distribute_us:%" PRId64
+               ", groups:%d, presence_bytes:%zu, presence_alloc_misses:%zu",
+               context->sessionId, context->progressStepId, readyUs - context->historyMetaStartUs,
+               context->historyMetaReadyUs - readyUs, tSimpleHashGetSize(context->pGroups), limit - budget,
+               context->historyPresenceAllocMisses);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SRpcMsg *pRsp,
                                            bool *pFailureRecordedByChild) {
   int32_t               code = TSDB_CODE_SUCCESS;
@@ -44252,6 +44615,11 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
             if (groups == NULL) continue;
             for (int32_t groupIndex = 0; groupIndex < TARRAY_SIZE(*groups); ++groupIndex) {
               const int64_t *gid = TARRAY_GET_ELEM(*groups, groupIndex);
+              if (pContext->isHistory) {
+                SSTriggerHistoryGroup **group = tSimpleHashGet(pContext->pGroups, gid, sizeof(*gid));
+                QUERY_CHECK_NULL(group, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+                if (!stHistoryGroupUsesSourceTable(pTask, *group, pGidData[i])) continue;
+              }
               TSKEY *first = tSimpleHashGet(pContext->pFirstTsMap, gid, sizeof(*gid));
               if (first != NULL) {
                 *first = TMIN(*first, pTsData[i]);
@@ -44426,7 +44794,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
           const SSDataBlock *block = *(SSDataBlock **)taosArrayGet(pProgress->pMetadatas, i);
           pContext->historyPresencePageBytes -= stHistoryPresencePageBytes(block);
         }
-        taosArrayClearP(pProgress->pMetadatas, (FDelete)blockDataDestroy);
+        taosArrayClearP(pProgress->pMetadatas, (FDelete)stHistoryDestroyPresencePage);
         pProgress->metaHasMore = false;
         int32_t pendingReaders = pContext->curReaderIdx;
         pContext->curReaderIdx = readerIdx;
@@ -44443,11 +44811,17 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
       QUERY_CHECK_CONDITION(pRsp->contLen >= 0, code, lino, _end, TSDB_CODE_INVALID_MSG);
       pDataBlock = taosMemoryCalloc(1, sizeof(SSDataBlock));
       QUERY_CHECK_NULL(pDataBlock, code, lino, _end, terrno);
+      int32_t batchHasMore = -1;
       if (pRsp->contLen > 0) {
         const char *pCont = pRsp->pCont;
+        const char *end = pCont + pRsp->contLen;
         code = blockDecodeBounded(pDataBlock, pCont, pRsp->contLen, &pCont);
         QUERY_CHECK_CODE(code, lino, _end);
-        QUERY_CHECK_CONDITION(pCont == (char *)pRsp->pCont + pRsp->contLen, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+        if (pProgress->pullReq.tsdbMetaReq.batchPresencePages && end - pCont == 1) {
+          batchHasMore = (uint8_t)*pCont++;
+          QUERY_CHECK_CONDITION(batchHasMore <= 1, code, lino, _end, TSDB_CODE_INVALID_MSG);
+        }
+        QUERY_CHECK_CONDITION(pCont == end, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       } else {
         blockDataEmpty(pDataBlock);
       }
@@ -44457,11 +44831,21 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
                                               &hasPresence);
       QUERY_CHECK_CODE(code, lino, _end);
       int32_t pageRows = hasPresence ? STREAM_HISTORY_PRESENCE_PAGE_ROWS : STREAM_RETURN_ROWS_NUM;
-      pProgress->metaHasMore = blockDataGetNumOfRows(pDataBlock) >= pageRows;
+      pProgress->metaHasMore = batchHasMore < 0 ? blockDataGetNumOfRows(pDataBlock) >= pageRows : batchHasMore != 0;
+      bool compactPresence = stHistoryCanCompactWindowPresence(pContext);
+      size_t memoryLimit = stHistoryPresenceMemoryLimit(pContext);
+      size_t presenceLimit = TMIN(memoryLimit, compactPresence ? STREAM_HISTORY_COMPACT_PRESENCE_BUDGET
+                                                             : STREAM_HISTORY_PRESENCE_BUDGET);
       size_t presenceBytes = 0;
       if (hasPresence) {
+        if (compactPresence) {
+          code = stHistoryCompactPresencePage(pContext, pProgress, pDataBlock);
+          QUERY_CHECK_CODE(code, lino, _end);
+        }
         presenceBytes = stHistoryPresencePageBytes(pDataBlock);
-        if (presenceBytes > STREAM_HISTORY_PRESENCE_BUDGET - pContext->historyPresencePageBytes) {
+        if (pContext->historyPresencePageBytes > presenceLimit ||
+            presenceBytes > presenceLimit - pContext->historyPresencePageBytes ||
+            !stHistoryReservePresence(presenceBytes, memoryLimit)) {
           ST_TASK_DLOG("discard history window presence payload, session:%" PRId64 ", reader:%d, bytes:%zu, kept:%zu",
                        pContext->sessionId, pProgress->taskAddr.nodeId, presenceBytes,
                        pContext->historyPresencePageBytes);
@@ -44473,9 +44857,22 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
       }
 
       void *page = taosArrayPush(pProgress->pMetadatas, &pDataBlock);
+      if (page == NULL) stHistoryReleasePresence(presenceBytes);
       QUERY_CHECK_NULL(page, code, lino, _end, terrno);
       pContext->historyPresencePageBytes += presenceBytes;
       pDataBlock = NULL;
+
+      bool indexedHistory = stHistoryUsesSourceIndex(pContext);
+      if (indexedHistory && pProgress->metaHasMore) {
+        int32_t pendingReaders = pContext->curReaderIdx;
+        pContext->curReaderIdx = readerIdx;
+        code = stHistoryContextSendPullReq(pContext, STRIGGER_PULL_TSDB_META_NEXT);
+        pContext->curReaderIdx = pendingReaders;
+        QUERY_CHECK_CODE(code, lino, _end);
+        ST_TASK_DLOG("continue indexed history metadata scan, session:%" PRId64 ", reader:%" PRIx64
+                     ", pending readers:%d", pContext->sessionId, pReq->readerTaskId, pendingReaders);
+        goto _end;
+      }
 
       if (--pContext->curReaderIdx > 0) {
         ST_TASK_DLOG("wait for response from other %d readers", pContext->curReaderIdx);
@@ -44500,8 +44897,17 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
         pContext->curReaderIdx = pendingReaders;
         goto _end;
       }
+      if (indexedHistory) {
+        if (!pContext->historyMetadataPrefetched) {
+          code = stHistoryFinishIndexedMetadata(pContext);
+          QUERY_CHECK_CODE(code, lino, _end);
+        }
+        code = stTriggerTaskAttributeChildFailure(stHistoryContextCheck(pContext), pFailureRecordedByChild);
+        QUERY_CHECK_CODE(code, lino, _end);
+        break;
+      }
       pContext->historyPresencePageBytes = 0;
-      size_t presenceBudget = STREAM_HISTORY_PRESENCE_BUDGET;
+      size_t presenceBudget = presenceLimit;
 
       if (pContext->pManualRecalcGroups != NULL) {
         for (int32_t i = 0; i < TARRAY_SIZE(readers); ++i) {
@@ -44515,7 +44921,7 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
                                                         blockDataGetNumOfCols(block) == 5, &presenceBudget);
             QUERY_CHECK_CODE(code, lino, _end);
           }
-          taosArrayClearP(progress->pMetadatas, (FDelete)blockDataDestroy);
+          taosArrayClearP(progress->pMetadatas, (FDelete)stHistoryDestroyPresencePage);
         }
         int32_t iter = 0;
         SSTriggerHistoryGroup **entry = NULL;
@@ -44547,12 +44953,12 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
         SSTriggerTsdbProgress *pTempProgress =
             tSimpleHashGet(pContext->pReaderTsdbProgress, &pReader->nodeId, sizeof(int32_t));
         QUERY_CHECK_NULL(pTempProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-        void *px = taosArrayAddAll(pAllMetadatas, pTempProgress->pMetadatas);
-        QUERY_CHECK_NULL(px, code, lino, _end, terrno);
         for (int32_t j = 0; j < TARRAY_SIZE(pTempProgress->pMetadatas); j++) {
           void *px = taosArrayPush(pVgIds, &pTempProgress->taskAddr.nodeId);
           QUERY_CHECK_NULL(px, code, lino, _end, terrno);
         }
+        void *px = taosArrayAddAll(pAllMetadatas, pTempProgress->pMetadatas);
+        QUERY_CHECK_NULL(px, code, lino, _end, terrno);
         taosArrayClear(pTempProgress->pMetadatas);
       }
 
@@ -44987,7 +45393,7 @@ _end:
   taosArrayDestroy(bounds.recalcFirst);
   taosArrayDestroy(bounds.recalcLast);
   if (pAllMetadatas != NULL) {
-    taosArrayDestroyP(pAllMetadatas, (FDelete)blockDataDestroy);
+    taosArrayDestroyP(pAllMetadatas, (FDelete)stHistoryDestroyPresencePage);
   }
   if (pVgIds != NULL) {
     taosArrayDestroy(pVgIds);
@@ -45084,6 +45490,7 @@ static int32_t stHistoryContextProcCalcRsp(SSTriggerHistoryContext *pContext, SR
       code = stHistoryContextTryFinish(pContext);
     }
   } else if (pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST ||
+             pContext->historyMetadataPrefetched ||
              (pContext->pManualRecalcGroups != NULL && pContext->historyProgressTriggerDone)) {
     ST_TASK_DLOG("resume history step after runner reply, session:%" PRId64 ", status:%d",
                  pContext->sessionId, pContext->status);
@@ -51071,7 +51478,11 @@ int32_t stTestRealtimeGroupRetrievePendingCalcAt(SSTriggerRealtimeGroup *pGroup,
 
 static void stHistoryDestroyMetaPresence(void *ptr) {
   SSTriggerMetaData *meta = ptr;
-  if (meta->pPresence != NULL && --meta->pPresence->refs == 0) taosMemoryFree(meta->pPresence);
+  if (meta->pPresence != NULL && --meta->pPresence->refs == 0) {
+    size_t bytes = meta->pPresence->bytes;
+    taosMemoryFree(meta->pPresence);
+    stHistoryReleasePresence(bytes);
+  }
 }
 
 static void stHistoryGroupDestroyTableMeta(void *ptr) {
@@ -51386,7 +51797,8 @@ static int32_t stHistoryTableAppendMeta(SSTriggerTableMeta *table, TSKEY start, 
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t stHistorySetMetaPresence(SSTriggerMetaData *meta, const char *value, size_t *pBudget);
+static int32_t stHistorySetMetaPresence(SSTriggerMetaData *meta, const char *value, size_t *pBudget,
+                                       size_t memoryLimit);
 
 static int32_t stHistoryContextDistributeSharedMeta(SSTriggerHistoryContext *pContext, SSTriggerTsdbProgress *progress,
                                                     const SSDataBlock *block, bool hasPresence, size_t *pPresenceBudget) {
@@ -51406,14 +51818,14 @@ static int32_t stHistoryContextDistributeSharedMeta(SSTriggerHistoryContext *pCo
     SSTriggerMetaData *firstMeta = NULL;
     for (int32_t index = 0; index < TARRAY_SIZE(*groups); ++index) {
       const int64_t *gid = TARRAY_GET_ELEM(*groups, index);
-      const SSTriggerRecalcRequest *request = stHistoryContextGetBatchRequest(pContext, *gid);
-      if (request == NULL || request->batchRunnerError != TSDB_CODE_SUCCESS) {
-        continue;
+      if (!pContext->isHistory) {
+        const SSTriggerRecalcRequest *request = stHistoryContextGetBatchRequest(pContext, *gid);
+        if (request == NULL || request->batchRunnerError != TSDB_CODE_SUCCESS) continue;
       }
       SSTriggerHistoryGroup **entry = tSimpleHashGet(pContext->pGroups, gid, sizeof(*gid));
       if (entry == NULL) return TSDB_CODE_INTERNAL_ERROR;
       SSTriggerHistoryGroup *group = *entry;
-      TSKEY scanEnd = stHistoryGroupScanEnd(group);
+      TSKEY scanEnd = pContext->isHistory ? TSKEY_MAX : stHistoryGroupScanEnd(group);
       if (columns[0][row] > scanEnd) continue;
       SSTriggerTableMeta *table = tSimpleHashGet(group->pTableMetas, uid, sizeof(*uid));
       if (table == NULL) return TSDB_CODE_INTERNAL_ERROR;
@@ -51424,7 +51836,11 @@ static int32_t stHistoryContextDistributeSharedMeta(SSTriggerHistoryContext *pCo
       if (hasPresence) {
         SSTriggerMetaData *meta = taosArrayGetLast(table->pMetas);
         if (firstMeta == NULL) {
-          TAOS_CHECK_RETURN(stHistorySetMetaPresence(meta, value, pPresenceBudget));
+          TAOS_CHECK_RETURN(stHistorySetMetaPresence(meta, value, pPresenceBudget,
+                                                     pContext->historyPresenceMemoryLimit));
+          if (pContext->isHistory && value != NULL && meta->presenceCount == 0) {
+            ++pContext->historyPresenceAllocMisses;
+          }
           firstMeta = meta;
         } else {
           meta->pPresence = firstMeta->pPresence;
@@ -51433,7 +51849,10 @@ static int32_t stHistoryContextDistributeSharedMeta(SSTriggerHistoryContext *pCo
           if (meta->pPresence != NULL) ++meta->pPresence->refs;
         }
       }
-      if (!IS_TRIGGER_GROUP_TO_CHECK(group)) TD_DLIST_APPEND(&pContext->groupsToCheck, group);
+      if (!IS_TRIGGER_GROUP_TO_CHECK(group) &&
+          (!pContext->isHistory || stHistoryGroupUsesSourceTable(pContext->pTask, group, *uid))) {
+        TD_DLIST_APPEND(&pContext->groupsToCheck, group);
+      }
     }
   }
   return TSDB_CODE_SUCCESS;
@@ -51443,7 +51862,8 @@ void stTestHistoryGroupClearMetadatas(SSTriggerHistoryGroup *pGroup) {
   stHistoryGroupClearMetadatas(pGroup);
 }
 
-static int32_t stHistorySetMetaPresence(SSTriggerMetaData *meta, const char *value, size_t *pBudget) {
+static int32_t stHistorySetMetaPresence(SSTriggerMetaData *meta, const char *value, size_t *pBudget,
+                                       size_t memoryLimit) {
   if (value == NULL) {
     return meta->nrows > 0 && (meta->nrows <= 2 || meta->skey == meta->ekey) ? 0 : TSDB_CODE_INVALID_MSG;
   }
@@ -51454,10 +51874,25 @@ static int32_t stHistorySetMetaPresence(SSTriggerMetaData *meta, const char *val
       count > meta->nrows) {
     return TSDB_CODE_INVALID_MSG;
   }
+  if (count <= 2) {
+    TSKEY endpoints[2];
+    memcpy(endpoints, varDataVal(value), bytes);
+    if (endpoints[0] != meta->skey || endpoints[count - 1] != meta->ekey ||
+        (count == 2 && endpoints[0] >= endpoints[1])) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+    meta->presenceCount = count;
+    return TSDB_CODE_SUCCESS;
+  }
   size_t allocationSize = sizeof(SSTriggerPresence) + bytes;
-  if (allocationSize > *pBudget) return TSDB_CODE_SUCCESS;
+  if (allocationSize > *pBudget || !stHistoryReservePresence(allocationSize, memoryLimit)) {
+    return TSDB_CODE_SUCCESS;
+  }
   SSTriggerPresence *presence = taosMemoryMalloc(allocationSize);
-  if (presence == NULL) return terrno;
+  if (presence == NULL) {
+    stHistoryReleasePresence(allocationSize);
+    return TSDB_CODE_SUCCESS;
+  }
   TSKEY *times = presence->times;
   memcpy(times, varDataVal(value), bytes);
   int32_t code = TSDB_CODE_SUCCESS;
@@ -51469,9 +51904,11 @@ static int32_t stHistorySetMetaPresence(SSTriggerMetaData *meta, const char *val
   }
   if (code != TSDB_CODE_SUCCESS) {
     taosMemoryFree(presence);
+    stHistoryReleasePresence(allocationSize);
     return code;
   }
   presence->refs = 1;
+  presence->bytes = allocationSize;
   meta->pPresence = presence;
   meta->pPresenceTimes = times;
   meta->presenceCount = count;
@@ -51566,7 +52003,7 @@ static int32_t stHistoryGroupAddMetaDatas(SSTriggerHistoryGroup *pGroup, SArray 
       if (pPresence != NULL) {
         SSTriggerMetaData *meta = taosArrayGetLast(pTableMeta->pMetas);
         const char *value = colDataIsNull_s(pPresence, i) ? NULL : colDataGetVarData(pPresence, i);
-        code = stHistorySetMetaPresence(meta, value, pPresenceBudget);
+        code = stHistorySetMetaPresence(meta, value, pPresenceBudget, pContext->historyPresenceMemoryLimit);
         QUERY_CHECK_CODE(code, lino, _end);
       }
     }
@@ -54863,7 +55300,7 @@ static int32_t stHistoryContextEnsureCalcRequest(SSTriggerHistoryContext *pConte
   if (*pAvailable) return TSDB_CODE_SUCCESS;
 
   int32_t code = TSDB_CODE_SUCCESS;
-  if (pContext->pManualRecalcGroups != NULL) {
+  if (stHistoryUsesSharedCalc(pContext)) {
     SSTriggerRequestReservation reservation = {.gid = pGroup->gid};
     code = stTriggerTaskAcquireRequests(pContext->pTask, pContext->sessionId, &reservation, 1, true, false,
                                         &pContext->pCalcReq);
@@ -55077,7 +55514,8 @@ static int32_t stHistoryGroupRetrievePendingCalc(SSTriggerHistoryGroup *pGroup) 
            stTriggerTaskCalcRequestBatchLimit(pGroup->pContext->pTask, pGroup->pContext->pCalcReq));
   if (requestCount >= requestLimit) return TSDB_CODE_SUCCESS;
   int32_t appended = 0;
-  return stHistoryGroupAppendPendingCalc(pGroup, requestLimit - requestCount, &appended);
+  bool sourceBatchFull = false;
+  return stHistoryAppendCalcWithSourceLimit(pGroup, requestLimit, requestCount, &appended, &sourceBatchFull);
 }
 
 int32_t stRealtimePeriodCreate(int64_t streamId, int64_t taskId, int64_t sessionId, STimeWindow window,
