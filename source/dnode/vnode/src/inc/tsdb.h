@@ -931,7 +931,7 @@ typedef struct SBlockDataInfo {
 
 // todo: move away
 typedef struct {
-  int32_t memSize;
+  size_t  keyPayloadBytes;
   SArray *pUid;
   SArray *pFirstTs;
   SArray *pLastTs;
