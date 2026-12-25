@@ -5657,6 +5657,50 @@ taos> SELECT to_seconds('0000-01-01');
                     86400 |
 ```
 
+### TIME_TO_SEC
+
+```sql
+TIME_TO_SEC(time)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the time argument converted to seconds.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `BIGINT`.
+
+**Applicable Data Types**: TIMESTAMP, or VARCHAR and NCHAR in a date and time format. Time text in the `[-]HH:MM:SS[.ffffff]` and `[-]D HH:MM:SS[.ffffff]` formats is also accepted.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- For a date and time input, the date portion is ignored. For example, `TIME_TO_SEC('2024-01-02 03:04:05')` returns `11045`.
+- The hour part of time text may be greater than 23. For example, `TIME_TO_SEC('272:59:59')` returns `982799`.
+- Negative time text returns a negative number of seconds. For example, `TIME_TO_SEC('-22:23:00')` returns `-80580`.
+- Legal time text outside `-838:59:59` through `838:59:59` is clipped to the boundary with the same sign, and the microseconds are set to `0`.
+- Fractional seconds are discarded because the return type is `BIGINT` (MySQL 8 returns a `DECIMAL` value that retains the fractional part). For example, `TIME_TO_SEC('01:00:00.999999')` returns `3600`, whereas MySQL 8 returns `3600.999999`.
+- A minute or second greater than `59` is invalid and returns NULL. It is not clipped.
+- If `time` is NULL or invalid, the function returns NULL.
+
+**Example**:
+
+```sql
+taos> SELECT time_to_sec('22:23:00');
+ time_to_sec('22:23:00') |
+==========================
+                   80580 |
+
+taos> SELECT time_to_sec('2024-01-02 03:04:05');
+ time_to_sec('2024-01-02 03:04:05') |
+=====================================
+                              11045 |
+```
+
 ### TODAY
 
 ```sql

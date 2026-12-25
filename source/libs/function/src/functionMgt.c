@@ -418,9 +418,12 @@ bool fmIsDateTimeFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FU
 
 // Predicate for the MySQL time function blocks; SYSDATE and MYSQL_FORMAT are intentionally outside them.
 bool fmIsMySqlTimeFunc(int32_t funcType) {
+  // Keep all contiguous ranges and match appended functions explicitly.
+  // All branches must stay in sync with EFunctionType in functionMgt.h.
   return (funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK) ||
          (funcType >= FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF && funcType <= FUNCTION_TYPE_MYSQL_SUBTIME) ||
-         (funcType >= FUNCTION_TYPE_MYSQL_GET_FORMAT && funcType <= FUNCTION_TYPE_MYSQL_SEC_TO_TIME);
+         (funcType >= FUNCTION_TYPE_MYSQL_GET_FORMAT && funcType <= FUNCTION_TYPE_MYSQL_SEC_TO_TIME) ||
+         funcType == FUNCTION_TYPE_MYSQL_TIME_TO_SEC;
 }
 
 bool fmIsPseudoColumnFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_PSEUDO_COLUMN_FUNC); }

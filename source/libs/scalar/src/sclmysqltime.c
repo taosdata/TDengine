@@ -2380,7 +2380,10 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
       mysql_date_path:
         valid = mysqlCivil(&input[0], row,
                            op == FUNCTION_TYPE_MYSQL_HOUR || op == FUNCTION_TYPE_MYSQL_MINUTE ||
-                               op == FUNCTION_TYPE_MYSQL_SECOND || op == FUNCTION_TYPE_MYSQL_MICROSECOND,
+                               op == FUNCTION_TYPE_MYSQL_SECOND || op == FUNCTION_TYPE_MYSQL_MICROSECOND ||
+                               // TIME_TO_SEC must accept '[-]HH:MM:SS[.ffffff]' where hours can
+                               // exceed 23; the shared parser already clips at +/-838:59:59.
+                               op == FUNCTION_TYPE_MYSQL_TIME_TO_SEC,
                            &civil, scratch, &code,
                            op == FUNCTION_TYPE_MYSQL_UNIX_TIMESTAMP ? &offsetInstant : NULL);
         if (!valid) break;
@@ -2443,6 +2446,15 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
           case FUNCTION_TYPE_MYSQL_TO_SECONDS:
             valid = dayNumber >= 0;
             value = dayNumber * 86400 + civil.hour * 3600 + civil.minute * 60 + civil.second;
+            break;
+          case FUNCTION_TYPE_MYSQL_TIME_TO_SEC:
+            // MySQL TIME_TO_SEC converts only the time portion; a DATETIME input
+            // ignores its date part. The declared return type is BIGINT, so the
+            // parsed microseconds are intentionally discarded here.
+            value = civil.hour * 3600 + civil.minute * 60 + civil.second;
+            // The parser stores a leading '-' in negativeTime instead of negating
+            // the fields, so apply the sign to the total seconds explicitly.
+            if (civil.negativeTime) value = -value;
             break;
           case FUNCTION_TYPE_MYSQL_UNIX_TIMESTAMP: {
             int64_t ticks = 0;
