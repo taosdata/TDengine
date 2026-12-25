@@ -880,6 +880,90 @@ taos> SELECT OCT(NULL), OCT(1e308);
 Query OK, 1 row(s) in set
 ```
 
+### CONV
+
+```sql
+CONV(N, from_base, to_base)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：将 `N` 从 `from_base` 进制转换为 `to_base` 进制并返回字符串结果。`N` 按 64 位精度解释，兼容 MySQL 8.0 `CONV()`。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`VARCHAR`，最长 65 个字符（含符号时最多 64 位二进制数字加一个负号；不计 NUL 终止符）。
+
+**适用数据类型**
+
+- `N`：TINYINT、SMALLINT、INT、BIGINT 及其无符号类型、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、TIMESTAMP。
+- `from_base`、`to_base`：数值类型、BOOL、VARCHAR、NCHAR、DECIMAL。
+- 不支持 VARBINARY、BLOB、MEDIUMBLOB、JSON、GEOMETRY。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 任一参数（`N`、`from_base`、`to_base`）为 NULL 时返回 NULL。
+- 合法进制范围为 `[-36, -2]` 与 `[2, 36]`；`from_base` 或 `to_base` 超出范围时返回 NULL。
+- 非整数进制参数在合法性校验前向 0 截断。例如 `16.9` 截断为 `16`，`-2.9` 截断为 `-2`。
+- `from_base < 0` 时 `N` 按有符号数解释；`from_base > 0` 时 `N` 按无符号数解释（有符号负数按 64 位补码回绕）。
+- `to_base < 0` 时结果按有符号 64 位解释，负值输出 `-`（包括安全处理 `INT64_MIN`，例如 `CONV(-17,10,-18)` 返回 `-H`）；`to_base > 0` 时按无符号数格式化（例如 `CONV(-17,10,16)` 返回 `FFFFFFFFFFFFFFEF`）。
+- VARCHAR、NCHAR 类型的 `N` 按如下规则解析：跳过前导空白，识别可选 `+`/`-`，仅接受 `[0-9a-zA-Z]` 中数值小于 `abs(from_base)` 的字符，遇到首个非法字符即截断；若没有有效数字，值为 0。例如 `CONV('11Z1',16,10)` 返回 `17`，`CONV('Z11',16,10)` 返回 `0`。
+- FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0），再按 64 位补码转换；NaN、正负无穷以及四舍五入后超出 BIGINT 范围的值返回 NULL。
+- TIMESTAMP 按连接时区格式化为 `YYYYMMDDHHMMSS` 十进制数值，小数秒四舍五入到秒，再执行进制转换；无法换算为公元 0～9999 年内本地日期时间的值返回 NULL。
+- 运算按模 2^64 回绕；输出字符集为大写 `0-9A-Z`，结果不含前导零（`0` 除外）。
+- 取整、补码与 TIMESTAMP 转换规则与 [BIT_COUNT](#bit_count) 一致。
+
+**与 MySQL 8.0 的兼容性差异**
+
+- 返回类型：MySQL 返回当前字符集下的字符串，TDengine 返回 `VARCHAR`。内容恒为 ASCII 字符（`0-9A-Z` 及可选的 `-`），无字符集歧义。
+- 64 位精度：两端均按 64 位处理并按模 2^64 回绕，与 MySQL 8.0 语义一致。
+- 字符串参数：两端均在遇到首个对 `from_base` 无效的字符时截断解析，无有效数字时按 0 处理，与 MySQL 8.0 一致。TDengine 不产生逐行告警。
+- NULL 行为：两端在任一参数为 NULL 或进制非法时均返回 NULL。
+- 二进制参数：MySQL 会把 `VARBINARY`、`BLOB` 按字符串到数值的规则解析后转换，TDengine 在翻译期直接拒绝。需要该行为时，`BLOB`、`MEDIUMBLOB` 可先显式 `CAST(... AS VARCHAR)`；`VARBINARY` 列和绑定参数不能作为 `CAST` 的输入，二进制和十六进制字面量除外。
+- 浮点特殊值与越界值：NaN、正负无穷以及四舍五入后超出 64 位整数范围的值在 TDengine 返回 NULL，MySQL 的结果随版本和转换规则变化。
+- 数值型 `N`（含 FLOAT、DOUBLE、DECIMAL、TIMESTAMP）：MySQL 8.0 先将 `N` 转为字符串再按 `from_base` 解析文本（例如 `CONV(10.5,10,16)` 返回 `A`，TIMESTAMP 字符串在日期分隔符处截断）；TDengine 复用 `OCT/BIT_COUNT` 的数值归一化规则（半值远离 0 四舍五入、TIMESTAMP 转为 `YYYYMMDDHHMMSS` 数字上下文），因此 `CONV(10.5,10,16)` 返回 `B`。该差异为有意设计。MySQL `DATETIME` 支持公元 1000～9999 年，TDengine 的 `TIMESTAMP` 范围由引擎定义。
+- 字符串进制参数：TDengine 使用 `taosStr2Double`（strtod 风格，支持小数与指数形式）解析后向 0 截断；MySQL 使用 `val_int()` 的整数前缀解析，极端格式（如 `'1e2'`）结果可能不同。
+- 结果长度上限：MySQL 规定字符串函数结果超过 `max_allowed_packet` 时返回 NULL，TDengine 无该变量，且 `CONV` 的结果上界恒为 65 字节，不会触发该路径。
+- 其他类型：TDengine 在翻译期拒绝 JSON、GEOMETRY 参数。
+
+**示例**
+
+```sql
+taos> SELECT CONV('a',16,2);
+ conv('a',16,2) |
+================
+ 1010           |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('6E',18,8);
+ conv('6E',18,8) |
+=================
+ 172            |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV(-17,10,-18);
+ conv(-17,10,-18) |
+==================
+ -H               |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('11Z1',16,10);
+ conv('11Z1',16,10) |
+====================
+ 17                 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('10',37,10);
+ conv('10',37,10) |
+==================
+ NULL             |
+Query OK, 1 row(s) in set
+```
+
 ### PI
 
 ```sql

@@ -142,6 +142,15 @@ int32_t bitCountFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
 // sclfunc.c bounds snprintf with it, so it must live in one shared header.
 #define OCT_MAX_DIGITS 22
 int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// CONV(N,from_base,to_base) renders at most 64 binary digits plus an optional
+// '-' sign when to_base is negative, so the widest VARCHAR content is 65 bytes.
+// builtins.c sizes the result column from CONV_MAX_OUTPUT_LEN and sclfunc.c
+// allocates and bounds the reusable output buffer from the same constants;
+// keep them in one shared header so the two limits cannot drift apart (same
+// convention as OCT_MAX_DIGITS above).
+#define CONV_MAX_DIGITS 64
+#define CONV_MAX_OUTPUT_LEN (CONV_MAX_DIGITS + 1)
+int32_t convFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t log2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
