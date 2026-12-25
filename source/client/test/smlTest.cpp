@@ -208,6 +208,74 @@ TEST(testCase, smlParseInfluxString_Test) {
 
 }
 
+// taos_schemaless_insert_raw() hands the parsers a slice of the caller's buffer --
+// taosAdapter passes the body of an InfluxDB or OpenTSDB write straight through --
+// so sqlEnd is the end of that buffer and not a NUL.  These cases parse out of
+// exactly sized allocations, so a read of sqlEnd[0] lands in an ASan redzone, and
+// the recorded lengths show the cursor stopping on sqlEnd instead of one past it.
+static int32_t smlParseUnterminated(SSmlHandle *info, const char *line, SSmlLineInfo *elements) {
+  size_t len = strlen(line);
+  char  *raw = (char *)taosMemoryMalloc(len);
+  if (raw == nullptr) return terrno;
+  (void)memcpy(raw, line, len);
+  int32_t ret = smlParseInfluxString(info, raw, raw + len, elements);
+  taosMemoryFree(raw);
+  return ret;
+}
+
+TEST(testCase, smlParseInfluxString_unterminated_line_Test) {
+  SSmlLineInfo          elements = {0};
+  SSmlHandle           *info = nullptr;
+  SmlParseResourceGuard resources(info, elements);
+
+  ASSERT_EQ(smlBuildSmlInfo(nullptr, &info), TSDB_CODE_SUCCESS);
+  info->protocol = TSDB_SML_LINE_PROTOCOL;
+  info->dataFormat = false;
+
+  // the timestamp is optional, so the last field value runs up to sqlEnd
+  ASSERT_EQ(smlParseUnterminated(info, "st,t1=3 c1=1i64", &elements), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(elements.measureLen, strlen("st"));
+  ASSERT_EQ(elements.tagsLen, strlen("t1=3"));
+  ASSERT_EQ(elements.colsLen, strlen("c1=1i64"));
+  ASSERT_EQ(elements.timestampLen, 0);
+  taosArrayDestroy(elements.colArray);
+
+  // the tag section runs up to sqlEnd, so there are no fields to parse
+  (void)memset(&elements, 0, sizeof(SSmlLineInfo));
+  ASSERT_NE(smlParseUnterminated(info, "st,t1=3", &elements), TSDB_CODE_SUCCESS);
+  taosArrayDestroy(elements.colArray);
+
+  // a measure name alone, then a line that is nothing but blanks
+  (void)memset(&elements, 0, sizeof(SSmlLineInfo));
+  ASSERT_NE(smlParseUnterminated(info, "st", &elements), TSDB_CODE_SUCCESS);
+  taosArrayDestroy(elements.colArray);
+
+  (void)memset(&elements, 0, sizeof(SSmlLineInfo));
+  ASSERT_EQ(smlParseUnterminated(info, "   ", &elements), TSDB_CODE_TSC_INVALID_TABLE_ID_LENGTH);
+  elements.colArray = nullptr;
+}
+
+TEST(testCase, smlParseTelnetString_unterminated_line_Test) {
+  SSmlHandle *info = nullptr;
+  ASSERT_EQ(smlBuildSmlInfo(nullptr, &info), TSDB_CODE_SUCCESS);
+  info->protocol = TSDB_SML_TELNET_PROTOCOL;
+  info->dataFormat = false;
+
+  // trailing blanks after the last tag leave the cursor on sqlEnd
+  const char *line = "twudyr 1626006833641 1i64 t0=t ";
+  size_t      len = strlen(line);
+  char       *raw = (char *)taosMemoryMalloc(len);
+  ASSERT_NE(raw, nullptr);
+  (void)memcpy(raw, line, len);
+
+  SSmlLineInfo elements = {0};
+  int32_t      ret = smlParseTelnetString(info, raw, raw + len, &elements);
+  taosMemoryFree(raw);
+  taosArrayDestroy(elements.colArray);
+  smlDestroyInfo(info);
+  ASSERT_EQ(ret, TSDB_CODE_SUCCESS);
+}
+
 TEST(testCase, smlParseCols_Error_Test) {
   const char *data[] = {"st,t=1 c=\"89sd 1626006833639000000",  // binary, nchar
                         "st,t=1 c=j\"89sd\" 1626006833639000000",
