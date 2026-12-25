@@ -156,6 +156,13 @@ ignore_lists = {
     "ESTriggerPullType": {"STRIGGER_PULL_TYPE_MAX"},
     "EGrantConnType": {"CONN_TYPE_DYN_MAX"},
     "SGrantOpt": {"GRANT_OPT_DYN_MAX"},
+    # Private to streamRunner.c, never persisted or sent. main and dev added ABORT_FETCH at
+    # different positions, so no single numbering matches both branches.
+    "EStreamRunnerAcquireMode": {
+        "STREAM_RUNNER_ACQUIRE_LEGACY_FREE_REUSE",
+        "STREAM_RUNNER_ACQUIRE_OBSERVER",
+        "STREAM_RUNNER_ACQUIRE_ABORT_FETCH",
+    },
 }
 
 
