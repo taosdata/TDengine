@@ -274,6 +274,10 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_REGEXP_INSTR,
   FUNCTION_TYPE_REGEXP_REPLACE,
 
+  // TIME_TO_SEC is a MySQL time function. It is appended after the existing entries
+  // (instead of inserted into the CURDATE-YEARWEEK block) because funcType is
+  // serialized into query plans; changing any existing value would break persisted plans.
+  FUNCTION_TYPE_MYSQL_TIME_TO_SEC,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,
