@@ -400,18 +400,32 @@ end:
 // txn pending queue helpers
 // ---------------------------------------------------------------------------
 
-// Point the pending queue at pMsgs (a borrowed reference from STxnWalManager).
+// Point the pending queue at pMsgs (a pinned, borrowed reference from STxnWalManager).
 // The cache (STxnCacheSlot) owns the SArray and its SWalContCopy elements;
-// this handle must NOT free or destroy them.  Pass pMsgs=NULL to clear.
-static void tqHandleResetTxnPending(STqHandle* pHandle, SArray* pMsgs, int64_t nextFetchVer) {
-  // Drop the old borrow  -  do NOT free contents or destroy the array.
+// this handle must NOT free or destroy them, only release the pin.
+static void tqHandleResetTxnPending(STqHandle* pHandle, STxnWalManager* pMgr, txn_id_t txnId, SArray* pMsgs,
+                                    int64_t nextFetchVer) {
+  // Drop any previous borrow first so its slot pin is released.
+  tqHandleClearTxnPending(pHandle);
   pHandle->pTxnPendingMsgs = pMsgs;
+  pHandle->pTxnPendingMgr = pMgr;
+  pHandle->txnPendingTxnId = txnId;
   pHandle->txnPendingIdx = 0;
   pHandle->txnPendingFetchVer = nextFetchVer;
 }
 
-// Free all entries and reset all three fields.
-static void tqHandleClearTxnPending(STqHandle* pHandle) { tqHandleResetTxnPending(pHandle, NULL, 0); }
+// Release the borrowed queue (unpin) and reset all pending fields.
+void tqHandleClearTxnPending(STqHandle* pHandle) {
+  if (pHandle == NULL) return;
+  if (pHandle->pTxnPendingMsgs != NULL && pHandle->pTxnPendingMgr != NULL) {
+    txnMgrConsumerRelease(pHandle->pTxnPendingMgr, pHandle->txnPendingTxnId, pHandle->pTxnPendingMsgs);
+  }
+  pHandle->pTxnPendingMsgs = NULL;
+  pHandle->pTxnPendingMgr = NULL;
+  pHandle->txnPendingTxnId = 0;
+  pHandle->txnPendingIdx = 0;
+  pHandle->txnPendingFetchVer = 0;
+}
 
 static int32_t tqFetchLog(STQ* pTq, STqHandle* pHandle, int64_t* fetchOffset, uint64_t reqId) {
   if (pTq == NULL || pHandle == NULL || fetchOffset == NULL) {
@@ -524,7 +538,8 @@ static int32_t tqFetchLog(STQ* pTq, STqHandle* pHandle, int64_t* fetchOffset, ui
               // Return -1 so the outer loop doesn't try to send TXN_COMMIT as a meta msg.
               // The outer loop will drain the pending queue instead.
               pHandle->txnNotReadyRetries = 0;
-              tqHandleResetTxnPending(pHandle, pMsgs, offset + 1); // cache pMsgs and nextFetchVer for subsequent fetches
+              tqHandleResetTxnPending(pHandle, pTq->pVnode->pTxnWalMgr, txnId, pMsgs,
+                                      offset + 1);  // pin and park pMsgs, advance fetchVer when drained
               offset++;  // advance past TXN_COMMIT; END will set *fetchOffset = offset
               code = -1; // no WAL entry to return; outer loop drains pending
               goto END;
@@ -2943,6 +2958,13 @@ static int32_t tqExtractDataAndRspForDbStbSubscribe(STQ* pTq, STqHandle* pHandle
             metaRsp.metaRsp = (void*)walContBody(pRspHead);
             code = tqSendMetaPollRsp(pHandle, pMsg, pRequest, &metaRsp, vgId);
             taosMemoryFree(pRspHead);
+            // If that was the last pending msg, release the borrowed queue now instead
+            // of holding the pin until the handle's next poll (or destroy).
+            if (pHandle->pTxnPendingMsgs != NULL &&
+                pHandle->txnPendingIdx >= taosArrayGetSize(pHandle->pTxnPendingMsgs)) {
+              fetchVer = pHandle->txnPendingFetchVer;
+              tqHandleClearTxnPending(pHandle);
+            }
             goto END;
           }
           code = tqBuildBatchMeta(&btMetaRsp, pCopy->msgType, pCopy->bodyLen, pCopy->body);
