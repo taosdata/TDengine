@@ -2332,7 +2332,6 @@ static void captureLegacyNotifyClose(void* pConn) {
 static constexpr int64_t      kNestedRealtimeSessionId = 1;
 static std::array<int32_t, 2> gNestedNotifySendResults = {};
 static int32_t                gNestedNotifySendCalls = 0;
-static int32_t                gNestedNotifySleepCalls = 0;
 static const char*            gNestedFirstUrl = nullptr;
 static std::string            gNestedFirstUrlBytes;
 static const char*            gNestedFirstPayload = nullptr;
@@ -2403,8 +2402,6 @@ static int32_t captureNestedNotifySend(const char* pUrl, const char* pPayload, i
   }
   return gNestedNotifySendResults.at(gNestedNotifySendCalls++);
 }
-
-static void captureNestedNotifySleep(int32_t) { ++gNestedNotifySleepCalls; }
 
 static int32_t captureNestedOutboxSend(const char* pUrl, const char* pPayload, int32_t payloadLen) {
   gNestedOutboxUrls.emplace_back(pUrl, strlen(pUrl));
@@ -3375,7 +3372,6 @@ TEST_F(StreamNestedRealtimeTest, NoticeFailureDropsBatchWithoutRetry) {
   configureNestedNoticeTask(&task, NOTIFY_ON_FAILURE_PAUSE);
   gNestedNotifySendResults = {TSDB_CODE_RPC_NETWORK_UNAVAIL, TSDB_CODE_SUCCESS};
   gNestedNotifySendCalls = 0;
-  gNestedNotifySleepCalls = 0;
   gNestedFirstUrl = nullptr;
   gNestedFirstUrlBytes.clear();
   gNestedFirstPayload = nullptr;
@@ -3384,7 +3380,8 @@ TEST_F(StreamNestedRealtimeTest, NoticeFailureDropsBatchWithoutRetry) {
 
   Stub stub;
   stub.set(streamSendNotifyPayloadOnce, captureNestedNotifySend);
-  stub.set(taosMsleep, captureNestedNotifySleep);
+  // The single send-call assertion proves no retry without replacing
+  // process-wide taosMsleep, which background threads may call.
   stageNestedNotice(&task);
   ASSERT_EQ(1, gNestedNotifySendCalls);
   ASSERT_NE(nullptr, gNestedFirstUrl);
@@ -3393,7 +3390,6 @@ TEST_F(StreamNestedRealtimeTest, NoticeFailureDropsBatchWithoutRetry) {
 
   EXPECT_EQ(1, gNestedNotifySendCalls);
   EXPECT_EQ(TSDB_CODE_SUCCESS, gNestedNotifySendResults[1]);
-  EXPECT_EQ(0, gNestedNotifySleepCalls);
   destroyNestedNoticeTask(&task);
 }
 
