@@ -922,6 +922,90 @@ taos> SELECT OCT(NULL), OCT(1e308);
 Query OK, 1 row(s) in set
 ```
 
+### CONV
+
+```sql
+CONV(N, from_base, to_base)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Converts `N` from base `from_base` to base `to_base` and returns the result as a string. `N` is interpreted with 64-bit precision. Compatible with MySQL 8.0 `CONV()`.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`, up to 65 characters long (at most 64 binary digits plus a leading minus sign for signed output; the NUL terminator is not counted).
+
+**Applicable Data Types**:
+
+- `N`: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, TIMESTAMP.
+- `from_base`, `to_base`: numeric types, BOOL, VARCHAR, NCHAR, DECIMAL.
+- VARBINARY, BLOB, MEDIUMBLOB, JSON and GEOMETRY are not supported.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL if any argument (`N`, `from_base`, or `to_base`) is NULL.
+- Valid base ranges are `[-36, -2]` and `[2, 36]`. If `from_base` or `to_base` is out of range, returns NULL.
+- Non-integer base arguments are truncated toward zero before validation. For example, `16.9` becomes `16` and `-2.9` becomes `-2`.
+- If `from_base < 0`, `N` is interpreted as signed; if `from_base > 0`, `N` is interpreted as unsigned. Negative signed integers wrap in 64-bit two's complement.
+- If `to_base < 0`, the result is interpreted as signed 64-bit and a minus sign is emitted for negative values (including `INT64_MIN`, which is handled safely; for example, `CONV(-17,10,-18)` returns `-H`); if `to_base > 0`, the result is formatted as unsigned (for example, `CONV(-17,10,16)` returns `FFFFFFFFFFFFFFEF`).
+- VARCHAR and NCHAR values of `N` are parsed as follows: leading blanks are skipped, an optional `+` or `-` is accepted, only characters in `[0-9a-zA-Z]` whose digit value is less than `abs(from_base)` are accepted, and parsing stops at the first invalid character. If no valid digit is found, the value is 0. For example, `CONV('11Z1',16,10)` returns `17`, and `CONV('Z11',16,10)` returns `0`.
+- FLOAT, DOUBLE and DECIMAL are first rounded to the nearest integer (half values away from zero), then converted in 64-bit two's complement; NaN, positive or negative infinity, and values outside the BIGINT range after rounding return NULL.
+- TIMESTAMP is formatted in the connection time zone as the decimal value `YYYYMMDDHHMMSS`, with the fractional second rounded to the nearest second, and the resulting value is then converted. Values that cannot be converted to a local date-time within years 0 to 9999 return NULL.
+- Arithmetic wraps modulo 2^64. The output alphabet uses uppercase `0-9A-Z`, and the result contains no leading zeros (except `0`).
+- The rounding, two's complement and TIMESTAMP conversion rules are identical to those of [BIT_COUNT](#bit_count).
+
+**Differences from MySQL 8.0**:
+
+- Return type: MySQL returns a string in the current character set, while TDengine returns `VARCHAR`. The content always consists of ASCII characters (`0-9A-Z` and an optional `-`), so there is no character set ambiguity.
+- 64-bit precision: Both sides process values with 64-bit precision and wrap modulo 2^64, matching MySQL 8.0 semantics.
+- String arguments: Both sides truncate parsing at the first character invalid for `from_base` and treat input without valid digits as 0, matching MySQL 8.0. TDengine emits no per-row warning.
+- NULL behavior: Both sides return NULL when any argument is NULL or a base is invalid.
+- Binary arguments: MySQL parses `VARBINARY` and `BLOB` with the string-to-number rules before converting them, while TDengine rejects them at translation time. If you need that behavior, `BLOB` and `MEDIUMBLOB` can first go through an explicit `CAST(... AS VARCHAR)`. `VARBINARY` columns and bound parameters are not accepted as `CAST` input; binary and hexadecimal literals are an exception.
+- Floating-point special values and out-of-range values: NaN, positive or negative infinity, and values outside the 64-bit integer range after rounding return NULL in TDengine, while the MySQL result varies with the version and the conversion rules.
+- Numeric `N` (including FLOAT, DOUBLE, DECIMAL and TIMESTAMP): MySQL 8.0 first converts `N` to a string and then parses that text in `from_base` (for example, `CONV(10.5,10,16)` returns `A`, and a TIMESTAMP string stops at the date separator); TDengine reuses the numeric normalization rules of `OCT/BIT_COUNT` (round half away from zero, and convert TIMESTAMP to `YYYYMMDDHHMMSS` in numeric context), so `CONV(10.5,10,16)` returns `B`. This difference is intentional. MySQL `DATETIME` supports years 1000 to 9999, while the range of the TDengine `TIMESTAMP` type is defined by the engine.
+- String base arguments: TDengine parses them with `taosStr2Double` (strtod-style, accepting fractional and exponent forms) and then truncates toward zero; MySQL parses an integer prefix with `val_int()`, so extreme forms such as `'1e2'` may produce different results.
+- Result length limit: MySQL returns NULL when the result of a string function exceeds `max_allowed_packet`; TDengine has no such variable, and the result of `CONV` is always at most 65 bytes, so this path is never triggered.
+- Other types: TDengine rejects JSON and GEOMETRY arguments at translation time.
+
+**Example**:
+
+```sql
+taos> SELECT CONV('a',16,2);
+ conv('a',16,2) |
+================
+ 1010           |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('6E',18,8);
+ conv('6E',18,8) |
+=================
+ 172            |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV(-17,10,-18);
+ conv(-17,10,-18) |
+==================
+ -H               |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('11Z1',16,10);
+ conv('11Z1',16,10) |
+====================
+ 17                 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('10',37,10);
+ conv('10',37,10) |
+==================
+ NULL             |
+Query OK, 1 row(s) in set
+```
+
 ### RAND
 
 ```sql

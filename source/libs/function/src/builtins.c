@@ -3553,6 +3553,12 @@ static int32_t translateOutVarchar(SFunctionNode* pFunc, char* pErrBuf, int32_t 
       // UINT64_MAX renders as 22 octal digits; the bound is fixed, not input-derived.
       bytes = OCT_MAX_DIGITS + VARSTR_HEADER_SIZE;
       break;
+    case FUNCTION_TYPE_CONV:
+      // CONV renders at most 64 binary digits plus a '-' sign when to_base is
+      // negative; reuse the shared bound so the declared VARCHAR width always
+      // matches the buffer bound used in sclfunc.c.
+      bytes = CONV_MAX_OUTPUT_LEN + VARSTR_HEADER_SIZE;
+      break;
     case FUNCTION_TYPE_TO_CHAR:
     case FUNCTION_TYPE_DATE:
       bytes = 4096;
@@ -11642,6 +11648,66 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                       MYSQL_TIME_DATE_TYPES, MYSQL_TIME_INTERVAL_EXPR_TYPES, MYSQL_TIME_STRING_TYPES),
   MYSQL_TIME_BUILTIN3("subdate", FUNCTION_TYPE_MYSQL_SUBDATE, 2, 3,
                       MYSQL_TIME_DATE_TYPES, MYSQL_TIME_INTERVAL_EXPR_TYPES, MYSQL_TIME_STRING_TYPES),
+  // MySQL CONV(N, from_base, to_base):
+  // - N accepts numeric, bool, timestamp, varchar, nchar, decimal and NULL.
+  //   BINARY/VARBINARY/BLOB are intentionally excluded because CONV parses
+  //   text or numeric values, not raw byte strings.
+  // - from_base/to_base accept numeric, bool, varchar, nchar, decimal and NULL.
+  //   TIMESTAMP is intentionally rejected at translate time: a temporal value
+  //   in numeric context is never a valid base in [-36,-2] U [2,36], so there
+  //   is no useful runtime path to support here.
+  {
+    .name = "conv",
+    .type = FUNCTION_TYPE_CONV,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 3,
+                   .maxParamNum = 3,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_VARCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE |
+                                                            FUNC_PARAM_SUPPORT_DECIMAL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_VARCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_DECIMAL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = true,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE |
+                                                            FUNC_PARAM_SUPPORT_BOOL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_VARCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NCHAR_TYPE |
+                                                            FUNC_PARAM_SUPPORT_DECIMAL_TYPE |
+                                                            FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateOutVarchar,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = convFunction,
+    .finalizeFunc = NULL,
+  },
 };
 
 // clang-format on

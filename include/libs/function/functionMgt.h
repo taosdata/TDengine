@@ -425,6 +425,8 @@ typedef enum EFunctionType {
   // segment for further same-family functions.
   FUNCTION_TYPE_OCT = 4800,
   FUNCTION_TYPE_ATAN2,
+  // MySQL-compatible CONV(N,from_base,to_base): base conversion with 64-bit precision.
+  FUNCTION_TYPE_CONV,
   // user defined funcion
   FUNCTION_TYPE_UDF = 10000
 } EFunctionType;
