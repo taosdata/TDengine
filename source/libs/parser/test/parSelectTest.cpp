@@ -1425,6 +1425,91 @@ TEST_F(ParserSelectDdlTest, isBooleanTestUnknownRemainsNonReserved) {
   run("SELECT true, false FROM t1");
 }
 
+// Verify that NOT accepts arbitrary scalar expressions (not only predicates) in
+// SELECT projections, and that its precedence is looser than comparison/arithmetic
+// but tighter than AND/OR, matching MySQL semantics.
+TEST_F(ParserSelectDdlTest, notOperatorScalarAndPrecedence) {
+  useDb("root", "test");
+
+  // NOT on a bare column: projection must be a LOGIC_CONDITION(NOT) node whose
+  // single parameter is the column reference.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    ASSERT_EQ(1, LIST_LENGTH(pSelect->pProjectionList));
+    const SNode* pProj = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pProj));
+    const auto* pNot = (const SLogicConditionNode*)pProj;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    ASSERT_EQ(1, LIST_LENGTH(pNot->pParameterList));
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pNot->pParameterList, 0)));
+  });
+  run("SELECT NOT c1 FROM t1");
+
+  // Nested NOT: NOT NOT c1 produces two nested LOGIC_CONDITION(NOT) nodes.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pProj = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pProj));
+    const auto* pOuter = (const SLogicConditionNode*)pProj;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pOuter->condType);
+    const SNode* pInner = nodesListGetNode(pOuter->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pInner));
+    const auto* pNot = (const SLogicConditionNode*)pInner;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pNot->pParameterList, 0)));
+  });
+  run("SELECT NOT NOT c1 FROM t1");
+
+  // Precedence: NOT binds looser than +, so NOT 1+1 is NOT(1+1).
+  // At TRANSLATE stage the addition is still an OPERATOR node (constant folding
+  // happens later in CALC_CONST), so assert the ADD node under NOT.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pProj = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pProj));
+    const auto* pNot = (const SLogicConditionNode*)pProj;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    const SNode* pOperand = nodesListGetNode(pNot->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pOperand));
+    EXPECT_EQ(OP_TYPE_ADD, ((const SOperatorNode*)pOperand)->opType);
+  });
+  run("SELECT NOT 1+1");
+
+  // Precedence: NOT binds looser than comparison, so NOT c1 > 1 is NOT(c1 > 1).
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pProj = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pProj));
+    const auto* pNot = (const SLogicConditionNode*)pProj;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    const SNode* pOperand = nodesListGetNode(pNot->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pOperand));
+    EXPECT_EQ(OP_TYPE_GREATER_THAN, ((const SOperatorNode*)pOperand)->opType);
+  });
+  run("SELECT NOT c1 > 1 FROM t1");
+
+  // Scalar NOT in WHERE: NOT c1 builds a LOGIC_CONDITION(NOT) condition.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    ASSERT_NE(nullptr, pSelect->pWhere);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pSelect->pWhere));
+    const auto* pNot = (const SLogicConditionNode*)pSelect->pWhere;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+  });
+  run("SELECT c1 FROM t1 WHERE NOT c1");
+
+  // Existing predicate NOT remains valid. setCheckDdlFunc persists across run()
+  // calls within a test case, so clear the WHERE-specific assertion before this
+  // projection-only query (which has no WHERE clause).
+  setCheckDdlFunc({});
+  run("SELECT NOT (c1 > 1) FROM t1");
+}
+
 TEST_F(ParserSelectDdlTest, unaryBangNotSyntaxAndPrecedence) {
   useDb("root", "test");
 
