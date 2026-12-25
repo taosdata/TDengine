@@ -8395,6 +8395,272 @@ _return:
   return code;
 }
 
+static bool timeFuncIsSpaceChar(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static bool timeFuncIsDigitChar(char c) { return c >= '0' && c <= '9'; }
+
+// Parse pure TIME strings for TIME() only: HH:MM:SS[.fraction].
+// This fallback is intentionally local to TIME() so global timestamp parsing semantics remain unchanged.
+static int32_t parsePureTimeStringForTimeFunc(const char *input, int32_t len, int32_t *hour, int32_t *minute,
+                                              int32_t *second, int64_t *fsecNano) {
+  if (input == NULL || len <= 0 || hour == NULL || minute == NULL || second == NULL || fsecNano == NULL) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  const char *p = input;
+  const char *end = input + len;
+  while (p < end && timeFuncIsSpaceChar(*p)) ++p;
+  while (end > p && timeFuncIsSpaceChar(*(end - 1))) --end;
+  if (p >= end) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  // Reject datetime-like strings here; datetime strings should be parsed by convertStringToTimestamp().
+  for (const char *q = p; q < end; ++q) {
+    if (*q == '-' || *q == 'T' || *q == 't' || timeFuncIsSpaceChar(*q)) {
+      return TSDB_CODE_INVALID_TIMESTAMP;
+    }
+  }
+
+  const char *c = p;
+  const char *hStart = c;
+  while (c < end && timeFuncIsDigitChar(*c)) ++c;
+  if (c == hStart || c >= end || *c != ':' || (int32_t)(c - hStart) > 2) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  int32_t h = 0;
+  int32_t m = 0;
+  int32_t s = 0;
+  for (const char *t = hStart; t < c; ++t) {
+    h = h * 10 + (*t - '0');
+  }
+  ++c;
+
+  const char *mStart = c;
+  while (c < end && timeFuncIsDigitChar(*c)) ++c;
+  if ((int32_t)(c - mStart) != 2 || c >= end || *c != ':') {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+  for (const char *t = mStart; t < c; ++t) {
+    m = m * 10 + (*t - '0');
+  }
+  if (m < 0 || m > 59) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+  ++c;
+
+  const char *sStart = c;
+  while (c < end && timeFuncIsDigitChar(*c)) ++c;
+  if ((int32_t)(c - sStart) != 2) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+  for (const char *t = sStart; t < c; ++t) {
+    s = s * 10 + (*t - '0');
+  }
+  if (s < 0 || s > 59) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  int64_t frac = 0;
+  int32_t fracDigits = 0;
+  if (c < end) {
+    if (*c != '.') {
+      return TSDB_CODE_INVALID_TIMESTAMP;
+    }
+    ++c;
+    const char *fStart = c;
+    while (c < end && timeFuncIsDigitChar(*c)) {
+      if (fracDigits < 9) {
+        frac = frac * 10 + (*c - '0');
+      }
+      ++fracDigits;
+      ++c;
+    }
+    if (c != end || c == fStart) {
+      return TSDB_CODE_INVALID_TIMESTAMP;
+    }
+    int32_t keepDigits = fracDigits > 9 ? 9 : fracDigits;
+    while (keepDigits < 9) {
+      frac *= 10;
+      ++keepDigits;
+    }
+  }
+
+  // Match the timestamp-path (taosTs2Tm) clock-time range: hours must be 00..23.
+  // MySQL's duration range (up to 838:59:59) is not used here to avoid inconsistent output
+  // between pure time strings and timestamp inputs.
+  if (h < 0 || h > 23) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  *hour = h;
+  *minute = m;
+  *second = s;
+  *fsecNano = frac;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Append fractional seconds to "HH:MM:SS" output. fsecNano is non-negative nanoseconds
+// from taosTs2Tm() or the pure TIME string parser; digits is 3 (ms) or 6 (us, ns truncated).
+// Trailing zeros are trimmed, and zero fraction omits the decimal point entirely.
+static int32_t appendTimeFuncFraction(char *buf, int32_t bufLen, int32_t lenOut, int64_t fsecNano, int32_t digits) {
+  if (digits != 3 && digits != 6) {
+    return lenOut;
+  }
+  if (fsecNano <= 0 || buf == NULL || lenOut < 0 || lenOut >= bufLen) {
+    return lenOut;
+  }
+
+  // 1 ms = 1000000 ns, 1 us = 1000 ns. Division truncates (M6: no rounding).
+  int64_t frac = (digits == 3) ? fsecNano / 1000000 : fsecNano / 1000;
+  if (frac <= 0) {
+    return lenOut;
+  }
+
+  char fracBuf[16] = {0};
+  (void)snprintf(fracBuf, sizeof(fracBuf), "%0*" PRId64, digits, frac);
+  int32_t end = (int32_t)strlen(fracBuf);
+  while (end > 0 && fracBuf[end - 1] == '0') --end;
+  if (end > 0) {
+    lenOut += tsnprintf(buf + lenOut, bufLen - lenOut, ".%.*s", end, fracBuf);
+  }
+  return lenOut;
+}
+
+int32_t timeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = 0;
+  // Input type is constant across all rows of the block; initialize before any goto _return.
+  int32_t type = GET_PARAM_TYPE(&pInput[0]);
+  char   *out = taosMemoryCalloc(1, 64 + VARSTR_HEADER_SIZE);
+  char   *tmp = NULL;  // NCHAR -> MBS scratch buffer, reclaimed at _return
+  if (out == NULL) {
+    SCL_ERR_JRET(terrno);
+  }
+
+  int64_t precision = 0;
+  GET_TYPED_DATA(precision, int64_t, GET_PARAM_TYPE(&pInput[1]), pInput[1].columnData->pData,
+                 typeGetTypeModFromColInfo(&pInput[1].columnData->info));
+
+  for (int32_t rowIdx = 0; rowIdx < pInput[0].numOfRows; ++rowIdx) {
+    if (colDataIsNull_s(pInput[0].columnData, rowIdx)) {
+      colDataSetNULL(pOutput->columnData, rowIdx);
+      continue;
+    }
+
+    char   *data = colDataGetData(pInput[0].columnData, rowIdx);
+    int64_t ts = 0;
+
+    if (IS_VAR_DATA_TYPE(type)) {
+      int32_t convertCode = convertStringToTimestamp(type, data, precision, &ts, pInput->tz, pInput->charsetCxt);
+      if (convertCode != TSDB_CODE_SUCCESS) {
+        // Fallback for pure TIME strings (e.g. "12:34:56.123456") which are valid for TIME() but may not be
+        // accepted by convertStringToTimestamp().
+        int32_t     h = 0;
+        int32_t     m = 0;
+        int32_t     s = 0;
+        int64_t     fsecNano = 0;
+        const char *str = NULL;
+        int32_t     strLen = 0;
+
+        if (type == TSDB_DATA_TYPE_NCHAR) {
+          int32_t bytes = varDataLen(data);
+          tmp = taosMemoryCalloc(1, bytes + TSDB_NCHAR_SIZE);
+          if (tmp == NULL) {
+            SCL_ERR_JRET(terrno);
+          }
+          int32_t len = taosUcs4ToMbs((TdUcs4 *)varDataVal(data), bytes, tmp, pInput->charsetCxt);
+          if (len < 0) {
+            qDebug("timeFunction: invalid nchar input, row=%d, type=%d, code=%d", rowIdx, type, len);
+            taosMemoryFree(tmp);
+            tmp = NULL;
+            colDataSetNULL(pOutput->columnData, rowIdx);
+            continue;
+          }
+          tmp[len] = 0;
+          str = tmp;
+          strLen = len;
+        } else {
+          str = varDataVal(data);
+          strLen = varDataLen(data);
+        }
+
+        int32_t parseCode = parsePureTimeStringForTimeFunc(str, strLen, &h, &m, &s, &fsecNano);
+        taosMemoryFree(tmp);
+        tmp = NULL;
+        if (parseCode != TSDB_CODE_SUCCESS) {
+          qDebug("timeFunction: invalid string input, row=%d, type=%d, convertCode=%d, parseCode=%d", rowIdx, type,
+                 convertCode, parseCode);
+          colDataSetNULL(pOutput->columnData, rowIdx);
+          continue;
+        }
+
+        // Pure TIME string has no date component; format directly with microsecond precision (M6).
+        char   *buf = varDataVal(out);
+        int32_t lenOut = tsnprintf(buf, 64, "%02d:%02d:%02d", h, m, s);
+        lenOut = appendTimeFuncFraction(buf, 64, lenOut, fsecNano, 6);
+        varDataSetLen(out, lenOut);
+        SCL_ERR_JRET(colDataSetVal(pOutput->columnData, rowIdx, out, false));
+        continue;
+      }
+    } else if (IS_INTEGER_TYPE(type) || IS_TIMESTAMP_TYPE(type)) {
+      // All integer types are allowed by FUNC_PARAM_SUPPORT_INTEGER_TYPE at translate time.
+      GET_TYPED_DATA(ts, int64_t, type, data, typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+    } else {
+      // Type validation should reject unsupported types earlier (A1). Keep defensive logging.
+      qError("timeFunction: unsupported input type, row=%d, type=%d", rowIdx, type);
+      SCL_ERR_JRET(TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+    }
+
+    struct STm tm = {0};
+    code = taosTs2Tm(ts, (int32_t)precision, &tm, pInput->tz);
+    if (code != TSDB_CODE_SUCCESS) {
+      qDebug("timeFunction: taosTs2Tm failed, row=%d, ts=%" PRId64 ", precision=%" PRId64 ", code=%d", rowIdx, ts,
+             precision, code);
+      colDataSetNULL(pOutput->columnData, rowIdx);
+      code = TSDB_CODE_SUCCESS;
+      continue;
+    }
+
+    // Map precision explicitly: ms -> 3 digits; us/ns -> 6 digits (ns truncated);
+    // seconds -> no fractional part; unknown precision -> no fractional part with a debug log.
+    int32_t fracDigits = 0;
+    switch ((int32_t)precision) {
+      case TSDB_TIME_PRECISION_MILLI:
+        fracDigits = 3;
+        break;
+      case TSDB_TIME_PRECISION_MICRO:
+      case TSDB_TIME_PRECISION_NANO:
+        fracDigits = 6;
+        break;
+      case TSDB_TIME_PRECISION_SECONDS:
+        fracDigits = 0;
+        break;
+      default:
+        qDebug("timeFunction: unknown precision=%" PRId64 ", omit fractional seconds", precision);
+        fracDigits = 0;
+        break;
+    }
+
+    char   *buf = varDataVal(out);
+    int32_t lenOut = tsnprintf(buf, 64, "%02d:%02d:%02d", tm.tm.tm_hour, tm.tm.tm_min, tm.tm.tm_sec);
+    lenOut = appendTimeFuncFraction(buf, 64, lenOut, tm.fsec, fracDigits);
+
+    varDataSetLen(out, lenOut);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, rowIdx, out, false));
+  }
+
+_return:
+  if (code) {
+    qError("timeFunction failed since %s, inputType=%d, rows=%d", tstrerror(code), type, pInput[0].numOfRows);
+  }
+  taosMemoryFree(tmp);
+  taosMemoryFree(out);
+  return code;
+}
+
 int32_t dateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   int32_t code = 0;
   char   *format = "yyyy-mm-dd";

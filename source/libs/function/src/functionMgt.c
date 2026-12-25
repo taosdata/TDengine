@@ -347,6 +347,7 @@ int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t n
     case FUNCTION_TYPE_WEEKOFYEAR:
     case FUNCTION_TYPE_DAYOFWEEK:
     case FUNCTION_TYPE_DATE:
+    case FUNCTION_TYPE_TIME:
     case FUNCTION_TYPE_GREATEST:
     case FUNCTION_TYPE_LEAST:
     case FUNCTION_TYPE_TWSUM_LINEAR:

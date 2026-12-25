@@ -3767,6 +3767,59 @@ taos> SELECT DATE('2000-01-01 12:00:00.000');
 Query OK, 1 row(s) in set
 ```
 
+### TIME
+
+```sql
+TIME(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Extracts the time part from a time or datetime expression.
+
+**Version**: ver-3.5.0.0
+
+**Return Type**: VARCHAR.
+
+**Applicable Data Types**: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, TIMESTAMP types representing timestamps, or VARCHAR, NCHAR types in datetime/time string format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- The return format is `HH:MM:SS`. When the fractional-second part is non-zero, the return format is `HH:MM:SS.fraction`.
+- At most 6 fractional digits (microseconds) are kept, and trailing zeros are omitted. Nanosecond-precision timestamps are truncated to 6 digits for display.
+- If `expr` is NULL, returns NULL.
+- If `expr` is a VARCHAR or NCHAR value that cannot be parsed as a valid datetime/time string, returns NULL.
+- When the input string carries a timezone, that timezone is used to determine the absolute instant. When it does not, the connection timezone is used. The time part is calculated and returned in the connection timezone.
+- Unsupported argument types raise an error at planning/compilation time.
+
+**Example**:
+
+(note: the following statements are executed in the UTC+0800 timezone, and the precision is milliseconds)
+
+```sql
+taos> SELECT TIME('2020-01-01 12:34:56');
+ time('2020-01-01 12:34:56') |
+==============================
+ 12:34:56                    |
+Query OK, 1 row(s) in set
+
+taos> SELECT TIME('2020-01-01 12:34:56.123456');
+ time('2020-01-01 12:34:56.123456') |
+=====================================
+ 12:34:56.123456                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT TIME(NULL);
+ time(null) |
+=============
+ NULL       |
+Query OK, 1 row(s) in set
+```
+
 ### DATE_FORMAT
 
 ```sql
