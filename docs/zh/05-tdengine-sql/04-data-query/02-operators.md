@@ -56,14 +56,14 @@ LIMIT 5;
 | - | ---- | --- | --- |
 | 1 | `&`  | 数值类型、`VARBINARY`、`BLOB` | 按位与，二元运算符 |
 | 2 | `\|` | 数值类型、`VARBINARY`、`BLOB` | 按位或，二元运算符 |
-| 3 | `>>` | 数值类型、`VARBINARY`、`BLOB` | 逻辑右移，二元运算符，`v3.5.0.0` 起支持 |
-| 4 | `<<` | 数值类型、`VARBINARY`、`BLOB` | 左移，二元运算符，`v3.5.0.0` 起支持 |
-| 5 | `~`  | 数值类型、`VARBINARY`、`BLOB` | 按位取反，一元运算符，`v3.5.0.0` 起支持 |
-| 6 | `^`  | 数值类型、`VARBINARY`、`BLOB` | 按位异或，二元运算符，`v3.5.0.0` 起支持 |
+| 3 | `>>` | 数值类型、`VARBINARY`、`BLOB` | 逻辑右移，二元运算符，`v3.4.5.0` 起支持 |
+| 4 | `<<` | 数值类型、`VARBINARY`、`BLOB` | 左移，二元运算符，`v3.4.5.0` 起支持 |
+| 5 | `~`  | 数值类型、`VARBINARY`、`BLOB` | 按位取反，一元运算符，`v3.4.5.0` 起支持 |
+| 6 | `^`  | 数值类型、`VARBINARY`、`BLOB` | 按位异或，二元运算符，`v3.4.5.0` 起支持 |
 
 位运算符按以下语义求值：
 
-- 操作数为数值类型时，按无符号 64 位整数运算，结果类型为 `BIGINT UNSIGNED`（`&`、`|` 的结果类型自 `v3.5.0.0` 起为 `BIGINT UNSIGNED`，此前为 `BIGINT`）。
+- 操作数为数值类型时，按无符号 64 位整数运算，结果类型为 `BIGINT UNSIGNED`（`&`、`|` 的结果类型自 `v3.4.5.0` 起为 `BIGINT UNSIGNED`，此前为 `BIGINT`）。
 - 浮点类型与 `DECIMAL` 先四舍五入取整（半数远离零，如 `1.9` 得 `2`、`2.5` 得 `3`、`-1.9` 得 `-2`），越界值视为 `BIGINT` 的最大值或最小值，`NaN` 取 `0`。
 - `TIMESTAMP` 操作数按连接时区（`timezone` 配置）转换为 `YYYYMMDDHHMMSS` 整数，亚秒部分被忽略。
 - 操作数为 `VARBINARY` 或 `BLOB` 时，按二进制串逐字节运算，结果长度与操作数相同，操作数含有 BLOB 时结果类型为 BLOB，否则为 `VARBINARY`。 `&`、`|`、`^` 要求两个二进制操作数长度相同，长度不同时报错；`>>`、`<<` 的位操作数可以是二进制串，移位量仍为数值；`~` 的结果长度与操作数相同。
@@ -181,7 +181,7 @@ SELECT location FROM power.meters WHERE groupId = 2;
 | 10 | `NOT LIKE`              | `BINARY`、`NCHAR`、`VARCHAR` | 通配符不匹配指定模式串 |
 | 11 | `MATCH` / `NMATCH`      | `BINARY`、`NCHAR`、`VARCHAR` | 正则表达式匹配 |
 | 12 | `REGEXP` / `NOT REGEXP` | `BINARY`、`NCHAR`、`VARCHAR` | 正则表达式匹配 |
-| 13 | `RLIKE` / `NOT RLIKE`   | `BINARY`、`NCHAR`、`VARCHAR` | 正则表达式匹配，`v3.5.0.0` 起支持 |
+| 13 | `RLIKE` / `NOT RLIKE`   | `BINARY`、`NCHAR`、`VARCHAR` | 正则表达式匹配，`v3.4.5.0` 起支持 |
 | 14 | `CONTAINS`              | `JSON` | JSON 中是否存在某键 |
 | 15 | `ISNULL()`              | 所有类型 | 是否为空值 |
 | 16 | `ISNOTNULL()`           | 所有类型 | 是否为非空值 |
@@ -290,7 +290,7 @@ WHERE tbname LIKE 'd\_%';
 
 - 支持符合 POSIX 规范的正则表达式，具体参见 [Regular Expressions](https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap09.html)。
 - `MATCH` / `REGEXP` / `RLIKE` 在匹配时返回 `TRUE`；`NMATCH` / `NOT REGEXP` / `NOT RLIKE` 在不匹配时返回 `TRUE`。
-- `RLIKE` 是 `REGEXP` 的同义写法，`v3.5.0.0` 起支持，与 `MATCH` 使用同一实现；任一运算数为 `NULL` 时结果为 `NULL`，`NOT RLIKE` 同样为 `NULL`。运算符形式不支持 `match_type`，需要不区分大小写等选项时使用 [REGEXP_LIKE](03-function.md#regexp_like)。
+- `RLIKE` 是 `REGEXP` 的同义写法，`v3.4.5.0` 起支持，与 `MATCH` 使用同一实现；任一运算数为 `NULL` 时结果为 `NULL`，`NOT RLIKE` 同样为 `NULL`。运算符形式不支持 `match_type`，需要不区分大小写等选项时使用 [REGEXP_LIKE](03-function.md#regexp_like)。
 - `RLIKE` 成为关键字，数据库、表、列、标签等名称仍可使用 `rlike` 而无需反引号。唯一的例外是紧跟表达式、不带 `AS` 的列别名，例如 `SELECT c rlike FROM t` 会被解析为运算符并报语法错误，需写成 `AS rlike` 或 `` `rlike` ``。
 - 结果类型为 `BOOL`，显示为 `true` / `false`，与 MySQL 返回 `1` / `0` 不同，需要整数时使用 `CAST(... AS INT)`。
 - 只能针对表名（`tbname`）以及 `BINARY` / `NCHAR` 类型值进行正则表达式过滤。详见 [正则表达式过滤](01-query.md#正则表达式过滤)。
@@ -329,7 +329,7 @@ SELECT 'abc' NOT RLIKE '[0-9]+';       -- true
 | - | ----- | ------ | --- |
 | 1 | `AND` | `BOOL` | 逻辑与：两个条件均为 `TRUE` 时返回 `TRUE`；任一为 `FALSE` 时返回 `FALSE` |
 | 2 | `OR`  | `BOOL` | 逻辑或：任一条件为 `TRUE` 时返回 `TRUE`；两者都为 `FALSE` 时返回 `FALSE` |
-| 3 | `NOT` | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 逻辑非：`NOT 0` 返回 1，`NOT 非 0` 返回 0，`NOT NULL` 返回 NULL，`v3.5.0` 起支持任意表达式位置 |
+| 3 | `NOT` | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 逻辑非：`NOT 0` 返回 1，`NOT 非 0` 返回 0，`NOT NULL` 返回 NULL，`v3.4.5` 起支持任意表达式位置 |
 | 4 | `!` | `BOOL` | `NOT` 的符号形式：`!expr` 等价于 `NOT expr` |
 
 `!` 与一元 `-` 同级，优先级高于关键字 `NOT`，因此 `!2 = 1` 按 `(!2) = 1` 计算，而 `NOT 2 = 1` 按 `NOT (2 = 1)` 计算。`!!expr` 表示连续两次逻辑非，`!NULL` 返回 `NULL`。`!=` 是单独的“不等于”比较运算符，不受 `!` 影响。

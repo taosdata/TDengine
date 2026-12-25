@@ -581,10 +581,6 @@
   // client parser -> mnode: check whether a column/tag is referenced by user/role privilege
   // (RENAME COLUMN / RENAME TAG on normal / virtual-normal tables, which go to the vnode directly)
   TD_DEF_MSG_TYPE(TDMT_MND_CHECK_COL_REF_BY_PRIV, "check-col-ref-by-priv", SMndCheckColRefReq, SMndCheckColRefRsp)
-  // Notification persistence needs its own create-stream type so that a peer which does not know
-  // the feature can never interpret a persistence request as a plain stream creation.
-  TD_DEF_MSG_TYPE(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, "create-stream-notify-persist", SCMCreateStreamReq,
-                  SCMCreateStreamRsp)
   // cls heartbeat thread -> mnode write thread: apply/save a CLS response (everything of cls that creates a transaction)
   TD_DEF_MSG_TYPE(TDMT_MND_CLS_APPLY, "cls-apply", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_RELOAD_STREAM, "reload-stream", SMReloadStreamReq, NULL)
@@ -592,6 +588,12 @@
   TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF, "mnode-stream-handoff", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF_UNDO, "mnode-stream-handoff-undo", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_VERIFY_RELOAD_PROBE, "verify-reload-probe", NULL, NULL)
+  // Notification persistence needs its own create-stream type so that a peer which does not know
+  // the feature can never interpret a persistence request as a plain stream creation.
+  // Keep it after VERIFY_RELOAD_PROBE: message numbers are persisted in mnode transaction records, so
+  // it must not shift the types already released in 3.4.4.x.
+  TD_DEF_MSG_TYPE(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, "create-stream-notify-persist", SCMCreateStreamReq,
+                  SCMCreateStreamRsp)
   TD_CLOSE_MSG_SEG(TDMT_MND_EXT_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_XNODE_MSG)  //10 << 8

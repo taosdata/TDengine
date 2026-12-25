@@ -422,7 +422,7 @@ Encrypted files may contain a plaintext identifier header `tdEncrypt` at the beg
 - Encrypted databases from historical versions can be migrated compatibly by specifying `DATA_KEY` and related options, depending on the actual upgrade notes.
 - After storage security is enabled, **do not roll back** to historical versions that do not support storage security.
 - The `v3.3`-era single-key flow such as `CREATE ENCRYPT_KEY` / `taosd -y` is retained only for compatibility understanding. New deployments should use `taosk`.
-- From `v3.5.0.0`, a node synchronizes its keys with dnode 1 on every startup (see [Cluster Key Sync at Startup](#key-sync-at-startup)). During a rolling upgrade, upgrade and restart dnode 1 first. Nodes running an older version do not recognize the new sync message and are not prevented from starting.
+- From `v3.4.5.0`, a node synchronizes its keys with dnode 1 on every startup (see [Cluster Key Sync at Startup](#key-sync-at-startup)). During a rolling upgrade, upgrade and restart dnode 1 first. Nodes running an older version do not recognize the new sync message and are not prevented from starting.
 
 ### 1.13 Encryption Algorithm Management {#encrypt-algorithm-management}
 
@@ -517,7 +517,7 @@ Key points for enabling:
 
 ### 1.17 Cluster Key Sync at Startup {#key-sync-at-startup}
 
-Starting from `v3.5.0.0`, an Enterprise Edition node that loads `taosk` keys synchronizes its keys with the cluster on every startup, before mnode, vnode, or any other module is opened. Previously only `keyVersion` was compared, so nodes that each ran `taosk` separately could end up with different keys under the same version and keep the cluster inconsistent indefinitely.
+Starting from `v3.4.5.0`, an Enterprise Edition node that loads `taosk` keys synchronizes its keys with the cluster on every startup, before mnode, vnode, or any other module is opened. Previously only `keyVersion` was compared, so nodes that each ran `taosk` separately could end up with different keys under the same version and keep the cluster inconsistent indefinitely.
 
 - **The authority is always dnode 1**, the node of `firstEp`. It does not change with mnode leader elections.
 - **Consistency is judged by fingerprint**: a SHA-256 digest over `SVR_KEY`, `DB_KEY`, `CFG_KEY`, `META_KEY`, `DATA_KEY`, the algorithm type, and `keyVersion`. Logs print only the first 8 hexadecimal characters of the fingerprint, never key material.

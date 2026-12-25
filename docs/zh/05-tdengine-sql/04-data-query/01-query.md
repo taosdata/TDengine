@@ -177,7 +177,7 @@ Hints 用于控制单条语句的查询优化。当 Hint 不适用于当前查�
 | `BATCH_SCAN`          | 无 | 采用批量读表方式 | 超级表 `JOIN` 语句 |
 | `NO_BATCH_SCAN`       | 无 | 采用顺序读表方式 | 超级表 `JOIN` 语句 |
 | `SORT_FOR_GROUP`      | 无 | 采用 sort 方式分组，与 `PARTITION_FIRST` 冲突 | `PARTITION BY` 列表含普通列时 |
-| [`PARTITION_FIRST`](#partition_first) | 无 | 先将同一组的记录集中，再计算结果，与 `SORT_FOR_GROUP` 冲突 | 含普通列的 `PARTITION BY`；自 v3.4.3.0 起支持按标签或 `tbname` 分区的状态窗口，自 v3.5.0 起也支持分组键含普通列的简单 `GROUP BY` 和 `PARTITION BY` 聚合。少量组的数据频繁交错时可尝试 |
+| [`PARTITION_FIRST`](#partition_first) | 无 | 先将同一组的记录集中，再计算结果，与 `SORT_FOR_GROUP` 冲突 | 含普通列的 `PARTITION BY`；自 v3.4.3.0 起支持按标签或 `tbname` 分区的状态窗口，自 v3.4.5 起也支持分组键含普通列的简单 `GROUP BY` 和 `PARTITION BY` 聚合。少量组的数据频繁交错时可尝试 |
 | `PARA_TABLES_SORT`    | 无 | 超级表按时间戳排序时不使用临时磁盘空间，仅使用内存；子表多、行长大时可能 OOM | 超级表按时间戳排序时 |
 | `SMALLDATA_TS_SORT`   | 无 | 超级表按时间戳排序时，查询列长度大于等于 256 但行数不多，可提升性能 | 超级表按时间戳排序时 |
 | `SMALLDATA_SCAN_SORT` | 无 | 超级表需要按时间戳有序扫描输出时，用普通表扫描加排序代替表合并扫描；每 vnode 数据量较小时更优。适用于引擎会用表合并扫描产生时间戳有序输出的场景，包括 `ORDER BY ts`，以及会话窗口 `SESSION`、状态窗口 `STATE_WINDOW`（无需显式 `ORDER BY`）；对时间窗口 `INTERVAL`（本身不使用表合并扫描）以及按非时间戳列的 `ORDER BY` 无效 | 小数据量超级表需要时间戳有序时 |
@@ -270,7 +270,7 @@ LIMIT 5;
 
 #### 无窗口分组聚合
 
-自 v3.5.0 起，对单张普通表、子表或超级表执行简单的 `GROUP BY` 或 `PARTITION BY` 聚合时，如果分组键包含普通列，可以使用 `PARTITION_FIRST()` 先集中同组记录，再逐组聚合。普通列可以与标签或 `tbname` 组合。仅按标签、`tbname` 或两者组合分组时，加 Hint 对这类聚合没有影响。
+自 v3.4.5 起，对单张普通表、子表或超级表执行简单的 `GROUP BY` 或 `PARTITION BY` 聚合时，如果分组键包含普通列，可以使用 `PARTITION_FIRST()` 先集中同组记录，再逐组聚合。普通列可以与标签或 `tbname` 组合。仅按标签、`tbname` 或两者组合分组时，加 Hint 对这类聚合没有影响。
 
 查询可以带 `WHERE`，选择列表只能包含分组键和受支持的聚合结果。带 `DISTINCT`、`HAVING`、`ORDER BY`、`LIMIT`、`SLIMIT` 或子查询时，以及同时返回极值所在行的其他列时，这项优化不生效。
 

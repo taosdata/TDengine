@@ -68,7 +68,7 @@ local_time = UTC - offset
 
 ### Windows 支持
 
-从 `v3.5.0` 起，Windows 与 Linux、macOS 一样支持连接级时区，可通过 `SET TIMEZONE` 或 C API 独立设置各连接的时区。Windows 支持 IANA 名称、Windows 标准名称（如 `China Standard Time`，对应 `Asia/Shanghai`）及上述固定偏移格式，按目标时刻应用历史和 DST 规则。
+从 `v3.4.5` 起，Windows 与 Linux、macOS 一样支持连接级时区，可通过 `SET TIMEZONE` 或 C API 独立设置各连接的时区。Windows 支持 IANA 名称、Windows 标准名称（如 `China Standard Time`，对应 `Asia/Shanghai`）及上述固定偏移格式，按目标时刻应用历史和 DST 规则。
 
 Windows 继承的 `TZ` 必须使用支持的时区格式。`EST5EDT,M3.2.0,M11.1.0`、`EST5EDT` 和 `est5edt` 等输入不受支持；新建连接或清除连接级时区设置时遇到这些输入，将返回 `Invalid or unsupported timezone` 错误。清除失败时保留原连接级时区。支持的 IANA 名称及 Windows 系统默认时区仍按目标时刻应用历史和 DST 规则。
 
@@ -582,9 +582,9 @@ FROM information_schema.ins_streams;
 
 ## 版本支持矩阵
 
-下表列出功能的引入版本；Windows 平台的连接级时区、历史和 DST 能力从 `v3.5.0` 起支持，详见 [Windows 支持](#windows-支持)。
+下表列出功能的引入版本；Windows 平台的连接级时区、历史和 DST 能力从 `v3.4.5` 起支持，详见 [Windows 支持](#windows-支持)。
 
-| 功能                                       | `v3.4.2` 之前 | `v3.4.2` | `v3.4.3` | `v3.5.0` |
+| 功能                                       | `v3.4.2` 之前 | `v3.4.2` | `v3.4.3` | `v3.4.5` |
 | ------------------------------------------ | :----------: | :-------: | :--------: | :--------: |
 | `timezone` 配置文件（服务端/客户端）         |      ✅      |    ✅     |    ✅     |    ✅     |
 | `TO_ISO8601` 固定偏移参数                    |      ✅      |    ✅     |    ✅     |    ✅     |
