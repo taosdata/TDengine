@@ -2152,6 +2152,10 @@ int32_t stNewTimestampSorterSetData(SSTriggerNewTimestampSorter *pSorter,
   QUERY_CHECK_CONDITION(!pSorter->inUse, code, lino, _end, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_NULL(pReaderKey, code, lino, _end, TSDB_CODE_INVALID_PARA);
 
+  QUERY_CHECK_CONDITION(pSlice->pSnapshotCache != NULL ||
+                            (pDataBlock != NULL && pSlice->startIdx >= 0 &&
+                             pSlice->endIdx >= pSlice->startIdx && pSlice->endIdx <= pDataBlock->info.rows),
+                        code, lino, _end, TSDB_CODE_INVALID_PARA);
   pSorter->inUse = true;
   pSorter->pDataBlock = pDataBlock;
   pSorter->tsSlotId = tsSlotId;
