@@ -72,8 +72,11 @@ TDengine 的窗口类型大多与主键列相关联，比如事件窗口要根�
 手动重算需要用户手动发起，在需要时可以通过 SQL 启动。
 
 ``` SQL
-RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time];
+RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time]
+  [NOTIFY_OPTIONS(NOTIFY_HISTORY)];
 ```
+
+可在重算命令末尾指定 `NOTIFY_OPTIONS(NOTIFY_HISTORY)`，为本次重算开启历史通知。重算沿用流已有的 WebSocket 地址、事件类型和过滤条件。显式指定时，流必须已经配置通知地址。省略时继承流的 `NOTIFY_HISTORY` 设置。
 
 说明：
 

@@ -208,6 +208,7 @@ typedef struct SSTriggerNotifyWindow {
   int64_t     countWindowIndex;
   bool        forceWinOpen;
   bool        winOpenEmitted;
+  bool        historyOpenConfirmedAtProgress;
   bool        stateZeroPending;
   bool        stateWindowOpen;
   bool        collapsedParent;
@@ -530,6 +531,9 @@ typedef struct SSTriggerHistoryGroup {
   bool               pendingWinOpen;            // for event window trigger and state window trigger
   SSTriggerCalcParam pendingWinParam;           // for event window trigger and state window trigger
   bool               calcChecked;                // current history step already checked for this group
+  bool               inputPastNotifyProgress;
+  bool               pendingOpenConfirmedAtProgress;
+  bool               suppressNextOpenWindow;
   HeapNode           heapNode;
   bool               inMaxDelayHeap;
 
@@ -1188,6 +1192,7 @@ typedef struct {
 } STimeAlignPrefixProbe;
 
 typedef struct SSTriggerHistoryContext {
+  bool                         forceNotifyHistory;
   struct SAlignedFutureRepair *alignedFuture;
   uint64_t                     alignedRepairId;
   TSKEY                        alignedInputFloor;
@@ -1405,6 +1410,7 @@ typedef struct SSTriggerRecalcRequest {
   STimeWindow                  startupStarts;
   STimeWindow                  startupPrev;
   SArray                      *pStartupLimits;
+  bool                       notifyHistory;
   bool                       openWindowRepair;
   bool                       stateWindowPreview;
   int32_t                    statePreviewVgId;

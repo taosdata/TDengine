@@ -22,6 +22,40 @@
 #include "taoserror.h"
 #include "tunit.h"
 
+int32_t tEncodeStreamRecalcNotifyOptions(SEncoder *pEncoder, const SArray *pRequests) {
+  int32_t count = taosArrayGetSize(pRequests);
+  bool hasOptions = false;
+  for (int32_t i = 0; i < count; ++i) {
+    const SStreamRecalcPersistReq *pReq = taosArrayGet(pRequests, i);
+    if (pReq->notifyHistory) {
+      hasOptions = true;
+      break;
+    }
+  }
+  if (!hasOptions) return TSDB_CODE_SUCCESS;
+
+  for (int32_t i = 0; i < count; ++i) {
+    const SStreamRecalcPersistReq *pReq = taosArrayGet(pRequests, i);
+    TAOS_CHECK_RETURN(tEncodeI8(pEncoder, pReq->notifyHistory));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tDecodeStreamRecalcNotifyOptions(SDecoder *pDecoder, SArray *pRequests) {
+  if (tDecodeIsEnd(pDecoder)) return TSDB_CODE_SUCCESS;
+
+  int32_t count = taosArrayGetSize(pRequests);
+  if (count == 0 || (uint32_t)count > TD_CODER_REMAIN_CAPACITY(pDecoder)) return TSDB_CODE_INVALID_MSG;
+  for (int32_t i = 0; i < count; ++i) {
+    SStreamRecalcPersistReq *pReq = taosArrayGet(pRequests, i);
+    int8_t notifyHistory = 0;
+    TAOS_CHECK_RETURN(tDecodeI8(pDecoder, &notifyHistory));
+    if (notifyHistory != 0 && notifyHistory != 1) return TSDB_CODE_INVALID_MSG;
+    pReq->notifyHistory = notifyHistory;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t tEncodeSStreamObj(SEncoder *pEncoder, const SStreamObj *pObj, bool lifecycleOnly) {
   TAOS_CHECK_RETURN(tStartEncodeStreamDefinition(pEncoder, pObj->pCreate));
 
@@ -67,6 +101,7 @@ int32_t tEncodeSStreamObj(SEncoder *pEncoder, const SStreamObj *pObj, bool lifec
   TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pObj->reloadCheckpointVersion));
   // Older mnodes skip this frame extension and apply ordinary START/STOP as a full update.
   TAOS_CHECK_RETURN(tEncodeBool(pEncoder, lifecycleOnly));
+  TAOS_CHECK_RETURN(tEncodeStreamRecalcNotifyOptions(pEncoder, pObj->pIncompleteRecalcs));
 
   tEndEncode(pEncoder);
   return pEncoder->pos;
@@ -160,6 +195,7 @@ int32_t tDecodeSStreamObj(SDecoder *pDecoder, SStreamObj *pObj, int32_t sver) {
       pObj->sdbRawUpdateKind = MND_STREAM_RAW_UPDATE_LIFECYCLE;
     }
   }
+  TAOS_CHECK_EXIT(tDecodeStreamRecalcNotifyOptions(pDecoder, pObj->pIncompleteRecalcs));
 
 _exit:
 

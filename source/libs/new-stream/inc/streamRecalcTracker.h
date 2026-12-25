@@ -121,6 +121,7 @@ int32_t stRecalcTrackerPrepareNoDataGroups(SStreamRecalcTracker *pTracker, int64
 int32_t stRecalcTrackerCommitNoDataGroups(SStreamRecalcTracker *pTracker, const SStreamRecalcNoDataGroups *pGroups);
 void    stRecalcTrackerDestroyNoDataGroups(SStreamRecalcNoDataGroups **ppGroups);
 int32_t stRecalcAttemptCreate(size_t contributorCapacity, SStreamRecalcAttemptState **ppAttempt);
+void    stRecalcAttemptLimitProgressToScan(SStreamRecalcAttemptState *pAttempt);
 void    stRecalcAttemptDestroy(SStreamRecalcAttemptState **ppAttempt);
 /*
  * Tracker calls are internally serialized; the tracker owner must prevent
