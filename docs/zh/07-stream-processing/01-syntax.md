@@ -187,7 +187,7 @@ INTERVAL(interval_val[, interval_offset][, col1[, ...]]) [SLIDING(sliding_val)]
 
 #### 按列选择触发数据源
 
-自 `v3.5.0.0` 起，创建流时可在 `INTERVAL` 或独立的 `SLIDING` 中指定一个或多个虚拟数据列，例如 `INTERVAL(1h, 10m, current, voltage) SLIDING(5m)` 或 `SLIDING(5m, current)`。省略列清单时沿用原有触发规则。
+自 `v3.4.5.0` 起，创建流时可在 `INTERVAL` 或独立的 `SLIDING` 中指定一个或多个虚拟数据列，例如 `INTERVAL(1h, 10m, current, voltage) SLIDING(5m)` 或 `SLIDING(5m, current)`。省略列清单时沿用原有触发规则。
 
 - 触发表必须是虚拟超级表，并使用 `PARTITION BY tbname`。列名须为该表的普通数据列，主时间戳列、标签和表达式均不可用。嵌套窗口和外部数据源不支持该列参数。
 - 每个虚拟子表根据所选列的引用确定驱动表。多列引用同一实体表时，该表的写入只参与一次触发判断。驱动表只更新其他列，或将所选列写为 `NULL` 时，该次写入仍参与触发判断。

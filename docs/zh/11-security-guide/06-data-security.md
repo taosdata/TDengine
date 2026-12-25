@@ -418,7 +418,7 @@ ALTER SYSTEM SET KEY_EXPIRATION 90 DAYS STRATEGY 'ALARM';
 - 历史版本加密数据库可通过指定 `DATA_KEY` 等方式兼容迁入（以实际升级说明为准）。
 - 启用存储安全后，**不能回退**到不支持存储安全的历史版本。
 - `v3.3` 时代的 `CREATE ENCRYPT_KEY` / `taosd -y` 等单密钥流程仅作兼容理解；新部署请使用 `taosk`。
-- `v3.5.0.0` 起，节点每次启动都会与 dnode 1 同步密钥（见 [集群密钥启动同步](#key-sync-at-startup)）。滚动升级请先升级并重启 dnode 1；旧版本节点不认识新的同步消息，不会因此无法启动。
+- `v3.4.5.0` 起，节点每次启动都会与 dnode 1 同步密钥（见 [集群密钥启动同步](#key-sync-at-startup)）。滚动升级请先升级并重启 dnode 1；旧版本节点不认识新的同步消息，不会因此无法启动。
 
 ### 1.13 加密算法管理 {#encrypt-algorithm-management}
 
@@ -513,7 +513,7 @@ SELECT name, `encrypt_algorithm` FROM information_schema.ins_databases;
 
 ### 1.17 集群密钥启动同步 {#key-sync-at-startup}
 
-`v3.5.0.0` 起，企业版 `taosk` 节点每次启动都会在打开 mnode、vnode 等模块之前，与集群同步一次密钥。此前只比较 `keyVersion`，各节点分别执行 `taosk` 生成密钥时版本号可能相同而密钥内容不同，集群会长期处于密钥不一致状态。
+`v3.4.5.0` 起，企业版 `taosk` 节点每次启动都会在打开 mnode、vnode 等模块之前，与集群同步一次密钥。此前只比较 `keyVersion`，各节点分别执行 `taosk` 生成密钥时版本号可能相同而密钥内容不同，集群会长期处于密钥不一致状态。
 
 - **权威源固定为 dnode 1**（`firstEp` 所在节点），不随 mnode leader 变化。
 - **按指纹判断一致**：对 `SVR_KEY`、`DB_KEY`、`CFG_KEY`、`META_KEY`、`DATA_KEY`、算法类型和 `keyVersion` 计算 SHA-256 摘要，启动时比较摘要而不是版本号。日志中只打印指纹前 8 位十六进制，不输出密钥内容。
