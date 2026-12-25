@@ -75,7 +75,7 @@ stream_option: {WATERMARK(duration_time) | EXPIRED_TIME(exp_time) | IGNORE_DISOR
 config_item: {timezone = timezone_name | firstDayOfWeek = first_day_of_week}
 
 notification_definition:
-    NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])]
+    NOTIFY([url [, ...]]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])] [NOTIFY_PERSIST('db_name')]
 
 notify_option: NOTIFY_HISTORY
 
@@ -87,6 +87,8 @@ event_type: {WINDOW_OPEN | WINDOW_CLOSE | IDLE | RESUME}
 tag_definition:
     tag_name type_name AS expr
 ```
+
+使用空 URL 列表 `NOTIFY()` 时，必须指定 `NOTIFY_PERSIST('db_name')`。
 
 从 `v3.4.3` 起，创建流时会把时区和一周起始日写入流定义；`PERIOD`、`SLIDING`、`INTERVAL` 对日、周、月、季、年的支持范围也有扩展。详见 [时区与自然时间单位](../05-tdengine-sql/10-time/01-timezone.md#流式计算时间配置)。
 
@@ -185,7 +187,7 @@ INTERVAL(interval_val[, interval_offset][, col1[, ...]]) [SLIDING(sliding_val)]
 
 #### 按列选择触发数据源
 
-自 `v3.5.0.0` 起，创建流时可在 `INTERVAL` 或独立的 `SLIDING` 中指定一个或多个虚拟数据列，例如 `INTERVAL(1h, 10m, current, voltage) SLIDING(5m)` 或 `SLIDING(5m, current)`。省略列清单时沿用原有触发规则。
+自 `v3.4.5.0` 起，创建流时可在 `INTERVAL` 或独立的 `SLIDING` 中指定一个或多个虚拟数据列，例如 `INTERVAL(1h, 10m, current, voltage) SLIDING(5m)` 或 `SLIDING(5m, current)`。省略列清单时沿用原有触发规则。
 
 - 触发表必须是虚拟超级表，并使用 `PARTITION BY tbname`。列名须为该表的普通数据列，主时间戳列、标签和表达式均不可用。嵌套窗口和外部数据源不支持该列参数。
 - 每个虚拟子表根据所选列的引用确定驱动表。多列引用同一实体表时，该表的写入只参与一次触发判断。驱动表只更新其他列，或将所选列写为 `NULL` 时，该次写入仍参与触发判断。
@@ -690,7 +692,8 @@ tag_definition:
 
 计算任务是流在事件触发后执行的计算动作，可以是常用的查询语句（不支持表函数 `TABLE(...)`），既可以对触发表进行计算，也可以对其他库表进行计算。计算任务的灵活度很高，需在建流前进行合理的设计。注意事项如下：
 
-- **查询输出的第一列将作为输出表的主键列**：要求查询输出的第一列为合法的主键数值（Timestamp），如果列类型不符建流时会报错，如果运算过程中出现 NULL 值则对应的计算结果会被丢弃处理。
+- **输出表的主键时间戳**为计算查询的第一列。该列必须是 `TIMESTAMP`，且结果精度必须与输出库一致。自动建表和写入已有表都遵循此规则。精度不同会导致建流失败，运行时第一列为 `NULL` 的结果行会被丢弃。例如，微秒触发表的事件窗口以 `_twstart` 作为第一列时，输出库也必须为微秒精度。
+- **其他时间戳列**按计算结果的整数值原样写入。读取时按输出库精度解释，单位不同会改变所表示的时刻。需要保留实际时刻时，请使用与输出库同精度的时间表达式。示例见[从查询结果写入](../05-tdengine-sql/03-data-write/01-insert.md#从查询结果写入)。
 - **每个触发分组的计算结果会写入到该分组的同一个输出表（子表或普通表）**：JOIN 或分组查询可能在同一时间戳产生多行；默认仅以第一列时间戳作为主键，同一输出表中相同时间戳的结果会覆盖。需要保留这些结果时，应将输出表第二列声明为 `COMPOSITE KEY`，并确保时间戳与第二列的组合对每条结果唯一。
 - **计算任务不支持表函数**：不能在计算任务的 `FROM` 子句中使用 `TABLE(...)` 表函数。
 
@@ -706,7 +709,9 @@ CREATE STREAM phase_marker STATE_WINDOW(phase) FROM src
 
 #### 占位符
 
-计算时可能需要使用触发时的关联信息，这些信息在 SQL 语句中以占位符的形式出现，在每次计算时会被作为常量替换到 SQL 语句中。包括：
+计算时可能需要使用触发时的关联信息，这些信息在 SQL 语句中以占位符的形式出现，在每次计算时会被作为常量替换到 SQL 语句中。
+
+事件时间占位符（如 `_twstart`、`_twend` 和 `_tcurrent_ts`）及窗口时长 `_twduration` 使用触发表的时间精度。虚拟表触发时使用虚拟表所在库的精度。计算查询引用其他精度的表不会改变这些单位。
 
 | 触发方式 | 占位符            | 含义与说明                        |
 | ------- | -----------------| --------------------------------- |
@@ -805,13 +810,15 @@ STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai', firstDayOfWeek = 1))
 [notification_definition]
 
 notification_definition:
-  NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])]
+  NOTIFY([url [, ...]]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])] [NOTIFY_PERSIST('db_name')]
 
 event_types:
   event_type [|event_type]
 
 event_type: {WINDOW_OPEN | WINDOW_CLOSE | IDLE | RESUME}
 ```
+
+使用空 URL 列表 `NOTIFY()` 时，必须指定 `NOTIFY_PERSIST('db_name')`。
 
 详细说明如下：
 
@@ -826,6 +833,7 @@ event_type: {WINDOW_OPEN | WINDOW_CLOSE | IDLE | RESUME}
 - [NOTIFY_OPTIONS(notify_option[|notify_option])]：可选，指定通知选项用于控制通知行为。当前语法仅支持：
   - NOTIFY_HISTORY：指定计算历史数据时是否发送通知，未指定时默认不发送。历史事件窗口重算后可能再次发送 `WINDOW_CLOSE`，沿用同一 `triggerId` 并更新 `windowEnd`。订阅者如需窗口的最终边界，应按该 ID 更新已保存的结束时间。
   - 说明：`ON_FAILURE_PAUSE` 暂不支持，参见 [运维与限制](./02-instructions.md#规则和限制)。
+- [NOTIFY_PERSIST('db_name')]：可选，将符合条件的通知事件持久化到数据库 `db_name` 的固定通知表中，使通知可事后查询。`db_name` 必填，须为已存在的数据库；通知时间戳使用目标库自身的精度（`ms`、`us` 或 `ns`）。开启持久化时允许空 URL 列表（纯落库，不建立 WebSocket 连接）。未开启持久化时既有通知行为不变。详见 [通知持久化](#通知持久化)。
 
 通知地址支持 `ws://` 和 `wss://`。使用 `wss://` 时，服务端证书必须有效、受信任，且与 URL 中的主机名匹配。使用 IP 地址连接时，证书的主题备用名称（SAN）必须包含该 IP 地址。证书校验不影响普通 `ws://` 连接。
 
@@ -1065,9 +1073,25 @@ event_type: {WINDOW_OPEN | WINDOW_CLOSE | IDLE | RESUME}
 
 同一分组的一次空闲周期内，IDLE 与对应的 RESUME 事件具有相同的 `triggerId`，便于外部系统关联两个事件。
 
+#### 通知持久化
+
+`NOTIFY_PERSIST('db_name')` 将事件通知持久化到通知库，使通知可以事后用 SQL 查询，不依赖接收端在线。
+
+- 目标库 `db_name` 在创建流时必须存在；建流不会自动建库或修改库参数，通知时间戳会按目标库自身的 `ms`、`us` 或 `ns` 精度写入。目标库不存在或建流用户无目标库 `USE` 权限时建流失败。
+- 纯落库：`NOTIFY()` 空 URL 列表配合 `NOTIFY_PERSIST` 只保存通知、不建立 WebSocket 连接。仅 `NOTIFY('')`（空字符串 URL）非法，不是纯落库写法。未开启持久化时既有通知行为不变。
+- 每个流在通知库中对应一张固定命名的子表，超级表固定为 `stream_notifications`；不能自定义表名或运行期修改表结构。
+- 通知表结构固定：列为 `ts`（`TIMESTAMP`）、`messageId`（`VARCHAR(36)`，复合主键）、`msg`（`BINARY(32768)`）；tag 为 `stream_name`、`stream_id`。`msg` 保存与 WebSocket 推送 `streams[]` 元素等价的内容，外层不重复 `messageId`、`timestamp`、`streams[]`。
+- `ts` 取落库批次第一次提交前的节点墙钟，并按目标库的 `ms`、`us` 或 `ns` 精度写入，允许重复、回退与迟到；同一批多行可用相同 `ts`，由不同 `messageId` 区分，不存在服务端提交水位。
+- 单行完整 JSON 的 UTF-8 编码不超过 32768 字节（含 `streamName`、键名、转义、引号、数组括号与逗号）；超过时按事件边界拆行。单个事件连同最小封装仍超限时丢弃该事件的落库副本，记 `notify event too large to persist`，其他事件与既有推送继续。
+- 持久化不要求存在结果表：无 `AS` 的只通知流、带 `AS` 与 `CALC_NOTIFY_ONLY` 的只保存通知结果的流，以及带 `INTO` 的常规流均支持。
+- 落库失败不暂停流；WebSocket 推送成功不代表通知已落库，接收方收到提醒后立即查询为空不能判定丢失。查询与补读见 [最佳实践](./03-best-practices.md#通知持久化)。
+- 使用 `NOTIFY_PERSIST` 的流不支持 `RELOAD STREAM` 和 `RELOAD STREAMS IN`。详见 [重载流计算计划](#重载流计算计划)。
+
 ## 预览流的输出列
 
 在完整的 `CREATE STREAM` 语句前加上 `DESCRIBE`，可以在建流前查看计算查询的输出列。预览仅读取编译所需的元数据，按当前用户的权限校验流定义，并检查已有目标表的兼容性。编译失败时会返回与实际建流相同的编译错误。要创建流、处理数据和发送配置的通知，请单独执行 `CREATE STREAM`。
+
+使用 `NOTIFY_PERSIST` 时，预览会校验通知库名的格式。执行 `CREATE STREAM` 时，服务端才检查通知库是否存在以及当前用户是否有该库的 `USE` 权限。
 
 对于 `FILE(...)` 数据源，预览根据声明的列结构推导输出列，最多可声明 4096 列。执行 `CREATE STREAM` 时才会打开 CSV 文件并校验数据行。
 
@@ -1096,6 +1120,14 @@ AS SELECT _twstart AS window_start, COUNT(*) AS sample_count FROM %%trows;
 | `is_timestamp` | BOOL | 该列的类型为 `TIMESTAMP` 时为 `true`，适用于任意位置的输出列。 |
 
 预览可使用已有流名。即使指定 `IF NOT EXISTS`，也会完整校验当前提交的定义。
+
+## 已绑定输出子表的过期结果
+
+对于在当前 Runner 中完成绑定的输出子表，流写入可跳过早于结果库 `KEEP` 下界的结果行，继续写入同批次的有效行；全部结果行过期时，该次提交可以成功完成而不写入数据。通过 `NODELAY_CREATE_SUBTABLE` 预建并完成绑定后，首个数据批次也适用。等于下界的行保留，服务端日志记录本次跳过行数、保留行数、目标表 UID 和下界。
+
+此行为仅适用于单副本且没有学习副本的结果分片、触发窗口、结果列和结果库三者时间精度一致的行格式输出，以及流自动生成输出超级表后的完整列写入。只有目标子表 UID、所属超级表及当前结构版本均可确认，且分片没有待处理元数据事务时，才启用过滤。使用已有输出表的显式列映射、普通结果表、首次自动建表、Runner 重启后的首次绑定、条件准入写入及含接收时间隐藏列的结果表均沿用原写入行为；这些情况下，过期行仍可能使整批写入失败。
+
+过滤不会裁剪历史回填、自动重算或手动重算的扫描范围，也不会跳过表结构错误、损坏的行、重复主键或超出时间戳上限的行。过滤依据写入接收时结果分片的实际配置；随后时间推进、配置变更或并发 DDL 导致的写入错误仍由原写入路径处理。不支持混合版本部署，启用该行为前应统一升级相关节点。
 
 ## 删除流式计算
 
@@ -1183,9 +1215,11 @@ RELOAD STREAMS IN db_name;
 
 重载保留流 ID、结果表、子表名、水位和检查点进度，不重复执行已完成的 `FILL_HISTORY`。新计划的计算结果可能与旧计划不同。若历史计算尚未完成或无法确认恢复进度，请先让原流完成历史计算并生成可用的检查点。
 
-重载前请升级客户端、全部 mnode，以及可承载该流触发器的主 sNode 和配对 sNode。滚动升级期间，如果 sNode 承载流，也应在全部 mnode 升级后再执行 `DROP SNODE`。如果运行流的旧触发器位于配置的主、副 sNode 之外，系统会在停止旧触发器前将交接检查点同步到主、副节点并核对内容；若复制或校验失败，旧流继续运行。后续重载不会将部分复制成功的临时副本用于恢复。触发器启动时必须能读取包含可恢复进度的检查点，其版本至少应达到 `RELOAD` 时确认的版本。`PERIOD` 触发器按时钟调度，启动时跳过检查点恢复，因此使用该触发器的流不支持重载。
+重载前请升级客户端、全部 mnode，以及可承载该流触发器的主 sNode 和配对 sNode。滚动升级期间，如果 sNode 承载流，也应在全部 mnode 升级后再执行 `DROP SNODE`。如果运行流的旧触发器位于配置的主、副 sNode 之外，系统会在停止旧触发器前将交接检查点同步到主、副节点并核对内容；若复制或校验失败，旧流继续运行。后续重载不会将部分复制成功的临时副本用于恢复。触发器启动时必须能读取包含可恢复进度的检查点，其版本至少应达到 `RELOAD` 时确认的版本。`PERIOD` 触发器按时钟调度，启动时跳过检查点恢复，因此使用该触发器的流不支持重载。使用 `NOTIFY_PERSIST` 的流也不支持重载。单条重载返回错误 `NOTIFY_PERSIST streams cannot be reloaded`，旧计划保持不变。按库重载仍会受理批次，该流在 mnode 日志中记为失败。
 
 如果流由外部表触发，重载会先核对数据源名称、类型、主机和端口，以及远端库名、模式名、表名和时间戳列，再复用检查点。对于 InfluxDB，重载还会核对数据源配置的 InfluxDB 版本（1.8 或 3）和显式配置的 1.8 保留策略。如果使用远端数据库的默认保留策略，重载无法判断该默认策略是否已经改变。
+
+重载时，计算结果首列的时间精度必须与输出库一致，否则重新编译失败，原计划保留。重载不会改写历史数据。如果原计划对其他时间戳列做过单位换算，请先核对这些列的精度，避免同一列混入不同单位的数据。
 
 重载会校验输出表名和原有写入列的映射。如果流定义保存了输出表 UID，当前表的 UID 也必须匹配。对于未保存普通输出表 UID 的旧流，以及在建流后自动创建普通输出表的流，首次成功重载会保存当前表的 UID。在此之前，如果普通表被删除后以同名重建，且写入列映射一致，重载可能通过校验。
 

@@ -65,6 +65,7 @@ typedef struct SDynResolvedColRef {
   int32_t  leafVgId;
   col_id_t leafColId;
   int32_t  leafRversion;
+  int8_t   hostPrecision;
 } SDynResolvedColRef;
 
 struct SDynVtbRefResolveCtx {
@@ -80,6 +81,7 @@ struct SDynVtbRefResolveCtx {
 
 typedef struct SDynRefKey {
   char colRef[DYN_COL_REF_NAME_LEN];
+  bool isTag;
   const char* virtualColName;  // borrowed from the root metadata or scan plan during aligned stream resolution
 } SDynRefKey;
 
@@ -141,6 +143,8 @@ enum {
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
 static int32_t getDbVgInfo(SOperatorInfo* pOperator, SName* name, SDBVgInfo** dbVgInfo);
+static int32_t getDbPrecision(SOperatorInfo* pOperator, const char* dbName,
+                              uint8_t* pPrecision);
 static int32_t getVgId(SDBVgInfo* dbInfo, char* dbFName, int32_t* vgId, char* tbName);
 static int32_t parseColRefNameView(const char* colRef, SColRefNameView* pView);
 static int8_t  dynColRefSourceType(const SArray* pColumns, int32_t row, const char* colRef);
@@ -242,6 +246,10 @@ static void destroyStbJoinDynCtrlInfo(SStbJoinDynCtrlInfo* pStbJoin) {
   }
 
   destroyStbJoinTableList(pStbJoin->ctx.prev.pListHead);
+  if (pStbJoin->pEmptyCountBlock) {
+    blockDataDestroy(pStbJoin->pEmptyCountBlock);
+    pStbJoin->pEmptyCountBlock = NULL;
+  }
 }
 
 void destroyColRefInfo(void *info) {
@@ -789,7 +797,11 @@ static int32_t buildExchangeOperatorBasicParam(SExchangeOperatorBasicParam* pBas
   pBasic->tableSeq = tableSeq;
   pBasic->type = exchangeType;
   pBasic->isNewParam = isNewParam;
+  pBasic->outputShardId = -1;
 
+  // Runtime-deployed stream readers use legacy fetches, not parallel shards.
+  // The containing param may come from malloc or reused batch storage.
+  pBasic->newDeployedSrc = (SDownstreamSourceNode){0};
   if (pDownstreamSourceNode) {
     pBasic->isNewDeployed = true;
     pBasic->newDeployedSrc.type = QUERY_NODE_DOWNSTREAM_SOURCE;
@@ -801,7 +813,6 @@ static int32_t buildExchangeOperatorBasicParam(SExchangeOperatorBasicParam* pBas
     memcpy(&pBasic->newDeployedSrc.addr.epSet, &pDownstreamSourceNode->addr.epSet, sizeof(SEpSet));
   } else {
     pBasic->isNewDeployed = false;
-    pBasic->newDeployedSrc = (SDownstreamSourceNode){0};
   }
 
   if (pUidList) {
@@ -847,6 +858,16 @@ _return:
   return code;
 }
 
+#if defined(BUILD_TEST)
+int32_t dynQueryTestBuildStreamExchangeParam(
+    SExchangeOperatorBasicParam* pBasic, SDownstreamSourceNode* pSource) {
+  return buildExchangeOperatorBasicParam(
+      pBasic, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, EX_SRC_TYPE_VSTB_SCAN,
+      pSource ? pSource->addr.nodeId : 0, 0, NULL, NULL, NULL, NULL, NULL,
+      (STimeWindow){0}, pSource, false, true, pSource != NULL);
+}
+#endif
+
 static int32_t buildExchangeOperatorParamImpl(SOperatorParam** ppRes, int32_t downstreamIdx, ENodeType srcOpType,
                                               EExchangeSourceType exchangeType, int32_t vgId, uint64_t groupId,
                                               SArray* pUidList, SOrgTbInfo* pOrgTbInfo, SArray* pTagList,
@@ -889,7 +910,8 @@ _return:
   return code;
 }
 
-static int32_t buildExchangeOperatorParam(SOperatorParam** ppRes, int32_t downstreamIdx, const int32_t* pVgId, int64_t* pUid) {
+static int32_t buildExchangeOperatorParam(SOperatorParam** ppRes, int32_t downstreamIdx, const int32_t* pVgId,
+                                          int64_t* pUid, int32_t paraShardId) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
 
@@ -901,6 +923,10 @@ static int32_t buildExchangeOperatorParam(SOperatorParam** ppRes, int32_t downst
   code = buildExchangeOperatorParamImpl(ppRes, downstreamIdx, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, EX_SRC_TYPE_STB_JOIN_SCAN,
                                         *pVgId, 0, pUidList, NULL, NULL, NULL, (STimeWindow){0}, NULL, true, false, false, false);
   QUERY_CHECK_CODE(code, lino, _return);
+  if (paraShardId >= 0 && NULL != *ppRes && NULL != (*ppRes)->value) {
+    /* A parallel DQC consumer reads its own execution shard of the scan. */
+    ((SExchangeOperatorParam*)(*ppRes)->value)->basic.outputShardId = paraShardId;
+  }
 
 _return:
   if (code) {
@@ -1573,7 +1599,8 @@ _return:
   return code;
 }
 
-static int32_t buildBatchExchangeOperatorParam(SOperatorParam** ppRes, int32_t downstreamIdx, SSHashObj* pVg) {
+static int32_t buildBatchExchangeOperatorParam(SOperatorParam** ppRes, int32_t downstreamIdx, SSHashObj* pVg,
+                                               int32_t paraShardId) {
   int32_t                       code = TSDB_CODE_SUCCESS;
   int32_t                       line = 0;
   SOperatorParam*               pParam = NULL;
@@ -1608,6 +1635,11 @@ static int32_t buildBatchExchangeOperatorParam(SOperatorParam** ppRes, int32_t d
                                            pUidList, NULL, NULL, NULL, NULL,
                                            (STimeWindow){0}, NULL, false, false, false);
     QUERY_CHECK_CODE(code, line, _return);
+
+    if (paraShardId >= 0) {
+      /* A parallel DQC consumer reads its own execution shard of the scan. */
+      basic.outputShardId = paraShardId;
+    }
 
     QRY_ERR_RET(tSimpleHashPut(pExc->pBatchs, pVgId, sizeof(*pVgId), &basic, sizeof(basic)));
 
@@ -1876,9 +1908,9 @@ static int32_t buildSeqStbJoinOperatorParam(SDynQueryCtrlOperatorInfo* pInfo, SS
   
   if (pInfo->stbJoin.basic.batchFetch) {
     if (pPrev->leftHash) {
-      code = pInfo->stbJoin.basic.srcScan[0] ? buildBatchTableScanOperatorParam(&pSrcParam0, 0, pPrev->leftHash) : buildBatchExchangeOperatorParam(&pSrcParam0, 0, pPrev->leftHash);
+      code = pInfo->stbJoin.basic.srcScan[0] ? buildBatchTableScanOperatorParam(&pSrcParam0, 0, pPrev->leftHash) : buildBatchExchangeOperatorParam(&pSrcParam0, 0, pPrev->leftHash, pInfo->paraShardId);
       if (TSDB_CODE_SUCCESS == code) {
-        code = pInfo->stbJoin.basic.srcScan[1] ? buildBatchTableScanOperatorParam(&pSrcParam1, 1, pPrev->rightHash) : buildBatchExchangeOperatorParam(&pSrcParam1, 1, pPrev->rightHash);
+        code = pInfo->stbJoin.basic.srcScan[1] ? buildBatchTableScanOperatorParam(&pSrcParam1, 1, pPrev->rightHash) : buildBatchExchangeOperatorParam(&pSrcParam1, 1, pPrev->rightHash, pInfo->paraShardId);
       }
       if (TSDB_CODE_SUCCESS == code) {
         tSimpleHashCleanup(pPrev->leftHash);
@@ -1888,9 +1920,9 @@ static int32_t buildSeqStbJoinOperatorParam(SDynQueryCtrlOperatorInfo* pInfo, SS
       }
     }
   } else {
-    code = pInfo->stbJoin.basic.srcScan[0] ? buildSingleTableScanOperatorParam(&pSrcParam0, 0, leftVg, leftUid) : buildExchangeOperatorParam(&pSrcParam0, 0, leftVg, leftUid);
+    code = pInfo->stbJoin.basic.srcScan[0] ? buildSingleTableScanOperatorParam(&pSrcParam0, 0, leftVg, leftUid) : buildExchangeOperatorParam(&pSrcParam0, 0, leftVg, leftUid, pInfo->paraShardId);
     if (TSDB_CODE_SUCCESS == code) {
-      code = pInfo->stbJoin.basic.srcScan[1] ? buildSingleTableScanOperatorParam(&pSrcParam1, 1, rightVg, rightUid) : buildExchangeOperatorParam(&pSrcParam1, 1, rightVg, rightUid);
+      code = pInfo->stbJoin.basic.srcScan[1] ? buildSingleTableScanOperatorParam(&pSrcParam1, 1, rightVg, rightUid) : buildExchangeOperatorParam(&pSrcParam1, 1, rightVg, rightUid, pInfo->paraShardId);
     }
   }
 
@@ -2172,8 +2204,8 @@ bool colNeedScan(SOperatorInfo* pOperator, col_id_t colId) {
   return pInfo->vtbScan.scanAllCols || vtbReadColumn(&pInfo->vtbScan, colId);
 }
 
-static int32_t buildExternalWindowOperatorParam(uint16_t downstreamType, SOperatorParam** ppRes, SArray* pWins,
-                                                int32_t idx) {
+static int32_t buildExternalWindowOperatorParam(uint16_t extWinOpType, uint16_t downstreamType,
+                                                SOperatorParam** ppRes, SArray* pWins, int32_t idx) {
   int32_t                       code = TSDB_CODE_SUCCESS;
   int32_t                       lino = 0;
   SExternalWindowOperatorParam* pExtWinOp = NULL;
@@ -2207,7 +2239,7 @@ static int32_t buildExternalWindowOperatorParam(uint16_t downstreamType, SOperat
   }
   QUERY_CHECK_NULL(taosArrayPush((*ppRes)->pChildren, &pDownstreamParam), code, lino, _return, terrno)
 
-  (*ppRes)->opType = QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW;
+  (*ppRes)->opType = extWinOpType;
   (*ppRes)->downstreamIdx = idx;
   (*ppRes)->value = pExtWinOp;
   (*ppRes)->reUse = false;
@@ -2262,7 +2294,8 @@ static int32_t buildMergeOperatorParam(SOperatorInfo* pMergeOpInfo, SOperatorPar
     QUERY_CHECK_NULL(pExtWinOp, code, lino, _return, TSDB_CODE_INVALID_PARA)
     QUERY_CHECK_CONDITION(1 == pExtWinOp->numOfDownstream, code, lino, _return, TSDB_CODE_INVALID_PARA)
     QUERY_CHECK_NULL(pExtWinOp->pDownstream[0], code, lino, _return, TSDB_CODE_INVALID_PARA)
-    code = buildExternalWindowOperatorParam(pExtWinOp->pDownstream[0]->operatorType, &pExternalWinParam, pWins, i);
+    code = buildExternalWindowOperatorParam(pExtWinOp->operatorType, pExtWinOp->pDownstream[0]->operatorType,
+                                            &pExternalWinParam, pWins, i);
     QUERY_CHECK_CODE(code, lino, _return);
     QUERY_CHECK_NULL(taosArrayPush((*ppRes)->pChildren, &pExternalWinParam), code, lino, _return, terrno)
   }
@@ -3140,6 +3173,119 @@ static int32_t seqStableJoinComposeRes(SStbJoinDynCtrlInfo* pStbJoin, SSDataBloc
   return TSDB_CODE_SUCCESS;
 }
 
+/*
+ * Materialise the output-desc slots a virtual-table block does not carry yet.
+ *
+ * The parent of this operator may have reserved extra slots on this node's output descriptor
+ * (a hash join adds one for a computed key expression).  Blocks coming up from the virtual scan
+ * carry only the slots their own (remote) subplan emits, so the reserved slot is missing and the
+ * parent's expression evaluation would read past the block's columns.  Append those slots as
+ * empty columns here, exactly as the stable-join composition does; the parent fills them.
+ */
+static int32_t dynQueryCtrlEnsureOutputCols(SOperatorInfo* pOperator, SSDataBlock* pBlock) {
+  if (pBlock == NULL || pBlock->pDataBlock == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SPhysiNode* pPhy = (SPhysiNode*)pOperator->pPhyNode;
+  if (pPhy == NULL || pPhy->pOutputDataBlockDesc == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SDataBlockDescNode* pDesc = pPhy->pOutputDataBlockDesc;
+  int32_t             have = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
+  int32_t             need = (int32_t)LIST_LENGTH(pDesc->pSlots);
+  if (have >= need) {
+    return TSDB_CODE_SUCCESS;
+  }
+  pBlock->info.id.blockId = pDesc->dataBlockId;
+  int32_t    capacity = TMAX(pBlock->info.capacity, pBlock->info.rows);
+  SListCell* pSlotCell = nodesListGetCell(pDesc->pSlots, have);
+  for (int32_t i = have; i < need; ++i, pSlotCell = (NULL != pSlotCell ? pSlotCell->pNext : NULL)) {
+    SSlotDescNode* pSlot = (SSlotDescNode*)(NULL != pSlotCell ? pSlotCell->pNode : NULL);
+    if (pSlot == NULL) {
+      qError("%s: output desc slot is NULL, index:%d", __func__, i);
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    SColumnInfoData colInfo = createColumnInfoData(pSlot->dataType.type, pSlot->dataType.bytes, pSlot->slotId);
+    colInfo.info.precision = pSlot->dataType.precision;
+    colInfo.info.scale = pSlot->dataType.scale;
+    int32_t code = colInfoDataEnsureCapacity(&colInfo, capacity, true);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    code = blockDataAppendColInfo(pBlock, &colInfo);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * A COUNT(*) over a stable join is rewritten into SUM(__join_row_count), and every DQC session
+ * publishes one joined-row count. When no table pair exists the DQC has no session at all, so it
+ * must still publish the zero count row: SUM over an empty stream yields no row whereas COUNT(*)
+ * yields 0. The count slot is the last output slot added by the planner; the post merge join
+ * physical node records its slot id.
+ */
+static bool stbJoinGetCountSlotId(const SOperatorInfo* pOperator, int16_t* pCountSlotId) {
+  *pCountSlotId = -1;
+  if (NULL == pOperator || pOperator->numOfDownstream < 2 || NULL == pOperator->pDownstream ||
+      NULL == pOperator->pDownstream[1] || NULL == pOperator->pDownstream[1]->pPhyNode) {
+    return false;
+  }
+  SNode* pPhyNode = (SNode*)pOperator->pDownstream[1]->pPhyNode;
+  if (QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN != nodeType(pPhyNode)) {
+    return false;
+  }
+  const SSortMergeJoinPhysiNode* pJoin = (const SSortMergeJoinPhysiNode*)pPhyNode;
+  if (!pJoin->countOnly) {
+    return false;
+  }
+  *pCountSlotId = pJoin->countSlotId;
+  return true;
+}
+
+static int32_t buildEmptyStbJoinCountBlock(SStbJoinDynCtrlInfo* pStbJoin, int16_t countSlotId,
+                                           SSDataBlock** ppRes) {
+  SDataBlockDescNode* pDesc = pStbJoin != NULL ? pStbJoin->pOutputDataBlockDesc : NULL;
+  if (pDesc == NULL || pDesc->pSlots == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SSDataBlock* pBlock = createDataBlockFromDescNode(pDesc);
+  if (pBlock == NULL) {
+    return terrno;
+  }
+  int32_t code = blockDataEnsureCapacity(pBlock, 1);
+  if (code != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(pBlock);
+    return code;
+  }
+  int32_t numOfCols = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
+  for (int32_t i = 0; i < numOfCols; ++i) {
+    SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
+    if (pCol == NULL) {
+      continue;
+    }
+    if (pCol->info.slotId == countSlotId) {
+      int64_t zero = 0;
+      code = colDataSetVal(pCol, 0, (const char*)&zero, false);
+    } else {
+      code = colDataSetVal(pCol, 0, NULL, true);
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      blockDataDestroy(pBlock);
+      return code;
+    }
+  }
+  pBlock->info.rows = 1;
+  if (pStbJoin->pEmptyCountBlock) {
+    blockDataDestroy(pStbJoin->pEmptyCountBlock);
+  }
+  pStbJoin->pEmptyCountBlock = pBlock;
+  *ppRes = pBlock;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t seqStableJoin(SOperatorInfo* pOperator, SSDataBlock** pRes) {
   int32_t                    code = TSDB_CODE_SUCCESS;
   SDynQueryCtrlOperatorInfo* pInfo = pOperator->info;
@@ -3153,6 +3299,14 @@ int32_t seqStableJoin(SOperatorInfo* pOperator, SSDataBlock** pRes) {
   if (!pStbJoin->ctx.prev.joinBuild) {
     buildStbJoinTableList(pOperator);
     if (pStbJoin->execInfo.prevBlkRows <= 0) {
+      int16_t countSlotId = -1;
+      if (stbJoinGetCountSlotId(pOperator, &countSlotId)) {
+        code = buildEmptyStbJoinCountBlock(pStbJoin, countSlotId, pRes);
+        if (code != TSDB_CODE_SUCCESS) {
+          pOperator->pTaskInfo->code = code;
+          T_LONG_JMP(pOperator->pTaskInfo->env, code);
+        }
+      }
       setOperatorCompleted(pOperator);
       goto _return;
     }
@@ -3864,6 +4018,7 @@ static int32_t buildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName*
   pRsp = taosMemoryCalloc(1, sizeof(SUseDbRsp));
   QUERY_CHECK_NULL(pRsp, code, lino, _return, terrno)
 
+  pRsp->precision = -1;
   code = tDeserializeSUseDbRsp(pCtx->pRsp, pCtx->rspLen, pRsp);
   QUERY_CHECK_CODE(code, lino, _return);
 
@@ -4101,7 +4256,7 @@ _return:
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
 static int32_t buildBatchExchangeOperatorParamForSysScan(SOperatorParam** ppRes, int32_t downstreamIdx,
-                                                         SHashObj* pReqByVg) {
+                                                         SHashObj* pReqByVg, int32_t outputShardId) {
   int32_t                      code = TSDB_CODE_SUCCESS;
   int32_t                      line = 0;
   SOperatorParam*              pParam = NULL;
@@ -4133,6 +4288,7 @@ static int32_t buildBatchExchangeOperatorParamForSysScan(SOperatorParam** ppRes,
                                            EX_SRC_TYPE_VSTB_SYS_SCAN, *vgId, 0, NULL, NULL, NULL,
                                            pReqs, NULL, (STimeWindow){0}, NULL, false, true, false);
     QUERY_CHECK_CODE(code, line, _return);
+    basic.outputShardId = outputShardId;
 
     code = tSimpleHashPut(pExc->pBatchs, vgId, sizeof(*vgId), &basic, sizeof(basic));
     QUERY_CHECK_CODE(code, line, _return);
@@ -4158,7 +4314,8 @@ _return:
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
-static int32_t buildMergeOperatorParamForSysScan(SOperatorInfo* pOperator, SHashObj* pReqByVg, SOperatorParam** ppRes) {
+static int32_t buildMergeOperatorParamForSysScan(SOperatorInfo* pOperator, SHashObj* pReqByVg, SOperatorParam** ppRes,
+                                                 int32_t outputShardId) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         line = 0;
   SOperatorParam* pChild = NULL;
@@ -4177,7 +4334,7 @@ static int32_t buildMergeOperatorParamForSysScan(SOperatorInfo* pOperator, SHash
   QUERY_CHECK_NULL((*ppRes)->pChildren, code, line, _return, terrno);
 
   for (int32_t i = 0; i < pOperator->numOfDownstream; ++i) {
-    code = buildBatchExchangeOperatorParamForSysScan(&pChild, i, pReqByVg);
+    code = buildBatchExchangeOperatorParamForSysScan(&pChild, i, pReqByVg, outputShardId);
     QUERY_CHECK_CODE(code, line, _return);
     QUERY_CHECK_NULL(taosArrayPush((*ppRes)->pChildren, &pChild), code, line, _return, terrno);
     pChild = NULL;
@@ -4206,13 +4363,13 @@ _return:
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
 static int32_t buildSysScanLayerOperatorParam(SOperatorInfo* pTargetOp, int32_t downstreamIdx, SHashObj* pReqByVg,
-                                              SOperatorParam** ppRes) {
+                                              SOperatorParam** ppRes, int32_t outputShardId) {
   if (pTargetOp->operatorType == QUERY_NODE_PHYSICAL_PLAN_MERGE) {
-    return buildMergeOperatorParamForSysScan(pTargetOp, pReqByVg, ppRes);
+    return buildMergeOperatorParamForSysScan(pTargetOp, pReqByVg, ppRes, outputShardId);
   }
 
   if (pTargetOp->operatorType == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
-    return buildBatchExchangeOperatorParamForSysScan(ppRes, downstreamIdx, pReqByVg);
+    return buildBatchExchangeOperatorParamForSysScan(ppRes, downstreamIdx, pReqByVg, outputShardId);
   }
 
   return buildSysTableScanOperatorParam(ppRes, pReqByVg);
@@ -4228,7 +4385,8 @@ static int32_t buildSysScanLayerOperatorParam(SOperatorInfo* pTargetOp, int32_t 
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
 static int32_t buildBootstrapSysScanExchangeParam(SOperatorParam** ppRes, SOperatorInfo* pExchangeOp,
-                                                  int32_t downstreamIdx, int32_t targetVg) {
+                                                  int32_t downstreamIdx, int32_t targetVg,
+                                                  int32_t outputShardId) {
   int32_t                      code = TSDB_CODE_SUCCESS;
   int32_t                      line = 0;
   SOperatorParam*              pParam = NULL;
@@ -4275,6 +4433,7 @@ static int32_t buildBootstrapSysScanExchangeParam(SOperatorParam** ppRes, SOpera
     taosArrayDestroy(pFakeReqs);
     pFakeReqs = NULL;
     QUERY_CHECK_CODE(code, line, _return);
+    basic.outputShardId = outputShardId;
     basic.streamVtableRootLookup = targetAvailable;
 
     code = tSimpleHashPut(pExc->pBatchs, &pSrc->addr.nodeId, sizeof(pSrc->addr.nodeId), &basic, sizeof(basic));
@@ -4308,7 +4467,8 @@ _return:
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
-static int32_t buildBootstrapSysScanOperatorParam(SOperatorInfo* pTargetOp, int32_t targetVg, SOperatorParam** ppRes) {
+static int32_t buildBootstrapSysScanOperatorParam(SOperatorInfo* pTargetOp, int32_t targetVg,
+                                                  SOperatorParam** ppRes, int32_t outputShardId) {
   int32_t                     code = TSDB_CODE_SUCCESS;
   int32_t                     line = 0;
   SOperatorParam*             pParam = NULL;
@@ -4317,7 +4477,7 @@ static int32_t buildBootstrapSysScanOperatorParam(SOperatorInfo* pTargetOp, int3
   *ppRes = NULL;
 
   if (pTargetOp->operatorType == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
-    return buildBootstrapSysScanExchangeParam(ppRes, pTargetOp, 0, targetVg);
+    return buildBootstrapSysScanExchangeParam(ppRes, pTargetOp, 0, targetVg, outputShardId);
   }
 
   pParam = taosMemoryCalloc(1, sizeof(SOperatorParam));
@@ -4351,13 +4511,13 @@ _return:
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
 static int32_t dynFetchInitialSysScanBlock(SOperatorInfo* pTargetOp, int32_t targetVg, bool* pBootstrapped,
-                                          SSDataBlock** ppBlock) {
+                                           SSDataBlock** ppBlock, int32_t outputShardId) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         line = 0;
   SOperatorParam* pParam = NULL;
 
   if (!(*pBootstrapped)) {
-    code = buildBootstrapSysScanOperatorParam(pTargetOp, targetVg, &pParam);
+    code = buildBootstrapSysScanOperatorParam(pTargetOp, targetVg, &pParam, outputShardId);
     QUERY_CHECK_CODE(code, line, _return);
     code = pTargetOp->fpSet.getNextExtFn(pTargetOp, pParam, ppBlock);
     QUERY_CHECK_CODE(code, line, _return);
@@ -4420,8 +4580,10 @@ static int32_t dynParseExternalColRef(const char* colRef, int8_t sourceType, SDy
  *
  * @return TSDB_CODE_SUCCESS on success, otherwise an error code
  */
-static int32_t dynPutResolvedColRef(SVtbScanDynCtrlInfo* pVtbScan, const char* rootRef, const char* fullColRef,
-                                    int32_t vgId, const SDynRefEdge* pLeafEdge) {
+static int32_t dynPutResolvedColRef(SVtbScanDynCtrlInfo* pVtbScan,
+                                    const char* rootRef, const char* fullColRef,
+                                    int32_t vgId, const SDynRefEdge* pLeafEdge,
+                                    int8_t hostPrecision) {
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             line = 0;
   SDynResolvedColRef* pResolved = NULL;
@@ -4430,6 +4592,7 @@ static int32_t dynPutResolvedColRef(SVtbScanDynCtrlInfo* pVtbScan, const char* r
   pResolved = taosMemoryCalloc(1, sizeof(SDynResolvedColRef));
   QUERY_CHECK_NULL(pResolved, code, line, _return, terrno);
 
+  pResolved->hostPrecision = hostPrecision;
   if (pLeafEdge != NULL) {
     code = dynParseExternalColRef(fullColRef, pLeafEdge->sourceType, pResolved);
     QUERY_CHECK_CODE(code, line, _return);
@@ -4582,14 +4745,14 @@ int32_t dynCopySysScanName(char* pDst, size_t dstLen, const char* pSrc) {
 }
 
 static int32_t dynCollectSysScanNextRefs(SOperatorInfo* pTargetOp, SHashObj* pReqByVg, SHashObj* pHitMap,
-                                         SHashObj* pNextRefMap) {
+                                         SHashObj* pNextRefMap, int32_t outputShardId) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         line = 0;
   size_t          len = 0;
   SOperatorParam* pParam = NULL;
   SSDataBlock*    pBlock = NULL;
 
-  code = buildSysScanLayerOperatorParam(pTargetOp, 0, pReqByVg, &pParam);
+  code = buildSysScanLayerOperatorParam(pTargetOp, 0, pReqByVg, &pParam, outputShardId);
   QUERY_CHECK_CODE(code, line, _return);
 
   pTargetOp->status = OP_NOT_OPENED;
@@ -4688,6 +4851,28 @@ _return:
   return code;
 }
 
+static int32_t dynCheckRefPrecision(SOperatorInfo* op, const char* ref,
+                                    int8_t src, int8_t dst, int32_t error) {
+  if (isTimePrecisionCompatible(src, dst, TS_PRECISION_NO_LOSS)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  const SVtbScanDynCtrlInfo* scan =
+      &((SDynQueryCtrlOperatorInfo*)op->info)->vtbScan;
+  SExecTaskInfo* task = op->pTaskInfo;
+  const char* units[] = {TSDB_TIME_PRECISION_MILLI_STR,
+                         TSDB_TIME_PRECISION_MICRO_STR,
+                         TSDB_TIME_PRECISION_NANO_STR};
+  tsnprintf(task->extErrMsg, sizeof(task->extErrMsg),
+            "Virtual table %s.%s references %s with incompatible timestamp "
+            "precision, source %s, destination %s",
+            scan->dbName, scan->tbName, ref,
+            (uint8_t)src <= TSDB_MAX_PRECISION ? units[src] : "unknown",
+            (uint8_t)dst <= TSDB_MAX_PRECISION ? units[dst] : "unknown");
+  qError("%s, %s", GET_TASKID(task), task->extErrMsg);
+  return task->pStreamRuntimeInfo ? TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH
+                                  : error;
+}
+
 /*
  * Walk the discovered ref graph from every root ref and fill the final raw-ref cache.
  *
@@ -4709,20 +4894,38 @@ static int32_t dynBuildResolvedColRefsFromEdgeMap(SOperatorInfo* pOperator, SHas
 
     QUERY_CHECK_NULL(pRootRef, code, line, _return, terrno);
     currentRef = pRootRef->colRef;
+    int8_t hostPrecision = pVtbScan->dstPrecision;
 
     for (int32_t depth = 0; depth < TSDB_MAX_VTABLE_REF_DEPTH; ++depth) {
       SDynRefEdge* pEdge = (SDynRefEdge*)taosHashGet(pEdgeMap, currentRef, strlen(currentRef));
       int32_t      vgId = 0;
 
       QUERY_CHECK_NULL(pEdge, code, line, _return, terrno);
+      if (!pRootRef->isTag) {
+        SColRefNameView view = {0};
+        code = parseColRefNameView(currentRef, &view);
+        QUERY_CHECK_CODE(code, line, _return);
+        char db[TSDB_DB_NAME_LEN] = {0};
+        memcpy(db, view.dbName, view.dbNameLen);
+        uint8_t src = UINT8_MAX;
+        code = getDbPrecision(pOperator, db, &src);
+        QUERY_CHECK_CODE(code, line, _return);
+        code = dynCheckRefPrecision(pOperator, currentRef, src, hostPrecision,
+                                    TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+        QUERY_CHECK_CODE(code, line, _return);
+        hostPrecision = src;
+      }
       if (pEdge->isNullRef) {
-        code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, "", 0, NULL);
+        code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, "", 0, NULL,
+                                    hostPrecision);
         QUERY_CHECK_CODE(code, line, _return);
         break;
       }
       if (pEdge->nextRef.colRef[0] != 0) {
         if (pEdge->sourceType != VCTB_SOURCE_LOCAL) {
-          code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, pEdge->nextRef.colRef, 0, pEdge);
+          code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef,
+                                      pEdge->nextRef.colRef, 0, pEdge,
+                                      hostPrecision);
           QUERY_CHECK_CODE(code, line, _return);
           break;
         }
@@ -4732,7 +4935,8 @@ static int32_t dynBuildResolvedColRefsFromEdgeMap(SOperatorInfo* pOperator, SHas
 
       code = dynGetRefVgId(pOperator, currentRef, pRootRef->virtualColName, &vgId);
       QUERY_CHECK_CODE(code, line, _return);
-      code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, currentRef, vgId, NULL);
+      code = dynPutResolvedColRef(pVtbScan, pRootRef->colRef, currentRef, vgId,
+                                  NULL, hostPrecision);
       QUERY_CHECK_CODE(code, line, _return);
       break;
     }
@@ -4784,7 +4988,8 @@ static int32_t dynResolvePendingColRefsLayerBySysScan(SOperatorInfo* pOperator, 
       taosHashInit(pendingSize, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
   QUERY_CHECK_NULL(pCtx->pNextPending, code, line, _return, terrno);
 
-  code = dynCollectSysScanNextRefs(pTargetOp, pCtx->pReqByVg, pCtx->pHitMap, pCtx->pNextRefMap);
+  code = dynCollectSysScanNextRefs(pTargetOp, pCtx->pReqByVg, pCtx->pHitMap, pCtx->pNextRefMap,
+                                   ((SDynQueryCtrlOperatorInfo*)pOperator->info)->vtbScan.paraShardId);
   QUERY_CHECK_CODE(code, line, _return);
 
   pIterHash = pPendingMap;
@@ -4945,6 +5150,7 @@ static int32_t dynAddPendingRootRef(SOperatorInfo* pOperator, SHashObj* pPending
   }
 
   tstrncpy(pending.colRef, rootRef, sizeof(pending.colRef));
+  pending.isTag = pColRef->refType == 1;
 
   code = taosHashPut(pPendingMap, rootRef, strlen(rootRef), &pending, sizeof(pending));
   QUERY_CHECK_CODE(code, line, _return);
@@ -5117,6 +5323,7 @@ static int32_t getDbPrecision(SOperatorInfo* pOperator, const char* dbName, uint
   QUERY_CHECK_NULL(pOutput, code, lino, _return, TSDB_CODE_FAILED);
   QUERY_CHECK_NULL(*pOutput, code, lino, _return, TSDB_CODE_FAILED);
   *pPrecision = (uint8_t)(*pOutput)->precision;
+  if (*pPrecision > TSDB_MAX_PRECISION) return TSDB_CODE_QRY_INVALID_MSG;
   return code;
 
 _return:
@@ -6127,9 +6334,14 @@ _return:
   return code;
 }
 
-static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator, const SColRefInfo* pRef, const char* sourceName,
-                                        const char* dbName, const char* schemaName, const char* tableName,
-                                        const char* colName) {
+static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator,
+                                        const SColRefInfo* pRef,
+                                        const char* sourceName,
+                                        const char* dbName,
+                                        const char* schemaName,
+                                        const char* tableName,
+                                        const char* colName,
+                                        int8_t hostPrecision) {
   int32_t                        code = TSDB_CODE_SUCCESS;
   int32_t                        lino = 0;
   int32_t                        tsIdx = -1;
@@ -6143,11 +6355,6 @@ static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator, const SColRefI
   const SFederatedScanPhysiNode* pScan = dynFindForeignScan((const SPhysiNode*)pOperator->pPhyNode, sourceName);
   QUERY_CHECK_NULL(pScan, code, lino, _return, TSDB_CODE_EXT_SOURCE_NOT_FOUND);
   EExtSourceType sourceType = (EExtSourceType)pScan->sourceType;
-  if (EXT_SOURCE_MYSQL != sourceType && EXT_SOURCE_POSTGRESQL != sourceType &&
-      EXT_SOURCE_SQLSERVER != sourceType && EXT_SOURCE_ORACLE != sourceType) {
-    QUERY_CHECK_CONDITION(0 == pRef->filterCondLen, code, lino, _return, TSDB_CODE_VTABLE_EXT_FILTER_NOT_SUPPORTED);
-    return code;
-  }
   // A 4-part runtime ref (source.<middle>.table.column) carries the schema in
   // the middle segment for SQL Server and Oracle (DS 5.3.4); SQL Server then
   // falls back to the source's configured database while Oracle has no
@@ -6178,9 +6385,12 @@ static int32_t dynValidateForeignColRef(SOperatorInfo* pOperator, const SColRefI
                                                   sizeof(reason), &tsIdx, &binding);
   QUERY_CHECK_CODE(code, lino, _return);
   QUERY_CHECK_CONDITION(tsIdx >= 0 && tsIdx < pMeta->numOfCols, code, lino, _return, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY);
-  QUERY_CHECK_CONDITION(extTimestampTypePrecision(sourceType, pMeta->pCols[tsIdx].extTypeName, pMeta->tsPrecision) <=
-                            pInfo->vtbScan.dstPrecision,
-                        code, lino, _return, TSDB_CODE_EXT_SCHEMA_CHANGED);
+  int8_t src = extTimestampTypePrecision(sourceType,
+                                         pMeta->pCols[tsIdx].extTypeName,
+                                         pMeta->tsPrecision);
+  code = dynCheckRefPrecision(pOperator, pRef->colrefName, src, hostPrecision,
+                              TSDB_CODE_EXT_SCHEMA_CHANGED);
+  QUERY_CHECK_CODE(code, lino, _return);
 
   const SExtColumnDef* pExtCol = NULL;
   for (int32_t i = 0; i < pMeta->numOfCols; ++i) {
@@ -6219,9 +6429,14 @@ _return:
   return code;
 }
 
-static int32_t addForeignSourceColRef(SOperatorInfo* pOperator, const SColRefInfo* pKV,
-                                      const char* refSourceName, const char* refDbName, const char* refSchemaName,
-                                      const char* refTbName, const char* refColName) {
+static int32_t addForeignSourceColRef(SOperatorInfo* pOperator,
+                                      const SColRefInfo* pKV,
+                                      const SDynResolvedColRef* ref) {
+  const char* refSourceName = ref->sourceName;
+  const char* refDbName = ref->dbName;
+  const char* refSchemaName = ref->schemaName;
+  const char* refTbName = ref->tbName;
+  const char* refColName = ref->colName;
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            line = 0;
   uint8_t*           foreignKey = NULL;
@@ -6248,10 +6463,10 @@ static int32_t addForeignSourceColRef(SOperatorInfo* pOperator, const SColRefInf
     }
   }
 
-  if (NULL == pOperator->pTaskInfo->pStreamRuntimeInfo) {
-    code = dynValidateForeignColRef(pOperator, pKV, refSourceName, useDb, useSchema, refTbName, refColName);
-    QUERY_CHECK_CODE(code, line, _return);
-  }
+  code = dynValidateForeignColRef(pOperator, pKV, refSourceName, useDb,
+                                  useSchema, refTbName, refColName,
+                                  ref->hostPrecision);
+  QUERY_CHECK_CODE(code, line, _return);
 
   code = buildForeignSourceKey(pKV, refSourceName, useDb, useSchema, refTbName, &foreignKey, &keyLen);
   QUERY_CHECK_CODE(code, line, _return);
@@ -6334,6 +6549,7 @@ int32_t virtualTableScanProcessColRefInfo(SOperatorInfo* pOperator, SArray* pCol
       SDynResolvedColRef directRef;
       if (pKV->extRefType != VCTB_SOURCE_LOCAL) {
         directRef = (SDynResolvedColRef){0};
+        directRef.hostPrecision = pVtbScan->dstPrecision;
         code = dynParseExternalColRef(pKV->colrefName, pKV->extRefType, &directRef);
         QUERY_CHECK_CODE(code, line, _return);
         pResolved = &directRef;
@@ -6346,8 +6562,7 @@ int32_t virtualTableScanProcessColRefInfo(SOperatorInfo* pOperator, SArray* pCol
       }
 
       if (pResolved->extRefType != VCTB_SOURCE_LOCAL) {
-        code = addForeignSourceColRef(pOperator, pKV, pResolved->sourceName, pResolved->dbName,
-                                      pResolved->schemaName, pResolved->tbName, pResolved->colName);
+        code = addForeignSourceColRef(pOperator, pKV, pResolved);
         QUERY_CHECK_CODE(code, line, _return);
         continue;
       }
@@ -6380,17 +6595,17 @@ int32_t virtualTableScanProcessColRefInfo(SOperatorInfo* pOperator, SArray* pCol
         SOrgTbInfo orgTbInfo = {0};
         orgTbInfo.vgId = pResolved->vgId;
         tstrncpy(orgTbInfo.tbName, orgTbFName, sizeof(orgTbInfo.tbName));
+        orgTbInfo.dstPrecision = pVtbScan->dstPrecision;
+        code = getDbPrecision(pOperator, pResolved->dbName,
+                              &orgTbInfo.srcPrecision);
+        QUERY_CHECK_CODE(code, line, _return);
+        code = dynCheckRefPrecision(pOperator, pResolved->fullColRef,
+                                    orgTbInfo.srcPrecision,
+                                    orgTbInfo.dstPrecision,
+                                    TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+        QUERY_CHECK_CODE(code, line, _return);
         orgTbInfo.colMap = taosArrayInit(10, sizeof(SColIdNameKV));
         QUERY_CHECK_NULL(orgTbInfo.colMap, code, line, _return, terrno)
-        orgTbInfo.srcPrecision = UINT8_MAX;
-        orgTbInfo.dstPrecision = UINT8_MAX;
-        code = getDbPrecision(pOperator, pResolved->dbName, &orgTbInfo.srcPrecision);
-        QUERY_CHECK_CODE(code, line, _return);
-        if (NULL != pOperator->pPhyNode &&
-            NULL != ((SPhysiNode*)pOperator->pPhyNode)->pOutputDataBlockDesc) {
-          orgTbInfo.dstPrecision =
-              ((SPhysiNode*)pOperator->pPhyNode)->pOutputDataBlockDesc->precision;
-        }
         SColIdNameKV colIdNameKV = {0};
         colIdNameKV.colId = pKV->colId;
         tstrncpy(colIdNameKV.colName, pResolved->colName, sizeof(colIdNameKV.colName));
@@ -6739,6 +6954,56 @@ int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator) {
   int32_t                    matchedRows = 0;
   int32_t                    sampleRows = 0;
   char                       sampleBuf[512] = {0};
+  /* Virtual-stable TABLE shards: preprocess chose the concurrency, this
+   * task's DQC resolves the runtime child list and keeps the children whose
+   * name hashes to its input shard.  The TABLE range in the task message is a
+   * validator-friendly placeholder; the hash over maxParaCount is the real
+   * partition. */
+  int32_t vtbParaCount = 0;
+  int32_t vtbShardId = -1;
+  /*
+   * A dynamic-shard subplan starts as the single shard that owns every child. The runtime
+   * decision grows the shard set and stamps each task with its input shard id; until that
+   * assignment exists the task must not filter, or the query would silently drop every child
+   * that hashes outside shard 0.
+   */
+  pVtbScan->paraShardCount = 1;
+  pVtbScan->paraShardId = -1;
+  if (NULL != pTaskInfo && NULL != pTaskInfo->pSubplan && pTaskInfo->pSubplan->para.enabled &&
+      PARA_EXEC_TABLE == pTaskInfo->pSubplan->para.inputType &&
+      PARA_METHOD_METADATA == pTaskInfo->pSubplan->para.inputMethod) {
+    if (pTaskInfo->pSubplan->para.dynamicShards) {
+      /*
+       * The shard count is decided here, at run time, and applied to the current subplan: the
+       * primary execution asks for the count it needs and the granted set becomes what every
+       * shard uses as its hash modulus. Grown shards read the granted count from their own
+       * descriptor and never grow again.
+       */
+      int32_t planned = pTaskInfo->pSubplan->para.maxParaCount;
+      if (planned < 1) {
+        planned = 1;
+      }
+      int32_t granted = planned;
+      if (0 == pTaskInfo->paraId) {
+        int32_t grew = qGrowParaShards((qTaskInfo_t)pTaskInfo, planned);
+        if (grew > 0) {
+          granted = grew;
+        }
+      }
+      pVtbScan->paraShardCount = granted > 1 ? granted : 1;
+      if (granted > 1) {
+        int32_t shard = pTaskInfo->inputShardId;
+        if (shard >= 0 && shard < granted) {
+          vtbParaCount = granted;
+          vtbShardId = shard;
+          pVtbScan->paraShardId = shard;
+        }
+      }
+    } else {
+      vtbParaCount = pTaskInfo->pSubplan->para.maxParaCount;
+      vtbShardId = pTaskInfo->inputShardId;
+    }
+  }
   int32_t                    targetVg = 0;
   bool                       reuseRoot = false;
   bool                       rootRead = false;
@@ -6784,7 +7049,8 @@ int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator) {
 
   while (true) {
     SSDataBlock *pChildInfo = NULL;
-    code = dynFetchInitialSysScanBlock(pSystableScanOp, targetVg, &sysScanBootstrapped, &pChildInfo);
+    code = dynFetchInitialSysScanBlock(pSystableScanOp, targetVg, &sysScanBootstrapped, &pChildInfo,
+                                       pVtbScan->paraShardId);
     QUERY_CHECK_CODE(code, line, _return);
     if (pChildInfo == NULL) {
       break;
@@ -6835,6 +7101,13 @@ int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator) {
         char* dbrawname = colDataGetData(pDbNameCol, i);
         char *ctbName = colDataGetData(pTableNameCol, i);
         bool matched = tableInfoNeedCollect(dbrawname, matchrawname, pInfo->vtbScan.dbName, pInfo->vtbScan.tbName);
+
+        if (matched && vtbParaCount > 1 && vtbShardId >= 0) {
+          uint32_t childHash = taosFastHash(varDataVal(ctbName), (uint32_t)varDataLen(ctbName));
+          if ((int32_t)(childHash % (uint32_t)vtbParaCount) != vtbShardId) {
+            continue;
+          }
+        }
 
         if (!matched && sampleRows < 4) {
           int32_t used = (int32_t)strlen(sampleBuf);
@@ -7002,7 +7275,8 @@ int32_t buildVirtualNormalChildTableScanChildTableMap(SOperatorInfo* pOperator) 
 
   while (true) {
     SSDataBlock *pTableInfo = NULL;
-    code = dynFetchInitialSysScanBlock(pSystableScanOp, 0, &sysScanBootstrapped, &pTableInfo);
+    code = dynFetchInitialSysScanBlock(pSystableScanOp, 0, &sysScanBootstrapped, &pTableInfo,
+                                       pVtbScan->paraShardId);
     QUERY_CHECK_CODE(code, line, _return);
     if (pTableInfo == NULL) {
       break;
@@ -7132,6 +7406,29 @@ int32_t virtualTableScanBuildDownStreamOpParam(SOperatorInfo* pOperator, tb_uid_
   setVirtualScanRemoteRowLimit(pVtbScan->foreignSourceMap,
                                pResidualCond == NULL ? getVirtualScanRemoteRowLimit(pOperator, pVtbScanOp) : -1);
 
+  /*
+   * The dynamic shard a child belongs to is the same modulus the DQC used to filter its own
+   * children, so every fetch below this point names the scan shard that owns the child. No
+   * shard means the plan did not prepare a dynamic scan (single shard or non-dynamic cut), and
+   * the fetch stays a whole-stream fetch.
+   */
+  int32_t dynShard = -1;
+  if (pVtbScan->paraShardCount > 1 && pVtbScan->paraShardId >= 0) {
+    void*  iter = NULL;
+    size_t nameLen = 0;
+    while ((iter = taosHashIterate(pVtbScan->childTableMap, iter)) != NULL) {
+      int32_t idx = *(int32_t*)iter;
+      if (idx == pVtbScan->curTableIdx) {
+        const char* name = (const char*)taosHashGetKey(iter, &nameLen);
+        if (NULL != name && nameLen > 0) {
+          dynShard = (int32_t)(taosFastHash(name, (uint32_t)nameLen) % (uint32_t)pVtbScan->paraShardCount);
+        }
+        taosHashCancelIterate(pVtbScan->childTableMap, iter);
+        break;
+      }
+    }
+  }
+
   void* pIter = taosHashIterate(pVtbScan->otbNameToOtbInfoMap, NULL);
   while (pIter != NULL) {
     SOrgTbInfo*      pMap = (SOrgTbInfo*)pIter;
@@ -7149,11 +7446,17 @@ int32_t virtualTableScanBuildDownStreamOpParam(SOperatorInfo* pOperator, tb_uid_
 
       code = buildExchangeOperatorParamForVScan(&pExchangeParam, 0, pMap, &newSource);
       QUERY_CHECK_CODE(code, line, _return);
+      if (dynShard >= 0) {
+        ((SExchangeOperatorParam*)pExchangeParam->value)->basic.outputShardId = dynShard;
+      }
       code = taosHashRemove(pVtbScan->newAddedVgInfo, &pMap->vgId, sizeof(pMap->vgId));
       QUERY_CHECK_CODE(code, line, _return);
     } else {
       code = buildExchangeOperatorParamForVScan(&pExchangeParam, 0, pMap, NULL);
       QUERY_CHECK_CODE(code, line, _return);
+      if (dynShard >= 0) {
+        ((SExchangeOperatorParam*)pExchangeParam->value)->basic.outputShardId = dynShard;
+      }
     }
     QUERY_CHECK_NULL(taosArrayPush(((SVTableScanOperatorParam*)pVtbScan->vtbScanParam->value)->pOpParamArray, &pExchangeParam), code, line, _return, terrno)
     pIter = taosHashIterate(pVtbScan->otbNameToOtbInfoMap, pIter);
@@ -7462,6 +7765,13 @@ int32_t vtbScanNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
 
   code = virtualTableScanGetNext(pOperator, pRes);
   QUERY_CHECK_CODE(code, line, _return);
+
+  /* A parent may have reserved slots on this node's output desc (e.g. a hash join's computed
+   * key). The scan block carries only the remote subplan's columns; add the reserved ones. */
+  if (*pRes != NULL) {
+    code = dynQueryCtrlEnsureOutputCols(pOperator, *pRes);
+    QUERY_CHECK_CODE(code, line, _return);
+  }
 
   return code;
 
@@ -8207,7 +8517,7 @@ static int32_t buildExternalWindowOperatorParamEx(SDynQueryCtrlOperatorInfo* pIn
   QUERY_CHECK_NULL(taosArrayPush((*ppRes)->pChildren, &pExchangeParam), code, lino, _return, terrno)
   pExchangeParam = NULL;
 
-  (*ppRes)->opType = QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW;
+  (*ppRes)->opType = (pExtWinOperator != NULL) ? pExtWinOperator->operatorType : QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL;
   (*ppRes)->downstreamIdx = idx;
   (*ppRes)->value = pExtWinOp;
   (*ppRes)->reUse = false;
@@ -8262,8 +8572,8 @@ static int32_t buildMergeOperatorParamEx(SDynQueryCtrlOperatorInfo* pInfo, SOper
   for (int32_t i = 0; i < pMergeOp->numOfDownstream; ++i) {
     SOperatorInfo* pExtWin = pMergeOp->pDownstream[i];
     QUERY_CHECK_NULL(pExtWin, code, lino, _return, TSDB_CODE_INVALID_PARA);
-    QUERY_CHECK_CONDITION(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW == pExtWin->operatorType ||
-                              QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL == pExtWin->operatorType,
+    QUERY_CHECK_CONDITION(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL == pExtWin->operatorType ||
+                              QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL == pExtWin->operatorType,
                           code, lino, _return, TSDB_CODE_INVALID_PARA);
     SOperatorInfo* pScanOp = pExtWin->numOfDownstream == 1 ? pExtWin->pDownstream[0] : NULL;
     SOperatorInfo* pFedScanOp = findFederatedScanInUnaryBranch(pScanOp);
@@ -8555,6 +8865,12 @@ static int32_t resetDynQueryCtrlOperState(SOperatorInfo* pOper) {
       }
       if (pVtbScan->resolvedColRefMap) {
         taosHashClear(pVtbScan->resolvedColRefMap);
+      }
+      // A recreated source database can change precision between triggers.
+      if (pTaskInfo->pStreamRuntimeInfo && pVtbScan->dbVgInfoMap &&
+          !pTaskInfo->pStreamRuntimeInfo->keepVtableRootRefsOnReset) {
+        taosHashSetFreeFp(pVtbScan->dbVgInfoMap, freeUseDbOutput);
+        taosHashClear(pVtbScan->dbVgInfoMap);
       }
       // Table configurations include terminal tag values used by tag-ref chains.
       // They must be refetched for every stream trigger so ALTER TABLE tag changes
@@ -9093,6 +9409,41 @@ _return:
   return code;
 }
 
+/*
+ * EXPLAIN ANALYZE payload of the DQC operator: the TABLE shards it dispatched at run time.
+ * The DQC executes as one task, so the fragments around it have no per-executor input range
+ * that names this dimension; the producer tables are resolved from metadata during execution
+ * and the child count is the final, runtime answer.
+ */
+static int32_t dynQueryCtrlExplainExecInfo(SOperatorInfo* pOptr, void** pOptrExplain, uint32_t* len) {
+  if (NULL == pOptr || NULL == pOptr->info || NULL == pOptrExplain || NULL == len) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SDynQueryCtrlOperatorInfo* pInfo = pOptr->info;
+  SDynQueryCtrlExplainInfo*  pExplain = taosMemoryCalloc(1, sizeof(*pExplain));
+  if (NULL == pExplain) {
+    return terrno;
+  }
+
+  int32_t shards = 0;
+  if (pInfo->vtbScan.isSuperTable) {
+    if (pInfo->vtbScan.paraShardCount > 1) {
+      /* A dynamic scan shard grew its own execution set: that granted count is the dimension. */
+      shards = pInfo->vtbScan.paraShardCount;
+    } else if (pInfo->vtbScan.childTableMap != NULL) {
+      /* The DQC resolves one shard per virtual child table at run time. */
+      shards = (int32_t)taosHashGetSize(pInfo->vtbScan.childTableMap);
+    }
+  }
+
+  pExplain->inputDim = shards > 1 ? 1 : 0;
+  pExplain->shardCount = shards > 1 ? shards : 1;
+  *pOptrExplain = pExplain;
+  *len = sizeof(*pExplain);
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t createDynQueryCtrlOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfDownstream,
                                        SDynQueryCtrlPhysiNode* pPhyciNode, SExecTaskInfo* pTaskInfo,
                                        SOperatorInfo** pOptrInfo) {
@@ -9121,6 +9472,14 @@ int32_t createDynQueryCtrlOperatorInfo(SOperatorInfo** pDownstream, int32_t numO
                   pInfo, pTaskInfo);
 
   pInfo->qType = pPhyciNode->qType;
+  pInfo->paraShardId = -1;
+  if (NULL != pTaskInfo && NULL != pTaskInfo->pSubplan && pTaskInfo->pSubplan->para.enabled &&
+      PARA_EXEC_EXCHANGE == pTaskInfo->pSubplan->para.inputType && pTaskInfo->pSubplan->para.maxParaCount > 1) {
+    int32_t shard = pTaskInfo->inputShardId;
+    if (shard >= 0 && shard < pTaskInfo->pSubplan->para.maxParaCount) {
+      pInfo->paraShardId = shard;
+    }
+  }
   switch (pInfo->qType) {
     case DYN_QTYPE_STB_HASH:
       TAOS_MEMCPY(&pInfo->stbJoin.basic, &pPhyciNode->stbJoin, sizeof(pPhyciNode->stbJoin));
@@ -9169,7 +9528,7 @@ int32_t createDynQueryCtrlOperatorInfo(SOperatorInfo** pDownstream, int32_t numO
   }
 
   pOperator->fpSet = createOperatorFpSet(openFp, nextFp, NULL, destroyDynQueryCtrlOperator, optrDefaultBufFn,
-                                         NULL, optrDefaultGetNextExtFn, NULL);
+                                         dynQueryCtrlExplainExecInfo, optrDefaultGetNextExtFn, NULL);
 
   setOperatorResetStateFn(pOperator, resetDynQueryCtrlOperState);
   *pOptrInfo = pOperator;

@@ -118,6 +118,7 @@ int32_t qmStartWorker(SQnodeMgmt *pMgmt) {
       .fp = (FItem)qmProcessQueue,
       .param = pMgmt,
       .poolType = QUERY_AUTO_QWORKER_POOL,
+      .preferContinuousQuery = true,
   };
 
   if ((code = tSingleWorkerInit(&pMgmt->queryWorker, &queryCfg)) != 0) {

@@ -22,6 +22,57 @@ from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck, tdCom
 
 
 class TestExternal:
+    def do_time_range_pushdown(self):
+        base = 1704067200000
+        tdSql.execute("drop database if exists extwin_scan_range")
+        tdSql.execute("create database extwin_scan_range vgroups 3")
+        tdSql.execute("use extwin_scan_range")
+        tdSql.execute("create stable readings(ts timestamp, v int) tags(id int)")
+        tdSql.execute("create table windows(ts timestamp, end_ts timestamp)")
+        tdSql.execute(f"insert into windows values ({base + 5001},{base + 43001})")
+        for table in range(8):
+            tdSql.execute(f"create table d{table} using readings tags({table})")
+            for start in range(0, 4500, 500):
+                rows = " ".join(f"({base + 10 * i},{int(i == 500)})" for i in range(start, start + 500))
+                tdSql.execute(f"insert into d{table} values {rows}")
+        window = "external_window((select ts, end_ts from windows) w)"
+        tdSql.query(f"select count(*) from d0 where ts >= {base + 40000} {window}")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 301)
+        tdSql.query(f"select ts from d0 where ts < {base + 5000} {window}")
+        tdSql.checkRows(0)
+        tdSql.query(f"select bit_duration(v,1,0), count(*) from d0 {window}")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 9)
+        tdSql.checkData(0, 1, 3800)
+        tdSql.query(f"select id, count(*) from readings partition by id {window} order by id")
+        tdSql.checkRows(8)
+        for table in range(8):
+            tdSql.checkData(table, 0, table)
+            tdSql.checkData(table, 1, 3800)
+        print("external window scan time range [passed]")
+
+    def test_time_range_pushdown(self):
+        """External window scan boundaries and predecessor rows
+
+        1. Check partially overlapping and disjoint timestamp predicates.
+        2. Check bit_duration with a predecessor outside the window.
+        3. Count multiple blocks across partitioned tables and vgroups.
+
+        Catalog:
+            - TimeSeriesExt:ExternalWindow
+
+        Since: v3.4.4.2
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-03 Joey Sima Added scan range regression coverage.
+        """
+        self.do_time_range_pushdown()
+
     def do_partition_batch_hint_regression(self):
         database = "extwin_partition_batch_case"
         base = 1700000000000
@@ -194,6 +245,44 @@ class TestExternal:
             tdSql.query(f"select cast(_wstart as bigint), {function} from samples {clause}")
             assert tdSql.queryResult == expected, function
             natural_results[function] = list(expected)
+
+        # An external window without aggregate functions must still bind its window
+        # pseudo columns and the ORDER BY key through the window's own output block.
+        # The planner used to resolve such projections only against the child scan and
+        # failed with "Planner slot key not found (0x80002704)".
+        tdSql.query(f"select _wstart, _wend from samples {clause} order by _wstart")
+        tdSql.checkRows(7)
+        assert len({row[1] for row in tdSql.queryResult}) == 2
+
+        # An ORDER BY key above an aggregate-free external window comes in three shapes:
+        # a selected pseudo column, a pseudo column or expression the projection list does
+        # not carry (the window has to materialize it), and an input column the projection
+        # list does not carry (the window has to pass it through). The hidden key used to be
+        # bound to the window's own output slot, which the executor then resolved against the
+        # input block: "Out of range" for the second slot, "invalid order by expr type" for a
+        # pseudo-column key that was not selected, and a wrong input column whenever the slot
+        # indexes happened to overlap. Ties inside one window are unordered, so the assertions
+        # compare the key values or the multiset, never the order within a window.
+        tdSql.query(f"select cast(_wstart as bigint), cast(_wend as bigint) from samples {clause} order by _wend")
+        assert tdSql.queryResult == [(base, base + 2999)] * 3 + [(base + 2000, base + 5999)] * 4
+
+        tdSql.query(f"select cast(_wstart as bigint) from samples {clause} order by _wend")
+        assert [row[0] for row in tdSql.queryResult] == [base] * 3 + [base + 2000] * 4
+
+        tdSql.query(f"select cast(_wstart as bigint) from samples {clause} order by cast(_wstart as bigint)")
+        assert [row[0] for row in tdSql.queryResult] == [base] * 3 + [base + 2000] * 4
+
+        tdSql.query(f"select cast(ts as bigint) from samples {clause} order by ts")
+        assert [row[0] for row in tdSql.queryResult] == [
+            base, base + 1000, base + 2000, base + 2000, base + 3000, base + 4000, base + 5000]
+
+        tdSql.query(f"select v from samples {clause} order by v")
+        tdSql.checkRows(7)
+        assert [row[0] for row in tdSql.queryResult if row[0] is not None] == [1, 2, 4, 4, 8, 16]
+
+        tdSql.query(f"select v from samples {clause} order by _wstart")
+        tdSql.checkRows(7)
+        assert sorted(row[0] for row in tdSql.queryResult if row[0] is not None) == [1, 2, 4, 4, 8, 16]
 
         tdSql.query(f"select w.label, cast(ts as bigint), sample(v, 2) from samples {clause}")
         tdSql.checkRows(4)
@@ -1168,7 +1257,8 @@ class TestExternal:
         
         self.sqlFile = os.path.join(os.path.dirname(__file__), "in", "no_partition_in_subquery.in")
         self.ansFile = os.path.join(os.path.dirname(__file__), "ans", "no_partition_in_subquery.ans")
-        tdCom.compare_testcase_result(self.sqlFile, self.ansFile, "no_partition_in_subquery")
+        # A partition-by query in this file has no ORDER BY; compare its rows as a set.
+        tdCom.compare_testcase_result(self.sqlFile, self.ansFile, "no_partition_in_subquery", sort_rows=True)
 
         self.sqlFile = os.path.join(os.path.dirname(__file__), "in", "partition_group_and_subquery.in")
         self.ansFile = os.path.join(os.path.dirname(__file__), "ans", "partition_group_and_subquery.ans")

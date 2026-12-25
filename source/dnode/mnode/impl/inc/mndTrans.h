@@ -34,6 +34,8 @@ typedef enum {
   TRANS_STOP_FUNC_SOD_ROLE_CHECK = 7,
   TRANS_STOP_FUNC_STREAM_RECALC = 8,
   TRANS_STOP_FUNC_STREAM_LIFECYCLE = 9,
+  TRANS_STOP_FUNC_STREAM_DROP_BATCH = 10,
+  TRANS_STOP_FUNC_STREAM_CREATE_MARKER = 11,
 } ETrnFunc;
 
 typedef enum {
@@ -95,6 +97,7 @@ int32_t mndTransAppendRedolog(STrans *pTrans, SSdbRaw *pRaw);
 int32_t mndTransAppendGroupRedolog(STrans *pTrans, SSdbRaw *pRaw, int32_t groupId);
 int32_t mndTransAppendUndolog(STrans *pTrans, SSdbRaw *pRaw);
 int32_t mndTransAppendCommitlog(STrans *pTrans, SSdbRaw *pRaw);
+int32_t mndTransAppendCommitAction(STrans *pTrans, STransAction *pAction);
 int32_t mndTransAppendNullLog(STrans *pTrans);
 
 int32_t mndTransAppendRedoAction(STrans *pTrans, STransAction *pAction);
@@ -102,6 +105,7 @@ int32_t mndTransAppendUndoAction(STrans *pTrans, STransAction *pAction);
 void    mndTransSetRpcRsp(STrans *pTrans, void *pCont, int32_t contLen);
 void    mndTransSetCb(STrans *pTrans, ETrnFunc startFunc, ETrnFunc stopFunc, void *param, int32_t paramLen);
 void    mndTransSetDbName(STrans *pTrans, const char *dbname, const char *stbname);
+int32_t mndTransAddConflictDb(STrans *pTrans, const char *dbname);
 void    mndTransSetUserData(STrans *pTrans, void* data, int32_t dataLen);
 void    mndTransAddArbGroupId(STrans *pTrans, int32_t groupId);
 void    mndTransSetSerial(STrans *pTrans);

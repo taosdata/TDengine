@@ -23,155 +23,7 @@
 #include "tname.h"
 
 #define MALLOC_ALIGN_BYTES 32
-#define BLOCK_RECYCLE_MIN_ROWS 100000
-// blockEncode() writes an int32 row count and BitmapLen() rounds with +7.
-// Keep regular encoding within the row limit accepted by the bounded decoder.
 #define BLOCK_CODEC_MAX_ROWS (INT32_MAX - 7)
-
-static SSDataBlock*     gBlockRecycleHead = NULL;
-static volatile int64_t gBlockRecycleCurrentTime = 0;
-static TdThreadMutex    gBlockRecycleLock;
-static TdThreadOnce     gBlockRecycleLockOnce = PTHREAD_ONCE_INIT;
-static bool             gBlockRecycleLockReady = false;
-
-static void blockRecycleLockInit(void) {
-  int32_t code = taosThreadMutexInit(&gBlockRecycleLock, NULL);
-  if (code != TSDB_CODE_SUCCESS) {
-    uError("failed to initialize data block recycle lock, code:%s", tstrerror(code));
-    return;
-  }
-
-  gBlockRecycleLockReady = true;
-}
-
-static bool blockRecycleLock(void) {
-  if (taosThreadOnce(&gBlockRecycleLockOnce, blockRecycleLockInit) != TSDB_CODE_SUCCESS || !gBlockRecycleLockReady) {
-    return false;
-  }
-
-  return taosThreadMutexLock(&gBlockRecycleLock) == TSDB_CODE_SUCCESS;
-}
-
-static void blockRecycleUnlock(void) { (void)taosThreadMutexUnlock(&gBlockRecycleLock); }
-
-static uint64_t blockRecycleKey(const SSDataBlock* pBlock) {
-  uint64_t key = 1469598103934665603ULL;
-  if (pBlock == NULL || pBlock->pDataBlock == NULL) {
-    return 0;
-  }
-
-  int32_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
-  for (int32_t i = 0; i < numOfCols; ++i) {
-    const SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
-    if (pCol == NULL) {
-      return 0;
-    }
-    key ^= (uint16_t)pCol->info.type;
-    key *= 1099511628211ULL;
-    key ^= (uint32_t)pCol->info.bytes;
-    key *= 1099511628211ULL;
-    key ^= (uint16_t)pCol->info.colId;
-    key *= 1099511628211ULL;
-  }
-  return key ^ (uint32_t)numOfCols;
-}
-
-static void blockRecyclePutLocked(SSDataBlock* pBlock) {
-  pBlock->recycleNext = gBlockRecycleHead;
-  gBlockRecycleHead = pBlock;
-}
-
-static SSDataBlock* blockRecycleTake(void) {
-  if (!blockRecycleLock()) {
-    return NULL;
-  }
-
-  SSDataBlock* pBlock = gBlockRecycleHead;
-  if (pBlock != NULL) {
-    gBlockRecycleHead = pBlock->recycleNext;
-    pBlock->recycleNext = NULL;
-  }
-
-  blockRecycleUnlock();
-  return pBlock;
-}
-
-static void blockRecyclePut(SSDataBlock* pBlock) {
-  if (pBlock == NULL) {
-    return;
-  }
-
-  if (!blockRecycleLock()) {
-    blockDataDestroy(pBlock);
-    return;
-  }
-
-  blockRecyclePutLocked(pBlock);
-  blockRecycleUnlock();
-}
-
-void blockDataRecycleSetCurrentTime(int64_t currentTime) {
-  if (currentTime > 0) {
-    atomic_store_64(&gBlockRecycleCurrentTime, currentTime);
-  }
-}
-
-void blockDataRecycleTrimExpired(int64_t currentTime) {
-  if (currentTime <= 0) {
-    return;
-  }
-
-  if (!blockRecycleLock()) {
-    return;
-  }
-
-  SSDataBlock* pBlock = gBlockRecycleHead;
-  SSDataBlock* pExpired = NULL;
-  gBlockRecycleHead = NULL;
-  while (pBlock != NULL) {
-    SSDataBlock* pNext = pBlock->recycleNext;
-    pBlock->recycleNext = NULL;
-
-    if (pBlock->recycleTime <= 0) {
-      pBlock->recycleTime = currentTime;
-      blockRecyclePutLocked(pBlock);
-    } else if (currentTime < pBlock->recycleTime ||
-               currentTime - pBlock->recycleTime < BLOCK_RECYCLE_TIMEOUT_MS) {
-      blockRecyclePutLocked(pBlock);
-    } else {
-      pBlock->recycleNext = pExpired;
-      pExpired = pBlock;
-    }
-
-    pBlock = pNext;
-  }
-
-  blockRecycleUnlock();
-
-  while (pExpired != NULL) {
-    SSDataBlock* pNext = pExpired->recycleNext;
-    pExpired->recycleNext = NULL;
-    blockDataDestroy(pExpired);
-    pExpired = pNext;
-  }
-}
-
-void blockDataRecycleCleanup(void) {
-  if (!blockRecycleLock()) {
-    return;
-  }
-
-  SSDataBlock* pBlock = gBlockRecycleHead;
-  gBlockRecycleHead = NULL;
-  blockRecycleUnlock();
-
-  while (pBlock != NULL) {
-    SSDataBlock* pNext = pBlock->recycleNext;
-    pBlock->recycleNext = NULL;
-    blockDataDestroy(pBlock);
-    pBlock = pNext;
-  }
-}
 
 void colDataUpdateHasNull(SColumnInfoData* pColumnInfoData, int32_t numOfRows) {
   pColumnInfoData->hasNull = false;
@@ -663,7 +515,10 @@ int32_t colDataReassignVal(SColumnInfoData* pColumnInfoData, uint32_t dstRowIdx,
   return 0;
 }
 
-static int32_t colDataReserve(SColumnInfoData* pColumnInfoData, size_t newSize) {
+/* Reserve room for a var-length column's payload. Filling a column value by value otherwise
+ * grows this buffer on demand, and every growth copies what was written so far; callers that
+ * know how much a whole block needs reserve it once. */
+int32_t colDataReserve(SColumnInfoData* pColumnInfoData, size_t newSize) {
   if (!IS_VAR_DATA_TYPE(pColumnInfoData->info.type)) {
     return TSDB_CODE_SUCCESS;
   }
@@ -708,6 +563,8 @@ static bool colDataPointsIntoPayload(const SColumnInfoData* pColumnInfoData, con
   return true;
 }
 
+static inline void colDataClearNullBitsRange(char* bitmap, int32_t start, int32_t numRows);
+
 int32_t doCopyNItems(struct SColumnInfoData* pColumnInfoData, int32_t currentRow, const char* pData,
                             int32_t itemLen, int32_t numOfRows, bool trimValue) {
   if (numOfRows <= 0) {
@@ -729,6 +586,11 @@ int32_t doCopyNItems(struct SColumnInfoData* pColumnInfoData, int32_t currentRow
 
   uint64_t copyBytes = (uint64_t)numOfRows * (uint64_t)itemLen;
   bool     isVar = IS_VAR_DATA_TYPE(pColumnInfoData->info.type);
+  if (!isVar && pColumnInfoData->nullbitmap != NULL) {
+    /* A reused output block may carry stale null bits from earlier NULL rows; every row written
+     * here is non-NULL, so its null bit must be cleared along with the payload copy. */
+    colDataClearNullBitsRange(pColumnInfoData->nullbitmap, currentRow, numOfRows);
+  }
   size_t   startOffset = isVar ? pColumnInfoData->varmeta.length : (size_t)currentRow * itemLen;
   if (isVar) {
     if ((uint64_t)startOffset + copyBytes + BLOBSTR_HEADER_SIZE > INT32_MAX) {
@@ -1013,6 +875,7 @@ int32_t colDataMergeCol(SColumnInfoData* pColumnInfoData, int32_t numOfRow1, int
       memcpy(pColumnInfoData->pData + oldLen, pSource->pData, len);
     }
     pColumnInfoData->varmeta.length = len + oldLen;
+    pColumnInfoData->reassigned |= pSource->reassigned;
   } else {
     // The destination is sized by its own width while the copy below uses the source width (e.g. a CHAR_BYTES-wide
     // NULL-type source into a 0-byte destination), so refuse a wider source. A source without data is not copied, so
@@ -1225,6 +1088,61 @@ static bool colDataReuseBroadcast(SColumnInfoData* pDst, int32_t dstIdx,
   return true;
 }
 
+static inline void colDataClearNullBitsRange(char* bitmap, int32_t start, int32_t numRows) {
+  if (bitmap == NULL || numRows <= 0) {
+    return;
+  }
+  uint8_t* bm = (uint8_t*)bitmap;
+  int32_t  end = start + numRows;
+  int32_t  startByte = start >> NBIT;
+  int32_t  startBit = start & ((1 << NBIT) - 1);
+  int32_t  endByte = end >> NBIT;
+  int32_t  endBit = end & ((1 << NBIT) - 1);
+  if (startByte == endByte) {
+    uint8_t mask = (uint8_t)(((1u << numRows) - 1u) << (8 - startBit - numRows));
+    bm[startByte] &= (uint8_t)~mask;
+    return;
+  }
+  if (startBit != 0) {
+    uint8_t mask = (uint8_t)((1u << (8 - startBit)) - 1u);
+    bm[startByte] &= (uint8_t)~mask;
+    startByte++;
+  }
+  int32_t fullEnd = end >> NBIT;
+  if (fullEnd > startByte) {
+    memset(bm + startByte, 0, (size_t)(fullEnd - startByte));
+  }
+  if (endBit != 0) {
+    uint8_t mask = (uint8_t)(0xFFu << (8 - endBit));
+    bm[endByte] &= (uint8_t)~mask;
+  }
+}
+
+/* Copy numRows NULL bits between possibly unaligned ranges; returns true if any copied bit is set. */
+static inline bool colDataCopyNullBitsRange(char* dst, int32_t dstStart, const char* src, int32_t srcStart,
+                                            int32_t numRows) {
+  uint8_t*       dbm = (uint8_t*)dst;
+  const uint8_t* sbm = (const uint8_t*)src;
+  bool           any = false;
+  int32_t        done = 0;
+  while (done < numRows) {
+    int32_t  db = (dstStart + done) & ((1 << NBIT) - 1);
+    int32_t  sb = (srcStart + done) & ((1 << NBIT) - 1);
+    int32_t  chunk = TMIN(numRows - done, TMIN(8 - db, 8 - sb));
+    uint32_t mask = ((1u << chunk) - 1u);
+    uint32_t val = ((uint32_t)sbm[(srcStart + done) >> NBIT] >> (8 - sb - chunk)) & mask;
+    if (val != 0) {
+      any = true;
+    }
+    int32_t  dShift = 8 - db - chunk;
+    uint32_t dmask = mask << dShift;
+    int32_t  dByte = (dstStart + done) >> NBIT;
+    dbm[dByte] = (uint8_t)((dbm[dByte] & ~dmask) | (val << dShift));
+    done += chunk;
+  }
+  return any;
+}
+
 int32_t colDataAssignNRows(SColumnInfoData* pDst, int32_t dstIdx,
                            const SColumnInfoData* pSrc, int32_t srcIdx,
                            int32_t numOfRows) {
@@ -1261,24 +1179,20 @@ int32_t colDataAssignNRowsExt(SColumnInfoData* pDst, int32_t dstIdx,
       return TSDB_CODE_INVALID_PARA;
     }
     if (pSrc->hasNull) {
-      if (BitPos(dstIdx) == BitPos(srcIdx)) {
-        for (int32_t i = 0; i < numOfRows; ++i) {
-          if (0 == BitPos(dstIdx) && (i + (1 << NBIT) <= numOfRows)) {
-            BMCharPos(pDst->nullbitmap, dstIdx + i) = BMCharPos(pSrc->nullbitmap, srcIdx + i);
-            if (BMCharPos(pDst->nullbitmap, dstIdx + i)) {
-              pDst->hasNull = true;
-            }
-            i += (1 << NBIT) - 1;
-          } else {
-            if (colDataIsNull_f(pSrc, srcIdx + i)) {
-              colDataSetNull_f(pDst->nullbitmap, dstIdx + i);
-              pDst->hasNull = true;
-            } else {
-              colDataClearNull_f(pDst->nullbitmap, dstIdx + i);
-            }
+      bool optimized = false;
+      if (pSrc->nullbitmap != NULL && pDst->nullbitmap != NULL) {
+        if (pDst->nullbitmap != pSrc->nullbitmap || dstIdx == srcIdx) {
+          bool any = colDataCopyNullBitsRange(pDst->nullbitmap, dstIdx, pSrc->nullbitmap, srcIdx, numOfRows);
+          if (any) {
+            pDst->hasNull = true;
           }
+          optimized = true;
         }
-      } else {
+      } else if (pSrc->nullbitmap == NULL && pSrc->pData != NULL && pDst->nullbitmap != NULL) {
+        colDataClearNullBitsRange(pDst->nullbitmap, dstIdx, numOfRows);
+        optimized = true;
+      }
+      if (!optimized) {
         for (int32_t i = 0; i < numOfRows; ++i) {
           if (colDataIsNull_f(pSrc, srcIdx + i)) {
             colDataSetNull_f(pDst->nullbitmap, dstIdx + i);
@@ -1291,14 +1205,34 @@ int32_t colDataAssignNRowsExt(SColumnInfoData* pDst, int32_t dstIdx,
     } else if (NULL != pDst->nullbitmap) {
       // Destination buffers can be reused after a NULL-producing operation.
       // A non-NULL source must overwrite those stale bitmap bits as well.
-      for (int32_t i = 0; i < numOfRows; ++i) {
-        colDataClearNull_f(pDst->nullbitmap, dstIdx + i);
-      }
+      colDataClearNullBitsRange(pDst->nullbitmap, dstIdx, numOfRows);
     }
 
     if (pSrc->pData != NULL) {
-      memcpy(pDst->pData + pDst->info.bytes * dstIdx, pSrc->pData + pSrc->info.bytes * srcIdx,
-             pDst->info.bytes * numOfRows);
+      char*       dst = pDst->pData + pDst->info.bytes * dstIdx;
+      const char* src = pSrc->pData + pSrc->info.bytes * srcIdx;
+      int32_t     bytes = pDst->info.bytes;
+      if (1 == numOfRows) {
+        if (8 == bytes) {
+          uint64_t v = 0;
+          memcpy(&v, src, 8);
+          memcpy(dst, &v, 8);
+        } else if (4 == bytes) {
+          uint32_t v = 0;
+          memcpy(&v, src, 4);
+          memcpy(dst, &v, 4);
+        } else if (2 == bytes) {
+          uint16_t v = 0;
+          memcpy(&v, src, 2);
+          memcpy(dst, &v, 2);
+        } else if (1 == bytes) {
+          dst[0] = src[0];
+        } else {
+          memcpy(dst, src, (size_t)bytes);
+        }
+      } else {
+        memcpy(dst, src, (size_t)bytes * numOfRows);
+      }
     }
   }
 
@@ -1654,6 +1588,34 @@ static void colDataRecalcReassignedVarLength(SColumnInfoData* pCol, size_t numOf
   pCol->varmeta.length = (uint32_t)newLength;
 }
 
+static void colDataKeepFirstVarRows(SColumnInfoData* pCol, size_t keep,
+                                    size_t total) {
+  int32_t* offsets = pCol->varmeta.offset;
+  if (offsets == NULL) {
+    return;
+  }
+
+  // A discarded row can share its payload with a retained row.
+  if (pCol->reassigned) {
+    colDataRecalcReassignedVarLength(pCol, keep);
+  } else if (pCol->varmeta.length > 0) {
+    int32_t end = offsets[keep];
+    if (end < 0) {
+      end = 0;
+      for (size_t i = keep; i > 0; --i) {
+        int32_t start = offsets[i - 1];
+        if (start >= 0) {
+          end = start + calcStrBytesByType(pCol->info.type,
+                                          pCol->pData + start);
+          break;
+        }
+      }
+    }
+    pCol->varmeta.length = end;
+  }
+  memset(offsets + keep, 0, (total - keep) * sizeof(*offsets));
+}
+
 void blockDataShrinkNRows(SSDataBlock* pBlock, int32_t numOfRows) {
   if (numOfRows == 0) {
     return;
@@ -1672,12 +1634,8 @@ void blockDataShrinkNRows(SSDataBlock* pBlock, int32_t numOfRows) {
     }
 
     if (IS_VAR_DATA_TYPE(pCol->info.type)) {
-      if (pCol->reassigned) {
-        colDataRecalcReassignedVarLength(pCol, (size_t)(pBlock->info.rows - numOfRows));
-      } else {
-        pCol->varmeta.length = pCol->varmeta.offset[pBlock->info.rows - numOfRows];
-      }
-      memset(pCol->varmeta.offset + pBlock->info.rows - numOfRows, 0, sizeof(*pCol->varmeta.offset) * numOfRows);
+      colDataKeepFirstVarRows(pCol, pBlock->info.rows - numOfRows,
+                              pBlock->info.rows);
     } else {
       int32_t i = pBlock->info.rows - numOfRows;
       for (; i < pBlock->info.rows; ++i) {
@@ -2699,6 +2657,8 @@ enum {
   BLOCK_SORT_CMP_U16,
   BLOCK_SORT_CMP_U32,
   BLOCK_SORT_CMP_U64,
+  BLOCK_SORT_CMP_F32,
+  BLOCK_SORT_CMP_F64,
 };
 
 typedef struct SSDataBlockSortHelper {
@@ -2715,6 +2675,156 @@ typedef struct SSDataBlockSortHelper {
 } SSDataBlockSortHelper;
 
 #define BLOCK_SORT_CMP3(lv, rv) ((lv) > (rv) ? 1 : ((lv) < (rv) ? -1 : 0))
+
+static FORCE_INLINE int32_t compareSingleKeyFloat(float p1, float p2) {
+  if (isnan(p1) && isnan(p2)) {
+    return 0;
+  }
+  if (isnan(p1)) {
+    return -1;
+  }
+  if (isnan(p2)) {
+    return 1;
+  }
+  if (FLT_EQUAL(p1, p2)) {
+    return 0;
+  }
+  return FLT_GREATER(p1, p2) ? 1 : -1;
+}
+
+static FORCE_INLINE int32_t compareSingleKeyDouble(double p1, double p2) {
+  if (isnan(p1) && isnan(p2)) {
+    return 0;
+  }
+  if (isnan(p1)) {
+    return -1;
+  }
+  if (isnan(p2)) {
+    return 1;
+  }
+  if (DBL_EQUAL(p1, p2)) {
+    return 0;
+  }
+  return DBL_GREATER(p1, p2) ? 1 : -1;
+}
+
+/*
+ * Specialized copy of taosqsort_r's exact introsort sequence for an int32 row-index
+ * array ordered by a non-NULL double key column. Keeping the same pivot and swap
+ * operations preserves the deterministic order of equal keys while removing the
+ * per-comparison indirect call and key-kind dispatch from the hot loop.
+ */
+static FORCE_INLINE int32_t blockDoubleKeyCmp(const int32_t* arr, const double* data, int32_t a, int32_t b, bool desc) {
+  int32_t ret = compareSingleKeyDouble(data[arr[a]], data[arr[b]]);
+  return desc ? -ret : ret;
+}
+
+static void blockSortIndexByDouble(int32_t* arr, const double* data, int32_t nelem, bool desc) {
+  const int32_t MAX_THRESH = 6;
+  if (nelem <= 0) return;
+  int32_t stackLo[CHAR_BIT * sizeof(size_t)];
+  int32_t stackHi[CHAR_BIT * sizeof(size_t)];
+  int32_t top = 0;
+  if (nelem > MAX_THRESH) {
+    int32_t lo = 0;
+    int32_t hi = nelem - 1;
+    stackLo[top] = 0;
+    stackHi[top] = 0;
+    ++top;
+    while (top > 0) {
+      int32_t mid = lo + ((hi - lo) >> 1);
+      if (blockDoubleKeyCmp(arr, data, mid, lo, desc) < 0) {
+        int32_t t = arr[mid];
+        arr[mid] = arr[lo];
+        arr[lo] = t;
+      }
+      bool jumped = false;
+      if (blockDoubleKeyCmp(arr, data, hi, mid, desc) < 0) {
+        int32_t t = arr[mid];
+        arr[mid] = arr[hi];
+        arr[hi] = t;
+      } else {
+        jumped = true;
+      }
+      if (!jumped && blockDoubleKeyCmp(arr, data, mid, lo, desc) < 0) {
+        int32_t t = arr[mid];
+        arr[mid] = arr[lo];
+        arr[lo] = t;
+      }
+
+      int32_t left = lo + 1;
+      int32_t right = hi - 1;
+      do {
+        while (blockDoubleKeyCmp(arr, data, left, mid, desc) < 0) ++left;
+        while (blockDoubleKeyCmp(arr, data, mid, right, desc) < 0) --right;
+        if (left < right) {
+          int32_t t = arr[left];
+          arr[left] = arr[right];
+          arr[right] = t;
+          if (mid == left)
+            mid = right;
+          else if (mid == right)
+            mid = left;
+          ++left;
+          --right;
+        } else if (left == right) {
+          ++left;
+          --right;
+          break;
+        }
+      } while (left <= right);
+
+      if ((right - lo) >= 0 && (right - lo) <= MAX_THRESH) {
+        if ((hi - left) >= 0 && (hi - left) <= MAX_THRESH) {
+          --top;
+          lo = stackLo[top];
+          hi = stackHi[top];
+        } else {
+          lo = left;
+        }
+      } else if ((hi - left) >= 0 && (hi - left) <= MAX_THRESH) {
+        hi = right;
+      } else if ((right - lo) > (hi - left)) {
+        stackLo[top] = lo;
+        stackHi[top] = right;
+        ++top;
+        lo = left;
+      } else {
+        stackLo[top] = left;
+        stackHi[top] = hi;
+        ++top;
+        hi = right;
+      }
+    }
+  }
+
+  int32_t  thresh = TMIN(nelem - 1, MAX_THRESH);
+  int32_t  tmp = 0;
+  for (int32_t run = 1; run <= thresh; ++run) {
+    if (blockDoubleKeyCmp(arr, data, run, tmp, desc) < 0) {
+      tmp = run;
+    }
+  }
+  if (tmp != 0) {
+    int32_t t = arr[tmp];
+    arr[tmp] = arr[0];
+    arr[0] = t;
+  }
+  for (int32_t run = 1; run < nelem; ++run) {
+    int32_t t = run - 1;
+    while (t >= 0 && blockDoubleKeyCmp(arr, data, run, t, desc) < 0) {
+      --t;
+    }
+    ++t;
+    if (t != run) {
+      int32_t v = arr[run];
+      for (int32_t j = run; j > t; --j) {
+        arr[j] = arr[j - 1];
+      }
+      arr[t] = v;
+    }
+  }
+}
 
 static int32_t dataBlockSingleKeyCompar(const void* p1, const void* p2, const void* param) {
   const SSDataBlockSortHelper* pHelper = (const SSDataBlockSortHelper*)param;
@@ -2752,6 +2862,14 @@ static int32_t dataBlockSingleKeyCompar(const void* p1, const void* p2, const vo
       break;
     case BLOCK_SORT_CMP_U64:
       ret = BLOCK_SORT_CMP3(*(const uint64_t*)(pData + (int64_t)left * 8), *(const uint64_t*)(pData + (int64_t)right * 8));
+      break;
+    case BLOCK_SORT_CMP_F32:
+      ret = compareSingleKeyFloat(*(const float*)(pData + (int64_t)left * 4),
+                                  *(const float*)(pData + (int64_t)right * 4));
+      break;
+    case BLOCK_SORT_CMP_F64:
+      ret = compareSingleKeyDouble(*(const double*)(pData + (int64_t)left * 8),
+                                   *(const double*)(pData + (int64_t)right * 8));
       break;
     default: {
       // float/double and anything exotic: the library comparator obtained from
@@ -3636,10 +3754,10 @@ int32_t blockDataSortEx(SSDataBlock* pDataBlock, SArray* pOrderInfo, SBlockSortS
             helper.keyCmpKind = BLOCK_SORT_CMP_U64;
             break;
           case TSDB_DATA_TYPE_FLOAT:
+            helper.keyCmpKind = pOrder->compFn == NULL ? BLOCK_SORT_CMP_F32 : BLOCK_SORT_CMP_FN;
+            break;
           case TSDB_DATA_TYPE_DOUBLE:
-            // value comparison goes through the library comparator so NaN and
-            // signed-zero semantics stay identical
-            helper.keyCmpKind = BLOCK_SORT_CMP_FN;
+            helper.keyCmpKind = pOrder->compFn == NULL ? BLOCK_SORT_CMP_F64 : BLOCK_SORT_CMP_FN;
             break;
           default:
             fastEligible = false;
@@ -3669,7 +3787,11 @@ int32_t blockDataSortEx(SSDataBlock* pDataBlock, SArray* pOrderInfo, SBlockSortS
 
   terrno = 0;
   if (!indexReady) {
-    taosqsort_r(pScratch->index, rows, sizeof(int32_t), &helper, comparFn);
+    if (comparFn == dataBlockSingleKeyCompar && helper.keyCmpKind == BLOCK_SORT_CMP_F64) {
+      blockSortIndexByDouble(pScratch->index, (const double*)helper.pKeyCol->pData, (int32_t)rows, helper.keyDesc);
+    } else {
+      taosqsort_r(pScratch->index, rows, sizeof(int32_t), &helper, comparFn);
+    }
   }
   if (terrno) {
     code = terrno;
@@ -4032,29 +4154,6 @@ void blockDataDestroy(SSDataBlock* pBlock) {
   taosMemoryFreeClear(pBlock);
 }
 
-void blockDataRecycle(SSDataBlock* pBlock) {
-  if (pBlock == NULL) {
-    return;
-  }
-
-  // Only direct local scan blocks are eligible. All other callers retain the
-  // original destroy path, including SMA and ordinary query result blocks.
-  if (!pBlock->recycleEnabled || pBlock->info.capacity <= BLOCK_RECYCLE_MIN_ROWS ||
-      pBlock->info.capacity == 0 || pBlock->pBlockAgg != NULL || pBlock->info.pBlockAgg != NULL) {
-    blockDataDestroy(pBlock);
-    return;
-  }
-
-  pBlock->recycleKey = blockRecycleKey(pBlock);
-  if (pBlock->recycleKey == 0) {
-    blockDataDestroy(pBlock);
-    return;
-  }
-
-  pBlock->recycleTime = atomic_load_64(&gBlockRecycleCurrentTime);
-  blockRecyclePut(pBlock);
-}
-
 // todo remove it
 int32_t assignOneDataBlock(SSDataBlock* dst, const SSDataBlock* src) {
   int32_t code = 0;
@@ -4283,7 +4382,6 @@ int32_t createOneDataBlock(const SSDataBlock* pDataBlock, bool copyData, SSDataB
   pDstBlock->info.rowSize = 0;
   pDstBlock->info.id = pDataBlock->info.id;
   pDstBlock->info.blankFill = pDataBlock->info.blankFill;
-  pDstBlock->recycleKey = pDataBlock->recycleKey;
 
   size_t numOfCols = taosArrayGetSize(pDataBlock->pDataBlock);
   for (int32_t i = 0; i < numOfCols; ++i) {
@@ -4352,71 +4450,6 @@ int32_t createOneDataBlock(const SSDataBlock* pDataBlock, bool copyData, SSDataB
 _exit:
   
   return code;
-}
-
-int32_t createOneDataBlockFromRecycle(const SSDataBlock* pDataBlock, SSDataBlock** pResBlock, bool* pReused) {
-  int32_t code = TSDB_CODE_SUCCESS;
-  QRY_PARAM_CHECK(pResBlock);
-  if (pReused != NULL) {
-    *pReused = false;
-  }
-  if (pDataBlock == NULL) {
-    return TSDB_CODE_INVALID_PARA;
-  }
-
-  uint64_t key = blockRecycleKey(pDataBlock);
-  SSDataBlock* pBlock = blockRecycleTake();
-
-  if (pBlock == NULL || pBlock->recycleKey != key || pBlock->info.capacity < (uint32_t)pDataBlock->info.rows) {
-    if (pBlock != NULL) {
-      blockRecyclePut(pBlock);
-    }
-    return createOneDataBlock(pDataBlock, false, pResBlock);
-  }
-
-  blockDataReset(pBlock);
-  if (IS_VAR_DATA_TYPE(pBlock->info.pks[0].type)) {
-    taosMemoryFreeClear(pBlock->info.pks[0].pData);
-    taosMemoryFreeClear(pBlock->info.pks[1].pData);
-  }
-
-  uint32_t capacity = pBlock->info.capacity;
-  pBlock->info = pDataBlock->info;
-  pBlock->info.lastScanCandidate = false;
-  pBlock->info.pBlockAgg = NULL;
-  pBlock->info.pks[0].pData = NULL;
-  pBlock->info.pks[1].pData = NULL;
-  pBlock->info.rows = 0;
-  pBlock->info.capacity = capacity;
-  pBlock->info.id = pDataBlock->info.id;
-  pBlock->info.blankFill = pDataBlock->info.blankFill;
-  pBlock->recycleKey = key;
-  pBlock->recycleEnabled = true;
-
-  int32_t numOfCols = taosArrayGetSize(pDataBlock->pDataBlock);
-  for (int32_t i = 0; i < numOfCols; ++i) {
-    SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
-    const SColumnInfoData* pTemplateCol = taosArrayGet(pDataBlock->pDataBlock, i);
-    if (pCol == NULL || pTemplateCol == NULL) {
-      blockDataDestroy(pBlock);
-      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
-    }
-    pCol->info = pTemplateCol->info;
-    pCol->hasNull = false;
-    pCol->reassigned = false;
-  }
-
-  code = copyPkVal(&pBlock->info, &pDataBlock->info);
-  if (code != TSDB_CODE_SUCCESS) {
-    blockDataDestroy(pBlock);
-    return code;
-  }
-
-  if (pReused != NULL) {
-    *pReused = true;
-  }
-  *pResBlock = pBlock;
-  return TSDB_CODE_SUCCESS;
 }
 
 int32_t createOneDataBlockWithColArray(const SSDataBlock* pDataBlock, SArray* pColArray, SSDataBlock** pResBlock) {
@@ -4784,11 +4817,16 @@ static int32_t colDataMoveVarData(SColumnInfoData* pColInfoData, size_t start, s
 
 static void colDataTrimFirstNRows(SColumnInfoData* pColInfoData, size_t n, size_t total) {
   if (IS_VAR_DATA_TYPE(pColInfoData->info.type)) {
-    // pColInfoData->varmeta.length = colDataMoveVarData(pColInfoData, n, total);
-    (void)memmove(pColInfoData->varmeta.offset, &pColInfoData->varmeta.offset[n], (total - n) * sizeof(int32_t));
-
-    // clear the offset value of the unused entries.
-    memset(&pColInfoData->varmeta.offset[total - n], 0, n);
+    int32_t* offsets = pColInfoData->varmeta.offset;
+    if (offsets == NULL) {
+      return;
+    }
+    (void)memmove(offsets, offsets + n, (total - n) * sizeof(*offsets));
+    memset(offsets + (total - n), 0, n * sizeof(*offsets));
+    // Merging this column can leave a gap before the first retained value.
+    if (pColInfoData->varmeta.length > 0) {
+      pColInfoData->reassigned = true;
+    }
   } else {
     int32_t bytes = pColInfoData->info.bytes;
     (void)memmove(pColInfoData->pData, ((char*)pColInfoData->pData + n * bytes), (total - n) * bytes);
@@ -4796,13 +4834,9 @@ static void colDataTrimFirstNRows(SColumnInfoData* pColInfoData, size_t n, size_
   }
 }
 
-// Trim the leading `n` rows of a variable-length column and reclaim the payload they occupy.
-// colDataTrimFirstNRows() only shifts the offset array, so the bytes of the dropped rows stay in
-// pData and are still handed to blockEncode(). Rows are stored back-to-back, so every kept row
-// can be moved towards the beginning of pData and rebased; a row is only ever moved to a position
-// that is not beyond its own source, so no row that is still to be moved can be overwritten.
-// Returns false when the column is not the expected contiguous layout, which leaves the column
-// untouched so the caller can fall back to the cheap offset-only trim.
+// Reclaim the skipped payload when rows are stored back-to-back. Each
+// retained row moves towards the start without overwriting unread rows.
+// On failure leave the column untouched for the offset-only fallback.
 static bool colDataTrimFirstNRowsCompact(SColumnInfoData* pColInfoData, size_t n, size_t total) {
   if (pColInfoData->pData == NULL || pColInfoData->varmeta.offset == NULL || pColInfoData->reassigned) {
     return false;
@@ -4901,37 +4935,7 @@ int32_t blockDataTrimFirstRowsCompact(SSDataBlock* pBlock, size_t n) {
 static void colDataKeepFirstNRows(SColumnInfoData* pColInfoData, size_t n, size_t total) {
   if (n >= total || n == 0) return;
   if (IS_VAR_DATA_TYPE(pColInfoData->info.type)) {
-    if (pColInfoData->reassigned) {
-      colDataRecalcReassignedVarLength(pColInfoData, n);
-    } else if (pColInfoData->varmeta.length != 0) {
-      int32_t newLen = pColInfoData->varmeta.offset[n];
-      if (-1 == newLen) {
-        for (int i = n - 1; i >= 0; --i) {
-          newLen = pColInfoData->varmeta.offset[i];
-          if (newLen != -1) {
-            newLen += calcStrBytesByType(pColInfoData->info.type, pColInfoData->pData + newLen);
-            // if (pColInfoData->info.type == TSDB_DATA_TYPE_JSON) {
-            //   newLen += getJsonValueLen(pColInfoData->pData + newLen);
-            // } else if (IS_STR_DATA_BLOB(pColInfoData->info.type)) {
-            //   newLen += blobDataTLen(pColInfoData->pData + newLen);
-            // } else {
-            //   newLen += varDataTLen(pColInfoData->pData + newLen);
-            // }
-            break;
-          }
-        }
-      }
-      if (newLen < 0) {
-        // All kept rows are NULL  -  no valid var data belongs to them.
-        uDebug("colDataKeepFirstNRows: all kept rows are NULL, newLen:%d old:%u, reset length to 0",
-               newLen, pColInfoData->varmeta.length);
-        pColInfoData->varmeta.length = 0;
-      } else {
-        pColInfoData->varmeta.length = newLen;
-      }
-    }
-    // pColInfoData->varmeta.length = colDataMoveVarData(pColInfoData, 0, n);
-    memset(&pColInfoData->varmeta.offset[n], 0, total - n);
+    colDataKeepFirstVarRows(pColInfoData, n, total);
   }
 }
 
@@ -6037,19 +6041,33 @@ int32_t blockEncodeImpl(const SSDataBlock* pBlock, char* data, size_t dataBuflen
     char* encodedOffsets = data;
     size_t metaSize = 0;
     if (IS_VAR_DATA_TYPE(pColRes->info.type)) {
-      if (IS_STR_DATA_BLOB(pColRes->info.type)) {
-        metaSize = numOfRows * sizeof(int32_t);
-        if (dataLen + metaSize > dataBuflen) goto _exit;
+      metaSize = numOfRows * sizeof(int32_t);
+      if (dataLen + metaSize > dataBuflen) goto _exit;
+      if (pColRes->varmeta.offset != NULL) {
         memcpy(data, pColRes->varmeta.offset, metaSize);
       } else {
-        metaSize = numOfRows * sizeof(int32_t);
-        if (dataLen + metaSize > dataBuflen) goto _exit;
-        memcpy(data, pColRes->varmeta.offset, metaSize);
+        // A pruned (noData) column stores no offsets; -1 marks every row as NULL.
+        memset(data, 0xFF, metaSize);
       }
     } else {
       metaSize = BitmapLen((size_t)numOfRows);
       if (dataLen + metaSize > dataBuflen) goto _exit;
-      memcpy(data, pColRes->nullbitmap, metaSize);
+      if (pColRes->nullbitmap != NULL) {
+        memcpy(data, pColRes->nullbitmap, metaSize);
+      } else if (pColRes->pData != NULL) {
+        // No bitmap means the column has no NULLs.
+        memset(data, 0, metaSize);
+      } else {
+        /*
+         * A pruned (noData) column has no storage at all: its rows carry no value, so encode
+         * every one of them as NULL. Writing the missing bitmap here keeps a scan whose
+         * projection was pruned encodable -- the WAL response path serializes the block as-is.
+         */
+        memset(data, 0xFF, metaSize);
+        if ((numOfRows & 7) != 0) {
+          ((uint8_t*)data)[metaSize - 1] &= (uint8_t)(0xFFu << (8 - (numOfRows & 7)));
+        }
+      }
     }
 
     data += metaSize;
@@ -6090,11 +6108,19 @@ int32_t blockEncodeImpl(const SSDataBlock* pBlock, char* data, size_t dataBuflen
 
       if (pColRes->pData != NULL) {
         (void)memmove(data, pColRes->pData, colSizes[col]);
+      } else {
+        // A pruned (noData) column has no payload; keep the frame deterministic.
+        memset(data, 0, colSizes[col]);
       }
       data += colSizes[col];
     }
 
-    if (colSizes[col] <= 0 && !colDataIsNull_s(pColRes, 0) && pColRes->info.type != TSDB_DATA_TYPE_NULL) {
+    // A pruned (noData) column has no bitmap or offsets to inspect, and it is encoded as NULL
+    // on purpose; only a column that carries null information can be diagnosed here.
+    bool hasNullStorage = IS_VAR_DATA_TYPE(pColRes->info.type) ? (pColRes->varmeta.offset != NULL)
+                                                               : (pColRes->nullbitmap != NULL);
+    if (colSizes[col] <= 0 && hasNullStorage && !colDataIsNull_s(pColRes, 0) &&
+        pColRes->info.type != TSDB_DATA_TYPE_NULL) {
       uWarn("Invalid colSize:%d colIdx:%d colType:%d while encoding block", colSizes[col], col, pColRes->info.type);
       //terrno = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
       //return -1;
@@ -6517,6 +6543,35 @@ static bool blockValidateVariableColumn(const char* pData, size_t dataLen, size_
                                         size_t columnDataOffset, int32_t numOfRows, int8_t type,
                                         uint32_t decodedColLen) {
   if (pData == NULL || columnDataOffset > dataLen || decodedColLen > dataLen - columnDataOffset) return false;
+
+  if (IS_STR_DATA_TYPE(type)) {
+    const char*    pMeta = pData + columnMetaOffset;
+    const uint8_t* pColumnData = (const uint8_t*)pData + columnDataOffset;
+    if (decodedColLen < VARSTR_HEADER_SIZE) {
+      for (int32_t row = 0; row < numOfRows; ++row) {
+        int32_t valueOffset = 0;
+        memcpy(&valueOffset, pMeta + (size_t)row * sizeof(int32_t), sizeof(valueOffset));
+        if (valueOffset == -1) continue;
+        // The decoder normalizes zero offsets in an empty variable column to NULL.
+        if (decodedColLen == 0 && valueOffset == 0) continue;
+        return false;
+      }
+      return columnMetaOffset + (size_t)numOfRows * sizeof(int32_t) == columnDataOffset;
+    }
+
+    const uint32_t maxOffset = decodedColLen - VARSTR_HEADER_SIZE;
+    for (int32_t row = 0; row < numOfRows; ++row) {
+      int32_t valueOffset = 0;
+      memcpy(&valueOffset, pMeta + (size_t)row * sizeof(int32_t), sizeof(valueOffset));
+      if (valueOffset == -1) continue;
+      uint32_t uOffset = (uint32_t)valueOffset;
+      if (uOffset > maxOffset) return false;
+      VarDataLenT payloadLen = 0;
+      memcpy(&payloadLen, pColumnData + uOffset, sizeof(payloadLen));
+      if ((uint32_t)payloadLen > maxOffset - uOffset) return false;
+    }
+    return columnMetaOffset + (size_t)numOfRows * sizeof(int32_t) == columnDataOffset;
+  }
 
   for (int32_t row = 0; row < numOfRows; ++row) {
     int32_t valueOffset = 0;
@@ -7188,6 +7243,58 @@ int32_t blockDataCheck(const SSDataBlock* pDataBlock) {
   return TSDB_CODE_SUCCESS;
 }
 
+/*
+ * A block that travels on its own must be readable without any other object.
+ *
+ * The only way a block can fail that is a var-len column whose stored offset falls outside the
+ * buffer the column owns: the reader would then follow the offset into memory belonging to
+ * somebody else, and no copy of the block would change that. Every other shape -- zero rows,
+ * multi-group markers, SMA rows, shared payloads, borrowed page buffers -- is a layout the
+ * consumer can read from the block alone, so none of them is inspected here.
+ *
+ * Handoff is the producer's contract, so this never restricts what may be transferred; it reports
+ * a producer that built a block it cannot justify handing over.
+ */
+int32_t blockDataAssertSelfContained(const SSDataBlock* pBlock) {
+  if (pBlock == NULL || pBlock->info.rows <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t numOfCols = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
+  for (int32_t i = 0; i < numOfCols; ++i) {
+    const SColumnInfoData* pCol = (const SColumnInfoData*)taosArrayGet(pBlock->pDataBlock, i);
+    if (pCol == NULL || !IS_VAR_DATA_TYPE(pCol->info.type) || pCol->info.noData) {
+      continue;
+    }
+
+    // A var-len column with rows but no offset array cannot be read at all. Its payload buffer may
+    // legitimately stay NULL while every value is null, so that one is checked per row below.
+    if (pCol->varmeta.offset == NULL) {
+      uError("block handoff: column %d (slot %d) has %" PRId64 " rows but no var-len offsets", i, pCol->info.slotId,
+             pBlock->info.rows);
+      return TSDB_CODE_INTERNAL_ERROR;
+    }
+
+    for (int32_t r = 0; r < pBlock->info.rows; ++r) {
+      int32_t offset = pCol->varmeta.offset[r];
+      if (offset < 0) {
+        continue;  // null value, signalled by a negative offset
+      }
+
+      // The offset has to name a payload that fits: at least a length header, and no more than
+      // what is left of the column's own buffer.
+      if (offset > pCol->varmeta.length ||
+          pCol->varmeta.length - offset < (int32_t)VARSTR_HEADER_SIZE) {
+        uError("block handoff: column %d (slot %d) row %d points at offset %d of a %d byte buffer", i,
+               pCol->info.slotId, r, offset, pCol->varmeta.length);
+        return TSDB_CODE_INTERNAL_ERROR;
+      }
+    }
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t getFirstNotSmallerThanTSRowNum(const char* pts, int32_t startRow, int32_t numOfRows, TSKEY ts) {
   int32_t rowNum = -1;
   if (numOfRows < 7) {
@@ -7697,6 +7804,255 @@ int32_t blockEncodeAsRows(const SSDataBlock* pBlock, char* data, size_t dataBufl
 _exit:
   uError("blockEncode dataLen:%" PRId64 ", dataBuflen:%zu", dataLen, dataBuflen);
   return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+}
+
+static int32_t blockGetSelectedVarDataLen(const SColumnInfoData* pColumn, const int32_t* pRowIndexes,
+                                          int32_t numOfRows, int64_t* pDataLen) {
+  int64_t dataLen = 0;
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t row = pRowIndexes[i];
+    if (colDataIsNull_s(pColumn, row)) {
+      continue;
+    }
+    if (NULL == pColumn->pData || pColumn->varmeta.offset[row] < 0 ||
+        pColumn->varmeta.offset[row] >= pColumn->varmeta.length) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    int32_t len = calcStrBytesByType(pColumn->info.type, colDataGetData(pColumn, row));
+    if (len <= 0 || len > pColumn->varmeta.length - pColumn->varmeta.offset[row] || dataLen > INT32_MAX - len) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    dataLen += len;
+  }
+  *pDataLen = dataLen;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t blockCheckSelectedRows(const SSDataBlock* pBlock, const int32_t* pRowIndexes, int32_t numOfRows) {
+  if (NULL == pBlock || NULL == pRowIndexes || numOfRows <= 0 || numOfRows > pBlock->info.rows) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    if (pRowIndexes[i] < 0 || pRowIndexes[i] >= pBlock->info.rows) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t blockGetSelectedEncodeSize(const SSDataBlock* pBlock, const int32_t* pRowIndexes, int32_t numOfRows,
+                                          int32_t* pSize) {
+  int32_t code = blockCheckSelectedRows(pBlock, pRowIndexes, numOfRows);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+
+  int64_t totalSize = blockDataGetSerialMetaSize(taosArrayGetSize(pBlock->pDataBlock));
+  for (int32_t col = 0; col < (int32_t)taosArrayGetSize(pBlock->pDataBlock); ++col) {
+    const SColumnInfoData* pColumn = taosArrayGet(pBlock->pDataBlock, col);
+    if (NULL == pColumn) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    int64_t dataLen = 0;
+    if (IS_VAR_DATA_TYPE(pColumn->info.type)) {
+      code = blockGetSelectedVarDataLen(pColumn, pRowIndexes, numOfRows, &dataLen);
+      if (TSDB_CODE_SUCCESS != code) {
+        return code;
+      }
+      totalSize += (int64_t)numOfRows * sizeof(int32_t);
+    } else if (pColumn->info.type != TSDB_DATA_TYPE_NULL) {
+      if (pColumn->info.bytes <= 0 || (int64_t)pColumn->info.bytes * numOfRows > INT32_MAX) {
+        return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      }
+      dataLen = (int64_t)pColumn->info.bytes * numOfRows;
+    }
+    if (!IS_VAR_DATA_TYPE(pColumn->info.type)) {
+      totalSize += BitmapLen(numOfRows);
+    }
+    totalSize += dataLen;
+    if (totalSize > INT32_MAX) {
+      return TSDB_CODE_OUT_OF_BUFFER;
+    }
+  }
+  *pSize = (int32_t)totalSize;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t blockGetEncodeSizeOfSelectedRows(const SSDataBlock* pBlock, const int32_t* pRowIndexes, int32_t numOfRows) {
+  int32_t size = 0;
+  int32_t code = blockGetSelectedEncodeSize(pBlock, pRowIndexes, numOfRows, &size);
+  if (TSDB_CODE_SUCCESS != code) {
+    terrno = code;
+    return -1;
+  }
+  return size;
+}
+
+int32_t blockGetEncodeMaxSizeOfSelectedRows(const SSDataBlock* pBlock, int32_t numOfRows, int32_t* pSize) {
+  if (NULL == pBlock || NULL == pSize || numOfRows <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (numOfRows > pBlock->info.rows) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t code = blockDataCheck(pBlock);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+
+  int64_t totalSize = blockDataGetSerialMetaSize(taosArrayGetSize(pBlock->pDataBlock));
+  for (int32_t col = 0; col < (int32_t)taosArrayGetSize(pBlock->pDataBlock); ++col) {
+    const SColumnInfoData* pColumn = taosArrayGet(pBlock->pDataBlock, col);
+    if (NULL == pColumn || pColumn->info.bytes < 0) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+
+    if (IS_VAR_DATA_TYPE(pColumn->info.type)) {
+      totalSize += (int64_t)numOfRows * (sizeof(int32_t) + pColumn->info.bytes);
+    } else {
+      totalSize += BitmapLen(numOfRows);
+      if (pColumn->info.type != TSDB_DATA_TYPE_NULL) {
+        totalSize += (int64_t)numOfRows * pColumn->info.bytes;
+      }
+    }
+    if (totalSize > INT32_MAX) {
+      return TSDB_CODE_OUT_OF_BUFFER;
+    }
+  }
+
+  *pSize = (int32_t)totalSize;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t blockEncodeSelectedRows(const SSDataBlock* pBlock, char* data, size_t dataBuflen, int32_t numOfCols,
+                                const int32_t* pRowIndexes, int32_t numOfRows, int32_t* pLen) {
+  if (NULL == pBlock || NULL == data || NULL == pLen || numOfCols <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pLen = 0;
+  if (numOfCols != taosArrayGetSize(pBlock->pDataBlock)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t code = blockDataCheck(pBlock);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  code = blockCheckSelectedRows(pBlock, pRowIndexes, numOfRows);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  int32_t encodedLen = blockDataGetSerialMetaSize(numOfCols);
+  if (encodedLen <= 0 || (size_t)encodedLen > dataBuflen) {
+    return TSDB_CODE_OUT_OF_BUFFER;
+  }
+
+  char* pData = data;
+  *(int32_t*)pData = BLOCK_VERSION_1;
+  pData += sizeof(int32_t);
+  int32_t* pActualLen = (int32_t*)pData;
+  pData += sizeof(int32_t);
+  *(int32_t*)pData = numOfRows;
+  pData += sizeof(int32_t);
+  *(int32_t*)pData = numOfCols;
+  pData += sizeof(int32_t);
+  *(int32_t*)pData = (1 << 31);
+  pData += sizeof(int32_t);
+  uint64_t* pGroupId = (uint64_t*)pData;
+  pData += sizeof(uint64_t);
+
+  for (int32_t col = 0; col < numOfCols; ++col) {
+    const SColumnInfoData* pColumn = taosArrayGet(pBlock->pDataBlock, col);
+    if (NULL == pColumn) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    *((int8_t*)pData) = pColumn->info.type;
+    pData += sizeof(int8_t);
+    *((int32_t*)pData) = pColumn->info.bytes;
+    if (IS_DECIMAL_TYPE(pColumn->info.type)) {
+      fillBytesForDecimalType((int32_t*)pData, pColumn->info.type, pColumn->info.precision, pColumn->info.scale);
+    }
+    pData += sizeof(int32_t);
+  }
+
+  int32_t* pColSizes = (int32_t*)pData;
+  pData += numOfCols * sizeof(int32_t);
+  for (int32_t col = 0; col < numOfCols; ++col) {
+    const SColumnInfoData* pColumn = taosArrayGet(pBlock->pDataBlock, col);
+    if (NULL == pColumn) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    int32_t colDataLen = 0;
+    if (IS_VAR_DATA_TYPE(pColumn->info.type)) {
+      int32_t offsetLen = numOfRows * sizeof(int32_t);
+      if (offsetLen > dataBuflen - encodedLen) {
+        return TSDB_CODE_OUT_OF_BUFFER;
+      }
+      int32_t* pOffsets = (int32_t*)pData;
+      pData += offsetLen;
+      encodedLen += offsetLen;
+      for (int32_t i = 0; i < numOfRows; ++i) {
+        int32_t row = pRowIndexes[i];
+        if (colDataIsNull_s(pColumn, row)) {
+          pOffsets[i] = -1;
+          continue;
+        }
+        if (NULL == pColumn->pData || pColumn->varmeta.offset[row] < 0 ||
+            pColumn->varmeta.offset[row] >= pColumn->varmeta.length) {
+          return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        }
+        int32_t valueLen = calcStrBytesByType(pColumn->info.type, colDataGetData(pColumn, row));
+        if (valueLen <= 0 || valueLen > dataBuflen - encodedLen) {
+          return TSDB_CODE_OUT_OF_BUFFER;
+        }
+        pOffsets[i] = colDataLen;
+        TAOS_MEMCPY(pData, colDataGetData(pColumn, row), valueLen);
+        pData += valueLen;
+        colDataLen += valueLen;
+        encodedLen += valueLen;
+      }
+    } else {
+      int32_t bitmapLen = BitmapLen(numOfRows);
+      if (bitmapLen > dataBuflen - encodedLen) {
+        return TSDB_CODE_OUT_OF_BUFFER;
+      }
+      TAOS_MEMSET(pData, 0, bitmapLen);
+      for (int32_t i = 0; i < numOfRows; ++i) {
+        if (colDataIsNull_f(pColumn, pRowIndexes[i])) {
+          colDataSetNull_f(pData, i);
+        }
+      }
+      pData += bitmapLen;
+      encodedLen += bitmapLen;
+      if (pColumn->info.type != TSDB_DATA_TYPE_NULL) {
+        if (NULL == pColumn->pData || pColumn->info.bytes <= 0 ||
+            pColumn->info.bytes > INT32_MAX / numOfRows) {
+          return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        }
+        colDataLen = pColumn->info.bytes * numOfRows;
+        if (colDataLen <= 0 || colDataLen > dataBuflen - encodedLen) {
+          return TSDB_CODE_OUT_OF_BUFFER;
+        }
+        for (int32_t i = 0; i < numOfRows; ++i) {
+          TAOS_MEMCPY(pData, colDataGetData(pColumn, pRowIndexes[i]), pColumn->info.bytes);
+          pData += pColumn->info.bytes;
+        }
+      }
+    }
+    if (!IS_VAR_DATA_TYPE(pColumn->info.type)) {
+      encodedLen += colDataLen;
+    }
+    pColSizes[col] = htonl(colDataLen);
+  }
+  *(bool*)pData = pBlock->info.blankFill;
+  *pActualLen = encodedLen;
+#ifndef NO_UNALIGNED_ACCESS
+  *pGroupId = pBlock->info.id.groupId;
+#else
+  taosSetPUInt64Aligned(pGroupId, &pBlock->info.id.groupId);
+#endif
+  *pLen = encodedLen;
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t getTsColDataOffset(SSDataBlock* pBlock, int32_t* colLen, int32_t version, int32_t numOfRows,

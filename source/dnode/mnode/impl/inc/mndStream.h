@@ -440,6 +440,7 @@ typedef struct SStmVgroupStatus {
 
 typedef struct SStmTaskToDeployExt {
   volatile bool   deployed;
+  bool            payloadDisowned;  // true after ownership transfers to the live queue
   bool            ownsExtSpec;
 #ifdef TD_ENTERPRISE
   struct SStmExtSchema* remoteSchema;  // Pins the immutable retry spec while queued.
@@ -518,6 +519,7 @@ typedef struct SStmGrpCtx {
   
   SHashObj*        deployStm;
   SHashObj*        actionStm;
+  SArray*          deferredNotifyTargets;  // Released only after heartbeat response encoding.
 } SStmGrpCtx;
 
 typedef struct SStmThreadCtx {
@@ -558,7 +560,20 @@ typedef enum EStreamLifecycleAction {
   MND_STREAM_LIFECYCLE_START = 1,
   MND_STREAM_LIFECYCLE_STOP = 2,
   MND_STREAM_LIFECYCLE_DROP = 3,
+  MND_STREAM_LIFECYCLE_CREATE = 4,
 } EStreamLifecycleAction;
+
+// Streams whose task deployment must outlive the drop decision: their runtime teardown runs only
+// after the transaction commits, so a rollback leaves a stream that is still running.
+typedef struct SStreamDropBatchEntry {
+  int64_t streamId;
+  char    streamName[TSDB_STREAM_FNAME_LEN];
+} SStreamDropBatchEntry;
+
+typedef struct SStreamDropBatchTransParam {
+  int32_t              numOfStreams;
+  SStreamDropBatchEntry entries[];  // heap; owned by the transaction
+} SStreamDropBatchTransParam;
 
 typedef struct SStreamLifecycleTransParam {
   int64_t streamId;
@@ -687,6 +702,8 @@ int32_t mndStreamTransAppendRecalcUpdate(SStreamObj* pStream, uint64_t revision,
                                          int32_t status);
 int32_t mndStreamCreateTrans(SMnode *pMnode, SStreamObj *pStream, SRpcMsg *pReq, ETrnConflct conflict, const char *name, STrans **ppTrans);
 void    mndStreamLifecycleTransStopped(SMnode* pMnode, void* param, int32_t paramLen);
+void    mndStreamDropBatchTransStopped(SMnode* pMnode, void* param, int32_t paramLen);
+void    mndStreamCreateMarkerStopped(SMnode* pMnode, void* param, int32_t paramLen);
 // viewerTxnId: the requesting connection's txn (0 = none). Used to report pending_create /
 // pending_drop to the owning txn only; other connections see the real runtime status.
 int32_t mstSetStreamAttrResBlock(SMnode *pMnode, SStreamObj *pStream, SSDataBlock *pBlock, int32_t numOfRows,
@@ -721,7 +738,7 @@ void    mstClearTaskMetrics(SStmTaskStatus* pStatus);
 int64_t mstBumpTaskSeriousId(SStmTaskStatus* pStatus);
 int32_t mstCopyTriggerRuntimeStatus(SStmTaskStatus* pStatus, const SSTriggerRuntimeStatus* pTrigger);
 void    mstDestroySStmTaskStatus(void* param);
-void msmClearStreamToDeployMaps(SStreamHbMsg* pHb);
+void msmClearStreamToDeployMaps(SStreamHbMsg* pHb, SArray* deferredNotifyTargets);
 void msmCleanStreamGrpCtx(SStreamHbMsg* pHb);
 int32_t msmHandleStreamHbMsg(SMnode* pMnode, int64_t currTs, SStreamHbMsg* pHb, SRpcMsg *pReq, SRpcMsg* pRspMsg);
 void msmEncodeStreamHbRsp(int32_t code, SRpcHandleInfo *pRpcInfo, SMStreamHbRspMsg* pRsp, SRpcMsg* pMsg);
@@ -802,6 +819,29 @@ typedef struct {
 
 int32_t         msmGetTrigOReaderSize(SArray* pOReaders);
 SStmTaskStatus* msmNextTrigOReader(SArray* blocks, SStmOrigReaderIter* iter);
+
+// Stream notification object persistence (DS 6.5, FS 4). The notify super
+// table and child tables have one fixed identity and schema; create, write and
+// drop all derive it from these helpers.
+int32_t mndStreamNotifyCtbName(int64_t streamId, char* buf, int32_t bufLen);
+void    mndStreamNotifyBuildStbSchema(SSchema* pCols, SSchema* pTags);
+bool    mndStreamNotifySchemaCompatible(const SSchema* pCols, int32_t numOfCols, const SSchema* pTags,
+                                        int32_t numOfTags);
+int32_t mndStreamNotifyEnsureStb(SMnode* pMnode, STrans* pTrans, SDbObj* pDb, txn_id_t txnId, int64_t* pStbUid,
+                                int32_t* pTagVer, int32_t* pColVer, bool outputStbPending, bool* pStbCreated);
+int32_t mndStreamNotifyPrepareObjects(SMnode* pMnode, STrans* pTrans, SCMCreateStreamReq* pCreate, txn_id_t txnId,
+                                     bool outputStbPending, bool* pStbCreated);
+// Deploy-time sink identity of pStream: the super table/child table identity assigned at create
+// time plus the fixed row layout. *ppTarget is NULL when the feature is off; the caller frees it.
+int32_t mndStreamNotifyBuildDeployTarget(SStreamObj* pStream, SStreamNotifyPersistTarget** ppTarget);
+// Requires a current notification capability from every registered dnode.
+int32_t msmResolveNotifyDeployVgroup(SMnode* mnode, const SStreamNotifyPersistTarget* target, int64_t streamId,
+                                    int32_t* resolvedVgId);
+// Task teardown for one dropped stream. A stream that persists notifications must not be undeployed
+// before the drop commits, because a rollback cannot bring its tasks back; it is collected here and
+// terminated by the transaction stop callback instead.
+int32_t mndStreamDeferDropUndeploy(SMnode* pMnode, SStreamObj* pStream, SArray** ppBatch);
+int32_t mndStreamFlushDropUndeploy(STrans* pTrans, SArray** ppBatch);
 
 #ifdef __cplusplus
 }

@@ -183,7 +183,8 @@ typedef enum {
   TRN_STAGE_COMMIT = 4,
   TRN_STAGE_COMMIT_ACTION = 5,
   TRN_STAGE_FINISH = 6,
-  TRN_STAGE_PRE_FINISH = 7
+  TRN_STAGE_PRE_FINISH = 7,
+  TRN_STAGE_POST_COMMIT_ACTION = 8
 } ETrnStage;
 
 typedef enum {
@@ -251,6 +252,7 @@ typedef struct {
   ETrnExec      exec;
   EOperType     oper;
   bool          changeless;
+  bool          postCommitDone;
   int32_t       code;
   int32_t       failedTimes;
   void*         rpcRsp;
@@ -301,6 +303,7 @@ typedef struct {
   tmsg_t        originRpcType;
   char          dbname[TSDB_TABLE_FNAME_LEN];
   char          stbname[TSDB_TABLE_FNAME_LEN];
+  SArray*       pConflictDbs;
   SHashObj*     arbGroupIds;
   int32_t       startFunc;
   int32_t       stopFunc;
@@ -1144,7 +1147,8 @@ typedef struct {
     uint32_t flags;
     struct {
       uint32_t securityLevel : 3;  // TD: 6671585124
-      uint32_t padding : 29;
+      uint32_t recordRecvTime : 1;  // RECORD_RECV_TIME: 0 off (also legacy objects), 1 on
+      uint32_t padding : 28;
     };
   };
   // VST inheritance
@@ -1331,7 +1335,8 @@ typedef struct SStreamRecalcPersistReq {
   bool    notifyHistory;
 } SStreamRecalcPersistReq;
 
-int32_t tEncodeStreamRecalcNotifyOptions(SEncoder *pEncoder, const SArray *pRequests);
+// force: write the options even when none is set, for callers that append another field after them.
+int32_t tEncodeStreamRecalcNotifyOptions(SEncoder *pEncoder, const SArray *pRequests, bool force);
 int32_t tDecodeStreamRecalcNotifyOptions(SDecoder *pDecoder, SArray *pRequests);
 
 typedef struct {
@@ -1370,6 +1375,7 @@ typedef struct {
   // would resurrect a stream the txn had already dropped. See DS 5.2.
   txn_id_t txnId;      // 0 = no associated txn; >0 = owning txn
   int8_t   txnStatus;  // EMetaTxnStatus: NORMAL / PRE_CREATE / PRE_CREATE_DROP / PRE_DROP / PRE_ALTER
+  int32_t  txnNotifyDropVgId;
 } SStreamObj;
 // The START/STOP an owning txn wants applied at COMMIT is kept in the already-persisted
 // SStreamObj.flags as STREAM_FLAG_TXN_TARGET_STOPPED (libs/new-stream/stream.h, together with every

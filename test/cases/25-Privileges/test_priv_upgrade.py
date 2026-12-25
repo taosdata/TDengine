@@ -115,12 +115,13 @@ def poll_mnodes_ready(run_once, expected_count, timeout=180, attempt_timeout=30,
         last_status, last_error = status, error
         ready = sum(1 for row in (status or []) if row["status"].lower() == "ready")
         leaders = sum(1 for row in (status or []) if row["role"].lower().startswith("leader"))
+        online = sum(1 for row in (status or []) if row["role"].lower() != "offline")
         elapsed = monotonic() - started
         log(f"mnode readiness: attempt={attempt}, elapsed={elapsed:.1f}s/{timeout}s, "
-            f"ready={ready}/{expected_count}, leaders={leaders}, "
-            f"status={status!r}, error={error!r}")
+            f"ready={ready}/{expected_count}, online={online}/{expected_count}, "
+            f"leaders={leaders}, status={status!r}, error={error!r}")
         if (error is None and status is not None and len(status) >= expected_count
-                and ready >= expected_count and leaders >= 1):
+                and ready >= expected_count and online >= expected_count and leaders >= 1):
             return status
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -507,15 +508,18 @@ class TestRBACUpgrade:
         # Wait for upgraded cluster to be ready
         tdLog.info("  Waiting for upgraded cluster to start...")
         import taos
-        for retry in range(30):
+        ready_timeout = 120
+        ready_start = time.monotonic()
+        ready_deadline = ready_start + ready_timeout
+        while True:
             try:
                 test_conn = taos.connect(host='localhost', port=6030, user='root', password='taosdata', timeout=2000)
                 test_conn.close()
-                tdLog.info(f"  Cluster ready after {retry+1}s")
+                tdLog.info(f"  Cluster ready after {time.monotonic() - ready_start:.1f}s")
                 break
-            except:
-                if retry == 29:
-                    tdLog.exit("Upgraded cluster did not start within 30s")
+            except Exception:
+                if time.monotonic() >= ready_deadline:
+                    tdLog.exit(f"Upgraded cluster did not start within {ready_timeout}s")
                 time.sleep(1)
 
         # Reconnect to upgraded cluster

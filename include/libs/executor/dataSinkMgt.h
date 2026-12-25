@@ -32,9 +32,15 @@ extern "C" {
 #define DS_BUF_FULL  2
 #define DS_BUF_EMPTY 3
 
+/* The sink allocates its buffers from the caller's mempool session. */
 #define DS_FLAG_USE_MEMPOOL (1 << 0)
 #define DS_FLAG_PROCESS_ONE_BLOCK (1 << 1)
-#define DS_FLAG_LOCAL_BLOCK_EXCHANGE (1 << 2)
+// Every queued result is a sealed block, so the fetch side can take it as zero-copy segments and
+// does not need a full-size response buffer.
+#define DS_FLAG_SEALED_OUTPUT (1 << 2)
+// A handoff sink whose routing COPIES the put block's rows into its own batches: the caller still
+// owns the input block after a successful put and must give it back to the block pool itself.
+#define DS_FLAG_COPY_INPUT (1 << 3)
 
 #define DS_LOCAL_BLOCK_EXCHANGE_MAX_BLOCKS_PER_QUERY 2U
 #define DS_LOCAL_BLOCK_EXCHANGE_MAX_ROWS_PER_QUERY   4194304ULL
@@ -130,6 +136,8 @@ int32_t dsDataSinkMgtInit(SDataSinkMgtCfg* cfg, SStorageAPI* pAPI, void** ppSink
 
 typedef struct SStreamDataInserterInfo {
   bool    isAutoCreateTable;
+  int8_t  triggerPrecision;  // trigger precision + 1; zero disables expired-row filtering
+  int64_t affectedRows;      // -1 uses the original block count; otherwise the filtered submit reply
   int64_t streamId;
   int64_t groupId;
   char*   tbName;
@@ -142,8 +150,22 @@ typedef struct SInputData {
   const struct SSDataBlock* pData;
   SStreamDataInserterInfo*  pStreamDataInserterInfo;
   void*                     pTask;
-  bool                      blockIsBorrowed;
+  // Who produced pData, for a sink that hands the block over instead of copying it. The sink keeps
+  // these ids with the queued block and stamps them on the payload it later emits, which is how the
+  // block finds its way back to the pool it came from. Borrowed for the duration of the call only.
+  //
+  // NULL means the caller has no producer identity to give (and means the same as "not handoff" to
+  // every sink, since a sink only reads it when its own plan says blocks are handed over).
+  const SLocalBlockOrigin* pOrigin;
+  // True when the caller transferred ownership: the sink may keep the block (read it later) and must
+  // return it to pOrigin's owner when it is done. False means the block is borrowed for this call.
+  bool handedOff;
 } SInputData;
+
+typedef struct SDataSeg {
+  void*   pData;
+  int32_t len;
+} SDataSeg;
 
 typedef struct SOutputData {
   int32_t numOfBlocks;
@@ -155,24 +177,140 @@ typedef struct SOutputData {
   int32_t bufStatus;
   int64_t useconds;
   int8_t  precision;
-  struct SSDataBlock* pBlock;
-  void*   pTask;
-  bool    blockIsBorrowed;
+  // A sink that keeps the payload in pieces (the incremental result block builder) can hand the
+  // pieces out instead of copying them into pData. The consumer owns them until releaseSegOwner
+  // runs, and must send them in order after the payload prefix.
+  bool      wantSegments;
+  // Set by a consumer that sized its buffer for the prefix only and can therefore take nothing
+  // but the zero-copy pieces. A sink holding a copied block must fail instead of writing it into
+  // that undersized buffer.
+  bool      segsOnly;
+  SDataSeg* pSegs;
+  int32_t   numSegs;
+  void*     pSegOwner;
+  void    (*releaseSegOwner)(void*);
 } SOutputData;
 
+typedef struct SDataSinkProducerHandle SDataSinkProducerHandle;
+typedef SDataSinkProducerHandle* DataSinkProducerHandle;
+
+/* Per-producer DML completion state.  A sink owns the instance and updates it
+ * only while holding its result lock; callers observe a stable code and row
+ * count after the producer has ended. */
+typedef struct SProducerCommitResult {
+  int32_t paraId;
+  int32_t code;
+  int64_t affectedRows;
+  bool    callbackDone;
+} SProducerCommitResult;
+
+/* Runtime output-shard metadata.  The dispatcher remains the compatibility
+ * implementation for sinks which do not publish shards. */
+typedef struct SDataSinkOutputShardDesc {
+  int32_t  outputShardId;
+  uint64_t outputShardVersion;
+} SDataSinkOutputShardDesc;
+
 #define LOCAL_FETCH_BLOCK_MAGIC ((uint32_t)0x5344424c)
-// This wrapper transfers a block through the in-process local fetch callback. A borrowed
-// block remains owned by the child task and must be returned before that task runs again.
+// One result block travelling as a pointer instead of encoded bytes.
+//
+// This is an ordinary payload as far as every carrier between the sink and the consumer is
+// concerned: the sink reports its size as the "length" of one unit of result and copies these bytes
+// into the caller's buffer exactly as it copies an encoded block. Nothing on the way needs to know
+// what it means; only the consumer interprets it, and it knows from its own plan that this source
+// was planned for block handoff.
+//
+// Ownership: whoever holds the block is responsible for it. Releasing it means returning it to the
+// task named by `origin` -- see qReturnHandoffBlockByIds(); when that task can no longer be found,
+// the holder is its only owner and destroys it. The identity travels with the block as ids rather
+// than as a task pointer, because producer and consumer are separate tasks: a pointer captured here
+// can be freed while the block is still being read.
 typedef struct SLocalFetchBlock {
-  uint32_t magic;
+  uint32_t            magic;
+  bool                queryEnd;  // the producer will publish nothing after this block
+  SLocalBlockOrigin   origin;
   struct SSDataBlock* pBlock;
-  bool queryEnd;
-  int64_t useconds;
-  int8_t precision;
-  void*   taskHandle;
-  int32_t resultBlockIndex;
-  bool    blockIsBorrowed;
 } SLocalFetchBlock;
+
+int32_t dsPrepareProducers(DataSinkHandle sink, int32_t expectedProducerCount);
+
+/* Declare the highest producer id a dynamic-shard subplan may register later.  Must be called
+ * before dsPrepareProducers(); it sizes per-producer state for that bound without making those
+ * producers part of the initial set (they still register and end on demand). */
+void dsSetProducerCapacity(DataSinkHandle sink, int32_t capacity);
+
+/* Logs the sink's own progress state at WARN level when the sink implements it. Diagnostics only. */
+void dsDumpSinkState(DataSinkHandle sink);
+/**
+ * Reserve one additional producer which will publish to the same immutable
+ * output-shard route set as an existing producer. The caller must register
+ * the returned paraId with dsRegisterProducer() before it can put data.
+ */
+int32_t dsAddProducerRoutes(DataSinkHandle sink, int32_t paraId, int32_t sourceParaId);
+/**
+ * Undo a dynamic route during qworker rollback. A producer may have been
+ * registered, but it must not have started, ended, or failed.
+ */
+int32_t dsRemoveProducerRoutes(DataSinkHandle sink, int32_t paraId);
+/**
+ * Reset one output shard for the next execution of the same dynamic shard: drop queued blocks,
+ * clear the staged builder and the completed/closed flags, and reset the per-output counters. The
+ * shard's producer is expected to be released (or replaced) by the caller.
+ */
+int32_t dsResetOutputShard(DataSinkHandle sink, int32_t outputShardId);
+/**
+ * Close one output shard for its consumer without ending the producer behind it. A dynamic
+ * shard keeps one producer for the whole query and cycles children: each child's stream ends
+ * here, and the next child resets the same output.
+ */
+int32_t dsEndOutputShard(DataSinkHandle sink, int32_t outputShardId);
+/**
+ * Add one producer route that publishes to exactly this output shard. This is the KEEP_INPUT
+ * shape used by dynamic shards: the producer is bound to the shard the fetch named, not to the
+ * route set of another producer.
+ */
+int32_t dsAddProducerRoutesToShard(DataSinkHandle sink, int32_t paraId, int32_t outputShardId);
+
+int32_t dsRegisterProducer(DataSinkHandle sink, int32_t paraId, DataSinkProducerHandle* ppProducer);
+int32_t dsPutDataBlockByProducer(DataSinkProducerHandle producer, const SInputData* pInput, bool* pContinue);
+int32_t dsEndPutByProducer(DataSinkProducerHandle producer, uint64_t useconds);
+
+/* Declare the client's in-flight fetch depth to the sink. Sinks without a parallel result path
+ * ignore it. */
+int32_t dsSetFetchWindow(DataSinkHandle sink, int32_t window);
+int32_t dsFailProducer(DataSinkProducerHandle producer, int32_t code);
+void    dsReleaseProducer(DataSinkProducerHandle producer);
+int32_t dsSelectWakeupParas(DataSinkHandle sink, SArray* pParaIds);
+/** Select unfinished producers which can replenish one output shard. */
+int32_t dsSelectWakeupParasByOutputShard(DataSinkHandle sink, int32_t outputShardId, SArray* pParaIds);
+int32_t dsGetOutputShard(DataSinkHandle sink, int32_t outputShardId, SOutputData* pOutput);
+int32_t dsGetOutputShardForConsumer(DataSinkHandle sink, int32_t outputShardId, uint64_t exchangeId,
+                                    SOutputData* pOutput);
+int32_t dsGetOutputShardLength(DataSinkHandle sink, int32_t outputShardId, int64_t* pLen, int64_t* pRawLen,
+                               bool* pQueryEnd);
+int32_t dsGetOutputShardLengthForConsumer(DataSinkHandle sink, int32_t outputShardId, uint64_t exchangeId,
+                                          int64_t* pLen, int64_t* pRawLen, bool* pQueryEnd);
+/*
+ * Whether one output shard has a block queued (or on its way) right now.
+ *
+ * A waiter woken by a producer put uses this to skip shards that hold nothing: waking a fetch that
+ * has no data to take means claiming and re-queueing its request, and doing that for every shard on
+ * every put turns the wake-up path into the query's bottleneck. The check is a lock-free read of a
+ * counter and only answers for what the sink has accepted so far; a sink that does not publish the
+ * counter reports true, which keeps the caller's original behaviour.
+ */
+bool dsShardHasQueuedData(DataSinkHandle sink, int32_t outputShardId);
+
+/*
+ * Whether the sink holds any block at all right now (any output shard). A producer put wakes
+ * parked fetches only when this is true: with nothing queued there is nothing to hand out, and
+ * the wake-up walk would just take the task lock for every parked request. Same contract as
+ * dsShardHasQueuedData(): a sink that cannot answer reports true.
+ */
+bool dsSinkHasQueuedData(DataSinkHandle sink);
+int32_t dsConfigureOutputShards(DataSinkHandle sink, EOutputShardMode mode, int32_t shardCount,
+                                uint64_t version);
+int32_t dsGetOutputShardList(DataSinkHandle sink, SArray** ppShards, uint64_t* pVersion);
 
 /**
  * Create a subplan's datasinker handle for all later operations.
@@ -211,6 +349,21 @@ void dsGetDataLength(DataSinkHandle handle, int64_t* pLen, int64_t* pRawLen, boo
  * @return error code
  */
 int32_t dsGetDataBlock(DataSinkHandle handle, SOutputData* pOutput);
+
+/**
+ * Release what one output payload carries beyond its bytes, for a payload that will be dropped
+ * instead of delivered.
+ *
+ * Most payloads own nothing but their bytes, and the carrier frees those. A payload may however
+ * hand over something that the bytes only point at -- a result block travelling as a pointer, for
+ * instance -- and then freeing the bytes alone leaks it. The carrier cannot tell the two apart and
+ * must not try to: it reports the payload it is dropping and the sink decides. A sink whose payload
+ * owns nothing leaves the hook unset, which makes this a no-op.
+ *
+ * @param handle   the sink that produced the payload
+ * @param pPayload the payload bytes, exactly as the sink filled them in
+ */
+void dsReleaseOutputData(DataSinkHandle handle, const void* pPayload);
 
 int32_t dsGetCacheSize(DataSinkHandle handle, uint64_t* pSize);
 

@@ -14,6 +14,7 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 # -*- coding: utf-8 -*-
+import json
 import os
 import re
 import shutil
@@ -246,6 +247,24 @@ class ClusterBackupRestoreCase(BackupRestoreTestBase):
             time.sleep(1)
         else:
             tdLog.exit(f"dnode{dnode_id} did not become ready within 60s")
+
+        # each dnode's dnode.json is refreshed asynchronously from mnode
+        # status responses; wait until dnode1's local copy includes the new
+        # dnode before callers stop the cluster (offline restore reads it to
+        # validate the target dnode set)
+        dnode_json = os.path.join(self._dnode_data_dir(1), "dnode", "dnode.json")
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                with open(dnode_json) as f:
+                    eps = json.load(f).get("dnodes", [])
+                if any(ep.get("id") == dnode_id for ep in eps):
+                    break
+            except Exception:
+                pass
+            time.sleep(1)
+        else:
+            tdLog.exit(f"dnode{dnode_id} did not appear in {dnode_json} within 30s")
 
 
     def _wait_dnode_dropped(self, dnode_id, timeout=120):

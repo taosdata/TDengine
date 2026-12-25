@@ -17,6 +17,7 @@
 
 #include "planTestUtil.h"
 #include "planner.h"
+#include "tglobal.h"
 
 using namespace std;
 
@@ -93,4 +94,28 @@ TEST_F(PlanOrderByTest, smallDataScanSortHintNonTsColumn) {
   // is a no-op; the plan must still build correctly (the hint changes nothing here).
   run("SELECT /*+ smalldata_scan_sort() */ * FROM st1 ORDER BY c1");
   run("SELECT /*+ smalldata_scan_sort() */ * FROM st1 ORDER BY c1 DESC");
+}
+
+TEST_F(PlanOrderByTest, paraControlHintMustBeEffectiveForSmallDataScanSort) {
+  useDb("root", "test");
+
+  struct SAutoEnableGuard {
+    int8_t previous;
+    ~SAutoEnableGuard() { tsQueryParaAutoEnable = previous; }
+  } guard{tsQueryParaAutoEnable};
+
+  /*
+   * A specified PARA_CONTROL hint owns the statement even when it disables or cannot enable
+   * parallel execution. Such a hint must not trigger the scan-sort rewrite: the serial ordered
+   * plan keeps its per-vnode Table Merge Scan as the order source.
+   */
+  tsQueryParaAutoEnable = 1;
+  run("SELECT /*+ PARA_CONTROL(false, 1, table, range, false, none, single, false, \"\") */ "
+      "* FROM st1 ORDER BY ts");
+  EXPECT_TRUE(findPlanNode("PhysiTableMergeScan"));
+
+  // An effective hint still asks for the parallel shape: plain scan + Sort.
+  run("SELECT /*+ PARA_CONTROL(true, 4, table, range, false, none, single, false, \"\") */ "
+      "* FROM st1 ORDER BY ts");
+  EXPECT_FALSE(findPlanNode("PhysiTableMergeScan"));
 }

@@ -108,6 +108,9 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_OPTION_TSMA                          BIT_FLAG_MASK(12)
 #define STREAM_OPTION_TRIGGER_SOURCE_COLS           BIT_FLAG_MASK(13)
 #define STREAM_OPTION_CALC_READ_VGROUPS             BIT_FLAG_MASK(14)
+// Set on a trigger/runner deploy entry that must carry a notification record in the heartbeat
+// response deploy extension. A set bit with no record rejects the whole response.
+#define STREAM_OPTION_NOTIFY_PERSIST                BIT_FLAG_MASK(15)
 #define STREAM_TIME_ALIGN_FRAME_MAGIC               UINT32_C(0x4e575441)
 #define STREAM_TIME_ALIGN_FRAME_VERSION             1
 #define STREAM_RESULT_ADMISSION_FRAME_MAGIC         UINT32_C(0x4e575241)
@@ -469,6 +472,67 @@ typedef struct {
   char    tsColumn[TSDB_COL_NAME_LEN];           // resolved ts column for this table
 } SStreamCalcScan;
 
+// NOTIFY_PERSIST configuration carried by the create-stream request and by the persisted
+// stream definition. enabled == 0 means the feature is off and dbFName must stay NULL.
+typedef struct SStreamNotifyPersistConfig {
+  int8_t enabled;
+  char*  dbFName;  // owned, normalized "<acctId>.<db>"
+} SStreamNotifyPersistConfig;
+
+// Resolved notification sink identity. dbUid/stbUid/schemaVersion/ctbUid/pSchema are assigned
+// once by mnode when the stream is created and must be reused verbatim on restore: rebinding by
+// name would silently redirect old rows into a replacement table.
+typedef struct SStreamNotifyPersistTarget {
+  SStreamNotifyPersistConfig config;
+  int64_t         dbUid;
+  uint64_t        stbUid;
+  int32_t         schemaVersion;
+  uint64_t        ctbUid;
+  char            ctbName[TSDB_TABLE_NAME_LEN];  // name of ctbUid at assignment time; diagnostics only
+  int32_t         vgId;                          // vgroup that owns ctbUid: the task writes straight to it
+  SSchemaWrapper* pSchema;  // owned; real column/tag colId, bytes and flags
+} SStreamNotifyPersistTarget;
+
+// Validates the config/target pair. Creation (requireIdentity == false) permits zero identities
+// because mnode has not assigned them yet; save/deploy and recovery require the full identity
+// and schema, so a restored stream cannot silently rebind to a same-named replacement table.
+int32_t streamNotifyPersistTargetValidate(const SStreamNotifyPersistTarget* pTarget,
+                                          bool                             requireIdentity);
+// Deep-copies pSrc into pDst. pDst is left as an empty (cleared) target on failure.
+int32_t streamNotifyPersistTargetClone(const SStreamNotifyPersistTarget* pSrc,
+                                       SStreamNotifyPersistTarget*       pDst);
+// Releases the owned members of pTarget and zeroes it. Safe on a NULL or cleared target.
+void streamNotifyPersistTargetClear(SStreamNotifyPersistTarget* pTarget);
+
+
+
+// Deploy-time identity of one task. A taskId or stream name alone cannot address a deploy:
+// only the (streamId, taskId, seriousId, type) tuple identifies one concrete task instance.
+typedef struct SStreamNotifyPersistTaskKey {
+  int64_t streamId;
+  int64_t taskId;
+  int64_t seriousId;
+  int8_t  taskType;  // EStreamTaskType
+} SStreamNotifyPersistTaskKey;
+
+// One notification record of the heartbeat-response deploy extension: which task owns it, the
+// protocol version it was written with, and the fully resolved sink it must write to.
+typedef struct SStreamNotifyPersistDeploy {
+  SStreamNotifyPersistTaskKey key;
+  int16_t                     protocolVersion;
+  SStreamNotifyPersistTarget  target;  // owned
+} SStreamNotifyPersistDeploy;
+
+void tFreeSStreamNotifyPersistDeploy(void* param);
+
+// Encodes the deploy extension as one length-bounded tail frame: magic, version, payload length
+// and a record array. Nothing is written when pDeploys is NULL or empty.
+int32_t tEncodeStreamNotifyPersistFrame(SEncoder* pEncoder, const SArray* pDeploys);
+// Binds every decoded record to exactly one task that declared the requirement. A task that
+// declared the requirement without a record, a duplicate record, a record for an undeclared or
+// unknown task, and a type mismatch all reject the whole deploy list.
+int32_t tBindStreamNotifyPersistDeploys(const SArray* pStreamList, SArray* pDeploys);
+
 typedef struct SCMCreateStreamReq {
   char*   name;         // full name
   int64_t streamId;
@@ -499,6 +563,19 @@ typedef struct SCMCreateStreamReq {
   int32_t notifyEventTypes;
   int32_t addOptions;
   int8_t  notifyHistory;
+
+  // Notification persistence: the user database that receives the notification copies.
+  // notifyDb is the normalized "<acctId>.<db>" full name owned by this request; the object
+  // identity below is filled by mnode (client values are never trusted) and becomes required
+  // when the stream is restored or redeployed.
+  int8_t   notifyPersist;
+  char*    notifyDb;
+  int64_t  notifyDbUid;
+  uint64_t notifyStbSuid;
+  int32_t  notifyStbSver;
+  int32_t  notifyStbColVer;
+  uint64_t notifyCtbUid;
+  int32_t  notifyVgId;  // vgroup that owns notifyCtbUid, resolved by mnode in the create transaction
 
   void*          triggerFilterCols;     // nodelist of SColumnNode
   void*          triggerCols;           // nodelist of SColumnNode
@@ -595,6 +672,17 @@ typedef struct SCMCreateStreamReq {
   uint64_t outTableUid;  // Identity of an existing INTO target at compilation.
   char parseDb[TSDB_DB_NAME_LEN];  // Original default database for unqualified references.
 } SCMCreateStreamReq;
+
+// Builds the deploy-time notification target from the values mnode assigned when the stream was
+// created. The row layout is passed in so the caller stays the single owner of the notify table
+// definition; the wrapper takes a copy, and its version is the schema version rows are encoded
+// with. ctbName is the name mnode gave the assigned child table, kept for diagnostics only: every
+// write addresses the table by uid and vgroup, never by name. A disabled feature builds an empty
+// target, and a feature enabled without its assigned identity is rejected instead of producing a
+// target that can never persist.
+int32_t streamNotifyPersistTargetBuildDeploy(const SCMCreateStreamReq* pCreate, const char* ctbName,
+                                             const SSchema* pCols, int32_t numOfCols,
+                                             SStreamNotifyPersistTarget* pTarget);
 
 typedef enum SStreamMsgType {
   STREAM_MSG_START,
@@ -1042,6 +1130,13 @@ typedef struct SStreamTask {
   taskUndeplyCallback    undeployCb;
   
   int8_t          deployed;      // concurrent undeloy
+
+  // Fixed-target persistence for this task's notifications, NULL until the task's lifecycle opens
+  // it and again once it closes. Owned by the task, never by the notification call sites.
+  struct SStreamNotifyPersistContext* persistNotify;
+  // The sink persistNotify was opened with, NULL together with it. A task owns the pair for exactly
+  // as long as it is deployed.
+  void* notifySubmit;
   char charset[TD_CHARSET_LEN];  // Creator connection; transported in the heartbeat tail frame.
   void *charsetCxt;  // Runtime-only converter owned by the process converter cache.
 } SStreamTask;
@@ -1112,6 +1207,8 @@ typedef SStreamTask SStmTaskStatusMsg;
 #define STREAM_HB_READER_RUNTIME_MAGIC      UINT32_C(0x5252554E)  // RRUN
 #define STREAM_HB_TRIGGER_SOURCE_COLS_MAGIC UINT32_C(0x5453434c)  // TSCL
 #define STREAM_HB_SCHEMA_ACK_MAGIC         UINT32_C(0x5341434B)  // SACK
+#define STREAM_HB_NOTIFY_PERSIST_MAGIC     UINT32_C(0x4E504453)  // NPDS
+#define STREAM_NOTIFY_PERSIST_VERSION      2
 #define STREAM_HB_RECALC_PROGRESS_MAGIC    UINT32_C(0x52435047)
 #define STREAM_HB_RECALC_FINISH_TIME_MAGIC UINT32_C(0x52434654)
 #define STREAM_RECALC_PROGRESS_SCALE       10
@@ -1362,6 +1459,9 @@ typedef struct {
   SStreamTask          task;
   SStreamDeployTaskMsg msg;
   int64_t              colocatedReaderRuntime;  // Receiver-local snode role for a co-delivered legacy install.
+  // Notification sink bound from the heartbeat-response deploy extension. Owned; NULL for every
+  // task that did not declare the requirement, so the base task layout and encoding are unchanged.
+  struct SStreamNotifyPersistTarget* pNotifyTarget;
 } SStmTaskDeploy;
 
 typedef struct {
@@ -1524,6 +1624,10 @@ int32_t tStartEncodeStreamTailFrame(SEncoder* pEncoder, uint32_t magic, uint16_t
 void    tEndEncodeStreamTailFrame(SEncoder* pEncoder);
 int32_t tDecodeNextStreamTailFrame(SDecoder* pParent, SStreamTailFrameDecoder* pFrame);
 int32_t tFinishDecodeStreamTailFrame(SStreamTailFrameDecoder* pFrame, bool requirePayloadEnd);
+// Decodes the payload of an already-read deploy extension tail frame into *ppDeploys. The caller
+// has verified the frame magic/version/flags and finishes the frame (requirePayloadEnd=true) on
+// success, or releases it on failure. An over-long payload or a malformed record rejects the frame.
+int32_t tDecodeStreamNotifyPersistFrame(SStreamTailFrameDecoder* pFrame, SArray** ppDeploys);
 
 int32_t tStartEncodeStreamDefinition(SEncoder* encoder, const SCMCreateStreamReq* req);
 int32_t tStartDecodeStreamDefinition(SDecoder* decoder, bool* aligned);
@@ -2109,6 +2213,7 @@ typedef struct SSTriggerCalcParam {
   char*   eventConditionPath;   // _event_condition_path
   char*   extraNotifyContent;   // NULL if not available
   char*   resultNotifyContent;  // does not serialize
+  uint64_t notifyResultRows;
   SArray* pExternalWindowData;
 
   // Keep the legacy plain prefix unchanged; these values use a separate wire frame.

@@ -24,8 +24,8 @@ IF(NOT TD_DARWIN)
         DEP_ext_gtest(qworkerTest)
         DEP_ext_cppstub(qworkerTest)
         TARGET_LINK_LIBRARIES(
-                qworkerTest
-                PUBLIC os util common transport qcom nodes planner qworker executor index
+        qworkerTest
+                PUBLIC os util qworker executor nodes planner index qcom transport common
         )
 
         TARGET_INCLUDE_DIRECTORIES(
@@ -35,4 +35,7 @@ IF(NOT TD_DARWIN)
                 PRIVATE "${TD_SOURCE_DIR}/source/util/inc"
         )
         TARGET_COMPILE_DEFINITIONS(qworkerTest PRIVATE -DBUILD_TEST)
+        IF(TD_LINUX)
+                ADD_TEST(NAME qworkerSubqueryScopeTest COMMAND qworkerTest --gtest_filter=SubqueryScopeTest.*)
+        ENDIF()
 ENDIF()

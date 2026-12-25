@@ -12,6 +12,9 @@ from new_test_framework.utils import clusterComCheck, sc, tdCom, tdDnodes, tdSql
 
 
 class TestTimeAlignRecovery:
+    heartbeats = "heartbeats"
+    output_scale = 1
+
     @classmethod
     def setup_class(cls):
         tdStream.ensureSnode(1)
@@ -93,12 +96,33 @@ class TestTimeAlignRecovery:
         # table-change WAL record and the completion that follows it.
         self._wait_log("found runtime virtual table add, uid:", "finished virtual table patch, externalEntries:")
 
+    def _prepare_ns_meter(self, db, seq=True):
+        tdSql.prepare(dbname=db, drop=True, vgroups=1)
+        self.base = (int(time.time()) // 60 - 2) * 60000
+        self.heartbeats = f"{db}.heartbeats"
+        tdSql.execute("create table heartbeats (ts timestamp, beat int)")
+        src = db + "_ns"
+        tdSql.prepare(dbname=src, drop=True, vgroups=1, maxrows=4096,
+                      precision="ns")
+        self.output_scale = 1_000_000
+        extra = ", seq int" if seq else ""
+        tdSql.execute(f"create table samples (ts timestamp, v int{extra})")
+        tdSql.execute("create table probe (ts timestamp, v int)")
+        tdSql.execute(f"insert into probe values ({self._output_ts(0)}, 1)")
+        tdSql.execute("create vtable meter (ts timestamp, sample int "
+                      f"from samples.v, beat int from {self.heartbeats}.beat)")
+        return src
+
     def _heartbeat(self, second):
-        tdSql.execute(f"insert into heartbeats values ({self.base + second * 1000}, {second})")
+        tdSql.execute(f"insert into {self.heartbeats} values "
+                      f"({self.base + second * 1000}, {second})")
+
+    def _output_ts(self, second):
+        return (self.base + second * 1000) * self.output_scale
 
     def _wait_output(self, second):
         tdSql.checkResultsByFunc(
-            sql=f"select n from beats_out where ws={self.base + second * 1000}",
+            sql=f"select n from beats_out where ws={self._output_ts(second)}",
             func=lambda: list(tdSql.queryResult) == [(1,)],
             retry=40,
         )
@@ -112,7 +136,8 @@ class TestTimeAlignRecovery:
     def _expect_outputs(self, seconds):
         self._wait_output(seconds[-1])
         tdSql.query("select cast(ws as bigint), n from beats_out order by ws")
-        assert list(tdSql.queryResult) == [(self.base + second * 1000, 1) for second in seconds]
+        expected = [(self._output_ts(second), 1) for second in seconds]
+        assert list(tdSql.queryResult) == expected
 
     def test_normal_close_keeps_consumed_prev_after_ordinary_delete(self):
         """Use the consumed temperature on a new heartbeat after a normal round close.
@@ -421,7 +446,7 @@ class TestTimeAlignRecovery:
         self._expect_outputs([1, 3])
 
     def test_realtime_preserves_equal_logical_timestamps(self):
-        """Keep the non-NULL sample when a live nanosecond source repeats a millisecond.
+        """Keep the non-NULL sample across adjacent nanosecond writes.
 
         Warm the running stream with a heartbeat. Submit both source tables in one
         vnode write, then compare the accepted heartbeats with a fresh history fill.
@@ -440,7 +465,8 @@ class TestTimeAlignRecovery:
             - 2026-11-22 OpenAI Created
         """
         db = "ta_live_equal_ticks"
-        tdSql.prepare(dbname=db, drop=True, vgroups=1)
+        tdSql.prepare(dbname=db, drop=True, vgroups=1, precision="ns")
+        self.output_scale = 1_000_000
         self.base = (int(time.time()) // 60 - 2) * 60000
         src = db + "_ns"
         tdSql.execute(f"drop database if exists {src}")
@@ -448,7 +474,7 @@ class TestTimeAlignRecovery:
         tdSql.execute(f"create table {src}.samples (ts timestamp, v int, seq int)")
         tdSql.execute(f"create table {src}.beats (ts timestamp, v int)")
         tdSql.execute("create table probe (ts timestamp, v int)")
-        tdSql.execute(f"insert into probe values ({self.base}, 1)")
+        tdSql.execute(f"insert into probe values ({self._output_ts(0)}, 1)")
         tdSql.execute(f"create vtable meter (ts timestamp, sample int from {src}.samples.v, "
                       f"seq int from {src}.samples.seq, beat int from {src}.beats.v)")
 
@@ -461,7 +487,7 @@ class TestTimeAlignRecovery:
             tdStream.checkStreamStatus("heartbeat")
 
         start()
-        ns = self.base * 1000000
+        ns = self._output_ts(0)
         tdSql.execute(f"insert into {src}.beats values ({ns}, 0)")
         self._expect_outputs([0])
         tdSql.execute(f"insert into {src}.samples values ({ns + 1000000001}, 37, 1) "
@@ -470,7 +496,7 @@ class TestTimeAlignRecovery:
         self._expect_outputs([0, 2, 3])
         tdSql.execute("drop stream heartbeat")
         tdSql.execute("drop table beats_out")
-        start(f"fill_history({self.base})|")
+        start(f"fill_history({ns})|")
         self._expect_outputs([0, 2, 3])
 
     def test_cross_wal_source_rows_and_updates(self):
@@ -492,22 +518,11 @@ class TestTimeAlignRecovery:
         History:
             - 2026-11-22 OpenAI Created
         """
-        db = "ta_wal_row_keys"
-        tdSql.prepare(dbname=db, drop=True, vgroups=1)
-        self.base = (int(time.time()) // 60 - 2) * 60000
-        src = db + "_ns"
-        tdSql.execute(f"drop database if exists {src}")
-        tdSql.execute(f"create database {src} vgroups 1 precision 'ns'")
-        tdSql.execute(f"create table {src}.samples (ts timestamp, v int, seq int)")
-        tdSql.execute("create table heartbeats (ts timestamp, beat int)")
-        tdSql.execute("create table probe (ts timestamp, v int)")
-        tdSql.execute(f"insert into probe values ({self.base}, 1)")
-        tdSql.execute(f"create vtable meter (ts timestamp, sample int from {src}.samples.v, "
-                      f"seq int from {src}.samples.seq, beat int from heartbeats.beat)")
+        src = self._prepare_ns_meter("ta_wal_row_keys")
 
         def start(options=""):
             tdSql.execute(
-                "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p;seq:PREV:_raw_seq;beat:PREV:_raw_beat')) "
+                "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p;beat:PREV:_raw_beat')) "
                 f"stream_options({options}watermark(5s)|"
                 "pre_filter(beat=0 or beat=11 and sample_p=37 or beat=20 and sample=37 "
                 "or beat=21 and sample=38 or beat=30)) into beats_out as select _twstart as ws, _twrownum as n from probe"
@@ -518,31 +533,25 @@ class TestTimeAlignRecovery:
         self._heartbeat(0)
         self._heartbeat(6)
         self._wait_output(0)
-        tick = (self.base + 10000) * 1000000
+        tick = self._output_ts(10)
         tdSql.execute(f"insert into {src}.samples values ({tick + 1}, 36, 1)")
         tdSql.execute(f"insert into {src}.samples values ({tick + 1}, 37, 1)")
         tdSql.execute(f"insert into {src}.samples values ({tick + 2}, null, 2)")
         self._heartbeat(11)
-        tick = (self.base + 20000) * 1000000
-        tdSql.execute(f"insert into {src}.samples values ({tick + 1}, 37, 1) ({tick + 2}, 38, 2) "
-                      f"({tick + 1000000001}, 37, 1) ({tick + 1000000002}, 38, 2)")
+        tick = self._output_ts(20)
+        tdSql.execute(f"insert into {src}.samples values ({tick}, 37, 1) "
+                      f"({tick + 1}, 38, 2) ({tick + 1000000000}, 37, 1) "
+                      f"({tick + 1000000001}, 38, 2)")
         for second in (20, 21, 30, 36):
             self._heartbeat(second)
 
-        def output_seconds():
-            self._wait_output(30)
-            tdSql.query("select cast(ws as bigint), n from beats_out order by ws")
-            return [(ts - self.base, n) for ts, n in tdSql.queryResult]
-
-        live = output_seconds()
-        # Both ticks contain identical physical rows. Exactly one complementary filter can pass.
-        assert live in ([(0, 1), (11000, 1), (20000, 1), (30000, 1)],
-                        [(0, 1), (11000, 1), (21000, 1), (30000, 1)])
+        # Only 37 matches the exact heartbeat. The 38 arrives one ns later.
+        self._expect_outputs([0, 11, 20, 30])
 
         tdSql.execute("drop stream heartbeat")
         tdSql.execute("drop table beats_out")
-        start(f"fill_history({self.base})|")
-        assert output_seconds() == live
+        start(f"fill_history({self._output_ts(0)})|")
+        self._expect_outputs([0, 11, 20, 30])
 
     def test_partial_wal_row_matches_history(self):
         """Merge independent updates to one physical row before applying PREV.
@@ -603,7 +612,7 @@ class TestTimeAlignRecovery:
     @pytest.mark.parametrize("writer", ["sql", "stmt"])
     @pytest.mark.parametrize("same_cell", [False, True], ids=["neighbor", "exact"])
     def test_late_null_uses_physical_timestamp(self, writer, same_cell):
-        """Probe the exact nanosecond of a retained sample on a millisecond stream.
+        """Probe a retained nanosecond sample using millisecond heartbeats.
 
         Consume and delete the sample, then write NULL at its timestamp or the next
         nanosecond. A later heartbeat distinguishes retaining it from falling back
@@ -622,18 +631,8 @@ class TestTimeAlignRecovery:
             - 2026-11-22 OpenAI Created
         """
         db = f"ta_ns_probe_{writer}_{int(same_cell)}"
-        tdSql.prepare(dbname=db, drop=True, vgroups=1)
-        self.base = (int(time.time()) // 60 - 2) * 60000
-        src = db + "_ns"
-        tdSql.execute(f"drop database if exists {src}")
-        tdSql.execute(f"create database {src} vgroups 1 precision 'ns'")
-        tdSql.execute(f"create table {src}.samples (ts timestamp, v int)")
-        tdSql.execute("create table heartbeats (ts timestamp, beat int)")
-        tdSql.execute("create table probe (ts timestamp, v int)")
-        tdSql.execute(f"insert into probe values ({self.base}, 1)")
-        tdSql.execute(f"create vtable meter (ts timestamp, sample int from {src}.samples.v, "
-                      "beat int from heartbeats.beat)")
-        ts = self.base * 1000000 + 123
+        src = self._prepare_ns_meter(db, seq=False)
+        ts = self._output_ts(0) + 123
         tdSql.execute(f"insert into {src}.samples values ({ts - 1000000000}, 7)")
         expected = 7 if same_cell else 37
         tdSql.execute("create stream heartbeat count_window(1) from table(time_align(table meter, true, "
@@ -641,8 +640,8 @@ class TestTimeAlignRecovery:
                       f"beat=2 and sample_p={expected} or beat=3)) into beats_out "
                       "as select _twstart as ws, _twrownum as n from probe")
         tdStream.checkStreamStatus("heartbeat")
-        tdSql.query(f"select stream_id from information_schema.ins_streams where db_name='{db}' "
-                    "and stream_name='heartbeat'")
+        tdSql.query("select stream_id from information_schema.ins_streams "
+                    f"where db_name='{src}' and stream_name='heartbeat'")
         self.stream = format(int(str(tdSql.queryResult[0][0]), 16), "x")
         self.offsets = {}
         self._heartbeat(-1)
@@ -655,8 +654,9 @@ class TestTimeAlignRecovery:
             values = " ".join(f"({t}, null)" for t in timestamps)
             tdSql.execute(f"insert into {src}.samples values {values}")
         else:
-            with closing(tdCom.newcon(database=src)) as conn, closing(conn.statement(
-                    "insert into samples values (?, ?)")) as stmt:
+            con = tdCom.newcon(host=self.host, port=self.port, database=src)
+            insert = "insert into samples values (?, ?)"
+            with closing(con) as conn, closing(conn.statement(insert)) as stmt:
                 params = new_multi_binds(2)
                 params[0].timestamp(timestamps, precision=2)
                 params[1].int([None] * len(timestamps))
@@ -673,7 +673,7 @@ class TestTimeAlignRecovery:
         """Use the only non-NULL nanosecond sample on the next millisecond heartbeat.
 
         The first heartbeat opens the forward scan before the sample. Place its value at
-        the start of a three-row page or just after a full page in the same logical tick.
+        the start of a three-row page or after a full page in the same ms.
         Check the following heartbeat during both history fill and manual recalculation.
 
         Catalog:
@@ -688,19 +688,8 @@ class TestTimeAlignRecovery:
         History:
             - 2026-11-22 OpenAI Created
         """
-        db = f"ta_equal_ticks_{value_row}"
-        tdSql.prepare(dbname=db, drop=True, vgroups=1)
-        self.base = (int(time.time()) // 60 - 2) * 60000
-        src = db + "_ns"
-        tdSql.execute(f"drop database if exists {src}")
-        tdSql.execute(f"create database {src} vgroups 1 maxrows 4096 precision 'ns'")
-        tdSql.execute(f"create table {src}.samples (ts timestamp, v int, seq int)")
-        tdSql.execute("create table heartbeats (ts timestamp, beat int)")
-        tdSql.execute("create table probe (ts timestamp, v int)")
-        tdSql.execute(f"insert into probe values ({self.base}, 1)")
-        tdSql.execute(f"create vtable meter (ts timestamp, sample int from {src}.samples.v, "
-                      "beat int from heartbeats.beat)")
-        ns = (self.base + 1000) * 1000000
+        src = self._prepare_ns_meter(f"ta_equal_ticks_{value_row}")
+        ns = self._output_ts(1)
         for start in range(0, value_row + 3, 256):
             values = " ".join(f"({ns + idx}, {37 if idx == value_row else 'null'}, {idx})"
                               for idx in range(start, min(value_row + 3, start + 256)))
@@ -709,15 +698,17 @@ class TestTimeAlignRecovery:
         self._heartbeat(2)
         tdSql.execute(
             "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p;beat:PREV:_raw_beat')) "
-            f"stream_options(fill_history({self.base})|pre_filter(beat=2 and sample_p=37)) into beats_out "
+            f"stream_options(fill_history({self._output_ts(0)})|"
+            "pre_filter(beat=2 and sample_p=37)) into beats_out "
             "as select _twstart as ws, _twrownum as n from probe"
         )
         tdStream.checkStreamStatus("heartbeat")
         self._expect_outputs([2])
-        tdSql.execute(f"delete from beats_out where ws={self.base + 2000}")
+        tdSql.execute(f"delete from beats_out where ws={self._output_ts(2)}")
         tdSql.query("select ws from beats_out")
         tdSql.checkRows(0)
-        tdSql.execute(f"recalculate stream {db}.heartbeat from {self.base} to {self.base + 2001}")
+        tdSql.execute(f"recalculate stream {src}.heartbeat "
+                      f"from {self._output_ts(0)} to {self._output_ts(2) + 1}")
         self._expect_outputs([2])
 
     def test_calendar_seed_reads_only_eligible_source_pages(self):

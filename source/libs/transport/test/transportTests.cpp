@@ -525,6 +525,23 @@ int32_t cloneVal(void *src, void **dst) {
 #ifndef TD_ASTRA_RPC
 extern "C" int32_t runNativeHeartbeatScenario(int32_t, int32_t *, int32_t *, int32_t *, int64_t *);
 extern "C" int32_t sendOnStoppedNativeQueue(void *, SEpSet *, SRpcMsg *, SRpcMsg *, int32_t *);
+extern "C" int32_t testCliCrcPoolSubmitAfterThreadCreateFailure(int32_t failCount);
+extern "C" int32_t testCliInlineCrcFailureReleasesResponse(int32_t *callbacks, int32_t *lastCode, int32_t *contNull,
+                                                           int32_t *freeCalls, int32_t *freedExpected);
+
+TEST(TransChecksumPoolTest, ThreadCreateFailureFallsBackToInlineVerification) {
+  EXPECT_EQ(0, testCliCrcPoolSubmitAfterThreadCreateFailure(1));
+}
+
+TEST(TransChecksumPoolTest, InlineCrcFailureReleasesResponseBuffer) {
+  int32_t callbacks = 0, lastCode = 0, contNull = 0, freeCalls = 0, freedExpected = 0;
+  ASSERT_EQ(0, testCliInlineCrcFailureReleasesResponse(&callbacks, &lastCode, &contNull, &freeCalls, &freedExpected));
+  EXPECT_EQ(1, callbacks);
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, lastCode);
+  EXPECT_EQ(1, contNull);
+  EXPECT_EQ(1, freeCalls);
+  EXPECT_EQ(1, freedExpected);
+}
 
 TEST(NativeSyncRequestTest, StoppedQueueReturnsModuleQuitAndConsumesRequestBody) {
   SRpcInit init{};

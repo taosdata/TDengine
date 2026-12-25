@@ -136,7 +136,7 @@ class PlannerTestBaseImpl {
     run(sql, false, nullptr, nullptr);
   }
 
-  void runFullPlan(const string& sql, const function<void(const SQueryPlan*)>& inspect) {
+  void runFullPlan(const string& sql, const function<void(const SQueryPlan*)>& inspect, SExtCapSessionOverlay* overlay) {
     int64_t allocatorId = 0;
     if (g_useNodeAllocator) {
       ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCreateAllocator(sqlNo_, 32 * 1024, &allocatorId));
@@ -151,12 +151,15 @@ class PlannerTestBaseImpl {
 
       SPlanContext cxt = {0};
       setPlanContext(*query.get(), &cxt);
+      cxt.pExtSessionOverlay = overlay;
       unique_ptr<SArray, void (*)(SArray*)> execNodeList(
           (SArray*)taosArrayInit(TARRAY_MIN_SIZE, sizeof(SQueryNodeAddr)), (void (*)(SArray*))taosArrayDestroy);
       SQueryPlan* pPlan = nullptr;
       DO_WITH_THROW(qCreateQueryPlan, &cxt, &pPlan, execNodeList.get());
       unique_ptr<SQueryPlan, void (*)(SQueryPlan*)> plan(pPlan, (void (*)(SQueryPlan*))nodesDestroyNode);
+      ASSERT_NE(nullptr, plan.get());
       inspect(plan.get());
+      res_.physiPlan_ = toString((SNode*)plan.get());
     } catch (...) {
       ASSERT_EQ(TSDB_CODE_SUCCESS, nodesReleaseAllocator(allocatorId));
       nodesDestroyAllocator(allocatorId);
@@ -165,6 +168,10 @@ class PlannerTestBaseImpl {
 
     ASSERT_EQ(TSDB_CODE_SUCCESS, nodesReleaseAllocator(allocatorId));
     nodesDestroyAllocator(allocatorId);
+  }
+
+  void runFullQueryPlan(const string& sql) {
+    runFullPlan(sql, [](const SQueryPlan*) {}, nullptr);
   }
 
   void runStreamCalc(const string& sql) {
@@ -224,6 +231,8 @@ class PlannerTestBaseImpl {
   }
 
   bool findPlanNode(const string& nodeName) const { return countPlanNode(nodeName) > 0; }
+
+  void setPlanDaysPerFile(int32_t daysPerFile) { planDaysPerFile_ = daysPerFile; }
 
   void setLogicPlanCheck(
       const std::function<void(const SLogicNode*, bool)>& check) {
@@ -376,6 +385,35 @@ class PlannerTestBaseImpl {
     int32_t count = countPlanNodeIn(res_.physiPlan_, nodeName);
     for (const auto& subplan : res_.physiSubplans_) {
       count += countPlanNodeIn(subplan, nodeName);
+    }
+    return count;
+  }
+
+  int32_t countPlanNodesContaining(const string& nodeName, const string& text) const {
+    auto countNodes = [&nodeName, &text](const string& plan) {
+      const string nameKey = "\"Name\":\"";
+      int32_t      count = 0;
+      size_t       pos = plan.find(nameKey);
+      while (pos != string::npos) {
+        if (nodeNameMatches(plan, pos, nodeName)) {
+          const size_t objectStart = plan.rfind("{", pos);
+          const size_t objectEnd = objectStart == string::npos ? string::npos : findObjectEnd(plan, objectStart);
+          if (objectEnd != string::npos) {
+            string object = plan.substr(objectStart, objectEnd - objectStart + 1);
+            const size_t childrenPos = object.find("\"Children\"");
+            if ((childrenPos == string::npos ? object : object.substr(0, childrenPos)).find(text) != string::npos) {
+              ++count;
+            }
+          }
+        }
+        pos = plan.find(nameKey, pos + nameKey.length());
+      }
+      return count;
+    };
+
+    int32_t count = countNodes(res_.physiPlan_);
+    for (const auto& subplan : res_.physiSubplans_) {
+      count += countNodes(subplan);
     }
     return count;
   }
@@ -774,6 +812,7 @@ class PlannerTestBaseImpl {
     pCxt->queryId = 1;
     pCxt->subqueryIndex = -1;
     pCxt->pUser = caseEnv_.user_.c_str();
+    pCxt->daysPerFile = planDaysPerFile_;
     if (QUERY_NODE_CREATE_TOPIC_STMT == nodeType(pQuery->pRoot)) {
       SCreateTopicStmt* pStmt = (SCreateTopicStmt*)pQuery->pRoot;
       pCxt->pAstRoot = pStmt->pQuery;
@@ -1001,6 +1040,7 @@ class PlannerTestBaseImpl {
   }
 
   caseEnv caseEnv_;
+  int32_t planDaysPerFile_ = 0;
   std::function<void(const SLogicNode*, bool)> logicPlanCheck_;
   std::function<void(const SPlanContext*, const SLogicNode*, bool)>
       joinPropsCheck_;
@@ -1026,12 +1066,15 @@ void PlannerTestBase::runWithPostSplitHooks(const std::string& sql,
 }
 
 void PlannerTestBase::runFullPlan(const std::string& sql,
-                                  const std::function<void(const SQueryPlan*)>& inspect) {
-  impl_->runFullPlan(sql, inspect);
+                                  const std::function<void(const SQueryPlan*)>& inspect, SExtCapSessionOverlay* overlay) {
+  impl_->runFullPlan(sql, inspect, overlay);
 }
+
+void PlannerTestBase::setPlanDaysPerFile(int32_t daysPerFile) { impl_->setPlanDaysPerFile(daysPerFile); }
 
 void PlannerTestBase::runStreamCalc(const std::string& sql) { impl_->runStreamCalc(sql); }
 
+void PlannerTestBase::runFullQueryPlan(const std::string& sql) { impl_->runFullQueryPlan(sql); }
 void PlannerTestBase::runCreateStream(const std::string&                                           sql,
                                       const std::function<void(const SQueryPlan&, const SArray*)>& check) {
   return impl_->runCreateStream(sql, check);
@@ -1064,6 +1107,10 @@ bool PlannerTestBase::planContains(const std::string& text) const {
 int32_t PlannerTestBase::countOptimizedPlanText(
     const std::string& text) const {
   return impl_->countOptimizedPlanText(text);
+}
+
+int32_t PlannerTestBase::countPlanNodesContaining(const std::string& nodeName, const std::string& text) const {
+  return impl_->countPlanNodesContaining(nodeName, text);
 }
 
 int32_t PlannerTestBase::countRawLogicPlanNode(

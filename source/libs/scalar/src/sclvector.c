@@ -1247,8 +1247,21 @@ STypeMod getConvertTypeMod(int32_t type, const SColumnInfo *pCol1, SScalarParam 
   return 0;
 }
 
-int32_t vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
-                               int32_t startIndex, int32_t numOfRows) {
+static uint8_t getConvertTsPrecision(int32_t targetType, const SScalarParam *pParam1, const SScalarParam *pParam2) {
+  if (!IS_TIMESTAMP_TYPE(targetType)) {
+    return TSDB_TIME_PRECISION_MILLI;
+  }
+  if (pParam1 != NULL && pParam1->columnData != NULL && IS_TIMESTAMP_TYPE(pParam1->columnData->info.type)) {
+    return pParam1->columnData->info.precision;
+  }
+  if (pParam2 != NULL && pParam2->columnData != NULL && IS_TIMESTAMP_TYPE(pParam2->columnData->info.type)) {
+    return pParam2->columnData->info.precision;
+  }
+  return TSDB_TIME_PRECISION_MILLI;
+}
+
+int32_t vectorConvertSingleColWithPrec(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
+                                       uint8_t tsPrecision, int32_t startIndex, int32_t numOfRows) {
   if (input->columnData == NULL && input->hashParam.hasHashParam) {
     return TSDB_CODE_SUCCESS;
   }
@@ -1261,8 +1274,13 @@ int32_t vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_
   } else if (IS_VAR_DATA_TYPE(t.type)) {
     t.bytes = TMAX(t.bytes, (int32_t)VARSTR_HEADER_SIZE);
   }
-  t.precision =
-      (IS_TIMESTAMP_TYPE(t.type) && input->columnData) ? input->columnData->info.precision : TSDB_TIME_PRECISION_MILLI;
+  if (IS_TIMESTAMP_TYPE(t.type)) {
+    t.precision = (input->columnData != NULL && IS_TIMESTAMP_TYPE(input->columnData->info.type))
+                      ? input->columnData->info.precision
+                      : tsPrecision;
+  } else {
+    t.precision = TSDB_TIME_PRECISION_MILLI;
+  }
   if (IS_DECIMAL_TYPE(type)) {
     extractTypeFromTypeMod(type, typeMod, &t.precision, &t.scale, NULL);
     // We do not change scale here for decimal types.
@@ -1280,6 +1298,12 @@ int32_t vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_
   }
 
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
+                               int32_t startIndex, int32_t numOfRows) {
+  return vectorConvertSingleColWithPrec(input, output, type, typeMod, TSDB_TIME_PRECISION_MILLI, startIndex,
+                                        numOfRows);
 }
 
 int32_t vectorConvertCols(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pLeftOut, SScalarParam *pRightOut,
@@ -1307,13 +1331,20 @@ int32_t vectorConvertCols(SScalarParam *pLeft, SScalarParam *pRight, SScalarPara
     return TSDB_CODE_SCALAR_CONVERT_ERROR;
   }
   outTypeMod = getConvertTypeMod(type, &param1->columnData->info, param2);
+  // Implicitly converting an integer or string operand to TIMESTAMP for
+  // comparison adopts the peer TIMESTAMP precision before allocating and
+  // populating the temporary column, so integers keep their raw epoch ticks
+  // in the peer unit and strings parse at the peer precision.
+  uint8_t tsPrecision = getConvertTsPrecision(type, param1, param2);
 
   if (type != GET_PARAM_TYPE(param1)) {
-    SCL_ERR_RET(vectorConvertSingleCol(param1, paramOut1, type, outTypeMod, startIndex, numOfRows));
+    SCL_ERR_RET(
+        vectorConvertSingleColWithPrec(param1, paramOut1, type, outTypeMod, tsPrecision, startIndex, numOfRows));
   }
 
   if (type != GET_PARAM_TYPE(param2)) {
-    SCL_ERR_RET(vectorConvertSingleCol(param2, paramOut2, type, outTypeMod, startIndex, numOfRows));
+    SCL_ERR_RET(
+        vectorConvertSingleColWithPrec(param2, paramOut2, type, outTypeMod, tsPrecision, startIndex, numOfRows));
   }
 
   return TSDB_CODE_SUCCESS;
@@ -1404,6 +1435,349 @@ static void doReleaseVec(SColumnInfoData *pCol, int32_t type) {
   }
 }
 
+// Integer arithmetic keeps the exact 64-bit result instead of rounding through
+// DOUBLE. Operands may be signed or unsigned independently, so they are reduced to
+// a sign + magnitude pair first; the exact result is then range checked against
+// the result type. MySQL reports an out-of-range error when the exact result does
+// not fit, and so do we.
+typedef struct SIntArithValue {
+  bool     negative;
+  uint64_t magnitude;
+} SIntArithValue;
+
+static SIntArithValue sclIntArithValue(int64_t value, bool isUnsigned) {
+  SIntArithValue v = {0};
+  if (isUnsigned) {
+    v.magnitude = (uint64_t)value;
+  } else if (value < 0) {
+    v.negative = true;
+    // Negating in unsigned space keeps INT64_MIN well defined (2^63).
+    v.magnitude = (uint64_t)0 - (uint64_t)value;
+  } else {
+    v.magnitude = (uint64_t)value;
+  }
+  return v;
+}
+
+static int32_t sclIntArithStore(const SIntArithValue *pValue, bool resultUnsigned, int64_t *pRes) {
+  if (resultUnsigned) {
+    // An unsigned result cannot be negative, so a negative exact result is out of
+    // range instead of being wrapped into its two's complement form.
+    if (pValue->negative) {
+      return TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+    }
+    *pRes = (int64_t)pValue->magnitude;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pValue->negative) {
+    if (pValue->magnitude > (uint64_t)INT64_MAX + 1ULL) {
+      return TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+    }
+    *pRes = (pValue->magnitude == (uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)pValue->magnitude;
+  } else {
+    if (pValue->magnitude > (uint64_t)INT64_MAX) {
+      return TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+    }
+    *pRes = (int64_t)pValue->magnitude;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// left + right where right is passed as a sign + magnitude pair so that a
+// subtraction can reuse the same code with the sign flipped.
+static int32_t sclIntArithAddOrSub(const SIntArithValue *pLeft, SIntArithValue right, bool resultUnsigned,
+                                   int64_t *pRes) {
+  SIntArithValue res = {0};
+  if (pLeft->negative == right.negative) {
+    if (pLeft->magnitude > UINT64_MAX - right.magnitude) {
+      return TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+    }
+    res.negative = pLeft->negative;
+    res.magnitude = pLeft->magnitude + right.magnitude;
+  } else if (pLeft->magnitude >= right.magnitude) {
+    res.negative = pLeft->negative;
+    res.magnitude = pLeft->magnitude - right.magnitude;
+  } else {
+    res.negative = right.negative;
+    res.magnitude = right.magnitude - pLeft->magnitude;
+  }
+  if (0 == res.magnitude) {
+    // -1 + 1 in unsigned space is exactly zero, so it must not stay "negative".
+    res.negative = false;
+  }
+  return sclIntArithStore(&res, resultUnsigned, pRes);
+}
+
+static int32_t sclIntegerArithOp(int64_t left, int64_t right, bool leftUnsigned, bool rightUnsigned,
+                                bool resultUnsigned, EOperatorType opType, int64_t *pRes) {
+  const SIntArithValue leftValue = sclIntArithValue(left, leftUnsigned);
+  SIntArithValue       rightValue = sclIntArithValue(right, rightUnsigned);
+
+  switch (opType) {
+    case OP_TYPE_ADD:
+      return sclIntArithAddOrSub(&leftValue, rightValue, resultUnsigned, pRes);
+    case OP_TYPE_SUB:
+      // a - b == a + (-b); flipping the sign of a zero magnitude stays zero.
+      if (rightValue.magnitude != 0) {
+        rightValue.negative = !rightValue.negative;
+      }
+      return sclIntArithAddOrSub(&leftValue, rightValue, resultUnsigned, pRes);
+    case OP_TYPE_MULTI: {
+      if (leftValue.magnitude != 0 && rightValue.magnitude > UINT64_MAX / leftValue.magnitude) {
+        return TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+      }
+      SIntArithValue res = {0};
+      res.magnitude = leftValue.magnitude * rightValue.magnitude;
+      // A zero product is never negative, which avoids returning -0 as a
+      // negative value for an unsigned result.
+      res.negative = (res.magnitude != 0) && (leftValue.negative != rightValue.negative);
+      return sclIntArithStore(&res, resultUnsigned, pRes);
+    }
+    case OP_TYPE_REM: {
+      // The remainder takes the sign of the dividend and its magnitude is always
+      // smaller than the divisor, so it always fits once the dividend does.
+      SIntArithValue res = {0};
+      res.magnitude = leftValue.magnitude % rightValue.magnitude;
+      res.negative = (res.magnitude != 0) && leftValue.negative;
+      return sclIntArithStore(&res, resultUnsigned, pRes);
+    }
+    default:
+      return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+}
+
+static bool vectorMathIntegerFast(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord,
+                                  EOperatorType opType) {
+  SColumnInfoData *pOutCol = pOut->columnData;
+  SColumnInfoData *pLeftCol = pLeft->columnData;
+  SColumnInfoData *pRightCol = pRight->columnData;
+  if (pOutCol->info.type != TSDB_DATA_TYPE_BIGINT || pOutCol->pData == NULL) {
+    return false;
+  }
+  if (IS_UNSIGNED_NUMERIC_TYPE(pLeftCol->info.type) || IS_UNSIGNED_NUMERIC_TYPE(pRightCol->info.type)) {
+    return false;
+  }
+  int32_t lt = pLeftCol->info.type;
+  int32_t rt = pRightCol->info.type;
+  if ((lt != TSDB_DATA_TYPE_INT && lt != TSDB_DATA_TYPE_BIGINT) ||
+      (rt != TSDB_DATA_TYPE_INT && rt != TSDB_DATA_TYPE_BIGINT)) {
+    return false;
+  }
+  if (pRight->numOfRows != 1 || pLeft->numOfRows <= 0) {
+    return false;
+  }
+  if (lt == TSDB_DATA_TYPE_BIGINT && OP_TYPE_REM != opType) {
+    return false;
+  }
+  if (OP_TYPE_REM != opType && OP_TYPE_MULTI != opType && OP_TYPE_ADD != opType && OP_TYPE_SUB != opType) {
+    return false;
+  }
+
+  int32_t numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
+  pOut->numOfRows = numOfRows;
+  bool rightNull = colDataIsNull_f(pRightCol, 0);
+  if (rightNull || pLeftCol->pData == NULL) {
+    colDataSetNNULL(pOutCol, 0, numOfRows);
+    return true;
+  }
+
+  int64_t rightVal = 0;
+  if (rt == TSDB_DATA_TYPE_INT) {
+    int32_t v = 0;
+    memcpy(&v, pRightCol->pData, sizeof(v));
+    rightVal = v;
+  } else {
+    memcpy(&rightVal, pRightCol->pData, sizeof(rightVal));
+  }
+  if (lt == TSDB_DATA_TYPE_INT && rt == TSDB_DATA_TYPE_BIGINT &&
+      (rightVal < INT32_MIN || rightVal > INT32_MAX)) {
+    return false;
+  }
+
+  bool    asc = (TSDB_ORDER_ASC == _ord);
+  int32_t i = asc ? 0 : numOfRows - 1;
+  int32_t step = asc ? 1 : -1;
+  int64_t *out = (int64_t *)pOutCol->pData;
+  bool leftScalar = (pLeft->numOfRows == 1);
+  const char *lbm = pLeftCol->nullbitmap;
+
+  if (lt == TSDB_DATA_TYPE_INT) {
+    const int32_t *lp = (const int32_t *)pLeftCol->pData;
+    int32_t        rv32 = (int32_t)rightVal;
+    if (OP_TYPE_REM == opType && rv32 == 0) {
+      colDataSetNNULL(pOutCol, 0, numOfRows);
+      return true;
+    }
+    if (OP_TYPE_REM == opType) {
+      for (; i < numOfRows && i >= 0; i += step, out += 1) {
+        int32_t li = leftScalar ? 0 : i;
+        if (lbm != NULL && BMIsNull(lbm, li)) {
+          colDataSetNULL(pOutCol, i);
+        } else {
+          *out = (int64_t)lp[li] % (int64_t)rv32;
+        }
+      }
+    } else if (OP_TYPE_MULTI == opType) {
+      for (; i < numOfRows && i >= 0; i += step, out += 1) {
+        int32_t li = leftScalar ? 0 : i;
+        if (lbm != NULL && BMIsNull(lbm, li)) {
+          colDataSetNULL(pOutCol, i);
+        } else {
+          *out = (int64_t)lp[li] * (int64_t)rv32;
+        }
+      }
+    } else if (OP_TYPE_ADD == opType) {
+      for (; i < numOfRows && i >= 0; i += step, out += 1) {
+        int32_t li = leftScalar ? 0 : i;
+        if (lbm != NULL && BMIsNull(lbm, li)) {
+          colDataSetNULL(pOutCol, i);
+        } else {
+          *out = (int64_t)lp[li] + (int64_t)rv32;
+        }
+      }
+    } else {
+      for (; i < numOfRows && i >= 0; i += step, out += 1) {
+        int32_t li = leftScalar ? 0 : i;
+        if (lbm != NULL && BMIsNull(lbm, li)) {
+          colDataSetNULL(pOutCol, i);
+        } else {
+          *out = (int64_t)lp[li] - (int64_t)rv32;
+        }
+      }
+    }
+    return true;
+  }
+
+  const int64_t *lp64 = (const int64_t *)pLeftCol->pData;
+  if (rightVal == 0) {
+    colDataSetNNULL(pOutCol, 0, numOfRows);
+    return true;
+  }
+  if (rightVal == -1 || rightVal == 1) {
+    int64_t zero = 0;
+    for (; i < numOfRows && i >= 0; i += step, out += 1) {
+      int32_t li = leftScalar ? 0 : i;
+      if (lbm != NULL && BMIsNull(lbm, li)) {
+        colDataSetNULL(pOutCol, i);
+      } else {
+        *out = zero;
+      }
+    }
+    return true;
+  }
+  for (; i < numOfRows && i >= 0; i += step, out += 1) {
+    int32_t li = leftScalar ? 0 : i;
+    if (lbm != NULL && BMIsNull(lbm, li)) {
+      colDataSetNULL(pOutCol, i);
+    } else {
+      *out = lp64[li] % rightVal;
+    }
+  }
+  return true;
+}
+
+// Binary integer arithmetic shared by +, -, * and %.
+static int32_t vectorMathIntegerOp(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord,
+                                   EOperatorType opType) {
+  SColumnInfoData *pOutputCol = pOut->columnData;
+  SColumnInfoData *pLeftCol = pLeft->columnData;
+  SColumnInfoData *pRightCol = pRight->columnData;
+  bool             resultUnsigned = (TSDB_DATA_TYPE_UBIGINT == pOutputCol->info.type);
+  bool             leftUnsigned = IS_UNSIGNED_NUMERIC_TYPE(pLeftCol->info.type);
+  bool             rightUnsigned = IS_UNSIGNED_NUMERIC_TYPE(pRightCol->info.type);
+  int32_t          numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
+  pOut->numOfRows = numOfRows;
+
+  if (vectorMathIntegerFast(pLeft, pRight, pOut, _ord, opType)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t i = ((_ord) == TSDB_ORDER_ASC) ? 0 : numOfRows - 1;
+  int32_t step = ((_ord) == TSDB_ORDER_ASC) ? 1 : -1;
+
+  _getBigintValue_fn_t getLeftFn = NULL;
+  _getBigintValue_fn_t getRightFn = NULL;
+  SCL_ERR_JRET(getVectorBigintValueFn(pLeftCol->info.type, &getLeftFn));
+  SCL_ERR_JRET(getVectorBigintValueFn(pRightCol->info.type, &getRightFn));
+  if (NULL == getLeftFn || NULL == getRightFn) {
+    SCL_ERR_JRET(TSDB_CODE_TSC_INVALID_OPERATION);
+  }
+
+  int64_t *output = (int64_t *)pOutputCol->pData;
+  for (; i < numOfRows && i >= 0; i += step, output += 1) {
+    int32_t leftIdx = pLeft->numOfRows == 1 ? 0 : i;
+    int32_t rightIdx = pRight->numOfRows == 1 ? 0 : i;
+    if (IS_HELPER_NULL(pLeftCol, leftIdx) || IS_HELPER_NULL(pRightCol, rightIdx)) {
+      colDataSetNULL(pOutputCol, i);
+      continue;
+    }
+
+    int64_t leftVal = 0;
+    int64_t rightVal = 0;
+    SCL_ERR_JRET(getLeftFn(LEFT_COL, leftIdx, &leftVal, pLeft->charsetCxt));
+    SCL_ERR_JRET(getRightFn(RIGHT_COL, rightIdx, &rightVal, pRight->charsetCxt));
+
+    if (OP_TYPE_REM == opType && 0 == rightVal) {
+      // A zero divisor yields NULL, the same as the existing DOUBLE path.
+      colDataSetNULL(pOutputCol, i);
+      continue;
+    }
+
+    SCL_ERR_JRET(
+        sclIntegerArithOp(leftVal, rightVal, leftUnsigned, rightUnsigned, resultUnsigned, opType, output));
+  }
+
+_return:
+  SCL_RET(code);
+}
+
+// Unary minus over an integer operand; the result is always signed.
+static int32_t vectorMathIntegerMinus(SScalarParam *pLeft, SScalarParam *pOut, int32_t _ord) {
+  SColumnInfoData *pOutputCol = pOut->columnData;
+  SColumnInfoData *pLeftCol = pLeft->columnData;
+  bool             leftUnsigned = IS_UNSIGNED_NUMERIC_TYPE(pLeftCol->info.type);
+  pOut->numOfRows = pLeft->numOfRows;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t i = ((_ord) == TSDB_ORDER_ASC) ? 0 : pLeft->numOfRows - 1;
+  int32_t step = ((_ord) == TSDB_ORDER_ASC) ? 1 : -1;
+
+  _getBigintValue_fn_t getLeftFn = NULL;
+  SCL_ERR_JRET(getVectorBigintValueFn(pLeftCol->info.type, &getLeftFn));
+  if (NULL == getLeftFn) {
+    SCL_ERR_JRET(TSDB_CODE_TSC_INVALID_OPERATION);
+  }
+
+  int64_t *output = (int64_t *)pOutputCol->pData;
+  for (; i < pLeft->numOfRows && i >= 0; i += step, output += 1) {
+    if (IS_HELPER_NULL(pLeftCol, i)) {
+      colDataSetNULL(pOutputCol, i);
+      continue;
+    }
+
+    int64_t value = 0;
+    SCL_ERR_JRET(getLeftFn(LEFT_COL, i, &value, pLeft->charsetCxt));
+    // Negating must be done on the mathematical value: reinterpreting an unsigned
+    // operand above INT64_MAX as signed would silently return a wrong result (for
+    // example -2 for -18446744073709551614). MySQL promotes such a case to
+    // DECIMAL; we report it as out of range instead.
+    SIntArithValue res = sclIntArithValue(value, leftUnsigned);
+    if (res.magnitude != 0) {
+      res.negative = !res.negative;
+    }
+    SCL_ERR_JRET(sclIntArithStore(&res, false, output));
+  }
+
+_return:
+  SCL_RET(code);
+}
+
+static FORCE_INLINE bool vectorMathIsIntegerResType(int32_t type) {
+  return (TSDB_DATA_TYPE_BIGINT == type) || (TSDB_DATA_TYPE_UBIGINT == type);
+}
+
 int32_t vectorMathAdd(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
   SColumnInfoData *pOutputCol = pOut->columnData;
 
@@ -1416,6 +1790,9 @@ int32_t vectorMathAdd(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *p
   int32_t          leftConvert = 0, rightConvert = 0;
   SColumnInfoData *pLeftCol = pLeft->columnData;
   SColumnInfoData *pRightCol = pRight->columnData;
+  if (vectorMathIsIntegerResType(pOutputCol->info.type)) {
+    return vectorMathIntegerOp(pLeft, pRight, pOut, _ord, OP_TYPE_ADD);
+  }
   if (pOutputCol->info.type == TSDB_DATA_TYPE_TIMESTAMP) {  // timestamp plus duration
     int64_t             *output = (int64_t *)pOutputCol->pData;
     _getBigintValue_fn_t getVectorBigintValueFnLeft;
@@ -1549,6 +1926,10 @@ int32_t vectorMathSub(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *p
   SColumnInfoData *pLeftCol = NULL;
   SColumnInfoData *pRightCol = NULL;
 
+  if (vectorMathIsIntegerResType(pOutputCol->info.type)) {
+    return vectorMathIntegerOp(pLeft, pRight, pOut, _ord, OP_TYPE_SUB);
+  }
+
   if (pOutputCol->info.type == TSDB_DATA_TYPE_TIMESTAMP) {  // timestamp minus duration
     SCL_ERR_JRET(vectorConvertVarToDouble(pLeft, &leftConvert, &pLeftCol));
     SCL_ERR_JRET(vectorConvertVarToDouble(pRight, &rightConvert, &pRightCol));
@@ -1652,6 +2033,9 @@ int32_t vectorMathMultiply(SScalarParam *pLeft, SScalarParam *pRight, SScalarPar
   int32_t          leftConvert = 0, rightConvert = 0;
   SColumnInfoData *pLeftCol = NULL;
   SColumnInfoData *pRightCol = NULL;
+  if (vectorMathIsIntegerResType(pOutputCol->info.type)) {
+    return vectorMathIntegerOp(pLeft, pRight, pOut, _ord, OP_TYPE_MULTI);
+  }
   if (pOutputCol->info.type == TSDB_DATA_TYPE_DECIMAL) {
     SCL_ERR_JRET(vectorMathBinaryOpForDecimal(pLeft, pRight, pOut, step, i, OP_TYPE_MULTI));
   } else {
@@ -1686,6 +2070,78 @@ int32_t vectorMathMultiply(SScalarParam *pLeft, SScalarParam *pRight, SScalarPar
 _return:
   doReleaseVec(pLeftCol, leftConvert);
   doReleaseVec(pRightCol, rightConvert);
+  SCL_RET(code);
+}
+
+static int32_t vectorMathIntegerDivide(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t order) {
+  (void)order;
+  int32_t code = TSDB_CODE_SUCCESS, leftConvert = 0, rightConvert = 0;
+  SScalarParam leftDouble = {0}, rightDouble = {0};
+  SColumnInfoData *left = pLeft->columnData, *right = pRight->columnData, *output = pOut->columnData;
+  pOut->numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
+  SDataType doubleType = {.type = TSDB_DATA_TYPE_DOUBLE, .bytes = sizeof(double)};
+  if (IS_VAR_DATA_TYPE(left->info.type) && left->info.type != TSDB_DATA_TYPE_JSON &&
+      left->info.type != TSDB_DATA_TYPE_VARBINARY && !IS_STR_DATA_BLOB(left->info.type)) {
+    SCL_ERR_JRET(sclCreateColumnInfoData(&doubleType, pLeft->numOfRows, &leftDouble));
+    left = leftDouble.columnData;
+    leftConvert = VECTOR_DO_CONVERT;
+  }
+  if (IS_VAR_DATA_TYPE(right->info.type) && right->info.type != TSDB_DATA_TYPE_JSON &&
+      right->info.type != TSDB_DATA_TYPE_VARBINARY && !IS_STR_DATA_BLOB(right->info.type)) {
+    SCL_ERR_JRET(sclCreateColumnInfoData(&doubleType, pRight->numOfRows, &rightDouble));
+    right = rightDouble.columnData;
+    rightConvert = VECTOR_DO_CONVERT;
+  }
+  for (int32_t row = 0; row < pOut->numOfRows; ++row) {
+    int32_t li = pLeft->numOfRows == 1 ? 0 : row;
+    int32_t ri = pRight->numOfRows == 1 ? 0 : row;
+    // Check the original inputs before converting either value.
+    if (IS_HELPER_NULL(pLeft->columnData, li) || IS_HELPER_NULL(pRight->columnData, ri)) {
+      colDataSetNULL(output, row);
+      continue;
+    }
+    if (leftConvert == VECTOR_DO_CONVERT) {
+      SCL_ERR_JRET(vectorConvertSingleColImpl(pLeft, &leftDouble, NULL, li, 1));
+    }
+    if (rightConvert == VECTOR_DO_CONVERT) {
+      SCL_ERR_JRET(vectorConvertSingleColImpl(pRight, &rightDouble, NULL, ri, 1));
+    }
+    int64_t result = 0;
+    SDataType leftType = GET_COL_DATA_TYPE(left->info), rightType = GET_COL_DATA_TYPE(right->info);
+    SDataType outType = GET_COL_DATA_TYPE(output->info);
+    const void *leftData = colDataGetData(left, li), *rightData = colDataGetData(right, ri);
+    double leftJson = 0, rightJson = 0;
+    if (leftType.type == TSDB_DATA_TYPE_JSON) {
+      _getDoubleValue_fn_t getter;
+      SCL_ERR_JRET(getVectorDoubleValueFn(leftType.type, &getter));
+      // JSON values may carry NCHAR payloads, which need the charset context
+      // for multi-byte to double conversion.
+      SCL_ERR_JRET(getter(left, li, &leftJson, pLeft->charsetCxt));
+      leftType.type = TSDB_DATA_TYPE_DOUBLE;
+      leftType.bytes = sizeof(double);
+      leftData = &leftJson;
+    }
+    if (rightType.type == TSDB_DATA_TYPE_JSON) {
+      _getDoubleValue_fn_t getter;
+      SCL_ERR_JRET(getVectorDoubleValueFn(rightType.type, &getter));
+      // Mirror the left operand: pass the right operand's charset context.
+      SCL_ERR_JRET(getter(right, ri, &rightJson, pRight->charsetCxt));
+      rightType.type = TSDB_DATA_TYPE_DOUBLE;
+      rightType.bytes = sizeof(double);
+      rightData = &rightJson;
+    }
+    code = decimalOp(OP_TYPE_INT_DIV, &leftType, &rightType, &outType, leftData, rightData, &result);
+    if (code == TSDB_CODE_DIVISION_BY_ZERO) {
+      code = TSDB_CODE_SUCCESS;
+      colDataSetNULL(output, row);
+      continue;
+    }
+    SCL_ERR_JRET(code);
+    SCL_ERR_JRET(colDataSetVal(output, row, (char *)&result, false));
+  }
+_return:
+  doReleaseVec(left, leftConvert);
+  doReleaseVec(right, rightConvert);
   SCL_RET(code);
 }
 
@@ -1788,6 +2244,9 @@ int32_t vectorMathRemainder(SScalarParam *pLeft, SScalarParam *pRight, SScalarPa
   int32_t          leftConvert = 0, rightConvert = 0;
   SColumnInfoData *pLeftCol = NULL;
   SColumnInfoData *pRightCol = NULL;
+  if (vectorMathIsIntegerResType(pOutputCol->info.type)) {
+    return vectorMathIntegerOp(pLeft, pRight, pOut, _ord, OP_TYPE_REM);
+  }
   if (pOutputCol->info.type == TSDB_DATA_TYPE_DECIMAL) {
     SCL_ERR_JRET(vectorMathBinaryOpForDecimal(pLeft, pRight, pOut, step, i, OP_TYPE_REM));
   } else {
@@ -1812,14 +2271,18 @@ int32_t vectorMathRemainder(SScalarParam *pLeft, SScalarParam *pRight, SScalarPa
 
       double lx = 0;
       double rx = 0;
+      // 3.0 added charset-aware string conversion through the getter context, while the
+      // MOD/remainder feature relies on fmod() semantics. Keep both: pass charsetCxt and
+      // use an exact zero divisor check. FLT_EQUAL(x, 0) uses FLT_EPSILON as an absolute
+      // tolerance, so small but valid divisors such as 1e-13 would be treated as zero.
       SCL_ERR_JRET(getVectorDoubleValueFnLeft(LEFT_COL, leftidx, &lx, pLeft->charsetCxt));
       SCL_ERR_JRET(getVectorDoubleValueFnRight(RIGHT_COL, rightidx, &rx, pRight->charsetCxt));
-      if (isnan(lx) || isinf(lx) || isnan(rx) || isinf(rx) || FLT_EQUAL(rx, 0)) {
+      if (isnan(lx) || isinf(lx) || isnan(rx) || isinf(rx) || rx == 0) {
         colDataSetNULL(pOutputCol, i);
         continue;
       }
 
-      *output = lx - ((int64_t)(lx / rx)) * rx;
+      *output = fmod(lx, rx);
     }
   }
 _return:
@@ -1839,7 +2302,9 @@ int32_t vectorMathMinus(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam 
 
   int32_t          leftConvert = 0;
   SColumnInfoData *pLeftCol = NULL;
-  if (IS_DECIMAL_TYPE(pOutputCol->info.type)) {
+  if (TSDB_DATA_TYPE_BIGINT == pOutputCol->info.type) {
+    return vectorMathIntegerMinus(pLeft, pOut, _ord);
+  } else if (IS_DECIMAL_TYPE(pOutputCol->info.type)) {
     SCL_ERR_JRET(vectorMathUnaryOpForDecimal(pLeft, pOut, step, i, OP_TYPE_MINUS));
   } else {
     SCL_ERR_JRET(vectorConvertVarToDouble(pLeft, &leftConvert, &pLeftCol));
@@ -1906,87 +2371,450 @@ int32_t vectorAssignRange(SScalarParam *pLeft, SScalarParam *pRight, SScalarPara
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t vectorBitAnd(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+// Bit operators follow MySQL 8.0: VARBINARY/BLOB operands are evaluated as
+// binary strings, everything else as unsigned 64-bit integers. Strings are read
+// directly as integers (the leading integer part, stopping at the first
+// non-digit) instead of being converted to DOUBLE first.
+static uint64_t vectorBitParseUInt64(const char *s, int32_t len) {
+  int32_t i = 0;
+  while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) {
+    ++i;
+  }
+
+  bool neg = false;
+  if (i < len && (s[i] == '+' || s[i] == '-')) {
+    neg = (s[i] == '-');
+    ++i;
+  }
+
+  bool     any = false;
+  bool     overflow = false;
+  uint64_t value = 0;
+  for (; i < len; ++i) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < '0' || c > '9') {
+      break;  // stop at the decimal point or any other trailing character
+    }
+    any = true;
+    uint64_t digit = (uint64_t)(c - '0');
+    if (value > (UINT64_MAX - digit) / 10) {
+      overflow = true;
+    } else {
+      value = value * 10 + digit;
+    }
+  }
+
+  if (!any) {
+    return 0;
+  }
+  if (neg) {
+    if (overflow || value > (uint64_t)INT64_MAX + 1) {
+      return (uint64_t)INT64_MIN;
+    }
+    return (uint64_t)0 - value;
+  }
+  return overflow ? UINT64_MAX : value;
+}
+
+static uint64_t vectorBitParseUInt64Nchar(const TdUcs4 *s, int32_t charNum) {
+  int32_t i = 0;
+  while (i < charNum && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) {
+    ++i;
+  }
+
+  bool neg = false;
+  if (i < charNum && (s[i] == '+' || s[i] == '-')) {
+    neg = (s[i] == '-');
+    ++i;
+  }
+
+  bool     any = false;
+  bool     overflow = false;
+  uint64_t value = 0;
+  for (; i < charNum; ++i) {
+    if (s[i] < '0' || s[i] > '9') {
+      break;
+    }
+    any = true;
+    uint64_t digit = (uint64_t)(s[i] - '0');
+    if (value > (UINT64_MAX - digit) / 10) {
+      overflow = true;
+    } else {
+      value = value * 10 + digit;
+    }
+  }
+
+  if (!any) {
+    return 0;
+  }
+  if (neg) {
+    if (overflow || value > (uint64_t)INT64_MAX + 1) {
+      return (uint64_t)INT64_MIN;
+    }
+    return (uint64_t)0 - value;
+  }
+  return overflow ? UINT64_MAX : value;
+}
+
+// MySQL converts a temporal operand to an integer as the decimal digits of its
+// calendar fields, so a TIMESTAMP participates in bit operations as
+// YYYYMMDDHHMMSS in the session timezone. The sub-second part is dropped, which
+// matches MySQL's DATETIME/TIMESTAMP -> integer conversion.
+static FORCE_INLINE int64_t vectorBitTsToSeconds(int64_t ts, int32_t precision) {
+  int64_t factor = 1000;  // TSDB_TIME_PRECISION_MILLI
+  if (TSDB_TIME_PRECISION_MICRO == precision) {
+    factor = 1000000;
+  } else if (TSDB_TIME_PRECISION_NANO == precision) {
+    factor = 1000000000;
+  }
+  int64_t sec = ts / factor;
+  if (ts < 0 && ts % factor != 0) {
+    --sec;  // floor division so pre-epoch timestamps keep the right calendar day
+  }
+  return sec;
+}
+
+// MySQL rounds an approximate value (FLOAT/DOUBLE) half away from zero when it
+// has to produce an integer, and saturates on overflow instead of relying on the
+// platform's out-of-range conversion (which is undefined behaviour in C).
+static FORCE_INLINE uint64_t vectorBitDoubleToUInt64(double v) {
+  if (isnan(v)) {
+    return 0;
+  }
+  if (v >= 9223372036854775808.0) {  // 2^63, the first value above INT64_MAX
+    return (uint64_t)INT64_MAX;
+  }
+  if (v <= -9223372036854775808.0) {  // -2^63
+    return (uint64_t)INT64_MIN;
+  }
+  return (uint64_t)(int64_t)round(v);
+}
+
+static int32_t vectorBitGetTimestampYmdHms(SColumnInfoData *pCol, int32_t idx, timezone_t tz, uint64_t *pValue) {
+  int64_t ts = *(int64_t *)colDataGetNumData(pCol, idx);
+  int64_t sec = vectorBitTsToSeconds(ts, pCol->info.precision);
+
+  time_t    t = (time_t)sec;
+  struct tm tm = {0};
+  char      buf[64] = {0};
+  if (NULL == taosLocalTime(&t, &tm, buf, (int32_t)sizeof(buf), tz)) {
+    sclError("failed to convert timestamp %" PRId64 " to local time for bit operation", ts);
+    return TSDB_CODE_SCALAR_CONVERT_ERROR;
+  }
+
+  int64_t value = ((int64_t)(tm.tm_year + 1900) * 100 + (tm.tm_mon + 1)) * 100 + tm.tm_mday;
+  value = (value * 100 + tm.tm_hour) * 100 + tm.tm_min;
+  value = value * 100 + tm.tm_sec;
+  *pValue = (uint64_t)value;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t vectorBitGetUInt64Value(SColumnInfoData *pCol, int32_t idx, timezone_t tz, void *charsetCxt,
+                                       uint64_t *pValue) {
+  int32_t type = pCol->info.type;
+  if (TSDB_DATA_TYPE_TIMESTAMP == type) {
+    return vectorBitGetTimestampYmdHms(pCol, idx, tz, pValue);
+  }
+  if (TSDB_DATA_TYPE_FLOAT == type) {
+    *pValue = vectorBitDoubleToUInt64((double)*(float *)colDataGetNumData(pCol, idx));
+    return TSDB_CODE_SUCCESS;
+  }
+  if (TSDB_DATA_TYPE_DOUBLE == type) {
+    *pValue = vectorBitDoubleToUInt64(*(double *)colDataGetNumData(pCol, idx));
+    return TSDB_CODE_SUCCESS;
+  }
+  if (IS_DECIMAL_TYPE(type)) {
+    // Exact-value operands follow MySQL's DECIMAL conversion: round half away
+    // from zero, then saturate to the signed 64-bit range.
+    uint8_t prec = pCol->info.precision ? pCol->info.precision : GET_DEICMAL_MAX_PRECISION(type);
+    *pValue = (uint64_t)decimalToInt64(colDataGetNumData(pCol, idx), type, prec, pCol->info.scale);
+    return TSDB_CODE_SUCCESS;
+  }
+  if (TSDB_DATA_TYPE_NCHAR == type) {
+    char *data = colDataGetData(pCol, idx);
+    *pValue = vectorBitParseUInt64Nchar((const TdUcs4 *)varDataVal(data), varDataLen(data) / TSDB_NCHAR_SIZE);
+    return TSDB_CODE_SUCCESS;
+  }
+  if (TSDB_DATA_TYPE_BINARY == type || TSDB_DATA_TYPE_VARCHAR == type) {
+    char *data = colDataGetData(pCol, idx);
+    *pValue = vectorBitParseUInt64(varDataVal(data), varDataLen(data));
+    return TSDB_CODE_SUCCESS;
+  }
+
+  _getBigintValue_fn_t getValueFn = NULL;
+  SCL_ERR_RET(getVectorBigintValueFn(type, &getValueFn));
+  if (NULL == getValueFn) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  int64_t value = 0;
+  // JSON getters take the column so they can resolve the nested value; all
+  // other getters operate on the raw data buffer.
+  void *src = (TSDB_DATA_TYPE_JSON == type) ? (void *)pCol : pCol->pData;
+  SCL_ERR_RET(getValueFn(src, idx, &value, charsetCxt));
+  *pValue = (uint64_t)value;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t vectorBitGetBinaryValue(SColumnInfoData *pCol, int32_t idx, const uint8_t **pData, int32_t *pLen) {
+  char *data = colDataGetData(pCol, idx);
+  if (IS_STR_DATA_BLOB(pCol->info.type)) {
+    *pData = (const uint8_t *)blobDataVal(data);
+    *pLen = (int32_t)blobDataLen(data);
+  } else {
+    *pData = (const uint8_t *)varDataVal(data);
+    *pLen = (int32_t)varDataLen(data);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static void vectorBitBinaryAndOrXor(uint8_t *out, const uint8_t *pLeft, const uint8_t *pRight, int32_t len,
+                                    EOperatorType opType) {
+  for (int32_t i = 0; i < len; ++i) {
+    switch (opType) {
+      case OP_TYPE_BIT_AND:
+        out[i] = pLeft[i] & pRight[i];
+        break;
+      case OP_TYPE_BIT_OR:
+        out[i] = pLeft[i] | pRight[i];
+        break;
+      case OP_TYPE_BIT_XOR:
+        out[i] = pLeft[i] ^ pRight[i];
+        break;
+      default:
+        out[i] = 0;
+        break;
+    }
+  }
+}
+
+static void vectorBitBinaryShift(uint8_t *out, const uint8_t *in, int32_t len, uint64_t shift, bool leftShift) {
+  memset(out, 0, len);
+  // Bits shifted off the end are lost; a count covering the whole value leaves 0.
+  if (len <= 0 || shift >= (uint64_t)len * 8) {
+    return;
+  }
+
+  int32_t byteShift = (int32_t)(shift / 8);
+  int32_t bitShift = (int32_t)(shift % 8);
+  for (int32_t i = 0; i < len; ++i) {
+    uint32_t value = 0;
+    if (leftShift) {
+      // Big-endian: bytes move towards the end of the buffer.
+      int32_t src = i + byteShift;
+      if (src < len) {
+        value |= (uint32_t)in[src] << bitShift;
+      }
+      if (bitShift != 0 && src + 1 < len) {
+        value |= (uint32_t)in[src + 1] >> (8 - bitShift);
+      }
+    } else {
+      // Big-endian: bytes move towards the beginning of the buffer.
+      int32_t src = i - byteShift;
+      if (src >= 0) {
+        value |= (uint32_t)in[src] >> bitShift;
+      }
+      if (bitShift != 0 && src - 1 >= 0) {
+        value |= (uint32_t)in[src - 1] << (8 - bitShift);
+      }
+    }
+    out[i] = (uint8_t)value;
+  }
+}
+
+static FORCE_INLINE uint64_t vectorBitShiftUInt64(uint64_t value, uint64_t shift, bool leftShift) {
+  // MySQL semantics: the shift count is taken as unsigned 64-bit, so any count
+  // >= 64 (including a negative count after two's complement reinterpretation)
+  // yields 0 instead of undefined behaviour.
+  if (shift >= 64) {
+    return 0;
+  }
+  return leftShift ? (value << shift) : (value >> shift);
+}
+
+// Binary-string evaluation of &, |, ^, << and >>. The caller has already
+// verified through type inference that the required operands are VARBINARY or
+// BLOB. &, | and ^ require equal lengths.
+static int32_t vectorBitBinaryOp(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord,
+                                 EOperatorType opType) {
   SColumnInfoData *pOutputCol = pOut->columnData;
-  pOut->numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
+  int32_t          numOfRows = (NULL == pRight) ? pLeft->numOfRows : TMAX(pLeft->numOfRows, pRight->numOfRows);
+  pOut->numOfRows = numOfRows;
 
   int32_t code = TSDB_CODE_SUCCESS;
-  int32_t i = ((_ord) == TSDB_ORDER_ASC) ? 0 : TMAX(pLeft->numOfRows, pRight->numOfRows) - 1;
+  int32_t i = ((_ord) == TSDB_ORDER_ASC) ? 0 : numOfRows - 1;
   int32_t step = ((_ord) == TSDB_ORDER_ASC) ? 1 : -1;
 
-  int32_t          leftConvert = 0, rightConvert = 0;
-  SColumnInfoData *pLeftCol = NULL;
-  SColumnInfoData *pRightCol = NULL;
-  SCL_ERR_JRET(vectorConvertVarToDouble(pLeft, &leftConvert, &pLeftCol));
-  SCL_ERR_JRET(vectorConvertVarToDouble(pRight, &rightConvert, &pRightCol));
+  char   *buf = NULL;
+  int32_t bufCap = 0;
+  // A BLOB operand yields a BLOB result, which carries a 4-byte length header and
+  // can hold values far beyond the 64KB VARBINARY limit.
+  bool    outIsBlob = IS_STR_DATA_BLOB(pOutputCol->info.type);
+  int32_t outHeader = outIsBlob ? (int32_t)BLOBSTR_HEADER_SIZE : (int32_t)VARSTR_HEADER_SIZE;
 
-  _getBigintValue_fn_t getVectorBigintValueFnLeft;
-  _getBigintValue_fn_t getVectorBigintValueFnRight;
-  SCL_ERR_JRET(getVectorBigintValueFn(pLeftCol->info.type, &getVectorBigintValueFnLeft));
-  SCL_ERR_JRET(getVectorBigintValueFn(pRightCol->info.type, &getVectorBigintValueFnRight));
-
-  int64_t *output = (int64_t *)pOutputCol->pData;
-  int32_t  numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
-  for (; i < numOfRows && i >= 0; i += step, output += 1) {
-    int32_t leftidx = pLeft->numOfRows == 1 ? 0 : i;
-    int32_t rightidx = pRight->numOfRows == 1 ? 0 : i;
-    if (IS_HELPER_NULL(pRightCol, rightidx) || IS_HELPER_NULL(pLeftCol, leftidx)) {
+  for (; i < numOfRows && i >= 0; i += step) {
+    int32_t leftIdx = pLeft->numOfRows == 1 ? 0 : i;
+    if (IS_HELPER_NULL(pLeft->columnData, leftIdx)) {
       colDataSetNULL(pOutputCol, i);
-      continue;  // TODO set null or ignore
+      continue;
     }
-    int64_t leftRes = 0;
-    int64_t rightRes = 0;
-    SCL_ERR_JRET(getVectorBigintValueFnLeft(LEFT_COL, leftidx, &leftRes, pLeft->charsetCxt));
-    SCL_ERR_JRET(getVectorBigintValueFnRight(RIGHT_COL, rightidx, &rightRes, pRight->charsetCxt));
-    *output = leftRes & rightRes;
+
+    const uint8_t *pLeftData = NULL;
+    int32_t        leftLen = 0;
+    SCL_ERR_JRET(vectorBitGetBinaryValue(pLeft->columnData, leftIdx, &pLeftData, &leftLen));
+
+    const uint8_t *pRightData = NULL;
+    int32_t        rightLen = 0;
+    uint64_t       shift = 0;
+    if (OP_TYPE_BIT_NOT == opType) {
+      // unary
+    } else if (OP_TYPE_BIT_LSHIFT == opType || OP_TYPE_BIT_RSHIFT == opType) {
+      int32_t rightIdx = pRight->numOfRows == 1 ? 0 : i;
+      if (IS_HELPER_NULL(pRight->columnData, rightIdx)) {
+        colDataSetNULL(pOutputCol, i);
+        continue;
+      }
+      SCL_ERR_JRET(vectorBitGetUInt64Value(pRight->columnData, rightIdx, pRight->tz, pRight->charsetCxt,
+                                           &shift));
+    } else {
+      int32_t rightIdx = pRight->numOfRows == 1 ? 0 : i;
+      if (IS_HELPER_NULL(pRight->columnData, rightIdx)) {
+        colDataSetNULL(pOutputCol, i);
+        continue;
+      }
+      SCL_ERR_JRET(vectorBitGetBinaryValue(pRight->columnData, rightIdx, &pRightData, &rightLen));
+      if (leftLen != rightLen) {
+        sclError("binary operands of bitwise operator must be of equal length, left:%d right:%d", leftLen, rightLen);
+        SCL_ERR_JRET(TSDB_CODE_TSC_INVALID_OPERATION);
+      }
+    }
+
+    int32_t need = outHeader + leftLen;
+    if (need > bufCap) {
+      char *tmp = taosMemoryRealloc(buf, need);
+      if (NULL == tmp) {
+        SCL_ERR_JRET(terrno);
+      }
+      buf = tmp;
+      bufCap = need;
+    }
+
+    uint8_t *out = outIsBlob ? (uint8_t *)blobDataVal(buf) : (uint8_t *)varDataVal(buf);
+    if (OP_TYPE_BIT_NOT == opType) {
+      for (int32_t j = 0; j < leftLen; ++j) {
+        out[j] = (uint8_t)(~pLeftData[j]);
+      }
+    } else if (OP_TYPE_BIT_LSHIFT == opType || OP_TYPE_BIT_RSHIFT == opType) {
+      vectorBitBinaryShift(out, pLeftData, leftLen, shift, OP_TYPE_BIT_LSHIFT == opType);
+    } else {
+      vectorBitBinaryAndOrXor(out, pLeftData, pRightData, leftLen, opType);
+    }
+    if (outIsBlob) {
+      blobDataSetLen(buf, leftLen);
+    } else {
+      varDataSetLen(buf, leftLen);
+    }
+    SCL_ERR_JRET(colDataSetVal(pOutputCol, i, buf, false));
   }
 
 _return:
-  doReleaseVec(pLeftCol, leftConvert);
-  doReleaseVec(pRightCol, rightConvert);
+  taosMemoryFree(buf);
   SCL_RET(code);
 }
 
-int32_t vectorBitOr(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+// Numeric evaluation of &, |, ^, <<, >> and ~ on unsigned 64-bit values.
+static int32_t vectorBitUInt64Op(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord,
+                                 EOperatorType opType) {
   SColumnInfoData *pOutputCol = pOut->columnData;
-  pOut->numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
+  bool             unary = (OP_TYPE_BIT_NOT == opType);
+  int32_t          numOfRows = unary ? pLeft->numOfRows : TMAX(pLeft->numOfRows, pRight->numOfRows);
+  pOut->numOfRows = numOfRows;
 
   int32_t code = TSDB_CODE_SUCCESS;
-  int32_t i = ((_ord) == TSDB_ORDER_ASC) ? 0 : TMAX(pLeft->numOfRows, pRight->numOfRows) - 1;
+  int32_t i = ((_ord) == TSDB_ORDER_ASC) ? 0 : numOfRows - 1;
   int32_t step = ((_ord) == TSDB_ORDER_ASC) ? 1 : -1;
 
-  int32_t          leftConvert = 0, rightConvert = 0;
-  SColumnInfoData *pLeftCol = NULL;
-  SColumnInfoData *pRightCol = NULL;
-  SCL_ERR_JRET(vectorConvertVarToDouble(pLeft, &leftConvert, &pLeftCol));
-  SCL_ERR_JRET(vectorConvertVarToDouble(pRight, &rightConvert, &pRightCol));
-
-  _getBigintValue_fn_t getVectorBigintValueFnLeft;
-  _getBigintValue_fn_t getVectorBigintValueFnRight;
-  SCL_ERR_JRET(getVectorBigintValueFn(pLeftCol->info.type, &getVectorBigintValueFnLeft));
-  SCL_ERR_JRET(getVectorBigintValueFn(pRightCol->info.type, &getVectorBigintValueFnRight));
-
-  int64_t *output = (int64_t *)pOutputCol->pData;
-  int32_t  numOfRows = TMAX(pLeft->numOfRows, pRight->numOfRows);
+  uint64_t *output = (uint64_t *)pOutputCol->pData;
   for (; i < numOfRows && i >= 0; i += step, output += 1) {
-    int32_t leftidx = pLeft->numOfRows == 1 ? 0 : i;
-    int32_t rightidx = pRight->numOfRows == 1 ? 0 : i;
-    if (IS_HELPER_NULL(pRightCol, leftidx) || IS_HELPER_NULL(pLeftCol, rightidx)) {
+    int32_t leftIdx = pLeft->numOfRows == 1 ? 0 : i;
+    if (IS_HELPER_NULL(pLeft->columnData, leftIdx)) {
       colDataSetNULL(pOutputCol, i);
-      continue;  // TODO set null or ignore
+      continue;
     }
 
-    int64_t leftRes = 0;
-    int64_t rightRes = 0;
-    SCL_ERR_JRET(getVectorBigintValueFnLeft(LEFT_COL, leftidx, &leftRes, pLeft->charsetCxt));
-    SCL_ERR_JRET(getVectorBigintValueFnRight(RIGHT_COL, rightidx, &rightRes, pRight->charsetCxt));
-    *output = leftRes | rightRes;
+    uint64_t leftVal = 0;
+    SCL_ERR_JRET(vectorBitGetUInt64Value(pLeft->columnData, leftIdx, pLeft->tz, pLeft->charsetCxt, &leftVal));
+
+    if (unary) {
+      *output = ~leftVal;
+      continue;
+    }
+
+    int32_t rightIdx = pRight->numOfRows == 1 ? 0 : i;
+    if (IS_HELPER_NULL(pRight->columnData, rightIdx)) {
+      colDataSetNULL(pOutputCol, i);
+      continue;
+    }
+
+    uint64_t rightVal = 0;
+    SCL_ERR_JRET(vectorBitGetUInt64Value(pRight->columnData, rightIdx, pRight->tz, pRight->charsetCxt, &rightVal));
+
+    switch (opType) {
+      case OP_TYPE_BIT_AND:
+        *output = leftVal & rightVal;
+        break;
+      case OP_TYPE_BIT_OR:
+        *output = leftVal | rightVal;
+        break;
+      case OP_TYPE_BIT_XOR:
+        *output = leftVal ^ rightVal;
+        break;
+      case OP_TYPE_BIT_LSHIFT:
+        *output = vectorBitShiftUInt64(leftVal, rightVal, true);
+        break;
+      case OP_TYPE_BIT_RSHIFT:
+        *output = vectorBitShiftUInt64(leftVal, rightVal, false);
+        break;
+      default:
+        SCL_ERR_JRET(TSDB_CODE_QRY_INVALID_INPUT);
+    }
   }
 
 _return:
-  doReleaseVec(pLeftCol, leftConvert);
-  doReleaseVec(pRightCol, rightConvert);
   SCL_RET(code);
+}
+
+static int32_t vectorBitDispatch(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord,
+                                 EOperatorType opType) {
+  // A binary-string result is VARBINARY, or BLOB when an operand is BLOB.
+  if (TSDB_DATA_TYPE_VARBINARY == pOut->columnData->info.type ||
+      IS_STR_DATA_BLOB(pOut->columnData->info.type)) {
+    return vectorBitBinaryOp(pLeft, pRight, pOut, _ord, opType);
+  }
+  return vectorBitUInt64Op(pLeft, pRight, pOut, _ord, opType);
+}
+
+int32_t vectorBitAnd(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  return vectorBitDispatch(pLeft, pRight, pOut, _ord, OP_TYPE_BIT_AND);
+}
+
+int32_t vectorBitOr(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  return vectorBitDispatch(pLeft, pRight, pOut, _ord, OP_TYPE_BIT_OR);
+}
+
+int32_t vectorBitXor(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  return vectorBitDispatch(pLeft, pRight, pOut, _ord, OP_TYPE_BIT_XOR);
+}
+
+int32_t vectorBitLShift(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  return vectorBitDispatch(pLeft, pRight, pOut, _ord, OP_TYPE_BIT_LSHIFT);
+}
+
+int32_t vectorBitRShift(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  return vectorBitDispatch(pLeft, pRight, pOut, _ord, OP_TYPE_BIT_RSHIFT);
+}
+
+int32_t vectorBitNot(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  return vectorBitDispatch(pLeft, NULL, pOut, _ord, OP_TYPE_BIT_NOT);
 }
 
 int32_t vectorCompareWithHashParam(SSclCompareCtx *pCtx) {
@@ -2358,6 +3186,110 @@ static int32_t vectorCompareTimestampPrecision(SScalarParam* pLeft, SScalarParam
   return TSDB_CODE_SUCCESS;
 }
 
+static uint8_t binaryCompareByte(const char *data, int32_t type, int32_t offset) {
+  if (type != TSDB_DATA_TYPE_NCHAR) return (uint8_t)data[offset];
+  uint32_t codepoint = 0;
+  memcpy(&codepoint, data + (offset & ~3), sizeof(codepoint));
+  return (uint8_t)(codepoint >> ((offset & 3) * 8));
+}
+
+int32_t sclBinaryCompareKey(const void *value, int32_t type, char **key, int32_t *length) {
+  if (value == NULL || (type != TSDB_DATA_TYPE_VARCHAR && type != TSDB_DATA_TYPE_NCHAR &&
+                        type != TSDB_DATA_TYPE_VARBINARY)) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  int32_t bytes = varDataLen(value);
+  if (bytes < 0 || (type == TSDB_DATA_TYPE_NCHAR && bytes % sizeof(uint32_t) != 0)) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  const char *data = varDataVal(value);
+  char *result = taosMemoryMalloc((size_t)bytes + 1);
+  if (result == NULL) return terrno;
+  result[0] = 0;
+  for (int32_t i = 0; i < bytes; ++i) result[i + 1] = binaryCompareByte(data, type, i);
+  *key = result;
+  *length = bytes + 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t vectorBinaryLiteralIn(SScalarParam *left, SScalarParam *right, SScalarParam *out,
+                                     int32_t startIndex, int32_t numOfRows, int32_t optr) {
+  int32_t start = startIndex < 0 ? 0 : startIndex;
+  int32_t end = startIndex < 0 ? left->numOfRows : start + numOfRows;
+  if (startIndex < 0) out->numOfRows = end;
+  for (int32_t row = start; row < end; ++row) {
+    int32_t index = left->numOfRows == 1 ? 0 : row;
+    if (IS_HELPER_NULL(left->columnData, index)) {
+      colDataSetNULL(out->columnData, row);
+      continue;
+    }
+    char *key = NULL;
+    int32_t len = 0;
+    SCL_ERR_RET(sclBinaryCompareKey(colDataGetData(left->columnData, index), GET_PARAM_TYPE(left), &key, &len));
+    bool matched = taosHashGet(right->hashParam.pHashFilter, key, len) != NULL;
+    taosMemoryFree(key);
+    if (!matched && right->hashParam.hasNull) {
+      colDataSetNULL(out->columnData, row);
+      continue;
+    }
+    bool result = optr == OP_TYPE_IN ? matched : !matched;
+    if (out->hashParam.isNegativeOp) result = !result;
+    colDataSetInt8(out->columnData, row, (int8_t *)&result);
+    out->numOfQualified += result;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t vectorCompareBinaryLiteral(SScalarParam *left, SScalarParam *right, SScalarParam *out,
+                                          int32_t startIndex, int32_t numOfRows, int32_t optr) {
+  int32_t start = startIndex < 0 ? 0 : startIndex;
+  int32_t end = startIndex < 0 ? TMAX(left->numOfRows, right->numOfRows) : start + numOfRows;
+  if (startIndex < 0) out->numOfRows = end;
+  for (int32_t row = start; row < end; ++row) {
+    int32_t li = left->numOfRows == 1 ? 0 : row;
+    int32_t ri = right->numOfRows == 1 ? 0 : row;
+    if (IS_HELPER_NULL(left->columnData, li) || IS_HELPER_NULL(right->columnData, ri)) {
+      colDataSetNULL(out->columnData, row);
+      continue;
+    }
+    int32_t lt = GET_PARAM_TYPE(left), rt = GET_PARAM_TYPE(right);
+    if (IS_STR_DATA_BLOB(lt) || IS_STR_DATA_BLOB(rt)) {
+      return TSDB_CODE_BLOB_OP_NOT_SUPPORTED;
+    }
+    char *lv = colDataGetData(left->columnData, li), *rv = colDataGetData(right->columnData, ri);
+    int32_t ll = varDataLen(lv);
+    int32_t rl = varDataLen(rv);
+    if (ll < 0 || rl < 0 || (lt == TSDB_DATA_TYPE_NCHAR && ll % sizeof(uint32_t) != 0) ||
+        (rt == TSDB_DATA_TYPE_NCHAR && rl % sizeof(uint32_t) != 0)) {
+      return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+    const char *lb = varDataVal(lv);
+    const char *rb = varDataVal(rv);
+    int32_t cmp = 0;
+    for (int32_t i = 0; i < TMIN(ll, rl); ++i) {
+      uint8_t a = binaryCompareByte(lb, lt, i), b = binaryCompareByte(rb, rt, i);
+      if (a != b) {
+        cmp = a < b ? -1 : 1;
+        break;
+      }
+    }
+    if (cmp == 0) cmp = (ll > rl) - (ll < rl);
+    bool result = false;
+    switch (optr) {
+      case OP_TYPE_EQUAL: result = cmp == 0; break;
+      case OP_TYPE_NOT_EQUAL: result = cmp != 0; break;
+      case OP_TYPE_GREATER_THAN: result = cmp > 0; break;
+      case OP_TYPE_GREATER_EQUAL: result = cmp >= 0; break;
+      case OP_TYPE_LOWER_THAN: result = cmp < 0; break;
+      case OP_TYPE_LOWER_EQUAL: result = cmp <= 0; break;
+      default: return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+    colDataSetInt8(out->columnData, row, (int8_t *)&result);
+    out->numOfQualified += result;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t vectorCompareImpl(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t startIndex,
                           int32_t numOfRows, int32_t optr) {
   SScalarParam   pLeftOut = {0};
@@ -2372,6 +3304,13 @@ int32_t vectorCompareImpl(SScalarParam *pLeft, SScalarParam *pRight, SScalarPara
     pOut->numOfRows = 0;
     pOut->numOfQualified = 0;
     return TSDB_CODE_SUCCESS;
+  }
+
+  if (pOut->hashParam.binaryLiteralCompare) {
+    if (optr == OP_TYPE_IN || optr == OP_TYPE_NOT_IN) {
+      return vectorBinaryLiteralIn(pLeft, pRight, pOut, startIndex, numOfRows, optr);
+    }
+    return vectorCompareBinaryLiteral(pLeft, pRight, pOut, startIndex, numOfRows, optr);
   }
 
   if (pOut->hashParam.timestampCompare && !pRight->hashParam.hasHashParam &&
@@ -2521,25 +3460,85 @@ int32_t vectorNotNull(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *p
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t vectorIsTrue(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+// Boolean tests always write a non-NULL BOOL result. NULL is UNKNOWN, and each
+// IS NOT form is the exact negation of its positive counterpart.
+static int32_t vectorBooleanTest(SScalarParam *pLeft, SScalarParam *pOut, EOperatorType opType) {
+  sclDebug("boolean test op:%d rows:%d inType:%d", (int32_t)opType, pLeft->numOfRows,
+           (int32_t)pLeft->columnData->info.type);
+  // Callers pass compile-time constants, but validate before writing any row so a
+  // bad opType can never leave a partially initialized output column.
+  if (opType < OP_TYPE_IS_TRUE || opType > OP_TYPE_IS_NOT_UNKNOWN) {
+    sclError("unsupported boolean test op:%d", (int32_t)opType);
+    return TSDB_CODE_APP_ERROR;
+  }
   SCL_ERR_RET(vectorConvertSingleColImpl(pLeft, pOut, NULL, -1, -1));
-  for (int32_t i = 0; i < pOut->numOfRows; ++i) {
+
+  for (int32_t i = 0; i < pLeft->numOfRows; ++i) {
+    int8_t v = 0;
     if (colDataIsNull_s(pOut->columnData, i)) {
-      int8_t v = 0;
-      colDataSetInt8(pOut->columnData, i, &v);
-      // colDataClearNull_f(pOut->columnData->nullbitmap, i);
-    }
-    {
-      bool v = false;
-      GET_TYPED_DATA(v, bool, pOut->columnData->info.type, colDataGetData(pOut->columnData, i),
+      // NULL IS UNKNOWN / IS NOT TRUE / IS NOT FALSE are true; the rest are false.
+      v = (opType == OP_TYPE_IS_UNKNOWN || opType == OP_TYPE_IS_NOT_TRUE ||
+           opType == OP_TYPE_IS_NOT_FALSE) ? 1 : 0;
+    } else {
+      bool value = false;
+      GET_TYPED_DATA(value, bool, pOut->columnData->info.type, colDataGetData(pOut->columnData, i),
                      typeGetTypeModFromColInfo(&pOut->columnData->info));
-      if (v) {
-        ++pOut->numOfQualified;
+      switch (opType) {
+        case OP_TYPE_IS_TRUE:        v = value ? 1 : 0; break;
+        case OP_TYPE_IS_FALSE:       v = value ? 0 : 1; break;
+        case OP_TYPE_IS_UNKNOWN:     v = 0; break;
+        case OP_TYPE_IS_NOT_TRUE:    v = value ? 0 : 1; break;
+        case OP_TYPE_IS_NOT_FALSE:   v = value ? 1 : 0; break;
+        case OP_TYPE_IS_NOT_UNKNOWN: v = 1; break;
+        default:  // unreachable: opType was validated before the loop
+          v = 0;
+          break;
       }
+    }
+    colDataSetInt8(pOut->columnData, i, &v);
+    colDataClearNull_f(pOut->columnData->nullbitmap, i);
+    if (v) {
+      ++pOut->numOfQualified;
     }
   }
   pOut->columnData->hasNull = false;
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t vectorIsTrue(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_TRUE);
+}
+
+int32_t vectorIsFalse(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_FALSE);
+}
+
+int32_t vectorIsUnknown(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_UNKNOWN);
+}
+
+int32_t vectorIsNotTrue(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_NOT_TRUE);
+}
+
+int32_t vectorIsNotFalse(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_NOT_FALSE);
+}
+
+int32_t vectorIsNotUnknown(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
+  (void)pRight;
+  (void)_ord;
+  return vectorBooleanTest(pLeft, pOut, OP_TYPE_IS_NOT_UNKNOWN);
 }
 
 int32_t getJsonValue(char *json, int32_t availableLen, char *key, bool *isExist, STagVal *val) {
@@ -2763,6 +3762,8 @@ _bin_scalar_fn_t getBinScalarOperatorFn(int32_t binFunctionId) {
       return vectorMathMultiply;
     case OP_TYPE_DIV:
       return vectorMathDivide;
+    case OP_TYPE_INT_DIV:
+      return vectorMathIntegerDivide;
     case OP_TYPE_REM:
       return vectorMathRemainder;
     case OP_TYPE_MINUS:
@@ -2801,8 +3802,26 @@ _bin_scalar_fn_t getBinScalarOperatorFn(int32_t binFunctionId) {
       return vectorBitAnd;
     case OP_TYPE_BIT_OR:
       return vectorBitOr;
+    case OP_TYPE_BIT_XOR:
+      return vectorBitXor;
+    case OP_TYPE_BIT_LSHIFT:
+      return vectorBitLShift;
+    case OP_TYPE_BIT_RSHIFT:
+      return vectorBitRShift;
+    case OP_TYPE_BIT_NOT:
+      return vectorBitNot;
     case OP_TYPE_IS_TRUE:
       return vectorIsTrue;
+    case OP_TYPE_IS_FALSE:
+      return vectorIsFalse;
+    case OP_TYPE_IS_UNKNOWN:
+      return vectorIsUnknown;
+    case OP_TYPE_IS_NOT_TRUE:
+      return vectorIsNotTrue;
+    case OP_TYPE_IS_NOT_FALSE:
+      return vectorIsNotFalse;
+    case OP_TYPE_IS_NOT_UNKNOWN:
+      return vectorIsNotUnknown;
     case OP_TYPE_JSON_GET_VALUE:
       return vectorJsonArrow;
     case OP_TYPE_JSON_CONTAINS:
@@ -2835,6 +3854,7 @@ static int32_t vectorMathOpOneRowForDecimal(SScalarParam *pLeft, SScalarParam *p
             outType = GET_COL_DATA_TYPE(pOut->columnData->info);
   if (IS_HELPER_NULL(pOneRowParam->columnData, 0)) {
     colDataSetNNULL(pOut->columnData, 0, pNotOneRowParam->numOfRows);
+    return TSDB_CODE_SUCCESS;
   }
   Decimal   oneRowData = {0};
   SDataType oneRowType = outType;
@@ -2858,6 +3878,10 @@ static int32_t vectorMathOpOneRowForDecimal(SScalarParam *pLeft, SScalarParam *p
           decimalOp(op, &oneRowType, &rightType, &outType, &oneRowData, colDataGetData(pRight->columnData, i), output);
     } else {
       code = decimalOp(op, &leftType, &oneRowType, &outType, colDataGetData(pLeft->columnData, i), &oneRowData, output);
+    }
+    if (op == OP_TYPE_REM && code == TSDB_CODE_DIVISION_BY_ZERO) {
+      colDataSetNULL(pOut->columnData, i);
+      code = TSDB_CODE_SUCCESS;
     }
   }
   return code;
@@ -2895,6 +3919,10 @@ static int32_t vectorMathBinaryOpForDecimal(SScalarParam *pLeft, SScalarParam *p
       }
       code = decimalOp(op, &leftType, &rightType, &outType, colDataGetData(pLeft->columnData, i),
                        colDataGetData(pRight->columnData, i), output);
+      if (op == OP_TYPE_REM && code == TSDB_CODE_DIVISION_BY_ZERO) {
+        colDataSetNULL(pOut->columnData, i);
+        code = TSDB_CODE_SUCCESS;
+      }
     }
   } else if (pLeft->numOfRows == 1) {
     code = vectorMathOpOneRowForDecimal(pLeft, pRight, pOut, step, i, op, pLeft);
@@ -2907,6 +3935,21 @@ static int32_t vectorMathBinaryOpForDecimal(SScalarParam *pLeft, SScalarParam *p
 bool compareForType(__compar_fn_t fp, int32_t optr, SColumnInfoData *pColL, int32_t idxL, SColumnInfoData *pColR,
                     int32_t idxR) {
   void *pLeftData = colDataGetData(pColL, idxL), *pRightData = colDataGetData(pColR, idxR);
+  if (pColL->info.type == TSDB_DATA_TYPE_TIMESTAMP &&
+      pColR->info.type == TSDB_DATA_TYPE_TIMESTAMP &&
+      pColL->info.precision != pColR->info.precision) {
+    int64_t left = taosGetInt64Aligned((int64_t *)pLeftData);
+    int64_t right = taosGetInt64Aligned((int64_t *)pRightData);
+    int64_t lTicks = TSDB_TICK_PER_SECOND(pColL->info.precision);
+    int64_t rTicks = TSDB_TICK_PER_SECOND(pColR->info.precision);
+    // Compare seconds first so scaling the fraction cannot overflow.
+    int64_t lSec = left / lTicks;
+    int64_t rSec = right / rTicks;
+    if (lSec != rSec) return filterDoCompare(fp, optr, &lSec, &rSec);
+    int64_t lFrac = (left % lTicks) * (1000000000 / lTicks);
+    int64_t rFrac = (right % rTicks) * (1000000000 / rTicks);
+    return filterDoCompare(fp, optr, &lFrac, &rFrac);
+  }
   if (IS_DECIMAL_TYPE(pColL->info.type) || IS_DECIMAL_TYPE(pColR->info.type)) {
     SDecimalCompareCtx ctxL = {.pData = pLeftData,
                                .type = pColL->info.type,

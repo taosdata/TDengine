@@ -94,6 +94,7 @@ typedef struct SDnode {
   SMgmtWrapper  wrappers[NODE_END];
   SDnodeTrans   trans;
   SCorrelationRuntime *pCorrelationRuntime;
+  struct SSubQResultCache *pSubQCache;
 } SDnode;
 
 // dmEnv.c

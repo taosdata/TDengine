@@ -261,7 +261,10 @@ class TestQueryCaseWhen:
         tdSql.checkData(0, 0, 1)
         tdSql.checkData(1, 0, 1)
         tdSql.checkData(2, 0, 5)
-        tdSql.checkData(3, 0, "true")
+        # The branch values are integers (f1, f1 + 1), so the CASE result type is
+        # an integer as well and the boolean else-branch renders as 1 instead of
+        # TRUE. This matches MySQL, which also unifies the branches to an integer.
+        tdSql.checkData(3, 0, 1)
 
         tdSql.query(f"select case when f1 then 3 when ts then ts end from tba1;")
         tdSql.checkRows(4)

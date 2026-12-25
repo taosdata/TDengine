@@ -449,7 +449,6 @@ int32_t partitionSpillTestSelectSequence(const SPartitionSpillTestGroup* pGroups
   for (int32_t groupIndex = 0; groupIndex < numGroups; ++groupIndex) {
     SPartitionDataInfo group = {
         .groupId = pGroups[groupIndex].groupId,
-        .numOfRows = pGroups[groupIndex].numOfRows,
         .residentRows = pGroups[groupIndex].residentRows,
     };
     group.pPageList = taosArrayInit(1, sizeof(int32_t));
@@ -1933,6 +1932,7 @@ static void partitionPhaseTestCleanup(SPartitionPhaseTestContext* pCtx) {
     taosArrayDestroyEx(pInfo->pGroupColVals, freeGroupKey);
     taosMemoryFreeClear(pInfo->keyBuf);
     taosArrayDestroy(pInfo->pOrderInfoArr);
+    blockDataSortFreeScratch(&pInfo->pBlockSortScratch);
     partitionFreeSpillResources(&pInfo->spill);
     partitionSpillTestDestroyPageClasses(pInfo);
     blockDataDestroy(pInfo->binfo.pRes);

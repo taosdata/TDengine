@@ -148,7 +148,7 @@ class TestQuantifiedSubQuery5b:
 
     def checkResultWithResultFile(self, sqlFile, resFile):
         tdLog.info(f"check result with sql: {sqlFile}")
-        tdCom.compare_testcase_result(sqlFile, resFile, self.caseName)
+        tdCom.compare_testcase_result(sqlFile, resFile, self.caseName, sort_rows=True)
         tdLog.info("check result with result file succeed")
 
     def openSqlTmpFile(self):

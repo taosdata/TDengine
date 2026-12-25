@@ -6,7 +6,7 @@ description: List of reserved keywords
 
 ## Reserved Keywords
 
-TDengine currently lists **588** reserved keywords, of which **501** are active
+TDengine currently lists **589** reserved keywords, of which **502** are active
 in the lexical analysis of the current version. The remaining **87** are keywords
 whose definitions are retained at the syntax level or in historical documentation.
 Although they are not currently active, they are included for reference and
@@ -14,7 +14,7 @@ future use.
 
 When any of these keywords is used as a database name, table name, supertable name, subtable name, data column name, tag column name, or similar identifier, it must be enclosed in backticks (`` ` ``), regardless of letter case. For example: `` `ADD` ``.
 
-Keywords marked "non-reserved" (`LOCALTIME` and `LOCALTIMESTAMP`, added in `v3.5.0.0`) are still independent keywords lexically, but remain usable where only identifiers are accepted: database names, table names, table aliases, qualified references such as `tab.col`, and column or tag definitions in `CREATE TABLE` do not need backticks. The only case to handle is a bare identifier at the start of an expression, which is shadowed by the no-parentheses function form; use backticks (for example `` `localtime` ``) or a qualified reference instead.
+Keywords marked "non-reserved" (`LOCALTIME` and `LOCALTIMESTAMP`, added in `v3.4.5.0`) are still independent keywords lexically, but remain usable where only identifiers are accepted: database names, table names, table aliases, qualified references such as `tab.col`, and column or tag definitions in `CREATE TABLE` do not need backticks. The only case to handle is a bare identifier at the start of an expression, which is shadowed by the no-parentheses function form; use backticks (for example `` `localtime` ``) or a qualified reference instead.
 
 A version number in the Description column indicates that the keyword takes effect starting from that version. A version range indicates that the term is a keyword only within that range and was subsequently removed or adjusted.
 
@@ -151,6 +151,8 @@ The reserved keywords are listed below:
 | --------------------- | --- |
 | `DATABASE`            | |
 | `DATABASES`           | |
+| `DATE_ADD`            | `v3.4.5.0`+, non-reserved |
+| `DATE_SUB`            | `v3.4.5.0`+, non-reserved |
 | `DAYS`                | |
 | `DBS`                 | |
 | `DB_KEY`              | |
@@ -240,6 +242,7 @@ The reserved keywords are listed below:
 | ----------- | --- |
 | `GE`        | |
 | `GEOMETRY`  | |
+| `GET_FORMAT`  | `v3.4.5.0`+, non-reserved |
 | `GLOB`      | |
 | `GRANT`     | |
 | `GRANTS`    | |
@@ -331,8 +334,8 @@ The reserved keywords are listed below:
 | `LIMIT`            | |
 | `LINEAR`           | |
 | `LOCAL`            | |
-| `LOCALTIME`        | `v3.5.0.0`+, non-reserved |
-| `LOCALTIMESTAMP`   | `v3.5.0.0`+, non-reserved |
+| `LOCALTIME`        | `v3.4.5.0`+, non-reserved |
+| `LOCALTIMESTAMP`   | `v3.4.5.0`+, non-reserved |
 | `LOCK`             | |
 | `LOGS`             | |
 | `LOW_LATENCY_CALC` | `v3.3.7.0`+ |
@@ -381,6 +384,7 @@ The reserved keywords are listed below:
 | `NOTIFY`                  | `v3.3.6.0`+ |
 | `NOTIFY_HISTORY`          | `v3.3.6.0`+ |
 | `NOTIFY_OPTIONS`          | `v3.3.7.0`+ |
+| `NOTIFY_PERSIST`          | `v3.4.5.0`+ |
 | `NOTNULL`                 | |
 | `NOT_ALLOW_DATETIME`      | `v3.4.0.0`+ |
 | `NOT_ALLOW_HOST`          | `v3.4.0.0`+ |
@@ -474,6 +478,7 @@ The reserved keywords are listed below:
 | `READ`           | |
 | `REBALANCE`      | `v3.3.7.0`+ |
 | `RECALCULATE`    | |
+| `RECORD_RECV_TIME` | |
 | `RECURSIVE`      | |
 | `REDISTRIBUTE`   | |
 | `REFRESH`        | `v3.4.2.0`+ |
@@ -495,6 +500,7 @@ The reserved keywords are listed below:
 | `RETENTIONS`     | |
 | `REVOKE`         | |
 | `RIGHT`          | |
+| `RLIKE`          | `v3.4.5.0`+ |
 | `ROLE`           | |
 | `ROLES`          | |
 | `ROLLBACK`       | `v3.4.2.0`+ |
@@ -576,6 +582,7 @@ The reserved keywords are listed below:
 | `STT_TRIGGER`         | |
 | `SUBSCRIBE`           | |
 | `SUBSCRIPTIONS`       | |
+| `SUBDATE`             | `v3.4.5.0`+, non-reserved |
 | `SUBSTR`              | |
 | `SUBSTRING`           | |
 | `SUBTABLE`            | `v3.0.0.0` - `v3.3.7.0` |
@@ -626,21 +633,22 @@ The reserved keywords are listed below:
 
 ### U
 
-| **Keyword**     | **Description**           |
-| --------------- | ------------------------- |
-| `UNBOUNDED`     | `v3.4.2.0`+               |
-| `UNDRAIN`       | `v3.4.4.6`+               |
-| `UNION`         |                           |
-| `UNLIMITED`     |                           |
-| `UNLOCK`        |                           |
-| `UNSAFE`        |                           |
-| `UNSIGNED`      |                           |
-| `UNTREATED`     |                           |
-| `UPDATE`        |                           |
-| `USE`           |                           |
-| `USER`          |                           |
-| `USERS`         |                           |
-| `USING`         |                           |
+| **Keyword** | **Description** |
+| ----------- | --- |
+| `UNBOUNDED` | `v3.4.2.0`+ |
+| `UNDRAIN`   | `v3.4.4.6`+ |
+| `UNION`     | |
+| `UNKNOWN`   | `v3.4.5.0`+ |
+| `UNLIMITED` | |
+| `UNLOCK`    | |
+| `UNSAFE`    | |
+| `UNSIGNED`  | |
+| `UNTREATED` | |
+| `UPDATE`    | |
+| `USE`       | |
+| `USER`      | |
+| `USERS`     | |
+| `USING`     | |
 
 ### V
 
@@ -723,6 +731,7 @@ The reserved keywords are listed below:
 | `_QDURATION`       | |
 | `_QEND`            | |
 | `_QSTART`          | |
+| `_RECV_TIME`       | |
 | `_ROWTS`           | |
 | `_TAGS`            | |
 | `_TCURRENT_TS`     | |

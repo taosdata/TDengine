@@ -1956,7 +1956,7 @@ TAOS_ROW taos_fetch_row_impl(TAOS_RES *res) {
       return NULL;
     }
 
-    if (pRequest->inCallback) {
+    if (tscIsInRequestCallback(pRequest)) {
       tscError("cannot call taos_fetch_row before query callback ends.");
       terrno = TSDB_CODE_TSC_INVALID_OPERATION;
       return NULL;
@@ -2863,6 +2863,7 @@ int32_t cloneCatalogReq(SCatalogReq **ppTarget, SCatalogReq *pSrc) {
     pTarget->cloned = true;
     pTarget->pExtSourceCheck = taosArrayDup(pSrc->pExtSourceCheck, NULL);
     pTarget->pExtTableMeta = taosArrayDup(pSrc->pExtTableMeta, NULL);
+    pTarget->pTableRanges = taosArrayDup(pSrc->pTableRanges, NULL);
 
     *ppTarget = pTarget;
   }
@@ -3441,10 +3442,13 @@ typedef struct SAsyncFetchParam {
   void             *param;
   SWorkloadCallToken wlrToken;
   int64_t           startedNs;
+  int64_t           taskRefSelf;
+  int64_t           cbRefSelf;
 } SAsyncFetchParam;
 
 static void wlrAsyncFetchCallback(void *opaque, void *res, int32_t value) {
   SAsyncFetchParam *param = opaque;
+  int64_t           cbRefSelf = param->cbRefSelf;
   if (param->startedNs != 0 && param->pReq->metric.end != 0) {
     int64_t elapsed = (taosGetMonoTimestampNs() - param->startedNs) / 1000;
     if (elapsed > 0) {
@@ -3461,16 +3465,24 @@ static void wlrAsyncFetchCallback(void *opaque, void *res, int32_t value) {
   wlrCallbackScopeBegin(param->wlrToken.callId, &scope);
   param->fp(param->param, res, value);
   wlrCallbackScopeEnd(&scope);
+  if (cbRefSelf != 0) {
+    (void)releaseRequest(cbRefSelf);
+  }
   taosMemoryFree(param);
 }
 
 static int32_t doAsyncFetch(void *pParam) {
   SAsyncFetchParam *param = pParam;
+  SRequestObj      *pReq = param->pReq;
+  int64_t           taskRefSelf = param->taskRefSelf;
   /* taosAsyncFetchImpl owns completion through the callback even when dispatch
    * returns an error. Some scheduler failures invoke the callback synchronously
    * before returning that error, so this frame must never touch or free param after
    * the call. */
-  (void)taosAsyncFetchImpl(param->pReq, wlrAsyncFetchCallback, param);
+  (void)taosAsyncFetchImpl(pReq, wlrAsyncFetchCallback, param);
+  if (taskRefSelf != 0) {
+    (void)releaseRequest(taskRefSelf);
+  }
   return TSDB_CODE_SUCCESS;
 }
 
@@ -3550,16 +3562,39 @@ static int32_t taos_fetch_rows_a_impl(TAOS_RES *res, __taos_async_fn_t fp, void 
     return terrno;
   }
 
+  int64_t reqSelf = pRequest->self;
+  if (acquireRequest(reqSelf) == NULL) {
+    CLIENT_CLOSE_REQUEST_FETCH_IF_ENTERED(pRequest);
+    SWorkloadDoneArgs done = {.code = TSDB_CODE_REF_ID_REMOVED, .logicalResultId = pRequest->wlrResultId};
+    wlrAsyncDone((SWorkloadCallToken *)wlrToken, &done);
+    taosMemoryFree(pParam);
+    invokeSynchronousFetchCallback(fp, param, res, TSDB_CODE_REF_ID_REMOVED, wlrToken->callId);
+    return TSDB_CODE_REF_ID_REMOVED;
+  }
+  if (acquireRequest(reqSelf) == NULL) {
+    (void)releaseRequest(reqSelf);
+    CLIENT_CLOSE_REQUEST_FETCH_IF_ENTERED(pRequest);
+    SWorkloadDoneArgs done = {.code = TSDB_CODE_REF_ID_REMOVED, .logicalResultId = pRequest->wlrResultId};
+    wlrAsyncDone((SWorkloadCallToken *)wlrToken, &done);
+    taosMemoryFree(pParam);
+    invokeSynchronousFetchCallback(fp, param, res, TSDB_CODE_REF_ID_REMOVED, wlrToken->callId);
+    return TSDB_CODE_REF_ID_REMOVED;
+  }
+
   CLIENT_ENTER_REQUEST_FETCH_PHASE(pRequest);
   pParam->pReq = pRequest;
   pParam->startedNs = pRequest->metric.end != 0 ? taosGetMonoTimestampNs() : 0;
   pParam->fp = fp;
   pParam->param = param;
   pParam->wlrToken = *wlrToken;
+  pParam->taskRefSelf = reqSelf;
+  pParam->cbRefSelf = reqSelf;
   int32_t code = taosAsyncExec(doAsyncFetch, pParam, NULL);
   if (TSDB_CODE_SUCCESS != code) {
     SWorkloadDoneArgs done = {.code = code, .logicalResultId = pRequest->wlrResultId};
     wlrAsyncDone((SWorkloadCallToken *)wlrToken, &done);
+    (void)releaseRequest(reqSelf);
+    (void)releaseRequest(reqSelf);
     taosMemoryFree(pParam);
     invokeSynchronousFetchCallback(fp, param, res, code, wlrToken->callId);
     return code;

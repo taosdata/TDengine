@@ -531,15 +531,15 @@ TEST(testCase, AllNormTest) {
 
   // ts timestamp,  c1 int,  c2 bigint,  c3 float,  c4 double,  c5 binary(10),  c6 nchar(10),  c7 tinyint,  c8 smallint,
   // c9 bool c10 tinyint unsigned, c11 smallint unsigned, c12 int unsigned, c13 bigint unsigned
-  char *data[14] = {
+  const char *data[14] = {
       "1653694220000", "10", "20", "10.1", "10.1", "binary10", "nchar10", "10", "10", "10", "10", "20", "30", "40"};
 
-  genTestData((const char **)&data, nCols, &pArray);
+  genTestData(data, nCols, &pArray);
 
   tdSTSRowNew(pArray, pTSchema, &row, TD_ROW_TP);
   debugPrintTSRow(row, pTSchema, __func__, __LINE__);
   tdSRowPrint(row, pTSchema, __func__);
-  checkTSRow((const char **)&data, row, pTSchema);
+  checkTSRow(data, row, pTSchema);
 
   taosMemoryFreeClear(row);
   taosArrayDestroy(pArray);
@@ -587,7 +587,8 @@ TEST(testCase, StreamWithoutDotInStbName2) {
 
 TEST(testCase, StreamWithLongStbName) {
   char     ctbName[TSDB_TABLE_NAME_LEN];
-  char    *stbName = "a_simle_stb_name";
+  char     stbNameBuf[] = "a_simle_stb_name";
+  char    *stbName = stbNameBuf;
   uint64_t groupId = UINT64_MAX;
 
   // test basic function
@@ -1197,6 +1198,46 @@ TEST_F(BoundedBlockDecoderTest, DecodesUnfilledVariableColumnAsNull) {
     memcpy(unfilled.data() + offsetsStart, &offset, sizeof(offset));
     EXPECT_EQ(blockDecodeBounded(decoded, unfilled.data(), unfilled.size(), nullptr), TSDB_CODE_INVALID_MSG);
   }
+}
+
+TEST(BoundedBlockEncoderTest, EncodesPrunedColumnsAsNull) {
+  // A projection-pruned (noData) column has neither values nor a bitmap. The WAL response path
+  // serializes such a block as-is, so the encoder must write the missing bitmap itself instead
+  // of reading through NULL.
+  SSDataBlock* source = nullptr;
+  ASSERT_EQ(createDataBlock(&source), TSDB_CODE_SUCCESS);
+
+  SColumnInfoData fixed = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  fixed.info.noData = true;
+  SColumnInfoData variable = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 16, 2);
+  variable.info.noData = true;
+  ASSERT_EQ(blockDataAppendColInfo(source, &fixed), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(source, &variable), TSDB_CODE_SUCCESS);
+  source->info.rows = 3;
+  source->info.capacity = 3;
+
+  std::vector<char> payload(blockGetEncodeSize(source) + 32);
+  int32_t           len = blockEncode(source, payload.data(), payload.size(), 2);
+  ASSERT_GT(len, 0);
+  payload.resize(len);
+
+  SSDataBlock* decoded = nullptr;
+  ASSERT_EQ(createDataBlock(&decoded), TSDB_CODE_SUCCESS);
+  SColumnInfoData decodedFixed = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  SColumnInfoData decodedVariable = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 16, 2);
+  ASSERT_EQ(blockDataAppendColInfo(decoded, &decodedFixed), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(decoded, &decodedVariable), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(blockDecodeBounded(decoded, payload.data(), payload.size(), nullptr), TSDB_CODE_SUCCESS);
+  auto* fixedOut = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 0));
+  auto* varOut = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 1));
+  for (int32_t row = 0; row < 3; ++row) {
+    EXPECT_TRUE(colDataIsNull_s(fixedOut, row));
+    EXPECT_TRUE(colDataIsNull_s(varOut, row));
+  }
+
+  blockDataDestroy(source);
+  blockDataDestroy(decoded);
 }
 
 TEST_F(BoundedBlockDecoderTest, SelectsUnfilledVariableColumnAsNullWithReusedStorage) {

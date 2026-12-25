@@ -114,7 +114,7 @@ QUERY_PLAN:                      Output: columns=2 width=12
 *************************** 24.row ***************************
 QUERY_PLAN:                      Time Range: [1602295200000, 1602295202999]
 *************************** 25.row ***************************
-QUERY_PLAN:       -> Projection (columns=2 width=12 input_order=asc)
+QUERY_PLAN:       -> Projection (columns=2 width=12 input_order=unknown)
 *************************** 26.row ***************************
 QUERY_PLAN:             Output: columns=2 width=12
 *************************** 27.row ***************************

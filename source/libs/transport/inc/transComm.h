@@ -308,6 +308,11 @@ void    transAsyncPoolDestroy(SAsyncPool* pool);
 int     transAsyncSend(SAsyncPool* pool, queue* mq);
 int     transAsyncSendWithIdx(SAsyncPool* pool, queue* mq, int32_t* pIdx);
 int     transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* mq);
+/* Dispatch into a slot chosen by key instead of round-robin: everything that must reach the
+ * wire in order (all responses of one connection) has to share one FIFO. The chosen slot is
+ * reported through pIdx so callers can keep related messages (e.g. the task release that
+ * follows a response) in the same slot. */
+int     transAsyncSendByKey(SAsyncPool* pool, queue* mq, uint64_t key, int32_t* pIdx);
 bool    transAsyncPoolIsEmpty(SAsyncPool* pool);
 
 #ifdef BUILD_TEST_SEAM
@@ -381,10 +386,15 @@ bool    transReadComplete(SConnBuffer* connBuf);
 int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf);
 int32_t transConnBufferAppend(SConnBuffer* connBuf, char* buf, int32_t len);
 int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len);
+/* Same as above, but when deferCrc is not NULL and CRC is enabled the message is returned WITHOUT
+ * verifying its checksum and *deferCrc is set: the caller verifies it off the connection thread so
+ * that reading never stops for a checksum. */
+int32_t transDumpFromBufferEx(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len, bool* deferCrc);
 
 int32_t transSetConnOption(uv_tcp_t* stream, int keepalive);
 
 int32_t transDoCrc(char* buf, int32_t len);
+bool    transCrcDisabledByEnv(void);
 int32_t transDoCrcCheck(char* buf, int32_t len);
 #endif
 
@@ -621,6 +631,9 @@ void    transCleanup();
 void    transPrintEpSet(SEpSet* pEpSet);
 
 void    transFreeMsg(void* msg);
+/* Release a message head returned by transDumpFromBuffer[Ex]; the receive fast path may hand over
+ * the connection read buffer, so pool-owned blocks must return to the pool instead of libc. */
+void    transFreeMsgHead(void* pHead);
 int32_t transCompressMsg(char* msg, int32_t len);
 /* `len` must be the exact length of one framed packet, including the head; the
  * header's declared msgLen has to match it (TD-SEC-2026-045). Uncompressed

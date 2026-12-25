@@ -39,11 +39,14 @@ class PlannerTestBase : public testing::Test {
   void    runWithPostSplitHooks(const std::string& sql,
                                 FLogicPlanHook before,
                                 FLogicPlanHook after);
-  void    runFullPlan(const std::string& sql, const std::function<void(const SQueryPlan*)>& inspect);
+  void    runFullPlan(const std::string& sql, const std::function<void(const SQueryPlan*)>& inspect,
+                      SExtCapSessionOverlay* overlay = nullptr);
+  void    runFullQueryPlan(const std::string& sql);
   void    runStreamCalc(const std::string& sql);
   void runCreateStream(const std::string& sql, const std::function<void(const SQueryPlan&, const SArray*)>& check = {});
   bool    findPlanNode(const std::string& nodeName) const;
   int32_t countPlanNode(const std::string& nodeName) const;
+  int32_t countPlanNodesContaining(const std::string& nodeName, const std::string& text) const;
   bool    planContains(const std::string& text) const;
   int32_t countRawLogicPlanNode(const std::string& nodeName) const;
   bool    rawLogicPlanContains(const std::string& text) const;
@@ -53,6 +56,8 @@ class PlannerTestBase : public testing::Test {
   int32_t countSplitPlanText(const std::string& text) const;
   int32_t countPostSplitPlanText(const std::string& text) const;
   int32_t countPhysiPlanText(const std::string& text) const;
+  // Database duration (daysPerFile, in minutes) fed to the planner as SPlanContext.daysPerFile.
+  void    setPlanDaysPerFile(int32_t daysPerFile);
   void    setLogicPlanCheck(
       const std::function<void(const SLogicNode*, bool)>& check);
   void setJoinPropsCheck(

@@ -334,6 +334,12 @@ bool    getMavgFuncEnv(struct SFunctionNode* pFunc, SFuncExecEnv* pEnv);
 int32_t mavgFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultInfo);
 int32_t mavgFunction(SqlFunctionCtx* pCtx);
 
+bool    getSampleM4FuncEnv(struct SFunctionNode* pFunc, SFuncExecEnv* pEnv);
+int32_t sampleM4FunctionSetup(SqlFunctionCtx* pCtx,
+                              SResultRowEntryInfo* pResultInfo);
+int32_t sampleM4Function(SqlFunctionCtx* pCtx);
+int32_t sampleM4Finalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock);
+
 bool    getSampleFuncEnv(struct SFunctionNode* pFunc, SFuncExecEnv* pEnv);
 int32_t sampleFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultInfo);
 int32_t sampleFunction(SqlFunctionCtx* pCtx);
@@ -388,6 +394,16 @@ bool    getBitDurationFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv);
 int32_t bitDurationFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultInfo);
 int32_t bitDurationFunction(SqlFunctionCtx* pCtx);
 int32_t bitDurationFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock);
+
+// MySQL-compatible bitwise aggregates: BIT_AND, BIT_OR, BIT_XOR.
+bool    getBitsAggFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv);
+int32_t bitsAggFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultInfo);
+int32_t bitsAggFunction(SqlFunctionCtx* pCtx);
+int32_t bitsAggFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock);
+void    bitsAggFunctionCleanup(SqlFunctionCtx* pCtx);
+int32_t bitAndScalarFunction(SScalarParam* pInput, int32_t inputNum, SScalarParam* pOutput);
+int32_t bitOrScalarFunction(SScalarParam* pInput, int32_t inputNum, SScalarParam* pOutput);
+int32_t bitXorScalarFunction(SScalarParam* pInput, int32_t inputNum, SScalarParam* pOutput);
 
 bool getSelectivityFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv);
 bool getHasNullFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv);

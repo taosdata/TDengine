@@ -236,6 +236,8 @@ void metaFetchEntryFree(SMetaEntry **ppEntry) {
 // ============================================================================
 
 int32_t metaTxnIdxUpsert(SMeta *pMeta, tb_uid_t uid, int64_t txnId, int8_t txnStatus, int64_t txnOrigVer) {
+  TD_SEAM_RET(metaTxnIdxUpsert, int32_t (*)(SMeta *, tb_uid_t, int64_t, int8_t, int64_t),
+              (pMeta, uid, txnId, txnStatus, txnOrigVer));
   STxnIdxVal val = {.txnId = txnId, .txnStatus = txnStatus, .txnOrigVer = txnOrigVer};
   // Serialize with concurrent vacuum-thread upsert/delete on pTxnIdx; without
   // this lock, btree corruption (e.g. invalid idx N, nCells N-1) can occur

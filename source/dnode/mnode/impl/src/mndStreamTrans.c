@@ -149,7 +149,7 @@ static int32_t mndStreamEncodeRecalcPatchPayload(SEncoder *pEncoder, const SStre
     TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pReq->end));
     TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pReq->requestTimeMs));
   }
-  TAOS_CHECK_RETURN(tEncodeStreamRecalcNotifyOptions(pEncoder, pRequests));
+  TAOS_CHECK_RETURN(tEncodeStreamRecalcNotifyOptions(pEncoder, pRequests, false));
   tEndEncode(pEncoder);
   return pEncoder->pos;
 }

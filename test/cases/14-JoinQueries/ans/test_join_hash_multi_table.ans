@@ -159,7 +159,7 @@ taos> EXPLAIN SELECT a.k, b.k2, c.k2, d.marker FROM mt_ta a, mt_tb b, mt_tc c, m
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection (columns=4 width=30 input_order=asc)
 *************************** 2.row ***************************
-QUERY_PLAN:    -> Inner Join (columns=8 width=46 input_order=asc algo=Merge)
+QUERY_PLAN:    -> Inner Join (columns=4 width=30 input_order=asc algo=Merge)
 *************************** 3.row ***************************
 QUERY_PLAN:       -> Data Exchange 1:1 (width=32)
 *************************** 4.row ***************************

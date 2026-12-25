@@ -4323,7 +4323,7 @@ TEST_F(ResultBlockValidationTest, AcceptsDecimalBlocksAfterStringConversion) {
       ASSERT_EQ(setResultDataPtr(&result_, true, false), TSDB_CODE_SUCCESS);
       EXPECT_EQ(result_.fields[0].bytes, 64);
       doSetOneRowPtr(&result_);
-      EXPECT_STREQ(static_cast<const char*>(result_.row[0]), "0");
+      EXPECT_STREQ(static_cast<const char*>(result_.row[0]), "0.00");
       EXPECT_EQ(result_.fields[0].precision, 10);
       EXPECT_EQ(result_.fields[0].scale, 2);
     }
@@ -4358,6 +4358,23 @@ TEST_F(ResultBlockValidationTest, UsesResultMetadataWhenDecimalBlockMetadataIsAb
     ASSERT_NO_FATAL_FAILURE(encode(type, schema.bytes, reinterpret_cast<const char*>(value), 0, 2));
     EXPECT_EQ(setResultDataPtr(&result_, true, false), TSDB_CODE_INVALID_MSG);
   }
+}
+
+TEST_F(ResultBlockValidationTest, UsesResultPrecisionWithoutExtendedSchema) {
+  SSchema schema = {};
+  schema.type = TSDB_DATA_TYPE_TIMESTAMP;
+  schema.bytes = sizeof(int64_t);
+  ASSERT_EQ(setResSchemaInfo(&result_, &schema, 1, nullptr, false),
+            TSDB_CODE_SUCCESS);
+  setResPrecision(&result_, TSDB_TIME_PRECISION_MICRO);
+  EXPECT_EQ(result_.fields[0].precision, TSDB_TIME_PRECISION_MICRO);
+
+  SExtSchema ext = {};
+  ext.typeMod = TSDB_TIME_PRECISION_MILLI;
+  ASSERT_EQ(setResSchemaInfo(&result_, &schema, 1, &ext, false),
+            TSDB_CODE_SUCCESS);
+  setResPrecision(&result_, TSDB_TIME_PRECISION_MICRO);
+  EXPECT_EQ(result_.fields[0].precision, TSDB_TIME_PRECISION_MILLI);
 }
 
 TEST_F(ResultBlockValidationTest, RejectsMalformedBlocksAndIncompatibleTypes) {

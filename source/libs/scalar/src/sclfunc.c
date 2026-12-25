@@ -15,12 +15,15 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <math.h>
 #include <stdint.h>
 #include "cJSON.h"
 #include "crypt.h"
 #include "decimal.h"
 #include "filter.h"
 #include "function.h"
+#include "functionMgt.h"
+#include "osSocket.h"
 #include "osThread.h"
 #include "scalar.h"
 #include "sclInt.h"
@@ -363,6 +366,12 @@ static double tlog2(double v, double base) {
     return a / b;
   }
 }
+
+// Use the C library log10() rather than log(v)/log(10.0): the latter loses the
+// last bit for powers of ten (e.g. 2.9999999999999996 instead of 3.0), which
+// diverges from MySQL's LOG10(). NULL handling for 0/negative/NaN/Inf is done
+// by doScalarFunctionUnique() via isinf()/isnan() checks.
+static double tlog10(double v) { return log10(v); }
 
 static double degrees(double v) { return v * M_1_PI * 180.0; }
 
@@ -735,6 +744,1290 @@ int32_t bitCountFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *p
 
 _return:
   taosMemoryFree(convBuf);
+  return code;
+}
+
+/* BIN(N): MySQL-compatible binary string of a 64-bit integer value.
+ * The bitCount* conversion helpers above are shared with BIT_COUNT; they
+ * implement MySQL's numeric-context rules so both functions agree on edge
+ * cases. BIN deliberately does not accept binary types, unlike BIT_COUNT. */
+#define BIN_OUTPUT_BYTES (BIN_MAX_DIGITS + VARSTR_HEADER_SIZE)
+
+static void binFormatBits(char *output, uint64_t bits) {
+  // `output` starts with the VarDataLenT header; digits go after it. Writing
+  // the length anywhere else leaves the header uninitialized, and colDataSetVal
+  // would then read a garbage length from it during constant folding.
+  char *out = output + VARSTR_HEADER_SIZE;
+  if (bits == 0) {
+    out[0] = '0';
+    varDataSetLen(output, 1);
+    return;
+  }
+
+  // Single pass from the most significant bit: skip leading zeros, then emit
+  // every remaining bit. No leading-zero padding is added.
+  int32_t pos = 0;
+  bool    started = false;
+  for (int32_t bit = BIN_MAX_DIGITS - 1; bit >= 0; --bit) {
+    bool one = (bits >> bit) & UINT64_C(1);
+    if (!started && !one) {
+      continue;
+    }
+    started = true;
+    out[pos++] = one ? '1' : '0';
+  }
+  varDataSetLen(output, pos);
+}
+
+int32_t binFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pInputData = pInput->columnData;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int8_t           inputType = (int8_t)GET_PARAM_TYPE(&pInput[0]);
+  int32_t          timePrecision = pInputData->info.precision;
+  int8_t           decimalPrecision = GET_PARAM_PRECISON(&pInput[0]);
+  int8_t           decimalScale = GET_PARAM_SCALE(&pInput[0]);
+  timezone_t       tz = pInput->tz;
+
+  char *output = taosMemoryMalloc(BIN_OUTPUT_BYTES);
+  if (output == NULL) {
+    qError("BIN: failed to allocate %d bytes for output buffer", (int32_t)BIN_OUTPUT_BYTES);
+    SCL_ERR_RET(terrno);
+  }
+
+  // Reused across rows for VARCHAR/NCHAR conversion, as in bitCountFunction.
+  char   *convBuf = NULL;
+  int32_t convBufLen = 0;
+
+  qDebug("BIN: start, rows:%d, inputType:%d, precision:%d, scale:%d",
+         pInput->numOfRows, (int32_t)inputType, (int32_t)decimalPrecision, (int32_t)decimalScale);
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pInputData, i)) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    char    *input = colDataGetData(pInputData, i);
+    uint64_t bits = 0;
+
+    switch (inputType) {
+      case TSDB_DATA_TYPE_BOOL:
+      case TSDB_DATA_TYPE_TINYINT:
+      case TSDB_DATA_TYPE_SMALLINT:
+      case TSDB_DATA_TYPE_INT:
+      case TSDB_DATA_TYPE_BIGINT:
+      case TSDB_DATA_TYPE_UTINYINT:
+      case TSDB_DATA_TYPE_USMALLINT:
+      case TSDB_DATA_TYPE_UINT:
+      case TSDB_DATA_TYPE_UBIGINT:
+        // GET_TYPED_DATA sign-extends signed inputs and zero-extends unsigned
+        // ones directly into the 64-bit pattern that must be printed.
+        GET_TYPED_DATA(bits, uint64_t, inputType, input, 0);
+        break;
+
+      case TSDB_DATA_TYPE_TIMESTAMP: {
+        int64_t ticks = 0;
+        int64_t ival = 0;
+        GET_TYPED_DATA(ticks, int64_t, inputType, input, 0);
+        if (!bitCountTimestampToInt64(ticks, timePrecision, tz, &ival)) {
+          qDebug("BIN: TIMESTAMP conversion failed at row %d", i);
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        bits = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_FLOAT:
+      case TSDB_DATA_TYPE_DOUBLE: {
+        double val = (inputType == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(input) : GET_DOUBLE_VAL(input);
+        int64_t ival = 0;
+        if (!bitCountFloatToInt64(val, &ival)) {
+          qDebug("BIN: floating point conversion failed at row %d", i);
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        bits = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_DECIMAL64:
+      case TSDB_DATA_TYPE_DECIMAL: {
+        int64_t ival = 0;
+        if (!bitCountDecimalToInt64(input, inputType, decimalPrecision, decimalScale, &ival)) {
+          qDebug("BIN: DECIMAL conversion failed at row %d", i);
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        bits = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_VARCHAR:
+      case TSDB_DATA_TYPE_NCHAR: {
+        int64_t ival = 0;
+        code = bitCountParseString(inputType, input, &convBuf, &convBufLen, pInput->charsetCxt, &ival);
+        if (code != TSDB_CODE_SUCCESS) {
+          qError("BIN: string conversion failed at row %d, code:%s", i, tstrerror(code));
+          goto _return;
+        }
+        bits = (uint64_t)ival;
+        break;
+      }
+
+      default:
+        // Translate-time validation is the primary gate; keep a defensive
+        // runtime check in case the whitelist and this switch ever diverge.
+        qError("BIN: unsupported parameter type %d", (int32_t)inputType);
+        code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        goto _return;
+    }
+
+    binFormatBits(output, bits);
+    SCL_ERR_JRET(colDataSetVal(pOutputData, i, output, false));
+  }
+
+  pOutput->numOfRows = pInput->numOfRows;
+  qDebug("BIN: completed, rows:%d", pInput->numOfRows);
+
+_return:
+  // Keep failure semantics explicit: callers must not observe a partial row
+  // count when this function returns an error.
+  if (code != TSDB_CODE_SUCCESS) {
+    pOutput->numOfRows = 0;
+  }
+  taosMemoryFree(convBuf);
+  taosMemoryFree(output);
+  return code;
+}
+
+// MySQL's OCT(N) is CONV(N,10,8). CONV treats N as unsigned whenever from_base
+// is positive, so negative arguments wrap into their 64-bit two's-complement
+// octal form -- OCT(-1) = '1777777777777777777777' -- and the result never
+// carries a sign. Argument normalization is shared with bitCountFunction above
+// on purpose: OCT(x) and BIT_COUNT(x) must agree on rounding, two's complement
+// and text-prefix parsing for the same x, otherwise the two MySQL-compatible
+// numeric-context functions drift apart as soon as one of them is adjusted.
+// VARBINARY and BLOB are rejected rather than read as raw bytes, because octal
+// has no byte-level meaning and MySQL's OCT() exposes no binary-string form.
+int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  SColumnInfoData *pInputData = pInput->columnData;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int8_t           inputType = (int8_t)GET_PARAM_TYPE(&pInput[0]);
+
+  int32_t    timePrecision = pInputData->info.precision;
+  int8_t     decimalPrecision = GET_PARAM_PRECISON(&pInput[0]);
+  int8_t     decimalScale = GET_PARAM_SCALE(&pInput[0]);
+  timezone_t tz = pInput->tz;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  char   *convBuf = NULL;
+  int32_t convBufLen = 0;
+
+  // The extra byte holds the snprintf terminator; varDataSetLen excludes it.
+  char *outBuf = taosMemoryCalloc(OCT_MAX_DIGITS + VARSTR_HEADER_SIZE + 1, 1);
+  if (outBuf == NULL) {
+    qError("oct function alloc memory failed");
+    SCL_ERR_RET(terrno);
+  }
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pInputData, i)) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    char    *input = colDataGetData(pInputData, i);
+    uint64_t value = 0;
+
+    switch (inputType) {
+      case TSDB_DATA_TYPE_BOOL:
+      case TSDB_DATA_TYPE_TINYINT:
+      case TSDB_DATA_TYPE_SMALLINT:
+      case TSDB_DATA_TYPE_INT:
+      case TSDB_DATA_TYPE_BIGINT:
+      case TSDB_DATA_TYPE_UTINYINT:
+      case TSDB_DATA_TYPE_USMALLINT:
+      case TSDB_DATA_TYPE_UINT:
+      case TSDB_DATA_TYPE_UBIGINT:
+        // Reading a signed column into uint64_t performs the two's-complement
+        // wrap here, which is exactly MySQL's unsigned CONV behaviour. GET_TYPED_DATA
+        // expands to (_v) = (_finalType)GET_INTxx_VAL(_data), and C defines a
+        // negative-to-unsigned conversion as modulo 2^64.
+        GET_TYPED_DATA(value, uint64_t, inputType, input, 0);
+        break;
+
+      case TSDB_DATA_TYPE_TIMESTAMP: {
+        int64_t ticks = 0;
+        GET_TYPED_DATA(ticks, int64_t, inputType, input, 0);
+        int64_t number = 0;
+        if (!bitCountTimestampToInt64(ticks, timePrecision, tz, &number)) {
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        value = (uint64_t)number;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_FLOAT:
+      case TSDB_DATA_TYPE_DOUBLE: {
+        double  number = (inputType == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(input) : GET_DOUBLE_VAL(input);
+        int64_t ival = 0;
+        if (!bitCountFloatToInt64(number, &ival)) {
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        value = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_DECIMAL64:
+      case TSDB_DATA_TYPE_DECIMAL: {
+        int64_t ival = 0;
+        if (!bitCountDecimalToInt64(input, inputType, decimalPrecision, decimalScale, &ival)) {
+          colDataSetNULL(pOutputData, i);
+          continue;
+        }
+        value = (uint64_t)ival;
+        break;
+      }
+
+      case TSDB_DATA_TYPE_VARCHAR:
+      case TSDB_DATA_TYPE_NCHAR: {
+        int64_t ival = 0;
+        code = bitCountParseString(inputType, input, &convBuf, &convBufLen, pInput->charsetCxt, &ival);
+        if (code != TSDB_CODE_SUCCESS) {
+          // Not a hot path: the first failure aborts the whole batch, so the extra
+          // row index and type are free and make an NCHAR conversion failure
+          // attributable without a debugger.
+          qError("oct function parse string failed, row %d, inputType %d, code:%s", i, inputType, tstrerror(code));
+          goto _return;
+        }
+        value = (uint64_t)ival;
+        break;
+      }
+
+      default:
+        // Translate-time validation is the primary gate, but do not degrade to
+        // per-row NULL if the whitelist and this switch ever diverge.
+        qError("oct function unexpected input type %d at row %d", inputType, i);
+        code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        goto _return;
+    }
+
+    // PRIo64 mirrors the PRIu64 formatting already used in this file.
+    int32_t len = snprintf(varDataVal(outBuf), OCT_MAX_DIGITS + 1, "%" PRIo64, value);
+    if (len < 1 || len > OCT_MAX_DIGITS) {
+      // Reaching this means the 22-digit bound no longer holds for uint64.
+      qError("oct function rendered %d digits, expected 1..%d for value %" PRIu64, len, OCT_MAX_DIGITS, value);
+      code = TSDB_CODE_OUT_OF_RANGE;
+      goto _return;
+    }
+    varDataSetLen(outBuf, len);
+    SCL_ERR_JRET(colDataSetVal(pOutputData, i, outBuf, false));
+  }
+
+  pOutput->numOfRows = pInput->numOfRows;
+
+_return:
+  taosMemoryFree(outBuf);
+  taosMemoryFree(convBuf);
+  return code;
+}
+
+// ---------------------------------------------------------------------------
+// MySQL-compatible CONV(N, from_base, to_base) helpers
+// ---------------------------------------------------------------------------
+
+// CONV_MAX_DIGITS and CONV_MAX_OUTPUT_LEN are shared with builtins.c through
+// scalar.h so the declared VARCHAR width and this file's buffer bound stay in
+// sync (CONV_MAX_DIGITS=64, CONV_MAX_OUTPUT_LEN=65 for 64 digits plus sign).
+
+// Valid bases for CONV: [-36, -2] U [2, 36].
+static bool convBaseIsValid(int64_t base) {
+  return (base >= 2 && base <= 36) || (base <= -2 && base >= -36);
+}
+
+// MySQL truncates non-integer base arguments toward zero before validation.
+// Only values whose truncation can be a valid base are accepted here; this
+// also avoids undefined float/double -> int64 casts for huge inputs. Validity
+// of the truncated base is checked by the shared convBaseIsValid() path at the
+// end of convGetBaseArg so every input type uses one validation point.
+static bool convTruncBase(double v, int64_t *outBase) {
+  if (!isfinite(v) || v >= 37.0 || v <= -37.0) {
+    return false;
+  }
+  *outBase = (int64_t)v;  // C cast truncates toward zero.
+  return true;
+}
+
+// Read and validate a from_base/to_base argument for one row.
+// Sets *isNull=true (and returns success) for NULL or invalid bases so the
+// caller can produce a NULL row, matching MySQL CONV semantics.
+static int32_t convGetBaseArg(SScalarParam *pParam, int32_t rowIndex, char **pBuf, int32_t *pBufLen,
+                              void *charsetCxt, int64_t *outBase, bool *isNull) {
+  SColumnInfoData *pCol = pParam->columnData;
+  int32_t          row = (pParam->numOfRows == 1) ? 0 : rowIndex;
+  int8_t           type = (int8_t)GET_PARAM_TYPE(pParam);
+  *isNull = false;
+
+  // NULL-typed columns are normally short-circuited in convFunction; keep a
+  // defensive branch so the source whitelist and this switch stay in sync.
+  if (IS_NULL_TYPE(type)) {
+    *isNull = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (colDataIsNull_s(pCol, row)) {
+    *isNull = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char   *input = colDataGetData(pCol, row);
+  int64_t base = 0;
+
+  switch (type) {
+    case TSDB_DATA_TYPE_NULL:
+      *isNull = true;
+      return TSDB_CODE_SUCCESS;
+
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+      GET_TYPED_DATA(base, int64_t, type, input, 0);
+      break;
+
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT: {
+      uint64_t u = 0;
+      GET_TYPED_DATA(u, uint64_t, type, input, 0);
+      if (u > (uint64_t)INT64_MAX) {
+        qDebug("convFunction: unsigned base %" PRIu64 " out of range at row %d", u, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      base = (int64_t)u;
+      break;
+    }
+
+    case TSDB_DATA_TYPE_FLOAT: {
+      double d = (double)GET_FLOAT_VAL(input);
+      if (!convTruncBase(d, &base)) {
+        qDebug("convFunction: invalid float base %f at row %d", d, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      break;
+    }
+
+    case TSDB_DATA_TYPE_DOUBLE: {
+      double d = GET_DOUBLE_VAL(input);
+      if (!convTruncBase(d, &base)) {
+        qDebug("convFunction: invalid double base %f at row %d", d, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      break;
+    }
+
+    case TSDB_DATA_TYPE_DECIMAL64:
+    case TSDB_DATA_TYPE_DECIMAL: {
+      char   text[64] = {0};
+      int8_t precision = GET_PARAM_PRECISON(pParam);
+      int8_t scale = GET_PARAM_SCALE(pParam);
+      if (precision < 0 || precision > TSDB_DECIMAL_MAX_PRECISION ||
+          decimalToStr((const DecimalType *)input, type, precision, scale, text, (int32_t)sizeof(text)) != 0) {
+        qDebug("convFunction: failed to render decimal base at row %d", rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      double dv = taosStr2Double(text, NULL);
+      if (!convTruncBase(dv, &base)) {
+        qDebug("convFunction: invalid decimal base %s at row %d", text, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      break;
+    }
+
+    case TSDB_DATA_TYPE_VARCHAR:
+    case TSDB_DATA_TYPE_NCHAR: {
+      // For NCHAR, varDataLen is the UCS-4 byte length (4 bytes per character).
+      // taosUcs4ToMbs writes at most the same number of UTF-8 bytes (UTF-8 is
+      // at most 4 bytes per code point), so len + 1 bytes suffice for output
+      // plus the NUL terminator.
+      int32_t len = (int32_t)varDataLen(input);
+      int32_t need = len + 1;
+      if (*pBufLen < need) {
+        char *tmp = taosMemoryRealloc(*pBuf, need);
+        if (tmp == NULL) {
+          qError("convFunction: failed to allocate %d bytes for base string at row %d", need, rowIndex);
+          return TSDB_CODE_OUT_OF_MEMORY;
+        }
+        *pBuf = tmp;
+        *pBufLen = need;
+      }
+      if (type == TSDB_DATA_TYPE_NCHAR) {
+        int32_t mbsLen = taosUcs4ToMbs((TdUcs4 *)varDataVal(input), len, *pBuf, charsetCxt);
+        if (mbsLen < 0) {
+          qError("convFunction: NCHAR base conversion failed at row %d", rowIndex);
+          return TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR;
+        }
+        (*pBuf)[mbsLen] = 0;
+      } else {
+        (void)memcpy(*pBuf, varDataVal(input), (size_t)len);
+        (*pBuf)[len] = 0;
+      }
+      // String bases are parsed like numeric expressions in TDengine:
+      // taosStr2Double (strtod-style) accepts signed, fractional and exponent
+      // forms, then convTruncBase truncates toward zero before validation.
+      // MySQL parses string bases with val_int() instead (integer prefix only);
+      // this difference is documented in the Functional Spec.
+      double dv = taosStr2Double(*pBuf, NULL);
+      if (!convTruncBase(dv, &base)) {
+        qDebug("convFunction: invalid string base '%s' at row %d", *pBuf, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      break;
+    }
+
+    default:
+      qError("convFunction: unsupported base argument type %d at row %d", (int32_t)type, rowIndex);
+      return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  // Single validation point for every integer, floating, decimal and string
+  // base path; convTruncBase only guarantees a lossless int64 conversion here.
+  if (!convBaseIsValid(base)) {
+    qDebug("convFunction: base %" PRId64 " out of valid range at row %d", base, rowIndex);
+    *isNull = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  *outBase = base;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Parse a C string as a base-N number following MySQL CONV rules: skip leading
+// whitespace, accept an optional '+'/'-' sign, consume [0-9a-zA-Z] digits
+// whose value is < abs(from_base), and truncate at the first invalid character.
+// MySQL's my_strntoll (from_base < 0) and my_strntoull (from_base > 0) both
+// accept a leading sign, so from_base's sign does not reject '-'; it only
+// selects signed versus unsigned parsing/overflow semantics, while to_base's
+// sign controls how the 64-bit result is formatted. No valid digit yields 0.
+// Accumulation wraps modulo 2^64.
+static void convParseStringByBase(const char *s, int64_t fromBase, uint64_t *outValue) {
+  const char *p = s;
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') {
+    ++p;
+  }
+
+  bool negative = false;
+  if (*p == '-') {
+    negative = true;
+    ++p;
+  } else if (*p == '+') {
+    ++p;
+  }
+
+  int32_t  base = (int32_t)((fromBase < 0) ? -fromBase : fromBase);
+  uint64_t acc = 0;
+  bool     hasDigit = false;
+
+  while (*p != '\0') {
+    char    c = *p;
+    int32_t digit = -1;
+    if (c >= '0' && c <= '9') {
+      digit = c - '0';
+    } else if (c >= 'A' && c <= 'Z') {
+      digit = c - 'A' + 10;
+    } else if (c >= 'a' && c <= 'z') {
+      digit = c - 'a' + 10;
+    } else {
+      break;  // Stop at the first illegal character (MySQL truncation).
+    }
+
+    if (digit < 0 || digit >= base) {
+      break;  // Digit is not valid for this base; truncate here.
+    }
+
+    hasDigit = true;
+    // Unsigned 64-bit arithmetic wraps naturally, matching MySQL 64-bit CONV.
+    acc = acc * (uint64_t)base + (uint64_t)digit;
+    ++p;
+  }
+
+  if (!hasDigit) {
+    *outValue = 0;
+    return;
+  }
+
+  // Apply the sign with unsigned two's-complement arithmetic to avoid signed overflow.
+  *outValue = negative ? (UINT64_C(0) - acc) : acc;
+}
+
+// Format a 64-bit value in base abs(toBase). When toBase is negative the value
+// is interpreted as signed 64-bit and a '-' prefix is emitted when negative.
+// Caller contract: outCap should be at least CONV_MAX_OUTPUT_LEN + 1 (64 digits
+// + optional '-' + NUL). The function still bounds every write by outCap and
+// keeps the output NUL-terminated for any outCap > 0.
+static void convFormatByBase(uint64_t value, int64_t toBase, char *out, int32_t outCap) {
+  static const char kDigits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  char              rev[CONV_MAX_DIGITS + 1];
+  int32_t           pos = 0;
+  int32_t           base = (int32_t)((toBase < 0) ? -toBase : toBase);
+  bool              negative = false;
+  uint64_t          magnitude = value;
+
+  if (outCap <= 0) {
+    return;
+  }
+
+  if (toBase < 0) {
+    // Sign-bit test avoids implementation-defined uint64_t -> int64_t conversion.
+    if ((value & (UINT64_C(1) << 63)) != 0) {
+      negative = true;
+      magnitude = UINT64_C(0) - value;  // INT64_MIN yields 2^63 without overflow.
+    }
+  }
+
+  if (magnitude == 0) {
+    if (outCap >= 2) {
+      out[0] = '0';
+      out[1] = '\0';
+    } else {
+      // Defensive: even a one-byte buffer is left NUL-terminated so callers
+      // using strlen() never read past the buffer.
+      out[0] = '\0';
+    }
+    return;
+  }
+
+  while (magnitude > 0 && pos < (int32_t)sizeof(rev)) {
+    rev[pos++] = kDigits[magnitude % (uint64_t)base];
+    magnitude /= (uint64_t)base;
+  }
+
+  int32_t outPos = 0;
+  if (negative && outPos < outCap - 1) {
+    out[outPos++] = '-';
+  }
+  while (pos > 0 && outPos < outCap - 1) {
+    out[outPos++] = rev[--pos];
+  }
+  out[outPos] = '\0';
+}
+
+// Normalize the first CONV argument N to its 64-bit unsigned bit pattern.
+// Numeric types reuse the same conversion helpers as OCT/BIT_COUNT so rounding
+// (half away from zero), two's-complement wraparound and TIMESTAMP numeric
+// normalization agree across TDengine scalar functions. This is an intentional
+// TDengine deviation from MySQL 8.0, which stringifies numeric N and parses
+// that text in from_base; the deviation and concrete examples are recorded in
+// the Functional Spec.
+static int32_t convGetNValue(SScalarParam *pParam, int32_t row, int8_t inputType, int64_t fromBase,
+                             int32_t timePrecision, int8_t decimalPrecision, int8_t decimalScale, timezone_t tz,
+                             char **pBuf, int32_t *pBufLen, uint64_t *pValue, bool *pIsNull) {
+  SColumnInfoData *pData = pParam->columnData;
+  char            *input = colDataGetData(pData, row);
+  *pIsNull = false;
+
+  switch (inputType) {
+    case TSDB_DATA_TYPE_NULL:
+      // Defensive branch for a NULL-typed column; convFunction already
+      // short-circuits NULL-typed arguments before the row loop.
+      *pIsNull = true;
+      return TSDB_CODE_SUCCESS;
+
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+      // Negative signed values wrap into the 64-bit two's-complement pattern.
+      GET_TYPED_DATA(*pValue, uint64_t, inputType, input, 0);
+      return TSDB_CODE_SUCCESS;
+
+    case TSDB_DATA_TYPE_TIMESTAMP: {
+      int64_t ticks = 0;
+      int64_t ival = 0;
+      GET_TYPED_DATA(ticks, int64_t, inputType, input, 0);
+      if (!bitCountTimestampToInt64(ticks, timePrecision, tz, &ival)) {
+        qDebug("convFunction: TIMESTAMP conversion failed at row %d", row);
+        *pIsNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      *pValue = (uint64_t)ival;
+      return TSDB_CODE_SUCCESS;
+    }
+
+    case TSDB_DATA_TYPE_FLOAT:
+    case TSDB_DATA_TYPE_DOUBLE: {
+      double  d = (inputType == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(input) : GET_DOUBLE_VAL(input);
+      int64_t ival = 0;
+      if (!bitCountFloatToInt64(d, &ival)) {
+        qDebug("convFunction: float conversion failed at row %d", row);
+        *pIsNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      *pValue = (uint64_t)ival;
+      return TSDB_CODE_SUCCESS;
+    }
+
+    case TSDB_DATA_TYPE_DECIMAL64:
+    case TSDB_DATA_TYPE_DECIMAL: {
+      int64_t ival = 0;
+      if (!bitCountDecimalToInt64(input, inputType, decimalPrecision, decimalScale, &ival)) {
+        qDebug("convFunction: decimal conversion failed at row %d", row);
+        *pIsNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      *pValue = (uint64_t)ival;
+      return TSDB_CODE_SUCCESS;
+    }
+
+    case TSDB_DATA_TYPE_VARCHAR:
+    case TSDB_DATA_TYPE_NCHAR: {
+      // For NCHAR, varDataLen is the UCS-4 byte length (4 bytes per character).
+      // taosUcs4ToMbs writes at most the same number of UTF-8 bytes, so
+      // len + 1 bytes suffice for the converted text plus its NUL terminator.
+      int32_t len = (int32_t)varDataLen(input);
+      int32_t need = len + 1;
+      if (*pBufLen < need) {
+        char *tmp = taosMemoryRealloc(*pBuf, need);
+        if (tmp == NULL) {
+          qError("convFunction: failed to allocate %d bytes for N string at row %d", need, row);
+          return TSDB_CODE_OUT_OF_MEMORY;
+        }
+        *pBuf = tmp;
+        *pBufLen = need;
+      }
+      if (inputType == TSDB_DATA_TYPE_NCHAR) {
+        int32_t mbsLen = taosUcs4ToMbs((TdUcs4 *)varDataVal(input), len, *pBuf, pParam->charsetCxt);
+        if (mbsLen < 0) {
+          qError("convFunction: NCHAR conversion failed at row %d", row);
+          return TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR;
+        }
+        (*pBuf)[mbsLen] = 0;
+      } else {
+        (void)memcpy(*pBuf, varDataVal(input), (size_t)len);
+        (*pBuf)[len] = 0;
+      }
+      convParseStringByBase(*pBuf, fromBase, pValue);
+      return TSDB_CODE_SUCCESS;
+    }
+
+    default:
+      qError("convFunction: unsupported input type %d at row %d", (int32_t)inputType, row);
+      return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+}
+
+// MySQL CONV(N,from_base,to_base): convert N between bases with 64-bit precision.
+// - Any NULL argument, or an invalid from_base/to_base, yields NULL.
+// - from_base sign selects signed/unsigned interpretation of N.
+// - to_base sign selects signed/unsigned formatting of the 64-bit result.
+// - String N parsing truncates at the first digit invalid for from_base.
+// - Arithmetic wraps modulo 2^64, matching MySQL and OCT().
+int32_t convFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  if (pInput == NULL || pOutput == NULL || inputNum != 3) {
+    qError("convFunction: invalid arguments inputNum=%d", inputNum);
+    return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+  }
+
+  SColumnInfoData *pNData = pInput[0].columnData;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int8_t           inputType = (int8_t)GET_PARAM_TYPE(&pInput[0]);
+
+  int32_t    timePrecision = pNData->info.precision;
+  int8_t     decimalPrecision = GET_PARAM_PRECISON(&pInput[0]);
+  int8_t     decimalScale = GET_PARAM_SCALE(&pInput[0]);
+  timezone_t tz = pInput[0].tz;
+
+  int32_t numOfRows = 0;
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(pInput[i].numOfRows, numOfRows);
+  }
+
+  if (numOfRows <= 0) {
+    // Empty input block: publish zero rows and avoid allocating buffers or
+    // entering per-row indexing on zero-row columns.
+    qDebug("convFunction: empty input block, rows=%d", numOfRows);
+    pOutput->numOfRows = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // Any NULL-typed argument (for example a NULL literal such as CONV(null,10,2))
+  // makes every row NULL. Short-circuit at entry like exportSetFunction and
+  // concat so the typed switches below never receive TSDB_DATA_TYPE_NULL.
+  for (int32_t i = 0; i < inputNum; ++i) {
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[i]))) {
+      qDebug("convFunction: argument %d has NULL type, rows=%d all NULL", i, numOfRows);
+      colDataSetNNULL(pOutputData, 0, numOfRows);
+      pOutput->numOfRows = numOfRows;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  char   *convBuf = NULL;
+  int32_t convBufLen = 0;
+  // Header + max content bytes (CONV_MAX_OUTPUT_LEN) + NUL terminator;
+  // varDataSetLen() excludes the header and terminator from the payload.
+  char *outBuf = taosMemoryCalloc(VARSTR_HEADER_SIZE + CONV_MAX_OUTPUT_LEN + 1, 1);
+  if (outBuf == NULL) {
+    qError("convFunction: failed to allocate output buffer");
+    SCL_ERR_RET(terrno);
+  }
+
+  qDebug("convFunction: start, rows=%d, inputType=%d", numOfRows, (int32_t)inputType);
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t nRow = (pInput[0].numOfRows == 1) ? 0 : i;
+    if (colDataIsNull_s(pNData, nRow)) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    int64_t fromBase = 0;
+    int64_t toBase = 0;
+    bool    baseNull = false;
+    code = convGetBaseArg(&pInput[1], i, &convBuf, &convBufLen, pInput[1].charsetCxt, &fromBase, &baseNull);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("convFunction: failed to parse from_base at row %d, code=%s", i, tstrerror(code));
+      goto _return;
+    }
+    if (baseNull) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+    code = convGetBaseArg(&pInput[2], i, &convBuf, &convBufLen, pInput[2].charsetCxt, &toBase, &baseNull);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("convFunction: failed to parse to_base at row %d, code=%s", i, tstrerror(code));
+      goto _return;
+    }
+    if (baseNull) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    uint64_t nValue = 0;
+    bool     nNull = false;
+    code = convGetNValue(&pInput[0], nRow, inputType, fromBase, timePrecision, decimalPrecision, decimalScale, tz,
+                         &convBuf, &convBufLen, &nValue, &nNull);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("convFunction: failed to parse N at row %d, from_base=%" PRId64 ", code=%s", i, fromBase, tstrerror(code));
+      goto _return;
+    }
+    if (nNull) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    convFormatByBase(nValue, toBase, varDataVal(outBuf), CONV_MAX_OUTPUT_LEN + 1);
+    int32_t len = (int32_t)strlen(varDataVal(outBuf));
+    varDataSetLen(outBuf, len);
+    SCL_ERR_JRET(colDataSetVal(pOutputData, i, outBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+  qDebug("convFunction: completed, rows=%d", numOfRows);
+
+_return:
+  // On failure rows i..numOfRows-1 were never written. Publishing the full
+  // input count would expose uninitialized cells, so leave numOfRows unset and
+  // let the caller discard the block (same convention as formatFunction in
+  // sclmysqlformat.c and sysdateFunction in sclfunc.c).
+  taosMemoryFree(outBuf);
+  taosMemoryFree(convBuf);
+  return code;
+}
+
+// ---------------------------------------------------------------------------
+// EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
+// ---------------------------------------------------------------------------
+
+#define EXPORT_SET_MAX_BITS            64
+#define EXPORT_SET_INT64_EXCLUSIVE_ABS 9223372036854775808.0
+
+typedef struct SExportSetBuf {
+  char   *data;  // varstr buffer including the length header
+  int32_t cap;   // payload capacity in bytes
+  int32_t len;   // current payload length in bytes
+} SExportSetBuf;
+
+typedef struct SExportSetCharParam {
+  const char *data;     // bytes appended to the result
+  int32_t     len;      // payload length in bytes
+  char       *convBuf;  // UCS-4LE buffer used when the result is NCHAR
+  int32_t     convCap;
+} SExportSetCharParam;
+
+// Round half away from zero and saturate to the BIGINT range; NaN becomes 0.
+static int64_t exportSetFloatToInt64(double v) {
+  if (isnan(v)) {
+    return 0;
+  }
+  double rounded = round(v);
+  if (rounded >= EXPORT_SET_INT64_EXCLUSIVE_ABS) {
+    return INT64_MAX;
+  }
+  if (rounded <= -EXPORT_SET_INT64_EXCLUSIVE_ABS) {
+    return INT64_MIN;
+  }
+  return (int64_t)rounded;
+}
+
+// Round the textual form of a DECIMAL value half away from zero and saturate
+// to the BIGINT range instead of failing.
+static int64_t exportSetDecimalTextToInt64(const char *text) {
+  const char *p = text;
+  bool        negative = false;
+  while (*p == ' ' || *p == '\t') {
+    ++p;
+  }
+  if (*p == '+' || *p == '-') {
+    negative = (*p == '-');
+    ++p;
+  }
+
+  uint64_t limit = negative ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+  uint64_t magnitude = 0;
+  bool     overflow = false;
+  while (*p >= '0' && *p <= '9') {
+    uint64_t digit = (uint64_t)(*p - '0');
+    if (!overflow) {
+      if (magnitude > (limit - digit) / 10) {
+        overflow = true;
+      } else {
+        magnitude = magnitude * 10 + digit;
+      }
+    }
+    ++p;
+  }
+
+  if (*p == '.' && p[1] >= '5' && p[1] <= '9') {
+    if (overflow || magnitude == limit) {
+      overflow = true;
+    } else {
+      magnitude += 1;
+    }
+  }
+  if (overflow) {
+    return negative ? INT64_MIN : INT64_MAX;
+  }
+
+  if (negative) {
+    return (magnitude == (uint64_t)INT64_MAX + 1) ? INT64_MIN : -(int64_t)magnitude;
+  }
+  return (int64_t)magnitude;
+}
+
+static int64_t exportSetDecimalToInt64(const void *data, int8_t type, int8_t precision, int8_t scale) {
+  char text[64] = {0};
+  if (precision < 0 || precision > TSDB_DECIMAL_MAX_PRECISION) {
+    return 0;
+  }
+  if (decimalToStr((const DecimalType *)data, type, precision, scale, text, (int32_t)sizeof(text)) != 0) {
+    return 0;
+  }
+  return exportSetDecimalTextToInt64(text);
+}
+
+// Parse the decimal integer prefix.  Positive overflow keeps the all-ones bit
+// pattern (UINT64_MAX), negative overflow takes the INT64_MIN bit pattern.
+static uint64_t exportSetParseStringInt(const char *s, int32_t len) {
+  const char *p = s;
+  const char *end = s + len;
+
+  while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')) {
+    ++p;
+  }
+
+  bool negative = false;
+  if (p < end && (*p == '+' || *p == '-')) {
+    negative = (*p == '-');
+    ++p;
+  }
+
+  uint64_t magnitude = 0;
+  bool     overflow = false;
+  bool     hasDigit = false;
+  while (p < end && *p >= '0' && *p <= '9') {
+    uint64_t digit = (uint64_t)(*p - '0');
+    hasDigit = true;
+    if (!overflow) {
+      if (magnitude > (UINT64_MAX - digit) / 10) {
+        overflow = true;
+      } else {
+        magnitude = magnitude * 10 + digit;
+      }
+    }
+    ++p;
+  }
+
+  // Empty string, or a lone sign: MySQL yields 0.
+  if (!hasDigit) {
+    return 0;
+  }
+  if (overflow) {
+    return negative ? (uint64_t)INT64_MIN : UINT64_MAX;
+  }
+  if (negative) {
+    if (magnitude >= (uint64_t)INT64_MAX + 1) {
+      return (uint64_t)INT64_MIN;
+    }
+    return (uint64_t)(-(int64_t)magnitude);
+  }
+  return magnitude;
+}
+
+// Read the index-th UCS-4LE code point from a value payload.  The payload
+// follows a two-byte VARSTR header and is not guaranteed to be 4-byte aligned,
+// so the bytes are assembled explicitly instead of dereferencing a TdUcs4
+// pointer, which would be undefined behaviour on strict-alignment platforms.
+static TdUcs4 exportSetUcs4At(const char *data, int32_t index) {
+  const uint8_t *p = (const uint8_t *)data + (int32_t)(index * TSDB_NCHAR_SIZE);
+  return (TdUcs4)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+}
+
+// Parse the decimal integer prefix of an NCHAR value directly from its UCS-4LE
+// code points.  Only ASCII blanks, signs and digits are recognized and any
+// other code point stops the scan.  Decoding through the connection character
+// set first would fail for code points that charset cannot represent, while the
+// design requires the ASCII prefix to be parsed regardless.
+static uint64_t exportSetParseUcs4Int(const char *s, int32_t byteLen) {
+  int32_t numChars = byteLen / TSDB_NCHAR_SIZE;
+  int32_t i = 0;
+
+  while (i < numChars) {
+    TdUcs4 c = exportSetUcs4At(s, i);
+    if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v') {
+      break;
+    }
+    ++i;
+  }
+
+  bool negative = false;
+  if (i < numChars) {
+    TdUcs4 c = exportSetUcs4At(s, i);
+    if (c == '+' || c == '-') {
+      negative = (c == '-');
+      ++i;
+    }
+  }
+
+  uint64_t magnitude = 0;
+  bool     overflow = false;
+  bool     hasDigit = false;
+  while (i < numChars) {
+    TdUcs4 c = exportSetUcs4At(s, i);
+    if (c < '0' || c > '9') {
+      break;
+    }
+    uint64_t digit = (uint64_t)(c - '0');
+    hasDigit = true;
+    if (!overflow) {
+      if (magnitude > (UINT64_MAX - digit) / 10) {
+        overflow = true;
+      } else {
+        magnitude = magnitude * 10 + digit;
+      }
+    }
+    ++i;
+  }
+
+  if (!hasDigit) {
+    return 0;
+  }
+  if (overflow) {
+    return negative ? (uint64_t)INT64_MIN : UINT64_MAX;
+  }
+  if (negative) {
+    if (magnitude >= (uint64_t)INT64_MAX + 1) {
+      return (uint64_t)INT64_MIN;
+    }
+    return (uint64_t)(-(int64_t)magnitude);
+  }
+  return magnitude;
+}
+
+// Interpret an integer-like scalar value as a 64-bit bit pattern, following the
+// implicit conversion rules of the design document.
+static int32_t exportSetIntegerValue(SScalarParam *p, int32_t rowIdx, uint64_t *pValue) {
+  int8_t type = (int8_t)GET_PARAM_TYPE(p);
+  char  *data = colDataGetData(p->columnData, rowIdx);
+
+  switch (type) {
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+      GET_TYPED_DATA(*pValue, uint64_t, type, data, 0);
+      break;
+
+    case TSDB_DATA_TYPE_FLOAT:
+      *pValue = (uint64_t)exportSetFloatToInt64((double)GET_FLOAT_VAL(data));
+      break;
+    case TSDB_DATA_TYPE_DOUBLE:
+      *pValue = (uint64_t)exportSetFloatToInt64(GET_DOUBLE_VAL(data));
+      break;
+
+    case TSDB_DATA_TYPE_DECIMAL64:
+    case TSDB_DATA_TYPE_DECIMAL:
+      *pValue = (uint64_t)exportSetDecimalToInt64(data, type, GET_PARAM_PRECISON(p), GET_PARAM_SCALE(p));
+      break;
+
+    case TSDB_DATA_TYPE_VARCHAR:
+      *pValue = exportSetParseStringInt(varDataVal(data), (int32_t)varDataLen(data));
+      break;
+    case TSDB_DATA_TYPE_NCHAR:
+      *pValue = exportSetParseUcs4Int(varDataVal(data), (int32_t)varDataLen(data));
+      break;
+
+    default:
+      // Translate-time validation is the primary gate; never degrade silently.
+      return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t exportSetBufInit(SExportSetBuf *pBuf) {
+  pBuf->cap = 64;
+  pBuf->len = 0;
+  pBuf->data = taosMemoryCalloc(1, VARSTR_HEADER_SIZE + pBuf->cap);
+  if (pBuf->data == NULL) {
+    return terrno;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Prepare one on/off/separator value for the current row.  When the result is
+// NCHAR, a VARCHAR value is decoded to UCS-4LE once per row, so the conversion
+// is reused by every emitted item and parameters that the bit pattern never
+// selects are validated as well.
+static int32_t exportSetPrepareCharParam(SScalarParam *p, int32_t rowIdx, bool nchar,
+                                         SExportSetCharParam *pParam) {
+  char   *row = colDataGetData(p->columnData, rowIdx);
+  int8_t  type = (int8_t)GET_PARAM_TYPE(p);
+  int32_t len = (int32_t)varDataLen(row);
+
+  pParam->data = varDataVal(row);
+  pParam->len = (len > 0) ? len : 0;
+
+  if (!nchar || type == TSDB_DATA_TYPE_NCHAR || pParam->len == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int64_t need = ((int64_t)pParam->len + 1) * TSDB_NCHAR_SIZE;
+  if (need > pParam->convCap) {
+    char *tmp = taosMemoryRealloc(pParam->convBuf, (size_t)need);
+    if (tmp == NULL) {
+      return terrno;
+    }
+    pParam->convBuf = tmp;
+    pParam->convCap = (int32_t)need;
+  }
+
+  int32_t outLen = 0;
+  if (!taosMbsToUcs4(pParam->data, pParam->len, (TdUcs4 *)pParam->convBuf, pParam->convCap, &outLen,
+                     p->charsetCxt)) {
+    return TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR;
+  }
+  pParam->data = pParam->convBuf;
+  pParam->len = outLen;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t exportSetBufAppend(SExportSetBuf *pBuf, const char *data, int32_t dataLen) {
+  if (dataLen <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const int32_t maxPayload = TSDB_MAX_FIELD_LEN - (int32_t)VARSTR_HEADER_SIZE;
+  if (dataLen > maxPayload || pBuf->len > maxPayload - dataLen) {
+    qError("export_set result needs %d bytes, buffer capacity is %d", pBuf->len + dataLen, maxPayload);
+    return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+  }
+  if (pBuf->len + dataLen > pBuf->cap) {
+    int32_t newCap = pBuf->cap;
+    while (newCap < pBuf->len + dataLen) {
+      newCap *= 2;
+    }
+    char *tmp = taosMemoryRealloc(pBuf->data, VARSTR_HEADER_SIZE + newCap);
+    if (tmp == NULL) {
+      return terrno;
+    }
+    pBuf->data = tmp;
+    pBuf->cap = newCap;
+  }
+  (void)memcpy(varDataVal(pBuf->data) + pBuf->len, data, dataLen);
+  pBuf->len += dataLen;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t exportSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  bool             nchar = (GET_PARAM_TYPE(pOutput) == TSDB_DATA_TYPE_NCHAR) ? true : false;
+
+  int32_t numOfRows = 0;
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(pInput[i].numOfRows, numOfRows);
+  }
+
+  // Any NULL constant makes every row NULL and skips all bit expansion.
+  for (int32_t i = 0; i < inputNum; ++i) {
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[i]))) {
+      colDataSetNNULL(pOutputData, 0, numOfRows);
+      pOutput->numOfRows = numOfRows;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  SExportSetBuf       buf = {0};
+  SExportSetCharParam on = {0};
+  SExportSetCharParam off = {0};
+  SExportSetCharParam sep = {0};
+  TdUcs4              defaultSep = ',';  // a NCHAR result stores UCS-4LE
+
+  code = exportSetBufInit(&buf);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  int32_t sepIdx = (inputNum >= 4) ? 3 : -1;
+  int32_t numBitsIdx = (inputNum >= 5) ? 4 : -1;
+
+  for (int32_t k = 0; k < numOfRows; ++k) {
+    bool isNull = false;
+
+    int32_t bitsRow = (pInput[0].numOfRows == 1) ? 0 : k;
+    if (colDataIsNull_s(pInput[0].columnData, bitsRow)) {
+      isNull = true;
+    }
+    for (int32_t i = 1; i < inputNum && !isNull; ++i) {
+      if (i == numBitsIdx) {
+        continue;
+      }
+      int32_t row = (pInput[i].numOfRows == 1) ? 0 : k;
+      if (colDataIsNull_s(pInput[i].columnData, row)) {
+        isNull = true;
+      }
+    }
+    if (!isNull && numBitsIdx >= 0) {
+      int32_t row = (pInput[numBitsIdx].numOfRows == 1) ? 0 : k;
+      if (colDataIsNull_s(pInput[numBitsIdx].columnData, row)) {
+        isNull = true;
+      }
+    }
+    if (isNull) {
+      colDataSetNULL(pOutputData, k);
+      continue;
+    }
+
+    int32_t numBits = EXPORT_SET_MAX_BITS;
+    if (numBitsIdx >= 0) {
+      int32_t  numBitsRow = (pInput[numBitsIdx].numOfRows == 1) ? 0 : k;
+      uint64_t requested = 0;
+      code = exportSetIntegerValue(&pInput[numBitsIdx], numBitsRow, &requested);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _return;
+      }
+      // Unsigned interpretation: any value above 64, including negative
+      // integers reinterpreted as unsigned, is clipped to 64.
+      numBits = (requested > EXPORT_SET_MAX_BITS) ? EXPORT_SET_MAX_BITS : (int32_t)requested;
+    }
+
+    // N=0 emits the empty string without decoding any character parameter, so
+    // an invalid encoding in on/off/separator cannot turn it into an error.
+    if (numBits == 0) {
+      buf.len = 0;
+      varDataSetLen(buf.data, 0);
+      code = colDataSetVal(pOutputData, k, buf.data, false);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _return;
+      }
+      continue;
+    }
+
+    uint64_t bits = 0;
+    code = exportSetIntegerValue(&pInput[0], bitsRow, &bits);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _return;
+    }
+
+    // Decode every character parameter once per row: the conversion is reused
+    // by all items and values the bit pattern never selects are also validated.
+    int32_t onRow = (pInput[1].numOfRows == 1) ? 0 : k;
+    code = exportSetPrepareCharParam(&pInput[1], onRow, nchar, &on);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _return;
+    }
+    int32_t offRow = (pInput[2].numOfRows == 1) ? 0 : k;
+    code = exportSetPrepareCharParam(&pInput[2], offRow, nchar, &off);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _return;
+    }
+    if (sepIdx >= 0) {
+      int32_t sepRow = (pInput[sepIdx].numOfRows == 1) ? 0 : k;
+      code = exportSetPrepareCharParam(&pInput[sepIdx], sepRow, nchar, &sep);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _return;
+      }
+    } else if (nchar) {
+      sep.data = (const char *)&defaultSep;
+      sep.len = TSDB_NCHAR_SIZE;
+    } else {
+      sep.data = ",";
+      sep.len = 1;
+    }
+
+    buf.len = 0;
+    for (int32_t i = 0; i < numBits; ++i) {
+      const SExportSetCharParam *item = (bits & (UINT64_C(1) << i)) ? &on : &off;
+      code = exportSetBufAppend(&buf, item->data, item->len);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _return;
+      }
+
+      if (i + 1 < numBits) {
+        code = exportSetBufAppend(&buf, sep.data, sep.len);
+        if (code != TSDB_CODE_SUCCESS) {
+          goto _return;
+        }
+      }
+    }
+
+    varDataSetLen(buf.data, buf.len);
+    code = colDataSetVal(pOutputData, k, buf.data, false);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _return;
+    }
+  }
+
+  pOutput->numOfRows = numOfRows;
+
+_return:
+  taosMemoryFree(on.convBuf);
+  taosMemoryFree(off.convBuf);
+  taosMemoryFree(sep.convBuf);
+  taosMemoryFree(buf.data);
   return code;
 }
 
@@ -1241,7 +2534,9 @@ static int32_t convNcharToVarchar(char *input, char **output, int32_t inputLen, 
   }
   *outputLen = taosUcs4ToMbs((TdUcs4 *)input, inputLen, *output, charsetCxt);
   if (*outputLen < 0) {
-    taosMemoryFree(*output);
+    // Clear the pointer so a caller that frees its conversion buffer on every exit path does not
+    // free it twice.
+    taosMemoryFreeClear(*output);
     return TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR;
   }
   return TSDB_CODE_SUCCESS;
@@ -3015,18 +4310,21 @@ int32_t shaFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
 int32_t sha2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   SColumnInfoData *pInputData = pInput->columnData;
   SColumnInfoData *pOutputData = pOutput->columnData;
+  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
   int32_t          bufLen = TMAX(SHA2_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, pInputData->info.bytes);
   char            *pOutputBuf = taosMemoryMalloc(bufLen);
   if (!pOutputBuf) {
     qError("sha2 function alloc memory failed");
     return terrno;
   }
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData, i)) {
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t inputIdx = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t digestIdx = pInput[1].numOfRows == 1 ? 0 : i;
+    if (colDataIsNull_s(pInputData, inputIdx) || colDataIsNull_s(pInput[1].columnData, digestIdx)) {
       colDataSetNULL(pOutputData, i);
       continue;
     }
-    char *input = colDataGetData(pInput[0].columnData, i);
+    char *input = colDataGetData(pInput[0].columnData, inputIdx);
     if (bufLen < varDataLen(input) + VARSTR_HEADER_SIZE) {
       bufLen = varDataLen(input) + VARSTR_HEADER_SIZE;
       // realloc failure leaves the original pOutputBuf intact; free it before bailing.
@@ -3042,7 +4340,6 @@ int32_t sha2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
     (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
 
     uint32_t digestLen = SHA512_DIGEST_SIZE;
-    int32_t  digestIdx = (pInput[1].numOfRows == 1) ? 0 : i;
     GET_TYPED_DATA(digestLen, uint32_t, GET_PARAM_TYPE(&pInput[1]), colDataGetData(pInput[1].columnData, digestIdx),
                    typeGetTypeModFromColInfo(&pInput[1].columnData->info));
 
@@ -3054,7 +4351,7 @@ int32_t sha2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
       SCL_ERR_RET(code);
     }
   }
-  pOutput->numOfRows = pInput->numOfRows;
+  pOutput->numOfRows = numOfRows;
   taosMemoryFree(pOutputBuf);
   return TSDB_CODE_SUCCESS;
 }
@@ -3110,9 +4407,12 @@ int32_t crc32Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOut
   SColumnInfoData *pOutputData = pOutput->columnData;
   int16_t          inputType = GET_PARAM_TYPE(&pInput[0]);
   uint32_t        *out = (uint32_t *)pOutputData->pData;
+  int32_t          precision = pInputData->info.precision;
 
   int32_t code = TSDB_CODE_SUCCESS;
-  int32_t bufLen = TMAX(MD5_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, pInputData->info.bytes);
+  // A DECIMAL can expand to 38 digits plus sign, decimal point and the NUL terminator,
+  // which is longer than the declared column width.
+  int32_t bufLen = TMAX((int32_t)(TSDB_DECIMAL_MAX_PRECISION + 4), pInputData->info.bytes);
   char   *pOutputBuf = taosMemoryMalloc(bufLen);
   if (!pOutputBuf) {
     qError("crc32 function alloc memory failed");
@@ -3139,18 +4439,18 @@ int32_t crc32Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOut
       } else {
         NUM_TO_STRING(inputType, input, bufLen, pOutputBuf);
       }
-      out[i] = crc32(pOutputBuf, strnlen(pOutputBuf, bufLen));
+      out[i] = crc32((const uint8_t *)pOutputBuf, strnlen(pOutputBuf, bufLen));
     } else if (inputType == TSDB_DATA_TYPE_TIMESTAMP) {
       /* The format used by MySQL in the conversion from timestamp to string */
       char   *format = "yyyy-mm-dd hh24:mi:ss";
       SArray *formats = NULL;
-      SCL_ERR_JRET(taosTs2Char(format, &formats, *(int64_t *)input, 0, pOutputBuf, bufLen, pInput->tz));
-      out[i] = crc32(pOutputBuf, strlen(pOutputBuf));
+      SCL_ERR_JRET(taosTs2Char(format, &formats, *(int64_t *)input, precision, pOutputBuf, bufLen, pInput->tz));
+      out[i] = crc32((const uint8_t *)pOutputBuf, strlen(pOutputBuf));
       taosArrayDestroy(formats);
     } else if (IS_STR_DATA_BLOB(inputType)) {
-      out[i] = crc32(blobDataVal(input), blobDataLen(input));
+      out[i] = crc32((const uint8_t *)blobDataVal(input), blobDataLen(input));
     } else {
-      out[i] = crc32(varDataVal(input), varDataLen(input));
+      out[i] = crc32((const uint8_t *)varDataVal(input), varDataLen(input));
     }
   }
 
@@ -3886,409 +5186,120 @@ _return:
   return code;
 }
 
-int32_t aesFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int32_t          code = TSDB_CODE_SUCCESS;
-  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
-  SColumnInfoData *pOutputData = pOutput[0].columnData;
-  SColumnInfoData *pInputData[1];
-  char            *iv = NULL;
-
-  pInputData[0] = pInput[0].columnData;
-  if (GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NULL) {
-    colDataSetNNULL(pOutputData, 0, numOfRows);
-    pOutput->numOfRows = numOfRows;
-    return TSDB_CODE_SUCCESS;
+static int32_t sclCryptFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput,
+                                bool sm4, bool decrypt) {
+  int32_t numOfRows = 0;
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(numOfRows, pInput[i].numOfRows);
   }
-  if (!IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
-      !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
-      (inputNum > 2 && !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[2])))) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
-  }
-  if (inputNum > 2) {
-    char *ivVar = colDataGetData(pInput[2].columnData, 0);
-    if (ivVar == NULL || varDataLen(ivVar) != TAOS_AES_BLOCK_LEN) {
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-    iv = varDataVal(ivVar);
-  }
-
-  char   *keyVar = colDataGetData(pInput[1].columnData, 0);
-  int32_t keylen = varDataLen(keyVar);
-  int32_t keypaddedlen = taes_encrypt_len(keylen);
-  if (keypaddedlen == 0) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-  if (!pKeyPaddingBuf) {
-    qError("aes function alloc memory failed");
-    return terrno;
-  }
-  (void)memcpy(pKeyPaddingBuf, varDataVal(keyVar), keylen);
-
-  int32_t bufLen = TMAX(pInputData[0]->info.bytes, VARSTR_HEADER_SIZE);
-  uint32_t initialOutputLen = taes_encrypt_len(bufLen);
-  if (initialOutputLen == 0) {
-    taosMemoryFree(pKeyPaddingBuf);
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pOutputBuf = taosMemoryMalloc(initialOutputLen + VARSTR_HEADER_SIZE);
-  if (!pOutputBuf) {
-    qError("aes function alloc memory failed");
-    return terrno;
-  }
-
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData[0], i)) {
-      colDataSetNULL(pOutputData, i);
-      continue;
-    }
-
-    char *input = colDataGetData(pInput[0].columnData, i);
-    // The output buffer is sized by the declared column width; a virtual table column may
-    // carry a value wider than declared (full source value by design) -- grow it per row;
-    // the in-place encryption pads up to taes_encrypt_len of the actual length.
-    if (bufLen < varDataLen(input)) {
-      bufLen = varDataLen(input);
-      uint32_t outputLen = taes_encrypt_len(bufLen);
-      if (outputLen == 0) {
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-      }
-      char *tmp = taosMemoryRealloc(pOutputBuf, outputLen + VARSTR_HEADER_SIZE);
-      if (!tmp) {
-        // realloc failure leaves the original pOutputBuf intact; free both before bailing.
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        qError("aes function alloc memory failed");
-        return terrno;
-      }
-      pOutputBuf = tmp;
-    }
-    char *output = pOutputBuf;
-    (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
-    int32_t len = taosAesEncrypt(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input), iv);
-    if (len < 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-
-    varDataSetLen(output, len);
-    int32_t code = colDataSetVal(pOutputData, i, output, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      SCL_ERR_RET(code);
-    }
-  }
-
-  pOutput->numOfRows = pInput->numOfRows;
-
-  taosMemoryFree(pOutputBuf);
-  taosMemoryFree(pKeyPaddingBuf);
-  return TSDB_CODE_SUCCESS;
-}
-
-int32_t aesDeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  if (inputNum < 2 || inputNum > 4) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
-  }
-
-  int32_t          code = TSDB_CODE_SUCCESS;
-  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
-  SColumnInfoData *pOutputData = pOutput[0].columnData;
-  SColumnInfoData *pInputData[1];
-  char            *iv = NULL;
-  char            *ivVar = NULL;
-  bool             legacyIv = false;
-
-  if (inputNum == 4) {
+  bool legacyIv = false;
+  if (!sm4 && decrypt && inputNum == 4) {
     if (GET_PARAM_TYPE(&pInput[3]) != TSDB_DATA_TYPE_VARCHAR || pInput[3].numOfRows != 1) {
       return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
     }
+    if (colDataIsNull_s(pInput[3].columnData, 0)) return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
     char *mode = colDataGetData(pInput[3].columnData, 0);
-    if (mode == NULL) {
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
     if (varDataLen(mode) == 6 && strncasecmp(varDataVal(mode), "legacy", 6) == 0) {
       legacyIv = true;
     } else if (varDataLen(mode) != 3 || strncasecmp(varDataVal(mode), "raw", 3) != 0) {
       return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
     }
   }
-
-  pInputData[0] = pInput[0].columnData;
-  if (GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NULL) {
-    colDataSetNNULL(pOutputData, 0, numOfRows);
-    pOutput->numOfRows = numOfRows;
-    return TSDB_CODE_SUCCESS;
-  }
-  if (!IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
-      !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
-      (inputNum > 2 && !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[2])))) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
-  }
-  if (inputNum > 2) {
-    ivVar = colDataGetData(pInput[2].columnData, 0);
-    if (ivVar == NULL || varDataLen(ivVar) != TAOS_AES_BLOCK_LEN) {
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+  int32_t dataParams = sm4 ? 2 : TMIN(inputNum, 3);
+  for (int32_t i = 0; i < dataParams; ++i) {
+    int8_t type = GET_PARAM_TYPE(&pInput[i]);
+    if (type == TSDB_DATA_TYPE_NULL) {
+      colDataSetNNULL(pOutput->columnData, 0, numOfRows);
+      pOutput->numOfRows = numOfRows;
+      return TSDB_CODE_SUCCESS;
     }
-    iv = varDataVal(ivVar);
+    if (!IS_VAR_DATA_TYPE(type)) return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
   }
 
-  char   *keyVar = colDataGetData(pInput[1].columnData, 0);
-  int32_t keylen = varDataLen(keyVar);
-  int32_t keypaddedlen = taes_encrypt_len(keylen);
-  if (keypaddedlen == 0) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-  if (!pKeyPaddingBuf) {
-    qError("aes function alloc memory failed");
-    return terrno;
-  }
-  (void)memcpy(pKeyPaddingBuf, varDataVal(keyVar), keylen);
-
-  int32_t bufLen = TMAX(pInputData[0]->info.bytes, VARSTR_HEADER_SIZE);
-  char   *pOutputBuf = taosMemoryMalloc(bufLen);
-  if (!pOutputBuf) {
-    qError("aes function alloc memory failed");
-    return terrno;
-  }
-
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData[0], i)) {
-      colDataSetNULL(pOutputData, i);
+  int32_t code = TSDB_CODE_SUCCESS;
+  uint32_t capacity = 0;
+  char *buffer = NULL;
+  for (int32_t row = 0; row < numOfRows; ++row) {
+    char *values[3] = {NULL};
+    bool isNull = false;
+    for (int32_t i = 0; i < dataParams; ++i) {
+      int32_t sourceRow = pInput[i].numOfRows == 1 ? 0 : row;
+      if (colDataIsNull_s(pInput[i].columnData, sourceRow)) {
+        isNull = true;
+        break;
+      }
+      values[i] = colDataGetData(pInput[i].columnData, sourceRow);
+    }
+    if (isNull) {
+      colDataSetNULL(pOutput->columnData, row);
       continue;
     }
-
-    char *input = colDataGetData(pInput[0].columnData, i);
-    if (varDataLen(input) <= 0 || varDataLen(input) % TAOS_AES_BLOCK_LEN != 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+    int32_t inputLength = varDataLen(values[0]);
+    int32_t keyLength = varDataLen(values[1]);
+    int32_t blockLength = sm4 ? TAOS_SM4_BLOCK_LEN : TAOS_AES_BLOCK_LEN;
+    if (keyLength == 0 || (decrypt && (inputLength == 0 || inputLength % blockLength != 0)) ||
+        (dataParams == 3 && varDataLen(values[2]) != TAOS_AES_BLOCK_LEN)) {
+      code = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+      goto done;
     }
-    if (bufLen < varDataLen(input) + VARSTR_HEADER_SIZE) {
-      bufLen = varDataLen(input) + VARSTR_HEADER_SIZE;
-      // realloc failure leaves the original pOutputBuf intact; free both before bailing.
-      char *tmp = taosMemoryRealloc(pOutputBuf, bufLen);
-      if (!tmp) {
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        qError("aes function alloc memory failed");
-        return terrno;
+    uint32_t outputLength = decrypt ? (uint32_t)inputLength
+                                    : (sm4 ? tsm4_encrypt_len(inputLength) : taes_encrypt_len(inputLength));
+    if (outputLength == 0 || outputLength > TSDB_MAX_BINARY_LEN - VARSTR_HEADER_SIZE) {
+      code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+      goto done;
+    }
+    if (outputLength > capacity) {
+      char *newBuffer = taosMemoryRealloc(buffer, outputLength + VARSTR_HEADER_SIZE);
+      if (newBuffer == NULL) {
+        code = terrno;
+        goto done;
       }
-      pOutputBuf = tmp;
+      buffer = newBuffer;
+      capacity = outputLength;
     }
-
-    char *output = pOutputBuf;
-    (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
-    int32_t len = legacyIv
-                      ? taosAesDecryptLegacyVarDataIv(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input), ivVar)
-                      : taosAesDecrypt(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input), iv);
-    if (len < 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+    memcpy(varDataVal(buffer), varDataVal(values[0]), inputLength);
+    char *key = varDataVal(values[1]);
+    char *iv = dataParams == 3 ? varDataVal(values[2]) : NULL;
+    int32_t length;
+    if (sm4) {
+      length = decrypt ? taosSm4Decrypt(key, keyLength, varDataVal(buffer), inputLength)
+                       : taosSm4Encrypt(key, keyLength, varDataVal(buffer), inputLength);
+    } else if (!decrypt) {
+      length = taosAesEncrypt(key, keyLength, varDataVal(buffer), inputLength, iv);
+    } else if (legacyIv) {
+      length = taosAesDecryptLegacyVarDataIv(key, keyLength, varDataVal(buffer), inputLength, values[2]);
+    } else {
+      length = taosAesDecrypt(key, keyLength, varDataVal(buffer), inputLength, iv);
     }
-
-    varDataSetLen(output, len);
-    int32_t code = colDataSetVal(pOutputData, i, output, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      SCL_ERR_RET(code);
+    if (length < 0) {
+      code = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+      goto done;
     }
+    varDataSetLen(buffer, length);
+    code = colDataSetVal(pOutput->columnData, row, buffer, false);
+    if (code != TSDB_CODE_SUCCESS) goto done;
   }
+  pOutput->numOfRows = numOfRows;
+done:
+  taosMemoryFree(buffer);
+  return code;
+}
 
-  pOutput->numOfRows = pInput->numOfRows;
+int32_t aesFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return sclCryptFunction(pInput, inputNum, pOutput, false, false);
+}
 
-  taosMemoryFree(pOutputBuf);
-  taosMemoryFree(pKeyPaddingBuf);
-  return TSDB_CODE_SUCCESS;
+int32_t aesDeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  if (inputNum < 2 || inputNum > 4) return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+  return sclCryptFunction(pInput, inputNum, pOutput, false, true);
 }
 
 int32_t sm4Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int32_t          code = TSDB_CODE_SUCCESS;
-  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
-  SColumnInfoData *pOutputData = pOutput[0].columnData;
-  SColumnInfoData *pInputData[1];
-
-  pInputData[0] = pInput[0].columnData;
-  if (GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NULL) {
-    colDataSetNNULL(pOutputData, 0, numOfRows);
-    pOutput->numOfRows = numOfRows;
-    return TSDB_CODE_SUCCESS;
-  }
-  if (!IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
-      !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[1]))) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
-  }
-
-  char   *keyVar = colDataGetData(pInput[1].columnData, 0);
-  int32_t keylen = varDataLen(keyVar);
-  int32_t keypaddedlen = tsm4_encrypt_len(keylen);
-  if (keypaddedlen == 0) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-  if (!pKeyPaddingBuf) {
-    qError("sm4 function alloc memory failed");
-    return terrno;
-  }
-  (void)memcpy(pKeyPaddingBuf, varDataVal(keyVar), keylen);
-
-  int32_t bufLen = TMAX(pInputData[0]->info.bytes, VARSTR_HEADER_SIZE);
-  uint32_t initialOutputLen = tsm4_encrypt_len(bufLen);
-  if (initialOutputLen == 0) {
-    taosMemoryFree(pKeyPaddingBuf);
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pOutputBuf = taosMemoryMalloc(initialOutputLen + VARSTR_HEADER_SIZE);
-  if (!pOutputBuf) {
-    qError("sm4 function alloc memory failed");
-    return terrno;
-  }
-
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData[0], i)) {
-      colDataSetNULL(pOutputData, i);
-      continue;
-    }
-
-    char *input = colDataGetData(pInput[0].columnData, i);
-    // The output buffer is sized by the declared column width; a virtual table column may
-    // carry a value wider than declared (full source value by design) -- grow it per row;
-    // the in-place encryption pads up to tsm4_encrypt_len of the actual length.
-    if (bufLen < varDataLen(input)) {
-      bufLen = varDataLen(input);
-      uint32_t outputLen = tsm4_encrypt_len(bufLen);
-      if (outputLen == 0) {
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-      }
-      char *tmp = taosMemoryRealloc(pOutputBuf, outputLen + VARSTR_HEADER_SIZE);
-      if (!tmp) {
-        // realloc failure leaves the original pOutputBuf intact; free both before bailing.
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        qError("sm4 function alloc memory failed");
-        return terrno;
-      }
-      pOutputBuf = tmp;
-    }
-    char *output = pOutputBuf;
-    (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
-    int32_t len = taosSm4Encrypt(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input));
-    if (len < 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-
-    varDataSetLen(output, len);
-    int32_t code = colDataSetVal(pOutputData, i, output, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      SCL_ERR_RET(code);
-    }
-  }
-
-  pOutput->numOfRows = pInput->numOfRows;
-
-  taosMemoryFree(pOutputBuf);
-  taosMemoryFree(pKeyPaddingBuf);
-  return TSDB_CODE_SUCCESS;
+  return sclCryptFunction(pInput, inputNum, pOutput, true, false);
 }
 
 int32_t sm4DeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  int32_t          code = TSDB_CODE_SUCCESS;
-  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
-  SColumnInfoData *pOutputData = pOutput[0].columnData;
-  SColumnInfoData *pInputData[1];
-
-  pInputData[0] = pInput[0].columnData;
-  if (GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NULL) {
-    colDataSetNNULL(pOutputData, 0, numOfRows);
-    pOutput->numOfRows = numOfRows;
-    return TSDB_CODE_SUCCESS;
-  }
-  if (!IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
-      !IS_VAR_DATA_TYPE(GET_PARAM_TYPE(&pInput[1]))) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
-  }
-
-  char   *keyVar = colDataGetData(pInput[1].columnData, 0);
-  int32_t keylen = varDataLen(keyVar);
-  int32_t keypaddedlen = tsm4_encrypt_len(keylen);
-  if (keypaddedlen == 0) {
-    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-  }
-  char   *pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-  if (!pKeyPaddingBuf) {
-    qError("sm4 function alloc memory failed");
-    return terrno;
-  }
-  (void)memcpy(pKeyPaddingBuf, varDataVal(keyVar), keylen);
-
-  int32_t bufLen = TMAX(pInputData[0]->info.bytes, VARSTR_HEADER_SIZE);
-  char   *pOutputBuf = taosMemoryMalloc(bufLen);
-  if (!pOutputBuf) {
-    qError("sm4 function alloc memory failed");
-    return terrno;
-  }
-
-  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
-    if (colDataIsNull_s(pInputData[0], i)) {
-      colDataSetNULL(pOutputData, i);
-      continue;
-    }
-
-    char *input = colDataGetData(pInput[0].columnData, i);
-    if (varDataLen(input) <= 0 || varDataLen(input) % TAOS_SM4_BLOCK_LEN != 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-    if (bufLen < varDataLen(input) + VARSTR_HEADER_SIZE) {
-      bufLen = varDataLen(input) + VARSTR_HEADER_SIZE;
-      // realloc failure leaves the original pOutputBuf intact; free both before bailing.
-      char *tmp = taosMemoryRealloc(pOutputBuf, bufLen);
-      if (!tmp) {
-        taosMemoryFree(pOutputBuf);
-        taosMemoryFree(pKeyPaddingBuf);
-        qError("sm4 function alloc memory failed");
-        return terrno;
-      }
-      pOutputBuf = tmp;
-    }
-
-    char *output = pOutputBuf;
-    (void)memcpy(varDataVal(output), varDataVal(input), varDataLen(input));
-    int32_t len = taosSm4Decrypt(pKeyPaddingBuf, keylen, varDataVal(output), varDataLen(input));
-    if (len < 0) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
-    }
-
-    varDataSetLen(output, len);
-    int32_t code = colDataSetVal(pOutputData, i, output, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(pOutputBuf);
-      taosMemoryFree(pKeyPaddingBuf);
-      SCL_ERR_RET(code);
-    }
-  }
-
-  pOutput->numOfRows = pInput->numOfRows;
-
-  taosMemoryFree(pOutputBuf);
-  taosMemoryFree(pKeyPaddingBuf);
-  return TSDB_CODE_SUCCESS;
+  return sclCryptFunction(pInput, inputNum, pOutput, true, true);
 }
 
 int32_t substrIdxFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
@@ -4529,6 +5540,310 @@ _return:
   return code;
 }
 
+/* Byte-level constants shared by HEX() and UNHEX(). */
+#define HEX_DIGITS_PER_BYTE 2
+#define HEX_BIGINT_DIGITS   16
+#define HEX_NIBBLE_SHIFT    4
+#define HEX_LOW_MASK        0x0F
+/* Reserve the varstr header inside the output buffer: the usable payload is
+   TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE bytes after the header is written. */
+#define HEX_MAX_SRC_BYTES ((TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) / HEX_DIGITS_PER_BYTE)
+
+static const char kHexUpperDigits[] = "0123456789ABCDEF";
+
+/* MySQL interprets a numeric HEX(N) argument as a signed BIGINT value.
+   Returns false when the value has no BIGINT representation (NaN). */
+static bool scalarHexNumericToInt64(const SScalarParam *pInput, int32_t row, int64_t *pValue) {
+  int8_t      type = GET_PARAM_TYPE(pInput);
+  const char *data = colDataGetData(pInput->columnData, row);
+
+  if (type == TSDB_DATA_TYPE_BOOL) {
+    *pValue = GET_INT8_VAL(data) != 0 ? 1 : 0;
+    return true;
+  }
+  if (IS_DECIMAL_TYPE(type)) {
+    uint8_t prec = GET_PARAM_PRECISON(pInput), scale = GET_PARAM_SCALE(pInput);
+    *pValue = decimalToInt64(data, type, prec, scale);
+    return true;
+  }
+  if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+    double value = (type == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(data) : GET_DOUBLE_VAL(data);
+    if (isnan(value)) {
+      return false;
+    }
+    /* Out-of-range values, including +/-Inf, saturate to the BIGINT bounds. */
+    if (value >= (double)INT64_MAX) {
+      *pValue = INT64_MAX;
+    } else if (value <= (double)INT64_MIN) {
+      *pValue = INT64_MIN;
+    } else {
+      /* CAST AS SIGNED rounds half away from zero instead of truncating. */
+      *pValue = (int64_t)round(value);
+    }
+    return true;
+  }
+
+  GET_TYPED_DATA(*pValue, int64_t, type, data, 0);
+  return true;
+}
+
+/* Negative values keep all 16 two's-complement digits; positive values drop
+   leading zeroes but always keep one digit, so HEX(0) returns a single "0"
+   with length 1 rather than an empty string. */
+static int32_t scalarHexFormatInt64(char *out, int64_t value) {
+  char     tmp[HEX_BIGINT_DIGITS] = {0};
+  uint64_t bits = (uint64_t)value;
+  for (int32_t i = HEX_BIGINT_DIGITS - 1; i >= 0; --i) {
+    tmp[i] = kHexUpperDigits[bits & HEX_LOW_MASK];
+    bits >>= HEX_NIBBLE_SHIFT;
+  }
+  if (value < 0) {
+    memcpy(out, tmp, HEX_BIGINT_DIGITS);
+    return HEX_BIGINT_DIGITS;
+  }
+
+  int32_t first = 0;
+  while (first < HEX_BIGINT_DIGITS - 1 && tmp[first] == '0') {
+    ++first;
+  }
+  int32_t len = HEX_BIGINT_DIGITS - first;
+  memmove(out, tmp + first, len);
+  return len;
+}
+
+/* Grow the varstr scratch buffer to hold payloadLen bytes. Sizing follows the
+   longest row seen so far instead of always reserving TSDB_MAX_FIELD_LEN. */
+static int32_t scalarHexReserveBuffer(char **pBuffer, int32_t *pCapacity, int32_t payloadLen) {
+  int32_t required = payloadLen + VARSTR_HEADER_SIZE;
+  if (required <= *pCapacity) {
+    return TSDB_CODE_SUCCESS;
+  }
+  char *buffer = taosMemoryRealloc(*pBuffer, required);
+  if (buffer == NULL) {
+    return terrno;
+  }
+  *pBuffer = buffer;
+  *pCapacity = required;
+  return TSDB_CODE_SUCCESS;
+}
+
+/* Render every input byte as two uppercase hexadecimal characters. */
+static void scalarHexFormatBytes(char *out, const uint8_t *src, int32_t len) {
+  for (int32_t i = 0; i < len; ++i) {
+    out[i * HEX_DIGITS_PER_BYTE] = kHexUpperDigits[src[i] >> HEX_NIBBLE_SHIFT];
+    out[i * HEX_DIGITS_PER_BYTE + 1] = kHexUpperDigits[src[i] & HEX_LOW_MASK];
+  }
+}
+
+int32_t hexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  /* The scalar framework always builds these objects, but guard direct calls
+     (for example from unit tests) so a bad parameter cannot crash the server. */
+  if (inputNum != 1 || pInput == NULL || pOutput == NULL || pInput->columnData == NULL ||
+      pOutput->columnData == NULL) {
+    sclDebug("hexFunction: invalid parameters, inputNum:%d", inputNum);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SColumnInfoData *pIn = pInput->columnData;
+  SColumnInfoData *pOut = pOutput->columnData;
+  int8_t           type = GET_PARAM_TYPE(pInput);
+  char            *buffer = NULL;
+  int32_t          capacity = 0;
+  sclDebug("hexFunction: type:%d rows:%d", (int32_t)type, pInput->numOfRows);
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pIn, i)) {
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+
+    int32_t outLen = 0;
+    if (type == TSDB_DATA_TYPE_BOOL || IS_NUMERIC_TYPE(type) || IS_DECIMAL_TYPE(type)) {
+      int64_t value = 0;
+      if (!scalarHexNumericToInt64(pInput, i, &value)) {
+        sclDebug("hexFunction: NaN has no BIGINT value row:%d", i);
+        colDataSetNULL(pOut, i);
+        continue;
+      }
+      SCL_ERR_JRET(scalarHexReserveBuffer(&buffer, &capacity, HEX_BIGINT_DIGITS));
+      outLen = scalarHexFormatInt64(buffer + VARSTR_HEADER_SIZE, value);
+    } else if (IS_VAR_DATA_TYPE(type)) {
+      const char *data = colDataGetData(pIn, i);
+      const char *bytes = varDataVal(data);
+      int32_t     bytesLen = varDataLen(data);
+      char       *utf8 = NULL;
+
+      if (type == TSDB_DATA_TYPE_NCHAR) {
+        int32_t utf8Len = 0;
+        code = convBetweenNcharAndVarchar((char *)bytes, &utf8, bytesLen, &utf8Len,
+                                          TSDB_DATA_TYPE_VARBINARY, pInput->charsetCxt);
+        if (code != TSDB_CODE_SUCCESS) {
+          sclDebug("hexFunction: nchar convert failed row:%d code:0x%x", i, code);
+          colDataSetNULL(pOut, i);
+          /* convNcharToVarchar freed utf8 on failure but left the pointer
+             dangling; never free it again here. */
+          utf8 = NULL;
+          code = TSDB_CODE_SUCCESS;
+          continue;
+        }
+        bytes = utf8;
+        bytesLen = utf8Len;
+      }
+
+      /* Like MySQL, a result that cannot fit in the output type yields NULL for
+         that row instead of failing the whole query. */
+      if (bytesLen < 0 || bytesLen > HEX_MAX_SRC_BYTES) {
+        sclDebug("hexFunction: result too long row:%d bytes:%d", i, bytesLen);
+        taosMemoryFree(utf8);
+        colDataSetNULL(pOut, i);
+        continue;
+      }
+      outLen = bytesLen * HEX_DIGITS_PER_BYTE;
+      code = scalarHexReserveBuffer(&buffer, &capacity, outLen);
+      if (code != TSDB_CODE_SUCCESS) {
+        taosMemoryFree(utf8);
+        goto _return;
+      }
+      scalarHexFormatBytes(buffer + VARSTR_HEADER_SIZE, (const uint8_t *)bytes, bytesLen);
+      taosMemoryFree(utf8);
+    } else {
+      /* Fixed-length non-numeric types (e.g. TIMESTAMP) are rejected by the
+         function registry; keep the execution path defensive as well. */
+      sclDebug("hexFunction: unsupported type:%d row:%d", (int32_t)type, i);
+      code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+      goto _return;
+    }
+
+    varDataSetLen(buffer, outLen);
+    SCL_ERR_JRET(colDataSetVal(pOut, i, buffer, false));
+  }
+
+_return:
+  /* Report the number of processed rows even when a later row fails, so the
+     caller never sees a stale/zero row count with partially filled output. */
+  pOutput->numOfRows = pInput->numOfRows;
+  taosMemoryFree(buffer);
+  return code;
+}
+
+/* Return the numeric value of one hex digit, or -1 for any other character. */
+static int32_t scalarUnhexNibble(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  return -1;
+}
+
+int32_t unhexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  /* Same defensive parameter check as hexFunction; see the comment there. */
+  if (inputNum != 1 || pInput == NULL || pOutput == NULL || pInput->columnData == NULL ||
+      pOutput->columnData == NULL) {
+    sclDebug("unhexFunction: invalid parameters, inputNum:%d", inputNum);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SColumnInfoData *pIn = pInput->columnData;
+  SColumnInfoData *pOut = pOutput->columnData;
+  int8_t           type = GET_PARAM_TYPE(pInput);
+  char            *buffer = NULL;
+  int32_t          capacity = 0;
+  sclDebug("unhexFunction: type:%d rows:%d", (int32_t)type, pInput->numOfRows);
+
+  /* UNHEX only reads varstr payloads. Reading varDataVal() from a fixed-length
+     column would interpret ordinary data as a varstr header and overrun. */
+  if (!IS_VAR_DATA_TYPE(type) && type != TSDB_DATA_TYPE_NULL) {
+    sclDebug("unhexFunction: unsupported type:%d", (int32_t)type);
+    code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+    goto _return;
+  }
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pIn, i)) {
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+
+    const char *data = colDataGetData(pIn, i);
+    const char *bytes = varDataVal(data);
+    int32_t     bytesLen = varDataLen(data);
+    char       *utf8 = NULL;
+
+    if (type == TSDB_DATA_TYPE_NCHAR) {
+      int32_t utf8Len = 0;
+      code = convBetweenNcharAndVarchar((char *)bytes, &utf8, bytesLen, &utf8Len,
+                                        TSDB_DATA_TYPE_VARBINARY, pInput->charsetCxt);
+      if (code != TSDB_CODE_SUCCESS) {
+        sclDebug("unhexFunction: nchar convert failed row:%d code:0x%x", i, code);
+        colDataSetNULL(pOut, i);
+        /* convNcharToVarchar freed utf8 on failure; do not free it twice. */
+        utf8 = NULL;
+        code = TSDB_CODE_SUCCESS;
+        continue;
+      }
+      bytes = utf8;
+      bytesLen = utf8Len;
+    }
+
+    /* Each output byte consumes exactly two hex digits; an odd or negative
+       length cannot be decoded. */
+    if (bytesLen < 0 || bytesLen % HEX_DIGITS_PER_BYTE != 0) {
+      sclDebug("unhexFunction: odd digits row:%d len:%d", i, bytesLen);
+      colDataSetNULL(pOut, i);
+      taosMemoryFree(utf8);
+      continue;
+    }
+    int32_t outLen = bytesLen / HEX_DIGITS_PER_BYTE;
+    if (outLen > TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) {
+      sclDebug("unhexFunction: result too long row:%d len:%d", i, outLen);
+      taosMemoryFree(utf8);
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+    code = scalarHexReserveBuffer(&buffer, &capacity, outLen);
+    if (code != TSDB_CODE_SUCCESS) {
+      taosMemoryFree(utf8);
+      goto _return;
+    }
+
+    char *out = buffer + VARSTR_HEADER_SIZE;
+    bool  valid = true;
+    for (int32_t j = 0; j < outLen; ++j) {
+      int32_t high = scalarUnhexNibble(bytes[j * HEX_DIGITS_PER_BYTE]);
+      int32_t low = scalarUnhexNibble(bytes[j * HEX_DIGITS_PER_BYTE + 1]);
+      if (high < 0 || low < 0) {
+        sclDebug("unhexFunction: invalid digit row:%d byte:%d", i, j);
+        valid = false;
+        break;
+      }
+      out[j] = (char)((high << HEX_NIBBLE_SHIFT) | low);
+    }
+    taosMemoryFree(utf8);
+    if (!valid) {
+      colDataSetNULL(pOut, i);
+      continue;
+    }
+
+    varDataSetLen(buffer, outLen);
+    SCL_ERR_JRET(colDataSetVal(pOut, i, buffer, false));
+  }
+
+_return:
+  /* Same row-count convention as hexFunction, including error paths. */
+  pOutput->numOfRows = pInput->numOfRows;
+  taosMemoryFree(buffer);
+  return code;
+}
+
 static int32_t repeatResultLength(int32_t inputLen, uint64_t count, int32_t *resultLen) {
   if (resultLen == NULL || inputLen < 0) return TSDB_CODE_INVALID_PARA;
   if (count == 0 || inputLen == 0) {
@@ -4603,6 +5918,1298 @@ _return:
   return code;
 }
 
+/* --------------------- MySQL compatible string functions --------------------- */
+
+/* VARSTR_HEADER_SIZE is a sizeof expression, so the limit is cast explicitly: comparing a signed
+ * length against an unsigned limit would turn a negative value into a huge one. */
+#define SCL_MAX_STR_PAYLOAD ((int32_t)(TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE))
+
+// Reusable buffer for the character start flags of one value.  A function allocates it lazily and
+// keeps it for the whole call, so the per-row work never allocates memory.
+typedef struct {
+  uint8_t *buf;
+  int32_t  cap;
+} SStrScratch;
+
+static void strScratchFree(SStrScratch *pScratch) {
+  taosMemoryFreeClear(pScratch->buf);
+  pScratch->cap = 0;
+}
+
+// Character layout of one VARCHAR/NCHAR value.  When every character has the same width (NCHAR, or
+// plain ASCII in an ASCII compatible charset) offsets are computed arithmetically and no boundary
+// table is built; otherwise boundaries points into an SStrScratch and stays valid until that
+// scratch buffer is used for another value.
+typedef struct {
+  int32_t  bytes;
+  int32_t  chars;
+  int32_t  unit;        // bytes per character for fixed width values, 0 when boundaries is used
+  uint8_t *boundaries;  // bytes + 1 flags, set at the byte offset where each character starts
+} SStrLayout;
+
+// Case insensitive ASCII prefix test.  The length is a compiled-in constant, so no strlen runs per
+// candidate and a shorter name simply stops at its terminator.
+#define SCL_STR_STARTS_WITH(name, literal) (strncasecmp((name), (literal), sizeof(literal) - 1) == 0)
+
+// Charsets in which a byte below 0x80 is always a complete single-byte ASCII character: their
+// multi-byte sequences only start with a byte of 0x80 or above.  Stateful encodings (ISO-2022-*) and
+// ASCII incompatible ones (UTF-7, UTF-16, UTF-32) are not listed, so they keep using iconv.
+// Dispatch on the first letter, so a call performs one comparison (three at most) instead of testing
+// every prefix.  This runs once per function call, not per row.
+static bool strCharsetAsciiCompatible(void *charsetCxt) {
+  const char *name = taosConvCharset(charsetCxt);
+  if (name == NULL) {
+    return false;
+  }
+
+  // Canonical names are upper case, but both spellings are labelled so the dispatch stays
+  // locale independent without mutating the character first.
+  switch ((unsigned char)name[0]) {
+    case 'A':
+    case 'a':
+      return SCL_STR_STARTS_WITH(name, "ASCII");
+    case 'B':
+    case 'b':
+      return SCL_STR_STARTS_WITH(name, "BIG5");
+    case 'C':
+    case 'c':
+      return SCL_STR_STARTS_WITH(name, "CP936");
+    case 'E':
+    case 'e':
+      return SCL_STR_STARTS_WITH(name, "EUC-CN");
+    case 'G':
+    case 'g':
+      return SCL_STR_STARTS_WITH(name, "GBK") || SCL_STR_STARTS_WITH(name, "GB18030") ||
+             SCL_STR_STARTS_WITH(name, "GB2312");
+    case 'I':
+    case 'i':
+      return SCL_STR_STARTS_WITH(name, "ISO-8859") || SCL_STR_STARTS_WITH(name, "ISO8859");
+    case 'L':
+    case 'l':
+      return SCL_STR_STARTS_WITH(name, "LATIN");
+    case 'U':
+    case 'u':
+      return SCL_STR_STARTS_WITH(name, "UTF-8") || SCL_STR_STARTS_WITH(name, "US-ASCII") ||
+             SCL_STR_STARTS_WITH(name, "UTF8");
+    default:
+      return false;
+  }
+}
+
+// Computes the character layout of a value.  VARCHAR characters are split in the connection charset
+// (the same boundaries CHAR_LENGTH uses); NCHAR characters are 4-byte units.  asciiCompatible is the
+// result of strCharsetAsciiCompatible(charsetCxt), evaluated once per function call.
+static int32_t strLayoutInit(const char *payload, int32_t bytes, bool isNchar, bool asciiCompatible,
+                             void *charsetCxt, SStrScratch *pScratch, SStrLayout *pLayout) {
+  pLayout->bytes = TMAX(bytes, 0);
+  pLayout->boundaries = NULL;
+  if (isNchar) {
+    pLayout->unit = TSDB_NCHAR_SIZE;
+    pLayout->chars = pLayout->bytes / TSDB_NCHAR_SIZE;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  bytes = pLayout->bytes;
+  if (bytes == 0) {
+    // An empty value has no characters in any charset: no boundary table, no iconv call.
+    pLayout->unit = 1;
+    pLayout->chars = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (asciiCompatible) {
+    int32_t i = 0;
+    while (i < bytes && (uint8_t)payload[i] < 0x80) {
+      ++i;
+    }
+    if (i == bytes) {
+      pLayout->unit = 1;
+      pLayout->chars = bytes;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  if (pScratch->cap < bytes + 1) {
+    int32_t  cap = TMAX(bytes + 1, pScratch->cap * 2);
+    uint8_t *buf = taosMemoryRealloc(pScratch->buf, cap);
+    if (buf == NULL) {
+      return terrno;
+    }
+    pScratch->buf = buf;
+    pScratch->cap = cap;
+  }
+  SCL_ERR_RET(taosMbsCharBoundaries(payload, bytes, charsetCxt, pScratch->buf));
+
+  int32_t count = 0;
+  for (int32_t i = 0; i < bytes; ++i) {
+    count += pScratch->buf[i];
+  }
+  pLayout->unit = 0;
+  pLayout->chars = count;
+  pLayout->boundaries = pScratch->buf;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Byte offset of the index-th (0 based) character, clamped to the value length so that an index
+// beyond the last character never reads past the end.
+static int32_t strLayoutOffset(const SStrLayout *pLayout, int32_t index) {
+  if (index <= 0 || pLayout->bytes <= 0) {
+    return 0;
+  }
+  if (pLayout->unit > 0) {
+    return (int32_t)TMIN((int64_t)index * pLayout->unit, (int64_t)pLayout->bytes);
+  }
+  int32_t seen = 0;
+  for (int32_t i = 0; i < pLayout->bytes; ++i) {
+    if (pLayout->boundaries[i]) {
+      if (seen == index) {
+        return i;
+      }
+      seen++;
+    }
+  }
+  return pLayout->bytes;
+}
+
+// Byte offset of the character that follows the one starting at pos.
+static int32_t strLayoutNext(const SStrLayout *pLayout, int32_t pos) {
+  if (pLayout->unit > 0) {
+    return pos + pLayout->unit;
+  }
+  do {
+    pos++;
+  } while (pos < pLayout->bytes && !pLayout->boundaries[pos]);
+  return pos;
+}
+
+// Byte offset of the character that ends at end (exclusive), i.e. the start of the previous one.
+static int32_t strLayoutPrev(const SStrLayout *pLayout, int32_t end) {
+  if (pLayout->unit > 0) {
+    return TMAX(end - pLayout->unit, 0);
+  }
+  int32_t start = end - 1;
+  while (start > 0 && !pLayout->boundaries[start]) {
+    start--;
+  }
+  return start;
+}
+
+static TdUcs4 strGetUcs4(const char *payload, int32_t offset) {
+  TdUcs4 value = 0;
+  memcpy(&value, payload + offset, TSDB_NCHAR_SIZE);
+  return value;
+}
+
+static void strPutUcs4(char *payload, int32_t offset, TdUcs4 value) {
+  memcpy(payload + offset, &value, TSDB_NCHAR_SIZE);
+}
+
+// Reads an integer parameter as a signed 64 bit value.  Unsigned values above INT64_MAX are
+// saturated so that the range checks always see an out-of-range value.
+static void strGetParamInt(SColumnInfoData *pCol, int32_t row, int8_t type, int64_t *pValue) {
+  char *data = colDataGetData(pCol, row);
+  if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+    uint64_t value = 0;
+    GET_TYPED_DATA(value, uint64_t, type, data, typeGetTypeModFromColInfo(&pCol->info));
+    *pValue = value > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)value;
+  } else {
+    GET_TYPED_DATA(*pValue, int64_t, type, data, typeGetTypeModFromColInfo(&pCol->info));
+  }
+}
+
+int32_t spaceFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pCounts = pInput[0].columnData;
+  int32_t          numOfRows = pInput[0].numOfRows;
+  bool             hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0]));
+  char            *outputBuf = NULL;
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    if (hasNullType || colDataIsNull_s(pCounts, i)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int8_t   type = GET_PARAM_TYPE(&pInput[0]);
+    uint64_t spaceCount = 0;
+    if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+      GET_TYPED_DATA(spaceCount, uint64_t, type, colDataGetData(pCounts, i),
+                     typeGetTypeModFromColInfo(&pCounts->info));
+      if (spaceCount > (uint64_t)SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+    } else {
+      int64_t signedCount = 0;
+      GET_TYPED_DATA(signedCount, int64_t, type, colDataGetData(pCounts, i),
+                     typeGetTypeModFromColInfo(&pCounts->info));
+      if (signedCount > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      spaceCount = signedCount > 0 ? (uint64_t)signedCount : 0;
+    }
+
+    varDataSetLen(outputBuf, (VarDataLenT)spaceCount);
+    if (spaceCount > 0) {
+      memset(varDataVal(outputBuf), ' ', (size_t)spaceCount);
+    }
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+int32_t reverseFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  int32_t          numOfRows = pInput[0].numOfRows;
+  bool             hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0]));
+  bool             isNchar = GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool             asciiCompatible = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  char            *outputBuf = NULL;
+  SStrScratch      scratch = {0};
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    if (hasNullType || colDataIsNull_s(pStrings, i)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    char   *data = colDataGetData(pStrings, i);
+    char   *payload = varDataVal(data);
+    int32_t bytes = varDataLen(data);
+    char   *out = varDataVal(outputBuf);
+
+    if (isNchar) {
+      int32_t units = bytes / TSDB_NCHAR_SIZE;
+      for (int32_t k = 0; k < units; ++k) {
+        memcpy(out + k * TSDB_NCHAR_SIZE, payload + (units - 1 - k) * TSDB_NCHAR_SIZE, TSDB_NCHAR_SIZE);
+      }
+      // A malformed NCHAR value may carry trailing partial bytes; keep them at the end.
+      int32_t tail = bytes - units * TSDB_NCHAR_SIZE;
+      if (tail > 0) {
+        memcpy(out + units * TSDB_NCHAR_SIZE, payload + units * TSDB_NCHAR_SIZE, tail);
+      }
+    } else {
+      // Split the VARCHAR value on real character boundaries in the connection
+      // charset, like LEFT/RIGHT/LOCATE, instead of assuming UTF-8 continuation
+      // bytes.  A GBK/GB18030 trail byte may look like a leading byte otherwise.
+      SStrLayout layout = {0};
+      SCL_ERR_JRET(strLayoutInit(payload, bytes, false, asciiCompatible, pInput[0].charsetCxt, &scratch, &layout));
+      int32_t outPos = 0;
+      int32_t end = bytes;
+      while (end > 0) {
+        int32_t start = strLayoutPrev(&layout, end);
+        int32_t charBytes = end - start;
+        memcpy(out + outPos, payload + start, charBytes);
+        outPos += charBytes;
+        end = start;
+      }
+    }
+
+    varDataSetLen(outputBuf, (VarDataLenT)bytes);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  strScratchFree(&scratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+int32_t quoteFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  int32_t          numOfRows = pInput[0].numOfRows;
+  bool             hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0]));
+  bool             isNchar = GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool             asciiCompatible = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  char            *outputBuf = NULL;
+  SStrScratch      scratch = {0};
+
+  if (numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    char *out = varDataVal(outputBuf);
+
+    if (hasNullType || colDataIsNull_s(pStrings, i)) {
+      // MySQL returns the unquoted four character string NULL for a NULL input.
+      if (isNchar) {
+        strPutUcs4(out, 0, (TdUcs4)'N');
+        strPutUcs4(out, TSDB_NCHAR_SIZE, (TdUcs4)'U');
+        strPutUcs4(out, 2 * TSDB_NCHAR_SIZE, (TdUcs4)'L');
+        strPutUcs4(out, 3 * TSDB_NCHAR_SIZE, (TdUcs4)'L');
+        varDataSetLen(outputBuf, 4 * TSDB_NCHAR_SIZE);
+      } else {
+        memcpy(out, "NULL", 4);
+        varDataSetLen(outputBuf, 4);
+      }
+      SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+      continue;
+    }
+
+    char   *data = colDataGetData(pStrings, i);
+    char   *payload = varDataVal(data);
+    int32_t bytes = varDataLen(data);
+    int32_t pos = 0;
+
+    if (isNchar) {
+      int32_t chars = bytes / TSDB_NCHAR_SIZE;
+      strPutUcs4(out, pos, (TdUcs4)'\'');
+      pos += TSDB_NCHAR_SIZE;
+      for (int32_t k = 0; k < chars; ++k) {
+        TdUcs4 c = strGetUcs4(payload, k * TSDB_NCHAR_SIZE);
+        TdUcs4 esc = 0;
+        switch (c) {
+          case '\\': esc = '\\'; break;
+          case '\'': esc = '\''; break;
+          case 0x00: esc = '0'; break;
+          case 0x1A: esc = 'Z'; break;
+          default: break;
+        }
+        int32_t need = esc != 0 ? 2 : 1;
+        if (pos + (need + 1) * TSDB_NCHAR_SIZE > SCL_MAX_STR_PAYLOAD) {
+          code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+          goto _return;
+        }
+        if (esc != 0) {
+          strPutUcs4(out, pos, (TdUcs4)'\\');
+          pos += TSDB_NCHAR_SIZE;
+          strPutUcs4(out, pos, esc);
+        } else {
+          strPutUcs4(out, pos, c);
+        }
+        pos += TSDB_NCHAR_SIZE;
+      }
+    } else {
+      // Escape by character in the connection charset, not by byte: in GBK/GB18030
+      // a double-byte character's trail byte can be 0x5C, 0x27 or 0x1A and must not
+      // be treated as a special ASCII character.
+      SStrLayout layout = {0};
+      SCL_ERR_JRET(strLayoutInit(payload, bytes, false, asciiCompatible, pInput[0].charsetCxt, &scratch, &layout));
+      out[pos++] = '\'';
+      int32_t k = 0;
+      while (k < bytes) {
+        int32_t next = strLayoutNext(&layout, k);
+        int32_t charBytes = next - k;
+        char    esc = 0;
+        if (charBytes == 1) {
+          unsigned char c = (unsigned char)payload[k];
+          switch (c) {
+            case '\\': esc = '\\'; break;
+            case '\'': esc = '\''; break;
+            case 0x00: esc = '0'; break;
+            case 0x1A: esc = 'Z'; break;
+            default: break;
+          }
+        }
+        int32_t need = esc != 0 ? 2 : charBytes;
+        if (pos + need + 1 > SCL_MAX_STR_PAYLOAD) {
+          code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+          goto _return;
+        }
+        if (esc != 0) {
+          out[pos++] = '\\';
+          out[pos++] = esc;
+        } else {
+          memcpy(out + pos, payload + k, charBytes);
+          pos += charBytes;
+        }
+        k = next;
+      }
+    }
+
+    if (isNchar) {
+      strPutUcs4(out, pos, (TdUcs4)'\'');
+      pos += TSDB_NCHAR_SIZE;
+    } else {
+      out[pos++] = '\'';
+    }
+    varDataSetLen(outputBuf, (VarDataLenT)pos);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  strScratchFree(&scratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+// Shared implementation of RPAD (padRight) and LPAD (!padRight).
+static int32_t padFunctionImpl(SScalarParam *pInput, SScalarParam *pOutput, bool padRight) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  SColumnInfoData *pLengths = pInput[1].columnData;
+  SColumnInfoData *pPads = pInput[2].columnData;
+  int32_t          numOfRows = TMAX(TMAX(pInput[0].numOfRows, pInput[1].numOfRows), pInput[2].numOfRows);
+  bool             hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
+                                 IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
+                                 IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[2]));
+  bool isNchar = GET_PARAM_TYPE(&pOutput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool strAscii = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  bool padAscii = !isNchar && strCharsetAsciiCompatible(pInput[2].charsetCxt);
+  char *outputBuf = NULL;
+  // Conversion buffers are owned here and released on every exit path through _return.
+  char       *convStr = NULL;
+  char       *convPad = NULL;
+  SStrScratch strScratch = {0};
+  SStrScratch padScratch = {0};
+  // padstr is usually a constant: its conversion and layout are kept until the pad row changes.
+  int32_t     cachedPadRow = -1;
+  char       *pad = NULL;
+  int32_t     padBytes = 0;
+  SStrLayout  padLayout = {0};
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t strRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t lenRow = pInput[1].numOfRows == 1 ? 0 : i;
+    int32_t padRow = pInput[2].numOfRows == 1 ? 0 : i;
+    if (hasNullType || colDataIsNull_s(pStrings, strRow) || colDataIsNull_s(pLengths, lenRow) ||
+        colDataIsNull_s(pPads, padRow)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t padLen = 0;
+    strGetParamInt(pLengths, lenRow, GET_PARAM_TYPE(&pInput[1]), &padLen);
+    if (padLen < 0) {
+      // MySQL returns NULL for a negative target length.
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    if (padLen > SCL_MAX_STR_PAYLOAD) {
+      code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+      goto _return;
+    }
+
+    if (padLen == 0) {
+      // The result is the empty string whatever str and padstr are: skip conversions and layouts.
+      varDataSetLen(outputBuf, 0);
+      SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+      continue;
+    }
+
+    // The result is NCHAR only when one of the inputs is NCHAR, so only VARCHAR to NCHAR
+    // conversions are required here.
+    if (padRow != cachedPadRow) {
+      cachedPadRow = -1;
+      taosMemoryFreeClear(convPad);
+      char *padData = colDataGetData(pPads, padRow);
+      pad = varDataVal(padData);
+      padBytes = varDataLen(padData);
+      if (isNchar && GET_PARAM_TYPE(&pInput[2]) == TSDB_DATA_TYPE_VARCHAR) {
+        SCL_ERR_JRET(convBetweenNcharAndVarchar(pad, &convPad, padBytes, &padBytes, TSDB_DATA_TYPE_NCHAR,
+                                                pInput[2].charsetCxt));
+        pad = convPad;
+      }
+      SCL_ERR_JRET(strLayoutInit(pad, padBytes, isNchar, padAscii, pInput[2].charsetCxt, &padScratch, &padLayout));
+      cachedPadRow = padRow;
+    }
+
+    char   *strData = colDataGetData(pStrings, strRow);
+    char   *str = varDataVal(strData);
+    int32_t strBytes = varDataLen(strData);
+    taosMemoryFreeClear(convStr);
+    if (isNchar && GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_VARCHAR) {
+      SCL_ERR_JRET(convBetweenNcharAndVarchar(str, &convStr, strBytes, &strBytes, TSDB_DATA_TYPE_NCHAR,
+                                              pInput[0].charsetCxt));
+      str = convStr;
+    }
+
+    SStrLayout strLayout = {0};
+    SCL_ERR_JRET(strLayoutInit(str, strBytes, isNchar, strAscii, pInput[0].charsetCxt, &strScratch, &strLayout));
+    int32_t strChars = strLayout.chars;
+    int32_t padChars = padLayout.chars;
+    char   *out = varDataVal(outputBuf);
+    int32_t outPos = 0;
+
+    if (strChars >= padLen) {
+      // Both RPAD and LPAD keep the leftmost len characters when the value is too long.
+      outPos = strLayoutOffset(&strLayout, (int32_t)padLen);
+      // A VARCHAR converted to NCHAR may need up to 4x bytes, so check the converted size.
+      if (outPos > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      memcpy(out, str, outPos);
+    } else if (padChars == 0) {
+      // Padding is required but padstr is empty.  MySQL 9.7.4 returns str unchanged (8.0.46 returns the empty
+      // string, 8.0.0/8.0.11 returned NULL); follow the latest behavior.
+      if (strBytes > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      memcpy(out, str, strBytes);
+      outPos = strBytes;
+    } else {
+      int32_t fillChars = (int32_t)padLen - strChars;
+      int32_t cycles = fillChars / padChars;
+      int32_t remainder = fillChars % padChars;
+      int32_t remainderBytes = strLayoutOffset(&padLayout, remainder);
+      int64_t total = (int64_t)strBytes + (int64_t)cycles * padBytes + remainderBytes;
+      if (total > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+
+      if (padRight) {
+        memcpy(out, str, strBytes);
+        outPos = strBytes;
+      }
+      for (int32_t c = 0; c < cycles; ++c) {
+        memcpy(out + outPos, pad, padBytes);
+        outPos += padBytes;
+      }
+      memcpy(out + outPos, pad, remainderBytes);
+      outPos += remainderBytes;
+      if (!padRight) {
+        memcpy(out + outPos, str, strBytes);
+        outPos += strBytes;
+      }
+    }
+
+    varDataSetLen(outputBuf, (VarDataLenT)outPos);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(convStr);
+  taosMemoryFree(convPad);
+  strScratchFree(&strScratch);
+  strScratchFree(&padScratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+int32_t rpadFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return padFunctionImpl(pInput, pOutput, true);
+}
+
+int32_t lpadFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return padFunctionImpl(pInput, pOutput, false);
+}
+
+int32_t locateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pSubs = pInput[0].columnData;
+  SColumnInfoData *pStrings = pInput[1].columnData;
+  SColumnInfoData *pPositions = inputNum == 3 ? pInput[2].columnData : NULL;
+  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
+  if (inputNum == 3) {
+    numOfRows = TMAX(numOfRows, pInput[2].numOfRows);
+  }
+  bool hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
+                     IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
+                     (inputNum == 3 && IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[2])));
+  bool isNchar = GET_PARAM_TYPE(&pInput[1]) == TSDB_DATA_TYPE_NCHAR;
+  // The haystack is pInput[1]; its charset context decides the character boundaries.
+  bool        strAscii = !isNchar && strCharsetAsciiCompatible(pInput[1].charsetCxt);
+  SStrScratch scratch = {0};
+  // The needle is usually a constant: its conversion is kept until the needle row changes.
+  int32_t     cachedSubRow = -1;
+  char       *convSub = NULL;
+  char       *sub = NULL;
+  int32_t     subBytes = 0;
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t subRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t strRow = pInput[1].numOfRows == 1 ? 0 : i;
+    int32_t posRow = (inputNum == 3 && pInput[2].numOfRows != 1) ? i : 0;
+    if (hasNullType || colDataIsNull_s(pSubs, subRow) || colDataIsNull_s(pStrings, strRow) ||
+        (inputNum == 3 && colDataIsNull_s(pPositions, posRow))) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t startPos = 1;
+    if (inputNum == 3) {
+      strGetParamInt(pPositions, posRow, GET_PARAM_TYPE(&pInput[2]), &startPos);
+    }
+
+    int64_t    result = 0;
+    char      *strData = colDataGetData(pStrings, strRow);
+    char      *str = varDataVal(strData);
+    int32_t    strBytes = varDataLen(strData);
+    SStrLayout layout = {0};
+    SCL_ERR_JRET(strLayoutInit(str, strBytes, isNchar, strAscii, pInput[1].charsetCxt, &scratch, &layout));
+
+    if (startPos < 1 || startPos > (int64_t)layout.chars + 1) {
+      colDataSetInt64(pOutput->columnData, i, &result);
+      continue;
+    }
+
+    if (subRow != cachedSubRow) {
+      cachedSubRow = -1;
+      taosMemoryFreeClear(convSub);
+      char *subData = colDataGetData(pSubs, subRow);
+      sub = varDataVal(subData);
+      subBytes = varDataLen(subData);
+      if (GET_PARAM_TYPE(&pInput[1]) != GET_PARAM_TYPE(&pInput[0])) {
+        SCL_ERR_JRET(convBetweenNcharAndVarchar(sub, &convSub, subBytes, &subBytes, GET_PARAM_TYPE(&pInput[1]),
+                                                pInput[0].charsetCxt));
+        sub = convSub;
+      }
+      cachedSubRow = subRow;
+    }
+
+    if (subBytes == 0) {
+      // An empty needle is found at every character boundary, including the end of the string.
+      result = startPos;
+    } else {
+      int32_t charIdx = (int32_t)startPos - 1;
+      int32_t bytePos = strLayoutOffset(&layout, charIdx);
+      if (layout.unit == 1) {
+        // One byte per character: every byte offset is a character boundary, so jump from one
+        // occurrence of the needle's first byte to the next instead of comparing at each position.
+        int32_t last = strBytes - subBytes;
+        while (bytePos <= last) {
+          const char *hit = memchr(str + bytePos, sub[0], (size_t)(last - bytePos + 1));
+          if (hit == NULL) {
+            break;
+          }
+          int32_t hitPos = (int32_t)(hit - str);
+          if (memcmp(hit, sub, subBytes) == 0) {
+            result = hitPos + 1;
+            break;
+          }
+          bytePos = hitPos + 1;
+        }
+      } else {
+        while (bytePos < strBytes && bytePos + subBytes <= strBytes) {
+          if (memcmp(str + bytePos, sub, subBytes) == 0) {
+            result = charIdx + 1;
+            break;
+          }
+          // Advance to the next character boundary of the connection charset.
+          bytePos = strLayoutNext(&layout, bytePos);
+          charIdx++;
+        }
+      }
+    }
+
+    colDataSetInt64(pOutput->columnData, i, &result);
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(convSub);
+  strScratchFree(&scratch);
+  return code;
+}
+
+// Shared implementation of LEFT (isLeft) and RIGHT (!isLeft).
+static int32_t leftRightImpl(SScalarParam *pInput, SScalarParam *pOutput, bool isLeft) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  SColumnInfoData *pLengths = pInput[1].columnData;
+  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
+  bool             hasNullType =
+      IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) || IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1]));
+  bool        isNchar = GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool        asciiCompatible = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  char       *outputBuf = NULL;
+  SStrScratch scratch = {0};
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t strRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t lenRow = pInput[1].numOfRows == 1 ? 0 : i;
+    if (hasNullType || colDataIsNull_s(pStrings, strRow) || colDataIsNull_s(pLengths, lenRow)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t subLen = 0;
+    strGetParamInt(pLengths, lenRow, GET_PARAM_TYPE(&pInput[1]), &subLen);
+
+    char   *strData = colDataGetData(pStrings, strRow);
+    char   *str = varDataVal(strData);
+    int32_t strBytes = varDataLen(strData);
+    int32_t outPos = 0;
+    int32_t outStart = 0;
+
+    if (subLen > 0) {
+      SStrLayout layout = {0};
+      SCL_ERR_JRET(strLayoutInit(str, strBytes, isNchar, asciiCompatible, pInput[0].charsetCxt, &scratch, &layout));
+      int32_t strChars = layout.chars;
+      if (subLen >= strChars) {
+        outStart = 0;
+        outPos = strBytes;
+      } else if (isLeft) {
+        outStart = 0;
+        outPos = strLayoutOffset(&layout, (int32_t)subLen);
+      } else {
+        outStart = strLayoutOffset(&layout, strChars - (int32_t)subLen);
+        outPos = strBytes - outStart;
+      }
+    }
+
+    memcpy(varDataVal(outputBuf), str + outStart, outPos);
+    varDataSetLen(outputBuf, (VarDataLenT)outPos);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  strScratchFree(&scratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+int32_t leftFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return leftRightImpl(pInput, pOutput, true);
+}
+
+int32_t rightFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return leftRightImpl(pInput, pOutput, false);
+}
+
+// INSTR(str, substr): 1-based character position of the first occurrence of substr in str, 0 if not found,
+// 1 for an empty substr, NULL if any argument is NULL.  Implemented on its own (not through POSITION) so the
+// two functions cannot be confused; the character matching itself is shared through findPosChars.
+int32_t instrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  SColumnInfoData *pStrData = pInput[0].columnData;
+  SColumnInfoData *pSubData = pInput[1].columnData;
+  SColumnInfoData *pOutData = pOutput[0].columnData;
+  int32_t          numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
+  int32_t          strType = GET_PARAM_TYPE(&pInput[0]);
+  int32_t          subType = GET_PARAM_TYPE(&pInput[1]);
+
+  if (IS_NULL_TYPE(strType) || IS_NULL_TYPE(subType)) {
+    colDataSetNNULL(pOutData, 0, numOfRows);
+    pOutput->numOfRows = numOfRows;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t strIdx = (pInput[0].numOfRows == 1) ? 0 : i;
+    int32_t subIdx = (pInput[1].numOfRows == 1) ? 0 : i;
+    if (colDataIsNull_s(pStrData, strIdx) || colDataIsNull_s(pSubData, subIdx)) {
+      colDataSetNULL(pOutData, i);
+      continue;
+    }
+
+    char   *pStr = colDataGetData(pStrData, strIdx);
+    char   *pSub = colDataGetData(pSubData, subIdx);
+    int64_t pos = 0;
+    if (varDataLen(pSub) == 0) {
+      pos = 1;
+      colDataSetInt64(pOutData, i, &pos);
+      continue;
+    }
+
+    char   *subVal = varDataVal(pSub);
+    int32_t subLen = varDataLen(pSub);
+    bool    needFreeSub = false;
+    if (strType != subType) {
+      // Bring substr to the type of str before comparing characters.
+      SCL_ERR_RET(convBetweenNcharAndVarchar(varDataVal(pSub), &subVal, varDataLen(pSub), &subLen, strType,
+                                             pInput->charsetCxt));
+      needFreeSub = true;
+    }
+
+    pos = findPosChars(varDataVal(pStr), subVal, varDataLen(pStr), subLen, strType == TSDB_DATA_TYPE_NCHAR,
+                       pInput->charsetCxt);
+    if (needFreeSub) {
+      taosMemoryFree(subVal);
+    }
+    if (pos < 0) return (int32_t)pos;
+    colDataSetInt64(pOutData, i, &pos);
+  }
+
+  pOutput->numOfRows = numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t insertFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  SColumnInfoData *pStrings = pInput[0].columnData;
+  SColumnInfoData *pPositions = pInput[1].columnData;
+  SColumnInfoData *pLengths = pInput[2].columnData;
+  SColumnInfoData *pNews = pInput[3].columnData;
+  int32_t          numOfRows = TMAX(TMAX(pInput[0].numOfRows, pInput[1].numOfRows),
+                                    TMAX(pInput[2].numOfRows, pInput[3].numOfRows));
+  bool hasNullType = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) || IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1])) ||
+                     IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[2])) || IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[3]));
+  bool isNchar = GET_PARAM_TYPE(&pOutput[0]) == TSDB_DATA_TYPE_NCHAR;
+  bool strAscii = !isNchar && strCharsetAsciiCompatible(pInput[0].charsetCxt);
+  char *outputBuf = NULL;
+  // Conversion buffers are owned here and released on every exit path through _return.
+  char       *convStr = NULL;
+  char       *convNew = NULL;
+  SStrScratch scratch = {0};
+
+  if (!hasNullType && numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t strRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int32_t posRow = pInput[1].numOfRows == 1 ? 0 : i;
+    int32_t lenRow = pInput[2].numOfRows == 1 ? 0 : i;
+    int32_t newRow = pInput[3].numOfRows == 1 ? 0 : i;
+    if (hasNullType || colDataIsNull_s(pStrings, strRow) || colDataIsNull_s(pPositions, posRow) ||
+        colDataIsNull_s(pLengths, lenRow) || colDataIsNull_s(pNews, newRow)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t pos = 0;
+    int64_t subLen = 0;
+    strGetParamInt(pPositions, posRow, GET_PARAM_TYPE(&pInput[1]), &pos);
+    strGetParamInt(pLengths, lenRow, GET_PARAM_TYPE(&pInput[2]), &subLen);
+
+    char   *strData = colDataGetData(pStrings, strRow);
+    char   *newData = colDataGetData(pNews, newRow);
+    char   *str = varDataVal(strData);
+    char   *newStr = varDataVal(newData);
+    int32_t strBytes = varDataLen(strData);
+    int32_t newBytes = varDataLen(newData);
+    taosMemoryFreeClear(convStr);
+    taosMemoryFreeClear(convNew);
+
+    if (isNchar && GET_PARAM_TYPE(&pInput[0]) == TSDB_DATA_TYPE_VARCHAR) {
+      SCL_ERR_JRET(convBetweenNcharAndVarchar(str, &convStr, strBytes, &strBytes, TSDB_DATA_TYPE_NCHAR,
+                                              pInput[0].charsetCxt));
+      str = convStr;
+    }
+    if (isNchar && GET_PARAM_TYPE(&pInput[3]) == TSDB_DATA_TYPE_VARCHAR) {
+      SCL_ERR_JRET(convBetweenNcharAndVarchar(newStr, &convNew, newBytes, &newBytes, TSDB_DATA_TYPE_NCHAR,
+                                              pInput[3].charsetCxt));
+      newStr = convNew;
+    }
+
+    SStrLayout layout = {0};
+    SCL_ERR_JRET(strLayoutInit(str, strBytes, isNchar, strAscii, pInput[0].charsetCxt, &scratch, &layout));
+    int32_t strChars = layout.chars;
+    int32_t outStart = 0;
+    int32_t outEnd = strBytes;
+    int32_t outPos = 0;
+    char   *out = varDataVal(outputBuf);
+
+    if (pos >= 1 && pos <= strChars) {
+      int32_t startChar = (int32_t)pos - 1;
+      int32_t endChar = strChars;
+      // Compare against the remaining characters first so a huge len cannot overflow int64.
+      if (subLen >= 0 && subLen < (int64_t)(strChars - startChar)) {
+        endChar = startChar + (int32_t)subLen;
+      }
+      outStart = strLayoutOffset(&layout, startChar);
+      outEnd = strLayoutOffset(&layout, endChar);
+
+      int64_t total = (int64_t)outStart + newBytes + (strBytes - outEnd);
+      if (total > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      memcpy(out, str, outStart);
+      outPos = outStart;
+      memcpy(out + outPos, newStr, newBytes);
+      outPos += newBytes;
+      memcpy(out + outPos, str + outEnd, strBytes - outEnd);
+      outPos += strBytes - outEnd;
+    } else {
+      // A position outside the value leaves it untouched.
+      if (strBytes > SCL_MAX_STR_PAYLOAD) {
+        code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+        goto _return;
+      }
+      memcpy(out, str, strBytes);
+      outPos = strBytes;
+    }
+
+    varDataSetLen(outputBuf, (VarDataLenT)outPos);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(convStr);
+  taosMemoryFree(convNew);
+  strScratchFree(&scratch);
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
+// Reads one FIELD/ELT string argument as a double.  Strings that cannot be converted are treated as
+// zero, matching the CAST rules MySQL applies in a numeric comparison.
+static double fieldStringToDouble(char *payload, int32_t bytes, bool isNchar, char *scratch,
+                                  int32_t scratchSize, void *charsetCxt) {
+  if (isNchar) {
+    char   *mbs = NULL;
+    int32_t mbsLen = 0;
+    if (convBetweenNcharAndVarchar(payload, &mbs, bytes, &mbsLen, TSDB_DATA_TYPE_VARCHAR, charsetCxt) !=
+        TSDB_CODE_SUCCESS) {
+      return 0;
+    }
+    if (mbsLen > scratchSize) {
+      mbsLen = scratchSize;
+    }
+    memcpy(scratch, mbs, mbsLen);
+    taosMemoryFree(mbs);
+    scratch[mbsLen] = '\0';
+    return taosStr2Double(scratch, NULL);
+  }
+
+  int32_t len = TMIN(bytes, scratchSize);
+  memcpy(scratch, payload, len);
+  scratch[len] = '\0';
+  return taosStr2Double(scratch, NULL);
+}
+
+// Reads one FIELD/ELT argument as a double for the mixed numeric/string comparison mode.
+static double fieldValueToDoubleForCompare(SColumnInfoData *pCol, int32_t row, int8_t type, char *scratch,
+                                           void *charsetCxt) {
+  char *data = colDataGetData(pCol, row);
+  if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR) {
+    return fieldStringToDouble(varDataVal(data), varDataLen(data), type == TSDB_DATA_TYPE_NCHAR, scratch,
+                               SCL_MAX_STR_PAYLOAD, charsetCxt);
+  }
+
+  double value = 0;
+  GET_TYPED_DATA(value, double, type, data, typeGetTypeModFromColInfo(&pCol->info));
+  return value;
+}
+
+// Compares two string arguments of possibly different character types.
+static bool fieldStringsEqual(int8_t leftType, char *leftData, int8_t rightType, char *rightData,
+                              void *charsetCxt) {
+  char   *left = varDataVal(leftData);
+  char   *right = varDataVal(rightData);
+  int32_t leftLen = varDataLen(leftData);
+  int32_t rightLen = varDataLen(rightData);
+
+  if (leftType == rightType) {
+    return leftLen == rightLen && memcmp(left, right, leftLen) == 0;
+  }
+
+  // Mixed VARCHAR/NCHAR comparison is carried out on NCHAR values.
+  char   *conv = NULL;
+  int32_t convLen = 0;
+  char   *other = right;
+  int32_t otherLen = rightLen;
+  if (leftType == TSDB_DATA_TYPE_NCHAR) {
+    if (convBetweenNcharAndVarchar(right, &conv, rightLen, &convLen, TSDB_DATA_TYPE_NCHAR, charsetCxt) !=
+        TSDB_CODE_SUCCESS) {
+      return false;
+    }
+    other = conv;
+    otherLen = convLen;
+    bool equal = leftLen == otherLen && memcmp(left, other, leftLen) == 0;
+    taosMemoryFree(conv);
+    return equal;
+  }
+
+  if (convBetweenNcharAndVarchar(left, &conv, leftLen, &convLen, TSDB_DATA_TYPE_NCHAR, charsetCxt) !=
+      TSDB_CODE_SUCCESS) {
+    return false;
+  }
+  bool equal = convLen == otherLen && memcmp(conv, other, convLen) == 0;
+  taosMemoryFree(conv);
+  return equal;
+}
+
+// Exact equality of two integer arguments of any signedness. A negative signed value never equals an
+// unsigned one, so the comparison does not wrap around and does not go through double.
+static bool fieldIntegersEqual(int8_t leftType, char *leftData, int8_t rightType, char *rightData) {
+  bool     leftUnsigned = IS_UNSIGNED_NUMERIC_TYPE(leftType);
+  bool     rightUnsigned = IS_UNSIGNED_NUMERIC_TYPE(rightType);
+  int64_t  leftSigned = 0, rightSigned = 0;
+  uint64_t leftUnsignedVal = 0, rightUnsignedVal = 0;
+
+  if (leftUnsigned) {
+    GET_TYPED_DATA(leftUnsignedVal, uint64_t, leftType, leftData, 0);
+  } else {
+    GET_TYPED_DATA(leftSigned, int64_t, leftType, leftData, 0);
+  }
+  if (rightUnsigned) {
+    GET_TYPED_DATA(rightUnsignedVal, uint64_t, rightType, rightData, 0);
+  } else {
+    GET_TYPED_DATA(rightSigned, int64_t, rightType, rightData, 0);
+  }
+
+  if (leftUnsigned && rightUnsigned) {
+    return leftUnsignedVal == rightUnsignedVal;
+  }
+  if (!leftUnsigned && !rightUnsigned) {
+    return leftSigned == rightSigned;
+  }
+  int64_t  s = leftUnsigned ? rightSigned : leftSigned;
+  uint64_t u = leftUnsigned ? leftUnsignedVal : rightUnsignedVal;
+  return s >= 0 && (uint64_t)s == u;
+}
+
+// Builds a DECIMAL compare context for one FIELD argument. DECIMAL arguments are used in place; integer
+// arguments are widened into *tmp as a scale-0 Decimal128, which is exact for every 64-bit integer.
+static void fieldMakeDecimalCtx(SColumnInfoData *pCol, int32_t row, int8_t type, Decimal128 *tmp,
+                                SDecimalCompareCtx *ctx) {
+  char *data = colDataGetData(pCol, row);
+  if (IS_DECIMAL_TYPE(type)) {
+    ctx->pData = data;
+    ctx->type = type;
+    ctx->typeMod = typeGetTypeModFromColInfo(&pCol->info);
+    return;
+  }
+
+  if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+    uint64_t u = 0;
+    GET_TYPED_DATA(u, uint64_t, type, data, 0);
+    makeDecimal128(tmp, 0, u);
+  } else {
+    int64_t s = 0;
+    GET_TYPED_DATA(s, int64_t, type, data, 0);
+    makeDecimal128(tmp, s < 0 ? -1 : 0, (uint64_t)s);
+  }
+  ctx->pData = tmp;
+  ctx->type = TSDB_DATA_TYPE_DECIMAL;
+  ctx->typeMod = decimalCalcTypeMod(TSDB_DECIMAL_MAX_PRECISION, 0);
+}
+
+int32_t fieldFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t numOfRows = 0;
+  bool    hasString = false;
+  bool    hasNumeric = false;
+  bool    hasDecimal = false;
+  bool    hasFloat = false;
+  bool    anyUnsigned = false;
+  bool    anySigned = false;
+
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(numOfRows, pInput[i].numOfRows);
+    int8_t type = GET_PARAM_TYPE(&pInput[i]);
+    if (IS_NULL_TYPE(type)) {
+      continue;
+    }
+    if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR) {
+      hasString = true;
+    } else if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+      hasNumeric = true;
+      anyUnsigned = true;
+    } else {
+      hasNumeric = true;
+      anySigned = true;
+      if (IS_DECIMAL_TYPE(type)) {
+        hasDecimal = true;
+      } else if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+        hasFloat = true;
+      }
+    }
+  }
+
+  // Comparison type aggregation follows MySQL:
+  //   0: string comparison
+  //   1: signed integer
+  //   2: unsigned integer
+  //   3: double (any string mixed with numbers, or any FLOAT/DOUBLE)
+  //   4: exact DECIMAL (integers and DECIMALs only, at least one DECIMAL)
+  //   5: exact integer, signed and unsigned mixed (no wrap-around, no precision loss above 2^53)
+  int32_t mode = 0;
+  if (hasString && hasNumeric) {
+    mode = 3;
+  } else if (hasString) {
+    mode = 0;
+  } else if (hasFloat) {
+    mode = 3;
+  } else if (hasDecimal) {
+    mode = 4;
+  } else if (anyUnsigned && anySigned) {
+    mode = 5;
+  } else if (anyUnsigned) {
+    mode = 2;
+  } else {
+    mode = 1;
+  }
+
+  char *scratch = NULL;
+  if (mode == 3 && hasString) {
+    scratch = taosMemoryMalloc(TSDB_MAX_FIELD_LEN + 1);
+    if (scratch == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t firstRow = pInput[0].numOfRows == 1 ? 0 : i;
+    int64_t result = 0;
+
+    bool firstNull = IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) ||
+                     colDataIsNull_s(pInput[0].columnData, firstRow);
+    if (!firstNull) {
+      for (int32_t j = 1; j < inputNum; ++j) {
+        int32_t row = pInput[j].numOfRows == 1 ? 0 : i;
+        if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[j])) || colDataIsNull_s(pInput[j].columnData, row)) {
+          continue;
+        }
+
+        bool equal = false;
+        if (mode == 0) {
+          equal = fieldStringsEqual(GET_PARAM_TYPE(&pInput[0]), colDataGetData(pInput[0].columnData, firstRow),
+                                    GET_PARAM_TYPE(&pInput[j]), colDataGetData(pInput[j].columnData, row),
+                                    pInput[0].charsetCxt);
+        } else if (mode == 3) {
+          int8_t firstType = GET_PARAM_TYPE(&pInput[0]);
+          int8_t otherType = GET_PARAM_TYPE(&pInput[j]);
+          double firstVal = fieldValueToDoubleForCompare(pInput[0].columnData, firstRow, firstType, scratch,
+                                                         pInput[0].charsetCxt);
+          double otherVal = fieldValueToDoubleForCompare(pInput[j].columnData, row, otherType, scratch,
+                                                         pInput[j].charsetCxt);
+          equal = (firstVal == otherVal);
+        } else if (mode == 4) {
+          Decimal128         firstDec = DECIMAL128_ZERO;
+          Decimal128         otherDec = DECIMAL128_ZERO;
+          SDecimalCompareCtx firstCtx = {0};
+          SDecimalCompareCtx otherCtx = {0};
+          fieldMakeDecimalCtx(pInput[0].columnData, firstRow, GET_PARAM_TYPE(&pInput[0]), &firstDec, &firstCtx);
+          fieldMakeDecimalCtx(pInput[j].columnData, row, GET_PARAM_TYPE(&pInput[j]), &otherDec, &otherCtx);
+          equal = decimalCompare(OP_TYPE_EQUAL, &firstCtx, &otherCtx);
+        } else if (mode == 5) {
+          equal = fieldIntegersEqual(GET_PARAM_TYPE(&pInput[0]), colDataGetData(pInput[0].columnData, firstRow),
+                                     GET_PARAM_TYPE(&pInput[j]), colDataGetData(pInput[j].columnData, row));
+        } else {
+          char *firstData = colDataGetData(pInput[0].columnData, firstRow);
+          char *otherData = colDataGetData(pInput[j].columnData, row);
+          if (mode == 1) {
+            int64_t firstVal = 0;
+            int64_t otherVal = 0;
+            GET_TYPED_DATA(firstVal, int64_t, GET_PARAM_TYPE(&pInput[0]), firstData,
+                           typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+            GET_TYPED_DATA(otherVal, int64_t, GET_PARAM_TYPE(&pInput[j]), otherData,
+                           typeGetTypeModFromColInfo(&pInput[j].columnData->info));
+            equal = (firstVal == otherVal);
+          } else {
+            uint64_t firstVal = 0;
+            uint64_t otherVal = 0;
+            GET_TYPED_DATA(firstVal, uint64_t, GET_PARAM_TYPE(&pInput[0]), firstData,
+                           typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+            GET_TYPED_DATA(otherVal, uint64_t, GET_PARAM_TYPE(&pInput[j]), otherData,
+                           typeGetTypeModFromColInfo(&pInput[j].columnData->info));
+            equal = (firstVal == otherVal);
+          }
+        }
+
+        if (equal) {
+          result = j;
+          break;
+        }
+      }
+    }
+
+    colDataSetInt64(pOutput->columnData, i, &result);
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(scratch);
+  return code;
+}
+
+int32_t eltFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t numOfRows = 0;
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(numOfRows, pInput[i].numOfRows);
+  }
+
+  bool    isNchar = GET_PARAM_TYPE(&pOutput[0]) == TSDB_DATA_TYPE_NCHAR;
+  int32_t numOfStrings = inputNum - 1;
+  char   *outputBuf = NULL;
+  if (numOfRows > 0) {
+    outputBuf = taosMemoryMalloc(TSDB_MAX_FIELD_LEN);
+    if (outputBuf == NULL) {
+      return terrno;
+    }
+  }
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t idxRow = pInput[0].numOfRows == 1 ? 0 : i;
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) || colDataIsNull_s(pInput[0].columnData, idxRow)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int64_t idx = 0;
+    strGetParamInt(pInput[0].columnData, idxRow, GET_PARAM_TYPE(&pInput[0]), &idx);
+    if (idx < 1 || idx > numOfStrings) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    int32_t pick = (int32_t)idx;
+    int32_t row = pInput[pick].numOfRows == 1 ? 0 : i;
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[pick])) || colDataIsNull_s(pInput[pick].columnData, row)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+
+    char   *data = colDataGetData(pInput[pick].columnData, row);
+    char   *payload = varDataVal(data);
+    int32_t bytes = varDataLen(data);
+    char   *conv = NULL;
+    if (GET_PARAM_TYPE(&pInput[pick]) != GET_PARAM_TYPE(&pOutput[0])) {
+      SCL_ERR_JRET(convBetweenNcharAndVarchar(payload, &conv, bytes, &bytes, GET_PARAM_TYPE(&pOutput[0]),
+                                              pInput[pick].charsetCxt));
+      payload = conv;
+    }
+
+    if (bytes > SCL_MAX_STR_PAYLOAD) {
+      taosMemoryFree(conv);
+      code = TSDB_CODE_FUNC_INVALID_RES_LENGTH;
+      goto _return;
+    }
+    varDataSetLen(outputBuf, (VarDataLenT)bytes);
+    memcpy(varDataVal(outputBuf), payload, bytes);
+    taosMemoryFree(conv);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, i, outputBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+_return:
+  taosMemoryFree(outputBuf);
+  return code;
+}
+
 /** Conversion functions **/
 // Decode a JSON cell into the scalar type stored inside it so CAST can reuse the
 // regular type conversion paths. Values produced by the JSON `->` operator carry
@@ -4641,11 +7248,108 @@ static int32_t castDecodeJsonInput(const char *data, int16_t *pType, const char 
   return TSDB_CODE_QRY_JSON_NOT_SUPPORT_ERROR;
 }
 
+#define CAST_FIXED_SRC_TYPES(X) \
+  X(TSDB_DATA_TYPE_BOOL, bool) \
+  X(TSDB_DATA_TYPE_TINYINT, int8_t) \
+  X(TSDB_DATA_TYPE_UTINYINT, uint8_t) \
+  X(TSDB_DATA_TYPE_SMALLINT, int16_t) \
+  X(TSDB_DATA_TYPE_USMALLINT, uint16_t) \
+  X(TSDB_DATA_TYPE_INT, int32_t) \
+  X(TSDB_DATA_TYPE_UINT, uint32_t) \
+  X(TSDB_DATA_TYPE_BIGINT, int64_t) \
+  X(TSDB_DATA_TYPE_UBIGINT, uint64_t) \
+  X(TSDB_DATA_TYPE_TIMESTAMP, int64_t) \
+  X(TSDB_DATA_TYPE_FLOAT, float) \
+  X(TSDB_DATA_TYPE_DOUBLE, double)
+
+#define CAST_FIXED_DST_TYPES(X, SRC_C) \
+  X(TSDB_DATA_TYPE_BOOL, bool, SRC_C) \
+  X(TSDB_DATA_TYPE_TINYINT, int8_t, SRC_C) \
+  X(TSDB_DATA_TYPE_UTINYINT, uint8_t, SRC_C) \
+  X(TSDB_DATA_TYPE_SMALLINT, int16_t, SRC_C) \
+  X(TSDB_DATA_TYPE_USMALLINT, uint16_t, SRC_C) \
+  X(TSDB_DATA_TYPE_INT, int32_t, SRC_C) \
+  X(TSDB_DATA_TYPE_UINT, uint32_t, SRC_C) \
+  X(TSDB_DATA_TYPE_BIGINT, int64_t, SRC_C) \
+  X(TSDB_DATA_TYPE_UBIGINT, uint64_t, SRC_C) \
+  X(TSDB_DATA_TYPE_TIMESTAMP, int64_t, SRC_C) \
+  X(TSDB_DATA_TYPE_FLOAT, float, SRC_C) \
+  X(TSDB_DATA_TYPE_DOUBLE, double, SRC_C)
+
+#define CAST_FIXED_OUT(DST_ENUM, DST_C, SRC_C) \
+  case DST_ENUM: { \
+    if ((int32_t)sizeof(DST_C) != out->info.bytes) break; \
+    const SRC_C* src = (const SRC_C*)in->pData; \
+    DST_C*       dst = (DST_C*)out->pData; \
+    if (!inNull) { \
+      for (int32_t i = 0; i < rows; ++i) { \
+        dst[i] = (DST_C)src[i]; \
+      } \
+    } else { \
+      for (int32_t i = 0; i < rows; ++i) { \
+        if (BMIsNull(inBm, i)) { \
+          BMCharPos(outBm, i) |= (uint8_t)(1u << (7u - BitPos(i))); \
+          memset((char*)out->pData + out->info.bytes * i, 0, out->info.bytes); \
+          out->hasNull = true; \
+        } else { \
+          dst[i] = (DST_C)src[i]; \
+        } \
+      } \
+    } \
+    handled = true; \
+  } break;
+
+#define CAST_FIXED_SRC_CASE(SRC_ENUM, SRC_C) \
+  case SRC_ENUM: { \
+    if ((int32_t)sizeof(SRC_C) != in->info.bytes) break; \
+    switch (outType) { \
+      CAST_FIXED_DST_TYPES(CAST_FIXED_OUT, SRC_C) \
+      default: break; \
+    } \
+  } break;
+
+static bool castFixedNumericFast(SScalarParam *pInput, SScalarParam *pOutput, int16_t inType,
+                                 int16_t outType) {
+  const SColumnInfoData *in = pInput[0].columnData;
+  SColumnInfoData       *out = pOutput->columnData;
+  int32_t                rows = pInput[0].numOfRows;
+  if (in == NULL || out == NULL || in->pData == NULL || out->pData == NULL || out->nullbitmap == NULL) {
+    return false;
+  }
+  if (rows <= 0) {
+    return rows == 0;
+  }
+  bool                   inNull = in->hasNull && in->nullbitmap != NULL;
+  const unsigned char   *inBm = (const unsigned char*)in->nullbitmap;
+  unsigned char         *outBm = (unsigned char*)out->nullbitmap;
+  memset(outBm, 0, BitmapLen(rows));
+
+  bool handled = false;
+  switch (inType) {
+    CAST_FIXED_SRC_TYPES(CAST_FIXED_SRC_CASE)
+    default: break;
+  }
+  if (!handled) {
+    return false;
+  }
+  pOutput->numOfRows = rows;
+  return true;
+}
+
+#undef CAST_FIXED_SRC_CASE
+#undef CAST_FIXED_OUT
+#undef CAST_FIXED_DST_TYPES
+#undef CAST_FIXED_SRC_TYPES
+
 int32_t castFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   int16_t colInputType = GET_PARAM_TYPE(&pInput[0]);
   int32_t inputLen = GET_PARAM_BYTES(&pInput[0]);
   int16_t outputType = GET_PARAM_TYPE(&pOutput[0]);
   int64_t outputLen = GET_PARAM_BYTES(&pOutput[0]);
+
+  if (castFixedNumericFast(pInput, pOutput, colInputType, outputType)) {
+    return TSDB_CODE_SUCCESS;
+  }
 
   int32_t code = TSDB_CODE_SUCCESS;
   char   *convBuf = taosMemoryMalloc(inputLen);
@@ -5740,6 +8444,281 @@ _return:
   return code;
 }
 
+static bool timeFuncIsSpaceChar(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static bool timeFuncIsDigitChar(char c) { return c >= '0' && c <= '9'; }
+
+// Parse pure TIME strings for TIME() only: HH:MM:SS[.fraction].
+// This fallback is intentionally local to TIME() so global timestamp parsing semantics remain unchanged.
+static int32_t parsePureTimeStringForTimeFunc(const char *input, int32_t len, int32_t *hour, int32_t *minute,
+                                              int32_t *second, int64_t *fsecNano) {
+  if (input == NULL || len <= 0 || hour == NULL || minute == NULL || second == NULL || fsecNano == NULL) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  const char *p = input;
+  const char *end = input + len;
+  while (p < end && timeFuncIsSpaceChar(*p)) ++p;
+  while (end > p && timeFuncIsSpaceChar(*(end - 1))) --end;
+  if (p >= end) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  // Reject datetime-like strings here; datetime strings should be parsed by convertStringToTimestamp().
+  for (const char *q = p; q < end; ++q) {
+    if (*q == '-' || *q == 'T' || *q == 't' || timeFuncIsSpaceChar(*q)) {
+      return TSDB_CODE_INVALID_TIMESTAMP;
+    }
+  }
+
+  const char *c = p;
+  const char *hStart = c;
+  while (c < end && timeFuncIsDigitChar(*c)) ++c;
+  if (c == hStart || c >= end || *c != ':' || (int32_t)(c - hStart) > 2) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  int32_t h = 0;
+  int32_t m = 0;
+  int32_t s = 0;
+  for (const char *t = hStart; t < c; ++t) {
+    h = h * 10 + (*t - '0');
+  }
+  ++c;
+
+  const char *mStart = c;
+  while (c < end && timeFuncIsDigitChar(*c)) ++c;
+  if ((int32_t)(c - mStart) != 2 || c >= end || *c != ':') {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+  for (const char *t = mStart; t < c; ++t) {
+    m = m * 10 + (*t - '0');
+  }
+  if (m < 0 || m > 59) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+  ++c;
+
+  const char *sStart = c;
+  while (c < end && timeFuncIsDigitChar(*c)) ++c;
+  if ((int32_t)(c - sStart) != 2) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+  for (const char *t = sStart; t < c; ++t) {
+    s = s * 10 + (*t - '0');
+  }
+  if (s < 0 || s > 59) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  int64_t frac = 0;
+  int32_t fracDigits = 0;
+  if (c < end) {
+    if (*c != '.') {
+      return TSDB_CODE_INVALID_TIMESTAMP;
+    }
+    ++c;
+    const char *fStart = c;
+    while (c < end && timeFuncIsDigitChar(*c)) {
+      if (fracDigits < 9) {
+        frac = frac * 10 + (*c - '0');
+      }
+      ++fracDigits;
+      ++c;
+    }
+    if (c != end || c == fStart) {
+      return TSDB_CODE_INVALID_TIMESTAMP;
+    }
+    int32_t keepDigits = fracDigits > 9 ? 9 : fracDigits;
+    while (keepDigits < 9) {
+      frac *= 10;
+      ++keepDigits;
+    }
+  }
+
+  // Match the timestamp-path (taosTs2Tm) clock-time range: hours must be 00..23.
+  // MySQL's duration range (up to 838:59:59) is not used here to avoid inconsistent output
+  // between pure time strings and timestamp inputs.
+  if (h < 0 || h > 23) {
+    return TSDB_CODE_INVALID_TIMESTAMP;
+  }
+
+  *hour = h;
+  *minute = m;
+  *second = s;
+  *fsecNano = frac;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Append fractional seconds to "HH:MM:SS" output. fsecNano is non-negative nanoseconds
+// from taosTs2Tm() or the pure TIME string parser; digits is 3 (ms) or 6 (us, ns truncated).
+// Trailing zeros are trimmed, and zero fraction omits the decimal point entirely.
+static int32_t appendTimeFuncFraction(char *buf, int32_t bufLen, int32_t lenOut, int64_t fsecNano, int32_t digits) {
+  if (digits != 3 && digits != 6) {
+    return lenOut;
+  }
+  if (fsecNano <= 0 || buf == NULL || lenOut < 0 || lenOut >= bufLen) {
+    return lenOut;
+  }
+
+  // 1 ms = 1000000 ns, 1 us = 1000 ns. Division truncates (M6: no rounding).
+  int64_t frac = (digits == 3) ? fsecNano / 1000000 : fsecNano / 1000;
+  if (frac <= 0) {
+    return lenOut;
+  }
+
+  char fracBuf[16] = {0};
+  (void)snprintf(fracBuf, sizeof(fracBuf), "%0*" PRId64, digits, frac);
+  int32_t end = (int32_t)strlen(fracBuf);
+  while (end > 0 && fracBuf[end - 1] == '0') --end;
+  if (end > 0) {
+    lenOut += tsnprintf(buf + lenOut, bufLen - lenOut, ".%.*s", end, fracBuf);
+  }
+  return lenOut;
+}
+
+int32_t timeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t code = 0;
+  // Input type is constant across all rows of the block; initialize before any goto _return.
+  int32_t type = GET_PARAM_TYPE(&pInput[0]);
+  char   *out = taosMemoryCalloc(1, 64 + VARSTR_HEADER_SIZE);
+  char   *tmp = NULL;  // NCHAR -> MBS scratch buffer, reclaimed at _return
+  if (out == NULL) {
+    SCL_ERR_JRET(terrno);
+  }
+
+  int64_t precision = 0;
+  GET_TYPED_DATA(precision, int64_t, GET_PARAM_TYPE(&pInput[1]), pInput[1].columnData->pData,
+                 typeGetTypeModFromColInfo(&pInput[1].columnData->info));
+
+  for (int32_t rowIdx = 0; rowIdx < pInput[0].numOfRows; ++rowIdx) {
+    if (colDataIsNull_s(pInput[0].columnData, rowIdx)) {
+      colDataSetNULL(pOutput->columnData, rowIdx);
+      continue;
+    }
+
+    char   *data = colDataGetData(pInput[0].columnData, rowIdx);
+    int64_t ts = 0;
+    // Timestamp/integer inputs keep the trailing statement/column precision.
+    // Datetime strings are parsed at nanoseconds so TIME() can keep up to 6
+    // fractional digits even when the statement precision is milliseconds.
+    int64_t evalPrec = precision;
+
+    if (IS_VAR_DATA_TYPE(type)) {
+      int32_t convertCode = convertStringToTimestamp(
+          type, data, TSDB_TIME_PRECISION_NANO, &ts, pInput->tz,
+          pInput->charsetCxt);
+      if (convertCode == TSDB_CODE_SUCCESS) {
+        evalPrec = TSDB_TIME_PRECISION_NANO;
+      }
+      if (convertCode != TSDB_CODE_SUCCESS) {
+        // Fallback for pure TIME strings (e.g. "12:34:56.123456") which are valid for TIME() but may not be
+        // accepted by convertStringToTimestamp().
+        int32_t     h = 0;
+        int32_t     m = 0;
+        int32_t     s = 0;
+        int64_t     fsecNano = 0;
+        const char *str = NULL;
+        int32_t     strLen = 0;
+
+        if (type == TSDB_DATA_TYPE_NCHAR) {
+          int32_t bytes = varDataLen(data);
+          tmp = taosMemoryCalloc(1, bytes + TSDB_NCHAR_SIZE);
+          if (tmp == NULL) {
+            SCL_ERR_JRET(terrno);
+          }
+          int32_t len = taosUcs4ToMbs((TdUcs4 *)varDataVal(data), bytes, tmp, pInput->charsetCxt);
+          if (len < 0) {
+            qDebug("timeFunction: invalid nchar input, row=%d, type=%d, code=%d", rowIdx, type, len);
+            taosMemoryFree(tmp);
+            tmp = NULL;
+            colDataSetNULL(pOutput->columnData, rowIdx);
+            continue;
+          }
+          tmp[len] = 0;
+          str = tmp;
+          strLen = len;
+        } else {
+          str = varDataVal(data);
+          strLen = varDataLen(data);
+        }
+
+        int32_t parseCode = parsePureTimeStringForTimeFunc(str, strLen, &h, &m, &s, &fsecNano);
+        taosMemoryFree(tmp);
+        tmp = NULL;
+        if (parseCode != TSDB_CODE_SUCCESS) {
+          qDebug("timeFunction: invalid string input, row=%d, type=%d, convertCode=%d, parseCode=%d", rowIdx, type,
+                 convertCode, parseCode);
+          colDataSetNULL(pOutput->columnData, rowIdx);
+          continue;
+        }
+
+        // Pure TIME string has no date component; format directly with microsecond precision (M6).
+        char   *buf = varDataVal(out);
+        int32_t lenOut = tsnprintf(buf, 64, "%02d:%02d:%02d", h, m, s);
+        lenOut = appendTimeFuncFraction(buf, 64, lenOut, fsecNano, 6);
+        varDataSetLen(out, lenOut);
+        SCL_ERR_JRET(colDataSetVal(pOutput->columnData, rowIdx, out, false));
+        continue;
+      }
+    } else if (IS_INTEGER_TYPE(type) || IS_TIMESTAMP_TYPE(type)) {
+      // All integer types are allowed by FUNC_PARAM_SUPPORT_INTEGER_TYPE at translate time.
+      GET_TYPED_DATA(ts, int64_t, type, data, typeGetTypeModFromColInfo(&pInput[0].columnData->info));
+    } else {
+      // Type validation should reject unsupported types earlier (A1). Keep defensive logging.
+      qError("timeFunction: unsupported input type, row=%d, type=%d", rowIdx, type);
+      SCL_ERR_JRET(TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+    }
+
+    struct STm tm = {0};
+    code = taosTs2Tm(ts, (int32_t)evalPrec, &tm, pInput->tz);
+    if (code != TSDB_CODE_SUCCESS) {
+      qDebug("timeFunction: taosTs2Tm failed, row=%d, ts=%" PRId64 ", precision=%" PRId64 ", code=%d", rowIdx, ts,
+             evalPrec, code);
+      colDataSetNULL(pOutput->columnData, rowIdx);
+      code = TSDB_CODE_SUCCESS;
+      continue;
+    }
+
+    // Map precision explicitly: ms -> 3 digits; us/ns -> 6 digits (ns truncated);
+    // seconds -> no fractional part; unknown precision -> no fractional part with a debug log.
+    int32_t fracDigits = 0;
+    switch ((int32_t)evalPrec) {
+      case TSDB_TIME_PRECISION_MILLI:
+        fracDigits = 3;
+        break;
+      case TSDB_TIME_PRECISION_MICRO:
+      case TSDB_TIME_PRECISION_NANO:
+        fracDigits = 6;
+        break;
+      case TSDB_TIME_PRECISION_SECONDS:
+        fracDigits = 0;
+        break;
+      default:
+        qDebug("timeFunction: unknown precision=%" PRId64 ", omit fractional seconds", evalPrec);
+        fracDigits = 0;
+        break;
+    }
+
+    char   *buf = varDataVal(out);
+    int32_t lenOut = tsnprintf(buf, 64, "%02d:%02d:%02d", tm.tm.tm_hour, tm.tm.tm_min, tm.tm.tm_sec);
+    lenOut = appendTimeFuncFraction(buf, 64, lenOut, tm.fsec, fracDigits);
+
+    varDataSetLen(out, lenOut);
+    SCL_ERR_JRET(colDataSetVal(pOutput->columnData, rowIdx, out, false));
+  }
+
+_return:
+  if (code) {
+    qError("timeFunction failed since %s, inputType=%d, rows=%d", tstrerror(code), type, pInput[0].numOfRows);
+  }
+  taosMemoryFree(tmp);
+  taosMemoryFree(out);
+  return code;
+}
+
 int32_t dateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   int32_t code = 0;
   char   *format = "yyyy-mm-dd";
@@ -6613,7 +9592,8 @@ int32_t weekofyearFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam 
 }
 
 int32_t atanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
-  return doScalarFunctionUnique(pInput, inputNum, pOutput, atan);
+  return inputNum == 1 ? doScalarFunctionUnique(pInput, inputNum, pOutput, atan)
+                       : doScalarFunctionUnique2(pInput, inputNum, pOutput, atan2);
 }
 
 int32_t sinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
@@ -6626,6 +9606,48 @@ int32_t cosFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
 
 int32_t tanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   return doScalarFunctionUnique(pInput, inputNum, pOutput, tan);
+}
+
+int32_t cotFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  int32_t type = GET_PARAM_TYPE(pInput);
+  SColumnInfoData *input = pInput->columnData;
+  SColumnInfoData *output = pOutput->columnData;
+  _getDoubleValue_fn_t getValueFn = NULL;
+  if (!IS_DECIMAL_TYPE(type) && !IS_NULL_TYPE(type)) {
+    SCL_ERR_RET(getVectorDoubleValueFn(type, &getValueFn));
+  }
+
+  for (int32_t row = 0; row < pInput->numOfRows; ++row) {
+    if (IS_NULL_TYPE(type) || colDataIsNull_s(input, row)) {
+      colDataSetNULL(output, row);
+      continue;
+    }
+    double value = 0;
+    if (IS_DECIMAL_TYPE(type)) {
+      char text[64] = {0};
+      if (input->info.precision == 0 || input->info.precision > TSDB_DECIMAL_MAX_PRECISION ||
+          input->info.scale > input->info.precision) {
+        SCL_ERR_RET(TSDB_CODE_INVALID_PARA);
+      }
+      SCL_ERR_RET(decimalToStr((const DecimalType *)colDataGetData(input, row), type, input->info.precision,
+                               input->info.scale, text, sizeof(text)));
+      text[sizeof(text) - 1] = '\0';
+      value = taosStr2Double(text, NULL);
+    } else {
+      SCL_ERR_RET(getValueFn(input->pData, row, &value, pInput->charsetCxt));
+    }
+    if (value == 0.0) {
+      SCL_ERR_RET(TSDB_CODE_OUT_OF_RANGE);
+    }
+    double result = 1.0 / tan(value);
+    if (isinf(result) || isnan(result)) {
+      colDataSetNULL(output, row);
+    } else {
+      ((double *)output->pData)[row] = result;
+    }
+  }
+  pOutput->numOfRows = pInput->numOfRows;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t asinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
@@ -6646,6 +9668,20 @@ int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
   } else {
     return doScalarFunctionUnique2(pInput, inputNum, pOutput, tlog2);
   }
+}
+
+// Use the C library log2() rather than log(v)/log(2): the latter loses the last
+// bit for powers of two (e.g. 29.000000000000004 instead of 29.0), which
+// diverges from MySQL's LOG2(). NULL handling for 0/negative/NaN/Inf is done by
+// doScalarFunctionUnique() via isinf()/isnan() checks.
+static double tlogBase2(double value) { return log2(value); }
+
+int32_t log2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return doScalarFunctionUnique(pInput, inputNum, pOutput, tlogBase2);
+}
+
+int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return doScalarFunctionUnique(pInput, inputNum, pOutput, tlog10);
 }
 
 int32_t sqrtFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
@@ -6881,7 +9917,119 @@ static int32_t doScalarFunction2(SScalarParam *pInput, int32_t inputNum, SScalar
   return TSDB_CODE_SUCCESS;
 }
 
+// Read D for one row. The caller resolves broadcast, so pIsNull only reports
+// NULL values and unsupported D types.
+static int32_t sclGetRoundD(SScalarParam* pD, int32_t idx, bool* pIsNull) {
+  *pIsNull = false;
+  if (pD == NULL || IS_NULL_TYPE(GET_PARAM_TYPE(pD))) {
+    *pIsNull = true;
+    return 0;
+  }
+  if (colDataIsNull_s(pD->columnData, idx)) {
+    *pIsNull = true;
+    return 0;
+  }
+  int8_t      type = GET_PARAM_TYPE(pD);
+  const void* data = colDataGetData(pD->columnData, idx);
+  int64_t     value = 0;
+  if (IS_DECIMAL_TYPE(type)) {
+    uint8_t prec = (uint8_t)GET_PARAM_PRECISON(pD);
+    if (prec == 0) {
+      prec = GET_DEICMAL_MAX_PRECISION(type);
+    }
+    value = decimalToInt64(data, type, prec, (uint8_t)GET_PARAM_SCALE(pD));
+  } else {
+    double dv = 0;
+    GET_TYPED_DATA(dv, double, type, data, typeGetTypeModFromColInfo(&pD->columnData->info));
+    // Clamp before narrowing: NaN fails both comparisons, infinities and huge
+    // unsigned values are saturated, so the cast stays well-defined.
+    if (dv > 30.0) {
+      value = 30;
+    } else if (dv < -30.0) {
+      value = -30;
+    } else if (dv == dv) {
+      value = (int64_t)dv;
+    }
+  }
+  value = TMIN(TMAX(value, -30LL), 30LL);
+  return (int32_t)value;
+}
+
+// DECIMAL inputs never go through the double conversion path: it would lose
+// precision for 38-digit values and change the .5 boundary semantics.
+static int32_t roundDecimalFunction(SScalarParam* pInput, int32_t inputNum, SScalarParam* pOutput) {
+  SScalarParam* pD = (inputNum == 2) ? &pInput[1] : NULL;
+  int32_t       numOfRows = (pD == NULL) ? pInput->numOfRows : TMAX(pInput->numOfRows, pD->numOfRows);
+  int8_t        inType = GET_PARAM_TYPE(pInput);
+  int8_t        outType = GET_PARAM_TYPE(pOutput);
+  uint8_t       inScale = (uint8_t)GET_PARAM_SCALE(pInput);
+  uint8_t       outPrec = (uint8_t)GET_PARAM_PRECISON(pOutput);
+  uint8_t       outScale = (uint8_t)GET_PARAM_SCALE(pOutput);
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t xIdx = (pInput->numOfRows == 1) ? 0 : i;
+    if (colDataIsNull_s(pInput->columnData, xIdx)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    bool    dNull = false;
+    int32_t d = 0;
+    if (pD != NULL) {
+      // Resolve broadcast here so X and D each use their own row mapping;
+      // one side can be a constant while the other has multiple rows.
+      int32_t dIdx = (pD->numOfRows == 1) ? 0 : i;
+      d = sclGetRoundD(pD, dIdx, &dNull);
+      if (dNull) {
+        colDataSetNULL(pOutput->columnData, i);
+        continue;
+      }
+    }
+    if (d >= inScale && outScale == inScale) {
+      // translateRound only changes the declared scale for a constant D, and
+      // in that case d < inScale. With a non-constant D the scales are equal,
+      // so copying the stored value keeps both the value and its scale.
+      colDataSetVal(pOutput->columnData, i,
+                    (const char*)colDataGetData(pInput->columnData, xIdx), false);
+      continue;
+    }
+
+    // If the scales ever differ, round to the declared output scale instead of
+    // copying an unscaled value into a column with a different scale.
+    int32_t    targetScale = (d >= inScale) ? (int32_t)outScale : d;
+    Decimal128 result = DECIMAL128_ZERO;
+    int32_t    code = decimalRound(colDataGetData(pInput->columnData, xIdx), inType,
+                                   inScale, targetScale, outPrec, outScale, &result);
+    if (code != TSDB_CODE_SUCCESS) {
+      sclWarn("ROUND decimal failed, inType:%d scale:%d d:%d targetScale:%d outPrec:%d outScale:%d code:%d",
+              inType, inScale, d, targetScale, outPrec, outScale, code);
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    if (outType == TSDB_DATA_TYPE_DECIMAL64) {
+      // decimalRound validates the result against outPrecision (<= 38), but a
+      // DECIMAL64 column can only hold 18 digits. translateRound enforces that
+      // for constant D; check it here too so a malformed typeMod cannot make
+      // the low-word cast below silently truncate the high word.
+      if (outPrec > TSDB_DECIMAL64_MAX_PRECISION) {
+        sclWarn("ROUND decimal64 precision overflow, outPrec:%d outScale:%d", outPrec, outScale);
+        colDataSetNULL(pOutput->columnData, i);
+        continue;
+      }
+      Decimal64 dec64 = DECIMAL64_ZERO;
+      DECIMAL64_SET_VALUE(&dec64, DECIMAL128_LOW_WORD(&result));
+      colDataSetVal(pOutput->columnData, i, (const char*)&dec64, false);
+    } else {
+      colDataSetVal(pOutput->columnData, i, (const char*)&result, false);
+    }
+  }
+  pOutput->numOfRows = numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t roundFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  if (IS_DECIMAL_TYPE(GET_PARAM_TYPE(&pInput[0]))) {
+    return roundDecimalFunction(pInput, inputNum, pOutput);
+  }
   if (inputNum == 1) {
     return doScalarFunction(pInput, inputNum, pOutput, roundf, round);
   } else {
@@ -6911,6 +10059,15 @@ int32_t lnFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput
 }
 
 int32_t modFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  if (IS_DECIMAL_TYPE(GET_PARAM_TYPE(&pInput[0])) || IS_DECIMAL_TYPE(GET_PARAM_TYPE(&pInput[1]))) {
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[0])) || IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[1]))) {
+      pOutput->numOfRows = TMAX(pInput[0].numOfRows, pInput[1].numOfRows);
+      colDataSetNNULL(pOutput->columnData, 0, pOutput->numOfRows);
+      return TSDB_CODE_SUCCESS;
+    }
+    // Share the operator's decimal and mixed floating-point execution paths.
+    return getBinScalarOperatorFn(OP_TYPE_REM)(&pInput[0], &pInput[1], pOutput, TSDB_ORDER_ASC);
+  }
   return doScalarFunctionUnique2(pInput, inputNum, pOutput, fmod);
 }
 
@@ -7073,6 +10230,107 @@ int32_t countScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam
 
   pOutput->numOfRows = 1;
   return TSDB_CODE_SUCCESS;
+}
+
+// Single-group bitwise aggregate used by the scalar (constant input, no FROM) execution path.
+// The supported-type check, the neutral value, the bitwise combination and the function name are
+// shared with the vectorized aggregate path through functionMgt.h.
+static int32_t bitsAggScalarImpl(SScalarParam *pInput, SScalarParam *pOutput, EFunctionType funcType) {
+  if (!fmBitsAggIsSupported(funcType)) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  SColumnInfoData *pInputData = pInput != NULL ? pInput->columnData : NULL;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int32_t          numOfRows = pInput != NULL ? pInput->numOfRows : 0;
+  int32_t          type = pInputData != NULL ? pInputData->info.type : TSDB_DATA_TYPE_NULL;
+  int32_t          code = colInfoDataEnsureCapacity(pOutputData, 1, false);
+  SCL_ERR_RET(code);
+
+  if (pInputData == NULL || IS_NULL_TYPE(type)) {
+    uint64_t bits = fmBitsAggNeutralValue(funcType);
+    code = colDataSetVal(pOutputData, 0, (const char *)&bits, false);
+    SCL_ERR_RET(code);
+    pOutput->numOfRows = 1;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(type)) {
+    int32_t  headerSize = IS_STR_DATA_BLOB(type) ? (int32_t)BLOBSTR_HEADER_SIZE : (int32_t)VARSTR_HEADER_SIZE;
+    uint8_t *buf = NULL;
+    int32_t  len = 0;
+
+    for (int32_t i = 0; i < numOfRows; ++i) {
+      if (colDataIsNull_s(pInputData, i)) {
+        continue;
+      }
+
+      char    *data = colDataGetData(pInputData, i);
+      int32_t  curLen = IS_STR_DATA_BLOB(type) ? (int32_t)blobDataLen((void *)data) : (int32_t)varDataLen(data);
+      uint8_t *value = (uint8_t *)data + headerSize;
+
+      if (buf == NULL) {
+        buf = taosMemoryMalloc(curLen > 0 ? curLen : 1);
+        if (buf == NULL) {
+          return terrno;
+        }
+        len = curLen;
+        if (curLen > 0) {
+          (void)memcpy(buf, value, curLen);
+        }
+        continue;
+      }
+
+      if (curLen != len) {
+        taosMemoryFree(buf);
+        qError("%s: binary operands of bitwise operators must be of equal length, lengths %d and %d",
+               fmBitsAggFuncName(funcType), len, curLen);
+        return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+      }
+
+      for (int32_t j = 0; j < len; ++j) {
+        buf[j] = (uint8_t)fmBitsAggCombine(buf[j], value[j], funcType);
+      }
+    }
+
+    // Binary mode has no neutral value: without a non-NULL input the length is unknown, so the
+    // result is NULL.
+    code = varColSetVarData(pOutputData, 0, (const char *)buf, len, buf == NULL);
+    taosMemoryFree(buf);
+    SCL_ERR_RET(code);
+  } else if (IS_INTEGER_TYPE(type) || type == TSDB_DATA_TYPE_BOOL) {
+    int32_t  typeMod = typeGetTypeModFromColInfo(&pInputData->info);
+    uint64_t bits = fmBitsAggNeutralValue(funcType);
+    for (int32_t i = 0; i < numOfRows; ++i) {
+      if (colDataIsNull_s(pInputData, i)) {
+        continue;
+      }
+
+      uint64_t value = 0;
+      GET_TYPED_DATA(value, uint64_t, type, colDataGetData(pInputData, i), typeMod);
+      bits = fmBitsAggCombine(bits, value, funcType);
+    }
+
+    code = colDataSetVal(pOutputData, 0, (const char *)&bits, false);
+    SCL_ERR_RET(code);
+  } else {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  pOutput->numOfRows = 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t bitAndScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return bitsAggScalarImpl(pInput, pOutput, FUNCTION_TYPE_BIT_AND);
+}
+
+int32_t bitOrScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return bitsAggScalarImpl(pInput, pOutput, FUNCTION_TYPE_BIT_OR);
+}
+
+int32_t bitXorScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  return bitsAggScalarImpl(pInput, pOutput, FUNCTION_TYPE_BIT_XOR);
 }
 
 int32_t sumScalarFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
@@ -8522,7 +11780,9 @@ static int32_t greatestLeastImpl(SScalarParam *pInput, int32_t inputNum, SScalar
     if (oldType != outputType) {
       pCovertParams[outIdx].covertParam = (SScalarParam){0};
       setTzCharset(&pCovertParams[outIdx].covertParam, pParam->tz, pParam->charsetCxt);
-      SCL_ERR_JRET(vectorConvertSingleCol(pParam, &pCovertParams[outIdx].covertParam, outputType, 0, 0, pParam->numOfRows));
+      SCL_ERR_JRET(vectorConvertSingleColWithPrec(
+          pParam, &pCovertParams[outIdx].covertParam, outputType, 0,
+          pOutputData->info.precision, 0, pParam->numOfRows));
       pCovertParams[outIdx].param = &pCovertParams[outIdx].covertParam;
       pCovertParams[outIdx].converted = true;
     } else {
@@ -8579,7 +11839,7 @@ int32_t streamPseudoScalarFunction(SScalarParam *pInput, int32_t inputNum, SScal
 }
 
 static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STimeWindow *pWinRange,
-                                  bool *winRangeValid, int32_t type, bool closed) {
+                                  bool *boundedEnd, int32_t type, bool closed) {
   SStreamTSRangeParas timeStartParas = {.eType = SCL_VALUE_TYPE_START, .timeValue = INT64_MIN};
   SStreamTSRangeParas timeEndParas = {.eType = SCL_VALUE_TYPE_END, .timeValue = INT64_MAX};
   int32_t             code = 0, lino = 0;
@@ -8595,7 +11855,8 @@ static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STi
       if (closed && timeStartParas.timeValue == INT64_MAX) goto _empty;
       TAOS_CHECK_EXIT(timeStartParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
       pWinRange->skey = timeStartParas.timeValue + 1;
-    } else if (timeStartParas.opType == OP_TYPE_GREATER_EQUAL) {
+    } else if (timeStartParas.opType == OP_TYPE_GREATER_EQUAL ||
+               timeStartParas.opType == OP_TYPE_IS_NOT_NULL) {
       pWinRange->skey = timeStartParas.timeValue;
     } else {
       qError("start time range error, opType:%d", timeStartParas.opType);
@@ -8612,9 +11873,12 @@ static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STi
 
     if (timeEndParas.isNull) goto _empty;
 
+    if (boundedEnd) *boundedEnd = timeEndParas.opType != OP_TYPE_IS_NOT_NULL;
     if (timeEndParas.opType == OP_TYPE_LOWER_THAN) {
       if (closed && timeEndParas.timeValue == INT64_MIN) goto _empty;
       pWinRange->ekey = timeEndParas.timeValue - (closed ? 1 : 0);
+    } else if (timeEndParas.opType == OP_TYPE_IS_NOT_NULL) {
+      pWinRange->ekey = INT64_MAX;
     } else if (timeEndParas.opType == OP_TYPE_LOWER_EQUAL) {
       TAOS_CHECK_EXIT(!closed && timeEndParas.timeValue == INT64_MAX ? TSDB_CODE_OUT_OF_RANGE : TSDB_CODE_SUCCESS);
       pWinRange->ekey = timeEndParas.timeValue + (closed ? 0 : 1);
@@ -8624,6 +11888,7 @@ static int32_t calcStreamWinRange(STimeRangeNode *node, void *pStRtFuncInfo, STi
     }
   } else {
     pWinRange->ekey = INT64_MAX;
+    if (boundedEnd) *boundedEnd = false;
   }
 
   goto _done;
@@ -8633,13 +11898,11 @@ _empty:
   // explicitly empty; false validity restores the original reader range.
   // Partial bounds build a batch envelope from different windows: a NULL in
   // the first/last window must not exclude other windows in that batch.
+  if (boundedEnd) *boundedEnd = type == 3;
   *pWinRange = type == 3 ? (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN + (closed ? 0 : 1)}
                          : (STimeWindow){.skey = INT64_MIN, .ekey = INT64_MAX};
 _done:
   qDebug("%s, stream curr win calc range, skey:%" PRId64 ", ekey:%" PRId64, __func__, pWinRange->skey, pWinRange->ekey);
-  if (winRangeValid) {
-    *winRangeValid = true;
-  }
 
 _exit:
 
@@ -8652,11 +11915,68 @@ _exit:
 
 int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window, bool *valid,
                                    int32_t type) {
-  return calcStreamWinRange(node, runtime, window, valid, type, false);
+  TAOS_CHECK_RETURN(calcStreamWinRange(node, runtime, window, NULL, type,
+                                       false));
+  if (valid) *valid = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t streamCalcReaderWinTimeRange(STimeRangeNode *node, void *runtime,
+                                      STimeWindow *window, bool *valid,
+                                      int32_t type) {
+  // A strict upper bound can equal INT64_MAX. Only a missing bound or
+  // a full-domain comparison should keep MAX as the inclusive end.
+  bool boundedEnd = false;
+  TAOS_CHECK_RETURN(calcStreamWinRange(node, runtime, window, &boundedEnd,
+                                       type, false));
+  *valid = !boundedEnd || window->ekey != INT64_MIN;
+  if (*valid && boundedEnd) --window->ekey;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t streamCalcClosedWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window) {
   return calcStreamWinRange(node, runtime, window, NULL, 3, true);
+}
+
+int32_t timestampJoinKeyFunction(SScalarParam *pInput, int32_t inputNum,
+                               SScalarParam *pOutput) {
+  if (inputNum != 2 || !pInput || !pOutput || !pOutput->columnData ||
+      !pInput[0].columnData || !pInput[1].columnData ||
+      GET_PARAM_TYPE(&pInput[0]) != TSDB_DATA_TYPE_TIMESTAMP ||
+      GET_PARAM_TYPE(&pInput[1]) != TSDB_DATA_TYPE_TINYINT ||
+      pInput[1].numOfRows != 1 || colDataIsNull_s(pInput[1].columnData, 0)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SColumnInfoData *input = pInput[0].columnData;
+  int8_t prec = *(int8_t *)colDataGetData(pInput[1].columnData, 0);
+  if (prec < TSDB_TIME_PRECISION_MILLI || prec > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int64_t ticks = TSDB_TICK_PER_SECOND(prec);
+  int64_t nanosPerTick = 1000000000 / ticks;
+  struct {
+    VarDataLenT len;
+    char data[sizeof(int64_t) + sizeof(int32_t)];
+  } key = {.len = sizeof(key.data)};
+  for (int32_t i = 0; i < pInput[0].numOfRows; ++i) {
+    if (colDataIsNull_s(input, i)) {
+      colDataSetNULL(pOutput->columnData, i);
+      continue;
+    }
+    // Split before scaling so the fractional part always fits in 32 bits.
+    int64_t ts = *(int64_t *)colDataGetData(input, i);
+    int64_t seconds = ts / ticks;
+    int32_t nanos = (int32_t)((ts % ticks) * nanosPerTick);
+    // Bias signed fields and store big-endian for bytewise time ordering.
+    uint64_t secKey = htobe64((uint64_t)seconds ^ (UINT64_C(1) << 63));
+    uint32_t nsKey = htonl((uint32_t)nanos ^ (UINT32_C(1) << 31));
+    memcpy(key.data, &secKey, sizeof(secKey));
+    memcpy(key.data + sizeof(secKey), &nsKey, sizeof(nsKey));
+    int32_t code = colDataSetVal(pOutput->columnData, i, (char *)&key, false);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  pOutput->numOfRows = pInput[0].numOfRows;
+  return TSDB_CODE_SUCCESS;
 }
 
 // __timestamp_scale(expr, target_precision)  -  internal scalar function
@@ -8673,6 +11993,9 @@ int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarPa
 
   int8_t srcPrec = pInputData->info.precision;
   pOutputData->info.precision = targetPrec;
+  bool checkRange = inputNum == 3 && pInput[2].numOfRows == 1 &&
+                    !colDataIsNull_s(pInput[2].columnData, 0) &&
+                    *(bool *)colDataGetData(pInput[2].columnData, 0);
 
   int64_t *in  = (int64_t *)pInputData->pData;
   int64_t *out = (int64_t *)pOutputData->pData;
@@ -8682,7 +12005,12 @@ int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarPa
       colDataSetNULL(pOutputData, i);
       continue;
     }
-    SCL_ERR_RET(convertTimePrecisionChecked(in[i], srcPrec, targetPrec, &out[i]));
+    int32_t code = convertTimePrecisionChecked(in[i], srcPrec, targetPrec,
+                                               &out[i]);
+    if (checkRange && code == TSDB_CODE_OUT_OF_RANGE) {
+      return TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE;
+    }
+    SCL_ERR_RET(code);
   }
 
   pOutput->numOfRows = pInput[0].numOfRows;

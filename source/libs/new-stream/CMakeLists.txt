@@ -49,6 +49,10 @@ target_link_libraries(
     PRIVATE os util transport qcom executor function wal index extconnector
 )
 
+# new-stream and executor are static libraries that depend on each other. CMake repeats such a cycle only twice, so
+# an object first pulled from the last new-stream (streamNotifyPersist.c) has no executor after it to resolve against.
+set_target_properties(new-stream PROPERTIES LINK_INTERFACE_MULTIPLICITY 3)
+
 if(${BUILD_TEST})
     # The unit tests reach the trigger/runner state machines through the stTriggerTest*/stRunnerTest*
     # seams declared in inc/streamTriggerTask.h and inc/streamInt.h. Define BUILD_TEST for the library

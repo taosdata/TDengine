@@ -1138,7 +1138,12 @@ static int32_t buildResult(SMqTopicObj *pTopic, int32_t *numOfRows, SMnode *pMno
         STR_TO_VARSTR(schemaJson, "NULL");
         mError("mndRetrieveTopic mndAcquireStb null stbName:%s", pTopic->stbName);
       } else {
-        schemaToJson(pStb->pColumns, pStb->numOfColumns, schemaJson);
+        // the hidden receive-time column is internal and always last: never expose it in the subscription schema
+        int32_t nSchemaCols = pStb->numOfColumns;
+        if (HAS_RECV_TIME_COL(pStb->pColumns, nSchemaCols)) {
+          nSchemaCols--;
+        }
+        schemaToJson(pStb->pColumns, nSchemaCols, schemaJson);
         mndReleaseStb(pMnode, pStb);
       }
     } else {

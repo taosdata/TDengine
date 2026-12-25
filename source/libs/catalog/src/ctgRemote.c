@@ -177,6 +177,24 @@ _return:
   CTG_RET(code);
 }
 
+/*
+ * A table-meta response may carry the optional column-range frame after its own frame. The meta
+ * decoder validates that its frame length matches the buffer exactly, so hand it only the meta
+ * frame; the trailing frame is parsed by the caller that knows the requested column.
+ */
+static int32_t ctgTableMetaFrameLen(const char* msg, int32_t msgSize) {
+  if (NULL == msg || msgSize < (int32_t)sizeof(int32_t)) {
+    return msgSize;
+  }
+  int32_t frameLen = 0;
+  memcpy(&frameLen, msg, sizeof(frameLen));
+  if (frameLen < 0 || frameLen > INT32_MAX - (int32_t)sizeof(int32_t)) {
+    return msgSize;
+  }
+  int32_t total = frameLen + (int32_t)sizeof(int32_t);
+  return total <= msgSize ? total : msgSize;
+}
+
 int32_t ctgProcessRspMsg(void* out, int32_t reqType, char* msg, int32_t msgSize, int32_t rspCode, char* target) {
   int32_t code = 0;
 
@@ -313,7 +331,7 @@ int32_t ctgProcessRspMsg(void* out, int32_t reqType, char* msg, int32_t msgSize,
         CTG_ERR_RET(rspCode);
       }
 
-      code = queryProcessMsgRsp[TMSG_INDEX(reqType)](out, msg, msgSize);
+      code = queryProcessMsgRsp[TMSG_INDEX(reqType)](out, msg, ctgTableMetaFrameLen(msg, msgSize));
       if (code) {
         qError("tb:%s, process mnode stablemeta rsp failed, error:%s", target, tstrerror(code));
         CTG_ERR_RET(code);
@@ -334,7 +352,7 @@ int32_t ctgProcessRspMsg(void* out, int32_t reqType, char* msg, int32_t msgSize,
         CTG_ERR_RET(rspCode);
       }
 
-      code = queryProcessMsgRsp[TMSG_INDEX(reqType)](out, msg, msgSize);
+      code = queryProcessMsgRsp[TMSG_INDEX(reqType)](out, msg, ctgTableMetaFrameLen(msg, msgSize));
       if (code) {
         qError("tb:%s, process vnode tablemeta rsp failed, code:%s", target, tstrerror(code));
         CTG_ERR_RET(code);
@@ -1673,6 +1691,24 @@ int32_t ctgGetTbMetaFromMnodeImpl(SCatalog* pCtg, SRequestConnInfo* pConn, const
   return TSDB_CODE_SUCCESS;
 }
 
+STableRangeReq* ctgFindTableRangeReq(const SCtgJob* pJob, const SName* pName) {
+  if (NULL == pJob || NULL == pJob->pTableRanges || NULL == pName) {
+    return NULL;
+  }
+  int32_t num = (int32_t)taosArrayGetSize(pJob->pTableRanges);
+  for (int32_t i = 0; i < num; ++i) {
+    STableRangeReq* pReq = taosArrayGet(pJob->pTableRanges, i);
+    if (NULL == pReq) {
+      continue;
+    }
+    if (pReq->name.acctId == pName->acctId && 0 == taosStrcasecmp(pReq->name.dbname, pName->dbname) &&
+        0 == taosStrcasecmp(pReq->name.tname, pName->tname)) {
+      return pReq;
+    }
+  }
+  return NULL;
+}
+
 int32_t ctgGetTbMetaFromMnode(SCatalog* pCtg, SRequestConnInfo* pConn, const SName* pTableName, STableMetaOutput* out,
                               SCtgTaskReq* tReq) {
   char dbFName[TSDB_DB_FNAME_LEN];
@@ -1734,6 +1770,42 @@ int32_t ctgGetTbMetaFromVnode(SCatalog* pCtg, SRequestConnInfo* pConn, const SNa
     if (code) {
       ctgError("tb:%s, build vnode tablemeta msg failed, code:%s", tbFName, tstrerror(code));
       CTG_ERR_RET(code);
+    }
+  }
+
+  /*
+   * The optional column-range sample travels in the same table-meta message: its own frame is
+   * appended after the meta request body. A fresh cached range skips the append.
+   */
+  if (pTask != NULL) {
+    STableRangeReq* pRangeReq = ctgFindTableRangeReq(pTask->pJob, pTableName);
+    if (NULL != pRangeReq) {
+      SCatalogColumnRange cached = {0};
+      bool needSample = catalogGetCachedColumnRange(pCtg, pTableName, pRangeReq->colName, &cached) !=
+                            TSDB_CODE_SUCCESS ||
+                        cached.expired;
+      if (needSample && !pRangeReq->sampleRequested) {
+        pRangeReq->sampleRequested = true;
+        STableColumnRangeReq rangeReq = {.version = TABLE_COLUMN_RANGE_VERSION, .flags = pRangeReq->flags};
+        tstrncpy(rangeReq.colName, pRangeReq->colName, sizeof(rangeReq.colName));
+        int32_t rangeLen = tSerializeSTableColumnRangeReq(NULL, 0, &rangeReq);
+        if (rangeLen <= 0) {
+          CTG_ERR_RET(rangeLen < 0 ? rangeLen : TSDB_CODE_CTG_INTERNAL_ERROR);
+        }
+        void* pNew = (*mallocFp)(msgLen + rangeLen);
+        if (NULL == pNew) {
+          CTG_ERR_RET(terrno);
+        }
+        memcpy(pNew, msg, msgLen);
+        int32_t n = tSerializeSTableColumnRangeReq((char*)pNew + msgLen, rangeLen, &rangeReq);
+        if (n < 0) {
+          (*freeFp)(pNew);
+          CTG_ERR_RET(n);
+        }
+        (*freeFp)(msg);
+        msg = pNew;
+        msgLen += n;
+      }
     }
   }
 

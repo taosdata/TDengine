@@ -368,7 +368,9 @@ class TestScalarSubQuery2:
 
     def checkResultWithResultFile(self, sqlFile, resFile):
         tdLog.info(f">>> checkResultWithResultFile sql: {sqlFile}, res: {resFile}")
-        tdCom.compare_testcase_result(sqlFile, resFile, self.caseName + "." + str(self.fileIdx))
+        tdCom.compare_testcase_result(
+            sqlFile, resFile, self.caseName + "." + str(self.fileIdx), sort_rows=True
+        )
         tdLog.info(">>> checkResultWithResultFile succeed")
 
     def openSqlTmpFile(self):

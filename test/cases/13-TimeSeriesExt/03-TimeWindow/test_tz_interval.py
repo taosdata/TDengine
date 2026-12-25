@@ -267,6 +267,179 @@ class _IntervalNaturalMixin:
             "EXPLAIN ANALYZE should return a non-empty plan when session timezone is set"
         )
 
+    def check_adjacent_calendar_days(self, name, edges):
+        first, change, after, stop = edges
+        stable = f"db_tz_adjacent.{name}"
+        one, two, three = stable + "_a", stable + "_b", stable + "_c"
+        tdSql.execute(f"create stable {stable} (ts timestamp, v int) "
+                      "tags (g int)")
+        tdSql.execute(f"create table {one} using {stable} tags (1)")
+        tdSql.execute(f"create table {two} using {stable} tags (2)")
+        tdSql.execute(f"create table {three} using {stable} tags (3)")
+        # In November both offsets below represent local 01:30.
+        tdSql.execute(f"insert into {one} values ({first},1) ({change - 1},2) "
+                      f"({change},4) ({change + 5400000},8) "
+                      f"({change + 9000000},16) ({after - 1},32) "
+                      f"({after},64) ({stop - 1},128)")
+        tdSql.execute(f"insert into {two} values ({first},3) ({change},5) "
+                      f"({after},7)")
+        tdSql.execute(f"insert into {three} values ({first},11) "
+                      f"({change},13) ({after},17)")
+
+        tdSql.query(f"select count(*) from {stable} interval(1d)")
+        tdSql.checkRows(3)
+        assert sorted(row[0] for row in tdSql.queryResult) == [4, 4, 6]
+
+        bounds = "cast(_wstart as bigint), cast(_wend as bigint)"
+        fields = f"{bounds}, count(*), sum(v)"
+        tdSql.query(f"select {fields} from {stable} interval(1d) "
+                    "order by _wstart")
+        expected = [(first, change, 4, 17), (change, after, 6, 78),
+                    (after, stop, 4, 216)]
+        assert list(map(tuple, tdSql.queryResult)) == expected
+
+        # The days immediately outside this fixture are each 24 hours.
+        day = 86400000
+        tdSql.query(f"select {fields} from {stable} "
+                    "interval(3d) sliding(1d) order by _wstart")
+        assert list(map(tuple, tdSql.queryResult)) == [
+            (first - 2 * day, change, 4, 17),
+            (first - day, after, 10, 95),
+            (first, stop, 14, 311),
+            (change, stop + day, 10, 294),
+            (after, stop + 2 * day, 4, 216),
+        ]
+
+        tdSql.query(f"select g, {fields} from {stable} partition by g "
+                    "interval(1d)")
+        assert sorted(map(tuple, tdSql.queryResult)) == [
+            (1, first, change, 2, 3),
+            (1, change, after, 4, 60),
+            (1, after, stop, 2, 192),
+            (2, first, change, 1, 3),
+            (2, change, after, 1, 5),
+            (2, after, stop, 1, 7),
+            (3, first, change, 1, 11),
+            (3, change, after, 1, 13),
+            (3, after, stop, 1, 17),
+        ]
+
+        tdSql.query(f"select {bounds}, sum(v) from {two} "
+                    f"where ts >= {first} and ts < {stop} and v = 3 "
+                    "interval(1d) fill(prev) order by _wstart")
+        tdSql.checkRows(3)
+        for i in range(3):
+            tdSql.checkData(i, 0, edges[i])
+            tdSql.checkData(i, 1, edges[i + 1])
+            tdSql.checkData(i, 2, 3)
+
+    def check_shanghai_gap(self):
+        tdSql.execute("SET TIMEZONE 'Asia/Shanghai'")
+        table = "db_tz_adjacent.sh_gap"
+        tdSql.execute(f"create table {table} (ts timestamp, v int)")
+        # Shanghai midnights on May 3-6, 1986. Skip the 23-hour day.
+        first, change = 515433600000, 515520000000
+        after, stop = 515602800000, 515689200000
+        noon = 12 * 3600000
+        tdSql.execute(f"insert into {table} values ({first + noon},3) "
+                      f"({after + noon},5) ({stop - 1},6)")
+        tdSql.query("select cast(_wstart as bigint), cast(_wend as bigint), "
+                    f"count(*), sum(v) from {table} interval(1d) "
+                    "order by _wstart")
+        tdSql.checkRows(2)
+        expected = [(first, change, 1, 3), (after, stop, 2, 11)]
+        for i, row in enumerate(expected):
+            for j, value in enumerate(row):
+                tdSql.checkData(i, j, value)
+
+    def check_historical_day_windows(self):
+        day = 86400000
+        fields = "cast(_wstart as bigint), cast(_wend as bigint)"
+        tdSql.execute("SET TIMEZONE 'America/New_York'")
+        table = "db_tz_adjacent.ny_overlap"
+        tdSql.execute(f"create table {table} (ts timestamp, v int)")
+        # Last millisecond of April 25, 1958 in New York.
+        apr25 = -368823600000
+        tdSql.execute(f"insert into {table} values ({apr25 + day - 1},1)")
+        tdSql.query(f"select {fields}, count(*) from {table} "
+                    "interval(3d) sliding(1d) order by _wstart")
+        tdSql.checkRows(3)
+        # April 27 was a 23-hour day.
+        ends = (apr25 + day, apr25 + 2 * day, apr25 + 3 * day - 3600000)
+        for i, end in enumerate(ends):
+            tdSql.checkData(i, 0, apr25 + (i - 2) * day)
+            tdSql.checkData(i, 1, end)
+            tdSql.checkData(i, 2, 1)
+
+        tdSql.execute("SET TIMEZONE 'Asia/Kathmandu'")
+        table = "db_tz_adjacent.midnight_gap"
+        tdSql.execute(f"create table {table} (ts timestamp, v int)")
+        # January 1, 1986 began at 00:15. January 2 began at 00:00.
+        jan1 = 504901800000
+        jan2 = jan1 + day - 900000
+        edges = (jan1 - day, jan1, jan2, jan2 + day)
+        tdSql.execute(f"insert into {table} values ({edges[0]},3)")
+        for order in ("asc", "desc"):
+            tdSql.query(f"select {fields}, sum(v) from {table} "
+                        f"where ts >= {edges[0]} and ts < {edges[-1]} "
+                        f"interval(1d) fill(prev) order by _wstart {order}")
+            tdSql.checkRows(3)
+            for i in range(3):
+                j = i if order == "asc" else 2 - i
+                tdSql.checkData(i, 0, edges[j])
+                tdSql.checkData(i, 1, edges[j + 1])
+                tdSql.checkData(i, 2, 3)
+
+    def do_adjacent_calendar_days(self):
+        current = tdSql.getFirstValue("select timezone()")
+        original = _config_timezone_name(current)
+        tdSql.execute("drop database if exists db_tz_adjacent")
+        tdSql.execute("create database db_tz_adjacent vgroups 1 "
+                      "keep 36500 precision 'ms'")
+        try:
+            tdSql.execute("SET TIMEZONE 'America/New_York'")
+            # New York midnights in UTC milliseconds, March 8-11 and Nov 1-4.
+            spring = (1741410000000, 1741496400000, 1741579200000,
+                      1741665600000)
+            autumn = (1761969600000, 1762056000000, 1762146000000,
+                      1762232400000)
+            self.check_adjacent_calendar_days("spring", spring)
+            self.check_adjacent_calendar_days("autumn", autumn)
+            self.check_shanghai_gap()
+            self.check_historical_day_windows()
+        finally:
+            tdSql.execute(f"SET TIMEZONE '{original}'")
+            tdSql.execute("drop database if exists db_tz_adjacent")
+        print("Adjacent calendar days across DST ................ [ passed ]")
+
+    def test_adjacent_calendar_days(self):
+        """Calendar windows stay aligned across time zone transitions
+
+        1. Check daily counts and boundaries across three child tables.
+        2. Verify every three-day window sliding by one local day.
+        3. Keep tag groups separate and include both repeated local times.
+        4. Verify filled windows advance to the next local midnight.
+        5. Keep the last tick in the same day after a gap in Shanghai.
+        6. Include the earliest overlapping window before the Unix epoch.
+        7. Fill past a missing midnight in both output orders.
+
+        Catalog:
+            - Function:timezone
+
+        Since: v3.5.0.0
+
+        Labels: timezone,ci,integration
+
+        Jira: TD-26148
+
+        History:
+            - 2026-12-16 Tony Zhang Added daily window boundary checks
+            - 2026-12-17 Tony Zhang Checked overlapping calendar windows
+            - 2026-12-18 Tony Zhang Covered a missing DST day in Shanghai
+            - 2026-12-18 Tony Zhang Checked overlap and midnight gaps
+        """
+        self.do_adjacent_calendar_days()
+
     def test_interval_natural(self):
         """summary: INTERVAL with natural units (n/d/y/q), DST no-drift, SLIDING.
 

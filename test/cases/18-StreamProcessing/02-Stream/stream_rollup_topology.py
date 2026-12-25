@@ -24,6 +24,10 @@ class TestStreamRollupTopology:
         tdLog.debug(f"start to execute {__file__}")
         tdStream.ensureSnode()
 
+    def setup_method(self):
+        tdStream.dropAllStreamsAndDbs()
+        tdStream.ensureSnode()
+
     def prepare_topology_data(self):
         tdSql.executes(
             [

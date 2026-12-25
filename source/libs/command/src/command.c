@@ -1416,6 +1416,14 @@ static int32_t appendTableOptions(char* buf, int32_t bufSize, int32_t* len, SDbC
 
   if (TSDB_SUPER_TABLE == pCfg->tableType) {
     APPEND_OPTION(" SECURE_DELETE %d", pCfg->secureDelete);
+    // super table level RECORD_RECV_TIME is always emitted: 0 off, 1 on
+    if (!pCfg->virtualStb) {
+      APPEND_OPTION(" RECORD_RECV_TIME %d", (int32_t)pCfg->recordRecvTime);
+    }
+  } else if (TSDB_NORMAL_TABLE == pCfg->tableType && pCfg->recordRecvTime == RECV_TIME_ON) {
+    // the vnode does not store the table level value of a normal table, it only reports whether the hidden column
+    // exists (RECV_TIME_ON), so emit the option only when it is on to keep the output replayable
+    APPEND_OPTION(" RECORD_RECV_TIME 1");
   }
 #undef APPEND_OPTION
   return TSDB_CODE_SUCCESS;
@@ -2455,6 +2463,18 @@ static void extCapOperatorToText(EOperatorType opType, char* buf, int32_t bufLen
       break;
     case OP_TYPE_BIT_OR:
       name = "BIT_OR";
+      break;
+    case OP_TYPE_BIT_XOR:
+      name = "BIT_XOR";
+      break;
+    case OP_TYPE_BIT_LSHIFT:
+      name = "BIT_LSHIFT";
+      break;
+    case OP_TYPE_BIT_RSHIFT:
+      name = "BIT_RSHIFT";
+      break;
+    case OP_TYPE_BIT_NOT:
+      name = "BIT_NOT";
       break;
     case OP_TYPE_GREATER_THAN:
       name = "GREATER_THAN";

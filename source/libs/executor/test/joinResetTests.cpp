@@ -239,6 +239,26 @@ SOperatorInfo* makeJoin(const JoinSpec& spec, SOperatorInfo* left,
     auto* node = makeNode<SSortMergeJoinPhysiNode>(
         QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN);
     fillJoin(node, spec, children, id);
+    for (const auto* child : children) {
+      auto* input = makeNode<SPhysiNode>(
+          QUERY_NODE_PHYSICAL_PLAN_ROWSET_SOURCE);
+      EXPECT_EQ(nodesListMakeStrictAppend(&node->node.pChildren,
+                                          reinterpret_cast<SNode*>(input)),
+                TSDB_CODE_SUCCESS);
+      auto* desc = makeNode<SDataBlockDescNode>(QUERY_NODE_DATABLOCK_DESC);
+      input->pOutputDataBlockDesc = desc;
+      desc->dataBlockId = child->resultDataBlockId;
+      for (int slot = 0; slot < 2; ++slot) {
+        auto* output = makeNode<SSlotDescNode>(QUERY_NODE_SLOT_DESC);
+        output->slotId = slot;
+        output->dataType.type = slot == 0 ? TSDB_DATA_TYPE_TIMESTAMP :
+                                           TSDB_DATA_TYPE_BIGINT;
+        output->dataType.bytes = sizeof(int64_t);
+        EXPECT_EQ(nodesListMakeStrictAppend(&desc->pSlots,
+                                            reinterpret_cast<SNode*>(output)),
+                  TSDB_CODE_SUCCESS);
+      }
+    }
     node->node.inputTsOrder = spec.order;
     node->asofOpType = spec.comparison;
     if (spec.subtype == JOIN_STYPE_ASOF || spec.subtype == JOIN_STYPE_WIN) {
@@ -263,6 +283,71 @@ SOperatorInfo* makeJoin(const JoinSpec& spec, SOperatorInfo* left,
     nodesDestroyNode(physical);
   }
   return op;
+}
+
+SOperatorInfo* makeMergeCountJoin(const JoinSpec& spec, SOperatorInfo* left,
+                                  SOperatorInfo* right, int id, SExecTaskInfo* task,
+                                  bool withPostFilter) {
+  auto* node = makeNode<SSortMergeJoinPhysiNode>(
+      QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN);
+  SOperatorInfo* children[] = {left, right};
+  fillJoin(node, spec, children, id);
+  auto* desc = reinterpret_cast<SDataBlockDescNode*>(
+      node->node.pOutputDataBlockDesc);
+  EXPECT_NE(desc, nullptr);
+  int16_t countSlot = static_cast<int16_t>(LIST_LENGTH(desc->pSlots));
+  auto* countDesc = makeNode<SSlotDescNode>(QUERY_NODE_SLOT_DESC);
+  countDesc->slotId = countSlot;
+  countDesc->dataType.type = TSDB_DATA_TYPE_BIGINT;
+  countDesc->dataType.bytes = sizeof(int64_t);
+  countDesc->output = true;
+  EXPECT_EQ(nodesListMakeStrictAppend(&desc->pSlots,
+                                      reinterpret_cast<SNode*>(countDesc)),
+            TSDB_CODE_SUCCESS);
+  desc->totalRowSize += sizeof(int64_t);
+  desc->outputRowSize += sizeof(int64_t);
+  for (const auto* child : children) {
+    auto* input = makeNode<SPhysiNode>(QUERY_NODE_PHYSICAL_PLAN_ROWSET_SOURCE);
+    EXPECT_EQ(nodesListMakeStrictAppend(&node->node.pChildren,
+                                        reinterpret_cast<SNode*>(input)),
+              TSDB_CODE_SUCCESS);
+    auto* inputDesc = makeNode<SDataBlockDescNode>(QUERY_NODE_DATABLOCK_DESC);
+    input->pOutputDataBlockDesc = inputDesc;
+    inputDesc->dataBlockId = child->resultDataBlockId;
+    for (int slot = 0; slot < 2; ++slot) {
+      auto* output = makeNode<SSlotDescNode>(QUERY_NODE_SLOT_DESC);
+      output->slotId = slot;
+      output->dataType.type = slot == 0 ? TSDB_DATA_TYPE_TIMESTAMP :
+                                         TSDB_DATA_TYPE_BIGINT;
+      output->dataType.bytes = sizeof(int64_t);
+      EXPECT_EQ(nodesListMakeStrictAppend(&inputDesc->pSlots,
+                                          reinterpret_cast<SNode*>(output)),
+                TSDB_CODE_SUCCESS);
+    }
+  }
+  node->countOnly = true;
+  node->countSlotId = countSlot;
+  node->node.inputTsOrder = spec.order;
+  node->asofOpType = spec.comparison;
+  if (withPostFilter) {
+    // Force the non-countRowOnly path: the post filter is evaluated on materialized rows.
+    auto* op = makeNode<SOperatorNode>(QUERY_NODE_OPERATOR);
+    op->opType = OP_TYPE_IS_NOT_NULL;
+    op->node.resType.type = TSDB_DATA_TYPE_BOOL;
+    op->node.resType.bytes = sizeof(bool);
+    op->pLeft = reinterpret_cast<SNode*>(column(id, 0));
+    node->node.pConditions = reinterpret_cast<SNode*>(op);
+  }
+  SOperatorInfo* join = nullptr;
+  int32_t code = createMergeJoinOperatorInfo(children, 2, node, task, &join);
+  EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+  if (join) {
+    join->resultDataBlockId = id;
+    join->pPhyNode = reinterpret_cast<SNode*>(node);
+  } else {
+    nodesDestroyNode(reinterpret_cast<SNode*>(node));
+  }
+  return join;
 }
 
 void collectPlans(SOperatorInfo* op, std::vector<SNode*>* plans) {
@@ -383,11 +468,15 @@ struct Tree {
   SOperatorInfo* right;
   JoinSpec spec;
 
-  explicit Tree(const JoinSpec& config) : spec(config) {
+  explicit Tree(const JoinSpec& config, bool mergeCountOnly = false,
+                bool withPostFilter = false) : spec(config) {
     task.id.str = const_cast<char*>("joinResetTest");
     left = makeSource(7, &task);
     right = makeSource(8, &task);
-    task.pRoot = makeJoin(spec, left, right, 9, &task);
+    task.pRoot = mergeCountOnly
+                     ? makeMergeCountJoin(spec, left, right, 9, &task,
+                                          withPostFilter)
+                     : makeJoin(spec, left, right, 9, &task);
   }
   ~Tree() {
     if (!task.pRoot) return;
@@ -714,6 +803,72 @@ TEST(JoinReset, TemporalDirectionLimitsAndExhaustionMatchFreshTrees) {
           }
         }
       }
+    }
+  }
+}
+
+int64_t mergeCountOracle(const Rows& left, const Rows& right) {
+  int64_t count = 0;
+  for (const auto& l : left) {
+    for (const auto& r : right) {
+      if (l.ts == r.ts) ++count;
+    }
+  }
+  return count;
+}
+
+int64_t drainCountOnly(SOperatorInfo* op, int countSlot) {
+  int64_t count = -1;
+  int blocks = 0;
+  for (int i = 0; i < 100; ++i) {
+    SSDataBlock* block = nullptr;
+    int32_t code = nextBlock(op, &block);
+    EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+    if (!block) break;
+    ++blocks;
+    EXPECT_EQ(1, block->info.rows);
+    auto* col = static_cast<SColumnInfoData*>(
+        taosArrayGet(block->pDataBlock, countSlot));
+    if (col == nullptr) return -1;
+    EXPECT_FALSE(colDataIsNull_s(col, 0));
+    count = *reinterpret_cast<const int64_t*>(colDataGetData(col, 0));
+  }
+  EXPECT_EQ(1, blocks);
+  return count;
+}
+
+TEST(JoinReset, CountOnlyMergeReusesFinalBlockAcrossRounds) {
+  for (bool withPostFilter : {false, true}) {
+    SCOPED_TRACE(withPostFilter);
+    JoinSpec spec(Algorithm::Merge, JOIN_TYPE_INNER, JOIN_STYPE_NONE);
+    // fillJoin creates four output slots; the count slot is appended after them.
+    constexpr int countSlot = 4;
+    Tree reused(spec, true, withPostFilter);
+    ASSERT_NE(reused.task.pRoot, nullptr);
+    for (int run = 0; run < 4; ++run) {
+      reused.reset();
+      Rows left;
+      Rows right;
+      if (run == 0) {
+        left = {{1, 10}, {1, 11}, {2, 20, true}, {4, 40}};
+        right = {{1, 100}, {3, 300}, {4, 400}};
+      } else if (run == 1) {
+        left = {{2, 22}, {2, 23}};
+        right = {{2, 200}, {2, 201}, {2, 202}};
+      } else if (run == 2) {
+        left = {{7, 70}};
+        right = {{8, 80}};
+      } else {
+        left.clear();
+        right = {{5, 500}};
+      }
+      reused.input(left, right, 1);
+      int64_t expected = mergeCountOracle(left, right);
+      EXPECT_EQ(expected, drainCountOnly(reused.task.pRoot, countSlot));
+      // A second drain on the same operator must also terminate cleanly.
+      SSDataBlock* extra = nullptr;
+      EXPECT_EQ(TSDB_CODE_SUCCESS, nextBlock(reused.task.pRoot, &extra));
+      EXPECT_EQ(nullptr, extra);
     }
   }
 }

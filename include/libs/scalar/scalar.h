@@ -112,6 +112,17 @@ pDst need to freed in caller
 */
 int32_t scalarCalculate(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, SScalarExtraInfo* pExtra);
 int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, int32_t rowStartIdx, int32_t rowEndIdx, SScalarExtraInfo* pExtra);
+int32_t scalarCalculateDirectColumn(SNode *pNode, SSDataBlock *pSrcBlock, SColumnInfoData *pDst, int32_t numRows,
+                                    bool *pHandled);
+typedef struct SScalarDirectCastDesc {
+  bool    valid;
+  int16_t srcSlot;
+  int8_t  srcType;
+  int32_t opType;
+  bool    colOnLeft;
+  double  constVal;
+} SScalarDirectCastDesc;
+bool    scalarDirectCompileCast(SNode *pNode, SScalarDirectCastDesc *pDesc);
 int32_t sclCreateColumnInfoData(SDataType *pType, int32_t numOfRows, SScalarParam *pParam);
 void    sclFreeParam(SScalarParam* param);
 int32_t scalarAssignPlaceHolderRes(SColumnInfoData* pResColData, int64_t offset, int64_t rows, int16_t funcId, const void* pExtraParams, SNode* pParamNode);
@@ -128,19 +139,39 @@ int32_t  vectorConvertSingleColImpl(const SScalarParam *pIn, SScalarParam *pOut,
                                     int32_t numOfRows);
 int32_t  vectorConvertSingleCol(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
                                 int32_t startIndex, int32_t numOfRows);
+int32_t  vectorConvertSingleColWithPrec(SScalarParam *input, SScalarParam *output, int32_t type, STypeMod typeMod,
+                                        uint8_t tsPrecision, int32_t startIndex, int32_t numOfRows);
 STypeMod getConvertTypeMod(int32_t type, const SColumnInfo *pCol1, SScalarParam *param2);
 int32_t  scalarBuildRemoteListHash(char* idStr, SRemoteValueListNode* pRemote, SColumnInfoData* pCol, int64_t rows);
 
 /* Math functions */
 int32_t absFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t bitCountFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// OCT(N) is CONV(N,10,8); a positive from_base makes CONV treat N as an unsigned
+// 64-bit value, so the widest possible result is UINT64_MAX rendered in octal,
+// which is 22 digits. builtins.c sizes the VARCHAR result with this constant and
+// sclfunc.c bounds snprintf with it, so it must live in one shared header.
+#define OCT_MAX_DIGITS 22
+int32_t octFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// CONV(N,from_base,to_base) renders at most 64 binary digits plus an optional
+// '-' sign when to_base is negative, so the widest VARCHAR content is 65 bytes.
+// builtins.c sizes the result column from CONV_MAX_OUTPUT_LEN and sclfunc.c
+// allocates and bounds the reusable output buffer from the same constants;
+// keep them in one shared header so the two limits cannot drift apart (same
+// convention as OCT_MAX_DIGITS above).
+#define CONV_MAX_DIGITS 64
+#define CONV_MAX_OUTPUT_LEN (CONV_MAX_DIGITS + 1)
+int32_t convFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t logFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t log2Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t log10Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t powFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t sqrtFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 
 int32_t sinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t cosFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t tanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t cotFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t asinFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t acosFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t atanFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
@@ -168,8 +199,14 @@ int32_t leastFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOut
 int32_t lengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t charLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t bitLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// BIN(N) prints a 64-bit pattern, so the widest result is 64 binary digits.
+// builtins.c sizes the VARCHAR result with this constant and sclfunc.c sizes
+// the output buffer with it, so it must be shared through this header.
+#define BIN_MAX_DIGITS 64
+int32_t binFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatWsFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t exportSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t lowerFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t upperFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t ltrimFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
@@ -192,14 +229,32 @@ int32_t strcmpFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOu
 int32_t trimFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t replaceFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t repeatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t spaceFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t reverseFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t quoteFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t rpadFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t lpadFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t locateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t leftFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t rightFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t instrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t insertFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t fieldFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t eltFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t substrIdxFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t base64Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t base64FunctionFrom(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t hexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t unhexFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t crc32Function(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t findInSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t likeInSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t regexpInSetFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t regexpExtractFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t regexpLikeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t regexpSubstrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t regexpInstrFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t regexpReplaceFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 
 // Maximum capture-group index accepted by regexp_extract()  -  shared between
 // translate-time validation (builtins.c) and runtime validation (sclfunc.c).
@@ -228,7 +283,17 @@ int32_t dayofweekFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *
 int32_t weekFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t weekofyearFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t dateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t timeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t mysqlTimeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t mysqlPeriodAddFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t mysqlPeriodDiffFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t formatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// Locale names longer than this (including the terminating NUL) are rejected
+// at translate time and at runtime. Keep the two checks on the same limit.
+#define FORMAT_LOCALE_BUF 64
+// Longest FORMAT result content. Schema bytes add VARSTR_HEADER_SIZE on top.
+#define FORMAT_OUT_CONTENT 511
+bool    formatLocaleSupported(const char *locale);
 int32_t sysdateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 
 bool getTimePseudoFuncEnv(struct SFunctionNode *pFunc, SFuncExecEnv *pEnv);
@@ -280,9 +345,15 @@ int32_t streamPseudoScalarFunction(SScalarParam *pInput, int32_t inputNum, SScal
 
 int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *pStRtFuncInfo, STimeWindow *pWinRange,
                                    bool *winRangeValid, int32_t type);
+// Inclusive reader range for the first, last or both bounds of a batch.
+int32_t streamCalcReaderWinTimeRange(STimeRangeNode *node, void *runtime,
+                                      STimeWindow *window, bool *valid,
+                                      int32_t type);
 int32_t streamCalcClosedWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window);
 int32_t scalarCalculateExtWinsTimeRange(STimeRangeNode *pNode, const void *pExtraParam, SExtWinTimeWindow *pWins);
 
+int32_t timestampJoinKeyFunction(SScalarParam *pInput, int32_t inputNum,
+                               SScalarParam *pOutput);
 int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 
 extern threadlocal SScalarExtraInfo gTaskScalarExtra;

@@ -108,7 +108,7 @@ The connection-level setting takes precedence over the client-global setting. Wh
 
 ### VARBINARY
 
-`VARBINARY` stores variable-length binary data. It can be written via SQL or schemaless (convert to a string starting with `\x`), or bound directly as binary via `STMT`. Query display returns hexadecimal starting with `\x`.
+`VARBINARY` stores variable-length binary data. SQL writes accept binary or hexadecimal literals and strings starting with `\x`. Schemaless writes use strings starting with `\x`, and `STMT` can bind binary data directly. In `taos`, query results are displayed as hexadecimal prefixed with `\x`.
 
 ### GEOMETRY
 
@@ -136,14 +136,14 @@ When querying `DECIMAL` expressions, if an intermediate result exceeds the curre
 
 ## Large Object Type BLOB
 
-`BLOB` stores larger binary data, maximum length 16,777,212 bytes (16 MB minus the 4-byte length prefix). Write via SQL or `STMT2`, or as a string starting with `\x`.
+`BLOB` stores larger binary data. The maximum field size is 16 MiB, including a 4-byte length header, leaving a maximum payload of 16,777,212 bytes. SQL writes accept binary or hexadecimal literals and strings starting with `\x`; `STMT2` can bind binary data.
 
 When queried via the shell, `BLOB` is shown as a hexadecimal string starting with `\x`.
 
 Limits:
 
 - `BLOB` is allowed only in ordinary data columns, and at most one `BLOB` column.
-- Conditional filtering on `BLOB` columns is not supported.
+- Filtering on `BLOB` columns is not supported.
 
 Other limits:
 
@@ -256,5 +256,10 @@ TDengine supports the following constant forms.
 - Timestamp literals: e.g. `TIMESTAMP '2017-08-12 18:25:58.128'`, type `TIMESTAMP`. The string must match `YYYY-MM-DD HH24:MI:SS.MS`; resolution follows the current database.
 - Boolean literals: `TRUE` or `FALSE`, type `BOOL`.
 - Null literals: empty string, tab, space, or `NULL`; usable for any type.
+- Binary and hexadecimal literals: `b'101'`, `0b101`, `X'01AF'`, and `0x1AF`. Their default type is `VARBINARY`, containing the raw bytes. Uppercase introducers and prefixes are also accepted. `b'...'` contains only `0` and `1` and is left-padded to a whole byte. `X'...'` requires an even number of hexadecimal digits; an odd number after `0x` is left-padded with zero. `b''` and `X''` are zero-length values, but `0b` and `0x` require digits.
 
 Numeric types in SQL are judged as integer or floating-point by decimal point or scientific notation. Watch for overflow: `9999999999999999999` overflows the long-integer upper bound, while `9999999999999999999.0` is a valid floating-point number.
+
+In numeric contexts such as arithmetic, bitwise operations, and numeric comparisons, binary and hexadecimal literals are interpreted as big-endian unsigned integers. For example, `0x1AF + 0` is 431. Comparisons with character or binary values use bytes: `VARCHAR` uses its original bytes and `NCHAR` uses UCS-4LE bytes. An explicit `CAST` to `VARCHAR` or `NCHAR` uses the target character type's comparison semantics.
+
+Writing these literals to character columns or tags writes their raw bytes rather than their textual spelling; the byte sequence must be valid in the connection charset.

@@ -243,6 +243,7 @@ typedef struct SResolveWorkItem {
   col_id_t originCid;
   int8_t   kind;
   int8_t   refType;
+  int8_t   hostPrecision;
   char     refSourceName[TSDB_EXT_SOURCE_NAME_LEN];
   char     refSchemaName[TSDB_EXT_SOURCE_SCHEMA_LEN];
   char     refDbName   [TSDB_DB_NAME_LEN];

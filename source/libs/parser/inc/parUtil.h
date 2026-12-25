@@ -104,6 +104,8 @@ typedef struct SInsertTablesMetaReq {
 typedef struct SParseStreamInfo {
   int64_t          placeHolderBitmap;
   bool             calcClause;
+  bool             hasEventTime;
+  uint8_t          triggerPrecision;
   bool             triggerClause;
   bool             outTableClause;
   bool             extLeftEq; // used for external window, true means include left border
@@ -121,6 +123,14 @@ typedef struct SParseStreamInfo {
 
 int32_t generateSyntaxErrMsg(SMsgBuf* pBuf, int32_t errCode, ...);
 int32_t generateSyntaxErrMsgExt(SMsgBuf* pBuf, int32_t errCode, const char* pFormat, ...);
+int32_t validateWindowJoinOffset(const SWindowOffsetNode* pOffset,
+                                 uint8_t precision, bool precisionResolved,
+                                 SMsgBuf* pMsgBuf);
+int32_t createTimestampScaleNode(SNode* pExpr, int8_t precision,
+                                 SNode** ppOut);
+int32_t createTimestampJoinKey(SNode** ppKey);
+int32_t translateWindowJoinOffset(SWindowOffsetNode* pOffset, uint8_t precision,
+                                  SMsgBuf* pMsgBuf);
 int32_t buildInvalidOperationMsg(SMsgBuf* pMsgBuf, const char* msg);
 int32_t buildInvalidOperationMsgExt(SMsgBuf* pBuf, const char* pFormat, ...);
 int32_t buildSyntaxErrMsg(SMsgBuf* pBuf, const char* additionalInfo, const char* sourceStr);
@@ -151,10 +161,21 @@ SExtSourceInfo* extSourceInfoDup(const SExtSourceInfo* pInfo);
 int32_t getTableTypeFromTableNode(SNode *pTable);
 
 int32_t trimString(const char* src, int32_t len, char* dst, int32_t dlen);
+/*
+ * Decode a complete binary or hexadecimal SQL literal from a length-bounded buffer.
+ * On success, the caller owns *ppBytes (also non-NULL for an empty literal) and
+ * must free it with taosMemoryFree. On failure, both outputs are reset when
+ * their pointers are valid. The input and both output pointers are required.
+ */
+int32_t decodeBinaryLiteral(const char* pLiteral, uint32_t literalLen, uint8_t** ppBytes, uint32_t* pByteLen);
+// Decode as a big-endian unsigned integer, ignoring leading zero bytes.
+// On failure, *pValue is reset when pValue is non-NULL.
+int32_t binaryLiteralToUInt64(const char* pLiteral, uint32_t literalLen, uint64_t* pValue);
 int32_t getVnodeSysTableTargetName(int32_t acctId, const char* pCurrDb, SNode* pWhere, SName* pName);
 int32_t checkAndTrimValue(SToken* pToken, char* tmpTokenBuf, SMsgBuf* pMsgBuf, int8_t type);
+int32_t checkFileValueToken(const SToken* pToken, SMsgBuf* pMsgBuf);
 int32_t parseTagValue(SMsgBuf* pMsgBuf, const char** pSql, uint8_t precision, SSchema* pTagSchema, SToken* pToken,
-                      SArray* pTagName, SArray* pTagVals, STag** pTag, timezone_t tz, void *charsetCxt);
+                      SArray* pTagName, SArray* pTagVals, STag** pTag, timezone_t tz, void *charsetCxt, bool fromFile);
 int32_t parseTbnameToken(SMsgBuf* pMsgBuf, char* tname, SToken* pToken, bool* pFoundCtbName);
 
 int32_t buildCatalogReq(SParseMetaCache* pMetaCache, SCatalogReq* pCatalogReq);
@@ -219,7 +240,6 @@ int32_t getTsmaFromCache(SParseMetaCache* pMetaCache, const SName* pTsmaName, ST
  * @retval val range between [INT64_MIN, INT64_MAX]
  */
 int64_t int64SafeSub(int64_t a, int64_t b);
-STypeMod calcTypeMod(const SDataType* pType);
 
 static inline SDataType getProjectionResultType(SDataType type) {
   if (type.type == TSDB_DATA_TYPE_NULL) {

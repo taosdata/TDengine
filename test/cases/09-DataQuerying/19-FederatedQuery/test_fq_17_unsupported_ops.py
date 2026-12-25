@@ -838,12 +838,8 @@ class TestFq17UnsupportedOps(FederatedQueryVersionedMixin):
         INSERT whose written table is the Oracle source are all rejected with
         a concrete engine code, and ordinary local DDL/DML keeps working.
 
-        The Oracle TS lists ``INSERT INTO <local> SELECT ... FROM <oracle>``
-        as a supported direction.  The write guard fires only when the *written*
-        table resolves to an external source, and the read-remote/write-local
-        ETL direction is the supported shape for every provider (test_fq_04's
-        ins-* cases assert it positively).  That direction is therefore
-        asserted with exact rows here as well.
+        Verify that Oracle rows can populate a local table whose primary
+        timestamp has the same precision as the projected timestamp.
 
         Catalog: - Query:FederatedLocal
 
@@ -857,7 +853,8 @@ class TestFq17UnsupportedOps(FederatedQueryVersionedMixin):
         sink = f"{db}.fq17_uo04_local"
 
         tdSql.execute(f"DROP DATABASE IF EXISTS {db}")
-        tdSql.execute(f"CREATE DATABASE {db}")
+        # Oracle exposes this TIMESTAMP(3) to SELECT in microseconds.
+        tdSql.execute(f"CREATE DATABASE {db} PRECISION 'us'")
         tdSql.execute(f"USE {db}")
         try:
             tdSql.execute(f"DROP TABLE IF EXISTS {sink}")
@@ -883,7 +880,9 @@ class TestFq17UnsupportedOps(FederatedQueryVersionedMixin):
             tdSql.checkData(2, 1, 300.0)
 
             # Local tables are unaffected by the rejections above.
-            tdSql.execute(f"INSERT INTO {sink} VALUES (1704067800000, 9, 900.0)")
+            tdSql.execute(
+                f"INSERT INTO {sink} VALUES (1704067800000000, 9, 900.0)"
+            )
             tdSql.query(f"SELECT id FROM {sink} WHERE id = 9")
             tdSql.checkRows(1)
             tdSql.checkData(0, 0, 9)

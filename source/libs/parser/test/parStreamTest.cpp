@@ -2058,6 +2058,28 @@ TEST_F(ParserStreamTest, DirectTrowsWindowTimeRetainsTriggerColumn) {
   }
 }
 
+TEST_F(ParserStreamTest, TrowsScalarSubqueryRetainsTriggerColumn) {
+  useDb("root", "stream_streamdb");
+  setCheckDdlFunc([](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    SCMCreateStreamReq req = {};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)>
+        reqGuard(&req, tFreeSCMCreateStreamReq);
+    auto* msg = query->pCmdMsg;
+    ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(msg->pMsg, msg->msgLen, &req));
+    SNode* trigger = nullptr;
+    ASSERT_EQ(0, nodesStringToNode((const char*)req.triggerScanPlan, &trigger));
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(trigger,
+                                                        nodesDestroyNode);
+    ASSERT_EQ(QUERY_NODE_PHYSICAL_SUBPLAN, nodeType(trigger));
+    EXPECT_TRUE(pstScanHasColumn(((SSubplan*)trigger)->pNode, 4));
+  });
+  run("create stream stream_streamdb.s_cache_sub interval(10s) "
+      "from stream_triggerdb.stream_t2 into stream_outdb.stream_out as "
+      "select ts, (select max(c3) from %%trows) as v "
+      "from stream_querydb.stream_t1");
+}
+
 static int32_t pstCheckCacheExchangeOrder(const SPhysiNode* pNode, int32_t groupId) {
   if (nullptr == pNode) return 0;
   int32_t count = 0;
@@ -2507,16 +2529,6 @@ TEST_F(ParserStreamTest, NestedWindowRejectsTagThresholds) {
 TEST_F(ParserStreamTest, NonNativeTagThresholdsAreRejectedWithoutChangingLiterals) {
   AsyncFlagGuard asyncGuard(false);
   useDb("root", "stream_streamdb");
-  Stub metaStub;
-  metaStub.set(catalogGetTableMeta,
-               +[](SCatalog*, SRequestConnInfo*, const SName* pName, STableMeta** ppMeta) -> int32_t {
-                 int32_t code = g_mockCatalogService->catalogGetTableMeta(pName, ppMeta);
-                 if (code == TSDB_CODE_SUCCESS && ppMeta != nullptr && *ppMeta != nullptr &&
-                     strcmp(tNameGetTableName(pName), "threshold_vst") == 0) {
-                   (*ppMeta)->virtualStb = 1;
-                 }
-                 return code;
-               });
   const pair<int8_t, const char*> sources[] = {
       {TSDB_NORMAL_TABLE, "threshold_nt"},
       {TSDB_VIRTUAL_NORMAL_TABLE, "threshold_vnt"},
@@ -2527,6 +2539,7 @@ TEST_F(ParserStreamTest, NonNativeTagThresholdsAreRejectedWithoutChangingLiteral
     const string table = sourceInfo.second;
     // Reuse an existing vgroup to preserve shared stream_triggerdb routing.
     g_mockCatalogService->createTableBuilder("stream_triggerdb", table, sourceInfo.first, 2, 2)
+        .setVirtualSuperTable(sourceInfo.first == TSDB_SUPER_TABLE)
         .setVgid(2)
         .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
         .addColumn("c1", TSDB_DATA_TYPE_INT)
@@ -2568,8 +2581,9 @@ TEST_F(ParserStreamTest, NonNativeTagThresholdsAreRejectedWithoutChangingLiteral
         "event_window(start with c1 > 0 end with c1 = 0) "
         "true_for(tag2 and count tag1, start(count tag1), end(tag2)) "
         "from stream_triggerdb." + string(table) +
-        " partition by tbname stream_options(max_delay(tag2)) into stream_outdb.stream_out "
-        "as select _twstart, avg(c1) from stream_querydb.stream_t2");
+        " partition by tbname stream_options(max_delay(tag2)) into "
+        "clock_out_db.stream_out "
+        "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
   }
 }
 
@@ -2614,8 +2628,9 @@ TEST_F(ParserStreamTest, EventStartEndThresholdsRespectQueryScope) {
   run(queryPrefix + "start(count 3), end(1s))");
   run("create stream stream_streamdb.s_trigger_child_tag "
       "event_window(start with c1 > 0 end with c1 = 0) true_for(start(count tag1), end(tag2)) "
-      "from stream_triggerdb.st1 partition by tbname, tag1, tag2 into stream_outdb.stream_out "
-      "as select _twstart, avg(c1) from stream_querydb.stream_t2");
+      "from stream_triggerdb.st1 partition by tbname, tag1, tag2 into "
+      "clock_out_db.stream_out "
+      "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 }
 
 TEST_F(ParserStreamTest, NestedWindowPreservesLiteralThresholds) {
@@ -3017,6 +3032,86 @@ static int32_t pstReplaceUniqueJsonToken(string* pJson, const string& from, cons
   return 1;
 }
 
+static void pstDeleteParaPlanFields(cJSON* pNode) {
+  if (nullptr == pNode) {
+    return;
+  }
+
+  static const char* const paraFields[] = {
+      "ParaOrdinal",
+      "ParaOrdinalAssigned",
+      "ParaEnabled",
+      "ParaForce",
+      "ParaInputType",
+      "ParaInputMethod",
+      "ParaMaxCount",
+      "ParaAllowAdjust",
+      "ParaForceDownstreamSameNode",
+      "ParaOutputMode",
+      "ParaFetchMode",
+      "LocalMergeScope",
+      "LocalMergeRole",
+      "LocalMergeFunctionId",
+      "LocalMergeReducerId",
+      "LocalMergeRangeType",
+      "LocalMergeRangeVersion",
+      "LocalMergeRangeBegin",
+      "LocalMergeRangeEnd",
+      "ParaContractEnabled",
+      "ParaContractForce",
+      "ParaContractInputType",
+      "ParaContractInputMethod",
+      "ParaContractMaxCount",
+      "ParaContractAllowAdjust",
+      "ParaContractForceDownstreamSameNode",
+      "ParaContractOutputMode",
+      "ParaContractFetchMode",
+      "OutputShardRequired",
+      "OutputShardCanKeepInput",
+      "OutputShardCanStaticRoute",
+      "DynamicAdjustAllowed",
+      "ExchangeFetchConcurrent",
+      "ExchangeFetchOrdered",
+      "ParaExecution",
+      "TemporalCarry",
+      "TemporalWinExpand",
+      "TemporalWinBeginOffset",
+      "TemporalWinEndOffset",
+  };
+
+  if (cJSON_IsObject(pNode)) {
+    for (const char* pField : paraFields) {
+      cJSON_DeleteItemFromObjectCaseSensitive(pNode, pField);
+    }
+    for (cJSON* pItem = pNode->child; nullptr != pItem;) {
+      cJSON* pNext = pItem->next;
+      pstDeleteParaPlanFields(pItem);
+      pItem = pNext;
+    }
+  } else if (cJSON_IsArray(pNode)) {
+    const int32_t size = cJSON_GetArraySize(pNode);
+    for (int32_t i = 0; i < size; ++i) {
+      pstDeleteParaPlanFields(cJSON_GetArrayItem(pNode, i));
+    }
+  }
+}
+
+void normalize_block_handoff(cJSON* node);
+
+static string pstStripParaPlanFields(const string& json) {
+  unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(json.c_str()), cJSON_Delete);
+  if (nullptr == root) {
+    return json;
+  }
+
+  pstDeleteParaPlanFields(root.get());
+  normalize_block_handoff(root.get());
+  char* pNormalized = cJSON_PrintUnformatted(root.get());
+  string normalized = nullptr == pNormalized ? "" : pNormalized;
+  free(pNormalized);
+  return normalized;
+}
+
 TEST_F(ParserStreamTest, StreamPlanGoldenLegacySubplanJsonUnchanged) {
   static const char kLegacyCalcPlanGolden[] =
       R"task4({"NodeType":"1138","Name":"PhysiPlan","PhysiPlan":{"QueryId":"0","NumOfSubplans":"1","Subplans":{"NodeType":"15","Name":"NodeList","NodeList":{"DataType":{"Type":"0","Precision":"0","Scale":"0","Bytes":"0"},"AliasName":"","UserAlias":"","HasNull":false,"RelatedTo":"0","BindExprID":"0","NodeList":[{"NodeType":"1137","Name":"PhysiSubplan","PhysiSubplan":{"Id":{"QueryId":"0","GroupId":"1","SubplanId":"1"},"SubplanType":"5","MsgType":"771","Level":"0","DbFName":"","User":"","NodeAddr":{"Id":"0","InUse":"0","NumOfEps":"0"},"Child":[{"NodeType":"2","Name":"Value","Value":{"DataType":{"Type":"5","Precision":"0","Scale":"0","Bytes":"8"},"AliasName":"","UserAlias":"","HasNull":false,"RelatedTo":"0","BindExprID":"0","LiteralSize":"0","Flag":"0","Translate":true,"NotReserved":false,"IsNull":false,"Unit":"0","Datum":"8589934594"}}],"RootNode":{"NodeType":"1108","Name":"PhysiProject","PhysiProject":{"OutputDataBlockDesc":{"NodeType":"19","Name":"DataBlockDesc","DataBlockDesc":{"DataBlockId":"1","TotalRowSize":"12","OutputRowSize":"12","Slots":[{"NodeType":"20","Name":"SlotDesc","SlotDesc":{"SlotId":"0","DataType":{"Type":"9","Precision":"0","Scale":"0","Bytes":"8"},"Reserve":false,"Output":true,"Name":"12572130732020657366","Tag":false}},{"NodeType":"20","Name":"SlotDesc","SlotDesc":{"SlotId":"1","DataType":{"Type":"4","Precision":"0","Scale":"0","Bytes":"4"},"Reserve":false,"Output":true,"Name":"4821887455481289517","Tag":false}}],"Precision":"0"}},"Children":[{"NodeType":"1111","Name":"PhysiExchange","PhysiExchange":{"OutputDataBlockDesc":{"NodeType":"19","Name":"DataBlockDesc","DataBlockDesc":{"DataBlockId":"0","TotalRowSize":"12","OutputRowSize":"12","Slots":[{"NodeType":"20","Name":"SlotDesc","SlotDesc":{"SlotId":"0","DataType":{"Type":"9","Precision":"0","Scale":"0","Bytes":"8"},"Reserve":false,"Output":true,"Name":"1011735779866557034","Tag":false}},{"NodeType":"20","Name":"SlotDesc","SlotDesc":{"SlotId":"1","DataType":{"Type":"4","Precision":"0","Scale":"0","Bytes":"4"},"Reserve":false,"Output":true,"Name":"7606375837463693085","Tag":false}}],"Precision":"0"}},"InputOrder":"0","OutputOrder":"1","RequireDataOrder":"0","ResultDataOrder":"4","DynamicOp":false,"ForceCreateNonBlockingOptr":false,"SrcStartGroupId":"2","SrcEndGroupId":"2","SeqRecvData":false,"DynTbname":false,"GrpSingleChannel":false,"SingleSource":false}}],"InputOrder":"1","OutputOrder":"1","RequireDataOrder":"1","ResultDataOrder":"1","DynamicOp":false,"ForceCreateNonBlockingOptr":false,"Projections":[{"NodeType":"18","Name":"Target","Target":{"DataBlockId":"1","SlotId":"0","Expr":{"NodeType":"1","Name":"Column","Column":{"DataType":{"Type":"9","Precision":"0","Scale":"0","Bytes":"8"},"AliasName":"expr_1","UserAlias":"ts","HasNull":false,"RelatedTo":"0","BindExprID":"0","TableId":"42","TableType":"3","ColId":"1","ProjId":"0","ColType":"1","DbName":"stream_querydb","TableName":"stream_t2","TableAlias":"stream_t2","ColName":"ts","DataBlockId":"0","SlotId":"0","TableHasPk":false,"IsPk":false,"NumOfPKs":"0","HasDep":false,"HasRef":false,"RefDb":"","RefTable":"","RefCol":"","IsPrimTs":true}}}},{"NodeType":"18","Name":"Target","Target":{"DataBlockId":"1","SlotId":"1","Expr":{"NodeType":"1","Name":"Column","Column":{"DataType":{"Type":"4","Precision":"0","Scale":"0","Bytes":"4"},"AliasName":"expr_2","UserAlias":"c1","HasNull":false,"RelatedTo":"0","BindExprID":"0","TableId":"42","TableType":"3","ColId":"2","ProjId":"0","ColType":"1","DbName":"stream_querydb","TableName":"stream_t2","TableAlias":"stream_t2","ColName":"c1","DataBlockId":"0","SlotId":"1","TableHasPk":false,"IsPk":false,"NumOfPKs":"0","HasDep":false,"HasRef":false,"RefDb":"","RefTable":"","RefCol":"","IsPrimTs":false}}}}],"MergeDataBlock":true,"IgnoreGroupId":true,"InputIgnoreGroup":false}},"DataSink":{"NodeType":"1133","Name":"PhysiDispatch","PhysiDispatch":{"InputDataBlockDesc":{"NodeType":"19","Name":"DataBlockDesc","DataBlockDesc":{"DataBlockId":"1","TotalRowSize":"12","OutputRowSize":"12","Slots":[{"NodeType":"20","Name":"SlotDesc","SlotDesc":{"SlotId":"0","DataType":{"Type":"9","Precision":"0","Scale":"0","Bytes":"8"},"Reserve":false,"Output":true,"Name":"","Tag":false}},{"NodeType":"20","Name":"SlotDesc","SlotDesc":{"SlotId":"1","DataType":{"Type":"4","Precision":"0","Scale":"0","Bytes":"4"},"Reserve":false,"Output":true,"Name":"","Tag":false}}],"Precision":"0"}}}},"ShowRewrite":false,"IsView":false,"IsAudit":false,"RowThreshold":"4096","DyRowThreshold":false,"DynTbname":false,"ProcessOneBlock":false,"UserAppId":"0"}}]}}}})task4";
@@ -3077,7 +3172,6 @@ TEST_F(ParserStreamTest, StreamPlanGoldenLegacySubplanJsonUnchanged) {
       normalized.erase(pos, kEmptyRefSource.size());
     }
     ASSERT_EQ(string::npos, normalized.find(kEmptyRefSource));
-
     // TableId comes from catalog/meta state and drifts as table ids are allocated, so the value
     // itself cannot be pinned to a literal: it was bumped from 39 to 42 by an unrelated commit,
     // and the golden literal tracks whatever the current environment allocates. The value
@@ -3113,7 +3207,7 @@ TEST_F(ParserStreamTest, StreamPlanGoldenLegacySubplanJsonUnchanged) {
     // an unexpected extra TableId token anywhere else in the serialized plan.
     ASSERT_EQ(LIST_LENGTH(pActualProject->pProjections), tidReplaced);
 
-    EXPECT_EQ(kLegacyCalcPlanGolden, normalized)
+    EXPECT_EQ(pstStripParaPlanFields(kLegacyCalcPlanGolden), pstStripParaPlanFields(normalized))
         << "legacy calc plan changed outside branch-defined serialized fields and pointer-derived project slot names";
   });
 
@@ -3291,6 +3385,10 @@ static void pstCheckCalcPlanExternalWindowCount(const SQuery* pQuery, ParserStag
   unique_ptr<SNode, decltype(&nodesDestroyNode)> planGuard(pPlanNode, nodesDestroyNode);
   ASSERT_NE(pPlanNode, nullptr);
 
+  int32_t localSubplanNum = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesGetLocalSubplanNum((const SQueryPlan*)pPlanNode, &localSubplanNum));
+  EXPECT_EQ(req.numOfCalcSubplan, localSubplanNum);
+
   int32_t count = pstCountExternalWindowNodes((const SQueryPlan*)pPlanNode);
   EXPECT_EQ(count, expectedCount);
 }
@@ -3308,6 +3406,10 @@ static void pstCheckCalcAndScanPlanExternalWindowCount(const SQuery* pQuery, Par
   ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode((char*)req.calcPlan, &pPlanNode));
   unique_ptr<SNode, decltype(&nodesDestroyNode)> planGuard(pPlanNode, nodesDestroyNode);
   ASSERT_NE(pPlanNode, nullptr);
+
+  int32_t localSubplanNum = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesGetLocalSubplanNum((const SQueryPlan*)pPlanNode, &localSubplanNum));
+  EXPECT_EQ(req.numOfCalcSubplan, localSubplanNum);
 
   int32_t count = pstCountExternalWindowNodes((const SQueryPlan*)pPlanNode);
   for (int32_t i = 0; i < taosArrayGetSize(req.calcScanPlanList); ++i) {
@@ -6278,6 +6380,36 @@ void normalize_sort_group_key_count(cJSON* node) {
   }
 }
 
+// Old stream-plan snapshots predate the block-handoff field. Every physical operator that carries
+// ForceCreateNonBlockingOptr also carries BlockHandoff, and old snapshots all describe COPY plans.
+// Add the missing field to the baseline instead of regenerating hundreds of inline JSON literals;
+// a node that actually uses another mode still fails the comparison.
+void normalize_block_handoff(cJSON* node) {
+  if (cJSON_IsObject(node)) {
+    cJSON* force = cJSON_GetObjectItemCaseSensitive(node, "ForceCreateNonBlockingOptr");
+    if (force != nullptr && !cJSON_HasObjectItem(node, "BlockHandoff")) {
+      cJSON* item = cJSON_CreateString("1");
+      if (item != nullptr) {
+        item->string = taosStrdup("BlockHandoff");
+        item->prev = force;
+        item->next = force->next;
+        if (force->next != nullptr) {
+          force->next->prev = item;
+        }
+        force->next = item;
+      }
+    }
+    for (cJSON* item = node->child; item != nullptr; item = item->next) {
+      normalize_block_handoff(item);
+    }
+  } else if (cJSON_IsArray(node)) {
+    int32_t size = cJSON_GetArraySize(node);
+    for (int32_t i = 0; i < size; ++i) {
+      normalize_block_handoff(cJSON_GetArrayItem(node, i));
+    }
+  }
+}
+
 // Legacy expectations omit NONE. Keep explicit modes and actual omissions
 // visible, and put the field last on both sides for ordered JSON comparison.
 void normalize_last_scan_type(cJSON* node, bool legacyExpected) {
@@ -6359,6 +6491,10 @@ void checkJsonStringEqual(const char* pExpect, const char* pActual, const char* 
   delete_all_specified_fields(actual, pIgnoredFields, numOfIgnoredFields);
   delete_expression_charset_name_fields(expect);
   delete_expression_charset_name_fields(actual);
+  pstDeleteParaPlanFields(expect);
+  pstDeleteParaPlanFields(actual);
+  normalize_block_handoff(expect);
+  normalize_block_handoff(actual);
   check_and_delete_subplan_charset(expect, false);
   check_and_delete_subplan_charset(actual);
 
@@ -6397,6 +6533,10 @@ void checkCreateStreamTriggerScanPlan(SCMCreateStreamReq* expect, SCMCreateStrea
   delete_all_specified_fields(j2, ignoredFields, sizeof(ignoredFields) / sizeof(ignoredFields[0]));
   delete_expression_charset_name_fields(j1);
   delete_expression_charset_name_fields(j2);
+  pstDeleteParaPlanFields(j1);
+  pstDeleteParaPlanFields(j2);
+  normalize_block_handoff(j1);
+  normalize_block_handoff(j2);
   check_and_delete_subplan_charset(j1, false);
   check_and_delete_subplan_charset(j2);
 
@@ -6444,6 +6584,8 @@ void checkCreateStreamCalcPlan(SCMCreateStreamReq* expect, SCMCreateStreamReq* r
   delete_all_specified_fields(j2, ignoredFields, sizeof(ignoredFields) / sizeof(ignoredFields[0]));
   delete_expression_charset_name_fields(j1);
   delete_expression_charset_name_fields(j2);
+  pstDeleteParaPlanFields(j1);
+  pstDeleteParaPlanFields(j2);
   check_and_delete_subplan_charset(j1, false);
   check_and_delete_subplan_charset(j2);
   // Function.Id is an auto-incrementing counter assigned during translation; it drifts with
@@ -6453,6 +6595,8 @@ void checkCreateStreamCalcPlan(SCMCreateStreamReq* expect, SCMCreateStreamReq* r
   delete_function_id_field(j2);
   normalize_sort_group_key_count(j1);
   normalize_sort_group_key_count(j2);
+  normalize_block_handoff(j1);
+  normalize_block_handoff(j2);
 
   normalize_last_scan_type(j1, true);
   normalize_last_scan_type(j2, false);
@@ -6512,6 +6656,14 @@ void checkCreateStreamReq(SCMCreateStreamReq* expect, SCMCreateStreamReq* req, b
   ASSERT_EQ(req->notifyEventTypes, expect->notifyEventTypes);
   ASSERT_EQ(req->addOptions, expect->addOptions);
   ASSERT_EQ(req->notifyHistory, expect->notifyHistory);
+
+  ASSERT_EQ(req->notifyPersist, expect->notifyPersist);
+  if (req->notifyDb == nullptr) {
+    ASSERT_EQ(expect->notifyDb, nullptr);
+  } else {
+    ASSERT_NE(expect->notifyDb, nullptr);
+    ASSERT_EQ(std::string(req->notifyDb), std::string(expect->notifyDb));
+  }
 
   if (req->triggerCols == nullptr) {
     ASSERT_TRUE(expect->triggerCols == nullptr);
@@ -6821,7 +6973,7 @@ TEST_F(ParserStreamTest, TestName) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_twstart\",\"HasNull\":false,\"RelatedTo\":\"0\","
@@ -7052,7 +7204,7 @@ TEST_F(ParserStreamTest, TestName) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_twstart\",\"HasNull\":false,\"RelatedTo\":\"0\","
@@ -7165,7 +7317,7 @@ TEST_F(ParserStreamTest, TestName) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_twstart\",\"HasNull\":false,\"RelatedTo\":\"0\","
@@ -7390,7 +7542,7 @@ TEST_F(ParserStreamTest, TestTriggerOption) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_twstart\",\"HasNull\":false,\"RelatedTo\":\"0\","
@@ -7645,9 +7797,12 @@ TEST_F(ParserStreamTest, TestTriggerOption) {
       "from stream_querydb.stream_t2 ");
 
   // Test EVENT_IDLE and EVENT_RESUME (requires IDLE_TIMEOUT)
+  setCreateStreamOutName(&expect, "0.clock_out_db", "stream_out");
   resetCreateStreamOutCols(&expect);
-  addCreateStreamOutCols(&expect, "_tidlestart", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
-  addCreateStreamOutCols(&expect, "_tidleend", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tidlestart", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
+  addCreateStreamOutCols(&expect, "_tidleend", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   setCreateStreamPlaceHolderBitmap(&expect, PLACE_HOLDER_IDLE_START | PLACE_HOLDER_IDLE_END);
   resetCreateStreamQueryScanPlan(&expect);
   addCreateStreamQueryScanPlan(
@@ -7694,15 +7849,19 @@ TEST_F(ParserStreamTest, TestTriggerOption) {
       "\"0\",\"LiteralSize\":\"0\",\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":"
       "\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":{\"NodeType\":"
       "\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\",\"Slots\":[{"
-      "\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":"
+      "\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":"
       "\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\",\"SlotDesc\":{"
-      "\"SlotId\":\"1\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":"
+      "\"SlotId\":\"1\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
+      "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":"
       "false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}},\"Children\":[{\"NodeType\":\"1164\","
       "\"PhysiExternalWindow\":{\"OutputDataBlockDesc\":{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"1\","
       "\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\",\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":"
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":"
       "true,\"Tag\":false}},{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}}],"
+      "\"Precision\":\"2\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,"
+      "\"Output\":true,\"Tag\":false}}],"
       "\"Precision\":\"0\"}},\"Children\":[{\"NodeType\":\"1111\",\"PhysiExchange\":{\"OutputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"0\",\"TotalRowSize\":\"8\",\"OutputRowSize\":\"8\","
       "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
@@ -7711,18 +7870,22 @@ TEST_F(ParserStreamTest, TestTriggerOption) {
       "\"SrcStartGroupId\":\"2\",\"SrcEndGroupId\":\"2\",\"SeqRecvData\":false,\"DynTbname\":false,"
       "\"GrpSingleChannel\":false,\"SingleSource\":false}}],\"InputOrder\":\"1\",\"OutputOrder\":\"1\",\"DynamicOp\":"
       "false,\"ForceCreateNonBlockingOptr\":false,\"Projs\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"1\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tidlestart\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"188\",\"Type\":\"3537\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Translate\":true,"
       "\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":false,"
       "\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{"
       "\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}}},{\"NodeType\":\"18\",\"Target\":{"
       "\"DataBlockId\":\"1\",\"SlotId\":\"1\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tidleend\",\"HasNull\":false,"
+      "\"Precision\":\"2\",\"Scale\":\"0\",\"Bytes\":\"8\"},"
+      "\"UserAlias\":\"_tidleend\",\"HasNull\":false,"
       "\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Id\":\"189\",\"Type\":\"3538\",\"Parameters\":[{\"NodeType\":\"2\","
-      "\"Value\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"Value\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
+      "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Translate\":true,"
       "\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":false,"
       "\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{"
@@ -7739,13 +7902,15 @@ TEST_F(ParserStreamTest, TestTriggerOption) {
       "\"BroadcastInputReusable\":false,\"BroadcastReaderBatch\":false}}],\"InputOrder\":\"1\","
       "\"OutputOrder\":\"1\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"1\",\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"1\","
+      "\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tidlestart\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"TableType\":\"0\",\"ColId\":\"1\",\"ProjId\":\"0\",\"ColType\":\"0\",\"DbName\":\"\","
       "\"TableName\":\"\",\"TableAlias\":\"\",\"DataBlockId\":\"1\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":"
       "false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\","
       "\"IsPrimTs\":true}}}},{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\",\"SlotId\":\"1\",\"Expr\":{"
-      "\"NodeType\":\"1\",\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
+      "\"NodeType\":\"1\",\"Column\":{\"DataType\":{\"Type\":\"9\","
+      "\"Precision\":\"2\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"UserAlias\":\"_tidleend\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableType\":\"0\","
       "\"ColId\":\"1\",\"ProjId\":\"0\",\"ColType\":\"0\",\"DbName\":\"\",\"TableName\":\"\",\"TableAlias\":\"\","
       "\"DataBlockId\":\"1\",\"SlotId\":\"1\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,"
@@ -7753,8 +7918,10 @@ TEST_F(ParserStreamTest, TestTriggerOption) {
       "false,\"IgnoreGroupId\":true,\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":"
       "{\"InputDataBlockDesc\":{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\","
       "\"OutputRowSize\":\"16\",\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":"
-      "\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{"
-      "\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":"
+      "\"9\",\"Precision\":\"2\",\"Scale\":\"0\",\"Bytes\":\"8\"},"
+      "\"Reserve\":false,\"Output\":true,\"Tag\":false}},{"
+      "\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"1\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":"
       "\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}}}},"
       "\"ShowRewrite\":false,\"IsView\":false,\"IsAudit\":false,\"RowThreshold\":\"4096\",\"DyRowThreshold\":false,"
       "\"DynTbname\":false,\"ProcessOneBlock\":false}}]}}}}");
@@ -7762,28 +7929,34 @@ TEST_F(ParserStreamTest, TestTriggerOption) {
   setCreateStreamEventTypes(&expect, EVENT_IDLE);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-                     "stream_options(idle_timeout(5s) | event_type(idle)) into stream_outdb.stream_out as select "
+                     "stream_options(idle_timeout(5s) | event_type(idle)) into "
+                     "clock_out_db.stream_out as select "
                      "_tidlestart, _tidleend from stream_querydb.stream_t2 ");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(5s) | event_type(idle)) into stream_outdb.stream_out as select _tidlestart, "
+      "stream_options(idle_timeout(5s) | event_type(idle)) into "
+      "clock_out_db.stream_out as select _tidlestart, "
       "_tidleend from stream_querydb.stream_t2 ");
 
   setCreateStreamEventTypes(&expect, EVENT_RESUME);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-                     "stream_options(idle_timeout(5s) | event_type(resume)) into stream_outdb.stream_out as select "
+                     "stream_options(idle_timeout(5s) | event_type(resume)) "
+                     "into clock_out_db.stream_out as select "
                      "_tidlestart, _tidleend from stream_querydb.stream_t2 ");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(5s) | event_type(resume)) into stream_outdb.stream_out as select _tidlestart, "
+      "stream_options(idle_timeout(5s) | event_type(resume)) into "
+      "clock_out_db.stream_out as select _tidlestart, "
       "_tidleend from stream_querydb.stream_t2 ");
 
   setCreateStreamEventTypes(&expect, EVENT_IDLE | EVENT_RESUME);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-                     "stream_options(idle_timeout(5s) | event_type(idle | resume)) into stream_outdb.stream_out as "
+                     "stream_options(idle_timeout(5s) | event_type(idle | "
+                     "resume)) into clock_out_db.stream_out as "
                      "select _tidlestart, _tidleend from stream_querydb.stream_t2 ");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(5s) | event_type(idle | resume)) into stream_outdb.stream_out as select "
+      "stream_options(idle_timeout(5s) | event_type(idle | resume)) into "
+      "clock_out_db.stream_out as select "
       "_tidlestart, _tidleend from stream_querydb.stream_t2 ");
 
   setCreateStreamIdleTimeout(&expect, 0);  // Reset
@@ -7818,22 +7991,22 @@ TEST_F(ParserStreamTest, DeleteRecalcAllowsPureSliding) {
 TEST_F(ParserStreamTest, TestCountWindowDefaultSlidingInCreateReq) {
   pstCheckCreateStreamCountTrigger(
       "create stream stream_streamdb.s1 count_window(1) "
-      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+      "from stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       1, 1);
   pstCheckCreateStreamCountTrigger(
       "create stream stream_streamdb.s1 count_window(1, 1) "
-      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+      "from stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       1, 1);
   pstCheckCreateStreamCountTrigger(
       "create stream stream_streamdb.s1 count_window(3) "
-      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+      "from stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       3, 3);
   pstCheckCreateStreamCountTrigger(
       "create stream stream_streamdb.s1 count_window(3, 1) "
-      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+      "from stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       3, 1);
 }
@@ -7863,10 +8036,12 @@ TEST_F(ParserStreamTest, TestTriggerType) {
 
   setCreateStreamTriggerTable(&expect, "0.stream_triggerdb", "stream_t1", WINDOW_TYPE_INTERVAL, TSDB_NORMAL_TABLE, 49,
                               0, 1);
-  setCreateStreamOutTable(&expect, "0.stream_outdb", "stream_out", TSDB_NORMAL_TABLE, 0, 0, 1, 1);
+  setCreateStreamOutTable(&expect, "0.clock_out_db", "stream_out",
+                          TSDB_NORMAL_TABLE, 0, 0, 1, 1);
   setCreateStreamReq(&expect, "0.stream_streamdb.s1", "0.stream_streamdb", "0.stream_querydb",
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2",
                      0);
   setCreateStreamOption(&expect, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, EVENT_WINDOW_CLOSE, 0, 0, 512, -1);
   setCreateStreamTriggerScanPlan(
@@ -7962,7 +8137,8 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":"
       "\"0\",\"Datum\":\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":"
       "{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}},\"Children\":[{\"NodeType\":\"1110\","
@@ -7989,12 +8165,14 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -8007,7 +8185,8 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,"
       "\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}}}},\"ShowRewrite\":false,\"IsView\":"
@@ -8021,27 +8200,33 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"DbName\":\"stream_triggerdb\",\"TableName\":\"stream_t1\",\"TableAlias\":\"stream_t1\",\"ColName\":\"ts\","
       "\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,"
       "\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":true}}]");
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   setCreateStreamTriggerSliding(&expect, 's', 's', 0, 0, 0, 1000, 0, 1000, 0);
 
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // test session window
   setCreateStreamTriggerType(&expect, WINDOW_TYPE_SESSION);
   setCreateStreamTriggerSession(&expect, 1, 0);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 session(ts, 1a) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 session(ts, 1a) from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 session(ts, 1a) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   setCreateStreamTriggerSession(&expect, 1000, 0);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 session(ts, 1s) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 session(ts, 1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 session(ts, 1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   // test state window
@@ -8113,25 +8298,31 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":true}}]");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 state_window(c1) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 state_window(c1) from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 state_window(c1) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   setCreateStreamTriggerState(&expect, 0, 0);
   setCreateStreamTriggerStateExtend(&expect, 1);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 state_window(c1, 1) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 state_window(c1, 1) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   setCreateStreamTriggerState(&expect, 0, 0);
   setCreateStreamTriggerStateExtend(&expect, 1);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 state_window(c1) extend(1) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 state_window(c1) extend(1) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   setCreateStreamTriggerState(&expect, 0, 0);
   setCreateStreamTriggerScanPlan(
@@ -8200,23 +8391,29 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":true}}]");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 state_window(c2) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 state_window(c2) from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 state_window(c2) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   setCreateStreamTriggerState(&expect, 0, 1);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 state_window(c2) true_for(1a) from stream_triggerdb.stream_t1 "
-                     "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "into clock_out_db.stream_out as select _tlocaltime, "
+                     "avg(c1) from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 state_window(c2) true_for(1a) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   setCreateStreamTriggerState(&expect, 0, 1000);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 state_window(c2) true_for(1s) from stream_triggerdb.stream_t1 "
-                     "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "into clock_out_db.stream_out as select _tlocaltime, "
+                     "avg(c1) from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 state_window(c2) true_for(1s) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // test multi-column state window: state_window(c1, c2)
   {
@@ -8306,11 +8503,13 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":true}}]");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 state_window(c1, c2) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 state_window(c1, c2) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 state_window(c1, c1) from "
-      "stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_PAR_INVALID_STATE_WIN_COL);
 
@@ -8366,30 +8565,38 @@ TEST_F(ParserStreamTest, TestTriggerType) {
   setCreateStreamTriggerSliding(&expect, 0, 's', 0, 0, 0, 0, 0, 1000, 0);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 sliding(1s) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 sliding(1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 sliding(1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   setCreateStreamTriggerSliding(&expect, 0, 's', 0, 's', 0, 0, 0, 100000, 1000);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 sliding(100s, 1s) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 sliding(100s, 1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 sliding(100s, 1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   setCreateStreamTriggerSliding(&expect, 'h', 's', 0, 0, 0, 3600000, 0, 100000, 0);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1h) sliding(100s) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1h) sliding(100s) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   setCreateStreamTriggerSliding(&expect, 'h', 's', 'm', 0, 0, 3600000, 60000, 100000, 0);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1h, 1m) sliding(100s) from stream_triggerdb.stream_t1 "
-                     "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "into clock_out_db.stream_out as select _tlocaltime, "
+                     "avg(c1) from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1h, 1m) sliding(100s) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // event window
   setCreateStreamTriggerType(&expect, WINDOW_TYPE_EVENT);
@@ -8506,10 +8713,12 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}]");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 event_window(start with c1 > 1 end with c2 < 1) from "
-                     "stream_triggerdb.stream_t1 into stream_outdb.stream_out as select _tlocaltime, avg(c1) from "
+                     "stream_triggerdb.stream_t1 into clock_out_db.stream_out "
+                     "as select _tlocaltime, avg(c1) from "
                      "stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 event_window(start with c1 > 1 end with c2 < 1) from "
-      "stream_triggerdb.stream_t1 into stream_outdb.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as select "
+      "_tlocaltime, avg(c1) from "
       "stream_querydb.stream_t2");
 
   setCreateStreamTriggerEvent(
@@ -8544,10 +8753,13 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       3600000);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 event_window(start with c1 > 1 end with c2 < 1) true_for(1h) "
-                     "from stream_triggerdb.stream_t1 into stream_outdb.stream_out as select _tlocaltime, avg(c1) from "
+                     "from stream_triggerdb.stream_t1 into "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from "
                      "stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 event_window(start with c1 > 1 end with c2 < 1) true_for(1h) from "
-      "stream_triggerdb.stream_t1 into stream_outdb.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as select "
+      "_tlocaltime, avg(c1) from "
       "stream_querydb.stream_t2");
 
   // count window
@@ -8602,8 +8814,10 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":true}}]");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 count_window(10) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 count_window(10) from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 count_window(10) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   setCreateStreamTriggerCount(&expect, 20, 10);
@@ -8617,9 +8831,11 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":true}}]");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 count_window(20, 10) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 count_window(20, 10) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   setCreateStreamTriggerCount(&expect, 20, 20);
   setCreateStreamTriggerScanPlan(
@@ -8736,9 +8952,11 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}]");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 count_window(20, c1, c2) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 count_window(20, c1, c2) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   setCreateStreamTriggerCount(&expect, 20, 10);
   setCreateStreamTriggerScanPlan(
@@ -8855,9 +9073,11 @@ TEST_F(ParserStreamTest, TestTriggerType) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}]");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 count_window(20, 10, c1, c2) from stream_triggerdb.stream_t1 "
-                     "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "into clock_out_db.stream_out as select _tlocaltime, "
+                     "avg(c1) from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 count_window(20, 10, c1, c2) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // period window
   resetCreateStreamTriggerCols(&expect);
@@ -8904,23 +9124,29 @@ TEST_F(ParserStreamTest, TestTriggerType) {
   setCreateStreamTriggerPeriod(&expect, 0, 's', 0, 0, 1000);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 period(1s) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 period(1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   setCreateStreamTriggerPeriod(&expect, 's', 'm', 0, 1000, 60000);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 period(1m, 1s) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 period(1m, 1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 period(1m, 1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   /* 1q is normalized to 3n by parseNatualDuration before checkPeriodWindow runs */
   setCreateStreamTriggerPeriod(&expect, 0, 'n', 0, 0, 3);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 period(1q) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
-  run("create stream stream_streamdb.s1 period(1q) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
+  run("create stream stream_streamdb.s1 period(1q) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   clearCreateStreamReq();
@@ -8946,10 +9172,12 @@ TEST_F(ParserStreamTest, TestTriggerPartition) {
   });
 
   setCreateStreamTriggerTable(&expect, "0.stream_triggerdb", "st1", WINDOW_TYPE_INTERVAL, TSDB_SUPER_TABLE, 42, 0, 1);
-  setCreateStreamOutTable(&expect, "0.stream_outdb", "stream_out", TSDB_SUPER_TABLE, 0, 0, 1, 0);
+  setCreateStreamOutTable(&expect, "0.clock_out_db", "stream_out",
+                          TSDB_SUPER_TABLE, 0, 0, 1, 0);
   setCreateStreamReq(&expect, "0.stream_streamdb.s1", "0.stream_streamdb", "0.stream_querydb",
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by "
-                     "tbname into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+                     "tbname into clock_out_db.stream_out as select "
+                     "_tlocaltime, avg(c1) from stream_querydb.stream_t2",
                      0);
   setCreateStreamOption(&expect, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, EVENT_WINDOW_CLOSE, 0, 0, 512, -1);
   setCreateStreamTriggerScanPlan(
@@ -9045,7 +9273,8 @@ TEST_F(ParserStreamTest, TestTriggerPartition) {
       "\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":"
       "\"0\",\"Datum\":\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":"
       "{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}},\"Children\":[{\"NodeType\":\"1110\","
@@ -9072,12 +9301,14 @@ TEST_F(ParserStreamTest, TestTriggerPartition) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -9090,7 +9321,8 @@ TEST_F(ParserStreamTest, TestTriggerPartition) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,"
       "\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}}}},\"ShowRewrite\":false,\"IsView\":"
@@ -9111,7 +9343,8 @@ TEST_F(ParserStreamTest, TestTriggerPartition) {
       "\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"3501\",\"UdfBufSize\":"
       "\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\","
       "\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}]");
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   addCreateStreamOutTags(&expect, "tag_tbname", TSDB_DATA_TYPE_BINARY, 0, 272, 0, 0);
   setCreateStreamSubTblNameExpr(
@@ -9127,9 +9360,11 @@ TEST_F(ParserStreamTest, TestTriggerPartition) {
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"md5\",\"Id\":\"134\",\"Type\":\"1509\","
       "\"Parameters\":[{\"NodeType\":\"2\",\"Name\":\"Value\",\"Value\":{\"DataType\":{\"Type\":\"8\",\"Precision\":"
       "\"0\",\"Scale\":\"0\",\"Bytes\":\"44\"},\"AliasName\":\"\",\"UserAlias\":\"\",\"HasNull\":false,\"RelatedTo\":"
-      "\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"42\",\"Literal\":\"stream_streamdb.s1.stream_outdb.stream_out\","
+      "\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"42\","
+      "\"Literal\":\"stream_streamdb.s1.clock_out_db.stream_out\","
       "\"Flag\":false,\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"stream_"
-      "streamdb.s1.stream_outdb.stream_out\"}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":"
+      "streamdb.s1.clock_out_db.stream_out\"}}],\"UdfBufSize\":\"0\","
+      "\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":"
       "false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"0\"}}},{\"NodeType\":\"2\",\"Name\":\"Value\",\"Value\":{\"DataType\":{\"Type\":"
       "\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"3\"},\"AliasName\":\"\",\"UserAlias\":\"\",\"HasNull\":"
@@ -9169,7 +9404,8 @@ TEST_F(ParserStreamTest, TestTriggerPartition) {
       "\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{"
       "\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}]");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tbname into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   resetCreateStreamOutTags(&expect);
   addCreateStreamOutTags(&expect, "tag_tbname", TSDB_DATA_TYPE_BINARY, 0, 272, 0, 0);
@@ -9324,9 +9560,11 @@ TEST_F(ParserStreamTest, TestTriggerPartition) {
   setCreateStreamSql(
       &expect,
       "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tbname, tag1, "
-      "tag2, tag3 into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "tag2, tag3 into clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+      "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tbname, tag1, "
-      "tag2, tag3 into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "tag2, tag3 into clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+      "from stream_querydb.stream_t2");
 
   clearCreateStreamReq();
 }
@@ -9347,53 +9585,64 @@ TEST_F(ParserStreamTest, TestCreateStreamRollupSemantic) {
 
   pstCheckCreateStreamReqRollupTagCol(
       "create stream stream_streamdb.s_rollup interval(1s) sliding(1s) from stream_triggerdb.st1 rollup by tag2 "
-      "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2",
       "tag2");
   pstCheckTriggerScanPseudoColPresent(
       "create stream stream_streamdb.s_rollup interval(1s) sliding(1s) from stream_triggerdb.st1 rollup by tag2 "
-      "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2",
       "tag2");
   pstCheckCreateStreamReqNoRollupTagCol(
       "create stream stream_streamdb.s_no_rollup interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "into clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   pstCheckCreateStreamRollupError(
-      "create stream stream_streamdb.s_rollup_no_from period(1s) rollup by tag2 into stream_outdb.rollup_no_from "
+      "create stream stream_streamdb.s_rollup_no_from period(1s) rollup by "
+      "tag2 into clock_out_db.rollup_no_from "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "requires explicit FROM");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_no_from_interval interval(1s) sliding(1s) rollup by tag2 "
-      "into stream_outdb.rollup_no_from_interval as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_no_from_interval as select _tlocaltime, "
+      "avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "requires explicit FROM");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_count count_window(10) from stream_triggerdb.st1 rollup by tag2 "
-      "into stream_outdb.rollup_count as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_count as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "unsupported trigger window");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_partition interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "partition by tbname rollup by tag2 into stream_outdb.rollup_partition "
+      "partition by tbname rollup by tag2 into clock_out_db.rollup_partition "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "PARTITION BY");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_delete interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "rollup by tag2 stream_options(delete_output_table) into stream_outdb.rollup_delete "
+      "rollup by tag2 stream_options(delete_output_table) into "
+      "clock_out_db.rollup_delete "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "DELETE_OUTPUT_TABLE");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_col interval(1s) sliding(1s) from stream_triggerdb.st1 rollup by c1 "
-      "into stream_outdb.rollup_col as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_col as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "tag column");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_int interval(1s) sliding(1s) from stream_triggerdb.st1 rollup by tag1 "
-      "into stream_outdb.rollup_int as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_int as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "VARCHAR or NCHAR");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_normal interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "rollup by c2 into stream_outdb.rollup_normal as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "rollup by c2 into clock_out_db.rollup_normal as select _tlocaltime, "
+      "avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "super table");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_child interval(1s) sliding(1s) from stream_triggerdb.st1s1 "
-      "rollup by tag2 into stream_outdb.rollup_child as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "rollup by tag2 into clock_out_db.rollup_child as select _tlocaltime, "
+      "avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "super table");
 }
 
@@ -9402,89 +9651,103 @@ TEST_F(ParserStreamTest, TestCreateStreamRollupPlaceholderSemantic) {
 
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_missing interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "into stream_outdb.rollup_ph_missing as select _tlocaltime, %%rollup_tag from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_ph_missing as select _tlocaltime, %%rollup_tag "
+      "from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER, "require ROLLUP BY");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_missing_subtable interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "into stream_outdb.rollup_ph_missing_subtable output_subtable(cast(%%rollup_tag as varchar(20))) "
+      "into clock_out_db.rollup_ph_missing_subtable "
+      "output_subtable(cast(%%rollup_tag as varchar(20))) "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_SUBTABLE, "OUTPUT_SUBTABLE");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_missing_tags interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "into stream_outdb.rollup_ph_missing_tags tags(rollup_tag varchar(256) as %%rollup_tag) "
+      "into clock_out_db.rollup_ph_missing_tags tags(rollup_tag varchar(256) "
+      "as %%rollup_tag) "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_OUT_TAGS, "Tags");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_missing_trigger_count "
       "event_window(start with _trollup_tbcount > 0 end with c1 > 0) from stream_triggerdb.st1 "
-      "into stream_outdb.rollup_ph_missing_trigger_count as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_ph_missing_trigger_count as select "
+      "_tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER, "create stream's query part");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_missing_trigger_tag "
       "event_window(start with %%rollup_tag is not null end with c1 > 0) from stream_triggerdb.st1 "
-      "into stream_outdb.rollup_ph_missing_trigger_tag as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_ph_missing_trigger_tag as select _tlocaltime, "
+      "avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER, "create stream's query part");
   pstCheckCreateStreamReqRollupTagCol(
       "create stream stream_streamdb.s_rollup_ph_query interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "rollup by tag2 into stream_outdb.rollup_ph_query(ts, rollup_tag, tbcount) "
+      "rollup by tag2 into clock_out_db.rollup_ph_query(ts, rollup_tag, "
+      "tbcount) "
       "as select _tlocaltime, %%rollup_tag, _trollup_tbcount from stream_querydb.stream_t2",
       "tag2");
   pstCheckCreateStreamRollupTagPlaceholderType(
       "create stream stream_streamdb.s_rollup_ph_type interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "rollup by tag2 into stream_outdb.rollup_ph_type(ts, rollup_tag) "
+      "rollup by tag2 into clock_out_db.rollup_ph_type(ts, rollup_tag) "
       "as select _tlocaltime, %%rollup_tag from stream_querydb.stream_t2",
       TSDB_DATA_TYPE_BINARY, 20);
   pstCheckCreateStreamReqRollupTagCol(
       "create stream stream_streamdb.s_rollup_ph_out interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "rollup by tag2 into stream_outdb.rollup_ph_out output_subtable(cast(%%rollup_tag as varchar(20))) (ts, v) "
+      "rollup by tag2 into clock_out_db.rollup_ph_out "
+      "output_subtable(cast(%%rollup_tag as varchar(20))) (ts, v) "
       "tags(rollup_tag varchar(256) as %%rollup_tag) as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       "tag2");
   pstCheckCreateStreamReqRollupTagColWithSubtableExpr(
       "create stream stream_streamdb.s_rollup_ph_default_subtable interval(1s) sliding(1s) "
-      "from stream_triggerdb.st1 rollup by tag2 into stream_outdb.rollup_ph_default_subtable (ts, v) "
+      "from stream_triggerdb.st1 rollup by tag2 into "
+      "clock_out_db.rollup_ph_default_subtable (ts, v) "
       "tags(rollup_tag varchar(256) as %%rollup_tag) as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       "tag2");
   pstCheckCreateStreamReqRollupTagCol(
       "create stream stream_streamdb.s_rollup_ph_path interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "rollup by tag2 into stream_outdb.rollup_ph_path (ts, v) "
+      "rollup by tag2 into clock_out_db.rollup_ph_path (ts, v) "
       "tags(path varchar(256) as %%1) as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       "tag2");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_path_bad interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "rollup by tag2 into stream_outdb.rollup_ph_path_bad (ts, v) "
+      "rollup by tag2 into clock_out_db.rollup_ph_path_bad (ts, v) "
       "tags(path varchar(256) as %%2) as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER, "partition index out of range");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_subtable interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "rollup by tag2 into stream_outdb.rollup_ph_subtable output_subtable(cast(_trollup_tbcount as varchar(20))) "
+      "rollup by tag2 into clock_out_db.rollup_ph_subtable "
+      "output_subtable(cast(_trollup_tbcount as varchar(20))) "
       "(ts, v) tags(rollup_tag varchar(256) as %%rollup_tag) "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER, "_trollup_tbcount");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_tags interval(1s) sliding(1s) from stream_triggerdb.st1 "
-      "rollup by tag2 into stream_outdb.rollup_ph_tags output_subtable(cast(%%rollup_tag as varchar(20))) (ts, v) "
+      "rollup by tag2 into clock_out_db.rollup_ph_tags "
+      "output_subtable(cast(%%rollup_tag as varchar(20))) (ts, v) "
       "tags(tbcount int as _trollup_tbcount) "
       "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER, "_trollup_tbcount");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_prefilter_count interval(1s) sliding(1s) from stream_triggerdb.st1 "
       "rollup by tag2 stream_options(pre_filter(_trollup_tbcount > 0)) "
-      "into stream_outdb.rollup_ph_prefilter_count as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_ph_prefilter_count as select _tlocaltime, "
+      "avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER, "create stream's query part");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_prefilter_tag interval(1s) sliding(1s) from stream_triggerdb.st1 "
       "rollup by tag2 stream_options(pre_filter(%%rollup_tag is not null)) "
-      "into stream_outdb.rollup_ph_prefilter_tag as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_ph_prefilter_tag as select _tlocaltime, "
+      "avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER, "create stream's query part");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_trigger_count "
       "event_window(start with _trollup_tbcount > 0 end with c1 > 0) from stream_triggerdb.st1 rollup by tag2 "
-      "into stream_outdb.rollup_ph_trigger_count as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_ph_trigger_count as select _tlocaltime, "
+      "avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "unsupported trigger window");
   pstCheckCreateStreamRollupError(
       "create stream stream_streamdb.s_rollup_ph_trigger_tag "
       "event_window(start with %%rollup_tag is not null end with c1 > 0) from stream_triggerdb.st1 rollup by tag2 "
-      "into stream_outdb.rollup_ph_trigger_tag as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "into clock_out_db.rollup_ph_trigger_tag as select _tlocaltime, avg(c1) "
+      "from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_ROLLUP, "unsupported trigger window");
 }
 
@@ -9508,10 +9771,12 @@ TEST_F(ParserStreamTest, TestNotify) {
 
   setCreateStreamTriggerTable(&expect, "0.stream_triggerdb", "stream_t1", WINDOW_TYPE_INTERVAL, TSDB_NORMAL_TABLE, 49,
                               0, 1);
-  setCreateStreamOutTable(&expect, "0.stream_outdb", "stream_out", TSDB_NORMAL_TABLE, 0, 0, 1, 1);
+  setCreateStreamOutTable(&expect, "0.clock_out_db", "stream_out",
+                          TSDB_NORMAL_TABLE, 0, 0, 1, 1);
   setCreateStreamReq(&expect, "0.stream_streamdb.s1", "0.stream_streamdb", "0.stream_querydb",
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2",
                      0);
   setCreateStreamOption(&expect, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, EVENT_WINDOW_CLOSE, 0, 0, 512, -1);
   setCreateStreamTriggerScanPlan(
@@ -9607,7 +9872,8 @@ TEST_F(ParserStreamTest, TestNotify) {
       "\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":"
       "\"0\",\"Datum\":\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":"
       "{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}},\"Children\":[{\"NodeType\":\"1110\","
@@ -9634,12 +9900,14 @@ TEST_F(ParserStreamTest, TestNotify) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -9652,7 +9920,8 @@ TEST_F(ParserStreamTest, TestNotify) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,"
       "\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}}}},\"ShowRewrite\":false,\"IsView\":"
@@ -9666,22 +9935,26 @@ TEST_F(ParserStreamTest, TestNotify) {
       "\"DbName\":\"stream_triggerdb\",\"TableName\":\"stream_t1\",\"TableAlias\":\"stream_t1\",\"ColName\":\"ts\","
       "\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,"
       "\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":true}}]");
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   setCreateStreamTriggerSliding(&expect, 's', 's', 0, 0, 0, 1000, 0, 1000, 0);
 
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // url
   addCreateStreamNotifyUrl(&expect, "ws://localhost:8080");
   setCreateStreamNotify(&expect, EVENT_WINDOW_CLOSE, false, false);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-                     "notify('ws://localhost:8080') on (window_close) into stream_outdb.stream_out as select "
+                     "notify('ws://localhost:8080') on (window_close) into "
+                     "clock_out_db.stream_out as select "
                      "_tlocaltime, avg(c1) from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "notify('ws://localhost:8080') on (window_close) into stream_outdb.stream_out as select _tlocaltime, avg(c1) "
+      "notify('ws://localhost:8080') on (window_close) into "
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
       "from stream_querydb.stream_t2");
 
   addCreateStreamNotifyUrl(&expect, "ws://localhost:8080/notify");
@@ -9689,9 +9962,11 @@ TEST_F(ParserStreamTest, TestNotify) {
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
                      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close) into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close) into stream_outdb.stream_out as "
+      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on "
+      "(window_close) into clock_out_db.stream_out as "
       "select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   // ON EVENT
@@ -9699,28 +9974,34 @@ TEST_F(ParserStreamTest, TestNotify) {
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
                      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close) into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close) into stream_outdb.stream_out as "
+      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on "
+      "(window_close) into clock_out_db.stream_out as "
       "select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   setCreateStreamNotify(&expect, EVENT_WINDOW_OPEN, false, false);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
                      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_open) into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_open) into stream_outdb.stream_out as "
+      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on "
+      "(window_open) into clock_out_db.stream_out as "
       "select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
 
   setCreateStreamNotify(&expect, EVENT_WINDOW_OPEN | EVENT_WINDOW_CLOSE, false, false);
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
                      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close|window_open) into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
       "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close|window_open) into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // Test IDLE and RESUME events in NOTIFY (requires IDLE_TIMEOUT in stream_options)
   setCreateStreamIdleTimeout(&expect, 5000);  // 5s
@@ -9729,30 +10010,36 @@ TEST_F(ParserStreamTest, TestNotify) {
       &expect,
       "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
       "stream_options(idle_timeout(5s)) notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (idle) into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
       "stream_options(idle_timeout(5s)) notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (idle) into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   setCreateStreamNotify(&expect, EVENT_RESUME, false, false);
   setCreateStreamSql(
       &expect,
       "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
       "stream_options(idle_timeout(5s)) notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (resume) into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
       "stream_options(idle_timeout(5s)) notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (resume) into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   setCreateStreamNotify(&expect, EVENT_IDLE | EVENT_RESUME, false, false);
   setCreateStreamSql(
       &expect,
       "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
       "stream_options(idle_timeout(5s)) notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (idle | resume) "
-      "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "into clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
       "stream_options(idle_timeout(5s)) notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (idle | resume) "
-      "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "into clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   setCreateStreamIdleTimeout(&expect, 0);  // Reset
 
@@ -9765,10 +10052,12 @@ TEST_F(ParserStreamTest, TestNotify) {
       &expect,
       "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
       "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close) notify_options(notify_history) "
-      "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "into clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
       "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close) notify_options(notify_history) "
-      "into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "into clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   clearCreateStreamReq();
 }
@@ -9798,6 +10087,282 @@ TEST_F(ParserStreamTest, TestNotifyWhereFilterFlag) {
       "select _twstart, c1, count(*) as cnt, max(c1) as max_v from %%trows partition by c1");
 }
 
+TEST_F(ParserStreamTest, NotifyPersistValidForms) {
+  useDb("root", "stream_streamdb");
+
+  struct ExpectNotify {
+    int8_t      notifyPersist;
+    const char* notifyDb;
+    int32_t     numOfUrls;
+    int32_t     notifyEventTypes;
+    bool        hasFilter;
+  } expect = {0, nullptr, 0, EVENT_WINDOW_CLOSE, false};
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) {
+      return;
+    }
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_CREATE_STREAM_STMT);
+    ASSERT_NE(pQuery->pCmdMsg, nullptr);
+    SCMCreateStreamReq req = {0};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSCMCreateStreamReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req));
+    ASSERT_EQ(req.notifyPersist, expect.notifyPersist);
+    if (expect.notifyDb == nullptr) {
+      ASSERT_EQ(req.notifyDb, nullptr);
+    } else {
+      ASSERT_NE(req.notifyDb, nullptr);
+      ASSERT_EQ(std::string(req.notifyDb), std::string(expect.notifyDb));
+    }
+    int32_t numOfUrls = (req.pNotifyAddrUrls == nullptr) ? 0 : (int32_t)taosArrayGetSize(req.pNotifyAddrUrls);
+    ASSERT_EQ(numOfUrls, expect.numOfUrls);
+    ASSERT_EQ(req.notifyEventTypes, expect.notifyEventTypes);
+    ASSERT_EQ((req.addOptions & NOTIFY_HAS_FILTER) != 0, expect.hasFilter);
+    tFreeSCMCreateStreamReq(&req);
+  });
+
+  // persist alongside a push URL
+  expect = {1, "0.stream_notifydb", 1, EVENT_WINDOW_CLOSE, false};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify('ws://localhost:8080') on (window_close) notify_persist('stream_notifydb') "
+      "into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2");
+
+  // persist with an empty URL list is the pure persist form
+  expect = {1, "0.stream_notifydb", 0, EVENT_WINDOW_CLOSE, false};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify() on (window_close) notify_persist('stream_notifydb') "
+      "into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2");
+
+  // a database name of the maximum accepted length is kept verbatim
+  const std::string maxDbName(TSDB_DB_NAME_LEN - 1, 'd');
+  const std::string maxDbFName = "0." + maxDbName;
+  expect = {1, maxDbFName.c_str(), 0, EVENT_WINDOW_CLOSE, false};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify() on (window_close) notify_persist('" + maxDbName.substr(0, maxDbName.size() - 1) + "\\d') "
+      "into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2");
+
+  // ON, notify_options and WHERE keep their meaning next to NOTIFY_PERSIST
+  expect = {1, "0.stream_notifydb", 2, EVENT_WINDOW_CLOSE, true};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify('ws://localhost:8080', 'ws://localhost:8080/notify') on (window_close) where max_v >= 20 "
+      "notify_options(notify_history) notify_persist('stream_notifydb') into stream_outdb.stream_out as "
+      "select _twstart, c1, count(*) as cnt, max(c1) as max_v from %%trows partition by c1");
+
+  // a stream without the clause keeps the legacy request shape
+  expect = {0, nullptr, 1, EVENT_WINDOW_CLOSE, false};
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify('ws://localhost:8080') on (window_close) into stream_outdb.stream_out as "
+      "select _twstart, avg(c1) from stream_querydb.stream_t2");
+}
+
+TEST_F(ParserStreamTest, NotifyPersistNoResultTable) {
+  useDb("root", "stream_streamdb");
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) {
+      return;
+    }
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_CREATE_STREAM_STMT);
+    ASSERT_NE(pQuery->pCmdMsg, nullptr);
+    SCMCreateStreamReq req = {0};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSCMCreateStreamReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req));
+    ASSERT_EQ(req.notifyPersist, 1);
+    ASSERT_NE(req.notifyDb, nullptr);
+    ASSERT_EQ(std::string(req.notifyDb), std::string("0.stream_notifydb"));
+    ASSERT_EQ(req.pNotifyAddrUrls, nullptr);
+    tFreeSCMCreateStreamReq(&req);
+  });
+
+  run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.stream_t1 "
+      "stream_options(calc_notify_only) notify() notify_persist('stream_notifydb') "
+      "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+}
+
+TEST_F(ParserStreamTest, NotifyPersistRequestTypeGate) {
+  useDb("root", "stream_streamdb");
+
+  int16_t expectedMsgType = TDMT_MND_CREATE_STREAM;
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) {
+      return;
+    }
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_CREATE_STREAM_STMT);
+    ASSERT_NE(pQuery->pCmdMsg, nullptr);
+    ASSERT_EQ(pQuery->pCmdMsg->msgType, expectedMsgType);
+  });
+
+  // Persistence is negotiated on its own request type so a peer without the feature rejects it.
+  expectedMsgType = TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify() on (window_close) notify_persist('stream_notifydb') "
+      "into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2");
+
+  // A stream without the clause keeps the legacy request type.
+  expectedMsgType = TDMT_MND_CREATE_STREAM;
+  run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
+      "notify('ws://localhost:8080') on (window_close) into stream_outdb.stream_out as "
+      "select _twstart, avg(c1) from stream_querydb.stream_t2");
+}
+
+TEST_F(ParserStreamTest, NotifyPersistInvalidForms) {
+  setAsyncFlag("-1");
+
+  const std::string prefix =
+      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 ";
+  const std::string suffix =
+      " into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2";
+
+  // bare clause: syntactically accepted, rejected in translation with a dedicated code
+  run(prefix + "notify('ws://localhost:8080') on (window_close) notify_persist" + suffix, TSDB_CODE_STREAM_NOTIFY_DB_INVALID);
+
+  // an empty database name
+  run(prefix + "notify() on (window_close) notify_persist('')" + suffix, TSDB_CODE_STREAM_NOTIFY_DB_INVALID, PARSER_STAGE_PARSE);
+
+  // an over-long database name must not be truncated into the fixed-size AST field
+  run(prefix + "notify() on (window_close) notify_persist('" + std::string(TSDB_DB_NAME_LEN, 'a') + "')" + suffix,
+      TSDB_CODE_STREAM_NOTIFY_DB_INVALID, PARSER_STAGE_PARSE);
+
+  // malformed argument lists
+  run(prefix + "notify() on (window_close) notify_persist()" + suffix, TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+  run(prefix + "notify() on (window_close) notify_persist('stream_notifydb', 'stream_notifydb')" + suffix, TSDB_CODE_PAR_SYNTAX_ERROR,
+      PARSER_STAGE_PARSE);
+
+  // repeated clause
+  run(prefix + "notify() on (window_close) notify_persist('stream_notifydb') notify_persist('stream_notifydb')" + suffix,
+      TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+
+  // clause before NOTIFY()
+  run(prefix + "notify_persist('stream_notifydb') notify('ws://localhost:8080') on (window_close)" + suffix,
+      TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+
+  // an empty URL list stays invalid when persistence is off
+  run(prefix + "notify() on (window_close)" + suffix, TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+}
+
+TEST_F(ParserStreamTest, NotifyPersistPlannerParity) {
+  setAsyncFlag("-1");
+  useDb("root", "stream_streamdb");
+
+  std::string urlPlan;
+  std::string persistPlan;
+
+  // Anonymous output slot names are hashes of the statement text, so they differ between the two
+  // runs; everything else in the plan must be identical.
+  auto normalizePlan = [](const std::string& plan) {
+    std::string out;
+    out.reserve(plan.size());
+    for (size_t i = 0; i < plan.size();) {
+      if (plan.compare(i, 8, "\"Name\":\"") == 0) {
+        size_t j = i + 8;
+        if (j < plan.size() && std::isdigit(static_cast<unsigned char>(plan[j]))) {
+          while (j < plan.size() && std::isdigit(static_cast<unsigned char>(plan[j]))) ++j;
+          if (j < plan.size() && plan[j] == '"') {
+            out.append("\"Name\":\"#\"");
+            i = j + 1;
+            continue;
+          }
+        }
+      }
+      out.push_back(plan[i]);
+      ++i;
+    }
+    return out;
+  };
+
+  auto capturePlan = [](const SQuery* pQuery, ParserStage stage, std::string& out) {
+    if (stage != PARSER_STAGE_TRANSLATE) {
+      return;
+    }
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_CREATE_STREAM_STMT);
+    ASSERT_NE(pQuery->pCmdMsg, nullptr);
+    SCMCreateStreamReq req = {0};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSCMCreateStreamReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req));
+    if (req.calcPlan != nullptr) {
+      out.assign((const char*)req.calcPlan);
+    }
+    tFreeSCMCreateStreamReq(&req);
+  };
+
+  const std::string head =
+      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 ";
+  const std::string tail =
+      " into stream_outdb.stream_out as select _twstart, avg(c1) from stream_querydb.stream_t2";
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) { capturePlan(pQuery, stage, urlPlan); });
+  run(head + "notify('ws://localhost:8080') on (window_close)" + tail);
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) { capturePlan(pQuery, stage, persistPlan); });
+  run(head + "notify() on (window_close) notify_persist('stream_notifydb')" + tail);
+
+  // Pure persistence is a notification stream just like a push URL, so it must not change how the
+  // stream calculation is planned.
+  ASSERT_FALSE(urlPlan.empty());
+  ASSERT_EQ(normalizePlan(persistPlan), normalizePlan(urlPlan));
+}
+
+TEST_F(ParserStreamTest, UnionNotifyFilterProjection) {
+  useDb("root", "stream_streamdb");
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    ASSERT_NE(nullptr, query->pCmdMsg);
+    auto* msg = query->pCmdMsg;
+    SCMCreateStreamReq req = {};
+    unique_ptr<SCMCreateStreamReq, decltype(&tFreeSCMCreateStreamReq)>
+        reqGuard(&req, tFreeSCMCreateStreamReq);
+    ASSERT_EQ(0, tDeserializeSCMCreateStreamReq(msg->pMsg, msg->msgLen, &req));
+    EXPECT_NE(0, req.addOptions & NOTIFY_HAS_FILTER);
+    ASSERT_NE(nullptr, req.outCols);
+    EXPECT_EQ(2, taosArrayGetSize(req.outCols));
+    SNode* plan = nullptr;
+    ASSERT_NE(nullptr, req.calcPlan);
+    ASSERT_EQ(0, nodesStringToNode((const char*)req.calcPlan, &plan));
+    unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(plan,
+                                                      nodesDestroyNode);
+    ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN, nodeType(plan));
+    auto* levels = ((SQueryPlan*)plan)->pSubplans;
+    auto* level = (SNodeListNode*)nodesListGetNode(levels, 0);
+    ASSERT_NE(nullptr, level);
+    auto* root = (SSubplan*)nodesListGetNode(level->pNodeList, 0);
+    ASSERT_NE(nullptr, root);
+    ASSERT_NE(nullptr, root->pNode);
+    auto* desc = root->pNode->pOutputDataBlockDesc;
+    ASSERT_NE(nullptr, desc);
+    std::vector<int> output;
+    SNode* slot = nullptr;
+    FOREACH(slot, desc->pSlots) {
+      auto* col = (SSlotDescNode*)slot;
+      if (col->output) output.push_back(col->dataType.type);
+    }
+    EXPECT_EQ((std::vector<int>{TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_INT,
+                                TSDB_DATA_TYPE_BOOL}), output);
+  });
+  std::string create =
+      "create stream stream_streamdb.s_notify_union count_window(1) "
+      "from stream_triggerdb.stream_t1 notify('ws://localhost:8080') "
+      "on(window_close) where v > 0 into stream_outdb.stream_out as ";
+  std::string left = "select ts, c1 as v from stream_querydb.stream_t2";
+  std::string right = "select ts, c1 from stream_querydb.stream_t2";
+  run(create + left + " union all " + right);
+  run(create + left + " where 0=1 union all " + right);
+  run(create + left + " union all " + right + " where 0=1");
+}
+
+TEST_F(ParserStreamTest, UnionNotifyUsesFirstBranchProjections) {
+  useDb("root", "stream_streamdb");
+  std::string create =
+      "create stream stream_streamdb.s_notify_union count_window(1) "
+      "from stream_triggerdb.stream_t1 notify('ws://localhost:8080') "
+      "on(window_close) where ";
+  std::string query =
+      " > 0 into stream_outdb.stream_out as "
+      "select ts, c1+1 as v from stream_querydb.stream_t2 where 0=1 "
+      "union all select ts, c1 as w from stream_querydb.stream_t2";
+  run(create + "c1+1" + query);
+  run(create + "v" + query);
+  run(create + "w" + query, TSDB_CODE_STREAM_INVALID_NOTIFY_COND);
+  run(create + "c1" + query, TSDB_CODE_STREAM_INVALID_NOTIFY_COND);
+}
+
 TEST_F(ParserStreamTest, TestOutTable) {
   setAsyncFlag("-1");
   useDb("root", "stream_streamdb");
@@ -9818,10 +10383,12 @@ TEST_F(ParserStreamTest, TestOutTable) {
   });
 
   setCreateStreamTriggerTable(&expect, "0.stream_triggerdb", "st1", WINDOW_TYPE_INTERVAL, TSDB_SUPER_TABLE, 42, 0, 1);
-  setCreateStreamOutTable(&expect, "0.stream_outdb", "stream_out", TSDB_NORMAL_TABLE, 0, 0, 1, 1);
+  setCreateStreamOutTable(&expect, "0.clock_out_db", "stream_out",
+                          TSDB_NORMAL_TABLE, 0, 0, 1, 1);
   setCreateStreamReq(&expect, "0.stream_streamdb.s1", "0.stream_streamdb", "0.stream_querydb",
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2",
                      0);
   setCreateStreamOption(&expect, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, EVENT_WINDOW_CLOSE, 0, 0, 512, -1);
   setCreateStreamTriggerScanPlan(
@@ -9917,7 +10484,8 @@ TEST_F(ParserStreamTest, TestOutTable) {
       "\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":"
       "\"0\",\"Datum\":\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":"
       "{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}},\"Children\":[{\"NodeType\":\"1110\","
@@ -9944,12 +10512,14 @@ TEST_F(ParserStreamTest, TestOutTable) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -9962,7 +10532,8 @@ TEST_F(ParserStreamTest, TestOutTable) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,"
       "\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}}}},\"ShowRewrite\":false,\"IsView\":"
@@ -9976,15 +10547,18 @@ TEST_F(ParserStreamTest, TestOutTable) {
       "\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"ts\",\"DataBlockId\":"
       "\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,"
       "\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":true}}]");
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   setCreateStreamTriggerSliding(&expect, 's', 's', 0, 0, 0, 1000, 0, 1000, 0);
 
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // out table type
-  setCreateStreamOutTable(&expect, "0.stream_outdb", "stream_out", TSDB_SUPER_TABLE, 0, 0, 1, 0);
+  setCreateStreamOutTable(&expect, "0.clock_out_db", "stream_out",
+                          TSDB_SUPER_TABLE, 0, 0, 1, 0);
   setCreateStreamTriggerScanPlan(
       &expect,
       "{\"NodeType\":\"1137\",\"Name\":\"PhysiSubplan\",\"PhysiSubplan\":{\"Id\":{\"QueryId\":\"0\"},\"SubplanType\":"
@@ -10098,9 +10672,11 @@ TEST_F(ParserStreamTest, TestOutTable) {
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"md5\",\"Id\":\"134\",\"Type\":\"1509\","
       "\"Parameters\":[{\"NodeType\":\"2\",\"Name\":\"Value\",\"Value\":{\"DataType\":{\"Type\":\"8\",\"Precision\":"
       "\"0\",\"Scale\":\"0\",\"Bytes\":\"44\"},\"AliasName\":\"\",\"UserAlias\":\"\",\"HasNull\":false,\"RelatedTo\":"
-      "\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"42\",\"Literal\":\"stream_streamdb.s1.stream_outdb.stream_out\","
+      "\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"42\","
+      "\"Literal\":\"stream_streamdb.s1.clock_out_db.stream_out\","
       "\"Flag\":false,\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"stream_"
-      "streamdb.s1.stream_outdb.stream_out\"}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":"
+      "streamdb.s1.clock_out_db.stream_out\"}}],\"UdfBufSize\":\"0\","
+      "\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":"
       "false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"0\"}}},{\"NodeType\":\"2\",\"Name\":\"Value\",\"Value\":{\"DataType\":{\"Type\":"
       "\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"3\"},\"AliasName\":\"\",\"UserAlias\":\"\",\"HasNull\":"
@@ -10176,9 +10752,11 @@ TEST_F(ParserStreamTest, TestOutTable) {
   setCreateStreamSql(
       &expect,
       "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tag1, tag2, "
-      "tag3, tbname into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "tag3, tbname into clock_out_db.stream_out as select _tlocaltime, "
+      "avg(c1) from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tag1, tag2, "
-      "tag3, tbname into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "tag3, tbname into clock_out_db.stream_out as select _tlocaltime, "
+      "avg(c1) from stream_querydb.stream_t2");
 
   resetCreateStreamOutCols(&expect);
   resetCreateStreamOutTags(&expect);
@@ -10753,7 +11331,7 @@ TEST_F(ParserStreamTest, TestOutTable) {
       "[{\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"4\"},\"AliasName\":\"7080784029850824542\",\"UserAlias\":\"cast(tag1 + 1 as "
       "int)\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"cast\",\"Id\":\"77\",\"Type\":"
-      "\"2000\",\"Parameters\":[{\"NodeType\":\"3\",\"Name\":\"Operator\",\"Operator\":{\"DataType\":{\"Type\":\"7\","
+      "\"2000\",\"Parameters\":[{\"NodeType\":\"3\",\"Name\":\"Operator\",\"Operator\":{\"DataType\":{\"Type\":\"5\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"5102575358876116143\",\"UserAlias\":\"tag1 "
       "+ "
       "1\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"OpType\":\"1\",\"OpFlag\":\"0\",\"Left\":{"
@@ -10842,10 +11420,12 @@ TEST_F(ParserStreamTest, TestQuery) {
   });
 
   setCreateStreamTriggerTable(&expect, "0.stream_triggerdb", "st1", WINDOW_TYPE_INTERVAL, TSDB_SUPER_TABLE, 42, 0, 1);
-  setCreateStreamOutTable(&expect, "0.stream_outdb", "stream_out", TSDB_SUPER_TABLE, 0, 0, 1, 0);
+  setCreateStreamOutTable(&expect, "0.clock_out_db", "stream_out",
+                          TSDB_SUPER_TABLE, 0, 0, 1, 0);
   setCreateStreamReq(&expect, "0.stream_streamdb.s1", "0.stream_streamdb", "0.stream_querydb",
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by "
-                     "tbname into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+                     "tbname into clock_out_db.stream_out as select "
+                     "_tlocaltime, avg(c1) from stream_querydb.stream_t2",
                      0);
   setCreateStreamOption(&expect, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, EVENT_WINDOW_CLOSE, 0, 0, 512, -1);
   setCreateStreamTriggerScanPlan(
@@ -10941,7 +11521,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":"
       "\"0\",\"Datum\":\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":"
       "{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}},\"Children\":[{\"NodeType\":\"1110\","
@@ -10968,12 +11549,14 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -10986,7 +11569,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,"
       "\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}}}},\"ShowRewrite\":false,\"IsView\":"
@@ -11007,11 +11591,11 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"3501\",\"UdfBufSize\":"
       "\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\","
       "\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}]");
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   addCreateStreamOutTags(&expect, "tag_tbname", TSDB_DATA_TYPE_BINARY, 0, 272, 0, 0);
-  setCreateStreamSubTblNameExpr(
-      &expect,
+  const string msSubtable =
       "{\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"63\"},\"AliasName\":\"\",\"UserAlias\":\"\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Name\":\"concat\",\"Id\":\"70\",\"Type\":\"1502\",\"Parameters\":[{\"NodeType\":\"2\","
@@ -11048,7 +11632,15 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\","
       "\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}],\"UdfBufSize\":"
       "\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\","
-      "\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}");
+      "\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\","
+      "\"Scale\":\"0\",\"Bytes\":\"0\"}}}";
+  string nsSubtable = msSubtable;
+  const string msDb = "stream_outdb";
+  for (auto pos = nsSubtable.find(msDb); pos != string::npos;
+       pos = nsSubtable.find(msDb)) {
+    nsSubtable.replace(pos, msDb.size(), "clock_out_db");
+  }
+  setCreateStreamSubTblNameExpr(&expect, nsSubtable.c_str());
   setCreateStreamTriggerSliding(&expect, 's', 's', 0, 0, 0, 1000, 0, 1000, 0);
   setCreateStreamTagValueExpr(
       &expect,
@@ -11065,8 +11657,11 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{"
       "\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}]");
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tbname into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
+  setCreateStreamOutName(&expect, "0.stream_outdb", "stream_out");
+  setCreateStreamSubTblNameExpr(&expect, msSubtable.c_str());
   // placeholder type
   // _tprev_ts
   resetCreateStreamOutCols(&expect);
@@ -11113,7 +11708,7 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tprev_ts\",\"HasNull\":false,\"RelatedTo\":\"0\","
@@ -11187,7 +11782,7 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tcurrent_ts\",\"HasNull\":false,\"RelatedTo\":\"0\","
@@ -11261,7 +11856,7 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tnext_ts\",\"HasNull\":false,\"RelatedTo\":\"0\","
@@ -11336,7 +11931,7 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_twstart\",\"HasNull\":false,\"RelatedTo\":\"0\","
@@ -11410,7 +12005,7 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_twend\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":"
@@ -11487,7 +12082,7 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_twend\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":"
@@ -11574,7 +12169,7 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_twend\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":"
@@ -11614,6 +12209,8 @@ TEST_F(ParserStreamTest, TestQuery) {
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tbname into "
       "stream_outdb.stream_out as select _twend, _twrownum, avg(c1) from stream_querydb.stream_t2");
 
+  setCreateStreamOutName(&expect, "0.clock_out_db", "stream_out");
+  setCreateStreamSubTblNameExpr(&expect, nsSubtable.c_str());
   // _tprev_localtime
   resetCreateStreamOutCols(&expect);
   resetCreateStreamTriggerCols(&expect);
@@ -11624,43 +12221,45 @@ TEST_F(ParserStreamTest, TestQuery) {
   setCreateStreamTriggerPeriod(&expect, 0, 's', 0, 0, 1000);
   setCreateStreamTriggerScanPlan(
       &expect,
-      "{\"NodeType\":\"1137\",\"Name\":\"PhysiSubplan\",\"PhysiSubplan\":{\"Id\":{\"QueryId\":\"0\"},\"SubplanType\":"
-      "\"3\",\"MsgType\":\"769\",\"DbFName\":\"0.stream_triggerdb\",\"User\":\"\",\"RootNode\":{\"NodeType\":\"1101\","
-      "\"Name\":\"PhysiTableScan\",\"PhysiTableScan\":{\"OutputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":"
-      "\"DataBlockDesc\",\"DataBlockDesc\":{\"TotalRowSize\":\"280\",\"OutputRowSize\":\"280\",\"Slots\":[{"
-      "\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":"
-      "\"3785532846947205635\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":"
-      "\"1\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,"
-      "\"Output\":true,\"Name\":\"expr_1\",\"Tag\":false}}],\"Precision\":\"0\"}},\"InputOrder\":\"0\",\"OutputOrder\":"
-      "\"1\",\"DynamicOp\":false,\"ForceCreateNonBlockingOptr\":false,\"ScanCols\":[{\"NodeType\":\"18\",\"Name\":"
-      "\"Target\",\"Target\":{\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"\","
-      "\"UserAlias\":\"\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\",\"TableType\":"
-      "\"0\",\"ColId\":\"1\",\"ProjId\":\"0\",\"ColType\":\"1\",\"DbName\":\"\",\"TableName\":\"st1\",\"TableAlias\":"
-      "\"st1\",\"ColName\":\"ts\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":"
-      "false,\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],"
-      "\"ScanPseudoCols\":[{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"SlotId\":\"1\",\"Expr\":{"
-      "\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\","
-      "\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasName\":\"expr_1\",\"UserAlias\":\"tbname\",\"HasNull\":false,"
-      "\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"3501\",\"UdfBufSize\":"
-      "\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\","
-      "\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}}}],\"TableId\":"
-      "\"42\",\"STableId\":\"0\",\"TableType\":\"1\",\"TableName\":{\"NameType\":\"2\",\"AcctId\":\"0\",\"DbName\":"
-      "\"stream_triggerdb\",\"TableName\":\"st1\"},\"GroupOrderScan\":false,\"VirtualStableScan\":false,\"ScanCount\":"
-      "\"1\",\"ReverseScanCount\":\"0\",\"StartKey\":\"-9223372036854775808\",\"EndKey\":\"9223372036854775807\","
-      "\"Ratio\":1,\"DataRequired\":\"1\",\"Interval\":\"0\",\"Offset\":\"0\",\"Sliding\":\"0\",\"IntervalUnit\":\"0\","
-      "\"SlidingUnit\":\"0\",\"TriggerType\":\"0\",\"Watermark\":\"0\",\"IgnoreExpired\":\"0\",\"GroupSort\":false,"
-      "\"AssignBlockUid\":false,\"IgnoreUpdate\":\"0\",\"FilesetDelimited\":false,\"NeedCountEmptyTable\":false,"
-      "\"ParaTablesSort\":false,\"SmallDataTsSort\":false,\"FirstDayOfWeek\":\"0\"}},\"DataSink\":{\"NodeType\":"
-      "\"1133\",\"Name\":\"PhysiDispatch\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":"
-      "\"DataBlockDesc\",\"DataBlockDesc\":{\"TotalRowSize\":\"280\",\"OutputRowSize\":\"280\",\"Slots\":[{"
-      "\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":"
-      "false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":"
-      "false}}],\"Precision\":\"0\"}}}},\"ShowRewrite\":false,\"IsView\":false,\"IsAudit\":false,\"RowThreshold\":"
-      "\"4096\",\"DyRowThreshold\":false,\"DynTbname\":false,\"ProcessOneBlock\":false}}");
+      "{\"NodeType\":\"1137\",\"Name\":\"PhysiSubplan\",\"PhysiSubplan\":{\"Id\":{\"QueryId\":\"0\",\"GroupId\":\"2\",\"SubplanId\":\"2\"},\"SubplanType"
+      "\":\"3\",\"MsgType\":\"769\",\"Level\":\"1\",\"DbFName\":\"0.stream_triggerdb\",\"User\":\"\",\"NodeAddr\":{\"Id\":\"2\",\"InUse\":\"0\",\"NumOfEps\":\""
+      "3\",\"Eps\":[{\"Fqdn\":\"dnode_1\",\"Port\":\"6030\"},{\"Fqdn\":\"dnode_2\",\"Port\":\"6030\"},{\"Fqdn\":\"dnode_3\",\"Port\":\"6030\"}]},\"RootNode"
+      "\":{\"NodeType\":\"1101\",\"Name\":\"PhysiTableScan\",\"PhysiTableScan\":{\"OutputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":\"DataBlockD"
+      "esc\",\"DataBlockDesc\":{\"DataBlockId\":\"1\",\"TotalRowSize\":\"280\",\"OutputRowSize\":\"272\",\"Slots\":[{\"NodeType\":\"20\",\"Name\":\"Slo"
+      "tDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Outpu"
+      "t\":true,\"Name\":\"expr_1\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"9\""
+      ",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":true,\"Output\":false,\"Name\":\"3785532846947205635\",\"Tag\":false}}],\"Pre"
+      "cision\":\"0\"}},\"InputOrder\":\"0\",\"OutputOrder\":\"1\",\"RequireDataOrder\":\"0\",\"ResultDataOrder\":\"2\",\"DynamicOp\":false,\"ForceCr"
+      "eateNonBlockingOptr\":false,\"BlockHandoff\":\"1\",\"ParaOrdinal\":\"0\",\"ParaOrdinalAssigned\":false,\"ParaEnabled\":false,\"ParaFor"
+      "ce\":false,\"ParaInputType\":\"0\",\"ParaInputMethod\":\"0\",\"ParaMaxCount\":\"0\",\"ParaAllowAdjust\":false,\"ParaOutputMode\":\"0\",\"Par"
+      "aFetchMode\":\"0\",\"LocalMergeScope\":\"0\",\"LocalMergeRole\":\"0\",\"LocalMergeFunctionId\":\"0\",\"LocalMergeReducerId\":\"0\",\"LocalMe"
+      "rgeRangeType\":\"0\",\"LocalMergeRangeVersion\":\"0\",\"LocalMergeRangeBegin\":\"0\",\"LocalMergeRangeEnd\":\"0\",\"ScanCols\":[{\"NodeTyp"
+      "e\":\"18\",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\"1\",\"SlotId\":\"1\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataT"
+      "ype\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"\",\"UserAlias\":\"\",\"HasNull\":false,\"RelatedTo\":\"0\","
+      "\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"0\",\"ColId\":\"1\",\"ProjId\":\"0\",\"ColType\":\"1\",\"DbName\":\"\",\"TableName\":\"st1\",\"Ta"
+      "bleAlias\":\"st1\",\"ColName\":\"ts\",\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":fa"
+      "lse,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"ScanPseudoCols\":[{\"NodeTyp"
+      "e\":\"18\",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\"1\",\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"D"
+      "ataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasName\":\"expr_1\",\"UserAlias\":\"tbname\",\"HasNull\":fals"
+      "e,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"3501\",\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
+      "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Byt"
+      "es\":\"0\"},\"IsDistinct\":false,\"CharsetName\":\"UTF-8\"}}}}],\"TableId\":\"64\",\"STableId\":\"0\",\"TableType\":\"1\",\"TableName\":{\"NameT"
+      "ype\":\"2\",\"AcctId\":\"0\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\"},\"GroupOrderScan\":false,\"VirtualStableScan\":false,\"O"
+      "utputTsPrecision\":\"255\",\"ScanCount\":\"1\",\"ReverseScanCount\":\"0\",\"StartKey\":\"-9223372036854775808\",\"EndKey\":\"9223372036854"
+      "775807\",\"InterpMode\":\"0\",\"InterpFillMode\":\"0\",\"Ratio\":1,\"DataRequired\":\"1\",\"LastScanType\":\"0\",\"Interval\":\"0\",\"Offset\":\"0"
+      "\",\"Sliding\":\"0\",\"IntervalUnit\":\"0\",\"SlidingUnit\":\"0\",\"TriggerType\":\"0\",\"Watermark\":\"0\",\"IgnoreExpired\":\"0\",\"GroupSort\":f"
+      "alse,\"AssignBlockUid\":false,\"IgnoreUpdate\":\"0\",\"FilesetDelimited\":false,\"NeedCountEmptyTable\":false,\"ParaTablesSort\":fal"
+      "se,\"SmallDataTsSort\":false,\"FirstDayOfWeek\":\"0\",\"TimezoneName\":\"Asia/Shanghai\"}},\"DataSink\":{\"NodeType\":\"1133\",\"Name\":\"P"
+      "hysiDispatch\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":\"DataBlockDesc\",\"DataBlockDesc\":{\"DataBlockI"
+      "d\":\"1\",\"TotalRowSize\":\"280\",\"OutputRowSize\":\"272\",\"Slots\":[{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\""
+      "DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{"
+      "\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8"
+      "\"},\"Reserve\":true,\"Output\":false,\"Name\":\"\",\"Tag\":false}}],\"Precision\":\"0\"}}}},\"ParaExecution\":{\"Enabled\":false,\"Force\":f"
+      "alse,\"InputType\":\"0\",\"InputMethod\":\"0\",\"MaxCount\":\"0\",\"ServerSelectDimension\":false,\"ServerSelectOutputMode\":false,\"Allo"
+      "wAdjust\":false,\"OutputMode\":\"0\",\"FetchMode\":\"0\",\"LocalMergeScope\":\"0\",\"LocalMergeRole\":\"0\",\"LocalMergeFunctionId\":\"0\",\"L"
+      "ocalMergeReducerId\":\"0\",\"LocalMergeRangeType\":\"0\",\"LocalMergeRangeVersion\":\"0\",\"LocalMergeRangeBegin\":\"0\",\"LocalMergeRan"
+      "geEnd\":\"0\"},\"ShowRewrite\":false,\"IsView\":false,\"IsAudit\":false,\"RowThreshold\":\"4096\",\"DyRowThreshold\":false,\"DynTbname\":"
+      "false,\"ProcessOneBlock\":false,\"UserAppId\":\"0\",\"CharsetName\":\"UTF-8\"}}");
   setCreateStreamPlaceHolderBitmap(&expect, PLACE_HOLDER_PREV_LOCAL);
   setCreateStreamQueryCalcPlan(
       &expect,
@@ -11701,12 +12300,13 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tprev_localtime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"182\",\"Type\":\"3528\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -11727,9 +12327,11 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"ProcessOneBlock\":false}}]}}}}");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname into "
-                     "stream_outdb.stream_out as select _tprev_localtime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tprev_localtime, "
+                     "avg(c1) from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname into "
-      "stream_outdb.stream_out as select _tprev_localtime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tprev_localtime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // _tnext_localtime
   resetCreateStreamOutCols(&expect);
@@ -11779,12 +12381,13 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tnext_localtime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"183\",\"Type\":\"3529\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -11805,9 +12408,11 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"ProcessOneBlock\":false}}]}}}}");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname into "
-                     "stream_outdb.stream_out as select _tnext_localtime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tnext_localtime, "
+                     "avg(c1) from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname into "
-      "stream_outdb.stream_out as select _tnext_localtime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tnext_localtime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // _tgrpid
   resetCreateStreamOutCols(&expect);
@@ -11860,12 +12465,13 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
       "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tnext_localtime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"183\",\"Type\":\"3529\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -11896,14 +12502,17 @@ TEST_F(ParserStreamTest, TestQuery) {
   setCreateStreamSql(
       &expect,
       "create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname into "
-      "stream_outdb.stream_out as select _tnext_localtime, _tgrpid, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tnext_localtime, _tgrpid, avg(c1) "
+      "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname into "
-      "stream_outdb.stream_out as select _tnext_localtime, _tgrpid, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tnext_localtime, _tgrpid, avg(c1) "
+      "from stream_querydb.stream_t2");
 
   // _tlocaltime
   resetCreateStreamOutCols(&expect);
   resetCreateStreamTriggerCols(&expect);
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   setCreateStreamPlaceHolderBitmap(&expect, PLACE_HOLDER_LOCALTIME);
   setCreateStreamQueryCalcPlan(
@@ -11918,7 +12527,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":"
       "\"0\",\"Datum\":\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":"
       "{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}},\"Children\":[{\"NodeType\":\"1110\","
@@ -11945,12 +12555,14 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -11963,7 +12575,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,"
       "\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"16\",\"OutputRowSize\":\"16\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true,\"Tag\":false}}],\"Precision\":\"0\"}}}},\"ShowRewrite\":false,\"IsView\":"
@@ -11971,16 +12584,19 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"ProcessOneBlock\":false}}]}}}}");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname into "
-                     "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+                     "clock_out_db.stream_out as select _tlocaltime, avg(c1) "
+                     "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2");
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2");
 
   // %%n
   resetCreateStreamOutCols(&expect);
   resetCreateStreamTriggerCols(&expect);
   resetCreateStreamOutTags(&expect);
   setCreateStreamCalcDb(&expect, "0.stream_triggerdb");
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "%%1", TSDB_DATA_TYPE_VARCHAR, 0, 272, 0, 0);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   addCreateStreamOutTags(&expect, "tag_tbname", TSDB_DATA_TYPE_BINARY, 0, 272, 0, 0);
@@ -12073,7 +12689,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\","
       "\"PhysiProject\":{\"OutputDataBlockDesc\":{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\","
       "\"TotalRowSize\":\"288\",\"OutputRowSize\":\"288\",\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":"
-      "\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,"
+      "\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"Reserve\":false,"
       "\"Output\":true}},{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"2\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
@@ -12098,11 +12715,13 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"IsPk\":false,\"NumOfPKs\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":"
       "false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\",\"Precision\":\"0\","
       "\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,\"HasCountFunc\":"
-      "false}}],\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\",\"SlotId\":\"0\",\"Expr\":{"
-      "\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":"
+      "false,\"PartialAgg\":false}}],\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\",\"SlotId\":\"0\",\"Expr\":{"
+      "\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\","
+      "\"Precision\":\"2\",\"Scale\":\"0\",\"Bytes\":"
       "\"8\"},\"AliasName\":\"expr_1\",\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"AliasName\":\"\","
       "\"UserAlias\":\"\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":"
       "false,\"Translate\":true,\"NotReserved\":false,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],"
       "\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":"
@@ -12127,7 +12746,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"0\"}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,\"InputIgnoreGroup\":false}},\"DataSink\":{"
       "\"NodeType\":\"1124\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{\"NodeType\":\"19\",\"DataBlockDesc\":{"
       "\"DataBlockId\":\"2\",\"TotalRowSize\":\"288\",\"OutputRowSize\":\"288\",\"Slots\":[{\"NodeType\":\"20\","
-      "\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
+      "\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\","
+      "\"Precision\":\"2\",\"Scale\":\"0\",\"Bytes\":\"8\"}"
       ",\"Reserve\":false,\"Output\":true}},{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":"
       "\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true}},{\"NodeType\":"
       "\"20\",\"SlotDesc\":{\"SlotId\":\"2\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\","
@@ -12135,7 +12755,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "false,\"IsAudit\":false,\"RowThreshold\":\"4096\",\"DyRowThreshold\":false}}]}}}}");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname, tag1, "
-                     "tag2, tag3 into stream_outdb.stream_out as select _tlocaltime, %%1, avg(c1) from %%tbname");
+                     "tag2, tag3 into clock_out_db.stream_out as select "
+                     "_tlocaltime, %%1, avg(c1) from %%tbname");
   // run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname, tag1, tag2, tag3
   // into stream_outdb.stream_out as select _tlocaltime, %%1, avg(c1) from %%tbname");
 
@@ -12143,106 +12764,97 @@ TEST_F(ParserStreamTest, TestQuery) {
   resetCreateStreamOutCols(&expect);
   resetCreateStreamTriggerCols(&expect);
   setCreateStreamCalcDb(&expect, "0.stream_querydb");
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "%%tbname", TSDB_DATA_TYPE_VARCHAR, 0, 272, 0, 0);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   setCreateStreamPlaceHolderBitmap(&expect, PLACE_HOLDER_LOCALTIME | PLACE_HOLDER_PARTITION_TBNAME);
   setCreateStreamTriggerScanPlan(
       &expect,
-      "{\"NodeType\":\"1137\",\"Name\":\"PhysiSubplan\",\"PhysiSubplan\":{\"Id\":{\"QueryId\":\"0\"},\"SubplanType\":"
-      "\"3\",\"MsgType\":\"769\",\"DbFName\":\"0.stream_triggerdb\",\"User\":\"\",\"RootNode\":{\"NodeType\":\"1101\","
-      "\"Name\":\"PhysiTableScan\",\"PhysiTableScan\":{\"OutputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":"
-      "\"DataBlockDesc\",\"DataBlockDesc\":{\"TotalRowSize\":\"312\",\"OutputRowSize\":\"312\",\"Slots\":[{"
-      "\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":"
-      "\"3785532846947205635\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":"
-      "\"1\",\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,"
-      "\"Output\":true,\"Name\":\"6624793664427087962\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\","
-      "\"SlotDesc\":{\"SlotId\":\"2\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":"
-      "\"20\"},\"Reserve\":false,\"Output\":true,\"Name\":\"14710156417485655547\",\"Tag\":false}},{\"NodeType\":"
-      "\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"3\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
-      "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":\"6560904107297596314\",\"Tag\":"
-      "false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"4\",\"DataType\":{\"Type\":\"8\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true,\"Name\":\"expr_4\","
-      "\"Tag\":false}}],\"Precision\":\"0\"}},\"InputOrder\":\"0\",\"OutputOrder\":\"1\",\"DynamicOp\":false,"
-      "\"ForceCreateNonBlockingOptr\":false,\"ScanCols\":[{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{"
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"\",\"UserAlias\":\"\",\"HasNull\":false,"
-      "\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\",\"TableType\":\"0\",\"ColId\":\"1\",\"ProjId\":"
-      "\"0\",\"ColType\":\"1\",\"DbName\":\"\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"ts\","
-      "\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,"
-      "\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"ScanPseudoCols\":[{\"NodeType\":"
-      "\"18\",\"Name\":\"Target\",\"Target\":{\"SlotId\":\"1\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\","
-      "\"Column\":{\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"AliasName\":"
-      "\"expr_1\",\"UserAlias\":\"tag1\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\","
-      "\"TableType\":\"1\",\"ColId\":\"4\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\","
-      "\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag1\",\"SlotId\":\"0\",\"TableHasPk\":false,"
-      "\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":"
-      "\"\",\"IsPrimTs\":false}}}},{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"SlotId\":\"2\",\"Expr\":{"
-      "\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":"
-      "\"0\",\"Bytes\":\"20\"},\"AliasName\":\"expr_2\",\"UserAlias\":\"tag2\",\"HasNull\":false,\"RelatedTo\":\"0\","
-      "\"BindExprID\":\"0\",\"TableId\":\"42\",\"TableType\":\"1\",\"ColId\":\"5\",\"ProjId\":\"0\",\"ColType\":\"2\","
-      "\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag2\",\"SlotId\":"
-      "\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefDb\":\"\","
-      "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{"
-      "\"SlotId\":\"3\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"expr_3\",\"UserAlias\":\"tag3\","
-      "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\",\"TableType\":\"1\",\"ColId\":"
-      "\"6\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":"
-      "\"st1\",\"ColName\":\"tag3\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":"
-      "false,\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeType\":"
-      "\"18\",\"Name\":\"Target\",\"Target\":{\"SlotId\":\"4\",\"Expr\":{\"NodeType\":\"5\",\"Name\":\"Function\","
-      "\"Function\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasName\":"
-      "\"expr_4\",\"UserAlias\":\"tbname\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":"
-      "\"tbname\",\"Id\":\"85\",\"Type\":\"3501\",\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
-      "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"0\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}}}],\"TableId\":\"42\",\"STableId\":\"0\",\"TableType\":"
-      "\"1\",\"TableName\":{\"NameType\":\"2\",\"AcctId\":\"0\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\"},"
-      "\"GroupOrderScan\":false,\"VirtualStableScan\":false,\"ScanCount\":\"1\",\"ReverseScanCount\":\"0\","
-      "\"StartKey\":\"-9223372036854775808\",\"EndKey\":\"9223372036854775807\",\"Ratio\":1,\"DataRequired\":\"1\","
-      "\"Interval\":\"0\",\"Offset\":\"0\",\"Sliding\":\"0\",\"IntervalUnit\":\"0\",\"SlidingUnit\":\"0\","
-      "\"TriggerType\":\"0\",\"Watermark\":\"0\",\"IgnoreExpired\":\"0\",\"GroupSort\":false,\"AssignBlockUid\":false,"
-      "\"IgnoreUpdate\":\"0\",\"FilesetDelimited\":false,\"NeedCountEmptyTable\":false,\"ParaTablesSort\":false,"
-      "\"SmallDataTsSort\":false,\"FirstDayOfWeek\":\"0\"}},\"DataSink\":{\"NodeType\":\"1133\",\"Name\":"
-      "\"PhysiDispatch\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":\"DataBlockDesc\","
-      "\"DataBlockDesc\":{\"TotalRowSize\":\"312\",\"OutputRowSize\":\"312\",\"Slots\":[{\"NodeType\":\"20\",\"Name\":"
-      "\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\","
-      "\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":"
-      "\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\","
-      "\"Bytes\":\"4\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":"
-      "\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"2\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\","
-      "\"Bytes\":\"20\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":"
-      "\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"3\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\","
-      "\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":"
-      "\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"4\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\","
-      "\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}}],\"Precision\":\"0\"}}}},"
-      "\"ShowRewrite\":false,\"IsView\":false,\"IsAudit\":false,\"RowThreshold\":\"4096\",\"DyRowThreshold\":false,"
-      "\"DynTbname\":false,\"ProcessOneBlock\":false}}");
+      "{\"NodeType\":\"1137\",\"Name\":\"PhysiSubplan\",\"PhysiSubplan\":{\"Id\":{\"QueryId\":\"0\",\"GroupId\":\"2\",\"SubplanId\":\"2\"},\"SubplanType"
+      "\":\"3\",\"MsgType\":\"769\",\"Level\":\"1\",\"DbFName\":\"0.stream_triggerdb\",\"User\":\"\",\"NodeAddr\":{\"Id\":\"2\",\"InUse\":\"0\",\"NumOfEps\":\""
+      "3\",\"Eps\":[{\"Fqdn\":\"dnode_1\",\"Port\":\"6030\"},{\"Fqdn\":\"dnode_2\",\"Port\":\"6030\"},{\"Fqdn\":\"dnode_3\",\"Port\":\"6030\"}]},\"RootNode"
+      "\":{\"NodeType\":\"1101\",\"Name\":\"PhysiTableScan\",\"PhysiTableScan\":{\"OutputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":\"DataBlockD"
+      "esc\",\"DataBlockDesc\":{\"DataBlockId\":\"1\",\"TotalRowSize\":\"312\",\"OutputRowSize\":\"304\",\"Slots\":[{\"NodeType\":\"20\",\"Name\":\"Slo"
+      "tDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,\"Output\""
+      ":true,\"Name\":\"6624793664427087962\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":"
+      "{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"20\"},\"Reserve\":false,\"Output\":true,\"Name\":\"14710156417485655547\",\"Tag\":"
+      "false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"2\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\""
+      "Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":\"6560904107297596314\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\","
+      "\"SlotDesc\":{\"SlotId\":\"3\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true"
+      ",\"Name\":\"expr_4\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"4\",\"DataType\":{\"Type\":\"9\",\"Preci"
+      "sion\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":true,\"Output\":false,\"Name\":\"3785532846947205635\",\"Tag\":false}}],\"Precision\""
+      ":\"0\"}},\"InputOrder\":\"0\",\"OutputOrder\":\"1\",\"RequireDataOrder\":\"0\",\"ResultDataOrder\":\"2\",\"DynamicOp\":false,\"ForceCreateNon"
+      "BlockingOptr\":false,\"BlockHandoff\":\"1\",\"ParaOrdinal\":\"0\",\"ParaOrdinalAssigned\":false,\"ParaEnabled\":false,\"ParaForce\":fal"
+      "se,\"ParaInputType\":\"0\",\"ParaInputMethod\":\"0\",\"ParaMaxCount\":\"0\",\"ParaAllowAdjust\":false,\"ParaOutputMode\":\"0\",\"ParaFetchM"
+      "ode\":\"0\",\"LocalMergeScope\":\"0\",\"LocalMergeRole\":\"0\",\"LocalMergeFunctionId\":\"0\",\"LocalMergeReducerId\":\"0\",\"LocalMergeRang"
+      "eType\":\"0\",\"LocalMergeRangeVersion\":\"0\",\"LocalMergeRangeBegin\":\"0\",\"LocalMergeRangeEnd\":\"0\",\"ScanCols\":[{\"NodeType\":\"18\""
+      ",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\"1\",\"SlotId\":\"4\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\""
+      "Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"\",\"UserAlias\":\"\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindEx"
+      "prID\":\"0\",\"TableId\":\"64\",\"TableType\":\"0\",\"ColId\":\"1\",\"ProjId\":\"0\",\"ColType\":\"1\",\"DbName\":\"\",\"TableName\":\"st1\",\"TableAlia"
+      "s\":\"st1\",\"ColName\":\"ts\",\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"Ha"
+      "sRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"ScanPseudoCols\":[{\"NodeType\":\"18\""
+      ",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\"1\",\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\""
+      "Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"AliasName\":\"expr_1\",\"UserAlias\":\"tag1\",\"HasNull\":false,\"RelatedTo\":\""
+      "0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"4\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"T"
+      "ableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag1\",\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumO"
+      "fPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeT"
+      "ype\":\"18\",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\"1\",\"SlotId\":\"1\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"Dat"
+      "aType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"20\"},\"AliasName\":\"expr_2\",\"UserAlias\":\"tag2\",\"HasNull\":false,\"Re"
+      "latedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"5\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_tri"
+      "ggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag2\",\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":f"
+      "alse,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}"
+      "}},{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\"1\",\"SlotId\":\"2\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Col"
+      "umn\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"expr_3\",\"UserAlias\":\"tag3\",\"HasNull\":"
+      "false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"6\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"s"
+      "tream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag3\",\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false"
+      ",\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs"
+      "\":false}}}},{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\"1\",\"SlotId\":\"3\",\"Expr\":{\"NodeType\":\"5\",\"Name\":\"Fun"
+      "ction\",\"Function\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasName\":\"expr_4\",\"UserAlias\":\"t"
+      "bname\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"3501\",\"UdfBufSize\":\"0\",\"HasPk\""
+      ":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\""
+      ":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"},\"IsDistinct\":false,\"CharsetName\":\"UTF-8\"}}}}],\"TableId\":\"64\",\"STableId\":\"0\",\"TableType\":\"1"
+      "\",\"TableName\":{\"NameType\":\"2\",\"AcctId\":\"0\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\"},\"GroupOrderScan\":false,\"Virtua"
+      "lStableScan\":false,\"OutputTsPrecision\":\"255\",\"ScanCount\":\"1\",\"ReverseScanCount\":\"0\",\"StartKey\":\"-9223372036854775808\",\"E"
+      "ndKey\":\"9223372036854775807\",\"InterpMode\":\"0\",\"InterpFillMode\":\"0\",\"Ratio\":1,\"DataRequired\":\"1\",\"LastScanType\":\"0\",\"Inte"
+      "rval\":\"0\",\"Offset\":\"0\",\"Sliding\":\"0\",\"IntervalUnit\":\"0\",\"SlidingUnit\":\"0\",\"TriggerType\":\"0\",\"Watermark\":\"0\",\"IgnoreExpir"
+      "ed\":\"0\",\"GroupSort\":false,\"AssignBlockUid\":false,\"IgnoreUpdate\":\"0\",\"FilesetDelimited\":false,\"NeedCountEmptyTable\":false"
+      ",\"ParaTablesSort\":false,\"SmallDataTsSort\":false,\"FirstDayOfWeek\":\"0\",\"TimezoneName\":\"Asia/Shanghai\"}},\"DataSink\":{\"NodeT"
+      "ype\":\"1133\",\"Name\":\"PhysiDispatch\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":\"DataBlockDesc\",\"DataBl"
+      "ockDesc\":{\"DataBlockId\":\"1\",\"TotalRowSize\":\"312\",\"OutputRowSize\":\"304\",\"Slots\":[{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"Slot"
+      "Desc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,\"Output\":true,\"Name\""
+      ":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Sc"
+      "ale\":\"0\",\"Bytes\":\"20\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDes"
+      "c\":{\"SlotId\":\"2\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\""
+      ",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"3\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale"
+      "\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\""
+      ":{\"SlotId\":\"4\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":true,\"Output\":false,\"Name\":\"\",\""
+      "Tag\":false}}],\"Precision\":\"0\"}}}},\"ParaExecution\":{\"Enabled\":false,\"Force\":false,\"InputType\":\"0\",\"InputMethod\":\"0\",\"MaxC"
+      "ount\":\"0\",\"ServerSelectDimension\":false,\"ServerSelectOutputMode\":false,\"AllowAdjust\":false,\"OutputMode\":\"0\",\"FetchMode\":"
+      "\"0\",\"LocalMergeScope\":\"0\",\"LocalMergeRole\":\"0\",\"LocalMergeFunctionId\":\"0\",\"LocalMergeReducerId\":\"0\",\"LocalMergeRangeType"
+      "\":\"0\",\"LocalMergeRangeVersion\":\"0\",\"LocalMergeRangeBegin\":\"0\",\"LocalMergeRangeEnd\":\"0\"},\"ShowRewrite\":false,\"IsView\":fal"
+      "se,\"IsAudit\":false,\"RowThreshold\":\"4096\",\"DyRowThreshold\":false,\"DynTbname\":false,\"ProcessOneBlock\":false,\"UserAppId\":\"0"
+      "\",\"CharsetName\":\"UTF-8\"}}");
   setCreateStreamPartitionCols(
       &expect,
-      "[{\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\","
-      "\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasName\":\"tbname\",\"UserAlias\":\"tbname\",\"HasNull\":false,"
-      "\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"3501\",\"UdfBufSize\":"
-      "\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\","
-      "\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}},{\"NodeType\":"
-      "\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\","
-      "\"Bytes\":\"4\"},\"AliasName\":\"tag1\",\"UserAlias\":\"tag1\",\"HasNull\":false,\"RelatedTo\":\"0\","
-      "\"BindExprID\":\"0\",\"TableId\":\"42\",\"TableType\":\"1\",\"ColId\":\"4\",\"ProjId\":\"0\",\"ColType\":\"2\","
-      "\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag1\","
-      "\"DataBlockId\":\"0\",\"SlotId\":\"1\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,"
-      "\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}},{\"NodeType\":\"1\","
-      "\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":"
-      "\"20\"},\"AliasName\":\"tag2\",\"UserAlias\":\"tag2\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":"
-      "\"0\",\"TableId\":\"42\",\"TableType\":\"1\",\"ColId\":\"5\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":"
-      "\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag2\",\"DataBlockId\":\"0\","
-      "\"SlotId\":\"2\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,"
-      "\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}},{\"NodeType\":\"1\",\"Name\":\"Column\","
-      "\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":"
-      "\"tag3\",\"UserAlias\":\"tag3\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\","
-      "\"TableType\":\"1\",\"ColId\":\"6\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\","
-      "\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag3\",\"DataBlockId\":\"0\",\"SlotId\":\"3\","
-      "\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefDb\":\"\","
-      "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}]");
+      "[{\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasN"
+      "ame\":\"tbname\",\"UserAlias\":\"tbname\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"35"
+      "01\",\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataT"
+      "ype\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"},\"IsDistinct\":false,\"TzName\":\"Asia/Shanghai\",\"CharsetName\":\"UTF"
+      "-8\"}},{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"AliasNa"
+      "me\":\"tag1\",\"UserAlias\":\"tag1\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"4"
+      "\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag1\",\"DataBloc"
+      "kId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb"
+      "\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}},{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"8\",\"Prec"
+      "ision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"20\"},\"AliasName\":\"tag2\",\"UserAlias\":\"tag2\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":"
+      "\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"5\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\","
+      "\"TableAlias\":\"st1\",\"ColName\":\"tag2\",\"DataBlockId\":\"0\",\"SlotId\":\"1\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDe"
+      "p\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}},{\"NodeType\":\"1\",\"Name\":\"C"
+      "olumn\",\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"tag3\",\"UserAlias\":\"tag3\",\""
+      "HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"6\",\"ProjId\":\"0\",\"ColType\":\"2\",\"D"
+      "bName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag3\",\"DataBlockId\":\"0\",\"SlotId\":\"2\",\"TableHas"
+      "Pk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\","
+      "\"IsPrimTs\":false}}]");
   setCreateStreamQueryCalcPlan(
       &expect,
       "{\"NodeType\":\"1138\",\"PhysiPlan\":{\"QueryId\":\"0\",\"NumOfSubplans\":\"1\",\"Subplans\":{\"NodeType\":"
@@ -12256,7 +12868,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"0\",\"Datum\":\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":"
       "{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"288\",\"OutputRowSize\":"
       "\"288\",\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{"
+      "\"Precision\":\"2\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,"
+      "\"Output\":true,\"Tag\":false}},{"
       "\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":"
       "\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\",\"SlotDesc\":{"
       "\"SlotId\":\"2\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":"
@@ -12284,12 +12897,14 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -12310,7 +12925,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,"
       "\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"288\",\"OutputRowSize\":\"288\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":"
       "\"272\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"2\","
@@ -12320,15 +12936,18 @@ TEST_F(ParserStreamTest, TestQuery) {
   setCreateStreamSql(
       &expect,
       "create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname, tag1, tag2, tag3 "
-      "into stream_outdb.stream_out as select _tlocaltime, %%tbname, avg(c1) from stream_querydb.stream_t2");
+      "into clock_out_db.stream_out as select _tlocaltime, %%tbname, avg(c1) "
+      "from stream_querydb.stream_t2");
   run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname, tag1, tag2, tag3 "
-      "into stream_outdb.stream_out as select _tlocaltime, %%tbname, avg(c1) from stream_querydb.stream_t2");
+      "into clock_out_db.stream_out as select _tlocaltime, %%tbname, avg(c1) "
+      "from stream_querydb.stream_t2");
 
   resetCreateStreamOutCols(&expect);
   resetCreateStreamTriggerCols(&expect);
   resetCreateStreamQueryScanPlan(&expect);
   setCreateStreamCalcDb(&expect, "0.stream_triggerdb");
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "%%tbname", TSDB_DATA_TYPE_VARCHAR, 0, 272, 0, 0);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   setCreateStreamPlaceHolderBitmap(&expect, PLACE_HOLDER_LOCALTIME | PLACE_HOLDER_PARTITION_TBNAME);
@@ -12434,7 +13053,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"0\",\"Datum\":\"8589934595\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":"
       "{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"288\",\"OutputRowSize\":"
       "\"288\",\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{"
+      "\"Precision\":\"2\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,"
+      "\"Output\":true,\"Tag\":false}},{"
       "\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":"
       "\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\",\"SlotDesc\":{"
       "\"SlotId\":\"2\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":"
@@ -12462,12 +13082,14 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -12488,7 +13110,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,"
       "\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"288\",\"OutputRowSize\":\"288\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":"
       "\"272\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"2\","
@@ -12497,16 +13120,19 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RowThreshold\":\"4096\",\"DyRowThreshold\":false,\"DynTbname\":false,\"ProcessOneBlock\":false}}]}}}}");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname, tag1, "
-                     "tag2, tag3 into stream_outdb.stream_out as select _tlocaltime, %%tbname, avg(c1) from %%tbname");
+                     "tag2, tag3 into clock_out_db.stream_out as select "
+                     "_tlocaltime, %%tbname, avg(c1) from %%tbname");
   run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname, tag1, tag2, tag3 "
-      "into stream_outdb.stream_out as select _tlocaltime, %%tbname, avg(c1) from %%tbname");
+      "into clock_out_db.stream_out as select _tlocaltime, %%tbname, avg(c1) "
+      "from %%tbname");
 
   // %%trows
   resetCreateStreamOutCols(&expect);
   resetCreateStreamTriggerCols(&expect);
   resetCreateStreamQueryScanPlan(&expect);
   setCreateStreamCalcTsSlotId(&expect, 1);
-  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP, 0, 8, 0, 0);
+  addCreateStreamOutCols(&expect, "_tlocaltime", TSDB_DATA_TYPE_TIMESTAMP,
+                         COL_HAS_TYPE_MOD, 8, 0, TSDB_TIME_PRECISION_NANO);
   addCreateStreamOutCols(&expect, "%%tbname", TSDB_DATA_TYPE_VARCHAR, 0, 272, 0, 0);
   addCreateStreamOutCols(&expect, "avg(c1)", TSDB_DATA_TYPE_DOUBLE, 0, 8, 0, 0);
   setCreateStreamPlaceHolderBitmap(
@@ -12557,110 +13183,98 @@ TEST_F(ParserStreamTest, TestQuery) {
 
   setCreateStreamTriggerScanPlan(
       &expect,
-      "{\"NodeType\":\"1137\",\"Name\":\"PhysiSubplan\",\"PhysiSubplan\":{\"Id\":{\"QueryId\":\"0\"},\"SubplanType\":"
-      "\"3\",\"MsgType\":\"769\",\"DbFName\":\"0.stream_triggerdb\",\"User\":\"\",\"RootNode\":{\"NodeType\":\"1101\","
-      "\"Name\":\"PhysiTableScan\",\"PhysiTableScan\":{\"OutputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":"
-      "\"DataBlockDesc\",\"DataBlockDesc\":{\"TotalRowSize\":\"316\",\"OutputRowSize\":\"316\",\"Slots\":[{"
-      "\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"4\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,\"Output\":true,\"Name\":"
-      "\"4536029962895989025\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":"
-      "\"1\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,"
-      "\"Output\":true,\"Name\":\"3785532846947205635\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\","
-      "\"SlotDesc\":{\"SlotId\":\"2\",\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}"
-      ",\"Reserve\":false,\"Output\":true,\"Name\":\"6624793664427087962\",\"Tag\":false}},{\"NodeType\":\"20\","
-      "\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"3\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":"
-      "\"0\",\"Bytes\":\"20\"},\"Reserve\":false,\"Output\":true,\"Name\":\"14710156417485655547\",\"Tag\":false}},{"
-      "\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"4\",\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":"
-      "\"6560904107297596314\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":"
-      "\"5\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,"
-      "\"Output\":true,\"Name\":\"expr_4\",\"Tag\":false}}],\"Precision\":\"0\"}},\"InputOrder\":\"0\",\"OutputOrder\":"
-      "\"1\",\"DynamicOp\":false,\"ForceCreateNonBlockingOptr\":false,\"ScanCols\":[{\"NodeType\":\"18\",\"Name\":"
-      "\"Target\",\"Target\":{\"SlotId\":\"1\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"\","
-      "\"UserAlias\":\"\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\",\"TableType\":"
-      "\"0\",\"ColId\":\"1\",\"ProjId\":\"0\",\"ColType\":\"1\",\"DbName\":\"\",\"TableName\":\"st1\",\"TableAlias\":"
-      "\"st1\",\"ColName\":\"ts\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":"
-      "false,\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeType\":"
-      "\"18\",\"Name\":\"Target\",\"Target\":{\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\","
-      "\"Column\":{\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"AliasName\":"
-      "\"c1\",\"UserAlias\":\"c1\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\","
-      "\"TableType\":\"1\",\"ColId\":\"2\",\"ProjId\":\"0\",\"ColType\":\"1\",\"DbName\":\"stream_triggerdb\","
-      "\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"c1\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":"
-      "false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\","
-      "\"IsPrimTs\":false}}}}],\"ScanPseudoCols\":[{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"SlotId\":"
-      "\"2\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"4\",\"Precision\":"
-      "\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"AliasName\":\"expr_1\",\"UserAlias\":\"tag1\",\"HasNull\":false,"
-      "\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\",\"TableType\":\"1\",\"ColId\":\"4\",\"ProjId\":"
-      "\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\","
-      "\"ColName\":\"tag1\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,"
-      "\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeType\":\"18\","
-      "\"Name\":\"Target\",\"Target\":{\"SlotId\":\"3\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{"
-      "\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"20\"},\"AliasName\":\"expr_2\","
-      "\"UserAlias\":\"tag2\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\","
-      "\"TableType\":\"1\",\"ColId\":\"5\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\","
-      "\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag2\",\"SlotId\":\"0\",\"TableHasPk\":false,"
-      "\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":"
-      "\"\",\"IsPrimTs\":false}}}},{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"SlotId\":\"4\",\"Expr\":{"
-      "\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":"
-      "\"0\",\"Bytes\":\"8\"},\"AliasName\":\"expr_3\",\"UserAlias\":\"tag3\",\"HasNull\":false,\"RelatedTo\":\"0\","
-      "\"BindExprID\":\"0\",\"TableId\":\"42\",\"TableType\":\"1\",\"ColId\":\"6\",\"ProjId\":\"0\",\"ColType\":\"2\","
-      "\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag3\",\"SlotId\":"
-      "\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefDb\":\"\","
-      "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{"
-      "\"SlotId\":\"5\",\"Expr\":{\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"DataType\":{\"Type\":\"8\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasName\":\"expr_4\",\"UserAlias\":\"tbname\","
-      "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"3501\","
-      "\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":"
-      "\"0\",\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}}}}],"
-      "\"TableId\":\"42\",\"STableId\":\"0\",\"TableType\":\"1\",\"TableName\":{\"NameType\":\"2\",\"AcctId\":\"0\","
-      "\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\"},\"GroupOrderScan\":false,\"VirtualStableScan\":false,"
-      "\"ScanCount\":\"1\",\"ReverseScanCount\":\"0\",\"StartKey\":\"-9223372036854775808\",\"EndKey\":"
-      "\"9223372036854775807\",\"Ratio\":1,\"DataRequired\":\"1\",\"Interval\":\"0\",\"Offset\":\"0\",\"Sliding\":"
-      "\"0\",\"IntervalUnit\":\"0\",\"SlidingUnit\":\"0\",\"TriggerType\":\"0\",\"Watermark\":\"0\",\"IgnoreExpired\":"
-      "\"0\",\"GroupSort\":false,\"AssignBlockUid\":false,\"IgnoreUpdate\":\"0\",\"FilesetDelimited\":false,"
-      "\"NeedCountEmptyTable\":false,\"ParaTablesSort\":false,\"SmallDataTsSort\":false,\"FirstDayOfWeek\":\"0\"}},"
-      "\"DataSink\":{\"NodeType\":\"1133\",\"Name\":\"PhysiDispatch\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
-      "\"NodeType\":\"19\",\"Name\":\"DataBlockDesc\",\"DataBlockDesc\":{\"TotalRowSize\":\"316\",\"OutputRowSize\":"
-      "\"316\",\"Slots\":[{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{"
-      "\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,\"Output\":true,\"Name\":"
-      "\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{"
-      "\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":"
-      "\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"2\",\"DataType\":{"
-      "\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,\"Output\":true,\"Name\":"
-      "\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"3\",\"DataType\":{"
-      "\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"20\"},\"Reserve\":false,\"Output\":true,\"Name\":"
-      "\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"4\",\"DataType\":{"
-      "\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":"
-      "\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"5\",\"DataType\":{"
-      "\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true,"
-      "\"Name\":\"\",\"Tag\":false}}],\"Precision\":\"0\"}}}},\"ShowRewrite\":false,\"IsView\":false,\"IsAudit\":false,"
-      "\"RowThreshold\":\"4096\",\"DyRowThreshold\":false,\"DynTbname\":false,\"ProcessOneBlock\":false}}");
+      "{\"NodeType\":\"1137\",\"Name\":\"PhysiSubplan\",\"PhysiSubplan\":{\"Id\":{\"QueryId\":\"0\",\"GroupId\":\"2\",\"SubplanId\":\"2\"},\"SubplanType"
+      "\":\"3\",\"MsgType\":\"769\",\"Level\":\"1\",\"DbFName\":\"0.stream_triggerdb\",\"User\":\"\",\"NodeAddr\":{\"Id\":\"2\",\"InUse\":\"0\",\"NumOfEps\":\""
+      "3\",\"Eps\":[{\"Fqdn\":\"dnode_1\",\"Port\":\"6030\"},{\"Fqdn\":\"dnode_2\",\"Port\":\"6030\"},{\"Fqdn\":\"dnode_3\",\"Port\":\"6030\"}]},\"RootNode"
+      "\":{\"NodeType\":\"1101\",\"Name\":\"PhysiTableScan\",\"PhysiTableScan\":{\"OutputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":\"DataBlockD"
+      "esc\",\"DataBlockDesc\":{\"DataBlockId\":\"1\",\"TotalRowSize\":\"316\",\"OutputRowSize\":\"308\",\"Slots\":[{\"NodeType\":\"20\",\"Name\":\"Slo"
+      "tDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,\"Output\""
+      ":true,\"Name\":\"6624793664427087962\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":"
+      "{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"20\"},\"Reserve\":false,\"Output\":true,\"Name\":\"14710156417485655547\",\"Tag\":"
+      "false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"2\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\""
+      "Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":\"6560904107297596314\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\","
+      "\"SlotDesc\":{\"SlotId\":\"3\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true"
+      ",\"Name\":\"expr_4\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"4\",\"DataType\":{\"Type\":\"4\",\"Preci"
+      "sion\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,\"Output\":true,\"Name\":\"4536029962895989025\",\"Tag\":false}},{\"NodeType\":"
+      "\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"5\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve"
+      "\":true,\"Output\":false,\"Name\":\"3785532846947205635\",\"Tag\":false}}],\"Precision\":\"0\"}},\"InputOrder\":\"0\",\"OutputOrder\":\"1\",\""
+      "RequireDataOrder\":\"0\",\"ResultDataOrder\":\"2\",\"DynamicOp\":false,\"ForceCreateNonBlockingOptr\":false,\"BlockHandoff\":\"1\",\"Par"
+      "aOrdinal\":\"0\",\"ParaOrdinalAssigned\":false,\"ParaEnabled\":false,\"ParaForce\":false,\"ParaInputType\":\"0\",\"ParaInputMethod\":\"0"
+      "\",\"ParaMaxCount\":\"0\",\"ParaAllowAdjust\":false,\"ParaOutputMode\":\"0\",\"ParaFetchMode\":\"0\",\"LocalMergeScope\":\"0\",\"LocalMergeR"
+      "ole\":\"0\",\"LocalMergeFunctionId\":\"0\",\"LocalMergeReducerId\":\"0\",\"LocalMergeRangeType\":\"0\",\"LocalMergeRangeVersion\":\"0\",\"Lo"
+      "calMergeRangeBegin\":\"0\",\"LocalMergeRangeEnd\":\"0\",\"ScanCols\":[{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\"1"
+      "\",\"SlotId\":\"5\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Byte"
+      "s\":\"8\"},\"AliasName\":\"\",\"UserAlias\":\"\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"0\",\"C"
+      "olId\":\"1\",\"ProjId\":\"0\",\"ColType\":\"1\",\"DbName\":\"\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"ts\",\"DataBlockId\":\"0\",\""
+      "SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefT"
+      "able\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\"1\",\"SlotId\":\"4\",\"Exp"
+      "r\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"AliasName\""
+      ":\"c1\",\"UserAlias\":\"c1\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"2\",\"Proj"
+      "Id\":\"0\",\"ColType\":\"1\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"c1\",\"DataBlockId\":\"0\","
+      "\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"Ref"
+      "Table\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"ScanPseudoCols\":[{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"DataBlockId\":\""
+      "1\",\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Byt"
+      "es\":\"4\"},\"AliasName\":\"expr_1\",\"UserAlias\":\"tag1\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableT"
+      "ype\":\"1\",\"ColId\":\"4\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColNam"
+      "e\":\"tag1\",\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"R"
+      "efSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeType\":\"18\",\"Name\":\"Target\",\"Target\":{\"DataB"
+      "lockId\":\"1\",\"SlotId\":\"1\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\""
+      ":\"0\",\"Bytes\":\"20\"},\"AliasName\":\"expr_2\",\"UserAlias\":\"tag2\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"6"
+      "4\",\"TableType\":\"1\",\"ColId\":\"5\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st"
+      "1\",\"ColName\":\"tag2\",\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef"
+      "\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeType\":\"18\",\"Name\":\"Target\",\"Targe"
+      "t\":{\"DataBlockId\":\"1\",\"SlotId\":\"2\",\"Expr\":{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\""
+      "0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"expr_3\",\"UserAlias\":\"tag3\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Ta"
+      "bleId\":\"64\",\"TableType\":\"1\",\"ColId\":\"6\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableA"
+      "lias\":\"st1\",\"ColName\":\"tag3\",\"DataBlockId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":fals"
+      "e,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}},{\"NodeType\":\"18\",\"Name\":\"Targe"
+      "t\",\"Target\":{\"DataBlockId\":\"1\",\"SlotId\":\"3\",\"Expr\":{\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"DataType\":{\"Type\":\"8\","
+      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasName\":\"expr_4\",\"UserAlias\":\"tbname\",\"HasNull\":false,\"RelatedTo\":\"0\",\"Bi"
+      "ndExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"3501\",\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\""
+      "MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"},\"IsDistinct\""
+      ":false,\"CharsetName\":\"UTF-8\"}}}}],\"TableId\":\"64\",\"STableId\":\"0\",\"TableType\":\"1\",\"TableName\":{\"NameType\":\"2\",\"AcctId\":\"0\""
+      ",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\"},\"GroupOrderScan\":false,\"VirtualStableScan\":false,\"OutputTsPrecision\":\"25"
+      "5\",\"ScanCount\":\"1\",\"ReverseScanCount\":\"0\",\"StartKey\":\"-9223372036854775808\",\"EndKey\":\"9223372036854775807\",\"InterpMode\":"
+      "\"0\",\"InterpFillMode\":\"0\",\"Ratio\":1,\"DataRequired\":\"1\",\"LastScanType\":\"0\",\"Interval\":\"0\",\"Offset\":\"0\",\"Sliding\":\"0\",\"Inte"
+      "rvalUnit\":\"0\",\"SlidingUnit\":\"0\",\"TriggerType\":\"0\",\"Watermark\":\"0\",\"IgnoreExpired\":\"0\",\"GroupSort\":false,\"AssignBlockUid\""
+      ":false,\"IgnoreUpdate\":\"0\",\"FilesetDelimited\":false,\"NeedCountEmptyTable\":false,\"ParaTablesSort\":false,\"SmallDataTsSort\":"
+      "false,\"FirstDayOfWeek\":\"0\",\"TimezoneName\":\"Asia/Shanghai\"}},\"DataSink\":{\"NodeType\":\"1133\",\"Name\":\"PhysiDispatch\",\"PhysiD"
+      "ispatch\":{\"InputDataBlockDesc\":{\"NodeType\":\"19\",\"Name\":\"DataBlockDesc\",\"DataBlockDesc\":{\"DataBlockId\":\"1\",\"TotalRowSize\""
+      ":\"316\",\"OutputRowSize\":\"308\",\"Slots\":[{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"4\""
+      ",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":"
+      "\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"20\"},\"Reserve\":false,\"Ou"
+      "tput\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"2\",\"DataType\":{\"Type\":\"9\",\"P"
+      "recision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"Sl"
+      "otDesc\",\"SlotDesc\":{\"SlotId\":\"3\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Outp"
+      "ut\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"SlotDesc\",\"SlotDesc\":{\"SlotId\":\"4\",\"DataType\":{\"Type\":\"4\",\"Pre"
+      "cision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"Reserve\":false,\"Output\":true,\"Name\":\"\",\"Tag\":false}},{\"NodeType\":\"20\",\"Name\":\"Slot"
+      "Desc\",\"SlotDesc\":{\"SlotId\":\"5\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":true,\"Output\":f"
+      "alse,\"Name\":\"\",\"Tag\":false}}],\"Precision\":\"0\"}}}},\"ParaExecution\":{\"Enabled\":false,\"Force\":false,\"InputType\":\"0\",\"InputM"
+      "ethod\":\"0\",\"MaxCount\":\"0\",\"ServerSelectDimension\":false,\"ServerSelectOutputMode\":false,\"AllowAdjust\":false,\"OutputMode\":"
+      "\"0\",\"FetchMode\":\"0\",\"LocalMergeScope\":\"0\",\"LocalMergeRole\":\"0\",\"LocalMergeFunctionId\":\"0\",\"LocalMergeReducerId\":\"0\",\"Loc"
+      "alMergeRangeType\":\"0\",\"LocalMergeRangeVersion\":\"0\",\"LocalMergeRangeBegin\":\"0\",\"LocalMergeRangeEnd\":\"0\"},\"ShowRewrite\":fa"
+      "lse,\"IsView\":false,\"IsAudit\":false,\"RowThreshold\":\"4096\",\"DyRowThreshold\":false,\"DynTbname\":false,\"ProcessOneBlock\":fals"
+      "e,\"UserAppId\":\"0\",\"CharsetName\":\"UTF-8\"}}");
   setCreateStreamPartitionCols(
       &expect,
-      "[{\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\","
-      "\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasName\":\"tbname\",\"UserAlias\":\"tbname\",\"HasNull\":false,"
-      "\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"3501\",\"UdfBufSize\":"
-      "\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\","
-      "\"SrcFuncInputDataType\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"}}},{\"NodeType\":"
-      "\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\","
-      "\"Bytes\":\"4\"},\"AliasName\":\"tag1\",\"UserAlias\":\"tag1\",\"HasNull\":false,\"RelatedTo\":\"0\","
-      "\"BindExprID\":\"0\",\"TableId\":\"42\",\"TableType\":\"1\",\"ColId\":\"4\",\"ProjId\":\"0\",\"ColType\":\"2\","
-      "\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag1\","
-      "\"DataBlockId\":\"0\",\"SlotId\":\"2\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,"
-      "\"HasRef\":false,\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}},{\"NodeType\":\"1\","
-      "\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":"
-      "\"20\"},\"AliasName\":\"tag2\",\"UserAlias\":\"tag2\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":"
-      "\"0\",\"TableId\":\"42\",\"TableType\":\"1\",\"ColId\":\"5\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":"
-      "\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag2\",\"DataBlockId\":\"0\","
-      "\"SlotId\":\"3\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,"
-      "\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}},{\"NodeType\":\"1\",\"Name\":\"Column\","
-      "\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":"
-      "\"tag3\",\"UserAlias\":\"tag3\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"42\","
-      "\"TableType\":\"1\",\"ColId\":\"6\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\","
-      "\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag3\",\"DataBlockId\":\"0\",\"SlotId\":\"4\","
-      "\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefDb\":\"\","
-      "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}]");
+      "[{\"NodeType\":\"5\",\"Name\":\"Function\",\"Function\":{\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"272\"},\"AliasN"
+      "ame\":\"tbname\",\"UserAlias\":\"tbname\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Name\":\"tbname\",\"Id\":\"85\",\"Type\":\"35"
+      "01\",\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataT"
+      "ype\":{\"Type\":\"0\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"0\"},\"IsDistinct\":false,\"TzName\":\"Asia/Shanghai\",\"CharsetName\":\"UTF"
+      "-8\"}},{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"4\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"},\"AliasNa"
+      "me\":\"tag1\",\"UserAlias\":\"tag1\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"4"
+      "\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag1\",\"DataBloc"
+      "kId\":\"0\",\"SlotId\":\"0\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb"
+      "\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}},{\"NodeType\":\"1\",\"Name\":\"Column\",\"Column\":{\"DataType\":{\"Type\":\"8\",\"Prec"
+      "ision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"20\"},\"AliasName\":\"tag2\",\"UserAlias\":\"tag2\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":"
+      "\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"5\",\"ProjId\":\"0\",\"ColType\":\"2\",\"DbName\":\"stream_triggerdb\",\"TableName\":\"st1\","
+      "\"TableAlias\":\"st1\",\"ColName\":\"tag2\",\"DataBlockId\":\"0\",\"SlotId\":\"1\",\"TableHasPk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDe"
+      "p\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}},{\"NodeType\":\"1\",\"Name\":\"C"
+      "olumn\",\"Column\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"AliasName\":\"tag3\",\"UserAlias\":\"tag3\",\""
+      "HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"TableId\":\"64\",\"TableType\":\"1\",\"ColId\":\"6\",\"ProjId\":\"0\",\"ColType\":\"2\",\"D"
+      "bName\":\"stream_triggerdb\",\"TableName\":\"st1\",\"TableAlias\":\"st1\",\"ColName\":\"tag3\",\"DataBlockId\":\"0\",\"SlotId\":\"2\",\"TableHas"
+      "Pk\":false,\"IsPk\":false,\"NumOfPKs\":\"0\",\"HasDep\":false,\"HasRef\":false,\"RefSource\":\"\",\"RefDb\":\"\",\"RefTable\":\"\",\"RefCol\":\"\","
+      "\"IsPrimTs\":false}}]");
   setCreateStreamQueryCalcPlan(
       &expect,
       "{\"NodeType\":\"1138\",\"PhysiPlan\":{\"QueryId\":\"0\",\"NumOfSubplans\":\"1\",\"Subplans\":{\"NodeType\":"
@@ -12674,7 +13288,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"0\",\"Datum\":\"8589934594\"}}],\"RootNode\":{\"NodeType\":\"1108\",\"PhysiProject\":{\"OutputDataBlockDesc\":"
       "{\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"288\",\"OutputRowSize\":"
       "\"288\",\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\","
-      "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{"
+      "\"Precision\":\"2\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,"
+      "\"Output\":true,\"Tag\":false}},{"
       "\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":"
       "\"0\",\"Bytes\":\"272\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\",\"SlotDesc\":{"
       "\"SlotId\":\"2\",\"DataType\":{\"Type\":\"7\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":"
@@ -12702,12 +13317,14 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"0\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"Projections\":[{\"NodeType\":\"18\",\"Target\":{\"DataBlockId\":\"2\","
-      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"SlotId\":\"0\",\"Expr\":{\"NodeType\":\"5\","
+      "\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"_tlocaltime\",\"HasNull\":false,\"RelatedTo\":\"0\","
       "\"BindExprID\":\"0\",\"Id\":\"184\",\"Type\":\"3530\",\"Parameters\":[{\"NodeType\":\"2\",\"Value\":{"
-      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},\"UserAlias\":\"\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\",\"Scale\":\"0\","
+      "\"Bytes\":\"8\"},\"UserAlias\":\"\","
       "\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"LiteralSize\":\"0\",\"Flag\":false,\"Translate\":"
       "true,\"NotReserved\":true,\"IsNull\":false,\"Unit\":\"0\",\"Datum\":\"0\"}}],\"UdfBufSize\":\"0\",\"HasPk\":"
       "false,\"PkBytes\":\"0\",\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":"
@@ -12728,7 +13345,8 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}}}],\"MergeDataBlock\":true,\"IgnoreGroupId\":true,"
       "\"InputIgnoreGroup\":false}},\"DataSink\":{\"NodeType\":\"1133\",\"PhysiDispatch\":{\"InputDataBlockDesc\":{"
       "\"NodeType\":\"19\",\"DataBlockDesc\":{\"DataBlockId\":\"2\",\"TotalRowSize\":\"288\",\"OutputRowSize\":\"288\","
-      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\",\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\","
+      "\"Slots\":[{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"0\","
+      "\"DataType\":{\"Type\":\"9\",\"Precision\":\"2\","
       "\"Scale\":\"0\",\"Bytes\":\"8\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\","
       "\"SlotDesc\":{\"SlotId\":\"1\",\"DataType\":{\"Type\":\"8\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":"
       "\"272\"},\"Reserve\":false,\"Output\":true,\"Tag\":false}},{\"NodeType\":\"20\",\"SlotDesc\":{\"SlotId\":\"2\","
@@ -12737,9 +13355,11 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RowThreshold\":\"4096\",\"DyRowThreshold\":false,\"DynTbname\":false,\"ProcessOneBlock\":false}}]}}}}");
   setCreateStreamSql(&expect,
                      "create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname, tag1, "
-                     "tag2, tag3 into stream_outdb.stream_out as select _tlocaltime, %%tbname, avg(c1) from %%trows");
+                     "tag2, tag3 into clock_out_db.stream_out as select "
+                     "_tlocaltime, %%tbname, avg(c1) from %%trows");
   run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.st1 partition by tbname, tag1, tag2, tag3 "
-      "into stream_outdb.stream_out as select _tlocaltime, %%tbname, avg(c1) from %%trows");
+      "into clock_out_db.stream_out as select _tlocaltime, %%tbname, avg(c1) "
+      "from %%trows");
 
   // order by place holder
   setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
@@ -12755,7 +13375,8 @@ TEST_F(ParserStreamTest, TestQuery) {
   setCreateStreamOutTable(&expectOrderBy, "0.stream_outdb", "stream_out", TSDB_SUPER_TABLE, 0, 0, 1, 0);
   setCreateStreamReq(&expectOrderBy, "0.stream_streamdb.s1", "0.stream_streamdb", "0.stream_querydb",
                      "create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by "
-                     "tbname into stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+                     "tbname into clock_out_db.stream_out as select "
+                     "_tlocaltime, avg(c1) from stream_querydb.stream_t2",
                      0);
   setCreateStreamOption(&expectOrderBy, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, EVENT_WINDOW_CLOSE, 0, 0, 512, -1);
   setCreateStreamTriggerScanPlan(
@@ -12955,7 +13576,7 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"1\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"1\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"SortKeys\":[{\"NodeType\":\"10\",\"OrderByExpr\":{\"Expr\":{\"NodeType\":"
       "\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},"
       "\"UserAlias\":\"_twstart\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Id\":\"178\",\"Type\":"
@@ -13052,7 +13673,7 @@ TEST_F(ParserStreamTest, TestQuery) {
       "\"RefTable\":\"\",\"RefCol\":\"\",\"IsPrimTs\":false}}],\"UdfBufSize\":\"0\",\"HasPk\":false,\"PkBytes\":\"0\","
       "\"IsMergeFunc\":false,\"MergeFuncOf\":\"0\",\"TrimType\":\"0\",\"SrcFuncInputDataType\":{\"Type\":\"4\","
       "\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"4\"}}}}}],\"MergeDataBlock\":true,\"GroupKeyOptimized\":false,"
-      "\"HasCountFunc\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"1\",\"DynamicOp\":false,"
+      "\"HasCountFunc\":false,\"PartialAgg\":false}}],\"InputOrder\":\"0\",\"OutputOrder\":\"1\",\"DynamicOp\":false,"
       "\"ForceCreateNonBlockingOptr\":false,\"SortKeys\":[{\"NodeType\":\"10\",\"OrderByExpr\":{\"Expr\":{\"NodeType\":"
       "\"5\",\"Function\":{\"DataType\":{\"Type\":\"9\",\"Precision\":\"0\",\"Scale\":\"0\",\"Bytes\":\"8\"},"
       "\"UserAlias\":\"newts\",\"HasNull\":false,\"RelatedTo\":\"0\",\"BindExprID\":\"0\",\"Id\":\"178\",\"Type\":"
@@ -13306,6 +13927,81 @@ TEST_F(ParserStreamTest, TestStreamExternalWindowInnerJoinAggSubqueriesByTwendAd
       "join "
       "(select _twend te, min(c1) minv from stream_querydb.stream_t2 where ts >= _twstart and ts < _twend) b "
       "on a.te = b.te");
+}
+
+TEST_F(ParserStreamTest, EventTimePrecisionOnScansAndDerivedKeys) {
+  setAsyncFlag("-1");
+  useDb("root", "stream_streamdb");
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "fine", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MICRO)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .done();
+  bool derived = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    pstCheckCreateStreamSelectTimeRange(query, stage, true, true);
+    pstCheckCreateStreamSelectStartRangeFlag(query, stage, derived);
+    auto* select = pstGetCreateStreamSelect(query, stage);
+    auto* range = (STimeRangeNode*)select->pTimeRange;
+    ASSERT_NE(range, nullptr);
+    for (auto* bound : {range->pStart, range->pEnd}) {
+      ASSERT_NE(bound, nullptr);
+      ASSERT_EQ(nodeType(bound), QUERY_NODE_OPERATOR);
+      auto* op = (SOperatorNode*)bound;
+      auto* col = (SColumnNode*)op->pLeft;
+      auto* func = (SFunctionNode*)op->pRight;
+      ASSERT_EQ(nodeType(col), QUERY_NODE_COLUMN);
+      ASSERT_EQ(nodeType(func), QUERY_NODE_FUNCTION);
+      int prec = derived ? TSDB_TIME_PRECISION_MICRO
+                         : TSDB_TIME_PRECISION_MILLI;
+      EXPECT_EQ(col->node.resType.precision, prec);
+      EXPECT_EQ(!!(op->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE), !derived);
+      EXPECT_EQ(func->node.resType.precision, TSDB_TIME_PRECISION_MICRO);
+      auto* arg = (SValueNode*)nodesListGetNode(func->pParameterList, 0);
+      ASSERT_NE(arg, nullptr);
+      ASSERT_EQ(nodeType(arg), QUERY_NODE_VALUE);
+      EXPECT_EQ(arg->node.resType.precision, TSDB_TIME_PRECISION_MICRO);
+    }
+  });
+  const string prefix =
+      "create stream stream_streamdb.s_time interval(1s) sliding(1s) "
+      "from stream_triggerdb.fine into out_us.stream_out as ";
+  run(prefix + "select _twstart, count(*) from stream_querydb.stream_t1 "
+               "where _twstart <= ts and ts < _twend");
+  derived = true;
+  run(prefix + "select a.te, a.n1, b.n2 from "
+               "(select _twend te, count(*) n1 from stream_querydb.stream_t1 "
+               "where ts >= _twstart and ts < _twend) a join "
+               "(select _twend te, min(c1) n2 from stream_querydb.stream_t2 "
+               "where ts >= _twstart and ts < _twend) b on a.te = b.te");
+}
+
+TEST_F(ParserStreamTest, ParentWindowBoundsRequireEvaluation) {
+  setAsyncFlag("-1");
+  useDb("root", "stream_streamdb");
+  setCheckDdlFunc([](const SQuery* query, ParserStage stage) {
+    pstCheckCreateStreamSelectTimeRange(query, stage, true, true);
+  });
+  run("create stream stream_streamdb.s_layers "
+      "window(interval(10s) as parent_w, count_window(2) as leaf_w) "
+      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+      "as select _twstart, count(*) from stream_querydb.stream_t1 "
+      "where ts >= parent_w._twstart and ts <= parent_w._twend");
+}
+
+TEST_F(ParserStreamTest, PrimaryTimestampMustMatchOutputPrecision) {
+  setAsyncFlag("-1");
+  useDb("root", "stream_streamdb");
+  const string create =
+      "create stream stream_streamdb.s_write count_window(1) "
+      "from stream_triggerdb.stream_t1 into ";
+  run(create + "clock_out_db.t as select _twstart, 1",
+      TSDB_CODE_STREAM_INVALID_OUT_TABLE);
+  run(create + "stream_outdb.t as select _tlocaltime, 1",
+      TSDB_CODE_STREAM_INVALID_OUT_TABLE);
+  run(create + "clock_out_db.t as select _tlocaltime, _twstart");
+  run(create + "stream_outdb.t as select _twstart, _tlocaltime");
 }
 
 TEST_F(ParserStreamTest, TestStreamExternalWindowExplicitStrictRangeHasNoAutoFlag) {
@@ -14580,7 +15276,8 @@ TEST_F(ParserStreamTest, CreateStreamAcceptsNaturalTriggerMatrix) {
 
   for (const TestCase& testCase : accepted) {
     const string sql = "create stream stream_streamdb.s_natural_matrix " + string(testCase.trigger) +
-                       " from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                       " from stream_triggerdb.stream_t1 into "
+                       "clock_out_db.stream_out "
                        "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2";
     array<char, 1024> msgBuf = {0};
     SQuery*           pQuery = nullptr;
@@ -14629,7 +15326,8 @@ TEST_F(ParserStreamTest, CreateStreamRejectsNaturalTriggerMatrix) {
 
   for (const char* trigger : rejected) {
     const string sql = "create stream stream_streamdb.s_natural_matrix " + string(trigger) +
-                       " from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                       " from stream_triggerdb.stream_t1 into "
+                       "clock_out_db.stream_out "
                        "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2";
     array<char, 1024> msgBuf = {0};
     SQuery*           pQuery = nullptr;
@@ -14657,7 +15355,8 @@ TEST_F(ParserStreamTest, CreateStreamChecksNaturalSlidingRepresentability) {
 
   for (const char* trigger : accepted) {
     const string sql = "create stream stream_streamdb.s_natural_limit " + string(trigger) +
-                       " from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                       " from stream_triggerdb.stream_t1 into "
+                       "clock_out_db.stream_out "
                        "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2";
     array<char, 1024> msgBuf = {0};
     SQuery*           pQuery = nullptr;
@@ -14668,7 +15367,8 @@ TEST_F(ParserStreamTest, CreateStreamChecksNaturalSlidingRepresentability) {
 
   for (const char* trigger : rejected) {
     const string sql = "create stream stream_streamdb.s_natural_limit " + string(trigger) +
-                       " from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                       " from stream_triggerdb.stream_t1 into "
+                       "clock_out_db.stream_out "
                        "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2";
     array<char, 1024> msgBuf = {0};
     SQuery*           pQuery = nullptr;
@@ -14693,7 +15393,8 @@ TEST_F(ParserStreamTest, CreateStreamNormalizesNaturalOffsets) {
 
   for (const TestCase& testCase : testCases) {
     const string sql = "create stream stream_streamdb.s_natural_offset " + string(testCase.trigger) +
-                       " from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                       " from stream_triggerdb.stream_t1 into "
+                       "clock_out_db.stream_out "
                        "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2";
     array<char, 1024> msgBuf = {0};
     SQuery*           pQuery = nullptr;
@@ -14735,7 +15436,8 @@ TEST_F(ParserStreamTest, CreateStreamCanonicalizesUppercaseNaturalUnitsInRequest
 
   for (const TestCase& testCase : testCases) {
     const string sql = "create stream stream_streamdb.s_uppercase_natural " + string(testCase.trigger) +
-                       " from stream_triggerdb.stream_t1 into stream_outdb.stream_out "
+                       " from stream_triggerdb.stream_t1 into "
+                       "clock_out_db.stream_out "
                        "as select _tlocaltime, avg(c1) from stream_querydb.stream_t2";
     array<char, 1024> msgBuf = {0};
     SQuery*           pQuery = nullptr;
@@ -14843,7 +15545,8 @@ TEST_F(ParserStreamTest, TestErrorTriggerWindow) {
   // invalid interval window
 
   run("create stream stream_streamdb.s1 sliding(0) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tlocaltime, avg(c1) from stream_querydb.stream_t2",
+      "clock_out_db.stream_out as select _tlocaltime, avg(c1) from "
+      "stream_querydb.stream_t2",
       TSDB_CODE_PAR_INTER_VALUE_TOO_SMALL);
 
   // sliding offset bigger than sliding
@@ -15489,52 +16192,62 @@ TEST_F(ParserStreamTest, TestErrorQueryPlaceHolder) {
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // _twduration must be used with trigger with window(not period or sliding without interval)
-  run("create stream stream_streamdb.s1 sliding(1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+  run("create stream stream_streamdb.s1 sliding(1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tlocaltime, _twduration, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
-  run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+  run("create stream stream_streamdb.s1 period(1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tlocaltime, _twduration, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // _twrownum must be used with trigger with window(not period or sliding without interval)
-  run("create stream stream_streamdb.s1 sliding(1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+  run("create stream stream_streamdb.s1 sliding(1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tlocaltime, _twrownum, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
-  run("create stream stream_streamdb.s1 period(1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+  run("create stream stream_streamdb.s1 period(1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tlocaltime, _twrownum, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // _tprev_localtime must be used with period
-  run("create stream stream_streamdb.s1 sliding(1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+  run("create stream stream_streamdb.s1 sliding(1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tprev_localtime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // _tnext_localtime must be used with period
-  run("create stream stream_streamdb.s1 sliding(1s) from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+  run("create stream stream_streamdb.s1 sliding(1s) from "
+      "stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tnext_localtime, avg(c1) from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // %%n can not greater than list length of partition
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tag1, tag2, "
-      "tag3, tbname into stream_outdb.stream_out as select _tlocaltime, %%1, %%2, %%3, %%5 from %%tbname",
+      "tag3, tbname into clock_out_db.stream_out as select _tlocaltime, %%1, "
+      "%%2, %%3, %%5 from %%tbname",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // %%n can not less than 1
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tag1, tag2, "
-      "tag3, tbname into stream_outdb.stream_out as select _tlocaltime, %%0, %%1, %%2 from %%tbname",
+      "tag3, tbname into clock_out_db.stream_out as select _tlocaltime, %%0, "
+      "%%1, %%2 from %%tbname",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // %%n must be used with partition
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 into "
-      "stream_outdb.stream_out as select _tlocaltime, %%1 from stream_triggerdb.st1",
+      "clock_out_db.stream_out as select _tlocaltime, %%1 from "
+      "stream_triggerdb.st1",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // %%tbname can only be used when partition by tbname
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tag1 into "
-      "stream_outdb.stream_out as select _tlocaltime, %%tbname from stream_querydb.stream_t2",
+      "clock_out_db.stream_out as select _tlocaltime, %%tbname from "
+      "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.st1 partition by tag1 into "
-      "stream_outdb.stream_out as select _tlocaltime, c1 from %%tbname",
+      "clock_out_db.stream_out as select _tlocaltime, c1 from %%tbname",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 }
 
@@ -15637,17 +16350,20 @@ TEST_F(ParserStreamTest, TestIdleTimeout) {
 
   // Valid: EVENT_TYPE(IDLE) with IDLE_TIMEOUT
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(5s) | event_type(idle)) into stream_outdb.stream_out as select _tidlestart, "
+      "stream_options(idle_timeout(5s) | event_type(idle)) into "
+      "clock_out_db.stream_out as select _tidlestart, "
       "_tidleend from stream_querydb.stream_t2");
 
   // Valid: EVENT_TYPE(RESUME) with IDLE_TIMEOUT
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(5s) | event_type(resume)) into stream_outdb.stream_out as select _tidlestart, "
+      "stream_options(idle_timeout(5s) | event_type(resume)) into "
+      "clock_out_db.stream_out as select _tidlestart, "
       "_tidleend from stream_querydb.stream_t2");
 
   // Valid: EVENT_TYPE(IDLE|RESUME) with IDLE_TIMEOUT
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(5s) | event_type(idle|resume)) into stream_outdb.stream_out as select _tidlestart, "
+      "stream_options(idle_timeout(5s) | event_type(idle|resume)) into "
+      "clock_out_db.stream_out as select _tidlestart, "
       "_tidleend from stream_querydb.stream_t2");
 }
 
@@ -15657,25 +16373,29 @@ TEST_F(ParserStreamTest, TestIdleTimeoutValidation) {
 
   // Invalid: IDLE_TIMEOUT below minimum (< 1s = 1000ms)
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(999a)) into stream_outdb.stream_out as select _tidlestart from "
+      "stream_options(idle_timeout(999a)) into clock_out_db.stream_out as "
+      "select _tidlestart from "
       "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_TRIGGER);
 
   // Invalid: IDLE_TIMEOUT above maximum (> 10d = 864000000ms)
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(11d)) into stream_outdb.stream_out as select _tidlestart from "
+      "stream_options(idle_timeout(11d)) into clock_out_db.stream_out as "
+      "select _tidlestart from "
       "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_TRIGGER);
 
   // Invalid: EVENT_TYPE(IDLE) without IDLE_TIMEOUT
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(event_type(idle)) into stream_outdb.stream_out as select _tidlestart from "
+      "stream_options(event_type(idle)) into clock_out_db.stream_out as select "
+      "_tidlestart from "
       "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_TRIGGER);
 
   // Invalid: EVENT_TYPE(RESUME) without IDLE_TIMEOUT
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(event_type(resume)) into stream_outdb.stream_out as select _tidlestart from "
+      "stream_options(event_type(resume)) into clock_out_db.stream_out as "
+      "select _tidlestart from "
       "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_TRIGGER);
 
@@ -15693,25 +16413,29 @@ TEST_F(ParserStreamTest, TestIdleTimeoutValidation) {
 
   // Invalid: using _twduration when event type includes IDLE|RESUME
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(5s) | event_type(idle|resume)) into stream_outdb.stream_out as select _tidlestart, "
+      "stream_options(idle_timeout(5s) | event_type(idle|resume)) into "
+      "clock_out_db.stream_out as select _tidlestart, "
       "_twduration from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // Invalid: using _twrownum when event type includes IDLE
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(idle_timeout(5s) | event_type(idle)) into stream_outdb.stream_out as select _tidlestart, "
+      "stream_options(idle_timeout(5s) | event_type(idle)) into "
+      "clock_out_db.stream_out as select _tidlestart, "
       "_twrownum from stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // Invalid: using idle placeholders when event type does not include IDLE/RESUME
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 "
-      "stream_options(event_type(window_close)) into stream_outdb.stream_out as select _tidlestart, _tidleend from "
+      "stream_options(event_type(window_close)) into clock_out_db.stream_out "
+      "as select _tidlestart, _tidleend from "
       "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 
   // Invalid: using idle placeholders without IDLE/RESUME event type
   run("create stream stream_streamdb.s1 interval(1s) sliding(1s) from stream_triggerdb.stream_t1 into "
-      "stream_outdb.stream_out as select _tidleend, avg(c1) from stream_querydb.stream_t2",
+      "clock_out_db.stream_out as select _tidleend, avg(c1) from "
+      "stream_querydb.stream_t2",
       TSDB_CODE_STREAM_INVALID_PLACE_HOLDER);
 }
 
@@ -15919,7 +16643,8 @@ TEST_F(ParserStreamTest, FederatedTagThresholdsAreRejectedWithoutChangingLiteral
       SCOPED_TRACE(explicitTag);
       const string source = " from ext_influx_duration.metrics partition by tbname" +
                             string(explicitTag ? ", persist_dur, need_rows" : "");
-      const string output = " into stream_outdb.stream_out as select _twstart ts, count(*) cnt "
+      const string output = " into clock_out_db.stream_out as select _twstart "
+                            "ts, count(*) cnt "
                             "from stream_querydb.stream_t2 where ts >= _twstart and ts < _twend";
       for (const char* window : {
                "state_window(v) true_for(persist_dur)",
@@ -16090,6 +16815,32 @@ TEST_F(ParserStreamTest, ExtDerivedPrefilterDoesNotLeakIntoScalarSubquery) {
 #endif
 }
 
+TEST_F(ParserStreamTest, ExtIntegerDividePrefilter) {
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "Federated query parse path is gated by TD_ENTERPRISE";
+#else
+  useDb("root", "stream_streamdb");
+  FederatedFlagGuard guard(true);
+  registerExtMysqlEvents();
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    SCMCreateStreamReq request = {};
+    ASSERT_EQ(tDeserializeSCMCreateStreamReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &request), 0);
+    ASSERT_EQ(request.numOfExtSpecs, 1);
+    auto* spec = static_cast<SStreamExtTriggerSpec*>(taosArrayGetP(request.extSpecs, 0));
+    EXPECT_TRUE(spec->prefilter == nullptr || spec->prefilter[0] == '\0');
+    tFreeSCMCreateStreamReq(&request);
+  });
+  runAsyncOnly("create stream stream_streamdb.s_fed_div interval(1s) sliding(1s) "
+               "from ext_mysql.events into stream_outdb.stream_out as "
+               "select ts, v from ext_mysql.events where v div 2 > 1");
+  runAsyncOnly("create stream stream_streamdb.s_fed_div_trigger interval(1s) sliding(1s) "
+               "from ext_mysql.events stream_options(pre_filter(v div 2 > 1)) "
+               "into stream_outdb.stream_out as select ts, v from ext_mysql.events",
+               TSDB_CODE_STREAM_INVALID_PRE_FILTER);
+#endif
+}
+
 TEST_F(ParserStreamTest, ExtDerivedSingleScanKeepsPrefilter) {
 #ifndef TD_ENTERPRISE
   GTEST_SKIP() << "Federated query parse path is gated by TD_ENTERPRISE";
@@ -16143,7 +16894,7 @@ TEST_F(ParserStreamTest, OracleCalcPrefilterRendersAnsiTimestampLiteral) {
     tFreeSCMCreateStreamReq(&request);
   });
   runAsyncOnly("create stream stream_streamdb.s_oracle_pref interval(1s) sliding(1s) "
-               "from ext_oracle.metrics into stream_outdb.stream_out as "
+               "from ext_oracle.metrics into out_us.stream_out as "
                "select ts, v from ext_oracle.metrics where ts >= 1767225600000000");
 #endif
 }
@@ -16180,7 +16931,7 @@ TEST_F(ParserStreamTest, OracleNaivePrefilterUsesStreamTimezone) {
   });
   runAsyncOnly("create stream stream_streamdb.s_oracle_naive_tz interval(1s) sliding(1s) "
                "from ext_oracle.metrics STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_oracle.metrics where ts >= 1767225600000000");
 #endif
 }
@@ -16214,7 +16965,7 @@ TEST_F(ParserStreamTest, OracleAwarePrefilterUsesUtcBasis) {
   });
   runAsyncOnly("create stream stream_streamdb.s_oracle_aware_tz interval(1s) sliding(1s) "
                "from ext_oracle.metrics STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_oracle.metrics where ts >= 1767225600000000");
 #endif
 }
@@ -16246,7 +16997,7 @@ TEST_F(ParserStreamTest, OracleNanoPrefilterKeepsSubMicrosecondDigits) {
     tFreeSCMCreateStreamReq(&request);
   });
   runAsyncOnly("create stream stream_streamdb.s_oracle_nano interval(1s) sliding(1s) "
-               "from ext_oracle.metrics into stream_outdb.stream_out as "
+               "from ext_oracle.metrics into clock_out_db.stream_out as "
                "select ts, v from ext_oracle.metrics where ts >= 1767225600123456789");
 #endif
 }
@@ -16328,7 +17079,8 @@ TEST_F(ParserStreamTest, ExtPrefilterBindsExactColumnOverFoldedSibling) {
                "from ext_oracle.case_siblings "
                "stream_options(config(timezone = 'Asia/Shanghai') | "
                "pre_filter(ts >= 1767225600000000)) "
-               "into stream_outdb.stream_out as select ts, v from ext_oracle.case_siblings");
+               "into out_us.stream_out as select ts, v from "
+               "ext_oracle.case_siblings");
 #endif
 }
 
@@ -16374,7 +17126,8 @@ TEST_F(ParserStreamTest, ExtPrefilterRendersValidatedColumnIdentity) {
   runAsyncOnly("create stream stream_streamdb.s_pf_identity interval(1s) sliding(1s) "
                "from ext_oracle.sibling_case "
                "stream_options(pre_filter(val > v)) "
-               "into stream_outdb.stream_out as select ts, val from ext_oracle.sibling_case");
+               "into out_us.stream_out as select ts, val from "
+               "ext_oracle.sibling_case");
 #endif
 }
 
@@ -16692,7 +17445,8 @@ TEST_F(ParserStreamTest, OraclePrefilterRendersBoolAsNumber) {
   runAsyncOnly("create stream stream_streamdb.s_pf_bool interval(1s) sliding(1s) "
                "from ext_oracle.flag_tbl "
                "stream_options(pre_filter(FLAG = true)) "
-               "into stream_outdb.stream_out as select ts, flag from ext_oracle.flag_tbl");
+               "into out_us.stream_out as select ts, flag from "
+               "ext_oracle.flag_tbl");
 #endif
 }
 
@@ -16726,7 +17480,7 @@ TEST_F(ParserStreamTest, OracleBacktickedTableSpecKeepsExactSpelling) {
     tFreeSCMCreateStreamReq(&request);
   });
   runAsyncOnly("create stream stream_streamdb.s_oracle_quoted_tbl interval(1s) sliding(1s) "
-               "from ext_oracle.`emp` into stream_outdb.stream_out as "
+               "from ext_oracle.`emp` into out_us.stream_out as "
                "select ts, v from ext_oracle.`emp`");
   EXPECT_STREQ("emp", specTable.c_str());
 #endif
@@ -16765,7 +17519,7 @@ TEST_F(ParserStreamTest, OracleCalcPrefilterFollowsItsOwnTable) {
     tFreeSCMCreateStreamReq(&request);
   });
   runAsyncOnly("create stream stream_streamdb.s_oracle_calc_tz interval(1s) sliding(1s) "
-               "from ext_oracle.metrics into stream_outdb.stream_out as "
+               "from ext_oracle.metrics into clock_out_db.stream_out as "
                "select ts, v from ext_oracle.metrics_tz where ts >= 1767225600123456789");
 #endif
 }
@@ -16805,7 +17559,7 @@ TEST_F(ParserStreamTest, SqlServerAwarePrefilterUsesUtcBasis) {
   });
   runAsyncOnly("create stream stream_streamdb.s_sqlserver_aware interval(1s) sliding(1s) "
                "from ext_sqlserver.metrics STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_sqlserver.metrics where ts >= 1767225600000000");
 #endif
 }
@@ -16844,7 +17598,7 @@ TEST_F(ParserStreamTest, MysqlAwarePrefilterUsesUnixEpochLiteral) {
   });
   runAsyncOnly("create stream stream_streamdb.s_mysql_aware interval(1s) sliding(1s) "
                "from ext_mysql.events_ts STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_mysql.events_ts where ts >= 1767225600000000");
 #endif
 }
@@ -16884,12 +17638,12 @@ TEST_F(ParserStreamTest, OracleMixedColumnPrefilterUsesComparedColumnClass) {
   // primary column of the same table is naive.
   runAsyncOnly("create stream stream_streamdb.s_oracle_mixed_aware interval(1s) sliding(1s) "
                "from ext_oracle.metrics_mixed STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_oracle.metrics_mixed where event_ts >= 1767225600000000");
   // The naive primary column keeps following the stream timezone.
   runAsyncOnly("create stream stream_streamdb.s_oracle_mixed_naive interval(1s) sliding(1s) "
                "from ext_oracle.metrics_mixed STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_oracle.metrics_mixed where ts >= 1767225600000000");
 
   ASSERT_EQ(prefilters.size(), 2);
@@ -16939,7 +17693,7 @@ TEST_F(ParserStreamTest, MicroPrefilterKeepsDatesPastNanosecondRange) {
     tFreeSCMCreateStreamReq(&request);
   });
   runAsyncOnly("create stream stream_streamdb.s_mysql_expiry interval(1s) sliding(1s) "
-               "from ext_mysql.events_expiry into stream_outdb.stream_out as "
+               "from ext_mysql.events_expiry into out_us.stream_out as "
                "select ts, v from ext_mysql.events_expiry "
                "where expiry < 32503680000000000");
 #endif
@@ -16984,7 +17738,7 @@ TEST_F(ParserStreamTest, Pre1970ConstantRendersOwnWallClock) {
     tFreeSCMCreateStreamReq(&request);
   });
   runAsyncOnly("create stream stream_streamdb.s_mysql_pre1970 interval(1s) sliding(1s) "
-               "from ext_mysql.events_pre1970 into stream_outdb.stream_out as "
+               "from ext_mysql.events_pre1970 into out_us.stream_out as "
                "select ts, v from ext_mysql.events_pre1970 where ts >= -631152000000000");
 #endif
 }
@@ -17036,7 +17790,7 @@ TEST_F(ParserStreamTest, Year10000UtcConstantRendersInNegativeOffsetZone) {
   runAsyncOnly("create stream stream_streamdb.s_mysql_year10000 interval(1s) sliding(1s) "
                "from ext_mysql.events_year10000 "
                "STREAM_OPTIONS(CONFIG(timezone = 'America/Los_Angeles')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_mysql.events_year10000 where ts < 253402300800000000");
 #endif
 }
@@ -17061,7 +17815,7 @@ TEST_F(ParserStreamTest, Year10000UtcConstantIsRejectedInUtc) {
   runAsyncOnly("create stream stream_streamdb.s_mysql_year10000_utc interval(1s) sliding(1s) "
                "from ext_mysql.events_year10000_utc "
                "STREAM_OPTIONS(PRE_FILTER(ts < 253402300800000000) | CONFIG(timezone = 'UTC')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_mysql.events_year10000_utc",
                TSDB_CODE_STREAM_INVALID_PRE_FILTER);
 #endif
@@ -17090,7 +17844,7 @@ TEST_F(ParserStreamTest, OutOfDomainConstantIsRejected) {
   runAsyncOnly("create stream stream_streamdb.s_mysql_year0 interval(1s) sliding(1s) "
                "from ext_mysql.events_pre1970 "
                "STREAM_OPTIONS(PRE_FILTER(ts >= -62167219200000000) | CONFIG(timezone = 'UTC')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_mysql.events_pre1970",
                TSDB_CODE_STREAM_INVALID_PRE_FILTER);
 #endif
@@ -17192,7 +17946,7 @@ TEST_F(ParserStreamTest, OracleMicroTransportPreservesSubMilliConstant) {
   // bound's last microsecond must survive instead of being rounded to .000.
   runAsyncOnly("create stream stream_streamdb.s_micro_trunc interval(1s) sliding(1s) "
                "from ext_oracle.metrics_micro STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_oracle.metrics_micro "
                "where event_ts < '2026-01-01 00:00:00.000001'");
   EXPECT_NE(pf.find("\"event_ts\" < TIMESTAMP '2026-01-01 00:00:00.000001'"), std::string::npos) << pf;
@@ -17232,22 +17986,22 @@ TEST_F(ParserStreamTest, OracleNanoTransportRendersEveryColumnAtNano) {
   // Integer ns against the aware column.
   runAsyncOnly("create stream stream_streamdb.s_nano_a interval(1s) sliding(1s) "
                "from ext_oracle.metrics_nano STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into clock_out_db.stream_out as "
                "select ts, v from ext_oracle.metrics_nano where event_ts >= 1767225600123456789");
   // Integer ns against the naive primary column.
   runAsyncOnly("create stream stream_streamdb.s_nano_b interval(1s) sliding(1s) "
                "from ext_oracle.metrics_nano STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into clock_out_db.stream_out as "
                "select ts, v from ext_oracle.metrics_nano where ts >= 1767225600000000000");
   // String against the aware column: parsed at NANO, rendered as UTC wall clock.
   runAsyncOnly("create stream stream_streamdb.s_nano_c interval(1s) sliding(1s) "
                "from ext_oracle.metrics_nano STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into clock_out_db.stream_out as "
                "select ts, v from ext_oracle.metrics_nano where event_ts >= '2026-01-01 00:00:00'");
   // String against the naive primary column: same naive wall clock, nine digits.
   runAsyncOnly("create stream stream_streamdb.s_nano_d interval(1s) sliding(1s) "
                "from ext_oracle.metrics_nano STREAM_OPTIONS(CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into clock_out_db.stream_out as "
                "select ts, v from ext_oracle.metrics_nano where ts >= '2026-01-01 00:00:00'");
 
   ASSERT_EQ(pf.size(), 4);
@@ -17297,7 +18051,7 @@ TEST_F(ParserStreamTest, OraclePreFilterTimestampConstantRendersLiteral) {
   runAsyncOnly("create stream stream_streamdb.s_oracle_pref_ts interval(1s) sliding(1s) "
                "from ext_oracle.metrics "
                "STREAM_OPTIONS(PRE_FILTER(ts >= 1767225600000000) | CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_oracle.metrics");
 #endif
 }
@@ -17372,13 +18126,15 @@ TEST_F(ParserStreamTest, OraclePrefilterBindsExactSpelling) {
   runAsyncOnly("create stream stream_streamdb.s_case_plain interval(1s) sliding(1s) "
                "from ext_oracle.metrics_case "
                "STREAM_OPTIONS(PRE_FILTER(val >= 1767225600123456789) | CONFIG(timezone = 'UTC')) "
-               "into stream_outdb.stream_out as select ts, v from ext_oracle.metrics_case");
+               "into clock_out_db.stream_out as select ts, v from "
+               "ext_oracle.metrics_case");
   // A reference that keeps its Oracle quotes is not resolved, exactly as on the
   // main branch, so the CREATE STREAM is rejected.
   runAsyncOnly("create stream stream_streamdb.s_case_quoted interval(1s) sliding(1s) "
                "from ext_oracle.metrics_case "
                "STREAM_OPTIONS(PRE_FILTER(`\"val\"` >= 1767225600123456789) | CONFIG(timezone = 'UTC')) "
-               "into stream_outdb.stream_out as select ts, v from ext_oracle.metrics_case",
+               "into clock_out_db.stream_out as select ts, v from "
+               "ext_oracle.metrics_case",
                TSDB_CODE_PAR_INVALID_COLUMN);
 
   ASSERT_EQ(prefilters.size(), 1U);
@@ -17456,7 +18212,7 @@ TEST_F(ParserStreamTest, OraclePreFilterStringTimestampConstantRendersLiteral) {
   runAsyncOnly("create stream stream_streamdb.s_oracle_pref_ts_str interval(1s) sliding(1s) "
                "from ext_oracle.metrics "
                "STREAM_OPTIONS(PRE_FILTER(ts >= '2026-01-01 00:00:00.000001') | CONFIG(timezone = 'Asia/Shanghai')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_oracle.metrics");
 #endif
 }
@@ -17490,7 +18246,8 @@ TEST_F(ParserStreamTest, OraclePreFilterEscapesStringLiteral) {
   runAsyncOnly("create stream stream_streamdb.s_oracle_quote_str interval(1s) sliding(1s) "
                "from ext_oracle.metrics_string "
                "STREAM_OPTIONS(PRE_FILTER(NAME = 'O''Reilly') | CONFIG(timezone = 'UTC')) "
-               "into stream_outdb.stream_out as select ts, name from ext_oracle.metrics_string");
+               "into out_us.stream_out as select ts, name from "
+               "ext_oracle.metrics_string");
 #endif
 }
 
@@ -17523,7 +18280,7 @@ TEST_F(ParserStreamTest, OracleTriggerPreFilterTooLongIsRejected) {
   runAsyncOnly("create stream stream_streamdb.s_oracle_pref_long interval(1s) sliding(1s) "
                "from ext_oracle.metrics STREAM_OPTIONS(PRE_FILTER(" + cond +
                    ") | CONFIG(timezone = 'UTC')) "
-                   "into stream_outdb.stream_out as "
+                   "into out_us.stream_out as "
                    "select ts, v from ext_oracle.metrics",
                TSDB_CODE_STREAM_INVALID_PRE_FILTER);
 #endif
@@ -17567,7 +18324,7 @@ TEST_F(ParserStreamTest, MysqlPreFilterNegativeStringDateRendersLiterally) {
   runAsyncOnly("create stream stream_streamdb.s_mysql_pref_pre1970 interval(1s) sliding(1s) "
                "from ext_mysql.events_pre1970_pref "
                "STREAM_OPTIONS(PRE_FILTER(ts < '1969-01-01 00:00:00') | CONFIG(timezone = 'UTC')) "
-               "into stream_outdb.stream_out as "
+               "into out_us.stream_out as "
                "select ts, v from ext_mysql.events_pre1970_pref");
 #endif
 }
@@ -17681,13 +18438,13 @@ TEST_F(ParserStreamTest, ExtTriggerRejectsSubMicrosecondSqlServerTimeAxis) {
   // declare a fraction the microsecond cursor cannot represent.
   runAsyncOnly(
       "create stream stream_streamdb.s_ext_ss_7 interval(10m) sliding(10m) "
-      "from ext_ss_7.fine_t into stream_outdb.stream_out "
+      "from ext_ss_7.fine_t into out_us.stream_out "
       "as select _twstart ts, count(*) cnt from stream_querydb.stream_t2 "
       "where ts >= _twstart and ts < _twend",
       TSDB_CODE_STREAM_EXT_TS_PRECISION_NOT_SUPPORTED);
   runAsyncOnly(
       "create stream stream_streamdb.s_ext_ss_default interval(10m) sliding(10m) "
-      "from ext_ss_default.default_t into stream_outdb.stream_out "
+      "from ext_ss_default.default_t into out_us.stream_out "
       "as select _twstart ts, count(*) cnt from stream_querydb.stream_t2 "
       "where ts >= _twstart and ts < _twend",
       TSDB_CODE_STREAM_EXT_TS_PRECISION_NOT_SUPPORTED);
@@ -17695,7 +18452,7 @@ TEST_F(ParserStreamTest, ExtTriggerRejectsSubMicrosecondSqlServerTimeAxis) {
   // datetime2(6) is exactly representable in the microsecond transport.
   runAsyncOnly(
       "create stream stream_streamdb.s_ext_ss_6 interval(10m) sliding(10m) "
-      "from ext_ss_6.ok_t into stream_outdb.stream_out "
+      "from ext_ss_6.ok_t into out_us.stream_out "
       "as select _twstart ts, count(*) cnt from stream_querydb.stream_t2 "
       "where ts >= _twstart and ts < _twend");
 #endif

@@ -320,6 +320,20 @@ int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t n
   }
 
   switch (funcType) {
+    case FUNCTION_TYPE_SAMPLE_M4:
+      // The planner packs one triple per metric before the timestamp.
+      if (numOfParams <= 3) {
+        return validateBuiltinFuncInputTypes(funcId, pTypes, numOfParams);
+      }
+      if ((numOfParams - 1) % 3) return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+      if (pTypes[numOfParams - 1] != TSDB_DATA_TYPE_TIMESTAMP) {
+        return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+      }
+      for (int32_t i = 0; i < numOfParams - 1; i += 3) {
+        int32_t code = validateBuiltinFuncInputTypes(funcId, pTypes + i, 3);
+        if (code) return code;
+      }
+      return TSDB_CODE_SUCCESS;
     case FUNCTION_TYPE_CAST:
     case FUNCTION_TYPE_IRATE:
     case FUNCTION_TYPE_IRATE_MERGE:
@@ -333,6 +347,7 @@ int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t n
     case FUNCTION_TYPE_WEEKOFYEAR:
     case FUNCTION_TYPE_DAYOFWEEK:
     case FUNCTION_TYPE_DATE:
+    case FUNCTION_TYPE_TIME:
     case FUNCTION_TYPE_GREATEST:
     case FUNCTION_TYPE_LEAST:
     case FUNCTION_TYPE_TWSUM_LINEAR:
@@ -401,9 +416,14 @@ bool fmSupportsNoTimelineRowOrder(int32_t funcId) {
 
 bool fmIsDateTimeFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_DATETIME_FUNC); }
 
-// Single predicate for the MySQL time function block; SYSDATE is intentionally outside it.
+// Predicate for the MySQL time function blocks; SYSDATE and MYSQL_FORMAT are intentionally outside them.
 bool fmIsMySqlTimeFunc(int32_t funcType) {
-  return funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK;
+  // Keep all contiguous ranges and match appended functions explicitly.
+  // All branches must stay in sync with EFunctionType in functionMgt.h.
+  return (funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK) ||
+         (funcType >= FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF && funcType <= FUNCTION_TYPE_MYSQL_SUBTIME) ||
+         (funcType >= FUNCTION_TYPE_MYSQL_GET_FORMAT && funcType <= FUNCTION_TYPE_MYSQL_SEC_TO_TIME) ||
+         funcType == FUNCTION_TYPE_MYSQL_TIME_TO_SEC;
 }
 
 bool fmIsPseudoColumnFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_PSEUDO_COLUMN_FUNC); }
@@ -449,6 +469,49 @@ bool fmIsClientPseudoColumnFunc(int32_t funcId) { return isSpecificClassifyFunc(
 bool fmIsMultiRowsFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_MULTI_ROWS_FUNC); }
 
 static bool fmIsKeepOrderFuncId(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_KEEP_ORDER_FUNC); }
+
+int32_t fmSampleSelectors(const char* value) {
+  static const struct {
+    const char* name;
+    int32_t flag;
+  } selectors[] = {
+    {"first", SAMPLE_SELECT_FIRST}, {"last", SAMPLE_SELECT_LAST},
+    {"min", SAMPLE_SELECT_MIN}, {"max", SAMPLE_SELECT_MAX},
+    {"m4", SAMPLE_SELECT_M4}
+  };
+  if (!value) return SAMPLE_SELECT_INVALID;
+  const char* start = varDataVal(value);
+  const char* end = start + varDataLen(value);
+  int32_t mask = 0;
+  bool m4 = false;
+  while (true) {
+    const char* comma = memchr(start, ',', end - start);
+    const char* stop = comma ? comma : end;
+    while (start < stop && *start == ' ') ++start;
+    while (stop > start && stop[-1] == ' ') --stop;
+    size_t len = (size_t)(stop - start);
+    int32_t flag = SAMPLE_SELECT_INVALID;
+    for (size_t i = 0; i < tListLen(selectors); ++i) {
+      if (len == strlen(selectors[i].name) &&
+          strncasecmp(start, selectors[i].name, len) == 0) {
+        flag = selectors[i].flag;
+        break;
+      }
+    }
+    if (flag == SAMPLE_SELECT_INVALID) return flag;
+    if (mask && m4 != (flag == SAMPLE_SELECT_M4)) {
+      return SAMPLE_SELECT_INVALID;
+    }
+    m4 = flag == SAMPLE_SELECT_M4;
+    mask |= flag;
+    if (!comma) return mask;
+    start = comma + 1;
+  }
+}
+
+bool fmIsSampleM4(const SFunctionNode* pFunc) {
+  return pFunc->funcType == FUNCTION_TYPE_SAMPLE_M4;
+}
 
 bool fmIsKeepOrderFunc(SFunctionNode* pFunc) {
   if (pFunc->funcType == FUNCTION_TYPE_TOP || pFunc->funcType == FUNCTION_TYPE_BOTTOM ||
@@ -670,6 +733,7 @@ bool fmIsSameInOutType(int32_t funcId) {
     case FUNCTION_TYPE_FIRST:
     case FUNCTION_TYPE_LAST:
     case FUNCTION_TYPE_SAMPLE:
+    case FUNCTION_TYPE_SAMPLE_M4:
     case FUNCTION_TYPE_TAIL:
     case FUNCTION_TYPE_UNIQUE:
       res = true;
@@ -749,6 +813,9 @@ int32_t createFunctionWithSrcFunc(const char* pName, const SFunctionNode* pSrcFu
   (*ppFunc)->ignoreResultRowCount = pSrcFunc->ignoreResultRowCount;
   (*ppFunc)->pkBytes = pSrcFunc->pkBytes;
   (*ppFunc)->pSrcFuncRef = pSrcFunc;
+  // Preserve the time precision the source function was translated for so a derived
+  // partial/merge function appends the same precision parameter.
+  (*ppFunc)->node.resType.precision = pSrcFunc->node.resType.precision;
 
   (void)snprintf((*ppFunc)->functionName, sizeof((*ppFunc)->functionName), "%s", pName);
   (*ppFunc)->pParameterList = pParameterList;
@@ -773,6 +840,11 @@ static int32_t createColumnByFunc(const SFunctionNode* pFunc, SColumnNode** ppCo
   tstrncpy((*ppCol)->colName, pFunc->node.aliasName, TSDB_COL_NAME_LEN);
   (*ppCol)->node.resType = pFunc->node.resType;
   return TSDB_CODE_SUCCESS;
+}
+
+bool fmSupportsPartitionFirstAgg(int32_t funcId) {
+  return isSpecificClassifyFunc(funcId, FUNC_MGT_PARTITION_FIRST_AGG) &&
+         fmIsDistExecFunc(funcId);
 }
 
 bool fmIsDistExecFunc(int32_t funcId) {

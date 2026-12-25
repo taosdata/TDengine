@@ -209,6 +209,17 @@ The following rules and limitations apply to stream processing:
 - The Geometry data type is not yet supported.
 - The ON_FAILURE_PAUSE option in NOTIFY_OPTIONS is not yet supported.
 
+### Notification Persistence
+
+`NOTIFY_PERSIST` persists event notifications to a notification database. Rules and limitations:
+
+- The target database must already exist. The notification table stores timestamps in the database's `ms`, `us`, or `ns` precision. Stream creation creates the shared `stream_notifications` supertable and the stream's notification child table as needed.
+- Before enabling notification persistence, upgrade every node in the cluster to a version that supports the feature.
+- Object ownership: notification child tables are owned by stream ID and are deleted with UID-conditional checks; tables with unknown identity or same-name replacements are never reused. The notification database, the `stream_notifications` super table, and each stream's child table are never created or rebuilt at runtime. After a manual drop or replacement, the old stream keeps reporting target invalid instead of writing to a same-name new object; recreate the affected stream manually.
+- `DROP STREAM` keeps the notification child table and its history. Dropping the stream's database removes the notification tables in that database. Notification history in other databases remains queryable. Recreating a stream with the same name creates a new child table.
+- A nested-window trigger can stage up to 1 MiB per batch for persistence. If adding an event would exceed this limit, its persisted copy is discarded and cannot be recovered by querying the notification table. The event can still be pushed when a notification URL is configured.
+- Failure boundary: a persistence failure does not pause the stream or change the push result. Notification commits, result-table writes, and source writes can succeed or fail independently. Crashes, storage failures, retention cleanup, and deletion of notification tables can make notifications unrecoverable. Logs aid diagnosis only. There is no notification-loss counter or reliable audit ledger.
+
 ### Compatibility Notes
 
 Compared with `v3.3.6.0`, stream processing has been completely redesigned. Before upgrading from the old version, the following steps must be performed, after which streams should be recreated under the new stream processing version:

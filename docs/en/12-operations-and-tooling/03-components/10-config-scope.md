@@ -46,7 +46,7 @@ This document compares the configuration parameters of taosd (server-side) and t
 | metricsInterval | taosd | Interval for write diagnostic tools to upload write metrics |
 | metricsLevel | taosd | Level of write metrics uploaded by write diagnostic tools |
 | **Query Related** | | |
-| countAlwaysReturnValue | both | Whether count/hyperloglog functions return a value when input data is empty or NULL |
+| countAlwaysReturnValue | both | Whether count/hyperloglog/bit_and/bit_or/bit_xor functions return a value when input data is empty or NULL |
 | tagFilterCache | taosd | Whether to cache tag filter results |
 | stableTagFilterCache | taosd | Whether to cache tag equal condition filter results.  It will not become invalid due to adding or deleting child tables or updating the tag values or modifying super table tags. |
 | streamVcColsCache | taosd | Whether to cache the column-reference scan result used by virtual super table stream calculations |
@@ -80,6 +80,8 @@ This document compares the configuration parameters of taosd (server-side) and t
 | compareAsStrInGreatest | taosc | Comparison type conversion rules for greatest and least functions |
 | ignoreNullInGreatest | taosc | Whether greatest and least functions skip NULL arguments |
 | showFullCreateTableColumn | taosc | Whether show create table returns column compression information |
+| queryParaMaxTaskCount | taosc | Maximum number of parallel requests for a single query |
+| queryParaAutoEnable | taosc | Whether to enable automatic parallel query execution |
 | rpcRecvLogThreshold| taosd| The threshold for warning logs in the RPC module |
 | **Region Related** | | |
 | timezone | both | Time zone |

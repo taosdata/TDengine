@@ -15,6 +15,7 @@
 
 import sys
 import os
+from collections import Counter
 
 from new_test_framework.utils import tdLog, tdSql
 
@@ -359,12 +360,12 @@ class TestFunElapsed:
                 "res": [(99,)]
             },
             {
-                "sql": "select elapsed(ts, 1s) from st1 where ts < '2023-03-01 15:05:00.000' union select elapsed(ts, 1s) from ct1_1 where ts >= '2023-03-01 15:01:00.000';",
-                "res": [(39,),(99,)]
-            },
-            {
                 "sql": "select elapsed(ts, 1s) from ct1_empty union select elapsed(ts, 1s) from t_empty;",
                 "res": []
+            },
+            {
+                "sql": "select elapsed(ts, 1s) from st1 where ts < '2023-03-01 15:05:00.000' union select elapsed(ts, 1s) from ct1_1 where ts >= '2023-03-01 15:01:00.000';",
+                "res": [(39,),(99,)]
             },
             {
                 "sql": "select elapsed(ts, 1s) from st1 group by tbname union select elapsed(ts, 1s) from st2 group by tbname;",
@@ -387,12 +388,9 @@ class TestFunElapsed:
                 "res": [(99,)]
             }
         ]
-        sql_list = []
-        res_list = []
         for item in query_list:
-            sql_list.append(item["sql"])
-            res_list.append(item["res"])
-        tdSql.queryAndCheckResult(sql_list, res_list)
+            tdSql.query(item["sql"])
+            tdSql.checkEqual(Counter(tdSql.queryResult), Counter(item["res"]))
 
     #def test_query_with_window(self):
     #    """test elapsed function with window
@@ -1248,7 +1246,12 @@ class TestFunElapsed:
                 query_data = tdSql.getResult("select %s from sub_table1_1;"%query)
 
                 query_datas.append(query_data[0][0])
-                sql_common += " %s %s " %(query,operator)
+                # Cast to DOUBLE so the combined expression keeps the numeric model
+                # this block was written for: integer arithmetic now stays in 64 bits
+                # and reports an out-of-range error when the exact product does not
+                # fit (MySQL-aligned), while the expected value below is computed in
+                # Python as a float.
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from sub_table1_1;"
 
             tdSql.query(sql_common)
@@ -1389,7 +1392,7 @@ class TestFunElapsed:
                 query_data = tdSql.getResult("select %s from sub_table1_1;"%query)
 
                 query_datas.append(query_data[0][0])
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from sub_table1_1;"
 
             tdSql.query(sql_common)
@@ -1440,7 +1443,7 @@ class TestFunElapsed:
                 query_data = tdSql.getResult("select %s from stable_1 group by tbname;"%query)
 
                 query_datas.append(query_data[0][0])
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from stable_1 group by tbname;"
 
             tdSql.query(sql_common)
@@ -1527,7 +1530,7 @@ class TestFunElapsed:
 
             for index , query in enumerate(querys_oper):
 
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from stable_1 where ts>=\"2015-01-01 00:00:00.000\"  and ts < \"2015-01-01 00:10:00.000\" ;"
 
             tdSql.query(sql_common)
@@ -1545,7 +1548,7 @@ class TestFunElapsed:
 
             for index , query in enumerate(querys_oper):
 
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from stable_1 where ts>=\"2015-01-01 00:00:00.000\"  and ts < \"2015-01-01 00:10:00.000\" ;"
 
             tdSql.query(sql_common)

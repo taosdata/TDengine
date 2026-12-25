@@ -15,9 +15,6 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <stdio.h>
-#include <stdlib.h>
-
 #include "extConnector.h"
 #include "extTypeMap.h"
 #include "nodes.h"
@@ -36,45 +33,6 @@ typedef struct SSlotIdInfo {
   int16_t slotId;
   bool    set;
 } SSlotIdInfo;
-
-static bool fqDiagEnabled(void) {
-  return NULL != getenv("FQ_DIAG");
-}
-
-static void fqDiagDumpExprList(const char* pTag, const SNodeList* pExprs) {
-  if (!fqDiagEnabled()) {
-    return;
-  }
-
-  fprintf(stderr, "[FQ-DIAG] %s count=%d\n", pTag ? pTag : "(null)",
-          pExprs ? LIST_LENGTH((SNodeList*)pExprs) : 0);
-  if (NULL == pExprs) {
-    return;
-  }
-
-  int32_t idx = 0;
-  SNode* pExpr = NULL;
-  FOREACH(pExpr, pExprs) {
-    const SNode* pInner = pExpr;
-    if (QUERY_NODE_TARGET == nodeType((SNode*)pInner)) {
-      pInner = ((const STargetNode*)pInner)->pExpr;
-    }
-
-    const char* pAlias = nodesIsExprNode((SNode*)pInner) ? ((const SExprNode*)pInner)->aliasName : "";
-    const char* pUserAlias = nodesIsExprNode((SNode*)pInner) ? ((const SExprNode*)pInner)->userAlias : "";
-    const char* pColName = (NULL != pInner && QUERY_NODE_COLUMN == nodeType((SNode*)pInner))
-                               ? ((const SColumnNode*)pInner)->colName
-                               : "";
-    const char* pFuncName = (NULL != pInner && QUERY_NODE_FUNCTION == nodeType((SNode*)pInner))
-                                ? ((const SFunctionNode*)pInner)->functionName
-                                : "";
-    fprintf(stderr,
-            "[FQ-DIAG]   [%d] rawType=%d innerType=%d alias=%s userAlias=%s col=%s func=%s\n",
-            idx, pExpr ? (int)nodeType(pExpr) : -1, pInner ? (int)nodeType((SNode*)pInner) : -1,
-            pAlias, pUserAlias, pColName, pFuncName);
-    ++idx;
-  }
-}
 
 typedef struct SSlotIndex {
   int64_t dataBlockId;
@@ -741,10 +699,15 @@ static int32_t addDataBlockSlotsImpl(SPhysiPlanContext* pCxt, SNodeList* pList, 
       code = createTarget(pNode, pDataBlockDesc->dataBlockId, slotId, &pTarget);
       if (TSDB_CODE_SUCCESS == code) {
         REPLACE_NODE(pTarget);
+      } else {
+        planDebug("FQ-Slots: createTarget failed, dataBlockId=%" PRId64 ", slotId=%d, code:%s",
+                  pDataBlockDesc->dataBlockId, slotId, tstrerror(code));
       }
     }
 
     if (TSDB_CODE_SUCCESS != code) {
+      planDebug("FQ-Slots: slot build failed, dataBlockId=%" PRId64 ", slotId=%d, nodeType:%d, code:%s",
+                pDataBlockDesc->dataBlockId, slotId, (int)nodeType(pNode), tstrerror(code));
       break;
     }
   }
@@ -770,6 +733,60 @@ static int32_t addDataBlockSlot(SPhysiPlanContext* pCxt, SNode** pNode, SDataBlo
   }
   nodesClearList(pList);
   return code;
+}
+
+/*
+ * A count-only join publishes one extra BIGINT slot: the number of rows the join would have
+ * produced. The slot is appended after the join targets (also after the hidden condition
+ * targets), so its slot id is the last index in the output block as well. The aggregate above
+ * the join was rewritten to sum(this column) and resolves it by name through the location hash
+ * registered by addDataBlockSlotsImpl.
+ */
+static int32_t addJoinCountSlot(SPhysiPlanContext* pCxt, SJoinLogicNode* pLogicNode, SPhysiNode* pPhysiNode,
+                                bool* pCountOnly, int16_t* pCountSlotId) {
+  *pCountOnly = false;
+  *pCountSlotId = -1;
+  if (NULL == pLogicNode || !pLogicNode->countOnly) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SColumnNode* pCol = NULL;
+  int32_t      code = nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  tstrncpy(pCol->colName, PLAN_JOIN_COUNT_COL_NAME, TSDB_COL_NAME_LEN);
+  tstrncpy(pCol->node.aliasName, PLAN_JOIN_COUNT_COL_NAME, TSDB_COL_NAME_LEN);
+  pCol->colType = COLUMN_TYPE_COLUMN;
+  pCol->dataBlockId = -1;
+  pCol->slotId = -1;
+  pCol->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  pCol->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+
+  // A real output column (not a reserve/noData slot): the count block may be serialized by an
+  // exchange in future topologies, and blockDataToBuf rejects noData columns.
+  SNodeList* pList = NULL;
+  code = nodesListMakeAppend(&pList, (SNode*)pCol);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyNode((SNode*)pCol);
+    return code;
+  }
+  code = addDataBlockSlotsImpl(pCxt, pList, pPhysiNode->pOutputDataBlockDesc, NULL, true, false);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyList(pList);
+    return code;
+  }
+
+  STargetNode* pTarget = (STargetNode*)nodesListGetNode(pList, 0);
+  if (NULL == pTarget) {
+    nodesClearList(pList);
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  *pCountOnly = true;
+  *pCountSlotId = pTarget->slotId;
+  nodesClearList(pList);    // frees the list cells only
+  nodesDestroyNode((SNode*)pTarget);  // owns the temporary column; the descriptor keeps its type
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t addDataBlockSlotsForProject(SPhysiPlanContext* pCxt, const char* pStmtName, SNodeList* pList,
@@ -1406,6 +1423,20 @@ static SPhysiNode* makePhysiNode(SPhysiPlanContext* pCxt, SLogicNode* pLogicNode
   TSWAP(pPhysiNode->pLimit, pLogicNode->pLimit);
   TSWAP(pPhysiNode->pSlimit, pLogicNode->pSlimit);
   pPhysiNode->dynamicOp = pLogicNode->dynamicOp;
+  pPhysiNode->paraPlan = pLogicNode->paraPlan;
+  /* Each node owns its own copy of the range bounds; the logic node keeps its original. */
+  pPhysiNode->paraPlan.para.pRangeBounds = NULL;
+  pPhysiNode->paraPlan.para.pRangeBoundsOwned = false;
+  if (NULL != pLogicNode->paraPlan.para.pRangeBounds) {
+    pPhysiNode->paraPlan.para.pRangeBounds =
+        taosArrayDup(pLogicNode->paraPlan.para.pRangeBounds, NULL);
+    if (NULL == pPhysiNode->paraPlan.para.pRangeBounds) {
+      nodesDestroyNode((SNode*)pPhysiNode);
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return NULL;
+    }
+    pPhysiNode->paraPlan.para.pRangeBoundsOwned = true;
+  }
   pPhysiNode->inputTsOrder = pLogicNode->inputTsOrder;
   pPhysiNode->outputTsOrder = pLogicNode->outputTsOrder;
   pPhysiNode->requireDataOrder = pLogicNode->requireDataOrder;
@@ -1781,10 +1812,18 @@ static int32_t createTagScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubpla
   if (NULL == pScan) {
     return terrno;
   }
+  int32_t code = TSDB_CODE_SUCCESS;
   if (pScanLogicNode->pVgroupList) {
     vgroupInfoToNodeAddr(pScanLogicNode->pVgroupList->vgroups, &pSubplan->execNode);
   }
   pScan->onlyMetaCtbIdx = pScanLogicNode->onlyMetaCtbIdx;
+  pScan->pGroupTags = NULL;
+  code = nodesCloneList(pScanLogicNode->pGroupTags, &pScan->pGroupTags);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyNode((SNode*)pScan);
+    return code;
+  }
+  pScan->groupSort = pScanLogicNode->groupSort;
   (void)tNameGetFullDbName(&pScanLogicNode->tableName, pSubplan->dbFName);
 
   return createScanPhysiNodeFinalize(pCxt, pSubplan, pScanLogicNode, (SScanPhysiNode*)pScan, pPhyNode);
@@ -1911,6 +1950,10 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
     }
   }
   pTableScan->twoPassRescanSource = pScanLogicNode->twoPassRescanSource;
+  pTableScan->temporalCarry = pScanLogicNode->temporalCarry;
+  pTableScan->temporalWinExpand = pScanLogicNode->temporalWinExpand;
+  pTableScan->temporalWinBeginOffset = pScanLogicNode->temporalWinBeginOffset;
+  pTableScan->temporalWinEndOffset = pScanLogicNode->temporalWinEndOffset;
   pTableScan->scanRange = pScanLogicNode->scanRange;
   TSWAP(pTableScan->pExtScanRange, pScanLogicNode->pExtScanRange);
   pTableScan->interpMode = pScanLogicNode->interpMode;
@@ -1962,7 +2005,11 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
     nodesDestroyNode((SNode*)pTableScan);
     return code;
   }
-  pTableScan->groupSort = pScanLogicNode->groupSort;
+  // A virtual stable resolves its child tables at execution time and builds the result
+  // block from the first source schema. The group-ordered reader needs a fixed result
+  // block before the first source is known, so keep the dynamic virtual scan on the
+  // ordinary hash-group path.
+  pTableScan->groupSort = pScanLogicNode->virtualStableScan ? false : pScanLogicNode->groupSort;
   pTableScan->interval = pScanLogicNode->interval;
   pTableScan->offset = pScanLogicNode->offset;
   pTableScan->sliding = pScanLogicNode->sliding;
@@ -1986,6 +2033,14 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
   pTableScan->assignBlockUid = pCxt->pPlanCxt->rSmaQuery ? true : false;
   pTableScan->filesetDelimited = pScanLogicNode->filesetDelimited;
   pTableScan->needCountEmptyTable = pScanLogicNode->isCountByTag;
+  if (pTableScan->needCountEmptyTable && pScanLogicNode->pEmptyGroupTags) {
+    code = nodesCloneList(pScanLogicNode->pEmptyGroupTags,
+                          &pTableScan->pEmptyGroupTags);
+    if (code != TSDB_CODE_SUCCESS) {
+      nodesDestroyNode((SNode*)pTableScan);
+      return code;
+    }
+  }
   pTableScan->paraTablesSort = pScanLogicNode->paraTablesSort;
   pTableScan->smallDataTsSort = pScanLogicNode->smallDataTsSort;
 
@@ -3056,6 +3111,11 @@ static int32_t createFederatedScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* p
   // Stream calc scans carry the SELECT time range on the logic node; keep it on
   // the physical node so the ETR can evaluate time-returning bounds per fetch.
   PLAN_ERR_JRET(nodesCloneNode(pScanLogicNode->pTimeRange, &pScan->pTimeRange));
+  // The scan range is the immutable time bound used by parallel preprocess to
+  // build TIME_RANGE shards and by each federated task to render its remote
+  // SQL.  It must survive the logic-to-physical conversion for every external
+  // scan, not only the dynamic VStb branch below.
+  pScan->scanRange = pScanLogicNode->scanRange;
 
   // dynamicOp external scan nodes (VStb path) have NULL pTargets/pScanCols;
   // DynQueryCtrl fills them at runtime after the common source initialization.
@@ -4339,16 +4399,44 @@ static int32_t fqAppendJoinConditionTargetsFromNode(SPhysiPlanContext* pCxt,
   return code;
 }
 
+static bool fqJoinFullOnIsColumnEq(const SNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+  if (QUERY_NODE_LOGIC_CONDITION == nodeType(pNode)) {
+    const SLogicConditionNode* pLogic = (const SLogicConditionNode*)pNode;
+    if (LOGIC_COND_TYPE_AND != pLogic->condType) {
+      return false;
+    }
+    int32_t count = 0;
+    SNode*  pChild = NULL;
+    FOREACH(pChild, pLogic->pParameterList) {
+      if (!fqJoinFullOnIsColumnEq(pChild)) {
+        return false;
+      }
+      ++count;
+    }
+    return count > 0;
+  }
+  if (QUERY_NODE_OPERATOR == nodeType(pNode)) {
+    const SOperatorNode* pOper = (const SOperatorNode*)pNode;
+    return OP_TYPE_EQUAL == pOper->opType && NULL != pOper->pLeft && NULL != pOper->pRight &&
+           QUERY_NODE_COLUMN == nodeType(pOper->pLeft) && QUERY_NODE_COLUMN == nodeType(pOper->pRight);
+  }
+  return false;
+}
+
 static int32_t fqAppendJoinConditionTargets(SPhysiPlanContext* pCxt,
                                             SJoinLogicNode* pJoinLogicNode,
                                             int64_t leftDataBlockId,
                                             int64_t rightDataBlockId,
-                                            SNodeList* pTargets) {
+                                            SNodeList* pTargets,
+                                            bool includeFullOn) {
   if (NULL == pCxt || NULL == pJoinLogicNode || NULL == pTargets) {
     return TSDB_CODE_SUCCESS;
   }
 
-  SNode* pConditions[] = {pJoinLogicNode->pFullOnCond,
+  SNode* pConditions[] = {includeFullOn ? pJoinLogicNode->pFullOnCond : NULL,
                          pJoinLogicNode->pColOnCond,
                          pJoinLogicNode->node.pConditions};
   if (NULL == pConditions[0] && NULL == pConditions[1] &&
@@ -4417,6 +4505,13 @@ static int32_t createMergeJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChi
 
   SDataBlockDescNode* pLeftDesc = NULL;
   SDataBlockDescNode* pRightDesc = NULL;
+  /*
+   * An INNER ASOF join can only come from the null-rejecting conversion of a LEFT ASOF join: the
+   * ASOF match never depends on the join type, and the post-join filter removes exactly the
+   * null-extended rows INNER would have dropped. Keep it INNER so the executor does not produce
+   * those rows at all (and so a provably implied post-join filter can be dropped, leaving the
+   * count-only path with nothing to materialize).
+   */
   pJoin->joinType = pJoinLogicNode->joinType;
   pJoin->subType = pJoinLogicNode->subType;
   pJoin->pWindowOffset = NULL;
@@ -4529,16 +4624,34 @@ static int32_t createMergeJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChi
     }
   */
 
+  bool keysOnlyInner =
+      pJoin->joinType == JOIN_TYPE_INNER && NULL != pJoinLogicNode->pFullOnCond &&
+      NULL == pJoinLogicNode->pColOnCond && NULL == pJoinLogicNode->pTagEqCond &&
+      NULL == pJoinLogicNode->pTagOnCond && NULL == pJoinLogicNode->node.pConditions &&
+      fqJoinFullOnIsColumnEq(pJoinLogicNode->pFullOnCond) &&
+      NULL != pJoin->pEqLeft && NULL != pJoin->pEqRight && pJoin->pEqLeft->length > 0 &&
+      pJoin->pEqLeft->length == pJoin->pEqRight->length;
+
   if (TSDB_CODE_SUCCESS == code) {
     code = fqAppendJoinConditionTargets(pCxt, pJoinLogicNode, pLeftDesc->dataBlockId, pRightDesc->dataBlockId,
-                                        pJoin->pTargets);
+                                        pJoin->pTargets, !keysOnlyInner);
   }
 
   if (TSDB_CODE_SUCCESS == code) {
     code = addDataBlockSlots(pCxt, pJoin->pTargets, pJoin->node.pOutputDataBlockDesc);
   }
 
-  if (TSDB_CODE_SUCCESS == code && NULL != pJoinLogicNode->pFullOnCond) {
+  if (TSDB_CODE_SUCCESS == code) {
+    bool    countOnly = false;
+    int16_t countSlotId = -1;
+    code = addJoinCountSlot(pCxt, pJoinLogicNode, (SPhysiNode*)pJoin, &countOnly, &countSlotId);
+    if (TSDB_CODE_SUCCESS == code) {
+      pJoin->countOnly = countOnly;
+      pJoin->countSlotId = countSlotId;
+    }
+  }
+
+  if (TSDB_CODE_SUCCESS == code && !keysOnlyInner && NULL != pJoinLogicNode->pFullOnCond) {
     code = setNodeSlotId(pCxt, pJoin->node.pOutputDataBlockDesc->dataBlockId, -1, pJoinLogicNode->pFullOnCond,
                          &pJoin->pFullOnCond);
     planDebug("FQ-joinSlots: mergeJoin bind fullOnCond code=0x%x outputBlockId=%" PRId64 " cond=%p bound=%p",
@@ -5506,10 +5619,21 @@ static int32_t createHashJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChil
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = fqAppendJoinConditionTargets(pCxt, pJoinLogicNode, pLeftDesc->dataBlockId, pRightDesc->dataBlockId,
-                                        pJoin->pTargets);
+                                        pJoin->pTargets, true);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = addDataBlockSlots(pCxt, pJoin->pTargets, pJoin->node.pOutputDataBlockDesc);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    bool    countOnly = false;
+    int16_t countSlotId = -1;
+    code = addJoinCountSlot(pCxt, pJoinLogicNode, (SPhysiNode*)pJoin, &countOnly, &countSlotId);
+    if (TSDB_CODE_SUCCESS == code) {
+      pJoin->countOnly = countOnly;
+      pJoin->countSlotId = countSlotId;
+      pJoin->countOnlyTsSet = countOnly && pJoinLogicNode->countOnlyTsSet;
+      pJoin->countOnlyTsCounted = countOnly && pJoinLogicNode->countOnlyTsCounted;
+    }
   }
   if (TSDB_CODE_SUCCESS == code && NULL != pOnCond) {
     code = setNodeSlotId(pCxt, pJoin->node.pOutputDataBlockDesc->dataBlockId, -1, pOnCond, &pJoin->pFullOnCond);
@@ -5688,9 +5812,18 @@ static int32_t createThetaJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChi
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = fqAppendJoinConditionTargets(pCxt, pJoinLogicNode, pLeftDesc->dataBlockId, pRightDesc->dataBlockId,
-                                        pJoin->pTargets);
+                                        pJoin->pTargets, true);
   }
   if (TSDB_CODE_SUCCESS == code) code = addDataBlockSlots(pCxt, pJoin->pTargets, pJoin->node.pOutputDataBlockDesc);
+  if (TSDB_CODE_SUCCESS == code) {
+    bool    countOnly = false;
+    int16_t countSlotId = -1;
+    code = addJoinCountSlot(pCxt, pJoinLogicNode, (SPhysiNode*)pJoin, &countOnly, &countSlotId);
+    if (TSDB_CODE_SUCCESS == code) {
+      pJoin->countOnly = countOnly;
+      pJoin->countSlotId = countSlotId;
+    }
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = setNodeSlotId(pCxt, pJoin->node.pOutputDataBlockDesc->dataBlockId, -1, pJoinLogicNode->pFullOnCond,
                          &pJoin->pFullOnCond);
@@ -6451,10 +6584,7 @@ static EDealRes collectAndRewrite(SRewritePrecalcExprsCxt* pCxt, SNode** pNode) 
   }
   SColumnNode* pCol = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pCol);
-  if (NULL == pCol) {
-    nodesDestroyNode(pExpr);
-    return DEAL_RES_ERROR;
-  }
+  if (NULL == pCol) return DEAL_RES_ERROR;
   SExprNode* pRewrittenExpr = (SExprNode*)pExpr;
   pCol->node.resType = pRewrittenExpr->resType;
   if ('\0' == pRewrittenExpr->aliasName[0]) {
@@ -6544,6 +6674,86 @@ static EDealRes doRewritePrecalcExprs(SNode** pNode, void* pContext) {
   return DEAL_RES_CONTINUE;
 }
 
+typedef struct {
+  bool isVolatile;
+  bool forbidden;
+} SSampleInputProperties;
+
+static EDealRes checkSampleInput(SNode* node, void* context) {
+  SSampleInputProperties* props = context;
+  if (nodeType(node) == QUERY_NODE_FUNCTION) {
+    SFunctionNode* func = (SFunctionNode*)node;
+    // SYSDATE needs the sampling operator's own input rows.
+    if (fmIsNoPushdownFunc(func->funcId) &&
+        func->funcType != FUNCTION_TYPE_SYSDATE) {
+      props->forbidden = true;
+      return DEAL_RES_END;
+    }
+    if (fmIsVolatileFunc(func->funcId)) props->isVolatile = true;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t materializeSampleInput(SRewritePrecalcExprsCxt* ctx,
+                                      SNode** input) {
+  if (nodeType(*input) == QUERY_NODE_COLUMN) return TSDB_CODE_SUCCESS;
+  if (nodeType(*input) == QUERY_NODE_VALUE) {
+    PLAN_ERR_RET(rewriteValueToOperator(ctx, input));
+  }
+  SExprNode* expr = (SExprNode*)*input;
+  // Identify an evaluation of this argument independently of its SQL text.
+  snprintf(expr->aliasName, sizeof(expr->aliasName), "#sample_%d_%d",
+           ctx->planNodeId, ctx->rewriteId++);
+  (void)collectAndRewrite(ctx, input);
+  return ctx->errCode;
+}
+
+static int32_t bindSampleInputs(SRewritePrecalcExprsCxt* ctx, SNodeList* list) {
+  SFunctionNode* master = NULL;
+  SNode* node = NULL;
+  FOREACH(node, list) {
+    if (nodeType(node) != QUERY_NODE_FUNCTION) continue;
+    SFunctionNode* func = (SFunctionNode*)node;
+    if (fmIsSampleM4(func)) {
+      master = func;
+    } else if (func->funcType != FUNCTION_TYPE_SAMPLE) {
+      continue;
+    }
+    int32_t index = 0;
+    for (SListCell* cell = func->pParameterList->pHead; cell;
+         cell = cell->pNext, ++index) {
+      SSampleInputProperties props = {0};
+      nodesWalkExpr(cell->pNode, checkSampleInput, &props);
+      if (props.forbidden) return TSDB_CODE_PAR_NOT_ALLOWED_FUNC;
+      // Paired metrics are evaluated from the folded subsidiary below.
+      if (index >= 3 && index % 3 == 0) continue;
+      if (props.isVolatile) {
+        PLAN_ERR_RET(materializeSampleInput(ctx, &cell->pNode));
+      }
+    }
+  }
+  if (!master) return TSDB_CODE_SUCCESS;
+  FOREACH(node, list) {
+    if (nodeType(node) != QUERY_NODE_FUNCTION) continue;
+    SFunctionNode* sub = (SFunctionNode*)node;
+    if (!sub->sampleParamIdx || sub->funcType != FUNCTION_TYPE_SELECT_VALUE) {
+      continue;
+    }
+    SListCell* metric =
+        nodesListGetCell(master->pParameterList, sub->sampleParamIdx);
+    if (!metric || !LIST_LENGTH(sub->pParameterList)) {
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+    SNode** value = &sub->pParameterList->pHead->pNode;
+    PLAN_ERR_RET(materializeSampleInput(ctx, value));
+    SNode* slot = NULL;
+    PLAN_ERR_RET(nodesCloneNode(*value, &slot));
+    nodesDestroyNode(metric->pNode);
+    metric->pNode = slot;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static bool isKeptConstAggParam(const SNode* pNode) {
   if (QUERY_NODE_VALUE != nodeType(pNode)) {
     return false;
@@ -6591,6 +6801,12 @@ static int32_t rewritePrecalcExprsImpl(SPhysiPlanContext* pCxt, SNodeList* pList
       taosHashInit(LIST_LENGTH(pList), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
   SRewritePrecalcExprsCxt cxt = {.errCode = TSDB_CODE_SUCCESS, .pPrecalcExprs = *pPrecalcExprs,
                                  .pSeenNames = pSeenNames};
+  cxt.errCode = bindSampleInputs(&cxt, *pRewrittenList);
+  if (cxt.errCode) {
+    taosHashCleanup(pSeenNames);
+    NODES_DESTORY_LIST(*pPrecalcExprs);
+    return cxt.errCode;
+  }
   if (keepAggConstParams) {
     // A direct constant data argument of an aggregate function is not a data column. Leave
     // it as a VALUE parameter so the executor derives its block statistics (sum over
@@ -6602,9 +6818,13 @@ static int32_t rewritePrecalcExprsImpl(SPhysiPlanContext* pCxt, SNodeList* pList
         continue;
       }
       SFunctionNode* pFunc = (SFunctionNode*)pFuncNode;
+      // _select_value subsidiaries copy from a source column slot in
+      // serializeTupleData, so constant arguments must be materialized into a
+      // precalc column.
+      bool keepConst = pFunc->funcType != FUNCTION_TYPE_SELECT_VALUE;
       SListCell*     pCell = pFunc->pParameterList != NULL ? pFunc->pParameterList->pHead : NULL;
       for (; pCell != NULL; pCell = pCell->pNext) {
-        if (isKeptConstAggParam(pCell->pNode)) {
+        if (keepConst && isKeptConstAggParam(pCell->pNode)) {
           continue;
         }
         nodesRewriteExpr(&pCell->pNode, doRewritePrecalcExprs, &cxt);
@@ -6750,17 +6970,6 @@ static void setStreamSelectorInputIds(SNodeList* funcs, SNodeList* rewritten) {
 
 static int32_t createAggPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren, SAggLogicNode* pAggLogicNode,
                                   SPhysiNode** pPhyNode, SSubplan* pSubPlan) {
-  if (fqDiagEnabled()) {
-    fprintf(stderr,
-            "[FQ-DIAG] createAggPhysiNode logic=%p targets=%d groupKeys=%d aggFuncs=%d cond=%p childCnt=%d\n",
-            pAggLogicNode, pAggLogicNode->node.pTargets ? LIST_LENGTH(pAggLogicNode->node.pTargets) : 0,
-            pAggLogicNode->pGroupKeys ? LIST_LENGTH(pAggLogicNode->pGroupKeys) : 0,
-            pAggLogicNode->pAggFuncs ? LIST_LENGTH(pAggLogicNode->pAggFuncs) : 0,
-            pAggLogicNode->node.pConditions, pChildren ? LIST_LENGTH(pChildren) : 0);
-    fqDiagDumpExprList("agg.logic.targets", pAggLogicNode->node.pTargets);
-    fqDiagDumpExprList("agg.logic.groupKeys", pAggLogicNode->pGroupKeys);
-    fqDiagDumpExprList("agg.logic.aggFuncs", pAggLogicNode->pAggFuncs);
-  }
   SAggPhysiNode* pAgg =
       (SAggPhysiNode*)makePhysiNode(pCxt, (SLogicNode*)pAggLogicNode, QUERY_NODE_PHYSICAL_PLAN_HASH_AGG);
   if (NULL == pAgg) {
@@ -6774,6 +6983,7 @@ static int32_t createAggPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren,
   pAgg->mergeDataBlock =
       (forceNoMergeDataBlock(pCxt) || GROUP_ACTION_KEEP == pAggLogicNode->node.groupAction ||
        pAggLogicNode->node.preserveGroupId ? false : true);
+  pAgg->partialAgg = pAggLogicNode->partialAgg;
   pAgg->groupKeyOptimized = pAggLogicNode->hasGroupKeyOptimized;
   pAgg->hasMixedDistinct = pAggLogicNode->hasMixedDistinct;
   pAgg->numDistinctFuncs = pAggLogicNode->numDistinctFuncs;
@@ -6825,7 +7035,6 @@ static int32_t createAggPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren,
       code = addDataBlockSlots(pCxt, pAgg->pAggFuncs, pAgg->node.pOutputDataBlockDesc);
     }
   }
-
 
   if (TSDB_CODE_SUCCESS == code) {
     code = setConditionsSlotId(pCxt, (const SLogicNode*)pAggLogicNode, (SPhysiNode*)pAgg);
@@ -7222,17 +7431,31 @@ static int32_t createProjectPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChild
     code = setListSlotId(pCxt, ((SPhysiNode*)nodesListGetNode(pChildren, 0))->pOutputDataBlockDesc->dataBlockId, -1,
                          pProjectLogicNode->pProjections, &pProject->pProjections);
   }
+  if (TSDB_CODE_SUCCESS != code) {
+    planDebug("%s projection slot resolution failed, projections:%d, code:%s", __func__,
+              (int)LIST_LENGTH(pProjectLogicNode->pProjections), tstrerror(code));
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = addDataBlockSlotsForProject(pCxt, pProjectLogicNode->stmtName, pProject->pProjections,
                                        pProject->node.pOutputDataBlockDesc);
+    if (TSDB_CODE_SUCCESS != code) {
+      planDebug("%s project output slots failed, projections:%d, code:%s", __func__,
+                (int)LIST_LENGTH(pProject->pProjections), tstrerror(code));
+    }
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = setConditionsSlotId(pCxt, (const SLogicNode*)pProjectLogicNode, (SPhysiNode*)pProject);
+    if (TSDB_CODE_SUCCESS != code) {
+      planDebug("%s project condition slots failed, code:%s", __func__, tstrerror(code));
+    }
   }
 
   if (TSDB_CODE_SUCCESS == code) {
     *pPhyNode = (SPhysiNode*)pProject;
   } else {
+    planError("%s failed to build the project node, stmt:%s, projections:%d, children:%d, code:%s", __func__,
+              pProjectLogicNode->stmtName, (int)LIST_LENGTH(pProjectLogicNode->pProjections),
+              (int)LIST_LENGTH(pChildren), tstrerror(code));
     nodesDestroyNode((SNode*)pProject);
   }
 
@@ -7252,7 +7475,12 @@ static int32_t doCreateExchangePhysiNode(SPhysiPlanContext* pCxt, SExchangeLogic
   pExchange->seqRecvData = pExchangeLogicNode->seqRecvData;
   pExchange->dynTbname = pExchangeLogicNode->dynTbname;
   pExchange->fastInterval = pExchangeLogicNode->fastInterval;
+  pExchange->paraContract = pExchangeLogicNode->paraContract;
   pExchange->localBlockExchange = pExchangeLogicNode->localBlockExchange;
+  pExchange->broadcastSources = pExchangeLogicNode->broadcastSources;
+  planDebug("physi exchange: localBlock:%d broadcast:%d srcGroup:[%d,%d] dynOp:%d",
+            (int)pExchange->localBlockExchange, (int)pExchange->broadcastSources, (int)pExchange->srcStartGroupId,
+            (int)pExchange->srcEndGroupId, (int)pExchange->node.dynamicOp);
 
   int32_t code = setConditionsSlotId(pCxt, (const SLogicNode*)pExchangeLogicNode, (SPhysiNode*)pExchange);
   if (TSDB_CODE_SUCCESS == code) {
@@ -7328,10 +7556,16 @@ static int32_t createWindowPhysiNodeFinalize(SPhysiPlanContext* pCxt, SNodeList*
     // addDataBlockSlots(pFuncs) above.  Use that block as the primary lookup target
     // so the col_ref resolves to the correct slot.  Fall back to the child block for
     // any other column refs (e.g. _wstart pseudo-column on the child side).
-    int64_t projPrimaryBlockId = (NULL != pFuncs)
-                                     ? pWindow->node.pOutputDataBlockDesc->dataBlockId
-                                     : pChildTupe->dataBlockId;
-    int64_t projSecondaryBlockId = (NULL != pFuncs) ? pChildTupe->dataBlockId : -1;
+    //
+    // Without pFuncs the projections are computed from the input rows of the child scan
+    // (an aggregate-free external window), so every column reference inside them binds to
+    // the child block.  Window pseudo columns and ORDER BY keys in such a window are
+    // materialized as projections of their own by the logic planner; they never appear
+    // here as references to the window's output.
+    bool projsOwnedByWindow = (NULL != pFuncs);
+    int64_t projPrimaryBlockId =
+        projsOwnedByWindow ? pWindow->node.pOutputDataBlockDesc->dataBlockId : pChildTupe->dataBlockId;
+    int64_t projSecondaryBlockId = projsOwnedByWindow ? pChildTupe->dataBlockId : -1;
     code = setListSlotId(pCxt, projPrimaryBlockId, projSecondaryBlockId, pProjs, &pWindow->pProjs);
     if (TSDB_CODE_SUCCESS == code) {
       code = addDataBlockSlots(pCxt, pWindow->pProjs, pWindow->node.pOutputDataBlockDesc);
@@ -7726,6 +7960,100 @@ static int32_t getExternalWindowOutputIndexByExpr(const SWindowLogicNode* pWindo
   return -1;
 }
 
+static bool resolvePassthroughTargetCol(const SNodeList* pTargetList, int16_t outSlotId,
+                                        int64_t* pNextBlockId, int16_t* pNextSlotId) {
+  if (pTargetList == NULL || pNextBlockId == NULL || pNextSlotId == NULL) {
+    return false;
+  }
+  SNode* pItem = NULL;
+  FOREACH(pItem, pTargetList) {
+    if (nodeType(pItem) != QUERY_NODE_TARGET) {
+      continue;
+    }
+    const STargetNode* pTarget = (const STargetNode*)pItem;
+    if (pTarget->slotId != outSlotId) {
+      continue;
+    }
+    if (pTarget->pExpr == NULL || nodeType(pTarget->pExpr) != QUERY_NODE_COLUMN) {
+      return false;
+    }
+    const SColumnNode* pCol = (const SColumnNode*)pTarget->pExpr;
+    *pNextBlockId = pCol->dataBlockId;
+    *pNextSlotId = pCol->slotId;
+    return true;
+  }
+  return false;
+}
+
+static int32_t determineExternalWindowTimeRangePushDownTarget(const SExternalWindowPhysiNode* pExternal,
+                                                            const SNodeList* pChildren) {
+  if (pExternal == NULL || nodeType(pExternal) != QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL ||
+      pExternal->window.node.dynamicOp || pExternal->pSubquery == NULL ||
+      nodeType(pExternal->pSubquery) != QUERY_NODE_REMOTE_TABLE || pExternal->window.pTspk == NULL ||
+      nodeType(pExternal->window.pTspk) != QUERY_NODE_COLUMN || LIST_LENGTH(pChildren) != 1) {
+    return 0;
+  }
+
+  const SColumnNode* pTsCol = (const SColumnNode*)pExternal->window.pTspk;
+  int64_t tsBlockId = pTsCol->dataBlockId;
+  int16_t tsSlotId = pTsCol->slotId;
+  const SPhysiNode* pCur = (const SPhysiNode*)nodesListGetNode((SNodeList*)pChildren, 0);
+  while (pCur != NULL && !pCur->dynamicOp && pCur->pLimit == NULL && pCur->pSlimit == NULL &&
+         pCur->pOutputDataBlockDesc != NULL && pCur->pOutputDataBlockDesc->dataBlockId == tsBlockId) {
+    const SNodeList* pTargets = NULL;
+    switch (nodeType(pCur)) {
+      case QUERY_NODE_PHYSICAL_PLAN_PROJECT: {
+        const SProjectPhysiNode* pProj = (const SProjectPhysiNode*)pCur;
+        if (pProj->timeAlignProject || pProj->isUnionDedup) return 0;
+        pTargets = pProj->pProjections;
+        break;
+      }
+      case QUERY_NODE_PHYSICAL_PLAN_PARTITION:
+        pTargets = ((const SPartitionPhysiNode*)pCur)->pTargets;
+        break;
+      case QUERY_NODE_PHYSICAL_PLAN_SORT:
+      case QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT:
+        pTargets = ((const SSortPhysiNode*)pCur)->pTargets;
+        break;
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN: {
+        const STableScanPhysiNode* pScan = (const STableScanPhysiNode*)pCur;
+        if (LIST_LENGTH(pCur->pChildren) != 0 || pScan->scan.virtualStableScan || pScan->scan.useTriggerTableList ||
+            pScan->scan.outputTsPrecision != UINT8_MAX || pScan->pAlignCols != NULL || pScan->alignSourceRange ||
+            pScan->alignSeedMode != ALIGN_SEED_NONE || pScan->pExtScanRange != NULL || pScan->pExtTimeRange != NULL ||
+            pScan->pTimeRange != NULL || pScan->interpMode != INTERP_MODE_LEGACY || pScan->twoPassRescanSource) {
+          return 0;
+        }
+        SNode* pItem = NULL;
+        FOREACH(pItem, pScan->scan.pScanCols) {
+          if (nodeType(pItem) != QUERY_NODE_TARGET) continue;
+          const STargetNode* pTarget = (const STargetNode*)pItem;
+          if (pTarget->slotId != tsSlotId) continue;
+          if (pTarget->pExpr == NULL || nodeType(pTarget->pExpr) != QUERY_NODE_COLUMN) return 0;
+          const SColumnNode* pCol = (const SColumnNode*)pTarget->pExpr;
+          return pCol->colType == COLUMN_TYPE_COLUMN && pCol->colId == PRIMARYKEY_TIMESTAMP_COL_ID &&
+                         pCol->node.resType.type == TSDB_DATA_TYPE_TIMESTAMP
+                     ? nodeType(pCur) : 0;
+        }
+        return 0;
+      }
+      default:
+        return 0;
+    }
+    if (LIST_LENGTH(pCur->pChildren) != 1 || !resolvePassthroughTargetCol(pTargets, tsSlotId, &tsBlockId, &tsSlotId)) {
+      return 0;
+    }
+    pCur = (const SPhysiNode*)nodesListGetNode(pCur->pChildren, 0);
+  }
+  return 0;
+}
+
+#ifdef BUILD_TEST_SEAM
+int32_t planTestExternalWindowTimeRangeTarget(const SExternalWindowPhysiNode* pExternal, const SNodeList* pChildren) {
+  return determineExternalWindowTimeRangePushDownTarget(pExternal, pChildren);
+}
+#endif
+
 static int32_t createExternalWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren,
                                              SWindowLogicNode* pWindowLogicNode, SPhysiNode** pPhyNode) {
   int32_t code = TSDB_CODE_SUCCESS;
@@ -7803,6 +8131,7 @@ static int32_t createExternalWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList*
   if (pWindowLogicNode->extFill.pFillValues != NULL) {
     PLAN_ERR_JRET(nodesCloneNode(pWindowLogicNode->extFill.pFillValues, &pExternal->extFill.pFillValues));
   }
+  pExternal->timeRangePushDownTarget = determineExternalWindowTimeRangePushDownTarget(pExternal, pChildren);
   *pPhyNode = (SPhysiNode*)pExternal;
 
   return code;
@@ -8254,6 +8583,17 @@ static int32_t createExchangePhysiNodeByMerge(SMergePhysiNode* pMerge, int32_t i
   pExchange->srcEndGroupId = pMerge->srcGroupId + idx;
   pExchange->grpSingleChannel = grpSingleChannel;
   pExchange->singleSrc = true;
+  /*
+   * A sort merge consumes every channel as one ordered stream. A producer that publishes
+   * several output shards (one per execution slice) must therefore be read slice by slice in
+   * publication order: concurrent loading would interleave the slices and break the merge's
+   * sorted-input assumption. One shard per channel (every other merge shape) is unaffected.
+   */
+  pExchange->seqRecvData = MERGE_TYPE_SORT == pMerge->type;
+  // The merge is the consumer half of the split for the shapes that have no explicit exchange
+  // node. Each channel it synthesizes publishes to the consumer, so each one carries the merge's
+  // decision; the scheduler copies it from here onto every source it builds.
+  pExchange->localBlockExchange = pMerge->localBlockExchange;
   pExchange->node.dynamicOp = pMerge->node.dynamicOp;
   pExchange->node.pParent = (SPhysiNode*)pMerge;
   pExchange->node.pOutputDataBlockDesc = NULL;
@@ -8291,6 +8631,7 @@ static int32_t createMergePhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildre
   pMerge->ignoreGroupId = pMergeLogicNode->ignoreGroupId && !pMergeLogicNode->node.preserveGroupId;
   pMerge->inputWithGroupId = pMergeLogicNode->inputWithGroupId;
   pMerge->outerGroupPhaseMode = pMergeLogicNode->outerGroupPhaseMode;
+  pMerge->localBlockExchange = pMergeLogicNode->localBlockExchange;
 
   if (!pMergeLogicNode->colsMerge) {
     PLAN_ERR_JRET(addDataBlockSlots(pCxt, pMergeLogicNode->pInputs, pMerge->node.pOutputDataBlockDesc));
@@ -8474,6 +8815,111 @@ static int32_t createDataDispatcher(SPhysiPlanContext* pCxt, const SPhysiNode* p
   return TSDB_CODE_SUCCESS;
 }
 
+/*
+ * Build the output-shard sink from the subplan's parallel-execution contract.
+ *
+ * Nothing here depends on how many producers the query will end up with: admission decides that
+ * later, and dsPrepareProducers() tells the sink. What the plan does fix is the routing mode, the
+ * shard count when it is independent of the producer set (hash routing), and the GROUP BY slots
+ * when hash routing needs to split one block across shards.
+ */
+static int32_t createDataSharder(SPhysiPlanContext* pCxt, const SPhysiNode* pRoot, const SParaExecDesc* pPara,
+                                 bool localBlockExchange, bool dynamicSchema, SDataSinkNode** pSink) {
+  if (NULL == pPara || OUTPUT_SHARD_NONE == pPara->outputMode) {
+    planError("subplan asks for a data sharder without an output-shard mode, mode:%d",
+              NULL == pPara ? -1 : pPara->outputMode);
+    return TSDB_CODE_PLAN_INTERNAL_ERROR;
+  }
+
+  SDataSharderNode* pSharder = NULL;
+  int32_t           code = nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_SHARDER, (SNode**)&pSharder);
+  if (NULL == pSharder) {
+    return code;
+  }
+
+  pSharder->sink.pInputDataBlockDesc = NULL;
+  code = nodesCloneNode((SNode*)pRoot->pOutputDataBlockDesc, (SNode**)&pSharder->sink.pInputDataBlockDesc);
+  if (NULL == pSharder->sink.pInputDataBlockDesc) {
+    planError("failed to clone the sharder input descriptor, code:%s", tstrerror(code));
+    nodesDestroyNode((SNode*)pSharder);
+    return code;
+  }
+
+  pSharder->localBlockExchange = localBlockExchange;
+  pSharder->dynamicSchema = dynamicSchema;
+  pSharder->outputMode = pPara->outputMode;
+  /*
+   * Hash routing is modulo the requested shard count, so that count is part of the contract and a
+   * producer set smaller than it simply leaves shards empty. Every other mode has exactly one
+   * output per producer, which the plan cannot know before admission.
+   */
+  pSharder->outputShardCount =
+      OUTPUT_SHARD_RANGE == pPara->outputMode && pPara->rangeShardCount > 0
+          ? pPara->rangeShardCount
+          : (OUTPUT_SHARD_HASH_GROUP == pPara->outputMode || OUTPUT_SHARD_STATIC_ROUTE == pPara->outputMode ||
+             OUTPUT_SHARD_ROUND_ROBIN == pPara->outputMode) &&
+                    pPara->maxParaCount > 0
+                ? pPara->maxParaCount
+                : 0;
+  pSharder->inputShardCount = 0;
+  pSharder->rangeKeySlot = pPara->rangeKeySlot;
+  pSharder->rangeKeyType = pPara->rangeKeyType;
+  pSharder->rangeBoundsSampled = pPara->rangeBoundsSampled;
+  pSharder->shardOrderedOutput = pPara->shardOrderedOutput;
+  pSharder->replayOutput = pPara->replayOutput;
+  pSharder->rangeDomainValid = pPara->rangeDomainValid;
+  pSharder->rangeDomainLo = pPara->rangeDomainLo;
+  pSharder->rangeDomainHi = pPara->rangeDomainHi;
+  if (NULL != pPara->pRangeBounds) {
+    pSharder->pRangeBounds = taosArrayDup(pPara->pRangeBounds, NULL);
+    if (NULL == pSharder->pRangeBounds) {
+      planError("failed to copy the range bounds, code:%s", tstrerror(terrno));
+      nodesDestroyNode((SNode*)pSharder);
+      return terrno;
+    }
+  }
+  if (NULL != pPara->pGroupKeySlots) {
+    pSharder->pGroupKeySlots = taosArrayDup(pPara->pGroupKeySlots, NULL);
+    if (NULL == pSharder->pGroupKeySlots) {
+      planError("failed to copy the group-key slots, code:%s", tstrerror(terrno));
+      nodesDestroyNode((SNode*)pSharder);
+      return terrno;
+    }
+  }
+
+  *pSink = (SDataSinkNode*)pSharder;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t planRebuildParaSink(SSubplan* pSubplan, EOutputShardMode mode) {
+  if (NULL == pSubplan || NULL == pSubplan->pNode) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SDataSinkNode* pNewSink = NULL;
+  SParaExecDesc  desc = pSubplan->para;
+  desc.outputMode = mode;
+  int32_t code;
+  if (OUTPUT_SHARD_NONE == mode) {
+    code = createDataDispatcher(NULL, pSubplan->pNode, pSubplan->processOneBlock, pSubplan->localBlockExchange,
+                                &pNewSink);
+  } else {
+    code = createDataSharder(NULL, pSubplan->pNode, &desc, pSubplan->localBlockExchange, pSubplan->processOneBlock,
+                             &pNewSink);
+  }
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  nodesDestroyNode((SNode*)pSubplan->pDataSink);
+  pSubplan->pDataSink = pNewSink;
+  if (pSubplan->para.selfOutputValid) {
+    pSubplan->para.selfOutputMode = mode;
+  } else {
+    pSubplan->para.outputMode = mode;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+
 static int32_t makeSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogicSubplan, SSubplan** ppSubplan) {
   SSubplan* pSubplan = NULL;
   int32_t   code = nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, (SNode**)&pSubplan);
@@ -8491,7 +8937,11 @@ static int32_t makeSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogicSubplan
   pSubplan->userAppId = pCxt->pPlanCxt->userAppId;
   pSubplan->processOneBlock = pLogicSubplan->processOneBlock;
   pSubplan->dynTbname = pLogicSubplan->dynTbname;
+  pSubplan->keepResultOrder = pLogicSubplan->keepResultOrder;
   pSubplan->localBlockExchange = (pLogicSubplan->splitFlag & SUBPLAN_SPLIT_FLAG_LOCAL_BLOCK_EXCHANGE) != 0;
+  planDebug("makeSubplan %d: logicSplitFlag:%d localBlock:%d root:%s",
+            (int)pSubplan->id.groupId, (int32_t)pLogicSubplan->splitFlag, (int)pSubplan->localBlockExchange,
+            pLogicSubplan->pNode == NULL ? "(null)" : nodesNodeName(nodeType(pLogicSubplan->pNode)));
   pSubplan->execOnChildNode = pLogicSubplan->execOnChildNode;
   if (NULL != pCxt->pPlanCxt->pUser) {
     snprintf(pSubplan->user, sizeof(pSubplan->user), "%s", pCxt->pPlanCxt->pUser);
@@ -8639,6 +9089,58 @@ static int32_t buildVnodeModifySubplan(SPhysiPlanContext* pCxt, SLogicSubplan* p
   return code;
 }
 
+static int32_t collectSubplanParaDesc(const SPhysiNode* pNode, SParaExecDesc* pPara, bool* pFound) {
+  if (NULL == pNode || NULL == pPara || NULL == pFound) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  if (pNode->paraPlan.para.enabled) {
+    if (*pFound) {
+      planError("subplan contains more than one enabled execution-parallelism operator");
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+    *pPara = pNode->paraPlan.para;
+    pPara->pRangeBounds = NULL;
+    pPara->pRangeBoundsOwned = false;
+    if (NULL != pNode->paraPlan.para.pRangeBounds) {
+      pPara->pRangeBounds = taosArrayDup(pNode->paraPlan.para.pRangeBounds, NULL);
+      if (NULL == pPara->pRangeBounds) {
+        return terrno;
+      }
+      pPara->pRangeBoundsOwned = true;
+    }
+    *pFound = true;
+  }
+
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    int32_t code = collectSubplanParaDesc((const SPhysiNode*)pChild, pPara, pFound);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool physiSubtreeHasExchangeForGroup(const SPhysiNode* pNode, int32_t sourceGroupId) {
+  if (NULL == pNode) {
+    return false;
+  }
+  if (QUERY_NODE_PHYSICAL_PLAN_EXCHANGE == nodeType((SNode*)pNode)) {
+    const SExchangePhysiNode* pExchange = (const SExchangePhysiNode*)pNode;
+    if (sourceGroupId >= pExchange->srcStartGroupId && sourceGroupId <= pExchange->srcEndGroupId) {
+      return true;
+    }
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    if (physiSubtreeHasExchangeForGroup((const SPhysiNode*)pChild, sourceGroupId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Returns false if any leaf reads user data. Allowed leaves are system table scans (TABLE_COUNT_SCAN*
 // only come from COUNT(*) on ins_tables) and exchanges, which carry data from another subplan that is
 // checked on its own. Any other leaf, including scan types added later, keeps the check.
@@ -8665,6 +9167,308 @@ static bool physiTreeScansOnlySysTables(const SPhysiNode* pNode, bool* pHasSysSc
     }
   }
   return true;
+}
+
+/* Join equality slots of the input that owns sourceGroupId, in pOnLeft/pOnRight order. */
+static int32_t collectJoinKeySlotsForExchange(const SHashJoinPhysiNode* pJoin, int32_t sourceGroupId,
+                                              SArray** ppGroupKeySlots) {
+  int32_t side = -1;
+  int32_t index = 0;
+  SNode*  pChild = NULL;
+  FOREACH(pChild, pJoin->node.pChildren) {
+    if (physiSubtreeHasExchangeForGroup((const SPhysiNode*)pChild, sourceGroupId)) {
+      side = index;
+      break;
+    }
+    ++index;
+  }
+  if (side < 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const SNodeList* pKeys = side == 0 ? pJoin->pOnLeft : pJoin->pOnRight;
+  int32_t          keyCount = NULL == pKeys ? 0 : LIST_LENGTH(pKeys);
+  if (keyCount <= 0) {
+    planError("hash join input has no equality slots, side:%d, sourceGroupId:%d", side, sourceGroupId);
+    return TSDB_CODE_PLAN_INTERNAL_ERROR;
+  }
+
+  SArray* pSlots = taosArrayInit(keyCount, sizeof(int16_t));
+  if (NULL == pSlots) {
+    return terrno;
+  }
+  const SNode* pKey = NULL;
+  FOREACH(pKey, pKeys) {
+    if (QUERY_NODE_COLUMN != nodeType(pKey) || ((const SColumnNode*)pKey)->slotId < 0) {
+      // The join rewrite only co-partitions plain slots; an expression key keeps the old
+      // single-mouth shape, where this slot list is not used.
+      planDebug("join key is not a slot, skip hash routing, type:%d, side:%d, sourceGroupId:%d",
+                (int)nodeType(pKey), side, sourceGroupId);
+      taosArrayDestroy(pSlots);
+      return TSDB_CODE_SUCCESS;
+    }
+    int16_t slotId = ((const SColumnNode*)pKey)->slotId;
+    if (NULL == taosArrayPush(pSlots, &slotId)) {
+      taosArrayDestroy(pSlots);
+      return terrno;
+    }
+  }
+  *ppGroupKeySlots = pSlots;
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * Theta join: there are no equality keys, so any exchange-side output column can hash the rows
+ * into the join shards (each output row still belongs to exactly one left row, so any routing is
+ * correct). Use the columns of that side's output descriptor so the split is even.
+ */
+static int32_t collectThetaRouteSlotsForExchange(const SPhysiNode* pJoinNode, int32_t sourceGroupId,
+                                                 SArray** ppGroupKeySlots) {
+  SNode* pChild = NULL;
+  FOREACH(pChild, pJoinNode->pChildren) {
+    const SPhysiNode* pSide = (const SPhysiNode*)pChild;
+    if (!physiSubtreeHasExchangeForGroup(pSide, sourceGroupId)) {
+      continue;
+    }
+    const SDataBlockDescNode* pDesc = pSide->pOutputDataBlockDesc;
+    int32_t slotNum = NULL == pDesc ? 0 : LIST_LENGTH(pDesc->pSlots);
+    if (slotNum <= 0) {
+      return TSDB_CODE_SUCCESS;
+    }
+    if (slotNum > 8) {
+      slotNum = 8;
+    }
+    SArray* pSlots = taosArrayInit(slotNum, sizeof(int16_t));
+    if (NULL == pSlots) {
+      return terrno;
+    }
+    SNode* pSlotNode = NULL;
+    FOREACH(pSlotNode, pDesc->pSlots) {
+      if (taosArrayGetSize(pSlots) >= slotNum) {
+        break;
+      }
+      const SSlotDescNode* pSlot = (const SSlotDescNode*)pSlotNode;
+      int16_t              slotId = pSlot->slotId;
+      if (slotId < 0 || NULL == taosArrayPush(pSlots, &slotId)) {
+        taosArrayDestroy(pSlots);
+        return TSDB_CODE_SUCCESS;
+      }
+    }
+    if (taosArrayGetSize(pSlots) <= 0) {
+      taosArrayDestroy(pSlots);
+      return TSDB_CODE_SUCCESS;
+    }
+    *ppGroupKeySlots = pSlots;
+    return TSDB_CODE_SUCCESS;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+/* Routing slots for the theta joins nested anywhere below pNode. */
+static int32_t collectThetaRouteSlotsBelow(const SPhysiNode* pNode, int32_t sourceGroupId,
+                                           SArray** ppGroupKeySlots) {
+  if (QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN == nodeType((SNode*)pNode)) {
+    return collectThetaRouteSlotsForExchange(pNode, sourceGroupId, ppGroupKeySlots);
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    int32_t code = collectThetaRouteSlotsBelow((const SPhysiNode*)pChild, sourceGroupId, ppGroupKeySlots);
+    if (TSDB_CODE_SUCCESS != code || NULL != *ppGroupKeySlots) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t collectGroupKeySlotsFromExchange(const SPhysiNode* pNode, int32_t sourceGroupId,
+                                                SArray** ppGroupKeySlots) {
+  if (NULL == pNode || NULL == ppGroupKeySlots) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  if (QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN == nodeType((SNode*)pNode)) {
+    return collectJoinKeySlotsForExchange((const SHashJoinPhysiNode*)pNode, sourceGroupId, ppGroupKeySlots);
+  }
+
+  if (QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN == nodeType((SNode*)pNode)) {
+    return collectThetaRouteSlotsForExchange(pNode, sourceGroupId, ppGroupKeySlots);
+  }
+
+  if (QUERY_NODE_PHYSICAL_PLAN_HASH_AGG == nodeType((SNode*)pNode)) {
+    const SAggPhysiNode* pAgg = (const SAggPhysiNode*)pNode;
+    SNode* pChild = NULL;
+    FOREACH(pChild, pAgg->node.pChildren) {
+      if (QUERY_NODE_PHYSICAL_PLAN_EXCHANGE != nodeType(pChild)) {
+        continue;
+      }
+      const SExchangePhysiNode* pExchange = (const SExchangePhysiNode*)pChild;
+      if (sourceGroupId < pExchange->srcStartGroupId || sourceGroupId > pExchange->srcEndGroupId ||
+          !pExchange->paraContract.outputShardRequired ||
+          pExchange->paraContract.para.outputMode != OUTPUT_SHARD_HASH_GROUP) {
+        continue;
+      }
+
+      int32_t keyCount = LIST_LENGTH(pAgg->pGroupKeys);
+      if (keyCount <= 0) {
+        /*
+         * A global aggregate's final stage merges every producer shard into the same single
+         * group. There are no group-key slots to hash on; the producer sharder keeps its legacy
+         * block-group routing, and every shard is routed to the same final consumer.
+         */
+        planDebug("global aggregate exchange has no group keys, sourceGroupId:%d, using block-group routing",
+                  sourceGroupId);
+        return TSDB_CODE_SUCCESS;
+      }
+      SArray* pSlots = taosArrayInit(keyCount, sizeof(int16_t));
+      if (NULL == pSlots) {
+        return terrno;
+      }
+      SNode* pGroupKey = NULL;
+      FOREACH(pGroupKey, pAgg->pGroupKeys) {
+        SNode* pExpr = pGroupKey;
+        if (QUERY_NODE_TARGET == nodeType(pExpr)) {
+          pExpr = ((STargetNode*)pExpr)->pExpr;
+        }
+        if (QUERY_NODE_COLUMN != nodeType(pExpr) || ((SColumnNode*)pExpr)->slotId < 0) {
+          planError("invalid aggregate group-key slot for group-hash exchange, sourceGroupId:%d", sourceGroupId);
+          taosArrayDestroy(pSlots);
+          return TSDB_CODE_PLAN_INTERNAL_ERROR;
+        }
+        int16_t slotId = ((SColumnNode*)pExpr)->slotId;
+        if (NULL == taosArrayPush(pSlots, &slotId)) {
+          taosArrayDestroy(pSlots);
+          return terrno;
+        }
+      }
+      *ppGroupKeySlots = pSlots;
+      return TSDB_CODE_SUCCESS;
+    }
+    /*
+     * An aggregate's own sources are its direct exchange children. A theta join nested in this
+     * fragment belongs to the join's input mapping: resolve its row-shuffle producer here (the
+     * join's edge is not the one that sees the exchange). A hash join nested below the aggregate
+     * likewise owns the exchange's routing slots; if neither applied, the generic child walk
+     * below still resolves it.
+     */
+    int32_t code = collectThetaRouteSlotsBelow(pNode, sourceGroupId, ppGroupKeySlots);
+    if (TSDB_CODE_SUCCESS != code || NULL != *ppGroupKeySlots) {
+      return code;
+    }
+  }
+
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    int32_t code = collectGroupKeySlotsFromExchange((const SPhysiNode*)pChild, sourceGroupId, ppGroupKeySlots);
+    if (TSDB_CODE_SUCCESS != code || NULL != *ppGroupKeySlots) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * Write the block handoff decision into every physical node of one subplan.
+ *
+ * This is the only place a mode is ever assigned. Everything the decision depends on is known
+ * here: the plan context says whether the query runs inside a stream or a topic, and the logic
+ * subplan carries the split flag that marks it as the producer half of an in-process exchange.
+ * Nothing downstream re-decides, and nothing downstream may degrade -- a node left UNSET is
+ * rejected by qPlanValidateBlockHandoff(), and a TRANSFER node whose operator has no refill
+ * hook is rejected when the operator is constructed.
+ *
+ * Only the root of a producer subplan may hand blocks over. Everything below it feeds the root
+ * in-process and keeps ordinary copy semantics: a child block is consumed by the parent operator
+ * itself, not published to another task, so there is nothing to transfer.
+ */
+static void setBlockHandoffTree(SPhysiNode* pNode, EBlockHandoffMode mode) {
+  if (pNode == NULL) {
+    return;
+  }
+
+  pNode->blockHandoff = mode;
+
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) { setBlockHandoffTree((SPhysiNode*)pChild, BLOCK_HANDOFF_COPY); }
+}
+
+/*
+ * Stream and topic plans never hand blocks over. Their tasks are long-lived and are torn down and
+ * recreated by the stream scheduler, so a block owned by a consumer can outlive the producer task
+ * whose pool is supposed to take it back. The executor rejects TRANSFER under the stream model as
+ * well; this is the plan-side half of the same rule.
+ */
+static bool planForbidsBlockHandoff(const SPhysiPlanContext* pCxt) {
+  return pCxt->pPlanCxt->topicQuery || inStreamCalcClause(pCxt->pPlanCxt) || inStreamTriggerClause(pCxt->pPlanCxt);
+}
+
+static bool physiRootSupportsBlockHandoff(const SPhysiNode* pNode) {
+  if (pNode == NULL || !qNodeSupportsBlockHandoff(nodeType(pNode))) {
+    return false;
+  }
+  switch (nodeType(pNode)) {
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN: {
+      const STableScanPhysiNode* pScan = (const STableScanPhysiNode*)pNode;
+      return pScan->pAlignCols == NULL && 0 == pScan->alignSeedMode && !pScan->alignSourceRange;
+    }
+    case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN: {
+      const SVirtualScanPhysiNode* pScan = (const SVirtualScanPhysiNode*)pNode;
+      return pScan->pAlignCols == NULL;
+    }
+    case QUERY_NODE_PHYSICAL_PLAN_PROJECT: {
+      const SProjectPhysiNode* pProject = (const SProjectPhysiNode*)pNode;
+      return !pProject->timeAlignProject && !pProject->timeAlignOutputOrder;
+    }
+    default:
+      return true;
+  }
+}
+
+static int32_t setSubplanBlockHandoff(const SPhysiPlanContext* pCxt, SSubplan* pSubplan) {
+  if (pSubplan->pNode == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  bool transfer = pSubplan->localBlockExchange && !planForbidsBlockHandoff(pCxt);
+  if (transfer && !physiRootSupportsBlockHandoff(pSubplan->pNode)) {
+    planDebug("subplan %d root %s uses TIME_ALIGN scan blocks, keeping copy handoff",
+              pSubplan->id.groupId, nodesNodeName(nodeType(pSubplan->pNode)));
+    transfer = false;
+  }
+  planDebug("setHandoff subplan %d: localBlock:%d transfer:%d root:%s type:%d",
+            (int)pSubplan->id.groupId, (int)pSubplan->localBlockExchange, (int)transfer,
+            pSubplan->pNode == NULL ? "(null)" : nodesNodeName(nodeType(pSubplan->pNode)),
+            pSubplan->pNode == NULL ? -1 : (int)nodeType(pSubplan->pNode));
+  if (transfer && !qNodeSupportsBlockHandoff(nodeType(pSubplan->pNode))) {
+    // A split rule produced a producer whose root operator cannot refill its output block. That is
+    // a planner defect, not a reason to quietly copy: the whole point of the flag is that the
+    // producer half of a split query hands blocks over.
+    planError("subplan %d root %s cannot hand blocks over but was split for in-process exchange",
+              pSubplan->id.groupId, nodesNodeName(nodeType(pSubplan->pNode)));
+    return TSDB_CODE_QRY_BLOCK_HANDOFF_UNSUPPORTED;
+  }
+
+  setBlockHandoffTree(pSubplan->pNode, transfer ? BLOCK_HANDOFF_TRANSFER : BLOCK_HANDOFF_COPY);
+  /*
+   * A row-output theta join owns the parallel stage directly and publishes per-clone KEEP shards
+   * through a copy-mode sharder. Its root operator still hands each output block to the sink by
+   * ownership transfer so the executor does not copy every block into its result cache first;
+   * the sink reports COPY_INPUT so the block returns to the producer pool after encoding.
+   */
+  if (!transfer && pSubplan->pNode != NULL &&
+      QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN == nodeType((SNode*)pSubplan->pNode) && pSubplan->para.enabled &&
+      PARA_EXEC_EXCHANGE == pSubplan->para.inputType && pSubplan->para.selfOutputValid &&
+      OUTPUT_SHARD_KEEP_INPUT == pSubplan->para.selfOutputMode &&
+      qNodeSupportsBlockHandoff(nodeType((SNode*)pSubplan->pNode))) {
+    pSubplan->pNode->blockHandoff = BLOCK_HANDOFF_TRANSFER;
+  }
+
+  // The sink follows the decision, not the split flag: a producer that was split but decided
+  // against handing blocks over must use the ordinary copying sink.
+  pSubplan->localBlockExchange = transfer;
+  return TSDB_CODE_SUCCESS;
 }
 
 static bool physiNodeIsScan(const SPhysiNode* pNode) {
@@ -8772,6 +9576,10 @@ static int32_t createPhysiSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogic
 
   if (SUBPLAN_TYPE_MODIFY == pLogicSubplan->subplanType) {
     code = buildVnodeModifySubplan(pCxt, pLogicSubplan, pSubplan);
+    // Modify subplans have no consumer in the plan, but their nodes still need a decided mode.
+    if (TSDB_CODE_SUCCESS == code) {
+      code = setSubplanBlockHandoff(pCxt, pSubplan);
+    }
   } else {
     if (SUBPLAN_TYPE_SCAN == pSubplan->subplanType || SUBPLAN_TYPE_HSYSSCAN == pSubplan->subplanType) {
       pSubplan->msgType = TDMT_SCH_QUERY;
@@ -8782,6 +9590,37 @@ static int32_t createPhysiSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogic
     if (TSDB_CODE_SUCCESS == code) {
       code = createPhysiNode(pCxt, pLogicSubplan->pNode, pSubplan, &pSubplan->pNode);
     }
+    if (TSDB_CODE_SUCCESS == code) {
+      bool hasPara = false;
+      code = collectSubplanParaDesc(pSubplan->pNode, &pSubplan->para, &hasPara);
+      /* A single-layer group aggregate keeps the scan producer as the logic
+       * subplan root.  Preserve its sharder contract even when a physical
+       * wrapper prevents recursive collection from seeing the root descriptor. */
+      if (TSDB_CODE_SUCCESS == code && !hasPara && pLogicSubplan->pNode != NULL &&
+          pLogicSubplan->pNode->paraPlan.para.enabled &&
+          pLogicSubplan->pNode->paraPlan.para.outputMode == OUTPUT_SHARD_HASH_GROUP) {
+        pSubplan->para = pLogicSubplan->pNode->paraPlan.para;
+        pSubplan->para.pRangeBounds = NULL;
+        pSubplan->para.pRangeBoundsOwned = false;
+        if (NULL != pLogicSubplan->pNode->paraPlan.para.pRangeBounds) {
+          pSubplan->para.pRangeBounds =
+              taosArrayDup(pLogicSubplan->pNode->paraPlan.para.pRangeBounds, NULL);
+          if (NULL == pSubplan->para.pRangeBounds) {
+            code = TSDB_CODE_OUT_OF_MEMORY;
+          } else {
+            pSubplan->para.pRangeBoundsOwned = true;
+            hasPara = true;
+          }
+        } else {
+          hasPara = true;
+        }
+      }
+    }
+    // Decide the handoff mode before the sink is built: the sink carries the same decision, and
+    // the two must never disagree.
+    if (TSDB_CODE_SUCCESS == code) {
+      code = setSubplanBlockHandoff(pCxt, pSubplan);
+    }
     if (TSDB_CODE_SUCCESS == code &&
         (SUBPLAN_TYPE_SCAN == pSubplan->subplanType || SUBPLAN_TYPE_HSYSSCAN == pSubplan->subplanType) &&
         QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL == nodeType(pSubplan->pNode) &&
@@ -8789,6 +9628,8 @@ static int32_t createPhysiSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogic
       pSubplan->delayFreeTask = true;
     }
     if (TSDB_CODE_SUCCESS == code && pSubplan->localBlockExchange) {
+      // A transferred block is returned to the task that produced it, so that task must outlive
+      // the last consumer of its blocks.
       pSubplan->delayFreeTask = true;
     }
     if (TSDB_CODE_SUCCESS == code) {
@@ -8800,9 +9641,41 @@ static int32_t createPhysiSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogic
         pSubplan->showRewrite = true;
       }
     }
+    /*
+     * The subplan's parallel contract already says what its output is: a fan-out to independent
+     * output shards, or the single result stream every query has. The sink is built from that
+     * choice directly -- there is no default sink to replace later, because a sink is never
+     * created for a shape the subplan did not ask for.
+     */
     if (TSDB_CODE_SUCCESS == code && !pCxt->pPlanCxt->topicQuery) {
-      code = createDataDispatcher(pCxt, pSubplan->pNode, pSubplan->processOneBlock, pSubplan->localBlockExchange,
-                                  &pSubplan->pDataSink);
+      /*
+       * A sharder sink publishes this subplan's own result as independent output shards. An
+       * exchange contract's output mode is not about this subplan's result at all -- it says the
+       * upstream publishes shards and this node consumes one per execution parallelism -- so such
+       * a subplan keeps the ordinary single-stream sink.
+       */
+      /*
+       * selfOutput describes this stage's own result and is independent of an exchange input
+       * contract. A partial aggregate over a co-partitioned join, or an independent sharder
+       * stage, consumes shards and republishes its own; ordinary producers keep using outputMode.
+       */
+      bool             selfOutput = pSubplan->para.enabled && pSubplan->para.selfOutputValid;
+      EOutputShardMode sinkMode = selfOutput ? pSubplan->para.selfOutputMode
+                                             : (PARA_EXEC_EXCHANGE == pSubplan->para.inputType
+                                                    ? OUTPUT_SHARD_NONE
+                                                    : pSubplan->para.outputMode);
+      if (OUTPUT_SHARD_NONE != sinkMode) {
+        SParaExecDesc sinkDesc = pSubplan->para;
+        sinkDesc.outputMode = sinkMode;
+        if (selfOutput && pSubplan->para.selfOutputShardCount > 0) {
+          sinkDesc.maxParaCount = pSubplan->para.selfOutputShardCount;
+        }
+        code = createDataSharder(pCxt, pSubplan->pNode, &sinkDesc, pSubplan->localBlockExchange,
+                                 pSubplan->processOneBlock, &pSubplan->pDataSink);
+      } else {
+        code = createDataDispatcher(pCxt, pSubplan->pNode, pSubplan->processOneBlock,
+                                    pSubplan->localBlockExchange, &pSubplan->pDataSink);
+      }
     }
   }
 
@@ -8934,6 +9807,50 @@ static int32_t buildPhysiPlan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogicSubp
           physiSubplanEdgeInheritsMultiGroupJoin(pSubplan->pNode, pLogicChild->id.groupId, false);
       code = buildPhysiPlan(pCxt, pLogicChild, pSubplan, pQueryPlan, childInheritedMultiGroupJoin);
       if (TSDB_CODE_SUCCESS != code) {
+        planError("%s failed to build child subplan, parentGroupId:%d, childGroupId:%d, parentRootType:%d, "
+                  "childRootType:%d, code:%s",
+                  __func__, pLogicSubplan->id.groupId, pLogicChild->id.groupId,
+                  NULL == pSubplan->pNode ? -1 : (int)nodeType((SNode*)pSubplan->pNode),
+                  NULL == pLogicChild->pNode ? -1 : (int)nodeType((SNode*)pLogicChild->pNode), tstrerror(code));
+      }
+      if (TSDB_CODE_SUCCESS == code) {
+        SSubplan* pPhysiChild = (SSubplan*)nodesListGetNode(pSubplan->pChildren,
+                                                             LIST_LENGTH(pSubplan->pChildren) - 1);
+        /*
+         * Only a child that publishes hash-group shards needs routing slots. Collecting them
+         * for any other child would hand slots to a keeper, and under an aggregate the missing
+         * sharder descriptor used to turn into a plan error.
+         */
+        if (NULL == pPhysiChild || !pPhysiChild->para.enabled ||
+            pPhysiChild->para.outputMode != OUTPUT_SHARD_HASH_GROUP) {
+          planDebug("ignore hash slots for non-hash-routed child, sourceGroupId:%d, parentType:%d, childOutput:%d",
+                    pLogicChild->id.groupId, (int)nodeType(pSubplan->pNode),
+                    NULL == pPhysiChild ? -1 : (int)pPhysiChild->para.outputMode);
+        } else {
+          SArray* pGroupKeySlots = NULL;
+          code = collectGroupKeySlotsFromExchange(pSubplan->pNode, pLogicChild->id.groupId, &pGroupKeySlots);
+          if (TSDB_CODE_SUCCESS == code && NULL != pGroupKeySlots) {
+            taosArrayDestroy(pPhysiChild->para.pGroupKeySlots);
+            pPhysiChild->para.pGroupKeySlots = pGroupKeySlots;
+            /*
+             * The child's sink was built from its logic descriptor before the consumer
+             * aggregate contributed these slots.  A raw-row producer (shuffle-first) needs
+             * them in the sharder itself: without slots it has no group id to hash and would
+             * fall back to block-group routing.  The partial-aggregate producer keeps its
+             * existing sink, whose blocks already carry a group id.
+             */
+            if (NULL != pPhysiChild->pDataSink &&
+                QUERY_NODE_PHYSICAL_PLAN_SHARDER == nodeType((const SNode*)pPhysiChild->pDataSink)) {
+              code = planRebuildParaSink(pPhysiChild, pPhysiChild->para.outputMode);
+              if (TSDB_CODE_SUCCESS != code) {
+                planError("failed to rebuild the shuffle producer sink, groupId:%d, code:%s",
+                          pLogicChild->id.groupId, tstrerror(code));
+              }
+            }
+          }
+        }
+      }
+      if (TSDB_CODE_SUCCESS != code) {
         break;
       }
     }
@@ -8953,6 +9870,11 @@ static int32_t doCreatePhysiPlan(SPhysiPlanContext* pCxt, SQueryLogicPlan* pLogi
   FOREACH(pSubplan, pLogicPlan->pTopSubplans) {
     code = buildPhysiPlan(pCxt, (SLogicSubplan*)pSubplan, NULL, pPlan, false);
     if (TSDB_CODE_SUCCESS != code) {
+      planError("%s failed to build top subplan, groupId:%d, rootType:%d, code:%s", __func__,
+                ((SLogicSubplan*)pSubplan)->id.groupId,
+                NULL == ((SLogicSubplan*)pSubplan)->pNode ? -1
+                                                          : (int)nodeType((SNode*)((SLogicSubplan*)pSubplan)->pNode),
+                tstrerror(code));
       break;
     }
   }
@@ -9016,6 +9938,128 @@ static int32_t setExecNodeList(SPhysiPlanContext* pCxt, SArray* pExecNodeList) {
   return code;
 }
 
+/*
+ * A parent can reserve expression slots in its input after that input has been planned: the
+ * aggregate pushes its precalculated expression outputs into the descriptor of its direct child.
+ * When that child is an exchange, the producer fragment lives in another subplan whose scan
+ * descriptor was built from its own columns only, so the blocks it allocates would be shorter
+ * than the exchange declares and the consumer's scalar expressions would address missing slots.
+ * Extend every producer subplan of such an exchange to the exchange's slot layout.
+ */
+static int32_t planExtendProducerDesc(SDataBlockDescNode* pDst, const SDataBlockDescNode* pSrc) {
+  if (NULL == pDst || NULL == pSrc || NULL == pDst->pSlots || NULL == pSrc->pSlots) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t dstNum = LIST_LENGTH(pDst->pSlots);
+  int32_t srcNum = LIST_LENGTH(pSrc->pSlots);
+  for (int32_t i = dstNum; i < srcNum; ++i) {
+    const SSlotDescNode* pSlot = (const SSlotDescNode*)nodesListGetNode(pSrc->pSlots, i);
+    if (NULL == pSlot) {
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+    SNode*  pClone = NULL;
+    int32_t code = nodesCloneNode((SNode*)pSlot, &pClone);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+    /* nodesListStrictAppend owns the clone from here on and releases it when the append fails;
+     * the caller must not touch pClone after this call. */
+    code = nodesListStrictAppend(pDst->pSlots, pClone);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+    pDst->totalRowSize += pSlot->dataType.bytes;
+    if (pSlot->output) {
+      pDst->outputRowSize += pSlot->dataType.bytes;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t planPropagateExchangeSlotsInNode(SPhysiNode* pNode, SQueryPlan* pPlan) {
+  if (NULL == pNode) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (QUERY_NODE_PHYSICAL_PLAN_EXCHANGE == nodeType((SNode*)pNode)) {
+    SExchangePhysiNode* pExchange = (SExchangePhysiNode*)pNode;
+    const SDataBlockDescNode* pExchDesc = pExchange->node.pOutputDataBlockDesc;
+    if (NULL != pExchDesc && NULL != pExchDesc->pSlots) {
+      SNode* pLevel = NULL;
+      FOREACH(pLevel, pPlan->pSubplans) {
+        if (QUERY_NODE_NODE_LIST != nodeType(pLevel)) {
+          continue;
+        }
+        SNode* pSubNode = NULL;
+        FOREACH(pSubNode, ((SNodeListNode*)pLevel)->pNodeList) {
+          if (QUERY_NODE_PHYSICAL_SUBPLAN != nodeType(pSubNode)) {
+            continue;
+          }
+          SSubplan* pProducer = (SSubplan*)pSubNode;
+          if (NULL == pProducer->pNode || pProducer->id.groupId < pExchange->srcStartGroupId ||
+              pProducer->id.groupId > pExchange->srcEndGroupId) {
+            continue;
+          }
+          code = planExtendProducerDesc(pProducer->pNode->pOutputDataBlockDesc, pExchDesc);
+          if (TSDB_CODE_SUCCESS == code && NULL != pProducer->pDataSink) {
+            /*
+             * The sink cloned its input descriptor before the consumer added these slots. The
+             * producer's result block is allocated from the (now extended) root descriptor, so a
+             * sink left at the old width rejects every block as an invalid schema.
+             */
+            code = planExtendProducerDesc(pProducer->pDataSink->pInputDataBlockDesc, pExchDesc);
+          }
+          if (TSDB_CODE_SUCCESS != code) {
+            planError("%s failed to extend producer descriptor, groupId:%d, code:%s", __func__,
+                      pProducer->id.groupId, tstrerror(code));
+            return code;
+          }
+        }
+      }
+    }
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    code = planPropagateExchangeSlotsInNode((SPhysiNode*)pChild, pPlan);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t planPropagateExchangeSlots(SQueryPlan* pPlan) {
+  if (NULL == pPlan) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (NULL != pPlan->pSubplans) {
+    SNode* pLevel = NULL;
+    FOREACH(pLevel, pPlan->pSubplans) {
+      if (QUERY_NODE_NODE_LIST != nodeType(pLevel)) {
+        continue;
+      }
+      SNode* pSubNode = NULL;
+      FOREACH(pSubNode, ((SNodeListNode*)pLevel)->pNodeList) {
+        if (QUERY_NODE_PHYSICAL_SUBPLAN == nodeType(pSubNode)) {
+          code = planPropagateExchangeSlotsInNode(((SSubplan*)pSubNode)->pNode, pPlan);
+          if (TSDB_CODE_SUCCESS != code) {
+            return code;
+          }
+        }
+      }
+    }
+  }
+  SNode* pChildPlan = NULL;
+  FOREACH(pChildPlan, pPlan->pChildren) {
+    code = planPropagateExchangeSlots((SQueryPlan*)pChildPlan);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t createPhysiPlan(SPlanContext* pCxt, SQueryLogicPlan* pLogicPlan, SQueryPlan** pPlan, SArray* pExecNodeList) {
   SPhysiPlanContext cxt = {.pPlanCxt = pCxt,
                            .errCode = TSDB_CODE_SUCCESS,
@@ -9030,6 +10074,15 @@ int32_t createPhysiPlan(SPlanContext* pCxt, SQueryLogicPlan* pLogicPlan, SQueryP
   }
 
   int32_t code = doCreatePhysiPlan(&cxt, pLogicPlan, pPlan);
+  if (TSDB_CODE_SUCCESS == code && !inStreamCalcClause(pCxt) && !inStreamTriggerClause(pCxt) &&
+      !pCxt->streamCxt.isVtableCalc) {
+    /*
+     * A stream calc or trigger plan reads its source through the cache reader whose scan schema
+     * is fixed; extending that producer with precalculated expression slots breaks its block
+     * layout. Exchange slot propagation is only for regular query plans.
+     */
+    code = planPropagateExchangeSlots(*pPlan);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     setExplainInfo(pCxt, *pPlan);
     code = setExecNodeList(&cxt, pExecNodeList);

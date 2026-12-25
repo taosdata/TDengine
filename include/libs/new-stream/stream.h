@@ -187,7 +187,7 @@ typedef struct SStreamResultWait {
 typedef struct SStreamRunnerTaskExecution {
   const char        *pPlan;
   void              *pExecutor;
-  void              *notifyEventSup;
+  struct SStreamNotifyPersistRound *pNotifyRound;
   void              *pQueryPlan;
   SStreamRuntimeInfo runtimeInfo;
   char               tbname[TSDB_TABLE_NAME_LEN];

@@ -764,7 +764,12 @@ int32_t tLDataIterOpen2(SLDataIter *pIter, SSttFileReader *pSttFileReader, int32
   SSttKeyRange   range = {0};
   ESttTableMatch match = setSttInfoForCurrentTable(pBlockLoadInfo, pConf->uid, &pConf->timewindow,
                                                    pKeyRange != NULL ? pKeyRange : &range, numOfRows);
-  if (pConf->skipByTableStats && (match == STT_TABLE_NO_UID || match == STT_TABLE_OUTSIDE_TIME)) {
+  /*
+   * A table the STT file has no block for cannot contribute an iterator, whatever the caller
+   * asked for: skip the start-block search instead of letting it prove the same thing. The
+   * time-window skip stays gated on the caller's table-stats option.
+   */
+  if (match == STT_TABLE_NO_UID || (pConf->skipByTableStats && match == STT_TABLE_OUTSIDE_TIME)) {
     if (backward && match == STT_TABLE_OUTSIDE_TIME) {
       const SSttKeyRange *tableRange = pKeyRange != NULL ? pKeyRange : &range;
       pIter->ignoreEarlierTs = tableRange->ekey.ts < pConf->timewindow.skey;

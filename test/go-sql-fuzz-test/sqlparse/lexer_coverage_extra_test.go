@@ -70,7 +70,7 @@ func TestScanner_ErrorPathsExtra(t *testing.T) {
 
 func TestScanner_OperatorSinglesAndErrorFormatting(t *testing.T) {
 	got := scanAll("% ^ & | ! <")
-	wantTypes := []int{NK_REM, int('^'), NK_BITAND, NK_BITOR, int('!'), NK_LT}
+	wantTypes := []int{NK_REM, NK_BITXOR, NK_BITAND, NK_BITOR, int('!'), NK_LT}
 	if len(got) != len(wantTypes) {
 		t.Fatalf("unexpected token count: got=%d tokens=%+v", len(got), got)
 	}

@@ -452,6 +452,10 @@ mkdir -p "${TEST_VOLUME}/coredump"
 mkdir -p "${TEST_VOLUME}/container-scratch/tmp"
 mkdir -p "${TEST_VOLUME}/container-scratch/var-tmp"
 # mkdir leaves root:755. apt runs as the _apt user and must create files in /tmp.
+# When core_pattern points under /tmp the coredump directory is bind-mounted as
+# the container's /tmp instead of container-scratch/tmp, so it needs the same
+# mode as well.
+chmod 1777 "${TEST_VOLUME}/coredump" || exit 1
 chmod 1777 "${TEST_VOLUME}/container-scratch/tmp" "${TEST_VOLUME}/container-scratch/var-tmp" || exit 1
 rm -rf "${TEST_VOLUME}/coredump"/*
 # Lane > 0 bind-mounts this directory onto the second disk. /tmp and /var/tmp

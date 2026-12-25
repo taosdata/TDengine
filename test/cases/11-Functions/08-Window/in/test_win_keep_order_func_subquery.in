@@ -60,8 +60,8 @@ select unique(current) from keeporderdb.meters order by _wstart limit 2;
 select unique(current) from keeporderdb.t1 order by _wstart limit 2;
 select unique(current) from keeporderdb.t1 order by _wstart limit 2;
 select unique(current) from keeporderdb.meters group by tbname order by _wstart limit 2;;
-select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc limit 100);
-select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc limit 100);
+select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc limit 100) order by 1;
+select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc limit 100) order by 1;
 select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc) interval(30s);
 
 select mode(current) from keeporderdb.meters order by _wstart limit 2;

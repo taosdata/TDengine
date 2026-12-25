@@ -269,6 +269,19 @@ void generateTestTables(MockCatalogService* mcs, const std::string& db) {
       .addTag("ntag1", TSDB_DATA_TYPE_INT)
       .addTag("ntag2", TSDB_DATA_TYPE_BINARY, 20)
       .done();
+
+  // "mod" remains a valid identifier after MOD became a keyword; keep a fixture
+  // with the same shape as t1 so INSERT pre-parser can be exercised against it.
+  mcs->createTableBuilder(db, "mod", TSDB_NORMAL_TABLE, 6)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(2)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_BINARY, 20)
+      .addColumn("c3", TSDB_DATA_TYPE_BIGINT)
+      .addColumn("c4", TSDB_DATA_TYPE_DOUBLE)
+      .addColumn("c5", TSDB_DATA_TYPE_DOUBLE)
+      .done();
 }
 
 /*
@@ -407,6 +420,8 @@ void generateDatabases(MockCatalogService* mcs) {
   mcs->createDatabase("stream_querydb_2");
   mcs->createDatabase("stream_triggerdb");
   mcs->createDatabase("stream_triggerdb_2");
+  mcs->createDatabase("clock_out_db", false, 0, TSDB_TIME_PRECISION_NANO);
+  mcs->createDatabase("out_us", false, 0, TSDB_TIME_PRECISION_MICRO);
   mcs->createDatabase("stream_outdb");
   mcs->createDatabase("stream_outdb_2");
 
@@ -498,6 +513,23 @@ int32_t __catalogRefreshGetTableMeta(SCatalog* pCatalog, SRequestConnInfo* pConn
 
 int32_t __catalogRemoveTableMeta(SCatalog* pCtg, SName* pTableName) { return 0; }
 
+int32_t mockVstRefsSync(SCatalog*, SRequestConnInfo*, const SCatalogReq* req,
+                        SArray** refs) {
+  SMetaData meta = {};
+  int32_t code = g_mockCatalogService->catalogGetAllMeta(req, &meta);
+  for (size_t i = 0; !code && i < taosArrayGetSize(meta.pVStbRefDbs); ++i) {
+    const auto* res = static_cast<const SMetaRes*>(
+        taosArrayGet(meta.pVStbRefDbs, i));
+    code = res->code;
+  }
+  if (!code) {
+    *refs = meta.pVStbRefDbs;
+    meta.pVStbRefDbs = nullptr;
+  }
+  catalogFreeMetaData(&meta);
+  return code;
+}
+
 int32_t __catalogRemoveTableRelatedMeta(SCatalog* pCtg, SName* pTableName) { return 0; }
 
 int32_t __catalogRemoveViewMeta(SCatalog* pCtg, SName* pTableName) { return 0; }
@@ -572,6 +604,7 @@ void initMetaDataEnv() {
   stub.set(catalogRefreshSysDbVgInfo, __catalogRefreshSysDbVgInfo);
   stub.set(catalogGetUdfInfo, __catalogGetUdfInfo);
   stub.set(catalogRefreshGetTableMeta, __catalogRefreshGetTableMeta);
+  stub.set(catalogGetVStbRefsSync, mockVstRefsSync);
   stub.set(catalogRemoveTableMeta, __catalogRemoveTableMeta);
   stub.set(catalogRemoveTableRelatedMeta, __catalogRemoveTableRelatedMeta);
   stub.set(catalogRemoveViewMeta, __catalogRemoveViewMeta);

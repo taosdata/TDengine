@@ -119,6 +119,7 @@ typedef enum ETableOptionType {
   TABLE_OPTION_VIRTUAL,
   TABLE_OPTION_SECURE_DELETE,
   TABLE_OPTION_SECURITY_LEVEL,
+  TABLE_OPTION_RECORD_RECV_TIME,
 } ETableOptionType;
 
 typedef enum EColumnOptionType {
@@ -206,6 +207,9 @@ SNode*     createPlaceHolderColumnNode(SAstCreateContext* pCxt, SNode* pColId);
 SNode*     createColumnNode(SAstCreateContext* pCxt, SToken* pTableAlias, SToken* pColumnName);
 SNode*     createColumnNodeExt(SAstCreateContext* pCxt, SToken* pTableAlias, SToken* pColumnName, int8_t type);
 SNode*     createValueNode(SAstCreateContext* pCxt, int32_t dataType, const SToken* pLiteral);
+SNode*     createBinaryLiteralValueNode(SAstCreateContext* pCxt, const SToken* pLiteral);
+SNode*     markBinaryLiteralValue(SNode* pNode, int32_t flags);
+SNode*     markUnaryPlusBinaryLiteral(SNode* pNode);
 SNode*     createNullValueNode(SAstCreateContext* pCxt);
 SNode*     createRawValueNode(SAstCreateContext* pCxt, int32_t dataType, const SToken* pLiteral, SNode* pNode);
 SNode*     createRawValueNodeExt(SAstCreateContext* pCxt, int32_t dataType, const SToken* pLiteral, SNode* pLeft,
@@ -220,6 +224,8 @@ SNode*     createDurationPlaceholderValueNode(SAstCreateContext* pCxt, const STo
 SNode*     setProjectionAlias(SAstCreateContext* pCxt, SNode* pNode, SToken* pAlias);
 SNode*     createLogicConditionNode(SAstCreateContext* pCxt, ELogicConditionType type, SNode* pParam1, SNode* pParam2);
 SNode*     createOperatorNode(SAstCreateContext* pCxt, EOperatorType type, SNode* pLeft, SNode* pRight);
+SNode*     createIsBooleanTestNode(SAstCreateContext* pCxt, SNode* pExpr, const SToken* pTestToken, bool isNegated,
+                                   const SToken* pEndToken);
 SNode*     createBangNeOperatorNode(SAstCreateContext* pCxt, SNode* pLeft, SNode* pRight);
 SNode*     createBetweenAnd(SAstCreateContext* pCxt, SNode* pExpr, SNode* pLeft, SNode* pRight);
 SNode*     createNotBetweenAnd(SAstCreateContext* pCxt, SNode* pExpr, SNode* pLeft, SNode* pRight);
@@ -589,8 +595,16 @@ void   setStreamConfigItem(SAstCreateContext* pCxt, const SToken* pKey, const ST
                            bool stringValue);
 void   setStreamOptionsSpan(SAstCreateContext* pCxt, const SToken* pFirst, const SToken* pLast);
 void   setStreamOptionsInsertPos(SAstCreateContext* pCxt);
+// Semantic value of the optional trailing NOTIFY_PERSIST clause. It is produced by the parser and
+// consumed by createStreamNotifyOptions; it never reaches the AST as a node of its own.
+typedef struct SStreamNotifyPersistClause {
+  bool   declared;  // clause present
+  bool   hasDb;     // clause present with a database name
+  SToken dbName;
+} SStreamNotifyPersistClause;
+
 SNode* createStreamNotifyOptions(SAstCreateContext* pCxt, SNodeList* pAddrUrls, int64_t eventType, SNode* pWhere,
-                                 int64_t notifyType);
+                                 int64_t notifyType, SStreamNotifyPersistClause* pPersist);
 SNode* createCreateStreamStmt(SAstCreateContext* pCxt, bool ignoreExists, SNode* pStream, SNode* pTrigger,
                               SNode* pOutTable, SNode* pQuery);
 SNode* createRecalcRange(SAstCreateContext* pCxt, SNode* pStart, SNode* pEnd);

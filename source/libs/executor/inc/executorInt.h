@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 #include "os.h"
+#include "osTimezoneRange.h"
 #include "tcommon.h"
 #include "theap.h"
 #include "tlosertree.h"
@@ -51,6 +52,27 @@ typedef int32_t (*__block_search_fn_t)(char* data, int32_t num, int64_t key, int
 typedef struct STsdbReader STsdbReader;
 typedef struct STqReader   STqReader;
 
+/* This thread's CPU time in microseconds, for the env-gated execution timing traces. Windows has
+ * no POSIX thread clocks; its thread times are FILETIME 100 ns ticks. */
+static FORCE_INLINE int64_t optrGetThreadCpuUs(void) {
+#ifdef WINDOWS
+  FILETIME createTm = {0};
+  FILETIME exitTm = {0};
+  FILETIME krnlTm = {0};
+  FILETIME usrTm = {0};
+  if (!GetThreadTimes(GetCurrentThread(), &createTm, &exitTm, &krnlTm, &usrTm)) {
+    return 0;
+  }
+  uint64_t k = ((uint64_t)krnlTm.dwHighDateTime << 32) | krnlTm.dwLowDateTime;
+  uint64_t u = ((uint64_t)usrTm.dwHighDateTime << 32) | usrTm.dwLowDateTime;
+  return (int64_t)((k + u) / 10);
+#else
+  struct timespec ts = {0};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000);
+#endif
+}
+
 typedef enum EExtWinMode {
   EEXT_MODE_SCALAR = 1,
   EEXT_MODE_AGG,
@@ -76,6 +98,55 @@ typedef struct SResultInfo {  // TODO refactor
   int32_t capacity;           // capacity of current result output buffer
   int32_t threshold;          // result size threshold in rows.
 } SResultInfo;
+
+/*
+ * Block pool used by the local block handoff path.
+ *
+ * It lives on the task (not on an operator) because a handed-off block is returned to the task that
+ * produced it, and the task only knows its root.
+ *
+ * The pool is one free list. The producer pops a block when it needs a fresh output block, and the
+ * consumer pushes the block back after reading it. Both are a single CAS on the head pointer:
+ *
+ *   - no lock, so a return never waits for a producer that is inside a getNext;
+ *   - no capacity limit, so a block is never destroyed just because the pool looked full and then
+ *     reallocated on the next round;
+ *   - no layout scan, so a get never walks the list looking for a block of the right shape.
+ *
+ * The last point is what makes a task-scoped pool sufficient: only the root operator of a task is
+ * ever planned for TRANSFER (setBlockHandoffTree() forces every child to COPY), so every block that
+ * enters the pool was built from the same output descriptor. A block that was not built that way is
+ * destroyed by its producer instead of being returned here, and the return path trusts that decision
+ * rather than re-deriving it.
+ *
+ * Single-producer / single-consumer: one thread runs getNext (the only popper) and one thread
+ * returns blocks (the only pusher), which is why a plain CAS head is safe without a version tag. If
+ * a second returner is ever introduced, this must grow one (or one list per returner).
+ */
+typedef struct SOptrBlockPool {
+  SSDataBlock*  pFree;  // free-list head, chained through SSDataBlock.poolNext
+  /*
+   * A producer fragment may run several executors, and every consumer executor returns the
+   * blocks it read. Both sides are therefore multi-threaded whenever the fragment is parallel,
+   * so the free list is serialized: a plain Treiber stack tolerates one getter and one putter,
+   * not several of either (ABA lets a pop splice in a block another thread already took).
+   */
+  TdThreadMutex mutex;
+  // Counters for EXPLAIN ANALYZE and tests. Never read by the executor's own control flow.
+  // They are how a run proves the pool was actually used, not merely planned:
+  //   numPuts -- blocks the consumer gave back; every handed-off block should come home
+  //   numHits -- pops that found a block, i.e. a returned block was reused instead of allocated
+  //   numGets -- pops in total, so numGets - numHits counts the rounds that had to allocate
+  // numPuts == 0 means every handed-off block leaked; numHits == 0 means nothing was ever reused.
+  int64_t numPuts;
+  int64_t numHits;
+  int64_t numGets;
+} SOptrBlockPool;
+
+void         optrBlockPoolInit(SOptrBlockPool* pPool);
+void         optrBlockPoolDestroy(SOptrBlockPool* pPool);
+SSDataBlock* optrBlockPoolGet(SOptrBlockPool* pPool);
+void         optrBlockPoolPut(SOptrBlockPool* pPool, SSDataBlock* pBlock);
 
 typedef struct STableQueryInfo {
   TSKEY              lastKey;  // last check ts, todo remove it later
@@ -232,6 +303,10 @@ typedef struct SExchangeOperatorBasicParam {
   SArray*               sysScanReqs; // SArray<SSysTableScanVtbRefReq>
   bool                  streamVtableRootLookup;
   STimeWindow           window;
+  /* Dynamic-shard fetch: the DQC names the scan shard its child belongs to; -1 keeps the
+   * ordinary whole-stream fetch. It travels with this local param only -- the exchange param
+   * never crosses the wire. */
+  int32_t               outputShardId;
   SDownstreamSourceNode newDeployedSrc; // used with isNewDeployed
   /* notify scan params */
   TSKEY    notifyTs;
@@ -261,6 +336,17 @@ typedef struct SExchangeMultiGroupResult {
   SArray*                pLineage;  // owned until publication
 } SExchangeMultiGroupResult;
 
+/* One block the exchange holds that arrived by transfer, together with the identity of the task
+ * whose pool it must go back to. The identity is ids rather than a handle because the producer and
+ * this consumer are independent tasks: the producer may be torn down while the block is still being
+ * read here, and only the ids survive that (they resolve to nothing, which is exactly the answer
+ * that hands ownership to this exchange). */
+typedef struct SExchangeInFlightBlock {
+  SSDataBlock*      pBlock;
+  SLocalBlockOrigin origin;
+  bool              hasOrigin;
+} SExchangeInFlightBlock;
+
 typedef struct SExchangeInfo {
   bool       isExchange;  // KEEP IT FIRST
   SExecTaskInfo* pTaskInfo;  // borrowed owner for request-local stream metrics
@@ -284,7 +370,17 @@ typedef struct SExchangeInfo {
   // passed by downstream operator
   SArray*      pResultBlockList;
   SArray*      pRecycledBlocks;  // build a pool for small data block to avoid to repeatly create and then destroy.
-  SArray*      pLocalBlockLeases;           // SArray<SExchangeLocalBlockLease>, local source blocks pending reuse
+  // SArray<SExchangeInFlightBlock>. Blocks that arrived by transfer rather than as encoded bytes,
+  // while the consumer may still be reading them. An entry enters when the exchange accepts the
+  // block and leaves when the exchange releases it, which happens as soon as the consumer stops
+  // reading it -- either because the exchange handed out the next block or because the query ended.
+  //
+  // The entry keeps the block's producer identity, and that is the only reason the list exists:
+  // releasing a transferred block means giving it back to the task that produced it, and those ids
+  // are the only thing that can still name that task. A block the exchange filled itself has no
+  // entry. The list also keeps such a block out of the exchange's own recycle pool, since it carries
+  // the producer's layout and cannot stand in for a block the exchange fills itself.
+  SArray*      pInFlight;
   SArray*      pMultiGroupResultList;        // SArray<SExchangeMultiGroupResult>, Runner or Reader fetch
   SArray*      pPublishedLineage;            // owned; runtime pStreamBlkWinIdx borrows it
   SStreamRuntimeFuncInfo* pPublishedStream;  // borrowed runtime that received pPublishedLineage
@@ -299,7 +395,11 @@ typedef struct SExchangeInfo {
   SSDataBlock* pDummyBlock;      // dummy block, not keep data
   bool         seqLoadData;      // sequential load data or not, false by default
   bool         dynamicOp;
-  bool         dynTbname;         // %%tbname for stream    
+  /* Every consumer of this exchange reads all sources in full; each one needs its own fetch
+   * cursor on the producer, named by this exchange instance's self id rather than the source's
+   * (which is shared by every consumer task cloned from the same plan). */
+  bool         broadcastSources;
+  bool         dynTbname;         // %%tbname for stream
   bool         fastInterval;
   int32_t      current;
   SLoadRemoteDataInfo loadInfo;
@@ -325,6 +425,26 @@ typedef struct SExchangeInfo {
   uint64_t            notifyGroupId;
   int8_t              notifyPhase;
   uint64_t            notifyScanGroupId;
+  /* Row accounting for diagnostics: what the sources delivered, what this operator emitted, and
+   * what its filter removed on the way. */
+  int64_t             emittedRows;
+  int64_t             filteredRows;
+  int64_t             zeroRowBlocks;
+  int64_t             droppedResponses;
+  int64_t             droppedRows;
+  int64_t             fetchRequests;
+  /* In-process fetch callback latency accounting (TSDB_TRACE_TASK_TIME). */
+  int64_t             dbgCbCalls;
+  int64_t             dbgCbAcquireUs;
+  int64_t             dbgCbMidUs;
+  int64_t             dbgCbMidCpuUs;
+  int64_t             dbgCbLatchUs;
+  int64_t             dbgCbParseUs;
+  int64_t             dbgCbPostUs;
+  int64_t             dbgCbReleaseUs;
+  int64_t             fetchResponses;
+  int64_t             emptyResponses;
+  bool                limitLogged;
 } SExchangeInfo;
 
 // ---------------------------------------------------------------------------
@@ -449,12 +569,21 @@ typedef enum ETableCountState {
   TABLE_COUNT_STATE_END = 3,        // finish or noneed to process
 } ETableCountState;
 
+typedef enum {
+  AGG_INDEX_RAW = 0,
+  AGG_INDEX_GROUP,
+  AGG_INDEX_MERGED_GROUP,
+  AGG_INDEX_PARTITION_GROUP,
+} EAggIndexMode;
+
 struct SAggSupporter {
+  EAggIndexMode  indexMode;
   SSHashObj*     pResultRowHashTable;  // quick locate the window object for each result
   char*          keyBuf;               // window key buffer
   SDiskbasedBuf* pResultBuf;           // query result buffer based on blocked-wised disk file
   int32_t        resultRowSize;  // the result buffer size for each result row, with the meta data size for each row
   int32_t        currentPageId;  // current write page id
+  void*          currentPage;    // cached payload pointer of currentPageId, pinned in the result buffer
   void*          pFastInterval;  // private FAST_INTERVAL contiguous result storage
 };
 
@@ -491,7 +620,10 @@ typedef struct STableScanBase {
   SLimitInfo             limitInfo;
   // there are more than one table list exists in one task, if only one vnode exists.
   STableListInfo* pTableListInfo;
+  SScanTableRuntime* pTableRuntime;
+  bool            tableListFromParaSlice;
   TsdReader       readerAPI;
+  int32_t         emptyScanCursor;
 } STableScanBase;
 
 int32_t openOrRebindTableReader(STableScanBase* pBase, STableKeyInfo* pTables, int32_t numOfTables, SSDataBlock* pBlock,
@@ -514,6 +646,12 @@ typedef struct STableScanInfo {
   bool                  tagLookupPreparationAttempted;
   int32_t         scanTimes;
   SSDataBlock*    pResBlock;
+  // Block handoff: a scanner writes into the one block its reader is bound to, so handing that
+  // block to a consumer means rebinding the reader to a replacement. pResProto is an identical,
+  // never-published block used as the template for the replacement, because the refill hook may
+  // not read the block the consumer now owns. Kept in sync wherever pResBlock is (re)created.
+  SSDataBlock*    pResProto;
+  /* Rows-only mode: packed one-row-per-storage-block result, rebuilt for every published batch. */
   SHashObj*       pIgnoreTables;
   SHashObj*       pIntervalLimitStates;  // uid -> ordered window prefix state
   int64_t         intervalLimit;
@@ -525,6 +663,8 @@ typedef struct STableScanInfo {
   SSampleExecInfo sample;           // sample execution info
   int32_t         tableStartIndex;  // current group scan start
   int32_t         tableEndIndex;    // current group scan end
+  int32_t         paraTableBegin;   // immutable para slice, inclusive
+  int32_t         paraTableEnd;     // immutable para slice, exclusive
   int32_t         currentGroupId;
   SArray*         pStreamScanBatch;
   int32_t         streamScanBatchIndex;
@@ -582,6 +722,11 @@ typedef struct STableScanInfo {
   bool            alignPhaseValid;
   bool            alignAfterSeeded;
   int8_t          alignOrder;
+  // Time-sliced ASOF build scan: the newest row before the slice window is emitted first, so a
+  // probe row at the window start still sees the candidate the serial join would have matched.
+  STimeWindow     carryWindow;
+  bool            carryValid;
+  bool            carryDone;
 } STableScanInfo;
 
 typedef enum ESubTableInputType {
@@ -594,6 +739,8 @@ typedef struct STmsSubTableInput {
   SQueryTableDataCond tblCond;
   STableKeyInfo*      pKeyInfo;
   bool                bInMemReader;
+  bool                atFilesetEnd;
+  int64_t             currentTs;
   ESubTableInputType  type;
   SSDataBlock*        pReaderBlock;
 
@@ -620,11 +767,19 @@ typedef struct STmsSubTablesMergeInfo {
   SDiskbasedBuf* pBlocksBuf;
 
   int32_t numInMemReaders;
+
+  bool    pruningEnabled;
+  bool    hasCutoff;
+  int64_t cutoffTs;
+  int32_t maxBlockRows;
+  int32_t nextCutoffSearchRows;
 } STmsSubTablesMergeInfo;
 
 typedef struct STableMergeScanInfo {
   int32_t         tableStartIndex;
   int32_t         tableEndIndex;
+  int32_t         paraTableBegin;
+  int32_t         paraTableEnd;
   bool            hasGroupId;
   uint64_t        groupId;
   uint64_t        baseGroupId;
@@ -639,6 +794,10 @@ typedef struct STableMergeScanInfo {
   SSortHandle*    pSortHandle;
   SSDataBlock*    pSortInputBlock;
   SSDataBlock*    pReaderBlock;
+  // Block handoff: pResBlock is the block this operator publishes, and the reader fills
+  // pReaderBlock. pResProto mirrors pResBlock's layout and is never published; the refill hook
+  // clones it, because the block being handed off may not be read afterwards.
+  SSDataBlock*    pResProto;
   int64_t         startTs;  // sort start time
   SLimitInfo      limitInfo;
   int64_t         numOfRows;
@@ -649,18 +808,20 @@ typedef struct STableMergeScanInfo {
   SSampleExecInfo sample;         // sample execution info
   SSHashObj*      mTableNumRows;  // uid->num of table rows
   SHashObj*       mSkipTables;
-  int64_t         mergeLimit;
   SSortExecInfo   sortExecInfo;
   bool            needCountEmptyTable;
   bool            bGroupProcessed;  // the group return data means processed
   bool            filesetDelimited;
   bool            bNewFilesetEvent;
   bool            bNextDurationBlockEvent;
+  int64_t         groupMergeLimitTs;
   int32_t         numNextDurationBlocks;
   SSDataBlock*    nextDurationBlocks[2];
   bool            rtnNextDurationBlocks;
   int32_t         nextDurationBlocksIdx;
   bool            bSortRowId;
+  bool            transferReaderBlocks;
+  int32_t         readerBlockCapacity;
 
   STmsSubTablesMergeInfo* pSubTablesMergeInfo;
 
@@ -699,6 +860,9 @@ typedef struct STagScanInfo {
   bool                  isVirtualStable;
   SStorageAPI*          pStorageAPI;
   SLimitInfo            limitInfo;
+  // Immutable parallel slice: when present the scan iterates only the slice's tables and skips
+  // the catalog cursor path (which has no table list to slice).
+  SScanTableRuntime*    pTableRuntime;
 } STagScanInfo;
 
 
@@ -813,6 +977,30 @@ typedef struct SIndefRowsRuntime {
   SArray*                pRecomputeExprIdx;  // projection exprs with nested window pseudo-columns (int32_t indexes)
 } SIndefRowsRuntime;
 
+typedef struct SIntervalException {
+  STimeWindow current;
+  STimeWindow next;
+} SIntervalException;
+
+// For overlapping windows, starts occupy [0, size - steps) and exclusive
+// ends occupy [steps, size). Only the starts are searchable.
+typedef struct SIntervalBoundaries {
+  TSKEY*   keys;
+  TSKEY    lastBlockEnd;
+  uint16_t size;
+  uint16_t capacity;
+  uint16_t cursor;
+  uint16_t steps;  // Zero selects the adjacent window fast path.
+  bool     frozen;
+  uint8_t  missRuns;
+  // With a nonzero scale, size, capacity, cursor and frozen refer to
+  // exceptions instead of keys. Only one array can be active.
+  bool                repeated;
+  SIntervalException* exceptions;
+  int64_t        ticksPerSec;
+  STzOffsetRange range;
+} SIntervalBoundaries;
+
 typedef struct SIntervalAggOperatorInfo {
   SOptrBasicInfo     binfo;              // basic info
   SAggSupporter      aggSup;             // aggregate supporter
@@ -820,28 +1008,29 @@ typedef struct SIntervalAggOperatorInfo {
   SGroupResInfo      groupResInfo;       // multiple results build supporter
   SInterval          interval;           // interval info
   int32_t            primaryTsIndex;     // primary time stamp slot id from result of downstream operator.
+  EOPTR_EXEC_MODEL   execModel;
   STimeWindow        win;                // query time range
-  bool               timeWindowInterpo;  // interpolation needed or not
   SArray*            pInterpCols;        // interpolation columns
-  EOPTR_EXEC_MODEL   execModel;          // operator execution model [batch model|stream model]
   STimeWindowAggSupp twAggSup;
   SArray*            pPrevValues;  //  SArray<SGroupKeys> used to keep the previous not null value for interpolation.
   // SArray initialized with numOfExprs pre-sized zeroed entries, indexed by output expression.
   SArray*            pBitDurationInterpCaches;
   bool               cleanGroupResInfo;
   bool               indefRowsMode;
+  bool               timeWindowInterpo;
+  bool               limited;
+  bool               slimited;
   SIndefRowsRuntime  indefRows;
   struct SOperatorInfo* pOperator;
   // for limit optimization
-  bool          limited;
   int64_t       limit;
-  bool          slimited;
   int64_t       slimit;
   uint64_t      curGroupId;  // initialize to UINT64_MAX
   uint64_t      handledGroupNum;
   BoundedQueue* pBQ;
   void*         pExInterval;
   SIntervalTimingInfo timing;
+  SIntervalBoundaries boundaries;
 } SIntervalAggOperatorInfo;
 
 typedef struct SMergeAlignedIntervalAggOperatorInfo {
@@ -1023,7 +1212,7 @@ void    cleanupExprSupp(SExprSupp* pSup);
 void    cleanupExprSuppWithoutFilter(SExprSupp* pSupp);
 
 void     cleanupResultInfoInHashMap(SExecTaskInfo* pTaskInfo, SExprSupp* pSup, SDiskbasedBuf* pBuf,
-                                    SGroupResInfo* pGroupResInfo, SSHashObj* pHashmap);
+                                    SGroupResInfo* pGroupResInfo, SSHashObj* pHashmap, int32_t resultRowSize);
 void     cleanupResultInfo(SExecTaskInfo* pTaskInfo, SExprSupp* pSup, SGroupResInfo* pGroupResInfo,
                            SAggSupporter *pAggSup, bool cleanHashmap);
 void     cleanupResultInfoWithoutHash(SExecTaskInfo* pTaskInfo, SExprSupp* pSup, SDiskbasedBuf* pBuf,
@@ -1031,6 +1220,16 @@ void     cleanupResultInfoWithoutHash(SExecTaskInfo* pTaskInfo, SExprSupp* pSup,
 
 int32_t initAggSup(SExprSupp* pSup, SAggSupporter* pAggSup, SExprInfo* pExprInfo, int32_t numOfCols, size_t keyBufSize,
                    const char* pkey, void* pState, SFunctionStateStore* pStore);
+/*
+ * Same as initAggSup, with a floor on the paged result buffer's in-memory budget. The aggregate
+ * holds its group table resident; when that table is larger than the default budget the buffer
+ * evicts pages to disk and every group lookup becomes a page fault plus I/O. A caller that knows
+ * the table can be large (the partial aggregate, bounded by its flush limit) raises the budget
+ * so the states stay resident. The value is a ceiling, not a reservation.
+ */
+int32_t initAggSupWithMemBudget(SExprSupp* pSup, SAggSupporter* pAggSup, SExprInfo* pExprInfo, int32_t numOfCols,
+                                size_t keyBufSize, const char* pkey, void* pState, SFunctionStateStore* pStore,
+                                int64_t minInMemBufSize);
 void    cleanupAggSup(SAggSupporter* pAggSup);
 
 void initResultSizeInfo(SResultInfo* pResultInfo, int32_t numOfRows);
@@ -1042,7 +1241,8 @@ void doBuildResultDatablock(struct SOperatorInfo* pOperator, SOptrBasicInfo* pbI
  * @brief copydata from hash table, instead of copying from SGroupResInfo's pRow
  */
 void doCopyToSDataBlockByHash(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SExprSupp* pSup, SDiskbasedBuf* pBuf,
-                              SGroupResInfo* pGroupResInfo, SSHashObj* pHashmap, int32_t threshold, bool ignoreGroup);
+                              SGroupResInfo* pGroupResInfo, SSHashObj* pHashmap, int32_t threshold, bool ignoreGroup,
+                              int32_t resultRowSize);
 void doCopyToSDataBlock(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SExprSupp* pSup, SDiskbasedBuf* pBuf,
                         SGroupResInfo* pGroupResInfo, int32_t threshold, bool ignoreGroup, STrueForInfo *pTrueForInfo);
 
@@ -1196,7 +1396,9 @@ int32_t resolveQueryVirtualTags(SRefChainCtx* pCtx, SArray* pTags, const SArray*
 int32_t setResultRowInitCtx(SResultRow* pResult, SqlFunctionCtx* pCtx, int32_t numOfOutput,
                             int32_t* rowEntryInfoOffset);
 void    clearResultRowInitFlag(SqlFunctionCtx* pCtx, int32_t numOfOutput);
+void    resetReusableWindowRow(SExprSupp* sup, SResultRow* row);
 void    cleanupResultRowFunctionState(SExprSupp* pSup, SResultRow* pRow);
+int32_t cleanupResultRowByPosition(SExprSupp* pSup, SDiskbasedBuf* pBuf, SResultRowPosition* pPos);
 
 SResultRow* doSetResultOutBufByKey(SDiskbasedBuf* pResultBuf, SResultRowInfo* pResultRowInfo, char* pData,
                                    int32_t bytes, bool masterscan, uint64_t groupId, SExecTaskInfo* pTaskInfo,
@@ -1224,7 +1426,7 @@ STimeWindow getActiveTimeWindow(SDiskbasedBuf* pBuf, SResultRowInfo* pResultRowI
 int32_t getNumOfRowsInTimeWindow(SDataBlockInfo* pDataBlockInfo, TSKEY* pPrimaryColumn, int32_t startPos, TSKEY ekey,
                                  __block_search_fn_t searchFn, STableQueryInfo* item, int32_t order);
 int32_t binarySearchForKey(char* pValue, int num, TSKEY key, int order);
-SResultRow* getNewResultRow(SDiskbasedBuf* pResultBuf, int32_t* currentPageId, int32_t interBufSize);
+SResultRow* getNewResultRow(SDiskbasedBuf* pResultBuf, SAggSupporter* pSup, int32_t interBufSize);
 bool isInTimeWindow(STimeWindow* pWin, TSKEY ts, int64_t gap);
 bool functionNeedToExecute(SqlFunctionCtx* pCtx);
 bool isOverdue(TSKEY ts, STimeWindowAggSupp* pSup);
@@ -1232,6 +1434,7 @@ bool isCloseWindow(STimeWindow* pWin, STimeWindowAggSupp* pSup);
 
 void finalizeResultRows(SDiskbasedBuf* pBuf, SResultRowPosition* resultRowPosition, SExprSupp* pSup,
                         SSDataBlock* pBlock, SExecTaskInfo* pTaskInfo);
+void finalizeResultRowDirect(SResultRow* pRow, SExprSupp* pSup, SSDataBlock* pBlock, SExecTaskInfo* pTaskInfo);
 
 bool    groupbyTbname(SNodeList* pGroupList);
 int32_t getForwardStepsInBlock(int32_t numOfRows, __block_search_fn_t searchFn, TSKEY ekey, int32_t pos, int32_t order,
@@ -1297,6 +1500,17 @@ int32_t getExchangeReaderSourceOpType(const struct SOperatorInfo* pOperator);
 int32_t setTbNameColData(const SSDataBlock* pBlock, SColumnInfoData* pColInfoData, int32_t functionId,
                          const char* name);
 void    freeExchangeGetBasicOperatorParam(void* pParam);
+static inline bool isDetachedScanTimeRangeParam(const SOperatorParam* pParam) {
+  if (pParam == NULL || pParam->reUse || pParam->value == NULL) {
+    return false;
+  }
+  if (pParam->opType != QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN &&
+      pParam->opType != QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN) {
+    return false;
+  }
+  return ((const STableScanOperatorParam*)pParam->value)->paramType == TIME_RANGE_SCAN_PARAM;
+}
+
 int32_t setOperatorParams(struct SOperatorInfo* pOperator,
                           SOperatorParam* pInput,
                           SOperatorParamType type);
@@ -1314,8 +1528,19 @@ bool inCalSlidingWindow(const SInterval* pInterval, const STimeWindow* pWin, TSK
 bool compareVal(const char* v, const SStateKeys* pKey);
 bool inWinRange(STimeWindow* range, STimeWindow* cur);
 
-int32_t getNextQualifiedWindow(SInterval* pInterval, STimeWindow* pNext, SDataBlockInfo* pDataBlockInfo,
-                               TSKEY* primaryKeys, int32_t prevPosition, int32_t order);
+SIntervalBoundaries* prepareIntervalBoundaries(SIntervalBoundaries* bounds,
+                                               const SInterval* interval,
+                                               const STimeWindow* win,
+                                               TSKEY first, TSKEY last,
+                                               bool needNext);
+SIntervalBoundaries* prepareHashBoundaries(SIntervalBoundaries* bounds,
+                                           const SInterval* interval,
+                                           const STimeWindow* win, TSKEY first,
+                                           TSKEY last, bool needNext);
+int32_t getNextQualifiedWindow(SInterval* pInterval, STimeWindow* pNext,
+                               SDataBlockInfo* pDataBlockInfo,
+                               TSKEY* primaryKeys, int32_t prevPosition,
+                               int32_t order, SIntervalBoundaries* bounds);
 int32_t extractQualifiedTupleByFilterResult(SSDataBlock* pBlock, const SColumnInfoData* p, int32_t status);
 STrueForInfo* getTrueForInfo(struct SOperatorInfo* pOperator);
 
@@ -1401,6 +1626,9 @@ void    resetBasicOperatorState(SOptrBasicInfo* pBasicInfo);
 int32_t addNewResultRowBuf(SResultRow* pWindowRes, SDiskbasedBuf* pResultBuf, uint32_t size);
 
 #if defined(BUILD_TEST)
+/* Builds a legacy stream source in caller-owned storage; free its params. */
+int32_t dynQueryTestBuildStreamExchangeParam(
+    SExchangeOperatorBasicParam* pBasic, SDownstreamSourceNode* pSource);
 int32_t interpTestKeepRows(SArray* pRows, const SSDataBlock* pBlock,
                            int32_t rowIndex);
 int32_t interpTestCopyKeeperRow(SArray* pDst, const SArray* pSrc);

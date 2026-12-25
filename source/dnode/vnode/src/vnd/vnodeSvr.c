@@ -306,7 +306,7 @@ extern int64_t tsMaxKeyByPrecision[];
 // pArchiveUid is NULL for ordinary submits. For archive submits it holds the uid shared by every table
 // data block, 0 until the first block is seen.
 static int32_t vnodePreProcessSubmitTbData(SVnode *pVnode, SDecoder *pCoder, int64_t btimeMs, int64_t ctimeMs,
-                                           int64_t *pArchiveUid) {
+                                           int64_t filterCutoff, bool *pExpiredPrefix, int64_t *pArchiveUid) {
   int32_t code = 0;
   int32_t lino = 0;
 
@@ -444,6 +444,15 @@ static int32_t vnodePreProcessSubmitTbData(SVnode *pVnode, SDecoder *pCoder, int
         TSDB_CHECK_CODE(code, lino, _exit);
       }
       pCoder->pos += pRow->len;
+      // Only an existing single-table stream submit may request filtering.
+      // The ordinary scan handles valid batches without allocating row arrays.
+      if (pExpiredPrefix != NULL && iRow == 0 &&
+          submitTbData.flags == SUBMIT_REQ_SCHEMA_RES &&
+          submitTbData.uid != 0 && submitTbData.suid != 0 &&
+          taosGetInt64Aligned(&pRow->ts) < filterCutoff) {
+        *pExpiredPrefix = true;
+        goto _exit;
+      }
 #ifndef NO_UNALIGNED_ACCESS
       if (pRow->ts < minKey || pRow->ts > maxKey) {
         iTsKey = pRow->ts;
@@ -482,6 +491,9 @@ _exit:
   }
   return code;
 }
+static int32_t vnodeFilterBoundStreamOutput(SVnode *vnode, SRpcMsg *msg,
+                                            int64_t cutoff, int8_t precision);
+
 static int32_t vnodePreProcessSubmitMsg(SVnode *pVnode, SRpcMsg *pMsg) {
   int32_t code = 0;
   int32_t lino = 0;
@@ -497,15 +509,36 @@ static int32_t vnodePreProcessSubmitMsg(SVnode *pVnode, SRpcMsg *pMsg) {
     TSDB_CHECK_CODE(code, lino, _exit);
   }
 
-  int64_t  msgVersion = taosHton64(((SSubmitReq2Msg *)pMsg->pCont)->version);
-  bool     archive = (msgVersion == SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  int64_t btimeMs = taosGetTimestampMs();
+  int64_t submitVersion = taosHton64(((SSubmitReq2Msg *)pMsg->pCont)->version);
+  bool     archive = (submitVersion == SUBMIT_REQ_MSG_VERSION_ARCHIVE);
   int64_t  archiveUid = 0;
   int64_t *pArchiveUid = archive ? &archiveUid : NULL;
-  if (msgVersion != 1 && !archive) {
+  bool boundOutput = submitVersion >= STREAM_BOUND_OUTPUT_SUBMIT_VERSION &&
+                     submitVersion <= STREAM_BOUND_OUTPUT_SUBMIT_VERSION + TSDB_MAX_PRECISION;
+  int64_t filterCutoff = 0;
+  if (boundOutput) {
+    ((SSubmitReq2Msg *)pMsg->pCont)->version = htobe64(1);
+    int8_t precision = submitVersion - STREAM_BOUND_OUTPUT_SUBMIT_VERSION;
+    boundOutput = pVnode->config.syncCfg.replicaNum == 1 &&
+                  pVnode->config.syncCfg.totalReplicaNum == 1 &&
+                  precision == pVnode->config.tsdbCfg.precision &&
+                  pVnode->config.tsdbCfg.keep2 > 0 &&
+                  pVnode->config.tsdbCfg.keep2 <= INT64_MAX / tsTickPerMin[precision];
+    if (boundOutput) {
+      // Match apply's timestamp units without truncating sub-millisecond time.
+      // Candidate detection and filtering must use this same admission boundary.
+      int64_t now = taosGetTimestamp(precision);
+      boundOutput = now >= 0;
+      if (boundOutput) filterCutoff = now - tsTickPerMin[precision] * pVnode->config.tsdbCfg.keep2;
+    }
+  }
+  if (taosHton64(((SSubmitReq2Msg *)pMsg->pCont)->version) != 1 && !archive) {
     code = TSDB_CODE_INVALID_MSG;
     TSDB_CHECK_CODE(code, lino, _exit);
   }
 
+_scan:
   tDecoderInit(pCoder, (uint8_t *)pMsg->pCont + sizeof(SSubmitReq2Msg), pMsg->contLen - sizeof(SSubmitReq2Msg));
 
   if (tStartDecode(pCoder) < 0) {
@@ -519,15 +552,25 @@ static int32_t vnodePreProcessSubmitMsg(SVnode *pVnode, SRpcMsg *pMsg) {
     TSDB_CHECK_CODE(code, lino, _exit);
   }
 
-  int64_t btimeMs = taosGetTimestampMs();
   int64_t ctimeMs = btimeMs;
   if (archive && nSubmitTbData == 0) {
     code = TSDB_CODE_INVALID_MSG;
     TSDB_CHECK_CODE(code, lino, _exit);
   }
   for (uint64_t i = 0; i < nSubmitTbData; i++) {
-    code = vnodePreProcessSubmitTbData(pVnode, pCoder, btimeMs, ctimeMs, pArchiveUid);
+    bool expiredPrefix = false;
+    code = vnodePreProcessSubmitTbData(pVnode, pCoder, btimeMs, ctimeMs, filterCutoff,
+                                      boundOutput && nSubmitTbData == 1 ? &expiredPrefix : NULL, pArchiveUid);
     TSDB_CHECK_CODE(code, lino, _exit);
+    if (expiredPrefix) {
+      // Release the decoder before filtering can replace its backing message.
+      tDecoderClear(pCoder);
+      code = vnodeFilterBoundStreamOutput(pVnode, pMsg, filterCutoff,
+                                         submitVersion - STREAM_BOUND_OUTPUT_SUBMIT_VERSION);
+      TSDB_CHECK_CODE(code, lino, _exit);
+      boundOutput = false;
+      goto _scan;
+    }
   }
 
   tEndDecode(pCoder);
@@ -795,9 +838,24 @@ int32_t vnodePreProcessDropTbMsg(SVnode *pVnode, SRpcMsg *pMsg) {
 
   for (int32_t i = 0; i < receivedBatchReqs.nReqs; ++i) {
     SVDropTbReq *pReq = receivedBatchReqs.pReqs + i;
-    tb_uid_t     uid = metaGetTableEntryUidByName(pVnode->pMeta, pReq->name);
+    tb_uid_t     uid = 0;
+    if (pReq->requireUidMatch) {
+      code = metaGetNameIdxUid(pVnode->pMeta, pReq->name, &uid);
+      if (code == TSDB_CODE_TDB_TABLE_NOT_EXIST || code == TSDB_CODE_NOT_FOUND) {
+        code = TSDB_CODE_SUCCESS;
+      } else {
+        TSDB_CHECK_CODE(code, lino, _exit);
+      }
+    } else {
+      uid = metaGetTableEntryUidByName(pVnode->pMeta, pReq->name);
+    }
     if (uid == 0) {
       vWarn("vgId:%d, preprocess drop ctb: %s not found", TD_VID(pVnode), pReq->name);
+      continue;
+    }
+    if (pReq->requireUidMatch && pReq->uid != uid) {
+      vDebug("vgId:%d, drop table:%s skipped, expected uid:%" PRId64 " actual uid:%" PRId64, TD_VID(pVnode),
+             pReq->name, pReq->uid, uid);
       continue;
     }
     pReq->uid = uid;
@@ -927,6 +985,16 @@ static txn_id_t vnodeExtractTxnId(SRpcMsg *pMsg) {
         txnId = req.pReqs[0].txnId;
       }
       tDecoderClear(&coder);  // pReqs freed here via tDecoderMalloc pool
+      return txnId;
+    }
+    case TDMT_VND_STREAM_NOTIFY_OBJECT: {
+      SStreamNotifyObjectReq req  = {0};
+      SDecoder               coder = {0};
+      tDecoderInit(&coder, body, bodyLen);
+      txn_id_t txnId = 0;
+      if (tDecodeSStreamNotifyObjectReq(&coder, &req) >= 0) txnId = req.txnId;
+      tdDestroySStreamNotifyObjectReq(&req);  // strings + tag blob are heap-allocated
+      tDecoderClear(&coder);
       return txnId;
     }
     default:
@@ -1239,6 +1307,10 @@ static int32_t vnodeProcessWriteMsgImpl(SVnode *pVnode, SRpcMsg *pMsg, int64_t v
     case TDMT_VND_DROP_TABLE:
     case TDMT_VND_SNODE_DROP_TABLE:
       code = vnodeProcessDropTbReq(pVnode, ver, pReq, len, pRsp, pMsg);
+      TSDB_CHECK_CODE(code, lino, _err);
+      break;
+    case TDMT_VND_STREAM_NOTIFY_OBJECT:
+      code = vnodeProcessStreamNotifyObjectReq(pVnode, ver, pReq, len, pRsp, pMsg);
       TSDB_CHECK_CODE(code, lino, _err);
       break;
     case TDMT_VND_CREATE_RSMA:
@@ -1936,7 +2008,8 @@ static int32_t vnodeProcessCreateStbReq(SVnode *pVnode, int64_t ver, void *pReq,
 
   // batch-meta-txn: lock/conflict check BEFORE meta operation
   if (req.txnId != 0) {
-    int32_t ensureCode = vnodeTxnEnsureEntry(pVnode, req.txnId, ver);
+    int32_t ensureCode = req.preserveTxnAcrossTerms ? vnodeTxnEnsureNotifyEntry(pVnode, req.txnId, ver)
+                                                   : vnodeTxnEnsureEntry(pVnode, req.txnId, ver);
     if (ensureCode != 0) {
       pRsp->code = ensureCode;
       goto _err;
@@ -1988,6 +2061,286 @@ static int32_t vnodeProcessCreateStbReq(SVnode *pVnode, int64_t ver, void *pReq,
 _err:
   tDecoderClear(&coder);
   return code;
+}
+
+static int32_t vnodeProcessStreamNotifyObjectCreate(SVnode *pVnode, int64_t ver, SStreamNotifyObjectReq *pReq,
+                                                    SStreamNotifyObjectRsp *pRsp) {
+  int32_t decision = metaCheckStreamNotifyCreateReq(pVnode->pMeta, pReq);
+  if (decision == META_NOTIFY_CREATE_PREPARED_REPLAY) {
+    int32_t code = vnodeTxnEnsureNotifyEntry(pVnode, pReq->txnId, ver);
+    if (code == TSDB_CODE_SUCCESS) code = vnodeTxnTrackTable(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code == TSDB_CODE_SUCCESS) {
+      char fullName[TSDB_TABLE_FNAME_LEN];
+      (void)snprintf(fullName, sizeof(fullName), "%s.%s", pVnode->config.dbname, pReq->ctbName);
+      code = vnodeTxnLockTable(pVnode, fullName, pReq->txnId);
+    }
+    if (code == TSDB_CODE_SUCCESS) {
+      code = metaTxnIdxUpsert(pVnode->pMeta, pReq->ctbUid, pReq->txnId, META_TXN_PRE_CREATE, -1);
+    }
+    if (code == TSDB_CODE_SUCCESS) code = vnodeTxnTrackCreate(pVnode, pReq->txnId, pReq->ctbUid);
+    pRsp->action = code == TSDB_CODE_SUCCESS ? STREAM_NOTIFY_ACT_REPLAYED : STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = code;
+    vDebug("vgId:%d, repair notification prepare replay, txn:%" PRId64 " uid:%" PRId64 ", code:%s",
+           TD_VID(pVnode), pReq->txnId, pReq->ctbUid, tstrerror(code));
+    return code == TSDB_CODE_SUCCESS ? 0 : -1;
+  }
+  if (decision != META_NOTIFY_CREATE_PROCEED) {
+    if (decision == META_NOTIFY_CREATE_REPLAY) {
+      pRsp->action = STREAM_NOTIFY_ACT_REPLAYED;
+      pRsp->code = TSDB_CODE_SUCCESS;
+    } else if (decision == META_NOTIFY_CREATE_CONFLICT) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = TSDB_CODE_TXN_RESOURCE_BUSY;
+    } else if (decision == META_NOTIFY_CREATE_REJECT) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = TSDB_CODE_TDB_TABLE_ALREADY_EXIST;
+    } else {
+      // internal error surfaced by metaGetNameIdxUid
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = decision;
+    }
+    return pRsp->code == TSDB_CODE_SUCCESS ? 0 : -1;
+  }
+
+  SVCreateTbReq createReq = {0};
+  createReq.name = pReq->ctbName;
+  createReq.uid = pReq->ctbUid;
+  createReq.btime = pReq->btime;
+  createReq.type = pReq->type;
+  createReq.ctb.stbName = pReq->stbName;
+  createReq.ctb.suid = pReq->stbUid;
+  createReq.ctb.tagNum = pReq->tagNum;
+  createReq.ctb.pTag = pReq->pTag;
+  createReq.txnId = pReq->txnId;
+
+  int32_t        code = TSDB_CODE_SUCCESS;
+  STableMetaRsp *pMetaRsp = NULL;
+
+  if (pReq->txnId != 0) {
+    code = vnodeTxnEnsureNotifyEntry(pVnode, pReq->txnId, ver);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    code = vnodeTxnTrackTable(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    char fullName[TSDB_TABLE_FNAME_LEN];
+    (void)snprintf(fullName, TSDB_TABLE_FNAME_LEN, "%s.%s", pVnode->config.dbname, pReq->ctbName);
+    code = vnodeTxnLockTable(pVnode, fullName, pReq->txnId);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  } else {
+    code = vnodeTxnCheckConflict(pVnode, pReq->ctbName, TXN_CONFLICT_OP_CREATE);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  }
+
+  code = metaCreateTable2(pVnode->pMeta, ver, &createReq, &pMetaRsp);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (pMetaRsp != NULL) {
+      tFreeSTableMetaRsp(pMetaRsp);
+      taosMemoryFree(pMetaRsp);
+      pMetaRsp = NULL;
+    }
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = terrno != 0 ? terrno : code;
+    return -1;
+  }
+
+  if (pMetaRsp != NULL) {
+    vnodeUpdateMetaRsp(pVnode, pMetaRsp);
+    tFreeSTableMetaRsp(pMetaRsp);
+    taosMemoryFree(pMetaRsp);
+    pMetaRsp = NULL;
+  }
+
+  if (pReq->txnId != 0) {
+    code = metaTxnIdxUpsert(pVnode->pMeta, pReq->ctbUid, pReq->txnId, META_TXN_PRE_CREATE, -1);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    code = vnodeTxnTrackCreate(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  }
+
+  SArray *tbUids = taosArrayInit(1, sizeof(int64_t));
+  if (tbUids == NULL) {
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = TSDB_CODE_OUT_OF_MEMORY;
+    return -1;
+  }
+  if (taosArrayPush(tbUids, &pReq->ctbUid) == NULL) {
+    taosArrayDestroy(tbUids);
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = TSDB_CODE_OUT_OF_MEMORY;
+    return -1;
+  }
+  tqAddTbUidListForQuerySub(pVnode->pTq, tbUids);
+  taosArrayDestroy(tbUids);
+
+  pRsp->action = STREAM_NOTIFY_ACT_CREATED;
+  pRsp->code = TSDB_CODE_SUCCESS;
+  return 0;
+}
+
+static int32_t vnodeProcessStreamNotifyObjectDrop(SVnode *pVnode, int64_t ver, SStreamNotifyObjectReq *pReq,
+                                                  SStreamNotifyObjectRsp *pRsp) {
+  int32_t decision = metaCheckStreamNotifyDropReq(pVnode->pMeta, pReq);
+  if (decision == META_NOTIFY_DROP_SKIP_MISSING || decision == META_NOTIFY_DROP_SKIP_REPLACED) {
+    pRsp->action = STREAM_NOTIFY_ACT_SKIPPED;
+    pRsp->code = TSDB_CODE_SUCCESS;
+    return 0;
+  }
+  if (decision != META_NOTIFY_DROP_DELETE) {
+    // internal error from metaGetNameIdxUid: surface, never map to "skipped"
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = decision;
+    return -1;
+  }
+
+  SVDropTbReq dropReq = {0};
+  dropReq.name = pReq->ctbName;
+  dropReq.uid = pReq->ctbUid;
+  dropReq.txnId = pReq->txnId;
+  dropReq.suid = pReq->stbUid;
+  dropReq.requireUidMatch = 1;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  if (pReq->txnId != 0) {
+    code = vnodeTxnEnsureNotifyEntry(pVnode, pReq->txnId, ver);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    code = vnodeTxnTrackTable(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+    char fullName[TSDB_TABLE_FNAME_LEN];
+    (void)snprintf(fullName, TSDB_TABLE_FNAME_LEN, "%s.%s", pVnode->config.dbname, pReq->ctbName);
+    code = vnodeTxnLockTable(pVnode, fullName, pReq->txnId);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  } else {
+    code = vnodeTxnCheckConflict(pVnode, pReq->ctbName, TXN_CONFLICT_OP_DROP);
+    if (code != TSDB_CODE_SUCCESS) {
+      vDebug("vgId:%d, notification table:%s uid:%" PRId64 " drop conflicts with a transaction since %s",
+             TD_VID(pVnode), pReq->ctbName, pReq->ctbUid, tstrerror(code));
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  }
+
+  code = metaDropTable2(pVnode->pMeta, ver, &dropReq);
+  if (code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+    pRsp->action = STREAM_NOTIFY_ACT_SKIPPED;
+    pRsp->code = TSDB_CODE_SUCCESS;
+    return 0;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    pRsp->action = STREAM_NOTIFY_ACT_NONE;
+    pRsp->code = terrno != 0 ? terrno : code;
+    return -1;
+  }
+
+  if (pReq->txnId != 0) {
+    code = vnodeTxnTrackDrop(pVnode, pReq->txnId, pReq->ctbUid);
+    if (code != TSDB_CODE_SUCCESS) {
+      pRsp->action = STREAM_NOTIFY_ACT_NONE;
+      pRsp->code = code;
+      return -1;
+    }
+  }
+
+  pRsp->action = STREAM_NOTIFY_ACT_DROPPED;
+  pRsp->code = TSDB_CODE_SUCCESS;
+  return 0;
+}
+
+int32_t vnodeProcessStreamNotifyObjectReq(SVnode *pVnode, int64_t ver, void *pReq, int32_t len, SRpcMsg *pRsp,
+                                          SRpcMsg *pOriginRpc) {
+  SDecoder                decoder = {0};
+  SEncoder                encoder = {0};
+  SStreamNotifyObjectReq  req = {0};
+  SStreamNotifyObjectRsp  rsp = {0};
+  int32_t                 rcode = 0;
+  int32_t                 ret = 0;
+
+  pRsp->msgType = TDMT_VND_STREAM_NOTIFY_OBJECT_RSP;
+  pRsp->code = TSDB_CODE_SUCCESS;
+  pRsp->pCont = NULL;
+  pRsp->contLen = 0;
+
+  tDecoderInit(&decoder, pReq, len);
+  if (tDecodeSStreamNotifyObjectReq(&decoder, &req) < 0) {
+    rcode = -1;
+    terrno = TSDB_CODE_INVALID_MSG;
+    rsp.action = STREAM_NOTIFY_ACT_NONE;
+    rsp.code = terrno;
+    goto _encode;
+  }
+
+  if (req.op == STREAM_NOTIFY_OP_CREATE) {
+    rcode = vnodeProcessStreamNotifyObjectCreate(pVnode, ver, &req, &rsp);
+  } else if (req.op == STREAM_NOTIFY_OP_DROP) {
+    rcode = vnodeProcessStreamNotifyObjectDrop(pVnode, ver, &req, &rsp);
+  } else {
+    rcode = -1;
+    rsp.action = STREAM_NOTIFY_ACT_NONE;
+    rsp.code = TSDB_CODE_INVALID_MSG;
+  }
+
+_encode:
+  tEncodeSize(tEncodeSStreamNotifyObjectRsp, &rsp, pRsp->contLen, ret);
+  pRsp->pCont = rpcMallocCont(pRsp->contLen);
+  if (pRsp->pCont == NULL) {
+    rcode = -1;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    pRsp->code = terrno;
+    pRsp->contLen = 0;
+    pRsp->pCont = NULL;
+    goto _exit;
+  }
+  tEncoderInit(&encoder, pRsp->pCont, pRsp->contLen);
+  if (tEncodeSStreamNotifyObjectRsp(&encoder, &rsp) != 0) {
+    vError("vgId:%d, failed to encode stream notify object response", TD_VID(pVnode));
+  }
+  if (rcode != 0) {
+    pRsp->code = rsp.code;
+    vError("vgId:%d, stream notify object op:%d failed, code:%s", TD_VID(pVnode), (int32_t)req.op,
+           tstrerror(rsp.code));
+  }
+
+_exit:
+  tdDestroySStreamNotifyObjectReq(&req);
+  tDecoderClear(&decoder);
+  tEncoderClear(&encoder);
+  TAOS_RETURN(pRsp->code);
 }
 
 static int32_t vnodeProcessCreateTbReq(SVnode *pVnode, int64_t ver, void *pReq, int32_t len, SRpcMsg *pRsp,
@@ -2064,7 +2417,9 @@ static int32_t vnodeProcessCreateTbReq(SVnode *pVnode, int64_t ver, void *pReq, 
     // COMMIT clears txnId/txnStatus  ->  visible. ROLLBACK deletes entry.
     if (pCreateReq->txnId != 0) {
       // Register txn entry in VNode (for tracking, table locking, etc.)
-      int32_t ensureCode = vnodeTxnEnsureEntry(pVnode, pCreateReq->txnId, ver);
+      int32_t ensureCode = (pCreateReq->flags & TD_CREATE_PRESERVE_TXN_TERM)
+                               ? vnodeTxnEnsureNotifyEntry(pVnode, pCreateReq->txnId, ver)
+                               : vnodeTxnEnsureEntry(pVnode, pCreateReq->txnId, ver);
       if (ensureCode != 0) {
         cRsp.code = ensureCode;
         if (taosArrayPush(rsp.pArray, &cRsp) == NULL) {
@@ -2202,6 +2557,11 @@ static int32_t vnodeProcessCreateTbReq(SVnode *pVnode, int64_t ver, void *pReq, 
   tEncoderInit(&encoder, pRsp->pCont, pRsp->contLen);
   if (tEncodeSVCreateTbBatchRsp(&encoder, &rsp) != 0) {
     vError("vgId:%d, failed to encode create table batch response", TD_VID(pVnode));
+  }
+  if (req.nReqs == 1 && (req.pReqs[0].flags & TD_CREATE_SINGLE_TABLE_STATUS) != 0) {
+    const SVCreateTbRsp *pTableRsp = taosArrayGet(rsp.pArray, 0);
+    pRsp->code = pTableRsp == NULL ? TSDB_CODE_INVALID_MSG : pTableRsp->code;
+    vDebug("vgId:%d, stream result table prepare response, code:%s", TD_VID(pVnode), tstrerror(pRsp->code));
   }
 
   if (tsEnableAudit && tsEnableAuditCreateTable && tsAuditLevel >= AUDIT_LEVEL_CHILDTABLE) {
@@ -3395,7 +3755,7 @@ static int32_t fillExistTableSchemaExt(const SSchemaWrapper *pSchema, const SCol
   return code;
 }
 
-static int32_t buildExistSubTalbeRsp(SVnode *pVnode, SSubmitTbData *pSubmitTbData, STableMetaRsp **ppRsp) {
+static int32_t buildExistSubTableRsp(SVnode *pVnode, SSubmitTbData *pSubmitTbData, STableMetaRsp **ppRsp) {
   int32_t code = 0;
   int32_t lino = 0;
 
@@ -3441,6 +3801,17 @@ static int32_t buildExistSubTalbeRsp(SVnode *pVnode, SSubmitTbData *pSubmitTbDat
       *ppRsp = NULL;
       TSDB_CHECK_CODE(code, lino, _exit);
     }
+  }
+
+  // RECORD_RECV_TIME: align with the other meta exits. The hidden receive-time column (always last) is internal, strip
+  // it and report it through recordRecvTime. pSchemaExt keeps its full size, only the reported column count shrinks.
+  if (HAS_RECV_TIME_COL((*ppRsp)->pSchemas, (*ppRsp)->numOfColumns)) {
+    if ((*ppRsp)->numOfTags > 0) {
+      (void)memmove(&(*ppRsp)->pSchemas[(*ppRsp)->numOfColumns - 1], &(*ppRsp)->pSchemas[(*ppRsp)->numOfColumns],
+                    sizeof(SSchema) * (*ppRsp)->numOfTags);
+    }
+    (*ppRsp)->numOfColumns--;
+    (*ppRsp)->recordRecvTime = 1;
   }
 
   if (pEntry->stbEntry.schemaRow.version != pSubmitTbData->sver) {
@@ -3495,6 +3866,13 @@ static int32_t buildExistNormalTalbeRsp(SVnode *pVnode, int64_t uid, STableMetaR
     }
   }
 
+  // RECORD_RECV_TIME: align with the other meta exits. The hidden receive-time column (always last) is internal, strip
+  // it and report it through recordRecvTime. pSchemaExt keeps its full size, only the reported column count shrinks.
+  if (HAS_RECV_TIME_COL((*ppRsp)->pSchemas, (*ppRsp)->numOfColumns)) {
+    (*ppRsp)->numOfColumns--;
+    (*ppRsp)->recordRecvTime = 1;
+  }
+
 _exit:
   metaFetchEntryFree(&pEntry);
   if (code != TSDB_CODE_SUCCESS) {
@@ -3514,7 +3892,7 @@ static int32_t buildExistTableInStreamRsp(SVnode *pVnode, SSubmitTbData *pSubmit
     pCreateTbRsp->code = TSDB_CODE_TDB_TABLE_ALREADY_EXIST;
     return TSDB_CODE_SUCCESS;
   } else if (pSubmitTbData->pCreateTbReq->flags & TD_CREATE_SUB_TB_IN_STREAM) {
-    return buildExistSubTalbeRsp(pVnode, pSubmitTbData, &pCreateTbRsp->pMeta);
+    return buildExistSubTableRsp(pVnode, pSubmitTbData, &pCreateTbRsp->pMeta);
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -3640,7 +4018,7 @@ static void addExistTableInfoIntoRes(SVnode *pVnode, SSubmitReq2 *pRequest, SSub
       vError("vgId:%d, table uid:%" PRId64 " does not exist, line:%d", TD_VID(pVnode), pTbData->uid, __LINE__);
     }
   } else {
-    code = buildExistSubTalbeRsp(pVnode, pTbData, &pCreateTbRsp->pMeta);
+    code = buildExistSubTableRsp(pVnode, pTbData, &pCreateTbRsp->pMeta);
   }
 
   TSDB_CHECK_CODE(code, lino, _exit);
@@ -3651,7 +4029,286 @@ _exit:
   return;
 }
 
-static int32_t vnodeHandleDataWrite(SVnode *pVnode, int64_t version, SSubmitReq2 *pRequest, SSubmitRsp2 *pResponse) {
+// RECORD_RECV_TIME: client rows are built against the schema without the hidden receive-time column (always the last
+// column). Returns a copy of pFull without that column, with flen/tlen recomputed, for validating and reading client
+// rows. The caller owns the result.
+static STSchema *vnodeMakeUserViewSchema(const STSchema *pFull) {
+  if (pFull == NULL) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  int32_t n = pFull->numOfCols - 1;
+  if (n < 1) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  STSchema *p = taosMemoryCalloc(1, sizeof(STSchema) + sizeof(STColumn) * n);
+  if (p == NULL) return NULL;  // terrno is set by the allocator
+  memcpy(p, pFull, sizeof(STSchema) + sizeof(STColumn) * n);
+  int32_t hiddenBytes = TYPE_BYTES[pFull->columns[n].type];
+  p->numOfCols = n;
+  p->flen = pFull->flen - hiddenBytes;
+  p->tlen = pFull->tlen - hiddenBytes - ((int32_t)TD_BITMAP_BYTES(pFull->numOfCols) - (int32_t)TD_BITMAP_BYTES(n));
+  return p;
+}
+
+// Schema of the table (of the super table for child tables) a submit request is currently working on. Most tables of
+// one request share the same super table, so the last resolved schema (or the failure to resolve it) is reused instead
+// of hitting meta per table. The cache is owned by the request handler and shared by the scan and the write phase, so
+// the schema is fetched, and the hidden receive-time column detected, once per run of tables of one super table.
+typedef struct {
+  bool      valid;
+  bool      exists;     // key has a meta entry
+  bool      loaded;     // the schema of skmVer was looked up, pFull stays NULL when that failed
+  bool      hasHidden;  // pFull ends with the hidden RECORD_RECV_TIME column
+  tb_uid_t  key;        // suid for child tables, uid otherwise
+  int32_t   skmVer;     // its current schema version
+  int32_t   loadCode;   // 0, TSDB_CODE_NOT_FOUND when there is no schema, TSDB_CODE_OUT_OF_MEMORY when a copy failed
+  STSchema *pFull;      // schema of skmVer, fetched on first use
+  STSchema *pUser;      // pFull without the hidden column, only when hasHidden
+} SSubmitSchemaCache;
+
+static void vnodeSubmitSchemaCacheClear(SSubmitSchemaCache *pCache) {
+  taosMemoryFree(pCache->pFull);
+  taosMemoryFree(pCache->pUser);
+  *pCache = (SSubmitSchemaCache){0};
+}
+
+// Point the cache at the table of pTbData, looking its meta entry up only when the table changes.
+static int32_t vnodeSubmitSchemaCacheSeek(SVnode *pVnode, const SSubmitTbData *pTbData, SSubmitSchemaCache *pCache) {
+  if (pVnode == NULL || pTbData == NULL || pCache == NULL) return TSDB_CODE_INVALID_PARA;
+  tb_uid_t key = pTbData->suid != 0 ? pTbData->suid : pTbData->uid;
+  if (pCache->valid && pCache->key == key) return 0;
+  vnodeSubmitSchemaCacheClear(pCache);
+  SMetaInfo info = {0};
+  pCache->exists = (metaGetInfo(pVnode->pMeta, key, &info, NULL) == 0);
+  pCache->skmVer = info.skmVer;
+  pCache->valid = true;
+  pCache->key = key;
+  return 0;
+}
+
+// Fetch the schema of the current version once, and derive from it whether the table has the hidden column.
+// Returns TSDB_CODE_OUT_OF_MEMORY when a copy could not be made, TSDB_CODE_NOT_FOUND when there is no schema (pFull
+// stays NULL, the write path reports it), 0 otherwise. The result is remembered, a failure is not retried.
+static int32_t vnodeSubmitSchemaCacheLoad(SVnode *pVnode, const SSubmitTbData *pTbData, SSubmitSchemaCache *pCache) {
+  if (pVnode == NULL || pTbData == NULL || pCache == NULL) return TSDB_CODE_INVALID_PARA;
+  if (pCache->loaded) return pCache->loadCode;
+  pCache->loaded = true;
+
+  STSchema *pFull = NULL;
+  int32_t   code = metaGetTbTSchemaEx(pVnode->pMeta, pTbData->suid, pTbData->uid, pCache->skmVer, &pFull);
+  if (code != 0 || pFull == NULL) {
+    taosMemoryFree(pFull);
+    pCache->loadCode = (code == TSDB_CODE_OUT_OF_MEMORY) ? code : TSDB_CODE_NOT_FOUND;
+    return pCache->loadCode;
+  }
+  pCache->pFull = pFull;
+  if (HAS_RECV_TIME_COL(pFull->columns, pFull->numOfCols)) {
+    pCache->hasHidden = true;
+    pCache->pUser = vnodeMakeUserViewSchema(pFull);
+    if (pCache->pUser == NULL) pCache->loadCode = TSDB_CODE_OUT_OF_MEMORY;
+  }
+  return pCache->loadCode;
+}
+
+// The schema client rows are built against: the user view when the table has the hidden column.
+static FORCE_INLINE STSchema *vnodeSubmitSchemaCacheUser(const SSubmitSchemaCache *pCache) {
+  if (pCache == NULL) return NULL;
+  return pCache->hasHidden ? pCache->pUser : pCache->pFull;
+}
+
+// State to undo vnodeFillRecvTime after the table data was written.
+typedef struct {
+  SArray      *pSavedRows;  // the client rows, put back after the write
+  STdMemArena *pArena;      // owns the rebuilt rows, they are never freed one by one
+  bool         addedCol;    // column format: the appended column data
+} SRecvTimeFill;
+
+// RECORD_RECV_TIME: when the table schema carries the hidden receive-time column (always the last column, reserved
+// column id), fill it for every row of this table data before it enters the memtable. The value is the leader's
+// ctimeMs, written during preprocessing and replicated through the WAL, so every replica fills the same value.
+// Client rows are built against the schema without the hidden column, so only the user columns are read from them.
+// Undo vnodeFillRecvTime after the table data was written: release the rebuilt rows with their arena and restore the
+// original array, or pop and destroy the appended column data.
+static void vnodeFillRecvTimeRestore(SSubmitTbData *pTbData, SRecvTimeFill *pFill) {
+  if (pFill == NULL) return;
+  if (pTbData != NULL && pFill->addedCol) {
+    SColData *pLast = (SColData *)taosArrayPop(pTbData->aCol);
+    if (pLast) tColDataDestroy(pLast);
+  }
+  if (pTbData != NULL && pFill->pSavedRows != NULL) {
+    taosArrayDestroy(pTbData->aRowP);  // the rows themselves live in the arena
+    pTbData->aRowP = pFill->pSavedRows;
+  }
+  taosMemArenaDestroy(pFill->pArena);
+  *pFill = (SRecvTimeFill){0};
+}
+
+// Rebuilt rows are a little larger than the client rows (one more column), carve them out of one arena per table.
+#define RECV_TIME_ARENA_MIN_CHUNK (4 * 1024)
+#define RECV_TIME_ARENA_MAX_CHUNK (1024 * 1024)
+
+static int32_t vnodeFillRecvTime(SVnode *pVnode, SSubmitTbData *pTbData, SSubmitSchemaCache *pCache,
+                                 SRecvTimeFill *pFill) {
+  if (pFill == NULL) return TSDB_CODE_INVALID_PARA;
+  *pFill = (SRecvTimeFill){0};
+  if (pVnode == NULL || pTbData == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t            code = 0;
+  int32_t            lino = 0;
+  SArray            *aNewRows = NULL;
+  SArray            *aVals = NULL;
+  SSubmitSchemaCache localCache = {0};
+  if (pCache == NULL) pCache = &localCache;  // a caller without a scan phase (audit) may pass no cache
+
+  bool colFmt = (pTbData->flags & SUBMIT_REQ_COLUMN_DATA_FORMAT) != 0;
+
+  // The table exists and its row sver was checked against the current schema version by vnodeHandleDataWrite (column
+  // format data is self-describing), so the current schema is the one to use.
+  // A negative entry left by the scan phase is stale for a normal table this request has just created.
+  if (pCache->valid && !pCache->exists) vnodeSubmitSchemaCacheClear(pCache);
+  code = vnodeSubmitSchemaCacheSeek(pVnode, pTbData, pCache);
+  if (code) {
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+  if (!pCache->exists) goto _exit;  // reported by the write path
+  code = vnodeSubmitSchemaCacheLoad(pVnode, pTbData, pCache);
+  if (code == TSDB_CODE_OUT_OF_MEMORY) {
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+  code = 0;
+  // schema not found: leave the data as is, the write path reports the error it already reports
+  if (pCache->pFull == NULL) goto _exit;
+  if (!pCache->hasHidden) goto _exit;  // hidden column not enabled for this table
+  const STSchema *pTSchema = pCache->pFull;
+  int32_t         nCols = pTSchema->numOfCols;
+  // hasHidden already means the hidden column is the last one; keep the invariant explicit so a schema that stops
+  // reporting it is an error rather than a silent fill of the wrong column.
+  if (!HAS_RECV_TIME_COL(pTSchema->columns, nCols)) {
+    code = TSDB_CODE_INTERNAL_ERROR;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+
+  int64_t recv = pTbData->ctimeMs;
+  if (pVnode->config.tsdbCfg.precision == TSDB_TIME_PRECISION_MICRO) {
+    recv *= 1000;
+  } else if (pVnode->config.tsdbCfg.precision == TSDB_TIME_PRECISION_NANO) {
+    recv *= 1000000;
+  }
+  // the value of the hidden column is the same for every row of this table data
+  SColVal hv;
+  if (pTbData->ctimeMs > 0) {
+    SValue sv = {.type = TSDB_DATA_TYPE_TIMESTAMP};
+    VALUE_SET_TRIVIAL_DATUM(&sv, recv);
+    hv = COL_VAL_VALUE(TSDB_RECV_TIME_COL_ID, sv);
+  } else {
+    hv = COL_VAL_NONE(TSDB_RECV_TIME_COL_ID, TSDB_DATA_TYPE_TIMESTAMP);
+  }
+
+  if (colFmt) {
+    int32_t nColData = taosArrayGetSize(pTbData->aCol);
+    if (nColData <= 0) goto _exit;
+    SColData *pFirst = (SColData *)taosArrayGet(pTbData->aCol, 0);
+    if (pFirst == NULL) {
+      code = TSDB_CODE_INVALID_MSG;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    int32_t   nRows = pFirst->nVal;
+    SColData  cd = {0};
+    tColDataInit(&cd, TSDB_RECV_TIME_COL_ID, TSDB_DATA_TYPE_TIMESTAMP, 0);
+    for (int32_t i = 0; i < nRows; ++i) {
+      code = tColDataAppendValue(&cd, &hv);
+      if (code) {
+        tColDataDestroy(&cd);
+        TSDB_CHECK_CODE(code, lino, _exit);
+      }
+    }
+    if (taosArrayPush(pTbData->aCol, &cd) == NULL) {
+      tColDataDestroy(&cd);
+      code = terrno;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    pFill->addedCol = true;
+    goto _exit;
+  }
+
+  STSchema *pUser = pCache->pUser;
+  if (pUser == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+
+  int32_t nRows = taosArrayGetSize(pTbData->aRowP);
+  if (nRows <= 0) goto _exit;
+
+  SRow **ppFirst = (SRow **)TARRAY_DATA(pTbData->aRowP);
+  if (ppFirst == NULL || *ppFirst == NULL) {
+    code = TSDB_CODE_INVALID_MSG;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+  int64_t chunk = (int64_t)nRows * ((int64_t)(*ppFirst)->len + 32);
+  chunk = TMAX(chunk, RECV_TIME_ARENA_MIN_CHUNK);
+  chunk = TMIN(chunk, RECV_TIME_ARENA_MAX_CHUNK);
+  pFill->pArena = taosMemArenaCreate(chunk, RECV_TIME_ARENA_MAX_CHUNK);
+  aNewRows = taosArrayInit(nRows, sizeof(SRow *));
+  aVals = taosArrayInit(nCols, sizeof(SColVal));
+  if (pFill->pArena == NULL || aNewRows == NULL || aVals == NULL || taosArrayReserve(aVals, nCols) == NULL) {
+    code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+  SColVal *pVals = (SColVal *)TARRAY_DATA(aVals);
+  pVals[nCols - 1] = hv;
+
+  for (int32_t r = 0; r < nRows; ++r) {
+    SRow *pRow = *(SRow **)TARRAY_GET_ELEM(pTbData->aRowP, r);
+    if (pRow == NULL) {
+      code = TSDB_CODE_INVALID_MSG;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    for (int32_t c = 0; c < nCols - 1; ++c) {  // user columns only, read through the user view schema
+      pVals[c] = (SColVal){0};
+      code = tRowGet(pRow, pUser, c, &pVals[c]);
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+
+    SRow             *pNewRow = NULL;
+    // rows read back from a blob table carry the 8-byte sequence; the payload stays in the blob set untouched
+    SRowBuildScanInfo sinfo = {.pArena = pFill->pArena, .hasBlob = (pTbData->flags & SUBMIT_REQ_WITH_BLOB) ? 1 : 0};
+    code = tRowBuild(aVals, pTSchema, &pNewRow, &sinfo);
+    TSDB_CHECK_CODE(code, lino, _exit);
+    if (pNewRow == NULL) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    if (taosArrayPush(aNewRows, &pNewRow) == NULL) {
+      code = terrno;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+  }
+
+  // Swap in the rebuilt rows. The old rows are not owned here (decoded rows point into the message buffer), so keep
+  // the old array for the caller, which restores it after the write and frees the rebuilt rows with their arena.
+  pFill->pSavedRows = pTbData->aRowP;
+  pTbData->aRowP = aNewRows;
+  aNewRows = NULL;
+
+_exit:
+  taosArrayDestroy(aNewRows);  // rows are owned by the arena
+  taosArrayDestroy(aVals);
+  vnodeSubmitSchemaCacheClear(&localCache);  // no-op unless the caller passed no cache
+  if (code || pFill->pSavedRows == NULL) {
+    taosMemArenaDestroy(pFill->pArena);
+    pFill->pArena = NULL;
+  }
+  if (code) {
+    vError("vgId:%d, %s failed at line %d since %s, uid:%" PRId64, TD_VID(pVnode), __func__, lino, tstrerror(code),
+           pTbData->uid);
+  }
+  return code;
+}
+
+static int32_t vnodeHandleDataWrite(SVnode *pVnode, int64_t version, SSubmitReq2 *pRequest, SSubmitRsp2 *pResponse,
+                                    SSubmitSchemaCache *pSchemaCache) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t numTbData = taosArrayGetSize(pRequest->aSubmitTbData);
   int8_t  hasBlob = 0;
@@ -3761,7 +4418,14 @@ static int32_t vnodeHandleDataWrite(SVnode *pVnode, int64_t version, SSubmitReq2
       }
     }
 
+    SRecvTimeFill fill = {0};
+    code = vnodeFillRecvTime(pVnode, pTbData, pSchemaCache, &fill);
+    if (code) {
+      return code;
+    }
+
     code = tsdbInsertTableData(pVnode->pTsdb, version, pTbData, &affectedRows);
+    vnodeFillRecvTimeRestore(pTbData, &fill);
     if (code) {
       vError("vgId:%d, %s failed at %s:%d since %s, version:%" PRId64 " uid:%" PRId64, TD_VID(pVnode), __func__,
              __FILE__, __LINE__, tstrerror(code), version, pTbData->uid);
@@ -3930,22 +4594,6 @@ static int32_t vnodeScanSubmitRowDataImpl(SVnode *pVnode, SSubmitTbData *pTbData
   return code;
 }
 
-// Current schema of a table (of the super table for child tables), used to validate the rows of a submit request.
-// Most tables of one request share the same super table, so the last resolved schema (or the failure to resolve it)
-// is reused instead of hitting meta per table.
-typedef struct {
-  bool      valid;
-  tb_uid_t  key;     // suid for child tables, uid otherwise
-  bool      exists;  // key has a meta entry
-  int32_t   skmVer;  // its current schema version
-  STSchema *pTSchema;  // schema of skmVer, fetched on first use
-} SSubmitSchemaCache;
-
-static void vnodeSubmitSchemaCacheClear(SSubmitSchemaCache *pCache) {
-  taosMemoryFreeClear(pCache->pTSchema);
-  pCache->valid = false;
-}
-
 // Rows are validated only against the schema version the write path accepts: the current one of an existing table, or
 // the one in the create request of a normal table that does not exist yet. A table that exists ignores its create
 // request (a stream writing into a pre-created table sends one with its own column list and version 1). Otherwise
@@ -3957,25 +4605,20 @@ static void vnodeSubmitSchemaCacheClear(SSubmitSchemaCache *pCache) {
 // TSDB_CODE_INVALID_MSG, would turn those two retryable cases into hard errors.
 static int32_t vnodeGetSubmitSchema(SVnode *pVnode, SSubmitTbData *pTbData, SSubmitSchemaCache *pCache,
                                     STSchema **ppTSchema) {
+  if (ppTSchema == NULL) return TSDB_CODE_INVALID_PARA;
   *ppTSchema = NULL;
+  if (pVnode == NULL || pTbData == NULL || pCache == NULL) return TSDB_CODE_INVALID_PARA;
   if (taosArrayGetSize(pTbData->aRowP) <= 0) return 0;
 
-  tb_uid_t key = pTbData->suid != 0 ? pTbData->suid : pTbData->uid;
-  if (!pCache->valid || pCache->key != key) {
-    vnodeSubmitSchemaCacheClear(pCache);
-    SMetaInfo info = {0};
-    pCache->exists = (metaGetInfo(pVnode->pMeta, key, &info, NULL) == 0);
-    pCache->skmVer = info.skmVer;
-    pCache->valid = true;
-    pCache->key = key;
-  }
+  int32_t code = vnodeSubmitSchemaCacheSeek(pVnode, pTbData, pCache);
+  if (code) return code;
   if (pCache->exists) {
     if (pCache->skmVer != pTbData->sver) return 0;  // stale rows, rejected as such by vnodeHandleDataWrite
-    if (pCache->pTSchema == NULL &&
-        metaGetTbTSchemaEx(pVnode->pMeta, pTbData->suid, pTbData->uid, pCache->skmVer, &pCache->pTSchema) != 0) {
-      pCache->pTSchema = NULL;
-    }
-    *ppTSchema = pCache->pTSchema;
+    code = vnodeSubmitSchemaCacheLoad(pVnode, pTbData, pCache);
+    // a missing schema leaves the rows unvalidated here, the write path reports it; a failed copy is a hard error
+    if (code == TSDB_CODE_OUT_OF_MEMORY) return code;
+    // rows are validated before the hidden column is filled, so validate them against the user view of the schema
+    *ppTSchema = vnodeSubmitSchemaCacheUser(pCache);
     return 0;
   }
 
@@ -3994,8 +4637,124 @@ static int32_t vnodeGetSubmitSchema(SVnode *pVnode, SSubmitTbData *pTbData, SSub
     // not cached: owned by the caller
     *ppTSchema = tBuildTSchema(pCreate->ntb.schemaRow.pSchema, pCreate->ntb.schemaRow.nCols,
                                pCreate->ntb.schemaRow.version);
+    if (*ppTSchema == NULL) return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
   }
   return 0;
+}
+
+// A missing, changing or unsupported binding disables filtering. In particular,
+// never create a table or accept a different UID/schema just to discard its rows.
+static STSchema *vnodeBoundOutputSchema(SVnode *vnode, const SSubmitTbData *data) {
+  SMetaReader reader = {0};
+  STSchema *schema = NULL;
+  metaRLock(vnode->pMeta);
+  metaReaderDoInit(&reader, vnode->pMeta, META_READER_NOLOCK, 0);
+  if (metaHasPendingTxnEntries(vnode->pMeta)) goto _end;
+  if (metaReaderGetTableEntryByUid(&reader, data->uid) != 0 ||
+      reader.me.type != TSDB_CHILD_TABLE || reader.me.txnId != 0 ||
+      reader.me.ctbEntry.suid != data->suid) goto _end;
+  metaReaderClear(&reader);
+  metaReaderDoInit(&reader, vnode->pMeta, META_READER_NOLOCK, 0);
+  if (metaReaderGetTableEntryByUid(&reader, data->suid) != 0 ||
+      reader.me.type != TSDB_SUPER_TABLE || reader.me.txnId != 0) goto _end;
+  const SSchemaWrapper *row = &reader.me.stbEntry.schemaRow;
+  if (row->version != data->sver || row->nCols <= 0 ||
+      HAS_RECV_TIME_COL(row->pSchema, row->nCols)) goto _end;
+  schema = tBuildTSchema(row->pSchema, row->nCols, row->version);
+_end:
+  metaReaderClear(&reader);
+  metaULock(vnode->pMeta);
+  return schema;
+}
+
+// Only the leader's admitted payload is changed. WAL, replay and subscriptions
+// see an ordinary submit containing exactly the retained rows, with no new flags.
+static int32_t vnodeEncodeBoundStreamOutput(SRpcMsg *msg, SSubmitReq2 *req) {
+  int32_t len = 0;
+  int32_t code = 0;
+  tEncodeSize(tEncodeSubmitReq, req, len, code);
+  if (code != 0) return code;
+  if (len > INT32_MAX - (int32_t)sizeof(SSubmitReq2Msg)) return TSDB_CODE_INVALID_MSG;
+  int32_t total = len + sizeof(SSubmitReq2Msg);
+  SSubmitReq2Msg *wire = rpcMallocCont(total);
+  if (wire == NULL) return terrno;
+  wire->header = ((SSubmitReq2Msg *)msg->pCont)->header;
+  wire->header.contLen = total;
+  wire->version = htobe64(1);
+  SEncoder encoder = {0};
+  tEncoderInit(&encoder, wire->data, len);
+  code = tEncodeSubmitReq(&encoder, req);
+  tEncoderClear(&encoder);
+  if (code != 0) {
+    rpcFreeCont(wire);
+    return code;
+  }
+  rpcFreeCont(msg->pCont);
+  msg->pCont = wire;
+  msg->contLen = total;
+  return 0;
+}
+
+static int32_t vnodeFilterBoundStreamOutput(SVnode *vnode, SRpcMsg *msg,
+                                            int64_t cutoff, int8_t precision) {
+  SDecoder decoder = {0};
+  SSubmitReq2 req = {0};
+  STSchema *schema = NULL;
+  tDecoderInit(&decoder, POINTER_SHIFT(msg->pCont, sizeof(SSubmitReq2Msg)),
+               msg->contLen - sizeof(SSubmitReq2Msg));
+  int32_t code = tDecodeSubmitReq(&decoder, &req, NULL);
+  if (code != 0) goto _end;
+  if (taosArrayGetSize(req.aSubmitTbData) != 1) goto _normal;
+  SSubmitTbData *data = taosArrayGet(req.aSubmitTbData, 0);
+  if (data->flags != SUBMIT_REQ_SCHEMA_RES || data->pCreateTbReq != NULL ||
+      data->pBlobSet != NULL || data->uid == 0 || data->suid == 0 ||
+      taosArrayGetSize(data->aRowP) == 0) goto _normal;
+  SRow *first = taosArrayGetP(data->aRowP, 0);
+  // No expired prefix: ordinary preprocessing/apply owns validation. Do not
+  // acquire metadata or validate the entire row structure a second time.
+  if (taosGetInt64Aligned(&first->ts) >= cutoff) goto _normal;
+  schema = vnodeBoundOutputSchema(vnode, data);
+  if (schema == NULL) goto _normal;
+  // Validate every row, including rows about to be discarded. Never turn a
+  // malformed row, future timestamp or duplicate key into a successful no-op.
+  code = vnodeScanSubmitRowDataImpl(vnode, data, schema, INT64_MIN, INT64_MAX);
+  if (code != 0) goto _end;
+  SRow *last = taosArrayGetP(data->aRowP, taosArrayGetSize(data->aRowP) - 1);
+  if (taosGetInt64Aligned(&last->ts) > tsMaxKeyByPrecision[precision]) {
+    code = TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE;
+    goto _end;
+  }
+  int32_t count = taosArrayGetSize(data->aRowP);
+  int32_t expired = 0;
+  while (expired < count) {
+    SRow *row = taosArrayGetP(data->aRowP, expired);
+    if (taosGetInt64Aligned(&row->ts) >= cutoff) break;
+    ++expired;
+  }
+  if (expired == 0) goto _normal;
+  int64_t uid = data->uid;
+  if (expired == count) {
+    tDestroySubmitTbData(data, TSDB_MSG_FLG_DECODE);
+    taosArrayClear(req.aSubmitTbData);
+  } else {
+    memmove(data->aRowP->pData, (SRow **)data->aRowP->pData + expired,
+            (count - expired) * sizeof(SRow *));
+    data->aRowP->size = count - expired;
+  }
+  code = vnodeEncodeBoundStreamOutput(msg, &req);
+  if (code == 0) {
+    vWarn("vgId:%d, stream output expired rows:%d retained:%d uid:%" PRId64
+          " cutoff:%" PRId64 " precision:%d", TD_VID(vnode), expired,
+          count - expired, uid, cutoff, precision);
+  }
+  goto _end;
+_normal:
+  ((SSubmitReq2Msg *)msg->pCont)->version = htobe64(1);
+_end:
+  taosMemoryFree(schema);
+  tDestroySubmitReq(&req, TSDB_MSG_FLG_DECODE);
+  tDecoderClear(&decoder);
+  return code;
 }
 
 static int32_t vnodeScanSubmitRowData(SVnode *pVnode, SSubmitTbData *pTbData, SSubmitSchemaCache *pCache, TSKEY minKey,
@@ -4010,20 +4769,20 @@ static int32_t vnodeScanSubmitRowData(SVnode *pVnode, SSubmitTbData *pTbData, SS
   }
 
   code = vnodeScanSubmitRowDataImpl(pVnode, pTbData, pTSchema, minKey, maxKey);
-  if (pTSchema != pCache->pTSchema) {
+  if (pTSchema != pCache->pFull && pTSchema != pCache->pUser) {
     taosMemoryFree(pTSchema);  // built from the create request, not owned by the cache
   }
   return code;
 }
 
-static int32_t vnodeScanSubmitReq(SVnode *pVnode, int64_t version, SSubmitReq2 *pRequest, SSubmitRsp2 *pResponse) {
+static int32_t vnodeScanSubmitReq(SVnode *pVnode, int64_t version, SSubmitReq2 *pRequest, SSubmitRsp2 *pResponse,
+                                  SSubmitSchemaCache *pSchemaCache) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t numTbData = taosArrayGetSize(pRequest->aSubmitTbData);
 
   TSKEY now = taosGetTimestamp(pVnode->config.tsdbCfg.precision);
   TSKEY minKey = now - tsTickPerMin[pVnode->config.tsdbCfg.precision] * pVnode->config.tsdbCfg.keep2;
   TSKEY maxKey = tsMaxKeyByPrecision[pVnode->config.tsdbCfg.precision];
-  SSubmitSchemaCache schemaCache = {0};
   for (int32_t i = 0; i < numTbData; i++) {
     SSubmitTbData *pTbData = taosArrayGet(pRequest->aSubmitTbData, i);
 
@@ -4042,7 +4801,7 @@ static int32_t vnodeScanSubmitReq(SVnode *pVnode, int64_t version, SSubmitReq2 *
         goto _exit;
       }
     } else {
-      code = vnodeScanSubmitRowData(pVnode, pTbData, &schemaCache, minKey, maxKey);
+      code = vnodeScanSubmitRowData(pVnode, pTbData, pSchemaCache, minKey, maxKey);
       if (code) {
         vError("vgId:%d, %s failed at %s:%d since %s, version:%" PRId64 " uid:%" PRId64, TD_VID(pVnode), __func__,
                __FILE__, __LINE__, tstrerror(code), version, pTbData->uid);
@@ -4052,7 +4811,6 @@ static int32_t vnodeScanSubmitReq(SVnode *pVnode, int64_t version, SSubmitReq2 *
   }
 
 _exit:
-  vnodeSubmitSchemaCacheClear(&schemaCache);
   return code;
 }
 
@@ -4418,6 +5176,7 @@ static int32_t vnodeSaveOneAuditRecord(SVnode *pVnode, int64_t ver, SJson *pJson
   SAuditRecord record = {0};
   SSubmitReq2 *pSubmitReq = NULL;
   SSubmitRsp2 *pSubmitRsp = &(SSubmitRsp2){0};
+  SSubmitSchemaCache schemaCache = {0};
 
   TAOS_CHECK_GOTO(vnodeDecodeAuditRecord(pJson, &record), &lino, _exit);
 
@@ -4443,7 +5202,7 @@ static int32_t vnodeSaveOneAuditRecord(SVnode *pVnode, int64_t ver, SJson *pJson
   }
 
   vTrace("vgId:%d, going to data write", TD_VID(pVnode));
-  code = vnodeHandleDataWrite(pVnode, ver, pSubmitReq, pSubmitRsp);
+  code = vnodeHandleDataWrite(pVnode, ver, pSubmitReq, pSubmitRsp, &schemaCache);
   if (code) {
     vError("vgId:%d, %s failed at %s:%d since %s, version:%" PRId64, TD_VID(pVnode), __func__, __FILE__, __LINE__,
            tstrerror(code), ver);
@@ -4483,6 +5242,7 @@ _exit:
   }
 
   // clear
+  vnodeSubmitSchemaCacheClear(&schemaCache);
   if (pSubmitReq != NULL) {
     tDestroySubmitReq(pSubmitReq, TSDB_MSG_FLG_ENCODE);
     taosMemoryFree(pSubmitReq);
@@ -4591,6 +5351,7 @@ static int32_t vnodeProcessSubmitReq(SVnode *pVnode, int64_t ver, void *pReq, in
 
   SSubmitReq2 *pSubmitReq = &(SSubmitReq2){0};
   SSubmitRsp2 *pSubmitRsp = &(SSubmitRsp2){0};
+  SSubmitSchemaCache schemaCache = {0};  // shared by the scan and the write phase
   int32_t      ret;
   SEncoder     ec = {0};
 
@@ -4634,7 +5395,7 @@ static int32_t vnodeProcessSubmitReq(SVnode *pVnode, int64_t ver, void *pReq, in
   }
 
   // Scan the request
-  code = vnodeScanSubmitReq(pVnode, ver, pSubmitReq, pSubmitRsp);
+  code = vnodeScanSubmitReq(pVnode, ver, pSubmitReq, pSubmitRsp, &schemaCache);
   if (code) {
     vError("vgId:%d, %s failed at %s:%d since %s, version:%" PRId64, TD_VID(pVnode), __func__, __FILE__, __LINE__,
            tstrerror(code), ver);
@@ -4653,7 +5414,7 @@ static int32_t vnodeProcessSubmitReq(SVnode *pVnode, int64_t ver, void *pReq, in
   }
 
   // Handle data write
-  code = vnodeHandleDataWrite(pVnode, ver, pSubmitReq, pSubmitRsp);
+  code = vnodeHandleDataWrite(pVnode, ver, pSubmitReq, pSubmitRsp, &schemaCache);
   if (code) {
     vError("vgId:%d, %s failed at %s:%d since %s, version:%" PRId64, TD_VID(pVnode), __func__, __FILE__, __LINE__,
            tstrerror(code), ver);
@@ -4700,6 +5461,7 @@ _exit:
   }
 
   // clear
+  vnodeSubmitSchemaCacheClear(&schemaCache);
   tDestroySubmitReq(pSubmitReq, 0 == msgVersion ? TSDB_MSG_FLG_CMPT : TSDB_MSG_FLG_DECODE);
   tDestroySSubmitRsp2(pSubmitRsp, TSDB_MSG_FLG_ENCODE);
 

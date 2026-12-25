@@ -17,6 +17,7 @@
 
 #include "executor.h"
 #include "streamInt.h"
+#include "streamNotifySubmit.h"
 #include "tconv.h"
 #include "tmisce.h"
 #include "tref.h"
@@ -195,6 +196,106 @@ static int32_t smInstallSnodeReader(SStreamReaderTask* reader, const SStmTaskDep
   return code;
 }
 
+// The deploy record carries the identity mnode assigned once at create time; the sink needs it in the
+// shape the inserter and the submit encoder share. Everything is copied, so the task never points
+// back into a decoded message that is freed with the heartbeat.
+static void smNotifyTargetFromDeploy(const SStreamNotifyPersistTarget* pSrc, SStreamNotifyTarget* pTarget) {
+  memset(pTarget, 0, sizeof(*pTarget));
+  if (pSrc->config.dbFName != NULL) {
+    tstrncpy(pTarget->notifyDbFName, pSrc->config.dbFName, sizeof(pTarget->notifyDbFName));
+  }
+  pTarget->notifyDbUid = pSrc->dbUid;
+  pTarget->stbUid = pSrc->stbUid;
+  pTarget->ctbUid = pSrc->ctbUid;
+  tstrncpy(pTarget->ctbName, pSrc->ctbName, sizeof(pTarget->ctbName));
+  pTarget->schemaVer = pSrc->schemaVersion;
+  pTarget->vgId = pSrc->vgId;
+}
+
+int32_t smOpenTaskNotifyPersist(SStreamTask* pTask, const SStreamNotifyPersistTarget* pTarget,
+                                const char* streamName) {
+  if (pTask == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pTarget == NULL || pTarget->config.enabled == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SStreamNotifyTarget target = {0};
+  smNotifyTargetFromDeploy(pTarget, &target);
+
+  void*   pSubmit = NULL;
+  int32_t code = streamNotifySubmitOpen(&target, pTarget->pSchema, &pSubmit);
+  if (code != TSDB_CODE_SUCCESS) {
+    stError("stream:%s task:%" PRId64 " failed to open the notify sink, error:%s", streamName, pTask->taskId,
+            tstrerror(code));
+    return code;
+  }
+
+  SStreamNotifyPersistOpenParam param = {0};
+  param.target = target;
+  param.streamId = pTask->streamId;
+  param.taskId = pTask->taskId;
+  if (streamName != NULL) {
+    tstrncpy(param.streamName, streamNotifyNameWithoutAccount(streamName), sizeof(param.streamName));
+  }
+  param.submitFp = streamNotifySubmitUnit;
+  param.submitParam = pSubmit;
+  if (pTask->type == STREAM_RUNNER_TASK) {
+    param.confirmRowsFp = streamRecordNotifyRunnerOutput;
+    param.confirmRowsParam = pTask;
+  }
+
+  code = streamNotifyPersistOpen(&param, &pTask->persistNotify);
+  if (code != TSDB_CODE_SUCCESS) {
+    stError("stream:%s task:%" PRId64 " failed to open the notify persistence, error:%s", streamName,
+            pTask->taskId, tstrerror(code));
+    streamNotifySubmitClose(&pSubmit);
+    return code;
+  }
+
+  pTask->notifySubmit = pSubmit;
+  stDebug("stream:%s task:%" PRId64 " opened the notify sink to ctb:%" PRIu64 " in vg:%d", streamName,
+           pTask->taskId, target.ctbUid, target.vgId);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t smCloseTaskNotifyPersist(SStreamTask* pTask, bool dropCommitted) {
+  if (pTask == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pTask->persistNotify != NULL) {
+    int32_t code = streamNotifyPersistClose(&pTask->persistNotify, dropCommitted);
+    if (code != TSDB_CODE_SUCCESS) {
+      // The submit handle is shared by every in-flight round, so it must outlive the context.
+      ST_TASK_WLOG("failed to close notify persistence for task:%" PRIx64 ", error:%s", pTask->taskId,
+                   tstrerror(code));
+      return code;
+    }
+  }
+  streamNotifySubmitClose(&pTask->notifySubmit);
+  return TSDB_CODE_SUCCESS;
+}
+
+static void smNoopTaskUndeployCb(void* param) { (void)param; }
+
+static void smDestroyUnpublishedTask(SStreamTask* pTask) {
+  if (pTask == NULL) return;
+
+  pTask->undeployMsg = (SStreamUndeployTaskMsg){.doCheckpoint = false, .doCleanup = false};
+  pTask->undeployCb = smNoopTaskUndeployCb;
+  switch (pTask->type) {
+    case STREAM_TRIGGER_TASK:
+      (void)stTriggerTaskUndeploy((SStreamTriggerTask**)&pTask, true);
+      break;
+    case STREAM_RUNNER_TASK:
+      (void)stRunnerTaskUndeploy((SStreamRunnerTask**)&pTask, true);
+      break;
+    default:
+      break;
+  }
+}
+
 static void smRetireTriggerTasks(SStreamInfo* stream, int64_t streamId, bool keepFrozen);
 
 static int32_t smAddTasksToStreamMap(SStmStreamDeploy* pDeploy, SStreamInfo* pStream, const bool* claims,
@@ -281,41 +382,40 @@ static int32_t smAddTasksToStreamMap(SStmStreamDeploy* pDeploy, SStreamInfo* pSt
     pTask->task = *pSrc;
     pTask->task.charsetCxt = taosConvInit(pTask->task.charset[0] ? pTask->task.charset : taosConvCharset(NULL));
 
-    code = taosHashPut(gStreamMgmt.taskMap, &pSrc->streamId, sizeof(pSrc->streamId) + sizeof(pSrc->taskId), &pTask, POINTER_BYTES);
-    if (code) {
-      ST_TASK_ELOG("trigger task fail to add to taskMap, error:%s", tstrerror(code));
-      taosMemoryFree(tdListPopHead(pStream->triggerList));
-      TAOS_CHECK_EXIT(code);
-    }
-
-    code = streamAcquireTask(pSrc->streamId, pSrc->taskId, (SStreamTask**)&pTask, &taskAddr);
-    if (code) {
-      ST_TASK_ELOG("trigger task no longer exists, error:%s", tstrerror(code));
-      TAOS_CHECK_EXIT(code);
-    }
-
     code = stTriggerTaskDeploy(pTask, &pDeploy->triggerTask->msg.trigger);
     if (!code) atomic_store_64(&pStream->triggerTaskId, pSrc->taskId);
     if (code) {
       ST_TASK_ELOG("trigger task fail to deploy, error:%s", tstrerror(code));
       if (code == TSDB_CODE_STREAM_TIMEZONE_LOAD_FAILED) {
-        (void)atomic_add_fetch_32(&pStream->taskNum, 1);
-        streamReleaseTask(taskAddr);
-        taskAddr = NULL;
         code = TSDB_CODE_SUCCESS;
       } else {
-        TAOS_UNUSED(
-            taosHashRemove(gStreamMgmt.taskMap, &pSrc->streamId, sizeof(pSrc->streamId) + sizeof(pSrc->taskId)));
-        streamReleaseTask(taskAddr);
+        smDestroyUnpublishedTask((SStreamTask*)pTask);
         taosMemoryFree(tdListPopHead(pStream->triggerList));
         TAOS_CHECK_EXIT(code);
       }
     } else {
       ST_TASK_DLOG("trigger task deploy succeed, tidx:%d flags:%" PRId64, pSrc->taskIdx, pTask->task.flags);
-
-      (void)atomic_add_fetch_32(&pStream->taskNum, 1);
-      streamReleaseTask(taskAddr);
     }
+
+    code = smOpenTaskNotifyPersist(&pTask->task, pDeploy->triggerTask->pNotifyTarget,
+                                   pDeploy->triggerTask->msg.trigger.streamName);
+    if (code != TSDB_CODE_SUCCESS) {
+      ST_TASK_ELOG("trigger task fail to open the notify sink, error:%s", tstrerror(code));
+      smDestroyUnpublishedTask((SStreamTask*)pTask);
+      taosMemoryFree(tdListPopHead(pStream->triggerList));
+      TAOS_CHECK_EXIT(code);
+    }
+
+    code = taosHashPut(gStreamMgmt.taskMap, &pSrc->streamId, sizeof(pSrc->streamId) + sizeof(pSrc->taskId), &pTask,
+                       POINTER_BYTES);
+    if (code) {
+      ST_TASK_ELOG("trigger task fail to add to taskMap, error:%s", tstrerror(code));
+      smDestroyUnpublishedTask((SStreamTask*)pTask);
+      taosMemoryFree(tdListPopHead(pStream->triggerList));
+      TAOS_CHECK_EXIT(code);
+    }
+
+    (void)atomic_add_fetch_32(&pStream->taskNum, 1);
   }
 
   if (pDeploy->runnerTasks) {
@@ -333,31 +433,34 @@ static int32_t smAddTasksToStreamMap(SStmStreamDeploy* pDeploy, SStreamInfo* pSt
       pTask->task = pRunner->task;
       pTask->task.charsetCxt = taosConvInit(pTask->task.charset[0] ? pTask->task.charset : taosConvCharset(NULL));
 
-      code = taosHashPut(gStreamMgmt.taskMap, &pTask->task.streamId, sizeof(pTask->task.streamId) + sizeof(pTask->task.taskId), &pTask, POINTER_BYTES);
+      code = stRunnerTaskDeploy(pTask, &pRunner->msg.runner);
       if (code) {
-        ST_TASK_ELOG("runner task fail to add to taskMap, error:%s", tstrerror(code));
+        ST_TASK_ELOG("runner task fail to deploy, error:%s", tstrerror(code));
+        smDestroyUnpublishedTask((SStreamTask*)pTask);
+        taosMemoryFree(tdListPopTail(pStream->runnerList));
+        continue;
+      }
+      
+      ST_TASK_DLOG("runner task deploy succeed, tidx:%d", pTask->task.taskIdx);
+
+      code = smOpenTaskNotifyPersist(&pTask->task, pRunner->pNotifyTarget, pRunner->msg.runner.streamName);
+      if (code != TSDB_CODE_SUCCESS) {
+        ST_TASK_ELOG("runner task fail to open the notify sink, error:%s", tstrerror(code));
+        smDestroyUnpublishedTask((SStreamTask*)pTask);
         taosMemoryFree(tdListPopTail(pStream->runnerList));
         continue;
       }
 
-      code = streamAcquireTask(pTask->task.streamId, pTask->task.taskId, (SStreamTask**)&pTask, &taskAddr);
+      code = taosHashPut(gStreamMgmt.taskMap, &pTask->task.streamId,
+                         sizeof(pTask->task.streamId) + sizeof(pTask->task.taskId), &pTask, POINTER_BYTES);
       if (code) {
-        ST_TASK_ELOG("runner task no longer exists, error:%s", tstrerror(code));
-        continue;
-      }
-      
-      code = stRunnerTaskDeploy(pTask, &pRunner->msg.runner);
-      if (code) {
-        ST_TASK_ELOG("runner task fail to deploy, error:%s", tstrerror(code));
-        TAOS_UNUSED(taosHashRemove(gStreamMgmt.taskMap, &pTask->task.streamId, sizeof(pTask->task.streamId) + sizeof(pTask->task.taskId)));
-        streamReleaseTask(taskAddr);
+        ST_TASK_ELOG("runner task fail to add to taskMap, error:%s", tstrerror(code));
+        smDestroyUnpublishedTask((SStreamTask*)pTask);
         taosMemoryFree(tdListPopTail(pStream->runnerList));
         continue;
       }
-      
-      ST_TASK_DLOG("runner task deploy succeed, tidx:%d", pTask->task.taskIdx);      
+
       (void)atomic_add_fetch_32(&pStream->taskNum, 1);
-      streamReleaseTask(taskAddr);
     }
   }  
 
@@ -701,14 +804,60 @@ static int32_t smUndeployTaskImpl(SStreamTaskUndeploy* pUndeploy, bool rmFromVg,
   SStreamTask task = **ppTask;
   pTask= &task;
 
+  (*ppTask)->undeployMsg = pUndeploy->undeployMsg;
+  (*ppTask)->undeployCb = smRemoveTaskCb;
+
+  bool entryLockHeld = false;
+  if (pTask->type == STREAM_RUNNER_TASK) {
+    if (taosRTryLockLatch(&(*ppTask)->entryLock) != TSDB_CODE_SUCCESS) {
+      taosHashRelease(gStreamMgmt.taskMap, ppTask);
+      return TSDB_CODE_STREAM_TASK_NOT_EXIST;
+    }
+    (void)taosWTryForceLockLatch(&(*ppTask)->entryLock);
+    code = taosHashRemove(gStreamMgmt.taskMap, key, sizeof(key));
+    stRunnerKillAllExecs((SStreamRunnerTask*)*ppTask);
+    ST_TASK_DLOG("runner undeploy requested, tidx:%d, remove code:%s", pTask->taskIdx, tstrerror(code));
+    SRWLatch remaining = taosRUnLockLatch_r(&(*ppTask)->entryLock);
+    if (taosIsOnlyWLocked(&remaining)) {
+      int32_t undeployCode = stRunnerTaskUndeploy((SStreamRunnerTask**)ppTask, true);
+      if (code == TSDB_CODE_SUCCESS) code = undeployCode;
+    }
+    return code;
+  } else if (pTask->type == STREAM_TRIGGER_TASK) {
+    if (taosWTryForceLockLatch(&(*ppTask)->entryLock)) {
+      code = taosHashRemove(gStreamMgmt.taskMap, key, sizeof(key));
+      if (code) {
+        ST_TASK_WLOG("task remove from taskMap failed while work is active, error:%s, tidx:%d", tstrerror(code),
+                     pTask->taskIdx);
+      }
+      ST_TASK_DLOG("defer undeploy until task work exits, tidx:%d", pTask->taskIdx);
+      return code;
+    }
+    entryLockHeld = true;
+  }
+
+  if (pTask->type == STREAM_TRIGGER_TASK) {
+    code = stTriggerTaskCloseNotifyPersist((SStreamTriggerTask*)*ppTask, pUndeploy->undeployMsg.doCleanup);
+  } else {
+    code = smCloseTaskNotifyPersist(*ppTask, pUndeploy->undeployMsg.doCleanup);
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    // Keep the task reachable so a later heartbeat can retry after its producers exit.
+    atomic_store_8(&(*ppTask)->deployed, 0);
+    if (entryLockHeld) {
+      taosWUnLockLatch(&(*ppTask)->entryLock);
+    }
+    taosHashRelease(gStreamMgmt.taskMap, ppTask);
+    ST_TASK_ELOG("task remains deployed because notify persistence did not close, error:%s, tidx:%d",
+                 tstrerror(code), pTask->taskIdx);
+    return code;
+  }
+
   code = taosHashRemove(gStreamMgmt.taskMap, key, sizeof(key));
   if (code) {
     ST_TASK_WLOG("task remove from taskMap failed, error:%s, tidx:%d", tstrerror(code), pTask->taskIdx);
   }
 
-  (*ppTask)->undeployMsg = pUndeploy->undeployMsg;
-  (*ppTask)->undeployCb = smRemoveTaskCb;
-  
   switch (pTask->type) {
     case STREAM_READER_TASK:
       if (rmFromVg && !((SStreamReaderTask*)*ppTask)->snodeOwned) {
@@ -717,10 +866,10 @@ static int32_t smUndeployTaskImpl(SStreamTaskUndeploy* pUndeploy, bool rmFromVg,
       code = stReaderTaskUndeploy((SStreamReaderTask**)ppTask, false);
       break;
     case STREAM_TRIGGER_TASK:
-      code = stTriggerTaskUndeploy((SStreamTriggerTask**)ppTask, false);
+      code = stTriggerTaskUndeploy((SStreamTriggerTask**)ppTask, entryLockHeld);
       break;
     case STREAM_RUNNER_TASK:
-      code = stRunnerTaskUndeploy((SStreamRunnerTask**)ppTask, false);
+      code = stRunnerTaskUndeploy((SStreamRunnerTask**)ppTask, entryLockHeld);
       break;
     default:
       code = TSDB_CODE_STREAM_INTERNAL_ERROR;

@@ -50,6 +50,7 @@ PAR_DUPLICATED_COLUMN = 0x8000263C
 PAR_INVALID_COLUMNS_NUM = 0x8000263F
 PAR_PERMISSION_DENIED = 0x80002644
 PAR_NOT_ALLOWED_FUNC = 0x8000264F
+PAR_INVALID_REF_COLUMN_TYPE = 0x8000268F
 
 
 def ts(offset):
@@ -2407,8 +2408,9 @@ class TestTimeAlignPhase2:
     def test_cross_precision_boundary_buckets(self):
         """Preserve partial timestamp buckets when pushing TIME_ALIGN ranges.
 
-        1. Compare native sources and virtual normal and super tables at ms, us and ns.
-        2. Check a sub-millisecond source row and an ordinary unaligned upper bound.
+        1. Reject finer sources for virtual normal and child tables.
+        2. Check a sub-millisecond row and an unaligned upper bound for
+           supported references across ms, us and ns.
 
         Catalog:
             - VirtualTable
@@ -2438,9 +2440,24 @@ class TestTimeAlignPhase2:
                     if src == dst:
                         continue
                     ref = f"ta_align_range_{src}.src"
-                    tdSql.execute(f"create vtable vn_{src}(ts timestamp,v int from {ref}.v,h int from {ref}.h)")
-                    tdSql.execute(f"create stable vs_{src}(ts timestamp,v int,h int) tags(site int) virtual 1")
-                    tdSql.execute(f"create vtable vc_{src}(v from {ref}.v,h from {ref}.h) using vs_{src} tags(1)")
+                    normal = (
+                        f"create vtable vn_{src}(ts timestamp, "
+                        f"v int from {ref}.v, h int from {ref}.h)"
+                    )
+                    tdSql.execute(
+                        f"create stable vs_{src}(ts timestamp, v int, h int) "
+                        "tags(site int) virtual 1"
+                    )
+                    child = (
+                        f"create vtable vc_{src}(v from {ref}.v, "
+                        f"h from {ref}.h) using vs_{src} tags(1)"
+                    )
+                    if units[src] > factor:
+                        tdSql.error(normal, PAR_INVALID_REF_COLUMN_TYPE)
+                        tdSql.error(child, PAR_INVALID_REF_COLUMN_TYPE)
+                        continue
+                    tdSql.execute(normal)
+                    tdSql.execute(child)
                     bound = ts(2000) * factor + factor // 2
                     for table in (f"vn_{src}", f"vs_{src}"):
                         for method in ("v:PREV:_p;v:NEXT:_n", "v:PREV(10s):_p;v:NEXT(10s):_n"):

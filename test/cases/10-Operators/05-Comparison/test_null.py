@@ -103,5 +103,8 @@ class TestFuncScalarNull:
         #  return -1
         # endi
 
-        # TODO: MOVE IT TO NORMAL CASE
-        tdSql.error(f"select * from tb1 where not (null);")
+        # NOT NULL follows MySQL three-valued logic and evaluates to NULL,
+        # so a WHERE clause of NOT(NULL) matches no rows (no error).
+        # Previously this was a syntax error before NOT was extended to scalar exprs.
+        tdSql.query(f"select * from tb1 where not (null);")
+        tdSql.checkRows(0)

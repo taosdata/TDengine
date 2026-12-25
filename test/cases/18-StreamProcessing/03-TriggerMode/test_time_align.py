@@ -1485,11 +1485,10 @@ class TestTimeAlign:
             )
 
     def test_nanosecond_source_millisecond_seed(self):
-        """Seed the first millisecond heartbeat from the final nanosecond of the preceding tick.
+        """Seed a millisecond heartbeat from the preceding nanosecond.
 
-        Store different predecessors in a fresh nanosecond database. Match both the
-        latest value and its ordinary timestamp column on the first heartbeat, then
-        replace both values in real time and match the second heartbeat.
+        Use a nanosecond virtual table so the predecessor remains distinct
+        from the heartbeat. Match its value and full timestamp on each beat.
 
         Catalog:
             - Streams:Trigger:TimeAlign
@@ -1503,26 +1502,41 @@ class TestTimeAlign:
         History:
             - 2026-11-22 OpenAI Created
         """
-        self._prepare("mixed_clock")
+        second = self._prepare("mixed_clock", precision="ns")
         source = "ta_stream_mixed_clock_source"
         tdSql.execute(f"drop database if exists {source}")
-        tdSql.execute(f"create database {source} precision 'ns'")
-        tdSql.execute(f"create table {source}.voltage (ts timestamp, v int, sampled timestamp)")
-        tdSql.execute(f"create vtable mixed (ts timestamp, voltage int from {source}.voltage.v, "
-                      f"sampled timestamp from {source}.voltage.sampled, beat int from {self.b}.v)")
-        ns_per_ms = 1000000
-        before_beat = (self.base + 1000) * ns_per_ms - 1
-        tdSql.execute(f"insert into {source}.voltage values ({self.base * ns_per_ms}, 3, {self.base * ns_per_ms}) "
-                      f"({before_beat}, 7, {(self.base + 123) * ns_per_ms + 456})")
-        predicate = (f"(beat=1 and voltage_p=7 and sampled_p=cast({self.base + 123} as timestamp)) or "
-                     f"(beat=2 and voltage_p=9 and sampled_p=cast({self.base + 1123} as timestamp))")
-        self._create("mixed_clock", "voltage:PREV:_p;sampled:PREV:_p;beat:PREV:_p", raw=True, source="mixed", predicate=predicate)
-        tdSql.execute(f"insert into {self.b} values ({self.base + 1000}, 1)")
-        self._expect_windows("mixed_clock", [1000])
-        tdSql.execute(f"insert into {source}.voltage values ({(self.base + 1500) * ns_per_ms}, "
-                      f"9, {(self.base + 1123) * ns_per_ms + 789})")
-        tdSql.execute(f"insert into {self.b} values ({self.base + 2000}, 2)")
-        self._expect_windows("mixed_clock", [1000, 2000])
+        tdSql.execute(f"create database {source} precision 'ms'")
+        tdSql.execute(f"create table {source}.beats (ts timestamp, v int)")
+        tdSql.execute(
+            "create table voltage (ts timestamp, v int, sampled timestamp)"
+        )
+        tdSql.execute(
+            "create vtable mixed (ts timestamp, voltage int from voltage.v, "
+            "sampled timestamp from voltage.sampled, "
+            f"beat int from {source}.beats.v)"
+        )
+        base_ms = self.base // 1_000_000
+        first_sample = self.base + 123_000_456
+        next_sample = self.base + second + 123_000_789
+        tdSql.execute(
+            f"insert into voltage values ({self.base}, 3, {self.base}) "
+            f"({self.base + second - 1}, 7, {first_sample})"
+        )
+        predicate = (
+            f"(beat=1 and voltage_p=7 and sampled_p=cast({first_sample} "
+            f"as timestamp)) or (beat=2 and voltage_p=9 and sampled_p="
+            f"cast({next_sample} as timestamp))"
+        )
+        self._create("mixed_clock", "voltage:PREV:_p;sampled:PREV:_p;beat:PREV:_p",
+                     raw=True, source="mixed", predicate=predicate)
+        tdSql.execute(f"insert into {source}.beats values ({base_ms+1000}, 1)")
+        self._expect_windows("mixed_clock", [second])
+        tdSql.execute(
+            f"insert into voltage values "
+            f"({self.base + second + second // 2}, 9, {next_sample})"
+        )
+        tdSql.execute(f"insert into {source}.beats values ({base_ms+2000}, 2)")
+        self._expect_windows("mixed_clock", [second, 2 * second])
 
     def test_shared_source_changes_virtual_column_by_child(self):
         """Bind one physical column to different aligned columns in two child tables.

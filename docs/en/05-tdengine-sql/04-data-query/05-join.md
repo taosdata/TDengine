@@ -14,6 +14,8 @@ Join conditions specify which rows from the two inputs can match. Joins that mat
 
 Use explicit `CROSS JOIN` or comma syntax for an unconditional join; both return the Cartesian product of the two inputs. `ASOF JOIN` is the exception that allows `ON` to be omitted: without it, the default time-matching condition is used. Write `ON` to specify another supported time-matching condition or grouping conditions.
 
+The two inputs to a JOIN can use different timestamp precisions (milliseconds, microseconds, or nanoseconds). Timestamp equality keys, ASOF time matching, and WINDOW matching use the instants represented by the timestamp values.
+
 JOIN conditions must be evaluable as Boolean expressions. Whole `JSON` values, `BLOB`, and `MEDIUMBLOB` cannot be used as equality match keys. Aggregate and window functions cannot be written directly in `ON`, but columns computed by a subquery can participate in a join.
 
 A table function result (a `TABLE(...)` source in the `FROM` clause) can be used as one side of a JOIN. Its row set and output columns follow the rules in [Table Functions](./03-function.md#table-functions).
@@ -675,10 +677,10 @@ as inputs, see [Mixed Nested Joins](#mixed-nested-joins).
   Right Window Join uses the right time reference to construct the window.
   Both boundaries are inclusive. The time units following the numbers can be
   `b` (nanoseconds), `u` (microseconds), `a` (milliseconds), `s` (seconds), `m`
-  (minutes), `h` (hours), `d` (days), `w` (weeks), does not support natural
-  months (`n`), natural years (`y`), and the smallest supported time unit is the
-  database precision, the precision of the databases of the left and right
-  tables must be consistent.
+  (minutes), `h` (hours), `d` (days), and `w` (weeks). Calendar months (`n`)
+  and years (`y`) are unsupported. The two time references can have different
+  precisions. Matching uses the finer precision, which also determines the
+  smallest unit allowed in `WINDOW_OFFSET`.
 - `JLIMIT` optionally specifies the maximum number of matching rows in each
   window. By default, all matching rows are used. The range is `[0, 1024]`;
   `JLIMIT 0` returns an empty result. If the input being matched has fewer than
