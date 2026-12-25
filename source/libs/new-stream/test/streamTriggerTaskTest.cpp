@@ -16955,6 +16955,17 @@ static void* failNestedHistoryPointerArrayPush(SArray* pArray, const void* pData
   return pValue;
 }
 
+static void* failHistoryCalcParamPush(SArray* array, const void* data, int32_t count) {
+  if (array != nullptr && array->elemSize == sizeof(SSTriggerCalcParam)) {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  gNestedHistoryPointerArrayStub->reset(taosArrayAddBatch);
+  void* value = taosArrayAddBatch(array, data, count);
+  gNestedHistoryPointerArrayStub->set(taosArrayAddBatch, failHistoryCalcParamPush);
+  return value;
+}
+
 static Stub*  gRealtimeMaterializationHashStub = nullptr;
 static size_t gRealtimeMaterializationHashCapacity = 0;
 
@@ -22315,6 +22326,41 @@ TEST(StreamHistoryMetadataValidation, FillHistoryOnlyPagesFullReaders) {
                                               Harness::kOriginalReaderTaskA));
 }
 
+TEST(StreamHistoryMetadataValidation, IndexedFillHistoryContinuesFullReaderBeforeOtherReplies) {
+  using Harness = NestedHistoryHarness;
+  Harness harness;
+  ASSERT_TRUE(harness.deployVirtual(Harness::kScanStart + Harness::kHistoryStep, false, true, false));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.driveVirtualDiscovery());
+  auto* task = harness.task();
+  task->addOptions &= ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+  task->triggerType = STREAM_TRIGGER_SLIDING;
+  task->interval.interval = 10;
+  task->interval.sliding = 10;
+  task->interval.intervalUnit = 'a';
+  task->interval.slidingUnit = 'a';
+  task->ignoreNoDataTrigger = true;
+  task->partitionByTbname = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startHistoryRequest());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualFirstTs());
+  const auto* context = harness.historyContext();
+  ASSERT_NE(nullptr, context);
+  const int32_t pendingReaders = context->curReaderIdx;
+  ASSERT_GT(pendingReaders, 1);
+
+  std::vector<NestedHistoryMetaRow> page;
+  page.reserve(STREAM_RETURN_ROWS_NUM);
+  for (int32_t row = 0; row < STREAM_RETURN_ROWS_NUM; ++row) {
+    page.emplace_back(Harness::kScanStart, Harness::kScanStart, Harness::kPhysicalUidA + row, 1);
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMetaForReader(Harness::kOriginalReaderTaskA, page));
+  EXPECT_EQ(pendingReaders, context->curReaderIdx);
+  ASSERT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_TSDB_META_NEXT, Harness::kHistorySession,
+                                              Harness::kOriginalReaderTaskA));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondVirtualMetaNextForReader(Harness::kOriginalReaderTaskA, {}));
+  EXPECT_EQ(pendingReaders - 1, context->curReaderIdx);
+  EXPECT_EQ(0, harness.calcAttemptCount());
+}
+
 TEST(StreamHistoryMetadataValidation, PresenceBudgetKeepsMetadataAndPagination) {
   using Harness = NestedHistoryHarness;
   Harness harness;
@@ -23224,7 +23270,7 @@ TEST_F(StreamHistoryBatchTest, RejectsTruncatedTriggerDataFrames) {
   }
 }
 
-TEST_F(StreamHistoryBatchTest, OrdinaryHistoryAllocationFailureIsFatalWithoutHeapRestore) {
+TEST_F(StreamHistoryBatchTest, OrdinaryHistoryCalcAllocationFailureReleasesRequest) {
   NestedHistoryHarness harness;
   ASSERT_TRUE(harness.deploy(NestedHistoryPlan::SessionUnitCount, 0,
                              NestedHistoryHarness::kScanStart + NestedHistoryHarness::kHistoryStep, false, 0, true,
@@ -23239,21 +23285,23 @@ TEST_F(StreamHistoryBatchTest, OrdinaryHistoryAllocationFailureIsFatalWithoutHea
 
   Stub arrayStub;
   gNestedHistoryPointerArrayStub = &arrayStub;
-  gNestedHistoryFailPointerArrayPush = 2;
-  arrayStub.set(taosArrayAddBatch, failNestedHistoryPointerArrayPush);
+  arrayStub.set(taosArrayAddBatch, failHistoryCalcParamPush);
   const int32_t code = harness.respondTriggerGroups({NestedHistoryHarness::kGid, NestedHistoryHarness::kGid + 1});
   arrayStub.reset(taosArrayAddBatch);
-  gNestedHistoryFailPointerArrayPush = 0;
   gNestedHistoryPointerArrayStub = nullptr;
 
   EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, code);
-  EXPECT_EQ(0U, heapSize(harness.historyContext()->pMaxDelayHeap));
+  EXPECT_EQ(0, harness.calcAttemptCount());
   EXPECT_EQ(nullptr, harness.historyContext()->pCalcReq);
+  EXPECT_EQ(1U, heapSize(harness.historyContext()->pMaxDelayHeap));
+  size_t pending = 0;
   for (int64_t gid : {NestedHistoryHarness::kGid, NestedHistoryHarness::kGid + 1}) {
     const SSTriggerHistoryGroup* pGroup = harness.historyGroup(gid);
     ASSERT_NE(nullptr, pGroup);
-    EXPECT_FALSE(pGroup->inMaxDelayHeap);
+    EXPECT_EQ(pGroup->pPendingCalcParams.neles > 0, pGroup->inMaxDelayHeap);
+    pending += pGroup->pPendingCalcParams.neles;
   }
+  EXPECT_EQ(1U, pending);
 }
 
 TEST_F(StreamHistoryBatchTest, OrdinaryHistoryTbnameCarriesExactMembership) {

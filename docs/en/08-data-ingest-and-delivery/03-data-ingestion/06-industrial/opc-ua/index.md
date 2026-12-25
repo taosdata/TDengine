@@ -17,6 +17,12 @@ This page ingests ordinary Point values. For notifications such as alarms and st
 
 :::
 
+:::warning
+
+A single OPC UA collection task must not exceed 2000 Points. If the number of Points to collect exceeds 2000, split the task.
+
+:::
+
 ## 1. Prepare one controllable Point {#prepare-one-controllable-point}
 
 Confirm each item below before starting. The actual collection host is the taosX host or selected taosX-Agent host; the browser host does not necessarily perform reads.
