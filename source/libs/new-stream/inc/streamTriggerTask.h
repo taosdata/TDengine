@@ -1274,6 +1274,17 @@ typedef struct SSTriggerHistoryContext {
   SSHashObj *pReaderTsdbProgress;  // SSHashObj<vgId, SSTriggerTsdbProgress>
   int32_t    curReaderIdx;
   size_t     historyPresencePageBytes;
+  size_t     historyPresenceMemoryLimit;
+  size_t     historyPresenceAllocMisses;
+  size_t     historyPresenceReaderFetches;
+  TSKEY      historyCommonEnd;
+  bool       historyCommonExecution;
+  bool       historyMetadataPrefetched;
+  STimeWindow historyPrefetchRange;
+  int64_t    historyPrefetchStartUs;
+  int64_t    historyMetaStartUs;
+  int64_t    historyMetaReadyUs;
+  int64_t    historyFirstDispatchUs;
   int32_t    recalcBoundsReplies;
   SArray    *recalcEnds;
 

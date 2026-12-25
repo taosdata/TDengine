@@ -6961,6 +6961,7 @@ enum {
   STREAM_PULL_FLAG_WINDOW_PRESENCE = 2,
   STREAM_PULL_FLAG_RECALC_BOUNDS = 4,
   STREAM_PULL_FLAG_RESTART_REPLAY = 8,
+  STREAM_PULL_FLAG_BATCH_PRESENCE_PAGES = 16,
 };
 
 int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTriggerPullRequest* pReq) {
@@ -7346,9 +7347,10 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
   tEndEncode(&encoder);
   if (pReq->type != STRIGGER_PULL_TIME_ALIGN_BOUND) {
     uint8_t flags = STREAM_PULL_FLAG_TASK_NOT_READY;
-    if ((pReq->type == STRIGGER_PULL_TSDB_META || pReq->type == STRIGGER_PULL_TSDB_META_NEXT) &&
-        ((const SSTriggerTsdbMetaRequest*)pReq)->withWindowPresence) {
-      flags |= STREAM_PULL_FLAG_WINDOW_PRESENCE;
+    if (pReq->type == STRIGGER_PULL_TSDB_META || pReq->type == STRIGGER_PULL_TSDB_META_NEXT) {
+      const SSTriggerTsdbMetaRequest* meta = (const SSTriggerTsdbMetaRequest*)pReq;
+      if (meta->withWindowPresence) flags |= STREAM_PULL_FLAG_WINDOW_PRESENCE;
+      if (meta->batchPresencePages) flags |= STREAM_PULL_FLAG_BATCH_PRESENCE_PAGES;
     }
     if (pReq->type == STRIGGER_PULL_FIRST_TS && ((const SSTriggerFirstTsRequest*)pReq)->withRecalcBounds) {
       flags |= STREAM_PULL_FLAG_RECALC_BOUNDS;
@@ -7991,6 +7993,7 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
     pBase->supportsTaskNotReady = (flags & STREAM_PULL_FLAG_TASK_NOT_READY) != 0;
     if (type == STRIGGER_PULL_TSDB_META || type == STRIGGER_PULL_TSDB_META_NEXT) {
       pReq->tsdbMetaReq.withWindowPresence = (flags & STREAM_PULL_FLAG_WINDOW_PRESENCE) != 0;
+      pReq->tsdbMetaReq.batchPresencePages = (flags & STREAM_PULL_FLAG_BATCH_PRESENCE_PAGES) != 0;
     }
     if (type == STRIGGER_PULL_FIRST_TS && (flags & STREAM_PULL_FLAG_RECALC_BOUNDS)) {
       SSTriggerFirstTsRequest* first = &pReq->firstTsReq;

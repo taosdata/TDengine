@@ -26,6 +26,8 @@
 extern "C" {
 #endif
 
+#define SNODE_HISTORY_RUNNER_QUEUES 16
+
 typedef struct SSnodeMgmt {
   SDnodeData         *pData;
   SSnode             *pSnode;
@@ -33,6 +35,7 @@ typedef struct SSnodeMgmt {
   const char         *path;
   const char         *name;
   SSingleWorker       runnerWorker;
+  STaosQueue         *historyRunnerQueues[SNODE_HISTORY_RUNNER_QUEUES];
   SSingleWorker       reloadWorker;
   SSingleWorker       reloadStatusWorker;
   SSingleWorker       checkpointWorker;
