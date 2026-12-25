@@ -44,6 +44,7 @@ typedef struct SSTriggerWalMeta {
 
 typedef struct SSTriggerPresence {
   int32_t refs;
+  int32_t bytes;
   TSKEY   times[];
 } SSTriggerPresence;
 
