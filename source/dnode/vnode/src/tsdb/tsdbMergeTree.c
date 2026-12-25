@@ -28,13 +28,13 @@ typedef struct SSttStatisCacheKey {
   int64_t suid;
   int32_t vgId;
   int32_t fid;
+  int64_t lastEdit;
 } SSttStatisCacheKey;
 
 typedef struct SSttStatisCacheValue {
-  int64_t commitTs;          // snapshot of fset->lastEdit at write time (P0 version check)
-  int32_t numOfLevels;       // snapshot of the number of stt levels at write time (P1 layout check)
-  SArray *pFileCntPerLvl;    // SArray<int32_t>: file count per level at write time (P1 layout check)
-  SArray *pLevel;  // SArray<SArray<SSttTableRowsInfo>>
+  int32_t numOfLevels;
+  SArray *pFileCntPerLvl;  // SArray<int32_t>
+  SArray *pLevel;          // SArray<SArray<SSttTableRowsInfo>>
 } SSttStatisCacheValue;
 
 typedef struct SSttStatisFileCacheInfo {
@@ -48,8 +48,7 @@ static TdThreadOnce tsCacheInit = PTHREAD_ONCE_INIT;
 int32_t        sttRowInfoDeepCopy(SSttTableRowsInfo *pDst, SSttTableRowsInfo *pInfo, int32_t numOfPKs);
 static int32_t getSttTableRowsInfo(SSttStatisCacheValue *pValue, int32_t numOfPKs, int32_t levelIdx, int32_t fileIdx,
                                    SSttTableRowsInfo *pSttTableRowsInfo);
-static int32_t buildSttTableRowsInfoKV(SMergeTreeConf *pConf, int32_t vgId, SSttStatisCacheKey *pKey,
-                                       SSttStatisCacheValue **pValue);
+static int32_t buildSttTableRowsInfoValue(SMergeTreeConf *pConf, SSttStatisCacheValue **pValue);
 static void    clearStatisInfoCache(SLRUCache *pStatisCache, SSttStatisCacheKey *pKey, LRUHandle **pHandle);
 static int32_t putStatisInfoIntoCache(SLRUCache *pCache, SSttStatisCacheKey *pKey, SSttStatisCacheValue *pValue,
                                       const char *id);
@@ -57,7 +56,7 @@ static int32_t getStatisInfoFromCache(SLRUCache *pCache, SSttStatisCacheKey *pKe
                                       LRUHandle **pHandle, const char *id);
 static void    releaseCacheHandle(SLRUCache *pCache, LRUHandle **pHandle, bool lock);
 static void    freeStatisFileItems(const void *key, size_t keyLen, void *value, void *ud);
-static int32_t getCacheValueSize(const SSttStatisCacheValue* pValue);
+static size_t  getCacheValueSize(const SSttStatisCacheValue *pValue);
 
 static void tLDataIterClose2(SLDataIter *pIter);
 
@@ -525,8 +524,6 @@ static int32_t loadSttStatisticsBlockData(SSttFileReader *pSttFileReader, SSttBl
           code = terrno;
           goto _end;
         }
-
-        pInfo->memSize = sizeof(SSttTableRowsInfo) + sizeof(SArray) * 6;
       }
 
       if (pStatisBlkArray->data[k].maxTbid.suid == suid) {
@@ -544,9 +541,6 @@ static int32_t loadSttStatisticsBlockData(SSttFileReader *pSttFileReader, SSttBl
 
         px = taosArrayAddBatch(pInfo->pCount, tBufferGetDataAt(&block.counts, offset), size);
         TSDB_CHECK_NULL(px, code, lino, _end, terrno);
-
-        pInfo->memSize += size * sizeof(int64_t) * 4;
-        pInfo->memSize += size * sizeof(SValue) * 2;
 
         if (block.numOfPKs > 0) {
           SValue vFirst = {0}, vLast = {0};
@@ -569,8 +563,6 @@ static int32_t loadSttStatisticsBlockData(SSttFileReader *pSttFileReader, SSttBl
 
             px = taosArrayPush(pInfo->pLastKey, &vLast);
             TSDB_CHECK_NULL(px, code, lino, _end, terrno);
-
-            pInfo->memSize += (IS_VAR_DATA_TYPE(vFirst.type) || vFirst.type == TSDB_DATA_TYPE_DECIMAL)? (vFirst.nData + vLast.nData):0;
           }
         } else {
           // SValue vFirst = {0}; is equal array init with zeroed data
@@ -601,8 +593,6 @@ static int32_t loadSttStatisticsBlockData(SSttFileReader *pSttFileReader, SSttBl
           px = taosArrayPush(pInfo->pLastTs, &record.lastKey.ts);
           TSDB_CHECK_NULL(px, code, lino, _end, terrno);
 
-          pInfo->memSize += (sizeof(int64_t) * 4 + sizeof(SValue) * 2);
-
           if (record.firstKey.numOfPKs > 0) {
             SValue first = record.firstKey.pks[0];
             code = tValueDupPayload(&first);
@@ -617,8 +607,6 @@ static int32_t loadSttStatisticsBlockData(SSttFileReader *pSttFileReader, SSttBl
 
             px = taosArrayPush(pInfo->pLastKey, &last);
             TSDB_CHECK_NULL(px, code, lino, _end, terrno);
-
-            pInfo->memSize += (IS_VAR_DATA_TYPE(first.type) || first.type == TSDB_DATA_TYPE_DECIMAL)? (first.nData + last.nData):0;
           } else {
             // append empty value, SValue v = {0}; 
             px = taosArrayReserve(pInfo->pFirstKey, 1);
@@ -1108,7 +1096,8 @@ int32_t tMergeTreeOpen2(SMergeTree *pMTree, SMergeTreeConf *pConf, SSttDataInfoF
   int32_t               numOfLevels = pFset->lvlArr->size;
   SSttStatisCacheValue* pValue = NULL;
   LRUHandle*            pHandle = NULL;
-  SSttStatisCacheKey    key = {.suid = pConf->suid, .fid = pFset->fid, .vgId = TD_VID(pConf->pTsdb->pVnode)};
+  SSttStatisCacheKey    key = {
+      .suid = pConf->suid, .vgId = TD_VID(pConf->pTsdb->pVnode), .fid = pFset->fid, .lastEdit = pFset->lastEdit};
 
   (void)taosThreadOnce(&tsCacheInit, initTableRowsInfoCache);
 
@@ -1154,21 +1143,9 @@ int32_t tMergeTreeOpen2(SMergeTree *pMTree, SMergeTreeConf *pConf, SSttDataInfoF
 
   if (pConf->cacheStatis && !statsRetained) {
     int32_t ret = getStatisInfoFromCache(statisCacheInfo.pStatisFileCache, &key, &pValue, &pHandle, pConf->idstr);
-    if (ret == TSDB_CODE_SUCCESS) {  // use cached statis info
-      // P0: the cached snapshot's version must match the fileset's current
-      // layout version. lastEdit advances on *every* edit that can change
-      // the fileset's level/file layout (commit/merge/compact/ssmigrate/
-      // rollup), unlike lastCommit which only reflects memtable flushes.
-      bool versionMatch = (pValue->commitTs == pFset->lastEdit);
-
-      // P1: even when the version matches, defensively re-validate the
-      // cached snapshot's shape (level count and per-level file count)
-      // against the fileset actually being read. This is a pure in-memory,
-      // O(numOfLevels) check -- it guards against any future edit path that
-      // forgets to bump lastEdit, so a layout mismatch is always treated as
-      // a cache miss (reload from disk) rather than silently indexing into
-      // a stale snapshot or aborting with an error.
-      bool layoutMatch = versionMatch && (pValue->numOfLevels == numOfLevels);
+    if (ret == TSDB_CODE_SUCCESS) {
+      // Validate the layout in case a fileset edit did not advance its version.
+      bool layoutMatch = (pValue->numOfLevels == numOfLevels);
       if (layoutMatch) {
         for (int32_t j = 0; j < numOfLevels; ++j) {
           SSttLvl *pSttLevel = ((STFileSet *)pConf->pCurrentFileset)->lvlArr->data[j];
@@ -1182,21 +1159,14 @@ int32_t tMergeTreeOpen2(SMergeTree *pMTree, SMergeTreeConf *pConf, SSttDataInfoF
 
       if (layoutMatch) {
         loadStatisFromDisk = false;
-      } else {  // release the handle ref, and then remove it from lru cache
-        int64_t ts = pValue->commitTs;
+      } else {
         clearStatisInfoCache(statisCacheInfo.pStatisFileCache, &key, &pHandle);
-        if (!versionMatch) {
-          tsdbInfo(
-              "cache expired since new edit occurs, remove the cache and load from disk, vgId:%d, fid:%d, suid:%" PRId64
-              ", editTs:%" PRId64 ", new editTs:%" PRId64,
-              key.vgId, key.fid, key.suid, ts, pFset->lastEdit);
-        } else {
-          tsdbInfo(
-              "cache layout mismatch despite matching version, remove the cache and load from disk, vgId:%d, "
-              "fid:%d, suid:%" PRId64 ", editTs:%" PRId64,
-              key.vgId, key.fid, key.suid, ts);
-        }
+        tsdbInfo("STT statis cache layout mismatch, reload from disk, vgId:%d, fid:%d, suid:%" PRId64 ", lastEdit:%" PRId64,
+                 key.vgId, key.fid, key.suid, key.lastEdit);
       }
+    } else {
+      tsdbDebug("STT statis cache miss, vgId:%d, fid:%d, suid:%" PRId64 ", lastEdit:%" PRId64,
+                key.vgId, key.fid, key.suid, key.lastEdit);
     }
   }
 
@@ -1299,12 +1269,11 @@ int32_t tMergeTreeOpen2(SMergeTree *pMTree, SMergeTreeConf *pConf, SSttDataInfoF
   }
 
   if (pConf->cacheStatis && loadStatisFromDisk && !statsRetained) {
-    SSttStatisCacheKey    k = {0};
     SSttStatisCacheValue *pVal = NULL;
 
-    code = buildSttTableRowsInfoKV(pConf, TD_VID(pConf->pTsdb->pVnode), &k, &pVal);
+    code = buildSttTableRowsInfoValue(pConf, &pVal);
     if (code == TSDB_CODE_SUCCESS && pVal != NULL) {
-      code = putStatisInfoIntoCache(statisCacheInfo.pStatisFileCache, &k, pVal, pConf->idstr);
+      code = putStatisInfoIntoCache(statisCacheInfo.pStatisFileCache, &key, pVal, pConf->idstr);
     }
   }
 
@@ -1434,8 +1403,7 @@ void tMergeTreeClose(SMergeTree *pMTree) {
   pMTree->pPinnedBlockIter = NULL;
 }
 
-int32_t buildSttTableRowsInfoKV(SMergeTreeConf *pConf, int32_t vgId, SSttStatisCacheKey *pKey,
-                                SSttStatisCacheValue **pValue) {
+static int32_t buildSttTableRowsInfoValue(SMergeTreeConf *pConf, SSttStatisCacheValue **pValue) {
   int32_t    code = TSDB_CODE_SUCCESS;
   STFileSet *pFset = (STFileSet *)pConf->pCurrentFileset;
   int32_t    numOfLevels = TARRAY2_SIZE(pFset->lvlArr);
@@ -1450,11 +1418,6 @@ int32_t buildSttTableRowsInfoKV(SMergeTreeConf *pConf, int32_t vgId, SSttStatisC
   }
   *pValue = taosMemoryCalloc(1, sizeof(SSttStatisCacheValue));
   if (*pValue == NULL) return terrno;
-  memset(pKey, 0, sizeof(*pKey));
-  pKey->suid = pConf->suid;
-  pKey->vgId = vgId;
-  pKey->fid = pFset->fid;
-  (*pValue)->commitTs = pFset->lastEdit;
   (*pValue)->numOfLevels = numOfLevels;
   (*pValue)->pFileCntPerLvl = taosArrayInit(numOfLevels, sizeof(int32_t));
   if ((*pValue)->pFileCntPerLvl == NULL) {
@@ -1521,8 +1484,8 @@ int32_t getStatisInfoFromCache(SLRUCache *pCache, SSttStatisCacheKey *pKey, SStt
   *pValue = p;
   *pHandle = pItemHandle;
 
-  tsdbDebug("get statis info from cache suid:%" PRId64 ", vgId:%d, fid:%d, %s, commitTs:%" PRId64, pKey->suid,
-            pKey->vgId, pKey->fid, id, (*pValue)->commitTs);
+  tsdbDebug("get statis info from cache suid:%" PRId64 ", vgId:%d, fid:%d, %s, lastEdit:%" PRId64, pKey->suid,
+            pKey->vgId, pKey->fid, id, pKey->lastEdit);
 
   // (*pEntry)->hitTimes += 1;
   (void)taosThreadMutexUnlock(&statisCacheInfo.lock);
@@ -1570,19 +1533,20 @@ void freeStatisFileItems(const void* key, size_t keyLen, void* value, void* ud) 
 
 int32_t putStatisInfoIntoCache(SLRUCache *pCache, SSttStatisCacheKey *pKey, SSttStatisCacheValue *pValue,
                                const char *id) {
+  size_t charge = getCacheValueSize(pValue);
   (void)taosThreadMutexLock(&statisCacheInfo.lock);
 
   // LRU insertion consumes the value, including failures that invoke its deleter.
-  LRUStatus status = taosLRUCacheInsert(pCache, pKey, sizeof(SSttStatisCacheKey), pValue, getCacheValueSize(pValue),
-                                        freeStatisFileItems, NULL, NULL, TAOS_LRU_PRIORITY_LOW, NULL);
+  LRUStatus status = taosLRUCacheInsert(pCache, pKey, sizeof(SSttStatisCacheKey), pValue, charge, freeStatisFileItems,
+                                      NULL, NULL, TAOS_LRU_PRIORITY_LOW, NULL);
   if (status != TAOS_LRU_STATUS_OK) {
     if (status == TAOS_LRU_STATUS_FAIL) {
-      tsdbError("%s failed to insert items into statis cache, status:%d", id, status);
+      tsdbError("%s failed to insert items into statis cache, status:%d, charge:%zu", id, status, charge);
     }
   } else {
     int32_t total = taosLRUCacheGetElems(pCache);
-    tsdbDebug("%s put statis info into cache, total:%d suid:%" PRId64 ", vgId:%d, fid:%d", id, total, pKey->suid,
-              pKey->vgId, pKey->fid);
+    tsdbDebug("%s put statis info into cache, total:%d suid:%" PRId64 ", vgId:%d, fid:%d, lastEdit:%" PRId64 ", charge:%zu",
+              id, total, pKey->suid, pKey->vgId, pKey->fid, pKey->lastEdit, charge);
   }
 
   (void)taosThreadMutexUnlock(&statisCacheInfo.lock);
@@ -1652,12 +1616,17 @@ int32_t sttRowInfoDeepCopy(SSttTableRowsInfo *pDst, SSttTableRowsInfo *pInfo, in
     code = tValueDupPayload(&first);
     if (code != TSDB_CODE_SUCCESS) goto _exit;
     *(SValue *)taosArrayGet(copy.pFirstKey, i) = first;
+    if (IS_VAR_DATA_TYPE(first.type) || first.type == TSDB_DATA_TYPE_DECIMAL) {
+      copy.keyPayloadBytes += first.nData;
+    }
     SValue last = *(SValue *)taosArrayGet(pInfo->pLastKey, i);
     code = tValueDupPayload(&last);
     if (code != TSDB_CODE_SUCCESS) goto _exit;
     *(SValue *)taosArrayGet(copy.pLastKey, i) = last;
+    if (IS_VAR_DATA_TYPE(last.type) || last.type == TSDB_DATA_TYPE_DECIMAL) {
+      copy.keyPayloadBytes += last.nData;
+    }
   }
-  copy.memSize = pInfo->memSize;
   clearSttTableRowsInfo(pDst);
   *pDst = copy;
   return TSDB_CODE_SUCCESS;
@@ -1697,16 +1666,20 @@ int32_t getSttTableRowsInfo(SSttStatisCacheValue *pValue, int32_t numOfPKs, int3
   return sttRowInfoDeepCopy(pRowInfo, p, numOfPKs);
 }
 
-int32_t getCacheValueSize(const SSttStatisCacheValue *pValue) {
-  int32_t size = sizeof(SSttStatisCacheValue) + sizeof(SArray) * 2;
-  size += sizeof(int32_t) * taosArrayGetSize(pValue->pFileCntPerLvl);
-  for (int32_t i = 0; i < taosArrayGetSize(pValue->pLevel); ++i) {
-    SArray *pRowsInfoArr = *(SArray **)taosArrayGet(pValue->pLevel, i);
-    
-    size += sizeof(SArray);
-    for (int32_t j = 0; j < taosArrayGetSize(pRowsInfoArr); ++j) {
-      SSttTableRowsInfo *p = (SSttTableRowsInfo *)taosArrayGet(pRowsInfoArr, j);
-      size += p->memSize;
+static size_t getSttArrayBytes(const SArray *array) {
+  return array == NULL ? 0 : sizeof(*array) + (size_t)array->capacity * array->elemSize;
+}
+
+static size_t getCacheValueSize(const SSttStatisCacheValue *pValue) {
+  size_t size = sizeof(*pValue) + getSttArrayBytes(pValue->pFileCntPerLvl) + getSttArrayBytes(pValue->pLevel);
+  for (size_t level = 0; level < taosArrayGetSize(pValue->pLevel); ++level) {
+    const SArray *rows = taosArrayGetP(pValue->pLevel, level);
+    size += getSttArrayBytes(rows);
+    for (size_t file = 0; file < taosArrayGetSize(rows); ++file) {
+      const SSttTableRowsInfo *info = taosArrayGet(rows, file);
+      size += getSttArrayBytes(info->pUid) + getSttArrayBytes(info->pFirstTs) + getSttArrayBytes(info->pLastTs) +
+              getSttArrayBytes(info->pCount) + getSttArrayBytes(info->pFirstKey) + getSttArrayBytes(info->pLastKey) +
+              info->keyPayloadBytes;
     }
   }
 

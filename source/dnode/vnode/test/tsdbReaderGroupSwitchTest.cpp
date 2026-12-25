@@ -679,9 +679,15 @@ SArray* failStatsArrayDup(const SArray* src, __array_item_dup_fn_t fn) {
 }
 const STsdb* sttStatsTsdb = nullptr;
 int          sttCacheLookups = 0;
+size_t       sttCacheUsageBeforeLookup = 0;
+SLRUCache*   sttStatisticsCache = nullptr;
 LRUHandle* countedSttCacheLookup(SLRUCache* cache, const void* key, size_t len) {
   // Both caches use the same LRU API. Count only lookups of the statistics cache.
-  if (cache != sttStatsTsdb->scanBlockCache) ++sttCacheLookups;
+  if (cache != sttStatsTsdb->scanBlockCache) {
+    ++sttCacheLookups;
+    sttStatisticsCache = cache;
+    sttCacheUsageBeforeLookup = taosLRUCacheGetUsage(cache);
+  }
   sttStub->reset(taosLRUCacheLookup);
   LRUHandle* out = taosLRUCacheLookup(cache, key, len);
   sttStub->set(taosLRUCacheLookup, countedSttCacheLookup);
@@ -2436,6 +2442,34 @@ TEST_F(TsdbSttStatsTest, SttStatsRetainedAcrossCacheMissAndHit) {
   EXPECT_EQ(2, taosArrayGetSize(sttIter()->pBlockLoadInfo->info.pUid));
 }
 
+TEST_F(TsdbSttStatsTest, SttStatsCacheRetainsBothFilesetVersions) {
+  prepare(false);
+  observe();
+  auto* fset = static_cast<STFileSet*>(files_.data[0]);
+  const int64_t oldVersion = fset->lastEdit;
+  const int64_t newVersion = oldVersion + 1;
+
+  ASSERT_EQ(0, openMerge(7, {9, 20}, false, true));
+  EXPECT_EQ(25, rows());
+  const int loadsAfterOldVersion = sttStatistics;
+  ASSERT_GT(loadsAfterOldVersion, 0);
+
+  releaseIters();
+  fset->lastEdit = newVersion;
+  ASSERT_EQ(0, openMerge(7, {9, 20}, false, true));
+  EXPECT_EQ(25, rows());
+  const int loadsAfterBothVersions = sttStatistics;
+  ASSERT_GT(loadsAfterBothVersions, loadsAfterOldVersion);
+
+  for (int64_t version : {oldVersion, newVersion}) {
+    releaseIters();
+    fset->lastEdit = version;
+    ASSERT_EQ(0, openMerge(7, {9, 20}, false, true));
+    EXPECT_EQ(25, rows());
+    EXPECT_EQ(loadsAfterBothVersions, sttStatistics) << "fileset version " << version;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Regression test for the STT statis-cache fileset-layout invalidation fix
 // (defect: stream fill_history reader hit a stale cache after a concurrent
@@ -2551,6 +2585,33 @@ TEST_F(TsdbSttStatsTest, SttEmptyStatsAreValid) {
   EXPECT_EQ(0, sttPhysicalReads);
   EXPECT_EQ(0, sttStatistics);
   EXPECT_EQ(2, sttTombLoads);
+}
+
+TEST_F(TsdbSttStatsTest, SttStatsCacheChargesCapacityForBothEmptyVersions) {
+  prepare(false, 8, false);
+  observe();
+  auto* fset = static_cast<STFileSet*>(files_.data[0]);
+  ASSERT_EQ(1, TARRAY2_SIZE(fset->lvlArr));
+  ASSERT_EQ(1, TARRAY2_SIZE(fset->lvlArr->data[0]->fobjArr));
+  const auto oldVersion = fset->lastEdit;
+  const size_t arraysBytes = 3 * sizeof(SArray) +
+                             TARRAY_MIN_SIZE * (sizeof(int32_t) + sizeof(SArray*) + sizeof(SSttTableRowsInfo));
+
+  for (int64_t version : {oldVersion, oldVersion + 1}) {
+    releaseIters();
+    fset->lastEdit = version;
+    ASSERT_EQ(0, openMerge(7, {9, 20}, false, true));
+    ASSERT_TRUE(sttIter()->pBlockLoadInfo->statisLoaded);
+    ASSERT_EQ(nullptr, sttIter()->pBlockLoadInfo->info.pUid);
+    ASSERT_NE(nullptr, sttStatisticsCache);
+    EXPECT_GT(taosLRUCacheGetUsage(sttStatisticsCache), sttCacheUsageBeforeLookup + arraysBytes)
+        << "fileset version " << version;
+  }
+  const auto usageWithBothVersions = taosLRUCacheGetUsage(sttStatisticsCache);
+  releaseIters();
+  fset->lastEdit = oldVersion;
+  ASSERT_EQ(0, openMerge(7, {9, 20}, false, true));
+  EXPECT_EQ(usageWithBothVersions, taosLRUCacheGetUsage(sttStatisticsCache));
 }
 
 TEST_F(TsdbSttStatsTest, SttStatsCachePublicationFailureKeepsLocalStats) {
