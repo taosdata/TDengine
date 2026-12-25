@@ -120,14 +120,10 @@ void tqDestroySTqHandle(void* data) {
     walCloseRef(pData->pRef->pWal, pData->pRef->refId);
   }
   taosHashCleanup(pData->tableCreateTimeHash);
-  if (pData->pTxnPendingMsgs != NULL) {
-    int32_t size = taosArrayGetSize(pData->pTxnPendingMsgs);
-    for (int32_t i = 0; i < size; i++) {
-      taosMemoryFree(taosArrayGetP(pData->pTxnPendingMsgs, i));
-    }
-    taosArrayDestroy(pData->pTxnPendingMsgs);
-    pData->pTxnPendingMsgs = NULL;
-  }
+  // pTxnPendingMsgs is borrowed (pinned) from STxnWalManager, which owns the array and
+  // its elements. Release the pin without freeing them; freeing here double-frees the
+  // slot's array when the cache later rolls back / evicts / closes.
+  tqHandleClearTxnPending(pData);
 }
 
 int32_t tqMetaDecodeOffsetInfo(STqOffset* info, void* pVal, uint32_t vLen) {

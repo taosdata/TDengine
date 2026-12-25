@@ -519,6 +519,13 @@ typedef struct {
   // SArray** labels;
   // int32_t  numOfLabels;
   int8_t   type;
+  int64_t  executionVersion;  // Zero only for pre-contract rows; never authorizes execution.
+  char     xnodeInstanceId[TSDB_XNODE_INSTANCE_BYTES];
+  int32_t  planSize;          // Unplanned (-1), direct (0), or the required number of Jobs.
+  int32_t  jobCount;          // Derived in memory; only meaningful after the pending transaction barrier.
+  // SDB row storage need not be 8-byte aligned. Access under lock, never
+  // with 64-bit atomics. This local revision only invalidates reads.
+  uint8_t  viewRevision[sizeof(int64_t)];
 } SXnodeTaskObj;
 
 typedef struct {
@@ -536,6 +543,8 @@ typedef struct {
   int64_t  updateTime;
   int8_t   desiredState;
   SRWLatch lock;
+  int64_t  executionVersion;  // Independent of the parent Task's version.
+  char     xnodeInstanceId[TSDB_XNODE_INSTANCE_BYTES];
 } SXnodeJobObj;
 
 typedef struct {
@@ -1194,6 +1203,7 @@ typedef struct {
   char           filterTb[TSDB_TABLE_NAME_LEN];
   int64_t        txnId;  // batch meta txn: same-txn visibility
   int8_t         xnodeOutputMode;
+  const SSchema *xnodeControlColumns;
   int8_t         xnodeRetrieveFilterType;
   int64_t        xnodeRetrieveFilterValue;
   bool           xnodeProtectionFailed;

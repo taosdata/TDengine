@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+import json
 import os
 import re
 import time
@@ -13,7 +14,7 @@ from new_test_framework.utils.log_reader import LogReader
 class _StreamRestartReplayTestBase:
     # Keep one config for all classes in this file: dataDir persists the local
     # config across class-level taosd restarts, so a later class with a
-    # different static value would still observe the first class's setting.
+    # different startup value would still observe the first class's setting.
     LOOKBACK_SECONDS = 30
     updatecfgDict = {"streamRestartReplaySeconds": LOOKBACK_SECONDS}
 
@@ -24,6 +25,19 @@ class _StreamRestartReplayTestBase:
         tdSql.query("show dnode 1 variables like 'streamRestartReplaySeconds'")
         tdSql.checkRows(1)
         tdSql.checkData(0, 2, str(cls.LOOKBACK_SECONDS))
+
+    def _check_restart_replay_config(self, expected, restart_required):
+        name = "streamRestartReplaySeconds"
+        tdSql.query(f"show dnode 1 variables like '{name}'")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 2, str(expected))
+        tdSql.checkData(0, 6, str(restart_required).lower())
+
+        data_dir = tdDnodes.dnodes[0].dataDir[0].split(" ", 1)[0]
+        config_path = os.path.join(data_dir, "dnode", "config", "local.json")
+        with open(config_path, "r") as config_file:
+            persisted = json.load(config_file)
+        assert persisted["configs"][name] == expected
 
     def _prepare_db(self, db):
         tdStream.dropAllStreamsAndDbs()
@@ -696,6 +710,73 @@ class _StreamRestartReplayTestBase:
         )
         print("fast restart new group fill_history start ......... [ passed ]")
 
+    def do_dynamic_config_uses_activation_snapshot(self):
+        db = "stream_replay_dynamic_config"
+        stream = "s_dynamic_config"
+        out = "out_dynamic_config"
+        base = 1750000000000
+        old_lookback = self.LOOKBACK_SECONDS
+        new_lookback = old_lookback + 60
+        name = "streamRestartReplaySeconds"
+        config_altered = False
+
+        try:
+            self._prepare_db(db)
+            tdSql.execute("create table src(ts timestamp, v int)")
+            tdSql.execute(
+                f"create stream {stream} interval(1s) sliding(1s) from src "
+                f"into {out} (ts, cnt) as select _twstart, count(*) from %%trows"
+            )
+            tdStream.checkStreamStatus(stream)
+            tdSql.execute(f"insert into src values({base}, 1)({base + 1000}, 2)")
+            self._wait_output(
+                f"select cast(ts as bigint), cast(cnt as bigint) from {out}",
+                [(base, 1)],
+            )
+
+            query_id, stream_id = self._stream_identity(db, stream)
+            tdSql.execute(f"stop stream {db}.{stream}")
+            tdStream.waitStreamStatus(db, stream, "Stopped")
+            tdSql.checkResultsByFunc(
+                sql="select count(*) from information_schema.ins_stream_tasks "
+                f"where stream_id='{query_id}' and type in ('Reader', 'Trigger')",
+                func=lambda: tdSql.queryResult == [(0,)],
+                retry=60,
+            )
+
+            tdSql.execute(f"alter dnode 1 '{name}' '{new_lookback}'")
+            config_altered = True
+            self._check_restart_replay_config(new_lookback, False)
+
+            log_dir = os.path.join(tdDnodes.getDnodeDir(1), "log")
+            logs = LogReader([os.path.join(log_dir, "taosdlog.*")])
+            tdSql.execute(f"start stream {db}.{stream}")
+            tdStream.waitStreamStatus(db, stream, "Running")
+            matches = self._wait_replay_log(logs, stream_id)
+            assert all(match[3] == new_lookback for match in matches), matches
+
+            tdSql.execute(f"stop stream {db}.{stream}")
+            tdStream.waitStreamStatus(db, stream, "Stopped")
+            logs = LogReader([os.path.join(log_dir, "taosdlog.*")])
+            tdDnodes.stop(1)
+            tdDnodes.start(1)
+            clusterComCheck.checkDnodes(1)
+            tdSql.connect()
+            self._check_restart_replay_config(new_lookback, False)
+
+            tdSql.execute(f"start stream {db}.{stream}")
+            tdStream.waitStreamStatus(db, stream, "Running")
+            matches = self._wait_replay_log(logs, stream_id)
+            assert all(match[3] == new_lookback for match in matches), matches
+        finally:
+            if config_altered:
+                tdSql.execute(f"alter dnode 1 '{name}' '{old_lookback}'")
+                self._check_restart_replay_config(old_lookback, False)
+
+        tdSql.execute(f"drop stream {db}.{stream}")
+        tdSql.execute(f"drop database {db}")
+        print("dynamic restart replay config uses activation snapshot ... [ passed ]")
+
 
 class TestStreamRestartReplaySeconds(_StreamRestartReplayTestBase):
     def test_stream_restart_replay_interval(self):
@@ -904,6 +985,28 @@ class TestStreamRestartReplaySeconds(_StreamRestartReplayTestBase):
             - 2026-12-22 Codex Added explicit fill-history start new-group coverage
         """
         self.do_fast_restart_new_group_fill_start()
+
+    def test_stream_restart_replay_dynamic_config(self):
+        """Snapshot a dynamic replay configuration for each stream activation.
+
+        1. Alter the configuration and verify local.json without a reboot marker.
+        2. Restart only the stream and verify recovery uses the new value.
+        3. Restart taosd, verify persistence, and restore the original value.
+
+        Catalog:
+            - Streams:Options
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-25 Codex Added lazy dynamic configuration coverage
+            - 2026-12-25 Codex Added per-activation configuration snapshot coverage
+        """
+        self.do_dynamic_config_uses_activation_snapshot()
 
 
 class TestStreamRestartReplayRecentTail(_StreamRestartReplayTestBase):

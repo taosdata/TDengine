@@ -130,7 +130,7 @@ typedef struct SSysTableShowAdapter {
   const char* pDbName;
   const char* pTableName;
   int32_t     numOfShowCols;
-  const char* pShowCols[4];
+  const char* pShowCols[5];
 } SSysTableShowAdapter;
 
 typedef struct SCollectJoinCondsContext {
@@ -25786,6 +25786,8 @@ static int32_t fillCmdSql(STranslateContext* pCxt, int16_t msgType, void* pReq) 
       FILL_CMD_SQL(sql, sqlLen, pCmdReq, SMStopXnodeTaskReq, pReq);
       break;
     }
+    case TDMT_MND_XNODE_CONFIRM_CONTROLLER:
+    case TDMT_MND_EDIT_XNODE_TASK:
     case TDMT_MND_UPDATE_XNODE_TASK: {
       FILL_CMD_SQL(sql, sqlLen, pCmdReq, SMUpdateXnodeTaskReq, pReq);
       break;
@@ -28727,10 +28729,20 @@ static int32_t translateUpdateXnodeTask(STranslateContext* pCxt, SUpdateXnodeTas
     if (labels != NULL) {
       updateReq.labels = xCreateCowStr(strlen(labels), labels, false);
     }
+    const char* control = getXnodeTaskOptionByName(pStmt->options, "xnode_control");
+    if (control != NULL) {
+      updateReq.control = xCreateCowStr(strlen(control), control, false);
+    }
   }
 
-  int32_t code =
-      buildCmdMsg(pCxt, TDMT_MND_UPDATE_XNODE_TASK, (FSerializeFunc)tSerializeSMUpdateXnodeTaskReq, &updateReq);
+  // Use a distinct read request: no network wait on the write worker and
+  // no chance of an older mnode treating this as an empty Task update.
+  bool confirm = updateReq.control.ptr != NULL && strncmp(updateReq.control.ptr, "lease:", 6) == 0;
+  int16_t type = confirm ? TDMT_MND_XNODE_CONFIRM_CONTROLLER : TDMT_MND_UPDATE_XNODE_TASK;
+  if (updateReq.control.ptr != NULL && strncmp(updateReq.control.ptr, "edit:", 5) == 0) {
+    type = TDMT_MND_EDIT_XNODE_TASK;
+  }
+  int32_t code = buildCmdMsg(pCxt, type, (FSerializeFunc)tSerializeSMUpdateXnodeTaskReq, &updateReq);
   tFreeSMUpdateXnodeTaskReq(&updateReq);
   return code;
 }
@@ -28788,6 +28800,10 @@ static int32_t translateCreateXnodeJob(STranslateContext* pCxt, SCreateXnodeJobS
     createReq.reason = xCreateCowStr(strlen(reason), reason, false);
   }
 
+  const char* control = getXnodeTaskOptionByName(pStmt->options, "xnode_control");
+  if (control != NULL) {
+    createReq.control = xCreateCowStr(strlen(control), control, false);
+  }
   code = buildCmdMsg(pCxt, TDMT_MND_CREATE_XNODE_JOB, (FSerializeFunc)tSerializeSMCreateXnodeJobReq, &createReq);
 
 _exit:
@@ -50180,12 +50196,36 @@ static int32_t markXnodeBlobFilterOperators(SNode* pWhere, ENodeType showType) {
   return cxt.code;
 }
 
+static int32_t setXnodeControlMeta(STranslateContext* pCxt, SRealTableNode* table) {
+  const SSchema* columns = NULL;
+  int32_t count = getXnodeControlColumns(table->table.tableName, &columns);
+  if (count == 0) return TSDB_CODE_INVALID_MSG;
+  PAR_ERR_RET(getTableMeta(pCxt, table->table.dbName, table->table.tableName, &table->pMeta));
+  STableMeta* meta = table->pMeta;
+  int32_t base = meta->tableInfo.numOfColumns;
+  if (meta->tableType != TSDB_SYSTEM_TABLE || base + 1 != columns[0].colId) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  meta = taosMemoryRealloc(meta, TABLE_META_BASE_SIZE(meta) + count * sizeof(SSchema));
+  if (meta == NULL) return terrno;
+  table->pMeta = meta;
+  memcpy(meta->schema + base, columns, count * sizeof(SSchema));
+  meta->tableInfo.numOfColumns += count;
+  for (int32_t idx = 0; idx < count; ++idx) {
+    meta->tableInfo.rowSize += columns[idx].bytes;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t rewriteShowXnodeStmt(STranslateContext* pCxt, SQuery* pQuery) {
   SShowStmt*   pShow = (SShowStmt*)(pQuery->pRoot);
   SSelectStmt* pSelect = NULL;
   ENodeType    showType = nodeType(pShow);
   int32_t      code = 0;
   code = createSelectStmtForShow(showType, &pSelect);
+  if (code == TSDB_CODE_SUCCESS && (pShow->xnodeDsnOutputMode & XNODE_SHOW_CONTROL_VIEW)) {
+    code = setXnodeControlMeta(pCxt, (SRealTableNode*)pSelect->pFromTable);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = nodesCloneNode(pShow->pWhere, &pSelect->pWhere);
     if (code != TSDB_CODE_SUCCESS) {

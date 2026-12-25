@@ -1122,13 +1122,13 @@ WHERE name = 'test';
 
 ## INS_XNODES
 
-提供 Xnode 数据接入节点的地址、状态与创建/更新时间等信息。也可以使用 [`SHOW XNODES`](./03-show.md#show-xnodes) 查询。SYSINFO 为 0 的用户不能查看此表。
+提供 Xnode 数据接入节点的地址、状态与创建/更新时间等信息。[`SHOW XNODES`](./03-show.md#show-xnodes) 返回相同信息。SYSINFO 为 0 的用户不能查看此表。
 
 | #   | **列名** | **数据类型** | **说明** |
 | --- | ------------- | ------------ | --- |
 | 1   | `id`          | INT          | ID |
 | 2   | `url`         | VARCHAR(256) | URL |
-| 3   | `status`      | VARCHAR(16)  | 当前状态 |
+| 3   | `status`      | VARCHAR(16)  | 排空时为 `drain`；其他节点按当前连接显示 `online` 或 `offline`，无法确认时为 `unknown` |
 | 4   | `create_time` | TIMESTAMP    | 创建时间 |
 | 5   | `update_time` | TIMESTAMP    | 更新时间 |
 
@@ -1160,6 +1160,7 @@ WHERE name = 'test';
 | 7   | `reason`      | VARCHAR(1024) | 原因 |
 | 8   | `create_time` | TIMESTAMP     | 创建时间 |
 | 9   | `update_time` | TIMESTAMP     | 更新时间 |
+| 10  | `desired_state` | VARCHAR(16) | 用户请求的状态 |
 
 ## INS_XNODE_TASKS
 
@@ -1180,3 +1181,5 @@ WHERE name = 'test';
 | 11  | `labels`      | VARCHAR(4096) | 标签 |
 | 12  | `create_time` | TIMESTAMP     | 创建时间 |
 | 13  | `update_time` | TIMESTAMP     | 更新时间 |
+| 14  | `desired_state` | VARCHAR(16) | 用户请求的状态 |
+| 15  | `type`        | VARCHAR(16)  | 任务类型 |

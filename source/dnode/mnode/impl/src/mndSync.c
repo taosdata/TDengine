@@ -276,17 +276,13 @@ int32_t mndProcessWriteMsg(SMnode *pMnode, SRpcMsg *pMsg, SFsmCbMeta *pMeta) {
     goto _OUT;
   }
 
-  if (pTrans->stage == TRN_STAGE_PREPARE) {
-    bool continueExec = mndTransPerformPrepareStage(pMnode, pTrans, false);
-    if (!continueExec) {
-      if (terrno != 0) code = terrno;
-      goto _OUT;
-    }
+  code = mndTransApplySync(pMnode, pTrans);
+  if (code != 0) {
+    pMeta->code = code;
+    mError("trans:%d, failed to apply stage:%d at index:%" PRId64 " since %s",
+           transId, pTrans->stage, pMeta->index, tstrerror(code));
+    goto _OUT;
   }
-
-  mDebug("trans:%d, refresh transaction start in process write msg", transId);
-  mndTransRefresh(pMnode, pTrans);
-  mDebug("trans:%d, refresh transaction end in process write msg", transId);
 
   sdbSetApplyInfo(pMnode->pSdb, pMeta->index, pMeta->term, pMeta->lastConfigIndex);
   code = sdbWriteFile(pMnode->pSdb, tsMndSdbWriteDelta);
@@ -368,14 +364,21 @@ static int32_t mndSyncGetSnapshotInfo(const SSyncFSM *pFsm, SSnapshot *pSnapshot
   return 0;
 }
 
-void mndRestoreFinish(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
-  SMnode *pMnode = pFsm->data;
-
+static void mndRestoreOnlineState(SMnode *pMnode) {
   if (!pMnode->deploy) {
     if (!pMnode->restored) {
       mInfo("vgId:1, sync restore finished, and will handle outstanding transactions");
-      mndTransPullup(pMnode);
       mndSetRestored(pMnode, true);
+      // Restore-finish runs on the Raft FSM thread.  Pulling up a pending
+      // transaction there would execute XNode commit/rollback logic outside
+      // mnode-write (and can recursively wait for the same sync thread).
+      // Post the existing transaction-timer message instead; its handler is
+      // consumed by the single write worker after restore has become visible.
+      SRpcMsg pullupMsg = {.msgType = TDMT_MND_TRANS_TIMER, .info.notFreeAhandle = 1};
+      int32_t pullupCode = tmsgPutToQueue(&pMnode->msgCb, WRITE_QUEUE, &pullupMsg);
+      if (pullupCode != TSDB_CODE_SUCCESS) {
+        mError("vgId:1, failed to queue transaction pullup after restore since %s", tstrerror(pullupCode));
+      }
     } else {
       mInfo("vgId:1, sync restore finished, repeat call");
     }
@@ -405,6 +408,13 @@ void mndRestoreFinish(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
   if (code != 0) {
     mError("vgId:1, failed to rebuild token cache since %s", tstrerror(code));
     mndSetRestored(pMnode, false);
+  }
+}
+
+void mndRestoreFinish(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
+  SMnode *pMnode = pFsm->data;
+  if (!pMnode->walReplayOnly) {
+    mndRestoreOnlineState(pMnode);
   }
 
   SyncIndex fsmIndex = mndSyncAppliedIndex(pFsm);
@@ -441,6 +451,7 @@ int32_t mndProcessEnsureDefaultReq(SRpcMsg *pReq) {
 
 void mndAfterRestored(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
   SMnode *pMnode = pFsm->data;
+  if (pMnode->walReplayOnly) return;
 
   if (!pMnode->deploy) {
     if (sdbAfterRestored(pMnode->pSdb) != 0) {
@@ -506,7 +517,9 @@ int32_t mndSnapshotDoWrite(const SSyncFSM *pFsm, void *pWriter, void *pBuf, int3
 }
 
 static void mndBecomeFollower(const SSyncFSM *pFsm) {
-  SMnode    *pMnode = pFsm->data;
+  SMnode *pMnode = pFsm->data;
+  if (pMnode->walReplayOnly) return;
+
   SSyncMgmt *pMgmt = &pMnode->syncMgmt;
   mInfo("vgId:1, becomefollower callback");
 
@@ -528,7 +541,9 @@ static void mndBecomeFollower(const SSyncFSM *pFsm) {
 }
 
 static void mndBecomeLearner(const SSyncFSM *pFsm) {
-  SMnode    *pMnode = pFsm->data;
+  SMnode *pMnode = pFsm->data;
+  if (pMnode->walReplayOnly) return;
+
   SSyncMgmt *pMgmt = &pMnode->syncMgmt;
   mInfo("vgId:1, become learner");
 
@@ -550,9 +565,10 @@ static void mndBecomeLearner(const SSyncFSM *pFsm) {
 }
 
 static void mndBecomeLeader(const SSyncFSM *pFsm) {
-  mInfo(KEYOP("mnode-leader-elect", "START") "vgId:1, becomeleader callback");
   SMnode *pMnode = pFsm->data;
+  if (pMnode->walReplayOnly) return;
 
+  mInfo(KEYOP("mnode-leader-elect", "START") "vgId:1, becomeleader callback");
   mndTxnHandleBecomeLeader(pMnode);
   msmHandleBecomeLeader(pMnode);
   mndXnodeHandleBecomeLeader(pMnode);

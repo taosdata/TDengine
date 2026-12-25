@@ -8963,7 +8963,7 @@ static int32_t stTriggerTaskCreateNestedRecovery(SStreamTriggerTask *pTask, SArr
         .cursor = pEntry->replayStartVer,
         .completed = pEntry->replayStartVer == pEntry->savedVer,
         .restartReplayLookupPending =
-            pTask->fastRestartReplay && tsStreamRestartReplaySeconds > 0 &&
+            pTask->fastRestartReplay && pTask->restartReplaySeconds > 0 &&
             pEntry->savedVer > pEntry->startVer,
     };
     recoveryReader.pValidateLedger = taosArrayInit(4, sizeof(SSTriggerNestedWalPage));
@@ -11809,6 +11809,11 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   bool previousFastRestartReplay = pTask->fastRestartReplay;
   int64_t previousFastRestartReplayCutoffUs = pTask->fastRestartReplayCutoffUs;
   bool    previousFastRestartRangeShortened = pTask->fastRestartRangeShortened;
+  // Checkpoint retries in one activation must not mix different configuration values.
+  if (!pTask->restartReplaySecondsValid) {
+    pTask->restartReplaySeconds = atomic_load_32(&tsStreamRestartReplaySeconds);
+    pTask->restartReplaySecondsValid = true;
+  }
   pTask->fastRestartReplay = false;
   pTask->fastRestartReplayCutoffUs = 0;
   pTask->fastRestartRangeShortened = false;
@@ -11912,13 +11917,13 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   // Completed fills can use bounded replay; unfinished fills must resume from
   // their original boundary so the remaining historical backfill is not skipped.
   fastRestartReplay =
-      tsStreamRestartReplaySeconds >= 0 && stTriggerTaskCanFastRestartReplay(pTask, historyFinished);
+      pTask->restartReplaySeconds >= 0 && stTriggerTaskCanFastRestartReplay(pTask, historyFinished);
   if (fastRestartReplay) {
     pTask->fastRestartReplayCutoffUs =
-        stTriggerTaskCalcRestartReplayCutoffUs(taosGetTimestampUs(), tsStreamRestartReplaySeconds);
+        stTriggerTaskCalcRestartReplayCutoffUs(taosGetTimestampUs(), pTask->restartReplaySeconds);
     for (int32_t i = 0; i < TARRAY_SIZE(pWalEntries); ++i) {
       SSTriggerCheckpointWalEntry *pEntry = TARRAY_GET_ELEM(pWalEntries, i);
-      if (tsStreamRestartReplaySeconds == 0) {
+      if (pTask->restartReplaySeconds == 0) {
         pEntry->replayStartVer = pEntry->savedVer;
       }
     }
@@ -12556,7 +12561,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     }
     int64_t replayStartVer = pEntry->replayStartVer;
     bool restartReplayLookupPending =
-        fastRestartReplay && tsStreamRestartReplaySeconds > 0 && pEntry->savedVer > pEntry->startVer;
+        fastRestartReplay && pTask->restartReplaySeconds > 0 && pEntry->savedVer > pEntry->startVer;
     if (replayStartVer > pEntry->startVer) {
       restartReplayRangeShortened = true;
     }
@@ -12567,12 +12572,12 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
       ST_TASK_ILOG("stream restart replay, streamId:%" PRIx64 ", vgId:%d, startVer:%" PRId64
                    ", savedVer:%" PRId64 ", replayStartVer:%" PRId64 ", lookbackSeconds:%d, fastRestartReplay:%d",
                    (uint64_t)pTask->task.streamId, pEntry->vgId, pEntry->startVer, pEntry->savedVer, replayStartVer,
-                   tsStreamRestartReplaySeconds, replayStartVer > pEntry->startVer);
+                   pTask->restartReplaySeconds, replayStartVer > pEntry->startVer);
     } else {
       ST_TASK_DLOG("stream restart replay pending, streamId:%" PRIx64 ", vgId:%d, startVer:%" PRId64
                    ", savedVer:%" PRId64 ", replayStartVer:%" PRId64 ", lookbackSeconds:%d, fastRestartReplay:%d",
                    (uint64_t)pTask->task.streamId, pEntry->vgId, pEntry->startVer, pEntry->savedVer, replayStartVer,
-                   tsStreamRestartReplaySeconds, fastRestartReplay);
+                   pTask->restartReplaySeconds, fastRestartReplay);
     }
     pProgress->startVer = pEntry->startVer;
     pProgress->replayStartVer = replayStartVer;
@@ -18515,6 +18520,8 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
     ST_TASK_ELOG("%s failed before task mutation since %s", __func__, tstrerror(code));
     return code;
   }
+  // A deployment begins a new activation and takes a fresh snapshot on checkpoint parsing.
+  pTask->restartReplaySecondsValid = false;
   atomic_store_64(&pTask->waitingMgmtReqId, -1);
   ST_TASK_DLOG("trigger task management request state initialized, waitingReqId:%" PRId64,
                atomic_load_64(&pTask->waitingMgmtReqId));
@@ -19465,10 +19472,10 @@ int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUnde
    * pStateVals) BEFORE tearing down task-level descriptors like
    * pStateSlotIds / pStateExprs.
    */
-  if (pTask->pRealtimeBundle != NULL) {
+  if (pTask->pRealtimeBundle != NULL && pTask->pRealtimeContext == pTask->pRealtimeBundle->pContext) {
     pTask->pRealtimeContext = NULL;
-    stRealtimeContextDestroy(&pTask->pRealtimeBundle->pContext);
-  } else if (pTask->pRealtimeContext != NULL) {
+  }
+  if (pTask->pRealtimeContext != NULL) {
     stRealtimeContextDestroy(&pTask->pRealtimeContext);
   }
   if (pTask->pHistoryContext != NULL) {
@@ -23804,7 +23811,7 @@ static int32_t stTriggerTaskProcNestedRecoveryRsp(SStreamTriggerTask *pTask, SST
                    ", savedVer:%" PRId64 ", replayStartVer:%" PRId64
                    ", lookbackSeconds:%d, fastRestartReplay:%d",
                    (uint64_t)pTask->task.streamId, pReader->addr.nodeId, pReader->startVer,
-                   pReader->savedVer, pReader->replayStartVer, tsStreamRestartReplaySeconds,
+                   pReader->savedVer, pReader->replayStartVer, pTask->restartReplaySeconds,
                    pReader->replayStartVer > pReader->startVer);
     } else if (endpoint == pReader->savedVer) {
       pReader->replayStartVer = pReader->savedVer;
@@ -23814,7 +23821,7 @@ static int32_t stTriggerTaskProcNestedRecoveryRsp(SStreamTriggerTask *pTask, SST
                    ", savedVer:%" PRId64 ", replayStartVer:%" PRId64
                    ", lookbackSeconds:%d, fastRestartReplay:%d",
                    (uint64_t)pTask->task.streamId, pReader->addr.nodeId, pReader->startVer,
-                   pReader->savedVer, pReader->replayStartVer, tsStreamRestartReplaySeconds,
+                   pReader->savedVer, pReader->replayStartVer, pTask->restartReplaySeconds,
                    pReader->replayStartVer > pReader->startVer);
     }
   }
@@ -37772,7 +37779,7 @@ static int32_t stRealtimeContextResolveRestartReplayLookup(SStreamTriggerTask *p
                ", savedVer:%" PRId64 ", replayStartVer:%" PRId64 ", lookbackSeconds:%d, fastRestartReplay:%d",
                (uint64_t)pTask->task.streamId, *(int32_t *)tSimpleHashGetKey(pProgress, NULL),
                pProgress->startVer, pProgress->savedVer, pProgress->replayStartVer,
-               tsStreamRestartReplaySeconds, pProgress->replayStartVer > pProgress->startVer);
+               pTask->restartReplaySeconds, pProgress->replayStartVer > pProgress->startVer);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -55532,6 +55539,47 @@ int32_t stRealtimePeriodMerge(SSTriggerPeriodCycle *pPending, SSTriggerPeriodCyc
   return TSDB_CODE_SUCCESS;
 }
 
+// A PERIOD trigger without ignore-no-data semantics must still run a calculation for every
+// tick even when the reader has produced no rows yet, or resumed from a checkpoint without
+// new input. Seed the known group set so the cycle has a group to dispatch: virtual-table
+// streams take their gids from the vtable metadata, while an ungrouped table stream always
+// has the implicit group 0.
+static int32_t stRealtimePeriodSeedGroups(SSTriggerRealtimeContext *pContext) {
+  SStreamTriggerTask *pTask = pContext->pTask;
+  int32_t             code = TSDB_CODE_SUCCESS;
+  if (pTask->isVirtualTable) {
+    if (IS_PATCHING_VITRUAL_TABLE(pContext)) return code;
+    int32_t                 iter = 0;
+    SSTriggerVirtTableInfo *pInfo = tSimpleHashIterate(pTask->pVirtTableInfos, NULL, &iter);
+    while (pInfo != NULL) {
+      int32_t nGids = pInfo->tbGids != NULL ? (int32_t)taosArrayGetSize(pInfo->tbGids) : 0;
+      int32_t count = nGids > 0 ? nGids : 1;
+      for (int32_t i = 0; i < count; ++i) {
+        int64_t gid = nGids > 0 ? *(int64_t *)TARRAY_GET_ELEM(pInfo->tbGids, i) : 0;
+        SSTriggerRealtimeGroup *pGroup = NULL;
+        code = stRealtimeContextGetOrCreateGroup(pContext, gid, pInfo->vgId, &pGroup);
+        if (code != TSDB_CODE_SUCCESS) return code;
+      }
+      pInfo = tSimpleHashIterate(pTask->pVirtTableInfos, pInfo, &iter);
+    }
+    return code;
+  }
+  if (pTask->hasPartitionBy || pTask->isRollup || tSimpleHashGetSize(pContext->pGroups) != 0) return code;
+  int32_t vgId = 0;
+  if (pContext->pReaderWalProgress != NULL) {
+    int32_t               iter = 0;
+    SSTriggerWalProgress *pProgress = tSimpleHashIterate(pContext->pReaderWalProgress, NULL, &iter);
+    if (pProgress != NULL && pProgress->pTaskAddr != NULL) vgId = pProgress->pTaskAddr->nodeId;
+  }
+  if (vgId == 0 && pTask->readerList != NULL && TARRAY_SIZE(pTask->readerList) > 0) {
+    SStreamTaskAddr *pReader = TARRAY_GET_ELEM(pTask->readerList, 0);
+    if (pReader != NULL) vgId = pReader->nodeId;
+  }
+  if (vgId <= 0) return code;
+  SSTriggerRealtimeGroup *pGroup = NULL;
+  return stRealtimeContextGetOrCreateGroup(pContext, 0, vgId, &pGroup);
+}
+
 static int32_t stRealtimePeriodFreeze(SSTriggerRealtimeContext *pContext) {
   SStreamTriggerTask   *pTask = pContext->pTask;
   SSTriggerPeriodState *pState = pContext->pPeriod;
@@ -55540,6 +55588,8 @@ static int32_t stRealtimePeriodFreeze(SSTriggerRealtimeContext *pContext) {
   int32_t               code = stRealtimePeriodSeal(pCycle, &sealed);
   if (code != TSDB_CODE_SUCCESS || !sealed) return code;
   if (!pTask->ignoreNoDataTrigger) {
+    code = stRealtimePeriodSeedGroups(pContext);
+    if (code != TSDB_CODE_SUCCESS) return code;
     int32_t                  iter = 0;
     SSTriggerRealtimeGroup **ppGroup = tSimpleHashIterate(pContext->pGroups, NULL, &iter);
     while (ppGroup != NULL) {
@@ -55576,6 +55626,10 @@ void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t
     *pCycles = 1;
     *pGroups = tSimpleHashGetSize(pContext->pPeriod->pPending->pGroups);
   }
+}
+
+int32_t stTriggerTestPeriodSeedGroups(SSTriggerRealtimeContext *pContext) {
+  return stRealtimePeriodSeedGroups(pContext);
 }
 #endif
 

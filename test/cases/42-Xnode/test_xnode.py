@@ -167,7 +167,7 @@ class TestXnode:
         1. Drop xnode force by endpoint and id
         2. Create xnode with endpoint and user/pass
         3. Create xnode with id only
-        4. Verify drain and normal drop retain unreachable xnodes
+        4. Verify failed DRAIN leaves UNDRAIN a no-op and normal DROP retains the xnode
         5. Force drop unreachable xnodes by endpoint and id
 
         Since: v3.4.0.0
@@ -178,6 +178,7 @@ class TestXnode:
 
         History:
             - 2025-12-30 GuiChuan Zhang Created
+            - 2026-12-23 sheyanjie Check idempotent UNDRAIN after a failed DRAIN
         """
 
         ep1 = f"xn-{self.suffix}-1:6050"
@@ -231,10 +232,7 @@ class TestXnode:
                 f"DRAIN XNODE {xnode_id}",
                 expectedErrno=0x8009,
             )
-            tdSql.error(
-                f"UNDRAIN XNODE {xnode_id}",
-                expectedErrno=0x8009,
-            )
+            tdSql.execute(f"UNDRAIN XNODE {xnode_id}", queryTimes=1)
             assert (
                 len(tdSql.query(f"SHOW XNODES where id = {xnode_id}", row_tag=True))
                 == 1

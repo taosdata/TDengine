@@ -456,7 +456,7 @@ SNode* createShowStmtWithCond(SAstCreateContext* pCxt, ENodeType type, SNode* pD
                               EOperatorType tableCondType);
 SNode* createShowXNodeResourcesWhereStmt(SAstCreateContext* pCxt, EXnodeResourceType resourceType,
                                          int8_t xnodeDsnOutputMode, SNode* pWhere);
-SNode* createShowXnodeStmtWithCond(SAstCreateContext* pCxt, ENodeType type, SNode* pWhere);
+SNode* createShowXnodeStmtWithCond(SAstCreateContext* pCxt, ENodeType type, int8_t mode, SNode* pWhere);
 SNode* createShowTablesStmt(SAstCreateContext* pCxt, SShowTablesOption option, SNode* pTbName,
                             EOperatorType tableCondType);
 SNode* createShowVTablesStmt(SAstCreateContext* pCxt, SShowTablesOption option, SNode* pTbName,
@@ -510,7 +510,7 @@ SNode* setBnodeOption(SAstCreateContext* pCxt, SNode* pOptions, const SToken* pO
 
 /** @section xnode XNode Statements */
 EXnodeResourceType setXnodeResourceType(SAstCreateContext* pCxt, const SToken* pResourceId);
-int8_t parseXnodeDsnOutputMode(SAstCreateContext* pCxt, const SToken* pMode);
+int8_t parseXnodeShowMode(SAstCreateContext* pCxt, const SToken* first, const SToken* second);
 
 SNode* createXnodeSourceAsDsn(SAstCreateContext* pCxt, const SToken* pToken);
 SNode* createXnodeSourceAsDatabase(SAstCreateContext* pCxt, const SToken* pToken);

@@ -98,6 +98,12 @@ static void mmProcessRpcMsg(SQueueInfo *pInfo, SRpcMsg *pMsg) {
   taosFreeQitem(pMsg);
 }
 
+static void mmProcessWriteRpcMsg(SQueueInfo *pInfo, SRpcMsg *pMsg) {
+  bool previous = mndWriteContextEnter();
+  mmProcessRpcMsg(pInfo, pMsg);
+  mndWriteContextLeave(previous);
+}
+
 typedef struct {
   FMndXnodeWrite writeFp;
   void          *arg;
@@ -124,7 +130,10 @@ static void mmProcessXnodeWrite(SQueueInfo *pInfo, void *item) {
   SMmXnodeWrite *write = *(SMmXnodeWrite **)item;
   taosFreeQitem(item);
   terrno = 0;
-  mmFinishXnodeWrite(write, write->writeFp(pMgmt->pMnode, write->arg));
+  bool previous = mndWriteContextEnter();
+  int32_t code = write->writeFp(pMgmt->pMnode, write->arg);
+  mndWriteContextLeave(previous);
+  mmFinishXnodeWrite(write, code);
 }
 
 static int32_t mmWaitXnodeWrite(SMmXnodeWrite *write) {
@@ -691,7 +700,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .min = 1,
       .max = 1,
       .name = "mnode-write",
-      .fp = (FItem)mmProcessRpcMsg,
+      .fp = (FItem)mmProcessWriteRpcMsg,
       .param = pMgmt,
   };
   if (wCfg.min != 1 || wCfg.max != 1) {
