@@ -522,7 +522,7 @@ class TestTimeAlignRecovery:
 
         def start(options=""):
             tdSql.execute(
-                "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p;seq:PREV:_raw_seq;beat:PREV:_raw_beat')) "
+                "create stream heartbeat count_window(1) from table(time_align(table meter, true, 'sample:PREV:_p;beat:PREV:_raw_beat')) "
                 f"stream_options({options}watermark(5s)|"
                 "pre_filter(beat=0 or beat=11 and sample_p=37 or beat=20 and sample=37 "
                 "or beat=21 and sample=38 or beat=30)) into beats_out as select _twstart as ws, _twrownum as n from probe"
