@@ -1775,6 +1775,7 @@ void stTriggerTestShrinkWalVersions(SSTriggerRealtimeContext *ctx,
                                     int64_t nowMonoUs);
 void stTriggerTestSetShadowCalloc(void *(*allocate)(int64_t, int64_t));
 void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t *pCycles, int64_t *pGroups);
+int32_t stTriggerTestPeriodSeedGroups(SSTriggerRealtimeContext *pContext);
 void stTriggerTestTrimRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
 void stTriggerTestClearRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
 const SArray *stTriggerTestStateOrigins(const SSTriggerStateTrueForRuntime *pRuntime);
