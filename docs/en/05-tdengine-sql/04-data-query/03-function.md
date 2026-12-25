@@ -4188,6 +4188,45 @@ SELECT TIME_FORMAT('12:34:56', '%H:%i:%s');  -- 12:34:56
 SELECT TIME_FORMAT('100:00:00', '%H %h %p'); -- 100 04 AM
 ```
 
+### SEC_TO_TIME
+
+```sql
+SEC_TO_TIME(seconds)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Converts `seconds` to a `[-]HH:MM:SS[.ffffff]` time value, following [MySQL 8.0 SEC_TO_TIME](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_sec-to-time).
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`, with a maximum content width of 17 bytes (`-838:59:59.ffffff`).
+
+**Applicable Data Types**
+
+- `seconds`: numeric types (integer, FLOAT, DOUBLE, DECIMAL), VARCHAR, NCHAR, or NULL.
+
+**Usage**:
+
+- Numeric values are read in decimal; text values follow MySQL's string-to-number prefix rules (leading whitespace and an optional sign are accepted, trailing characters are ignored). Text without any digit returns NULL.
+- Fractional seconds are rounded half away from zero to 6-digit microseconds; a carry may advance seconds or minutes. A zero result is always `00:00:00`, never `-00:00:00`.
+- Hours may exceed 23; the result range is `-838:59:59` to `838:59:59`. Values outside the range after rounding clip to the same-sign boundary with microseconds cleared, without per-row warnings.
+- TDengine has no separate `TIME` type and returns a string; numeric context (such as `SEC_TO_TIME(2378) + 0`) and client type metadata are not guaranteed to match MySQL.
+- The result is independent of the connection time zone and database precision. NULL or unparsable input returns NULL.
+
+**Example**:
+
+```sql
+SELECT SEC_TO_TIME(2378);                    -- 00:39:38
+SELECT SEC_TO_TIME(-2378);                   -- -00:39:38
+SELECT SEC_TO_TIME(86400);                   -- 24:00:00
+SELECT SEC_TO_TIME(2378.5);                  -- 00:39:38.500000
+SELECT SEC_TO_TIME(3020400);                 -- 838:59:59
+SELECT SEC_TO_TIME(NULL);                    -- NULL
+SELECT SEC_TO_TIME(' 2378abc');              -- 00:39:38
+SELECT TIME_FORMAT(SEC_TO_TIME(2378.5), '%H:%i:%s.%f');  -- 00:39:38.500000
+```
+
 ### DAY
 
 ```sql

@@ -265,6 +265,8 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_MYSQL_DATE_ADD,
   FUNCTION_TYPE_MYSQL_DATE_SUB,
   FUNCTION_TYPE_MYSQL_SUBDATE,
+  // SEC_TO_TIME: appended after SUBDATE so existing EFunctionType values (used by serialized plans) do not move.
+  FUNCTION_TYPE_MYSQL_SEC_TO_TIME,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,

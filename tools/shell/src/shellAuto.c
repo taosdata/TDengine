@@ -484,7 +484,7 @@ char* functions[] = {
     "time_format(",    "get_format(",
     "date_add(",       "date_sub(",
     "subdate(",        "maketime(",
-    "makedate(",
+    "makedate(",       "sec_to_time(",
     "case ",           "when "
 };
 

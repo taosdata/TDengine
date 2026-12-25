@@ -1588,6 +1588,88 @@ static bool mysqlParseTextSecondsMicros(const char* text, int32_t length, int64_
   return true;
 }
 
+// Clips a signed seconds value plus microsecond fraction to the MySQL TIME range [-838:59:59, 838:59:59].
+// fracMicros may reach 1000000 after rounding and then carries into the boundary check. A zero result is always
+// non-negative so that '-0' never formats as '-00:00:00'.
+static void mysqlSecondsClipMicros(uint64_t seconds, int32_t fracMicros, bool negative, int64_t* micros) {
+  const uint64_t maxSeconds = (uint64_t)(MYSQL_TIME_MAX_MICROS / 1000000LL);
+  int64_t        total = MYSQL_TIME_MAX_MICROS;
+  if (seconds <= maxSeconds) {
+    total = (int64_t)seconds * 1000000LL + fracMicros;
+    if (total > MYSQL_TIME_MAX_MICROS) total = MYSQL_TIME_MAX_MICROS;
+  }
+  *micros = negative && total != 0 ? -total : total;
+}
+
+// SEC_TO_TIME: reads a MySQL string-to-number prefix as signed seconds and rounds half away from zero to
+// microseconds. Leading whitespace and an optional sign are accepted; trailing characters are ignored. A rounded
+// fraction may carry 1000000 into whole seconds. Values beyond the TIME range clip to +/-MYSQL_TIME_MAX_MICROS;
+// returns false only when no digit is present.
+static bool mysqlSecondsTextMicros(const char* text, int32_t length, int64_t* micros) {
+  int32_t pos = 0;
+  while (pos < length && isspace((unsigned char)text[pos])) ++pos;
+  bool negative = false;
+  if (pos < length && (text[pos] == '+' || text[pos] == '-')) {
+    negative = text[pos] == '-';
+    ++pos;
+  }
+  uint64_t seconds = 0;
+  int32_t  digits = 0;
+  bool     overflow = false;
+  for (; pos < length && isdigit((unsigned char)text[pos]); ++pos) {
+    uint64_t digit = (uint64_t)(text[pos] - '0');
+    if (seconds > ((uint64_t)INT64_MAX - digit) / 10) {
+      // Record overflow and let the single digits/clip exit below handle it.
+      overflow = true;
+      break;
+    }
+    seconds = seconds * 10 + digit;
+    ++digits;
+  }
+  int32_t fracMicros = 0;
+  if (!overflow && pos < length && text[pos] == '.') {
+    ++pos;
+    int32_t scale = 100000;  // 10^5 down to 1, then 0 for the rounding digit, then -1 (ignore the rest).
+    for (; pos < length && isdigit((unsigned char)text[pos]); ++pos) {
+      if (scale > 0) {
+        fracMicros += (text[pos] - '0') * scale;
+      } else if (scale == 0 && text[pos] >= '5') {
+        ++fracMicros;
+      }
+      scale = scale > 0 ? scale / 10 : -1;
+      ++digits;
+    }
+  }
+  if (digits == 0) return false;
+  // An overflowed integer part is far beyond the TIME boundary, so its exact magnitude is irrelevant.
+  mysqlSecondsClipMicros(overflow ? UINT64_MAX : seconds, overflow ? 0 : fracMicros, negative, micros);
+  return true;
+}
+
+// SEC_TO_TIME(seconds): numeric inputs reuse mysqlNumberParts (exact DECIMAL / shortest round-trip float text, with
+// microsecond rounding); text inputs use mysqlSecondsTextMicros. Both paths clip to [-838:59:59, 838:59:59] AFTER
+// rounding so that a carried fraction cannot bypass the boundary. Returns false on unparseable input; the caller
+// writes the row-level NULL.
+static bool mysqlSecondsToMicros(const SScalarParam* param, int32_t row, SMySqlTimeScratch* scratch,
+                                 int32_t* code, int64_t* micros) {
+  int8_t type = GET_PARAM_TYPE(param);
+  // Explicit type dispatch: reserved or literal types (e.g. VARBINARY, BOOL) must never fall through into
+  // mysqlNumberParts/mysqlInteger and be interpreted as raw 8-byte integers.
+  if (IS_STR_DATA_TYPE(type)) {
+    const char* text = NULL;
+    int32_t     length = 0;
+    if (!mysqlInputText(param, row, &text, &length, scratch, code)) return false;
+    return mysqlSecondsTextMicros(text, length, micros);
+  }
+  if (!IS_NUMERIC_TYPE(type)) return false;
+  uint64_t intPart = 0;
+  int32_t  fracMicros = 0;
+  bool     negative = false;
+  if (!mysqlNumberParts(param, row, &intPart, &fracMicros, &negative)) return false;
+  mysqlSecondsClipMicros(intPart, fracMicros, negative, micros);
+  return true;
+}
+
 static bool mysqlScaleIntervalValue(int64_t raw, EMySqlTimeUnit unit, int64_t* result) {
   int64_t factor = 1;
   switch (unit) {
@@ -2081,6 +2163,22 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
       case FUNCTION_TYPE_MYSQL_SUBTIME:
         code = mysqlAddTimeRow(input, row, op == FUNCTION_TYPE_MYSQL_SUBTIME, output, scratch, &valid);
         break;
+      case FUNCTION_TYPE_MYSQL_SEC_TO_TIME: {
+        int64_t secondsMicros = 0;
+        valid = mysqlSecondsToMicros(&input[0], row, scratch, &code, &secondsMicros);
+        if (valid) {
+          char    buffer[32];
+          int32_t length = mysqlFormatTimeValue(secondsMicros, buffer, sizeof(buffer));
+          // Defensive: buffer[32] always fits the longest 19-byte TIME text, so a negative length is
+          // unreachable; keep row-loop error semantics (row-level NULL) instead of aborting the query.
+          if (length < 0) {
+            valid = false;
+            break;
+          }
+          code = mysqlWriteText(output, row, buffer, length, scratch);
+        }
+        break;
+      }
       case FUNCTION_TYPE_MYSQL_EXTRACT: {
         // Same lazy cache as TIMESTAMPDIFF: a constant unit is parsed once. An unknown unit stays INVALID, which
         // mysqlUnitValue turns into NULL, as before.
