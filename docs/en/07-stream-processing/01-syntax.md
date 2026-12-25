@@ -187,7 +187,7 @@ Applicable Scenarios: Suitable for event-time-based scheduled window calculation
 
 #### Select Trigger Data Source by Column
 
-Starting from `v3.5.0.0`, when you create a stream, you can specify one or more virtual table data columns in `INTERVAL` or standalone `SLIDING`, for example `INTERVAL(1h, 10m, current, voltage) SLIDING(5m)` or `SLIDING(5m, current)`. If you omit the column list, the existing trigger rules apply.
+Starting from `v3.4.5.0`, when you create a stream, you can specify one or more virtual table data columns in `INTERVAL` or standalone `SLIDING`, for example `INTERVAL(1h, 10m, current, voltage) SLIDING(5m)` or `SLIDING(5m, current)`. If you omit the column list, the existing trigger rules apply.
 
 - The trigger table must be a virtual supertable and must use `PARTITION BY tbname`. Column names must be ordinary data columns of the table; the primary timestamp column, tags, and expressions are not supported. Nested windows and external data sources do not support this column parameter.
 - Each virtual child table determines its driving tables from the references of the selected columns. When multiple columns reference the same entity table, writes to that table participate in trigger evaluation only once. If a write updates only other columns of a driving table, or writes `NULL` to the selected columns, that write still participates in trigger evaluation.

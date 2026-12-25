@@ -30,14 +30,14 @@ The result type of an arithmetic operation is determined by its operand types:
 | --- | :----------: | -------------------------------- | ------------------------- |
 | 1   |     &        | Numeric types, `VARBINARY`, `BLOB` | Bitwise AND, binary operator |
 | 2   |     \|       | Numeric types, `VARBINARY`, `BLOB` | Bitwise OR, binary operator |
-| 3   |     >>       | Numeric types, `VARBINARY`, `BLOB` | Logical right shift, binary operator, supported from `v3.5.0.0` |
-| 4   |    \<\<      | Numeric types, `VARBINARY`, `BLOB` | Left shift, binary operator, supported from `v3.5.0.0` |
-| 5   |     ~        | Numeric types, `VARBINARY`, `BLOB` | Bitwise NOT, unary operator, supported from `v3.5.0.0` |
-| 6   |     ^        | Numeric types, `VARBINARY`, `BLOB` | Bitwise XOR, binary operator, supported from `v3.5.0.0` |
+| 3   |     >>       | Numeric types, `VARBINARY`, `BLOB` | Logical right shift, binary operator, supported from `v3.4.5.0` |
+| 4   |    \<\<      | Numeric types, `VARBINARY`, `BLOB` | Left shift, binary operator, supported from `v3.4.5.0` |
+| 5   |     ~        | Numeric types, `VARBINARY`, `BLOB` | Bitwise NOT, unary operator, supported from `v3.4.5.0` |
+| 6   |     ^        | Numeric types, `VARBINARY`, `BLOB` | Bitwise XOR, binary operator, supported from `v3.4.5.0` |
 
 Bitwise operators follow MySQL 8.0 semantics:
 
-- Numeric operands are evaluated as unsigned 64-bit integers and the result type is `BIGINT UNSIGNED` (for `&` and `|` the result type is `BIGINT UNSIGNED` since `v3.5.0.0`; it was `BIGINT` before).
+- Numeric operands are evaluated as unsigned 64-bit integers and the result type is `BIGINT UNSIGNED` (for `&` and `|` the result type is `BIGINT UNSIGNED` since `v3.4.5.0`; it was `BIGINT` before).
 - Floating-point values and `DECIMAL` are rounded half away from zero first (`1.9` becomes `2`, `2.5` becomes `3`, `-1.9` becomes `-2`); out-of-range values are treated as the maximum or minimum `BIGINT` value and `NaN` becomes `0`.
 - A `TIMESTAMP` operand is converted to the `YYYYMMDDHHMMSS` integer in the connection time zone (the `timezone` setting), with the sub-second part dropped.
 - `VARBINARY` and `BLOB` operands are evaluated byte by byte as binary strings, and the result has the same length as the operand. When an operand is `BLOB`, the result type is `BLOB`; otherwise it is `VARBINARY`. `&`, `|`, and `^` require both binary operands to have the same length and report an error otherwise; for `>>` and `<<` the bit operand may be a binary string while the shift count remains numeric; `~` returns a result of the same length as its operand.
@@ -104,7 +104,7 @@ MATCH/REGEXP/RLIKE and NMATCH/NOT REGEXP/NOT RLIKE conditions use regular expres
 
 - Supports POSIX regular expressions; see [Regular Expression Filtering](./01-query.md#regular-expression-filtering) for details.
 - When MATCH matches a regular expression, it returns TRUE. When NMATCH does not match a regular expression, it returns TRUE.
-- `RLIKE` is a synonym of `REGEXP`, supported since v3.5.0.0, and shares the implementation of `MATCH`. If either operand is `NULL`, the result is `NULL`, and so is `NOT RLIKE`. The operator form has no `match_type`; use [REGEXP_LIKE](./03-function.md#regexp_like) for case-insensitive and other options.
+- `RLIKE` is a synonym of `REGEXP`, supported since v3.4.5.0, and shares the implementation of `MATCH`. If either operand is `NULL`, the result is `NULL`, and so is `NOT RLIKE`. The operator form has no `match_type`; use [REGEXP_LIKE](./03-function.md#regexp_like) for case-insensitive and other options.
 - `RLIKE` is a keyword, but `rlike` can still be used unquoted as a database, table, column or tag name. The one exception is a column alias without `AS` that directly follows an expression: `SELECT c rlike FROM t` is parsed as the operator and fails with a syntax error. Write `AS rlike` or `` `rlike` `` instead.
 - The result type is `BOOL` and is displayed as `true` / `false`, not `1` / `0` as in MySQL. Use `CAST(... AS INT)` when an integer is needed.
 - Regular-expression filtering applies only to table names (`tbname`) and `BINARY` / `NCHAR` values. See [Regular Expression Filtering](./01-query.md#regular-expression-filtering).
@@ -116,7 +116,7 @@ MATCH/REGEXP/RLIKE and NMATCH/NOT REGEXP/NOT RLIKE conditions use regular expres
 | --- | :----------: | ------------------- | ------------------------------------------------------------------------------- |
 | 1   |     AND      | BOOL                | Logical AND, returns TRUE if both conditions are TRUE. Returns FALSE if any is FALSE |
 | 2   |      OR      | BOOL                | Logical OR, returns TRUE if any condition is TRUE. Returns FALSE if both are FALSE |
-| 3   |     NOT      | All types except `BLOB`, `MEDIUMBLOB`, `JSON` | Logical NOT: `NOT 0` returns 1, `NOT non-zero` returns 0, `NOT NULL` returns NULL. Arbitrary expression positions supported from `v3.5.0` |
+| 3   |     NOT      | All types except `BLOB`, `MEDIUMBLOB`, `JSON` | Logical NOT: `NOT 0` returns 1, `NOT non-zero` returns 0, `NOT NULL` returns NULL. Arbitrary expression positions supported from `v3.4.5` |
 | 4   |      !       | BOOL                | Symbolic form of `NOT`; `!expr` is `NOT expr` |
 
 `!` has the same precedence as unary `-` and is tighter than keyword `NOT`, so `!2 = 1` is evaluated as `(!2) = 1` while `NOT 2 = 1` is `NOT (2 = 1)`. `!!expr` applies `!` twice, and `!NULL` returns `NULL`. `!=` is a single "not equal" comparison operator and is not affected by `!`.

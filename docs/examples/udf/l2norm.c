@@ -44,7 +44,7 @@ DLL_EXPORT int32_t l2norm(SUdfDataBlock* block, SUdfInterBuf* interBuf, SUdfInte
 
   for (int32_t i = 0; i < block->numOfCols; ++i) {
     SUdfColumn* col = block->udfCols[i];
-    // Integer arithmetic keeps a 64-bit integer result since v3.5.0.0, so an
+    // Integer arithmetic keeps a 64-bit integer result since v3.4.5.0, so an
     // expression such as `f1 - f2` may reach the UDF as BIGINT instead of
     // DOUBLE; accept the whole integer family rather than only INT/DOUBLE.
     switch (col->colMeta.type) {
