@@ -1328,7 +1328,11 @@ typedef struct SStreamRecalcPersistReq {
   TSKEY   start;
   TSKEY   end;
   int64_t requestTimeMs;
+  bool    notifyHistory;
 } SStreamRecalcPersistReq;
+
+int32_t tEncodeStreamRecalcNotifyOptions(SEncoder *pEncoder, const SArray *pRequests);
+int32_t tDecodeStreamRecalcNotifyOptions(SDecoder *pDecoder, SArray *pRequests);
 
 typedef struct {
   char                name[TSDB_STREAM_FNAME_LEN];

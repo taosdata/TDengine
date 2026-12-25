@@ -605,7 +605,7 @@ SNode* createDropStreamStmt(SAstCreateContext* pCxt, bool ignoreNotExists, SNode
 SNode* createReloadStreamStmt(SAstCreateContext* pCxt, SToken* pDb, SToken* pStream);
 SNode* createPauseStreamStmt(SAstCreateContext* pCxt, bool ignoreNotExists, SNode* pStream);
 SNode* createResumeStreamStmt(SAstCreateContext* pCxt, bool ignoreNotExists, bool ignoreUntreated, SNode* pStream);
-SNode* createRecalcStreamStmt(SAstCreateContext* pCxt, SNode* pStream, SNode* pRange);
+SNode* createRecalcStreamStmt(SAstCreateContext* pCxt, SNode* pStream, SNode* pRange, bool notifyHistory);
 SNode* createKillStmt(SAstCreateContext* pCxt, ENodeType type, const SToken* pId);
 SNode* createKillTransStmt(SAstCreateContext* pCxt, ENodeType type, const SToken* pId);
 SNode* createKillCompactStmt(SAstCreateContext* pCxt, const SToken* pId, bool force);

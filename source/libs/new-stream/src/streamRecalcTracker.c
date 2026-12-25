@@ -68,6 +68,7 @@ struct SStreamRecalcAttemptState {
   EStreamRecalcAttemptStatus   status;
   int32_t                      firstErrorCode;
   bool                         registrationClosed;
+  bool                         limitProgressToScan;
   int64_t                      gid;
   SStreamProgressRange         scanRange;
   SStreamProgressRange         calcRange;
@@ -928,6 +929,10 @@ int32_t stRecalcAttemptCreate(size_t contributorCapacity, SStreamRecalcAttemptSt
   return TSDB_CODE_SUCCESS;
 }
 
+void stRecalcAttemptLimitProgressToScan(SStreamRecalcAttemptState *pAttempt) {
+  pAttempt->limitProgressToScan = true;
+}
+
 void stRecalcAttemptDestroy(SStreamRecalcAttemptState **ppAttempt) {
   if (ppAttempt == NULL || *ppAttempt == NULL) return;
   SStreamRecalcAttemptState *pAttempt = *ppAttempt;
@@ -1003,11 +1008,12 @@ int32_t stRecalcTrackerActivateAttempt(SStreamRecalcTracker *pTracker, SStreamRe
     if (pJob != NULL && stRecalcStatusCanTransition(pJob->status, STREAM_RECALC_STATUS_RUNNING)) {
       pJob->status = STREAM_RECALC_STATUS_RUNNING;
     }
-    if (pJob != NULL && pJob->requestedRange.end == TSKEY_MAX) {
-      // FROM without TO scans only through this group's captured stream progress. Keep the original range
-      // for contributor identity and snapshots; retries reuse the same attempt and progress end.
+    if (pJob != NULL && (pJob->requestedRange.end == TSKEY_MAX || pAttempt->limitProgressToScan)) {
+      // Keep the original range for contributor identity and snapshots.
+      // Retries reuse this attempt and its captured progress end.
       SStreamRecalcGroupProgress *pGroup = stGetGroupProgress(pJob, gid);
-      stUpdateGroupProgress(pJob, pGroup, pGroup->committedThrough, TMAX(pJob->requestedRange.start, scanRange.end));
+      TSKEY progressEnd = TMAX(pJob->requestedRange.start, TMIN(pJob->requestedRange.end, scanRange.end));
+      stUpdateGroupProgress(pJob, pGroup, pGroup->committedThrough, progressEnd);
       stRefreshJobProgress(pTracker, pJob);
     }
   }

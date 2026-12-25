@@ -4299,6 +4299,8 @@ static int32_t msmDeployStreamTasks(SStmGrpCtx* ctx, SStreamObj* stream, SStmSta
   code = msmBuildDeployDraft(&buildCtx, &built, &snapshot);
 
   SStreamRecalcRestore restore = {0};
+  SArray*              recalcRestoreLogs = NULL;
+  bool                 restoreCommitted = false;
   bool                 retried = false;
 _prepare_recalcs:
   if (!code) {
@@ -4314,6 +4316,7 @@ _prepare_recalcs:
     if (capture && !code) {
       code = mndStreamRecalcPrepareRestore(stream, &restore, built.triggerTask->id.taskId,
                                            built.triggerTask->id.seriousId);
+      if (!code) mndStreamRecalcCollectRestoreLogs(id, &restore, &recalcRestoreLogs);
     }
   }
 
@@ -4333,7 +4336,8 @@ _prepare_recalcs:
     code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
   }
   if (valid && !code) code = msmValidateDraftPlacement(ctx->pMnode, &draft, placement, &snapshot);
-  if (valid && !code && !mndStreamRecalcCommitRestore(current, live, &restore)) {
+  if (valid && !code) restoreCommitted = mndStreamRecalcCommitRestore(current, live, &restore);
+  if (valid && !code && !restoreCommitted) {
     if (!retried) {
       retried = true;
       mndReleaseStream(ctx->pMnode, current);
@@ -4341,6 +4345,7 @@ _prepare_recalcs:
       taosWUnLockLatch(&mStreamMgmt.heartbeatLock);
       taosArrayDestroy(restore.records);
       restore.records = NULL;
+      taosArrayClear(recalcRestoreLogs);
       live = NULL;
       goto _prepare_recalcs;
     }
@@ -4384,6 +4389,8 @@ _release_draft:
   if (current) mndReleaseStream(ctx->pMnode, current);
   taosWUnLockLatch(&mStreamMgmt.runtimeLock);
   taosWUnLockLatch(&mStreamMgmt.heartbeatLock);
+  if (restoreCommitted) mndStreamRecalcPrintRestoreLogs(recalcRestoreLogs);
+  taosArrayDestroy(recalcRestoreLogs);
   taosArrayDestroy(restore.records);
   msmDestroyDeployDraft(&draft);
   mstResetSStmStatus(&built);
@@ -5277,7 +5284,8 @@ void msmUndeployStream(SMnode* pMnode, int64_t streamId, char* streamName) {
   taosRUnLockLatch(&mStreamMgmt.runtimeLock);
 }
 
-int32_t msmRecalcStream(SMnode* pMnode, SStreamObj* pStreamObj, const STimeWindow* pRange, const SRpcMsg* pReq) {
+int32_t msmRecalcStream(SMnode* pMnode, SStreamObj* pStreamObj, const STimeWindow* pRange, bool notifyHistory,
+                         const SRpcMsg* pReq) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   int64_t streamId = pStreamObj->pCreate->streamId;
@@ -5295,7 +5303,7 @@ int32_t msmRecalcStream(SMnode* pMnode, SStreamObj* pStreamObj, const STimeWindo
     goto _exit;
   }
 
-  TAOS_CHECK_EXIT(mndStreamRecalcAccept(pMnode, pStreamObj, pStream, pRange, pReq));
+  TAOS_CHECK_EXIT(mndStreamRecalcAccept(pMnode, pStreamObj, pStream, pRange, notifyHistory, pReq));
 
 _exit:
 
@@ -6945,6 +6953,9 @@ int32_t msmWatchRecordNewTask(SStmGrpCtx* pCtx, SStmTaskStatusMsg* pTask) {
   SStreamObj*          stream = NULL;
   SStmStatus           initial = {0};
   SStreamRecalcRestore restore = {0};
+  SArray**             ppRestoreLogs = pCtx->ppRecalcRestoreLogs;
+  size_t               initialLogs = ppRestoreLogs == NULL ? 0 : taosArrayGetSize(*ppRestoreLogs);
+  bool                 restoreCommitted = false;
 
   // Before the first replicated STOP a replacement has no checkpoint floor or START fence.
   // Keep the exact owner addressable for ARM retry or THAW. Only the transaction can unfreeze it.
@@ -7036,6 +7047,7 @@ int32_t msmWatchRecordNewTask(SStmGrpCtx* pCtx, SStmTaskStatusMsg* pTask) {
       if (!code && trigger) {
         code = mndStreamRecalcCaptureRecords(observed ? observed : &initial, &restore);
         if (!code) code = mndStreamRecalcPrepareRestore(stream, &restore, pTask->taskId, pTask->seriousId);
+        if (!code) mndStreamRecalcCollectRestoreLogs(streamId, &restore, ppRestoreLogs);
       }
       if (code) goto _exit;
       (void)mstWaitLock(&mStreamMgmt.actionQLock, false);
@@ -7059,7 +7071,8 @@ int32_t msmWatchRecordNewTask(SStmGrpCtx* pCtx, SStmTaskStatusMsg* pTask) {
       memset(&initial, 0, sizeof(initial));
       observed = taosHashGet(mStreamMgmt.streamMap, &streamId, sizeof(streamId));
     }
-    if (trigger && !mndStreamRecalcCommitRestore(stream, observed, &restore)) {
+    if (trigger) restoreCommitted = mndStreamRecalcCommitRestore(stream, observed, &restore);
+    if (trigger && !restoreCommitted) {
       // The next WATCH report retries adoption. If WATCH ends first, its missing-trigger check schedules recovery.
       mstsDebug("defer WATCH trigger %" PRIx64 " after recalculation restore conflict", pTask->taskId);
       break;
@@ -7071,6 +7084,9 @@ int32_t msmWatchRecordNewTask(SStmGrpCtx* pCtx, SStmTaskStatusMsg* pTask) {
 _exit:
   if (stream) mndReleaseStream(pCtx->pMnode, stream);
   if (initial.streamName) mstDestroySStmStatus(&initial);
+  if (!restoreCommitted && ppRestoreLogs != NULL && *ppRestoreLogs != NULL) {
+    taosArrayPopTailBatch(*ppRestoreLogs, taosArrayGetSize(*ppRestoreLogs) - initialLogs);
+  }
   taosArrayDestroy(restore.records);
   return code;
 }
@@ -10254,7 +10270,8 @@ int32_t msmHandleStreamHbMsg(SMnode* pMnode, int64_t currTs, SStreamHbMsg* pHb, 
   int32_t          code = TSDB_CODE_SUCCESS;
   bool             recalcStartDeferred = false;
   SArray*          inputs = NULL;
-  SStmGrpCtx       ctx = {.pMnode = pMnode, .currTs = currTs, .pReq = pHb};
+  SArray*          recalcRestoreLogs = NULL;
+  SStmGrpCtx       ctx = {.pMnode = pMnode, .currTs = currTs, .pReq = pHb, .ppRecalcRestoreLogs = &recalcRestoreLogs};
   SMStreamHbRspMsg rsp = {0};
   rsp.streamGId = pHb->streamGId;
   rsp.readerDeployEpoch = pHb->readerDeployEpoch;
@@ -10316,6 +10333,8 @@ _exit:
 
   taosRUnLockLatch(&mStreamMgmt.runtimeLock);
   taosRUnLockLatch(&mStreamMgmt.heartbeatLock);
+  mndStreamRecalcPrintRestoreLogs(recalcRestoreLogs);
+  taosArrayDestroy(recalcRestoreLogs);
   msmEncodeStreamHbRsp(code, &pReq->info, &rsp, pRspMsg);
 #ifdef TD_ENTERPRISE
   msmFinishSchemaResponse(&ctx, pRspMsg->code == 0 && pRspMsg->pCont != NULL);
