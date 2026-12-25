@@ -40,6 +40,8 @@ class TestFunScaTime:
 
         History:
             - 2026-12-23 created for TIME(expr)
+            - 2026-12-25 SimonGuan keep integer inserts within tinyint column ranges
+            - 2026-12-25 keep datetime-string microseconds and use a us-precision table
 
         """
         self.check_null_and_basic()
@@ -58,8 +60,9 @@ class TestFunScaTime:
             "c4 tinyint, c5 smallint, c6 tinyint unsigned, c7 smallint unsigned, "
             "c8 int unsigned, c9 bigint unsigned)"
         )
+        # c4/c6 are TINYINT / TINYINT UNSIGNED, so 1000 overflows those columns.
         tdSql.execute("insert into t values('2020-01-01 12:34:56', 1, 100, '2020-01-01 12:34:56', "
-                      "1000, 1000, 1000, 1000, 1000, 1000)")
+                      "100, 1000, 200, 1000, 1000, 1000)")
 
         tdSql.query("select time(null)")
         tdSql.checkData(0, 0, None)
@@ -97,11 +100,18 @@ class TestFunScaTime:
         tdSql.query("select time('2020-01-01 12:34:56.123456')")
         tdSql.checkData(0, 0, "12:34:56.123456")
 
+        # TIMESTAMP precision is database-level; TIMESTAMP(6) is not valid syntax.
+        tdSql.execute("drop database if exists db_time_us")
+        tdSql.execute("create database db_time_us precision 'us'")
+        tdSql.execute("use db_time_us")
         tdSql.execute("drop table if exists t_us")
-        tdSql.execute("create table t_us(ts timestamp(6))")
-        tdSql.execute("insert into t_us values('2020-01-01 12:34:56.123456')")
+        tdSql.execute("create table t_us(ts timestamp, v int)")
+        tdSql.execute(
+            "insert into t_us values('2020-01-01 12:34:56.123456', 1)"
+        )
         tdSql.query("select time(ts) from t_us")
         tdSql.checkData(0, 0, "12:34:56.123456")
+        tdSql.execute("use db_time")
 
     def check_invalid_values_and_types(self):
         tdSql.query("select time('abc')")

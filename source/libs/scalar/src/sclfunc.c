@@ -8601,9 +8601,18 @@ int32_t timeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
 
     char   *data = colDataGetData(pInput[0].columnData, rowIdx);
     int64_t ts = 0;
+    // Timestamp/integer inputs keep the trailing statement/column precision.
+    // Datetime strings are parsed at nanoseconds so TIME() can keep up to 6
+    // fractional digits even when the statement precision is milliseconds.
+    int64_t evalPrec = precision;
 
     if (IS_VAR_DATA_TYPE(type)) {
-      int32_t convertCode = convertStringToTimestamp(type, data, precision, &ts, pInput->tz, pInput->charsetCxt);
+      int32_t convertCode = convertStringToTimestamp(
+          type, data, TSDB_TIME_PRECISION_NANO, &ts, pInput->tz,
+          pInput->charsetCxt);
+      if (convertCode == TSDB_CODE_SUCCESS) {
+        evalPrec = TSDB_TIME_PRECISION_NANO;
+      }
       if (convertCode != TSDB_CODE_SUCCESS) {
         // Fallback for pure TIME strings (e.g. "12:34:56.123456") which are valid for TIME() but may not be
         // accepted by convertStringToTimestamp().
@@ -8664,10 +8673,10 @@ int32_t timeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
     }
 
     struct STm tm = {0};
-    code = taosTs2Tm(ts, (int32_t)precision, &tm, pInput->tz);
+    code = taosTs2Tm(ts, (int32_t)evalPrec, &tm, pInput->tz);
     if (code != TSDB_CODE_SUCCESS) {
       qDebug("timeFunction: taosTs2Tm failed, row=%d, ts=%" PRId64 ", precision=%" PRId64 ", code=%d", rowIdx, ts,
-             precision, code);
+             evalPrec, code);
       colDataSetNULL(pOutput->columnData, rowIdx);
       code = TSDB_CODE_SUCCESS;
       continue;
@@ -8676,7 +8685,7 @@ int32_t timeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
     // Map precision explicitly: ms -> 3 digits; us/ns -> 6 digits (ns truncated);
     // seconds -> no fractional part; unknown precision -> no fractional part with a debug log.
     int32_t fracDigits = 0;
-    switch ((int32_t)precision) {
+    switch ((int32_t)evalPrec) {
       case TSDB_TIME_PRECISION_MILLI:
         fracDigits = 3;
         break;
@@ -8688,7 +8697,7 @@ int32_t timeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
         fracDigits = 0;
         break;
       default:
-        qDebug("timeFunction: unknown precision=%" PRId64 ", omit fractional seconds", precision);
+        qDebug("timeFunction: unknown precision=%" PRId64 ", omit fractional seconds", evalPrec);
         fracDigits = 0;
         break;
     }
