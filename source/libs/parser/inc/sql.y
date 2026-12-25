@@ -70,7 +70,7 @@ int32_t taosParseShortWeekday(const char* str);
 %left UNION ALL MINUS EXCEPT INTERSECT.
 %left NK_PH.
 %right NOT.
-%left NK_LT NK_GT NK_LE NK_GE NK_EQ NK_NE NK_BANG_NE LIKE MATCH NMATCH REGEXP CONTAINS BETWEEN IS IN.
+%left NK_LT NK_GT NK_LE NK_GE NK_EQ NK_NE NK_BANG_NE LIKE MATCH NMATCH REGEXP RLIKE CONTAINS BETWEEN IS IN.
 %left NK_BITOR.
 %left NK_BITAND.
 %left NK_LSHIFT NK_RSHIFT.
@@ -2788,6 +2788,9 @@ function_expression(A) ::=
   substr_func(B) NK_LP expr_or_subquery(C) FROM expr_or_subquery(D) NK_RP(E).                         { A = createRawExprNodeExt(pCxt, &B, &E, createSubstrFunctionNode(pCxt, releaseRawExprNode(pCxt, C), releaseRawExprNode(pCxt, D))); }
 function_expression(A) ::=
   substr_func(B) NK_LP expr_or_subquery(C) FROM expr_or_subquery(D) FOR expr_or_subquery(E) NK_RP(F). { A = createRawExprNodeExt(pCxt, &B, &F, createSubstrFunctionNodeExt(pCxt, releaseRawExprNode(pCxt, C), releaseRawExprNode(pCxt, D), releaseRawExprNode(pCxt, E))); }
+/* REGEXP_REPLACE is a keyword only because of the tag-value rule column_tag_expr_value above; accept it
+ * as an ordinary function name as well. The two rules live in different statements and do not conflict. */
+function_expression(A) ::= REGEXP_REPLACE(B) NK_LP expression_list(C) NK_RP(D).                      { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= REPLACE(B) NK_LP expression_list(C) NK_RP(D).                              { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 /* LEFT and RIGHT are join keywords, INSERT is a statement keyword; they are accepted as function
  * names only when directly followed by '(', which never happens in their keyword positions. */
@@ -3051,6 +3054,8 @@ compare_op(A) ::= MATCH.                                                        
 compare_op(A) ::= NMATCH.                                                         { A = OP_TYPE_NMATCH; }
 compare_op(A) ::= REGEXP.                                                         { A = OP_TYPE_MATCH; }
 compare_op(A) ::= NOT REGEXP.                                                     { A = OP_TYPE_NMATCH; }
+compare_op(A) ::= RLIKE.                                                          { A = OP_TYPE_MATCH; }
+compare_op(A) ::= NOT RLIKE.                                                      { A = OP_TYPE_NMATCH; }
 compare_op(A) ::= CONTAINS.                                                       { A = OP_TYPE_JSON_CONTAINS; }
 
 %type in_op                                                                       { EOperatorType }
@@ -3777,7 +3782,7 @@ ext_alter_clause(A) ::= OPTIONS NK_LP ext_option_list(B) NK_RP.                 
 
 %fallback NK_ID MOD FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP GET_FORMAT DATE_ADD DATE_SUB SUBDATE
   FOLLOWING OPEN OVER PRECEDING ROWS UNBOUNDED HOST META VALUE
-  EXTERNAL SOURCE SOURCES REFRESH OPTIONS SCHEMA TYPE PASSWORD REFERENCE UNKNOWN DIV.
+  EXTERNAL SOURCE SOURCES REFRESH OPTIONS SCHEMA TYPE PASSWORD REFERENCE UNKNOWN DIV RLIKE.
 %fallback ABORT AFTER ATTACH BEFORE BEGIN BITAND BITNOT BITOR BLOCKS CHANGE COMMA CONCAT CONFLICT COPY DEFERRED DELIMITERS DETACH DIVIDE DOT EACH END FAIL
   FILE FOR GLOB ID IMMEDIATE IMPORT INITIALLY INSTEAD ISNULL KEY MODULES NK_BITNOT NK_SEMI NOTNULL OF PLUS PRIVILEGE RAISE RESTRICT ROW SEMI STAR STATEMENT
   STRICT STRING TIMES VALUES VARIABLE VIEW WAL.

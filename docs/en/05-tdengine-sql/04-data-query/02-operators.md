@@ -69,7 +69,7 @@ TDengine supports `UNION ALL` and `UNION` operators. UNION ALL combines the resu
 | 9   |       LIKE          | BINARY, NCHAR, and VARCHAR                                               | Matches the specified pattern string with wildcard |
 | 10  |      NOT LIKE       | BINARY, NCHAR, and VARCHAR                                               | Does not match the specified pattern string with wildcard |
 | 11  |   MATCH, NMATCH     | BINARY, NCHAR, and VARCHAR                                               | Regular expression match   |
-| 12  |   REGEXP, NOT REGEXP     | BINARY, NCHAR, and VARCHAR                                               | Regular expression match   |
+| 12  |   REGEXP / RLIKE, NOT REGEXP / NOT RLIKE     | BINARY, NCHAR, and VARCHAR                            | Regular expression match   |
 | 13  |     CONTAINS        | JSON                                                                     | Whether a key exists in JSON |
 | 14  |     ISNULL          | All types                                                                | Whether it is a null value      |
 | 15  |     ISNOTNULL       | All types                                                                | Whether it is not a null value  |
@@ -100,10 +100,13 @@ LIKE conditions use wildcard strings for matching checks, with the following rul
 - If you want to match an underscore character that is originally in the string, you can write it as \_ in the wildcard string, i.e., add a backslash to escape it.
 - The wildcard string cannot exceed 100 bytes in length. It is not recommended to use too long wildcard strings, as it may severely affect the performance of the LIKE operation.
 
-MATCH/REGEXP and NMATCH/NOT REGEXP conditions use regular expressions for matching, with the following rules:
+MATCH/REGEXP/RLIKE and NMATCH/NOT REGEXP/NOT RLIKE conditions use regular expressions for matching, with the following rules:
 
 - Supports POSIX regular expressions; see [Regular Expression Filtering](./01-query.md#regular-expression-filtering) for details.
 - When MATCH matches a regular expression, it returns TRUE. When NMATCH does not match a regular expression, it returns TRUE.
+- `RLIKE` is a synonym of `REGEXP`, supported since v3.5.0.0, and shares the implementation of `MATCH`. If either operand is `NULL`, the result is `NULL`, and so is `NOT RLIKE`. The operator form has no `match_type`; use [REGEXP_LIKE](./03-function.md#regexp_like) for case-insensitive and other options.
+- `RLIKE` is a keyword, but `rlike` can still be used unquoted as a database, table, column or tag name. The one exception is a column alias without `AS` that directly follows an expression: `SELECT c rlike FROM t` is parsed as the operator and fails with a syntax error. Write `AS rlike` or `` `rlike` `` instead.
+- The result type is `BOOL` and is displayed as `true` / `false`, not `1` / `0` as in MySQL. Use `CAST(... AS INT)` when an integer is needed.
 - Regular-expression filtering applies only to table names (`tbname`) and `BINARY` / `NCHAR` values. See [Regular Expression Filtering](./01-query.md#regular-expression-filtering).
 - The length of the regular expression string cannot exceed 128 bytes. You can set and adjust the maximum allowed regular expression string length through the parameter maxRegexStringLen, which is a client configuration parameter and requires restarting the client to take effect.
 

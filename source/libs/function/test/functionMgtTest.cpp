@@ -2661,6 +2661,10 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
   // Serialized plans store funcType, so new members must follow the existing ones without shifting them.
   static_assert(FUNCTION_TYPE_MYSQL_FORMAT == FUNCTION_TYPE_SYSDATE + 1, "existing enum values must not move");
   static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF == FUNCTION_TYPE_MYSQL_FORMAT + 1, "append after FORMAT");
+  // SEC_TO_TIME was appended after SUBDATE on dev; keep the REGEXP group after that last MySQL date/time entry.
+  static_assert(FUNCTION_TYPE_REGEXP_LIKE == FUNCTION_TYPE_MYSQL_SEC_TO_TIME + 1,
+                "REGEXP group follows MySQL date/time block");
+  static_assert(FUNCTION_TYPE_REGEXP_REPLACE == FUNCTION_TYPE_REGEXP_LIKE + 3, "REGEXP group is contiguous");
   // The date-time group (TIMESTAMPDIFF..SUBTIME) must be contiguous and must end at SUBTIME: fmIsMySqlTimeFunc and the
   // operation code below rely on that upper bound, so a member added inside the group fails to build here.
   static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF + 3 == FUNCTION_TYPE_MYSQL_SUBTIME, "date-time group is contiguous");
@@ -2703,8 +2707,11 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
   }
   EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_SYSDATE));
   EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_FORMAT));
+  EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_REGEXP_LIKE));
+  EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_REGEXP_REPLACE));
   EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_CURDATE));
   EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_YEARWEEK));
+  EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_SEC_TO_TIME));
 }
 
 TEST(FunctionMgtTest, validatesMySqlTimestampAddRuntimeContext) {

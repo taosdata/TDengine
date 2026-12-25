@@ -498,6 +498,7 @@ description: 保留关键字列表
 | `RETENTIONS`     | |
 | `REVOKE`         | |
 | `RIGHT`          | |
+| `RLIKE`          | `v3.5.0.0`+ |
 | `ROLE`           | |
 | `ROLES`          | |
 | `ROLLBACK`       | `v3.4.2.0`+ |
