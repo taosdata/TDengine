@@ -3808,6 +3808,24 @@ static int32_t translateDate(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t translateTime(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  // TIME(expr): extract time part from datetime/time expression and return VARCHAR.
+  // Reuse DATE()'s input validation and precision propagation to keep behavior consistent.
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+
+  int32_t code = addUint8Param(&pFunc->pParameterList,
+                               timeInputPrecision(pFunc));
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  // Hours are restricted to 00..23, so the widest result is "HH:MM:SS.ffffff" (15 bytes).
+  // Keep 32 bytes to cover VARSTR_HEADER_SIZE, NUL terminator and future headroom.
+  int32_t bytes = 32;
+  pFunc->node.resType = (SDataType){.bytes = bytes, .type = TSDB_DATA_TYPE_VARCHAR};
+  return TSDB_CODE_SUCCESS;
+}
+
 static bool mysqlTimeStringType(int8_t type) {
   return type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_BINARY ||
          type == TSDB_DATA_TYPE_NCHAR || type == TSDB_DATA_TYPE_NULL;
@@ -11707,6 +11725,30 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .initFunc     = NULL,
     .sprocessFunc = convFunction,
     .finalizeFunc = NULL,
+  },
+  // Append TIME() at the very end: funcId is the index in funcMgtBuiltins and
+  // persisted plans store that index, so inserting earlier would shift existing IDs.
+  {
+    .name = "time",
+    .type = FUNCTION_TYPE_TIME,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = FQ_CAP_NONE,  // no cross-dialect remote SQL rendering; same as other new MySQL time functions
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_TIMESTAMP_TYPE | FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE}},
+    .translateFunc = translateTime,
+    .getEnvFunc = NULL,
+    .initFunc = NULL,
+    .sprocessFunc = timeFunction,
+    .finalizeFunc = NULL
   },
 };
 

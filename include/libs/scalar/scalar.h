@@ -279,6 +279,7 @@ int32_t dayofweekFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *
 int32_t weekFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t weekofyearFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t dateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t timeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t mysqlTimeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t mysqlPeriodAddFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t mysqlPeriodDiffFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
