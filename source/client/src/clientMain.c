@@ -1698,7 +1698,7 @@ int taos_errno(TAOS_RES *res) {
   }
 
   if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
-    return 0;
+    return ((SMqRspObj *)res)->fetchCode;
   }
 
   return ((SRequestObj *)res)->code;
@@ -1715,7 +1715,8 @@ const char *taos_errstr(TAOS_RES *res) {
   }
 
   if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
-    return "success";
+    int32_t code = ((SMqRspObj *)res)->fetchCode;
+    return code == TSDB_CODE_SUCCESS ? "success" : tstrerror(code);
   }
 
   SRequestObj *pRequest = (SRequestObj *)res;
@@ -1964,28 +1965,18 @@ TAOS_ROW taos_fetch_row_impl(TAOS_RES *res) {
     return doAsyncFetchRows(pRequest, true, true);
   } else if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     SMqRspObj      *msg = ((SMqRspObj *)res);
-    SReqResultInfo *pResultInfo = NULL;
-    if (msg->resIter == -1) {
-      if (tmqGetNextResInfo(res, true, &pResultInfo) != 0) {
+    SReqResultInfo *pResultInfo = tmqGetCurResInfo(res);
+    if (msg->fetchCode != TSDB_CODE_SUCCESS || msg->resIter >= msg->dataRsp.blockNum) return NULL;
+    while (msg->resIter == -1 || pResultInfo->current >= pResultInfo->numOfRows) {
+      int32_t code = tmqGetNextResInfo(res, true, &pResultInfo);
+      if (code != TSDB_CODE_SUCCESS) {
+        if (msg->resIter < msg->dataRsp.blockNum) msg->fetchCode = code;
         return NULL;
       }
-    } else {
-      pResultInfo = tmqGetCurResInfo(res);
     }
-
-    if (pResultInfo->current < pResultInfo->numOfRows) {
-      doSetOneRowPtr(pResultInfo);
-      pResultInfo->current += 1;
-      return pResultInfo->row;
-    } else {
-      if (tmqGetNextResInfo(res, true, &pResultInfo) != 0) {
-        return NULL;
-      }
-
-      doSetOneRowPtr(pResultInfo);
-      pResultInfo->current += 1;
-      return pResultInfo->row;
-    }
+    doSetOneRowPtr(pResultInfo);
+    pResultInfo->current += 1;
+    return pResultInfo->row;
   } else if (TD_RES_TMQ_META(res) || TD_RES_TMQ_BATCH_META(res)) {
     return NULL;
   } else {
