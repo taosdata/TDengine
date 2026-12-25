@@ -14491,6 +14491,7 @@ static int32_t stTriggerTaskRecalcStartupCloses(SSTriggerRealtimeGroup *group, c
   request->gid = group->gid;
   request->noMerge = true;
   request->startupCloses = true;
+  request->startupVgId = group->vgId;
   request->startupStarts = (STimeWindow){.skey = first->skey, .ekey = last->skey};
   request->startupPrev = group->hasClosedWindow ? group->prevWindow : (STimeWindow){INT64_MIN, INT64_MIN};
   request->scanRange = (STimeWindow){.skey = TMAX(first->skey, task->fillHistoryStartTime), .ekey = last->ekey};
@@ -21045,7 +21046,7 @@ static int32_t stRealtimeContextProcExtPullRsp(SSTriggerRealtimeContext *pContex
   }
 
   // d2b: CALC_DATA_EXT  -  aggregate-input rows returned for %%trows.
-  // Mirror WAL_CALC_DATA_NEW: populate pSlices + pAllCalcTableUids, then re-enter
+  // Mirror WAL_CALC_DATA_NEW: populate pCalcSlices + pAllCalcTableUids, then re-enter
   // stRealtimeContextCheck so the pCurParam loop can call putStreamDataCache.
   if (rspPullType == STRIGGER_PULL_CALC_DATA_EXT) {
     QUERY_CHECK_CONDITION(pContext->status == STRIGGER_CONTEXT_SEND_CALC_REQ, code, lino, _end_free_rsp,
@@ -26357,6 +26358,7 @@ static void stRealtimeContextReclaimStaleExtDataBlocks(SSTriggerRealtimeContext 
   if (pContext->pSlices != NULL) {
     tSimpleHashClear(pContext->pSlices);
   }
+  if (pContext->pCalcSlices != NULL) tSimpleHashClear(pContext->pCalcSlices);
   for (int32_t blockIndex = 0; blockIndex < numBlocks; ++blockIndex) {
     SSDataBlock **ppBlock = taosArrayGet(pContext->pStaleExtDataBlocks, blockIndex);
     blockDataDestroy(*ppBlock);
@@ -28216,6 +28218,8 @@ static int32_t stRealtimeContextInit(SSTriggerRealtimeContext *pContext, SStream
       (pTask->isVirtualTable || pTask->isRollup) ? TSDB_DATA_TYPE_BINARY : TSDB_DATA_TYPE_BIGINT;
   pContext->pSlices = tSimpleHashInit(256, taosGetDefaultHashFunction(sliceHashType));
   QUERY_CHECK_NULL(pContext->pSlices, code, lino, _end, terrno);
+  pContext->pCalcSlices = tSimpleHashInit(256, taosGetDefaultHashFunction(sliceHashType));
+  QUERY_CHECK_NULL(pContext->pCalcSlices, code, lino, _end, terrno);
   code = taosObjListInit(&pContext->dumpTableUids, &pContext->tableUidPool);
   QUERY_CHECK_CODE(code, lino, _end);
   if (pTask->isVirtualTable) {
@@ -28503,6 +28507,8 @@ static void stRealtimeContextDestroy(void *ptr) {
     tSimpleHashCleanup(pContext->pSlices);
     pContext->pSlices = NULL;
   }
+  tSimpleHashCleanup(pContext->pCalcSlices);
+  pContext->pCalcSlices = NULL;
   taosObjListClear(&pContext->dumpTableUids);
   stRealtimeContextDestroyPatchContext(pContext);
 
@@ -31096,6 +31102,7 @@ static int32_t stStartRealtimeNestedCalcDataPull(SSTriggerRealtimeContext *pCont
   int32_t code = stRealtimeContextEnsureCalcDataCache(pContext, false);
   if (code != TSDB_CODE_SUCCESS) goto _error;
   tSimpleHashClear(pContext->pRanges);
+  if (pContext->pCalcSlices != NULL) tSimpleHashClear(pContext->pCalcSlices);
   taosObjListClear(&pContext->pAllCalcTableUids);
   taosObjListClear(&pContext->pCalcTableUids);
   if (pContext->pSeenCalcTableUids != NULL) {
@@ -34035,6 +34042,7 @@ static void stShrinkIdleWalBlocks(SSTriggerRealtimeContext *ctx, int64_t nowMono
   if (ctx->pSlices != NULL) {
     tSimpleHashClear(ctx->pSlices);
   }
+  if (ctx->pCalcSlices != NULL) tSimpleHashClear(ctx->pCalcSlices);
 
   int64_t reclaimedBytes = 0;
   size_t  discardedBytes = 0;
@@ -38165,6 +38173,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       if (nrows > 0 && pGidData != NULL && pTsData != NULL) {
         if (pTask->isVirtualTable) {
           for (int32_t i = 0; i < nrows; i++) {
+            if (pTsData[i] == TSKEY_MIN) continue;
             int64_t                 obtUid = pGidData[i];
             SSTriggerOrigTableInfo *pOrigTableInfo = tSimpleHashGet(pTask->pOrigTableInfos, &obtUid, sizeof(int64_t));
             QUERY_CHECK_NULL(pOrigTableInfo, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
@@ -38190,6 +38199,9 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
           }
         } else {
           for (int32_t i = 0; i < nrows; i++) {
+            // processTsNonVTable emits this value only to retain the group id
+            // for an empty tbname partition; it is not a history boundary.
+            if (pTsData[i] == TSKEY_MIN) continue;
             int64_t  gid = pGidData[i];
             int64_t *lastTs = tSimpleHashGet(pTask->pHistoryCutoffTime, &gid, sizeof(int64_t));
             if (lastTs == NULL) {
@@ -38769,7 +38781,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       ST_TASK_DLOG("receive %" PRId64 " rows calc data of %d tables from vnode %d", pProgress->pCalcBlock->info.rows,
                    nTables, pProgress->pTaskAddr->nodeId);
       SRealtimeNestedCalcMaterialization *pMaterialization = pContext->pNestedCalcMaterialization;
-      SSHashObj *pSlices = pMaterialization == NULL ? pContext->pSlices : pMaterialization->pSlices;
+      SSHashObj *pSlices = pMaterialization == NULL ? pContext->pCalcSlices : pMaterialization->pSlices;
       if (pTask->isVirtualTable) {
         SSTriggerRealtimeGroup *pGroup = stRealtimeContextGetCurrentGroup(pContext);
         QUERY_CHECK_NULL(pGroup, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
@@ -40501,6 +40513,7 @@ static int32_t stHistoryContextHandleRequest(SSTriggerHistoryContext *pContext, 
   pContext->stepRange = pContext->scanRange;
   pContext->isHistory = pReq->isHistory;
   pContext->startupCloses = pReq->startupCloses;
+  pContext->startupVgId = pReq->startupVgId;
   pContext->startupStarts = pReq->startupStarts;
   pContext->startupPrev = pReq->startupPrev;
   TSWAP(pContext->pStartupLimits, pReq->pStartupLimits);
@@ -41714,8 +41727,13 @@ static int32_t stHistoryContextSendPullReq(SSTriggerHistoryContext *pContext, ES
       } else {
         int32_t             iter = 0;
         SSTriggerTableMeta *pTable = tSimpleHashIterate(pGroup->pTableMetas, NULL, &iter);
-        QUERY_CHECK_NULL(pTable, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-        pProgress = tSimpleHashGet(pContext->pReaderTsdbProgress, &pTable->vgId, sizeof(int32_t));
+        // The realtime worker captures the owner before queuing startup closes.
+        int32_t vgId = pTable != NULL ? pTable->vgId : 0;
+        if (pTable == NULL && pContext->startupCloses) {
+          vgId = pContext->startupVgId;
+        }
+        QUERY_CHECK_CONDITION(vgId > 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+        pProgress = tSimpleHashGet(pContext->pReaderTsdbProgress, &vgId, sizeof(vgId));
         QUERY_CHECK_NULL(pProgress, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       }
       SSTriggerGroupColValueRequest *pReq = &pProgress->pullReq.groupColValueReq;
@@ -42938,6 +42956,7 @@ static int32_t stRestartHistoryTimeAlignRound(SSTriggerHistoryContext *ctx) {
                                     .calcRange = ctx->calcRange,
                                     .isHistory = ctx->isHistory,
                                     .startupCloses = ctx->startupCloses,
+                                    .startupVgId = ctx->startupVgId,
                                     .startupStarts = ctx->startupStarts,
                                     .startupPrev = ctx->startupPrev,
                                     .openWindowRepair = ctx->openWindowRepair,
@@ -44327,6 +44346,9 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
         QUERY_CHECK_NULL(pTsCol, code, lino, _end, terrno);
         int64_t *pTsData = (int64_t *)pTsCol->pData;
         for (int32_t i = 0; i < nrows; i++) {
+          // Empty tbname partitions retain their gid in a FIRST_TS response,
+          // with the ascending-order sentinel in the timestamp column.
+          if (pTsData[i] == TSKEY_MAX) continue;
           if (pProgress->pSourceGroups != NULL) {
             SArray **groups = tSimpleHashGet(pProgress->pSourceGroups, &pGidData[i], sizeof(int64_t));
             if (groups == NULL) continue;
@@ -44381,12 +44403,15 @@ static int32_t stHistoryContextProcPullRsp(SSTriggerHistoryContext *pContext, SR
             }
             code = stHistoryGroupInit(pGroup, pContext, pGidData[i]);
             QUERY_CHECK_CODE(code, lino, _end);
-            if (!pContext->needTsdbMeta && (tSimpleHashGetSize(pGroup->pTableMetas) == 0)) {
-              SSTriggerTableMeta newTableMeta = {.vgId = vgId};
-              code = tSimpleHashPut(pGroup->pTableMetas, &newTableMeta.tbUid, sizeof(int64_t), &newTableMeta,
-                                    sizeof(SSTriggerTableMeta));
-              QUERY_CHECK_CODE(code, lino, _end);
-            }
+            px = tSimpleHashGet(pContext->pGroups, &pGidData[i], sizeof(int64_t));
+          }
+          // Startup closing can create a group before FIRST_TS supplies its reader route.
+          SSTriggerHistoryGroup *pGroup = *(SSTriggerHistoryGroup **)px;
+          if (!pContext->needTsdbMeta && tSimpleHashGetSize(pGroup->pTableMetas) == 0) {
+            SSTriggerTableMeta newTableMeta = {.vgId = vgId};
+            code = tSimpleHashPut(pGroup->pTableMetas, &newTableMeta.tbUid, sizeof(int64_t), &newTableMeta,
+                                  sizeof(SSTriggerTableMeta));
+            QUERY_CHECK_CODE(code, lino, _end);
           }
         }
       }
@@ -45586,6 +45611,7 @@ static void stRealtimeGroupClearTempState(SSTriggerRealtimeGroup *pGroup) {
   pContext->curParamRows = 0;
   pContext->lastSentWinEnd = INT64_MIN;
   pContext->calcWalPulled = false;
+  if (pContext->pCalcSlices != NULL) tSimpleHashClear(pContext->pCalcSlices);
   taosObjListClear(&pContext->pAllCalcTableUids);
   taosObjListClear(&pContext->pCalcTableUids);
   if (pContext->pSeenCalcTableUids != NULL) {
@@ -46962,7 +46988,8 @@ static int32_t stRealtimeContextAddExtDataSlices(SSTriggerRealtimeContext *pCont
     } else {
       stTriggerTaskSliceKey(pTask, gid, uid, &keyBuf, &pKey, &sliceKeyLen);
     }
-    code = tSimpleHashPut(pContext->pSlices, pKey, sliceKeyLen, &slice, sizeof(SSTriggerDataSlice));
+    code = tSimpleHashPut(forCalc ? pContext->pCalcSlices : pContext->pSlices, pKey, sliceKeyLen, &slice,
+                          sizeof(SSTriggerDataSlice));
     QUERY_CHECK_CODE(code, lino, _end);
 
     int64_t ids[2] = {uid, 0};
@@ -47602,11 +47629,11 @@ static int32_t stRealtimeGroupNextDataBlock(SSTriggerRealtimeGroup *pGroup, SSDa
         const void             *pKey = NULL;
         int32_t                 keyLen = 0;
         stTriggerTaskSliceKey(pTask, pGroup->gid, tbUid, &keyBuf, &pKey, &keyLen);
-        SSTriggerDataSlice *pSlice = tSimpleHashGet(pContext->pSlices, pKey, keyLen);
+        SSTriggerDataSlice *pSlice = tSimpleHashGet(pContext->pCalcSlices, pKey, keyLen);
         QUERY_CHECK_NULL(pSlice, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
         SObjList *pMetas = tSimpleHashGet(pGroup->pWalMetas, &vgId, sizeof(int32_t));
         if (pSlice->pSnapshotCache == NULL && (pMetas == NULL || pContext->pReaderExtProgress != NULL)) {
-          /* EXT stream: data in pSlices covers the full calcRange, not a single
+          /* EXT stream: data in pCalcSlices covers the full calcRange, not a single
            * 1-minute window.  Filter rows to [pCurParam->wstart, pCurParam->wend]
            * by timestamp. External sources are not required to return each uid
            * slice in timestamp order, so build a compact filtered block instead
@@ -47700,7 +47727,7 @@ static int32_t stRealtimeGroupNextDataBlock(SSTriggerRealtimeGroup *pGroup, SSDa
         } else {
           code = stNewVtableMergerSetData(pContext->pCalcMerger, vtbUid, pTask->calcTsIndex, pTask->calcPkIndex, &range,
                                           &pContext->pCalcTableUids, pInfo->pCalcColRefs, stRealtimeGroupCalcWalMetas(pGroup),
-                                          pContext->pSlices, NULL, stTriggerTaskRequiresOrderedInput(pTask));
+                                          pContext->pCalcSlices, NULL, stTriggerTaskRequiresOrderedInput(pTask));
         }
         QUERY_CHECK_CODE(code, lino, _end);
       }
@@ -55985,7 +56012,7 @@ static int32_t stRealtimePeriodPrepareCalc(SSTriggerRealtimeContext *pContext, S
       const void             *pKey = NULL;
       int32_t                 keyLen = 0;
       stTriggerTaskSliceKey(pTask, pGroup->gid, pSource->uid, &keyBuf, &pKey, &keyLen);
-      code = tSimpleHashPut(pContext->pSlices, pKey, keyLen, &slice, sizeof(slice));
+      code = tSimpleHashPut(pContext->pCalcSlices, pKey, keyLen, &slice, sizeof(slice));
       if (code != TSDB_CODE_SUCCESS) return code;
       int64_t ids[2] = {pSource->uid, 0};
       code = taosObjListAppend(&pContext->pAllCalcTableUids, ids);
@@ -56041,7 +56068,7 @@ static int32_t stRealtimePeriodSetMerger(SSTriggerRealtimeContext *pContext, SST
   SSTriggerVirtualTableSliceRef *pTable = NULL;
   while ((pTable = taosObjListIterNext(&tableIter)) != NULL) {
     if (pTable->virtualUid != virtualUid || pTable->readerKey.readerKind == STRIGGER_READER_KIND_INTERNAL) continue;
-    SSTriggerDataSlice   *pSlice = tSimpleHashGet(pContext->pSlices, &pTable->readerKey, sizeof(pTable->readerKey));
+    SSTriggerDataSlice   *pSlice = tSimpleHashGet(pContext->pCalcSlices, &pTable->readerKey, sizeof(pTable->readerKey));
     SSTriggerTableColRef *pColRef = NULL;
     for (int32_t i = 0; pLive != NULL && i < TARRAY_SIZE(pLive->pCalcColRefs); ++i) {
       SSTriggerTableColRef *pRef = TARRAY_GET_ELEM(pLive->pCalcColRefs, i);

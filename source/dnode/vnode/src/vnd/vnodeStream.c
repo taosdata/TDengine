@@ -5952,7 +5952,10 @@ static int32_t processTsNonVTable(SVnode* pVnode, SStreamTsResponse* tsRsp, SStr
       STsInfo* tsInfo = taosArrayReserve(tsRsp->tsInfo, 1);
       STREAM_CHECK_NULL_GOTO(tsInfo, terrno);
       tsInfo->gId = pList[i].uid;
-      tsInfo->ts = 0;
+      // Preserve the group id for output-table creation, but do not encode an
+      // empty table as data at the Unix epoch.  The ordering sentinel matches
+      // the initial value used by processTsOutPutAllTables.
+      tsInfo->ts = order == TSDB_ORDER_ASC ? TSKEY_MAX : TSKEY_MIN;
       ST_TASK_DLOG("%s no data but return gId (uid):%" PRIu64 " for tbname partition", __func__, tsInfo->gId);
     }
     goto end;
