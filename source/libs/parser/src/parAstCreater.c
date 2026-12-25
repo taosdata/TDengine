@@ -9472,7 +9472,7 @@ _err:
   return NULL;
 }
 
-SNode* createRecalcStreamStmt(SAstCreateContext* pCxt, SNode* pStream, SNode* pRange) {
+SNode* createRecalcStreamStmt(SAstCreateContext* pCxt, SNode* pStream, SNode* pRange, bool notifyHistory) {
   CHECK_PARSER_STATUS(pCxt);
   SRecalcStreamStmt* pStmt = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_RECALCULATE_STREAM_STMT, (SNode**)&pStmt);
@@ -9485,6 +9485,7 @@ SNode* createRecalcStreamStmt(SAstCreateContext* pCxt, SNode* pStream, SNode* pR
     goto _err;
   }
   pStmt->pRange = pRange;
+  pStmt->notifyHistory = notifyHistory;
   return (SNode*)pStmt;
 _err:
   return NULL;

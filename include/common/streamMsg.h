@@ -1085,6 +1085,7 @@ typedef struct SStreamRecalcReq {
   int64_t recalcId;
   TSKEY   start;
   TSKEY   end;
+  bool    notifyHistory;
 } SStreamRecalcReq;
 
 typedef struct SSTriggerRecalcProgress {

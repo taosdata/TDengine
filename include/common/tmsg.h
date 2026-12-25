@@ -7287,6 +7287,7 @@ typedef struct {
   char*       name;
   int8_t      calcAll;
   STimeWindow timeRange;
+  int8_t      notifyHistory;
 } SMRecalcStreamReq;
 
 int32_t tSerializeSMRecalcStreamReq(void* buf, int32_t bufLen, const SMRecalcStreamReq* pReq);

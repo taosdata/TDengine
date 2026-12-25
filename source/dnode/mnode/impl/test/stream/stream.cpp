@@ -2736,6 +2736,7 @@ SStreamObj DecodeStreamRaw(SSdbRaw *pRaw) {
       if (code == TSDB_CODE_SUCCESS) code = tDecodeI64(&decoder, &request.requestTimeMs);
       if (code == TSDB_CODE_SUCCESS && taosArrayPush(stream.pIncompleteRecalcs, &request) == nullptr) code = terrno;
     }
+    if (code == TSDB_CODE_SUCCESS) code = tDecodeStreamRecalcNotifyOptions(&decoder, stream.pIncompleteRecalcs);
     tEndDecode(&decoder);
     tDecoderClear(&decoder);
     if (code != TSDB_CODE_SUCCESS || requestNum < 0) {
@@ -3826,7 +3827,7 @@ class MndStreamRecalcPersistenceTest : public ::testing::Test {
     SRpcMsg request = {};
     request.info.node = &mnode_;
     request.info.handle = reinterpret_cast<void *>(handle);
-    const int32_t code = mndStreamRecalcAccept(&mnode_, pStream, pStatus, &range, &request);
+    const int32_t code = mndStreamRecalcAccept(&mnode_, pStream, pStatus, &range, false, &request);
     taosHashRelease(mStreamMgmt.streamMap, pStatus);
     mndReleaseStream(&mnode_, pStream);
     return code;
@@ -16474,6 +16475,56 @@ TEST(StreamObjTest, OnlyAlignedDefinitionsRequireTheNewStorageFrame) {
   EXPECT_STREQ("prev_a", decoded->outName);
 }
 
+TEST(StreamRecalcNotifyTest, HeartbeatPreservesOptionsForEachRequest) {
+  const SStreamRecalcReq requests[] = {
+      {11, 100, 200, false},
+      {12, 150, 250, true},
+      {13, 180, 280, true},
+      {14, 200, 300, false},
+  };
+  SMStreamHbRspMsg rsp = {};
+  rsp.rsps.rspList = taosArrayInit_s(sizeof(SStreamMgmtRsp), 2);
+  ASSERT_NE(rsp.rsps.rspList, nullptr);
+  for (int32_t i = 0; i < 2; ++i) {
+    auto *mgmt = static_cast<SStreamMgmtRsp *>(taosArrayGet(rsp.rsps.rspList, i));
+    mgmt->header.msgType = STREAM_MSG_USER_RECALC;
+    mgmt->cont.recalcList = taosArrayInit(2, sizeof(SStreamRecalcReq));
+    ASSERT_NE(mgmt->cont.recalcList, nullptr);
+    ASSERT_NE(taosArrayPush(mgmt->cont.recalcList, &requests[i * 2]), nullptr);
+    ASSERT_NE(taosArrayPush(mgmt->cont.recalcList, &requests[i * 2 + 1]), nullptr);
+  }
+
+  SEncoder encoder = {};
+  tEncoderInit(&encoder, nullptr, 0);
+  ASSERT_EQ(tEncodeStreamHbRsp(&encoder, &rsp), TSDB_CODE_SUCCESS);
+  std::vector<uint8_t> wire(encoder.pos);
+  tEncoderClear(&encoder);
+  tEncoderInit(&encoder, wire.data(), wire.size());
+  ASSERT_EQ(tEncodeStreamHbRsp(&encoder, &rsp), TSDB_CODE_SUCCESS);
+  tEncoderClear(&encoder);
+  tFreeSMStreamHbRspMsg(&rsp);
+
+  SMStreamHbRspMsg decoded = {};
+  SDecoder decoder = {};
+  tDecoderInit(&decoder, wire.data(), wire.size());
+  ASSERT_EQ(tDecodeStreamHbRsp(&decoder, &decoded), TSDB_CODE_SUCCESS);
+  tDecoderClear(&decoder);
+  ASSERT_EQ(taosArrayGetSize(decoded.rsps.rspList), 2u);
+  for (int32_t i = 0; i < 2; ++i) {
+    const auto *mgmt = static_cast<const SStreamMgmtRsp *>(taosArrayGet(decoded.rsps.rspList, i));
+    ASSERT_EQ(taosArrayGetSize(mgmt->cont.recalcList), 2u);
+    for (int32_t j = 0; j < 2; ++j) {
+      const auto *request = static_cast<const SStreamRecalcReq *>(taosArrayGet(mgmt->cont.recalcList, j));
+      const auto &expected = requests[i * 2 + j];
+      EXPECT_EQ(request->recalcId, expected.recalcId);
+      EXPECT_EQ(request->start, expected.start);
+      EXPECT_EQ(request->end, expected.end);
+      EXPECT_EQ(request->notifyHistory, expected.notifyHistory);
+    }
+  }
+  tDeepFreeSMStreamHbRspMsg(&decoded);
+}
+
 TEST(StreamObjTest, RecalcTailRoundTripsAtVersionEight) {
   SStreamObj input = BuildMinimalStreamObj();
   ASSERT_NE(input.pCreate, nullptr);
@@ -18434,6 +18485,7 @@ TEST_F(StreamObjSdbUpdateTest, RecalcAppendEncodesPrivateTupleUnderLiveStreamLoc
       .start = 300,
       .end = 400,
       .requestTimeMs = 500,
+      .notifyHistory = true,
   };
   ASSERT_NE(taosArrayPush(pRequests, &request), nullptr);
 
@@ -18448,6 +18500,9 @@ TEST_F(StreamObjSdbUpdateTest, RecalcAppendEncodesPrivateTupleUnderLiveStreamLoc
   EXPECT_STREQ(encoded.name, pPersisted->name);
   EXPECT_EQ(encoded.recalcRevision, 11);
   EXPECT_EQ(OnlyPersistedRecalcId(encoded), 0xb1);
+  const auto *persisted = static_cast<const SStreamRecalcPersistReq *>(taosArrayGet(encoded.pIncompleteRecalcs, 0));
+  ASSERT_NE(persisted, nullptr);
+  EXPECT_TRUE(persisted->notifyHistory);
 
   tFreeStreamObj(&encoded);
   taosArrayDestroy(pRequests);
