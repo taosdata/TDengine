@@ -113,11 +113,25 @@ MATCH/REGEXP and NMATCH/NOT REGEXP conditions use regular expressions for matchi
 | --- | :----------: | ------------------- | ------------------------------------------------------------------------------- |
 | 1   |     AND      | BOOL                | Logical AND, returns TRUE if both conditions are TRUE. Returns FALSE if any is FALSE |
 | 2   |      OR      | BOOL                | Logical OR, returns TRUE if any condition is TRUE. Returns FALSE if both are FALSE |
-| 3   |      !       | BOOL                | Symbolic form of `NOT`; `!expr` is `NOT expr` |
+| 3   |     NOT      | All types except `BLOB`, `MEDIUMBLOB`, `JSON` | Logical NOT: `NOT 0` returns 1, `NOT non-zero` returns 0, `NOT NULL` returns NULL. Arbitrary expression positions supported from `v3.5.0` |
+| 4   |      !       | BOOL                | Symbolic form of `NOT`; `!expr` is `NOT expr` |
 
 `!` has the same precedence as unary `-` and is tighter than keyword `NOT`, so `!2 = 1` is evaluated as `(!2) = 1` while `NOT 2 = 1` is `NOT (2 = 1)`. `!!expr` applies `!` twice, and `!NULL` returns `NULL`. `!=` is a single "not equal" comparison operator and is not affected by `!`.
 
 TDengine optimizes logical condition evaluation with short-circuiting, i.e., for AND, if the first condition is FALSE, it does not evaluate the second condition and directly returns FALSE; for OR, if the first condition is TRUE, it does not evaluate the second condition and directly returns TRUE.
+
+`NOT expr` performs logical negation on any expression. The result type is BOOL and follows three-valued logic. String operands are parsed numerically before the truth test (same as `IS TRUE`): non-zero numeric strings such as `'1'`, `'2'`, `'-1'` are true, while `'0'`, `'abc'` and empty strings are false. NCHAR values are converted to the connection charset before parsing.
+
+`NOT` has lower precedence than comparison and arithmetic operators, but higher than `AND` and `OR`, consistent with MySQL. For example, `NOT 1+1` is equivalent to `NOT (1+1)` and returns 0.
+
+```sql
+SELECT NOT 0;                 -- 1
+SELECT NOT 10;                -- 0
+SELECT NOT 'abc';             -- 1
+SELECT NOT NOT c1 FROM t;     -- double negation
+SELECT NOT c1 > 1 FROM t;     -- same as NOT (c1 > 1)
+SELECT * FROM t WHERE NOT c1; -- arbitrary expression position
+```
 
 ## Operator Precedence
 

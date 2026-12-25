@@ -111,8 +111,16 @@ static int32_t rewriteIsTrue(SNode* pSrc, SNode** pIsTrue) {
 
 static EDealRes doRewriteCondition(SNode** pNode, void* pContext) {
   if (QUERY_NODE_LOGIC_CONDITION == nodeType(*pNode)) {
+    SLogicConditionNode* pLogic = (SLogicConditionNode*)*pNode;
+    // NOT applies three-valued boolean negation to its own operand, so the
+    // operand must stay raw. Wrapping it with IS TRUE turns NULL into FALSE,
+    // which NOT then flips to TRUE and wrongly qualifies NULL rows in WHERE.
+    // AND/OR still need bare scalar operands coerced to boolean conditions.
+    if (LOGIC_COND_TYPE_NOT == pLogic->condType) {
+      return DEAL_RES_CONTINUE;
+    }
     SNode* pParam = NULL;
-    FOREACH(pParam, ((SLogicConditionNode*)*pNode)->pParameterList) {
+    FOREACH(pParam, pLogic->pParameterList) {
       if (!isCondition(pParam)) {
         SNode* pIsTrue = NULL;
         if (TSDB_CODE_SUCCESS != rewriteIsTrue(pParam, &pIsTrue)) {

@@ -69,6 +69,7 @@ int32_t taosParseShortWeekday(const char* str);
 %left AND.
 %left UNION ALL MINUS EXCEPT INTERSECT.
 %left NK_PH.
+%right NOT.
 %left NK_LT NK_GT NK_LE NK_GE NK_EQ NK_NE NK_BANG_NE LIKE MATCH NMATCH REGEXP CONTAINS BETWEEN IS IN.
 %left NK_BITOR.
 %left NK_BITAND.
@@ -80,7 +81,6 @@ int32_t taosParseShortWeekday(const char* str);
 %right NK_BITNOT.
 %right FROM.
 
-%right NOT.
 %left NK_ARROW.
 
 %right INNER LEFT RIGHT FULL OUTER SEMI ANTI ASOF WINDOW CROSS JOIN ON
@@ -2512,6 +2512,13 @@ expression(A) ::= NK_PLUS(B) expr_or_subquery(C). [NK_BITNOT]                   
 expression(A) ::= NK_MINUS(B) expr_or_subquery(C). [NK_BITNOT]                    {
                                                                                     SToken t = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &B, &t, createOperatorNode(pCxt, OP_TYPE_MINUS, releaseRawExprNode(pCxt, C), NULL));
+                                                                                  }
+// Logical NOT (unary) on any scalar expression. Uses LOGIC_COND_TYPE_NOT so the
+// existing translator and scalar executor handle it as a logic-condition node.
+// [NOT] precedence keeps NOT looser than arithmetic/comparison but tighter than AND/OR.
+expression(A) ::= NOT(B) expr_or_subquery(C). [NOT]                              {
+                                                                                    SToken t = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &t, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_NOT, releaseRawExprNode(pCxt, C), NULL));
                                                                                   }
 expression(A) ::= NK_BITNOT(B) expr_or_subquery(C). [NK_BITNOT]                   {
                                                                                     SToken t = getTokenFromRawExprNode(pCxt, C);

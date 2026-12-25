@@ -2152,6 +2152,59 @@ _return:
   SCL_RET(code);
 }
 
+// Convert a string scalar value to a boolean using MySQL-style numeric parsing.
+// Only VARCHAR/VARBINARY/NCHAR are accepted: JSON/GEOMETRY/BLOB/MEDIUMBLOB are
+// binary structures for which numeric string parsing is meaningless, so callers
+// must keep those types on the GET_TYPED_DATA path.
+//
+// Variable-length payloads are NOT NUL-terminated in storage (colDataSetVal
+// copies exactly varDataLen bytes), so we always copy into a NUL-terminated
+// buffer before calling taosStr2Int64(). This mirrors vectorConvertFromVarData()
+// in sclvector.c, which does the same before invoking varToBool().
+//
+// Parameters:
+//   p          - raw variable-length data pointer (from colDataGetData)
+//   type       - string data type (VARCHAR/VARBINARY/NCHAR)
+//   charsetCxt - charset conversion context for NCHAR decoding
+//   value      - [out] true when the parsed number is non-zero, false otherwise
+static int32_t sclLogicVarToBool(char *p, int8_t type, void *charsetCxt, bool *value) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  char   *buf = NULL;
+
+  // NCHAR is stored as UCS-4 code points and needs conversion to the connection
+  // multibyte charset. taosUcs4ToMbs() caps its output at the input byte length
+  // (osString.c: outLen = ucs4_max_len), so len+1 is sufficient for the NUL
+  // terminator. For VARCHAR/VARBINARY we copy exactly len bytes plus a NUL.
+  int32_t len = varDataLen(p);
+  buf = taosMemoryMalloc((size_t)len + 1);
+  if (NULL == buf) {
+    sclError("sclLogicVarToBool: taosMemoryMalloc failed, len:%d", len);
+    SCL_ERR_RET(terrno);
+  }
+
+  if (TSDB_DATA_TYPE_NCHAR == type) {
+    int32_t mbsLen = taosUcs4ToMbs((TdUcs4 *)varDataVal(p), len, buf, charsetCxt);
+    if (mbsLen < 0) {
+      sclError("sclLogicVarToBool: taosUcs4ToMbs failed, len:%d", len);
+      SCL_ERR_JRET(TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR);
+    }
+    buf[mbsLen] = 0;
+  } else {
+    (void)memcpy(buf, varDataVal(p), len);
+    buf[len] = 0;
+  }
+
+  // MySQL truthiness: any non-zero numeric value is TRUE; non-numeric strings
+  // parse as 0 by taosStr2Int64, so they evaluate to FALSE.
+  int64_t num = taosStr2Int64(buf, NULL, 10);
+  *value = (0 != num);
+  sclDebug("sclLogicVarToBool: type:%d num:%" PRId64 " value:%d", type, num, (int32_t)*value);
+
+_return:
+  taosMemoryFreeClear(buf);
+  SCL_RET(code);
+}
+
 int32_t sclExecLogic(SLogicConditionNode *node, SScalarCtx *ctx, SScalarParam *output) {
   if (NULL == node->pParameterList || node->pParameterList->length <= 0) {
     sclError("invalid logic parameter list, list:%p, paramNum:%d", node->pParameterList,
@@ -2211,9 +2264,17 @@ int32_t sclExecLogic(SLogicConditionNode *node, SScalarCtx *ctx, SScalarParam *o
         continue;
       }
       char   *p = colDataGetData(params[m].columnData, ind);
+      int8_t  dataType = params[m].columnData->info.type;
 
-      GET_TYPED_DATA(value, bool, params[m].columnData->info.type, p,
-                     typeGetTypeModFromColInfo(&params[m].columnData->info));
+      if (IS_STR_DATA_TYPE(dataType)) {
+        // String operands (VARCHAR/VARBINARY/NCHAR) use MySQL-style numeric
+        // truthiness. Binary var types (JSON/GEOMETRY/BLOB) stay on the
+        // length-based GET_TYPED_DATA path: '0'/'abc' -> false, '1'/'2' -> true.
+        SCL_ERR_JRET(sclLogicVarToBool(p, dataType, params[m].charsetCxt, &value));
+      } else {
+        GET_TYPED_DATA(value, bool, dataType, p,
+                       typeGetTypeModFromColInfo(&params[m].columnData->info));
+      }
 
       //sclInfo("logic row:%d param:%d value:%d", i, m, value);
 
