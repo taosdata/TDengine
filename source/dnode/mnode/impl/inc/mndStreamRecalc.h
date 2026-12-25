@@ -33,7 +33,7 @@ typedef struct SStreamRecalcTerminalCandidate {
 } SStreamRecalcTerminalCandidate;
 
 int32_t mndStreamRecalcAccept(SMnode *pMnode, SStreamObj *pStream, SStmStatus *pStatus, const STimeWindow *pRange,
-                              const SRpcMsg *pReq);
+                              bool notifyHistory, const SRpcMsg *pReq);
 int32_t mndStreamRecalcFinish(SMnode *pMnode, int64_t streamId, const SStreamRecalcTerminalCandidate *pCandidate);
 int32_t mndStreamRecalcSnapshot(const SStreamObj *pStream, SArray **ppRequests);
 typedef struct {
@@ -47,6 +47,8 @@ int32_t mndStreamRecalcCaptureRecords(SStmStatus *status, SStreamRecalcRestore *
 int32_t mndStreamRecalcPrepareRestore(const SStreamObj *stream, SStreamRecalcRestore *restore, int64_t triggerTaskId,
                                       int64_t triggerSeriousId);
 bool    mndStreamRecalcCommitRestore(const SStreamObj *stream, SStmStatus *status, SStreamRecalcRestore *restore);
+void    mndStreamRecalcCollectRestoreLogs(int64_t streamId, const SStreamRecalcRestore *restore, SArray **ppLogs);
+void    mndStreamRecalcPrintRestoreLogs(const SArray *pLogs);
 int32_t mndStreamRecalcBuildDispatch(SStmStatus *pStatus, SArray **ppRequests);
 int32_t mndStreamRecalcApplySnapshot(SMnode *pMnode, int64_t streamId, SStmStatus *pStatus, int64_t triggerTaskId,
                                      int64_t triggerSeriousId, bool completeSnapshot,

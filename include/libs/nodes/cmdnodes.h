@@ -1336,6 +1336,7 @@ typedef struct SRecalcStreamStmt {
   char      streamDbName[TSDB_DB_NAME_LEN];
   char      streamName[TSDB_TABLE_NAME_LEN];
   SNode*    pRange;
+  bool      notifyHistory;
 } SRecalcStreamStmt;
 
 typedef struct SCreateFunctionStmt {
