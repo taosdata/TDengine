@@ -12,7 +12,7 @@ description: 保留关键字列表
 
 这些关键字若要用作库名、表名、超级表名、子表名、数据列名或标签列名等，无论大小写，均需使用反引号 `` ` `` 括起，例如 `` `ADD` ``。
 
-标注为「非保留」的关键字（`v3.5.0.0` 起新增 `LOCALTIME`、`LOCALTIMESTAMP`）在词法上是独立关键字，但在只接受标识符的位置仍然可用：表名、表别名、`tab.列` 限定引用、`CREATE TABLE` 的列与标签定义都不需要加反引号；唯一需要处理的是**表达式起始位置的裸标识符**，它会被无括号函数写法遮蔽，此时需改用反引号（例如 `` `localtime` ``）或改为限定引用。
+标注为「非保留」的关键字（`v3.4.5.0` 起新增 `LOCALTIME`、`LOCALTIMESTAMP`）在词法上是独立关键字，但在只接受标识符的位置仍然可用：表名、表别名、`tab.列` 限定引用、`CREATE TABLE` 的列与标签定义都不需要加反引号；唯一需要处理的是**表达式起始位置的裸标识符**，它会被无括号函数写法遮蔽，此时需改用反引号（例如 `` `localtime` ``）或改为限定引用。
 
 说明列中的版本号表示该关键字自该版本起生效；若为版本区间，表示仅在该区间内为关键字（其后已移除或调整）。
 
@@ -149,8 +149,8 @@ description: 保留关键字列表
 | --------------------- | --- |
 | `DATABASE`            | |
 | `DATABASES`           | |
-| `DATE_ADD`            | `v3.5.0.0`+，非保留 |
-| `DATE_SUB`            | `v3.5.0.0`+，非保留 |
+| `DATE_ADD`            | `v3.4.5.0`+，非保留 |
+| `DATE_SUB`            | `v3.4.5.0`+，非保留 |
 | `DAYS`                | |
 | `DBS`                 | |
 | `DB_KEY`              | |
@@ -240,7 +240,7 @@ description: 保留关键字列表
 | ---------- | --- |
 | `GE`       | |
 | `GEOMETRY` | |
-| `GET_FORMAT` | `v3.5.0.0`+，非保留 |
+| `GET_FORMAT` | `v3.4.5.0`+，非保留 |
 | `GLOB`     | |
 | `GRANT`    | |
 | `GRANTS`   | |
@@ -332,8 +332,8 @@ description: 保留关键字列表
 | `LIMIT`            | |
 | `LINEAR`           | |
 | `LOCAL`            | |
-| `LOCALTIME`        | `v3.5.0.0`+，非保留 |
-| `LOCALTIMESTAMP`   | `v3.5.0.0`+，非保留 |
+| `LOCALTIME`        | `v3.4.5.0`+，非保留 |
+| `LOCALTIMESTAMP`   | `v3.4.5.0`+，非保留 |
 | `LOCK`             | |
 | `LOGS`             | |
 | `LOW_LATENCY_CALC` | `v3.3.7.0`+ |
@@ -382,7 +382,7 @@ description: 保留关键字列表
 | `NOTIFY`                  | `v3.3.6.0`+ |
 | `NOTIFY_HISTORY`          | `v3.3.6.0`+ |
 | `NOTIFY_OPTIONS`          | `v3.3.7.0`+ |
-| `NOTIFY_PERSIST`          | `v3.5.0.0`+ |
+| `NOTIFY_PERSIST`          | `v3.4.5.0`+ |
 | `NOTNULL`                 | |
 | `NOT_ALLOW_DATETIME`      | `v3.4.0.0`+ |
 | `NOT_ALLOW_HOST`          | `v3.4.0.0`+ |
@@ -498,7 +498,7 @@ description: 保留关键字列表
 | `RETENTIONS`     | |
 | `REVOKE`         | |
 | `RIGHT`          | |
-| `RLIKE`          | `v3.5.0.0`+ |
+| `RLIKE`          | `v3.4.5.0`+ |
 | `ROLE`           | |
 | `ROLES`          | |
 | `ROLLBACK`       | `v3.4.2.0`+ |
@@ -580,7 +580,7 @@ description: 保留关键字列表
 | `STT_TRIGGER`         | |
 | `SUBSCRIBE`           | |
 | `SUBSCRIPTIONS`       | |
-| `SUBDATE`             | `v3.5.0.0`+，非保留 |
+| `SUBDATE`             | `v3.4.5.0`+，非保留 |
 | `SUBSTR`              | |
 | `SUBSTRING`           | |
 | `SUBTABLE`            | `v3.0.0.0` - `v3.3.7.0` |
@@ -636,7 +636,7 @@ description: 保留关键字列表
 | `UNBOUNDED` | `v3.4.2.0`+ |
 | `UNDRAIN`   | `v3.4.4.6`+ |
 | `UNION`     | |
-| `UNKNOWN`   | `v3.5.0.0`+ |
+| `UNKNOWN`   | `v3.4.5.0`+ |
 | `UNLIMITED` | |
 | `UNLOCK`    | |
 | `UNSAFE`    | |

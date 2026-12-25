@@ -3536,7 +3536,7 @@ static bool dynIsTsqlArithmeticOp(EOperatorType opType) {
 // (8115), `/` becomes an integer division, and `% 0` raises 8134.  Cast both
 // operands to the width TDengine uses for the result: 64-bit integers for an
 // integer result, FLOAT otherwise.  TDengine keeps integer + - * % in 64 bits
-// (BIGINT/BIGINT UNSIGNED) since v3.5.0.0, so a narrower T-SQL domain would
+// (BIGINT/BIGINT UNSIGNED) since v3.4.5.0, so a narrower T-SQL domain would
 // report 8115 where TDengine returns a value.
 //   <a> + <b>  ->  (CAST(<a> AS BIGINT) + CAST(<b> AS BIGINT))    integer result
 //   <a> / <b>  ->  (CAST(<a> AS FLOAT) / NULLIF(CAST(<b> AS FLOAT), 0))

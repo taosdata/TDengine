@@ -233,7 +233,7 @@ BIT_COUNT(expr)
 
 **Function Description**: Returns the number of bits set to 1 in the binary representation of `expr` (population count). Numeric, temporal and textual arguments are counted as 64-bit integers; binary arguments are counted byte by byte.
 
-**Version**: v3.5.0.0
+**Version**: v3.4.5.0
 
 **Return Type**: BIGINT. Numeric, temporal and textual arguments return 0 to 64; `VARBINARY`, `BLOB` and `MEDIUMBLOB` arguments return 0 to 8 × byte length.
 
@@ -264,7 +264,7 @@ BIN(expr)
 
 **Function Description**: Returns the binary string representation of `expr` interpreted as a 64-bit integer. This is equivalent to MySQL `CONV(expr,10,2)`.
 
-**Version**: v3.5.0.0
+**Version**: v3.4.5.0
 
 **Return Type**: VARCHAR, at most 64 characters without leading zeros.
 
@@ -845,7 +845,7 @@ OCT(N)
 
 **Function Description**: Returns the octal string representation of `N`, equivalent to MySQL's `CONV(N,10,8)`. `N` is treated as an unsigned 64-bit integer.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`, up to 22 characters long.
 
@@ -936,7 +936,7 @@ CONV(N, from_base, to_base)
 
 **Function Description**: Converts `N` from base `from_base` to base `to_base` and returns the result as a string. `N` is interpreted with 64-bit precision. Compatible with MySQL 8.0 `CONV()`.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`, up to 65 characters long (at most 64 binary digits plus a leading minus sign for signed output; the NUL terminator is not counted).
 
@@ -1400,7 +1400,7 @@ FORMAT(X, D [, locale])
 
 **Function Description**: Rounds the number `X` to `D` decimal places and formats it as a string with thousands grouping, in the form `#,###,###.##`. The semantics follow [MySQL FORMAT](https://mysql.net.cn/doc/refman/8.0/en/string-functions.html#function_format).
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`.
 
@@ -1458,7 +1458,7 @@ EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
 
 **Function Description**: Expands each bit of `bits` into a readable string. Bit i (starting from 0, where 0 is the least significant bit) emits `on` when it is 1 and `off` when it is 0, with adjacent items joined by `separator`. The result is ordered from the least significant to the most significant bit and only the low `number_of_bits` bits are checked, up to 64.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `NCHAR` if any of `on`, `off`, or `separator` is NCHAR; otherwise, `VARCHAR`.
 
@@ -1693,7 +1693,7 @@ REGEXP_LIKE(expr, pattern [, match_type])
 
 **Function Description**: Returns `TRUE` if `expr` contains a substring matching `pattern`, otherwise `FALSE`. Equivalent to the operator `expr RLIKE pattern`.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: BOOL.
 
@@ -1744,7 +1744,7 @@ REGEXP_SUBSTR(expr, pattern [, pos [, occurrence [, match_type]]])
 
 **Function Description**: Searches `expr` from character position `pos` and returns the substring matched by the `occurrence`-th match of `pattern`. Returns `NULL` when there is no such match.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: Same as `expr` (VARCHAR or NCHAR).
 
@@ -1797,7 +1797,7 @@ REGEXP_INSTR(expr, pattern [, pos [, occurrence [, return_option [, match_type]]
 
 **Function Description**: Returns the character position of the `occurrence`-th match of `pattern` in `expr`, or `0` when there is no match.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: BIGINT.
 
@@ -1847,7 +1847,7 @@ REGEXP_REPLACE(expr, pattern, repl [, pos [, occurrence [, match_type]]])
 
 **Function Description**: Replaces the substrings of `expr` that match `pattern` with `repl` and returns the result. When nothing matches, `expr` is returned unchanged.
 
-**Version**: `v3.5.0.0` (the three-argument Hive form is supported as well)
+**Version**: `v3.4.5.0` (the three-argument Hive form is supported as well)
 
 **Return Type**: VARCHAR when both `expr` and `repl` are VARCHAR, NCHAR when either of them is NCHAR.
 
@@ -3760,7 +3760,7 @@ ADDTIME(expr1, expr2)
 
 **Function Description**: Adds the time interval `expr2` to the date-time or time value `expr1`.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`. A date-time result is `YYYY-MM-DD HH:MM:SS[.ffffff]`, and a time-only result is `[-]HH:MM:SS[.ffffff]`.
 
@@ -4001,7 +4001,7 @@ TIME(expr)
 
 **Function Description**: Extracts the time part from a time or datetime expression.
 
-**Version**: ver-3.5.0.0
+**Version**: ver-3.4.5.0
 
 **Return Type**: VARCHAR.
 
@@ -4188,7 +4188,7 @@ DATE_ADD(date, INTERVAL expr unit)
 
 **Function Description**: Adds a time interval to a date or date-time value. Supported single units are `MICROSECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK`, `MONTH`, `QUARTER`, and `YEAR`; supported compound units are `SECOND_MICROSECOND`, `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`, `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR`, and `YEAR_MONTH`.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: TIMESTAMP with the same precision when `date` is TIMESTAMP; `VARCHAR(26)` for date text or NULL.
 
@@ -4221,7 +4221,7 @@ DATE_SUB(date, INTERVAL expr unit)
 
 **Function Description**: Subtracts a time interval from a date or date-time value. It shares the `INTERVAL` syntax and return type rules with [DATE_ADD](#date_add).
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Applicable Data Types**: Same as [DATE_ADD](#date_add).
 
@@ -4247,7 +4247,7 @@ GET_FORMAT(DATE|TIME|DATETIME|TIMESTAMP, format_name)
 
 **Function Description**: Returns the format string for a date type and region combination. It can be combined with [DATE_FORMAT](#date_format), [STR_TO_DATE](#str_to_date), and [TIME_FORMAT](#time_format).
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR(17)`.
 
@@ -4278,7 +4278,7 @@ MAKEDATE(year, dayofyear)
 
 **Function Description**: Constructs a date from a year and the day of that year and returns the timestamp for midnight of that date in the connection timezone.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `TIMESTAMP`.
 
@@ -4319,7 +4319,7 @@ MAKETIME(hour, minute, second)
 
 **Function Description**: Constructs a time from hours, minutes, and seconds and returns the timestamp for that time on the base date `1970-01-01` in the connection timezone. `second` may have a fractional part.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `TIMESTAMP`.
 
@@ -4360,7 +4360,7 @@ SUBDATE(date, days)
 
 **Function Description**: The `INTERVAL` form is equivalent to [DATE_SUB](#date_sub); the `days` form subtracts a number of days and supports negative values.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: Same as [DATE_ADD](#date_add).
 
@@ -4389,7 +4389,7 @@ TIME_FORMAT(time, format)
 
 **Function Description**: Formats a time value using `%` specifiers, similar to [DATE_FORMAT](#date_format), but supporting only hour, minute, second, and microsecond specifiers.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`, with width estimated from the format string.
 
@@ -4422,7 +4422,7 @@ SEC_TO_TIME(seconds)
 
 **Function Description**: Converts `seconds` to a `[-]HH:MM:SS[.ffffff]` time value, following [MySQL 8.0 SEC_TO_TIME](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_sec-to-time).
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`, with a maximum content width of 17 bytes (`-838:59:59.ffffff`).
 
@@ -4833,7 +4833,7 @@ LOCALTIME
 
 **Function Description**: Synonym of [NOW](#now). Returns the current timestamp in the current connection timezone, truncated to `fsp` fractional-second digits when given.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `TIMESTAMP`.
 
@@ -5048,7 +5048,7 @@ NOW
 
 **Function Description**: Returns the statement time (the translation time) as a timestamp, truncated to `fsp` fractional-second digits when given.
 
-**Version**: The no-argument forms have been supported since early versions; the `fsp` argument is supported since `v3.5.0.0`.
+**Version**: The no-argument forms have been supported since early versions; the `fsp` argument is supported since `v3.4.5.0`.
 
 **Return Result Data Type**: TIMESTAMP.
 
@@ -5095,7 +5095,7 @@ PERIOD_ADD(P, N)
 
 **Function Description**: Adds `N` months to the period `P` and returns the new period in `YYYYMM` format.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `BIGINT`.
 
@@ -5141,7 +5141,7 @@ PERIOD_DIFF(P1, P2)
 
 **Function Description**: Returns the number of months between the periods `P1` and `P2` (`P1` - `P2`). The result may be negative.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `BIGINT`.
 
@@ -5318,7 +5318,7 @@ SUBTIME(expr1, expr2)
 
 **Function Description**: Subtracts the time interval `expr2` from the date-time or time value `expr1`.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`.
 
@@ -5351,7 +5351,7 @@ SYSDATE([fsp])
 
 **Function Description**: Returns the timestamp of the moment the function actually executes, truncated to `fsp` fractional-second digits when given. Unlike [NOW](#now), it reads the clock on every evaluation, so multiple calls in one statement may return different values.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `TIMESTAMP`.
 
@@ -5443,7 +5443,7 @@ TIMESTAMPADD(unit, interval, expr)
 
 **Function Description**: Adds `interval` units of `unit` to the date or date-time `expr`.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`. The result is `YYYY-MM-DD` when `expr` is a date and `unit` is `DAY`, `WEEK`, `MONTH`, `QUARTER`, or `YEAR`. Otherwise it is `YYYY-MM-DD HH:MM:SS[.ffffff]`.
 
@@ -5489,7 +5489,7 @@ TIMESTAMPDIFF(unit, expr1, expr2)
 
 **Function Description**: Returns `expr2` - `expr1` as a whole number of `unit`. The result may be negative.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `BIGINT`.
 
@@ -5667,7 +5667,7 @@ TIME_TO_SEC(time)
 
 **Function Description**: Returns the time argument converted to seconds.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `BIGINT`.
 

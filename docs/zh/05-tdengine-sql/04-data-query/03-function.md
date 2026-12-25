@@ -277,7 +277,7 @@ BIT_COUNT(expr)
 
 **功能说明**：返回 `expr` 二进制表示中值为 1 的位数（population count）。数值、时间与文本参数按 64 位整数计数，二进制参数按字节序列计数。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`BIGINT`。数值、时间与文本参数的取值范围为 0～64；`VARBINARY`、`BLOB`、`MEDIUMBLOB` 参数的上限为 8 × 字节长度。
 
@@ -308,7 +308,7 @@ BIN(expr)
 
 **功能说明**：返回 `expr` 按 64 位整数解释后的二进制字符串表示，等价于 MySQL 的 `CONV(expr,10,2)`。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`，最长 64 字符，无前导零。
 
@@ -541,7 +541,7 @@ FORMAT(X, D [, locale])
 
 **功能说明**：将数值 `X` 四舍五入到 `D` 位小数，并按千分位分组格式化为字符串，形如 `#,###,###.##`。语义参照 [MySQL FORMAT](https://mysql.net.cn/doc/refman/8.0/en/string-functions.html#function_format)。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`。
 
@@ -803,7 +803,7 @@ OCT(N)
 
 **功能说明**：返回 `N` 的八进制字符串表示，等价于 MySQL 的 `CONV(N,10,8)`。`N` 按无符号 64 位整数处理。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`，最长 22 个字符。
 
@@ -894,7 +894,7 @@ CONV(N, from_base, to_base)
 
 **功能说明**：将 `N` 从 `from_base` 进制转换为 `to_base` 进制并返回字符串结果。`N` 按 64 位精度解释，兼容 MySQL 8.0 `CONV()`。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`，最长 65 个字符（含符号时最多 64 位二进制数字加一个负号；不计 NUL 终止符）。
 
@@ -1669,7 +1669,7 @@ EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
 
 **功能说明**：把 `bits` 的每一位展开为可读字符串。第 i 位（从 0 开始，0 为最低位）为 1 时输出 `on`，为 0 时输出 `off`，相邻输出项之间用 `separator` 连接。结果字符串从左到右依次对应从低位到高位，仅检查低 `number_of_bits` 位，最多 64 位。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`on`、`off`、`separator` 中存在 NCHAR 类型时为 `NCHAR`，否则为 `VARCHAR`。
 
@@ -2039,7 +2039,7 @@ REGEXP_LIKE(expr, pattern [, match_type])
 
 **功能说明**：判断 `expr` 中是否存在匹配 `pattern` 的子串，存在返回 `TRUE`，否则返回 `FALSE`。等价于运算符 `expr RLIKE pattern`。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`BOOL`。
 
@@ -2090,7 +2090,7 @@ REGEXP_SUBSTR(expr, pattern [, pos [, occurrence [, match_type]]])
 
 **功能说明**：从 `expr` 的第 `pos` 个字符开始搜索，返回第 `occurrence` 次匹配 `pattern` 的子串。没有对应匹配时返回 `NULL`。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：与 `expr` 相同（VARCHAR 或 NCHAR）。
 
@@ -2143,7 +2143,7 @@ REGEXP_INSTR(expr, pattern [, pos [, occurrence [, return_option [, match_type]]
 
 **功能说明**：返回 `expr` 中第 `occurrence` 次匹配 `pattern` 的字符位置，没有匹配时返回 `0`。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`BIGINT`。
 
@@ -2193,7 +2193,7 @@ REGEXP_REPLACE(expr, pattern, repl [, pos [, occurrence [, match_type]]])
 
 **功能说明**：把 `expr` 中匹配 `pattern` 的子串替换为 `repl`，返回替换后的字符串。没有匹配时原样返回 `expr`。
 
-**版本**：`v3.5.0.0`（同时支持 Hive 的三参数写法）
+**版本**：`v3.4.5.0`（同时支持 Hive 的三参数写法）
 
 **返回结果类型**：`expr`、`repl` 都是 VARCHAR 时为 VARCHAR，其中任一为 NCHAR 时为 NCHAR。
 
@@ -4079,7 +4079,7 @@ ADDTIME(expr1, expr2)
 
 **功能说明**：在日期时间或时间值 `expr1` 上加时间间隔 `expr2`。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`。日期时间结果为 `YYYY-MM-DD HH:MM:SS[.ffffff]`，纯时间结果为 `[-]HH:MM:SS[.ffffff]`。
 
@@ -4338,7 +4338,7 @@ TIME(expr)
 
 **功能说明**：提取时间或日期时间表达式中的时间部分。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`。
 
@@ -4525,7 +4525,7 @@ DATE_ADD(date, INTERVAL expr unit)
 
 **功能说明**：按指定时间间隔单位给日期或日期时间加上间隔。支持的单值单位包括 `MICROSECOND`、`SECOND`、`MINUTE`、`HOUR`、`DAY`、`WEEK`、`MONTH`、`QUARTER`、`YEAR`；复合单位包括 `SECOND_MICROSECOND`、`MINUTE_MICROSECOND`、`MINUTE_SECOND`、`HOUR_MICROSECOND`、`HOUR_SECOND`、`HOUR_MINUTE`、`DAY_MICROSECOND`、`DAY_SECOND`、`DAY_MINUTE`、`DAY_HOUR`、`YEAR_MONTH`。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`date` 为 TIMESTAMP 时返回同精度 TIMESTAMP；为日期文本或 NULL 时返回 `VARCHAR(26)`。
 
@@ -4558,7 +4558,7 @@ DATE_SUB(date, INTERVAL expr unit)
 
 **功能说明**：按指定时间间隔单位从日期或日期时间减去间隔，与 [DATE_ADD](#date_add) 共用 `INTERVAL` 语法和返回类型规则。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **适用数据类型**：同 [DATE_ADD](#date_add)。
 
@@ -4584,7 +4584,7 @@ GET_FORMAT(DATE|TIME|DATETIME|TIMESTAMP, format_name)
 
 **功能说明**：返回与日期类型和区域名的组合对应的格式字符串，可与 [DATE_FORMAT](#date_format)、[STR_TO_DATE](#str_to_date) 和 [TIME_FORMAT](#time_format) 组合使用。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR(17)`。
 
@@ -4615,7 +4615,7 @@ MAKEDATE(year, dayofyear)
 
 **功能说明**：根据年份和一年中的第几天构造日期，返回连接时区下该日零点对应的时间戳。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`TIMESTAMP`。
 
@@ -4656,7 +4656,7 @@ MAKETIME(hour, minute, second)
 
 **功能说明**：根据时、分、秒构造时间，返回以 `1970-01-01` 为基准日期、连接时区下对应的时间戳，秒可带小数部分。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`TIMESTAMP`。
 
@@ -4697,7 +4697,7 @@ SUBDATE(date, days)
 
 **功能说明**：`INTERVAL` 形式与 [DATE_SUB](#date_sub) 等价；`days` 形式按天减去指定天数，支持负数。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：同 [DATE_ADD](#date_add)。
 
@@ -4726,7 +4726,7 @@ TIME_FORMAT(time, format)
 
 **功能说明**：类似 [DATE_FORMAT](#date_format)，按 `%` 格式符格式化时间值，仅支持时、分、秒、微秒相关格式符。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`，宽度按格式串估算。
 
@@ -4759,7 +4759,7 @@ SEC_TO_TIME(seconds)
 
 **功能说明**：将秒数转换为 `[-]HH:MM:SS[.ffffff]` 格式的时间值，语义参考 [MySQL 8.0 SEC_TO_TIME](https://mysql.net.cn/doc/refman/8.0/en/date-and-time-functions.html#function_sec-to-time)。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`，内容最大宽度 17 字节（`-838:59:59.ffffff`）。
 
@@ -5180,7 +5180,7 @@ LOCALTIME
 
 **功能说明**：[NOW](#now) 的同义词，返回当前连接时区的当前时间戳，可按 `fsp` 截断小数秒。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`TIMESTAMP`。
 
@@ -5407,7 +5407,7 @@ NOW
 
 **功能说明**：返回语句时刻（翻译时刻）的时间戳，可按 `fsp` 截断小数秒。
 
-**版本**：无参写法自早期版本支持；`fsp` 参数自 `v3.5.0.0` 起支持。
+**版本**：无参写法自早期版本支持；`fsp` 参数自 `v3.4.5.0` 起支持。
 
 **返回结果类型**：`TIMESTAMP`。
 
@@ -5455,7 +5455,7 @@ PERIOD_ADD(P, N)
 
 **功能说明**：在期间 `P` 上加 `N` 个月，以 `YYYYMM` 格式返回新的期间。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`BIGINT`。
 
@@ -5501,7 +5501,7 @@ PERIOD_DIFF(P1, P2)
 
 **功能说明**：返回期间 `P1` 与 `P2` 相差的月数（`P1` - `P2`），结果可能为负。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`BIGINT`。
 
@@ -5678,7 +5678,7 @@ SUBTIME(expr1, expr2)
 
 **功能说明**：从日期时间或时间值 `expr1` 中减去时间间隔 `expr2`。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`。
 
@@ -5711,7 +5711,7 @@ SYSDATE([fsp])
 
 **功能说明**：返回函数实际执行时刻的时间戳，可按 `fsp` 截断小数秒。与 [NOW](#now) 不同，它在执行期逐行读取时钟，同一语句内多次调用可能得到不同的值。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`TIMESTAMP`。
 
@@ -5809,7 +5809,7 @@ TIMESTAMPADD(unit, interval, expr)
 
 **功能说明**：在日期或日期时间 `expr` 上加 `interval` 个 `unit` 单位。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`VARCHAR`。`expr` 为日期且 `unit` 为 `DAY`、`WEEK`、`MONTH`、`QUARTER`、`YEAR` 时，结果为 `YYYY-MM-DD`；其余情况为 `YYYY-MM-DD HH:MM:SS[.ffffff]`。
 
@@ -5855,7 +5855,7 @@ TIMESTAMPDIFF(unit, expr1, expr2)
 
 **功能说明**：以 `unit` 为单位，返回 `expr2` - `expr1` 的整数值，结果可能为负。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`BIGINT`。
 
@@ -6063,7 +6063,7 @@ TIME_TO_SEC(time)
 
 **功能说明**：返回时间值转换后的秒数。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`BIGINT`。
 
