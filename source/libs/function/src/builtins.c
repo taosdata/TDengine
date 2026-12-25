@@ -12086,6 +12086,9 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .sprocessFunc = regexpReplaceFunction,
     .finalizeFunc = NULL,
   },
+  // Append-only: persisted plans store the registry index as funcId.
+  MYSQL_TIME_BUILTIN("time_to_sec", FUNCTION_TYPE_MYSQL_TIME_TO_SEC, 1, 1,
+                     MYSQL_TIME_DATE_TYPES, 0),
 };
 
 // clang-format on
