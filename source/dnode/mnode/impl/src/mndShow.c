@@ -243,8 +243,8 @@ static SShowObj *mndCreateShowObj(SMnode *pMnode, SRetrieveTableReq *pReq) {
   showObj.xnodeRetrieveFilterType = XNODE_RETRIEVE_FILTER_NONE;
   showObj.xnodeRetrieveFilterValue = 0;
   if (showObj.type == TSDB_MGMT_TABLE_XNODE_TASKS || showObj.type == TSDB_MGMT_TABLE_XNODE_JOBS) {
-    int32_t resolveCode = mndXnodeResolveShowMode(tsXnodeDsnProtection, pReq->xnodeDsnOutputMode,
-                                                  &showObj.xnodeOutputMode);
+    int8_t dsnMode = pReq->xnodeDsnOutputMode & XNODE_DSN_OUTPUT_ENCRYPTED;
+    int32_t resolveCode = mndXnodeResolveShowMode(tsXnodeDsnProtection, dsnMode, &showObj.xnodeOutputMode);
     if (resolveCode != TSDB_CODE_SUCCESS) {
       terrno = resolveCode;
       return NULL;
@@ -383,6 +383,9 @@ static int32_t mndProcessRetrieveSysTableReq(SRpcMsg *pReq) {
 
     pShow->pMeta = pMeta;
     pShow->numOfColumns = pShow->pMeta->numOfColumns;
+    if (retrieveReq.xnodeDsnOutputMode & XNODE_SHOW_CONTROL_VIEW) {
+      pShow->numOfColumns += getXnodeControlColumns(retrieveReq.tb, &pShow->xnodeControlColumns);
+    }
   } else {
     pShow = mndAcquireShowObj(pMnode, retrieveReq.showId);
     if (pShow == NULL) {
@@ -438,7 +441,8 @@ static int32_t mndProcessRetrieveSysTableReq(SRpcMsg *pReq) {
   }
 #endif
 
-  int32_t numOfCols = pShow->pMeta->numOfColumns;
+  int32_t numOfCols = pShow->numOfColumns;
+  int32_t publicCols = pShow->pMeta->numOfColumns;
 
   SSDataBlock *pBlock = NULL;
   code = createDataBlock(&pBlock);
@@ -456,7 +460,7 @@ static int32_t mndProcessRetrieveSysTableReq(SRpcMsg *pReq) {
   for (int32_t i = 0; i < numOfCols; ++i) {
     SColumnInfoData idata = {0};
 
-    SSchema *p = &pShow->pMeta->pSchemas[i];
+    const SSchema *p = i < publicCols ? &pShow->pMeta->pSchemas[i] : &pShow->xnodeControlColumns[i - publicCols];
 
     idata.info.bytes = p->bytes;
     idata.info.type = p->type;
@@ -502,7 +506,7 @@ static int32_t mndProcessRetrieveSysTableReq(SRpcMsg *pReq) {
     code = terrno;
     goto _exit;
   }
-  size = sizeof(SRetrieveMetaTableRsp) + sizeof(int32_t) + sizeof(SSysTableSchema) * pShow->pMeta->numOfColumns +
+  size = sizeof(SRetrieveMetaTableRsp) + sizeof(int32_t) + sizeof(SSysTableSchema) * numOfCols +
          dataEncodeBufSize;
 
   pRsp = rpcMallocCont(size);
@@ -516,21 +520,20 @@ static int32_t mndProcessRetrieveSysTableReq(SRpcMsg *pReq) {
 
   if (rowsRead > 0) {
     char    *pStart = pRsp->data;
-    SSchema *ps = pShow->pMeta->pSchemas;
-
-    *(int32_t *)pStart = htonl(pShow->pMeta->numOfColumns);
+    *(int32_t *)pStart = htonl(numOfCols);
     pStart += sizeof(int32_t);  // number of columns
 
-    for (int32_t i = 0; i < pShow->pMeta->numOfColumns; ++i) {
+    for (int32_t i = 0; i < numOfCols; ++i) {
+      const SSchema *column = i < publicCols ? &pShow->pMeta->pSchemas[i] : &pShow->xnodeControlColumns[i - publicCols];
       SSysTableSchema *pSchema = (SSysTableSchema *)pStart;
-      pSchema->bytes = htonl(ps[i].bytes);
-      pSchema->colId = htons(ps[i].colId);
-      pSchema->type = ps[i].type;
+      pSchema->bytes = htonl(column->bytes);
+      pSchema->colId = htons(column->colId);
+      pSchema->type = column->type;
 
       pStart += sizeof(SSysTableSchema);
     }
 
-    int32_t len = blockEncode(pBlock, pStart, dataEncodeBufSize, pShow->pMeta->numOfColumns);
+    int32_t len = blockEncode(pBlock, pStart, dataEncodeBufSize, numOfCols);
     if (len < 0) {
       mError("show:0x%" PRIx64 ", failed to retrieve data since %s: block len(%d) < 0", pShow->id, tstrerror(terrno),
              len);

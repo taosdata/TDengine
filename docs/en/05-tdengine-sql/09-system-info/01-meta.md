@@ -1122,13 +1122,13 @@ Provides inheritance relationships between virtual supertables, including parent
 
 ## INS_XNODES
 
-Provides the address, status, creation time, and update time of Xnode data-ingestion nodes. The same information can also be queried using [`SHOW XNODES`](./03-show.md#show-xnodes). Users with `SYSINFO` set to 0 cannot view this table.
+Provides the address, status, creation time, and update time of Xnode data-ingestion nodes. [`SHOW XNODES`](./03-show.md#show-xnodes) returns the same information. Users with `SYSINFO` set to 0 cannot view this table.
 
 | #   | **Column Name** | **Data Type** | **Description** |
 | --- | ------------- | ------------ | --- |
 | 1   | `id`          | INT          | ID |
 | 2   | `url`         | VARCHAR(256) | URL |
-| 3   | `status`      | VARCHAR(16)  | Current status |
+| 3   | `status`      | VARCHAR(16)  | `drain` if draining; otherwise `online` or `offline` for a confirmed connection state, or `unknown` if unconfirmed |
 | 4   | `create_time` | TIMESTAMP    | Creation time |
 | 5   | `update_time` | TIMESTAMP    | Update time |
 
@@ -1160,6 +1160,7 @@ Provides the configuration, parent task, status, and failure reason of Xnode job
 | 7   | `reason`      | VARCHAR(1024) | Reason |
 | 8   | `create_time` | TIMESTAMP     | Creation time |
 | 9   | `update_time` | TIMESTAMP     | Update time |
+| 10  | `desired_state` | VARCHAR(16) | User-requested state |
 
 ## INS_XNODE_TASKS
 
@@ -1180,3 +1181,5 @@ Provides the source, target, status, labels, and creator of Xnode data-ingestion
 | 11  | `labels`      | VARCHAR(4096) | Labels |
 | 12  | `create_time` | TIMESTAMP     | Creation time |
 | 13  | `update_time` | TIMESTAMP     | Update time |
+| 14  | `desired_state` | VARCHAR(16) | User-requested state |
+| 15  | `type`        | VARCHAR(16)  | Task type |

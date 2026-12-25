@@ -21,6 +21,7 @@
 #endif
 
 #include <errno.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -44,6 +45,10 @@ typedef SOCKET mock_socket_t;
 typedef int mock_socket_t;
 #define MOCK_INVALID_SOCKET (-1)
 #endif
+
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 
 // The real xnoded binds its socket well after taosd's 100ms spawn check, so
 // the first CREATE XNODE must wait for readiness. Binding late keeps that path covered.
@@ -93,8 +98,122 @@ static void mock_close_socket(mock_socket_t socket_fd) {
 #endif
 }
 
-static int read_request(mock_socket_t client, char *method, char *path, enum CreateResult *create_result,
+typedef struct {
+  int64_t term;
+  char launch_id[33];
+  int32_t task_id;
+  char operation[6];
+  char view[192];
+  const char *action;
+  int64_t expected;
+} TaskProposal;
+
+static int mock_session(TaskProposal *task) {
+  const char *session = getenv("XNODED_CONTROL_SESSION");
+  int consumed = 0;
+  if (session == NULL || sscanf(session, "%" SCNd64 ":%32[0-9a-f]%n", &task->term, task->launch_id, &consumed) != 2 ||
+      task->term < 0 || strlen(task->launch_id) != 32 || session[consumed] != '\0') return -1;
+  return 0;
+}
+
+static int mock_proof(const TaskProposal *task, const char *direction, int64_t version, char proof[65]) {
+  char message[384];
+  int length = direction == NULL
+                   ? snprintf(message, sizeof(message), "xnode:status:v1:%" PRId64, task->term)
+                   : snprintf(message, sizeof(message), "xnode:task:%s:%" PRId64 ":%s:%" PRId32 ":%" PRId64 ":%s",
+                        direction, task->term, task->operation, task->task_id, task->expected, task->view);
+  if (length <= 0 || (size_t)length >= sizeof(message)) return -1;
+  if (task->action != NULL) {
+    int extra = snprintf(message + length, sizeof(message) - length, ":%s:%" PRId64, task->action, version);
+    if (extra <= 0 || (size_t)extra >= sizeof(message) - length) return -1;
+    length += extra;
+  }
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int size = 0;
+  if (HMAC(EVP_sha256(), task->launch_id, sizeof(task->launch_id) - 1,
+           (const unsigned char *)message, (size_t)length, digest, &size) == NULL || size != 32) return -1;
+  static const char hex[] = "0123456789abcdef";
+  for (unsigned int index = 0; index < size; ++index) {
+    proof[2 * index] = hex[digest[index] >> 4];
+    proof[2 * index + 1] = hex[digest[index] & 15];
+  }
+  proof[64] = '\0';
+  return 0;
+}
+
+static int node_ids[128];
+static size_t node_count;
+
+static void record_node(int id, int present) {
+  if (id <= 0) return;
+  for (size_t index = 0; index < node_count; ++index) {
+    if (node_ids[index] != id) continue;
+    if (!present) node_ids[index] = node_ids[--node_count];
+    return;
+  }
+  if (present && node_count < sizeof(node_ids) / sizeof(node_ids[0])) node_ids[node_count++] = id;
+}
+
+static int node_snapshot(int syntax_mode, char *reply, size_t capacity) {
+  TaskProposal task = {0};
+  char tag[65];
+  if (mock_session(&task) != 0 || mock_proof(&task, NULL, 0, tag) != 0) return -1;
+  int length = snprintf(reply, capacity, "{\"session\":\"%s\",\"nodes\":[", tag);
+  if (length < 0 || (size_t)length >= capacity) return -1;
+  for (size_t index = 0; index < node_count; ++index) {
+    int size = snprintf(reply + length, capacity - length, "%s[%d,%d]", index ? "," : "", node_ids[index],
+                        syntax_mode ? 0 : 15000);
+    if (size < 0 || (size_t)size >= capacity - length) return -1;
+    length += size;
+  }
+  return snprintf(reply + length, capacity - length, "]}") == 2 && capacity - length > 2 ? 0 : -1;
+}
+
+static int propose_task(const char *body, size_t length, char *reply, size_t capacity) {
+  TaskProposal task = {0};
+  if (mock_session(&task) != 0) return -1;
+  int64_t expected = 0;
+  char received[65] = {0};
+  int consumed = 0;
+  if (sscanf(body, "{\"task_id\":%" SCNd32 ",\"operation\":\"%5[a-z]\",\"expected\":%" SCNd64
+                   ",\"view\":%191[^}]},\"proof\":\"%64[0-9a-f]\"}%n",
+             &task.task_id, task.operation, &expected, task.view, received, &consumed) != 5 ||
+      (size_t)consumed != length || task.task_id <= 0 || expected < 0 || expected == INT64_MAX) return -1;
+  if (strcmp(task.operation, "start") != 0 && strcmp(task.operation, "stop") != 0 &&
+      strcmp(task.operation, "drop") != 0) return -1;
+
+  char proof[65];
+  size_t end = strlen(task.view);
+  if (end + 1 >= sizeof(task.view)) return -1;
+  task.view[end] = '}';
+  task.expected = expected;
+  if (mock_proof(&task, "request", expected, proof) != 0 || CRYPTO_memcmp(received, proof, 64) != 0) return -1;
+  int start = strcmp(task.operation, "start") == 0;
+  int drop = strcmp(task.operation, "drop") == 0;
+  int done = strstr(task.view, "\"status\":\"completed\"") || strstr(task.view, "\"status\":\"stopped\"") ||
+             strstr(task.view, "\"status\":\"failed\"");
+  int closing = strstr(task.view, "\"status\":\"deleting\"") || strstr(task.view, "\"status\":\"delete_failed\"");
+  if (start) task.action = closing ? "reject" : "queue";
+  else if (drop) task.action = closing ? "keep" : "forget";
+  else task.action = closing || done || strstr(task.view, "\"running\":false") ? "keep" : "stopped";
+  int64_t next = expected;
+  if ((start || expected > 0) && strcmp(task.action, "keep") && strcmp(task.action, "reject")) ++next;
+  if (mock_proof(&task, "response", next, proof) != 0) return -1;
+  int written = snprintf(reply, capacity, "{\"next\":\"%" PRId64 "\",\"action\":\"%s\",\"proof\":\"%s\"}",
+                         next, task.action, proof);
+  return written > 0 && (size_t)written < capacity ? 0 : -1;
+}
+
+typedef struct {
+  char method[16];
+  char path[256];
+  char proposal[160];
+} MockRequest;
+
+static int read_request(mock_socket_t client, MockRequest *req, enum CreateResult *create_result,
                         int *response_lost, int *xnode_id) {
+  char *method = req->method;
+  char *path = req->path;
   char request[16384];
   size_t received = 0;
   char *headers_end = NULL;
@@ -134,6 +253,10 @@ static int read_request(mock_socket_t client, char *method, char *path, enum Cre
     }
     body_received += (size_t)count;
   }
+  if (strcmp(method, "POST") == 0 && strcmp(path, "/task/propose") == 0) {
+    if (content_length != received - body_offset) return -1;
+    return propose_task(headers_end + 4, content_length, req->proposal, sizeof(req->proposal));
+  }
   if (strcmp(method, "POST") != 0 || strcmp(path, "/xnode") != 0) return 0;
   const char *body = headers_end + 4;
   const char *token = getenv("XNODED_TOKEN");
@@ -145,23 +268,22 @@ static int read_request(mock_socket_t client, char *method, char *path, enum Cre
     *create_result = UNKNOWN_CONFLICT;
   }
   *response_lost = strstr(body, "mock-response-lost") != NULL || strstr(body, "mock-cancel-unavailable") != NULL;
-  if (*response_lost) {
-    cancel_fail_pending = strstr(body, "mock-cancel-unavailable") != NULL;
-    const char *id_field = strstr(body, "\"id\"");
-    if (id_field != NULL && (id_field = strchr(id_field, ':')) != NULL) {
-      *xnode_id = (int)strtol(id_field + 1, NULL, 10);
-    }
+  if (*response_lost) cancel_fail_pending = strstr(body, "mock-cancel-unavailable") != NULL;
+  const char *id_field = strstr(body, "\"id\"");
+  if (id_field != NULL && (id_field = strchr(id_field, ':')) != NULL) {
+    *xnode_id = (int)strtol(id_field + 1, NULL, 10);
   }
   return 0;
 }
 
 static void serve_client(mock_socket_t client, int syntax_mode, int busy_mode) {
-  char method[16];
-  char path[256];
+  MockRequest req = {0};
+  const char *method = req.method;
+  const char *path = req.path;
   enum CreateResult create_result = CREATE_OK;
   int response_lost = 0;
   int xnode_id = -1;
-  if (read_request(client, method, path, &create_result, &response_lost, &xnode_id) != 0) return;
+  if (read_request(client, &req, &create_result, &response_lost, &xnode_id) != 0) return;
 
   if (response_lost) {
     last_lost_id = xnode_id;
@@ -246,6 +368,20 @@ static void serve_client(mock_socket_t client, int syntax_mode, int busy_mode) {
           break;
       }
     }
+  }
+  if (req.proposal[0]) body = req.proposal;
+  if (strcmp(method, "POST") == 0 && strcmp(path, "/control/changed") == 0) {
+    body = "{\"accepted\":true}";
+  }
+  if (strcmp(method, "POST") == 0 && strcmp(path, "/xnode") == 0 && create_result == CREATE_OK) {
+    record_node(xnode_id, 1);
+  }
+  if (strcmp(method, "DELETE") == 0 && sscanf(path, "/xnode/%d", &xnode_id) == 1) {
+    record_node(xnode_id, 0);
+  }
+  if (strcmp(method, "GET") == 0 && strcmp(path, "/xnode") == 0) {
+    if (node_snapshot(syntax_mode, error_body, sizeof(error_body)) != 0) return;
+    body = error_body;
   }
   if (strcmp(method, "POST") == 0 && strncmp(path, "/task/drop/", 11) == 0) {
     body = "{\"cleanup_required\":true}";

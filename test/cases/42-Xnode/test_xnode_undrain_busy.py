@@ -96,10 +96,11 @@ class TestXnodeUndrainBusy:
             rs = tdSql.query(f"SHOW XNODES WHERE id = {xnode_id}", row_tag=True)
             assert rs[0][2] == "drain", f"{scenario} must not clear drain state"
 
-        tdSql.execute(f"UNDRAIN XNODE {xnode_id}", queryTimes=1)
-        tdSql.execute(f"UNDRAIN XNODE {xnode_id}", queryTimes=1)
-        rs = tdSql.query(f"SHOW XNODES WHERE id = {xnode_id}", row_tag=True)
-        assert rs[0][2] == "online"
+        for _ in range(2):
+            tdSql.execute(f"UNDRAIN XNODE {xnode_id}", queryTimes=1)
+            tdSql.query(f"SHOW XNODES WHERE id = {xnode_id}")
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 2, "unknown")
         tdSql.execute(f"DROP XNODE FORCE {xnode_id}", queryTimes=1)
 
     def test_undrain_busy_keeps_drain(self):
@@ -108,7 +109,7 @@ class TestXnodeUndrainBusy:
         1. Reject repeated DRAIN and distinguish busy from remaining jobs
         2. Reject invalid responses without changing the persisted state
         3. Check that the 4097-byte response logs the limit without its body
-        4. Verify successful and repeated UNDRAIN after the errors clear
+        4. Verify UNDRAIN and its retry show unknown without a controller confirmation
 
         Catalog:
             - Xnode
@@ -123,5 +124,6 @@ class TestXnodeUndrainBusy:
             - 2026-12-10 Created
             - 2026-12-21 Cover structured errors and invalid responses
             - 2026-12-22 Check the oversized response diagnostic
+            - 2026-12-23 sheyanjie Check the status after each successful UNDRAIN
         """
         self.do_undrain_errors()
