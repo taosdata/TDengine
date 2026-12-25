@@ -181,15 +181,16 @@ SELECT location FROM power.meters WHERE groupId = 2;
 | 10 | `NOT LIKE`              | `BINARY`、`NCHAR`、`VARCHAR` | 通配符不匹配指定模式串 |
 | 11 | `MATCH` / `NMATCH`      | `BINARY`、`NCHAR`、`VARCHAR` | 正则表达式匹配 |
 | 12 | `REGEXP` / `NOT REGEXP` | `BINARY`、`NCHAR`、`VARCHAR` | 正则表达式匹配 |
-| 13 | `CONTAINS`              | `JSON` | JSON 中是否存在某键 |
-| 14 | `ISNULL()`              | 所有类型 | 是否为空值 |
-| 15 | `ISNOTNULL()`           | 所有类型 | 是否为非空值 |
-| 16 | `COALESCE()`            | 所有类型 | 返回第一个非空值 |
-| 17 | `EXISTS`                | 子查询 | 子查询是否返回结果，`v3.4.1.0` 起支持 |
-| 18 | `NOT EXISTS`            | 子查询 | 子查询是否没有结果，`v3.4.1.0` 起支持 |
-| 19 | `IS [NOT] TRUE`         | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅非 NULL 且非 0 为真，结果永不为 NULL |
-| 20 | `IS [NOT] FALSE`        | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅非 NULL 且为 0 为真，结果永不为 NULL |
-| 21 | `IS [NOT] UNKNOWN`      | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅 NULL 为真，结果永不为 NULL |
+| 13 | `RLIKE` / `NOT RLIKE`   | `BINARY`、`NCHAR`、`VARCHAR` | 正则表达式匹配，`v3.5.0.0` 起支持 |
+| 14 | `CONTAINS`              | `JSON` | JSON 中是否存在某键 |
+| 15 | `ISNULL()`              | 所有类型 | 是否为空值 |
+| 16 | `ISNOTNULL()`           | 所有类型 | 是否为非空值 |
+| 17 | `COALESCE()`            | 所有类型 | 返回第一个非空值 |
+| 18 | `EXISTS`                | 子查询 | 子查询是否返回结果，`v3.4.1.0` 起支持 |
+| 19 | `NOT EXISTS`            | 子查询 | 子查询是否没有结果，`v3.4.1.0` 起支持 |
+| 20 | `IS [NOT] TRUE`         | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅非 NULL 且非 0 为真，结果永不为 NULL |
+| 21 | `IS [NOT] FALSE`        | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅非 NULL 且为 0 为真，结果永不为 NULL |
+| 22 | `IS [NOT] UNKNOWN`      | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅 NULL 为真，结果永不为 NULL |
 
 `IS TRUE`、`IS FALSE`、`IS UNKNOWN` 的结果始终为 0 或 1，不会为 NULL。`NULL IS TRUE` 为 0，`NULL IS NOT TRUE` 为 1。字符串先按数值转换后再判定，因此 `'1'` 为真，`'0'` 和 `'abc'` 为假。`IS NOT X` 等价于 `IS X` 结果取反。
 
@@ -283,12 +284,15 @@ FROM power.meters
 WHERE tbname LIKE 'd\_%';
 ```
 
-### MATCH / REGEXP
+### MATCH / REGEXP / RLIKE
 
-`MATCH` / `REGEXP` 与 `NMATCH` / `NOT REGEXP` 使用正则表达式匹配，规则如下：
+`MATCH` / `REGEXP` / `RLIKE` 与 `NMATCH` / `NOT REGEXP` / `NOT RLIKE` 使用正则表达式匹配，规则如下：
 
 - 支持符合 POSIX 规范的正则表达式，具体参见 [Regular Expressions](https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap09.html)。
-- `MATCH` / `REGEXP` 在匹配时返回 `TRUE`；`NMATCH` / `NOT REGEXP` 在不匹配时返回 `TRUE`。
+- `MATCH` / `REGEXP` / `RLIKE` 在匹配时返回 `TRUE`；`NMATCH` / `NOT REGEXP` / `NOT RLIKE` 在不匹配时返回 `TRUE`。
+- `RLIKE` 是 `REGEXP` 的同义写法，`v3.5.0.0` 起支持，与 `MATCH` 使用同一实现；任一运算数为 `NULL` 时结果为 `NULL`，`NOT RLIKE` 同样为 `NULL`。运算符形式不支持 `match_type`，需要不区分大小写等选项时使用 [REGEXP_LIKE](03-function.md#regexp_like)。
+- `RLIKE` 成为关键字，数据库、表、列、标签等名称仍可使用 `rlike` 而无需反引号。唯一的例外是紧跟表达式、不带 `AS` 的列别名，例如 `SELECT c rlike FROM t` 会被解析为运算符并报语法错误，需写成 `AS rlike` 或 `` `rlike` ``。
+- 结果类型为 `BOOL`，显示为 `true` / `false`，与 MySQL 返回 `1` / `0` 不同，需要整数时使用 `CAST(... AS INT)`。
 - 只能针对表名（`tbname`）以及 `BINARY` / `NCHAR` 类型值进行正则表达式过滤。详见 [正则表达式过滤](01-query.md#正则表达式过滤)。
 - 正则匹配字符串长度不能超过 128 字节。可通过客户端配置参数 `maxRegexStringLen` 调整上限，修改后需要重启客户端才能生效。
 
@@ -309,6 +313,14 @@ WHERE location NMATCH '^test';
 SELECT DISTINCT tbname, location
 FROM power.meters
 WHERE location REGEXP 'Shanghai|Beijing';
+
+-- RLIKE / NOT RLIKE（等价于 REGEXP / NOT REGEXP）
+SELECT DISTINCT tbname, location
+FROM power.meters
+WHERE location RLIKE '^California[.]';
+
+SELECT 'abc123' RLIKE '[0-9]+';        -- true
+SELECT 'abc' NOT RLIKE '[0-9]+';       -- true
 ```
 
 ## 逻辑运算符

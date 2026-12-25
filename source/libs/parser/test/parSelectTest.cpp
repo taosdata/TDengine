@@ -3317,6 +3317,73 @@ TEST_F(ParserSelectTest, FederatedUnknownColumnFailsAtEveryReferencedExpressionP
 #endif
 }
 
+// RLIKE / NOT RLIKE map to the MATCH / NMATCH operators; the four regexp functions are ordinary builtins.
+TEST_F(ParserSelectTest, rlikeOperator) {
+  useDb("root", "test");
+
+  run("SELECT c2 RLIKE '^a' FROM t1");
+  run("SELECT c2 NOT RLIKE '^a' FROM t1");
+  run("SELECT * FROM t1 WHERE c2 RLIKE '[0-9]+'");
+  run("SELECT * FROM t1 WHERE c2 NOT RLIKE '[0-9]+'");
+  run("SELECT * FROM t1 WHERE c2 rlike '^a' AND c1 > 1");
+  run("SELECT CASE WHEN c2 RLIKE '^a' THEN 1 ELSE 0 END FROM t1");
+  run("SELECT c2, COUNT(*) FROM t1 GROUP BY c2 HAVING c2 RLIKE '^a'");
+  run("SELECT tbname FROM st1 WHERE tag2 RLIKE '^d' GROUP BY tbname");
+
+  // RLIKE is only an operator where an operator can appear: a bare alias is a syntax error,
+  // AS and backquotes keep the old spelling usable.
+  run("SELECT c1 AS rlike FROM t1");
+  run("SELECT c1 `rlike` FROM t1");
+  runParseOnly("SELECT c1 rlike FROM t1", TSDB_CODE_PAR_SYNTAX_ERROR);
+}
+
+TEST_F(ParserSelectTest, rlikeKeywordAsIdentifier) {
+  useDb("root", "test");
+
+  // %fallback NK_ID: rlike remains a legal identifier wherever an identifier is expected.
+  run("CREATE TABLE rlike (ts TIMESTAMP, rlike INT)", TSDB_CODE_SUCCESS, PARSER_STAGE_PARSE);
+  run("CREATE DATABASE rlike", TSDB_CODE_SUCCESS, PARSER_STAGE_PARSE);
+  run("DROP DATABASE rlike", TSDB_CODE_SUCCESS, PARSER_STAGE_PARSE);
+  run("CREATE STABLE rlike_st (ts TIMESTAMP, v INT) TAGS (rlike INT)", TSDB_CODE_SUCCESS, PARSER_STAGE_PARSE);
+}
+
+TEST_F(ParserSelectTest, regexpFunctions) {
+  useDb("root", "test");
+
+  run("SELECT REGEXP_LIKE(c2, 'a') FROM t1");
+  run("SELECT REGEXP_LIKE(c2, 'a', 'i') FROM t1");
+  run("SELECT REGEXP_SUBSTR(c2, '[0-9]+') FROM t1");
+  run("SELECT REGEXP_SUBSTR(c2, '[0-9]+', 2, 1, 'i') FROM t1");
+  run("SELECT REGEXP_INSTR(c2, '[0-9]+', 1, 1, 1, 'i') FROM t1");
+  run("SELECT REGEXP_REPLACE(c2, '[0-9]+', '#') FROM t1");
+  run("SELECT REGEXP_REPLACE(c2, '[0-9]+', '#', 1, 0, 'i') FROM t1");
+  run("SELECT regexp_replace(c2, '[0-9]+', c2) FROM t1");
+  run("SELECT * FROM t1 WHERE REGEXP_LIKE(c2, '^a')");
+
+  // argument count and type
+  run("SELECT REGEXP_LIKE(c2) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_NUM);
+  run("SELECT REGEXP_LIKE(c2, 'a', 'i', 'i') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_NUM);
+  run("SELECT REGEXP_REPLACE(c2, 'a') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_NUM);
+  run("SELECT REGEXP_LIKE(c1, 'a') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT REGEXP_SUBSTR(c2, 'a', 1.5) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT REGEXP_INSTR(c2, 'a', 1, 1, 0.0) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+
+  // match_type: lower case c i m n u only
+  run("SELECT REGEXP_LIKE(c2, 'a', 'cimnu') FROM t1");
+  run("SELECT REGEXP_LIKE(c2, 'a', 'I') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_VALUE);
+  run("SELECT REGEXP_LIKE(c2, 'a', 'x') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_VALUE);
+
+  // the pattern of the three non-boolean functions must be a constant, REGEXP_LIKE accepts a column
+  run("SELECT REGEXP_LIKE(c2, c2) FROM t1");
+  run("SELECT REGEXP_SUBSTR(c2, c2) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT REGEXP_INSTR(c2, c2) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT REGEXP_REPLACE(c2, c2, 'x') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+
+  // a malformed constant ASCII pattern is rejected at translate time
+  run("SELECT REGEXP_LIKE(c2, '(') FROM t1", TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR);
+  run("SELECT REGEXP_REPLACE(c2, '[a', 'x') FROM t1", TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR);
+}
+
 TEST_F(ParserSelectTest, FederatedMissingDatabaseOrSourceMessage) {
 #ifndef TD_ENTERPRISE
   GTEST_SKIP() << "Federated query parse path is gated by TD_ENTERPRISE";

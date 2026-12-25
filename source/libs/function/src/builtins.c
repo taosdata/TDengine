@@ -1965,6 +1965,131 @@ static int32_t translateRegexpExtract(SFunctionNode* pFunc, char* pErrBuf, int32
   return TSDB_CODE_SUCCESS;
 }
 
+// ---- MySQL regular expression functions: REGEXP_LIKE / REGEXP_SUBSTR / REGEXP_INSTR / REGEXP_REPLACE ----
+
+// match_type is a constant made of the lower case letters c, i, m, n, u. Parses the SValueNode when its value is
+// known at translate time; a NULL constant or an unbound placeholder yields opts == 0 and is checked at runtime.
+static int32_t regexpParseMatchTypeNode(SNode* pNode, int32_t* pOpts, char* pErrBuf, int32_t len, const char* pFunc) {
+  *pOpts = 0;
+  if (QUERY_NODE_VALUE != nodeType(pNode)) {
+    return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_FUNTION_PARA_TYPE, "%s: match_type must be a constant", pFunc);
+  }
+  SValueNode* pVal = (SValueNode*)pNode;
+  if (pVal->isNull || pVal->node.resType.type == TSDB_DATA_TYPE_NULL || pVal->datum.p == NULL) return TSDB_CODE_SUCCESS;
+
+  bool    nchar = pVal->node.resType.type == TSDB_DATA_TYPE_NCHAR;
+  int32_t n = varDataLen(pVal->datum.p);
+  int32_t step = nchar ? (int32_t)TSDB_NCHAR_SIZE : 1;
+  for (int32_t i = 0; i + step <= n; i += step) {
+    int32_t c = nchar ? (int32_t) * (TdUcs4*)(varDataVal(pVal->datum.p) + i) : (uint8_t)varDataVal(pVal->datum.p)[i];
+    switch (c) {
+      case 'c': *pOpts &= ~TD_REGEX_ICASE; break;
+      case 'i': *pOpts |= TD_REGEX_ICASE; break;
+      case 'm': *pOpts |= TD_REGEX_MULTILINE; break;
+      case 'n': *pOpts |= TD_REGEX_DOTALL; break;
+      case 'u': break;
+      default:
+        return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_FUNTION_PARA_VALUE,
+                               "%s: match_type only accepts the characters c, i, m, n, u", pFunc);
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+// Validate a constant pattern with the engine that executes it. Same deferral rules as regexp_extract:
+// NCHAR, unbound placeholders and (non Windows) non-ASCII patterns are validated at the 1st runtime compile.
+static int32_t regexpCheckConstPattern(SNode* pPatNode, int32_t opts, char* pErrBuf, int32_t len, const char* pFunc,
+                                       void* charsetCxt) {
+  SValueNode* pVal = (SValueNode*)pPatNode;
+  if (pVal->isNull || pVal->node.resType.type == TSDB_DATA_TYPE_NULL) return TSDB_CODE_SUCCESS;
+  if (pVal->node.resType.type == TSDB_DATA_TYPE_NCHAR || (pVal->placeholderNo != 0 && pVal->datum.p == NULL)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char*       buf = NULL;
+  const char* pat = NULL;
+  if (pVal->datum.p != NULL) {
+    int32_t n = varDataLen(pVal->datum.p);
+    buf = taosMemoryMalloc(n + 1);
+    if (buf == NULL) return terrno;
+    (void)memcpy(buf, varDataVal(pVal->datum.p), n);
+    buf[n] = '\0';
+    pat = buf;
+  } else if (pVal->literal != NULL) {
+    pat = pVal->literal;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pat != NULL) {
+    char msg[256] = {0};
+    code = checkRegexPatternOptsEx(pat, opts, msg, sizeof(msg), charsetCxt);
+    if (code != TSDB_CODE_SUCCESS) {
+      code = buildFuncErrMsg(pErrBuf, len, code, "Invalid regex pattern for %s: %s", pFunc, msg);
+    }
+  }
+  taosMemoryFree(buf);
+  return code;
+}
+
+// idxPat: index of pat, idxMt: index of match_type (-1 if absent). patMustBeConst: all functions but regexp_like.
+static int32_t translateRegexpCommon(SFunctionNode* pFunc, char* pErrBuf, int32_t len, int32_t idxMt,
+                                     bool patMustBeConst) {
+  FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
+  int32_t numOfParams = LIST_LENGTH(pFunc->pParameterList);
+
+  int32_t opts = 0;
+  if (idxMt >= 0 && numOfParams > idxMt) {
+    FUNC_ERR_RET(regexpParseMatchTypeNode(nodesListGetNode(pFunc->pParameterList, idxMt), &opts, pErrBuf, len,
+                                          pFunc->functionName));
+  }
+  SNode* pPat = nodesListGetNode(pFunc->pParameterList, 1);
+  if (QUERY_NODE_VALUE == nodeType(pPat)) {
+    FUNC_ERR_RET(regexpCheckConstPattern(pPat, opts, pErrBuf, len, pFunc->functionName, pFunc->charsetCxt));
+  } else if (patMustBeConst) {
+    return buildFuncErrMsg(pErrBuf, len, TSDB_CODE_FUNC_FUNTION_PARA_TYPE, "%s: pattern must be a constant",
+                           pFunc->functionName);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateRegexpLike(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(translateRegexpCommon(pFunc, pErrBuf, len, 2, false));
+  pFunc->node.resType = (SDataType){.bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes, .type = TSDB_DATA_TYPE_BOOL};
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateRegexpInstr(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(translateRegexpCommon(pFunc, pErrBuf, len, 5, true));
+  pFunc->node.resType = (SDataType){.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes, .type = TSDB_DATA_TYPE_BIGINT};
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateRegexpSubstr(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(translateRegexpCommon(pFunc, pErrBuf, len, 4, true));
+  SDataType dt = *getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
+  if (dt.type != TSDB_DATA_TYPE_VARCHAR && dt.type != TSDB_DATA_TYPE_NCHAR) {  // NULL literal: every row is NULL
+    dt = (SDataType){.type = TSDB_DATA_TYPE_VARCHAR, .bytes = VARSTR_HEADER_SIZE + 1};
+  }
+  pFunc->node.resType = dt;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t translateRegexpReplace(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
+  FUNC_ERR_RET(translateRegexpCommon(pFunc, pErrBuf, len, 5, true));
+  bool nchar = TSDB_DATA_TYPE_NCHAR == getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0))->type ||
+               TSDB_DATA_TYPE_NCHAR == getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 2))->type;
+  // Replacement can grow the string without a bound derived from the declared lengths: reserve the maximum.
+  // resType.bytes counts the content only, so the widest row stays within TSDB_MAX_FIELD_LEN once the varstr
+  // header is added; the runtime limit uses info.bytes, which already contains that header.
+  if (nchar) {
+    pFunc->node.resType = (SDataType){
+        .type = TSDB_DATA_TYPE_NCHAR,
+        .bytes = ((TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE) * TSDB_NCHAR_SIZE};
+  } else {
+    pFunc->node.resType = (SDataType){.type = TSDB_DATA_TYPE_VARCHAR, .bytes = TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE};
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 // return type is same as first input parameter's type
 static int32_t translateOutFirstIn(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   FUNC_ERR_RET(validateParam(pFunc, pErrBuf, len));
@@ -11760,6 +11885,207 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   // SEC_TO_TIME: seconds may be numeric (integer/float/DECIMAL) or a VARCHAR/NCHAR numeric prefix, or NULL,
   // which is exactly the existing numeric-or-text interval expression type set.
   MYSQL_TIME_BUILTIN("sec_to_time", FUNCTION_TYPE_MYSQL_SEC_TO_TIME, 1, 1, MYSQL_TIME_INTERVAL_EXPR_TYPES, 0),
+  // MySQL regular expression functions: appended last so existing function IDs stay unchanged.
+  {
+    .name = "regexp_like",
+    .type = FUNCTION_TYPE_REGEXP_LIKE,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,  // not pushed down: remote engines have different regex dialects
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 3,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = true,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_BOOL_TYPE}},
+    .translateFunc = translateRegexpLike,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = regexpLikeFunction,
+    .finalizeFunc = NULL,
+  },
+  {
+    .name = "regexp_substr",
+    .type = FUNCTION_TYPE_REGEXP_SUBSTR,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,  // not pushed down: remote engines have different regex dialects
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 5,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = false,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][3] = {.isLastParam = false,
+                                           .startParam = 4,
+                                           .endParam = 4,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][4] = {.isLastParam = true,
+                                           .startParam = 5,
+                                           .endParam = 5,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateRegexpSubstr,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = regexpSubstrFunction,
+    .finalizeFunc = NULL,
+  },
+  {
+    .name = "regexp_instr",
+    .type = FUNCTION_TYPE_REGEXP_INSTR,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,  // not pushed down: remote engines have different regex dialects
+    .parameters = {.minParamNum = 2,
+                   .maxParamNum = 6,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = false,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][3] = {.isLastParam = false,
+                                           .startParam = 4,
+                                           .endParam = 4,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][4] = {.isLastParam = false,
+                                           .startParam = 5,
+                                           .endParam = 5,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][5] = {.isLastParam = true,
+                                           .startParam = 6,
+                                           .endParam = 6,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_BIGINT_TYPE}},
+    .translateFunc = translateRegexpInstr,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = regexpInstrFunction,
+    .finalizeFunc = NULL,
+  },
+  {
+    .name = "regexp_replace",
+    .type = FUNCTION_TYPE_REGEXP_REPLACE,
+    .classification = FUNC_MGT_SCALAR_FUNC | FUNC_MGT_STRING_FUNC,
+    .fqPushCap = FQ_CAP_NONE,  // not pushed down: remote engines have different regex dialects
+    .parameters = {.minParamNum = 3,
+                   .maxParamNum = 6,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = false,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][1] = {.isLastParam = false,
+                                           .startParam = 2,
+                                           .endParam = 2,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][2] = {.isLastParam = false,
+                                           .startParam = 3,
+                                           .endParam = 3,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][3] = {.isLastParam = false,
+                                           .startParam = 4,
+                                           .endParam = 4,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][4] = {.isLastParam = false,
+                                           .startParam = 5,
+                                           .endParam = 5,
+                                           .validDataType = FUNC_PARAM_SUPPORT_INTEGER_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .inputParaInfo[0][5] = {.isLastParam = true,
+                                           .startParam = 6,
+                                           .endParam = 6,
+                                           .validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_VALUE_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_VARCHAR_TYPE | FUNC_PARAM_SUPPORT_NCHAR_TYPE}},
+    .translateFunc = translateRegexpReplace,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = regexpReplaceFunction,
+    .finalizeFunc = NULL,
+  },
 };
 
 // clang-format on

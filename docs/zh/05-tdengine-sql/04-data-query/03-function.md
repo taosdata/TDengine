@@ -2029,6 +2029,226 @@ taos> SELECT REGEXP_IN_SET('XYZ', '[0-9]+,[a-z]+,[A-Z]+');
 Query OK, 1 row(s) in set
 ```
 
+### REGEXP_LIKE
+
+```sql
+REGEXP_LIKE(expr, pattern [, match_type])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：判断 `expr` 中是否存在匹配 `pattern` 的子串，存在返回 `TRUE`，否则返回 `FALSE`。等价于运算符 `expr RLIKE pattern`。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`BOOL`。
+
+**适用数据类型**：`expr`、`pattern`、`match_type`：VARCHAR、NCHAR。最小参数个数为 2，最大为 3。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `pattern` 不要求匹配整个字符串，需要整串匹配时自行加 `^` 与 `$`。
+- `pattern` 可以是常量，也可以是列或表达式；为列时逐行编译，某行取值不是合法正则时报 `TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR`。
+- `match_type` 必须是常量，取值见 [match_type](#match_type)。`match_type` 为空串等价于不传。
+- 任一参数为 `NULL`（包括 `match_type` 为 `NULL`）时返回 `NULL`。
+- 空模式 `''` 沿用 `MATCH` 的行为，即不匹配，返回 `FALSE`。
+- 默认区分大小写，与 `MATCH` 一致。需要不区分大小写时传 `'i'`。
+
+**示例**
+
+```sql
+taos> SELECT 'abc123' RLIKE '[0-9]+';
+ 'abc123' rlike '[0-9]+' |
+==========================
+ true                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_LIKE('Hello', 'hello');
+ regexp_like('Hello', 'hello') |
+================================
+ false                         |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_LIKE('Hello', 'hello', 'i');
+ regexp_like('Hello', 'hello', 'i') |
+=====================================
+ true                                |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_SUBSTR
+
+```sql
+REGEXP_SUBSTR(expr, pattern [, pos [, occurrence [, match_type]]])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：从 `expr` 的第 `pos` 个字符开始搜索，返回第 `occurrence` 次匹配 `pattern` 的子串。没有对应匹配时返回 `NULL`。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：与 `expr` 相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`expr`、`pattern`、`match_type`：VARCHAR、NCHAR；`pos`、`occurrence`：整数类型。最小参数个数为 2，最大为 5。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `pos` 从 `1` 开始，默认 `1`，按字符计数而不是字节。可搜索范围是 `1` 到“字符数 + 1”：`pos` 等于字符数 + 1 时只能产生末尾的零宽匹配，大于字符数 + 1 时返回 `NULL`。
+- `occurrence` 默认 `1`，必须大于等于 `1`。
+- `pattern` 与 `match_type` 必须是常量（字面量或预处理占位符），`pos` 与 `occurrence` 可以是列或表达式。
+- 零宽匹配返回空串而不是 `NULL`。
+- 任一参数为 `NULL` 时返回 `NULL`，包括可选参数被显式传入 `NULL`；省略可选参数则使用默认值。
+- `pos`、`occurrence` 只接受整数类型，传浮点、`DECIMAL` 或字符串报 `Invalid function para type`。越界报参数值错误。
+- 空模式 `''` 按零宽匹配处理，返回空串。
+- 位置按字符计数，`.`、`[^...]` 匹配完整的字符，不会截断多字节字符。
+
+**示例**
+
+```sql
+taos> SELECT REGEXP_SUBSTR('abc123def456', '[0-9]+');
+ regexp_substr('abc123def456', '[0-9]+') |
+==========================================
+ 123                                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_SUBSTR('abc123def456', '[0-9]+', 1, 2);
+ regexp_substr('abc123def456', '[0-9]+', 1, 2) |
+===============================================
+ 456                                           |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_SUBSTR('abc', '[0-9]+');
+ regexp_substr('abc', '[0-9]+') |
+=================================
+ NULL                           |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_INSTR
+
+```sql
+REGEXP_INSTR(expr, pattern [, pos [, occurrence [, return_option [, match_type]]]])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `expr` 中第 `occurrence` 次匹配 `pattern` 的字符位置，没有匹配时返回 `0`。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：`expr`、`pattern`、`match_type`：VARCHAR、NCHAR；`pos`、`occurrence`、`return_option`：整数类型。最小参数个数为 2，最大为 6。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 返回的位置相对于整个 `expr`，从 `1` 开始，按字符计数而不是字节，与 `pos` 无关。
+- `return_option` 为 `0`（默认）返回匹配的起始位置，为 `1` 返回匹配结束后的下一个位置；其他值报参数值错误。
+- `pos`、`occurrence`、`return_option`、`NULL` 与常量性的规则同 [REGEXP_SUBSTR](#regexp_substr)。
+- `pos` 等于字符数 + 1 时允许（与 PostgreSQL 一致），只能产生末尾的零宽匹配；大于字符数 + 1 时返回 `0`。MySQL 在此处报错，迁移时需注意。
+- 零宽匹配时 `return_option` 为 `0` 与 `1` 返回相同的位置。
+
+**示例**
+
+```sql
+taos> SELECT REGEXP_INSTR('abc123def456', '[0-9]+');
+ regexp_instr('abc123def456', '[0-9]+') |
+=========================================
+ 4                                      |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_INSTR('abc123def456', '[0-9]+', 1, 2, 1);
+ regexp_instr('abc123def456', '[0-9]+', 1, 2, 1) |
+==================================================
+ 13                                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_INSTR('你好 abc', 'abc');
+ regexp_instr('你好 abc', 'abc') |
+==================================
+ 4                               |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_REPLACE
+
+```sql
+REGEXP_REPLACE(expr, pattern, repl [, pos [, occurrence [, match_type]]])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：把 `expr` 中匹配 `pattern` 的子串替换为 `repl`，返回替换后的字符串。没有匹配时原样返回 `expr`。
+
+**版本**：`v3.5.0.0`（同时支持 Hive 的三参数写法）
+
+**返回结果类型**：`expr`、`repl` 都是 VARCHAR 时为 VARCHAR，其中任一为 NCHAR 时为 NCHAR。
+
+**适用数据类型**：`expr`、`pattern`、`repl`、`match_type`：VARCHAR、NCHAR；`pos`、`occurrence`：整数类型。最小参数个数为 3，最大为 6。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 三参数形式 `REGEXP_REPLACE(str, pattern, repl)` 替换全部匹配，与 Hive 的 `regexp_replace` 写法与语义一致。
+- `occurrence` 默认 `0`，表示替换从 `pos` 起的全部匹配；大于 `0` 时只替换第几次匹配。`pos` 之前的内容原样保留。
+- `repl` 可以是列或表达式，可以是空串。`$0` 表示整个匹配，`$1`–`$9` 表示对应的捕获组；`\` 把紧随其后的一个字符按字面量处理，要输出字面量 `$` 写成 `\$`，要输出字面量 `\` 写成 `\\`（SQL 字符串里还要再按转义规则书写）。
+- `$` 后紧跟的不是数字（包括 `$` 位于末尾）时按字面量输出；`$` 后只取一位数字，`$10` 表示 `$1` 后面跟字面量 `0`；`repl` 末尾孤立的 `\` 按字面量输出；捕获组存在但本次未参与匹配时按空串替换。引用不存在的捕获组报参数值错误。
+- 替换后长度可能超过 `expr` 的声明长度，结果列宽度按结果类型的最大列长度预留；实际结果超过最大列长度时报 `Query buffer limit has reached`（`0x8000070B`），不截断。
+- 模式可以零宽匹配，`REGEXP_REPLACE('abc', 'x*', '-')` 返回 `-a-b-c-`。
+- 空模式 `''` 按零宽匹配处理。`REGEXP_REPLACE('abc', '', '-')` 返回 `-a-b-c-`，与 PostgreSQL 只替换首处不同。
+
+**示例**
+
+```sql
+taos> SELECT REGEXP_REPLACE('abc123def456', '[0-9]+', '#');
+ regexp_replace('abc123def456', '[0-9]+', '#') |
+================================================
+ abc#def#                                       |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_REPLACE('2026-12-18', '([0-9]+)-([0-9]+)-([0-9]+)', '$3/$2/$1');
+ regexp_replace('2026-12-18', '([0-9]+)-([0-9]+)-([0-9]+)', '$3/$2/$1') |
+=========================================================================
+ 18/12/2026                                                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_REPLACE('abc', 'x*', '-');
+ regexp_replace('abc', 'x*', '-') |
+===================================
+ -a-b-c-                          |
+Query OK, 1 row(s) in set
+```
+
+### match_type
+
+`REGEXP_LIKE`、`REGEXP_SUBSTR`、`REGEXP_INSTR`、`REGEXP_REPLACE` 的 `match_type` 参数是由下列字符组成的常量字符串，可以任意组合、重复。`c` 与 `i` 冲突时以最右侧的为准。只接受小写的 `c`、`i`、`m`、`n`、`u`，大写字母（如 `I`、`C`）与其他任何字符都报参数值错误。
+
+| 字符 | 含义 | 说明 |
+| --- | --- | --- |
+| `c` | 区分大小写 | 默认行为。 |
+| `i` | 不区分大小写 | 对 ASCII 字母以及所在字符集下的大小写字母生效。 |
+| `m` | 多行模式 | `^` 与 `$` 同时匹配每一行的行首与行尾，而不只是整个字符串的首尾。 |
+| `n` | `.` 可以匹配换行符 | 仅 Windows 生效，见下方平台说明。 |
+| `u` | 仅把 `\n` 视为行结束符 | 现有引擎本来就只识别 `\n`，此选项被接受但不改变结果。 |
+
+**平台说明**：Linux、macOS 使用 POSIX 扩展正则，默认 `.` 可以匹配换行符；指定 `m` 时 `.` 与取反字符集 `[^...]` 同时不再匹配换行符，且不能被 `n` 抵消，因此 `m` 与 `n` 同时指定时 `n` 不生效。Windows 使用 PCRE2，默认 `.` 不匹配换行符，`n` 使其匹配，`m` 只影响 `^`、`$`。需要跨平台一致的行为时，不要让 `.` 或 `[^...]` 跨越换行符，或保证 `expr` 不含换行符；不要使用 `[\s\S]`、`(.|\n)` 这类写法，POSIX 括号表达式中的 `\` 是普通字符。
+
 ### REPEAT
 
 ```sql

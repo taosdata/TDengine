@@ -267,6 +267,13 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_MYSQL_SUBDATE,
   // SEC_TO_TIME: appended after SUBDATE so existing EFunctionType values (used by serialized plans) do not move.
   FUNCTION_TYPE_MYSQL_SEC_TO_TIME,
+  // MySQL regular expression functions (RLIKE related); appended after the existing entries so serialized plans keep
+  // existing enum values, and kept outside the MySQL time range.
+  FUNCTION_TYPE_REGEXP_LIKE,
+  FUNCTION_TYPE_REGEXP_SUBSTR,
+  FUNCTION_TYPE_REGEXP_INSTR,
+  FUNCTION_TYPE_REGEXP_REPLACE,
+
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,

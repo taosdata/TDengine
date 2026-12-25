@@ -1683,6 +1683,226 @@ REGEXP_IN_SET(expr1, expr2[, expr3])
 
 **Applicable to**: Tables and supertables.
 
+### REGEXP_LIKE
+
+```sql
+REGEXP_LIKE(expr, pattern [, match_type])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns `TRUE` if `expr` contains a substring matching `pattern`, otherwise `FALSE`. Equivalent to the operator `expr RLIKE pattern`.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: BOOL.
+
+**Applicable Data Types**: `expr`, `pattern`, `match_type`: VARCHAR, NCHAR. Minimum 2 parameters, maximum 3.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `pattern` is not required to match the whole string; add `^` and `$` yourself when a full match is needed.
+- `pattern` may be a constant, a column or an expression. A column is compiled row by row, and a value that is not a valid regular expression fails the statement with `TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR`.
+- `match_type` must be a constant; see [match_type](#match_type). An empty string is the same as omitting it.
+- Returns `NULL` if any argument is `NULL`, including a `NULL` `match_type`.
+- An empty pattern `''` keeps the `MATCH` behavior and does not match, so the result is `FALSE`.
+- Matching is case-sensitive by default, as with `MATCH`. Pass `'i'` for case-insensitive matching.
+
+**Example**:
+
+```sql
+taos> SELECT 'abc123' RLIKE '[0-9]+';
+ 'abc123' rlike '[0-9]+' |
+==========================
+ true                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_LIKE('Hello', 'hello');
+ regexp_like('Hello', 'hello') |
+================================
+ false                         |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_LIKE('Hello', 'hello', 'i');
+ regexp_like('Hello', 'hello', 'i') |
+=====================================
+ true                                |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_SUBSTR
+
+```sql
+REGEXP_SUBSTR(expr, pattern [, pos [, occurrence [, match_type]]])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Searches `expr` from character position `pos` and returns the substring matched by the `occurrence`-th match of `pattern`. Returns `NULL` when there is no such match.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: Same as `expr` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `expr`, `pattern`, `match_type`: VARCHAR, NCHAR. `pos`, `occurrence`: integer types. Minimum 2 parameters, maximum 5.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `pos` starts at `1`, defaults to `1`, and counts characters rather than bytes. The searchable range is `1` to "number of characters + 1": at characters + 1 only a trailing zero-width match is possible, and beyond that the result is `NULL`.
+- `occurrence` defaults to `1` and must be at least `1`.
+- `pattern` and `match_type` must be constants (a literal or a prepared-statement placeholder). `pos` and `occurrence` may be columns or expressions.
+- A zero-width match returns an empty string, not `NULL`.
+- Returns `NULL` if any argument is `NULL`, including an optional argument passed explicitly as `NULL`. Omitting an optional argument uses its default.
+- `pos` and `occurrence` accept integer types only. A floating-point value, `DECIMAL` or string fails with `Invalid function para type`; an out-of-range value fails with an invalid parameter value error.
+- An empty pattern `''` is treated as a zero-width match and returns an empty string.
+- Positions count characters, and `.` and `[^...]` always match a complete character, never part of a multi-byte character.
+
+**Example**:
+
+```sql
+taos> SELECT REGEXP_SUBSTR('abc123def456', '[0-9]+');
+ regexp_substr('abc123def456', '[0-9]+') |
+==========================================
+ 123                                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_SUBSTR('abc123def456', '[0-9]+', 1, 2);
+ regexp_substr('abc123def456', '[0-9]+', 1, 2) |
+===============================================
+ 456                                           |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_SUBSTR('abc', '[0-9]+');
+ regexp_substr('abc', '[0-9]+') |
+=================================
+ NULL                           |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_INSTR
+
+```sql
+REGEXP_INSTR(expr, pattern [, pos [, occurrence [, return_option [, match_type]]]])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the character position of the `occurrence`-th match of `pattern` in `expr`, or `0` when there is no match.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: `expr`, `pattern`, `match_type`: VARCHAR, NCHAR. `pos`, `occurrence`, `return_option`: integer types. Minimum 2 parameters, maximum 6.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- The returned position is relative to the whole `expr`, starts at `1`, and counts characters rather than bytes, independent of `pos`.
+- `return_option` `0` (the default) returns the start of the match, `1` returns the position right after the match; any other value fails with an invalid parameter value error.
+- `pos`, `occurrence`, `return_option`, `NULL` handling and the constant requirements follow [REGEXP_SUBSTR](#regexp_substr).
+- `pos` equal to the number of characters + 1 is accepted (as in PostgreSQL) and can only produce a trailing zero-width match; a larger `pos` returns `0`. MySQL raises an error here, which matters when migrating.
+- For a zero-width match, `return_option` `0` and `1` return the same position.
+
+**Example**:
+
+```sql
+taos> SELECT REGEXP_INSTR('abc123def456', '[0-9]+');
+ regexp_instr('abc123def456', '[0-9]+') |
+=========================================
+ 4                                      |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_INSTR('abc123def456', '[0-9]+', 1, 2, 1);
+ regexp_instr('abc123def456', '[0-9]+', 1, 2, 1) |
+==================================================
+ 13                                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_INSTR('你好 abc', 'abc');
+ regexp_instr('你好 abc', 'abc') |
+==================================
+ 4                               |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_REPLACE
+
+```sql
+REGEXP_REPLACE(expr, pattern, repl [, pos [, occurrence [, match_type]]])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Replaces the substrings of `expr` that match `pattern` with `repl` and returns the result. When nothing matches, `expr` is returned unchanged.
+
+**Version**: `v3.5.0.0` (the three-argument Hive form is supported as well)
+
+**Return Type**: VARCHAR when both `expr` and `repl` are VARCHAR, NCHAR when either of them is NCHAR.
+
+**Applicable Data Types**: `expr`, `pattern`, `repl`, `match_type`: VARCHAR, NCHAR. `pos`, `occurrence`: integer types. Minimum 3 parameters, maximum 6.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- The three-argument form `REGEXP_REPLACE(str, pattern, repl)` replaces every match and has the same meaning as Hive's `regexp_replace`.
+- `occurrence` defaults to `0`, which replaces all matches from `pos`; a value greater than `0` replaces only that occurrence. Content before `pos` is kept as is.
+- `repl` may be a column or an expression and may be empty. `$0` is the whole match and `$1`-`$9` are the capture groups. `\` takes the following character literally, so a literal `$` is written `\$` and a literal `\` is written `\\` (with the SQL string escaping applied on top).
+- A `$` not followed by a digit, including a trailing `$`, is output literally. Only one digit is consumed, so `$10` is `$1` followed by a literal `0`. A lone trailing `\` is output literally. A capture group that did not take part in the match is replaced with an empty string. A reference to a capture group that does not exist fails with an invalid parameter value error.
+- The replacement can be longer than the declared length of `expr`; the result column reserves the maximum length of the result type. A result longer than that maximum fails with `Query buffer limit has reached` (`0x8000070B`) instead of being truncated.
+- The pattern may match zero width: `REGEXP_REPLACE('abc', 'x*', '-')` returns `-a-b-c-`.
+- An empty pattern `''` is a zero-width match. `REGEXP_REPLACE('abc', '', '-')` returns `-a-b-c-`, unlike PostgreSQL which replaces only the first position.
+
+**Example**:
+
+```sql
+taos> SELECT REGEXP_REPLACE('abc123def456', '[0-9]+', '#');
+ regexp_replace('abc123def456', '[0-9]+', '#') |
+================================================
+ abc#def#                                       |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_REPLACE('2026-12-18', '([0-9]+)-([0-9]+)-([0-9]+)', '$3/$2/$1');
+ regexp_replace('2026-12-18', '([0-9]+)-([0-9]+)-([0-9]+)', '$3/$2/$1') |
+=========================================================================
+ 18/12/2026                                                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_REPLACE('abc', 'x*', '-');
+ regexp_replace('abc', 'x*', '-') |
+===================================
+ -a-b-c-                          |
+Query OK, 1 row(s) in set
+```
+
+### match_type
+
+The `match_type` argument of `REGEXP_LIKE`, `REGEXP_SUBSTR`, `REGEXP_INSTR` and `REGEXP_REPLACE` is a constant string made of the characters below, which may be combined and repeated in any order. When `c` and `i` conflict, the rightmost one wins. Only the lower case `c`, `i`, `m`, `n` and `u` are accepted; upper case letters such as `I` and `C`, and any other character, fail with an invalid parameter value error.
+
+| Character | Meaning | Notes |
+| --- | --- | --- |
+| `c` | Case sensitive | The default. |
+| `i` | Case insensitive | Applies to ASCII letters and to the case pairs of the current character set. |
+| `m` | Multi-line mode | `^` and `$` match the start and end of every line, not only of the whole string. |
+| `n` | `.` matches a newline | Windows only, see the platform note below. |
+| `u` | Only `\n` ends a line | The engine already treats only `\n` as a line terminator; the option is accepted and changes nothing. |
+
+**Platform note**: Linux and macOS use POSIX extended regular expressions, where `.` matches a newline by default. With `m`, both `.` and negated bracket expressions `[^...]` stop matching a newline, and `n` cannot undo this, so `n` has no effect when combined with `m`. Windows uses PCRE2, where `.` does not match a newline by default, `n` makes it match, and `m` only affects `^` and `$`. For behavior that is consistent across platforms, do not let `.` or `[^...]` cross a newline, or keep `expr` free of newlines. Do not use constructs such as `[\s\S]` or `(.|\n)`: inside a POSIX bracket expression `\` is an ordinary character.
+
 ### RTRIM
 
 ```sql
