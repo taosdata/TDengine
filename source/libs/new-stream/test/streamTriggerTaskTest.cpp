@@ -7610,10 +7610,10 @@ TEST(StreamWalMetadataValidation, NoDataRequiresCompleteScalars) {
 
 class ScopedStreamRestartReplaySeconds {
  public:
-  explicit ScopedStreamRestartReplaySeconds(int32_t value) : oldValue_(tsStreamRestartReplaySeconds) {
-    tsStreamRestartReplaySeconds = value;
+  explicit ScopedStreamRestartReplaySeconds(int32_t value) : oldValue_(atomic_load_32(&tsStreamRestartReplaySeconds)) {
+    atomic_store_32(&tsStreamRestartReplaySeconds, value);
   }
-  ~ScopedStreamRestartReplaySeconds() { tsStreamRestartReplaySeconds = oldValue_; }
+  ~ScopedStreamRestartReplaySeconds() { atomic_store_32(&tsStreamRestartReplaySeconds, oldValue_); }
 
   ScopedStreamRestartReplaySeconds(const ScopedStreamRestartReplaySeconds&) = delete;
   ScopedStreamRestartReplaySeconds& operator=(const ScopedStreamRestartReplaySeconds&) = delete;
@@ -42153,6 +42153,30 @@ TEST(StreamRestartReplayTest, PositiveLookbackDefersToWalIngestTime) {
   EXPECT_TRUE(fixture.context.recovering);
   EXPECT_TRUE(fixture.task.fastRestartReplay);
   EXPECT_EQ(90 * MICROSECOND_PER_SECOND, fixture.task.fastRestartReplayCutoffUs);
+
+  destroyExternalCheckpointFixture(&fixture);
+}
+
+TEST(StreamRestartReplayTest, ActivationSnapshotIgnoresLaterGlobalChanges) {
+  ScopedWalCheckpointClock scopedClock;
+  scopedClock.set(100 * NANOSECOND_PER_SEC);
+  ScopedStreamRestartReplaySeconds lookback(10);
+  ExternalCheckpointFixture        fixture;
+  initOrdinaryIntervalCheckpointFixture(&fixture, 0x6004);
+
+  SSTriggerWalProgress* pProgress = parseOrdinaryIntervalCheckpoint(&fixture, 5, 105);
+  ASSERT_NE(nullptr, pProgress);
+  EXPECT_EQ(10, fixture.task.restartReplaySeconds);
+  EXPECT_EQ(90 * MICROSECOND_PER_SECOND, fixture.task.fastRestartReplayCutoffUs);
+  EXPECT_TRUE(pProgress->restartReplayLookupPending);
+
+  atomic_store_32(&tsStreamRestartReplaySeconds, 0);
+  pProgress = parseOrdinaryIntervalCheckpoint(&fixture, 5, 105);
+  ASSERT_NE(nullptr, pProgress);
+  EXPECT_EQ(10, fixture.task.restartReplaySeconds);
+  EXPECT_EQ(90 * MICROSECOND_PER_SECOND, fixture.task.fastRestartReplayCutoffUs);
+  EXPECT_EQ(5, pProgress->replayStartVer);
+  EXPECT_TRUE(pProgress->restartReplayLookupPending);
 
   destroyExternalCheckpointFixture(&fixture);
 }

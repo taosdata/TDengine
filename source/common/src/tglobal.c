@@ -1390,7 +1390,7 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMetaPoolIdleTtlMs", tsStreamTriggerMetaPoolIdleTtlMs, 0, 3600000,
                                CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamRestartReplaySeconds", tsStreamRestartReplaySeconds, -1, INT32_MAX,
-                               CFG_SCOPE_SERVER, CFG_DYN_NONE, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+                               CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "ssEnabled", tsSsEnabled, 0, 2, CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
   // [Security-Fix item264] ssAccessString carries S3 accessKeyId/secretAccessKey credentials for
   // the cluster's shared storage. Reclassify it from CFG_PRIV_SYSTEM to CFG_PRIV_SECURITY so that
@@ -3789,6 +3789,13 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
   if (strcasecmp(name, "streamBufferSize") == 0) {
     tsStreamBufferSize = pItem->i32;
     atomic_store_64(&tsStreamBufferSizeBytes, tsStreamBufferSize * 1048576);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamRestartReplaySeconds") == 0) {
+    int32_t oldValue = atomic_load_32(&tsStreamRestartReplaySeconds);
+    atomic_store_32(&tsStreamRestartReplaySeconds, pItem->i32);
+    uInfo("%s set from %d to %d", name, oldValue, pItem->i32);
     goto _exit;
   }
 

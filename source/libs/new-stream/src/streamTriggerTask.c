@@ -8943,7 +8943,7 @@ static int32_t stTriggerTaskCreateNestedRecovery(SStreamTriggerTask *pTask, SArr
         .cursor = pEntry->replayStartVer,
         .completed = pEntry->replayStartVer == pEntry->savedVer,
         .restartReplayLookupPending =
-            pTask->fastRestartReplay && tsStreamRestartReplaySeconds > 0 &&
+            pTask->fastRestartReplay && pTask->restartReplaySeconds > 0 &&
             pEntry->savedVer > pEntry->startVer,
     };
     recoveryReader.pValidateLedger = taosArrayInit(4, sizeof(SSTriggerNestedWalPage));
@@ -11789,6 +11789,11 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   bool previousFastRestartReplay = pTask->fastRestartReplay;
   int64_t previousFastRestartReplayCutoffUs = pTask->fastRestartReplayCutoffUs;
   bool    previousFastRestartRangeShortened = pTask->fastRestartRangeShortened;
+  // Checkpoint retries in one activation must not mix different configuration values.
+  if (!pTask->restartReplaySecondsValid) {
+    pTask->restartReplaySeconds = atomic_load_32(&tsStreamRestartReplaySeconds);
+    pTask->restartReplaySecondsValid = true;
+  }
   pTask->fastRestartReplay = false;
   pTask->fastRestartReplayCutoffUs = 0;
   pTask->fastRestartRangeShortened = false;
@@ -11892,13 +11897,13 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   // Completed fills can use bounded replay; unfinished fills must resume from
   // their original boundary so the remaining historical backfill is not skipped.
   fastRestartReplay =
-      tsStreamRestartReplaySeconds >= 0 && stTriggerTaskCanFastRestartReplay(pTask, historyFinished);
+      pTask->restartReplaySeconds >= 0 && stTriggerTaskCanFastRestartReplay(pTask, historyFinished);
   if (fastRestartReplay) {
     pTask->fastRestartReplayCutoffUs =
-        stTriggerTaskCalcRestartReplayCutoffUs(taosGetTimestampUs(), tsStreamRestartReplaySeconds);
+        stTriggerTaskCalcRestartReplayCutoffUs(taosGetTimestampUs(), pTask->restartReplaySeconds);
     for (int32_t i = 0; i < TARRAY_SIZE(pWalEntries); ++i) {
       SSTriggerCheckpointWalEntry *pEntry = TARRAY_GET_ELEM(pWalEntries, i);
-      if (tsStreamRestartReplaySeconds == 0) {
+      if (pTask->restartReplaySeconds == 0) {
         pEntry->replayStartVer = pEntry->savedVer;
       }
     }
@@ -12536,7 +12541,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     }
     int64_t replayStartVer = pEntry->replayStartVer;
     bool restartReplayLookupPending =
-        fastRestartReplay && tsStreamRestartReplaySeconds > 0 && pEntry->savedVer > pEntry->startVer;
+        fastRestartReplay && pTask->restartReplaySeconds > 0 && pEntry->savedVer > pEntry->startVer;
     if (replayStartVer > pEntry->startVer) {
       restartReplayRangeShortened = true;
     }
@@ -12547,12 +12552,12 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
       ST_TASK_ILOG("stream restart replay, streamId:%" PRIx64 ", vgId:%d, startVer:%" PRId64
                    ", savedVer:%" PRId64 ", replayStartVer:%" PRId64 ", lookbackSeconds:%d, fastRestartReplay:%d",
                    (uint64_t)pTask->task.streamId, pEntry->vgId, pEntry->startVer, pEntry->savedVer, replayStartVer,
-                   tsStreamRestartReplaySeconds, replayStartVer > pEntry->startVer);
+                   pTask->restartReplaySeconds, replayStartVer > pEntry->startVer);
     } else {
       ST_TASK_DLOG("stream restart replay pending, streamId:%" PRIx64 ", vgId:%d, startVer:%" PRId64
                    ", savedVer:%" PRId64 ", replayStartVer:%" PRId64 ", lookbackSeconds:%d, fastRestartReplay:%d",
                    (uint64_t)pTask->task.streamId, pEntry->vgId, pEntry->startVer, pEntry->savedVer, replayStartVer,
-                   tsStreamRestartReplaySeconds, fastRestartReplay);
+                   pTask->restartReplaySeconds, fastRestartReplay);
     }
     pProgress->startVer = pEntry->startVer;
     pProgress->replayStartVer = replayStartVer;
@@ -18495,6 +18500,8 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
     ST_TASK_ELOG("%s failed before task mutation since %s", __func__, tstrerror(code));
     return code;
   }
+  // A deployment begins a new activation and takes a fresh snapshot on checkpoint parsing.
+  pTask->restartReplaySecondsValid = false;
   atomic_store_64(&pTask->waitingMgmtReqId, -1);
   ST_TASK_DLOG("trigger task management request state initialized, waitingReqId:%" PRId64,
                atomic_load_64(&pTask->waitingMgmtReqId));
@@ -23740,7 +23747,7 @@ static int32_t stTriggerTaskProcNestedRecoveryRsp(SStreamTriggerTask *pTask, SST
                    ", savedVer:%" PRId64 ", replayStartVer:%" PRId64
                    ", lookbackSeconds:%d, fastRestartReplay:%d",
                    (uint64_t)pTask->task.streamId, pReader->addr.nodeId, pReader->startVer,
-                   pReader->savedVer, pReader->replayStartVer, tsStreamRestartReplaySeconds,
+                   pReader->savedVer, pReader->replayStartVer, pTask->restartReplaySeconds,
                    pReader->replayStartVer > pReader->startVer);
     } else if (endpoint == pReader->savedVer) {
       pReader->replayStartVer = pReader->savedVer;
@@ -23750,7 +23757,7 @@ static int32_t stTriggerTaskProcNestedRecoveryRsp(SStreamTriggerTask *pTask, SST
                    ", savedVer:%" PRId64 ", replayStartVer:%" PRId64
                    ", lookbackSeconds:%d, fastRestartReplay:%d",
                    (uint64_t)pTask->task.streamId, pReader->addr.nodeId, pReader->startVer,
-                   pReader->savedVer, pReader->replayStartVer, tsStreamRestartReplaySeconds,
+                   pReader->savedVer, pReader->replayStartVer, pTask->restartReplaySeconds,
                    pReader->replayStartVer > pReader->startVer);
     }
   }
@@ -37675,7 +37682,7 @@ static int32_t stRealtimeContextResolveRestartReplayLookup(SStreamTriggerTask *p
                ", savedVer:%" PRId64 ", replayStartVer:%" PRId64 ", lookbackSeconds:%d, fastRestartReplay:%d",
                (uint64_t)pTask->task.streamId, *(int32_t *)tSimpleHashGetKey(pProgress, NULL),
                pProgress->startVer, pProgress->savedVer, pProgress->replayStartVer,
-               tsStreamRestartReplaySeconds, pProgress->replayStartVer > pProgress->startVer);
+               pTask->restartReplaySeconds, pProgress->replayStartVer > pProgress->startVer);
   return TSDB_CODE_SUCCESS;
 }
 
