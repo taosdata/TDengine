@@ -231,6 +231,7 @@ static bool functionNodeEqual(const SFunctionNode* a, const SFunctionNode* b) {
   COMPARE_SCALAR_FIELD(funcId);
   COMPARE_STRING_FIELD(functionName);
   COMPARE_SCALAR_FIELD(isDistinct);
+  COMPARE_SCALAR_FIELD(sampleParamIdx);
   COMPARE_SCALAR_FIELD(ignoreResultRowCount);
   COMPARE_NODE_LIST_FIELD(pParameterList);
   COMPARE_NODE_FIELD(pOver);
@@ -333,6 +334,11 @@ static bool streamNotifyOptionsEqual(const SStreamNotifyOptions* a, const SStrea
   COMPARE_NODE_FIELD(pWhere);
   COMPARE_SCALAR_FIELD(eventType);
   COMPARE_SCALAR_FIELD(notifyType);
+  COMPARE_SCALAR_FIELD(hasNotifyPersist);
+  COMPARE_SCALAR_FIELD(hasNotifyDb);
+  if (strcmp(a->notifyDb, b->notifyDb) != 0) {
+    return false;
+  }
   return true;
 }
 

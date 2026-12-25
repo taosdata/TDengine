@@ -1184,16 +1184,28 @@ static int32_t msmQueueReader(SStmGrpCtx* ctx, SStmTaskDeploy* task, SStreamObj*
 // After plan serialization the temporary task list owns every string until staged.
 static int32_t msmStageRunnerTasks(SStmDeployDraft* draft, SArray* tasks) {
   for (int32_t i = 0; i < taosArrayGetSize(tasks); ++i) {
-    int32_t code = msmStageTask(draft, taosArrayGet(tasks, i));
+    SStmTaskDeploy* task = taosArrayGet(tasks, i);
+    int32_t code = msmStageTask(draft, task);
     if (code) {
       for (; i < taosArrayGetSize(tasks); ++i) {
-        SStmTaskDeploy* task = taosArrayGet(tasks, i);
-        taosMemoryFreeClear(task->msg.runner.pPlan);
+        SStmTaskDeploy* remaining = taosArrayGet(tasks, i);
+        taosMemoryFreeClear(remaining->msg.runner.pPlan);
       }
       return code;
     }
+    *task = (SStmTaskDeploy){0};
   }
   return TSDB_CODE_SUCCESS;
+}
+
+static void msmFreeUnstagedRunnerNotifyTarget(void* param) {
+  SStmTaskDeploy* task = param;
+  if (task->pNotifyTarget != NULL) {
+    mstTrace("release unstaged runner notify target, stream:%" PRId64 ", task:%" PRId64,
+             task->task.streamId, task->task.taskId);
+    streamNotifyPersistTargetClear(task->pNotifyTarget);
+    taosMemoryFreeClear(task->pNotifyTarget);
+  }
 }
 
 int32_t msmUpdateSnodeUpTs(SStmGrpCtx* pCtx) {
@@ -1648,6 +1660,14 @@ int32_t msmBuildTriggerDeployInfo(SMnode* pMnode, SStmStatus* pInfo, SStmTaskDep
   pMsg->timeConfig = pStream->pCreate->timeConfig;
   tstrncpy(pDeploy->task.charset, pStream->pCreate->charset, sizeof(pDeploy->task.charset));
 
+  // The deploy carries sink identity, not just configuration: a task that persists
+  // notifications keeps writing to the same child table it was created with, and the option
+  // bit tells the receiver that a notification record is mandatory for this task.
+  if (pStream->pCreate->notifyPersist) {
+    TAOS_CHECK_EXIT(mndStreamNotifyBuildDeployTarget(pStream, &pDeploy->pNotifyTarget));
+    pMsg->addOptions |= STREAM_OPTION_NOTIFY_PERSIST;
+  }
+
   if (0 == pInfo->runnerNum) {
     mstsDebug("no runner task, skip set trigger's runner list, deployNum:%d", pInfo->runnerDeploys);
     return code;
@@ -1729,6 +1749,13 @@ int32_t msmBuildRunnerDeployInfo(SStmTaskDeploy* pDeploy, SSubplan* plan, SStrea
 
   pMsg->colCids = pInfo->pCreate->colCids;
   pMsg->tagCids = pInfo->pCreate->tagCids;
+
+  // Calculated notifications are persisted by the calc task that produced them, so a runner
+  // deploy needs the same sink identity and declaration as the trigger deploy.
+  if (pStream->pCreate->notifyPersist) {
+    TAOS_CHECK_EXIT(mndStreamNotifyBuildDeployTarget(pStream, &pDeploy->pNotifyTarget));
+    pMsg->addOptions |= STREAM_OPTION_NOTIFY_PERSIST;
+  }
 _exit:
 
   if (code) {
@@ -3545,7 +3572,7 @@ _exit:
     mstsError("%s failed at line %d, error:%s", __FUNCTION__, lino, tstrerror(code));
   }
 
-  taosArrayDestroy(deployTaskList);
+  taosArrayDestroyEx(deployTaskList, msmFreeUnstagedRunnerNotifyTarget);
 
   return code;
 }
@@ -3671,7 +3698,7 @@ _exit:
   }
 
   nodesDestroyNode((SNode *)pDag);
-  taosArrayDestroy(deployTaskList);
+  taosArrayDestroyEx(deployTaskList, msmFreeUnstagedRunnerNotifyTarget);
 
   return code;
 }
@@ -3966,6 +3993,7 @@ static void msmCancelQueuedStreamTasks(int64_t streamId, SArray* tasks, int32_t*
     SStmTaskToDeployExt* entry = taosArrayGet(tasks, i);
     if (entry->deployed || entry->deploy.task.streamId != streamId) continue;
     mstDestroySStmTaskToDeployExt(entry);
+    entry->payloadDisowned = true;
     entry->deployed = true;
     (void)atomic_add_fetch_32(deployed, 1);
   }
@@ -4069,7 +4097,10 @@ static int32_t msmPublishBuiltTasks(SStmGrpCtx* ctx, SStreamObj* stream, SStmSta
       TAOS_CHECK_RETURN(code);
       (void)atomic_add_fetch_32(&mStreamMgmt.toDeploySnodeTaskNum, 1);
     }
-    entry->deployed = true;  // The live queue owns the payload.
+    entry->payloadDisowned = true;  // The live queue owns the payload.
+    entry->deployed = true;
+    mstTrace("disown stream deploy payload after publication, stream:%" PRId64 ", taskType:%d",
+             entry->deploy.task.streamId, entry->deploy.task.type);
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -4098,14 +4129,85 @@ static int32_t msmValidateDeploySnode(SMnode* mnode, int32_t nodeId, SStmPlaceme
   return TSDB_CODE_SUCCESS;
 }
 
+static bool msmNotifyVgroupMatches(const SVgObj* group, int64_t dbUid, uint32_t tableHash) {
+  return group != NULL && group->dbUid == dbUid && !group->isTsma &&
+         tableHash >= group->hashBegin && tableHash <= group->hashEnd;
+}
+
+int32_t msmResolveNotifyDeployVgroup(SMnode* mnode, const SStreamNotifyPersistTarget* target, int64_t streamId,
+                                    int32_t* resolvedVgId) {
+  *resolvedVgId = target->vgId;
+  const char* dbName = target->config.dbFName;
+  SDbObj* db = mndAcquireDb(mnode, dbName);
+  if (db == NULL || db->uid != target->dbUid) {
+    int32_t code = terrno;
+    if (db != NULL || code == TSDB_CODE_MND_DB_NOT_EXIST || code == TSDB_CODE_MND_DB_IN_DROPPING ||
+        code == TSDB_CODE_MND_DB_IN_CREATING) {
+      code = TSDB_CODE_SUCCESS;
+    }
+    mndReleaseDb(mnode, db);
+    mstDebug("stream:%" PRId64 ", notify database:%s unavailable for persisted uid:%" PRId64,
+             streamId, dbName, target->dbUid);
+    return code;
+  }
+
+  char fullName[TSDB_TABLE_FNAME_LEN];
+  int32_t len = snprintf(fullName, sizeof(fullName), "%s.%s", dbName, target->ctbName);
+  if (len < 0 || len >= sizeof(fullName)) {
+    mndReleaseDb(mnode, db);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  taosRLockLatch(&db->lock);
+  uint32_t tableHash = taosGetTbHashVal(fullName, len, db->cfg.hashMethod, db->cfg.hashPrefix, db->cfg.hashSuffix);
+  taosRUnLockLatch(&db->lock);
+  mndReleaseDb(mnode, db);
+
+  SVgObj* group = mndAcquireVgroup(mnode, target->vgId);
+  if (!msmNotifyVgroupMatches(group, target->dbUid, tableHash)) {
+    mndReleaseVgroup(mnode, group);
+    group = NULL;
+    void* iter = NULL;
+    while ((iter = sdbFetch(mnode->pSdb, SDB_VGROUP, iter, (void**)&group)) != NULL) {
+      if (msmNotifyVgroupMatches(group, target->dbUid, tableHash)) {
+        sdbCancelFetchByType(mnode->pSdb, iter, SDB_VGROUP);
+        break;
+      }
+      mndReleaseVgroup(mnode, group);
+    }
+  }
+
+  if (group == NULL || group->replica <= 0) {
+    mndReleaseVgroup(mnode, group);
+    mstDebug("stream:%" PRId64 ", no current notify vgroup for db:%s and child:%s", streamId, dbName, target->ctbName);
+    return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
+  }
+  int32_t vgId = group->vgId;
+  mndReleaseVgroup(mnode, group);
+  if (vgId != target->vgId) {
+    mstDebug("stream:%" PRId64 ", notify child:%s moved from vgId:%d to vgId:%d",
+             streamId, target->ctbName, target->vgId, vgId);
+    *resolvedVgId = vgId;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t msmValidateDraftPlacement(SMnode* mnode, SStmDeployDraft* draft, SStmPlacementVersion start,
                                          SStreamObj* stream) {
   SStmPlacementVersion now = msmPlacementVersion(mnode->pSdb);
+  bool notifyVgroupChecked = false;
+  int32_t notifyVgId = 0;
   TAOS_CHECK_RETURN(msmValidateMetadataCoverage(mnode, draft, stream));
   for (int32_t i = 0; i < taosArrayGetSize(draft->tasks); ++i) {
     SStmTaskDeploy* task = &((SStmTaskToDeployExt*)taosArrayGet(draft->tasks, i))->deploy;
     if (task->task.type == STREAM_READER_TASK && !task->msg.reader.pExtSpec) continue;
     TAOS_CHECK_RETURN(msmValidateDeploySnode(mnode, task->task.nodeId, start, now));
+    if (task->pNotifyTarget != NULL) {
+      if (!notifyVgroupChecked) {
+        TAOS_CHECK_RETURN(msmResolveNotifyDeployVgroup(mnode, task->pNotifyTarget, task->task.streamId, &notifyVgId));
+        notifyVgroupChecked = true;
+      }
+      task->pNotifyTarget->vgId = notifyVgId;
+    }
   }
   if (start.vg != now.vg && draft->triggerDbUid) {
     SDbObj* db = mndAcquireDb(mnode, stream->pCreate->triggerDB);
@@ -4855,10 +4957,9 @@ static int32_t msmReLaunchRunnerDeploy(SStmGrpCtx* ctx, SStreamObj* stream, SStm
         code = TSDB_CODE_SUCCESS;
         break;
       }
-      if (!code) {
-        entry->deployed = true;
-        (void)atomic_add_fetch_32(&mStreamMgmt.toDeploySnodeTaskNum, 1);
-      }
+      entry->payloadDisowned = true;
+      entry->deployed = true;
+      (void)atomic_add_fetch_32(&mStreamMgmt.toDeploySnodeTaskNum, 1);
     }
   } else {
     code = TSDB_CODE_SUCCESS;
@@ -5365,6 +5466,17 @@ void mndStreamLifecycleTransStopped(SMnode* pMnode, void* param, int32_t paramLe
   if (pMnode == NULL || param == NULL || paramLen != sizeof(SStreamLifecycleTransParam)) return;
 
   const SStreamLifecycleTransParam* pParam = param;
+  if (pParam->action == MND_STREAM_LIFECYCLE_CREATE) {
+    SStreamObj* pStream = NULL;
+    if (mndAcquireStream(pMnode, (char*)pParam->streamName, &pStream) != TSDB_CODE_SUCCESS || pStream == NULL) return;
+    bool committed = pStream->pCreate->streamId == pParam->streamId && !atomic_load_8(&pStream->userStopped);
+    mndReleaseStream(pMnode, pStream);
+    if (committed) {
+      MND_STREAM_SET_LAST_TS(STM_EVENT_CREATE_STREAM, taosGetTimestampMs());
+      (void)mstPostStreamCreate(pParam->streamId, (char*)pParam->streamName);
+    }
+    return;
+  }
   if (pParam->action == MND_STREAM_LIFECYCLE_DROP) {
     SStreamObj* pStream = NULL;
     if (mndAcquireStreamById(pMnode, pParam->streamId, &pStream) == TSDB_CODE_SUCCESS && pStream != NULL) {
@@ -5388,6 +5500,33 @@ void mndStreamLifecycleTransStopped(SMnode* pMnode, void* param, int32_t paramLe
     taosRUnLockLatch(&mStreamMgmt.runtimeLock);
   } else if (pParam->action == MND_STREAM_LIFECYCLE_STOP || pParam->action == MND_STREAM_LIFECYCLE_DROP) {
     msmUndeployStream(pMnode, pParam->streamId, (char*)pParam->streamName);
+  }
+}
+
+void mndStreamDropBatchTransStopped(SMnode* pMnode, void* param, int32_t paramLen) {
+  if (pMnode == NULL || param == NULL) return;
+  if (paramLen < (int32_t)sizeof(SStreamDropBatchTransParam)) return;
+
+  const SStreamDropBatchTransParam* pParam = param;
+  if (pParam->numOfStreams <= 0) return;
+  if (paramLen != (int32_t)sizeof(SStreamDropBatchTransParam) +
+                      pParam->numOfStreams * (int32_t)sizeof(SStreamDropBatchEntry)) {
+    mstError("drop batch stop callback got %d bytes for %d streams", paramLen, pParam->numOfStreams);
+    return;
+  }
+
+  // Post-commit: a stream that is still in the catalog had its drop rolled back by another owner,
+  // so its tasks must keep running.
+  for (int32_t i = 0; i < pParam->numOfStreams; i++) {
+    const SStreamDropBatchEntry* pEntry = &pParam->entries[i];
+    SStreamObj*                  pStream = NULL;
+    if (mndAcquireStream(pMnode, (char*)pEntry->streamName, &pStream) == TSDB_CODE_SUCCESS && pStream != NULL) {
+      bool sameStream = pStream->pCreate->streamId == pEntry->streamId;
+      mndReleaseStream(pMnode, pStream);
+      if (sameStream) continue;
+    }
+    msmUndeployStream(pMnode, pEntry->streamId, (char*)pEntry->streamName);
+    MND_STREAM_SET_LAST_TS(STM_EVENT_DROP_STREAM, taosGetTimestampMs());
   }
 }
 
@@ -5773,6 +5912,7 @@ static int32_t msmGrpAddDeployTasks(SStmGrpCtx* ctx, SArray* pTasks, int32_t* de
 #endif
     if (discard) {
       mstDestroySStmTaskToDeployExt(pExt);
+      pExt->payloadDisowned = true;
       pExt->deployed = true;
       (void)atomic_add_fetch_32(deployed, 1);
       continue;
@@ -5783,6 +5923,13 @@ static int32_t msmGrpAddDeployTasks(SStmGrpCtx* ctx, SArray* pTasks, int32_t* de
         !ctx->pReq->supportsTriggerSourceCols) {
       mstDebug("defer trigger deployment to incompatible node %d, streamId:%" PRId64,
                pExt->deploy.task.nodeId, streamId);
+      continue;
+    }
+
+    SStreamNotifyPersistTarget* queuedTarget = pExt->deploy.pNotifyTarget;
+    int32_t notifyVgId = 0;
+    if (queuedTarget != NULL &&
+        msmResolveNotifyDeployVgroup(ctx->pMnode, queuedTarget, streamId, &notifyVgId) != TSDB_CODE_SUCCESS) {
       continue;
     }
 
@@ -5808,7 +5955,26 @@ static int32_t msmGrpAddDeployTasks(SStmGrpCtx* ctx, SArray* pTasks, int32_t* de
       if (failed.task.taskId) *slots = failed;
     }
 #endif
+    SStreamNotifyPersistTarget* responseTarget = NULL;
+    if (queuedTarget != NULL) {
+      responseTarget = taosMemoryCalloc(1, sizeof(SStreamNotifyPersistTarget));
+      TSDB_CHECK_NULL(responseTarget, code, lino, _exit, terrno);
+      code = streamNotifyPersistTargetClone(queuedTarget, responseTarget);
+      if (code != TSDB_CODE_SUCCESS) {
+        taosMemoryFree(responseTarget);
+        TAOS_CHECK_EXIT(code);
+      }
+      if (taosArrayPush(ctx->deferredNotifyTargets, &responseTarget) == NULL) {
+        streamNotifyPersistTargetClear(responseTarget);
+        taosMemoryFree(responseTarget);
+        TAOS_CHECK_EXIT(terrno);
+      }
+      // The response must not share the queue-owned target while encoding is deferred.
+      responseTarget->vgId = notifyVgId;
+      pExt->deploy.pNotifyTarget = responseTarget;
+    }
     code = msmGrpAddDeployTask(pHash, &pExt->deploy);
+    pExt->deploy.pNotifyTarget = queuedTarget;
 #ifdef TD_ENTERPRISE
     if (code && cleanups) taosArrayPopTailBatch(*actions, cleanups);
 #endif
@@ -6008,7 +6174,29 @@ _exit:
   return code;
 }
 
-void msmCleanDeployedVgTasks(SArray* pVgLeaders) {
+static bool msmDetachNotifyTarget(SStmTaskToDeployExt* entry, SArray* deferredNotifyTargets) {
+  if (deferredNotifyTargets == NULL || entry->deploy.pNotifyTarget == NULL) return true;
+
+  SStreamNotifyPersistTarget* target = entry->deploy.pNotifyTarget;
+  if (taosArrayPush(deferredNotifyTargets, &target) == NULL) {
+    mstError("failed to defer stream notify target release, stream:%" PRId64, entry->deploy.task.streamId);
+    return false;
+  }
+  entry->deploy.pNotifyTarget = NULL;
+  return true;
+}
+
+static void msmReleaseDeferredNotifyTargets(SArray* targets) {
+  if (targets == NULL) return;
+
+  for (int32_t i = 0; i < taosArrayGetSize(targets); ++i) {
+    SStreamNotifyPersistTarget* target = taosArrayGetP(targets, i);
+    streamNotifyPersistTargetClear(target);
+    taosMemoryFreeClear(target);
+  }
+}
+
+void msmCleanDeployedVgTasks(SArray* pVgLeaders, SArray* deferredNotifyTargets) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   int32_t vgNum = taosArrayGetSize(pVgLeaders);
@@ -6034,13 +6222,23 @@ void msmCleanDeployedVgTasks(SArray* pVgLeaders) {
 
     int32_t taskNum = taosArrayGetSize(pVg->taskList);
     if (atomic_load_32(&pVg->deployed) == taskNum) {
-      (void)atomic_sub_fetch_32(&mStreamMgmt.toDeployVgTaskNum, taskNum);
-      taosArrayDestroyEx(pVg->taskList, mstDestroySStmTaskToDeployExt);
-      pVg->taskList = NULL;
-      TAOS_UNUSED(taosHashRemove(mStreamMgmt.toDeployVgMap, vgId, sizeof(*vgId)));
-      taosWUnLockLatch(&pVg->lock);
-      taosHashRelease(mStreamMgmt.toDeployVgMap, pVg);
-      continue;
+      bool allTargetsDetached = true;
+      for (int32_t m = 0; m < taskNum; ++m) {
+        SStmTaskToDeployExt* pExt = taosArrayGet(pVg->taskList, m);
+        if (!msmDetachNotifyTarget(pExt, deferredNotifyTargets)) {
+          allTargetsDetached = false;
+          break;
+        }
+      }
+      if (allTargetsDetached) {
+        (void)atomic_sub_fetch_32(&mStreamMgmt.toDeployVgTaskNum, taskNum);
+        taosArrayDestroyEx(pVg->taskList, mstDestroySStmTaskToDeployExt);
+        pVg->taskList = NULL;
+        TAOS_UNUSED(taosHashRemove(mStreamMgmt.toDeployVgMap, vgId, sizeof(*vgId)));
+        taosWUnLockLatch(&pVg->lock);
+        taosHashRelease(mStreamMgmt.toDeployVgMap, pVg);
+        continue;
+      }
     }
 
     for (int32_t m = taskNum - 1; m >= 0; --m) {
@@ -6049,12 +6247,20 @@ void msmCleanDeployedVgTasks(SArray* pVgLeaders) {
         continue;
       }
 
+      if (!msmDetachNotifyTarget(pExt, deferredNotifyTargets)) {
+        continue;
+      }
       mstDestroySStmTaskToDeployExt(pExt);
 
       taosArrayRemove(pVg->taskList, m);
       (void)atomic_sub_fetch_32(&mStreamMgmt.toDeployVgTaskNum, 1);
     }
-    atomic_store_32(&pVg->deployed, 0);
+    int32_t remainDeployed = 0;
+    for (int32_t m = 0; m < taosArrayGetSize(pVg->taskList); ++m) {
+      SStmTaskToDeployExt* pExt = taosArrayGet(pVg->taskList, m);
+      if (pExt->deployed) remainDeployed++;
+    }
+    atomic_store_32(&pVg->deployed, remainDeployed);
     taosWUnLockLatch(&pVg->lock);
     taosHashRelease(mStreamMgmt.toDeployVgMap, pVg);
   }
@@ -6073,12 +6279,13 @@ _exit:
 struct SStmSchemaBatch;
 
 static void msmCompactSnodeDeployList(SArray** list, int32_t* deployed, const struct SStmSchemaBatch* expired,
-                                      bool lostNode) {
+                                      bool lostNode, SArray* deferredNotifyTargets) {
   if (!*list) return;
   int32_t total = taosArrayGetSize(*list);
   if (total && !atomic_load_32(deployed) && !expired && !lostNode) return;
 
   int32_t kept = 0;
+  int32_t keptDeployed = 0;
   for (int32_t i = 0; i < total; ++i) {
     SStmTaskToDeployExt* entry = taosArrayGet(*list, i);
     bool                 remove = entry->deployed;
@@ -6086,9 +6293,15 @@ static void msmCompactSnodeDeployList(SArray** list, int32_t* deployed, const st
     if (entry->remoteSchema && (lostNode || (expired && entry->remoteSchema->batch == expired))) remove = true;
 #endif
     if (remove) {
+      if (!msmDetachNotifyTarget(entry, deferredNotifyTargets)) {
+        remove = false;
+      }
+    }
+    if (remove) {
       mstDestroySStmTaskToDeployExt(entry);
     } else {
       if (kept != i) taosArraySet(*list, kept, entry);
+      if (entry->deployed) keptDeployed++;
       ++kept;
     }
   }
@@ -6101,10 +6314,11 @@ static void msmCompactSnodeDeployList(SArray** list, int32_t* deployed, const st
     *list = NULL;
   }
   (void)atomic_sub_fetch_32(&mStreamMgmt.toDeploySnodeTaskNum, total - kept);
-  atomic_store_32(deployed, 0);
+  atomic_store_32(deployed, keptDeployed);
 }
 
-static void msmCleanSnodeDeploys(int32_t snodeId, const struct SStmSchemaBatch* expired, bool lostNode) {
+static void msmCleanSnodeDeploys(int32_t snodeId, const struct SStmSchemaBatch* expired, bool lostNode,
+                                 SArray* deferredNotifyTargets) {
   if (!GOT_SNODE(snodeId)) return;
   SStmSnodeTasksDeploy* node = taosHashAcquire(mStreamMgmt.toDeploySnodeMap, &snodeId, sizeof(snodeId));
   if (!node) return;
@@ -6119,9 +6333,10 @@ static void msmCleanSnodeDeploys(int32_t snodeId, const struct SStmSchemaBatch* 
 
   if (expired || lostNode || atomic_load_32(&node->triggerDeployed) || atomic_load_32(&node->runnerDeployed) ||
       atomic_load_32(&node->calcReaderDeployed)) {
-    msmCompactSnodeDeployList(&node->triggerList, &node->triggerDeployed, NULL, false);
-    msmCompactSnodeDeployList(&node->runnerList, &node->runnerDeployed, NULL, false);
-    msmCompactSnodeDeployList(&node->calcReaderList, &node->calcReaderDeployed, expired, lostNode);
+    msmCompactSnodeDeployList(&node->triggerList, &node->triggerDeployed, NULL, false, deferredNotifyTargets);
+    msmCompactSnodeDeployList(&node->runnerList, &node->runnerDeployed, NULL, false, deferredNotifyTargets);
+    msmCompactSnodeDeployList(&node->calcReaderList, &node->calcReaderDeployed, expired, lostNode,
+                              deferredNotifyTargets);
     if (!node->triggerList && !node->runnerList && !node->calcReaderList) {
       TAOS_UNUSED(taosHashRemove(mStreamMgmt.toDeploySnodeMap, &snodeId, sizeof(snodeId)));
     }
@@ -6131,19 +6346,19 @@ static void msmCleanSnodeDeploys(int32_t snodeId, const struct SStmSchemaBatch* 
   taosHashRelease(mStreamMgmt.toDeploySnodeMap, node);
 }
 
-void msmCleanDeployedSnodeTasks(int32_t snodeId) { msmCleanSnodeDeploys(snodeId, NULL, false); }
+void msmCleanDeployedSnodeTasks(int32_t snodeId) { msmCleanSnodeDeploys(snodeId, NULL, false, NULL); }
 
-void msmClearStreamToDeployMaps(SStreamHbMsg* pHb) {
+void msmClearStreamToDeployMaps(SStreamHbMsg* pHb, SArray* deferredNotifyTargets) {
   if (!atomic_load_32(&mStreamMgmt.toDeployVgTaskNum) && !atomic_load_32(&mStreamMgmt.toDeploySnodeTaskNum)) return;
   // A partial deployment can append to an existing queue. Exclude it until fully
   // claimed queues are unlinked, including the gap between hash lookup and node locking.
   (void)mstWaitLock(&mStreamMgmt.actionQLock, true);
   if (atomic_load_32(&mStreamMgmt.toDeployVgTaskNum) > 0) {
-    msmCleanDeployedVgTasks(pHb->pVgLeaders);
+    msmCleanDeployedVgTasks(pHb->pVgLeaders, deferredNotifyTargets);
   }
 
   if (atomic_load_32(&mStreamMgmt.toDeploySnodeTaskNum) > 0) {
-    msmCleanDeployedSnodeTasks(pHb->snodeId);
+    msmCleanSnodeDeploys(pHb->snodeId, NULL, false, deferredNotifyTargets);
   }
   taosRUnLockLatch(&mStreamMgmt.actionQLock);
 }
@@ -9721,7 +9936,7 @@ static void msmExpireRemoteSchemaBatch(SStmStatus* owner, SStmSchemaBatch* batch
     SStmExtSchema* schema = taosArrayGet(batch->schemas, i);
     int32_t        nodeId = atomic_load_32(&schema->queuedNode);
     // Withdrawing a node's entries clears queuedNode on every matching schema.
-    if (nodeId) msmCleanSnodeDeploys(nodeId, batch, false);
+    if (nodeId) msmCleanSnodeDeploys(nodeId, batch, false, NULL);
   }
   owner->triggerTask->lostSchemaReqId = batch->reqId;
   owner->pendingSchema = NULL;
@@ -10271,6 +10486,7 @@ int32_t msmHandleStreamHbMsg(SMnode* pMnode, int64_t currTs, SStreamHbMsg* pHb, 
   bool             recalcStartDeferred = false;
   SArray*          inputs = NULL;
   SArray*          recalcRestoreLogs = NULL;
+  SArray*          deferredNotifyTargets = NULL;
   SStmGrpCtx       ctx = {.pMnode = pMnode, .currTs = currTs, .pReq = pHb, .ppRecalcRestoreLogs = &recalcRestoreLogs};
   SMStreamHbRspMsg rsp = {0};
   rsp.streamGId = pHb->streamGId;
@@ -10283,6 +10499,13 @@ int32_t msmHandleStreamHbMsg(SMnode* pMnode, int64_t currTs, SStreamHbMsg* pHb, 
 #endif
   (void)mstWaitLock(&mStreamMgmt.heartbeatLock, true);
   (void)mstWaitLock(&mStreamMgmt.runtimeLock, true);
+
+  deferredNotifyTargets = taosArrayInit(4, sizeof(SStreamNotifyPersistTarget*));
+  if (deferredNotifyTargets == NULL) {
+    code = terrno;
+    goto _exit;
+  }
+  ctx.deferredNotifyTargets = deferredNotifyTargets;
 
   if (0 == atomic_load_8(&mStreamMgmt.active)) {
     mstWarn("mnode stream become NOT active, ignore stream hb from dnode %d streamGid %d", pHb->dnodeId, pHb->streamGId);
@@ -10328,14 +10551,17 @@ _exit:
 
   if (!ctx.runtimeExpired) {
     msmCleanStreamGrpCtx(pHb);
-    msmClearStreamToDeployMaps(pHb);
+    msmClearStreamToDeployMaps(pHb, deferredNotifyTargets);
   }
 
+  msmEncodeStreamHbRsp(code, &pReq->info, &rsp, pRspMsg);
+  // Encoding reads the queued notification targets, so release them only after it completes.
+  msmReleaseDeferredNotifyTargets(deferredNotifyTargets);
+  if (deferredNotifyTargets != NULL) taosArrayDestroy(deferredNotifyTargets);
   taosRUnLockLatch(&mStreamMgmt.runtimeLock);
   taosRUnLockLatch(&mStreamMgmt.heartbeatLock);
   mndStreamRecalcPrintRestoreLogs(recalcRestoreLogs);
   taosArrayDestroy(recalcRestoreLogs);
-  msmEncodeStreamHbRsp(code, &pReq->info, &rsp, pRspMsg);
 #ifdef TD_ENTERPRISE
   msmFinishSchemaResponse(&ctx, pRspMsg->code == 0 && pRspMsg->pCont != NULL);
   taosHashCleanup(ctx.reportedSchemaReaders);
@@ -10564,6 +10790,10 @@ void msmCheckLoopStreamMap(SMnode *pMnode) {
     }
 
     if (MST_IS_ERROR_STOPPED(stopped)) {
+      // Restart after the user repairs the reference and stops the stream.
+      if (pStatus->fatalError == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH) {
+        continue;
+      }
       if (mStreamMgmt.hCtx.currentTs < pStatus->fatalRetryTs) {
         mstsDebug("stream already stopped by error %s, retried times:%" PRId64 ", next time not reached, currTs:%" PRId64 ", nextRetryTs:%" PRId64,
             tstrerror(pStatus->fatalError), pStatus->fatalRetryTimes, mStreamMgmt.hCtx.currentTs, pStatus->fatalRetryTs);
@@ -10806,7 +11036,7 @@ static void msmHandleSnodeLost(SMnode* pMnode, int32_t snodeId, SStmSnodeStatus*
 
 #ifdef TD_ENTERPRISE
   // Clear this node's queued references once before each owner withdraws its remaining targets.
-  msmCleanSnodeDeploys(snodeId, NULL, true);
+  msmCleanSnodeDeploys(snodeId, NULL, true, NULL);
 #endif
 
   int64_t streamId = 0;

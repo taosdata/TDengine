@@ -70,6 +70,7 @@ typedef struct SSTriggerMetaDataList {
   int64_t      nextTs;
   SSTriggerMetaData *batchSource;
   SSTriggerMetaData  batchMeta;
+  SSTriggerMetaData  remaining;
   bool               batchHasMore;
 } SSTriggerMetaDataList;
 
@@ -265,12 +266,13 @@ _end:
 static FORCE_INLINE void stTimestampSorterMetaListMoveForward(SSTriggerMetaDataList *pList) {
   SSTriggerMetaDataNode *pHead = TD_DLIST_HEAD(pList);
   bool                   more = pList->batchHasMore;
+  bool                   resume = pList->batchSource == &pList->remaining;
   if (pList->batchSource) {
     pHead->pMeta = pList->batchSource;
     pList->batchSource = NULL;
     pList->batchHasMore = false;
   }
-  if (pHead != NULL && !more) {
+  if (pHead != NULL && !more && !resume) {
     TD_DLIST_POP(pList, pHead);
   }
   if (pList->pDataBlock != NULL) {
@@ -851,6 +853,17 @@ static int32_t stTimestampSorterBindBatch(SSTriggerTimestampSorter *pSorter, SSD
     int64_t skey = pTsData[0];
     int64_t ekey = pTsData[nrows - 1];
     QUERY_CHECK_CONDITION(skey >= pMeta->skey && ekey <= pMeta->ekey, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+    if (!bounded && pTask->useVirtualTime && nrows >= STREAM_RETURN_ROWS_NUM &&
+        ekey < pMeta->ekey) {
+      // Ordinary virtual pages finish on a complete tick. Reopen the
+      // remaining range without changing metadata shared by other readers.
+      pList->remaining = *pMeta;
+      pList->remaining.skey = ekey + 1;
+      SET_TRIGGER_META_SKEY_INACCURATE(&pList->remaining);
+      pList->batchSource = &pList->remaining;
+      pList->batchMeta = *pMeta;
+      pMeta = TD_DLIST_HEAD(pList)->pMeta = &pList->batchMeta;
+    }
     pMeta->skey = skey;
     pMeta->ekey = ekey;
     pMeta->nrows = nrows;

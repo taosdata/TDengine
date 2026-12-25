@@ -26,6 +26,7 @@ table_option: {
   | SMA(col_name [, col_name] ...)
   | KEEP value
   | VIRTUAL {0 | 1}
+  | RECORD_RECV_TIME {0 | 1}
 }
 ```
 
@@ -47,6 +48,7 @@ table_option: {
    - 数据重整前需要先执行 `FLUSH`，否则可能不生效。
    - 数据重整后再通过 `ALTER STABLE` 修改 `KEEP` 并重新执行数据重整时，部分数据是否能被清理取决于对应文件在上次数据重整之后是否有新的数据写入。
 9. `VIRTUAL` 仅对超级表生效。`VIRTUAL 1` 表示创建虚拟超级表，`VIRTUAL 0` 表示创建普通超级表，默认值为 `0`。创建虚拟超级表时，`column_definition` 中只支持 `type_name`，不支持定义额外主键列和压缩选项。虚拟超级表支持通过 `BASE ON` 继承其他虚拟超级表的列和标签，详见 [虚拟超级表继承](./04-virtualtable.md#虚拟超级表继承)。
+10. `RECORD_RECV_TIME`：是否记录数据到达服务端的时间，取值为 `0`（关闭，默认）或 `1`（开启）。设置对超级表下的全部子表生效，子表不能单独设置；虚拟超级表不支持该选项。开启后可通过伪列 [`_recv_time`](../04-data-query/01-query.md#伪列) 查询，每行增加 8 字节并计入行长度上限，开启前写入的历史行读出 `NULL`。当前取值可用 `SHOW CREATE STABLE` 查看。
 
 ## 查看超级表
 
@@ -168,6 +170,7 @@ alter_table_options:
 alter_table_option: {
     COMMENT 'string_value'
   | KEEP value
+  | RECORD_RECV_TIME {0 | 1}
 }
 ```
 
@@ -188,6 +191,7 @@ alter_table_option: {
 - `DROP TAG`：删除标签。从超级表删除某个标签后，该超级表下的所有子表也会自动删除该标签。
 - `MODIFY TAG`：修改标签列宽度。标签类型必须是可变长类型，如 `BINARY`、`VARCHAR` 或 `NCHAR`；列宽只能改大，不能改小。
 - `RENAME TAG`：修改标签名称。从超级表修改某个标签名后，该超级表下的所有子表也会自动更新该标签名。
+- `RECORD_RECV_TIME`：开启或关闭接收时间记录，对超级表下的全部子表生效，说明见[创建超级表](#创建超级表)的使用说明。
 - `ADD BASE ON` / `DROP BASE ON`：修改虚拟超级表的继承关系，详见 [虚拟超级表继承](./04-virtualtable.md#修改继承关系)。
 - 与普通表一样，超级表的主键列不允许被修改，也不允许通过 `ADD COLUMN` 或 `DROP COLUMN` 添加、删除主键列。
 
@@ -250,6 +254,29 @@ ALTER STABLE stb_name MODIFY TAG tag_name data_type(length);
 ```
 
 如果标签类型是可变长类型（如 `BINARY`、`VARCHAR` 或 `NCHAR`），可以使用此语句修改其宽度。列宽只能改大，不能改小。
+
+### 记录接收时间
+
+表选项 `RECORD_RECV_TIME` 控制是否记录数据到达服务端的时间，可在建超级表时指定，也可对已存在的超级表修改：
+
+```sql
+-- 建超级表时开启
+CREATE STABLE meters (ts TIMESTAMP, current FLOAT, voltage INT, phase FLOAT)
+  TAGS (location BINARY(64), groupId INT) RECORD_RECV_TIME 1;
+
+-- 对已存在的超级表开启或关闭，对全部子表生效
+ALTER STABLE meters RECORD_RECV_TIME 1;
+ALTER STABLE meters RECORD_RECV_TIME 0;
+
+-- 查看当前取值
+SHOW CREATE STABLE meters;
+
+-- 查询接收时间
+SELECT tbname, ts, _recv_time FROM meters
+  WHERE _recv_time >= '2026-11-20 00:00:00' AND _recv_time < '2026-11-20 01:00:00';
+```
+
+开启后，该超级表及其全部子表写入的每一行都会记录一个服务端接收时间，可通过伪列 `_recv_time` 查询。接收时间与数据自身的时间戳 `ts` 无关，历史补录数据的 `_recv_time - ts` 不代表链路延迟；开启之前写入的历史行读出 `NULL`。开启或关闭超级表选项时，各 vgroup 依次生效，变更完成后再查询或对账。
 
 ### 超级表查询
 

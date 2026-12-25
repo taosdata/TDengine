@@ -125,6 +125,8 @@ extern int64_t tsStreamVtResolveShareSize;  // bytes; 0 disables vtable resolve 
 extern int32_t tsQueryMinConcurrentTaskNum;
 extern int32_t tsQueryMaxConcurrentTaskNum;
 extern int32_t tsQueryConcurrentTaskNum;
+extern int32_t tsQueryParaMaxTaskCount;
+extern int8_t  tsQueryParaAutoEnable;
 extern int32_t tsSingleQueryMaxMemorySize;
 extern int8_t  tsQueryUseMemoryPool;
 extern int8_t  tsMemPoolFullFunc;
@@ -317,6 +319,11 @@ extern int32_t tsQueryRsmaTolerance;
 extern bool    tsQueryPlannerTrace;
 extern int32_t tsQueryNodeChunkSize;
 extern bool    tsQueryUseNodeAllocator;
+// Byte budget of a merged result block (queryResultMergeBytes). 0 disables result-block merging.
+extern int32_t tsQueryResultMergeBytes;
+extern int64_t tsQueryGroupCacheSize;
+extern int32_t tsQueryResultCompress;
+extern bool    tsQueryExplainOrdinal;
 extern bool    tsKeepColumnName;
 extern bool    tsEnableQueryHb;
 extern bool    tsEnableFollowerRead;

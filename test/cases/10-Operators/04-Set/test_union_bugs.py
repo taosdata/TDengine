@@ -14,6 +14,7 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 import datetime
+from collections import Counter
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck
 
 PRIMARY_COL = "ts"
@@ -62,6 +63,7 @@ class TestUnionBugs:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
 
         Jira: https://jira.taosdata.com:18080/browse/TS-6660
 
@@ -169,6 +171,7 @@ class TestUnionBugs:
 
         Labels: order by,pseudo function,set operator,integration,functional
 
+
         Jira: TS-7311
 
         History:
@@ -246,6 +249,7 @@ class TestUnionBugs:
         Since: v3.0.0.0
 
         Labels: normal function,order by,set operator,integration,functional
+
 
         Jira: TS-7311
 
@@ -343,6 +347,7 @@ class TestUnionBugs:
         Since: v3.8.0.0
 
         Labels: common,ci,integration,functional
+
 
         Jira: https://jira.taosdata.com:18080/browse/TD-38544
 
@@ -772,17 +777,13 @@ class TestUnionBugs:
         tdSql.checkData(0, 0, None)
         tdSql.checkData(1, 0, None)
 
-        sql = "select null union select 1"
-        tdSql.query(sql, queryTimes=1)
-        tdSql.checkRows(2)
-        tdSql.checkData(0, 0, None)
-        tdSql.checkData(1, 0, 1)
-
-        sql = "select null union select 'asd'"
-        tdSql.query(sql, queryTimes=1)
-        tdSql.checkRows(2)
-        tdSql.checkData(0, 0, None)
-        tdSql.checkData(1, 0, 'asd')
+        for sql, value in [
+            ("select null union select 1", 1),
+            ("select null union select 'asd'", "asd"),
+        ]:
+            tdSql.query(sql, queryTimes=1)
+            expected = [(None,), (value,)]
+            tdSql.checkEqual(Counter(tdSql.queryResult), Counter(expected))
 
     def test_union_bugs(self):
         """Operator union bugs
@@ -794,6 +795,7 @@ class TestUnionBugs:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
 
         Jira: None
 
@@ -835,6 +837,7 @@ class TestUnionBugs:
         Since: v3.0.0.0
 
         Labels: common,ci,regression,integration,functional
+
         Jira: None
 
         History:

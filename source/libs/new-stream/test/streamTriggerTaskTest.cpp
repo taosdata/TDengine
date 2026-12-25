@@ -45,6 +45,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -146,6 +147,7 @@ int32_t stTestRealtimeGroupSetStatePreviewDue(SSTriggerRealtimeGroup* pGroup, ui
 void    stTestRealtimeGroupDestroyStateTrueFor(SSTriggerRealtimeGroup* pGroup);
 int32_t stTestTriggerTaskApplyCompleteOpenRepair(SStreamTriggerTask* pTask, int64_t gid);
 int32_t stTestHistoryGroupAppendPendingCalc(SObjList* pPending, int32_t limit, int32_t* pAppended);
+void    stTestHistoryGroupClearMetadatas(SSTriggerHistoryGroup* pGroup);
 int32_t stTestDrainAlignedSuffixBatch(SSTriggerHistoryContext* ctx, bool* waiting);
 int32_t stTestHistoryContextCheck(SSTriggerHistoryContext* ctx);
 int32_t stTestFreezeDurationTags(SStreamTriggerTask* pTask, SSTriggerGroupDurationState* pDur,
@@ -1736,6 +1738,22 @@ TEST_F(StreamTriggerTaskTest, DeployOwnsOneTimezoneForEachTimeTrigger) {
   }
 }
 
+TEST_F(StreamTriggerTaskTest, PersistenceOnlyTimeTriggersDefaultToWindowClose) {
+  for (EWindowType type : {WINDOW_TYPE_PERIOD, WINDOW_TYPE_INTERVAL}) {
+    SStreamTriggerTask task = {};
+    task.task.type = STREAM_TRIGGER_TASK;
+    SStreamTriggerDeployMsg msg = makeTimeTriggerDeployMsg(type, type == WINDOW_TYPE_INTERVAL);
+    msg.addOptions = STREAM_OPTION_NOTIFY_PERSIST;
+    msg.notifyEventTypes = STRIGGER_EVENT_WINDOW_NONE;
+    tstrncpy(msg.timeConfig.timezone, "UTC", sizeof(msg.timeConfig.timezone));
+
+    EXPECT_EQ(TSDB_CODE_SUCCESS, stTriggerTaskDeploy(&task, &msg));
+    EXPECT_EQ(STRIGGER_EVENT_WINDOW_CLOSE, task.notifyEventType);
+    EXPECT_EQ(nullptr, task.pNotifyAddrUrls);
+    cleanupTriggerDeployTestTask(&task);
+  }
+}
+
 TEST_F(StreamTriggerTaskTest, LegacyTimeTriggersUseDynamicTimezoneAndMonday) {
   const struct {
     EWindowType type;
@@ -2476,6 +2494,14 @@ static void appendNestedNoticeUrl(SStreamTriggerTask* pTask, const char* pUrl) {
   char* pOwnedUrl = pUrl == nullptr ? nullptr : taosStrdup(pUrl);
   ASSERT_TRUE(pUrl == nullptr || pOwnedUrl != nullptr);
   ASSERT_NE(nullptr, taosArrayPush(pTask->pNotifyAddrUrls, &pOwnedUrl));
+}
+
+static std::atomic<int32_t> gNestedPersistRows{0};
+
+static int32_t captureNestedPersistRow(void* pParam, const SStreamNotifyUnit* pUnit, int8_t* pResult) {
+  gNestedPersistRows += pUnit->numOfRows;
+  *pResult = STREAM_NOTIFY_SUBMIT_OK;
+  return TSDB_CODE_SUCCESS;
 }
 
 static void configureNestedNoticeTask(SStreamTriggerTask* pTask, int32_t addOptions,
@@ -3268,7 +3294,8 @@ TEST_F(StreamNestedRealtimeTest, NestedResultSenderPreservesInternalParentIdenti
     stub.set(tcurlClose, captureLegacyNotifyClose);
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               streamSendNestedResultNotifyContent(&task, "1.nested_event_notice", "t1", NULL, STREAM_TRIGGER_EVENT,
-                                                  event.leafIdentity.gid, pUrls, 0, &event.calcParam, triggerIds, 1));
+                                                  event.leafIdentity.gid, pUrls, 0, &event.calcParam, triggerIds, 1,
+                                                  nullptr, nullptr));
   }
 
   std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(gLegacyNotifyPayload.c_str()), cJSON_Delete);
@@ -3488,6 +3515,83 @@ TEST_F(StreamNestedRealtimeTest, NoticeQueueRejectsWorkBeyondCapacity) {
   stub.reset(streamSendNotifyPayloadCached);
 }
 
+// A task that persists its notifications keeps a nested window notice even with no websocket
+// destination: the event is written, and nothing is sent anywhere.
+TEST_F(StreamNestedRealtimeTest, NoticeBatchWithoutDestinationStillPersists) {
+  SStreamTriggerTask task = {};
+  configureNestedNoticeTask(&task, 0, {nullptr, ""});
+  SStreamNestedPendingCalcEvent event = makeNestedPendingEvent();
+
+  gNestedPersistRows.store(0);
+  SStreamNotifyPersistOpenParam persistParam = {};
+  tstrncpy(persistParam.target.notifyDbFName, "1.notify", sizeof(persistParam.target.notifyDbFName));
+  tstrncpy(persistParam.target.ctbName, "stream_notifications_e2e", sizeof(persistParam.target.ctbName));
+  tstrncpy(persistParam.streamName, "nested_notice", sizeof(persistParam.streamName));
+  persistParam.submitFp = captureNestedPersistRow;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistOpen(&persistParam, &task.task.persistNotify));
+
+  SStreamTriggerNoticeBatch* pBatch = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerNoticeBatchCreate(&pBatch));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerNoticeBatchStageWindow(pBatch, &task, "t1", NULL, event.leafIdentity.gid,
+                                                              STREAM_TRIGGER_COUNT, &event));
+  resetNestedOutboxCapture();
+  Stub stub;
+  stub.set(streamSendNotifyPayloadOnce, captureNestedOutboxSend);
+  stTriggerNoticeBatchSend(&pBatch);
+
+  EXPECT_EQ(nullptr, pBatch);
+  EXPECT_TRUE(gNestedOutboxUrls.empty());
+  EXPECT_EQ(1, gNestedPersistRows.load());
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistClose(&task.task.persistNotify, false));
+  destroyNestedPendingEventSource(&event);
+  destroyNestedNoticeTask(&task);
+}
+
+TEST_F(StreamNestedRealtimeTest, NoticeBatchPersistenceLimitKeepsWebSocketDelivery) {
+  SStreamTriggerTask task = {};
+  configureNestedNoticeTask(&task, 0);
+  SStreamNestedPendingCalcEvent event = makeNestedPendingEvent();
+  const std::string extraContent = "{\"padding\":\"" + std::string(24000, 'x') + "\"}";
+  taosMemoryFreeClear(event.calcParam.extraNotifyContent);
+  event.calcParam.extraNotifyContent = taosStrdup(extraContent.c_str());
+  ASSERT_NE(event.calcParam.extraNotifyContent, nullptr);
+
+  SStreamNotifyPersistOpenParam persistParam = {};
+  tstrncpy(persistParam.streamName, "nested_notice", sizeof(persistParam.streamName));
+  tstrncpy(persistParam.target.notifyDbFName, "1.notify", sizeof(persistParam.target.notifyDbFName));
+  tstrncpy(persistParam.target.ctbName, "stream_notifications_limit", sizeof(persistParam.target.ctbName));
+  persistParam.submitFp = captureNestedPersistRow;
+  gNestedPersistRows.store(0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistOpen(&persistParam, &task.task.persistNotify));
+
+  SStreamTriggerNoticeBatch* pBatch = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerNoticeBatchCreate(&pBatch));
+  const int32_t numEvents = 48;
+  for (int32_t index = 0; index < numEvents; ++index) {
+    std::string triggerTableName = "source_" + std::to_string(index);
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              stTriggerNoticeBatchStageWindow(pBatch, &task, "t1", triggerTableName.c_str(), event.leafIdentity.gid,
+                                              STREAM_TRIGGER_COUNT, &event));
+  }
+  EXPECT_EQ(0, gNestedPersistRows.load());
+  resetNestedOutboxCapture();
+  Stub stub;
+  stub.set(streamSendNotifyPayloadOnce, captureNestedOutboxSend);
+  stTriggerNoticeBatchSend(&pBatch);
+
+  EXPECT_EQ(static_cast<size_t>(numEvents), gNestedOutboxPayloads.size());
+  for (size_t index = 0; index < gNestedOutboxPayloads.size(); ++index) {
+    EXPECT_NE(std::string::npos,
+              gNestedOutboxPayloads[index].find("\"triggerTableName\":\"source_" + std::to_string(index) + "\""));
+  }
+  EXPECT_GT(gNestedPersistRows.load(), 0);
+  EXPECT_LT(gNestedPersistRows.load(), numEvents);
+  resetNestedOutboxCapture();
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistClose(&task.task.persistNotify, false));
+  destroyNestedPendingEventSource(&event);
+  destroyNestedNoticeTask(&task);
+}
+
 TEST_F(StreamNestedRealtimeTest, NoticeBatchWithNoValidDestinationSkipsMalformedContent) {
   SStreamTriggerTask task = {};
   configureNestedNoticeTask(&task, 0, {nullptr, ""});
@@ -3526,6 +3630,42 @@ TEST_F(StreamNestedRealtimeTest, NoticeBatchAbortReleasesStagedDestinations) {
   Stub stub;
   stub.set(streamSendNotifyPayloadOnce, captureNestedOutboxSend);
   EXPECT_TRUE(gNestedOutboxUrls.empty());
+  destroyNestedPendingEventSource(&event);
+  destroyNestedNoticeTask(&task);
+}
+
+// A nested notice staged for persistence holds no task budget until its enclosing effect commits:
+// only commit (streamNotifyPersistCommitStage) may reserve budget and flush rows, so a rollback
+// cannot leave pre-commit rows at the sink.
+TEST_F(StreamNestedRealtimeTest, NoticeBatchStagingDoesNotFlushBeforeCommit) {
+  SStreamTriggerTask task = {};
+  configureNestedNoticeTask(&task, 0, {nullptr, ""});
+  SStreamNestedPendingCalcEvent event = makeNestedPendingEvent();
+
+  SStreamNotifyPersistOpenParam persistParam = {};
+  tstrncpy(persistParam.target.notifyDbFName, "1.notify", sizeof(persistParam.target.notifyDbFName));
+  tstrncpy(persistParam.target.ctbName, "stream_notifications_e2e", sizeof(persistParam.target.ctbName));
+  tstrncpy(persistParam.streamName, "nested_notice", sizeof(persistParam.streamName));
+  persistParam.submitFp = captureNestedPersistRow;
+  gNestedPersistRows.store(0);
+
+  SStreamNotifyPersistContext* ctx = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistOpen(&persistParam, &ctx));
+  task.task.persistNotify = ctx;
+
+  SStreamTriggerNoticeBatch* pBatch = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerNoticeBatchCreate(&pBatch));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerNoticeBatchStageWindow(pBatch, &task, "t1", NULL, event.leafIdentity.gid,
+                                                               STREAM_TRIGGER_COUNT, &event));
+  // Pre-commit staging must not reserve budget: reserving is what lets a short budget flush rows to
+  // the sink before the enclosing effect commits.
+  EXPECT_EQ(0, streamNotifyPersistReservedBytes(ctx));
+
+  stTriggerNoticeBatchAbort(&pBatch);
+  EXPECT_EQ(nullptr, pBatch);
+  EXPECT_EQ(0, gNestedPersistRows.load());
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistClose(&ctx, false));
   destroyNestedPendingEventSource(&event);
   destroyNestedNoticeTask(&task);
 }
@@ -11004,6 +11144,19 @@ TEST(StreamStateWalCheckpointTest, FirstPageFailureWithFullSlotsKeepsPreviousCut
   EXPECT_EQ(0, checkpoint.probe().writes);
 }
 
+TEST(StreamStateWalCheckpointTest, CalcPrecisionFailureKeepsPreviousCut) {
+  RealtimePipelineHarness h;
+  ScopedWalCheckpointClock clock;
+  ASSERT_NO_FATAL_FAILURE(startStateWalCheckpointTest(h, clock));
+  ScopedCheckpointGenerationProbe checkpoint;
+  ASSERT_TRUE(h.feedGroups({{42, 1001, {100, 101}, {1, 2}, 1}}, 2));
+  const int32_t error = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  ASSERT_EQ(error, h.dispatchCalcAttempt(0, error));
+  EXPECT_EQ(1, recoveryWalProgress(h, h.kVgId)->doneVer);
+  EXPECT_EQ(0, checkpoint.probe().writes);
+  EXPECT_EQ(1, h.calcAttemptCount());
+}
+
 TEST(StreamStateWalCheckpointTest, LocalResendFailureKeepsPreviousCut) {
   RealtimePipelineHarness h;
   ScopedWalCheckpointClock clock;
@@ -16642,6 +16795,20 @@ TEST_F(StreamNestedRealtimeTest, NestedNeedRedeployResponseFailsWithoutReplaceme
 
   EXPECT_NE(TSDB_CODE_SUCCESS, harness.dispatchSerializedRealtimeStart());
   EXPECT_EQ(nullptr, harness.findNewerNestedAttempt(0, oldGeneration));
+}
+
+TEST_F(StreamNestedRealtimeTest, PrecisionFailureDoesNotReplaceNestedInput) {
+  NestedRouteRuntimeFixture harness;
+  ASSERT_TRUE(harness.deployNestedVirtualPair());
+  ASSERT_EQ(0, harness.startThroughPublicExecute());
+  ASSERT_EQ(0, harness.driveUntilNestedAttempts(2));
+  auto *attempt = harness.findNestedAttempt(0);
+  ASSERT_NE(nullptr, attempt);
+  const uint64_t generation = attempt->route.generation;
+  const int32_t error = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  EXPECT_EQ(error, harness.respondError(*attempt, error));
+  EXPECT_NE(0, harness.dispatchSerializedRealtimeStart());
+  EXPECT_EQ(nullptr, harness.findNewerNestedAttempt(0, generation));
 }
 
 TEST_F(StreamNestedRealtimeTest, NestedInputMissingTaskRetriesRoute) {
@@ -24328,6 +24495,68 @@ TEST_F(StreamNestedHistoryEffectsTest, InitialCalcSendFailureCleansLiveRequestAn
             stTriggerTaskGetRunningReq(harness.task(), NestedHistoryHarness::kHistorySession, &runningRequests));
   EXPECT_EQ(0, runningRequests);
   EXPECT_EQ(1, harness.calcAttemptCount());
+}
+
+TEST_F(StreamNestedHistoryEffectsTest, IdleUndeployAbortsPendingNotifyRounds) {
+  using H = NestedHistoryHarness;
+  NestedHistoryHarness harness;
+  const TSKEY end = H::kScanStart + 2 * H::kHistoryStep;
+  startNestedHistoryRangeRecalc(harness, NestedHistoryPlan::SessionCount, {H::kScanStart, end}, end);
+  ASSERT_TRUE(harness.setHistoryEffectPolicy(STRIGGER_EVENT_WINDOW_NONE, STRIGGER_EVENT_WINDOW_CLOSE, true));
+
+  SStreamTriggerTask* pTrigger = harness.task();
+  SStreamNotifyPersistOpenParam persistParam = {};
+  tstrncpy(persistParam.target.notifyDbFName, "1.notify", sizeof(persistParam.target.notifyDbFName));
+  tstrncpy(persistParam.target.ctbName, "stream_notifications_test", sizeof(persistParam.target.ctbName));
+  tstrncpy(persistParam.streamName, "nested_notice", sizeof(persistParam.streamName));
+  persistParam.submitFp = captureNestedPersistRow;
+  gNestedPersistRows.store(0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistOpen(&persistParam, &pTrigger->task.persistNotify));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondMetaAt(H::kScanStart, H::kTableUid, 3));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondRows({H::kScanStart, H::kScanStart + 1}, {10, 20}));
+  ASSERT_NE(nullptr, harness.historyContext());
+  ASSERT_GT(TD_DLIST_NELES(&harness.historyContext()->pendingNestedLeafEffects), 0);
+  ASSERT_FALSE(harness.historyContext()->finishCheck);
+
+  SStreamTask* pTask = &pTrigger->task;
+  const int64_t taskKey[] = {pTask->streamId, pTask->taskId};
+  std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> tasks(
+      taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK), taosHashCleanup);
+  ASSERT_NE(nullptr, tasks.get());
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosHashPut(tasks.get(), taskKey, sizeof(taskKey), &pTask, sizeof(pTask)));
+  SStreamTaskUndeploy undeploy = {};
+  undeploy.task = *pTask;
+  std::unique_ptr<SArray, decltype(&taosArrayDestroy)> actions(
+      taosArrayFromList(&undeploy, 1, sizeof(undeploy)), taosArrayDestroy);
+  ASSERT_NE(nullptr, actions.get());
+  SStreamUndeployActions request = {};
+  request.taskList = actions.get();
+
+  const auto callback = pTask->undeployCb;
+  SHashObj* savedTasks = gStreamMgmt.taskMap;
+  gStreamMgmt.taskMap = tasks.get();
+  {
+    Stub cleanup;
+    cleanup.set(stTriggerTaskUndeploy, +[](SStreamTriggerTask** ppTask, bool) -> int32_t {
+      taosHashRelease(gStreamMgmt.taskMap, ppTask);
+      return TSDB_CODE_SUCCESS;
+    });
+    cleanup.set(smCloseTaskNotifyPersist, +[](SStreamTask* pTask, bool dropCommitted) -> int32_t {
+      auto* pTrigger = reinterpret_cast<SStreamTriggerTask*>(pTask);
+      if (TD_DLIST_NELES(&pTrigger->pHistoryContext->pendingNestedLeafEffects) != 0) {
+        ADD_FAILURE() << "Pending nested effects still own a round at the first close";
+        return TSDB_CODE_TIMEOUT_ERROR;
+      }
+      return streamNotifyPersistClose(&pTask->persistNotify, dropCommitted);
+    });
+    EXPECT_EQ(TSDB_CODE_SUCCESS, smUndeployTasks(&request));
+  }
+  gStreamMgmt.taskMap = savedTasks;
+  pTask->undeployCb = callback;
+
+  EXPECT_EQ(0, taosHashGetSize(tasks.get()));
+  EXPECT_EQ(nullptr, pTask->persistNotify);
+  EXPECT_EQ(0, gNestedPersistRows.load());
 }
 
 TEST_F(StreamNestedHistoryRangeTest, ScanPrefixBuildsInRangeAncestorSnapshot) {
@@ -46276,9 +46505,9 @@ TEST_F(StreamTriggerIntervalMergeTest, ExistingWindowRangeMismatchRemainsAnInter
 
 static std::vector<SSTriggerCalcParam> gIntervalGapNotifications;
 
-static int32_t captureIntervalGapNotifications(SStreamTask*, const char*, const char*, const char*, int32_t, int64_t,
-                                               int8_t, const SArray*, int32_t, const SSTriggerCalcParam* params,
-                                               int32_t count) {
+static int32_t captureIntervalGapNotifications(SStreamTask*, SStreamNotifyPersistRound**, const char*, const char*,
+                                               const char*, int32_t, int64_t, int8_t, const SArray*, int32_t,
+                                               const SSTriggerCalcParam* params, int32_t count, bool*, bool*) {
   gIntervalGapNotifications.insert(gIntervalGapNotifications.end(), params, params + count);
   return TSDB_CODE_SUCCESS;
 }
@@ -46288,7 +46517,7 @@ class StreamTriggerIntervalGapTest : public StreamTriggerRowObservabilityTest {
   void CheckGap(bool ignoreNoData, bool calcOpen, int64_t gapWindows, bool notify = true) {
     ConfigureInterval(10000, 'a', 10000, 'a');
     gIntervalGapNotifications.clear();
-    stub_.set(streamSendNotifyContent, captureIntervalGapNotifications);
+    stub_.set(streamSendNotifyContentInRound, captureIntervalGapNotifications);
     task_.ignoreNoDataTrigger = ignoreNoData;
     const auto bothEvents = static_cast<ESTriggerEventType>(STRIGGER_EVENT_WINDOW_OPEN | STRIGGER_EVENT_WINDOW_CLOSE);
     task_.notifyEventType = notify ? bothEvents : STRIGGER_EVENT_WINDOW_NONE;
@@ -46333,6 +46562,34 @@ class StreamTriggerIntervalGapTest : public StreamTriggerRowObservabilityTest {
     EXPECT_EQ(0, pending->wrownum);
   }
 };
+
+TEST_F(StreamTriggerIntervalGapTest, FirstStepIgnoresSavedCalendarEnd) {
+  const TSKEY day = 86400000;
+  ConfigureInterval(day, 'd', day, 'd');
+  const TSKEY first = group_.oldThreshold + 1;
+  // A restored predecessor can have a clipped end.
+  group_.prevWindow = {first - day, first - 500};
+  group_.newThreshold = first + 3 * day;
+  gTriggerRowState.deferAcquire = true;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, StartCheck());
+  SObjListIter iter = {};
+  taosObjListInitIter(&group_.pPendingCalcParams, &iter, TOBJLIST_ITER_FORWARD);
+  for (int i = 0; i < 3; ++i) {
+    const auto* param =
+        static_cast<SSTriggerCalcParam*>(taosObjListIterNext(&iter));
+    ASSERT_NE(nullptr, param);
+    EXPECT_EQ(first + i * day, param->wstart);
+    EXPECT_EQ(first + (i + 1) * day - 1, param->wend);
+    EXPECT_EQ(i == 0 ? 4 : 0, param->wrownum);
+  }
+  EXPECT_EQ(nullptr, taosObjListIterNext(&iter));
+  ASSERT_EQ(1, group_.windows.neles);
+  const auto* open =
+      static_cast<SSTriggerWindow*>(taosObjListGetHead(&group_.windows));
+  ASSERT_NE(nullptr, open);
+  EXPECT_EQ(group_.newThreshold, open->range.skey);
+}
 
 TEST_F(StreamTriggerIntervalGapTest, IgnoreNoDataSuppressesClosedEmptyWindowNotificationsAcrossBatches) {
   CheckGap(true, false, 2 * STREAM_CALC_REQ_MAX_WIN_NUM);
@@ -49183,6 +49440,23 @@ TEST_F(StreamTriggerNotifyOnlyMaxDelayTest, PhysicalIdentityChangeFailsTriggerWi
     EXPECT_EQ(errorTaskId, task_.task.taskId);
     EXPECT_EQ(gListAppendCalls, 0);
   }
+}
+
+TEST_F(StreamTriggerNotifyOnlyMaxDelayTest, PrecisionFailureDoesNotRetry) {
+  progress_->pullReq.base.type = STRIGGER_PULL_VTABLE_INFO;
+  SSTriggerAHandle handle = {};
+  handle.param = &progress_->pullReq.base;
+  SMsgSendInfo info = {};
+  info.param = &handle;
+  SRpcMsg response = {};
+  response.msgType = TDMT_STREAM_TRIGGER_PULL_RSP;
+  response.code = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  response.info.ahandle = &info;
+  int64_t taskId = 0;
+  EXPECT_EQ(response.code, stTriggerTaskProcessRsp(&task_.task, &response,
+                                                  &taskId));
+  EXPECT_EQ(task_.task.taskId, taskId);
+  EXPECT_EQ(0, gListAppendCalls);
 }
 
 TEST_F(StreamTriggerNotifyOnlyMaxDelayTest, LegacyWalReplayFailureKeepsReaderRetry) {
@@ -53829,6 +54103,33 @@ TEST_F(StreamTriggerRecalcBarrierTest, MaximumHistoryCutoffUsesSaturatedRange) {
   EXPECT_TRUE(valid);
 }
 
+TEST_F(StreamTriggerRecalcBarrierTest, HistoryMetadataUsesFullTimestamp) {
+  historyGroup_.pContext = &context_;
+  historyGroup_.pTableMetas =
+      tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(historyGroup_.pTableMetas, nullptr);
+  SSTriggerTableMeta table = {};
+  table.pMetas = taosArrayInit(1, sizeof(SSTriggerMetaData));
+  ASSERT_NE(table.pMetas, nullptr);
+  SSTriggerMetaData page = {};
+  page.ekey = 30000000000LL;
+  ASSERT_NE(taosArrayPush(table.pMetas, &page), nullptr);
+  const int64_t uid = 11;
+  ASSERT_EQ(tSimpleHashPut(historyGroup_.pTableMetas, &uid, sizeof(uid), &table,
+                           sizeof(table)), TSDB_CODE_SUCCESS);
+
+  context_.stepRange.ekey = -1;
+  stTestHistoryGroupClearMetadatas(&historyGroup_);
+  EXPECT_EQ(1, taosArrayGetSize(table.pMetas));
+  context_.stepRange.ekey = 60000000000LL;
+  stTestHistoryGroupClearMetadatas(&historyGroup_);
+  EXPECT_EQ(0, taosArrayGetSize(table.pMetas));
+
+  taosArrayDestroy(table.pMetas);
+  tSimpleHashCleanup(historyGroup_.pTableMetas);
+  historyGroup_.pTableMetas = nullptr;
+}
+
 TEST_F(StreamTriggerRecalcBarrierTest, FirstTsConfirmedPrefixCountsAsComplete) {
   ASSERT_EQ(QueueFillHistory(100, 199), TSDB_CODE_SUCCESS);
   context_.isHistory = true;  // This fixture already prepared the fill-history execution scope.
@@ -56755,6 +57056,40 @@ TEST(StreamTriggerTaskRecalcTest, AutomaticIntervalReplayIncludesOneSuccessorFor
   tzfree(timezone);
 }
 
+#ifndef TD_ASTRA
+TEST(StreamTriggerTaskRecalcTest, CalendarReplayIncludesOneDstSuccessor) {
+  using Zone = std::remove_pointer<timezone_t>::type;
+  std::unique_ptr<Zone, decltype(&tzfree)> ny(tzalloc("America/New_York"),
+                                              tzfree);
+  ASSERT_NE(ny.get(), nullptr);
+  CountRecalcFixture fixture;
+  fixture.task_.triggerType = STREAM_TRIGGER_SLIDING;
+  fixture.task_.placeHolderBitmap = PLACE_HOLDER_PREV_WEND;
+  SInterval& interval = fixture.task_.interval;
+  interval.timezone = ny.get();
+  interval.intervalUnit = interval.slidingUnit = 'd';
+  interval.precision = TSDB_TIME_PRECISION_MILLI;
+  interval.interval = interval.sliding = 86400000;
+  const TSKEY spring = 1741496400000LL;
+  const TSKEY after = 1741579200000LL;
+  fixture.group_.oldThreshold = fixture.group_.newThreshold =
+      after + 2 * interval.interval;
+  STimeWindow requested = {spring, after - 1};
+  int32_t code =
+      stTriggerTaskAddRecalcRequest(&fixture.task_, &fixture.group_, &requested,
+                                    false, false, true, 0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+  SSTriggerRecalcRequest* request = nullptr;
+  ASSERT_EQ(0, stTriggerTaskFetchRecalcRequest(&fixture.task_, &request));
+  ASSERT_NE(nullptr, request);
+  EXPECT_EQ(spring - interval.interval, request->scanRange.skey);
+  EXPECT_EQ(after + interval.interval - 1, request->scanRange.ekey);
+  EXPECT_EQ(spring, request->calcRange.skey);
+  EXPECT_EQ(after - 1, request->calcRange.ekey);
+  stTriggerTaskDestroyRecalcRequest(&request);
+}
+#endif
+
 TEST(StreamTriggerTaskRecalcTest, StatePreviousWindowReplayStartsAtFillHistoryBoundary) {
   CountRecalcFixture fixture;
   fixture.task_.triggerType = STREAM_TRIGGER_STATE;
@@ -59539,6 +59874,16 @@ TEST_F(StreamPeriodPipelineTest, PhysicalIdentityChangeFailsPeriodWithoutRetry) 
   EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
             harness_.respondPullCode(STRIGGER_PULL_WAL_META_NEW, TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY));
   EXPECT_EQ(0, harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+}
+
+TEST_F(StreamPeriodPipelineTest, PrecisionFailureStopsPeriodInput) {
+  ASSERT_TRUE(Init(true));
+  ASSERT_TRUE(Advance(1));
+  const int32_t error = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  ASSERT_EQ(1, harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  EXPECT_EQ(error, harness_.respondPullCode(STRIGGER_PULL_WAL_META_NEW, error));
+  EXPECT_EQ(0, harness_.pendingPullCount(STRIGGER_PULL_WAL_META_NEW));
+  EXPECT_EQ(0, harness_.calcAttemptCount());
 }
 
 TEST_F(StreamPeriodPipelineTest, PendingParamLimitDoesNotCapPeriodGroups) { CheckGroupsAbovePendingLimit(false); }

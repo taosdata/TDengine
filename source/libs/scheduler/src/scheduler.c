@@ -91,9 +91,95 @@ int32_t schedulerFetchRows(int64_t jobId, SSchedulerReq *pReq) {
 
   int32_t  code = 0;
   SSchJob *pJob = NULL;
+  bool     fetchBeginHeld = false;
 
-  SCH_ERR_JRET(schHandleOpBeginEvent(jobId, &pJob, SCH_OP_FETCH, pReq));
-  SCH_ERR_JRET(schSwitchJobStatus(pJob, JOB_TASK_STATUS_FETCH, pReq));
+  int32_t beginCode = schHandleOpBeginEvent(jobId, &pJob, SCH_OP_FETCH, pReq);
+  if (TSDB_CODE_SUCCESS != beginCode) {
+    /* The request was rejected before any wait was recorded -- the job already succeeded, failed,
+     * or is in another operation. Nothing else will ever answer this fetch, and the client keeps
+     * one in-flight slot per request: leave it unanswered and a fetch issued right at the end of
+     * the stream strands that slot forever, with the consumer waiting on it. Release the job
+     * reference the begin took and answer the caller here instead. */
+    bool ended = false;
+    if (pJob != NULL) {
+      SCH_LOCK(SCH_WRITE, &pJob->opStatus.lock);
+      ended = pJob->fetchEndDelivered;
+      SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+    }
+    if (pJob != NULL) {
+      (void)schReleaseJob(pJob->refId);
+    }
+    if (TSDB_CODE_SCH_IGNORE_ERROR == beginCode && ended && !pReq->syncReq && NULL != pReq->fetchFp) {
+      /* A prefetch was beginning while the consumer closed the already-finished result: the
+       * job stopped between the status and stop checks. Every row and the end marker have
+       * been delivered, so this request can only be answered with another end marker. Posting
+       * the internal "ignore" code instead would turn a successful query into a failure. */
+      SRetrieveTableRsp *pEnd = (SRetrieveTableRsp *)rpcMallocCont(sizeof(SRetrieveTableRsp));
+      if (pEnd != NULL) {
+        memset(pEnd, 0, sizeof(*pEnd));
+        pEnd->completed = 1;
+      }
+      pReq->fetchFp(pEnd, pReq->cbParam, pEnd != NULL ? TSDB_CODE_SUCCESS : TSDB_CODE_OUT_OF_MEMORY, 1);
+      SCH_RET(TSDB_CODE_SUCCESS);
+    }
+    schDirectPostJobRes(pReq, beginCode);
+    SCH_RET(beginCode);
+  }
+
+  if (pJob != NULL && !pReq->syncReq) {
+    /* From here to the send the job accepts no other fetch begin: the wait that is appended now
+     * is exactly the one the request that goes out below will answer, and it is tagged with the
+     * request identity the transport returns. */
+    schLockFetchBegin(pJob);
+    fetchBeginHeld = true;
+    int32_t appendCode = schAppendFetchWait(pJob, pReq);
+    if (appendCode != TSDB_CODE_SUCCESS) {
+      bool ended = false;
+      SCH_LOCK(SCH_WRITE, &pJob->opStatus.lock);
+      ended = pJob->fetchEndDelivered;
+      SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+      if (ended) {
+        /* The stream is over: every data answer precedes the end, so this request can only be
+         * answered with an end marker. Answering it here (rather than failing it) keeps the
+         * client's window draining without an error. */
+        SRetrieveTableRsp *pEnd = (SRetrieveTableRsp *)rpcMallocCont(sizeof(SRetrieveTableRsp));
+        if (pEnd != NULL) {
+          memset(pEnd, 0, sizeof(*pEnd));
+          pEnd->completed = 1;
+        }
+        if (pReq->fetchFp != NULL) {
+          pReq->fetchFp(pEnd, pReq->cbParam, pEnd != NULL ? TSDB_CODE_SUCCESS : TSDB_CODE_OUT_OF_MEMORY, 1);
+        }
+        code = TSDB_CODE_SUCCESS;
+        goto _return;
+      }
+      /* No wait was recorded, so the scheduler's response path will never answer this request.
+       * Answer it here instead of leaving the client waiting for a callback. */
+      code = appendCode;
+      schDirectPostJobRes(pReq, appendCode);
+      goto _return;
+    }
+  }
+
+  if (fetchBeginHeld) {
+    /*
+     * The wait is appended and the request is sent while fetchBeginLock is held. Do not route a
+     * failure through schSwitchJobStatus() here: its failure cleanup waits for the delivery
+     * token, while a response thread holding that token may be waiting for fetchBeginLock.
+     * Return the error to the common exit so schHandleOpEndEvent() runs the failure cleanup
+     * after fetchBeginLock is released.
+     */
+    int32_t fetchCode = schUpdateJobStatus(pJob, JOB_TASK_STATUS_FETCH);
+    if (TSDB_CODE_SUCCESS == fetchCode) {
+      fetchCode = schJobFetchRows(pJob);
+    }
+    if (TSDB_CODE_SUCCESS != fetchCode) {
+      code = fetchCode;
+      goto _return;
+    }
+  } else {
+    SCH_ERR_JRET(schSwitchJobStatus(pJob, JOB_TASK_STATUS_FETCH, pReq));
+  }
 
   // Enter the fetch stage only after the status switch succeeded. If the job
   // was killed or dropped the switch fails, and stamping the phase first would
@@ -101,6 +187,10 @@ int32_t schedulerFetchRows(int64_t jobId, SSchedulerReq *pReq) {
   schEnterFetchPhase(pJob);
 
 _return:
+
+  if (fetchBeginHeld) {
+    schUnlockFetchBegin(pJob);
+  }
   SCH_RET(schHandleOpEndEvent(pJob, SCH_OP_FETCH, pReq, code));
 }
 

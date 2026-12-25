@@ -35,6 +35,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 
 #include "gtest/gtest.h"
@@ -762,3 +763,378 @@ TEST_F(MetaCompactSwapTest, OpenDropsBackupAfterSwap) {
   EXPECT_TRUE(taosCheckExistFile(metaDir_));
   EXPECT_FALSE(taosCheckExistFile(backupDir_));
 }
+
+// ============================================================================
+// The hidden receive-time column owns the fixed col id TSDB_RECV_TIME_COL_ID (INT16_MAX - 1). Column and tag ids of a
+// normal table come from one counter (ncid) that only grows, so ADD COLUMN and ADD TAG must stop handing out ids
+// before that value. The table is created directly with a last column id close to the limit, so no ADD/DROP loop is
+// needed to burn ids.
+// ============================================================================
+namespace {
+
+class MetaRecvTimeColId : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    memset(&vnode_, 0, sizeof(vnode_));
+    vnode_.config.vgId = 1;
+    vnode_.config.szPage = 4096;
+    vnode_.config.szCache = 256;
+    vnode_.config.cacheLast = 0;
+    taosRemoveDir(kTestDir);
+    taosMkDir(kTestDir);
+    vnode_.path = (char*)kTestDir;
+    ASSERT_EQ(0, metaOpen(&vnode_, &pMeta_, 0));
+    ASSERT_NE(nullptr, pMeta_);
+    vnode_.pMeta = pMeta_;
+    ASSERT_EQ(0, metaBegin(pMeta_, META_BEGIN_HEAP_OS));
+  }
+
+  void TearDown() override {
+    metaClose(&pMeta_);
+    taosRemoveDir(kTestDir);
+  }
+
+  // ts(id 1), c1(id 2), c2(id lastColId): the next free id of the table is lastColId + 1
+  void createTable(const char* name, int64_t uid, col_id_t lastColId) {
+    SSchema cols[3] = {};
+    cols[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+    cols[0].colId = 1;
+    cols[0].bytes = 8;
+    tstrncpy(cols[0].name, "ts", TSDB_COL_NAME_LEN);
+    cols[1].type = TSDB_DATA_TYPE_INT;
+    cols[1].colId = 2;
+    cols[1].bytes = 4;
+    tstrncpy(cols[1].name, "c1", TSDB_COL_NAME_LEN);
+    cols[2].type = TSDB_DATA_TYPE_INT;
+    cols[2].colId = lastColId;
+    cols[2].bytes = 4;
+    tstrncpy(cols[2].name, "c2", TSDB_COL_NAME_LEN);
+
+    SVCreateTbReq req = {};
+    req.name = const_cast<char*>(name);
+    req.uid = uid;
+    req.type = TSDB_NORMAL_TABLE;
+    req.ntb.schemaRow.nCols = 3;
+    req.ntb.schemaRow.version = 1;
+    req.ntb.schemaRow.pSchema = cols;
+    ASSERT_EQ(0, metaCreateTable2(pMeta_, ++version_, &req, nullptr));
+  }
+
+  // ADD COLUMN / ADD TAG on a normal table; the response must be a real one, the alter path fills it
+  int32_t alter(const char* tb, int8_t action, const char* field) {
+    SVAlterTbReq req = {};
+    req.tbName = const_cast<char*>(tb);
+    req.action = action;
+    req.colName = const_cast<char*>(field);
+    req.type = TSDB_DATA_TYPE_INT;
+    req.bytes = 4;
+    req.recordRecvTime = -1;
+    STableMetaRsp rsp = {};
+    int32_t       code = metaAlterTable(pMeta_, ++version_, &req, &rsp);
+    tFreeSTableMetaRsp(&rsp);
+    return code;
+  }
+
+  int32_t addColumn(const char* tb, const char* name) { return alter(tb, TSDB_ALTER_TABLE_ADD_COLUMN, name); }
+  int32_t addTag(const char* tb, const char* name) { return alter(tb, TSDB_ALTER_TABLE_ADD_TAG, name); }
+
+  SVnode  vnode_;
+  SMeta*  pMeta_ = nullptr;
+  int64_t version_ = 100;
+};
+
+}  // namespace
+
+// the last id below the hidden column id is still handed out, then the table is full for columns and tags alike
+TEST_F(MetaRecvTimeColId, LastIdBelowRecvTimeColIdIsAcceptedThenRejected) {
+  createTable("nt_col", 800001, TSDB_RECV_TIME_COL_ID - 2);  // next id: TSDB_RECV_TIME_COL_ID - 1
+  ASSERT_EQ(0, addColumn("nt_col", "c3"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addColumn("nt_col", "c4"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addTag("nt_col", "t1"));
+
+  createTable("nt_tag", 800002, TSDB_RECV_TIME_COL_ID - 2);
+  ASSERT_EQ(0, addTag("nt_tag", "t1"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addTag("nt_tag", "t2"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addColumn("nt_tag", "c3"));
+}
+
+// a table whose counter already sits on the hidden column id never hands it out
+TEST_F(MetaRecvTimeColId, IdEqualToRecvTimeColIdIsRejected) {
+  createTable("nt_full", 800003, TSDB_RECV_TIME_COL_ID - 1);  // next id: TSDB_RECV_TIME_COL_ID
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addColumn("nt_full", "c3"));
+  EXPECT_EQ(TSDB_CODE_VND_EXCEED_MAX_COL_ID, addTag("nt_full", "t1"));
+}
+
+namespace {
+
+// Exercise admission against real metadata, and decode the exact payload that
+// will enter WAL. The clock is fixed only while preprocessing a request.
+class BoundStreamOutputTest : public ::testing::Test {
+ protected:
+  SVnode vnode_ = {};
+  SMeta* meta_ = nullptr;
+  STSchema* schema_ = nullptr;
+  SRpcMsg msg_ = {};
+  const int64_t uid_ = 700002;
+  static int32_t clock(int, struct timespec* ts) {
+    ts->tv_sec = 1800000000;
+    ts->tv_nsec = 750001;
+    return 0;
+  }
+  void SetUp() override {
+    vnode_.config.vgId = 1;
+    vnode_.config.szPage = 4096;
+    vnode_.config.szCache = 256;
+    vnode_.config.syncCfg.replicaNum = 1;
+    vnode_.config.syncCfg.totalReplicaNum = 1;
+    vnode_.config.tsdbCfg.keep2 = 1440;
+    vnode_.path = const_cast<char*>(kTestDir);
+    taosRemoveDir(kTestDir);
+    ASSERT_EQ(0, taosMkDir(kTestDir));
+    ASSERT_EQ(0, metaOpen(&vnode_, &meta_, 0));
+    vnode_.pMeta = meta_;
+    ASSERT_EQ(0, metaBegin(meta_, META_BEGIN_HEAP_OS));
+    SVCreateStbReq stb = {};
+    buildStbReq(&stb, 2, 1, 0);
+    ASSERT_EQ(0, metaCreateSuperTable(meta_, 100, &stb));
+    schema_ = tBuildTSchema(stb.schemaRow.pSchema, 2, 1);
+    freeStbReq(&stb);
+    ASSERT_NE(nullptr, schema_);
+    STagVal tagVal = {};
+    tagVal.cid = 100;
+    tagVal.type = TSDB_DATA_TYPE_INT;
+    SArray tags = {};
+    tags.pData = &tagVal;
+    tags.size = tags.capacity = 1;
+    tags.elemSize = sizeof(tagVal);
+    STag* tag = nullptr;
+    ASSERT_EQ(0, tTagNew(&tags, 1, false, &tag));
+    SVCreateTbReq child = {};
+    child.name = const_cast<char*>("bound_output");
+    child.type = TSDB_CHILD_TABLE;
+    child.uid = uid_;
+    child.ctb.suid = kSuid;
+    child.ctb.stbName = const_cast<char*>(kStbName);
+    child.ctb.pTag = reinterpret_cast<uint8_t*>(tag);
+    child.ctb.tagNum = 1;
+    int32_t code = metaCreateTable2(meta_, 101, &child, nullptr);
+    tTagFree(tag);
+    ASSERT_EQ(0, code);
+  }
+  void TearDown() override {
+    rpcFreeCont(msg_.pCont);
+    taosMemoryFree(schema_);
+    metaClose(&meta_);
+    taosRemoveDir(kTestDir);
+  }
+  int64_t cutoff(int8_t precision = 0) {
+    int64_t fraction = precision == TSDB_TIME_PRECISION_MICRO ? 750 :
+                       (precision == TSDB_TIME_PRECISION_NANO ? 750001 : 0);
+    return INT64_C(1800000000000) * (tsTickPerMin[precision] / 60000) + fraction -
+           tsTickPerMin[precision] * vnode_.config.tsdbCfg.keep2;
+  }
+  void request(std::initializer_list<int64_t> timestamps, int8_t precision = 0,
+               bool tolerant = true, int64_t uid = 700002, int64_t suid = kSuid,
+               int32_t sver = 1) {
+    rpcFreeCont(msg_.pCont);
+    msg_ = {};
+    SSubmitTbData data = {};
+    data.flags = SUBMIT_REQ_SCHEMA_RES;
+    data.uid = uid;
+    data.suid = suid;
+    data.sver = sver;
+    data.aRowP = taosArrayInit(timestamps.size(), sizeof(SRow*));
+    ASSERT_NE(nullptr, data.aRowP);
+    for (int64_t ts : timestamps) {
+      SValue timestamp = {};
+      timestamp.type = TSDB_DATA_TYPE_TIMESTAMP;
+      VALUE_SET_TRIVIAL_DATUM(&timestamp, ts);
+      SColVal columns[2] = {};
+      columns[0].cid = 1;
+      columns[0].flag = CV_FLAG_VALUE;
+      columns[0].value = timestamp;
+      columns[1].cid = 2;
+      columns[1].flag = CV_FLAG_NULL;
+      columns[1].value.type = TSDB_DATA_TYPE_INT;
+      SArray values = {};
+      values.pData = columns;
+      values.size = values.capacity = 2;
+      values.elemSize = sizeof(SColVal);
+      SRow* row = nullptr;
+      SRowBuildScanInfo scan = {};
+      ASSERT_EQ(0, tRowBuild(&values, schema_, &row, &scan));
+      ASSERT_NE(nullptr, taosArrayPush(data.aRowP, &row));
+    }
+    SSubmitReq2 req = {};
+    req.aSubmitTbData = taosArrayInit(1, sizeof(data));
+    ASSERT_NE(nullptr, taosArrayPush(req.aSubmitTbData, &data));
+    int32_t len = 0;
+    int32_t code = 0;
+    tEncodeSize(tEncodeSubmitReq, &req, len, code);
+    ASSERT_EQ(0, code);
+    msg_.contLen = sizeof(SSubmitReq2Msg) + len;
+    msg_.pCont = rpcMallocCont(msg_.contLen);
+    ASSERT_NE(nullptr, msg_.pCont);
+    msg_.msgType = TDMT_VND_SUBMIT;
+    auto* wire = static_cast<SSubmitReq2Msg*>(msg_.pCont);
+    wire->header.vgId = 1;
+    wire->header.contLen = msg_.contLen;
+    wire->version = htobe64(tolerant ? STREAM_BOUND_OUTPUT_SUBMIT_VERSION + precision : 1);
+    SEncoder encoder = {};
+    tEncoderInit(&encoder, reinterpret_cast<uint8_t*>(wire->data), len);
+    ASSERT_EQ(0, tEncodeSubmitReq(&encoder, &req));
+    tEncoderClear(&encoder);
+    tDestroySubmitReq(&req, TSDB_MSG_FLG_ENCODE);
+  }
+  int32_t admit() {
+    Stub stub;
+    stub.set(taosClockGetTime, clock);
+    return vnodePreProcessWriteMsg(&vnode_, &msg_);
+  }
+  void expectRows(std::initializer_list<int64_t> expected) {
+    auto* wire = static_cast<SSubmitReq2Msg*>(msg_.pCont);
+    EXPECT_EQ(1, be64toh(wire->version));
+    EXPECT_EQ(msg_.contLen, wire->header.contLen);
+    SDecoder decoder = {};
+    tDecoderInit(&decoder, reinterpret_cast<uint8_t*>(wire->data), msg_.contLen - sizeof(*wire));
+    SSubmitReq2 req = {};
+    ASSERT_EQ(0, tDecodeSubmitReq(&decoder, &req, nullptr));
+    EXPECT_EQ(expected.size() == 0 ? 0u : 1u, taosArrayGetSize(req.aSubmitTbData));
+    if (expected.size() > 0 && taosArrayGetSize(req.aSubmitTbData) == 1) {
+      auto* data = static_cast<SSubmitTbData*>(taosArrayGet(req.aSubmitTbData, 0));
+      EXPECT_EQ(expected.size(), taosArrayGetSize(data->aRowP));
+      EXPECT_EQ(uid_, data->uid);
+      EXPECT_EQ(kSuid, data->suid);
+      EXPECT_EQ(SUBMIT_REQ_SCHEMA_RES, data->flags);
+      size_t i = 0;
+      for (int64_t ts : expected) {
+        ASSERT_LT(i, taosArrayGetSize(data->aRowP));
+        auto* row = static_cast<SRow*>(taosArrayGetP(data->aRowP, i++));
+        EXPECT_EQ(ts, taosGetInt64Aligned(&row->ts));
+      }
+    }
+    tDestroySubmitReq(&req, TSDB_MSG_FLG_DECODE);
+    tDecoderClear(&decoder);
+  }
+};
+
+TEST_F(BoundStreamOutputTest, KeepsExactBoundaryInEveryPrecision) {
+  for (int8_t precision = 0; precision <= 2; ++precision) {
+    vnode_.config.tsdbCfg.precision = precision;
+    int64_t c = cutoff(precision);
+    request({c - 1, c, c + 1}, precision);
+    ASSERT_EQ(0, admit());
+    expectRows({c, c + 1});
+    // A second pass (or WAL replay) cannot activate filtering again.
+    ASSERT_EQ(0, admit());
+    expectRows({c, c + 1});
+  }
+}
+
+TEST_F(BoundStreamOutputTest, SubMillisecondBoundaryFiltersEveryExpiredRow) {
+  for (int8_t precision : {TSDB_TIME_PRECISION_MICRO, TSDB_TIME_PRECISION_NANO}) {
+    vnode_.config.tsdbCfg.precision = precision;
+    int64_t ticksPerMs = tsTickPerMin[precision] / 60000;
+    int64_t rounded = cutoff(precision) / ticksPerMs * ticksPerMs;
+    int64_t expired = rounded + ticksPerMs / 2;
+    int64_t valid = rounded + ticksPerMs * 1000;
+    request({rounded - 1, expired, valid}, precision);
+    ASSERT_EQ(0, admit());
+    expectRows({valid});
+    // The first row alone must trigger filtering within the same millisecond.
+    request({expired, valid}, precision);
+    ASSERT_EQ(0, admit());
+    expectRows({valid});
+  }
+}
+
+TEST_F(BoundStreamOutputTest, ValidBatchDoesNotDecodeRowsOrReadMetadataForFiltering) {
+  request({cutoff(), cutoff() + 1});
+  static int32_t reads;
+  static int32_t decodes;
+  reads = decodes = 0;
+  {
+    Stub stub;
+    stub.set(metaReaderGetTableEntryByUid, +[](SMetaReader*, tb_uid_t) -> int32_t {
+      ++reads;
+      return TSDB_CODE_TDB_TABLE_NOT_EXIST;
+    });
+    stub.set(tDecodeSubmitReq, +[](SDecoder*, SSubmitReq2*, SArray*) -> int32_t {
+      ++decodes;
+      return TSDB_CODE_INVALID_MSG;
+    });
+    ASSERT_EQ(0, admit());
+    EXPECT_EQ(0, reads);
+    EXPECT_EQ(0, decodes);
+  }
+  expectRows({cutoff(), cutoff() + 1});
+}
+
+TEST_F(BoundStreamOutputTest, AllExpiredBecomesEmptyOrdinarySubmit) {
+  request({cutoff() - 2, cutoff() - 1});
+  ASSERT_EQ(0, admit());
+  expectRows({});
+  SMetaInfo info = {};
+  ASSERT_EQ(0, metaGetInfo(meta_, uid_, &info, nullptr));
+  EXPECT_EQ(kSuid, info.suid);
+}
+
+TEST_F(BoundStreamOutputTest, NormalSubmitStillRejectsExpiredRows) {
+  request({cutoff() - 1, cutoff()}, 0, false);
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+}
+
+TEST_F(BoundStreamOutputTest, TopologyAndPrecisionMismatchDisableFiltering) {
+  vnode_.config.syncCfg.replicaNum = 3;
+  request({cutoff() - 1});
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+  vnode_.config.syncCfg.replicaNum = 1;
+  vnode_.config.syncCfg.totalReplicaNum = 2;
+  request({cutoff() - 1});
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+  vnode_.config.syncCfg.totalReplicaNum = 1;
+  request({cutoff() - 1}, 1);
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+}
+
+TEST_F(BoundStreamOutputTest, MissingUidWrongParentAndStaleSchemaAreNotDiscarded) {
+  request({cutoff() - 1}, 0, true, uid_ + 1);
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+  request({cutoff() - 1}, 0, true, uid_, kSuid + 1);
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+  request({cutoff() - 1}, 0, true, uid_, kSuid, 2);
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+  request({cutoff() - 1}, 0, true, uid_, 0);
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+}
+
+TEST_F(BoundStreamOutputTest, FutureAndDuplicateKeysStillFailBeforeFiltering) {
+  request({cutoff() - 1, INT64_MAX});
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+  request({cutoff() - 1, cutoff() - 1});
+  EXPECT_NE(0, admit());
+  request({cutoff() + 1, cutoff() - 1});
+  EXPECT_NE(0, admit());
+}
+
+TEST_F(BoundStreamOutputTest, UsesCurrentLocalKeepForEachRequest) {
+  int64_t c = cutoff();
+  vnode_.config.tsdbCfg.keep2 = 2880;
+  request({c - 1, c});
+  ASSERT_EQ(0, admit());
+  expectRows({c - 1, c});
+  vnode_.config.tsdbCfg.keep2 = 720;
+  request({c - 1, c});
+  ASSERT_EQ(0, admit());
+  expectRows({});
+}
+
+TEST_F(BoundStreamOutputTest, PendingMetadataTransactionDisablesFiltering) {
+  ASSERT_EQ(0, metaTxnIdxUpsert(meta_, uid_, 42, META_TXN_PRE_DROP, -1));
+  // The transaction manager owns this counter; this fixture only opens meta.
+  atomic_store_32(&vnode_.txnPendingCount, 1);
+  request({cutoff() - 1});
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, admit());
+}
+
+}  // namespace

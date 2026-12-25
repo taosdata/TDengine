@@ -45,6 +45,7 @@
 #include "thash.h"
 #include "tref.h"
 #include "trpc.h"
+#include "ttime.h"
 #include "ttypes.h"
 
 typedef int (*__optSysFilter)(void* a, void* b, int16_t dtype);
@@ -393,11 +394,15 @@ static int32_t sysTxnAlignColRef(SSysTableScanInfo* pInfo, int64_t suid, const S
 
 // Batch meta txn: column count of a super table as the txn sees it (ins_tables.columns of its child tables).
 static int32_t sysTxnStbNumOfCols(const SSysTableScanInfo* pInfo, const SMetaEntry* pStb) {
+  const SSchemaWrapper* pRow = &pStb->stbEntry.schemaRow;
   if (pInfo->pTxnStb != NULL) {
     STxnStbSchema* pTxn = taosHashGet(pInfo->pTxnStb, &pStb->uid, sizeof(int64_t));
-    if (pTxn != NULL) return pTxn->schemaRow.nCols;
+    if (pTxn != NULL) pRow = &pTxn->schemaRow;
   }
-  return pStb->stbEntry.schemaRow.nCols;
+  // the hidden RECORD_RECV_TIME column is internal and always last: report the user column count only
+  int32_t n = pRow->nCols;
+  if (pRow->pSchema != NULL && HAS_RECV_TIME_COL(pRow->pSchema, n)) n--;
+  return n;
 }
 
 #define SYS_BRIEF_BASE       0x1
@@ -440,13 +445,12 @@ static int32_t sysStbBriefFill(SSysTableScanInfo* pInfo, uint32_t need, const SM
   b->flags = pStb->flags;
   b->securityLevel = pStb->stbEntry.securityLevel;
   b->ownerId = pStb->stbEntry.ownerId;
-  b->nCols = pStb->stbEntry.schemaRow.nCols;
+  b->nCols = sysTxnStbNumOfCols(pInfo, pStb);
 
   if ((need & SYS_BRIEF_ROW_SCHEMA) != 0) {
     SSchemaWrapper* pRow = (SSchemaWrapper*)&pStb->stbEntry.schemaRow;
     SExtSchema*     pExt = pStb->pExtSchemas;
     sysTxnOverrideStbCols(pInfo, pStb->uid, &pRow, &pExt);
-    b->nCols = pRow->nCols;
     b->pRowSchema = tCloneSSchemaWrapper(pRow);
     if (pRow->pSchema != NULL && b->pRowSchema == NULL) {
       taosMemoryFree(b);
@@ -5525,6 +5529,14 @@ static int32_t sysTableUserTagsFillNtbTags(const SSysTableScanInfo* pInfo, const
                                   dataBlock, reqId, pTaskInfo);
 }
 
+// Number of columns a user can see: the hidden RECORD_RECV_TIME column is internal and always last.
+static int32_t sysTableVisibleNumOfCols(const SSchemaWrapper* pSchema) {
+  if (pSchema == NULL) return 0;
+  int32_t n = pSchema->nCols;
+  if (pSchema->pSchema != NULL && HAS_RECV_TIME_COL(pSchema->pSchema, n)) n--;
+  return n;
+}
+
 static int32_t sysTableUserColsFillOneTableCols(const SSysTableScanInfo* pInfo, const char* dbname, int32_t* pNumOfRows,
                                                 const SSDataBlock* dataBlock, char* tName, SSchemaWrapper* schemaRow,
                                                 SExtSchema* extSchemaRow, char* tableType, SColRefWrapper* colRef,
@@ -5539,6 +5551,10 @@ static int32_t sysTableUserColsFillOneTableCols(const SSysTableScanInfo* pInfo, 
   int32_t colSourceColId = sysCondColId(&pInfo->cond, "col_source");
   bool    needColSource = !(colSourceColId > 0 && !sysScanNeedCol(pInfo, colSourceColId));
   int32_t numOfCols = schemaRow->nCols;
+  // the hidden RECORD_RECV_TIME column is internal and always last: never list it in ins_columns
+  if (HAS_RECV_TIME_COL(schemaRow->pSchema, numOfCols)) {
+    numOfCols--;
+  }
   for (int32_t i = 0; i < numOfCols; ++i) {
     if (!sysColKeep(pInfo, &schemaRow->pSchema[i], extSchemaRow ? extSchemaRow[i].typeMod : 0, true)) continue;
     // A virtual child's persisted bindings can be shorter than the super table schema (never read past them).
@@ -6436,11 +6452,12 @@ static int32_t vtbRefCreateSchemaCache(ETableType type, SMetaReader* pReader, SV
   SSchema* pSrcTagSchemas = NULL;
 
   if (type == TSDB_NORMAL_TABLE || type == TSDB_VIRTUAL_NORMAL_TABLE) {
-    numOfCols = pReader->me.ntbEntry.schemaRow.nCols;
+    // the hidden RECORD_RECV_TIME column is internal: a virtual table must not be able to reference it
+    numOfCols = sysTableVisibleNumOfCols(&pReader->me.ntbEntry.schemaRow);
     pSrcSchemas = pReader->me.ntbEntry.schemaRow.pSchema;
     pCache->hasTagSchema = false;
   } else if (type == TSDB_CHILD_TABLE || type == TSDB_SUPER_TABLE || type == TSDB_VIRTUAL_CHILD_TABLE) {
-    numOfCols = pReader->me.stbEntry.schemaRow.nCols;
+    numOfCols = sysTableVisibleNumOfCols(&pReader->me.stbEntry.schemaRow);
     numOfTags = pReader->me.stbEntry.schemaTag.nCols;
     pSrcSchemas = pReader->me.stbEntry.schemaRow.pSchema;
     pSrcTagSchemas = pReader->me.stbEntry.schemaTag.pSchema;
@@ -7760,8 +7777,10 @@ static int32_t vtbRefValidateExternal(const SSysTableScanInfo *pInfo, SExecTaskI
         NULL, pInfo->charsetCxt, NULL, 0, &timeIndex, &binding);
     if (code == TSDB_CODE_SUCCESS && timeIndex >= 0) {
       int8_t precision = pTaskInfo->storageAPI.metaFn.getVnodePrecision(pInfo->readHandle.vnode);
-      if (extTimestampTypePrecision(sourceType, metadata->pCols[timeIndex].extTypeName,
-                                    metadata->tsPrecision) > precision) {
+      const SExtColumnDef* axis = &metadata->pCols[timeIndex];
+      int8_t src = extTimestampTypePrecision(sourceType, axis->extTypeName,
+                                             metadata->tsPrecision);
+      if (!isTimePrecisionCompatible(src, precision, TS_PRECISION_NO_LOSS)) {
         code = TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE;
       }
     }
@@ -8601,7 +8620,8 @@ static int32_t doSetUserTableMetaInfoFromEntry(SSysTableScanInfo* pInfo, SStoreM
     pColInfoData = taosArrayGet(p->pDataBlock, 3);
     QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
 
-    code = colDataSetVal(pColInfoData, rowIndex, (char*)&pMReader->me.ntbEntry.schemaRow.nCols, false);
+    code = colDataSetVal(pColInfoData, rowIndex,
+                         (char*)&(int32_t){sysTableVisibleNumOfCols(&pMReader->me.ntbEntry.schemaRow)}, false);
     QUERY_CHECK_CODE(code, lino, _end);
 
     // super table name
@@ -8650,7 +8670,8 @@ static int32_t doSetUserTableMetaInfoFromEntry(SSysTableScanInfo* pInfo, SStoreM
     pColInfoData = taosArrayGet(p->pDataBlock, 3);
     QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
 
-    code = colDataSetVal(pColInfoData, rowIndex, (char*)&pMReader->me.ntbEntry.schemaRow.nCols, false);
+    code = colDataSetVal(pColInfoData, rowIndex,
+                         (char*)&(int32_t){sysTableVisibleNumOfCols(&pMReader->me.ntbEntry.schemaRow)}, false);
     QUERY_CHECK_CODE(code, lino, _end);
 
     // super table name
@@ -9584,7 +9605,8 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
       // number of columns
       pColInfoData = taosArrayGet(p->pDataBlock, 3);
       QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-      code = colDataSetVal(pColInfoData, numOfRows, (char*)&pInfo->pCur->mr.me.ntbEntry.schemaRow.nCols, false);
+      code = colDataSetVal(pColInfoData, numOfRows,
+                           (char*)&(int32_t){sysTableVisibleNumOfCols(&pInfo->pCur->mr.me.ntbEntry.schemaRow)}, false);
       QUERY_CHECK_CODE(code, lino, _end);
 
       // super table name
@@ -9632,7 +9654,8 @@ static SSDataBlock* sysTableBuildUserTables(SOperatorInfo* pOperator) {
       // number of columns
       pColInfoData = taosArrayGet(p->pDataBlock, 3);
       QUERY_CHECK_NULL(pColInfoData, code, lino, _end, terrno);
-      code = colDataSetVal(pColInfoData, numOfRows, (char*)&pInfo->pCur->mr.me.ntbEntry.schemaRow.nCols, false);
+      code = colDataSetVal(pColInfoData, numOfRows,
+                           (char*)&(int32_t){sysTableVisibleNumOfCols(&pInfo->pCur->mr.me.ntbEntry.schemaRow)}, false);
       QUERY_CHECK_CODE(code, lino, _end);
 
       // super table name
@@ -11728,6 +11751,9 @@ int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNo
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorResetStateFn(pOperator, resetSysTableScanOperState);
 
+  // The system table scan refills pRes in place, so a handed-off block needs a replacement.
+  optrRegisterResField(pOperator, &pInfo->pRes);
+
   *pOptrInfo = pOperator;
   return code;
 
@@ -12275,7 +12301,7 @@ static int32_t doGetTableRowSize(SReadHandle* pHandle, uint64_t uid, int32_t* ro
   }
 
   if (mr.me.type == TSDB_SUPER_TABLE) {
-    int32_t numOfCols = mr.me.stbEntry.schemaRow.nCols;
+    int32_t numOfCols = sysTableVisibleNumOfCols(&mr.me.stbEntry.schemaRow);
     for (int32_t i = 0; i < numOfCols; ++i) {
       (*rowLen) += mr.me.stbEntry.schemaRow.pSchema[i].bytes;
     }
@@ -12289,13 +12315,13 @@ static int32_t doGetTableRowSize(SReadHandle* pHandle, uint64_t uid, int32_t* ro
       return terrno;
     }
 
-    int32_t numOfCols = mr.me.stbEntry.schemaRow.nCols;
+    int32_t numOfCols = sysTableVisibleNumOfCols(&mr.me.stbEntry.schemaRow);
 
     for (int32_t i = 0; i < numOfCols; ++i) {
       (*rowLen) += mr.me.stbEntry.schemaRow.pSchema[i].bytes;
     }
   } else if (mr.me.type == TSDB_NORMAL_TABLE) {
-    int32_t numOfCols = mr.me.ntbEntry.schemaRow.nCols;
+    int32_t numOfCols = sysTableVisibleNumOfCols(&mr.me.ntbEntry.schemaRow);
     for (int32_t i = 0; i < numOfCols; ++i) {
       (*rowLen) += mr.me.ntbEntry.schemaRow.pSchema[i].bytes;
     }
@@ -12463,6 +12489,9 @@ int32_t createDataBlockInfoScanOperator(SReadHandle* readHandle, SBlockDistScanP
                   OP_NOT_OPENED, pInfo, pTaskInfo);
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, doBlockInfoScanNext, NULL, destroyBlockDistScanOperatorInfo,
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
+  // This operator produces exactly one block and then completes, so after a handoff the field is
+  // simply cleared: destroying it at teardown would free memory the consumer owns.
+  optrRegisterDetachField(pOperator, &pInfo->pResBlock);
   *pOptrInfo = pOperator;
   return code;
 

@@ -360,7 +360,7 @@ class ParserTestBaseImpl {
   }
 
   void doCalculateConstant(SParseContext* pCxt, SQuery* pQuery) {
-    DO_WITH_THROW(calculateConstant, pCxt, pQuery);
+    DO_WITH_THROW(calculateConstant, pCxt, pQuery, nullptr);
     checkQuery(pQuery, PARSER_STAGE_CALC_CONST);
     lastExecMode_ = pQuery->execMode;
     res_.calcConstAst_ = toString(pQuery->pRoot);
@@ -390,6 +390,9 @@ class ParserTestBaseImpl {
   void doParseInsertSql(SParseContext* pCxt, SQuery** pQuery, SCatalogReq* pCatalogReq, const SMetaData* pMetaData) {
     DO_WITH_THROW(parseInsertSql, pCxt, pQuery, pCatalogReq, pMetaData);
     ASSERT_NE(*pQuery, nullptr);
+    if ((*pQuery)->execStage == QUERY_EXEC_STAGE_SCHEDULE) {
+      checkQuery(*pQuery, PARSER_STAGE_TRANSLATE);
+    }
     res_.parsedAst_ = toString((*pQuery)->pRoot);
   }
 

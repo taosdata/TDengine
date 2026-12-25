@@ -177,6 +177,7 @@ class TestExternalWindowMultiGroup:
 
         History:
             - 2026-10-10 OpenAI Added runtime JOIN filter result regression
+            - 2026-11-20 Joey Sima Compare timestamps in the SQL session's time zone.
         """
         tdStream.dropAllStreamsAndDbs()
         try:
@@ -194,8 +195,9 @@ class TestExternalWindowMultiGroup:
                 f"curr_soc,prev_soc,diff_soc,flag from {db}.result order by tbname,ts"
             )
             tables = [(f"soc_m{group}",) for group in range(4)]
+            start = self._query_rows("select cast('2025-01-01 00:00:00' as timestamp)")[0][0]
             expected = [
-                (f"soc_m{group}", datetime.datetime(2025, 1, 1, 0, 0, second),
+                (f"soc_m{group}", start + datetime.timedelta(seconds=second),
                  f"order{group}", second, 10.0, 5.0 if group < 2 else 0.25,
                  20 + second, 19 + second, 1, 0 if group < 2 else 1)
                 for group in range(3) for second in (1, 2)
@@ -213,7 +215,7 @@ class TestExternalWindowMultiGroup:
             ])
             self._write_customer_soc_rows(3, 2, 4)
             expected += [
-                (f"soc_m{group}", datetime.datetime(2025, 1, 1, 0, 0, second),
+                (f"soc_m{group}", start + datetime.timedelta(seconds=second),
                  f"order{group}", second, 10.0, 0.5 if group < 2 else 9.0,
                  20 + second, 19 + second, 1, 1 if group < 2 else 0)
                 for group in range(3) for second in (3, 4)

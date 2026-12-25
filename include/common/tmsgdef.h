@@ -410,6 +410,8 @@
   TD_DEF_MSG_TYPE(TDMT_VND_BACKUP_SNAP, "vnode-backup-snap", SBackupVnodeSnapReq, SBackupVnodeSnapRsp)
   // vnode leader write queue: establish a committed boundary
   TD_DEF_MSG_TYPE(TDMT_VND_SYNC_COMMIT, "vnode-sync-commit", SVnodeSyncCommitReq, NULL)
+  // stream-notification object persistence (strict create/drop of result child table)
+  TD_DEF_MSG_TYPE(TDMT_VND_STREAM_NOTIFY_OBJECT, "vnode-stream-notify-object", SStreamNotifyObjectReq, SStreamNotifyObjectRsp)
   TD_CLOSE_MSG_SEG(TDMT_VND_MSG)
 
   TD_NEW_MSG_SEG(TDMT_SCH_MSG)  // 3<<8
@@ -586,6 +588,12 @@
   TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF, "mnode-stream-handoff", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF_UNDO, "mnode-stream-handoff-undo", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_VERIFY_RELOAD_PROBE, "verify-reload-probe", NULL, NULL)
+  // Notification persistence needs its own create-stream type so that a peer which does not know
+  // the feature can never interpret a persistence request as a plain stream creation.
+  // Keep it after VERIFY_RELOAD_PROBE: message numbers are persisted in mnode transaction records, so
+  // it must not shift the types already released in 3.4.4.x.
+  TD_DEF_MSG_TYPE(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, "create-stream-notify-persist", SCMCreateStreamReq,
+                  SCMCreateStreamRsp)
   TD_CLOSE_MSG_SEG(TDMT_MND_EXT_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_XNODE_MSG)  //10 << 8

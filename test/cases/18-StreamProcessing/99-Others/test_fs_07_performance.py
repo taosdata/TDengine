@@ -42,7 +42,7 @@ class TestFsPerformance(FederatedQueryTestMixin):
         cls.env.ensure_env()
         ensure_snode()
         tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'ms'")
+        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'us'")
 
     @classmethod
     def teardown_class(cls):
@@ -79,7 +79,7 @@ class TestFsPerformance(FederatedQueryTestMixin):
             f"CREATE STREAM {stream} COUNT_WINDOW({self.WINDOW_ROWS}) "
             f"FROM {source}.{remote_db}.src_t "
             f"INTO {self.DB}.{sink} AS "
-            "SELECT cast(first(ts)/1000 as timestamp) AS ts, "
+            "SELECT first(ts) AS ts, "
             "COUNT(*) AS cnt, AVG(val) AS avg_val FROM %%trows"
         )
         tdLog.info(f"create performance stream SQL: {sql}")

@@ -26,6 +26,12 @@ target_link_libraries(
     runUdf
     PRIVATE os util common nodes function
 )
+
+# Synthesized partial blocks for the BIT_AND/BIT_OR/BIT_XOR merge stage; the SQL suite cannot
+# produce equal-length violations at merge time.
+add_executable(bitsAggTest bitsAggTest.c)
+target_link_libraries(bitsAggTest PRIVATE os util common nodes function)
+add_test(NAME bitsAggTest COMMAND bitsAggTest)
 if(NOT TD_DARWIN)
     set(CMAKE_CXX_STANDARD 11)
     add_executable(functionMgtTest functionMgtTest.cpp)
@@ -94,7 +100,7 @@ target_link_libraries(udf2_dup PUBLIC os)
 # test_udf_c_examples.py; the sources are inlined into the developer guide,
 # so they must keep working)
 set(_UDF_EXAMPLES_DIR "${TD_SOURCE_DIR}/docs/examples/udf")
-add_library(bitand STATIC MODULE "${_UDF_EXAMPLES_DIR}/bit_and.c")
+add_library(bitand STATIC MODULE "${_UDF_EXAMPLES_DIR}/bitand.c")
 target_link_libraries(bitand PUBLIC os util)
 
 add_library(l2norm STATIC MODULE "${_UDF_EXAMPLES_DIR}/l2norm.c")

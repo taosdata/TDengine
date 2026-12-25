@@ -1,59 +1,59 @@
 
 taos> drop database if exists duplicate_correlated_positions;
-Drop OK, 0 row(s) affected
+Drop OK, 0 row(s) affected 
 
 taos> create database duplicate_correlated_positions vgroups 2 keep 36500;
-Create OK, 0 row(s) affected
+Create OK, 0 row(s) affected 
 
 taos> use duplicate_correlated_positions;
 Database changed.
 
 taos> create table matrix_readings (ts timestamp, k int, v int, d double);
-Create OK, 0 row(s) affected
+Create OK, 0 row(s) affected 
 
 taos> create table matrix_history (ts timestamp, k int, v int);
-Create OK, 0 row(s) affected
+Create OK, 0 row(s) affected 
 
 taos> create table matrix_other (ts timestamp, k int, v int);
-Create OK, 0 row(s) affected
+Create OK, 0 row(s) affected 
 
 taos> insert into matrix_readings values (1760000000000, 1, 10, 10);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> insert into matrix_readings values (1760000001000, 2, 20, 20);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> insert into matrix_readings values (1760000002000, 3, 30, 30);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> insert into matrix_readings values (1760000003000, 2, null, null);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> insert into matrix_readings values (1760000004000, null, 40, 40);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> insert into matrix_history values (1760000000000, 1, 5);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> insert into matrix_history values (1760000001000, 1, 15);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> insert into matrix_history values (1760000002000, 2, 20);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> insert into matrix_history values (1760000003000, 3, null);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> insert into matrix_other values (1760000000000, 1, 100);
-Insert OK, 1 row(s) affected
+Insert OK, 1 row(s) affected 
 
 taos> select (select max(h.v) from matrix_history h where h.k = r.k), (select max(h.v) from matrix_history h where h.k = r.k) from matrix_readings r order by r.ts;
  (select max(h.v) from matrix_history h where h.k = r.k) | (select max(h.v) from matrix_history h where h.k = r.k) |
 ====================================================================================================================
                                                       15 |                                                      15 |
                                                       20 |                                                      20 |
- NULL                                                    | NULL                                                    |
                                                       20 |                                                      20 |
+ NULL                                                    | NULL                                                    |
  NULL                                                    | NULL                                                    |
 
 taos> explain select /*+ NO_DECORRELATE() */ (select max(h.v) from matrix_history h where h.k = r.k), (select max(h.v) from matrix_history h where h.k = r.k) from matrix_readings r order by r.ts\G;
@@ -86,35 +86,39 @@ taos> explain analyze select /*+ NO_DECORRELATE() */ (select max(h.v) from matri
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=5 columns=2 width=8 input_order=asc)
 *************************** 2.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 0, stage: Projection, type: INT)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:          Param 0: scope 1, block 0, slot 1
+QUERY_PLAN:       Correlated Scalar Subquery (template: 0, stage: Projection, type: INT)
 *************************** 4.row ***************************
-QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: ms
-*************************** 5.row ***************************
-QUERY_PLAN:          Subquery Plan
-*************************** 6.row ***************************
-QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
-*************************** 7.row ***************************
-QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
-*************************** 8.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
-*************************** 9.row ***************************
 QUERY_PLAN:          Param 0: scope 1, block 0, slot 1
-*************************** 10.row ***************************
-QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: ms
-*************************** 11.row ***************************
+*************************** 5.row ***************************
+QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: 17.146 ms
+*************************** 6.row ***************************
 QUERY_PLAN:          Subquery Plan
-*************************** 12.row ***************************
+*************************** 7.row ***************************
 QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
-*************************** 13.row ***************************
+*************************** 8.row ***************************
 QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+*************************** 9.row ***************************
+QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
+*************************** 10.row ***************************
+QUERY_PLAN:          Param 0: scope 1, block 0, slot 1
+*************************** 11.row ***************************
+QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: 14.880 ms
+*************************** 12.row ***************************
+QUERY_PLAN:          Subquery Plan
+*************************** 13.row ***************************
+QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 14.row ***************************
-QUERY_PLAN:    -> Table Scan on matrix_readings ( rows=5 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 15.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:    -> Table Scan on matrix_readings ( rows=5 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:          Block Handoff: handoff=copy:0
+*************************** 17.row ***************************
+QUERY_PLAN: 
+*************************** 18.row ***************************
+QUERY_PLAN: 
 
 taos> select r.v, (select max(h.v) from matrix_history h where h.k = r.k) from matrix_readings r where r.v <= (select max(h.v) from matrix_history h where h.k = r.k) order by r.ts;
       v      | (select max(h.v) from matrix_history h where h.k = r.k) |
@@ -152,35 +156,39 @@ taos> explain analyze select /*+ NO_DECORRELATE() */ r.v, (select max(h.v) from 
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=2 columns=2 width=8 input_order=asc)
 *************************** 2.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:          Param 0: scope 1, block 0, slot 1
+QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
 *************************** 4.row ***************************
-QUERY_PLAN:          Input Rows: 2, Calls: 2, Time: ms
+QUERY_PLAN:          Param 0: scope 1, block 0, slot 1
 *************************** 5.row ***************************
-QUERY_PLAN:          Subquery Plan
+QUERY_PLAN:          Input Rows: 2, Calls: 2, Time: 5.517 ms
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:          Subquery Plan
 *************************** 7.row ***************************
-QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 8.row ***************************
-QUERY_PLAN:    -> Table Scan on matrix_readings ( rows=2 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 9.row ***************************
-QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Filter, type: INT)
+QUERY_PLAN:    -> Table Scan on matrix_readings ( rows=2 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 10.row ***************************
-QUERY_PLAN:             Param 0: scope 1, block 0, slot 1
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 11.row ***************************
-QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: ms
+QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Filter, type: INT)
 *************************** 12.row ***************************
-QUERY_PLAN:             Subquery Plan
+QUERY_PLAN:             Param 0: scope 1, block 0, slot 1
 *************************** 13.row ***************************
-QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: 15.391 ms
 *************************** 14.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:             Subquery Plan
 *************************** 15.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 16.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+*************************** 17.row ***************************
+QUERY_PLAN: 
+*************************** 18.row ***************************
+QUERY_PLAN: 
 
 taos> select r.k, sum(r.v), (select max(h.v) from matrix_history h where h.k = r.k) from matrix_readings r group by r.k having sum(r.v) >= (select max(h.v) from matrix_history h where h.k = r.k);
       k      |       sum(r.v)        | (select max(h.v) from matrix_history h where h.k = r.k) |
@@ -219,45 +227,51 @@ taos> explain analyze select r.k, sum(r.v), (select max(h.v) from matrix_history
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=1 columns=3 width=16 input_order=unknown)
 *************************** 2.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:          Param 0: scope 1, block 1, slot 1
+QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
 *************************** 4.row ***************************
-QUERY_PLAN:          Input Rows: 1, Calls: 1, Time: ms
+QUERY_PLAN:          Param 0: scope 1, block 1, slot 1
 *************************** 5.row ***************************
-QUERY_PLAN:          Subquery Plan
+QUERY_PLAN:          Input Rows: 1, Calls: 1, Time: 2.131 ms
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:          Subquery Plan
 *************************** 7.row ***************************
-QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 8.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=1 functions=1 width=12 groups=1 input_order=asc)
+QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 9.row ***************************
-QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Filter, type: INT)
+QUERY_PLAN:    -> GroupAggregate ( rows=1 functions=1 width=12 groups=1 input_order=asc)
 *************************** 10.row ***************************
-QUERY_PLAN:             Param 0: scope 1, block 1, slot 1
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 11.row ***************************
-QUERY_PLAN:             Input Rows: 4, Calls: 4, Time: ms
+QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Filter, type: INT)
 *************************** 12.row ***************************
-QUERY_PLAN:             Subquery Plan
+QUERY_PLAN:             Param 0: scope 1, block 1, slot 1
 *************************** 13.row ***************************
-QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:             Input Rows: 4, Calls: 4, Time: 8.957 ms
 *************************** 14.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:             Subquery Plan
 *************************** 15.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 16.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 17.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 18.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 19.row ***************************
+QUERY_PLAN: 
+*************************** 20.row ***************************
+QUERY_PLAN: 
 
 taos> select r.v, (select max(h.v) from matrix_history h where h.k = r.k) from matrix_readings r order by (select max(h.v) from matrix_history h where h.k = r.k) nulls first, r.ts;
       v      | (select max(h.v) from matrix_history h where h.k = r.k) |
 ========================================================================
-          30 | NULL                                                    |
-          40 | NULL                                                    |
           10 |                                                      15 |
           20 |                                                      20 |
+          30 | NULL                                                    |
+          40 | NULL                                                    |
  NULL        |                                                      20 |
 
 taos> explain select /*+ NO_DECORRELATE() */ r.v, (select max(h.v) from matrix_history h where h.k = r.k) from matrix_readings r order by (select max(h.v) from matrix_history h where h.k = r.k) nulls first, r.ts\G;
@@ -292,41 +306,47 @@ taos> explain analyze select /*+ NO_DECORRELATE() */ r.v, (select max(h.v) from 
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=5 columns=2 width=8 input_order=unknown)
 *************************** 2.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 0, stage: Projection, type: INT)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:          Param 0: scope 1, block 1, slot 1
+QUERY_PLAN:       Correlated Scalar Subquery (template: 0, stage: Projection, type: INT)
 *************************** 4.row ***************************
-QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: ms
+QUERY_PLAN:          Param 0: scope 1, block 1, slot 1
 *************************** 5.row ***************************
-QUERY_PLAN:          Subquery Plan
+QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: 16.539 ms
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:          Subquery Plan
 *************************** 7.row ***************************
-QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 8.row ***************************
-QUERY_PLAN:    -> Sort input_order=asc output_order=unknown  ( rows=5 columns=2 width=8)
+QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 9.row ***************************
-QUERY_PLAN:          Sort Key: (select max(h.v) from matrix_history h where h.k = r.k) ts
+QUERY_PLAN:    -> Sort input_order=asc output_order=unknown  ( rows=5 columns=2 width=8)
 *************************** 10.row ***************************
-QUERY_PLAN:          Sort Method: quicksort  Buffers:4.00 Mb  loops:1
+QUERY_PLAN:          Sort Key: (select max(h.v) from matrix_history h where h.k = r.k) ts 
 *************************** 11.row ***************************
-QUERY_PLAN:          Correlated Scalar Subquery (template: 1, stage: Sort Input, type: INT)
+QUERY_PLAN:          Sort Method: quicksort  Buffers:4.00 Mb  loops:1
 *************************** 12.row ***************************
-QUERY_PLAN:             Param 0: scope 1, block 0, slot 0
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 13.row ***************************
-QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: ms
+QUERY_PLAN:          Correlated Scalar Subquery (template: 1, stage: Sort Input, type: INT)
 *************************** 14.row ***************************
-QUERY_PLAN:             Subquery Plan
+QUERY_PLAN:             Param 0: scope 1, block 0, slot 0
 *************************** 15.row ***************************
-QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: 12.638 ms
 *************************** 16.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:             Subquery Plan
 *************************** 17.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=20 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 18.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 19.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=20 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 20.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 21.row ***************************
+QUERY_PLAN: 
+*************************** 22.row ***************************
+QUERY_PLAN: 
 
 taos> select count(*), sum(r.v) from matrix_readings r group by (select max(h.v) from matrix_history h where h.k = r.k), (select max(h.v) from matrix_history h where h.k = r.k) order by 2;
        count(*)        |       sum(r.v)        |
@@ -367,41 +387,47 @@ taos> explain analyze select count(*), sum(r.v) from matrix_readings r group by 
 *************************** 1.row ***************************
 QUERY_PLAN: -> Sort input_order=unknown output_order=unknown  ( rows=3 columns=2 width=16)
 *************************** 2.row ***************************
-QUERY_PLAN:       Sort Key: sum(r.v)
+QUERY_PLAN:       Sort Key: sum(r.v) 
 *************************** 3.row ***************************
 QUERY_PLAN:       Sort Method: quicksort  Buffers:4.00 Mb  loops:1
 *************************** 4.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=3 functions=2 width=24 groups=2 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 5.row ***************************
-QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Aggregate Input, type: INT)
+QUERY_PLAN:    -> GroupAggregate ( rows=3 functions=2 width=24 groups=2 input_order=asc)
 *************************** 6.row ***************************
-QUERY_PLAN:             Param 0: scope 1, block 0, slot 0
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 7.row ***************************
-QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: ms
+QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Aggregate Input, type: INT)
 *************************** 8.row ***************************
-QUERY_PLAN:             Subquery Plan
-*************************** 9.row ***************************
-QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
-*************************** 10.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
-*************************** 11.row ***************************
-QUERY_PLAN:          Correlated Scalar Subquery (template: 1, stage: Aggregate Input, type: INT)
-*************************** 12.row ***************************
 QUERY_PLAN:             Param 0: scope 1, block 0, slot 0
-*************************** 13.row ***************************
-QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: ms
-*************************** 14.row ***************************
+*************************** 9.row ***************************
+QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: 12.590 ms
+*************************** 10.row ***************************
 QUERY_PLAN:             Subquery Plan
-*************************** 15.row ***************************
+*************************** 11.row ***************************
 QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
-*************************** 16.row ***************************
+*************************** 12.row ***************************
 QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+*************************** 13.row ***************************
+QUERY_PLAN:          Correlated Scalar Subquery (template: 1, stage: Aggregate Input, type: INT)
+*************************** 14.row ***************************
+QUERY_PLAN:             Param 0: scope 1, block 0, slot 0
+*************************** 15.row ***************************
+QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: 17.112 ms
+*************************** 16.row ***************************
+QUERY_PLAN:             Subquery Plan
 *************************** 17.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 18.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 19.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 20.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 21.row ***************************
+QUERY_PLAN: 
+*************************** 22.row ***************************
+QUERY_PLAN: 
 
 taos> select sum((select max(h.v) from matrix_history h where h.k = r.k)), max((select max(h.v) from matrix_history h where h.k = r.k)) from matrix_readings r;
  sum((select max(h.v) from matrix_history h where h.k = r.k)) | max((select max(h.v) from matrix_history h where h.k = r.k)) |
@@ -438,35 +464,39 @@ taos> explain analyze select sum((select max(h.v) from matrix_history h where h.
 *************************** 1.row ***************************
 QUERY_PLAN: -> Aggregate ( rows=1 functions=2 width=12 input_order=asc)
 *************************** 2.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 0, stage: Aggregate Input, type: INT)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:          Param 0: scope 1, block 0, slot 0
+QUERY_PLAN:       Correlated Scalar Subquery (template: 0, stage: Aggregate Input, type: INT)
 *************************** 4.row ***************************
-QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: ms
-*************************** 5.row ***************************
-QUERY_PLAN:          Subquery Plan
-*************************** 6.row ***************************
-QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
-*************************** 7.row ***************************
-QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
-*************************** 8.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Aggregate Input, type: INT)
-*************************** 9.row ***************************
 QUERY_PLAN:          Param 0: scope 1, block 0, slot 0
-*************************** 10.row ***************************
-QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: ms
-*************************** 11.row ***************************
+*************************** 5.row ***************************
+QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: 15.874 ms
+*************************** 6.row ***************************
 QUERY_PLAN:          Subquery Plan
-*************************** 12.row ***************************
+*************************** 7.row ***************************
 QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
-*************************** 13.row ***************************
+*************************** 8.row ***************************
 QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+*************************** 9.row ***************************
+QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Aggregate Input, type: INT)
+*************************** 10.row ***************************
+QUERY_PLAN:          Param 0: scope 1, block 0, slot 0
+*************************** 11.row ***************************
+QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: 14.785 ms
+*************************** 12.row ***************************
+QUERY_PLAN:          Subquery Plan
+*************************** 13.row ***************************
+QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 14.row ***************************
-QUERY_PLAN:    -> Table Scan on matrix_readings ( rows=5 columns=2 width=20 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 15.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:    -> Table Scan on matrix_readings ( rows=5 columns=2 width=20 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:          Block Handoff: handoff=copy:0
+*************************** 17.row ***************************
+QUERY_PLAN: 
+*************************** 18.row ***************************
+QUERY_PLAN: 
 
 taos> select case when r.v < (select max(h.v) from matrix_history h where h.k = r.k) then (select max(h.v) from matrix_history h where h.k = r.k) else r.v end from matrix_readings r order by r.ts;
  case when r.v < (select max(h.v) from matrix_history h where h.k |
@@ -474,8 +504,8 @@ taos> select case when r.v < (select max(h.v) from matrix_history h where h.k = 
                                                                15 |
                                                                20 |
                                                                30 |
- NULL                                                             |
                                                                40 |
+ NULL                                                             |
 
 taos> explain select case when r.v < (select max(h.v) from matrix_history h where h.k = r.k) then (select max(h.v) from matrix_history h where h.k = r.k) else r.v end from matrix_readings r order by r.ts\G;
 *************************** 1.row ***************************
@@ -507,35 +537,39 @@ taos> explain analyze select case when r.v < (select max(h.v) from matrix_histor
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=5 columns=1 width=4 input_order=asc)
 *************************** 2.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 0, stage: Projection, type: INT)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:          Param 0: scope 1, block 0, slot 2
+QUERY_PLAN:       Correlated Scalar Subquery (template: 0, stage: Projection, type: INT)
 *************************** 4.row ***************************
-QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: ms
-*************************** 5.row ***************************
-QUERY_PLAN:          Subquery Plan
-*************************** 6.row ***************************
-QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
-*************************** 7.row ***************************
-QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
-*************************** 8.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
-*************************** 9.row ***************************
 QUERY_PLAN:          Param 0: scope 1, block 0, slot 2
-*************************** 10.row ***************************
-QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: ms
-*************************** 11.row ***************************
+*************************** 5.row ***************************
+QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: 14.099 ms
+*************************** 6.row ***************************
 QUERY_PLAN:          Subquery Plan
-*************************** 12.row ***************************
+*************************** 7.row ***************************
 QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
-*************************** 13.row ***************************
+*************************** 8.row ***************************
 QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+*************************** 9.row ***************************
+QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
+*************************** 10.row ***************************
+QUERY_PLAN:          Param 0: scope 1, block 0, slot 2
+*************************** 11.row ***************************
+QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: 17.120 ms
+*************************** 12.row ***************************
+QUERY_PLAN:          Subquery Plan
+*************************** 13.row ***************************
+QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 14.row ***************************
-QUERY_PLAN:    -> Table Scan on matrix_readings ( rows=5 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 15.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:    -> Table Scan on matrix_readings ( rows=5 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 16.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:          Block Handoff: handoff=copy:0
+*************************** 17.row ***************************
+QUERY_PLAN: 
+*************************** 18.row ***************************
+QUERY_PLAN: 
 
 taos> select r.v, j.v, (select max(h.v) from matrix_history h where h.k = r.k) from matrix_readings r join matrix_history j on r.ts = j.ts and r.v <= (select max(h.v) from matrix_history h where h.k = r.k) order by r.ts;
       v      |      v      | (select max(h.v) from matrix_history h where h.k = r.k) |
@@ -579,50 +613,60 @@ taos> explain analyze select r.v, j.v, (select max(h.v) from matrix_history h wh
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=2 columns=3 width=12 input_order=asc)
 *************************** 2.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:          Param 0: scope 1, block 2, slot 3
+QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
 *************************** 4.row ***************************
-QUERY_PLAN:          Input Rows: 2, Calls: 2, Time: ms
+QUERY_PLAN:          Param 0: scope 1, block 2, slot 3
 *************************** 5.row ***************************
-QUERY_PLAN:          Subquery Plan
+QUERY_PLAN:          Input Rows: 2, Calls: 2, Time: 7.053 ms
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:          Subquery Plan
 *************************** 7.row ***************************
-QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 8.row ***************************
-QUERY_PLAN:    -> Inner Join ( rows=2 columns=4 width=20 input_order=asc algo=Merge)
+QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 9.row ***************************
-QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Join Column, type: INT)
+QUERY_PLAN:    -> Inner Join ( rows=2 columns=4 width=20 input_order=asc algo=Merge)
 *************************** 10.row ***************************
-QUERY_PLAN:             Param 0: scope 1, block 2, slot 3
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 11.row ***************************
-QUERY_PLAN:             Input Rows: 4, Calls: 4, Time: ms
+QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Join Column, type: INT)
 *************************** 12.row ***************************
-QUERY_PLAN:             Subquery Plan
+QUERY_PLAN:             Param 0: scope 1, block 2, slot 3
 *************************** 13.row ***************************
-QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:             Input Rows: 4, Calls: 4, Time: 9.401 ms
 *************************** 14.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:             Subquery Plan
 *************************** 15.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 16.row ***************************
-QUERY_PLAN:       -> Data Exchange 1:1 ( rows=4 width=12)
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 17.row ***************************
-QUERY_PLAN:          -> Table Scan on matrix_history ( rows=4 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 18.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 19.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:       -> Data Exchange 1:1 ( rows=4 width=12)
+*************************** 20.row ***************************
+QUERY_PLAN:          -> Table Scan on matrix_history ( rows=4 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 21.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0
+*************************** 22.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 23.row ***************************
+QUERY_PLAN: 
+*************************** 24.row ***************************
+QUERY_PLAN: 
 
 taos> select r.v, (select max(h.v) from matrix_history h where h.k = r.k) from matrix_readings r partition by (select max(h.v) from matrix_history h where h.k = r.k) order by 1 nulls first, 2 nulls first;
       v      | (select max(h.v) from matrix_history h where h.k = r.k) |
 ========================================================================
- NULL        |                                                      20 |
           10 |                                                      15 |
           20 |                                                      20 |
           30 | NULL                                                    |
           40 | NULL                                                    |
+ NULL        |                                                      20 |
 
 taos> explain select r.v, (select max(h.v) from matrix_history h where h.k = r.k) from matrix_readings r partition by (select max(h.v) from matrix_history h where h.k = r.k)\G;
 *************************** 1.row ***************************
@@ -656,38 +700,44 @@ taos> explain analyze select r.v, (select max(h.v) from matrix_history h where h
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=5 columns=2 width=8 input_order=unknown)
 *************************** 2.row ***************************
-QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:          Param 0: scope 1, block 1, slot 1
+QUERY_PLAN:       Correlated Scalar Subquery (template: 1, stage: Projection, type: INT)
 *************************** 4.row ***************************
-QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: ms
+QUERY_PLAN:          Param 0: scope 1, block 1, slot 1
 *************************** 5.row ***************************
-QUERY_PLAN:          Subquery Plan
+QUERY_PLAN:          Input Rows: 5, Calls: 5, Time: 13.556 ms
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:          Subquery Plan
 *************************** 7.row ***************************
-QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:          -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 8.row ***************************
-QUERY_PLAN:    -> Partition on Column (select max(h.v) from matrix_history h where h.k = r.k) ( rows=5 width=8)
+QUERY_PLAN:             -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 9.row ***************************
-QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Partition Input, type: INT)
+QUERY_PLAN:    -> Partition on Column (select max(h.v) from matrix_history h where h.k = r.k) ( rows=5 width=8)
 *************************** 10.row ***************************
-QUERY_PLAN:             Param 0: scope 1, block 0, slot 0
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 11.row ***************************
-QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: ms
+QUERY_PLAN:          Correlated Scalar Subquery (template: 0, stage: Partition Input, type: INT)
 *************************** 12.row ***************************
-QUERY_PLAN:             Subquery Plan
+QUERY_PLAN:             Param 0: scope 1, block 0, slot 0
 *************************** 13.row ***************************
-QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
+QUERY_PLAN:             Input Rows: 5, Calls: 5, Time: 20.829 ms
 *************************** 14.row ***************************
-QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+QUERY_PLAN:             Subquery Plan
 *************************** 15.row ***************************
-QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=20 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             -> Aggregate (functions=1 width=4 input_order=asc)
 *************************** 16.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:                -> Table Scan on matrix_history (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
 *************************** 17.row ***************************
-QUERY_PLAN:
+QUERY_PLAN:       -> Table Scan on matrix_readings ( rows=5 columns=3 width=20 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 18.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 19.row ***************************
+QUERY_PLAN: 
+*************************** 20.row ***************************
+QUERY_PLAN: 
 
 taos> drop database duplicate_correlated_positions;
-Drop OK, 0 row(s) affected
+Drop OK, 0 row(s) affected 
 

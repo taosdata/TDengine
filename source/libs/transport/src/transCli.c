@@ -393,6 +393,8 @@ typedef struct SCliThrd {
   queue   batchSendSet;
   int8_t  thrdInited;
   int8_t  loopInited;
+  uv_tcp_t emfileGuard;  // initialize libuv's lazy /dev/null fd before serving requests
+  int8_t   emfileGuardInited;
 } SCliThrd;
 
 typedef struct SCliObj {
@@ -400,6 +402,7 @@ typedef struct SCliObj {
   int32_t    index;
   int        numOfThreads;
   SCliThrd** pThreadObj;
+  STrans*    pInst;
 } SCliObj;
 
 typedef struct {
@@ -440,6 +443,11 @@ static void cliRecvCb(uv_stream_t* cli, ssize_t nread, const uv_buf_t* buf);
 // callback after send data to socket
 // static void cliSendCb(uv_write_t* req, int status);
 // callback after conn to server
+static int32_t cliNotifyImplCbInst(STrans* pInst, SCliReq* pReq, STransMsg* pResp);
+int32_t        cliNotifyImplCb(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp);
+static int32_t cliNotifyPrepare(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp);
+static bool    cliCrcPoolSubmit(STrans* pInst, SCliReq* pReq, STransMsg* resp, char* msg, int32_t len,
+                                uint32_t wireCode, uint32_t wireMsgLen);
 static void cliConnCb(uv_connect_t* req, int status);
 static void cliAsyncCb(uv_async_t* handle);
 
@@ -507,6 +515,7 @@ static int32_t cliHandleState_mayUpdateStateTime(SCliConn* pConn, SCliReq* pReq)
 int32_t cliMayGetStateByQid(SCliThrd* pThrd, SCliReq* pReq, SCliConn** pConn);
 
 static SCliConn* getConnFromHeapCache(SHashObj* pConnHeapCache, char* key);
+static int32_t   cliGetFetchConn(SCliThrd* pThrd, SCliReq* pReq, SCliConn** ppConn);
 static int32_t   addConnToHeapCache(SHashObj* pConnHeapCacahe, SCliConn* pConn);
 static int32_t   delConnFromHeapCache(SHashObj* pConnHeapCache, SCliConn* pConn);
 static int8_t    balanceConnHeapCache(SHashObj* pConnHeapCache, SCliConn* pConn, SCliConn** pNewConn);
@@ -521,6 +530,7 @@ static void cliWalkCb(uv_handle_t* handle, void* arg);
 static void cliWalkCb(uv_handle_t* handle, void* arg);
 
 static FORCE_INLINE int32_t destroyAllReqs(SCliConn* SCliConn);
+static void cliFailAllReqs(SCliConn* conn, int32_t code);
 
 typedef struct SListFilterArg {
   int64_t id;
@@ -921,7 +931,7 @@ int32_t cliHandleState_mayHandleReleaseResp(SCliConn* conn, STransMsgHead* pHead
         destroyReqWrapper(pReq, pThrd);
       }
     }
-    taosMemoryFree(pHead);
+    transFreeMsgHead(pHead);
     return 1;
   }
   return 0;
@@ -952,6 +962,169 @@ static FORCE_INLINE void cliConnClearInitUserMsg(SCliConn* conn) {
     conn->pInitUserReq = NULL;
   }
 }
+/* ---- fetch-response checksum offload -------------------------------------
+ * The connection loop thread must keep reading. Verifying a 20 MB checksum inline stops that
+ * connection for tens of milliseconds. Fetch responses are matched and delivered by request id,
+ * and the scheduler orders rows by the wait that produced them, not by arrival, so their
+ * verification and delivery can run on a small pool without changing what the client observes.
+ * Every other message type keeps the old, inline path. */
+typedef struct SCliCrcTask {
+  struct SCliCrcTask* next;
+  STrans*             pInst;
+  SCliReq*            pReq;
+  STransMsg           resp;
+  char*               msg;
+  int32_t             len;
+  uint32_t            wireCode;
+  uint32_t            wireMsgLen;
+} SCliCrcTask;
+
+static TdThreadMutex g_crcMtx;
+static TdThreadCond  g_crcCond;
+static SCliCrcTask*  g_crcHead = NULL;
+static SCliCrcTask*  g_crcTail = NULL;
+static int32_t      g_crcStop = 0;
+static int32_t      g_crcWorkers = 0;
+static int32_t      g_crcPoolReady = 0;
+static TdThreadOnce g_crcOnce = PTHREAD_ONCE_INIT;
+
+static void* cliCrcWorker(void* arg) {
+  (void)arg;
+  for (;;) {
+    (void)taosThreadMutexLock(&g_crcMtx);
+    while (g_crcHead == NULL && !g_crcStop) {
+      (void)taosThreadCondWait(&g_crcCond, &g_crcMtx);
+    }
+    if (g_crcHead == NULL && g_crcStop) {
+      (void)taosThreadMutexUnlock(&g_crcMtx);
+      break;
+    }
+    SCliCrcTask* t = g_crcHead;
+    g_crcHead = t->next;
+    if (g_crcHead == NULL) g_crcTail = NULL;
+    (void)taosThreadMutexUnlock(&g_crcMtx);
+
+    /* The connection thread converted these two header fields to host order in place; the
+     * checksum covers the bytes as they came off the wire, so put them back first. */
+    ((STransMsgHead*)t->msg)->code = (int32_t)t->wireCode;
+    ((STransMsgHead*)t->msg)->msgLen = (int32_t)t->wireMsgLen;
+    int32_t crcCode = transDoCrcCheck(t->msg, t->len);
+    char*   badCont = NULL;
+    if (crcCode != TSDB_CODE_SUCCESS) {
+      /* The payload cannot be trusted: it is never handed to the caller. The request this answer
+       * belongs to is failed with the checksum's own code and its buffer is released here; every
+       * other request on the connection keeps running. */
+      tError("fetch response failed the checksum, len:%d, code:%s", t->len, tstrerror(crcCode));
+      t->resp.code = crcCode;
+      badCont = t->resp.pCont;
+      t->resp.pCont = NULL;
+      t->resp.contLen = 0;
+    }
+    STrans*   pInst = t->pInst;
+    SCliReq*  pReq = t->pReq;
+    STransMsg rsp = t->resp;
+    int64_t   instRefId = pInst->refId;
+    taosMemoryFree(t);
+    (void)cliNotifyImplCbInst(pInst, pReq, &rsp);
+    if (badCont != NULL) rpcFreeCont(badCont);
+    destroyReq(pReq);
+    /* The callback and request cleanup have finished touching the instance. Account for the
+     * task before dropping the instance reference that kept it alive until here. */
+    (void)taosThreadMutexLock(&pInst->crcMutex);
+    if (pInst->crcPending > 0) --pInst->crcPending;
+    if (pInst->crcPending == 0) {
+      (void)taosThreadCondSignal(&pInst->crcCond);
+    }
+    (void)taosThreadMutexUnlock(&pInst->crcMutex);
+    transReleaseExHandle(transGetInstMgt(), instRefId);
+  }
+  return NULL;
+}
+
+static void cliCrcPoolInit(void) {
+  if (taosThreadMutexInit(&g_crcMtx, NULL) != 0) {
+    return;
+  }
+  if (taosThreadCondInit(&g_crcCond, NULL) != 0) {
+    (void)taosThreadMutexDestroy(&g_crcMtx);
+    return;
+  }
+  const char* e = getenv("TSDB_CRC_THREADS");
+  int32_t     n = e != NULL ? atoi(e) : 8;
+  if (n < 1) n = 1;
+  if (n > 32) n = 32;
+  int32_t created = 0;
+  for (int32_t i = 0; i < n; ++i) {
+    TdThread th;
+    int32_t  code = taosThreadCreate(&th, NULL, cliCrcWorker, NULL);
+    if (code != 0) {
+      tWarn("failed to create fetch checksum worker %d/%d, code:%s", i + 1, n, tstrerror(code));
+      break;
+    }
+    (void)taosThreadDetach(th);
+    ++created;
+  }
+  if (created <= 0) {
+    (void)taosThreadCondDestroy(&g_crcCond);
+    (void)taosThreadMutexDestroy(&g_crcMtx);
+    return;
+  }
+  g_crcWorkers = created;
+  g_crcPoolReady = 1;
+}
+
+static bool cliCrcPoolSubmit(STrans* pInst, SCliReq* pReq, STransMsg* resp, char* msg, int32_t len,
+                             uint32_t wireCode, uint32_t wireMsgLen) {
+  (void)taosThreadOnce(&g_crcOnce, cliCrcPoolInit);
+  /* No worker took the task: the caller must verify and deliver this response inline, otherwise
+   * the queued task would never be consumed and the response would stay outstanding forever. */
+  if (!g_crcPoolReady || g_crcWorkers <= 0) {
+    return false;
+  }
+  SCliCrcTask* t = taosMemoryMalloc(sizeof(SCliCrcTask));
+  if (t == NULL) return false;
+  t->next = NULL;
+  t->pInst = pInst;
+  t->pReq = pReq;
+  t->resp = *resp;
+  t->msg = msg;
+  t->len = len;
+  t->wireCode = wireCode;
+  t->wireMsgLen = wireMsgLen;
+  (void)taosThreadMutexLock(&g_crcMtx);
+  if (g_crcStop) {
+    (void)taosThreadMutexUnlock(&g_crcMtx);
+    taosMemoryFree(t);
+    return false;
+  }
+  /* Pin the transport instance for the whole background task. A close removes the external
+   * handle first, so an acquire that fails means the instance is already closing and the caller
+   * must verify and deliver the response inline instead. */
+  (void)taosThreadMutexLock(&pInst->crcMutex);
+  bool pinned = false;
+  if (!pInst->crcClosing) {
+    pinned = transAcquireExHandle(transGetInstMgt(), pInst->refId) != NULL;
+    if (pinned) {
+      ++pInst->crcPending;
+    }
+  }
+  (void)taosThreadMutexUnlock(&pInst->crcMutex);
+  if (!pinned) {
+    (void)taosThreadMutexUnlock(&g_crcMtx);
+    taosMemoryFree(t);
+    return false;
+  }
+  if (g_crcTail == NULL) {
+    g_crcHead = t;
+  } else {
+    g_crcTail->next = t;
+  }
+  g_crcTail = t;
+  (void)taosThreadCondSignal(&g_crcCond);
+  (void)taosThreadMutexUnlock(&g_crcMtx);
+  return true;
+}
+
 void cliHandleResp(SCliConn* conn) {
   int32_t   code = 0;
   SCliThrd* pThrd = conn->hostThrd;
@@ -962,9 +1135,40 @@ void cliHandleResp(SCliConn* conn) {
 
   STransMsgHead* pHead = NULL;
   int32_t        msgLen = 0;
-  code = transDumpFromBuffer(&conn->readBuf, (char**)&pHead, 0, &msgLen);
+  bool           crcDeferred = false;
+  int64_t        dumpT0 = getenv("TSDB_FETCH_LAT") != NULL ? taosGetTimestampUs() : 0;
+  code = transDumpFromBufferEx(&conn->readBuf, (char**)&pHead, 0, &msgLen, &crcDeferred);
+  int64_t dumpT1 = getenv("TSDB_FETCH_LAT") != NULL ? taosGetTimestampUs() : 0;
+  if (getenv("TSDB_FETCH_LAT") != NULL && code == 0 && pHead != NULL) {
+    fprintf(stderr, "RXD ts=%lld tid=%lld len=%d type=%d conn=%p msgId=%lld dumpUs=%lld\n",
+            (long long)dumpT1, (long long)taosGetSelfPthreadId(), (int32_t)msgLen, (int32_t)pHead->msgType, conn,
+            (long long)pHead->traceId.msgId, (long long)(dumpT1 - dumpT0));
+  }
+  uint32_t wireCode = 0, wireMsgLen = 0;
+  if (code == 0 && crcDeferred) {
+    /*
+     * Only defer a clean successful fetch response. Error responses can be retried and responses
+     * carrying an epSet have their payload replaced by cliTryUpdateEpset() in cliNotifyPrepare(),
+     * both of which release the receive buffer before the CRC worker would read it.
+     */
+    bool deferable = (pHead->msgType == TDMT_SCH_FETCH_RSP || pHead->msgType == TDMT_SCH_MERGE_FETCH_RSP) &&
+                     pHead->comp == 0 && pHead->code == TSDB_CODE_SUCCESS && pHead->hasEpSet == 0;
+    if (deferable) {
+      wireCode = (uint32_t)pHead->code;
+      wireMsgLen = (uint32_t)pHead->msgLen;
+    } else {
+      int32_t crcCode = transDoCrcCheck((char*)pHead, msgLen);
+      crcDeferred = false;
+      if (crcCode != TSDB_CODE_SUCCESS) {
+        tError("%s conn:%p, recv invalid packet (checksum), len:%d", CONN_GET_INST_LABEL(conn), conn, msgLen);
+        transFreeMsg(transContFromHead((char*)pHead));
+        (void)pThrd->notifyExceptCb(pThrd, NULL, NULL);
+        return;
+      }
+    }
+  }
   if (code != 0) {
-    taosMemoryFree(pHead);
+    transFreeMsgHead(pHead);
     tWarn("%s conn:%p, recv invalid packet since %s", CONN_GET_INST_LABEL(conn), conn, tstrerror(code));
     // TODO: notify cb
     code = pThrd->notifyExceptCb(pThrd, NULL, NULL);
@@ -977,7 +1181,7 @@ void cliHandleResp(SCliConn* conn) {
   if ((code = transDecompressMsg((char**)&pHead, &msgLen)) < 0) {
     tDebug("%s conn:%p, recv invalid packet, failed to decompress", CONN_GET_INST_LABEL(conn), conn);
     // TODO: notify cb
-    taosMemoryFree(pHead);
+    transFreeMsgHead(pHead);
     return;
   }
   int64_t qId = taosNtoh64(pHead->qid);
@@ -997,7 +1201,7 @@ void cliHandleResp(SCliConn* conn) {
   code = cliGetReqBySeq(conn, seq, pHead->msgType, &pReq);
   if (code == TSDB_CODE_OUT_OF_RANGE) {
     if (pHead->msgType == TDMT_MND_STREAM_HEARTBEAT_RSP) {
-      taosMemoryFree(pHead);
+      transFreeMsgHead(pHead);
       (void)cliMayRecycleConn(conn);
       return;
     }
@@ -1012,7 +1216,7 @@ void cliHandleResp(SCliConn* conn) {
             ", the sever may sends repeated response since %s",
             CONN_GET_INST_LABEL(conn), conn, TMSG_INFO(pHead->msgType), seq, qId, tstrerror(code));
       // TODO: notify cb
-      taosMemoryFree(pHead);
+      transFreeMsgHead(pHead);
       if (cliMayRecycleConn(conn)) {
         return;
       }
@@ -1032,11 +1236,41 @@ void cliHandleResp(SCliConn* conn) {
   tGDebug("%s conn:%p, %s received from %s, local info:%s, len:%d, seq:%" PRId64 ", sid:%" PRId64 ", code:%s",
           CONN_GET_INST_LABEL(conn), conn, TMSG_INFO(resp.msgType), conn->dst, conn->src, pHead->msgLen, seq, qId,
           tstrerror(pHead->code));
-  code = cliNotifyCb(conn, pReq, &resp);
-  if (code == TSDB_CODE_RPC_ASYNC_IN_PROCESS) {
-    tGDebug("%s msg need retry", CONN_GET_INST_LABEL(conn));
+  if (crcDeferred && pReq != NULL &&
+      (pHead->msgType == TDMT_SCH_FETCH_RSP || pHead->msgType == TDMT_SCH_MERGE_FETCH_RSP)) {
+    /* Keep the connection reading: verifying this block and delivering it happen on the pool. */
+    code = cliNotifyPrepare(conn, pReq, &resp);
+    if (code == TSDB_CODE_SUCCESS) {
+      if (!cliCrcPoolSubmit(pInst, pReq, &resp, (char*)pHead, msgLen, wireCode, wireMsgLen)) {
+        ((STransMsgHead*)pHead)->code = (int32_t)wireCode;
+        ((STransMsgHead*)pHead)->msgLen = (int32_t)wireMsgLen;
+        char* badCont = NULL;
+        int32_t crcCode = transDoCrcCheck((char*)pHead, msgLen);
+        if (crcCode != TSDB_CODE_SUCCESS) {
+          tError("%s conn:%p, fetch response failed the checksum, len:%d", CONN_GET_INST_LABEL(conn), conn, msgLen);
+          resp.code = crcCode;
+          badCont = resp.pCont;
+          resp.pCont = NULL;
+          resp.contLen = 0;
+        }
+        (void)cliNotifyImplCb(conn, pReq, &resp);
+        if (badCont != NULL) {
+          rpcFreeCont(badCont);
+        }
+        destroyReq(pReq);
+      }
+    } else if (code == TSDB_CODE_RPC_ASYNC_IN_PROCESS) {
+      tGDebug("%s msg need retry", CONN_GET_INST_LABEL(conn));
+    } else {
+      destroyReq(pReq);
+    }
   } else {
-    destroyReq(pReq);
+    code = cliNotifyCb(conn, pReq, &resp);
+    if (code == TSDB_CODE_RPC_ASYNC_IN_PROCESS) {
+      tGDebug("%s msg need retry", CONN_GET_INST_LABEL(conn));
+    } else {
+      destroyReq(pReq);
+    }
   }
   if (cliMayRecycleConn(conn)) {
     return;
@@ -1307,6 +1541,10 @@ static void cliRecvCb(uv_stream_t* handle, ssize_t nread, const uv_buf_t* buf) {
     tWarn("%s conn:%p, failed to set recv opt since %s", CONN_GET_INST_LABEL(conn), conn, tstrerror(code));
   }
 
+  if (getenv("TSDB_FETCH_LAT") != NULL && nread > 0) {
+    fprintf(stderr, "CRD ts=%lld tid=%lld conn=%p nread=%d\n", (long long)taosGetTimestampUs(),
+            (long long)taosGetSelfPthreadId(), conn, (int32_t)nread);
+  }
   return cliRecvCbImpl(conn, nread);
 }
 static void cliAllocRecvBufferCbSSL(uv_handle_t* handle, size_t suggested_size, uv_buf_t* buf) {
@@ -1857,7 +2095,12 @@ static void cliBatchSendCb(uv_write_t* req, int status) {
 
   cliConnRmReqs(conn);
   if (status != 0) {
+    /* The write itself failed asynchronously. The batch was already moved into reqsSentOut when
+     * it was built, and nothing will ever answer those requests: answer them here, or a consumer
+     * keeping fetches in flight waits for one of them forever. */
     tDebug("%s conn:%p, failed to send  msg since %s", CONN_GET_INST_LABEL(conn), conn, uv_err_name(status));
+    conn->broken = true;
+    cliFailAllReqs(conn, TSDB_CODE_RPC_BROKEN_LINK);
     TAOS_UNUSED(transUnrefCliHandle(conn));
     return;
   }
@@ -1938,6 +2181,19 @@ bool cliConnMayAddUserInfo(SCliConn* pConn, STransMsgHead** ppHead, int32_t* msg
     taosMemoryFree(oriMsg);
   }
   return true;
+}
+
+/* A request that was taken for sending but never made it onto the wire (write setup failed) must
+ * be answered, not left in reqsSentOut: nothing else will ever reply for it, and a consumer that
+ * keeps a fetch in flight would wait for it forever. */
+static void cliFailUnsentReq(SCliConn* pConn, SCliReq* pReq) {
+  int64_t qId = pReq->msg.info.qId;
+  queue   set;
+  QUEUE_INIT(&set);
+  transQueueRemoveByFilter(&pConn->reqsSentOut, filterByQid, &qId, &set, -1);
+  transQueueRemoveByFilter(&pConn->reqsToSend, filterByQid, &qId, &set, -1);
+  removeReqFromSendQ(pReq);
+  destroyReqInQueue(pConn, &set, TSDB_CODE_RPC_NETWORK_UNAVAIL);
 }
 
 int32_t cliBatchSend(SCliConn* pConn, int8_t direct) {
@@ -2085,7 +2341,7 @@ int32_t cliBatchSend(SCliConn* pConn, int8_t direct) {
     while (!QUEUE_IS_EMPTY(&reqToSend)) {
       queue*   h = QUEUE_HEAD(&reqToSend);
       SCliReq* pCliMsg = QUEUE_DATA(h, SCliReq, sendQ);
-      removeReqFromSendQ(pCliMsg);
+      cliFailUnsentReq(pConn, pCliMsg);
     }
 
     TAOS_UNUSED(transUnrefCliHandle(pConn));
@@ -2111,7 +2367,7 @@ int32_t cliBatchSend(SCliConn* pConn, int8_t direct) {
     while (!QUEUE_IS_EMPTY(&pWreq->node)) {
       queue*   h = QUEUE_HEAD(&pWreq->node);
       SCliReq* pCliMsg = QUEUE_DATA(h, SCliReq, sendQ);
-      removeReqFromSendQ(pCliMsg);
+      cliFailUnsentReq(pConn, pCliMsg);
     }
 
     freeWReqToWQ(&pConn->wq, req->data);
@@ -2262,6 +2518,17 @@ int32_t cliConnSetSockInfo(SCliConn* pConn) {
 
 bool filteGetAll(void* q, void* arg) { return true; }
 
+/* Fail every request still owned by a connection that will never send them: a bare return from a
+ * connection callback would leave them queued with no reply and no end, and a consumer that keeps
+ * a fetch in flight would wait for one of them forever. */
+static void cliFailAllReqs(SCliConn* conn, int32_t code) {
+  queue set;
+  QUEUE_INIT(&set);
+  transQueueRemoveByFilter(&conn->reqsSentOut, filterAllReq, NULL, &set, -1);
+  transQueueRemoveByFilter(&conn->reqsToSend, filterAllReq, NULL, &set, -1);
+  destroyReqInQueue(conn, &set, code);
+}
+
 void cliConnCb(uv_connect_t* req, int status) {
   int32_t   code = 0;
   int32_t   lino = 0;
@@ -2271,10 +2538,12 @@ void cliConnCb(uv_connect_t* req, int status) {
 
   int32_t ref = transUnrefCliHandle(pConn);
   if (ref <= 0) {
+    cliFailAllReqs(pConn, TSDB_CODE_RPC_BROKEN_LINK);
     return;
   }
   if (pConn->timer == NULL) {
     timeout = true;
+    cliFailAllReqs(pConn, TSDB_CODE_RPC_BROKEN_LINK);
     return;
   } else {
     cliResetConnTimer(pConn);
@@ -2640,6 +2909,18 @@ void cliHandleBatchReq(SCliThrd* pThrd, SCliReq* pReq) {
 
   STrans*   pInst = pThrd->pInst;
   SCliConn* pConn = NULL;
+  bool      fetchReq = (pReq->msg.msgType == TDMT_SCH_FETCH || pReq->msg.msgType == TDMT_SCH_MERGE_FETCH);
+  if (fetchReq) {
+    /* A stream can have several fetches in flight; spreading them over the endpoint's
+     * connection pool lets their responses be received and decoded in parallel. The request id
+     * in the trace header is what puts the blocks back in order at the consumer, so these
+     * requests deliberately opt out of the per-query connection pinning below. */
+    code = cliGetFetchConn(pThrd, pReq, &pConn);
+    if (code == TSDB_CODE_RPC_ASYNC_IN_PROCESS) {
+      return;
+    }
+    TAOS_CHECK_GOTO(code, &lino, _exception);
+  } else {
   code = cliMayGetStateByQid(pThrd, pReq, &pConn);
   if (code == 0) {
     TAOS_UNUSED(cliHandleState_mayUpdateStateCtx(pConn, pReq));
@@ -2674,10 +2955,15 @@ void cliHandleBatchReq(SCliThrd* pThrd, SCliReq* pReq) {
     }
     code = cliHandleState_mayUpdateState(pConn, pReq);
   }
+  }
   code = cliSendReq(pConn, pReq);
   if (code != 0) {
     tWarn("%s conn:%p, failed to send req since %s", pInst->label, pConn, tstrerror(code));
     TAOS_UNUSED(transUnrefCliHandle(pConn));
+  } else if (fetchReq && pConn->heap != NULL) {
+    /* Put the connection back with its new in-flight count, so the next fetch sees this load
+     * and the stream spreads over the pool instead of queueing behind one connection. */
+    TAOS_UNUSED(transHeapBalance(pConn->heap, pConn));
   }
 
   tTrace("%s conn:%p, ready", pInst->label, pConn);
@@ -2723,6 +3009,7 @@ static void cliDoReq(queue* wq, SCliThrd* pThrd) {
     SCliConn* conn = QUEUE_DATA(el, SCliConn, batchSendq);
     conn->inThreadSendq = 0;
     QUEUE_INIT(&conn->batchSendq);
+    int32_t before = (int32_t)transQueueSize(&conn->reqsToSend);
     code = cliBatchSend(conn, 1);
     if (code != 0) {
       tWarn("%s conn:%p, failed to send req since %s", pThrd->pInst->label, conn, tstrerror(code));
@@ -2834,6 +3121,7 @@ void* transInitClient(SIpAddr* pAddr, char* label, int numOfThreads, void* fp, v
   STrans* pInst = pInstRef;
   memcpy(cli->label, label, TSDB_LABEL_LEN);
   cli->numOfThreads = numOfThreads;
+  cli->pInst = pInst;
 
   cli->pThreadObj = (SCliThrd**)taosMemoryCalloc(cli->numOfThreads, sizeof(SCliThrd*));
   if (cli->pThreadObj == NULL) {
@@ -2939,6 +3227,16 @@ static int32_t createThrdObj(void* trans, SCliThrd** ppThrd) {
   }
   pThrd->loopInited = 1;
 
+  // libuv opens /dev/null lazily on the first stream handle created on a loop.
+  // Do that here so the first request served by a transport thread does not pay
+  // the one-time open on its critical path.
+  code = uv_tcp_init(pThrd->loop, &pThrd->emfileGuard);
+  if (code != 0) {
+    tError("failed to init emfile guard handle since %s", uv_strerror(code));
+    TAOS_CHECK_GOTO(TSDB_CODE_THIRDPARTY_ERROR, NULL, _end);
+  }
+  pThrd->emfileGuardInited = 1;
+
   int32_t nSync = 4;
   code = transAsyncPoolCreate(pThrd->loop, nSync, pThrd, cliAsyncCb, &pThrd->asyncPool);
   if (code != 0) {
@@ -3036,6 +3334,10 @@ static void destroyThrdObj(SCliThrd* pThrd) {
   }
 
   if (pThrd->loop && pThrd->loopInited) {
+    if (pThrd->emfileGuardInited && !uv_is_closing((uv_handle_t*)&pThrd->emfileGuard)) {
+      uv_close((uv_handle_t*)&pThrd->emfileGuard, NULL);
+    }
+    pThrd->emfileGuardInited = 0;
     CLI_RELEASE_UV(pThrd->loop);
   }
   TAOS_UNUSED(taosThreadMutexDestroy(&pThrd->msgMtx));
@@ -3613,9 +3915,7 @@ void cliMayResetRespCode(SCliReq* pReq, STransMsg* pResp) {
   }
 }
 
-int32_t cliNotifyImplCb(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp) {
-  SCliThrd* pThrd = pConn->hostThrd;
-  STrans*   pInst = pThrd->pInst;
+int32_t cliNotifyImplCbInst(STrans* pInst, SCliReq* pReq, STransMsg* pResp) {
   SReqCtx*  pCtx = pReq ? pReq->ctx : NULL;
   STraceId* trace = &pResp->info.traceId;
 
@@ -3624,10 +3924,10 @@ int32_t cliNotifyImplCb(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp) {
     return 0;
   }
   if (pCtx->pSem || pCtx->syncMsgRef != 0) {
-    tGTrace("%s conn:%p(sync) handle resp", CONN_GET_INST_LABEL(pConn), pConn);
+    tGTrace("%s conn:%p(sync) handle resp", pInst->label, pInst);
     if (pCtx->pSem) {
       if (pCtx->pRsp == NULL) {
-        tGTrace("%s conn:%p(sync) failed to resp, ignore", CONN_GET_INST_LABEL(pConn), pConn);
+        tGTrace("%s conn:%p(sync) failed to resp, ignore", pInst->label, pInst);
         rpcFreeCont(pResp->pCont);
         pResp->pCont = NULL;
       } else {
@@ -3655,7 +3955,7 @@ int32_t cliNotifyImplCb(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp) {
       }
     }
   } else {
-    tGTrace("%s conn:%p, handle resp", CONN_GET_INST_LABEL(pConn), pConn);
+    tGTrace("%s conn:%p, handle resp", pInst->label, pInst);
     if (pResp->info.hasEpSet == 1) {
       SEpSet epset = {0};
       if (transCreateUserEpsetFromReqEpset(pCtx->epSet, &epset) != 0) {
@@ -3676,10 +3976,11 @@ int32_t cliNotifyImplCb(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp) {
   }
   return 0;
 }
-int32_t cliNotifyCb(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp) {
-  SCliThrd* pThrd = pConn->hostThrd;
-  STrans*   pInst = pThrd->pInst;
+int32_t cliNotifyImplCb(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp) {
+  return cliNotifyImplCbInst(((SCliThrd*)pConn->hostThrd)->pInst, pReq, pResp);
+}
 
+int32_t cliNotifyPrepare(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp) {
   if (pReq != NULL) {
     removeReqFromSendQ(pReq);
     if (pResp->code != TSDB_CODE_SUCCESS) {
@@ -3696,12 +3997,29 @@ int32_t cliNotifyCb(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp) {
       cliPerfLog_epset(pConn, pReq);
     }
   }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t cliNotifyCb(SCliConn* pConn, SCliReq* pReq, STransMsg* pResp) {
+  int32_t code = cliNotifyPrepare(pConn, pReq, pResp);
+  if (code != TSDB_CODE_SUCCESS) return code;
   return cliNotifyImplCb(pConn, pReq, pResp);
 }
 
 void transCloseClient(void* arg) {
   int32_t  code = 0;
   SCliObj* cli = arg;
+  STrans*  pInst = cli->pInst;
+  if (pInst != NULL && pInst->crcInited) {
+    /* Stop this instance from submitting more checksum tasks, then wait without a deadline for
+     * every task already submitted to finish its callback and release its instance reference. */
+    (void)taosThreadMutexLock(&pInst->crcMutex);
+    pInst->crcClosing = 1;
+    while (pInst->crcPending > 0) {
+      (void)taosThreadCondWait(&pInst->crcCond, &pInst->crcMutex);
+    }
+    (void)taosThreadMutexUnlock(&pInst->crcMutex);
+  }
   for (int i = 0; i < cli->numOfThreads; i++) {
     code = cliSendQuit(cli->pThreadObj[i]);
     if (code != 0) {
@@ -3877,7 +4195,10 @@ int32_t transSendRequest(void* pInstRef, const SEpSet* pEpSet, STransMsg* pReq, 
   int32_t   code = 0;
   int8_t    diagAdded = 0;
   int64_t   handle = (int64_t)pReq->info.handle;
-  SCliThrd* pThrd = transGetWorkThrd(pInst, handle);
+  /* A spread request keeps its handle (the server keys task state by it) but is not pinned to the
+   * work thread that owns that handle: it rides the threads round-robin, and with it the
+   * connections it uses, so one stream is received and decoded on several threads. */
+  SCliThrd* pThrd = transGetWorkThrd(pInst, pReq->info.spreadThread ? 0 : handle);
   if (pThrd == NULL) {
     TAOS_CHECK_GOTO(TSDB_CODE_RPC_BROKEN_LINK, NULL, _exception);
   }
@@ -3902,7 +4223,12 @@ int32_t transSendRequest(void* pInstRef, const SEpSet* pEpSet, STransMsg* pReq, 
   STraceId* trace = &pReq->info.traceId;
   tGDebug("%s send request at thread:%08" PRId64 ", dst:%s:%d, app:%p", transLabel(pInst), pThrd->pid,
           EPSET_GET_INUSE_IP(pEpSet), EPSET_GET_INUSE_PORT(pEpSet), pReq->info.ahandle);
-  if ((code = transAsyncSend(pThrd->asyncPool, &(pCliMsg->q))) != 0) {
+  /* Keep everything that belongs to one handle on one async slot: a slot keeps the push order
+   * when the loop drains it, while rotating slots lets two sends of the same stream reach the
+   * wire in the opposite order. Requests whose order does not matter ride different work threads
+   * (see msgInfo.spreadThread) and therefore different pools, so the slot affinity costs them
+   * nothing. */
+  if ((code = transAsyncSendByKey(pThrd->asyncPool, &(pCliMsg->q), (uint64_t)handle, NULL)) != 0) {
     if (diagAdded) diagQidPendingDel(pReq->info.qId);
     destroyReq(pCliMsg);
     transInstRelease((int64_t)pInstRef);
@@ -4533,6 +4859,53 @@ static FORCE_INLINE void logConnMissHit(SCliConn* pConn) {
   //   transQueueRemoveByFilter(&pConn->reqsSentOut, filterToDebug, NULL, &set, 1);
   // }
 }
+#define CLI_FETCH_CONN_TARGET 1
+
+/* Pick (and, while the pool is small, add) a connection for a fetch request. Below the target
+ * connection count a fresh connection is taken from the pool or created; above it the least
+ * loaded connection is used, which keeps the load spread as requests come and go. */
+static int32_t cliGetFetchConn(SCliThrd* pThrd, SCliReq* pReq, SCliConn** ppConn) {
+  char    addr[TSDB_FQDN_LEN + 64] = {0};
+  char*   ip = EPSET_GET_INUSE_IP(pReq->ctx->epSet);
+  int32_t port = EPSET_GET_INUSE_PORT(pReq->ctx->epSet);
+  CONN_CONSTRUCT_HASH_KEY(addr, ip, port);
+
+  SHeap*  pHeap = NULL;
+  int32_t code = getOrCreateHeap(pThrd->connHeapCache, addr, &pHeap);
+  if (code != 0) {
+    return code;
+  }
+
+  int32_t target = pReq->msg.info.spreadThread ? 1 : CLI_FETCH_CONN_TARGET;
+  if (heapSize(pHeap->heap) < target) {
+    SCliConn* pNew = NULL;
+    code = cliGetOrCreateConn(pThrd, pReq, &pNew);
+    if (code == TSDB_CODE_RPC_ASYNC_IN_PROCESS) {
+      return code;
+    }
+    if (code == 0 && pNew != NULL) {
+      int32_t addCode = addConnToHeapCache(pThrd->connHeapCache, pNew);
+      if (addCode != 0 && addCode != TSDB_CODE_DUP_KEY) {
+        tWarn("failed to add conn:%p to heap cache since %s", pNew, tstrerror(addCode));
+      }
+      *ppConn = pNew;
+      return 0;
+    }
+    if (code != 0 && code != TSDB_CODE_RPC_MAX_SESSIONS && code != TSDB_CODE_RPC_NETWORK_BUSY &&
+        code != TSDB_CODE_OUT_OF_MEMORY) {
+      return code;
+    }
+  }
+
+  SCliConn* pTop = NULL;
+  if (transHeapGet(pHeap, &pTop) == 0 && pTop != NULL) {
+    *ppConn = pTop;
+    return 0;
+  }
+
+  return TSDB_CODE_RPC_NETWORK_BUSY;
+}
+
 static SCliConn* getConnFromHeapCache(SHashObj* pConnHeapCache, char* key) {
   int       code = 0;
   SHeap*    pHeap = NULL;

@@ -121,8 +121,7 @@ class TestWalCorruptionSingleReplica:
         tdLog.debug(f"start to execute {__file__}")
 
     def test_wal_corruption_single_replica(self):
-        """taosd starts normally and queries succeed after WAL corruption
-           with walDeleteOnCorruption=true on a single-replica database
+        """taosd starts and queries succeed after single-replica WAL corruption
 
         1. Check 1 dnode is ready
         2. ALTER ALL DNODES 'walDeleteOnCorruption' '1'  (ONE SQL change;

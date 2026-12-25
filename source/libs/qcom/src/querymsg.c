@@ -1017,6 +1017,8 @@ int32_t queryCreateTableMetaFromMsg(STableMetaRsp *msg, bool isStb, STableMeta *
   pTableMeta->isAudit = msg->isAudit;
   pTableMeta->secLvl = msg->secLvl;
   pTableMeta->secureDelete = msg->secureDelete;
+  // explicit set: the bit position differs from STableMetaRsp.flag, which was copied wholesale above
+  pTableMeta->recordRecvTime = msg->recordRecvTime ? 1 : 0;
   if (msg->virtualStb) {
     pTableMeta->virtualStb = 1;
     pTableMeta->hasInheritors = msg->hasInheritors ? 1 : 0;

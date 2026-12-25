@@ -20,7 +20,7 @@ taos> explain verbose true select ts,c71,c91 from table(time_align(table wide_ph
 taos> explain verbose true select ts,c71,c91 from table(time_align(table wide_vs, 'c71:PREV:;c91:PREV:')) where ts >= 1767225604000;
                                                                             QUERY_PLAN                                                                            |
 ===================================================================================================================================================================
- -> Projection (columns=3 width=16 input_order=asc)                                                                                                               |
+ -> Projection (columns=3 width=16 input_order=unknown)                                                                                                               |
        Output: columns=3 width=16                                                                                                                                 |
        Output: Ignore Group Id: true                                                                                                                              |
        Merge ResBlocks: True                                                                                                                                      |

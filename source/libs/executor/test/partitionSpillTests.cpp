@@ -18,11 +18,17 @@
 #include "gtest/gtest.h"
 
 #include <atomic>
+#include <csetjmp>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <vector>
 
+#include "../../test/scopedTempDir.h"
+#include "groupoperatorInt.h"
 #include "groupoperatorTest.h"
+#include "nodes.h"
+#include "querytask.h"
 #include "taoserror.h"
 #include "tdatablock.h"
 #include "tglobal.h"
@@ -386,14 +392,19 @@ TEST(partitionPhaseTest, rejectsMetadataOnlyInput) {
 }
 
 TEST(partitionPhaseTest, invalidOutputDoesNotPartiallyUpdateResult) {
-  SPartitionPhaseTestBlock block = {
-      SCAN_PHASE_MAIN, 1, 3, 10, 1,
+  // The valid group is emitted by the MAIN batch; the invalid NULL-key row arrives in the
+  // NEXT phase, which is collected as its own batch. Keeping the two groups in separate
+  // batches pins the output order: inside one batch the group order follows the group-id
+  // hash and would make this test depend on the hash implementation.
+  SPartitionPhaseTestBlock blocks[2] = {
+      {SCAN_PHASE_MAIN, 1, 2, 10, 1},
+      {SCAN_PHASE_NEXT, 1, 1, 20, 1},
   };
-  block.nullGroupRowMask = uint64_t{1} << 1;
+  blocks[1].nullGroupRowMask = uint64_t{1} << 0;
   auto resultOwner = makePartitionPhaseResult();
   SPartitionPhaseTestResult& result = *resultOwner;
 
-  EXPECT_EQ(partitionTestRunPhased(&block, 1, &result),
+  EXPECT_EQ(partitionTestRunPhased(blocks, 2, &result),
             TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
   EXPECT_EQ(result.outputCount, 1);
   EXPECT_EQ(result.rowCount, 2);
@@ -635,6 +646,402 @@ TEST(partitionPhaseTest, ordersMultipleSpilledGroupsAcrossFragments) {
   EXPECT_EQ(actualGroup8, expectedGroup8);
   expectOutputsInPhase(result, SCAN_PHASE_PREV);
 }
+
+namespace {
+
+// Build a real physical projection so page geometry is picked by the
+// partition operator. The phase harness above supplies fixed test pages.
+class PartitionKeyTest : public testing::Test {
+ protected:
+  SExecTaskInfo task = {};
+  SPartitionPhysiNode* plan = nullptr;
+  SOperatorInfo* op = nullptr;
+  SPartitionOperatorInfo* info = nullptr;
+  SSDataBlock* input = nullptr;
+  SDiskSpace savedSpace = tsTempSpace;
+  EEncryptScope savedScope = tsiEncryptScope;
+  ScopedTestTempDir directory;
+  char savedDir[PATH_MAX] = {};
+  char key[1024 + VARSTR_HEADER_SIZE] = {};
+  int16_t keySlot = 0;
+
+  void SetUp() override {
+    memcpy(savedDir, tsTempDir, sizeof(savedDir));
+    ASSERT_EQ(directory.code, TSDB_CODE_SUCCESS);
+    tstrncpy(tsTempDir, directory.path, PATH_MAX);
+    tsiEncryptScope =
+        static_cast<EEncryptScope>(savedScope & ~DND_CS_QUERY_SPILL);
+  }
+
+  void TearDown() override {
+    partitionSpillTestSetWriteBatchLimit(0);
+    partitionTestSetPrepareOutputFailure(0);
+    partitionTestSetKeyEncodeFailure(0);
+    blockDataDestroy(input);
+    destroyOperator(op);
+    nodesDestroyNode(reinterpret_cast<SNode*>(plan));
+    tsiEncryptScope = savedScope;
+    memcpy(tsTempDir, savedDir, sizeof(savedDir));
+    tsTempSpace = savedSpace;
+  }
+
+  enum Projection { KeyOnly, FixedKeyOnly, TimeAndKey, TimeOnly,
+                    TimeAndShortKey, StringAndShortKey };
+
+  void init(Projection projection, bool ordered = false) {
+    tsTempSpace.size.avail = 1024 * 1024;
+    task.id.str = const_cast<char*>("partition-key-test");
+    bool stringValue = projection == StringAndShortKey;
+    bool narrow = projection == TimeAndShortKey || stringValue;
+    int32_t keyType =
+        narrow ? TSDB_DATA_TYPE_VARCHAR : TSDB_DATA_TYPE_VARBINARY;
+    int32_t keyBytes = narrow ? 16 + VARSTR_HEADER_SIZE : sizeof(key);
+    if (projection == FixedKeyOnly) {
+      keyType = TSDB_DATA_TYPE_BIGINT;
+      keyBytes = sizeof(int64_t);
+    }
+    varDataSetLen(key, narrow ? 12 : 1024);
+    memset(varDataVal(key), 'k', 1024);
+    keySlot = projection == KeyOnly || projection == FixedKeyOnly ? 0 : 1;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PARTITION,
+                            reinterpret_cast<SNode**>(&plan)), 0);
+    plan->needBlockOutputTsOrder = ordered;
+    auto& desc = plan->node.pOutputDataBlockDesc;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_DATABLOCK_DESC,
+                            reinterpret_cast<SNode**>(&desc)), 0);
+    desc->dataBlockId = 2;
+    ASSERT_EQ(createDataBlock(&input), 0);
+    for (int16_t i = 0; i <= keySlot; ++i) {
+      SNode* node = nullptr;
+      ASSERT_EQ(nodesMakeNode(QUERY_NODE_SLOT_DESC, &node), 0);
+      ASSERT_EQ(nodesListMakeStrictAppend(&desc->pSlots, node), 0);
+      auto slot = reinterpret_cast<SSlotDescNode*>(node);
+      slot->slotId = i;
+      slot->output = true;
+      slot->dataType.type = i == keySlot ? keyType : TSDB_DATA_TYPE_TIMESTAMP;
+      slot->dataType.bytes = i == keySlot ? keyBytes : sizeof(TSKEY);
+      if (stringValue && i != keySlot) {
+        slot->dataType.type = TSDB_DATA_TYPE_VARCHAR;
+        slot->dataType.bytes = 56 + VARSTR_HEADER_SIZE;
+      }
+      auto data = createColumnInfoData(slot->dataType.type,
+                                       slot->dataType.bytes, i);
+      ASSERT_EQ(blockDataAppendColInfo(input, &data), 0);
+      desc->totalRowSize += slot->dataType.bytes;
+      desc->outputRowSize += slot->dataType.bytes;
+      ASSERT_EQ(nodesMakeNode(QUERY_NODE_TARGET, &node), 0);
+      ASSERT_EQ(nodesListMakeStrictAppend(&plan->pTargets, node), 0);
+      auto target = reinterpret_cast<STargetNode*>(node);
+      target->dataBlockId = desc->dataBlockId;
+      target->slotId = i;
+      ASSERT_EQ(nodesMakeNode(QUERY_NODE_COLUMN, &target->pExpr), 0);
+      auto col = reinterpret_cast<SColumnNode*>(target->pExpr);
+      col->dataBlockId = 1;
+      col->slotId = i;
+      col->colId = i + 1;
+      col->colType = COLUMN_TYPE_COLUMN;
+      col->node.resType = slot->dataType;
+      if (i == keySlot) {
+        ASSERT_EQ(nodesCloneNode(target->pExpr, &node), 0);
+        ASSERT_EQ(nodesListMakeStrictAppend(&plan->pPartitionKeys, node), 0);
+      }
+    }
+    if (projection == TimeOnly) {
+      (void)nodesListErase(plan->pTargets, plan->pTargets->pTail);
+      (void)nodesListErase(desc->pSlots, desc->pSlots->pTail);
+      desc->totalRowSize -= keyBytes;
+      desc->outputRowSize -= keyBytes;
+    }
+    auto source = static_cast<SOperatorInfo*>(
+        taosMemoryCalloc(1, sizeof(SOperatorInfo)));
+    ASSERT_NE(source, nullptr);
+    setOperatorInfo(source, "PartitionInput", 0, false, OP_OPENED, nullptr,
+                    &task);
+    source->fpSet.getNextFn = [](SOperatorInfo*, SSDataBlock** block) {
+      *block = nullptr;
+      return 0;
+    };
+    ASSERT_EQ(createPartitionOperatorInfo(source, plan, &task, &op), 0);
+    info = static_cast<SPartitionOperatorInfo*>(op->info);
+  }
+
+  static SColumnInfoData* column(SSDataBlock* block, int32_t slot) {
+    return static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock,
+                                                       slot));
+  }
+
+  void writeRows(int32_t rows, int64_t first, bool nullKey = false,
+                 int32_t step = 1) {
+    blockDataCleanup(input);
+    ASSERT_EQ(blockDataEnsureCapacity(input, rows), 0);
+    input->info.rows = rows;
+    input->info.dataLoad = 1;
+    ASSERT_EQ(colDataCopyNItems(column(input, keySlot), 0, key, rows,
+                                nullKey), 0);
+    if (keySlot != 0 &&
+        column(input, 0)->info.type == TSDB_DATA_TYPE_VARCHAR) {
+      char empty[VARSTR_HEADER_SIZE] = {};
+      ASSERT_EQ(colDataCopyNItems(column(input, 0), 0, empty, rows, false), 0);
+    } else if (keySlot != 0) {
+      for (int32_t i = 0; i < rows; ++i) {
+        const int64_t ts = first + i * step;
+        auto data = reinterpret_cast<const char*>(&ts);
+        ASSERT_EQ(colDataSetVal(column(input, 0), i, data, false), 0);
+      }
+    }
+    terrno = 0;
+    int32_t code = setjmp(task.env);
+    ASSERT_EQ(code, 0);
+    doHashPartition(op, input);
+    ASSERT_EQ(terrno, 0);
+  }
+
+  int32_t fetch(SSDataBlock** result) {
+    int32_t code = setjmp(task.env);
+    return code ? code : op->fpSet.getNextFn(op, result);
+  }
+
+  void checkRows(int64_t rows, int64_t nullRows) {
+    int64_t seen = 0;
+    int64_t nulls = 0;
+    while (true) {
+      SSDataBlock* result = nullptr;
+      ASSERT_EQ(fetch(&result), 0);
+      if (!result) break;
+      ASSERT_GT(result->info.rows, 0);
+      ASSERT_NE(result->info.id.groupId, 0U);
+      auto value = column(result, keySlot);
+      for (int32_t i = 0; i < result->info.rows; ++i) {
+        if (colDataIsNull_s(value, i)) {
+          ++nulls;
+        } else {
+          auto actual = colDataGetData(value, i);
+          ASSERT_EQ(varDataLen(actual), varDataLen(key));
+          ASSERT_EQ(memcmp(actual, key, varDataTLen(key)), 0);
+          if (keySlot != 0) {
+            auto ts = colDataGetData(column(result, 0), i);
+            ASSERT_EQ(memcmp(ts, &seen, sizeof(seen)), 0);
+          }
+          ++seen;
+        }
+      }
+    }
+    EXPECT_EQ(seen, rows);
+    EXPECT_EQ(nulls, nullRows);
+  }
+};
+
+TEST_F(PartitionKeyTest, minimumMixedPageDoesNotAllocateKeyCopy) {
+  ASSERT_NO_FATAL_FAILURE(init(TimeAndShortKey));
+  ASSERT_NO_FATAL_FAILURE(writeRows(1, 0));
+  EXPECT_EQ(info->residentBytes, 512);
+  EXPECT_EQ(info->residentKeyBytes, 0);
+  EXPECT_EQ(info->pKeyBlock, nullptr);
+  checkRows(1, 0);
+}
+
+TEST_F(PartitionKeyTest, sameSizeMixedPageDoesNotAllocateKeyCopy) {
+  ASSERT_NO_FATAL_FAILURE(init(StringAndShortKey));
+  ASSERT_NO_FATAL_FAILURE(writeRows(1, 0));
+  EXPECT_EQ(info->residentBytes, 1024);
+  EXPECT_EQ(info->residentKeyBytes, 0);
+  EXPECT_EQ(info->pKeyBlock, nullptr);
+  SSDataBlock* result = nullptr;
+  ASSERT_EQ(fetch(&result), 0);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->info.rows, 1);
+  EXPECT_EQ(varDataLen(colDataGetData(column(result, 0), 0)), 0);
+  auto actual = colDataGetData(column(result, keySlot), 0);
+  ASSERT_EQ(varDataLen(actual), 12);
+  EXPECT_EQ(memcmp(actual, key, varDataTLen(key)), 0);
+}
+
+TEST_F(PartitionKeyTest, unprojectedKeyDoesNotAllocateKeyCopy) {
+  ASSERT_NO_FATAL_FAILURE(init(TimeOnly));
+  ASSERT_NO_FATAL_FAILURE(writeRows(1, 42));
+  EXPECT_EQ(info->residentKeyBytes, 0);
+  EXPECT_EQ(info->pKeyBlock, nullptr);
+  SSDataBlock* result = nullptr;
+  ASSERT_EQ(fetch(&result), 0);
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(taosArrayGetSize(result->pDataBlock), 1U);
+  EXPECT_EQ(result->info.rows, 1);
+  EXPECT_EQ(result->info.window.skey, 42);
+}
+
+TEST_F(PartitionKeyTest, spilledFixedNullClearsPreviousPayload) {
+  ASSERT_NO_FATAL_FAILURE(init(FixedKeyOnly));
+  info->memBudgetBytes = 1;
+  ASSERT_NO_FATAL_FAILURE(writeRows(31, 0, true));
+  ASSERT_GT(info->spillStat.spillBytes, 0);
+  SSDataBlock* result = info->binfo.pRes;
+  ASSERT_EQ(blockDataEnsureCapacity(result, 4096), 0);
+  const size_t bytes = 31 * sizeof(int64_t);
+  memset(column(result, 0)->pData, 0x7f, bytes);
+  ASSERT_EQ(fetch(&result), 0);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->info.rows, 31);
+  for (int32_t i = 0; i < 31; ++i) {
+    EXPECT_TRUE(colDataIsNull_s(column(result, 0), i));
+  }
+  std::vector<char> encoded(blockDataGetBufSize(result));
+  ASSERT_EQ(blockDataToBuf(encoded.data(), result), 0);
+  ASSERT_GE(encoded.size(), bytes);
+  const char zero[bytes] = {};
+  EXPECT_EQ(memcmp(encoded.data() + encoded.size() - bytes, zero, bytes), 0);
+}
+
+TEST_F(PartitionKeyTest, keyOnlyCountsRowsWithoutDataPages) {
+  ASSERT_NO_FATAL_FAILURE(init(KeyOnly));
+  info->memBudgetBytes = 1024;
+  ASSERT_NO_FATAL_FAILURE(writeRows(4097, 0));
+  auto spilled = info->pLastGroupInfo;
+  EXPECT_EQ(spilled->pPageList, nullptr);
+  EXPECT_EQ(spilled->pKey, nullptr);
+  ASSERT_NO_FATAL_FAILURE(writeRows(1, 0, true));
+  auto nullKey = info->pLastGroupInfo;
+  SPartitionDataInfo* groups[] = {spilled, nullKey};
+  EXPECT_TRUE(partitionCheckResidentBytesInvariant(info, groups, 2));
+  EXPECT_TRUE(partitionCheckSpillBucketLevelInvariant(info, nullKey));
+  ASSERT_NO_FATAL_FAILURE(writeRows(1, 0));
+  EXPECT_EQ(taosHashGetSize(info->pGroupSet), 2);
+  EXPECT_EQ(info->spillStat.peakResidentPages, 0);
+  EXPECT_GT(info->spillStat.spillBytes, 0);
+  checkRows(4098, 1);
+}
+
+TEST_F(PartitionKeyTest, writesOneKeyAcrossFragmentsAndResidentTail) {
+  ASSERT_NO_FATAL_FAILURE(init(TimeAndKey));
+  tsiEncryptScope = static_cast<EEncryptScope>(savedScope |
+                                               DND_CS_QUERY_SPILL);
+  ASSERT_NO_FATAL_FAILURE(writeRows(128, 0));
+  auto group = info->pLastGroupInfo;
+  ASSERT_NE(group, nullptr);
+  EXPECT_LT(info->residentBytes, 128 * 1024);
+  EXPECT_GT(info->residentKeyBytes, 1024);
+  EXPECT_LT(info->residentKeyBytes, 2048);
+  info->pLastGroupInfo = nullptr;
+  ASSERT_EQ(partitionSpillGroupBatch(info), 0);
+  EXPECT_EQ(info->residentKeyBytes, 0);
+  auto first = info->spill.fileSize;
+  ASSERT_NO_FATAL_FAILURE(writeRows(128, 128));
+  ASSERT_EQ(info->pLastGroupInfo, group);
+  partitionSpillTestSetWriteBatchLimit(128);
+  ASSERT_EQ(partitionSpillGroup(info, group), 0);
+  auto second = info->spill.fileSize - first;
+  EXPECT_GE(first - second, 1024);
+  EXPECT_LT(second, 2048);
+  EXPECT_EQ(info->spillStat.encryptedSpillCount, 2);
+  ASSERT_NO_FATAL_FAILURE(writeRows(3, 256));
+  EXPECT_EQ(info->residentKeyBytes, 0);
+  checkRows(259, 0);
+}
+
+TEST_F(PartitionKeyTest, failedKeyEncodingLeavesNoResidentKey) {
+  ASSERT_NO_FATAL_FAILURE(init(TimeAndKey));
+  ASSERT_EQ(blockDataEnsureCapacity(input, 1), 0);
+  input->info.rows = 1;
+  input->info.dataLoad = 1;
+  ASSERT_EQ(colDataSetVal(column(input, keySlot), 0, key, false), 0);
+  partitionTestSetKeyEncodeFailure(TSDB_CODE_INVALID_PARA);
+  int32_t code = setjmp(task.env);
+  if (code == 0) {
+    doHashPartition(op, input);
+    FAIL() << "expected key serialization failure";
+  }
+  ASSERT_EQ(code, TSDB_CODE_INVALID_PARA);
+  auto group = info->pLastGroupInfo;
+  ASSERT_NE(group, nullptr);
+  EXPECT_EQ(group->pKey, nullptr);
+  EXPECT_EQ(info->residentKeyBytes, 0);
+  EXPECT_TRUE(partitionCheckResidentBytesInvariant(info, &group, 1));
+  ASSERT_NO_FATAL_FAILURE(writeRows(1, 0));
+  EXPECT_GT(info->residentKeyBytes, 0);
+  checkRows(1, 0);
+}
+
+TEST_F(PartitionKeyTest, resetAfterFailedTransferReleasesKeys) {
+  ASSERT_NO_FATAL_FAILURE(init(TimeAndKey));
+  ASSERT_NO_FATAL_FAILURE(writeRows(8, 0));
+  partitionTestSetPrepareOutputFailure(TSDB_CODE_OUT_OF_MEMORY);
+  SSDataBlock* result = nullptr;
+  EXPECT_EQ(fetch(&result), TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_GT(info->residentKeyBytes, 0);
+  EXPECT_EQ(taosHashGetSize(info->pGroupSet), 1);
+  EXPECT_EQ(taosArrayGetSize(info->sortedGroupArray), 0U);
+  ASSERT_EQ(resetPartitionOperState(op), 0);
+  task.code = TSDB_CODE_SUCCESS;
+  EXPECT_EQ(info->residentKeyBytes, 0);
+  EXPECT_EQ(taosHashGetSize(info->pGroupSet), 0);
+  memset(varDataVal(key), 'x', 1024);
+  ASSERT_NO_FATAL_FAILURE(writeRows(1, 0));
+  checkRows(1, 0);
+}
+
+TEST_F(PartitionKeyTest, preservesRepeatedKeyAcrossDescendingRuns) {
+  ASSERT_NO_FATAL_FAILURE(init(TimeAndKey, true));
+  auto order = static_cast<SBlockOrderInfo*>(
+      taosArrayGet(info->pOrderInfoArr, 0));
+  ASSERT_NE(order, nullptr);
+  order->order = ORDER_DESC;
+  ASSERT_NO_FATAL_FAILURE(writeRows(3, 5, false, -1));
+  ASSERT_NO_FATAL_FAILURE(writeRows(3, 8, false, -1));
+  ASSERT_EQ(partitionSpillGroup(info, info->pLastGroupInfo), 0);
+  SSDataBlock* result = nullptr;
+  for (int64_t first : {5, 8}) {
+    ASSERT_EQ(fetch(&result), 0);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->info.rows, 3);
+    for (int32_t row = 0; row < 3; ++row) {
+      int64_t expected = first - row;
+      auto ts = colDataGetData(column(result, 0), row);
+      auto value = colDataGetData(column(result, keySlot), row);
+      ASSERT_EQ(memcmp(ts, &expected, sizeof(expected)), 0);
+      ASSERT_EQ(varDataLen(value), varDataLen(key));
+      ASSERT_EQ(memcmp(value, key, varDataTLen(key)), 0);
+    }
+  }
+  EXPECT_EQ(fetch(&result), 0);
+  EXPECT_EQ(result, nullptr);
+}
+
+TEST_F(PartitionKeyTest, rejectsInvalidSpilledKeyBeforeReplayingRows) {
+  ASSERT_NO_FATAL_FAILURE(init(TimeAndKey));
+  ASSERT_NO_FATAL_FAILURE(writeRows(2, 0));
+  ASSERT_EQ(partitionSpillGroup(info, info->pLastGroupInfo), 0);
+  int32_t invalidRows = 2;
+  ASSERT_EQ(partitionWriteAt(info->spill.pFile, sizeof(int32_t),
+                             &invalidRows, sizeof(invalidRows)), 0);
+  SSDataBlock* result = nullptr;
+  EXPECT_EQ(fetch(&result), TSDB_CODE_FILE_CORRUPTED);
+  EXPECT_EQ(result, nullptr);
+  EXPECT_EQ(taosHashGetSize(info->pGroupSet), 0);
+  EXPECT_EQ(taosArrayGetSize(info->sortedGroupArray), 1U);
+}
+
+TEST_F(PartitionKeyTest, failedStreamedWriteRetainsKeyForRetry) {
+  ASSERT_NO_FATAL_FAILURE(init(TimeAndKey));
+  partitionSpillTestSetWriteBatchLimit(128);
+  for (size_t part = 0; part < 2; ++part) {
+    ASSERT_NO_FATAL_FAILURE(writeRows(4096, part * 4096));
+    auto group = info->pLastGroupInfo;
+    ASSERT_GT(taosArrayGetSize(group->pPageList), 1U);
+    auto ref = static_cast<SPartitionPageRef*>(
+        taosArrayGetLast(group->pPageList));
+    auto saved = *ref;
+    auto before = info->spill.fileSize;
+    *ref = partitionEncodePageRef(PARTITION_MAX_PAGE_CLASSES, 0);
+    EXPECT_NE(partitionSpillGroup(info, group), 0);
+    *ref = saved;
+    EXPECT_EQ(info->spill.fileSize, before);
+    ASSERT_EQ(taosArrayGetSize(group->fragments), part);
+    EXPECT_EQ(group->residentRows, 4096);
+    ASSERT_EQ(partitionSpillGroup(info, group), 0);
+  }
+  checkRows(8192, 0);
+}
+
+}  // namespace
 
 TEST(partitionSpillTest, selectsGroupWithHighestGrowthLevel) {
   // Growth level, resident rows, and total rows deliberately rank different.

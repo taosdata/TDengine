@@ -411,12 +411,23 @@ static bool stStartupNeedsRows(const SStreamTriggerTask *task) {
           (PLACE_HOLDER_PARTITION_ROWS | PLACE_HOLDER_WROWNUM | PLACE_HOLDER_ROLLUP_TBCOUNT)) != 0;
 }
 
+// Only locally computed intervals have a trustworthy inclusive end.
+// Restored or merged windows still advance from their start alone.
+static void stAdvanceCompleteTimeWindow(SStreamTriggerTask *task,
+                                        STimeWindow *window) {
+  if (task->interval.interval > 0) {
+    getNextTimeWindow(&task->interval, window, TSDB_ORDER_ASC);
+  } else {
+    stTriggerTaskNextTimeWindow(task, window);
+  }
+}
+
 // Truncation finds the earliest covering window. Calendar intervals and fixed slides use different units.
 static bool stTriggerTaskGetLastCoveringWindow(SStreamTriggerTask *task, int64_t ts, STimeWindow *last) {
   *last = stTriggerTaskGetTimeWindow(task, ts);
   while (last->skey < ts) {
     STimeWindow next = *last;
-    stTriggerTaskNextTimeWindow(task, &next);
+    stAdvanceCompleteTimeWindow(task, &next);
     if (next.skey <= last->skey) return false;
     if (next.skey > ts) break;
     *last = next;
@@ -433,7 +444,7 @@ static void stTimeAlignLimitHistoryInterval(SStreamTriggerTask *pTask, STimeAlig
     if (!stTriggerTaskGetLastCoveringWindow(pTask, replay->stableFrom - 1, &last)) return;
     if (pTask->placeHolderBitmap & (PLACE_HOLDER_PREV_WSTART | PLACE_HOLDER_PREV_WEND)) {
       STimeWindow next = last;
-      stTriggerTaskNextTimeWindow(pTask, &next);
+      stAdvanceCompleteTimeWindow(pTask, &next);
       if (next.skey <= last.skey) return;
       last = next;
     }
@@ -1937,9 +1948,14 @@ static int32_t stTriggerTaskSetCalcReqRollupTbCount(SStreamTriggerTask *pTask, S
   return TSDB_CODE_SUCCESS;
 }
 
+static bool stTriggerTaskHasNotifySink(const SStreamTriggerTask *pTask) {
+  return BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NOTIFY_PERSIST) ||
+         taosArrayGetSize(pTask->pNotifyAddrUrls) > 0;
+}
+
 static bool stTriggerTaskNeedNotifyTableName(const SStreamTriggerTask *pTask) {
   return pTask->partitionByTbname && pTask->notifyEventType != STRIGGER_EVENT_WINDOW_NONE &&
-         taosArrayGetSize(pTask->pNotifyAddrUrls) > 0;
+         stTriggerTaskHasNotifySink(pTask);
 }
 
 static int32_t stTriggerTaskGetNotifyTableName(SStreamTriggerTask *pTask, SSHashObj *pGroupColVals, int64_t gid,
@@ -1965,7 +1981,7 @@ static void    stRealtimeGroupDestroy(void *ptr);
 // Add metadatas to the group, which are used to check trigger conditions later.
 static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
                                       const SSTriggerReaderDataKey *pReaderKey, SSTriggerWalMeta *pMeta, int64_t nowNs,
-                                      int64_t virtualUid);
+                                      int64_t virtualUid, SStreamNotifyPersistRound **ppNotifyRound);
 // Use metadatas to check trigger conditions, and generate notification and calculation requests.
 static int32_t stRealtimeGroupCheck(SSTriggerRealtimeGroup *pGroup);
 static int32_t stRealtimeGroupCompareWindows(const void *pLeft, const void *pRight);
@@ -7784,6 +7800,34 @@ static void stHistoryContextAbortNestedLeafEffects(SSTriggerHistoryContext *pCon
   }
 }
 
+// Pure sliding triggers keep their clock phase when a day begins after
+// midnight. Derive it from the UTC-day anchor used by the sparse seek.
+static TSKEY stSlidingDayAnchor(TSKEY ts, const SInterval *iv, int64_t day) {
+  if (ts < INT64_MIN + day || ts == INT64_MAX) return ts;
+  int64_t factor = TSDB_TICK_PER_SECOND(iv->precision);
+  int64_t wall = (ts - day) / day * day;
+  int64_t offset;
+  if (taosGetTimezoneOffsetAtSeconds((time_t)(wall / factor), iv->timezone,
+                                     &offset) != TSDB_CODE_SUCCESS) {
+    return ts;
+  }
+  offset *= factor;
+  if ((offset > 0 && wall < INT64_MIN + offset) ||
+      (offset < 0 && wall > INT64_MAX + offset)) {
+    return ts;
+  }
+  TSKEY start = wall - offset;
+  if (start > ts) {
+    start = taosTimeAdd(start, -day, 'd', iv->precision, iv->timezone);
+  }
+  while (start < ts) {
+    TSKEY next = taosTimeAdd(start, day, 'd', iv->precision, iv->timezone);
+    if (next <= start || next > ts) break;
+    start = next;
+  }
+  return start > ts ? ts : start;
+}
+
 /**
  * @brief Get the time window containing the given timestamp
  *
@@ -7881,16 +7925,8 @@ STimeWindow stTriggerTaskGetTimeWindow(SStreamTriggerTask *pTask, int64_t ts) {
         win.ekey = nextBoundary;
       }
     } else {
-      // truncate to the start of day
-      SInterval interval = {.intervalUnit = 'd',
-                            .slidingUnit = 'd',
-                            .offsetUnit = pInterval->offsetUnit,
-                            .precision = pInterval->precision,
-                            .firstDayOfWeek = pInterval->firstDayOfWeek,
-                            .interval = day,
-                            .sliding = day,
-                            .timezone = pInterval->timezone};
-      int64_t   first = taosTimeTruncate(ts, &interval) + pInterval->offset;
+      int64_t first =
+          stSlidingDayAnchor(ts, pInterval, day) + pInterval->offset;
       if (first >= ts) {
         int64_t prev = first - day;
         win.skey = (ts - prev - 1) / pInterval->sliding * pInterval->sliding + prev + 1;
@@ -7941,16 +7977,8 @@ void stTriggerTaskPrevTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow
     } else {
       pWindow->ekey = pWindow->skey - 1;
       pWindow->skey -= pInterval->sliding;
-      // truncate to the start of day
-      SInterval interval = {.intervalUnit = 'd',
-                            .slidingUnit = 'd',
-                            .offsetUnit = pInterval->offsetUnit,
-                            .precision = pInterval->precision,
-                            .firstDayOfWeek = pInterval->firstDayOfWeek,
-                            .interval = day,
-                            .sliding = day,
-                            .timezone = pInterval->timezone};
-      int64_t   first = taosTimeTruncate(pWindow->skey, &interval) + pInterval->offset;
+      int64_t first =
+          stSlidingDayAnchor(pWindow->skey, pInterval, day) + pInterval->offset;
       if (first > pWindow->skey) {
         first -= day;
       }
@@ -8023,16 +8051,8 @@ void stTriggerTaskNextTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow
     } else {
       pWindow->skey = pWindow->ekey + 1;
       pWindow->ekey += pInterval->sliding;
-      // truncate to the start of day
-      SInterval interval = {.intervalUnit = 'd',
-                            .slidingUnit = 'd',
-                            .offsetUnit = pInterval->offsetUnit,
-                            .precision = pInterval->precision,
-                            .firstDayOfWeek = pInterval->firstDayOfWeek,
-                            .interval = day,
-                            .sliding = day,
-                            .timezone = pInterval->timezone};
-      int64_t   first = taosTimeTruncate(pWindow->ekey, &interval) + pInterval->offset;
+      int64_t first =
+          stSlidingDayAnchor(pWindow->ekey, pInterval, day) + pInterval->offset;
       if (first > pWindow->skey && first < pWindow->ekey) {
         pWindow->ekey = first;
       }
@@ -15143,7 +15163,7 @@ static int32_t stTriggerTaskAddRecalcRequestImpl(SStreamTriggerTask *pTask, SSTr
           stTriggerTaskGetLastCoveringWindow(pTask, pCalcRange->ekey, &win)) {
         if (!isUserRecalc && pTask->interval.interval > 0 &&
             (pTask->placeHolderBitmap & (PLACE_HOLDER_PREV_WSTART | PLACE_HOLDER_PREV_WEND)) != 0) {
-          stTriggerTaskNextTimeWindow(pTask, &win);
+          stAdvanceCompleteTimeWindow(pTask, &win);
         }
         pReq->scanRange.ekey = isUserRecalc ? win.ekey : TMIN(pReq->scanRange.ekey, win.ekey);
       }
@@ -18793,6 +18813,8 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   }
   pTask->pPartitionCols = pPartitionCols;
   pPartitionCols = NULL;
+  pTask->useVirtualTime = pTask->isVirtualTable && !pMsg->pTimeAlign &&
+                          pTask->triggerType != STREAM_TRIGGER_PERIOD;
   pTask->ignoreNoDataTrigger = pMsg->igNoDataTrigger;
   pTask->hasTriggerFilter = pMsg->triggerHasPF;
   pTask->multiGroupBatch = pMsg->enableMultiGroupCalc;
@@ -18890,8 +18912,10 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
       (pTask->triggerType == STREAM_TRIGGER_SLIDING && pTask->interval.interval == 0)) {
     pTask->calcEventType &= ~(STRIGGER_EVENT_WINDOW_OPEN);
     pTask->notifyEventType &= ~(STRIGGER_EVENT_WINDOW_OPEN);
-    if (taosArrayGetSize(pTask->pNotifyAddrUrls) > 0 && pTask->notifyEventType == STRIGGER_EVENT_WINDOW_NONE) {
+    if (stTriggerTaskHasNotifySink(pTask) && pTask->notifyEventType == STRIGGER_EVENT_WINDOW_NONE) {
       pTask->notifyEventType = STRIGGER_EVENT_WINDOW_CLOSE;
+      ST_TASK_DLOG("defaulted time trigger notification event to window close, options:%" PRIx64,
+                   (uint64_t)pTask->addOptions);
     }
   }
   if (!(pTask->calcEventType & (STRIGGER_EVENT_IDLE | STRIGGER_EVENT_RESUME)) &&
@@ -18951,9 +18975,13 @@ int32_t stTriggerTaskDeploy(SStreamTriggerTask *pTask, SStreamTriggerDeployMsg *
   if (BIT_FLAG_TEST_MASK(pMsg->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)) {
     // Virtual nested plans serialize parent SELECT positions. The chain runs directly
     // on the merged block, whose raw columns and PREV outputs precede all predicates.
-    int32_t nextAlignedSlot =
-        pMsg->pTimeAlign ? blockDataGetNumOfCols(pTask->pVirtTrigBlock) + taosArrayGetSize(pMsg->pTimeAlign->pColumns)
-                         : -1;
+    int32_t nextAlignedSlot = -1;
+    if (pMsg->pTimeAlign || pTask->useVirtualTime) {
+      nextAlignedSlot = blockDataGetNumOfCols(pTask->pVirtTrigBlock);
+      if (pMsg->pTimeAlign) {
+        nextAlignedSlot += taosArrayGetSize(pMsg->pTimeAlign->pColumns);
+      }
+    }
     code =
         stTriggerTaskBuildNestedInputProjections(pMsg->pWindowPlan, nextAlignedSlot, &pTask->pNestedInputProjections);
     QUERY_CHECK_CODE(code, lino, _end);
@@ -19013,6 +19041,15 @@ _end:
     pTask->task.status = STREAM_STATUS_FAILED;
   }
   return code;
+}
+
+int32_t stTriggerTaskCloseNotifyPersist(SStreamTriggerTask *pTask, bool dropCommitted) {
+  if (pTask->pHistoryContext != NULL && TD_DLIST_NELES(&pTask->pHistoryContext->pendingNestedLeafEffects) > 0) {
+    ST_TASK_DLOG("abort %d pending nested effects before closing notify persistence",
+                 TD_DLIST_NELES(&pTask->pHistoryContext->pendingNestedLeafEffects));
+    stHistoryContextAbortNestedLeafEffects(pTask->pHistoryContext);
+  }
+  return smCloseTaskNotifyPersist(&pTask->task, dropCommitted);
 }
 
 static int32_t stVerifyReloadProbe(const SStreamReloadProbe *probe, const void *checkpoint, int64_t size,
@@ -19429,6 +19466,11 @@ int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *versi
 int32_t stTriggerTaskUndeployImpl(SStreamTriggerTask **ppTask, const SStreamUndeployTaskMsg *pMsg,
                                   taskUndeplyCallback cb) {
   SStreamTriggerTask *pTask = *ppTask;
+  int32_t             code = stTriggerTaskCloseNotifyPersist(pTask, pMsg->doCleanup);
+  if (code != TSDB_CODE_SUCCESS) {
+    ST_TASK_ELOG("failed to close notify persistence before trigger task undeploy, error:%s", tstrerror(code));
+    return code;
+  }
 
   ST_TASK_DLOG("undeploy trigger task, doCheckpoint: %d, doCleanup: %d", pMsg->doCheckpoint, pMsg->doCleanup);
 
@@ -21280,11 +21322,28 @@ static int32_t stRealtimeNestedPeerSourceLoad(SSTriggerNestedPeerSource *pSource
                                   pSource->pVtableMerger, NULL, &pSource->pOutputBlock, &pSource->rowIndex,
                                   &pSource->endRowIndex, &pSource->waitingForTimeAlignSeed);
     if (code == 0 && pSource->waitingForTimeAlignSeed) return 0;
+  } else if (pSource->pSorter) {
+    code = stNewTimestampSorterNextDataBlock(pSource->pSorter,
+                                             &pSource->pOutputBlock,
+                                             &pSource->rowIndex,
+                                             &pSource->endRowIndex);
   } else {
-    code = pSource->pSorter != NULL ? stNewTimestampSorterNextDataBlock(pSource->pSorter, &pSource->pOutputBlock,
-                                                                        &pSource->rowIndex, &pSource->endRowIndex)
-                                    : stNewVtableMergerNextDataBlock(pSource->pVtableMerger, &pSource->pOutputBlock,
-                                                                     &pSource->rowIndex, &pSource->endRowIndex);
+    SSTriggerNewVtableMerger *merger = pSource->pVtableMerger;
+    bool project = pTask && pTask->useVirtualTime &&
+                   pTask->pNestedInputProjections;
+    if (project) {
+      // The merger only owns slots for the unprojected trigger columns.
+      SArray *cols = merger->pDataBlock->pDataBlock;
+      int32_t raw = blockDataGetNumOfCols(pTask->pVirtTrigBlock);
+      while (taosArrayGetSize(cols) > raw) colDataDestroy(taosArrayPop(cols));
+    }
+    code = stNewVtableMergerNextDataBlock(merger, &pSource->pOutputBlock,
+                                          &pSource->rowIndex,
+                                          &pSource->endRowIndex);
+    if (!code && project && pSource->pOutputBlock) {
+      code = stAppendNestedInputProjectionCols(pTask, pSource->pOutputBlock,
+                                               true);
+    }
   }
   if (code != TSDB_CODE_SUCCESS) {
     pSource->pOutputBlock = NULL;
@@ -22747,6 +22806,11 @@ static int32_t stTriggerTaskProcNestedInputRspAt(SSTriggerRealtimeContext *pCont
   if (pRsp->code != TSDB_CODE_SUCCESS) {
     int32_t responseCode = pRsp->code;
     int32_t clearCode = stRealtimeGroupClearNestedInputOwner(pGroup, true, true, false);
+    if (responseCode == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+        clearCode != TSDB_CODE_SUCCESS) {
+      ST_TASK_ELOG("failed to clear nested input: %s", tstrerror(clearCode));
+      return responseCode;
+    }
     return clearCode != TSDB_CODE_SUCCESS ? clearCode : responseCode;
   }
 
@@ -24378,6 +24442,15 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       QUERY_CHECK_CONDITION(history->manualBatchReaderCount > 0, code, lino, _end, TSDB_CODE_INVALID_STATE);
       --history->manualBatchReaderCount;
     }
+    // A retry cannot change a bound database's precision. Report the
+    // failure on the trigger, including when a manual scan discovered it.
+    if (pRsp->code == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+        (!pAhandle->manualAttempt.chainId ||
+         stTriggerTaskIsCurrentManualResponse(pTask, pAhandle))) {
+      localFailure = true;
+      code = pRsp->code;
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
     if (history != NULL && (!pAhandle->manualAttempt.chainId || stTriggerTaskIsCurrentManualResponse(pTask, pAhandle))) {
       code = stHistoryContextQueuePullRetry(history, pReq, pAhandle, pRsp->code, &retryScheduled);
       if (code != TSDB_CODE_SUCCESS && (pAhandle->manualAttempt.chainId || history->pManualRecalcGroups != NULL)) {
@@ -24774,6 +24847,16 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     bool manual = pAhandle->manualAttempt.chainId != 0;
     SSTriggerHistoryContext *history = stHistoryContextForSession(pTask, pReq->sessionId);
     bool current = manual && stTriggerTaskIsCurrentManualResponse(pTask, pAhandle);
+    if (responseCode == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+        (!manual || current)) {
+      int32_t rc = stTriggerTaskReleaseRequest(pTask, &pReq, false);
+      if (rc != TSDB_CODE_SUCCESS) {
+        ST_TASK_ELOG("failed to release calc request: %s", tstrerror(rc));
+      }
+      localFailure = true;
+      code = responseCode;
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
     bool draining = (history != NULL && history->manualBatchError != TSDB_CODE_SUCCESS) ||
                     (current && history->pManualRecalcRequest->retryScheduled);
     // A Calc using partition rows may have consumed its cached input before the error.
@@ -25055,7 +25138,9 @@ _end:
                            (missingHistoryIndexReader || pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_SEED ||
                             pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_BODY ||
                             pAhandle->paramType == STRIGGER_AHANDLE_PARAM_RESULT_VALIDATE);
-      if (pAhandle != NULL && pAhandle->manualAttempt.chainId != 0 && !missingReader &&
+      if (code != TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+          pAhandle != NULL && pAhandle->manualAttempt.chainId != 0 &&
+          !missingReader &&
           pAhandle->paramType != STRIGGER_AHANDLE_PARAM_TIME_ALIGN_BOUND &&
           !(pTask->pHistoryContext && pTask->pHistoryContext->timeAlignValidation.error == code)) {
         int32_t trackerCode = stTriggerTaskRecordManualCallbackFailure(pTask, pAhandle, code);
@@ -29423,6 +29508,9 @@ static int32_t stRealtimeContextSendPullReq(SSTriggerRealtimeContext *pContext, 
       pReq->timeAlignPrecision = pTask->pTimeAlign ? pTask->pTimeAlign->precision + 1 : 0;
       pReq->physicalWalKeys = pTask->pTimeAlign && pTask->triggerType != STREAM_TRIGGER_PERIOD;
       pReq->physicalWalCells = pReq->physicalWalKeys;
+      if (pTask->useVirtualTime) {
+        pReq->timeAlignPrecision = pTask->precision + 1;
+      }
       pReq->physicalWidths[0] = pProgress->physicalWidths[0];
       pReq->physicalWidths[1] = pProgress->physicalWidths[1];
       pReq->physicalAliases[0] = pProgress->physicalAliases[0];
@@ -33360,14 +33448,18 @@ static int32_t stRealtimeContextAppendIdleList(SSTriggerRealtimeContext *pContex
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t stSendTriggerNotification(SStreamTriggerTask *task, const char *table, int64_t gid,
-                                         const SSTriggerCalcParam *params, int32_t count) {
+// The caller owns *ppNotifyRound and must finish it with streamFinishNotifyRound.
+static int32_t stSendTriggerNotification(SStreamTriggerTask *task, SStreamNotifyPersistRound **ppNotifyRound,
+                                         const char *table, int64_t gid, const SSTriggerCalcParam *params,
+                                         int32_t count) {
   if (atomic_load_8(&task->reloadStandby)) return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
-  return streamSendNotifyContent(&task->task, task->streamName, NULL, table, task->triggerType, gid, task->precision,
-                                 task->pNotifyAddrUrls, task->addOptions, params, count);
+  return streamSendNotifyContentInRound(&task->task, ppNotifyRound, task->streamName, NULL, table, task->triggerType,
+                                        gid, task->precision, task->pNotifyAddrUrls, task->addOptions, params, count,
+                                        NULL, NULL);
 }
 
 static int32_t stRealtimeContextCheckIdleGroup(SSTriggerRealtimeContext *pContext, int64_t nowNs) {
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
   int32_t                 code = TSDB_CODE_SUCCESS;
   int32_t                 lino = 0;
   SStreamTriggerTask     *pTask = pContext->pTask;
@@ -33435,7 +33527,7 @@ static int32_t stRealtimeContextCheckIdleGroup(SSTriggerRealtimeContext *pContex
       char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
       code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
       QUERY_CHECK_CODE(code, lino, _end);
-      code = stSendTriggerNotification(pTask, triggerTableName, pGroup->gid, &param, 1);
+      code = stSendTriggerNotification(pTask, &pNotifyRound, triggerTableName, pGroup->gid, &param, 1);
       taosMemoryFreeClear(pExtraNotifyContent);
       QUERY_CHECK_CODE(code, lino, _end);
       stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
@@ -33451,6 +33543,7 @@ static int32_t stRealtimeContextCheckIdleGroup(SSTriggerRealtimeContext *pContex
   }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   return code;
 }
 
@@ -35443,6 +35536,7 @@ static int32_t stRealtimeContextStartHistory(SStreamTriggerTask *pTask, bool *pW
 }
 
 static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int64_t now) {
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   int64_t             waitingGroups = 0;
@@ -36131,7 +36225,7 @@ _check:
           char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
           code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
           QUERY_CHECK_CODE(code, lino, _end);
-          code = stSendTriggerNotification(pTask, triggerTableName, pGroup->gid,
+          code = stSendTriggerNotification(pTask, &pNotifyRound, triggerTableName, pGroup->gid,
                                            TARRAY_DATA(pContext->pNotifyParams), TARRAY_SIZE(pContext->pNotifyParams));
           QUERY_CHECK_CODE(code, lino, _end);
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
@@ -36807,6 +36901,7 @@ _drive_nested_replay: {
 }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   stRealtimeContextRestoreBusyGroups(pContext, &pBusyGroups);
   if (code == TSDB_CODE_SUCCESS && pContext == pTask->pRealtimeContext && pContext->drainingWalCheckpoint) {
     code = stRealtimeContextCaptureWalCheckpoint(pContext);
@@ -36938,6 +37033,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   SStreamTriggerTask *pTask = pContext->pTask;
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
 
   bool scannedFromZero = pProgress->startVer == 0 && pProgress->lastScanVer == 0;
   pProgress->lastScanVer = pContext->pMetaBlock->info.version;
@@ -36994,7 +37090,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
                 SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
                 SSTriggerReaderDataKey readerKey =
                     stTriggerTaskInternalReaderDataKey(0, pVirtTableInfo->tbUid, pVirtTableInfo->vgId);
-                code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, 0);
+                code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &meta, nowNs, 0, &pNotifyRound);
                 QUERY_CHECK_CODE(code, lino, _end);
                 if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) &&
                     stRealtimeGroupNeedCheck(pGroup) && !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -37047,7 +37143,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
                            vtbUid, otbUid, triggerMeta.ver);
               continue;
             }
-            code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &triggerMeta, nowNs, vtbUid);
+            code = stRealtimeGroupAddMeta(pGroup, vgId, &readerKey, &triggerMeta, nowNs, vtbUid, &pNotifyRound);
             QUERY_CHECK_CODE(code, lino, _end);
             if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) &&
                 stRealtimeGroupNeedCheck(pGroup) && !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -37083,7 +37179,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
           pGroup = *(SSTriggerRealtimeGroup **)px;
         }
         SSTriggerWalMeta meta = {.skey = pSkeys[i], .ekey = pEkeys[i], .ver = pVers[i]};
-        code = stRealtimeGroupAddMeta(pGroup, vgId, NULL, &meta, nowNs, 0);
+        code = stRealtimeGroupAddMeta(pGroup, vgId, NULL, &meta, nowNs, 0, &pNotifyRound);
         QUERY_CHECK_CODE(code, lino, _end);
         if ((pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL) && stRealtimeGroupNeedCheck(pGroup) &&
             !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -37296,6 +37392,7 @@ static int32_t stRealtimeContextProcWalMeta(SSTriggerRealtimeContext *pContext, 
   }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   if (code == TSDB_CODE_SUCCESS && (pContext->pPeriod == NULL || pContext->pPeriod->pReceiving == NULL)) {
     // A reader missing from a restored checkpoint starts at zero and reads the retained WAL.
     if (scannedFromZero) pProgress->zeroStartConfirmed = true;
@@ -40123,10 +40220,13 @@ static int32_t stHistoryContextEnsureCalcDataCache(SSTriggerHistoryContext *pCon
       cleanMode = DATA_CLEAN_EXPIRED;
     }
   }
-  int32_t tsIndex =
-      BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) && stNestedUsesEagerCalcDataCache(pTask)
-          ? pTask->histTrigTsIndex
-          : pTask->histCalcTsIndex;
+  int32_t tsIndex = pTask->histCalcTsIndex;
+  if (BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) &&
+      stNestedUsesEagerCalcDataCache(pTask)) {
+    // The virtual view restores trigger slot order before caching rows.
+    tsIndex = pTask->isVirtualTable ? pTask->trigTsSlotId
+                                    : pTask->histTrigTsIndex;
+  }
   return initStreamDataCache(pTask->task.streamId, pTask->task.taskId, pContext->sessionId, cleanMode, tsIndex,
                              &pContext->pCalcDataCache);
 }
@@ -43148,6 +43248,7 @@ static int32_t stHistoryContextFailManualRequest(SSTriggerHistoryContext *pConte
 }
 
 static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
   int64_t             waitingGroups = 0;
@@ -43576,7 +43677,7 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
           char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
           code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
           QUERY_CHECK_CODE(code, lino, _end);
-          code = stSendTriggerNotification(pTask, triggerTableName, pGroup->gid,
+          code = stSendTriggerNotification(pTask, &pNotifyRound, triggerTableName, pGroup->gid,
                                            TARRAY_DATA(pContext->pNotifyParams), TARRAY_SIZE(pContext->pNotifyParams));
           QUERY_CHECK_CODE(code, lino, _end);
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
@@ -43902,7 +44003,7 @@ _history_force_close:
           char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
           code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
           QUERY_CHECK_CODE(code, lino, _end);
-          code = stSendTriggerNotification(pTask, triggerTableName, pGroup->gid,
+          code = stSendTriggerNotification(pTask, &pNotifyRound, triggerTableName, pGroup->gid,
                                            TARRAY_DATA(pContext->pNotifyParams), TARRAY_SIZE(pContext->pNotifyParams));
           QUERY_CHECK_CODE(code, lino, _end);
           stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
@@ -44207,6 +44308,7 @@ _history_force_close:
   }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   stHistoryContextRestoreBusyGroups(pContext, &pBusyGroups);
   checkEndMonoUs = streamTaskGetMonotonicUs();
   stTaskStatsRecordTriggerCheck(pTask->pStats, true,
@@ -46045,7 +46147,8 @@ void stTestRealtimeGroupClearMetadatas(SSTriggerRealtimeGroup *pGroup) {
 }
 #endif
 
-static int32_t stRealtimeGroupRecordInput(SSTriggerRealtimeGroup *pGroup, int64_t nowNs) {
+static int32_t stRealtimeGroupRecordInput(SSTriggerRealtimeGroup *pGroup, int64_t nowNs,
+                                          SStreamNotifyPersistRound **ppNotifyRound) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
@@ -46099,7 +46202,10 @@ static int32_t stRealtimeGroupRecordInput(SSTriggerRealtimeGroup *pGroup, int64_
         char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
         code = stTriggerTaskGetNotifyTableName(pTask, pContext->pGroupColVals, pGroup->gid, triggerTableName);
         QUERY_CHECK_CODE(code, lino, _end);
-        code = stSendTriggerNotification(pTask, triggerTableName, pGroup->gid, &param, 1);
+        SStreamNotifyPersistRound *pLocalRound = NULL;
+        code = stSendTriggerNotification(pTask, ppNotifyRound ? ppNotifyRound : &pLocalRound, triggerTableName,
+                                         pGroup->gid, &param, 1);
+        streamFinishNotifyRound(&pTask->task, &pLocalRound);
         taosMemoryFreeClear(pExtraNotifyContent);
         QUERY_CHECK_CODE(code, lino, _end);
         stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_NOTIFY, 1, streamTaskGetMonotonicUs());
@@ -46142,7 +46248,7 @@ static int32_t stLimitStartupRead(SSTriggerRealtimeGroup *group, int32_t vgId, c
 
 static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
                                       const SSTriggerReaderDataKey *pReaderKey, SSTriggerWalMeta *pMeta, int64_t nowNs,
-                                      int64_t virtualUid) {
+                                      int64_t virtualUid, SStreamNotifyPersistRound **ppNotifyRound) {
   int32_t                   code = TSDB_CODE_SUCCESS;
   int32_t                   lino = 0;
   SSTriggerRealtimeContext *pContext = pGroup->pContext;
@@ -46167,7 +46273,7 @@ static int32_t stRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vg
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
-  code = stRealtimeGroupRecordInput(pGroup, nowNs);
+  code = stRealtimeGroupRecordInput(pGroup, nowNs, ppNotifyRound);
   QUERY_CHECK_CODE(code, lino, _end);
 
   if (!pTask->isVirtualTable) {
@@ -46308,7 +46414,7 @@ _end:
 int32_t stTestRealtimeGroupAddMeta(SSTriggerRealtimeGroup *pGroup, int32_t vgId,
                                    const SSTriggerReaderDataKey *pReaderKey, SSTriggerWalMeta *pMeta, int64_t nowNs,
                                    int64_t virtualUid) {
-  return stRealtimeGroupAddMeta(pGroup, vgId, pReaderKey, pMeta, nowNs, virtualUid);
+  return stRealtimeGroupAddMeta(pGroup, vgId, pReaderKey, pMeta, nowNs, virtualUid, NULL);
 }
 #endif
 
@@ -46893,6 +46999,7 @@ static int32_t stRealtimeContextAddExtDataSlices(SSTriggerRealtimeContext *pCont
   int32_t             code  = TSDB_CODE_SUCCESS;
   int32_t             lino  = 0;
   SStreamTriggerTask *pTask = pContext->pTask;
+  SStreamNotifyPersistRound *pNotifyRound = NULL;
   SSHashObj          *pSeenTriggerTargets = NULL;
   SSHashObj          *pSeenGroupMetas = NULL;
   SArray             *pSyntheticBindings = NULL;
@@ -47178,7 +47285,8 @@ static int32_t stRealtimeContextAddExtDataSlices(SSTriggerRealtimeContext *pCont
           }
         }
         if (!metaSuppressed && !metaAlreadySeen) {
-          code = stRealtimeGroupAddMeta(pGroup, 0, pTask->isVirtualTable ? &readerKey : NULL, &meta, nowNs, 0);
+          code = stRealtimeGroupAddMeta(pGroup, 0, pTask->isVirtualTable ? &readerKey : NULL, &meta, nowNs, 0,
+                                        &pNotifyRound);
           QUERY_CHECK_CODE(code, lino, _end);
         }
         if (pGroup->oldThreshold < pGroup->newThreshold && !IS_TRIGGER_GROUP_TO_CHECK(pGroup)) {
@@ -47216,6 +47324,7 @@ static int32_t stRealtimeContextAddExtDataSlices(SSTriggerRealtimeContext *pCont
   }
 
 _end:
+  streamFinishNotifyRound(&pTask->task, &pNotifyRound);
   if (pSeenGroupMetas != NULL) {
     tSimpleHashCleanup(pSeenGroupMetas);
     pSeenGroupMetas = NULL;
@@ -47827,12 +47936,6 @@ static int32_t stTriggerTaskSeekSlidingWindow(SStreamTriggerTask *pTask, int64_t
   SInterval *pInterval = &pTask->interval;
   int64_t    sliding = pInterval->sliding;
   int64_t    day = convertTimePrecision(86400000, TSDB_TIME_PRECISION_MILLI, pInterval->precision);
-  SInterval  daily = {.intervalUnit = 'd',
-                      .slidingUnit = 'd',
-                      .precision = pInterval->precision,
-                      .interval = day,
-                      .sliding = day,
-                      .timezone = pInterval->timezone};
 
   while (pWin->ekey < ts) {
     *pPrev = *pWin;
@@ -47853,7 +47956,7 @@ static int32_t stTriggerTaskSeekSlidingWindow(SStreamTriggerTask *pTask, int64_t
       // Before the epoch, truncation's signed division changes the anchor one tick after midnight.
       int64_t utcSpan = nextEnd <= 0 && utcRemainder == 0 ? 1 : day - utcRemainder;
       steps = TMIN(steps, (utcSpan - 1) / sliding + 1);
-      int64_t start = taosTimeTruncate(nextEnd, &daily);
+      int64_t start = stSlidingDayAnchor(nextEnd, pInterval, day);
       int64_t end = taosTimeAdd(start, day, 'd', pInterval->precision, pInterval->timezone);
       int64_t boundary = start + pInterval->offset;
       int64_t limit = end - 1;
@@ -48107,7 +48210,7 @@ static int32_t stRealtimeGroupDoSlidingCheck(SSTriggerRealtimeGroup *pGroup) {
         pContext->needCheckAgain = true;
         break;
       }
-      stTriggerTaskNextTimeWindow(pTask, &newWin.range);
+      stAdvanceCompleteTimeWindow(pTask, &newWin.range);
     }
     stDebug("ext sliding: gid:%" PRId64 " generated %d windows newThreshold:%" PRId64, pGroup->gid,
             (int32_t)TARRAY_SIZE(pContext->pWindows), pGroup->newThreshold);
@@ -51227,7 +51330,7 @@ static void stHistoryGroupDestroyTableMeta(void *ptr) {
 static int32_t stHistoryGroupMetaDataSearch(const void *pLeft, const void *pRight) {
   int64_t                  ts = *(const int64_t *)pLeft;
   const SSTriggerMetaData *pMeta = (const SSTriggerMetaData *)pRight;
-  return ts - pMeta->ekey;
+  return (ts > pMeta->ekey) - (ts < pMeta->ekey);
 }
 
 static int32_t stHistoryGroupAddVirtTableInfo(SSTriggerHistoryGroup *pGroup, const SSTriggerVirtTableInfo *pInfo) {
@@ -52988,10 +53091,12 @@ static void stHistoryNestedClearAlignedView(SSTriggerHistoryPeerSource *source) 
   taosArrayClear(columns);
 }
 
-static int32_t stHistoryNestedProjectAlignedBlock(SSTriggerHistoryPeerSource *source, SStreamTriggerTask *task) {
+static int32_t stHistoryNestedProjectVirtualBlock(
+    SSTriggerHistoryPeerSource *source, SStreamTriggerTask *task) {
   SSDataBlock *block = source->pBlock;
   int32_t      raw = taosArrayGetSize(task->pVirTrigSlots);
-  int32_t      aligned = taosArrayGetSize(task->pTimeAlign->pColumns);
+  int32_t      aligned =
+      task->pTimeAlign ? taosArrayGetSize(task->pTimeAlign->pColumns) : 0;
   int32_t      firstAligned = blockDataGetNumOfCols(task->pVirDataBlock);
   if (!source->pAlignedTriggerView) {
     TAOS_CHECK_RETURN(createDataBlock(&source->pAlignedTriggerView));
@@ -53037,11 +53142,14 @@ static int32_t stHistoryNestedPeerSourcePeek(void *pSourcePtr, SStreamTriggerPee
           *pStatus = STREAM_TRIGGER_PEER_SOURCE_NEED_INPUT;
           return 0;
         }
-        if (code == 0 && pSource->pBlock != NULL) code = stHistoryNestedProjectAlignedBlock(pSource, pTask);
       } else {
         code = stVtableMergerNextDataBlock(pSource->pVtableMerger, &pSource->pBlock);
         pSource->rowIndex = 0;
         pSource->endRowIndex = pSource->pBlock == NULL ? 0 : blockDataGetNumOfRows(pSource->pBlock);
+      }
+      if (!code && pSource->pBlock &&
+          (pTask->pTimeAlign || pTask->useVirtualTime)) {
+        code = stHistoryNestedProjectVirtualBlock(pSource, pTask);
       }
     } else {
       code =
@@ -53192,7 +53300,9 @@ static bool stHistoryTableMetaHasStepData(const SSTriggerHistoryGroup *pGroup, c
   const STimeWindow *pRange = &pGroup->pContext->stepRange;
   for (int32_t i = 0; i < TARRAY_SIZE(pTableMeta->pMetas); ++i) {
     const SSTriggerMetaData *pMeta = TARRAY_GET_ELEM(pTableMeta->pMetas, i);
-    if (pMeta != NULL && pMeta->nrows > 0 && pMeta->ekey >= pRange->skey && pMeta->skey <= pRange->ekey) {
+    // A negative row count flags an estimate, including merged timestamps.
+    if (pMeta && pMeta->nrows != 0 && !IS_TRIGGER_META_DATA_EMPTY(pMeta) &&
+        pMeta->ekey >= pRange->skey && pMeta->skey <= pRange->ekey) {
       return true;
     }
   }
@@ -55875,6 +55985,7 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
       case TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST:
       case TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST:
       case TSDB_CODE_STREAM_VTB_REF_TOO_DEEP:
+      case TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH:
       case TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY:
         return pRsp->code;
       case TSDB_CODE_STREAM_TASK_NOT_EXIST:
@@ -56010,6 +56121,7 @@ static int32_t stRealtimePeriodDispatch(SSTriggerRealtimeContext *pContext, int6
     stRealtimePeriodDestroy(&pState->pDispatch);
   }
   if (pState->pPending != NULL && stRealtimePeriodCanDispatch(pContext)) {
+    SStreamNotifyPersistRound *pNotifyRound = NULL;
     SSTriggerPeriodCycle *pCycle = pState->pPending;
     pState->pPending = NULL;
     pState->pDispatch = pCycle;
@@ -56023,16 +56135,18 @@ static int32_t stRealtimePeriodDispatch(SSTriggerRealtimeContext *pContext, int6
       int64_t                 gid = *(int64_t *)tSimpleHashGetKey(pInputGroup, NULL);
       SSTriggerRealtimeGroup *pGroup = NULL;
       code = stRealtimeContextGetOrCreateGroup(pContext, gid, pInputGroup->vgId, &pGroup);
-      if (code != TSDB_CODE_SUCCESS) return code;
+      if (code != TSDB_CODE_SUCCESS) break;
       if (pInputGroup->hasInput) {
-        code = stRealtimeGroupRecordInput(pGroup, now);
-        if (code != TSDB_CODE_SUCCESS) return code;
+        code = stRealtimeGroupRecordInput(pGroup, now, &pNotifyRound);
+        if (code != TSDB_CODE_SUCCESS) break;
       }
       pGroup->oldThreshold = INT64_MIN;
       pGroup->newThreshold = INT64_MAX;
       if (!IS_TRIGGER_GROUP_TO_CHECK(pGroup)) TD_DLIST_APPEND(&pContext->groupsToCheck, pGroup);
       pInputGroup = tSimpleHashIterate(pCycle->pGroups, pInputGroup, &iter);
     }
+    streamFinishNotifyRound(&pTask->task, &pNotifyRound);
+    if (code != TSDB_CODE_SUCCESS) return code;
     if (stRealtimeContextHasExtProgress(pContext)) {
       return stRealtimeContextCheckExtImpl(pContext, now, true);
     }

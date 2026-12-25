@@ -68,14 +68,19 @@ int32_t taosParseShortWeekday(const char* str);
 %left OR.
 %left AND.
 %left UNION ALL MINUS EXCEPT INTERSECT.
-%left NK_BITAND NK_BITOR NK_LSHIFT NK_RSHIFT NK_PH.
-%left NK_LT NK_GT NK_LE NK_GE NK_EQ NK_NE NK_BANG_NE LIKE MATCH NMATCH REGEXP CONTAINS BETWEEN IS IN.
+%left NK_PH.
+%right NOT.
+%left NK_LT NK_GT NK_LE NK_GE NK_EQ NK_NE NK_BANG_NE LIKE MATCH NMATCH REGEXP RLIKE CONTAINS BETWEEN IS IN.
+%left NK_BITOR.
+%left NK_BITAND.
+%left NK_LSHIFT NK_RSHIFT.
 %left NK_PLUS NK_MINUS.
-%left NK_STAR NK_SLASH NK_REM.
+%left NK_STAR NK_SLASH NK_REM MOD DIV.
+%left NK_BITXOR.
 %left NK_CONCAT.
+%right NK_BITNOT.
 %right FROM.
 
-%right NOT.
 %left NK_ARROW.
 
 %right INNER LEFT RIGHT FULL OUTER SEMI ANTI ASOF WINDOW CROSS JOIN ON
@@ -1414,6 +1419,7 @@ table_options(A) ::= table_options(B) DELETE_MARK duration_list(C).             
 table_options(A) ::= table_options(B) KEEP NK_INTEGER(C).                         { A = setTableOption(pCxt, B, TABLE_OPTION_KEEP, &C); }
 table_options(A) ::= table_options(B) KEEP NK_VARIABLE(C).                        { A = setTableOption(pCxt, B, TABLE_OPTION_KEEP, &C); }
 table_options(A) ::= table_options(B) VIRTUAL NK_INTEGER(C).                      { A = setTableOption(pCxt, B, TABLE_OPTION_VIRTUAL, &C); }
+table_options(A) ::= table_options(B) RECORD_RECV_TIME NK_INTEGER(C).             { A = setTableOption(pCxt, B, TABLE_OPTION_RECORD_RECV_TIME, &C); }
 table_options(A) ::= table_options(B) SECURE_DELETE NK_INTEGER(C).                { A = setTableOption(pCxt, B, TABLE_OPTION_SECURE_DELETE, &C); }
 table_options(A) ::= table_options(B) SECURITY_LEVEL NK_INTEGER(C).              { A = setTableOption(pCxt, B, TABLE_OPTION_SECURITY_LEVEL, &C); }
 
@@ -1426,6 +1432,7 @@ alter_table_option(A) ::= COMMENT NK_STRING(B).                                 
 alter_table_option(A) ::= TTL NK_INTEGER(B).                                      { A.type = TABLE_OPTION_TTL; A.val = B; }
 alter_table_option(A) ::= KEEP NK_INTEGER(B).                                     { A.type = TABLE_OPTION_KEEP; A.val = B; }
 alter_table_option(A) ::= KEEP NK_VARIABLE(B).                                    { A.type = TABLE_OPTION_KEEP; A.val = B; }
+alter_table_option(A) ::= RECORD_RECV_TIME NK_INTEGER(B).                          { A.type = TABLE_OPTION_RECORD_RECV_TIME; A.val = B; }
 alter_table_option(A) ::= SECURE_DELETE NK_INTEGER(B).                            { A.type = TABLE_OPTION_SECURE_DELETE; A.val = B; }
 alter_table_option(A) ::= SECURITY_LEVEL NK_INTEGER(B).                           { A.type = TABLE_OPTION_SECURITY_LEVEL; A.val = B; }
 
@@ -1943,10 +1950,11 @@ stream_config_item(A) ::= NK_ID(B) NK_EQ NK_INTEGER(C).                         
 notification_opt(A) ::= .                                                         { A = NULL; }
 notification_opt(A) ::= NOTIFY NK_LP notify_url_list(B) NK_RP
                         notify_on_opt(C) where_clause_opt(D)
-                        notify_options_opt(E).                                    { A = createStreamNotifyOptions(pCxt, B, C, D, E); }
+                        notify_options_opt(E) notify_persist_opt(F).              { A = createStreamNotifyOptions(pCxt, B, C, D, E, &F); }
 
 %type notify_url_list                                                             { SNodeList* }
 %destructor notify_url_list                                                       { nodesDestroyList($$); }
+notify_url_list(A) ::= .                                                          { A = NULL; }
 notify_url_list(A) ::= NK_STRING(B).                                              { A = createNodeList(pCxt, createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &B)); }
 notify_url_list(A) ::= notify_url_list(B) NK_COMMA NK_STRING(C).                  { A = addNodeToList(pCxt, B, createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &C)); }
 
@@ -1968,6 +1976,12 @@ notify_options_list(A) ::= notify_options_list(B) NK_BITOR notify_option(C).    
 %type notify_option                                                               { int64_t }
 %destructor notify_option                                                         { }
 notify_option(A) ::= NOTIFY_HISTORY.                                              { A = NOTIFY_HISTORY; }
+
+%type notify_persist_opt                                                          { SStreamNotifyPersistClause }
+%destructor notify_persist_opt                                                    { }
+notify_persist_opt(A) ::= .                                                       { A.declared = false; A.hasDb = false; }
+notify_persist_opt(A) ::= NOTIFY_PERSIST.                                         { A.declared = true; A.hasDb = false; }
+notify_persist_opt(A) ::= NOTIFY_PERSIST NK_LP NK_STRING(C) NK_RP.                { A.declared = true; A.hasDb = true; A.dbName = C; }
 
 /***** common part *****/
 
@@ -2159,7 +2173,7 @@ tags_literal(A) ::= NK_MINUS(B) NK_FLOAT(C).                                    
                                                                                     A = createRawValueNode(pCxt, TSDB_DATA_TYPE_DOUBLE, &t, NULL);
                                                                                   }
 
-tags_literal(A) ::= NK_BIN(B).                                                    { A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B, NULL); }
+tags_literal(A) ::= NK_BIN(B).                                                    { A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B, NULL), 0); }
 tags_literal(A) ::= NK_BIN(B) NK_PLUS duration_literal(C).                        {
                                                                                     SToken l = B;
                                                                                     SToken r = getTokenFromRawExprNode(pCxt, C);
@@ -2175,7 +2189,7 @@ tags_literal(A) ::= NK_BIN(B) NK_MINUS duration_literal(C).                     
 tags_literal(A) ::= NK_PLUS(B) NK_BIN(C).                                         {
                                                                                     SToken t = B;
                                                                                     t.n = (C.z + C.n) - B.z;
-                                                                                    A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL);
+                                                                                    A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL), VALUE_FLAG_BINARY_LITERAL_NUMERIC);
                                                                                   }
 tags_literal(A) ::= NK_PLUS(B) NK_BIN NK_PLUS duration_literal(C).                {
                                                                                     SToken l = B;
@@ -2192,7 +2206,7 @@ tags_literal(A) ::= NK_PLUS(B) NK_BIN NK_MINUS duration_literal(C).             
 tags_literal(A) ::= NK_MINUS(B) NK_BIN(C).                                        {
                                                                                     SToken t = B;
                                                                                     t.n = (C.z + C.n) - B.z;
-                                                                                    A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL);
+                                                                                    A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL), VALUE_FLAG_BINARY_LITERAL_NUMERIC | VALUE_FLAG_BINARY_LITERAL_NEGATIVE);
                                                                                   }
 tags_literal(A) ::= NK_MINUS(B) NK_BIN NK_PLUS duration_literal(C).               {
                                                                                     SToken l = B;
@@ -2206,7 +2220,7 @@ tags_literal(A) ::= NK_MINUS(B) NK_BIN NK_MINUS duration_literal(C).            
                                                                                     l.n = (r.z + r.n) - l.z;
                                                                                     A = createRawValueNodeExt(pCxt, TSDB_DATA_TYPE_BINARY, &l, NULL, C);
                                                                                   }
-tags_literal(A) ::= NK_HEX(B).                                                    { A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B, NULL); }
+tags_literal(A) ::= NK_HEX(B).                                                    { A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B, NULL), 0); }
 tags_literal(A) ::= NK_HEX(B) NK_PLUS duration_literal(C).                        {
                                                                                     SToken l = B;
                                                                                     SToken r = getTokenFromRawExprNode(pCxt, C);
@@ -2222,7 +2236,7 @@ tags_literal(A) ::= NK_HEX(B) NK_MINUS duration_literal(C).                     
 tags_literal(A) ::= NK_PLUS(B) NK_HEX(C).                                         {
                                                                                     SToken t = B;
                                                                                     t.n = (C.z + C.n) - B.z;
-                                                                                    A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL);
+                                                                                    A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL), VALUE_FLAG_BINARY_LITERAL_NUMERIC);
                                                                                   }
 tags_literal(A) ::= NK_PLUS(B) NK_HEX NK_PLUS duration_literal(C).                {
                                                                                     SToken l = B;
@@ -2239,7 +2253,7 @@ tags_literal(A) ::= NK_PLUS(B) NK_HEX NK_MINUS duration_literal(C).             
 tags_literal(A) ::= NK_MINUS(B) NK_HEX(C).                                        {
                                                                                     SToken t = B;
                                                                                     t.n = (C.z + C.n) - B.z;
-                                                                                    A = createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL);
+                                                                                    A = markBinaryLiteralValue(createRawValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &t, NULL), VALUE_FLAG_BINARY_LITERAL_NUMERIC | VALUE_FLAG_BINARY_LITERAL_NEGATIVE);
                                                                                   }
 tags_literal(A) ::= NK_MINUS(B) NK_HEX NK_PLUS duration_literal(C).               {
                                                                                     SToken l = B;
@@ -2254,6 +2268,17 @@ tags_literal(A) ::= NK_MINUS(B) NK_HEX NK_MINUS duration_literal(C).            
                                                                                     A = createRawValueNodeExt(pCxt, TSDB_DATA_TYPE_BINARY, &l, NULL, C);
                                                                                   }
 
+tags_literal(A) ::= quoted_binary_literal(B).                                    { A = createBinaryLiteralValueNode(pCxt, &B); }
+tags_literal(A) ::= NK_PLUS(B) quoted_binary_literal(C).                         {
+                                                                                    SToken t = B;
+                                                                                    t.n = (C.z + C.n) - B.z;
+                                                                                    A = markUnaryPlusBinaryLiteral(createBinaryLiteralValueNode(pCxt, &t));
+                                                                                  }
+tags_literal(A) ::= NK_MINUS(B) quoted_binary_literal(C).                        {
+                                                                                    SToken t = B;
+                                                                                    t.n = (C.z + C.n) - B.z;
+                                                                                    A = markBinaryLiteralValue(createBinaryLiteralValueNode(pCxt, &t), VALUE_FLAG_BINARY_LITERAL_NUMERIC | VALUE_FLAG_BINARY_LITERAL_NEGATIVE);
+                                                                                  }
 tags_literal(A) ::= NK_STRING(B).                                                 { A = createRawValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &B, NULL); }
 tags_literal(A) ::= NK_STRING(B) NK_PLUS duration_literal(C).                     {
                                                                                     SToken l = B;
@@ -2301,6 +2326,17 @@ vtags_literal(A) ::= NK_ID(B) NK_DOT NK_ID(C) NK_DOT NK_ID(D).                  
 vtags_literal(A) ::= NK_ID(B) NK_DOT NK_ID(C).                                    { A = createColumnRefNodeFromPair(pCxt, &B, &C); }
 
 /************************************************ literal *************************************************************/
+%type quoted_binary_literal                                                      { SToken }
+%destructor quoted_binary_literal                                                { }
+quoted_binary_literal(A) ::= NK_BIT_LITERAL(B).                                  { A = B; }
+quoted_binary_literal(A) ::= NK_HEX_LITERAL(B).                                  { A = B; }
+
+%type binary_literal                                                             { SToken }
+%destructor binary_literal                                                       { }
+binary_literal(A) ::= quoted_binary_literal(B).                                   { A = B; }
+binary_literal(A) ::= NK_BIN(B).                                                  { A = B; }
+binary_literal(A) ::= NK_HEX(B).                                                  { A = B; }
+
 literal(A) ::= NK_INTEGER(B).                                                     { A = createRawExprNode(pCxt, &B, createValueNode(pCxt, TSDB_DATA_TYPE_UBIGINT, &B)); }
 literal(A) ::= NK_FLOAT(B).                                                       { A = createRawExprNode(pCxt, &B, createValueNode(pCxt, TSDB_DATA_TYPE_DOUBLE, &B)); }
 literal(A) ::= NK_STRING(B).                                                      { A = createRawExprNode(pCxt, &B, createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &B)); }
@@ -2309,6 +2345,7 @@ literal(A) ::= TIMESTAMP(B) NK_STRING(C).                                       
 literal(A) ::= duration_literal(B).                                               { A = B; }
 literal(A) ::= NULL(B).                                                           { A = createRawExprNode(pCxt, &B, createValueNode(pCxt, TSDB_DATA_TYPE_NULL, &B)); }
 literal(A) ::= NK_QUESTION(B).                                                    { A = createRawExprNode(pCxt, &B, createPlaceholderValueNode(pCxt, &B)); }
+literal(A) ::= binary_literal(B).                                                 { A = createRawExprNode(pCxt, &B, createBinaryLiteralValueNode(pCxt, &B)); }
 
 duration_literal(A) ::= NK_VARIABLE(B).                                           { A = createRawExprNode(pCxt, &B, createDurationValueNode(pCxt, &B)); }
 
@@ -2351,6 +2388,9 @@ signed_literal(A) ::= duration_literal(B).                                      
 signed_literal(A) ::= NULL(B).                                                    { A = createValueNode(pCxt, TSDB_DATA_TYPE_NULL, &B); }
 signed_literal(A) ::= literal_func(B).                                            { A = releaseRawExprNode(pCxt, B); }
 signed_literal(A) ::= NK_QUESTION(B).                                             { A = createPlaceholderValueNode(pCxt, &B); }
+signed_literal(A) ::= binary_literal(B).                                          { A = createBinaryLiteralValueNode(pCxt, &B); }
+signed_literal(A) ::= NK_PLUS binary_literal(B).                                  { A = markUnaryPlusBinaryLiteral(createBinaryLiteralValueNode(pCxt, &B)); }
+signed_literal(A) ::= NK_MINUS binary_literal(B).                                 { A = markBinaryLiteralValue(createBinaryLiteralValueNode(pCxt, &B), VALUE_FLAG_BINARY_LITERAL_NUMERIC | VALUE_FLAG_BINARY_LITERAL_NEGATIVE); }
 
 
 %type literal_list                                                                { SNodeList* }
@@ -2469,13 +2509,37 @@ expression(A) ::= function_expression(B) over_clause(C).                        
 expression(A) ::= if_expression(B).                                               { A = B; }
 expression(A) ::= case_when_expression(B).                                        { A = B; }
 expression(A) ::= NK_LP(B) expression(C) NK_RP(D).                                { A = createRawExprNodeExt(pCxt, &B, &D, releaseRawExprNode(pCxt, C)); }
-expression(A) ::= NK_PLUS(B) expr_or_subquery(C).                                 {
+expression(A) ::= NK_PLUS(B) expr_or_subquery(C). [NK_BITNOT]                     {
                                                                                     SToken t = getTokenFromRawExprNode(pCxt, C);
-                                                                                    A = createRawExprNodeExt(pCxt, &B, &t, releaseRawExprNode(pCxt, C));
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &t, markUnaryPlusBinaryLiteral(releaseRawExprNode(pCxt, C)));
                                                                                   }
-expression(A) ::= NK_MINUS(B) expr_or_subquery(C).                                {
+expression(A) ::= NK_MINUS(B) expr_or_subquery(C). [NK_BITNOT]                    {
                                                                                     SToken t = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &B, &t, createOperatorNode(pCxt, OP_TYPE_MINUS, releaseRawExprNode(pCxt, C), NULL));
+                                                                                  }
+// Logical NOT (unary) on any scalar expression. Uses LOGIC_COND_TYPE_NOT so the
+// existing translator and scalar executor handle it as a logic-condition node.
+// [NOT] precedence keeps NOT looser than arithmetic/comparison but tighter than AND/OR.
+expression(A) ::= NOT(B) expr_or_subquery(C). [NOT]                              {
+                                                                                    SToken t = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &t, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_NOT, releaseRawExprNode(pCxt, C), NULL));
+                                                                                  }
+expression(A) ::= NK_BITNOT(B) expr_or_subquery(C). [NK_BITNOT]                   {
+                                                                                    SToken t = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &t, createOperatorNode(pCxt, OP_TYPE_BIT_NOT, releaseRawExprNode(pCxt, C), NULL));
+                                                                                  }
+// Unary `!` is the symbolic form of NOT. [NK_BITNOT] gives it the same
+// precedence as unary minus, tighter than comparisons and keyword NOT;
+// recursing through expr_or_subquery allows `!!expr`.
+expression(A) ::= NK_BANG(B) expr_or_subquery(C). [NK_BITNOT]                     {
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &e, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_NOT, releaseRawExprNode(pCxt, C), NULL));
+                                                                                  }
+// A parenthesized comparison is a boolean_value_expression rather than an
+// expression, so `!(a != b)` needs this dedicated operand form. [NK_BITNOT]
+// keeps the same precedence as the unary `!` rule above.
+expression(A) ::= NK_BANG(B) NK_LP boolean_value_expression(C) NK_RP(D). [NK_BITNOT] {
+                                                                                    A = createRawExprNodeExt(pCxt, &B, &D, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_NOT, releaseRawExprNode(pCxt, C), NULL));
                                                                                   }
 expression(A) ::= expr_or_subquery(B) NK_PLUS expr_or_subquery(C).                {
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
@@ -2502,6 +2566,16 @@ expression(A) ::= expr_or_subquery(B) NK_REM expr_or_subquery(C).               
                                                                                     SToken e = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_REM, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
                                                                                   }
+expression(A) ::= expr_or_subquery(B) MOD expr_or_subquery(C).                    {
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_REM, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
+                                                                                  }
+expression(A) ::= expr_or_subquery(B) DIV expr_or_subquery(C).                    {
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_INT_DIV, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
+                                                                                  }
 expression(A) ::= column_reference(B) NK_ARROW NK_STRING(C).                      {
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
                                                                                     A = createRawExprNodeExt(pCxt, &s, &C, createOperatorNode(pCxt, OP_TYPE_JSON_GET_VALUE, releaseRawExprNode(pCxt, B), createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &C)));
@@ -2515,6 +2589,21 @@ expression(A) ::= expr_or_subquery(B) NK_BITOR expr_or_subquery(C).             
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
                                                                                     SToken e = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_BIT_OR, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
+                                                                                  }
+expression(A) ::= expr_or_subquery(B) NK_BITXOR expr_or_subquery(C).              {
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_BIT_XOR, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
+                                                                                  }
+expression(A) ::= expr_or_subquery(B) NK_LSHIFT expr_or_subquery(C).              {
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_BIT_LSHIFT, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
+                                                                                  }
+expression(A) ::= expr_or_subquery(B) NK_RSHIFT expr_or_subquery(C).              {
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    A = createRawExprNodeExt(pCxt, &s, &e, createOperatorNode(pCxt, OP_TYPE_BIT_RSHIFT, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
                                                                                   }
 
 %type expression_list                                                             { SNodeList* }
@@ -2547,6 +2636,7 @@ column_reference(A) ::= table_name(B) NK_DOT NK_ALIAS(C).                       
 pseudo_column(A) ::= ROWTS(B).                                                    { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 pseudo_column(A) ::= TBNAME(B).                                                   { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 pseudo_column(A) ::= table_name(B) NK_DOT TBNAME(C).                              { A = createRawExprNodeExt(pCxt, &B, &C, createFunctionNode(pCxt, &C, createNodeList(pCxt, createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &B)))); }
+pseudo_column(A) ::= RECV_TIME(B).                                                 { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 pseudo_column(A) ::= QSTART(B).                                                   { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 pseudo_column(A) ::= QEND(B).                                                     { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 pseudo_column(A) ::= QDURATION(B).                                                { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
@@ -2585,9 +2675,100 @@ pseudo_column(A) ::= TIDLESTART(B).                                             
 pseudo_column(A) ::= TIDLEEND(B).                                                 { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 
 function_expression(A) ::= function_name(B) NK_LP expression_list(C) NK_RP(D).                        { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
-function_expression(A) ::= function_name(B) NK_LP NK_RP(C).                                           { A = createRawExprNodeExt(pCxt, &B, &C, createFunctionNode(pCxt, &B, NULL)); }
-function_expression(A) ::= function_name(B) NK_LP NK_ID(C) FROM expr_or_subquery(D) NK_RP(E).      { A = createRawExprNodeExt(pCxt, &B, &E, createFunctionNode(pCxt, &B, addNodeToList(pCxt, createNodeList(pCxt, createIdentifierValueNode(pCxt, &C)), releaseRawExprNode(pCxt, D)))); }
-function_expression(A) ::= function_name(B) NK_LP DISTINCT expression_list(C) NK_RP(D).              { A = createRawExprNodeExt(pCxt, &B, &D, createDistinctFunctionNode(pCxt, &B, C)); }
+function_expression(A) ::=
+  function_name(B) SAMPLE_M4_LP sample_args(C) NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C));
+}
+%type sample_pair { SNodeList* }
+%destructor sample_pair { nodesDestroyList($$); }
+sample_pair(A) ::= expr_or_subquery(B) NK_COMMA expr_or_subquery(C). {
+  A = createNodeList(pCxt, releaseRawExprNode(pCxt, B));
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+%type sample_args { SNodeList* }
+%destructor sample_args { nodesDestroyList($$); }
+sample_args(A) ::= expr_or_subquery(B). {
+  A = createNodeList(pCxt, releaseRawExprNode(pCxt, B));
+}
+sample_args(A) ::= sample_pair(B). { A = B; }
+sample_args(A) ::= sample_pair(B) NK_COMMA boolean_value_expression(C). {
+  A = addNodeToList(pCxt, B, releaseRawExprNode(pCxt, C));
+}
+sample_args(A) ::= sample_scalar_tail(B). { A = B; }
+%type sample_scalar_tail { SNodeList* }
+%destructor sample_scalar_tail { nodesDestroyList($$); }
+sample_scalar_tail(A) ::= sample_pair(B) NK_COMMA expr_or_subquery(C). {
+  A = addNodeToList(pCxt, B, releaseRawExprNode(pCxt, C));
+}
+sample_scalar_tail(A) ::= sample_scalar_tail(B) NK_COMMA expr_or_subquery(C). {
+  A = addNodeToList(pCxt, B, releaseRawExprNode(pCxt, C));
+}
+
+%type function_open { SToken }
+%destructor function_open { }
+function_open(A) ::= function_name(B) NK_LP. { A = B; }
+function_open(A) ::= function_name(B) SAMPLE_M4_LP. { A = B; }
+function_expression(A) ::= function_open(B) NK_RP(C). {
+  A = createRawExprNodeExt(pCxt, &B, &C, createFunctionNode(pCxt, &B, NULL));
+}
+function_expression(A) ::= function_open(B) DISTINCT expression_list(C)
+                           NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D,
+                           createDistinctFunctionNode(pCxt, &B, C));
+}
+
+%type function_from_args { SNodeList* }
+%destructor function_from_args { nodesDestroyList($$); }
+function_from_args(A) ::= NK_ID(B) FROM expr_or_subquery(C). {
+  A = createNodeList(pCxt, createIdentifierValueNode(pCxt, &B));
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+function_expression(A) ::= function_name(B) NK_LP function_from_args(C)
+                           NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C));
+}
+sample_args(A) ::= function_from_args(B). { A = B; }
+%type get_format_args { SNodeList* }
+%destructor get_format_args { nodesDestroyList($$); }
+get_format_args(A) ::= NK_ID(B) NK_COMMA expr_or_subquery(C). {
+  SNode* pType = createValueNode(pCxt, TSDB_DATA_TYPE_VARCHAR, &B);
+  if (pType != NULL) {
+    ((SValueNode*)pType)->notReserved = true;
+  }
+  A = createNodeList(pCxt, pType);
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+get_format_args(A) ::= TIMESTAMP(B) NK_COMMA expr_or_subquery(C). {
+  SNode* pType = createValueNode(pCxt, TSDB_DATA_TYPE_VARCHAR, &B);
+  if (pType != NULL) {
+    ((SValueNode*)pType)->notReserved = true;
+  }
+  A = createNodeList(pCxt, pType);
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+function_expression(A) ::= GET_FORMAT(B) NK_LP get_format_args(C) NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C));
+}
+%type mysql_interval_func { SToken }
+%destructor mysql_interval_func { }
+mysql_interval_func(A) ::= DATE_ADD(B). { A = B; }
+mysql_interval_func(A) ::= DATE_SUB(B). { A = B; }
+mysql_interval_func(A) ::= SUBDATE(B).  { A = B; }
+%type mysql_interval_args { SNodeList* }
+%destructor mysql_interval_args { nodesDestroyList($$); }
+mysql_interval_args(A) ::= expr_or_subquery(B) NK_COMMA INTERVAL expr_or_subquery(C) NK_ID(D). {
+  SNode* pUnit = createValueNode(pCxt, TSDB_DATA_TYPE_VARCHAR, &D);
+  A = createNodeList(pCxt, releaseRawExprNode(pCxt, B));
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+  A = addNodeToList(pCxt, A, pUnit);
+}
+mysql_interval_args(A) ::= expr_or_subquery(B) NK_COMMA expr_or_subquery(C). {
+  A = createNodeList(pCxt, releaseRawExprNode(pCxt, B));
+  A = addNodeToList(pCxt, A, releaseRawExprNode(pCxt, C));
+}
+function_expression(A) ::= mysql_interval_func(B) NK_LP mysql_interval_args(C) NK_RP(D). {
+  A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C));
+}
 function_expression(A) ::= star_func(B) NK_LP star_func_para_list(C) NK_RP(D).                        { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= star_func(B) NK_LP DISTINCT star_func_para_list(C) NK_RP(D).               { A = createRawExprNodeExt(pCxt, &B, &D, createDistinctFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= cols_func(B) NK_LP cols_func_para_list(C) NK_RP(D).                        { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
@@ -2611,7 +2792,15 @@ function_expression(A) ::=
   substr_func(B) NK_LP expr_or_subquery(C) FROM expr_or_subquery(D) NK_RP(E).                         { A = createRawExprNodeExt(pCxt, &B, &E, createSubstrFunctionNode(pCxt, releaseRawExprNode(pCxt, C), releaseRawExprNode(pCxt, D))); }
 function_expression(A) ::=
   substr_func(B) NK_LP expr_or_subquery(C) FROM expr_or_subquery(D) FOR expr_or_subquery(E) NK_RP(F). { A = createRawExprNodeExt(pCxt, &B, &F, createSubstrFunctionNodeExt(pCxt, releaseRawExprNode(pCxt, C), releaseRawExprNode(pCxt, D), releaseRawExprNode(pCxt, E))); }
+/* REGEXP_REPLACE is a keyword only because of the tag-value rule column_tag_expr_value above; accept it
+ * as an ordinary function name as well. The two rules live in different statements and do not conflict. */
+function_expression(A) ::= REGEXP_REPLACE(B) NK_LP expression_list(C) NK_RP(D).                      { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= REPLACE(B) NK_LP expression_list(C) NK_RP(D).                              { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
+/* LEFT and RIGHT are join keywords, INSERT is a statement keyword; they are accepted as function
+ * names only when directly followed by '(', which never happens in their keyword positions. */
+function_expression(A) ::= LEFT(B) NK_LP expression_list(C) NK_RP(D).                                { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
+function_expression(A) ::= RIGHT(B) NK_LP expression_list(C) NK_RP(D).                               { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
+function_expression(A) ::= INSERT(B) NK_LP expression_list(C) NK_RP(D).                              { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= literal_func(B).                                                           { A = B; }
 function_expression(A) ::= LOCALTIME(B).                                                              { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 function_expression(A) ::= LOCALTIMESTAMP(B).                                                         { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
@@ -2826,6 +3015,10 @@ predicate(A) ::= expr_or_subquery(B) IS NOT NULL(C).                            
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
                                                                                     A = createRawExprNodeExt(pCxt, &s, &C, createOperatorNode(pCxt, OP_TYPE_IS_NOT_NULL, releaseRawExprNode(pCxt, B), NULL));
                                                                                   }
+predicate(A) ::= expr_or_subquery(B) IS NK_BOOL(C).                                { A = createIsBooleanTestNode(pCxt, B, &C, false, &C); }
+predicate(A) ::= expr_or_subquery(B) IS NOT NK_BOOL(C).                            { A = createIsBooleanTestNode(pCxt, B, &C, true, &C); }
+predicate(A) ::= expr_or_subquery(B) IS UNKNOWN(C).                                { A = createIsBooleanTestNode(pCxt, B, &C, false, &C); }
+predicate(A) ::= expr_or_subquery(B) IS NOT UNKNOWN(C).                            { A = createIsBooleanTestNode(pCxt, B, &C, true, &C); }
 predicate(A) ::= ISNULL(B) NK_LP expr_or_subquery(C) NK_RP(D).                    {
                                                                                     A = createRawExprNodeExt(pCxt, &B, &D, createOperatorNode(pCxt, OP_TYPE_IS_NULL, releaseRawExprNode(pCxt, C), NULL));
                                                                                   }
@@ -2865,6 +3058,8 @@ compare_op(A) ::= MATCH.                                                        
 compare_op(A) ::= NMATCH.                                                         { A = OP_TYPE_NMATCH; }
 compare_op(A) ::= REGEXP.                                                         { A = OP_TYPE_MATCH; }
 compare_op(A) ::= NOT REGEXP.                                                     { A = OP_TYPE_NMATCH; }
+compare_op(A) ::= RLIKE.                                                          { A = OP_TYPE_MATCH; }
+compare_op(A) ::= NOT RLIKE.                                                      { A = OP_TYPE_NMATCH; }
 compare_op(A) ::= CONTAINS.                                                       { A = OP_TYPE_JSON_CONTAINS; }
 
 %type in_op                                                                       { EOperatorType }
@@ -3151,6 +3346,8 @@ select_list(A) ::= select_list(B) NK_COMMA select_item(C).                      
 
 select_item(A) ::= NK_STAR(B).                                                    { A = createColumnNode(pCxt, NULL, &B); }
 select_item(A) ::= common_expression(B).                                          { A = releaseRawExprNode(pCxt, B); }
+// Shift MOD before deciding whether it is an operator or a projection alias.
+select_item(A) ::= expr_or_subquery(B) MOD(C).                                     { A = setProjectionAlias(pCxt, releaseRawExprNode(pCxt, B), &C); }
 select_item(A) ::= common_expression(B) column_alias(C).                          { A = setProjectionAlias(pCxt, releaseRawExprNode(pCxt, B), &C); }
 select_item(A) ::= common_expression(B) AS column_alias(C).                       { A = setProjectionAlias(pCxt, releaseRawExprNode(pCxt, B), &C); }
 select_item(A) ::= table_name(B) NK_DOT NK_STAR(C).                               { A = createColumnNode(pCxt, &B, &C); }
@@ -3587,9 +3784,9 @@ ext_alter_clause(A) ::= SCHEMA NK_EQ NK_ID(B).                                  
 ext_alter_clause(A) ::= OPTIONS NK_LP NK_RP.                                       { A = createAlterExtClause(pCxt, EXT_ALTER_OPTIONS, NULL, NULL); }
 ext_alter_clause(A) ::= OPTIONS NK_LP ext_option_list(B) NK_RP.                   { A = createAlterExtClause(pCxt, EXT_ALTER_OPTIONS, B, NULL); }
 
-%fallback NK_ID FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP
+%fallback NK_ID MOD FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP GET_FORMAT DATE_ADD DATE_SUB SUBDATE
   FOLLOWING OPEN OVER PRECEDING ROWS UNBOUNDED HOST META VALUE
-  EXTERNAL SOURCE SOURCES REFRESH OPTIONS SCHEMA TYPE PASSWORD REFERENCE.
+  EXTERNAL SOURCE SOURCES REFRESH OPTIONS SCHEMA TYPE PASSWORD REFERENCE UNKNOWN DIV RLIKE.
 %fallback ABORT AFTER ATTACH BEFORE BEGIN BITAND BITNOT BITOR BLOCKS CHANGE COMMA CONCAT CONFLICT COPY DEFERRED DELIMITERS DETACH DIVIDE DOT EACH END FAIL
   FILE FOR GLOB ID IMMEDIATE IMPORT INITIALLY INSTEAD ISNULL KEY MODULES NK_BITNOT NK_SEMI NOTNULL OF PLUS PRIVILEGE RAISE RESTRICT ROW SEMI STAR STATEMENT
   STRICT STRING TIMES VALUES VARIABLE VIEW WAL.
@@ -3638,3 +3835,5 @@ series_tag_list(A) ::= series_tag_list(B) NK_COMMA series_tag_assign(C).        
 %type series_tag_assign                                                              { SNode* }
 %destructor series_tag_assign                                                        { nodesDestroyNode($$); }
 series_tag_assign(A) ::= NK_ID(B) NK_EQ NK_STRING(C).                                { A = createSeriesTagOperatorNode(pCxt, &B, &C); }
+
+%fallback NK_LP SAMPLE_M4_LP.

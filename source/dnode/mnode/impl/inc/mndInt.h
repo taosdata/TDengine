@@ -248,6 +248,9 @@ typedef struct SMnode {
   MndMsgFp       msgFp[TDMT_MAX];
   MndMsgFpExt    msgFpExt[TDMT_MAX];
   SMsgCb         msgCb;
+  // Runtime-only notification-persistence capability per dnode: key = dnodeId (int32), value =
+  // int16 version reported on that dnode's latest status. Cleared when the dnode goes offline, so a
+  // stale declaration can never outlive the process that made it.
   FRunXnodeWrite runXnodeWrite;
   int64_t        ipWhiteVer;
   int64_t        timeWhiteVer;

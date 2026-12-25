@@ -856,18 +856,23 @@ TEST_F(TimezoneTest, DllCachesFollowProcessTimezone) {
 TEST_F(TimezoneTest, ConcurrentExplicitZonesAndCleanup) {
   timezone_t zones[] = {tzalloc("UTC"), tzalloc("America/New_York"), tzalloc("Asia/Shanghai")};
   for (auto tz : zones) ASSERT_NE(tz, nullptr);
-  const time_t             stamp = 1721044800;
-  const int                hours[] = {12, 8, 20};
+  const int hours[] = {12, 8, 20};
   std::atomic<int> errors{0};
   std::vector<std::thread> readers;
   for (int i = 0; i < 6; ++i) {
     readers.emplace_back([&, i]() {
+      const time_t stamp = 1721044800;
       for (int j = 0; j < 2000; ++j) {
         struct tm local = {};
         if (!taosLocalTime(&stamp, &local, nullptr, 0, zones[i % 3]) ||
-            local.tm_hour != hours[i % 3]) ++errors;
+            local.tm_hour != hours[i % 3] ||
+            taosMktime(&local, zones[i % 3]) != stamp) {
+          ++errors;
+        }
         if (!taosLocalTime(&stamp, &local, nullptr, 0, nullptr) ||
-            local.tm_hour != 12) ++errors;
+            local.tm_hour != 12 || taosMktime(&local, nullptr) != stamp) {
+          ++errors;
+        }
       }
     });
   }

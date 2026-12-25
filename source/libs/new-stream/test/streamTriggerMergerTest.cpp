@@ -627,6 +627,28 @@ class StreamHistoryFilteredMergerTest : public ::testing::Test {
   SArray                *metas_ = nullptr;
 };
 
+TEST_F(StreamHistoryFilteredMergerTest, ResumeAfterCompleteVirtualTick) {
+  task_.useVirtualTime = true;
+  constexpr int32_t page = STREAM_RETURN_ROWS_NUM;
+  Prepare({2 * page + 1});
+  SSDataBlock *output = nullptr;
+  for (int32_t start : {1, page + 1}) {
+    ExpectFetch(start);
+    Bind(start, page, false);
+    ASSERT_EQ(0, stVtableMergerNextDataBlock(merger_, &output));
+    ASSERT_EQ(nullptr, output);
+    ASSERT_FALSE(IS_TRIGGER_VTABLE_MERGER_EMPTY(merger_));
+  }
+  ExpectFetch(2 * page + 1);
+  Bind(2 * page + 1, 1, true);
+  ASSERT_EQ(0, stVtableMergerNextDataBlock(merger_, &output));
+  ASSERT_NE(nullptr, output);
+  EXPECT_EQ(1, output->info.rows);
+  auto *original = static_cast<SSTriggerMetaData *>(taosArrayGet(metas_, 0));
+  EXPECT_EQ(1, original->skey);
+  EXPECT_EQ(2 * page + 1, original->ekey);
+}
+
 TEST_F(StreamHistoryFilteredMergerTest, MultipleRawBatchesShareOneMetadataInterval) {
   Prepare({6});
   SSDataBlock *first = MakeBlock(1, 3, false);

@@ -127,8 +127,16 @@ class TestXnodeSixStarWrite:
         tdSql.query("SHOW VARIABLES LIKE 'xnodeDsnProtection'")
         previous = str(tdSql.queryResult[0][1])
         tdSql.execute(f"ALTER ALL DNODES 'xnodeDsnProtection' '{protection}'")
-        tdSql.query("SHOW VARIABLES LIKE 'xnodeDsnProtection'")
-        assert str(tdSql.queryResult[0][1]) == str(protection), tdSql.queryResult
+        # The global config transaction reaches the dnode asynchronously, so
+        # SHOW VARIABLES can still report the old value right after ALTER.
+        deadline = time.time() + 15
+        while True:
+            tdSql.query("SHOW VARIABLES LIKE 'xnodeDsnProtection'")
+            if str(tdSql.queryResult[0][1]) == str(protection):
+                break
+            if time.time() >= deadline:
+                assert str(tdSql.queryResult[0][1]) == str(protection), tdSql.queryResult
+            time.sleep(0.5)
         expected_reboot = "true" if previous != str(protection) else "false"
         assert tdSql.queryResult[0][5] == expected_reboot, tdSql.queryResult
         tdSql.close()

@@ -24,6 +24,9 @@
 
 #include <gtest/gtest.h>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <utility>
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -38,6 +41,7 @@
 
 #include "os.h"
 
+#include "decimal.h"
 #include "filterInt.h"
 #include "filter.h"
 #include "decimal.h"
@@ -46,6 +50,7 @@
 #include "parUtil.h"
 #include "scalar.h"
 #include "sclInt.h"
+#include "sclvector.h"
 #include "stub.h"
 #include "taos.h"
 #include "tconv.h"
@@ -78,6 +83,27 @@ SColumnInfo createColumnInfo(int32_t colId, int32_t type, int32_t bytes) {
   info.type = type;
   info.bytes = bytes;
   return info;
+}
+
+TEST(ScalarTimestampJoinKey, RequiresOneNonNullPrecision) {
+  auto ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+  auto prec = createColumnInfoData(TSDB_DATA_TYPE_TINYINT, sizeof(int8_t), 1);
+  SColumnInfoData result = {};
+  SScalarParam input[2] = {}, output = {};
+  input[0].columnData = &ts;
+  input[1].columnData = &prec;
+  output.columnData = &result;
+  char bitmap = 0;
+  char value = TSDB_TIME_PRECISION_MILLI;
+  prec.nullbitmap = &bitmap;
+  prec.pData = &value;
+
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            timestampJoinKeyFunction(input, 2, &output));
+  input[1].numOfRows = 1;
+  colDataSetNULL(&prec, 0);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            timestampJoinKeyFunction(input, 2, &output));
 }
 
 int64_t scltLeftV = 21, scltRightV = 10;
@@ -501,6 +527,16 @@ int32_t scltMakeColumnNode(SNode **pNode, SSDataBlock **block, int32_t dataType,
   SCL_RET(code);
 }
 
+static int32_t scltResTypeBytes(int32_t resType) {
+  if (IS_STR_DATA_BLOB(resType)) {
+    return (int32_t)BLOBSTR_HEADER_SIZE + 1;
+  }
+  if (IS_VAR_DATA_TYPE(resType)) {
+    return (int32_t)VARSTR_HEADER_SIZE + 1;
+  }
+  return tDataTypes[resType].bytes;
+}
+
 int32_t scltMakeOpNode2(SNode **pNode, EOperatorType opType, int32_t resType, SNode *pLeft, SNode *pRight,
                      bool isReverse) {
   SNode  *node = NULL;
@@ -510,7 +546,7 @@ int32_t scltMakeOpNode2(SNode **pNode, EOperatorType opType, int32_t resType, SN
   }
   SOperatorNode *onode = (SOperatorNode *)node;
   onode->node.resType.type = resType;
-  onode->node.resType.bytes = tDataTypes[resType].bytes;
+  onode->node.resType.bytes = scltResTypeBytes(resType);
 
   onode->opType = opType;
   if (isReverse) {
@@ -533,7 +569,7 @@ int32_t scltMakeOpNode(SNode **pNode, EOperatorType opType, int32_t resType, SNo
   }
   SOperatorNode *onode = (SOperatorNode *)node;
   onode->node.resType.type = resType;
-  onode->node.resType.bytes = tDataTypes[resType].bytes;
+  onode->node.resType.bytes = scltResTypeBytes(resType);
 
   onode->opType = opType;
   onode->pLeft = pLeft;
@@ -649,6 +685,56 @@ TEST(ScalarCompareTest, EmptyColumnsDoNotBroadcastAgainstConstants) {
   }
 }
 
+TEST(ScalarBooleanTestTest, IsOperatorsNeverReturnNull) {
+  struct SCase {
+    EOperatorType opType;
+    int8_t        expected[4];  // rows: NULL, '0', '1', 'abc'
+  };
+  const SCase cases[] = {
+      {OP_TYPE_IS_TRUE,        {0, 0, 1, 0}},
+      {OP_TYPE_IS_FALSE,       {0, 1, 0, 1}},
+      {OP_TYPE_IS_UNKNOWN,     {1, 0, 0, 0}},
+      {OP_TYPE_IS_NOT_TRUE,    {1, 1, 0, 1}},
+      {OP_TYPE_IS_NOT_FALSE,   {1, 0, 1, 0}},
+      {OP_TYPE_IS_NOT_UNKNOWN, {0, 1, 1, 1}},
+  };
+  const char* texts[3] = {"0", "1", "abc"};
+
+  for (int32_t c = 0; c < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++c) {
+    SColumnInfoData input = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, VARSTR_HEADER_SIZE + 8, 0);
+    SColumnInfoData output = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(int8_t), 1);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&input, 4, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&output, 4, true), TSDB_CODE_SUCCESS);
+
+    SScalarParam in = {}, out = {};
+    in.columnData = &input;
+    in.numOfRows = 4;
+    out.columnData = &output;
+
+    colDataSetNULL(&input, 0);
+    for (int32_t r = 1; r < 4; ++r) {
+      char buf[VARSTR_HEADER_SIZE + 8] = {};
+      varDataSetLen(buf, strlen(texts[r - 1]));
+      memcpy(varDataVal(buf), texts[r - 1], strlen(texts[r - 1]));
+      ASSERT_EQ(colDataSetVal(&input, r, buf, false), 0);
+    }
+
+    _bin_scalar_fn_t fn = getBinScalarOperatorFn(cases[c].opType);
+    ASSERT_NE(nullptr, fn) << "opType " << cases[c].opType;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fn(&in, nullptr, &out, TSDB_ORDER_ASC));
+    EXPECT_FALSE(output.hasNull);
+    EXPECT_EQ(4, out.numOfRows);
+    int32_t expectedQualified = 0;
+    for (int32_t r = 0; r < 4; ++r) {
+      EXPECT_EQ(cases[c].expected[r], *(int8_t*)colDataGetData(&output, r)) << "row " << r;
+      expectedQualified += cases[c].expected[r];
+    }
+    EXPECT_EQ(expectedQualified, out.numOfQualified);
+    colDataDestroy(&input);
+    colDataDestroy(&output);
+  }
+}
+
 TEST(ScalarCompareTest, EmptySetsStillProduceOneResultPerInputRow) {
   for (bool remote : {false, true}) {
     for (bool negated : {false, true}) {
@@ -742,6 +828,39 @@ TEST(constantTest, ncharComparisonKeepsLiteralUntouched) {
   ASSERT_EQ(value->node.resType.type, TSDB_DATA_TYPE_VARCHAR);
   ASSERT_EQ(memcmp(varDataVal(value->datum.p), "\xd6\xd0\xce\xc4", 4), 0);
 
+  taosArrayDestroyEx(blocks, scltFreeDataBlock);
+  nodesDestroyNode(rewritten);
+}
+
+TEST(constantTest, binaryLiteralNumericComparisonEvaluatesPerRow) {
+  int32_t inputs[] = {0, 1, 2};
+  uint64_t literal = 1;
+  SSDataBlock *block = NULL;
+  SNode *left = NULL, *right = NULL, *op = NULL;
+  ASSERT_EQ(scltMakeColumnNode(&left, &block, TSDB_DATA_TYPE_INT, sizeof(int32_t), 3, inputs), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&right, TSDB_DATA_TYPE_UBIGINT, &literal), TSDB_CODE_SUCCESS);
+  ((SValueNode *)right)->flag |= VALUE_FLAG_BINARY_LITERAL;
+  ((SValueNode *)right)->translate = true;
+  ASSERT_EQ(scltMakeOpNode(&op, OP_TYPE_EQUAL, TSDB_DATA_TYPE_BOOL, left, right), TSDB_CODE_SUCCESS);
+
+  SNode *rewritten = NULL;
+  ASSERT_EQ(scalarCalculateConstants(op, &rewritten), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(TSDB_DATA_TYPE_UBIGINT, ((SValueNode *)((SOperatorNode *)rewritten)->pRight)->node.resType.type);
+
+  SArray *blocks = taosArrayInit(1, POINTER_BYTES);
+  ASSERT_NE(blocks, nullptr);
+  ASSERT_NE(taosArrayPush(blocks, &block), nullptr);
+  SColumnInfo colInfo = createColumnInfo(1, TSDB_DATA_TYPE_BOOL, sizeof(bool));
+  int16_t dataBlockId = 0, slotId = 0;
+  ASSERT_EQ(scltAppendReservedSlot(blocks, &dataBlockId, &slotId, true, 3, &colInfo), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeTargetNode(&rewritten, dataBlockId, slotId, rewritten), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculate(rewritten, blocks, NULL, NULL), TSDB_CODE_SUCCESS);
+
+  SSDataBlock *resultBlock = *(SSDataBlock **)taosArrayGetLast(blocks);
+  SColumnInfoData *result = (SColumnInfoData *)taosArrayGetLast(resultBlock->pDataBlock);
+  EXPECT_FALSE(*(bool *)colDataGetData(result, 0));
+  EXPECT_TRUE(*(bool *)colDataGetData(result, 1));
+  EXPECT_FALSE(*(bool *)colDataGetData(result, 2));
   taosArrayDestroyEx(blocks, scltFreeDataBlock);
   nodesDestroyNode(rewritten);
 }
@@ -1137,7 +1256,7 @@ TEST(constantTest, ubigint_add_ubigint) {
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
   ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
-  ASSERT_FLOAT_EQ(v->datum.d, (scltLeftV + scltRightV));
+  ASSERT_EQ(v->datum.u, (uint64_t)(scltLeftV + scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1168,7 +1287,7 @@ TEST(constantTest, tinyint_and_smallint) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_SMALLINT, &scltRightV);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1176,8 +1295,8 @@ TEST(constantTest, tinyint_and_smallint) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV & (int64_t)scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV & (int64_t)scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1188,7 +1307,7 @@ TEST(constantTest, utinyint_and_usmallint) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_USMALLINT, &scltRightV);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1196,8 +1315,8 @@ TEST(constantTest, utinyint_and_usmallint) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV & (int64_t)scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV & (int64_t)scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1208,7 +1327,7 @@ TEST(constantTest, uint_and_usmallint) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_USMALLINT, &scltRightV);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1216,8 +1335,8 @@ TEST(constantTest, uint_and_usmallint) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV & (int64_t)scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV & (int64_t)scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1228,7 +1347,7 @@ TEST(constantTest, ubigint_and_uint) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_UINT, &scltRightV);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1236,8 +1355,8 @@ TEST(constantTest, ubigint_and_uint) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV & (int64_t)scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV & (int64_t)scltRightV));
   nodesDestroyNode(res);
 }
 
@@ -1248,7 +1367,7 @@ TEST(constantTest, bigint_or_double) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_DOUBLE, &scltRightVd);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_OR, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_OR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1256,8 +1375,8 @@ TEST(constantTest, bigint_or_double) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, (int64_t)scltLeftV | (int64_t)scltRightVd);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)((int64_t)scltLeftV | (int64_t)scltRightVd));
   nodesDestroyNode(res);
 }
 
@@ -1271,7 +1390,7 @@ TEST(constantTest, int_or_binary) {
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BINARY, binaryStr);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_OR, TSDB_DATA_TYPE_BIGINT, pLeft, pRight);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_OR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
 
   code = scalarCalculateConstants(opNode, &res);
@@ -1279,9 +1398,723 @@ TEST(constantTest, int_or_binary) {
   ASSERT_TRUE(res);
   ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
   SValueNode *v = (SValueNode *)res;
-  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
-  ASSERT_EQ(v->datum.i, scltLeftV | scltRightV);
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)(scltLeftV | scltRightV));
   nodesDestroyNode(res);
+}
+
+TEST(constantTest, int_xor_int) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_INT, &scltLeftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_INT, &scltRightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)(int64_t)scltLeftV ^ (uint64_t)(int64_t)scltRightV);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, negative_bigint_xor_positive) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t  leftV = -1;
+  int64_t  rightV = 1;
+  int32_t  code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, (uint64_t)~(uint64_t)0 - 1);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bigint_lshift) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t  leftV = 1;
+  int64_t  rightV = 63;
+  int32_t  code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_LSHIFT, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 9223372036854775808ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bigint_rshift_negative_operand) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t  leftV = -1;
+  int64_t  rightV = 1;
+  int32_t  code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_RSHIFT, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 9223372036854775807ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, shift_count_out_of_range) {
+  int64_t counts[] = {64, 65, 1000, -1, INT64_MIN};
+  for (int32_t i = 0; i < (int32_t)(sizeof(counts) / sizeof(counts[0])); ++i) {
+    for (int32_t op = 0; op < 2; ++op) {
+      SNode  *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+      int64_t leftV = 8;
+      int32_t code = TSDB_CODE_SUCCESS;
+      code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+      code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &counts[i]);
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+      code = scltMakeOpNode(&opNode, op == 0 ? OP_TYPE_BIT_LSHIFT : OP_TYPE_BIT_RSHIFT, TSDB_DATA_TYPE_UBIGINT,
+                            pLeft, pRight);
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+      code = scalarCalculateConstants(opNode, &res);
+      ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+      ASSERT_TRUE(res);
+      ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+      SValueNode *v = (SValueNode *)res;
+      ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+      ASSERT_EQ(v->datum.u, 0ULL);
+      nodesDestroyNode(res);
+    }
+  }
+}
+
+TEST(constantTest, bigint_bit_not) {
+  SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+  int64_t leftV = 5;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 18446744073709551610ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, nested_bit_not) {
+  SNode *pLeft = NULL, *opNode = NULL, *notNode = NULL, *res = NULL;
+  int64_t leftV = 5;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&notNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, opNode, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(notNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 5ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_not_double_rounds) {
+  // MySQL rounds half away from zero, so 1.9 becomes 2 before the bit operation.
+  SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+  double leftV = 1.9;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_DOUBLE, &leftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 18446744073709551613ULL);  // ~2
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_double_round_half_away_from_zero) {
+  struct {
+    double   in;
+    uint64_t out;
+  } cases[] = {
+      {0.5, 1ULL}, {1.5, 2ULL}, {2.5, 3ULL}, {4.5, 5ULL}, {1.9, 2ULL},
+      {-0.5, (uint64_t)-1}, {-1.5, (uint64_t)-2}, {-2.5, (uint64_t)-3},
+      {-1.9, (uint64_t)-2},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode  *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    int64_t zero = 0;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_DOUBLE, &cases[i].in), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &zero), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    ASSERT_EQ(((SValueNode *)res)->datum.u, cases[i].out);
+    nodesDestroyNode(res);
+  }
+}
+
+TEST(constantTest, bit_op_decimal_rounds_and_clamps) {
+  // MySQL rounds exact values half away from zero and saturates out-of-range
+  // decimals to the signed 64-bit limits.
+  struct {
+    const char *literal;
+    uint8_t     precision;
+    uint8_t     scale;
+    uint64_t    out;
+  } cases[] = {
+      {"1.5", 10, 1, 2ULL},
+      {"2.5", 10, 1, 3ULL},
+      {"5.4999", 10, 4, 5ULL},
+      {"-5.5", 10, 1, (uint64_t)-6},
+      {"18446744073709551615", 30, 0, (uint64_t)INT64_MAX},
+      {"-99999999999999999999", 30, 0, (uint64_t)INT64_MIN},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    Decimal128 dec = {0};
+    ASSERT_EQ(decimal128FromStr(cases[i].literal, (int32_t)strlen(cases[i].literal), cases[i].precision,
+                               cases[i].scale, &dec),
+              TSDB_CODE_SUCCESS);
+
+    SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_VALUE, &pLeft), TSDB_CODE_SUCCESS);
+    SValueNode *pVal = (SValueNode *)pLeft;
+    pVal->node.resType.type = TSDB_DATA_TYPE_DECIMAL;
+    pVal->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_DECIMAL].bytes;
+    pVal->node.resType.precision = cases[i].precision;
+    pVal->node.resType.scale = cases[i].scale;
+    pVal->datum.p = (char *)taosMemoryMalloc(sizeof(Decimal128));
+    ASSERT_TRUE(pVal->datum.p != NULL);
+    memcpy(pVal->datum.p, &dec, sizeof(Decimal128));
+
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    ASSERT_EQ(((SValueNode *)res)->datum.u, ~cases[i].out);
+    nodesDestroyNode(res);
+  }
+}
+
+TEST(constantTest, bit_not_null_operand) {
+  SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_NULL, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_TRUE(v->isNull);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_shift_binary_operand) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  char   binaryStr[64] = {0};
+  int64_t shift = 2;
+  int32_t code = TSDB_CODE_SUCCESS;
+  (void)sprintf(&binaryStr[2], "%d", 128);
+  varDataSetLen(binaryStr, strlen(&binaryStr[2]));
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BINARY, binaryStr);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &shift);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_LSHIFT, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarCalculateConstants(opNode, &res);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  ASSERT_EQ(v->datum.u, 512ULL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_res_type_ubigint) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_TINYINT, &scltLeftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeValueNode(&pRight, TSDB_DATA_TYPE_TINYINT, &scltRightV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarGetOperatorResultType((SOperatorNode *)opNode);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, bit_not_res_type_ubigint) {
+  SNode *pLeft = NULL, *opNode = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  code = scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_TINYINT, &scltLeftV);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_UBIGINT, pLeft, NULL);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+
+  code = scalarGetOperatorResultType((SOperatorNode *)opNode);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, arith_integer_res_type_bigint) {
+  // MySQL promotes arithmetic over two integer operands to a 64-bit integer, and
+  // the result is unsigned when either operand is unsigned. BOOL counts as an
+  // integer operand; integer division stays on DOUBLE.
+  struct {
+    int32_t       leftType;
+    int32_t       rightType;
+    EOperatorType opType;
+    int32_t       expectType;
+  } cases[] = {
+      {TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_TINYINT, OP_TYPE_ADD, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_SMALLINT, TSDB_DATA_TYPE_INT, OP_TYPE_SUB, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_MULTI, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_REM, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_BOOL, TSDB_DATA_TYPE_BOOL, OP_TYPE_ADD, TSDB_DATA_TYPE_BIGINT},
+      {TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_UTINYINT, OP_TYPE_ADD, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_UINT, TSDB_DATA_TYPE_INT, OP_TYPE_MULTI, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_REM, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT, OP_TYPE_DIV, TSDB_DATA_TYPE_DOUBLE},
+      {TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_DOUBLE, OP_TYPE_ADD, TSDB_DATA_TYPE_DOUBLE},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, cases[i].leftType, &scltLeftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, cases[i].rightType, &scltRightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, cases[i].opType, TSDB_DATA_TYPE_INT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, cases[i].expectType);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, arith_string_operand_res_type_double) {
+  // A character operand keeps the arithmetic result on DOUBLE.
+  char   strBuf[16] = {0};
+  (void)memcpy(varDataVal(strBuf), "1", 1);
+  varDataSetLen(strBuf, 1);
+
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_VARCHAR, strBuf), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_INT, &scltRightV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_ADD, TSDB_DATA_TYPE_DOUBLE, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_DOUBLE);
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, arith_integer_minus_res_type_bigint) {
+  // Unary minus on an integer operand yields a signed 64-bit value, even when the
+  // operand is unsigned.
+  int32_t types[] = {TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT};
+  for (int32_t i = 0; i < (int32_t)(sizeof(types) / sizeof(types[0])); ++i) {
+    SNode *pLeft = NULL, *opNode = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, types[i], &scltLeftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_MINUS, TSDB_DATA_TYPE_INT, pLeft, NULL), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_BIGINT);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, arith_integer_keeps_64bit_precision) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t leftV = 9007199254740993LL;  // 2^53 + 1, not representable as DOUBLE
+  int64_t rightV = 1;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_MULTI, TSDB_DATA_TYPE_BIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
+  ASSERT_EQ(v->datum.i, 9007199254740993LL);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, arith_integer_overflow_reports_error) {
+  // 64-bit integer overflow must report an error instead of wrapping or falling
+  // back to DOUBLE, matching MySQL's "BIGINT value is out of range".
+  struct {
+    int64_t       leftV;
+    int64_t       rightV;
+    int32_t       leftType;
+    int32_t       rightType;
+    EOperatorType opType;
+  } cases[] = {
+      {INT64_MAX, 1, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_ADD},
+      {INT64_MAX, 2, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_MULTI},
+      {INT64_MIN, 2, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, OP_TYPE_SUB},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, cases[i].leftType, &cases[i].leftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, cases[i].rightType, &cases[i].rightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, cases[i].opType, TSDB_DATA_TYPE_BIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, arith_integer_division_stays_double) {
+  SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+  int64_t leftV = 5, rightV = 2;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &leftV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &rightV), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_DIV, TSDB_DATA_TYPE_DOUBLE, pLeft, pRight), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_DOUBLE);
+  ASSERT_DOUBLE_EQ(v->datum.d, 2.5);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, arith_integer_remainder_sign_follows_dividend) {
+  struct {
+    int64_t leftV;
+    int64_t rightV;
+    int64_t expect;
+  } cases[] = {{-7, 3, -1}, {7, -3, 1}, {-7, -3, -1}};
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &cases[i].leftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &cases[i].rightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_REM, TSDB_DATA_TYPE_BIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+    SValueNode *v = (SValueNode *)res;
+    ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_BIGINT);
+    ASSERT_EQ(v->datum.i, cases[i].expect);
+    nodesDestroyNode(res);
+  }
+}
+
+TEST(constantTest, arith_mixed_sign_negative_result_reports_error) {
+  // With one unsigned operand the exact result must be representable as an
+  // unsigned 64-bit value, so a negative exact result is out of range.
+  struct {
+    int64_t       leftV;
+    int64_t       rightV;
+    int32_t       leftType;
+    int32_t       rightType;
+    EOperatorType opType;
+  } cases[] = {
+      {-5, 3, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, OP_TYPE_ADD},
+      {-5, 3, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, OP_TYPE_SUB},
+      {-2, 1, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, OP_TYPE_MULTI},
+      {0, 1, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, OP_TYPE_SUB},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, cases[i].leftType, &cases[i].leftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, cases[i].rightType, &cases[i].rightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, cases[i].opType, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, arith_mixed_sign_exact_values) {
+  // A mixed signed / unsigned operation is computed on the mathematical values, so
+  // -1 + 1 is exactly zero and -1 + UINT64_MAX is UINT64_MAX - 1.
+  struct {
+    int64_t  leftV;
+    int64_t  rightV;
+    uint64_t expect;
+  } cases[] = {{-1, 1, 0}, {-1, -1, 18446744073709551614ULL}};
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_BIGINT, &cases[i].leftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_UBIGINT, &cases[i].rightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_ADD, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+    SValueNode *v = (SValueNode *)res;
+    ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+    ASSERT_EQ(v->datum.u, cases[i].expect);
+    nodesDestroyNode(res);
+  }
+}
+
+TEST(constantTest, arith_rem_res_type_follows_dividend) {
+  // % keeps the sign of the dividend, so only the left operand decides whether the
+  // result type is unsigned.
+  struct {
+    int32_t leftType;
+    int32_t rightType;
+    int32_t expectRem;
+    int32_t expectAdd;
+  } cases[] = {
+      {TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_UINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT},
+      {TSDB_DATA_TYPE_UTINYINT, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_UBIGINT},
+  };
+
+  for (int32_t i = 0; i < (int32_t)(sizeof(cases) / sizeof(cases[0])); ++i) {
+    for (int32_t k = 0; k < 2; ++k) {
+      EOperatorType opType = (0 == k) ? OP_TYPE_REM : OP_TYPE_ADD;
+      int32_t       expectType = (0 == k) ? cases[i].expectRem : cases[i].expectAdd;
+      SNode        *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+      ASSERT_EQ(scltMakeValueNode(&pLeft, cases[i].leftType, &scltLeftV), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(scltMakeValueNode(&pRight, cases[i].rightType, &scltRightV), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(scltMakeOpNode(&opNode, opType, TSDB_DATA_TYPE_INT, pLeft, pRight), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, expectType);
+      nodesDestroyNode(opNode);
+    }
+  }
+}
+
+TEST(constantTest, arith_unary_minus_unsigned_reports_error) {
+  // -(UINT64_MAX - 1) does not fit in a signed 64-bit integer; the operand must be
+  // negated as a mathematical value instead of being reinterpreted as signed.
+  int64_t value = (int64_t)-2;  // bit pattern of UINT64_MAX - 1
+
+  SNode *pLeft = NULL, *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_UBIGINT, &value), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_MINUS, TSDB_DATA_TYPE_BIGINT, pLeft, NULL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+  nodesDestroyNode(opNode);
+}
+
+static SNode *scltMakeVarBinaryValueNode(const char *data, int32_t len, int32_t dataType = TSDB_DATA_TYPE_VARBINARY) {
+  char buf[64] = {0};
+  (void)memcpy(varDataVal(buf), data, len);
+  varDataSetLen(buf, len);
+  SNode *node = NULL;
+  EXPECT_EQ(scltMakeValueNode(&node, dataType, buf), TSDB_CODE_SUCCESS);
+  return node;
+}
+
+TEST(constantTest, bit_op_varbinary_res_type) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\xF0\x0F", 2);
+  SNode *pRight = scltMakeVarBinaryValueNode("\xFF\x00", 2);
+  ASSERT_TRUE(pLeft);
+  ASSERT_TRUE(pRight);
+
+  SNode *opNode = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+  ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.bytes, (int32_t)(VARSTR_HEADER_SIZE + 2));
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, bit_op_varbinary_and_eval) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\xF0\x0F", 2);
+  SNode *pRight = scltMakeVarBinaryValueNode("\xFF\x00", 2);
+  ASSERT_TRUE(pLeft);
+  ASSERT_TRUE(pRight);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+  ASSERT_EQ(varDataLen(v->datum.p), 2);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[0], 0xF0);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[1], 0x00);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_varbinary_unequal_length) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\xF0\x0F", 2);
+  SNode *pRight = scltMakeVarBinaryValueNode("\xFF", 1);
+  ASSERT_TRUE(pLeft);
+  ASSERT_TRUE(pRight);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_TSC_INVALID_OPERATION);
+  ASSERT_FALSE(res);
+}
+
+TEST(constantTest, bit_not_varbinary_eval) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\x0F\xF0", 2);
+  ASSERT_TRUE(pLeft);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_NOT, TSDB_DATA_TYPE_VARBINARY, pLeft, NULL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+  ASSERT_EQ(varDataLen(v->datum.p), 2);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[0], 0xF0);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[1], 0x0F);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_shift_varbinary_eval) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\x11\x22", 2);
+  int64_t shift = 8;
+  SNode  *pRight = NULL;
+  ASSERT_TRUE(pLeft);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &shift), TSDB_CODE_SUCCESS);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_LSHIFT, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+  ASSERT_EQ(varDataLen(v->datum.p), 2);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[0], 0x22);
+  ASSERT_EQ((uint8_t)varDataVal(v->datum.p)[1], 0x00);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_reject_geometry) {
+  SNode *pLeft = scltMakeVarBinaryValueNode("\x01", 1, TSDB_DATA_TYPE_GEOMETRY);
+  SNode *pRight = scltMakeVarBinaryValueNode("\x01", 1, TSDB_DATA_TYPE_GEOMETRY);
+  ASSERT_TRUE(pLeft);
+  ASSERT_TRUE(pRight);
+
+  SNode *opNode = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_AND, TSDB_DATA_TYPE_VARBINARY, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_TSC_INVALID_OPERATION);
+  nodesDestroyNode(opNode);
+}
+
+TEST(constantTest, bit_and_or_res_type_ubigint) {
+  int32_t opTypes[] = {OP_TYPE_BIT_AND, OP_TYPE_BIT_OR};
+  for (int32_t i = 0; i < 2; ++i) {
+    SNode *pLeft = NULL, *pRight = NULL, *opNode = NULL;
+    ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_TINYINT, &scltLeftV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_TINYINT, &scltRightV), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeOpNode(&opNode, (EOperatorType)opTypes[i], TSDB_DATA_TYPE_BIGINT, pLeft, pRight),
+              TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarGetOperatorResultType((SOperatorNode *)opNode), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(((SOperatorNode *)opNode)->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+    nodesDestroyNode(opNode);
+  }
+}
+
+TEST(constantTest, bit_op_timestamp_ymdhms) {
+  // MySQL converts a temporal operand to YYYYMMDDHHMMSS in the connection time
+  // zone, dropping the sub-second part.
+  int64_t tsMs = 1700965845123;  // 2023-11-26 10:30:45.123 UTC
+  int64_t zero = 0;
+  SNode  *pLeft = NULL, *pRight = NULL;
+  ASSERT_EQ(scltMakeValueNode(&pLeft, TSDB_DATA_TYPE_TIMESTAMP, &tsMs), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &zero), TSDB_CODE_SUCCESS);
+
+  SNode *opNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(res);
+  SValueNode *v = (SValueNode *)res;
+  ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+
+  // Build the expectation from the same local time the operator uses.
+  time_t    t = (time_t)(tsMs / 1000);
+  struct tm tm = {0};
+  char      buf[64] = {0};
+  ASSERT_NE(taosLocalTime(&t, &tm, buf, (int32_t)sizeof(buf), NULL), nullptr);
+  uint64_t expected = (uint64_t)(((int64_t)(tm.tm_year + 1900) * 100 + (tm.tm_mon + 1)) * 100 + tm.tm_mday);
+  expected = (expected * 100 + tm.tm_hour) * 100 + tm.tm_min;
+  expected = expected * 100 + tm.tm_sec;
+
+  ASSERT_EQ(v->datum.u, expected);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, bit_op_string_integer_parse) {
+  // Strings are read directly as integers: the whole 64-bit value is preserved
+  // and parsing stops at the first non-digit instead of going through DOUBLE.
+  const char *values[] = {"18446744073709551615", "1.9", "abc", "-1", " 42xyz"};
+  uint64_t    expected[] = {UINT64_MAX, 1, 0, UINT64_MAX, 42};
+  for (int32_t i = 0; i < 5; ++i) {
+    SNode *pLeft = scltMakeVarBinaryValueNode(values[i], (int32_t)strlen(values[i]), TSDB_DATA_TYPE_BINARY);
+    int64_t zero = 0;
+    SNode  *pRight = NULL;
+    ASSERT_TRUE(pLeft);
+    ASSERT_EQ(scltMakeValueNode(&pRight, TSDB_DATA_TYPE_BIGINT, &zero), TSDB_CODE_SUCCESS);
+
+    SNode *opNode = NULL, *res = NULL;
+    ASSERT_EQ(scltMakeOpNode(&opNode, OP_TYPE_BIT_XOR, TSDB_DATA_TYPE_UBIGINT, pLeft, pRight), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scalarCalculateConstants(opNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_TRUE(res);
+    SValueNode *v = (SValueNode *)res;
+    ASSERT_EQ(v->node.resType.type, TSDB_DATA_TYPE_UBIGINT);
+    ASSERT_EQ(v->datum.u, expected[i]);
+    nodesDestroyNode(res);
+  }
 }
 
 TEST(constantTest, int_greater_double) {
@@ -2649,8 +3482,8 @@ TEST(columnTest, json_column_logic_op) {
 
   (void)printf("--------------------json null---null {1, 8, 2, 2, 3, 0, 0, 0, 0}------------------\n");
 
-  key = "k3";  // (null is true) return NULL, so use DBL_MAX represent NULL
-  double eRes2[len + len1] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, 1, 0, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
+  key = "k3";  // JSON NULL keeps the legacy NULL result for most operators; boolean tests never return NULL
+  double eRes2[len + len1] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, 1, 0, 0, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
   for (int i = 0; i < len; i++) {
     code = makeCalculate(row, key, TSDB_DATA_TYPE_INT, &input[i], eRes2[i], op[i], false);
     ASSERT_EQ(code, TSDB_CODE_SUCCESS);
@@ -2798,8 +3631,8 @@ TEST(columnTest, json_column_logic_op) {
 
   (void)printf("---------------------json not exist-- NULL {1, 8, 2, 2, 3, 0, 0, 0, 0}------------------\n");
 
-  key = "k10";  // (NULL is true) return NULL, so use DBL_MAX represent NULL
-  double eRes9[len + len1] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, 1, 0, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
+  key = "k10";  // missing JSON key keeps legacy NULL for most operators; boolean tests never return NULL
+  double eRes9[len + len1] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX, 1, 0, 0, DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
   for (int i = 0; i < len; i++) {
     code = makeCalculate(row, key, TSDB_DATA_TYPE_INT, &input[i], eRes9[i], op[i], false);
     ASSERT_EQ(code, TSDB_CODE_SUCCESS);
@@ -4717,6 +5550,256 @@ TEST(ScalarFunctionTest, lowerFunction_reassigned_varchar_column) {
   scltDestroyDataBlock(pOutput);
 }
 
+TEST(ScalarFunctionTest, hexFunction_bytes_and_null) {
+  const int32_t rowNum = 3;
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+  char          text[VARSTR_HEADER_SIZE + 3] = {0};
+  char          empty[VARSTR_HEADER_SIZE] = {0};
+
+  varDataSetLen(text, 3);
+  (void)memcpy(varDataVal(text), "abc", 3);
+  varDataSetLen(empty, 0);
+
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_VARCHAR, NULL, rowNum, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, rowNum, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 0, text, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 1, empty, false), TSDB_CODE_SUCCESS);
+  colDataSetNULL(pInput->columnData, 2);
+  ASSERT_TRUE(colDataIsNull_s(pInput->columnData, 2));
+
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(pOutput->numOfRows, rowNum);
+
+  const char *row0 = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(row0), 6);
+  ASSERT_EQ(memcmp(varDataVal(row0), "616263", 6), 0);
+  const char *row1 = colDataGetData(pOutput->columnData, 1);
+  ASSERT_EQ(varDataLen(row1), 0);
+  ASSERT_TRUE(colDataIsNull_s(pOutput->columnData, 2));
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, hexFunction_numeric_twos_complement) {
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+  int64_t       value = -1;
+
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_BIGINT, &value, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+
+  const char *row0 = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(row0), 16);
+  ASSERT_EQ(memcmp(varDataVal(row0), "FFFFFFFFFFFFFFFF", 16), 0);
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, hexFunction_numeric_edges_and_rounding) {
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+
+  /* HEX(0) must keep a single "0" rather than an empty string. */
+  int64_t value = 0;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_BIGINT, &value, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *zero = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(zero), 1);
+  ASSERT_EQ(memcmp(varDataVal(zero), "0", 1), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  /* HEX(255) == "FF". */
+  value = 255;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_BIGINT, &value, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *positive = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(positive), 2);
+  ASSERT_EQ(memcmp(varDataVal(positive), "FF", 2), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  /* BOOL input follows the same numeric path: HEX(TRUE) == "1". */
+  int8_t boolValue = 1;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_TINYINT, &boolValue, 1, true), TSDB_CODE_SUCCESS);
+  pInput->columnData->info.type = TSDB_DATA_TYPE_BOOL;
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *boolHex = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(boolHex), 1);
+  ASSERT_EQ(memcmp(varDataVal(boolHex), "1", 1), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  /* CAST AS SIGNED rounds half away from zero: 1.5 -> 2, -1.5 -> -2. */
+  double doubleValue = 1.5;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &doubleValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *roundedUp = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(roundedUp), 1);
+  ASSERT_EQ(memcmp(varDataVal(roundedUp), "2", 1), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  doubleValue = -1.5;
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &doubleValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *roundedDown = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(roundedDown), 16);
+  ASSERT_EQ(memcmp(varDataVal(roundedDown), "FFFFFFFFFFFFFFFE", 16), 0);
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, hexFunction_non_finite_double) {
+  struct Case {
+    double      value;
+    const char *expected;
+  };
+  const Case cases[] = {
+      {std::numeric_limits<double>::infinity(), "7FFFFFFFFFFFFFFF"},
+      {-std::numeric_limits<double>::infinity(), "8000000000000000"},
+      {1e300, "7FFFFFFFFFFFFFFF"},
+      {-1e300, "8000000000000000"},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.expected);
+    SScalarParam *pInput = NULL;
+    SScalarParam *pOutput = NULL;
+    double        value = c.value;
+    ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &value, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+    const char *row0 = colDataGetData(pOutput->columnData, 0);
+    ASSERT_EQ(varDataLen(row0), 16);
+    EXPECT_EQ(memcmp(varDataVal(row0), c.expected, 16), 0);
+    scltDestroyDataBlock(pInput);
+    scltDestroyDataBlock(pOutput);
+  }
+
+  /* NaN has no BIGINT value, so HEX(NaN) is NULL. */
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+  double        nanValue = std::numeric_limits<double>::quiet_NaN();
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_DOUBLE, &nanValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARCHAR, NULL, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(hexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(colDataIsNull_s(pOutput->columnData, 0));
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, hexFunction_result_too_long) {
+  const int32_t srcLen = (TSDB_MAX_FIELD_LEN - VARSTR_HEADER_SIZE) / 2 + 1;
+  std::string   value(srcLen, 'A');
+
+  SScalarParam input = {0}, output = {0};
+  scltMakeRawStringParam(&input, TSDB_DATA_TYPE_VARCHAR, value.data(), srcLen);
+  input.columnData->info.bytes = TSDB_MAX_FIELD_LEN;
+  scltMakeRawStringParam(&output, TSDB_DATA_TYPE_VARCHAR, "", 0);
+  output.columnData->info.bytes = TSDB_MAX_FIELD_LEN;
+
+  /* An oversized row becomes NULL; it must not fail the whole query. */
+  EXPECT_EQ(hexFunction(&input, 1, &output), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(output.numOfRows, 1);
+  EXPECT_TRUE(colDataIsNull_s(output.columnData, 0));
+
+  colDataDestroy(input.columnData);
+  taosMemoryFree(input.columnData);
+  colDataDestroy(output.columnData);
+  taosMemoryFree(output.columnData);
+}
+
+TEST(ScalarFunctionTest, hexUnhexNcharInputUsesUtf8) {
+  void *utf8Cxt = taosConvInit("UTF-8");
+  ASSERT_NE(utf8Cxt, nullptr);
+
+  /* HEX(NCHAR '汉') uses UTF-8 bytes E6B189. */
+  const TdUcs4 han = 0x6C49;
+  SScalarParam input = {0}, output = {0};
+  scltMakeRawStringParam(&input, TSDB_DATA_TYPE_NCHAR, &han, sizeof(han));
+  input.charsetCxt = utf8Cxt;
+  scltMakeRawStringParam(&output, TSDB_DATA_TYPE_VARCHAR, "", 0);
+  output.columnData->info.bytes = VARSTR_HEADER_SIZE + 16;
+
+  EXPECT_EQ(hexFunction(&input, 1, &output), TSDB_CODE_SUCCESS);
+  const char *hex = colDataGetData(output.columnData, 0);
+  EXPECT_EQ(varDataLen(hex), 6);
+  EXPECT_EQ(memcmp(varDataVal(hex), "E6B189", 6), 0);
+
+  colDataDestroy(input.columnData);
+  taosMemoryFree(input.columnData);
+  colDataDestroy(output.columnData);
+  taosMemoryFree(output.columnData);
+
+  /* UNHEX(NCHAR '4d') decodes the hex digits after UTF-8 conversion. */
+  const TdUcs4 digits[] = {'4', 'd'};
+  SScalarParam hexInput = {0}, binOutput = {0};
+  scltMakeRawStringParam(&hexInput, TSDB_DATA_TYPE_NCHAR, digits, sizeof(digits));
+  hexInput.charsetCxt = utf8Cxt;
+  scltMakeRawStringParam(&binOutput, TSDB_DATA_TYPE_VARBINARY, "", 0);
+  binOutput.columnData->info.bytes = VARSTR_HEADER_SIZE + 8;
+
+  EXPECT_EQ(unhexFunction(&hexInput, 1, &binOutput), TSDB_CODE_SUCCESS);
+  const char *decoded = colDataGetData(binOutput.columnData, 0);
+  EXPECT_EQ(varDataLen(decoded), 1);
+  EXPECT_EQ((uint8_t)varDataVal(decoded)[0], 0x4D);
+
+  colDataDestroy(hexInput.columnData);
+  taosMemoryFree(hexInput.columnData);
+  colDataDestroy(binOutput.columnData);
+  taosMemoryFree(binOutput.columnData);
+}
+
+TEST(ScalarFunctionTest, unhexFunction_valid_and_invalid) {
+  const int32_t rowNum = 5;
+  SScalarParam *pInput = NULL;
+  SScalarParam *pOutput = NULL;
+  char          mixed[VARSTR_HEADER_SIZE + 10] = {0};
+  char          odd[VARSTR_HEADER_SIZE + 9] = {0};
+  char          invalid[VARSTR_HEADER_SIZE + 2] = {0};
+  char          halfInvalid[VARSTR_HEADER_SIZE + 2] = {0};
+  char          empty[VARSTR_HEADER_SIZE] = {0};
+
+  varDataSetLen(mixed, 10);
+  (void)memcpy(varDataVal(mixed), "4d7953514C", 10);
+  varDataSetLen(odd, 9);
+  (void)memcpy(varDataVal(odd), "4D7953514", 9);
+  varDataSetLen(invalid, 2);
+  (void)memcpy(varDataVal(invalid), "GG", 2);
+  varDataSetLen(halfInvalid, 2);
+  (void)memcpy(varDataVal(halfInvalid), "4G", 2);
+  varDataSetLen(empty, 0);
+
+  ASSERT_EQ(scltMakeDataBlock(&pInput, TSDB_DATA_TYPE_VARCHAR, NULL, rowNum, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&pOutput, TSDB_DATA_TYPE_VARBINARY, NULL, rowNum, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 0, mixed, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 1, odd, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 2, invalid, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 3, empty, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pInput->columnData, 4, halfInvalid, false), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(unhexFunction(pInput, 1, pOutput), TSDB_CODE_SUCCESS);
+  const char *row0 = colDataGetData(pOutput->columnData, 0);
+  ASSERT_EQ(varDataLen(row0), 5);
+  ASSERT_EQ(memcmp(varDataVal(row0), "MySQL", 5), 0);
+  ASSERT_TRUE(colDataIsNull_s(pOutput->columnData, 1));
+  ASSERT_TRUE(colDataIsNull_s(pOutput->columnData, 2));
+  ASSERT_EQ(varDataLen(colDataGetData(pOutput->columnData, 3)), 0);
+  ASSERT_TRUE(colDataIsNull_s(pOutput->columnData, 4));
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
 TEST(ScalarFunctionTest, absFunction_constant) {
   SScalarParam *pInput, *pOutput;
   int32_t       code = TSDB_CODE_SUCCESS;
@@ -5330,6 +6413,59 @@ TEST(ScalarFunctionTest, cosFunction_column) {
   scltDestroyDataBlock(pOutput);
 }
 
+TEST(ScalarFunctionTest, cotFunction_values_and_zero) {
+  SScalarParam *input = nullptr, *output = nullptr;
+  double values[] = {1.0, -1.0, 2.0};
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_DOUBLE, nullptr, 3, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 3, false), TSDB_CODE_SUCCESS);
+  for (int32_t row = 0; row < 3; ++row) {
+    ASSERT_EQ(colDataSetVal(input->columnData, row, (const char *)&values[row], false), TSDB_CODE_SUCCESS);
+  }
+  colDataSetNULL(input->columnData, 2);
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_SUCCESS);
+  ASSERT_NEAR(*(double *)colDataGetData(output->columnData, 0), 1.0 / tan(1.0), 1e-15);
+  ASSERT_NEAR(*(double *)colDataGetData(output->columnData, 1), -1.0 / tan(1.0), 1e-15);
+  ASSERT_TRUE(colDataIsNull_s(output->columnData, 2));
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+
+  double columnValues[] = {1.0, 0.0};
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_DOUBLE, nullptr, 2, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 2, false), TSDB_CODE_SUCCESS);
+  for (int32_t row = 0; row < 2; ++row) {
+    ASSERT_EQ(colDataSetVal(input->columnData, row, (const char *)&columnValues[row], false), TSDB_CODE_SUCCESS);
+  }
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_OUT_OF_RANGE);
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+
+  double zero = -0.0;
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_DOUBLE, &zero, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_OUT_OF_RANGE);
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+}
+
+TEST(ScalarFunctionTest, cotFunction_integer_and_float) {
+  SScalarParam *input = nullptr, *output = nullptr;
+  int32_t integerValue = -1;
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_INT, &integerValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_SUCCESS);
+  ASSERT_NEAR(*(double *)colDataGetData(output->columnData, 0), -1.0 / tan(1.0), 1e-15);
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+
+  float floatValue = 0.5f;
+  ASSERT_EQ(scltMakeDataBlock(&input, TSDB_DATA_TYPE_FLOAT, &floatValue, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeDataBlock(&output, TSDB_DATA_TYPE_DOUBLE, nullptr, 1, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(cotFunction(input, 1, output), TSDB_CODE_SUCCESS);
+  ASSERT_NEAR(*(double *)colDataGetData(output->columnData, 0), 1.0 / tan(0.5), 1e-15);
+  scltDestroyDataBlock(input);
+  scltDestroyDataBlock(output);
+}
+
 TEST(ScalarFunctionTest, tanFunction_constant) {
   SScalarParam *pInput, *pOutput;
   int32_t       code = TSDB_CODE_SUCCESS;
@@ -5821,6 +6957,102 @@ TEST(ScalarFunctionTest, ceilFunction_column) {
   scltDestroyDataBlock(pOutput);
 }
 
+TEST(ScalarFunctionTest, ceilingFunction_constant) {
+  SScalarParam *pInput, *pOutput;
+  int32_t       code = TSDB_CODE_SUCCESS;
+  int32_t       rowNum = 3;
+  int32_t       type;
+  double        result = 10.0;
+
+  // CEILING shares ceilFunction: integer input stays unchanged.
+  int8_t val_tinyint = 10;
+  type = TSDB_DATA_TYPE_TINYINT;
+  code = scltMakeDataBlock(&pInput, type, &val_tinyint, rowNum, true);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeDataBlock(&pOutput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  PRINTF("tiny_int before CEILING:%d\n", *((int8_t *)pInput->data));
+
+  code = ceilFunction(pInput, 1, pOutput);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    ASSERT_EQ(*((int8_t *)colDataGetData(pOutput->columnData, i)), (int8_t)result);
+    PRINTF("tiny_int after CEILING:%d\n", *((int8_t *)colDataGetData(pOutput->columnData, i)));
+  }
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  // CEILING rounds 9.5 upward to 10.0, exactly as CEIL does.
+  float val_float = 9.5;
+  type = TSDB_DATA_TYPE_FLOAT;
+  code = scltMakeDataBlock(&pInput, type, &val_float, rowNum, true);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeDataBlock(&pOutput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  PRINTF("float before CEILING:%f\n", *((float *)pInput->data));
+
+  code = ceilFunction(pInput, 1, pOutput);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    ASSERT_EQ(*((float *)colDataGetData(pOutput->columnData, i)), (float)result);
+    PRINTF("float after CEILING:%f\n", *((float *)colDataGetData(pOutput->columnData, i)));
+  }
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
+TEST(ScalarFunctionTest, ceilingFunction_column) {
+  SScalarParam *pInput, *pOutput;
+  int32_t       code = TSDB_CODE_SUCCESS;
+  int32_t       rowNum = 3;
+  int32_t       type;
+  double        result[] = {-10.0, 0.0, 10.0};
+
+  // TINYINT inputs are already integral and must remain unchanged.
+  int8_t val_tinyint[] = {-10, 0, 10};
+  type = TSDB_DATA_TYPE_TINYINT;
+  code = scltMakeDataBlock(&pInput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeDataBlock(&pOutput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    *((int8_t *)colDataGetData(pInput->columnData, i)) = val_tinyint[i];
+    PRINTF("tiny_int before CEILING:%d\n", *((int8_t *)colDataGetData(pInput->columnData, i)));
+  }
+
+  code = ceilFunction(pInput, 1, pOutput);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    ASSERT_EQ(*((int8_t *)colDataGetData(pOutput->columnData, i)), result[i]);
+    PRINTF("tiny_int after CEILING:%d\n", *((int8_t *)colDataGetData(pOutput->columnData, i)));
+  }
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+
+  // Negative values must move toward +infinity: -10.5 -> -10.0.
+  float val_float[] = {-10.5, 0.0, 9.5};
+  type = TSDB_DATA_TYPE_FLOAT;
+  code = scltMakeDataBlock(&pInput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  code = scltMakeDataBlock(&pOutput, type, 0, rowNum, false);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    *((float *)colDataGetData(pInput->columnData, i)) = val_float[i];
+    PRINTF("float before CEILING:%f\n", *((float *)colDataGetData(pInput->columnData, i)));
+  }
+
+  code = ceilFunction(pInput, 1, pOutput);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  for (int32_t i = 0; i < rowNum; ++i) {
+    ASSERT_EQ(*((float *)colDataGetData(pOutput->columnData, i)), result[i]);
+    PRINTF("float after CEILING:%f\n", *((float *)colDataGetData(pOutput->columnData, i)));
+  }
+
+  scltDestroyDataBlock(pInput);
+  scltDestroyDataBlock(pOutput);
+}
+
 TEST(ScalarFunctionTest, floorFunction_constant) {
   SScalarParam *pInput, *pOutput;
   int32_t       code = TSDB_CODE_SUCCESS;
@@ -6011,6 +7243,126 @@ TEST(ScalarFunctionTest, roundFunction_column) {
 
   scltDestroyDataBlock(pInput);
   scltDestroyDataBlock(pOutput);
+}
+
+// Own SScalarParam blocks with a deleter so ASSERT_* failures in a test do not
+// leak the already allocated input/D/output blocks.
+using ScalarParamGuard = std::unique_ptr<SScalarParam, decltype(&scltDestroyDataBlock)>;
+
+static void scltMakeDecimalParam(ScalarParamGuard& p, int8_t type, uint8_t prec, uint8_t scale, int32_t rows) {
+  p.reset((SScalarParam*)taosMemoryCalloc(1, sizeof(SScalarParam)));
+  ASSERT_NE(p.get(), nullptr);
+  p->columnData = (SColumnInfoData*)taosMemoryCalloc(1, sizeof(SColumnInfoData));
+  ASSERT_NE(p->columnData, nullptr);
+  p->numOfRows = rows;
+  p->columnData->info = createColumnInfo(0, type, tDataTypes[type].bytes);
+  p->columnData->info.precision = prec;
+  p->columnData->info.scale = scale;
+  ASSERT_EQ(colInfoDataEnsureCapacity(p->columnData, rows, true), TSDB_CODE_SUCCESS);
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_half_away) {
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pOut(nullptr, scltDestroyDataBlock);
+  Decimal64        v = DECIMAL64_ZERO;
+  ASSERT_EQ(decimal64FromStr("2.5", strlen("2.5"), 2, 1, &v), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL64, 2, 1, 1);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL64, 2, 0, 1);
+  ASSERT_EQ(colDataSetVal(pIn->columnData, 0, (const char*)&v, false), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(roundFunction(pIn.get(), 1, pOut.get()), TSDB_CODE_SUCCESS);
+  char buf[64] = {0};
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 0),
+                         TSDB_DATA_TYPE_DECIMAL64, 2, 0, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "3");
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_negative_d) {
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pD(nullptr, scltDestroyDataBlock),
+      pOut(nullptr, scltDestroyDataBlock);
+  Decimal128 v = DECIMAL128_ZERO;
+  int32_t    d = -1;
+  ASSERT_EQ(decimal128FromStr("99.999", strlen("99.999"), 5, 3, &v), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL, 5, 3, 1);
+  scltMakeDecimalParam(pD, TSDB_DATA_TYPE_INT, 0, 0, 1);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL, 3, 0, 1);
+  ASSERT_EQ(colDataSetVal(pIn->columnData, 0, (const char*)&v, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pD->columnData, 0, (const char*)&d, false), TSDB_CODE_SUCCESS);
+
+  SScalarParam inputs[2] = {*pIn, *pD};
+  ASSERT_EQ(roundFunction(inputs, 2, pOut.get()), TSDB_CODE_SUCCESS);
+  char buf[64] = {0};
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 0),
+                         TSDB_DATA_TYPE_DECIMAL, 3, 0, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "100");
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_nonconst_overflow) {
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pD(nullptr, scltDestroyDataBlock),
+      pOut(nullptr, scltDestroyDataBlock);
+  Decimal128 v = DECIMAL128_ZERO;
+  int32_t    d = -1;
+  ASSERT_EQ(decimal128FromStr("9.99", strlen("9.99"), 3, 2, &v), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL, 3, 2, 1);
+  scltMakeDecimalParam(pD, TSDB_DATA_TYPE_INT, 0, 0, 1);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL, 3, 2, 1);
+  ASSERT_EQ(colDataSetVal(pIn->columnData, 0, (const char*)&v, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(pD->columnData, 0, (const char*)&d, false), TSDB_CODE_SUCCESS);
+
+  SScalarParam inputs[2] = {*pIn, *pD};
+  ASSERT_EQ(roundFunction(inputs, 2, pOut.get()), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(colDataIsNull_s(pOut->columnData, 0));
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_null_and_copy) {
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pD(nullptr, scltDestroyDataBlock),
+      pOut(nullptr, scltDestroyDataBlock);
+  Decimal128 v = DECIMAL128_ZERO;
+  int32_t    d = 5;  // D >= scale: the stored value must be copied as-is.
+  ASSERT_EQ(decimal128FromStr("1.23", strlen("1.23"), 3, 2, &v), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL, 3, 2, 2);
+  scltMakeDecimalParam(pD, TSDB_DATA_TYPE_INT, 0, 0, 2);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL, 3, 2, 2);
+  ASSERT_EQ(colDataSetVal(pIn->columnData, 0, (const char*)&v, false), TSDB_CODE_SUCCESS);
+  colDataSetNULL(pIn->columnData, 1);
+  for (int32_t i = 0; i < 2; ++i) {
+    ASSERT_EQ(colDataSetVal(pD->columnData, i, (const char*)&d, false), TSDB_CODE_SUCCESS);
+  }
+
+  SScalarParam inputs[2] = {*pIn, *pD};
+  ASSERT_EQ(roundFunction(inputs, 2, pOut.get()), TSDB_CODE_SUCCESS);
+  char buf[64] = {0};
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 0),
+                         TSDB_DATA_TYPE_DECIMAL, 3, 2, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "1.23");
+  ASSERT_TRUE(colDataIsNull_s(pOut->columnData, 1));
+}
+
+TEST(ScalarFunctionTest, roundFunction_decimal_broadcast_d) {
+  // X has several rows while D is a one-row constant. Each X row must use the
+  // same D value; the row index must not be shared between the two operands.
+  ScalarParamGuard pIn(nullptr, scltDestroyDataBlock), pD(nullptr, scltDestroyDataBlock),
+      pOut(nullptr, scltDestroyDataBlock);
+  Decimal128 values[2] = {DECIMAL128_ZERO, DECIMAL128_ZERO};
+  int32_t    d = 1;
+  ASSERT_EQ(decimal128FromStr("1.25", strlen("1.25"), 3, 2, &values[0]), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decimal128FromStr("2.35", strlen("2.35"), 3, 2, &values[1]), TSDB_CODE_SUCCESS);
+  scltMakeDecimalParam(pIn, TSDB_DATA_TYPE_DECIMAL, 3, 2, 2);
+  scltMakeDecimalParam(pD, TSDB_DATA_TYPE_INT, 0, 0, 1);
+  scltMakeDecimalParam(pOut, TSDB_DATA_TYPE_DECIMAL, 2, 1, 2);
+  for (int32_t i = 0; i < 2; ++i) {
+    ASSERT_EQ(colDataSetVal(pIn->columnData, i, (const char*)&values[i], false), TSDB_CODE_SUCCESS);
+  }
+  ASSERT_EQ(colDataSetVal(pD->columnData, 0, (const char*)&d, false), TSDB_CODE_SUCCESS);
+
+  SScalarParam inputs[2] = {*pIn, *pD};
+  ASSERT_EQ(roundFunction(inputs, 2, pOut.get()), TSDB_CODE_SUCCESS);
+  char buf[64] = {0};
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 0),
+                         TSDB_DATA_TYPE_DECIMAL, 2, 1, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "1.3");
+  ASSERT_EQ(decimalToStr((DecimalType*)colDataGetData(pOut->columnData, 1),
+                         TSDB_DATA_TYPE_DECIMAL, 2, 1, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "2.4");
 }
 
 TEST(ScalarFunctionTest, sqrtFunction_constant) {
@@ -6842,6 +8194,173 @@ TEST(ScalarStreamPlaceholderTest, autoTwendJoinRangeIncludesOnlyDegenerateStart)
   nodesDestroyNode(start);
   nodesDestroyNode(end);
   tDestroyStRtFuncInfo(&runtime);
+}
+
+static SNode *scltPrecisionBound(EOperatorType op, const char *name,
+                                 int8_t keyPrec, int8_t valuePrec) {
+  SNode *expr = scltMakeStreamPlaceholder(name);
+  auto *fn = reinterpret_cast<SFunctionNode *>(expr);
+  fn->node.resType.precision = valuePrec;
+  auto *arg = nodesListGetNode(fn->pParameterList, 0);
+  reinterpret_cast<SValueNode *>(arg)->node.resType = fn->node.resType;
+  SNode *node = scltMakeExternalBound(op, expr);
+  auto *cmp = reinterpret_cast<SOperatorNode *>(node);
+  reinterpret_cast<SColumnNode *>(cmp->pLeft)->node.resType.precision = keyPrec;
+  cmp->flag = OPERATOR_FLAG_TIMESTAMP_COMPARE;
+  return node;
+}
+
+TEST(ScalarStreamPlaceholderTest, mixedPrecisionWindowBounds) {
+  SStreamRuntimeFuncInfo rt = {};
+  rt.pStreamPesudoFuncVals = taosArrayInit(4, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(rt.pStreamPesudoFuncVals, nullptr);
+  const STimeWindow inputs[] = {{1000, 1000}, {1001, 1900}, {1000, 3001},
+                                {-1999, -1}};
+  for (auto input : inputs) {
+    SSTriggerCalcParam param = {};
+    param.wstart = input.skey;
+    param.wend = input.ekey;
+    ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+  }
+
+  STimeRangeNode range = {};
+  range.type = QUERY_NODE_TIME_RANGE;
+  range.needCalc = true;
+  range.pStart = scltPrecisionBound(OP_TYPE_GREATER_THAN, "_twstart", 0, 1);
+  range.pEnd = scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twend", 0, 1);
+  auto *start = reinterpret_cast<SOperatorNode *>(range.pStart);
+  const STimeWindow expected[] = {{2, 1}, {2, 1}, {2, 3}, {-1, -1}};
+  for (bool automatic : {false, true}) {
+    if (automatic) start->flag |= OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE;
+    SExtWinTimeWindow wins[4] = {};
+    ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &rt, wins), 0);
+    for (int32_t i = 0; i < 4; ++i) {
+      SCOPED_TRACE(i);
+      rt.curIdx = i;
+      STimeWindow result = {};
+      ASSERT_EQ(streamCalcClosedWinTimeRange(&range, &rt, &result), 0);
+      EXPECT_EQ(result.skey, automatic && i == 0 ? 1 : expected[i].skey);
+      EXPECT_EQ(result.ekey, expected[i].ekey);
+      EXPECT_EQ(wins[i].tw.skey, result.skey);
+      EXPECT_EQ(wins[i].tw.ekey, result.ekey + 1);
+    }
+  }
+  nodesDestroyNode(range.pStart);
+  nodesDestroyNode(range.pEnd);
+  tDestroyStRtFuncInfo(&rt);
+}
+
+TEST(ScalarStreamPlaceholderTest, mixedPrecisionIntersectsBroadcastBounds) {
+  SStreamRuntimeFuncInfo rt = {};
+  rt.pStreamPesudoFuncVals = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(rt.pStreamPesudoFuncVals, nullptr);
+  SSTriggerCalcParam param = {};
+  param.wstart = 1001;
+  param.wend = 3900;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+  param.wstart = 3999;
+  param.wend = 7000;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+
+  auto literal = [](EOperatorType op, int64_t value) {
+    SNode *rhs = nullptr;
+    EXPECT_EQ(nodesMakeValueNodeFromInt64(value, &rhs), 0);
+    return scltMakeExternalBound(op, rhs);
+  };
+  STimeRangeNode range = {};
+  range.type = QUERY_NODE_TIME_RANGE;
+  range.needCalc = true;
+  SNode *start = scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twstart", 0, 1);
+  auto *cmp = reinterpret_cast<SOperatorNode *>(start);
+  std::swap(cmp->pLeft, cmp->pRight);
+  range.pStart =
+      scltMakeAndCondition({start, literal(OP_TYPE_GREATER_THAN, 2)});
+  range.pEnd = scltMakeAndCondition({
+      literal(OP_TYPE_LOWER_THAN, 6),
+      scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twend", 0, 1)});
+  SExtWinTimeWindow wins[2] = {};
+  ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &rt, wins), 0);
+  const STimeWindow expected[] = {{3, 4}, {4, 6}};
+  for (int i = 0; i < 2; ++i) {
+    rt.curIdx = i;
+    STimeWindow result = {};
+    bool valid = false;
+    ASSERT_EQ(streamCalcCurrWinTimeRange(&range, &rt, &result, &valid, 3), 0);
+    EXPECT_TRUE(valid);
+    EXPECT_EQ(result.skey, expected[i].skey);
+    EXPECT_EQ(result.ekey, expected[i].ekey);
+    EXPECT_EQ(wins[i].tw.skey, result.skey);
+    EXPECT_EQ(wins[i].tw.ekey, result.ekey);
+  }
+  nodesDestroyNode(range.pStart);
+  nodesDestroyNode(range.pEnd);
+  tDestroyStRtFuncInfo(&rt);
+}
+
+TEST(ScalarStreamPlaceholderTest, mixedPrecisionMissingFirstLowerBound) {
+  SStreamRuntimeFuncInfo rt = {};
+  rt.pStreamPesudoFuncVals = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(rt.pStreamPesudoFuncVals, nullptr);
+  SSTriggerCalcParam param = {};
+  param.wend = 1900;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+  param.hasPrevWindow = true;
+  param.prevWend = param.wend;
+  param.wend = 3900;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+
+  STimeRangeNode range = {};
+  range.type = QUERY_NODE_TIME_RANGE;
+  range.needCalc = true;
+  range.pStart = scltPrecisionBound(OP_TYPE_GREATER_THAN, "_tpre_wend", 0, 1);
+  range.pEnd = scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twend", 0, 1);
+  SExtWinTimeWindow wins[2] = {};
+  ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &rt, wins), 0);
+  EXPECT_EQ(wins[0].tw.skey, wins[0].tw.ekey);
+  EXPECT_LE(wins[0].tw.skey, wins[1].tw.skey);
+  EXPECT_EQ(wins[1].tw.skey, 2);
+  EXPECT_EQ(wins[1].tw.ekey, 4);
+  nodesDestroyNode(range.pStart);
+  nodesDestroyNode(range.pEnd);
+  tDestroyStRtFuncInfo(&rt);
+}
+
+TEST(ScalarStreamPlaceholderTest, mixedPrecisionOutsideTimestampDomain) {
+  SStreamRuntimeFuncInfo rt = {};
+  rt.pStreamPesudoFuncVals = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(rt.pStreamPesudoFuncVals, nullptr);
+  SSTriggerCalcParam param = {};
+  param.wstart = INT64_MIN;
+  param.wend = INT64_MAX;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+  param.wstart = INT64_MAX;
+  ASSERT_NE(taosArrayPush(rt.pStreamPesudoFuncVals, &param), nullptr);
+
+  STimeRangeNode range = {};
+  range.type = QUERY_NODE_TIME_RANGE;
+  range.needCalc = true;
+  range.pStart = scltPrecisionBound(OP_TYPE_GREATER_EQUAL, "_twstart", 2, 0);
+  range.pEnd = scltPrecisionBound(OP_TYPE_LOWER_EQUAL, "_twend", 2, 0);
+  SExtWinTimeWindow wins[2] = {};
+  ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &rt, wins), 0);
+  EXPECT_EQ(wins[0].tw.skey, INT64_MIN);
+  EXPECT_EQ(wins[0].tw.ekey, INT64_MAX);
+  EXPECT_GE(wins[1].tw.skey, wins[1].tw.ekey);
+
+  STimeWindow result = {};
+  ASSERT_EQ(streamCalcClosedWinTimeRange(&range, &rt, &result), 0);
+  EXPECT_EQ(result.skey, INT64_MIN);
+  EXPECT_EQ(result.ekey, INT64_MAX);
+  rt.curIdx = 1;
+  ASSERT_EQ(streamCalcClosedWinTimeRange(&range, &rt, &result), 0);
+  EXPECT_GT(result.skey, result.ekey);
+  bool valid = false;
+  ASSERT_EQ(streamCalcCurrWinTimeRange(&range, &rt, &result, &valid, 1), 0);
+  EXPECT_TRUE(valid);
+  EXPECT_EQ(result.skey, INT64_MIN);
+  nodesDestroyNode(range.pStart);
+  nodesDestroyNode(range.pEnd);
+  tDestroyStRtFuncInfo(&rt);
 }
 
 TEST(ScalarStreamPlaceholderTest, externalWindowUsesMaxLowerAndMinUpper) {
@@ -8024,6 +9543,10 @@ TEST(ScalarStreamPlaceholderTest, ordinaryRangePreservesNullPredecessor) {
     EXPECT_GT(result.skey, result.ekey);
     EXPECT_GT(result.ekey, INT64_MIN);  // Safe conversion to a closed reader range.
 
+    SExtWinTimeWindow win = {};
+    ASSERT_EQ(scalarCalculateExtWinsTimeRange(&range, &runtime, &win), 0);
+    EXPECT_GE(win.tw.skey, win.tw.ekey);
+
     // The reader uses partial ranges as a conservative multi-window envelope.
     const int partial = variant == 2 ? 2 : 1;
     ASSERT_EQ(streamCalcCurrWinTimeRange(&range, &runtime, &result, &valid, partial), TSDB_CODE_SUCCESS);
@@ -8102,4 +9625,208 @@ TEST(ScalarFunctionTest, stringBoundariesUseConnectionCharset) {
     taosMemoryFree(param.columnData);
   }
   colDataDestroy(&column);
+}
+
+// INSTR(str, substr) has its own implementation; it must not depend on POSITION's argument order.
+TEST(ScalarFunctionTest, instrFindsSubstrWithOwnArgumentOrder) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(nullptr, utf8);
+  CharsetCxtGuard guard(utf8);
+
+  auto runInstr = [&](int32_t strType, const void *str, int32_t strLen, int32_t subType, const void *sub,
+                      int32_t subLen) -> int64_t {
+    SScalarParam input[2] = {};
+    scltMakeRawStringParam(&input[0], strType, str, strLen);
+    scltMakeRawStringParam(&input[1], subType, sub, subLen);
+    input[0].charsetCxt = utf8;
+    input[1].charsetCxt = utf8;
+    SColumnInfoData column = {};
+    column.info = createColumnInfo(0, TSDB_DATA_TYPE_BIGINT, sizeof(int64_t));
+    EXPECT_EQ(0, colInfoDataEnsureCapacity(&column, 1, true));
+    SScalarParam output = {};
+    output.columnData = &column;
+    EXPECT_EQ(0, instrFunction(input, 2, &output));
+    int64_t result = *(int64_t *)colDataGetData(&column, 0);
+    for (auto &param : input) {
+      colDataDestroy(param.columnData);
+      taosMemoryFree(param.columnData);
+    }
+    colDataDestroy(&column);
+    return result;
+  };
+
+  // The first argument is the string searched in, the second is the substring: the reverse of POSITION.
+  EXPECT_EQ(4, runInstr(TSDB_DATA_TYPE_VARCHAR, "foobarbar", 9, TSDB_DATA_TYPE_VARCHAR, "bar", 3));
+  EXPECT_EQ(0, runInstr(TSDB_DATA_TYPE_VARCHAR, "abc", 3, TSDB_DATA_TYPE_VARCHAR, "x", 1));
+  // A substring longer than the string is never found.
+  EXPECT_EQ(0, runInstr(TSDB_DATA_TYPE_VARCHAR, "bar", 3, TSDB_DATA_TYPE_VARCHAR, "foobar", 6));
+  // An empty substring is found at position 1.
+  EXPECT_EQ(1, runInstr(TSDB_DATA_TYPE_VARCHAR, "abc", 3, TSDB_DATA_TYPE_VARCHAR, "", 0));
+  // Positions count characters, not bytes.
+  EXPECT_EQ(3, runInstr(TSDB_DATA_TYPE_VARCHAR, "\xe5\xa4\xaa\xe5\xb9\xb3\xe6\xb4\x8b", 9, TSDB_DATA_TYPE_VARCHAR,
+                        "\xe6\xb4\x8b", 3));
+
+  // VARCHAR and NCHAR mixed in both directions: substr is converted to the type of str.
+  const TdUcs4 ncharStr[] = {'a', 'b', 'c', 'd'};
+  const TdUcs4 ncharSub[] = {'c'};
+  EXPECT_EQ(3, runInstr(TSDB_DATA_TYPE_NCHAR, ncharStr, sizeof(ncharStr), TSDB_DATA_TYPE_VARCHAR, "c", 1));
+  EXPECT_EQ(3, runInstr(TSDB_DATA_TYPE_VARCHAR, "abcd", 4, TSDB_DATA_TYPE_NCHAR, ncharSub, sizeof(ncharSub)));
+}
+
+TEST(ScalarCompareTest, ImplicitTimestampConversionAdoptsPeerPrecision) {
+  struct PrecisionCase {
+    uint8_t     precision;
+    int64_t     earlier;
+    int64_t     target;
+    const char *literal;
+  };
+  const PrecisionCase cases[] = {
+      {TSDB_TIME_PRECISION_MILLI, 1672531200000LL, 1704067200123LL, "2024-01-01 00:00:00.123Z"},
+      {TSDB_TIME_PRECISION_MICRO, 1672531200000000LL, 1704067200123456LL, "2024-01-01 00:00:00.123456Z"},
+      {TSDB_TIME_PRECISION_NANO, 1672531200000000000LL, 1704067200123456789LL, "2024-01-01 00:00:00.123456789Z"},
+  };
+
+  for (size_t idx = 0; idx < sizeof(cases) / sizeof(cases[0]); ++idx) {
+    const PrecisionCase &tc = cases[idx];
+    SColumnInfoData tsCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+    tsCol.info.precision = tc.precision;
+    SColumnInfoData intCol = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 1);
+    SColumnInfoData strCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 64, 2);
+    SColumnInfoData resultCol = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(bool), 3);
+
+    ASSERT_EQ(colInfoDataEnsureCapacity(&tsCol, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&intCol, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&strCol, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&resultCol, 1, true), TSDB_CODE_SUCCESS);
+    tsCol.hasNull = intCol.hasNull = strCol.hasNull = false;
+
+    ASSERT_EQ(colDataSetVal(&tsCol, 0, reinterpret_cast<const char *>(&tc.target), false), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colDataSetVal(&intCol, 0, reinterpret_cast<const char *>(&tc.earlier), false), TSDB_CODE_SUCCESS);
+
+    char varBuf[VARSTR_HEADER_SIZE + 64] = {};
+    int32_t litLen = (int32_t)strlen(tc.literal);
+    varDataSetLen(varBuf, litLen);
+    memcpy(varDataVal(varBuf), tc.literal, litLen);
+    ASSERT_EQ(colDataSetVal(&strCol, 0, varBuf, false), TSDB_CODE_SUCCESS);
+
+    SScalarParam tsParam = {}, intParam = {}, strParam = {}, output = {};
+    tsParam.columnData = &tsCol;
+    tsParam.numOfRows = 1;
+    intParam.columnData = &intCol;
+    intParam.numOfRows = 1;
+    strParam.columnData = &strCol;
+    strParam.numOfRows = 1;
+    output.columnData = &resultCol;
+
+    // BIGINT < TIMESTAMP and swapped TIMESTAMP > BIGINT (original CI failure shape).
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&intParam, &tsParam, &output, -1, -1, OP_TYPE_LOWER_THAN), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&tsParam, &intParam, &output, -1, -1, OP_TYPE_GREATER_THAN), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    // BIGINT == TIMESTAMP and swapped TIMESTAMP == BIGINT.
+    ASSERT_EQ(colDataSetVal(&intCol, 0, reinterpret_cast<const char *>(&tc.target), false), TSDB_CODE_SUCCESS);
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&intParam, &tsParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&tsParam, &intParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    // VARCHAR == TIMESTAMP and swapped TIMESTAMP == VARCHAR preserve sub-ms precision.
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&strParam, &tsParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    output.numOfQualified = 0;
+    ASSERT_EQ(vectorCompareImpl(&tsParam, &strParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+    colDataDestroy(&tsCol);
+    colDataDestroy(&intCol);
+    colDataDestroy(&strCol);
+    colDataDestroy(&resultCol);
+  }
+
+  // Two TIMESTAMP operands with different precisions still keep cross-precision comparison.
+  SColumnInfoData msCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+  msCol.info.precision = TSDB_TIME_PRECISION_MILLI;
+  SColumnInfoData usCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1);
+  usCol.info.precision = TSDB_TIME_PRECISION_MICRO;
+  SColumnInfoData resultCol = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(bool), 2);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&msCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&usCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&resultCol, 1, true), TSDB_CODE_SUCCESS);
+  msCol.hasNull = usCol.hasNull = false;
+
+  int64_t msVal = 1704067200000LL;
+  int64_t usVal = 1704067200000000LL;
+  ASSERT_EQ(colDataSetVal(&msCol, 0, reinterpret_cast<const char *>(&msVal), false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(&usCol, 0, reinterpret_cast<const char *>(&usVal), false), TSDB_CODE_SUCCESS);
+
+  SScalarParam msParam = {}, usParam = {}, output = {};
+  msParam.columnData = &msCol;
+  msParam.numOfRows = 1;
+  usParam.columnData = &usCol;
+  usParam.numOfRows = 1;
+  output.columnData = &resultCol;
+
+  ASSERT_EQ(vectorCompareImpl(&msParam, &usParam, &output, -1, -1, OP_TYPE_EQUAL), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(*colDataGetData(&resultCol, 0), 1);
+
+  colDataDestroy(&msCol);
+  colDataDestroy(&usCol);
+  colDataDestroy(&resultCol);
+}
+
+TEST(ScalarFunctionTest, GreatestLeastImplicitTimestampAdoptsOutputPrecision) {
+  SColumnInfoData tsCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 0);
+  tsCol.info.precision = TSDB_TIME_PRECISION_MICRO;
+  SColumnInfoData strCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 64, 1);
+  SColumnInfoData flagCol = createColumnInfoData(TSDB_DATA_TYPE_UTINYINT, sizeof(uint8_t), 2);
+  SColumnInfoData outCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 3);
+  outCol.info.precision = TSDB_TIME_PRECISION_MICRO;
+
+  ASSERT_EQ(colInfoDataEnsureCapacity(&tsCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&strCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&flagCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&outCol, 1, true), TSDB_CODE_SUCCESS);
+
+  int64_t tsVal = 1704067200123000LL;
+  uint8_t ignoreNull = 0;
+  const char *lit = "2024-01-01 00:00:00.123456Z";
+  char varBuf[VARSTR_HEADER_SIZE + 64] = {};
+  int32_t litLen = (int32_t)strlen(lit);
+  varDataSetLen(varBuf, litLen);
+  memcpy(varDataVal(varBuf), lit, litLen);
+
+  ASSERT_EQ(colDataSetVal(&tsCol, 0, reinterpret_cast<const char *>(&tsVal), false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(&strCol, 0, varBuf, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colDataSetVal(&flagCol, 0, reinterpret_cast<const char *>(&ignoreNull), false), TSDB_CODE_SUCCESS);
+
+  SScalarParam inputs[3] = {};
+  inputs[0].columnData = &tsCol;
+  inputs[0].numOfRows = 1;
+  inputs[1].columnData = &strCol;
+  inputs[1].numOfRows = 1;
+  inputs[2].columnData = &flagCol;
+  inputs[2].numOfRows = 1;
+
+  SScalarParam output = {};
+  output.columnData = &outCol;
+
+  ASSERT_EQ(greatestFunction(inputs, 3, &output), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(*(int64_t *)colDataGetData(&outCol, 0), 1704067200123456LL);
+
+  ASSERT_EQ(leastFunction(inputs, 3, &output), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(*(int64_t *)colDataGetData(&outCol, 0), tsVal);
+
+  colDataDestroy(&tsCol);
+  colDataDestroy(&strCol);
+  colDataDestroy(&flagCol);
+  colDataDestroy(&outCol);
 }

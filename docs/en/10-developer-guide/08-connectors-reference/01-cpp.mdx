@@ -176,7 +176,7 @@ The basic API is used to establish database connections and provide a runtime en
     - `0`: success.
     - `others`: fail.
   - **notice**:
-    - The character set and time zone default to the current settings of the operating system. Windows supports connection timezones starting with TDengine `v3.5.0`.
+    - The character set and time zone default to the current settings of the operating system. Windows supports connection timezones starting with TDengine `v3.4.5`.
     - When arg is NULL, it means resetting the option.
     - This interface is only valid for the current connection and will not affect other connections.
     - If the same parameter is called multiple times, the latter shall prevail and can be used as a modification method.
@@ -359,7 +359,7 @@ This section introduces APIs that are all synchronous interfaces. After being ca
 
 - `int taos_result_precision(TAOS_RES *res)`
 
-  - **Interface Description**: Returns the precision category of the timestamp field in the result set.
+  - **Interface Description**: Returns the result set precision. To decode a timestamp in a result with mixed column precisions, use the corresponding column’s `precision` from `taos_fetch_fields_e()`.
   - **Parameter Description**:
     - res: [Input] Result set.
   - **Return Value**: `0`: millisecond, `1`: microsecond, `2`: nanosecond.

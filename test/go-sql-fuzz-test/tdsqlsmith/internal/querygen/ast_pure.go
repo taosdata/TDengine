@@ -782,9 +782,22 @@ func (g *Generator) expressionKindAST(r *random.RNG, depth int, ctx *genCtx, exp
 	case 2:
 		return sqlparser.NewUnaryExpr(nil, sqlparser.OP_TYPE_UPLUS, g.expressionKindAST(r, depth-1, ctx, kindNumber))
 	case 3:
-		return sqlparser.NewUnaryExpr(nil, sqlparser.OP_TYPE_MINUS, g.expressionKindAST(r, depth-1, ctx, kindNumber))
+		unaryOps := []sqlparser.Token{sqlparser.OP_TYPE_MINUS, sqlparser.OP_TYPE_BIT_NOT}
+		return sqlparser.NewUnaryExpr(nil, unaryOps[r.Intn(len(unaryOps))],
+			g.expressionKindAST(r, depth-1, ctx, kindNumber))
 	case 4:
-		ops := []sqlparser.Token{sqlparser.OP_TYPE_ADD, sqlparser.OP_TYPE_SUB, sqlparser.OP_TYPE_MULTI, sqlparser.OP_TYPE_DIV, sqlparser.OP_TYPE_REM, sqlparser.OP_TYPE_BIT_AND, sqlparser.OP_TYPE_BIT_OR}
+		ops := []sqlparser.Token{
+			sqlparser.OP_TYPE_ADD,
+			sqlparser.OP_TYPE_SUB,
+			sqlparser.OP_TYPE_MULTI,
+			sqlparser.OP_TYPE_DIV,
+			sqlparser.OP_TYPE_REM,
+			sqlparser.OP_TYPE_BIT_AND,
+			sqlparser.OP_TYPE_BIT_OR,
+			sqlparser.OP_TYPE_BIT_XOR,
+			sqlparser.OP_TYPE_BIT_LSHIFT,
+			sqlparser.OP_TYPE_BIT_RSHIFT,
+		}
 		return sqlparser.NewBinaryExpr(
 			nil,
 			g.expressionKindAST(r, depth-1, ctx, kindNumber),

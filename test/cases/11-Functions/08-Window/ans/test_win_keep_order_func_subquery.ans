@@ -957,33 +957,33 @@ DB error: _WSTART, _WEND, _WDURATION, and _ANOMALYMARK can only be used in a win
 taos> select unique(current) from keeporderdb.meters group by tbname order by _wstart limit 2;;
 
 DB error: Function 'unique' is not supported in group query [0x8000264F]
-taos> select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc limit 100);
+taos> select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc limit 100) order by 1;
    unique(current)    |
 =======================
-                  698 |
+                  678 |
+                  679 |
+                  692 |
+                  693 |
+                  694 |
                   695 |
                   696 |
-                  699 |
-                  692 |
-                  694 |
                   697 |
-                  678 |
-                  693 |
-                  679 |
+                  698 |
+                  699 |
 
-taos> select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc limit 100);
+taos> select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc limit 100) order by 1;
    unique(current)    |
 =======================
-                  698 |
+                  678 |
+                  679 |
+                  692 |
+                  693 |
+                  694 |
                   695 |
                   696 |
-                  699 |
-                  692 |
-                  694 |
                   697 |
-                  678 |
-                  693 |
-                  679 |
+                  698 |
+                  699 |
 
 taos> select unique(current) from (select ts, current, voltage from keeporderdb.meters order by ts desc) interval(30s);
 

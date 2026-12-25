@@ -2522,6 +2522,8 @@ int32_t createWindowFuncOperatorInfo(SOperatorInfo *downstream, SWindowFuncPhysi
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, winFuncNext, NULL, destroyWindowFuncOperatorInfo,
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorRowStateCleanupFn(pOperator, cleanupWindowFuncRowState);
+  // winFuncNext always returns binfo.pRes.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
 
   code = appendDownstream(pOperator, &downstream, 1);
   QUERY_CHECK_CODE(code, lino, _error);

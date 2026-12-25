@@ -191,6 +191,24 @@ extern "C" {
 #define EXPLAIN_START_FORMAT_EXT "start=%.3f(%.3f)"
 #define EXPLAIN_TIMES_FORMAT "times=%" PRId64
 #define EXPLAIN_TIMES_FORMAT_EXT "times=%.1f(%" PRId64 ")"
+// "<mode>:<count>", e.g. "handoff=transfer:3" or "handoff=copy:0". The planned mode is printed
+// next to the observed count so a zero is unambiguous: copy means the decision was honoured,
+// transfer with a zero means the transfer path was planned but never ran.
+#define EXPLAIN_HANDOFF_FORMAT "handoff=%s:%" PRIu64
+#define EXPLAIN_HANDOFF_FORMAT_EXT "handoff=%s:%.1f(%" PRIu64 ")"
+// The recycle half of the same story: how many blocks came back to the producer's pool and how
+// many pops found one. Only printed when the operator actually handed a block off, because the
+// pool is task-scoped and every other operator would repeat the same numbers.
+//   returned < handed_off -> blocks went missing
+//   reused   == 0         -> nothing was ever recycled, every round allocated
+#define EXPLAIN_HANDOFF_RECYCLE_FORMAT " returned=%" PRIu64 " reused=%" PRIu64
+#define EXPLAIN_HANDOFF_RECYCLE_FORMAT_EXT " returned=%.1f(%" PRIu64 ") reused=%.1f(%" PRIu64 ")"
+/* Row counts follow the same rule as the timing fields: the average of the sampled executions
+ * with the maximum beside it, never the sum over every shard/vnode. */
+#define EXPLAIN_INPUT_ROWS_FORMAT " input_rows=%" PRIu64
+#define EXPLAIN_OUTPUT_ROWS_FORMAT " output_rows=%" PRIu64
+#define EXPLAIN_INPUT_ROWS_FORMAT_EXT " input_rows=%.1f(%" PRIu64 ")"
+#define EXPLAIN_OUTPUT_ROWS_FORMAT_EXT " output_rows=%.1f(%" PRIu64 ")"
 #define EXPLAIN_INPUT_WAIT_ELAPSED_FORMAT "input_wait=%.3f"
 #define EXPLAIN_INPUT_WAIT_ELAPSED_FORMAT_EXT "input_wait=%.3f(%.3f)"
 #define EXPLAIN_OUTPUT_WAIT_ELAPSED_FORMAT "output_wait=%.3f"
@@ -219,6 +237,7 @@ typedef struct SExplainResNode {
   SPhysiNode*       pNode;
   SSubplan*         pPlan;
   SArray*           pExecInfo; // Array<SExplainExecInfo>
+  SArray*           pParaExecInfo; // Array<SExplainParaExecInfo>, borrowed metrics
 } SExplainResNode;
 
 typedef struct SQueryExplainRowInfo {
@@ -239,6 +258,8 @@ typedef struct SExplainCtx {
   EExplainMode mode;
   double       ratio;
   bool         verbose;
+  bool         calibrationRecorded;
+  const SQueryPlan* pDag; /* borrowed root plan; source of the query signature */
   timezone_t   tz;       /* session timezone for formatting timestamps */
 
   SRWLatch     lock;
@@ -256,6 +277,11 @@ typedef struct SExplainCtx {
   SExplainPlanCtx *pCurrPlanCtx;
   SExplainPlanCtx  planCtx;
   SArray*          subPlanCtxs;
+  // Dynamic virtual-stable DQC scope: set from the DQC operator's ANALYZE payload while its
+  // subtree (including exchange source groups) is rendered. Producer fragments under it report
+  // the TABLE shards the DQC dispatched at run time.
+  bool    dqcTableShards;
+  int32_t dqcShardCount;
 } SExplainCtx;
 
 #define EXPLAIN_ORDER_STRING(_order) ((ORDER_ASC == _order) ? "asc" : ORDER_DESC == _order ? "desc" : "unknown")

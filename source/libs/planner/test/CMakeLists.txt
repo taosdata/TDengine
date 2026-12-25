@@ -35,19 +35,19 @@ IF(NOT TD_DARWIN)
     IF (TD_GRANT)
         TARGET_LINK_LIBRARIES(
                 plannerTest
-                PUBLIC os util common nodes planner parser catalog transport function qcom scalar executor extconnector grant
-        )
+                PUBLIC os util common nodes planner parser catalog transport function qcom scalar executor extconnector grant qcost )
     ELSE ()
         TARGET_LINK_LIBRARIES(
                 plannerTest
-                PUBLIC os util common nodes planner parser catalog transport function qcom scalar executor extconnector
-        )
+                PUBLIC os util common nodes planner parser catalog transport function qcom scalar executor extconnector index qcost )
     ENDIF()
 
     TARGET_INCLUDE_DIRECTORIES(
             plannerTest
             PUBLIC "${TD_SOURCE_DIR}/include/libs/planner/"
             PRIVATE "${TD_SOURCE_DIR}/source/libs/planner/inc"
+            PUBLIC "${TD_SOURCE_DIR}/include/libs/qcost"
+            PUBLIC "${TD_SOURCE_DIR}/include/libs/"
             PRIVATE "${TD_SOURCE_DIR}/source/libs/parser/test"
     )
 

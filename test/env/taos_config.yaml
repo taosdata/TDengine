@@ -36,6 +36,14 @@ numOfLogLines: 100000000
 statusInterval: 1
 enableQueryHb: 1
 supportVnodes: "1024"
+# Fixed query-worker budget: the parallel-query plan goldens pin executor counts, and the
+# server derives a super-table scan's executor cap from this value.  Keep it independent
+# of the host core count so plans are reproducible across machines.
+numOfVnodeQueryThreads: "128"
+# Federated/external queries run on the qnode; pin its worker count so the server-side
+# parallel task cap (threads / 2 = 8) does not vary with the host core count and the
+# external parallel plan goldens stay reproducible across CI workers.
+numOfQnodeQueryThreads: "16"
 telemetryReporting: 0
 federatedQueryEnable: 1
 port: 6030

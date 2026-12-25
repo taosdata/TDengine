@@ -186,7 +186,6 @@ typedef struct SDataInserterHandle {
   SDataSinkManager*   pManager;
   STSchema*           pSchema;
   SQueryInserterNode* pNode;
-  SSubmitRes          submitRes;
   SInserterParam*     pParam;
   SArray*             pDataBlocks;
   SHashObj*           pCols;
@@ -197,7 +196,16 @@ typedef struct SDataInserterHandle {
   uint64_t            cachedSize;
   uint64_t            flags;
   TdThreadMutex       mutex;
-  tsem_t              ready;
+  bool                mutexInitialized;
+  TdThreadMutex       putMutex;
+  bool                putMutexInitialized;
+  SArray*             pProducerResults; /* SInserterProducerResult */
+  int64_t             totalAffectedRows;
+  int32_t             firstError;
+  int32_t             callbackRefs;
+  bool                destroying;
+  tsem_t              callbackDone;
+  bool                callbackDoneInitialized;
   bool                explain;
   bool                isStbInserter;
   SSchemaWrapper*     pTagSchema;
@@ -206,10 +214,34 @@ typedef struct SDataInserterHandle {
   SUseDbRsp*          pRsp;
 } SDataInserterHandle;
 
+typedef struct SInserterProducerResult {
+  SProducerCommitResult result;
+  int32_t               callbackRefs;
+} SInserterProducerResult;
+
 typedef struct SSubmitRspParam {
   SDataInserterHandle* pInserter;
   void*                putParam;
+  int32_t               paraId;
+  SSubmitRes            submitRes;
+  tsem_t                ready;
+  bool                  readyInitialized;
+  int32_t               refs;
 } SSubmitRspParam;
+
+static void submitRspParamRelease(SSubmitRspParam* pParam) {
+  if (NULL == pParam) return;
+  if (atomic_sub_fetch_32(&pParam->refs, 1) == 0) {
+    if (pParam->readyInitialized) TAOS_UNUSED(tsem_destroy(&pParam->ready));
+    taosMemoryFree(pParam);
+  }
+}
+
+static void submitRspParamFree(void* param) { submitRspParamRelease((SSubmitRspParam*)param); }
+
+static void submitRspParamDestroy(SSubmitRspParam* pParam) {
+  submitRspParamRelease(pParam);
+}
 
 typedef struct SBuildInsertDataInfo {
   SSubmitTbData  pTbData;
@@ -576,10 +608,9 @@ static bool isSupportedNTableSchema(const STableMetaRsp* pTableMetaRsp, const SS
   return colsIsSupported(pTableMetaRsp, pInserterParam);
 }
 
-static int32_t checkAndSaveCreateGrpTableInfo(SDataInserterHandle*     pInserthandle,
+static int32_t checkAndSaveCreateGrpTableInfo(const SSubmitRes* pSubmitRes, SDataInserterHandle* pInserthandle,
                                               SStreamDataInserterInfo* pInserterInfo) {
   int32_t     code = TSDB_CODE_SUCCESS;
-  SSubmitRes* pSubmitRes = &pInserthandle->submitRes;
   int8_t      tbType = pInserthandle->pParam->streamInserterParam->tbType;
 
   SVCreateTbRsp*        pCreateTbRsp = taosArrayGet(pSubmitRes->pRsp->aCreateTbRsp, 0);
@@ -604,95 +635,189 @@ static int32_t checkAndSaveCreateGrpTableInfo(SDataInserterHandle*     pInsertha
   return updateInsertGrpTableInfo(pInserterInfo, pSubmitRes, tbType);
 }
 
-static void applySubmitReply(SDataInserterHandle* pInserter, SStreamDataInserterInfo* putParam, const SDataBuf* pMsg,
-                             int32_t code) {
+static void inserterCallbackRefRelease(SDataInserterHandle* pInserter) {
+  bool signal = false;
+  if (taosThreadMutexLock(&pInserter->mutex) != TSDB_CODE_SUCCESS) return;
+  if (pInserter->callbackRefs > 0) --pInserter->callbackRefs;
+  signal = pInserter->destroying && pInserter->callbackRefs == 0;
+  (void)taosThreadMutexUnlock(&pInserter->mutex);
+  if (signal && pInserter->callbackDoneInitialized) TAOS_UNUSED(tsem_post(&pInserter->callbackDone));
+}
+
+static bool isRetryableStreamInsertError(int32_t code, const SStreamDataInserterInfo* pInfo) {
+  if (pInfo == NULL) return false;
+
+  return code == TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND ||
+         (code == TSDB_CODE_TDB_TABLE_NOT_EXIST && !pInfo->isAutoCreateTable) ||
+         (code == TSDB_CODE_VND_INVALID_VGROUP_ID && pInfo->isAutoCreateTable);
+}
+
+static bool isRetryableStreamSubmitError(const SSubmitRspParam* pParam) {
+  return pParam != NULL && pParam->putParam != NULL &&
+         isRetryableStreamInsertError(pParam->submitRes.code,
+                                      (SStreamDataInserterInfo*)pParam->putParam);
+}
+
+// Decode one submit reply into pSubmitRes. The caller owns the receipt: the per-producer callback
+// waits on its own semaphore, while the stream batch path drives the reply through the sink state.
+static void applySubmitReply(SDataInserterHandle* pInserter, SSubmitRes* pSubmitRes,
+                             SStreamDataInserterInfo* putParam, const SDataBuf* pMsg, int32_t code) {
   int32_t code2 = 0;
   if (code) {
-    pInserter->submitRes.code = code;
+    pSubmitRes->code = code;
   } else {
-    pInserter->submitRes.code = TSDB_CODE_SUCCESS;
+    pSubmitRes->code = TSDB_CODE_SUCCESS;
   }
   SDecoder coder = {0};
 
   if (code == TSDB_CODE_SUCCESS) {
-    pInserter->submitRes.pRsp = taosMemoryCalloc(1, sizeof(SSubmitRsp2));
-    if (NULL == pInserter->submitRes.pRsp) {
-      pInserter->submitRes.code = terrno;
+    if (pMsg == NULL || pMsg->pData == NULL || pMsg->len <= 0) {
+      pSubmitRes->code = TSDB_CODE_INVALID_MSG;
+      goto _return;
+    }
+    pSubmitRes->pRsp = taosMemoryCalloc(1, sizeof(SSubmitRsp2));
+    if (NULL == pSubmitRes->pRsp) {
+      pSubmitRes->code = terrno;
       goto _return;
     }
 
     tDecoderInit(&coder, pMsg->pData, pMsg->len);
-    code = tDecodeSSubmitRsp2(&coder, pInserter->submitRes.pRsp);
+    code = tDecodeSSubmitRsp2(&coder, pSubmitRes->pRsp);
     if (code) {
-      tDestroySSubmitRsp2(pInserter->submitRes.pRsp, TSDB_MSG_FLG_DECODE);
-      taosMemoryFree(pInserter->submitRes.pRsp);
-      pInserter->submitRes.code = code;
+      tDestroySSubmitRsp2(pSubmitRes->pRsp, TSDB_MSG_FLG_DECODE);
+      taosMemoryFree(pSubmitRes->pRsp);
+      pSubmitRes->pRsp = NULL;
+      pSubmitRes->code = code;
       goto _return;
     }
 
-    if (pInserter->submitRes.pRsp->affectedRows > 0) {
-      SArray* pCreateTbList = pInserter->submitRes.pRsp->aCreateTbRsp;
+    if (pSubmitRes->pRsp->affectedRows > 0) {
+      SArray* pCreateTbList = pSubmitRes->pRsp->aCreateTbRsp;
       int32_t numOfTables = taosArrayGetSize(pCreateTbList);
 
       for (int32_t i = 0; i < numOfTables; ++i) {
         SVCreateTbRsp* pRsp = taosArrayGet(pCreateTbList, i);
         if (NULL == pRsp) {
-          pInserter->submitRes.code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+          pSubmitRes->code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
           goto _return;
         }
         if (TSDB_CODE_SUCCESS != pRsp->code && TSDB_CODE_TDB_TABLE_ALREADY_EXIST != pRsp->code) {
           code = pRsp->code;
-          tDestroySSubmitRsp2(pInserter->submitRes.pRsp, TSDB_MSG_FLG_DECODE);
-          taosMemoryFree(pInserter->submitRes.pRsp);
-          pInserter->submitRes.code = code;
+          tDestroySSubmitRsp2(pSubmitRes->pRsp, TSDB_MSG_FLG_DECODE);
+          taosMemoryFree(pSubmitRes->pRsp);
+          pSubmitRes->pRsp = NULL;
+          pSubmitRes->code = code;
           goto _return;
         }
       }
     }
 
     if (putParam != NULL && putParam->isAutoCreateTable) {
-      code2 = updateInsertGrpTableInfo(putParam, &pInserter->submitRes, pInserter->pParam->streamInserterParam->tbType);
+      code2 = updateInsertGrpTableInfo(putParam, pSubmitRes, pInserter->pParam->streamInserterParam->tbType);
     }
 
-    pInserter->submitRes.affectedRows += pInserter->submitRes.pRsp->affectedRows;
-    qDebug("submit rsp received, affectedRows:%d, total:%" PRId64, pInserter->submitRes.pRsp->affectedRows,
-           pInserter->submitRes.affectedRows);
-    tDestroySSubmitRsp2(pInserter->submitRes.pRsp, TSDB_MSG_FLG_DECODE);
-    taosMemoryFree(pInserter->submitRes.pRsp);
+    if (putParam != NULL && putParam->affectedRows >= 0) {
+      putParam->affectedRows = pSubmitRes->pRsp->affectedRows;
+    }
+    pSubmitRes->affectedRows += pSubmitRes->pRsp->affectedRows;
+    qDebug("submit rsp received, affectedRows:%d, total:%" PRId64, pSubmitRes->pRsp->affectedRows,
+           pSubmitRes->affectedRows);
+    tDestroySSubmitRsp2(pSubmitRes->pRsp, TSDB_MSG_FLG_DECODE);
+    taosMemoryFree(pSubmitRes->pRsp);
+    pSubmitRes->pRsp = NULL;
   } else if ((TSDB_CODE_TDB_TABLE_ALREADY_EXIST == code && putParam != NULL && putParam->isAutoCreateTable) ||
              TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER == code) {
-    pInserter->submitRes.code = TSDB_CODE_TDB_TABLE_ALREADY_EXIST;
-    pInserter->submitRes.pRsp = taosMemoryCalloc(1, sizeof(SSubmitRsp2));
-    if (NULL == pInserter->submitRes.pRsp) {
+    if (pMsg == NULL || pMsg->pData == NULL || pMsg->len <= 0) {
+      pSubmitRes->code = TSDB_CODE_INVALID_MSG;
+      goto _return;
+    }
+    pSubmitRes->code = TSDB_CODE_TDB_TABLE_ALREADY_EXIST;
+    pSubmitRes->pRsp = taosMemoryCalloc(1, sizeof(SSubmitRsp2));
+    if (NULL == pSubmitRes->pRsp) {
       code2 = terrno;
       goto _return;
     }
 
     tDecoderInit(&coder, pMsg->pData, pMsg->len);
-    code2 = tDecodeSSubmitRsp2(&coder, pInserter->submitRes.pRsp);
+    code2 = tDecodeSSubmitRsp2(&coder, pSubmitRes->pRsp);
     if (code2 == TSDB_CODE_SUCCESS) {
-      code2 = checkAndSaveCreateGrpTableInfo(pInserter, putParam);
+      code2 = checkAndSaveCreateGrpTableInfo(pSubmitRes, pInserter, putParam);
     }
-    tDestroySSubmitRsp2(pInserter->submitRes.pRsp, TSDB_MSG_FLG_DECODE);
-    taosMemoryFree(pInserter->submitRes.pRsp);
+    tDestroySSubmitRsp2(pSubmitRes->pRsp, TSDB_MSG_FLG_DECODE);
+    taosMemoryFree(pSubmitRes->pRsp);
+    pSubmitRes->pRsp = NULL;
   }
 
 _return:
 
   if (code2) {
     qError("update inserter table info failed, error:%s", tstrerror(code2));
+    if (pSubmitRes->code == TSDB_CODE_SUCCESS) pSubmitRes->code = code2;
   }
   tDecoderClear(&coder);
 }
 
 int32_t inserterCallback(void* param, SDataBuf* pMsg, int32_t code) {
-  SSubmitRspParam* pParam = param;
-  applySubmitReply(pParam->pInserter, pParam->putParam, pMsg, code);
-  TAOS_UNUSED(tsem_post(&pParam->pInserter->ready));
+  SSubmitRspParam* pParam = (SSubmitRspParam*)param;
+  if (pParam == NULL || pParam->pInserter == NULL) {
+    if (pMsg != NULL) {
+      taosMemoryFree(pMsg->pData);
+      taosMemoryFree(pMsg->pEpSet);
+    }
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SDataInserterHandle* pInserter = pParam->pInserter;
 
-  taosMemoryFree(pMsg->pData);
-  taosMemoryFree(pMsg->pEpSet);
+  (void)taosThreadMutexLock(&pInserter->mutex);
+  applySubmitReply(pInserter, &pParam->submitRes, (SStreamDataInserterInfo*)pParam->putParam, pMsg, code);
 
+  if (!pInserter->destroying) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pInserter->pProducerResults); ++i) {
+      SInserterProducerResult* pResult = taosArrayGet(pInserter->pProducerResults, i);
+      if (pResult != NULL && pResult->result.paraId == pParam->paraId) {
+        pResult->result.code = pParam->submitRes.code;
+        pResult->result.affectedRows += pParam->submitRes.affectedRows;
+        pResult->result.callbackDone = true;
+        if (pResult->callbackRefs > 0) --pResult->callbackRefs;
+        break;
+      }
+    }
+    if (pParam->submitRes.code == TSDB_CODE_SUCCESS) {
+      pInserter->totalAffectedRows += pParam->submitRes.affectedRows;
+    } else if (!isRetryableStreamSubmitError(pParam) && pInserter->firstError == TSDB_CODE_SUCCESS) {
+      pInserter->firstError = pParam->submitRes.code;
+    }
+  } else {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pInserter->pProducerResults); ++i) {
+      SInserterProducerResult* pResult = taosArrayGet(pInserter->pProducerResults, i);
+      if (pResult != NULL && pResult->result.paraId == pParam->paraId && pResult->callbackRefs > 0) {
+        --pResult->callbackRefs;
+        break;
+      }
+    }
+  }
+  (void)taosThreadMutexUnlock(&pInserter->mutex);
+  TAOS_UNUSED(tsem_post(&pParam->ready));
+  inserterCallbackRefRelease(pInserter);
+
+  if (pMsg != NULL) {
+    taosMemoryFree(pMsg->pData);
+    taosMemoryFree(pMsg->pEpSet);
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t waitInserterSubmit(SDataInserterHandle* pInserter, SSubmitRspParam* pParam, int32_t* pCode) {
+  (void)pInserter;
+  if (pParam == NULL || pCode == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t code = tsem_wait(&pParam->ready);
+  if (code != TSDB_CODE_SUCCESS) {
+    submitRspParamDestroy(pParam);
+    return code;
+  }
+  *pCode = pParam->submitRes.code;
+  submitRspParamDestroy(pParam);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -965,8 +1090,12 @@ int32_t getTableVgInfo(SDataInserterHandle* pInserter, const char* dbFName,
                               tbName, pVgInfo);
 }
 
-static int32_t sendSubmitRequest(SDataInserterHandle* pInserter, SStreamDataInserterInfo* putParam, void* pMsg,
-                                 int32_t msgLen, void* pTransporter, SEpSet* pEpset) {
+static int32_t sendSubmitRequest(SDataInserterHandle* pInserter, int32_t paraId, SStreamDataInserterInfo* putParam,
+                                 void* pMsg, int32_t msgLen, void* pTransporter, SEpSet* pEpset,
+                                 SSubmitRspParam** ppParam) {
+  if (ppParam == NULL) return TSDB_CODE_INVALID_PARA;
+  *ppParam = NULL;
+  // send the fetch remote task result reques
   SMsgSendInfo* pMsgSendInfo = taosMemoryCalloc(1, sizeof(SMsgSendInfo));
   if (NULL == pMsgSendInfo) {
     taosMemoryFreeClear(pMsg);
@@ -981,15 +1110,84 @@ static int32_t sendSubmitRequest(SDataInserterHandle* pInserter, SStreamDataInse
   }
   pParam->pInserter = pInserter;
   pParam->putParam = putParam;
+  pParam->paraId = paraId;
+  pParam->refs = 1;
+  int32_t semCode = tsem_init(&pParam->ready, 0, 0);
+  if (semCode != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(pParam);
+    taosMemoryFreeClear(pMsg);
+    taosMemoryFreeClear(pMsgSendInfo);
+    return semCode;
+  }
+  pParam->readyInitialized = true;
+  if (taosThreadMutexLock(&pInserter->mutex) != TSDB_CODE_SUCCESS) {
+    submitRspParamDestroy(pParam);
+    taosMemoryFreeClear(pMsg);
+    taosMemoryFreeClear(pMsgSendInfo);
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  if (pInserter->destroying || pInserter->firstError != TSDB_CODE_SUCCESS) {
+    int32_t rejectCode = pInserter->firstError != TSDB_CODE_SUCCESS ? pInserter->firstError : TSDB_CODE_TSC_QUERY_CANCELLED;
+    taosThreadMutexUnlock(&pInserter->mutex);
+    submitRspParamDestroy(pParam);
+    taosMemoryFreeClear(pMsg);
+    taosMemoryFreeClear(pMsgSendInfo);
+    return rejectCode;
+  }
+  SInserterProducerResult* pProducerResult = NULL;
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pInserter->pProducerResults); ++i) {
+    SInserterProducerResult* pResult = taosArrayGet(pInserter->pProducerResults, i);
+    if (pResult != NULL && pResult->result.paraId == paraId) {
+      pProducerResult = pResult;
+      break;
+    }
+  }
+  if (pProducerResult == NULL) {
+    SInserterProducerResult result = {.result = {.paraId = paraId, .code = TSDB_CODE_SUCCESS, .callbackDone = false}};
+    if (taosArrayPush(pInserter->pProducerResults, &result) == NULL) {
+      taosThreadMutexUnlock(&pInserter->mutex);
+      submitRspParamDestroy(pParam);
+      taosMemoryFreeClear(pMsg);
+      taosMemoryFreeClear(pMsgSendInfo);
+      return terrno;
+    }
+    pProducerResult = taosArrayGet(pInserter->pProducerResults,
+                                   (int32_t)taosArrayGetSize(pInserter->pProducerResults) - 1);
+  }
+  pProducerResult->result.callbackDone = false;
+  ++pProducerResult->callbackRefs;
+  ++pInserter->callbackRefs;
+  taosThreadMutexUnlock(&pInserter->mutex);
 
   pMsgSendInfo->param = pParam;
-  pMsgSendInfo->paramFreeFp = taosAutoMemoryFree;
+  atomic_add_fetch_32(&pParam->refs, 1);
   pMsgSendInfo->msgInfo.pData = pMsg;
   pMsgSendInfo->msgInfo.len = msgLen;
   pMsgSendInfo->msgType = TDMT_VND_SUBMIT;
   pMsgSendInfo->fp = inserterCallback;
+  pMsgSendInfo->paramFreeFp = submitRspParamFree;
 
-  return asyncSendMsgToServer(pTransporter, pEpset, NULL, pMsgSendInfo);
+  int32_t code = asyncSendMsgToServer(pTransporter, pEpset, NULL, pMsgSendInfo);
+  if (code != TSDB_CODE_SUCCESS) {
+    inserterCallbackRefRelease(pInserter);
+    if (taosThreadMutexLock(&pInserter->mutex) == TSDB_CODE_SUCCESS) {
+      for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pInserter->pProducerResults); ++i) {
+        SInserterProducerResult* pResult = taosArrayGet(pInserter->pProducerResults, i);
+        if (pResult != NULL && pResult->result.paraId == paraId) {
+          if (pResult->callbackRefs > 0) --pResult->callbackRefs;
+          pResult->result.code = code;
+          pResult->result.callbackDone = true;
+          break;
+        }
+      }
+      if (pInserter->firstError == TSDB_CODE_SUCCESS) pInserter->firstError = code;
+      taosThreadMutexUnlock(&pInserter->mutex);
+    }
+    submitRspParamDestroy(pParam);
+    return code;
+  }
+  *ppParam = pParam;
+  return TSDB_CODE_SUCCESS;
 }
 
 static int64_t inserterSubmitMsgVersion(const SDataInserterHandle* pInserter) {
@@ -1026,6 +1224,40 @@ static int32_t submitReqToMsg(int32_t vgId, int64_t msgVersion, SSubmitReq2* pRe
   return code;
 }
 
+static bool inserterSchemaHasBlob(const STSchema* pSchema) {
+  for (int32_t i = 0; i < pSchema->numOfCols; ++i) {
+    if (IS_STR_DATA_BLOB(pSchema->columns[i].type)) return true;
+  }
+  return false;
+}
+
+static int32_t inserterAppendBlobValue(SArray* pVals, const SColumnInfoData* pData, const STColumn* pColumn,
+                                       int32_t row) {
+  if (pData->info.type != pColumn->type) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  SColVal value = COL_VAL_NULL(pColumn->colId, pColumn->type);
+  if (!colDataIsNull_s(pData, row)) {
+    void* data = colDataGetVarData(pData, row);
+    SValue datum = {.type = pColumn->type, .nData = blobDataLen(data), .pData = blobDataVal(data)};
+    value = COL_VAL_VALUE(pColumn->colId, datum);
+  }
+  return taosArrayPush(pVals, &value) == NULL ? terrno : TSDB_CODE_SUCCESS;
+}
+
+static int32_t inserterBuildRow(SArray* pVals, const STSchema* pSchema, SSubmitTbData* pData, bool hasBlob) {
+  SRow* pRow = NULL;
+  SRowBuildScanInfo sinfo = {.hasBlob = hasBlob, .scanType = ROW_BUILD_UPDATE};
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (hasBlob) {
+    if (pData->pBlobSet == NULL) code = tBlobSetCreate(1024, 0, &pData->pBlobSet);
+    if (code == TSDB_CODE_SUCCESS) code = tRowBuildWithBlob(pVals, pSchema, &pRow, pData->pBlobSet, &sinfo);
+  } else {
+    code = tRowBuild(pVals, pSchema, &pRow, &sinfo);
+  }
+  if (code == TSDB_CODE_SUCCESS && taosArrayPush(pData->aRowP, &pRow) == NULL) code = terrno;
+  if (code != TSDB_CODE_SUCCESS) taosMemoryFree(pRow);
+  return code;
+}
+
 int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHash, const SSDataBlock* pDataBlock,
                                    const STSchema* pTSchema, int64_t uid, int32_t vgId, tb_uid_t suid) {
   SArray* pVals = NULL;
@@ -1037,6 +1269,7 @@ int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHa
 
   int32_t colNum = taosArrayGetSize(pDataBlock->pDataBlock);
   int32_t rows = pDataBlock->info.rows;
+  bool hasBlob = inserterSchemaHasBlob(pTSchema);
 
   if (!pTagVals && !(pTagVals = taosArrayInit(colNum, sizeof(STagVal)))) {
     goto _end;
@@ -1321,8 +1554,15 @@ int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHa
           break;
         }
         case TSDB_DATA_TYPE_BLOB:
+        case TSDB_DATA_TYPE_MEDIUMBLOB: {
+          terrno = inserterAppendBlobValue(pVals, pColInfoData, pCol, j);
+          if (terrno != TSDB_CODE_SUCCESS) {
+            tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
+            goto _end;
+          }
+          break;
+        }
         case TSDB_DATA_TYPE_JSON:
-        case TSDB_DATA_TYPE_MEDIUMBLOB:
           qError("the column type %" PRIi16 " is defined but not implemented yet", pColInfoData->info.type);
           terrno = TSDB_CODE_APP_ERROR;
           tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
@@ -1370,18 +1610,14 @@ int32_t buildSubmitReqFromStbBlock(SDataInserterHandle* pInserter, SHashObj* pHa
       }
     }
 
-    SRow* pRow = NULL;
-    SRowBuildScanInfo sinfo = {0};
-    if ((terrno = tRowBuild(pVals, pTSchema, &pRow, &sinfo)) < 0) {
-      tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
-      goto _end;
-    }
-    if (NULL == taosArrayPush(tbData.aRowP, &pRow)) {
+    terrno = inserterBuildRow(pVals, pTSchema, &tbData, hasBlob);
+    if (terrno != TSDB_CODE_SUCCESS) {
       tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
       goto _end;
     }
 
     if (NULL == taosArrayPush(pReq->aSubmitTbData, &tbData)) {
+      tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
       goto _end;
     }
   }
@@ -1399,6 +1635,7 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
   SArray*      pVals = NULL;
   SArray*      pTagVals = NULL;
   SArray*      pTagNames = NULL;
+  SSubmitTbData tbData = {0};
   int32_t      numOfBlks = 0;
   char*        tableName = NULL;
   int32_t      code = 0, lino = 0;
@@ -1418,7 +1655,6 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
   int32_t colNum = taosArrayGetSize(pDataBlock->pDataBlock);
   int32_t rows = pDataBlock->info.rows;
 
-  SSubmitTbData tbData = {0};
   if (!(tbData.aRowP = taosArrayInit(rows, sizeof(SRow*)))) {
     goto _end;
   }
@@ -1427,19 +1663,18 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
   tbData.sver = pTSchema->version;
 
   if (!pVals && !(pVals = taosArrayInit(colNum, sizeof(SColVal)))) {
-    taosArrayDestroy(tbData.aRowP);
     goto _end;
   }
 
   if (pInserter->isStbInserter) {
     if (!pTagVals && !(pTagVals = taosArrayInit(colNum, sizeof(STagVal)))) {
-      taosArrayDestroy(tbData.aRowP);
       goto _end;
     }
   }
 
   int64_t lastTs = TSKEY_MIN;
   bool    needSortMerge = false;
+  bool    hasBlob = inserterSchemaHasBlob(pTSchema);
 
   for (int32_t j = 0; j < rows; ++j) {  // iterate by row
     taosArrayClear(pVals);
@@ -1644,7 +1879,11 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
           break;
         }
         case TSDB_DATA_TYPE_BLOB:
-        case TSDB_DATA_TYPE_MEDIUMBLOB:
+        case TSDB_DATA_TYPE_MEDIUMBLOB: {
+          terrno = inserterAppendBlobValue(pVals, pColInfoData, pCol, j);
+          if (terrno != TSDB_CODE_SUCCESS) goto _end;
+          break;
+        }
         case TSDB_DATA_TYPE_JSON:
           qError("the column type %" PRIi16 " is defined but not implemented yet", pColInfoData->info.type);
           terrno = TSDB_CODE_APP_ERROR;
@@ -1688,27 +1927,24 @@ int32_t buildSubmitReqFromBlock(SDataInserterHandle* pInserter, SSubmitReq2** pp
       }
     }
 
-    SRow*             pRow = NULL;
-    SRowBuildScanInfo sinfo = {0};
-    if ((terrno = tRowBuild(pVals, pTSchema, &pRow, &sinfo)) < 0) {
-      tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
-      goto _end;
-    }
-    if (NULL == taosArrayPush(tbData.aRowP, &pRow)) {
-      goto _end;
-    }
+    terrno = inserterBuildRow(pVals, pTSchema, &tbData, hasBlob);
+    if (terrno != TSDB_CODE_SUCCESS) goto _end;
   }
 
   if (needSortMerge) {
-    if ((tRowSort(tbData.aRowP) != TSDB_CODE_SUCCESS) ||
-        (terrno = tRowMerge(tbData.aRowP, (STSchema*)pTSchema, KEEP_CONSISTENCY, NULL)) != 0) {
-      goto _end;
+    terrno = hasBlob ? tRowSortWithBlob(tbData.aRowP, (STSchema*)pTSchema, tbData.pBlobSet)
+                     : tRowSort(tbData.aRowP);
+    if (terrno == TSDB_CODE_SUCCESS) {
+      terrno = hasBlob ? tRowMergeWithBlob(tbData.aRowP, (STSchema*)pTSchema, tbData.pBlobSet, KEEP_CONSISTENCY, NULL)
+                       : tRowMerge(tbData.aRowP, (STSchema*)pTSchema, KEEP_CONSISTENCY, NULL);
     }
+    if (terrno != TSDB_CODE_SUCCESS) goto _end;
   }
 
   if (NULL == taosArrayPush(pReq->aSubmitTbData, &tbData)) {
     goto _end;
   }
+  memset(&tbData, 0, sizeof(tbData));
 
 _end:
 
@@ -1719,6 +1955,7 @@ _end:
   taosArrayDestroy(pVals);
 
   if (terrno != 0) {
+    tDestroySubmitTbData(&tbData, TSDB_MSG_FLG_ENCODE);
     *ppReq = NULL;
     if (pReq) {
       tDestroySubmitReq(pReq, TSDB_MSG_FLG_ENCODE);
@@ -2419,12 +2656,44 @@ _end:
   return code;
 }
 
+// Only established child-table writes opt in. Creation, cold-cache recovery,
+// partial column mappings and conditional result admission retain their write path.
+static int8_t streamBoundOutputPrecision(const SDataInserterHandle* inserter,
+                                        const SStreamDataInserterInfo* info,
+                                        const SSubmitTbData* data) {
+  const SStreamInserterParam* param = inserter->pParam->streamInserterParam;
+  if (param->tbType != TSDB_SUPER_TABLE || info->isAutoCreateTable ||
+      info->resultAdmission != NULL || param->colCids != NULL ||
+      data->uid == 0 || data->suid == 0 || data->pCreateTbReq != NULL ||
+      data->flags != SUBMIT_REQ_SCHEMA_RES) {
+    return -1;
+  }
+  // Window pseudo-values retain trigger units even if the query declares a
+  // different precision. Leave cross-precision results on ordinary validation.
+  int8_t precision = -1;
+  for (int32_t i = 0; i < taosArrayGetSize(inserter->pDataBlocks); ++i) {
+    const SSDataBlock* block = taosArrayGetP(inserter->pDataBlocks, i);
+    if (block == NULL || block->info.rows == 0) continue;
+    const SColumnInfoData* ts = taosArrayGet(block->pDataBlock, 0);
+    if (ts == NULL || ts->info.type != TSDB_DATA_TYPE_TIMESTAMP ||
+        ts->info.precision < TSDB_MIN_PRECISION ||
+        ts->info.precision > TSDB_MAX_PRECISION ||
+        info->triggerPrecision != ts->info.precision + 1 ||
+        (precision >= 0 && precision != ts->info.precision)) {
+      return -1;
+    }
+    precision = ts->info.precision;
+  }
+  return precision;
+}
+
 int32_t streamDataBlocksToSubmitReq(SStreamRunnerTask* pTask, SDataInserterHandle* pInserter,
                                     SStreamDataInserterInfo* pInserterInfo, void** pMsg, int32_t* msgLen,
                                     SVgroupInfo* vgInfo) {
   int32_t code = 0;
   int32_t lino = 0;
 
+  pInserterInfo->affectedRows = -1;
   const SArray*        pBlocks = pInserter->pDataBlocks;
   int32_t              sz = taosArrayGetSize(pBlocks);
   SSubmitReq2*         pReq = NULL;
@@ -2466,6 +2735,15 @@ int32_t streamDataBlocksToSubmitReq(SStreamRunnerTask* pTask, SDataInserterHandl
 
   // The request now owns tbDataInfo.pTbData's row array; only destroy the request on this path.
   code = submitReqToMsg(vgInfo->vgId, 1, pReq, pMsg, msgLen);
+  if (code == TSDB_CODE_SUCCESS) {
+    int8_t precision = streamBoundOutputPrecision(pInserter, pInserterInfo,
+                                                 &tbDataInfo.pTbData);
+    if (precision >= 0) {
+      pInserterInfo->affectedRows = 0;
+      ((SSubmitReq2Msg*)*pMsg)->version =
+          htobe64(STREAM_BOUND_OUTPUT_SUBMIT_VERSION + precision);
+    }
+  }
   tDestroySubmitReq(pReq, TSDB_MSG_FLG_ENCODE);
   taosMemoryFree(pReq);
   pReq = NULL;
@@ -2485,8 +2763,10 @@ _end:
   return code;
 }
 
-static int32_t putDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, bool* pContinue) {
+static int32_t putDataBlockWithProducerImpl(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                        bool* pContinue) {
   SDataInserterHandle* pInserter = (SDataInserterHandle*)pHandle;
+  SSubmitRspParam*     pRspParam = NULL;
   if (!pInserter->explain) {
     if (NULL == taosArrayPush(pInserter->pDataBlocks, &pInput->pData)) {
       return terrno;
@@ -2504,8 +2784,8 @@ static int32_t putDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, 
       taosArrayClear(pInserter->pDataBlocks);
       for (int32_t i = 0; i < taosArrayGetSize(pMsgs); ++i) {
         SSubmitTbDataSendInfo* pSendInfo = taosArrayGetP(pMsgs, i);
-        code = sendSubmitRequest(pInserter, NULL, pSendInfo->msg.pData, pSendInfo->msg.len,
-                                 pInserter->pParam->readHandle->pMsgCb->clientRpc, &pSendInfo->epSet);
+        code = sendSubmitRequest(pInserter, paraId, NULL, pSendInfo->msg.pData, pSendInfo->msg.len,
+                                 pInserter->pParam->readHandle->pMsgCb->clientRpc, &pSendInfo->epSet, &pRspParam);
         taosMemoryFree(pSendInfo);
         if (code) {
           for (int j = i + 1; j < taosArrayGetSize(pMsgs); ++j) {
@@ -2515,15 +2795,16 @@ static int32_t putDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, 
           taosArrayDestroy(pMsgs);
           return code;
         }
-        QRY_ERR_RET(tsem_wait(&pInserter->ready));
-
-        if (pInserter->submitRes.code) {
+        int32_t submitCode = TSDB_CODE_SUCCESS;
+        QRY_ERR_RET(waitInserterSubmit(pInserter, pRspParam, &submitCode));
+        pRspParam = NULL;
+        if (submitCode) {
           for (int j = i + 1; j < taosArrayGetSize(pMsgs); ++j) {
             SSubmitTbDataSendInfo* pSendInfo2 = taosArrayGetP(pMsgs, j);
             destroySSubmitTbDataSendInfo(pSendInfo2);
           }
           taosArrayDestroy(pMsgs);
-          return pInserter->submitRes.code;
+          return submitCode;
         }
       }
 
@@ -2539,16 +2820,17 @@ static int32_t putDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, 
 
       taosArrayClear(pInserter->pDataBlocks);
 
-      code = sendSubmitRequest(pInserter, NULL, pMsg, msgLen, pInserter->pParam->readHandle->pMsgCb->clientRpc,
-                               &pInserter->pNode->epSet);
+      code = sendSubmitRequest(pInserter, paraId, NULL, pMsg, msgLen, pInserter->pParam->readHandle->pMsgCb->clientRpc,
+                               &pInserter->pNode->epSet, &pRspParam);
       if (code) {
         return code;
       }
 
-      QRY_ERR_RET(tsem_wait(&pInserter->ready));
-
-      if (pInserter->submitRes.code) {
-        return pInserter->submitRes.code;
+      int32_t submitCode = TSDB_CODE_SUCCESS;
+      QRY_ERR_RET(waitInserterSubmit(pInserter, pRspParam, &submitCode));
+      pRspParam = NULL;
+      if (submitCode) {
+        return submitCode;
       }
     }
   }
@@ -2556,6 +2838,42 @@ static int32_t putDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, 
   *pContinue = true;
 
   return TSDB_CODE_SUCCESS;
+}
+
+static int32_t putDataBlockWithProducer(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                        bool* pContinue);
+
+static int32_t putDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, bool* pContinue) {
+  return putDataBlockWithProducer(pHandle, 0, pInput, pContinue);
+}
+
+static int32_t putDataBlockByProducer(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                      bool* pContinue) {
+  return putDataBlockWithProducer(pHandle, paraId, pInput, pContinue);
+}
+
+static int32_t putDataBlockWithProducer(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                        bool* pContinue) {
+  SDataInserterHandle* pInserter = (SDataInserterHandle*)pHandle;
+  if (pInserter->putMutexInitialized) {
+    int32_t code = taosThreadMutexLock(&pInserter->putMutex);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    code = putDataBlockWithProducerImpl(pHandle, paraId, pInput, pContinue);
+    taosThreadMutexUnlock(&pInserter->putMutex);
+    if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND &&
+        taosThreadMutexLock(&pInserter->mutex) == TSDB_CODE_SUCCESS) {
+      if (pInserter->firstError == TSDB_CODE_SUCCESS) pInserter->firstError = code;
+      taosThreadMutexUnlock(&pInserter->mutex);
+    }
+    return code;
+  }
+  int32_t code = putDataBlockWithProducerImpl(pHandle, paraId, pInput, pContinue);
+  if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND &&
+      taosThreadMutexLock(&pInserter->mutex) == TSDB_CODE_SUCCESS) {
+    if (pInserter->firstError == TSDB_CODE_SUCCESS) pInserter->firstError = code;
+    taosThreadMutexUnlock(&pInserter->mutex);
+  }
+  return code;
 }
 
 static int32_t resetInserterTbVersion(SDataInserterHandle* pInserter, const SInputData* pInput) {
@@ -2656,7 +2974,8 @@ static void discardStreamSubmitBatch(SStreamResultWait* wait) {
 }
 
 // Re-entry consumes one receipt or sends the retained bytes. Only a definitive reply advances the input.
-static int32_t driveStreamSubmitBatch(SDataInserterHandle* inserter, SStreamDataInserterInfo* info) {
+static int32_t driveStreamSubmitBatch(SDataInserterHandle* inserter, SStreamDataInserterInfo* info,
+                                      int32_t* pSubmitCode) {
   SStreamResultWait*  wait = info->resultWait;
   SStreamSubmitBatch* batch = wait->sinkState;
   int64_t             now = taosGetMonoTimestampMs();
@@ -2674,7 +2993,20 @@ static int32_t driveStreamSubmitBatch(SDataInserterHandle* inserter, SStreamData
   // The exchange in the callback and this interlocked read publish the response bytes on all targets.
   if (!atomic_val_compare_exchange_32(&receipt->ready, 0, 0)) return TSDB_CODE_ACTION_IN_PROGRESS;
   int32_t code = receipt->code;
-  if (code != TSDB_CODE_NEED_RETRY) applySubmitReply(inserter, info, &receipt->reply, code);
+  if (code != TSDB_CODE_NEED_RETRY) {
+    // This path owns its receipt instead of a per-request one, so the decoded reply lands in a local result.
+    SSubmitRes submitRes = {0};
+    (void)taosThreadMutexLock(&inserter->mutex);
+    applySubmitReply(inserter, &submitRes, info, &receipt->reply, code);
+    *pSubmitCode = submitRes.code;
+    if (submitRes.code == TSDB_CODE_SUCCESS) {
+      inserter->totalAffectedRows += submitRes.affectedRows;
+    } else if (!isRetryableStreamInsertError(submitRes.code, info) &&
+               inserter->firstError == TSDB_CODE_SUCCESS) {
+      inserter->firstError = submitRes.code;
+    }
+    (void)taosThreadMutexUnlock(&inserter->mutex);
+  }
   releaseStreamSubmitReceipt(receipt);
   batch->receipt = NULL;
   if (code != TSDB_CODE_NEED_RETRY) {
@@ -2687,7 +3019,8 @@ static int32_t driveStreamSubmitBatch(SDataInserterHandle* inserter, SStreamData
   return TSDB_CODE_ACTION_IN_PROGRESS;
 }
 
-static int32_t submitStreamInput(SDataInserterHandle* inserter, const SInputData* input, SStreamSubmitBatch* batch) {
+static int32_t submitStreamInput(SDataInserterHandle* inserter, int32_t paraId, const SInputData* input,
+                                 SStreamSubmitBatch* batch, int32_t* pSubmitCode) {
   SStreamDataInserterInfo* info = input->pStreamDataInserterInfo;
   if (!batch || !batch->encoded) {
     SVgroupInfo vg = {0};
@@ -2695,9 +3028,10 @@ static int32_t submitStreamInput(SDataInserterHandle* inserter, const SInputData
     int32_t     len = 0;
     TAOS_CHECK_RETURN(streamDataBlocksToSubmitReq(input->pTask, inserter, info, &msg, &len, &vg));
     if (!batch) {
-      TAOS_CHECK_RETURN(
-          sendSubmitRequest(inserter, info, msg, len, inserter->pParam->readHandle->pMsgCb->clientRpc, &vg.epSet));
-      return tsem_wait(&inserter->ready);
+      SSubmitRspParam* pRspParam = NULL;
+      TAOS_CHECK_RETURN(sendSubmitRequest(inserter, paraId, info, msg, len,
+                                          inserter->pParam->readHandle->pMsgCb->clientRpc, &vg.epSet, &pRspParam));
+      return waitInserterSubmit(inserter, pRspParam, pSubmitCode);
     }
     int32_t code = tAttachStreamResultAdmission(&msg, &len, info->resultAdmission);
     if (code) {
@@ -2710,10 +3044,11 @@ static int32_t submitStreamInput(SDataInserterHandle* inserter, const SInputData
     batch->backoffMs = 50;
     batch->retryAtMs = 0;
   }
-  return driveStreamSubmitBatch(inserter, info);
+  return driveStreamSubmitBatch(inserter, info, pSubmitCode);
 }
 
-static int32_t putStreamDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, bool* pContinue) {
+static int32_t putStreamDataBlockWithProducerImpl(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                                  bool* pContinue) {
   int32_t              code = 0;
   SDataInserterHandle* pInserter = (SDataInserterHandle*)pHandle;
   SStreamRunnerTask*   pTask = pInput->pTask;
@@ -2744,10 +3079,11 @@ static int32_t putStreamDataBlock(SDataSinkHandle* pHandle, const SInputData* pI
     }
   }
   for (;;) {
-    code = submitStreamInput(pInserter, pInput, batch);
+    int32_t submitCode = TSDB_CODE_SUCCESS;
+    code = submitStreamInput(pInserter, paraId, pInput, batch, &submitCode);
     if (code == TSDB_CODE_ACTION_IN_PROGRESS) return code;
     if (code) break;
-    code = pInserter->submitRes.code;
+    code = submitCode;
     if (code == TSDB_CODE_TDB_TABLE_ALREADY_EXIST && !retriedSchema) {
       info->isAutoCreateTable = false;
       code = resetInserterTbVersion(pInserter, pInput);
@@ -2758,6 +3094,11 @@ static int32_t putStreamDataBlock(SDataSinkHandle* pHandle, const SInputData* pI
     }
     if (code == TSDB_CODE_VND_INVALID_VGROUP_ID ||
         (code == TSDB_CODE_TDB_TABLE_NOT_EXIST && !info->isAutoCreateTable)) {
+      if (code == TSDB_CODE_TDB_TABLE_NOT_EXIST) {
+        // The cached table info names a table that is gone; drop it so the retry can rebind.
+        TAOS_UNUSED(removeStreamInsertTableInfo(info->streamId, info->groupId,
+                                                pInserter->pParam->streamInserterParam->tbType));
+      }
       rmDbVgInfoFromCache(pInserter->pParam->streamInserterParam->dbFName);
       ST_TASK_ILOG("putStreamDataBlock reset dbVgInfo, groupId:%" PRId64 ", tbName:%s", info->groupId, info->tbName);
       if (info->isAutoCreateTable) continue;
@@ -2777,6 +3118,44 @@ _return:
   return code;
 }
 
+static int32_t putStreamDataBlockWithProducer(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                              bool* pContinue);
+
+static int32_t putStreamDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, bool* pContinue) {
+  return putStreamDataBlockWithProducer(pHandle, 0, pInput, pContinue);
+}
+
+static int32_t putStreamDataBlockByProducer(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                            bool* pContinue) {
+  return putStreamDataBlockWithProducer(pHandle, paraId, pInput, pContinue);
+}
+
+static int32_t putStreamDataBlockWithProducer(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                              bool* pContinue) {
+  SDataInserterHandle* pInserter = (SDataInserterHandle*)pHandle;
+  if (pInserter->putMutexInitialized) {
+    int32_t code = taosThreadMutexLock(&pInserter->putMutex);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    code = putStreamDataBlockWithProducerImpl(pHandle, paraId, pInput, pContinue);
+    taosThreadMutexUnlock(&pInserter->putMutex);
+    if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND &&
+        code != TSDB_CODE_ACTION_IN_PROGRESS &&
+        taosThreadMutexLock(&pInserter->mutex) == TSDB_CODE_SUCCESS) {
+      if (pInserter->firstError == TSDB_CODE_SUCCESS) pInserter->firstError = code;
+      taosThreadMutexUnlock(&pInserter->mutex);
+    }
+    return code;
+  }
+  int32_t code = putStreamDataBlockWithProducerImpl(pHandle, paraId, pInput, pContinue);
+  if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND &&
+      code != TSDB_CODE_ACTION_IN_PROGRESS &&
+      taosThreadMutexLock(&pInserter->mutex) == TSDB_CODE_SUCCESS) {
+    if (pInserter->firstError == TSDB_CODE_SUCCESS) pInserter->firstError = code;
+    taosThreadMutexUnlock(&pInserter->mutex);
+  }
+  return code;
+}
+
 static void endPut(struct SDataSinkHandle* pHandle, uint64_t useconds) {
   SDataInserterHandle* pInserter = (SDataInserterHandle*)pHandle;
   (void)taosThreadMutexLock(&pInserter->mutex);
@@ -2787,14 +3166,35 @@ static void endPut(struct SDataSinkHandle* pHandle, uint64_t useconds) {
 
 static void getDataLength(SDataSinkHandle* pHandle, int64_t* pLen, int64_t* pRawLen, bool* pQueryEnd) {
   SDataInserterHandle* pDispatcher = (SDataInserterHandle*)pHandle;
-  *pLen = pDispatcher->submitRes.affectedRows;
-  qDebug("got total affectedRows %" PRId64, *pLen);
+  (void)taosThreadMutexLock(&pDispatcher->mutex);
+  if (pLen != NULL) {
+    *pLen = pDispatcher->totalAffectedRows;
+  }
+  if (pRawLen != NULL) {
+    *pRawLen = pDispatcher->totalAffectedRows;
+  }
+  if (pQueryEnd != NULL) {
+    *pQueryEnd = pDispatcher->queryEnd;
+  }
+  (void)taosThreadMutexUnlock(&pDispatcher->mutex);
+  qDebug("got total affectedRows %" PRId64, pLen == NULL ? 0 : *pLen);
 }
 
 static int32_t destroyDataSinker(SDataSinkHandle* pHandle) {
   SDataInserterHandle* pInserter = (SDataInserterHandle*)pHandle;
+  if (pInserter->mutexInitialized) {
+    (void)taosThreadMutexLock(&pInserter->mutex);
+    pInserter->destroying = true;
+    while (pInserter->callbackRefs != 0) {
+      (void)taosThreadMutexUnlock(&pInserter->mutex);
+      if (pInserter->callbackDoneInitialized) TAOS_UNUSED(tsem_wait(&pInserter->callbackDone));
+      (void)taosThreadMutexLock(&pInserter->mutex);
+    }
+    (void)taosThreadMutexUnlock(&pInserter->mutex);
+  }
   (void)atomic_sub_fetch_64(&gDataSinkStat.cachedSize, pInserter->cachedSize);
   taosArrayDestroy(pInserter->pDataBlocks);
+  taosArrayDestroy(pInserter->pProducerResults);
   taosMemoryFree(pInserter->pSchema);
   if (pInserter->pParam->streamInserterParam) {
     destroyStreamInserterParam(pInserter->pParam->streamInserterParam);
@@ -2805,7 +3205,14 @@ static int32_t destroyDataSinker(SDataSinkHandle* pHandle) {
   nodesDestroyNode((SNode*)pInserter->pNode);
   pInserter->pNode = NULL;
 
-  (void)taosThreadMutexDestroy(&pInserter->mutex);
+  if (pInserter->mutexInitialized) {
+    (void)taosThreadMutexDestroy(&pInserter->mutex);
+    pInserter->mutexInitialized = false;
+  }
+  if (pInserter->putMutexInitialized) {
+    (void)taosThreadMutexDestroy(&pInserter->putMutex);
+    pInserter->putMutexInitialized = false;
+  }
 
   taosMemoryFree(pInserter->pManager);
 
@@ -2817,6 +3224,11 @@ static int32_t destroyDataSinker(SDataSinkHandle* pHandle) {
   if (pInserter->pTagSchema) {
     taosMemoryFreeClear(pInserter->pTagSchema->pSchema);
     taosMemoryFree(pInserter->pTagSchema);
+  }
+
+  if (pInserter->callbackDoneInitialized) {
+    TAOS_UNUSED(tsem_destroy(&pInserter->callbackDone));
+    pInserter->callbackDoneInitialized = false;
   }
 
   return TSDB_CODE_SUCCESS;
@@ -2847,6 +3259,8 @@ int32_t createDataInserter(SDataSinkManager* pManager, SDataSinkNode** ppDataSin
 
   SQueryInserterNode* pInserterNode = (SQueryInserterNode*)pDataSink;
   inserter->sink.fPut = putDataBlock;
+  inserter->sink.fPutByProducer = putDataBlockByProducer;
+  inserter->sink.producerPutEnabled = true;
   inserter->sink.fEndPut = endPut;
   inserter->sink.fGetLen = getDataLength;
   inserter->sink.fGetData = NULL;
@@ -2885,6 +3299,14 @@ int32_t createDataInserter(SDataSinkManager* pManager, SDataSinkNode** ppDataSin
     goto _return;
   }
   QRY_ERR_JRET(taosThreadMutexInit(&inserter->mutex, NULL));
+  inserter->mutexInitialized = true;
+  QRY_ERR_JRET(taosThreadMutexInit(&inserter->putMutex, NULL));
+  inserter->putMutexInitialized = true;
+  inserter->pProducerResults = taosArrayInit(4, sizeof(SInserterProducerResult));
+  if (inserter->pProducerResults == NULL) {
+    code = terrno;
+    goto _return;
+  }
 
   inserter->fullOrderColList = pInserterNode->pCols->length == inserter->pSchema->numOfCols;
 
@@ -2917,7 +3339,8 @@ int32_t createDataInserter(SDataSinkManager* pManager, SDataSinkNode** ppDataSin
     QRY_ERR_JRET(TSDB_CODE_PAR_TBNAME_ERROR);
   }
 
-  QRY_ERR_JRET(tsem_init(&inserter->ready, 0, 0));
+  QRY_ERR_JRET(tsem_init(&inserter->callbackDone, 0, 0));
+  inserter->callbackDoneInitialized = true;
 
   inserter->dbVgInfoMap = NULL;
 
@@ -2967,6 +3390,8 @@ int32_t createStreamDataInserter(SDataSinkManager* pManager, DataSinkHandle* pHa
   TSDB_CHECK_NULL(inserter, code, lino, _exit, terrno);
 
   inserter->sink.fPut = putStreamDataBlock;
+  inserter->sink.fPutByProducer = putStreamDataBlockByProducer;
+  inserter->sink.producerPutEnabled = true;
   inserter->sink.fEndPut = endPut;
   inserter->sink.fGetLen = getDataLength;
   inserter->sink.fGetData = NULL;
@@ -2984,7 +3409,13 @@ int32_t createStreamDataInserter(SDataSinkManager* pManager, DataSinkHandle* pHa
   TSDB_CHECK_NULL(inserter->pDataBlocks, code, lino, _exit, terrno);
   
   TAOS_CHECK_EXIT(taosThreadMutexInit(&inserter->mutex, NULL));
-  TAOS_CHECK_EXIT(tsem_init(&inserter->ready, 0, 0));
+  inserter->mutexInitialized = true;
+  TAOS_CHECK_EXIT(taosThreadMutexInit(&inserter->putMutex, NULL));
+  inserter->putMutexInitialized = true;
+  inserter->pProducerResults = taosArrayInit(4, sizeof(SInserterProducerResult));
+  TSDB_CHECK_NULL(inserter->pProducerResults, code, lino, _exit, terrno);
+  TAOS_CHECK_EXIT(tsem_init(&inserter->callbackDone, 0, 0));
+  inserter->callbackDoneInitialized = true;
 
   inserter->dbVgInfoMap = NULL;
 

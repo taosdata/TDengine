@@ -22,15 +22,12 @@
 #include "taoserror.h"
 #include "tunit.h"
 
-int32_t tEncodeStreamRecalcNotifyOptions(SEncoder *pEncoder, const SArray *pRequests) {
+int32_t tEncodeStreamRecalcNotifyOptions(SEncoder *pEncoder, const SArray *pRequests, bool force) {
   int32_t count = taosArrayGetSize(pRequests);
-  bool hasOptions = false;
-  for (int32_t i = 0; i < count; ++i) {
+  bool hasOptions = force;
+  for (int32_t i = 0; !hasOptions && i < count; ++i) {
     const SStreamRecalcPersistReq *pReq = taosArrayGet(pRequests, i);
-    if (pReq->notifyHistory) {
-      hasOptions = true;
-      break;
-    }
+    if (pReq->notifyHistory) hasOptions = true;
   }
   if (!hasOptions) return TSDB_CODE_SUCCESS;
 
@@ -101,7 +98,14 @@ int32_t tEncodeSStreamObj(SEncoder *pEncoder, const SStreamObj *pObj, bool lifec
   TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pObj->reloadCheckpointVersion));
   // Older mnodes skip this frame extension and apply ordinary START/STOP as a full update.
   TAOS_CHECK_RETURN(tEncodeBool(pEncoder, lifecycleOnly));
-  TAOS_CHECK_RETURN(tEncodeStreamRecalcNotifyOptions(pEncoder, pObj->pIncompleteRecalcs));
+  // Both trailing fields are optional. When txnNotifyDropVgId follows, the recalc options are always written
+  // so that the decoder can tell the two apart by the number of recalc requests.
+  TAOS_CHECK_RETURN(
+      tEncodeStreamRecalcNotifyOptions(pEncoder, pObj->pIncompleteRecalcs, pObj->txnNotifyDropVgId != 0));
+  // Written only when set, so it must stay the last field.
+  if (pObj->txnNotifyDropVgId != 0) {
+    TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pObj->txnNotifyDropVgId));
+  }
 
   tEndEncode(pEncoder);
   return pEncoder->pos;
@@ -115,7 +119,7 @@ int32_t tDecodeSStreamObj(SDecoder *pDecoder, SStreamObj *pObj, int32_t sver) {
 
   TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pObj->name));
   pObj->pCreate = taosMemoryCalloc(1, sizeof(*pObj->pCreate));
-  if (NULL == pObj) {
+  if (NULL == pObj->pCreate) {
     TAOS_CHECK_EXIT(terrno);
   }
   
@@ -127,6 +131,14 @@ int32_t tDecodeSStreamObj(SDecoder *pDecoder, SStreamObj *pObj, int32_t sver) {
       tDeserializeSCMCreateStreamReqImplOld(pDecoder, pObj->pCreate, 21));
   }
 
+  if (pObj->pCreate->notifyPersist &&
+      (pObj->pCreate->notifyDbUid <= 0 || pObj->pCreate->notifyStbSuid == 0 ||
+       pObj->pCreate->notifyCtbUid == 0 || pObj->pCreate->notifyVgId <= 0 ||
+       pObj->pCreate->notifyDb == NULL || pObj->pCreate->notifyDb[0] == '\0' ||
+       (pObj->pCreate->notifyStbColVer <= 0 && pObj->pCreate->notifyStbSver <= 0))) {
+    mError("stream:%s has invalid persisted notification target", pObj->name);
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   if (aligned && !pObj->pCreate->pTimeAlign) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
 
   TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pObj->mainSnodeId));
@@ -195,7 +207,12 @@ int32_t tDecodeSStreamObj(SDecoder *pDecoder, SStreamObj *pObj, int32_t sver) {
       pObj->sdbRawUpdateKind = MND_STREAM_RAW_UPDATE_LIFECYCLE;
     }
   }
-  TAOS_CHECK_EXIT(tDecodeStreamRecalcNotifyOptions(pDecoder, pObj->pIncompleteRecalcs));
+  if (taosArrayGetSize(pObj->pIncompleteRecalcs) > 0) {
+    TAOS_CHECK_EXIT(tDecodeStreamRecalcNotifyOptions(pDecoder, pObj->pIncompleteRecalcs));
+  }
+  if (!tDecodeIsEnd(pDecoder)) {
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pObj->txnNotifyDropVgId));
+  }
 
 _exit:
 

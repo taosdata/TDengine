@@ -235,6 +235,18 @@ int32_t schUpdateJobStatus(SSchJob *pJob, int8_t newStatus) {
 
         break;
       case JOB_TASK_STATUS_SUCC:
+        /*
+         * SUCC is reached when the first completed fetch answer is delivered, while the
+         * client's fetch window may still hold requests whose blocks are on the way. A fetch
+         * that begins after that point (schProcessOnOpBegin lets it through) re-enters FETCH
+         * so the request is actually dispatched; the next completed answer moves the job back
+         * to SUCC. FAIL stays terminal.
+         */
+        if (newStatus != JOB_TASK_STATUS_DROP && newStatus != JOB_TASK_STATUS_FETCH) {
+          SCH_ERR_JRET(TSDB_CODE_APP_ERROR);
+        }
+
+        break;
       case JOB_TASK_STATUS_FAIL:
         if (newStatus != JOB_TASK_STATUS_DROP) {
           SCH_ERR_JRET(TSDB_CODE_APP_ERROR);
@@ -384,19 +396,25 @@ int32_t schBuildTaskRalation(SSchJob *pJob, SHashObj *planToTask) {
   }
 
   if (SCH_IS_QUERY_JOB(pJob)) {
-    if (pLevel->taskNum > 1) {
-      SCH_JOB_ELOG("invalid query plan, level:0, taskNum:%d", pLevel->taskNum);
-      SCH_ERR_RET(TSDB_CODE_SCH_INTERNAL_ERROR);
-    }
+    /*
+     * A query job may carry several level-0 subplans: once the client-facing merge exchange is
+     * removed for a stable scan, the scan producers themselves are the job's result streams and
+     * the scheduler fetches them directly. Do not require a single top-level task; every level-0
+     * task that is not a modify step makes the job fetchable.
+     */
+    for (int32_t i = 0; i < pLevel->taskNum; ++i) {
+      SSchTask *pTask = taosArrayGet(pLevel->subTasks, i);
+      if (NULL == pTask || NULL == pTask->plan) {
+        SCH_JOB_ELOG("fail to get the %dth task in level 0, taskNum:%d", i, pLevel->taskNum);
+        SCH_ERR_RET(TSDB_CODE_SCH_INTERNAL_ERROR);
+      }
 
-    SSchTask *pTask = taosArrayGet(pLevel->subTasks, 0);
-    if (NULL == pLevel) {
-      SCH_JOB_ELOG("fail to get the first task in level 0, taskNum:%d", (int32_t)taosArrayGetSize(pLevel->subTasks));
-      SCH_ERR_RET(TSDB_CODE_SCH_INTERNAL_ERROR);
-    }
-
-    if (SUBPLAN_TYPE_MODIFY != pTask->plan->subplanType || EXPLAIN_MODE_DISABLE != pJob->attr.explainMode) {
-      pJob->attr.needFetch = true;
+      if (SUBPLAN_TYPE_MODIFY != pTask->plan->subplanType || EXPLAIN_MODE_DISABLE != pJob->attr.explainMode) {
+        pJob->attr.needFetch = true;
+      }
+      if (pTask->plan->keepResultOrder) {
+        pJob->attr.keepResultOrder = true;
+      }
     }
   }
 
@@ -626,6 +644,9 @@ void schDumpJobExecRes(SSchJob *pJob, SExecResult *pRes) {
   pRes->execDispatched = atomic_load_8(&pJob->execDispatched) != 0;
   pRes->numOfRows = pJob->resNumOfRows;
   pRes->numTouchedObjects = atomic_load_32(&pJob->resNumTouchedObjects);
+  /* The client sizes its fetch pipeline from this: only a parallel-execution plan gets the
+   * pipelined path, everything else keeps the single-fetch implementation. */
+  pRes->paraExecution = pJob->attr.paraExecution;
 
   SCH_LOCK(SCH_WRITE, &pJob->resLock);
   pRes->res = pJob->execRes.res;
@@ -656,7 +677,9 @@ int32_t schDumpJobFetchRes(SSchJob *pJob, void **pData) {
 
   if (pJob->fetchRes && ((SRetrieveTableRsp *)pJob->fetchRes)->completed) {
     SCH_UPDATE_JOB_PHASE_IF_CHANGED(pJob, QUERY_PHASE_DONE);
-    SCH_ERR_JRET(schSwitchJobStatus(pJob, JOB_TASK_STATUS_SUCC, NULL));
+    if (SCH_GET_JOB_STATUS(pJob) != JOB_TASK_STATUS_SUCC) {
+      SCH_ERR_JRET(schSwitchJobStatus(pJob, JOB_TASK_STATUS_SUCC, NULL));
+    }
   }
 
   while (true) {
@@ -678,6 +701,7 @@ int32_t schDumpJobFetchRes(SSchJob *pJob, void **pData) {
     rsp->completed = 1;
 
     *pData = rsp;
+    pJob->fetchResRpcOwned = 0;
     SCH_JOB_DLOG("empty res and set query complete, code:%x", code);
   }
 
@@ -778,8 +802,903 @@ int32_t schNotifyUserFetchRes(SSchJob *pJob) {
   }
 
   SCH_JOB_DLOG("sch start to invoke fetch cb, code:%s", tstrerror(pJob->errCode));
-  (*pJob->userRes.fetchFp)(pRes, pJob->userRes.cbParam, atomic_load_32(&pJob->errCode));
+  (*pJob->userRes.fetchFp)(pRes, pJob->userRes.cbParam, atomic_load_32(&pJob->errCode),
+                           pJob->fetchResRpcOwned);
+  pJob->fetchResRpcOwned = 0;
   SCH_JOB_DLOG("sch end from fetch cb, code:%s", tstrerror(pJob->errCode));
+
+  return TSDB_CODE_SUCCESS;
+}
+
+void schLockFetchBegin(SSchJob *pJob) { (void)taosThreadMutexLock(&pJob->fetchBeginLock); }
+
+void schUnlockFetchBegin(SSchJob *pJob) { (void)taosThreadMutexUnlock(&pJob->fetchBeginLock); }
+
+int32_t schAppendFetchWait(SSchJob *pJob, SSchedulerReq *pReq) {
+  int32_t code = 0;
+
+  SCH_LOCK(SCH_WRITE, &pJob->opStatus.lock);
+  int32_t window = pJob->fetchWindow > 1 ? pJob->fetchWindow : 1;
+  int32_t waits = pJob->pFetchWaits != NULL ? (int32_t)taosArrayGetSize(pJob->pFetchWaits) : 0;
+  /*
+   * The begin claims the FETCH operation and releases the lock before this append. A delivery
+   * that finishes in that gap removes the last outstanding wait and clears the operation back to
+   * NULL; the begin already admitted the request, so claim the operation again here instead of
+   * rejecting it. A rejection is not retried by the client: it reaches it as a terminal error on
+   * a query that is perfectly healthy.
+   */
+  if (pJob->opStatus.op == SCH_OP_NULL && !pJob->opStatus.syncReq && !pReq->syncReq && waits < window) {
+    (void)atomic_val_compare_exchange_32(&pJob->opStatus.op, SCH_OP_NULL, SCH_OP_FETCH);
+  }
+  if (pJob->opStatus.op != SCH_OP_FETCH || pJob->opStatus.syncReq || waits >= window ||
+      pJob->fetchEndDelivered) {
+    /* The last case: the end answer is already out, so a fetch appended now could never be
+     * followed by data. The begin path answers it with an end marker instead of sending it. */
+    SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+    SCH_ERR_RET(TSDB_CODE_APP_ERROR);
+  }
+
+  if (pJob->pFetchWaits == NULL) {
+    pJob->pFetchWaits = taosArrayInit(4, sizeof(SQWFetchWait));
+  }
+  SQWFetchWait w = {.fetchFp = pReq->fetchFp, .cbParam = pReq->cbParam, .pFetchRes = pReq->pFetchRes,
+                    .sourceIdx = -1};
+  if (pJob->pFetchWaits == NULL || taosArrayPush(pJob->pFetchWaits, &w) == NULL) {
+    code = terrno;
+  }
+
+  SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+  return code;
+}
+
+/* Tag the wait this send belongs to. The caller holds the begin lock across "append, send, tag",
+ * so there is exactly one untagged wait and it is the newest one. The source the request was
+ * sent to travels with it: the answer is matched back to its stream through the wait. */
+void schAssignFetchReqId(SSchJob *pJob, int64_t reqId) {
+  if (NULL == pJob->pFetchWaits || reqId == 0) {
+    return;
+  }
+
+  SCH_LOCK(SCH_WRITE, &pJob->opStatus.lock);
+  int32_t num = (int32_t)taosArrayGetSize(pJob->pFetchWaits);
+  for (int32_t i = 0; i < num; ++i) {
+    SQWFetchWait *w = (SQWFetchWait *)taosArrayGet(pJob->pFetchWaits, i);
+    if (w != NULL && w->reqId == 0) {
+      w->reqId = reqId;
+      w->sourceIdx = pJob->fetchPendingSourceIdx;
+      break;
+    }
+  }
+  pJob->fetchPendingSourceIdx = -1;
+  SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+}
+
+/* Caller holds fetchSrcLock. */
+static int32_t schFindFetchSourceIdxLocked(const SSchJob *pJob, const SSchTask *pTask) {
+  int32_t num = pJob->pFetchSources == NULL ? 0 : (int32_t)taosArrayGetSize(pJob->pFetchSources);
+  for (int32_t i = 0; i < num; ++i) {
+    const SQWFetchSource *pSource = taosArrayGet(pJob->pFetchSources, i);
+    if (pSource != NULL && pSource->pTask == pTask) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+int32_t schFetchSourceIndex(SSchJob *pJob, const SSchTask *pTask) {
+  if (NULL == pJob || NULL == pTask || NULL == pJob->pFetchSources) {
+    return -1;
+  }
+  SCH_LOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  int32_t idx = schFindFetchSourceIdxLocked(pJob, pTask);
+  SCH_UNLOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  return idx;
+}
+
+bool schIsFetchSource(SSchJob *pJob, const SSchTask *pTask) {
+  return schFetchSourceIndex(pJob, pTask) >= 0;
+}
+
+int32_t schRegisterFetchSource(SSchJob *pJob, SSchTask *pTask) {
+  if (NULL == pJob || NULL == pTask) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  SCH_LOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  if (NULL == pJob->pFetchSources) {
+    pJob->pFetchSources = taosArrayInit(4, sizeof(SQWFetchSource));
+    if (NULL == pJob->pFetchSources) {
+      code = terrno;
+      SCH_UNLOCK(SCH_WRITE, &pJob->fetchSrcLock);
+      return code;
+    }
+  }
+  /* Every level-0 query task ends one stream; the first registration fixes how many answers the
+   * result stream closes on. A single-task level keeps the plain one-stream behaviour. */
+  int32_t total = (NULL != pTask->level && 0 == pTask->level->level) ? pTask->level->taskNum : 1;
+  if (total > pJob->fetchSourceTotal) {
+    pJob->fetchSourceTotal = total;
+  }
+  int32_t idx = schFindFetchSourceIdxLocked(pJob, pTask);
+  if (idx >= 0) {
+    /* Re-execution of a source: its stream starts over. */
+    SQWFetchSource *pSource = taosArrayGet(pJob->pFetchSources, idx);
+    if (pSource != NULL && !pSource->open) {
+      pSource->open = true;
+      if (pJob->fetchSourceClosed > 0) {
+        --pJob->fetchSourceClosed;
+      }
+    }
+  } else {
+    SQWFetchSource source = {.pTask = pTask, .outputShardId = 0, .outputShardVersion = 0, .inFlight = 0,
+                             .hasShard = false, .open = true};
+    if (NULL == taosArrayPush(pJob->pFetchSources, &source)) {
+      code = terrno;
+    }
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  return code;
+}
+
+/*
+ * A root task that publishes independent output shards exposes each shard as its own fetch
+ * stream. The client's window then spreads fetches over the clones and each fetch request names
+ * its shard; no result merge happens inside the producer.
+ */
+int32_t schRegisterOutputShardFetchSources(SSchJob *pJob, SSchTask *pTask) {
+  if (NULL == pJob || NULL == pTask || NULL == pTask->pOutputShards) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t shardCount = (int32_t)taosArrayGetSize(pTask->pOutputShards);
+  if (shardCount <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  uint64_t version = pTask->outputShardVersion;
+  int32_t  code = TSDB_CODE_SUCCESS;
+  SCH_LOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  if (NULL == pJob->pFetchSources) {
+    pJob->pFetchSources = taosArrayInit(shardCount, sizeof(SQWFetchSource));
+    if (NULL == pJob->pFetchSources) {
+      code = terrno;
+      SCH_UNLOCK(SCH_WRITE, &pJob->fetchSrcLock);
+      return code;
+    }
+  }
+  for (int32_t i = 0; i < shardCount; ++i) {
+    const SOutputShardInfo* pShard = (const SOutputShardInfo*)taosArrayGet(pTask->pOutputShards, i);
+    if (NULL == pShard) {
+      code = TSDB_CODE_QRY_INVALID_INPUT;
+      break;
+    }
+    int32_t idx = -1;
+    int32_t num = (int32_t)taosArrayGetSize(pJob->pFetchSources);
+    for (int32_t j = 0; j < num; ++j) {
+      SQWFetchSource* pSource = (SQWFetchSource*)taosArrayGet(pJob->pFetchSources, j);
+      if (pSource != NULL && pSource->pTask == pTask && pSource->hasShard &&
+          pSource->outputShardId == pShard->outputShardId) {
+        idx = j;
+        break;
+      }
+    }
+    if (idx >= 0) {
+      SQWFetchSource* pSource = (SQWFetchSource*)taosArrayGet(pJob->pFetchSources, idx);
+      pSource->outputShardVersion = version;
+      pSource->inFlight = 0;
+      if (!pSource->open) {
+        pSource->open = true;
+        if (pJob->fetchSourceClosed > 0) {
+          --pJob->fetchSourceClosed;
+        }
+      }
+    } else {
+      SQWFetchSource source = {.pTask = pTask,
+                               .outputShardId = pShard->outputShardId,
+                               .outputShardVersion = version,
+                               .inFlight = 0,
+                               .hasShard = true,
+                               .open = true};
+      if (NULL == taosArrayPush(pJob->pFetchSources, &source)) {
+        code = terrno;
+        break;
+      }
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    pJob->fetchSourceTotal = shardCount;
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  return code;
+}
+
+bool schFetchSourceShard(SSchJob *pJob, int32_t sourceIdx, int32_t *pShardId, uint64_t *pVersion) {
+  if (NULL == pJob || sourceIdx < 0 || NULL == pJob->pFetchSources ||
+      NULL == pShardId || NULL == pVersion) {
+    return false;
+  }
+  bool found = false;
+  SCH_LOCK(SCH_READ, &pJob->fetchSrcLock);
+  if (sourceIdx < (int32_t)taosArrayGetSize(pJob->pFetchSources)) {
+    const SQWFetchSource* pSource = (const SQWFetchSource*)taosArrayGet(pJob->pFetchSources, sourceIdx);
+    if (pSource != NULL && pSource->hasShard) {
+      *pShardId = pSource->outputShardId;
+      *pVersion = pSource->outputShardVersion;
+      found = true;
+    }
+  }
+  SCH_UNLOCK(SCH_READ, &pJob->fetchSrcLock);
+  return found;
+}
+
+void schFetchSourceReleaseInFlight(SSchJob *pJob, int32_t sourceIdx) {
+  if (NULL == pJob || sourceIdx < 0 || NULL == pJob->pFetchSources) {
+    return;
+  }
+  SCH_LOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  if (sourceIdx < (int32_t)taosArrayGetSize(pJob->pFetchSources)) {
+    SQWFetchSource* pSource = (SQWFetchSource*)taosArrayGet(pJob->pFetchSources, sourceIdx);
+    if (pSource != NULL && pSource->inFlight > 0) {
+      pSource->inFlight--;
+    }
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->fetchSrcLock);
+}
+
+/* The next request goes to the next open source in registration order, so the client's window
+ * spreads over the streams even though the scheduler itself sends one request per call. */
+SSchTask *schPickFetchSourceEx(SSchJob *pJob, int32_t *pSourceIdx, bool *pAllBusy) {
+  if (NULL == pSourceIdx) {
+    return NULL;
+  }
+  *pSourceIdx = -1;
+  if (NULL == pJob || NULL == pJob->pFetchSources) {
+    return NULL;
+  }
+
+  if (pAllBusy != NULL) {
+    *pAllBusy = false;
+  }
+  SSchTask *picked = NULL;
+  SCH_LOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  int32_t num = (int32_t)taosArrayGetSize(pJob->pFetchSources);
+  int32_t pick = -1;
+  bool    anyOpen = false;
+  for (int32_t step = 0; step < num; ++step) {
+    int32_t        i = (pJob->fetchSourceCursor + step) % num;
+    SQWFetchSource *pSource = taosArrayGet(pJob->pFetchSources, i);
+    if (pSource != NULL && pSource->open) {
+      anyOpen = true;
+      /* Only a single-shard source owns a one-request slot; legacy per-task streams still
+       * accept queued fetches from a client window as before. */
+      if (!pSource->hasShard || pSource->inFlight == 0) {
+        pick = i;
+        break;
+      }
+    }
+  }
+  if (pick < 0 && anyOpen) {
+    /* Every open stream already has a request in flight. Leave this fetch queued until a
+     * response frees a shard; sending a second request to a one-block-at-a-time shard would
+     * race the shard's single pending slot. */
+    SCH_UNLOCK(SCH_WRITE, &pJob->fetchSrcLock);
+    if (pAllBusy != NULL) {
+      *pAllBusy = true;
+    }
+    return NULL;
+  }
+  if (pick < 0 && num > 0) {
+    /* Every registered source has ended while some level-0 task is still starting: keep the
+     * request on the first stream. The node answers a post-end fetch with an end marker, which
+     * is held back until the remaining streams have registered and ended too. */
+    pick = pJob->fetchSourceCursor % num;
+  }
+  if (pick >= 0) {
+    SQWFetchSource *pSource = taosArrayGet(pJob->pFetchSources, pick);
+    if (pSource != NULL) {
+      pSource->inFlight++;
+      picked = pSource->pTask;
+      pJob->fetchSourceCursor = (pick + 1) % num;
+      *pSourceIdx = pick;
+    }
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  return picked;
+}
+
+SSchTask *schPickFetchSource(SSchJob *pJob, int32_t *pSourceIdx) {
+  return schPickFetchSourceEx(pJob, pSourceIdx, NULL);
+}
+
+/*
+ * A source's completed flag ends that source, not the job. The marker is cleared unless this is
+ * the last open source, so the consumer sees exactly one end of stream after every vgroup has
+ * delivered its rows. sourceIdx < 0 (single-stream job) leaves the answer untouched.
+ */
+void schAdjustFetchRspEnd(SSchJob *pJob, int32_t sourceIdx, SRetrieveTableRsp *rsp) {
+  if (NULL == rsp || 0 == rsp->completed || sourceIdx < 0 || NULL == pJob->pFetchSources) {
+    return;
+  }
+
+  bool last = true;
+  SCH_LOCK(SCH_WRITE, &pJob->fetchSrcLock);
+  SQWFetchSource *pSource = sourceIdx < (int32_t)taosArrayGetSize(pJob->pFetchSources)
+                                ? (SQWFetchSource *)taosArrayGet(pJob->pFetchSources, sourceIdx)
+                                : NULL;
+  if (NULL == pSource) {
+    last = true;
+  } else {
+    if (pSource->open) {
+      pSource->open = false;
+      ++pJob->fetchSourceClosed;
+    }
+    last = pJob->fetchSourceClosed >= pJob->fetchSourceTotal;
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->fetchSrcLock);
+
+  if (!last) {
+    rsp->completed = 0;
+  }
+}
+
+/*
+ * A serial (non-parallel) job must not show an empty, non-completed answer to its client: the
+ * one-fetch-at-a-time API treats zero rows as the end of the result. Such an answer is a wakeup
+ * produced when one fetch source ends or yields before the remaining sources are drained. The
+ * scheduler keeps the pending wait and fetches again instead of delivering it.
+ */
+bool schIsSerialFetchWakeup(const SSchJob *pJob, const SRetrieveTableRsp *rsp, int32_t rspCode) {
+  return pJob != NULL && !pJob->attr.paraExecution && rspCode == TSDB_CODE_SUCCESS && rsp != NULL &&
+         rsp->completed == 0 && (int64_t)be64toh(rsp->numOfRows) == 0;
+}
+
+static bool schFailPendingFetchWaits(SSchJob *pJob, int32_t cbCode);
+static bool schHasUnsentFetchWait(SSchJob *pJob);
+
+/*
+ * A fetch launch can return TSDB_CODE_SCH_IGNORE_ERROR when the job is already stopping. That
+ * sentinel must not become the callback error code: the failure path treats it as "no action",
+ * which would strand the accepted requests waiting for a callback.
+ */
+static int32_t schNormalizeFetchDispatchError(SSchJob *pJob, int32_t code) {
+  if (TSDB_CODE_SUCCESS == code) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (TSDB_CODE_SCH_IGNORE_ERROR == code) {
+    int32_t jobCode = atomic_load_32(&pJob->errCode);
+    return TSDB_CODE_SUCCESS != jobCode ? jobCode : TSDB_CODE_SCH_INTERNAL_ERROR;
+  }
+  return code;
+}
+
+/* Complete one wait that was already detached from the wait table (its response was matched and
+ * popped before the queued fetch pump failed). */
+static void schFailDetachedFetchWait(SQWFetchWait *pWait, int32_t code) {
+  if (NULL == pWait) {
+    return;
+  }
+  if (NULL != pWait->rsp) {
+    if (pWait->rspRpcOwned) {
+      rpcFreeCont(pWait->rsp);
+    } else {
+      taosMemoryFree(pWait->rsp);
+    }
+    pWait->rsp = NULL;
+  }
+  if (NULL != pWait->pFetchRes) {
+    *pWait->pFetchRes = NULL;
+  }
+  if (NULL != pWait->fetchFp) {
+    (*pWait->fetchFp)(NULL, pWait->cbParam, code, 0);
+  }
+}
+
+/*
+ * A queued FETCH could not be sent. Terminate the affected wait(s) outside fetchBeginLock and
+ * outside the delivery token so every accepted request gets a failure callback, then return the
+ * error to the response path so the normal job-failure handling runs after locks are released.
+ */
+static int32_t schFailFetchAfterPumpError(SSchJob *pJob, int32_t code, SQWFetchWait *pDetached) {
+  code = schNormalizeFetchDispatchError(pJob, code);
+  if (NULL != pDetached) {
+    schFailDetachedFetchWait(pDetached, code);
+  }
+  (void)schFailPendingFetchWaits(pJob, code);
+  return code;
+}
+
+static void schResendSerialWakeupFetch(SSchJob *pJob) {
+  if (NULL == pJob || pJob->opStatus.syncReq) {
+    return;
+  }
+  schLockFetchBegin(pJob);
+  if (schHasUnsentFetchWait(pJob)) {
+    int32_t code = schLaunchFetchTask(pJob);
+    if (code != TSDB_CODE_SUCCESS) {
+      schUnlockFetchBegin(pJob);
+      code = schNormalizeFetchDispatchError(pJob, code);
+      (void)schFailPendingFetchWaits(pJob, code);
+      return;
+    }
+  }
+  schUnlockFetchBegin(pJob);
+}
+
+static bool schHasUnsentFetchWait(SSchJob *pJob) {
+  bool unsent = false;
+  if (NULL == pJob) {
+    return false;
+  }
+  SCH_LOCK(SCH_READ, &pJob->opStatus.lock);
+  int32_t num = pJob->pFetchWaits == NULL ? 0 : (int32_t)taosArrayGetSize(pJob->pFetchWaits);
+  for (int32_t i = 0; i < num; ++i) {
+    const SQWFetchWait* w = (const SQWFetchWait*)taosArrayGet(pJob->pFetchWaits, i);
+    if (w != NULL && w->reqId == 0 && !w->resolved) {
+      unsent = true;
+      break;
+    }
+  }
+  SCH_UNLOCK(SCH_READ, &pJob->opStatus.lock);
+  return unsent;
+}
+
+/*
+ * Send fetch requests that were accepted while every open source still had a request in flight.
+ * A response frees its source before delivery, so the oldest unsent wait is launched immediately
+ * and the next request keeps the stream order.
+ */
+int32_t schPumpQueuedFetches(SSchJob *pJob) {
+  if (NULL == pJob || NULL == pJob->pFetchSources || pJob->opStatus.syncReq) {
+    return TSDB_CODE_SUCCESS;
+  }
+  for (int32_t guard = 0; guard < 64; ++guard) {
+    schLockFetchBegin(pJob);
+    if (!schHasUnsentFetchWait(pJob)) {
+      schUnlockFetchBegin(pJob);
+      break;
+    }
+    int32_t code = schLaunchFetchTask(pJob);
+    bool stillUnsent = schHasUnsentFetchWait(pJob);
+    schUnlockFetchBegin(pJob);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    if (stillUnsent) {
+      break;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t schDumpFetchRsp(SSchJob *pJob, void *rsp, void **pData) {
+  int32_t code = 0;
+
+  SCH_LOCK(SCH_WRITE, &pJob->resLock);
+
+  pJob->fetched = true;
+
+  if (rsp != NULL && ((SRetrieveTableRsp *)rsp)->completed) {
+    SCH_UPDATE_JOB_PHASE_IF_CHANGED(pJob, QUERY_PHASE_DONE);
+    if (SCH_GET_JOB_STATUS(pJob) != JOB_TASK_STATUS_SUCC) {
+      SCH_ERR_JRET(schSwitchJobStatus(pJob, JOB_TASK_STATUS_SUCC, NULL));
+    }
+  }
+
+  *pData = rsp;
+
+_return:
+
+  SCH_UNLOCK(SCH_WRITE, &pJob->resLock);
+
+  return code;
+}
+
+static int32_t schNotifyUserFetchResWithRsp(SSchJob *pJob, void *rsp, int32_t rspCode, int8_t rpcOwned) {
+  void *pRes = NULL;
+
+  int32_t code = (rsp != NULL) ? schDumpFetchRsp(pJob, rsp, &pRes) : TSDB_CODE_SUCCESS;
+  if (TSDB_CODE_SUCCESS != code && TSDB_CODE_SUCCESS == atomic_load_32(&pJob->errCode)) {
+    atomic_store_32(&pJob->errCode, code);
+  }
+  /* A request can fail on its own while the job is fine. Its failure goes to that one callback so
+   * the client can re-issue the fetch; it must never look like an empty successful block. */
+  int32_t cbCode = (rspCode != TSDB_CODE_SUCCESS) ? rspCode : atomic_load_32(&pJob->errCode);
+  /*
+   * Advance to RETURNED exactly like the unordered path: keep the fetch-stage
+   * timer (show queries reports the whole stage as one main phase, and every
+   * fetched block would otherwise restart phase_start_time), and never
+   * overwrite the terminal DONE phase stamped by schDumpFetchRsp() when this
+   * was the last block. Re-stamping FETCH_RETURNED after DONE made a finished
+   * query report fetch/returned forever.
+   */
+  if (TSDB_CODE_SUCCESS == code) {
+    schPhaseWriteBegin(pJob);
+    int32_t curPhase = atomic_load_32(&pJob->execPhase);
+    if (QUERY_PHASE_IS_FETCH_STAGE(curPhase) && curPhase != QUERY_PHASE_FETCH_RETURNED) {
+      atomic_store_32(&pJob->execPhase, QUERY_PHASE_FETCH_RETURNED);
+    }
+    schPhaseWriteEnd(pJob);
+  }
+
+  SCH_JOB_DLOG("sch start to invoke fetch cb, code:%s", tstrerror(cbCode));
+  (*pJob->userRes.fetchFp)(pRes, pJob->userRes.cbParam, cbCode, rpcOwned);
+  SCH_JOB_DLOG("sch end from fetch cb, code:%s", tstrerror(cbCode));
+
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * Serialise fetch callback delivery with a deliverer token instead of holding fetchDeliverLock
+ * across the user callback. The callback can synchronously call taos_free_result(), which drops
+ * the job and reaches schFailPendingFetchWaits(); that path must be able to take
+ * fetchDeliverLock. The token still guarantees a single callback deliverer at a time while the
+ * plain mutex only guards short state updates.
+ */
+static void schFetchDeliverAcquire(SSchJob *pJob) {
+  int64_t self = taosGetSelfPthreadId();
+  (void)taosThreadMutexLock(&pJob->fetchDeliverLock);
+  while (pJob->fetchDeliverDepth > 0 && pJob->fetchDeliverOwner != self) {
+    ++pJob->fetchDeliverWaiters;
+    (void)taosThreadCondWait(&pJob->fetchDeliverCond, &pJob->fetchDeliverLock);
+    --pJob->fetchDeliverWaiters;
+  }
+  if (pJob->fetchDeliverDepth == 0) {
+    pJob->fetchDeliverOwner = self;
+  }
+  ++pJob->fetchDeliverDepth;
+  (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+}
+
+static void schFetchDeliverRelease(SSchJob *pJob) {
+  (void)taosThreadMutexLock(&pJob->fetchDeliverLock);
+  if (pJob->fetchDeliverDepth > 0) {
+    --pJob->fetchDeliverDepth;
+  }
+  if (pJob->fetchDeliverDepth == 0) {
+    pJob->fetchDeliverOwner = 0;
+    if (pJob->fetchDeliverWaiters > 0) {
+      (void)taosThreadCondBroadcast(&pJob->fetchDeliverCond);
+    }
+  }
+  (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+}
+
+/*
+ * Ordered variant: a unit whose answer depends on the result order receives its answers in wait
+ * order. Responses may arrive on any thread and in any order; each one is parked with the wait it
+ * belongs to and the head wait is delivered only when its own response is there. Delivery is
+ * serialised by its own lock (not the begin lock: the client callback may send the next FETCH
+ * from inside it).
+ */
+static int32_t schDeliverWindowedFetchRspOrdered(SSchJob *pJob, SSchTask *pTask, SRetrieveTableRsp *rsp,
+                                                 int32_t rspCode, int64_t reqId, int8_t rpcOwned) {
+  bool matched = false;
+  bool resend = false;
+
+  schLockFetchBegin(pJob);
+  SCH_LOCK(SCH_WRITE, &pJob->opStatus.lock);
+  int32_t num = pJob->pFetchWaits == NULL ? 0 : (int32_t)taosArrayGetSize(pJob->pFetchWaits);
+  for (int32_t i = 0; i < num; ++i) {
+    SQWFetchWait *w = (SQWFetchWait *)taosArrayGet(pJob->pFetchWaits, i);
+    if (w != NULL && w->reqId == reqId) {
+      schFetchSourceReleaseInFlight(pJob, w->sourceIdx);
+      if (rsp != NULL && rspCode == TSDB_CODE_SUCCESS) {
+        /* A source's end marker is held back until the last open source has ended; see
+         * schAdjustFetchRspEnd. The wait names the stream the request was sent to. */
+        schAdjustFetchRspEnd(pJob, w->sourceIdx, rsp);
+      }
+      if (schIsSerialFetchWakeup(pJob, rsp, rspCode)) {
+        w->reqId = 0;
+        w->sourceIdx = -1;
+        w->resolved = false;
+        matched = true;
+        resend = true;
+        break;
+      }
+      w->rsp = rsp;
+      w->rspCode = rspCode;
+      w->rspRpcOwned = rpcOwned;
+      w->resolved = true;
+      matched = true;
+      break;
+    }
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+  schUnlockFetchBegin(pJob);
+
+  if (resend) {
+    if (rsp != NULL) {
+      if (rpcOwned) {
+        rpcFreeCont(rsp);
+      } else {
+        taosMemoryFree(rsp);
+      }
+    }
+    schResendSerialWakeupFetch(pJob);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (!matched) {
+    /* A response whose request was already answered (a duplicate or a late answer after the task
+     * was dropped). Dropping it keeps the stream consistent; the client has moved on. */
+    if (getenv("TSDB_FETCH_LAT") != NULL) {
+      fprintf(stderr, "SDROP ts=%" PRId64 " reqId=%" PRId64 " rows=%" PRId64 "\n", (int64_t)taosGetTimestampUs(),
+              reqId, (rsp != NULL) ? (int64_t)be64toh(((SRetrieveTableRsp *)rsp)->numOfRows) : (int64_t)-1);
+    }
+    SCH_TASK_DLOG("windowed fetch rsp reqId:%" PRId64 " matches no waiting fetch, dropped", reqId);
+    if (rsp != NULL) {
+      if (rpcOwned) {
+        rpcFreeCont(rsp);
+      } else {
+        taosMemoryFree(rsp);
+      }
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (rsp != NULL) {
+    (void)atomic_add_fetch_64(&pJob->resNumOfRows, htobe64(rsp->numOfRows));
+  }
+
+  schFetchDeliverAcquire(pJob);
+  /* Serialise delivery with request begins: a fetch that is being appended right now must be in
+   * the wait table before the end answer is considered, or the end is handed out ahead of a block
+   * that request is about to pull from the server. */
+  for (;;) {
+    SQWFetchWait cur = {0};
+
+    (void)taosThreadMutexLock(&pJob->fetchDeliverLock);
+    int32_t pumpCode = schPumpQueuedFetches(pJob);
+    if (TSDB_CODE_SUCCESS != pumpCode) {
+      (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+      schFetchDeliverRelease(pJob);
+      return schFailFetchAfterPumpError(pJob, pumpCode, NULL);
+    }
+    schLockFetchBegin(pJob);
+    SCH_LOCK(SCH_WRITE, &pJob->opStatus.lock);
+    int32_t m = pJob->pFetchWaits == NULL ? 0 : (int32_t)taosArrayGetSize(pJob->pFetchWaits);
+    if (m == 0) {
+      SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+      schUnlockFetchBegin(pJob);
+      (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+      break;
+    }
+    SQWFetchWait *head = (SQWFetchWait *)taosArrayGet(pJob->pFetchWaits, 0);
+    if (head == NULL || !head->resolved) {
+      SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+      schUnlockFetchBegin(pJob);
+      (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+      break;
+    }
+    /*
+     * An end-of-stream answer is given to whichever request the server serves first, and with
+     * several requests on the wire that can be an earlier wait than one whose data block is still
+     * coming. Handing the end marker to the consumer now would end the result stream and silently
+     * drop that block. So while the head is a completed answer:
+     *   - a later wait that carries rows is served first (its rows precede the completed block in
+     *     the stream, so the rows stay in order);
+     *   - if no such wait is ready yet, the delivery stops and resumes when the answers arrive;
+     *   - only when nothing with rows is left does the completed answer go out.
+     */
+    int32_t pick = 0;
+    /*
+     * An end-of-stream answer is given to whichever request the server serves first, and with
+     * several requests on the wire that can be an earlier wait than one whose data block is still
+     * coming -- including the last block, which arrives with the completed flag on the same
+     * response. Handing either of them to the consumer now would end the result stream and
+     * silently drop the later block, so while the head is a completed answer:
+     *   - a later wait that already carries rows is served first (its rows precede the completed
+     *     block in the stream, so the rows stay in order), whether or not the head itself carries
+     *     rows;
+     *   - otherwise, while a later wait is still unresolved, the delivery waits for it: it may
+     *     carry the last data block, and handing out the completed answer now would end the
+     *     stream ahead of that block. Every request is guaranteed an answer by the server, so
+     *     this wait always ends -- the answer can be an empty completed marker.
+     */
+    if (head->rspCode == TSDB_CODE_SUCCESS && head->rsp != NULL &&
+        ((SRetrieveTableRsp *)head->rsp)->completed == 1 && m > 1) {
+      bool    unresolved = false;
+      int32_t withRows = -1;
+      for (int32_t i = 1; i < m; ++i) {
+        SQWFetchWait *w = (SQWFetchWait *)taosArrayGet(pJob->pFetchWaits, i);
+        if (w == NULL) {
+          continue;
+        }
+        if (!w->resolved) {
+          unresolved = true;
+          continue;
+        }
+        if (w->rspCode == TSDB_CODE_SUCCESS && w->rsp != NULL &&
+            be64toh(((SRetrieveTableRsp *)w->rsp)->numOfRows) > 0) {
+          withRows = i;
+          break;
+        }
+      }
+      if (withRows >= 0) {
+        pick = withRows;
+      } else if (unresolved) {
+        SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+        schUnlockFetchBegin(pJob);
+        (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+        break;
+      }
+    }
+    SQWFetchWait *chosen = (SQWFetchWait *)taosArrayGet(pJob->pFetchWaits, pick);
+    if (chosen == NULL) {
+      SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+      schUnlockFetchBegin(pJob);
+      (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+      break;
+    }
+    cur = *chosen;
+    if (cur.rsp != NULL && ((SRetrieveTableRsp *)cur.rsp)->completed == 1) {
+      /* The end is now out. A fetch appended after this point cannot be followed by data (every
+       * data answer precedes the end in wait order), so it is answered with an end marker
+       * directly instead of being sent. */
+      pJob->fetchEndDelivered = true;
+    }
+    taosArrayRemove(pJob->pFetchWaits, pick);
+    if (taosArrayGetSize(pJob->pFetchWaits) == 0) {
+      (void)atomic_val_compare_exchange_32(&pJob->opStatus.op, SCH_OP_FETCH, SCH_OP_NULL);
+    }
+    pJob->userRes.fetchFp = cur.fetchFp;
+    pJob->userRes.cbParam = cur.cbParam;
+    pJob->userRes.fetchRes = cur.pFetchRes;
+    SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+    /*
+     * The wait is out of the table and its answer is chosen, so ordering no longer depends on the
+     * begin lock or fetchDeliverLock. Release both before the user callback: the callback may pull
+     * the next batch (which appends a new wait and takes the begin lock) or free the result (which
+     * drops the job and takes fetchDeliverLock). Holding either here deadlocks that work.
+     */
+    schUnlockFetchBegin(pJob);
+    (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+
+    if (getenv("TSDB_FETCH_LAT") != NULL) {
+      fprintf(stderr, "SDELIV ts=%" PRId64 " rows=%" PRId64 " completed=%d\n", (int64_t)taosGetTimestampUs(),
+              (cur.rsp != NULL) ? (int64_t)be64toh(((SRetrieveTableRsp *)cur.rsp)->numOfRows) : (int64_t)-1,
+              (cur.rsp != NULL) ? (int32_t)((SRetrieveTableRsp *)cur.rsp)->completed : -1);
+    }
+    int32_t nextPumpCode = schPumpQueuedFetches(pJob);
+    if (TSDB_CODE_SUCCESS != nextPumpCode) {
+      schFetchDeliverRelease(pJob);
+      return schFailFetchAfterPumpError(pJob, nextPumpCode, &cur);
+    }
+    (void)schNotifyUserFetchResWithRsp(pJob, cur.rsp, cur.rspCode, cur.rspRpcOwned);
+  }
+  schFetchDeliverRelease(pJob);
+
+  return TSDB_CODE_SUCCESS;
+}
+
+
+static int32_t schHandleWindowedFetchRspArrivalOrder(SSchJob *pJob, SSchTask *pTask, SRetrieveTableRsp *rsp,
+                                                     int32_t rspCode, int64_t reqId, int8_t rpcOwned);
+
+/*
+ * Windowed fetch response dispatcher. A unit with an ordered result stream keeps the ordered
+ * delivery; every other unit hands each answer over as it arrives (see below).
+ */
+int32_t schHandleWindowedFetchRsp(SSchJob *pJob, SSchTask *pTask, SRetrieveTableRsp *rsp, int32_t rspCode,
+                                  int64_t reqId, int8_t rpcOwned) {
+  if (pJob->attr.keepResultOrder) {
+    return schDeliverWindowedFetchRspOrdered(pJob, pTask, rsp, rspCode, reqId, rpcOwned);
+  }
+  return schHandleWindowedFetchRspArrivalOrder(pJob, pTask, rsp, rspCode, reqId, rpcOwned);
+}
+
+/*
+ * Windowed fetch response. Each answer is matched to the request it belongs to and handed to the
+ * consumer as soon as it arrives: a query without ORDER BY has no result-order contract, so a
+ * ready answer does not wait behind an earlier request that is still on the wire. Delivery is
+ * serialised (the user callback fields live on the job) but not ordered. What is preserved is the
+ * stream end: a source's completed marker is held back until the last open source has ended (see
+ * schAdjustFetchRspEnd), and the end answer is remembered so a request appended after it is
+ * answered with an end marker instead of being sent.
+ */
+static int32_t schHandleWindowedFetchRspArrivalOrder(SSchJob *pJob, SSchTask *pTask, SRetrieveTableRsp *rsp,
+                                                     int32_t rspCode, int64_t reqId, int8_t rpcOwned) {
+  bool          matched = false;
+  bool          resend = false;
+  SQWFetchWait  cur = {0};
+
+  schFetchDeliverAcquire(pJob);
+  (void)taosThreadMutexLock(&pJob->fetchDeliverLock);
+  /* Serialise with request begins: a fetch being appended right now must be in the wait table
+   * before its answer is looked for, and the end answer must not race a new request. */
+  schLockFetchBegin(pJob);
+  SCH_LOCK(SCH_WRITE, &pJob->opStatus.lock);
+  int32_t num = pJob->pFetchWaits == NULL ? 0 : (int32_t)taosArrayGetSize(pJob->pFetchWaits);
+  for (int32_t i = 0; i < num; ++i) {
+    SQWFetchWait *w = (SQWFetchWait *)taosArrayGet(pJob->pFetchWaits, i);
+    if (w != NULL && w->reqId == reqId) {
+      schFetchSourceReleaseInFlight(pJob, w->sourceIdx);
+      if (rsp != NULL && rspCode == TSDB_CODE_SUCCESS) {
+        /* The wait names the stream the request was sent to; a source's end is not the job's. */
+        schAdjustFetchRspEnd(pJob, w->sourceIdx, rsp);
+      }
+      if (schIsSerialFetchWakeup(pJob, rsp, rspCode)) {
+        /* Keep the client's wait pending and fetch the next source instead of handing out an
+         * empty, non-completed answer that the serial client would take as the end of the stream. */
+        w->reqId = 0;
+        w->sourceIdx = -1;
+        w->resolved = false;
+        matched = true;
+        resend = true;
+        break;
+      }
+      cur = *w;
+      cur.rsp = rsp;
+      cur.rspCode = rspCode;
+      cur.rspRpcOwned = rpcOwned;
+      taosArrayRemove(pJob->pFetchWaits, i);
+      if (cur.rsp != NULL && ((SRetrieveTableRsp *)cur.rsp)->completed == 1) {
+        /* The end is now out: every data answer has already been received (the marker is only
+         * kept once every source has ended), so a fetch appended after this point cannot be
+         * followed by data and is answered with an end marker directly. */
+        pJob->fetchEndDelivered = true;
+      }
+      if (taosArrayGetSize(pJob->pFetchWaits) == 0) {
+        (void)atomic_val_compare_exchange_32(&pJob->opStatus.op, SCH_OP_FETCH, SCH_OP_NULL);
+      }
+      pJob->userRes.fetchFp = cur.fetchFp;
+      pJob->userRes.cbParam = cur.cbParam;
+      pJob->userRes.fetchRes = cur.pFetchRes;
+      matched = true;
+      break;
+    }
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+  schUnlockFetchBegin(pJob);
+  (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+
+  if (resend) {
+    if (rsp != NULL) {
+      if (rpcOwned) {
+        rpcFreeCont(rsp);
+      } else {
+        taosMemoryFree(rsp);
+      }
+    }
+    schFetchDeliverRelease(pJob);
+    schResendSerialWakeupFetch(pJob);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (!matched) {
+    /* A response whose request was already answered (a duplicate or a late answer after the task
+     * was dropped). Dropping it keeps the stream consistent; the client has moved on. */
+    if (getenv("TSDB_FETCH_LAT") != NULL) {
+      fprintf(stderr, "SDROP ts=%" PRId64 " reqId=%" PRId64 " rows=%" PRId64 "\n", (int64_t)taosGetTimestampUs(),
+              reqId, (rsp != NULL) ? (int64_t)be64toh(rsp->numOfRows) : (int64_t)-1);
+    }
+    SCH_TASK_DLOG("windowed fetch rsp reqId:%" PRId64 " matches no waiting fetch, dropped", reqId);
+    if (rsp != NULL) {
+      if (rpcOwned) {
+        rpcFreeCont(rsp);
+      } else {
+        taosMemoryFree(rsp);
+      }
+    }
+    schFetchDeliverRelease(pJob);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (rsp != NULL) {
+    (void)atomic_add_fetch_64(&pJob->resNumOfRows, htobe64(rsp->numOfRows));
+  }
+
+  if (getenv("TSDB_FETCH_LAT") != NULL) {
+    fprintf(stderr, "SDELIV ts=%" PRId64 " rows=%" PRId64 " completed=%d\n", (int64_t)taosGetTimestampUs(),
+            (cur.rsp != NULL) ? (int64_t)be64toh(((SRetrieveTableRsp *)cur.rsp)->numOfRows) : (int64_t)-1,
+            (cur.rsp != NULL) ? (int32_t)((SRetrieveTableRsp *)cur.rsp)->completed : -1);
+  }
+  int32_t pumpCode = schPumpQueuedFetches(pJob);
+  if (TSDB_CODE_SUCCESS != pumpCode) {
+    schFetchDeliverRelease(pJob);
+    return schFailFetchAfterPumpError(pJob, pumpCode, &cur);
+  }
+  (void)schNotifyUserFetchResWithRsp(pJob, cur.rsp, cur.rspCode, cur.rspRpcOwned);
+  schFetchDeliverRelease(pJob);
 
   return TSDB_CODE_SUCCESS;
 }
@@ -811,7 +1730,18 @@ void schPostJobRes(SSchJob *pJob, SCH_OP_TYPE op) {
   } else if (SCH_JOB_IN_ASYNC_EXEC_OP(pJob)) {
     SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
     (void)schNotifyUserExecRes(pJob);  // ignore error
-  } else if (SCH_JOB_IN_ASYNC_FETCH_OP(pJob)) {
+  } else if (pJob->opStatus.op == SCH_OP_FETCH && !pJob->opStatus.syncReq) {
+    /* The opStatus write latch is already held here; taking it again would deadlock. */
+    if (pJob->pFetchWaits != NULL && taosArrayGetSize(pJob->pFetchWaits) > 0) {
+      SQWFetchWait* w = taosArrayGet(pJob->pFetchWaits, 0);
+      pJob->userRes.fetchFp = w->fetchFp;
+      pJob->userRes.cbParam = w->cbParam;
+      pJob->userRes.fetchRes = w->pFetchRes;
+      taosArrayRemove(pJob->pFetchWaits, 0);
+    }
+    if (pJob->pFetchWaits == NULL || taosArrayGetSize(pJob->pFetchWaits) == 0) {
+      (void)atomic_val_compare_exchange_32(&pJob->opStatus.op, SCH_OP_FETCH, SCH_OP_NULL);
+    }
     SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
     (void)schNotifyUserFetchRes(pJob);  // ignore error
   } else {
@@ -824,6 +1754,62 @@ void schPostJobRes(SSchJob *pJob, SCH_OP_TYPE op) {
 _return:
 
   SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+}
+
+/* A dropped or failed job will not answer its outstanding windowed fetch waits anymore.
+ * Finish every one of them through its callback so the client can retire its in-flight
+ * fetch slots (and release a prefetch-pinned request) instead of waiting forever. */
+static bool schFailPendingFetchWaits(SSchJob* pJob, int32_t cbCode) {
+  if (pJob == NULL || !SCH_IS_PARENT_JOB(pJob)) {
+    return false;
+  }
+
+  SArray* waits = NULL;
+  int64_t self = taosGetSelfPthreadId();
+  (void)taosThreadMutexLock(&pJob->fetchDeliverLock);
+  /*
+   * A callback may synchronously drop the job and reach here on the delivering thread itself:
+   * do not wait for our own delivery token in that case. A failure arriving from another thread
+   * waits until the in-flight callback finishes before running the failed waits' callbacks.
+   */
+  while (pJob->fetchDeliverDepth > 0 && pJob->fetchDeliverOwner != self) {
+    ++pJob->fetchDeliverWaiters;
+    (void)taosThreadCondWait(&pJob->fetchDeliverCond, &pJob->fetchDeliverLock);
+    --pJob->fetchDeliverWaiters;
+  }
+  SCH_LOCK(SCH_WRITE, &pJob->opStatus.lock);
+  if (pJob->opStatus.op == SCH_OP_FETCH && !pJob->opStatus.syncReq && pJob->pFetchWaits != NULL &&
+      taosArrayGetSize(pJob->pFetchWaits) > 0) {
+    waits = pJob->pFetchWaits;
+    pJob->pFetchWaits = NULL;
+    (void)atomic_val_compare_exchange_32(&pJob->opStatus.op, SCH_OP_FETCH, SCH_OP_NULL);
+  }
+  SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+  (void)taosThreadMutexUnlock(&pJob->fetchDeliverLock);
+
+  if (waits == NULL) {
+    return false;
+  }
+  int32_t num = (int32_t)taosArrayGetSize(waits);
+  for (int32_t i = 0; i < num; ++i) {
+    SQWFetchWait* w = (SQWFetchWait*)taosArrayGet(waits, i);
+    if (w != NULL && w->rsp != NULL) {
+      if (w->rspRpcOwned) {
+        rpcFreeCont(w->rsp);
+      } else {
+        taosMemoryFree(w->rsp);
+      }
+      w->rsp = NULL;
+    }
+    if (w != NULL && w->pFetchRes != NULL) {
+      *w->pFetchRes = NULL;
+    }
+    if (w != NULL && w->fetchFp != NULL) {
+      (*w->fetchFp)(NULL, w->cbParam, cbCode, 0);
+    }
+  }
+  taosArrayDestroy(waits);
+  return true;
 }
 
 int32_t schProcessOnJobFailure(SSchJob *pJob, int32_t errCode) {
@@ -842,7 +1828,10 @@ int32_t schProcessOnJobFailure(SSchJob *pJob, int32_t errCode) {
   // A user callback can remove the job from the reference registry.
   // Retain the cleanup reference before publishing the terminal result.
   schStopQueryTasks(pJob);
-  schPostJobRes(pJob, 0);
+  int32_t cbCode = code != TSDB_CODE_SUCCESS ? code : (errCode != TSDB_CODE_SUCCESS ? errCode : TSDB_CODE_TSC_QUERY_KILLED);
+  if (!schFailPendingFetchWaits(pJob, cbCode)) {
+    schPostJobRes(pJob, 0);
+  }
 
   SCH_RET(TSDB_CODE_SCH_IGNORE_ERROR);
 }
@@ -893,8 +1882,13 @@ int32_t schProcessOnExplainDone(SSchJob *pJob, SSchTask *pTask, SRetrieveTableRs
 
   atomic_store_64(&pJob->resNumOfRows, htobe64(pRsp->numOfRows));
   atomic_store_ptr(&pJob->fetchRes, pRsp);
+  /* The explain result is built by the executor, not received from the transport. */
+  pJob->fetchResRpcOwned = 0;
 
-  SCH_SET_TASK_STATUS(pTask, JOB_TASK_STATUS_SUCC);
+  /* A late response carries no task of its own; the result still belongs to the parent job. */
+  if (pTask != NULL) {
+    SCH_SET_TASK_STATUS(pTask, JOB_TASK_STATUS_SUCC);
+  }
 
   if (!SCH_IS_INSERT_JOB(pJob)) {
     schProcessOnDataFetched(pJob);
@@ -911,6 +1905,10 @@ int32_t schLaunchJobLowerLevel(SSchJob *pJob, SSchTask *pTask) {
   SSchLevel *pLevel = pTask->level;
   int32_t    doneNum = atomic_load_32(&pLevel->taskExecDoneNum);
   if (doneNum == pLevel->taskNum) {
+    if (pJob->levelIdx <= 0) {
+      /* The lowest level completed; there is no level below it to launch. */
+      return TSDB_CODE_SUCCESS;
+    }
     (void)atomic_sub_fetch_32(&pJob->levelIdx, 1);
 
     pLevel = taosArrayGet(pJob->levels, pJob->levelIdx);
@@ -1478,6 +2476,12 @@ int32_t schLaunchJob(SSchJob *pJob) {
 }
 
 void schDropJobAllTasks(SSchJob *pJob) {
+  if (pJob != NULL && pJob->taskList != NULL) {
+    int32_t code = schFenceLocalMergeJob(pJob);
+    if (TSDB_CODE_SUCCESS != code) {
+      SCH_JOB_ELOG("failed to fence node-local merge state before job drop, code:%s", tstrerror(code));
+    }
+  }
   schDropTaskInHashList(pJob, pJob->execTasks);
   //  schDropTaskInHashList(pJob, pJob->succTasks);
   //  schDropTaskInHashList(pJob, pJob->failTasks);
@@ -1562,6 +2566,7 @@ void schFreeJobImpl(void *job) {
 
   taosArrayDestroy(pJob->levels);
   taosArrayDestroy(pJob->dataSrcTasks);
+  taosArrayDestroy(pJob->pFetchSources);
 
   qExplainFreeCtx(pJob->explainCtx);
 
@@ -1580,11 +2585,42 @@ void schFreeJobImpl(void *job) {
   }
   
   taosMemoryFreeClear(pJob->userRes.execRes);
-  taosMemoryFreeClear(pJob->fetchRes);
+  if (pJob->fetchRes != NULL) {
+    if (pJob->fetchResRpcOwned) {
+      rpcFreeCont(pJob->fetchRes);
+    } else {
+      taosMemoryFree(pJob->fetchRes);
+    }
+    pJob->fetchRes = NULL;
+  }
+  if (pJob->pFetchWaits != NULL) {
+    int32_t nwaits = (int32_t)taosArrayGetSize(pJob->pFetchWaits);
+    for (int32_t i = 0; i < nwaits; ++i) {
+      SQWFetchWait *w = (SQWFetchWait *)taosArrayGet(pJob->pFetchWaits, i);
+      if (w != NULL && w->rsp != NULL) {
+        if (w->rspRpcOwned) {
+          rpcFreeCont(w->rsp);
+        } else {
+          taosMemoryFree(w->rsp);
+        }
+        w->rsp = NULL;
+      }
+    }
+  }
+  taosArrayDestroy(pJob->pFetchWaits);
+  (void)taosThreadMutexDestroy(&pJob->fetchBeginLock);
+  (void)taosThreadMutexDestroy(&pJob->fetchDeliverLock);
+  (void)taosThreadCondDestroy(&pJob->fetchDeliverCond);
   taosMemoryFreeClear(pJob->sql);
   int32_t code = tsem_destroy(&pJob->rspSem);
   if (code) {
     qError("tsem_destroy failed, error:%s", tstrerror(code));
+  }
+  if (pJob->localMergeFenceSemInit) {
+    code = tsem_destroy(&pJob->localMergeFenceSem);
+    if (code) {
+      qError("local merge fence semaphore destroy failed, error:%s", tstrerror(code));
+    }
   }
   taosMemoryFree(pJob);
 
@@ -1629,6 +2665,30 @@ int32_t schJobFetchRows(SSchJob *pJob) {
   SCH_RET(code);
 }
 
+/* Pipelined fetching and its out-of-order delivery belong to parallel execution only. A plan that
+ * merely ran the parallel analysis stage without enabling any parallel operator still executes
+ * completely serially (qworker preprocess is gated by the subplan's para descriptor), so it keeps
+ * the single-fetch path and its result order. */
+static bool schPlanRunsParallel(const SQueryPlan* pDag) {
+  if (NULL == pDag) {
+    return false;
+  }
+  SNode* levelNode = NULL;
+  FOREACH(levelNode, pDag->pSubplans) {
+    if (NULL == levelNode || QUERY_NODE_NODE_LIST != nodeType(levelNode)) {
+      continue;
+    }
+    SNode* planNode = NULL;
+    FOREACH(planNode, ((const SNodeListNode*)levelNode)->pNodeList) {
+      if (NULL != planNode && QUERY_NODE_PHYSICAL_SUBPLAN == nodeType(planNode) &&
+          ((const SSubplan*)planNode)->para.enabled) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 int32_t schInitSubJob(SSchJob* pParent, SQueryPlan* pDag, int32_t subJobId, SSchJob** ppRes, SSchedulerReq *pReq) {
   int32_t  code = 0;
   int64_t  refId = -1;
@@ -1667,6 +2727,7 @@ int32_t schInitSubJob(SSchJob* pParent, SQueryPlan* pDag, int32_t subJobId, SSch
   */
   
   pJob->pDag = pDag;
+  pJob->attr.paraExecution = schPlanRunsParallel(pDag);
   pJob->chkKillFp = pParent->chkKillFp;
   pJob->chkKillParam = pParent->chkKillParam;
   pJob->userRes.execFp = pParent->userRes.execFp;
@@ -1716,6 +2777,12 @@ int32_t schInitSubJob(SSchJob* pParent, SQueryPlan* pDag, int32_t subJobId, SSch
     SCH_JOB_ELOG("tsem_init failed, errno:%d", ERRNO);
     SCH_ERR_JRET(TSDB_CODE_OUT_OF_MEMORY);
   }
+  taosInitRWLatch(&pJob->localMergeFenceLock);
+  taosInitRWLatch(&pJob->localMergeContractLock);
+  if (tsem_init(&pJob->localMergeFenceSem, 0, 0)) {
+    SCH_ERR_JRET(TSDB_CODE_OUT_OF_MEMORY);
+  }
+  pJob->localMergeFenceSemInit = true;
 
   SCH_JOB_TLOG("jobId:0x%" PRIx64 "-%d, job created", pJob->refId, subJobId);
 
@@ -1746,8 +2813,21 @@ int32_t schInitJob(int64_t *pJobId, SSchedulerReq *pReq) {
     qError("QID:0x%" PRIx64 ", calloc %d failed", pReq->pDag->queryId, (int32_t)sizeof(SSchJob));
     SCH_ERR_JRET(terrno);
   }
+  if (taosThreadMutexInit(&pJob->fetchBeginLock, NULL) != 0 ||
+      taosThreadMutexInit(&pJob->fetchDeliverLock, NULL) != 0) {
+    (void)taosThreadMutexDestroy(&pJob->fetchBeginLock);
+    taosMemoryFree(pJob);
+    SCH_ERR_RET(terrno);
+  }
+  if (taosThreadCondInit(&pJob->fetchDeliverCond, NULL) != 0) {
+    (void)taosThreadMutexDestroy(&pJob->fetchBeginLock);
+    (void)taosThreadMutexDestroy(&pJob->fetchDeliverLock);
+    taosMemoryFree(pJob);
+    SCH_ERR_RET(terrno);
+  }
 
   pJob->pDag = pReq->pDag;
+  pJob->attr.paraExecution = schPlanRunsParallel(pJob->pDag);
   pJob->userRes.cbParam = pReq->cbParam;
   pJob->cbParamFreeFp = pReq->cbParamFreeFp;
   if (NULL != pReq->pPlanTaken) {
@@ -1816,6 +2896,9 @@ int32_t schInitJob(int64_t *pJobId, SSchedulerReq *pReq) {
   pJob->txnId = pReq->txnId;
   pJob->subJobId = -1;
   pJob->queryId = pReq->pDag->queryId;
+  pJob->fetchPendingSourceIdx = -1;
+  pJob->fetchLegacySourceIdx = -1;
+  taosInitRWLatch(&pJob->fetchSrcLock);
   (void)atomic_add_fetch_64(&pJob->seriesId, 1);
 
   if (pReq->pNodeList == NULL || taosArrayGetSize(pReq->pNodeList) <= 0) {
@@ -1888,6 +2971,12 @@ int32_t schInitJob(int64_t *pJobId, SSchedulerReq *pReq) {
     SCH_JOB_ELOG("tsem_init failed, errno:%d", ERRNO);
     SCH_ERR_JRET(TSDB_CODE_OUT_OF_MEMORY);
   }
+  taosInitRWLatch(&pJob->localMergeFenceLock);
+  taosInitRWLatch(&pJob->localMergeContractLock);
+  if (tsem_init(&pJob->localMergeFenceSem, 0, 0)) {
+    SCH_ERR_JRET(TSDB_CODE_OUT_OF_MEMORY);
+  }
+  pJob->localMergeFenceSemInit = true;
 
   (void)atomic_add_fetch_32(&schMgmt.jobNum, 1);
 
@@ -1945,7 +3034,7 @@ void schDirectPostJobRes(SSchedulerReq *pReq, int32_t errCode) {
   if (pReq->execFp) {
     (*pReq->execFp)(NULL, pReq->cbParam, errCode);
   } else if (pReq->fetchFp) {
-    (*pReq->fetchFp)(NULL, pReq->cbParam, errCode);
+    (*pReq->fetchFp)(NULL, pReq->cbParam, errCode, 0);
   }
 }
 
@@ -2047,7 +3136,11 @@ static int32_t schResetJobForRetry(SSchJob *pJob, SSchTask *pTask, int32_t rspCo
         SCH_RET(code);
       }
 
-      schResetTaskForRetry(pJob, p);
+      code = schResetTaskForRetry(pJob, p);
+      if (TSDB_CODE_SUCCESS != code) {
+        SCH_UNLOCK_TASK(p);
+        return code;
+      }
 
       if (!p->target) {
         SCH_LOCK(SCH_WRITE, &p->planLock);
@@ -2175,24 +3268,43 @@ int32_t schProcessOnOpBegin(SSchJob *pJob, SCH_OP_TYPE type, SSchedulerReq *pReq
       SCH_JOB_DLOG("job start %s operation", schGetOpStr(pJob->opStatus.op));
 
       pJob->opStatus.syncReq = pReq->syncReq;
+      /* The client declares how many fetches it keeps in flight; the server sizes the result
+       * pipeline to it. Legacy clients send nothing and keep the one-at-a-time path. Only a
+       * plan that runs parallel execution may pipeline; the serial plan keeps the original
+       * pipeline no matter what a newer client asked for. */
+      if (pReq->fetchWindow > 1) {
+        pJob->fetchWindow = TMIN(pReq->fetchWindow, TSDB_FETCH_WINDOW_MAX);
+      }
       SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
       break;
     case SCH_OP_FETCH:
       SCH_LOCK(SCH_WRITE, &pJob->opStatus.lock);
-      if (SCH_OP_NULL != atomic_val_compare_exchange_32(&pJob->opStatus.op, SCH_OP_NULL, type)) {
-        SCH_JOB_ELOG("job already in %s operation", schGetOpStr(pJob->opStatus.op));
+      if (SCH_OP_NULL == pJob->opStatus.op) {
+        if (SCH_OP_NULL != atomic_val_compare_exchange_32(&pJob->opStatus.op, SCH_OP_NULL, type)) {
+          SCH_JOB_ELOG("job already in %s operation", schGetOpStr(pJob->opStatus.op));
+          SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
+          schDirectPostJobRes(pReq, TSDB_CODE_APP_ERROR);
+          SCH_ERR_RET(TSDB_CODE_APP_ERROR);
+        }
+        pJob->fetchWindow = pReq->fetchWindow > 1 ? TMIN(pReq->fetchWindow, TSDB_FETCH_WINDOW_MAX) : 1;
+        /* syncReq describes THIS operation, not the previous one: a stale true from an earlier
+         * synchronous query would make the response path think a sync waiter owns it and drop
+         * the delivery. */
+        pJob->opStatus.syncReq = pReq->syncReq;
+      } else if (pJob->opStatus.op != type || pReq->syncReq || pJob->opStatus.syncReq || pJob->fetchWindow <= 1 ||
+                 (pJob->pFetchWaits != NULL && taosArrayGetSize(pJob->pFetchWaits) >= pJob->fetchWindow)) {
         SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
         schDirectPostJobRes(pReq, TSDB_CODE_APP_ERROR);
         SCH_ERR_RET(TSDB_CODE_APP_ERROR);
       }
-
-      SCH_JOB_DLOG("job start %s operation", schGetOpStr(pJob->opStatus.op));
-
-      pJob->userRes.fetchRes = pReq->pFetchRes;
-      pJob->userRes.fetchFp = pReq->fetchFp;
-      pJob->userRes.cbParam = pReq->cbParam;
-
-      pJob->opStatus.syncReq = pReq->syncReq;
+      if (pReq->syncReq) {
+        pJob->userRes.fetchRes = pReq->pFetchRes;
+        pJob->userRes.fetchFp = pReq->fetchFp;
+        pJob->userRes.cbParam = pReq->cbParam;
+        pJob->opStatus.syncReq = true;
+      }
+      /* The windowed wait itself is appended by schAppendFetchWait under the begin lock, so the
+       * wait order always matches the order in which the requests are sent. */
       SCH_UNLOCK(SCH_WRITE, &pJob->opStatus.lock);
 
       if (!SCH_JOB_NEED_FETCH(pJob)) {
@@ -2200,6 +3312,13 @@ int32_t schProcessOnOpBegin(SSchJob *pJob, SCH_OP_TYPE type, SSchedulerReq *pReq
         SCH_ERR_RET(TSDB_CODE_APP_ERROR);
       }
 
+      if (status == JOB_TASK_STATUS_SUCC) {
+        /* The plan has finished producing, but its result is only now being drained: the fetch
+         * window the client keeps in flight outlives the execution, and the sink still holds
+         * rows those requests will carry. Ending the stream here would drop them. Return before
+         * the done-job check below, which exists for operations that still mutate the job. */
+        SCH_RET(TSDB_CODE_SUCCESS);
+      }
       if (status != JOB_TASK_STATUS_PART_SUCC && status != JOB_TASK_STATUS_FETCH) {
         SCH_JOB_ELOG("job status error for fetch, status:%s", jobTaskStatusStr(status));
         SCH_ERR_RET(TSDB_CODE_SCH_STATUS_ERROR);

@@ -84,38 +84,44 @@ static void    doApplyScalarCalculation(SOperatorInfo* pOperator, SSDataBlock* p
 static int32_t doSetInputDataBlock(SExprSupp* pExprSup, SSDataBlock* pBlock, int32_t order, int32_t scanFlag,
                                    bool createDummyCol);
 
-SResultRow* getNewResultRow(SDiskbasedBuf* pResultBuf, int32_t* currentPageId, int32_t interBufSize) {
-  SFilePage* pData = NULL;
+SResultRow* getNewResultRow(SDiskbasedBuf* pResultBuf, SAggSupporter* pSup, int32_t interBufSize) {
+  SFilePage* pData = (SFilePage*)pSup->currentPage;
+  int32_t    pageId = pSup->currentPageId;
+  int32_t    pageSize = getBufPageSize(pResultBuf);
+  if (interBufSize < (int32_t)sizeof(SResultRow) ||
+      !resultRowFitsPage(sizeof(SFilePage), interBufSize, pageSize)) {
+    terrno = TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+    return NULL;
+  }
 
-  // in the first scan, new space needed for results
-  int32_t pageId = -1;
-  if (*currentPageId == -1) {
-    pData = getNewBufPage(pResultBuf, &pageId);
-    if (pData == NULL) {
-      qError("failed to get buffer, code:%s", tstrerror(terrno));
-      return NULL;
-    }
-    pData->num = sizeof(SFilePage);
-  } else {
-    pData = getBufPage(pResultBuf, *currentPageId);
-    if (pData == NULL) {
-      qError("failed to get buffer, code:%s", tstrerror(terrno));
-      return NULL;
-    }
-
-    pageId = *currentPageId;
-
-    if (pData->num + interBufSize > getBufPageSize(pResultBuf)) {
-      // release current page first, and prepare the next one
-      releaseBufPage(pResultBuf, pData);
-
+  if (NULL == pData) {
+    if (-1 == pageId) {
       pData = getNewBufPage(pResultBuf, &pageId);
       if (pData == NULL) {
         qError("failed to get buffer, code:%s", tstrerror(terrno));
         return NULL;
       }
       pData->num = sizeof(SFilePage);
+    } else {
+      pData = getBufPage(pResultBuf, pageId);
+      if (pData == NULL) {
+        qError("failed to get buffer, code:%s", tstrerror(terrno));
+        return NULL;
+      }
     }
+    pSup->currentPage = pData;
+  } else if (!resultRowFitsPage(pData->num, interBufSize, pageSize)) {
+    // Release the full page and prepare the next one.
+    releaseBufPage(pResultBuf, pData);
+    pSup->currentPage = NULL;
+
+    pData = getNewBufPage(pResultBuf, &pageId);
+    if (pData == NULL) {
+      qError("failed to get buffer, code:%s", tstrerror(terrno));
+      return NULL;
+    }
+    pData->num = sizeof(SFilePage);
+    pSup->currentPage = pData;
   }
 
   setBufPageDirty(pData, true);
@@ -127,7 +133,7 @@ SResultRow* getNewResultRow(SDiskbasedBuf* pResultBuf, int32_t* currentPageId, i
   pResultRow->pageId = pageId;
   pResultRow->offset = (int32_t)pData->num;
 
-  *currentPageId = pageId;
+  pSup->currentPageId = pageId;
   pData->num += interBufSize;
   return pResultRow;
 }
@@ -142,13 +148,41 @@ SResultRow* getNewResultRow(SDiskbasedBuf* pResultBuf, int32_t* currentPageId, i
 SResultRow* doSetResultOutBufByKey(SDiskbasedBuf* pResultBuf, SResultRowInfo* pResultRowInfo, char* pData,
                                    int32_t bytes, bool masterscan, uint64_t groupId, SExecTaskInfo* pTaskInfo,
                                    bool isIntervalQuery, SAggSupporter* pSup, bool keepGroup) {
+  if (bytes < 0 || bytes > INT32_MAX - (int32_t)sizeof(groupId)) {
+    pTaskInfo->code = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
   SET_RES_WINDOW_KEY(pSup->keyBuf, pData, bytes, groupId);
-  if (!keepGroup) {
-    *(uint64_t*)pSup->keyBuf = calcGroupId(pSup->keyBuf, GET_RES_WINDOW_KEY_LEN(bytes));
+  SCompactHashKey key;
+  key.data = pSup->keyBuf;
+  key.len = GET_RES_WINDOW_KEY_LEN(bytes);
+  const bool wide = pSup->indexMode != AGG_INDEX_RAW &&
+                    bytes >= TAOS_COMPACT_KEY_BYTES;
+  if (wide) {
+    // Use U || XXH3(U || K) only for ordinary GroupAggregate.
+    int32_t code = taosEncodeHashKey(pSup->keyBuf, key.len, sizeof(uint64_t),
+                                     &key);
+    if (code != TSDB_CODE_SUCCESS) {
+      pTaskInfo->code = code;
+      return NULL;
+    }
+  } else if (pSup->indexMode == AGG_INDEX_RAW && !keepGroup) {
+    *(uint64_t*)pSup->keyBuf = calcGroupId(pSup->keyBuf, key.len);
   }
 
-  SResultRowPosition* p1 =
-      (SResultRowPosition*)tSimpleHashGet(pSup->pResultRowHashTable, pSup->keyBuf, GET_RES_WINDOW_KEY_LEN(bytes));
+  const bool useKeyPos = pSup->indexMode == AGG_INDEX_PARTITION_GROUP ||
+                         (wide && pSup->indexMode == AGG_INDEX_GROUP);
+  const size_t valueLen = useKeyPos ? sizeof(SResKeyPos) : sizeof(SResultRowPosition);
+  void*   slot = NULL;
+  bool    inserted = false;
+  int32_t code = tSimpleHashGetOrInsert(pSup->pResultRowHashTable, key.data, key.len, valueLen,
+                                        &slot, &inserted);
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
+    pTaskInfo->code = code;
+    return NULL;
+  }
+  SResultRowPosition* p1 = inserted ? NULL : (SResultRowPosition*)slot;
 
   SResultRow* pResult = NULL;
 
@@ -186,8 +220,9 @@ SResultRow* doSetResultOutBufByKey(SDiskbasedBuf* pResultBuf, SResultRowInfo* pR
     }
   }
 
-  // 1. close current opened time window
-  if (pResultRowInfo->cur.pageId != -1 && ((pResult == NULL) || (pResult->pageId != pResultRowInfo->cur.pageId))) {
+  // 1. close current opened time window (the current write page stays pinned by its cache)
+  if (pResultRowInfo->cur.pageId != -1 && pResultRowInfo->cur.pageId != pSup->currentPageId &&
+      ((pResult == NULL) || (pResult->pageId != pResultRowInfo->cur.pageId))) {
     SResultRowPosition pos = pResultRowInfo->cur;
     SFilePage*         pPage = getBufPage(pResultBuf, pos.pageId);
     if (pPage == NULL) {
@@ -200,21 +235,26 @@ SResultRow* doSetResultOutBufByKey(SDiskbasedBuf* pResultBuf, SResultRowInfo* pR
 
   // allocate a new buffer page
   if (pResult == NULL) {
-    pResult = getNewResultRow(pResultBuf, &pSup->currentPageId, pSup->resultRowSize);
+    pResult = getNewResultRow(pResultBuf, pSup, pSup->resultRowSize);
     if (pResult == NULL) {
       pTaskInfo->code = terrno;
+      if (tSimpleHashRemove(pSup->pResultRowHashTable, key.data, key.len) != TSDB_CODE_SUCCESS) {
+        qError("%s failed to drop the reserved result-row key", __func__);
+      }
       return NULL;
     }
 
-    // add a new result set for a new group
-    SResultRowPosition pos = {.pageId = pResult->pageId, .offset = pResult->offset};
-     int32_t code = tSimpleHashPut(pSup->pResultRowHashTable, pSup->keyBuf, GET_RES_WINDOW_KEY_LEN(bytes), &pos,
-                                  sizeof(SResultRowPosition));
-    if (code != TSDB_CODE_SUCCESS) {
-      qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
-      pTaskInfo->code = code;
-      return NULL;
+    // record the new result set position in the reserved hash slot
+    SResKeyPos row = {.pos = {pResult->pageId, pResult->offset}};
+    if (pSup->indexMode == AGG_INDEX_PARTITION_GROUP) {
+      // The group columns travel with the row. Keep the outer partition
+      // in the block ID so the merge can still distinguish equal keys.
+      row.groupId = groupId;
+    } else if (wide && pSup->indexMode == AGG_INDEX_GROUP) {
+      // Only unmerged output needs the original group boundary.
+      row.groupId = calcGroupId(pData, bytes);
     }
+    memcpy(slot, &row, valueLen);
   }
 
   // 2. set the new time window to be the new active time window
@@ -650,6 +690,11 @@ int32_t setBlockSMAInfo(SqlFunctionCtx* pCtx, SExprInfo* pExprInfo, SSDataBlock*
   SInputColumnInfoData* pInput = &pCtx->input;
   pInput->numOfRows = numOfRows;
   pInput->totalRows = numOfRows;
+  // The SMA-only entry point replaces the generic per-row setup, so it must reset every per-block
+  // input field the function layer reads. A stale blankFill/startRowIndex left over from an earlier
+  // block otherwise turns a one-row SMA block into a "blank fill" row and count() returns 0.
+  pInput->startRowIndex = 0;
+  pInput->blankFill = pBlock->info.blankFill;
   pInput->smaSourceRows = pBlock->info.smaSourceRows;
   pInput->blankFill = pBlock->info.blankFill;
   pInput->startRowIndex = 0;
@@ -769,7 +814,8 @@ void clearResultRowInitFlag(SqlFunctionCtx* pCtx, int32_t numOfOutput) {
   }
 }
 
-void cleanupResultRowFunctionState(SExprSupp* pSup, SResultRow* pRow) {
+static void resetResultRowFunctions(SExprSupp* pSup, SResultRow* pRow,
+                                    bool reuseWindow) {
   if (pSup == NULL || pRow == NULL) {
     return;
   }
@@ -788,12 +834,41 @@ void cleanupResultRowFunctionState(SExprSupp* pSup, SResultRow* pRow) {
     // The result-row storage is reused by reset paths. Mark the entry uninitialized after
     // releasing any heap-backed state so a later cleanup cannot revisit a stale handle.
     SResultRowEntryInfo* pEntry = pCtx->resultInfo;
+    if (reuseWindow && pCtx->sampleRuntime && pCtx->saveHandle.pBuf) {
+      sampleReuseWindowTuples(pEntry);
+    }
     pEntry->initialized = false;
     pEntry->numOfRes = 0;
     pEntry->isNullRes = 0;
     pEntry->complete = false;
     pCtx->resultInfo = pSaved;
   }
+}
+
+void cleanupResultRowFunctionState(SExprSupp* sup, SResultRow* row) {
+  resetResultRowFunctions(sup, row, false);
+}
+
+void resetReusableWindowRow(SExprSupp* sup, SResultRow* row) {
+  if (!sup || !row) return;
+  resetResultRowFunctions(sup, row, true);
+  row->numOfRows = 0;
+  row->nOrigRows = 0;
+}
+
+int32_t cleanupResultRowByPosition(SExprSupp* pSup, SDiskbasedBuf* pBuf, SResultRowPosition* pPos) {
+  SFilePage* pPage = getBufPage(pBuf, pPos->pageId);
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pPage != NULL) {
+    cleanupResultRowFunctionState(pSup, (SResultRow*)((char*)pPage + pPos->offset));
+    releaseBufPage(pBuf, pPage);
+  } else {
+    code = terrno;
+  }
+  for (int32_t i = 0; i < pSup->numOfExprs; ++i) {
+    pSup->pCtx[i].resultInfo = NULL;
+  }
+  return code;
 }
 
 static int32_t taskCorrelationBeforeBlocking(void* pContext) {
@@ -987,6 +1062,12 @@ void doUpdateNumOfRows(SqlFunctionCtx* pCtx, SResultRow* pRow, int32_t numOfExpr
     }
 
     SResultRowEntryInfo* pResInfo = getResultEntryInfo(pRow, j, rowEntryOffset);
+    // Window keys can have a value even when SAMPLE_M4 selected no source rows.
+    if (pCtx[j].definesResultRowCount) {
+      pRow->numOfRows =
+          isRowEntryInitialized(pResInfo) ? pResInfo->numOfRes : 0;
+      return;
+    }
     if (!isRowEntryInitialized(pResInfo)) {
       continue;
     }
@@ -1007,11 +1088,30 @@ int32_t copyResultrowToDataBlock(SExprInfo* pExprInfo, int32_t numOfExprs, SResu
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   int32_t groupKeyIdx = 0;
+  // A window can emit multiple samples into the same output block.
+  int64_t rows = (int64_t)pBlock->info.rows + pRow->numOfRows;
+  if (rows > pBlock->info.capacity) {
+    if (rows > INT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
+    int64_t capacity = TMAX(rows, (int64_t)pBlock->info.capacity * 2);
+    code = blockDataEnsureCapacity(pBlock, TMIN(capacity, INT32_MAX));
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
   for (int32_t j = 0; j < numOfExprs; ++j) {
     int32_t slotId = pExprInfo[j].base.resSchema.slotId;
 
     pCtx[j].resultInfo = getResultEntryInfo(pRow, j, rowEntryOffset);
     if (pCtx[j].fpSet.finalize) {
+      if (pRow->numOfRows > 1 &&
+          pCtx[j].resultInfo->numOfRes < pRow->numOfRows &&
+          !pCtx[j].definesResultRowCount &&
+          fmGetFuncTypeFromId(pCtx[j].functionId) == FUNCTION_TYPE_SAMPLE) {
+        SColumnInfoData* col = taosArrayGet(pBlock->pDataBlock, slotId);
+        QUERY_CHECK_NULL(col, code, lino, _end, terrno);
+        // The reservoir finalizer writes its first NULL for an empty sample.
+        int32_t written = TMAX(1, (int32_t)pCtx[j].resultInfo->numOfRes);
+        colDataSetNNULL(col, pBlock->info.rows + written,
+                        pRow->numOfRows - written);
+      }
       if (strcmp(pCtx[j].pExpr->pExpr->_function.functionName, "_group_key") == 0 ||
           strcmp(pCtx[j].pExpr->pExpr->_function.functionName, "_group_const_value") == 0) {
         // for groupkey along with functions that output multiple lines(e.g. Histogram)
@@ -1125,16 +1225,7 @@ bool resultRowCopyGroupKeyResult(SResultRow* pDstRow, int32_t dstIndex, const SR
 }
 
 // todo refactor. SResultRow has direct pointer in miainfo
-void finalizeResultRows(SDiskbasedBuf* pBuf, SResultRowPosition* resultRowPosition, SExprSupp* pSup,
-                        SSDataBlock* pBlock, SExecTaskInfo* pTaskInfo) {
-  SFilePage* page = getBufPage(pBuf, resultRowPosition->pageId);
-  if (page == NULL) {
-    qError("failed to get buffer, code:%s, %s", tstrerror(terrno), GET_TASKID(pTaskInfo));
-    T_LONG_JMP(pTaskInfo->env, terrno);
-  }
-
-  SResultRow* pRow = (SResultRow*)((char*)page + resultRowPosition->offset);
-
+void finalizeResultRowDirect(SResultRow* pRow, SExprSupp* pSup, SSDataBlock* pBlock, SExecTaskInfo* pTaskInfo) {
   SqlFunctionCtx* pCtx = pSup->pCtx;
   SExprInfo*      pExprInfo = pSup->pExprInfo;
   const int32_t*  rowEntryOffset = pSup->rowEntryInfoOffset;
@@ -1142,7 +1233,6 @@ void finalizeResultRows(SDiskbasedBuf* pBuf, SResultRowPosition* resultRowPositi
   doUpdateNumOfRows(pCtx, pRow, pSup->numOfExprs, rowEntryOffset);
   int32_t numOfRows = pRow->numOfRows;
   if (numOfRows == 0) {
-    releaseBufPage(pBuf, page);
     return;
   }
 
@@ -1153,47 +1243,157 @@ void finalizeResultRows(SDiskbasedBuf* pBuf, SResultRowPosition* resultRowPositi
 
   int32_t code = blockDataEnsureCapacity(pBlock, size);
   if (TAOS_FAILED(code)) {
-    releaseBufPage(pBuf, page);
     qError("%s ensure result data capacity failed, code %s", GET_TASKID(pTaskInfo), tstrerror(code));
     T_LONG_JMP(pTaskInfo->env, code);
   }
 
   code = copyResultrowToDataBlock(pExprInfo, pSup->numOfExprs, pRow, pCtx, pBlock, rowEntryOffset, pTaskInfo);
   if (TAOS_FAILED(code)) {
-    releaseBufPage(pBuf, page);
     qError("%s copy result row to datablock failed, code %s", GET_TASKID(pTaskInfo), tstrerror(code));
     T_LONG_JMP(pTaskInfo->env, code);
   }
 
-  releaseBufPage(pBuf, page);
   pBlock->info.rows += numOfRows;
 }
 
+void finalizeResultRows(SDiskbasedBuf* pBuf, SResultRowPosition* resultRowPosition, SExprSupp* pSup,
+                        SSDataBlock* pBlock, SExecTaskInfo* pTaskInfo) {
+  SFilePage* page = getBufPage(pBuf, resultRowPosition->pageId);
+  if (page == NULL) {
+    qError("failed to get buffer, code:%s, %s", tstrerror(terrno), GET_TASKID(pTaskInfo));
+    T_LONG_JMP(pTaskInfo->env, terrno);
+  }
+
+  SResultRow* pRow = (SResultRow*)((char*)page + resultRowPosition->offset);
+  finalizeResultRowDirect(pRow, pSup, pBlock, pTaskInfo);
+  cleanupResultRowFunctionState(pSup, pRow);
+  releaseBufPage(pBuf, page);
+}
+
+static bool resultBufferHasTuplePages(const SExprSupp* pSup, const SDiskbasedBuf* pBuf) {
+  if (pSup == NULL || pSup->pCtx == NULL) {
+    return false;
+  }
+  for (int32_t i = 0; i < pSup->numOfExprs; ++i) {
+    const SqlFunctionCtx* pCtx = &pSup->pCtx[i];
+    if (pCtx->saveHandle.pBuf == pBuf && pCtx->saveHandle.currentPage != -1) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void doCopyToSDataBlockByHash(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SExprSupp* pSup, SDiskbasedBuf* pBuf,
-                              SGroupResInfo* pGroupResInfo, SSHashObj* pHashmap, int32_t threshold, bool ignoreGroup) {
+                              SGroupResInfo* pGroupResInfo, SSHashObj* pHashmap, int32_t threshold, bool ignoreGroup,
+                              int32_t resultRowSize) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         lino = 0;
   SExprInfo*      pExprInfo = pSup->pExprInfo;
   int32_t         numOfExprs = pSup->numOfExprs;
   int32_t*        rowEntryOffset = pSup->rowEntryInfoOffset;
   SqlFunctionCtx* pCtx = pSup->pCtx;
+  SFilePage*      curPage = NULL;
 
-  size_t  keyLen = 0;
+  /*
+   * A multi-group result block carries no group boundary, so rows may be emitted in any order.
+   * Result rows are appended sequentially to the paged buffer, so walking its pages in allocation
+   * order visits every group once with sequential memory access and one page lookup per page
+   * instead of a hash-table lookup plus LRU update for every group. Functions that save
+   * selectivity tuples allocate their pages from the same buffer, so fall back to the hash walk
+   * when tuple pages are present instead of treating those pages as result rows.
+   */
+  if (ignoreGroup && resultRowSize > 0 && !resultBufferHasTuplePages(pSup, pBuf)) {
+    pGroupResInfo->pageIterUsed = true;
+    SArray* pPages = getDataBufPagesIdList(pBuf);
+    int32_t pageCount = pPages != NULL ? (int32_t)taosArrayGetSize(pPages) : 0;
+    int32_t totalRows = tSimpleHashGetSize(pHashmap);
+    bool    stop = false;
+
+    while (pGroupResInfo->index < totalRows && pGroupResInfo->pageIndex < pageCount && !stop) {
+      SPageInfo* pPageInfo = (SPageInfo*)taosArrayGetP(pPages, pGroupResInfo->pageIndex);
+      if (pPageInfo == NULL) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _end;
+      }
+      int32_t    pageId = getPageId(pPageInfo);
+      SFilePage* page = getBufPage(pBuf, pageId);
+      if (page == NULL) {
+        qError("failed to get buffer, code:%s, %s", tstrerror(terrno), GET_TASKID(pTaskInfo));
+        code = terrno;
+        goto _end;
+      }
+      curPage = page;
+
+      int32_t startOff = pGroupResInfo->pageOffset;
+      if (startOff == 0) {
+        startOff = (int32_t)sizeof(SFilePage);
+      }
+      int32_t endOff = page->num;
+      while (startOff + resultRowSize <= endOff) {
+        SResultRow* pRow = (SResultRow*)((char*)page + startOff);
+
+        doUpdateNumOfRows(pCtx, pRow, numOfExprs, rowEntryOffset);
+
+        if (pRow->numOfRows == 0) {
+          pGroupResInfo->pageOffset = startOff + resultRowSize;
+          pGroupResInfo->index += 1;
+          cleanupResultRowFunctionState(pSup, pRow);
+          startOff += resultRowSize;
+          continue;
+        }
+
+        if (pBlock->info.rows + pRow->numOfRows > pBlock->info.capacity) {
+          uint32_t newSize = pBlock->info.rows + pRow->numOfRows +
+                             ((totalRows - pGroupResInfo->index) > 1 ? 1 : 0);
+          code = blockDataEnsureCapacity(pBlock, newSize);
+          QUERY_CHECK_CODE(code, lino, _end);
+          qDebug("datablock capacity not sufficient, expand to required:%d, current capacity:%d, %s", newSize,
+                 pBlock->info.capacity, GET_TASKID(pTaskInfo));
+        }
+
+        pGroupResInfo->pageOffset = startOff + resultRowSize;
+        pGroupResInfo->index += 1;
+        int32_t resultRows = pRow->numOfRows;
+        code = copyResultrowToDataBlock(pExprInfo, numOfExprs, pRow, pCtx, pBlock, rowEntryOffset, pTaskInfo);
+        cleanupResultRowFunctionState(pSup, pRow);
+        QUERY_CHECK_CODE(code, lino, _end);
+        pBlock->info.rows += resultRows;
+        startOff += resultRowSize;
+        if (pBlock->info.rows >= threshold) {
+          stop = true;
+          break;
+        }
+      }
+
+      releaseBufPage(pBuf, curPage);
+      curPage = NULL;
+      if (!stop) {
+        pGroupResInfo->pageIndex += 1;
+        pGroupResInfo->pageOffset = 0;
+      }
+    }
+
+    pBlock->info.dataLoad = 1;
+    code = blockDataUpdateTsWindow(pBlock, 0);
+    QUERY_CHECK_CODE(code, lino, _end);
+    goto _end;
+  }
+
   int32_t numOfRows = tSimpleHashGetSize(pHashmap);
 
   // begin from last iter
   void*   pData = pGroupResInfo->dataPos;
   int32_t iter = pGroupResInfo->iter;
   while ((pData = tSimpleHashIterate(pHashmap, pData, &iter)) != NULL) {
-    void*               key = tSimpleHashGetKey(pData, &keyLen);
     SResultRowPosition* pos = pData;
-    uint64_t            groupId = calcGroupId((char*)key + sizeof(uint64_t), keyLen - sizeof(uint64_t));
 
     SFilePage* page = getBufPage(pBuf, pos->pageId);
     if (page == NULL) {
       qError("failed to get buffer, code:%s, %s", tstrerror(terrno), GET_TASKID(pTaskInfo));
-      T_LONG_JMP(pTaskInfo->env, terrno);
+      code = terrno;
+      goto _end;
     }
+    curPage = page;
 
     SResultRow* pRow = (SResultRow*)((char*)page + pos->offset);
 
@@ -1207,16 +1407,29 @@ void doCopyToSDataBlockByHash(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SEx
 
       cleanupResultRowFunctionState(pSup, pRow);
       releaseBufPage(pBuf, page);
+      curPage = NULL;
       continue;
     }
 
     if (!ignoreGroup) {
+      // A raw key can be as long as a digest. Only the value tells us
+      // whether the output group ID was saved at insertion.
+      uint64_t groupId = 0;
+      if (tSimpleHashGetDataLen(pData) == sizeof(SResKeyPos)) {
+        groupId = ((SResKeyPos*)pData)->groupId;
+      } else {
+        size_t keyLen = 0;
+        char* key = tSimpleHashGetKey(pData, &keyLen);
+        groupId = calcGroupId(key + sizeof(uint64_t),
+                              keyLen - sizeof(uint64_t));
+      }
       if (pBlock->info.id.groupId == 0) {
         pBlock->info.id.groupId = groupId;
       } else {
         // current value belongs to different group, it can't be packed into one datablock
         if (pBlock->info.id.groupId != groupId) {
           releaseBufPage(pBuf, page);
+          curPage = NULL;
           break;
         }
       }
@@ -1239,6 +1452,7 @@ void doCopyToSDataBlockByHash(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SEx
     code = copyResultrowToDataBlock(pExprInfo, numOfExprs, pRow, pCtx, pBlock, rowEntryOffset, pTaskInfo);
     cleanupResultRowFunctionState(pSup, pRow);
     releaseBufPage(pBuf, page);
+    curPage = NULL;
     QUERY_CHECK_CODE(code, lino, _end);
     pBlock->info.rows += resultRows;
     if (pBlock->info.rows >= threshold) {
@@ -1253,6 +1467,9 @@ void doCopyToSDataBlockByHash(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SEx
   QUERY_CHECK_CODE(code, lino, _end);
 
 _end:
+  if (curPage != NULL) {
+    releaseBufPage(pBuf, curPage);
+  }
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
     T_LONG_JMP(pTaskInfo->env, code);
@@ -1267,18 +1484,27 @@ void doCopyToSDataBlock(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SExprSupp
   int32_t         numOfExprs = pSup->numOfExprs;
   int32_t*        rowEntryOffset = pSup->rowEntryInfoOffset;
   SqlFunctionCtx* pCtx = pSup->pCtx;
+  SFilePage*      pCachedPage = NULL;
+  int32_t         cachedPageId = -1;
 
   int32_t numOfRows = getNumOfTotalRes(pGroupResInfo);
 
   for (int32_t i = pGroupResInfo->index; i < numOfRows; i += 1) {
     SResKeyPos* pPos = taosArrayGetP(pGroupResInfo->pRows, i);
-    SFilePage*  page = getBufPage(pBuf, pPos->pos.pageId);
-    if (page == NULL) {
-      qError("failed to get buffer, code:%s, %s", tstrerror(terrno), GET_TASKID(pTaskInfo));
-      T_LONG_JMP(pTaskInfo->env, terrno);
+    if (pPos->pos.pageId != cachedPageId) {
+      if (pCachedPage != NULL) {
+        releaseBufPage(pBuf, pCachedPage);
+        pCachedPage = NULL;
+      }
+      pCachedPage = getBufPage(pBuf, pPos->pos.pageId);
+      if (pCachedPage == NULL) {
+        qError("failed to get buffer, code:%s, %s", tstrerror(terrno), GET_TASKID(pTaskInfo));
+        T_LONG_JMP(pTaskInfo->env, terrno);
+      }
+      cachedPageId = pPos->pos.pageId;
     }
 
-    SResultRow* pRow = (SResultRow*)((char*)page + pPos->pos.offset);
+    SResultRow* pRow = (SResultRow*)((char*)pCachedPage + pPos->pos.offset);
 
     doUpdateNumOfRows(pCtx, pRow, numOfExprs, rowEntryOffset);
 
@@ -1286,7 +1512,6 @@ void doCopyToSDataBlock(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SExprSupp
     if (pRow->numOfRows == 0) {
       pGroupResInfo->index += 1;
       cleanupResultRowFunctionState(pSup, pRow);
-      releaseBufPage(pBuf, page);
       continue;
     }
     // skip the window which is less than the windowMinSize
@@ -1295,7 +1520,6 @@ void doCopyToSDataBlock(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SExprSupp
              pRow->win.skey, pRow->win.ekey, pRow->nOrigRows);
       pGroupResInfo->index += 1;
       cleanupResultRowFunctionState(pSup, pRow);
-      releaseBufPage(pBuf, page);
       continue;
     }
 
@@ -1305,7 +1529,6 @@ void doCopyToSDataBlock(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SExprSupp
       } else {
         // current value belongs to different group, it can't be packed into one datablock
         if (pBlock->info.id.groupId != pPos->groupId) {
-          releaseBufPage(pBuf, page);
           break;
         }
       }
@@ -1324,7 +1547,6 @@ void doCopyToSDataBlock(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SExprSupp
     int32_t resultRows = pRow->numOfRows;
     code = copyResultrowToDataBlock(pExprInfo, numOfExprs, pRow, pCtx, pBlock, rowEntryOffset, pTaskInfo);
     cleanupResultRowFunctionState(pSup, pRow);
-    releaseBufPage(pBuf, page);
     QUERY_CHECK_CODE(code, lino, _end);
 
     pBlock->info.rows += resultRows;
@@ -1340,6 +1562,9 @@ void doCopyToSDataBlock(SExecTaskInfo* pTaskInfo, SSDataBlock* pBlock, SExprSupp
   QUERY_CHECK_CODE(code, lino, _end);
 
 _end:
+  if (pCachedPage != NULL) {
+    releaseBufPage(pBuf, pCachedPage);
+  }
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
     T_LONG_JMP(pTaskInfo->env, code);
@@ -1398,25 +1623,27 @@ void destroyExprInfo(SExprInfo* pExpr, int32_t numOfExprs) {
 }
 
 int32_t getBufferPgSize(int32_t rowSize, uint32_t* defaultPgsz, int64_t* defaultBufsz) {
-  *defaultPgsz = 4096;
-  uint32_t last = *defaultPgsz;
-  while (*defaultPgsz < rowSize * 4) {
-    *defaultPgsz <<= 1u;
-    if (*defaultPgsz < last) {
-      return TSDB_CODE_INVALID_PARA;
-    }
-    last = *defaultPgsz;
+  if (rowSize < 0) return TSDB_CODE_INVALID_PARA;
+  /*
+   * Start result pages at 64KB: glibc grows per-thread arena heaps a page at a time through
+   * mprotect, so one 4KB result page per allocation serialises many query threads on the
+   * process mmap lock. Larger pages hold the same bytes in 16x fewer allocations.
+   */
+  int64_t pageSize = 64 * 1024;
+  while (pageSize < (int64_t)rowSize * 4) {
+    pageSize *= 2;
+    if (pageSize > INT32_MAX) return TSDB_CODE_INVALID_PARA;
   }
+  // The disk buffer computes its two-page minimum with a signed page size.
+  if (pageSize * 2 > INT32_MAX) return TSDB_CODE_INVALID_PARA;
+  *defaultPgsz = (uint32_t)pageSize;
 
   // The default buffer for each operator in query is 24MB.
   // at least four pages need to be in buffer
   // TODO: make this variable to be configurable.
   *defaultBufsz = 4096 * 6144;
-  if ((*defaultBufsz) <= (*defaultPgsz)) {
-    (*defaultBufsz) = (*defaultPgsz) * 4;
-    if (*defaultBufsz < ((int64_t)(*defaultPgsz)) * 4) {
-      return TSDB_CODE_INVALID_PARA;
-    }
+  if (*defaultBufsz <= pageSize) {
+    *defaultBufsz = pageSize * 4;
   }
 
   return 0;
@@ -1474,6 +1701,7 @@ void destroySqlFunctionCtx(SqlFunctionCtx* pCtx, SExprInfo* pExpr, int32_t numOf
 
     taosMemoryFreeClear(pCtx[i].subsidiaries.pCtx);
     taosMemoryFreeClear(pCtx[i].subsidiaries.buf);
+    taosMemoryFreeClear(pCtx[i].sampleRuntime);
     taosMemoryFree(pCtx[i].input.pData);
     taosMemoryFree(pCtx[i].input.pColumnDataAgg);
 
@@ -2690,7 +2918,8 @@ void freeOperatorParam(SOperatorParam* pParam, SOperatorParamType type) {
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
       type == OP_GET_PARAM ? freeMergeGetOperatorParam(pParam) : freeMergeNotifyOperatorParam(pParam);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       type == OP_GET_PARAM ? freeExternalWindowGetOperatorParam(pParam) : freeExternalWindowNotifyOperatorParam(pParam);
       break;
     case QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL:
@@ -2802,10 +3031,14 @@ FORCE_INLINE int32_t getNextBlockFromDownstreamImpl(struct SOperatorInfo* pOpera
 
   int32_t code = 0;
   if (pOperator->pDownstreamGetParams && pOperator->pDownstreamGetParams[idx]) {
+    SOperatorParam* pGetParam = pOperator->pDownstreamGetParams[idx];
+    bool            detachedOneShot = isDetachedScanTimeRangeParam(pGetParam);
+    if (detachedOneShot) {
+      pOperator->pDownstreamGetParams[idx] = NULL;
+    }
     qDebug("DynOp: op %s start to get block from downstream %s", pOperator->name, pOperator->pDownstream[idx]->name);
-    code = pOperator->pDownstream[idx]->fpSet.getNextExtFn(pOperator->pDownstream[idx],
-                                                           pOperator->pDownstreamGetParams[idx], pResBlock);
-    if (clearParam && (code == 0)) {
+    code = pOperator->pDownstream[idx]->fpSet.getNextExtFn(pOperator->pDownstream[idx], pGetParam, pResBlock);
+    if (!detachedOneShot && clearParam && (code == 0)) {
       qDebug("%s clear downstream param, operator:%s type:%d idx:%d downstream:%s param:%p", __func__,
              pOperator->name, pOperator->operatorType, idx, pOperator->pDownstream[idx]->name,
              pOperator->pDownstreamGetParams[idx]);

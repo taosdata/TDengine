@@ -29,6 +29,7 @@ data path and mask the issue).
 """
 
 import re
+import time
 
 from new_test_framework.utils import tdLog, tdSql
 
@@ -101,10 +102,17 @@ class TestAggSmaConstantParams:
 
     @staticmethod
     def _assert_sma_runtime(sql):
-        tdSql.query(f"explain analyze verbose true {sql}")
-        text = "\n".join(str(row[0]) for row in tdSql.queryResult)
-        match = re.search(r"sma_load_blocks=(\d+)", text)
-        assert match is not None, f"SMA runtime stats missing in explain output:\n{text}"
+        # flush database returns before the vnode commit thread has persisted the
+        # data files and their SMA; poll until the block SMA is visible.
+        deadline = time.time() + 30
+        while True:
+            tdSql.query(f"explain analyze verbose true {sql}")
+            text = "\n".join(str(row[0]) for row in tdSql.queryResult)
+            match = re.search(r"sma_load_blocks=(\d+)", text)
+            assert match is not None, f"SMA runtime stats missing in explain output:\n{text}"
+            if int(match.group(1)) > 0 or time.time() >= deadline:
+                break
+            time.sleep(0.2)
         assert int(match.group(1)) > 0, f"No block SMA loaded at runtime:\n{text}"
 
     def test_count_sum_constant(self):

@@ -89,9 +89,9 @@ class TencryptCfgWriteTest : public ::testing::Test {
 };
 
 TEST_F(TencryptCfgWriteTest, ConcurrentWritesUseDistinctTemporaryFiles) {
-  constexpr int32_t kThreads = 8;
-  constexpr int32_t kWritesPerThread = 100;
-  constexpr int32_t kPadding = 48;
+  static constexpr int32_t kThreads = 8;
+  static constexpr int32_t kWritesPerThread = 100;
+  static constexpr int32_t kPadding = 48;
 
   std::atomic<int32_t> failures{0};
   std::atomic<int32_t> tolerated{0};
@@ -100,7 +100,7 @@ TEST_F(TencryptCfgWriteTest, ConcurrentWritesUseDistinctTemporaryFiles) {
   threads.reserve(kThreads);
 
   for (int32_t t = 0; t < kThreads; ++t) {
-    threads.emplace_back([this, t, &failures, &tolerated, &start, kPadding, kWritesPerThread]() {
+    threads.emplace_back([this, t, &failures, &tolerated, &start]() {
       const std::string payload = std::string(kPadding, static_cast<char>('a' + t)) + std::to_string(t);
       while (!start.load(std::memory_order_acquire)) {
         std::this_thread::yield();

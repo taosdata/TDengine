@@ -1602,7 +1602,132 @@ _return:
 }
 
 
-int32_t ctgUpdateTbMetaEnqueue(SCatalog *pCtg, STableMetaOutput *output, bool syncOp) {
+static int32_t ctgPutColumnRangeToTable(SCtgDBCache* dbCache, const char* tbName, const SCtgColumnRange* pRange) {
+  if (NULL == dbCache || NULL == dbCache->tbCache || NULL == tbName || NULL == pRange) {
+    return TSDB_CODE_CTG_INVALID_INPUT;
+  }
+  SCtgTbCache* pCache = taosHashGet(dbCache->tbCache, tbName, strlen(tbName));
+  if (NULL == pCache) {
+    SCtgTbCache bare = {0};
+    int32_t    putCode = taosHashPut(dbCache->tbCache, tbName, strlen(tbName), &bare, sizeof(bare));
+    if (putCode != 0 && !HASH_NODE_EXIST(putCode)) {
+      return putCode;
+    }
+    pCache = taosHashGet(dbCache->tbCache, tbName, strlen(tbName));
+    if (NULL == pCache) {
+      return TSDB_CODE_CTG_INTERNAL_ERROR;
+    }
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  CTG_LOCK(CTG_WRITE, &pCache->metaLock);
+  if (NULL == pCache->pColumnRanges) {
+    pCache->pColumnRanges = taosArrayInit(4, sizeof(SCtgColumnRange));
+  }
+  if (NULL == pCache->pColumnRanges) {
+    code = terrno;
+  } else {
+    bool updated = false;
+    int32_t num = (int32_t)taosArrayGetSize(pCache->pColumnRanges);
+    for (int32_t i = 0; i < num; ++i) {
+      SCtgColumnRange* pEntry = taosArrayGet(pCache->pColumnRanges, i);
+      if (NULL != pEntry && 0 == taosStrcasecmp(pEntry->colName, pRange->colName)) {
+        *pEntry = *pRange;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated && NULL == taosArrayPush(pCache->pColumnRanges, pRange)) {
+      code = terrno;
+    }
+  }
+  CTG_UNLOCK(CTG_WRITE, &pCache->metaLock);
+  return code;
+}
+
+int32_t catalogGetCachedColumnRange(SCatalog* pCtg, const SName* pName, const char* colName,
+                                    SCatalogColumnRange* pRange) {
+  if (NULL == pCtg || NULL == pName || NULL == colName || NULL == pRange) {
+    return TSDB_CODE_CTG_INVALID_INPUT;
+  }
+  memset(pRange, 0, sizeof(*pRange));
+
+  char dbFName[TSDB_DB_FNAME_LEN] = {0};
+  (void)tNameGetFullDbName(pName, dbFName);
+  const char* tbName = tNameGetTableName(pName);
+
+  SCtgDBCache* dbCache = NULL;
+  CTG_ERR_RET(ctgAcquireDBCache(pCtg, dbFName, &dbCache));
+  if (NULL == dbCache) {
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  SCtgTbCache* pCache = taosHashAcquire(dbCache->tbCache, tbName, strlen(tbName));
+  if (NULL == pCache) {
+    ctgReleaseDBCache(pCtg, dbCache);
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  int32_t code = TSDB_CODE_NOT_FOUND;
+  CTG_LOCK(CTG_READ, &pCache->metaLock);
+  if (NULL != pCache->pColumnRanges) {
+    int32_t num = (int32_t)taosArrayGetSize(pCache->pColumnRanges);
+    for (int32_t i = 0; i < num; ++i) {
+      SCtgColumnRange* pEntry = taosArrayGet(pCache->pColumnRanges, i);
+      if (NULL == pEntry || 0 != taosStrcasecmp(pEntry->colName, colName)) {
+        continue;
+      }
+      pRange->have = pEntry->have;
+      pRange->type = pEntry->type;
+      pRange->colId = pEntry->colId;
+      pRange->lo = pEntry->lo;
+      pRange->hi = pEntry->hi;
+      pRange->rows = pEntry->rows;
+      pRange->distinct = pEntry->distinct;
+      pRange->sampledAtMs = pEntry->sampledAtMs;
+      pRange->expired = (taosGetTimestampMs() - pEntry->sampledAtMs) > CTG_COLUMN_RANGE_TTL_MS;
+      code = TSDB_CODE_SUCCESS;
+      break;
+    }
+  }
+  CTG_UNLOCK(CTG_READ, &pCache->metaLock);
+
+  taosHashRelease(dbCache->tbCache, pCache);
+  ctgReleaseDBCache(pCtg, dbCache);
+  return code;
+}
+
+int32_t catalogPutCachedColumnRange(SCatalog* pCtg, const SName* pName, const char* colName,
+                                    const STableColumnRangeRsp* pRsp) {
+  if (NULL == pCtg || NULL == pName || NULL == colName || NULL == pRsp) {
+    return TSDB_CODE_CTG_INVALID_INPUT;
+  }
+  SCtgColumnRange entry = {
+      .colId = pRsp->colId,
+      .type = pRsp->type,
+      .have = pRsp->have != 0,
+      .lo = pRsp->lo,
+      .hi = pRsp->hi,
+      .rows = pRsp->rows,
+      .distinct = pRsp->distinct,
+      .sampledAtMs = taosGetTimestampMs(),
+  };
+  tstrncpy(entry.colName, colName, sizeof(entry.colName));
+
+  char dbFName[TSDB_DB_FNAME_LEN] = {0};
+  (void)tNameGetFullDbName(pName, dbFName);
+  SCtgDBCache* dbCache = NULL;
+  CTG_ERR_RET(ctgAcquireDBCache(pCtg, dbFName, &dbCache));
+  if (NULL == dbCache) {
+    return TSDB_CODE_NOT_FOUND;
+  }
+  int32_t code = ctgPutColumnRangeToTable(dbCache, tNameGetTableName(pName), &entry);
+  ctgReleaseDBCache(pCtg, dbCache);
+  return code;
+}
+
+static int32_t ctgUpdateTbMetaEnqueueImpl(SCatalog *pCtg, STableMetaOutput *output, bool syncOp, bool hasRange,
+                                               const SCtgColumnRange *pRange) {
   int32_t             code = 0;
   SCtgCacheOperation *op = taosMemoryCalloc(1, sizeof(SCtgCacheOperation));
   if (NULL == op) {
@@ -1628,6 +1753,10 @@ int32_t ctgUpdateTbMetaEnqueue(SCatalog *pCtg, STableMetaOutput *output, bool sy
 
   msg->pCtg = pCtg;
   msg->pMeta = output;
+  msg->hasRange = hasRange;
+  if (hasRange && NULL != pRange) {
+    msg->range = *pRange;
+  }
 
   op->data = msg;
 
@@ -1644,6 +1773,10 @@ _return:
   }
 
   CTG_RET(code);
+}
+
+int32_t ctgUpdateTbMetaEnqueue(SCatalog *pCtg, STableMetaOutput *output, bool syncOp) {
+  return ctgUpdateTbMetaEnqueueImpl(pCtg, output, syncOp, false, NULL);
 }
 
 int32_t ctgUpdateVgEpsetEnqueue(SCatalog *pCtg, char *dbFName, int32_t vgId, SEpSet *pEpSet) {
@@ -3014,6 +3147,10 @@ int32_t ctgOpUpdateTbMeta(SCtgCacheOperation *operation) {
     CTG_ERR_JRET(code);
   }
 
+  if (msg->hasRange) {
+    (void)ctgPutColumnRangeToTable(dbCache, pMeta->tbName, &msg->range);
+  }
+
 _return:
 
   queryFreeTableMeta(pMeta->tbMeta);
@@ -3906,8 +4043,9 @@ int32_t ctgGetTbMetaBFromCache(SCatalog* pCtg, SRequestConnInfo *pConn, SCtgTbMe
 }
 #endif
 
-int32_t ctgGetTbMetasFromCache(SCatalog *pCtg, SRequestConnInfo *pConn, SCtgTbMetasCtx *ctx, int32_t dbIdx,
-                               int32_t *fetchIdx, int32_t baseResIdx, SArray *pList, bool autoCreate) {
+int32_t ctgGetTbMetasFromCache(SCatalog *pCtg, SRequestConnInfo *pConn, SCtgTbMetasCtx *ctx, SCtgJob *pJob,
+                               int32_t dbIdx, int32_t *fetchIdx, int32_t baseResIdx, SArray *pList,
+                               bool autoCreate) {
   SVtableReferenceExt tmpReferenceExt = {0};
   int32_t     tbNum = taosArrayGetSize(pList);
   char        dbFName[TSDB_DB_FNAME_LEN] = {0};
@@ -4027,6 +4165,44 @@ int32_t ctgGetTbMetasFromCache(SCatalog *pCtg, SRequestConnInfo *pConn, SCtgTbMe
     }
 
     STableMeta *tbMeta = pCache->pMeta;
+
+    /*
+     * A requested column sample makes the meta fetch necessary even when the table meta itself is
+     * cached: the same vnode response carries the sample, and the meta write is idempotent.
+     */
+    STableRangeReq *pRangeReq = ctgFindTableRangeReq(pJob, pName);
+    /* A multi-vgroup value-range sort only exists for a super-table; an ordinal table samples
+     * its sort bounds at task creation, so do not force a vnode meta fetch for it. */
+    bool sortKeyOnRegTable = NULL != pRangeReq &&
+                             (pRangeReq->flags & (TABLE_COLUMN_RANGE_FLAG_SORT_KEY |
+                                                  TABLE_COLUMN_RANGE_FLAG_TIME_RANGE)) &&
+                             TSDB_SUPER_TABLE != tbMeta->tableType;
+    if (NULL != pRangeReq && !sortKeyOnRegTable) {
+      bool needSample = true;
+      if (NULL != pCache->pColumnRanges) {
+        int32_t rangeNum = (int32_t)taosArrayGetSize(pCache->pColumnRanges);
+        for (int32_t k = 0; k < rangeNum; ++k) {
+          SCtgColumnRange *pRange = taosArrayGet(pCache->pColumnRanges, k);
+          if (NULL != pRange && 0 == taosStrcasecmp(pRange->colName, pRangeReq->colName) &&
+              (taosGetTimestampMs() - pRange->sampledAtMs) <= CTG_COLUMN_RANGE_TTL_MS) {
+            needSample = false;
+            break;
+          }
+        }
+      }
+      if (needSample) {
+        int8_t tbType = tbMeta->tableType;
+        CTG_UNLOCK(CTG_READ, &pCache->metaLock);
+        taosHashRelease(dbCache->tbCache, pCache);
+        CTG_FLAG_SET_STB(flag, tbType);
+        CTG_ERR_JRET(ctgAddFetch(&ctx->pFetchs, dbIdx, i, fetchIdx, baseResIdx + i, flag));
+        if (NULL == taosArrayPush(ctx->pResList, &(SMetaData){0})) {
+          CTG_ERR_JRET(terrno);
+        }
+        CTG_META_NHIT_INC();
+        continue;
+      }
+    }
 
     if (ctgIsCachedMetaTouchedByTxn(pConn, pName, tbMeta)) {
       // Batch meta txn: the committed meta in the shared cache is stale for this txn, fetch it with the txnId

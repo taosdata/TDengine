@@ -1843,8 +1843,8 @@ TEST(StreamWindowPlanTest, heartbeatPreservesSingleLayerGoldenBytes) {
 }
 
 static_assert(offsetof(SSTriggerCalcParam, notifyType) == 40, "SSTriggerCalcParam::notifyType offset changed");
-static_assert(sizeof(void*) != 8 || sizeof(SSTriggerCalcParam) == 112,
-              "SSTriggerCalcParam layout should use 112 bytes on 64-bit targets");
+static_assert(sizeof(void*) != 8 || sizeof(SSTriggerCalcParam) == 120,
+              "SSTriggerCalcParam layout should use 120 bytes on 64-bit targets");
 
 SStreamContextPolicyEntry makeContextPolicyEntry(int64_t gid, int32_t paramIndex, int8_t contextPolicy) {
   SStreamContextPolicyEntry entry = {};
@@ -5858,10 +5858,14 @@ TEST(StreamAlignVtbRefTest, BatchPreservesVirtualColumnsAndAcceptsLegacyRequests
       FetchRequestGuard decoded;
       int32_t           code = tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded.request);
       EXPECT_EQ(badCount ? TSDB_CODE_INVALID_MSG : TSDB_CODE_SUCCESS, code);
-      ASSERT_NE(nullptr, decoded.request.pOpParam);
-      auto* result = static_cast<SSysTableScanOperatorParam*>(decoded.request.pOpParam->value);
-      ASSERT_NE(nullptr, result);
+      /*
+       * The decoder releases the partial operator parameter when the frame fails validation,
+       * so pOpParam is only present for a successfully decoded request.
+       */
       if (code == 0) {
+        ASSERT_NE(nullptr, decoded.request.pOpParam);
+        auto* result = static_cast<SSysTableScanOperatorParam*>(decoded.request.pOpParam->value);
+        ASSERT_NE(nullptr, result);
         ASSERT_EQ(refs.elemSize, result->pVtbRefReqs->elemSize);
         for (int i = 0; i < 2; ++i) {
           const auto* req = static_cast<const SSysTableScanVtbRefReq*>(taosArrayGet(result->pVtbRefReqs, i));
@@ -5871,9 +5875,8 @@ TEST(StreamAlignVtbRefTest, BatchPreservesVirtualColumnsAndAcceptsLegacyRequests
           }
         }
       }
-      taosArrayDestroy(result->pVtbRefReqs);
-      taosMemoryFree(result);
-      taosMemoryFree(decoded.request.pOpParam);
+      /* The decoded request owns the operator parameter (and the ref array inside it);
+       * FetchRequestGuard destroys them when the iteration's request goes out of scope. */
     }
   }
 }

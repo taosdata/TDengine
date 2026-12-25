@@ -239,16 +239,29 @@ class TestVtablePlanOrderLimit:
         values = " ".join(f"({self.base_ts * 1000 + i * 100}, {i})" for i in range(100))
         tdSql.execute(f"insert into {db}.src values {values}")
         tdSql.execute(f"flush database {db}")
-        tdSql.execute(f"create vtable {self.db}.vn_us (ts timestamp, "
+        tdSql.execute(
+            f"create stable {db}.vst (ts timestamp, x int, y int) "
+            "tags (id int) virtual 1"
+        )
+        for dst in (self.db, db):
+            normal = (f"create vtable {dst}.vn_us (ts timestamp, "
                       f"x int from {db}.src.v, y int from {self.db}.aux3.v)")
-        tdSql.execute(f"create vtable {self.db}.vc_us (x from {db}.src.v, "
-                      f"y from {self.db}.aux3.v) using {self.db}.vst tags (8)")
+            child = (f"create vtable {dst}.vc_us (x from {db}.src.v, "
+                     f"y from {self.db}.aux3.v) using {dst}.vst tags (8)")
+            if dst == self.db:
+                tdSql.error(normal, expectedErrno=0x268F)
+                tdSql.error(child, expectedErrno=0x268F)
+                continue
+            tdSql.execute(normal)
+            tdSql.execute(child)
         for table, predicate in (("vn_us", ""), ("vst", " where id = 8")):
-            sql = (f"select cast(ts as bigint) from {self.db}.{table}{predicate} "
+            sql = (f"select cast(ts as bigint) from {db}.{table}{predicate} "
                    "order by ts desc limit 7")
             tdSql.query(sql)
-            assert tdSql.queryResult == [(self.base_ts + i,) for i in range(9, 2, -1)], sql
-        print("finer source timestamps preserve virtual rows ..... [ passed ]")
+            expected = [(self.base_ts * 1000 + i * 100,)
+                        for i in range(99, 92, -1)]
+            assert tdSql.queryResult == expected, sql
+        print("mixed precision preserves microsecond rows ....... [ passed ]")
 
     def do_shared_source_ties(self):
         tdSql.execute(
@@ -410,7 +423,7 @@ class TestVtablePlanOrderLimit:
                 for column, value in enumerate(values):
                     tdSql.checkData(row, column, value)
 
-        db = f"{self.db}_last_us"
+        db = "vt_last_us"
         tdSql.execute(f"drop database if exists {db}")
         tdSql.execute(f"create database {db} precision 'us' keep 36500")
         tdSql.execute(f"create table {db}.src (ts timestamp, v int)")
@@ -418,13 +431,13 @@ class TestVtablePlanOrderLimit:
             f"insert into {db}.src values ({self.base_ts * 1000 + 1100}, 1) "
             f"({self.base_ts * 1000 + 1200}, 2) ({self.base_ts * 1000 + 1900}, 3)"
         )
-        tdSql.execute(f"create vtable {self.db}.vn_last_us (ts timestamp, "
+        tdSql.execute(f"create vtable {db}.vn_last_us (ts timestamp, "
                       f"x int from {db}.src.v, y int from {self.db}.aux3.v)")
-        sql = f"select cast(last(ts) as bigint), x, y from {self.db}.vn_last_us"
+        sql = f"select cast(last(ts) as bigint), x, y from {db}.vn_last_us"
         self.check_plan_limit(self.plan(sql), "Virtual Table Scan on ", None, 1)
         tdSql.query(sql)
         tdSql.checkRows(1)
-        tdSql.checkData(0, 0, self.base_ts + 1)
+        tdSql.checkData(0, 0, self.base_ts * 1000 + 1900)
         tdSql.checkData(0, 1, 3)
         tdSql.checkData(0, 2, None)
 
@@ -523,7 +536,7 @@ class TestVtablePlanOrderLimit:
         1. Check normal and child tables, scalar expressions and UNION ALL branches
         2. Check complete latest rows, NULL values, merged filters and empty input
         3. Check fallback for value LAST, mixed aggregates, grouping and windows
-        4. Check finer source precision preserves the associated row
+        4. Check mixed precisions preserve the last microsecond row
         5. Check referenced tags keep the bound scan across one and several data sources
 
         Catalog:

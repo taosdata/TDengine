@@ -40,6 +40,7 @@
 #include "mndSubscribe.h"
 #include "mndTopic.h"
 #include "mndTrans.h"
+#include "mndTxn.h"
 #include "mndUser.h"
 #include "mndVgroup.h"
 #include "mndView.h"
@@ -2068,7 +2069,11 @@ int32_t mndSetDropDbPrepareLogs(SMnode *pMnode, STrans *pTrans, SDbObj *pDb) {
     if (terrno != 0) code = terrno;
     return -1;
   }
-  TAOS_CHECK_RETURN(mndTransAppendPrepareLog(pTrans, pRedoRaw));
+  code = mndTransAppendPrepareLog(pTrans, pRedoRaw);
+  if (code != 0) {
+    sdbFreeRaw(pRedoRaw);
+    TAOS_RETURN(code);
+  }
   TAOS_CHECK_RETURN(sdbSetRawStatus(pRedoRaw, SDB_STATUS_DROPPING));
 
   SSdb *pSdb = pMnode->pSdb;
@@ -2080,7 +2085,8 @@ int32_t mndSetDropDbPrepareLogs(SMnode *pMnode, STrans *pTrans, SDbObj *pDb) {
     if (pIter == NULL) break;
 
     if (pArbGroup->dbUid == pDb->uid) {
-      if ((code = mndSetDropArbGroupPrepareLogs(pTrans, pArbGroup)) != 0) {
+      code = mndSetDropArbGroupPrepareLogs(pTrans, pArbGroup);
+      if (code != 0) {
         sdbCancelFetch(pSdb, pIter);
         sdbRelease(pSdb, pArbGroup);
         TAOS_RETURN(code);
@@ -2286,6 +2292,7 @@ static int32_t mndDropDb(SMnode *pMnode, SRpcMsg *pReq, SDbObj *pDb) {
   mndTransSetRpcRsp(pTrans, pRsp, rspLen);
 
   TAOS_CHECK_GOTO(mndTransPrepare(pMnode, pTrans), NULL, _OVER);
+
   code = 0;
 
 _OVER:

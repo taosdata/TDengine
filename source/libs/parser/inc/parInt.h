@@ -44,6 +44,8 @@ typedef enum {
   E_SQ_REWRITE_KEEP_REMAIN,
 } ESubQRewriteType;
 
+struct SPlanContext;
+
 int32_t parseInsertSql(SParseContext* pCxt, SQuery** pQuery, SCatalogReq* pCatalogReq, const SMetaData* pMetaData);
 int32_t continueCreateTbFromFile(SParseContext* pCxt, SQuery** pQuery);
 int32_t parse(SParseContext* pParseCxt, SQuery** pQuery);
@@ -51,7 +53,8 @@ int32_t parse(SParseContext* pParseCxt, SQuery** pQuery);
 int32_t authenticate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMetaCache);
 int32_t translate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMetaCache);
 int32_t extractResultSchema(const SNode* pRoot, int32_t* numOfCols, SSchema** pSchema, SExtSchema** pExtSchema);
-int32_t calculateConstant(SParseContext* pParseCxt, SQuery* pQuery);
+int32_t calculateConstant(SParseContext* pParseCxt, SQuery* pQuery,
+                          const struct SPlanContext* pPlanCxt);
 int32_t buildQueryAfterParse(SQuery** pQuery, SNode* pRootNode, int16_t placeholderNo, SArray** pPlaceholderValues);
 int32_t translateTable(STranslateContext* pCxt, SNode** pTable, bool inJoin);
 int32_t getMetaDataFromHash(const char* pKey, int32_t len, SHashObj* pHash, void** pOutput);

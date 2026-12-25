@@ -176,10 +176,10 @@ int32_t aggfn_destroy() {
 ### 编译
 
 在 TDengine 中，为了实现 UDF，需要编写 C 语言源代码，并按照 TDengine 的规范编译为动态链接库文件。
-按照前面描述的规则，准备 UDF 的源代码 bit_and.c。以 Linux 操作系统为例，执行如下指令，编译得到动态链接库文件。
+按照前面描述的规则，准备 UDF 的源代码 bitand.c。以 Linux 操作系统为例，执行如下指令，编译得到动态链接库文件。
 
 ```shell
-gcc -g -O0 -fPIC -shared bit_and.c -o libbitand.so
+gcc -g -O0 -fPIC -shared bitand.c -o libbitand.so
 ```
 
 为了保证可靠运行，推荐使用 7.5 及以上版本的 GCC。
@@ -248,13 +248,13 @@ typedef struct SUdfInterBuf {
 
 #### 标量函数示例
 
-bit_and 实现多列的按位与功能。如果只有一列，返回这一列。bit_and 忽略空值。
+bitand 实现多列的按位与功能。如果只有一列，返回这一列。bitand 忽略空值。
 
 <details>
-<summary>bit_and.c</summary>
+<summary>bitand.c</summary>
 
 ```c
-{{#include docs/examples/udf/bit_and.c}}
+{{#include docs/examples/udf/bitand.c}}
 ```
 
 </details>

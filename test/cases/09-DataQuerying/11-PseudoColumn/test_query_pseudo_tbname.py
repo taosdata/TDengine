@@ -721,7 +721,7 @@ class TestTbname:
         tdSql.query("show create table ```s``t```")
         tdSql.checkRows(1)
         tdSql.checkData(0, 0, "`s`t`")
-        tdSql.checkData(0, 1, "CREATE STABLE ```s``t``` (`ts` TIMESTAMP ENCODE 'delta-i' COMPRESS 'lz4' LEVEL 'medium', ```v1``` INT ENCODE 'simple8b' COMPRESS 'lz4' LEVEL 'medium') TAGS (```t``1``` INT) SECURITY_LEVEL 0 SECURE_DELETE 0")
+        tdSql.checkData(0, 1, "CREATE STABLE ```s``t``` (`ts` TIMESTAMP ENCODE 'delta-i' COMPRESS 'lz4' LEVEL 'medium', ```v1``` INT ENCODE 'simple8b' COMPRESS 'lz4' LEVEL 'medium') TAGS (```t``1``` INT) SECURITY_LEVEL 0 SECURE_DELETE 0 RECORD_RECV_TIME 0")
         showCreateResult = tdSql.getData(0, 1)
         tdSql.query("show stables like '`s`t`'")
         tdSql.checkRows(1)

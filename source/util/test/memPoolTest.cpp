@@ -43,6 +43,7 @@
 
 #include "thash.h"
 #include "theap.h"
+#include "tRealloc.h"
 #include "taos.h"
 #include "tdef.h"
 #include "tvariant.h"
@@ -2538,6 +2539,97 @@ TEST(functionsTest, fullPoolReallocAllocatorFailurePreservesAccounting) {
   while (gMemPoolHandle) {
     taosMsleep(10);
   }
+}
+
+#if defined(LINUX) && !defined(TD_ASTRA)
+TEST(functionsTest, optionalCacheRespectsPoolLimits) {
+  SMemPool   pool = {};
+  SMPSession session = {};
+  SMPJob     job = {};
+  int32_t    quota = 0;
+  pool.cfg.jobQuota = &quota;
+  pool.cfg.reserveSize = 1024;
+  session.pJob = &job;
+
+  void*   oldPool = gMemPoolHandle;
+  void*   oldSession = threadPoolSession;
+  bool    oldEnabled = threadPoolEnabled;
+  int8_t  oldFull = tsMemPoolFullFunc;
+  int64_t oldAvail = atomic_load_64(&tsCurrentAvailMemorySize);
+  gMemPoolHandle = &pool;
+  threadPoolSession = &session;
+  threadPoolEnabled = true;
+  tsMemPoolFullFunc = 0;
+  atomic_store_64(&tsCurrentAvailMemorySize, INT64_MAX);
+
+  auto* data = static_cast<int64_t*>(taosTryReallocCache(nullptr, 64));
+  EXPECT_NE(data, nullptr);
+  if (data != nullptr) {
+    data[0] = 123;
+    auto expectRefusal = [&]() {
+      auto* next = static_cast<int64_t*>(taosTryReallocCache(data, 128));
+      EXPECT_EQ(next, nullptr);
+      if (next != nullptr) data = next;
+    };
+    quota = 1;
+    expectRefusal();
+    quota = 0;
+    tsMemPoolFullFunc = 1;
+    expectRefusal();
+    tsMemPoolFullFunc = 0;
+    atomic_store_64(&tsCurrentAvailMemorySize, pool.cfg.reserveSize + 64);
+    expectRefusal();
+    int64_t limit = pool.cfg.reserveSize + MP_MIN_FREE_SIZE_AFTER_RESERVE;
+    atomic_store_64(&tsCurrentAvailMemorySize, limit + 127);
+    expectRefusal();
+    atomic_store_64(&tsCurrentAvailMemorySize, limit + 128);
+    int32_t lockCode = taosMemPoolTryLockPool(&pool, false);
+    EXPECT_EQ(lockCode, 0);
+    if (lockCode == 0) {
+      expectRefusal();
+      taosMemPoolUnLockPool(&pool, false);
+    }
+    auto* grown = static_cast<int64_t*>(taosTryReallocCache(data, 128));
+    EXPECT_NE(grown, nullptr);
+    if (grown != nullptr) data = grown;
+    EXPECT_EQ(data[0], 123);
+    quota = 1;
+    taosMemFree(data);
+    EXPECT_EQ(job.job.allocMemSize, 0);
+    EXPECT_EQ(pool.allocMemSize, 0);
+  }
+
+  atomic_store_64(&tsCurrentAvailMemorySize, oldAvail);
+  tsMemPoolFullFunc = oldFull;
+  threadPoolEnabled = oldEnabled;
+  threadPoolSession = oldSession;
+  gMemPoolHandle = oldPool;
+}
+#endif
+
+TEST(functionsTest, optionalCacheFailurePreservesErrorAndData) {
+  auto* data = static_cast<int64_t*>(taosTryReallocCache(nullptr, 64));
+  ASSERT_NE(data, nullptr);
+  data[0] = 123;
+  int32_t oldCode = terrno;
+  int32_t oldErrno = errno;
+  Stub allocationStub;
+  allocationStub.set(taosMemRealloc, +[](void*, int64_t) -> void* {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    errno = ENOMEM;
+    return nullptr;
+  });
+  terrno = TSDB_CODE_INVALID_PARA;
+  errno = EINVAL;
+  void* result = taosTryReallocCache(data, 128);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(terrno, TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(result, nullptr);
+  if (result != nullptr) data = static_cast<int64_t*>(result);
+  EXPECT_EQ(data[0], 123);
+  taosMemFree(data);
+  terrno = oldCode;
+  errno = oldErrno;
 }
 
 TEST(functionsTest, strsplitReallocFailureReleasesTokenArray) {

@@ -444,7 +444,7 @@ char* functions[] = {
     "lower(",         "ltrim(",
     "mavg(",          "mode(",
     "tan(",           "round(",
-    "rtrim(",         "sample(",
+    "rtrim(",         "sample(",        "sample_m4(",
     "sin(",           "spread(",
     "substr(",        "statecount(",
     "stateduration(", "stddev(",
@@ -481,6 +481,10 @@ char* functions[] = {
     "like_in_set(",    "regexp_in_set(",
     "bit_length(",     "character_length(",
     "octet_length(",
+    "time_format(",    "get_format(",
+    "date_add(",       "date_sub(",
+    "subdate(",        "maketime(",
+    "makedate(",       "sec_to_time(",
     "case ",           "when "
 };
 

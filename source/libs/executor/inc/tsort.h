@@ -50,6 +50,8 @@ typedef struct SSortSource {
   };
   int64_t fetchUs;
   int64_t fetchNum;
+  const int64_t* pMergeTimestamps;
+  int64_t        mergeTimestamp;
 } SSortSource;
 
 // Values of SMsortComparParam.fastKeyState.
@@ -70,6 +72,8 @@ typedef struct SMsortComparParam {
   int32_t tsSlotId;
   int32_t tsOrder;
   __compar_fn_t cmpTsFn;
+  bool    tsCmpInline;  // stock timestamp comparator: use the inline typed compare
+  int8_t  single64State;  // lazy single 8-byte integer/timestamp key state
   void* pPkOrder; // SBlockOrderInfo*
   // Lazy single fixed-length key fast path for the generic merge comparator:
   // the slot and comparison kind are resolved once, from the first compared
@@ -87,6 +91,15 @@ typedef struct SMsortComparParam {
   int8_t  fastKeyState;  // TSORT_FASTKEY_* values above
   int8_t  fastKeyKind;   // typed comparison kind, 0 = none
   bool    fastKeyDesc;
+
+  /* Lazy fixed-length multi-key fast path for the generic merge comparator.
+   * The keys are cached only after the live order array passes the same
+   * safety checks the single-key path performs on every comparison. */
+  int8_t  fastMultiState;  // TSORT_FASTKEY_* values above
+  int8_t  fastMultiCount;
+  int8_t  fastMultiKinds[4];
+  bool    fastMultiDescs[4];
+  int32_t fastMultiSlots[4];
 } SMsortComparParam;
 
 typedef struct SSortHandle  SSortHandle;
@@ -147,6 +160,7 @@ void tsortClose(SSortHandle* pHandle);
  */
 void tsortSetFetchRawDataFp(SSortHandle* pHandle, _sort_fetch_block_fn_t fetchFp, void (*fp)(SSDataBlock*, void*),
                             void* param);
+void tsortSetFetchBlockOwned(SSortHandle* pHandle, bool owned);
 
 /**
  *
@@ -160,6 +174,7 @@ void tsortSetComparFp(SSortHandle* pHandle, _sort_merge_compar_fn_t fp);
  * 
 */
 void tsortSetMergeLimit(SSortHandle* pHandle, int64_t mergeLimit);
+void tsortBindGroupMergeLimitTs(SSortHandle* pHandle, int64_t* groupLimitTs);
 typedef enum EMergeBlockPrune {
   MERGE_BLOCK_KEEP,
   MERGE_BLOCK_SKIP,
@@ -283,6 +298,10 @@ void tsortSetAbortCheckFn(SSortHandle* pHandle, bool (*checkFn)(void* param), vo
 int32_t tsortSetSortByRowId(SSortHandle* pHandle, int32_t extRowsSize);
 
 int32_t tsortAppendTupleToBlock(SSortHandle* pHandle, SSDataBlock* pBlock, STupleHandle* pTupleHandle);
+
+/* Batch variant: append sorted rows directly into pBlock up to capacity. */
+bool    tsortBatchAppendSupported(const SSortHandle* pHandle);
+int32_t tsortAppendSortedRows(SSortHandle* pHandle, SSDataBlock* pBlock, int32_t capacity, int32_t* pRowsAdded);
 
 /**
  * @brief comp the tuple with keyBuf, if not equal, new keys will be built in keyBuf, newLen will be stored in keyLen

@@ -460,6 +460,21 @@ void mstDestroySStmTaskToDeployExt(void* param) {
     pExt->deploy.msg.reader.ownsExtSpec = false;
     pExt->ownsExtSpec = false;
   }
+  // Published drafts transfer their payload to the live queue. The deployed flag also marks
+  // a live entry for removal, so it cannot represent ownership by itself.
+  if (pExt->payloadDisowned) {
+    return;
+  }
+
+  if (pExt->deploy.pNotifyTarget != NULL) {
+    mstTrace("release queued stream deploy payload, stream:%" PRId64 ", taskType:%d, deployed:%d",
+             pExt->deploy.task.streamId, pExt->deploy.task.type, pExt->deployed);
+    streamNotifyPersistTargetClear(pExt->deploy.pNotifyTarget);
+    taosMemoryFreeClear(pExt->deploy.pNotifyTarget);
+  }
+
+  // A deployed live entry shares the remaining message payload with the encoded response.
+  // Only the notification target is owned exclusively by the queue at this point.
   if (pExt->deployed) {
     return;
   }

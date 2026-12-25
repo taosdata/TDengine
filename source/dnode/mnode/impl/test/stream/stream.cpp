@@ -25,6 +25,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -67,9 +68,11 @@ extern "C" {
 #include "../../inc/mndSync.h"
 #include "../../inc/mndTrans.h"
 #include "../../inc/mndTxn.h"
+#include "../../inc/mndTxnSeq.h"
 #include "../../inc/mndUser.h"
 #include "../../inc/mndVgroup.h"
 #include "sdb.h"
+#include "tglobal.h"
 #ifdef TD_ENTERPRISE
 #include "../../../../../libs/new-stream/inc/streamInt.h"
 #include "../../../../../libs/new-stream/inc/streamReaderExt.h"
@@ -709,6 +712,7 @@ class MndTransVnodeGoneTest : public ::testing::Test {
     gVgoneAcquireErrno = TSDB_CODE_MND_VGROUP_NOT_EXIST;
     gVgoneVgroupPresent = false;
     stub_.set(mndIsLeader, vgoneIsLeader);
+    stub_.set(mndGetTerm, +[](SMnode *) -> int64_t { return 4; });
     stub_.set(mndAcquireVgroup, vgoneAcquireVgroup);
     stub_.set(mndReleaseVgroup, vgoneReleaseVgroup);
     stub_.set(tmsgSendReq, vgoneSendReq);
@@ -716,6 +720,8 @@ class MndTransVnodeGoneTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    stub_.reset(sdbFetchAll);
+    stub_.reset(mndGetTerm);
     stub_.reset(mndSyncPropose);
     stub_.reset(tmsgSendReq);
     stub_.reset(mndReleaseVgroup);
@@ -728,7 +734,7 @@ class MndTransVnodeGoneTest : public ::testing::Test {
   // One redo action (a commit or rollback message to vgId 7) in a trans of the given kind. The commit trans
   // of a user txn runs GROUP_PARALLEL (one group per vgId), the rollback trans runs plain PARALLEL; both
   // executors must honour the skip, so the tests run each of them.
-  void Build(EOperType oper, tmsg_t msgType, ETrnExec exec = TRN_EXEC_PARALLEL) {
+  void Build(EOperType oper, tmsg_t msgType, ETrnExec exec = TRN_EXEC_PARALLEL, txn_id_t streamTxnId = 0) {
     trans_ = createTestTrans();
     ASSERT_NE(trans_, nullptr);
     trans_->id = 1;
@@ -742,9 +748,37 @@ class MndTransVnodeGoneTest : public ::testing::Test {
     action.stage = TRN_STAGE_REDO_ACTION;
     action.actionType = TRANS_ACTION_MSG;
     action.msgType = msgType;
-    action.contLen = 8;
+    action.contLen = sizeof(SMsgHead);
+    SStreamNotifyObjectReq notify = {};
+    notify.op = STREAM_NOTIFY_OP_DROP;
+    notify.txnId = streamTxnId;
+    notify.dbUid = 900;
+    notify.ctbName = const_cast<char *>("target");
+    notify.stbName = const_cast<char *>("1.notify.target");
+    SVTxnCommitReq commit = {};
+    commit.txnId = 33;
+    commit.term = 1;
+    if (msgType == TDMT_VND_TXN_COMMIT) action.contLen += tSerializeSVTxnCommitReq(nullptr, 0, &commit);
+    if (msgType == TDMT_VND_STREAM_NOTIFY_OBJECT) {
+      int32_t notifyLen = 0, code = 0;
+      tEncodeSize(tEncodeSStreamNotifyObjectReq, &notify, notifyLen, code);
+      ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+      action.contLen += notifyLen;
+    }
     action.pCont = taosMemoryCalloc(1, action.contLen);
     ASSERT_NE(action.pCont, nullptr);
+    if (msgType == TDMT_VND_TXN_COMMIT) {
+      const int32_t bodyLen = action.contLen - sizeof(SMsgHead);
+      void *body = static_cast<char *>(action.pCont) + sizeof(SMsgHead);
+      ASSERT_EQ(bodyLen, tSerializeSVTxnCommitReq(body, bodyLen, &commit));
+    }
+    if (msgType == TDMT_VND_STREAM_NOTIFY_OBJECT) {
+      SEncoder encoder = {};
+      tEncoderInit(&encoder, static_cast<uint8_t *>(action.pCont) + sizeof(SMsgHead),
+                   action.contLen - sizeof(SMsgHead));
+      EXPECT_EQ(TSDB_CODE_SUCCESS, tEncodeSStreamNotifyObjectReq(&encoder, &notify));
+      tEncoderClear(&encoder);
+    }
     ASSERT_NE(taosArrayPush(trans_->redoActions, &action), nullptr);
     if (exec == TRN_EXEC_GROUP_PARALLEL) {
       trans_->redoGroupActions = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_NO_LOCK);
@@ -765,11 +799,81 @@ class MndTransVnodeGoneTest : public ::testing::Test {
 
   STransAction *Action() { return static_cast<STransAction *>(taosArrayGet(trans_->redoActions, 0)); }
 
+  void MarkDropStream(txn_id_t txnId) {
+    trans_->originRpcType = TDMT_MND_DROP_STREAM;
+    auto *marker = static_cast<SMndTxnStreamCreate *>(taosMemoryCalloc(1, sizeof(SMndTxnStreamCreate)));
+    ASSERT_NE(marker, nullptr);
+    marker->txnId = txnId;
+    mndTransSetUserData(trans_, marker, sizeof(*marker));
+  }
+
   SMnode node_ = {};
   STrans *trans_ = nullptr;
   int32_t savedErrno_ = 0;
   Stub stub_;
 };
+
+TEST_F(MndTransVnodeGoneTest, KillCannotSkipImplicitNotificationDrop) {
+  Build(MND_OPER_BEGIN_TXN, TDMT_VND_STREAM_NOTIFY_OBJECT);
+  trans_->originRpcType = TDMT_MND_DROP_STREAM;
+  mndTransSetKillMode(trans_, TRN_KILL_MODE_SKIP);
+  STransAction commit = {};
+  commit.msgType = TDMT_VND_TXN_COMMIT;
+  ASSERT_EQ(mndTransAppendCommitAction(trans_, &commit), TSDB_CODE_SUCCESS);
+
+  const bool savedForceKill = tsForceKillTrans;
+  tsForceKillTrans = false;
+  EXPECT_EQ(mndKillTrans(&node_, trans_), TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED);
+  tsForceKillTrans = true;
+  EXPECT_EQ(mndKillTrans(&node_, trans_), TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED);
+  tsForceKillTrans = savedForceKill;
+
+  EXPECT_EQ(trans_->stage, TRN_STAGE_REDO_ACTION);
+  EXPECT_FALSE(Action()->msgSent);
+  EXPECT_FALSE(Action()->msgReceived);
+  EXPECT_EQ(gVgoneSendCalls, 0);
+  EXPECT_EQ(gVgoneSyncCalls, 0);
+}
+
+TEST_F(MndTransVnodeGoneTest, NotificationCommitRefreshesTermOnlyInSentMessage) {
+  Build(MND_OPER_BEGIN_TXN, TDMT_VND_STREAM_NOTIFY_OBJECT);
+  trans_->originRpcType = TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
+  trans_->stage = TRN_STAGE_POST_COMMIT_ACTION;
+
+  SVTxnCommitReq durable = {};
+  durable.txnId = 33;
+  durable.term = 1;
+  int32_t bodyLen = tSerializeSVTxnCommitReq(nullptr, 0, &durable);
+  ASSERT_GT(bodyLen, 0);
+  STransAction commit = {};
+  commit.msgType = TDMT_VND_TXN_COMMIT;
+  commit.groupId = 7;
+  commit.contLen = sizeof(SMsgHead) + bodyLen;
+  commit.pCont = taosMemoryCalloc(1, commit.contLen);
+  ASSERT_NE(commit.pCont, nullptr);
+  auto *body = static_cast<char *>(commit.pCont) + sizeof(SMsgHead);
+  ASSERT_EQ(tSerializeSVTxnCommitReq(body, bodyLen, &durable), bodyLen);
+  ASSERT_EQ(mndTransAppendCommitAction(trans_, &commit), TSDB_CODE_SUCCESS);
+
+  auto captureCommit = +[](const SEpSet *pEpSet, SRpcMsg *pMsg) -> int32_t {
+    EXPECT_EQ(pMsg->msgType, TDMT_VND_TXN_COMMIT);
+    auto *content = static_cast<char *>(pMsg->pCont) + sizeof(SMsgHead);
+    SVTxnCommitReq sent = {};
+    EXPECT_EQ(tDeserializeSVTxnCommitReq(content, pMsg->contLen - sizeof(SMsgHead), &sent), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(sent.txnId, 33);
+    EXPECT_EQ(sent.term, 4);
+    return vgoneSendReq(pEpSet, pMsg);
+  };
+  stub_.reset(tmsgSendReq);
+  stub_.set(tmsgSendReq, captureCommit);
+  stub_.set(mndGetTerm, +[](SMnode *) -> int64_t { return 4; });
+  mndTransExecute(&node_, trans_, false);
+  stub_.reset(mndGetTerm);
+
+  EXPECT_EQ(gVgoneSendCalls, 1);
+  EXPECT_EQ(tDeserializeSVTxnCommitReq(body, bodyLen, &durable), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(durable.term, 1);
+}
 
 // The case this exists for: user COMMIT, participant vgroup gone from the SDB -> done, nothing is sent.
 TEST_F(MndTransVnodeGoneTest, UserCommitSkipsVgroupGoneFromSdb) {
@@ -797,6 +901,14 @@ TEST_F(MndTransVnodeGoneTest, UserCommitSkipsVgroupGoneFromSdbGroupParallel) {
 TEST_F(MndTransVnodeGoneTest, VgroupStillInSdbIsSentGroupParallel) {
   Build(MND_OPER_COMMIT_TXN, TDMT_VND_TXN_COMMIT, TRN_EXEC_GROUP_PARALLEL);
   gVgoneVgroupPresent = true;
+  stub_.set(tmsgSendReq, +[](const SEpSet *epSet, SRpcMsg *msg) -> int32_t {
+    SVTxnCommitReq sent = {};
+    EXPECT_EQ(TSDB_CODE_SUCCESS, tDeserializeSVTxnCommitReq(static_cast<char *>(msg->pCont) + sizeof(SMsgHead),
+                                                          msg->contLen - sizeof(SMsgHead), &sent));
+    EXPECT_EQ(33, sent.txnId);
+    EXPECT_EQ(4, sent.term);
+    return vgoneSendReq(epSet, msg);
+  });
   mndTransExecute(&node_, trans_, false);
   EXPECT_EQ(gVgoneSendCalls, 1);
   EXPECT_EQ(Action()->msgReceived, 0);
@@ -818,6 +930,104 @@ TEST_F(MndTransVnodeGoneTest, VgroupBeingDroppedCountsAsGone) {
   mndTransExecute(&node_, trans_, false);
   EXPECT_EQ(gVgoneSendCalls, 0);
   EXPECT_EQ(Action()->errCode, 0);
+}
+
+TEST_F(MndTransVnodeGoneTest, DropDatabaseSkipsGoneNotificationVgroup) {
+  Build(MND_OPER_DROP_DB, TDMT_VND_STREAM_NOTIFY_OBJECT, TRN_EXEC_SERIAL);
+  trans_->originRpcType = TDMT_MND_DROP_DB;
+  stub_.set(sdbFetchAll, +[](SSdb *, ESdbType, void *, void **row, ESdbStatus *, bool) -> void * {
+    *row = nullptr;
+    return nullptr;
+  });
+  mndTransExecute(&node_, trans_, false);
+  EXPECT_EQ(gVgoneSendCalls, 0);
+  EXPECT_EQ(Action()->msgReceived, 1);
+  EXPECT_EQ(Action()->errCode, 0);
+  EXPECT_GE(gVgoneSyncCalls, 1);
+}
+
+TEST_F(MndTransVnodeGoneTest, DropStreamMarkerCompletesWhenNotificationDatabaseDisappears) {
+  const txn_id_t txnId = 123;
+  Build(MND_OPER_BEGIN_TXN, TDMT_VND_STREAM_NOTIFY_OBJECT, TRN_EXEC_PARALLEL, txnId);
+  MarkDropStream(txnId);
+  stub_.set(sdbFetchAll, +[](SSdb *, ESdbType type, void *, void **row, ESdbStatus *, bool) -> void * {
+    EXPECT_EQ(SDB_DB, type);
+    *row = nullptr;
+    return nullptr;
+  });
+
+  gVgoneVgroupPresent = true;
+  mndTransExecute(&node_, trans_, false);
+  ASSERT_EQ(gVgoneSendCalls, 1);
+  Action()->msgReceived = 1;
+  Action()->errCode = TSDB_CODE_VND_INVALID_VGROUP_ID;
+  gVgoneVgroupPresent = false;
+  mndTransExecute(&node_, trans_, false);
+  mndTransExecute(&node_, trans_, false);
+
+  EXPECT_EQ(gVgoneSendCalls, 1);
+  EXPECT_EQ(Action()->msgReceived, 1);
+  EXPECT_EQ(Action()->errCode, 0);
+  EXPECT_EQ(trans_->stage, TRN_STAGE_COMMIT);
+}
+
+TEST_F(MndTransVnodeGoneTest, DropDatabaseReroutesNotificationCleanupToOriginalDatabase) {
+  Build(MND_OPER_DROP_DB, TDMT_VND_STREAM_NOTIFY_OBJECT, TRN_EXEC_SERIAL);
+  trans_->originRpcType = TDMT_MND_DROP_DB;
+  stub_.set(sdbFetchAll, +[](SSdb *, ESdbType type, void *, void **row, ESdbStatus *status, bool) -> void * {
+    EXPECT_EQ(SDB_DB, type);
+    static SDbObj db = {};
+    db.uid = 900;
+    tstrncpy(db.name, "1.notify", sizeof(db.name));
+    *row = &db;
+    *status = SDB_STATUS_READY;
+    return &db;
+  });
+  stub_.set(sdbCancelFetch, +[](SSdb *, void *) {});
+  stub_.set(mndReleaseDb, +[](SMnode *, SDbObj *) {});
+  stub_.set(mstBuildDBVgroupsMap, +[](SMnode *, SSHashObj **) -> int32_t { return TSDB_CODE_SUCCESS; });
+  stub_.set(mstGetTableVgId, +[](SSHashObj *, char *dbName, char *tableName, int32_t *id) -> int32_t {
+    EXPECT_STREQ("1.notify", dbName);
+    EXPECT_STREQ("target", tableName);
+    *id = 8;
+    return TSDB_CODE_SUCCESS;
+  });
+  stub_.set(mndAcquireVgroup, +[](SMnode *node, int32_t vgId) -> SVgObj * {
+    if (vgId == 7) return vgoneAcquireVgroup(node, vgId);
+    EXPECT_EQ(8, vgId);
+    gVgoneVgroup.vgId = 8;
+    gVgoneVgroup.dbUid = 900;
+    return &gVgoneVgroup;
+  });
+  stub_.set(mndGetVgroupEpset, +[](SMnode *, const SVgObj *vg) -> SEpSet {
+    EXPECT_EQ(8, vg->vgId);
+    SEpSet endpoints = {};
+    endpoints.numOfEps = 1;
+    endpoints.eps[0].port = 6040;
+    return endpoints;
+  });
+  stub_.set(tmsgSendReq, +[](const SEpSet *endpoints, SRpcMsg *msg) -> int32_t {
+    EXPECT_EQ(1, endpoints->numOfEps);
+    EXPECT_EQ(6040, endpoints->eps[0].port);
+    EXPECT_EQ(8, ntohl(static_cast<const SMsgHead *>(msg->pCont)->vgId));
+    return vgoneSendReq(endpoints, msg);
+  });
+
+  mndTransExecute(&node_, trans_, false);
+
+  EXPECT_EQ(1, gVgoneSendCalls);
+  EXPECT_EQ(1, Action()->msgSent);
+  EXPECT_EQ(7, Action()->groupId);
+}
+
+TEST_F(MndTransVnodeGoneTest, DropDatabaseSendsToExistingNotificationVgroup) {
+  Build(MND_OPER_DROP_DB, TDMT_VND_STREAM_NOTIFY_OBJECT, TRN_EXEC_SERIAL);
+  trans_->originRpcType = TDMT_MND_DROP_DB;
+  gVgoneVgroupPresent = true;
+  mndTransExecute(&node_, trans_, false);
+  EXPECT_EQ(gVgoneSendCalls, 1);
+  EXPECT_EQ(Action()->msgReceived, 0);
+  EXPECT_EQ(gVgoneSyncCalls, 0);
 }
 
 // The point of keying on the SDB: a vgroup still in the SDB (offline / starting / closed / failed vnode) is
@@ -1043,6 +1253,321 @@ TEST_F(MndTxnPendingStreamCreateTest, RoundTripPreservesBlockersWithoutRuntimeSh
   EXPECT_EQ(mndTxnCheckStreamConflict(&node_, "1.db.other_stream", txnId_), TSDB_CODE_SUCCESS);
 }
 
+TEST_F(MndTxnPendingStreamCreateTest, RestoredNotifyCreateProtectsEveryDatabase) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> pending(createTestTrans(), mndTransDrop);
+  ASSERT_NE(pending, nullptr);
+  pending->id = 7;
+  pending->stage = TRN_STAGE_REDO_ACTION;
+  pending->conflict = TRN_CONFLICT_DB_INSIDE;
+  pending->originRpcType = TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
+  mndTransSetDbName(pending.get(), "1.stream_db", nullptr);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(pending.get(), "1.stream_db"));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(pending.get(), "1.notify_db"));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(pending.get(), "1.NOTIFY_DB"));
+  ASSERT_EQ(2, taosArrayGetSize(pending->pConflictDbs));
+  mndTransSetDbName(pending.get(), "1.output_db", nullptr);
+  ASSERT_TRUE(WriteRaw(mndTransEncode(pending.get()), SDB_STATUS_READY));
+
+  STrans drop = {};
+  drop.id = 8;
+  drop.conflict = TRN_CONFLICT_DB;
+  for (const char *dbName : {"1.stream_db", "1.notify_db", "1.output_db"}) {
+    mndTransSetDbName(&drop, dbName, nullptr);
+    EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, mndTransCheckConflict(&node_, &drop)) << dbName;
+  }
+  mndTransSetDbName(&drop, "1.unrelated_db", nullptr);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, mndTransCheckConflict(&node_, &drop));
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredConflictDbListSupportsMoreThanTwoAdditionalDatabases) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> pending(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, pending);
+  pending->id = 7;
+  pending->stage = TRN_STAGE_REDO_ACTION;
+  pending->conflict = TRN_CONFLICT_DB_INSIDE;
+  const char *dbNames[] = {"1.db_a", "1.db_b", "1.db_c"};
+  for (const char *dbName : dbNames) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(pending.get(), dbName));
+  }
+  ASSERT_TRUE(WriteRaw(mndTransEncode(pending.get()), SDB_STATUS_READY));
+
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> drop(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, drop);
+  drop->id = 8;
+  drop->conflict = TRN_CONFLICT_DB;
+  for (const char *dbName : dbNames) {
+    mndTransSetDbName(drop.get(), dbName, nullptr);
+    EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, mndTransCheckConflict(&node_, drop.get())) << dbName;
+  }
+  mndTransSetDbName(drop.get(), "1.unrelated_db", nullptr);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, mndTransCheckConflict(&node_, drop.get()));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAddConflictDb(drop.get(), "1.DB_C"));
+  EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, mndTransCheckConflict(&node_, drop.get()));
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredLegacyNotifyCreateImportsBothDatabaseSlots) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> pending(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, pending);
+  pending->id = 7;
+  pending->stage = TRN_STAGE_REDO_ACTION;
+  pending->conflict = TRN_CONFLICT_DB_INSIDE;
+  pending->originRpcType = TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
+  mndTransSetDbName(pending.get(), "1.output_db", nullptr);
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(pending.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  const char legacyDbs[2][TSDB_DB_FNAME_LEN] = {"1.notify_db", "1.stream_db"};
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 4, base->dataLen + sizeof(legacyDbs)), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, base->dataLen));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            sdbSetRawBinary(legacy.get(), base->dataLen, legacyDbs[0], sizeof(legacyDbs)));
+  ASSERT_TRUE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+
+  STrans drop = {};
+  drop.id = 8;
+  drop.conflict = TRN_CONFLICT_DB;
+  for (const auto &dbname : legacyDbs) {
+    mndTransSetDbName(&drop, dbname, nullptr);
+    EXPECT_EQ(TSDB_CODE_MND_TRANS_CONFLICT, mndTransCheckConflict(&node_, &drop)) << dbname;
+  }
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredVersion2TransactionAcceptsLegacyReserve) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+  trans->ableToBeKilled = 1;
+  trans->killMode = TRN_KILL_MODE_INTERUPT;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  ASSERT_EQ(4, base->sver);
+  constexpr int32_t version4Reserve = 35;
+  constexpr int32_t version4Suffix = 3 * sizeof(int32_t) + version4Reserve;
+  const int32_t prefixLen = base->dataLen - version4Suffix;
+  ASSERT_GT(prefixLen, 0);
+  constexpr int32_t version2Reserve = 42;
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 2, prefixLen + version2Reserve), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, prefixLen));
+  ASSERT_TRUE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+  STrans *restored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, restored);
+  EXPECT_EQ(trans->killMode, restored->killMode);
+  EXPECT_EQ(trans->ableToBeKilled, restored->ableToBeKilled);
+  EXPECT_EQ(0, restored->groupParallelNum);
+  EXPECT_EQ(0, taosArrayGetSize(restored->pConflictDbs));
+  mndReleaseTrans(&node_, restored);
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredVersion1TransactionAcceptsLegacyReserve) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  ASSERT_EQ(4, base->sver);
+  // 3.3.0-3.3.5 v1 records: no prepare action count, no ableToBeKilled/killMode, 44-byte reserve.
+  constexpr int32_t headerLen = sizeof(int32_t) + 6 * sizeof(int8_t) + sizeof(int16_t) + sizeof(int64_t) +
+                                2 * TSDB_TABLE_FNAME_LEN + sizeof(int32_t);
+  constexpr int32_t v1BodyLen =
+      3 * sizeof(int32_t) + 3 * sizeof(int32_t) + TSDB_TRANS_OPER_LEN + sizeof(int32_t);
+  constexpr int32_t version1Reserve = 44;
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 1, headerLen + v1BodyLen + version1Reserve), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, headerLen));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), headerLen,
+                                               base->pData + headerLen + sizeof(int32_t), v1BodyLen));
+  ASSERT_TRUE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+  STrans *restored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, restored);
+  EXPECT_EQ(0, restored->ableToBeKilled);
+  EXPECT_EQ(0, restored->killMode);
+  EXPECT_EQ(0, restored->groupParallelNum);
+  EXPECT_EQ(0, taosArrayGetSize(restored->pConflictDbs));
+  mndReleaseTrans(&node_, restored);
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredPreArbGroupVersion1TransactionAcceptsLegacyReserve) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  ASSERT_EQ(4, base->sver);
+  // 3.0-3.3.0 and 3.2 v1 records: no arbGroupNum either, 48-byte reserve.
+  constexpr int32_t headerLen = sizeof(int32_t) + 6 * sizeof(int8_t) + sizeof(int16_t) + sizeof(int64_t) +
+                                2 * TSDB_TABLE_FNAME_LEN + sizeof(int32_t);
+  constexpr int32_t v1BodyLen = 3 * sizeof(int32_t) + 3 * sizeof(int32_t) + TSDB_TRANS_OPER_LEN;
+  constexpr int32_t legacyReserve = 48;
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 1, headerLen + v1BodyLen + legacyReserve), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, headerLen));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), headerLen,
+                                               base->pData + headerLen + sizeof(int32_t), v1BodyLen));
+  ASSERT_TRUE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+  STrans *restored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, restored);
+  EXPECT_EQ(0, restored->ableToBeKilled);
+  EXPECT_EQ(0, restored->killMode);
+  EXPECT_EQ(0, restored->groupParallelNum);
+  EXPECT_EQ(0, taosArrayGetSize(restored->pConflictDbs));
+  mndReleaseTrans(&node_, restored);
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RejectsNonZeroLegacyTransactionPadding) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> base(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, base);
+  ASSERT_EQ(4, base->sver);
+  constexpr int32_t version4Reserve = 35;
+  constexpr int32_t version4Suffix = 3 * sizeof(int32_t) + version4Reserve;
+  const int32_t prefixLen = base->dataLen - version4Suffix;
+  ASSERT_GT(prefixLen, 0);
+  constexpr int32_t version2Reserve = 42;
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> legacy(
+      sdbAllocRaw(SDB_TRANS, 2, prefixLen + version2Reserve), sdbFreeRaw);
+  ASSERT_NE(nullptr, legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawBinary(legacy.get(), 0, base->pData, prefixLen));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawInt8(legacy.get(), legacy->dataLen - 1, 1));
+  EXPECT_FALSE(WriteRaw(legacy.release(), SDB_STATUS_READY));
+  EXPECT_EQ(nullptr, mndAcquireTrans(&node_, trans->id));
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredVersion4TransactionWithoutConflictDbTail) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_REDO_ACTION;
+  trans->groupParallelNum = 3;
+  trans->reloadRollbackAt = 42;
+
+  std::unique_ptr<SSdbRaw, decltype(&sdbFreeRaw)> raw(mndTransEncode(trans.get()), sdbFreeRaw);
+  ASSERT_NE(nullptr, raw);
+  ASSERT_EQ(4, raw->sver);
+  ASSERT_TRUE(WriteRaw(raw.release(), SDB_STATUS_READY));
+  STrans *restored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, restored);
+  EXPECT_EQ(trans->groupParallelNum, restored->groupParallelNum);
+  EXPECT_EQ(trans->reloadRollbackAt, restored->reloadRollbackAt);
+  EXPECT_EQ(0, taosArrayGetSize(restored->pConflictDbs));
+  mndReleaseTrans(&node_, restored);
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, RestoredNotifyDropProtectsDatabasesWithoutVnodeParticipants) {
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> pending(createTestTrans(), mndTransDrop);
+  ASSERT_NE(pending, nullptr);
+  pending->id = 7;
+  pending->stage = TRN_STAGE_REDO_ACTION;
+  pending->conflict = TRN_CONFLICT_DB_INSIDE;
+  pending->originRpcType = TDMT_MND_DROP_STREAM;
+  pending->stopFunc = TRANS_STOP_FUNC_STREAM_DROP_BATCH;
+  auto *names = static_cast<char (*)[TSDB_DB_FNAME_LEN]>(taosMemoryCalloc(2, TSDB_DB_FNAME_LEN));
+  ASSERT_NE(names, nullptr);
+  tstrncpy(names[0], "1.source_db", sizeof(names[0]));
+  tstrncpy(names[1], "1.notify_db", sizeof(names[1]));
+  mndTransSetUserData(pending.get(), names, 2 * TSDB_DB_FNAME_LEN);
+  ASSERT_TRUE(WriteRaw(mndTransEncode(pending.get()), SDB_STATUS_READY));
+
+  STrans drop = {};
+  drop.id = 8;
+  drop.conflict = TRN_CONFLICT_DB;
+  for (const char *dbName : {"1.source_db", "1.notify_db"}) {
+    mndTransSetDbName(&drop, dbName, nullptr);
+    EXPECT_EQ(mndTransCheckConflict(&node_, &drop), TSDB_CODE_MND_TRANS_CONFLICT) << dbName;
+  }
+  mndTransSetDbName(&drop, "1.unrelated_db", nullptr);
+  EXPECT_EQ(mndTransCheckConflict(&node_, &drop), TSDB_CODE_SUCCESS);
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, FinishRetriesFailedLocalCatalogCommit) {
+  ASSERT_TRUE(WriteUserTxn());
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_COMMIT;
+
+  STxnObj txn = {};
+  txn.id = txnId_;
+  SSdbRaw *catalogDrop = node_.pSdb->encodeFps[SDB_TXN](&txn);
+  ASSERT_NE(nullptr, catalogDrop);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawStatus(catalogDrop, SDB_STATUS_DROPPED));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAppendCommitlog(trans.get(), catalogDrop));
+  STransAction cleanup = {};
+  cleanup.msgType = TDMT_VND_STREAM_NOTIFY_OBJECT;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAppendCommitAction(trans.get(), &cleanup));
+  ASSERT_TRUE(WriteRaw(mndTransEncode(trans.get()), SDB_STATUS_READY));
+
+  trans->stage = TRN_STAGE_PRE_FINISH;
+  SdbDecodeFp decodeTxn = node_.pSdb->decodeFps[SDB_TXN];
+  node_.pSdb->decodeFps[SDB_TXN] = +[](SSdbRaw *) -> SSdbRow * {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  };
+  const bool finishedOnFailure = WriteRaw(mndTransEncode(trans.get()), SDB_STATUS_READY);
+  node_.pSdb->decodeFps[SDB_TXN] = decodeTxn;
+
+  EXPECT_FALSE(finishedOnFailure);
+  STrans *stored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, stored);
+  EXPECT_EQ(TRN_STAGE_COMMIT_ACTION, stored->stage);
+  mndReleaseTrans(&node_, stored);
+  ExpectRecoveryState(false);
+
+  ASSERT_TRUE(WriteRaw(mndTransEncode(trans.get()), SDB_STATUS_READY));
+  stored = mndAcquireTrans(&node_, trans->id);
+  ASSERT_NE(nullptr, stored);
+  EXPECT_EQ(TRN_STAGE_FINISH, stored->stage);
+  mndReleaseTrans(&node_, stored);
+  auto *remaining = static_cast<STxnObj *>(sdbAcquire(node_.pSdb, SDB_TXN, &txnId_));
+  EXPECT_EQ(nullptr, remaining);
+  if (remaining != nullptr) sdbRelease(node_.pSdb, remaining);
+}
+
+TEST_F(MndTxnPendingStreamCreateTest, NotifyCatalogWaitsForVnodeCommit) {
+  ASSERT_TRUE(WriteUserTxn());
+  std::unique_ptr<STrans, decltype(&mndTransDrop)> trans(createTestTrans(), mndTransDrop);
+  ASSERT_NE(nullptr, trans);
+  trans->id = 7;
+  trans->stage = TRN_STAGE_COMMIT;
+  trans->originRpcType = TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
+
+  STxnObj txn = {};
+  txn.id = txnId_;
+  SSdbRaw *catalogDrop = node_.pSdb->encodeFps[SDB_TXN](&txn);
+  ASSERT_NE(nullptr, catalogDrop);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbSetRawStatus(catalogDrop, SDB_STATUS_DROPPED));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAppendCommitlog(trans.get(), catalogDrop));
+  STransAction commit = {};
+  commit.msgType = TDMT_VND_TXN_COMMIT;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndTransAppendCommitAction(trans.get(), &commit));
+  ASSERT_TRUE(WriteRaw(mndTransEncode(trans.get()), SDB_STATUS_READY));
+
+  trans->stage = TRN_STAGE_PRE_FINISH;
+  EXPECT_FALSE(WriteRaw(mndTransEncode(trans.get()), SDB_STATUS_READY));
+  ExpectRecoveryState(false);
+
+  trans->postCommitDone = true;
+  ASSERT_TRUE(WriteRaw(mndTransEncode(trans.get()), SDB_STATUS_READY));
+  auto *remaining = static_cast<STxnObj *>(sdbAcquire(node_.pSdb, SDB_TXN, &txnId_));
+  EXPECT_EQ(nullptr, remaining);
+  if (remaining != nullptr) sdbRelease(node_.pSdb, remaining);
+}
+
 TEST_F(MndTxnPendingStreamCreateTest, IgnoresOtherRpcTypesAndClearsBlockersWhenPendingIsDeleted) {
   ASSERT_TRUE(WritePending(TDMT_MND_CREATE_STB));
   EXPECT_EQ(mndTxnCheckPendingStreamCreate(&node_, txnId_), TSDB_CODE_SUCCESS);
@@ -1068,6 +1593,387 @@ TEST_F(MndTxnPendingStreamCreateTest, RestoreDefersShadowRebuildUntilPendingIsDe
   ASSERT_EQ(sdbAfterRestored(node_.pSdb), TSDB_CODE_SUCCESS);
   ExpectRecoveryState(false);
   EXPECT_EQ(mndTxnCheckPendingStreamCreate(&node_, txnId_), TSDB_CODE_SUCCESS);
+}
+
+// The notify-persisting create marker must raise exactly the same barriers as the legacy create
+// marker - peers cannot take the name, the txn cannot COMMIT or ROLLBACK, and a leader restore
+// must not rebuild shadow ops before the marker is deleted - while the trans keeps the origin
+// the client actually sent, because the response is keyed off it.
+TEST_F(MndTxnPendingStreamCreateTest, NotifyPersistMarkerRaisesSameBarriers) {
+  ASSERT_TRUE(WriteUserTxn());
+  ASSERT_TRUE(WritePending(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST));
+
+  STrans *stored = mndAcquireTrans(&node_, 7);
+  ASSERT_NE(stored, nullptr);
+  EXPECT_EQ(stored->originRpcType, TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST);
+  EXPECT_EQ(stored->userDataLen, sizeof(SMndTxnStreamCreate));
+  EXPECT_NE(stored->userData, nullptr);
+  mndReleaseTrans(&node_, stored);
+
+  EXPECT_EQ(mndTxnCheckPendingStreamCreate(&node_, txnId_), TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_EQ(mndTxnCheckPendingStreamCreate(&node_, txnId_ + 1), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(mndTxnCheckStreamConflict(&node_, name_, txnId_ + 1), TSDB_CODE_TXN_RESOURCE_BUSY);
+  EXPECT_EQ(mndTxnCheckStreamConflict(&node_, "1.db.other_stream", txnId_ + 1), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(sdbAfterRestored(node_.pSdb), TSDB_CODE_SUCCESS);
+  ExpectRecoveryState(true);
+
+  ASSERT_TRUE(WritePending(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, SDB_STATUS_DROPPED));
+  ASSERT_EQ(sdbAfterRestored(node_.pSdb), TSDB_CODE_SUCCESS);
+  ExpectRecoveryState(false);
+  EXPECT_EQ(mndTxnCheckPendingStreamCreate(&node_, txnId_), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(mndTxnCheckStreamConflict(&node_, name_, txnId_ + 1), TSDB_CODE_SUCCESS);
+}
+
+// The record an implicit notification operation leaves in SDB is the only thing recovery has: it
+// must round-trip every target, and a record from an unknown format must fail instead of being
+// driven as if its phases meant what this build thinks they mean.
+TEST_F(MndTxnPendingStreamCreateTest, NotifyOpRecordRoundTripsTargetsAndRejectsUnknownVersion) {
+  SStreamNotifyTxnOp op = {0};
+  op.version = STREAM_NOTIFY_OP_VERSION;
+  op.op = STREAM_NOTIFY_OPK_DROP_DATABASE;
+  op.phase = STREAM_NOTIFY_PHASE_PREPARING;
+  op.txnId = 1LL << 33;
+  op.dbUid = 700;
+  tstrncpy(op.dbFName, "0.dropped_db", sizeof(op.dbFName));
+  op.numOfTargets = 2;
+  SStreamNotifyOpTarget targets[2] = {0};
+  targets[0].streamId = 42;
+  tstrncpy(targets[0].streamName, "0.dropped_db.s1", sizeof(targets[0].streamName));
+  tstrncpy(targets[0].notifyDbFName, "0.notify_db", sizeof(targets[0].notifyDbFName));
+  targets[0].notifyDbUid = 800;
+  targets[0].notifyCtbUid = 0xaabbccddULL;
+  targets[0].notifyVgId = 10;
+  targets[1].streamId = 43;
+  tstrncpy(targets[1].streamName, "0.dropped_db.s2", sizeof(targets[1].streamName));
+  tstrncpy(targets[1].notifyDbFName, "0.notify_db", sizeof(targets[1].notifyDbFName));
+  targets[1].notifyDbUid = 800;
+  targets[1].notifyCtbUid = 0xeeff0011ULL;
+  targets[1].notifyVgId = 11;
+  op.pTargets = targets;
+
+  SEncoder encoder = {0};
+  tEncoderInit(&encoder, NULL, 0);
+  ASSERT_EQ(0, tEncodeSStreamNotifyTxnOp(&encoder, &op));
+  int32_t bufLen = encoder.pos;
+  ASSERT_GT(bufLen, 0);
+  tEncoderClear(&encoder);
+
+  uint8_t* buf = static_cast<uint8_t*>(taosMemoryCalloc(1, bufLen));
+  ASSERT_NE(nullptr, buf);
+  tEncoderInit(&encoder, buf, bufLen);
+  ASSERT_EQ(0, tEncodeSStreamNotifyTxnOp(&encoder, &op));
+  tEndEncode(&encoder);
+  tEncoderClear(&encoder);
+
+  SStreamNotifyTxnOp decoded = {0};
+  SDecoder decoder = {0};
+  tDecoderInit(&decoder, buf, bufLen);
+  ASSERT_EQ(0, tDecodeSStreamNotifyTxnOp(&decoder, &decoded));
+  tDecoderClear(&decoder);
+
+  EXPECT_EQ(STREAM_NOTIFY_OP_VERSION, decoded.version);
+  EXPECT_EQ(STREAM_NOTIFY_OPK_DROP_DATABASE, decoded.op);
+  EXPECT_EQ(STREAM_NOTIFY_PHASE_PREPARING, decoded.phase);
+  EXPECT_EQ(1LL << 33, decoded.txnId);
+  EXPECT_EQ(700, decoded.dbUid);
+  EXPECT_STREQ("0.dropped_db", decoded.dbFName);
+  ASSERT_EQ(2, decoded.numOfTargets);
+  EXPECT_EQ(42, decoded.pTargets[0].streamId);
+  EXPECT_STREQ("0.dropped_db.s1", decoded.pTargets[0].streamName);
+  EXPECT_STREQ("0.notify_db", decoded.pTargets[0].notifyDbFName);
+  EXPECT_EQ(800, decoded.pTargets[0].notifyDbUid);
+  EXPECT_EQ(0xaabbccddULL, decoded.pTargets[0].notifyCtbUid);
+  EXPECT_EQ(10, decoded.pTargets[0].notifyVgId);
+  EXPECT_EQ(43, decoded.pTargets[1].streamId);
+  EXPECT_EQ(0xeeff0011ULL, decoded.pTargets[1].notifyCtbUid);
+  EXPECT_EQ(11, decoded.pTargets[1].notifyVgId);
+  tDestroySStreamNotifyTxnOp(&decoded);
+
+  // A record written by a newer format must not be continued by this build.
+  SStreamNotifyTxnOp future = {0};
+  future.version = STREAM_NOTIFY_OP_VERSION + 1;
+  future.op = STREAM_NOTIFY_OPK_DROP;
+  future.phase = STREAM_NOTIFY_PHASE_PREPARING;
+  future.txnId = 5;
+  tEncoderInit(&encoder, NULL, 0);
+  ASSERT_EQ(0, tEncodeSStreamNotifyTxnOp(&encoder, &future));
+  int32_t futureLen = encoder.pos;
+  tEncoderClear(&encoder);
+  uint8_t* futureBuf = static_cast<uint8_t*>(taosMemoryCalloc(1, futureLen));
+  ASSERT_NE(nullptr, futureBuf);
+  tEncoderInit(&encoder, futureBuf, futureLen);
+  ASSERT_EQ(0, tEncodeSStreamNotifyTxnOp(&encoder, &future));
+  tEndEncode(&encoder);
+  tEncoderClear(&encoder);
+
+  SStreamNotifyTxnOp readBack = {0};
+  tDecoderInit(&decoder, futureBuf, futureLen);
+  EXPECT_NE(0, tDecodeSStreamNotifyTxnOp(&decoder, &readBack));
+  tDecoderClear(&decoder);
+  tDestroySStreamNotifyTxnOp(&readBack);
+
+  taosMemoryFree(buf);
+  taosMemoryFree(futureBuf);
+}
+
+// Abort is only reachable before the decision. After it, the operation can only move forward, so a
+// replayed or resurrected step can never turn a decided drop back into "the database is kept while
+// the external notification tables are already gone".
+TEST_F(MndTxnPendingStreamCreateTest, NotifyOpPhaseMachineIsForwardOnlyAfterDecision) {
+  EXPECT_TRUE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_PREPARING, STREAM_NOTIFY_PHASE_COMMIT_DECIDED));
+  EXPECT_TRUE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_PREPARING, STREAM_NOTIFY_PHASE_ABORTING));
+  EXPECT_TRUE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_ABORTING, STREAM_NOTIFY_PHASE_ABORTED));
+  EXPECT_TRUE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_COMMIT_DECIDED, STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED));
+  EXPECT_TRUE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED, STREAM_NOTIFY_PHASE_DB_DROPPING));
+  EXPECT_TRUE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED, STREAM_NOTIFY_PHASE_DONE));
+  EXPECT_TRUE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_DB_DROPPING, STREAM_NOTIFY_PHASE_DONE));
+
+  EXPECT_FALSE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_COMMIT_DECIDED, STREAM_NOTIFY_PHASE_ABORTING));
+  EXPECT_FALSE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_COMMIT_DECIDED, STREAM_NOTIFY_PHASE_ABORTED));
+  EXPECT_FALSE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED, STREAM_NOTIFY_PHASE_ABORTING));
+  EXPECT_FALSE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_DB_DROPPING, STREAM_NOTIFY_PHASE_ABORTING));
+  EXPECT_FALSE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_DONE, STREAM_NOTIFY_PHASE_ABORTING));
+  EXPECT_FALSE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_ABORTED, STREAM_NOTIFY_PHASE_PREPARING));
+  EXPECT_FALSE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_DONE, STREAM_NOTIFY_PHASE_PREPARING));
+  EXPECT_FALSE(mndStreamNotifyOpPhaseAllowed(STREAM_NOTIFY_PHASE_PREPARING, STREAM_NOTIFY_PHASE_DONE));
+
+  SStreamNotifyTxnOp op = {0};
+  op.op = STREAM_NOTIFY_OPK_DROP_DATABASE;
+  op.phase = STREAM_NOTIFY_PHASE_PREPARING;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyOpAdvance(&op, STREAM_NOTIFY_PHASE_COMMIT_DECIDED));
+  EXPECT_EQ(STREAM_NOTIFY_PHASE_COMMIT_DECIDED, op.phase);
+  // A rejected step leaves the persisted phase untouched, so a retry re-reads the same decision.
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, mndStreamNotifyOpAdvance(&op, STREAM_NOTIFY_PHASE_ABORTING));
+  EXPECT_EQ(STREAM_NOTIFY_PHASE_COMMIT_DECIDED, op.phase);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyOpAdvance(&op, STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyOpAdvance(&op, STREAM_NOTIFY_PHASE_DB_DROPPING));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyOpAdvance(&op, STREAM_NOTIFY_PHASE_DONE));
+  EXPECT_EQ(STREAM_NOTIFY_PHASE_DONE, op.phase);
+}
+
+// The deploy target is built from the stream definition, never from client input: mnode fills the
+// four identity fields during create and the deploy must carry exactly those. A task that shipped a
+// freshly derived identity would write into a table the stream does not own.
+TEST_F(MndTxnPendingStreamCreateTest, NotifyDeployTargetComesFromCreateRequestIdentity) {
+  SCMCreateStreamReq create = {0};
+  create.notifyPersist = 1;
+  create.notifyDb = taosStrdup("0.notify_db");
+  ASSERT_NE(nullptr, create.notifyDb);
+  create.notifyDbUid = 800;
+  create.notifyStbSuid = 0x1122334455667788ULL;
+  create.notifyStbSver = 4;
+  create.notifyCtbUid = 0x99aabbccddeeff00ULL;
+  create.notifyVgId = 3;
+  create.streamId = 42;
+
+  SStreamObj stream = {0};
+  tstrncpy(stream.name, "0.notify_db.s1", sizeof(stream.name));
+  stream.pCreate = &create;
+
+  SStreamNotifyPersistTarget* pTarget = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyBuildDeployTarget(&stream, &pTarget));
+  ASSERT_NE(nullptr, pTarget);
+  EXPECT_EQ(1, pTarget->config.enabled);
+  EXPECT_STREQ("0.notify_db", pTarget->config.dbFName);
+  EXPECT_EQ(800, pTarget->dbUid);
+  EXPECT_EQ(0x1122334455667788ULL, pTarget->stbUid);
+  EXPECT_EQ(4, pTarget->schemaVersion);
+  EXPECT_EQ(0x99aabbccddeeff00ULL, pTarget->ctbUid);
+  EXPECT_EQ(3, pTarget->vgId);
+  EXPECT_STREQ("stream_notifications_2a", pTarget->ctbName);
+  ASSERT_NE(nullptr, pTarget->pSchema);
+  ASSERT_EQ(3, pTarget->pSchema->nCols);
+  ASSERT_EQ(4, pTarget->pSchema->version);
+  EXPECT_STREQ("ts", pTarget->pSchema->pSchema[0].name);
+  EXPECT_STREQ("messageId", pTarget->pSchema->pSchema[1].name);
+  EXPECT_EQ(COL_IS_KEY, pTarget->pSchema->pSchema[1].flags & COL_IS_KEY);
+  EXPECT_STREQ("msg", pTarget->pSchema->pSchema[2].name);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetValidate(pTarget, true));
+
+  streamNotifyPersistTargetClear(pTarget);
+  taosMemoryFree(pTarget);
+  pTarget = nullptr;
+
+  // Building twice produces a second, independently valid target after the caller releases the
+  // first, as the deploy queue does after taking ownership.
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyBuildDeployTarget(&stream, &pTarget));
+  streamNotifyPersistTargetClear(pTarget);
+  taosMemoryFree(pTarget);
+  pTarget = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyBuildDeployTarget(&stream, &pTarget));
+  ASSERT_NE(nullptr, pTarget);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetValidate(pTarget, true));
+  streamNotifyPersistTargetClear(pTarget);
+  taosMemoryFree(pTarget);
+  pTarget = nullptr;
+
+  // Feature off: no target at all, and the previous one is released rather than handed back.
+  create.notifyPersist = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyBuildDeployTarget(&stream, &pTarget));
+  EXPECT_EQ(nullptr, pTarget);
+
+  // A half-assigned identity (mnode never finished create) must not become a deploy target.
+  create.notifyPersist = 1;
+  create.notifyCtbUid = 0;
+  EXPECT_NE(TSDB_CODE_SUCCESS, mndStreamNotifyBuildDeployTarget(&stream, &pTarget));
+  EXPECT_EQ(nullptr, pTarget);
+
+  taosMemoryFree(create.notifyDb);
+}
+
+// mnode builds runner deploys into one reused array, so the same slot is built more than once
+// while an earlier build of it already belongs to the deploy queue. Freeing the published target
+// from the build is what tore the heartbeat response frame: the queue kept a pointer to a block
+// the next build had released and handed back to the allocator.
+TEST_F(MndTxnPendingStreamCreateTest, RebuildingADeployTargetLeavesThePublishedOneIntact) {
+  SCMCreateStreamReq create = {0};
+  create.notifyPersist = 1;
+  create.notifyDb = taosStrdup("0.notify_db");
+  ASSERT_NE(nullptr, create.notifyDb);
+  create.notifyDbUid = 800;
+  create.notifyStbSuid = 0x1122334455667788ULL;
+  create.notifyStbSver = 4;
+  create.notifyCtbUid = 0x99aabbccddeeff00ULL;
+  create.notifyVgId = 3;
+  create.streamId = 42;
+
+  SStreamObj stream = {0};
+  tstrncpy(stream.name, "0.notify_db.s1", sizeof(stream.name));
+  stream.pCreate = &create;
+
+  SStreamNotifyPersistTarget *pPublished = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyBuildDeployTarget(&stream, &pPublished));
+  ASSERT_NE(nullptr, pPublished);
+
+  // The same slot, rebuilt: the queue still owns the first target, so it must survive untouched.
+  SStreamNotifyPersistTarget *pRebuilt = pPublished;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyBuildDeployTarget(&stream, &pRebuilt));
+  ASSERT_NE(nullptr, pRebuilt);
+  EXPECT_NE(pPublished, pRebuilt);
+
+  EXPECT_STREQ("0.notify_db", pPublished->config.dbFName);
+  EXPECT_EQ(1, pPublished->config.enabled);
+  EXPECT_EQ(800, pPublished->dbUid);
+  EXPECT_EQ(0x1122334455667788ULL, pPublished->stbUid);
+  EXPECT_EQ(0x99aabbccddeeff00ULL, pPublished->ctbUid);
+  EXPECT_EQ(3, pPublished->vgId);
+  EXPECT_STREQ("stream_notifications_2a", pPublished->ctbName);
+  ASSERT_NE(nullptr, pPublished->pSchema);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetValidate(pPublished, true));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamNotifyPersistTargetValidate(pRebuilt, true));
+
+  streamNotifyPersistTargetClear(pPublished);
+  taosMemoryFree(pPublished);
+  streamNotifyPersistTargetClear(pRebuilt);
+  taosMemoryFree(pRebuilt);
+  taosMemoryFree(create.notifyDb);
+}
+
+TEST(MndStreamNotifyRoutingTest, ResolvesCurrentVgroupAndPreservesInvalidTargetIdentity) {
+  SMnode mnode = {};
+  Stub catalog;
+  catalog.set(mndAcquireDb, +[](SMnode*, const char* name) -> SDbObj* {
+    static SDbObj db = {};
+    if (strcmp(name, "0.missing") == 0) {
+      terrno = TSDB_CODE_MND_DB_NOT_EXIST;
+      return nullptr;
+    }
+    if (strcmp(name, "0.creating") == 0) {
+      terrno = TSDB_CODE_MND_DB_IN_CREATING;
+      return nullptr;
+    }
+    db.uid = strcmp(name, "0.replaced") == 0 ? 901 : 900;
+    db.cfg.hashMethod = 1;
+    return &db;
+  });
+  catalog.set(mndReleaseDb, +[](SMnode*, SDbObj*) {});
+  catalog.set(mndAcquireVgroup, +[](SMnode*, int32_t vgId) -> SVgObj* {
+    EXPECT_EQ(7, vgId);
+    return nullptr;
+  });
+  catalog.set(mndReleaseVgroup, +[](SMnode*, SVgObj*) {});
+  catalog.set(sdbFetch, +[](SSdb*, ESdbType type, void* iter, void** row) -> void* {
+    EXPECT_EQ(SDB_VGROUP, type);
+    EXPECT_EQ(nullptr, iter);
+    static SVgObj group = {};
+    group.dbUid = 900;
+    group.vgId = 9;
+    group.hashEnd = UINT32_MAX;
+    group.replica = 1;
+    group.vnodeGid[0].dnodeId = 3;
+    *row = &group;
+    return &group;
+  });
+  catalog.set(sdbCancelFetchByType, +[](SSdb*, void*, ESdbType type) { EXPECT_EQ(SDB_VGROUP, type); });
+
+  SStreamNotifyPersistTarget target = {};
+  target.config.dbFName = const_cast<char*>("0.notify");
+  target.dbUid = 900;
+  target.ctbUid = 9010;
+  target.vgId = 7;
+  tstrncpy(target.ctbName, "stream_notifications_1", sizeof(target.ctbName));
+  int32_t resolvedVgId = 0;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, msmResolveNotifyDeployVgroup(&mnode, &target, 1, &resolvedVgId));
+  EXPECT_EQ(9, resolvedVgId);
+  for (const char* name : {"0.missing", "0.creating", "0.replaced"}) {
+    target.config.dbFName = const_cast<char*>(name);
+    EXPECT_EQ(TSDB_CODE_SUCCESS, msmResolveNotifyDeployVgroup(&mnode, &target, 1, &resolvedVgId));
+    EXPECT_EQ(7, resolvedVgId);
+    EXPECT_EQ(900, target.dbUid);
+    EXPECT_EQ(9010, target.ctbUid);
+  }
+}
+
+// The marker transaction is what a new leader finds. It must carry the record, advertise the
+// operation's own message type so the pending-operation barriers classify it, and answer "not a
+// notification operation" for any other transaction.
+TEST_F(MndTxnPendingStreamCreateTest, NotifyOpMarkerIsRecoverableFromTrans) {
+  SStreamNotifyTxnOp op = {0};
+  op.version = STREAM_NOTIFY_OP_VERSION;
+  op.op = STREAM_NOTIFY_OPK_DROP_DATABASE;
+  op.phase = STREAM_NOTIFY_PHASE_PREPARING;
+  op.txnId = 1LL << 34;
+  op.dbUid = 700;
+  tstrncpy(op.dbFName, "0.dropped_db", sizeof(op.dbFName));
+  op.numOfTargets = 1;
+  SStreamNotifyOpTarget target = {0};
+  target.streamId = 42;
+  tstrncpy(target.streamName, "0.dropped_db.s1", sizeof(target.streamName));
+  tstrncpy(target.notifyDbFName, "0.notify_db", sizeof(target.notifyDbFName));
+  target.notifyDbUid = 800;
+  target.notifyCtbUid = 0x11223344ULL;
+  target.notifyVgId = 10;
+  op.pTargets = &target;
+
+  STrans* pTrans = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyOpStart(&node_, nullptr, &op, &pTrans));
+  ASSERT_NE(nullptr, pTrans);
+  EXPECT_EQ(TDMT_MND_DROP_DB, pTrans->originRpcType);
+  EXPECT_NE(0, pTrans->userDataLen);
+
+  SStreamNotifyTxnOp recovered = {0};
+  ASSERT_EQ(0, mndStreamNotifyOpFromTrans(pTrans, &recovered));
+  EXPECT_EQ(STREAM_NOTIFY_OPK_DROP_DATABASE, recovered.op);
+  EXPECT_EQ(STREAM_NOTIFY_PHASE_PREPARING, recovered.phase);
+  EXPECT_EQ(1LL << 34, recovered.txnId);
+  EXPECT_EQ(700, recovered.dbUid);
+  EXPECT_STREQ("0.dropped_db", recovered.dbFName);
+  ASSERT_EQ(1, recovered.numOfTargets);
+  EXPECT_EQ(42, recovered.pTargets[0].streamId);
+  EXPECT_STREQ("0.notify_db", recovered.pTargets[0].notifyDbFName);
+  EXPECT_EQ(0x11223344ULL, recovered.pTargets[0].notifyCtbUid);
+  EXPECT_EQ(10, recovered.pTargets[0].notifyVgId);
+  tDestroySStreamNotifyTxnOp(&recovered);
+
+  // A transaction of another kind is not a notification operation record.
+  STrans* pOther = mndTransCreate(&node_, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, nullptr, "unrelated");
+  ASSERT_NE(nullptr, pOther);
+  SStreamNotifyTxnOp notFound = {0};
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, mndStreamNotifyOpFromTrans(pOther, &notFound));
+
+  mndTransDrop(pOther);
+  mndTransDrop(pTrans);
 }
 
 class MndTxnDeferredSchemaTest : public MndTxnPendingStreamCreateTest {
@@ -4110,6 +5016,7 @@ struct LifecycleTransactionHarness {
   bool                                     callbackEntered = false;
   bool                                     releaseCallback = false;
   bool                                     callbackWithoutTransLock = false;
+  bool                                     checkPrepareConflicts = false;
 };
 
 enum ELifecycleObservedEvent {
@@ -4246,7 +5153,16 @@ int32_t allowLifecycleObjectPrivilege(SMnode *, SUserObj *, EPrivType, EPrivObjT
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t captureLifecyclePrepare(SMnode *, STrans *pTrans) {
+int32_t genLifecycleNotifyTxnId(SMnode *, txn_id_t *id) {
+  *id = 33;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t captureLifecyclePrepare(SMnode *pMnode, STrans *pTrans) {
+  if (gLifecycleHarness->checkPrepareConflicts) {
+    int32_t code = mndTransCheckConflict(pMnode, pTrans);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
   CapturedLifecycleTransaction captured;
   captured.conflict = pTrans->conflict;
   captured.dbname = pTrans->dbname;
@@ -4392,7 +5308,7 @@ class StreamLifecycleTransactionTest : public ::testing::Test {
     atomic_store_8(&mStreamMgmt.active, savedActive_);
   }
 
-  bool WriteStream(int64_t streamId, const char *name, int8_t userStopped) {
+  bool WriteStream(int64_t streamId, const char *name, int8_t userStopped, const char *notifyDb = nullptr) {
     SStreamObj stream = BuildMinimalStreamObj();
     if (stream.pCreate == nullptr) return false;
     taosMemoryFreeClear(stream.pCreate->name);
@@ -4400,12 +5316,26 @@ class StreamLifecycleTransactionTest : public ::testing::Test {
     stream.pCreate->name = taosStrdup(name);
     stream.pCreate->outTblName = taosStrdup(kSharedOutputName);
     stream.pCreate->streamId = streamId;
+    if (notifyDb != nullptr) {
+      stream.pCreate->notifyPersist = 1;
+      stream.pCreate->notifyDb = taosStrdup(notifyDb);
+      stream.pCreate->notifyDbUid = 123;
+      stream.pCreate->notifyCtbUid = 456;
+      stream.pCreate->notifyStbSuid = 789;
+      stream.pCreate->notifyStbColVer = 1;
+      stream.pCreate->notifyVgId = 1;
+    }
     stream.userStopped = userStopped;
     tstrncpy(stream.name, name, sizeof(stream.name));
     SSdbRaw *pRaw = mndStreamActionEncode(&stream);
-    bool     ok = pRaw != nullptr && sdbSetRawStatus(pRaw, SDB_STATUS_READY) == TSDB_CODE_SUCCESS &&
-              sdbWrite(pSdb_, pRaw) == TSDB_CODE_SUCCESS;
-    if (pRaw != nullptr && !ok) sdbFreeRaw(pRaw);
+    bool ok = false;
+    if (pRaw != nullptr) {
+      if (sdbSetRawStatus(pRaw, SDB_STATUS_READY) == TSDB_CODE_SUCCESS) {
+        ok = sdbWrite(pSdb_, pRaw) == TSDB_CODE_SUCCESS;
+      } else {
+        sdbFreeRaw(pRaw);
+      }
+    }
     tFreeStreamObj(&stream);
     return ok;
   }
@@ -4511,7 +5441,7 @@ class StreamLifecycleTransactionTest : public ::testing::Test {
       return false;
     }
     std::memcpy(pParam, captured.callbackParam.data(), captured.callbackParam.size());
-    mndTransSetCb(pTrans, static_cast<ETrnFunc>(0), static_cast<ETrnFunc>(9), pParam,
+    mndTransSetCb(pTrans, static_cast<ETrnFunc>(0), static_cast<ETrnFunc>(captured.stopFunc), pParam,
                   static_cast<int32_t>(captured.callbackParam.size()));
     const int32_t transId = pTrans->id;
     SSdbRaw      *pRaw = mndTransEncode(pTrans);
@@ -4914,14 +5844,52 @@ TEST_F(StreamLifecycleTransactionTest, StartChecksActiveStopBeforeNotStoppedEarl
   EXPECT_EQ(SendResume(kStreamAName), TSDB_CODE_MND_TRANS_CONFLICT);
 }
 
-TEST_F(StreamLifecycleTransactionTest, MultiDropKeepsLegacyTransactionPath) {
+TEST_F(StreamLifecycleTransactionTest, MultiDropDefersTaskTeardown) {
   ASSERT_EQ(SendDrop({kStreamAName, kStreamBName}), TSDB_CODE_ACTION_IN_PROGRESS);
   ASSERT_EQ(harness_.transactions.size(), 1U);
   const CapturedLifecycleTransaction &captured = harness_.transactions.front();
   EXPECT_EQ(captured.conflict, TRN_CONFLICT_NOTHING);
-  EXPECT_EQ(captured.stopFunc, 0);
+  EXPECT_EQ(captured.stopFunc, TRANS_STOP_FUNC_STREAM_DROP_BATCH);
   EXPECT_EQ(captured.commitCount, 2);
-  EXPECT_EQ(harness_.runtimeActions.size(), 2U);
+  EXPECT_TRUE(harness_.runtimeActions.empty());
+  EXPECT_EQ(UserDropped(kStreamA), 0);
+  EXPECT_EQ(UserDropped(kStreamB), 0);
+}
+
+TEST_F(StreamLifecycleTransactionTest, FailedMixedDropKeepsPlainStreamRunning) {
+  ASSERT_EQ(mndInitDb(&mnode_), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(WriteStream(kStreamB, kStreamBName, 0, "1.missing_notify"));
+  Stub seqStub;
+  seqStub.set(mndGenTxnId, genLifecycleNotifyTxnId);
+  harness_.prepareCodes.push_back(TSDB_CODE_MND_TRANS_CONFLICT);
+
+  EXPECT_EQ(SendDrop({kStreamAName, kStreamBName}), TSDB_CODE_MND_TRANS_CONFLICT);
+  ASSERT_EQ(harness_.transactions.size(), 1U);
+  EXPECT_TRUE(InvokeRegisteredLifecycleStop(harness_.transactions.front()));
+  EXPECT_TRUE(harness_.runtimeActions.empty());
+  EXPECT_EQ(UserDropped(kStreamA), 0);
+  EXPECT_EQ(UserDropped(kStreamB), 0);
+}
+
+TEST_F(StreamLifecycleTransactionTest, MultiDropAcceptsMissingAndReplacedNotificationDatabases) {
+  ASSERT_EQ(mndInitDb(&mnode_), TSDB_CODE_SUCCESS);
+  SDbObj replacement = {};
+  replacement.uid = 999;
+  tstrncpy(replacement.name, "1.replaced_notify", sizeof(replacement.name));
+  SSdbRaw *raw = mndDbActionEncode(&replacement);
+  ASSERT_NE(raw, nullptr);
+  ASSERT_EQ(sdbSetRawStatus(raw, SDB_STATUS_READY), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(sdbWrite(mnode_.pSdb, raw), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(WriteStream(kStreamA, kStreamAName, 0, "1.missing_notify"));
+  ASSERT_TRUE(WriteStream(kStreamB, kStreamBName, 0, replacement.name));
+
+  Stub seqStub;
+  seqStub.set(mndGenTxnId, genLifecycleNotifyTxnId);
+  harness_.checkPrepareConflicts = true;
+  EXPECT_EQ(SendDrop({kStreamAName, kStreamBName}), TSDB_CODE_ACTION_IN_PROGRESS);
+  ASSERT_EQ(harness_.transactions.size(), 1U);
+  EXPECT_EQ(harness_.transactions.front().commitCount, 2);
+  EXPECT_EQ(harness_.transactions.front().stopFunc, TRANS_STOP_FUNC_STREAM_DROP_BATCH);
 }
 
 TEST_F(MndStreamRecalcPersistenceTest, AcceptedRecordIsHiddenBeforeCommit) {
@@ -8070,6 +9038,8 @@ void ignoreRecoveryStreamRelease(SMnode *, SStreamObj *) {}
 
 int32_t returnRecoverySnodeId(SMnode *, SStreamObj *, bool) { return 1; }
 
+extern "C" void msmCleanDeployedVgTasks(SArray *pVgLeaders, SArray *deferredNotifyTargets);
+
 class MndStreamRecalcRecoveryTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -8335,6 +9305,48 @@ constexpr int64_t MndStreamRecalcRecoveryTest::kStreamA;
 constexpr int64_t MndStreamRecalcRecoveryTest::kStreamB;
 constexpr int64_t MndStreamRecalcRecoveryTest::kRecalcId;
 constexpr int64_t MndStreamRecalcRecoveryTest::kRequestTimeMs;
+
+TEST_F(MndStreamRecalcRecoveryTest, CleanupDefersNotifyTargetsWhenVgQueueIsFullyClaimed) {
+  int32_t                 vgId = 7;
+  SStmVgTasksToDeploy     queue = {};
+  queue.taskList = taosArrayInit(1, sizeof(SStmTaskToDeployExt));
+  ASSERT_NE(nullptr, queue.taskList);
+
+  SStmTaskToDeployExt entry = {};
+  entry.deployed = true;
+  entry.payloadDisowned = true;
+  entry.deploy.task.streamId = kStreamA;
+  entry.deploy.pNotifyTarget = static_cast<SStreamNotifyPersistTarget *>(
+      taosMemoryCalloc(1, sizeof(SStreamNotifyPersistTarget)));
+  ASSERT_NE(nullptr, entry.deploy.pNotifyTarget);
+  entry.deploy.pNotifyTarget->config.dbFName = taosStrdup("1.np_db");
+  ASSERT_NE(nullptr, entry.deploy.pNotifyTarget->config.dbFName);
+  SStreamNotifyPersistTarget *target = entry.deploy.pNotifyTarget;
+  ASSERT_NE(nullptr, taosArrayPush(queue.taskList, &entry));
+  queue.deployed = 1;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            taosHashPut(mStreamMgmt.toDeployVgMap, &vgId, sizeof(vgId), &queue, sizeof(queue)));
+  mStreamMgmt.toDeployVgTaskNum = 1;
+
+  SArray *leaders = taosArrayInit(1, sizeof(vgId));
+  SArray *deferred = taosArrayInit(1, sizeof(SStreamNotifyPersistTarget *));
+  ASSERT_NE(nullptr, leaders);
+  ASSERT_NE(nullptr, deferred);
+  ASSERT_NE(nullptr, taosArrayPush(leaders, &vgId));
+
+  msmCleanDeployedVgTasks(leaders, deferred);
+
+  ASSERT_EQ(1, taosArrayGetSize(deferred));
+  EXPECT_EQ(target, *static_cast<SStreamNotifyPersistTarget **>(taosArrayGet(deferred, 0)));
+  EXPECT_EQ(nullptr, taosHashGet(mStreamMgmt.toDeployVgMap, &vgId, sizeof(vgId)));
+  EXPECT_EQ(0, mStreamMgmt.toDeployVgTaskNum);
+
+  streamNotifyPersistTargetClear(target);
+  taosMemoryFree(target);
+  taosArrayDestroy(leaders);
+  taosArrayDestroy(deferred);
+}
 
 static thread_local int64_t heartbeatNowNs = 0;
 
@@ -13157,6 +14169,24 @@ TEST_F(MndStreamDeployOwnershipTest, StaleReaderRepairCannotStopNewDeployment) {
   mStreamMgmt.hCtx = saved;
 }
 
+TEST_F(MndStreamDeployOwnershipTest, PrecisionFailureWaitsForManualRestart) {
+  StreamFailureStubGuard guard;
+  auto *status = AddStatus(kStreamA);
+  ASSERT_NE(nullptr, status);
+  stub_.set(sdbCheckExists, reportStreamExists);
+  const auto saved = mStreamMgmt.hCtx;
+  const int32_t error = TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH;
+  msmStopStreamByError(kStreamA, status, error, taosGetTimestampMs());
+  mStreamMgmt.hCtx.currentTs = status->fatalRetryTs + MST_MAX_RETRY_DURATION;
+  msmCheckLoopStreamMap(&mnode_);
+  EXPECT_TRUE(MST_IS_ERROR_STOPPED(status->stopped));
+  EXPECT_EQ(error, status->fatalError);
+  EXPECT_EQ(error, status->stat.lastError);
+  EXPECT_FALSE(status->retryQueued);
+  EXPECT_EQ(0u, actionQueue_.qRemainNum);
+  mStreamMgmt.hCtx = saved;
+}
+
 TEST_F(MndStreamDeployOwnershipTest, RetryIsClaimedOnceAcrossSuccessAndBackoff) {
   auto *status = AddStatus(kStreamA);
   ASSERT_NE(nullptr, status);
@@ -16525,6 +17555,69 @@ TEST(StreamRecalcNotifyTest, HeartbeatPreservesOptionsForEachRequest) {
   tDeepFreeSMStreamHbRspMsg(&decoded);
 }
 
+TEST(StreamObjTest, PersistedNotificationRequiresDatabaseAndSchemaVersion) {
+  SStreamObj input = BuildMinimalStreamObj();
+  std::unique_ptr<SStreamObj, decltype(&tFreeStreamObj)> inputGuard(&input, tFreeStreamObj);
+  ASSERT_NE(input.pCreate, nullptr);
+  input.pCreate->notifyPersist = 1;
+  input.pCreate->notifyDbUid = 123;
+  input.pCreate->notifyStbSuid = 456;
+  input.pCreate->notifyCtbUid = 789;
+  input.pCreate->notifyVgId = 1;
+  input.pCreate->notifyStbColVer = 1;
+
+  auto decode = [&] {
+    auto bytes = EncodeStreamObj(input);
+    SStreamObj output = {};
+    std::unique_ptr<SStreamObj, decltype(&tFreeStreamObj)> outputGuard(&output, tFreeStreamObj);
+    SDecoder decoder = {};
+    tDecoderInit(&decoder, bytes.data(), bytes.size());
+    int32_t code = tDecodeSStreamObj(&decoder, &output, MND_STREAM_VER_NUMBER);
+    tDecoderClear(&decoder);
+    return code;
+  };
+  EXPECT_EQ(decode(), TSDB_CODE_INVALID_MSG);
+  input.pCreate->notifyDb = taosStrdup("1.notify");
+  ASSERT_NE(input.pCreate->notifyDb, nullptr);
+  EXPECT_EQ(decode(), TSDB_CODE_SUCCESS);
+  input.pCreate->notifyStbColVer = 0;
+  EXPECT_EQ(decode(), TSDB_CODE_INVALID_MSG);
+}
+
+TEST(StreamObjTest, RecalcOptionsAndNotifyDropVgroupStayDistinguishable) {
+  for (int32_t requestNum : {0, 1, 4}) {
+    for (bool notifyHistory : {false, true}) {
+      for (int32_t dropVgId : {0, 1, 257}) {
+        SStreamObj input = BuildMinimalStreamObj();
+        std::unique_ptr<SStreamObj, decltype(&tFreeStreamObj)> inputGuard(&input, tFreeStreamObj);
+        ASSERT_NE(input.pCreate, nullptr);
+        input.txnNotifyDropVgId = dropVgId;
+        input.pIncompleteRecalcs = taosArrayInit(4, sizeof(SStreamRecalcPersistReq));
+        ASSERT_NE(input.pIncompleteRecalcs, nullptr);
+        for (int32_t i = 0; i < requestNum; ++i) {
+          SStreamRecalcPersistReq req = {};
+          req.recalcId = i + 1;
+          req.start = 100;
+          req.end = 200;
+          req.requestTimeMs = 300;
+          req.notifyHistory = notifyHistory && i == 0;
+          ASSERT_NE(taosArrayPush(input.pIncompleteRecalcs, &req), nullptr);
+        }
+
+        SStreamObj output = RoundTripStreamObj(input, MND_STREAM_VER_NUMBER);
+        std::unique_ptr<SStreamObj, decltype(&tFreeStreamObj)> outputGuard(&output, tFreeStreamObj);
+        ASSERT_NE(output.pCreate, nullptr);
+        EXPECT_EQ(output.txnNotifyDropVgId, dropVgId);
+        ASSERT_EQ(taosArrayGetSize(output.pIncompleteRecalcs), requestNum);
+        for (int32_t i = 0; i < requestNum; ++i) {
+          const auto *req = static_cast<const SStreamRecalcPersistReq *>(taosArrayGet(output.pIncompleteRecalcs, i));
+          EXPECT_EQ(req->notifyHistory, notifyHistory && i == 0);
+        }
+      }
+    }
+  }
+}
+
 TEST(StreamObjTest, RecalcTailRoundTripsAtVersionEight) {
   SStreamObj input = BuildMinimalStreamObj();
   ASSERT_NE(input.pCreate, nullptr);
@@ -17314,6 +18407,7 @@ TEST(StreamReloadBatchTest, DelayedReplyDoesNotChangeAnAcceptedStep) {
   ASSERT_NE(nullptr, parent.redoActions);
   STransAction step{};
   step.msgType = TDMT_MND_RELOAD_STREAM_STEP;
+  step.actionType = TRANS_ACTION_MSG;
   step.msgSent = step.msgReceived = 1;
   auto *stored = static_cast<STransAction *>(taosArrayPush(parent.redoActions, &step));
   ASSERT_NE(nullptr, stored);
@@ -17423,6 +18517,7 @@ TEST(StreamReloadHandoffTest, LateRedoCannotAcknowledgeUndoAtTheSameActionIndex)
   tx->stage = TRN_STAGE_UNDO_ACTION;
   STransAction action{};
   action.msgType = TDMT_MND_STREAM_HANDOFF_UNDO;
+  action.actionType = TRANS_ACTION_MSG;
   action.msgSent = 1;
   auto *undo = static_cast<STransAction *>(taosArrayPush(tx->undoActions, &action));
   ASSERT_NE(nullptr, undo);
@@ -22499,7 +23594,11 @@ class MndStreamCreateMetadataTest : public testing::Test {
 
   static void releaseUser(SMnode*, SUserObj*) {}
 
-  static int32_t checkDbPrivilege(SMnode*, const char*, const char*, EOperType, const char*, bool) {
+  static int32_t checkDbPrivilege(SMnode*, const char*, const char*, EOperType oper, const char* db, bool) {
+    if (db != nullptr && strcmp(db, "0.notify_privilege_db") == 0) {
+      EXPECT_EQ(MND_OPER_USE_DB, oper);
+      return gCreateMetadataTest->dbPrivilegeCode_;
+    }
     return TSDB_CODE_SUCCESS;
   }
 
@@ -22560,9 +23659,21 @@ class MndStreamCreateMetadataTest : public testing::Test {
     return vgId == gCreateMetadataTest->vgroup_.vgId ? &gCreateMetadataTest->vgroup_ : nullptr;
   }
 
+  static void* fetchNotifyVgroup(SSdb*, ESdbType type, void* iter, void** row) {
+    *row = type == SDB_VGROUP && iter == nullptr ? &gCreateMetadataTest->vgroup_ : nullptr;
+    return *row;
+  }
+
   static void releaseVgroup(SMnode*, SVgObj*) {}
 
   static SEpSet getVgroupEpset(SMnode*, const SVgObj*) { return gCreateMetadataTest->epSet_; }
+
+  static int32_t captureTxnAddVgId(SMnode*, int64_t txnId, int32_t vgId) {
+    ++gCreateMetadataTest->txnAddVgIdCalls_;
+    gCreateMetadataTest->lastTxnAddVgIdTxn_ = txnId;
+    gCreateMetadataTest->lastTxnAddVgIdVg_ = vgId;
+    return TSDB_CODE_SUCCESS;
+  }
 
   static int32_t createTrans(SMnode*, SStreamObj* pStream, SRpcMsg* pReq, ETrnConflct, const char*, STrans** ppTrans) {
     ++gCreateMetadataTest->createTransCalls_;
@@ -22855,7 +23966,9 @@ class MndStreamCreateMetadataTest : public testing::Test {
     return req;
   }
 
-  int32_t runCreate(SCMCreateStreamReq* pCreate) {
+  int32_t runCreate(SCMCreateStreamReq* pCreate) { return runCreateAs(TDMT_MND_CREATE_STREAM, pCreate); }
+
+  int32_t runCreateAs(int16_t msgType, SCMCreateStreamReq* pCreate) {
     const int32_t len = tSerializeSCMCreateStreamReq(nullptr, 0, pCreate);
     EXPECT_GT(len, 0);
     if (len <= 0) return len;
@@ -22863,13 +23976,16 @@ class MndStreamCreateMetadataTest : public testing::Test {
     EXPECT_EQ(len, tSerializeSCMCreateStreamReq(bytes.data(), len, pCreate));
 
     SRpcMsg msg = {};
-    msg.msgType = TDMT_MND_CREATE_STREAM;
+    msg.msgType = msgType;
     msg.pCont = bytes.data();
     msg.contLen = len;
     msg.info.node = &mnode_;
     msg.info.handle = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1111));
     tstrncpy(msg.info.conn.user, "root", sizeof(msg.info.conn.user));
-    return handler_(&msg);
+    MndMsgFp handler = mnode_.msgFp[TMSG_INDEX(msgType)];
+    EXPECT_NE(nullptr, handler);
+    if (handler == nullptr) return TSDB_CODE_INVALID_PARA;
+    return handler(&msg);
   }
 
   std::vector<uint8_t> serializeMeta(const STableMetaRsp& source) {
@@ -22888,7 +24004,7 @@ class MndStreamCreateMetadataTest : public testing::Test {
     tstrncpy(meta.dbFName, "0.test", sizeof(meta.dbFName));
     meta.dbId = db_.uid;
     meta.numOfColumns = 2;
-    meta.precision = TSDB_TIME_PRECISION_MILLI;
+    meta.precision = db_.cfg.precision;
     meta.tableType = TSDB_NORMAL_TABLE;
     meta.tuid = 901;
     meta.vgId = vgroup_.vgId;
@@ -23105,6 +24221,49 @@ class MndStreamCreateMetadataTest : public testing::Test {
     }
   }
 
+  // Stack-local transaction used to inspect the actions a prepare function appends. It is
+  // never prepared or persisted, so only the fields the appenders touch are initialised.
+  void initStackTrans(STrans* pTrans, int64_t id) {
+    memset(pTrans, 0, sizeof(*pTrans));
+    pTrans->id = id;
+    pTrans->exec = TRN_EXEC_PARALLEL;
+    pTrans->redoActions = taosArrayInit(2, sizeof(STransAction));
+    pTrans->undoActions = taosArrayInit(2, sizeof(STransAction));
+    ASSERT_NE(nullptr, pTrans->redoActions);
+    ASSERT_NE(nullptr, pTrans->undoActions);
+  }
+
+  void freeStackTrans(STrans* pTrans) {
+    for (int32_t i = 0; i < taosArrayGetSize(pTrans->redoActions); ++i) {
+      taosMemoryFree(static_cast<STransAction*>(taosArrayGet(pTrans->redoActions, i))->pCont);
+    }
+    for (int32_t i = 0; i < taosArrayGetSize(pTrans->undoActions); ++i) {
+      taosMemoryFree(static_cast<STransAction*>(taosArrayGet(pTrans->undoActions, i))->pCont);
+    }
+    for (int32_t i = 0; i < taosArrayGetSize(pTrans->commitActions); ++i) {
+      auto* pAction = static_cast<STransAction*>(taosArrayGet(pTrans->commitActions, i));
+      if (pAction->actionType == TRANS_ACTION_MSG) {
+        taosMemoryFree(pAction->pCont);
+      } else if (pAction->pRaw != nullptr) {
+        sdbFreeRaw(pAction->pRaw);
+      }
+    }
+    taosArrayDestroy(pTrans->redoActions);
+    taosArrayDestroy(pTrans->undoActions);
+    taosArrayDestroy(pTrans->commitActions);
+  }
+
+  static SStreamNotifyObjectReq decodeNotifyAction(const STransAction* pAction) {
+    SStreamNotifyObjectReq req = {};
+    if (pAction->pCont == nullptr || pAction->contLen <= static_cast<int32_t>(sizeof(SMsgHead))) return req;
+    SDecoder decoder = {};
+    tDecoderInit(&decoder, static_cast<uint8_t*>(pAction->pCont) + sizeof(SMsgHead),
+                 pAction->contLen - static_cast<int32_t>(sizeof(SMsgHead)));
+    tDecodeSStreamNotifyObjectReq(&decoder, &req);
+    tDecoderClear(&decoder);
+    return req;
+  }
+
   Stub                    stub_;
   SSdb                    sdb_ = {};
   SMnode                  mnode_ = {};
@@ -23113,8 +24272,8 @@ class MndStreamCreateMetadataTest : public testing::Test {
   SStbObj                 stb_ = {};
   SVgObj                  vgroup_ = {};
   SEpSet                  epSet_ = {};
-  SSchema                 stbColumns_[2] = {};
-  SSchema                 stbTags_[1] = {};
+  SSchema                 stbColumns_[3] = {};
+  SSchema                 stbTags_[2] = {};
   SColCmpr                stbCmpr_[2] = {};
   SSchemaExt              metaSchemaExt_[2] = {};
 #ifdef TD_ENTERPRISE
@@ -23164,6 +24323,7 @@ class MndStreamCreateMetadataTest : public testing::Test {
   int32_t                  sendCode_ = TSDB_CODE_SUCCESS;
   int32_t                  callbackCode_ = TSDB_CODE_SUCCESS;
   int32_t                  queueCode_ = TSDB_CODE_SUCCESS;
+  int32_t                  dbPrivilegeCode_ = TSDB_CODE_SUCCESS;
   int64_t                  transporterId_ = 55;
   int32_t                  timerDelayMs_ = 0;
   int32_t                  timerStartCalls_ = 0;
@@ -23186,6 +24346,9 @@ class MndStreamCreateMetadataTest : public testing::Test {
   int32_t                  transactionPartitionColType_ = -1;
   int32_t                  transactionPartitionDataType_ = -1;
   int32_t                  transactionPartitionBytes_ = -1;
+  int32_t                  txnAddVgIdCalls_ = 0;
+  int64_t                  lastTxnAddVgIdTxn_ = 0;
+  int32_t                  lastTxnAddVgIdVg_ = 0;
 #ifdef TD_ENTERPRISE
   std::vector<std::string> acquiredExtSources_;
 #endif
@@ -23705,6 +24868,599 @@ TEST_F(MndStreamCreateMetadataTest, SuccessfulVnodeResponseHandsOffOneContinuati
   EXPECT_EQ(vgroup_.vgId, transactionVgId_);
 
   freeRequestFixture(&req);
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistRequestTypeGate) {
+  // The legacy type must never carry the persistence flag.
+  {
+    SCMCreateStreamReq req = makeRequest();
+    ASSERT_NE(nullptr, req.pWindowPlan);
+    req.notifyPersist = 1;
+
+    EXPECT_EQ(TSDB_CODE_INVALID_MSG, runCreate(&req));
+    EXPECT_EQ(0, asyncSendCalls_);
+    EXPECT_EQ(0, createTransCalls_);
+    freeRequestFixture(&req);
+  }
+
+  // The new type without the flag is rejected, never downgraded to the legacy path.
+  asyncSendCalls_ = 0;
+  createTransCalls_ = 0;
+  {
+    SCMCreateStreamReq req = makeRequest();
+    ASSERT_NE(nullptr, req.pWindowPlan);
+
+    EXPECT_EQ(TSDB_CODE_INVALID_MSG, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
+    EXPECT_EQ(0, asyncSendCalls_);
+    EXPECT_EQ(0, createTransCalls_);
+    freeRequestFixture(&req);
+  }
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistNestedPreflightContinuation) {
+  // The async continuation preserves the validated protocol origin: a persist-enabled nested
+  // stream created on the new request type reaches the transaction with that type.
+  {
+    SCMCreateStreamReq req = makeRequest();
+    ASSERT_NE(nullptr, req.pWindowPlan);
+    req.notifyPersist = 1;
+    req.notifyDb = const_cast<char*>("0.test");
+    db_.cfg.precision = TSDB_TIME_PRECISION_MICRO;
+
+    EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
+    EXPECT_EQ(1, asyncSendCalls_);
+    EXPECT_EQ(0, createTransCalls_);
+    invokeCallback(TSDB_CODE_SUCCESS, serializeMeta(makeNormalMeta()));
+    EXPECT_EQ(1, queueCalls_);
+    EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, runQueuedContinuation());
+    EXPECT_EQ(1, createTransCalls_);
+    EXPECT_EQ(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, transactionOrigin_);
+    freeRequestFixture(&req);
+    db_.cfg.precision = TSDB_TIME_PRECISION_MILLI;
+  }
+
+  // A normal nested stream on the legacy type must not be rejected by the continuation's
+  // internal request type.
+  asyncSendCalls_ = 0;
+  createTransCalls_ = 0;
+  queueCalls_ = 0;
+  {
+    SCMCreateStreamReq req = makeRequest();
+    ASSERT_NE(nullptr, req.pWindowPlan);
+
+    EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, runCreate(&req));
+    EXPECT_EQ(1, asyncSendCalls_);
+    EXPECT_EQ(0, createTransCalls_);
+    invokeCallback(TSDB_CODE_SUCCESS, serializeMeta(makeNormalMeta()));
+    EXPECT_EQ(1, queueCalls_);
+    EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, runQueuedContinuation());
+    EXPECT_EQ(1, createTransCalls_);
+    EXPECT_EQ(TDMT_MND_CREATE_STREAM, transactionOrigin_);
+    freeRequestFixture(&req);
+  }
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistCreateValidatesBeforeMutation) {
+  // A notify-persist create must reject an invalid notify target before any txn or
+  // object mutation: no transaction, no async preflight, no queue continuation.
+  auto makeNotifyRequest = [this]() -> SCMCreateStreamReq {
+    SCMCreateStreamReq req = makeRequest();
+    tDestroyStreamWindowPlan(&req.pWindowPlan);
+    req.pWindowPlan = nullptr;
+    req.addOptions &= ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+    req.notifyPersist = 1;
+    req.notifyDb = const_cast<char*>("0.notify_privilege_db");
+    return req;
+  };
+
+  // Nonexistent notify db.
+  {
+    returnDb_ = false;
+    SCMCreateStreamReq req = makeNotifyRequest();
+    EXPECT_EQ(TSDB_CODE_MND_DB_NOT_EXIST, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
+    EXPECT_EQ(0, createTransCalls_);
+    EXPECT_EQ(0, asyncSendCalls_);
+    EXPECT_EQ(0, queueCalls_);
+    freeRequestFixture(&req);
+    returnDb_ = true;
+  }
+
+  // Notification persistence follows the target database precision.
+  {
+    db_.cfg.precision = TSDB_TIME_PRECISION_NANO;
+    SCMCreateStreamReq req = makeNotifyRequest();
+    EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
+    EXPECT_EQ(0, asyncSendCalls_);
+    EXPECT_EQ(1, createTransCalls_);
+    EXPECT_EQ(0, queueCalls_);
+    freeRequestFixture(&req);
+    db_.cfg.precision = TSDB_TIME_PRECISION_MILLI;
+  }
+
+  // Permission denied on the notify db.
+  {
+    db_.cfg.precision = TSDB_TIME_PRECISION_MICRO;
+    dbPrivilegeCode_ = TSDB_CODE_MND_NO_RIGHTS;
+    SCMCreateStreamReq req = makeNotifyRequest();
+    EXPECT_EQ(TSDB_CODE_PAR_DB_USE_PERMISSION_DENIED, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
+    EXPECT_EQ(1, createTransCalls_);
+    EXPECT_EQ(0, asyncSendCalls_);
+    EXPECT_EQ(0, queueCalls_);
+    freeRequestFixture(&req);
+    dbPrivilegeCode_ = TSDB_CODE_SUCCESS;
+    db_.cfg.precision = TSDB_TIME_PRECISION_MILLI;
+  }
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistValidatesDatabaseWithoutCapabilityReport) {
+  Stub stub;
+  stub.set(sdbFetchAll, +[](SSdb*, ESdbType type, void* iter, void** row, ESdbStatus* status, bool) -> void* {
+    static SDnodeObj dnode = {};
+    dnode.id = 1;
+    *row = type == SDB_DNODE && iter == nullptr ? &dnode : nullptr;
+    *status = SDB_STATUS_READY;
+    return *row;
+  });
+  stub.set(sdbRelease, +[](SSdb*, void*) {});
+  stub.set(sdbCancelFetchByType, +[](SSdb*, void*, ESdbType type) { EXPECT_EQ(SDB_DNODE, type); });
+  SCMCreateStreamReq req = makeRequest();
+  tDestroyStreamWindowPlan(&req.pWindowPlan);
+  req.addOptions &= ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+  req.notifyPersist = 1;
+  req.notifyDb = const_cast<char*>("0.test");
+
+  EXPECT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, runCreateAs(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, &req));
+  EXPECT_EQ(1, createTransCalls_);
+  freeRequestFixture(&req);
+}
+
+// Stream notification object persistence (P4): the notify super table and child
+// table identity/schema are fixed by FS §4 and are shared by create, write and
+// drop. These helpers are the single source of that contract, so the naming and
+// the schema are asserted directly instead of through the create path.
+TEST(StreamNotifyObject, ChildTableNameIsFixedWidthHexSuffix) {
+  char buf[TSDB_TABLE_NAME_LEN] = {0};
+  ASSERT_EQ(0, mndStreamNotifyCtbName(INT64_C(0x1a2b3c), buf, (int32_t)sizeof(buf)));
+  EXPECT_STREQ("stream_notifications_1a2b3c", buf);
+  ASSERT_EQ(0, mndStreamNotifyCtbName(INT64_MAX, buf, (int32_t)sizeof(buf)));
+  EXPECT_STREQ("stream_notifications_7fffffffffffffff", buf);
+  EXPECT_LE((int32_t)strlen(buf), 37);
+
+  // A short buffer must be rejected, never silently truncated into a different name.
+  char small[8] = {0};
+  EXPECT_NE(0, mndStreamNotifyCtbName(1, small, (int32_t)sizeof(small)));
+}
+
+// A published deployment entry is copied by value into the live queue, so the queue owns the
+// whole payload. The draft's own destroy must therefore leave a published sink identity alone:
+// freeing it there left the queue with a dangling pointer and freed the same block twice, which
+// crashed taosd right after "stream fully deployed".
+TEST(StreamNotifyObject, PublishedDeployKeepsSinkIdentityForTheQueue) {
+  SStreamNotifyPersistTarget* target = (SStreamNotifyPersistTarget*)taosMemoryCalloc(1, sizeof(*target));
+  ASSERT_NE(nullptr, target);
+  target->config.dbFName = taosStrdup("1.np_db");
+  ASSERT_NE(nullptr, target->config.dbFName);
+
+  SStmTaskToDeployExt ext = {0};
+  ext.deployed = true;
+  ext.payloadDisowned = true;
+  ext.deploy.pNotifyTarget = target;
+
+  mstDestroySStmTaskToDeployExt(&ext);
+
+  // The queue still reads the identity after the draft is gone.
+  EXPECT_STREQ("1.np_db", target->config.dbFName);
+
+  // The queue releases it exactly once.
+  streamNotifyPersistTargetClear(target);
+  taosMemoryFree(target);
+}
+
+// An unpublished entry is still the draft's own, so its identity must be released here.
+TEST(StreamNotifyObject, UnpublishedDeployReleasesSinkIdentity) {
+  SStreamNotifyPersistTarget* target = (SStreamNotifyPersistTarget*)taosMemoryCalloc(1, sizeof(*target));
+  ASSERT_NE(nullptr, target);
+  target->config.dbFName = taosStrdup("1.np_db");
+  ASSERT_NE(nullptr, target->config.dbFName);
+
+  SStmTaskToDeployExt ext = {0};
+  ext.deployed = false;
+  ext.deploy.pNotifyTarget = target;
+
+  mstDestroySStmTaskToDeployExt(&ext);
+
+  EXPECT_EQ(nullptr, ext.deploy.pNotifyTarget);
+}
+
+TEST(StreamNotifyObject, SchemaMatchesFixedContract) {
+  SSchema cols[3];
+  SSchema tags[2];
+  memset(cols, 0, sizeof(cols));
+  memset(tags, 0, sizeof(tags));
+  mndStreamNotifyBuildStbSchema(cols, tags);
+
+  EXPECT_STREQ("ts", cols[0].name);
+  EXPECT_EQ(TSDB_DATA_TYPE_TIMESTAMP, cols[0].type);
+  EXPECT_EQ(8, cols[0].bytes);
+  EXPECT_EQ(PRIMARYKEY_TIMESTAMP_COL_ID, cols[0].colId);
+  EXPECT_EQ(0, cols[0].flags & COL_IS_KEY);
+
+  EXPECT_STREQ("messageId", cols[1].name);
+  EXPECT_EQ(TSDB_DATA_TYPE_VARCHAR, cols[1].type);
+  EXPECT_EQ(36 + VARSTR_HEADER_SIZE, cols[1].bytes);
+  EXPECT_NE(0, cols[1].flags & COL_IS_KEY);
+
+  EXPECT_STREQ("msg", cols[2].name);
+  EXPECT_EQ(TSDB_DATA_TYPE_BINARY, cols[2].type);
+  EXPECT_EQ(32768 + VARSTR_HEADER_SIZE, cols[2].bytes);
+
+  EXPECT_STREQ("stream_name", tags[0].name);
+  EXPECT_EQ(TSDB_DATA_TYPE_VARCHAR, tags[0].type);
+  EXPECT_EQ(257 + VARSTR_HEADER_SIZE, tags[0].bytes);
+
+  EXPECT_STREQ("stream_id", tags[1].name);
+  EXPECT_EQ(TSDB_DATA_TYPE_BIGINT, tags[1].type);
+  EXPECT_EQ(8, tags[1].bytes);
+
+  EXPECT_TRUE(mndStreamNotifySchemaCompatible(cols, 3, tags, 2));
+
+  // Any schema drift on a same-name super table is a different table and must be
+  // rejected so a shared notify db is never silently re-used with a foreign shape.
+  SSchema badCols[3];
+  memcpy(badCols, cols, sizeof(badCols));
+  badCols[2].bytes = 1024 + VARSTR_HEADER_SIZE;
+  EXPECT_FALSE(mndStreamNotifySchemaCompatible(badCols, 3, tags, 2));
+
+  SSchema noKey[3];
+  memcpy(noKey, cols, sizeof(noKey));
+  noKey[1].flags &= ~COL_IS_KEY;
+  EXPECT_FALSE(mndStreamNotifySchemaCompatible(noKey, 3, tags, 2));
+
+  SSchema badTags[2];
+  memcpy(badTags, tags, sizeof(badTags));
+  badTags[1].type = TSDB_DATA_TYPE_INT;
+  EXPECT_FALSE(mndStreamNotifySchemaCompatible(cols, 3, badTags, 2));
+
+  EXPECT_FALSE(mndStreamNotifySchemaCompatible(cols, 2, tags, 2));
+  EXPECT_FALSE(mndStreamNotifySchemaCompatible(cols, 3, tags, 1));
+
+  SSchema colsWithRecvTime[4];
+  memcpy(colsWithRecvTime, cols, sizeof(cols));
+  memset(&colsWithRecvTime[3], 0, sizeof(colsWithRecvTime[3]));
+  colsWithRecvTime[3].colId = TSDB_RECV_TIME_COL_ID;
+  EXPECT_TRUE(mndStreamNotifySchemaCompatible(colsWithRecvTime, 4, tags, 2));
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistRejectsForeignSuperTable) {
+  // A same-name super table with a different shape is a foreign table, never a
+  // notify table: re-using it would silently write notifications into it.
+  returnStb_ = true;
+  int64_t stbUid = 0;
+  int32_t stbVer = 0;
+  EXPECT_EQ(TSDB_CODE_STREAM_NOTIFY_STB_INCOMPATIBLE,
+            mndStreamNotifyEnsureStb(&mnode_, nullptr, &db_, 0, &stbUid, &stbVer, nullptr, false, nullptr));
+  EXPECT_EQ(0, stbUid);
+  EXPECT_EQ(0, stbVer);
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistRejectsSecondPendingSuperTable) {
+  returnDb_ = true;
+  returnStb_ = false;
+  db_.cfg.numOfStables = 1;
+  db_.cfg.precision = TSDB_TIME_PRECISION_MICRO;
+  STrans trans = {};
+  SCMCreateStreamReq req = {};
+  req.notifyPersist = 1;
+  req.name = const_cast<char*>("0.test.s");
+  req.notifyDb = db_.name;
+  req.outDB = db_.name;
+  EXPECT_EQ(TSDB_CODE_MND_SINGLE_STB_MODE_DB,
+            mndStreamNotifyPrepareObjects(&mnode_, &trans, &req, 1234, true, nullptr));
+  EXPECT_EQ(0, req.notifyStbSuid);
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistReusesCompatibleSuperTable) {
+  // The notify super table is shared by every stream writing to the same db, so a
+  // compatible table is re-used instead of created a second time.
+  returnStb_ = true;
+  stb_.numOfColumns = 3;
+  stb_.numOfTags = 2;
+  mndStreamNotifyBuildStbSchema(stbColumns_, stbTags_);
+  stb_.pColumns = stbColumns_;
+  stb_.pTags = stbTags_;
+  stb_.tagVer = 5;
+
+  int64_t stbUid = 0;
+  int32_t stbVer = 0;
+  EXPECT_EQ(TSDB_CODE_SUCCESS,
+            mndStreamNotifyEnsureStb(&mnode_, nullptr, &db_, 0, &stbUid, &stbVer, nullptr, false, nullptr));
+  EXPECT_EQ(stb_.uid, stbUid);
+  EXPECT_EQ(5, stbVer);
+
+  stb_.keep = 1;
+  EXPECT_EQ(TSDB_CODE_STREAM_NOTIFY_STB_INCOMPATIBLE,
+            mndStreamNotifyEnsureStb(&mnode_, nullptr, &db_, 0, &stbUid, &stbVer, nullptr, false, nullptr));
+  stb_.keep = -1;
+  stb_.virtualStb = 1;
+  EXPECT_EQ(TSDB_CODE_STREAM_NOTIFY_STB_INCOMPATIBLE,
+            mndStreamNotifyEnsureStb(&mnode_, nullptr, &db_, 0, &stbUid, &stbVer, nullptr, false, nullptr));
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistRejectsUncommittedSuperTableFromAnotherTransaction) {
+  returnStb_ = true;
+  stb_.numOfColumns = 3;
+  stb_.numOfTags = 2;
+  mndStreamNotifyBuildStbSchema(stbColumns_, stbTags_);
+  stb_.pColumns = stbColumns_;
+  stb_.pTags = stbTags_;
+  stb_.tagVer = 5;
+  stb_.txnId = 1234;
+  stb_.txnStatus = META_TXN_PRE_CREATE;
+
+  int64_t stbUid = 0;
+  int32_t stbVer = 0;
+  EXPECT_EQ(TSDB_CODE_TXN_RESOURCE_BUSY,
+            mndStreamNotifyEnsureStb(&mnode_, nullptr, &db_, 0, &stbUid, &stbVer, nullptr, false, nullptr));
+  EXPECT_EQ(TSDB_CODE_TXN_RESOURCE_BUSY,
+            mndStreamNotifyEnsureStb(&mnode_, nullptr, &db_, 5678, &stbUid, &stbVer, nullptr, false, nullptr));
+  EXPECT_EQ(0, stbUid);
+  EXPECT_EQ(0, stbVer);
+  EXPECT_EQ(TSDB_CODE_SUCCESS,
+            mndStreamNotifyEnsureStb(&mnode_, nullptr, &db_, 1234, &stbUid, &stbVer, nullptr, false, nullptr));
+  EXPECT_EQ(stb_.uid, stbUid);
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistSchemaValidationHoldsStbReadLock) {
+  returnStb_ = true;
+  stb_.numOfColumns = 3;
+  stb_.numOfTags = 2;
+  mndStreamNotifyBuildStbSchema(stbColumns_, stbTags_);
+  stb_.pColumns = stbColumns_;
+  stb_.pTags = stbTags_;
+  stb_.tagVer = 5;
+
+  std::promise<void> started;
+  taosWLockLatch(&stb_.lock);
+  auto future = std::async(std::launch::async, [&]() -> int32_t {
+    int64_t stbUid = 0;
+    int32_t stbVer = 0;
+    started.set_value();
+    return mndStreamNotifyEnsureStb(&mnode_, nullptr, &db_, 0, &stbUid, &stbVer, nullptr, false, nullptr);
+  });
+  started.get_future().wait();
+  EXPECT_EQ(std::future_status::timeout, future.wait_for(std::chrono::milliseconds(100)));
+  taosWUnLockLatch(&stb_.lock);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, future.get());
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistFirstStreamProtectsEveryStableVgroup) {
+  returnDb_ = true;
+  static SVgObj groups[2] = {};
+  groups[0].dbUid = groups[1].dbUid = db_.uid;
+  groups[0].vgId = vgroup_.vgId;
+  groups[1].vgId = vgroup_.vgId + 1;
+  stub_.set(sdbFetch, +[](SSdb*, ESdbType type, void* iter, void** row) -> void* {
+    if (type != SDB_VGROUP) return nullptr;
+    *row = iter == nullptr ? &groups[0] : (iter == &groups[0] ? &groups[1] : nullptr);
+    return *row;
+  });
+  stub_.set(sdbRelease, +[](SSdb*, void*) {});
+  stub_.set(mndTxnAddShadowOp,
+            +[](SMnode*, txn_id_t, int8_t, const char*, tb_uid_t, const char*, void*, int32_t) -> int32_t {
+              return TSDB_CODE_SUCCESS;
+            });
+
+  for (tmsg_t origin : {TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, TDMT_MND_CREATE_STB}) {
+    SCOPED_TRACE(origin);
+    STrans trans = {};
+    initStackTrans(&trans, 41);
+    trans.originRpcType = origin;
+    trans.commitActions = taosArrayInit(1, sizeof(STransAction));
+    auto cleanup = [this](STrans* txn) { freeStackTrans(txn); };
+    std::unique_ptr<STrans, decltype(cleanup)> guard(&trans, cleanup);
+    ASSERT_NE(nullptr, trans.commitActions);
+
+    constexpr txn_id_t txnId = 1234;
+    int64_t stbUid = 0;
+    int32_t tagVer = 0;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              mndStreamNotifyEnsureStb(&mnode_, &trans, &db_, txnId, &stbUid, &tagVer, nullptr, false, nullptr));
+    ASSERT_EQ(2U, taosArrayGetSize(trans.redoActions));
+    for (int32_t i = 0; i < 2; ++i) {
+      auto* action = static_cast<STransAction*>(taosArrayGet(trans.redoActions, i));
+      ASSERT_EQ(TDMT_VND_CREATE_STB, action->msgType);
+      ASSERT_GT(action->contLen, static_cast<int32_t>(sizeof(SMsgHead)));
+      auto* head = static_cast<SMsgHead*>(action->pCont);
+      EXPECT_EQ(groups[i].vgId, ntohl(head->vgId));
+
+      SDecoder decoder = {};
+      SVCreateStbReq req = {};
+      tDecoderInit(&decoder, reinterpret_cast<uint8_t*>(head + 1), action->contLen - sizeof(*head));
+      EXPECT_EQ(TSDB_CODE_SUCCESS, tDecodeSVCreateStbReq(&decoder, &req));
+      EXPECT_EQ(stbUid, req.suid);
+      EXPECT_EQ(txnId, req.txnId);
+      EXPECT_EQ(origin == TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, req.preserveTxnAcrossTerms);
+      tDecoderClear(&decoder);
+    }
+  }
+}
+
+// FS 1.7: the notify child table is a transaction participant. When the shared super
+// table already exists there is no CREATE_STB shadow op carrying the child-table vgroup,
+// so the prepare path itself must register it - otherwise COMMIT of the second and later
+// stream in the same notify db never reaches the vnode.
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistSecondStreamRegistersVgroup) {
+  returnDb_ = true;
+  returnStb_ = true;
+  db_.cfg.precision = TSDB_TIME_PRECISION_MICRO;
+  vgroup_.dbUid = db_.uid;
+  vgroup_.hashEnd = UINT32_MAX;
+  stub_.set(sdbFetch, fetchNotifyVgroup);
+  stub_.set(sdbCancelFetchByType, +[](SSdb*, void*, ESdbType) {});
+  stb_.numOfColumns = 3;
+  stb_.numOfTags = 2;
+  mndStreamNotifyBuildStbSchema(stbColumns_, stbTags_);
+  stb_.pColumns = stbColumns_;
+  stb_.pTags = stbTags_;
+  stb_.tagVer = 9;
+  stb_.colVer = 17;
+  stub_.set(mndTxnAddVgId, captureTxnAddVgId);
+
+  STrans trans = {};
+  trans.id = 41;
+  trans.exec = TRN_EXEC_PARALLEL;
+  trans.redoActions = taosArrayInit(2, sizeof(STransAction));
+  trans.undoActions = taosArrayInit(2, sizeof(STransAction));
+  ASSERT_NE(nullptr, trans.redoActions);
+  ASSERT_NE(nullptr, trans.undoActions);
+
+  auto decodeAction = [](const STransAction* pAction, SStreamNotifyObjectReq* pOut) {
+    if (pAction->pCont == nullptr || pAction->contLen <= (int32_t)sizeof(SMsgHead)) return TSDB_CODE_INVALID_MSG;
+    SDecoder decoder = {};
+    tDecoderInit(&decoder, static_cast<uint8_t*>(pAction->pCont) + sizeof(SMsgHead),
+                 pAction->contLen - (int32_t)sizeof(SMsgHead));
+    const int32_t code = tDecodeSStreamNotifyObjectReq(&decoder, pOut);
+    tDecoderClear(&decoder);
+    return code;
+  };
+
+  SCMCreateStreamReq req = makeRequest();
+  req.streamId = 0x1a2b3c;
+  req.notifyPersist = 1;
+  req.notifyDb = const_cast<char*>("0.test");
+
+  EXPECT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyPrepareObjects(&mnode_, &trans, &req, 1234, false, nullptr));
+
+  EXPECT_EQ(1, txnAddVgIdCalls_);
+  EXPECT_EQ(1234, lastTxnAddVgIdTxn_);
+  EXPECT_EQ(vgroup_.vgId, lastTxnAddVgIdVg_);
+
+  // Identity is assigned once and published on the request so it is what gets persisted.
+  EXPECT_EQ(db_.uid, req.notifyDbUid);
+  EXPECT_EQ(stb_.uid, req.notifyStbSuid);
+  EXPECT_EQ(9, req.notifyStbSver);
+  EXPECT_EQ(17, req.notifyStbColVer);
+  EXPECT_NE(0, req.notifyCtbUid);
+
+  ASSERT_EQ(1, taosArrayGetSize(trans.redoActions));
+  auto* pRedo = static_cast<STransAction*>(taosArrayGet(trans.redoActions, 0));
+  ASSERT_NE(nullptr, pRedo);
+  EXPECT_EQ(TDMT_VND_STREAM_NOTIFY_OBJECT, pRedo->msgType);
+  EXPECT_EQ(vgroup_.vgId, pRedo->groupId);
+
+  SStreamNotifyObjectReq objectReq = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decodeAction(pRedo, &objectReq));
+  EXPECT_EQ(STREAM_NOTIFY_OP_CREATE, objectReq.op);
+  EXPECT_EQ(1234, objectReq.txnId);
+  EXPECT_EQ(db_.uid, objectReq.dbUid);
+  EXPECT_EQ(TSDB_CHILD_TABLE, objectReq.type);
+  EXPECT_EQ(req.notifyCtbUid, objectReq.ctbUid);
+  EXPECT_EQ(stb_.uid, objectReq.stbUid);
+  EXPECT_EQ(9, objectReq.schemaVer);
+  EXPECT_STREQ("0.test.stream_notifications", objectReq.stbName);
+  EXPECT_STREQ("stream_notifications_1a2b3c", objectReq.ctbName);
+  ASSERT_EQ(2, objectReq.tagNum);
+
+  auto* pTag = reinterpret_cast<STag*>(objectReq.pTag);
+  ASSERT_NE(nullptr, pTag);
+  EXPECT_EQ(9, pTag->ver);
+  STagVal nameVal = {};
+  nameVal.cid = 4;
+  ASSERT_TRUE(tTagGet(pTag, &nameVal));
+  char* pStreamName = tTagValToData(&nameVal, false);
+  ASSERT_NE(nullptr, pStreamName);
+  // NCHAR vardata is not NUL-terminated: the buffer is exactly header plus payload, so compare
+  // through the recorded length instead of letting strcmp read past it.
+  EXPECT_EQ(std::string("test.nested_stream"), std::string(varDataVal(pStreamName), varDataLen(pStreamName)));
+  taosMemoryFree(pStreamName);
+  STagVal idVal = {};
+  idVal.cid = 5;
+  ASSERT_TRUE(tTagGet(pTag, &idVal));
+  EXPECT_EQ(0x1a2b3c, idVal.i64);
+
+  // Undo is a conditional drop of the same identity, so a rollback can never remove a
+  // replacement object that reused the name.
+  ASSERT_EQ(1, taosArrayGetSize(trans.undoActions));
+  auto* pUndo = static_cast<STransAction*>(taosArrayGet(trans.undoActions, 0));
+  ASSERT_NE(nullptr, pUndo);
+  EXPECT_EQ(TDMT_VND_STREAM_NOTIFY_OBJECT, pUndo->msgType);
+  SStreamNotifyObjectReq undoReq = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decodeAction(pUndo, &undoReq));
+  EXPECT_EQ(STREAM_NOTIFY_OP_DROP, undoReq.op);
+  EXPECT_EQ(req.notifyCtbUid, undoReq.ctbUid);
+  EXPECT_STREQ("stream_notifications_1a2b3c", undoReq.ctbName);
+
+  tdDestroySStreamNotifyObjectReq(&objectReq);
+  tdDestroySStreamNotifyObjectReq(&undoReq);
+  freeRequestFixture(&req);
+
+  for (int32_t i = 0; i < taosArrayGetSize(trans.redoActions); ++i) {
+    auto* pAction = static_cast<STransAction*>(taosArrayGet(trans.redoActions, i));
+    taosMemoryFree(pAction->pCont);
+  }
+  for (int32_t i = 0; i < taosArrayGetSize(trans.undoActions); ++i) {
+    auto* pAction = static_cast<STransAction*>(taosArrayGet(trans.undoActions, i));
+    taosMemoryFree(pAction->pCont);
+  }
+  taosArrayDestroy(trans.redoActions);
+  taosArrayDestroy(trans.undoActions);
+}
+
+TEST_F(MndStreamCreateMetadataTest, NotifyPersistSharedStableConflict) {
+  returnDb_ = true;
+  returnStb_ = true;
+  db_.cfg.precision = TSDB_TIME_PRECISION_MICRO;
+  vgroup_.dbUid = db_.uid;
+  vgroup_.hashEnd = UINT32_MAX;
+  stub_.set(sdbFetch, fetchNotifyVgroup);
+  stub_.set(sdbCancelFetchByType, +[](SSdb*, void*, ESdbType) {});
+
+  SCMCreateStreamReq req = makeRequest();
+  req.streamId = 0x1a2b3c;
+  req.notifyPersist = 1;
+  req.notifyDb = const_cast<char*>("0.test");
+
+  txnAddVgIdCalls_ = 0;
+  stub_.set(mndTxnAddVgId, captureTxnAddVgId);
+
+  STrans first;
+  initStackTrans(&first, 41);
+  EXPECT_EQ(TSDB_CODE_STREAM_NOTIFY_STB_INCOMPATIBLE,
+            mndStreamNotifyPrepareObjects(&mnode_, &first, &req, 1234, false, nullptr));
+  EXPECT_EQ(0, taosArrayGetSize(first.redoActions));
+  EXPECT_EQ(0, taosArrayGetSize(first.undoActions));
+  EXPECT_EQ(0, txnAddVgIdCalls_);
+
+  // Retry against a super table that does carry the canonical schema.
+  mndStreamNotifyBuildStbSchema(stbColumns_, stbTags_);
+  stb_.numOfColumns = 3;
+  stb_.numOfTags = 2;
+  stb_.pColumns = stbColumns_;
+  stb_.pTags = stbTags_;
+  stb_.tagVer = 9;
+
+  STrans second;
+  initStackTrans(&second, 42);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, mndStreamNotifyPrepareObjects(&mnode_, &second, &req, 1234, false, nullptr));
+  ASSERT_EQ(1, taosArrayGetSize(second.redoActions));
+  ASSERT_EQ(1, taosArrayGetSize(second.undoActions));
+
+  SStreamNotifyObjectReq retryCreate = decodeNotifyAction(static_cast<STransAction*>(taosArrayGet(second.redoActions, 0)));
+  EXPECT_EQ(STREAM_NOTIFY_OP_CREATE, retryCreate.op);
+  EXPECT_STREQ("stream_notifications_1a2b3c", retryCreate.ctbName);
+  EXPECT_STRNE("stream_notifications", retryCreate.ctbName);
+
+  SStreamNotifyObjectReq retryUndo = decodeNotifyAction(static_cast<STransAction*>(taosArrayGet(second.undoActions, 0)));
+  EXPECT_EQ(STREAM_NOTIFY_OP_DROP, retryUndo.op);
+  // The rollback path targets the child table uid, never the shared super table uid.
+  EXPECT_EQ(retryCreate.ctbUid, retryUndo.ctbUid);
+  EXPECT_NE(retryUndo.ctbUid, retryUndo.stbUid);
+
+  tdDestroySStreamNotifyObjectReq(&retryCreate);
+  tdDestroySStreamNotifyObjectReq(&retryUndo);
+  freeRequestFixture(&req);
+  freeStackTrans(&first);
+  freeStackTrans(&second);
 }
 
 TEST_F(MndStreamCreateMetadataTest, ContinuationCanClaimWhileQueuePublicationIsReturning) {
@@ -24236,7 +25992,7 @@ TEST(MndBroadcastReuseTest, CommonDeploymentQualifiesOldPlansBeforeErasingRefere
   ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, &raw));
   auto                                               *runner = reinterpret_cast<SSubplan *>(raw);
   std::unique_ptr<SNode, decltype(&nodesDestroyNode)> ownedRunner(raw, nodesDestroyNode);
-  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, reinterpret_cast<SNode **>(&runner->pNode)));
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, reinterpret_cast<SNode **>(&runner->pNode)));
   auto *window = reinterpret_cast<SExternalWindowPhysiNode *>(runner->pNode);
   window->extWinInputMode = EXT_WIN_INPUT_BROADCAST;
   SNode *child = nullptr;
@@ -24382,15 +26138,28 @@ class MndTxnRestoreShadowRebuildTest : public MndTxnPendingStreamCreateTest {
   }
 
   // Writes (or overwrites) the stream row owned by txnId_, as a marker trans would.
-  void WriteStreamMarker(EMetaTxnStatus status) {
+  void WriteStreamMarker(EMetaTxnStatus status, int64_t notifyDbUid = 0, int32_t dropVgId = 0) {
     SStreamObj stream = BuildMinimalStreamObj();
     ASSERT_NE(stream.pCreate, nullptr);
     taosMemoryFreeClear(stream.pCreate->name);
     stream.pCreate->name = taosStrdup(name_);
     tstrncpy(stream.name, name_, sizeof(stream.name));
     stream.pCreate->streamId = 42;
+    if (notifyDbUid != 0) {
+      stream.pCreate->notifyPersist = 1;
+      stream.pCreate->notifyDb = taosStrdup("1.notify");
+      stream.pCreate->notifyDbUid = notifyDbUid;
+      stream.pCreate->notifyVgId = 17;
+      stream.pCreate->notifyStbSuid = 789;
+      stream.pCreate->notifyStbColVer = 1;
+      stream.pCreate->notifyCtbUid = 456;
+      stream.pCreate->outTblType = TSDB_NORMAL_TABLE;
+      stream.pCreate->nodelayCreateSubtable = 1;
+      stream.pCreate->outTblVgId = 25;
+    }
     stream.txnId = txnId_;
     stream.txnStatus = status;
+    stream.txnNotifyDropVgId = dropVgId;
     ASSERT_TRUE(WriteRaw(mndStreamActionEncode(&stream), SDB_STATUS_READY));
     tFreeStreamObj(&stream);
   }
@@ -24410,6 +26179,78 @@ class MndTxnRestoreShadowRebuildTest : public MndTxnPendingStreamCreateTest {
 
   bool savedDisableStream_ = false;
 };
+
+TEST_F(MndTxnRestoreShadowRebuildTest, RestoresNotifyParticipantAlongsideClientParticipants) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndInitVgroup(&node_));
+  SVgObj notifyVgroup = {};
+  notifyVgroup.vgId = 17;
+  notifyVgroup.dbUid = 900;
+  notifyVgroup.replica = 1;
+  ASSERT_TRUE(WriteRaw(mndVgroupActionEncode(&notifyVgroup), SDB_STATUS_READY));
+  SVgObj otherVgroup = {};
+  otherVgroup.vgId = 21;
+  otherVgroup.dbUid = notifyVgroup.dbUid;
+  otherVgroup.replica = 1;
+  ASSERT_TRUE(WriteRaw(mndVgroupActionEncode(&otherVgroup), SDB_STATUS_READY));
+  ASSERT_TRUE(WriteUserTxn());
+
+  for (EMetaTxnStatus status : {META_TXN_PRE_CREATE, META_TXN_PRE_DROP, META_TXN_PRE_CREATE_DROP}) {
+    SCOPED_TRACE(status);
+    const int32_t dropVgId = 19;
+    WriteStreamMarker(status, notifyVgroup.dbUid, status == META_TXN_PRE_CREATE ? 0 : dropVgId);
+    mndTxnHandleBecomeLeader(&node_);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, sdbAfterRestored(node_.pSdb));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, mndTxnAddVgId(&node_, txnId_, 23));
+
+    auto *txn = static_cast<STxnObj *>(sdbAcquire(node_.pSdb, SDB_TXN, &txnId_));
+    ASSERT_NE(nullptr, txn);
+    SHashObj *participants = mndCollectTxnVgroupIds(&node_, txn);
+    sdbRelease(node_.pSdb, txn);
+    ASSERT_NE(nullptr, participants);
+    const int32_t clientVgroup = 23;
+    EXPECT_NE(nullptr, taosHashGet(participants, &clientVgroup, sizeof(clientVgroup)));
+    const int32_t expectedVgroup = status == META_TXN_PRE_DROP ? dropVgId : notifyVgroup.vgId;
+    EXPECT_NE(nullptr, taosHashGet(participants, &expectedVgroup, sizeof(expectedVgroup)));
+    const int32_t outputVgroup = 25;
+    EXPECT_EQ(status != META_TXN_PRE_DROP, taosHashGet(participants, &outputVgroup, sizeof(outputVgroup)) != nullptr);
+    if (status == META_TXN_PRE_CREATE_DROP) {
+      EXPECT_NE(nullptr, taosHashGet(participants, &dropVgId, sizeof(dropVgId)));
+    }
+    EXPECT_EQ(nullptr, taosHashGet(participants, &otherVgroup.vgId, sizeof(otherVgroup.vgId)));
+    taosHashCleanup(participants);
+  }
+}
+
+TEST_F(MndTxnRestoreShadowRebuildTest, RestoresRelocatedDropMarkerParticipant) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndInitDb(&node_));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, mndInitVgroup(&node_));
+  SDbObj notifyDb = {};
+  notifyDb.uid = 900;
+  tstrncpy(notifyDb.name, "1.notify", sizeof(notifyDb.name));
+  ASSERT_TRUE(WriteRaw(mndDbActionEncode(&notifyDb), SDB_STATUS_READY));
+
+  SVgObj notifyVgroup = {};
+  notifyVgroup.vgId = 21;
+  notifyVgroup.dbUid = notifyDb.uid;
+  notifyVgroup.replica = 1;
+  notifyVgroup.hashEnd = UINT32_MAX;
+  tstrncpy(notifyVgroup.dbName, notifyDb.name, sizeof(notifyVgroup.dbName));
+  ASSERT_TRUE(WriteRaw(mndVgroupActionEncode(&notifyVgroup), SDB_STATUS_READY));
+
+  ASSERT_TRUE(WriteUserTxn());
+  const int32_t previousVgroup = 19;
+  WriteStreamMarker(META_TXN_PRE_DROP, notifyDb.uid, previousVgroup);
+  mndTxnHandleBecomeLeader(&node_);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, sdbAfterRestored(node_.pSdb));
+
+  auto *txn = static_cast<STxnObj *>(sdbAcquire(node_.pSdb, SDB_TXN, &txnId_));
+  ASSERT_NE(nullptr, txn);
+  SHashObj *participants = mndCollectTxnVgroupIds(&node_, txn);
+  sdbRelease(node_.pSdb, txn);
+  ASSERT_NE(nullptr, participants);
+  EXPECT_NE(nullptr, taosHashGet(participants, &notifyVgroup.vgId, sizeof(notifyVgroup.vgId)));
+  taosHashCleanup(participants);
+}
 
 TEST_F(MndTxnRestoreShadowRebuildTest, RepeatRestoreRebuildsShadowOpsFromCurrentSdb) {
   ASSERT_TRUE(WriteUserTxn());
@@ -24568,6 +26409,508 @@ TEST(MndStreamOfflineMiniMnode, BecomeNotLeaderToleratesUninitializedMgmt) {
   msmHandleBecomeNotLeader(&node);
 
   SUCCEED();
+}
+
+class MndStreamNotifyDropDbTest : public MndTxnRestoreShadowRebuildTest {
+ protected:
+  void WriteStream(const char *streamName, const char *streamDb, int64_t streamId, int8_t notifyPersist,
+                   const char *notifyDb, int64_t notifyDbUid, uint64_t notifyCtbUid) {
+    SStreamObj stream = BuildMinimalStreamObj();
+    ASSERT_NE(stream.pCreate, nullptr);
+    taosMemoryFreeClear(stream.pCreate->name);
+    stream.pCreate->name = taosStrdup(streamName);
+    tstrncpy(stream.name, streamName, sizeof(stream.name));
+    taosMemoryFreeClear(stream.pCreate->streamDB);
+    stream.pCreate->streamDB = taosStrdup(streamDb);
+    stream.pCreate->streamId = streamId;
+    stream.pCreate->notifyPersist = notifyPersist;
+    if (notifyDb != nullptr) stream.pCreate->notifyDb = taosStrdup(notifyDb);
+    stream.pCreate->notifyDbUid = notifyDbUid;
+    stream.pCreate->notifyCtbUid = notifyCtbUid;
+    stream.pCreate->notifyStbSuid = 789;
+    stream.pCreate->notifyStbColVer = 1;
+    stream.pCreate->notifyVgId = 1;
+    ASSERT_TRUE(WriteRaw(mndStreamActionEncode(&stream), SDB_STATUS_READY));
+    tFreeStreamObj(&stream);
+  }
+
+  static SDbObj DroppedDb(const char *name, int64_t uid) {
+    SDbObj db = {};
+    tstrncpy(db.name, name, sizeof(db.name));
+    db.uid = uid;
+    return db;
+  }
+
+  static SStreamNotifyTxnOp LegacyDropDbOp(SStreamNotifyOpTarget *target) {
+    SStreamNotifyTxnOp op = {};
+    op.version = STREAM_NOTIFY_OP_VERSION;
+    op.op = STREAM_NOTIFY_OPK_DROP_DATABASE;
+    op.phase = STREAM_NOTIFY_PHASE_PREPARING;
+    op.dbUid = 1001;
+    tstrncpy(op.dbFName, "1.test", sizeof(op.dbFName));
+    op.numOfTargets = 1;
+    op.pTargets = target;
+    target->streamId = 12;
+    target->notifyDbUid = 900;
+    target->notifyCtbUid = 901;
+    tstrncpy(target->streamName, "1.test.ext", sizeof(target->streamName));
+    tstrncpy(target->notifyDbFName, "9.notify", sizeof(target->notifyDbFName));
+    return op;
+  }
+};
+
+TEST_F(MndStreamNotifyDropDbTest, DropPreparationLeavesStreamsDeployable) {
+  WriteStream("1.test.notify", "1.test", 11, 1, "1.test", 100, 101);
+  WriteStream("1.test.plain", "1.test", 12, 0, nullptr, 0, 0);
+  WriteStream("1.test.external", "1.test", 13, 1, "9.notify", 900, 901);
+  SDbObj db = DroppedDb("1.test", 100);
+
+  STrans *pTrans = mndTransCreate(&node_, TRN_POLICY_RETRY, TRN_CONFLICT_DB, nullptr, "drop-db");
+  ASSERT_NE(pTrans, nullptr);
+  EXPECT_EQ(mndDropStreamByDb(&node_, pTrans, &db), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(0U, taosArrayGetSize(pTrans->redoActions));
+  EXPECT_EQ(pTrans->stopFunc, TRANS_STOP_FUNC_STREAM_DROP_BATCH);
+  if (pTrans->param != nullptr) {
+    EXPECT_EQ(static_cast<SStreamDropBatchTransParam *>(pTrans->param)->numOfStreams, 3);
+  } else {
+    ADD_FAILURE() << "Missing post-commit undeploy batch";
+  }
+  mndTransDrop(pTrans);
+
+  for (const char *name : {"1.test.notify", "1.test.plain", "1.test.external"}) {
+    SStreamObj *pStream = nullptr;
+    ASSERT_EQ(mndAcquireStream(&node_, const_cast<char *>(name), &pStream), TSDB_CODE_SUCCESS);
+    ASSERT_NE(pStream, nullptr);
+    EXPECT_EQ(atomic_load_8(&pStream->userDropped), 0);
+    mndReleaseStream(&node_, pStream);
+  }
+}
+
+// The resume decisions are what a new leader acts on after a restart. They are forward-only after
+// the commit decision, and they key on the database uid so a recreated same-name database is never
+// mistaken for the target the record was written for.
+TEST(MndStreamNotifyDropDbResumeTest, DecisionIsForwardOnlyAndUidChecked) {
+  SStreamNotifyTxnOp op = {};
+  op.version = STREAM_NOTIFY_OP_VERSION;
+  op.op = STREAM_NOTIFY_OPK_DROP_DATABASE;
+  op.dbUid = 1001;
+
+  SDbObj same = {};
+  same.uid = 1001;
+  SDbObj replacement = {};
+  replacement.uid = 2002;
+
+  SStreamNotifyOpResumeStep step = {};
+
+  op.phase = STREAM_NOTIFY_PHASE_PREPARING;
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &same, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_NONE);
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, nullptr, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_RETIRE);
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &replacement, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_RETIRE);
+
+  op.phase = STREAM_NOTIFY_PHASE_COMMIT_DECIDED;
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &same, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_FORWARD);
+  EXPECT_EQ(step.nextPhase, STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED);
+
+  op.phase = STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED;
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &same, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_FORWARD);
+  EXPECT_EQ(step.nextPhase, STREAM_NOTIFY_PHASE_DB_DROPPING);
+
+  op.phase = STREAM_NOTIFY_PHASE_DB_DROPPING;
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &same, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_NONE);
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, nullptr, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_FORWARD);
+  EXPECT_EQ(step.nextPhase, STREAM_NOTIFY_PHASE_DONE);
+
+  op.phase = STREAM_NOTIFY_PHASE_DONE;
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &same, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_RETIRE);
+  op.phase = STREAM_NOTIFY_PHASE_ABORTED;
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &same, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_RETIRE);
+
+  op.phase = STREAM_NOTIFY_PHASE_ABORTING;
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &same, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_FORWARD);
+  EXPECT_EQ(step.nextPhase, STREAM_NOTIFY_PHASE_ABORTED);
+
+  op.phase = 0;
+  EXPECT_NE(mndStreamNotifyOpDecide(&op, &same, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(mndStreamNotifyOpDecide(nullptr, &same, &step), TSDB_CODE_INVALID_PARA);
+}
+
+TEST(MndStreamNotifyDropDbResumeTest, StreamDropOperationSkipsTheDbDroppingPhase) {
+  SStreamNotifyTxnOp op = {};
+  op.version = STREAM_NOTIFY_OP_VERSION;
+  op.op = STREAM_NOTIFY_OPK_DROP;
+  op.phase = STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED;
+  op.dbUid = 1001;
+
+  SStreamNotifyOpResumeStep step = {};
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, nullptr, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_FORWARD);
+  EXPECT_EQ(step.nextPhase, STREAM_NOTIFY_PHASE_DONE);
+}
+
+// DS §6.5 recovery: a record is read back from SDB at every phase a restart can observe, and the
+// decision a new leader takes from it is what these tests pin down.
+TEST_F(MndStreamNotifyDropDbTest, NotifyPersistDropDbResumePhases) {
+  SStreamNotifyOpTarget target = {};
+  SStreamNotifyTxnOp op = LegacyDropDbOp(&target);
+  op.txnId = txnId_;
+
+  struct {
+    int8_t phase;
+    bool   dbPresent;
+    int64_t dbUid;
+    int8_t expectAction;
+    int8_t expectPhase;
+  } phases[] = {
+      // A database that still exists with the original uid keeps the record: the drop the record
+      // was written for has not landed, and nothing about the database may be dropped before the
+      // decision exists.
+      {STREAM_NOTIFY_PHASE_PREPARING, true, 1001, STREAM_NOTIFY_OP_RESUME_NONE, STREAM_NOTIFY_PHASE_PREPARING},
+      // After the decision the phases only move forward, whether or not the database is still there
+      // to be seen: a committed drop is never rolled back by a timeout or a restart.
+      {STREAM_NOTIFY_PHASE_COMMIT_DECIDED, false, 0, STREAM_NOTIFY_OP_RESUME_FORWARD,
+       STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED},
+      {STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED, false, 0, STREAM_NOTIFY_OP_RESUME_FORWARD,
+       STREAM_NOTIFY_PHASE_DB_DROPPING},
+      // Stuck in the database-dropping phase: the child transaction still owns the drop and the
+      // record keeps waiting for it.
+      {STREAM_NOTIFY_PHASE_DB_DROPPING, true, 1001, STREAM_NOTIFY_OP_RESUME_NONE, STREAM_NOTIFY_PHASE_DB_DROPPING},
+      {STREAM_NOTIFY_PHASE_DB_DROPPING, false, 0, STREAM_NOTIFY_OP_RESUME_FORWARD, STREAM_NOTIFY_PHASE_DONE},
+      {STREAM_NOTIFY_PHASE_DONE, false, 0, STREAM_NOTIFY_OP_RESUME_RETIRE, STREAM_NOTIFY_PHASE_DONE},
+  };
+
+  for (auto &phase : phases) {
+    op.phase = phase.phase;
+    SDbObj present = DroppedDb("1.test", phase.dbUid);
+    SStreamNotifyOpResumeStep step = {};
+    ASSERT_EQ(mndStreamNotifyOpDecide(&op, phase.dbPresent ? &present : nullptr, &step), TSDB_CODE_SUCCESS)
+        << "phase " << static_cast<int32_t>(phase.phase);
+    EXPECT_EQ(step.action, phase.expectAction) << "phase " << static_cast<int32_t>(phase.phase);
+    if (phase.expectAction == STREAM_NOTIFY_OP_RESUME_FORWARD) {
+      EXPECT_EQ(step.nextPhase, phase.expectPhase) << "phase " << static_cast<int32_t>(phase.phase);
+    }
+  }
+
+}
+
+// The child drop transaction identity has to survive the round trip through SDB, and a replay must
+// converge on the transaction that already exists instead of starting a second one.
+TEST_F(MndStreamNotifyDropDbTest, NotifyPersistDropDbChildTransLink) {
+  SStreamNotifyOpTarget target = {};
+  SStreamNotifyTxnOp op = LegacyDropDbOp(&target);
+  op.txnId = txnId_;
+  op.phase = STREAM_NOTIFY_PHASE_DB_DROPPING;
+
+  EXPECT_EQ(mndStreamNotifyOpChildTransId(&op), 0);
+  ASSERT_EQ(mndStreamNotifyOpSetChildTransId(&op, 77), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(mndStreamNotifyOpChildTransId(&op), 77);
+  // Same step replayed: converges, no error, no second child.
+  ASSERT_EQ(mndStreamNotifyOpSetChildTransId(&op, 77), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(mndStreamNotifyOpChildTransId(&op), 77);
+  // A different child while one is linked is refused rather than silently replaced.
+  EXPECT_EQ(mndStreamNotifyOpSetChildTransId(&op, 78), TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_EQ(mndStreamNotifyOpChildTransId(&op), 77);
+  EXPECT_EQ(mndStreamNotifyOpSetChildTransId(&op, 0), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(mndStreamNotifyOpChildTransId(nullptr), 0);
+
+  SEncoder encoder = {};
+  tEncoderInit(&encoder, nullptr, 0);
+  ASSERT_EQ(tEncodeSStreamNotifyTxnOp(&encoder, &op), TSDB_CODE_SUCCESS);
+  const int32_t size = encoder.pos;
+  tEncoderClear(&encoder);
+  ASSERT_GT(size, 0);
+
+  std::vector<uint8_t> buf(size);
+  tEncoderInit(&encoder, buf.data(), size);
+  ASSERT_EQ(tEncodeSStreamNotifyTxnOp(&encoder, &op), TSDB_CODE_SUCCESS);
+  tEncoderClear(&encoder);
+
+  SStreamNotifyTxnOp decoded = {};
+  SDecoder           decoder = {};
+  tDecoderInit(&decoder, buf.data(), size);
+  ASSERT_EQ(tDecodeSStreamNotifyTxnOp(&decoder, &decoded), TSDB_CODE_SUCCESS);
+  tDecoderClear(&decoder);
+  EXPECT_EQ(mndStreamNotifyOpChildTransId(&decoded), 77);
+  ASSERT_EQ(decoded.numOfTargets, 1);
+  EXPECT_EQ(decoded.pTargets[0].streamId, 12);
+  tDestroySStreamNotifyTxnOp(&decoded);
+
+}
+
+// A record describes one database identity. A database recreated under the same name is a different
+// target, so no phase may hand it the operation: that is the fence that keeps a stale record from
+// touching objects that came after it.
+TEST(MndStreamNotifyDropDbResumeTest, NotifyPersistDropDbConflictFence) {
+  SStreamNotifyTxnOp op = {};
+  op.version = STREAM_NOTIFY_OP_VERSION;
+  op.op = STREAM_NOTIFY_OPK_DROP_DATABASE;
+  op.dbUid = 1001;
+
+  SDbObj replacement = {};
+  tstrncpy(replacement.name, "1.test", sizeof(replacement.name));
+  replacement.uid = 2002;
+
+  SStreamNotifyOpResumeStep step = {};
+  const int8_t phases[] = {STREAM_NOTIFY_PHASE_PREPARING,   STREAM_NOTIFY_PHASE_COMMIT_DECIDED,
+                           STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED, STREAM_NOTIFY_PHASE_DB_DROPPING};
+  for (int8_t phase : phases) {
+    op.phase = phase;
+    ASSERT_EQ(mndStreamNotifyOpDecide(&op, &replacement, &step), TSDB_CODE_SUCCESS);
+    if (phase == STREAM_NOTIFY_PHASE_PREPARING) {
+      // Before the decision, a replacement under the same name means the original target is gone:
+      // nothing is left to protect.
+      EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_RETIRE);
+    } else if (phase == STREAM_NOTIFY_PHASE_DB_DROPPING) {
+      // The drop of the original database already happened, so the operation finishes against the
+      // replacement rather than dropping it.
+      EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_FORWARD);
+      EXPECT_EQ(step.nextPhase, STREAM_NOTIFY_PHASE_DONE);
+    } else {
+      // A decided operation keeps moving; the fence is that it never adopts the replacement uid.
+      EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_FORWARD);
+    }
+  }
+}
+
+// A stream that persists notifications keeps its tasks alive until the drop commits: tearing them
+// down eagerly cannot be undone if the drop rolls back.
+class MndStreamNotifyDropUndeployTest : public MndTxnRestoreShadowRebuildTest {
+ protected:
+  void WriteStream(const char *streamName, int64_t streamId, int8_t notifyPersist, const char *notifyDb,
+                   int64_t notifyDbUid, uint64_t notifyCtbUid) {
+    SStreamObj stream = BuildMinimalStreamObj();
+    ASSERT_NE(stream.pCreate, nullptr);
+    taosMemoryFreeClear(stream.pCreate->name);
+    stream.pCreate->name = taosStrdup(streamName);
+    tstrncpy(stream.name, streamName, sizeof(stream.name));
+    taosMemoryFreeClear(stream.pCreate->streamDB);
+    stream.pCreate->streamDB = taosStrdup("1.src");
+    stream.pCreate->streamId = streamId;
+    stream.pCreate->notifyPersist = notifyPersist;
+    if (notifyDb != nullptr) stream.pCreate->notifyDb = taosStrdup(notifyDb);
+    stream.pCreate->notifyDbUid = notifyDbUid;
+    stream.pCreate->notifyCtbUid = notifyCtbUid;
+    stream.pCreate->notifyStbSuid = 789;
+    stream.pCreate->notifyStbColVer = 1;
+    stream.pCreate->notifyVgId = 1;
+    ASSERT_TRUE(WriteRaw(mndStreamActionEncode(&stream), SDB_STATUS_READY));
+    tFreeStreamObj(&stream);
+  }
+
+  SStreamObj *Acquire(const char *streamName) {
+    SStreamObj *pStream = nullptr;
+    EXPECT_EQ(mndAcquireStream(&node_, const_cast<char *>(streamName), &pStream), TSDB_CODE_SUCCESS);
+    return pStream;
+  }
+};
+
+TEST_F(MndStreamNotifyDropUndeployTest, OnlyNotifyStreamsDeferTheirTaskTeardown) {
+  WriteStream("1.src.notify", 21, 1, "1.notify", 700, 701);
+  WriteStream("1.src.plain", 22, 0, nullptr, 0, 0);
+
+  SArray *batch = nullptr;
+
+  SStreamObj *pNotify = Acquire("1.src.notify");
+  ASSERT_NE(pNotify, nullptr);
+  ASSERT_EQ(mndStreamDeferDropUndeploy(&node_, pNotify, &batch), TSDB_CODE_SUCCESS);
+  mndReleaseStream(&node_, pNotify);
+
+  ASSERT_NE(batch, nullptr);
+  ASSERT_EQ(taosArrayGetSize(batch), 1);
+  const SStreamDropBatchEntry *pEntry = (const SStreamDropBatchEntry *)taosArrayGet(batch, 0);
+  EXPECT_EQ(pEntry->streamId, 21);
+  EXPECT_STREQ(pEntry->streamName, "1.src.notify");
+
+  // A stream without notification persistence keeps the immediate teardown and never joins the
+  // deferred batch.
+  SStreamObj *pPlain = Acquire("1.src.plain");
+  ASSERT_NE(pPlain, nullptr);
+  ASSERT_EQ(mndStreamDeferDropUndeploy(&node_, pPlain, &batch), TSDB_CODE_SUCCESS);
+  mndReleaseStream(&node_, pPlain);
+  EXPECT_EQ(taosArrayGetSize(batch), 1);
+
+  STrans *pTrans = mndTransCreate(&node_, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, nullptr, "drop-defer");
+  ASSERT_NE(pTrans, nullptr);
+  EXPECT_EQ(mndStreamFlushDropUndeploy(pTrans, &batch), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(batch, nullptr);
+  EXPECT_EQ(pTrans->stopFunc, TRANS_STOP_FUNC_STREAM_DROP_BATCH);
+  EXPECT_EQ(pTrans->stopCbState, TRANS_STOP_CB_PENDING);
+  ASSERT_EQ(pTrans->paramLen,
+            (int32_t)(sizeof(SStreamDropBatchTransParam) + sizeof(SStreamDropBatchEntry)));
+
+  // The committed drop undeploys exactly the collected stream and survives the param layout.
+  mndStreamDropBatchTransStopped(&node_, pTrans->param, pTrans->paramLen);
+  mndTransDrop(pTrans);
+}
+
+TEST_F(MndStreamNotifyDropUndeployTest, StopCallbackSkipsStreamsThatAreStillInTheCatalog) {
+  WriteStream("1.src.kept", 31, 1, "1.notify", 700, 701);
+
+  SHashObj *savedMap = mStreamMgmt.streamMap;
+  int8_t    savedActive = mStreamMgmt.active;
+  int8_t    savedState = mStreamMgmt.state;
+  mStreamMgmt.streamMap = taosHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  ASSERT_NE(mStreamMgmt.streamMap, nullptr);
+  mStreamMgmt.active = 1;
+  mStreamMgmt.state = MND_STM_STATE_NORMAL;
+
+  int64_t keptId = 31, goneId = 99;
+  SStmStatus kept = {}, gone = {};
+  ASSERT_EQ(taosHashPut(mStreamMgmt.streamMap, &keptId, sizeof(keptId), &kept, sizeof(kept)), 0);
+  ASSERT_EQ(taosHashPut(mStreamMgmt.streamMap, &goneId, sizeof(goneId), &gone, sizeof(gone)), 0);
+
+  const int32_t numOfStreams = 2;
+  const int32_t paramLen =
+      (int32_t)(sizeof(SStreamDropBatchTransParam) + numOfStreams * sizeof(SStreamDropBatchEntry));
+  auto *pParam = (SStreamDropBatchTransParam *)taosMemoryCalloc(1, paramLen);
+  ASSERT_NE(pParam, nullptr);
+  pParam->numOfStreams = numOfStreams;
+  pParam->entries[0].streamId = 31;
+  tstrncpy(pParam->entries[0].streamName, "1.src.kept", sizeof(pParam->entries[0].streamName));
+  // This stream's drop committed, so it is no longer in the catalog.
+  pParam->entries[1].streamId = 99;
+  tstrncpy(pParam->entries[1].streamName, "1.src.gone", sizeof(pParam->entries[1].streamName));
+
+  mndStreamDropBatchTransStopped(&node_, pParam, paramLen);
+
+  // A stream whose drop rolled back is still there, so its deployment was never torn down...
+  auto *pKept = (SStmStatus *)taosHashGet(mStreamMgmt.streamMap, &keptId, sizeof(keptId));
+  ASSERT_NE(pKept, nullptr);
+  EXPECT_EQ(atomic_load_8(&pKept->stopped), 0);
+  // ...while the committed one is torn down.
+  auto *pGone = (SStmStatus *)taosHashGet(mStreamMgmt.streamMap, &goneId, sizeof(goneId));
+  ASSERT_NE(pGone, nullptr);
+  EXPECT_EQ(atomic_load_8(&pGone->stopped), 2);
+
+  taosHashCleanup(mStreamMgmt.streamMap);
+  mStreamMgmt.streamMap = savedMap;
+  mStreamMgmt.active = savedActive;
+  mStreamMgmt.state = savedState;
+
+  SStreamObj *pCheck = Acquire("1.src.kept");
+  ASSERT_NE(pCheck, nullptr);
+  mndReleaseStream(&node_, pCheck);
+  taosMemoryFree(pParam);
+}
+
+TEST_F(MndStreamNotifyDropUndeployTest, DeferHelpersRejectMissingArguments) {
+  SArray *batch = nullptr;
+  EXPECT_EQ(mndStreamDeferDropUndeploy(&node_, nullptr, &batch), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(mndStreamDeferDropUndeploy(nullptr, nullptr, &batch), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(batch, nullptr);
+
+  // Nothing collected means no callback at all, so a plain drop stays byte-for-byte as it was.
+  STrans *pTrans = mndTransCreate(&node_, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, nullptr, "drop-defer-3");
+  ASSERT_NE(pTrans, nullptr);
+  EXPECT_EQ(mndStreamFlushDropUndeploy(pTrans, &batch), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(pTrans->stopFunc, 0);
+  mndStreamDropBatchTransStopped(&node_, nullptr, 0);
+  mndStreamDropBatchTransStopped(&node_, pTrans->param, 4);
+  mndTransDrop(pTrans);
+}
+
+// An implicit coordinator has no client connection to lean on: every decision has to be taken from
+// the persisted record alone. These tests interrupt the operation at every phase a leader switch can
+// observe and check that the recovered decision matches the one taken before the interruption.
+TEST_F(MndStreamNotifyDropDbTest, NotifyPersistImplicitTxnRecovery) {
+  SStreamNotifyOpTarget target = {};
+  SStreamNotifyTxnOp op = LegacyDropDbOp(&target);
+  op.txnId = txnId_;
+
+  const int8_t phases[] = {STREAM_NOTIFY_PHASE_PREPARING,   STREAM_NOTIFY_PHASE_COMMIT_DECIDED,
+                           STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED, STREAM_NOTIFY_PHASE_DB_DROPPING,
+                           STREAM_NOTIFY_PHASE_DONE};
+  for (int8_t phase : phases) {
+    op.phase = phase;
+
+    // Decide once with the record in hand...
+    SStreamNotifyOpResumeStep before = {};
+    ASSERT_EQ(mndStreamNotifyOpDecide(&op, nullptr, &before), TSDB_CODE_SUCCESS);
+
+    // ...then lose the leader: the record is rebuilt from its bytes with no in-memory state at all.
+    SEncoder encoder = {};
+    tEncoderInit(&encoder, nullptr, 0);
+    ASSERT_EQ(tEncodeSStreamNotifyTxnOp(&encoder, &op), TSDB_CODE_SUCCESS);
+    const int32_t size = encoder.pos;
+    tEncoderClear(&encoder);
+    std::vector<uint8_t> buf(size);
+    tEncoderInit(&encoder, buf.data(), size);
+    ASSERT_EQ(tEncodeSStreamNotifyTxnOp(&encoder, &op), TSDB_CODE_SUCCESS);
+    tEncoderClear(&encoder);
+
+    SStreamNotifyTxnOp recovered = {};
+    SDecoder           decoder = {};
+    tDecoderInit(&decoder, buf.data(), size);
+    ASSERT_EQ(tDecodeSStreamNotifyTxnOp(&decoder, &recovered), TSDB_CODE_SUCCESS);
+    tDecoderClear(&decoder);
+    EXPECT_EQ(recovered.phase, phase);
+    EXPECT_EQ(recovered.txnId, op.txnId);
+    ASSERT_EQ(recovered.numOfTargets, 1);
+    EXPECT_EQ(recovered.pTargets[0].streamId, 12);
+    EXPECT_EQ(recovered.pTargets[0].notifyCtbUid, 901);
+
+    // The recovered leader takes the same decision: recovery never changes the outcome.
+    SStreamNotifyOpResumeStep after = {};
+    ASSERT_EQ(mndStreamNotifyOpDecide(&recovered, nullptr, &after), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(after.action, before.action) << "phase " << static_cast<int32_t>(phase);
+    EXPECT_EQ(after.nextPhase, before.nextPhase) << "phase " << static_cast<int32_t>(phase);
+
+    // A formed commit decision is irreversible: once decided, no phase resumes into a rollback.
+    if (phase != STREAM_NOTIFY_PHASE_PREPARING && phase != STREAM_NOTIFY_PHASE_DONE) {
+      EXPECT_EQ(after.action, STREAM_NOTIFY_OP_RESUME_FORWARD) << "phase " << static_cast<int32_t>(phase);
+      EXPECT_NE(after.nextPhase, STREAM_NOTIFY_PHASE_ABORTING);
+      EXPECT_NE(after.nextPhase, STREAM_NOTIFY_PHASE_ABORTED);
+      EXPECT_TRUE(mndStreamNotifyOpPhaseAllowed(phase, after.nextPhase));
+    }
+    tDestroySStreamNotifyTxnOp(&recovered);
+  }
+
+}
+
+// Before the commit decision exists the operation must be able to disappear: the database keeps its
+// data, no child transaction is ever linked, and a same-name replacement object is left alone.
+TEST_F(MndStreamNotifyDropDbTest, NotifyPersistExplicitRollback) {
+  SDbObj db = DroppedDb("1.test", 1001);
+
+  SStreamNotifyOpTarget target = {};
+  SStreamNotifyTxnOp op = LegacyDropDbOp(&target);
+  op.txnId = txnId_;
+
+  // Rollback with the original database still in place: nothing has been given away yet, so the
+  // operation simply stops being worked on.
+  SStreamNotifyOpResumeStep step = {};
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &db, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_NONE);
+  EXPECT_EQ(step.nextPhase, STREAM_NOTIFY_PHASE_PREPARING);
+
+  // An uncommitted operation never links a child drop transaction, so a rollback cannot leave one
+  // behind to finish the drop the user never decided.
+  EXPECT_EQ(mndStreamNotifyOpChildTransId(&op), 0);
+
+  // Rollback that raced a same-name recreation: the original uid is gone, so the record retires
+  // rather than acting on the replacement.
+  SDbObj replacement = DroppedDb("1.test", 2002);
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &replacement, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_RETIRE);
+
+  // The explicit abort path ends in ABORTED and is retired there, never restarted.
+  op.phase = STREAM_NOTIFY_PHASE_ABORTED;
+  ASSERT_EQ(mndStreamNotifyOpDecide(&op, &db, &step), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(step.action, STREAM_NOTIFY_OP_RESUME_RETIRE);
+
+  // A record that names a target it cannot describe is refused instead of guessed at.
+  op.phase = 0;
+  EXPECT_EQ(mndStreamNotifyOpDecide(&op, &db, &step), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(mndStreamNotifyOpDecide(nullptr, &db, &step), TSDB_CODE_INVALID_PARA);
 }
 
 // Regression guard for the stream page snapshot: streamMap stores SStmStatus

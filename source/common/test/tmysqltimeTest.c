@@ -348,7 +348,46 @@ static int32_t checkFormatNumberSigns(void) {
   return 0;
 }
 
+static int checkTimeStampUnit(void) {
+  static const char* const names[] = {"MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY",
+                                      "WEEK",        "MONTH",  "QUARTER", "YEAR"};
+  for (int32_t i = 0; i < 9; ++i) CHECK(tMysqlParseTimeStampUnit(names[i]) == (EMySqlTimeUnit)i);
+  CHECK(tMysqlParseTimeStampUnit("microsecond") == MYSQL_UNIT_MICROSECOND);
+  CHECK(tMysqlParseTimeStampUnit("Year") == MYSQL_UNIT_YEAR);
+  CHECK(tMysqlParseTimeStampUnit(NULL) == MYSQL_UNIT_INVALID);
+  CHECK(tMysqlParseTimeStampUnit("") == MYSQL_UNIT_INVALID);
+  CHECK(tMysqlParseTimeStampUnit("SQL_TSI_DAY") == MYSQL_UNIT_INVALID);
+  CHECK(tMysqlParseTimeStampUnit("FRAC_SECOND") == MYSQL_UNIT_INVALID);
+  CHECK(tMysqlParseTimeStampUnit("DAY_HOUR") == MYSQL_UNIT_INVALID);
+  // The full table (EXTRACT): all twenty words parse to their own enum value, in either case, and nothing else does.
+  static const char* const allNames[] = {"MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH",
+                                         "QUARTER", "YEAR", "SECOND_MICROSECOND", "MINUTE_MICROSECOND",
+                                         "MINUTE_SECOND", "HOUR_MICROSECOND", "HOUR_SECOND", "HOUR_MINUTE",
+                                         "DAY_MICROSECOND", "DAY_SECOND", "DAY_MINUTE", "DAY_HOUR", "YEAR_MONTH"};
+  CHECK((int32_t)(sizeof(allNames) / sizeof(allNames[0])) == (int32_t)MYSQL_UNIT_INVALID);
+  for (int32_t i = 0; i < (int32_t)MYSQL_UNIT_INVALID; ++i) {
+    CHECK(tMysqlParseTimeUnit(allNames[i]) == (EMySqlTimeUnit)i);
+    // TIMESTAMPDIFF / TIMESTAMPADD accept only the first nine.
+    CHECK(tMysqlParseTimeStampUnit(allNames[i]) == (i <= (int32_t)MYSQL_UNIT_YEAR ? (EMySqlTimeUnit)i : MYSQL_UNIT_INVALID));
+  }
+  CHECK(tMysqlParseTimeUnit("day_hour") == MYSQL_UNIT_DAY_HOUR);
+  CHECK(tMysqlParseTimeUnit("Year_Month") == MYSQL_UNIT_YEAR_MONTH);
+  CHECK(tMysqlParseTimeUnit(NULL) == MYSQL_UNIT_INVALID);
+  CHECK(tMysqlParseTimeUnit("") == MYSQL_UNIT_INVALID);
+  CHECK(tMysqlParseTimeUnit("DAY_") == MYSQL_UNIT_INVALID);
+  CHECK(tMysqlParseTimeUnit("DAYS") == MYSQL_UNIT_INVALID);
+  CHECK(tMysqlParseTimeUnit("SQL_TSI_DAY") == MYSQL_UNIT_INVALID);
+  CHECK(tMysqlTimeStampUnitPrefixLen("SQL_TSI_DAY", 11) == 8);
+  CHECK(tMysqlTimeStampUnitPrefixLen("sql_tsi_day", 11) == 8);
+  CHECK(tMysqlTimeStampUnitPrefixLen("SQL_TSI_MICROSECOND", 19) == 0);
+  CHECK(tMysqlTimeStampUnitPrefixLen("sql_tsi_microsecond", 19) == 0);
+  CHECK(tMysqlTimeStampUnitPrefixLen("DAY", 3) == 0);
+  CHECK(tMysqlTimeStampUnitPrefixLen("SQL_TSI_", 8) == 0);
+  return 0;
+}
+
 int main(void) {
+  CHECK(checkTimeStampUnit() == 0);
   CHECK(checkTextFractionRounding() == 0);
   CHECK(checkTimeRangeClipping() == 0);
   CHECK(checkFormatNumberSigns() == 0);
@@ -423,8 +462,30 @@ int main(void) {
   longPattern[MYSQL_TIME_MAX_TEXT_BYTES - 1] = 'x';
   longPattern[MYSQL_TIME_MAX_TEXT_BYTES] = '\0';
   CHECK(tMysqlFormatCivil(&civil, longPattern, MYSQL_TIME_MAX_TEXT_BYTES, longResult, sizeof(longResult)) ==
-        MYSQL_TIME_MAX_FORMAT_RESULT_BYTES);
+        MYSQL_TIME_MAX_FORMAT_RESULT_BYTES - 1);
   CHECK(strncmp(longResult, "11:59:59 PM", 11) == 0);
+  CHECK(longResult[MYSQL_TIME_MAX_FORMAT_RESULT_BYTES - 2] == 'x');
+
+  SMySqlCivilTime time = {.hour = 100, .minute = 2, .second = 3, .microsecond = 456, .hasTime = true};
+  const char*     timePattern = "%H|%k|%h|%I|%i|%l|%p|%r|%S|%s|%T|%f|%%|%q";
+  CHECK(tMysqlFormatTimeCivil(&time, timePattern, (int32_t)strlen(timePattern), result, sizeof(result)) > 0);
+  CHECK(strcmp(result, "100|100|04|04|02|4|AM|04:02:03 AM|03|03|100:02:03|000456|%|q") == 0);
+  CHECK(tMysqlFormatTimeCivil(&time, "%Y-%m-%c-%d-%e-%y", 17, result, sizeof(result)) > 0);
+  CHECK(strcmp(result, "0000-00-0-00-0-00") == 0);
+  const char* nullTimePatterns[] = {"%M", "%b", "%W", "%a", "%D", "%j", "%U", "%u", "%V", "%v", "%X", "%x", "%w"};
+  for (int32_t i = 0; i < (int32_t)(sizeof(nullTimePatterns) / sizeof(nullTimePatterns[0])); ++i) {
+    CHECK(tMysqlFormatTimeCivil(&time, nullTimePatterns[i], 2, result, sizeof(result)) == MYSQL_TIME_FORMAT_NULL);
+  }
+  CHECK(tMysqlFormatTimeCivil(&time, "abc%", 4, result, sizeof(result)) == 4);
+  CHECK(strcmp(result, "abc%") == 0);
+  CHECK(tMysqlFormatTimeCivil(&time, timePattern, (int32_t)strlen(timePattern), result, 8) < 0);
+  SMySqlCivilTime negativeTime = time;
+  negativeTime.negativeTime = true;
+  CHECK(tMysqlFormatTimeCivil(&negativeTime, "%H:%i:%s", 8, result, sizeof(result)) == 10);
+  CHECK(strcmp(result, "-100:02:03") == 0);
+  CHECK(tMysqlFormatTimeCivil(&negativeTime, longPattern, MYSQL_TIME_MAX_TEXT_BYTES, longResult,
+                              sizeof(longResult)) == MYSQL_TIME_MAX_FORMAT_RESULT_BYTES);
+  CHECK(longResult[0] == '-');
   CHECK(longResult[MYSQL_TIME_MAX_FORMAT_RESULT_BYTES - 1] == 'x');
 
   CHECK(tMysqlParseCivilFormat("May 1, 2013extra", 16, "%M %d, %Y", 9, &civil) == MYSQL_TIME_PARSE_OK);

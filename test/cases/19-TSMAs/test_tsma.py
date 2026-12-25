@@ -885,7 +885,8 @@ class TestTsma:
     def tsma_union(self):
         ctxs = []
         sql = 'select avg(c1) from test.meters union select avg(c1) from test.norm_tb'
-        ctx = TSMAQCBuilder().with_sql(sql).should_query_with_tsma('tsma2').should_query_with_tsma_ctb('test', 'tsma5', 'norm_tb').get_qc()
+        ctx = (TSMAQCBuilder().with_sql(sql).should_query_with_tsma('tsma2')
+               .should_query_with_tsma_ctb('test', 'tsma5', 'norm_tb').ignore_res_order(True).get_qc())
         ctxs.append(ctx)
         sql = 'select avg(c1), avg(c2) from test.meters where ts between "2018-09-17 09:00:00.000" and "2018-09-17 10:00:00.000" union select avg(c1), avg(c2) from  test.meters where ts between "2018-09-17 09:00:00.200" and "2018-09-17 10:23:19.800"'
         ctxs.append(TSMAQCBuilder().with_sql(sql)
@@ -893,7 +894,8 @@ class TestTsma:
                     .should_query_with_table("meters", '2018-09-17 10:00:00', '2018-09-17 10:00:00')
                     .should_query_with_table('meters', '2018-09-17 09:00:00.200', '2018-09-17 09:29:59:999')
                     .should_query_with_tsma('tsma2', '2018-09-17 09:30:00', '2018-09-17 09:59:59.999')
-                    .should_query_with_table('meters', '2018-09-17 10:00:00.000', '2018-09-17 10:23:19.800').get_qc())
+                    .should_query_with_table('meters', '2018-09-17 10:00:00.000', '2018-09-17 10:23:19.800')
+                    .ignore_res_order(True).get_qc())
         tdSql.query('show create table test.meters')
         self.check(ctxs)
         if not ignore_some_tests:
@@ -1886,7 +1888,16 @@ class TestTsma:
         tdSql.error('create tsma tsma_illegal on test.meters function(last(c1),last_row(c1)) interval(5m)',-2147471095) 
 
         #  Invalid function para type 
-        tdSql.error('create tsma tsma_illegal on test.meters function(avg(c8)) interval(5m)',-2147473406)  
+        tdSql.error('create tsma tsma_illegal on test.meters function(avg(c8)) interval(5m)',-2147473406)
+
+        # the hidden RECORD_RECV_TIME column is not a user column, so a tsma can never aggregate it
+        tdSql.execute('create stable test.meters_rt (ts timestamp, c1 int) tags (t1 int) record_recv_time 1')
+        tdSql.execute('create table test.norm_rt (ts timestamp, c1 int) record_recv_time 1')
+        tdSql.error('create tsma tsma_illegal on test.meters_rt function(count(_recv_time)) interval(5m)', -2147471096)
+        tdSql.error('create tsma tsma_illegal on test.meters_rt function(avg(c1), max(_recv_time)) interval(5m)', -2147471096)
+        tdSql.error('create tsma tsma_illegal on test.norm_rt function(last(_recv_time)) interval(5m)', -2147471096)
+        tdSql.execute('drop table test.norm_rt')
+        tdSql.execute('drop stable test.meters_rt')  
 
     def tsma_flush_query(self):
         tdSql.execute('insert into test.norm_tb (ts,c1,c2) values (now,1,2)(now+1s,2,3)(now+2s,2,3)(now+3s,2,3) (now+4s,1,2)(now+5s,2,3)(now+6s,2,3)(now+7s,2,3); select  /*+ skip_tsma()*/  avg(c1),avg(c2) from  test.norm_tb interval(10m);select  avg(c1),avg(c2) from  test.norm_tb interval(10m);select * from information_schema.ins_stream_tasks;', queryTimes=1)

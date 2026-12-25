@@ -38,6 +38,7 @@ class TestCompactDbConflict:
 
         History:
             - 2025-11-01 Alex Duan Migrated from uncatalog/system-test/6-cluster/test_compact_db_conflict.py
+            - 2026-10-15 wpan Check conflicts while management transactions are active
             - 2026-10-30 Observe active DDL transactions and propagate worker failures
 
         """
@@ -141,24 +142,17 @@ class TestCompactDbConflict:
 
     def RedistributeVGroups(self, p, newtdSql):
         tdLog.info("REDISTRIBUTE VGROUP start")
-        sql = f"REDISTRIBUTE VGROUP 5 DNODE 1"
-        newtdSql.execute(sql, show=True)
-        if self.wait_transactions_zero(atdSql=newtdSql) is False:
-            tdLog.exit(f"{sql} transaction not finished")
-            return False
+        newtdSql.query('show db.vgroups')
+        vgroups = list(newtdSql.queryResult)
+        moves = [(row[0], 1) for row in vgroups if row[3] != 1]
+        if not moves:
+            assert vgroups, "no vgroups available to redistribute"
+            moves = [(vgroups[0][0], 2), (vgroups[0][0], 1)]
+        for vgroup_id, dnode_id in moves:
+            sql = f"REDISTRIBUTE VGROUP {vgroup_id} DNODE {dnode_id}"
+            newtdSql.execute(sql, show=True)
+            assert self.wait_transactions_zero(atdSql=newtdSql), f"{sql} transaction not finished"
 
-        sql = f"REDISTRIBUTE VGROUP 4 DNODE 1"
-        newtdSql.execute(sql, show=True)
-        if self.wait_transactions_zero(atdSql=newtdSql) is False:
-            tdLog.exit(f"{sql} transaction not finished")
-            return False
-        
-        sql = f"REDISTRIBUTE VGROUP 3 DNODE 1"
-        newtdSql.execute(sql, show=True)
-        if self.wait_transactions_zero(atdSql=newtdSql) is False:
-            tdLog.exit(f"{sql} transaction not finished")
-            return False
-        
         return True
 
     def splitVgroupThread(self, p, newtdSql):

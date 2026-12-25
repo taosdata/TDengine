@@ -109,16 +109,19 @@ taos> select cast(_wstart as bigint) as ws, count(*) as c from ext_cx_src partit
           ws           |           c           |
 ================================================
          1700400000000 |                     1 |
+         1700400300000 |                     1 |
 
 taos> select cast(_wstart as bigint) as ws, count(*) as c from ext_cx_src partition by v2 external_window((select first(ts) fts, first(endtime), mark from ext_cx_win partition by mark) w) order by ws, c;
           ws           |           c           |
 ================================================
          1700400000000 |                     1 |
+         1700400300000 |                     1 |
 
 taos> select cast(_wstart as bigint) as ws, count(*) as c from ext_cx_src partition by v2 external_window((select first(ts) fts, first(endtime), mark from ext_cx_win group by mark) w) order by ws, c;
           ws           |           c           |
 ================================================
          1700400000000 |                     1 |
+         1700400300000 |                     1 |
 
 taos> select cast(_wstart as bigint) as ws, count(*) as c from ext_cx_src partition by v2 external_window((select first(ts) fts, first(endtime), mark from ext_cx_win partition by mark order by fts) w) order by ws, c;
           ws           |           c           |

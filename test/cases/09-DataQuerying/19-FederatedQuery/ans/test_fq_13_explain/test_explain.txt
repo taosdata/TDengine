@@ -1110,7 +1110,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_mysql.sensor m join fq_exp_pg.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=20 input_order=unknown)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65531)
 ---
@@ -3392,7 +3392,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_mysql.sensor m join fq_exp_pg.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65531)
 ---
@@ -3416,7 +3416,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_mysql.sensor m join fq_exp_pg.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65531)
 ---
@@ -16418,7 +16418,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_mysql.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=20 input_order=unknown)
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -16426,7 +16426,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_pg.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=20 input_order=unknown)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -16442,7 +16442,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_sqlserver.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=20 input_order=unknown)
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=146)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -17055,7 +17055,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_mysql.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=4 width=272 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -17063,7 +17063,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_pg.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -17079,7 +17079,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_sqlserver.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=4 width=272 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=146)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -17087,7 +17087,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_mysql.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -17095,7 +17095,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_pg.sensor m join fq_exp_sqlserver.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=142)
 ---
@@ -17111,7 +17111,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_sqlserver.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_sqlserver.sensor (sqlserver) (width=146)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -19680,7 +19680,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_mysql.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=20 input_order=unknown)
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -19688,7 +19688,7 @@ RESULT
 SQL: select m.`time`, m.voltage, p.current from fq_exp_pg.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=3 width=20 input_order=unknown)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -20488,7 +20488,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_mysql.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=4 width=272 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -20496,7 +20496,7 @@ RESULT
 SQL: select abs(m.voltage - 220.0), p.current from fq_exp_pg.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Projection (columns=2 width=12 input_order=unknown)
-   -> Inner Join (columns=4 width=65661 input_order=asc algo=Merge)
+   -> Inner Join (columns=2 width=12 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -20512,7 +20512,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_mysql.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
-   -> Inner Join (columns=5 width=280 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_mysql.sensor (mysql) (width=146)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---
@@ -20520,7 +20520,7 @@ RESULT
 SQL: select csum(m.voltage), p.current from fq_exp_pg.sensor m join fq_exp_oracle.sensor p on m.`time` = p.`time` and m.region = p.region
 RESULT
 -> Indefinite Rows Function (functions=2 width=12)
-   -> Inner Join (columns=5 width=65669 input_order=asc algo=Merge)
+   -> Inner Join (columns=3 width=20 input_order=asc algo=Merge)
       -> Federated Scan on fq_exp_pg.sensor (postgresql) (width=65535)
       -> Federated Scan on fq_exp_oracle.TAOSDATA.sensor (oracle) (width=142)
 ---

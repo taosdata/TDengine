@@ -26,6 +26,7 @@ extern "C" {
 #include "parToken.h"
 #include "parUtil.h"
 #include "parser.h"
+#include "tsimplehash.h"
 
 typedef struct SCorrelationSemanticContext SCorrelationSemanticContext;
 
@@ -46,6 +47,7 @@ typedef struct STranslateContext {
   SHashObj*                pTargetTables;
   SExplainOptions*         pExplainOpt;
   SParseMetaCache*         pMetaCache;
+  SSHashObj*               fetchedVstRefs;
   int64_t                  statementTimeNs;  // Shared by time functions in this translation.
   bool                     isExprSubQ;
   bool                     isCorrelatedSubQ;
@@ -56,6 +58,7 @@ typedef struct STranslateContext {
   bool                     hasVolatileFunc;  // query/statement contains a volatile function (e.g. SLEEP)
   bool                     stableQuery;
   bool                     inInsertQuery;  // translating the SELECT of INSERT INTO ... SELECT
+  SInsertStmt*             pInsertTarget;  // borrowed while translating the INSERT query
   bool                     showRewrite;
   bool                     withOpt;
   SNode*                   pPrevRoot;

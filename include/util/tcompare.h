@@ -31,6 +31,11 @@ extern "C" {
 #define TSDB_PATTERN_STRING_DEFAULT_LEN 100
 #define TSDB_REGEX_STRING_DEFAULT_LEN   128
 
+// Compile options derived from the match_type of REGEXP_LIKE / REGEXP_SUBSTR / REGEXP_INSTR / REGEXP_REPLACE.
+#define TD_REGEX_ICASE     0x01  // match_type contains 'i'
+#define TD_REGEX_MULTILINE 0x02  // match_type contains 'm'
+#define TD_REGEX_DOTALL    0x04  // match_type contains 'n'
+
 #define FLT_COMPAR_TOL_FACTOR    4
 #define FLT_EQUAL(_x, _y)        (fabs((_x) - (_y)) <= (FLT_COMPAR_TOL_FACTOR * FLT_EPSILON))
 #define FLT_GREATER(_x, _y)      (!FLT_EQUAL((_x), (_y)) && ((_x) > (_y)))
@@ -63,6 +68,8 @@ int32_t checkRegexPattern(const char *pPattern, void *charsetCxt);
 // will execute it (PCRE2 on Windows, POSIX ERE elsewhere) and writes the engine
 // diagnostic into errBuf. Returns TSDB_CODE_SUCCESS when the pattern is usable.
 int32_t checkRegexPatternEx(const char *pPattern, char *errBuf, int32_t errLen, void *charsetCxt);
+// Same as checkRegexPatternEx(), but compiles with the match options in opts (TD_REGEX_*).
+int32_t checkRegexPatternOptsEx(const char *pPattern, int32_t opts, char *errBuf, int32_t errLen, void *charsetCxt);
 int32_t threadGetRegComp(regex_t **regex, const char *pPattern);
 void    DestoryThreadLocalRegComp();
 
@@ -86,6 +93,16 @@ int32_t taosExecRegexGroupsCharset(const char *string, const char *pattern, int3
                                   int32_t *start, int32_t *len, void *charsetCxt);
 int32_t taosExecRegexCapturesCharset(const char *string, const char *pattern, size_t count,
                                     regmatch_t *matches, int32_t flags, void *charsetCxt);
+// Same as taosExecRegexCapturesCharset with compile options (TD_REGEX_*). opts == 0 is identical to the
+// original interface. The return convention is the same as taosExecRegexMatchCharset.
+int32_t taosExecRegexCapturesOptsCharset(const char *string, const char *pattern, size_t count,
+                                         regmatch_t *matches, int32_t flags, int32_t opts, void *charsetCxt);
+// Match only, no captures. An empty pattern returns 1 (no match), as MATCH does.
+int32_t taosExecRegexMatchOptsCharset(const char *string, const char *pattern, int32_t opts, void *charsetCxt);
+// Number of capture groups the engine actually compiled for pattern (0 for an empty pattern). Uses the same
+// compilation (locale pool, options) as matching, so it agrees with the offsets returned by the captures API.
+int32_t taosExecRegexGroupCount(const char *pattern, int32_t opts, void *charsetCxt, int32_t *groups);
+int32_t taosCheckRegexOptsCharset(const char *pattern, int32_t opts, void *charsetCxt);
 int32_t taosCheckRegexValue(const void *value, int32_t type, void *charsetCxt);
 int32_t taosCheckRegexCharset(const char *pattern, void *charsetCxt);
 // Returns a TSDB status; on success *result is 0 for a match or 1 for no match.

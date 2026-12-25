@@ -251,12 +251,18 @@ typedef struct {
 typedef enum {
   TSD_READER_NOTIFY_DURATION_START,
   TSD_READER_NOTIFY_NEXT_DURATION_BLOCK,
+  TSD_READER_CHECK_FILE_BLOCK,
+  TSD_READER_CHECK_FILESET,
 } ETsdReaderNotifyType;
 
 typedef union {
   struct {
     int32_t filesetId;
   } duration;
+  struct {
+    STimeWindow window;
+    bool        skip;
+  } fileRange;
 } STsdReaderNotifyInfo;
 
 typedef void (*TsdReaderNotifyCbFn)(ETsdReaderNotifyType type, STsdReaderNotifyInfo* info, void* param);
@@ -271,6 +277,20 @@ typedef enum {
 
 struct SFileSetReader;
 
+/* One physical file's key range for a single table: the unit of the FILE dimension.
+ * type: 0 = data file, 1 = STT file.
+ * blockCount: number of blocks of this table in the file that intersect the requested
+ * time range (data brin records / STT blocks containing the uid).  It is the work
+ * measure used to size DURATION shards; the FILE dimension does not use it. */
+typedef struct SFileRangeUnit {
+  int32_t fid;
+  int8_t  type;
+  int8_t  reserved[3];
+  int64_t firstKey;
+  int64_t lastKey;
+  int32_t blockCount;
+} SFileRangeUnit;
+
 typedef struct TsdReader {
   int32_t (*tsdReaderOpenGroup)(void* vnode, SQueryTableDataCond* cond, const STableScanRange* ranges,
                               int32_t numTables, SSDataBlock* output, void** reader, const char* id,
@@ -284,6 +304,8 @@ typedef struct TsdReader {
   int32_t      (*tsdSetReaderTaskId)(void* pReader, const char* pId);
   int32_t      (*tsdSetQueryTableList)(void* p, const void* pTableList, int32_t num);
   int32_t      (*tsdNextDataBlock)(void* pReader, bool* hasNext);
+  bool (*tsdReaderFilesetEnd)(void* reader, int64_t* endTs);
+  int32_t      (*tsdNextDataBlockWithCutoff)(void* pReader, int64_t cutoffTs, bool* hasNext);
 
   int32_t (*tsdReaderRetrieveBlockSMAInfo)(void* reader, SSDataBlock* block,
                                           bool* allHave, bool* hasNullSma,
@@ -304,6 +326,7 @@ typedef struct TsdReader {
   int32_t      (*tsdReaderGetDataBlockDistInfo)();
   void         (*tsdReaderGetDatablock)();
   int32_t      (*tsdReaderSetDatablock)();
+  int32_t      (*tsdReaderSetCapacity)(void* pReader, int32_t capacity);
   int64_t      (*tsdReaderGetNumOfInMemRows)();
   void         (*tsdReaderNotifyClosing)(void* pReader);
 
@@ -315,6 +338,11 @@ typedef struct TsdReader {
   int32_t (*fileSetReadNext)(struct SFileSetReader *);
   int32_t (*fileSetGetEntryField)(struct SFileSetReader *, const char *, void *);
   void (*fileSetReaderClose)(struct SFileSetReader **);
+  // Physical file ranges (data files and STT files) of one table in the given range.
+  int32_t (*collectTableFileRanges)(void *pVnode, uint64_t uid, int64_t begin, int64_t endExclusive,
+                                    SArray **ppRanges);
+  // Data blocks whose key range intersects [begin, endExclusive) on this vnode.
+  int32_t (*countBlocksInRange)(void *pVnode, int64_t begin, int64_t endExclusive, int64_t *pBlocks);
 
   // retrieve first/last ts for each table
   int32_t  (*tsdCreateFirstLastTsIter)(void *pVnode, STimeWindow *pWindow, SVersionRange *pVerRange, uint64_t suid, void *pTableList,

@@ -154,6 +154,7 @@ typedef struct STableBlockScanInfo {
   bool         iterInit;          // whether to initialize the in-memory skip list iterator or not
   bool         cleanSttBlocks;    // stt block is clean in current fileset
   bool         sttBlockReturned;  // result block returned already
+  bool         filesetDirty;      // listed in the reader's per-fileset dirty set
   int64_t      numOfRowsInStt;
   SSttKeyRange sttRange;
   STimeWindow  filesetWindow;  // timestamp window for current file set
@@ -182,8 +183,6 @@ typedef struct SReadCostSummary {
   double                copyElapsed;
   int64_t               cleanupCalls;
   double                cleanupElapsed;
-  int64_t               recycledCleanupCalls;
-  double                recycledCleanupElapsed;
   int64_t               memBlocks;
   double                buildmemBlock;
   int64_t               headFileLoad;
@@ -194,13 +193,29 @@ typedef struct SReadCostSummary {
   int64_t               composedBlocks;
   double                buildComposedBlockTime;
   double                createScanInfoList;
+  int64_t               sttWalkSkipped;
   double                createSkylineIterTime;
   double                initSttBlockReader;
+  /* Per-fileset reader setup accounting (logged under TSDB debug trace). */
+  int64_t               cleanupAllCalls;
+  int64_t               cleanupAllTables;
+  double                cleanupAllElapsed;
+  int64_t               skylineCalls;
+  int64_t               sttInitCalls;
+  int64_t               sttInitFull;
+  int64_t               sttInitSkipped;
+  int64_t               sttUidMiss;
 } SReadCostSummary;
 
 typedef struct STableUidList {
   uint64_t* tableUidList;  // access table uid list in uid ascending order list
+  /*
+   * Scan-info pointers aligned with tableUidList. A block-driven scan resolves each block's
+   * table by advancing one cursor over the sorted uid list instead of hashing every uid.
+   */
+  STableBlockScanInfo** tableScanInfoList;
   int32_t   currentIndex;  // index in table uid list
+  int32_t   numOfTables;   // total entries in tableUidList (independent of lazy map size)
 } STableUidList;
 
 typedef struct {
@@ -251,6 +266,19 @@ typedef struct SSttBlockReader {
   SRowKey       currentKey;
   int32_t       numOfPks;
   int32_t       pkBytes;  // schema bytes of the pk column, capacity of the pk buffers in currentKey
+  /* STT key ranges of the table being merged. Owned here so the per-table open reuses one
+   * array instead of allocating and freeing it for every table and fileset. */
+  SArray*       pKeyRangeList;
+  /* Uids with STT data in the fileset identified by uidSetFid, built once per fileset from
+   * the STT files' table directories. A table absent from this set has no STT block to merge,
+   * so the per-table merge-tree open can be skipped entirely. NULL when the set cannot be
+   * trusted (an STT file lacks complete statistics). */
+  SSHashObj*    pUidSet;
+  /* The same uids as pUidSet, ascending and unique: lets the rows-only walk jump the table
+   * cursor from one STT table to the next instead of visiting every table of the fileset. */
+  uint64_t*     uidArr;
+  int32_t       uidArrSize;
+  int32_t       uidSetFid;
 } SSttBlockReader;
 
 typedef struct SFilesetIter {
@@ -307,7 +335,12 @@ typedef struct SReaderStatus {
   bool                  composedDataBlock;  // the returned data block is a composed block or not
   SSHashObj*            pTableMap;          // SHash<STableBlockScanInfo>
   STableBlockScanInfo** pTableIter;         // table iterator used in building in-memory buffer data blocks.
+  SArray*               pFilesetDirty;      // SArray<STableBlockScanInfo*>: tables holding per-fileset state
+  bool                  hasDelData;         // any file or in-memory delete data seen by this reader
   STableUidList         uidList;            // check tables in uid order, to avoid the repeatly load of blocks in STT.
+  int32_t               uidCursor;          // next uid-list position the block-driven path expects
+  int32_t               uidCursorFid;       // fileset the cursor belongs to; a new fileset rewinds it
+  bool                  uidCursorValid;
   SFileBlockDumpInfo    fBlockDumpInfo;
   STFileSet*            pCurrentFileset;  // current opened file set
   SBlockData            fileBlockData;
@@ -395,6 +428,10 @@ struct STsdbReader {
   void*               notifyParam;
   bool                mainFirst;  // MAIN/NEXT/PREV external-reader order
   STsdbReader*        pLastActiveReader;  // owns live external scan state
+  bool                lazyScanInfo;      // scan-info entries are allocated on first use
+  bool                lazyResetValid;    // lazyReset* holds the latest reset seed
+  int64_t             lazyResetTs;
+  int32_t             lazyResetStep;
 };
 
 // External readers share table progress but retain their own phase windows.
@@ -428,7 +465,7 @@ int32_t getTableBlockScanInfo(SSHashObj* pTableMap, uint64_t uid, STableBlockSca
 
 int32_t createDataBlockScanInfo(STsdbReader* pTsdbReader, SBlockInfoBuf* pBuf, const STableKeyInfo* idList,
                                 STableUidList* pUidList, int32_t numOfTables, SSHashObj** pHashObj,
-                                const STableScanRange* ranges);
+                                const STableScanRange* ranges, bool allowLazy);
 int32_t initTableBlockScanInfo(STableBlockScanInfo* pScanInfo, uint64_t uid, SSHashObj* pTableMap, STsdbReader* pReader,
                                const STableScanRange* range);
 void    clearBlockScanInfo(STableBlockScanInfo* p);
@@ -438,6 +475,11 @@ int32_t resetAllDataBlockScanInfo(SSHashObj* pTableMap, int64_t ts,
                                   int32_t step,
                                   const SBlockLoadSuppInfo* pSupp);
 void    cleanupInfoForNextFileset(SSHashObj* pTableMap);
+/* Per-fileset dirty tracking: a table that starts carrying per-fileset state is recorded
+ * once, and the next fileset transition cleans exactly those tables instead of the whole
+ * table map. */
+int32_t markTableDirtyForNextFileset(STsdbReader* pReader, STableBlockScanInfo* pScanInfo);
+void    cleanupDirtyTablesForNextFileset(STsdbReader* pReader);
 int32_t ensureBlockScanInfoBuf(SBlockInfoBuf* pBuf, int32_t numOfTables);
 void    clearBlockScanInfoBuf(SBlockInfoBuf* pBuf);
 int32_t getPosInBlockInfoBuf(SBlockInfoBuf* pBuf, int32_t index, STableBlockScanInfo** pRes);
