@@ -21,6 +21,7 @@
 #include "mockCatalogService.h"
 extern "C" {
 #include "parInsertUtil.h"
+#include "tdataformat.h"
 }
 #include "parToken.h"
 #include "parTestUtil.h"
@@ -230,7 +231,7 @@ TEST_F(ParserInsertTest, binaryLiteralWrites) {
     ASSERT_EQ(TSDB_CODE_SUCCESS, tRowGet(row, schema, 4, &col));
     EXPECT_EQ((vector<uint8_t>{65, 0, 0, 0}), (vector<uint8_t>(col.value.pData, col.value.pData + col.value.nData)));
     ASSERT_EQ(TSDB_CODE_SUCCESS, tRowGet(row, schema, 5, &col));
-    ASSERT_EQ(4, col.value.nData);
+    ASSERT_EQ(BSE_SEQUECE_SIZE, col.value.nData);
     uint64_t seq = 0;
     memcpy(&seq, col.value.pData, sizeof(seq));
     SBlobItem item = {};

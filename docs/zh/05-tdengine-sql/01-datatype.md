@@ -188,7 +188,7 @@ CREATE DATABASE db_name
 
 ### 支持的操作
 
-- 在 `WHERE` 条件中，支持 `MATCH`、`NMATCH`、`BETWEEN ... AND`、`LIKE`、`AND`、`OR`、`IS NULL`、`IS NOT NULL`，不支持 `IN`。
+- 在 `WHERE` 条件中，支持 `MATCH`、`NMATCH`、`BETWEEN ... AND`、`LIKE`、`IN`、`AND`、`OR`、`IS NULL`、`IS NOT NULL`。
 
   ```sql
   SELECT *
@@ -206,10 +206,30 @@ CREATE DATABASE db_name
 
   SELECT *
   FROM s1
+  WHERE info->'k1' IN ('v1', 'v2');
+
+  SELECT *
+  FROM s1
   WHERE info->'k1' IS NOT NULL;
   ```
 
-- 支持 JSON 标签放在 `GROUP BY`、`ORDER BY`、`JOIN` 子句、`UNION ALL` 以及子查询中，例如 `GROUP BY info->'key'`。
+- 支持 JSON 标签放在 `GROUP BY`、`ORDER BY`、`JOIN` 子句、`UNION ALL` 以及子查询中，例如 `GROUP BY info->'key'`。子查询返回 JSON 标签时，外层查询可以继续使用 `->` 提取键值，并在 `WHERE` 中筛选。
+
+  ```sql
+  SELECT info->'k1'
+  FROM (
+    SELECT ts, info
+    FROM s1
+  ) t;
+
+  SELECT info->'k1'
+  FROM (
+    SELECT ts, info
+    FROM s1
+  ) t
+  WHERE info->'k1' = 'v1';
+  ```
+
 - 支持 `DISTINCT` 操作。
 - 支持全量覆盖 JSON 标签值。
 - 支持修改 JSON 标签名。
@@ -224,24 +244,6 @@ CREATE DATABASE db_name
 5. 如果 JSON 字符串中出现两个相同的 key，则第一个生效。
 6. JSON 字符串暂不支持转义。
 7. 查询 JSON 中不存在的 key 时，返回 NULL。
-8. 当 JSON 标签作为子查询结果时，不再支持上层查询继续对子查询中的 JSON 串做解析查询。
-
-例如暂不支持以下写法：
-
-```sql
-SELECT jtag->'key'
-FROM (
-  SELECT jtag
-  FROM STABLE
-);
-
-SELECT jtag->'key'
-FROM (
-  SELECT jtag
-  FROM STABLE
-)
-WHERE jtag->'key' > 0;
-```
 
 ## 常量
 

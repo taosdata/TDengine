@@ -2327,12 +2327,20 @@ int32_t closeIndefRowsWindowState(SOperatorInfo* pOperator, SIndefRowsRuntime* p
     return code;
   }
 
+  STimeWindow win = pState->win;
+  if (pOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL) {
+    // Convert the internal closed range for all pseudo expressions; preserve the maximum timestamp sentinel.
+    if (win.ekey < INT64_MAX) ++win.ekey;
+    qDebug("%s INTERVAL pseudo range:[%" PRId64 ",%" PRId64 ") internal end:%" PRId64,
+           __func__, win.skey, win.ekey, pState->win.ekey);
+  }
+
   bool    savedHasWin = gTaskScalarExtra.hasWinInfo;
   int64_t savedWinStart = gTaskScalarExtra.winStartTs;
   int64_t savedWinEnd = gTaskScalarExtra.winEndTs;
   gTaskScalarExtra.hasWinInfo = true;
-  gTaskScalarExtra.winStartTs = pState->win.skey;
-  gTaskScalarExtra.winEndTs = pState->win.ekey;
+  gTaskScalarExtra.winStartTs = win.skey;
+  gTaskScalarExtra.winEndTs = win.ekey;
 
   // Phase 1: Seal current block into sealed list (so all blocks are in one place)
   if (pState->pCurBlock != NULL && pState->pCurBlock->info.rows > 0) {
@@ -2366,7 +2374,7 @@ int32_t closeIndefRowsWindowState(SOperatorInfo* pOperator, SIndefRowsRuntime* p
       }
     }
     if (pSrcBlock != NULL) {
-      code = recomputeIndefRowsProjection(pOperator, pRuntime, pBlock, pSrcBlock, &pState->win);
+      code = recomputeIndefRowsProjection(pOperator, pRuntime, pBlock, pSrcBlock, &win);
       blockDataDestroy(pSrcBlock);
       if (code != TSDB_CODE_SUCCESS) {
         blockDataDestroy(pBlock);
@@ -2375,7 +2383,7 @@ int32_t closeIndefRowsWindowState(SOperatorInfo* pOperator, SIndefRowsRuntime* p
       }
     }
 
-    code = fillIndefRowsWindowPseudoCols(pOperator, pRuntime, pBlock, &pState->win, 0, pBlock->info.rows);
+    code = fillIndefRowsWindowPseudoCols(pOperator, pRuntime, pBlock, &win, 0, pBlock->info.rows);
     if (code != TSDB_CODE_SUCCESS) {
       blockDataDestroy(pBlock);
       qError("%s fillPseudoCols failed since %s", __func__, tstrerror(code));

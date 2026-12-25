@@ -1861,20 +1861,46 @@ int32_t tDeserializeSMCreateSmaReq(void *buf, int32_t bufLen, SMCreateSmaReq *pR
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->recursiveTsma));
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->baseTsmaName));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->streamReqLen));
+  // streamReqLen is a signed length that mndCreateTSMATxnPrepare() copies verbatim into
+  // STransAction.contLen and then passes to calloc()/memcpy(); a negative value widens to
+  // SIZE_MAX there and crashes the mnode (CWE-787/CWE-476). Reject it at the decode boundary.
+  if (pReq->streamReqLen < 0) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   if (pReq->streamReqLen > 0) {
+    // createStreamReq is a serialized binary blob, not a C string: require the blob's own wire
+    // length to match the declared length instead of copying through tDecodeCStrToN(), which
+    // accepts a shorter blob and leaves the tail of the allocated buffer uninitialized.
+    uint8_t* pStreamReq = NULL;
+    uint32_t streamReqWireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, &pStreamReq, &streamReqWireLen));
+    if (streamReqWireLen == 0 || streamReqWireLen != (uint32_t)pReq->streamReqLen) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
     pReq->createStreamReq = taosMemoryMalloc(pReq->streamReqLen);
     if (pReq->createStreamReq == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
-    TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->createStreamReq, pReq->streamReqLen));
+    TAOS_MEMCPY(pReq->createStreamReq, pStreamReq, streamReqWireLen);
   }
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->dropStreamReqLen));
+  if (pReq->dropStreamReqLen < 0) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   if (pReq->dropStreamReqLen > 0) {
+    // Same binary-blob contract as createStreamReq above.
+    uint8_t* pDropStreamReq = NULL;
+    uint32_t dropStreamReqWireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, &pDropStreamReq, &dropStreamReqWireLen));
+    if (dropStreamReqWireLen == 0 ||
+        dropStreamReqWireLen != (uint32_t)pReq->dropStreamReqLen) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
     pReq->dropStreamReq = taosMemoryMalloc(pReq->dropStreamReqLen);
     if (pReq->dropStreamReq == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
-    TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->dropStreamReq, pReq->dropStreamReqLen));
+    TAOS_MEMCPY(pReq->dropStreamReq, pDropStreamReq, dropStreamReqWireLen);
   }
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->uid));
   tEndDecode(&decoder);
@@ -1933,6 +1959,12 @@ int32_t tDeserializeSMDropSmaReq(void *buf, int32_t bufLen, SMDropSmaReq *pReq) 
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->igNotExists));
 
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->dropStreamReqLen));
+  // The positive-length wire check below does not run for a negative value: the field is then
+  // copied as-is into STransAction.contLen and widened to size_t by calloc()/memcpy() in
+  // mndDropTSMA() (CWE-787/CWE-476). Reject it at the decode boundary.
+  if (pReq->dropStreamReqLen < 0) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   if (pReq->dropStreamReqLen > 0) {
     pReq->dropStreamReq = taosMemoryMalloc(pReq->dropStreamReqLen);
     if (pReq->dropStreamReq == NULL) {
@@ -3383,12 +3415,32 @@ int32_t tDeserializeSStatisReq(void *buf, int32_t bufLen, SStatisReq *pReq) {
 
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->contLen));
+  // contLen is signed and is consumed as a C string length by mInfo("%s") / monSendContent();
+  // a negative value must not leave the decode boundary.
+  if (pReq->contLen < 0) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   if (pReq->contLen > 0) {
-    pReq->pCont = taosMemoryMalloc(pReq->contLen + 1);
+    uint8_t* pContBlob = NULL;
+    uint32_t contWireLen = 0;
+    TAOS_CHECK_EXIT(tDecodeBinary(&decoder, &pContBlob, &contWireLen));
+    // The producer (clientMonitor.c) sets contLen = strlen(pCont) and encodes the field with
+    // tEncodeCStr(), so a real blob carries the terminator and is contLen + 1 bytes long; the
+    // regression fixture declares a length that already includes the NUL (wireLen == contLen).
+    // Accept only those two producer shapes and require the terminator: tDecodeCStrToN() would
+    // also accept an unterminated blob that exactly fills the contLen + 1 buffer (CWE-125), and
+    // a blob shorter than the declared length would leave the copied tail uninitialized.
+    if (contWireLen == 0 ||
+        (contWireLen != (uint64_t)pReq->contLen &&
+         contWireLen != (uint64_t)pReq->contLen + 1) ||
+        pContBlob[contWireLen - 1] != '\0') {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    pReq->pCont = taosMemoryMalloc((size_t)pReq->contLen + 1);
     if (pReq->pCont == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
-    TAOS_CHECK_EXIT(tDecodeCStrToN(&decoder, pReq->pCont, pReq->contLen + 1));
+    TAOS_MEMCPY(pReq->pCont, pContBlob, contWireLen);
   }
   if (!tDecodeIsEnd(&decoder)) {
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, (int8_t *)&pReq->type));
@@ -5625,7 +5677,9 @@ int32_t tDeserializePrivSysObjPolicies(SDecoder *pDecoder, SPrivSet *sysPriv, SH
     }
     for (int32_t i = 0; i < nObjPrivs; ++i) {
       char objKey[TSDB_PRIV_MAX_KEY_LEN] = {0};
-      TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, objKey));
+      // objKey is hashed by strlen(objKey) right below; require the terminator to be inside the
+      // payload so an exact-fit, unterminated key cannot be walked past the stack array (CWE-125).
+      TAOS_CHECK_EXIT(tDecodeCStrToFixed(pDecoder, objKey, sizeof(objKey)));
       SPrivObjPolicies policies = {0};
       for (int32_t j = 0; j < nRealGroups; ++j) {
         if (j < nRealGroups) {
@@ -5695,7 +5749,8 @@ int32_t tDeserializePrivTblPolicies(SDecoder *pDecoder, SHashObj **pHash) {
     taosHashSetFreeFp(*pHash, privTblPoliciesFree);
     for (int32_t i = 0; i < nPolicies; ++i) {
       char tbKey[TSDB_TABLE_FNAME_LEN] = {0};
-      TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, tbKey));
+      // tbKey is hashed by strlen(tbKey) below; require the terminator to be inside the payload.
+      TAOS_CHECK_EXIT(tDecodeCStrToFixed(pDecoder, tbKey, sizeof(tbKey)));
       SPrivTblPolicies tblPolicies = {0};
       int32_t          nTblPolicies = 0;
       TAOS_CHECK_EXIT(tDecodeI32v(pDecoder, &nTblPolicies));
@@ -5776,7 +5831,8 @@ int32_t tDeserializeTokenStatuses(SDecoder *pDecoder, SHashObj **pHash) {
 
   for (int32_t i = 0; i < nTokens; ++i) {
     char name[TSDB_TOKEN_NAME_LEN] = {0};
-    TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, name));
+    // name is hashed by strlen(name) below; require the terminator to be inside the payload.
+    TAOS_CHECK_EXIT(tDecodeCStrToFixed(pDecoder, name, sizeof(name)));
     STokenStatus status = {0};
     TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &status.enabled));
     TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &status.expireTime));
@@ -13628,12 +13684,28 @@ static int32_t tDecodeSTableMetaRsp(SDecoder *pDecoder, STableMetaRsp *pRsp) {
         TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, p->dbName));
         TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, p->measurementName));
         TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &p->tagCondLen));
+        if (p->tagCondLen < 0) {
+          TAOS_CHECK_RETURN(TSDB_CODE_INVALID_MSG);
+        }
         if (p->tagCondLen > 0) {
-          p->tagCondJson = taosMemoryMalloc(p->tagCondLen + 1);
+          uint8_t* pTagCond = NULL;
+          uint32_t tagCondWireLen = 0;
+          TAOS_CHECK_RETURN(tDecodeBinary(pDecoder, &pTagCond, &tagCondWireLen));
+          // tagCondLen is the nodesNodeToString() length, which already includes the trailing
+          // '\0', and the encoder writes it next to tEncodeCStr(), so a valid field is exactly
+          // tagCondLen bytes long and ends in '\0'. tagCondJson is later handed to taosStrdup()
+          // as a C string; a shorter blob would leave the copy unterminated and an unterminated
+          // exact-fit blob would be read past its allocation (CWE-125).
+          if (tagCondWireLen == 0 || (uint64_t)tagCondWireLen != (uint64_t)p->tagCondLen ||
+              pTagCond[tagCondWireLen - 1] != '\0') {
+            TAOS_CHECK_RETURN(TSDB_CODE_INVALID_MSG);
+          }
+          p->tagCondJson = taosMemoryMalloc((size_t)p->tagCondLen + 1);
           if (p->tagCondJson == NULL) {
             TAOS_CHECK_RETURN(terrno);
           }
-          TAOS_CHECK_RETURN(tDecodeCStrToN(pDecoder, p->tagCondJson, p->tagCondLen + 1));
+          TAOS_MEMCPY(p->tagCondJson, pTagCond, tagCondWireLen);
+          p->tagCondJson[p->tagCondLen] = '\0';
         }
       }
     }
@@ -19126,7 +19198,24 @@ static int32_t tDecodeSForeignTableInfo(SDecoder* pDecoder, SForeignTableInfo* p
   TAOS_CHECK_RETURN(tDecodeBool(pDecoder, &hasTagCond));
   if (hasTagCond) {
     TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pTable->tagCondLen));
-    TAOS_CHECK_RETURN(tDecodeCStrAlloc(pDecoder, &pTable->tagCond));
+    uint64_t tagCondWireLen = 0;
+    TAOS_CHECK_RETURN(tDecodeCStrAllocChecked(pDecoder, (void**)&pTable->tagCond, &tagCondWireLen));
+    // tagCondLen has two in-tree producer conventions, both encoded as tEncodeI32(tagCondLen)
+    // followed by tEncodeCStr(tagCond):
+    //   - parser/meta/vnode/qworker path: nodesNodeToString() reports strlen(tagCond) + 1 (the
+    //     trailing '\0' is included) and that value is carried through verbatim, so the blob is
+    //     exactly tagCondLen bytes long (wireLen == tagCondLen);
+    //   - fixtures that declare the NUL-free strlen(tagCond) produce wireLen == tagCondLen + 1.
+    // Both forms keep tagCondLen <= wireLen, which is what the downstream
+    // MurmurHash3_32(tagCond, tagCondLen) in fedScanBuildTableKey() needs; anything else reads
+    // past the exact-size allocation (CWE-125). tDecodeCStrAllocChecked() already rejects a
+    // missing terminator.
+    if (pTable->tagCondLen < 0 || tagCondWireLen == 0 ||
+        (tagCondWireLen != (uint64_t)pTable->tagCondLen &&
+         tagCondWireLen != (uint64_t)pTable->tagCondLen + 1)) {
+      taosMemoryFreeClear(pTable->tagCond);
+      TAOS_CHECK_RETURN(TSDB_CODE_INVALID_MSG);
+    }
   }
   TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pTable->rowLimit));
   TAOS_CHECK_RETURN(tDecodeCStrAlloc(pDecoder, &pTable->pPushedCondJson));
@@ -19813,7 +19902,20 @@ static int32_t tDeserializeSOperatorParamDepth(SDecoder *pDecoder, SOperatorPara
       TAOS_CHECK_RETURN(tDecodeBool(pDecoder, &hasTagCond));
       if (hasTagCond) {
         TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pFsParam->tagCondLen));
-        TAOS_CHECK_RETURN(tDecodeCStrAlloc(pDecoder, &pFsParam->tagCond));
+        uint64_t tagCondWireLen = 0;
+        TAOS_CHECK_RETURN(tDecodeCStrAllocChecked(pDecoder, (void**)&pFsParam->tagCond, &tagCondWireLen));
+        // Same two producer conventions as tDecodeSForeignTableInfo(): the parser/meta/vnode
+        // path carries nodesNodeToString()'s strlen(tagCond) + 1 length, so a real frame has
+        // wireLen == tagCondLen, while fixtures declaring the NUL-free strlen(tagCond) produce
+        // wireLen == tagCondLen + 1. Accept only those two forms (tagCondLen <= wireLen) so the
+        // downstream MurmurHash3_32(tagCond, tagCondLen) cannot read past the allocation
+        // (CWE-125).
+        if (pFsParam->tagCondLen < 0 || tagCondWireLen == 0 ||
+            (tagCondWireLen != (uint64_t)pFsParam->tagCondLen &&
+             tagCondWireLen != (uint64_t)pFsParam->tagCondLen + 1)) {
+          taosMemoryFreeClear(pFsParam->tagCond);
+          TAOS_CHECK_RETURN(TSDB_CODE_INVALID_MSG);
+        }
       } else {
         pFsParam->tagCond = NULL;
         pFsParam->tagCondLen = 0;
@@ -23373,8 +23475,26 @@ int tDecodeSVCreateTbReq(SDecoder *pCoder, SVCreateTbReq *pReq) {
   // DECODESQL
   if (!tDecodeIsEnd(pCoder)) {
     TAOS_CHECK_EXIT(tDecodeI32(pCoder, &pReq->sqlLen));
+    if (pReq->sqlLen < 0) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
     if (pReq->sqlLen > 0) {
-      TAOS_CHECK_EXIT(tDecodeBinaryAlloc(pCoder, (void **)&pReq->sql, NULL));
+      // The encoder writes tEncodeI32(sqlLen) followed by tEncodeBinary(sql, sqlLen), and the
+      // re-encode/apply paths read pReq->sql by the declared sqlLen. Decode the blob by its own
+      // wire length, require the two to agree, and copy from the verified range: a larger
+      // declared length reads past an exact-size heap block (CWE-125/CWE-787), and a declared
+      // length with a zero-length blob used to leave pReq->sql NULL for a later memcpy.
+      uint8_t* pWireSql = NULL;
+      uint32_t wireSqlLen = 0;
+      TAOS_CHECK_EXIT(tDecodeBinary(pCoder, &pWireSql, &wireSqlLen));
+      if (wireSqlLen == 0 || wireSqlLen != (uint32_t)pReq->sqlLen) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      pReq->sql = taosMemoryMalloc(pReq->sqlLen);
+      if (pReq->sql == NULL) {
+        TAOS_CHECK_EXIT(terrno);
+      }
+      TAOS_MEMCPY(pReq->sql, pWireSql, wireSqlLen);
     }
     if (pReq->type == TSDB_NORMAL_TABLE || pReq->type == TSDB_SUPER_TABLE) {
       if (!tDecodeIsEnd(pCoder)) {

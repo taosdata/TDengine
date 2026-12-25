@@ -527,9 +527,11 @@ _exit:
   }
 
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(tsdb->pVnode), __func__, __FILE__, lino, tstrerror(code));
-    tsdbFatal("vgId:%d, failed to merge stt files since %s. code:%d", TD_VID(tsdb->pVnode), terrstr(), code);
-    taosMsleep(100);
+    tsdbError("vgId:%d %s failed at %s:%d, fid:%d, since %s", TD_VID(tsdb->pVnode), __func__, __FILE__, lino,
+              mergeArg->fid, tstrerror(code));
+    tsdbFatal("vgId:%d, failed to merge stt files, fid:%d, code:0x%x, err:%s", TD_VID(tsdb->pVnode), mergeArg->fid,
+              code, tstrerror(code));
+    taosFlushLog();
     exit(EXIT_FAILURE);
   }
 

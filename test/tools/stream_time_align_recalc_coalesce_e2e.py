@@ -50,7 +50,7 @@ IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 RESTART_REPLAY_RE = re.compile(
     r"stream restart replay, streamId:(?P<stream_id>[0-9A-Fa-f]+), vgId:(?P<vg_id>\d+), "
     r"startVer:(?P<start_ver>\d+), savedVer:(?P<saved_ver>\d+), "
-    r"replayStartVer:(?P<replay_start_ver>\d+), lookbackVersions:(?P<lookback_versions>-?\d+), "
+    r"replayStartVer:(?P<replay_start_ver>\d+), lookbackSeconds:(?P<lookback_seconds>-?\d+), "
     r"fastRestartReplay:(?P<fast_restart_replay>\d+)"
 )
 
@@ -215,7 +215,7 @@ class Engine:
                 "monitor 0",
                 "telemetryReporting 0",
                 "supportVnodes 64",
-                "streamRestartReplayVersions 16",
+                "streamRestartReplaySeconds 16",
                 "stDebugFlag 135",
                 "",
             ]
@@ -954,7 +954,7 @@ class StreamRecalcE2E:
                     "start_ver": int(match.group("start_ver")),
                     "saved_ver": int(match.group("saved_ver")),
                     "replay_start_ver": int(match.group("replay_start_ver")),
-                    "lookback_versions": int(match.group("lookback_versions")),
+                    "lookback_seconds": int(match.group("lookback_seconds")),
                     "fast_restart_replay": int(match.group("fast_restart_replay")),
                 }
             )

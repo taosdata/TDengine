@@ -4208,7 +4208,7 @@ class TestExternal:
 
         Tests various lag/lead patterns:
         - lag/lead carrying extra data columns into windows
-        - lag/lead with default values on integer columns (float defaults unsupported)
+        - lag/lead with default values on integer and float columns (float defaults accept integer or float values)
         - Multiple lag/lead calls in same subquery (without defaults)
         - PARTITION BY with same super table for both inner and outer
         - Error case: PARTITION BY in subquery without outer partition
@@ -4246,7 +4246,7 @@ class TestExternal:
         tdSql.checkData(0, 2, 20.0)
         tdSql.checkData(0, 3, 3)
 
-        # 3. lead with default on integer column (float defaults cause "Invalid parameter data type")
+        # 3. lead with default on integer column
         tdSql.query(
             "select cast(_wstart as bigint) as ws, w.ne, count(*) as c "
             "from car_seq "
@@ -4260,10 +4260,16 @@ class TestExternal:
         tdSql.checkData(4, 1, -1)   # alarm5 lead default -1
         tdSql.checkData(4, 2, 2)    # 2 cars in last window
 
-        # 3b. Verify lead/lag with float default is an error (implementation limitation)
-        tdSql.error(
-            "select lead(val, 1, -1.0) from alarm_seq order by ts"
-        )
+        # 3b. FLOAT input accepts compatible integer or float defaults
+        tdSql.query("select lead(val, 1, -1.0) from alarm_seq order by ts")
+        tdSql.checkRows(5)
+        tdSql.checkData(0, 0, 20.0)
+        tdSql.checkData(3, 0, 50.0)
+        tdSql.checkData(4, 0, -1.0)
+
+        tdSql.query("select lead(val, 1, -1) from alarm_seq order by ts")
+        tdSql.checkRows(5)
+        tdSql.checkData(4, 0, -1.0)
 
         # 4. PARTITION BY in subquery without matching outer PARTITION BY — error
         tdSql.error(

@@ -2565,11 +2565,9 @@ TEST_F(PlanBasicTest, TimeAlignTriggerWideRawScanPreservesColumnOrder) {
   unique_ptr<SNode, decltype(&nodesDestroyNode)> planGuard(reinterpret_cast<SNode*>(plan), nodesDestroyNode);
   auto* scan = reinterpret_cast<SScanLogicNode*>(findPostSplitNode(plan, QUERY_NODE_LOGIC_PLAN_SCAN));
   ASSERT_NE(nullptr, scan);
-  vector<col_id_t> expected{INT16_MAX, 6};
-  for (int id = 2; id < width; ++id) {
-    if (id != 6) expected.push_back(id);
-  }
-  expected.push_back(PRIMARYKEY_TIMESTAMP_COL_ID);
+  // output_raw=TRUE exposes only the source columns referenced by the rules;
+  // the projected aligned column, the referenced source and the primary timestamp remain.
+  vector<col_id_t> expected{INT16_MAX, 6, PRIMARYKEY_TIMESTAMP_COL_ID};
   vector<col_id_t> actual;
   SNode*           node = nullptr;
   FOREACH(node, scan->pScanCols) {
@@ -2715,7 +2713,7 @@ TEST_F(PlanBasicTest, WideVirtualTimeAlignUsesTheSameSortedSlotsInAllThreeNodes)
     ASSERT_NE(nullptr, real);
     vector<col_id_t> expected;
     for (int i = 0; i < width; ++i) {
-      if (variant != 0 || i == 0 || i == 7 || i == 119) expected.push_back(table->pMeta->schema[i].colId);
+      if (variant == 2 || i == 0 || i == 7 || i == 119) expected.push_back(table->pMeta->schema[i].colId);
     }
     for (auto* cols : {real->pScanCols, vscan->pScanCols, dyn->vtbScan.pScanCols}) {
       vector<col_id_t> ids;

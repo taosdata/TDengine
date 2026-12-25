@@ -273,6 +273,91 @@ int32_t walReaderSeekVer(SWalReader *pReader, int64_t ver) {
   TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
+int32_t walReaderFindVerByIngestTs(SWalReader *pReader, int64_t beginVer, int64_t endVer,
+                                   int64_t ingestTs, SWalIngestTsLookupResult *pResult) {
+  if (pReader == NULL || pResult == NULL || beginVer < 0 || endVer < beginVer) {
+    TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  }
+  SWalIngestTsLookupResult result = {.ver = beginVer, .requiredPrefixMissing = false};
+  if (beginVer == endVer) {
+    walReadReset(pReader);
+    result.ver = endVer;
+    *pResult = result;
+    TAOS_RETURN(TSDB_CODE_SUCCESS);
+  }
+
+  SWal   *pWal = pReader->pWal;
+  int64_t lo = beginVer;
+  int64_t hi = endVer;
+  int64_t expiredThrough = beginVer - 1;
+  int64_t unprovenThrough = beginVer - 1;
+  int32_t code = TSDB_CODE_SUCCESS;
+  while (lo < hi) {
+    int64_t firstVer = walGetFirstVer(pWal);
+    int64_t commitVer = walGetCommittedVer(pWal);
+    int64_t committedEnd = commitVer == INT64_MAX ? INT64_MAX : commitVer + 1;
+    int64_t searchBegin = TMAX(beginVer, firstVer);
+    int64_t searchEnd = TMIN(endVer, committedEnd);
+    if (lo < searchBegin) {
+      int64_t gapEnd = TMIN(searchBegin - 1, endVer - 1);
+      if (gapEnd >= lo) unprovenThrough = TMAX(unprovenThrough, gapEnd);
+      lo = searchBegin;
+    }
+    if (searchBegin >= searchEnd) {
+      result.ver = firstVer >= endVer ? endVer : TMIN(TMAX(beginVer, firstVer), endVer);
+      goto _exit;
+    }
+    if (hi > searchEnd) hi = searchEnd;
+    if (lo >= hi) {
+      result.ver = TMIN(TMAX(lo, firstVer), endVer);
+      goto _exit;
+    }
+
+    int64_t mid = lo + (hi - lo) / 2;
+    code = walFetchHead(pReader, mid);
+    if (code == TSDB_CODE_WAL_LOG_NOT_EXIST || code == TSDB_CODE_WAL_INVALID_VER ||
+        code == TAOS_SYSTEM_ERROR(ENOENT)) {
+      int64_t newFirst = walGetFirstVer(pWal);
+      if (newFirst > mid) {
+        int64_t gapEnd = TMIN(newFirst - 1, endVer - 1);
+        if (gapEnd >= lo) unprovenThrough = TMAX(unprovenThrough, gapEnd);
+        lo = TMIN(newFirst, searchEnd);
+        walReadReset(pReader);
+        code = TSDB_CODE_SUCCESS;
+        continue;
+      }
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _exit;
+    }
+
+    if (pReader->pHead->head.ingestTs < ingestTs) {
+      expiredThrough = TMAX(expiredThrough, mid);
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  result.ver = lo < endVer ? lo : endVer;
+_exit:
+  // An exclusive savedVer boundary can still prove that the recycled prefix is
+  // entirely older than the cutoff: ingest time is non-decreasing by version.
+  if (code == TSDB_CODE_SUCCESS && result.ver == endVer && unprovenThrough > expiredThrough) {
+    int64_t commitVer = walGetCommittedVer(pWal);
+    int64_t committedEnd = commitVer == INT64_MAX ? INT64_MAX : commitVer + 1;
+    if (walGetFirstVer(pWal) == endVer && endVer < committedEnd &&
+        walFetchHead(pReader, endVer) == TSDB_CODE_SUCCESS &&
+        pReader->pHead->head.ingestTs < ingestTs) {
+      expiredThrough = TMAX(expiredThrough, endVer - 1);
+    }
+  }
+  result.requiredPrefixMissing = unprovenThrough > expiredThrough;
+  *pResult = result;
+  walReadReset(pReader);
+  TAOS_RETURN(code);
+}
+
 int32_t walFetchHead(SWalReader *pRead, int64_t ver) {
   int64_t code;
   int64_t contLen;

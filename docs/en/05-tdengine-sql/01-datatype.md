@@ -188,7 +188,7 @@ Other limits:
 
 ### Supported Operations
 
-- In `WHERE`, `MATCH`, `NMATCH`, `BETWEEN ... AND`, `LIKE`, `AND`, `OR`, `IS NULL`, and `IS NOT NULL` are supported; `IN` is not.
+- In `WHERE`, `MATCH`, `NMATCH`, `BETWEEN ... AND`, `LIKE`, `IN`, `AND`, `OR`, `IS NULL`, and `IS NOT NULL` are supported.
 
   ```sql
   SELECT *
@@ -206,10 +206,30 @@ Other limits:
 
   SELECT *
   FROM s1
+  WHERE info->'k1' IN ('v1', 'v2');
+
+  SELECT *
+  FROM s1
   WHERE info->'k1' IS NOT NULL;
   ```
 
-- JSON tags can appear in `GROUP BY`, `ORDER BY`, `JOIN`, `UNION ALL`, and subqueries, e.g. `GROUP BY info->'key'`.
+- JSON tags can appear in `GROUP BY`, `ORDER BY`, `JOIN`, `UNION ALL`, and subqueries, e.g. `GROUP BY info->'key'`. When a subquery returns a JSON tag, the outer query can use `->` to extract key values and filter them in `WHERE`.
+
+  ```sql
+  SELECT info->'k1'
+  FROM (
+    SELECT ts, info
+    FROM s1
+  ) t;
+
+  SELECT info->'k1'
+  FROM (
+    SELECT ts, info
+    FROM s1
+  ) t
+  WHERE info->'k1' = 'v1';
+  ```
+
 - `DISTINCT` is supported.
 - Full overwrite of JSON tag values is supported.
 - Renaming JSON tags is supported.
@@ -224,24 +244,6 @@ Other limits:
 5. If two identical keys appear, the first takes effect.
 6. Escape sequences in JSON strings are not supported yet.
 7. Querying a missing key returns NULL.
-8. When a JSON tag is a subquery result, the outer query cannot continue to parse that JSON string.
-
-The following are not supported:
-
-```sql
-SELECT jtag->'key'
-FROM (
-  SELECT jtag
-  FROM STABLE
-);
-
-SELECT jtag->'key'
-FROM (
-  SELECT jtag
-  FROM STABLE
-)
-WHERE jtag->'key' > 0;
-```
 
 ## Constants
 
