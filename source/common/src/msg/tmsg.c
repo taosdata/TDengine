@@ -13756,6 +13756,10 @@ static int32_t tDecodeSTableMetaRsp(SDecoder *pDecoder, STableMetaRsp *pRsp) {
       TAOS_CHECK_RETURN(tDecodeVtableReferenceExt(pDecoder, &pRsp->referenceExt));
     }
   }
+  // Current encoders always append this byte for non-virtual tables, including
+  // when the metadata is embedded in a heartbeat or create/alter reply. Bytes
+  // after it belong to the enclosing message, so the byte must be consumed here.
+  // Older standalone frames omit it and leave the decoder at the end.
   if (!tDecodeIsEnd(pDecoder) && !hasColRef(pRsp->tableType) && !pRsp->virtualStb) {
     TAOS_CHECK_RETURN(tDecodeI8(pDecoder, &pRsp->recordRecvTime));
   } else {
