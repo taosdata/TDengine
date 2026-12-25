@@ -1652,8 +1652,10 @@ static int32_t mndRetrieveArbGroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
     tstrncpy(dbNameInGroup, pVgObj->dbName, TSDB_DB_FNAME_LEN);
     sdbRelease(pSdb, pVgObj);
 
+    // db_name is a database name, not a 32-byte arbitrator token. Using TSDB_ARB_TOKEN_SIZE here
+    // silently cut every name longer than 32 characters, so databases could not be told apart.
     char dbname[TSDB_DB_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
-    STR_WITH_MAXSIZE_TO_VARSTR(dbname, mndGetDbStr(dbNameInGroup), TSDB_ARB_TOKEN_SIZE + VARSTR_HEADER_SIZE);
+    STR_WITH_MAXSIZE_TO_VARSTR(dbname, mndGetDbStr(dbNameInGroup), TSDB_DB_NAME_LEN + VARSTR_HEADER_SIZE);
     ARB_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)dbname, false));
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);

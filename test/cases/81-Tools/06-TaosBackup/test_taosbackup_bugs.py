@@ -203,5 +203,5 @@ class TestTaosBackupBugs:
         self.do_taosbackup_start_end_time_long()
 
         # Cleanup
-        os.system("rm -rf ./taosbackuptest/")
+        shutil.rmtree("./taosbackuptest", ignore_errors=True)
         tdLog.info("test_taosbackup_bugs ......................... [passed]")
