@@ -49,6 +49,8 @@ typedef enum {
   XNODED_AGENT_ADD,
   XNODED_AGENT_DROP,
   XNODED_OP_COUNT,
+  XNODED_TASK_PROPOSE,
+  XNODED_CONTROL_CHANGED,
 } EXnodedOp;
 
 typedef struct {
@@ -185,7 +187,9 @@ int32_t mndXnodeSixStarMerge(const SXnodeSixStarMergeInput *pInput, SXnodeSixSta
                              int32_t *pSixStarError);
 void    mndXnodeSixStarMergeOutputFree(SXnodeSixStarMergeOutput *pOutput);
 
-#define TSDB_XNODE_VER_NUMBER   1
+#define TSDB_XNODE_VER_NUMBER    1
+#define TSDB_XNODE_EXEC_VER      2
+#define XNODE_PLAN_UNSET         (-1)
 
 typedef enum {
   XNODE_TASK_TYPE_NORMAL = 0,
@@ -204,7 +208,7 @@ int32_t mndXnodeValidateTaskUpdate(const SXnodeTaskObj *pOld, const SMUpdateXnod
 int32_t mndXnodeBuildHttpTaskBody(const SXnodeTaskObj *pObj, char **ppContStr);
 bool    mndXnodeTaskControllerRequest(SMnode *pMnode, const SRpcMsg *pReq);
 int32_t mndXnodePersistDeletionStatus(SMnode *pMnode, const SXnodeTaskObj *pObj, const char *status,
-                                       const char *reason);
+                                       const char *reason, int64_t version);
 
 /* Desired state of an XNode task/job persisted in mnode and exposed via
  * SHOW ... desired_state. Only STOPPED and RUNNING are valid storage values;
@@ -218,6 +222,9 @@ typedef enum {
 } EXnodeTaskDesiredState;
 
 int32_t mndInitXnode(SMnode* pMnode);
+int32_t mndInitXnodeNotifier(SMnode *node);
+void    mndCleanupXnodeNotifier(SMnode *node);
+void    mndXnodeCommitted(SMnode *node, const SArray *actions);
 void    mndCleanupXnode(SMnode* pMnode);
 void    mndRetrieveTasks(SMnode* pMnode, SArray* pFc, SArray* pAd);
 void    mndXnodeHandleBecomeLeader(SMnode* pMnode);

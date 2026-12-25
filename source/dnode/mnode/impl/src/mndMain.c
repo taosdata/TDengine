@@ -923,6 +923,9 @@ static int32_t mndInitSteps(SMnode *pMnode) {
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-show", mndInitShow, mndCleanupShow));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-query", mndInitQuery, mndCleanupQuery));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-sync", mndInitSync, mndCleanupSync));
+  if (!pMnode->walReplayOnly) {
+    TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-xnode-notify", mndInitXnodeNotifier, mndCleanupXnodeNotifier));
+  }
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-telem", mndInitTelem, mndCleanupTelem));
   if (!tsDisableStream) {
     // Join deployment work before cleaning up any of the metadata it reads.
@@ -1216,13 +1219,17 @@ static int32_t mndCheckMnodeState(SRpcMsg *pMsg) {
     TAOS_RETURN(code);
   }
 
-  if (state.state != TAOS_SYNC_STATE_LEADER) {
+  // Never redirect a replica probe. The format-only variant needs no SDB;
+  // round confirmation checks restored voting-follower state before reading
+  // membership. Only the separate leader handler can confirm the controller.
+  bool xnodeProbe = pMsg->msgType == TDMT_MND_XNODE_CHECK_REPLICA;
+  if (!xnodeProbe && state.state != TAOS_SYNC_STATE_LEADER) {
     (void)taosThreadRwlockUnlock(&pMnode->lock);
     code = TSDB_CODE_SYN_NOT_LEADER;
     goto _OVER;
   }
 
-  if (!state.restored || !pMnode->restored) {
+  if (!xnodeProbe && (!state.restored || !pMnode->restored)) {
     (void)taosThreadRwlockUnlock(&pMnode->lock);
     code = TSDB_CODE_SYN_RESTORING;
     goto _OVER;

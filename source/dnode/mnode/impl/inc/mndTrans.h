@@ -76,6 +76,13 @@ void    mndCleanupTrans(SMnode *pMnode);
 STrans *mndAcquireTrans(SMnode *pMnode, int32_t transId);
 void    mndReleaseTrans(SMnode *pMnode, STrans *pTrans);
 
+// The management worker sets this non-persistent thread-local context around every item consumed by
+// the single mnode-write worker. XNode transaction entry points use it as a production fail-closed
+// guard; it is not an ownership flag and must never be serialized or used as a lifecycle state.
+bool mndWriteContextEnter(void);
+void mndWriteContextLeave(bool previous);
+bool mndWriteContextActive(void);
+
 // NOTE: mndTransCreate (and the following prepare/execute calls) MUST be called on the mnode write thread only.
 // From any other thread, post a message to the mnode write queue and create the trans in its handler.
 // See the comment at the definition in mndTrans.c for details.
@@ -131,6 +138,9 @@ int32_t mndRequestReloadCancel(SMnode *pMnode, STrans *pTrans);
 int32_t mndPersistReloadRecoveryStop(SMnode *mnode, const STrans *trans);
 void    mndTransExecute(SMnode *pMnode, STrans *pTrans, bool notSend);
 void    mndTransRefresh(SMnode *pMnode, STrans *pTrans);
+// Apply the committed row locally. Only mnode-write may advance XNode
+// decisions or reply to clients. Do not publish an apply index on failure.
+int32_t mndTransApplySync(SMnode *pMnode, STrans *pTrans);
 int32_t mndSetRpcInfoForDbTrans(SMnode *pMnode, SRpcMsg *pMsg, EOperType oper, const char *dbname);
 
 SSdbRaw *mndTransEncode(STrans *pTrans);

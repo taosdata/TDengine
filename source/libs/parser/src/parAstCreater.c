@@ -5485,21 +5485,28 @@ _err:
   return NULL;
 }
 
-SNode* createShowXnodeStmtWithCond(SAstCreateContext* pCxt, ENodeType type, SNode* pWhere) {
+SNode* createShowXnodeStmtWithCond(SAstCreateContext* pCxt, ENodeType type, int8_t mode, SNode* pWhere) {
   CHECK_PARSER_STATUS(pCxt);
   SShowStmt* pStmt = NULL;
+  if ((type == QUERY_NODE_SHOW_XNODES_STMT && (mode & XNODE_DSN_OUTPUT_ENCRYPTED)) ||
+      (type == QUERY_NODE_SHOW_XNODE_AGENTS_STMT && mode != XNODE_DSN_OUTPUT_DEFAULT)) {
+    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
+                                           "Unsupported xnode show option");
+    goto _err;
+  }
   pCxt->errCode = nodesMakeNode(type, (SNode**)&pStmt);
   CHECK_MAKE_NODE(pStmt);
   pStmt->pWhere = pWhere;
+  pStmt->xnodeDsnOutputMode = mode;
   return (SNode*)pStmt;
 _err:
+  nodesDestroyNode(pWhere);
   return NULL;
 }
 
 SNode* createShowXNodeResourcesWhereStmt(SAstCreateContext* pCxt, EXnodeResourceType resourceType,
                                          int8_t xnodeDsnOutputMode, SNode* pWhere) {
   CHECK_PARSER_STATUS(pCxt);
-  SShowStmt* pStmt = NULL;
   ENodeType  type;
   switch (resourceType) {
     case XNODE_TASK:
@@ -5517,32 +5524,31 @@ SNode* createShowXNodeResourcesWhereStmt(SAstCreateContext* pCxt, EXnodeResource
       goto _err;
   }
 
-  if (xnodeDsnOutputMode != XNODE_DSN_OUTPUT_DEFAULT && resourceType != XNODE_TASK && resourceType != XNODE_JOB) {
-    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
-                                            "WITH ENCRYPTED is only supported for xnode tasks and jobs");
-    goto _err;
-  }
-
-  pStmt = (SShowStmt*)createShowXnodeStmtWithCond(pCxt, type, pWhere);
-  CHECK_MAKE_NODE(pStmt);
-  pStmt->xnodeDsnOutputMode = xnodeDsnOutputMode;
-
-  return (SNode*)pStmt;
+  return createShowXnodeStmtWithCond(pCxt, type, xnodeDsnOutputMode, pWhere);
 _err:
   nodesDestroyNode(pWhere);
   return NULL;
 }
 
-int8_t parseXnodeDsnOutputMode(SAstCreateContext* pCxt, const SToken* pMode) {
+int8_t parseXnodeShowMode(SAstCreateContext* pCxt, const SToken* first, const SToken* second) {
   CHECK_PARSER_STATUS(pCxt);
-  static const char* kEncryptedMode = "encrypted";
-  if (pMode != NULL && pMode->n == (int32_t)strlen(kEncryptedMode) &&
-      strncasecmp(pMode->z, kEncryptedMode, pMode->n) == 0) {
-    return XNODE_DSN_OUTPUT_ENCRYPTED;
+  int8_t mode = XNODE_DSN_OUTPUT_DEFAULT;
+  const SToken* options[] = {first, second};
+  for (int32_t idx = 0; idx < tListLen(options) && options[idx] != NULL; ++idx) {
+    const SToken* opt = options[idx];
+    if (!(mode & XNODE_DSN_OUTPUT_ENCRYPTED) && opt->n == sizeof("encrypted") - 1 &&
+        strncasecmp(opt->z, "encrypted", opt->n) == 0) {
+      mode |= XNODE_DSN_OUTPUT_ENCRYPTED;
+    } else if (!(mode & XNODE_SHOW_CONTROL_VIEW) && opt->n == sizeof("control_view") - 1 &&
+               strncasecmp(opt->z, "control_view", opt->n) == 0) {
+      mode |= XNODE_SHOW_CONTROL_VIEW;
+    } else {
+      pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
+                                             "Invalid xnode show output mode");
+      goto _err;
+    }
   }
-
-  pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
-                                          "Invalid xnode show output mode");
+  return mode;
 _err:
   return XNODE_DSN_OUTPUT_DEFAULT;
 }
