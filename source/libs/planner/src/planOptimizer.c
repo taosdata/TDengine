@@ -23320,6 +23320,13 @@ static bool fqInflux18Aggregate(const SFunctionNode* pFunc, SScanLogicNode* pSca
   return fqInflux18NumericType(type);
 }
 
+bool planFqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan,
+                          const SExtSourceCapability* pCap,
+                          const SExtCapSessionOverlay* pOverlay,
+                          const SPlanContext* pPlanCxt) {
+  return fqExprIsPushable(pExpr, pScan, pCap, pOverlay, pPlanCxt);
+}
+
 bool planFqInflux18ExprIsPushable(SNode* pExpr, SScanLogicNode* pScan,
                                      const SExtSourceCapability* pCap, const SExtCapSessionOverlay* pOverlay) {
   if (NULL == pExpr) return true;
@@ -26045,6 +26052,23 @@ static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSour
         planDebug("FQ-push: func=%s funcId=%d dialect=%d keep local - non-ISO WEEK semantics are not equivalent on this dialect",
                   pFunc->functionName, pFunc->funcId, dialect);
         return false;
+      }
+      // SUBSTR/SUBSTRING: TDengine accepts non-integer numeric pos/len and
+      // truncates them. Remote dialects require integer positions (PostgreSQL
+      // rejects a float length at runtime), so evaluate these locally.
+      if ((EFunctionType)pFunc->funcType == FUNCTION_TYPE_SUBSTR &&
+          pFunc->pParameterList != NULL && LIST_LENGTH(pFunc->pParameterList) >= 2) {
+        int32_t nParams = LIST_LENGTH(pFunc->pParameterList);
+        for (int32_t i = 1; i < nParams && i < 3; ++i) {
+          SNode* pArg = nodesListGetNode(pFunc->pParameterList, i);
+          if (pArg == NULL) continue;
+          int8_t argType = ((const SExprNode*)pArg)->resType.type;
+          if (IS_FLOAT_TYPE(argType) || IS_DECIMAL_TYPE(argType)) {
+            planDebug("FQ-push: func=%s dialect=%d keep local - non-integer SUBSTR parameter %d has type=%d",
+                      pFunc->functionName, dialect, i, argType);
+            return false;
+          }
+        }
       }
       // SQL Server function-operand gates (DS 5.3.13 judged items):
       // MOD renders as the T-SQL `%` operator, whose semantics only match for
@@ -29313,8 +29337,9 @@ static bool fqWindowIntervalIsPushable(const SWindowLogicNode* pWin, SScanLogicN
                 pFunc->functionName, pFunc->node.aliasName);
       continue;
     }
-    if (!fqFuncIsPushable(pFunc->funcId, pCap ? pCap->dialect : -1, pOverlay)) {
-      planDebug("FqWindowIntervalIsPushable: no - func type %d not pushable", (int)pFunc->funcType);
+    if (!fqExprIsPushable(pFuncNode, pScan, pCap, pOverlay, pPlanCxt)) {
+      planDebug("FqWindowIntervalIsPushable: no - func %s type %d or its arguments not pushable",
+                pFunc->functionName, (int)pFunc->funcType);
       return false;
     }
   }
@@ -29360,6 +29385,13 @@ static bool fqWindowIntervalIsPushable(const SWindowLogicNode* pWin, SScanLogicN
     }
   }
   return true;
+}
+
+bool planFqWindowIntervalIsPushable(const SWindowLogicNode* pWin, SScanLogicNode* pScan,
+                                    const SExtSourceCapability* pCap,
+                                    const SExtCapSessionOverlay* pOverlay,
+                                    const SPlanContext* pPlanCxt) {
+  return fqWindowIntervalIsPushable(pWin, pScan, pCap, pOverlay, pPlanCxt);
 }
 
 // Clause-matrix gate: clause enabled for this dialect and not session-demoted.

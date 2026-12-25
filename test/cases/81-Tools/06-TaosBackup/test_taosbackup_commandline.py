@@ -18,6 +18,7 @@
 from new_test_framework.utils import tdLog, tdSql, etool, eos
 import os
 import json
+import shutil
 
 RESULT_SUCCESS = "Result       : SUCCESS"
 class TestTaosBackupCommandline:
@@ -27,7 +28,11 @@ class TestTaosBackupCommandline:
         return os.system(command)
 
     def clearPath(self, path):
-        os.system("rm -rf %s/*" % path)
+        # "rm -rf" is not available on Windows; use a platform-independent delete
+        # so stale backup artifacts never leak into the next step.
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        os.makedirs(path, exist_ok=True)
 
     def findPrograme(self):
         # taosBackup

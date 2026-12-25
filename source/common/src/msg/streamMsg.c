@@ -7416,6 +7416,7 @@ enum {
   STREAM_PULL_FLAG_TASK_NOT_READY = 1,
   STREAM_PULL_FLAG_WINDOW_PRESENCE = 2,
   STREAM_PULL_FLAG_RECALC_BOUNDS = 4,
+  STREAM_PULL_FLAG_RESTART_REPLAY = 8,
 };
 
 int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTriggerPullRequest* pReq) {
@@ -7808,6 +7809,22 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
     if (pReq->type == STRIGGER_PULL_FIRST_TS && ((const SSTriggerFirstTsRequest*)pReq)->withRecalcBounds) {
       flags |= STREAM_PULL_FLAG_RECALC_BOUNDS;
     }
+    bool encodeRestartReplay = false;
+    if (pReq->type == STRIGGER_PULL_WAL_META_NEW) {
+      const SSTriggerWalMetaNewRequest* meta = (const SSTriggerWalMetaNewRequest*)pReq;
+      encodeRestartReplay = meta->restartReplayLookup || meta->restartReplayEndVer > 0;
+    } else if (pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW) {
+      const SSTriggerWalMetaDataNewRequest* meta = (const SSTriggerWalMetaDataNewRequest*)pReq;
+      encodeRestartReplay = meta->restartReplayLookup || meta->restartReplayEndVer > 0;
+    }
+    if (encodeRestartReplay) {
+      const int64_t endVer =
+          pReq->type == STRIGGER_PULL_WAL_META_NEW
+              ? ((const SSTriggerWalMetaNewRequest*)pReq)->restartReplayEndVer
+              : ((const SSTriggerWalMetaDataNewRequest*)pReq)->restartReplayEndVer;
+      if (endVer <= 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      flags |= STREAM_PULL_FLAG_RESTART_REPLAY;
+    }
     TAOS_CHECK_EXIT(tEncodeU8(&encoder, flags));
     if (flags & STREAM_PULL_FLAG_RECALC_BOUNDS) {
       const SSTriggerFirstTsRequest* first = (const SSTriggerFirstTsRequest*)pReq;
@@ -7819,6 +7836,23 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
         const TSKEY* end = taosArrayGet(first->recalcEnds, index);
         TAOS_CHECK_EXIT(tEncodeI64(&encoder, *end));
       }
+    }
+    if (flags & STREAM_PULL_FLAG_RESTART_REPLAY) {
+      const int64_t cutoffUs =
+          pReq->type == STRIGGER_PULL_WAL_META_NEW
+              ? ((const SSTriggerWalMetaNewRequest*)pReq)->restartReplayCutoffUs
+              : ((const SSTriggerWalMetaDataNewRequest*)pReq)->restartReplayCutoffUs;
+      const int64_t endVer =
+          pReq->type == STRIGGER_PULL_WAL_META_NEW
+              ? ((const SSTriggerWalMetaNewRequest*)pReq)->restartReplayEndVer
+              : ((const SSTriggerWalMetaDataNewRequest*)pReq)->restartReplayEndVer;
+      const bool lookup =
+          pReq->type == STRIGGER_PULL_WAL_META_NEW
+              ? ((const SSTriggerWalMetaNewRequest*)pReq)->restartReplayLookup
+              : ((const SSTriggerWalMetaDataNewRequest*)pReq)->restartReplayLookup;
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, cutoffUs));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, endVer));
+      TAOS_CHECK_EXIT(tEncodeBool(&encoder, lookup));
     }
   }
 
@@ -7908,10 +7942,16 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
   if (type == STRIGGER_PULL_WAL_META_NEW) {
     pReq->walMetaNewReq.historyVersion = 0;
     pReq->walMetaNewReq.historyGroups = NULL;
+    pReq->walMetaNewReq.restartReplayCutoffUs = 0;
+    pReq->walMetaNewReq.restartReplayEndVer = 0;
+    pReq->walMetaNewReq.restartReplayLookup = false;
   }
   if (type == STRIGGER_PULL_WAL_META_DATA_NEW) {
     pReq->walMetaDataNewReq.historyVersion = 0;
     pReq->walMetaDataNewReq.historyGroups = NULL;
+    pReq->walMetaDataNewReq.restartReplayCutoffUs = 0;
+    pReq->walMetaDataNewReq.restartReplayEndVer = 0;
+    pReq->walMetaDataNewReq.restartReplayLookup = false;
   }
   if (type == STRIGGER_PULL_TIME_ALIGN_WAL_CHECK) pReq->walCheckReq.cells = NULL;
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pBase->streamId));
@@ -8434,6 +8474,27 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
         }
       }
       first->withRecalcBounds = true;
+    }
+    if (flags & STREAM_PULL_FLAG_RESTART_REPLAY) {
+      if (type != STRIGGER_PULL_WAL_META_NEW && type != STRIGGER_PULL_WAL_META_DATA_NEW) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      int64_t cutoffUs = 0;
+      int64_t endVer = 0;
+      bool    lookup = false;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &cutoffUs));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &endVer));
+      TAOS_CHECK_EXIT(tDecodeBool(&decoder, &lookup));
+      if (endVer <= 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      if (type == STRIGGER_PULL_WAL_META_NEW) {
+        pReq->walMetaNewReq.restartReplayCutoffUs = cutoffUs;
+        pReq->walMetaNewReq.restartReplayEndVer = endVer;
+        pReq->walMetaNewReq.restartReplayLookup = lookup;
+      } else {
+        pReq->walMetaDataNewReq.restartReplayCutoffUs = cutoffUs;
+        pReq->walMetaDataNewReq.restartReplayEndVer = endVer;
+        pReq->walMetaDataNewReq.restartReplayLookup = lookup;
+      }
     }
     if (!tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
@@ -13219,7 +13280,13 @@ int32_t tStreamWalNullMaskSlot(const SSDataBlock* block) {
   return last->info.colId == STREAM_WAL_NULL_MASK_COL_ID ? walMaskStart(end) : -1;
 }
 
-enum { WAL_DATA_WITH_PHYSICAL_TS = 2, WAL_DATA_WITH_MASKS = 3, WAL_DATA_WITH_MASKS_AND_TS = 4 };
+enum {
+  WAL_DATA_WITH_PHYSICAL_TS = 2,
+  WAL_DATA_WITH_MASKS = 3,
+  WAL_DATA_WITH_MASKS_AND_TS = 4,
+  WAL_DATA_HAS_REPLAY_START = 8,
+  WAL_DATA_BLOCK_MASK = WAL_DATA_HAS_REPLAY_START - 1,
+};
 
 static bool walPhysicalKeyColumnsValid(const SSDataBlock* block) {
   int32_t n = blockDataGetNumOfCols(block);
@@ -13231,7 +13298,8 @@ static bool walPhysicalKeyColumnsValid(const SSDataBlock* block) {
   return true;
 }
 
-static int32_t encodeBlock(SEncoder* encoder, void* block, SSHashObj* indexHash) {
+static int32_t encodeBlock(SEncoder* encoder, void* block, SSHashObj* indexHash, bool replayStartResolved,
+                           int64_t replayStartVer) {
   int32_t  code = TSDB_CODE_SUCCESS;
   int32_t  lino = 0;
   TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, sizeof(int8_t)));
@@ -13240,10 +13308,20 @@ static int32_t encodeBlock(SEncoder* encoder, void* block, SSHashObj* indexHash)
     if (flag == WAL_DATA_WITH_PHYSICAL_TS && !walPhysicalKeyColumnsValid(block)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     if (indexHash && tStreamWalNullMaskSlot(block) >= 0)
       flag = flag == WAL_DATA_WITH_PHYSICAL_TS ? WAL_DATA_WITH_MASKS_AND_TS : WAL_DATA_WITH_MASKS;
+    if (replayStartResolved) flag |= WAL_DATA_HAS_REPLAY_START;
     TAOS_CHECK_EXIT(tEncodeI8(encoder, flag));
+    if (replayStartResolved) {
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, sizeof(int64_t)));
+      TAOS_CHECK_EXIT(tEncodeI64(encoder, replayStartVer));
+    }
     TAOS_CHECK_EXIT(encodeData(encoder, block, indexHash));
   } else {
-    TAOS_CHECK_EXIT(tEncodeI8(encoder, 0));
+    int8_t flag = replayStartResolved ? WAL_DATA_HAS_REPLAY_START : 0;
+    TAOS_CHECK_EXIT(tEncodeI8(encoder, flag));
+    if (replayStartResolved) {
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, sizeof(int64_t)));
+      TAOS_CHECK_EXIT(tEncodeI64(encoder, replayStartVer));
+    }
   }
 
 _exit:
@@ -13323,10 +13401,11 @@ int32_t tSerializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWal
   TAOS_CHECK_EXIT(tStartEncode(&encoder));
   TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
 
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->dataBlock, rsp->indexHash));
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->metaBlock, NULL));
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->deleteBlock, NULL));
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->tableBlock, NULL));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->dataBlock, rsp->indexHash, rsp->restartReplayResolved,
+                              rsp->replayStartVer));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->metaBlock, NULL, false, 0));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->deleteBlock, NULL, false, 0));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->tableBlock, NULL, false, 0));
 
   TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 2 * sizeof(int64_t)));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->ver));
@@ -13382,6 +13461,35 @@ _exit:
   return code;
 }
 
+int32_t tDecodeSStreamWalDataRestartReplay(const void* buf, int32_t bufLen, bool* pResolved,
+                                           int64_t* pReplayStartVer) {
+  if (buf == NULL || bufLen <= 0 || pResolved == NULL || pReplayStartVer == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SDecoder decoder = {0};
+  int32_t  code = TSDB_CODE_SUCCESS;
+  int32_t  lino = 0;
+  int8_t   dataMarker = 0;
+
+  *pResolved = false;
+  *pReplayStartVer = 0;
+  tDecoderInit(&decoder, (void*)buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &dataMarker));
+  int32_t unknownFlags = (int32_t)dataMarker & ~(int32_t)(WAL_DATA_BLOCK_MASK | WAL_DATA_HAS_REPLAY_START);
+  TAOS_CHECK_EXIT(unknownFlags == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG);
+  *pResolved = (dataMarker & WAL_DATA_HAS_REPLAY_START) != 0;
+  if (*pResolved) {
+    TAOS_CHECK_EXIT(tDecodeI64(&decoder, pReplayStartVer));
+    if (*pReplayStartVer < 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
 int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWalNewRsp* pRsp, SArray* pSlices){
   SDecoder     decoder = {0};
   int32_t      code = TSDB_CODE_SUCCESS;
@@ -13391,12 +13499,22 @@ int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerW
   TAOS_CHECK_EXIT(buf != NULL && bufLen > 0 && pRsp != NULL ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_PARA);
   pRsp->checkedHistoryVersion = 0;
   pRsp->walScanIncomplete = false;
+  pRsp->restartReplayResolved = false;
+  pRsp->replayStartVer = 0;
   tDecoderInit(&decoder, buf, bufLen);
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
 
   // decode data block
-  int8_t hasData = false;
-  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &hasData));
+  int8_t dataMarker = 0;
+  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &dataMarker));
+  int32_t unknownFlags =
+      (int32_t)dataMarker & ~(int32_t)(WAL_DATA_BLOCK_MASK | WAL_DATA_HAS_REPLAY_START);
+  TAOS_CHECK_EXIT(unknownFlags == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG);
+  pRsp->restartReplayResolved = (dataMarker & WAL_DATA_HAS_REPLAY_START) != 0;
+  if (pRsp->restartReplayResolved) {
+    TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->replayStartVer));
+  }
+  int8_t hasData = dataMarker & WAL_DATA_BLOCK_MASK;
   pBlock = pRsp->dataBlock;
   if (hasData) {
     TAOS_CHECK_EXIT(hasData >= 1 && hasData <= WAL_DATA_WITH_MASKS_AND_TS ? 0 : TSDB_CODE_INVALID_MSG);
@@ -14010,7 +14128,7 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
   }
 
   /* pMetaBlock */
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, pRsp->pMetaBlock, NULL));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, pRsp->pMetaBlock, NULL, false, 0));
 
   /* pDataBlock + pIndexHash */
   if (pRsp->pDataBlock != NULL && pRsp->pDataBlock->info.rows > 0) {

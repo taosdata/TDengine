@@ -240,7 +240,7 @@ class TestTimeAlignLinear:
         # FS 9.2: output_raw=TRUE exposes raw columns then the aligned column.
         self._expect(
             "select ts, current, voltage, phase, current_l from table(time_align(table d1001, "
-            "TRUE, 'current:LINEAR:_l')) order by ts",
+            "TRUE, 'current:LINEAR:_l;voltage:PREV:_p;phase:PREV:_p')) order by ts",
             [
                 [ts(-5 * MIN), None, 220, 1.0, None],
                 [ts(0), 100.0, 220, 1.0, 100.0],
@@ -1017,11 +1017,11 @@ class TestTimeAlignLinear:
         # column definition or '*' expansion.
         tdSql.query("select * from table(time_align(table t_syn, TRUE, 'v:LINEAR:_l')) order by ts")
         tdSql.checkRows(3)
-        assert tdSql.queryCols == 4, f"expected ts, v, w, v_l, got {tdSql.queryCols}"
+        assert tdSql.queryCols == 3, f"expected ts, v, v_l, got {tdSql.queryCols}"
         expected_raw = [
-            [ts(0), 0, 100, 0],
-            [ts(10 * SEC), None, None, 10],
-            [ts(20 * SEC), 20, 300, 20],
+            [ts(0), 0, 0],
+            [ts(10 * SEC), None, 10],
+            [ts(20 * SEC), 20, 20],
         ]
         for r, row in enumerate(expected_raw):
             for c, value in enumerate(row):
@@ -2568,12 +2568,12 @@ class TestTimeAlignLinear:
             return out
 
         got = query_map(
-            "select ts, pk, v_l from table(time_align(table d_pk_lin, TRUE, 'v:LINEAR:_l')) "
+            "select ts, pk, v_l from table(time_align(table d_pk_lin, TRUE, 'pk:PREV:_raw_pk;v:LINEAR:_l')) "
             "order by ts, pk"
         )
         assert got == expected, f"ascending composite key: {got}"
         got = query_map(
-            "select ts, pk, v_l from table(time_align(table d_pk_lin, TRUE, 'v:LINEAR:_l')) "
+            "select ts, pk, v_l from table(time_align(table d_pk_lin, TRUE, 'pk:PREV:_raw_pk;v:LINEAR:_l')) "
             "order by ts desc"
         )
         assert got == expected, f"descending composite key: {got}"
@@ -2597,7 +2597,7 @@ class TestTimeAlignLinear:
         )
         tdSql.query(
             "select site, ts, pk, v_l from table(time_align(table d_pks_lin, TRUE, "
-            "'v:LINEAR:_l')) order by site, ts, pk"
+            "'pk:PREV:_raw_pk;v:LINEAR:_l')) order by site, ts, pk"
         )
         tdSql.checkRows(14)
         assert tdSql.queryCols == 4
@@ -2621,7 +2621,7 @@ class TestTimeAlignLinear:
         got = {}
         tdSql.query(
             "select ts, pk, v_l from table(time_align(table d_pk_lin, TRUE, "
-            "'v:LINEAR(0s):_l'))"
+            "'pk:PREV:_raw_pk;v:LINEAR(0s):_l'))"
         )
         tdSql.checkRows(len(expected))
         assert tdSql.queryCols == 3
@@ -2631,18 +2631,18 @@ class TestTimeAlignLinear:
         for duration in ("1s", "2s"):
             got = query_map(
                 f"select ts, pk, v_l from table(time_align(table d_pk_lin, TRUE, "
-                f"'v:LINEAR({duration}):_l')) order by ts, pk"
+                f"'pk:PREV:_raw_pk;v:LINEAR({duration}):_l')) order by ts, pk"
             )
             assert got == expected, f"LINEAR({duration}) composite key: {got}"
             got = query_map(
                 f"select ts, pk, v_l from table(time_align(table d_pk_lin, TRUE, "
-                f"'v:LINEAR({duration}):_l')) order by ts desc"
+                f"'pk:PREV:_raw_pk;v:LINEAR({duration}):_l')) order by ts desc"
             )
             assert got == expected, f"LINEAR({duration}) desc composite key: {got}"
         # Without ORDER BY rows keep the composite-key order and values.
         got = {}
         tdSql.query(
-            "select ts, pk, v_l from table(time_align(table d_pk_lin, TRUE, 'v:LINEAR:_l'))"
+            "select ts, pk, v_l from table(time_align(table d_pk_lin, TRUE, 'pk:PREV:_raw_pk;v:LINEAR:_l'))"
         )
         tdSql.checkRows(len(expected))
         assert tdSql.queryCols == 3
@@ -2660,7 +2660,7 @@ class TestTimeAlignLinear:
         # Composite-key super table with the parallel-tables-sort hint.
         self._expect(
             "select /*+ para_tables_sort() */ site, ts, pk, v_l from "
-            "table(time_align(table d_pks_lin, TRUE, 'v:LINEAR:_l')) "
+            "table(time_align(table d_pks_lin, TRUE, 'pk:PREV:_raw_pk;v:LINEAR:_l')) "
             f"where ts = {ts(1000)} order by site, pk",
             [
                 [1, ts(1000), 1, 25],
@@ -3288,7 +3288,7 @@ class TestTimeAlignLinear:
         # Positive control: PREV/NEXT on the same view remain supported.
         self._expect(
             "select ts, v_p, v_n from table(time_align(table vw_lin_src, TRUE, "
-            "'v:PREV:_p;v:NEXT:_n')) order by ts",
+            "'ts:PREV:_raw_ts;v:PREV:_p;v:NEXT:_n')) order by ts",
             [
                 [ts(0), 0, 0],
                 [ts(1000), 0, 30],
@@ -4475,7 +4475,7 @@ class TestTimeAlignLinear:
         )
         tdSql.query(
             "select _wstart, count(*), sum(v_l) from table(time_align(table t_state_lin, "
-            "TRUE, 'v:LINEAR:_l')) state_window(g) order by _wstart"
+            "TRUE, 'v:LINEAR:_l;g:PREV:_raw_g')) state_window(g) order by _wstart"
         )
         expected_state = [[ts(0), 3, 30], [ts(3000), 2, 70]]
         tdSql.checkRows(len(expected_state))

@@ -19,6 +19,8 @@ OPC DA 接入在能访问 OPC DA Server 的 Windows 主机上采集当前点值�
 
 请源端管理员提供 Server 主机、ProgID、一个可读点位、类型、当前值、质量和时间戳。确认实际服务账号有 COM/DCOM 的启动、激活和访问权限。交互登录用户能浏览，不代表 Agent 服务账号可用。
 
+跨网段部署时，仅检查 DCOM 权限和 RPC 端口还不够。请网络管理员核对沿途的防火墙、网闸和访问控制列表（ACL），确认已双向放通所需流量：Windows 采集主机能向 OPC DA 服务器发送请求，也能收到服务器的响应。如果使用 DCOM 回调，还要允许服务器向采集主机发起回调。
+
 由有权限的 TDengine TSDB 管理员在 taosExplorer 的“数据浏览器”或 taos CLI 中创建独立目标库，例如 `CREATE DATABASE opcda_demo PRECISION 'ms';`。确认 OPC 插件匹配；远端 DCOM 权限和防火墙按源端策略配置，不要用放开所有用户或全部端口的方式排障。
 
 ## 2. 最小配置 {#最小配置}

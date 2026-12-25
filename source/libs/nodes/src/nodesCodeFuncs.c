@@ -10828,6 +10828,7 @@ static int32_t jsonToRealTableNode(const SJson* pJson, void* pObj) {
 
 static const char* jkTempTableSubquery = "Subquery";
 static const char* jkTempTableHasExplicitAlias = "HasExplicitAlias";
+static const char* jkTempTableFromVstExpansion = "FromVstExpansion";
 
 static int32_t tempTableNodeToJson(const void* pObj, SJson* pJson) {
   const STempTableNode* pNode = (const STempTableNode*)pObj;
@@ -10838,6 +10839,9 @@ static int32_t tempTableNodeToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code && pNode->hasExplicitAlias) {
     code = tjsonAddBoolToObject(pJson, jkTempTableHasExplicitAlias, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->fromVstExpansion) {
+    code = tjsonAddBoolToObject(pJson, jkTempTableFromVstExpansion, true);
   }
 
   return code;
@@ -10854,6 +10858,12 @@ static int32_t jsonToTempTableNode(const SJson* pJson, void* pObj) {
     pNode->hasExplicitAlias = false;
     if (NULL != tjsonGetObjectItem(pJson, jkTempTableHasExplicitAlias)) {
       code = tjsonGetBoolValue(pJson, jkTempTableHasExplicitAlias, &pNode->hasExplicitAlias);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    pNode->fromVstExpansion = false;
+    if (NULL != tjsonGetObjectItem(pJson, jkTempTableFromVstExpansion)) {
+      code = tjsonGetBoolValue(pJson, jkTempTableFromVstExpansion, &pNode->fromVstExpansion);
     }
   }
 
