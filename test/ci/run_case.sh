@@ -104,7 +104,7 @@ if [[ -n "${XNODED_TEST_MOCK_MODE:-}" ]]; then
     _mock_source="${_SOURCE_BASE}/test/ci/mock_xnoded.c"
     _mock_dir="$(mktemp -d "${TMPDIR:-/tmp}/xnoded-mock.XXXXXX")" || exit 1
     _mock_binary="${_mock_dir}/xnoded"
-    if ! gcc -std=c11 -O2 -Wall -Wextra -Werror "${_mock_source}" -o "${_mock_binary}"; then
+    if ! gcc -std=c11 -O2 -Wall -Wextra -Werror "${_mock_source}" -o "${_mock_binary}" -lcrypto; then
         rm -rf "${_mock_dir}"
         echo "ERROR: failed to build mock xnoded: ${_mock_source}"
         exit 1

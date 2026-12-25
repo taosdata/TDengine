@@ -811,29 +811,12 @@ _exit:
 // wal is already trimmed and there is nothing left to replay anyway, so they stay on the plain
 // mndOpen()-only path above.
 static void mndReplayMnodeWal(SMnode *pMnode) {
-  // Becoming leader fires the sync FSM's become-leader callback, which reaches into stream
-  // management (msmHandleBecomeLeader -> streamAddVnodeLeader) and touches the gStreamMgmt
-  // global. That's only allocated by the full streamInit(), which this offline one-shot
-  // mini-mnode never calls -- so left enabled, this segfaults on a NULL gStreamMgmt.vgLeaders
-  // (verified via gdb backtrace). msmHandleBecomeLeader() now bails out on streamMgmtInited(),
-  // which covers this mini-mnode; tsDisableStream is still set here so that no other stream
-  // management path kicks in either. This process exits right after, so there's no need to
-  // restore the previous value.
+  // Sync can finish restore more than once, including after a role change.
+  // Apply committed entries, but leave pending transactions for the next
+  // online start. The mutable restored flag cannot express this mode.
+  pMnode->walReplayOnly = true;
   tsDisableStream = true;
-
-  // The sync FSM's restore-finish callback (mndRestoreFinish) normally calls mndTransPullup()
-  // once replay catches up, to resume any transaction (e.g. an interrupted CREATE DATABASE)
-  // still mid-flight -- by re-dispatching its pending redo actions over pMnode->msgCb.sendReqFp.
-  // That's the sendReq() stub above, which unconditionally returns TSDB_CODE_INVALID_PTR. Trans
-  // execution treats that as a hard failure (not one of the retry-later codes) and, per
-  // TRN_POLICY_ROLLBACK, moves the transaction to TRN_STAGE_ROLLBACK -- undoing it, i.e. actively
-  // deleting whatever the transaction was creating (verified: a CREATE DATABASE interrupted
-  // mid-redo-action came back missing after a plain -fMnode run). Preset pMnode->restored = true
-  // so mndRestoreFinish takes its "repeat call" branch and skips mndTransPullup() entirely --
-  // this offline tool has no real transport to safely resume pending transactions over anyway;
-  // any such transaction is left exactly as the wal committed it, to be properly resumed the
-  // next time a real online mnode starts.
-  mndSetRestored(pMnode, true);
+  mInfo("-fMnode: replaying WAL without resuming pending transactions");
 
   // For a single-replica mnode (the common case for -fMnode) syncNodeStart()'s "one replica
   // start" path synchronously becomes leader and replays every wal entry up to the local log's

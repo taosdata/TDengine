@@ -1195,8 +1195,7 @@ int32_t tValidateSRetrieveTableReq(const SRetrieveTableReq* pReq) {
   const bool isXnode = isTasks || isJobs || strcasecmp(pReq->tb, TSDB_INS_TABLE_XNODES) == 0 ||
                        strcasecmp(pReq->tb, TSDB_INS_TABLE_XNODE_AGENTS) == 0;
 
-  if (pReq->xnodeDsnOutputMode != XNODE_DSN_OUTPUT_DEFAULT &&
-      pReq->xnodeDsnOutputMode != XNODE_DSN_OUTPUT_ENCRYPTED) {
+  if (pReq->xnodeDsnOutputMode & ~(XNODE_DSN_OUTPUT_ENCRYPTED | XNODE_SHOW_CONTROL_VIEW)) {
     return TSDB_CODE_INVALID_MSG;
   }
   if (pReq->xnodeRetrieveFilterType != XNODE_RETRIEVE_FILTER_NONE &&
@@ -1219,7 +1218,8 @@ int32_t tValidateSRetrieveTableReq(const SRetrieveTableReq* pReq) {
                ? TSDB_CODE_SUCCESS
                : TSDB_CODE_INVALID_MSG;
   }
-  if (pReq->xnodeDsnOutputMode == XNODE_DSN_OUTPUT_ENCRYPTED && !isTasks && !isJobs) {
+  if (!isTasks && !isJobs && pReq->xnodeDsnOutputMode != XNODE_DSN_OUTPUT_DEFAULT &&
+      (pReq->xnodeDsnOutputMode != XNODE_SHOW_CONTROL_VIEW || strcasecmp(pReq->tb, TSDB_INS_TABLE_XNODES) != 0)) {
     return TSDB_CODE_INVALID_MSG;
   }
   if (isTasks && pReq->xnodeRetrieveFilterType != XNODE_RETRIEVE_FILTER_NONE &&
@@ -1234,4 +1234,38 @@ int32_t tValidateSRetrieveTableReq(const SRetrieveTableReq* pReq) {
     return TSDB_CODE_INVALID_MSG;
   }
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t getXnodeControlColumns(const char* tbName, const SSchema** columns) {
+  static const SSchema nodes[] = {
+      {.name = "is_draining", .type = TSDB_DATA_TYPE_BOOL, .bytes = 1, .colId = tListLen(xnodesSchema) + 1},
+  };
+  static const SSchema tasks[] = {
+      {.name = "execution_version", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTasksSchema) + 1},
+      {.name = "plan_size", .type = TSDB_DATA_TYPE_INT, .bytes = 4, .colId = tListLen(xnodeTasksSchema) + 2},
+      {.name = "view_revision", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTasksSchema) + 3},
+      {.name = "view_term", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTasksSchema) + 4},
+      {.name = "xnode_instance_id", .type = TSDB_DATA_TYPE_VARCHAR,
+       .bytes = TSDB_XNODE_INSTANCE_TEXT_LEN + VARSTR_HEADER_SIZE, .colId = tListLen(xnodeTasksSchema) + 5},
+  };
+  static const SSchema jobs[] = {
+      {.name = "execution_version", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTaskJobSchema) + 1},
+      {.name = "view_term", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTaskJobSchema) + 2},
+      {.name = "xnode_instance_id", .type = TSDB_DATA_TYPE_VARCHAR,
+       .bytes = TSDB_XNODE_INSTANCE_TEXT_LEN + VARSTR_HEADER_SIZE, .colId = tListLen(xnodeTaskJobSchema) + 3},
+  };
+  if (strcmp(tbName, TSDB_INS_TABLE_XNODES) == 0) {
+    *columns = nodes;
+    return tListLen(nodes);
+  }
+  if (strcmp(tbName, TSDB_INS_TABLE_XNODE_TASKS) == 0) {
+    *columns = tasks;
+    return tListLen(tasks);
+  }
+  if (strcmp(tbName, TSDB_INS_TABLE_XNODE_JOBS) == 0) {
+    *columns = jobs;
+    return tListLen(jobs);
+  }
+  *columns = NULL;
+  return 0;
 }
