@@ -317,11 +317,25 @@ WHERE location REGEXP 'Shanghai|Beijing';
 | - | ----- | ------ | --- |
 | 1 | `AND` | `BOOL` | 逻辑与：两个条件均为 `TRUE` 时返回 `TRUE`；任一为 `FALSE` 时返回 `FALSE` |
 | 2 | `OR`  | `BOOL` | 逻辑或：任一条件为 `TRUE` 时返回 `TRUE`；两者都为 `FALSE` 时返回 `FALSE` |
-| 3 | `!` | `BOOL` | `NOT` 的符号形式：`!expr` 等价于 `NOT expr` |
+| 3 | `NOT` | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 逻辑非：`NOT 0` 返回 1，`NOT 非 0` 返回 0，`NOT NULL` 返回 NULL，`v3.5.0` 起支持任意表达式位置 |
+| 4 | `!` | `BOOL` | `NOT` 的符号形式：`!expr` 等价于 `NOT expr` |
 
 `!` 与一元 `-` 同级，优先级高于关键字 `NOT`，因此 `!2 = 1` 按 `(!2) = 1` 计算，而 `NOT 2 = 1` 按 `NOT (2 = 1)` 计算。`!!expr` 表示连续两次逻辑非，`!NULL` 返回 `NULL`。`!=` 是单独的“不等于”比较运算符，不受 `!` 影响。
 
 计算逻辑条件时会进行短路优化：对 `AND`，第一个条件为 `FALSE` 时不再计算第二个条件，直接返回 `FALSE`；对 `OR`，第一个条件为 `TRUE` 时不再计算第二个条件，直接返回 `TRUE`。
+
+`NOT expr` 对任意表达式取逻辑非，结果类型为 BOOL，遵循三值逻辑。字符串操作数按数值解析后再判定真假（与 `IS TRUE` 一致）：非零数字串（如 `'1'`、`'2'`、`'-1'`）为真，`'0'`、`'abc'`、空字符串为假。NCHAR 值先转换为当前字符集的字符串再解析。
+
+`NOT` 的优先级低于比较运算和算术运算，高于 `AND` 和 `OR`，与 MySQL 一致。例如 `NOT 1+1` 等价于 `NOT (1+1)`，返回 0。
+
+```sql
+SELECT NOT 0;                 -- 1
+SELECT NOT 10;                -- 0
+SELECT NOT 'abc';             -- 1
+SELECT NOT NOT c1 FROM t;     -- 双重否定
+SELECT NOT c1 > 1 FROM t;     -- 等价于 NOT (c1 > 1)
+SELECT * FROM t WHERE NOT c1; -- 任意表达式位置
+```
 
 **示例**
 
