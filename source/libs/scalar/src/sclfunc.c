@@ -1037,6 +1037,523 @@ _return:
 }
 
 // ---------------------------------------------------------------------------
+// MySQL-compatible CONV(N, from_base, to_base) helpers
+// ---------------------------------------------------------------------------
+
+// CONV_MAX_DIGITS and CONV_MAX_OUTPUT_LEN are shared with builtins.c through
+// scalar.h so the declared VARCHAR width and this file's buffer bound stay in
+// sync (CONV_MAX_DIGITS=64, CONV_MAX_OUTPUT_LEN=65 for 64 digits plus sign).
+
+// Valid bases for CONV: [-36, -2] U [2, 36].
+static bool convBaseIsValid(int64_t base) {
+  return (base >= 2 && base <= 36) || (base <= -2 && base >= -36);
+}
+
+// MySQL truncates non-integer base arguments toward zero before validation.
+// Only values whose truncation can be a valid base are accepted here; this
+// also avoids undefined float/double -> int64 casts for huge inputs. Validity
+// of the truncated base is checked by the shared convBaseIsValid() path at the
+// end of convGetBaseArg so every input type uses one validation point.
+static bool convTruncBase(double v, int64_t *outBase) {
+  if (!isfinite(v) || v >= 37.0 || v <= -37.0) {
+    return false;
+  }
+  *outBase = (int64_t)v;  // C cast truncates toward zero.
+  return true;
+}
+
+// Read and validate a from_base/to_base argument for one row.
+// Sets *isNull=true (and returns success) for NULL or invalid bases so the
+// caller can produce a NULL row, matching MySQL CONV semantics.
+static int32_t convGetBaseArg(SScalarParam *pParam, int32_t rowIndex, char **pBuf, int32_t *pBufLen,
+                              void *charsetCxt, int64_t *outBase, bool *isNull) {
+  SColumnInfoData *pCol = pParam->columnData;
+  int32_t          row = (pParam->numOfRows == 1) ? 0 : rowIndex;
+  int8_t           type = (int8_t)GET_PARAM_TYPE(pParam);
+  *isNull = false;
+
+  // NULL-typed columns are normally short-circuited in convFunction; keep a
+  // defensive branch so the source whitelist and this switch stay in sync.
+  if (IS_NULL_TYPE(type)) {
+    *isNull = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (colDataIsNull_s(pCol, row)) {
+    *isNull = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char   *input = colDataGetData(pCol, row);
+  int64_t base = 0;
+
+  switch (type) {
+    case TSDB_DATA_TYPE_NULL:
+      *isNull = true;
+      return TSDB_CODE_SUCCESS;
+
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+      GET_TYPED_DATA(base, int64_t, type, input, 0);
+      break;
+
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT: {
+      uint64_t u = 0;
+      GET_TYPED_DATA(u, uint64_t, type, input, 0);
+      if (u > (uint64_t)INT64_MAX) {
+        qDebug("convFunction: unsigned base %" PRIu64 " out of range at row %d", u, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      base = (int64_t)u;
+      break;
+    }
+
+    case TSDB_DATA_TYPE_FLOAT: {
+      double d = (double)GET_FLOAT_VAL(input);
+      if (!convTruncBase(d, &base)) {
+        qDebug("convFunction: invalid float base %f at row %d", d, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      break;
+    }
+
+    case TSDB_DATA_TYPE_DOUBLE: {
+      double d = GET_DOUBLE_VAL(input);
+      if (!convTruncBase(d, &base)) {
+        qDebug("convFunction: invalid double base %f at row %d", d, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      break;
+    }
+
+    case TSDB_DATA_TYPE_DECIMAL64:
+    case TSDB_DATA_TYPE_DECIMAL: {
+      char   text[64] = {0};
+      int8_t precision = GET_PARAM_PRECISON(pParam);
+      int8_t scale = GET_PARAM_SCALE(pParam);
+      if (precision < 0 || precision > TSDB_DECIMAL_MAX_PRECISION ||
+          decimalToStr((const DecimalType *)input, type, precision, scale, text, (int32_t)sizeof(text)) != 0) {
+        qDebug("convFunction: failed to render decimal base at row %d", rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      double dv = taosStr2Double(text, NULL);
+      if (!convTruncBase(dv, &base)) {
+        qDebug("convFunction: invalid decimal base %s at row %d", text, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      break;
+    }
+
+    case TSDB_DATA_TYPE_VARCHAR:
+    case TSDB_DATA_TYPE_NCHAR: {
+      // For NCHAR, varDataLen is the UCS-4 byte length (4 bytes per character).
+      // taosUcs4ToMbs writes at most the same number of UTF-8 bytes (UTF-8 is
+      // at most 4 bytes per code point), so len + 1 bytes suffice for output
+      // plus the NUL terminator.
+      int32_t len = (int32_t)varDataLen(input);
+      int32_t need = len + 1;
+      if (*pBufLen < need) {
+        char *tmp = taosMemoryRealloc(*pBuf, need);
+        if (tmp == NULL) {
+          qError("convFunction: failed to allocate %d bytes for base string at row %d", need, rowIndex);
+          return TSDB_CODE_OUT_OF_MEMORY;
+        }
+        *pBuf = tmp;
+        *pBufLen = need;
+      }
+      if (type == TSDB_DATA_TYPE_NCHAR) {
+        int32_t mbsLen = taosUcs4ToMbs((TdUcs4 *)varDataVal(input), len, *pBuf, charsetCxt);
+        if (mbsLen < 0) {
+          qError("convFunction: NCHAR base conversion failed at row %d", rowIndex);
+          return TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR;
+        }
+        (*pBuf)[mbsLen] = 0;
+      } else {
+        (void)memcpy(*pBuf, varDataVal(input), (size_t)len);
+        (*pBuf)[len] = 0;
+      }
+      // String bases are parsed like numeric expressions in TDengine:
+      // taosStr2Double (strtod-style) accepts signed, fractional and exponent
+      // forms, then convTruncBase truncates toward zero before validation.
+      // MySQL parses string bases with val_int() instead (integer prefix only);
+      // this difference is documented in the Functional Spec.
+      double dv = taosStr2Double(*pBuf, NULL);
+      if (!convTruncBase(dv, &base)) {
+        qDebug("convFunction: invalid string base '%s' at row %d", *pBuf, rowIndex);
+        *isNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      break;
+    }
+
+    default:
+      qError("convFunction: unsupported base argument type %d at row %d", (int32_t)type, rowIndex);
+      return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  // Single validation point for every integer, floating, decimal and string
+  // base path; convTruncBase only guarantees a lossless int64 conversion here.
+  if (!convBaseIsValid(base)) {
+    qDebug("convFunction: base %" PRId64 " out of valid range at row %d", base, rowIndex);
+    *isNull = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  *outBase = base;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Parse a C string as a base-N number following MySQL CONV rules: skip leading
+// whitespace, accept an optional '+'/'-' sign, consume [0-9a-zA-Z] digits
+// whose value is < abs(from_base), and truncate at the first invalid character.
+// MySQL's my_strntoll (from_base < 0) and my_strntoull (from_base > 0) both
+// accept a leading sign, so from_base's sign does not reject '-'; it only
+// selects signed versus unsigned parsing/overflow semantics, while to_base's
+// sign controls how the 64-bit result is formatted. No valid digit yields 0.
+// Accumulation wraps modulo 2^64.
+static void convParseStringByBase(const char *s, int64_t fromBase, uint64_t *outValue) {
+  const char *p = s;
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') {
+    ++p;
+  }
+
+  bool negative = false;
+  if (*p == '-') {
+    negative = true;
+    ++p;
+  } else if (*p == '+') {
+    ++p;
+  }
+
+  int32_t  base = (int32_t)((fromBase < 0) ? -fromBase : fromBase);
+  uint64_t acc = 0;
+  bool     hasDigit = false;
+
+  while (*p != '\0') {
+    char    c = *p;
+    int32_t digit = -1;
+    if (c >= '0' && c <= '9') {
+      digit = c - '0';
+    } else if (c >= 'A' && c <= 'Z') {
+      digit = c - 'A' + 10;
+    } else if (c >= 'a' && c <= 'z') {
+      digit = c - 'a' + 10;
+    } else {
+      break;  // Stop at the first illegal character (MySQL truncation).
+    }
+
+    if (digit < 0 || digit >= base) {
+      break;  // Digit is not valid for this base; truncate here.
+    }
+
+    hasDigit = true;
+    // Unsigned 64-bit arithmetic wraps naturally, matching MySQL 64-bit CONV.
+    acc = acc * (uint64_t)base + (uint64_t)digit;
+    ++p;
+  }
+
+  if (!hasDigit) {
+    *outValue = 0;
+    return;
+  }
+
+  // Apply the sign with unsigned two's-complement arithmetic to avoid signed overflow.
+  *outValue = negative ? (UINT64_C(0) - acc) : acc;
+}
+
+// Format a 64-bit value in base abs(toBase). When toBase is negative the value
+// is interpreted as signed 64-bit and a '-' prefix is emitted when negative.
+// Caller contract: outCap should be at least CONV_MAX_OUTPUT_LEN + 1 (64 digits
+// + optional '-' + NUL). The function still bounds every write by outCap and
+// keeps the output NUL-terminated for any outCap > 0.
+static void convFormatByBase(uint64_t value, int64_t toBase, char *out, int32_t outCap) {
+  static const char kDigits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  char              rev[CONV_MAX_DIGITS + 1];
+  int32_t           pos = 0;
+  int32_t           base = (int32_t)((toBase < 0) ? -toBase : toBase);
+  bool              negative = false;
+  uint64_t          magnitude = value;
+
+  if (outCap <= 0) {
+    return;
+  }
+
+  if (toBase < 0) {
+    // Sign-bit test avoids implementation-defined uint64_t -> int64_t conversion.
+    if ((value & (UINT64_C(1) << 63)) != 0) {
+      negative = true;
+      magnitude = UINT64_C(0) - value;  // INT64_MIN yields 2^63 without overflow.
+    }
+  }
+
+  if (magnitude == 0) {
+    if (outCap >= 2) {
+      out[0] = '0';
+      out[1] = '\0';
+    } else {
+      // Defensive: even a one-byte buffer is left NUL-terminated so callers
+      // using strlen() never read past the buffer.
+      out[0] = '\0';
+    }
+    return;
+  }
+
+  while (magnitude > 0 && pos < (int32_t)sizeof(rev)) {
+    rev[pos++] = kDigits[magnitude % (uint64_t)base];
+    magnitude /= (uint64_t)base;
+  }
+
+  int32_t outPos = 0;
+  if (negative && outPos < outCap - 1) {
+    out[outPos++] = '-';
+  }
+  while (pos > 0 && outPos < outCap - 1) {
+    out[outPos++] = rev[--pos];
+  }
+  out[outPos] = '\0';
+}
+
+// Normalize the first CONV argument N to its 64-bit unsigned bit pattern.
+// Numeric types reuse the same conversion helpers as OCT/BIT_COUNT so rounding
+// (half away from zero), two's-complement wraparound and TIMESTAMP numeric
+// normalization agree across TDengine scalar functions. This is an intentional
+// TDengine deviation from MySQL 8.0, which stringifies numeric N and parses
+// that text in from_base; the deviation and concrete examples are recorded in
+// the Functional Spec.
+static int32_t convGetNValue(SScalarParam *pParam, int32_t row, int8_t inputType, int64_t fromBase,
+                             int32_t timePrecision, int8_t decimalPrecision, int8_t decimalScale, timezone_t tz,
+                             char **pBuf, int32_t *pBufLen, uint64_t *pValue, bool *pIsNull) {
+  SColumnInfoData *pData = pParam->columnData;
+  char            *input = colDataGetData(pData, row);
+  *pIsNull = false;
+
+  switch (inputType) {
+    case TSDB_DATA_TYPE_NULL:
+      // Defensive branch for a NULL-typed column; convFunction already
+      // short-circuits NULL-typed arguments before the row loop.
+      *pIsNull = true;
+      return TSDB_CODE_SUCCESS;
+
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+      // Negative signed values wrap into the 64-bit two's-complement pattern.
+      GET_TYPED_DATA(*pValue, uint64_t, inputType, input, 0);
+      return TSDB_CODE_SUCCESS;
+
+    case TSDB_DATA_TYPE_TIMESTAMP: {
+      int64_t ticks = 0;
+      int64_t ival = 0;
+      GET_TYPED_DATA(ticks, int64_t, inputType, input, 0);
+      if (!bitCountTimestampToInt64(ticks, timePrecision, tz, &ival)) {
+        qDebug("convFunction: TIMESTAMP conversion failed at row %d", row);
+        *pIsNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      *pValue = (uint64_t)ival;
+      return TSDB_CODE_SUCCESS;
+    }
+
+    case TSDB_DATA_TYPE_FLOAT:
+    case TSDB_DATA_TYPE_DOUBLE: {
+      double  d = (inputType == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(input) : GET_DOUBLE_VAL(input);
+      int64_t ival = 0;
+      if (!bitCountFloatToInt64(d, &ival)) {
+        qDebug("convFunction: float conversion failed at row %d", row);
+        *pIsNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      *pValue = (uint64_t)ival;
+      return TSDB_CODE_SUCCESS;
+    }
+
+    case TSDB_DATA_TYPE_DECIMAL64:
+    case TSDB_DATA_TYPE_DECIMAL: {
+      int64_t ival = 0;
+      if (!bitCountDecimalToInt64(input, inputType, decimalPrecision, decimalScale, &ival)) {
+        qDebug("convFunction: decimal conversion failed at row %d", row);
+        *pIsNull = true;
+        return TSDB_CODE_SUCCESS;
+      }
+      *pValue = (uint64_t)ival;
+      return TSDB_CODE_SUCCESS;
+    }
+
+    case TSDB_DATA_TYPE_VARCHAR:
+    case TSDB_DATA_TYPE_NCHAR: {
+      // For NCHAR, varDataLen is the UCS-4 byte length (4 bytes per character).
+      // taosUcs4ToMbs writes at most the same number of UTF-8 bytes, so
+      // len + 1 bytes suffice for the converted text plus its NUL terminator.
+      int32_t len = (int32_t)varDataLen(input);
+      int32_t need = len + 1;
+      if (*pBufLen < need) {
+        char *tmp = taosMemoryRealloc(*pBuf, need);
+        if (tmp == NULL) {
+          qError("convFunction: failed to allocate %d bytes for N string at row %d", need, row);
+          return TSDB_CODE_OUT_OF_MEMORY;
+        }
+        *pBuf = tmp;
+        *pBufLen = need;
+      }
+      if (inputType == TSDB_DATA_TYPE_NCHAR) {
+        int32_t mbsLen = taosUcs4ToMbs((TdUcs4 *)varDataVal(input), len, *pBuf, pParam->charsetCxt);
+        if (mbsLen < 0) {
+          qError("convFunction: NCHAR conversion failed at row %d", row);
+          return TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR;
+        }
+        (*pBuf)[mbsLen] = 0;
+      } else {
+        (void)memcpy(*pBuf, varDataVal(input), (size_t)len);
+        (*pBuf)[len] = 0;
+      }
+      convParseStringByBase(*pBuf, fromBase, pValue);
+      return TSDB_CODE_SUCCESS;
+    }
+
+    default:
+      qError("convFunction: unsupported input type %d at row %d", (int32_t)inputType, row);
+      return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+}
+
+// MySQL CONV(N,from_base,to_base): convert N between bases with 64-bit precision.
+// - Any NULL argument, or an invalid from_base/to_base, yields NULL.
+// - from_base sign selects signed/unsigned interpretation of N.
+// - to_base sign selects signed/unsigned formatting of the 64-bit result.
+// - String N parsing truncates at the first digit invalid for from_base.
+// - Arithmetic wraps modulo 2^64, matching MySQL and OCT().
+int32_t convFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  if (pInput == NULL || pOutput == NULL || inputNum != 3) {
+    qError("convFunction: invalid arguments inputNum=%d", inputNum);
+    return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+  }
+
+  SColumnInfoData *pNData = pInput[0].columnData;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int8_t           inputType = (int8_t)GET_PARAM_TYPE(&pInput[0]);
+
+  int32_t    timePrecision = pNData->info.precision;
+  int8_t     decimalPrecision = GET_PARAM_PRECISON(&pInput[0]);
+  int8_t     decimalScale = GET_PARAM_SCALE(&pInput[0]);
+  timezone_t tz = pInput[0].tz;
+
+  int32_t numOfRows = 0;
+  for (int32_t i = 0; i < inputNum; ++i) {
+    numOfRows = TMAX(pInput[i].numOfRows, numOfRows);
+  }
+
+  if (numOfRows <= 0) {
+    // Empty input block: publish zero rows and avoid allocating buffers or
+    // entering per-row indexing on zero-row columns.
+    qDebug("convFunction: empty input block, rows=%d", numOfRows);
+    pOutput->numOfRows = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // Any NULL-typed argument (for example a NULL literal such as CONV(null,10,2))
+  // makes every row NULL. Short-circuit at entry like exportSetFunction and
+  // concat so the typed switches below never receive TSDB_DATA_TYPE_NULL.
+  for (int32_t i = 0; i < inputNum; ++i) {
+    if (IS_NULL_TYPE(GET_PARAM_TYPE(&pInput[i]))) {
+      qDebug("convFunction: argument %d has NULL type, rows=%d all NULL", i, numOfRows);
+      colDataSetNNULL(pOutputData, 0, numOfRows);
+      pOutput->numOfRows = numOfRows;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  char   *convBuf = NULL;
+  int32_t convBufLen = 0;
+  // Header + max content bytes (CONV_MAX_OUTPUT_LEN) + NUL terminator;
+  // varDataSetLen() excludes the header and terminator from the payload.
+  char *outBuf = taosMemoryCalloc(VARSTR_HEADER_SIZE + CONV_MAX_OUTPUT_LEN + 1, 1);
+  if (outBuf == NULL) {
+    qError("convFunction: failed to allocate output buffer");
+    SCL_ERR_RET(terrno);
+  }
+
+  qDebug("convFunction: start, rows=%d, inputType=%d", numOfRows, (int32_t)inputType);
+
+  for (int32_t i = 0; i < numOfRows; ++i) {
+    int32_t nRow = (pInput[0].numOfRows == 1) ? 0 : i;
+    if (colDataIsNull_s(pNData, nRow)) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    int64_t fromBase = 0;
+    int64_t toBase = 0;
+    bool    baseNull = false;
+    code = convGetBaseArg(&pInput[1], i, &convBuf, &convBufLen, pInput[1].charsetCxt, &fromBase, &baseNull);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("convFunction: failed to parse from_base at row %d, code=%s", i, tstrerror(code));
+      goto _return;
+    }
+    if (baseNull) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+    code = convGetBaseArg(&pInput[2], i, &convBuf, &convBufLen, pInput[2].charsetCxt, &toBase, &baseNull);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("convFunction: failed to parse to_base at row %d, code=%s", i, tstrerror(code));
+      goto _return;
+    }
+    if (baseNull) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    uint64_t nValue = 0;
+    bool     nNull = false;
+    code = convGetNValue(&pInput[0], nRow, inputType, fromBase, timePrecision, decimalPrecision, decimalScale, tz,
+                         &convBuf, &convBufLen, &nValue, &nNull);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("convFunction: failed to parse N at row %d, from_base=%" PRId64 ", code=%s", i, fromBase, tstrerror(code));
+      goto _return;
+    }
+    if (nNull) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    convFormatByBase(nValue, toBase, varDataVal(outBuf), CONV_MAX_OUTPUT_LEN + 1);
+    int32_t len = (int32_t)strlen(varDataVal(outBuf));
+    varDataSetLen(outBuf, len);
+    SCL_ERR_JRET(colDataSetVal(pOutputData, i, outBuf, false));
+  }
+
+  pOutput->numOfRows = numOfRows;
+  qDebug("convFunction: completed, rows=%d", numOfRows);
+
+_return:
+  // On failure rows i..numOfRows-1 were never written. Publishing the full
+  // input count would expose uninitialized cells, so leave numOfRows unset and
+  // let the caller discard the block (same convention as formatFunction in
+  // sclmysqlformat.c and sysdateFunction in sclfunc.c).
+  taosMemoryFree(outBuf);
+  taosMemoryFree(convBuf);
+  return code;
+}
+
+// ---------------------------------------------------------------------------
 // EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
 // ---------------------------------------------------------------------------
 
