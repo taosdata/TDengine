@@ -132,7 +132,7 @@ void generateInformationSchema(MockCatalogService* mcs) {
       .addColumn("create_time", TSDB_DATA_TYPE_TIMESTAMP)
       .addColumn("update_time", TSDB_DATA_TYPE_TIMESTAMP)
       .done();
-  mcs->createTableBuilder(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_XNODE_TASKS, TSDB_SYSTEM_TABLE, 13)
+  mcs->createTableBuilder(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_XNODE_TASKS, TSDB_SYSTEM_TABLE, 15)
       .addColumn("id", TSDB_DATA_TYPE_INT)
       .addColumn("name", TSDB_DATA_TYPE_VARCHAR, TSDB_XNODE_TASK_NAME_LEN + VARSTR_HEADER_SIZE)
       .addColumn("from", TSDB_DATA_TYPE_VARCHAR, (TSDB_XNODE_TASK_SOURCE_LEN * 2) + VARSTR_HEADER_SIZE)
@@ -146,8 +146,10 @@ void generateInformationSchema(MockCatalogService* mcs) {
       .addColumn("labels", TSDB_DATA_TYPE_VARCHAR, TSDB_XNODE_TASK_LABELS_LEN + VARSTR_HEADER_SIZE)
       .addColumn("create_time", TSDB_DATA_TYPE_TIMESTAMP)
       .addColumn("update_time", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("desired_state", TSDB_DATA_TYPE_VARCHAR, TSDB_XNODE_STATUS_LEN + VARSTR_HEADER_SIZE)
+      .addColumn("type", TSDB_DATA_TYPE_VARCHAR, 16 + VARSTR_HEADER_SIZE)
       .done();
-  mcs->createTableBuilder(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_XNODE_JOBS, TSDB_SYSTEM_TABLE, 9)
+  mcs->createTableBuilder(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_XNODE_JOBS, TSDB_SYSTEM_TABLE, 10)
       .addColumn("id", TSDB_DATA_TYPE_INT)
       .addColumn("task_id", TSDB_DATA_TYPE_INT)
       .addColumn("config", TSDB_DATA_TYPE_BLOB,
@@ -158,6 +160,7 @@ void generateInformationSchema(MockCatalogService* mcs) {
       .addColumn("reason", TSDB_DATA_TYPE_VARCHAR, TSDB_XNODE_TASK_REASON_LEN + VARSTR_HEADER_SIZE)
       .addColumn("create_time", TSDB_DATA_TYPE_TIMESTAMP)
       .addColumn("update_time", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("desired_state", TSDB_DATA_TYPE_VARCHAR, TSDB_XNODE_STATUS_LEN + VARSTR_HEADER_SIZE)
       .done();
   mcs->createTableBuilder(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_XNODE_AGENTS, TSDB_SYSTEM_TABLE, 6)
       .addColumn("id", TSDB_DATA_TYPE_INT)

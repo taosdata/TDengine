@@ -58,6 +58,7 @@ int32_t mndOpenXnd(const SXnodeOpt *pOption) {
   SXnode *pXnode = xndInstance();
   pXnode->dnodeId = pOption->dnodeId;
   pXnode->clusterId = pOption->clusterId;
+  pXnode->leaderTerm = pOption->leaderTerm;
   pXnode->upLen = pOption->upLen;
   pXnode->ep = pOption->ep;
   memset(pXnode->userPass, 0, XNODE_USER_PASS_LEN);

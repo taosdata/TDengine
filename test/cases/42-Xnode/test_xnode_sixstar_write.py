@@ -29,23 +29,27 @@ are not rejected by the six-star rule.
 ALTER-path KEEP/REPLACE semantics are driven directly against the merge engine
 by xnodeSixStarWriteTest (gtest). This file additionally covers SQL-level ALTER
 TASK KEEP, the SHOW readback of a merged task, and a protection 0->1 switch
-over a task committed while protection was off, using a mock xnoded bound to
-the xnoded control endpoint. This test does not depend on Explorer UI or Server.
+over a task committed while protection was off. Only those two cases create
+an XNode so taosd launches the CI mock with its own control session.
 """
 
 import json
 import os
-import socketserver
+import shutil
+import socket
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler
+from contextlib import contextmanager
+from http.client import HTTPResponse
+from pathlib import Path
 
+import pytest
 import taos
 from new_test_framework.utils import tdDnodes, tdLog, tdSql
 
+XNODED_CI_MOCK_MODE = "priv"
 TSDB_CODE_MND_XNODE_DSN_PROTECTION_FAILED = 0x8026
 
 # Test-only RSA-2048 public key (no private counterpart is needed: the write
@@ -61,115 +65,6 @@ PE/P6qV8hzyyFMOBnrBW2zNb2mB+7ITHd6BGAfzoSU2RJ3RhTc2HcdYOSM2RUowE
 CwIDAQAB
 -----END PUBLIC KEY-----
 """
-
-
-class _MockXnodedHandler(BaseHTTPRequestHandler):
-    """Answers xnoded connector calls with the success response they require."""
-
-    def _ok(self, body: bytes = b"{}"):
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        self._ok()
-
-    def do_DELETE(self):
-        self._ok()
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > 0:
-            self.rfile.read(length)
-        if self.path.startswith("/task/drop/"):
-            self._ok(b'{"cleanup_required":true}')
-        else:
-            self._ok()
-
-    def log_message(self, *args):
-        pass
-
-
-if os.name != "nt":
-    class _UnixSocketHttpServer(socketserver.UnixStreamServer):
-        daemon_threads = True
-
-        def get_request(self):
-            request, _ = self.socket.accept()
-            return request, ("local", 0)
-
-
-class _TcpHttpServer(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
-
-class MockXnoded:
-    """Always-success xnoded stand-in bound to the xnoded control endpoint.
-
-    On POSIX, taosd uses a unix socket and unlinks it whenever its xnoded
-    management (re)spawns or shuts down, so a guard thread re-binds the
-    stand-in whenever the path disappears. On Windows, taosd uses
-    localhost:6051, so the stand-in listens on TCP directly.
-    """
-
-    def __init__(self, socket_path: str | None):
-        self.socket_path = socket_path
-        self._server = None
-        self._lock = threading.Lock()
-        self._stopped = threading.Event()
-        self._guard = None
-
-    def _bind(self):
-        with self._lock:
-            if os.name == "nt":
-                self._server = _TcpHttpServer(("127.0.0.1", 6051), _MockXnodedHandler)
-            else:
-                if os.path.exists(self.socket_path):
-                    os.unlink(self.socket_path)
-                self._server = _UnixSocketHttpServer(self.socket_path, _MockXnodedHandler)
-            threading.Thread(target=self._server.serve_forever, daemon=True).start()
-
-    def _unbind(self):
-        with self._lock:
-            if self._server is not None:
-                self._server.shutdown()
-                self._server.server_close()
-                self._server = None
-
-    def _watch(self):
-        while not self._stopped.is_set():
-            if not os.path.exists(self.socket_path):
-                self._unbind()
-                try:
-                    self._bind()
-                except OSError:
-                    pass
-            self._stopped.wait(0.1)
-
-    def start(self):
-        self._stopped.clear()
-        self._bind()
-        if os.name == "nt":
-            return
-        self._guard = threading.Thread(target=self._watch, daemon=True)
-        self._guard.start()
-        for _ in range(50):
-            if os.path.exists(self.socket_path):
-                return
-            time.sleep(0.1)
-        raise AssertionError(f"mock xnoded socket did not appear at {self.socket_path}")
-
-    def stop(self):
-        self._stopped.set()
-        if self._guard is not None:
-            self._guard.join(timeout=2)
-            self._guard = None
-        self._unbind()
-        if self.socket_path and os.path.exists(self.socket_path):
-            os.unlink(self.socket_path)
 
 
 class TestXnodeSixStarWrite:
@@ -228,6 +123,7 @@ class TestXnodeSixStarWrite:
 
     @classmethod
     def _switch_protection_preserving_data(cls, protection: int):
+        cls._wait_persisted_dnode_id()
         tdSql.query("SHOW VARIABLES LIKE 'xnodeDsnProtection'")
         previous = str(tdSql.queryResult[0][1])
         tdSql.execute(f"ALTER ALL DNODES 'xnodeDsnProtection' '{protection}'")
@@ -254,15 +150,67 @@ class TestXnodeSixStarWrite:
         assert str(tdSql.queryResult[0][1]) == str(protection), tdSql.queryResult
         assert tdSql.queryResult[0][5] == "false", tdSql.queryResult
 
-    def _start_mock_xnoded(self) -> MockXnoded:
-        socket_path = None
-        if os.name != "nt":
-            socket_path = os.path.join(
-                tdDnodes.dnodes[0].dataDir[0], ".taosxnoded.sock"
-            )
-        mock = MockXnoded(socket_path)
-        mock.start()
-        return mock
+    @staticmethod
+    def _wait_persisted_dnode_id():
+        data_dir = tdDnodes.dnodes[0].dataDir[0].split(" ", 1)[0]
+        path = os.path.join(data_dir, "dnode", "dnode.json")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as config:
+                    if json.load(config)["dnodeId"] > 0:
+                        return
+            time.sleep(0.1)
+        raise AssertionError("dnode ID was not persisted before restart")
+
+    @staticmethod
+    def _wait_mock_xnoded():
+        if os.name == "nt":
+            family, address = socket.AF_INET, ("127.0.0.1", 6051)
+        else:
+            family = socket.AF_UNIX
+            address = os.path.join(tdDnodes.dnodes[0].dataDir[0].split(" ", 1)[0], ".taosxnoded.sock")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as client:
+                    client.settimeout(1)
+                    client.connect(address)
+                    client.sendall(b"GET /mock/state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    with HTTPResponse(client) as response:
+                        response.begin()
+                        assert response.status == 200 and "active" in json.load(response)
+                        return
+            except OSError as err:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("managed mock xnoded did not become ready") from err
+                time.sleep(0.1)
+
+    @contextmanager
+    def _managed_xnoded(self, protection):
+        with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
+            node = tdDnodes.dnodes[0]
+            suffix = ".exe" if os.name == "nt" else ""
+            if (
+                os.getenv("XNODED_TEST_MOCK_MODE") != XNODED_CI_MOCK_MODE
+                or (not suffix and Path(node.binPath).with_name("xnoded").exists())
+            ):
+                source = Path(__file__).resolve().parents[2] / "ci" / "mock_xnoded.c"
+                compiler_env = os.environ.copy()
+                compiler_env.pop("LD_PRELOAD", None)
+                subprocess.run(
+                    ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(source),
+                     "-o", os.path.join(tmp, "xnoded" + suffix), "-lcrypto",
+                     *(["-lws2_32"] if os.name == "nt" else [])],
+                    env=compiler_env,
+                    check=True,
+                )
+                patch.setattr(node, "binPath", shutil.copy2(node.binPath, os.path.join(tmp, "taosd" + suffix)))
+                patch.setenv("XNODED_TEST_MOCK_MODE", XNODED_CI_MOCK_MODE)
+            self._restart_with_protection(protection)
+            tdSql.execute("CREATE XNODE 'localhost:6055' USER root PASS 'taosdata'", queryTimes=1)
+            self._wait_mock_xnoded()
+            yield
 
     def _expect_protection_reject(self, task_name: str, from_dsn: str, to_dsn: str):
         tdSql.error(
@@ -365,7 +313,7 @@ class TestXnodeSixStarWrite:
         """SQL-level ALTER TASK KEEP merges against the committed DSN.
 
         1. Restart taosd with xnodeDsnProtection=1 and a valid public key file.
-        2. Bind a mock xnoded to the xnoded unix socket so /task/check succeeds
+        2. Create an XNode to launch the managed mock so /task/check succeeds
            and CREATE XNODE TASK commits a task with real credentials.
         3. ALTER XNODE TASK with a "******" userinfo password and the
            committed query token succeeds; the SHOW readback returns
@@ -383,9 +331,10 @@ class TestXnodeSixStarWrite:
         History:
             - 2026-09-16 SQL-level ALTER TASK KEEP coverage
         """
-        self._restart_with_protection(1)
-        mock = self._start_mock_xnoded()
-        try:
+        self.do_alter_task_keep()
+
+    def do_alter_task_keep(self):
+        with self._managed_xnoded(1):
             name = f"t8_keep_{self.suffix}"
             tdSql.execute(
                 f"CREATE XNODE TASK '{name}' FROM 'taos://user1:oldsecret@h1:6030/db1?token=tok123' "
@@ -420,8 +369,7 @@ class TestXnodeSixStarWrite:
             assert len(rs) == 1, f"expected one task row, got {rs}"
             assert "newpw" not in str(rs[0][2]) and "newsink" not in str(rs[0][3]), rs
             tdSql.execute(f"DROP XNODE TASK '{name}'", queryTimes=1)
-        finally:
-            mock.stop()
+        print("ALTER TASK KEEP ......................... [ passed ]")
 
     def test_protection_switch_keep_on_preexisting_plaintext(self):
         """KEEP works on a task committed while protection was off.
@@ -444,9 +392,10 @@ class TestXnodeSixStarWrite:
             - 2026-09-16 protection switch coverage
             - 2026-10-26 Cover SQL-driven protection switch
         """
-        self._restart_with_protection(0)
-        mock = self._start_mock_xnoded()
-        try:
+        self.do_protection_switch_keep()
+
+    def do_protection_switch_keep(self):
+        with self._managed_xnoded(0):
             name = f"t8_sw_{self.suffix}"
             tdSql.execute(
                 f"CREATE XNODE TASK '{name}' FROM 'taos://u:legacy_pw@h:6030/db' "
@@ -454,6 +403,7 @@ class TestXnodeSixStarWrite:
                 queryTimes=1,
             )
             self._switch_protection_preserving_data(1)
+            self._wait_mock_xnoded()
             # KEEP finds the pre-protection committed value.
             tdSql.execute(
                 f"ALTER XNODE TASK '{name}' FROM 'taos://u:******@h:6030/db' "
@@ -467,8 +417,7 @@ class TestXnodeSixStarWrite:
                 f"t8_sw2_{self.suffix}", "taos://u:******@h/db", "taos://v:w@h2/db2"
             )
             tdSql.execute(f"DROP XNODE TASK '{name}'", queryTimes=1)
-        finally:
-            mock.stop()
+        print("protection switch KEEP ................... [ passed ]")
 
     def test_lazy_config_update_restart(self):
         """XNODE DSN config changes persist and apply after restart.

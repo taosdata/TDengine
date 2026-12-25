@@ -31,7 +31,7 @@ class MockXnodedBuildTests(unittest.TestCase):
             target = Path(directory) / ("xnoded.exe" if os.name == "nt" else "xnoded")
             command = [
                 "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                *extra_flags, str(source), "-o", str(target),
+                *extra_flags, str(source), "-o", str(target), "-lcrypto",
             ]
             if os.name == "nt":
                 command.append("-lws2_32")

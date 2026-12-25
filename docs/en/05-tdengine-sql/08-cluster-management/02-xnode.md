@@ -14,13 +14,13 @@ Task auto-resume is controlled by the `xnoded` daemon and can be configured via 
 The Xnode commands operate on three kinds of objects: **Xnode nodes**, **tasks**, and **jobs**. Two dimensions must be kept apart:
 
 - **Placement**: which Xnode runs a task or job. Changed by `REBALANCE` and `DRAIN`.
-- **Running state**: whether a task runs. Changed by `START`, `STOP`, and `ALTER XNODE TASK ... WITH desired_state`.
+- **Running state**: use `START` to request execution and `STOP` to request a stop.
 
 `REBALANCE` and `DRAIN` change placement only and never change the running state: they do not start a stopped task. Use `START XNODE TASK` to run a task.
 
 ### Xnode Status Transitions
 
-The `status` column of `SHOW XNODES` takes three values: `online`, `offline`, and `drain`.
+`SHOW XNODES` reports `online`, `offline`, `drain`, or `unknown` in the `status` column. `offline` means `xnoded` has determined that the connection is down. `unknown` means the connection state cannot be confirmed. Neither proves that a task has stopped. The host runs taosd and taosX as separate processes, so `SHOW DNODES` cannot replace `SHOW XNODES`.
 
 ```mermaid
 stateDiagram-v2
@@ -28,22 +28,28 @@ stateDiagram-v2
     classDef stateDrain fill:#f39c12,color:#000,stroke:#d68910
     classDef stateOff   fill:#7f8c8d,color:#fff,stroke:#566573
 
-    [*] --> offline: CREATE XNODE, waiting for taosX
-    offline --> online: taosX connected
-    online --> offline: connection lost
+    [*] --> unknown: no connection information yet
+    unknown --> online: connection confirmed
+    unknown --> offline: disconnection confirmed
+    offline --> online: reconnected
+    online --> offline: disconnection confirmed
+    online --> unknown: no current confirmation
+    offline --> unknown: no current confirmation
     online --> drain: DRAIN XNODE
-    drain --> online: UNDRAIN XNODE (no job left on the node)
+    drain --> online: connected after UNDRAIN XNODE
+    drain --> offline: disconnected after undrain
+    drain --> unknown: unconfirmed after undrain
     online --> [*]: DROP XNODE
     drain --> [*]: DROP XNODE
 
     class online stateOn
     class drain stateDrain
-    class offline stateOff
+    class offline,unknown stateOff
 ```
 
 - Once a node is `drain`, the status is kept: it still reads `drain` after taosX disconnects, after a taosd restart, or after `RESTART XNODE`. Only `UNDRAIN XNODE` clears it.
-- Only `online` nodes accept new tasks; `drain` and `offline` nodes are never selected as scheduling or migration targets.
-- `UNDRAIN XNODE` requires that no job remains on the node; otherwise it fails and reports the job count.
+- Only `online` nodes can accept new tasks. Clearing `drain` does not guarantee that a node is online.
+- Before running `UNDRAIN XNODE`, confirm that no tasks or jobs remain assigned to the node.
 
 ### Task and Job Status Transitions
 
@@ -59,16 +65,22 @@ stateDiagram-v2
 
     [*] --> queued: CREATE / START XNODE TASK
     queued --> running: taosX starts executing
-    running --> stopping: STOP XNODE TASK
-    stopping --> stopped: execution has exited
+    running --> tick: waiting for the next scheduled run
+    tick --> running: next run starts
+    running --> stopping: STOP or non-retryable error
+    tick --> stopping: STOP XNODE TASK
+    stopping --> stopped: user stop confirmed
+    stopping --> failed: non-retryable error, all execution stopped
     stopped --> queued: START XNODE TASK
     running --> failed: execution failed
-    failed --> queued: automatic retry / START
+    failed --> queued: eligible for recovery or explicit START
     running --> completed: one-shot task finished
+    completed --> queued: explicit START
+    completed --> deleting: DROP XNODE TASK
     running --> deleting: DROP XNODE TASK
     deleting --> [*]: cleanup finished
 
-    class queued,running stActive
+    class queued,running,tick stActive
     class stopping stStopping
     class stopped,completed stSettled
     class failed stFailed
@@ -81,23 +93,24 @@ stateDiagram-v2
     end note
 ```
 
-Both `running` and `tick` mean the job is executing (`tick` is the periodic phase while waiting for the next batch). See the table for what each status means:
+`tick` means a periodic task is active and waiting for its next scheduled run. It does not configure the interval. There is no need to restart the task.
 
 | Status | Meaning | Usual next |
 | --- | --- | --- |
 | `queued` | Accepted, waiting for taosX | `running` |
-| `running` / `tick` | Executing / waiting for the next batch | `stopping`, `failed`, `completed` |
-| `stopping` | Stop requested, waiting for the execution to exit | `stopped` |
-| `stopped` | Stopped by the user or by a drain | `queued` (`START XNODE TASK`) |
-| `failed` | Execution failed. Retries are enabled by default while `desired_state=running`. | `queued`, or remains `failed` for a non-retryable error |
-| `completed` | One-shot task finished | deleted |
-| `deleting` | Cleaning up subscription resources | row disappears |
+| `running` / `tick` | Executing / waiting for the next scheduled run | `stopping`, `failed`, `completed` |
+| `stopping` | Waiting for confirmation that execution has stopped | `stopped`, `failed` |
+| `stopped` | Stopped | `queued` (`START XNODE TASK`) |
+| `failed` | Execution failed. Check `desired_state` and `reason`. | `queued` if eligible for recovery; otherwise fix the cause and start explicitly |
+| `completed` | One-shot task finished. `STOP` preserves this status. | Explicit restart or deletion |
+| `deleting` | Stopping execution or cleaning up resources | Row disappears or `delete_failed` |
 | `delete_failed` | Cleanup hit a permanent error; fix `reason` and `DROP` again | `deleting` |
 
-- **Desired state and execution status are different things.** `desired_state` (`running` / `stopped`) says whether the task should run; `status` is the execution result. `START` and `STOP` change `desired_state`; `REBALANCE` and `DRAIN` change placement only and leave `desired_state` untouched.
-- **Automatic retry**. A task whose `desired_state` is `running` retries by default with a growing interval, moving between `failed` and `queued`/`running`. Use `STOP XNODE TASK` to stop the task. If an error is marked as non-retryable, such as a shared-library loading failure during Kafka GSSAPI `kinit`, the execution status stays `failed`. Check `reason`, resolve the error, and run `START XNODE TASK` to restart.
-- **Task status is summarized from its jobs**: when a task is split into jobs, the task-level `status` depends on all of them — `stopped` when every job stopped, `stopping` while they are exiting, otherwise `running`. Read `SHOW XNODE JOBS` for the status of an individual job.
-- `DRAIN XNODE` moves every job on the node through `stopping`: running jobs are restarted on a target, stopped or completed jobs only change their `xnode_id` and keep their status.
+- **Desired state and execution status**: `desired_state` indicates whether the task should run. `status` shows the actual execution state. A one-shot task can finish with `desired_state=running`. `REBALANCE` and `DRAIN` change placement only.
+- **Failure and recovery**: Retryable failures follow the automatic recovery settings. If the task or any job reports a non-retryable error, such as a stop-on-error policy or a missing shared library for Kafka GSSAPI `kinit`, the entire task switches to `desired_state=stopped`. Its status is `stopping` until all execution stops, then `failed`. `reason` retains the first non-retryable cause. Fix it and run `START XNODE TASK`. The system does not automatically retry on another node.
+- **Job status**: A task with jobs shows `tick` only when all its jobs are waiting for the next scheduled run. If any job is executing, the other jobs waiting do not put the task in `tick`. A task running directly on an Xnode can have no jobs. Use `SHOW XNODE JOBS` to inspect individual jobs.
+- **Unconfirmed status**: When controller confirmation expires, tasks and jobs previously shown as `running` or `tick` show `-` with an explanation in `reason`. Confirmed terminal states remain unchanged.
+- `DRAIN XNODE` moves both tasks that run directly on the node and individual jobs. Running tasks and jobs stop on the source before starting on a target. Stopped or completed tasks and jobs do not restart.
 
 ## Xnode Management
 
@@ -207,7 +220,7 @@ id | url     | status | create_time                 | update_time             |
 
 ### Drain Xnode
 
-Reassign the running tasks of a node to other nodes for execution.
+Move tasks that run directly on the node and individual jobs to other nodes.
 
 **Syntax**
 
@@ -227,18 +240,18 @@ DRAIN XNODE 4;
 
 :::note
 
-- A successful return means the tasks on the node have been stopped and their reassignment has started, not that the reassignment has finished. The reassignment continues in the background; use `SHOW XNODES` to watch the node status and `SHOW XNODE JOBS` to watch where each job runs and its status.
-- Running tasks are restarted on a target node. Stopped or completed tasks only change their node and are never started, so the drained node keeps no jobs and a later `UNDRAIN XNODE` succeeds.
-- While reassignment is in progress, the node stays in the `drain` state and receives no new tasks. Repeating `DRAIN XNODE` or running `UNDRAIN XNODE` on the same node returns the busy error `0x8000802E`. Wait for reassignment to finish before retrying.
-- Automation should poll `SHOW XNODE JOBS` instead of treating the command return as the completion signal.
+- A successful return means only that the drain request was accepted. It does not mean that tasks have stopped or migration has finished. Migration runs in the background. The node stays in `drain` and accepts no new tasks.
+- If you cannot confirm that a one-shot task can migrate safely, stop it and verify that execution has ended, or wait for it to finish, before running `DRAIN XNODE`.
+- Tasks that run directly on the node may have no jobs. For node 4, poll `SHOW XNODES WHERE id = 4`, `SHOW XNODE TASKS WHERE xnode_id = 4`, and `SHOW XNODE JOBS WHERE xnode_id = 4`. The drain is complete only when the node status is `drain` and both the task and job queries return 0 rows.
+- Do not repeat `DRAIN XNODE` or run `UNDRAIN XNODE` while migration is in progress. If the node is busy (`0x8000802E`), check the drain progress again later.
 
 :::
 
 ### Undrain Xnode
 
-Clear the drain state so the node can be scheduled again. If the Xnode is not draining, the command has no effect.
+Clear the drain state so the node can be scheduled again. First confirm that the drain is complete. If any tasks or jobs remain assigned to the node, move or drop them first. If the Xnode is not draining, the command has no effect.
 
-If jobs remain on the node after reassignment finishes, `UNDRAIN XNODE` returns `0x80008030` with the node ID and the number of remaining jobs. Use `SHOW XNODE JOBS` to identify those jobs, then move or drop them before retrying. The node stays in the `drain` state both when it is busy and when jobs remain.
+If `UNDRAIN XNODE` returns `0x80008030`, check the remaining assignments in `SHOW XNODE TASKS` and `SHOW XNODE JOBS`. The node stays in the `drain` state both when it is busy and when jobs remain.
 
 Automation scripts should check [Xnode error codes](../../10-developer-guide/09-error-codes.md#xnode) rather than match message text. The generic error `0x8000800C` does not establish that the node is busy or belongs to another cluster. Check the taosd and xnoded logs first.
 
@@ -271,7 +284,7 @@ DROP XNODE FORCE {id | 'url'}
 
 - **id**: The ID of the Xnode
 - **url**: The address of the Xnode
-- **FORCE**: Force delete Xnode
+- **FORCE**: Use only after permanently isolating the old node. The system still attempts to notify it but does not wait for reconnection. Tasks that should run are rescheduled. Removing a node does not confirm that taosX-Agent has stopped collecting data.
 
 **Example**
 
@@ -313,16 +326,16 @@ CREATE XNODE TASK 'name'
 task_options:
   [ TYPE 'replica' ]
   [ PARSER 'parser' ]
-  [ STATUS 'status' ]
   [ VIA viaId ]
   [ XNODE_ID xnodeId ]
-  [ REASON 'reason' ]
   [ LABELS 'labels' ]
 ```
 
 **Note**
 
-All task_options can be used simultaneously, separated by spaces, order independent.
+Separate `task_options` with spaces. You can combine options in any order.
+
+The system maintains `status` and `reason` for tasks and jobs. For compatibility with older clients, `CREATE` accepts and ignores `STATUS 'created'` (case-insensitive). Specifying any other status or a `REASON` returns an error.
 
 In distributions that support this capability, using `TO DATABASE 'dbname'` with `CREATE XNODE TASK` or `ALTER XNODE TASK` creates or reuses a default token for the task owner to connect to that target database. Altering a task still uses the original task owner's identity, not the operator's identity. This token does not replace the required target database permissions and is separate from the cluster-wide `xnoded` daemon credential managed through `CREATE XNODE` and `ALTER XNODE SET`. Token names beginning with `__xnode_` are reserved by the system and cannot be used for user-created tokens. See the [v3.4.4.2 release notes](../../17-release-history/01-notes/3.4.4.2.md) and their [Behavior changes](../../17-release-history/01-notes/3.4.4.2.md#62-behavior-changes) for the related capabilities and behavior. Do not infer support in older distributions.
 
@@ -336,10 +349,8 @@ In distributions that support this capability, using `TO DATABASE 'dbname'` with
 | **topic**    | Topic name                                         |
 | **to_dns**   | Destination connection string (e.g., `taos://...`) |
 | **parser**   | Data parsing configuration (JSON format)           |
-| **status**   | Task status                                        |
 | **xnodeId**  | The xnode node ID where the task resides           |
 | **viaId**    | The agent ID where the task resides                |
-| **reason**   | Reason for recent task execution failure           |
 | **labels**   | Task labels, stored as a JSON string               |
 | `TYPE` | Available from v3.4.3.12. Accepts only `replica`, case-insensitively; omission creates a normal task. Immutable after creation. |
 
@@ -496,6 +507,8 @@ START XNODE TASK id | 'name'
 
 Before running this command, ensure the corresponding Xnode is online and reachable.
 
+Success means the start request was accepted. Running `START XNODE TASK` again on an active task stops the previous execution before starting a new one. If the response times out, check `SHOW XNODE TASKS` and `SHOW XNODE JOBS` before retrying.
+
 If xnoded finds an invalid DSN for an active-active task during startup or reconnection, it saves `status=failed` and `desired_state=stopped` and records the failure in `reason`. The task and its jobs do not resume automatically. Run `SHOW XNODE TASKS` to check the status and reason. After correcting the DSN, explicitly run `START XNODE TASK` to resume the task.
 
 **Example**
@@ -511,6 +524,12 @@ START XNODE TASK 1;
 ```sql
 STOP XNODE TASK id | 'name'
 ```
+
+Success means the stop request was accepted. Poll `status` in `SHOW XNODE TASKS` instead of relying on `desired_state` alone. `stopping` means the execution node or a participating taosX-Agent has not yet confirmed the stop. `-` means the status is unknown. For a task that has started, stop polling on one of these results:
+
+- `stopped`: the task stopped as requested.
+- `completed`: the one-shot task finished. `STOP` preserves this status. Do not wait for `stopped`, even if `desired_state` is still `running`.
+- `failed`: execution ended in failure. Record `reason` and report the failure, not a successful run.
 
 **Active-Active Task Note**: Stopping an active-active task commits the offsets of data that has been written to the target successfully; starting the task again resumes replication from those offsets.
 
@@ -533,16 +552,14 @@ ALTER XNODE TASK { id | 'name' }
 alter_options:
   [ PARSER 'parser' ]
   [ NAME 'name' ]
-  [ STATUS 'status' ]
   [ VIA viaId ]
   [ XNODE_ID xnodeId ]
-  [ REASON 'reason' ]
   [ LABELS 'labels' ]
 ```
 
 **Note**
 
-The meaning of task_options is the same as when creating a task.
+The `alter_options` have the same meanings as on creation. You cannot set `STATUS` or `REASON` on a task or job with `ALTER`. If a task has a sharding plan or any jobs, you cannot assign a nonzero `XNODE_ID` to the parent task, even after completion.
 
 **Active-Active Task Notes**
 
@@ -555,7 +572,7 @@ Task type is immutable after creation. When modifying an active-active task's DS
 **Example**
 
 ```sql
-ALTER XNODE TASK 3 FROM 'pulsar://localhost:6650' TO 'testdb' WITH XNODE_ID 33 VIA 333 REASON 'zgc_test';
+ALTER XNODE TASK 3 FROM 'pulsar://localhost:6650' TO 'testdb' WITH XNODE_ID 33 VIA 333;
 ```
 
 ### Delete Task
@@ -568,19 +585,17 @@ DROP XNODE TASK id | 'name'
 
 **Deletion Behavior**
 
-Normal tasks are deleted synchronously, and active-active tasks are deleted asynchronously. Running tasks can be dropped directly.
+Both normal and active-active tasks are deleted asynchronously. You can drop a running task directly. A successful `DROP XNODE TASK` means only that the request was accepted. The task enters `deleting` with `desired_state=stopped`. You cannot start a task in `deleting` or `delete_failed`.
+
+Poll `SHOW XNODE TASKS` by the original task ID. Deletion is complete when the query succeeds and returns no matching row. If a command times out or a query fails, query again before drawing conclusions about the outcome.
 
 **Normal Task Notes**
 
-When `DROP XNODE TASK` succeeds, the task record has been removed and no longer appears in `SHOW XNODE TASKS`. xnoded then stops the task and removes its jobs in the background. If the node running the task is temporarily unavailable, xnoded stops the leftover task processes after the node reconnects. Normal tasks never enter the `deleting` or `delete_failed` state.
+The system stops execution and associated collection, removes the jobs, and then removes the task record. If the execution node or taosX-Agent is temporarily unreachable, the task may remain in `deleting`. Cleanup resumes after reconnection.
 
 **Active-Active Task Notes**
 
-For an active-active task, in addition to stopping the task and removing its jobs, xnoded must clean up the source topic, consumer group, and positions. Because the source may be temporarily unreachable, active-active tasks are deleted asynchronously.
-
-A successful `DROP XNODE TASK` means the deletion request has been accepted. mnode first saves `desired_state=stopped` and `status=deleting`, and removes the task record only after xnoded completes the cleanup and reports it. The task still appears in `SHOW XNODE TASKS` during cleanup.
-
-If the request cannot be delivered to xnoded, `DROP XNODE TASK` may return an error even though the task has already entered the `deleting` state. Once xnoded is available again, it checks the task state and continues the pending deletion. You can run `SHOW XNODE TASKS` to check the status and run `DROP XNODE TASK` again to retry. Tasks in `deleting` or `delete_failed` cannot be started.
+Active-active tasks also require cleanup of the automatically created source topic, consumer group, and positions. The task record remains visible until cleanup finishes.
 
 If no other consumer group uses the topic, cleanup uses `DROP TOPIC IF EXISTS FORCE`; otherwise it uses `DROP CONSUMER GROUP IF EXISTS FORCE` to remove only this task's group. Cleanup also succeeds if the resources no longer exist.
 
@@ -794,17 +809,17 @@ DROP xnode agent 1;
 | Command | Applies to | Effect on running state | Notes |
 | --- | --- | --- | --- |
 | `CREATE XNODE` | Xnode node | None | Registers taosX; needs `host:port` |
-| `ALTER XNODE SET USER/TOKEN` | Xnode node (ingestion daemon) | None; taosX keeps running its tasks | Restarts the ingestion daemon |
-| `RESTART XNODE` | Xnode node (ingestion daemon) | None | Does not clear `drain` |
+| `ALTER XNODE SET USER/TOKEN` | Xnode node (ingestion daemon) | Leaves the desired task state unchanged | Restarts the ingestion daemon |
+| `RESTART XNODE` | Xnode node (ingestion daemon) | Leaves the desired task state unchanged | Does not clear `drain` |
 | `SHOW XNODES` | Xnode node | None | Shows the current node status (connection or drain) |
-| `DRAIN XNODE` | Jobs on that node | Stops all; running jobs restart on a target, stopped or completed jobs only change their node | The node enters `drain` |
-| `UNDRAIN XNODE` | Xnode node | None | Requires no job left on the node |
+| `DRAIN XNODE` | Tasks running directly on the node and individual jobs | Running tasks and jobs restart on a target; stopped or completed ones only change their assigned node | The node enters `drain` |
+| `UNDRAIN XNODE` | Xnode node | None | Confirm that the drain is complete first |
 | `DROP XNODE` | Xnode node | Drains first |  |
 | `CREATE XNODE TASK` | Task | Creates, plans the jobs and starts them | Relational target check completes before returning |
-| `START XNODE TASK` | Task | The task starts running (`desired_state=running`) | The target node must be `online` |
-| `STOP XNODE TASK` | Task | The task stops (`desired_state=stopped`) |  |
-| `ALTER XNODE TASK` | Task / job configuration | Can change `desired_state` and `xnode_id` |  |
-| `DROP XNODE TASK` | Task | Stops and cleans up (including subscription resources) | A failed cleanup stays in `delete_failed` |
+| `START XNODE TASK` | Task | Requests execution (`desired_state=running`) | Stops the previous execution first on restart |
+| `STOP XNODE TASK` | Task | Requests a stop and preserves any terminal status and reason | Check the execution status |
+| `ALTER XNODE TASK` | Task configuration | Does not change the desired state | Cannot assign a node to the parent of a sharding plan or existing jobs |
+| `DROP XNODE TASK` | Task | Stops and cleans up asynchronously | Active-active tasks also require subscription cleanup |
 | `REBALANCE XNODE JOB ... WITH XNODE_ID` | One job | Running: stop and start on the target; stopped or failed: node only | The target must be `online` and not `drain` |
 | `REBALANCE XNODE JOBS [WHERE ...]` | Jobs in bulk | Same as above | An empty selection returns error `0x8000802F` |
 | `SHOW XNODE JOBS` | Job | None | Shows the execution status and the last failure reason |
@@ -815,12 +830,12 @@ For commands that run in the background, a successful return only means the requ
 
 | Command | SQL to confirm the result | Completion |
 | --- | --- | --- |
-| `DRAIN XNODE n` | `SHOW XNODES WHERE id = n`; `SHOW XNODE JOBS WHERE xnode_id = n` | The node is `drain` and the job query returns 0 rows |
+| `DRAIN XNODE n` | `SHOW XNODES WHERE id = n`; `SHOW XNODE TASKS WHERE xnode_id = n`; `SHOW XNODE JOBS WHERE xnode_id = n` | The node status is `drain` and both the task and job queries return 0 rows |
 | `REBALANCE XNODE JOB j WITH XNODE_ID n` | `SHOW XNODE JOBS WHERE id = j` | `xnode_id = n` and `status` is stable; check `reason` on failure |
 | `REBALANCE XNODE JOBS [WHERE ...]` | `SHOW XNODE JOBS WHERE xnode_id = <source xnode>` | Check every row's `xnode_id` and `status` |
-| `CREATE XNODE TASK` | `SHOW XNODE TASKS WHERE name = 'task-name'`; `SHOW XNODE JOBS WHERE task_id = <id>` | The task exists and its jobs reach `running` |
-| `START XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | `status` moves from `queued` to `running`; check `reason` on failure |
-| `STOP XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | `status = stopped` |
+| `CREATE XNODE TASK` | `SHOW XNODE TASKS WHERE name = 'task-name'`; `SHOW XNODE JOBS WHERE task_id = <id>` | Verify the definition, desired state, and any jobs |
+| `START XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | `running` or `tick`; a one-shot task may already be `completed`. Check `reason` on failure. |
+| `STOP XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | `stopped` means stopped, `completed` means finished. For `failed`, record `reason` and report failure. |
 | `DROP XNODE TASK t` | `SHOW XNODE TASKS WHERE id = t` | The row disappears; when it is `delete_failed`, fix the cause from `reason` and run it again |
 | `DROP XNODE n` | `SHOW XNODES WHERE id = n` | The row disappears |
 | `RESTART XNODE` / `ALTER XNODE SET` | `SHOW XNODES` | The node is `online` again |
@@ -832,6 +847,6 @@ For commands that run in the background, a successful return only means the requ
 | Start or resume writing data | `START XNODE TASK` |
 | Pause a task | `STOP XNODE TASK` |
 | Move a job to another node without starting it | `REBALANCE XNODE JOB ... WITH XNODE_ID` |
-| Take a node offline for maintenance | `DRAIN XNODE`, confirm the node has no job left, then `UNDRAIN XNODE` (or `DROP XNODE`) |
+| Take a node offline for maintenance | Run `DRAIN XNODE` and confirm the drain is complete before taking the node offline. Run `UNDRAIN XNODE` after maintenance or `DROP XNODE` to remove the node permanently. |
 | Change the taosX username/password or token | `ALTER XNODE SET USER ... PASS ...` or `ALTER XNODE SET TOKEN ...` |
-| Restart the ingestion daemon (taosX keeps running its tasks) | `RESTART XNODE` |
+| Restart the ingestion daemon | `RESTART XNODE` |

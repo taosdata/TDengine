@@ -93,7 +93,7 @@ START XNODE TASK 'aa_power_td2_td1';
 
 任务创建后处于停止状态，需执行 `START XNODE TASK` 启动。创建时，可在 `FROM` 中通过 `auto.offset.reset`、`experimental.snapshot.enable`、`msg.consume.start.ts` 等订阅起点参数控制复制的起始位置。这些参数创建后不能修改，如需调整，须删除任务后重建。重建的任务不继承旧任务进度。
 
-与普通任务不同，双活任务采用异步删除。`DROP XNODE TASK` 返回成功只表示删除请求已受理，任务先进入 `deleting` 状态，待源端的 topic、消费组及位点清理完成后才从 `SHOW XNODE TASKS` 中消失。清理遇到权限或凭据等永久错误时，任务进入 `delete_failed` 状态，修复后需重新执行 `DROP XNODE TASK`。清理完成前不能重建相同映射的任务。
+普通任务和双活任务均采用异步删除。双活任务还需清理专用订阅资源。`DROP XNODE TASK` 返回成功只表示删除请求已受理，任务先进入 `deleting` 状态，待源端的 topic、消费组及位点清理完成后才从 `SHOW XNODE TASKS` 中消失。清理遇到权限或凭据等永久错误时，任务进入 `delete_failed` 状态，修复后需重新执行 `DROP XNODE TASK`。清理完成前不能重建相同映射的任务。
 
 ### 查看同步进度
 

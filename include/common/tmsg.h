@@ -4740,6 +4740,7 @@ typedef struct {
 typedef enum {
   XNODE_DSN_OUTPUT_DEFAULT = 0,
   XNODE_DSN_OUTPUT_ENCRYPTED = 1,
+  XNODE_SHOW_CONTROL_VIEW = 0x10,
 } EXnodeDsnOutputMode;
 
 typedef enum {
@@ -5310,6 +5311,7 @@ typedef struct {
   CowStr      desiredState;
   CowStr      updateName;
   CowStr      labels;
+  CowStr      control;  // Optional xnoded precondition; not part of a Task row.
   int32_t     sqlLen;
   char*       sql;
 } SMUpdateXnodeTaskReq;
@@ -5350,6 +5352,7 @@ typedef struct {
   CowStr  desiredState;
   CowStr  config;
   CowStr  reason;
+  CowStr  control;
   int32_t sqlLen;
   char*   sql;
 } SMCreateXnodeJobReq;
