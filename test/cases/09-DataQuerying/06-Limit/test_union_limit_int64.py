@@ -82,6 +82,8 @@ class TestUnionLimitInt64:
 
         tdSql.query(f"{self.union()} limit 9223372036854775807")
         tdSql.checkRows(5)
+        # The surviving rows are the real distinct set, not an arbitrary slice of it.
+        assert sorted(row[0] for row in tdSql.queryResult) == [1, 2, 11, 22, 111]
 
     def test_union_limit_beyond_int32_other_paths(self):
         """The paths that were already correct stay correct with big LIMITs.
