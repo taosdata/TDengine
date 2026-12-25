@@ -3940,6 +3940,10 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
     case FUNCTION_TYPE_MYSQL_MAKETIME:
       resultType = TSDB_DATA_TYPE_TIMESTAMP;
       break;
+    case FUNCTION_TYPE_MYSQL_SEC_TO_TIME:
+      // Longest result is '-838:59:59.ffffff' (17 bytes); VARSTR_HEADER_SIZE is added below.
+      textBytes = sizeof("-838:59:59.ffffff") - 1;
+      break;
     case FUNCTION_TYPE_MYSQL_TIME_FORMAT: {
       int32_t bytes = mysqlTimeFormatBytes(nodesListGetNode(pFunc->pParameterList, 1));
       textBytes = bytes < MYSQL_TIME_MAX_FORMAT_RESULT_BYTES ? bytes + 1 : MYSQL_TIME_MAX_FORMAT_RESULT_BYTES;
@@ -11750,6 +11754,9 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .sprocessFunc = timeFunction,
     .finalizeFunc = NULL
   },
+  // SEC_TO_TIME: seconds may be numeric (integer/float/DECIMAL) or a VARCHAR/NCHAR numeric prefix, or NULL,
+  // which is exactly the existing numeric-or-text interval expression type set.
+  MYSQL_TIME_BUILTIN("sec_to_time", FUNCTION_TYPE_MYSQL_SEC_TO_TIME, 1, 1, MYSQL_TIME_INTERVAL_EXPR_TYPES, 0),
 };
 
 // clang-format on

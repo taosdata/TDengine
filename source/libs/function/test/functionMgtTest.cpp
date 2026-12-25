@@ -2369,6 +2369,134 @@ TEST_F(MySqlTimeScalarTest, UnixTimestampMapsSpringGapsToFirstValidInstant) {
   }
 }
 
+TEST_F(MySqlTimeScalarTest, SecToTimeConvertsRoundsAndClips) {
+  auto expectText = [](const SScalarParam& param, int32_t row, const char* expected) {
+    SCOPED_TRACE(expected);
+    EXPECT_FALSE(colDataIsNull_s(param.columnData, row));
+    const char* data = colDataGetData(param.columnData, row);
+    EXPECT_EQ(expected, std::string(varDataVal(data), varDataLen(data)));
+  };
+
+  // Numeric integers: zero, positive, negative, beyond 24 hours, TIME boundaries, clipping and NULL.
+  // An explicit isNull flag keeps the NULL row independent of its position in the table.
+  struct IntCase {
+    int64_t     value;
+    const char* expected;
+    bool        isNull;
+  };
+  const IntCase intCases[] = {
+      {0, "00:00:00", false},
+      {2378, "00:39:38", false},
+      {-2378, "-00:39:38", false},
+      {86400, "24:00:00", false},
+      {90061, "25:01:01", false},
+      {3020399, "838:59:59", false},
+      {-3020399, "-838:59:59", false},
+      {3020400, "838:59:59", false},
+      {-3020400, "-838:59:59", false},
+      {9999999999LL, "838:59:59", false},
+      {0, nullptr, true},
+  };
+  const int32_t intRows = static_cast<int32_t>(sizeof(intCases) / sizeof(intCases[0]));
+  ASSERT_NO_FATAL_FAILURE(initialize("sec_to_time", {TSDB_DATA_TYPE_BIGINT}, TSDB_DATA_TYPE_VARCHAR, intRows));
+  for (int32_t row = 0; row < intRows; ++row) {
+    if (intCases[row].isNull) {
+      colDataSetNULL(input_[0].columnData, row);
+    } else {
+      ASSERT_EQ(TSDB_CODE_SUCCESS,
+                colDataSetVal(input_[0].columnData, row, reinterpret_cast<const char*>(&intCases[row].value), false));
+    }
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  for (int32_t row = 0; row < intRows; ++row) {
+    if (intCases[row].isNull) {
+      EXPECT_TRUE(colDataIsNull_s(output_.columnData, row));
+    } else {
+      expectText(output_, row, intCases[row].expected);
+    }
+  }
+
+  // DOUBLE fractional seconds: half-away-from-zero rounding, carry into seconds/minutes and post-rounding clipping.
+  struct DoubleCase {
+    double      value;
+    const char* expected;
+  };
+  const DoubleCase doubleCases[] = {
+      {2378.5, "00:39:38.500000"},
+      {59.9999995, "00:01:00"},
+      {-0.0000001, "00:00:00"},
+      {3020399.9999995, "838:59:59"},
+  };
+  const int32_t doubleRows = static_cast<int32_t>(sizeof(doubleCases) / sizeof(doubleCases[0]));
+  ASSERT_NO_FATAL_FAILURE(initialize("sec_to_time", {TSDB_DATA_TYPE_DOUBLE}, TSDB_DATA_TYPE_VARCHAR, doubleRows));
+  for (int32_t row = 0; row < doubleRows; ++row) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              colDataSetVal(input_[0].columnData, row, reinterpret_cast<const char*>(&doubleCases[row].value), false));
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  for (int32_t row = 0; row < doubleRows; ++row) expectText(output_, row, doubleCases[row].expected);
+
+  // VARCHAR seconds: MySQL numeric-prefix parsing, rounding, clipping and invalid text -> NULL.
+  struct TextCase {
+    const char* input;
+    const char* expected;
+    bool        isNull;
+  };
+  const TextCase textCases[] = {
+      {" 2378abc", "00:39:38", false},
+      {"-2378.5", "-00:39:38.500000", false},
+      {"3020399.9999995", "838:59:59", false},
+      {"3020400", "838:59:59", false},
+      {"-99999999999999999999999999999999", "-838:59:59", false},
+      {"59.9999995", "00:01:00", false},
+      {"abc", nullptr, false},
+      {"", nullptr, false},
+      {"-", nullptr, false},
+      {nullptr, nullptr, true},
+  };
+  const int32_t textRows = static_cast<int32_t>(sizeof(textCases) / sizeof(textCases[0]));
+  ASSERT_NO_FATAL_FAILURE(initialize("sec_to_time", {TSDB_DATA_TYPE_VARCHAR}, TSDB_DATA_TYPE_VARCHAR, textRows));
+  for (int32_t row = 0; row < textRows; ++row) {
+    if (textCases[row].isNull) {
+      colDataSetNULL(input_[0].columnData, row);
+    } else {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, setText(0, row, textCases[row].input));
+    }
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  for (int32_t row = 0; row < textRows; ++row) {
+    if (textCases[row].expected == nullptr) {
+      EXPECT_TRUE(colDataIsNull_s(output_.columnData, row))
+          << (textCases[row].isNull ? "<NULL>" : textCases[row].input);
+    } else {
+      expectText(output_, row, textCases[row].expected);
+    }
+  }
+
+  // NCHAR seconds: exercises the ucs4 -> UTF-8 conversion in mysqlInputText.
+  ASSERT_NO_FATAL_FAILURE(initialize("sec_to_time", {TSDB_DATA_TYPE_NCHAR}, TSDB_DATA_TYPE_VARCHAR, 3));
+  auto setNchar = [&](int32_t row, const std::string& text) {
+    size_t            bytes = text.size() * sizeof(TdUcs4);
+    std::vector<char> buffer(VARSTR_HEADER_SIZE + bytes);
+    varDataSetLen(buffer.data(), bytes);
+    for (size_t i = 0; i < text.size(); ++i) {
+      TdUcs4 character = static_cast<unsigned char>(text[i]);
+      memcpy(varDataVal(buffer.data()) + i * sizeof(character), &character, sizeof(character));
+    }
+    if (static_cast<size_t>(input_[0].columnData->info.bytes) < buffer.size()) {
+      input_[0].columnData->info.bytes = static_cast<int32_t>(buffer.size());
+    }
+    return colDataSetVal(input_[0].columnData, row, buffer.data(), false);
+  };
+  ASSERT_EQ(TSDB_CODE_SUCCESS, setNchar(0, "2378.5"));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, setNchar(1, "abc"));
+  colDataSetNULL(input_[0].columnData, 2);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  expectText(output_, 0, "00:39:38.500000");
+  EXPECT_TRUE(colDataIsNull_s(output_.columnData, 1));
+  EXPECT_TRUE(colDataIsNull_s(output_.columnData, 2));
+}
+
 TEST(FunctionMgtTest, validatesMySqlDateTimeRuntimeParameters) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
   const int32_t curdateId = fmGetFuncId("curdate");
@@ -2427,6 +2555,8 @@ TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
       {"date_add", 3, {dates, intervalExprs, strings}},
       {"date_sub", 3, {dates, intervalExprs, strings}},
       {"subdate", 2, {dates, intervalExprs, strings}},
+      // intervalExprs covers numeric + VARCHAR/NCHAR + NULL, matching MYSQL_TIME_INTERVAL_EXPR_TYPES.
+      {"sec_to_time", 1, {intervalExprs}},
   };
   for (const auto& signature : signatures) {
     SCOPED_TRACE(signature.name);
@@ -2537,6 +2667,9 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
   // The operation code (funcType - FUNCTION_TYPE_MYSQL_CURDATE) is stored as a raw TINYINT and must fit.
   static_assert(FUNCTION_TYPE_MYSQL_SUBTIME - FUNCTION_TYPE_MYSQL_CURDATE <= INT8_MAX, "operation code must fit");
   static_assert(FUNCTION_TYPE_MYSQL_PERIOD_DIFF == FUNCTION_TYPE_MYSQL_SUBTIME + 2, "period group follows");
+  static_assert(FUNCTION_TYPE_MYSQL_SEC_TO_TIME == FUNCTION_TYPE_MYSQL_SUBDATE + 1, "append after SUBDATE");
+  static_assert(FUNCTION_TYPE_MYSQL_SEC_TO_TIME - FUNCTION_TYPE_MYSQL_CURDATE <= INT8_MAX,
+                "SEC_TO_TIME operation code must fit");
 
   const struct {
     const char*   name;
@@ -2549,6 +2682,7 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
       {"subtime", FUNCTION_TYPE_MYSQL_SUBTIME, true},
       {"period_add", FUNCTION_TYPE_MYSQL_PERIOD_ADD, false},
       {"period_diff", FUNCTION_TYPE_MYSQL_PERIOD_DIFF, false},
+      {"sec_to_time", FUNCTION_TYPE_MYSQL_SEC_TO_TIME, true},
   };
   for (const auto& function : functions) {
     SCOPED_TRACE(function.name);

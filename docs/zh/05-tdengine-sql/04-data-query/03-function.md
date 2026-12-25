@@ -4525,6 +4525,45 @@ SELECT TIME_FORMAT('12:34:56', '%H:%i:%s');  -- 12:34:56
 SELECT TIME_FORMAT('100:00:00', '%H %h %p'); -- 100 04 AM
 ```
 
+### SEC_TO_TIME
+
+```sql
+SEC_TO_TIME(seconds)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：将秒数转换为 `[-]HH:MM:SS[.ffffff]` 格式的时间值，语义参考 [MySQL 8.0 SEC_TO_TIME](https://mysql.net.cn/doc/refman/8.0/en/date-and-time-functions.html#function_sec-to-time)。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`VARCHAR`，内容最大宽度 17 字节（`-838:59:59.ffffff`）。
+
+**适用数据类型**
+
+- `seconds`：数值类型（整型、FLOAT、DOUBLE、DECIMAL）、VARCHAR、NCHAR 或 NULL。
+
+**使用说明**
+
+- 数值按十进制读取，文本按 MySQL 字符串转数值前缀规则读取（跳过前导空白和可选符号，忽略尾部多余字符）；无有效数字时返回 NULL。
+- 小数秒四舍五入（远离零）到 6 位微秒，进位可进入秒或分钟；结果为 0 时输出 `00:00:00`，不输出 `-00:00:00`。
+- 小时可大于 23，结果范围为 `-838:59:59`～`838:59:59`；舍入后超出范围时截断到同符号边界并清零微秒，不产生逐行 warning。
+- TDengine 无独立 `TIME` 类型，返回字符串；数值上下文（如 `SEC_TO_TIME(2378) + 0`）及客户端类型标识不要求与 MySQL 一致。
+- 结果与连接时区和数据库精度无关；任一参数为 NULL 或输入非法时返回 NULL。
+
+**示例**
+
+```sql
+SELECT SEC_TO_TIME(2378);                    -- 00:39:38
+SELECT SEC_TO_TIME(-2378);                   -- -00:39:38
+SELECT SEC_TO_TIME(86400);                   -- 24:00:00
+SELECT SEC_TO_TIME(2378.5);                  -- 00:39:38.500000
+SELECT SEC_TO_TIME(3020400);                 -- 838:59:59
+SELECT SEC_TO_TIME(NULL);                    -- NULL
+SELECT SEC_TO_TIME(' 2378abc');              -- 00:39:38
+SELECT TIME_FORMAT(SEC_TO_TIME(2378.5), '%H:%i:%s.%f');  -- 00:39:38.500000
+```
+
 ### DAY
 
 ```sql
