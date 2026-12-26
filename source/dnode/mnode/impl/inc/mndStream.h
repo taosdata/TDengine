@@ -316,6 +316,7 @@ typedef struct SStmRecalcRecord {
   int32_t               retryOrdinal;
   int32_t               errorCode;
   char                  errorText[MND_STREAM_RECALC_MESSAGE_LEN];
+  bool                  notifyHistory;
   bool                  typedStatusKnown;
   bool                  hidden;
   bool                  visible;
@@ -496,6 +497,7 @@ typedef struct SStmGrpCtx {
 
   int32_t           tidx;
   bool              runtimeExpired;  // A reader request resumed in another leadership epoch.
+  SArray**          ppRecalcRestoreLogs;  // Owned by the heartbeat handler.
 
   // status update
   int32_t          taskNum;
@@ -757,7 +759,8 @@ int32_t msmSwitchReloadTasks(SMnode* mnode, SStreamObj* stream, const SStreamRel
                              EStmReloadAction action);
 bool msmRetireReloadDeployment(SMnode* pMnode, int64_t streamId, const SStmTaskId* expected);
 void msmUndeployStream(SMnode* pMnode, int64_t streamId, char* streamName);
-int32_t msmRecalcStream(SMnode* pMnode, SStreamObj* pStream, const STimeWindow* pRange, const SRpcMsg* pReq);
+int32_t msmRecalcStream(SMnode* pMnode, SStreamObj* pStream, const STimeWindow* pRange, bool notifyHistory,
+                         const SRpcMsg* pReq);
 int32_t mstIsStreamDropped(SMnode *pMnode, int64_t streamId, bool* dropped);
 bool mstWaitLock(SRWLatch* pLock, bool readLock);
 #ifdef TD_ENTERPRISE

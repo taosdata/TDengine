@@ -124,7 +124,7 @@ static int32_t mndStreamValidateRecalcPatchPayloadSize(const SStreamObj *pStream
   const uint64_t fixedLength = encoder.pos;
   const uint64_t maxPayloadLength = INT32_MAX - sizeof(int32_t) - MND_STREAM_RESERVE_SIZE;
   tEncoderClear(&encoder);
-  if (fixedLength > maxPayloadLength || requestNum > (maxPayloadLength - fixedLength) / (4 * sizeof(int64_t))) {
+  if (fixedLength > maxPayloadLength || requestNum > (maxPayloadLength - fixedLength) / (4 * sizeof(int64_t) + sizeof(int8_t))) {
     return TSDB_CODE_OUT_OF_RANGE;
   }
   return TSDB_CODE_SUCCESS;
@@ -149,6 +149,7 @@ static int32_t mndStreamEncodeRecalcPatchPayload(SEncoder *pEncoder, const SStre
     TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pReq->end));
     TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pReq->requestTimeMs));
   }
+  TAOS_CHECK_RETURN(tEncodeStreamRecalcNotifyOptions(pEncoder, pRequests, false));
   tEndEncode(pEncoder);
   return pEncoder->pos;
 }

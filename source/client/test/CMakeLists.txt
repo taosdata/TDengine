@@ -83,7 +83,7 @@ add_test(
 )
 add_test(
         NAME tmqPollResponseTest
-        COMMAND tmqTest --gtest_filter=testCase.metadata_only_response_updates_begin_offset_Test:testCase.response_union_aliases_do_not_report_data_Test
+        COMMAND tmqTest --gtest_filter=testCase.metadata_only_response_updates_begin_offset_Test:testCase.response_union_aliases_do_not_report_data_Test:testCase.fetch_row_distinguishes_block_failure_from_eof_Test
 )
 
 ADD_EXECUTABLE(smlTest smlTest.cpp)

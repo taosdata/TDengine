@@ -1332,7 +1332,12 @@ typedef struct SStreamRecalcPersistReq {
   TSKEY   start;
   TSKEY   end;
   int64_t requestTimeMs;
+  bool    notifyHistory;
 } SStreamRecalcPersistReq;
+
+// force: write the options even when none is set, for callers that append another field after them.
+int32_t tEncodeStreamRecalcNotifyOptions(SEncoder *pEncoder, const SArray *pRequests, bool force);
+int32_t tDecodeStreamRecalcNotifyOptions(SDecoder *pDecoder, SArray *pRequests);
 
 typedef struct {
   char                name[TSDB_STREAM_FNAME_LEN];

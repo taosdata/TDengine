@@ -37608,6 +37608,7 @@ static int32_t translateRecalcStream(STranslateContext* pCxt, SRecalcStreamStmt*
   toName(pCxt->pParseCxt->acctId, pStmt->streamDbName, pStmt->streamName, &name);
   PAR_ERR_JRET(tNameExtractFullName(&name, req.name));
   req.calcAll = (int8_t)((SStreamCalcRangeNode*)pStmt->pRange)->calcAll;
+  req.notifyHistory = pStmt->notifyHistory;
   PAR_ERR_JRET(translateTimeRange(pCxt, pStmt->streamDbName, ((SStreamCalcRangeNode*)pStmt->pRange)->pStart,
                                   ((SStreamCalcRangeNode*)pStmt->pRange)->pEnd, &req.timeRange));
   PAR_ERR_JRET(buildCmdMsg(pCxt, TDMT_MND_RECALC_STREAM, (FSerializeFunc)tSerializeSMRecalcStreamReq, &req));

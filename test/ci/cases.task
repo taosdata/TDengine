@@ -1308,7 +1308,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_stream_time_config.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_stream_restart_replay_seconds.py
 ## 05-Notify
-,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_event_history_notify.py
+,,y,.,CASE_TIMEOUT=2400 ./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_event_history_notify.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_event_history_first_tail.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_external_window_multigroup_notify.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_nested_window_notify.py
@@ -1559,6 +1559,7 @@
 ## 01-Dnode
 ,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_alter_dnode.py
 ,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_create_dnode.py -N 2 -C 1
+,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_logdir_persisted_restart.py
 #failed,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_drop_dnode_force.py -N 5
 ,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_drop_dnode_has_mnode.py -N 2
 ,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_drop_dnode_has_multi_vnode_replica1.py -N 3

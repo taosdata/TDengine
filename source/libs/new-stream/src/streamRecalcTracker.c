@@ -68,6 +68,7 @@ struct SStreamRecalcAttemptState {
   EStreamRecalcAttemptStatus   status;
   int32_t                      firstErrorCode;
   bool                         registrationClosed;
+  bool                         limitProgressToScan;
   int64_t                      gid;
   SStreamProgressRange         scanRange;
   SStreamProgressRange         calcRange;
@@ -99,10 +100,10 @@ typedef struct SStreamRecalcStep {
   int64_t                    gid;
   SStreamProgressRange       stepRange;
   SArray                    *pContributors;
-  SArray                    *pReaderTokens;
-  SArray                    *pCompletedReaderTokens;
-  SArray                    *pRunnerTokens;
-  SArray                    *pCompletedRunnerTokens;
+  SSHashObj                 *pReaderTokenStates;
+  SSHashObj                 *pRunnerTokenStates;
+  size_t                     pendingReaders;
+  size_t                     pendingRunners;
   bool                       triggerDone;
   int32_t                    declaredPendingCalcParamCount;
   int32_t                    pendingCalcParamCount;
@@ -123,6 +124,7 @@ struct SStreamRecalcTracker {
   uint64_t                     nextStepId;
   uint64_t                     nextChainId;
   SStreamRecalcAttemptState   *pAttempts;
+  SSHashObj                   *pAttemptIndex;
   SStreamRecalcRetiredAttempt *pRetiredAttempts[STREAM_RECALC_RETIRED_BUCKET_COUNT];
   int64_t                      activeJobCount;
   bool                         historyInitialized;
@@ -230,12 +232,15 @@ static bool stRecalcStatusCanTransition(EStreamRecalcStatus from, EStreamRecalcS
           (to == STREAM_RECALC_STATUS_FINISHED || to == STREAM_RECALC_STATUS_FAILED));
 }
 
-static bool stTokenExists(const SArray *pTokens, uint64_t token) {
-  for (size_t i = 0; i < taosArrayGetSize(pTokens); ++i) {
-    const uint64_t *pCurrent = taosArrayGet(pTokens, i);
-    if (*pCurrent == token) return true;
+static int32_t stAddPendingToken(SSHashObj **states, size_t *pending, uint64_t token) {
+  if (*states == NULL) {
+    *states = tSimpleHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
+    if (*states == NULL) return terrno;
   }
-  return false;
+  const bool completed = false;
+  int32_t code = tSimpleHashPut(*states, &token, sizeof(token), &completed, sizeof(completed));
+  if (code == TSDB_CODE_SUCCESS) ++*pending;
+  return code;
 }
 
 static SStreamRecalcJob *stGetJob(SStreamRecalcTracker *pTracker, int64_t recalcId) {
@@ -244,11 +249,8 @@ static SStreamRecalcJob *stGetJob(SStreamRecalcTracker *pTracker, int64_t recalc
 }
 
 static SStreamRecalcAttemptState *stGetAttempt(const SStreamRecalcTracker *pTracker, uint64_t chainId) {
-  SStreamRecalcAttemptState *pAttempt = pTracker->pAttempts;
-  while (pAttempt != NULL && pAttempt->chainId != chainId) {
-    pAttempt = pAttempt->pNext;
-  }
-  return pAttempt;
+  SStreamRecalcAttemptState **entry = tSimpleHashGet(pTracker->pAttemptIndex, &chainId, sizeof(chainId));
+  return entry == NULL ? NULL : *entry;
 }
 
 static uint32_t stRecalcRetiredBucket(uint64_t id) { return (uint32_t)(id % STREAM_RECALC_RETIRED_BUCKET_COUNT); }
@@ -405,8 +407,7 @@ static void stAdvanceJob(SStreamRecalcTracker *pTracker, SStreamRecalcJob *pJob,
 
 static bool stStepCanCommit(const SStreamRecalcStep *pStep) {
   return pStep->triggerDone && pStep->pendingCalcParamCount == 0 &&
-         taosArrayGetSize(pStep->pCompletedReaderTokens) == taosArrayGetSize(pStep->pReaderTokens) &&
-         taosArrayGetSize(pStep->pCompletedRunnerTokens) == taosArrayGetSize(pStep->pRunnerTokens);
+         pStep->pendingReaders == 0 && pStep->pendingRunners == 0;
 }
 
 static void stDestroyStep(SStreamRecalcStep *pStep);
@@ -436,6 +437,10 @@ static void stCommitStep(SStreamRecalcTracker *pTracker, SStreamRecalcStep *pSte
     return;
   }
   pStep->committed = true;
+  if (pStep->pReaderTokenStates != NULL || pStep->pRunnerTokenStates != NULL) {
+    uDebug("Committed stream progress step, stepId:%" PRIu64 ", readerRequests:%d, runnerRequests:%d",
+           pStep->stepId, tSimpleHashGetSize(pStep->pReaderTokenStates), tSimpleHashGetSize(pStep->pRunnerTokenStates));
+  }
   for (size_t i = 0; i < taosArrayGetSize(pStep->pContributors); ++i) {
     const SStreamRecalcContributor *pContributor = taosArrayGet(pStep->pContributors, i);
     SStreamRecalcJob               *pJob = stGetJob(pTracker, pContributor->recalcId);
@@ -456,10 +461,8 @@ static void stDestroyJob(SStreamRecalcJob *pJob) {
 static void stDestroyStep(SStreamRecalcStep *pStep) {
   if (pStep == NULL) return;
   taosArrayDestroy(pStep->pContributors);
-  taosArrayDestroy(pStep->pReaderTokens);
-  taosArrayDestroy(pStep->pCompletedReaderTokens);
-  taosArrayDestroy(pStep->pRunnerTokens);
-  taosArrayDestroy(pStep->pCompletedRunnerTokens);
+  tSimpleHashCleanup(pStep->pReaderTokenStates);
+  tSimpleHashCleanup(pStep->pRunnerTokenStates);
   taosMemoryFree(pStep);
 }
 
@@ -494,6 +497,7 @@ static void stCompactTerminalAttemptsLocked(SStreamRecalcTracker *pTracker) {
       continue;
     }
     *ppAttempt = pAttempt->pNext;
+    TAOS_UNUSED(tSimpleHashRemove(pTracker->pAttemptIndex, &pAttempt->chainId, sizeof(pAttempt->chainId)));
     stRetainRetiredAttemptLocked(pTracker, pAttempt);
     stDestroyAttempt(pAttempt);
   }
@@ -562,6 +566,7 @@ void stRecalcTrackerDestroy(SStreamRecalcTracker **ppTracker) {
   stDestroyJobs(pTracker->pJobs);
   stDestroySteps(pTracker->pSteps);
   stDestroyAttempts(pTracker->pAttempts);
+  tSimpleHashCleanup(pTracker->pAttemptIndex);
   stDestroyRetiredMetadata(pTracker);
   taosHashCleanup(pTracker->pJobs);
   taosHashCleanup(pTracker->pSteps);
@@ -928,6 +933,10 @@ int32_t stRecalcAttemptCreate(size_t contributorCapacity, SStreamRecalcAttemptSt
   return TSDB_CODE_SUCCESS;
 }
 
+void stRecalcAttemptLimitProgressToScan(SStreamRecalcAttemptState *pAttempt) {
+  pAttempt->limitProgressToScan = true;
+}
+
 void stRecalcAttemptDestroy(SStreamRecalcAttemptState **ppAttempt) {
   if (ppAttempt == NULL || *ppAttempt == NULL) return;
   SStreamRecalcAttemptState *pAttempt = *ppAttempt;
@@ -988,7 +997,18 @@ int32_t stRecalcTrackerActivateAttempt(SStreamRecalcTracker *pTracker, SStreamRe
     memcpy(pAttempt->pContributors->pData, pContributors->pData, contributorCount * sizeof(SStreamRecalcContributor));
     pAttempt->pContributors->size = contributorCount;
   }
-  pAttempt->chainId = pTracker->nextChainId++;
+  if (pTracker->pAttemptIndex == NULL) {
+    pTracker->pAttemptIndex = tSimpleHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
+    if (pTracker->pAttemptIndex == NULL) {
+      code = terrno;
+      goto _exit;
+    }
+  }
+  pAttempt->chainId = pTracker->nextChainId;
+  code = tSimpleHashPut(pTracker->pAttemptIndex, &pAttempt->chainId, sizeof(pAttempt->chainId), &pAttempt,
+                        sizeof(pAttempt));
+  if (code != TSDB_CODE_SUCCESS) goto _exit;
+  ++pTracker->nextChainId;
   pAttempt->pRetired->chainId = pAttempt->chainId;
   pAttempt->executionOrdinal = 0;
   pAttempt->status = STREAM_RECALC_ATTEMPT_RUNNING;
@@ -1003,11 +1023,12 @@ int32_t stRecalcTrackerActivateAttempt(SStreamRecalcTracker *pTracker, SStreamRe
     if (pJob != NULL && stRecalcStatusCanTransition(pJob->status, STREAM_RECALC_STATUS_RUNNING)) {
       pJob->status = STREAM_RECALC_STATUS_RUNNING;
     }
-    if (pJob != NULL && pJob->requestedRange.end == TSKEY_MAX) {
-      // FROM without TO scans only through this group's captured stream progress. Keep the original range
-      // for contributor identity and snapshots; retries reuse the same attempt and progress end.
+    if (pJob != NULL && (pJob->requestedRange.end == TSKEY_MAX || pAttempt->limitProgressToScan)) {
+      // Keep the original range for contributor identity and snapshots.
+      // Retries reuse this attempt and its captured progress end.
       SStreamRecalcGroupProgress *pGroup = stGetGroupProgress(pJob, gid);
-      stUpdateGroupProgress(pJob, pGroup, pGroup->committedThrough, TMAX(pJob->requestedRange.start, scanRange.end));
+      TSKEY progressEnd = TMAX(pJob->requestedRange.start, TMIN(pJob->requestedRange.end, scanRange.end));
+      stUpdateGroupProgress(pJob, pGroup, pGroup->committedThrough, progressEnd);
       stRefreshJobProgress(pTracker, pJob);
     }
   }
@@ -1057,12 +1078,7 @@ static int32_t stCreateStepLocked(SStreamRecalcTracker *pTracker, SStreamRecalcA
   pStep->attemptExecutionOrdinal = pAttempt == NULL ? 0 : pAttempt->executionOrdinal;
   pStep->pContributors =
       pContributors == NULL ? taosArrayInit(0, sizeof(SStreamRecalcContributor)) : taosArrayDup(pContributors, NULL);
-  pStep->pReaderTokens = taosArrayInit(0, sizeof(uint64_t));
-  pStep->pCompletedReaderTokens = taosArrayInit(0, sizeof(uint64_t));
-  pStep->pRunnerTokens = taosArrayInit(0, sizeof(uint64_t));
-  pStep->pCompletedRunnerTokens = taosArrayInit(0, sizeof(uint64_t));
-  if (pStep->pContributors == NULL || pStep->pReaderTokens == NULL || pStep->pCompletedReaderTokens == NULL ||
-      pStep->pRunnerTokens == NULL || pStep->pCompletedRunnerTokens == NULL) {
+  if (pStep->pContributors == NULL) {
     int32_t code = terrno;
     stDestroyStep(pStep);
     return code;
@@ -1125,10 +1141,8 @@ int32_t stRecalcTrackerAddReader(SStreamRecalcTracker *pTracker, uint64_t stepId
     code = TSDB_CODE_INVALID_STATE;
   } else if (pStep->triggerDone || pStep->committed || pStep->failed) {
     code = TSDB_CODE_INVALID_MSG;
-  } else if (stTokenExists(pStep->pReaderTokens, requestToken)) {
-    code = TSDB_CODE_SUCCESS;
-  } else if (taosArrayPush(pStep->pReaderTokens, &requestToken) == NULL) {
-    code = terrno;
+  } else if (tSimpleHashGet(pStep->pReaderTokenStates, &requestToken, sizeof(requestToken)) == NULL) {
+    code = stAddPendingToken(&pStep->pReaderTokenStates, &pStep->pendingReaders, requestToken);
   }
   taosWUnLockLatch(&pTracker->lock);
   return code;
@@ -1143,14 +1157,17 @@ int32_t stRecalcTrackerCompleteReader(SStreamRecalcTracker *pTracker, uint64_t s
     code = stMissingStepCode(pTracker, stepId);
   } else if (pStep->pAttempt != NULL) {
     code = TSDB_CODE_INVALID_STATE;
-  } else if (!stTokenExists(pStep->pReaderTokens, requestToken)) {
-    code = TSDB_CODE_INVALID_MSG;
-  } else if (stTokenExists(pStep->pCompletedReaderTokens, requestToken)) {
-    code = TSDB_CODE_SUCCESS;
-  } else if (taosArrayPush(pStep->pCompletedReaderTokens, &requestToken) == NULL) {
-    code = terrno;
   } else {
-    stCommitStep(pTracker, pStep);
+    bool *completed = pStep->pReaderTokenStates == NULL
+                          ? NULL
+                          : tSimpleHashGet(pStep->pReaderTokenStates, &requestToken, sizeof(requestToken));
+    if (completed == NULL) {
+      code = TSDB_CODE_INVALID_MSG;
+    } else if (!*completed) {
+      *completed = true;
+      --pStep->pendingReaders;
+      stCommitStep(pTracker, pStep);
+    }
   }
   taosWUnLockLatch(&pTracker->lock);
   return code;
@@ -1188,17 +1205,18 @@ int32_t stRecalcTrackerAddRunner(SStreamRecalcTracker *pTracker, uint64_t stepId
     code = stMissingStepCode(pTracker, stepId);
   } else if (pStep->pAttempt != NULL) {
     code = TSDB_CODE_INVALID_STATE;
-  } else if (stTokenExists(pStep->pRunnerTokens, requestToken)) {
+  } else if (tSimpleHashGet(pStep->pRunnerTokenStates, &requestToken, sizeof(requestToken)) != NULL) {
     code = TSDB_CODE_SUCCESS;
   } else if (pStep->committed || pStep->failed) {
     code = TSDB_CODE_INVALID_MSG;
   } else if (pStep->triggerDone && pStep->pendingCalcParamCount == 0) {
     code = TSDB_CODE_INVALID_MSG;
-  } else if (taosArrayPush(pStep->pRunnerTokens, &requestToken) == NULL) {
-    code = terrno;
   } else {
-    if (pStep->triggerDone && pStep->pendingCalcParamCount > 0) --pStep->pendingCalcParamCount;
-    stCommitStep(pTracker, pStep);
+    code = stAddPendingToken(&pStep->pRunnerTokenStates, &pStep->pendingRunners, requestToken);
+    if (code == TSDB_CODE_SUCCESS) {
+      if (pStep->triggerDone && pStep->pendingCalcParamCount > 0) --pStep->pendingCalcParamCount;
+      stCommitStep(pTracker, pStep);
+    }
   }
   taosWUnLockLatch(&pTracker->lock);
   return code;
@@ -1213,14 +1231,15 @@ int32_t stRecalcTrackerCompleteRunner(SStreamRecalcTracker *pTracker, uint64_t s
     code = stMissingStepCode(pTracker, stepId);
   } else if (pStep->pAttempt != NULL) {
     code = TSDB_CODE_INVALID_STATE;
-  } else if (!stTokenExists(pStep->pRunnerTokens, requestToken)) {
-    code = TSDB_CODE_INVALID_MSG;
-  } else if (stTokenExists(pStep->pCompletedRunnerTokens, requestToken)) {
-    code = TSDB_CODE_SUCCESS;
-  } else if (taosArrayPush(pStep->pCompletedRunnerTokens, &requestToken) == NULL) {
-    code = terrno;
   } else {
-    stCommitStep(pTracker, pStep);
+    bool *completed = tSimpleHashGet(pStep->pRunnerTokenStates, &requestToken, sizeof(requestToken));
+    if (completed == NULL) {
+      code = TSDB_CODE_INVALID_MSG;
+    } else if (!*completed) {
+      *completed = true;
+      --pStep->pendingRunners;
+      stCommitStep(pTracker, pStep);
+    }
   }
   taosWUnLockLatch(&pTracker->lock);
   return code;
@@ -1410,17 +1429,14 @@ static int32_t stAddAttemptToken(SStreamRecalcTracker *pTracker, SStreamRecalcAt
   SStreamRecalcStep *pStep = stGetAttemptStepLocked(pTracker, pAttempt, stepId, &code);
   if (pStep == NULL) goto _exit;
 
-  SArray *pTokens = reader ? pStep->pReaderTokens : pStep->pRunnerTokens;
-  SArray *pCompletedTokens = reader ? pStep->pCompletedReaderTokens : pStep->pCompletedRunnerTokens;
-  if (stTokenExists(pTokens, requestToken)) {
+  SSHashObj **states = reader ? &pStep->pReaderTokenStates : &pStep->pRunnerTokenStates;
+  size_t *pending = reader ? &pStep->pendingReaders : &pStep->pendingRunners;
+  if (tSimpleHashGet(*states, &requestToken, sizeof(requestToken)) != NULL) {
     code = TSDB_CODE_SUCCESS;
   } else if ((reader && pStep->triggerDone) || (!reader && pStep->triggerDone && pStep->pendingCalcParamCount == 0)) {
     code = TSDB_CODE_INVALID_STATE;
   } else {
-    code = taosArrayEnsureCap(pCompletedTokens, taosArrayGetSize(pTokens) + 1);
-    if (code == TSDB_CODE_SUCCESS && taosArrayPush(pTokens, &requestToken) == NULL) {
-      code = terrno;
-    }
+    code = stAddPendingToken(states, pending, requestToken);
     if (code == TSDB_CODE_SUCCESS && !reader && pStep->triggerDone && pStep->pendingCalcParamCount > 0) {
       --pStep->pendingCalcParamCount;
       stCommitStep(pTracker, pStep);
@@ -1482,16 +1498,15 @@ static int32_t stCompleteAttemptToken(SStreamRecalcTracker *pTracker, SStreamRec
 
   SStreamRecalcStep *pStep = stGetAttemptStepLocked(pTracker, pAttempt, stepId, &code);
   if (pStep == NULL) goto _exit;
-  SArray *pTokens = reader ? pStep->pReaderTokens : pStep->pRunnerTokens;
-  SArray *pCompletedTokens = reader ? pStep->pCompletedReaderTokens : pStep->pCompletedRunnerTokens;
-  if (!stTokenExists(pTokens, requestToken)) {
+  SSHashObj *states = reader ? pStep->pReaderTokenStates : pStep->pRunnerTokenStates;
+  bool *completed = tSimpleHashGet(states, &requestToken, sizeof(requestToken));
+  if (completed == NULL) {
     goto _exit;
   }
-  if (!stTokenExists(pCompletedTokens, requestToken)) {
-    if (taosArrayPush(pCompletedTokens, &requestToken) == NULL) {
-      code = terrno;
-      goto _exit;
-    }
+  if (!*completed) {
+    *completed = true;
+    size_t *pending = reader ? &pStep->pendingReaders : &pStep->pendingRunners;
+    --*pending;
     const bool firstError = errorCode != TSDB_CODE_SUCCESS && pAttempt->firstErrorCode == TSDB_CODE_SUCCESS;
     if (errorCode != TSDB_CODE_SUCCESS) stRecordAttemptFailureLocked(pTracker, pAttempt, errorCode);
     if (!firstError) stFinishAttemptStepLocked(pTracker, pAttempt, pStep);

@@ -871,8 +871,9 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x8000411D | External reader has no local SStreamTriggerReaderInfo; trigger must resend uid maxTs hash | 外部 reader 缺少本地流状态 | 保留现场和日志，github 上报 |
 | 0x8000411F | Influxdb tag key is too long or convert error | influxdb tag 的 key 或 value 长度不符合要求 | tag 名超过 64 个字符或者 tag 值超过 256 个字符，会报错。需要修改数据后，重新建流 |
 | 0x80004120 | External timestamp primary key is finer than the microsecond stream cursor | 外部源时间戳主键的精度高于流 reader 使用的微秒游标（如 SQL Server `datetime2(7)` / `datetimeoffset(7)`） | 将外部表时间列的小数精度调整为 6 位或更低后重建流 |
-| 0x80004121 | Invalid notification persist database in create stream clause | `NOTIFY_PERSIST` 未指定有效的库名，或流运行期间目标库被删除或重建 | 建流失败时，将 `NOTIFY_PERSIST` 改为有效的现有库名后重试。运行期间目标库失效时，先确认需保留的通知数据并保存流定义，再删除受影响的流，并使用有效的目标库重建 |
-| 0x80004122 | Notification persist super table schema is incompatible with the running stream | 目标库中的 `stream_notifications` 是虚拟超级表、设置了 `KEEP`，或列与标签不符合通知表的固定结构 | 检查目标库中的同名超级表，或改用符合要求且没有同名表冲突的数据库创建流 |
+| 0x80004121 | Stream has no notification URL for historical recalculation | 流未配置 WebSocket 通知地址 | 对已配置通知地址的流发起历史通知补发 |
+| 0x80004122 | Invalid notification persist database in create stream clause | `NOTIFY_PERSIST` 未指定有效的库名，或流运行期间目标库被删除或重建 | 建流失败时，将 `NOTIFY_PERSIST` 改为有效的现有库名后重试。运行期间目标库失效时，先确认需保留的通知数据并保存流定义，再删除受影响的流，并使用有效的目标库重建 |
+| 0x80004123 | Notification persist super table schema is incompatible with the running stream | 目标库中的 `stream_notifications` 是虚拟超级表、设置了 `KEEP`，或列与标签不符合通知表的固定结构 | 检查目标库中的同名超级表，或改用符合要求且没有同名表冲突的数据库创建流 |
 
 #### xnode
 
