@@ -1601,6 +1601,8 @@ static int32_t authQuery(SAuthCxt* pCxt, SNode* pStmt) {
       return authObjPrivileges(pCxt, ((SFlushDatabaseStmt*)pStmt)->dbName, NULL, PRIV_DB_FLUSH, PRIV_OBJ_DB);
     case QUERY_NODE_COMPACT_DATABASE_STMT:
       return authObjPrivileges(pCxt, ((SCompactDatabaseStmt*)pStmt)->dbName, NULL, PRIV_DB_COMPACT, PRIV_OBJ_DB);
+    case QUERY_NODE_REBUILD_LAST_CACHE_STMT:
+      return authObjPrivileges(pCxt, ((SRebuildLastCacheStmt*)pStmt)->dbName, NULL, PRIV_DB_COMPACT, PRIV_OBJ_DB);
     case QUERY_NODE_TRIM_DATABASE_STMT:
       return authObjPrivileges(pCxt, ((STrimDatabaseStmt*)pStmt)->dbName, NULL, PRIV_DB_TRIM, PRIV_OBJ_DB);
     case QUERY_NODE_ROLLUP_DATABASE_STMT:
@@ -1621,6 +1623,9 @@ static int32_t authQuery(SAuthCxt* pCxt, SNode* pStmt) {
     case QUERY_NODE_SHOW_VGROUPS_STMT:
     case QUERY_NODE_SHOW_VNODES_STMT:
     case QUERY_NODE_SHOW_COMPACTS_STMT:
+    case QUERY_NODE_SHOW_REBUILDS_STMT:
+    case QUERY_NODE_SHOW_REBUILD_DETAILS_STMT:
+    case QUERY_NODE_KILL_REBUILD_STMT:
     case QUERY_NODE_SHOW_RETENTIONS_STMT:
     case QUERY_NODE_SHOW_SCANS_STMT:
     case QUERY_NODE_SHOW_SSMIGRATES_STMT:

@@ -35,6 +35,7 @@ struct SSttFileReader {
   TTombBlkArray   tombBlkArray[1];
   SBuffer         local[10];
   SBuffer        *buffers;
+
 };
 
 // SSttFileReader
@@ -794,6 +795,7 @@ struct SSttFileWriter {
   SBuffer  local[10];
   SBuffer *buffers;
   // SColCompressInfo2 pInfo;
+
 };
 
 static int32_t tsdbFileDoWriteSttBlockData(STsdbFD *fd, SBlockData *blockData, SColCompressInfo *info,
@@ -1135,6 +1137,7 @@ static void tsdbSttFWriterDoClose(SSttFileWriter *writer) {
   TARRAY2_DESTROY(writer->tombBlkArray, NULL);
   TARRAY2_DESTROY(writer->statisBlkArray, NULL);
   TARRAY2_DESTROY(writer->sttBlkArray, NULL);
+
 }
 
 static int32_t tsdbSttFileDoUpdateHeader(SSttFileWriter *writer) {
@@ -1194,6 +1197,7 @@ int32_t tsdbSttFileWriterOpen(const SSttFileWriterConfig *config, SSttFileWriter
 
   writer[0]->config[0] = config[0];
   writer[0]->ctx->opened = false;
+
   return 0;
 }
 

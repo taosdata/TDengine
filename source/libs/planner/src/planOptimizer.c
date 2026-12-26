@@ -11442,7 +11442,7 @@ static bool lastRowScanOptLastParaIsTag(const SScanLogicNode* pScan, SNode* pExp
 static bool hasSuitableCache(int8_t cacheLastMode, bool hasLastRow, bool hasLast) {
   switch (cacheLastMode) {
     case TSDB_CACHE_MODEL_NONE:
-      return false;
+      return true;
     case TSDB_CACHE_MODEL_LAST_ROW:
       return hasLastRow;
     case TSDB_CACHE_MODEL_LAST_VALUE:
@@ -11622,7 +11622,9 @@ static bool lastRowScanOptCheckFuncList(SLogicNode* pNode, int8_t cacheLastModel
 
 static bool lastRowScanOptCheckLastCache(SAggLogicNode* pAgg, SScanLogicNode* pScan) {
   if ((pAgg->hasLastRow == pAgg->hasLast && !pAgg->hasLastRow) || (!pAgg->hasLast && !pAgg->hasLastRow) ||
-      NULL != pAgg->pGroupKeys || NULL != pScan->node.pConditions ||
+      NULL != pAgg->pGroupKeys || NULL != pScan->node.pConditions || pScan->virtualStableScan ||
+      pScan->scanType == SCAN_TYPE_EXTERNAL || pdcInterpScanFromVirtualTable(pScan) ||
+      OPTIMIZE_FLAG_TEST_MASK(pScan->node.optimizedFlag, OPTIMIZE_FLAG_ELIMINATE_VSCAN) ||
       !hasSuitableCache(pScan->cacheLastMode, pAgg->hasLastRow, pAgg->hasLast) ||
       IS_TSWINDOW_SPECIFIED(pScan->scanRange) || scanContainsAlign(pScan)) {
     // TIME_ALIGN changes the last-row value (PREV fills a trailing NULL and
@@ -11788,6 +11790,7 @@ static int32_t lastRowScanBuildFuncTypes(SScanLogicNode* pScan, SColumnNode* pCo
 }
 # endif
 static int32_t lastRowScanOptimizeNode(SOptimizeContext* pCxt, SLogicNode* pLogicNode) {
+
   if (inStreamCalcClause(pCxt->pPlanCxt)) {
     // stream calc query does not support last/last_row optimization
     return TSDB_CODE_SUCCESS;
@@ -11888,7 +11891,7 @@ static bool splitCacheLastFuncOptMayBeOptimized(SLogicNode* pNode, void* pCtx) {
 
   SAggLogicNode*  pAgg = (SAggLogicNode*)pNode;
   SScanLogicNode* pScan = (SScanLogicNode*)nodesListGetNode(pNode->pChildren, 0);
-  if (!pAgg->concurrentLastScan ||
+  if (!pAgg->concurrentLastScan || pAgg->hasTimeLineFunc ||
       !lastRowScanOptCheckLastCache(pAgg, pScan)) {
     return false;
   }
@@ -11900,6 +11903,35 @@ static bool splitCacheLastFuncOptMayBeOptimized(SLogicNode* pNode, void* pCtx) {
 
   if (!hasOtherFunc) {
     return false;
+  }
+
+  // Repeat-scan functions (e.g. PERCENTILE) need both scan phases to reach the
+  // aggregate. The split places the other branch under an exchange, which drops
+  // the per-phase scan flag and makes every other aggregate count rows twice.
+  SNode* pAggFunc = NULL;
+  FOREACH(pAggFunc, pAgg->pAggFuncs) {
+    if (QUERY_NODE_FUNCTION == nodeType(pAggFunc) &&
+        fmIsRepeatScanFunc(((SFunctionNode*)pAggFunc)->funcId)) {
+      return false;
+    }
+  }
+
+  // A TSMA can answer the whole aggregate from precomputed rows. Splitting
+  // first would hide the original function list from the later Tsma rule.
+  // Mirror that rule's shape requirements so the split stays enabled when the
+  // TSMA cannot apply anyway.
+  if (pScan->pTsmas != NULL && pScan->pTsmas->size > 0 && pScan->scanType == SCAN_TYPE_TABLE &&
+      pScan->node.pConditions == NULL && NULL == pAgg->pGroupKeys && !scanContainsAlign(pScan)) {
+    bool tsmaUsable = true;
+    FOREACH(pAggFunc, pAgg->pAggFuncs) {
+      SFunctionNode* pFunction = (SFunctionNode*)pAggFunc;
+      if (!fmIsTSMASupportedFunc(pFunction->funcId) && !fmIsPseudoColumnFunc(pFunction->funcId) &&
+          !fmIsGroupKeyFunc(pFunction->funcId)) {
+        tsmaUsable = false;
+        break;
+      }
+    }
+    if (tsmaUsable) return false;
   }
 
   if (pAgg->hasGroup) {

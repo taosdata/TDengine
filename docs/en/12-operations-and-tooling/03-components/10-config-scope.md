@@ -101,13 +101,13 @@ This document compares the configuration parameters of taosd (server-side) and t
 | ssPageCacheSize | taosd | Number of shared storage page cache pages |
 | ssUploadDelaySec | taosd | How long a data file remains unchanged before being uploaded to shared storage |
 | **Cache Related** | | |
-| sLastCacheWriteBufferSize | taosd | Write-buffer (memtable) size per memtable for the RocksDB engine backing the last cache, in MB |
-| sLastCacheMaxWriteBufferNumber | taosd | Maximum number of memtables (write buffers) that can coexist in the RocksDB engine backing the last cache |
-| sLastCacheBackgroundThreads | taosd | Number of background threads used for flush and compaction by the RocksDB engine backing the last cache; each vnode owns its own thread pool of this size |
-| sLastCacheBloomFilterBits | taosd | Number of bloom-filter bits per key in the RocksDB engine backing the last cache, used to reduce unnecessary SST file reads on `last`/`last_row` point lookups; 0 disables it |
-| sLastCacheMaxOpenFiles | taosd | Maximum number of open file descriptors allowed by the RocksDB engine backing the last cache; -1 means unlimited |
-| sLastCacheCompressionType | taosd | Compression algorithm used by the RocksDB engine backing the last cache |
-| sLastCacheOptionsOverride | taosd | Overrides last-cache engine parameters using a raw RocksDB options string; lower priority than the dedicated parameters above, intended for advanced use |
+| sLastCacheWriteBufferSize | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheMaxWriteBufferNumber | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheBackgroundThreads | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheBloomFilterBits | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheMaxOpenFiles | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheCompressionType | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheOptionsOverride | taosd | Deprecated; retained only for compatibility and has no effect |
 | **Cluster Related** | | |
 | supportVnodes | taosd | Maximum number of vnodes supported by a dnode |
 | numOfCommitThreads | taosd | Maximum number of commit threads |

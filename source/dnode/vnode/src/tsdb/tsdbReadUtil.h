@@ -547,6 +547,7 @@ typedef struct SCacheRowsReader {
   char**                  transferBuf;  // todo remove it soon
   int32_t                 numOfCols;
   SArray*                 pCidList;
+  bool                    memMayHaveData;
   int32_t*                pSlotIds;
   int32_t                 type;
   int32_t                 tableIndex;  // currently returned result tables
@@ -555,6 +556,8 @@ typedef struct SCacheRowsReader {
   uint64_t*               uidList;
   SSHashObj*              pTableMap;
   SArray*                 pLDataIterArray;
+  STFileSet*              pSttIterFileSet;
+  uint64_t                sttIterSuid;
   struct SDataFileReader* pFileReader;
   STFileSet*              pCurFileSet;
   const TBrinBlkArray*    pBlkArray;

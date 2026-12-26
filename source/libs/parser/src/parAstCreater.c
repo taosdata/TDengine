@@ -4572,6 +4572,19 @@ _err:
   return NULL;
 }
 
+SNode* createRebuildLastCacheStmt(SAstCreateContext* pCxt, SToken* pDbName, int8_t source) {
+  CHECK_PARSER_STATUS(pCxt);
+  CHECK_NAME(checkDbName(pCxt, pDbName, false));
+  SRebuildLastCacheStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_REBUILD_LAST_CACHE_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  COPY_STRING_FORM_ID_TOKEN(pStmt->dbName, pDbName);
+  pStmt->source = source;
+  return (SNode*)pStmt;
+_err:
+  return NULL;
+}
+
 SNode* createTrimDbWalStmt(SAstCreateContext* pCxt, SToken* pDbName) {
   CHECK_PARSER_STATUS(pCxt);
   CHECK_NAME(checkDbName(pCxt, pDbName, false));
@@ -6304,6 +6317,28 @@ SNode* createShowStmtWithFull(SAstCreateContext* pCxt, ENodeType type) {
   pStmt->withFull = true;
   return (SNode*)pStmt;
 _err:
+  return NULL;
+}
+
+SNode* createShowRebuildsStmt(SAstCreateContext* pCxt, ENodeType type) {
+  CHECK_PARSER_STATUS(pCxt);
+  SShowCompactsStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(type, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  return (SNode*)pStmt;
+_err:
+  return NULL;
+}
+
+SNode* createShowRebuildDetailsStmt(SAstCreateContext* pCxt, SNode* pJobIdNode) {
+  CHECK_PARSER_STATUS(pCxt);
+  SShowCompactDetailsStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_SHOW_REBUILD_DETAILS_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  pStmt->pId = pJobIdNode;
+  return (SNode*)pStmt;
+_err:
+  nodesDestroyNode(pJobIdNode);
   return NULL;
 }
 

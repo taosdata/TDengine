@@ -1395,7 +1395,7 @@ static void vnodeTxnBulkDropChildren(SVnode *pVnode, tb_uid_t suid, int32_t maxC
 
   // Pass 2: pre-clear tsdb cache for the whole batch in one lruMutex acquisition.
   // STB schema is still available (STB is in PRE_DROP state, not yet physically deleted).
-  if (!TSDB_CACHE_NO(pVnode->config) && pVnode->pTsdb) {
+  if (pVnode->pTsdb) {
     int32_t rc = tsdbCacheDropSubTables(pVnode->pTsdb, pBatchUids, suid);
     if (rc != 0) {
       vWarn("vgId:%d, bulk-drop: tsdbCacheDropSubTables suid %" PRId64 " failed: %s", TD_VID(pVnode), suid,

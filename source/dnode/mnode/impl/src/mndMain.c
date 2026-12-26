@@ -47,6 +47,7 @@
 #include "mndRole.h"
 #include "mndRsma.h"
 #include "mndScan.h"
+#include "mndLastCache.h"
 #include "mndScanDetail.h"
 #include "mndSecurityPolicy.h"
 #include "mndShow.h"
@@ -193,6 +194,17 @@ static void mndPullupScans(SMnode *pMnode) {
   if (pReq != NULL) {
     SRpcMsg rpcMsg = {.msgType = TDMT_MND_SCAN_TIMER, .pCont = pReq, .contLen = contLen};
     // TODO check return value
+    if (tmsgPutToQueue(&pMnode->msgCb, WRITE_QUEUE, &rpcMsg) < 0) {
+      mError("failed to put into write-queue since %s, line:%d", terrstr(), __LINE__);
+    }
+  }
+}
+
+static void mndPullupLastCache(SMnode *pMnode) {
+  int32_t contLen = 0;
+  void   *pReq = mndBuildTimerMsg(&contLen);
+  if (pReq != NULL) {
+    SRpcMsg rpcMsg = {.msgType = TDMT_MND_LAST_CACHE_TIMER, .pCont = pReq, .contLen = contLen};
     if (tmsgPutToQueue(&pMnode->msgCb, WRITE_QUEUE, &rpcMsg) < 0) {
       mError("failed to put into write-queue since %s, line:%d", terrstr(), __LINE__);
     }
@@ -553,6 +565,7 @@ void mndDoTimerPullupTask(SMnode *pMnode, int64_t sec) {
   if (sec % tsScanPullupInterval == 0) {
     mndPullupScans(pMnode);
   }
+  mndPullupLastCache(pMnode);
 
   // User batch transaction HB timeout scan (every MND_TXN_PULLUP_INTERVAL_SEC s via write-queue pullup).
   // HB timeout is TSDB_TXN_HB_TIMEOUT s; worst-case detection latency is their sum.
@@ -909,6 +922,7 @@ static int32_t mndInitSteps(SMnode *pMnode) {
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-ext-source", mndInitExtSource, mndCleanupExtSource));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-compact", mndInitCompact, mndCleanupCompact));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-scan", mndInitScan, mndCleanupScan));
+  TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-last-cache", mndInitLastCache, mndCleanupLastCache));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-retention", mndInitRetention, mndCleanupRetention));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-compact-detail", mndInitCompactDetail, mndCleanupCompactDetail));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-snap-send", mndInitSnapSend, mndCleanupSnapSend));
@@ -1254,6 +1268,7 @@ _OVER:
       pMsg->msgType == TDMT_MND_SSMIGRATE_DB_TIMER || pMsg->msgType == TDMT_MND_ARB_HEARTBEAT_TIMER ||
       pMsg->msgType == TDMT_MND_ARB_CHECK_SYNC_TIMER || pMsg->msgType == TDMT_MND_CHECK_STREAM_TIMER ||
       pMsg->msgType == TDMT_MND_UPDATE_SSMIGRATE_PROGRESS_TIMER || pMsg->msgType == TDMT_MND_SCAN_TIMER ||
+      pMsg->msgType == TDMT_MND_LAST_CACHE_TIMER ||
       pMsg->msgType == TDMT_MND_QUERY_TRIM_TIMER || pMsg->msgType == TDMT_MND_AUTH_HB_TIMER ||
       pMsg->msgType == TDMT_MND_CLS_HB_TIMER || pMsg->msgType == TDMT_MND_CLS_APPLY) {
     mTrace("timer not process since mnode restored:%d stopped:%d, sync restored:%d role:%s ", pMnode->restored,

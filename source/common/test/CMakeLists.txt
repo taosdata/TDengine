@@ -162,6 +162,17 @@ add_test(
 )
 
 # keySyncTest.cpp - taosk cluster key fingerprint, confirmed marker, backup and key sync protocol
+add_executable(lastCacheMsgTest "lastCacheMsgTest.cpp")
+DEP_ext_gtest(lastCacheMsgTest)
+target_link_libraries(lastCacheMsgTest PRIVATE os util common)
+target_include_directories(
+    lastCacheMsgTest
+    PUBLIC "${TD_SOURCE_DIR}/include/common"
+    PUBLIC "${TD_SOURCE_DIR}/include/os"
+    PUBLIC "${TD_SOURCE_DIR}/include/util"
+)
+add_test(NAME lastCacheMsgTest COMMAND lastCacheMsgTest)
+
 add_executable(keySyncTest "keySyncTest.cpp")
 DEP_ext_gtest(keySyncTest)
 target_link_libraries(keySyncTest PRIVATE os util common)

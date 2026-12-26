@@ -237,6 +237,25 @@ IF(NOT TD_WINDOWS)
              PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../src/tsdb"
              PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
     )
+
+    ADD_EXECUTABLE(tsdbLastStoreTest tsdbLastStoreTest.cpp)
+    DEP_ext_gtest(tsdbLastStoreTest)
+    target_compile_definitions(tsdbLastStoreTest PRIVATE BUILD_TEST)
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(tsdbLastStoreTest PRIVATE -fpermissive -Wno-error)
+    endif()
+    TARGET_LINK_LIBRARIES(
+             tsdbLastStoreTest
+             PUBLIC os util common vnode
+    )
+    TARGET_INCLUDE_DIRECTORIES(
+             tsdbLastStoreTest
+             PUBLIC "${TD_SOURCE_DIR}/include/common"
+             PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../src/inc"
+             PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../src/tsdb"
+             PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+    )
+    add_test(NAME tsdbLastStoreTest COMMAND tsdbLastStoreTest)
 ENDIF()
 
 IF(NOT TD_WINDOWS)

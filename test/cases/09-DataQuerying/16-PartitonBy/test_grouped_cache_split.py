@@ -515,7 +515,7 @@ class TestGroupedCacheSplit:
         for mode in ("both", "last_value", "last_row", "none"):
             self.prepare(mode)
             try:
-                self.do_grouping(mode != "none")
+                self.do_grouping(True)
                 if mode == "both":
                     self.do_hint_control()
                     self.do_ungrouped_hint_control()

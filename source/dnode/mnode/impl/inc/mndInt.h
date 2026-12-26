@@ -258,6 +258,8 @@ typedef struct SMnode {
   int64_t        xnodeDrainRevision;
   int32_t        version;
   int32_t        encrypted;
+  TdThreadMutex  lastCacheBuildLock;
+  void          *lastCacheBuildJobs;
   int32_t        xnodeJobHighWater;
   // Rebuilt from applied Task rows, never from an uncommitted probe.
   int8_t         xnodeExecFormatSeen;

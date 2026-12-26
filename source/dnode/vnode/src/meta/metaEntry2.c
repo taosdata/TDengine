@@ -1944,7 +1944,7 @@ static int32_t metaHandleNormalTableCreate(SMeta *pMeta, const SMetaEntry *pEntr
     pMeta->pVnode->config.vndStats.numOfNTables++;
     pMeta->pVnode->config.vndStats.numOfNTimeSeries += pEntry->ntbEntry.schemaRow.nCols - 1;
 
-    if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+    if (pMeta->pVnode->pTsdb) {
       int32_t rc = tsdbCacheNewTable(pMeta->pVnode->pTsdb, pEntry->uid, -1, &pEntry->ntbEntry.schemaRow);
       if (rc < 0) {
         metaError("vgId:%d, failed to create table:%s since %s", TD_VID(pMeta->pVnode), pEntry->name, tstrerror(rc));
@@ -2037,7 +2037,7 @@ static int32_t metaHandleChildTableCreate(SMeta *pMeta, const SMetaEntry *pEntry
       pMeta->pVnode->config.vndStats.numOfTimeSeries += (nCols > 0 ? nCols - 1 : 0);
     }
 
-    if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+    if (pMeta->pVnode->pTsdb) {
       int32_t rc = tsdbCacheNewTable(pMeta->pVnode->pTsdb, pEntry->uid, pEntry->ctbEntry.suid, NULL);
       if (rc < 0) {
         metaError("vgId:%d, %s failed at %s:%d since %s", TD_VID(pMeta->pVnode), __func__, __FILE__, __LINE__,
@@ -2248,7 +2248,7 @@ static int32_t metaHandleNormalTableDrop(SMeta *pMeta, const SMetaEntry *pEntry)
   }
 #endif
 
-  if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+  if (pMeta->pVnode->pTsdb) {
     int32_t ret = tsdbCacheDropTable(pMeta->pVnode->pTsdb, pOldEntry->uid, 0, NULL);
     if (ret < 0) {
       metaErr(TD_VID(pMeta->pVnode), ret);
@@ -2372,7 +2372,7 @@ static int32_t metaHandleChildTableDrop(SMeta *pMeta, const SMetaEntry *pEntry, 
     pMeta->pVnode->config.vndStats.numOfTimeSeries -= nCols - 1;
   }
 
-  if (pSuper != NULL && !TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+  if (pSuper != NULL && pMeta->pVnode->pTsdb) {
     int32_t ret = tsdbCacheDropTable(pMeta->pVnode->pTsdb, pChild->uid, pSuper->uid, NULL);
     if (ret < 0) {
       metaErr(TD_VID(pMeta->pVnode), ret);
@@ -2460,7 +2460,7 @@ static int32_t metaHandleVirtualNormalTableDrop(SMeta *pMeta, const SMetaEntry *
   }
 #endif
 
-  if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+  if (pMeta->pVnode->pTsdb) {
     int32_t ret = tsdbCacheDropTable(pMeta->pVnode->pTsdb, pOldEntry->uid, 0, NULL);
     if (ret < 0) {
       metaErr(TD_VID(pMeta->pVnode), ret);
@@ -2760,7 +2760,7 @@ int32_t metaDropOrphanedEntry(SMeta *pMeta, tb_uid_t uid, const SMetaEntry *pOld
     }
 
     // Drop tsdb cache for this uid
-    if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+    if (pMeta->pVnode->pTsdb) {
       int32_t ret = tsdbCacheDropTable(pMeta->pVnode->pTsdb, uid, 0, NULL);
       if (ret < 0) {
         metaWarn("vgId:%d, metaDropOrphanedEntry: tsdbCacheDropTable failed for uid %" PRId64 " since %s", vgId, uid,
@@ -3136,7 +3136,7 @@ static int32_t metaHandleSuperTableUpdate(SMeta *pMeta, const SMetaEntry *pEntry
   int32_t deltaCol = nCols - onCols;
   bool    updStat = deltaCol != 0 && !TABLE_IS_VIRTUAL(pEntry->flags) && !vnodeIsTimeSeriesExcluded(pMeta->pVnode);
 
-  if (!TSDB_CACHE_NO(pMeta->pVnode->config)) {
+  {
     STsdb  *pTsdb = pMeta->pVnode->pTsdb;
     SArray *uids = NULL; /*taosArrayInit(8, sizeof(int64_t));
      if (uids == NULL) {
@@ -3274,8 +3274,7 @@ static int32_t metaHandleNormalTableUpdate(SMeta *pMeta, const SMetaEntry *pEntr
   }
 
   // do other stuff
-  if (!TSDB_CACHE_NO(pMeta->pVnode->config) &&
-      pEntry->ntbEntry.schemaRow.version != pOldEntry->ntbEntry.schemaRow.version) {
+  if (pEntry->ntbEntry.schemaRow.version != pOldEntry->ntbEntry.schemaRow.version) {
 #if 0
     {  // for add column
       int16_t cid = pSchema->pSchema[entry.ntbEntry.schemaRow.nCols - 1].colId;

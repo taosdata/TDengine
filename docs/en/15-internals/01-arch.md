@@ -294,11 +294,16 @@ Additionally, considering the characteristics of IoT data, users are usually mos
 
 ### last/last_row Cache
 
-Time-series applications frequently query the latest row (`last_row`) or the latest non-NULL value (`last`) of a table. TDengine provides an LRU cache for this data. The cache loads lazily: the first query for a table reads the required values from the memory pool and disk, stores them in the LRU cache, and returns them to the query module. Later inserts or deletes update an existing cache entry when necessary; writes to a table that is not cached do not force it into the cache.
+Time-series applications frequently query the latest row (`last_row`) or the latest non-NULL value (`last`) of a table. The current version no longer uses an in-memory LRU or RocksDB. Instead, each vnode maintains an append-only file at `<vnode>/tsdb/last/last.db`:
 
-Changing the cache configuration also updates its data. Enabling the cache causes values to load on the first query, while disabling it releases the allocated cache. A query against one subtable loads only that subtable; a query against a supertable may load all of its subtables.
+- Every commit appends the changed latest row of each subtable and the latest non-NULL value of each column, regardless of `CACHEMODEL`.
+- An in-memory open-addressing index maps keys to file offsets, and the read path locates and deserializes records through mmap.
+- Queries merge memtable and `last.db` results, with unflushed in-memory data taking precedence.
+- The file header carries a complete flag. When it is set, missing keys return an empty result. When it is not set (after an upgrade or before a rebuild finishes), missing keys are computed from raw data and returned without being written back.
 
-The database parameter `cachemodel` controls this behavior. Its default value, `none`, disables the cache. Other values are `last_row`, `last_value`, and `both`. Use `SHOW VGROUPS` and inspect the `cacheload` column to view cache memory usage in bytes.
+`CACHEMODEL`, `CACHESIZE`, and `CACHESHARDBITS` are retained only for compatibility and no longer control cache behavior. The `sLastCache*` parameters no longer take effect.
+
+After upgrading from an older version, run `REBUILD DATABASE db LAST CACHE` to generate a complete file: a legacy RocksDB cache is migrated read-only first with raw-data fill, otherwise raw data is used; use `SHOW REBUILDS` / `SHOW REBUILD` to monitor progress and `KILL REBUILD` to cancel. For details, see [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md) and [Data Caching](./07-cache.md).
 
 ### Persistent Storage
 

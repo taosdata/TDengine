@@ -40,11 +40,6 @@ find_package(PCRE2 QUIET)
     find_package(libuv REQUIRED)
     #endif()
 
-# Database/Storage
-if(${BUILD_CONTRIB} OR NOT ${TD_LINUX})
-    find_package(RocksDB REQUIRED)
-endif()
-
 # Testing
 if(${BUILD_TEST})
     find_package(GTest REQUIRED)
@@ -104,7 +99,6 @@ set(ext_xz_build_contrib FALSE)
 set(ext_ssl_build_contrib FALSE)
 set(ext_curl_build_contrib FALSE)
 set(ext_libuv_build_contrib FALSE)
-set(ext_rocksdb_build_contrib FALSE)
 set(ext_gtest_build_contrib FALSE)
 set(ext_geos_build_contrib FALSE)
 set(ext_pcre2_build_contrib FALSE)
@@ -227,22 +221,6 @@ macro(DEP_ext_libuv_LIB tgt)
     target_link_libraries(${tgt} PRIVATE libuv::uv_a)
     if(NOT ${TD_WINDOWS})
         target_link_libraries(${tgt} PUBLIC dl)
-    endif()
-endmacro()
-
-macro(DEP_ext_rocksdb tgt)
-    if(TARGET RocksDB::rocksdb)
-        target_link_libraries(${tgt} PUBLIC RocksDB::rocksdb)
-    endif()
-endmacro()
-
-macro(DEP_ext_rocksdb_INC tgt)
-    # Handled by target_link_libraries
-endmacro()
-
-macro(DEP_ext_rocksdb_LIB tgt)
-    if(TARGET RocksDB::rocksdb)
-        target_link_libraries(${tgt} PRIVATE RocksDB::rocksdb)
     endif()
 endmacro()
 

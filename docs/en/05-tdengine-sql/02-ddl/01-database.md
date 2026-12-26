@@ -85,41 +85,17 @@ The page size of a VNODE's metadata storage engine, in KB, default is 4 KB. Rang
 
 #### CACHEMODEL
 
-Indicates whether to cache the latest data of subtables in memory. Default is none.
+A compatibility parameter retained from earlier versions. It still accepts `none`, `last_row`, `last_value`, and `both`, but no longer controls an in-memory cache or how `last.db` is maintained.
 
-- none: Indicates no caching.
-- last_row: Indicates caching the latest row of data of subtables. This will significantly improve the performance of the LAST_ROW function.
-- last_value: Indicates caching the latest non-NULL value of each column of subtables. This will significantly improve the performance of the LAST function without special effects (WHERE, ORDER BY, GROUP BY, INTERVAL).
-- both: Indicates enabling caching of both the latest row and column.
-
-:::note
-Switching CacheModel values back and forth may cause inaccurate results for last/last_row queries, please operate with caution. It is recommended to keep it turned on.
-:::
+In the current version, every `vnode` appends the latest row of each subtable and the latest non-NULL value of each column to `<vnode>/tsdb/last/last.db` on commit, regardless of `CACHEMODEL`, to accelerate `LAST` / `LAST_ROW` queries. See [Read Cache](../04-data-query/09-cache-query.md).
 
 #### CACHESIZE
 
-The size of memory used for caching the latest data of subtables in each vnode. Default is 1, range is [1, 65536], in MB. When `CACHEMODEL` is not `none`, this value is split evenly between the in-memory LRU cache and the block cache of the persistent last-cache engine (backed by RocksDB) on each vnode — each gets `CACHESIZE / 2` — so total memory usage stays approximately `CACHESIZE` instead of doubling.
+A compatibility parameter retained from earlier versions. Default is 1, range is [1, 65536], in MB. It no longer allocates an in-memory LRU cache or a RocksDB block cache.
 
 #### CACHESHARDBITS
 
-The number of shard bits for the last-value LRU cache, which controls the internal lock granularity for concurrent cache access. Default is -1 (auto-calculated), range is [-1, 19].
-
-- The actual number of shards equals `2^CACHESHARDBITS`. For example, CACHESHARDBITS=3 means 8 shards, CACHESHARDBITS=6 means 64 shards.
-- When set to -1, the system automatically calculates the shard bits based on CACHESIZE using the following rules:
-  - Each shard is at least 512 KB, so the theoretical maximum number of shards = `CACHESIZE / 512KB`.
-  - The shard bits equal `floor(log₂(theoretical maximum shards))`, with an upper limit of 6 (i.e., at most 64 shards).
-  - When CACHESIZE < 512 KB, the shard bits is 0, resulting in a single shard.
-  - Auto-calculation examples:
-
-  | CACHESIZE | Theoretical max shards | Shard bits | Actual shards |
-  |-----------|------------------------|------------|---------------|
-  | 1 MB      | 2                      | 1          | 2             |
-  | 4 MB      | 8                      | 3          | 8             |
-  | 32 MB     | 64                     | 6          | 64            |
-  | 256 MB    | 512                    | 6 (capped) | 64            |
-
-- More shards reduce lock contention during concurrent cache writes, which is suitable for high-concurrency scenarios. However, too many shards may increase memory management overhead.
-- **Warning:** Modifying CACHESHARDBITS immediately invalidates all last-value cache entries in all vnodes of the database. The cached data will be reloaded from disk on subsequent queries, which may temporarily increase query latency.
+A compatibility parameter retained from earlier versions. Default is -1, range is [-1, 19]. It no longer affects `last.db` or query behavior, and modifying it does not invalidate existing cached data.
 
 #### COMP
 
@@ -382,45 +358,15 @@ ALTER DATABASE db_name REPLICA 3 PARALLEL 2;
 ALTER DATABASE db_name CACHESHARDBITS value;
 ```
 
-- `value` range is [-1, 19]. -1 means the system automatically calculates the shard bits based on CACHESIZE.
-- The actual number of shards equals `2^value`. For example, value=3 corresponds to 8 shards, and value=6 corresponds to 64 shards.
-- The change takes effect immediately, but **invalidates all last-value LRU cache entries** in every vnode of the database. Cached data will be reloaded from disk on subsequent queries, which may temporarily increase query latency.
+`value` range is [-1, 19]. The parameter is retained only for compatibility and no longer affects `last.db` or query behavior.
 
 ### Modify CACHESIZE
 
-The command to modify database parameters is simple, but the difficulty lies in determining whether a modification is needed and how to modify it. This section describes how to judge whether the cachesize is sufficient.
-
-1. How to view `CACHESIZE`?
-
-   ```sql
-   SELECT *
-   FROM INFORMATION_SCHEMA.INS_DATABASES;
-   ```
-
-   This displays the configured `CACHESIZE` value in MB.
-
-2. How to view `cacheload`?
-
-   ```sql
-   SHOW db_name.VGROUPS;
-   ```
-
-   This displays `cacheload` in bytes.
-
-3. Determine if `CACHESIZE` is sufficient.
-
-If cacheload is very close to cachesize, then cachesize may be too small. If cacheload is significantly less than cachesize, then cachesize is sufficient. You can decide whether to modify cachesize based on this principle. The specific modification value can be determined based on the available system memory, whether to double it or increase it several times.
-
-`ALTER DATABASE ... CACHESIZE ...` takes effect immediately, without restarting the `dnode` or reopening the `vnode`: both the in-memory LRU cache capacity and the block-cache capacity of the persistent last-cache engine (RocksDB) are resized in place, each to half of the new `CACHESIZE`. You can confirm the new capacity took effect per `vgroup` immediately via the `block_cache_capacity` column of the [`INS_LAST_CACHE_STATS`](../09-system-info/01-meta.md#ins_last_cache_stats) system table (`block_cache_capacity` will be approximately half of the new `CACHESIZE`), for example:
-
 ```sql
-SELECT
-  vgroup_id,
-  block_cache_capacity,
-  block_cache_usage
-FROM INFORMATION_SCHEMA.INS_LAST_CACHE_STATS
-WHERE db_name = 'db_name';
+ALTER DATABASE db_name CACHESIZE value;
 ```
+
+`value` range is [1, 65536], in MB. The parameter is retained only for compatibility and no longer allocates an in-memory cache. `last.db` maintenance and queries are not affected.
 
 :::note
 Other parameters are not supported for modification in version 3.0.0.0
@@ -454,6 +400,25 @@ WHERE NAME = 'db_name' \G;
 Lists the configuration parameters of the specified database, displaying one parameter per line.
 
 ## Database Operations
+
+### Rebuild Last Cache
+
+```sql
+REBUILD DATABASE db_name LAST CACHE;
+```
+
+Generates a complete `last.db` for every vnode in the database, typically after upgrading from an older version. If the legacy `cache.rdb` exists, it is migrated read-only first and missing entries are filled from raw data; otherwise all entries are computed from raw data.
+
+The rebuild runs asynchronously. Use `SHOW REBUILDS` and `SHOW REBUILD <job_id>` to monitor progress, and `KILL REBUILD <job_id>` to cancel. Running a rebuild requires the database-level `PRIV_DB_COMPACT` privilege, and viewing jobs requires `PRIV_SHOW_COMPACTS`. Jobs are kept in mnode memory only, are removed automatically once they finish (done/failed/cancelled), and are lost when mnode restarts. Cancellation or failure deletes the temporary file and keeps the original `last.db`; a cancelled job does not resume and starts over when rerun. The legacy `cache.rdb` directory is opened read-only and is never modified or deleted.
+
+```sql
+REBUILD DATABASE power LAST CACHE;
+SHOW REBUILDS;
+SHOW REBUILD 1;
+KILL REBUILD 1;
+```
+
+For details, see [Read Cache](../04-data-query/09-cache-query.md) and [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds).
 
 ### Delete Expired Data
 

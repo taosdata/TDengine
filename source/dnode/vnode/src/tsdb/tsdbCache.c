@@ -15,15 +15,28 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#define ALLOW_FORBID_FUNC
+
 #include "functionMgt.h"
 #include "tsdb.h"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#ifdef USE_ROCKSDB
+#include <rocksdb/c.h>
+#endif
+
 #include "tsdbDataFileRW.h"
+#include "tsdbFS2.h"
 #include "tsdbIter.h"
 #include "tsdbReadUtil.h"
 #include "tss.h"
 #include "vnd.h"
 
-#define ROCKS_BATCH_SIZE (4096)
 
 void tsdbLRUCacheRelease(SLRUCache *cache, LRUHandle *handle, bool eraseIfLastRef) {
   if (!taosLRUCacheRelease(cache, handle, eraseIfLastRef)) {
@@ -113,7 +126,10 @@ static void tsdbClosePgCache(STsdb *pTsdb) {
 
 #endif  // USE_SHARED_STORAGE
 
-#define ROCKS_KEY_LEN (sizeof(tb_uid_t) + sizeof(int16_t) + sizeof(int8_t))
+#define IS_LAST_ROW_KEY(k) (((k).lflag & LFLAG_LAST) == LFLAG_LAST_ROW)
+#define IS_LAST_KEY(k)     (((k).lflag & LFLAG_LAST) == LFLAG_LAST)
+
+#define LAST_KEY_LEN (sizeof(tb_uid_t) + sizeof(int16_t) + sizeof(int8_t))
 
 enum {
   LFLAG_LAST_ROW = 0,
@@ -126,597 +142,58 @@ typedef struct {
   int8_t   lflag;
 } SLastKey;
 
-#define IS_LAST_ROW_KEY(k) (((k).lflag & LFLAG_LAST) == LFLAG_LAST_ROW)
-#define IS_LAST_KEY(k)     (((k).lflag & LFLAG_LAST) == LFLAG_LAST)
+static int32_t tsdbCacheReallocSLastCol(SLastCol *pCol, size_t *pCharge);
+static void    tsdbLastStoreMarkDirty(STsdb *pTsdb, const SLastKey *pKey, uint8_t op, const SLastCol *pCol);
+static int32_t tsdbLastStoreOpen(STsdb *pTsdb);
+static void    tsdbLastStoreCleanupTemp(const char *lastPath);
+static void    tsdbLastStoreClose(STsdb *pTsdb);
+static int32_t tsdbLastStoreCommit(STsdb *pTsdb);
+static void    tsdbLastStoreReset(STsdb *pTsdb);
+static int32_t tsdbLastStoreLoadToCache(STsdb *pTsdb);
 
-static void tsdbGetRocksPath(STsdb *pTsdb, char *path) {
+/* The last cache used to persist to a per-vnode RocksDB at <tsdb>/cache.rdb. That engine is
+ * gone; an old directory left behind is no longer read or written. Warn once and leave it
+ * untouched -- cleaning up user disk data is the operator's call. */
+static void tsdbWarnLegacyRocksCache(STsdb *pTsdb) {
+  char    path[TSDB_PATH_LEN] = {0};
   SVnode *pVnode = pTsdb->pVnode;
   vnodeGetPrimaryPath(pVnode, false, path, TSDB_PATH_LEN);
 
   int32_t offset = strlen(path);
   snprintf(path + offset, TSDB_PATH_LEN - offset - 1, "%s%s%scache.rdb", TD_DIRSEP, pTsdb->name, TD_DIRSEP);
-}
-
-static const char *myCmpName(void *state) {
-  (void)state;
-  return "myCmp";
-}
-
-static void myCmpDestroy(void *state) { (void)state; }
-
-static int myCmp(void *state, const char *a, size_t alen, const char *b, size_t blen) {
-  (void)state;
-  (void)alen;
-  (void)blen;
-  SLastKey *lhs = (SLastKey *)a;
-  SLastKey *rhs = (SLastKey *)b;
-
-  if (lhs->uid < rhs->uid) {
-    return -1;
-  } else if (lhs->uid > rhs->uid) {
-    return 1;
-  }
-
-  if (lhs->cid < rhs->cid) {
-    return -1;
-  } else if (lhs->cid > rhs->cid) {
-    return 1;
-  }
-
-  if ((lhs->lflag & LFLAG_LAST) < (rhs->lflag & LFLAG_LAST)) {
-    return -1;
-  } else if ((lhs->lflag & LFLAG_LAST) > (rhs->lflag & LFLAG_LAST)) {
-    return 1;
-  }
-
-  return 0;
-}
-
-
-static int32_t tsdbLastCacheCompressionFromStr(const char *str) {
-  if (str == NULL || strcasecmp(str, "none") == 0) return rocksdb_no_compression;
-  if (strcasecmp(str, "snappy") == 0) return rocksdb_snappy_compression;
-  if (strcasecmp(str, "lz4") == 0) return rocksdb_lz4_compression;
-  if (strcasecmp(str, "zstd") == 0) return rocksdb_zstd_compression;
-  tsdbWarn("last cache rocksdb: unknown sLastCacheCompressionType '%s', falling back to no compression", str);
-  return rocksdb_no_compression;
-}
-
-static void tsdbLastCacheWarnOverrideOverlap(const char *overrideStr) {
-  static const char *knownKeys[] = {
-      "write_buffer_size",   "max_write_buffer_number", "max_background_jobs",
-      "max_background_flushes", "max_background_compactions", "filter_policy",
-      "max_open_files",      "compression",             "block_cache",
-  };
-  // options string is ';'-separated "key=value" pairs; match whole keys only so that keys which
-  // merely contain a known key as a substring (e.g. "max_write_buffer_size_to_maintain") don't
-  // trigger a false-positive overlap warning.
-  const char *seg = overrideStr;
-  while (seg != NULL && *seg != '\0') {
-    while (*seg == ' ' || *seg == ';') seg++;
-    if (*seg == '\0') break;
-
-    const char *segEnd = strchr(seg, ';');
-    const char *eq = strchr(seg, '=');
-    if (eq != NULL && (segEnd == NULL || eq < segEnd)) {
-      size_t keyLen = (size_t)(eq - seg);
-      for (size_t i = 0; i < sizeof(knownKeys) / sizeof(knownKeys[0]); ++i) {
-        if (strlen(knownKeys[i]) == keyLen && strncmp(seg, knownKeys[i], keyLen) == 0) {
-          tsdbWarn("last cache rocksdb: sLastCacheOptionsOverride contains key '%s' which overlaps with an explicit "
-                   "sLastCacheXxx parameter; the explicit parameter takes precedence",
-                   knownKeys[i]);
-        }
-      }
-    }
-    seg = segEnd;
+  if (taosDirExist(path)) {
+    tsdbWarn("vgId:%d, legacy last cache RocksDB directory %s is ignored; remove it to reclaim disk space",
+             TD_VID(pTsdb->pVnode), path);
   }
 }
 
-// CACHESIZE is split evenly between the in-memory LRU last-cache and the RocksDB last-cache
-// engine's block cache, so total last-cache memory usage stays ~CACHESIZE instead of doubling
-// (a user upgrading from a version where CACHESIZE only sized the LRU cache would otherwise see
-// last-cache memory usage silently double and risk OOM).
-static size_t tsdbLastCacheHalfCapacityFromMB(int32_t cacheLastSizeMB) {
-  return ((size_t)cacheLastSizeMB * 1024 * 1024) / 2;
+static int32_t tsdbOpenLastCacheCtx(STsdb *pTsdb) {
+  pTsdb->lastCacheCtx.sver = -1;
+  pTsdb->lastCacheCtx.suid = -1;
+  pTsdb->lastCacheCtx.uid = -1;
+  pTsdb->lastCacheCtx.pTSchema = NULL;
+  pTsdb->lastCacheCtx.ctxArray = taosArrayInit(16, sizeof(SLastUpdateCtx));
+  if (!pTsdb->lastCacheCtx.ctxArray) {
+    TAOS_RETURN(terrno);
+  }
+
+  tsdbWarnLegacyRocksCache(pTsdb);
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
-static int32_t tsdbOpenRocksCache(STsdb *pTsdb) {
-  int32_t code = 0, lino = 0;
-#ifdef USE_ROCKSDB
-  rocksdb_comparator_t *cmp = rocksdb_comparator_create(NULL, myCmpDestroy, myCmp, myCmpName);
-  if (NULL == cmp) {
-    TAOS_RETURN(TSDB_CODE_OUT_OF_MEMORY);
-  }
-
-  rocksdb_block_based_table_options_t *tableoptions = rocksdb_block_based_options_create();
-  pTsdb->rCache.tableoptions = tableoptions;
-
-  rocksdb_options_t *options = rocksdb_options_create();
-  if (NULL == options) {
-    TAOS_CHECK_GOTO(TSDB_CODE_OUT_OF_MEMORY, &lino, _err);
-  }
-
-  rocksdb_options_set_create_if_missing(options, 1);
-  rocksdb_options_set_comparator(options, cmp);
-  rocksdb_options_set_block_based_table_factory(options, tableoptions);
-  rocksdb_options_set_info_log_level(options, 2);  // WARN_LEVEL
-  // rocksdb_options_set_inplace_update_support(options, 1);
-  // rocksdb_options_set_allow_concurrent_memtable_write(options, 0);
-
-  if (tsLastCacheOptionsOverride[0] != '\0') {
-    tsdbLastCacheWarnOverrideOverlap(tsLastCacheOptionsOverride);
-
-    char *ovrErr = NULL;
-    rocksdb_get_options_from_string(options, tsLastCacheOptionsOverride, options, &ovrErr);
-    if (ovrErr != NULL) {
-      tsdbError("vgId:%d, %s failed to parse sLastCacheOptionsOverride '%s' since %s", TD_VID(pTsdb->pVnode),
-                __func__, tsLastCacheOptionsOverride, ovrErr);
-      rocksdb_free(ovrErr);
-      TAOS_CHECK_GOTO(TSDB_CODE_INVALID_CFG, &lino, _err2);
-    }
-  }
-
-  pTsdb->rCache.pEnv = rocksdb_create_default_env();
-  if (pTsdb->rCache.pEnv == NULL) {
-    TAOS_CHECK_GOTO(TSDB_CODE_OUT_OF_MEMORY, &lino, _err2);
-  }
-  rocksdb_env_set_background_threads(pTsdb->rCache.pEnv, tsLastCacheBackgroundThreads);
-  rocksdb_env_set_low_priority_background_threads(pTsdb->rCache.pEnv, tsLastCacheBackgroundThreads);
-
-  size_t vndCacheLastSize = tsdbLastCacheHalfCapacityFromMB(pTsdb->pVnode->config.cacheLastSize);
-  if (vndCacheLastSize > 0) {
-    pTsdb->rCache.blockcache = rocksdb_cache_create_lru(vndCacheLastSize);
-    rocksdb_block_based_options_set_block_cache(tableoptions, pTsdb->rCache.blockcache);
-  }
-  rocksdb_options_set_write_buffer_size(options, (size_t)tsLastCacheWriteBufferSize * 1024 * 1024);
-  rocksdb_options_set_max_write_buffer_number(options, tsLastCacheMaxWriteBufferNumber);
-  rocksdb_options_set_env(options, pTsdb->rCache.pEnv);
-  rocksdb_options_set_max_background_jobs(options, tsLastCacheBackgroundThreads);
-  if (tsLastCacheBloomFilterBits > 0) {
-    pTsdb->rCache.filterpolicy = rocksdb_filterpolicy_create_bloom(tsLastCacheBloomFilterBits);
-    if (pTsdb->rCache.filterpolicy == NULL) {
-      TAOS_CHECK_GOTO(TSDB_CODE_OUT_OF_MEMORY, &lino, _err2);
-    }
-    rocksdb_block_based_options_set_filter_policy(tableoptions, pTsdb->rCache.filterpolicy);
-  }
-  rocksdb_options_set_max_open_files(options, tsLastCacheMaxOpenFiles);
-  rocksdb_options_set_compression(options, tsdbLastCacheCompressionFromStr(tsLastCacheCompressionType));
-  rocksdb_options_set_block_based_table_factory(options, tableoptions);
-
-  rocksdb_writeoptions_t *writeoptions = rocksdb_writeoptions_create();
-  if (NULL == writeoptions) {
-    TAOS_CHECK_GOTO(TSDB_CODE_OUT_OF_MEMORY, &lino, _err2);
-  }
-  rocksdb_writeoptions_disable_WAL(writeoptions, 1);
-
-  rocksdb_readoptions_t *readoptions = rocksdb_readoptions_create();
-  if (NULL == readoptions) {
-    TAOS_CHECK_GOTO(TSDB_CODE_OUT_OF_MEMORY, &lino, _err3);
-  }
-
-  char *err = NULL;
-  char  cachePath[TSDB_PATH_LEN] = {0};
-  tsdbGetRocksPath(pTsdb, cachePath);
-
-  rocksdb_t *db = rocksdb_open(options, cachePath, &err);
-  if (NULL == db) {
-    tsdbError("vgId:%d, %s failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__, err);
-    rocksdb_free(err);
-
-    TAOS_CHECK_GOTO(TSDB_CODE_OUT_OF_MEMORY, &lino, _err4);
-  }
-
-  rocksdb_flushoptions_t *flushoptions = rocksdb_flushoptions_create();
-  if (NULL == flushoptions) {
-    TAOS_CHECK_GOTO(TSDB_CODE_OUT_OF_MEMORY, &lino, _err5);
-  }
-
-  rocksdb_writebatch_t *writebatch = rocksdb_writebatch_create();
-
-  TAOS_CHECK_GOTO(taosThreadMutexInit(&pTsdb->rCache.writeBatchMutex, NULL), &lino, _err6);
-
-  pTsdb->rCache.writebatch = writebatch;
-  pTsdb->rCache.my_comparator = cmp;
-  pTsdb->rCache.options = options;
-  pTsdb->rCache.writeoptions = writeoptions;
-  pTsdb->rCache.readoptions = readoptions;
-  pTsdb->rCache.flushoptions = flushoptions;
-  pTsdb->rCache.db = db;
-  pTsdb->rCache.sver = -1;
-  pTsdb->rCache.suid = -1;
-  pTsdb->rCache.uid = -1;
-  pTsdb->rCache.pTSchema = NULL;
-  pTsdb->rCache.ctxArray = taosArrayInit(16, sizeof(SLastUpdateCtx));
-  if (!pTsdb->rCache.ctxArray) {
-    TAOS_CHECK_GOTO(terrno, &lino, _err7);
-  }
-
-  TAOS_RETURN(code);
-
-_err7:
-  (void)taosThreadMutexDestroy(&pTsdb->rCache.writeBatchMutex);
-_err6:
-  rocksdb_writebatch_destroy(writebatch);
-_err5:
-  rocksdb_close(db);
-_err4:
-  rocksdb_readoptions_destroy(readoptions);
-_err3:
-  rocksdb_writeoptions_destroy(writeoptions);
-_err2:
-  // filterpolicy ownership was transferred to tableoptions via
-  // rocksdb_block_based_options_set_filter_policy(); it is destroyed below when
-  // tableoptions is destroyed, so it must not be destroyed separately here.
-  pTsdb->rCache.filterpolicy = NULL;
-  if (pTsdb->rCache.blockcache != NULL) {
-    rocksdb_cache_destroy(pTsdb->rCache.blockcache);
-    pTsdb->rCache.blockcache = NULL;
-  }
-  if (pTsdb->rCache.pEnv != NULL) {
-    rocksdb_env_destroy(pTsdb->rCache.pEnv);
-    pTsdb->rCache.pEnv = NULL;
-  }
-  rocksdb_options_destroy(options);
-  rocksdb_block_based_options_destroy(tableoptions);
-_err:
-  rocksdb_comparator_destroy(cmp);
-#endif
-  TAOS_RETURN(code);
-}
-
-static void tsdbCloseRocksCache(STsdb *pTsdb) {
-#ifdef USE_ROCKSDB
-  rocksdb_close(pTsdb->rCache.db);
-  (void)taosThreadMutexDestroy(&pTsdb->rCache.writeBatchMutex);
-  rocksdb_flushoptions_destroy(pTsdb->rCache.flushoptions);
-  rocksdb_writebatch_destroy(pTsdb->rCache.writebatch);
-  rocksdb_readoptions_destroy(pTsdb->rCache.readoptions);
-  rocksdb_writeoptions_destroy(pTsdb->rCache.writeoptions);
-  rocksdb_options_destroy(pTsdb->rCache.options);
-  rocksdb_block_based_options_destroy(pTsdb->rCache.tableoptions);
-  if (pTsdb->rCache.blockcache != NULL) {
-    rocksdb_cache_destroy(pTsdb->rCache.blockcache);
-    pTsdb->rCache.blockcache = NULL;
-  }
-  if (pTsdb->rCache.pEnv != NULL) {
-    rocksdb_env_destroy(pTsdb->rCache.pEnv);
-    pTsdb->rCache.pEnv = NULL;
-  }
-  // filterpolicy ownership was transferred to tableoptions via
-  // rocksdb_block_based_options_set_filter_policy() in tsdbOpenRocksCache(); it was
-  // already destroyed above by rocksdb_block_based_options_destroy(), so destroying it
-  // again here would be a double free.
-  pTsdb->rCache.filterpolicy = NULL;
-  rocksdb_comparator_destroy(pTsdb->rCache.my_comparator);
-  taosMemoryFree(pTsdb->rCache.pTSchema);
-  taosArrayDestroy(pTsdb->rCache.ctxArray);
-#endif
+static void tsdbCloseLastCacheCtx(STsdb *pTsdb) {
+  taosMemoryFree(pTsdb->lastCacheCtx.pTSchema);
+  taosArrayDestroy(pTsdb->lastCacheCtx.ctxArray);
 }
 
 int32_t tsdbGetLastCacheStats(STsdb *pTsdb, SLastCacheStats *pStats) {
-#ifdef USE_ROCKSDB
-  if (pTsdb == NULL || pStats == NULL || pTsdb->rCache.db == NULL) {
+  if (pTsdb == NULL || pStats == NULL) {
     TAOS_RETURN(TSDB_CODE_INVALID_PARA);
   }
 
   memset(pStats, 0, sizeof(SLastCacheStats));
 
-  rocksdb_t *db = pTsdb->rCache.db;
-  uint64_t   val = 0;
-
-  if (0 == rocksdb_property_int(db, "rocksdb.block-cache-capacity", &val)) pStats->blockCacheCapacity = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.block-cache-usage", &val)) pStats->blockCacheUsage = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.block-cache-pinned-usage", &val))
-    pStats->blockCachePinnedUsage = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.estimate-table-readers-mem", &val))
-    pStats->estimateTableReadersMem = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.cur-size-active-mem-table", &val))
-    pStats->curSizeActiveMemTable = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.cur-size-all-mem-tables", &val))
-    pStats->curSizeAllMemTables = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.num-immutable-mem-table", &val))
-    pStats->numImmutableMemTable = (int32_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.mem-table-flush-pending", &val))
-    pStats->memTableFlushPending = (val != 0);
-  if (0 == rocksdb_property_int(db, "rocksdb.num-running-flushes", &val))
-    pStats->numRunningFlushes = (int32_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.compaction-pending", &val)) pStats->compactionPending = (val != 0);
-  if (0 == rocksdb_property_int(db, "rocksdb.num-running-compactions", &val))
-    pStats->numRunningCompactions = (int32_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.estimate-pending-compaction-bytes", &val))
-    pStats->estimatePendingCompactionBytes = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.is-write-stopped", &val)) pStats->isWriteStopped = (val != 0);
-  if (0 == rocksdb_property_int(db, "rocksdb.actual-delayed-write-rate", &val))
-    pStats->actualDelayedWriteRate = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.num-files-at-level0", &val))
-    pStats->numFilesAtLevel0 = (int32_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.total-sst-files-size", &val))
-    pStats->totalSstFilesSize = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.estimate-num-keys", &val)) pStats->estimateNumKeys = (int64_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.num-live-versions", &val)) pStats->numLiveVersions = (int32_t)val;
-  if (0 == rocksdb_property_int(db, "rocksdb.background-errors", &val)) pStats->backgroundErrors = (int32_t)val;
-
   TAOS_RETURN(TSDB_CODE_SUCCESS);
-#else
-  TAOS_RETURN(TSDB_CODE_INVALID_PARA);
-#endif
-}
-
-static void rocksMayWrite(STsdb *pTsdb, bool force) {
-#ifdef USE_ROCKSDB
-  rocksdb_writebatch_t *wb = pTsdb->rCache.writebatch;
-
-  int count = rocksdb_writebatch_count(wb);
-  if ((force && count > 0) || count >= ROCKS_BATCH_SIZE) {
-    char *err = NULL;
-
-    rocksdb_write(pTsdb->rCache.db, pTsdb->rCache.writeoptions, wb, &err);
-    if (NULL != err) {
-      tsdbError("vgId:%d, %s failed at line %d, count: %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__, count,
-                err);
-      rocksdb_free(err);
-    }
-
-    rocksdb_writebatch_clear(wb);
-  }
-#endif
-}
-
-typedef struct {
-  TSKEY  ts;
-  int8_t dirty;
-  struct {
-    int16_t cid;
-    int8_t  type;
-    int8_t  flag;
-    union {
-      int64_t val;
-      struct {
-        uint32_t nData;
-        uint8_t *pData;
-      };
-    } value;
-  } colVal;
-} SLastColV0;
-
-// Returns the number of bytes consumed, or -1 when the value is malformed (too short for the
-// fixed header or the declared variable-length payload).
-static int64_t tsdbCacheDeserializeV0(char const *value, size_t size, SLastCol *pLastCol) {
-  if (size < sizeof(SLastColV0)) {
-    return -1;
-  }
-  SLastColV0 *pLastColV0 = (SLastColV0 *)value;
-
-  pLastCol->rowKey.ts = pLastColV0->ts;
-  pLastCol->rowKey.numOfPKs = 0;
-  pLastCol->dirty = pLastColV0->dirty;
-  pLastCol->colVal.cid = pLastColV0->colVal.cid;
-  pLastCol->colVal.flag = pLastColV0->colVal.flag;
-  pLastCol->colVal.value.type = pLastColV0->colVal.type;
-
-  pLastCol->cacheStatus = TSDB_LAST_CACHE_VALID;
-
-  if (IS_VAR_DATA_TYPE(pLastCol->colVal.value.type)) {
-    pLastCol->colVal.value.nData = pLastColV0->colVal.value.nData;
-    pLastCol->colVal.value.pData = NULL;
-    if (pLastCol->colVal.value.nData > 0) {
-      pLastCol->colVal.value.pData = (uint8_t *)(&pLastColV0[1]);
-    }
-    if ((uint64_t)pLastColV0->colVal.value.nData > size - sizeof(SLastColV0)) return -1;
-    return (int64_t)sizeof(SLastColV0) + (int64_t)pLastColV0->colVal.value.nData;
-  } else if (pLastCol->colVal.value.type == TSDB_DATA_TYPE_DECIMAL) {
-    pLastCol->colVal.value.nData = pLastColV0->colVal.value.nData;
-    if ((uint64_t)pLastColV0->colVal.value.nData > size - sizeof(SLastColV0)) return -1;
-    pLastCol->colVal.value.pData = (uint8_t *)(&pLastColV0[1]);
-    return (int64_t)sizeof(SLastColV0) + (int64_t)pLastColV0->colVal.value.nData;
-  } else {
-    pLastCol->colVal.value.val = pLastColV0->colVal.value.val;
-    return sizeof(SLastColV0);
-  }
-}
-
-int32_t tsdbCacheDeserialize(char const *value, size_t size, SLastCol **ppLastCol) {
-  if (!value) {
-    return TSDB_CODE_INVALID_PARA;
-  }
-
-  SLastCol *pLastCol = taosMemoryCalloc(1, sizeof(SLastCol));
-  if (NULL == pLastCol) {
-    return terrno;
-  }
-
-  int64_t offset = tsdbCacheDeserializeV0(value, size, pLastCol);
-  if (offset < 0) {
-    taosMemoryFreeClear(pLastCol);
-    TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
-  }
-  if ((uint64_t)offset == size) {
-    // version 0
-    *ppLastCol = pLastCol;
-
-    TAOS_RETURN(TSDB_CODE_SUCCESS);
-  } else if ((uint64_t)offset > size) {
-    taosMemoryFreeClear(pLastCol);
-
-    TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
-  }
-
-  // version - validate before read
-  if (offset + sizeof(int8_t) > size) {
-    taosMemoryFreeClear(pLastCol);
-    TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
-  }
-  int8_t version = *(int8_t *)(value + offset);
-  offset += sizeof(int8_t);
-
-  // numOfPKs - validate before read
-  if (offset + sizeof(uint8_t) > size) {
-    taosMemoryFreeClear(pLastCol);
-    TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
-  }
-  pLastCol->rowKey.numOfPKs = *(uint8_t *)(value + offset);
-  offset += sizeof(uint8_t);
-
-  if (pLastCol->rowKey.numOfPKs > TD_MAX_PK_COLS) {
-    taosMemoryFreeClear(pLastCol);
-    TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
-  }
-
-  // pks
-  for (int32_t i = 0; i < pLastCol->rowKey.numOfPKs; i++) {
-    // validate before reading SValue
-    if (offset + sizeof(SValue) > size) {
-      taosMemoryFreeClear(pLastCol);
-      TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
-    }
-    pLastCol->rowKey.pks[i] = *(SValue *)(value + offset);
-    offset += sizeof(SValue);
-
-    if (IS_VAR_DATA_TYPE(pLastCol->rowKey.pks[i].type)) {
-      pLastCol->rowKey.pks[i].pData = NULL;
-      if (pLastCol->rowKey.pks[i].nData > 0) {
-        // validate before reading variable-length payload
-        if (offset + pLastCol->rowKey.pks[i].nData > size) {
-          taosMemoryFreeClear(pLastCol);
-          TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
-        }
-        pLastCol->rowKey.pks[i].pData = (uint8_t *)value + offset;
-        offset += pLastCol->rowKey.pks[i].nData;
-      }
-    }
-  }
-
-  if (version >= LAST_COL_VERSION_2) {
-    // validate before reading cacheStatus
-    if (offset + sizeof(uint8_t) > size) {
-      taosMemoryFreeClear(pLastCol);
-      TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
-    }
-    pLastCol->cacheStatus = *(uint8_t *)(value + offset);
-    offset += sizeof(uint8_t);
-  }
-
-  // Final validation
-  if (offset > size) {
-    taosMemoryFreeClear(pLastCol);
-    TAOS_RETURN(TSDB_CODE_INVALID_DATA_FMT);
-  }
-
-  *ppLastCol = pLastCol;
-
-  TAOS_RETURN(TSDB_CODE_SUCCESS);
-}
-
-/*
-typedef struct {
-  SLastColV0 lastColV0;
-  char       colData[];
-  int8_t     version;
-  uint8_t    numOfPKs;
-  SValue     pks[0];
-  char       pk0Data[];
-  SValue     pks[1];
-  char       pk1Data[];
-  ...
-} SLastColDisk;
-*/
-static int32_t tsdbCacheSerializeV0(char const *value, SLastCol *pLastCol) {
-  SLastColV0 *pLastColV0 = (SLastColV0 *)value;
-
-  pLastColV0->ts = pLastCol->rowKey.ts;
-  pLastColV0->dirty = pLastCol->dirty;
-  pLastColV0->colVal.cid = pLastCol->colVal.cid;
-  pLastColV0->colVal.flag = pLastCol->colVal.flag;
-  pLastColV0->colVal.type = pLastCol->colVal.value.type;
-  if (IS_VAR_DATA_TYPE(pLastCol->colVal.value.type)) {
-    pLastColV0->colVal.value.nData = pLastCol->colVal.value.nData;
-    if (pLastCol->colVal.value.nData > 0) {
-      memcpy(&pLastColV0[1], pLastCol->colVal.value.pData, pLastCol->colVal.value.nData);
-    }
-    return sizeof(SLastColV0) + pLastCol->colVal.value.nData;
-  } else if (pLastCol->colVal.value.type == TSDB_DATA_TYPE_DECIMAL) {
-    pLastColV0->colVal.value.nData = pLastCol->colVal.value.nData;
-    if (pLastCol->colVal.value.nData > 0) {
-      memcpy(&pLastColV0[1], pLastCol->colVal.value.pData, pLastCol->colVal.value.nData);
-    }
-    return sizeof(SLastColV0) + pLastCol->colVal.value.nData;
-  } else {
-    pLastColV0->colVal.value.val = pLastCol->colVal.value.val;
-    return sizeof(SLastColV0);
-  }
-
-  return 0;
-}
-
-static int32_t tsdbCacheSerialize(SLastCol *pLastCol, char **value, size_t *size) {
-  *size = sizeof(SLastColV0);
-  if (IS_VAR_DATA_TYPE(pLastCol->colVal.value.type)) {
-    *size += pLastCol->colVal.value.nData;
-  }
-  if (pLastCol->colVal.value.type == TSDB_DATA_TYPE_DECIMAL) {
-    *size += DECIMAL128_BYTES;
-  }
-  *size += sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint8_t);  // version + numOfPKs + cacheStatus
-
-  for (int8_t i = 0; i < pLastCol->rowKey.numOfPKs; i++) {
-    *size += sizeof(SValue);
-    if (IS_VAR_DATA_TYPE(pLastCol->rowKey.pks[i].type)) {
-      *size += pLastCol->rowKey.pks[i].nData;
-    }
-  }
-
-  *value = taosMemoryMalloc(*size);
-  if (NULL == *value) {
-    TAOS_RETURN(terrno);
-  }
-
-  int32_t offset = tsdbCacheSerializeV0(*value, pLastCol);
-
-  // version
-  ((uint8_t *)(*value + offset))[0] = LAST_COL_VERSION;
-  offset++;
-
-  // numOfPKs
-  ((uint8_t *)(*value + offset))[0] = pLastCol->rowKey.numOfPKs;
-  offset++;
-
-  // pks
-  for (int8_t i = 0; i < pLastCol->rowKey.numOfPKs; i++) {
-    ((SValue *)(*value + offset))[0] = pLastCol->rowKey.pks[i];
-    offset += sizeof(SValue);
-    if (IS_VAR_DATA_TYPE(pLastCol->rowKey.pks[i].type)) {
-      if (pLastCol->rowKey.pks[i].nData > 0) {
-        memcpy(*value + offset, pLastCol->rowKey.pks[i].pData, pLastCol->rowKey.pks[i].nData);
-      }
-      offset += pLastCol->rowKey.pks[i].nData;
-    }
-  }
-
-  ((uint8_t *)(*value + offset))[0] = pLastCol->cacheStatus;
-
-  TAOS_RETURN(TSDB_CODE_SUCCESS);
-}
-
-static int32_t tsdbCachePutToRocksdb(STsdb *pTsdb, SLastKey *pLastKey, SLastCol *pLastCol);
-
-int tsdbCacheFlushDirty(const void *key, size_t klen, void *value, void *ud) {
-  SLastCol *pLastCol = (SLastCol *)value;
-
-  if (pLastCol->dirty) {
-    STsdb *pTsdb = (STsdb *)ud;
-
-    int32_t code = tsdbCachePutToRocksdb(pTsdb, (SLastKey *)key, pLastCol);
-    if (code) {
-      tsdbError("tsdb/cache: vgId:%d, flush dirty lru failed since %s.", TD_VID(pTsdb->pVnode), tstrerror(code));
-      return code;
-    }
-
-    pLastCol->dirty = 0;
-
-    rocksMayWrite(pTsdb, false);
-  }
-
-  return 0;
 }
 
 static bool tsdbKeyDeleted(TSDBKEY *key, SArray *pSkyline, int64_t *iSkyline) {
@@ -789,8 +266,8 @@ static TSDBROW *tsdbImemGetFirstRow(SMemTable *imem, STbData *pIMem, STbDataIter
 }
 
 void tsdbCacheInvalidateSchema(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, int32_t sver) {
-  SRocksCache *pRCache = &pTsdb->rCache;
-  if (!pRCache->pTSchema || sver <= pTsdb->rCache.sver) return;
+  SLastCacheCtx *pRCache = &pTsdb->lastCacheCtx;
+  if (!pRCache->pTSchema || sver <= pTsdb->lastCacheCtx.sver) return;
 
   if (suid > 0 && suid == pRCache->suid) {
     pRCache->sver = -1;
@@ -803,7 +280,7 @@ void tsdbCacheInvalidateSchema(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, int32_
 }
 
 static int32_t tsdbUpdateSkm(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, int32_t sver) {
-  SRocksCache *pRCache = &pTsdb->rCache;
+  SLastCacheCtx *pRCache = &pTsdb->lastCacheCtx;
   if (pRCache->pTSchema && sver == pRCache->sver) {
     if (suid > 0 && suid == pRCache->suid) {
       return 0;
@@ -818,6 +295,1391 @@ static int32_t tsdbUpdateSkm(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, int32_t 
   pRCache->sver = sver;
   tDestroyTSchema(pRCache->pTSchema);
   return metaGetTbTSchemaEx(pTsdb->pVnode->pMeta, suid, uid, sver, &pRCache->pTSchema);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* persistent last / last_row store (<tsdb path>/last.db)             */
+/* ------------------------------------------------------------------ */
+/*
+ * The last cache is a cache of last()/last_row() results derived from the
+ * committed data.  It is persisted in one append-only file per tsdb:
+ *
+ *   header : "LSTC", version, reserved                       (12 bytes)
+ *   frame  : u32 payloadLen, u32 fnv1a32(payload), payload
+ *   payload: u32 numRecords, record[]
+ *   record : u8 op (0=put, 1=del), SLastKey (11 bytes)
+ *            put: u32 valueLen, SLastCol serialized bytes
+ *
+ * Every commit appends the entries changed since the previous commit.  On
+ * open the file is replayed into the in-memory LRU so queries are served
+ * without reloading from the raw files.  When the log grows too much it is
+ * compacted into a fresh snapshot written from the live LRU entries.
+ */
+#define LAST_STORE_DIR_NAME   "last"
+#define LAST_STORE_FILE_NAME  "last.db"
+#define LAST_STORE_MAGIC      "LSTC"
+#define LAST_STORE_VERSION    1
+#define LAST_STORE_HDR_SIZE   12
+#define LAST_STORE_FLAG_COMPLETE 0x1
+#define LAST_STORE_FRAME_HDR  8
+#define LAST_STORE_MAX_FRAME  (64 * 1024 * 1024)
+#define LAST_STORE_FRAME_RECS 4096
+#define LAST_STORE_COMPACT_SLACK (128LL * 1024 * 1024)
+
+typedef struct {
+  uint8_t *p;
+  size_t   len;
+  size_t   cap;
+} SLastStoreBuf;
+
+static int32_t tsdbLastStoreBufReserve(SLastStoreBuf *b, size_t need) {
+  if (need <= b->cap) return TSDB_CODE_SUCCESS;
+  size_t cap = b->cap ? b->cap : 4096;
+  while (cap < need) cap *= 2;
+  uint8_t *p = taosMemoryRealloc(b->p, cap);
+  if (!p) return terrno;
+  b->p = p;
+  b->cap = cap;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tsdbLastStoreBufAppend(SLastStoreBuf *b, const void *src, size_t n) {
+  if (n == 0) return TSDB_CODE_SUCCESS;
+  int32_t code = tsdbLastStoreBufReserve(b, b->len + n);
+  if (code) return code;
+  memcpy(b->p + b->len, src, n);
+  b->len += n;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tsdbLastStoreBufU8(SLastStoreBuf *b, uint8_t v) { return tsdbLastStoreBufAppend(b, &v, 1); }
+static int32_t tsdbLastStoreBufU16(SLastStoreBuf *b, uint16_t v) { return tsdbLastStoreBufAppend(b, &v, sizeof(v)); }
+static int32_t tsdbLastStoreBufU32(SLastStoreBuf *b, uint32_t v) { return tsdbLastStoreBufAppend(b, &v, sizeof(v)); }
+static int32_t tsdbLastStoreBufI64(SLastStoreBuf *b, int64_t v) { return tsdbLastStoreBufAppend(b, &v, sizeof(v)); }
+
+static uint32_t tsdbLastStoreCrc(const uint8_t *p, size_t n) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= p[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+
+static int32_t tsdbLastStoreWriteAt(TdFilePtr f, int64_t offset, const void *buf, int64_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  int64_t done = 0;
+  while (done < len) {
+    int64_t n = taosPWriteFile(f, p + done, len - done, offset + done);
+    if (n <= 0) return terrno ? terrno : TSDB_CODE_FILE_CORRUPTED;
+    done += n;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tsdbLastStoreReadAt(TdFilePtr f, int64_t offset, void *buf, int64_t len) {
+  uint8_t *p = (uint8_t *)buf;
+  int64_t done = 0;
+  while (done < len) {
+    int64_t n = taosPReadFile(f, p + done, len - done, offset + done);
+    if (n <= 0) return TSDB_CODE_FILE_CORRUPTED;
+    done += n;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+typedef struct {
+  int64_t  gen;
+  int64_t  size;
+  uint8_t *base;
+#ifndef _WIN32
+  int      fd;
+#endif
+} SLastStoreMap;
+
+static void tsdbLastStoreMapFree(SLastStoreMap *m) {
+  if (!m) return;
+#ifndef _WIN32
+  if (m->base && m->base != MAP_FAILED && m->size > 0) {
+    (void)munmap(m->base, (size_t)m->size);
+  }
+  if (m->fd >= 0) (void)close(m->fd);
+#endif
+  taosMemoryFree(m);
+}
+
+static void tsdbLastStoreMapRelease(STsdb *pTsdb) {
+#ifndef _WIN32
+  SLastStoreMap *old = (SLastStoreMap *)atomic_load_ptr((void *)&pTsdb->lastStoreMap);
+  if (old) {
+    atomic_store_ptr((void *)&pTsdb->lastStoreMap, NULL);
+    tsdbLastStoreMapFree(old);
+  }
+#endif
+}
+
+static int32_t tsdbLastStoreMapRefresh(STsdb *pTsdb) {
+#ifndef _WIN32
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  int64_t gen = pTsdb->lastStoreMapGen;
+  char    path[TD_PATH_MAX];
+  snprintf(path, sizeof(path), "%s", pTsdb->lastStorePath);
+  int64_t fileSize = pTsdb->lastStoreFileSize;
+  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return terrno;
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    (void)close(fd);
+    return terrno;
+  }
+  int64_t size = (int64_t)st.st_size;
+  if (size != fileSize && size > 0) {
+    /* keep the mapping aligned with what the index references */
+  }
+  if (size <= 0) {
+    (void)close(fd);
+    return TSDB_CODE_SUCCESS;
+  }
+  /* Reserve address space beyond the current EOF so appends during commits do
+   * not require remapping (and taking the write lock) on every growth. The
+   * mapping is read-only; pages are populated on access and grow with the file. */
+  int64_t mapLen = size * 2;
+  if (mapLen < (64LL << 20)) mapLen = (64LL << 20);
+  void *base = mmap(NULL, (size_t)mapLen, PROT_READ, MAP_SHARED, fd, 0);
+  if (base == MAP_FAILED) {
+    (void)close(fd);
+    return terrno;
+  }
+  SLastStoreMap *nm = taosMemoryCalloc(1, sizeof(SLastStoreMap));
+  if (!nm) {
+    (void)munmap(base, (size_t)mapLen);
+    (void)close(fd);
+    return terrno;
+  }
+  nm->base = (uint8_t *)base;
+  nm->size = mapLen;
+  nm->gen = gen;
+  nm->fd = fd;
+  SLastStoreMap *old = (SLastStoreMap *)atomic_load_ptr((void *)&pTsdb->lastStoreMap);
+  atomic_store_ptr((void *)&pTsdb->lastStoreMap, nm);
+  tsdbLastStoreMapFree(old);
+#else
+  (void)pTsdb;
+#endif
+  return TSDB_CODE_SUCCESS;
+}
+
+static void tsdbLastStoreMapInvalidate(STsdb *pTsdb) {
+#ifndef _WIN32
+  (void)taosThreadRwlockWrlock(&pTsdb->lastStoreMapLock);
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  atomic_store_64((volatile int64_t *)&pTsdb->lastStoreMapGen, pTsdb->lastStoreMapGen + 1);
+  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+  tsdbLastStoreMapRelease(pTsdb);
+  (void)taosThreadRwlockUnlock(&pTsdb->lastStoreMapLock);
+#else
+  (void)pTsdb;
+#endif
+}
+
+static int32_t tsdbLastStoreAppendValue(SLastStoreBuf *b, const SValue *v) {
+  int32_t code = tsdbLastStoreBufU8(b, (uint8_t)v->type);
+  if (code) return code;
+  if (IS_VAR_DATA_TYPE(v->type) || v->type == TSDB_DATA_TYPE_DECIMAL) {
+    code = tsdbLastStoreBufU32(b, v->nData);
+    if (code) return code;
+    if (v->nData > 0) {
+      code = tsdbLastStoreBufAppend(b, v->pData, v->nData);
+      if (code) return code;
+    }
+  } else {
+    code = tsdbLastStoreBufI64(b, v->val);
+  }
+  return code;
+}
+
+static int32_t tsdbLastStoreSerializeColFast(const SLastCol *c, SLastStoreBuf *b) {
+  size_t need = sizeof(int64_t) + 1;
+  for (int8_t i = 0; i < c->rowKey.numOfPKs; ++i) {
+    const SValue *v = &c->rowKey.pks[i];
+    need += 1;
+    if (IS_VAR_DATA_TYPE(v->type) || v->type == TSDB_DATA_TYPE_DECIMAL) {
+      need += sizeof(uint32_t) + v->nData;
+    } else {
+      need += sizeof(int64_t);
+    }
+  }
+  need += 1 + sizeof(uint16_t) + 1 + 1;
+  const SValue *cv = &c->colVal.value;
+  if (IS_VAR_DATA_TYPE(cv->type) || cv->type == TSDB_DATA_TYPE_DECIMAL) {
+    need += sizeof(uint32_t) + cv->nData;
+  } else {
+    need += sizeof(int64_t);
+  }
+  int32_t code = tsdbLastStoreBufReserve(b, b->len + need);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  uint8_t *p = b->p + b->len;
+  memcpy(p, &c->rowKey.ts, sizeof(c->rowKey.ts));
+  p += sizeof(c->rowKey.ts);
+  *p++ = (uint8_t)c->rowKey.numOfPKs;
+  for (int8_t i = 0; i < c->rowKey.numOfPKs; ++i) {
+    const SValue *v = &c->rowKey.pks[i];
+    *p++ = (uint8_t)v->type;
+    if (IS_VAR_DATA_TYPE(v->type) || v->type == TSDB_DATA_TYPE_DECIMAL) {
+      memcpy(p, &v->nData, sizeof(uint32_t));
+      p += sizeof(uint32_t);
+      if (v->nData > 0) {
+        memcpy(p, v->pData, v->nData);
+        p += v->nData;
+      }
+    } else {
+      memcpy(p, &v->val, sizeof(int64_t));
+      p += sizeof(int64_t);
+    }
+  }
+  *p++ = (uint8_t)c->cacheStatus;
+  uint16_t cid = (uint16_t)c->colVal.cid;
+  memcpy(p, &cid, sizeof(cid));
+  p += sizeof(cid);
+  *p++ = (uint8_t)c->colVal.flag;
+  *p++ = (uint8_t)cv->type;
+  if (IS_VAR_DATA_TYPE(cv->type) || cv->type == TSDB_DATA_TYPE_DECIMAL) {
+    memcpy(p, &cv->nData, sizeof(uint32_t));
+    p += sizeof(uint32_t);
+    if (cv->nData > 0) {
+      memcpy(p, cv->pData, cv->nData);
+      p += cv->nData;
+    }
+  } else {
+    memcpy(p, &cv->val, sizeof(int64_t));
+    p += sizeof(int64_t);
+  }
+  b->len = (size_t)(p - b->p);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tsdbLastStoreSerializeCol(const SLastCol *c, SLastStoreBuf *b) {
+  int32_t code = 0;
+  if ((code = tsdbLastStoreBufI64(b, c->rowKey.ts)) != 0) return code;
+  if ((code = tsdbLastStoreBufU8(b, c->rowKey.numOfPKs)) != 0) return code;
+  for (int8_t i = 0; i < c->rowKey.numOfPKs; ++i) {
+    if ((code = tsdbLastStoreAppendValue(b, &c->rowKey.pks[i])) != 0) return code;
+  }
+  if ((code = tsdbLastStoreBufU8(b, (uint8_t)c->cacheStatus)) != 0) return code;
+  if ((code = tsdbLastStoreBufU16(b, (uint16_t)c->colVal.cid)) != 0) return code;
+  if ((code = tsdbLastStoreBufU8(b, (uint8_t)c->colVal.flag)) != 0) return code;
+  return tsdbLastStoreAppendValue(b, &c->colVal.value);
+}
+
+typedef struct {
+  const uint8_t *p;
+  const uint8_t *end;
+} SLastStoreReader;
+
+static int32_t tsdbLastStoreReadBytes(SLastStoreReader *r, void *dst, size_t n) {
+  if ((size_t)(r->end - r->p) < n) return TSDB_CODE_FILE_CORRUPTED;
+  memcpy(dst, r->p, n);
+  r->p += n;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tsdbLastStoreReadValue(SLastStoreReader *r, SValue *v) {
+  int8_t type = 0;
+  int32_t code = tsdbLastStoreReadBytes(r, &type, 1);
+  if (code) return code;
+  v->type = type;
+  v->nData = 0;
+  v->val = 0;
+  if (IS_VAR_DATA_TYPE(type) || type == TSDB_DATA_TYPE_DECIMAL) {
+    uint32_t n = 0;
+    if ((code = tsdbLastStoreReadBytes(r, &n, sizeof(n))) != 0) return code;
+    if (n > (uint32_t)(r->end - r->p)) return TSDB_CODE_FILE_CORRUPTED;
+    v->nData = n;
+    v->pData = NULL;
+    if (n > 0) {
+      v->pData = taosMemoryMalloc(n);
+      if (!v->pData) return terrno;
+      if ((code = tsdbLastStoreReadBytes(r, v->pData, n)) != 0) return code;
+    }
+  } else {
+    code = tsdbLastStoreReadBytes(r, &v->val, sizeof(v->val));
+  }
+  return code;
+}
+
+static int32_t tsdbLastStoreDeserializeCol(SLastStoreReader *r, SLastCol **ppCol) {
+  SLastCol *c = taosMemoryCalloc(1, sizeof(SLastCol));
+  if (!c) return terrno;
+  int32_t code = tsdbLastStoreReadBytes(r, &c->rowKey.ts, sizeof(c->rowKey.ts));
+  if (code) goto _err;
+  uint8_t nPK = 0;
+  if ((code = tsdbLastStoreReadBytes(r, &nPK, 1)) != 0) goto _err;
+  if (nPK > TD_MAX_PK_COLS) { code = TSDB_CODE_FILE_CORRUPTED; goto _err; }
+  c->rowKey.numOfPKs = nPK;
+  for (int8_t i = 0; i < c->rowKey.numOfPKs; ++i) {
+    if ((code = tsdbLastStoreReadValue(r, &c->rowKey.pks[i])) != 0) goto _err;
+  }
+  uint8_t status = 0;
+  if ((code = tsdbLastStoreReadBytes(r, &status, 1)) != 0) goto _err;
+  c->cacheStatus = (ELastCacheStatus)status;
+  uint16_t cid = 0;
+  if ((code = tsdbLastStoreReadBytes(r, &cid, sizeof(cid))) != 0) goto _err;
+  c->colVal.cid = (int16_t)cid;
+  uint8_t flag = 0;
+  if ((code = tsdbLastStoreReadBytes(r, &flag, 1)) != 0) goto _err;
+  c->colVal.flag = (int8_t)flag;
+  if ((code = tsdbLastStoreReadValue(r, &c->colVal.value)) != 0) goto _err;
+  *ppCol = c;
+  return TSDB_CODE_SUCCESS;
+_err:
+  tsdbCacheFreeSLastColItem(c);
+  taosMemoryFree(c);
+  return code;
+}
+
+static int32_t tsdbLastStoreDeserializeColInto(SLastStoreReader *r, SLastCol *dst) {
+  const uint8_t *p = r->p;
+  const uint8_t *end = r->end;
+  SLastCol       c;
+  memset(&c, 0, sizeof(c));
+  int32_t code = TSDB_CODE_FILE_CORRUPTED;
+
+#define TD_LS_NEED(n) do { if ((size_t)(end - p) < (size_t)(n)) goto _err; } while (0)
+#define TD_LS_READ_VALUE(v)                                                                      \
+  do {                                                                                             \
+    TD_LS_NEED(1);                                                                                 \
+    (v).type = (int8_t)*p++;                                                                      \
+    (v).nData = 0;                                                                                \
+    (v).val = 0;                                                                                  \
+    if (IS_VAR_DATA_TYPE((v).type) || (v).type == TSDB_DATA_TYPE_DECIMAL) {                    \
+      TD_LS_NEED(4);                                                                                \
+      uint32_t n = 0;                                                                               \
+      memcpy(&n, p, 4);                                                                             \
+      p += 4;                                                                                       \
+      TD_LS_NEED(n);                                                                                \
+      (v).nData = (int32_t)n;                                                                     \
+      (v).pData = NULL;                                                                           \
+      if (n > 0) {                                                                                  \
+        (v).pData = taosMemoryMalloc(n);                                                          \
+        if ((v).pData == NULL) { code = terrno; goto _err; }                                      \
+        memcpy((v).pData, p, n);                                                                  \
+        p += n;                                                                                     \
+      }                                                                                             \
+    } else {                                                                                        \
+      TD_LS_NEED(sizeof((v).val));                                                                \
+      memcpy(&(v).val, p, sizeof((v).val));                                                     \
+      p += sizeof((v).val);                                                                       \
+    }                                                                                               \
+  } while (0)
+
+  TD_LS_NEED(sizeof(c.rowKey.ts));
+  memcpy(&c.rowKey.ts, p, sizeof(c.rowKey.ts));
+  p += sizeof(c.rowKey.ts);
+  TD_LS_NEED(1);
+  uint8_t nPK = *p++;
+  if (nPK > TD_MAX_PK_COLS) goto _err;
+  c.rowKey.numOfPKs = nPK;
+  for (int8_t i = 0; i < c.rowKey.numOfPKs; ++i) {
+    TD_LS_READ_VALUE(c.rowKey.pks[i]);
+  }
+  TD_LS_NEED(1);
+  c.cacheStatus = (ELastCacheStatus)*p++;
+  TD_LS_NEED(2);
+  uint16_t cid = 0;
+  memcpy(&cid, p, 2);
+  p += 2;
+  c.colVal.cid = (int16_t)cid;
+  TD_LS_NEED(1);
+  c.colVal.flag = (int8_t)*p++;
+  TD_LS_READ_VALUE(c.colVal.value);
+  r->p = p;
+  *dst = c;
+#undef TD_LS_READ_VALUE
+#undef TD_LS_NEED
+  return TSDB_CODE_SUCCESS;
+_err:
+#undef TD_LS_READ_VALUE
+#undef TD_LS_NEED
+  r->p = p;
+  tsdbCacheFreeSLastColItem(&c);
+  return code;
+}
+
+static void tsdbLastStorePackKey(const SLastKey *k, uint8_t out[LAST_KEY_LEN]) {
+  memcpy(out, &k->uid, sizeof(k->uid));
+  memcpy(out + sizeof(k->uid), &k->cid, sizeof(k->cid));
+  memcpy(out + sizeof(k->uid) + sizeof(k->cid), &k->lflag, sizeof(k->lflag));
+}
+
+static void tsdbLastStoreUnpackKey(const uint8_t in[LAST_KEY_LEN], SLastKey *k) {
+  memset(k, 0, sizeof(*k));
+  memcpy(&k->uid, in, sizeof(k->uid));
+  memcpy(&k->cid, in + sizeof(k->uid), sizeof(k->cid));
+  memcpy(&k->lflag, in + sizeof(k->uid) + sizeof(k->cid), sizeof(k->lflag));
+}
+
+typedef struct {
+  int64_t off;
+  uint32_t len;
+} SLastStoreLoc;
+
+typedef struct {
+  SLastKey      key;
+  SLastStoreLoc loc;
+  uint64_t      hash;
+  uint8_t       state;  // 0 empty, 1 used, 2 tombstone
+  uint8_t       pad[7];
+} SLastStoreIdxSlot;
+
+#ifndef _WIN32
+#define LAST_STORE_IDX_HDR_SIZE 4096
+#define LAST_STORE_IDX_MAGIC    "LSIX"
+#define LAST_STORE_IDX_VERSION  1
+
+typedef struct {
+  char     magic[4];
+  uint32_t version;
+  uint32_t slotSize;
+  uint32_t cap;
+  uint32_t used;
+  uint32_t tomb;
+  uint32_t reserved;
+  int64_t  dbSize;
+  int64_t  baseSize;
+  uint32_t complete;
+  uint32_t reserved2;
+} SLastStoreIdxFileHdr;
+#endif
+
+typedef struct {
+  SLastStoreIdxSlot *slots;
+  int32_t            cap;
+  int32_t            used;
+  int32_t            tomb;
+#ifndef _WIN32
+  void     *mapBase;
+  size_t    mapLen;
+  int       fd;
+  bool      fileBacked;
+  char      path[TD_PATH_MAX];
+#endif
+} SLastStoreIdx;
+
+static uint64_t tsdbLastStoreIdxHash(const SLastKey *k) {
+  uint64_t x = (uint64_t)k->uid * 0x9e3779b97f4a7c15ULL;
+  x ^= ((uint64_t)(uint16_t)k->cid << 32) ^ (uint64_t)(uint8_t)k->lflag;
+  x ^= x >> 29;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 32;
+  return x;
+}
+
+static bool tsdbLastStoreIdxPow2(int32_t v) { return v > 0 && (v & (v - 1)) == 0; }
+
+#ifndef _WIN32
+static int32_t tsdbLastStoreIdxMapNewFile(SLastStoreIdx *idx, const char *path, int32_t cap) {
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) return errno;
+  size_t len = (size_t)LAST_STORE_IDX_HDR_SIZE + (size_t)cap * sizeof(SLastStoreIdxSlot);
+  if (ftruncate(fd, (off_t)len) != 0) {
+    int e = errno;
+    close(fd);
+    return e;
+  }
+  void *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (base == MAP_FAILED) {
+    int e = errno;
+    close(fd);
+    return e;
+  }
+  SLastStoreIdxFileHdr *hdr = (SLastStoreIdxFileHdr *)base;
+  memcpy(hdr->magic, LAST_STORE_IDX_MAGIC, 4);
+  hdr->version = LAST_STORE_IDX_VERSION;
+  hdr->slotSize = (uint32_t)sizeof(SLastStoreIdxSlot);
+  hdr->cap = (uint32_t)cap;
+  hdr->used = 0;
+  hdr->tomb = 0;
+  hdr->dbSize = 0;
+  hdr->baseSize = 0;
+  hdr->complete = 0;
+  idx->slots = (SLastStoreIdxSlot *)((char *)base + LAST_STORE_IDX_HDR_SIZE);
+  idx->cap = cap;
+  idx->used = 0;
+  idx->tomb = 0;
+  idx->mapBase = base;
+  idx->mapLen = len;
+  idx->fd = fd;
+  idx->fileBacked = true;
+  tstrncpy(idx->path, path, sizeof(idx->path) - 1);
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool tsdbLastStoreIdxTryOpenFile(SLastStoreIdx *idx, const char *path, int64_t dbSize,
+                                        int64_t *pBaseSize) {
+  int fd = open(path, O_RDWR);
+  if (fd < 0) return false;
+  struct stat st = {0};
+  if (fstat(fd, &st) != 0 || st.st_size < (off_t)(LAST_STORE_IDX_HDR_SIZE + sizeof(SLastStoreIdxFileHdr))) {
+    close(fd);
+    return false;
+  }
+  size_t len = (size_t)st.st_size;
+  void *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (base == MAP_FAILED) {
+    close(fd);
+    return false;
+  }
+  SLastStoreIdxFileHdr *hdr = (SLastStoreIdxFileHdr *)base;
+  uint32_t cap = hdr->cap;
+  if (memcmp(hdr->magic, LAST_STORE_IDX_MAGIC, 4) != 0 || hdr->version != LAST_STORE_IDX_VERSION ||
+      hdr->slotSize != (uint32_t)sizeof(SLastStoreIdxSlot) || !tsdbLastStoreIdxPow2((int32_t)cap) ||
+      hdr->dbSize != dbSize ||
+      len < (size_t)LAST_STORE_IDX_HDR_SIZE + (size_t)cap * sizeof(SLastStoreIdxSlot)) {
+    munmap(base, len);
+    close(fd);
+    return false;
+  }
+  idx->slots = (SLastStoreIdxSlot *)((char *)base + LAST_STORE_IDX_HDR_SIZE);
+  idx->cap = (int32_t)cap;
+  idx->used = (int32_t)hdr->used;
+  idx->tomb = (int32_t)hdr->tomb;
+  idx->mapBase = base;
+  idx->mapLen = len;
+  idx->fd = fd;
+  idx->fileBacked = true;
+  tstrncpy(idx->path, path, sizeof(idx->path) - 1);
+  if (pBaseSize) *pBaseSize = hdr->baseSize;
+  return true;
+}
+#endif
+
+static SLastStoreIdx *tsdbLastStoreIdxCreate(int32_t cap) {
+  SLastStoreIdx *idx = taosMemoryCalloc(1, sizeof(SLastStoreIdx));
+  if (!idx) return NULL;
+  idx->slots = taosMemoryCalloc((size_t)cap, sizeof(SLastStoreIdxSlot));
+  if (!idx->slots) {
+    taosMemoryFree(idx);
+    return NULL;
+  }
+  idx->cap = cap;
+  return idx;
+}
+
+static SLastStoreIdx *tsdbLastStoreIdxCreateFile(const char *path, int32_t cap) {
+#ifndef _WIN32
+  SLastStoreIdx *idx = taosMemoryCalloc(1, sizeof(SLastStoreIdx));
+  if (!idx) return NULL;
+  if (tsdbLastStoreIdxMapNewFile(idx, path, cap) == TSDB_CODE_SUCCESS) return idx;
+  taosMemoryFree(idx);
+#endif
+  return tsdbLastStoreIdxCreate(cap);
+}
+
+static void tsdbLastStoreIdxSyncHeader(SLastStoreIdx *idx, int64_t dbSize, int64_t baseSize, bool complete) {
+#ifndef _WIN32
+  if (!idx || !idx->fileBacked || idx->mapBase == NULL) return;
+  SLastStoreIdxFileHdr *hdr = (SLastStoreIdxFileHdr *)idx->mapBase;
+  memcpy(hdr->magic, LAST_STORE_IDX_MAGIC, 4);
+  hdr->version = LAST_STORE_IDX_VERSION;
+  hdr->slotSize = (uint32_t)sizeof(SLastStoreIdxSlot);
+  hdr->cap = (uint32_t)idx->cap;
+  hdr->used = (uint32_t)idx->used;
+  hdr->tomb = (uint32_t)idx->tomb;
+  hdr->dbSize = dbSize;
+  hdr->baseSize = baseSize;
+  hdr->complete = complete ? 1 : 0;
+  (void)msync(idx->mapBase, idx->mapLen, MS_SYNC);
+#endif
+}
+
+static void tsdbLastStoreIdxDestroy(SLastStoreIdx *idx) {
+  if (!idx) return;
+#ifndef _WIN32
+  if (idx->fileBacked) {
+    if (idx->mapBase && idx->mapLen > 0) (void)munmap(idx->mapBase, idx->mapLen);
+    if (idx->fd >= 0) (void)close(idx->fd);
+    taosMemoryFree(idx);
+    return;
+  }
+#endif
+  taosMemoryFree(idx->slots);
+  taosMemoryFree(idx);
+}
+
+static int32_t tsdbLastStoreIdxResize(SLastStoreIdx *idx, int32_t newCap) {
+  if (newCap == idx->cap) return TSDB_CODE_SUCCESS;
+#ifndef _WIN32
+  if (idx->fileBacked) {
+    char oldPath[TD_PATH_MAX] = {0};
+    char tmpPath[TD_PATH_MAX] = {0};
+    tstrncpy(oldPath, idx->path, sizeof(oldPath) - 1);
+    snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", oldPath);
+    SLastStoreIdx tmp = {.fd = -1};
+    int32_t rc = tsdbLastStoreIdxMapNewFile(&tmp, tmpPath, newCap);
+    if (rc != TSDB_CODE_SUCCESS) return rc;
+    int32_t mask = newCap - 1;
+    for (int32_t i = 0; i < idx->cap; ++i) {
+      SLastStoreIdxSlot *old = &idx->slots[i];
+      if (old->state != 1) continue;
+      int32_t p = (int32_t)(old->hash & (uint64_t)mask);
+      while (tmp.slots[p].state == 1) p = (p + 1) & mask;
+      tmp.slots[p] = *old;
+    }
+    tmp.used = idx->used;
+    tmp.tomb = 0;
+    SLastStoreIdxFileHdr *th = (SLastStoreIdxFileHdr *)tmp.mapBase;
+    th->used = (uint32_t)tmp.used;
+    th->tomb = 0;
+    if (rename(tmpPath, oldPath) != 0) {
+      int e = errno;
+      (void)munmap(tmp.mapBase, tmp.mapLen);
+      (void)close(tmp.fd);
+      return e;
+    }
+    if (idx->mapBase && idx->mapLen > 0) (void)munmap(idx->mapBase, idx->mapLen);
+    if (idx->fd >= 0) (void)close(idx->fd);
+    idx->slots = tmp.slots;
+    idx->cap = newCap;
+    idx->tomb = 0;
+    idx->mapBase = tmp.mapBase;
+    idx->mapLen = tmp.mapLen;
+    idx->fd = tmp.fd;
+    tstrncpy(idx->path, oldPath, sizeof(idx->path) - 1);
+    return TSDB_CODE_SUCCESS;
+  }
+#endif
+  SLastStoreIdxSlot *ns = taosMemoryCalloc((size_t)newCap, sizeof(SLastStoreIdxSlot));
+  if (!ns) return terrno;
+  int32_t mask = newCap - 1;
+  for (int32_t i = 0; i < idx->cap; ++i) {
+    SLastStoreIdxSlot *old = &idx->slots[i];
+    if (old->state != 1) continue;
+    int32_t p = (int32_t)(old->hash & (uint64_t)mask);
+    while (ns[p].state == 1) p = (p + 1) & mask;
+    ns[p] = *old;
+  }
+  taosMemoryFree(idx->slots);
+  idx->slots = ns;
+  idx->cap = newCap;
+  idx->tomb = 0;
+  return TSDB_CODE_SUCCESS;
+}
+
+static void tsdbLastStoreIdxShrinkIfNeeded(SLastStoreIdx *idx) {
+  if (!idx || idx->cap <= 1024) return;
+  int32_t target = 1024;
+  int32_t need = (int32_t)((int64_t)idx->used * 10 / 7 + 1);
+  while (target < need && target < (1 << 30)) target <<= 1;
+  if (target < idx->cap / 2) (void)tsdbLastStoreIdxResize(idx, target);
+}
+
+static SLastStoreIdxSlot *tsdbLastStoreIdxFind(SLastStoreIdx *idx, const SLastKey *key, uint64_t hash) {
+  int32_t mask = idx->cap - 1;
+  int32_t p = (int32_t)(hash & (uint64_t)mask);
+  for (int32_t n = 0; n < idx->cap; ++n) {
+    SLastStoreIdxSlot *sl = &idx->slots[p];
+    if (sl->state == 0) return NULL;
+    if (sl->state == 1 && sl->hash == hash && sl->key.uid == key->uid && sl->key.cid == key->cid &&
+        sl->key.lflag == key->lflag) {
+      return sl;
+    }
+    p = (p + 1) & mask;
+  }
+  return NULL;
+}
+
+static void tsdbLastStoreIdxPutRaw(SLastStoreIdx *idx, const SLastKey *key, SLastStoreLoc loc) {
+  uint64_t hash = tsdbLastStoreIdxHash(key);
+  SLastStoreIdxSlot *old = tsdbLastStoreIdxFind(idx, key, hash);
+  if (old) {
+    old->loc = loc;
+    return;
+  }
+  if ((idx->used + idx->tomb + 1) * 10 >= idx->cap * 7) {
+    int32_t newCap = idx->cap;
+    if ((idx->used + 1) * 10 >= idx->cap * 7) {
+      newCap = (idx->cap <= (1 << 24)) ? idx->cap * 4 : idx->cap * 2;
+    }
+    if (tsdbLastStoreIdxResize(idx, newCap) != TSDB_CODE_SUCCESS) return;
+  }
+  int32_t mask = idx->cap - 1;
+  int32_t p = (int32_t)(hash & (uint64_t)mask);
+  int32_t firstTomb = -1;
+  for (;;) {
+    SLastStoreIdxSlot *sl = &idx->slots[p];
+    if (sl->state == 0) break;
+    if (sl->state == 2 && firstTomb < 0) firstTomb = p;
+    p = (p + 1) & mask;
+  }
+  int32_t use = (firstTomb >= 0) ? firstTomb : p;
+  if (firstTomb >= 0) idx->tomb--;
+  SLastStoreIdxSlot *sl = &idx->slots[use];
+  sl->key = *key;
+  sl->loc = loc;
+  sl->hash = hash;
+  sl->state = 1;
+  idx->used++;
+}
+
+static void tsdbLastStoreIndexPut(STsdb *pTsdb, const SLastKey *key, int64_t off, uint32_t len) {
+  if (pTsdb == NULL || pTsdb->lastStoreIndex == NULL) return;
+  SLastStoreLoc loc = {.off = off, .len = len};
+  tsdbLastStoreIdxPutRaw((SLastStoreIdx *)pTsdb->lastStoreIndex, key, loc);
+}
+
+static void tsdbLastStoreIndexDel(STsdb *pTsdb, const SLastKey *key) {
+  if (pTsdb == NULL || pTsdb->lastStoreIndex == NULL) return;
+  SLastStoreIdx *idx = (SLastStoreIdx *)pTsdb->lastStoreIndex;
+  SLastStoreIdxSlot *sl = tsdbLastStoreIdxFind(idx, key, tsdbLastStoreIdxHash(key));
+  if (sl) {
+    sl->state = 2;
+    idx->used--;
+    idx->tomb++;
+  }
+}
+
+static int32_t tsdbLastStoreGet(STsdb *pTsdb, const SLastKey *key, SLastCol **ppCol) {
+  *ppCol = NULL;
+  if (pTsdb == NULL || pTsdb->lastStoreIndex == NULL || pTsdb->lastStoreFile == NULL) {
+    return TSDB_CODE_NOT_FOUND;
+  }
+  SLastStoreIdxSlot *sl = tsdbLastStoreIdxFind((SLastStoreIdx *)pTsdb->lastStoreIndex, key, tsdbLastStoreIdxHash(key));
+  SLastStoreLoc *loc = sl ? &sl->loc : NULL;
+  if (loc == NULL || loc->len == 0) return TSDB_CODE_NOT_FOUND;
+  uint8_t *buf = taosMemoryMalloc(loc->len);
+  if (buf == NULL) return terrno;
+  if (tsdbLastStoreReadAt((TdFilePtr)pTsdb->lastStoreFile, loc->off, buf, loc->len) != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(buf);
+    return TSDB_CODE_NOT_FOUND;
+  }
+  SLastStoreReader r = {.p = buf, .end = buf + loc->len};
+  SLastCol *pCol = NULL;
+  int32_t code = tsdbLastStoreDeserializeCol(&r, &pCol);
+  taosMemoryFree(buf);
+  if (code != TSDB_CODE_SUCCESS || r.p != r.end) {
+    if (pCol) {
+      tsdbCacheFreeSLastColItem(pCol);
+      taosMemoryFree(pCol);
+    }
+    return TSDB_CODE_NOT_FOUND;
+  }
+  *ppCol = pCol;
+  return TSDB_CODE_SUCCESS;
+}
+
+typedef struct SLastStoreDirtyFrame {
+  SLastStoreBuf                payload;
+  uint32_t                     recs;
+  struct SLastStoreDirtyFrame *next;
+} SLastStoreDirtyFrame;
+
+#define LAST_STORE_DIRTY_INIT_CAP 1024
+#define LAST_STORE_DIRTY_FLUSH_BYTES (48 * 1024)
+
+static void tsdbLastStoreDirtyFramesFree(SLastStoreDirtyFrame *fr) {
+  while (fr) {
+    SLastStoreDirtyFrame *next = fr->next;
+    if (fr->payload.p) taosMemoryFree(fr->payload.p);
+    taosMemoryFree(fr);
+    fr = next;
+  }
+}
+
+static void tsdbLastStoreMarkDirty(STsdb *pTsdb, const SLastKey *pKey, uint8_t op, const SLastCol *pCol) {
+  if (pTsdb == NULL || !pTsdb->lastStoreReady || pTsdb->lastStoreFile == NULL) return;
+  if (op == 0 && pCol == NULL) op = 1;
+
+  SLastStoreDirtyFrame *fr = (SLastStoreDirtyFrame *)pTsdb->lastStoreDirtyTail;
+  if (fr == NULL || fr->payload.len >= LAST_STORE_DIRTY_FLUSH_BYTES || fr->recs >= LAST_STORE_FRAME_RECS) {
+    SLastStoreDirtyFrame *nf = taosMemoryCalloc(1, sizeof(SLastStoreDirtyFrame));
+    if (nf == NULL) return;
+    nf->payload.p = taosMemoryMalloc(LAST_STORE_DIRTY_INIT_CAP);
+    if (nf->payload.p == NULL) {
+      taosMemoryFree(nf);
+      return;
+    }
+    nf->payload.cap = LAST_STORE_DIRTY_INIT_CAP;
+    nf->payload.len = sizeof(uint32_t);
+    if (fr != NULL) {
+      fr->next = nf;
+    } else {
+      pTsdb->lastStoreDirty = nf;
+    }
+    pTsdb->lastStoreDirtyTail = nf;
+    fr = nf;
+  }
+
+  uint8_t keyBuf[LAST_KEY_LEN];
+  tsdbLastStorePackKey(pKey, keyBuf);
+  size_t  saved = fr->payload.len;
+  int32_t code = tsdbLastStoreBufU8(&fr->payload, op);
+  if (code == TSDB_CODE_SUCCESS) code = tsdbLastStoreBufAppend(&fr->payload, keyBuf, LAST_KEY_LEN);
+  if (code == TSDB_CODE_SUCCESS && op == 0) {
+    size_t lenPos = fr->payload.len;
+    code = tsdbLastStoreBufU32(&fr->payload, 0);
+    if (code == TSDB_CODE_SUCCESS) {
+      size_t valPos = fr->payload.len;
+      code = tsdbLastStoreSerializeColFast(pCol, &fr->payload);
+      if (code == TSDB_CODE_SUCCESS) {
+        uint32_t vlen = (uint32_t)(fr->payload.len - valPos);
+        memcpy(fr->payload.p + lenPos, &vlen, sizeof(vlen));
+      }
+    }
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    fr->payload.len = saved;
+    tsdbError("vgId:%d, last store mark dirty failed since %s", TD_VID(pTsdb->pVnode), tstrerror(code));
+    return;
+  }
+  fr->recs++;
+}
+
+static int32_t tsdbLastStoreWriteFrame(TdFilePtr f, int64_t *pOffset, SLastStoreBuf *payload) {
+  int32_t  code = 0;
+  uint32_t len = (uint32_t)payload->len;
+  uint32_t crc = tsdbLastStoreCrc(payload->p, payload->len);
+  uint8_t  hdr[LAST_STORE_FRAME_HDR];
+  memcpy(hdr, &len, sizeof(len));
+  memcpy(hdr + sizeof(len), &crc, sizeof(crc));
+  code = tsdbLastStoreWriteAt(f, *pOffset, hdr, sizeof(hdr));
+  if (code == TSDB_CODE_SUCCESS) {
+    code = tsdbLastStoreWriteAt(f, *pOffset + sizeof(hdr), payload->p, payload->len);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    *pOffset += (int64_t)sizeof(hdr) + (int64_t)payload->len;
+  }
+  return code;
+}
+
+static int32_t tsdbLastStoreWriteHeaderFlags(TdFilePtr f, int64_t *pOffset, uint32_t flags) {
+  uint8_t hdr[LAST_STORE_HDR_SIZE];
+  memset(hdr, 0, sizeof(hdr));
+  memcpy(hdr, LAST_STORE_MAGIC, 4);
+  uint32_t ver = LAST_STORE_VERSION;
+  memcpy(hdr + 4, &ver, sizeof(ver));
+  memcpy(hdr + 8, &flags, sizeof(flags));
+  int32_t code = tsdbLastStoreWriteAt(f, 0, hdr, sizeof(hdr));
+  if (code == TSDB_CODE_SUCCESS && pOffset) *pOffset = LAST_STORE_HDR_SIZE;
+  return code;
+}
+
+static int32_t tsdbLastStoreWriteHeader(TdFilePtr f, int64_t *pOffset, bool complete) {
+  return tsdbLastStoreWriteHeaderFlags(f, pOffset, complete ? LAST_STORE_FLAG_COMPLETE : 0);
+}
+
+static int32_t tsdbLastStoreLoadFromFileNoLock(STsdb *pTsdb, bool logErrors) {
+  TdFilePtr f = (TdFilePtr)pTsdb->lastStoreFile;
+  if (f == NULL) return TSDB_CODE_SUCCESS;
+  int64_t size = 0, mtime = 0;
+  if (taosFStatFile(f, &size, &mtime) != 0 || size < LAST_STORE_HDR_SIZE) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  uint8_t hdr[LAST_STORE_HDR_SIZE];
+  if (tsdbLastStoreReadAt(f, 0, hdr, LAST_STORE_HDR_SIZE) != TSDB_CODE_SUCCESS) return TSDB_CODE_SUCCESS;
+  uint32_t ver = 0, flags = 0;
+  memcpy(&ver, hdr + 4, sizeof(ver));
+  memcpy(&flags, hdr + 8, sizeof(flags));
+  if (memcmp(hdr, LAST_STORE_MAGIC, 4) != 0 || ver != LAST_STORE_VERSION) {
+    if (logErrors) tsdbWarn("vgId:%d, last store file version mismatch, ignored", TD_VID(pTsdb->pVnode));
+    return TSDB_CODE_SUCCESS;
+  }
+  pTsdb->lastStoreComplete = (flags & LAST_STORE_FLAG_COMPLETE) != 0;
+
+  int64_t off = LAST_STORE_HDR_SIZE;
+  int64_t lastGood = off;
+  int64_t nEntries = 0;
+  while (off + LAST_STORE_FRAME_HDR <= size) {
+    uint8_t fh[LAST_STORE_FRAME_HDR];
+    if (tsdbLastStoreReadAt(f, off, fh, sizeof(fh)) != TSDB_CODE_SUCCESS) break;
+    uint32_t len = 0, crc = 0;
+    memcpy(&len, fh, sizeof(len));
+    memcpy(&crc, fh + sizeof(len), sizeof(crc));
+    if (len == 0 || len > LAST_STORE_MAX_FRAME || off + (int64_t)sizeof(fh) + (int64_t)len > size) break;
+    uint8_t *buf = taosMemoryMalloc(len);
+    if (!buf) break;
+    if (tsdbLastStoreReadAt(f, off + sizeof(fh), buf, len) != TSDB_CODE_SUCCESS ||
+        tsdbLastStoreCrc(buf, len) != crc) {
+      taosMemoryFree(buf);
+      break;
+    }
+
+    int64_t framePayloadOff = off + (int64_t)sizeof(fh);
+    SLastStoreReader r = {.p = buf, .end = buf + len};
+    uint32_t nRec = 0;
+    if (tsdbLastStoreReadBytes(&r, &nRec, sizeof(nRec)) != TSDB_CODE_SUCCESS) {
+      taosMemoryFree(buf);
+      break;
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < nRec; ++i) {
+      uint8_t op = 0;
+      uint8_t keyBuf[LAST_KEY_LEN];
+      if (tsdbLastStoreReadBytes(&r, &op, 1) != TSDB_CODE_SUCCESS ||
+          tsdbLastStoreReadBytes(&r, keyBuf, sizeof(keyBuf)) != TSDB_CODE_SUCCESS) {
+        ok = false;
+        break;
+      }
+      SLastKey key;
+      tsdbLastStoreUnpackKey(keyBuf, &key);
+      if (op == 0) {
+        uint32_t vlen = 0;
+        if (tsdbLastStoreReadBytes(&r, &vlen, sizeof(vlen)) != TSDB_CODE_SUCCESS ||
+            (size_t)(r.end - r.p) < vlen) {
+          ok = false;
+          break;
+        }
+        int64_t valueOff = framePayloadOff + (int64_t)(r.p - buf);
+        SLastStoreReader vr = {.p = r.p, .end = r.p + vlen};
+        SLastCol *pCol = NULL;
+        int32_t dcode = tsdbLastStoreDeserializeCol(&vr, &pCol);
+        if (dcode == TSDB_CODE_SUCCESS && vr.p == vr.end) {
+          tsdbLastStoreIndexPut(pTsdb, &key, valueOff, vlen);
+          tsdbCacheFreeSLastColItem(pCol);
+          taosMemoryFree(pCol);
+          ++nEntries;
+        } else {
+          if (pCol) {
+            tsdbCacheFreeSLastColItem(pCol);
+            taosMemoryFree(pCol);
+          }
+          ok = false;
+          break;
+        }
+        r.p += vlen;
+      } else if (op == 1) {
+        tsdbLastStoreIndexDel(pTsdb, &key);
+        ++nEntries;
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    taosMemoryFree(buf);
+    if (!ok || r.p != r.end) break;
+    off += (int64_t)sizeof(fh) + (int64_t)len;
+    lastGood = off;
+  }
+
+  if (lastGood < size) {
+    TAOS_UNUSED(taosFtruncateFile(f, lastGood));
+  }
+  pTsdb->lastStoreFileSize = lastGood;
+  pTsdb->lastStoreBaseSize = lastGood;
+  if (nEntries > 0) {
+    tsdbInfo("vgId:%d, last store loaded %" PRId64 " records from %s, size:%" PRId64, TD_VID(pTsdb->pVnode), nEntries,
+             pTsdb->lastStorePath, lastGood);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tsdbLastStoreLoadFromFile(STsdb *pTsdb, bool logErrors) {
+  (void)taosThreadRwlockWrlock(&pTsdb->lastStoreIdxLock);
+  int32_t code = tsdbLastStoreLoadFromFileNoLock(pTsdb, logErrors);
+  (void)taosThreadRwlockUnlock(&pTsdb->lastStoreIdxLock);
+  return code;
+}
+
+static int32_t tsdbLastStoreLoadToCache(STsdb *pTsdb) {
+  if (pTsdb == NULL || pTsdb->lastStoreFile == NULL) return TSDB_CODE_SUCCESS;
+  return tsdbLastStoreLoadFromFile(pTsdb, true);
+}
+
+static bool tsdbLastStoreWalHasLogs(STsdb *pTsdb) {
+  char walDir[TD_PATH_MAX] = {0};
+  vnodeGetPrimaryPath(pTsdb->pVnode, false, walDir, sizeof(walDir));
+  size_t len = strlen(walDir);
+  snprintf(walDir + len, sizeof(walDir) - len, "%s%s", TD_DIRSEP, VNODE_WAL_DIR);
+  TdDirPtr pDir = taosOpenDir(walDir);
+  if (pDir == NULL) return false;
+  bool hasLog = false;
+  TdDirEntryPtr pEntry = NULL;
+  while ((pEntry = taosReadDir(pDir)) != NULL) {
+    char *name = taosGetDirEntryName(pEntry);
+    if (name == NULL) continue;
+    size_t nlen = strlen(name);
+    if (nlen >= 4 && strcmp(name + nlen - 4, ".log") == 0) {
+      hasLog = true;
+      break;
+    }
+  }
+  (void)taosCloseDir(&pDir);
+  return hasLog;
+}
+
+static bool tsdbLastStoreIsFreshVnode(STsdb *pTsdb) {
+  if (pTsdb == NULL || pTsdb->pFS == NULL) return false;
+  STFileSystem *fs = (STFileSystem *)pTsdb->pFS;
+  TFileSetArray *fsets = fs->fSetArr;
+  TFileSetArray *arr = fsets;
+  STFileSet *fset = NULL;
+  TARRAY2_FOREACH(arr, fset) {
+    if (fset != NULL && !tsdbTFileSetIsEmpty(fset)) return false;
+  }
+  if (tsdbLastStoreWalHasLogs(pTsdb)) return false;
+  return true;
+}
+
+static int32_t tsdbLastStoreOpen(STsdb *pTsdb) {
+  if (pTsdb == NULL) return TSDB_CODE_SUCCESS;
+  char    dirPath[TD_PATH_MAX] = {0};
+  vnodeGetPrimaryPath(pTsdb->pVnode, false, dirPath, sizeof(dirPath));
+  int32_t pathOff = (int32_t)strlen(dirPath);
+  snprintf(dirPath + pathOff, sizeof(dirPath) - (size_t)pathOff, "%s%s%s%s", TD_DIRSEP, pTsdb->name, TD_DIRSEP,
+           LAST_STORE_DIR_NAME);
+  if (!taosDirExist(dirPath)) {
+    int32_t mrc = taosMkDir(dirPath);
+    if (mrc != 0 && !taosDirExist(dirPath)) {
+      tsdbError("vgId:%d, create last store dir %s failed since %s", TD_VID(pTsdb->pVnode), dirPath, tstrerror(terrno));
+      return terrno;
+    }
+  }
+  snprintf(pTsdb->lastStorePath, sizeof(pTsdb->lastStorePath), "%s%s%s", dirPath, TD_DIRSEP, LAST_STORE_FILE_NAME);
+  TdFilePtr f = taosOpenFile(pTsdb->lastStorePath, TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE);
+  if (f == NULL) {
+    tsdbError("vgId:%d, open last store %s failed since %s", TD_VID(pTsdb->pVnode), pTsdb->lastStorePath,
+              tstrerror(terrno));
+    return terrno;
+  }
+  pTsdb->lastStoreFile = f;
+  pTsdb->lastStoreDirty = NULL;
+  pTsdb->lastStoreDirtyTail = NULL;
+  pTsdb->lastStoreFileSize = 0;
+  pTsdb->lastStoreBaseSize = 0;
+
+  int64_t size = 0, mtime = 0;
+  if (taosFStatFile(f, &size, &mtime) != 0) size = 0;
+
+  char idxPath[TD_PATH_MAX] = {0};
+  snprintf(idxPath, sizeof(idxPath), "%s.idx", pTsdb->lastStorePath);
+
+  bool reused = false;
+#ifndef _WIN32
+  if (size >= LAST_STORE_HDR_SIZE) {
+    uint8_t hdr[LAST_STORE_HDR_SIZE] = {0};
+    if (tsdbLastStoreReadAt(f, 0, hdr, LAST_STORE_HDR_SIZE) == TSDB_CODE_SUCCESS) {
+      uint32_t ver = 0, flags = 0;
+      memcpy(&ver, hdr + 4, sizeof(ver));
+      memcpy(&flags, hdr + 8, sizeof(flags));
+      if (memcmp(hdr, LAST_STORE_MAGIC, 4) == 0 && ver == LAST_STORE_VERSION) {
+        SLastStoreIdx *idx = taosMemoryCalloc(1, sizeof(SLastStoreIdx));
+        if (idx) {
+          int64_t baseSize = 0;
+          if (tsdbLastStoreIdxTryOpenFile(idx, idxPath, size, &baseSize)) {
+            pTsdb->lastStoreIndex = idx;
+            pTsdb->lastStoreFileSize = size;
+            pTsdb->lastStoreBaseSize = baseSize;
+            pTsdb->lastStoreComplete = (flags & LAST_STORE_FLAG_COMPLETE) != 0;
+            reused = true;
+          } else {
+            taosMemoryFree(idx);
+          }
+        }
+      }
+    }
+  }
+#endif
+
+  if (!reused) {
+    int32_t initCap = 1024;
+    if (size >= LAST_STORE_HDR_SIZE) {
+      int64_t est = size / 16;
+      while (initCap < est && initCap < (1 << 24)) initCap <<= 1;
+    }
+    pTsdb->lastStoreIndex = tsdbLastStoreIdxCreateFile(idxPath, initCap);
+    if (pTsdb->lastStoreIndex == NULL) {
+      tsdbError("vgId:%d, create last store index failed", TD_VID(pTsdb->pVnode));
+      tsdbLastStoreClose(pTsdb);
+      return terrno;
+    }
+    if (size < LAST_STORE_HDR_SIZE) {
+      int64_t off = 0;
+      bool complete = tsdbLastStoreIsFreshVnode(pTsdb);
+      pTsdb->lastStoreComplete = complete;
+      int32_t code = tsdbLastStoreWriteHeader(f, &off, complete);
+      if (code != TSDB_CODE_SUCCESS) {
+        tsdbLastStoreClose(pTsdb);
+        return code;
+      }
+      TAOS_UNUSED(taosFsyncFile(f));
+      pTsdb->lastStoreFileSize = off;
+      pTsdb->lastStoreBaseSize = off;
+    } else {
+      int32_t code = tsdbLastStoreLoadFromFile(pTsdb, true);
+      if (code != TSDB_CODE_SUCCESS) {
+        tsdbLastStoreClose(pTsdb);
+        return code;
+      }
+    }
+  }
+  pTsdb->lastStoreReady = true;
+  tsdbLastStoreCleanupTemp(pTsdb->lastStorePath);
+  tsdbInfo("vgId:%d, last store opened %s, size:%" PRId64, TD_VID(pTsdb->pVnode), pTsdb->lastStorePath,
+           pTsdb->lastStoreFileSize);
+  return TSDB_CODE_SUCCESS;
+}
+
+static void tsdbLastStoreClose(STsdb *pTsdb) {
+  if (pTsdb == NULL) return;
+  if (pTsdb->lastStoreIndex) {
+    tsdbLastStoreIdxSyncHeader((SLastStoreIdx *)pTsdb->lastStoreIndex, pTsdb->lastStoreFileSize,
+                               pTsdb->lastStoreBaseSize, pTsdb->lastStoreComplete);
+  }
+  if (pTsdb->lastStoreFile) {
+    TdFilePtr f = (TdFilePtr)pTsdb->lastStoreFile;
+    TAOS_UNUSED(taosFsyncFile(f));
+    (void)taosCloseFile(&f);
+    pTsdb->lastStoreFile = NULL;
+  }
+  tsdbLastStoreDirtyFramesFree((SLastStoreDirtyFrame *)pTsdb->lastStoreDirty);
+  pTsdb->lastStoreDirty = NULL;
+  pTsdb->lastStoreDirtyTail = NULL;
+  if (pTsdb->lastStoreIndex) {
+    tsdbLastStoreIdxDestroy((SLastStoreIdx *)pTsdb->lastStoreIndex);
+    pTsdb->lastStoreIndex = NULL;
+  }
+  pTsdb->lastStoreReady = false;
+}
+
+static void tsdbLastStoreFrameInit(SLastStoreBuf *b) {
+  b->len = 0;
+  uint32_t zero = 0;
+  (void)tsdbLastStoreBufU32(b, zero);
+}
+
+static int32_t tsdbLastStoreFlushFrame(TdFilePtr f, int64_t *pOff, SLastStoreBuf *b, uint32_t *pRecs) {
+  if (*pRecs == 0) return TSDB_CODE_SUCCESS;
+  memcpy(b->p, pRecs, sizeof(*pRecs));
+  int32_t code = tsdbLastStoreWriteFrame(f, pOff, b);
+  if (code == TSDB_CODE_SUCCESS) {
+    *pRecs = 0;
+    b->len = sizeof(*pRecs);
+  }
+  return code;
+}
+
+typedef struct {
+  SLastKey key;
+  int64_t  off;
+  uint32_t len;
+  uint8_t  op;
+} SLastStoreIdxUpd;
+
+static void tsdbLastStoreIndexFrame(STsdb *pTsdb, int64_t frameStart, const uint8_t *payload, size_t len) {
+  if (len < sizeof(uint32_t)) return;
+  uint32_t nRec = 0;
+  memcpy(&nRec, payload, sizeof(nRec));
+  if (nRec == 0) return;
+
+  SLastStoreIdxUpd  stackUpds[64];
+  SLastStoreIdxUpd *upds = (nRec <= 64) ? stackUpds : taosMemoryMalloc((size_t)nRec * sizeof(SLastStoreIdxUpd));
+  if (upds == NULL) return;
+  uint32_t nUpd = 0;
+  const uint8_t *p = payload + sizeof(uint32_t);
+  const uint8_t *end = payload + len;
+  for (uint32_t i = 0; i < nRec; ++i) {
+    if (p >= end) break;
+    uint8_t op = *p++;
+    if ((size_t)(end - p) < LAST_KEY_LEN) break;
+    SLastKey key;
+    tsdbLastStoreUnpackKey(p, &key);
+    p += LAST_KEY_LEN;
+    if (op == 0) {
+      if ((size_t)(end - p) < sizeof(uint32_t)) break;
+      uint32_t vlen = 0;
+      memcpy(&vlen, p, sizeof(vlen));
+      p += sizeof(vlen);
+      if ((size_t)(end - p) < vlen) break;
+      upds[nUpd++] = (SLastStoreIdxUpd){.key = key,
+                                        .off = frameStart + LAST_STORE_FRAME_HDR + (int64_t)(p - payload),
+                                        .len = vlen,
+                                        .op = 0};
+      p += vlen;
+    } else if (op == 1) {
+      upds[nUpd++] = (SLastStoreIdxUpd){.key = key, .op = 1};
+    } else {
+      break;
+    }
+  }
+
+  if (nUpd > 0) {
+    (void)taosThreadRwlockWrlock(&pTsdb->lastStoreIdxLock);
+    for (uint32_t i = 0; i < nUpd; ++i) {
+      if (upds[i].op == 0) {
+        tsdbLastStoreIndexPut(pTsdb, &upds[i].key, upds[i].off, upds[i].len);
+      } else {
+        tsdbLastStoreIndexDel(pTsdb, &upds[i].key);
+      }
+    }
+    (void)taosThreadRwlockUnlock(&pTsdb->lastStoreIdxLock);
+  }
+  if (upds != stackUpds) taosMemoryFree(upds);
+}
+
+static int32_t tsdbLastStoreWriteOne(SLastStoreBuf *frame, const uint8_t *key, const SLastCol *pCol) {
+  SLastStoreBuf val = {0};
+  uint8_t op = (pCol == NULL) ? 1 : 0;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if ((code = tsdbLastStoreBufU8(frame, op)) != 0) goto _end;
+  if ((code = tsdbLastStoreBufAppend(frame, key, LAST_KEY_LEN)) != 0) goto _end;
+  if (op == 0) {
+    if ((code = tsdbLastStoreSerializeCol(pCol, &val)) != 0) goto _end;
+    if ((code = tsdbLastStoreBufU32(frame, (uint32_t)val.len)) != 0) goto _end;
+    if ((code = tsdbLastStoreBufAppend(frame, val.p, val.len)) != 0) goto _end;
+  }
+_end:
+  if (val.p) taosMemoryFree(val.p);
+  return code;
+}
+
+static int32_t tsdbLastStoreCompact(STsdb *pTsdb) {
+  size_t    pathLen = strlen(pTsdb->lastStorePath) + 8;
+  char     *tmpPath = taosMemoryMalloc(pathLen);
+  if (!tmpPath) return terrno;
+  snprintf(tmpPath, pathLen, "%s.tmp", pTsdb->lastStorePath);
+  (void)taosRemoveFile(tmpPath);
+
+  TdFilePtr nf = taosOpenFile(tmpPath, TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE | TD_FILE_TRUNC);
+  if (nf == NULL) {
+    int32_t e = terrno;
+    taosMemoryFree(tmpPath);
+    return e;
+  }
+  int64_t off = 0;
+  int32_t code = tsdbLastStoreWriteHeader(nf, &off, pTsdb->lastStoreComplete);
+  SLastStoreBuf frame = {0};
+  uint32_t recs = 0;
+  tsdbLastStoreFrameInit(&frame);
+
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  if (code == TSDB_CODE_SUCCESS && pTsdb->lastStoreIndex != NULL) {
+    SLastStoreIdx *idx = (SLastStoreIdx *)pTsdb->lastStoreIndex;
+    for (int32_t i = 0; i < idx->cap && code == TSDB_CODE_SUCCESS; ++i) {
+      SLastStoreIdxSlot *sl = &idx->slots[i];
+      if (sl->state != 1) continue;
+      uint8_t key[LAST_KEY_LEN];
+      tsdbLastStorePackKey(&sl->key, key);
+      SLastCol *pCol = NULL;
+      if (tsdbLastStoreGet(pTsdb, &sl->key, &pCol) == TSDB_CODE_SUCCESS) {
+        code = tsdbLastStoreWriteOne(&frame, key, pCol);
+        if (pCol) {
+          tsdbCacheFreeSLastColItem(pCol);
+          taosMemoryFree(pCol);
+        }
+        recs++;
+        if (code == TSDB_CODE_SUCCESS && recs >= LAST_STORE_FRAME_RECS) {
+          code = tsdbLastStoreFlushFrame(nf, &off, &frame, &recs);
+        }
+      }
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    code = tsdbLastStoreFlushFrame(nf, &off, &frame, &recs);
+  }
+  if (frame.p) taosMemoryFree(frame.p);
+  if (code == TSDB_CODE_SUCCESS) TAOS_UNUSED(taosFsyncFile(nf));
+  if (code == TSDB_CODE_SUCCESS) {
+    TdFilePtr oldf = (TdFilePtr)pTsdb->lastStoreFile;
+    if (oldf) (void)taosCloseFile(&oldf);
+    pTsdb->lastStoreFile = NULL;
+    code = taosRenameFile(tmpPath, pTsdb->lastStorePath);
+    if (code == TSDB_CODE_SUCCESS) {
+      TdFilePtr rf = taosOpenFile(pTsdb->lastStorePath, TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE);
+      if (rf == NULL) code = terrno;
+      pTsdb->lastStoreFile = rf;
+    }
+    if (code == TSDB_CODE_SUCCESS) {
+      (void)taosThreadRwlockWrlock(&pTsdb->lastStoreIdxLock);
+      if (pTsdb->lastStoreIndex) {
+        SLastStoreIdx *idx = (SLastStoreIdx *)pTsdb->lastStoreIndex;
+        memset(idx->slots, 0, (size_t)idx->cap * sizeof(SLastStoreIdxSlot));
+        idx->used = 0;
+        idx->tomb = 0;
+      }
+      pTsdb->lastStoreFileSize = off;
+      pTsdb->lastStoreBaseSize = off;
+      if (pTsdb->lastStoreFile != NULL) {
+        int64_t oldSize = pTsdb->lastStoreFileSize;
+        pTsdb->lastStoreFileSize = 0;
+        (void)tsdbLastStoreLoadFromFileNoLock(pTsdb, false);
+        pTsdb->lastStoreFileSize = oldSize;
+      }
+      tsdbLastStoreIdxShrinkIfNeeded((SLastStoreIdx *)pTsdb->lastStoreIndex);
+      (void)taosThreadRwlockUnlock(&pTsdb->lastStoreIdxLock);
+      atomic_store_64((volatile int64_t *)&pTsdb->lastStoreMapGen, pTsdb->lastStoreMapGen + 1);
+      tsdbInfo("vgId:%d, last store compacted to %" PRId64 " bytes", TD_VID(pTsdb->pVnode), off);
+    } else {
+      tsdbError("vgId:%d, last store compact finish failed since %s", TD_VID(pTsdb->pVnode), tstrerror(code));
+    }
+  } else {
+    tsdbError("vgId:%d, last store compact failed since %s", TD_VID(pTsdb->pVnode), tstrerror(code));
+  }
+  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+  (void)taosCloseFile(&nf);
+  taosMemoryFree(tmpPath);
+  return code;
+}
+
+static int32_t tsdbLastStoreCommit(STsdb *pTsdb) {
+  if (pTsdb == NULL || !pTsdb->lastStoreReady || pTsdb->lastStoreFile == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  bool    doCompact = false;
+
+  (void)taosThreadMutexLock(&pTsdb->lastStoreCommitMutex);
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  SLastStoreDirtyFrame *fr = (SLastStoreDirtyFrame *)pTsdb->lastStoreDirty;
+  if (fr == NULL) {
+    (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+    (void)taosThreadMutexUnlock(&pTsdb->lastStoreCommitMutex);
+    return TSDB_CODE_SUCCESS;
+  }
+  pTsdb->lastStoreDirty = NULL;
+  pTsdb->lastStoreDirtyTail = NULL;
+  TdFilePtr f = (TdFilePtr)pTsdb->lastStoreFile;
+  int64_t   off = pTsdb->lastStoreFileSize;
+  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+
+  while (fr != NULL) {
+    SLastStoreDirtyFrame *next = fr->next;
+    if (fr->recs > 0) {
+      memcpy(fr->payload.p, &fr->recs, sizeof(uint32_t));
+      int64_t frameStart = off;
+      code = tsdbLastStoreWriteFrame(f, &off, &fr->payload);
+      if (code != TSDB_CODE_SUCCESS) {
+        taosMemoryFree(fr->payload.p);
+        taosMemoryFree(fr);
+        tsdbLastStoreDirtyFramesFree(next);
+        break;
+      }
+      tsdbLastStoreIndexFrame(pTsdb, frameStart, fr->payload.p, fr->payload.len);
+    }
+    taosMemoryFree(fr->payload.p);
+    taosMemoryFree(fr);
+    fr = next;
+  }
+
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  pTsdb->lastStoreFileSize = off;
+  if (code == TSDB_CODE_SUCCESS && !pTsdb->lastStoreBuilding &&
+      off > pTsdb->lastStoreBaseSize * 2 + LAST_STORE_COMPACT_SLACK) {
+    doCompact = true;
+  }
+  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+
+  if (code == TSDB_CODE_SUCCESS && doCompact) {
+    (void)tsdbLastStoreCompact(pTsdb);
+  }
+  (void)taosThreadMutexUnlock(&pTsdb->lastStoreCommitMutex);
+  if (code != TSDB_CODE_SUCCESS) {
+    tsdbError("vgId:%d, last store commit failed since %s", TD_VID(pTsdb->pVnode), tstrerror(code));
+  }
+  return code;
 }
 
 static int32_t tsdbCacheUpdateNoLock(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray *updCtxArray);
@@ -880,7 +1742,7 @@ static int32_t tsdbLoadFromImemOnce(SMemTable *imem, int64_t suid, int64_t uid, 
   SSHashObj   *iColHash = NULL;
   int32_t      sver;
   int32_t      nCol;
-  SArray      *ctxArray = pTsdb->rCache.ctxArray;
+  SArray      *ctxArray = pTsdb->lastCacheCtx.ctxArray;
   STsdbRowKey  tsdbRowKey = {0};
   STSDBRowIter iter = {0};
 
@@ -923,7 +1785,7 @@ static int32_t tsdbLoadFromImemOnce(SMemTable *imem, int64_t suid, int64_t uid, 
   // iter first row to last_row/last col values to ctxArray, and mark last null col ids
   sver = TSDBROW_SVERSION(pMemRow);
   TAOS_CHECK_GOTO(tsdbUpdateSkm(pTsdb, suid, uid, sver), &lino, _exit);
-  pTSchema = pTsdb->rCache.pTSchema;
+  pTSchema = pTsdb->lastCacheCtx.pTSchema;
   nCol = pTSchema->numOfCols;
 
   tsdbRowGetKey(pMemRow, &tsdbRowKey);
@@ -966,7 +1828,7 @@ static int32_t tsdbLoadFromImemOnce(SMemTable *imem, int64_t suid, int64_t uid, 
 
     sver = TSDBROW_SVERSION(pMemRow);
     TAOS_CHECK_EXIT(tsdbUpdateSkm(pTsdb, suid, uid, sver));
-    pTSchema = pTsdb->rCache.pTSchema;
+    pTSchema = pTsdb->lastCacheCtx.pTSchema;
 
     STsdbRowKey tsdbRowKey = {0};
     tsdbRowGetKey(pMemRow, &tsdbRowKey);
@@ -1070,40 +1932,18 @@ _exit:
 int32_t tsdbCacheCommit(STsdb *pTsdb) {
   int32_t code = 0;
 
-  // 0, tsdbCacheUpdateFromIMem if updateCacheBatch
-  // flush dirty data of lru into rocks
-  // 4, and update when writing if !updateCacheBatch
-  // 5, merge cache & mem if updateCacheBatch
-
+  // update the in-memory last cache from the memtable being committed
   if (tsUpdateCacheBatch) {
     code = tsdbCacheUpdateFromIMem(pTsdb);
     if (code) {
       tsdbError("vgId:%d, %s failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__, tstrerror(code));
-
-      TAOS_RETURN(code);
     }
   }
 
-  char      *err = NULL;
-  SLRUCache *pCache = pTsdb->lruCache;
-  // rocksdb_writebatch_t *wb = pTsdb->rCache.writebatch;
+  // persist the entries changed since the previous commit into <tsdb path>/last.db
+  int32_t storeCode = tsdbLastStoreCommit(pTsdb);
+  if (code == 0) code = storeCode;
 
-  (void)taosThreadMutexLock(&pTsdb->lruMutex);
-
-  taosLRUCacheApply(pCache, tsdbCacheFlushDirty, pTsdb);
-
-#ifdef USE_ROCKSDB
-  rocksMayWrite(pTsdb, true);
-  rocksdb_flush(pTsdb->rCache.db, pTsdb->rCache.flushoptions, &err);
-#endif
-  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
-#ifdef USE_ROCKSDB
-  if (NULL != err) {
-    tsdbError("vgId:%d, %s failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__, err);
-    rocksdb_free(err);
-    code = TSDB_CODE_FAILED;
-  }
-#endif
   TAOS_RETURN(code);
 }
 
@@ -1191,49 +2031,15 @@ void tsdbCacheFreeSLastColItem(void *pItem) {
   }
 }
 
-static void tsdbCacheDeleter(const void *key, size_t klen, void *value, void *ud) {
-  SLastCol *pLastCol = (SLastCol *)value;
-
-  if (pLastCol->dirty) {
-    if (tsdbCacheFlushDirty(key, klen, pLastCol, ud) != 0) {
-      STsdb *pTsdb = (STsdb *)ud;
-      tsdbTrace("tsdb/cache: vgId:%d, flush cache %s failed at line %d.", TD_VID(pTsdb->pVnode), __func__, __LINE__);
-    }
-  }
-
-  for (uint8_t i = 0; i < pLastCol->rowKey.numOfPKs; ++i) {
-    SValue *pValue = &pLastCol->rowKey.pks[i];
-    if (IS_VAR_DATA_TYPE(pValue->type)) {
-      taosMemoryFree(pValue->pData);
-    }
-  }
-
-  if (IS_VAR_DATA_TYPE(pLastCol->colVal.value.type) ||
-      pLastCol->colVal.value.type == TSDB_DATA_TYPE_DECIMAL /* && pLastCol->colVal.value.nData > 0*/) {
-    taosMemoryFree(pLastCol->colVal.value.pData);
-  }
-
-  taosMemoryFree(value);
-}
-
-static void tsdbCacheOverWriter(const void *key, size_t klen, void *value, void *ud) {
-  SLastCol *pLastCol = (SLastCol *)value;
-  pLastCol->dirty = 0;
-}
-
-static int32_t tsdbCachePutToLRU(STsdb *pTsdb, SLastKey *pLastKey, SLastCol *pLastCol, int8_t dirty);
-
 static int32_t tsdbCacheNewTableColumn(STsdb *pTsdb, int64_t uid, int16_t cid, int8_t col_type, int8_t lflag) {
-  int32_t code = 0, lino = 0;
+  int32_t code = 0;
 
-  SLRUCache *pCache = pTsdb->lruCache;
-  // rocksdb_writebatch_t *wb = pTsdb->rCache.writebatch;
   SRowKey  emptyRowKey = {.ts = TSKEY_MIN, .numOfPKs = 0};
   SLastCol emptyCol = {
       .rowKey = emptyRowKey, .colVal = COL_VAL_NONE(cid, col_type), .dirty = 1, .cacheStatus = TSDB_LAST_CACHE_VALID};
 
   SLastKey *pLastKey = &(SLastKey){.lflag = lflag, .uid = uid, .cid = cid};
-  code = tsdbCachePutToLRU(pTsdb, pLastKey, &emptyCol, 1);
+  tsdbLastStoreMarkDirty(pTsdb, pLastKey, 0, &emptyCol);
   if (code) {
     tsdbError("vgId:%d, %s failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__, tstrerror(code));
   }
@@ -1241,225 +2047,25 @@ static int32_t tsdbCacheNewTableColumn(STsdb *pTsdb, int64_t uid, int16_t cid, i
   TAOS_RETURN(code);
 }
 
-int32_t tsdbCacheCommitNoLock(STsdb *pTsdb) {
-  int32_t code = 0;
-  char   *err = NULL;
+static int32_t tsdbCacheDropTableColumn(STsdb *pTsdb, int64_t uid, int16_t cid, bool hasPrimaryKey) {
+  (void)hasPrimaryKey;
+  SLastKey keys[2] = {{.lflag = LFLAG_LAST, .uid = uid, .cid = cid},
+                      {.lflag = LFLAG_LAST_ROW, .uid = uid, .cid = cid}};
 
-  SLRUCache *pCache = pTsdb->lruCache;
-  // rocksdb_writebatch_t *wb = pTsdb->rCache.writebatch;
+  for (int i = 0; i < 2; i++) {
+    tsdbLastStoreMarkDirty(pTsdb, &keys[i], 1, NULL);
+  }
 
-  taosLRUCacheApply(pCache, tsdbCacheFlushDirty, pTsdb);
-#ifdef USE_ROCKSDB
-  rocksMayWrite(pTsdb, true);
-  rocksdb_flush(pTsdb->rCache.db, pTsdb->rCache.flushoptions, &err);
-  if (NULL != err) {
-    tsdbError("vgId:%d, %s failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__, err);
-    rocksdb_free(err);
-    code = TSDB_CODE_FAILED;
-  }
-#endif
-  TAOS_RETURN(code);
-}
-
-static int32_t tsdbCacheGetValuesFromRocks(STsdb *pTsdb, size_t numKeys, const char *const *ppKeysList,
-                                           size_t *pKeysListSizes, char ***pppValuesList, size_t **ppValuesListSizes) {
-#ifdef USE_ROCKSDB
-  char **valuesList = taosMemoryCalloc(numKeys, sizeof(char *));
-  if (!valuesList) return terrno;
-  size_t *valuesListSizes = taosMemoryCalloc(numKeys, sizeof(size_t));
-  if (!valuesListSizes) {
-    taosMemoryFreeClear(valuesList);
-    return terrno;
-  }
-  char **errs = taosMemoryCalloc(numKeys, sizeof(char *));
-  if (!errs) {
-    taosMemoryFreeClear(valuesList);
-    taosMemoryFreeClear(valuesListSizes);
-    return terrno;
-  }
-  rocksdb_multi_get(pTsdb->rCache.db, pTsdb->rCache.readoptions, numKeys, ppKeysList, pKeysListSizes, valuesList,
-                    valuesListSizes, errs);
-  for (size_t i = 0; i < numKeys; ++i) {
-    rocksdb_free(errs[i]);
-  }
-  taosMemoryFreeClear(errs);
-
-  *pppValuesList = valuesList;
-  *ppValuesListSizes = valuesListSizes;
-#endif
   TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
-// If the last cache entry for `pKey` is currently resident in the LRU and dirty, queue it into
-// pTsdb->rCache.writebatch and clear its dirty flag. Only a single O(1) point lookup; does not
-// touch any other cache entry and does not commit the writebatch (caller does that once, in bulk).
-static void tsdbCacheFlushKeyIfDirty(STsdb *pTsdb, const SLastKey *pKey) {
-  SLRUCache *pCache = pTsdb->lruCache;
-  LRUHandle *h = taosLRUCacheLookup(pCache, pKey, ROCKS_KEY_LEN);
-  if (h) {
-    SLastCol *pLastCol = (SLastCol *)taosLRUCacheValue(pCache, h);
-    if (pLastCol->dirty) {
-      (void)tsdbCacheFlushDirty(pKey, ROCKS_KEY_LEN, pLastCol, pTsdb);
-    }
-    tsdbLRUCacheRelease(pCache, h, false);
-  }
-}
-
-// Same as above, for both the LAST and LAST_ROW keys of one (uid, cid) column.
-static void tsdbCacheFlushTableColumnIfDirty(STsdb *pTsdb, int64_t uid, int16_t cid) {
-  SLastKey key = {.lflag = LFLAG_LAST, .uid = uid, .cid = cid};
-  tsdbCacheFlushKeyIfDirty(pTsdb, &key);
-  key.lflag = LFLAG_LAST_ROW;
-  tsdbCacheFlushKeyIfDirty(pTsdb, &key);
-}
-
-static int32_t tsdbCacheDropTableColumn(STsdb *pTsdb, int64_t uid, int16_t cid, bool hasPrimaryKey) {
-  int32_t code = 0;
-
-  // build keys & multi get from rocks
-  char **keys_list = taosMemoryCalloc(2, sizeof(char *));
-  if (!keys_list) {
-    return terrno;
-  }
-  size_t *keys_list_sizes = taosMemoryCalloc(2, sizeof(size_t));
-  if (!keys_list_sizes) {
-    taosMemoryFree(keys_list);
-    return terrno;
-  }
-  const size_t klen = ROCKS_KEY_LEN;
-
-  char *keys = taosMemoryCalloc(2, sizeof(SLastKey));
-  if (!keys) {
-    taosMemoryFree(keys_list);
-    taosMemoryFree(keys_list_sizes);
-    return terrno;
-  }
-  ((SLastKey *)keys)[0] = (SLastKey){.lflag = LFLAG_LAST, .uid = uid, .cid = cid};
-  ((SLastKey *)keys)[1] = (SLastKey){.lflag = LFLAG_LAST_ROW, .uid = uid, .cid = cid};
-
-  keys_list[0] = keys;
-  keys_list[1] = keys + sizeof(SLastKey);
-  keys_list_sizes[0] = klen;
-  keys_list_sizes[1] = klen;
-
-  char  **values_list = NULL;
-  size_t *values_list_sizes = NULL;
-
-  // was written by caller
-  // rocksMayWrite(pTsdb, true); // flush writebatch cache
-
-  TAOS_CHECK_GOTO(tsdbCacheGetValuesFromRocks(pTsdb, 2, (const char *const *)keys_list, keys_list_sizes, &values_list,
-                                              &values_list_sizes),
-                  NULL, _exit);
-#ifdef USE_ROCKSDB
-  rocksdb_writebatch_t *wb = pTsdb->rCache.writebatch;
-#endif
-  {
-#ifdef USE_ROCKSDB
-    SLastCol *pLastCol = NULL;
-    if (values_list[0] != NULL) {
-      code = tsdbCacheDeserialize(values_list[0], values_list_sizes[0], &pLastCol);
-      if (code != TSDB_CODE_SUCCESS) {
-        tsdbError("vgId:%d, %s deserialize failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-                  tstrerror(code));
-        goto _exit;
-      }
-      if (NULL != pLastCol) {
-        rocksdb_writebatch_delete(wb, keys_list[0], klen);
-      }
-      taosMemoryFreeClear(pLastCol);
-    }
-
-    pLastCol = NULL;
-    if (values_list[1] != NULL) {
-      code = tsdbCacheDeserialize(values_list[1], values_list_sizes[1], &pLastCol);
-      if (code != TSDB_CODE_SUCCESS) {
-        tsdbError("vgId:%d, %s deserialize failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-                  tstrerror(code));
-        goto _exit;
-      }
-      if (NULL != pLastCol) {
-        rocksdb_writebatch_delete(wb, keys_list[1], klen);
-      }
-      taosMemoryFreeClear(pLastCol);
-    }
-
-    rocksdb_free(values_list[0]);
-    rocksdb_free(values_list[1]);
-#endif
-
-    for (int i = 0; i < 2; i++) {
-      LRUHandle *h = taosLRUCacheLookup(pTsdb->lruCache, keys_list[i], klen);
-      if (h) {
-        tsdbLRUCacheRelease(pTsdb->lruCache, h, true);
-        taosLRUCacheErase(pTsdb->lruCache, keys_list[i], klen);
-      }
-    }
-  }
-
-_exit:
-  taosMemoryFree(keys_list[0]);
-
-  taosMemoryFree(keys_list);
-  taosMemoryFree(keys_list_sizes);
-  taosMemoryFree(values_list);
-  taosMemoryFree(values_list_sizes);
-
-  TAOS_RETURN(code);
-}
-
 int32_t tsdbCacheNewTable(STsdb *pTsdb, tb_uid_t uid, tb_uid_t suid, const SSchemaWrapper *pSchemaRow) {
-  int32_t code = 0;
-
-  (void)taosThreadMutexLock(&pTsdb->lruMutex);
-
-  if (suid < 0) {
-    for (int i = 0; i < pSchemaRow->nCols; ++i) {
-      int16_t cid = pSchemaRow->pSchema[i].colId;
-      int8_t  col_type = pSchemaRow->pSchema[i].type;
-
-      code = tsdbCacheNewTableColumn(pTsdb, uid, cid, col_type, LFLAG_LAST_ROW);
-      if (code != TSDB_CODE_SUCCESS) {
-        tsdbTrace("vgId:%d, %s new table column failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-                  tstrerror(code));
-      }
-      code = tsdbCacheNewTableColumn(pTsdb, uid, cid, col_type, LFLAG_LAST);
-      if (code != TSDB_CODE_SUCCESS) {
-        tsdbTrace("vgId:%d, %s new table column failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-                  tstrerror(code));
-      }
-    }
-  } else {
-    STSchema *pTSchema = NULL;
-    code = metaGetTbTSchemaEx(pTsdb->pVnode->pMeta, suid, uid, -1, &pTSchema);
-    if (code != TSDB_CODE_SUCCESS) {
-      (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
-
-      TAOS_RETURN(code);
-    }
-
-    for (int i = 0; i < pTSchema->numOfCols; ++i) {
-      int16_t cid = pTSchema->columns[i].colId;
-      int8_t  col_type = pTSchema->columns[i].type;
-
-      code = tsdbCacheNewTableColumn(pTsdb, uid, cid, col_type, LFLAG_LAST_ROW);
-      if (code != TSDB_CODE_SUCCESS) {
-        tsdbTrace("vgId:%d, %s new table column failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-                  tstrerror(code));
-      }
-      code = tsdbCacheNewTableColumn(pTsdb, uid, cid, col_type, LFLAG_LAST);
-      if (code != TSDB_CODE_SUCCESS) {
-        tsdbTrace("vgId:%d, %s new table column failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-                  tstrerror(code));
-      }
-    }
-
-    taosMemoryFree(pTSchema);
-  }
-
-  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
-
-  TAOS_RETURN(code);
+  (void)uid;
+  (void)suid;
+  (void)pSchemaRow;
+  /* A newly created table has no data yet; missing keys resolve to the same
+   * empty value as an explicit empty last.db entry, so avoid persisting them. */
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
 int32_t tsdbCacheDropTable(STsdb *pTsdb, tb_uid_t uid, tb_uid_t suid, SSchemaWrapper *pSchemaRow) {
@@ -1473,14 +2079,6 @@ int32_t tsdbCacheDropTable(STsdb *pTsdb, tb_uid_t uid, tb_uid_t suid, SSchemaWra
     if (nCols >= 2) {
       hasPrimayKey = (pSchemaRow->pSchema[1].flags & COL_IS_KEY) ? true : false;
     }
-
-    // Phase 1: queue this table's own dirty last cache entries (O(1) point lookup per key,
-    // does not touch any other table's cache entries); Phase 2: commit whatever got queued
-    // once, so the multi_get in Phase 3 observes accurate state.
-    for (int i = 0; i < nCols; ++i) {
-      tsdbCacheFlushTableColumnIfDirty(pTsdb, uid, pSchemaRow->pSchema[i].colId);
-    }
-    rocksMayWrite(pTsdb, true);
 
     for (int i = 0; i < nCols; ++i) {
       int16_t cid = pSchemaRow->pSchema[i].colId;
@@ -1507,11 +2105,6 @@ int32_t tsdbCacheDropTable(STsdb *pTsdb, tb_uid_t uid, tb_uid_t suid, SSchemaWra
     }
 
     for (int i = 0; i < nCols; ++i) {
-      tsdbCacheFlushTableColumnIfDirty(pTsdb, uid, pTSchema->columns[i].colId);
-    }
-    rocksMayWrite(pTsdb, true);
-
-    for (int i = 0; i < nCols; ++i) {
       int16_t cid = pTSchema->columns[i].colId;
 
       code = tsdbCacheDropTableColumn(pTsdb, uid, cid, hasPrimayKey);
@@ -1523,8 +2116,6 @@ int32_t tsdbCacheDropTable(STsdb *pTsdb, tb_uid_t uid, tb_uid_t suid, SSchemaWra
 
     taosMemoryFree(pTSchema);
   }
-
-  rocksMayWrite(pTsdb, false);
 
   (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
 
@@ -1550,17 +2141,6 @@ int32_t tsdbCacheDropSubTables(STsdb *pTsdb, SArray *uids, tb_uid_t suid) {
     hasPrimayKey = (pTSchema->columns[1].flags & COL_IS_KEY) ? true : false;
   }
 
-  // Phase 1: queue dirty last cache entries for every (uid, cid) in this whole batch (still
-  // O(batch size), not O(vnode cache size)); Phase 2: commit the queued batch exactly once,
-  // matching the existing "one commit per batch, not per child table" intent.
-  for (int i = 0; i < TARRAY_SIZE(uids); ++i) {
-    int64_t uid = ((tb_uid_t *)TARRAY_DATA(uids))[i];
-    for (int j = 0; j < nCols; ++j) {
-      tsdbCacheFlushTableColumnIfDirty(pTsdb, uid, pTSchema->columns[j].colId);
-    }
-  }
-  rocksMayWrite(pTsdb, true);
-
   for (int i = 0; i < TARRAY_SIZE(uids); ++i) {
     int64_t uid = ((tb_uid_t *)TARRAY_DATA(uids))[i];
 
@@ -1576,8 +2156,6 @@ int32_t tsdbCacheDropSubTables(STsdb *pTsdb, SArray *uids, tb_uid_t suid) {
   }
 
   taosMemoryFree(pTSchema);
-
-  rocksMayWrite(pTsdb, false);
 
   (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
 
@@ -1599,7 +2177,6 @@ int32_t tsdbCacheNewNTableColumn(STsdb *pTsdb, int64_t uid, int16_t cid, int8_t 
     tsdbTrace("vgId:%d, %s new table column failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
               tstrerror(code));
   }
-  // rocksMayWrite(pTsdb, true, false, false);
   (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
 
   TAOS_RETURN(code);
@@ -1610,19 +2187,11 @@ int32_t tsdbCacheDropNTableColumn(STsdb *pTsdb, int64_t uid, int16_t cid, bool h
 
   (void)taosThreadMutexLock(&pTsdb->lruMutex);
 
-  code = tsdbCacheCommitNoLock(pTsdb);
-  if (code != TSDB_CODE_SUCCESS) {
-    tsdbTrace("vgId:%d, %s commit with no lock failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-              tstrerror(code));
-  }
-
   code = tsdbCacheDropTableColumn(pTsdb, uid, cid, hasPrimayKey);
   if (code != TSDB_CODE_SUCCESS) {
     tsdbTrace("vgId:%d, %s drop table column failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
               tstrerror(code));
   }
-
-  rocksMayWrite(pTsdb, false);
 
   (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
 
@@ -1649,7 +2218,6 @@ int32_t tsdbCacheNewSTableColumn(STsdb *pTsdb, SArray *uids, int16_t cid, int8_t
     }
   }
 
-  // rocksMayWrite(pTsdb, true, false, false);
   (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
   TAOS_RETURN(code);
 }
@@ -1658,12 +2226,6 @@ int32_t tsdbCacheDropSTableColumn(STsdb *pTsdb, SArray *uids, int16_t cid, bool 
   int32_t code = 0;
 
   (void)taosThreadMutexLock(&pTsdb->lruMutex);
-
-  code = tsdbCacheCommitNoLock(pTsdb);
-  if (code != TSDB_CODE_SUCCESS) {
-    tsdbTrace("vgId:%d, %s commit with no lock failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-              tstrerror(code));
-  }
 
   for (int i = 0; i < TARRAY_SIZE(uids); ++i) {
     int64_t uid = ((tb_uid_t *)TARRAY_DATA(uids))[i];
@@ -1674,8 +2236,6 @@ int32_t tsdbCacheDropSTableColumn(STsdb *pTsdb, SArray *uids, int16_t cid, bool 
                 tstrerror(code));
     }
   }
-
-  rocksMayWrite(pTsdb, false);
 
   (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
 
@@ -1714,70 +2274,14 @@ static void tsdbCacheUpdateLastColToNone(SLastCol *pLastCol, ELastCacheStatus ca
   pLastCol->cacheStatus = cacheStatus;
 }
 
-static int32_t tsdbCachePutToRocksdb(STsdb *pTsdb, SLastKey *pLastKey, SLastCol *pLastCol) {
-  int32_t code = 0;
-#ifdef USE_ROCKSDB
-  char  *rocks_value = NULL;
-  size_t vlen = 0;
-
-  code = tsdbCacheSerialize(pLastCol, &rocks_value, &vlen);
-  if (code) {
-    tsdbError("tsdb/cache/putrocks: vgId:%d, serialize failed since %s.", TD_VID(pTsdb->pVnode), tstrerror(code));
-    TAOS_RETURN(code);
-  }
-
-  rocksdb_writebatch_t *wb = pTsdb->rCache.writebatch;
-  (void)taosThreadMutexLock(&pTsdb->rCache.writeBatchMutex);
-  rocksdb_writebatch_put(wb, (char *)pLastKey, ROCKS_KEY_LEN, rocks_value, vlen);
-  (void)taosThreadMutexUnlock(&pTsdb->rCache.writeBatchMutex);
-
-  taosMemoryFree(rocks_value);
-#endif
-  TAOS_RETURN(code);
-}
-
-static int32_t tsdbCachePutToLRU(STsdb *pTsdb, SLastKey *pLastKey, SLastCol *pLastCol, int8_t dirty) {
-  int32_t code = 0, lino = 0;
-
-  SLastCol *pLRULastCol = taosMemoryCalloc(1, sizeof(SLastCol));
-  if (!pLRULastCol) {
-    return terrno;
-  }
-
-  size_t charge = 0;
-  *pLRULastCol = *pLastCol;
-  pLRULastCol->dirty = dirty;
-  TAOS_CHECK_EXIT(tsdbCacheReallocSLastCol(pLRULastCol, &charge));
-
-  LRUStatus status = taosLRUCacheInsert(pTsdb->lruCache, pLastKey, ROCKS_KEY_LEN, pLRULastCol, charge, tsdbCacheDeleter,
-                                        tsdbCacheOverWriter, NULL, TAOS_LRU_PRIORITY_LOW, pTsdb);
-  if (TAOS_LRU_STATUS_OK != status && TAOS_LRU_STATUS_OK_OVERWRITTEN != status) {
-    tsdbError("vgId:%d, %s failed at line %d status %d.", TD_VID(pTsdb->pVnode), __func__, __LINE__, status);
-    code = TSDB_CODE_FAILED;
-    pLRULastCol = NULL;
-  }
-
-_exit:
-  if (TSDB_CODE_SUCCESS != code) {
-    taosMemoryFree(pLRULastCol);
-    tsdbError("tsdb/cache/putlru: vgId:%d, failed at line %d since %s.", TD_VID(pTsdb->pVnode), lino, tstrerror(code));
-  }
-
-  TAOS_RETURN(code);
-}
-
 static int32_t tsdbCacheUpdateNoLock(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray *updCtxArray) {
+  (void)suid;
   if (!updCtxArray || TARRAY_SIZE(updCtxArray) == 0) {
     TAOS_RETURN(TSDB_CODE_SUCCESS);
   }
 
-  int32_t code = 0, lino = 0;
-
-  int        num_keys = TARRAY_SIZE(updCtxArray);
-  SArray    *remainCols = NULL;
-  SLRUCache *pCache = pTsdb->lruCache;
-
-  for (int i = 0; i < num_keys; ++i) {
+  int numKeys = TARRAY_SIZE(updCtxArray);
+  for (int i = 0; i < numKeys; ++i) {
     SLastUpdateCtx *updCtx = &((SLastUpdateCtx *)TARRAY_DATA(updCtxArray))[i];
     int8_t          lflag = updCtx->lflag;
     SRowKey        *pRowKey = &updCtx->tsdbRowKey.key;
@@ -1787,159 +2291,13 @@ static int32_t tsdbCacheUpdateNoLock(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, 
       continue;
     }
 
-    SLastKey  *key = &(SLastKey){.lflag = lflag, .uid = uid, .cid = pColVal->cid};
-    LRUHandle *h = taosLRUCacheLookup(pCache, key, ROCKS_KEY_LEN);
-    if (h) {
-      SLastCol *pLastCol = (SLastCol *)taosLRUCacheValue(pCache, h);
-      if (pLastCol->cacheStatus != TSDB_LAST_CACHE_NO_CACHE) {
-        int32_t cmp_res = tRowKeyCompare(&pLastCol->rowKey, pRowKey);
-        if (cmp_res < 0 || (cmp_res == 0 && !COL_VAL_IS_NONE(pColVal))) {
-          SLastCol newLastCol = {
-              .rowKey = *pRowKey, .colVal = *pColVal, .dirty = 1, .cacheStatus = TSDB_LAST_CACHE_VALID};
-          code = tsdbCachePutToLRU(pTsdb, key, &newLastCol, 1);
-        }
-      }
-
-      tsdbLRUCacheRelease(pCache, h, false);
-      TAOS_CHECK_EXIT(code);
-    } else {
-      if (!remainCols) {
-        remainCols = taosArrayInit(num_keys * 2, sizeof(SIdxKey));
-        if (!remainCols) {
-          TAOS_CHECK_GOTO(terrno, &lino, _exit);
-        }
-      }
-      if (!taosArrayPush(remainCols, &(SIdxKey){i, *key})) {
-        TAOS_CHECK_GOTO(terrno, &lino, _exit);
-      }
-    }
+    SLastKey key = {.lflag = lflag, .uid = uid, .cid = pColVal->cid};
+    SLastCol newLastCol = {
+         .rowKey = *pRowKey, .colVal = *pColVal, .dirty = 1, .cacheStatus = TSDB_LAST_CACHE_VALID};
+    tsdbLastStoreMarkDirty(pTsdb, &key, 0, &newLastCol);
   }
 
-  if (remainCols) {
-    num_keys = TARRAY_SIZE(remainCols);
-  }
-  if (remainCols && num_keys > 0) {
-    char  **keys_list = NULL;
-    size_t *keys_list_sizes = NULL;
-    char  **values_list = NULL;
-    size_t *values_list_sizes = NULL;
-    char  **errs = NULL;
-    keys_list = taosMemoryCalloc(num_keys, sizeof(char *));
-    if (!keys_list) {
-      return terrno;
-    }
-    keys_list_sizes = taosMemoryCalloc(num_keys, sizeof(size_t));
-    if (!keys_list_sizes) {
-      taosMemoryFree(keys_list);
-      return terrno;
-    }
-    for (int i = 0; i < num_keys; ++i) {
-      SIdxKey *idxKey = &((SIdxKey *)TARRAY_DATA(remainCols))[i];
-
-      keys_list[i] = (char *)&idxKey->key;
-      keys_list_sizes[i] = ROCKS_KEY_LEN;
-    }
-
-    rocksMayWrite(pTsdb, true);  // flush writebatch cache
-
-    code = tsdbCacheGetValuesFromRocks(pTsdb, num_keys, (const char *const *)keys_list, keys_list_sizes, &values_list,
-                                       &values_list_sizes);
-    if (code) {
-      taosMemoryFree(keys_list);
-      taosMemoryFree(keys_list_sizes);
-      goto _exit;
-    }
-
-    // rocksdb_writebatch_t *wb = pTsdb->rCache.writebatch;
-    for (int i = 0; i < num_keys; ++i) {
-      SIdxKey        *idxKey = &((SIdxKey *)TARRAY_DATA(remainCols))[i];
-      SLastUpdateCtx *updCtx = (SLastUpdateCtx *)taosArrayGet(updCtxArray, idxKey->idx);
-      SRowKey        *pRowKey = &updCtx->tsdbRowKey.key;
-      SColVal        *pColVal = &updCtx->colVal;
-
-      SLastCol *pLastCol = NULL;
-      if (values_list[i] != NULL) {
-        code = tsdbCacheDeserialize(values_list[i], values_list_sizes[i], &pLastCol);
-        if (code != TSDB_CODE_SUCCESS) {
-          tsdbError("vgId:%d, %s deserialize failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-                    tstrerror(code));
-          goto _exit;
-        }
-      }
-      /*
-      if (code) {
-        tsdbError("tsdb/cache: vgId:%d, deserialize failed since %s.", TD_VID(pTsdb->pVnode), tstrerror(code));
-      }
-      */
-      SLastCol *pToFree = pLastCol;
-
-      if (pLastCol && pLastCol->cacheStatus == TSDB_LAST_CACHE_NO_CACHE) {
-        if ((code = tsdbCachePutToLRU(pTsdb, &idxKey->key, pLastCol, 0)) != TSDB_CODE_SUCCESS) {
-          tsdbError("tsdb/cache: vgId:%d, put lru failed at line %d since %s.", TD_VID(pTsdb->pVnode), lino,
-                    tstrerror(code));
-          taosMemoryFreeClear(pToFree);
-          break;
-        }
-
-        // cache invalid => skip update
-        taosMemoryFreeClear(pToFree);
-        continue;
-      }
-
-      if (IS_LAST_KEY(idxKey->key) && !COL_VAL_IS_VALUE(pColVal)) {
-        taosMemoryFreeClear(pToFree);
-        continue;
-      }
-
-      int32_t cmp_res = 1;
-      if (pLastCol) {
-        cmp_res = tRowKeyCompare(&pLastCol->rowKey, pRowKey);
-      }
-
-      if (NULL == pLastCol || cmp_res < 0 || (cmp_res == 0 && !COL_VAL_IS_NONE(pColVal))) {
-        SLastCol lastColTmp = {
-            .rowKey = *pRowKey, .colVal = *pColVal, .dirty = 0, .cacheStatus = TSDB_LAST_CACHE_VALID};
-        if ((code = tsdbCachePutToRocksdb(pTsdb, &idxKey->key, &lastColTmp)) != TSDB_CODE_SUCCESS) {
-          tsdbError("tsdb/cache: vgId:%d, put rocks failed at line %d since %s.", TD_VID(pTsdb->pVnode), lino,
-                    tstrerror(code));
-          taosMemoryFreeClear(pToFree);
-          break;
-        }
-        if ((code = tsdbCachePutToLRU(pTsdb, &idxKey->key, &lastColTmp, 0)) != TSDB_CODE_SUCCESS) {
-          tsdbError("tsdb/cache: vgId:%d, put lru failed at line %d since %s.", TD_VID(pTsdb->pVnode), lino,
-                    tstrerror(code));
-          taosMemoryFreeClear(pToFree);
-          break;
-        }
-      }
-
-      taosMemoryFreeClear(pToFree);
-    }
-
-    rocksMayWrite(pTsdb, false);
-
-    taosMemoryFree(keys_list);
-    taosMemoryFree(keys_list_sizes);
-    if (values_list) {
-#ifdef USE_ROCKSDB
-      for (int i = 0; i < num_keys; ++i) {
-        rocksdb_free(values_list[i]);
-      }
-#endif
-      taosMemoryFree(values_list);
-    }
-    taosMemoryFree(values_list_sizes);
-  }
-
-_exit:
-  taosArrayDestroy(remainCols);
-
-  if (code) {
-    tsdbError("tsdb/cache: vgId:%d, update failed at line %d since %s.", TD_VID(pTsdb->pVnode), __LINE__,
-              tstrerror(code));
-  }
-
-  TAOS_RETURN(code);
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
 static int32_t tsdbCacheUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SArray *updCtxArray) {
@@ -1964,11 +2322,11 @@ int32_t tsdbCacheRowFormatUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, int6
   STSDBRowIter iter = {0};
 
   TAOS_CHECK_GOTO(tsdbUpdateSkm(pTsdb, suid, uid, sver), &lino, _exit);
-  pTSchema = pTsdb->rCache.pTSchema;
+  pTSchema = pTsdb->lastCacheCtx.pTSchema;
 
   TSDBROW tRow = {.type = TSDBROW_ROW_FMT, .version = version};
   int32_t nCol = pTSchema->numOfCols;
-  SArray *ctxArray = pTsdb->rCache.ctxArray;
+  SArray *ctxArray = pTsdb->lastCacheCtx.ctxArray;
 
   // 1. prepare by lrow
   STsdbRowKey tsdbRowKey = {0};
@@ -2129,301 +2487,300 @@ static int32_t mergeLastCid(tb_uid_t uid, STsdb *pTsdb, SArray **ppLastArray, SC
 static int32_t mergeLastRowCid(tb_uid_t uid, STsdb *pTsdb, SArray **ppLastArray, SCacheRowsReader *pr, int16_t *aCols,
                                int nCols, int16_t *slotIds);
 
-static int32_t tsdbCacheLoadFromRaw(STsdb *pTsdb, tb_uid_t uid, SArray *pLastArray, SArray *remainCols,
-                                    SCacheRowsReader *pr, int8_t ltype) {
-  int32_t code = 0, lino = 0;
-  // rocksdb_writebatch_t *wb = NULL;
-  SArray *pTmpColArray = NULL;
-  bool    extraTS = false;
+static int32_t tsdbLastStoreResolveKeys(STsdb *pTsdb, tb_uid_t uid, SArray *pLastArray, int32_t base,
+                                        const SLastKey *keys, int32_t nKeys) {
+  (void)uid;
+  if (pTsdb == NULL || !pTsdb->lastStoreReady || pTsdb->lastStoreIndex == NULL || nKeys <= 0)
+    return TSDB_CODE_SUCCESS;
 
-  SIdxKey *idxKey = taosArrayGet(remainCols, 0);
-  if (idxKey->key.cid != PRIMARYKEY_TIMESTAMP_COL_ID) {
-    // ignore 'ts' loaded from cache and load it from tsdb
-    // SLastCol *pLastCol = taosArrayGet(pLastArray, 0);
-    // tsdbCacheUpdateLastColToNone(pLastCol, TSDB_LAST_CACHE_NO_CACHE);
+  typedef struct {
+    SLastStoreLoc loc;
+    uint8_t       found;
+  } SStoreLocItem;
+  SStoreLocItem  stackItems[16];
+  SStoreLocItem *items = stackItems;
+  bool           heap = false;
+  if (nKeys > 16) {
+    items = taosMemoryMalloc((size_t)nKeys * sizeof(SStoreLocItem));
+    if (items == NULL) return terrno;
+    heap = true;
+  }
 
-    SLastKey *key = &(SLastKey){.lflag = ltype, .uid = uid, .cid = PRIMARYKEY_TIMESTAMP_COL_ID};
-    if (!taosArrayInsert(remainCols, 0, &(SIdxKey){0, *key})) {
-      TAOS_RETURN(terrno);
+#ifndef _WIN32
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    memset(items, 0, (size_t)nKeys * sizeof(SStoreLocItem));
+    (void)taosThreadRwlockRdlock(&pTsdb->lastStoreIdxLock);
+    int64_t gen = atomic_load_64((volatile int64_t *)&pTsdb->lastStoreMapGen);
+    for (int i = 0; i < nKeys; ++i) {
+      SLastStoreIdxSlot *sl = tsdbLastStoreIdxFind((SLastStoreIdx *)pTsdb->lastStoreIndex, &keys[i],
+                                                   tsdbLastStoreIdxHash(&keys[i]));
+      if (sl != NULL && sl->loc.len > 0) {
+        items[i].loc = sl->loc;
+        items[i].found = 1;
+      }
     }
+    (void)taosThreadRwlockUnlock(&pTsdb->lastStoreIdxLock);
 
-    extraTS = true;
-  }
-
-  int      num_keys = TARRAY_SIZE(remainCols);
-  int16_t *slotIds = taosMemoryMalloc(num_keys * sizeof(int16_t));
-
-  int16_t *lastColIds = NULL, *lastSlotIds = NULL, *lastrowColIds = NULL, *lastrowSlotIds = NULL;
-  lastColIds = taosMemoryMalloc(num_keys * sizeof(int16_t));
-  lastSlotIds = taosMemoryMalloc(num_keys * sizeof(int16_t));
-  lastrowColIds = taosMemoryMalloc(num_keys * sizeof(int16_t));
-  lastrowSlotIds = taosMemoryMalloc(num_keys * sizeof(int16_t));
-  SArray *lastTmpColArray = NULL, *lastTmpIndexArray = NULL, *lastrowTmpColArray = NULL, *lastrowTmpIndexArray = NULL;
-
-  int lastIndex = 0;
-  int lastrowIndex = 0;
-
-  if (!slotIds || !lastColIds || !lastSlotIds || !lastrowColIds || !lastrowSlotIds) {
-    TAOS_CHECK_EXIT(terrno);
-  }
-
-  for (int i = 0; i < num_keys; ++i) {
-    SIdxKey *idxKey = taosArrayGet(remainCols, i);
-    if (extraTS && !i) {
-      slotIds[i] = 0;
+    bool           parsed = false;
+    bool           needRefresh = false;
+    (void)taosThreadRwlockRdlock(&pTsdb->lastStoreMapLock);
+    SLastStoreMap *map = (SLastStoreMap *)atomic_load_ptr((void *)&pTsdb->lastStoreMap);
+    int64_t        curGen = atomic_load_64((volatile int64_t *)&pTsdb->lastStoreMapGen);
+    if (map == NULL || map->gen != gen || map->gen != curGen) {
+      needRefresh = true;
     } else {
-      slotIds[i] = pr->pSlotIds[idxKey->idx];
-    }
-
-    if (IS_LAST_KEY(idxKey->key)) {
-      if (NULL == lastTmpIndexArray) {
-        lastTmpIndexArray = taosArrayInit(num_keys, sizeof(int32_t));
-        if (!lastTmpIndexArray) {
-          TAOS_CHECK_EXIT(terrno);
+      for (int i = 0; i < nKeys; ++i) {
+        if (items[i].found &&
+            (items[i].loc.off < 0 || items[i].loc.off + (int64_t)items[i].loc.len > map->size)) {
+          needRefresh = true;
+          break;
         }
       }
-      if (!taosArrayPush(lastTmpIndexArray, &(i))) {
-        TAOS_CHECK_EXIT(terrno);
-      }
-      lastColIds[lastIndex] = idxKey->key.cid;
-      if (extraTS && !i) {
-        lastSlotIds[lastIndex] = 0;
-      } else {
-        lastSlotIds[lastIndex] = pr->pSlotIds[idxKey->idx];
-      }
-      lastIndex++;
-    } else {
-      if (NULL == lastrowTmpIndexArray) {
-        lastrowTmpIndexArray = taosArrayInit(num_keys, sizeof(int32_t));
-        if (!lastrowTmpIndexArray) {
-          TAOS_CHECK_EXIT(terrno);
+      if (!needRefresh) {
+        for (int i = 0; i < nKeys; ++i) {
+          if (!items[i].found) continue;
+          SLastStoreReader r = {.p = map->base + items[i].loc.off,
+                                .end = map->base + items[i].loc.off + items[i].loc.len};
+          SLastCol         tmp;
+          int32_t          dcode = tsdbLastStoreDeserializeColInto(&r, &tmp);
+          if (dcode != TSDB_CODE_SUCCESS || r.p != r.end) {
+            if (dcode == TSDB_CODE_SUCCESS) tsdbCacheFreeSLastColItem(&tmp);
+            continue;
+          }
+          SLastCol *slot = (SLastCol *)taosArrayGet(pLastArray, base + i);
+          if (slot == NULL) {
+            tsdbCacheFreeSLastColItem(&tmp);
+            continue;
+          }
+          tsdbCacheFreeSLastColItem(slot);
+          *slot = tmp;
         }
+        parsed = true;
       }
-      if (!taosArrayPush(lastrowTmpIndexArray, &(i))) {
-        TAOS_CHECK_EXIT(terrno);
-      }
-      lastrowColIds[lastrowIndex] = idxKey->key.cid;
-      if (extraTS && !i) {
-        lastrowSlotIds[lastrowIndex] = 0;
-      } else {
-        lastrowSlotIds[lastrowIndex] = pr->pSlotIds[idxKey->idx];
-      }
-      lastrowIndex++;
+    }
+    (void)taosThreadRwlockUnlock(&pTsdb->lastStoreMapLock);
+
+    if (parsed) {
+      if (heap) taosMemoryFree(items);
+      return TSDB_CODE_SUCCESS;
+    }
+    if (needRefresh) {
+      (void)taosThreadRwlockWrlock(&pTsdb->lastStoreMapLock);
+      (void)tsdbLastStoreMapRefresh(pTsdb);
+      (void)taosThreadRwlockUnlock(&pTsdb->lastStoreMapLock);
     }
   }
-
-  pTmpColArray = taosArrayInit(lastIndex + lastrowIndex, sizeof(SLastCol));
-  if (!pTmpColArray) {
-    TAOS_CHECK_EXIT(terrno);
-  }
-
-  if (lastTmpIndexArray != NULL) {
-    TAOS_CHECK_EXIT(mergeLastCid(uid, pTsdb, &lastTmpColArray, pr, lastColIds, lastIndex, lastSlotIds));
-    for (int i = 0; i < taosArrayGetSize(lastTmpColArray); i++) {
-      if (!taosArrayInsert(pTmpColArray, *(int32_t *)taosArrayGet(lastTmpIndexArray, i),
-                           taosArrayGet(lastTmpColArray, i))) {
-        TAOS_CHECK_EXIT(terrno);
-      }
+#endif
+  /* fallback path: copy each record out with pread (e.g. platform without mmap) */
+  memset(items, 0, (size_t)nKeys * sizeof(SStoreLocItem));
+  (void)taosThreadRwlockRdlock(&pTsdb->lastStoreIdxLock);
+  for (int i = 0; i < nKeys; ++i) {
+    SLastStoreIdxSlot *sl = tsdbLastStoreIdxFind((SLastStoreIdx *)pTsdb->lastStoreIndex, &keys[i],
+                                                 tsdbLastStoreIdxHash(&keys[i]));
+    if (sl != NULL && sl->loc.len > 0) {
+      items[i].loc = sl->loc;
+      items[i].found = 1;
     }
   }
+  (void)taosThreadRwlockUnlock(&pTsdb->lastStoreIdxLock);
 
-  if (lastrowTmpIndexArray != NULL) {
-    TAOS_CHECK_EXIT(mergeLastRowCid(uid, pTsdb, &lastrowTmpColArray, pr, lastrowColIds, lastrowIndex, lastrowSlotIds));
-    for (int i = 0; i < taosArrayGetSize(lastrowTmpColArray); i++) {
-      if (!taosArrayInsert(pTmpColArray, *(int32_t *)taosArrayGet(lastrowTmpIndexArray, i),
-                           taosArrayGet(lastrowTmpColArray, i))) {
-        TAOS_CHECK_EXIT(terrno);
-      }
-    }
-  }
-
-  SLRUCache *pCache = pTsdb->lruCache;
-  for (int i = 0; i < num_keys; ++i) {
-    SIdxKey  *idxKey = taosArrayGet(remainCols, i);
-    SLastCol *pLastCol = NULL;
-
-    if (pTmpColArray && TARRAY_SIZE(pTmpColArray) >= i + 1) {
-      pLastCol = taosArrayGet(pTmpColArray, i);
-    }
-
-    // still null, then make up a none col value
-    SLastCol noneCol = {.rowKey.ts = TSKEY_MIN,
-                        .colVal = COL_VAL_NONE(idxKey->key.cid, pr->pSchema->columns[slotIds[i]].type),
-                        .cacheStatus = TSDB_LAST_CACHE_VALID};
-    if (!pLastCol) {
-      pLastCol = &noneCol;
-    }
-
-    if (!extraTS || i > 0) {
-      tsdbDebug("vgId:%d, %s qid:%s uid:%" PRId64 " from tsdb, col_id:%d col_flag:%d ts:%" PRId64,
-                TD_VID(pTsdb->pVnode), __func__, pr && pr->idstr ? pr->idstr : "null", uid, pLastCol->colVal.cid,
-                pLastCol->colVal.flag, pLastCol->rowKey.ts);
-      taosArraySet(pLastArray, idxKey->idx, pLastCol);
-    }
-
-    // taosArrayRemove(remainCols, i);
-
-    if (/*!pTmpColArray*/ lastTmpIndexArray && !lastTmpColArray) {
+  TdFilePtr f = (TdFilePtr)pTsdb->lastStoreFile;
+  uint8_t   stackBuf[256];
+  for (int i = 0; i < nKeys; ++i) {
+    if (!items[i].found || f == NULL) continue;
+    uint32_t len = items[i].loc.len;
+    uint8_t *buf = (len <= sizeof(stackBuf)) ? stackBuf : taosMemoryMalloc(len);
+    if (buf == NULL) continue;
+    if (tsdbLastStoreReadAt(f, items[i].loc.off, buf, len) != TSDB_CODE_SUCCESS) {
+      if (buf != stackBuf) taosMemoryFree(buf);
       continue;
     }
-    if (/*!pTmpColArray*/ lastrowTmpIndexArray && !lastrowTmpColArray) {
+    SLastStoreReader r = {.p = buf, .end = buf + len};
+    SLastCol         tmp;
+    int32_t          dcode = tsdbLastStoreDeserializeColInto(&r, &tmp);
+    if (buf != stackBuf) taosMemoryFree(buf);
+    if (dcode != TSDB_CODE_SUCCESS || r.p != r.end) {
+      if (dcode == TSDB_CODE_SUCCESS) tsdbCacheFreeSLastColItem(&tmp);
       continue;
     }
-
-    // store result back to rocks cache
-    code = tsdbCachePutToRocksdb(pTsdb, &idxKey->key, pLastCol);
-    if (code) {
-      tsdbError("vgId:%d, %s failed at line %d since %s.", TD_VID(pTsdb->pVnode), __func__, __LINE__, tstrerror(code));
-      TAOS_CHECK_EXIT(code);
+    SLastCol *slot = (SLastCol *)taosArrayGet(pLastArray, base + i);
+    if (slot == NULL) {
+      tsdbCacheFreeSLastColItem(&tmp);
+      continue;
     }
-
-    code = tsdbCachePutToLRU(pTsdb, &idxKey->key, pLastCol, 0);
-    if (code) {
-      tsdbError("vgId:%d, %s failed at line %d since %s.", TD_VID(pTsdb->pVnode), __func__, __LINE__, tstrerror(code));
-      TAOS_CHECK_EXIT(code);
-    }
-
-    if (extraTS && i == 0) {
-      tsdbCacheFreeSLastColItem(pLastCol);
-    }
+    tsdbCacheFreeSLastColItem(slot);
+    *slot = tmp;
   }
-
-  rocksMayWrite(pTsdb, false);
-
-_exit:
-  taosArrayDestroy(lastrowTmpIndexArray);
-  taosArrayDestroy(lastrowTmpColArray);
-  taosArrayDestroy(lastTmpIndexArray);
-  taosArrayDestroy(lastTmpColArray);
-
-  taosMemoryFree(lastColIds);
-  taosMemoryFree(lastSlotIds);
-  taosMemoryFree(lastrowColIds);
-  taosMemoryFree(lastrowSlotIds);
-
-  taosArrayDestroy(pTmpColArray);
-
-  taosMemoryFree(slotIds);
-
-  TAOS_RETURN(code);
+  if (heap) taosMemoryFree(items);
+  return TSDB_CODE_SUCCESS;
 }
 
-static int32_t tsdbCacheLoadFromRocks(STsdb *pTsdb, tb_uid_t uid, SArray *pLastArray, SArray *remainCols,
-                                      SArray *ignoreFromRocks, SCacheRowsReader *pr, int8_t ltype) {
-  int32_t code = 0, lino = 0;
-  int     num_keys = TARRAY_SIZE(remainCols);
-  char  **keys_list = taosMemoryMalloc(num_keys * sizeof(char *));
-  size_t *keys_list_sizes = taosMemoryMalloc(num_keys * sizeof(size_t));
-  char   *key_list = taosMemoryMalloc(num_keys * ROCKS_KEY_LEN);
-  if (!keys_list || !keys_list_sizes || !key_list) {
-    taosMemoryFree(keys_list);
-    taosMemoryFree(keys_list_sizes);
-    TAOS_RETURN(terrno);
+static int32_t tsdbCacheLoadMissingFromRaw(STsdb *pTsdb, tb_uid_t uid, SArray *pLastArray, int32_t base,
+                                           SCacheRowsReader *pr, const SLastKey *keys, int32_t nKeys,
+                                           const bool *missing) {
+  typedef struct {
+    int32_t idx;
+    int16_t cid;
+    int16_t slotId;
+  } SRawReq;
+  SRawReq *reqs[2] = {NULL, NULL};
+  int32_t  cnts[2] = {0, 0};
+  for (int32_t i = 0; i < nKeys; ++i) {
+    if (!missing[i]) continue;
+    int8_t lflag = keys[i].lflag;
+    int32_t g = (lflag == LFLAG_LAST_ROW) ? 0 : 1;
+    cnts[g]++;
   }
-  char  **values_list = NULL;
-  size_t *values_list_sizes = NULL;
-  for (int i = 0; i < num_keys; ++i) {
-    memcpy(key_list + i * ROCKS_KEY_LEN, &((SIdxKey *)taosArrayGet(remainCols, i))->key, ROCKS_KEY_LEN);
-    keys_list[i] = key_list + i * ROCKS_KEY_LEN;
-    keys_list_sizes[i] = ROCKS_KEY_LEN;
-  }
+  if (cnts[0] == 0 && cnts[1] == 0) return TSDB_CODE_SUCCESS;
 
-  rocksMayWrite(pTsdb, true);  // flush writebatch cache
-
-  code = tsdbCacheGetValuesFromRocks(pTsdb, num_keys, (const char *const *)keys_list, keys_list_sizes, &values_list,
-                                     &values_list_sizes);
-  if (code) {
-    taosMemoryFree(key_list);
-    taosMemoryFree(keys_list);
-    taosMemoryFree(keys_list_sizes);
-    TAOS_RETURN(code);
-  }
-
-  SLRUCache *pCache = pTsdb->lruCache;
-  for (int i = 0, j = 0; i < num_keys && j < TARRAY_SIZE(remainCols); ++i) {
-    SLastCol *pLastCol = NULL;
-    bool      ignore = ((bool *)TARRAY_DATA(ignoreFromRocks))[i];
-    if (ignore) {
-      ++j;
-      continue;
-    }
-
-    if (values_list[i] != NULL) {
-      code = tsdbCacheDeserialize(values_list[i], values_list_sizes[i], &pLastCol);
-      if (code != TSDB_CODE_SUCCESS) {
-        tsdbError("vgId:%d, %s deserialize failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-                  tstrerror(code));
-        goto _exit;
+  for (int32_t g = 0; g < 2; ++g) {
+    if (cnts[g] > 0) {
+      reqs[g] = taosMemoryMalloc((size_t)cnts[g] * sizeof(SRawReq));
+      if (!reqs[g]) {
+        taosMemoryFree(reqs[0]);
+        return terrno;
       }
     }
-    SLastCol *pToFree = pLastCol;
-    SIdxKey  *idxKey = &((SIdxKey *)TARRAY_DATA(remainCols))[j];
-    if (pLastCol && pLastCol->cacheStatus != TSDB_LAST_CACHE_NO_CACHE) {
-      code = tsdbCachePutToLRU(pTsdb, &idxKey->key, pLastCol, 0);
-      if (code) {
-        tsdbError("vgId:%d, %s failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__, tstrerror(code));
-        taosMemoryFreeClear(pToFree);
-        TAOS_CHECK_EXIT(code);
-      }
+  }
+  int32_t pos[2] = {0, 0};
+  for (int32_t i = 0; i < nKeys; ++i) {
+    if (!missing[i]) continue;
+    int8_t lflag = keys[i].lflag;
+    int32_t g = (lflag == LFLAG_LAST_ROW) ? 0 : 1;
+    SRawReq *r = &reqs[g][pos[g]++];
+    r->idx = base + i;
+    r->cid = keys[i].cid;
+    int32_t slot = pr->pSlotIds ? pr->pSlotIds[i] : -1;
+    r->slotId = (slot >= 0) ? (int16_t)slot : -1;
+  }
 
-      SLastCol lastCol = *pLastCol;
-      code = tsdbCacheReallocSLastCol(&lastCol, NULL);
-      if (TSDB_CODE_SUCCESS != code) {
-        taosMemoryFreeClear(pToFree);
-        TAOS_CHECK_EXIT(code);
-      }
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t g = 0; g < 2 && code == TSDB_CODE_SUCCESS; ++g) {
+    int32_t n = cnts[g];
+    if (n == 0) continue;
+    bool extraTS = (reqs[g][0].cid != PRIMARYKEY_TIMESTAMP_COL_ID);
+    int32_t m = n + (extraTS ? 1 : 0);
+    int16_t *aCols = taosMemoryMalloc((size_t)m * sizeof(int16_t));
+    int16_t *slotIds = taosMemoryMalloc((size_t)m * sizeof(int16_t));
+    int32_t *outIdx = taosMemoryMalloc((size_t)m * sizeof(int32_t));
+    if (!aCols || !slotIds || !outIdx) {
+      taosMemoryFree(aCols); taosMemoryFree(slotIds); taosMemoryFree(outIdx);
+      code = terrno;
+      break;
+    }
+    int32_t off = 0;
+    if (extraTS) {
+      aCols[0] = PRIMARYKEY_TIMESTAMP_COL_ID;
+      slotIds[0] = 0;
+      outIdx[0] = -1;
+      off = 1;
+    }
+    for (int32_t i = 0; i < n; ++i) {
+      aCols[off + i] = reqs[g][i].cid;
+      slotIds[off + i] = reqs[g][i].slotId;
+      outIdx[off + i] = i;
+    }
 
-      tsdbDebug("vgId:%d, %s qid:%s uid:%" PRId64 " from rocksdb, col_id:%d col_flag:%d ts:%" PRId64,
-                TD_VID(pTsdb->pVnode), __func__, pr && pr->idstr ? pr->idstr : "null", uid, lastCol.colVal.cid,
-                lastCol.colVal.flag, lastCol.rowKey.ts);
-
-      taosArraySet(pLastArray, idxKey->idx, &lastCol);
-      taosArrayRemove(remainCols, j);
-      taosArrayRemove(ignoreFromRocks, j);
+    SArray *pColArray = NULL;
+    if (g == 0) {
+      code = mergeLastRowCid(uid, pTsdb, &pColArray, pr, aCols, m, slotIds);
     } else {
-      ++j;
+      code = mergeLastCid(uid, pTsdb, &pColArray, pr, aCols, m, slotIds);
     }
-
-    taosMemoryFreeClear(pToFree);
-  }
-
-  if (TARRAY_SIZE(remainCols) > 0) {
-    // tsdbTrace("tsdb/cache: vgId: %d, load %" PRId64 " from raw", TD_VID(pTsdb->pVnode), uid);
-    code = tsdbCacheLoadFromRaw(pTsdb, uid, pLastArray, remainCols, pr, ltype);
-  }
-
-_exit:
-  taosMemoryFree(key_list);
-  taosMemoryFree(keys_list);
-  taosMemoryFree(keys_list_sizes);
-  if (values_list) {
-#ifdef USE_ROCKSDB
-    for (int i = 0; i < num_keys; ++i) {
-      rocksdb_free(values_list[i]);
+    if (code == TSDB_CODE_SUCCESS && pColArray != NULL) {
+      int32_t sz = (int32_t)TARRAY_SIZE(pColArray);
+      for (int32_t j = 0; j < m; ++j) {
+        SLastCol *res = (j < sz) ? (SLastCol *)taosArrayGet(pColArray, j) : NULL;
+        int32_t out = outIdx[j];
+        if (out < 0 || reqs[g][out].slotId < 0 || reqs[g][out].slotId >= pr->pSchema->numOfCols) {
+          if (res) tsdbCacheFreeSLastColItem(res);
+          continue;
+        }
+        if (res == NULL) continue;
+        SLastCol *slot = (SLastCol *)taosArrayGet(pLastArray, reqs[g][out].idx);
+        if (!slot) {
+          tsdbCacheFreeSLastColItem(res);
+          continue;
+        }
+        if (g == 1 && !COL_VAL_IS_VALUE(&res->colVal)) {
+          /* LFLAG_LAST only carries real values; keep the none placeholder otherwise */
+          tsdbCacheFreeSLastColItem(res);
+          continue;
+        }
+        tsdbCacheFreeSLastColItem(slot);
+        *slot = *res;
+      }
+      taosArrayDestroy(pColArray);
+    } else if (pColArray) {
+      taosArrayDestroyEx(pColArray, tsdbCacheFreeSLastColItem);
     }
-#endif
-    taosMemoryFree(values_list);
+    taosMemoryFree(aCols);
+    taosMemoryFree(slotIds);
+    taosMemoryFree(outIdx);
   }
-  taosMemoryFree(values_list_sizes);
+  taosMemoryFree(reqs[0]);
+  taosMemoryFree(reqs[1]);
+  return code;
+}
 
-  TAOS_RETURN(code);
+static int32_t tsdbCacheLoadMemDeletes(STsdb *pTsdb, tb_uid_t uid, SCacheRowsReader *pr, SArray **ppDel) {
+  *ppDel = NULL;
+  if (pTsdb == NULL || pr == NULL || pr->pReadSnap == NULL) return TSDB_CODE_SUCCESS;
+
+  STbData *pMem = NULL;
+  STbData *pIMem = NULL;
+  if (pr->pReadSnap->pMem) {
+    pMem = tsdbGetTbDataFromMemTable(pr->pReadSnap->pMem, pr->info.suid, uid);
+  }
+  if (pr->pReadSnap->pIMem) {
+    pIMem = tsdbGetTbDataFromMemTable(pr->pReadSnap->pIMem, pr->info.suid, uid);
+  }
+  if (pMem == NULL && pIMem == NULL) return TSDB_CODE_SUCCESS;
+
+  SArray *del = NULL;
+  int32_t code = loadMemTombData(&del, pMem, pIMem, pr->info.verRange.maxVer);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (del) taosArrayDestroy(del);
+    return code;
+  }
+  if (TARRAY_SIZE(del) == 0) {
+    taosArrayDestroy(del);
+    return TSDB_CODE_SUCCESS;
+  }
+  *ppDel = del;
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool tsdbCacheTsDeleted(const SArray *del, TSKEY ts) {
+  if (del == NULL) return false;
+  for (size_t i = 0; i < TARRAY_SIZE(del); ++i) {
+    const SDelData *d = (const SDelData *)taosArrayGet((SArray *)del, i);
+    if (d != NULL && ts >= d->sKey && ts <= d->eKey) return true;
+  }
+  return false;
 }
 
 static int32_t tsdbCacheGetBatchFromLru(STsdb *pTsdb, tb_uid_t uid, SArray *pLastArray, SCacheRowsReader *pr,
                                         int8_t ltype, SArray *keyArray) {
-  int32_t    code = 0, lino = 0;
-  SArray    *remainCols = NULL;
-  SArray    *ignoreFromRocks = NULL;
-  SLRUCache *pCache = pTsdb->lruCache;
-  SArray    *pCidList = pr->pCidList;
-  int        numKeys = TARRAY_SIZE(pCidList);
+  int32_t code = 0;
+  SArray *pCidList = pr->pCidList;
+  int     numKeys = TARRAY_SIZE(pCidList);
+  if (numKeys <= 0) TAOS_RETURN(TSDB_CODE_SUCCESS);
 
+  SLastKey stackKeys[16];
+  SLastKey *keys = stackKeys;
+  bool      heap = false;
+  if (numKeys > 16) {
+    keys = taosMemoryMalloc((size_t)numKeys * sizeof(SLastKey));
+    if (!keys) TAOS_RETURN(terrno);
+    heap = true;
+  }
+
+  int32_t base = TARRAY_SIZE(pLastArray);
   for (int i = 0; i < numKeys; ++i) {
-    int16_t cid = ((int16_t *)TARRAY_DATA(pCidList))[i];
-
+    int16_t  cid = ((int16_t *)TARRAY_DATA(pCidList))[i];
     SLastKey key = {.lflag = ltype, .uid = uid, .cid = cid};
-    // for select last_row, last case
-    int32_t funcType = FUNCTION_TYPE_CACHE_LAST;
+    int32_t  funcType = FUNCTION_TYPE_CACHE_LAST;
     if (pr->pFuncTypeList != NULL && taosArrayGetSize(pr->pFuncTypeList) > i) {
       funcType = ((int32_t *)TARRAY_DATA(pr->pFuncTypeList))[i];
     }
@@ -2431,119 +2788,67 @@ static int32_t tsdbCacheGetBatchFromLru(STsdb *pTsdb, tb_uid_t uid, SArray *pLas
       int8_t tempType = CACHESCAN_RETRIEVE_LAST_ROW | (pr->type ^ CACHESCAN_RETRIEVE_LAST);
       key.lflag = (tempType & CACHESCAN_RETRIEVE_LAST) >> 3;
     }
-
-    if (!taosArrayPush(keyArray, &key)) {
-      TAOS_CHECK_EXIT(terrno);
+    keys[i] = key;
+    if (keyArray != NULL && !taosArrayPush(keyArray, &key)) {
+      code = terrno;
+      goto _exit;
     }
-
-    LRUHandle *h = taosLRUCacheLookup(pCache, &key, ROCKS_KEY_LEN);
-    SLastCol  *pLastCol = h ? (SLastCol *)taosLRUCacheValue(pCache, h) : NULL;
-    if (h && pLastCol->cacheStatus != TSDB_LAST_CACHE_NO_CACHE) {
-      SLastCol lastCol = *pLastCol;
-      if (TSDB_CODE_SUCCESS != (code = tsdbCacheReallocSLastCol(&lastCol, NULL))) {
-        tsdbLRUCacheRelease(pCache, h, false);
-        TAOS_CHECK_GOTO(code, NULL, _exit);
-      }
-
-      tsdbDebug("vgId:%d, %s qid:%s uid:%" PRId64 " from lru, col_id:%d col_flag:%d ts:%" PRId64, TD_VID(pTsdb->pVnode),
-                __func__, pr && pr->idstr ? pr->idstr : "null", uid, lastCol.colVal.cid, lastCol.colVal.flag,
-                lastCol.rowKey.ts);
-
-      if (taosArrayPush(pLastArray, &lastCol) == NULL) {
-        code = terrno;
-        tsdbLRUCacheRelease(pCache, h, false);
-        goto _exit;
-      }
-    } else {
-      // no cache or cache is invalid
-      SLastCol noneCol = {.rowKey.ts = TSKEY_MIN,
-                          .colVal = COL_VAL_NONE(cid, pr->pSchema->columns[pr->pSlotIds[i]].type)};
-
-      if (taosArrayPush(pLastArray, &noneCol) == NULL) {
-        code = terrno;
-        tsdbLRUCacheRelease(pCache, h, false);
-        goto _exit;
-      }
-
-      if (!remainCols) {
-        if ((remainCols = taosArrayInit(numKeys, sizeof(SIdxKey))) == NULL) {
-          code = terrno;
-          tsdbLRUCacheRelease(pCache, h, false);
-          goto _exit;
-        }
-      }
-      if (!ignoreFromRocks) {
-        if ((ignoreFromRocks = taosArrayInit(numKeys, sizeof(bool))) == NULL) {
-          code = terrno;
-          tsdbLRUCacheRelease(pCache, h, false);
-          goto _exit;
-        }
-      }
-      if (taosArrayPush(remainCols, &(SIdxKey){i, key}) == NULL) {
-        code = terrno;
-        tsdbLRUCacheRelease(pCache, h, false);
-        goto _exit;
-      }
-      bool ignoreRocks = pLastCol ? (pLastCol->cacheStatus == TSDB_LAST_CACHE_NO_CACHE) : false;
-      if (taosArrayPush(ignoreFromRocks, &ignoreRocks) == NULL) {
-        code = terrno;
-        tsdbLRUCacheRelease(pCache, h, false);
-        goto _exit;
-      }
-    }
-
-    if (h) {
-      tsdbLRUCacheRelease(pCache, h, false);
+    // Default to NO_CACHE until tsdbLastStoreResolveKeys actually finds and
+    // deserializes this key. A key absent from the index (never written, or
+    // its NO_CACHE tombstone dropped by compaction) must fall back to raw
+    // data the same way an explicit NO_CACHE marker does; leaving this VALID
+    // (the zero value) would make an unresolved key look like a confirmed
+    // NULL and skip the fallback entirely.
+    SLastCol noneCol = {.rowKey.ts = TSKEY_MIN,
+                        .colVal = COL_VAL_NONE(cid, pr->pSchema->columns[pr->pSlotIds[i]].type),
+                        .cacheStatus = TSDB_LAST_CACHE_NO_CACHE};
+    if (!taosArrayPush(pLastArray, &noneCol)) {
+      code = terrno;
+      goto _exit;
     }
   }
 
-  if (remainCols && TARRAY_SIZE(remainCols) > 0) {
-    (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  (void)tsdbLastStoreResolveKeys(pTsdb, uid, pLastArray, base, keys, numKeys);
 
-    for (int i = 0; i < TARRAY_SIZE(remainCols);) {
-      SIdxKey   *idxKey = &((SIdxKey *)TARRAY_DATA(remainCols))[i];
-      LRUHandle *h = taosLRUCacheLookup(pCache, &idxKey->key, ROCKS_KEY_LEN);
-      SLastCol  *pLastCol = h ? (SLastCol *)taosLRUCacheValue(pCache, h) : NULL;
-      if (h && pLastCol->cacheStatus != TSDB_LAST_CACHE_NO_CACHE) {
-        SLastCol lastCol = *pLastCol;
-        code = tsdbCacheReallocSLastCol(&lastCol, NULL);
-        if (code) {
-          tsdbLRUCacheRelease(pCache, h, false);
-          (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
-          TAOS_RETURN(code);
-        }
-
-        tsdbDebug("vgId:%d, %s qid:%s uid:%" PRId64 " from lru(2nd lookup), col_id:%d col_flag:%d ts:%" PRId64,
-                  TD_VID(pTsdb->pVnode), __func__, pr && pr->idstr ? pr->idstr : "null", uid, lastCol.colVal.cid,
-                  lastCol.colVal.flag, lastCol.rowKey.ts);
-
-        taosArraySet(pLastArray, idxKey->idx, &lastCol);
-
-        taosArrayRemove(remainCols, i);
-        taosArrayRemove(ignoreFromRocks, i);
-      } else {
-        // no cache or cache is invalid
-        ++i;
-      }
-      if (h) {
-        tsdbLRUCacheRelease(pCache, h, false);
-      }
+  SArray *memDel = NULL;
+  (void)tsdbCacheLoadMemDeletes(pTsdb, uid, pr, &memDel);
+  if (memDel != NULL) {
+    for (int32_t i = 0; i < numKeys; ++i) {
+      SLastCol *slot = (SLastCol *)taosArrayGet(pLastArray, base + i);
+      if (slot == NULL || slot->cacheStatus != TSDB_LAST_CACHE_VALID || slot->rowKey.ts == TSKEY_MIN) continue;
+      if (!tsdbCacheTsDeleted(memDel, slot->rowKey.ts)) continue;
+      tsdbCacheFreeSLastColItem(slot);
+      SLastCol noneCol = {.rowKey.ts = TSKEY_MIN,
+                          .colVal = COL_VAL_NONE(keys[i].cid, pr->pSchema->columns[pr->pSlotIds[i]].type),
+                          .dirty = 1,
+                          .cacheStatus = TSDB_LAST_CACHE_NO_CACHE};
+      *slot = noneCol;
     }
+    taosArrayDestroy(memDel);
+  }
 
-    // tsdbTrace("tsdb/cache: vgId: %d, load %" PRId64 " from rocks", TD_VID(pTsdb->pVnode), uid);
-    code = tsdbCacheLoadFromRocks(pTsdb, uid, pLastArray, remainCols, ignoreFromRocks, pr, ltype);
-
-    (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+  bool  needRaw = !pTsdb->lastStoreComplete;
+  bool  anyMissing = false;
+  bool  stackMissing[16];
+  bool *missing = (numKeys <= 16) ? stackMissing : taosMemoryMalloc((size_t)numKeys * sizeof(bool));
+  if (missing != NULL) {
+    for (int32_t i = 0; i < numKeys; ++i) {
+      SLastCol *slot = (SLastCol *)taosArrayGet(pLastArray, base + i);
+      bool noCache = (slot != NULL && slot->cacheStatus == TSDB_LAST_CACHE_NO_CACHE);
+      bool empty = (slot == NULL) ||
+                   (slot->rowKey.ts == TSKEY_MIN && !COL_VAL_IS_VALUE(&slot->colVal) &&
+                    !COL_VAL_IS_NULL(&slot->colVal));
+      missing[i] = noCache || (needRaw && empty);
+      anyMissing = anyMissing || missing[i];
+    }
+    if (anyMissing) {
+      (void)tsdbCacheLoadMissingFromRaw(pTsdb, uid, pLastArray, base, pr, keys, numKeys, missing);
+    }
+    if (missing != stackMissing) taosMemoryFree(missing);
   }
 
 _exit:
-  if (remainCols) {
-    taosArrayDestroy(remainCols);
-  }
-  if (ignoreFromRocks) {
-    taosArrayDestroy(ignoreFromRocks);
-  }
-
+  if (heap) taosMemoryFree(keys);
   TAOS_RETURN(code);
 }
 
@@ -2864,7 +3169,6 @@ static int32_t tsdbCacheGetBatchFromMem(STsdb *pTsdb, tb_uid_t uid, SArray *pLas
   int32_t        code = 0;
   int32_t        lino = 0;
   STSchema      *pTSchema = pr->pSchema;
-  SLRUCache     *pCache = pTsdb->lruCache;
   SArray        *pCidList = pr->pCidList;
   int            numKeys = TARRAY_SIZE(pCidList);
   MemNextRowIter iter = {0};
@@ -3025,14 +3329,28 @@ int32_t tsdbCacheGetBatch(STsdb *pTsdb, tb_uid_t uid, SArray *pLastArray, SCache
   tsdbDebug("vgId:%d, %s start, qid:%s uid:%" PRId64 " ltype:%d", TD_VID(pTsdb->pVnode), __func__,
             pr && pr->idstr ? pr->idstr : "null", uid, ltype);
 
-  SArray *keyArray = taosArrayInit(16, sizeof(SLastKey));
-  if (!keyArray) {
-    TAOS_CHECK_EXIT(terrno);
+  bool hasMem = false;
+  if (tsUpdateCacheBatch && pr->pReadSnap != NULL && pr->memMayHaveData) {
+    SMemTable *pm = pr->pReadSnap->pMem;
+    SMemTable *pi = pr->pReadSnap->pIMem;
+    if (pm != NULL && tsdbGetTbDataFromMemTable(pm, pr->info.suid, uid) != NULL) {
+      hasMem = true;
+    } else if (pi != NULL && tsdbGetTbDataFromMemTable(pi, pr->info.suid, uid) != NULL) {
+      hasMem = true;
+    }
+  }
+
+  SArray *keyArray = NULL;
+  if (hasMem) {
+    keyArray = taosArrayInit(16, sizeof(SLastKey));
+    if (!keyArray) {
+      TAOS_CHECK_EXIT(terrno);
+    }
   }
 
   TAOS_CHECK_EXIT(tsdbCacheGetBatchFromLru(pTsdb, uid, pLastArray, pr, ltype, keyArray));
 
-  if (tsUpdateCacheBatch) {
+  if (hasMem) {
     TAOS_CHECK_EXIT(tsdbCacheGetBatchFromMem(pTsdb, uid, pLastArray, pr, keyArray));
   }
 
@@ -3049,155 +3367,791 @@ _exit:
 }
 
 int32_t tsdbCacheDel(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, TSKEY sKey, TSKEY eKey) {
-  int32_t   code = 0, lino = 0;
   STSchema *pTSchema = NULL;
   int       sver = -1;
-  int       numKeys = 0;
-  SArray   *remainCols = NULL;
-
   TAOS_CHECK_RETURN(metaGetTbTSchemaEx(pTsdb->pVnode->pMeta, suid, uid, sver, &pTSchema));
-
   int numCols = pTSchema->numOfCols;
 
-  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  SArray *pTmp = taosArrayInit(1, sizeof(SLastCol));
+  if (pTmp == NULL) {
+    taosMemoryFree(pTSchema);
+    TAOS_RETURN(terrno);
+  }
 
   for (int i = 0; i < numCols; ++i) {
     int16_t cid = pTSchema->columns[i].colId;
     for (int8_t lflag = LFLAG_LAST_ROW; lflag <= LFLAG_LAST; ++lflag) {
-      SLastKey   lastKey = {.lflag = lflag, .uid = uid, .cid = cid};
-      LRUHandle *h = taosLRUCacheLookup(pTsdb->lruCache, &lastKey, ROCKS_KEY_LEN);
-      if (h) {
-        SLastCol *pLastCol = (SLastCol *)taosLRUCacheValue(pTsdb->lruCache, h);
-        if (pLastCol->rowKey.ts <= eKey && pLastCol->rowKey.ts >= sKey) {
-          SLastCol noneCol = {.rowKey.ts = TSKEY_MIN,
-                              .colVal = COL_VAL_NONE(cid, pTSchema->columns[i].type),
-                              .dirty = 1,
-                              .cacheStatus = TSDB_LAST_CACHE_NO_CACHE};
-          code = tsdbCachePutToLRU(pTsdb, &lastKey, &noneCol, 1);
-        }
-        tsdbLRUCacheRelease(pTsdb->lruCache, h, false);
-        TAOS_CHECK_EXIT(code);
-      } else {
-        if (!remainCols) {
-          remainCols = taosArrayInit(numCols * 2, sizeof(SIdxKey));
-        }
-        if (!taosArrayPush(remainCols, &(SIdxKey){i, lastKey})) {
-          TAOS_CHECK_EXIT(terrno);
-        }
+      SLastKey lastKey = {.lflag = lflag, .uid = uid, .cid = cid};
+      taosArrayClearEx(pTmp, tsdbCacheFreeSLastColItem);
+      SLastCol placeholder = {.rowKey.ts = TSKEY_MIN,
+                              .colVal = COL_VAL_NONE(cid, pTSchema->columns[i].type)};
+      if (taosArrayPush(pTmp, &placeholder) == NULL) {
+        continue;
+      }
+      // tsdbLastStoreResolveKeys may internally re-acquire lruMutex (e.g. via
+      // tsdbLastStoreMapRefresh), so it must run with lruMutex released here.
+      (void)tsdbLastStoreResolveKeys(pTsdb, uid, pTmp, 0, &lastKey, 1);
+      SLastCol *slot = (SLastCol *)taosArrayGet(pTmp, 0);
+      if (slot == NULL || slot->cacheStatus != TSDB_LAST_CACHE_VALID || slot->rowKey.ts == TSKEY_MIN) {
+        continue;
+      }
+      if (slot->rowKey.ts < sKey || slot->rowKey.ts > eKey) {
+        continue;
+      }
+      SLastCol noCacheCol = {.rowKey.ts = TSKEY_MIN,
+                             .colVal = COL_VAL_NONE(cid, pTSchema->columns[i].type),
+                             .dirty = 1,
+                             .cacheStatus = TSDB_LAST_CACHE_NO_CACHE};
+      (void)taosThreadMutexLock(&pTsdb->lruMutex);
+      tsdbLastStoreMarkDirty(pTsdb, &lastKey, 0, &noCacheCol);
+      (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+    }
+  }
+  taosArrayDestroyEx(pTmp, tsdbCacheFreeSLastColItem);
+  taosMemoryFree(pTSchema);
+
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* explicit last.db rebuild (raw data source)                          */
+/* ------------------------------------------------------------------ */
+enum {
+  LAST_BUILD_IDLE = 0,
+  LAST_BUILD_RUNNING = 1,
+  LAST_BUILD_DONE = 2,
+  LAST_BUILD_CANCELLED = 3,
+  LAST_BUILD_FAILED = 4,
+};
+
+typedef struct {
+  tb_uid_t uid;
+  tb_uid_t suid;
+} SLastBuildTable;
+
+typedef struct {
+  STsdb            *pTsdb;
+  TdThreadMutex     mutex;
+  TdThread          thread;
+  bool              threadCreated;
+  int32_t           jobId;
+  int8_t            source;
+  int8_t            status;
+  bool              cancel;
+  int64_t           startTime;
+  int64_t           endTime;
+  int64_t           startOffset;
+  int64_t           totalTables;
+  int64_t           doneTables;
+  int64_t           bytesWritten;
+  int32_t           errorCode;
+  char              error[128];
+} SLastStoreBuild;
+
+typedef struct {
+  TdFilePtr    f;
+  int64_t      off;
+  SLastStoreBuf frame;
+  uint32_t     recs;
+  int64_t      bytes;
+} SLastBuildWriter;
+
+static void tsdbLastBuildSetError(SLastStoreBuild *b, int32_t code, const char *msg) {
+  (void)taosThreadMutexLock(&b->mutex);
+  b->errorCode = code;
+  if (msg) tstrncpy(b->error, msg, sizeof(b->error));
+  (void)taosThreadMutexUnlock(&b->mutex);
+}
+
+static int32_t tsdbLastBuildWriterInit(SLastBuildWriter *w, TdFilePtr f) {
+  memset(w, 0, sizeof(*w));
+  w->f = f;
+  int32_t code = tsdbLastStoreWriteHeader(f, &w->off, true);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  tsdbLastStoreFrameInit(&w->frame);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tsdbLastBuildWriterFlush(SLastBuildWriter *w) {
+  if (w->recs == 0) return TSDB_CODE_SUCCESS;
+  memcpy(w->frame.p, &w->recs, sizeof(w->recs));
+  int64_t startOff = w->off;
+  int32_t code = tsdbLastStoreWriteFrame(w->f, &w->off, &w->frame);
+  if (code == TSDB_CODE_SUCCESS) {
+    w->bytes += w->off - startOff;
+    w->recs = 0;
+    w->frame.len = sizeof(uint32_t);
+  }
+  return code;
+}
+
+static int32_t tsdbLastBuildWriterPut(SLastBuildWriter *w, const SLastKey *key, const SLastCol *pCol) {
+  uint8_t keyBuf[LAST_KEY_LEN];
+  tsdbLastStorePackKey(key, keyBuf);
+  uint8_t op = (pCol == NULL) ? 1 : 0;
+  int32_t code = tsdbLastStoreBufU8(&w->frame, op);
+  if (code == TSDB_CODE_SUCCESS) code = tsdbLastStoreBufAppend(&w->frame, keyBuf, LAST_KEY_LEN);
+  if (code == TSDB_CODE_SUCCESS && op == 0) {
+    size_t lenPos = w->frame.len;
+    code = tsdbLastStoreBufU32(&w->frame, 0);
+    if (code == TSDB_CODE_SUCCESS) {
+      size_t valPos = w->frame.len;
+      code = tsdbLastStoreSerializeColFast(pCol, &w->frame);
+      if (code == TSDB_CODE_SUCCESS) {
+        uint32_t vlen = (uint32_t)(w->frame.len - valPos);
+        memcpy(w->frame.p + lenPos, &vlen, sizeof(vlen));
       }
     }
   }
+  if (code != TSDB_CODE_SUCCESS) return code;
+  w->recs++;
+  if (w->frame.len >= LAST_STORE_DIRTY_FLUSH_BYTES || w->recs >= LAST_STORE_FRAME_RECS) {
+    return tsdbLastBuildWriterFlush(w);
+  }
+  return TSDB_CODE_SUCCESS;
+}
 
-  if (remainCols) {
-    numKeys = TARRAY_SIZE(remainCols);
+typedef struct {
+  TSKEY  ts;
+  int8_t dirty;
+  struct {
+    int16_t cid;
+    int8_t  type;
+    int8_t  flag;
+    union {
+      int64_t val;
+      struct {
+        uint32_t nData;
+        uint8_t *pData;
+      };
+    } value;
+  } colVal;
+} SLastColRdbV0;
+
+static int32_t tsdbLastBuildDecodeRocksCol(const char *value, size_t size, SLastCol *pCol) {
+  if (value == NULL || size < sizeof(SLastColRdbV0)) return TSDB_CODE_INVALID_DATA_FMT;
+  const SLastColRdbV0 *v0 = (const SLastColRdbV0 *)value;
+  memset(pCol, 0, sizeof(*pCol));
+  pCol->rowKey.ts = v0->ts;
+  pCol->dirty = v0->dirty;
+  pCol->colVal.cid = v0->colVal.cid;
+  pCol->colVal.flag = v0->colVal.flag;
+  pCol->colVal.value.type = v0->colVal.type;
+  pCol->cacheStatus = TSDB_LAST_CACHE_VALID;
+  int64_t offset = 0;
+  if (IS_VAR_DATA_TYPE(pCol->colVal.value.type) || pCol->colVal.value.type == TSDB_DATA_TYPE_DECIMAL) {
+    uint32_t nData = v0->colVal.value.nData;
+    if ((uint64_t)nData > size - sizeof(SLastColRdbV0)) return TSDB_CODE_INVALID_DATA_FMT;
+    pCol->colVal.value.nData = nData;
+    pCol->colVal.value.pData = nData > 0 ? (uint8_t *)(v0 + 1) : NULL;
+    offset = (int64_t)sizeof(SLastColRdbV0) + nData;
+  } else {
+    pCol->colVal.value.val = v0->colVal.value.val;
+    offset = (int64_t)sizeof(SLastColRdbV0);
+  }
+  if ((size_t)offset == size) return TSDB_CODE_SUCCESS;
+  if ((size_t)offset + 2 > size) return TSDB_CODE_INVALID_DATA_FMT;
+  int8_t  version = *(const int8_t *)(value + offset);
+  offset += 1;
+  uint8_t numOfPKs = *(const uint8_t *)(value + offset);
+  offset += 1;
+  if (numOfPKs > TD_MAX_PK_COLS) return TSDB_CODE_INVALID_DATA_FMT;
+  pCol->rowKey.numOfPKs = numOfPKs;
+  for (int32_t i = 0; i < numOfPKs; ++i) {
+    if ((size_t)offset + sizeof(SValue) > size) return TSDB_CODE_INVALID_DATA_FMT;
+    pCol->rowKey.pks[i] = *(const SValue *)(value + offset);
+    offset += (int64_t)sizeof(SValue);
+    if (IS_VAR_DATA_TYPE(pCol->rowKey.pks[i].type)) {
+      uint32_t nData = pCol->rowKey.pks[i].nData;
+      pCol->rowKey.pks[i].pData = NULL;
+      if (nData > 0) {
+        if ((size_t)offset + nData > size) return TSDB_CODE_INVALID_DATA_FMT;
+        pCol->rowKey.pks[i].pData = (uint8_t *)(value + offset);
+        offset += nData;
+      }
+    }
+  }
+  if (version >= 0x2) {
+    if ((size_t)offset + 1 > size) return TSDB_CODE_INVALID_DATA_FMT;
+    pCol->cacheStatus = *(const uint8_t *)(value + offset);
+    offset += 1;
+  }
+  if ((size_t)offset > size) return TSDB_CODE_INVALID_DATA_FMT;
+  return TSDB_CODE_SUCCESS;
+}
+
+#ifdef USE_ROCKSDB
+static const char *tsdbLastBuildRocksCmpName(void *state) {
+  (void)state;
+  return "myCmp";
+}
+
+static void tsdbLastBuildRocksCmpDestroy(void *state) { (void)state; }
+
+static int tsdbLastBuildRocksCmp(void *state, const char *a, size_t alen, const char *b, size_t blen) {
+  (void)state;
+  (void)alen;
+  (void)blen;
+  const SLastKey *lhs = (const SLastKey *)a;
+  const SLastKey *rhs = (const SLastKey *)b;
+  if (lhs->uid < rhs->uid) return -1;
+  if (lhs->uid > rhs->uid) return 1;
+  if (lhs->cid < rhs->cid) return -1;
+  if (lhs->cid > rhs->cid) return 1;
+  int8_t la = lhs->lflag & LFLAG_LAST;
+  int8_t lb = rhs->lflag & LFLAG_LAST;
+  if (la < lb) return -1;
+  if (la > lb) return 1;
+  return 0;
+}
+
+static int32_t tsdbLastBuildRocksPath(STsdb *pTsdb, char *path, int32_t cap) {
+  char dir[TD_PATH_MAX + 1] = {0};
+  vnodeGetPrimaryPath(pTsdb->pVnode, false, dir, sizeof(dir));
+  int32_t n = snprintf(path, cap, "%s%s%s%scache.rdb", dir, TD_DIRSEP, pTsdb->name, TD_DIRSEP);
+  return (n > 0 && n < cap) ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_PARA;
+}
+
+static int32_t tsdbLastBuildFromRocks(STsdb *pTsdb, SLastBuildWriter *w, SHashObj *validUids, SHashObj *rocksKeys,
+                                      bool *pUsed, int64_t *pCount) {
+  *pUsed = false;
+  *pCount = 0;
+  char path[TD_PATH_MAX + 1] = {0};
+  int32_t code = tsdbLastBuildRocksPath(pTsdb, path, sizeof(path));
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (!taosDirExist(path)) {
+    tsdbDebug("vgId:%d, legacy last cache RocksDB path not found: %s", TD_VID(pTsdb->pVnode), path);
+    return TSDB_CODE_NOT_FOUND;
   }
 
-  char  **keys_list = taosMemoryCalloc(numKeys, sizeof(char *));
-  size_t *keys_list_sizes = taosMemoryCalloc(numKeys, sizeof(size_t));
-  char  **values_list = NULL;
-  size_t *values_list_sizes = NULL;
+  rocksdb_options_t *opts = rocksdb_options_create();
+  rocksdb_options_set_create_if_missing(opts, 0);
+  rocksdb_comparator_t *cmp = rocksdb_comparator_create(NULL, tsdbLastBuildRocksCmpDestroy, tsdbLastBuildRocksCmp,
+                                                        tsdbLastBuildRocksCmpName);
+  rocksdb_options_set_comparator(opts, cmp);
+  char *err = NULL;
+  rocksdb_t *db = rocksdb_open_for_read_only(opts, path, 0, &err);
+  if (db == NULL) {
+    tsdbWarn("vgId:%d, failed to open legacy last cache RocksDB %s: %s", TD_VID(pTsdb->pVnode), path,
+             err ? err : "unknown");
+    if (err) rocksdb_free(err);
+    rocksdb_comparator_destroy(cmp);
+    rocksdb_options_destroy(opts);
+    return TSDB_CODE_NOT_FOUND;
+  }
+  *pUsed = true;
 
-  if (!keys_list || !keys_list_sizes) {
+  rocksdb_readoptions_t *ro = rocksdb_readoptions_create();
+  rocksdb_iterator_t  *it = rocksdb_create_iterator(db, ro);
+  for (rocksdb_iter_seek_to_first(it); rocksdb_iter_valid(it); rocksdb_iter_next(it)) {
+    size_t klen = 0;
+    const char *k = rocksdb_iter_key(it, &klen);
+    if (k == NULL || klen != LAST_KEY_LEN) continue;
+    SLastKey key = {0};
+    tsdbLastStoreUnpackKey((const uint8_t *)k, &key);
+    if (key.lflag != LFLAG_LAST && key.lflag != LFLAG_LAST_ROW) continue;
+    if (validUids && taosHashGet(validUids, &key.uid, sizeof(key.uid)) == NULL) continue;
+    size_t vlen = 0;
+    const char *v = rocksdb_iter_value(it, &vlen);
+    SLastCol col = {0};
+    if (tsdbLastBuildDecodeRocksCol(v, vlen, &col) != TSDB_CODE_SUCCESS) continue;
+    if (col.cacheStatus == TSDB_LAST_CACHE_NO_CACHE) continue;
+    code = tsdbLastBuildWriterPut(w, &key, &col);
+    if (code != TSDB_CODE_SUCCESS) break;
+    if (rocksKeys) {
+      uint8_t keyBuf[LAST_KEY_LEN];
+      tsdbLastStorePackKey(&key, keyBuf);
+      TAOS_UNUSED(taosHashPut(rocksKeys, keyBuf, LAST_KEY_LEN, &key, sizeof(key)));
+    }
+    (*pCount)++;
+  }
+  rocksdb_iter_destroy(it);
+  rocksdb_readoptions_destroy(ro);
+  rocksdb_close(db);
+  rocksdb_comparator_destroy(cmp);
+  rocksdb_options_destroy(opts);
+  return code;
+}
+#else
+static int32_t tsdbLastBuildFromRocks(STsdb *pTsdb, SLastBuildWriter *w, SHashObj *validUids, SHashObj *rocksKeys,
+                                      bool *pUsed, int64_t *pCount) {
+  (void)pTsdb; (void)w; (void)validUids; (void)rocksKeys;
+  *pUsed = false;
+  *pCount = 0;
+  return TSDB_CODE_NOT_SUPPORTED;
+}
+#endif
+
+static int32_t tsdbLastBuildReseek(void *pHandle) {
+  (void)pHandle;
+  return TSDB_CODE_VND_QUERY_BUSY;
+}
+
+static int32_t tsdbLastBuildRawTable(STsdb *pTsdb, tb_uid_t uid, tb_uid_t suid, SLastBuildWriter *w,
+                                     SHashObj *skipKeys) {
+  int32_t   code = 0;
+  STSchema *pTSchema = NULL;
+  SArray   *cidList = NULL;
+  int32_t  *slotIds32 = NULL;
+  int16_t  *slotIds16 = NULL;
+  void     *reader = NULL;
+  SArray   *rowCols = NULL;
+  SArray   *lastCols = NULL;
+
+  code = metaGetTbTSchemaEx(pTsdb->pVnode->pMeta, suid, uid, -1, &pTSchema);
+  if (code != TSDB_CODE_SUCCESS || pTSchema == NULL) {
+    if (pTSchema) taosMemoryFree(pTSchema);
+    return TSDB_CODE_SUCCESS;  // table dropped meanwhile
+  }
+  int32_t nCols = pTSchema->numOfCols;
+  if (nCols <= 0) {
+    taosMemoryFree(pTSchema);
+    return TSDB_CODE_SUCCESS;
+  }
+  cidList = taosArrayInit((size_t)nCols, sizeof(int16_t));
+  slotIds32 = taosMemoryMalloc((size_t)nCols * sizeof(int32_t));
+  slotIds16 = taosMemoryMalloc((size_t)nCols * sizeof(int16_t));
+  if (!cidList || !slotIds32 || !slotIds16) {
+    code = terrno;
+    goto _end;
+  }
+  for (int32_t i = 0; i < nCols; ++i) {
+    int16_t cid = pTSchema->columns[i].colId;
+    if (!taosArrayPush(cidList, &cid)) {
+      code = terrno;
+      goto _end;
+    }
+    slotIds32[i] = i;
+    slotIds16[i] = (int16_t)i;
+  }
+  taosMemoryFree(pTSchema);
+  pTSchema = NULL;
+
+  STableKeyInfo keyInfo = {.uid = uid};
+  code = tsdbCacherowsReaderOpen(pTsdb->pVnode, CACHESCAN_RETRIEVE_TYPE_ALL | CACHESCAN_RETRIEVE_LAST, &keyInfo, 1,
+                                 nCols, cidList, slotIds32, suid, &reader, "last-rebuild", NULL, NULL, 0);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST) code = TSDB_CODE_SUCCESS;
+    goto _end;
+  }
+  SCacheRowsReader *pr = (SCacheRowsReader *)reader;
+  (void)taosThreadMutexLock(&pr->readerMutex);
+  STsdbReadSnap *snap = NULL;
+  code = tsdbTakeReadSnap2((STsdbReader *)pr, tsdbLastBuildReseek, &snap, "last-rebuild");
+  if (code == TSDB_CODE_SUCCESS) {
+    pr->pReadSnap = snap;
+    pr->lastTs = INT64_MIN;
+    int16_t *cids = (int16_t *)TARRAY_DATA(cidList);
+    code = mergeLastRowCid(uid, pTsdb, &rowCols, pr, cids, nCols, slotIds16);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = mergeLastCid(uid, pTsdb, &lastCols, pr, cids, nCols, slotIds16);
+    }
+    if (code == TSDB_CODE_SUCCESS) {
+      int32_t rowSz = rowCols ? (int32_t)TARRAY_SIZE(rowCols) : 0;
+      int32_t lastSz = lastCols ? (int32_t)TARRAY_SIZE(lastCols) : 0;
+      for (int32_t i = 0; i < nCols && code == TSDB_CODE_SUCCESS; ++i) {
+        int16_t cid = cids[i];
+        if (i < rowSz) {
+          SLastCol *pCol = (SLastCol *)taosArrayGet(rowCols, i);
+          if (pCol) {
+            SLastKey key = {.lflag = LFLAG_LAST_ROW, .uid = uid, .cid = cid};
+            uint8_t keyBuf[LAST_KEY_LEN];
+            tsdbLastStorePackKey(&key, keyBuf);
+            if (skipKeys == NULL || taosHashGet(skipKeys, keyBuf, LAST_KEY_LEN) == NULL) {
+              code = tsdbLastBuildWriterPut(w, &key, pCol);
+            }
+          }
+        }
+        if (code == TSDB_CODE_SUCCESS && i < lastSz) {
+          SLastCol *pCol = (SLastCol *)taosArrayGet(lastCols, i);
+          if (pCol && COL_VAL_IS_VALUE(&pCol->colVal)) {
+            SLastKey key = {.lflag = LFLAG_LAST, .uid = uid, .cid = cid};
+            uint8_t keyBuf[LAST_KEY_LEN];
+            tsdbLastStorePackKey(&key, keyBuf);
+            if (skipKeys == NULL || taosHashGet(skipKeys, keyBuf, LAST_KEY_LEN) == NULL) {
+              code = tsdbLastBuildWriterPut(w, &key, pCol);
+            }
+          }
+        }
+      }
+    }
+    tsdbUntakeReadSnap2((STsdbReader *)pr, snap, true);
+    pr->pReadSnap = NULL;
+  }
+  (void)taosThreadMutexUnlock(&pr->readerMutex);
+
+_end:
+  if (rowCols) taosArrayDestroyEx(rowCols, tsdbCacheFreeSLastColItem);
+  if (lastCols) taosArrayDestroyEx(lastCols, tsdbCacheFreeSLastColItem);
+  if (reader) tsdbCacherowsReaderClose(reader);
+  taosArrayDestroy(cidList);
+  taosMemoryFree(slotIds32);
+  taosMemoryFree(slotIds16);
+  if (pTSchema) taosMemoryFree(pTSchema);
+  return code;
+}
+
+static void *tsdbLastBuildThreadMain(void *arg) {
+  SLastStoreBuild *b = (SLastStoreBuild *)arg;
+  STsdb           *pTsdb = b->pTsdb;
+  SArray          *tables = NULL;
+  SMTbCursor      *cur = NULL;
+  SLastBuildWriter w = {0};
+  SHashObj        *validUids = NULL;
+  SHashObj        *rocksKeys = NULL;
+  char             tmpPath[TD_PATH_MAX + 32] = {0};
+  bool             tmpOpened = false;
+  int32_t          code = TSDB_CODE_SUCCESS;
+  int8_t           finalStatus = LAST_BUILD_FAILED;
+
+  tables = taosArrayInit(1024, sizeof(SLastBuildTable));
+  if (!tables) {
     code = terrno;
     goto _exit;
   }
-  const size_t klen = ROCKS_KEY_LEN;
 
-  for (int i = 0; i < numKeys; ++i) {
-    char *key = taosMemoryCalloc(1, sizeof(SLastKey));
-    if (!key) {
+  cur = metaOpenTbCursor(pTsdb->pVnode);
+  if (!cur) {
+    code = terrno;
+    goto _exit;
+  }
+  cur->typeMask = (1 << TSDB_CHILD_TABLE) | (1 << TSDB_NORMAL_TABLE);
+  int ret;
+  while ((ret = metaTbCursorNext(cur, TSDB_TABLE_MAX)) == 0) {
+    bool cancelled = false;
+    (void)taosThreadMutexLock(&b->mutex);
+    cancelled = b->cancel;
+    (void)taosThreadMutexUnlock(&b->mutex);
+    if (cancelled) {
+      code = TSDB_CODE_SUCCESS;
+      finalStatus = LAST_BUILD_CANCELLED;
+      goto _exit;
+    }
+    if (cur->mr.me.type != TSDB_CHILD_TABLE && cur->mr.me.type != TSDB_NORMAL_TABLE) continue;
+    SLastBuildTable t = {0};
+    t.uid = *(tb_uid_t *)cur->pKey;
+    t.suid = (cur->mr.me.type == TSDB_CHILD_TABLE) ? cur->mr.me.ctbEntry.suid : 0;
+    if (!taosArrayPush(tables, &t)) {
       code = terrno;
       goto _exit;
     }
-    SIdxKey *idxKey = taosArrayGet(remainCols, i);
+  }
+  if (ret != 0) {
+    ret = 0;
+  }
+  metaCloseTbCursor(cur);
+  cur = NULL;
 
-    ((SLastKey *)key)[0] = idxKey->key;
+  int64_t nTables = (int64_t)taosArrayGetSize(tables);
+  (void)taosThreadMutexLock(&b->mutex);
+  b->totalTables = nTables;
+  (void)taosThreadMutexUnlock(&b->mutex);
 
-    keys_list[i] = key;
-    keys_list_sizes[i] = klen;
+  if (b->source == LAST_CACHE_BUILD_SOURCE_ROCKSDB || b->source == LAST_CACHE_BUILD_SOURCE_AUTO) {
+    validUids = taosHashInit((size_t)TMAX(nTables, 16), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false,
+                             HASH_NO_LOCK);
+    if (!validUids) {
+      code = terrno;
+      goto _exit;
+    }
+    for (int64_t i = 0; i < nTables; ++i) {
+      SLastBuildTable *t = (SLastBuildTable *)taosArrayGet(tables, i);
+      uint8_t dummy = 0;
+      TAOS_UNUSED(taosHashPut(validUids, &t->uid, sizeof(t->uid), &dummy, sizeof(dummy)));
+    }
   }
 
-  rocksMayWrite(pTsdb, true);  // flush writebatch cache
+  snprintf(tmpPath, sizeof(tmpPath), "%s.rebuild.%d", pTsdb->lastStorePath, b->jobId);
+  (void)taosRemoveFile(tmpPath);
+  TdFilePtr tf = taosOpenFile(tmpPath, TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE | TD_FILE_TRUNC);
+  if (tf == NULL) {
+    code = terrno;
+    goto _exit;
+  }
+  tmpOpened = true;
+  code = tsdbLastBuildWriterInit(&w, tf);
+  if (code != TSDB_CODE_SUCCESS) goto _exit;
 
-  TAOS_CHECK_GOTO(tsdbCacheGetValuesFromRocks(pTsdb, numKeys, (const char *const *)keys_list, keys_list_sizes,
-                                              &values_list, &values_list_sizes),
-                  NULL, _exit);
-
-  // rocksdb_writebatch_t *wb = pTsdb->rCache.writebatch;
-  for (int i = 0; i < numKeys; ++i) {
-    SLastCol *pLastCol = NULL;
-    if (values_list[i] != NULL) {
-      code = tsdbCacheDeserialize(values_list[i], values_list_sizes[i], &pLastCol);
-      if (code != TSDB_CODE_SUCCESS) {
-        tsdbError("vgId:%d, %s deserialize failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__,
-                  tstrerror(code));
-        goto _exit;
-      }
+  bool rocksUsed = false;
+  int64_t rocksCount = 0;
+  if (b->source == LAST_CACHE_BUILD_SOURCE_ROCKSDB || b->source == LAST_CACHE_BUILD_SOURCE_AUTO) {
+    int32_t rcode = TSDB_CODE_SUCCESS;
+    rocksKeys = taosHashInit(1024, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
+    if (!rocksKeys) {
+      code = terrno;
+      goto _exit;
     }
-    SIdxKey  *idxKey = taosArrayGet(remainCols, i);
-    SLastKey *pLastKey = &idxKey->key;
-    if (NULL != pLastCol && (pLastCol->rowKey.ts <= eKey && pLastCol->rowKey.ts >= sKey)) {
-      SLastCol noCacheCol = {.rowKey.ts = TSKEY_MIN,
-                             .colVal = COL_VAL_NONE(pLastKey->cid, pTSchema->columns[idxKey->idx].type),
-                             .dirty = 0,
-                             .cacheStatus = TSDB_LAST_CACHE_NO_CACHE};
-
-      if ((code = tsdbCachePutToRocksdb(pTsdb, pLastKey, &noCacheCol)) != TSDB_CODE_SUCCESS) {
-        taosMemoryFreeClear(pLastCol);
-        tsdbError("tsdb/cache/del: vgId:%d, put to rocks failed since %s.", TD_VID(pTsdb->pVnode), tstrerror(code));
-        goto _exit;
-      }
-      if ((code = tsdbCachePutToLRU(pTsdb, pLastKey, &noCacheCol, 0)) != TSDB_CODE_SUCCESS) {
-        taosMemoryFreeClear(pLastCol);
-        tsdbError("tsdb/cache/del: vgId:%d, put to lru failed since %s.", TD_VID(pTsdb->pVnode), tstrerror(code));
-        goto _exit;
-      }
+    rcode = tsdbLastBuildFromRocks(pTsdb, &w, validUids, rocksKeys, &rocksUsed, &rocksCount);
+    if (b->source == LAST_CACHE_BUILD_SOURCE_ROCKSDB && !rocksUsed) {
+      code = rcode != TSDB_CODE_SUCCESS ? rcode : TSDB_CODE_NOT_FOUND;
+      goto _exit;
     }
-
-    if (pLastCol == NULL) {
-      tsdbDebug("tsdb/cache/del: vgId:%d, no cache found for uid:%d ,cid:%" PRId64 ", lflag:%d.", TD_VID(pTsdb->pVnode),
-                pLastKey->cid, pLastKey->uid, pLastKey->lflag);
+    if (rocksUsed) {
+      tsdbInfo("vgId:%d, last cache rebuild read %" PRId64 " records from legacy RocksDB", TD_VID(pTsdb->pVnode),
+               rocksCount);
     }
-
-    taosMemoryFreeClear(pLastCol);
   }
 
-  rocksMayWrite(pTsdb, false);
+  for (int64_t i = 0; i < nTables; ++i) {
+    bool cancelled = false;
+    (void)taosThreadMutexLock(&b->mutex);
+    cancelled = b->cancel;
+    (void)taosThreadMutexUnlock(&b->mutex);
+    if (cancelled) {
+      code = TSDB_CODE_SUCCESS;
+      finalStatus = LAST_BUILD_CANCELLED;
+      goto _exit;
+    }
+    SLastBuildTable *t = (SLastBuildTable *)taosArrayGet(tables, i);
+    code = tsdbLastBuildRawTable(pTsdb, t->uid, t->suid, &w, rocksKeys);
+    if (code != TSDB_CODE_SUCCESS) goto _exit;
+    (void)taosThreadMutexLock(&b->mutex);
+    b->doneTables = i + 1;
+    b->bytesWritten = w.bytes;
+    (void)taosThreadMutexUnlock(&b->mutex);
+  }
+  code = tsdbLastBuildWriterFlush(&w);
+  if (code != TSDB_CODE_SUCCESS) goto _exit;
+
+  /* merge the commit delta appended to the live last.db while building */
+  (void)taosThreadMutexLock(&pTsdb->lastStoreCommitMutex);
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  TdFilePtr oldf = (TdFilePtr)pTsdb->lastStoreFile;
+  int64_t   deltaStart = b->startOffset;
+  int64_t   deltaEnd = pTsdb->lastStoreFileSize;
+  if (deltaEnd > deltaStart && oldf != NULL) {
+    uint8_t *copyBuf = taosMemoryMalloc(256 * 1024);
+    if (!copyBuf) {
+      code = terrno;
+    } else {
+      int64_t pos = deltaStart;
+      while (pos < deltaEnd && code == TSDB_CODE_SUCCESS) {
+        int64_t n = deltaEnd - pos;
+        if (n > 256 * 1024) n = 256 * 1024;
+        code = tsdbLastStoreReadAt(oldf, pos, copyBuf, n);
+        if (code == TSDB_CODE_SUCCESS) {
+          code = tsdbLastStoreWriteAt(tf, w.off, copyBuf, n);
+        }
+        if (code == TSDB_CODE_SUCCESS) {
+          w.off += n;
+          pos += n;
+        }
+      }
+      taosMemoryFree(copyBuf);
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    TAOS_UNUSED(taosFsyncFile(tf));
+    (void)taosCloseFile(&tf);
+    tf = NULL;
+    if (oldf) (void)taosCloseFile(&oldf);
+    pTsdb->lastStoreFile = NULL;
+    code = taosRenameFile(tmpPath, pTsdb->lastStorePath);
+    if (code == TSDB_CODE_SUCCESS) {
+      TdFilePtr rf = taosOpenFile(pTsdb->lastStorePath, TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE);
+      if (rf == NULL) code = terrno;
+      pTsdb->lastStoreFile = rf;
+    }
+    if (code == TSDB_CODE_SUCCESS) {
+      (void)taosThreadRwlockWrlock(&pTsdb->lastStoreIdxLock);
+      if (pTsdb->lastStoreIndex) {
+        SLastStoreIdx *idx = (SLastStoreIdx *)pTsdb->lastStoreIndex;
+        memset(idx->slots, 0, (size_t)idx->cap * sizeof(SLastStoreIdxSlot));
+        idx->used = 0;
+        idx->tomb = 0;
+      }
+      pTsdb->lastStoreFileSize = 0;
+      pTsdb->lastStoreBaseSize = 0;
+      (void)tsdbLastStoreLoadFromFileNoLock(pTsdb, true);
+      pTsdb->lastStoreFileSize = w.off;
+      pTsdb->lastStoreBaseSize = w.off;
+      tsdbLastStoreIdxShrinkIfNeeded((SLastStoreIdx *)pTsdb->lastStoreIndex);
+      (void)taosThreadRwlockUnlock(&pTsdb->lastStoreIdxLock);
+      pTsdb->lastStoreComplete = true;
+      atomic_store_64((volatile int64_t *)&pTsdb->lastStoreMapGen, pTsdb->lastStoreMapGen + 1);
+      tmpOpened = false;
+      tmpPath[0] = '\0';
+      finalStatus = LAST_BUILD_DONE;
+    }
+  }
+  pTsdb->lastStoreBuilding = false;
+  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+  (void)taosThreadMutexUnlock(&pTsdb->lastStoreCommitMutex);
 
 _exit:
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  pTsdb->lastStoreBuilding = false;
+  (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+  if (w.frame.p) taosMemoryFree(w.frame.p);
+  if (validUids) taosHashCleanup(validUids);
+  if (rocksKeys) taosHashCleanup(rocksKeys);
+  if (cur) metaCloseTbCursor(cur);
+  if (tables) taosArrayDestroy(tables);
+  if (tf) (void)taosCloseFile(&tf);
+  if (tmpOpened && tmpPath[0]) (void)taosRemoveFile(tmpPath);
+  if (code != TSDB_CODE_SUCCESS) {
+    tsdbError("vgId:%d, last cache rebuild job %d failed since %s", TD_VID(pTsdb->pVnode), b->jobId, tstrerror(code));
+  } else {
+    tsdbInfo("vgId:%d, last cache rebuild job %d finished, status:%d tables:%" PRId64 " bytes:%" PRId64,
+             TD_VID(pTsdb->pVnode), b->jobId, finalStatus, b->doneTables, b->bytesWritten);
+  }
+  (void)taosThreadMutexLock(&b->mutex);
+  b->status = finalStatus;
+  b->endTime = taosGetTimestampMs();
+  b->errorCode = code;
+  if (code != TSDB_CODE_SUCCESS) tstrncpy(b->error, tstrerror(code), sizeof(b->error));
+  (void)taosThreadMutexUnlock(&b->mutex);
+  return NULL;
+}
+
+static void tsdbLastBuildStop(STsdb *pTsdb) {
+  SLastStoreBuild *b = (SLastStoreBuild *)pTsdb->lastStoreBuild;
+  if (!b) return;
+  (void)taosThreadMutexLock(&b->mutex);
+  b->cancel = true;
+  bool created = b->threadCreated;
+  b->threadCreated = false;
+  (void)taosThreadMutexUnlock(&b->mutex);
+  if (created) (void)taosThreadJoin(b->thread, NULL);
+  (void)taosThreadMutexDestroy(&b->mutex);
+  taosMemoryFree(b);
+  pTsdb->lastStoreBuild = NULL;
+  pTsdb->lastStoreBuilding = false;
+}
+
+int32_t tsdbLastCacheRebuildStart(STsdb *pTsdb, int32_t jobId, int8_t source) {
+  if (pTsdb == NULL || !pTsdb->lastStoreReady) return TSDB_CODE_ACTION_IN_PROGRESS;
+  if (source < 0 || source > 2) return TSDB_CODE_INVALID_PARA;
+  SLastStoreBuild *b = (SLastStoreBuild *)pTsdb->lastStoreBuild;
+  if (b == NULL) return TSDB_CODE_ACTION_IN_PROGRESS;
+
+  (void)taosThreadMutexLock(&b->mutex);
+  if (b->status == LAST_BUILD_RUNNING) {
+    (void)taosThreadMutexUnlock(&b->mutex);
+    return TSDB_CODE_ACTION_IN_PROGRESS;
+  }
+  bool created = b->threadCreated;
+  b->threadCreated = false;
+  (void)taosThreadMutexUnlock(&b->mutex);
+  if (created) (void)taosThreadJoin(b->thread, NULL);
+
+  (void)taosThreadMutexLock(&pTsdb->lruMutex);
+  int64_t startOffset = pTsdb->lastStoreFileSize;
+  pTsdb->lastStoreBuilding = true;
   (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
 
-  for (int i = 0; i < numKeys; ++i) {
-    taosMemoryFree(keys_list[i]);
-  }
-  taosMemoryFree(keys_list);
-  taosMemoryFree(keys_list_sizes);
-  if (values_list) {
-#if USE_ROCKSDB
-    for (int i = 0; i < numKeys; ++i) {
-      rocksdb_free(values_list[i]);
-    }
-#endif
-    taosMemoryFree(values_list);
-  }
-  taosMemoryFree(values_list_sizes);
-  taosArrayDestroy(remainCols);
-  taosMemoryFree(pTSchema);
+  (void)taosThreadMutexLock(&b->mutex);
+  b->jobId = jobId;
+  b->source = source;
+  b->status = LAST_BUILD_RUNNING;
+  b->cancel = false;
+  b->startTime = taosGetTimestampMs();
+  b->endTime = 0;
+  b->startOffset = startOffset;
+  b->totalTables = 0;
+  b->doneTables = 0;
+  b->bytesWritten = 0;
+  b->errorCode = 0;
+  b->error[0] = 0;
+  (void)taosThreadMutexUnlock(&b->mutex);
 
-  TAOS_RETURN(code);
+  TdThreadAttr thAttr;
+  (void)taosThreadAttrInit(&thAttr);
+  (void)taosThreadAttrSetDetachState(&thAttr, PTHREAD_CREATE_JOINABLE);
+  int32_t code = taosThreadCreate(&b->thread, &thAttr, tsdbLastBuildThreadMain, b);
+  (void)taosThreadAttrDestroy(&thAttr);
+  if (code != 0) {
+    (void)taosThreadMutexLock(&pTsdb->lruMutex);
+    pTsdb->lastStoreBuilding = false;
+    (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+    (void)taosThreadMutexLock(&b->mutex);
+    b->status = LAST_BUILD_FAILED;
+    b->errorCode = code;
+    tstrncpy(b->error, tstrerror(code), sizeof(b->error));
+    (void)taosThreadMutexUnlock(&b->mutex);
+    return code;
+  }
+  (void)taosThreadMutexLock(&b->mutex);
+  b->threadCreated = true;
+  (void)taosThreadMutexUnlock(&b->mutex);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tsdbLastCacheRebuildCancel(STsdb *pTsdb, int32_t jobId) {
+  SLastStoreBuild *b = pTsdb ? (SLastStoreBuild *)pTsdb->lastStoreBuild : NULL;
+  if (!b) return TSDB_CODE_NOT_FOUND;
+  (void)taosThreadMutexLock(&b->mutex);
+  if (b->status != LAST_BUILD_RUNNING || (jobId != 0 && b->jobId != jobId)) {
+    (void)taosThreadMutexUnlock(&b->mutex);
+    return TSDB_CODE_NOT_FOUND;
+  }
+  b->cancel = true;
+  (void)taosThreadMutexUnlock(&b->mutex);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tsdbLastCacheRebuildGetProgress(STsdb *pTsdb, int32_t jobId, SLastCacheRebuildProgress *pProgress) {
+  if (!pProgress) return TSDB_CODE_INVALID_PARA;
+  memset(pProgress, 0, sizeof(*pProgress));
+  SLastStoreBuild *b = pTsdb ? (SLastStoreBuild *)pTsdb->lastStoreBuild : NULL;
+  if (!b) return TSDB_CODE_SUCCESS;
+  (void)taosThreadMutexLock(&b->mutex);
+  if (jobId != 0 && b->jobId != jobId) {
+    (void)taosThreadMutexUnlock(&b->mutex);
+    return TSDB_CODE_NOT_FOUND;
+  }
+  pProgress->jobId = b->jobId;
+  pProgress->source = b->source;
+  pProgress->status = b->status;
+  pProgress->totalTables = b->totalTables;
+  pProgress->doneTables = b->doneTables;
+  pProgress->bytesWritten = b->bytesWritten;
+  pProgress->startTime = b->startTime;
+  pProgress->errorCode = b->errorCode;
+  tstrncpy(pProgress->error, b->error, sizeof(pProgress->error));
+  if (b->status == LAST_BUILD_DONE) {
+    pProgress->progress = 100;
+  } else if (b->totalTables > 0) {
+    pProgress->progress = (int32_t)(b->doneTables * 100 / b->totalTables);
+  }
+  int64_t end = (b->status == LAST_BUILD_RUNNING) ? taosGetTimestampMs() : b->endTime;
+  int64_t elapsed = end - b->startTime;
+  if (pProgress->progress > 0 && elapsed > 0) {
+    pProgress->remainTime = elapsed * (100 - pProgress->progress) / pProgress->progress;
+  }
+  (void)taosThreadMutexUnlock(&b->mutex);
+  return TSDB_CODE_SUCCESS;
+}
+
+static void tsdbLastStoreCleanupTemp(const char *lastPath) {
+  if (!lastPath || lastPath[0] == 0) return;
+  char dir[TD_PATH_MAX + 1] = {0};
+  tstrncpy(dir, lastPath, sizeof(dir) - 1);
+  char *pSlash = strrchr(dir, '/');
+  char *pSlashWin = strrchr(dir, '\\');
+  if (pSlashWin && (!pSlash || pSlashWin > pSlash)) pSlash = pSlashWin;
+  if (!pSlash) return;
+  *pSlash = 0;
+  const char *base = pSlash + 1;
+  char prefix[128] = {0};
+  snprintf(prefix, sizeof(prefix), "%s.rebuild.", base);
+  size_t prefixLen = strlen(prefix);
+  TdDirPtr pDir = taosOpenDir(dir);
+  if (!pDir) return;
+  TdDirEntryPtr pEntry = NULL;
+  while ((pEntry = taosReadDir(pDir)) != NULL) {
+    char *name = taosGetDirEntryName(pEntry);
+    if (!name || strncmp(name, prefix, prefixLen) != 0) continue;
+    char path[TD_PATH_MAX + 1] = {0};
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    (void)taosRemoveFile(path);
+  }
+  (void)taosCloseDir(&pDir);
 }
 
 int32_t tsdbOpenCache(STsdb *pTsdb) {
   int32_t code = 0, lino = 0;
-  size_t  cfgCapacity = tsdbLastCacheHalfCapacityFromMB(pTsdb->pVnode->config.cacheLastSize);
-  int32_t numShardBits = pTsdb->pVnode->config.cacheLastShardBits;
-
-  // Use configured shard bits, or -1 to auto-calculate based on cache size
-  // This enables multi-shard LRU cache for better concurrency
-  SLRUCache *pCache = taosLRUCacheInit(cfgCapacity, numShardBits, .5);
-  if (pCache == NULL) {
-    TAOS_CHECK_GOTO(TSDB_CODE_OUT_OF_MEMORY, &lino, _err);
-  }
 
 #ifdef USE_SHARED_STORAGE
   if (tsSsEnabled) {
@@ -3206,41 +4160,50 @@ int32_t tsdbOpenCache(STsdb *pTsdb) {
   }
 #endif
 
-  TAOS_CHECK_GOTO(tsdbOpenRocksCache(pTsdb), &lino, _err);
-
-  taosLRUCacheSetStrictCapacity(pCache, false);
-
+  TAOS_CHECK_GOTO(tsdbOpenLastCacheCtx(pTsdb), &lino, _err);
   (void)taosThreadMutexInit(&pTsdb->lruMutex, NULL);
+  (void)taosThreadRwlockInit(&pTsdb->schemaCacheLock, NULL);
+  (void)taosThreadRwlockInit(&pTsdb->lastStoreMapLock, NULL);
+  (void)taosThreadRwlockInit(&pTsdb->lastStoreIdxLock, NULL);
+  (void)taosThreadMutexInit(&pTsdb->lastStoreCommitMutex, NULL);
 
-  pTsdb->lruCache = pCache;
+  code = tsdbLastStoreOpen(pTsdb);
+  if (code) {
+    tsdbError("vgId:%d, open last store failed since %s", TD_VID(pTsdb->pVnode), tstrerror(code));
+    code = 0;
+  }
+  {
+    SLastStoreBuild *b = taosMemoryCalloc(1, sizeof(SLastStoreBuild));
+    if (b) {
+      b->pTsdb = pTsdb;
+      (void)taosThreadMutexInit(&b->mutex, NULL);
+      b->status = LAST_BUILD_IDLE;
+      pTsdb->lastStoreBuild = b;
+    }
+  }
 
-  tsdbInfo("vgId:%d, lruCache opened with capacity:%zu bytes, numShards:%d (configured:%d)",
-           TD_VID(pTsdb->pVnode), cfgCapacity, taosLRUCacheGetNumShards(pCache), numShardBits);
-           
   TAOS_RETURN(0);
 
 _err:
   if (code) {
     tsdbError("tsdb/cache: vgId:%d, open failed at line %d since %s.", TD_VID(pTsdb->pVnode), lino, tstrerror(code));
-    if (pCache) {
-      taosLRUCacheCleanup(pCache);
-      pCache = NULL;
-    }
+    tsdbCloseLastCacheCtx(pTsdb);
   }
-
-  pTsdb->lruCache = pCache;
   TAOS_RETURN(code);
 }
 
 void tsdbCloseCache(STsdb *pTsdb) {
-  SLRUCache *pCache = pTsdb->lruCache;
-  if (pCache) {
-    taosLRUCacheEraseUnrefEntries(pCache);
-
-    taosLRUCacheCleanup(pCache);
-
-    (void)taosThreadMutexDestroy(&pTsdb->lruMutex);
+  tsdbLastBuildStop(pTsdb);
+  tsdbLastStoreClose(pTsdb);
+  tsdbLastStoreMapRelease(pTsdb);
+  (void)taosThreadRwlockDestroy(&pTsdb->lastStoreMapLock);
+  (void)taosThreadRwlockDestroy(&pTsdb->lastStoreIdxLock);
+  (void)taosThreadMutexDestroy(&pTsdb->lastStoreCommitMutex);
+  for (int i = 0; i < 32; ++i) {
+    taosMemoryFreeClear(pTsdb->schemaCache[i].pSchema);
   }
+  (void)taosThreadRwlockDestroy(&pTsdb->schemaCacheLock);
+  (void)taosThreadMutexDestroy(&pTsdb->lruMutex);
 
 #ifdef USE_SHARED_STORAGE
   if (tsSsEnabled) {
@@ -3249,37 +4212,16 @@ void tsdbCloseCache(STsdb *pTsdb) {
   }
 #endif
 
-  tsdbCloseRocksCache(pTsdb);
+  tsdbCloseLastCacheCtx(pTsdb);
 }
 
-// Rebuild only the last cache (lruCache) with a new shard count.
-// Must be called with pTsdb->lruMutex held by the caller.
 int32_t tsdbRebuildLastCache(STsdb *pTsdb, int32_t numShardBits) {
-  size_t     cfgCapacity = tsdbLastCacheHalfCapacityFromMB(pTsdb->pVnode->config.cacheLastSize);
-  SLRUCache *pNewCache = taosLRUCacheInit(cfgCapacity, numShardBits, .5);
-  if (pNewCache == NULL) {
-    TAOS_RETURN(TSDB_CODE_OUT_OF_MEMORY);
-  }
-  taosLRUCacheSetStrictCapacity(pNewCache, false);
-
-  // Swap in the new cache and clean up the old one
-  SLRUCache *pOldCache = pTsdb->lruCache;
-  pTsdb->lruCache = pNewCache;
-
-  if (pOldCache) {
-    int64_t start = taosGetTimestampMs();
-    taosLRUCacheEraseUnrefEntries(pOldCache);
-    taosLRUCacheCleanup(pOldCache);
-    int64_t end = taosGetTimestampMs();
-    tsdbInfo("vgId:%d, lruCache erase unref entries and cleanup time:%" PRId64 " ms", TD_VID(pTsdb->pVnode),
-             end - start);
-  }
-
-  tsdbInfo("vgId:%d, lruCache rebuilt with capacity:%zu bytes, numShards:%d (configured:%d)", TD_VID(pTsdb->pVnode),
-           cfgCapacity, taosLRUCacheGetNumShards(pNewCache), numShardBits);
-
-  TAOS_RETURN(0);
+  (void)pTsdb;
+  (void)numShardBits;
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
+
+void tsdbCacheInvalidateAll(STsdb *pTsdb) { (void)pTsdb; }
 
 static void getTableCacheKey(tb_uid_t uid, int cacheType, char *key, int *len) {
   if (cacheType == 0) {  // last_row
@@ -3496,9 +4438,18 @@ typedef struct {
 static int32_t lastIterOpen(SFSLastIter *iter, STFileSet *pFileSet, STsdb *pTsdb, STSchema *pTSchema, tb_uid_t suid,
                             tb_uid_t uid, SCacheRowsReader *pr, int64_t lastTs, int16_t *aCols, int nCols) {
   int32_t code = 0;
-  destroySttBlockReader(pr->pLDataIterArray, NULL);
-  pr->pLDataIterArray = taosArrayInit(4, POINTER_BYTES);
-  if (pr->pLDataIterArray == NULL) return terrno;
+  if (pr->pLDataIterArray == NULL) {
+    pr->pLDataIterArray = taosArrayInit(4, POINTER_BYTES);
+    if (pr->pLDataIterArray == NULL) return terrno;
+    pr->pSttIterFileSet = pFileSet;
+    pr->sttIterSuid = suid;
+  } else if (pr->pSttIterFileSet != pFileSet || pr->sttIterSuid != suid) {
+    destroySttBlockReader(pr->pLDataIterArray, NULL);
+    pr->pLDataIterArray = taosArrayInit(4, POINTER_BYTES);
+    if (pr->pLDataIterArray == NULL) return terrno;
+    pr->pSttIterFileSet = pFileSet;
+    pr->sttIterSuid = suid;
+  }
 
   SMergeTreeConf conf = {
       .uid = uid,
@@ -3604,6 +4555,7 @@ typedef struct SFSNextRowIter {
 
 static void clearLastFileSet(SFSNextRowIter *state);
 
+
 static int32_t getNextRowFromFS(void *iter, TSDBROW **ppRow, bool *pIgnoreEarlierTs, bool isLast, int16_t *aCols,
                                 int nCols) {
   int32_t         code = 0, lino = 0;
@@ -3626,6 +4578,14 @@ static int32_t getNextRowFromFS(void *iter, TSDBROW **ppRow, bool *pIgnoreEarlie
       TAOS_RETURN(code);
     } else {
       state->pFileSet = TARRAY2_GET(state->aDFileSet, state->iFileSet);
+    }
+
+    if (state->pr->pCurFileSet != state->pFileSet) {
+      if (state->pr->pFileReader != NULL) {
+        tsdbDataFileReaderClose(&state->pr->pFileReader);
+      }
+      state->pr->pCurFileSet = NULL;
+      state->pr->pBlkArray = NULL;
     }
 
     STFileObj **pFileObj = state->pFileSet->farr;
@@ -3687,11 +4647,14 @@ static int32_t getNextRowFromFS(void *iter, TSDBROW **ppRow, bool *pIgnoreEarlie
 
       for (int i = TARRAY2_SIZE(pBlkArray) - 1; i >= 0; --i) {
         SBrinBlk *pBrinBlk = &pBlkArray->data[i];
-        if (state->suid >= pBrinBlk->minTbid.suid && state->suid <= pBrinBlk->maxTbid.suid) {
-          if (state->uid >= pBrinBlk->minTbid.uid && state->uid <= pBrinBlk->maxTbid.uid) {
-            if (!taosArrayPush(state->pIndexList, pBrinBlk)) {
-              TAOS_CHECK_GOTO(terrno, &lino, _err);
-            }
+        /* (suid, uid) is one key: comparing uid alone across two suids is meaningless */
+        bool geMin = (state->suid > pBrinBlk->minTbid.suid) ||
+                     (state->suid == pBrinBlk->minTbid.suid && state->uid >= pBrinBlk->minTbid.uid);
+        bool leMax = (state->suid < pBrinBlk->maxTbid.suid) ||
+                     (state->suid == pBrinBlk->maxTbid.suid && state->uid <= pBrinBlk->maxTbid.uid);
+        if (geMin && leMax) {
+          if (!taosArrayPush(state->pIndexList, pBrinBlk)) {
+            TAOS_CHECK_GOTO(terrno, &lino, _err);
           }
         } else if (state->suid > pBrinBlk->maxTbid.suid ||
                    (state->suid == pBrinBlk->maxTbid.suid && state->uid > pBrinBlk->maxTbid.uid)) {
@@ -3709,10 +4672,6 @@ static int32_t getNextRowFromFS(void *iter, TSDBROW **ppRow, bool *pIgnoreEarlie
     }
 
   _check_stt_data:
-    if (state->pFileSet != state->pr->pCurFileSet) {
-      state->pr->pCurFileSet = state->pFileSet;
-    }
-
     TAOS_CHECK_GOTO(lastIterOpen(&state->lastIter, state->pFileSet, pTsdb, state->pTSchema, state->suid, state->uid,
                                  state->pr, state->lastTs, aCols, nCols),
                     &lino, _err);
@@ -3816,6 +4775,7 @@ static int32_t getNextRowFromFS(void *iter, TSDBROW **ppRow, bool *pIgnoreEarlie
 
   if (SFSNEXTROW_BRINRECORD == state->state) {
     SBrinRecord *pRecord = &state->brinRecord;
+
 
     if (!state->pBlockData) {
       state->pBlockData = &state->blockData;
@@ -4001,13 +4961,6 @@ static void clearLastFileSet(SFSNextRowIter *state) {
     state->pBlockData = NULL;
   }
 
-  if (state->pr->pFileReader) {
-    tsdbDataFileReaderClose(&state->pr->pFileReader);
-    state->pr->pFileReader = NULL;
-
-    state->pr->pCurFileSet = NULL;
-  }
-
   if (state->pTSRow) {
     taosMemoryFree(state->pTSRow);
     state->pTSRow = NULL;
@@ -4016,14 +4969,6 @@ static void clearLastFileSet(SFSNextRowIter *state) {
   if (state->pRowIter->pSkyline) {
     taosArrayDestroy(state->pRowIter->pSkyline);
     state->pRowIter->pSkyline = NULL;
-
-    void   *pe = NULL;
-    int32_t iter = 0;
-    while ((pe = tSimpleHashIterate(state->pr->pTableMap, pe, &iter)) != NULL) {
-      STableLoadInfo *pInfo = *(STableLoadInfo **)pe;
-      taosArrayDestroy(pInfo->pTombData);
-      pInfo->pTombData = NULL;
-    }
   }
 }
 
@@ -4269,6 +5214,7 @@ static int32_t mergeLastCid(tb_uid_t uid, STsdb *pTsdb, SArray **ppLastArray, SC
   code =
       nextRowIterOpen(&iter, uid, pTsdb, pTSchema, pr->info.suid, pr->pLDataIterArray, pr->pReadSnap, pr->lastTs, pr);
   TAOS_CHECK_GOTO(code, &lino, _err);
+
 
   do {
     TSDBROW *pRow = NULL;
@@ -4537,38 +5483,26 @@ _err:
 
 void tsdbCacheRelease(SLRUCache *pCache, LRUHandle *h) { tsdbLRUCacheRelease(pCache, h, false); }
 
-// `capacity` is the raw CACHESIZE-derived byte total; split it evenly between the LRU cache and
-// the RocksDB block cache so total last-cache memory usage stays ~CACHESIZE (see
-// tsdbLastCacheHalfCapacityFromMB()).
 void tsdbCacheSetCapacity(SVnode *pVnode, size_t capacity) {
-  size_t halfCapacity = capacity / 2;
-  taosLRUCacheSetCapacity(pVnode->pTsdb->lruCache, halfCapacity);
-#ifdef USE_ROCKSDB
-  if (pVnode->pTsdb->rCache.blockcache != NULL) {
-    rocksdb_cache_set_capacity(pVnode->pTsdb->rCache.blockcache, halfCapacity);
-  }
-#endif
+  (void)pVnode;
+  (void)capacity;
 }
 
 #ifdef BUILD_NO_CALL
-size_t tsdbCacheGetCapacity(SVnode *pVnode) { return taosLRUCacheGetCapacity(pVnode->pTsdb->lruCache); }
+size_t tsdbCacheGetCapacity(SVnode *pVnode) {
+  (void)pVnode;
+  return 0;
+}
 #endif
 
 size_t tsdbCacheGetUsage(SVnode *pVnode) {
-  size_t usage = 0;
-  if (pVnode->pTsdb != NULL) {
-    usage = taosLRUCacheGetUsage(pVnode->pTsdb->lruCache);
-  }
-
-  return usage;
+  (void)pVnode;
+  return 0;
 }
 
 int32_t tsdbCacheGetElems(SVnode *pVnode) {
   int32_t elems = 0;
-  if (pVnode->pTsdb != NULL) {
-    elems = taosLRUCacheGetElems(pVnode->pTsdb->lruCache);
-  }
-
+  (void)pVnode;
   return elems;
 }
 
@@ -4713,5 +5647,111 @@ void tsdbCacheSetPageSs(SLRUCache *pCache, STsdbFD *pFD, int64_t pgno, uint8_t *
   (void)taosThreadMutexUnlock(&pFD->pTsdb->pgMutex);
 
   tsdbCacheRelease(pFD->pTsdb->pgCache, handle);
+}
+#endif
+
+#ifdef BUILD_TEST
+int32_t tsdbLastStoreTestSerializeCol(const SLastCol *c, void **ppBuf, int32_t *pLen, bool fast) {
+  if (c == NULL || ppBuf == NULL || pLen == NULL) return TSDB_CODE_INVALID_PARA;
+  SLastStoreBuf b = {0};
+  int32_t code = fast ? tsdbLastStoreSerializeColFast(c, &b) : tsdbLastStoreSerializeCol(c, &b);
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(b.p);
+    return code;
+  }
+  *ppBuf = b.p;
+  *pLen = (int32_t)b.len;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tsdbLastStoreTestDeserializeCol(const void *buf, int32_t len, SLastCol **ppCol) {
+  if (buf == NULL || len <= 0 || ppCol == NULL) return TSDB_CODE_INVALID_PARA;
+  SLastStoreReader r = {.p = (const uint8_t *)buf, .end = (const uint8_t *)buf + len};
+  return tsdbLastStoreDeserializeCol(&r, ppCol);
+}
+
+uint32_t tsdbLastStoreTestCrc(const void *buf, int32_t len) {
+  if (buf == NULL || len <= 0) return tsdbLastStoreCrc(NULL, 0);
+  return tsdbLastStoreCrc((const uint8_t *)buf, (size_t)len);
+}
+
+void tsdbLastStoreTestPackKey(const void *k, uint8_t out[LAST_KEY_LEN]) {
+  tsdbLastStorePackKey((const SLastKey *)k, out);
+}
+
+void tsdbLastStoreTestUnpackKey(const uint8_t in[LAST_KEY_LEN], void *k) {
+  tsdbLastStoreUnpackKey(in, (SLastKey *)k);
+}
+
+int32_t tsdbLastStoreTestDecodeRocksCol(const void *buf, int32_t len, SLastCol *pCol) {
+  if (buf == NULL || len < 0 || pCol == NULL) return TSDB_CODE_INVALID_PARA;
+  return tsdbLastBuildDecodeRocksCol((const char *)buf, (size_t)len, pCol);
+}
+
+void *tsdbLastStoreTestIdxCreate(int32_t cap) { return tsdbLastStoreIdxCreate(cap); }
+void  tsdbLastStoreTestIdxDestroy(void *pIdx) { tsdbLastStoreIdxDestroy((SLastStoreIdx *)pIdx); }
+
+void tsdbLastStoreTestIdxPut(void *pIdx, const void *key, int64_t off, uint32_t len) {
+  SLastStoreLoc loc = {.off = off, .len = len};
+  tsdbLastStoreIdxPutRaw((SLastStoreIdx *)pIdx, (const SLastKey *)key, loc);
+}
+
+int32_t tsdbLastStoreTestIdxGet(void *pIdx, const void *key, int64_t *off, uint32_t *len) {
+  SLastStoreIdx *idx = (SLastStoreIdx *)pIdx;
+  SLastStoreIdxSlot *sl = tsdbLastStoreIdxFind(idx, (const SLastKey *)key, tsdbLastStoreIdxHash((const SLastKey *)key));
+  if (sl == NULL) return TSDB_CODE_NOT_FOUND;
+  if (off) *off = sl->loc.off;
+  if (len) *len = sl->loc.len;
+  return TSDB_CODE_SUCCESS;
+}
+
+void tsdbLastStoreTestIdxDel(void *pIdx, const void *key) {
+  SLastStoreIdx *idx = (SLastStoreIdx *)pIdx;
+  SLastStoreIdxSlot *sl = tsdbLastStoreIdxFind(idx, (const SLastKey *)key, tsdbLastStoreIdxHash((const SLastKey *)key));
+  if (sl) {
+    sl->state = 2;
+    idx->used--;
+    idx->tomb++;
+  }
+}
+
+int32_t tsdbLastStoreTestIdxCap(void *pIdx) { return ((SLastStoreIdx *)pIdx)->cap; }
+int32_t tsdbLastStoreTestIdxUsed(void *pIdx) { return ((SLastStoreIdx *)pIdx)->used; }
+
+int32_t tsdbLastStoreTestOpen(STsdb *pTsdb) {
+  (void)taosThreadMutexInit(&pTsdb->lruMutex, NULL);
+  (void)taosThreadRwlockInit(&pTsdb->lastStoreMapLock, NULL);
+  (void)taosThreadRwlockInit(&pTsdb->lastStoreIdxLock, NULL);
+  (void)taosThreadMutexInit(&pTsdb->lastStoreCommitMutex, NULL);
+  return tsdbLastStoreOpen(pTsdb);
+}
+
+void tsdbLastStoreTestClose(STsdb *pTsdb) {
+  tsdbLastStoreClose(pTsdb);
+  (void)taosThreadRwlockDestroy(&pTsdb->lastStoreMapLock);
+  (void)taosThreadRwlockDestroy(&pTsdb->lastStoreIdxLock);
+  (void)taosThreadMutexDestroy(&pTsdb->lastStoreCommitMutex);
+  (void)taosThreadMutexDestroy(&pTsdb->lruMutex);
+}
+
+void tsdbLastStoreTestMarkDirty(STsdb *pTsdb, const void *key, uint8_t op, const SLastCol *col) {
+  tsdbLastStoreMarkDirty(pTsdb, (const SLastKey *)key, op, col);
+}
+
+int32_t tsdbLastStoreTestCommit(STsdb *pTsdb) { return tsdbLastStoreCommit(pTsdb); }
+
+int32_t tsdbLastStoreTestGet(STsdb *pTsdb, const void *key, SLastCol **ppCol) {
+  return tsdbLastStoreGet(pTsdb, (const SLastKey *)key, ppCol);
+}
+
+int32_t tsdbLastStoreTestSetComplete(STsdb *pTsdb, bool complete) {
+  if (pTsdb == NULL || pTsdb->lastStoreFile == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t code = tsdbLastStoreWriteHeaderFlags((TdFilePtr)pTsdb->lastStoreFile, NULL,
+                                               complete ? LAST_STORE_FLAG_COMPLETE : 0);
+  if (code == TSDB_CODE_SUCCESS) {
+    TAOS_UNUSED(taosFsyncFile((TdFilePtr)pTsdb->lastStoreFile));
+    pTsdb->lastStoreComplete = complete;
+  }
+  return code;
 }
 #endif

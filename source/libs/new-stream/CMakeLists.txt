@@ -27,22 +27,6 @@ target_include_directories(
     PRIVATE "${TD_SOURCE_DIR}/source/libs/executor/inc"
     PRIVATE "${TD_SOURCE_DIR}/source/libs/extconnector/inc"
 )
-DEP_td_rocksdb(new-stream)
-
-if(${BUILD_WITH_ROCKSDB})
-  if(TD_LINUX)
-    target_include_directories(
-      new-stream
-      PUBLIC "${TD_SOURCE_DIR}/deps/${TD_DEPS_DIR}/rocksdb_static"
-    )
-    target_link_directories(
-      new-stream
-      PUBLIC "${TD_SOURCE_DIR}/deps/${TD_DEPS_DIR}/rocksdb_static"
-    )
-  endif()
-  add_definitions(-DUSE_ROCKSDB)
-endif(${BUILD_WITH_ROCKSDB})
-
 target_link_libraries(
     new-stream
     PUBLIC tdb
