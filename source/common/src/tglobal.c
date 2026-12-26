@@ -3118,6 +3118,23 @@ int32_t cfgDeserialize(SArray *array, char *buf, bool isGlobal) {
     if (pJson == NULL) {
       continue;
     }
+    // A CFG_DTYPE_DIR item whose dynScope is CFG_DYN_NONE (logDir, configDir, scriptDir,
+    // tempDir, workloadRecordDir) is a boot-local filesystem path: it can never be changed
+    // via ALTER/SQL, so the only legitimate source for it at this boot is whatever taos.cfg,
+    // the environment, or the built-in default already resolved before this persisted
+    // snapshot is read. Restoring one from local.json here can only reintroduce a stale
+    // value from a previous boot - see TD-7203825675, where changing logDir in taos.cfg on
+    // Windows took effect for the actual log output (taosSetClientLogCfg had already
+    // expanded and applied the new path) but kept reporting the old path via
+    // ins_dnode_variables / SHOW DNODE VARIABLES, because this function ran afterwards and
+    // silently overwrote pItem->str with the value persisted from the earlier boot. This
+    // is narrowed to CFG_DTYPE_DIR (rather than every CFG_DYN_NONE item) because some
+    // CFG_DYN_NONE items of other dtypes (e.g. encryptAlgorithm, enableAuditDelete,
+    // clsLastSucTime) are deliberately set once via a privileged flow and must keep
+    // surviving restarts from this same persisted snapshot.
+    if (!isGlobal && pItem->dtype == CFG_DTYPE_DIR && pItem->dynScope == CFG_DYN_NONE) {
+      continue;
+    }
     if (strcasecmp(pItem->name, "dataDir") == 0) {
       if (!tsDiskIDCheckEnabled) {
         continue;
