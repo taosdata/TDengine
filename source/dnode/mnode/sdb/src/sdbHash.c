@@ -346,6 +346,11 @@ int32_t sdbWriteWithoutFree(SSdb *pSdb, SSdbRaw *pRaw) {
     case SDB_STATUS_DROPPED:
       code = sdbDeleteRow(pSdb, hash, pRaw, pRow, keySize);
       break;
+    default:
+      // the decoded row is owned here until one of the branches above takes it over
+      sdbFreeRow(pSdb, pRow, false);
+      terrno = code;
+      break;
   }
 
   return code;
