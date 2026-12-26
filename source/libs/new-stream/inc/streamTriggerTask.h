@@ -208,6 +208,7 @@ typedef struct SSTriggerNotifyWindow {
   int64_t     countWindowIndex;
   bool        forceWinOpen;
   bool        winOpenEmitted;
+  bool        historyOpenConfirmedAtProgress;
   bool        stateZeroPending;
   bool        stateWindowOpen;
   bool        collapsedParent;
@@ -530,6 +531,9 @@ typedef struct SSTriggerHistoryGroup {
   bool               pendingWinOpen;            // for event window trigger and state window trigger
   SSTriggerCalcParam pendingWinParam;           // for event window trigger and state window trigger
   bool               calcChecked;                // current history step already checked for this group
+  bool               inputPastNotifyProgress;
+  bool               pendingOpenConfirmedAtProgress;
+  bool               suppressNextOpenWindow;
   HeapNode           heapNode;
   bool               inMaxDelayHeap;
 
@@ -1190,6 +1194,7 @@ typedef struct {
 } STimeAlignPrefixProbe;
 
 typedef struct SSTriggerHistoryContext {
+  bool                         forceNotifyHistory;
   struct SAlignedFutureRepair *alignedFuture;
   uint64_t                     alignedRepairId;
   TSKEY                        alignedInputFloor;
@@ -1274,6 +1279,17 @@ typedef struct SSTriggerHistoryContext {
   SSHashObj *pReaderTsdbProgress;  // SSHashObj<vgId, SSTriggerTsdbProgress>
   int32_t    curReaderIdx;
   size_t     historyPresencePageBytes;
+  size_t     historyPresenceMemoryLimit;
+  size_t     historyPresenceAllocMisses;
+  size_t     historyPresenceReaderFetches;
+  TSKEY      historyCommonEnd;
+  bool       historyCommonExecution;
+  bool       historyMetadataPrefetched;
+  STimeWindow historyPrefetchRange;
+  int64_t    historyPrefetchStartUs;
+  int64_t    historyMetaStartUs;
+  int64_t    historyMetaReadyUs;
+  int64_t    historyFirstDispatchUs;
   int32_t    recalcBoundsReplies;
   SArray    *recalcEnds;
 
@@ -1409,6 +1425,7 @@ typedef struct SSTriggerRecalcRequest {
   STimeWindow                  startupStarts;
   STimeWindow                  startupPrev;
   SArray                      *pStartupLimits;
+  bool                       notifyHistory;
   bool                       openWindowRepair;
   bool                       stateWindowPreview;
   int32_t                    statePreviewVgId;

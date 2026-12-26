@@ -31,6 +31,9 @@ class TestUnaryNotOperator:
     def test_unary_not_constants_and_null(self):
         """Unary NOT constants, double NOT and NULL propagation.
 
+        Check that `!` returns 1 for zero and 0 for nonzero constants, that `!!`
+        normalizes to 0 or 1, and that NULL stays NULL.
+
         Since: v3.5.0.0
 
         Labels: common,ci,integration,functional
@@ -45,6 +48,9 @@ class TestUnaryNotOperator:
 
     def test_unary_not_column_and_double(self):
         """Unary NOT on BOOL/INT columns, including NULL rows.
+
+        Check `!` and `!!` on BOOL and INT columns over rows holding zero, nonzero
+        and NULL values.
 
         Since: v3.5.0.0
 
@@ -67,6 +73,9 @@ class TestUnaryNotOperator:
     def test_unary_not_mixed_bang_ne(self):
         """`!` must not be merged into `!=`; verify mixed expressions.
 
+        Check that expressions using both `!` and `!=` parse as separate operators
+        and return the expected result for each row.
+
         Since: v3.5.0.0
 
         Labels: common,ci,integration,functional
@@ -87,6 +96,9 @@ class TestUnaryNotOperator:
 
     def test_unary_not_precedence(self):
         """`!` has unary-minus precedence; keyword NOT has lower precedence.
+
+        Check that `!` binds tighter than comparison and arithmetic operators, while
+        keyword NOT applies to the whole comparison.
 
         Since: v3.5.0.0
 

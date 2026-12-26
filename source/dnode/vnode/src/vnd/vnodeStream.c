@@ -6383,10 +6383,8 @@ static int32_t nextTsdbMetaBlock(SVnode* pVnode, SStreamReaderTaskInner* task, b
   }
 }
 
-static int32_t appendTsdbWindowPresence(SStreamReaderTaskInner* cursor,
-                                        SStreamTriggerReaderInfo* reader,
-                                        uint64_t gid, int32_t vgId,
-                                        STimeAlignClock clock) {
+static int32_t appendTsdbWindowPresence(SStreamReaderTaskInner* cursor, SStreamTriggerReaderInfo* reader,
+                                        uint64_t gid, int32_t vgId, STimeAlignClock clock, int32_t pageRows) {
   SSDataBlock* dst = cursor->pResBlockDst;
   SSDataBlock* src = cursor->pResBlock;
   SColumnInfoData* presence = taosArrayGetLast(dst->pDataBlock);
@@ -6422,7 +6420,7 @@ static int32_t appendTsdbWindowPresence(SStreamReaderTaskInner* cursor,
     TAOS_CHECK_RETURN(appendTsdbMetaRow(reader, dst, &meta, gid, 0, vgId));
     TAOS_CHECK_RETURN(colDataSetVal(presence, dst->info.rows - 1, (const char*)payload, false));
     cursor->nextMetaRow = end == src->info.rows ? 0 : end;
-    if (dst->info.rows >= STREAM_HISTORY_PRESENCE_PAGE_ROWS) break;
+    if (dst->info.rows >= pageRows) break;
     start = end;
   }
   return TSDB_CODE_SUCCESS;
@@ -6454,7 +6452,9 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
   bool                    expandRollupMeta = snapshotRollupMeta && req->tsdbMetaReq.gid == 0;
   STimeAlignClock clock = virtualClock(pVnode, sStreamReaderInfo);
   bool                    withPresence = req->tsdbMetaReq.withWindowPresence && !snapshotRollupMeta;
+  bool                    batchPresence = withPresence && req->tsdbMetaReq.batchPresencePages;
   int32_t                 pageRows = withPresence ? STREAM_HISTORY_PRESENCE_PAGE_ROWS : STREAM_RETURN_ROWS_NUM;
+  if (batchPresence) pageRows = STREAM_HISTORY_PRESENCE_BATCH_ROWS;
 
   if (req->base.type == STRIGGER_PULL_TSDB_META) {
     if (req->tsdbMetaReq.uids != NULL) {
@@ -6535,8 +6535,8 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
     }
     if (withPresence) {
       uint64_t gid = qStreamGetGroupIdFromSet(sStreamReaderInfo, pTaskInner->pResBlock->info.id.uid);
-      STREAM_CHECK_RET_GOTO(appendTsdbWindowPresence(
-          pTaskInner, sStreamReaderInfo, gid, TD_VID(pVnode), clock));
+      STREAM_CHECK_RET_GOTO(
+          appendTsdbWindowPresence(pTaskInner, sStreamReaderInfo, gid, TD_VID(pVnode), clock, pageRows));
     } else {
       pTaskInner->storageApi->tsdReader.tsdReaderReleaseDataBlock(pTaskInner->pReader);
     }
@@ -6574,7 +6574,21 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
   ST_TASK_DLOG("vgId:%d %s get result rows:%" PRId64 ", window presence:%d",
                TD_VID(pVnode), __func__, pTaskInner->pResBlockDst->info.rows, withPresence);
   STREAM_CHECK_RET_GOTO(alignTimeAlignRows(pTaskInner->pResBlockDst, clock));
-  STREAM_CHECK_RET_GOTO(buildRsp(pTaskInner->pResBlockDst, &buf, &size));
+  if (batchPresence && pTaskInner->pResBlockDst->info.rows > 0) {
+    SSDataBlock* block = pTaskInner->pResBlockDst;
+    int32_t encodedSize = blockGetEncodeSize(block);
+    STREAM_CHECK_CONDITION_GOTO(encodedSize <= 0 || encodedSize == INT32_MAX, TSDB_CODE_INVALID_MSG);
+    buf = rpcMallocCont(encodedSize + 1);
+    STREAM_CHECK_NULL_GOTO(buf, terrno);
+    int32_t actualSize = blockEncode(block, buf, encodedSize, taosArrayGetSize(block->pDataBlock));
+    STREAM_CHECK_CONDITION_GOTO(actualSize != encodedSize, TSDB_CODE_INVALID_MSG);
+    ((uint8_t*)buf)[encodedSize] = hasNext;
+    size = encodedSize + 1;
+    ST_TASK_DLOG("send combined history metadata, reader:%d, rows:%" PRId64 ", hasMore:%d",
+                 TD_VID(pVnode), block->info.rows, hasNext);
+  } else {
+    STREAM_CHECK_RET_GOTO(buildRsp(pTaskInner->pResBlockDst, &buf, &size));
+  }
   if (!withPresence) {
     printDataBlock(pTaskInner->pResBlockDst, __func__, "meta", ((SStreamTask *)sStreamReaderInfo->pTask)->streamId,
                    ((SStreamTask*)sStreamReaderInfo->pTask)->charsetCxt);

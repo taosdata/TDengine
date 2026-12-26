@@ -386,6 +386,7 @@ typedef struct {
   char           db[TSDB_DB_FNAME_LEN];
   int32_t        vgId;
   int32_t        resIter;
+  int32_t        fetchCode;
   SReqResultInfo resInfo;
   union{
     struct{

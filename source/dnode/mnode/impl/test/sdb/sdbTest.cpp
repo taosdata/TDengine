@@ -1855,3 +1855,28 @@ TEST_F(MndTestSdb, 05_Compact_Detail_Load_Filter) {
   sdbCleanup(pSdb);
   taosRemoveDir(path);
 }
+
+// sdbWrite decodes the raw into a row first; a raw whose status matches no action must not leak that row (checked
+// by ASAN/LSAN when the test binary exits)
+TEST_F(MndTestSdb, 06_Write_Invalid_Status_No_Leak) {
+  SMnode      mnode = {0};
+  const char *path = TD_TMP_DIR_PATH "mnode_test_invalid_status";
+  taosRemoveDir(path);
+
+  SSdb *pSdb = cdOpenSdb(&mnode, path);
+  ASSERT_NE(pSdb, nullptr);
+
+  SCompactDetailObj d = {};
+  d.compactDetailId = 1;
+  d.compactId = 1;
+  d.startTime = taosGetTimestampMs();
+  SSdbRaw *pRaw = mndCompactDetailActionEncode(&d);
+  ASSERT_NE(pRaw, nullptr);
+  pRaw->status = SDB_STATUS_INIT;  // not accepted by sdbSetRawStatus, so set it directly
+
+  EXPECT_NE(sdbWrite(pSdb, pRaw), 0);
+  EXPECT_EQ(sdbGetSize(pSdb, SDB_COMPACT_DETAIL), 0);
+
+  sdbCleanup(pSdb);
+  taosRemoveDir(path);
+}

@@ -1704,6 +1704,119 @@ TEST(td_msg_test, table_meta_rsp_public_decoder_accepts_producer_series_above_co
   tFreeSTableMetaRsp(&decoded);
 }
 
+TEST(td_msg_test, heartbeat_keeps_index_after_normal_table_record_recv_time) {
+  SSchema schema = {};
+  schema.type = TSDB_DATA_TYPE_TIMESTAMP;
+  schema.bytes = sizeof(int64_t);
+  schema.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  tstrncpy(schema.name, "ts", sizeof(schema.name));
+  SSchemaExt schemaExt = {.colId = PRIMARYKEY_TIMESTAMP_COL_ID};
+
+  char         tagCond[] = "x=1";
+  SSeriesEntry series = {};
+  tstrncpy(series.alias, "se", sizeof(series.alias));
+  tstrncpy(series.sourceName, "src", sizeof(series.sourceName));
+  tstrncpy(series.dbName, "db", sizeof(series.dbName));
+  tstrncpy(series.measurementName, "m", sizeof(series.measurementName));
+  series.tagCondJson = tagCond;
+  series.tagCondLen = static_cast<int32_t>(sizeof(tagCond));
+
+  STableMetaRsp meta = {};
+  tstrncpy(meta.tbName, "t1", sizeof(meta.tbName));
+  tstrncpy(meta.stbName, "st1", sizeof(meta.stbName));
+  tstrncpy(meta.dbFName, "1.d1", sizeof(meta.dbFName));
+  meta.numOfColumns = 1;
+  meta.tableType = TSDB_NORMAL_TABLE;
+  meta.pSchemas = &schema;
+  meta.pSchemaExt = &schemaExt;
+  meta.numOfSeries = 1;
+  meta.pSeries = &series;
+  meta.recordRecvTime = 1;
+
+  SSTbHbRsp input = {};
+  input.pMetaRsp = taosArrayInit(1, sizeof(STableMetaRsp));
+  input.pIndexRsp = taosArrayInit(1, sizeof(STableIndexRsp));
+  ASSERT_NE(nullptr, input.pMetaRsp);
+  ASSERT_NE(nullptr, input.pIndexRsp);
+  ASSERT_NE(nullptr, taosArrayPush(input.pMetaRsp, &meta));
+  STableIndexRsp index = {};
+  tstrncpy(index.tbName, "t1", sizeof(index.tbName));
+  tstrncpy(index.dbFName, "1.d1", sizeof(index.dbFName));
+  index.suid = 9;
+  index.version = 3;
+  ASSERT_NE(nullptr, taosArrayPush(input.pIndexRsp, &index));
+
+  const int32_t size = tSerializeSSTbHbRsp(nullptr, 0, &input);
+  ASSERT_GT(size, 0);
+  std::vector<uint8_t> frame(static_cast<size_t>(size));
+  ASSERT_EQ(size, tSerializeSSTbHbRsp(frame.data(), size, &input));
+
+  SSTbHbRsp output = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSSTbHbRsp(frame.data(), size, &output));
+  ASSERT_EQ(1, taosArrayGetSize(output.pMetaRsp));
+  ASSERT_EQ(1, taosArrayGetSize(output.pIndexRsp));
+  const auto* decodedMeta = static_cast<const STableMetaRsp*>(taosArrayGet(output.pMetaRsp, 0));
+  ASSERT_NE(nullptr, decodedMeta);
+  EXPECT_EQ(1, decodedMeta->recordRecvTime);
+  ASSERT_EQ(1, decodedMeta->numOfSeries);
+  ASSERT_NE(nullptr, decodedMeta->pSeries);
+  EXPECT_STREQ("x=1", decodedMeta->pSeries[0].tagCondJson);
+  const auto* decodedIndex = static_cast<const STableIndexRsp*>(taosArrayGet(output.pIndexRsp, 0));
+  ASSERT_NE(nullptr, decodedIndex);
+  EXPECT_STREQ("t1", decodedIndex->tbName);
+  EXPECT_EQ(9u, decodedIndex->suid);
+  EXPECT_EQ(3, decodedIndex->version);
+
+  tFreeSSTbHbRsp(&output);
+  taosArrayDestroy(input.pMetaRsp);
+  taosArrayDestroy(input.pIndexRsp);
+}
+
+TEST(td_msg_test, create_normal_table_rsp_keeps_index_after_record_recv_time) {
+  SSchema schema = {};
+  schema.type = TSDB_DATA_TYPE_TIMESTAMP;
+  schema.bytes = sizeof(int64_t);
+  schema.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  tstrncpy(schema.name, "ts", sizeof(schema.name));
+  SSchemaExt schemaExt = {.colId = PRIMARYKEY_TIMESTAMP_COL_ID};
+
+  STableMetaRsp meta = {};
+  tstrncpy(meta.tbName, "t1", sizeof(meta.tbName));
+  tstrncpy(meta.dbFName, "1.d1", sizeof(meta.dbFName));
+  meta.numOfColumns = 1;
+  meta.tableType = TSDB_NORMAL_TABLE;
+  meta.pSchemas = &schema;
+  meta.pSchemaExt = &schemaExt;
+  meta.recordRecvTime = 1;
+
+  SVCreateTbRsp source = {};
+  source.pMeta = &meta;
+  source.index = 7;
+
+  SEncoder encoder = {};
+  tEncoderInit(&encoder, nullptr, 0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tEncodeSVCreateTbRsp(&encoder, &source));
+  const int32_t size = encoder.pos;
+  tEncoderClear(&encoder);
+  ASSERT_GT(size, 0);
+  std::vector<uint8_t> frame(static_cast<size_t>(size));
+  tEncoderInit(&encoder, frame.data(), size);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tEncodeSVCreateTbRsp(&encoder, &source));
+  ASSERT_EQ(size, encoder.pos);
+  tEncoderClear(&encoder);
+
+  SDecoder decoder = {};
+  tDecoderInit(&decoder, frame.data(), frame.size());
+  SVCreateTbRsp output = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDecodeSVCreateTbRsp(&decoder, &output));
+  EXPECT_EQ(7, output.index);
+  ASSERT_NE(nullptr, output.pMeta);
+  EXPECT_EQ(1, output.pMeta->recordRecvTime);
+  EXPECT_TRUE(tDecodeIsEnd(&decoder));
+  tFreeSVCreateTbRsp(&output);
+  tDecoderClear(&decoder);
+}
+
 TEST(td_msg_test, table_meta_rsp_accepts_child_create_reply_without_schema) {
   STableMetaRsp source = {};
   tstrncpy(source.tbName, "child", sizeof(source.tbName));

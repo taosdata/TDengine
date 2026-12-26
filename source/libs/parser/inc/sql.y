@@ -1776,7 +1776,10 @@ cmd ::= RELOAD STREAM db_name(A) NK_DOT stream_name(B).                         
 cmd ::= RELOAD STREAMS IN db_name(A).                                             { pCxt->pRootNode = createReloadStreamStmt(pCxt, &A, NULL); }
 cmd ::= STOP STREAM exists_opt(A) full_stream_name(B).                            { pCxt->pRootNode = createPauseStreamStmt(pCxt, A, B); }
 cmd ::= START STREAM exists_opt(A) ignore_opt(C) full_stream_name(B).             { pCxt->pRootNode = createResumeStreamStmt(pCxt, A, C, B); }
-cmd ::= RECALCULATE STREAM full_stream_name(A) recalculate_range(B).              { pCxt->pRootNode = createRecalcStreamStmt(pCxt, A, B); }
+cmd ::= RECALCULATE STREAM full_stream_name(A) recalculate_range(B) recalc_notify_opt(C). { pCxt->pRootNode = createRecalcStreamStmt(pCxt, A, B, C); }
+%type recalc_notify_opt                                                          {bool}
+recalc_notify_opt(A) ::= .                                                       { A = false; }
+recalc_notify_opt(A) ::= NOTIFY_OPTIONS NK_LP NOTIFY_HISTORY NK_RP.               { A = true; }
 
 /* recalculate_range(A) ::= ALL.                                                     { A = createRecalcRange(pCxt, NULL, NULL); } */
 recalculate_range(A) ::= FROM time_point(B).                                      { A = createRecalcRange(pCxt, B, NULL); }

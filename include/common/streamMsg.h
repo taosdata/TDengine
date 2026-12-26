@@ -1180,6 +1180,7 @@ typedef struct SStreamRecalcReq {
   int64_t recalcId;
   TSKEY   start;
   TSKEY   end;
+  bool    notifyHistory;
 } SStreamRecalcReq;
 
 typedef struct SSTriggerRecalcProgress {
@@ -1786,9 +1787,11 @@ typedef struct SSTriggerTsdbMetaRequest {
   uint64_t             requestId;  // reused when retrying this metadata page
   SArray*              uids;
   bool                 withWindowPresence;
+  bool                 batchPresencePages;
 } SSTriggerTsdbMetaRequest;
 
 #define STREAM_HISTORY_PRESENCE_PAGE_ROWS 64
+#define STREAM_HISTORY_PRESENCE_BATCH_ROWS 256
 #define STREAM_HISTORY_PRESENCE_TIMES_PER_ROW 4096
 
 typedef struct SSTriggerTsdbTsDataRequest {
@@ -2295,6 +2298,7 @@ typedef struct SSTriggerCalcRequest {
 
   // The following fields are not serialized
   int32_t assembledParamCount;  // only used by the trigger task
+  int32_t historySourceReadUnits;
   int32_t calcBatchLimit;       // TIME_ALIGN batch cap frozen when the Trigger acquires the request
 
   // The following fields are only used by the runner task

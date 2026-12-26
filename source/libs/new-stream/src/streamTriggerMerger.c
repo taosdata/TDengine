@@ -422,7 +422,7 @@ static int32_t stTimestampSorterLoadWindowPresence(SSTriggerTimestampSorter *pSo
   const SSTriggerMetaDataNode *pHead = TD_DLIST_HEAD(pList);
   if (pHead == NULL) return TSDB_CODE_SUCCESS;
   const SSTriggerMetaData *pMeta = pHead->pMeta;
-  if (pMeta->pPresenceTimes == NULL &&
+  if (pMeta->presenceCount == 0 && pMeta->pPresenceTimes == NULL &&
       (pMeta->nrows <= 0 || (pMeta->nrows > 2 && pMeta->skey != pMeta->ekey))) {
     return TSDB_CODE_SUCCESS;
   }

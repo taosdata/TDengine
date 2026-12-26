@@ -153,6 +153,7 @@ static int32_t mndStreamDecodeRecalcPatch(SDecoder *pDecoder, SStreamObj *pStrea
     }
     if (taosArrayPush(pStream->pIncompleteRecalcs, &request) == NULL) TAOS_CHECK_EXIT(terrno);
   }
+  TAOS_CHECK_EXIT(tDecodeStreamRecalcNotifyOptions(pDecoder, pStream->pIncompleteRecalcs));
 
 _exit:
   tEndDecode(pDecoder);
@@ -4751,7 +4752,13 @@ static int32_t mndProcessRecalcStreamReq(SRpcMsg *pReq) {
   mstConvertRecalcRangePrecision(&triggerRange, pStreamDb->cfg.precision, pStream->pCreate->triggerPrec);
   mndReleaseDb(pMnode, pStreamDb);
 
-  code = msmRecalcStream(pMnode, pStream, &triggerRange, pReq);
+  if (recalcReq.notifyHistory && taosArrayGetSize(pStream->pCreate->pNotifyAddrUrls) == 0) {
+    mstsError("cannot recalculate stream:%s with history notification: stream has no notification URL", pStream->name);
+    sdbRelease(pMnode->pSdb, pStream);
+    tFreeMRecalcStreamReq(&recalcReq);
+    return TSDB_CODE_STREAM_RECALC_NO_NOTIFY;
+  }
+  code = msmRecalcStream(pMnode, pStream, &triggerRange, recalcReq.notifyHistory, pReq);
   if (code != TSDB_CODE_SUCCESS) {
     sdbRelease(pMnode->pSdb, pStream);
     tFreeMRecalcStreamReq(&recalcReq);

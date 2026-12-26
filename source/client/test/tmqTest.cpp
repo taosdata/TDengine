@@ -283,6 +283,41 @@ TEST(testCase, invalid_raw_data_response_returns_error_Test) {
   ASSERT_EQ(terrno, TSDB_CODE_SUCCESS);
 }
 
+TEST(testCase, fetch_row_distinguishes_block_failure_from_eof_Test) {
+  int64_t payload = 0;
+  void* blocks[] = {nullptr, &payload};
+  void* schemas[] = {nullptr, nullptr};
+  const char* tableNames[] = {"first_table", "failed_table"};
+  int32_t lengths[] = {0, 1};
+  SArray blockData = {2, 2, sizeof(void*), blocks};
+  SArray blockSchema = {2, 2, sizeof(void*), schemas};
+  SArray blockTableNames = {2, 2, sizeof(const char*), tableNames};
+  SArray blockDataLen = {2, 2, sizeof(int32_t), lengths};
+  for (auto type : {RES_TYPE__TMQ, RES_TYPE__TMQ_METADATA}) {
+    SMqRspObj response = {};
+    response.resType = type;
+    response.resIter = 0;
+    response.resInfo.current = response.resInfo.numOfRows = 1;
+    response.dataRsp.blockNum = 1;
+    SMqRspObj failed = response;
+    failed.dataRsp.blockNum = 2;
+    failed.dataRsp.withTbName = true;
+    failed.dataRsp.blockData = &blockData;
+    failed.dataRsp.blockSchema = &blockSchema;
+    failed.dataRsp.blockTbName = &blockTableNames;
+    failed.dataRsp.blockDataLen = &blockDataLen;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      EXPECT_EQ(taos_fetch_row(&failed), nullptr);
+      EXPECT_EQ(taos_errno(&failed), TSDB_CODE_INVALID_MSG);
+      EXPECT_STRNE(taos_errstr(&failed), "success");
+      EXPECT_STREQ(tmq_get_table_name(&failed), "failed_table");
+      EXPECT_EQ(taos_fetch_row(&response), nullptr);
+      EXPECT_EQ(taos_errno(&response), TSDB_CODE_SUCCESS);
+      EXPECT_STREQ(taos_errstr(&response), "success");
+    }
+  }
+}
+
 TEST(testCase, rejected_poll_response_retains_offset_Test) {
   SMqClientVg vg = {};
   tqOffsetResetToLog(&vg.offsetInfo.beginOffset, 10);

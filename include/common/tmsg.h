@@ -1189,7 +1189,10 @@ typedef enum ENodeType {
   QUERY_NODE_PHYSICAL_PLAN_UNUSED_23,
   QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC,
   QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN,
-  QUERY_NODE_PHYSICAL_PLAN_UNUSED_24,
+  // INACTIVE: the planner emits HASH_EXTERNAL or MERGE_ALIGNED_EXTERNAL. Both names of this slot stay so that
+  // the released enum members are preserved.
+  QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW,
+  QUERY_NODE_PHYSICAL_PLAN_UNUSED_24 = QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW,
   QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL,
   QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL,
   QUERY_NODE_PHYSICAL_PLAN_STREAM_INSERT,
@@ -8012,6 +8015,7 @@ typedef struct {
   char*       name;
   int8_t      calcAll;
   STimeWindow timeRange;
+  int8_t      notifyHistory;
 } SMRecalcStreamReq;
 
 int32_t tSerializeSMRecalcStreamReq(void* buf, int32_t bufLen, const SMRecalcStreamReq* pReq);

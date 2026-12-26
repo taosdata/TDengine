@@ -74,8 +74,11 @@ Recalculation can be either automatic or manual. If automatic recalculation is n
 Manual recalculation must be explicitly initiated by the user and can be started with an SQL command when needed.
 
 ```sql
-RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time];
+RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time]
+  [NOTIFY_OPTIONS(NOTIFY_HISTORY)];
 ```
+
+Append `NOTIFY_OPTIONS(NOTIFY_HISTORY)` to enable historical notifications for this recalculation. The recalculation uses the stream’s existing WebSocket addresses, event types, and filters. The stream must already have a notification address when the option is specified. Omit the option to inherit the stream’s `NOTIFY_HISTORY` setting.
 
 Notes:
 
