@@ -215,55 +215,16 @@ schema:
 
 Total: 10k tables × 100 rows = 1 million rows, good for quick tests.
 
-### CACHEMODEL Cache Settings
+### Last Cache Settings
 
-TDengine caches `last_row` results, which **must be set at database creation** and strongly affects test results.
+TDengine persists `last` / `last_row` results in each vnode's `last.db`, and updates it on every write regardless of `CACHEMODEL`. There is no need to enable caching when creating a database. `CACHEMODEL` and `CACHESIZE` are retained only for compatibility with old scripts and no longer affect the query path.
 
-**CACHEMODEL Parameter**:
+Consider the following when performance testing:
 
-| Value       | Description                              | Use Case                                  |
-|-------------|------------------------------------------|-------------------------------------------|
-| `none`      | No cache (default)                       | Test real disk I/O for `last_row`         |
-| `last_row`  | Cache last row per child table           | Speed up `LAST_ROW` queries               |
-| `last_value`| Cache last non-NULL value per column     | Speed up `LAST` function                  |
-| `both`      | Both caches enabled                      | Max cache effect                          |
-
-**How to Configure**:
-
-```sql
--- Create DB with cache (recommended)
-CREATE DATABASE test
-  CACHEMODEL 'last_row';
-
--- Alter existing DB
-ALTER DATABASE test CACHEMODEL 'last_row';
-
--- Show current config
-SHOW CREATE DATABASE test;
-```
-
-**Notes**:
-
-1. Default = `none` (cache off)
-2. Frequent `CACHEMODEL` changes may break `last`/`last_row` accuracy
-3. Production: use `last_row` or `both`
-4. Test behavior:
-   - Cache on: `last_row` tests connection & scheduling
-   - Cache off: `last_row` tests random disk I/O
-   - Disk I/O test: use range / full-scan queries
-
-**taosgen Example**:
-
-```yaml
-tdengine:
-  dsn: taos+ws://root:taosdata@127.0.0.1:6041/test
-  drop_if_exists: true
-  props: precision 'ms' vgroups 32 cachemodel 'last_row'
-```
-
-> **Docs**: [TDengine Database Configuration](https://docs.tdengine.com/tdengine-sql/ddl/database/)
-
----
+1. **Regular last queries**: results come from merging memtable and `last.db`; the measurement reflects connection, scheduling, and read performance on the cache path.
+2. **Data from an upgrade**: older data has no `last.db`, so missing keys fall back to raw data. Before the first test, run `REBUILD DATABASE test LAST CACHE` to generate a complete file and avoid counting fallback overhead as cache performance.
+3. **Disk I/O testing**: use range queries or full scans, not `last_row`.
+4. **During a rebuild**: the job runs asynchronously; monitor it with `SHOW REBUILDS` and avoid comparing last-query latency across environments before it finishes.
 
 ## Minimal Query Test & Result Analysis
 

@@ -21,7 +21,11 @@ added_tables:
 - INS_VSTABLE_INHERITS
 - INS_BACKUPS
 - INS_LAST_CACHE_STATS
+- INS_LAST_CACHE_BUILDS
+- INS_LAST_CACHE_BUILD_DETAILS
 modified_tables:
+- table: INS_LAST_CACHE_STATS
+  added_columns:
 - table: INS_VIRTUAL_TABLES_REFERENCING
   added_columns:
   - reference_alias

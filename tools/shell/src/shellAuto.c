@@ -357,6 +357,10 @@ SWords shellCommands[] = {
     {"show cpu_allocation;", 0, 0, NULL},
     {"show vtable validate for <tb_name>;", 0, 0, NULL},
     {"show vtable inherits;", 0, 0, NULL},
+    {"rebuild database <db_name> last cache;", 0, 0, NULL},
+    {"show rebuilds;", 0, 0, NULL},
+    {"show rebuild <job_id>;", 0, 0, NULL},
+    {"kill rebuild <anyword>;", 0, 0, NULL},
 #ifdef TD_ENTERPRISE
     // view
     {"drop view <all_table>;", 0, 0, NULL},
@@ -865,6 +869,7 @@ void showHelp() {
     kill query <query_id>; \n\
     kill retention <retention_id>; \n\
     kill scan <scan_id>;\n\
+    kill rebuild <job_id>;\n\
     kill transaction <transaction_id>;\n\
   ----- O ----- \n\
     open vnode <vnode_id> on dnode <dnode_id>;\n\
@@ -874,6 +879,7 @@ void showHelp() {
     quit;\n\
   ----- R ----- \n\
     recalculate stream <stream_name> from <time_point> [to <time_point>];\n\
+    rebuild database <db_name> last cache;\n\
     reload topic <topic_name> as select ...;\n\
     resume stream <stream_name>;\n\
     reset query cache;\n\
@@ -925,6 +931,8 @@ void showHelp() {
     show qnodes;\n\
     show bnodes;\n\
     show backups;\n\
+    show rebuilds;\n\
+    show rebuild <job_id>;\n\
     show retentions;\n\
     show retention <retention_id>;\n\
     show scans;\n\

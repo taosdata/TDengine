@@ -148,6 +148,10 @@ static int32_t convertToRetrieveType(char *name, int32_t len) {
     type = TSDB_MGMT_TABLE_PRIVILEGES;
   } else if (strncasecmp(name, TSDB_INS_TABLE_VIEWS, len) == 0) {
     type = TSDB_MGMT_TABLE_VIEWS;
+  } else if (strncasecmp(name, TSDB_INS_TABLE_LAST_CACHE_BUILDS, len) == 0) {
+    type = TSDB_MGMT_TABLE_LAST_CACHE_BUILD;
+  } else if (strncasecmp(name, TSDB_INS_TABLE_LAST_CACHE_BUILD_DETAILS, len) == 0) {
+    type = TSDB_MGMT_TABLE_LAST_CACHE_BUILD_DETAIL;
   } else if (strncasecmp(name, TSDB_INS_TABLE_COMPACTS, len) == 0) {
     type = TSDB_MGMT_TABLE_COMPACT;
   } else if (strncasecmp(name, TSDB_INS_TABLE_ENCRYPT_ALGORITHMS, len) == 0) {

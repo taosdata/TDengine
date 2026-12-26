@@ -624,6 +624,20 @@ static const SSysTableShowAdapter sysTableShowAdapter[] = {
     .numOfShowCols = 1,
     .pShowCols = {"*"}
   },
+  {
+    .showType = QUERY_NODE_SHOW_REBUILDS_STMT,
+    .pDbName = TSDB_INFORMATION_SCHEMA_DB,
+    .pTableName = TSDB_INS_TABLE_LAST_CACHE_BUILDS,
+    .numOfShowCols = 1,
+    .pShowCols = {"*"}
+  },
+  {
+    .showType = QUERY_NODE_SHOW_REBUILD_DETAILS_STMT,
+    .pDbName = TSDB_INFORMATION_SCHEMA_DB,
+    .pTableName = TSDB_INS_TABLE_LAST_CACHE_BUILD_DETAILS,
+    .numOfShowCols = 1,
+    .pShowCols = {"*"}
+  },
 };
 // clang-format on
 
@@ -29839,6 +29853,24 @@ static int32_t translateKillBackup(STranslateContext* pCxt, SKillBackupStmt* pSt
   return code;
 }
 
+static int32_t translateRebuildLastCache(STranslateContext* pCxt, SRebuildLastCacheStmt* pStmt) {
+  SRebuildLastCacheReq req = {0};
+  SName                name;
+  int32_t              code = TSDB_CODE_SUCCESS;
+  code = tNameSetDbName(&name, pCxt->pParseCxt->acctId, pStmt->dbName, strlen(pStmt->dbName));
+  if (code != TSDB_CODE_SUCCESS) return code;
+  (void)tNameGetFullDbName(&name, req.db);
+  req.source = pStmt->source;
+  code = buildCmdMsg(pCxt, TDMT_MND_REBUILD_LAST_CACHE, (FSerializeFunc)tSerializeSRebuildLastCacheReq, &req);
+  tFreeSRebuildLastCacheReq(&req);
+  return code;
+}
+
+static int32_t translateKillRebuild(STranslateContext* pCxt, SKillStmt* pStmt) {
+  SKillLastCacheReq killReq = {.jobId = pStmt->targetId};
+  return buildCmdMsg(pCxt, TDMT_MND_KILL_LAST_CACHE, (FSerializeFunc)tSerializeSKillLastCacheReq, &killReq);
+}
+
 static int32_t translateCompactDb(STranslateContext* pCxt, SCompactDatabaseStmt* pStmt) {
   PAR_ENTERPRISE_ONLY(pCxt, "COMPACT DATABASE");
   SCompactDbReq compactReq = {
@@ -40923,6 +40955,12 @@ static int32_t translateQuery(STranslateContext* pCxt, SNode* pNode) {
     case QUERY_NODE_COMPACT_DATABASE_STMT:
       code = translateCompactDb(pCxt, (SCompactDatabaseStmt*)pNode);
       break;
+    case QUERY_NODE_REBUILD_LAST_CACHE_STMT:
+      code = translateRebuildLastCache(pCxt, (SRebuildLastCacheStmt*)pNode);
+      break;
+    case QUERY_NODE_KILL_REBUILD_STMT:
+      code = translateKillRebuild(pCxt, (SKillStmt*)pNode);
+      break;
     case QUERY_NODE_CREATE_BACKUP_STMT:
       code = translateBackup(pCxt, (SCreateBackupStmt*)pNode);
       break;
@@ -49449,6 +49487,35 @@ static int32_t rewriteShowCompacts(STranslateContext* pCxt, SQuery* pQuery) {
   return code;
 }
 
+static int32_t rewriteShowRebuilds(STranslateContext* pCxt, SQuery* pQuery) {
+  SShowCompactsStmt* pShow = (SShowCompactsStmt*)(pQuery->pRoot);
+  SSelectStmt*       pStmt = NULL;
+  int32_t            code = createSelectStmtForShow(QUERY_NODE_SHOW_REBUILDS_STMT, &pStmt);
+  if (TSDB_CODE_SUCCESS == code) {
+    pCxt->showRewrite = true;
+    pQuery->showRewrite = true;
+    nodesDestroyNode(pQuery->pRoot);
+    pQuery->pRoot = (SNode*)pStmt;
+  }
+  return code;
+}
+
+static int32_t rewriteShowRebuildDetailsStmt(STranslateContext* pCxt, SQuery* pQuery) {
+  SShowCompactDetailsStmt* pShow = (SShowCompactDetailsStmt*)(pQuery->pRoot);
+  SSelectStmt*             pStmt = NULL;
+  int32_t                  code = createSelectStmtForShow(QUERY_NODE_SHOW_REBUILD_DETAILS_STMT, &pStmt);
+  if (TSDB_CODE_SUCCESS == code && pShow->pId != NULL) {
+    code = createOperatorNode(OP_TYPE_EQUAL, "job_id", pShow->pId, &pStmt->pWhere);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    pCxt->showRewrite = true;
+    pQuery->showRewrite = true;
+    nodesDestroyNode(pQuery->pRoot);
+    pQuery->pRoot = (SNode*)pStmt;
+  }
+  return code;
+}
+
 static int32_t rewriteShowBackups(STranslateContext* pCxt, SQuery* pQuery) {
   SShowBackupsStmt* pShow = (SShowBackupsStmt*)(pQuery->pRoot);
   SSelectStmt*      pStmt = NULL;
@@ -50527,6 +50594,12 @@ static int32_t rewriteQuery(STranslateContext* pCxt, SQuery* pQuery) {
       break;
     case QUERY_NODE_SHOW_COMPACTS_STMT:
       code = rewriteShowCompacts(pCxt, pQuery);
+      break;
+    case QUERY_NODE_SHOW_REBUILDS_STMT:
+      code = rewriteShowRebuilds(pCxt, pQuery);
+      break;
+    case QUERY_NODE_SHOW_REBUILD_DETAILS_STMT:
+      code = rewriteShowRebuildDetailsStmt(pCxt, pQuery);
       break;
     case QUERY_NODE_SHOW_BACKUPS_STMT:
       code = rewriteShowBackups(pCxt, pQuery);

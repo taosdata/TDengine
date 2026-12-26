@@ -2073,6 +2073,16 @@ static int32_t collectMetaKeyFromShowBackups(SCollectMetaKeyCxt* pCxt, SShowStmt
   return code;
 }
 
+static int32_t collectMetaKeyFromShowRebuilds(SCollectMetaKeyCxt* pCxt, SShowStmt* pStmt) {
+  return reserveTableMetaInCache(pCxt->pParseCxt->acctId, TSDB_INFORMATION_SCHEMA_DB,
+                                 TSDB_INS_TABLE_LAST_CACHE_BUILDS, pCxt->pMetaCache);
+}
+
+static int32_t collectMetaKeyFromShowRebuildDetails(SCollectMetaKeyCxt* pCxt, SShowStmt* pStmt) {
+  return reserveTableMetaInCache(pCxt->pParseCxt->acctId, TSDB_INFORMATION_SCHEMA_DB,
+                                 TSDB_INS_TABLE_LAST_CACHE_BUILD_DETAILS, pCxt->pMetaCache);
+}
+
 static int32_t collectMetaKeyFromShowCompactDetails(SCollectMetaKeyCxt* pCxt, SShowStmt* pStmt) {
   int32_t code = reserveTableMetaInCache(pCxt->pParseCxt->acctId, TSDB_INFORMATION_SCHEMA_DB,
                                          TSDB_INS_TABLE_COMPACT_DETAILS, pCxt->pMetaCache);
@@ -2990,6 +3000,12 @@ static int32_t collectMetaKeyFromQuery(SCollectMetaKeyCxt* pCxt, SNode* pStmt) {
       break;
     case QUERY_NODE_SHOW_COMPACT_DETAILS_STMT:
       code = collectMetaKeyFromShowCompactDetails(pCxt, (SShowStmt*)pStmt);
+      break;
+    case QUERY_NODE_SHOW_REBUILDS_STMT:
+      code = collectMetaKeyFromShowRebuilds(pCxt, (SShowStmt*)pStmt);
+      break;
+    case QUERY_NODE_SHOW_REBUILD_DETAILS_STMT:
+      code = collectMetaKeyFromShowRebuildDetails(pCxt, (SShowStmt*)pStmt);
       break;
     case QUERY_NODE_SHOW_SCAN_DETAILS_STMT:
       code = collectMetaKeyFromShowScanDetails(pCxt, (SShowStmt*)pStmt);

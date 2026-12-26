@@ -355,6 +355,15 @@ SHOW RETENTION retention_id;
 
 Displays the list of data retention tasks. `SHOW RETENTION retention_id` displays details of the specified task. For the complete set of fields, see [`INS_RETENTIONS`](./01-meta.md#ins_retentions) / [`INS_RETENTION_DETAILS`](./01-meta.md#ins_retention_details).
 
+## SHOW REBUILDS
+
+```sql
+SHOW REBUILDS;
+SHOW REBUILD job_id;
+```
+
+Displays the list of database-level last-cache rebuild jobs. `SHOW REBUILD job_id` displays the per-`vgroup` / per-`dnode` details of the specified job. Jobs are created by [`REBUILD DATABASE ... LAST CACHE`](../02-ddl/01-database.md#rebuild-last-cache) and are kept in mnode memory only; they are removed automatically once finished and are lost when mnode restarts. For field details, see [`INS_LAST_CACHE_BUILDS`](./01-meta.md#ins_last_cache_builds) and [`INS_LAST_CACHE_BUILD_DETAILS`](./01-meta.md#ins_last_cache_build_details).
+
 ## SHOW ROLE COLUMN PRIVILEGES
 
 ```sql

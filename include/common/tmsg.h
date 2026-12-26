@@ -252,6 +252,8 @@ typedef enum _mgmt_table {
   TSDB_MGMT_TABLE_TXN_ORPHANS,
   TSDB_MGMT_TABLE_VSTABLE_INHERITS,
   TSDB_MGMT_TABLE_BACKUP,
+  TSDB_MGMT_TABLE_LAST_CACHE_BUILD,
+  TSDB_MGMT_TABLE_LAST_CACHE_BUILD_DETAIL,
   TSDB_MGMT_TABLE_MAX,
 } EShowType;
 
@@ -1003,6 +1005,8 @@ typedef enum ENodeType {
   QUERY_NODE_SHOW_EXT_SOURCES_STMT,     // SHOW EXTERNAL SOURCES
   QUERY_NODE_DESCRIBE_EXT_SOURCE_STMT,  // DESCRIBE EXTERNAL SOURCE <name>
   QUERY_NODE_SHOW_EXT_SOURCE_CAPABILITY_STMT,  // SHOW EXTERNAL SOURCE <name> CAPABILITY
+  QUERY_NODE_REBUILD_LAST_CACHE_STMT,
+  QUERY_NODE_KILL_REBUILD_STMT,
 
   QUERY_NODE_BEGIN_TRANS_STMT = 250,
   QUERY_NODE_COMMIT_TRANS_STMT,
@@ -1086,6 +1090,8 @@ typedef enum ENodeType {
   // VST inheritance (BASE ON): appended at the end to preserve existing enum values.
   QUERY_NODE_SHOW_VSTABLE_INHERITS_STMT,
   QUERY_NODE_SHOW_BACKUPS_STMT,
+  QUERY_NODE_SHOW_REBUILDS_STMT,
+  QUERY_NODE_SHOW_REBUILD_DETAILS_STMT,
 
   // logic plan node
   QUERY_NODE_LOGIC_PLAN_SCAN = 1000,
@@ -4070,6 +4076,91 @@ typedef struct {
 int32_t tSerializeSKillCompactReq(void* buf, int32_t bufLen, SKillCompactReq* pReq);
 int32_t tDeserializeSKillCompactReq(void* buf, int32_t bufLen, SKillCompactReq* pReq);
 void    tFreeSKillCompactReq(SKillCompactReq* pReq);
+
+#define LAST_CACHE_BUILD_SOURCE_AUTO    0
+#define LAST_CACHE_BUILD_SOURCE_ROCKSDB 1
+#define LAST_CACHE_BUILD_SOURCE_RAW     2
+
+#define LAST_CACHE_BUILD_STATUS_IDLE      0
+#define LAST_CACHE_BUILD_STATUS_RUNNING   1
+#define LAST_CACHE_BUILD_STATUS_DONE      2
+#define LAST_CACHE_BUILD_STATUS_CANCELLED 3
+#define LAST_CACHE_BUILD_STATUS_FAILED    4
+
+typedef struct {
+  char   db[TSDB_DB_FNAME_LEN];
+  int8_t source;
+} SRebuildLastCacheReq;
+
+int32_t tSerializeSRebuildLastCacheReq(void* buf, int32_t bufLen, SRebuildLastCacheReq* pReq);
+int32_t tDeserializeSRebuildLastCacheReq(void* buf, int32_t bufLen, SRebuildLastCacheReq* pReq);
+void    tFreeSRebuildLastCacheReq(SRebuildLastCacheReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+} SKillLastCacheReq;
+
+int32_t tSerializeSKillLastCacheReq(void* buf, int32_t bufLen, SKillLastCacheReq* pReq);
+int32_t tDeserializeSKillLastCacheReq(void* buf, int32_t bufLen, SKillLastCacheReq* pReq);
+void    tFreeSKillLastCacheReq(SKillLastCacheReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+  int8_t  source;
+} SVLastCacheBuildReq;
+
+int32_t tSerializeSVLastCacheBuildReq(void* buf, int32_t bufLen, SVLastCacheBuildReq* pReq);
+int32_t tDeserializeSVLastCacheBuildReq(void* buf, int32_t bufLen, SVLastCacheBuildReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+  int32_t vgId;
+  int32_t dnodeId;
+  int8_t  status;
+  int32_t errorCode;
+  char    error[128];
+} SVLastCacheBuildRsp;
+
+int32_t tSerializeSVLastCacheBuildRsp(void* buf, int32_t bufLen, SVLastCacheBuildRsp* pRsp);
+int32_t tDeserializeSVLastCacheBuildRsp(void* buf, int32_t bufLen, SVLastCacheBuildRsp* pRsp);
+
+typedef struct {
+  int32_t jobId;
+  int32_t vgId;
+  int32_t dnodeId;
+} SVLastCacheKillReq;
+
+int32_t tSerializeSVLastCacheKillReq(void* buf, int32_t bufLen, SVLastCacheKillReq* pReq);
+int32_t tDeserializeSVLastCacheKillReq(void* buf, int32_t bufLen, SVLastCacheKillReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+  int32_t vgId;
+  int32_t dnodeId;
+} SVQueryLastCacheProgressReq;
+
+int32_t tSerializeSVQueryLastCacheProgressReq(void* buf, int32_t bufLen, SVQueryLastCacheProgressReq* pReq);
+int32_t tDeserializeSVQueryLastCacheProgressReq(void* buf, int32_t bufLen, SVQueryLastCacheProgressReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+  int32_t vgId;
+  int32_t dnodeId;
+  int8_t  source;
+  int8_t  status;
+  int8_t  pad[2];
+  int32_t progress;
+  int32_t errorCode;
+  int64_t totalTables;
+  int64_t doneTables;
+  int64_t bytesWritten;
+  int64_t startTime;
+  int64_t remainTime;
+  char    error[128];
+} SVQueryLastCacheProgressRsp;
+
+int32_t tSerializeSVQueryLastCacheProgressRsp(void* buf, int32_t bufLen, SVQueryLastCacheProgressRsp* pRsp);
+int32_t tDeserializeSVQueryLastCacheProgressRsp(void* buf, int32_t bufLen, SVQueryLastCacheProgressRsp* pRsp);
 
 // ==================== Cluster-level backup/restore ====================
 // client -> mnode: start a backup. The parser supports cluster-level FULL and

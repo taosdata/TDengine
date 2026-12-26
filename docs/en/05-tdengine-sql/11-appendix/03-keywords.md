@@ -483,6 +483,8 @@ The reserved keywords are listed below:
 | `REDISTRIBUTE`   | |
 | `REFRESH`        | `v3.4.2.0`+ |
 | `REGEXP`         | `v3.3.6.0`+ |
+| `REBUILD`        | |
+| `REBUILDS`       | |
 | `REGEXP_REPLACE` | |
 | `RELOAD`         | |
 | `REM`            | |

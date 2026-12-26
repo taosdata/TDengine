@@ -1045,6 +1045,12 @@ typedef struct SShowCompactsStmt {
   ENodeType type;
 } SShowCompactsStmt;
 
+typedef struct SRebuildLastCacheStmt {
+  ENodeType type;
+  char      dbName[TSDB_DB_NAME_LEN];
+  int8_t    source;
+} SRebuildLastCacheStmt;
+
 typedef struct SShowBackupsStmt {
   ENodeType type;
 } SShowBackupsStmt;

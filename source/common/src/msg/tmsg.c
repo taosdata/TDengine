@@ -10581,6 +10581,231 @@ _exit:
 
 void tFreeSKillCompactReq(SKillCompactReq *pReq) { FREESQL(); }
 
+int32_t tSerializeSRebuildLastCacheReq(void *buf, int32_t bufLen, SRebuildLastCacheReq *pReq) {
+  SEncoder encoder = {0};
+  int32_t  code = 0, lino, tlen;
+  tEncoderInit(&encoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeCStr(&encoder, pReq->db));
+  TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->source));
+  tEndEncode(&encoder);
+_exit:
+  if (code) tlen = code; else tlen = encoder.pos;
+  tEncoderClear(&encoder);
+  return tlen;
+}
+
+int32_t tDeserializeSRebuildLastCacheReq(void *buf, int32_t bufLen, SRebuildLastCacheReq *pReq) {
+  SDecoder decoder = {0};
+  int32_t  code = 0, lino;
+  tDecoderInit(&decoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pReq->db));
+  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->source));
+  tEndDecode(&decoder);
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
+void tFreeSRebuildLastCacheReq(SRebuildLastCacheReq *pReq) { (void)pReq; }
+
+int32_t tSerializeSKillLastCacheReq(void *buf, int32_t bufLen, SKillLastCacheReq *pReq) {
+  SEncoder encoder = {0};
+  int32_t  code = 0, lino, tlen;
+  tEncoderInit(&encoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->jobId));
+  tEndEncode(&encoder);
+_exit:
+  if (code) tlen = code; else tlen = encoder.pos;
+  tEncoderClear(&encoder);
+  return tlen;
+}
+
+int32_t tDeserializeSKillLastCacheReq(void *buf, int32_t bufLen, SKillLastCacheReq *pReq) {
+  SDecoder decoder = {0};
+  int32_t  code = 0, lino;
+  tDecoderInit(&decoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->jobId));
+  tEndDecode(&decoder);
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
+void tFreeSKillLastCacheReq(SKillLastCacheReq *pReq) { (void)pReq; }
+
+int32_t tSerializeSVLastCacheBuildReq(void *buf, int32_t bufLen, SVLastCacheBuildReq *pReq) {
+  SEncoder encoder = {0};
+  int32_t  code = 0, lino, tlen;
+  tEncoderInit(&encoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->jobId));
+  TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->source));
+  tEndEncode(&encoder);
+_exit:
+  if (code) tlen = code; else tlen = encoder.pos;
+  tEncoderClear(&encoder);
+  return tlen;
+}
+
+int32_t tDeserializeSVLastCacheBuildReq(void *buf, int32_t bufLen, SVLastCacheBuildReq *pReq) {
+  SDecoder decoder = {0};
+  int32_t  code = 0, lino;
+  tDecoderInit(&decoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->jobId));
+  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->source));
+  tEndDecode(&decoder);
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
+int32_t tSerializeSVLastCacheBuildRsp(void *buf, int32_t bufLen, SVLastCacheBuildRsp *pRsp) {
+  SEncoder encoder = {0};
+  int32_t  code = 0, lino, tlen;
+  tEncoderInit(&encoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->jobId));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->vgId));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->dnodeId));
+  TAOS_CHECK_EXIT(tEncodeI8(&encoder, pRsp->status));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->errorCode));
+  TAOS_CHECK_EXIT(tEncodeCStr(&encoder, pRsp->error));
+  tEndEncode(&encoder);
+_exit:
+  if (code) tlen = code; else tlen = encoder.pos;
+  tEncoderClear(&encoder);
+  return tlen;
+}
+
+int32_t tDeserializeSVLastCacheBuildRsp(void *buf, int32_t bufLen, SVLastCacheBuildRsp *pRsp) {
+  SDecoder decoder = {0};
+  int32_t  code = 0, lino;
+  tDecoderInit(&decoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pRsp->jobId));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pRsp->vgId));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pRsp->dnodeId));
+  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pRsp->status));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pRsp->errorCode));
+  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pRsp->error));
+  tEndDecode(&decoder);
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
+int32_t tSerializeSVLastCacheKillReq(void *buf, int32_t bufLen, SVLastCacheKillReq *pReq) {
+  SEncoder encoder = {0};
+  int32_t  code = 0, lino, tlen;
+  tEncoderInit(&encoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->jobId));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->vgId));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->dnodeId));
+  tEndEncode(&encoder);
+_exit:
+  if (code) tlen = code; else tlen = encoder.pos;
+  tEncoderClear(&encoder);
+  return tlen;
+}
+
+int32_t tDeserializeSVLastCacheKillReq(void *buf, int32_t bufLen, SVLastCacheKillReq *pReq) {
+  SDecoder decoder = {0};
+  int32_t  code = 0, lino;
+  tDecoderInit(&decoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->jobId));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->vgId));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->dnodeId));
+  tEndDecode(&decoder);
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
+int32_t tSerializeSVQueryLastCacheProgressReq(void *buf, int32_t bufLen, SVQueryLastCacheProgressReq *pReq) {
+  SEncoder encoder = {0};
+  int32_t  code = 0, lino, tlen;
+  tEncoderInit(&encoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->jobId));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->vgId));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->dnodeId));
+  tEndEncode(&encoder);
+_exit:
+  if (code) tlen = code; else tlen = encoder.pos;
+  tEncoderClear(&encoder);
+  return tlen;
+}
+
+int32_t tDeserializeSVQueryLastCacheProgressReq(void *buf, int32_t bufLen, SVQueryLastCacheProgressReq *pReq) {
+  SDecoder decoder = {0};
+  int32_t  code = 0, lino;
+  tDecoderInit(&decoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->jobId));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->vgId));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->dnodeId));
+  tEndDecode(&decoder);
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
+int32_t tSerializeSVQueryLastCacheProgressRsp(void *buf, int32_t bufLen, SVQueryLastCacheProgressRsp *pRsp) {
+  SEncoder encoder = {0};
+  int32_t  code = 0, lino, tlen;
+  tEncoderInit(&encoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->jobId));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->vgId));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->dnodeId));
+  TAOS_CHECK_EXIT(tEncodeI8(&encoder, pRsp->source));
+  TAOS_CHECK_EXIT(tEncodeI8(&encoder, pRsp->status));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->progress));
+  TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->errorCode));
+  TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->totalTables));
+  TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->doneTables));
+  TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->bytesWritten));
+  TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->startTime));
+  TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->remainTime));
+  TAOS_CHECK_EXIT(tEncodeCStr(&encoder, pRsp->error));
+  tEndEncode(&encoder);
+_exit:
+  if (code) tlen = code; else tlen = encoder.pos;
+  tEncoderClear(&encoder);
+  return tlen;
+}
+
+int32_t tDeserializeSVQueryLastCacheProgressRsp(void *buf, int32_t bufLen, SVQueryLastCacheProgressRsp *pRsp) {
+  SDecoder decoder = {0};
+  int32_t  code = 0, lino;
+  tDecoderInit(&decoder, buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pRsp->jobId));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pRsp->vgId));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pRsp->dnodeId));
+  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pRsp->source));
+  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pRsp->status));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pRsp->progress));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pRsp->errorCode));
+  TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->totalTables));
+  TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->doneTables));
+  TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->bytesWritten));
+  TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->startTime));
+  TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->remainTime));
+  TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pRsp->error));
+  tEndDecode(&decoder);
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
 int32_t tSerializeSBackupReq(void *buf, int32_t bufLen, SBackupReq *pReq) {
   SEncoder encoder = {0};
   int32_t  code = 0;

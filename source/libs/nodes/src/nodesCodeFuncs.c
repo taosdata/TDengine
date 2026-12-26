@@ -525,6 +525,12 @@ const char* nodesNodeName(ENodeType type) {
       return "ShowTableTagsStmt";
     case QUERY_NODE_SHOW_COMPACTS_STMT:
       return "ShowCompactsStmt";
+    case QUERY_NODE_SHOW_REBUILDS_STMT:
+      return "ShowRebuildsStmt";
+    case QUERY_NODE_SHOW_REBUILD_DETAILS_STMT:
+      return "ShowRebuildDetailsStmt";
+    case QUERY_NODE_REBUILD_LAST_CACHE_STMT:
+      return "RebuildLastCacheStmt";
     case QUERY_NODE_SHOW_BACKUPS_STMT:
       return "ShowBackupsStmt";
     case QUERY_NODE_SHOW_SCANS_STMT:

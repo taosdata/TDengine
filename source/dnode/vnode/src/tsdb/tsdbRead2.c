@@ -4391,6 +4391,9 @@ static void initSttBlockReader(SSttBlockReader* pSttBlockReader, STableBlockScan
       .idstr = pReader->idStr,
       .rspRows = (pReader->info.execMode == READER_EXEC_ROWS),
       .pSttLoadCost = &pReader->cost.sttCost,
+      /* last(col) only: a block with no value for the requested columns cannot
+       * contribute, so the iterator does not select it. last_row keeps every
+       * block because it needs the row itself. */
   };
 
   /*
@@ -5402,6 +5405,7 @@ static int32_t prepareLastScanBlock(STsdbReader* reader) {
       block->numRow != state->record.numRow) {
     return TSDB_CODE_INVALID_PARA;
   }
+
   return loadLastScanKeys(reader);
 }
 

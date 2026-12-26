@@ -303,11 +303,16 @@ TDengine 采纳了一种独特的时间驱动缓存管理策略，亦称为写�
 
 ### last/last_row 缓存
 
-在时序数据的场景中，查询表的最后一条记录（last_row）或最后一条非 NULL 记录（last）是一个常见的需求。为了提高 TDengine 对这种查询的响应速度，TSDB 为每张表的 last 和 last_row 数据提供了 LRU 缓存。LRU 缓存采用延迟加载策略，当首次查询某张表的 last 或 last_row 时，缓存模块会去内存池和磁盘文件加载数据，处理后放入 LRU 缓存，并返回给查询模块继续处理；当有新的数据插入或删除时，如果缓存需要更新，会进行相应的更新操作；如果缓存中没有当前被写入表的数据，则直接跳过，无需其它操作。
+在时序数据场景中，查询表的最后一条记录（last_row）或最后一条非 NULL 记录（last）是常见需求。当前版本不再使用内存 LRU 或 RocksDB，而是为每个 vnode 维护追加式文件 `<vnode>/tsdb/last/last.db`：
 
-此外在缓存配置更新的时候，也会更新缓存数据。比如，缓存功能默认是关闭的，用户使用命令开启缓存功能之后，就会在首次查询时加载数据；当关闭缓存开关时，会释放之前的缓存区。当查询某一个子表的 last 或 last_row 数据时，如果缓存中没有，则从内存池和磁盘文件加载对应的 last 或 last_row 数据到缓存中；当查询某一个超级表的 last 或 last_row 数据时，这个超级表对应的所有子表都需要加载到缓存中。
+- 每次 commit 把发生变化的子表最近一行、每列最近非 NULL 值追加到文件，不依赖 `CACHEMODEL`；
+- 文件尾部维护开放寻址内存索引，读路径通过 mmap 直接定位并反序列化记录；
+- 查询时合并 memtable 与 `last.db` 的结果，未落盘的内存数据优先；
+- 文件头带 complete 标记。complete=1 时未命中 key 直接返回空结果；complete=0（旧版本升级或重建未完成）时，未命中 key 从原始数据计算后返回，且不写回文件。
 
-通过数据库参数 cachemodel 可以配置某一个数据库的缓存参数，默认值为 "none"，表示不开启缓存，另外三个值为 "last_row"，"last_value"，"both"；分别是开启 last_row 缓存，开启 last 缓存，和两个同时开启。缓存当前所使用的内存数量，可在通过 show vgroups; 命令，在 cacheload 列中进行查看，单位为字节。
+`CACHEMODEL`、`CACHESIZE`、`CACHESHARDBITS` 仅为兼容保留，不再控制缓存行为；`sLastCache*` 参数不再生效。
+
+旧版本升级后可以用 `REBUILD DATABASE db LAST CACHE` 生成完整文件：存在旧 RocksDB 缓存时优先只读迁移并用原始数据补齐，否则直接从原始数据计算；`SHOW REBUILDS` / `SHOW REBUILD` 查看进度，`KILL REBUILD` 取消。详细说明见 [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md) 与 [数据缓存](./07-cache.md)。
 
 ### 持久化存储
 

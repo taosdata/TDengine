@@ -132,6 +132,7 @@ struct SDataFileReader {
   STombFooter   tombFooter[1];
   TBrinBlkArray brinBlkArray[1];
   TTombBlkArray tombBlkArray[1];
+
 };
 
 static int32_t tsdbDataFileReadHeadFooter(SDataFileReader *reader) {
@@ -1023,6 +1024,7 @@ static void tsdbDataFileWriterDoClose(SDataFileWriter *writer) {
 
   tDestroyTSchema(writer->skmRow->pTSchema);
   tDestroyTSchema(writer->skmTb->pTSchema);
+
 }
 
 static int32_t tsdbDataFileWriterDoOpenReader(SDataFileWriter *writer) {
@@ -1296,7 +1298,7 @@ static int32_t tsdbDataFileWriteBrinRecord(SDataFileWriter *writer, const SBrinR
 
   for (;;) {
     code = tBrinBlockPut(writer->brinBlock, record);
-    if (code == TSDB_CODE_INVALID_PARA) {
+    if (code == TSDB_CODE_INVALID_PARA && writer->brinBlock->numOfRecords > 0) {
       // different records with different primary keys
       TAOS_CHECK_GOTO(tsdbDataFileWriteBrinBlock(writer), &lino, _exit);
       continue;
@@ -1407,7 +1409,8 @@ static int32_t tsdbDataFileDoWriteBlockData(SDataFileWriter *writer, SBlockData 
   }
 
   // append SBrinRecord
-  TAOS_CHECK_GOTO(tsdbDataFileWriteBrinRecord(writer, record), &lino, _exit);
+  code = tsdbDataFileWriteBrinRecord(writer, record);
+  TAOS_CHECK_GOTO(code, &lino, _exit);
 
   tBlockDataClear(bData);
 
@@ -1430,7 +1433,13 @@ static int32_t tsdbDataFileRewriteCarriedBlock(SDataFileWriter *writer, const SB
   // Zero-initialised so a failed read is still safe to destroy.
   SBlockData blockData = {0};
 
-  code = tsdbDataFileReadBlockData(writer->ctx->reader, record, &blockData);
+  /* The carried block may belong to another table than the one being written;
+   * decode it against its own schema. */
+  TABLEID tbid = {.suid = record->suid, .uid = record->uid};
+  code = tsdbUpdateSkmTb(writer->config->tsdb, &tbid, writer->config->skmTb);
+  if (code == 0) {
+    code = tsdbDataFileReadBlockData(writer->ctx->reader, record, &blockData);
+  }
   if (code == 0) {
     code = tsdbDataFileDoWriteBlockData(writer, &blockData);
   }
@@ -2161,6 +2170,7 @@ int32_t tsdbDataFileWriterOpen(const SDataFileWriterConfig *config, SDataFileWri
   }
 
   writer[0]->config[0] = config[0];
+
   return 0;
 }
 

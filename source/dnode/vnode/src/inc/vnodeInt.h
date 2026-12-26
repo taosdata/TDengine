@@ -24,9 +24,6 @@
 #include "qworker.h"
 #include "tarray.h"
 #include "ttypes.h"
-#ifdef USE_ROCKSDB
-#include "rocksdb/c.h"
-#endif
 #include "sync.h"
 #include "tRealloc.h"
 #include "tchecksum.h"
@@ -110,6 +107,7 @@ typedef struct SStreamNotifyHandleMap SStreamNotifyHandleMap;
 #define VNODE_TQ_STREAM      "stream"
 #define VNODE_CACHE_DIR      "cache.rdb"
 #define VNODE_TSDB_CACHE_DIR VNODE_TSDB_DIR TD_DIRSEP VNODE_CACHE_DIR
+#define VNODE_TSDB_LAST_DIR  VNODE_TSDB_DIR TD_DIRSEP "last"
 #define VNODE_BSE_DIR   "bse"
 
 #if SUSPEND_RESUME_TEST  // only for test purpose

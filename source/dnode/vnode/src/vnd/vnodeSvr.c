@@ -102,6 +102,11 @@ extern int32_t vnodeProcessKillRetentionReq(SVnode *pVnode, int64_t ver, void *p
 extern int32_t vnodeQueryRetentionProgress(SVnode *pVnode, SRpcMsg *pMsg);
 
 extern int32_t vnodeProcessKillScanReq(SVnode *pVnode, int64_t ver, void *pReq, int32_t len, SRpcMsg *pRsp);
+extern int32_t vnodeProcessRebuildLastCacheReq(SVnode *pVnode, int64_t ver, void *pReq, int32_t len, SRpcMsg *pRsp);
+extern int32_t vnodeProcessKillLastCacheReq(SVnode *pVnode, int64_t ver, void *pReq, int32_t len, SRpcMsg *pRsp);
+extern int32_t vnodeQueryLastCacheProgress(SVnode *pVnode, SRpcMsg *pMsg);
+extern int32_t vnodeRebuildLastCache(SVnode *pVnode, SRpcMsg *pMsg);
+extern int32_t vnodeKillLastCache(SVnode *pVnode, SRpcMsg *pMsg);
 
 extern int32_t vnodeListSsMigrateFileSets(SVnode *pVnode, SRpcMsg *pMsg);
 static int32_t vnodeProcessSsMigrateFileSetReq(SVnode *pVnode, int64_t ver, void *pReq, int32_t len, SRpcMsg *pRsp);
@@ -1726,6 +1731,12 @@ int32_t vnodeProcessFetchMsg(SVnode *pVnode, SRpcMsg *pMsg, SQueueInfo *pInfo) {
       return code;
     case TDMT_VND_QUERY_SCAN_PROGRESS:
       return vnodeQueryScanProgress(pVnode, pMsg);
+    case TDMT_VND_QUERY_LAST_CACHE_PROGRESS:
+      return vnodeQueryLastCacheProgress(pVnode, pMsg);
+    case TDMT_VND_REBUILD_LAST_CACHE:
+      return vnodeRebuildLastCache(pVnode, pMsg);
+    case TDMT_VND_KILL_LAST_CACHE:
+      return vnodeKillLastCache(pVnode, pMsg);
 #ifdef TD_ENTERPRISE
     case TDMT_VND_QUERY_COMPACT_PROGRESS:
       return vnodeQueryCompactProgress(pVnode, pMsg);
@@ -5591,10 +5602,7 @@ static int32_t vnodeProcessAlterConfigReq(SVnode *pVnode, int64_t ver, void *pRe
     vInfo("vgId:%d, cacheLastShardBits change from %d to %d, rebuilding last cache",
           TD_VID(pVnode), pVnode->config.cacheLastShardBits, req.cacheLastShardBits);
 
-    // Rebuild only the lruCache under mutex to protect concurrent readers/writers
-    (void)taosThreadMutexLock(&pVnode->pTsdb->lruMutex);
     int32_t code = tsdbRebuildLastCache(pVnode->pTsdb, req.cacheLastShardBits);
-    (void)taosThreadMutexUnlock(&pVnode->pTsdb->lruMutex);
 
     if (code) {
       vError("vgId:%d, failed to rebuild last cache since %s", TD_VID(pVnode), tstrerror(code));
@@ -5603,8 +5611,7 @@ static int32_t vnodeProcessAlterConfigReq(SVnode *pVnode, int64_t ver, void *pRe
 
     pVnode->config.cacheLastShardBits = req.cacheLastShardBits;
 
-    vInfo("vgId:%d, last cache rebuilt successfully with %d shards",
-          TD_VID(pVnode), taosLRUCacheGetNumShards(pVnode->pTsdb->lruCache));
+    vInfo("vgId:%d, last cache rebuilt successfully (in-memory cache disabled)", TD_VID(pVnode));
   }
 
   if (pVnode->config.szBuf != req.buffer * 1024LL * 1024LL) {
@@ -5625,7 +5632,12 @@ static int32_t vnodeProcessAlterConfigReq(SVnode *pVnode, int64_t ver, void *pRe
   }
 
   if (pVnode->config.cacheLast != req.cacheLast) {
+    vInfo("vgId:%d, cacheLast is changed from %d to %d", TD_VID(pVnode), pVnode->config.cacheLast, req.cacheLast);
     pVnode->config.cacheLast = req.cacheLast;
+    /* writes made while the model was none never reached the LRU, and a model
+     * change may also stop maintaining it: drop everything so no stale entry
+     * is ever served. Entries are reloaded on demand. */
+    tsdbCacheInvalidateAll(pVnode->pTsdb);
   }
 
   if (pVnode->config.walCfg.fsyncPeriod != req.walFsyncPeriod) {

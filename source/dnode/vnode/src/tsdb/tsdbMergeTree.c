@@ -117,11 +117,48 @@ static void clearSttTableRowsInfo(SSttTableRowsInfo *info) {
   memset(info, 0, sizeof(*info));
 }
 
+// Drop the buffered stt blocks when the caller asks for a different column
+// list than they were loaded with. The cache-rows reader keeps one load info
+// per stt file across tables and requests, so a block loaded for {ts, w}
+// must not be served to a later request for {ts, v}: the missing column would
+// read as NONE and hide the real last value.
+static int32_t sttBlockLoadInfoSyncCols(SSttBlockLoadInfo *pLoadInfo, const int16_t *pCols, int32_t numOfCols) {
+  bool same = (pLoadInfo->loadedNumOfCols == numOfCols) &&
+              (numOfCols == 0 || (pLoadInfo->loadedColIds != NULL && pCols != NULL &&
+                                  memcmp(pLoadInfo->loadedColIds, pCols, (size_t)numOfCols * sizeof(int16_t)) == 0));
+  if (same) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  for (int32_t k = 0; k < 2; ++k) {
+    SBlockDataInfo *pSlot = &pLoadInfo->blockData[k];
+    if (pSlot->pin) {
+      continue;
+    }
+    tsdbSttFileReleaseScanBlock(pSlot);
+    pSlot->sttBlockIndex = -1;
+  }
+
+  taosMemoryFreeClear(pLoadInfo->loadedColIds);
+  pLoadInfo->loadedNumOfCols = 0;
+  if (numOfCols > 0 && pCols != NULL) {
+    pLoadInfo->loadedColIds = taosMemoryMalloc((size_t)numOfCols * sizeof(int16_t));
+    if (pLoadInfo->loadedColIds == NULL) {
+      return terrno;
+    }
+    memcpy(pLoadInfo->loadedColIds, pCols, (size_t)numOfCols * sizeof(int16_t));
+  }
+  pLoadInfo->loadedNumOfCols = numOfCols;
+  return TSDB_CODE_SUCCESS;
+}
+
 void destroySttBlockLoadInfo(SSttBlockLoadInfo *pLoadInfo) {
   if (pLoadInfo == NULL) {
     return;
   }
 
+  taosMemoryFreeClear(pLoadInfo->loadedColIds);
+  pLoadInfo->loadedNumOfCols = 0;
   pLoadInfo->currentLoadBlockIndex = 1;
 
   SBlockDataInfo *pInfo = &pLoadInfo->blockData[0];
@@ -199,6 +236,8 @@ int32_t resetSttBlockReaderForGroup(SArray *pLDataIterArray) {
         pInfo->pSchema = NULL;
         pInfo->colIds = NULL;
         pInfo->numOfCols = 0;
+        taosMemoryFreeClear(pInfo->loadedColIds);
+        pInfo->loadedNumOfCols = 0;
         pInfo->checkRemainingRow = false;
         pInfo->isLast = false;
         pInfo->currentLoadBlockIndex = 1;
@@ -717,6 +756,8 @@ static ESttTableMatch setSttInfoForCurrentTable(SSttBlockLoadInfo *info, uint64_
   return lastTs < window->skey || firstTs > window->ekey ? STT_TABLE_OUTSIDE_TIME : STT_TABLE_SCAN;
 }
 
+void tLDataIterNextBlock(SLDataIter *pIter, const char *idStr);
+
 int32_t tLDataIterOpen2(SLDataIter *pIter, SSttFileReader *pSttFileReader, int32_t cid, int8_t backward,
                         SMergeTreeConf *pConf, SSttBlockLoadInfo *pBlockLoadInfo, SSttKeyRange *pKeyRange,
                         int64_t *numOfRows, const char *idStr, bool loadFromDisk) {
@@ -736,7 +777,13 @@ int32_t tLDataIterOpen2(SLDataIter *pIter, SSttFileReader *pSttFileReader, int32
   pBlockLoadInfo->pSchema = pConf->pSchema;
   pBlockLoadInfo->colIds = pConf->pCols;
   pBlockLoadInfo->numOfCols = pConf->numOfCols;
+  pBlockLoadInfo->pTsdb = pConf->pTsdb;
   pBlockLoadInfo->shareDataBlocks = pConf->cacheStatis;
+
+  code = sttBlockLoadInfoSyncCols(pBlockLoadInfo, pConf->pCols, pConf->numOfCols);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
 
   // open stt file failed, ignore and continue
   if (pIter->pReader == NULL) {
@@ -1128,6 +1175,7 @@ int32_t tMergeTreeOpen2(SMergeTree *pMTree, SMergeTreeConf *pConf, SSttDataInfoF
   if (code) {
     goto _end;
   }
+
 
   bool statsRetained = true;
   for (int32_t j = 0; j < numOfLevels && statsRetained; ++j) {

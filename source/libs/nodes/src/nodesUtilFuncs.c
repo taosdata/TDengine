@@ -1743,6 +1743,15 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
     case QUERY_NODE_SHOW_COMPACTS_STMT:
       code = makeNode(type, sizeof(SShowCompactsStmt), &pNode);
       break;
+    case QUERY_NODE_SHOW_REBUILDS_STMT:
+      code = makeNode(type, sizeof(SShowCompactsStmt), &pNode);
+      break;
+    case QUERY_NODE_SHOW_REBUILD_DETAILS_STMT:
+      code = makeNode(type, sizeof(SShowCompactDetailsStmt), &pNode);
+      break;
+    case QUERY_NODE_REBUILD_LAST_CACHE_STMT:
+      code = makeNode(type, sizeof(SRebuildLastCacheStmt), &pNode);
+      break;
     case QUERY_NODE_SHOW_BACKUPS_STMT:
       code = makeNode(type, sizeof(SShowBackupsStmt), &pNode);
       break;
@@ -1778,6 +1787,7 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
       break;
     case QUERY_NODE_KILL_CONNECTION_STMT:
     case QUERY_NODE_KILL_COMPACT_STMT:
+    case QUERY_NODE_KILL_REBUILD_STMT:
     case QUERY_NODE_KILL_RETENTION_STMT:
     case QUERY_NODE_KILL_SCAN_STMT:
     case QUERY_NODE_KILL_SSMIGRATE_STMT:
@@ -3268,9 +3278,12 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyNode(((SShowDnodeVariablesStmt*)pNode)->pLikePattern);
       break;
     case QUERY_NODE_SHOW_COMPACTS_STMT:
+    case QUERY_NODE_SHOW_REBUILDS_STMT:
     case QUERY_NODE_SHOW_BACKUPS_STMT:
     case QUERY_NODE_SHOW_SCANS_STMT:
+    case QUERY_NODE_REBUILD_LAST_CACHE_STMT:
       break;
+    case QUERY_NODE_SHOW_REBUILD_DETAILS_STMT:
     case QUERY_NODE_SHOW_COMPACT_DETAILS_STMT:
     case QUERY_NODE_SHOW_RETENTION_DETAILS_STMT: {
       SShowCompactDetailsStmt* pStmt = (SShowCompactDetailsStmt*)pNode;
@@ -3306,6 +3319,7 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_KILL_QUERY_STMT:              // no pointer field
     case QUERY_NODE_KILL_TRANSACTION_STMT:        // no pointer field
     case QUERY_NODE_KILL_COMPACT_STMT:            // no pointer field
+    case QUERY_NODE_KILL_REBUILD_STMT:            // no pointer field
     case QUERY_NODE_KILL_BACKUP_STMT:             // no pointer field
     case QUERY_NODE_KILL_RETENTION_STMT:          // no pointer field
     case QUERY_NODE_KILL_SCAN_STMT:

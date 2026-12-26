@@ -71,6 +71,8 @@ static SKeyword keywordTable[] = {
     {"BUFSIZE",              TK_BUFSIZE},
     {"BY",                   TK_BY},
     {"CACHE",                TK_CACHE},
+    {"REBUILD",              TK_REBUILD},
+    {"REBUILDS",             TK_REBUILDS},
     {"CACHEMODEL",           TK_CACHEMODEL},
     {"CACHESIZE",            TK_CACHESIZE},
     {"CALC_NOTIFY_ONLY",     TK_CALC_NOTIFY_ONLY},

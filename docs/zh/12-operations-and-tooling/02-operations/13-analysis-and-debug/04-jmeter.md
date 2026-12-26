@@ -212,57 +212,16 @@ schema:
 
 生成数据总量：1 万子表 × 100 行 = 100 万行，适合快速测试。
 
-### CACHEMODEL 缓存设置
+### last 缓存设置
 
-TDengine 对 `last_row` 查询有缓存机制，需要在数据库创建时显式配置。这对性能测试结果有重大影响，**建议在数据生成前就配置好**。
+TDengine 的 `last` / `last_row` 结果由每个 vnode 的 `last.db` 持久化维护，无论 `CACHEMODEL` 如何配置都会在写入时更新，因此无需在创建数据库时显式开启缓存。`CACHEMODEL`、`CACHESIZE` 仅为兼容旧脚本保留，不再影响查询路径。
 
-**CACHEMODEL 参数说明：**
+性能测试时需要注意：
 
-| 参数值 | 说明 | 适用场景 |
-|--------|------|----------|
-| `none` | 不缓存（默认值） | `last_row` 查询不会命中缓存，测试真实磁盘 I/O |
-| `last_row` | 缓存每个子表的最后一行数据 | 显著提升 `LAST_ROW` 查询性能 |
-| `last_value` | 缓存每个列的最后一个非 NULL 值 | 提升 `LAST` 函数性能 |
-| `both` | 同时启用两种缓存机制 | 最大化缓存效果 |
-
-**配置方法：**
-
-```sql
--- 创建数据库时指定（推荐）
-CREATE DATABASE test
-  CACHEMODEL 'last_row';
-
--- 修改已有数据库
-ALTER DATABASE test CACHEMODEL 'last_row';
-
--- 查看当前配置，shell 中执行可以分号前加 \G 显示详细信息
-SHOW CREATE DATABASE test;
-```
-
-**注意事项：**
-
-1. **默认值是 `none`**：缓存是关闭的，需要显式配置才能启用
-2. **缓存切换需谨慎**：`CACHEMODEL` 值来回切换可能导致 `last`/`last_row` 查询结果不准确
-3. **推荐保持打开**：生产环境建议使用 `last_row` 或 `both` 以获得最佳性能
-4. **测试影响**：
-   - **使用缓存**：`last_row` 查询主要测试连接与调度能力
-   - **不使用缓存（none）**：`last_row` 查询会测试磁盘随机读能力
-   - **测试磁盘 I/O**：建议使用范围查询或全表扫描
-
-**taosgen 配置示例：**
-
-在 `taosgen_meters.yaml` 中配置数据库缓存：
-
-```yaml
-tdengine:
-  dsn: taos+ws://root:taosdata@127.0.0.1:6041/test
-  drop_if_exists: true
-  props: precision 'ms' vgroups 32 cachemodel 'last_row'  # 启用 last_row 缓存
-```
-
-> **详细文档**：[TDengine 数据库参数配置](https://docs.taosdata.com/tdengine-sql/ddl/database/)
-
----
+1. **常规 last 查询**：结果来自 memtable 与 `last.db` 的合并，测试反映的是缓存路径的连接、调度与读取能力。
+2. **升级后数据**：旧版本数据没有 `last.db`，未命中的 key 会回退到原始数据计算。首次测试前可执行 `REBUILD DATABASE test LAST CACHE` 生成完整文件，避免把回退开销计入缓存性能。
+3. **测试磁盘 I/O**：请使用范围查询或全表扫描，不要使用 `last_row`。
+4. **重建期间**：重建任务异步执行，可通过 `SHOW REBUILDS` 查看进度，避免在重建未完成时比较不同环境的 last 查询延迟。
 
 ## 极简查询测试和结果分析
 
@@ -574,7 +533,6 @@ d203
           <longProp name="ThreadGroup.end_time">0</longProp>
         </ThreadGroup>
         <hashTree/>
-
 
         <!-- JDBC Connection Configuration -->
         <JDBCDataSource guiclass="TestBeanGUI" testclass="JDBCDataSource" testname="JDBC Connection Configuration" enabled="true">
