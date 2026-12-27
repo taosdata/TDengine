@@ -2813,7 +2813,7 @@ void mndReleaseXnodeTask(SMnode *pMnode, SXnodeTaskObj *pObj) {
 
 static const char *getXTaskOptionByName(xTaskOptions *pOptions, const char *name) {
   if (pOptions == NULL || name == NULL) return NULL;
-  for (int32_t i = 0; i < pOptions->optionsNum; ++i) {
+  for (int32_t i = 0; i < TMIN(pOptions->optionsNum, TSDB_XNODE_TASK_OPTIONS_MAX_NUM); ++i) {
     CowStr option = pOptions->options[i];
     if (option.ptr != NULL && strncasecmp(option.ptr, name, strlen(name)) == 0 && option.ptr[strlen(name)] == '=') {
       return option.ptr + strlen(name) + 1;
