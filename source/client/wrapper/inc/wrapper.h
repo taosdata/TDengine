@@ -240,6 +240,17 @@ extern TAOS_RES *(*fp_tmq_consumer_poll)(tmq_t *tmq, int64_t timeout);
 extern int32_t (*fp_tmq_consumer_close)(tmq_t *tmq);
 extern int32_t (*fp_tmq_commit_sync)(tmq_t *tmq, const TAOS_RES *msg);
 extern void (*fp_tmq_commit_async)(tmq_t *tmq, const TAOS_RES *msg, tmq_commit_cb *cb, void *param);
+extern int32_t (*fp_tmq_get_commit_cursor)(tmq_t *tmq, const TAOS_RES *msg, void **cursor,
+                                          int32_t *cursorLen);
+extern void (*fp_tmq_free_commit_cursor)(void *cursor);
+extern int32_t (*fp_tmq_commit_cursor_sync)(tmq_t *tmq, const void *cursor, int32_t cursorLen);
+extern int32_t (*fp_tmq_commit_cursor_async)(tmq_t *tmq, const void *cursor, int32_t cursorLen,
+                                            tmq_commit_cb *cb, void *param);
+extern int32_t (*fp_tmq_commit_cursors_sync)(tmq_t *tmq, const void *const *cursors,
+                                             const int32_t *cursorLens, int32_t cursorCount);
+extern int32_t (*fp_tmq_commit_cursors_async)(tmq_t *tmq, const void *const *cursors,
+                                              const int32_t *cursorLens, int32_t cursorCount,
+                                              tmq_commit_cb *cb, void *param);
 extern int32_t (*fp_tmq_commit_offset_sync)(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset);
 extern void (*fp_tmq_commit_offset_async)(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset,
                                           tmq_commit_cb *cb, void *param);

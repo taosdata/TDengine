@@ -708,7 +708,7 @@ static int32_t processSubOffsetRows(SMnode *pMnode, const SMqRebInputObj *pInput
         MND_TMQ_NULL_CHECK(d2);
         if (d1->vgId == d2->vgId) {
           d2->rows += d1->rows;
-          d2->offset = d1->offset;
+          MND_TMQ_RETURN_CHECK(tOffsetCopyEx(&d2->offset, &d1->offset));
           d2->ever = d1->ever;
           find = true;
           mDebug("pSub->offsetRows add vgId:%d, after:%" PRId64 ", before:%" PRId64, d2->vgId, d2->rows, d1->rows);
@@ -716,7 +716,12 @@ static int32_t processSubOffsetRows(SMnode *pMnode, const SMqRebInputObj *pInput
         }
       }
       if (!find) {
-        MND_TMQ_NULL_CHECK(taosArrayPush(pOutput->pSub->offsetRows, d1));
+        OffsetRows *d2 = taosArrayReserve(pOutput->pSub->offsetRows, 1);
+        MND_TMQ_NULL_CHECK(d2);
+        d2->vgId = d1->vgId;
+        d2->rows = d1->rows;
+        d2->ever = d1->ever;
+        MND_TMQ_RETURN_CHECK(tOffsetCopyEx(&d2->offset, &d1->offset));
       }
     }
   }

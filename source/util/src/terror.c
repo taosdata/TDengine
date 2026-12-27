@@ -1173,6 +1173,9 @@ TAOS_DEFINE_ERROR(TSDB_CODE_TMQ_INVALID_STATUS,             "Invalid status, ple
 TAOS_DEFINE_ERROR(TSDB_CODE_TMQ_INVALID_DATA,               "Invalid data use here")
 TAOS_DEFINE_ERROR(TSDB_CODE_TMQ_RAW_DATA_SPLIT,             "Split submit data for rawdata")
 TAOS_DEFINE_ERROR(TSDB_CODE_TMQ_FETCH_TIMEOUT,              "Fetch data timeout, continue fetch data")
+TAOS_DEFINE_ERROR(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,       "Invalid TMQ commit cursor")
+TAOS_DEFINE_ERROR(TSDB_CODE_TMQ_COMMIT_CURSOR_MISMATCH,      "TMQ commit cursor target mismatch")
+TAOS_DEFINE_ERROR(TSDB_CODE_TMQ_COMMIT_CURSOR_STALE,         "TMQ commit cursor belongs to an expired session")
 
 // stream
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_TASK_NOT_EXIST,          "Stream task does not exist")

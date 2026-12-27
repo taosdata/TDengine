@@ -67,6 +67,7 @@ add_executable(tmq_td33798 tmq_td33798.c)
 add_executable(tmq_td37265 tmq_td37265.c)
 add_executable(tmq_ts7402 tmq_ts7402.c)
 add_executable(tmq_token tmq_token.c)
+add_executable(tmq_commit_cursor_test tmq_commit_cursor_test.c)
 add_executable(tmq_consumer_owner_check tmq_consumer_owner_check.c)
 target_include_directories(tmq_consumer_owner_check PRIVATE $<TARGET_PROPERTY:${TAOS_NATIVE_LIB},INCLUDE_DIRECTORIES>)
 add_executable(tmq_batch_alter_tag tmq_batch_alter_tag.c)
@@ -120,6 +121,11 @@ target_link_libraries(
 
 target_link_libraries(
     tmq_token
+    PUBLIC ${TD_TEST_C_LIBS}
+)
+
+target_link_libraries(
+    tmq_commit_cursor_test
     PUBLIC ${TD_TEST_C_LIBS}
 )
 

@@ -533,6 +533,7 @@
   TD_DEF_MSG_TYPE(TDMT_VND_TMQ_CONSUME_PUSH, "vnode-tmq-consume-push", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_VND_TMQ_VG_WALINFO, "vnode-tmq-vg-walinfo", SMqPollReq, SMqDataBlkRsp)
   TD_DEF_MSG_TYPE(TDMT_VND_TMQ_VG_COMMITTEDINFO, "vnode-tmq-committedinfo", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_VND_TMQ_COMMIT_CURSOR, "vnode-tmq-commit-cursor", SMqCommitCursorReq, SMqCommitCursorRsp)
   TD_CLOSE_MSG_SEG(TDMT_VND_TMQ_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_EXT_MSG)  //9 << 8

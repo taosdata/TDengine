@@ -238,7 +238,7 @@ void freeSMqConsumerEp(void* data) {
   SMqConsumerEp *pConsumerEp = (SMqConsumerEp *)data;
   taosArrayDestroy(pConsumerEp->vgs);
   pConsumerEp->vgs = NULL;
-  taosArrayDestroy(pConsumerEp->offsetRows);
+  tDestroyOffsetRows(pConsumerEp->offsetRows);
   pConsumerEp->offsetRows = NULL;
 }
 
@@ -852,8 +852,7 @@ int32_t tCloneSubscribeObj(SMqSubscribeObj *pSub, SMqSubscribeObj **ppSub) {
     }
   }
   
-  pSubNew->offsetRows = taosArrayDup(pSub->offsetRows, NULL);
-  MND_TMQ_CONDITION_CHECK(pSub->offsetRows == NULL || pSubNew->offsetRows != NULL, terrno);
+  MND_TMQ_RETURN_CHECK(tCloneOffsetRows(pSub->offsetRows, &pSubNew->offsetRows));
   (void)memcpy(pSubNew->dbName, pSub->dbName, TSDB_DB_FNAME_LEN);
 
 END:
@@ -867,7 +866,7 @@ void tDeleteSubscribeObj(SMqSubscribeObj *pSub) {
   pSub->consumerHash = NULL;
   taosArrayDestroy(pSub->unassignedVgs);
   pSub->unassignedVgs = NULL;
-  taosArrayDestroy(pSub->offsetRows);
+  tDestroyOffsetRows(pSub->offsetRows);
   pSub->offsetRows = NULL;
   taosHashCleanup(pSub->vgDnodeId);
   pSub->vgDnodeId = NULL;

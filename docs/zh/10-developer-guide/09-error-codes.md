@@ -745,6 +745,9 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80004002 | Consumer closed                              | 消费者已经不存在了                                                                   | 查看是否已经 close 掉了            |
 | 0x80004017 | Invalid status, please subscribe topic first | 数据订阅状态不对                                                                     | 没有调用 subscribe，直接 poll 数据 |
 | 0x8000401A | Fetch data timeout                           | 数据订阅拉取数据超时，超时时间通过参数 fetch.max.wait.ms 控制                                                                     | 服务端繁忙可能返回该错误，可继续 poll 数据       |
+| 0x8000401B | Invalid TMQ commit cursor                    | commit cursor 为空、截断、版本不支持或内部字段非法                                  | 重新 poll 并导出新的 commit cursor |
+| 0x8000401C | TMQ commit cursor target mismatch            | commit cursor 的 topic、group 或 vgroup 与当前 consumer assignment 不一致           | 从当前 consumer 重新 poll 并导出新 cursor |
+| 0x8000401D | TMQ commit cursor belongs to an expired session | commit cursor 来自旧 consumer、旧订阅或重平衡前代次                               | 等待新 consumer 重新分发后重新提交 cursor |
 
 #### 审计
 

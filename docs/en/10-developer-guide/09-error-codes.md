@@ -744,6 +744,9 @@ Below are the business error codes for each module.
 | 0x80004002 | Consumer closed       | The consumer no longer exists                                | Check if it has already been closed          |
 | 0x80004017 | Invalid status, please subscribe topic first | tmq status invalidate                 | Without calling subscribe, directly poll data     |
 | 0x8000401A | Fetch data timeout    | Data subscription pull timeout. Controlled by the parameter fetch.max.wait.ms          | The server may return this error due to being busy, but you can continue to poll for data       |
+| 0x8000401B | Invalid TMQ commit cursor | The cursor is empty, truncated, unsupported, or malformed | Poll again and export a new cursor |
+| 0x8000401C | TMQ commit cursor target mismatch | The cursor topic, group, or vgroup does not match the current consumer assignment | Poll again from the current consumer and export a new cursor |
+| 0x8000401D | TMQ commit cursor belongs to an expired session | The cursor belongs to an old consumer or subscription generation | Wait for redelivery by the new consumer and submit a new cursor |
 
 #### TDgpt
 

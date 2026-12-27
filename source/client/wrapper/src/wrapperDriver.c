@@ -467,6 +467,16 @@ int32_t taosDriverInit(EDriverType driverType) {
   LOAD_FUNC(fp_tmq_consumer_close, "tmq_consumer_close");
   LOAD_FUNC(fp_tmq_commit_sync, "tmq_commit_sync");
   LOAD_FUNC(fp_tmq_commit_async, "tmq_commit_async");
+  // The WebSocket driver does not implement the detached commit cursor APIs yet, and
+  // they are optional: a mandatory lookup would fail taosDriverInit() for every
+  // WebSocket connection (taosAdapter, taosBenchmark -Z 1, ...).  The fallback slots
+  // in wrapperVariable.c report TSDB_CODE_DLL_FUNC_NOT_LOAD when called.
+  LOAD_FUNC_OPTIONAL(fp_tmq_get_commit_cursor, "tmq_get_commit_cursor");
+  LOAD_FUNC_OPTIONAL(fp_tmq_free_commit_cursor, "tmq_free_commit_cursor");
+  LOAD_FUNC_OPTIONAL(fp_tmq_commit_cursor_sync, "tmq_commit_cursor_sync");
+  LOAD_FUNC_OPTIONAL(fp_tmq_commit_cursor_async, "tmq_commit_cursor_async");
+  LOAD_FUNC_OPTIONAL(fp_tmq_commit_cursors_sync, "tmq_commit_cursors_sync");
+  LOAD_FUNC_OPTIONAL(fp_tmq_commit_cursors_async, "tmq_commit_cursors_async");
   LOAD_FUNC(fp_tmq_commit_offset_sync, "tmq_commit_offset_sync");
   LOAD_FUNC(fp_tmq_commit_offset_async, "tmq_commit_offset_async");
   LOAD_FUNC(fp_tmq_get_topic_assignment, "tmq_get_topic_assignment");

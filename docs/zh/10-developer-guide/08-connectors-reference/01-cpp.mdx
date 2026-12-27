@@ -994,6 +994,62 @@ stmt 升级到 stmt2 的改动：
     - cb：[入参] 一个回调函数指针，当提交完成时会被调用。
     - param：[入参] 一个用户自定义的参数，将在回调函数中传递给 cb。
 
+- `int32_t tmq_get_commit_cursor(tmq_t *tmq, const TAOS_RES *msg, void **cursor, int32_t *cursorLen)`
+
+  - **接口说明**：从消费结果导出自描述的不透明 commit cursor，使应用可以在释放 `TAOS_RES` 后精确提交该结果的检查点。cursor 内含 topic、vgroup、group、session 和完整 offset，只在导出它的消费者会话内有效。commit cursor 与 `td.connect.token` 认证 token 无关。
+    - tmq：[入参] 指向一个有效的 tmq_t 结构体指针，该结构体代表一个 TMQ 消费者对象。
+    - msg：[入参] 指向一个有效的 TMQ 消费结果。
+    - cursor：[出参] 接收由 libtaos 分配的 cursor 缓冲区，调用方必须在用完后通过 `tmq_free_commit_cursor` 释放。
+    - cursorLen：[出参] 接收 cursor 长度，单位为字节，最大为 1 MiB。
+  - **返回值**：`0`：成功。非 `0`：失败，输出参数保持为空，可调用函数 `char *tmq_err2str(int32_t code)` 获取更详细的错误信息。
+
+- `void tmq_free_commit_cursor(void *cursor)`
+
+  - **接口说明**：释放 `tmq_get_commit_cursor` 返回的 commit cursor。
+    - cursor：[入参] 由 `tmq_get_commit_cursor` 返回的 cursor 缓冲区。
+
+- `int32_t tmq_commit_cursor_sync(tmq_t *tmq, const void *cursor, int32_t cursorLen)`
+
+  - **接口说明**：同步使用自描述 commit cursor 设置其 topic 和 vgroup 的检查点。提交可以向前或向后移动检查点，不改变当前消费者的 poll 位置。
+    - tmq：[入参] 指向一个有效的 tmq_t 结构体指针，该结构体代表一个 TMQ 消费者对象。
+    - cursor：[入参] commit cursor 缓冲区。
+    - cursorLen：[入参] commit cursor 长度。
+  - **返回值**：`0`：成功。非 `0`：失败，可调用函数 `char *tmq_err2str(int32_t code)` 获取更详细的错误信息。
+
+- `int32_t tmq_commit_cursor_async(tmq_t *tmq, const void *cursor, int32_t cursorLen, tmq_commit_cb *cb, void *param)`
+
+  - **接口说明**：异步使用自描述 commit cursor 设置检查点。返回 `0` 表示请求已被接纳，`cb` 最终只调用一次；返回非 `0` 表示未接纳，不调用 `cb`。
+    - tmq：[入参] 指向一个有效的 tmq_t 结构体指针，该结构体代表一个 TMQ 消费者对象。
+    - cursor：[入参] commit cursor 缓冲区；接口返回后调用方可以立即释放该缓冲区。
+    - cursorLen：[入参] commit cursor 长度。
+    - cb：[入参] 提交完成时调用的回调函数。
+    - param：[入参] 用户自定义参数，将在回调函数中传递给 `cb`。
+  - **返回值**：`0`：请求已被接纳。非 `0`：请求未被接纳，不调用 `cb`，可调用函数 `char *tmq_err2str(int32_t code)` 获取更详细的错误信息。
+  - 消费者关闭后，已发送的请求返回实际 RPC 结果，未发送的请求返回 `TSDB_CODE_TMQ_CONSUMER_CLOSED`。回调期间消费者句柄仍然有效，调用方只能在回调期间使用该句柄。
+
+- `int32_t tmq_commit_cursors_sync(tmq_t *tmq, const void *const *cursors, const int32_t *cursorLens, int32_t cursorCount)`
+
+  - **接口说明**：同步批量提交多个自描述 commit cursor。所有 cursor 在产生网络请求前完成校验；结果按输入顺序聚合，返回第一个非零错误。
+    - tmq：[入参] 指向一个有效的 tmq_t 结构体指针，该结构体代表一个 TMQ 消费者对象。
+    - cursors：[入参] commit cursor 缓冲区数组。
+    - cursorLens：[入参] cursor 长度数组。
+    - cursorCount：[入参] cursor 数量，必须大于 `0`。
+  - **返回值**：`0`：所有 cursor 均提交成功。非 `0`：按输入顺序返回第一个错误，可调用函数 `char *tmq_err2str(int32_t code)` 获取更详细的错误信息。
+  - 各 cursor 请求独立发送。同一主题和 vgroup 上的并发提交以服务端实际应用顺序为准。
+
+- `int32_t tmq_commit_cursors_async(tmq_t *tmq, const void *const *cursors, const int32_t *cursorLens, int32_t cursorCount, tmq_commit_cb *cb, void *param)`
+
+  - **接口说明**：异步批量提交多个自描述 commit cursor。返回 `0` 表示整批请求已被接纳，`cb` 最终只调用一次；任一 cursor 校验失败时整批拒绝且不调用 `cb`。
+    - tmq：[入参] 指向一个有效的 tmq_t 结构体指针，该结构体代表一个 TMQ 消费者对象。
+    - cursors：[入参] commit cursor 缓冲区数组。
+    - cursorLens：[入参] cursor 长度数组。
+    - cursorCount：[入参] cursor 数量，必须大于 `0`。
+    - cb：[入参] 整批提交完成时调用的回调函数。
+    - param：[入参] 用户自定义参数，将在回调函数中传递给 `cb`。
+  - **返回值**：`0`：请求已被接纳。非 `0`：请求未被接纳，不调用 `cb`，可调用函数 `char *tmq_err2str(int32_t code)` 获取更详细的错误信息。
+  - 消费者关闭后，已发送的请求返回实际 RPC 结果，未发送的请求返回 `TSDB_CODE_TMQ_CONSUMER_CLOSED`。回调期间消费者句柄仍然有效，调用方只能在回调期间使用该句柄。
+  - 各 cursor 请求独立发送，整批回调按输入顺序返回第一个非零错误。
+
 - `int32_t tmq_commit_offset_sync(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset)`
 
   - **接口说明**：同步提交 TMQ 消费者对象的特定主题和 vgroup 的偏移量。

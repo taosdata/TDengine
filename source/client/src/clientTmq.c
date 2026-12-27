@@ -253,7 +253,13 @@ static void buildVgHeartbeatData(tmq_t* tmq, SMqHbReq* req) {
       }
       offRows->vgId = pVg->vgId;
       offRows->rows = pVg->numOfRows;
-      offRows->offset = pVg->offsetInfo.endOffset;
+      int32_t code = tOffsetCopyEx(&offRows->offset, &pVg->offsetInfo.endOffset);
+      if (code != TSDB_CODE_SUCCESS) {
+        tqErrorC("consumer:0x%" PRIx64 ", failed to copy offset for vgId:%d, code:%s",
+                 tmq->consumerId, pVg->vgId, tstrerror(code));
+        taosArrayPop(data->offsetRows);
+        continue;
+      }
       offRows->ever = pVg->offsetInfo.walVerEnd == -1 ? 0 : pVg->offsetInfo.walVerEnd;
       char buf[TSDB_OFFSET_LEN] = {0};
       tFormatOffset(buf, TSDB_OFFSET_LEN, &offRows->offset);
@@ -539,10 +545,11 @@ static void doUpdateLocalEp(tmq_t* tmq, int32_t epoch, const SMqAskEpRsp* pRsp) 
     taosArrayDestroyEx(tmq->clientTopics, freeClientTopic);
   }
   tmq->clientTopics = newTopics;
-  tmqWUnlock(tmq);
-
+  // Publish status and epoch in the same critical section as the new topic list so readers that
+  // validate (epoch, topic/vgroup assignment) under the read lock cannot observe a mixed state.
   atomic_store_8(&tmq->status, TMQ_CONSUMER_STATUS__READY);
   atomic_store_32(&tmq->epoch, epoch);
+  tmqWUnlock(tmq);
 
   tqInfoC("consumer:0x%" PRIx64 " update topic info completed", tmq->consumerId);
 }

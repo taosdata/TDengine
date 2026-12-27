@@ -673,6 +673,7 @@ TqTestEnv tqTestEnvCreate() {
   taosInitRWLatch(&env.pTq->lock);
   env.pTq->pHandle = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_VARCHAR), true, HASH_ENTRY_LOCK);
   env.pTq->pOffset = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_VARCHAR), true, HASH_ENTRY_LOCK);
+  taosHashSetFreeFp(env.pTq->pHandle, (FDelete)tqDestroySTqHandle);
   taosHashSetFreeFp(env.pTq->pOffset, (FDelete)tDeleteSTqOffset);
   return env;
 }
@@ -696,6 +697,253 @@ void tqTestPutVarKeyOffset(STQ* pTq, const char* subKey, const char* pk) {
   memcpy(offset.val.primaryKey.pData, pk, strlen(pk));
   tstrncpy(offset.subKey, subKey, sizeof(offset.subKey));
   ASSERT_EQ(0, taosHashPut(pTq->pOffset, subKey, strlen(subKey), &offset, sizeof(STqOffset)));
+}
+
+void tqTestPutCursorHandle(TqTestEnv* env, const char* subKey,
+                          int64_t consumerId, int32_t epoch) {
+  STqHandle handle = {};
+  tstrncpy(handle.subKey, subKey, sizeof(handle.subKey));
+  handle.consumerId = consumerId;
+  handle.epoch = epoch;
+  ASSERT_EQ(0, taosHashPut(env->pTq->pHandle, subKey, strlen(subKey),
+                           &handle, sizeof(handle)));
+}
+
+std::vector<uint8_t> tqEncodeCursorCommitReq(SMqCommitCursorReq* req) {
+  int32_t size = 0;
+  int32_t code = 0;
+  tEncodeSize(tEncodeSMqCommitCursorReq, req, size, code);
+  EXPECT_EQ(0, code);
+  std::vector<uint8_t> encoded(size);
+  SEncoder encoder = {0};
+  tEncoderInit(&encoder, encoded.data(), encoded.size());
+  EXPECT_EQ(0, tEncodeSMqCommitCursorReq(&encoder, req));
+  tEncoderClear(&encoder);
+  return encoded;
+}
+
+TEST(testCase, cursor_commit_sets_snapshot_checkpoint) {
+  TqTestEnv env = tqTestEnvCreate();
+  env.pVnode->config.vgId = 7;
+  const char* subKey = "group_a:topic_a";
+  tqTestPutCursorHandle(&env, subKey, 0x1234, 3);
+
+  SMqCommitCursorReq req = {};
+  req.version = 1;
+  req.consumerId = 0x1234;
+  req.vgId = 7;
+  req.epoch = 3;
+  strcpy(req.group, "group_a");
+  strcpy(req.topic, "topic_a");
+  strcpy(req.subKey, subKey);
+  req.offset.type = TMQ_OFFSET__SNAPSHOT_DATA;
+  req.offset.uid = 99;
+  req.offset.ts = 1700000000000LL;
+  req.offset.primaryKey.type = TSDB_DATA_TYPE_VARCHAR;
+  req.offset.primaryKey.nData = 10;
+  req.offset.primaryKey.pData = (uint8_t*)taosMemoryMalloc(10);
+  memcpy(req.offset.primaryKey.pData, "device-001", 10);
+
+  std::vector<uint8_t> encoded = tqEncodeCursorCommitReq(&req);
+  ASSERT_EQ(0, tqProcessCursorCommitReq(env.pTq, 0,
+                                      (char*)encoded.data(),
+                                      (int32_t)encoded.size()));
+
+  STqOffset* saved = (STqOffset*)taosHashGet(
+      env.pTq->pOffset, subKey, strlen(subKey));
+  ASSERT_NE(nullptr, saved);
+  EXPECT_EQ(TMQ_OFFSET__SNAPSHOT_DATA, saved->val.type);
+  EXPECT_EQ(99, saved->val.uid);
+  EXPECT_EQ(1700000000000LL, saved->val.ts);
+  ASSERT_EQ(10, saved->val.primaryKey.nData);
+  EXPECT_EQ(0, memcmp("device-001", saved->val.primaryKey.pData, 10));
+
+  taosMemoryFree(req.offset.primaryKey.pData);
+  tqTestEnvDestroy(&env);
+}
+
+TEST(testCase, cursor_commit_rejects_stale_consumer) {
+  TqTestEnv env = tqTestEnvCreate();
+  env.pVnode->config.vgId = 7;
+  const char* subKey = "group_a:topic_a";
+  tqTestPutCursorHandle(&env, subKey, 0x5678, 3);
+
+  SMqCommitCursorReq req = {};
+  req.version = 1;
+  req.consumerId = 0x1234;
+  req.vgId = 7;
+  req.epoch = 3;
+  strcpy(req.group, "group_a");
+  strcpy(req.topic, "topic_a");
+  strcpy(req.subKey, subKey);
+  tqOffsetResetToLog(&req.offset, 42);
+
+  std::vector<uint8_t> encoded = tqEncodeCursorCommitReq(&req);
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_STALE,
+            tqProcessCursorCommitReq(env.pTq, 0, (char*)encoded.data(),
+                                    (int32_t)encoded.size()));
+  EXPECT_EQ(nullptr, taosHashGet(env.pTq->pOffset, subKey, strlen(subKey)));
+
+  tqTestEnvDestroy(&env);
+}
+
+TEST(testCase, cursor_commit_rejects_mismatched_subkey) {
+  TqTestEnv env = tqTestEnvCreate();
+  env.pVnode->config.vgId = 7;
+  const char* subKey = "group_a:topic_a";
+  tqTestPutCursorHandle(&env, subKey, 0x1234, 3);
+
+  SMqCommitCursorReq req = {};
+  req.version = 1;
+  req.consumerId = 0x1234;
+  req.vgId = 7;
+  req.epoch = 3;
+  strcpy(req.group, "group_a");
+  strcpy(req.topic, "topic_a");
+  strcpy(req.subKey, "group_a:topic_b");
+  tqOffsetResetToLog(&req.offset, 42);
+
+  std::vector<uint8_t> encoded = tqEncodeCursorCommitReq(&req);
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_MISMATCH,
+            tqProcessCursorCommitReq(env.pTq, 0, (char*)encoded.data(),
+                                    (int32_t)encoded.size()));
+  EXPECT_EQ(nullptr, taosHashGet(env.pTq->pOffset, subKey, strlen(subKey)));
+
+  tqTestEnvDestroy(&env);
+}
+
+TEST(testCase, cursor_commit_rejects_wrong_epoch) {
+  TqTestEnv env = tqTestEnvCreate();
+  env.pVnode->config.vgId = 7;
+  const char* subKey = "group_a:topic_a";
+  tqTestPutCursorHandle(&env, subKey, 0x1234, 4);
+
+  SMqCommitCursorReq req = {};
+  req.version = 1;
+  req.consumerId = 0x1234;
+  req.vgId = 7;
+  req.epoch = 3;
+  strcpy(req.group, "group_a");
+  strcpy(req.topic, "topic_a");
+  strcpy(req.subKey, subKey);
+  tqOffsetResetToLog(&req.offset, 42);
+
+  std::vector<uint8_t> encoded = tqEncodeCursorCommitReq(&req);
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_STALE,
+            tqProcessCursorCommitReq(env.pTq, 0, (char*)encoded.data(),
+                                    (int32_t)encoded.size()));
+  EXPECT_EQ(nullptr, taosHashGet(env.pTq->pOffset, subKey, strlen(subKey)));
+
+  tqTestEnvDestroy(&env);
+}
+
+TEST(testCase, cursor_commit_supports_forward_and_backward_checkpoints) {
+  TqTestEnv env = tqTestEnvCreate();
+  env.pVnode->config.vgId = 7;
+  const char* subKey = "group_a:topic_a";
+  tqTestPutCursorHandle(&env, subKey, 0x1234, 3);
+
+  SMqCommitCursorReq req = {};
+  req.version = 1;
+  req.consumerId = 0x1234;
+  req.vgId = 7;
+  req.epoch = 3;
+  strcpy(req.group, "group_a");
+  strcpy(req.topic, "topic_a");
+  strcpy(req.subKey, subKey);
+
+  int64_t versions[] = {42, 30, 42, 30};
+  for (int32_t version : versions) {
+    tqOffsetResetToLog(&req.offset, version);
+    std::vector<uint8_t> encoded = tqEncodeCursorCommitReq(&req);
+    ASSERT_EQ(0, tqProcessCursorCommitReq(env.pTq, 0,
+                                        (char*)encoded.data(),
+                                        (int32_t)encoded.size()));
+    STqOffset* saved =
+        (STqOffset*)taosHashGet(env.pTq->pOffset, subKey, strlen(subKey));
+    ASSERT_NE(nullptr, saved);
+    EXPECT_EQ(version, saved->val.version);
+  }
+
+  tqTestEnvDestroy(&env);
+}
+
+TEST(testCase, cursor_commit_rejects_trailing_bytes) {
+  TqTestEnv env = tqTestEnvCreate();
+  env.pVnode->config.vgId = 7;
+  const char* subKey = "group_a:topic_a";
+  tqTestPutCursorHandle(&env, subKey, 0x1234, 3);
+
+  SMqCommitCursorReq req = {};
+  req.version = 1;
+  req.consumerId = 0x1234;
+  req.vgId = 7;
+  req.epoch = 3;
+  strcpy(req.group, "group_a");
+  strcpy(req.topic, "topic_a");
+  strcpy(req.subKey, subKey);
+  tqOffsetResetToLog(&req.offset, 42);
+
+  std::vector<uint8_t> encoded = tqEncodeCursorCommitReq(&req);
+  encoded.push_back(0);
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tqProcessCursorCommitReq(env.pTq, 0, (char*)encoded.data(),
+                                    (int32_t)encoded.size()));
+  EXPECT_EQ(nullptr, taosHashGet(env.pTq->pOffset, subKey, strlen(subKey)));
+
+  tqTestEnvDestroy(&env);
+}
+
+TEST(testCase, cursor_commit_rejects_invalid_snapshot_primary_key_type) {
+  TqTestEnv env = tqTestEnvCreate();
+  env.pVnode->config.vgId = 7;
+  const char* subKey = "group_a:topic_a";
+  tqTestPutCursorHandle(&env, subKey, 0x1234, 3);
+
+  SMqCommitCursorReq req = {};
+  req.version = 1;
+  req.consumerId = 0x1234;
+  req.vgId = 7;
+  req.epoch = 3;
+  strcpy(req.group, "group_a");
+  strcpy(req.topic, "topic_a");
+  strcpy(req.subKey, subKey);
+  req.offset.type = TMQ_OFFSET__SNAPSHOT_DATA;
+  req.offset.primaryKey.type = 0x7f;
+
+  std::vector<uint8_t> encoded = tqEncodeCursorCommitReq(&req);
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tqProcessCursorCommitReq(env.pTq, 0, (char*)encoded.data(),
+                                    (int32_t)encoded.size()));
+  EXPECT_EQ(nullptr, taosHashGet(env.pTq->pOffset, subKey, strlen(subKey)));
+
+  tqTestEnvDestroy(&env);
+}
+
+TEST(testCase, cursor_commit_rejects_unsupported_snapshot_primary_key_type) {
+  TqTestEnv env = tqTestEnvCreate();
+  env.pVnode->config.vgId = 7;
+  const char* subKey = "group_a:topic_a";
+  tqTestPutCursorHandle(&env, subKey, 0x1234, 3);
+
+  SMqCommitCursorReq req = {};
+  req.version = 1;
+  req.consumerId = 0x1234;
+  req.vgId = 7;
+  req.epoch = 3;
+  strcpy(req.group, "group_a");
+  strcpy(req.topic, "topic_a");
+  strcpy(req.subKey, subKey);
+  req.offset.type = TMQ_OFFSET__SNAPSHOT_DATA;
+  req.offset.primaryKey.type = TSDB_DATA_TYPE_DECIMAL;
+
+  std::vector<uint8_t> encoded = tqEncodeCursorCommitReq(&req);
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tqProcessCursorCommitReq(env.pTq, 0, (char*)encoded.data(),
+                                    (int32_t)encoded.size()));
+  EXPECT_EQ(nullptr, taosHashGet(env.pTq->pOffset, subKey, strlen(subKey)));
+
+  tqTestEnvDestroy(&env);
 }
 
 class TqMetaTestEnv {
@@ -748,6 +996,31 @@ class TqMetaTestEnv {
 int32_t failTqHandleRead(TTB*, const void*, int, void**, int*) { return TSDB_CODE_OUT_OF_MEMORY; }
 
 }  // namespace
+
+TEST(testCase, cursor_commit_propagates_handle_read_failure) {
+  TqMetaTestEnv env;
+  ASSERT_EQ(0, taosMkDir(env.Path()));
+  ASSERT_EQ(TDB_CODE_SUCCESS, env.Open());
+  env.pTq()->pVnode->config.vgId = 7;
+
+  SMqCommitCursorReq req = {};
+  req.version = 1;
+  req.consumerId = 0x1234;
+  req.vgId = 7;
+  req.epoch = 3;
+  strcpy(req.group, "group_a");
+  strcpy(req.topic, "topic_a");
+  strcpy(req.subKey, "group_a:topic_a");
+  tqOffsetResetToLog(&req.offset, 42);
+
+  std::vector<uint8_t> encoded = tqEncodeCursorCommitReq(&req);
+  Stub stub;
+  stub.set(tdbTbGet, failTqHandleRead);
+
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY,
+            tqProcessCursorCommitReq(env.pTq(), 0, (char*)encoded.data(),
+                                    (int32_t)encoded.size()));
+}
 
 TEST(testCase, tqProcessDeleteSubReqRejectsShortMsg) {
   TqTestEnv env = tqTestEnvCreate();
