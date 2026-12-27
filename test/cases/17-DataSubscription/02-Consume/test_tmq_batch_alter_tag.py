@@ -209,6 +209,7 @@ class TestBatchAlterTag:
         Since: v3.4.1.0
 
         Labels: alter,tmq,integration,functional
+
         Jira: None
 
         History:

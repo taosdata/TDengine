@@ -285,8 +285,10 @@ At the end of the output, `EXPLAIN ANALYZE` also shows summary information for t
 
 | Metric | Meaning | Diagnostic value |
 | --- | --- | --- |
-| `Execution Time:` | Actual end-to-end execution time of the plan | The overall metric for final latency |
-| `Planning Time:` | Time spent generating the execution plan | If high, focus on SQL complexity, join depth, and optimizer overhead |
+| `Planning Time:` | Time from request start to execution job start, including SQL parsing, plan generation, metadata lookup, and scheduling | If high, focus on SQL complexity, join depth, and optimizer overhead |
+| `Execution Time:` | Time from execution job start to execution completion; for EXPLAIN ANALYZE SELECT, it also includes retrieval of the EXPLAIN result. Excludes `Planning Time` | Used to assess the execution phase |
+
+End-to-end time = `Planning Time` + `Execution Time`. `Execution Time` does not include `Planning Time`.
 
 ## Subquery
 
@@ -780,6 +782,342 @@ QUERY_PLAN:                      check_rows=30000
 QUERY_PLAN: Planning Time: 0.484 ms
 *************************** 81.row ***************************
 QUERY_PLAN: Execution Time: 8.138 ms
+```
+
+### Join Query
+
+```sql
+taos> EXPLAIN ANALYZE VERBOSE true
+      SELECT
+        /*+ JOIN_ALGO(HASH) */ a.ts,
+        b.ts
+      FROM d1001 a
+      JOIN d1002 b
+        ON a.voltage = b.voltage \G;
+*************************** 1.row ***************************
+QUERY_PLAN: -> Projection (cost=0.260..0.260 rows=1 columns=2 width=16 input_order=unknown)
+*************************** 2.row ***************************
+QUERY_PLAN:       Output: columns=2 width=16
+*************************** 3.row ***************************
+QUERY_PLAN:       Output: Ignore Group Id: true
+*************************** 4.row ***************************
+QUERY_PLAN:       Merge ResBlocks: True
+*************************** 5.row ***************************
+QUERY_PLAN:       Exec cost: compute=0.006 create=2026-12-01 14:39:48.653679 start=0.017 times=2 input_wait=0.237 output_wait=0.001
+*************************** 6.row ***************************
+QUERY_PLAN:    -> Inner Join (cost=0.308..0.308 rows=1 columns=4 width=24 input_order=asc algo=Hash)
+*************************** 7.row ***************************
+QUERY_PLAN:          Output: columns=4 width=24
+*************************** 8.row ***************************
+QUERY_PLAN:          Join Full Cond: (`doc_examples`.`a`.`voltage` = `doc_examples`.`b`.`voltage`)
+*************************** 9.row ***************************
+QUERY_PLAN:          Exec cost: compute=0.022 create=2026-12-01 14:39:48.653626 start=0.071 times=2 input_wait=0.215 output_wait=0.004
+*************************** 10.row ***************************
+QUERY_PLAN:       -> Table Scan on d1001 (cost=0.135..0.135 rows=6 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 11.row ***************************
+QUERY_PLAN:             Output: columns=2 width=12
+*************************** 12.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 13.row ***************************
+QUERY_PLAN:             Exec cost: compute=0.060 create=2026-12-01 14:39:48.653616 start=0.081 times=2 input_wait=0.000 output_wait=0.005
+*************************** 14.row ***************************
+QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 15.row ***************************
+QUERY_PLAN:                file_load_elapsed=0.000 stt_load_elapsed=0.000 mem_load_elapsed=0.028 sma_load_elapsed=0.000 composed_elapsed=0.028
+*************************** 16.row ***************************
+QUERY_PLAN:                check_rows=6
+*************************** 17.row ***************************
+QUERY_PLAN:       -> Data Exchange 1:1 (cost=0.305..0.305 rows=3 width=12)
+*************************** 18.row ***************************
+QUERY_PLAN:             Output: columns=2 width=12
+*************************** 19.row ***************************
+QUERY_PLAN:             Network: mode=concurrent fetch_times=1 fetch_rows=3 fetch_cost=0.131
+*************************** 20.row ***************************
+QUERY_PLAN:             Exec cost: compute=0.027 create=2026-12-01 14:39:48.653621 start=0.152 times=2 input_wait=0.126 output_wait=0.003
+*************************** 21.row ***************************
+QUERY_PLAN:          -> Table Scan on d1002 (cost=0.036..0.036 rows=3 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 22.row ***************************
+QUERY_PLAN:                Output: columns=2 width=12
+*************************** 23.row ***************************
+QUERY_PLAN:                Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 24.row ***************************
+QUERY_PLAN:                Exec cost: compute=0.030 create=2026-12-01 14:39:48.653320 start=0.007 times=2 input_wait=0.000 output_wait=0.002
+*************************** 25.row ***************************
+QUERY_PLAN:                I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 26.row ***************************
+QUERY_PLAN:                   file_load_elapsed=0.000 stt_load_elapsed=0.000 mem_load_elapsed=0.007 sma_load_elapsed=0.000 composed_elapsed=0.007
+*************************** 27.row ***************************
+QUERY_PLAN:                   check_rows=3
+*************************** 28.row ***************************
+QUERY_PLAN: Planning Time: 0.566 ms
+*************************** 29.row ***************************
+QUERY_PLAN: Execution Time: 1.278 ms
+```
+
+### Correlated scalar subquery
+
+```sql
+taos> EXPLAIN ANALYZE VERBOSE true
+      SELECT
+        a.ts,
+        a.voltage,
+        (
+          SELECT AVG(b.voltage)
+          FROM meters b
+          WHERE b.groupId = a.groupId
+        ) AS group_avg
+      FROM meters a
+      WHERE a.voltage > 220 \G;
+*************************** 1.row ***************************
+QUERY_PLAN: -> Projection (cost=0.273..0.273 rows=6 columns=3 width=20 input_order=unknown)
+*************************** 2.row ***************************
+QUERY_PLAN:       Output: columns=3 width=20
+*************************** 3.row ***************************
+QUERY_PLAN:       Output: Ignore Group Id: true
+*************************** 4.row ***************************
+QUERY_PLAN:       Merge ResBlocks: True
+*************************** 5.row ***************************
+QUERY_PLAN:       Exec cost: compute=0.002 create=2026-12-01 14:39:48.656559 start=0.010 times=2 input_wait=0.261 output_wait=0.001
+*************************** 6.row ***************************
+QUERY_PLAN:    -> Left Join (cost=0.323..0.323 rows=6 columns=5 width=28 input_order=asc algo=Hash)
+*************************** 7.row ***************************
+QUERY_PLAN:          Output: columns=5 width=28
+*************************** 8.row ***************************
+QUERY_PLAN:          Join Full Cond: (`doc_examples`.`a`.`groupid` = `#scalar.0`.`groupid`)
+*************************** 9.row ***************************
+QUERY_PLAN:          Exec cost: compute=0.015 create=2026-12-01 14:39:48.656507 start=0.062 times=2 input_wait=0.246 output_wait=0.002
+*************************** 10.row ***************************
+QUERY_PLAN:       -> Data Exchange 2:1 (cost=0.338..0.344 rows=6 width=16)
+*************************** 11.row ***************************
+QUERY_PLAN:             Output: columns=3 width=16
+*************************** 12.row ***************************
+QUERY_PLAN:             Network: mode=concurrent fetch_times=1.0(1) fetch_rows=3.0(4) fetch_cost=0.096(0.105)
+*************************** 13.row ***************************
+QUERY_PLAN:             Exec cost: compute=0.018 create=2026-12-01 14:39:48.656483 start=0.234 times=4 input_wait=0.089 output_wait=0.003
+*************************** 14.row ***************************
+QUERY_PLAN:          -> Table Scan on meters (cost=0.083(0.086)..0.088(0.090) rows=3.0(4) columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 15.row ***************************
+QUERY_PLAN:                Output: columns=3 width=16
+*************************** 16.row ***************************
+QUERY_PLAN:                Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 17.row ***************************
+QUERY_PLAN:                Filter: conditions=(`doc_examples`.`a`.`voltage` > 220) efficiency=50.0%
+*************************** 18.row ***************************
+QUERY_PLAN:                Exec cost: compute=0.051(0.055) create=2026-12-01 14:39:48.656092(2026-12-01 14:39:48.656094) start=0.038(0.040) times=2.5(3) input_wait=0.000(0.000) output_wait=0.003(0.003)
+*************************** 19.row ***************************
+QUERY_PLAN:                I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+*************************** 20.row ***************************
+QUERY_PLAN:                   file_load_elapsed=0.000(0.000) stt_load_elapsed=0.000(0.000) mem_load_elapsed=0.011(0.012) sma_load_elapsed=0.000(0.000) composed_elapsed=0.011(0.012)
+*************************** 21.row ***************************
+QUERY_PLAN:                   check_rows=6.0(6) slowest_vgroup_id=3 slow_deviation=17.0% cost_ratio=1.2 data_deviation=-50.0%
+*************************** 22.row ***************************
+QUERY_PLAN:       -> Projection (cost=0.207..0.207 rows=2 columns=2 width=12 input_order=unknown)
+*************************** 23.row ***************************
+QUERY_PLAN:             Output: columns=2 width=12
+*************************** 24.row ***************************
+QUERY_PLAN:             Output: Ignore Group Id: true
+*************************** 25.row ***************************
+QUERY_PLAN:             Merge ResBlocks: True
+*************************** 26.row ***************************
+QUERY_PLAN:             Exec cost: compute=0.004 create=2026-12-01 14:39:48.656499 start=0.070 times=2 input_wait=0.133 output_wait=0.003
+*************************** 27.row ***************************
+QUERY_PLAN:          -> Aggregate (cost=0.212..0.212 rows=2 functions=2 width=12 input_order=asc)
+*************************** 28.row ***************************
+QUERY_PLAN:                Output: columns=2 width=12 blocking=1
+*************************** 29.row ***************************
+QUERY_PLAN:                Merge ResBlocks: True
+*************************** 30.row ***************************
+QUERY_PLAN:                Exec cost: compute=0.007 create=2026-12-01 14:39:48.656491 start=0.079 times=2 input_wait=0.126 output_wait=0.003
+*************************** 31.row ***************************
+QUERY_PLAN:             -> Data Exchange 2:1 (cost=0.204..0.211 rows=3 width=62)
+*************************** 32.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=62
+*************************** 33.row ***************************
+QUERY_PLAN:                   Network: mode=concurrent fetch_times=1.0(1) fetch_rows=1.5(2) fetch_cost=0.110(0.112)
+*************************** 34.row ***************************
+QUERY_PLAN:                   Exec cost: compute=0.026 create=2026-12-01 14:39:48.656488 start=0.082 times=4 input_wait=0.100 output_wait=0.003
+*************************** 35.row ***************************
+QUERY_PLAN:                -> Aggregate (cost=0.091(0.106)..0.094(0.111) rows=1.5(2) functions=2 width=62 input_order=asc)
+*************************** 36.row ***************************
+QUERY_PLAN:                      Output: columns=2 width=62 blocking=1
+*************************** 37.row ***************************
+QUERY_PLAN:                      Merge ResBlocks: False
+*************************** 38.row ***************************
+QUERY_PLAN:                      Exec cost: compute=0.025(0.033) create=2026-12-01 14:39:48.656120(2026-12-01 14:39:48.656123) start=0.022(0.023) times=2.5(3) input_wait=0.044(0.051) output_wait=0.004(0.004)
+*************************** 39.row ***************************
+QUERY_PLAN:                   -> Table Scan on meters (cost=0.070(0.071)..0.084(0.097) rows=6.0(6) columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+*************************** 40.row ***************************
+QUERY_PLAN:                         Output: columns=3 width=16
+*************************** 41.row ***************************
+QUERY_PLAN:                         Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 42.row ***************************
+QUERY_PLAN:                         Partition Key: partitions=1
+*************************** 43.row ***************************
+QUERY_PLAN:                         Exec cost: compute=0.044(0.051) create=2026-12-01 14:39:48.656105(2026-12-01 14:39:48.656105) start=0.038(0.041) times=2.5(3) input_wait=0.000(0.000) output_wait=0.007(0.009)
+*************************** 44.row ***************************
+QUERY_PLAN:                         I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+*************************** 45.row ***************************
+QUERY_PLAN:                            file_load_elapsed=0.000(0.000) stt_load_elapsed=0.000(0.000) mem_load_elapsed=0.015(0.018) sma_load_elapsed=0.000(0.000) composed_elapsed=0.015(0.018)
+*************************** 46.row ***************************
+QUERY_PLAN:                            check_rows=6.0(6) slowest_vgroup_id=3 slow_deviation=34.2% cost_ratio=1.3 data_deviation=0.0%
+*************************** 47.row ***************************
+QUERY_PLAN: Planning Time: 0.971 ms
+*************************** 48.row ***************************
+QUERY_PLAN: Execution Time: 1.334 ms
+```
+
+### Scan Pruning and Filtering
+
+```sql
+taos> EXPLAIN ANALYZE VERBOSE true
+      SELECT
+        ts,
+        voltage
+      FROM meters
+      WHERE ts >= '2026-01-01 00:00:00'
+        AND ts < '2026-01-02 00:00:00'
+        AND groupId = 1
+        AND voltage > 220 \G;
+*************************** 1.row ***************************
+QUERY_PLAN: -> Data Exchange 2:1 (cost=0.135..0.138 rows=5 width=12)
+*************************** 2.row ***************************
+QUERY_PLAN:       Output: columns=2 width=12
+*************************** 3.row ***************************
+QUERY_PLAN:       Network: mode=concurrent fetch_times=1.0(1) fetch_rows=2.5(4) fetch_cost=0.104(0.107)
+*************************** 4.row ***************************
+QUERY_PLAN:       Exec cost: compute=0.024 create=2026-12-01 14:39:48.804526 start=0.011 times=3 input_wait=0.103 output_wait=0.001
+*************************** 5.row ***************************
+QUERY_PLAN:    -> Projection (cost=0.069(0.070)..0.069(0.070) rows=2.5(4) columns=2 width=12 input_order=asc)
+*************************** 6.row ***************************
+QUERY_PLAN:          Output: columns=2 width=12
+*************************** 7.row ***************************
+QUERY_PLAN:          Output: Ignore Group Id: true
+*************************** 8.row ***************************
+QUERY_PLAN:          Merge ResBlocks: False
+*************************** 9.row ***************************
+QUERY_PLAN:          Exec cost: compute=0.004(0.006) create=2026-12-01 14:39:48.804228(2026-12-01 14:39:48.804229) start=0.019(0.020) times=2.0(2) input_wait=0.048(0.049) output_wait=0.002(0.003)
+*************************** 10.row ***************************
+QUERY_PLAN:       -> Table Scan on meters (cost=0.082(0.083)..0.082(0.083) rows=2.5(4) columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 11.row ***************************
+QUERY_PLAN:             Output: columns=3 width=16
+*************************** 12.row ***************************
+QUERY_PLAN:             Time Range: [1767196800000, 1767283199999]
+*************************** 13.row ***************************
+QUERY_PLAN:             Filter: conditions=(`doc_examples`.`meters`.`voltage` > 220) efficiency=55.6%
+*************************** 14.row ***************************
+QUERY_PLAN:             Exec cost: compute=0.048(0.049) create=2026-12-01 14:39:48.804213(2026-12-01 14:39:48.804214) start=0.035(0.036) times=2.0(2) input_wait=0.000(0.000) output_wait=0.005(0.007)
+*************************** 15.row ***************************
+QUERY_PLAN:             I/O cost: total_blocks=1.0(1) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(1) sma_load_blocks=0.0(0) composed_blocks=1.0(1)
+*************************** 16.row ***************************
+QUERY_PLAN:                file_load_elapsed=0.000(0.000) stt_load_elapsed=0.000(0.000) mem_load_elapsed=0.008(0.010) sma_load_elapsed=0.000(0.000) composed_elapsed=0.008(0.010)
+*************************** 17.row ***************************
+QUERY_PLAN:                check_rows=4.5(6) slowest_vgroup_id=3 slow_deviation=6.5% cost_ratio=1.1 data_deviation=-75.0%
+*************************** 18.row ***************************
+QUERY_PLAN: Planning Time: 0.424 ms
+*************************** 19.row ***************************
+QUERY_PLAN: Execution Time: 1.123 ms
+```
+
+### Sorting and Top Rows
+
+```sql
+taos> EXPLAIN ANALYZE VERBOSE true
+      SELECT
+        ts,
+        voltage
+      FROM meters
+      ORDER BY voltage DESC NULLS LAST, ts
+      LIMIT 5 \G;
+*************************** 1.row ***************************
+QUERY_PLAN: -> Projection (cost=0.191..0.191 rows=5 columns=2 width=12 input_order=unknown)
+*************************** 2.row ***************************
+QUERY_PLAN:       Output: columns=2 width=12 limit=5
+*************************** 3.row ***************************
+QUERY_PLAN:       Output: Ignore Group Id: true
+*************************** 4.row ***************************
+QUERY_PLAN:       Merge ResBlocks: True
+*************************** 5.row ***************************
+QUERY_PLAN:       Exec cost: compute=0.003 create=2026-12-01 14:39:48.807349 start=0.008 times=2 input_wait=0.180 output_wait=0.007
+*************************** 6.row ***************************
+QUERY_PLAN:    -> Merge (cost=0.193..0.193 rows=5 columns=2 width=12 input_order=unknown output_order=unknown mode=sort)
+*************************** 7.row ***************************
+QUERY_PLAN:          Sort Method: merge sort  Buffers:12.00 Kb  loops:2
+*************************** 8.row ***************************
+QUERY_PLAN:          Output: columns=2 width=12 limit=5
+*************************** 9.row ***************************
+QUERY_PLAN:          Output: Ignore Group Id: false
+*************************** 10.row ***************************
+QUERY_PLAN:          Merge Key: voltage desc, ts asc
+*************************** 11.row ***************************
+QUERY_PLAN:          Exec cost: compute=0.042 create=2026-12-01 14:39:48.807344 start=0.013 times=1 input_wait=0.138 output_wait=0.000
+*************************** 12.row ***************************
+QUERY_PLAN:       -> Data Exchange 1:1 (cost=0.191..0.191 rows=5 width=12)
+*************************** 13.row ***************************
+QUERY_PLAN:             Output: columns=2 width=12
+*************************** 14.row ***************************
+QUERY_PLAN:             Network: mode=concurrent fetch_times=1 fetch_rows=5 fetch_cost=0.155
+*************************** 15.row ***************************
+QUERY_PLAN:             Exec cost: compute=0.006 create=2026-12-01 14:39:48.807335 start=0.057 times=2 input_wait=0.128 output_wait=0.009
+*************************** 16.row ***************************
+QUERY_PLAN:          -> Sort input_order=asc output_order=unknown  (cost=0.075..0.075 rows=5 columns=2 width=12)
+*************************** 17.row ***************************
+QUERY_PLAN:                Sort Key: voltage ts
+*************************** 18.row ***************************
+QUERY_PLAN:                Sort Method: merge sort  Buffers:1 b  loops:0
+*************************** 19.row ***************************
+QUERY_PLAN:                Output: columns=2 width=12 limit=5
+*************************** 20.row ***************************
+QUERY_PLAN:                Exec cost: compute=0.053 create=2026-12-01 14:39:48.807018 start=0.012 times=2 input_wait=0.011 output_wait=0.001
+*************************** 21.row ***************************
+QUERY_PLAN:             -> Table Scan on meters (cost=0.047..0.047 rows=6 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 22.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=12
+*************************** 23.row ***************************
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 24.row ***************************
+QUERY_PLAN:                   Exec cost: compute=0.029 create=2026-12-01 14:39:48.807016 start=0.019 times=2 input_wait=0.000 output_wait=0.019
+*************************** 25.row ***************************
+QUERY_PLAN:                   I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 26.row ***************************
+QUERY_PLAN:                      file_load_elapsed=0.000 stt_load_elapsed=0.000 mem_load_elapsed=0.013 sma_load_elapsed=0.000 composed_elapsed=0.013
+*************************** 27.row ***************************
+QUERY_PLAN:                      check_rows=6
+*************************** 28.row ***************************
+QUERY_PLAN:       -> Data Exchange 1:1 (cost=0.189..0.189 rows=5 width=12)
+*************************** 29.row ***************************
+QUERY_PLAN:             Output: columns=2 width=12
+*************************** 30.row ***************************
+QUERY_PLAN:             Network: mode=concurrent fetch_times=1 fetch_rows=5 fetch_cost=0.122
+*************************** 31.row ***************************
+QUERY_PLAN:             Exec cost: compute=0.002 create=2026-12-01 14:39:48.807340 start=0.186 times=2 input_wait=0.001 output_wait=0.006
+*************************** 32.row ***************************
+QUERY_PLAN:          -> Sort input_order=asc output_order=unknown  (cost=0.058..0.058 rows=5 columns=2 width=12)
+*************************** 33.row ***************************
+QUERY_PLAN:                Sort Key: voltage ts
+*************************** 34.row ***************************
+QUERY_PLAN:                Sort Method: merge sort  Buffers:1 b  loops:0
+*************************** 35.row ***************************
+QUERY_PLAN:                Output: columns=2 width=12 limit=5
+*************************** 36.row ***************************
+QUERY_PLAN:                Exec cost: compute=0.048 create=2026-12-01 14:39:48.806977 start=0.006 times=2 input_wait=0.005 output_wait=0.001
+*************************** 37.row ***************************
+QUERY_PLAN:             -> Table Scan on meters (cost=0.037..0.048 rows=6 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 38.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=12
+*************************** 39.row ***************************
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 40.row ***************************
+QUERY_PLAN:                   Exec cost: compute=0.033 create=2026-12-01 14:39:48.806974 start=0.012 times=3 input_wait=0.000 output_wait=0.011
+*************************** 41.row ***************************
+QUERY_PLAN:                   I/O cost: total_blocks=2 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=2 sma_load_blocks=0 composed_blocks=2
+*************************** 42.row ***************************
+QUERY_PLAN:                      file_load_elapsed=0.000 stt_load_elapsed=0.000 mem_load_elapsed=0.011 sma_load_elapsed=0.000 composed_elapsed=0.011
+*************************** 43.row ***************************
+QUERY_PLAN:                      check_rows=6
+*************************** 44.row ***************************
+QUERY_PLAN: Planning Time: 1.382 ms
+*************************** 45.row ***************************
+QUERY_PLAN: Execution Time: 1.068 ms
 ```
 
 ## Diagnostic Suggestions

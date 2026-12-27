@@ -10,7 +10,7 @@ The taosX-Agent configuration file is located at `/etc/taos/agent.toml` (Linux) 
 
 | Parameter | Required | Default | Description |
 | --- | --- | --- | --- |
-| `endpoint` | Yes | — | gRPC service address of taosX, for example `http://localhost:6055`. Multiple addresses can be separated by commas. See [High Availability](./03-high-availability.md) |
+| `endpoint` | Yes | — | gRPC service address of taosX, for example `http://localhost:6055`. Multiple addresses can be separated by commas. See [High Availability](03-high-availability.md) |
 | `token` | Yes | — | Token generated when creating the Agent in Explorer |
 | `instanceId` | No | — | Agent instance ID. Must be unique when running multiple Agent instances on the same machine |
 | `compression` | No | `false` | Whether to enable communication data compression between Agent and taosX |
@@ -53,7 +53,7 @@ Usage:
 - The delivery timeout applies only to data that has been sent and not yet confirmed. It is not triggered when the data source produces no new data for a long time.
 - If writes to TDengine are slow, or if [resource limits](#resource-limits) are configured, increase `TAOSX_AGENT_DELIVERY_TIMEOUT_SECS`.
 
-On a delivery timeout or network interruption, taosX-Agent keeps the unconfirmed data and reconnects automatically. Errors that cannot be recovered automatically, such as an authentication failure or a configuration error, stop the task. See [Store and Forward](./02-store-and-forward.md#confirmation-and-failure-handling) for how each case is handled.
+On a delivery timeout or network interruption, taosX-Agent keeps the unconfirmed data and reconnects automatically. Errors that cannot be recovered automatically, such as an authentication failure or a configuration error, stop the task. See [Store and Forward](02-store-and-forward.md#confirmation-and-failure-handling) for how each case is handled.
 
 ## Resource Limits
 
@@ -71,7 +71,7 @@ Agent supports the same `[resource]` configuration as taosX to limit data-plane 
 | `resource.cgroupPath` | No | — | Optional cgroup directory; by default resolved from `/proc/self/cgroup` |
 | `resource.cpuPriority` | No | `0` | Optional Linux nice value from `1` to `19`; ignored with a warning on other platforms |
 
-For full behavior and recommendations, see [Resource Usage Control](../../../08-data-ingest-and-delivery/06-resource-control.md). The Agent does not export `resource_*` metrics and does not provide a local metrics endpoint; use the Agent log to observe `resource ... armed`, pause/resume, and max-pause events. Connector subprocess metrics use the real `taosx_id` of the endpoint they are connected to.
+For full behavior and recommendations, see [Resource Usage Control](../../../08-data-ingest-and-delivery/08-operations/05-tuning-and-resources.md). The Agent does not export `resource_*` metrics and does not provide a local metrics endpoint; use the Agent log to observe `resource ... armed`, pause/resume, and max-pause events. Connector subprocess metrics use the real `taosx_id` of the endpoint they are connected to.
 
 ## Client Port Range
 

@@ -96,6 +96,7 @@ typedef struct SHJoinColInfo {
   bool             vardata;
   bool             isExpr;
   bool             isProjected;  // Keep this key in unmatched build rows.
+  bool             timestampKey;
   int32_t*         offset;
   int32_t          bytes;
   int32_t          bufOffset;
@@ -170,6 +171,7 @@ typedef struct SHJoinTableCtx {
   SHJoinColInfo* keyCols;
   char*          keyBuf;
   size_t         keyBufCap;
+  bool           hasTimestampKeys;
   char*          keyData;
   
   int32_t        valNum;

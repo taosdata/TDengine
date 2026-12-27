@@ -111,6 +111,7 @@ class TestQuantifiedSubQuery6c1:
         Since: v3.4.1.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

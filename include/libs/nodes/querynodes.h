@@ -269,6 +269,7 @@ typedef struct SCorrelatedSubqueryNode {
 } SCorrelatedSubqueryNode;
 
 #define VALUELIST_FLAG_VAL_UNSET      (1 << 0)
+#define VALUELIST_FLAG_TIMESTAMP_KEY  (1 << 1)
 
 
 typedef struct SRemoteListBounds {
@@ -390,6 +391,7 @@ typedef struct SHintNode {
 #define OPERATOR_FLAG_BANG_NE          (1 << 1)  // original source was !=, not <>
 #define OPERATOR_FLAG_XNODE_TEXT_BLOB  (1 << 1)
 #define OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE (1 << 2)
+#define OPERATOR_FLAG_TIMESTAMP_COMPARE (1 << 3)
 
 typedef struct SOperatorNode {
   SExprNode     node;  // QUERY_NODE_OPERATOR
@@ -614,6 +616,7 @@ typedef struct SVirtualTableNode {
   SNodeList*         refTables;
   SArray*            pExtSourceNames;  // SArray<char*> external source names (super table path)
   bool               hasReferenceBinding;
+  bool               sameRefPrecision;  // all source DB precisions verified during stream translation
   bool               hasFilterCond;  // any child column or referenced leaf has a saved external filter
   // TIME_ALIGN: when pAlignCols != NULL the table is the output of TABLE(TIME_ALIGN(...)).
   SArray*            pAlignCols;     // SArray<SAlignOutCol>; method is PREV or NEXT
@@ -1027,6 +1030,7 @@ typedef struct STimeRangeNode {
   SNode*    pStart;
   SNode*    pEnd;
   bool      needCalc;
+  SNodeList* pAlignRangeCols;  // finite PREV rules for the raw source range
 } STimeRangeNode;
 
 typedef struct SExtWinTimeWindow {

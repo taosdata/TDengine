@@ -2068,10 +2068,19 @@ int32_t vectorCompareWithHashParam(SSclCompareCtx *pCtx) {
       continue;
     }
 
-    res = pHParam->pHashFilter
+    if (pHParam->timestampKey) {
+      STimestampKey key = {0};
+      int64_t timestamp = 0;
+      TAOS_MEMCPY(&timestamp, colDataGetData(pCtx->pLeft->columnData, i), sizeof(timestamp));
+      SCL_ERR_RET(makeTimestampKey(timestamp, pCtx->pLeft->columnData->info.precision, &key));
+      bool matched = NULL != taosHashGet(pHParam->pHashFilter, &key, sizeof(key));
+      res = pCtx->optr == OP_TYPE_IN ? matched : !matched;
+    } else {
+      res = pHParam->pHashFilter
               ? compareForTypeWithColAndHash(pCtx->fp, pCtx->optr, pCtx->pLeft->columnData, i, pHParam->pHashFilter,
                                              pHParam->filterValueType, pHParam->filterValueTypeMod)
               : (OP_TYPE_IN == pCtx->optr ? false : true);
+    }
     if (!((pCtx->optr == OP_TYPE_IN && res) || (pCtx->optr == OP_TYPE_NOT_IN && !res))) {
       if (pCtx->pLeftVar != NULL && pHParam->pHashFilterOthers && taosHashGetSize(pHParam->pHashFilterOthers) > 0) {
         res = compareForTypeWithColAndHash(fpVar, pCtx->optr, pCtx->pLeftVar->columnData, i, pHParam->pHashFilterOthers,
@@ -2244,6 +2253,9 @@ int32_t vectorCompareIncludeVarTypes(SSclCompareCtx *pCtx) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t vectorCompareTimestampPrecision(SScalarParam* pLeft, SScalarParam* pRight, SScalarParam* pOut,
+                                               int32_t startIndex, int32_t numOfRows, int32_t optr);
+
 int32_t vectorCompareWithRemoteParam(SSclCompareCtx *pCtx) {
   SRemoteParam *pRemote = &pCtx->pRight->remoteParam;
   int32_t       code = TSDB_CODE_SUCCESS, i = pCtx->startIndex;
@@ -2268,6 +2280,13 @@ int32_t vectorCompareWithRemoteParam(SSclCompareCtx *pCtx) {
     memset(pRes, res, pCtx->pLeft->numOfRows);
     colDataSetNNULL(pCtx->pOut->columnData, pCtx->startIndex, pCtx->pLeft->numOfRows);
     return code;
+  }
+
+  if (pCtx->pOut->hashParam.timestampCompare && GET_PARAM_TYPE(pCtx->pLeft) == TSDB_DATA_TYPE_TIMESTAMP &&
+      GET_PARAM_TYPE(pCtx->pRight) == TSDB_DATA_TYPE_TIMESTAMP &&
+      pCtx->pLeft->columnData->info.precision != pCtx->pRight->columnData->info.precision) {
+    return vectorCompareTimestampPrecision(pCtx->pLeft, pCtx->pRight, pCtx->pOut, pCtx->startIndex,
+                                            pCtx->endIndex - pCtx->startIndex, pCtx->optr);
   }
 
   if (IS_MATHABLE_TYPE(GET_PARAM_TYPE(pCtx->pLeft)) && IS_MATHABLE_TYPE(GET_PARAM_TYPE(pCtx->pRight))) {
@@ -2295,6 +2314,50 @@ int32_t doVectorCompare(SSclCompareCtx *pCtx) {
   return vectorCompareIncludeVarTypes(pCtx);
 }
 
+static int32_t vectorCompareTimestampPrecision(SScalarParam* pLeft, SScalarParam* pRight, SScalarParam* pOut,
+                                               int32_t startIndex, int32_t numOfRows, int32_t optr) {
+  int32_t start = startIndex < 0 ? 0 : startIndex;
+  int32_t end = startIndex < 0 ? TMAX(pLeft->numOfRows, pRight->numOfRows) : start + numOfRows;
+  pOut->numOfRows = startIndex < 0 ? end : pOut->numOfRows;
+  for (int32_t row = start; row < end; ++row) {
+    int32_t leftRow = pLeft->numOfRows == 1 ? 0 : row;
+    int32_t rightRow = pRight->numOfRows == 1 ? 0 : row;
+    if (colDataIsNull_s(pLeft->columnData, leftRow) || colDataIsNull_s(pRight->columnData, rightRow)) {
+      colDataSetNULL(pOut->columnData, row);
+      continue;
+    }
+    int64_t left = 0, right = 0;
+    int32_t comparison = 0;
+    TAOS_MEMCPY(&left, colDataGetData(pLeft->columnData, leftRow), sizeof(left));
+    TAOS_MEMCPY(&right, colDataGetData(pRight->columnData, rightRow), sizeof(right));
+    SCL_ERR_RET(compareTimestampPrecision(left, pLeft->columnData->info.precision, right,
+                                          pRight->columnData->info.precision, &comparison));
+    bool result = false;
+    switch (optr) {
+      case OP_TYPE_GREATER_THAN: result = comparison > 0; break;
+      case OP_TYPE_GREATER_EQUAL: result = comparison >= 0; break;
+      case OP_TYPE_LOWER_THAN: result = comparison < 0; break;
+      case OP_TYPE_LOWER_EQUAL: result = comparison <= 0; break;
+      case OP_TYPE_EQUAL: result = comparison == 0; break;
+      case OP_TYPE_NOT_EQUAL: result = comparison != 0; break;
+      default: return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+    if (pRight->remoteParam.hasRemoteParam && pRight->remoteParam.hasNull) {
+      bool isAny = ((optr == OP_TYPE_GREATER_EQUAL || optr == OP_TYPE_GREATER_THAN) &&
+                    pRight->remoteParam.isMinVal) ||
+                   ((optr == OP_TYPE_LOWER_EQUAL || optr == OP_TYPE_LOWER_THAN) &&
+                    !pRight->remoteParam.isMinVal);
+      if (result != isAny) {
+        colDataSetNULL(pOut->columnData, row);
+        continue;
+      }
+    }
+    colDataSetInt8(pOut->columnData, row, (int8_t*)&result);
+    pOut->numOfQualified += result;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t vectorCompareImpl(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t startIndex,
                           int32_t numOfRows, int32_t optr) {
   SScalarParam   pLeftOut = {0};
@@ -2309,6 +2372,13 @@ int32_t vectorCompareImpl(SScalarParam *pLeft, SScalarParam *pRight, SScalarPara
     pOut->numOfRows = 0;
     pOut->numOfQualified = 0;
     return TSDB_CODE_SUCCESS;
+  }
+
+  if (pOut->hashParam.timestampCompare && !pRight->hashParam.hasHashParam &&
+      !pRight->remoteParam.hasRemoteParam && GET_PARAM_TYPE(pLeft) == TSDB_DATA_TYPE_TIMESTAMP &&
+      GET_PARAM_TYPE(pRight) == TSDB_DATA_TYPE_TIMESTAMP &&
+      pLeft->columnData->info.precision != pRight->columnData->info.precision) {
+    return vectorCompareTimestampPrecision(pLeft, pRight, pOut, startIndex, numOfRows, optr);
   }
 
   ctx.pOut = pOut;

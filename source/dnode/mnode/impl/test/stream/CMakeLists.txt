@@ -19,7 +19,8 @@ add_executable(streamTest "stream.cpp")
 DEP_ext_gtest(streamTest)
 DEP_ext_cppstub(streamTest)
 if(MSVC)
-        target_compile_options(streamTest PRIVATE /std:c++20)
+        # Large Debug test objects exceed the default COFF section limit.
+        target_compile_options(streamTest PRIVATE /std:c++20 /bigobj)
 endif()
 target_link_libraries(
         streamTest

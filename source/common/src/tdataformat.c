@@ -31,7 +31,7 @@ static int32_t (*tColDataAppendValueImpl[8][3])(SColData *pColData, uint8_t *pDa
 static int32_t (*tColDataUpdateValueImpl[8][3])(SColData *pColData, uint8_t *pData, uint32_t nData, bool forward);
 
 static int32_t tRowMergeWithBlobImpl(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlob, SBlobSet *pDstBlobSet,
-                                     int32_t iStart, int32_t iEnd, int8_t flag);
+                                     int32_t iStart, int32_t iEnd, int8_t flag, STdMemArena *pArena);
 
 static int32_t tRowBuildTupleWithBlob2(SArray *aColVal, const SRowBuildScanInfo *sinfo, const STSchema *schema,
                                        SRow **ppRow, SBlobSet *pSrcBlobSet, SBlobSet *pDstBlobSet);
@@ -178,7 +178,12 @@ static int32_t tRowBuildScan(SArray *colVals, const STSchema *schema, SRowBuildS
     return TSDB_CODE_PAR_INVALID_FIRST_COLUMN;
   }
 
-  *sinfo = (SRowBuildScanInfo){.tupleFixedSize = schema->flen, .hasBlob = sinfo->hasBlob, .scanType = sinfo->scanType};
+  // Reinitialise everything the scan computes, but keep the caller's inputs: hasBlob, scanType and
+  // the arena the rows are allocated from.
+  *sinfo = (SRowBuildScanInfo){.tupleFixedSize = schema->flen,
+                               .hasBlob = sinfo->hasBlob,
+                               .scanType = sinfo->scanType,
+                               .pArena = sinfo->pArena};
 
   // loop scan
   for (int32_t i = 1; i < schema->numOfCols; i++) {
@@ -283,10 +288,27 @@ _exit:
   return code;
 }
 
+// One arena per table per batch. The first chunk stays small because a batch may touch many tables
+// with only a few rows each, and every table pays its own first chunk until the batch is sent. A
+// table that needs more grows by doubling, and a single row larger than a chunk gets a chunk of its
+// own size, so a small first chunk costs only a few extra allocations and never a copy. The cap
+// keeps a big batch from doubling into a huge tail chunk.
+#define ROW_ARENA_FIRST_CHUNK (4 * 1024)
+#define ROW_ARENA_MAX_CHUNK   (1024 * 1024)
+
+STdMemArena *tRowArenaCreate(void) { return taosMemArenaCreate(ROW_ARENA_FIRST_CHUNK, ROW_ARENA_MAX_CHUNK); }
+
+static void *tRowAlloc(const SRowBuildScanInfo *sinfo, int32_t size) {
+  if (sinfo->pArena != NULL) {
+    return taosMemArenaAlloc(sinfo->pArena, size);
+  }
+  return taosMemoryCalloc(1, size);
+}
+
 static int32_t tRowBuildTupleRow(SArray *aColVal, const SRowBuildScanInfo *sinfo, const STSchema *schema,
                                  SRow **ppRow) {
   SColVal *colValArray = (SColVal *)TARRAY_DATA(aColVal);
-  *ppRow = (SRow *)taosMemoryCalloc(1, sinfo->tupleRowSize);
+  *ppRow = (SRow *)tRowAlloc(sinfo, sinfo->tupleRowSize);
   if (*ppRow == NULL) {
     return terrno;
   }
@@ -371,7 +393,7 @@ static int32_t tRowBuildTupleWithBlob(SArray *aColVal, const SRowBuildScanInfo *
                                       SRow **ppRow, SBlobSet *pBlobSet) {
   int32_t  code = 0;
   SColVal *colValArray = (SColVal *)TARRAY_DATA(aColVal);
-  *ppRow = (SRow *)taosMemoryCalloc(1, sinfo->tupleRowSize);
+  *ppRow = (SRow *)tRowAlloc(sinfo, sinfo->tupleRowSize);
   if (*ppRow == NULL) {
     return terrno;
   }
@@ -481,7 +503,7 @@ static int32_t tRowBuildTupleWithBlob2(SArray *aColVal, const SRowBuildScanInfo 
                                        SRow **ppRow, SBlobSet *pSrcBlobSet, SBlobSet *pDstBlobSet) {
   int32_t  code = 0;
   SColVal *colValArray = (SColVal *)TARRAY_DATA(aColVal);
-  *ppRow = (SRow *)taosMemoryCalloc(1, sinfo->tupleRowSize);
+  *ppRow = (SRow *)tRowAlloc(sinfo, sinfo->tupleRowSize);
   if (*ppRow == NULL) {
     return terrno;
   }
@@ -600,7 +622,7 @@ static FORCE_INLINE void tRowBuildKVRowSetIndex(uint8_t flag, SKVIdx *indices, u
 static int32_t tRowBuildKVRow(SArray *aColVal, const SRowBuildScanInfo *sinfo, const STSchema *schema, SRow **ppRow) {
   SColVal *colValArray = (SColVal *)TARRAY_DATA(aColVal);
 
-  *ppRow = (SRow *)taosMemoryCalloc(1, sinfo->kvRowSize);
+  *ppRow = (SRow *)tRowAlloc(sinfo, sinfo->kvRowSize);
   if (*ppRow == NULL) {
     return terrno;
   }
@@ -671,7 +693,7 @@ static int32_t tRowBuildKVRowWithBlob(SArray *aColVal, const SRowBuildScanInfo *
                                       SRow **ppRow, SBlobSet *ppBlobSet) {
   SColVal *colValArray = (SColVal *)TARRAY_DATA(aColVal);
 
-  *ppRow = (SRow *)taosMemoryCalloc(1, sinfo->kvRowSize);
+  *ppRow = (SRow *)tRowAlloc(sinfo, sinfo->kvRowSize);
   if (*ppRow == NULL) {
     return terrno;
   }
@@ -773,7 +795,7 @@ static int32_t tRowBuildKVRowWithBlob2(SArray *aColVal, const SRowBuildScanInfo 
                                        SRow **ppRow, SBlobSet *pSrcBlobSet, SBlobSet *pDstBlobSet) {
   SColVal *colValArray = (SColVal *)TARRAY_DATA(aColVal);
 
-  *ppRow = (SRow *)taosMemoryCalloc(1, sinfo->kvRowSize);
+  *ppRow = (SRow *)tRowAlloc(sinfo, sinfo->kvRowSize);
   if (*ppRow == NULL) {
     return terrno;
   }
@@ -1732,7 +1754,8 @@ static SColVal* tRowFindColumnValue(SRowIter *iter, int32_t targetCid) {
   return pColVal;
 }
 
-static int32_t tRowMergeImpl(SArray *aRowP, STSchema *pTSchema, int32_t iStart, int32_t iEnd, ERowMergeStrategy strategy) {
+static int32_t tRowMergeImpl(SArray *aRowP, STSchema *pTSchema, int32_t iStart, int32_t iEnd, ERowMergeStrategy strategy,
+                             STdMemArena *pArena) {
   int32_t code = 0;
 
   int32_t    nRow = iEnd - iStart;
@@ -1795,11 +1818,14 @@ static int32_t tRowMergeImpl(SArray *aRowP, STSchema *pTSchema, int32_t iStart, 
 
   // build
   SRowBuildScanInfo sinfo = {0};
+  sinfo.pArena = pArena;
   code = tRowBuild(aColVal, pTSchema, &pRow, &sinfo);
 
   if (code) goto _exit;
 
-  taosArrayRemoveBatch(aRowP, iStart, nRow, (FDelete)tRowPDestroy);
+  // Only the row itself moves, its blob payload lives in the blob sets. With an arena the row comes
+  // from it, so the replaced duplicates are left to the arena instead of being freed one by one.
+  taosArrayRemoveBatch(aRowP, iStart, nRow, pArena != NULL ? NULL : (FDelete)tRowPDestroy);
   if (taosArrayInsert(aRowP, iStart, &pRow) == NULL) {
     code = terrno;
     goto _exit;
@@ -1813,7 +1839,7 @@ _exit:
     taosMemoryFree(aIter);
   }
   if (aColVal) taosArrayDestroy(aColVal);
-  if (code) tRowDestroy(pRow);
+  if (code && pArena == NULL) tRowDestroy(pRow);
   return code;
 }
 static int32_t tBlobSetTransferTo(SBlobSet *pSrc, SBlobSet *pDst, SColVal *pVal) {
@@ -1914,7 +1940,7 @@ _error:
   return code;
 }
 
-static int32_t tRowMergeAndRebuildBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlob) {
+static int32_t tRowMergeAndRebuildBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlob, STdMemArena *pArena) {
   int32_t code = 0;
   int32_t lino = 0;
 
@@ -1953,7 +1979,7 @@ static int32_t tRowMergeAndRebuildBlob(SArray *aRowP, STSchema *pTSchema, SBlobS
     }
 
     if (iEnd - iStart > 1) {
-      code = tRowMergeWithBlobImpl(aRowP, pTSchema, pBlob, pTempBlobSet, iStart, iEnd, 0);
+      code = tRowMergeWithBlobImpl(aRowP, pTSchema, pBlob, pTempBlobSet, iStart, iEnd, 0, pArena);
       TAOS_CHECK_GOTO(code, &lino, _error);
     } else {
       SColVal colVal = {0};
@@ -1977,7 +2003,7 @@ _error:
 }
 
 static int32_t tRowMergeWithBlobImpl(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlob, SBlobSet *pDstBlob,
-                                     int32_t iStart, int32_t iEnd, int8_t flag) {
+                                     int32_t iStart, int32_t iEnd, int8_t flag, STdMemArena *pArena) {
   int32_t code = 0;
   int32_t    lino = 0;
   int32_t    nRow = iEnd - iStart;
@@ -2035,10 +2061,13 @@ static int32_t tRowMergeWithBlobImpl(SArray *aRowP, STSchema *pTSchema, SBlobSet
   // build
 
   SRowBuildScanInfo sinfo = {.hasBlob = 1};
+  sinfo.pArena = pArena;
   code = tRowBuildWithBlob2(aColVal, pTSchema, &pRow, pBlob, pDstBlob, &sinfo);
   TAOS_CHECK_GOTO(code, &lino, _exit);
 
-  taosArrayRemoveBatch(aRowP, iStart, nRow, (FDelete)tRowPDestroy);
+  // Same ownership rule as tRowMergeImpl: only the row itself is arena memory, the blob payload is
+  // owned by the blob sets, so a replaced row is handed to the arena instead of being freed here.
+  taosArrayRemoveBatch(aRowP, iStart, nRow, pArena != NULL ? NULL : (FDelete)tRowPDestroy);
   if (taosArrayInsert(aRowP, iStart, &pRow) == NULL) {
     code = terrno;
     TAOS_CHECK_GOTO(code, &lino, _exit);
@@ -2052,7 +2081,7 @@ _exit:
     taosMemoryFree(aIter);
   }
   if (aColVal) taosArrayDestroy(aColVal);
-  if (code) tRowDestroy(pRow);
+  if (code && pArena == NULL) tRowDestroy(pRow);
 
   return code;
 }
@@ -2066,7 +2095,7 @@ int32_t tRowSort(SArray *aRowP) {
   return code;
 }
 
-int32_t tRowMerge(SArray *aRowP, STSchema *pTSchema, ERowMergeStrategy strategy) {
+int32_t tRowMerge(SArray *aRowP, STSchema *pTSchema, ERowMergeStrategy strategy, STdMemArena *pArena) {
   int32_t code = 0;
 
   int32_t iStart = 0;
@@ -2088,7 +2117,7 @@ int32_t tRowMerge(SArray *aRowP, STSchema *pTSchema, ERowMergeStrategy strategy)
     }
 
     if (iEnd - iStart > 1) {
-      code = tRowMergeImpl(aRowP, pTSchema, iStart, iEnd, strategy);
+      code = tRowMergeImpl(aRowP, pTSchema, iStart, iEnd, strategy, pArena);
       if (code) return code;
     }
 
@@ -2140,7 +2169,7 @@ int8_t tRowNeedDoMerge(SArray *aRowP) {
   return doMerge;
 }
 
-int32_t tRowMergeWithBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlobSet, int8_t flag) {
+int32_t tRowMergeWithBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlobSet, int8_t flag, STdMemArena *pArena) {
   int32_t code = 0;
 
   int8_t doMerge = tRowNeedDoMerge(aRowP);
@@ -2150,7 +2179,7 @@ int32_t tRowMergeWithBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlobSet,
     code = tRowRebuildBlob(aRowP, pTSchema, pBlobSet);
     TAOS_CHECK_RETURN(code);
 
-    code = tRowMergeAndRebuildBlob(aRowP, pTSchema, pBlobSet);
+    code = tRowMergeAndRebuildBlob(aRowP, pTSchema, pBlobSet, pArena);
   }
   return code;
 }
@@ -7751,12 +7780,38 @@ int32_t tDecompressData(void                *input,       // input
         buffer->data,                                           // helper buffer
         buffer->capacity                                        // extra buffer size
     );
+    // Windows/macOS only write LZ4 as the L2 compressor but still record zlib/zstd/xz in the block
+    // header. Some codecs (fast-lzma2 for xz in particular) can return 0 or a wrong positive length
+    // instead of an error for such a payload. A negative result is retried inside the decompressor;
+    // here recover any non-exact length (0 or wrong positive): originalSize is known and a correct
+    // decode always returns exactly originalSize, so this cannot misfire on correct data.
+    if (info->originalSize > 0 && decompressedSize >= 0 && decompressedSize != info->originalSize &&
+        (l2 == L2_ZLIB || l2 == L2_ZSTD || l2 == L2_XZ)) {
+      uint32_t lz4CmprAlg = 0;
+      // Decompression ignores the L2 level, but keep it in a legal LZ4 range instead of the recorded
+      // algorithm's level (e.g. xz's 6/9), which would be out of range for LZ4 (1/2/3).
+      SET_COMPRESS(l1, L2_LZ4, L2_LVL_MEDIUM, lz4CmprAlg);
+      // The first attempt may have left partial garbage in `output`; clear it so a successful LZ4
+      // retry is accepted only on its own complete write, never mixed with stale bytes.
+      // Safe because tDecompressData guarantees outputSize >= info->originalSize on entry.
+      memset(output, 0, info->originalSize);
+      int32_t lz4Size = tDataCompress[info->dataType].decompFunc(
+          input, info->compressedSize, info->originalSize / tDataTypes[info->dataType].bytes, output, outputSize,
+          lz4CmprAlg, buffer->data, buffer->capacity);
+      if (lz4Size == info->originalSize) {
+        uTrace("decompress with recorded algorithm returned %d != %d, recovered with lz4", decompressedSize,
+               info->originalSize);
+        decompressedSize = lz4Size;
+      }
+    }
+
     if (decompressedSize < 0) {
       tBufferDestroy(&local);
       return TSDB_CODE_COMPRESS_ERROR;
     }
 
     if (!(decompressedSize == info->originalSize)) {
+      tBufferDestroy(&local);
       return TSDB_CODE_COMPRESS_ERROR;
     }
     tBufferDestroy(&local);

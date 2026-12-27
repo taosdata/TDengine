@@ -5950,7 +5950,7 @@ static int32_t mndRetrievePrivileges(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
     if (numOfRows + numOfReadDbs + numOfWriteDbs + numOfTopics + numOfReadTbs + numOfWriteTbs + numOfAlterTbs +
             numOfReadViews + numOfWriteViews + numOfAlterViews >=
         rows) {
-      mInfo(
+      mDebug(
           "will restore. current num of rows: %d, read dbs %d, write dbs %d, topics %d, read tables %d, write tables "
           "%d, alter tables %d, select views %d, write views %d, alter views %d",
           numOfRows, numOfReadDbs, numOfWriteDbs, numOfTopics, numOfReadTbs, numOfWriteTbs, numOfAlterTbs,
@@ -6168,6 +6168,9 @@ _exit:
 }
 #endif
 
+// Position of `condition` in the privilege schemas (shared by user and role privileges).
+#define MND_PRIV_CONDITION_COL_IDX 5
+
 int32_t mndShowTablePrivileges(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows, void *pObj,
                                const char *principalName, SHashObj *privTbs, EPrivType privType, char *pBuf,
                                int32_t bufSize, int32_t *pNumOfRows) {
@@ -6180,6 +6183,7 @@ int32_t mndShowTablePrivileges(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   char       *sql = NULL;
   char        roleName[TSDB_ROLE_LEN + VARSTR_HEADER_SIZE] = {0};
   const char *privName = privInfoGetName(privType);
+  bool        needCondition = mndShowColRequested(pShow, MND_PRIV_CONDITION_COL_IDX);
 
   STR_WITH_MAXSIZE_TO_VARSTR(roleName, principalName, pShow->pMeta->pSchemas[cols].bytes);
 
@@ -6224,26 +6228,30 @@ int32_t mndShowTablePrivileges(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
         STR_WITH_MAXSIZE_TO_VARSTR(pBuf, tblName, pShow->pMeta->pSchemas[cols].bytes);
         COL_DATA_SET_VAL_GOTO((const char *)pBuf, false, pObj, pShow->pIter, _exit);
       }
-      // condition
+      // condition: skipped unless projected (avoids per-row AST deserialization/formatting).
       if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
-        SNode  *pAst = NULL;
-        int32_t sqlLen = 0;
-        qBuf = POINTER_SHIFT(pBuf, VARSTR_HEADER_SIZE);
-        if (tbPolicy->condLen > 0) {
-          if (nodesStringToNode(tbPolicy->cond, &pAst) == 0) {
-            if (nodesNodeToSQLFormat(pAst, qBuf, qBufSize, &sqlLen, true) != 0) {
+        if (!needCondition) {
+          colDataSetNULL(pColInfo, numOfRows);
+        } else {
+          SNode  *pAst = NULL;
+          int32_t sqlLen = 0;
+          qBuf = POINTER_SHIFT(pBuf, VARSTR_HEADER_SIZE);
+          if (tbPolicy->condLen > 0) {
+            if (nodesStringToNode(tbPolicy->cond, &pAst) == 0) {
+              if (nodesNodeToSQLFormat(pAst, qBuf, qBufSize, &sqlLen, true) != 0) {
+                sqlLen = tsnprintf(qBuf, qBufSize, "error");
+              }
+              nodesDestroyNode(pAst);
+            }
+            if (sqlLen == 0) {
               sqlLen = tsnprintf(qBuf, qBufSize, "error");
             }
-            nodesDestroyNode(pAst);
+          } else {
+            sqlLen = tsnprintf(qBuf, qBufSize, "");
           }
-          if (sqlLen == 0) {
-            sqlLen = tsnprintf(qBuf, qBufSize, "error");
-          }
-        } else {
-          sqlLen = tsnprintf(qBuf, qBufSize, "");
+          varDataSetLen(pBuf, sqlLen);
+          COL_DATA_SET_VAL_GOTO((const char *)pBuf, false, pObj, pShow->pIter, _exit);
         }
-        varDataSetLen(pBuf, sqlLen);
-        COL_DATA_SET_VAL_GOTO((const char *)pBuf, false, pObj, pShow->pIter, _exit);
       }
       // notes
       if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {

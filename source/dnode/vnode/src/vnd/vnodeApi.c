@@ -109,6 +109,9 @@ void initMetadataAPI(SStoreMeta* pMeta) {
   pMeta->getVnodePrecision = vnodeGetTsdbPrecision;
   pMeta->getNumOfChildTables = metaGetStbStats;
   pMeta->getVtableGen = metaGetVtableGenFromVnode;
+  pMeta->getVtableSuidGen = metaGetVtableSuidGenFromVnode;
+  pMeta->getRegisteredVtableSuidGen = metaGetRegisteredVtableSuidGenFromVnode;
+  pMeta->getVtableGenForAll = metaGetVtableGenForAllFromVnode;
 
   pMeta->getChildTableList = vnodeGetCtbIdList;
 
@@ -146,6 +149,7 @@ void initMetadataAPI(SStoreMeta* pMeta) {
   pMeta->ctbCursorNext = metaCtbCursorNext;
   pMeta->getDBSize = vnodeGetDBSize;
   pMeta->getLastCacheStats = vnodeGetLastCacheStats;
+  pMeta->getLastCacheStatsBasic = vnodeGetLastCacheStatsBasic;
 
   pMeta->metaGetCachedRefDbs = metaGetCachedRefDbs;
   pMeta->metaPutRefDbsToCache = metaPutRefDbsToCache;
@@ -201,6 +205,7 @@ void initMetaFilterAPI(SMetaDataFilterAPI* pFilter) {
   pFilter->metaFilterTableIds = metaFilterTableIds;
   pFilter->metaFilterTableName = metaFilterTableName;
   pFilter->metaFilterTtl = metaFilterTtl;
+  pFilter->metaJsonIndexSearch = metaJsonIndexSearch;
 }
 
 void initCacheFn(SStoreCacheReader* pCache) {

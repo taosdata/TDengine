@@ -925,6 +925,14 @@ static int32_t mndRetrieveSma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
   }
 
   SSmaAndTagIter *pIter = pShow->pIter;
+  if (pIter->smaDone) {
+    // The SMA segment was fully consumed on an earlier page. Do not restart the
+    // iteration from NULL, otherwise its rows would be emitted again on every
+    // page while the tag-index segment is still being paged.
+    mndReleaseDb(pMnode, pDb);
+    return 0;
+  }
+
   while (numOfRows < rows) {
     pIter->pSmaIter = sdbFetch(pSdb, SDB_SMA, pIter->pSmaIter, (void **)&pSma);
     if (pIter->pSmaIter == NULL) break;
@@ -991,12 +999,20 @@ static int32_t mndRetrieveSma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
     sdbRelease(pSdb, pSma);
     if (TSDB_CODE_SUCCESS != code) {
       sdbCancelFetch(pMnode->pSdb, pIter->pSmaIter);
-      numOfRows = -1;
+      pIter->pSmaIter = NULL;
+      pIter->smaDone = true;
       break;
     }
   }
 
   mndReleaseDb(pMnode, pDb);
+  if (code != TSDB_CODE_SUCCESS) {
+    mError("failed to retrieve sma index at line:%d since %s", __LINE__, tstrerror(code));
+    return code;
+  }
+  if (pIter->pSmaIter == NULL) {
+    pIter->smaDone = true;
+  }
   pShow->numOfRows += numOfRows;
   return numOfRows;
 }
@@ -1019,8 +1035,15 @@ static int32_t mndRetrieveIdx(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
     return terrno;
   }
   int32_t read = mndRetrieveSma(pReq, pShow, pBlock, rows);
+  if (read < 0) {
+    return read;
+  }
   if (read < rows) {
-    read += mndRetrieveTagIdx(pReq, pShow, pBlock, rows - read);
+    int32_t tagRead = mndRetrieveTagIdx(pReq, pShow, pBlock, rows - read);
+    if (tagRead < 0) {
+      return tagRead;
+    }
+    read += tagRead;
   }
   // no more to read
   if (read < rows) {
@@ -1214,6 +1237,7 @@ static int32_t mndProcessCreateTSMAReq(SRpcMsg *pReq) {
   SDbObj        *pDb = NULL;
   SStbObj       *pStb = NULL;
   SSmaObj       *pSma = NULL;
+  SIdxObj       *pIdx = NULL;
   SSmaObj       *pBaseTsma = NULL;
   SStreamObj    *pStream = NULL;
   SUserObj      *pOperUser = NULL;
@@ -1248,6 +1272,13 @@ static int32_t mndProcessCreateTSMAReq(SRpcMsg *pReq) {
   code = mndTSMAGenerateOutputName(createReq.name, streamName, streamTargetStbFullName);
   if (TSDB_CODE_SUCCESS != code) {
     mInfo("tsma:%s, failed to generate name", createReq.name);
+    goto _OVER;
+  }
+
+  pIdx = sdbAcquire(pMnode->pSdb, SDB_IDX, createReq.name);
+  if (pIdx) {
+    mError("tsma:%s, failed to create since tag index with the same name already exists", createReq.name);
+    code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
     goto _OVER;
   }
 
@@ -1336,6 +1367,7 @@ _OVER:
 
   if (pStb) mndReleaseStb(pMnode, pStb);
   if (pBaseTsma) mndReleaseSma(pMnode, pBaseTsma);
+  if (pIdx) mndReleaseIdx(pMnode, pIdx);
   mndReleaseSma(pMnode, pSma);
   mndReleaseStream(pMnode, pStream);
   mndReleaseDb(pMnode, pDb);
@@ -1501,6 +1533,10 @@ _OVER:
   TAOS_RETURN(code);
 }
 
+// Positions of the expensive columns in tsmaSchema.
+#define MND_TSMA_CREATE_SQL_COL_IDX 8
+#define MND_TSMA_FUNC_LIST_COL_IDX  9
+
 static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SDbObj          *pDb = NULL;
   int32_t          numOfRows = 0;
@@ -1513,6 +1549,11 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   bool             showAll = false;
   int64_t          dbUid = 0;
   SColumnInfoData *pColInfo;
+  bool             needCreateSql = mndShowColRequested(pShow, MND_TSMA_CREATE_SQL_COL_IDX);
+  bool             needFuncList = mndShowColRequested(pShow, MND_TSMA_FUNC_LIST_COL_IDX);
+  // Source db is only needed for the time precision. Cache dbUid -> precision
+  // for the lifetime of this page instead of acquiring the db once per row.
+  SHashObj *pPagePrec = NULL;
 
   if (pShow->pIter == NULL) {
     pShow->pIter = taosMemoryCalloc(1, sizeof(SSmaAndTagIter));
@@ -1542,12 +1583,38 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   while (numOfRows < rows) {
     pIter->pSmaIter = sdbFetch(pMnode->pSdb, SDB_SMA, pIter->pSmaIter, (void **)&pSma);
     if (pIter->pSmaIter == NULL) break;
-    SDbObj *pSrcDb = mndAcquireDb(pMnode, pSma->db);
 
-    if ((pDb && pSma->dbUid != pDb->uid) || !pSrcDb) {
+    // Apply the db-name filter before acquiring the db object.
+    if (pDb && pSma->dbUid != pDb->uid) {
       sdbRelease(pMnode->pSdb, pSma);
-      if (pSrcDb) mndReleaseDb(pMnode, pSrcDb);
       continue;
+    }
+
+    int8_t  precision = 0;
+    int8_t *pCachedPrec = pPagePrec != NULL
+                              ? (int8_t *)taosHashGet(pPagePrec, &pSma->dbUid, sizeof(pSma->dbUid))
+                              : NULL;
+    if (pCachedPrec != NULL) {
+      precision = *pCachedPrec;
+    } else {
+      SDbObj *pSrcDb = mndAcquireDb(pMnode, pSma->db);
+      if (pSrcDb == NULL) {
+        sdbRelease(pMnode->pSdb, pSma);
+        continue;
+      }
+      precision = pSrcDb->cfg.precision;
+      mndReleaseDb(pMnode, pSrcDb);
+      if (pPagePrec == NULL) {
+        pPagePrec = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+      }
+      if (pPagePrec != NULL) {
+        // Page-local precision cache: a failed insert only costs a repeat db
+        // acquire for the following rows of this page.
+        int32_t cacheCode = taosHashPut(pPagePrec, &pSma->dbUid, sizeof(pSma->dbUid), &precision, sizeof(precision));
+        if (cacheCode != 0) {
+          mDebug("failed to cache precision for dbUid:%" PRIu64 " since %s", pSma->dbUid, tstrerror(cacheCode));
+        }
+      }
     }
 
     int32_t cols = 0;
@@ -1557,7 +1624,6 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
 
     if (TSDB_CODE_SUCCESS != code) {
       sdbRelease(pSdb, pSma);
-      if (pSrcDb) mndReleaseDb(pMnode, pSrcDb);
       break;
     }
 
@@ -1566,7 +1632,6 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
       if (mndCheckObjPrivilegeRecF(pMnode, pUser, PRIV_CM_SHOW, PRIV_OBJ_TSMA, pSma->ownerId, objFName,
                                    objLevel == 0 ? NULL : n.tname)) {  // 1.db1.tsma1
         sdbRelease(pSdb, pSma);
-        if (pSrcDb) mndReleaseDb(pMnode, pSrcDb);
         continue;
       }
     }
@@ -1628,7 +1693,7 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
     if (TSDB_CODE_SUCCESS == code) {
       if (!IS_CALENDAR_TIME_DURATION(pSma->intervalUnit)) {
         len = snprintf(interval + VARSTR_HEADER_SIZE, 64, "%" PRId64 "%c", pSma->interval,
-                       getPrecisionUnit(pSrcDb->cfg.precision));
+                       getPrecisionUnit(precision));
       } else {
         len = snprintf(interval + VARSTR_HEADER_SIZE, 64, "%" PRId64 "%c", pSma->interval, pSma->intervalUnit);
       }
@@ -1637,57 +1702,77 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
       code = colDataSetVal(pColInfo, numOfRows, interval, false);
     }
 
-    char buf[TSDB_MAX_SAVED_SQL_LEN + VARSTR_HEADER_SIZE] = {0};
     if (TSDB_CODE_SUCCESS == code) {
-      // create sql
+      // create sql: size the buffer by the actual statement instead of a fixed 2MB scratch.
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      len = snprintf(buf + VARSTR_HEADER_SIZE, TSDB_MAX_SAVED_SQL_LEN, "%s", pSma->sql);
-      varDataSetLen(buf, TMIN(len, TSDB_MAX_SAVED_SQL_LEN));
-      code = colDataSetVal(pColInfo, numOfRows, buf, false);
+      if (needCreateSql) {
+        const char *sqlText = pSma->sql != NULL ? pSma->sql : "";
+        int32_t     cap = (int32_t)TMIN(strlen(sqlText), (size_t)(TSDB_MAX_SAVED_SQL_LEN - 1));
+        char       *sqlBuf = taosMemoryMalloc(cap + 1 + VARSTR_HEADER_SIZE);
+        if (sqlBuf == NULL) {
+          code = terrno;
+        } else {
+          len = snprintf(sqlBuf + VARSTR_HEADER_SIZE, cap + 1, "%s", sqlText);
+          varDataSetLen(sqlBuf, TMIN(len, TSDB_MAX_SAVED_SQL_LEN));
+          code = colDataSetVal(pColInfo, numOfRows, sqlBuf, false);
+          taosMemoryFree(sqlBuf);
+        }
+      } else {
+        colDataSetNULL(pColInfo, numOfRows);
+      }
     }
 
     // func list
-    len = 0;
-    SNode *pNode = NULL, *pFunc = NULL;
     if (TSDB_CODE_SUCCESS == code) {
-      code = nodesStringToNode(pSma->ast, &pNode);
-    }
-    if (TSDB_CODE_SUCCESS == code) {
-      char *start = buf + VARSTR_HEADER_SIZE;
-      // @fix(item164): only walk the projection list if the persisted AST is actually a
-      // SELECT statement. A legacy/corrupt AST with a non-SELECT root node would otherwise
-      // read pProjectionList at a wrong offset and crash the mnode.
-      if (nodeType(pNode) == QUERY_NODE_SELECT_STMT && ((SSelectStmt *)pNode)->pProjectionList != NULL) {
-        FOREACH(pFunc, ((SSelectStmt *)pNode)->pProjectionList) {
-          // @fix(item164): use the same predicate as the creation-time validator
-          // (mndIsValidTsmaFuncNode) so the two stay in sync.
-          if (!mndIsValidTsmaFuncNode(pFunc)) continue;
-          SFunctionNode *pFuncNode = (SFunctionNode *)pFunc;
-          len += snprintf(start, TSDB_MAX_SAVED_SQL_LEN - len, "%s%s", start != buf + VARSTR_HEADER_SIZE ? "," : "",
-                          ((SExprNode *)pFunc)->userAlias);
-          if (len >= TSDB_MAX_SAVED_SQL_LEN) {
-            len = TSDB_MAX_SAVED_SQL_LEN;
-            break;
+      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+      if (needFuncList) {
+        int32_t funcLen = 0;
+        SNode  *pNode = NULL, *pFunc = NULL;
+        char   *funcBuf = taosMemoryMalloc(TSDB_MAX_SAVED_SQL_LEN + VARSTR_HEADER_SIZE);
+        if (funcBuf == NULL) {
+          code = terrno;
+        } else {
+          code = nodesStringToNode(pSma->ast, &pNode);
+          if (TSDB_CODE_SUCCESS == code) {
+            char *start = funcBuf + VARSTR_HEADER_SIZE;
+            // @fix(item164): only walk the projection list if the persisted AST is actually a
+            // SELECT statement. A legacy/corrupt AST with a non-SELECT root node would otherwise
+            // read pProjectionList at a wrong offset and crash the mnode.
+            if (nodeType(pNode) == QUERY_NODE_SELECT_STMT && ((SSelectStmt *)pNode)->pProjectionList != NULL) {
+              FOREACH(pFunc, ((SSelectStmt *)pNode)->pProjectionList) {
+                // @fix(item164): use the same predicate as the creation-time validator
+                // (mndIsValidTsmaFuncNode) so the two stay in sync.
+                if (!mndIsValidTsmaFuncNode(pFunc)) continue;
+                funcLen += snprintf(start, TSDB_MAX_SAVED_SQL_LEN - funcLen, "%s%s",
+                                    start != funcBuf + VARSTR_HEADER_SIZE ? "," : "",
+                                    ((SExprNode *)pFunc)->userAlias);
+                if (funcLen >= TSDB_MAX_SAVED_SQL_LEN) {
+                  funcLen = TSDB_MAX_SAVED_SQL_LEN;
+                  break;
+                }
+                start = funcBuf + VARSTR_HEADER_SIZE + funcLen;
+              }
+            } else {
+              mWarn("tsma: SHOW TSMAS encountered an invalid (non-SELECT) AST, skip func list for safety");
+            }
+            nodesDestroyNode(pNode);
           }
-          start = buf + VARSTR_HEADER_SIZE + len;
+          if (TSDB_CODE_SUCCESS == code) {
+            varDataSetLen(funcBuf, funcLen);
+            code = colDataSetVal(pColInfo, numOfRows, funcBuf, false);
+          }
+          taosMemoryFree(funcBuf);
         }
       } else {
-        mWarn("tsma: SHOW TSMAS encountered an invalid (non-SELECT) AST, skip func list for safety");
+        colDataSetNULL(pColInfo, numOfRows);
       }
-      nodesDestroyNode(pNode);
-    }
-
-    if (TSDB_CODE_SUCCESS == code) {
-      varDataSetLen(buf, len);
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      code = colDataSetVal(pColInfo, numOfRows, buf, false);
     }
 
     numOfRows++;
     mndReleaseSma(pMnode, pSma);
-    mndReleaseDb(pMnode, pSrcDb);
     if (TSDB_CODE_SUCCESS != code) {
       sdbCancelFetch(pMnode->pSdb, pIter->pSmaIter);
+      pIter->pSmaIter = NULL;
       numOfRows = code;
       break;
     }
@@ -1696,6 +1781,7 @@ _exit:
   if (code != 0) {
     numOfRows = code;
   }
+  if (pPagePrec != NULL) taosHashCleanup(pPagePrec);
   mndReleaseDb(pMnode, pDb);
   mndReleaseUser(pMnode, pUser);
   pShow->numOfRows += numOfRows;

@@ -41,6 +41,7 @@ class TestCase:
         cls.startPort = 6030
         cls.portStep = 100
         cls.dnodeOfLeader = 0
+        cls.session_timeout_ms = 45_000
 
     def checkDnodesStatusAndCreateMnode(self,dnodeNumbers):
         count=0
@@ -208,7 +209,10 @@ class TestCase:
         topicList    = topicNameList[0]
         ifcheckdata  = 1
         ifManualCommit = 1
-        keyList      = 'group.id:cgrp1, enable.auto.commit:false, auto.commit.interval.ms:6000, auto.offset.reset:earliest'
+        keyList = (
+            'group.id:cgrp1, enable.auto.commit:false, auto.commit.interval.ms:6000, '
+            f'auto.offset.reset:earliest, session.timeout.ms:{self.session_timeout_ms}'
+        )
         tmqCom.insertConsumerInfo(consumerId, expectrowcnt,topicList,keyList,ifcheckdata,ifManualCommit)
 
         tdLog.info("start consume processor")
@@ -251,11 +255,35 @@ class TestCase:
         if expectRowsList[0] == resultList[0]:
             tmqCom.checkFileContent(consumerId, queryString)
 
-        time.sleep(10)
-        for i in range(len(topicNameList)):
-            tdSql.query("drop topic %s"%topicNameList[i])
+        for topic in topicNameList:
+            self.drop_topic_after_consumer_cleanup(topic)
 
         tdLog.printNoPrefix("======== test case 1 end ...... ")
+
+    def drop_topic_after_consumer_cleanup(self, topic):
+        # Allow the session to expire and mnode to apply the rebalance.
+        timeout = self.session_timeout_ms / 1000 + 15
+        deadline = time.monotonic() + timeout
+        last_error = None
+        tdLog.debug(f"Dropping topic {topic} with a {timeout:g}s cleanup budget")
+        while True:
+            try:
+                tdSql.query(f"drop topic {topic}", queryTimes=1)
+                return
+            except taos.error.ProgrammingError as exc:
+                if exc.errno & 0xFFFF != 0x03EB:
+                    raise
+                last_error = exc
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            tdLog.debug(f"Topic {topic} is still subscribed, cleanup budget left: {remaining:.1f}s")
+            time.sleep(min(1, remaining))
+            if time.monotonic() >= deadline:
+                break
+
+        raise TimeoutError(f"Topic {topic} is still subscribed after {timeout:g}s") from last_error
 
     def test_tmq3mnodesSwitch(self):
         """Cluster: mnode switch

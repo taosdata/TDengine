@@ -18,6 +18,14 @@
 #define _DEFAULT_SOURCE
 #include "mndDnode.h"
 #include <stdio.h>
+
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+#if defined(WINDOWS)
+#include <WS2tcpip.h>
+#else
+#include <netdb.h>
+#endif
+#endif
 #include "audit.h"
 #include "mndBnode.h"
 #include "mndCluster.h"
@@ -34,7 +42,9 @@
 #include "mndUser.h"
 #include "mndVgroup.h"
 #include "taos_monitor.h"
+#include "tsimplehash.h"
 #include "tconfig.h"
+#include "tencrypt.h"
 #include "tjson.h"
 #include "tmisce.h"
 #include "tunit.h"
@@ -522,9 +532,13 @@ int32_t mndGetDbSize(SMnode *pMnode) {
   return sdbGetSize(pSdb, SDB_DB);
 }
 
-bool mndIsDnodeOnline(SDnodeObj *pDnode, int64_t curMs) {
+bool mndIsDnodeOnlineReadOnly(const SDnodeObj *pDnode, int64_t curMs) {
   int64_t interval = TABS(pDnode->lastAccessTime - curMs);
-  if (interval > (int64_t)tsStatusTimeoutMs) {
+  return interval <= (int64_t)tsStatusTimeoutMs;
+}
+
+bool mndIsDnodeOnline(SDnodeObj *pDnode, int64_t curMs) {
+  if (!mndIsDnodeOnlineReadOnly(pDnode, curMs)) {
     if (pDnode->rebootTime > 0 && pDnode->offlineReason == DND_REASON_ONLINE) {
       pDnode->offlineReason = DND_REASON_STATUS_MSG_TIMEOUT;
     }
@@ -895,7 +909,7 @@ static bool mndUpdateVnodeState(int32_t vgId, SVnodeGid *pGid, SVnodeLoad *pVloa
   // Instead, mndApplySnapProgress matches each progress entry by its destDnodeId to the "target
   // follower's gid", fixing the bug where progress was misaligned onto the leader column.
   if (pVload->snapSeq > 0 && pVload->snapSeq < SYNC_SNAPSHOT_SEQ_END || pVload->syncState == TAOS_SYNC_STATE_LEARNER) {
-    mInfo("vgId:%d, update vnode state:%s from dnode:%d, syncAppliedIndex:%" PRId64 " , syncCommitIndex:%" PRId64
+    mDebug("vgId:%d, update vnode state:%s from dnode:%d, syncAppliedIndex:%" PRId64 " , syncCommitIndex:%" PRId64
           " , syncTotalIndex:%" PRId64 " ,learnerProgress:%d, snapSeq:%d",
           vgId, syncStr(pVload->syncState), pGid->dnodeId, pVload->syncAppliedIndex, pVload->syncCommitIndex,
           pVload->syncTotalIndex, pVload->learnerProgress, pVload->snapSeq);
@@ -2300,44 +2314,54 @@ static int32_t mndRetrieveConfigs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
   int32_t cols = 0;
   int32_t code = 0;
   int32_t lino = 0;
+  bool    needValue = mndShowColRequested(pShow, 1);
+
+#define SET_CFG_VAL(fmt, ...)                                                          \
+  do {                                                                                 \
+    if (needValue) {                                                                   \
+      (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, fmt, __VA_ARGS__);     \
+    }                                                                                  \
+  } while (0)
 
   cfgOpts[totalRows] = "statusIntervalMs";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsStatusIntervalMs);
+  SET_CFG_VAL("%d", tsStatusIntervalMs);
   totalRows++;
 
   cfgOpts[totalRows] = "timezone";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", tsTimezoneStr);
+  SET_CFG_VAL("%s", tsTimezoneStr);
   totalRows++;
 
   cfgOpts[totalRows] = "locale";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", tsLocale);
+  SET_CFG_VAL("%s", tsLocale);
   totalRows++;
 
   cfgOpts[totalRows] = "charset";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", tsCharset);
+  SET_CFG_VAL("%s", tsCharset);
   totalRows++;
 
   cfgOpts[totalRows] = "monitor";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsEnableMonitor);
+  SET_CFG_VAL("%d", tsEnableMonitor);
   totalRows++;
 
   cfgOpts[totalRows] = "monitorInterval";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsMonitorInterval);
+  SET_CFG_VAL("%d", tsMonitorInterval);
   totalRows++;
 
   cfgOpts[totalRows] = "slowLogThreshold";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsSlowLogThreshold);
+  SET_CFG_VAL("%d", tsSlowLogThreshold);
   totalRows++;
 
   cfgOpts[totalRows] = "slowLogMaxLen";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsSlowLogMaxLen);
+  SET_CFG_VAL("%d", tsSlowLogMaxLen);
   totalRows++;
 
   char scopeStr[64] = {0};
   getSlowLogScopeString(tsSlowLogScope, scopeStr);
   cfgOpts[totalRows] = "slowLogScope";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", scopeStr);
+  SET_CFG_VAL("%s", scopeStr);
   totalRows++;
+
+#undef SET_CFG_VAL
 
   char buf[TSDB_CONFIG_OPTION_LEN + VARSTR_HEADER_SIZE] = {0};
   char bufVal[TSDB_CONFIG_VALUE_LEN + VARSTR_HEADER_SIZE] = {0};
@@ -2349,9 +2373,12 @@ static int32_t mndRetrieveConfigs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)buf, false), &lino, _OVER);
 
-    STR_WITH_MAXSIZE_TO_VARSTR(bufVal, cfgVals[i], TSDB_CONFIG_VALUE_LEN);
+    if (needValue) {
+      STR_WITH_MAXSIZE_TO_VARSTR(bufVal, cfgVals[i], TSDB_CONFIG_VALUE_LEN);
+    }
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)bufVal, false), &lino, _OVER);
+    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, needValue ? (const char *)bufVal : NULL, !needValue), &lino,
+                    _OVER);
 
     numOfRows++;
   }
@@ -2364,6 +2391,57 @@ _OVER:
 
 static void mndCancelGetNextConfig(SMnode *pMnode, void *pIter) {}
 
+// Position of `vnodes` in dnodesSchema.
+#define MND_DNODE_VNODES_COL_IDX 2
+
+static bool mndSumDnodeVnodesFp(SMnode *pMnode, void *pObj, void *p1, void *p2, void *p3) {
+  SVgObj    *pVgroup = pObj;
+  SSHashObj *pMap = p1;
+  int32_t   *pCode = p2;
+
+  for (int32_t v = 0; v < pVgroup->replica; ++v) {
+    int32_t  dnodeId = pVgroup->vnodeGid[v].dnodeId;
+    int32_t *pNum = tSimpleHashGet(pMap, &dnodeId, sizeof(dnodeId));
+    if (pNum != NULL) {
+      (*pNum)++;
+      continue;
+    }
+    int32_t one = 1;
+    int32_t code = tSimpleHashPut(pMap, &dnodeId, sizeof(dnodeId), &one, sizeof(one));
+    if (code != 0) {
+      *pCode = code;
+      return false;
+    }
+  }
+  return true;
+}
+
+// Builds dnodeId -> vnode count once per page so that mndGetVnodesNum() does
+// not walk the whole SDB_VGROUP table for every dnode row.
+static int32_t mndBuildDnodeVnodesHash(SMnode *pMnode, SSHashObj **ppMap) {
+  SSHashObj *pMap =
+      tSimpleHashInit(sdbGetSize(pMnode->pSdb, SDB_DNODE), taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  if (pMap == NULL) {
+    TAOS_RETURN(terrno);
+  }
+
+  int32_t code = 0;
+  sdbTraverse(pMnode->pSdb, SDB_VGROUP, mndSumDnodeVnodesFp, pMap, &code, NULL);
+  if (code != 0) {
+    tSimpleHashCleanup(pMap);
+    TAOS_RETURN(code);
+  }
+
+  *ppMap = pMap;
+  TAOS_RETURN(code);
+}
+
+// The dnodeId -> vnode count map lives in pShow->pShowCache so it is built once and reused
+// across pages instead of being rebuilt for every page.
+static void mndFreeDnodeShowCache(void *p) {
+  tSimpleHashCleanup((SSHashObj *)p);
+}
+
 static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode    *pMnode = pReq->info.node;
   SSdb      *pSdb = pMnode->pSdb;
@@ -2375,6 +2453,20 @@ static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   char       buf[TSDB_EP_LEN + VARSTR_HEADER_SIZE];
   int32_t    code = 0;
   int32_t    lino = 0;
+  bool       needVnodes = mndShowColRequested(pShow, MND_DNODE_VNODES_COL_IDX);
+  SSHashObj *pVnodes = (SSHashObj *)pShow->pShowCache;
+  bool       vnodesCached = (pVnodes != NULL);
+
+  if (needVnodes && pVnodes == NULL) {
+    code = mndBuildDnodeVnodesHash(pMnode, &pVnodes);
+    if (code != 0) {
+      mError("failed to build dnode vnodes hash since %s", tstrerror(code));
+      return code;
+    }
+    pShow->pShowCache = pVnodes;
+    pShow->freeShowCache = mndFreeDnodeShowCache;
+    vnodesCached = true;
+  }
 
   while (numOfRows < rows) {
     pShow->pIter = sdbFetchAll(pSdb, SDB_DNODE, pShow->pIter, (void **)&pDnode, &objStatus, true);
@@ -2392,8 +2484,13 @@ static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
     RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, buf, false), pDnode, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    int16_t id = mndGetVnodesNum(pMnode, pDnode->id);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&id, false), pDnode, &lino, _OVER);
+    if (needVnodes) {
+      int32_t *pNum = tSimpleHashGet(pVnodes, &pDnode->id, sizeof(pDnode->id));
+      int16_t  id = pNum != NULL ? (int16_t)(*pNum) : 0;
+      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&id, false), pDnode, &lino, _OVER);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pDnode->numOfSupportVnodes, false), pDnode,
@@ -2441,7 +2538,12 @@ static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   }
 
 _OVER:
-  if (code != 0) mError("failed to retrieve dnodes at line:%d since %s", lino, tstrerror(code));
+  if (code != 0) {
+    mError("failed to retrieve dnodes at line:%d since %s", lino, tstrerror(code));
+    if (!vnodesCached) tSimpleHashCleanup(pVnodes);
+    return code;  // negative: propagate instead of silently truncating the page
+  }
+  if (!vnodesCached) tSimpleHashCleanup(pVnodes);
 
   pShow->numOfRows += numOfRows;
   return numOfRows;
@@ -2495,6 +2597,204 @@ _error:
   return fqdns;
 }
 
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+#define MND_KEY_SYNC_ADDR_MAX       8
+#define MND_KEY_SYNC_DNS_TTL_MS     60000
+#define MND_KEY_SYNC_DNS_RETRY_MS   5000
+#define MND_KEY_SYNC_DNS_MIN_GAP_MS 1000
+#define MND_KEY_SYNC_DNS_CACHE_MAX  64
+
+typedef struct {
+  int32_t dnodeId;
+  char    fqdn[TSDB_FQDN_LEN];
+  int64_t expireAtMs;
+  int32_t num;
+  SIpAddr addrs[MND_KEY_SYNC_ADDR_MAX];
+} SMndKeySyncDnsEntry;
+
+// Resolution cache for the key-sync source check below. mndProcessKeySyncReq runs only on the single
+// mnode write worker (mmHandle.c enqueues TDMT_MND_KEY_SYNC on the write queue), so the cache needs no
+// lock. A forged frame can only ask about dnodes that are already registered in SDB and each
+// (dnodeId, fqdn) is resolved at most once per TTL, so a flood cannot turn into an unbounded number of
+// blocking DNS lookups on the management thread. If the table is full of live entries, at most one
+// more lookup per MND_KEY_SYNC_DNS_MIN_GAP_MS is allowed and the rest fail closed.
+static SMndKeySyncDnsEntry gMndKeySyncDnsCache[MND_KEY_SYNC_DNS_CACHE_MAX];
+static int32_t              gMndKeySyncDnsNext = 0;
+static int64_t              gMndKeySyncDnsLastOverflowMs = 0;
+
+// Resolve a host to *all* of its addresses (A + AAAA). taosGetIpFromFqdn() keeps only the first
+// getaddrinfo result, which would authorize one address per host and misjudge dual-stack, multi-A
+// record and multi-NIC peers. IPv4-mapped IPv6 results are normalized to IPv4 exactly like
+// uvGetSockInfo() normalizes the connection source (transSvr.c).
+static int32_t mndKeySyncResolveFqdnAddrs(const char *fqdn, SIpAddr *pAddrs, int32_t maxAddrs, int32_t *pNum) {
+  *pNum = 0;
+  if (fqdn == NULL || fqdn[0] == '\0' || pAddrs == NULL || maxAddrs <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+#if defined(WINDOWS)
+  WSADATA wsaData;
+  if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+    return TSDB_CODE_RPC_FQDN_ERROR;
+  }
+#endif
+
+  struct addrinfo hints = {0};
+  hints.ai_family = AF_UNSPEC;  // A + AAAA: the peer may connect from either family
+  hints.ai_socktype = SOCK_STREAM;
+
+  struct addrinfo *pRes = NULL;
+  int32_t          rc = getaddrinfo(fqdn, NULL, &hints, &pRes);
+  if (rc != 0 || pRes == NULL) {
+#if defined(WINDOWS)
+    WSACleanup();
+#endif
+    return TSDB_CODE_RPC_FQDN_ERROR;
+  }
+
+  int32_t num = 0;
+  for (struct addrinfo *p = pRes; p != NULL && num < maxAddrs; p = p->ai_next) {
+    SIpAddr addr = {0};
+    if (p->ai_addr == NULL) continue;
+    if (p->ai_family == AF_INET) {
+      struct sockaddr_in *p4 = (struct sockaddr_in *)p->ai_addr;
+      if (inet_ntop(AF_INET, &p4->sin_addr, addr.ipv4, sizeof(addr.ipv4)) == NULL) continue;
+      addr.type = 0;
+    } else if (p->ai_family == AF_INET6) {
+      struct sockaddr_in6 *p6 = (struct sockaddr_in6 *)p->ai_addr;
+      if (IN6_IS_ADDR_V4MAPPED(&p6->sin6_addr)) {
+        struct in_addr v4 = {0};
+        memcpy(&v4, ((const uint8_t *)&p6->sin6_addr) + 12, sizeof(v4));
+        if (inet_ntop(AF_INET, &v4, addr.ipv4, sizeof(addr.ipv4)) == NULL) continue;
+        addr.type = 0;
+      } else {
+        if (inet_ntop(AF_INET6, &p6->sin6_addr, addr.ipv6, sizeof(addr.ipv6)) == NULL) continue;
+        addr.type = 1;
+      }
+    } else {
+      continue;
+    }
+
+    bool dup = false;
+    for (int32_t i = 0; i < num; ++i) {
+      if (taosIpAddrIsEqual(&pAddrs[i], &addr)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) pAddrs[num++] = addr;
+  }
+
+  freeaddrinfo(pRes);
+#if defined(WINDOWS)
+  WSACleanup();
+#endif
+
+  *pNum = num;
+  return (num > 0) ? 0 : TSDB_CODE_RPC_FQDN_ERROR;
+}
+
+static int32_t mndKeySyncResolveDnodeAddrs(int32_t dnodeId, const char *fqdn, SIpAddr *pAddrs, int32_t *pNum) {
+  int64_t              now = taosGetTimestampMs();
+  SMndKeySyncDnsEntry *pSlot = NULL;
+  SMndKeySyncDnsEntry *pFree = NULL;
+
+  for (int32_t i = 0; i < MND_KEY_SYNC_DNS_CACHE_MAX; ++i) {
+    SMndKeySyncDnsEntry *p = &gMndKeySyncDnsCache[i];
+    if (p->dnodeId != 0 && p->dnodeId == dnodeId) {  // re-resolve in place when the fqdn changed
+      pSlot = p;
+      break;
+    }
+    if (pFree == NULL && (p->dnodeId == 0 || p->expireAtMs <= now)) {
+      pFree = p;
+    }
+  }
+
+  if (pSlot != NULL && pSlot->expireAtMs > now && strcmp(pSlot->fqdn, fqdn) == 0) {
+    *pNum = pSlot->num;
+    memcpy(pAddrs, pSlot->addrs, sizeof(SIpAddr) * pSlot->num);
+    return (pSlot->num > 0) ? 0 : TSDB_CODE_RPC_FQDN_ERROR;
+  }
+
+  if (pSlot == NULL) {
+    if (pFree != NULL) {
+      pSlot = pFree;
+    } else {
+      if (now - gMndKeySyncDnsLastOverflowMs < MND_KEY_SYNC_DNS_MIN_GAP_MS) {
+        *pNum = 0;
+        return TSDB_CODE_RPC_FQDN_ERROR;  // flood against an oversized dnode set: fail closed, do not resolve
+      }
+      gMndKeySyncDnsLastOverflowMs = now;
+      pSlot = &gMndKeySyncDnsCache[gMndKeySyncDnsNext++ % MND_KEY_SYNC_DNS_CACHE_MAX];
+    }
+  }
+
+  int32_t num = 0;
+  int32_t code = mndKeySyncResolveFqdnAddrs(fqdn, pSlot->addrs, MND_KEY_SYNC_ADDR_MAX, &num);
+  pSlot->dnodeId = dnodeId;
+  tstrncpy(pSlot->fqdn, fqdn, sizeof(pSlot->fqdn));
+  pSlot->num = (code == 0) ? num : 0;
+  pSlot->expireAtMs = now + ((code == 0) ? MND_KEY_SYNC_DNS_TTL_MS : MND_KEY_SYNC_DNS_RETRY_MS);
+  memcpy(pAddrs, pSlot->addrs, sizeof(SIpAddr) * pSlot->num);
+  *pNum = pSlot->num;
+  return code;
+}
+
+// [SECURITY] Authenticate the key-sync requester before any master key is built into a response.
+//
+// SKeySyncReq only carries a *claimed* dnodeId: the RPC transport never verifies a password and does
+// not require a CONNECT handshake for non-CONNECT message types, and mndProcessRpcMsg consults tokens
+// only for isToken connections (mndMain.c). Any peer able to reach port 6030 can therefore forge this
+// frame, and taosBuildKeySyncRsp() hands out tsSvrKey/tsDbKey/tsCfgKey/tsMetaKey/tsDataKey to whoever
+// merely claims a different fingerprint/keyVersion. Anchor the frame to the network location of the
+// dnode it claims to be: the dnodeId must exist in SDB and the connection source address must be one
+// of the addresses the registered fqdn resolves to (A + AAAA, cache above), exactly like the user ip
+// white list build does.
+static int32_t mndCheckKeySyncSource(SMnode *pMnode, const SRpcMsg *pReq, const SKeySyncReq *pReqBody) {
+  SDnodeObj *pDnode = mndAcquireDnode(pMnode, pReqBody->dnodeId);
+  if (pDnode == NULL) {
+    // Same code as a source mismatch: do not tell an unauthenticated peer whether the claimed dnode
+    // exists. The real reason goes to the server log only.
+    mError("key sync req from %s:%u rejected, claimed dnode:%d is not registered, reason:%s",
+           IP_ADDR_STR(&pReq->info.conn.cliAddr), pReq->info.conn.cliAddr.port, pReqBody->dnodeId, tstrerror(terrno));
+    // mndProcessRpcMsg() returns through TAOS_RETURN(code) (mndMain.c), which sets terrno to the
+    // handler return code before mmProcessRpcMsg() applies `if (code != 0 && terrno != 0) code =
+    // terrno;`, so on the current dispatch chain the wire code is the handler return code and the two
+    // rejections are already indistinguishable. Keep the explicit pin as defense in depth: the wire
+    // code then stays the unified rejection code even if the dispatch chain stops reusing the handler
+    // code as terrno. mndAcquireDnode() leaves MND_DNODE_NOT_EXIST (or its creating/dropping variant)
+    // in terrno here; it reaches the log above, not the peer.
+    terrno = TSDB_CODE_MND_AUTH_FAILURE;
+    return TSDB_CODE_MND_AUTH_FAILURE;
+  }
+
+  int32_t dnodeId = pDnode->id;
+  char    fqdn[TSDB_FQDN_LEN] = {0};
+  tstrncpy(fqdn, pDnode->fqdn, sizeof(fqdn));
+  mndReleaseDnode(pMnode, pDnode);
+
+  SIpAddr addrs[MND_KEY_SYNC_ADDR_MAX] = {0};
+  int32_t num = 0;
+  int32_t code = mndKeySyncResolveDnodeAddrs(dnodeId, fqdn, addrs, &num);
+  if (code == 0) {
+    for (int32_t i = 0; i < num; ++i) {
+      if (taosIpAddrIsEqual(&addrs[i], (SIpAddr *)&pReq->info.conn.cliAddr)) {
+        return 0;
+      }
+    }
+  }
+
+  mError("key sync req from %s:%u rejected, source is not an address of registered dnode:%d fqdn:%s, reason:%s",
+         IP_ADDR_STR(&pReq->info.conn.cliAddr), pReq->info.conn.cliAddr.port, dnodeId, fqdn,
+         (code == 0) ? tstrerror(TSDB_CODE_MND_AUTH_FAILURE) : tstrerror(code));
+  // Same defense-in-depth pin as the not-registered branch. TAOS_RETURN(code) in mndProcessRpcMsg()
+  // already sets terrno to this handler code, so the wire code is unified with or without the pin;
+  // the pin keeps that property if the dispatch chain ever stops overwriting terrno with the code.
+  terrno = TSDB_CODE_MND_AUTH_FAILURE;
+  return TSDB_CODE_MND_AUTH_FAILURE;
+}
+#endif
+
 static int32_t mndProcessKeySyncReq(SRpcMsg *pReq) {
   SMnode     *pMnode = pReq->info.node;
   SKeySyncReq req = {0};
@@ -2510,66 +2810,19 @@ static int32_t mndProcessKeySyncReq(SRpcMsg *pReq) {
   mInfo("received key sync req from dnode:%d, keyVersion:%d", req.dnodeId, req.keyVersion);
 
 #if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
-  // Load mnode's encryption keys
-  char masterKeyFile[PATH_MAX] = {0};
-  snprintf(masterKeyFile, sizeof(masterKeyFile), "%s%sdnode%sconfig%smaster.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
-           TD_DIRSEP);
-  char derivedKeyFile[PATH_MAX] = {0};
-  snprintf(derivedKeyFile, sizeof(derivedKeyFile), "%s%sdnode%sconfig%sderived.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
-           TD_DIRSEP);
-  char    svrKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    dbKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    cfgKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    metaKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    dataKey[ENCRYPT_KEY_LEN + 1] = {0};
-  int32_t algorithm = 0;
-  int32_t cfgAlgorithm = 0;
-  int32_t metaAlgorithm = 0;
-  int32_t fileVersion = 0;
-  int32_t keyVersion = 0;
-  int64_t createTime = 0;
-  int64_t svrKeyUpdateTime = 0;
-  int64_t dbKeyUpdateTime = 0;
-
-  if (tsEncryptKeysStatus == TSDB_ENCRYPT_KEY_STAT_LOADED) {
-    keyVersion = tsEncryptKeyVersion;
-    tstrncpy(svrKey, tsSvrKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(dbKey, tsDbKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(cfgKey, tsCfgKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(metaKey, tsMetaKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(dataKey, tsDataKey, ENCRYPT_KEY_LEN + 1);
-    algorithm = tsEncryptAlgorithmType;
-    cfgAlgorithm = tsCfgAlgorithm;
-    metaAlgorithm = tsMetaAlgorithm;
-    fileVersion = tsEncryptFileVersion;
-    createTime = tsEncryptKeyCreateTime;
-    svrKeyUpdateTime = tsSvrKeyUpdateTime;
-    dbKeyUpdateTime = tsDbKeyUpdateTime;
-    rsp.encryptionKeyStatus = TSDB_ENCRYPT_KEY_STAT_LOADED;
-  } else {
-    rsp.encryptionKeyStatus = TSDB_ENCRYPT_KEY_STAT_DISABLED;
+  code = mndCheckKeySyncSource(pMnode, pReq, &req);
+  if (code != 0) {
+    goto _OVER;
   }
 
-  // Check if dnode needs update
-  if (req.keyVersion != keyVersion) {
-    mInfo("dnode:%d key version mismatch, mnode:%d, dnode:%d, will send keys", req.dnodeId, keyVersion, req.keyVersion);
-
-    rsp.keyVersion = keyVersion;
-    rsp.needUpdate = 1;
-    tstrncpy(rsp.svrKey, svrKey, sizeof(rsp.svrKey));
-    tstrncpy(rsp.dbKey, dbKey, sizeof(rsp.dbKey));
-    tstrncpy(rsp.cfgKey, cfgKey, sizeof(rsp.cfgKey));
-    tstrncpy(rsp.metaKey, metaKey, sizeof(rsp.metaKey));
-    tstrncpy(rsp.dataKey, dataKey, sizeof(rsp.dataKey));
-    rsp.algorithm = algorithm;
-    rsp.createTime = createTime;
-    rsp.svrKeyUpdateTime = svrKeyUpdateTime;
-    rsp.dbKeyUpdateTime = dbKeyUpdateTime;
-  } else {
-    mInfo("dnode:%d key version matches, version:%d", req.dnodeId, keyVersion);
-    rsp.keyVersion = keyVersion;
-    rsp.needUpdate = 0;
+  // Kept for dnodes of older versions; current dnodes sync keys directly with the authority dnode.
+  code = taosBuildKeySyncRsp(&req, &rsp);
+  if (code != 0) {
+    mWarn("dnode:%d key sync req rejected since %s", req.dnodeId, tstrerror(code));
+    goto _OVER;
   }
+  mInfo("dnode:%d key sync done, needUpdate:%d, version:%d fp:%.8s", req.dnodeId, rsp.needUpdate, rsp.keyVersion,
+        rsp.fingerprint);
 #else
   // Community edition - no encryption support
   mWarn("enterprise features not enabled, key sync not supported");

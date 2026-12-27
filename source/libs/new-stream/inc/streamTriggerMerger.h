@@ -33,7 +33,14 @@ struct SStreamTriggerTask;
 struct SSTimeAlignState;
 int32_t stVtableMergerAlignBlock(struct SSTimeAlignState *state, const SArray *slots, uint64_t uid, int32_t tsSlot,
                                  SFilterInfo *filter, SSDataBlock *block, const SArray *sourceTimes,
-                                 int32_t timeOffset);
+                                 int32_t timeOffset, SArray *rowOrigins);
+
+// Realtime WAL entries need only the range and version. History scans also track row counts.
+typedef struct SSTriggerWalMeta {
+  int64_t skey;
+  int64_t ekey;
+  int64_t ver;
+} SSTriggerWalMeta;
 
 typedef struct SSTriggerMetaData {
   int64_t skey;
@@ -281,6 +288,7 @@ typedef struct {
   SSDataBlock *spare;
   SSDataBlock *output;
   SArray      *sourceTimes;  // physical timestamp columns indexed by virtual input slot
+  SArray      *rowOrigins;   // realtime origins indexed by aligned output row
 } SSTriggerAlignBuffers;
 
 typedef struct SSTriggerVtableMerger {
@@ -464,6 +472,13 @@ int32_t stNewTimestampSorterSetData(SSTriggerNewTimestampSorter *pSorter,
 int32_t stNewTimestampSorterNextDataBlock(SSTriggerNewTimestampSorter *pSorter, SSDataBlock **ppDataBlock,
                                           int32_t *pStartIdx, int32_t *pEndIdx);
 
+typedef struct SSTriggerVtableRowOrigin {
+  SSTriggerReaderDataKey readerKey;
+  int64_t                version;
+  int32_t                vgId;
+  int32_t                rowIndex;
+} SSTriggerVtableRowOrigin;
+
 typedef struct SSTriggerNewVtableMerger {
   SSTriggerAlignBuffers      alignBuffers;
   struct SStreamTriggerTask *pTask;
@@ -475,6 +490,8 @@ typedef struct SSTriggerNewVtableMerger {
   bool         timeAlignTrigger;
   SSDataBlock *pPseudoColValues;  // value of pseudo columns, could be NULL if no pseudo columns
   int32_t      tsSlotId;
+  bool         trackRowOrigins;
+  SArray      *pRowOrigins;  // SArray<SSTriggerVtableRowOrigin>, aligned with the filtered output block
 
   int32_t                 nReaders;
   SArray                 *pReaderInfos;  // SArray<SNewVtableMergerReaderInfo>

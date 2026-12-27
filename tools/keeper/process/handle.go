@@ -170,6 +170,7 @@ type Processor struct {
 	rotationInterval time.Duration
 	exitChan         chan struct{}
 	dbConn           *db.Connector
+	ownsConnector    bool
 	summaryTable     map[string]*Table
 	tables           map[string]struct{}
 }
@@ -291,14 +292,23 @@ func NewProcessor(conf *config.Config) *Processor {
 	if err != nil {
 		panic(err)
 	}
-	interval, err := time.ParseDuration(conf.RotationInterval)
+	processor, err := NewProcessorWithConnector(context.Background(), conf, conn)
 	if err != nil {
+		_ = conn.Close()
 		panic(err)
 	}
-	ctx := context.Background()
+	processor.ownsConnector = true
+	return processor
+}
+
+func NewProcessorWithConnector(ctx context.Context, conf *config.Config, conn *db.Connector) (*Processor, error) {
+	interval, err := time.ParseDuration(conf.RotationInterval)
+	if err != nil {
+		return nil, err
+	}
 	tables, err := ExpandMetricsFromConfig(ctx, conn, &conf.Metrics)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	p := &Processor{
 		prefix:           conf.Metrics.Prefix,
@@ -314,7 +324,7 @@ func NewProcessor(conf *config.Config) *Processor {
 	}
 	p.Prepare()
 	p.Process()
-	return p
+	return p, nil
 }
 
 func (p *Processor) Prepare() {
@@ -593,7 +603,10 @@ func (p *Processor) GetMetric() map[string]*Metric {
 
 func (p *Processor) Close() error {
 	close(p.exitChan)
-	return p.dbConn.Close()
+	if p.ownsConnector {
+		return p.dbConn.Close()
+	}
+	return nil
 }
 
 func getRoleStr(v float64) string {

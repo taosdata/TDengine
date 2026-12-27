@@ -54,6 +54,9 @@ extern "C" {
 // Referenced by the meta audit-notify path (dmNotifyHdl.state stays 0 => no-op).
 SDmNotifyHandle dmNotifyHdl = {};
 
+extern "C" void    vnodeGetMetaPath(SVnode* pVnode, const char* metaDir, char* fname);
+extern "C" int32_t metaOpenImpl(SVnode* pVnode, SMeta** ppMeta, const char* metaDir, int8_t rollback);
+
 namespace {
 
 const char* kTestDir = "/tmp/td_meta_txn_alter_stb_test";
@@ -351,6 +354,64 @@ TEST_F(MetaStbHardeningTest, AlterWithForeignSuidRejected) {
   EXPECT_EQ(0, code);
 }
 
+namespace {
+
+bool gAlterOnStatsUnlock = false;
+int32_t gStatsAlterCode = 0;
+
+int32_t twoChildTables(SVnode*, int64_t, int64_t* num) {
+  *num = 2;
+  return TSDB_CODE_SUCCESS;
+}
+
+void alterAtStatsUnlock(SMeta* pMeta) {
+  EXPECT_EQ(0, taosThreadRwlockUnlock(&pMeta->lock));
+  if (!gAlterOnStatsUnlock) return;
+  gAlterOnStatsUnlock = false;
+
+  // Deterministically schedule two ALTERs at the reader's first lock handoff.
+  // Before the fix this is after the scan, but before its stale cache upsert.
+  for (int32_t schemaVer = 1; schemaVer <= 2; ++schemaVer) {
+    SVCreateStbReq req;
+    buildStbReq(&req, 2 + schemaVer, schemaVer, 0);
+    gStatsAlterCode = metaAlterSuperTable(pMeta, 100 + schemaVer, &req);
+    freeStbReq(&req);
+    if (gStatsAlterCode != 0) return;
+  }
+}
+
+}  // namespace
+
+TEST_F(MetaStbHardeningTest, StatsCacheMissDoesNotOverwriteConsecutiveAlters) {
+  ASSERT_EQ(0, createStb(2, 100));
+  metaWLock(pMeta_);
+  int32_t dropCode = metaStatsCacheDrop(pMeta_, kSuid);
+  metaULock(pMeta_);
+  ASSERT_TRUE(dropCode == 0 || dropCode == TSDB_CODE_NOT_FOUND);
+
+  int64_t childCount = 0;
+  int32_t columnCount = 0;
+  gStatsAlterCode = 0;
+  gAlterOnStatsUnlock = true;
+  {
+    Stub stub;
+    stub.set(vnodeGetCtbNum, twoChildTables);
+    stub.set(metaULock, alterAtStatsUnlock);
+    ASSERT_EQ(0, metaGetStbStats(&vnode_, kSuid, &childCount, &columnCount, nullptr));
+    ASSERT_EQ(0, gStatsAlterCode);
+    EXPECT_FALSE(gAlterOnStatsUnlock);
+    EXPECT_EQ(2, childCount);
+    EXPECT_EQ(4, columnCount);
+
+    // A second lookup must retain both additions, including the cached path.
+    ASSERT_EQ(0, metaGetStbStats(&vnode_, kSuid, &childCount, &columnCount, nullptr));
+    EXPECT_EQ(4, columnCount);
+    int64_t timeseries = 0;
+    ASSERT_EQ(0, vnodeGetTimeSeriesNum(&vnode_, &timeseries));
+    EXPECT_EQ(6, timeseries);  // Two children * three non-timestamp columns.
+  }
+}
+
 TEST_F(MetaStbHardeningTest, CreateWithInvalidColumnTypeRejected) {
   const int8_t badTypes[] = {(int8_t)-1, (int8_t)TSDB_DATA_TYPE_MAX, (int8_t)100, (int8_t)-128};
   int64_t      version = 100;
@@ -447,4 +508,257 @@ TEST(MetaColRefDecode, InvalidColRefCountRejected) {
   tDecoderInit(&dec, buf, len);
   EXPECT_EQ(TSDB_CODE_INVALID_MSG, meteDecodeColRefEntry(&dec, &entry));
   tDecoderClear(&dec);
+}
+
+// ============================================================================
+// In-place storage replace (used by "compact ... meta_only"): readers keep the SMeta pointer, its lock and the cache
+// container across the swap and only take pMeta->lock before they touch the storage, so none of them may change.
+// ============================================================================
+TEST(MetaStorageReplace, SMetaLockAndCacheContainerSurviveReopen) {
+  SVnode vnode;
+  memset(&vnode, 0, sizeof(vnode));
+  vnode.config.vgId = 1;
+  vnode.config.szPage = 4096;
+  vnode.config.szCache = 256;
+  vnode.config.cacheLast = 0;
+  memset(&vnode.config.tdbEncryptData, 0, sizeof(vnode.config.tdbEncryptData));
+
+  taosRemoveDir(kTestDir);
+  taosMkDir(kTestDir);
+  vnode.path = (char*)kTestDir;
+
+  SMeta* pMeta = nullptr;
+  ASSERT_EQ(0, metaOpen(&vnode, &pMeta, 0));
+  ASSERT_NE(nullptr, pMeta);
+  vnode.pMeta = pMeta;
+
+  // Committed baseline: one virtual super table.
+  {
+    ASSERT_EQ(0, metaBegin(pMeta, META_BEGIN_HEAP_OS));
+    SVCreateStbReq req;
+    buildStbReq(&req, /*nRowCols=*/2, /*schemaVer=*/0, /*txnId=*/0);
+    req.virtualStb = 1;
+    int32_t code = metaCreateSuperTable(pMeta, 100, &req);
+    freeStbReq(&req);
+    ASSERT_EQ(0, code);
+    // same order as vnodePrepareCommit()/vnodeCommitImpl(): remember the txn, commit and clear pMeta->txn, then finish
+    // with the remembered txn. After vnodeSyncCommit() pMeta->txn is NULL when the meta compact starts.
+    TXN* txn = pMeta->txn;
+    ASSERT_EQ(0, metaPrepareAsyncCommit(pMeta));
+    ASSERT_EQ(0, metaFinishCommit(pMeta, txn));
+    ASSERT_EQ(nullptr, pMeta->txn);
+  }
+
+  // warm the entry cache so the reset has something to drop
+  SMetaInfo info = {};
+  ASSERT_EQ(0, metaGetInfo(pMeta, kSuid, &info, nullptr));
+
+  SMeta*      pMetaBefore = pMeta;
+  void*       pLockBefore = &pMeta->lock;
+  SMetaCache* pCacheBefore = pMeta->pCache;
+  ASSERT_NE(nullptr, pCacheBefore);
+  SHashObj* const pSuidGenBefore = pMeta->vtableSuidGen;
+  const int64_t suidGenBefore = metaGetVtableSuidGen(pMeta, kSuid);
+  ASSERT_GT(suidGenBefore, 0);
+  ASSERT_EQ(1, taosHashGetSize(pSuidGenBefore));
+  // generation stamps: stream readers compare them for equality, so they must not restart from a fresh object's value
+  int64_t tableGenBefore = atomic_load_64(&pMeta->tableEntryGen);
+  int64_t vtableGenBefore = atomic_load_64(&pMeta->vtableGen);
+  ASSERT_GT(tableGenBefore, 0);  // the create above bumped it
+
+  metaWLock(pMeta);
+  metaCloseStorage(pMeta);
+  // storage is gone, but the object, the lock, the cache container, pVnode and path are not
+  EXPECT_EQ(nullptr, pMeta->pEnv);
+  EXPECT_EQ(nullptr, pMeta->pTbDb);
+  EXPECT_EQ(nullptr, pMeta->pUidIdx);
+  EXPECT_EQ(pCacheBefore, pMeta->pCache);
+  EXPECT_EQ(pSuidGenBefore, pMeta->vtableSuidGen);
+  EXPECT_EQ(&vnode, pMeta->pVnode);
+  EXPECT_NE(nullptr, pMeta->path);
+  EXPECT_EQ(tableGenBefore, atomic_load_64(&pMeta->tableEntryGen));
+  EXPECT_EQ(vtableGenBefore, atomic_load_64(&pMeta->vtableGen));
+
+  // reopen from the meta directory and move the fresh storage into the live object, the way the swap does
+  SMeta* pReopened = nullptr;
+  ASSERT_EQ(0, metaOpenImpl(&vnode, &pReopened, VNODE_META_DIR, 0));
+  ASSERT_NE(nullptr, pReopened);
+  metaReplaceStorage(pMeta, pReopened);
+  metaULock(pMeta);
+
+  EXPECT_EQ(pMetaBefore, pMeta);
+  EXPECT_EQ((void*)&pMeta->lock, pLockBefore);
+  EXPECT_EQ(pCacheBefore, pMeta->pCache);
+  EXPECT_NE(nullptr, pMeta->pEnv);
+  EXPECT_NE(nullptr, pMeta->pUidIdx);
+  // The reopen itself opens no txn (metaOpenImpl() does not call metaBegin()); the next vnodeBegin() starts one after
+  // the swap. Assert the swap left none behind rather than assuming one was started and cleared.
+  EXPECT_EQ(nullptr, pMeta->txn);
+  // bumped, never reset: every stamp taken before the swap is now stale
+  EXPECT_GT(atomic_load_64(&pMeta->tableEntryGen), tableGenBefore);
+  EXPECT_GT(atomic_load_64(&pMeta->vtableGen), vtableGenBefore);
+  EXPECT_EQ(pSuidGenBefore, pMeta->vtableSuidGen);
+  EXPECT_EQ(0, taosHashGetSize(pSuidGenBefore));
+  EXPECT_GT(atomic_load_64(&pMeta->vtableGenForAll), vtableGenBefore);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, kSuid), suidGenBefore);
+
+  // the data written before the swap is still there, read through the same SMeta pointer
+  SMetaInfo after = {};
+  EXPECT_EQ(0, metaGetInfo(pMeta, kSuid, &after, nullptr));
+  EXPECT_EQ(info.uid, after.uid);
+  EXPECT_EQ(info.version, after.version);
+
+  // the lock still works after the swap
+  metaRLock(pMeta);
+  metaULock(pMeta);
+
+  metaClose(&pMeta);
+  taosRemoveDir(kTestDir);
+}
+
+// ============================================================================
+// Directory swap of "compact ... meta_only": the compacted meta is written to meta.tmp, opened and closed with
+// metaOpenCompacted(), then swapped in with two renames (meta -> meta.backup, meta.tmp -> meta) and opened again from
+// its final name. A crash between any two steps must be settled by the next metaOpen().
+// ============================================================================
+namespace {
+
+class MetaCompactSwapTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    memset(&vnode_, 0, sizeof(vnode_));
+    vnode_.config.vgId = 1;
+    vnode_.config.szPage = 4096;
+    vnode_.config.szCache = 256;
+    vnode_.config.cacheLast = 0;
+    memset(&vnode_.config.tdbEncryptData, 0, sizeof(vnode_.config.tdbEncryptData));
+    taosRemoveDir(kTestDir);
+    taosMkDir(kTestDir);
+    vnode_.path = (char*)kTestDir;
+    vnodeGetMetaPath(&vnode_, VNODE_META_DIR, metaDir_);
+    vnodeGetMetaPath(&vnode_, VNODE_META_TMP_DIR, tmpDir_);
+    vnodeGetMetaPath(&vnode_, VNODE_META_BACKUP_DIR, backupDir_);
+  }
+
+  void TearDown() override { taosRemoveDir(kTestDir); }
+
+  // Write a committed meta into metaDir (VNODE_META_DIR or VNODE_META_TMP_DIR). withStb adds the super table kSuid,
+  // which tells the two metas apart after the next open.
+  void writeMeta(const char* metaDir, bool withStb) {
+    SMeta* pMeta = nullptr;
+    ASSERT_EQ(0, metaOpenImpl(&vnode_, &pMeta, metaDir, 0));
+    vnode_.pMeta = pMeta;
+    ASSERT_EQ(0, metaBegin(pMeta, META_BEGIN_HEAP_OS));
+    if (withStb) {
+      SVCreateStbReq req;
+      buildStbReq(&req, /*nRowCols=*/2, /*schemaVer=*/0, /*txnId=*/0);
+      int32_t code = metaCreateSuperTable(pMeta, 100, &req);
+      freeStbReq(&req);
+      ASSERT_EQ(0, code);
+    }
+    TXN* txn = pMeta->txn;
+    ASSERT_EQ(0, metaPrepareAsyncCommit(pMeta));
+    ASSERT_EQ(0, metaFinishCommit(pMeta, txn));
+    metaClose(&pMeta);
+    vnode_.pMeta = nullptr;
+  }
+
+  // Open the vnode's meta the way vnodeOpen() does and report whether kSuid is in it.
+  bool openHasStb() {
+    SMeta* pMeta = nullptr;
+    EXPECT_EQ(0, metaOpen(&vnode_, &pMeta, 0));
+    if (pMeta == nullptr) return false;
+    vnode_.pMeta = pMeta;
+    SMetaInfo info = {};
+    bool      found = (metaGetInfo(pMeta, kSuid, &info, nullptr) == 0);
+    metaClose(&pMeta);
+    vnode_.pMeta = nullptr;
+    return found;
+  }
+
+  // Make a meta dir impossible to open: main.tdb becomes a directory, so tdbOpen() fails cleanly.
+  void breakMeta(const char* dir) {
+    char mainDb[TSDB_PATH_LEN] = {0};
+    snprintf(mainDb, sizeof(mainDb), "%s%smain.tdb", dir, TD_DIRSEP);
+    ASSERT_TRUE(taosCheckExistFile(mainDb));
+    ASSERT_EQ(0, taosRemoveFile(mainDb));
+    ASSERT_EQ(0, taosMkDir(mainDb));
+  }
+
+  SVnode vnode_;
+  char   metaDir_[TSDB_PATH_LEN] = {0};
+  char   tmpDir_[TSDB_PATH_LEN] = {0};
+  char   backupDir_[TSDB_PATH_LEN] = {0};
+};
+
+}  // namespace
+
+// The open must not reset the meta.tmp a rebuild has just written, and must hand the storage back to the caller.
+TEST_F(MetaCompactSwapTest, CheckOpenKeepsTheCompactedMeta) {
+  writeMeta(VNODE_META_TMP_DIR, /*withStb=*/true);
+
+  SMeta* pCompacted = nullptr;
+  EXPECT_EQ(0, metaOpenCompacted(&vnode_, &pCompacted));
+  ASSERT_NE(nullptr, pCompacted);
+  ASSERT_TRUE(taosCheckExistFile(tmpDir_));
+  metaClose(&pCompacted);  // released before the renames below: an open storage keeps meta.tmp busy
+
+  // the content is still there: swap it in by hand and read it back
+  writeMeta(VNODE_META_DIR, /*withStb=*/false);
+  ASSERT_EQ(0, taosRenameFile(metaDir_, backupDir_));
+  ASSERT_EQ(0, taosRenameFile(tmpDir_, metaDir_));
+  EXPECT_TRUE(openHasStb());
+}
+
+// An open would create a missing directory and succeed on an empty meta: the check must refuse instead.
+TEST_F(MetaCompactSwapTest, CheckOpenRejectsMissingDir) {
+  ASSERT_FALSE(taosCheckExistFile(tmpDir_));
+  SMeta* pCompacted = nullptr;
+  EXPECT_NE(0, metaOpenCompacted(&vnode_, &pCompacted));
+  EXPECT_EQ(nullptr, pCompacted);
+  EXPECT_FALSE(taosCheckExistFile(tmpDir_));
+}
+
+TEST_F(MetaCompactSwapTest, CheckOpenRejectsBrokenMeta) {
+  writeMeta(VNODE_META_TMP_DIR, /*withStb=*/true);
+  breakMeta(tmpDir_);
+  SMeta* pCompacted = nullptr;
+  EXPECT_NE(0, metaOpenCompacted(&vnode_, &pCompacted));
+  EXPECT_EQ(nullptr, pCompacted);
+}
+
+// Crash before the first rename (or after the swap was undone): the old meta stays, meta.tmp is dropped.
+TEST_F(MetaCompactSwapTest, OpenKeepsOldMetaBeforeSwap) {
+  writeMeta(VNODE_META_DIR, /*withStb=*/true);
+  writeMeta(VNODE_META_TMP_DIR, /*withStb=*/false);
+
+  EXPECT_TRUE(openHasStb());
+  EXPECT_TRUE(taosCheckExistFile(metaDir_));
+  EXPECT_FALSE(taosCheckExistFile(tmpDir_));
+  EXPECT_FALSE(taosCheckExistFile(backupDir_));
+}
+
+// Crash between the two renames: the checked compacted meta is adopted, the old one is dropped.
+TEST_F(MetaCompactSwapTest, OpenAdoptsCompactedMetaBetweenRenames) {
+  writeMeta(VNODE_META_DIR, /*withStb=*/false);
+  writeMeta(VNODE_META_TMP_DIR, /*withStb=*/true);
+  ASSERT_EQ(0, taosRenameFile(metaDir_, backupDir_));
+
+  EXPECT_TRUE(openHasStb());
+  EXPECT_TRUE(taosCheckExistFile(metaDir_));
+  EXPECT_FALSE(taosCheckExistFile(tmpDir_));
+  EXPECT_FALSE(taosCheckExistFile(backupDir_));
+}
+
+// Crash after the swap, before the backup was removed (or the reopen failed for lack of resources): the compacted meta
+// stays, the backup is dropped.
+TEST_F(MetaCompactSwapTest, OpenDropsBackupAfterSwap) {
+  writeMeta(VNODE_META_DIR, /*withStb=*/false);
+  writeMeta(VNODE_META_TMP_DIR, /*withStb=*/true);
+  ASSERT_EQ(0, taosRenameFile(metaDir_, backupDir_));
+  ASSERT_EQ(0, taosRenameFile(tmpDir_, metaDir_));
+
+  EXPECT_TRUE(openHasStb());
+  EXPECT_TRUE(taosCheckExistFile(metaDir_));
+  EXPECT_FALSE(taosCheckExistFile(backupDir_));
 }

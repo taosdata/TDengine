@@ -109,7 +109,7 @@ static int32_t mndTransValidatePrepareStage(SMnode *pMnode, STrans *pTrans) {
     goto _OUT;
   }
 
-  mInfo("trans:%d, validate %d prepare actions.", pTrans->id, numOfActions);
+  mDebug("trans:%d, validate %d prepare actions.", pTrans->id, numOfActions);
 
   for (action = 0; action < numOfActions; ++action) {
     STransAction *pAction = taosArrayGet(pTrans->prepareActions, action);
@@ -284,9 +284,9 @@ int32_t mndProcessWriteMsg(SMnode *pMnode, SRpcMsg *pMsg, SFsmCbMeta *pMeta) {
     }
   }
 
-  mInfo("trans:%d, refresh transaction in process write msg", transId);
+  mDebug("trans:%d, refresh transaction in process write msg", transId);
   mndTransRefresh(pMnode, pTrans);
-  mInfo("trans:%d, refresh transaction in process write msg finished", transId);
+  mDebug("trans:%d, refresh transaction in process write msg finished", transId);
 
   sdbSetApplyInfo(pMnode->pSdb, pMeta->index, pMeta->term, pMeta->lastConfigIndex);
   code = sdbWriteFile(pMnode->pSdb, tsMndSdbWriteDelta);
@@ -315,7 +315,7 @@ static int32_t mndPostMgmtCode(SMnode *pMnode, int32_t code) {
   if (pMgmt->errCode != 0) {
     mError("trans:%d, failed to propose since %s, post sem", transId, tstrerror(pMgmt->errCode));
   } else {
-    mInfo("trans:%d, is proposed and post sem, seq:%" PRId64, transId, pMgmt->transSeq);
+    mDebug("trans:%d, is proposed and post sem, seq:%" PRId64, transId, pMgmt->transSeq);
   }
 
 _OUT:
@@ -733,14 +733,14 @@ int32_t mndSyncPropose(SMnode *pMnode, SSdbRaw *pRaw, int32_t transId) {
     TAOS_RETURN(TSDB_CODE_MND_LAST_TRANS_NOT_FINISHED);
   }
 
-  mInfo("trans:%d, will be proposed", transId);
+  mDebug("trans:%d, will be proposed", transId);
   pMgmt->transId = transId;
   pMgmt->transSec = taosGetTimestampSec();
 
   int64_t seq = 0;
   int32_t code = syncPropose(pMgmt->sync, &req, false, &seq);
   if (code == 0) {
-    mInfo("trans:%d, is proposing and wait sem, seq:%" PRId64, transId, seq);
+    mDebug("trans:%d, is proposing and wait sem, seq:%" PRId64, transId, seq);
     pMgmt->transSeq = seq;
     (void)taosThreadMutexUnlock(&pMgmt->lock);
     code = tsem_wait(&pMgmt->syncSem);

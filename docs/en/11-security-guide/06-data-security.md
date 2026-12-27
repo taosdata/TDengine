@@ -1,133 +1,294 @@
 ---
 sidebar_label: Static Data Protection
-title: Data-at-Rest Protection
-description: Transparent data encryption (TDE), key management, and secure delete (SECURE_DELETE)
+title: Static Data Protection
+description: Transparent Data Encryption (TDE), key management, and secure deletion (SECURE_DELETE)
 toc_max_heading_level: 4
 ---
 
-This section describes Enterprise **data-at-rest protection**: Transparent Data Encryption (TDE) and secure delete (`SECURE_DELETE`). They complement each other: TDE reduces the risk of directly interpreting disks or files, while secure delete focuses on physically overwriting residual data blocks after deletion. This document does not claim compliance with any specific external regulation or certification.
+This section describes enterprise-edition **Static Data Protection**: transparent data encryption (TDE) and secure deletion (`SECURE_DELETE`). The two are complementary: TDE reduces the risk of directly interpreting disk/files, while secure deletion focuses on physical overwriting of residual data blocks after deletion. This document does not claim compliance with any specific external regulation or certification.
 
-## Version and Capability Evolution
+## Version Support
 
 | Version | Capability |
-|---|---|
-| `v3.3.0.0` | Enterprise first introduced database-level data encryption (`ENCRYPT_ALGORITHM`) and related cluster key mechanisms. |
-| `v3.3.7.0` | User passwords stored on disk can be additionally encrypted; this is related to the data key, as described below. |
-| `v3.4.0.0` | Hierarchical keys plus full transparent encryption through `taosk` for configuration, metadata, and time-series data; encryption algorithms were expanded and custom algorithms added. |
-| `v3.4.1.0` | `SECURE_DELETE` and the global parameter `secureEraseMode`. |
-| `v3.4.2.0` | `encryptScope` adds `query_spill` for encrypting temporary files spilled by queries. |
+|---------|------------|
+| `v3.3.0.0` | Enterprise edition first provides database-level data encryption (`ENCRYPT_ALGORITHM`) and the related cluster key mechanism |
+| `v3.3.7.0` | User passwords can be additionally encrypted at rest (related to the data key, see below) |
+| `v3.4.0.0` | Hierarchical keys + `taosk` full transparent encryption (config / metadata / time-series data); encryption algorithm extension and custom algorithms |
+| `v3.4.1.0` | `SECURE_DELETE` and the global parameter `secureEraseMode` |
+| `v3.4.2.0` | `encryptScope` adds `query_spill` (encryption of query spill temporary files) |
 
-Use the latest Enterprise edition when possible. For database DDL options such as `ENCRYPT_ALGORITHM`, `IS_AUDIT`, `SECURE_DELETE`, and `SECURITY_LEVEL`, see [Databases](../05-tdengine-sql/02-ddl/01-database.md). For `SECURITY_LEVEL` (MAC), see [Privileges · Mandatory Access Control (MAC)](../05-tdengine-sql/07-user-and-privilege/02-grant.md#mandatory-access-control-mac). For `IS_AUDIT` constraints, see [Audit and Compliance](./07-audit-and-compliance.md).
-
-:::note
-**Relationship between v3.3 and v3.4+**: `v3.3` mainly uses database-level `ENCRYPT_ALGORITHM` values such as `'sm4'` and cluster-side encryption keys. Starting with `v3.4.0.0`, the recommended path is to generate hierarchical keys with `taosk`, then create encrypted databases with algorithm IDs such as `ENCRYPT_ALGORITHM 'SM4-CBC'` or `'AES-128-CBC'`. The following sections focus on **v3.4+ / `taosk`**. For upgrade and compatibility notes, see [Version Compatibility](#version-compatibility).
-:::
-
-## 1. Storage Security (TDE)
-
-TDengine supports Transparent Data Encryption (TDE), which encrypts static data files and reduces the risk that an attacker can bypass the database and read sensitive information directly from the file system. Applications are unaware of encryption and do not need business-code changes. Built-in support includes symmetric algorithms such as SM4 and AES in CBC mode.
-
-A database can use `SM4-CBC`, `AES-128-CBC`, `AES-256-CBC`, or a custom symmetric algorithm. For the full built-in list and where each algorithm is used, see [Encryption Algorithm Management](#encrypt-algorithm-management).
-
-Key management uses **machine-code binding**: keys are protected with the machine code and stored locally, rather than in a third-party KMS. If data files are copied to another machine, the changed machine code prevents the keys from being decrypted and therefore prevents the files from being interpreted. Encryption covers write-ahead logs, metadata, and time-series data files. Compression ratio is unchanged after encryption, and write/query performance usually decreases only slightly.
+We recommend using the latest enterprise edition. For the syntax of options such as `ENCRYPT_ALGORITHM`, `IS_AUDIT`, `SECURE_DELETE`, and `SECURITY_LEVEL` in database DDL, see [Database](../05-tdengine-sql/02-ddl/01-database.md). `SECURITY_LEVEL` (MAC) is described in [Permission Management](../05-tdengine-sql/07-user-and-privilege/02-grant.md#mandatory-access-control-mac); the constraints on `IS_AUDIT` are described in [Audit and Compliance](./07-audit-and-compliance.md). IP access control is described in [User Management · IP Allowlist and Blocklist](../05-tdengine-sql/07-user-and-privilege/01-user.md#ip-allowlist-and-blocklist) and is not covered in this section.
 
 :::note
-Storage security depends on the machine code. Some virtualization or container environments may not provide a usable machine code; verify this before deployment.
+**Relationship between v3.3 and v3.4+**: `v3.3` is primarily based on database-level `ENCRYPT_ALGORITHM` (such as `'sm4'`) and cluster-side encryption keys; starting with `v3.4.0.0`, we recommend using `taosk` to generate hierarchical keys and then building encrypted databases with algorithm IDs such as `ENCRYPT_ALGORITHM 'SM4-CBC'` / `'AES-128-CBC'`. The rest of this section uses **v3.4+ / `taosk`** as the primary path; for upgrades and compatibility, see [Version Compatibility](#version-compatibility).
 :::
 
-### 1.1 Recommended Enablement Flow (v3.4+)
+## 0. Quick Guide
 
-1. Stop business writes during the maintenance window; when generating keys offline, stop `taosd` when possible.
-2. Use `taosk` to generate hierarchical keys. At least `DATA_KEY` is required before creating an encrypted database.
-3. Start `taosd` and create an encrypted database with `ENCRYPT_ALGORITHM 'SM4-CBC'`, `'AES-128-CBC'`, or another supported algorithm.
-4. Validate with `SHOW ENCRYPT_STATUS` / `ins_encrypt_status` and `ins_databases.encrypt_algorithm`.
+This section is for first-time encryption deployments on `v3.4+`. It walks through preparation of passwords, generating keys, backup, distribution, creating an encrypted database, and verification. Before you begin, first understand the basic concepts and risks below; when enabling encryption on an existing running cluster, you also need to distribute the keys.
+
+### 0.1. Basic Concepts
+
+| Term | Description |
+|------|-------------|
+| Key | The key that protects configuration, metadata, and data files. For the uses of `SVR_KEY`, `DB_KEY`, `CFG_KEY`, `META_KEY`, and `DATA_KEY`, see [1.2 Key Hierarchy](#key-hierarchy). |
+| Password | The key value entered in `taosk` parameters, for example the `SVR_KEY` password or `DATA_KEY` password; do not confuse it with the database user login password. |
+| Key file | The local files that store the keys, including `master.bin` and `derived.bin`. Do not modify or delete them; to restore the keys, follow [1.6 Backing Up and Restoring Keys](#backup-and-restore-keys) instead of directly overwriting the original files. |
+| Key backup file | `master.bin.backup.{timestamp}` generated by `taosk --backup`. It is not bound to machine code and is used for migration, recovery after hardware changes, and restoring keys on other nodes. |
+| Machine code | The machine identifier associated with the server hardware, used to protect the keys in `master.bin`. |
+
+Creating an encrypted database requires generating `DATA_KEY`; to reduce operations complexity, do not enable configuration and metadata encryption unless necessary.
+
+### 0.2. Risks to Confirm Before Operations
+
+- **Encryption cannot be revoked**: after TSDB data encryption is enabled, you cannot revoke the encryption or bypass it to read data. Losing the password or key files, a corrupted key file, or a machine code change can all make data inaccessible.
+- **Key files are bound to machine code**: after a server upgrade, maintenance, or hardware replacement, the machine code may change, causing the original key files `master.bin` and `derived.bin` to become invalid and `taosd` to fail to start. Before a hardware change, you must first back up and safely store the key backup files, and restore them afterward, see [3.1 Machine Code Change](#machine-code-change).
+
+- **After encryption is enabled, user authentication depends on the key files**: `DATA_KEY` participates in a second layer of encryption for user passwords. If the key becomes invalid, users created or whose passwords were changed during the encryption period may not be able to log in, reporting `Authentication failure`, see [1.16 Key Files and Login Authentication](#key-files-and-login-auth).
+
+### 0.3. Generating Keys
+
+1. Stop `taosd` before generating keys.
+2. Prepare passwords that comply with the password policy and record each parameter separately. The example below sets the `SVR_KEY`, `DB_KEY`, and `DATA_KEY` passwords separately; do not use the example passwords directly in production.
+3. Run the following command on the `firstEp` node. For the parameter descriptions and more examples, see [1.4 Generating Keys](#generate-keys).
 
 ```shell
 taosk -c /etc/taos \
-  --encrypt-server \
-  --encrypt-database \
-  --encrypt-config \
-  --encrypt-metadata \
-  --encrypt-data
+  --encrypt-server td_TaosData2026# \
+  --encrypt-database td_TaosData2026# \
+  --encrypt-data td_TaosData2026#
+```
+
+We recommend manually specifying a password rather than using a system-generated random one. If you omit the password after a parameter, the system generates a random one, which you must record.
+
+Configuration and metadata encryption can only use the system-generated `CFG_KEY` and `META_KEY`; you must keep a backup of the `derived.bin` that contains these two keys.
+
+After the command runs, the key files are located at:
+
+- `{dataDir}/dnode/config/master.bin`: contains `SVR_KEY` and `DB_KEY`, bound to machine code.
+- `{dataDir}/dnode/config/derived.bin`: contains `CFG_KEY`, `META_KEY`, and `DATA_KEY`, not bound to machine code.
+
+### 0.4. Backing Up Keys
+
+Back up immediately after generating the keys; do not wait until after creating an encrypted database. At a minimum, save the following and store the backups on at least two different physical media:
+
+1. The key files `master.bin` and `derived.bin`.
+2. The passwords used when generating the keys (output only once after initialization).
+3. The key backup file not bound to machine code. Generate it with the following command, and fill in the `SVR_KEY` password after `--svr-key`:
+
+```shell
+taosk -c /etc/taos --backup --svr-key td_TaosData2026#
+# Generated at {dataDir}/dnode/config/master.bin.backup.{timestamp}
+```
+
+For the uses of the key backup file and how to restore it, see [1.6 Backing Up and Restoring Keys](#backup-and-restore-keys).
+
+### 0.5. Starting the Cluster According to Deployment
+
+**Single-node cluster**: start `taosd` after completing the backup, then continue to create an encrypted database.
+
+**New multi-node cluster**: you only need to generate the keys on the `firstEp` node. Subsequent nodes automatically obtain the keys through the cluster's internal synchronization mechanism when they join, so there is no need to generate them again on every node. Note that this automatic acquisition applies only to new nodes that have no local keys; if other nodes have previously run `taosk`, the startup sync forcibly overwrites them with the `firstEp` node's keys, and the original keys are kept only in `master.bin.bak.<timestamp>`. See [1.17 Cluster Key Sync at Startup](#key-sync-at-startup).
+
+**Existing running multi-node cluster**: other nodes do not automatically obtain the keys and must be distributed manually. Keep `taosd` stopped on all nodes and follow these steps:
+
+1. Copy the key backup file generated in [0.4 Backing Up Keys](#04-backing-up-keys) to the other nodes, and on each node run the following command to restore `master.bin` so that it is bound to the current node's machine code. Fill in the actual path of the backup file after `--machine-code` and the `SVR_KEY` password after `--svr-key`:
+
+```shell
+taosk -c /etc/taos \
+  --restore \
+  --machine-code /file_path/master.bin.backup.{timestamp} \
+  --svr-key td_TaosData2026#
+```
+
+2. Copy the `firstEp` node's `derived.bin` to `{dataDir}/dnode/config/derived.bin` on the other nodes. This file is not bound to machine code and can be copied directly.
+3. After confirming the keys on all nodes are consistent, start `taosd` on the nodes one by one.
+
+For detailed key distribution in a cluster, see [1.7 Key Distribution](#key-distribution).
+
+### 0.6. Creating an Encrypted Database
+
+After starting `taosd`, use `ENCRYPT_ALGORITHM` to specify an encryption algorithm and create an encrypted database, for example `SM4-CBC` or `AES-128-CBC`:
+
+```sql
+CREATE DATABASE secure_db ENCRYPT_ALGORITHM 'SM4-CBC';
+```
+
+The encryption algorithm cannot be modified after creation, see [1.14 Creating an Encrypted Database](#create-encrypted-database). Starting with `v3.4.0.0`, an audit database requires that `ENCRYPT_ALGORITHM` is not `none`, see [Audit and Compliance · Creating an Audit Database](./07-audit-and-compliance.md).
+
+### 0.7. Verifying Encryption Status
+
+Run the following queries to confirm that the encryption scope and the database encryption algorithm meet your expectations:
+
+```sql
+SELECT * FROM information_schema.ins_encrypt_status;
+SELECT name, `encrypt_algorithm` FROM information_schema.ins_databases;
+```
+
+For the query descriptions and example output, see [1.5 Viewing Encryption Status](#view-encryption-status).
+
+### 0.8. Hardware Upgrade and Machine Code Change
+
+After a server upgrade, maintenance, or hardware replacement, the machine code may change.
+
+At this point, do not regenerate the keys, and do not delete the original key files.
+
+Use the key backup file generated before the upgrade to restore `master.bin` so that it is re-bound to the current machine code; `derived.bin` is not bound to machine code and does not need to be restored or regenerated.
+
+1. **Back up before the upgrade**: run the following command before the machine code changes (ideally right after the first successful deployment). Fill in the `SVR_KEY` password after `--svr-key`. Save the generated key backup file, `derived.bin`, and the `SVR_KEY` password on at least two different physical media.
+
+```shell
+taosk -c /etc/taos --backup --svr-key td_TaosData2026#
+# Generated at {dataDir}/dnode/config/master.bin.backup.{timestamp}
+```
+
+2. **Stop the database**: use your existing operations approach to stop `taosd`, then perform the hardware upgrade. Do not directly start a node that uses the new machine code.
+
+```shell
+stop-all.sh
+```
+
+3. **Restore after the upgrade**: after the hardware upgrade completes, run the following command on the node whose machine code changed. Fill in the actual path of the key backup file generated before the upgrade after `--machine-code`, and the `SVR_KEY` password after `--svr-key`. Confirm that the original `{dataDir}/dnode/config/derived.bin` still exists and has not been modified.
+
+```shell
+taosk -c /etc/taos \
+  --restore \
+  --machine-code /file_path/master.bin.backup.{timestamp} \
+  --svr-key td_TaosData2026#
+```
+
+4. **Start and verify**: start `taosd`, and after confirming the service is normal, check the encryption status. In a multi-node cluster where only some nodes were upgraded, restore `master.bin` respectively on the nodes whose machine code changed; all nodes continue to use the same `derived.bin`. Do not copy one node's `master.bin` directly to other nodes.
+
+```shell
+start-all.sh -S
 ```
 
 ```sql
-CREATE DATABASE secure_db
-  ENCRYPT_ALGORITHM 'SM4-CBC';
-
-SELECT *
-FROM information_schema.ins_encrypt_status;
-
-SELECT
-  name,
-  `encrypt_algorithm`
-FROM information_schema.ins_databases;
+SELECT * FROM information_schema.ins_encrypt_status;
 ```
 
-Starting with `v3.4.0.0`, audit databases require `ENCRYPT_ALGORITHM` to be non-`none`; see [Audit and Compliance · Create an Audit Database](./07-audit-and-compliance.md#create-audit-database).
+If you did not generate a key backup file before the upgrade, or the backup file and `SVR_KEY` password are unavailable, you may be unable to recover encrypted data. Do not regenerate keys or delete the encrypted database in this case; first investigate along the backup restoration flow. For the complete operations, see [3.1 Machine Code Change](#machine-code-change).
 
-### 1.2 Key Hierarchy
+## 1. Storage Security (TDE)
+
+### 1.1 Storage Security Overview {#storage-security-overview}
+
+TDengine supports transparent data encryption (Transparent Data Encryption, TDE): it encrypts static data files to reduce the risk of an attacker bypassing the database and reading sensitive information directly from the file system. Applications are unaware of encryption and require no business code changes. Built-in support includes Chinese commercial cryptography algorithms such as SM4 and AES in CBC mode.
+
+The symmetric algorithms available for databases are `SM4-CBC`, `AES-128-CBC`, and symmetric custom algorithms. For all built-in algorithms and their uses, see [Encryption Algorithm Management](#encrypt-algorithm-management).
+
+Starting with `v3.4.0.0`, an audit database requires that `ENCRYPT_ALGORITHM` is not `none`, see [Audit and Compliance · Creating an Audit Database](./07-audit-and-compliance.md).
+
+Key management uses **machine-code binding**: keys are protected by the machine code and stored locally, rather than in a third-party KMS. After a data file is copied to another machine, the machine code change prevents the key from being derived, so the file cannot be read. Encryption covers write-ahead logs, metadata, and time-series data files; after encryption, the compression ratio is unchanged and write and query performance typically degrades only slightly.
+
+:::note
+Storage security depends on the machine code. Some virtualization/container environments may not provide a machine code, or the machine code may change; confirm this before deployment.
+:::
+
+### 1.2 Key Hierarchy {#key-hierarchy}
 
 | Key | Purpose | Updatable |
-|---|---|---|
-| `SVR_KEY` (server master key) | Encrypts the database master key and system-level information, and binds them to machine hardware. | Yes |
-| `DB_KEY` (database master key) | Encrypts derived keys. | Yes |
-| `CFG_KEY` (configuration encryption key) | Encrypts configuration files. | No, after generation |
-| `META_KEY` (metadata encryption key) | Encrypts metadata files. | No, after generation |
-| `DATA_KEY` (time-series data encryption key) | Encrypts time-series data files and related logs. | No, after generation |
+|-----|---------|-----------|
+| `SVR_KEY` (server master key) | Encrypts database master keys and system-level information, bound to machine hardware | Yes |
+| `DB_KEY` (database master key) | Encrypts derived keys | Yes |
+| `CFG_KEY` (config encryption key) | Encrypts configuration files | No after generation |
+| `META_KEY` (metadata encryption key) | Encrypts metadata files | No after generation |
+| `DATA_KEY` (time-series data encryption key) | Encrypts time-series data files and related logs | No after generation |
 
-The dependency chain is: `SVR_KEY` -> `DB_KEY` -> (`CFG_KEY` / `META_KEY` / `DATA_KEY`).
+The five keys are split into two groups, organized by the **encryption storage chain**, and stored in two files:
 
-### 1.3 Generate Keys
+- `master.bin`: `SVR_KEY` is encrypted by the machine code (bound to machine code); `DB_KEY` is encrypted by `SVR_KEY`.
+- `derived.bin`: the three working keys `CFG_KEY` / `META_KEY` / `DATA_KEY` are encrypted by `DB_KEY` and are not bound to machine code.
 
-Use the Enterprise `taosk` tool to generate keys:
+The encryption storage relationship is `machine code -> SVR_KEY -> DB_KEY -> (CFG_KEY / META_KEY / DATA_KEY)`.
+
+:::note
+The arrows here represent the **encryption storage chain**, not the generation source.
+
+- `CFG_KEY` / `META_KEY` are randomly generated only when you pass `--encrypt-config` / `--encrypt-metadata`, and neither can be rebuilt from any key parameter; if lost, you can only rely on a backup or copy `derived.bin`.
+- `DATA_KEY` is randomly generated if not specified and cannot be rebuilt; it can only be rebuilt with the same key if it was explicitly specified via `taosk --encrypt-data` at creation time.
+- `master.bin` is bound to machine code and must be restored via `taosk --backup` / `--restore`.
+- `derived.bin` is not bound to machine code and can be copied directly for distribution.
+
+:::
+
+### 1.3 Key Loss Impact Matrix {#key-loss-impact-matrix}
+
+Key loss scenarios include regenerating keys with a new password, losing key files, and corrupted or tampered key files.
+
+:::note
+With encryption enabled, `taosd` maintains a fingerprint file `key_verify.dat` under `{dataDir}/dnode/config`. The file records the result of encrypting a fixed internal plaintext with each key, and is used on every startup to check that the current keys match those at initialization; startup fails on mismatch. The file does not contain the keys and is recreated after a successful key verification if missing.
+:::
+
+| Missing key ↓ \ Object → | taosd process startup | Config files (*.json) | SDB metadata (sdb.data) | Mnode WAL | Time-series data (TSDB/WAL/BSE) | User password auth |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **SVR_KEY** | ✗ Startup fails | ✗ | ✗ | ✗ | ✗ | ✗ |
+| **DB_KEY** | ✗ Startup fails | ✗ | ✗ | ✗ | ✗ | ✗ |
+| **CFG_KEY** | ⚠️ Conditional | **✗** | ✓ | ✓ | ✓ | ✓ |
+| **META_KEY** | ⚠️ Conditional | ✓ | **✗** | **✗** | ✓ | ✓ |
+| **DATA_KEY** | ⚠️ Conditional | ✓ | ✓ | ✓ | **✗** | **✗** |
+| **All lost** | ✗ Startup fails | ✗ | ✗ | ✗ | ✗ | ✗ |
+
+> ✗=cannot decrypt / unavailable; ✓=unaffected; ⚠️=**whether startup succeeds depends on whether the relevant object was encrypted** (see below).
+
+**Detailed impact on taosd startup (the ⚠️ rows):**
+
+| Missing key | Startup result | Hangs / restricted phase |
+|-------------|----------------|--------------------------|
+| **SVR_KEY / DB_KEY / All** | ❌ **Always fails to start** | master/derived cannot be decrypted → no working key → reading encrypted config fails, **exits early in startup** |
+| **CFG_KEY** | ⚠️ Depends on whether config is encrypted | If encrypted → reading dnode.json etc. fails, **exits early in startup**; if not encrypted, config reading is unaffected |
+| **META_KEY** | ⚠️ Process can start but mnode cannot | Process can be brought up if CFG is normal; but mnode fails when reading sdb.data → **SDB load fails**, never enters the normal working state |
+| **DATA_KEY** | ⚠️ Can start but with limited function | Process can start if config / SDB are normal; but vnode load fails when an encrypted database exists, and user password authentication fails |
+| **All lost** | ❌ Always fails to start | Same as the SVR_KEY row, fails early in startup |
+
+### 1.4 Generating Keys {#generate-keys}
+
+Use the enterprise `taosk` tool to generate keys:
 
 ```shell
 taosk -c /etc/taos \
   --set-cfg-algorithm sm4 \
   --set-meta-algorithm sm4 \
-  --encrypt-server [svr_key] \
-  --encrypt-database [db_key] \
+  --encrypt-server [SVR_KEY] \
+  --encrypt-database [DB_KEY] \
   --encrypt-config \
   --encrypt-metadata \
-  --encrypt-data [data_key]
+  --encrypt-data [DATA_KEY]
 ```
 
 Main parameters:
 
 | Parameter | Description |
-|---|---|
-| `-c` | Configuration directory; default `/etc/taos`. |
-| `-d` | Data directory (`dataDir`); can be omitted if the configuration referenced by `-c` already contains the correct `dataDir`. |
-| `--set-cfg-algorithm` | Configuration-file encryption algorithm: `sm4`, `aes` (AES-128), or `aes256` (AES-256); default `sm4`. |
-| `--set-meta-algorithm` | Metadata encryption algorithm: `sm4`, `aes` (AES-128), or `aes256` (AES-256); default `sm4`. |
-| `--set-digest-algorithm` | Digest algorithm for encrypted-file integrity checks: `sm3` or `sha256`; default `sm3`. |
-| `--encrypt-server` | Enables the server master key; `SVR_KEY` can be specified, otherwise it is generated automatically. |
-| `--encrypt-database` | Enables the database master key; `DB_KEY` can be specified, otherwise it is generated automatically. |
-| `--encrypt-config` | Enables configuration-file encryption and generates `CFG_KEY`. |
-| `--encrypt-metadata` | Enables metadata encryption and generates `META_KEY`. |
-| `--encrypt-data` | Enables data-file encryption; `DATA_KEY` can be specified, otherwise it is generated automatically. |
+|-----------|-------------|
+| `-c` | Configuration file directory, default `/etc/taos` |
+| `-d` | Data directory (`dataDir`); can be omitted if the config corresponding to `-c` already contains the correct `dataDir` |
+| `--set-cfg-algorithm` | Config file encryption algorithm: `sm4`, `aes`, default `sm4` |
+| `--set-meta-algorithm` | Metadata encryption algorithm: `sm4`, `aes`, default `sm4` |
+| `--encrypt-server` | Enables the server master key; a password can be specified, otherwise it is auto-generated. **The password must be recorded and saved** |
+| `--encrypt-database` | Enables the database master key; a password can be specified, otherwise it is auto-generated. **The password must be recorded and saved** |
+| `--encrypt-config` | Enables configuration file encryption and auto-generates a password |
+| `--encrypt-metadata` | Enables metadata encryption and auto-generates a password |
+| `--encrypt-data` | Enables data file encryption; a password can be specified, otherwise it is auto-generated. **The password must be recorded and saved** |
 
 Examples:
 
 ```shell
-# Generate all keys with the default SM4 algorithm
+# Generate all keys (default SM4)
 taosk -c /etc/taos \
-  --encrypt-server \
-  --encrypt-database \
+  --encrypt-server  \
+  --encrypt-database  \
   --encrypt-config \
   --encrypt-metadata \
-  --encrypt-data
+  --encrypt-data 
 
 # Specify keys and mix algorithms
 taosk -c /etc/taos \
   --set-cfg-algorithm aes \
   --set-meta-algorithm sm4 \
-  --encrypt-server mysvr123 \
-  --encrypt-database mydb4567 \
+  --encrypt-server td_TaosData2026#1 \
+  --encrypt-database td_TaosData2026#2 \
   --encrypt-config \
   --encrypt-metadata \
-  --encrypt-data oldkey123
+  --encrypt-data td_TaosData2026#3
 ```
 
 Key file locations:
@@ -135,26 +296,12 @@ Key file locations:
 - `{dataDir}/dnode/config/master.bin`: `SVR_KEY`, `DB_KEY`
 - `{dataDir}/dnode/config/derived.bin`: `CFG_KEY`, `META_KEY`, `DATA_KEY`
 
-### 1.4 View and Edit Encrypted Configuration Files
-
-```shell
-# View, automatically loading keys and decrypting for display
-taosk -d /var/lib/taos --view-config /path/to/encrypted_config.json
-
-# Edit, decrypting to an editor and writing back only if changed
-taosk -d /var/lib/taos --edit-file /path/to/encrypted_config.json
-```
-
-The edit flow loads `CFG_KEY` from the data directory, decrypts to a temporary file with `0600` permissions, opens `$EDITOR` or `vi`, detects changes with SHA-256, writes back with encryption if changed, and cleans up the temporary file. `CFG_KEY` must already have been generated with `--encrypt-config`. You can set the editor with `EDITOR=nano`. If you exit without saving, the file is not modified.
-
-### 1.5 View Encryption Status
+### 1.5 Viewing Encryption Status {#view-encryption-status}
 
 ```sql
 SHOW ENCRYPT_STATUS;
-
 -- Equivalent
-SELECT *
-FROM information_schema.ins_encrypt_status;
+SELECT * FROM information_schema.ins_encrypt_status;
 ```
 
 Example output:
@@ -168,16 +315,53 @@ Example output:
 ```
 
 | Field | Description |
-|---|---|
-| `encrypt_scope` | Scope: `config` / `metadata` / `data`. |
-| `algorithm` | Algorithm in use. |
-| `status` | `enabled` or `disabled`. |
+|-------|-------------|
+| `encrypt_scope` | Scope: `config` / `metadata` / `data` |
+| `algorithm` | Algorithm in use |
+| `status` | `enabled` or `disabled` |
 
-For system table fields, see [INS_ENCRYPT_STATUS](../05-tdengine-sql/09-system-info/01-meta.md#ins_encrypt_status). For historical key status, see [SHOW ENCRYPTIONS](../05-tdengine-sql/09-system-info/03-show.md#show-encryptions).
+For the system table fields, see [INS_ENCRYPT_STATUS](../05-tdengine-sql/09-system-info/01-meta.md#ins_encrypt_status); for historical key status, see [SHOW ENCRYPTIONS](../05-tdengine-sql/09-system-info/03-show.md#show-encryptions).
 
-### 1.6 Update Keys
+### 1.6 Backing Up and Restoring Keys {#backup-and-restore-keys}
 
-Only `SVR_KEY` and `DB_KEY` can be updated. `CFG_KEY`, `META_KEY`, and `DATA_KEY` cannot be changed after generation.
+Backup generates a portable copy that is **not bound to machine code**, convenient for migration or machine code changes; on restore it is re-bound to the current machine code.
+
+```shell
+# Backup (must provide the correct SVR_KEY for verification)
+taosk -c /etc/taos --backup --svr-key SVR_KEY
+# Generated at {dataDir}/dnode/config/master.bin.backup.{timestamp}
+
+# Restore (must provide the correct SVR_KEY for verification)
+taosk -c /etc/taos \
+  --restore \
+  --machine-code /path/to/backup_file \
+  --svr-key SVR_KEY
+```
+
+The backup file is not bound to machine code; with the backup file and `SVR_KEY` you can restore the keys.
+
+### 1.7 Key Distribution {#key-distribution}
+
+Encryption key management differs between single-node and cluster scenarios. A single-node cluster can start after key initialization. A multi-node cluster requires key distribution so that all nodes use consistent keys, and is divided into **new clusters** and **existing running clusters**.
+
+1. New cluster
+
+Creating a new cluster only requires running `taosk` on the `firstEp` node to generate keys; subsequent nodes automatically obtain the keys through the cluster's internal synchronization mechanism when they join, so there is no need to run it on every node.
+
+2. Existing running cluster
+
+To enable encryption on an existing running cluster, first generate the keys on the `firstEp` node; other nodes do not automatically obtain the keys and must be distributed manually:
+
+- `master.bin` (`SVR_KEY` / `DB_KEY`) is bound to machine code and cannot be copied directly. It must be restored on the other node via `taosk --backup` + `taosk --restore` to bind to that node's machine code, see [1.16 Key Files and Login Authentication](#key-files-and-login-auth) and [1.6 Backing Up and Restoring Keys](#backup-and-restore-keys).
+- `derived.bin` (`CFG_KEY` / `META_KEY` / `DATA_KEY`) is not bound to machine code and is identical across nodes in the cluster, so it can be copied directly with `scp`.
+
+> You should stop `taosd` on all nodes when enabling encryption.
+>
+> In a multi-node cluster environment, all dnodes must use consistent keys; otherwise nodes may fail validation and be unable to join or start.
+
+### 1.8 Updating Keys {#update-keys}
+
+Only `SVR_KEY` and `DB_KEY` can be updated; `CFG_KEY` / `META_KEY` / `DATA_KEY` cannot be changed after generation.
 
 **Offline (`taosk`)**:
 
@@ -187,223 +371,176 @@ taosk -c /etc/taos --update-svrkey new_svr_key --update-dbkey new_db_key
 systemctl start taosd
 ```
 
-**Online (SQL, administrator privileges required)**:
+**Online (SQL, requires administrator privileges)**:
 
 ```sql
 ALTER SYSTEM SET SVR_KEY 'new_svr_key';
-
 ALTER SYSTEM SET DB_KEY 'new_db_key';
 ```
 
-### 1.7 Key Backup and Recovery
+:::note
+In versions before `v3.4.1.17`, using the online method (`ALTER SYSTEM SET`) to change `SVR_KEY` / `DB_KEY` only affects the mnode leader and does not auto-sync to other nodes; upgrading to a newer version syncs automatically. The offline method carries a failure risk that depends on machine-code validation, so always complete [1.6 Backing Up and Restoring Keys](#backup-and-restore-keys) before a production change.
+:::
 
-Backup generates a portable copy that is **not bound to the machine code**, making migration easier. Restore binds it to the current machine code.
-
-```shell
-# Backup; requires the correct SVR_KEY for verification
-taosk -c /etc/taos --backup --svr-key your_svr_key
-# Generated under {dataDir}/dnode/config/master.bin.backup.{timestamp}
-
-# Restore on a new machine
-taosk -c /etc/taos \
-  --restore \
-  --machine-code /path/to/backup_file \
-  --svr-key your_svr_key
-```
-
-The backup file is not bound to the machine code. Anyone who has the backup file and `SVR_KEY` can restore the keys. You can encrypt the backup again with an SM2 or RSA public key. Restore then also requires the matching private key, which reduces the risk that the backup is exposed while it is transferred or stored:
-
-```shell
-# Encrypt the backup with an SM2 public key
-taosk -c /etc/taos --backup --svr-key your_svr_key \
-  --backup-algorithm sm2 \
-  --public-key /path/to/sm2-public.pem
-
-# Restore with the matching private key
-taosk -c /etc/taos --restore \
-  --machine-code /path/to/backup_file \
-  --svr-key your_svr_key \
-  --private-key /path/to/sm2-private.pem
-```
-
-| Parameter | Description |
-| --- | --- |
-| `--backup-algorithm` | Encryption algorithm for the backup file: `sm2` or `rsa`. If omitted, the backup is not encrypted further. |
-| `--public-key` | Public key file in PEM format. For `rsa`, the key must be at least 2048 bits. |
-| `--private-key` | Private key file in PEM format used during restore. It must match the public key used for the backup. |
-
-Generate an SM2 key pair with OpenSSL 3.0 or later that supports SM2:
-
-```shell
-openssl genpkey -algorithm SM2 -out sm2-private.pem
-openssl pkey -in sm2-private.pem -pubout -out sm2-public.pem
-```
-
-### 1.8 Key Expiration Policy
+### 1.9 Key Expiration Policy
 
 ```sql
 ALTER SYSTEM SET KEY_EXPIRATION 90 DAYS STRATEGY 'ALARM';
 ```
 
-Current strategy option: `ALARM`, which emits an alarm in logs when the key expires.
+Current strategy option: `ALARM` — logs a warning when the key expires.
 
-### 1.9 Configuration File Behavior Changes
+### 1.10 Configuration File Behavior Changes {#config-file-behavior-changes}
 
 After enabling configuration encryption (`CFG_KEY`):
 
-1. **Configuration files usually take effect only on first startup**: later direct edits to `taos.cfg` often no longer take effect.
-2. **Runtime configuration changes go through SQL**: for example, `ALTER DNODE 1 'debugFlag' '143';` with the required privileges.
+1. **The configuration file `taos.cfg` only takes effect at first startup**: editing `taos.cfg` after startup no longer takes effect.
+2. **Runtime configuration changes go through SQL**: for example, `ALTER DNODE 1 'debugFlag' '143';` (requires the corresponding privilege).
 
-Use `taosk --view-config` or `--edit-file` to view or modify encrypted configuration files.
+Use `taosk --view-config` / `--edit-file` to view or modify encrypted parameter files.
 
-### 1.10 Transparent Encryption Scope
+### 1.11 Transparent Encryption Scope
 
-| Scope | Required Key | Typical Objects |
-|---|---|---|
-| Configuration files | `CFG_KEY` | `dnode.info` / `dnode.json`, `mnode.json`, `raft_*.json`, `vnodes.json` / `vnode.json`, and similar files. |
-| Metadata | `META_KEY` | mnode SDB, snode checkpoints, and similar metadata. |
-| Data files | `DATA_KEY` | TSDB, WAL, STT, TDB / BSE, and other index files. |
+| Scope | Required key | Typical objects |
+|-------|--------------|-----------------|
+| Configuration files | `CFG_KEY` | `dnode.info` / `dnode.json`, `mnode.json`, `raft_*.json`, `vnodes.json` / `vnode.json`, etc. |
+| Metadata | `META_KEY` | mnode SDB, snode checkpoint, etc. |
+| Data files | `DATA_KEY` | TSDB, WAL, STT, TDB / BSE index files, etc. |
 
-Encrypted files may start with the plaintext marker `tdEncrypt`, which is used to identify encrypted files and avoid repeated encryption.
+Encrypted files may contain a plaintext identifier header `tdEncrypt` at the beginning, used to identify files and avoid double encryption.
 
-#### 1.10.1 Relationship with `encryptAlgorithm` / `encryptScope`
+#### 1.11.1 Relationship with `encryptAlgorithm` / `encryptScope`
 
-The Enterprise parameters [encryptAlgorithm](../12-operations-and-tooling/03-components/01-taosd.md) and [encryptScope](../12-operations-and-tooling/03-components/01-taosd.md), introduced in `v3.3.0.0`, still exist in `taos.cfg`. They declare algorithm and encryption-scope combinations such as `tsdb`, `vnode_wal`, `sdb`, `mnode_wal`, and `all`. Starting with `v3.4.2.0`, `encryptScope` also supports `query_spill` to encrypt temporary files spilled by queries when memory is insufficient.
+`taos.cfg` still retains the enterprise parameters `encryptAlgorithm` and `encryptScope` (introduced in `v3.3.0.0`), used to declare algorithm and encryption scope combinations (such as `tsdb`, `vnode_wal`, `sdb`, `mnode_wal`, `all`). Starting with `v3.4.2.0`, `encryptScope` adds `query_spill` for encrypting temporary files spilled to disk when queries run out of memory.
 
-**For v3.4+ deployments, use `taosk` hierarchical keys plus database-level `ENCRYPT_ALGORITHM` as the main path**. `encryptAlgorithm` / `encryptScope` remain compatibility and scope-declaration parameters; do not treat them as a separate equivalent main workflow. For custom algorithm SO paths, see [encryptExtDir](../12-operations-and-tooling/03-components/01-taosd.md).
+**For v3.4+, we recommend `taosk` hierarchical keys + database-level `ENCRYPT_ALGORITHM` as the primary path**; `encryptAlgorithm` / `encryptScope` are compatibility and scope-declaration parameters. Do not treat them as two non-equivalent "primary flows". The custom algorithm `.so` path is described under `encryptExtDir` in `taos.cfg`.
 
-### 1.11 Version Compatibility {#version-compatibility}
+### 1.12 Version Compatibility {#version-compatibility}
 
-- Upgrading from a version that does not support storage security to a version that does is generally supported.
+- Upgrading from a version that does not support storage security to a version that does runs normally.
+- If `v3.3` used encryption, when upgrading to `v3.4`, you must set the `DATA_KEY` password to the same value it was before startup.
 - Encrypted databases from historical versions can be migrated compatibly by specifying `DATA_KEY` and related options, depending on the actual upgrade notes.
 - After storage security is enabled, **do not roll back** to historical versions that do not support storage security.
 - The `v3.3`-era single-key flow such as `CREATE ENCRYPT_KEY` / `taosd -y` is retained only for compatibility understanding. New deployments should use `taosk`.
+- From `v3.5.0.0`, a node synchronizes its keys with dnode 1 on every startup (see [Cluster Key Sync at Startup](#key-sync-at-startup)). During a rolling upgrade, upgrade and restart dnode 1 first. Nodes running an older version do not recognize the new sync message and are not prevented from starting.
 
-### 1.12 Encryption Algorithm Management {#encrypt-algorithm-management}
+### 1.13 Encryption Algorithm Management {#encrypt-algorithm-management}
 
-TDengine Enterprise includes Chinese commercial cryptography algorithms and international standard algorithms, covering symmetric encryption, digests, and asymmetric encryption. You can also add custom algorithms. Manage them in the taosExplorer UI or with SQL.
+The enterprise edition includes Chinese commercial cryptography algorithms and international-standard algorithms, covering symmetric encryption, digests, and asymmetric encryption, and supports plugging in custom algorithms as needed. Algorithms can be managed through the visual interface of taosExplorer or through SQL.
 
-#### 1.12.1 Built-in Algorithms
+#### 1.13.1 Built-in Algorithms
 
-| `id` | `algorithm_id` | Type | Standard | Key or digest length | Primary use |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `SM4-CBC` | Symmetric encryption | GB/T 32907-2016 | 128-bit key | Database, configuration, metadata, and user-password encryption |
-| 2 | `AES-128-CBC` | Symmetric encryption | FIPS 197 | 128-bit key | Database, configuration, and metadata encryption |
-| 7 | `AES-256-CBC` | Symmetric encryption | FIPS 197 | 256-bit key | Database, configuration, and metadata encryption |
-| 3 | `SM3` | Digest | GB/T 32905-2016 | 256-bit digest | Encrypted-file integrity, SM2 TLS, and the SQL function `SM3()` |
-| 4 | `SHA-256` | Digest | FIPS 180-4 | 256-bit digest | Encrypted-file integrity, TLS, and the SQL function `SHA2()` |
-| 5 | `SM2` | Asymmetric encryption | GB/T 32918-2016 | 256-bit key | SM2 TLS certificates and key-backup encryption |
-| 6 | `RSA` | Asymmetric encryption | RFC 8017 (PKCS #1) | 2048 bits or more | TLS certificates and key-backup encryption |
+| `id` | `algorithm_id` | Type | Standard | Key or digest length | Main use |
+|------|----------------|------|----------|----------------------|----------|
+| 1 | `SM4-CBC` | Symmetric | GB/T 32907-2016 | 128-bit key | Database, config, metadata, and user password encryption |
+| 2 | `AES-128-CBC` | Symmetric | FIPS 197 | 128-bit key | Database, config, and metadata encryption |
+| 7 | `AES-256-CBC` | Symmetric | FIPS 197 | 256-bit key | Database, config, and metadata encryption |
+| 3 | `SM3` | Digest | GB/T 32905-2016 | 256-bit digest | Encrypted file integrity verification, GM TLS |
+| 4 | `SHA-256` | Digest | FIPS 180-4 | 256-bit digest | Encrypted file integrity verification, TLS, SQL function `SHA2()` |
+| 5 | `SM2` | Asymmetric | GB/T 32918-2016 | 256-bit key | GM TLS certificates, key backup file encryption |
+| 6 | `RSA` | Asymmetric | RFC 8017 (PKCS #1) | 2048 bits or more | TLS certificates, key backup file encryption |
 
 Notes:
 
-- An RSA key shorter than 2048 bits is rejected.
+- RSA is rejected when the key length is less than 2048 bits.
 - Built-in algorithms are maintained by the system and cannot be modified or deleted.
 
-#### 1.12.2 Uses and Configuration
+#### 1.13.2 Algorithm Uses and Configuration
 
-| Use | Algorithms | How to configure |
-| --- | --- | --- |
-| Time-series data encryption | `SM4-CBC`, `AES-128-CBC`, `AES-256-CBC`, or a custom symmetric algorithm | Set `ENCRYPT_ALGORITHM` when creating the database. See section 1.13 below. |
-| Configuration and metadata encryption | `sm4`, `aes`, `aes256` | `taosk --set-cfg-algorithm` and `--set-meta-algorithm`. See section 1.3. |
-| Encrypted storage of user passwords | `SM4` | Enabled automatically after `DATA_KEY` is generated. See section 1.14 below. |
-| Encrypted-file integrity | `sm3`, `sha256` | `taosk --set-digest-algorithm`. See section 1.3. |
-| Transport encryption | SM2 certificates with SM4 / SM3 suites; RSA / ECC certificates with AES / SHA-256 suites | TLS parameters in `taos.cfg`. See [Full-Trace Transport Security and Compression · SM2 TLS](./02-full-trace-transport.md#gm-tls). |
-| Key-backup encryption | `sm2`, `rsa` | `taosk --backup --backup-algorithm`. See section 1.7. |
-| Encryption and digests in SQL | SM4, AES, SM3, SHA-2 | `SM4_ENCRYPT`, `SM4_DECRYPT`, `AES_ENCRYPT`, `AES_DECRYPT`, `SM3`, and `SHA2`. See [Functions](../05-tdengine-sql/04-data-query/03-function.md). |
+| Use | Available algorithms | Configuration method |
+|-----|----------------------|----------------------|
+| Time-series data encryption | `SM4-CBC`, `AES-128-CBC`, or symmetric custom algorithms | Specify `ENCRYPT_ALGORITHM` when creating the database, see [1.14 Creating an Encrypted Database](#create-encrypted-database) below |
+| Config file / metadata encryption | `sm4`, `aes` | `taosk --set-cfg-algorithm`, `--set-meta-algorithm`, see [1.4 Generating Keys](#generate-keys) |
+| User password encryption at rest | `SM4` | Automatically enabled after `DATA_KEY` is generated, see [1.15 Encrypting User Passwords](#encrypt-user-passwords) below |
+| Transport encryption | SM2 certificates with SM4 / SM3 suites; RSA / ECC certificates with AES / SHA-256 suites | TLS parameters in `taos.cfg`, see [Full-Chain Transport Security · GM TLS](./02-full-trace-transport.md#gm-tls) |
+| SQL encrypt / decrypt / digest functions | SM4, AES, SM3, SHA-2 | `SM4_ENCRYPT`, `SM4_DECRYPT`, `AES_ENCRYPT`, `AES_DECRYPT`, `SM3`, `SHA2` functions, see [Built-in Functions](../05-tdengine-sql/04-data-query/03-function.md) |
 
-**Encrypted-file integrity**: when `taosk` encrypts configuration, metadata, and key files, it calculates a digest of the plaintext with the algorithm given by `--set-digest-algorithm` and writes the digest into the encrypted file header. `taosd` and `taosk` decrypt the file and then check the digest. A mismatch means the file was altered or damaged. The file is not loaded, and the log records `encrypted file digest mismatch` together with the file path. An encrypted file that has no digest skips the check. Updating the keys (section 1.6) writes the digest.
+#### 1.13.3 Managing Encryption Algorithms via taosExplorer {#encrypt-algorithm-explorer}
 
-#### 1.12.3 Manage Algorithms in taosExplorer {#encrypt-algorithm-explorer}
+taosExplorer provides an **Encryption Algorithm** management page where you can view all algorithms and add and delete custom algorithms in the browser, without writing SQL.
 
-taosExplorer provides an **Encryption Algorithms** page. You can view every algorithm and add or delete custom algorithms in the browser, without writing SQL.
+**Privileges required**
 
-**Privileges**
+- View the algorithm list: users whose `SYSINFO` attribute is `1`.
+- Add and delete custom algorithms: users with the `SYSSEC` role; when separation of powers is not enabled, `root`.
 
-- View the algorithm list: a user whose `SYSINFO` attribute is `1`.
-- Add or delete a custom algorithm: a user with the `SYSSEC` role. When separation of powers is not enabled, this is `root`.
+**Viewing algorithms**
 
-**View algorithms**
+1. Log in to taosExplorer, then in the left menu choose **System Management** > **Security** > **Encryption Algorithms**.
+2. The page lists all algorithms; the columns include **ID**, **Algorithm ID**, **Name**, **Type**, **Source**, **OpenSSL Name**, **Description**, and **Reference Count**. **Reference Count** indicates the number of databases currently using that algorithm.
+3. You can filter by **Type** (symmetric encryption, digest, asymmetric encryption) and **Source** (built-in, custom), and search by algorithm ID or name in the search box.
+4. Click a row to view algorithm details on the right, including the list of databases that reference that algorithm.
 
-1. Sign in to taosExplorer and open **System Management** > **Security** > **Encryption Algorithms**.
-2. The page lists every algorithm. Columns are **ID**, **Algorithm ID**, **Name**, **Type**, **Source**, **OpenSSL Name**, **Description**, and **References**. **References** is the number of databases that currently use the algorithm.
-3. Filter by **Type** (symmetric encryption, digest, or asymmetric encryption) and **Source** (built-in or custom), or search by algorithm ID or name.
-4. Click a row to show the algorithm details, including the databases that reference it.
+**Adding a custom algorithm**
 
-**Add a custom algorithm**
+1. First place the OpenSSL provider dynamic library that implements the custom algorithm in the path specified by `encryptExtDir`, then restart `taosd` on all dnodes so it is loaded, see [1.13.5 Integrating a Custom Algorithm](#integrating-custom-algorithms) below.
+2. On the **Encryption Algorithms** page click **+ Add Algorithm** and fill in the following fields.
 
-1. Put the OpenSSL provider library that implements the algorithm in the path given by [`encryptExtDir`](../12-operations-and-tooling/03-components/01-taosd.md), and restart `taosd` on every dnode so that it loads the library. See section 1.12.5 below.
-2. On the **Encryption Algorithms** page, click **+ Add Algorithm** and fill in the form:
+| Form field | Required | Description | Corresponding SQL clause |
+|------------|----------|-------------|--------------------------|
+| Algorithm ID | Yes | Globally unique; used in `ENCRYPT_ALGORITHM` when creating a database | `CREATE ENCRYPT_ALGR 'id'` |
+| Name | Yes | Algorithm name | `ALGR_NAME` |
+| Type | Yes | Symmetric (CBC mode), digest, or asymmetric encryption | `ALGR_TYPE` |
+| OpenSSL Name | Yes | Algorithm name registered in the provider | `OSSL_ALGR_NAME` |
+| Description | No | A description for identification | `DESC` |
 
-    | Form field | Required | Description | SQL clause |
-    | --- | --- | --- | --- |
-    | Algorithm ID | Yes | Globally unique. Used in `ENCRYPT_ALGORITHM` when creating a database. | `CREATE ENCRYPT_ALGR 'id'` |
-    | Name | Yes | Algorithm name | `ALGR_NAME` |
-    | Type | Yes | Symmetric encryption (CBC mode), digest, or asymmetric encryption | `ALGR_TYPE` |
-    | OpenSSL name | Yes | Algorithm name registered in the provider | `OSSL_ALGR_NAME` |
-    | Description | No | Text that identifies the algorithm | `DESC` |
+3. Click **Detect**; taosExplorer checks on each dnode whether the provider is loaded and whether the algorithm can be found by **OpenSSL Name**, and runs an encryption/decryption self-test for symmetric algorithms. The **Submit** button is enabled only after all dnodes pass detection.
+4. Click **Submit**; the algorithm appears in the list with **Source** as **Custom** and can then be used when creating a database.
 
-3. Click **Test**. taosExplorer checks on every dnode that the provider is loaded, that the algorithm can be found by **OpenSSL name**, and, for a symmetric algorithm, that encryption and decryption succeed. **Submit** becomes available only after every dnode passes.
-4. Click **Submit**. The algorithm appears in the list with **Source** set to **Custom** and can be used when creating a database.
+**Deleting a custom algorithm**
 
-**Delete a custom algorithm**
+Find the algorithm in the list, click **Delete**, and confirm. When **Reference Count** is greater than `0`, it cannot be deleted; the page lists the databases that reference the algorithm, so you must delete these databases first. Built-in algorithms do not show a **Delete** button.
 
-Find the algorithm in the list, click **Delete**, and confirm. Deletion is blocked when **References** is greater than 0. The page lists the databases that use the algorithm; drop those databases first. Built-in algorithms do not show **Delete**.
+Adding and deleting operations are written to the audit log with operation names `createEncryptAlgr` and `dropEncryptAlgr`, see [Audit and Compliance](./07-audit-and-compliance.md).
 
-Adding and deleting are written to the audit log as `createEncryptAlgr` and `dropEncryptAlgr`. See [Audit and Compliance](./07-audit-and-compliance.md).
-
-#### 1.12.4 Manage Algorithms with SQL
+#### 1.13.4 Managing Encryption Algorithms via SQL
 
 View built-in and custom algorithms:
 
 ```sql
 SHOW ENCRYPT_ALGORITHMS;
-
--- More complete fields are available in information_schema.ins_encrypt_algorithms
+-- More complete fields see information_schema.ins_encrypt_algorithms
 ```
 
 Example output:
 
 ```text
 id | algorithm_id | name    | desc                     | type                        | source   | ossl_algr_name |
+====================================================================================================================
 1  | SM4-CBC      | SM4     | SM4 symmetric encryption | Symmetric Ciphers CBC mode  | build-in | SM4-CBC:SM4    |
 2  | AES-128-CBC  | AES     | AES symmetric encryption | Symmetric Ciphers CBC mode  | build-in | AES-128-CBC    |
 3  | SM3          | SM3     | SM3 digests              | Digests                     | build-in | SM3            |
 4  | SHA-256      | SHA-256 | SHA2 digests             | Digests                     | build-in | SHA-256        |
 5  | SM2          | SM2     | SM2 Asymmetric Cipher    | Asymmetric Ciphers          | build-in | SM2            |
 6  | RSA          | RSA     | RSA Asymmetric Cipher    | Asymmetric Ciphers          | build-in | RSA            |
-7  | AES-256-CBC  | AES     | AES symmetric encryption | Symmetric Ciphers CBC mode  | build-in | AES-256-CBC    |
 ```
 
 | Field | Description |
-| --- | --- |
-| `id` | Numeric identifier. Built-in algorithms start at 1, and custom algorithms start at 101. |
-| `algorithm_id` | Globally unique identifier, used when creating a database. |
-| `name` / `desc` | Name and description. |
-| `type` | For example, Symmetric Ciphers CBC mode, Asymmetric Ciphers, or Digests. |
-| `source` | `built-in` or `customized`. Some output displays `build-in`; use the query result. |
-| `ossl_algr_name` | Name in OpenSSL or the custom provider. |
+|-------|-------------|
+| `id` | Numeric ID; built-in starts at 1, custom starts at 101 |
+| `algorithm_id` | Globally unique ID (used when creating a database) |
+| `name` / `desc` | Name and description |
+| `type` | E.g. Symmetric Ciphers CBC mode, Asymmetric Ciphers, Digests |
+| `source` | `built-in` / `customized` (the UI may also show `build-in`; use the query result) |
+| `ossl_algr_name` | Name in OpenSSL / the custom provider |
 
-View one class of algorithm:
+View only one class of algorithm:
 
 ```sql
-SELECT
-  algorithm_id,
-  name,
-  `desc`
-FROM information_schema.ins_encrypt_algorithms
+SELECT algorithm_id, name, `desc` FROM information_schema.ins_encrypt_algorithms
 WHERE type = 'Digests';
 ```
 
 Add a custom algorithm:
 
 ```sql
-CREATE ENCRYPT_ALGR 'vigenere' ALGR_NAME 'vigenere' DESC 'my custom algr' ALGR_TYPE 'Symmetric_Ciphers_CBC_mode' OSSL_ALGR_NAME 'vigenere';
+CREATE ENCRYPT_ALGR 'vigenere' ALGR_NAME 'vigenere' DESC 'my custom algr'
+  ALGR_TYPE 'Symmetric_Ciphers_CBC_mode' OSSL_ALGR_NAME 'vigenere';
 ```
 
-`ALGR_TYPE` is `Symmetric_Ciphers_CBC_mode`, `Digests`, or `Asymmetric_Ciphers`. Only a custom algorithm of the symmetric type can be used in `ENCRYPT_ALGORITHM` when creating a database.
+`ALGR_TYPE` takes one of `Symmetric_Ciphers_CBC_mode`, `Digests`, or `Asymmetric_Ciphers`. Currently only symmetric custom algorithms can be used with `ENCRYPT_ALGORITHM` when creating a database.
 
-Delete a custom algorithm after nothing references it, for example after you `DROP` every database that uses it:
+Delete a custom algorithm (must first have no references, for example after `DROP`ping the databases that use the algorithm):
 
 ```sql
 DROP ENCRYPT_ALGR 'vigenere';
@@ -411,118 +548,303 @@ DROP ENCRYPT_ALGR 'vigenere';
 
 Built-in algorithms cannot be deleted.
 
-#### 1.12.5 Add a Custom Algorithm
+#### 1.13.5 Integrating a Custom Algorithm {#integrating-custom-algorithms}
 
-Implement a custom algorithm as a dynamic library that follows the OpenSSL provider interface (`.so` on Linux, `.dll` on Windows). `taosd` loads it at startup. The full procedure is:
+A custom algorithm must be implemented as an OpenSSL provider dynamic library (`.so` on Linux, `.dll` on Windows), loaded by `taosd` at startup. The full flow is as follows:
 
-1. Implement the algorithm with the OpenSSL provider interface. See [OpenSSL provider](https://docs.openssl.org/master/man7/provider/) and [OSSL_PROVIDER-default](https://docs.openssl.org/master/man7/OSSL_PROVIDER-default/). One library can contain several algorithms, distinguished by `OSSL_ALGR_NAME`.
-2. Copy the library to the same path on every dnode, and set [`encryptExtDir`](../12-operations-and-tooling/03-components/01-taosd.md) in each dnode's `taos.cfg` to that path. Only one file can be loaded.
-3. Restart `taosd` on each dnode so that it loads the library.
-4. Register the algorithm in taosExplorer or with `CREATE ENCRYPT_ALGR`.
-5. Create a database with the algorithm, write a small amount of data, and query it to confirm that encryption and decryption work.
+1. Implement the algorithm following the OpenSSL provider interface; see [OpenSSL provider](https://docs.openssl.org/master/man7/provider/) and [OSSL_PROVIDER-default](https://docs.openssl.org/master/man7/OSSL_PROVIDER-default/). One dynamic library can contain multiple algorithms, distinguished by `OSSL_ALGR_NAME`.
+2. Copy the dynamic library to the same path on all dnodes in the cluster, and specify that path with `encryptExtDir` in each dnode's `taos.cfg` (currently only a single file can be loaded).
+3. Restart `taosd` one by one so the library is loaded.
+4. Register the algorithm via taosExplorer or `CREATE ENCRYPT_ALGR`.
+5. Create a database with this algorithm, write and query a small amount of data, and confirm encryption and decryption work.
 
 :::warning
-A database encrypted with a custom algorithm depends on that library on every dnode. Before you delete or replace the library, or change `encryptExtDir`, confirm that no database references the algorithm. Otherwise `taosd` cannot read the data in those databases.
+Databases encrypted with a custom algorithm depend on that dynamic library on all dnodes. Before deleting or replacing the library or modifying `encryptExtDir`, confirm that no database references the algorithm; otherwise `taosd` cannot read the data of those databases.
 :::
 
-### 1.13 Create an Encrypted Database {#create-encrypted-database}
+### 1.14 Creating an Encrypted Database {#create-encrypted-database}
 
 ```sql
 CREATE DATABASE [IF NOT EXISTS] db_name [database_options]
 
 database_option: {
-  ENCRYPT_ALGORITHM {'none' | 'SM4-CBC' | 'AES-128-CBC' | 'AES-256-CBC' | ...}
+  ENCRYPT_ALGORITHM {'none' | 'SM4-CBC' | 'AES-128-CBC' | ...}
 }
 ```
 
-- `ENCRYPT_ALGORITHM`: default `none`. To encrypt, use an `algorithm_id` whose type is Symmetric Ciphers CBC mode from `SHOW ENCRYPT_ALGORITHMS`. For full DDL, see [Databases](../05-tdengine-sql/02-ddl/01-database.md).
-- The encryption algorithm **cannot be changed after database creation**.
-- Before creating an encrypted database, generate `DATA_KEY` with `taosk --encrypt-data`.
+- `ENCRYPT_ALGORITHM`: default `none`. When encrypting, use the `algorithm_id` of type Symmetric Ciphers CBC mode from `SHOW ENCRYPT_ALGORITHMS`. For the full DDL, see [Database](../05-tdengine-sql/02-ddl/01-database.md).
+- **The encryption algorithm cannot be modified after creation**.
+- Before creating an encrypted database, you must have generated `DATA_KEY` via `taosk --encrypt-data`.
 
 ```sql
-CREATE DATABASE db1
-  ENCRYPT_ALGORITHM 'SM4-CBC';
-
-CREATE DATABASE db2
-  ENCRYPT_ALGORITHM 'AES-128-CBC';
-
-CREATE DATABASE db3
-  ENCRYPT_ALGORITHM 'AES-256-CBC';
-
-CREATE DATABASE db4;  -- Not encrypted
+CREATE DATABASE db1 ENCRYPT_ALGORITHM 'SM4-CBC';
+CREATE DATABASE db2 ENCRYPT_ALGORITHM 'AES-128-CBC';
+CREATE DATABASE db3;   -- no encryption
 ```
 
-View database-level configuration:
+View the database-level configuration:
 
 ```sql
-SELECT
-  name,
-  `encrypt_algorithm`
-FROM information_schema.ins_databases;
+SELECT name, `encrypt_algorithm` FROM information_schema.ins_databases;
 ```
 
-Displayed values can vary by version, such as `SM4-CBC` or `sm4`; use the actual query result.
+The displayed value may appear as `SM4-CBC`, `sm4`, etc. depending on the version; use the actual query result.
 
-### 1.14 Encrypt Stored User Passwords
+### 1.15 Encrypting User Passwords {#encrypt-user-passwords}
 
-By default, user passwords are written to metadata after being digested, for example with MD5 or SCRAM-related hashing. When the cluster has loaded **`DATA_KEY`** (`taosk --encrypt-data`, or an equivalent compatible data-encryption key), the server additionally protects the on-disk password digest with **SM4** and writes a salt. During login verification, the server decrypts and compares only if `DATA_KEY` is available and the stored password is marked as encrypted. This reduces the risk that metadata-file disclosure directly exposes password material.
+User passwords are first written to metadata through a digest by default (such as MD5 / the SCRAM-related hashing flow). When the cluster has loaded **`DATA_KEY`** (`taosk --encrypt-data`, or an equivalent data encryption key on a compatible path), the server applies an additional **SM4** protection (and writes a salt) to the password digest before writing it to disk; at login verification, it decrypts and compares only when `DATA_KEY` is available and the user's password is marked as stored encrypted. This reduces the risk of directly recovering password material if metadata files leak.
 
-Enablement notes:
+Key points for enabling:
 
-1. First generate keys as described above and ensure `DATA_KEY` exists and can be loaded by `taosd`; confirm that the `data` scope is `enabled` through `SHOW ENCRYPT_STATUS` / `ins_encrypt_status`.
-2. After that, newly created users or password changes are written through the encrypted-storage path. Existing users whose passwords were not stored encrypted are not backfilled automatically; change the password or recreate the user to store it encrypted.
-3. `encryptPassAlgorithm`: `taos.cfg` / [taosd](../12-operations-and-tooling/03-components/01-taosd.md) may still list this parameter, introduced in `v3.3.7.0`, with values such as `sm4`. It belongs to the earlier "stored-password encryption switch plus single key" model. For new `v3.4+` deployments, whether `DATA_KEY` has been generated and loaded is the main path. Do not treat it and `taosk` hierarchical keys as two separate, equivalent workflows that both must be configured. For upgraded environments still relying on old parameters and `CREATE ENCRYPT_KEY`, follow implementation behavior and release notes.
+1. First generate keys as described above and ensure `DATA_KEY` exists and can be loaded by `taosd` (use `SHOW ENCRYPT_STATUS` / `ins_encrypt_status` to confirm the `data` scope is `enabled`).
+2. From then on, when you create a user or change a password, the new password is written through the encrypted storage path; existing, unencrypted stored old user passwords are not backfilled automatically, and gain at-rest encryption only after a password change or a user rebuild.
+3. `encryptPassAlgorithm`: this parameter (introduced in `v3.3.7.0`, e.g. `sm4`) may still be listed in `taos.cfg` / [taosd](../12-operations-and-tooling/03-components/01-taosd.md). It is an early "password at-rest encryption switch + single key" documentation formulation. For new `v3.4+` deployments, whether `DATA_KEY` has been generated and loaded is what matters; do not treat it together with `taosk` hierarchical keys as two non-equivalent primary flows that must both be configured. For upgrade environments that still rely on the old parameter and `CREATE ENCRYPT_KEY`, follow the actual and release notes.
 
-## 2. Secure Delete {#secure-delete}
+### 1.16 Key Files and Login Authentication {#key-files-and-login-auth}
 
-The database option `SECURE_DELETE` (`0` / `1`, default `0`) controls whether delete operations, in addition to writing delete markers, physically overwrite on-disk data blocks. For DDL syntax, see [Databases · SECURE_DELETE](../05-tdengine-sql/02-ddl/01-database.md#secure_delete). A single delete statement can also append the `SECURE_DELETE` keyword; see [Data Deletion](../05-tdengine-sql/03-data-write/02-delete.md). Tables and supertables can also set the same option; database-level, table-level, and statement-level settings are OR-combined.
+`DATA_KEY` is used not only for data file encryption, but also **directly participates in a second layer of encryption for user passwords**. At startup, taosd loads `DATA_KEY` from `derived.bin`; when mnode creates or modifies a user password, if `DATA_KEY` is not empty, it protects the password digest with SM4 before writing to disk. Therefore:
 
-- **Off (`0`)**: only delete markers are written. Queries no longer return deleted data, but the corresponding file blocks can remain on disk until later compaction or reclamation.
-- **On (`1`)**: in addition to delete markers, matching data blocks in DATA / STT and other on-disk files for the `(table, time range)` are overwritten at the file level, reducing the risk of reading deleted content directly from the file system.
+- Users created or whose passwords were changed during the encryption period have their passwords stored in the form "second-encrypted by `DATA_KEY`".
+- If `master.bin` + `derived.bin` are deleted/lost, after restart `DATA_KEY` is empty, the login comparison no longer applies the second encryption to the input, which does not match the stored encrypted password, resulting in **Authentication failure**.
+- **Scope of impact**: users created before the encryption configuration who never changed their passwords are unaffected; all other users cannot log in until the keys are restored. This holds even if the cluster has no encrypted database.
 
-Behavior notes:
+**Recovery**: restore key files from a backup; `derived.bin` is not bound to machine code and can be copied directly from another cluster node (covering all working keys `CFG_KEY` / `META_KEY` / `DATA_KEY`); only if `DATA_KEY` etc. were explicitly specified via `taosk` and config/metadata encryption was not enabled can you regenerate them with the same keys. DBAs and operators must back up keys immediately after enabling encryption.
 
-- The effective condition is any of database-level `SECURE_DELETE=1`, secure-delete metadata on the table/supertable, or statement-level `DELETE ... SECURE_DELETE`; implementation combines them with bitwise OR.
-- Physical overwrite runs after the delete marker is written. If overwrite fails, the server logs it; query semantics still follow the delete marker, so deleted data does not become visible again because overwrite failed.
-- The current implementation targets the newer TSDB file format. Old-format files skip file-level overwrite and rely on later compaction paths for reclamation.
-- In multi-replica scenarios, file-level overwrite runs on the Raft Leader. Followers replay the logical delete through WAL and do not automatically repeat the same physical overwrite.
-- WAL can still retain original write records until WAL trimming after a checkpoint. OS page cache and SSD wear leveling can also make old content briefly visible on physical media. This feature is not hardware-level Secure Erase / Sanitize and is not equivalent to "data-at-rest encryption plus key destruction".
-- Enabling it increases delete-path I/O and latency; weigh residual-data removal requirements against performance cost.
-- It complements TDE: TDE reduces the risk of directly interpreting static files, while secure delete focuses on overwriting residual blocks after deletion.
-- The global parameter `secureEraseMode` (default `0`) controls the fill mode when a full block can be overwritten directly: `0` is zero-fill, `1` is random bytes. Partially overlapping blocks are always zero-filled to preserve in-place write-back. See [taosd · secureEraseMode](../12-operations-and-tooling/03-components/01-taosd.md).
+### 1.17 Cluster Key Sync at Startup {#key-sync-at-startup}
+
+Starting from `v3.5.0.0`, an Enterprise Edition node that loads `taosk` keys synchronizes its keys with the cluster on every startup, before mnode, vnode, or any other module is opened. Previously only `keyVersion` was compared, so nodes that each ran `taosk` separately could end up with different keys under the same version and keep the cluster inconsistent indefinitely.
+
+- **The authority is always dnode 1**, the node of `firstEp`. It does not change with mnode leader elections.
+- **Consistency is judged by fingerprint**: a SHA-256 digest over `SVR_KEY`, `DB_KEY`, `CFG_KEY`, `META_KEY`, `DATA_KEY`, the algorithm type, and `keyVersion`. Logs print only the first 8 hexadecimal characters of the fingerprint, never key material.
+- **Confirmed marker**: after a successful sync, or when the node itself is the authority, `<dataDir>/dnode/config/keysync.confirmed` records the confirmed fingerprint. Only a node that holds this marker and whose marker fingerprint matches its current keys can serve as a key source for other nodes.
+
+Startup behavior:
+
+| Local state | Behavior |
+| --- | --- |
+| No keys were loaded | The startup sync is skipped; the background thread still fetches keys from the cluster |
+| This node is the authority (dnode 1) | Writes the confirmed marker and continues to start |
+| Fingerprint matches the authority | Writes the confirmed marker and continues to start |
+| Fingerprint differs from the authority | Backs up the local key files, overwrites them with the authority's keys, writes the marker, and continues to start (for nodes that already have `key_verify.dat`, see the warning below) |
+| Authority unreachable, marker present and matching the local fingerprint | Starts with the local keys and logs a WARN |
+| Authority unreachable, no marker | Retries for up to `keySyncStartupTimeout` (default 120 seconds) and exits with `TSDB_CODE_DNODE_KEY_SYNC_TIMEOUT` |
+| Authority unreachable, marker present but not matching the local fingerprint | Treats the key files as replaced and exits with `TSDB_CODE_DNODE_KEY_FILE_TAMPERED` |
+
+While the node runs, the fingerprint is compared every 30 seconds. A mismatch only logs a warning (`local encryption keys differ from the cluster keys`); keys in active use are never replaced online, and the node must be restarted to run the startup sync again.
+
+:::warning
+In the current version, overwriting the keys does not update `key_verify.dat`. If the node has started before (so `key_verify.dat` exists), the startup verification after the overwrite checks the fingerprint generated by the old keys against the new keys and exits with `TSDB_CODE_DNODE_INVALID_ENCRYPTKEY`, so the node cannot finish starting. In that case, after confirming that you accept the data risk of the overwrite (see below), delete `<dataDir>/dnode/config/key_verify.dat` and restart; `taosd` recreates the file with the new keys.
+:::
+
+#### Data Risk After Overwriting and Recovery
+
+If this node has already written data encrypted with the old keys (`sdb.data`, WAL, time-series data files, configuration files), those files cannot be decrypted with the new keys after an overwrite and become unreadable. The key files are therefore backed up first:
+
+```text
+<dataDir>/dnode/config/master.bin.bak.<yyyyMMddHHmmss>
+<dataDir>/dnode/config/derived.bin.bak.<yyyyMMddHHmmss>
+```
+
+`keySyncBackupKeep` backups are kept (default 5), and the oldest ones beyond that are removed. Backup files are set to permission `0600`.
+
+To return to the keys that were in place before an overwrite:
+
+1. Stop `taosd`.
+2. Copy the `master.bin.bak.*` and `derived.bin.bak.*` files of the matching timestamp back to `master.bin` and `derived.bin`.
+3. Delete `<dataDir>/dnode/config/keysync.confirmed`; otherwise the node refuses to start because the local fingerprint does not match the marker.
+4. Start `taosd`. Note that if the authority still holds the new keys, this node is overwritten again on its next startup. To return the whole cluster to the old keys, restore the backups on every node, or point `firstEp` at a node that holds those keys.
+
+:::note
+After restoring the old keys from backup, if key verification fails at startup (such as `TSDB_CODE_DNODE_INVALID_ENCRYPTKEY`, or `key_verify.dat` is still encrypted with the pre-overwrite keys), also delete `<dataDir>/dnode/config/key_verify.dat` and restart, so that `taosd` recreates the file with the current keys after verification passes. `key_verify.dat` does not contain the keys, so deleting it does not cause key loss.
+:::
+
+#### Operational Guidance
+
+- **New cluster**: run `taosk` only on dnode 1. Other nodes fetch the keys from the authority at startup and need no separate generation.
+- **Rolling upgrade**: upgrade and restart dnode 1 first, then the other nodes. Nodes running an older version do not recognize the new startup-sync message; an unconfirmed node keeps its local keys, starts with a WARN, and syncs once the upgrade is complete.
+- **Behavior change**: previously each node could generate its own keys with `taosk`; now the keys are unified to the authority's keys at startup, and the previous keys remain in the backup files. This change is required to fix key inconsistency.
+- **Troubleshooting**: compare the fingerprint prefixes in the startup logs to tell whether nodes agree; keys do not need to be exported. Log keywords: `key sync`, `fingerprint`, `confirmed`.
+
+## 2. Secure Deletion {#secure-delete}
+
+The database option `SECURE_DELETE` (values `0` / `1`, default `0`) controls whether the deletion path physically overwrites on-disk data blocks in addition to writing a delete marker. For the DDL syntax, see [Database · SECURE_DELETE](../05-tdengine-sql/02-ddl/01-database.md#secure_delete); a single deletion can also add the `SECURE_DELETE` keyword at the end of the statement, see [Data Deletion](../05-tdengine-sql/03-data-write/02-delete.md). Tables / supertables can also set a same-named option (combined with the database-level and statement-level flags via bitwise OR).
+
+- **Disabled (`0`)**: only writes a delete marker; queries no longer return deleted data, but the corresponding file blocks may still remain on disk until later compaction/reclamation.
+- **Enabled (`1`)**: in addition to the delete marker, performs file-level overwriting (secure erase) on data blocks matching `(table, time range)` in on-disk files such as `DATA` / `STT`, reducing the risk of reading deleted content directly from the file system.
+
+Behavior points:
+
+- It takes effect when any of the following is present (combined via bitwise OR in implementation): database-level `SECURE_DELETE=1`, the secure-delete flag in table/supertable metadata, or statement-level `DELETE ... SECURE_DELETE`.
+- Physical overwriting runs after the delete marker is written; if overwriting fails, a server log is recorded and the query semantics still follow the delete marker (deleted data does not become visible again because overwriting failed).
+- The current implementation targets the new TSDB file format; old-format files skip file-level overwriting and rely on later compaction and other paths for reclamation.
+- In a multi-replica scenario, file-level overwriting runs on the Raft leader; followers replay logical deletion through WAL and do not automatically reproduce the same set of physical overwriting operations.
+- WAL may still retain the original write records before deletion until WAL truncation after a checkpoint; OS page cache, SSD wear leveling, etc. may also keep old content visible on physical media for a short time. This capability is not hardware-level Secure Erase / Sanitize, nor does it equal "static encryption + destroying keys".
+- Enabling it increases I/O and time consumption on the deletion path; weigh it against your business requirements for residual data clearing and performance overhead.
+- It complements TDE: TDE reduces the risk of static files being interpreted directly; secure deletion focuses on overwriting residual blocks after deletion.
+- The global parameter `secureEraseMode` (default `0`) controls the fill mode when a whole block can be directly overwritten: `0` is zero-fill, `1` is random bytes; for partially overlapping blocks, to guarantee in-place write-back, zero-fill is always used. See [taosd · secureEraseMode](../12-operations-and-tooling/03-components/01-taosd.md).
 
 Examples:
 
 ```sql
 -- Database level
-CREATE DATABASE db
-  SECURE_DELETE 1;
-
+CREATE DATABASE db SECURE_DELETE 1;
 ALTER DATABASE db SECURE_DELETE 1;
 
--- Supertable / table level, OR-combined with database and statement levels
+-- Supertable / table level (bitwise OR with database and statement levels)
 CREATE STABLE meters (
-  ts      TIMESTAMP,
-  current FLOAT,
-  voltage INT
-) TAGS (
-  location VARCHAR(64)
-)
-  SECURE_DELETE 1;
-
+  ts TIMESTAMP, current FLOAT, voltage INT
+) TAGS (location VARCHAR(64)) SECURE_DELETE 1;
 ALTER STABLE meters SECURE_DELETE 1;
 
 -- Statement level
 DELETE FROM meters WHERE ts < '2021-10-01 10:40:00.100' SECURE_DELETE;
 ```
 
-## 3. Related Reading
+## 3. Operations and Common Questions
 
-| Topic | Documentation |
-|---|---|
-| Database / table DDL | [Databases](../05-tdengine-sql/02-ddl/01-database.md), [Data Deletion](../05-tdengine-sql/03-data-write/02-delete.md) |
+### 3.1 Machine Code Change {#machine-code-change}
+
+The machine code is strongly bound to hardware and is a **core constraint** of database encryption. When the server configuration changes or maintenance causes a hardware change, the machine code changes and the keys become invalid immediately.
+
+Therefore, back up the keys before a hardware change (unbinding them from the machine code), then restore them after the change, using the following flow.
+
+:::warning
+**It is strongly recommended to back up immediately after generating the keys.**
+:::
+
+```shell
+# 1. Back up keys (unbind from machine code)
+# Backup (must provide the correct SVR_KEY password for verification)
+taosk -c /etc/taos --backup --svr-key SVR_KEY
+# Generated at {dataDir}/dnode/config/master.bin.backup.{timestamp}
+
+# 2. Stop the database
+stop-all.sh
+
+# 3. Server hardware change
+
+# 4. Restore keys
+# Restore (must provide the correct SVR_KEY password for verification)
+taosk -c /etc/taos \
+  --restore \
+  --machine-code /path/to/backup_file \
+  --svr-key SVR_KEY
+
+# 5. Start the database
+start-all.sh -S
+```
+
+### 3.2 Resetting Keys After Password Loss {#reset-keys}
+
+If the password of a key is lost (only `SVR_KEY` and `DB_KEY` can be modified later; the other three keys cannot be modified, see [1.8 Updating Keys](#update-keys)), the database runs under high risk:
+
+1. If configuration file encryption or metadata encryption is enabled and the corresponding keys `CFG_KEY`, `META_KEY` fail (stored in the `derived.bin` file), then `taosd` cannot start, files cannot be accessed, and recovery is impossible.
+2. If only data file encryption is enabled and the corresponding key `DATA_KEY` fails (stored in the `derived.bin` file), then `taosd` can start, encrypted databases cannot be accessed, and users cannot log in.
+
+At this point, you should perform emergency key reset operations on the database. Only proceed with the following reset flow when the database is accessible normally.
+
+#### 3.2.1 Only Data File Encryption Enabled
+
+The following operations apply to scenarios where only data file encryption is enabled and the database is accessible normally.
+
+```shell
+# 0. Back up the encrypted database
+use taosdump or taosx to back up the encrypted database
+
+# 1. Drop encrypted databases
+taos> drop database DBNAME;
+
+# 2. Stop the database
+systemctl stop taosd
+
+# 3. Temporarily enable password-free login by appending a line to /etc/taos/taos.cfg
+#    (takes effect from the start in step 6):
+#    Add: skipGrant 1
+#    ⚠️ Risk: while skipGrant is on, anyone can connect using any username without a
+#    password. Use it only in an isolated maintenance window, then turn it off
+#    immediately after resetting passwords (step 8).
+
+# 4. Delete old key files and fingerprint
+rm ${dataDir}/dnode/config/*.bin
+rm ${dataDir}/dnode/config/key_verify.dat
+
+# 5. Reset / regenerate keys
+taosk -c /etc/taos \
+  --encrypt-server td_TaosData2026# \
+  --encrypt-database td_TaosData2026# \
+  --encrypt-data td_TaosData2026#
+
+# 6. Start the database (skipGrant is now in effect)
+systemctl start taosd
+
+# 7. Reset all user passwords
+alter user USERNAME pass 'New_Password';
+
+# 8. Disable password-free login: remove the skipGrant 1 line from taos.cfg
+
+# 9. Restart the database
+systemctl stop taosd
+systemctl start taosd
+
+# 10. Import the database backed up earlier
+```
+
+#### 3.2.2 Configuration File Encryption or Metadata Encryption Enabled
+
+The following operations apply to scenarios where configuration file encryption or metadata encryption is enabled, and the database is accessible normally.
+
+```shell
+# 0. Back up the database
+use taosdump or taosx to back up the database
+
+# 1. Stop the database
+systemctl stop taosd
+
+# 2. Rebuild the cluster
+
+# 3. Reset / regenerate keys
+taosk -c /etc/taos \
+  --encrypt-server td_TaosData2026# \
+  --encrypt-database td_TaosData2026# \
+  --encrypt-data td_TaosData2026#
+
+# 4. Start the database
+systemctl start taosd
+
+# 5. Import the database backed up earlier
+```
+
+### 3.3 Common Operations FAQ
+
+- **Can an encrypted database be downgraded to non-encrypted?** No. Once encryption is enabled it cannot be changed later. To remove encryption, create a new cluster and migrate the data.
+- **What if cluster keys are inconsistent?** All dnodes must use the same key files. Copy `derived.bin` (not bound to machine code) from a correct node, distribute `master.bin` bound to each node's machine code via `taosk --backup` / `--restore`, and restart `taosd`.
+- **What is the difference between `master.bin` and `derived.bin`?** `master.bin` (`SVR_KEY`, `DB_KEY`) is bound to machine code, can be updated via SQL / `taosk`, and restored via backup/restore; `derived.bin` (`CFG_KEY`, `META_KEY`, `DATA_KEY`) is not bound to machine code and cannot be changed after generation. `CFG_KEY` / `META_KEY` / `DATA_KEY` are all randomly generated and **cannot be rebuilt by derivation**; if lost, you can only rely on a backup or copy `derived.bin`; `DATA_KEY` can be regenerated with the same keys only if it was explicitly specified via `taosk --encrypt-data` at creation time.
+- **Do derived keys get lost after changing `SVR_KEY` / `DB_KEY`?** No. The system first decrypts and then re-encrypts with the new keys; the plaintext values of the three derived keys remain unchanged. `derived.bin` is not bound to `DB_KEY` or machine code; its content is rewritten when `DB_KEY` changes (the ciphertext is updated with `DB_KEY`). When `SVR_KEY` changes, `DB_KEY` does not change, and `derived.bin` is only rewritten with unchanged ciphertext content.
+- **Why can no users log in after deleting the key files?** Because `DATA_KEY` participates in the second encryption of user passwords, see [1.16 Key Files and Login Authentication](#key-files-and-login-auth); restore the key files from a backup, or copy `derived.bin` from another node (not bound to machine code).
+- **Does encryption affect performance?** Symmetric encryption (such as SM4) introduces a small CPU overhead (about 5%–15%) and has less impact on I/O-intensive scenarios; validate in a test environment before going live.
+
+### 3.4 Operations Checklist
+
+| Item | Recommendation |
+|------|----------------|
+| Key backup | Back up before every change (upgrade / scale-out / upgrade / hardware replacement), and store backups off-site / in secure storage |
+| Key custody | Store keys separately from data; never commit key files to a version control repository |
+| Regular rotation | Rotate keys regularly according to security policy (`ALTER SYSTEM SET SVR_KEY` / `DB_KEY`) |
+| Encryption status | Regularly check encryption scope and algorithms with `SHOW ENCRYPT_STATUS` and `ins_databases.encrypt_algorithm` |
+| Key files | Check that `{dataDir}/dnode/config/*.bin` and `master.bin.backup.*` exist and have correct permissions |
+| Transport encryption | Enable TLS in production (see [Full-Chain Transport Security](./02-full-trace-transport.md)) |
+| Access control | Use RBAC privilege management to limit access to encrypted databases |
+| Audit logs | Enable auditing; set retention according to compliance requirements (see [Audit and Compliance](./07-audit-and-compliance.md)) |
+| Process privileges | Run the `taosd` process as a non-root user (see [Security Hardening Recommendations](./08-security-hardening.md)) |
+
+## 4. Related References
+
+| Topic | Document |
+|-------|----------|
+| IP whitelist / blacklist | [User Management · IP Allowlist and Blocklist](../05-tdengine-sql/07-user-and-privilege/01-user.md#ip-allowlist-and-blocklist); full-chain description in [Full-Chain Authentication · IP Access Control](./01-full-trace-auth.md#ip-access-control) |
+| Database / table DDL | [Database](../05-tdengine-sql/02-ddl/01-database.md), [Data Deletion](../05-tdengine-sql/03-data-write/02-delete.md) |
 | SHOW / system tables | [SHOW](../05-tdengine-sql/09-system-info/03-show.md), [Metadata Tables](../05-tdengine-sql/09-system-info/01-meta.md) |
-| taosd encryption parameters | [taosd](../12-operations-and-tooling/03-components/01-taosd.md): `encryptAlgorithm`, `encryptScope`, `encryptExtDir`, `encryptPassAlgorithm`, `secureEraseMode`, and related parameters |
-| SM2 TLS | [Full-Trace Transport Security and Compression · SM2 TLS](./02-full-trace-transport.md#gm-tls) |
-| Data-at-rest reliability in the full trace | [Full-Trace Reliability · TDE](./03-full-trace-reliability.md) |
-| Hardening checklist | [Security Hardening](./08-security-hardening.md) |
+| taosd encryption-related parameters | [taosd](../12-operations-and-tooling/03-components/01-taosd.md) (`encryptAlgorithm`, `encryptScope`, `encryptExtDir`, `encryptPassAlgorithm`, `secureEraseMode`, etc.) |
+| GM TLS transport | [Full-Chain Transport Security · GM TLS](./02-full-trace-transport.md#gm-tls) |
+| Persistent reliability in the full chain | [Full-Chain High Reliability · TDE](./03-full-trace-reliability.md) |
+| Hardening checklist | [Security Hardening Recommendations](./08-security-hardening.md) |

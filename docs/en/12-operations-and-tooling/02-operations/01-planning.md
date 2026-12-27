@@ -185,6 +185,7 @@ To simplify firewall and security-group configuration, **open the port range `60
 |         | Moment       | 6066      | TCP      | Model service |
 |         | Reserved     | 6067-6070 | TCP      | Reserved model service ports |
 | CLS     | CLS          | 6059      | HTTP     | Web UI / license service |
+|         |              | 6058      | TCP      | P2P (ELS synchronization and SDK connections) |
 
 ### Local-Only Ports
 

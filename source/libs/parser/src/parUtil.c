@@ -208,6 +208,8 @@ static char* getSyntaxErrFormat(int32_t errCode) {
       return "%s function is not supported in time window query";
     case TSDB_CODE_PAR_INVALID_WINDOW_FUNC:
       return "Window function is not allowed in this clause";
+    case TSDB_CODE_PAR_WINDOW_NOT_DEFINED:
+      return "Referenced window name is not defined";
     case TSDB_CODE_PAR_STREAM_NOT_ALLOWED_FUNC:
       return "%s function is not supported in stream query";
     case TSDB_CODE_PAR_GROUP_BY_NOT_ALLOWED_FUNC:
@@ -337,6 +339,8 @@ static char* getSyntaxErrFormat(int32_t errCode) {
       return "Operation not supported in community edition: %s";
     case TSDB_CODE_PAR_INVALID_TIMEZONE:
       return "Invalid or unsupported timezone: '%s'";
+    case TSDB_CODE_VTABLE_PRIMTS_HAS_REF:
+      return "Virtual table primary timestamp column should not have a ref column";
     default:
       return "Unknown error";
   }
@@ -1110,6 +1114,7 @@ static int32_t buildUdfReq(SHashObj* pUdfHash, SArray** pUdf) {
 }
 
 int32_t buildCatalogReq(SParseMetaCache* pMetaCache, SCatalogReq* pCatalogReq) {
+  pCatalogReq->deferMissingVtableSources = pMetaCache->deferMissingVtableSources;
   int32_t code = buildTableReqFromDb(pMetaCache->pTableMeta, &pCatalogReq->pTableMeta);
   if (TSDB_CODE_SUCCESS == code) {
     code = buildDbReq(pMetaCache->pDbVgroup, &pCatalogReq->pDbVgroup);
@@ -1594,8 +1599,12 @@ int32_t reserveExtTableMetaInCache(const char* sourceName,
 
 int32_t getExtTableMetaFromCache(SParseMetaCache* pMetaCache, const char* sourceName,
                                   const char* mid0, const char* mid1,
-                                  const char* tableName, SExtTableMeta** ppMeta) {
+                                  const char* tableName, SExtTableMeta** ppMeta,
+                                  const char** ppErrMsg) {
   *ppMeta = NULL;
+  if (NULL != ppErrMsg) {
+    *ppErrMsg = NULL;
+  }
   if (NULL == pMetaCache) {
     return TSDB_CODE_EXT_TABLE_NOT_EXIST;
   }
@@ -1609,15 +1618,26 @@ int32_t getExtTableMetaFromCache(SParseMetaCache* pMetaCache, const char* source
                                         key, (int32_t)sizeof(key));
   parserDebug("getExtTableMetaFromCache: looking up key='%s' (hashSize=%d)", key,
               taosHashGetSize(pMetaCache->pExtTableMeta));
-  SExtTableMeta* pCachedMeta = NULL;
-  int32_t code = getMetaDataFromHash(key, keyLen, pMetaCache->pExtTableMeta, (void**)&pCachedMeta);
-  if (TSDB_CODE_SUCCESS == code && NULL != pCachedMeta) {
-    *ppMeta = extConnectorCloneTableSchema(pCachedMeta);
+  SMetaRes** ppCachedRes = taosHashGet(pMetaCache->pExtTableMeta, key, keyLen);
+  if (NULL == ppCachedRes || NULL == *ppCachedRes) {
+    parserDebug("getExtTableMetaFromCache: key not found, src='%s' tbl='%s'", sourceName, tableName);
+    return TSDB_CODE_PAR_INTERNAL_ERROR;
+  }
+
+  SMetaRes* pCachedRes = *ppCachedRes;
+  int32_t   code = pCachedRes->code;
+  if (TSDB_CODE_SUCCESS == code && NULL != pCachedRes->pRes) {
+    *ppMeta = extConnectorCloneTableSchema((SExtTableMeta*)pCachedRes->pRes);
     if (NULL == *ppMeta) {
       code = terrno ? terrno : TSDB_CODE_OUT_OF_MEMORY;
     }
+  } else if (TSDB_CODE_SUCCESS != code && NULL != ppErrMsg && NULL != pCachedRes->errMsg) {
+    // Remote-side detail captured by catalog Phase B; the caller records it so
+    // parFlushExtErrMsg() can append it to the client-visible error text.
+    *ppErrMsg = pCachedRes->errMsg;
   }
-  parserDebug("getExtTableMetaFromCache: result code=%d ppMeta=%p", code, (void*)*ppMeta);
+  parserDebug("getExtTableMetaFromCache: result code=%d ppMeta=%p errMsg=%s", code, (void*)*ppMeta,
+              (NULL != ppErrMsg && NULL != *ppErrMsg) ? *ppErrMsg : "(none)");
   return code;
 }
 

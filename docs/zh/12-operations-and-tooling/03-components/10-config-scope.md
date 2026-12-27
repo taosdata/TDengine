@@ -52,6 +52,8 @@ toc_max_heading_level: 4
 | stableTagFilterCache | taosd | 流计算中，是否缓存标签等值条件的过滤结果，不会因为增删子表、更新标签值或修改超级表标签而失效 |
 | streamVcColsCache | taosd | 是否缓存虚拟超级表流式计算读取的列引用扫描结果 |
 | streamVcColsCacheSize | taosd | 虚拟超级表流式计算列引用扫描结果缓存的内存上限 |
+| streamVtResolveShare | taosd | 是否在 vnode 内共享虚拟超级表流计算的 vtable 解析结果 |
+| streamVtResolveShareSize | taosd | 虚拟超级表流计算 vtable 解析结果共享缓存的内存上限 |
 | queryRspPolicy | taosd | 查询响应策略 |
 | queryUseMemoryPool | taosd | 查询是否使用内存池管理内存 |
 | minReservedMemorySize | taosd | 内存池开启时，最小预留的系统可用内存数量 |
@@ -83,6 +85,7 @@ toc_max_heading_level: 4
 | timezone | both | 时区 |
 | locale | both | 系统区位信息及编码格式 |
 | charset | both | 字符集编码 |
+| charsetCacheSize | both | 每个 taosd 服务进程和每个使用 taosc 客户端库的应用进程各自缓存的字符集种数 |
 | **存储相关** | | |
 | dataDir | taosd | 数据文件目录，所有的数据文件都将写入该目录 |
 | diskIDCheckEnabled | taosd | 在重启 dnode 时增加了检查 dataDir 所在磁盘 id 是否发生改变 |

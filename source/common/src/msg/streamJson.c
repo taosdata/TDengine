@@ -117,6 +117,12 @@ static const char* jkStateTriggerTrueForCount     = "trueForCount";
 static const char* jkStateTriggerTrueForDuration  = "trueForDuration";
 static const char* jkStateTriggerTrueForDurationTagColId = "trueForDurationTagColId";
 static const char* jkStateTriggerTrueForCountTagColId    = "trueForCountTagColId";
+static const char* jkStateTriggerStartTrueForType = "startTrueForType";
+static const char* jkStateTriggerStartTrueForCount = "startTrueForCount";
+static const char* jkStateTriggerStartTrueForDuration = "startTrueForDuration";
+static const char* jkStateTriggerEndTrueForType = "endTrueForType";
+static const char* jkStateTriggerEndTrueForCount = "endTrueForCount";
+static const char* jkStateTriggerEndTrueForDuration = "endTrueForDuration";
 static const char* jkStateTriggerExpr             = "expr";
 static int32_t stateTriggerToJson(const void* pObj, SJson* pJson) {
   const SStateWinTrigger* pTrigger = (const SStateWinTrigger*)pObj;
@@ -132,6 +138,12 @@ static int32_t stateTriggerToJson(const void* pObj, SJson* pJson) {
   TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerTrueForType, pTrigger->trueForType));
   TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerTrueForCount, pTrigger->trueForCount));
   TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerTrueForDuration, pTrigger->trueForDuration));
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerStartTrueForType, pTrigger->startTrueForType));
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerStartTrueForCount, pTrigger->startTrueForCount));
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerStartTrueForDuration, pTrigger->startTrueForDuration));
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerEndTrueForType, pTrigger->endTrueForType));
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerEndTrueForCount, pTrigger->endTrueForCount));
+  TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerEndTrueForDuration, pTrigger->endTrueForDuration));
   if (pTrigger->trueForDurationTagColId != 0) {
     TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkStateTriggerTrueForDurationTagColId,
                                               pTrigger->trueForDurationTagColId));
@@ -171,6 +183,12 @@ static int32_t jsonToStateTrigger(const SJson* pJson, void* pObj) {
   TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, jkStateTriggerTrueForType, &pTrigger->trueForType));
   TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, jkStateTriggerTrueForCount, &pTrigger->trueForCount));
   TAOS_CHECK_RETURN(tjsonGetBigIntValue(pJson, jkStateTriggerTrueForDuration, &pTrigger->trueForDuration));
+  TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, jkStateTriggerStartTrueForType, &pTrigger->startTrueForType));
+  TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, jkStateTriggerStartTrueForCount, &pTrigger->startTrueForCount));
+  TAOS_CHECK_RETURN(tjsonGetBigIntValue(pJson, jkStateTriggerStartTrueForDuration, &pTrigger->startTrueForDuration));
+  TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, jkStateTriggerEndTrueForType, &pTrigger->endTrueForType));
+  TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, jkStateTriggerEndTrueForCount, &pTrigger->endTrueForCount));
+  TAOS_CHECK_RETURN(tjsonGetBigIntValue(pJson, jkStateTriggerEndTrueForDuration, &pTrigger->endTrueForDuration));
   pTrigger->trueForDurationTagColId = 0;
   pTrigger->trueForCountTagColId = 0;
   (void)tjsonGetSmallIntValue(pJson, jkStateTriggerTrueForDurationTagColId, &pTrigger->trueForDurationTagColId);

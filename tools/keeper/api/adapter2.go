@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -49,6 +50,7 @@ type Adapter struct {
 	port      int
 	usessl    bool
 	conn      *db.Connector
+	queryConn *db.Connector
 	db        string
 	dbOptions map[string]interface{}
 	gm        *GeneralMetric
@@ -74,6 +76,12 @@ func (a *Adapter) Init(c gin.IRouter) error {
 	if err := a.initConnect(); err != nil {
 		return fmt.Errorf("init db connect error:%s", err)
 	}
+	return a.InitWithConnections(c, a.conn, a.conn)
+}
+
+func (a *Adapter) InitWithConnections(c gin.IRouter, writeConn, queryConn *db.Connector) error {
+	a.conn = writeConn
+	a.queryConn = queryConn
 	if err := a.createTable(); err != nil {
 		return fmt.Errorf("create table error:%s", err)
 	}
@@ -114,7 +122,7 @@ func (a *Adapter) handleFunc() gin.HandlerFunc {
 		sql := a.parseSql(report)
 		adapterLog.Debugf("adapter report sql:%s", sql)
 
-		if _, err = a.conn.Exec(context.Background(), sql, qid); err != nil {
+		if _, err = a.conn.Exec(c.Request.Context(), sql, qid); err != nil {
 			adapterLog.Errorf("adapter report error, msg:%s", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -252,7 +260,15 @@ func (a *Adapter) createTable() error {
 
 func (a *Adapter) alterSTable() error {
 	qid := util.GetQidOwn(config.Conf.InstanceID)
-	result, err := a.conn.QueryWithRetryForever(context.Background(), "desc adapter_requests", qid)
+	queryConn := a.queryConn
+	if queryConn == nil {
+		queryConn = a.conn
+	}
+	describe := "desc adapter_requests"
+	if queryConn != a.conn {
+		describe = fmt.Sprintf("desc `%s`.adapter_requests", strings.ReplaceAll(a.db, "`", "``"))
+	}
+	result, err := queryConn.QueryWithRetryForever(context.Background(), describe, qid)
 	if err != nil {
 		adapterLog.Errorf("desc stable adapter_requests error, msg:%v", err)
 		return err

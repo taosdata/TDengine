@@ -23,7 +23,7 @@ The following configuration parameters only take effect for Native connections.
 |numOfTaskQueueThreads |                  |Not supported                     |Number of threads for the client to handle RPC messages, range 4-1024, default value is twice the CPU cores|
 |timeToGetAvailableConn| Cancelled after 3.3.4.*   |Not supported                     |The longest waiting time to get an available connection, range 10-50000000, in milliseconds, default value 500000|
 |useAdapter            |          |Supported, effective immediately  |Internal parameter, whether to use taosadapter, affects CSV file import|
-|shareConnLimit        |Added in 3.3.4.0|Not supported                     |Internal parameter, the number of queries a link can share, range 1-512, default value 10 (Linux/macOS) or 1 (Windows)|
+|shareConnLimit        |Added in 3.3.4.0|Not supported                     |Internal parameter, the number of queries a link can share, range 1-512, default value 16|
 |readTimeout           |Added in 3.3.4.0|Not supported                     |Internal parameter, minimum timeout, range 64-604800, in seconds, default value 900|
 | maxRetryWaitTime     | v3.3.4.0                        | Supported, effective after restart                           | Maximum timeout for reconnection,calculated from the time of retry,range is 3000-86400000,in milliseconds, default value 20000 |
 | `maxRetryTimes` | | Supported, effective after restart | Base retry count for query scheduling tasks. Integer, range 1-1000, default 12. The scheduler multiplies this value by a fixed factor of 3, then takes the greater of that result and either the count derived from `maxRetryWaitTime` or the number of candidate nodes, depending on the task type. This value is not a total query timeout |
@@ -89,6 +89,9 @@ The following parameters control client-side federated query behavior. Except fo
 | firstDayOfWeek | `≥ v3.4.2.0`      |Supported, effective immediately  | First day of week used by week-based calculations (for example `TIMETRUNCATE(..., 1w)`); if explicitly configured, that value is used first, otherwise the client reads the operating system's first-day-of-week setting at startup and falls back to `4` (Thursday) when unavailable. Linux uses locale `LC_TIME`, macOS prefers `AppleFirstWeekday` and then the system calendar setting, and Windows uses Regional settings. Can also be changed for the current connection with `SET FIRST_DAY_OF_WEEK`. See [Set the Current First Day of Week](../../05-tdengine-sql/10-time/01-timezone.md#set-the-current-first-day-of-week) |
 | locale         |                   |Supported, effective immediately  | System locale and encoding format, defaults to system settings |
 | charset        |                   |Supported, effective immediately  | Character set encoding, defaults to system settings |
+| charsetCacheSize | `v3.5.0.0` | Supported | Target number of character sets to keep cached for conversion in each application process using the taosc client library. Native connections use the process default character set unless configured individually. For example, two connections in the same application can use UTF-8 and GBK respectively and share the process cache. Accepts integers from -2147483648 to 1024. Zero or a negative value keeps converter pools resident without a limit on their number. Default: 32. |
+
+An application process using taosc can use more than 10 distinct character sets, subject to system support. For example, with `charsetCacheSize` set to 1, you can alternate between UTF-8 and GBK without restarting the process. With a positive limit, a smaller cache can save memory. A larger cache can improve the hit rate when switching frequently between character sets. To change the setting at runtime, use a statement such as `ALTER LOCAL 'charsetCacheSize' '64'`.
 
 ### Storage Related
 
@@ -120,7 +123,7 @@ The following parameters control client-side federated query behavior. Except fo
 
 |Parameter Name|Supported Version|Dynamic Modification|Description|
 |----------------------|----------|--------------------|-------------|
-| workloadRecord | | Not supported; restart the client process | Enable Native client workload recording. Integer: `0` disables recording (default), `1` enables it, and `2`–`255` are reserved values that leave recording disabled. See [Workload Recording and Replay](../02-operations/13-analysis-and-debug/06-workload-record-and-replay.md) for usage. |
+| workloadRecord | | Not supported; restart the client process | Enable Native client workload recording. Integer: `0` disables recording (default), `1` enables it, and `2`–`255` are reserved values that leave recording disabled. See [Recording and Replay](../02-operations/13-analysis-and-debug/06-workload-record-and-replay.md) for usage. |
 | workloadRecordDir | | Not supported; restart the client process | Directory for `.wlr` recording segments and session manifests. Defaults to `logDir/workload`, under the client's current `logDir`. The client needs write access to this directory. |
 | workloadRecordBufferSize | | Not supported; restart the client process | Recording queue buffer size in MB. Integer, range 16–4096, default 256. |
 | crashReporting   |                   |Supported, effective immediately  | Whether to upload crash to telemetry, 0: do not upload, 1: upload; default value: 1 |

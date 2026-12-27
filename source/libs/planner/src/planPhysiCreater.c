@@ -1541,6 +1541,8 @@ static int32_t appendPhysiScanTbnameFunc(SNodeList** ppList, const SColumnNode* 
   }
 
   tstrncpy(pFunc->functionName, "tbname", TSDB_FUNC_NAME_LEN);
+  // The scan condition looks up the function's output slot by column name.
+  tstrncpy(pFunc->node.aliasName, pCol->colName, sizeof(pFunc->node.aliasName));
   pFunc->funcType = FUNCTION_TYPE_TBNAME;
   pFunc->node.resType = pCol->node.resType;
   code = fmGetFuncInfo(pFunc, NULL, 0);
@@ -1690,6 +1692,25 @@ static int32_t createScanPhysiNodeFinalize(SPhysiPlanContext* pCxt, SSubplan* pS
     pScanPhysiNode->outputTsPrecision = pScanLogicNode->outputTsPrecision;
     pScanPhysiNode->useTriggerTableList = pScanLogicNode->phTbnameScan;
     memcpy(&pScanPhysiNode->tableName, &pScanLogicNode->tableName, sizeof(SName));
+    // Keep the subplan-level copy for compatibility with pre-scan-level plans
+    // and single-scan subplans. Scans in a multi-scan subplan use their own
+    // copies (tagCondOnScans is set once the whole subplan tree is built).
+    nodesDestroyNode(pScanPhysiNode->pTagCond);
+    pScanPhysiNode->pTagCond = NULL;
+    if (NULL != pScanLogicNode->pTagCond) {
+      code = nodesCloneNode(pScanLogicNode->pTagCond, &pScanPhysiNode->pTagCond);
+    }
+  }
+
+  if (TSDB_CODE_SUCCESS == code) {
+    nodesDestroyNode(pScanPhysiNode->pTagIndexCond);
+    pScanPhysiNode->pTagIndexCond = NULL;
+    if (NULL != pScanLogicNode->pTagIndexCond) {
+      code = nodesCloneNode(pScanLogicNode->pTagIndexCond, &pScanPhysiNode->pTagIndexCond);
+    }
+  }
+
+  if (TSDB_CODE_SUCCESS == code) {
     nodesDestroyNode(pSubplan->pTagCond);
     pSubplan->pTagCond = NULL;
     if (NULL != pScanLogicNode->pTagCond) {
@@ -1902,6 +1923,22 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
   (void)tNameGetFullDbName(&pScanLogicNode->tableName, pSubplan->dbFName);
   pTableScan->dataRequired = pScanLogicNode->dataRequired;
   pTableScan->lastScanType = pScanLogicNode->lastScanType;
+  pTableScan->alignSeedMode = pScanLogicNode->alignSeedMode;
+  pTableScan->alignSourceRange = pScanLogicNode->alignSourceRange;
+  if (pScanLogicNode->pAlignSeedPrevCols != NULL) {
+    pTableScan->pAlignSeedPrevCols = taosArrayDup(pScanLogicNode->pAlignSeedPrevCols, NULL);
+    if (pTableScan->pAlignSeedPrevCols == NULL) {
+      nodesDestroyNode((SNode*)pTableScan);
+      return terrno;
+    }
+  }
+  if (pScanLogicNode->pAlignSeedNextCols != NULL) {
+    pTableScan->pAlignSeedNextCols = taosArrayDup(pScanLogicNode->pAlignSeedNextCols, NULL);
+    if (pTableScan->pAlignSeedNextCols == NULL) {
+      nodesDestroyNode((SNode*)pTableScan);
+      return terrno;
+    }
+  }
   pTableScan->intervalLimit = pScanLogicNode->intervalLimit;
   pTableScan->pDynamicScanFuncs = NULL;
   int32_t code = nodesCloneList(pScanLogicNode->pDynamicScanFuncs, &pTableScan->pDynamicScanFuncs);
@@ -1936,7 +1973,9 @@ static int32_t createTableScanPhysiNode(SPhysiPlanContext* pCxt, SSubplan* pSubp
   pTableScan->firstDayOfWeek = pScanLogicNode->firstDayOfWeek;
   pTableScan->timezone = pScanLogicNode->timezone;
   tstrncpy(pTableScan->timezoneName, pScanLogicNode->timezoneName, sizeof(pTableScan->timezoneName));
-  if (pTableScan->timezoneName[0] == '\0' && alignColsHaveSpan(pTableScan->pAlignCols) &&
+  const STimeRangeNode* runtimeRange = (const STimeRangeNode*)pTableScan->pTimeRange;
+  if (pTableScan->timezoneName[0] == '\0' &&
+      (alignColsHaveSpan(pTableScan->pAlignCols) || (runtimeRange && runtimeRange->pAlignRangeCols)) &&
       pCxt->pPlanCxt != NULL) {
     tstrncpy(pTableScan->timezoneName, pCxt->pPlanCxt->timezoneName, sizeof(pTableScan->timezoneName));
   }
@@ -3774,7 +3813,9 @@ static int32_t setMergeJoinPrimColEqCond(SNode* pEqCond, int32_t subType, int64_
           planError("invalid primary cond left function type, leftFuncType:%d", pFunc->funcType);
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
         }
-        SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+        SNode* pParam = JOIN_STYPE_ASOF == subType
+                            ? asofJoinInputTimeColumn((SNode*)pFunc)
+                            : nodesListGetNode(pFunc->pParameterList, 0);
         if (QUERY_NODE_COLUMN != nodeType(pParam)) {
           planError("invalid primary cond left function param type, leftParamType:%d", nodeType(pParam));
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
@@ -3860,7 +3901,9 @@ static int32_t setMergeJoinPrimColEqCond(SNode* pEqCond, int32_t subType, int64_
           planError("invalid primary cond right function type, rightFuncType:%d", pFunc->funcType);
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
         }
-        SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
+        SNode* pParam = JOIN_STYPE_ASOF == subType
+                            ? asofJoinInputTimeColumn((SNode*)pFunc)
+                            : nodesListGetNode(pFunc->pParameterList, 0);
         if (QUERY_NODE_COLUMN != nodeType(pParam)) {
           planError("invalid primary cond right function param type, rightParamType:%d", nodeType(pParam));
           return TSDB_CODE_PLAN_INTERNAL_ERROR;
@@ -5486,6 +5529,132 @@ static int32_t createHashJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChil
   return code;
 }
 
+static bool isThetaFloatKeyType(uint8_t type) {
+  return TSDB_DATA_TYPE_FLOAT == type || TSDB_DATA_TYPE_DOUBLE == type;
+}
+
+static int32_t findThetaFloatSortKey(SPhysiPlanContext* pCxt, const SJoinLogicNode* pJoinLogicNode,
+                                     const SDataBlockDescNode* pLeftDesc, const SDataBlockDescNode* pRightDesc,
+                                     SNode* pCond, SThetaJoinPhysiNode* pJoin) {
+  if (NULL != pCond && QUERY_NODE_LOGIC_CONDITION == nodeType(pCond) &&
+      LOGIC_COND_TYPE_AND == ((SLogicConditionNode*)pCond)->condType) {
+    SNode* pChild = NULL;
+    FOREACH(pChild, ((SLogicConditionNode*)pCond)->pParameterList) {
+      int32_t code = findThetaFloatSortKey(pCxt, pJoinLogicNode, pLeftDesc, pRightDesc, pChild, pJoin);
+      if (TSDB_CODE_SUCCESS != code || NULL != pJoin->pOnLeft) return code;
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+  if (NULL == pCond || QUERY_NODE_OPERATOR != nodeType(pCond)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SOperatorNode* pOper = (SOperatorNode*)pCond;
+  if (OP_TYPE_EQUAL != pOper->opType || NULL == pOper->pLeft || NULL == pOper->pRight ||
+      QUERY_NODE_COLUMN != nodeType(pOper->pLeft) || QUERY_NODE_COLUMN != nodeType(pOper->pRight)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const SColumnNode* pRawLeft = (const SColumnNode*)pOper->pLeft;
+  const SColumnNode* pRawRight = (const SColumnNode*)pOper->pRight;
+  if (!isThetaFloatKeyType(pRawLeft->node.resType.type) || !isThetaFloatKeyType(pRawRight->node.resType.type)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const char* pLeftAlias = NULL;
+  const char* pRightAlias = NULL;
+  if (pJoinLogicNode->isCrossJoin) {
+    const SLogicNode* pLeftLogic = (const SLogicNode*)nodesListGetNode(pJoinLogicNode->node.pChildren, 0);
+    const SLogicNode* pRightLogic = (const SLogicNode*)nodesListGetNode(pJoinLogicNode->node.pChildren, 1);
+    pLeftAlias = getLogicNodeTargetAlias(pLeftLogic);
+    pRightAlias = getLogicNodeTargetAlias(pRightLogic);
+  }
+
+  SNode*  pBoundA = NULL;
+  SNode*  pBoundB = NULL;
+  int32_t code = setNodeSlotIdWithAliases(pCxt, pLeftDesc->dataBlockId, pRightDesc->dataBlockId, pLeftAlias,
+                                          pRightAlias, pOper->pLeft, &pBoundA);
+  if (TSDB_CODE_SUCCESS != code) {
+    return TSDB_CODE_OUT_OF_MEMORY == code ? code : TSDB_CODE_SUCCESS;
+  }
+  code = setNodeSlotIdWithAliases(pCxt, pLeftDesc->dataBlockId, pRightDesc->dataBlockId, pLeftAlias, pRightAlias,
+                                  pOper->pRight, &pBoundB);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyNode(pBoundA);
+    return TSDB_CODE_OUT_OF_MEMORY == code ? code : TSDB_CODE_SUCCESS;
+  }
+
+  if (QUERY_NODE_COLUMN != nodeType(pBoundA) || QUERY_NODE_COLUMN != nodeType(pBoundB)) {
+    nodesDestroyNode(pBoundA);
+    nodesDestroyNode(pBoundB);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SColumnNode* pColA = (SColumnNode*)pBoundA;
+  SColumnNode* pColB = (SColumnNode*)pBoundB;
+  SColumnNode* pLeftCol = NULL;
+  SColumnNode* pRightCol = NULL;
+  if (pColA->dataBlockId == pLeftDesc->dataBlockId && pColB->dataBlockId == pRightDesc->dataBlockId) {
+    pLeftCol = pColA;
+    pRightCol = pColB;
+  } else if (pColA->dataBlockId == pRightDesc->dataBlockId && pColB->dataBlockId == pLeftDesc->dataBlockId) {
+    pLeftCol = pColB;
+    pRightCol = pColA;
+  } else {
+    nodesDestroyNode(pBoundA);
+    nodesDestroyNode(pBoundB);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pLeftCol->slotId < 0 || pLeftCol->slotId >= LIST_LENGTH(pLeftDesc->pSlots) || pRightCol->slotId < 0 ||
+      pRightCol->slotId >= LIST_LENGTH(pRightDesc->pSlots)) {
+    nodesDestroyNode(pBoundA);
+    nodesDestroyNode(pBoundB);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const SSlotDescNode* pLeftSlot = (const SSlotDescNode*)nodesListGetNode(pLeftDesc->pSlots, pLeftCol->slotId);
+  const SSlotDescNode* pRightSlot = (const SSlotDescNode*)nodesListGetNode(pRightDesc->pSlots, pRightCol->slotId);
+  if (NULL == pLeftSlot || NULL == pRightSlot || !isThetaFloatKeyType(pLeftSlot->dataType.type) ||
+      !isThetaFloatKeyType(pRightSlot->dataType.type) || pLeftSlot->dataType.type != pLeftCol->node.resType.type ||
+      pRightSlot->dataType.type != pRightCol->node.resType.type) {
+    nodesDestroyNode(pBoundA);
+    nodesDestroyNode(pBoundB);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // nodesListMakeStrictAppend destroys the passed node on failure.
+  code = nodesListMakeStrictAppend(&pJoin->pOnLeft, (SNode*)pLeftCol);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyNode((SNode*)pRightCol);
+    return code;
+  }
+  code = nodesListMakeStrictAppend(&pJoin->pOnRight, (SNode*)pRightCol);
+  if (TSDB_CODE_SUCCESS != code) {
+    nodesDestroyList(pJoin->pOnLeft);
+    pJoin->pOnLeft = NULL;
+    return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t populateThetaFloatSortKeys(SPhysiPlanContext* pCxt, const SJoinLogicNode* pJoinLogicNode,
+                                          const SDataBlockDescNode* pLeftDesc, const SDataBlockDescNode* pRightDesc,
+                                          SThetaJoinPhysiNode* pJoin) {
+  if (JOIN_ALGO_THETA == pJoinLogicNode->joinAlgoHint || pJoinLogicNode->multiGroupJoin ||
+      pJoinLogicNode->scalarSubqueryJoin || inStreamCalcClause(pCxt->pPlanCxt) ||
+      inStreamTriggerClause(pCxt->pPlanCxt) ||
+      !nodesIsValidPhysiJoin(QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN, pJoinLogicNode->joinType, pJoinLogicNode->subType)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SNode* pCond = pJoinLogicNode->pFullOnCond;
+  if (NULL == pCond && IS_INNER_NONE_JOIN(pJoinLogicNode->joinType, pJoinLogicNode->subType)) {
+    pCond = pJoinLogicNode->node.pConditions;
+  }
+  return findThetaFloatSortKey(pCxt, pJoinLogicNode, pLeftDesc, pRightDesc, pCond, pJoin);
+}
+
 static int32_t createThetaJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren,
                                         SJoinLogicNode* pJoinLogicNode, SPhysiNode** pPhyNode) {
   SThetaJoinPhysiNode* pJoin =
@@ -5513,6 +5682,9 @@ static int32_t createThetaJoinPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChi
   } else {
     code = setListSlotId(pCxt, pLeftDesc->dataBlockId, pRightDesc->dataBlockId, pJoinLogicNode->node.pTargets,
                          &pJoin->pTargets);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = populateThetaFloatSortKeys(pCxt, pJoinLogicNode, pLeftDesc, pRightDesc, pJoin);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = fqAppendJoinConditionTargets(pCxt, pJoinLogicNode, pLeftDesc->dataBlockId, pRightDesc->dataBlockId,
@@ -5794,6 +5966,7 @@ static int32_t createVirtualTableScanPhysiNodeFinalize(SPhysiPlanContext* pCxt,
   pScanPhysiNode->scan.tableType = pScanLogicNode->tableType;
   memcpy(&pScanPhysiNode->scan.tableName, &pScanLogicNode->tableName, sizeof(SName));
   pScanPhysiNode->scanAllCols = pScanLogicNode->scanAllCols;
+  pScanPhysiNode->prunedDataScan = pScanLogicNode->prunedDataScan;
   // clone the const-ref tag list right after the scalar fields and BEFORE the sibling
   // list clones (pTagRefSources/pLocalTags) that follow -- not before the slot
   // machinery above (createVirtualScanCols/addDataBlockSlots/setConditionsSlotId may
@@ -6097,6 +6270,7 @@ static int32_t updateDynQueryCtrlVtbScanInfo(SPhysiPlanContext* pCxt, SNodeList*
     PLAN_ERR_JRET(nodesCloneList(pLogicNode->node.pTargets, &pDynCtrl->vtbScan.pScanCols));
   }
 
+  pDynCtrl->vtbScan.numValueCols = pLogicNode->vtbScan.numValueCols;
   pDynCtrl->vtbScan.scanAllCols = pLogicNode->vtbScan.scanAllCols;
   pDynCtrl->vtbScan.suid = pLogicNode->vtbScan.suid;
   pDynCtrl->vtbScan.uid = pLogicNode->vtbScan.uid;
@@ -6370,8 +6544,18 @@ static EDealRes doRewritePrecalcExprs(SNode** pNode, void* pContext) {
   return DEAL_RES_CONTINUE;
 }
 
-static int32_t rewritePrecalcExprs(SPhysiPlanContext* pCxt, SNodeList* pList, SNodeList** pPrecalcExprs,
-                                   SNodeList** pRewrittenList) {
+static bool isKeptConstAggParam(const SNode* pNode) {
+  if (QUERY_NODE_VALUE != nodeType(pNode)) {
+    return false;
+  }
+  const SValueNode* pVal = (const SValueNode*)pNode;
+  // Decimal constants keep the data path (see funcHasDecimalConstParam); everything else
+  // stays a function value so the executor weights it by smaSourceRows on SMA blocks.
+  return !pVal->notReserved && !IS_DECIMAL_TYPE(pVal->node.resType.type);
+}
+
+static int32_t rewritePrecalcExprsImpl(SPhysiPlanContext* pCxt, SNodeList* pList, bool keepAggConstParams,
+                                       SNodeList** pPrecalcExprs, SNodeList** pRewrittenList) {
   if (NULL == pList) {
     return TSDB_CODE_SUCCESS;
   }
@@ -6407,12 +6591,43 @@ static int32_t rewritePrecalcExprs(SPhysiPlanContext* pCxt, SNodeList* pList, SN
       taosHashInit(LIST_LENGTH(pList), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
   SRewritePrecalcExprsCxt cxt = {.errCode = TSDB_CODE_SUCCESS, .pPrecalcExprs = *pPrecalcExprs,
                                  .pSeenNames = pSeenNames};
-  nodesRewriteExprs(*pRewrittenList, doRewritePrecalcExprs, &cxt);
+  if (keepAggConstParams) {
+    // A direct constant data argument of an aggregate function is not a data column. Leave
+    // it as a VALUE parameter so the executor derives its block statistics (sum over
+    // smaSourceRows copies of the value) instead of collapsing it into a one-row precalc
+    // column, which loses the physical row count on one-row SMA blocks.
+    SNode* pFuncNode = NULL;
+    FOREACH(pFuncNode, *pRewrittenList) {
+      if (QUERY_NODE_FUNCTION != nodeType(pFuncNode)) {
+        continue;
+      }
+      SFunctionNode* pFunc = (SFunctionNode*)pFuncNode;
+      SListCell*     pCell = pFunc->pParameterList != NULL ? pFunc->pParameterList->pHead : NULL;
+      for (; pCell != NULL; pCell = pCell->pNext) {
+        if (isKeptConstAggParam(pCell->pNode)) {
+          continue;
+        }
+        nodesRewriteExpr(&pCell->pNode, doRewritePrecalcExprs, &cxt);
+      }
+    }
+  } else {
+    nodesRewriteExprs(*pRewrittenList, doRewritePrecalcExprs, &cxt);
+  }
   taosHashCleanup(pSeenNames);
   if (0 == LIST_LENGTH(cxt.pPrecalcExprs) || TSDB_CODE_SUCCESS != cxt.errCode) {
     NODES_DESTORY_LIST(*pPrecalcExprs);
   }
   return cxt.errCode;
+}
+
+static int32_t rewritePrecalcExprs(SPhysiPlanContext* pCxt, SNodeList* pList, SNodeList** pPrecalcExprs,
+                                   SNodeList** pRewrittenList) {
+  return rewritePrecalcExprsImpl(pCxt, pList, false, pPrecalcExprs, pRewrittenList);
+}
+
+static int32_t rewritePrecalcExprsKeepAggConsts(SPhysiPlanContext* pCxt, SNodeList* pList,
+                                                SNodeList** pPrecalcExprs, SNodeList** pRewrittenList) {
+  return rewritePrecalcExprsImpl(pCxt, pList, true, pPrecalcExprs, pRewrittenList);
 }
 
 static int32_t rewritePrecalcExpr(SPhysiPlanContext* pCxt, SNode* pNode, SNodeList** pPrecalcExprs,
@@ -6517,6 +6732,22 @@ static bool forceNoMergeDataBlock(const SPhysiPlanContext* pCxt) {
   return (pCxt != NULL && pCxt->pPlanCxt != NULL && pCxt->pPlanCxt->forceNoMergeDataBlock);
 }
 
+// The reader prunes per source using the aggregate input's virtual colId.
+// A precalculated slot has no colId of its own, so preserve its dependency.
+static void setStreamSelectorInputIds(SNodeList* funcs, SNodeList* rewritten) {
+  SNode* orig = NULL;
+  SNode* dest = NULL;
+  FORBOTH(orig, funcs, dest, rewritten) {
+    SFunctionNode* func = (SFunctionNode*)orig;
+    if (func->funcType != FUNCTION_TYPE_LAST && func->funcType != FUNCTION_TYPE_LAST_PARTIAL) continue;
+    SNode* value = nodesListGetNode(func->pParameterList, 0);
+    SNode* slot = nodesListGetNode(((SFunctionNode*)dest)->pParameterList, 0);
+    if (nodeType(value) == QUERY_NODE_COLUMN || nodeType(slot) != QUERY_NODE_COLUMN) continue;
+    SColumnNode* col = planSingleDataColumn(value);
+    if (col) ((SColumnNode*)slot)->colId = col->colId;
+  }
+}
+
 static int32_t createAggPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren, SAggLogicNode* pAggLogicNode,
                                   SPhysiNode** pPhyNode, SSubplan* pSubPlan) {
   if (fqDiagEnabled()) {
@@ -6553,7 +6784,11 @@ static int32_t createAggPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pChildren,
   SNodeList* pAggFuncs = NULL;
   int32_t    code = rewritePrecalcExprs(pCxt, pAggLogicNode->pGroupKeys, &pPrecalcExprs, &pGroupKeys);
   if (TSDB_CODE_SUCCESS == code) {
-    code = rewritePrecalcExprs(pCxt, pAggLogicNode->pAggFuncs, &pPrecalcExprs, &pAggFuncs);
+    code = rewritePrecalcExprsKeepAggConsts(pCxt, pAggLogicNode->pAggFuncs, &pPrecalcExprs, &pAggFuncs);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPrecalcExprs && pAggLogicNode->node.dynamicOp &&
+      inStreamCalcClause(pCxt->pPlanCxt)) {
+    setStreamSelectorInputIds(pAggLogicNode->pAggFuncs, pAggFuncs);
   }
   nodesWalkExprs(pAggFuncs, hasCountLikeFunc, &pAgg->hasCountLikeFunc);
 
@@ -7198,6 +7433,7 @@ static int32_t createStateWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pC
   SNodeList* pPrecalcExprs = NULL;
   SNodeList* pStateKeys = NULL;
   int32_t    code = rewritePrecalcExprs(pCxt, pWindowLogicNode->pStateExprs, &pPrecalcExprs, &pStateKeys);
+  if (code == TSDB_CODE_SUCCESS) code = nodesCloneList(pWindowLogicNode->pStateZeroths, &pState->pStateZeroths);
 
   SDataBlockDescNode* pChildTupe = NULL;
   if (TSDB_CODE_SUCCESS == code) {
@@ -7219,6 +7455,12 @@ static int32_t createStateWindowPhysiNode(SPhysiPlanContext* pCxt, SNodeList* pC
   pState->trueForType = pWindowLogicNode->trueForType;
   pState->trueForCount = pWindowLogicNode->trueForCount;
   pState->trueForDuration = pWindowLogicNode->trueForDuration;
+  pState->startTrueForType = pWindowLogicNode->startTrueForType;
+  pState->startTrueForCount = pWindowLogicNode->startTrueForCount;
+  pState->startTrueForDuration = pWindowLogicNode->startTrueForDuration;
+  pState->endTrueForType = pWindowLogicNode->endTrueForType;
+  pState->endTrueForCount = pWindowLogicNode->endTrueForCount;
+  pState->endTrueForDuration = pWindowLogicNode->endTrueForDuration;
 
   if (TSDB_CODE_SUCCESS == code) {
     code = createWindowPhysiNodeFinalize(pCxt, pChildren, &pState->window, pWindowLogicNode);
@@ -8424,6 +8666,72 @@ static bool physiTreeScansOnlySysTables(const SPhysiNode* pNode, bool* pHasSysSc
   return true;
 }
 
+static bool physiNodeIsScan(const SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+  switch (nodeType(pNode)) {
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN_BY_TYPE:
+    case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int32_t physiTreeCountScans(const SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return 0;
+  }
+  int32_t count = physiNodeIsScan(pNode) ? 1 : 0;
+  SNode*  pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    count += physiTreeCountScans((const SPhysiNode*)pChild);
+  }
+  return count;
+}
+
+static bool physiTreeHasScanTagCond(const SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return false;
+  }
+  if (physiNodeIsScan(pNode)) {
+    const SScanPhysiNode* pScan = (const SScanPhysiNode*)pNode;
+    if (NULL != pScan->pTagCond || NULL != pScan->pTagIndexCond) {
+      return true;
+    }
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    if (physiTreeHasScanTagCond((const SPhysiNode*)pChild)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void physiTreeMarkScanTagConds(SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return;
+  }
+  if (physiNodeIsScan(pNode)) {
+    ((SScanPhysiNode*)pNode)->tagCondOnScans = true;
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    physiTreeMarkScanTagConds((SPhysiNode*)pChild);
+  }
+}
+
 static int32_t createPhysiSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogicSubplan, SSubplan** pPhysiSubplan) {
   SSubplan* pSubplan = NULL;
   int32_t   code = makeSubplan(pCxt, pLogicSubplan, &pSubplan);
@@ -8494,6 +8802,18 @@ static int32_t createPhysiSubplan(SPhysiPlanContext* pCxt, SLogicSubplan* pLogic
     if (TSDB_CODE_SUCCESS == code && !pCxt->pPlanCxt->topicQuery) {
       code = createDataDispatcher(pCxt, pSubplan->pNode, pSubplan->processOneBlock, pSubplan->localBlockExchange,
                                   &pSubplan->pDataSink);
+    }
+  }
+
+  if (TSDB_CODE_SUCCESS == code && NULL != pSubplan->pNode) {
+    int32_t scanCount = physiTreeCountScans(pSubplan->pNode);
+    if (scanCount > 1 && physiTreeHasScanTagCond(pSubplan->pNode)) {
+      // Multiple scans share this subplan: bind each scan's tag filter to the
+      // scan itself instead of letting the last built scan overwrite the
+      // subplan-level condition used by all scans in the task.
+      planDebug("PLAN-TAGCOND: subplanId=%d scans=%d bind tag filters per scan", pSubplan->id.subplanId,
+                scanCount);
+      physiTreeMarkScanTagConds(pSubplan->pNode);
     }
   }
 

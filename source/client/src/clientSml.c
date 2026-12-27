@@ -1816,7 +1816,7 @@ END:
 }
 
 void smlSetReqSQL(SRequestObj *request, char *lines[], char *rawLine, char *rawLineEnd) {
-  if (request->pTscObj->pAppInfo->serverCfg.monitorParas.tsSlowLogScope & SLOW_LOG_TYPE_INSERT) {
+  if (clientGetMonitorParas(request->pTscObj->pAppInfo).tsSlowLogScope & SLOW_LOG_TYPE_INSERT) {
     int32_t len = 0;
     int32_t rlen = 0;
     char   *p = NULL;
@@ -1848,6 +1848,9 @@ void smlSetReqSQL(SRequestObj *request, char *lines[], char *rawLine, char *rawL
     (void)memcpy(sql, p, rlen);
     sql[rlen] = 0;
 
+    taosMemoryFree(request->sqlstr);
+    // Schemaless requests start with an empty SQL placeholder. The payload is the log text.
+    taosMemoryFreeClear(request->sqlOriginal);
     request->sqlstr = sql;
     request->sqlLen = rlen;
   }

@@ -1,0 +1,35 @@
+import Link from '@docusaurus/Link';
+
+## 30. PostgreSQL 读取参数 {#postgresql-读取参数}
+
+下面的命名查询键位于 `taosx run --from` 的 PostgreSQL 源 DSN，共 14 个，不是独立的 CLI 选项。七个查询共用键见 [关系库查询共用参数](../09-reference/03-dsn-and-parameters.md#relational-query-options)，下表只列出该源专有的项。本表不包含共用的性能、健康、转换和目标写入参数；完整操作和界面初值见 [PostgreSQL](../03-data-ingestion/05-databases/05-postgresql.md)。
+
+地址结构为 `postgres://USER:PASSWORD@host:port/DATABASE`。用户名、密码、主机、端口和源库必须显式填写；本入口只使用第一个地址，不把多个地址当作故障转移列表。源端身份和目标 TDengine 身份要分开。整个 DSN 要加 shell 引号，SQL、密码、路径、时区加号等保留字符还要按 URL 规则编码；shell 引号代替不了 URL 编码，明文凭据仍会进入进程参数。
+
+### 30.1 连接与会话 {#连接与会话}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="postgres-source-application-name" /> `application_name`<br />字符串 | 空字符串<br />单位：无 | 否；建立 PostgreSQL 连接 | 转为小写后作为连接的应用名，不是源数据库、schema 或目标任务名。需要在源端监控中识别连接时，按实际保存的小写名称检查。 |
+
+### 30.2 TLS 与文件 {#tls-与文件}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="postgres-source-ssl-mode" /> `ssl_mode`<br />DISABLE、ALLOW、PREFER、REQUIRE、VERIFY_CA 或 VERIFY_FULL | PREFER<br />单位：无 | 否；建立源连接 | 转为大写。DISABLE 和 ALLOW 都不尝试 TLS，不要把 ALLOW 当作明文失败后自动改用 TLS；PREFER 优先使用 TLS，但允许回退到明文；REQUIRE 要求 TLS，但不代表严格的身份校验。VERIFY_CA 校验证书信任链，VERIFY_FULL 进一步校验身份。界面只有 DISABLE、ALLOW、PREFER、REQUIRE，后两种校验模式要使用直接 DSN，不要套用 MySQL 的模式拼写。 |
+| <Link id="postgres-source-ssl-ca" /> `ssl_ca`<br />CA 证书文件路径 | 不显式指定文件<br />单位：无 | 依安全策略提供；ssl_mode 为 VERIFY_CA 或 VERIFY_FULL | 实际读取主机上运行身份可读的根证书文件，不是文件正文。其他四个分支不使用这个参数，不要因为填写了路径就认为已经启用信任链校验。 |
+| <Link id="postgres-source-ssl-client-cert" /> `ssl_client_cert`<br />客户端证书文件路径 | 不显式指定文件<br />单位：无 | 源要求客户端证书时提供；ssl_mode 为 VERIFY_FULL | 与客户端私钥配套，路径属于实际读取的主机；其他模式分支不使用本字段。界面能填写或上传，不能代替源端认证和 TLS 握手的验收。 |
+| <Link id="postgres-source-ssl-client-key" /> `ssl_client_key`<br />客户端私钥文件路径 | 不显式指定文件<br />单位：无 | 源要求客户端证书时提供；ssl_mode 为 VERIFY_FULL | 填写与 ssl_client_cert 匹配的私钥路径，不是口令或文件正文。限制读取身份，不要把私钥放进普通诊断包；完整的认证 DSN 需要脱敏。 |
+
+### 30.3 查询与窗口 {#查询与窗口}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="postgres-source-sql" /> `sql`<br />PostgreSQL SQL 查询模板 | 无默认<br />单位：无 | 是；取样与正式读取 | 至少一组成对的起止占位符。$&#123;start&#125;/$&#123;end&#125; 展开为带偏移的日期时间字面量，_no_tz 组不带偏移，要按源列类型选择，且不额外加引号；两组日期时间都按秒展开。比较符由 SQL 决定，不会自动补 WHERE，SQL 和时区的保留字符必须 URL 编码。 |
+| <Link id="postgres-source-live-sync-min-window" /> `live_sync_min_window`<br />1s 至 24h 的时长，包含边界 | 10s<br />单位：带单位时长；裸整数为秒 | 否；历史读取后的持续阶段 | 可见范围超过阈值后读取下一个窗口；到达显式的结束点时，允许不足阈值的尾段。0 或超过 24h 会被拒绝，本项不是查询超时、休眠或定时计划；不要把它推广成 SQL Server 的同名可配项。 |
+
+### 30.4 入口差异与验收 {#入口差异与验收}
+
+共用窗口时长的裸整数按秒解析，具体默认值和条件见上方共用参考，不要按界面预填值推断。各源 SQL 模板都不会自动添加时间条件；TLS、源端权限、数据写入和恢复要分别验收。
+
+PostgreSQL 的 `time_zone` 用于窗口和模板展开，不会自动设置源会话的 TimeZone。带偏移和不带偏移的模板字面量要和源列类型匹配，不要用修改任务时区冒充修改数据库会话。

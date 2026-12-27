@@ -3008,7 +3008,9 @@ static int32_t processClosedStateWindow(SStateWindowOperatorInfo* pInfo,
   QUERY_CHECK_CODE(code, lino, _return);
 
   updateTimeWindowInfo(&pInfo->twAggSup.timeWindowData, &pRowSup->win, 0);
-  pResult->nOrigRows += pRowSup->numOfRows;
+  if (pBlock->info.scanFlag != PRE_SCAN) {
+    pResult->nOrigRows += pRowSup->numOfRows;
+  }
   code = applyAggFunctionOnPartialTuples(pTaskInfo, pSup->pCtx,
     &pInfo->twAggSup.timeWindowData, pRowSup->startRowIndex,
     pRowSup->numOfRows, 0, numOfOutput);
@@ -3764,6 +3766,439 @@ static void doStateWindowAggImpl(SOperatorInfo* pOperator,
   pRowSup->numOfRows = 0;
 }
 
+typedef struct SStateWinTrueForReplay {
+  SStateWindowOperatorInfo* pInfo;
+  SOperatorInfo*            pOperator;
+  STimeWindow               window;
+  uint64_t                  groupId;
+  uint64_t                  remaining;
+} SStateWinTrueForReplay;
+
+static int32_t replayStateWinTrueForRows(void* pContext, SSDataBlock* pBlock, int32_t startRow,
+                                         int32_t numRows) {
+  SStateWinTrueForReplay* pReplay = pContext;
+  SOperatorInfo* pOperator = pReplay->pOperator;
+  SStateWindowOperatorInfo* pInfo = pReplay->pInfo;
+  int32_t code = setInputDataBlock(&pOperator->exprSupp, pBlock, pInfo->binfo.inputTsOrder,
+                                   pBlock->info.scanFlag, true);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  pReplay->remaining -= numRows;
+  SWindowRowsSup rows = {0};
+  rows.win = pReplay->window;
+  rows.groupId = pReplay->groupId;
+  rows.startRowIndex = startRow;
+  rows.numOfRows = numRows;
+  return processClosedStateWindow(pInfo, &rows, pBlock, pOperator->pTaskInfo, &pOperator->exprSupp,
+                                  pOperator->exprSupp.numOfExprs, pReplay->remaining == 0);
+}
+
+static int32_t stateWinTrueForTimestamp(const SStateWinPendingRows* pPending, int32_t tsSlotId,
+                                        uint64_t rowPos, TSKEY* pTs) {
+  SSDataBlock* pBlock = NULL;
+  int32_t rowIndex = -1;
+  int32_t code = stateWinPendingRowsLocate(pPending, rowPos, &pBlock, &rowIndex);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  SColumnInfoData* pColumn = taosArrayGet(pBlock->pDataBlock, tsSlotId);
+  if (pColumn == NULL || pColumn->pData == NULL || colDataIsNull_s(pColumn, rowIndex)) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  *pTs = ((TSKEY*)pColumn->pData)[rowIndex];
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t bindStateWinTrueForKeys(SOperatorInfo* pOperator, uint64_t stateId) {
+  SStateWindowOperatorInfo* pInfo = pOperator->info;
+  int32_t count = taosArrayGetSize(pInfo->stateCols);
+  for (int32_t i = 0; i < count; ++i) {
+    pInfo->trueForColumns[i] = taosArrayGet(pInfo->trueForStateColumns, i);
+    if (IS_VAR_DATA_TYPE(pInfo->trueForColumns[i]->info.type)) {
+      pInfo->trueForColumns[i]->varmeta.length = 0;
+    }
+  }
+  int32_t code = stateWinKeyRegistryRestoreRow(&pInfo->trueForKeys, stateId, pInfo->trueForColumns, count, 0);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  for (int32_t i = 0; i < pOperator->exprSupp.numOfExprs; ++i) {
+    SqlFunctionCtx* pCtx = &pOperator->exprSupp.pCtx[i];
+    pCtx->pWindowStateKey = NULL;
+    const SExprInfo* pExpr = pCtx->pExpr;
+    if (fmGetFuncTypeFromId(pCtx->functionId) != FUNCTION_TYPE_GROUP_KEY || pExpr == NULL ||
+        pExpr->base.numOfParams != 1 || pExpr->base.pParam[0].type != FUNC_PARAM_TYPE_COLUMN) continue;
+    for (int32_t key = 0; key < count; ++key) {
+      const SColumn* pCol = taosArrayGet(pInfo->stateCols, key);
+      if (pCol->slotId == pExpr->base.pParam[0].pCol->slotId) {
+        pCtx->pWindowStateKey = pInfo->trueForColumns[key];
+        break;
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool stateWinTrueForIsZeroth(SOperatorInfo* pOperator) {
+  SStateWindowOperatorInfo* pInfo = pOperator->info;
+  const SStateWindowPhysiNode* pNode = pOperator->pPhyNode;
+  bool hasZeroth = false;
+  int32_t index = 0;
+  SNode* pValue = NULL;
+  FOREACH(pValue, pNode->pStateZeroths) {
+    SValueNode* pZeroth = (SValueNode*)pValue;
+    SColumnInfoData* pColumn = taosArrayGet(pInfo->trueForStateColumns, index++);
+    if (pZeroth->isNull) continue;
+    if (pColumn == NULL || colDataIsNull_s(pColumn, 0)) return false;
+    hasZeroth = true;
+    char* data = colDataGetData(pColumn, 0);
+    void* zero = nodesGetValueFromNode(pZeroth);
+    int32_t bytes = pZeroth->node.resType.bytes;
+    if (IS_VAR_DATA_TYPE(pColumn->info.type)) {
+      bytes = calcStrBytesByType(pColumn->info.type, data);
+      if (bytes != calcStrBytesByType(pColumn->info.type, zero)) return false;
+    }
+    if (memcmp(data, zero, bytes) != 0) return false;
+  }
+  return hasZeroth;
+}
+
+static int32_t replayStateWinTrueForSegment(SOperatorInfo* pOperator, const SStateWinTrueForSegment* pSegment,
+                                             const SStateWinTrueForSegment* pNext, uint64_t endPos,
+                                             uint64_t groupId) {
+  SStateWindowOperatorInfo* pInfo = pOperator->info;
+  if (pSegment->startPos >= endPos || endPos > pInfo->pendingRows.nextRowPos) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  TSKEY startTs = 0;
+  TSKEY lastTs = 0;
+  bool hasCommittedPrefix = pInfo->trueForHasCommittedPrefix &&
+                            pSegment->startPos == pInfo->trueForCommittedStartPos;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (hasCommittedPrefix) {
+    startTs = pInfo->trueForCommittedStartTs;
+  } else {
+    code = stateWinTrueForTimestamp(&pInfo->pendingRows, pInfo->tsSlotId, pSegment->startPos, &startTs);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  if (hasCommittedPrefix && endPos == pInfo->trueForCommittedEndPos) {
+    lastTs = pInfo->trueForCommittedLastTs;
+  } else {
+    code = stateWinTrueForTimestamp(&pInfo->pendingRows, pInfo->tsSlotId, endPos - 1, &lastTs);
+  }
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  uint64_t startPos = pSegment->startPos;
+  uint64_t segmentEndPos = endPos;
+  SStateWinTrueForReplay replay = {.pInfo = pInfo, .pOperator = pOperator, .groupId = groupId};
+  replay.window.skey = startTs;
+  replay.window.ekey = lastTs;
+  if (!hasCommittedPrefix && pInfo->extendOption == STATE_WIN_EXTEND_OPTION_FORWARD && pInfo->trueForHasPrevSegment &&
+      pInfo->trueForPrevSegmentTs < INT64_MAX) {
+    replay.window.skey = pInfo->trueForPrevSegmentTs + 1;
+    startPos = pInfo->trueForPrevSegmentEndPos;
+  } else if (!hasCommittedPrefix && pInfo->extendOption == STATE_WIN_EXTEND_OPTION_FORWARD && !pInfo->trueForHasPrevSegment &&
+             startPos > 0) {
+    startPos = 0;
+    code = stateWinTrueForTimestamp(&pInfo->pendingRows, pInfo->tsSlotId, startPos, &replay.window.skey);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  if (pNext != NULL && pInfo->extendOption == STATE_WIN_EXTEND_OPTION_BACKWARD) {
+    TSKEY nextTs = 0;
+    code = stateWinTrueForTimestamp(&pInfo->pendingRows, pInfo->tsSlotId, pNext->startPos, &nextTs);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (nextTs > INT64_MIN) replay.window.ekey = nextTs - 1;
+    endPos = pNext->startPos;
+  }
+  if (hasCommittedPrefix) {
+    if (endPos < pInfo->trueForCommittedEndPos) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    startPos = pInfo->trueForCommittedEndPos;
+  }
+  replay.remaining = endPos - startPos;
+  // Grouped results apply W after segments with the same window key have merged.
+  // Indefinite-row results bypass that output filter and still need it here.
+  bool wholeWindowQualified = !pInfo->indefRowsMode ||
+      isTrueForSatisfied(&pInfo->trueForInfo, replay.window.skey, replay.window.ekey,
+                         (int64_t)replay.remaining);
+  code = bindStateWinTrueForKeys(pOperator, pSegment->stateId);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  wholeWindowQualified = wholeWindowQualified && !stateWinTrueForIsZeroth(pOperator);
+  if (pSegment->qualified && wholeWindowQualified && startPos < endPos) {
+    code = stateWinPendingRowsVisit(&pInfo->pendingRows, startPos, endPos,
+                                    replayStateWinTrueForRows, &replay);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  } else if (pSegment->qualified && wholeWindowQualified && hasCommittedPrefix) {
+    SResultRow* pResult = NULL;
+    code = setTimeWindowOutputBuf(&pInfo->binfo.resultRowInfo, &replay.window, true, &pResult, groupId,
+                                  pOperator->exprSupp.pCtx, pOperator->exprSupp.numOfExprs,
+                                  pOperator->exprSupp.rowEntryInfoOffset, &pInfo->aggSup, pOperator->pTaskInfo);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    updateTimeWindowInfo(&pInfo->twAggSup.timeWindowData, &replay.window, 0);
+    for (int32_t expr = 0; expr < pOperator->exprSupp.numOfExprs; ++expr) {
+      SqlFunctionCtx* pCtx = &pOperator->exprSupp.pCtx[expr];
+      if (!fmIsWindowPseudoColumnFunc(pCtx->functionId)) continue;
+      code = applyAggFunctionOnPartialTuples(pOperator->pTaskInfo, pCtx, &pInfo->twAggSup.timeWindowData,
+                                             0, 0, 0, 1);
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+  }
+  pInfo->trueForPrevSegmentTs = lastTs;
+  pInfo->trueForPrevSegmentEndPos = segmentEndPos;
+  pInfo->trueForHasPrevSegment = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t commitStateWinTrueForStablePrefix(SOperatorInfo* pOperator, uint64_t groupId) {
+  SStateWindowOperatorInfo* pInfo = pOperator->info;
+  if (pInfo->indefRowsMode || taosArrayGetSize(pInfo->trueForMachine.pSegments) == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+  const SStateWinTrueForSegment* pSegment = taosArrayGet(pInfo->trueForMachine.pSegments, 0);
+  uint64_t endPos = TMIN(pSegment->firstLeavePos, pSegment->lastPos + 1);
+  if (!pSegment->qualified ||
+      pSegment->endResetLastPos != UINT64_MAX || pSegment->deferredCompatible ||
+      pSegment->lastPos == UINT64_MAX) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t code = bindStateWinTrueForKeys(pOperator, pSegment->stateId);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  for (int32_t key = 0; key < taosArrayGetSize(pInfo->trueForStateColumns); ++key) {
+    if (colDataIsNull_s((SColumnInfoData*)taosArrayGet(pInfo->trueForStateColumns, key), 0)) {
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+  uint64_t startPos = pInfo->trueForHasCommittedPrefix ? pInfo->trueForCommittedEndPos : pSegment->startPos;
+  if (startPos >= endPos) return TSDB_CODE_SUCCESS;
+  TSKEY startTs = pInfo->trueForCommittedStartTs;
+  if (!pInfo->trueForHasCommittedPrefix) {
+    int32_t code = stateWinTrueForTimestamp(&pInfo->pendingRows, pInfo->tsSlotId, pSegment->startPos, &startTs);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (pInfo->extendOption == STATE_WIN_EXTEND_OPTION_FORWARD) {
+      startPos = pInfo->trueForHasPrevSegment ? pInfo->trueForPrevSegmentEndPos : 0;
+      if (pInfo->trueForHasPrevSegment && pInfo->trueForPrevSegmentTs < INT64_MAX) {
+        startTs = pInfo->trueForPrevSegmentTs + 1;
+      } else {
+        code = stateWinTrueForTimestamp(&pInfo->pendingRows, pInfo->tsSlotId, startPos, &startTs);
+        if (code != TSDB_CODE_SUCCESS) return code;
+      }
+    }
+  }
+  TSKEY lastTs = 0;
+  code = stateWinTrueForTimestamp(&pInfo->pendingRows, pInfo->tsSlotId, endPos - 1, &lastTs);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (!isTrueForSatisfied(&pInfo->trueForInfo, startTs, lastTs,
+                          (int64_t)TMIN(endPos - pSegment->startPos, (uint64_t)INT64_MAX))) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SStateWinTrueForReplay replay = {.pInfo = pInfo, .pOperator = pOperator, .groupId = groupId,
+                                   .window = {.skey = startTs, .ekey = lastTs},
+                                   .remaining = endPos - startPos};
+  if (!stateWinTrueForIsZeroth(pOperator)) {
+    code = stateWinPendingRowsVisit(&pInfo->pendingRows, startPos, endPos, replayStateWinTrueForRows, &replay);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  code = stateWinPendingRowsReleaseBeforePos(&pInfo->pendingRows, endPos);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  pInfo->trueForCommittedStartTs = startTs;
+  pInfo->trueForCommittedStartPos = pSegment->startPos;
+  pInfo->trueForCommittedLastTs = lastTs;
+  pInfo->trueForCommittedEndPos = endPos;
+  pInfo->trueForHasCommittedPrefix = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t flushStateWinTrueForGroup(SOperatorInfo* pOperator, uint64_t groupId) {
+  SStateWindowOperatorInfo* pInfo = pOperator->info;
+  int32_t code = stateWinTrueForResolveDeferred(&pInfo->trueForMachine, &pInfo->trueForKeys,
+                                                 &pInfo->startTrueForInfo,
+                                                 taosArrayGetSize(pInfo->stateCols));
+  if (code != TSDB_CODE_SUCCESS) return code;
+  SStateWinTrueForSegment visible = {0};
+  uint64_t endPos = 0;
+  if (stateWinTrueForVisiblePrefix(&pInfo->trueForMachine, &visible, &endPos)) {
+    for (int32_t i = 0; i < taosArrayGetSize(pInfo->trueForMachine.pSegments); ++i) {
+      SStateWinTrueForSegment* pSegment = taosArrayGet(pInfo->trueForMachine.pSegments, i);
+      if (pSegment == NULL) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        break;
+      }
+      if (pSegment->startPos == visible.startPos) {
+        if (pInfo->extendOption == STATE_WIN_EXTEND_OPTION_BACKWARD) {
+          // NULL rows before the next candidate belong to the visible window.
+          const SStateWinTrueForSegment* pNext =
+              i + 1 < taosArrayGetSize(pInfo->trueForMachine.pSegments)
+                  ? taosArrayGet(pInfo->trueForMachine.pSegments, i + 1) : NULL;
+          endPos = pNext != NULL ? pNext->startPos : pInfo->pendingRows.nextRowPos;
+        }
+        code = replayStateWinTrueForSegment(pOperator, &visible, NULL, endPos, groupId);
+        break;
+      }
+      const SStateWinTrueForSegment* pNext = taosArrayGet(pInfo->trueForMachine.pSegments, i + 1);
+      code = replayStateWinTrueForSegment(pOperator, pSegment, pNext, pSegment->lastPos + 1, groupId);
+      if (code != TSDB_CODE_SUCCESS) break;
+    }
+  }
+  stateWinPendingRowsClear(&pInfo->pendingRows);
+  stateWinTrueForClear(&pInfo->trueForMachine);
+  stateWinKeyRegistryClear(&pInfo->trueForKeys);
+  pInfo->trueForHasGroup = false;
+  pInfo->trueForHasPrevSegment = false;
+  pInfo->trueForHasCommittedPrefix = false;
+  pInfo->trueForCommittedEndPos = 0;
+  pInfo->trueForCommittedStartPos = 0;
+  return code;
+}
+
+#if defined(BUILD_TEST)
+int32_t qTestCommitStateWinTrueForStablePrefix(SOperatorInfo* pOperator) {
+  return commitStateWinTrueForStablePrefix(pOperator, 1);
+}
+#endif
+
+static int32_t openStateWindowTrueForOptr(SOperatorInfo* pOperator) {
+  if (OPTR_IS_OPENED(pOperator)) return TSDB_CODE_SUCCESS;
+
+  SStateWindowOperatorInfo* pInfo = pOperator->info;
+  SExecTaskInfo* pTaskInfo = pOperator->pTaskInfo;
+  pInfo->trueForMachine.extendOption = pInfo->extendOption;
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t keyCount = taosArrayGetSize(pInfo->stateCols);
+  // Operator ownership also covers nonlocal exits from downstream scans.
+  pInfo->trueForColumns = taosMemoryCalloc(keyCount, sizeof(*pInfo->trueForColumns));
+  pInfo->trueForSettled = taosArrayInit(4, sizeof(SStateWinTrueForSegment));
+  SColumnInfoData** pColumns = pInfo->trueForColumns;
+  SArray* pSettled = pInfo->trueForSettled;
+  int32_t previousScanFlag = MAIN_SCAN;
+  if (pColumns == NULL || pSettled == NULL) {
+    code = terrno;
+    goto _end;
+  }
+
+  pInfo->cleanGroupResInfo = false;
+  while (1) {
+    SSDataBlock* pBlock = NULL;
+    code = getNextBlockFromDownstreamChecked(pOperator, 0, true, &pBlock);
+    if (code != TSDB_CODE_SUCCESS) goto _end;
+    if (pBlock == NULL) break;
+    if (pBlock->info.rows == 0) continue;
+    if (previousScanFlag == PRE_SCAN && pBlock->info.scanFlag == MAIN_SCAN && pInfo->trueForHasGroup) {
+      code = flushStateWinTrueForGroup(pOperator, pInfo->trueForGroupId);
+      if (code != TSDB_CODE_SUCCESS) goto _end;
+    }
+    previousScanFlag = pBlock->info.scanFlag;
+    uint64_t groupId = pBlock->info.id.groupId;
+    if (pInfo->trueForHasGroup && groupId != pInfo->trueForGroupId) {
+      code = flushStateWinTrueForGroup(pOperator, pInfo->trueForGroupId);
+      if (code != TSDB_CODE_SUCCESS) goto _end;
+    }
+    pInfo->trueForGroupId = groupId;
+    pInfo->trueForHasGroup = true;
+    pInfo->binfo.pRes->info.scanFlag = pBlock->info.scanFlag;
+    pInfo->binfo.pRes->info.dataLoad = 1;
+    if (pInfo->scalarSup.pExprInfo != NULL) {
+      code = projectApplyFunctions(pInfo->scalarSup.pExprInfo, pBlock, pBlock, pInfo->scalarSup.pCtx,
+                                   pInfo->scalarSup.numOfExprs, NULL, GET_STM_RTINFO(pTaskInfo), pTaskInfo);
+      if (code != TSDB_CODE_SUCCESS) goto _end;
+    }
+    SColumnInfoData* pTsColumn = taosArrayGet(pBlock->pDataBlock, pInfo->tsSlotId);
+    if (pTsColumn == NULL) {
+      code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      goto _end;
+    }
+    for (int32_t i = 0; i < keyCount; ++i) {
+      SColumn* pStateCol = taosArrayGet(pInfo->stateCols, i);
+      pColumns[i] = taosArrayGet(pBlock->pDataBlock, pStateCol->slotId);
+      if (pColumns[i] == NULL) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _end;
+      }
+    }
+    if (pInfo->trueForStateColumns == NULL) {
+      pInfo->trueForStateColumns = taosArrayInit(keyCount, sizeof(SColumnInfoData));
+      if (pInfo->trueForStateColumns == NULL) { code = terrno; goto _end; }
+      for (int32_t i = 0; i < keyCount; ++i) {
+        SColumnInfoData column = {0};
+        column.info = pColumns[i]->info;
+        column.info.noData = false;
+        if (taosArrayPush(pInfo->trueForStateColumns, &column) == NULL) { code = terrno; goto _end; }
+        code = colInfoDataEnsureCapacity(taosArrayGet(pInfo->trueForStateColumns, i), 1, true);
+        if (code != TSDB_CODE_SUCCESS) goto _end;
+      }
+    }
+    // Nullable timeline expressions are legal: ignore those rows before assigning
+    // ordinals or counting evidence, just as the ordinary state-window path does.
+    for (int32_t start = 0; start < pBlock->info.rows;) {
+      if (colDataIsNull_s(pTsColumn, start)) {
+        ++start;
+        continue;
+      }
+      int32_t end = start + 1;
+      while (end < pBlock->info.rows && !colDataIsNull_s(pTsColumn, end)) ++end;
+      code = stateWinTrueForObserveSlice(&pInfo->trueForMachine, &pInfo->trueForKeys, &pInfo->pendingRows,
+                                         &pInfo->startTrueForInfo, &pInfo->endTrueForInfo, pBlock, pColumns,
+                                         keyCount, pTsColumn, start, end, pSettled);
+      if (code != TSDB_CODE_SUCCESS) goto _end;
+      start = end;
+    }
+    for (int32_t i = 0; i < taosArrayGetSize(pSettled); ++i) {
+      SStateWinTrueForSegment* pSegment = taosArrayGet(pSettled, i);
+      uint64_t endPos = pSegment->lastPos + 1;
+      if (pSegment->qualified && pSegment->firstLeavePos == UINT64_MAX && pSegment->endConfirmed) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _end;
+      }
+      const SStateWinTrueForSegment* pNext = i + 1 < taosArrayGetSize(pSettled)
+          ? taosArrayGet(pSettled, i + 1) : taosArrayGet(pInfo->trueForMachine.pSegments, 0);
+      code = replayStateWinTrueForSegment(pOperator, pSegment, pNext, endPos, groupId);
+      if (code != TSDB_CODE_SUCCESS) goto _end;
+    }
+    taosArrayClear(pSettled);
+    if (pInfo->trueForHasCommittedPrefix &&
+        (taosArrayGetSize(pInfo->trueForMachine.pSegments) == 0 ||
+         ((SStateWinTrueForSegment*)taosArrayGet(pInfo->trueForMachine.pSegments, 0))->startPos !=
+             pInfo->trueForCommittedStartPos)) {
+      pInfo->trueForHasCommittedPrefix = false;
+    }
+    if (pBlock->info.scanFlag == MAIN_SCAN) {
+      code = commitStateWinTrueForStablePrefix(pOperator, groupId);
+      if (code != TSDB_CODE_SUCCESS) goto _end;
+    }
+    code = stateWinKeyRegistryCompact(&pInfo->trueForKeys, &pInfo->trueForMachine, pSettled, NULL);
+    if (code != TSDB_CODE_SUCCESS) goto _end;
+    uint64_t retainPos = pInfo->pendingRows.nextRowPos;
+    if (taosArrayGetSize(pInfo->trueForMachine.pSegments) > 0) {
+      SStateWinTrueForSegment* pFirst = taosArrayGet(pInfo->trueForMachine.pSegments, 0);
+      retainPos = pFirst->startPos;
+    }
+    if (pInfo->extendOption == STATE_WIN_EXTEND_OPTION_FORWARD) {
+      retainPos = pInfo->trueForHasPrevSegment ? TMIN(retainPos, pInfo->trueForPrevSegmentEndPos) : 0;
+    }
+    code = stateWinPendingRowsReleaseBeforePos(&pInfo->pendingRows, retainPos);
+    if (code != TSDB_CODE_SUCCESS) goto _end;
+  }
+  if (pInfo->trueForHasGroup) {
+    code = flushStateWinTrueForGroup(pOperator, pInfo->trueForGroupId);
+    if (code != TSDB_CODE_SUCCESS) goto _end;
+  }
+  if (pInfo->indefRowsMode) {
+    code = closeAllIndefRowsWindowStates(pOperator, &pInfo->indefRows);
+  } else {
+    code = initGroupedResultInfo(&pInfo->groupResInfo, pInfo->aggSup.pResultRowHashTable, TSDB_ORDER_ASC);
+    pInfo->cleanGroupResInfo = code == TSDB_CODE_SUCCESS;
+  }
+  if (code == TSDB_CODE_SUCCESS) pOperator->status = OP_RES_TO_RETURN;
+
+_end:
+  taosMemoryFreeClear(pInfo->trueForColumns);
+  taosArrayDestroy(pInfo->trueForSettled);
+  pInfo->trueForSettled = NULL;
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed since %s", __func__, tstrerror(code));
+    pTaskInfo->code = code;
+    T_LONG_JMP(pTaskInfo->env, code);
+  }
+  return code;
+}
+
 static int32_t openStateWindowAggOptr(SOperatorInfo* pOperator) {
   if (OPTR_IS_OPENED(pOperator)) {
     return TSDB_CODE_SUCCESS;
@@ -4140,6 +4575,15 @@ static void destroyStateWindowOperatorInfo(void* param) {
     return;
   }
   SStateWindowOperatorInfo* pInfo = (SStateWindowOperatorInfo*)param;
+  taosMemoryFreeClear(pInfo->trueForColumns);
+  taosArrayDestroy(pInfo->trueForSettled);
+  for (int32_t i = 0; i < taosArrayGetSize(pInfo->trueForStateColumns); ++i) {
+    colDataDestroy(taosArrayGet(pInfo->trueForStateColumns, i));
+  }
+  taosArrayDestroy(pInfo->trueForStateColumns);
+  stateWinPendingRowsClear(&pInfo->pendingRows);
+  stateWinTrueForClear(&pInfo->trueForMachine);
+  stateWinKeyRegistryClear(&pInfo->trueForKeys);
   cleanupBasicInfo(&pInfo->binfo);
   cleanupIndefRowsRuntime(&pInfo->indefRows, pInfo->pOperator);
   if (pInfo->stateKeys != NULL) {
@@ -4198,7 +4642,7 @@ void destroyIntervalOperatorInfo(void* param) {
 
   if (pInfo->pOperator != NULL && pInfo->pOperator->pTaskInfo != NULL) {
     SIntervalTimingInfo* pTiming = &pInfo->timing;
-    qInfo("%s interval timing open:%" PRId64 "/%.3fms downstream:%" PRId64 "/%.3fms "
+    qDebug("%s interval timing open:%" PRId64 "/%.3fms downstream:%" PRId64 "/%.3fms "
           "set_input:%" PRId64 "/%.3fms hash:%" PRId64 "/%.3fms output:%" PRId64 "/%.3fms "
           "apply:%" PRId64 "/%.3fms seek:%" PRId64 "/%.3fms init:%" PRId64 "/%.3fms "
           "build:%" PRId64 "/%.3fms filter:%" PRId64 "/%.3fms",
@@ -4906,6 +5350,11 @@ static int32_t resetStatewindowOperState(SOperatorInfo* pOper) {
   SExecTaskInfo*           pTaskInfo = pOper->pTaskInfo;
   SStateWindowPhysiNode* pPhynode = (SStateWindowPhysiNode*)pOper->pPhyNode;
   pOper->status = OP_NOT_OPENED;
+  stateWinPendingRowsClear(&pInfo->pendingRows);
+  stateWinTrueForClear(&pInfo->trueForMachine);
+  stateWinKeyRegistryClear(&pInfo->trueForKeys);
+  pInfo->trueForHasGroup = false;
+  pInfo->trueForHasPrevSegment = false;
 
   resetBasicOperatorState(&pInfo->binfo);
   cleanupResultInfo(pInfo->pOperator->pTaskInfo, &pInfo->pOperator->exprSupp, &pInfo->groupResInfo, &pInfo->aggSup,
@@ -5047,11 +5496,20 @@ int32_t createStatewindowOperatorInfo(SOperatorInfo* downstream, SStateWindowPhy
   pInfo->trueForInfo.trueForType = pStateNode->trueForType;
   pInfo->trueForInfo.count = pStateNode->trueForCount;
   pInfo->trueForInfo.duration = pStateNode->trueForDuration;
+  pInfo->startTrueForInfo.trueForType = pStateNode->startTrueForType;
+  pInfo->startTrueForInfo.count = pStateNode->startTrueForCount;
+  pInfo->startTrueForInfo.duration = pStateNode->startTrueForDuration;
+  pInfo->endTrueForInfo.trueForType = pStateNode->endTrueForType;
+  pInfo->endTrueForInfo.count = pStateNode->endTrueForCount;
+  pInfo->endTrueForInfo.duration = pStateNode->endTrueForDuration;
   pInfo->winSup.lastTs = INT64_MIN;
 
   setOperatorInfo(pOperator, "StateWindowOperator", QUERY_NODE_PHYSICAL_PLAN_MERGE_STATE, true, OP_NOT_OPENED, pInfo,
                   pTaskInfo);
-  pOperator->fpSet = createOperatorFpSet(openStateWindowAggOptr, doStateWindowAggNext, NULL, destroyStateWindowOperatorInfo,
+  bool hasStartEndTrueFor = !isTrueForSatisfied(&pInfo->startTrueForInfo, 0, 0, 0) ||
+                            !isTrueForSatisfied(&pInfo->endTrueForInfo, 0, 0, 0);
+  pOperator->fpSet = createOperatorFpSet(hasStartEndTrueFor ? openStateWindowTrueForOptr : openStateWindowAggOptr,
+                                         doStateWindowAggNext, NULL, destroyStateWindowOperatorInfo,
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorResetStateFn(pOperator, resetStatewindowOperState);
   setOperatorRowStateCleanupFn(pOperator, cleanupStateWindowRowState);

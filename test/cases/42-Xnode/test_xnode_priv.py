@@ -692,10 +692,50 @@ class TestXnodePriv:
             passwd=self.test_pass
         )
 
+        # UNDRAIN reuses the same ALTER NODE privilege.
+        result = self._expect_success(
+            f"UNDRAIN XNODE {xnode_id}",
+            user=self.test_user,
+            passwd=self.test_pass
+        )
+
         self._cleanup_xnode_resources()
         tdSql.execute(f"REVOKE ALTER NODE FROM {self.test_user}", queryTimes=1)
 
-        tdLog.success("Test 1.6 passed: GRANT ALTER NODE allows drain")
+        tdLog.success("Test 1.6 passed: GRANT ALTER NODE allows drain and undrain")
+
+    def test_undrain_xnode_no_privilege(self):
+        """Test case 1.6b: Non-superuser cannot undrain xnode without privilege
+
+        1. Create xnode as superuser
+        2. Try to undrain xnode as test user without privilege
+        3. Verify privilege error is returned
+
+        Since: v3.4.4.6
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-10 Created
+        """
+        self._create_test_user()
+        self._cleanup_xnode_resources()
+
+        tdSql.execute("CREATE XNODE 'localhost:6055'", queryTimes=1)
+        rs = tdSql.query("SHOW XNODES", row_tag=True)
+        xnode_id = rs[0][0] if rs else 1
+
+        result = self._expect_privilege_error(
+            f"UNDRAIN XNODE {xnode_id}",
+            user=self.test_user,
+            passwd=self.test_pass,
+        )
+        assert result, "Expected privilege error for UNDRAIN XNODE"
+
+        self._cleanup_xnode_resources()
+        tdLog.success("Test 1.6b passed: Non-privileged user cannot undrain xnode")
 
     def test_restart_xnode_no_privilege(self):
         """Test case 1.7: Non-superuser cannot restart xnode without privilege
@@ -824,6 +864,7 @@ class TestXnodePriv:
         tdSql.execute("ALTER XNODE SET USER root PASS 'taosdata'", queryTimes=1)
         self._restart_xnoded_mock()
         tdSql.execute(f"DRAIN XNODE {xnode_id}", queryTimes=1)
+        tdSql.execute(f"UNDRAIN XNODE {xnode_id}", queryTimes=1)
         tdSql.execute("DROP XNODE 'localhost:6055'", queryTimes=1)
 
         tdLog.success("Test 1.10 passed: Superuser can execute all xnode operations")
@@ -2412,8 +2453,11 @@ class TestXnodePriv:
         try:
             self._assert_xnode_job_denied(job_id, xnode_id)
             tdSql.execute(f"DROP XNODE JOB WHERE id = {job_id}", queryTimes=1)
-            tdSql.execute(
-                f"REBALANCE XNODE JOB WHERE id = {job_id}", queryTimes=1
+            # The job is gone, so the filter matches nothing and rebalance must
+            # report it instead of succeeding silently.
+            tdSql.error(
+                f"REBALANCE XNODE JOB WHERE id = {job_id}",
+                expectErrInfo="No xnode job matches the condition",
             )
         finally:
             tdSql.connect(
@@ -3142,8 +3186,11 @@ class TestXnodePriv:
         try:
             self._assert_xnode_job_denied(job_id, xnode_id)
             tdSql.execute(f"DROP XNODE JOB WHERE id = {job_id}", queryTimes=1)
-            tdSql.execute(
-                f"REBALANCE XNODE JOB WHERE id = {job_id}", queryTimes=1
+            # The task and its job are gone; the filter matches nothing, so the
+            # command must report it instead of succeeding silently.
+            tdSql.error(
+                f"REBALANCE XNODE JOB WHERE id = {job_id}",
+                expectErrInfo="No xnode job matches the condition",
             )
         finally:
             tdSql.connect(user=self.super_user, password=self.super_pass)

@@ -18,7 +18,7 @@ JOIN conditions must be evaluable as Boolean expressions. Whole `JSON` values, `
 
 A table function result (a `TABLE(...)` source in the `FROM` clause) can be used as one side of a JOIN. Its row set and output columns follow the rules in [Table Functions](./03-function.md#table-functions).
 
-ASOF JOIN's main condition is based on primary timestamps and supports the specified comparison operators or `TIMETRUNCATE` expressions. Tags and ordinary columns can only be used as equality grouping conditions. See [Left/Right ASOF Join](#leftright-asof-join) for details. WINDOW JOIN specifies its time range through `WINDOW_OFFSET`; see its section for other condition restrictions.
+ASOF JOIN can match the nearest row by a primary timestamp or an ordinary `TIMESTAMP` column. See [Left/Right ASOF Join](#leftright-asof-join) for details. WINDOW JOIN specifies its time range through `WINDOW_OFFSET`; see its section for other condition restrictions.
 
 ### Grouping Conditions
 
@@ -500,7 +500,7 @@ WHERE a.voltage > 220;
 
 #### Definition
 
-Left/Right ASOF Join - Unlike other traditional joins that require exact matches, ASOF Join allows for approximate matching based on the closest primary key timestamp.
+Left and right ASOF joins find the closest timestamp in the direction specified by the comparison.
 
 #### Syntax
 
@@ -510,7 +510,7 @@ SELECT ... FROM table_name1 LEFT|RIGHT ASOF JOIN table_name2 [ON ...] [JLIMIT jl
 
 #### Result Set
 
-The Cartesian product of each row from the left/right table with up to `jlimit_num` rows from the right/left table that meet the join condition and are closest in timestamp, sorted by the primary key column, or null data (`NULL`).
+The Cartesian product of each row from the left/right table with up to `jlimit_num` rows from the right/left table that meet the join condition and are closest in timestamp, sorted by the matching time column, or null data (`NULL`).
 
 #### Applicable Scenarios
 
@@ -522,10 +522,11 @@ subquery, or a JOIN result. For rules on using JOIN results as inputs, see
 
 #### Notes
 
-- The ON clause supports specifying a single match rule based on the primary key
-  column or the timetruncate function of the primary key column (does not
-  support other scalar operations and functions). The following table assumes
-  `a.ts operator b.ts`, where `a` is the left table and `b` is the right table:
+- The main time condition compares one timestamp from each input. It can use
+  primary timestamps or ordinary `TIMESTAMP` columns, including subquery
+  outputs. Either kind of time column can use `TIMETRUNCATE`. The following
+  table compares the primary timestamps of the left table `a` and the right
+  table `b`.
 
   |    **Operator**   |       **Meaning for Left ASOF**       |
   | :-------------: | ------------------------ |
@@ -537,14 +538,20 @@ subquery, or a JOIN result. For rules on using JOIN results as inputs, see
 
   For Right ASOF, each right-side row selects the closest records from the left table that satisfy the comparison. For example, `ON a.ts <= b.ts` matches left-side records at or before the right-side timestamp.
 
-- If the ON clause is absent or does not specify a primary key match rule, the
-  default matches records at or before the driving row's timestamp: Left ASOF is
-  equivalent to `ON a.ts >= b.ts`, and Right ASOF to `ON a.ts <= b.ts`, where
-  `a` is the left table and `b` is the right table. Multiple primary join
-  conditions are not supported.
-- The ON clause can also specify equality conditions between tags or normal
-  columns (scalar functions and operations not supported) for grouped
-  calculations, other types of conditions are not supported.
+- The `ON` clause allows at most one comparison between the inputs' time
+  columns. That comparison is the main time condition. Equality matches
+  timestamps exactly. An inequality selects the closest timestamps in the
+  specified direction. Multiple time comparisons produce an error.
+- If the `ON` clause is absent or has no explicit time comparison, ASOF finds
+  the closest row at or before the driving row's time. A direct table uses
+  its primary timestamp. LEFT ASOF uses `a.ts >= b.ts` and RIGHT ASOF uses
+  `a.ts <= b.ts`. A subquery uses its projected primary timestamp if available
+  and otherwise uses its first `TIMESTAMP` output. For JOIN results as inputs,
+  see [Mixed Nested Joins](#mixed-nested-joins).
+- Equalities on other columns or tags restrict candidate rows. Inequality
+  matching skips rows whose matching timestamp is `NULL`. For an explicit time
+  equality, if a `NULL` prevents an equality from matching, the driving row is
+  preserved with `NULL` on the other side.
 - All conditions in the ON clause only support the `AND` operation.
 - `JLIMIT` optionally specifies the maximum number of matches per driving row.
   The default is `1`, so each left/right row obtains at most one match from the
@@ -554,6 +561,8 @@ subquery, or a JOIN result. For rules on using JOIN results as inputs, see
   choice among rows tied at the cutoff timestamp is unspecified.
 
 #### Example
+
+Suppose `ts` is the primary timestamp and `et` is an ordinary `TIMESTAMP` column. Either `ON a.et = b.ts` or `ON a.ts = b.et` can supply the main time condition. Combining both equalities in the `ON` clause produces an error.
 
 For each row in `d1001`, first match the row in `d1002` at the same timestamp or the closest earlier timestamp. Then retain only results where both voltages exceed 220V. If the closest record fails the voltage filter, the query does not search for an earlier record:
 
@@ -568,6 +577,52 @@ LEFT ASOF JOIN d1002 b
             ON a.ts >= b.ts
 WHERE a.voltage > 220
   AND b.voltage > 220;
+```
+
+When ON is omitted, this left ASOF join defaults to the nearest record at or before each left timestamp:
+
+```sql
+SELECT
+  a.ts,
+  b.ts AS matched_ts,
+  b.voltage
+FROM d1001 a
+LEFT ASOF JOIN d1002 b;
+```
+
+With JLIMIT 2, each left record matches up to two nearest records at or before its timestamp. Their timestamps can differ, and fewer than two matches are not padded to two:
+
+```sql
+SELECT
+  a.ts,
+  b.ts AS matched_ts,
+  b.voltage
+FROM d1001 a
+LEFT ASOF JOIN d1002 b
+            ON a.ts >= b.ts JLIMIT 2
+ORDER BY a.ts, matched_ts;
+```
+
+To find the nearest record that satisfies a voltage condition, filter the matched input before ASOF. For readings at the specified left-side location, match the nearest Beijing reading in the same group with voltage above 220V. The groupId equality in ON restricts matching by group; the right side is NULL when no qualifying historical reading exists:
+
+```sql
+SELECT
+  a.ts,
+  a.groupId,
+  b.voltage
+FROM meters a
+LEFT ASOF JOIN (
+  SELECT
+    ts,
+    voltage,
+    groupId
+  FROM meters
+  WHERE location = 'Beijing'
+    AND voltage > 220
+) b
+            ON a.ts >= b.ts
+           AND a.groupId = b.groupId
+WHERE a.location = 'California.SanFrancisco';
 ```
 
 ### Left/Right Window Join
@@ -687,6 +742,29 @@ FROM d1001 a
 LEFT WINDOW JOIN d1002 b WINDOW_OFFSET(-1s, 1s)
 WHERE a.voltage > 220
 HAVING (AVG(b.voltage) > 220);
+```
+
+Match right records at exactly the same instant, then count non-NULL voltages and average voltage in each left record's window. An unmatched left record is retained with matched_values equal to 0 and avg_voltage equal to NULL:
+
+```sql
+SELECT
+  a.ts,
+  COUNT(b.voltage) AS matched_values,
+  AVG(b.voltage) AS avg_voltage
+FROM d1001 a
+LEFT WINDOW JOIN d1002 b WINDOW_OFFSET(0s, 0s);
+```
+
+To match supertables by group, use a tag equality in ON. Each left record below counts right records at the same instant and in the same group. This matching condition is not GROUP BY and does not collapse distinct left records:
+
+```sql
+SELECT
+  a.ts,
+  a.groupId,
+  COUNT(b.ts) AS matched_rows
+FROM meters a
+LEFT WINDOW JOIN meters b
+              ON a.groupId = b.groupId WINDOW_OFFSET(0s, 0s);
 ```
 
 ### Full Outer Join

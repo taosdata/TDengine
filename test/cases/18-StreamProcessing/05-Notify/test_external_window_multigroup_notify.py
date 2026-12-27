@@ -228,6 +228,185 @@ class TestExternalWindowMultiGroupNotify:
             notify_server.server_close()
             notify_thread.join(timeout=5)
 
+    def test_low_latency_virtual_last_writes_row_and_notifies_result(self):
+        """Low-latency virtual LAST stream with INTO notifies the written row.
+
+        A low-latency stream that writes an output table and notifies on window
+        close must keep the result until notification serialization. The
+        pure-LAST virtual-super-table optimization stays on the external-window
+        plan for this combination so the stored row and notification agree.
+
+        Catalog:
+            - Streams:05-Notify:ExternalWindow
+
+        Since: v3.4.4.0
+
+        Labels: common,ci,integration,functional
+        """
+
+        db = "ll_vtl"
+        src_db = "ll_vtl_src"
+        stream_name = f"{db}.s_low_latency"
+        log_name = "low_latency_virtual_last"
+        tdStream.dropAllStreamsAndDbs()
+        shutil.rmtree(NOTIFY_RESULT_DIR, ignore_errors=True)
+        os.makedirs(NOTIFY_RESULT_DIR, exist_ok=True)
+        notify_server = _NotifyServer()
+        notify_thread = threading.Thread(
+            target=notify_server.serve_forever, daemon=True
+        )
+        notify_thread.start()
+        time.sleep(1)
+        try:
+            tdSql.execute(f"create database {db} precision 'ms' vgroups 1")
+            tdSql.execute(f"create database {src_db} precision 'ms' vgroups 1")
+            tdSql.execute(f"create table {src_db}.src (ts timestamp, c1 int)")
+            tdSql.execute(
+                f"create stable {db}.vst (ts timestamp, c1 int) tags (t1 int) virtual 1"
+            )
+            tdSql.execute(
+                f"create vtable {db}.vct (c1 from {src_db}.src.c1) "
+                f"using {db}.vst tags (1)"
+            )
+            tdSql.execute(
+                f"create stream {db}.s_low_latency interval(1s) sliding(1s) "
+                f"from {db}.vst partition by tbname "
+                "stream_options(low_latency_calc) "
+                f"notify('ws://localhost:{NOTIFY_PORT}/{log_name}') on(window_close) "
+                f"into {db}.r_low_latency as "
+                f"select _twend+0s as ts, last(c1) as c1 from %%tbname "
+                f"where ts >= _twstart and ts < _twend"
+            )
+            tdStream.checkStreamStatus("s_low_latency")
+            tdSql.execute(
+                f"insert into {src_db}.src values "
+                "('2025-08-24 01:00:00.100', 7) "
+                "('2025-08-24 01:00:01.200', 8) "
+                "('2025-08-24 01:00:02.200', 9)"
+            )
+
+            result_sql = (
+                f"select cast(ts as bigint), c1 from {db}.r_low_latency order by ts"
+            )
+            self._wait_rows(result_sql, 2)
+            table_rows = self._query_rows(result_sql)
+
+            events = self._wait_events(
+                2, stream_name=stream_name, log_name=log_name
+            )
+            notify_rows = []
+            for event in events:
+                rows = (event.get("result") or {}).get("data") or []
+                assert len(rows) == 1, event
+                row = rows[0]
+                assert row.get("ts") == event.get("windowEnd"), event
+                notify_rows.append((row.get("ts"), row.get("c1")))
+
+            assert sorted(table_rows) == sorted(notify_rows), (
+                table_rows,
+                notify_rows,
+            )
+            assert sorted(row[1] for row in table_rows) == [7, 8]
+        finally:
+            tdStream.dropAllStreamsAndDbs()
+            notify_server.shutdown()
+            notify_server.close_clients()
+            notify_server.server_close()
+            notify_thread.join(timeout=5)
+
+    def test_empty_subtable_window_still_notifies_from_cached_name(self):
+        """An empty window on an existing output subtable still notifies.
+
+        The calculation ranges over an independent table and does not reference
+        the partition value, so the second (empty) request carries no value for
+        OUTPUT_SUBTABLE. The runner must still notify after skipping the empty
+        sink write and recover the already created subtable name from the
+        stream-insert cache.
+
+        Catalog:
+            - Streams:05-Notify:ExternalWindow
+
+        Since: v3.4.4.0
+
+        Labels: common,ci,integration,functional
+        """
+
+        db = "empty_nt"
+        stream_name = f"{db}.s_empty"
+        log_name = "empty_subtable_notify"
+        tdStream.dropAllStreamsAndDbs()
+        shutil.rmtree(NOTIFY_RESULT_DIR, ignore_errors=True)
+        os.makedirs(NOTIFY_RESULT_DIR, exist_ok=True)
+        notify_server = _NotifyServer()
+        notify_thread = threading.Thread(
+            target=notify_server.serve_forever, daemon=True
+        )
+        notify_thread.start()
+        time.sleep(1)
+        try:
+            tdSql.execute(f"create database {db} precision 'ms' vgroups 1")
+            tdSql.execute(
+                f"create stable {db}.trig (ts timestamp, v int) "
+                "tags (device varchar(16))"
+            )
+            tdSql.execute(
+                f"create table {db}.d0 using {db}.trig tags ('dev0')"
+            )
+            tdSql.execute(
+                f"create table {db}.calc (ts timestamp, v int)"
+            )
+            tdSql.execute(
+                f"insert into {db}.calc values "
+                "('2025-08-24 02:00:00.100', 11)"
+            )
+            tdSql.execute(
+                f"create stream {db}.s_empty interval(10s) sliding(10s) "
+                f"from {db}.trig partition by device "
+                f"notify('ws://localhost:{NOTIFY_PORT}/{log_name}') "
+                "on(window_close) "
+                f"into {db}.result output_subtable(concat('out_', device)) "
+                f"as select _twstart ts, v from {db}.calc "
+                "where ts >= _twstart and ts < _twend limit 1"
+            )
+            tdStream.checkStreamStatus("s_empty")
+
+            # First request has a row and creates out_dev0.
+            tdSql.execute(
+                f"insert into {db}.d0 values "
+                "('2025-08-24 02:00:00.000', 1) "
+                "('2025-08-24 02:00:10.000', 2)"
+            )
+            self._wait_rows(
+                f"select ts, v from {db}.out_dev0 order by ts", 1
+            )
+            events = self._wait_events(
+                1, stream_name=stream_name, log_name=log_name
+            )
+            assert events[0].get("tableName", "").endswith("out_dev0"), events[0]
+            assert events[0].get("result", {}).get("data"), events[0]
+
+            # Second request covers an empty window; no new calc row exists.
+            tdSql.execute(
+                f"insert into {db}.d0 values "
+                "('2025-08-24 02:00:20.000', 3)"
+            )
+            events = self._wait_events(
+                2, stream_name=stream_name, log_name=log_name
+            )
+            second = events[1]
+            assert second.get("tableName", "").endswith("out_dev0"), second
+            assert second.get("eventType") == "WINDOW_CLOSE", second
+            rows = (second.get("result") or {}).get("data") or []
+            assert rows == [], second
+            tdSql.query(f"select count(*) from {db}.out_dev0")
+            tdSql.checkData(0, 0, 1)
+        finally:
+            tdStream.dropAllStreamsAndDbs()
+            notify_server.shutdown()
+            notify_server.close_clients()
+            notify_server.server_close()
+            notify_thread.join(timeout=5)
+
     def _prepare_tables(self):
         tdSql.execute(f"create database {self.DB} vgroups 2")
         tdSql.execute(
@@ -309,12 +488,12 @@ class TestExternalWindowMultiGroupNotify:
             retry=self.RETRY,
         )
 
-    def _wait_events(self, expected):
-        path = os.path.join(NOTIFY_RESULT_DIR, f"{NOTIFY_PATH}.log")
+    def _wait_events(self, expected, stream_name=None, log_name=NOTIFY_PATH):
+        path = os.path.join(NOTIFY_RESULT_DIR, f"{log_name}.log")
         latest = []
         stable = 0
         for _ in range(self.RETRY):
-            latest = self._load_events(path)
+            latest = self._load_events(path, stream_name)
             if len(latest) == expected:
                 stable += 1
                 if stable >= 2:
@@ -325,15 +504,17 @@ class TestExternalWindowMultiGroupNotify:
         raise AssertionError(f"expected {expected} notifications, got {latest}")
 
     @staticmethod
-    def _load_events(path):
+    def _load_events(path, stream_name=None):
         if not os.path.exists(path):
             return []
+        if stream_name is None:
+            stream_name = f"{TestExternalWindowMultiGroupNotify.DB}.s_notify"
         events = []
         with open(path, "r", encoding="utf-8") as log_file:
             for line in log_file:
                 payload = json.loads(line)
                 for stream in payload.get("streams") or []:
-                    if stream.get("streamName") == f"{TestExternalWindowMultiGroupNotify.DB}.s_notify":
+                    if stream.get("streamName") == stream_name:
                         events.extend(stream.get("events") or [])
         return events
 
