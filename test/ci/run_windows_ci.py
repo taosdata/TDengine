@@ -203,9 +203,20 @@ def stop_process_images(names):
 
             remaining = []
             try:
+                expected = f"{name}.exe".lower()
                 for process in psutil.process_iter(["name"]):
-                    if (process.info["name"] or "").lower() == f"{name}.exe".lower():
-                        remaining.append(process)
+                    if (process.info.get("name") or "").lower() != expected:
+                        continue
+                    try:
+                        if not process.is_running():
+                            continue
+                    except psutil.NoSuchProcess:
+                        continue
+                    except psutil.Error:
+                        # Keep ambiguous entries so wait_procs can decide; never
+                        # silently drop a process that may still be alive.
+                        pass
+                    remaining.append(process)
                 # At most 15 additional seconds per image, only after taskkill fails.
                 _, alive = psutil.wait_procs(remaining, timeout=15)
             except psutil.Error as error:
@@ -221,7 +232,107 @@ def stop_process_images(names):
         raise RuntimeError("; ".join(errors))
 
 
+WINDOWS_SERVICE_STOPPED = 1
+WINDOWS_SERVICE_NOT_FOUND = 1060
+
+
+def _query_windows_service(name):
+    result = subprocess.run(
+        ["sc.exe", "queryex", name],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", timeout=15, check=False,
+    )
+    if result.returncode != 0:
+        return result.returncode, None, 0
+    state_match = re.search(r"STATE\s*:\s*(\d+)", result.stdout)
+    pid_match = re.search(r"^\s*PID\s*:\s*(\d+)\s*$", result.stdout, re.MULTILINE)
+    state = int(state_match.group(1)) if state_match else None
+    pid = int(pid_match.group(1)) if pid_match else 0
+    return 0, state, pid
+
+
+def _wait_for_windows_process_exit(name, pid, timeout):
+    """Return True when the process has exited, False if it is still alive."""
+    try:
+        import psutil
+    except ImportError as error:
+        print(f"[windows-ci] cannot verify {name}.exe pid {pid} exit: {error}", flush=True)
+        return False
+    try:
+        process = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error as error:
+        print(f"[windows-ci] unable to open {name}.exe pid {pid}: {error}", flush=True)
+        return False
+    try:
+        _, alive = psutil.wait_procs([process], timeout=max(0.0, timeout))
+    except psutil.Error as error:
+        print(f"[windows-ci] unable to wait for {name}.exe pid {pid}: {error}", flush=True)
+        return False
+    return not alive
+
+
+def stop_windows_service(name, timeout=60):
+    """Stop a Windows service cleanly so SCM does not restart it mid-run.
+
+    SCM can report SERVICE_STOPPED while the service process is still winding
+    down (taosadapter does for several seconds).  taskkill in that window
+    reports exit 255 ("no running instance of the task") while the process is
+    still alive, so wait for the original service PID to exit as well.
+    """
+    try:
+        returncode, state, pid = _query_windows_service(name)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"[windows-ci] unable to query service {name}: {error}", flush=True)
+        return
+    if returncode != 0:
+        return
+    if state == WINDOWS_SERVICE_STOPPED:
+        if pid > 0 and not _wait_for_windows_process_exit(name, pid, timeout):
+            print(f"[windows-ci] service {name} process {pid} is still exiting after {timeout}s",
+                  flush=True)
+        return
+    print(f"[windows-ci] stopping Windows service {name}", flush=True)
+    try:
+        result = subprocess.run(
+            ["sc.exe", "stop", name],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", timeout=15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"[windows-ci] unable to stop service {name}: {error}", flush=True)
+        return
+    print(f"[windows-ci] sc stop {name}: exit={result.returncode}; {result.stdout.strip()}", flush=True)
+    deadline = time.monotonic() + timeout
+    stopped = False
+    while time.monotonic() < deadline:
+        try:
+            returncode, current_state, current_pid = _query_windows_service(name)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f"[windows-ci] unable to query service {name}: {error}", flush=True)
+            return
+        if current_pid > 0:
+            pid = current_pid
+        if returncode == WINDOWS_SERVICE_NOT_FOUND or (
+                returncode == 0 and current_state == WINDOWS_SERVICE_STOPPED):
+            stopped = True
+            break
+        time.sleep(1)
+    if not stopped:
+        print(f"[windows-ci] service {name} did not stop within {timeout}s", flush=True)
+        return
+    if pid > 0 and not _wait_for_windows_process_exit(
+            name, pid, max(0.0, deadline - time.monotonic())):
+        print(f"[windows-ci] service {name} process {pid} is still exiting after {timeout}s",
+              flush=True)
+
+
 def stop_processes():
+    # Stop the installed services before taskkill: killing a service process
+    # makes SCM apply recovery actions and restart taosd on port 6030.
+    stop_windows_service("taosd")
+    stop_windows_service("taosadapter")
     # Kill the server tree first, then catch UDF processes whose parent has exited.
     stop_process_images(("taosd", "xnoded", "taosudf", "taos", "taosBenchmark", "taosadapter", "taoskeeper"))
 
@@ -492,18 +603,6 @@ def require_command(name, environment):
             if candidate.exists():
                 environment["PATH"] = str(candidate.parent) + os.pathsep + environment["PATH"]
                 print(f"[windows-ci] using jom: {candidate}", flush=True)
-                return
-    if name == "gcc":
-        configured = os.environ.get("WIN_GCC")
-        candidates = [Path(configured)] if configured else []
-        candidates.extend((
-            Path(r"C:\ci-tools\windows-ci-runtime\mingw64\bin\gcc.exe"),
-            Path(r"C:\mingw64\bin\gcc.exe"),
-        ))
-        for candidate in candidates:
-            if candidate.exists():
-                environment["PATH"] = str(candidate.parent) + os.pathsep + environment["PATH"]
-                print(f"[windows-ci] using gcc: {candidate}", flush=True)
                 return
     fail(f"{name} is not available after loading Visual Studio environment")
 
@@ -1026,6 +1125,7 @@ def build(source_dir, debug_dir, artifact_dir):
     require_env("TD_ENTERPRISE_EDITION_SIGNATURE_SALT")
     sync_source(source_dir)
     prepare_external_build(source_dir)
+    stop_processes()
     remove_build_directory(debug_dir)
     if debug_dir.exists():
         fail(f"unable to remove previous build directory: {debug_dir}")
@@ -1042,7 +1142,6 @@ def build(source_dir, debug_dir, artifact_dir):
     require_command("cargo", environment)
     cargo = shutil.which("cargo", path=environment["PATH"])
     prefetch_cargo_dependencies(source_dir, debug_dir, environment, cargo)
-    require_command("gcc", environment)
     ensure_libpq_runtime(environment)
     openssl_perl = ensure_openssl_perl(environment, source_dir)
 
@@ -1692,6 +1791,56 @@ def managed_fq_services(source_dir):
                 stop_owned_fq_influx(existing_influx)
 
 
+def _restore_system_runtime_dll(destination, backup, attempts=10, delay=1.0):
+    for attempt in range(attempts):
+        try:
+            if backup is not None:
+                shutil.copy2(backup, destination)
+            elif destination.exists():
+                destination.unlink()
+            return None
+        except OSError as error:
+            if attempt + 1 == attempts:
+                return error
+            time.sleep(delay)
+    return None
+
+
+@contextmanager
+def staged_system_runtime_dlls(bin_dir, system_dir, taosws):
+    """Stage build runtime DLLs in System32 and restore the installed set."""
+    sources = [
+        (bin_dir / name, system_dir / name)
+        for name in ("taos.dll", "pthreadVC3.dll", "taosnative.dll")
+        if (bin_dir / name).exists()
+    ]
+    if taosws.exists():
+        sources.append((taosws, system_dir / taosws.name))
+    backup_dir = Path(tempfile.mkdtemp(prefix="windows-ci-system32-"))
+    staged = []
+    try:
+        for source, destination in sources:
+            backup = None
+            if destination.exists():
+                backup = backup_dir / destination.name
+                shutil.copy2(destination, backup)
+            staged.append((destination, backup))
+            shutil.copy2(source, destination)
+        yield
+    finally:
+        errors = []
+        for destination, backup in reversed(staged):
+            error = _restore_system_runtime_dll(destination, backup)
+            if error is not None:
+                errors.append(f"{destination}: {error}")
+        if errors:
+            raise RuntimeError(
+                "Unable to restore System32 runtime DLLs; backups kept at "
+                f"{backup_dir}: {'; '.join(errors)}"
+            )
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def run_pytest(
     source_dir,
     debug_dir,
@@ -1703,41 +1852,36 @@ def run_pytest(
 ):
     bin_dir = debug_dir / "build" / "bin"
     system_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-    for name in ("taos.dll", "pthreadVC3.dll", "taosnative.dll"):
-        if (bin_dir / name).exists():
-            shutil.copy2(bin_dir / name, system_dir / name)
     taosws = rust_shared_library_path(debug_dir)
-    if taosws.exists():
-        shutil.copy2(taosws, system_dir / taosws.name)
-    stop_processes()
-    time.sleep(3)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    environment = (
-        base_environment.copy()
-        if base_environment is not None
-        else visual_studio_environment()
-    )
-    environment["PATH"] = environment.get("PATH", "")
-    ensure_pyudf_runtime(source_dir, environment)
-    ensure_innoextract(source_dir, environment)
-    ensure_openssl_cli(environment)
-    add_path_entry(environment, bin_dir, prepend=True)
-    require_command("gcc", environment)
-    environment["WIN_TEST_SUITE"] = suite
-    environment["WIN_WS_PROFILE"] = (
-        "debug" if WINDOWS_CMAKE_BUILD_TYPE.lower() == "debug" else "release"
-    )
-    environment["WIN_DEBUG_BIN_DIR"] = str(bin_dir)
-    with managed_fq_services(source_dir):
-        return run_pytest_cases(
-            source_dir,
-            environment,
-            log_dir,
-            only_fq,
-            case_filter,
-            suite,
-            debug_dir=debug_dir,
+    with staged_system_runtime_dlls(bin_dir, system_dir, taosws):
+        stop_processes()
+        time.sleep(3)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        environment = (
+            base_environment.copy()
+            if base_environment is not None
+            else visual_studio_environment()
         )
+        environment["PATH"] = environment.get("PATH", "")
+        ensure_pyudf_runtime(source_dir, environment)
+        ensure_innoextract(source_dir, environment)
+        ensure_openssl_cli(environment)
+        add_path_entry(environment, bin_dir, prepend=True)
+        environment["WIN_TEST_SUITE"] = suite
+        environment["WIN_WS_PROFILE"] = (
+            "debug" if WINDOWS_CMAKE_BUILD_TYPE.lower() == "debug" else "release"
+        )
+        environment["WIN_DEBUG_BIN_DIR"] = str(bin_dir)
+        with managed_fq_services(source_dir):
+            return run_pytest_cases(
+                source_dir,
+                environment,
+                log_dir,
+                only_fq,
+                case_filter,
+                suite,
+                debug_dir=debug_dir,
+            )
 
 
 def federated_query_influx_versions(task_text, environment):
@@ -1768,27 +1912,40 @@ def selected_federated_query_services(contents, environment):
 
 def build_xnode_mock_binary(source_dir, debug_dir, environment):
     """Build the Windows xnoded test stand-in used by Xnode pytest cases."""
-    compiler = shutil.which("gcc", path=environment.get("PATH", ""))
+    compiler = shutil.which("cl", path=environment.get("PATH", ""))
     if compiler is None:
-        fail("Windows Xnode tests require gcc from the CI MSYS2 toolchain")
+        fail("Windows Xnode tests require cl.exe from the Visual Studio toolchain")
     source = source_dir / "source" / "taos-community" / "test" / "ci" / "mock_xnoded.c"
     if not source.is_file():
         fail(f"Windows Xnode mock source is missing: {source}")
+    ssl_root = source_dir / ".externals" / "install" / "ext_ssl" / WINDOWS_CMAKE_BUILD_TYPE
+    include_dir = ssl_root / "include"
+    crypto_library = ssl_root / "lib" / "libcrypto.lib"
+    if not include_dir.is_dir() or not crypto_library.is_file():
+        fail(f"Windows Xnode mock requires the CMake-built OpenSSL under {ssl_root}")
     target_dir = debug_dir / "xnode-ci-mock"
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / "xnoded.exe"
+    runtime_flag = "/MDd" if WINDOWS_CMAKE_BUILD_TYPE.lower() == "debug" else "/MD"
     command = [
         compiler,
-        "-std=c11",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
+        "/nologo",
+        "/std:c11",
+        runtime_flag,
+        "/O2",
+        "/W3",
+        "/D_CRT_SECURE_NO_WARNINGS",
         str(source),
-        "-o",
-        str(target),
-        "-lcrypto",
-        "-lws2_32",
+        f"/I{include_dir}",
+        f"/Fo:{target_dir / 'mock_xnoded.obj'}",
+        f"/Fe:{target}",
+        "/link",
+        str(crypto_library),
+        "ws2_32.lib",
+        "advapi32.lib",
+        "user32.lib",
+        "crypt32.lib",
+        "bcrypt.lib",
     ]
     if run(command, cwd=source.parent, env=environment).returncode:
         fail(f"unable to build Windows Xnode mock xnoded.exe from {source}")
