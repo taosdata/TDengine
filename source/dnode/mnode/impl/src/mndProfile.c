@@ -598,6 +598,19 @@ static int32_t mndProcessSaslStepReq(SRpcMsg *pReq) {
     TAOS_CHECK_GOTO(TSDB_CODE_MND_AUTH_FAILURE, &lino, _OVER);
   }
 
+  // The identity the handshake proves is GSASL_AUTHID, parsed by gsasl out of the client-first-message
+  // and used by mndSaslServerCb to look up the stored SCRAM secrets. pSess->user, which the token below
+  // is minted for, comes from stepReq.user instead, and both are client-supplied and independent. Tie
+  // them together as soon as gsasl publishes the authid, so a client that completes the handshake with
+  // one user's credentials cannot walk away with a CONNECT token for another user.
+  const char *scramUser = gsasl_property_fast(sctx, GSASL_AUTHID);
+  bool        scramUserMatches = (scramUser != NULL) ? (strcmp(scramUser, pSess->user) == 0) : (rc != GSASL_OK);
+  if (!scramUserMatches) {
+    mError("SASL: scram identity does not match handshake user %s, authId=%s", pSess->user, authId);
+    taosCacheRelease(pMgmt->saslSessCache, (void **)&pSess, true);  // identity mismatch -> drop session
+    TAOS_CHECK_GOTO(TSDB_CODE_MND_AUTH_FAILURE, &lino, _OVER);
+  }
+
   tstrncpy(stepRsp.authId, authId, sizeof(stepRsp.authId));
   if (out != NULL) {
     stepRsp.data = (uint8_t *)out;
