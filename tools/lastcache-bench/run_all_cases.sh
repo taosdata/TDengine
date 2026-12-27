@@ -2,7 +2,7 @@
 # run_all_cases.sh -- one-shot driver for the last cache / last index test spec.
 #
 # Runs every executable case from
-#   docs/releases/TSDB-v3.5.0-[20261231]/06-功能测试/Last 与 LastRow 持久化存储与升级重建 TS.md
+#   docs/releases/TSDB-v3.4.5-[20261231]/06-功能测试/Last 与 LastRow 持久化存储与升级重建 TS.md
 # against the configured comparison groups, then writes a CSV and a Markdown
 # report next to the raw per-case logs.
 #
