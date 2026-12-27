@@ -369,6 +369,15 @@ esac
 _ci_command_start_ms=$(date +%s%3N)
 echo "[ci-timing] stage=container-preparation elapsed_ms=$(( _ci_command_start_ms - _ci_entry_start_ms ))"
 echo "[ci-timing] stage=test-command event=start"
+# DocTests start taosd directly, outside the pytest node configuration.
+case "$exec_dir:$cmd" in
+    "cases:bash 83-DocTest/"*.sh)
+        if [[ -n "${CI_MIN_RESERVED_MEMORY_MB:-}" ]]; then
+            export TAOS_MIN_RESERVED_MEMORY_SIZE="${TAOS_MIN_RESERVED_MEMORY_SIZE:-$CI_MIN_RESERVED_MEMORY_MB}"
+            printf '[ci] DocTest: TAOS_MIN_RESERVED_MEMORY_SIZE=%s\n' "$TAOS_MIN_RESERVED_MEMORY_SIZE"
+        fi
+        ;;
+esac
 FQ_CI_CASE_CONTAINER=1 $TIMEOUT_CMD bash -c "$cmd"
 RET=$?
 echo "[ci-timing] stage=test-command elapsed_ms=$(( $(date +%s%3N) - _ci_command_start_ms )) rc=${RET}"
