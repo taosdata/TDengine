@@ -445,6 +445,9 @@ int32_t xDeserializeTaskOptions(SDecoder *decoder, xTaskOptions *options) {
   TAOS_CHECK_EXIT(xDecodeCowStr(decoder, &options->trigger, true));
   TAOS_CHECK_EXIT(xDecodeCowStr(decoder, &options->health, true));
   TAOS_CHECK_EXIT(tDecodeI32(decoder, &options->optionsNum));
+  if (options->optionsNum < 0 || options->optionsNum > TSDB_XNODE_TASK_OPTIONS_MAX_NUM) {
+    TAOS_CHECK_EXIT(TSDB_CODE_MND_XNODE_INVALID_MSG);
+  }
   for (int i = 0; i < options->optionsNum && i < TSDB_XNODE_TASK_OPTIONS_MAX_NUM; i++) {
     TAOS_CHECK_EXIT(xDecodeCowStr(decoder, &options->options[i], true));
   }
