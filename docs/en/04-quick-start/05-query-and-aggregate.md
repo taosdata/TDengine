@@ -566,5 +566,5 @@ This chapter covers only the most common queries for a quick start. For more adv
 - [Federated Query](../05-tdengine-sql/04-data-query/06-federated-query.md): cross-source queries, external source management, and virtual table external column references
 - [Window Functions](../05-tdengine-sql/04-data-query/07-window-function.md): `OVER` clause and standard SQL window functions
 - [UDFs](../05-tdengine-sql/04-data-query/08-udf.md): create, manage, and invoke user-defined functions
-- [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md): persist recent subtable data in `last.db` to speed up `LAST` / `LAST_ROW`
+- [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md): persist recent subtable data in the read cache to speed up `LAST` / `LAST_ROW`
 - [EXPLAIN](../05-tdengine-sql/04-data-query/10-explain.md): use `EXPLAIN` / `EXPLAIN ANALYZE` for plans and runtime metrics

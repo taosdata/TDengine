@@ -14,7 +14,7 @@ For read-cache configuration steps and verification examples, see [Read Cache](.
 | Type | Role | Key parameters | Typical scenarios | See also |
 | --- | --- | --- | --- | --- |
 | Write cache | Prioritize newly written data in cache; batch-flush earliest data when the threshold is reached | `BUFFER`, `VGROUPS` | Recent read/write, write throughput | Below, [BUFFER](../05-tdengine-sql/02-ddl/01-database.md#buffer) |
-| Read cache | Persist the most recent subtable data to accelerate current-value queries | `last.db` (maintained automatically) | `LAST`, `LAST_ROW` | [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md), below |
+| Read cache | Cache the most recent subtable data to accelerate current-value queries | `CACHEMODEL` | `LAST`, `LAST_ROW` | [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md), below |
 | Metadata cache | Cache metadata previously accessed by the vnode | `PAGES`, `PAGESIZE` | Metadata access | Below, [PAGES](../05-tdengine-sql/02-ddl/01-database.md#pages) |
 | File system cache | WAL sequential appends rely on the file system cache; `fsync` controls when data is forced to disk | `WAL_LEVEL`, `WAL_FSYNC_PERIOD` | Write performance vs. durability | Below, [WAL_LEVEL](../05-tdengine-sql/02-ddl/01-database.md#wal_level) |
 
@@ -43,23 +43,27 @@ The larger the cache, the better, but increasing the cache beyond a certain thre
 
 ## Read Cache
 
-TDengine's read cache accelerates `LAST` and `LAST_ROW` queries. The current version no longer uses an in-memory LRU or RocksDB; instead, each vnode persists the data in a per-vnode `last.db` file:
+TDengine's read cache is designed for high-frequency real-time queries, especially in IoT and IIoT scenarios where users need the latest device status. In these scenarios, users care most about the latest data, such as a device's current reading or status.
 
-- Regardless of `CACHEMODEL`, every commit appends the latest row and the latest non-NULL value of each column of each subtable to `<vnode>/tsdb/last/last.db`.
-- Queries merge memtable and `last.db` results, and the data is available immediately after a restart without warming up memory.
-- When `last.db` is complete, keys that are still missing do not fall back to raw data.
-- When `last.db` is missing or incomplete (for example after an upgrade or before a rebuild finishes), missing keys are computed from raw data and returned without being written back to `last.db`.
+By setting `CACHEMODEL`, users can cache the latest row, the latest non-NULL value of each column, or both. Starting with `v3.4.5`, the read cache is persisted and does not need to be warmed up after a restart.
 
-`CACHEMODEL`, `CACHESIZE`, and `CACHESHARDBITS` are still accepted for compatibility, but they no longer control an in-memory cache, the query read path, or persistence behavior. The `sLastCache*` parameters are deprecated and have no effect. The [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) system table is retained, but its legacy RocksDB statistics fields are fixed at zero.
+| `CACHEMODEL` | Cached content | Main acceleration |
+| --- | --- | --- |
+| `none` | Do not use the read cache (default) | — |
+| `last_row` | Latest row of each subtable | `LAST_ROW` |
+| `last_value` | Latest non-NULL value of each column | `LAST` without `WHERE`, `ORDER BY`, `GROUP BY`, `INTERVAL`, or similar modifiers |
+| `both` | Both the latest row and the latest column values | `LAST_ROW` and `LAST` under the conditions above |
 
-For configuration steps and verification examples, see [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md). For `LAST` / `LAST_ROW` semantics, see [LAST](../05-tdengine-sql/04-data-query/03-function.md#last) and [LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row). For file format and implementation details, see [Architecture: last/last_row Cache](./01-arch.md#lastlast_row-cache).
+`CACHESIZE` and `CACHESHARDBITS` are still accepted for compatibility, but they no longer allocate read-cache memory. The `sLastCache*` parameters are deprecated and have no effect. The [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) system table is retained, but its legacy statistics fields are fixed at zero.
 
-### Generating last.db After an Upgrade
+For configuration steps and verification examples, see [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md). For `LAST` / `LAST_ROW` semantics, see [LAST](../05-tdengine-sql/04-data-query/03-function.md#last) and [LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row). For implementation details, see [Architecture: last/last_row Cache](./01-arch.md#lastlast_row-cache).
 
-Historical data written by older versions has no `last.db`. Queries still return correct results through the raw-data fallback, but with higher latency. To generate a complete file, run a database-level rebuild:
+### Rebuild the Read Cache After an Upgrade
+
+Historical data written by older versions is not loaded into the current read cache automatically. Queries still return correct results through the raw-data fallback, but with higher latency. Run a database-level rebuild:
 
 ```sql
-REBUILD DATABASE power LAST CACHE; -- migrate legacy RocksDB if present, otherwise build from raw data
+REBUILD DATABASE power LAST CACHE;
 ```
 
 Rebuild jobs support progress monitoring and cancellation:
@@ -70,7 +74,7 @@ SHOW REBUILD 1;
 KILL REBUILD 1;
 ```
 
-A rebuild writes to a temporary file on each vnode and does not replace the active `last.db` until it completes; cancellation or failure removes the temporary file and keeps the original. Progress is available through `SHOW REBUILD` or the [`INS_LAST_CACHE_BUILDS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_builds) and [`INS_LAST_CACHE_BUILD_DETAILS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_build_details) system tables. A legacy `cache.rdb` directory is opened read-only for migration and is never modified or deleted.
+Cancellation or failure does not destroy the existing read cache. Progress is available through `SHOW REBUILD` or the [`INS_LAST_CACHE_BUILDS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_builds) and [`INS_LAST_CACHE_BUILD_DETAILS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_build_details) system tables.
 
 ## Metadata Cache
 

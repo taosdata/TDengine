@@ -4534,7 +4534,7 @@ class TestVtableCrossPrecision:
             tdSql.execute('alter local "queryPolicy" "1"')
             for sql in (
                 "explain analyze verbose true select first(v) from cp_first_blk.t",
-                "explain analyze verbose true select last(v) from cp_first_blk.t where v > 0",
+                "explain analyze verbose true select last(v) from cp_first_blk.t",
             ):
                 tdSql.query(sql)
                 plan = "\n".join(str(row[0]) for row in tdSql.queryResult)

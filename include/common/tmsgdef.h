@@ -591,15 +591,16 @@
   TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF, "mnode-stream-handoff", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF_UNDO, "mnode-stream-handoff-undo", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_VERIFY_RELOAD_PROBE, "verify-reload-probe", NULL, NULL)
-  TD_DEF_MSG_TYPE(TDMT_MND_REBUILD_LAST_CACHE, "rebuild-last-cache", SRebuildLastCacheReq, NULL)
-  TD_DEF_MSG_TYPE(TDMT_MND_KILL_LAST_CACHE, "kill-last-cache", SKillLastCacheReq, NULL)
-  TD_DEF_MSG_TYPE(TDMT_MND_LAST_CACHE_TIMER, "last-cache-tmr", NULL, NULL)
   // Notification persistence needs its own create-stream type so that a peer which does not know
   // the feature can never interpret a persistence request as a plain stream creation.
   // Keep it after VERIFY_RELOAD_PROBE: message numbers are persisted in mnode transaction records, so
   // it must not shift the types already released in 3.4.4.x.
   TD_DEF_MSG_TYPE(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, "create-stream-notify-persist", SCMCreateStreamReq,
                   SCMCreateStreamRsp)
+  // Append last-cache mnode messages after published types so 3.4.5.0 message numbers stay stable.
+  TD_DEF_MSG_TYPE(TDMT_MND_REBUILD_LAST_CACHE, "rebuild-last-cache", SRebuildLastCacheReq, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_KILL_LAST_CACHE, "kill-last-cache", SKillLastCacheReq, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_LAST_CACHE_TIMER, "last-cache-tmr", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_MND_EXT_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_XNODE_MSG)  //10 << 8

@@ -1,17 +1,17 @@
 ---
 sidebar_label: Read Cache
 title: Read Cache
-description: Persist the latest subtable data in a per-vnode last.db to accelerate LAST / LAST_ROW queries
+description: Persist recent subtable data in the read cache to accelerate LAST / LAST_ROW queries
 toc_max_heading_level: 4
 ---
 
-Read cache persists the most recent data of each subtable in a per-vnode `last.db` file, so `LAST` / `LAST_ROW` queries can read recent values directly without scanning historical data on disk.
+Read cache stores the most recent data of each subtable, so `LAST` / `LAST_ROW` queries can read recent values directly without scanning historical data on disk. Starting with `v3.4.5`, the read cache is persisted and does not need to be warmed up after a restart.
 
 Typical use cases include dashboards that show the latest device readings and per-table latest status. For write cache, metadata cache, or WAL-related caching, see [Data Caching](../../15-internals/07-cache.md).
 
 ## LAST and LAST_ROW
 
-Read cache is mainly used with the following two aggregate functions. Their semantics differ:
+Read cache is mainly used with the following two aggregate functions. Their semantics differ, so choose the cache model that matches the query:
 
 | Function | Semantics (summary) | Full reference |
 | --- | --- | --- |
@@ -36,24 +36,66 @@ SELECT LAST_ROW(current), LAST_ROW(phase) FROM power.d001;
 
 ## How Read Cache Works
 
-- Each vnode maintains an append-only file at `<vnode>/tsdb/last/last.db` that stores the latest row of each subtable and the latest non-NULL value of each column.
-- Regardless of `CACHEMODEL`, every commit updates this file, and no cache option or import step is required.
-- `LAST` / `LAST_ROW` queries merge memtable and `last.db` results, and unflushed in-memory data takes precedence; the read path is independent of `CACHEMODEL`.
-- When `last.db` is complete, keys that are still missing return an empty result and do not fall back to raw data.
-- When `last.db` is missing or incomplete (for example after an upgrade or before a rebuild finishes), missing keys are computed from raw data and returned without being written back to `last.db`.
+- Each `vnode` persists the latest row of each subtable and the latest non-`NULL` value of each column.
+- Regardless of the `CACHEMODEL` setting, every commit updates the read cache. No extra import step is required.
+- When `CACHEMODEL` is `last_row`, `last_value`, or `both`, eligible `LAST` / `LAST_ROW` queries merge memtable data with the read cache, and unflushed in-memory data takes precedence. With the default `none`, queries scan raw data.
+- When the read cache is complete, a missing key returns an empty result and does not fall back to raw data.
+- When the read cache is missing or incomplete (after an upgrade from an older version, or while a rebuild is unfinished), a missing key is computed from raw data and the result is not written back to the read cache.
 
-### CACHEMODEL and CACHESIZE
+## Configure Read Cache
 
-`CACHEMODEL`, `CACHESIZE`, and `CACHESHARDBITS` are still accepted in `CREATE DATABASE` / `ALTER DATABASE` for compatibility with existing scripts and configurations, but they no longer control an in-memory LRU, RocksDB engine, or `last.db` read/write behavior. The `sLastCache*` dnode parameters are deprecated and have no effect.
+Read cache is controlled by the database parameter `CACHEMODEL`. You can set it in `CREATE DATABASE` or change it with `ALTER DATABASE`. The default is `none`, in which case `LAST` / `LAST_ROW` scan raw data.
 
-`SHOW CREATE DATABASE` still displays the original values of these parameters, and `cacheload` in `SHOW VGROUPS` no longer represents in-memory cache usage. The [`INS_LAST_CACHE_STATS`](../09-system-info/01-meta.md#ins_last_cache_stats) system table is retained, but its legacy RocksDB statistics fields are fixed at zero.
+### CACHEMODEL
 
-### Generating last.db After an Upgrade
+| Value | Meaning | Main acceleration |
+| --- | --- | --- |
+| `none` | Do not use the read cache (default) | — |
+| `last_row` | Cache the latest row of each subtable | `LAST_ROW` |
+| `last_value` | Cache the latest non-NULL value of each column | `LAST` without `WHERE`, `ORDER BY`, `GROUP BY`, `INTERVAL`, or similar modifiers |
+| `both` | Cache both the latest row and the latest non-NULL value of each column | `LAST_ROW` and `LAST` under the conditions above |
 
-Data written by older versions has no corresponding `last.db`. After an upgrade, the first query returns correct results through the raw-data fallback, but with higher latency than a complete cache. Run a database-level rebuild to generate a complete file for all vnodes:
+:::note
+
+- `LAST` with filters, sorting, grouping, or windows often cannot fully use the `last_value` cache.
+- The read cache is maintained on the write path. `CACHEMODEL` controls whether queries use the cache. In high-throughput scenarios, choose `last_row` or `last_value` according to the queries you need. See [Ingesting Data Efficiently](../../10-developer-guide/05-high-throughput.md).
+
+:::
+
+### CACHESIZE and CACHESHARDBITS
+
+`CACHEMODEL` controls whether queries use the read cache. The default is `none`. `CACHESIZE` and `CACHESHARDBITS` are still accepted in `CREATE DATABASE` / `ALTER DATABASE` for compatibility with existing scripts and configurations, but they no longer control the in-memory LRU, the RocksDB engine, or read-cache maintenance. The `sLastCache*` dnode parameters are deprecated and have no effect.
+
+`SHOW CREATE DATABASE` still displays the original values of these parameters. `cacheload` in `SHOW VGROUPS` is a compatibility field and is fixed at 0 in the current version. The [`INS_LAST_CACHE_STATS`](../09-system-info/01-meta.md#ins_last_cache_stats) system table is retained, but its legacy statistics fields are fixed at zero.
+
+For parameter values and other database options, see [CACHEMODEL](../02-ddl/01-database.md#cachemodel) and [CACHESIZE](../02-ddl/01-database.md#cachesize).
+
+### Create and Modify Examples
 
 ```sql
--- Migrate the legacy RocksDB cache if present and fill gaps from raw data; otherwise build from raw data
+-- Enable at creation: cache both the latest row and the latest non-NULL value of each column
+CREATE DATABASE power
+  CACHEMODEL 'both';
+
+-- Enable on an existing database
+ALTER DATABASE power CACHEMODEL 'both';
+```
+
+Confirm that the parameter has taken effect:
+
+```sql
+taos> SHOW CREATE DATABASE power \G;
+*************************** 1.row ***************************
+       Database: power
+Create Database: CREATE DATABASE `power` BUFFER 256 CACHEMODEL 'both' ...
+Query OK, 1 row(s) in set
+```
+
+### Rebuild the Read Cache After an Upgrade
+
+Historical data written by older versions is not loaded into the current read cache automatically. After an upgrade, queries still return correct results through the raw-data fallback, but with higher latency than a complete cache. Run a database-level rebuild:
+
+```sql
 REBUILD DATABASE power LAST CACHE;
 ```
 
@@ -65,13 +107,11 @@ SHOW REBUILD 1;
 KILL REBUILD 1;
 ```
 
-New writes continue to append to the original `last.db` during a rebuild, and the delta is merged into the new file before it replaces the old one. Cancellation or failure deletes the temporary file and keeps the original `last.db`; a cancelled rebuild does not resume, and a new run starts from the beginning. The legacy `cache.rdb` directory is opened read-only for migration and is never modified or deleted.
-
-For field details, see [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds) and the [`INS_LAST_CACHE_BUILDS`](../09-system-info/01-meta.md#ins_last_cache_builds) and [`INS_LAST_CACHE_BUILD_DETAILS`](../09-system-info/01-meta.md#ins_last_cache_build_details) system tables.
+New writes continue to update the read cache during a rebuild. Cancellation or failure does not destroy the existing cache; a cancelled rebuild does not resume, and a new run starts from the beginning. For field details, see [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds) and the [`INS_LAST_CACHE_BUILDS`](../09-system-info/01-meta.md#ins_last_cache_builds) and [`INS_LAST_CACHE_BUILD_DETAILS`](../09-system-info/01-meta.md#ins_last_cache_build_details) system tables.
 
 ## Practice Example
 
-The following example uses smart-meter data to show how to generate `last.db` after an upgrade and verify query results.
+The following example uses smart-meter data to compare `LAST` / `LAST_ROW` latency before and after enabling the read cache.
 
 ### Prepare Test Data
 
@@ -86,21 +126,9 @@ taosBenchmark -d power -Q \
   -y
 ```
 
-### Generate last.db
+The default `CACHEMODEL` is `none`.
 
-```sql
-taos> REBUILD DATABASE power LAST CACHE;
-Query OK, 0 row(s) affected
-
-taos> SHOW REBUILDS;
-     job_id      |  db_name  |  source  |  status   | progress | ...
-==========================================================================
-           1     | power     | auto     | running   |       35 | ...
-```
-
-When the job finishes, its record is removed automatically; `SHOW REBUILDS` and `SHOW REBUILD 1` no longer return it. Check the complete flag of each vnode's `last.db` or run `last()` / `last_row()` queries to verify the result.
-
-### Query Recent Values
+### Query Without Read Cache
 
 ```sql
 taos> SELECT LAST(ts, current) FROM power.meters;
@@ -115,6 +143,33 @@ taos> SELECT LAST_ROW(ts, current) FROM power.meters;
  2020-09-15 00:13:10.000 |            1.1294620 |
 Query OK, 1 row(s) in set
 ```
+
+### Enable Read Cache
+
+```sql
+taos> ALTER DATABASE power CACHEMODEL 'both';
+Query OK, 0 row(s) affected
+```
+
+If the data comes from an upgrade, run `REBUILD DATABASE power LAST CACHE` first and wait for the rebuild to finish before comparing latency.
+
+### Query After Enabling Read Cache
+
+```sql
+taos> SELECT LAST(ts, current) FROM power.meters;
+        last(ts)         |    last(current)     |
+=================================================
+ 2020-09-15 00:13:10.000 |            1.1294620 |
+Query OK, 1 row(s) in set
+
+taos> SELECT LAST_ROW(ts, current) FROM power.meters;
+      last_row(ts)       |  last_row(current)   |
+=================================================
+ 2020-09-15 00:13:10.000 |            1.1294620 |
+Query OK, 1 row(s) in set
+```
+
+Actual results depend on data volume, hardware, and concurrent load.
 
 ### Real-Time Device Status Queries
 
@@ -142,7 +197,8 @@ PARTITION BY tbname;
 ## Related Documents
 
 - [LAST](./03-function.md#last) / [LAST_ROW](./03-function.md#last_row): function semantics
+- [CACHEMODEL](../02-ddl/01-database.md#cachemodel): parameter details
 - [REBUILD DATABASE](../02-ddl/01-database.md#rebuild-last-cache): rebuild commands and parameters
 - [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds): rebuild job progress
-- [Data Caching](../../15-internals/07-cache.md): write cache, last.db, WAL, and other cache types
-- [Ingesting Data Efficiently](../../10-developer-guide/05-high-throughput.md): write path and performance tuning
+- [Data Caching](../../15-internals/07-cache.md): write cache, metadata cache, WAL, and other cache types
+- [Ingesting Data Efficiently](../../10-developer-guide/05-high-throughput.md): write-path impact and tuning

@@ -91,9 +91,14 @@ database_option: {
 
 #### CACHEMODEL
 
-兼容旧版本的保留参数，仍可取 `none`、`last_row`、`last_value`、`both`，但不再控制内存缓存或 `last.db` 的维护行为。
+表示是否使用读缓存加速子表最近数据的查询。
 
-当前版本中，每个 `vnode` 无论 `CACHEMODEL` 取何值，都会在 commit 时把子表最近一行和每列最近的非 NULL 值写入 `<vnode>/tsdb/last/last.db`，用于加速 `LAST` / `LAST_ROW` 查询。详见 [读缓存](../04-data-query/09-cache-query.md)。
+- `none`：不使用读缓存，默认值。
+- `last_row`：缓存子表最近一行数据，可以改善 `LAST_ROW` 函数的性能表现。
+- `last_value`：缓存子表每一列最近的非 `NULL` 值，可以改善无 `WHERE`、`ORDER BY`、`GROUP BY`、`INTERVAL` 影响时 `LAST` 函数的性能表现。
+- `both`：同时缓存最近行和最近值。
+
+自 `v3.4.5` 起，读缓存会持久化保存，重启后无需重新预热。详见 [读缓存](../04-data-query/09-cache-query.md)。
 
 #### CACHESIZE
 
@@ -101,7 +106,7 @@ database_option: {
 
 #### CACHESHARDBITS
 
-兼容旧版本的保留参数，默认 `-1`，取值范围为 `[-1, 19]`，不再影响 `last.db` 或查询行为。修改该参数不会使已有缓存失效。
+兼容旧版本的保留参数，默认 `-1`，取值范围为 `[-1, 19]`，不再影响读缓存或查询行为。
 
 #### COMP
 
@@ -384,7 +389,7 @@ ALTER DATABASE db_name REPLICA 3 PARALLEL 2;
 ALTER DATABASE db_name CACHESHARDBITS value;
 ```
 
-`value` 取值范围为 `[-1, 19]`，仅为兼容旧版本保留，不再影响 `last.db` 或查询行为。
+`value` 取值范围为 `[-1, 19]`，仅为兼容旧版本保留，不再影响读缓存或查询行为。
 
 ### 修改 CACHESIZE
 
@@ -392,7 +397,7 @@ ALTER DATABASE db_name CACHESHARDBITS value;
 ALTER DATABASE db_name CACHESIZE value;
 ```
 
-`value` 取值范围为 `[1, 65536]`，单位为 MB，仅为兼容旧版本保留，不再分配内存缓存。`last.db` 的维护和查询不受该参数影响。
+`value` 取值范围为 `[1, 65536]`，单位为 MB，仅为兼容旧版本保留，不再分配内存 LRU 缓存或 RocksDB block cache。
 
 :::note
 其他参数暂不支持修改。
@@ -433,9 +438,9 @@ WHERE NAME = 'db_name' \G;
 REBUILD DATABASE db_name LAST CACHE;
 ```
 
-为数据库内所有 vnode 生成完整的 `last.db`，用于旧版本升级后的缓存预热。若旧版本 `cache.rdb` 存在则优先只读迁移其中的缓存，缺失部分从原始数据补齐；不存在或无法读取时直接从原始数据计算。
+为数据库内所有 vnode 重建读缓存，用于旧版本升级后的缓存预热。若存在旧版本读缓存，会先迁移其中的数据，缺失部分再从原始数据补齐；否则直接从原始数据计算。
 
-重建异步执行，可通过 `SHOW REBUILDS`、`SHOW REBUILD <job_id>` 查看进度，通过 `KILL REBUILD <job_id>` 取消。执行重建需要数据库级 `PRIV_DB_COMPACT` 权限，查看任务需要 `PRIV_SHOW_COMPACTS` 权限。任务仅保存在 mnode 内存中，运行结束（done/failed/cancelled）后自动删除，mnode 重启后列表清空。取消或失败会删除临时文件，原 `last.db` 保持不变；取消后重新执行会从头开始。旧版本目录中的 `cache.rdb` 只读迁移，不会被修改或删除。
+重建异步执行，可通过 `SHOW REBUILDS`、`SHOW REBUILD <job_id>` 查看进度，通过 `KILL REBUILD <job_id>` 取消。执行重建需要数据库级 `PRIV_DB_COMPACT` 权限，查看任务需要 `PRIV_SHOW_COMPACTS` 权限。任务仅保存在 mnode 内存中，运行结束（done/failed/cancelled）后自动删除，mnode 重启后列表清空。取消或失败不会破坏已有读缓存；取消后重新执行会从头开始。
 
 ```sql
 REBUILD DATABASE power LAST CACHE;

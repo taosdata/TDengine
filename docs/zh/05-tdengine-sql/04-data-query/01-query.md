@@ -188,7 +188,7 @@ Hints 用于控制单条语句的查询优化。当 Hint 不适用于当前查�
 | `JOIN_ALGO` | `HASH`、`MERGE` 或 `THETA`，仅一个参数 | 自 `v3.4.3.0` 起支持，指定 JOIN 算法偏好，不适用时回退；详见 [JOIN 算法与 Hint](./05-join.md#join-算法与-hint) | 普通 JOIN |
 | `HASH_JOIN` | 无 | 已有写法，对应 `JOIN_ALGO(HASH)` | 普通 JOIN |
 | `MERGE_JOIN` | 无 | 自 `v3.4.3.0` 起支持，对应 `JOIN_ALGO(MERGE)` | 普通 JOIN |
-| [`NO_CONCURRENT_LAST_SCAN`](#no_concurrent_last_scan) | 无 | 禁用缓存与普通扫描的并发拆分 | 查询同时包含可使用缓存的 `LAST`/`LAST_ROW` 与需要普通扫描的聚合函数 |
+| [`NO_CONCURRENT_LAST_SCAN`](#no_concurrent_last_scan) | 无 | 禁用缓存与普通扫描的并发拆分 | 数据库已启用相应的 `cachemodel`，且查询同时包含可使用缓存的 `LAST`/`LAST_ROW` 与需要普通扫描的聚合函数 |
 | [`NO_DECORRELATE`](#no_decorrelate) | 无 | 禁用相关标量子查询默认的 JOIN 改写，改为逐行执行 | 最外层 `SELECT` 或其直接包含的相关标量子查询 |
 
 示例：

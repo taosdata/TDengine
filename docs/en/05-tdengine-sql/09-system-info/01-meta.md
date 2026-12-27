@@ -181,9 +181,9 @@ Provides configuration and status information for user databases, such as replic
 | 16  | `status`               | VARCHAR(10) | Database status |
 | 17  | `retentions`           | VARCHAR(60) | Data aggregation interval and retention duration. This column is a keyword and must be escaped with backticks in queries (for example, `` `retentions` ``). |
 | 18  | `single_stable`        | BOOL        | Whether only one supertable can be created in this database. This column is a keyword and must be escaped with backticks in queries (for example, `` `single_stable` ``). |
-| 19  | `cachemodel`           | VARCHAR(11) | Compatibility parameter; no longer controls cache behavior. This column is a keyword and must be escaped with backticks in queries (for example, `` `cachemodel` ``). |
-| 20  | `cachesize`            | INT         | Compatibility parameter; no longer allocates cache memory. This column is a keyword and must be escaped with backticks in queries (for example, `` `cachesize` ``). |
-| 21  | `cacheshardbits`       | INT         | Compatibility parameter; no longer affects `last.db` or query behavior. This column is a keyword and must be escaped with backticks in queries (for example, `` `cacheshardbits` ``). |
+| 19  | `cachemodel`           | VARCHAR(11) | Whether the read cache is used to accelerate queries of recent subtable data. This column is a keyword and must be escaped with backticks in queries (for example, `` `cachemodel` ``). |
+| 20  | `cachesize`            | INT         | Compatibility parameter; no longer allocates read-cache memory. This column is a keyword and must be escaped with backticks in queries (for example, `` `cachesize` ``). |
+| 21  | `cacheshardbits`       | INT         | Compatibility parameter; no longer affects the read cache or query behavior. This column is a keyword and must be escaped with backticks in queries (for example, `` `cacheshardbits` ``). |
 | 22  | `wal_level`            | TINYINT     | WAL level. This column is a keyword and must be escaped with backticks in queries (for example, `` `wal_level` ``). |
 | 23  | `wal_fsync_period`     | INT         | Data flush period. This column is a keyword and must be escaped with backticks in queries (for example, `` `wal_fsync_period` ``). |
 | 24  | `wal_retention_period` | INT         | WAL retention duration, in seconds. This column is a keyword and must be escaped with backticks in queries (for example, `` `wal_retention_period` ``). |
@@ -218,7 +218,7 @@ Summarizes disk usage for WAL, multi-tier storage, cache, and metadata by databa
 | 4   | `data1`      | BIGINT      | Data-file size on primary storage, in KB |
 | 5   | `data2`      | BIGINT      | Data-file size on secondary storage, in KB |
 | 6   | `data3`      | BIGINT      | Data-file size on tertiary storage, in KB |
-| 7   | `cache_rdb`  | BIGINT      | Size of the `last.db` file, in KB |
+| 7   | `cache_rdb`  | BIGINT      | Read-cache size, in KB |
 | 8   | `table_meta` | BIGINT      | Metadata file size, in KB |
 | 9   | `ss`         | BIGINT      | Space used on shared storage, in KB |
 | 10  | `raw_data`   | BIGINT      | Estimated raw-data size, in KB |
@@ -392,9 +392,9 @@ Provides the names of created indexes, their databases and tables, column names,
 
 ## INS_LAST_CACHE_STATS
 
-A compatibility table. Earlier versions used it to expose statistics of the RocksDB engine backing the last cache. In the current version, last/last_row data is persisted in each vnode's `last.db`; the table can still be queried, but all statistic columns except `dnode_id`, `vgroup_id`, `db_name`, and `update_time` are fixed at `0`. The column definitions are unchanged to keep existing queries working. Users with `SYSINFO` set to 0 cannot view this table.
+A compatibility table. Earlier versions used it to expose statistics of the engine backing the last cache. The table can still be queried, but all statistic columns except `dnode_id`, `vgroup_id`, `db_name`, and `update_time` are fixed at `0`. The column definitions are unchanged to keep existing queries working. Users with `SYSINFO` set to 0 cannot view this table.
 
-The `last.db` file size is available in the `cache_rdb` column of `INS_VGROUPS`. Rebuild job status is available in [`INS_LAST_CACHE_BUILDS`](#ins_last_cache_builds) and [`INS_LAST_CACHE_BUILD_DETAILS`](#ins_last_cache_build_details).
+Read-cache size is available in the `cache_rdb` column of `INS_DISK_USAGE`. Rebuild job status is available in [`INS_LAST_CACHE_BUILDS`](#ins_last_cache_builds) and [`INS_LAST_CACHE_BUILD_DETAILS`](#ins_last_cache_build_details).
 
 ## INS_LAST_CACHE_BUILDS
 
@@ -404,7 +404,7 @@ Shows the aggregate progress of database-level `REBUILD DATABASE ... LAST CACHE`
 | --- | ---------------- | ----------- | --- |
 | 1   | `job_id`         | INT         | Rebuild job ID |
 | 2   | `db_name`        | VARCHAR(32) | Database name |
-| 3   | `source`         | VARCHAR(16) | Data source: `auto` (legacy RocksDB first if present, otherwise raw data) |
+| 3   | `source`         | VARCHAR(16) | Data source: `auto` (migrate the older read cache if present, otherwise compute from raw data) |
 | 4   | `status`         | VARCHAR(16) | Job status: `running`, `done`, `cancelled`, or `failed` |
 | 5   | `progress(%)`    | INT         | Overall progress percentage |
 | 6   | `total_tables`   | BIGINT      | Total number of subtables to process |
