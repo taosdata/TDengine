@@ -2264,6 +2264,13 @@ void filterFreeInfo(SFilterInfo *info) {
   fltSclFreeRangeExpr(info->sclCtx.orRangeExpr);
   info->sclCtx.orRangeExpr = NULL;
 
+  if (info->cunits != NULL) {
+    for (uint32_t i = 0; i < info->unitNum; ++i) {
+      if (info->cunits[i].regexMatcher != NULL) {
+        taosRegexMatcherRelease((SRegexMatcher *)info->cunits[i].regexMatcher);
+      }
+    }
+  }
   taosMemoryFreeClear(info->cunits);
   taosMemoryFreeClear(info->blkUnitRes);
   taosMemoryFreeClear(info->blkUnits);
@@ -3328,7 +3335,7 @@ int32_t filterPostProcessRange(SFilterInfo *info) {
 }
 
 int32_t filterGenerateComInfo(SFilterInfo *info) {
-  info->cunits = taosMemoryMalloc(info->unitNum * sizeof(*info->cunits));
+  info->cunits = taosMemoryCalloc(info->unitNum, sizeof(*info->cunits));
   info->blkUnitRes = taosMemoryMalloc(sizeof(*info->blkUnitRes) * info->unitNum);
   info->blkUnits = taosMemoryMalloc(sizeof(*info->blkUnits) * (info->unitNum + 1) * info->groupNum);
   if (NULL == info->cunits || NULL == info->blkUnitRes || NULL == info->blkUnits) {
@@ -3358,6 +3365,14 @@ int32_t filterGenerateComInfo(SFilterInfo *info) {
     info->cunits[i].dataSize = FILTER_UNIT_COL_SIZE(info, unit);
     info->cunits[i].dataType = FILTER_UNIT_DATA_TYPE(unit);
     info->cunits[i].charsetCxt = unit->charsetCxt;
+    // MATCH/NMATCH patterns are constant for the filter lifetime. Compile the
+    // pattern once here so row loops only match and never touch the regex pool.
+    if ((info->cunits[i].optr == OP_TYPE_MATCH || info->cunits[i].optr == OP_TYPE_NMATCH) &&
+        info->cunits[i].rfunc < 0 && info->cunits[i].valData != NULL) {
+      FLT_ERR_RET(taosRegexMatcherAcquireValue(info->cunits[i].valData, info->cunits[i].dataType, 0,
+                                               info->cunits[i].charsetCxt,
+                                               (SRegexMatcher **)&info->cunits[i].regexMatcher));
+    }
   }
 
   return TSDB_CODE_SUCCESS;
@@ -3572,6 +3587,15 @@ _return:
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t filterRegexMatch(const SFilterComUnit *cunit, void *colData, int32_t *match) {
+  if (cunit->regexMatcher != NULL) {
+    return taosRegexMatcherCompareValue((SRegexMatcher *)cunit->regexMatcher, colData, cunit->dataType,
+                                        cunit->charsetCxt, match);
+  }
+  return taosCompareRegexCharset(colData, cunit->dataType, cunit->valData, cunit->dataType, cunit->charsetCxt,
+                                 match);
+}
+
 static int32_t filterExecuteBasedOnStatisImpl(void *pinfo, int32_t numOfRows, SColumnInfoData *pRes,
                                              SColumnDataAgg *statis, int16_t numOfCols, bool *all) {
   SFilterInfo *info = (SFilterInfo *)pinfo;
@@ -3609,8 +3633,7 @@ static int32_t filterExecuteBasedOnStatisImpl(void *pinfo, int32_t numOfRows, SC
           } else {
             if (cunit->optr == OP_TYPE_MATCH || cunit->optr == OP_TYPE_NMATCH) {
               int32_t match = 1;
-              FLT_ERR_RET(taosCompareRegexCharset(colData, cunit->dataType, cunit->valData, cunit->dataType,
-                                                 cunit->charsetCxt, &match));
+              FLT_ERR_RET(filterRegexMatch(cunit, colData, &match));
               p[i] = cunit->optr == OP_TYPE_MATCH ? match == 0 : match != 0;
             } else
             p[i] = filterDoCompare(gDataCompare[cunit->func], cunit->optr, colData, cunit->valData);
@@ -3813,8 +3836,7 @@ int32_t filterExecuteImplMisc(void *pinfo, int32_t numOfRows, SColumnInfoData *p
     SFilterComUnit *unit = &info->cunits[uidx];
     if (unit->optr == OP_TYPE_MATCH || unit->optr == OP_TYPE_NMATCH) {
       int32_t match = 1;
-      FLT_ERR_RET(taosCompareRegexCharset(colData, unit->dataType, unit->valData, unit->dataType,
-                                         unit->charsetCxt, &match));
+      FLT_ERR_RET(filterRegexMatch(unit, colData, &match));
       p[i] = unit->optr == OP_TYPE_MATCH ? match == 0 : match != 0;
     } else {
       p[i] = filterDoCompare(gDataCompare[info->cunits[uidx].func], info->cunits[uidx].optr, colData,
@@ -3883,8 +3905,7 @@ int32_t filterExecuteImpl(void *pinfo, int32_t numOfRows, SColumnInfoData *pRes,
           } else {
             if (cunit->optr == OP_TYPE_MATCH || cunit->optr == OP_TYPE_NMATCH) {
               int32_t match = 1;
-              FLT_ERR_RET(taosCompareRegexCharset(colData, cunit->dataType, cunit->valData, cunit->dataType,
-                                                 cunit->charsetCxt, &match));
+              FLT_ERR_RET(filterRegexMatch(cunit, colData, &match));
               p[i] = cunit->optr == OP_TYPE_MATCH ? match == 0 : match != 0;
             } else {
               p[i] = filterDoCompare(gDataCompare[cunit->func], cunit->optr, colData, cunit->valData);

@@ -198,8 +198,8 @@ static int32_t regexCharsWidth(SRegexChars *c, int32_t off, void *cs, int32_t *w
 // match search
 
 // Find the first match at or after byte offset off. m[] receives captures relative to str + off.
-static int32_t regexpNextMatch(const SRegexChars *str, const char *pat, int32_t opts, int32_t off, void *cs,
-                               bool *found, regmatch_t *m, size_t count) {
+static int32_t regexpNextMatch(const SRegexChars *str, SRegexMatcher *matcher, const char *pat, int32_t opts,
+                               int32_t off, bool *found, regmatch_t *m, size_t count) {
   int32_t flags = 0;
   int32_t base = off;
   // ^ must not match at a search start that is in the middle of the string, unless the previous
@@ -215,7 +215,7 @@ static int32_t regexpNextMatch(const SRegexChars *str, const char *pat, int32_t 
     m[0].rm_eo = str->len;
   }
 #endif
-  int32_t code = taosExecRegexCapturesOptsCharset(str->s + base, pat, count, m, flags, opts, cs);
+  int32_t code = taosRegexMatcherCaptures(matcher, str->s + base, count, m, flags);
   if (code == 0) {
     if (base != off) {
       for (size_t i = 0; i < count; ++i) {
@@ -232,8 +232,8 @@ static int32_t regexpNextMatch(const SRegexChars *str, const char *pat, int32_t 
 }
 
 // Nth match starting from character position pos. so / eo are byte offsets into str.
-static int32_t regexpFindNth(SRegexChars *str, const char *pat, int32_t opts, int64_t pos, int64_t occurrence,
-                             void *cs, bool *found, int32_t *so, int32_t *eo) {
+static int32_t regexpFindNth(SRegexChars *str, SRegexMatcher *matcher, const char *pat, int32_t opts, int64_t pos,
+                             int64_t occurrence, void *cs, bool *found, int32_t *so, int32_t *eo) {
   *found = false;
   int32_t off = 0;
   int32_t code = regexCharsOffset(str, pos, cs, &off);
@@ -242,7 +242,7 @@ static int32_t regexpFindNth(SRegexChars *str, const char *pat, int32_t opts, in
   for (int64_t k = 1; k <= occurrence; ++k) {
     regmatch_t m[1];
     bool       hit = false;
-    code = regexpNextMatch(str, pat, opts, off, cs, &hit, m, 1);
+    code = regexpNextMatch(str, matcher, pat, opts, off, &hit, m, 1);
     if (code != TSDB_CODE_SUCCESS) return code;
     if (!hit) return TSDB_CODE_SUCCESS;
     int32_t s = off + (int32_t)m[0].rm_so;
@@ -334,8 +334,8 @@ static int32_t regexpReplExpand(SRegexChars *repl, SRegexBuf *out, const char *s
   return regexpReplWalk(repl, cs, str, base, m, REGEXP_MAX_CAPTURES - 1, out, NULL, regexpReplEmit);
 }
 
-static int32_t regexpReplaceRow(SRegexChars *str, const char *pat, int32_t opts, int64_t pos, int64_t occurrence,
-                                SRegexChars *repl, void *cs, SRegexBuf *out) {
+static int32_t regexpReplaceRow(SRegexChars *str, SRegexMatcher *matcher, const char *pat, int32_t opts, int64_t pos,
+                                int64_t occurrence, SRegexChars *repl, void *cs, SRegexBuf *out) {
   out->len = 0;
   if (regexBufReserve(out, 1) != TSDB_CODE_SUCCESS) return terrno;
   out->p[0] = '\0';
@@ -349,7 +349,7 @@ static int32_t regexpReplaceRow(SRegexChars *str, const char *pat, int32_t opts,
   while (inRange) {
     regmatch_t m[REGEXP_MAX_CAPTURES];
     bool       hit = false;
-    code = regexpNextMatch(str, pat, opts, off, cs, &hit, m, REGEXP_MAX_CAPTURES);
+    code = regexpNextMatch(str, matcher, pat, opts, off, &hit, m, REGEXP_MAX_CAPTURES);
     if (code != TSDB_CODE_SUCCESS) return code;
     if (!hit) break;
     int32_t s = off + (int32_t)m[0].rm_so;
@@ -466,6 +466,9 @@ static int32_t regexpDo(SScalarParam *pInput, int32_t inputNum, SScalarParam *pO
   SRegexStr        str = {0}, pat = {0}, repl = {0}, mtStr = {0};
   SRegexBuf        buf = {0};
   int32_t          opts = 0;
+  SRegexMatcher   *constMatcher = NULL;
+  SRegexMatcher   *rowMatcher = NULL;
+  SRegexMatcher   *matcher = NULL;
   // Declared before the first goto _exit: the cleanup there releases them unconditionally.
   SRegexChars      chars = {0}, replChars = {0};
 
@@ -541,19 +544,30 @@ static int32_t regexpDo(SScalarParam *pInput, int32_t inputNum, SScalarParam *pO
     if (!(patConst && patReady)) {
       code = regexGetStr(&pInput[1], i, cs, &pat);
       if (code != TSDB_CODE_SUCCESS) break;
-      patReady = true;
+      if (patConst) {
+        patReady = true;
+        code = taosRegexMatcherAcquire(pat.p, opts, cs, &constMatcher);
+      } else {
+        if (rowMatcher != NULL) {
+          taosRegexMatcherRelease(rowMatcher);
+          rowMatcher = NULL;
+        }
+        code = taosRegexMatcherAcquire(pat.p, opts, cs, &rowMatcher);
+      }
+      if (code != TSDB_CODE_SUCCESS) break;
+      matcher = patConst ? constMatcher : rowMatcher;
       // Only the replacement references capture groups. Ask the engine that will run the pattern: a
       // hand-written parser disagrees with it on POSIX character classes such as [[:digit:]()], where the
       // parentheses are plain characters.
       if (funcType == FUNCTION_TYPE_REGEXP_REPLACE) {
-        code = taosExecRegexGroupCount(pat.p, opts, cs, &patGroups);
+        code = taosRegexMatcherGroupCount(matcher, &patGroups);
         if (code != TSDB_CODE_SUCCESS) break;
       }
     }
 
     switch (funcType) {
       case FUNCTION_TYPE_REGEXP_LIKE: {
-        int32_t r = taosExecRegexMatchOptsCharset(str.p, pat.p, opts, cs);
+        int32_t r = taosRegexMatcherMatch(matcher, str.p);
         if (r != 0 && r != 1) { code = r; break; }
         bool v = (r == 0);
         code = colDataSetVal(pOut, i, (const char *)&v, false);
@@ -562,7 +576,7 @@ static int32_t regexpDo(SScalarParam *pInput, int32_t inputNum, SScalarParam *pO
       case FUNCTION_TYPE_REGEXP_INSTR: {
         bool    found = false;
         int32_t so = 0, eo = 0;
-        code = regexpFindNth(&chars, pat.p, opts, pos, occ, cs, &found, &so, &eo);
+        code = regexpFindNth(&chars, matcher, pat.p, opts, pos, occ, cs, &found, &so, &eo);
         if (code != TSDB_CODE_SUCCESS) break;
         int64_t v = 0;
         if (found) {
@@ -581,7 +595,7 @@ static int32_t regexpDo(SScalarParam *pInput, int32_t inputNum, SScalarParam *pO
         if (funcType == FUNCTION_TYPE_REGEXP_SUBSTR) {
           bool    found = false;
           int32_t so = 0, eo = 0;
-          code = regexpFindNth(&chars, pat.p, opts, pos, occ, cs, &found, &so, &eo);
+          code = regexpFindNth(&chars, matcher, pat.p, opts, pos, occ, cs, &found, &so, &eo);
           if (code != TSDB_CODE_SUCCESS) break;
           if (!found) {
             colDataSetNULL(pOut, i);
@@ -595,7 +609,7 @@ static int32_t regexpDo(SScalarParam *pInput, int32_t inputNum, SScalarParam *pO
           regexCharsSet(&replChars, repl.p, repl.len);
           code = regexpReplValidate(&replChars, patGroups, cs);
           if (code != TSDB_CODE_SUCCESS) break;
-          code = regexpReplaceRow(&chars, pat.p, opts, pos, occ, &replChars, cs, &buf);
+          code = regexpReplaceRow(&chars, matcher, pat.p, opts, pos, occ, &replChars, cs, &buf);
           if (code != TSDB_CODE_SUCCESS) break;
           res = buf.p;
           resLen = buf.len;
@@ -648,6 +662,8 @@ _exit:
   taosMemoryFree(buf.p);
   regexCharsFree(&chars);
   regexCharsFree(&replChars);
+  taosRegexMatcherRelease(rowMatcher);
+  taosRegexMatcherRelease(constMatcher);
   return code;
 }
 
