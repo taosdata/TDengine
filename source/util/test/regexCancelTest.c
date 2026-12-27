@@ -51,6 +51,8 @@ typedef struct {
   int8_t started;
   bool cleaned;
   bool restored;
+  bool useMatcher;
+  bool failed;
   locale_t original;
 } SRegexCancelTest;
 
@@ -85,14 +87,25 @@ static void *regexCancelableWorker(void *arg) {
     }
   }
   for (;;) {
-    (void)taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", state->charset);
+    if (state->useMatcher) {
+      SRegexMatcher *matcher = NULL;
+      if (taosRegexMatcherAcquire("^(.{1})$", 0, state->charset, &matcher) == TSDB_CODE_SUCCESS &&
+          matcher != NULL) {
+        if (taosRegexMatcherMatch(matcher, "\xe4\xb8\xad") != 0) state->failed = true;
+        taosRegexMatcherRelease(matcher);
+      } else {
+        state->failed = true;
+      }
+    } else {
+      (void)taosExecRegexMatchCharset("\xe4\xb8\xad", "^(.{1})$", state->charset);
+    }
     taosThreadTestCancel();
   }
   taosThreadCleanupPop(1);
   return NULL;
 }
 
-bool regexCancelAndReusePool(bool useRegex) {
+static bool regexCancelLoop(bool useRegex, bool useMatcher) {
   if (useRegex) taosRegexSetPoolSize(1);
   void *charset = useRegex ? taosConvInit("UTF-8") : NULL;
   if (useRegex && charset == NULL) {
@@ -107,6 +120,7 @@ bool regexCancelAndReusePool(bool useRegex) {
   for (int iteration = 0; iteration < 128; ++iteration) {
     SRegexCancelTest state = {0};
     state.charset = charset;
+    state.useMatcher = useMatcher;
     TdThread worker;
     int32_t code = taosThreadCreate(&worker, NULL, regexCancelableWorker, &state);
     if (code != 0) {
@@ -120,9 +134,9 @@ bool regexCancelAndReusePool(bool useRegex) {
     void *result = NULL;
     code = taosThreadJoin(worker, &result);
     if (code != 0) regexCancelAbort("taosThreadJoin", code);
-    if (!state.cleaned || !state.restored) {
-      fprintf(stderr, "regex cancellation: iteration:%d cleaned:%d restored:%d\n",
-              iteration, state.cleaned, state.restored);
+    if (!state.cleaned || !state.restored || state.failed) {
+      fprintf(stderr, "regex cancellation: iteration:%d cleaned:%d restored:%d failed:%d\n",
+              iteration, state.cleaned, state.restored, state.failed);
       return false;
     }
     // Check slot/lock release after every cancellation, with a process deadline.
@@ -130,7 +144,21 @@ bool regexCancelAndReusePool(bool useRegex) {
       fprintf(stderr, "regex cancellation: pool reuse failed, iteration:%d\n", iteration);
       return false;
     }
+    if (useMatcher) {
+      SRegexMatcher *matcher = NULL;
+      if (taosRegexMatcherAcquire("^(.{1})$", 0, charset, &matcher) != TSDB_CODE_SUCCESS || matcher == NULL ||
+          taosRegexMatcherMatch(matcher, "\xe4\xb8\xad") != 0) {
+        fprintf(stderr, "regex cancellation: matcher reuse failed, iteration:%d\n", iteration);
+        taosRegexMatcherRelease(matcher);
+        return false;
+      }
+      taosRegexMatcherRelease(matcher);
+    }
   }
   return true;
 }
+
+bool regexCancelAndReusePool(bool useRegex) { return regexCancelLoop(useRegex, false); }
+
+bool regexCancelMatcherAndReusePool(bool useRegex) { return regexCancelLoop(useRegex, true); }
 #endif

@@ -9830,3 +9830,267 @@ TEST(ScalarFunctionTest, GreatestLeastImplicitTimestampAdoptsOutputPrecision) {
   colDataDestroy(&flagCol);
   colDataDestroy(&outCol);
 }
+
+namespace {
+
+static SScalarParam scltMakeVarcharOutput(int32_t rows, int32_t maxBytes) {
+  SScalarParam output = {0};
+  output.columnData = (SColumnInfoData *)taosMemoryCalloc(1, sizeof(SColumnInfoData));
+  EXPECT_NE(output.columnData, nullptr);
+  output.columnData->info = createColumnInfo(0, TSDB_DATA_TYPE_VARCHAR, VARSTR_HEADER_SIZE + maxBytes);
+  EXPECT_EQ(colInfoDataEnsureCapacity(output.columnData, rows, true), TSDB_CODE_SUCCESS);
+  return output;
+}
+
+static SScalarParam scltMakeFixedOutput(int32_t type, int32_t bytes, int32_t rows) {
+  SScalarParam output = {0};
+  output.columnData = (SColumnInfoData *)taosMemoryCalloc(1, sizeof(SColumnInfoData));
+  EXPECT_NE(output.columnData, nullptr);
+  output.columnData->info = createColumnInfo(0, type, bytes);
+  EXPECT_EQ(colInfoDataEnsureCapacity(output.columnData, rows, true), TSDB_CODE_SUCCESS);
+  return output;
+}
+
+static std::string scltVarStr(SScalarParam *p, int32_t row) {
+  char *d = colDataGetData(p->columnData, row);
+  return std::string(varDataVal(d), varDataLen(d));
+}
+
+}  // namespace
+
+TEST(ScalarFunctionTest, regexpLikeMultipleRowsReusesConstantMatcher) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  {
+    CharsetCxtGuard guard(utf8);
+    const char   *values[] = {"dev-1", "dev-x", "prod-2", "dev-30"};
+    const int32_t lengths[] = {5, 5, 6, 6};
+    SScalarParam  input[2] = {};
+    scltMakeRawStringRows(&input[0], TSDB_DATA_TYPE_VARCHAR, values, lengths, 4);
+    input[0].charsetCxt = utf8;
+    scltMakeRawStringParam(&input[1], TSDB_DATA_TYPE_VARCHAR, "dev-[0-9]+", 10);
+    input[1].charsetCxt = utf8;
+    SScalarParam output = scltMakeFixedOutput(TSDB_DATA_TYPE_BOOL, sizeof(bool), 4);
+    ASSERT_EQ(regexpLikeFunction(input, 2, &output), TSDB_CODE_SUCCESS);
+    const bool expected[] = {true, false, false, true};
+    for (int32_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(*(bool *)colDataGetData(output.columnData, i), expected[i]) << "row=" << i;
+    }
+    colDataDestroy(input[0].columnData);
+    taosMemoryFree(input[0].columnData);
+    colDataDestroy(input[1].columnData);
+    taosMemoryFree(input[1].columnData);
+    colDataDestroy(output.columnData);
+    taosMemoryFree(output.columnData);
+  }
+  {
+    // Variable pattern column: each row uses its own matcher.
+    CharsetCxtGuard guard(utf8);
+    const char   *values[] = {"a1", "b2", "c3"};
+    const char   *patterns[] = {"^a", "^b", "^z"};
+    const int32_t lengths[] = {2, 2, 2};
+    SScalarParam  input[2] = {};
+    scltMakeRawStringRows(&input[0], TSDB_DATA_TYPE_VARCHAR, values, lengths, 3);
+    input[0].charsetCxt = utf8;
+    scltMakeRawStringRows(&input[1], TSDB_DATA_TYPE_VARCHAR, patterns, lengths, 3);
+    input[1].charsetCxt = utf8;
+    SScalarParam output = scltMakeFixedOutput(TSDB_DATA_TYPE_BOOL, sizeof(bool), 3);
+    ASSERT_EQ(regexpLikeFunction(input, 2, &output), TSDB_CODE_SUCCESS);
+    const bool expected[] = {true, true, false};
+    for (int32_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(*(bool *)colDataGetData(output.columnData, i), expected[i]) << "row=" << i;
+    }
+    colDataDestroy(input[0].columnData);
+    taosMemoryFree(input[0].columnData);
+    colDataDestroy(input[1].columnData);
+    taosMemoryFree(input[1].columnData);
+    colDataDestroy(output.columnData);
+    taosMemoryFree(output.columnData);
+  }
+  {
+    CharsetCxtGuard guard(utf8);
+    const char   *values[] = {"dev-1"};
+    const int32_t lengths[] = {5};
+    SScalarParam  input[2] = {};
+    scltMakeRawStringRows(&input[0], TSDB_DATA_TYPE_VARCHAR, values, lengths, 1);
+    input[0].charsetCxt = utf8;
+    scltMakeRawStringParam(&input[1], TSDB_DATA_TYPE_VARCHAR, "[", 1);
+    input[1].charsetCxt = utf8;
+    SScalarParam output = scltMakeFixedOutput(TSDB_DATA_TYPE_BOOL, sizeof(bool), 1);
+    EXPECT_EQ(regexpLikeFunction(input, 2, &output), TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR);
+    colDataDestroy(input[0].columnData);
+    taosMemoryFree(input[0].columnData);
+    colDataDestroy(input[1].columnData);
+    taosMemoryFree(input[1].columnData);
+    colDataDestroy(output.columnData);
+    taosMemoryFree(output.columnData);
+  }
+}
+
+TEST(ScalarFunctionTest, regexpSubstrInstrReplaceMultipleRows) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  CharsetCxtGuard guard(utf8);
+
+  {
+    const char   *values[] = {"xx dev-12 yy", "none", "dev-7"};
+    const int32_t lengths[] = {12, 4, 5};
+    SScalarParam  input[2] = {};
+    scltMakeRawStringRows(&input[0], TSDB_DATA_TYPE_VARCHAR, values, lengths, 3);
+    input[0].charsetCxt = utf8;
+    scltMakeRawStringParam(&input[1], TSDB_DATA_TYPE_VARCHAR, "dev-[0-9]+", 10);
+    input[1].charsetCxt = utf8;
+    SScalarParam outInstr = scltMakeFixedOutput(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 3);
+    ASSERT_EQ(regexpInstrFunction(input, 2, &outInstr), TSDB_CODE_SUCCESS);
+    const int64_t expectedInstr[] = {4, 0, 1};
+    for (int32_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(*(int64_t *)colDataGetData(outInstr.columnData, i), expectedInstr[i]) << "row=" << i;
+    }
+
+    SScalarParam outSubstr = scltMakeVarcharOutput(3, 32);
+    ASSERT_EQ(regexpSubstrFunction(input, 2, &outSubstr), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(scltVarStr(&outSubstr, 0), "dev-12");
+    EXPECT_TRUE(colDataIsNull_s(outSubstr.columnData, 1));
+    EXPECT_EQ(scltVarStr(&outSubstr, 2), "dev-7");
+    colDataDestroy(outInstr.columnData);
+    taosMemoryFree(outInstr.columnData);
+    colDataDestroy(outSubstr.columnData);
+    taosMemoryFree(outSubstr.columnData);
+    colDataDestroy(input[0].columnData);
+    taosMemoryFree(input[0].columnData);
+    colDataDestroy(input[1].columnData);
+    taosMemoryFree(input[1].columnData);
+  }
+
+  {
+    const char   *values[] = {"dev-1 dev-2", "plain"};
+    const char   *repls[] = {"X", "Y"};
+    const int32_t lengths[] = {11, 5};
+    const int32_t replLens[] = {1, 1};
+    SScalarParam  input[3] = {};
+    scltMakeRawStringRows(&input[0], TSDB_DATA_TYPE_VARCHAR, values, lengths, 2);
+    input[0].charsetCxt = utf8;
+    // Constant pattern with row-varying replacement.
+    scltMakeRawStringParam(&input[1], TSDB_DATA_TYPE_VARCHAR, "dev-[0-9]+", 10);
+    input[1].charsetCxt = utf8;
+    scltMakeRawStringRows(&input[2], TSDB_DATA_TYPE_VARCHAR, repls, replLens, 2);
+    input[2].charsetCxt = utf8;
+    SScalarParam outReplace = scltMakeVarcharOutput(2, 32);
+    ASSERT_EQ(regexpReplaceFunction(input, 3, &outReplace), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(scltVarStr(&outReplace, 0), "X X");
+    EXPECT_EQ(scltVarStr(&outReplace, 1), "plain");
+    colDataDestroy(outReplace.columnData);
+    taosMemoryFree(outReplace.columnData);
+    colDataDestroy(input[0].columnData);
+    taosMemoryFree(input[0].columnData);
+    colDataDestroy(input[1].columnData);
+    taosMemoryFree(input[1].columnData);
+    colDataDestroy(input[2].columnData);
+    taosMemoryFree(input[2].columnData);
+  }
+}
+
+TEST(ScalarFunctionTest, regexpExtractMultipleRowsAndLargeGroup) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  CharsetCxtGuard guard(utf8);
+  {
+    const char   *values[] = {"abc123def", "xyz", "a99b"};
+    const int32_t lengths[] = {9, 3, 4};
+    SScalarParam  input[2] = {};
+    scltMakeRawStringRows(&input[0], TSDB_DATA_TYPE_VARCHAR, values, lengths, 3);
+    input[0].charsetCxt = utf8;
+    scltMakeRawStringParam(&input[1], TSDB_DATA_TYPE_VARCHAR, "([0-9]+)", 8);
+    input[1].charsetCxt = utf8;
+    SScalarParam output = scltMakeVarcharOutput(3, 32);
+    ASSERT_EQ(regexpExtractFunction(input, 2, &output), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(scltVarStr(&output, 0), "123");
+    EXPECT_TRUE(colDataIsNull_s(output.columnData, 1));
+    EXPECT_EQ(scltVarStr(&output, 2), "99");
+    colDataDestroy(output.columnData);
+    taosMemoryFree(output.columnData);
+    colDataDestroy(input[0].columnData);
+    taosMemoryFree(input[0].columnData);
+    colDataDestroy(input[1].columnData);
+    taosMemoryFree(input[1].columnData);
+  }
+  {
+    // group_idx > 15 exercises the heap-allocated match buffer path reused across rows.
+    std::string   patternStr = std::string(20, '(') + "a" + std::string(20, ')');
+    const char   *values[] = {"a", "b"};
+    const int32_t lengths[] = {1, 1};
+    SScalarParam  input[3] = {};
+    scltMakeRawStringRows(&input[0], TSDB_DATA_TYPE_VARCHAR, values, lengths, 2);
+    input[0].charsetCxt = utf8;
+    scltMakeRawStringParam(&input[1], TSDB_DATA_TYPE_VARCHAR, patternStr.c_str(),
+                           (int32_t)patternStr.size());
+    input[1].charsetCxt = utf8;
+    int32_t       groupIdx = 20;
+    SScalarParam *groupParam = nullptr;
+    ASSERT_EQ(scltMakeDataBlock(&groupParam, TSDB_DATA_TYPE_INT, &groupIdx, 1, true), 0);
+    input[2] = *groupParam;
+    SScalarParam output = scltMakeVarcharOutput(2, 32);
+    ASSERT_EQ(regexpExtractFunction(input, 3, &output), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(scltVarStr(&output, 0), "a");
+    EXPECT_TRUE(colDataIsNull_s(output.columnData, 1));
+    scltDestroyDataBlock(groupParam);
+    colDataDestroy(output.columnData);
+    taosMemoryFree(output.columnData);
+    colDataDestroy(input[0].columnData);
+    taosMemoryFree(input[0].columnData);
+    colDataDestroy(input[1].columnData);
+    taosMemoryFree(input[1].columnData);
+  }
+}
+
+TEST(ScalarFunctionTest, vectorMatchConstantPatternReusesMatcher) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  CharsetCxtGuard guard(utf8);
+
+  {
+    const char   *values[] = {"dev-1", "dev-x", "prod-2", "dev-30"};
+    const int32_t lengths[] = {5, 5, 6, 6};
+    SScalarParam  pLeft = {}, pRight = {}, pOut = {};
+    scltMakeRawStringRows(&pLeft, TSDB_DATA_TYPE_VARCHAR, values, lengths, 4);
+    pLeft.charsetCxt = utf8;
+    scltMakeRawStringParam(&pRight, TSDB_DATA_TYPE_VARCHAR, "dev-[0-9]+", 10);
+    pRight.charsetCxt = utf8;
+    pOut = scltMakeFixedOutput(TSDB_DATA_TYPE_BOOL, sizeof(bool), 4);
+    ASSERT_EQ(vectorCompare(&pLeft, &pRight, &pOut, 0, OP_TYPE_MATCH), TSDB_CODE_SUCCESS);
+    const int8_t expected[] = {1, 0, 0, 1};
+    for (int32_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(*(int8_t *)colDataGetData(pOut.columnData, i), expected[i]) << "row=" << i;
+    }
+    colDataDestroy(pOut.columnData);
+    taosMemoryFree(pOut.columnData);
+    colDataDestroy(pLeft.columnData);
+    taosMemoryFree(pLeft.columnData);
+    colDataDestroy(pRight.columnData);
+    taosMemoryFree(pRight.columnData);
+  }
+
+  {
+    // NCHAR left is converted per row inside convertJsonValue; the constant
+    // VARCHAR pattern must still be matched with the converted value.
+    const TdUcs4 row0[] = {'a', '1', 'b'};
+    const TdUcs4 row1[] = {'x', 'y'};
+    const char  *values[] = {(const char *)row0, (const char *)row1};
+    const int32_t lengths[] = {(int32_t)sizeof(row0), (int32_t)sizeof(row1)};
+    SScalarParam  pLeft = {}, pRight = {}, pOut = {};
+    scltMakeRawStringRows(&pLeft, TSDB_DATA_TYPE_NCHAR, values, lengths, 2);
+    pLeft.charsetCxt = utf8;
+    scltMakeRawStringParam(&pRight, TSDB_DATA_TYPE_VARCHAR, "1b", 2);
+    pRight.charsetCxt = utf8;
+    pOut = scltMakeFixedOutput(TSDB_DATA_TYPE_BOOL, sizeof(bool), 2);
+    ASSERT_EQ(vectorCompare(&pLeft, &pRight, &pOut, 0, OP_TYPE_MATCH), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*(int8_t *)colDataGetData(pOut.columnData, 0), 1);
+    EXPECT_EQ(*(int8_t *)colDataGetData(pOut.columnData, 1), 0);
+    colDataDestroy(pOut.columnData);
+    taosMemoryFree(pOut.columnData);
+    colDataDestroy(pLeft.columnData);
+    taosMemoryFree(pLeft.columnData);
+    colDataDestroy(pRight.columnData);
+    taosMemoryFree(pRight.columnData);
+  }
+}

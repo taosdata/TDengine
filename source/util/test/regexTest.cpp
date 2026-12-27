@@ -459,6 +459,18 @@ TEST_F(RegexCharsetTest, regexCancellationCleanupWithoutPool) {
   testing::FLAGS_gtest_death_test_style = previousStyle;
 }
 
+TEST_F(RegexCharsetTest, regexMatcherCancellationRestoresPool) {
+  // Cancellation may race with taosRegexMatcherAcquire/Release; the pool slot,
+  // lock and hash reference must still be returned before the worker exits.
+  const std::string previousStyle = testing::FLAGS_gtest_death_test_style;
+  testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT({
+    alarm(20);
+    std::_Exit(regexCancelMatcherAndReusePool(true) ? 0 : 1);
+  }, testing::ExitedWithCode(0), "");
+  testing::FLAGS_gtest_death_test_style = previousStyle;
+}
+
 TEST_F(RegexCharsetTest, regexPoolPreservesCancellationSettings) {
   void *charset = taosConvInit("UTF-8");
   ASSERT_NE(charset, nullptr);
@@ -613,5 +625,214 @@ TEST(regexTest, asciiSyntaxValidationUsesBuiltinLocale) {
     EXPECT_EQ(0, checkRegexPattern("^[a-z]+$", ascii));
     EXPECT_NE(0, checkRegexPattern("[", ascii));
   }
+}
+#endif
+
+TEST(regexMatcherTest, regexMatcherMatchesPerCallApi) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  const char *patterns[] = {"^dev-[0-9]+$", "^[A-Z]{2}[0-9]{4}$", "([0-9]+)", "a.c", "(a|ab)", ""};
+  const char *strings[] = {"dev-123", "DEV-123", "AB1234", "ab1234", "a\nc", "abc", "ab", ""};
+  const int32_t optsList[] = {0, TD_REGEX_ICASE, TD_REGEX_MULTILINE, TD_REGEX_DOTALL,
+                              TD_REGEX_ICASE | TD_REGEX_MULTILINE};
+  for (const char *pattern : patterns) {
+    for (int32_t opts : optsList) {
+      SCOPED_TRACE(::testing::Message() << "pattern=" << pattern << " opts=" << opts);
+      SRegexMatcher *matcher = nullptr;
+      ASSERT_EQ(taosRegexMatcherAcquire(pattern, opts, utf8, &matcher), TSDB_CODE_SUCCESS);
+      ASSERT_NE(matcher, nullptr);
+      int32_t groups = -1;
+      ASSERT_EQ(taosRegexMatcherGroupCount(matcher, &groups), TSDB_CODE_SUCCESS);
+      int32_t oldGroups = -1;
+      ASSERT_EQ(taosExecRegexGroupCount(pattern, opts, utf8, &oldGroups), TSDB_CODE_SUCCESS);
+      EXPECT_EQ(groups, oldGroups);
+
+      for (const char *str : strings) {
+        SCOPED_TRACE(::testing::Message() << "str=" << str);
+        EXPECT_EQ(taosRegexMatcherMatch(matcher, str),
+                  taosExecRegexMatchOptsCharset(str, pattern, opts, utf8));
+
+        for (int32_t flags : {0, REG_NOTBOL}) {
+          regmatch_t got[3], ref[3];
+          memset(got, 0, sizeof(got));
+          memset(ref, 0, sizeof(ref));
+          int32_t gotCode = taosRegexMatcherCaptures(matcher, str, 3, got, flags);
+          int32_t refCode = taosExecRegexCapturesOptsCharset(str, pattern, 3, ref, flags, opts, utf8);
+          EXPECT_EQ(gotCode, refCode);
+          if (gotCode == refCode) {
+            for (size_t i = 0; i < 3; ++i) {
+              EXPECT_EQ(got[i].rm_so, ref[i].rm_so) << "group " << i;
+              EXPECT_EQ(got[i].rm_eo, ref[i].rm_eo) << "group " << i;
+            }
+          }
+        }
+
+        for (int32_t group : {-1, 0, 1}) {
+          int32_t gs = -5, gl = -5, rs = -5, rl = -5;
+          int32_t gotCode = taosRegexMatcherGroups(matcher, str, group, &gs, &gl);
+          int32_t refCode;
+          if (opts == 0) {
+            refCode = taosExecRegexGroupsCharset(str, pattern, group, &rs, &rl, utf8);
+          } else if (group < 0) {
+            refCode = pattern[0] == '\0'
+                          ? 1
+                          : taosExecRegexCapturesOptsCharset(str, pattern, 0, NULL, 0, opts, utf8);
+          } else if (pattern[0] == '\0') {
+            rs = -1;
+            rl = 0;
+            refCode = 1;
+          } else {
+            regmatch_t rm[2];
+            memset(rm, 0, sizeof(rm));
+            refCode = taosExecRegexCapturesOptsCharset(str, pattern, 2, rm, 0, opts, utf8);
+            rs = -1;
+            rl = 0;
+            if (refCode == 0 && rm[group].rm_so >= 0) {
+              rs = rm[group].rm_so;
+              rl = rm[group].rm_eo - rm[group].rm_so;
+            }
+          }
+          EXPECT_EQ(gotCode, refCode);
+          if (gotCode == refCode) {
+            EXPECT_EQ(gs, rs) << "group " << group;
+            EXPECT_EQ(gl, rl) << "group " << group;
+          }
+        }
+      }
+      taosRegexMatcherRelease(matcher);
+    }
+  }
+
+  for (const char *bad : {"(", "[", "*"}) {
+    SRegexMatcher *matcher = nullptr;
+    int32_t code = taosRegexMatcherAcquire(bad, 0, utf8, &matcher);
+    EXPECT_EQ(code, taosCheckRegexCharset(bad, utf8));
+    EXPECT_NE(code, TSDB_CODE_SUCCESS);
+    EXPECT_EQ(matcher, nullptr);
+  }
+  EXPECT_EQ(taosRegexMatcherAcquire(nullptr, 0, utf8, nullptr), TSDB_CODE_INVALID_PARA);
+}
+
+TEST(regexMatcherTest, regexMatcherEmptyPatternSemantics) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  SRegexMatcher *matcher = nullptr;
+  ASSERT_EQ(taosRegexMatcherAcquire("", 0, utf8, &matcher), TSDB_CODE_SUCCESS);
+  ASSERT_NE(matcher, nullptr);
+  EXPECT_EQ(taosRegexMatcherMatch(matcher, "ab"), 1);
+  // Empty pattern does not compile anything: invalid regex charset still yields the empty semantics.
+  regmatch_t match;
+  ASSERT_EQ(taosRegexMatcherCaptures(matcher, "ab", 1, &match, 0), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(match.rm_so, 0);
+  EXPECT_EQ(match.rm_eo, 0);
+  int32_t start = -1, len = 7;
+  EXPECT_EQ(taosRegexMatcherGroups(matcher, "ab", 0, &start, &len), 1);
+  EXPECT_EQ(start, -1);
+  EXPECT_EQ(len, 0);
+  int32_t groups = 42;
+  EXPECT_EQ(taosRegexMatcherGroupCount(matcher, &groups), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(groups, 0);
+  EXPECT_EQ(taosRegexMatcherMatch(nullptr, "a"), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(taosRegexMatcherMatch(matcher, nullptr), TSDB_CODE_INVALID_PARA);
+  taosRegexMatcherRelease(matcher);
+  taosRegexMatcherRelease(nullptr);
+}
+
+TEST(regexMatcherTest, regexMatcherCompareValue) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  SRegexMatcher *matcher = nullptr;
+  ASSERT_EQ(taosRegexMatcherAcquire("^dev-[0-9]+$", 0, utf8, &matcher), TSDB_CODE_SUCCESS);
+
+  char value[VARSTR_HEADER_SIZE + 32] = {0};
+  const char *text = "dev-42";
+  varDataSetLen(value, (int32_t)strlen(text));
+  memcpy(varDataVal(value), text, strlen(text));
+  int32_t result = -1, refResult = -1;
+  ASSERT_EQ(taosRegexMatcherCompareValue(matcher, value, TSDB_DATA_TYPE_VARCHAR, utf8, &result),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosCompareRegexCharset(value, TSDB_DATA_TYPE_VARCHAR, value, TSDB_DATA_TYPE_VARCHAR, utf8,
+                                   &refResult),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(result, 0);
+  EXPECT_EQ(result, refResult);
+
+  // A varData pattern value is compiled once and matches the value argument semantics.
+  SRegexMatcher *fromValue = nullptr;
+  ASSERT_EQ(taosRegexMatcherAcquireValue(value, TSDB_DATA_TYPE_VARCHAR, 0, utf8, &fromValue),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(fromValue, nullptr);
+  int32_t selfMatch = 1;
+  ASSERT_EQ(taosRegexMatcherCompareValue(fromValue, value, TSDB_DATA_TYPE_VARCHAR, utf8, &selfMatch),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(selfMatch, 0);
+  taosRegexMatcherRelease(fromValue);
+
+  int32_t invalid = 0;
+  EXPECT_NE(taosRegexMatcherCompareValue(matcher, value, TSDB_DATA_TYPE_JSON, utf8, &invalid),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taosRegexMatcherCompareValue(nullptr, value, TSDB_DATA_TYPE_VARCHAR, utf8, &invalid),
+            TSDB_CODE_INVALID_PARA);
+  taosRegexMatcherRelease(matcher);
+}
+
+#ifndef WINDOWS
+TEST_F(RegexCharsetTest, regexMatcherSamePatternMultipleHandles) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  SRegexMatcher *first = nullptr;
+  SRegexMatcher *second = nullptr;
+  ASSERT_EQ(taosRegexMatcherAcquire("^dev-[0-9]+$", 0, utf8, &first), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosRegexMatcherAcquire("^dev-[0-9]+$", 0, utf8, &second), TSDB_CODE_SUCCESS);
+  ASSERT_NE(first, second);
+  for (int i = 0; i < 50; ++i) {
+    EXPECT_EQ(taosRegexMatcherMatch(first, "dev-1"), 0);
+    EXPECT_EQ(taosRegexMatcherMatch(second, "dev-2"), 0);
+    EXPECT_EQ(taosRegexMatcherMatch(first, "nope"), 1);
+  }
+  taosRegexMatcherRelease(first);
+  taosRegexMatcherRelease(second);
+}
+
+TEST_F(RegexCharsetTest, regexMatcherSurvivesEvictionAndPoolResize) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  ASSERT_EQ(taosCheckRegexLocale(utf8), TSDB_CODE_SUCCESS);
+  SRegexMatcher *held = nullptr;
+  ASSERT_EQ(taosRegexMatcherAcquire("^held-[0-9]+$", 0, utf8, &held), TSDB_CODE_SUCCESS);
+
+  std::atomic<int> failures(0);
+  std::atomic<bool> start(false);
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 4; ++i) {
+    workers.emplace_back([&, i]() {
+      locale_t original = uselocale((locale_t)0);
+      while (!start.load()) std::this_thread::yield();
+      for (int j = 0; j < 40; ++j) {
+        char pattern[64];
+        snprintf(pattern, sizeof(pattern), "^(evict%d_%d)$", i, j % 30);
+        SRegexMatcher *m = nullptr;
+        if (taosRegexMatcherAcquire(pattern, 0, utf8, &m) != TSDB_CODE_SUCCESS || m == nullptr) {
+          ++failures;
+          continue;
+        }
+        if (taosRegexMatcherMatch(m, "x") != 1) ++failures;
+        taosRegexMatcherRelease(m);
+        if (uselocale((locale_t)0) != original) ++failures;
+      }
+    });
+  }
+  start.store(true);
+  for (auto &worker : workers) worker.join();
+  EXPECT_EQ(failures.load(), 0);
+  // The pool may have been evicted and the pool size changed; the held matcher must keep working.
+  EXPECT_EQ(taosRegexMatcherMatch(held, "held-7"), 0);
+  taosRegexSetPoolSize(3);
+  SRegexMatcher *other = nullptr;
+  ASSERT_EQ(taosRegexMatcherAcquire("^held-[0-9]+$", 0, utf8, &other), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taosRegexMatcherMatch(other, "held-8"), 0);
+  EXPECT_EQ(taosRegexMatcherMatch(held, "held-9"), 0);
+  taosRegexMatcherRelease(other);
+  taosRegexMatcherRelease(held);
 }
 #endif

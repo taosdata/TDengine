@@ -3162,3 +3162,143 @@ TEST(scalarModeTest, convert_value_to_column_representation) {
   taosMemoryFree(pBuf);
   nodesDestroyNode(pV);
 }
+
+namespace {
+
+void flttMakeVarcharColumnValues(char *out, size_t cap, const char *const *values, int32_t rows) {
+  char  *p = out;
+  for (int32_t i = 0; i < rows; ++i) {
+    size_t len = strlen(values[i]);
+    ASSERT_LE((size_t)(p - out) + VARSTR_HEADER_SIZE + len, cap);
+    varDataSetLen(p, (int32_t)len);
+    memcpy(varDataVal(p), values[i], len);
+    p += varDataTLen(p);
+  }
+}
+
+void flttRunVarcharMatchFilter(EOperatorType optr, const char *patternText, const bool *expected, int32_t rows) {
+  const char *values[] = {"dev-1", "dev-x", "prod-2", "dev-30"};
+  ASSERT_EQ(rows, 4);
+  char colBuf[256] = {0};
+  flttMakeVarcharColumnValues(colBuf, sizeof(colBuf), values, rows);
+
+  SNode       *pLeft = NULL;
+  SNode       *pRight = NULL;
+  SNode       *pOperator = NULL;
+  SSDataBlock *pBlock = NULL;
+  ASSERT_EQ(flttMakeColumnNode(&pLeft, &pBlock, TSDB_DATA_TYPE_VARCHAR, 16, rows, colBuf), TSDB_CODE_SUCCESS);
+
+  char patBuf[64] = {0};
+  STR_TO_VARSTR(patBuf, patternText);
+  ASSERT_EQ(flttMakeValueNode(&pRight, TSDB_DATA_TYPE_VARCHAR, patBuf), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeOpNode(&pOperator, optr, TSDB_DATA_TYPE_BOOL, pLeft, pRight), TSDB_CODE_SUCCESS);
+
+  SFilterInfo *pFilter = NULL;
+  ASSERT_EQ(filterInitFromNode(pOperator, &pFilter, 0, NULL), TSDB_CODE_SUCCESS);
+  SFilterColumnParam param = {(int32_t)taosArrayGetSize(pBlock->pDataBlock), pBlock->pDataBlock};
+  ASSERT_EQ(filterSetDataFromSlotId(pFilter, &param), TSDB_CODE_SUCCESS);
+
+  // Execute the same filter twice so the cached matcher is reused across blocks.
+  for (int32_t round = 0; round < 2; ++round) {
+    SColumnInfoData *pRowResult = NULL;
+    int32_t          resultStatus = 0;
+    ASSERT_EQ(filterExecute(pFilter, pBlock, &pRowResult, NULL, taosArrayGetSize(pBlock->pDataBlock),
+                            &resultStatus),
+              TSDB_CODE_SUCCESS);
+    for (int32_t i = 0; i < rows; ++i) {
+      bool actual = FILTER_RESULT_ALL_QUALIFIED == resultStatus ||
+                    (FILTER_RESULT_PARTIAL_QUALIFIED == resultStatus && *((bool *)colDataGetData(pRowResult, i)));
+      EXPECT_EQ(actual, expected[i]) << "round=" << round << " row=" << i;
+    }
+    colDataDestroy(pRowResult);
+    taosMemoryFree(pRowResult);
+  }
+
+  filterFreeInfo(pFilter);
+  nodesDestroyNode(pOperator);
+  blockDataDestroy(pBlock);
+}
+
+}  // namespace
+
+TEST(columnTest, match_filter_reuses_cached_matcher_across_blocks) {
+  ASSERT_EQ(InitRegexCache(), TSDB_CODE_SUCCESS);
+  const bool matchExpected[] = {true, false, false, true};
+  flttRunVarcharMatchFilter(OP_TYPE_MATCH, "dev-[0-9]+", matchExpected, 4);
+  const bool nMatchExpected[] = {false, true, true, false};
+  flttRunVarcharMatchFilter(OP_TYPE_NMATCH, "dev-[0-9]+", nMatchExpected, 4);
+  DestoryThreadLocalRegComp();
+  DestroyRegexCache();
+}
+
+TEST(columnTest, match_filter_rejects_invalid_pattern_at_init) {
+  ASSERT_EQ(InitRegexCache(), TSDB_CODE_SUCCESS);
+  char colBuf[64] = {0};
+  STR_TO_VARSTR(colBuf, "abc");
+  SNode       *pLeft = NULL;
+  SNode       *pRight = NULL;
+  SNode       *pOperator = NULL;
+  SSDataBlock *pBlock = NULL;
+  ASSERT_EQ(flttMakeColumnNode(&pLeft, &pBlock, TSDB_DATA_TYPE_VARCHAR, 16, 1, colBuf), TSDB_CODE_SUCCESS);
+  char patBuf[64] = {0};
+  STR_TO_VARSTR(patBuf, "[");
+  ASSERT_EQ(flttMakeValueNode(&pRight, TSDB_DATA_TYPE_VARCHAR, patBuf), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeOpNode(&pOperator, OP_TYPE_MATCH, TSDB_DATA_TYPE_BOOL, pLeft, pRight), TSDB_CODE_SUCCESS);
+  SFilterInfo *pFilter = NULL;
+  EXPECT_EQ(filterInitFromNode(pOperator, &pFilter, 0, NULL), TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR);
+  EXPECT_EQ(pFilter, nullptr);
+  nodesDestroyNode(pOperator);
+  blockDataDestroy(pBlock);
+  DestroyRegexCache();
+}
+
+TEST(columnTest, match_filter_two_units_same_pattern) {
+  ASSERT_EQ(InitRegexCache(), TSDB_CODE_SUCCESS);
+  const char *values[] = {"dev-1", "dev-x", "prod-2", "dev-30"};
+  char colBuf1[256] = {0};
+  flttMakeVarcharColumnValues(colBuf1, sizeof(colBuf1), values, 4);
+
+  SNode       *pLeft1 = NULL;
+  SNode       *pLeft2 = NULL;
+  SNode       *pRight1 = NULL;
+  SNode       *pRight2 = NULL;
+  SNode       *pOp1 = NULL;
+  SNode       *pOp2 = NULL;
+  SNode       *pLogic = NULL;
+  SSDataBlock *pBlock = NULL;
+  ASSERT_EQ(flttMakeColumnNode(&pLeft1, &pBlock, TSDB_DATA_TYPE_VARCHAR, 16, 4, colBuf1), TSDB_CODE_SUCCESS);
+  // Reuse the same block slot for the second column node (slotId 2) without
+  // appending another var-length column to the block.
+  ASSERT_EQ(flttMakeColumnNode(&pLeft2, NULL, TSDB_DATA_TYPE_VARCHAR, 16, 0, NULL), TSDB_CODE_SUCCESS);
+  char patBuf1[64] = {0};
+  char patBuf2[64] = {0};
+  STR_TO_VARSTR(patBuf1, "^dev-[0-9]+$");
+  STR_TO_VARSTR(patBuf2, "^dev-[0-9]+$");
+  ASSERT_EQ(flttMakeValueNode(&pRight1, TSDB_DATA_TYPE_VARCHAR, patBuf1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeValueNode(&pRight2, TSDB_DATA_TYPE_VARCHAR, patBuf2), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeOpNode(&pOp1, OP_TYPE_MATCH, TSDB_DATA_TYPE_BOOL, pLeft1, pRight1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeOpNode(&pOp2, OP_TYPE_MATCH, TSDB_DATA_TYPE_BOOL, pLeft2, pRight2), TSDB_CODE_SUCCESS);
+  SNode *params[] = {pOp1, pOp2};
+  ASSERT_EQ(flttMakeLogicNode(&pLogic, LOGIC_COND_TYPE_AND, params, 2), TSDB_CODE_SUCCESS);
+
+  SFilterInfo *pFilter = NULL;
+  ASSERT_EQ(filterInitFromNode(pLogic, &pFilter, 0, NULL), TSDB_CODE_SUCCESS);
+  SFilterColumnParam param = {(int32_t)taosArrayGetSize(pBlock->pDataBlock), pBlock->pDataBlock};
+  ASSERT_EQ(filterSetDataFromSlotId(pFilter, &param), TSDB_CODE_SUCCESS);
+  SColumnInfoData *pRowResult = NULL;
+  int32_t          resultStatus = 0;
+  ASSERT_EQ(filterExecute(pFilter, pBlock, &pRowResult, NULL, taosArrayGetSize(pBlock->pDataBlock), &resultStatus),
+            TSDB_CODE_SUCCESS);
+  const bool expected[] = {true, false, false, true};
+  for (int32_t i = 0; i < 4; ++i) {
+    bool actual = FILTER_RESULT_ALL_QUALIFIED == resultStatus ||
+                  (FILTER_RESULT_PARTIAL_QUALIFIED == resultStatus && *((bool *)colDataGetData(pRowResult, i)));
+    EXPECT_EQ(actual, expected[i]) << "row=" << i;
+  }
+  colDataDestroy(pRowResult);
+  taosMemoryFree(pRowResult);
+  filterFreeInfo(pFilter);
+  nodesDestroyNode(pLogic);
+  blockDataDestroy(pBlock);
+  DestroyRegexCache();
+}

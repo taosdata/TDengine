@@ -109,6 +109,31 @@ int32_t taosCheckRegexCharset(const char *pattern, void *charsetCxt);
 int32_t taosCompareRegexCharset(const void *left, int32_t leftType, const void *right, int32_t rightType,
                                void *charsetCxt, int32_t *result);
 
+// Session matcher for a constant pattern used across many rows. Acquire once
+// per pattern, run the match APIs for every row, then release. Acquire resolves
+// the pool entry (and locale) once and keeps its reference alive until release,
+// so matching rows does not rebuild the pool key, take the global pool lock or
+// recompile the pattern. Empty patterns keep the per-API historical semantics:
+// Match returns 1 (no match), Captures yields a zero-width match, Groups
+// returns 1 and GroupCount reports 0. NULL matcher or string is rejected with
+// TSDB_CODE_INVALID_PARA.
+typedef struct SRegexMatcher SRegexMatcher;
+int32_t taosRegexMatcherAcquire(const char *pattern, int32_t opts, void *charsetCxt, SRegexMatcher **matcher);
+// Same as taosRegexMatcherAcquire for a MATCH value (varData/BLOB/NCHAR).
+int32_t taosRegexMatcherAcquireValue(const void *value, int32_t type, int32_t opts, void *charsetCxt,
+                                     SRegexMatcher **matcher);
+void    taosRegexMatcherRelease(SRegexMatcher *matcher);
+int32_t taosRegexMatcherMatch(SRegexMatcher *matcher, const char *string);
+int32_t taosRegexMatcherCaptures(SRegexMatcher *matcher, const char *string, size_t count,
+                                 regmatch_t *matches, int32_t flags);
+int32_t taosRegexMatcherGroups(SRegexMatcher *matcher, const char *string, int32_t group,
+                               int32_t *start, int32_t *len);
+int32_t taosRegexMatcherGroupCount(SRegexMatcher *matcher, int32_t *groups);
+// Converts value like taosCompareRegexCharset's left operand and matches it;
+// *result is 0 for a match or 1 for no match.
+int32_t taosRegexMatcherCompareValue(SRegexMatcher *matcher, const void *value, int32_t type,
+                                     void *charsetCxt, int32_t *result);
+
 int32_t wcsPatternMatch(const TdUcs4 *pattern, size_t psize, const TdUcs4 *str, size_t ssize, const SPatternCompareInfo *pInfo);
 
 int32_t taosArrayCompareString(const void *a, const void *b);
