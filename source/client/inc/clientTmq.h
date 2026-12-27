@@ -425,6 +425,13 @@ void            asyncCommitAllOffsets(tmq_t* tmq, tmq_commit_cb* pCommitFp, void
 void            asyncSendWalMarkMsgToMnode(tmq_t* tmq, int32_t vgId, int64_t keepVersion);
 void            commitCallBackFn(tmq_t* tmq, int32_t code, void* param);
 
+#ifdef BUILD_TEST_SEAM
+typedef struct SMqCommitRequest SMqCommitRequest;
+typedef int32_t (*TmqCommitTestSendFn)(tmq_t* tmq, SMqCommitRequest* request);
+void tmqSetCommitTestSendFn(TmqCommitTestSendFn sendFp);
+void tmqCommitTestComplete(SMqCommitRequest* request, int32_t code);
+#endif
+
 // offset functions (implemented in clientTmqOffset.c)
 int32_t         getCommittedFromServer(tmq_t* tmq, char* tname, int32_t vgId, SEpSet* epSet, int64_t* committed);
 void            destroyCommonInfo(SMqVgCommon* pCommon);

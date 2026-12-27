@@ -16,6 +16,7 @@
  */
 
 #include "clientTmq.h"
+#include "clientTmqCursor.h"
 #include "taos.h"
 #include "tmsg.h"
 
@@ -602,3 +603,353 @@ void tmq_commit_offset_async(tmq_t* tmq, const char* pTopicName, int32_t vgId, i
     cb(tmq, code, param);
   }
 }
+
+typedef struct SMqCommitBatch SMqCommitBatch;
+
+typedef struct SMqCommitRequest {
+  SMqCommitBatch* batch;
+  SMqCommitCursor cursor;
+  int32_t         code;
+} SMqCommitRequest;
+
+struct SMqCommitBatch {
+  tmq_t*            tmq;
+  SMqCommitRequest* items;
+  int32_t           itemCount;
+  int64_t           waiting;
+  tmq_commit_cb*    callback;
+  void*             userParam;
+};
+
+#ifdef BUILD_TEST_SEAM
+static TmqCommitTestSendFn gTmqCommitTestSendFn = NULL;
+#endif
+
+static void tmqCommitBatchFree(SMqCommitBatch* batch) {
+  for (int32_t i = 0; i < batch->itemCount; ++i) {
+    tmqDestroyCommitCursor(&batch->items[i].cursor);
+  }
+  taosMemoryFree(batch->items);
+  if (batch->tmq != NULL) {
+    int64_t refId = batch->tmq->refId;
+    int64_t consumerId = batch->tmq->consumerId;
+    int32_t releaseCode = taosReleaseRef(tmqMgmt.rsetId, refId);
+    if (releaseCode != TSDB_CODE_SUCCESS) {
+      tqErrorC("consumer:0x%" PRIx64 " failed to release ref:%" PRId64 ", code:%s",
+               consumerId, refId, tstrerror(releaseCode));
+    }
+  }
+  taosMemoryFree(batch);
+}
+
+static int32_t tmqCommitBatchNew(int32_t count, tmq_commit_cb* cb, void* userParam,
+                                 SMqCommitBatch** out) {
+  if (count <= 0 || cb == NULL || out == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SMqCommitBatch* batch = taosMemoryCalloc(1, sizeof(SMqCommitBatch));
+  if (batch == NULL) {
+    return terrno;
+  }
+  batch->items = taosMemoryCalloc(count, sizeof(SMqCommitRequest));
+  if (batch->items == NULL) {
+    int32_t code = terrno;
+    tmqCommitBatchFree(batch);
+    return code;
+  }
+  batch->itemCount = count;
+  // Hold one slot until the submission loop finishes, even if responses arrive inline.
+  batch->waiting = (int64_t)count + 1;
+  batch->callback = cb;
+  batch->userParam = userParam;
+  *out = batch;
+  return TSDB_CODE_SUCCESS;
+}
+
+static void tmqCommitBatchCountDown(SMqCommitBatch* batch) {
+  if (atomic_sub_fetch_64(&batch->waiting, 1) != 0) {
+    return;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < batch->itemCount; ++i) {
+    int32_t itemCode = batch->items[i].code;
+    if (itemCode != TSDB_CODE_SUCCESS &&
+        itemCode != TSDB_CODE_TMQ_SAME_COMMITTED_VALUE) {
+      code = itemCode;
+      break;
+    }
+  }
+  batch->callback(batch->tmq, code, batch->userParam);
+  tmqCommitBatchFree(batch);
+}
+
+static void tmqCommitRequestDone(SMqCommitRequest* request, int32_t code) {
+  if (request == NULL || request->batch == NULL) {
+    return;
+  }
+  tmq_t* tmq = request->batch->tmq;
+  tqDebugC("consumer:0x%" PRIx64 " commit cursor completed, topic:%s vgId:%d epoch:%d code:%s", tmq->consumerId,
+           request->cursor.topic, request->cursor.vgId, request->cursor.epoch, tstrerror(code));
+  request->code = code;
+  tmqCommitBatchCountDown(request->batch);
+}
+
+static void tmqCursorCommitComplete(SMqCommitRequest* request, int32_t code) {
+  tmq_t* tmq = request->batch->tmq;
+  SMqCommitCursor* cursor = &request->cursor;
+  if (code == TSDB_CODE_SUCCESS) {
+    bool sendWalMark = false;
+    int64_t walVersion = 0;
+    tmqWlock(tmq);
+    SMqClientVg* vg = NULL;
+    int8_t status = atomic_load_8(&tmq->status);
+    int32_t curEpoch = atomic_load_32(&tmq->epoch);
+    if (status != TMQ_CONSUMER_STATUS__CLOSED && cursor->epoch == curEpoch) {
+      getVgInfo(tmq, cursor->topic, cursor->vgId, &vg);
+      if (vg != NULL) {
+        // The batch owns the decoded offset until the response. Transfer it without allocating.
+        tOffsetDestroy(&vg->offsetInfo.committedOffset);
+        vg->offsetInfo.committedOffset = cursor->offset;
+        sendWalMark = tmq->enableWalMarker && cursor->offset.type == TMQ_OFFSET__LOG;
+        if (sendWalMark) {
+          walVersion = cursor->offset.version;
+        }
+        memset(&cursor->offset, 0, sizeof(cursor->offset));
+      } else {
+        tqWarnC("consumer:0x%" PRIx64 " commit cursor confirmed but topic:%s vgId:%d is no longer assigned, "
+                "local offset not updated",
+                tmq->consumerId, cursor->topic, cursor->vgId);
+      }
+    } else {
+      tqDebugC("consumer:0x%" PRIx64 " skip local offset update for late commit cursor response, topic:%s vgId:%d "
+               "epoch:%d currentEpoch:%d status:%d",
+               tmq->consumerId, cursor->topic, cursor->vgId, cursor->epoch, curEpoch, status);
+    }
+    tmqWUnlock(tmq);
+    if (sendWalMark) {
+      asyncSendWalMarkMsgToMnode(tmq, cursor->vgId, walVersion);
+    }
+  }
+  tmqCommitRequestDone(request, code);
+}
+
+static int32_t tmqCursorCommitCb(void* param, SDataBuf* pBuf, int32_t code) {
+  if (pBuf != NULL) {
+    taosMemoryFreeClear(pBuf->pData);
+    taosMemoryFreeClear(pBuf->pEpSet);
+  }
+  tmqCursorCommitComplete(param, code);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tmqCommitRequestSendCursor(tmq_t* tmq, SMqCommitRequest* request, SEpSet* epSet) {
+  const SMqCommitCursor* cursor = &request->cursor;
+  SMqCommitCursorReq req = {0};
+  req.version = 1;
+  req.consumerId = tmq->consumerId;
+  req.vgId = cursor->vgId;
+  req.epoch = cursor->epoch;
+  tstrncpy(req.group, tmq->groupId, sizeof(req.group));
+  tstrncpy(req.topic, cursor->topic, sizeof(req.topic));
+  (void)snprintf(req.subKey, sizeof(req.subKey), "%s%s%s", tmq->groupId,
+                 TMQ_SEPARATOR, cursor->topic);
+  req.offset = cursor->offset;
+
+  int32_t len = 0;
+  int32_t code = 0;
+  tEncodeSize(tEncodeSMqCommitCursorReq, &req, len, code);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  void* buf = taosMemoryCalloc(1, sizeof(SMsgHead) + len);
+  if (buf == NULL) {
+    return terrno;
+  }
+  ((SMsgHead*)buf)->vgId = htonl(cursor->vgId);
+  SEncoder encoder = {0};
+  tEncoderInit(&encoder, POINTER_SHIFT(buf, sizeof(SMsgHead)), len);
+  code = tEncodeSMqCommitCursorReq(&encoder, &req);
+  tEncoderClear(&encoder);
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(buf);
+    return code;
+  }
+
+  SMsgSendInfo* sendInfo = taosMemoryCalloc(1, sizeof(SMsgSendInfo));
+  if (sendInfo == NULL) {
+    taosMemoryFree(buf);
+    return terrno;
+  }
+  sendInfo->msgInfo = (SDataBuf){.pData = buf, .len = sizeof(SMsgHead) + len};
+  sendInfo->requestId = generateRequestId();
+  sendInfo->param = request;
+  sendInfo->fp = tmqCursorCommitCb;
+  sendInfo->msgType = TDMT_VND_TMQ_COMMIT_CURSOR;
+  return asyncSendMsgToServer(tmq->pTscObj->pAppInfo->pTransporter, epSet, NULL, sendInfo);
+}
+
+static int32_t tmqCursorSendDirect(SMqCommitRequest* request) {
+  tmq_t* tmq = request->batch->tmq;
+  SMqCommitCursor* cursor = &request->cursor;
+  SEpSet epSet = {0};
+  tmqRlock(tmq);
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (atomic_load_8(&tmq->status) == TMQ_CONSUMER_STATUS__CLOSED) {
+    code = TSDB_CODE_TMQ_CONSUMER_CLOSED;
+  } else if (cursor->epoch != atomic_load_32(&tmq->epoch)) {
+    code = TSDB_CODE_TMQ_COMMIT_CURSOR_STALE;
+  } else {
+    SMqClientVg* vg = NULL;
+    code = getClientVg(tmq, cursor->topic, cursor->vgId, &vg);
+    if (code == TSDB_CODE_SUCCESS) {
+      epSet = vg->epSet;
+    }
+  }
+  tmqRUnlock(tmq);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  tqDebugC("consumer:0x%" PRIx64 " send commit cursor, topic:%s vgId:%d epoch:%d",
+           tmq->consumerId, cursor->topic, cursor->vgId, cursor->epoch);
+#ifdef BUILD_TEST_SEAM
+  if (gTmqCommitTestSendFn != NULL) {
+    return gTmqCommitTestSendFn(tmq, request);
+  }
+#endif
+  return tmqCommitRequestSendCursor(tmq, request, &epSet);
+}
+
+static int32_t tmqValidateCommitCursor(tmq_t* tmq, const void* cursor,
+                                       int32_t cursorLen,
+                                       SMqCommitCursor* parsed) {
+  if (tmq == NULL || cursor == NULL || parsed == NULL ||
+      cursorLen <= 0 || cursorLen > TMQ_COMMIT_CURSOR_MAX_LEN) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (atomic_load_8(&tmq->status) == TMQ_CONSUMER_STATUS__CLOSED) {
+    return TSDB_CODE_TMQ_CONSUMER_CLOSED;
+  }
+
+  int32_t code = tmqDecodeCommitCursor(cursor, cursorLen, parsed);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  if (parsed->consumerId != tmq->consumerId ||
+      parsed->epoch != atomic_load_32(&tmq->epoch)) {
+    return TSDB_CODE_TMQ_COMMIT_CURSOR_STALE;
+  }
+  if (strcmp(parsed->group, tmq->groupId) != 0 || parsed->vgId <= 0) {
+    return TSDB_CODE_TMQ_COMMIT_CURSOR_MISMATCH;
+  }
+
+  tmqRlock(tmq);
+  SMqClientVg* pVg = NULL;
+  code = getClientVg(tmq, parsed->topic, parsed->vgId, &pVg);
+  tmqRUnlock(tmq);
+  return code;
+}
+
+int32_t tmq_commit_cursors_async(tmq_t* tmq, const void* const* cursors,
+                                 const int32_t* cursorLens,
+                                 int32_t cursorCount, tmq_commit_cb* cb,
+                                 void* param) {
+  if (tmq == NULL || cursors == NULL || cursorLens == NULL ||
+      cursorCount <= 0 || cb == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SMqCommitBatch* batch = NULL;
+  int32_t code = tmqCommitBatchNew(cursorCount, cb, param, &batch);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  for (int32_t i = 0; i < cursorCount; ++i) {
+    SMqCommitRequest* request = &batch->items[i];
+    request->batch = batch;
+    code = tmqValidateCommitCursor(tmq, cursors[i], cursorLens[i], &request->cursor);
+    if (code != TSDB_CODE_SUCCESS) {
+      if (code == TSDB_CODE_TMQ_COMMIT_CURSOR_STALE || code == TSDB_CODE_TMQ_COMMIT_CURSOR_MISMATCH) {
+        tqWarnC("consumer:0x%" PRIx64 " validate commit cursor index:%d len:%d rejected, code:%s",
+                tmq->consumerId, i, cursorLens[i], tstrerror(code));
+      } else if (code == TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID) {
+        tqErrorC("consumer:0x%" PRIx64 " validate commit cursor index:%d len:%d malformed, code:%s",
+                 tmq->consumerId, i, cursorLens[i], tstrerror(code));
+      } else {
+        tqDebugC("consumer:0x%" PRIx64 " validate commit cursor index:%d len:%d failed, code:%s",
+                 tmq->consumerId, i, cursorLens[i], tstrerror(code));
+      }
+      tmqCommitBatchFree(batch);
+      return code;
+    }
+  }
+  batch->tmq = taosAcquireRef(tmqMgmt.rsetId, tmq->refId);
+  if (batch->tmq == NULL) {
+    tmqCommitBatchFree(batch);
+    return TSDB_CODE_TMQ_CONSUMER_CLOSED;
+  }
+
+  for (int32_t i = 0; i < cursorCount; ++i) {
+    SMqCommitRequest* request = &batch->items[i];
+    code = tmqCursorSendDirect(request);
+    if (code != TSDB_CODE_SUCCESS) {
+      tmqCommitRequestDone(request, code);
+    }
+  }
+  tmqCommitBatchCountDown(batch);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tmq_commit_cursor_async(tmq_t* tmq, const void* cursor,
+                                int32_t cursorLen, tmq_commit_cb* cb,
+                                void* param) {
+  return tmq_commit_cursors_async(tmq, &cursor, &cursorLen, 1, cb, param);
+}
+
+int32_t tmq_commit_cursors_sync(tmq_t* tmq, const void* const* cursors,
+                                const int32_t* cursorLens,
+                                int32_t cursorCount) {
+  SSyncCommitInfo* info = taosMemoryCalloc(1, sizeof(SSyncCommitInfo));
+  if (info == NULL) {
+    return terrno;
+  }
+  int32_t code = tsem2_init(&info->sem, 0, 0);
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(info);
+    return code;
+  }
+
+  code = tmq_commit_cursors_async(tmq, cursors, cursorLens, cursorCount,
+                                  commitCallBackFn, info);
+  if (code == TSDB_CODE_SUCCESS) {
+    if (tsem2_wait(&info->sem) != 0) {
+      code = terrno;
+    } else {
+      code = info->code;
+    }
+  }
+
+  if (code == TSDB_CODE_TMQ_SAME_COMMITTED_VALUE) {
+    code = TSDB_CODE_SUCCESS;
+  }
+  if (tsem2_destroy(&info->sem) != 0) {
+    tqErrorC("failed to destroy sem for sync commit cursor");
+  }
+  taosMemoryFree(info);
+  return code;
+}
+
+int32_t tmq_commit_cursor_sync(tmq_t* tmq, const void* cursor,
+                               int32_t cursorLen) {
+  return tmq_commit_cursors_sync(tmq, &cursor, &cursorLen, 1);
+}
+
+#ifdef BUILD_TEST_SEAM
+void tmqSetCommitTestSendFn(TmqCommitTestSendFn sendFp) {
+  gTmqCommitTestSendFn = sendFp;
+}
+
+void tmqCommitTestComplete(SMqCommitRequest* request, int32_t code) {
+  tmqCursorCommitComplete(request, code);
+}
+#endif

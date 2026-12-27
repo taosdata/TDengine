@@ -20,6 +20,7 @@
 #include <array>
 #include <cstring>
 #include <iostream>
+#include <vector>
 #include <taoserror.h>
 #include <tglobal.h>
 
@@ -32,7 +33,9 @@
 #include "../inc/clientInt.h"
 #include "clientRawBlockWrite.h"
 #include "clientTmq.h"
+#include "clientTmqCursor.h"
 #include "taos.h"
+#include "tcrc32c.h"
 #include "tdatablock.h"
 
 int main(int argc, char** argv) {
@@ -203,6 +206,625 @@ TEST(tmqStartTimestamp, rejectsNonUnixTimestamps) {
   }
   tmq_conf_destroy(conf);
 }
+
+TEST(tmqCommitCursorTest, log_roundtrip_codec) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+  tqOffsetResetToLog(&input.offset, 42);
+
+  uint8_t* encoded = NULL;
+  int32_t  encodedLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+  ASSERT_NE(nullptr, encoded);
+  ASSERT_GT(encodedLen, 0);
+
+  SMqCommitCursor decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tmqDecodeCommitCursor(encoded, encodedLen, &decoded));
+  ASSERT_EQ(input.consumerId, decoded.consumerId);
+  ASSERT_EQ(input.vgId, decoded.vgId);
+  ASSERT_EQ(input.epoch, decoded.epoch);
+  ASSERT_STREQ(input.group, decoded.group);
+  ASSERT_STREQ(input.topic, decoded.topic);
+  ASSERT_EQ(TMQ_OFFSET__LOG, decoded.offset.type);
+  ASSERT_EQ(42, decoded.offset.version);
+
+  tmqDestroyCommitCursor(&decoded);
+  taosMemoryFree(encoded);
+}
+
+TEST(tmqCommitCursorTest, rejectsTruncatedCursor) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+  tqOffsetResetToLog(&input.offset, 42);
+
+  uint8_t* encoded = NULL;
+  int32_t  encodedLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+  ASSERT_GT(encodedLen, 1);
+
+  SMqCommitCursor decoded = {0};
+  ASSERT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tmqDecodeCommitCursor(encoded, encodedLen - 1, &decoded));
+  tmqDestroyCommitCursor(&decoded);
+  taosMemoryFree(encoded);
+}
+
+TEST(tmqCommitCursorTest, snapshot_data_with_varchar_key_roundtrip) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+
+  char primaryKey[] = "device-001";
+  STqOffsetVal* offset = &input.offset;
+  offset->type = TMQ_OFFSET__SNAPSHOT_DATA;
+  offset->uid = 99;
+  offset->ts = 1700000000000LL;
+  offset->primaryKey.type = TSDB_DATA_TYPE_VARCHAR;
+  offset->primaryKey.nData = (int32_t)strlen(primaryKey);
+  offset->primaryKey.pData = (uint8_t*)primaryKey;
+
+  uint8_t* encoded = NULL;
+  int32_t  encodedLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+
+  SMqCommitCursor decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tmqDecodeCommitCursor(encoded, encodedLen, &decoded));
+  ASSERT_EQ(TMQ_OFFSET__SNAPSHOT_DATA, decoded.offset.type);
+  ASSERT_EQ(99, decoded.offset.uid);
+  ASSERT_EQ(1700000000000LL, decoded.offset.ts);
+  ASSERT_EQ(TSDB_DATA_TYPE_VARCHAR, decoded.offset.primaryKey.type);
+  ASSERT_EQ((int32_t)strlen(primaryKey), decoded.offset.primaryKey.nData);
+  ASSERT_EQ(0, memcmp(primaryKey, decoded.offset.primaryKey.pData,
+                      decoded.offset.primaryKey.nData));
+
+  tmqDestroyCommitCursor(&decoded);
+  taosMemoryFree(encoded);
+}
+
+TEST(tmqCommitCursorTest, rejectsBadMagic) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+  tqOffsetResetToLog(&input.offset, 42);
+
+  uint8_t* encoded = NULL;
+  int32_t  encodedLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+  encoded[0] = 'X';
+
+  SMqCommitCursor decoded = {0};
+  ASSERT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tmqDecodeCommitCursor(encoded, encodedLen, &decoded));
+  tmqDestroyCommitCursor(&decoded);
+  taosMemoryFree(encoded);
+}
+
+TEST(tmqCommitCursorTest, rejectsTrailingBytes) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+  tqOffsetResetToLog(&input.offset, 42);
+
+  uint8_t* encoded = NULL;
+  int32_t  encodedLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+
+  uint8_t* extended = (uint8_t*)taosMemoryMalloc(encodedLen + 1);
+  ASSERT_NE(nullptr, extended);
+  memcpy(extended, encoded, encodedLen);
+  extended[encodedLen] = 0x7f;
+
+  SMqCommitCursor decoded = {0};
+  ASSERT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tmqDecodeCommitCursor(extended, encodedLen + 1, &decoded));
+  tmqDestroyCommitCursor(&decoded);
+  taosMemoryFree(extended);
+  taosMemoryFree(encoded);
+}
+
+TEST(tmqCommitCursorTest, rejectsUnknownVersionWithValidChecksum) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+  tqOffsetResetToLog(&input.offset, 42);
+
+  uint8_t* encoded = NULL;
+  int32_t  encodedLen = 0;
+  ASSERT_EQ(0, tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+  encoded[4] = 0;
+  encoded[5] = 2;
+  uint32_t checksum = crc32c_sf(0, encoded, encodedLen - sizeof(uint32_t));
+  encoded[encodedLen - 4] = static_cast<uint8_t>(checksum >> 24);
+  encoded[encodedLen - 3] = static_cast<uint8_t>(checksum >> 16);
+  encoded[encodedLen - 2] = static_cast<uint8_t>(checksum >> 8);
+  encoded[encodedLen - 1] = static_cast<uint8_t>(checksum);
+
+  SMqCommitCursor decoded = {0};
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tmqDecodeCommitCursor(encoded, encodedLen, &decoded));
+  tmqDestroyCommitCursor(&decoded);
+  taosMemoryFree(encoded);
+}
+
+TEST(tmqCommitCursorTest, rejectsBadChecksum) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+  tqOffsetResetToLog(&input.offset, 42);
+
+  uint8_t* encoded = NULL;
+  int32_t  encodedLen = 0;
+  ASSERT_EQ(0, tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+  encoded[encodedLen - 5] ^= 0x01;
+
+  SMqCommitCursor decoded = {0};
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tmqDecodeCommitCursor(encoded, encodedLen, &decoded));
+  tmqDestroyCommitCursor(&decoded);
+  taosMemoryFree(encoded);
+}
+
+TEST(tmqCommitCursorTest, rejectsOversizedInputBeforeDecode) {
+  std::vector<uint8_t> oversized(TMQ_COMMIT_CURSOR_MAX_LEN + 1, 0);
+  SMqCommitCursor decoded = {0};
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tmqDecodeCommitCursor(oversized.data(),
+                                 static_cast<int32_t>(oversized.size()),
+                                 &decoded));
+  tmqDestroyCommitCursor(&decoded);
+}
+
+TEST(tmqCommitCursorTest, encodeRejectsCursorBeyondMaximum) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+  input.offset.type = TMQ_OFFSET__SNAPSHOT_DATA;
+  input.offset.primaryKey.type = TSDB_DATA_TYPE_VARCHAR;
+  input.offset.primaryKey.nData = TMQ_COMMIT_CURSOR_MAX_LEN;
+  input.offset.primaryKey.pData =
+      static_cast<uint8_t*>(taosMemoryMalloc(TMQ_COMMIT_CURSOR_MAX_LEN));
+  ASSERT_NE(nullptr, input.offset.primaryKey.pData);
+
+  uint8_t* encoded = reinterpret_cast<uint8_t*>(uintptr_t{1});
+  int32_t  encodedLen = -1;
+  EXPECT_EQ(TSDB_CODE_TMQ_INVALID_DATA,
+            tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+  EXPECT_EQ(nullptr, encoded);
+  EXPECT_EQ(0, encodedLen);
+  taosMemoryFree(input.offset.primaryKey.pData);
+}
+
+TEST(tmqCommitCursorTest, encodeRejectsInvalidSnapshotPrimaryKeyType) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+  input.offset.type = TMQ_OFFSET__SNAPSHOT_DATA;
+  input.offset.primaryKey.type = 0x7f;
+
+  uint8_t* encoded = reinterpret_cast<uint8_t*>(uintptr_t{1});
+  int32_t  encodedLen = -1;
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+  EXPECT_EQ(nullptr, encoded);
+  EXPECT_EQ(0, encodedLen);
+}
+
+TEST(tmqCommitCursorTest, encodeRejectsUnsupportedSnapshotPrimaryKeyType) {
+  SMqCommitCursor input = {0};
+  input.consumerId = 0x1234;
+  input.vgId = 7;
+  input.epoch = 3;
+  tstrncpy(input.group, "group_a", sizeof(input.group));
+  tstrncpy(input.topic, "1.test_db.topic_a", sizeof(input.topic));
+  input.offset.type = TMQ_OFFSET__SNAPSHOT_DATA;
+  input.offset.primaryKey.type = TSDB_DATA_TYPE_DECIMAL;
+
+  uint8_t* encoded = reinterpret_cast<uint8_t*>(uintptr_t{1});
+  int32_t  encodedLen = -1;
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+  EXPECT_EQ(nullptr, encoded);
+  EXPECT_EQ(0, encodedLen);
+}
+
+TEST(tmqCommitCursorTest, exports_cursor_from_result) {
+  tmq_t tmq = {0};
+  taosInitRWLatch(&tmq.lock);
+  tmq.consumerId = 0x1234;
+  tmq.epoch = 3;
+  tstrncpy(tmq.groupId, "group_a", sizeof(tmq.groupId));
+  tmq.clientTopics = taosArrayInit(1, sizeof(SMqClientTopic));
+  ASSERT_NE(nullptr, tmq.clientTopics);
+
+  SMqClientTopic topic = {0};
+  tstrncpy(topic.topicName, "1.test_db.topic_a", sizeof(topic.topicName));
+  topic.vgs = taosArrayInit(1, sizeof(SMqClientVg));
+  ASSERT_NE(nullptr, topic.vgs);
+  SMqClientVg vg = {0};
+  vg.vgId = 7;
+  ASSERT_NE(nullptr, taosArrayPush(topic.vgs, &vg));
+  ASSERT_NE(nullptr, taosArrayPush(tmq.clientTopics, &topic));
+
+  SMqRspObj result = {0};
+  result.resType = RES_TYPE__TMQ;
+  result.vgId = 7;
+  result.head.consumerId = tmq.consumerId;
+  result.head.epoch = tmq.epoch;
+  tstrncpy(result.topic, "1.test_db.topic_a", sizeof(result.topic));
+  tqOffsetResetToLog(&result.rspOffset, 42);
+
+  void*   cursor = NULL;
+  int32_t cursorLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tmq_get_commit_cursor(&tmq, (TAOS_RES*)&result, &cursor,
+                                  &cursorLen));
+
+  SMqCommitCursor decoded = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tmqDecodeCommitCursor(cursor, cursorLen, &decoded));
+  ASSERT_STREQ(tmq.groupId, decoded.group);
+  ASSERT_STREQ(result.topic, decoded.topic);
+  ASSERT_EQ(TMQ_OFFSET__LOG, decoded.offset.type);
+  ASSERT_EQ(42, decoded.offset.version);
+
+  tmqDestroyCommitCursor(&decoded);
+  tmq_free_commit_cursor(cursor);
+  taosArrayDestroy(((SMqClientTopic*)taosArrayGet(tmq.clientTopics, 0))->vgs);
+  taosArrayDestroy(tmq.clientTopics);
+}
+
+TEST(tmqCommitCursorTest, cursor_async_requires_callback) {
+  tmq_t tmq = {0};
+  int32_t code = tmq_commit_cursor_async(&tmq, "bad", 3, NULL, NULL);
+  ASSERT_EQ(TSDB_CODE_INVALID_PARA, code);
+}
+
+TEST(tmqCommitCursorTest, cursor_sync_rejects_malformed_input) {
+  tmq_t tmq = {0};
+  int32_t code = tmq_commit_cursor_sync(&tmq, "bad", 3);
+  ASSERT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID, code);
+}
+
+TEST(tmqCommitCursorTest, offset_copy_deep_copies_variable_key) {
+  STqOffsetVal source = {};
+  source.type = TMQ_OFFSET__SNAPSHOT_DATA;
+  source.primaryKey.type = TSDB_DATA_TYPE_VARCHAR;
+  source.primaryKey.nData = 9;
+  source.primaryKey.pData = static_cast<uint8_t*>(taosMemoryMalloc(9));
+  ASSERT_NE(nullptr, source.primaryKey.pData);
+  memcpy(source.primaryKey.pData, "device-01", 9);
+
+  STqOffsetVal dest = {};
+  ASSERT_EQ(0, tOffsetCopyEx(&dest, &source));
+  ASSERT_NE(source.primaryKey.pData, dest.primaryKey.pData);
+  EXPECT_EQ(9, dest.primaryKey.nData);
+  EXPECT_EQ(0, memcmp(source.primaryKey.pData, dest.primaryKey.pData, 9));
+
+  source.primaryKey.pData[0] = 'D';
+  EXPECT_EQ(0, memcmp("device-01", dest.primaryKey.pData, 9));
+
+  tOffsetDestroy(&source);
+  tOffsetDestroy(&dest);
+}
+
+TEST(tmqCommitCursorTest, offset_copy_rejects_incomplete_variable_key) {
+  STqOffsetVal source = {};
+  source.type = TMQ_OFFSET__SNAPSHOT_DATA;
+  source.primaryKey.type = TSDB_DATA_TYPE_VARCHAR;
+  source.primaryKey.nData = 4;
+  source.primaryKey.pData = nullptr;
+
+  STqOffsetVal dest = {};
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tOffsetCopyEx(&dest, &source));
+  EXPECT_EQ(nullptr, dest.primaryKey.pData);
+  EXPECT_EQ(0, dest.primaryKey.nData);
+}
+
+#ifdef BUILD_TEST_SEAM
+struct CursorCommitTestSendState {
+  std::vector<SMqCommitRequest*> sent;
+  SMqCommitRequest*              inFlight = nullptr;
+  int32_t                        failNext = 0;
+  bool                           overlap = false;
+};
+
+struct CursorCommitTestCallbackState {
+  std::vector<int32_t> codes;
+};
+
+CursorCommitTestSendState* gCursorCommitTestSendState = nullptr;
+
+int32_t CursorCommitTestSend(tmq_t* tmq, SMqCommitRequest* request) {
+  (void)tmq;
+  if (gCursorCommitTestSendState == nullptr || request == nullptr) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (gCursorCommitTestSendState->inFlight != nullptr) {
+    gCursorCommitTestSendState->overlap = true;
+  }
+  if (gCursorCommitTestSendState->failNext != 0) {
+    int32_t code = gCursorCommitTestSendState->failNext;
+    gCursorCommitTestSendState->failNext = 0;
+    return code;
+  }
+  gCursorCommitTestSendState->inFlight = request;
+  gCursorCommitTestSendState->sent.push_back(request);
+  return TSDB_CODE_SUCCESS;
+}
+
+void CursorCommitTestCallback(tmq_t* tmq, int32_t code, void* param) {
+  (void)tmq;
+  auto* state = static_cast<CursorCommitTestCallbackState*>(param);
+  if (state != nullptr) {
+    state->codes.push_back(code);
+  }
+}
+
+class TmqCursorCommitTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    savedRsetId = tmqMgmt.rsetId;
+    tmqMgmt.rsetId = taosOpenRef(100, [](void*) {});
+    ASSERT_GT(tmqMgmt.rsetId, 0);
+
+    tmq.consumerId = 0x1234;
+    tmq.epoch = 3;
+    tsc.acctId = 1;
+    tmq.pTscObj = &tsc;
+    tstrncpy(tmq.groupId, "group_a", sizeof(tmq.groupId));
+    tmq.status = TMQ_CONSUMER_STATUS__READY;
+    taosInitRWLatch(&tmq.lock);
+    tmq.clientTopics = taosArrayInit(2, sizeof(SMqClientTopic));
+    ASSERT_NE(nullptr, tmq.clientTopics);
+    tmq.refId = taosAddRef(tmqMgmt.rsetId, &tmq);
+    ASSERT_GT(tmq.refId, 0);
+
+    sendState.inFlight = nullptr;
+    sendState.sent.clear();
+    sendState.failNext = 0;
+    sendState.overlap = false;
+    gCursorCommitTestSendState = &sendState;
+    tmqSetCommitTestSendFn(CursorCommitTestSend);
+  }
+
+  void TearDown() override {
+    tmqSetCommitTestSendFn(nullptr);
+    gCursorCommitTestSendState = nullptr;
+    if (tmq.refId > 0) {
+      taosRemoveRef(tmqMgmt.rsetId, tmq.refId);
+      tmq.refId = 0;
+    }
+    taosArrayDestroyEx(tmq.clientTopics, freeClientTopic);
+    tmq.clientTopics = nullptr;
+    taosCloseRef(tmqMgmt.rsetId);
+    tmqMgmt.rsetId = savedRsetId;
+  }
+
+  SMqClientTopic* AddTopic(const char* name) {
+    SMqClientTopic topic = {};
+    tstrncpy(topic.topicName, name, sizeof(topic.topicName));
+    topic.vgs = taosArrayInit(2, sizeof(SMqClientVg));
+    EXPECT_NE(nullptr, topic.vgs);
+    SMqClientTopic* stored = static_cast<SMqClientTopic*>(
+        taosArrayPush(tmq.clientTopics, &topic));
+    EXPECT_NE(nullptr, stored);
+    return stored;
+  }
+
+  SMqClientVg* AddVg(SMqClientTopic* topic, int32_t vgId,
+                     int64_t committedVersion, int64_t endVersion) {
+    SMqClientVg vg = {};
+    vg.vgId = vgId;
+    tqOffsetResetToLog(&vg.offsetInfo.committedOffset, committedVersion);
+    tqOffsetResetToLog(&vg.offsetInfo.endOffset, endVersion);
+    return static_cast<SMqClientVg*>(taosArrayPush(topic->vgs, &vg));
+  }
+
+  void Complete(SMqCommitRequest* request, int32_t code) {
+    sendState.inFlight = nullptr;
+    tmqCommitTestComplete(request, code);
+  }
+
+  SMqClientTopic* topic = nullptr;
+  tmq_t           tmq = {};
+  STscObj         tsc = {};
+  int32_t         savedRsetId = -1;
+  CursorCommitTestSendState sendState;
+};
+
+TEST_F(TmqCursorCommitTest, cursorAsyncCompletesAcceptedRequestOnce) {
+  topic = AddTopic("1.topic_a");
+  ASSERT_NE(nullptr, topic);
+  ASSERT_NE(nullptr, AddVg(topic, 7, 0, 0));
+
+  SMqCommitCursor input = {};
+  input.consumerId = tmq.consumerId;
+  input.vgId = 7;
+  input.epoch = tmq.epoch;
+  tstrncpy(input.group, tmq.groupId, sizeof(input.group));
+  tstrncpy(input.topic, topic->topicName, sizeof(input.topic));
+  tqOffsetResetToLog(&input.offset, 4);
+
+  uint8_t* encoded = nullptr;
+  int32_t  encodedLen = 0;
+  ASSERT_EQ(0, tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+
+  CursorCommitTestCallbackState callbacks;
+  int32_t code = tmq_commit_cursor_async(
+      &tmq, encoded, encodedLen, CursorCommitTestCallback, &callbacks);
+  tmq_free_commit_cursor(encoded);
+  ASSERT_EQ(0, code);
+  ASSERT_EQ(1, sendState.sent.size());
+  SMqCommitRequest* req = sendState.sent[0];
+  Complete(req, 0);
+  EXPECT_EQ(std::vector<int32_t>({0}), callbacks.codes);
+}
+
+TEST_F(TmqCursorCommitTest, cursorBatchSendsSameVgroupRequestsWithoutWaiting) {
+  topic = AddTopic("1.topic_a");
+  ASSERT_NE(nullptr, topic);
+  SMqClientVg* vg = AddVg(topic, 7, 0, 0);
+  ASSERT_NE(nullptr, vg);
+
+  void* cursors[3] = {};
+  int32_t cursorLens[3] = {};
+  for (int32_t i = 0; i < 3; ++i) {
+    SMqCommitCursor input = {};
+    input.consumerId = tmq.consumerId;
+    input.vgId = 7;
+    input.epoch = tmq.epoch;
+    tstrncpy(input.group, tmq.groupId, sizeof(input.group));
+    tstrncpy(input.topic, topic->topicName, sizeof(input.topic));
+    tqOffsetResetToLog(&input.offset, 3 - i);
+    ASSERT_EQ(0, tmqEncodeCommitCursor(&input, (uint8_t**)&cursors[i],
+                                      &cursorLens[i]));
+  }
+
+  CursorCommitTestCallbackState callbacks;
+  ASSERT_EQ(0, tmq_commit_cursors_async(&tmq, cursors, cursorLens, 3,
+                                        CursorCommitTestCallback, &callbacks));
+  for (void* cursor : cursors) {
+    tmq_free_commit_cursor(cursor);
+  }
+  ASSERT_EQ(3, sendState.sent.size());
+  EXPECT_TRUE(sendState.overlap);
+  EXPECT_TRUE(callbacks.codes.empty());
+
+  Complete(sendState.sent[2], TSDB_CODE_SUCCESS);
+  Complete(sendState.sent[0], TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(callbacks.codes.empty());
+  Complete(sendState.sent[1], TSDB_CODE_SUCCESS);
+  EXPECT_EQ(std::vector<int32_t>({TSDB_CODE_SUCCESS}), callbacks.codes);
+}
+
+TEST_F(TmqCursorCommitTest, cursorBatchAggregatesErrorsInInputOrder) {
+  topic = AddTopic("1.topic_a");
+  ASSERT_NE(nullptr, topic);
+  ASSERT_NE(nullptr, AddVg(topic, 7, 0, 0));
+  ASSERT_NE(nullptr, AddVg(topic, 8, 0, 0));
+
+  void* cursors[2] = {};
+  int32_t cursorLens[2] = {};
+  const int32_t vgIds[2] = {7, 8};
+  for (int32_t i = 0; i < 2; ++i) {
+    SMqCommitCursor input = {};
+    input.consumerId = tmq.consumerId;
+    input.vgId = vgIds[i];
+    input.epoch = tmq.epoch;
+    tstrncpy(input.group, tmq.groupId, sizeof(input.group));
+    tstrncpy(input.topic, topic->topicName, sizeof(input.topic));
+    tqOffsetResetToLog(&input.offset, 10 + i);
+    ASSERT_EQ(0, tmqEncodeCommitCursor(&input, (uint8_t**)&cursors[i],
+                                      &cursorLens[i]));
+  }
+
+  CursorCommitTestCallbackState callbacks;
+  ASSERT_EQ(0, tmq_commit_cursors_async(&tmq, cursors, cursorLens, 2,
+                                        CursorCommitTestCallback, &callbacks));
+  for (void* cursor : cursors) {
+    tmq_free_commit_cursor(cursor);
+  }
+  ASSERT_EQ(2, sendState.sent.size());
+  SMqCommitRequest* first = sendState.sent[0];
+  SMqCommitRequest* second = sendState.sent[1];
+  Complete(second, TSDB_CODE_TMQ_INVALID_VGID);
+  EXPECT_TRUE(callbacks.codes.empty());
+  Complete(first, TSDB_CODE_TMQ_INVALID_TOPIC);
+  EXPECT_EQ(std::vector<int32_t>({TSDB_CODE_TMQ_INVALID_TOPIC}),
+            callbacks.codes);
+}
+
+TEST_F(TmqCursorCommitTest, cursorBatchRejectsAllInputsBeforeSending) {
+  topic = AddTopic("1.topic_a");
+  ASSERT_NE(nullptr, topic);
+  ASSERT_NE(nullptr, AddVg(topic, 7, 0, 0));
+
+  SMqCommitCursor input = {};
+  input.consumerId = tmq.consumerId;
+  input.vgId = 7;
+  input.epoch = tmq.epoch;
+  tstrncpy(input.group, tmq.groupId, sizeof(input.group));
+  tstrncpy(input.topic, topic->topicName, sizeof(input.topic));
+  tqOffsetResetToLog(&input.offset, 4);
+
+  void* cursors[2] = {};
+  int32_t cursorLens[2] = {};
+  ASSERT_EQ(0, tmqEncodeCommitCursor(&input, (uint8_t**)&cursors[0],
+                                    &cursorLens[0]));
+  cursors[1] = (void*)"invalid";
+  cursorLens[1] = 7;
+
+  CursorCommitTestCallbackState callbacks;
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID,
+            tmq_commit_cursors_async(&tmq, cursors, cursorLens, 2,
+                                     CursorCommitTestCallback, &callbacks));
+  tmq_free_commit_cursor(cursors[0]);
+  EXPECT_TRUE(callbacks.codes.empty());
+  EXPECT_TRUE(sendState.sent.empty());
+}
+
+TEST_F(TmqCursorCommitTest, cursorAsyncRejectsStaleSessionBeforeSending) {
+  topic = AddTopic("1.test_db.topic_a");
+  ASSERT_NE(nullptr, topic);
+  ASSERT_NE(nullptr, AddVg(topic, 7, 0, 0));
+
+  SMqCommitCursor input = {};
+  input.consumerId = tmq.consumerId + 1;
+  input.vgId = 7;
+  input.epoch = tmq.epoch;
+  tstrncpy(input.group, tmq.groupId, sizeof(input.group));
+  tstrncpy(input.topic, topic->topicName, sizeof(input.topic));
+  tqOffsetResetToLog(&input.offset, 4);
+
+  uint8_t* encoded = nullptr;
+  int32_t  encodedLen = 0;
+  ASSERT_EQ(0, tmqEncodeCommitCursor(&input, &encoded, &encodedLen));
+
+  CursorCommitTestCallbackState callbacks;
+  EXPECT_EQ(TSDB_CODE_TMQ_COMMIT_CURSOR_STALE,
+            tmq_commit_cursor_async(&tmq, encoded, encodedLen,
+                                   CursorCommitTestCallback, &callbacks));
+  tmq_free_commit_cursor(encoded);
+  EXPECT_TRUE(callbacks.codes.empty());
+  EXPECT_TRUE(sendState.sent.empty());
+}
+#endif
 
 TEST(testCase, supplemental_heartbeat_claim_Test) {
   tmq_t tmq = {0};

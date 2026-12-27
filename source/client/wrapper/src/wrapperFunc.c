@@ -744,6 +744,33 @@ void tmq_commit_async(tmq_t *tmq, const TAOS_RES *msg, tmq_commit_cb *cb, void *
   (*fp_tmq_commit_async)(tmq, msg, cb, param);
 }
 
+int32_t tmq_get_commit_cursor(tmq_t *tmq, const TAOS_RES *msg, void **cursor, int32_t *cursorLen) {
+  return (*fp_tmq_get_commit_cursor)(tmq, msg, cursor, cursorLen);
+}
+
+void tmq_free_commit_cursor(void *cursor) {
+  (*fp_tmq_free_commit_cursor)(cursor);
+}
+
+int32_t tmq_commit_cursor_sync(tmq_t *tmq, const void *cursor, int32_t cursorLen) {
+  return (*fp_tmq_commit_cursor_sync)(tmq, cursor, cursorLen);
+}
+
+int32_t tmq_commit_cursor_async(tmq_t *tmq, const void *cursor, int32_t cursorLen,
+                                tmq_commit_cb *cb, void *param) {
+  return (*fp_tmq_commit_cursor_async)(tmq, cursor, cursorLen, cb, param);
+}
+
+int32_t tmq_commit_cursors_sync(tmq_t *tmq, const void *const *cursors, const int32_t *cursorLens,
+                                int32_t cursorCount) {
+  return (*fp_tmq_commit_cursors_sync)(tmq, cursors, cursorLens, cursorCount);
+}
+
+int32_t tmq_commit_cursors_async(tmq_t *tmq, const void *const *cursors, const int32_t *cursorLens,
+                                 int32_t cursorCount, tmq_commit_cb *cb, void *param) {
+  return (*fp_tmq_commit_cursors_async)(tmq, cursors, cursorLens, cursorCount, cb, param);
+}
+
 int32_t tmq_commit_offset_sync(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset) {
   return (*fp_tmq_commit_offset_sync)(tmq, pTopicName, vgId, offset);
 }

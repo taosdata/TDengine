@@ -18354,10 +18354,63 @@ _exit:
   return code;
 }
 
+void tDestroyOffsetRows(SArray *pOffsetRows) {
+  if (pOffsetRows == NULL) {
+    return;
+  }
+  int32_t sz = taosArrayGetSize(pOffsetRows);
+  for (int32_t i = 0; i < sz; ++i) {
+    OffsetRows *pRows = taosArrayGet(pOffsetRows, i);
+    if (pRows != NULL) {
+      tOffsetDestroy(&pRows->offset);
+    }
+  }
+  taosArrayDestroy(pOffsetRows);
+}
+
+int32_t tCloneOffsetRows(const SArray *pOffsetRows, SArray **ppDst) {
+  if (ppDst == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppDst = NULL;
+  if (pOffsetRows == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t sz = taosArrayGetSize(pOffsetRows);
+  SArray *pDst = taosArrayInit(sz, sizeof(OffsetRows));
+  if (pDst == NULL) {
+    return terrno;
+  }
+  for (int32_t i = 0; i < sz; ++i) {
+    const OffsetRows *pRow = taosArrayGet(pOffsetRows, i);
+    OffsetRows       *pNew = taosArrayReserve(pDst, 1);
+    if (pNew == NULL) {
+      int32_t code = terrno;
+      tDestroyOffsetRows(pDst);
+      return code;
+    }
+    if (pRow != NULL) {
+      pNew->vgId = pRow->vgId;
+      pNew->rows = pRow->rows;
+      pNew->ever = pRow->ever;
+      int32_t code = tOffsetCopyEx(&pNew->offset, &pRow->offset);
+      if (code != TSDB_CODE_SUCCESS) {
+        tDestroyOffsetRows(pDst);
+        return code;
+      }
+    }
+  }
+  *ppDst = pDst;
+  return TSDB_CODE_SUCCESS;
+}
+
 void tDestroySMqHbReq(SMqHbReq *pReq) {
+  if (pReq == NULL || pReq->topics == NULL) {
+    return;
+  }
   for (int i = 0; i < taosArrayGetSize(pReq->topics); i++) {
     TopicOffsetRows *vgs = taosArrayGet(pReq->topics, i);
-    if (vgs) taosArrayDestroy(vgs->offsetRows);
+    if (vgs) tDestroyOffsetRows(vgs->offsetRows);
   }
   taosArrayDestroy(pReq->topics);
 }
@@ -25401,7 +25454,7 @@ _exit:
   return code;
 }
 
-int32_t tDecodeSTqOffsetVal(SDecoder *pDecoder, STqOffsetVal *pOffsetVal) {
+static int32_t tDecodeSTqOffsetValImpl(SDecoder *pDecoder, STqOffsetVal *pOffsetVal, bool requireOffsetVersion) {
   int32_t code = 0;
   int32_t lino;
 
@@ -25410,6 +25463,9 @@ int32_t tDecodeSTqOffsetVal(SDecoder *pDecoder, STqOffsetVal *pOffsetVal) {
   if (pOffsetVal->type > 0) {
     offsetVersion = (pOffsetVal->type >> 4);
     pOffsetVal->type = pOffsetVal->type & 0x0F;
+    if (requireOffsetVersion && offsetVersion < TQ_OFFSET_VERSION) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
   }
   if (pOffsetVal->type == TMQ_OFFSET__SNAPSHOT_DATA || pOffsetVal->type == TMQ_OFFSET__SNAPSHOT_META) {
     TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &pOffsetVal->uid));
@@ -25430,6 +25486,35 @@ int32_t tDecodeSTqOffsetVal(SDecoder *pDecoder, STqOffsetVal *pOffsetVal) {
   }
 _exit:
   return code;
+}
+
+int32_t tDecodeSTqOffsetVal(SDecoder *pDecoder, STqOffsetVal *pOffsetVal) {
+  return tDecodeSTqOffsetValImpl(pDecoder, pOffsetVal, false);
+}
+
+bool tTqOffsetPrimaryKeyTypeValid(int8_t type) {
+  switch (type) {
+    case TSDB_DATA_TYPE_NULL:
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+    case TSDB_DATA_TYPE_FLOAT:
+    case TSDB_DATA_TYPE_DOUBLE:
+    case TSDB_DATA_TYPE_TIMESTAMP:
+    case TSDB_DATA_TYPE_VARCHAR:
+    case TSDB_DATA_TYPE_VARBINARY:
+    case TSDB_DATA_TYPE_NCHAR:
+    case TSDB_DATA_TYPE_GEOMETRY:
+      return true;
+    default:
+      return false;
+  }
 }
 
 void tFormatOffset(char *buf, int32_t maxLen, const STqOffsetVal *pVal) {
@@ -25475,16 +25560,39 @@ bool tOffsetEqual(const STqOffsetVal *pLeft, const STqOffsetVal *pRight) {
   return false;
 }
 
-void tOffsetCopy(STqOffsetVal *pLeft, const STqOffsetVal *pRight) {
+int32_t tOffsetCopyEx(STqOffsetVal *pLeft, const STqOffsetVal *pRight) {
+  if (pLeft == NULL || pRight == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   tOffsetDestroy(pLeft);
   *pLeft = *pRight;
   if (IS_VAR_DATA_TYPE(pRight->primaryKey.type)) {
-    pLeft->primaryKey.pData = taosMemoryMalloc(pRight->primaryKey.nData);
-    if (pLeft->primaryKey.pData == NULL) {
-      uError("failed to allocate memory for offset");
-      return;
+    if (pRight->primaryKey.nData < 0 ||
+        (pRight->primaryKey.nData > 0 && pRight->primaryKey.pData == NULL)) {
+      (void)memset(pLeft, 0, sizeof(*pLeft));
+      return TSDB_CODE_INVALID_PARA;
     }
-    (void)memcpy(pLeft->primaryKey.pData, pRight->primaryKey.pData, pRight->primaryKey.nData);
+    if (pRight->primaryKey.nData > 0) {
+      pLeft->primaryKey.pData =
+          taosMemoryMalloc(pRight->primaryKey.nData);
+      if (pLeft->primaryKey.pData == NULL) {
+        uError("failed to allocate memory for offset");
+        (void)memset(pLeft, 0, sizeof(*pLeft));
+        return terrno;
+      }
+      (void)memcpy(pLeft->primaryKey.pData, pRight->primaryKey.pData,
+                   pRight->primaryKey.nData);
+    } else {
+      pLeft->primaryKey.pData = NULL;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+void tOffsetCopy(STqOffsetVal *pLeft, const STqOffsetVal *pRight) {
+  int32_t code = tOffsetCopyEx(pLeft, pRight);
+  if (code != TSDB_CODE_SUCCESS) {
+    uError("failed to copy offset, code:%s", tstrerror(code));
   }
 }
 
@@ -25525,6 +25633,45 @@ int32_t tDecodeMqVgOffset(SDecoder *pDecoder, SMqVgOffset *pOffset) {
   TAOS_CHECK_RETURN(tDecodeSTqOffset(pDecoder, &pOffset->offset));
   TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pOffset->consumerId));
   return 0;
+}
+
+int32_t tEncodeSMqCommitCursorReq(SEncoder *pEncoder,
+                                 const SMqCommitCursorReq *pReq) {
+  if (pEncoder == NULL || pReq == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pReq->version));
+  TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pReq->consumerId));
+  TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pReq->vgId));
+  TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pReq->epoch));
+  TAOS_CHECK_RETURN(tEncodeCStr(pEncoder, pReq->group));
+  TAOS_CHECK_RETURN(tEncodeCStr(pEncoder, pReq->topic));
+  TAOS_CHECK_RETURN(tEncodeCStr(pEncoder, pReq->subKey));
+  TAOS_CHECK_RETURN(tEncodeSTqOffsetVal(pEncoder, &pReq->offset));
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tDecodeSMqCommitCursorReq(SDecoder *pDecoder,
+                                 SMqCommitCursorReq *pReq) {
+  if (pDecoder == NULL || pReq == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pReq->version));
+  TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pReq->consumerId));
+  TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pReq->vgId));
+  TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pReq->epoch));
+  TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pReq->group));
+  TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pReq->topic));
+  TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pReq->subKey));
+  TAOS_CHECK_RETURN(tDecodeSTqOffsetValImpl(pDecoder, &pReq->offset, true));
+  return TSDB_CODE_SUCCESS;
+}
+
+void tDeleteSMqCommitCursorReq(SMqCommitCursorReq *pReq) {
+  if (pReq == NULL) {
+    return;
+  }
+  tOffsetDestroy(&pReq->offset);
 }
 
 int32_t tEncodeSMqRebVgReq(SEncoder *pCoder, const SMqRebVgReq *pReq) {

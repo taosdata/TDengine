@@ -8117,7 +8117,9 @@ static FORCE_INLINE void tqOffsetResetToLog(STqOffsetVal* pOffsetVal, int64_t ve
 int32_t tEncodeSTqOffsetVal(SEncoder* pEncoder, const STqOffsetVal* pOffsetVal);
 int32_t tDecodeSTqOffsetVal(SDecoder* pDecoder, STqOffsetVal* pOffsetVal);
 void    tFormatOffset(char* buf, int32_t maxLen, const STqOffsetVal* pVal);
+bool    tTqOffsetPrimaryKeyTypeValid(int8_t type);
 bool    tOffsetEqual(const STqOffsetVal* pLeft, const STqOffsetVal* pRight);
+int32_t tOffsetCopyEx(STqOffsetVal* pLeft, const STqOffsetVal* pRight);
 void    tOffsetCopy(STqOffsetVal* pLeft, const STqOffsetVal* pRight);
 void    tOffsetDestroy(void* pVal);
 
@@ -8137,6 +8139,27 @@ typedef struct SMqVgOffset {
 
 int32_t tEncodeMqVgOffset(SEncoder* pEncoder, const SMqVgOffset* pOffset);
 int32_t tDecodeMqVgOffset(SDecoder* pDecoder, SMqVgOffset* pOffset);
+
+typedef struct {
+  int32_t      version;
+  int64_t      consumerId;
+  int32_t      vgId;
+  int32_t      epoch;
+  char         group[TSDB_CGROUP_LEN];
+  char         topic[TSDB_TOPIC_FNAME_LEN];
+  char         subKey[TSDB_SUBSCRIBE_KEY_LEN];
+  STqOffsetVal offset;
+} SMqCommitCursorReq;
+
+typedef struct {
+  int8_t reserved;
+} SMqCommitCursorRsp;
+
+int32_t tEncodeSMqCommitCursorReq(SEncoder* pEncoder,
+                                 const SMqCommitCursorReq* pReq);
+int32_t tDecodeSMqCommitCursorReq(SDecoder* pDecoder,
+                                 SMqCommitCursorReq* pReq);
+void    tDeleteSMqCommitCursorReq(SMqCommitCursorReq* pReq);
 
 typedef struct {
   char    name[TSDB_TABLE_FNAME_LEN];
@@ -8857,6 +8880,8 @@ int32_t tDeserializeSMqAskEpReq(void* buf, int32_t bufLen, SMqAskEpReq* pReq);
 int32_t tSerializeSMqHbReq(void* buf, int32_t bufLen, SMqHbReq* pReq);
 int32_t tDeserializeSMqHbReq(void* buf, int32_t bufLen, SMqHbReq* pReq);
 void    tDestroySMqHbReq(SMqHbReq* pReq);
+void    tDestroyOffsetRows(SArray* pOffsetRows);
+int32_t tCloneOffsetRows(const SArray* pOffsetRows, SArray** ppDst);
 
 int32_t tSerializeSMqHbRsp(void* buf, int32_t bufLen, SMqHbRsp* pRsp);
 int32_t tDeserializeSMqHbRsp(void* buf, int32_t bufLen, SMqHbRsp* pRsp);
