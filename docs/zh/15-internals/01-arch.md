@@ -303,16 +303,16 @@ TDengine 采纳了一种独特的时间驱动缓存管理策略，亦称为写�
 
 ### last/last_row 缓存
 
-在时序数据场景中，查询表的最后一条记录（last_row）或最后一条非 NULL 记录（last）是常见需求。当前版本不再使用内存 LRU 或 RocksDB，而是为每个 vnode 维护追加式文件 `<vnode>/tsdb/last/last.db`：
+在时序数据场景中，查询表的最后一条记录（last_row）或最后一条非 NULL 记录（last）是常见需求。当前版本不再使用内存 LRU 或旧的 last cache 引擎，而是为每个 vnode 持久化保存最近数据：
 
-- 每次 commit 把发生变化的子表最近一行、每列最近非 NULL 值追加到文件，不依赖 `CACHEMODEL`；
-- 文件尾部维护开放寻址内存索引，读路径通过 mmap 直接定位并反序列化记录；
-- 查询时合并 memtable 与 `last.db` 的结果，未落盘的内存数据优先；
-- 文件头带 complete 标记。complete=1 时未命中 key 直接返回空结果；complete=0（旧版本升级或重建未完成）时，未命中 key 从原始数据计算后返回，且不写回文件。
+- 每次 commit 把发生变化的子表最近一行、每列最近非 NULL 值写入读缓存，不依赖 `CACHEMODEL`；
+- 读缓存维护内存索引，查询时定位并反序列化对应记录；
+- 当 `CACHEMODEL` 不为 `none` 时，查询合并 memtable 与读缓存的结果，未落盘的内存数据优先；默认 `none` 时扫描原始数据；
+- 读缓存带完整标记。完整时未命中 key 直接返回空结果；不完整时（旧版本升级或重建未完成），未命中 key 从原始数据计算后返回，且不写回读缓存。
 
-`CACHEMODEL`、`CACHESIZE`、`CACHESHARDBITS` 仅为兼容保留，不再控制缓存行为；`sLastCache*` 参数不再生效。
+`CACHEMODEL` 控制查询是否走读缓存，默认 `none`。`CACHESIZE`、`CACHESHARDBITS` 仅为兼容保留，不再控制读缓存的维护；`sLastCache*` 参数不再生效。
 
-旧版本升级后可以用 `REBUILD DATABASE db LAST CACHE` 生成完整文件：存在旧 RocksDB 缓存时优先只读迁移并用原始数据补齐，否则直接从原始数据计算；`SHOW REBUILDS` / `SHOW REBUILD` 查看进度，`KILL REBUILD` 取消。详细说明见 [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md) 与 [数据缓存](./07-cache.md)。
+旧版本升级后可以用 `REBUILD DATABASE db LAST CACHE` 重建完整读缓存：若存在旧版本读缓存会先迁移，缺失部分从原始数据补齐；否则直接从原始数据计算。`SHOW REBUILDS` / `SHOW REBUILD` 查看进度，`KILL REBUILD` 取消。详细说明见 [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md) 与 [数据缓存](./07-cache.md)。
 
 ### 持久化存储
 

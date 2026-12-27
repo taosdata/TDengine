@@ -1,17 +1,17 @@
 ---
 sidebar_label: 读缓存
 title: 读缓存
-description: 通过每个 vnode 的 last.db 持久化子表最近数据，加速 LAST / LAST_ROW 查询
+description: 通过读缓存持久化子表最近数据，加速 LAST / LAST_ROW 查询
 toc_max_heading_level: 4
 ---
 
-读缓存把每个子表的最近数据持久化到 vnode 本地的 `last.db` 文件，让 `LAST` / `LAST_ROW` 查询直接读取最近值，无需扫描磁盘上的历史数据。
+读缓存保存每个子表的最近数据，让 `LAST` / `LAST_ROW` 查询直接读取最近值，无需扫描磁盘上的历史数据。自 `v3.4.5` 起，读缓存会持久化保存，重启后无需重新预热。
 
 适用场景包括：监控看板取设备最新读数、按表取最新状态等。若还需了解写缓存、元数据缓存或 WAL 相关缓存，参见 [数据缓存](../../15-internals/07-cache.md)。
 
 ## LAST 与 LAST_ROW
 
-读缓存主要配合以下两个函数使用，二者语义不同：
+读缓存主要配合以下两个函数使用，二者语义不同，配置时需对应选择：
 
 | 函数 | 语义 | 完整说明 |
 | --- | --- | --- |
@@ -36,24 +36,66 @@ SELECT LAST_ROW(current), LAST_ROW(phase) FROM power.d001;
 
 ## 读缓存如何工作
 
-- 每个 vnode 在 `<vnode>/tsdb/last/last.db` 维护一份追加式文件，保存每张子表的最近一行和每列最近的非 NULL 值。
-- 无论 `CACHEMODEL` 如何设置，每次 commit 都会更新该文件，也不需要额外的导入过程。
-- 查询 `LAST` / `LAST_ROW` 时，vnode 合并 memtable 与 `last.db` 的结果，内存中尚未落盘的数据优先；读路径不受 `CACHEMODEL` 影响。
-- `last.db` 完整时，未命中的 key 直接返回空结果，不再回退到原始数据。
-- `last.db` 缺失或不完整时（旧版本升级、重建未完成），未命中的 key 从原始数据计算后返回，结果不会写回 `last.db`。
+- 每个 `vnode` 持久化保存每张子表的最近一行和每列最近的非 `NULL` 值。
+- 无论 `CACHEMODEL` 如何设置，每次 commit 都会更新读缓存，也不需要额外的导入过程。
+- 当 `CACHEMODEL` 为 `last_row`、`last_value` 或 `both` 时，符合条件的 `LAST` / `LAST_ROW` 查询会合并 memtable 与读缓存的结果，内存中尚未落盘的数据优先。默认值 `none` 下，查询扫描原始数据。
+- 读缓存完整时，未命中的 key 直接返回空结果，不再回退到原始数据。
+- 读缓存缺失或不完整时（旧版本升级、重建未完成），未命中的 key 从原始数据计算后返回，结果不会写回读缓存。
 
-### CACHEMODEL 与 CACHESIZE
+## 配置读缓存
 
-`CACHEMODEL`、`CACHESIZE`、`CACHESHARDBITS` 仍可在 `CREATE DATABASE` / `ALTER DATABASE` 中指定，以兼容已有脚本和配置，但不再控制内存 LRU、RocksDB 引擎或 `last.db` 的读写行为。`sLastCache*` 系列 dnode 参数已废弃，配置后不会生效。
+读缓存由数据库参数 `CACHEMODEL` 控制，可在 `CREATE DATABASE` 时指定，也可用 `ALTER DATABASE` 修改。默认值为 `none`，此时 `LAST` / `LAST_ROW` 扫描原始数据。
 
-`SHOW CREATE DATABASE` 仍会显示这些参数的原值；`SHOW VGROUPS` 中的 `cacheload` 不再代表内存缓存占用。系统表 [`INS_LAST_CACHE_STATS`](../09-system-info/01-meta.md#ins_last_cache_stats) 保留，但旧 RocksDB 统计字段固定为 0。
+### CACHEMODEL
 
-### 升级后生成 last.db
+| 取值 | 含义 | 主要加速 |
+| --- | --- | --- |
+| `none` | 不使用读缓存（默认） | — |
+| `last_row` | 缓存每个子表的最近一行 | `LAST_ROW` |
+| `last_value` | 缓存每个子表每列的最近非 NULL 值 | 无 `WHERE`、`ORDER BY`、`GROUP BY`、`INTERVAL` 等修饰时的 `LAST` |
+| `both` | 同时缓存最近行与每列最近非 NULL 值 | `LAST_ROW` 与上述条件下的 `LAST` |
 
-旧版本写入的数据没有对应的 `last.db`。升级后第一次查询会通过原始数据回退得到正确结果，但延迟高于完整缓存。可以在数据库级执行重建，为全部 vnode 生成完整文件：
+:::note
+
+- 带过滤、排序、分组或窗口的 `LAST` 往往无法充分利用 `last_value` 缓存。
+- 读缓存会在写入路径维护。`CACHEMODEL` 控制查询是否走缓存；高吞吐场景可按查询需要选择 `last_row` 或 `last_value`，参见 [高吞吐写入](../../10-developer-guide/05-high-throughput.md)。
+
+:::
+
+### CACHESIZE 与 CACHESHARDBITS
+
+`CACHEMODEL` 控制查询是否使用读缓存，默认 `none`。`CACHESIZE`、`CACHESHARDBITS` 仍可在 `CREATE DATABASE` / `ALTER DATABASE` 中指定，以兼容已有脚本和配置，但不再控制内存 LRU、RocksDB 引擎或读缓存的维护行为。`sLastCache*` 系列 dnode 参数已废弃，配置后不会生效。
+
+`SHOW CREATE DATABASE` 仍会显示这些参数的原值。`SHOW VGROUPS` 中的 `cacheload` 为兼容保留字段，当前版本固定为 0。系统表 [`INS_LAST_CACHE_STATS`](../09-system-info/01-meta.md#ins_last_cache_stats) 保留，但旧统计字段固定为 0。
+
+参数取值与其他数据库选项的完整说明见 [CACHEMODEL](../02-ddl/01-database.md#cachemodel)、[CACHESIZE](../02-ddl/01-database.md#cachesize)。
+
+### 创建与修改示例
 
 ```sql
--- 有旧 RocksDB 缓存则优先迁移，缺失部分回退原始数据；否则直接从原始数据生成
+-- 创建时启用：同时缓存最近行与每列最近非 NULL 值
+CREATE DATABASE power
+  CACHEMODEL 'both';
+
+-- 已有数据库上启用
+ALTER DATABASE power CACHEMODEL 'both';
+```
+
+启用后确认参数已生效：
+
+```sql
+taos> SHOW CREATE DATABASE power \G;
+*************************** 1.row ***************************
+       Database: power
+Create Database: CREATE DATABASE `power` BUFFER 256 CACHEMODEL 'both' ...
+Query OK, 1 row(s) in set
+```
+
+### 升级后重建读缓存
+
+旧版本写入的历史数据不会自动进入当前版本的读缓存。升级后查询仍会回退到原始数据并返回正确结果，但延迟高于完整缓存。可以在数据库级执行重建：
+
+```sql
 REBUILD DATABASE power LAST CACHE;
 ```
 
@@ -65,13 +107,11 @@ SHOW REBUILD 1;
 KILL REBUILD 1;
 ```
 
-重建期间新的写入仍会追加到原 `last.db`，完成后会把增量合并进新文件。取消或失败会删除临时文件，原 `last.db` 保持不变；取消不支持断点续传，重新执行会从头开始。旧版本目录中的 `cache.rdb` 只会被只读迁移，不会被修改或删除。
-
-更多字段说明见 [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds) 与系统表 [`INS_LAST_CACHE_BUILDS`](../09-system-info/01-meta.md#ins_last_cache_builds)、[`INS_LAST_CACHE_BUILD_DETAILS`](../09-system-info/01-meta.md#ins_last_cache_build_details)。
+重建期间新的写入仍会更新读缓存。取消或失败不会破坏已有缓存；取消后重新执行会从头开始。更多字段说明见 [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds) 与系统表 [`INS_LAST_CACHE_BUILDS`](../09-system-info/01-meta.md#ins_last_cache_builds)、[`INS_LAST_CACHE_BUILD_DETAILS`](../09-system-info/01-meta.md#ins_last_cache_build_details)。
 
 ## 实践示例
 
-以下用智能电表数据演示升级后生成 `last.db` 并验证查询结果。
+以下用智能电表数据对比开启读缓存前后的 `LAST` / `LAST_ROW` 时延。
 
 ### 准备测试数据
 
@@ -86,21 +126,9 @@ taosBenchmark -d power -Q \
   -y
 ```
 
-### 生成 last.db
+默认 `CACHEMODEL` 为 `none`。
 
-```sql
-taos> REBUILD DATABASE power LAST CACHE;
-Query OK, 0 row(s) affected
-
-taos> SHOW REBUILDS;
-     job_id      |  db_name  |  source  |  status   | progress | ...
-==========================================================================
-           1     | power     | auto     | running   |       35 | ...
-```
-
-任务完成后记录自动从内存中删除，`SHOW REBUILDS` 与 `SHOW REBUILD 1` 不再返回该任务；可检查各 vnode `last.db` 的 complete 标记或直接执行 `last()` / `last_row()` 查询确认结果。
-
-### 查询最近值
+### 未启用读缓存时查询
 
 ```sql
 taos> SELECT LAST(ts, current) FROM power.meters;
@@ -115,6 +143,33 @@ taos> SELECT LAST_ROW(ts, current) FROM power.meters;
  2020-09-15 00:13:10.000 |            1.1294620 |
 Query OK, 1 row(s) in set
 ```
+
+### 启用读缓存
+
+```sql
+taos> ALTER DATABASE power CACHEMODEL 'both';
+Query OK, 0 row(s) affected
+```
+
+若数据来自旧版本升级，可先执行 `REBUILD DATABASE power LAST CACHE`，待重建完成后再比较时延。
+
+### 启用后再次查询
+
+```sql
+taos> SELECT LAST(ts, current) FROM power.meters;
+        last(ts)         |    last(current)     |
+=================================================
+ 2020-09-15 00:13:10.000 |            1.1294620 |
+Query OK, 1 row(s) in set
+
+taos> SELECT LAST_ROW(ts, current) FROM power.meters;
+      last_row(ts)       |  last_row(current)   |
+=================================================
+ 2020-09-15 00:13:10.000 |            1.1294620 |
+Query OK, 1 row(s) in set
+```
+
+实际效果与数据规模、硬件配置和并发负载有关。
 
 ### 实时设备状态查询
 
@@ -142,7 +197,8 @@ PARTITION BY tbname;
 ## 相关文档
 
 - [LAST](./03-function.md#last) / [LAST_ROW](./03-function.md#last_row)：函数语义
+- [CACHEMODEL](../02-ddl/01-database.md#cachemodel)：参数说明
 - [REBUILD DATABASE](../02-ddl/01-database.md#重建-last-缓存)：重建命令与参数
 - [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds)：重建任务进度
-- [数据缓存](../../15-internals/07-cache.md)：写缓存、last.db 与 WAL 等其他缓存类型
-- [高吞吐写入](../../10-developer-guide/05-high-throughput.md)：写入路径与性能调优
+- [数据缓存](../../15-internals/07-cache.md)：写缓存、元数据缓存与 WAL 等其他缓存类型
+- [高吞吐写入](../../10-developer-guide/05-high-throughput.md)：读缓存对写入的影响与调优

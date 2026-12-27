@@ -294,16 +294,16 @@ Additionally, considering the characteristics of IoT data, users are usually mos
 
 ### last/last_row Cache
 
-Time-series applications frequently query the latest row (`last_row`) or the latest non-NULL value (`last`) of a table. The current version no longer uses an in-memory LRU or RocksDB. Instead, each vnode maintains an append-only file at `<vnode>/tsdb/last/last.db`:
+Time-series applications frequently query the latest row (`last_row`) or the latest non-NULL value (`last`) of a table. The current version no longer uses an in-memory LRU or the previous last-cache engine. Instead, each vnode persists recent data:
 
-- Every commit appends the changed latest row of each subtable and the latest non-NULL value of each column, regardless of `CACHEMODEL`.
-- An in-memory open-addressing index maps keys to file offsets, and the read path locates and deserializes records through mmap.
-- Queries merge memtable and `last.db` results, with unflushed in-memory data taking precedence.
-- The file header carries a complete flag. When it is set, missing keys return an empty result. When it is not set (after an upgrade or before a rebuild finishes), missing keys are computed from raw data and returned without being written back.
+- Every commit writes the latest row of each changed subtable and the latest non-NULL value of each column into the read cache, independently of `CACHEMODEL`.
+- The read cache maintains an in-memory index and locates and deserializes the corresponding records at query time.
+- When `CACHEMODEL` is not `none`, queries merge memtable data with the read cache, and unflushed in-memory data takes precedence. The default `none` scans raw data.
+- The read cache carries a complete flag. When the cache is complete, a missing key returns an empty result. When it is incomplete (after an upgrade from an older version, or while a rebuild is unfinished), a missing key is computed from raw data and is not written back to the read cache.
 
-`CACHEMODEL`, `CACHESIZE`, and `CACHESHARDBITS` are retained only for compatibility and no longer control cache behavior. The `sLastCache*` parameters no longer take effect.
+`CACHEMODEL` controls whether queries use the read cache. The default is `none`. `CACHESIZE` and `CACHESHARDBITS` are retained only for compatibility and no longer control read-cache maintenance. The `sLastCache*` parameters no longer take effect.
 
-After upgrading from an older version, run `REBUILD DATABASE db LAST CACHE` to generate a complete file: a legacy RocksDB cache is migrated read-only first with raw-data fill, otherwise raw data is used; use `SHOW REBUILDS` / `SHOW REBUILD` to monitor progress and `KILL REBUILD` to cancel. For details, see [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md) and [Data Caching](./07-cache.md).
+After upgrading from an older version, run `REBUILD DATABASE db LAST CACHE` to rebuild a complete read cache: an older read cache is migrated first if present, and missing entries are filled from raw data; otherwise recent values are computed from raw data. Use `SHOW REBUILDS` / `SHOW REBUILD` to monitor progress and `KILL REBUILD` to cancel. For details, see [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md) and [Data Caching](./07-cache.md).
 
 ### Persistent Storage
 

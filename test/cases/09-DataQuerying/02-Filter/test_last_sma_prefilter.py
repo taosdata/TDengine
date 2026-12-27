@@ -791,10 +791,8 @@ class TestLastSmaPrefilter:
     def do_last_scan_all_null_group(self):
         db = "last_scan_all_null_group"
         tdSql.execute(f"drop database if exists {db}")
-        # cachemodel 'none' answers LAST from last.db; 'last_row' does not cache
-        # LAST, so the unfiltered grouped query still scans the raw data blocks.
         tdSql.execute(
-            f"create database {db} cachemodel 'last_row' keep 36500 "
+            f"create database {db} cachemodel 'none' keep 36500 "
             "vgroups 1 stt_trigger 1 minrows 100 maxrows 256"
         )
         try:

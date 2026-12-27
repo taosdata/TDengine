@@ -14,7 +14,7 @@ toc_max_heading_level: 4
 | 类型 | 作用 | 关键参数 | 适用场景 | 详见 |
 | --- | --- | --- | --- | --- |
 | 写缓存 | 最新写入优先保存在缓存中，达到临界值后最早数据批量落盘 | `BUFFER`、`VGROUPS` | 近期数据读写、写入吞吐 | 下文、[BUFFER](../05-tdengine-sql/02-ddl/01-database.md#buffer) |
-| 读缓存 | 持久化子表最近数据，加速当前值查询 | `last.db`（自动维护） | `LAST`、`LAST_ROW` | [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)、下文 |
+| 读缓存 | 缓存子表最近数据，加速当前值查询 | `CACHEMODEL` | `LAST`、`LAST_ROW` | [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)、下文 |
 | 元数据缓存 | 缓存 vnode 曾经获取过的元数据 | `PAGES`、`PAGESIZE` | 元数据相关访问 | 下文、[PAGES](../05-tdengine-sql/02-ddl/01-database.md#pages) |
 | 文件系统缓存 | WAL 顺序追加写入时依赖文件系统缓存；`fsync` 控制何时强制落盘 | `WAL_LEVEL`、`WAL_FSYNC_PERIOD` | 写入性能与可靠性权衡 | 下文、[WAL_LEVEL](../05-tdengine-sql/02-ddl/01-database.md#wal_level) |
 
@@ -43,23 +43,27 @@ CREATE DATABASE POWER
 
 ## 读缓存
 
-TDengine 的读缓存用于加速 `LAST` 与 `LAST_ROW` 查询。当前版本不再使用内存 LRU 和 RocksDB，而是由每个 vnode 的持久化文件 `last.db` 承担：
+TDengine 的读缓存机制专为高频实时查询场景设计，尤其适用于物联网和工业互联网等需要实时掌握设备状态的业务场景。在这些场景中，用户往往最关心最新的数据，如设备的当前读数或状态。
 
-- 无论 `CACHEMODEL` 如何设置，commit 时都会把子表最近一行和每列最近的非 NULL 值追加到 `<vnode>/tsdb/last/last.db`；
-- 查询时合并 memtable 与 `last.db` 的结果，重启后无需预热即可直接使用；
-- `last.db` 完整时，未命中的 key 不会回退到原始数据；
-- `last.db` 缺失或不完整时（旧版本升级、重建未完成），未命中的 key 从原始数据计算并返回，结果不写入 `last.db`。
+通过设置 `CACHEMODEL` 参数，用户可以选择缓存最新一行数据、每列最近的非 NULL 值，或同时缓存行和列的数据。自 `v3.4.5` 起，读缓存会持久化保存，重启后无需重新预热。
 
-`CACHEMODEL`、`CACHESIZE`、`CACHESHARDBITS` 仍可解析以保持兼容，但不再控制内存缓存、查询读路径或持久化行为；`sLastCache*` 系列参数已废弃，不再生效。系统表 [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) 仍保留，但其中的旧 RocksDB 统计字段固定为 0。
+| `CACHEMODEL` | 缓存内容 | 主要加速 |
+| --- | --- | --- |
+| `none` | 不使用读缓存（默认） | — |
+| `last_row` | 子表最近一行 | `LAST_ROW` |
+| `last_value` | 子表每列最近的非 NULL 值 | 无 `WHERE`、`ORDER BY`、`GROUP BY`、`INTERVAL` 等特殊影响时的 `LAST` |
+| `both` | 同时缓存最近行与最近列值 | `LAST_ROW` 与上述条件下的 `LAST` |
 
-关于读缓存的配置步骤与效果验证，请看 [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)；`LAST` / `LAST_ROW` 函数语义见 [LAST](../05-tdengine-sql/04-data-query/03-function.md#last)、[LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row)；文件格式与实现见 [整体架构：last/last_row 缓存](./01-arch.md#lastlast_row-缓存)。
+`CACHESIZE`、`CACHESHARDBITS` 仍可解析以保持兼容，但不再分配读缓存内存；`sLastCache*` 系列参数已废弃，不再生效。系统表 [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) 仍保留，但其中的旧统计字段固定为 0。
 
-### 升级后生成 last.db
+关于读缓存的配置步骤与效果验证，请看 [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)；`LAST` / `LAST_ROW` 函数语义见 [LAST](../05-tdengine-sql/04-data-query/03-function.md#last)、[LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row)；实现说明见 [整体架构：last/last_row 缓存](./01-arch.md#lastlast_row-缓存)。
 
-旧版本升级后，历史数据没有对应的 `last.db`，查询会通过原始数据回退得到正确结果，但延迟高于完整缓存。可以在数据库级执行重建生成完整文件：
+### 升级后重建读缓存
+
+旧版本升级后，历史数据不会自动进入当前读缓存，查询会通过原始数据回退得到正确结果，但延迟高于完整缓存。可以在数据库级执行重建：
 
 ```sql
-REBUILD DATABASE power LAST CACHE; -- 有旧 RocksDB 则优先迁移，否则从原始数据生成
+REBUILD DATABASE power LAST CACHE;
 ```
 
 重建任务支持进度查询与取消：
@@ -70,7 +74,7 @@ SHOW REBUILD 1;
 KILL REBUILD 1;
 ```
 
-重建在 vnode 侧写入临时文件，完成前不替换正式 `last.db`，取消或失败会删除临时文件并保留原文件。任务进度可通过 `SHOW REBUILD` 或系统表 [`INS_LAST_CACHE_BUILDS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_builds)、[`INS_LAST_CACHE_BUILD_DETAILS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_build_details) 查看。旧版本目录中的 `cache.rdb` 只会被只读迁移，不会修改或删除。
+取消或失败不会破坏已有读缓存。任务进度可通过 `SHOW REBUILD` 或系统表 [`INS_LAST_CACHE_BUILDS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_builds)、[`INS_LAST_CACHE_BUILD_DETAILS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_build_details) 查看。
 
 ## 元数据缓存
 

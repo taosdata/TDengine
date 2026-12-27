@@ -85,17 +85,22 @@ The page size of a VNODE's metadata storage engine, in KB, default is 4 KB. Rang
 
 #### CACHEMODEL
 
-A compatibility parameter retained from earlier versions. It still accepts `none`, `last_row`, `last_value`, and `both`, but no longer controls an in-memory cache or how `last.db` is maintained.
+Indicates whether the read cache is used to accelerate queries of recent subtable data.
 
-In the current version, every `vnode` appends the latest row of each subtable and the latest non-NULL value of each column to `<vnode>/tsdb/last/last.db` on commit, regardless of `CACHEMODEL`, to accelerate `LAST` / `LAST_ROW` queries. See [Read Cache](../04-data-query/09-cache-query.md).
+- `none`: Do not use the read cache. This is the default.
+- `last_row`: Cache the latest row of each subtable. This improves the performance of the `LAST_ROW` function.
+- `last_value`: Cache the latest non-`NULL` value of each column. This improves the performance of the `LAST` function when it is not affected by `WHERE`, `ORDER BY`, `GROUP BY`, or `INTERVAL`.
+- `both`: Cache both the latest row and the latest values.
+
+Starting with `v3.4.5`, the read cache is persisted and does not need to be warmed up after a restart. See [Read Cache](../04-data-query/09-cache-query.md).
 
 #### CACHESIZE
 
-A compatibility parameter retained from earlier versions. Default is 1, range is [1, 65536], in MB. It no longer allocates an in-memory LRU cache or a RocksDB block cache.
+A compatibility parameter retained from earlier versions. Default is 1, range is [1, 65536], in MB. It no longer allocates an in-memory LRU cache or RocksDB block cache.
 
 #### CACHESHARDBITS
 
-A compatibility parameter retained from earlier versions. Default is -1, range is [-1, 19]. It no longer affects `last.db` or query behavior, and modifying it does not invalidate existing cached data.
+A compatibility parameter retained from earlier versions. Default is -1, range is [-1, 19]. It no longer affects the read cache or query behavior.
 
 #### COMP
 
@@ -358,7 +363,7 @@ ALTER DATABASE db_name REPLICA 3 PARALLEL 2;
 ALTER DATABASE db_name CACHESHARDBITS value;
 ```
 
-`value` range is [-1, 19]. The parameter is retained only for compatibility and no longer affects `last.db` or query behavior.
+`value` range is [-1, 19]. The parameter is retained only for compatibility and no longer affects the read cache or query behavior.
 
 ### Modify CACHESIZE
 
@@ -366,7 +371,7 @@ ALTER DATABASE db_name CACHESHARDBITS value;
 ALTER DATABASE db_name CACHESIZE value;
 ```
 
-`value` range is [1, 65536], in MB. The parameter is retained only for compatibility and no longer allocates an in-memory cache. `last.db` maintenance and queries are not affected.
+`value` range is [1, 65536], in MB. The parameter is retained only for compatibility and no longer allocates an in-memory LRU cache or RocksDB block cache.
 
 :::note
 Other parameters are not supported for modification in version 3.0.0.0
@@ -407,9 +412,9 @@ Lists the configuration parameters of the specified database, displaying one par
 REBUILD DATABASE db_name LAST CACHE;
 ```
 
-Generates a complete `last.db` for every vnode in the database, typically after upgrading from an older version. If the legacy `cache.rdb` exists, it is migrated read-only first and missing entries are filled from raw data; otherwise all entries are computed from raw data.
+Rebuilds the read cache for every vnode in the database, typically after upgrading from an older version. If an older read cache is present, it is migrated first and missing entries are filled from raw data; otherwise recent values are computed from raw data.
 
-The rebuild runs asynchronously. Use `SHOW REBUILDS` and `SHOW REBUILD <job_id>` to monitor progress, and `KILL REBUILD <job_id>` to cancel. Running a rebuild requires the database-level `PRIV_DB_COMPACT` privilege, and viewing jobs requires `PRIV_SHOW_COMPACTS`. Jobs are kept in mnode memory only, are removed automatically once they finish (done/failed/cancelled), and are lost when mnode restarts. Cancellation or failure deletes the temporary file and keeps the original `last.db`; a cancelled job does not resume and starts over when rerun. The legacy `cache.rdb` directory is opened read-only and is never modified or deleted.
+The rebuild runs asynchronously. Use `SHOW REBUILDS` and `SHOW REBUILD <job_id>` to monitor progress, and `KILL REBUILD <job_id>` to cancel. Running a rebuild requires the database-level `PRIV_DB_COMPACT` privilege, and viewing jobs requires `PRIV_SHOW_COMPACTS`. Jobs are kept in mnode memory only, are removed automatically once they finish (done/failed/cancelled), and are lost when mnode restarts. Cancellation or failure does not destroy the existing read cache; a cancelled job does not resume and starts over when rerun.
 
 ```sql
 REBUILD DATABASE power LAST CACHE;

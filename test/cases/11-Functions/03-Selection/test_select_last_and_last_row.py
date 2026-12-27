@@ -1015,7 +1015,7 @@ class TestFuncLast:
         # 'none'
         tdSql.query("explain select last(c1), last_row(c2) from test_none.tt;")
         tdSql.checkData(0, 0, "-> Aggregate (functions=2 width=12 input_order=desc)")
-        tdSql.checkData(1, 0, "   -> Last Row Scan on tt (columns=3 width=20)")
+        tdSql.checkData(1, 0, "   -> Table Scan on tt (columns=3 width=20 order=[asc|0 desc|1] mode=ts_order data_load=data)")
 
         # 'both'
         tdSql.query("explain select last(c1), last_row(c2) from test_both.tt;")

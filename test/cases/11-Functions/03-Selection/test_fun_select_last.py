@@ -2390,7 +2390,7 @@ class TestFunLast:
         tdSql.checkData(0, 1, last_ts)
 
         explain_res = self.explain_sql(sql)
-        if cacheModel in ("both", "last_value", "none"):
+        if cacheModel == "both" or cacheModel == "last_value":
             self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
         else:
             self.check_explain_res_has_row("Table Scan", explain_res, sql)
@@ -2403,7 +2403,7 @@ class TestFunLast:
         tdSql.checkData(0, 1, "test_t1")  
 
         explain_res = self.explain_sql(sql)
-        if cacheModel in ("both", "last_value", "none"):
+        if cacheModel == "both" or cacheModel == "last_value":
             self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
         else:
             self.check_explain_res_has_row("Table Scan", explain_res, sql)
@@ -2416,7 +2416,7 @@ class TestFunLast:
         tdSql.checkData(0, 2, "test_t1") 
 
         explain_res = self.explain_sql(sql)
-        if cacheModel in ("both", "last_value", "none"):
+        if cacheModel == "both" or cacheModel == "last_value":
             self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
         else:
             self.check_explain_res_has_row("Table Scan", explain_res, sql)

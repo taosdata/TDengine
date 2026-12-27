@@ -11442,7 +11442,7 @@ static bool lastRowScanOptLastParaIsTag(const SScanLogicNode* pScan, SNode* pExp
 static bool hasSuitableCache(int8_t cacheLastMode, bool hasLastRow, bool hasLast) {
   switch (cacheLastMode) {
     case TSDB_CACHE_MODEL_NONE:
-      return true;
+      return false;
     case TSDB_CACHE_MODEL_LAST_ROW:
       return hasLastRow;
     case TSDB_CACHE_MODEL_LAST_VALUE:

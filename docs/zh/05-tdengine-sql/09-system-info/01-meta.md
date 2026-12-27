@@ -181,9 +181,9 @@ WHERE name = 'test';
 | 16  | `status`               | VARCHAR(10) | 数据库状态 |
 | 17  | `retentions`           | VARCHAR(60) | 数据的聚合周期和保存时长。关键字列，查询时需用反引号转义（如 `` `retentions` ``）。 |
 | 18  | `single_stable`        | BOOL        | 表示此数据库中是否只可以创建一个超级表。关键字列，查询时需用反引号转义（如 `` `single_stable` ``）。 |
-| 19  | `cachemodel`           | VARCHAR(11) | 兼容保留参数，不再控制缓存行为。关键字列，查询时需用反引号转义（如 `` `cachemodel` ``）。 |
-| 20  | `cachesize`            | INT         | 兼容保留参数，不再分配缓存内存。关键字列，查询时需用反引号转义（如 `` `cachesize` ``）。 |
-| 21  | `cacheshardbits`       | INT         | 兼容保留参数，不再影响 `last.db` 或查询行为。关键字列，查询时需用反引号转义（如 `` `cacheshardbits` ``）。 |
+| 19  | `cachemodel`           | VARCHAR(11) | 表示是否使用读缓存加速子表最近数据的查询。关键字列，查询时需用反引号转义（如 `` `cachemodel` ``）。 |
+| 20  | `cachesize`            | INT         | 兼容保留参数，不再分配读缓存内存。关键字列，查询时需用反引号转义（如 `` `cachesize` ``）。 |
+| 21  | `cacheshardbits`       | INT         | 兼容保留参数，不再影响读缓存或查询行为。关键字列，查询时需用反引号转义（如 `` `cacheshardbits` ``）。 |
 | 22  | `wal_level`            | TINYINT     | WAL 级别。关键字列，查询时需用反引号转义（如 `` `wal_level` ``）。 |
 | 23  | `wal_fsync_period`     | INT         | 数据落盘周期。关键字列，查询时需用反引号转义（如 `` `wal_fsync_period` ``）。 |
 | 24  | `wal_retention_period` | INT         | WAL 的保存时长，单位为秒。关键字列，查询时需用反引号转义（如 `` `wal_retention_period` ``）。 |
@@ -218,7 +218,7 @@ WHERE name = 'test';
 | 4   | `data1`      | BIGINT      | 一级存储上数据文件的大小，单位为 KB |
 | 5   | `data2`      | BIGINT      | 二级存储上数据文件的大小，单位为 KB |
 | 6   | `data3`      | BIGINT      | 三级存储上数据文件的大小，单位为 KB |
-| 7   | `cache_rdb`  | BIGINT      | `last.db` 文件的大小，单位为 KB |
+| 7   | `cache_rdb`  | BIGINT      | 读缓存占用的大小，单位为 KB |
 | 8   | `table_meta` | BIGINT      | meta 文件的大小，单位为 KB |
 | 9   | `ss`         | BIGINT      | 共享存储上占用的大小，单位为 KB |
 | 10  | `raw_data`   | BIGINT      | 预估的原始数据的大小，单位为 KB |
@@ -392,9 +392,9 @@ WHERE name = 'test';
 
 ## INS_LAST_CACHE_STATS
 
-兼容保留表。旧版本用于展示 last cache 底层 RocksDB 引擎的统计信息；当前版本中 last/last_row 由每个 vnode 的 `last.db` 持久化，该表仍可查询，但除 `dnode_id`、`vgroup_id`、`db_name`、`update_time` 外的统计列固定为 `0`。列定义保持不变，以免影响已有查询。SYSINFO 为 0 的用户不能查看此表。
+兼容保留表。旧版本用于展示 last cache 底层引擎的统计信息；当前版本该表仍可查询，但除 `dnode_id`、`vgroup_id`、`db_name`、`update_time` 外的统计列固定为 `0`。列定义保持不变，以免影响已有查询。SYSINFO 为 0 的用户不能查看此表。
 
-`last.db` 文件大小可通过 `INS_VGROUPS` 的 `cache_rdb` 列查看，重建任务状态见 [`INS_LAST_CACHE_BUILDS`](#ins_last_cache_builds) 与 [`INS_LAST_CACHE_BUILD_DETAILS`](#ins_last_cache_build_details)。
+读缓存占用可通过 `INS_DISK_USAGE` 的 `cache_rdb` 列查看，重建任务状态见 [`INS_LAST_CACHE_BUILDS`](#ins_last_cache_builds) 与 [`INS_LAST_CACHE_BUILD_DETAILS`](#ins_last_cache_build_details)。
 
 ## INS_LAST_CACHE_BUILDS
 
@@ -404,7 +404,7 @@ WHERE name = 'test';
 | --- | ---------------- | ----------- | --- |
 | 1   | `job_id`         | INT         | 重建任务 ID |
 | 2   | `db_name`        | VARCHAR(32) | 数据库名称 |
-| 3   | `source`         | VARCHAR(16) | 数据来源：`auto`（存在旧 RocksDB 时优先迁移，否则使用 raw data） |
+| 3   | `source`         | VARCHAR(16) | 数据来源：`auto`（存在旧读缓存时优先迁移，否则从原始数据计算） |
 | 4   | `status`         | VARCHAR(16) | 任务状态：`running`、`done`、`cancelled` 或 `failed` |
 | 5   | `progress(%)`    | INT         | 总体进度百分比 |
 | 6   | `total_tables`   | BIGINT      | 待处理子表总数 |

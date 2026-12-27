@@ -517,9 +517,9 @@ The effective value of charset is UTF-8.
 
 ### Cache Related
 
-Starting with v3.5.0, last/last_row data is persisted by each vnode's `last.db` file, and the in-memory LRU and RocksDB last-cache engine are no longer used. The `sLastCache*` parameters below are retained only for compatibility with existing configuration files; they have no effect and do not require a restart. Do not use them in new deployments.
+Starting with `v3.4.5`, the last/last_row read cache is persisted, and the in-memory LRU and the previous last-cache engine are no longer used. The `sLastCache*` parameters below are retained only for compatibility with existing configuration files; they have no effect and do not require a restart. Do not use them in new deployments.
 
-The database parameters `CACHESIZE`, `CACHEMODEL`, and `CACHESHARDBITS` are also compatibility-only and no longer allocate cache memory. See [CACHESIZE](../../05-tdengine-sql/02-ddl/01-database.md#cachesize). The [`INS_LAST_CACHE_STATS`](../../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) system table remains queryable, but its legacy RocksDB statistic fields are fixed at zero.
+The database parameter `CACHEMODEL` still controls whether `LAST` / `LAST_ROW` uses the read cache. `CACHESIZE` and `CACHESHARDBITS` are compatibility-only and no longer allocate cache memory. See [CACHEMODEL](../../05-tdengine-sql/02-ddl/01-database.md#cachemodel). The [`INS_LAST_CACHE_STATS`](../../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) system table remains queryable, but its legacy statistic fields are fixed at zero.
 
 | Parameter Name                   | Supported Version | Dynamic Modification               | Description                                                  |
 | --------------------------------- | ----------------- | ---------------------------------- | ------------------------------------------------------------ |
