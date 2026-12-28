@@ -2949,6 +2949,14 @@ int32_t doFilterByTagCond(int64_t suid, SArray* pUidList, int64_t version, SNode
 
   terrno = TSDB_CODE_SUCCESS;
 
+  if (status == SFLT_ACCURATE_INDEX) {
+    // The tag index already returned the exact matching child table UIDs for pTagCond,
+    // so skip fetching each table's tags and re-evaluating the condition.
+    qDebug("skip tag filter because tag index result is accurate, suid:%" PRId64 ", tables:%d", suid,
+           (int32_t)taosArrayGetSize(pUidList));
+    return TSDB_CODE_SUCCESS;
+  }
+
   int32_t      lino = 0;
   int32_t      code = TSDB_CODE_SUCCESS;
   SArray*      pBlockList = NULL;
@@ -3634,19 +3642,18 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
       QUERY_CHECK_CODE(code, lino, end);
       qTrace("no tag filter, get all child tables, numOfTables:%d", (int32_t)taosArrayGetSize(pUidList));
     } else {
-      SIdxFltStatus status = SFLT_NOT_INDEX;
       bool refTagIndex = false;
-      if (bypassTagFilterCache && !isStream && pTaskInfo != NULL && pTaskInfo->execModel == OPTR_EXEC_MODEL_BATCH) {
-        nodesWalkExpr(pTagIndexCond, queryFilterHasRefTag, &refTagIndex);
-      }
-      if (pTagIndexCond && !refTagIndex) {
+      nodesWalkExpr(pTagCond, queryFilterHasRefTag, &refTagIndex);
+      if (pTagCond != NULL && pTagIndexCond && !refTagIndex) {
         void* pIndex = pStorageAPI->metaFn.getInvertIndex(pVnode);
 
         SIndexMetaArg metaArg = {.metaEx = pVnode,
                                  .idx = pStorageAPI->metaFn.storeGetIndexInfo(pVnode),
                                  .ivtIdx = pIndex,
                                  .suid = pScanNode->uid};
-        code = doFilterTag(pTagIndexCond, &metaArg, pUidList, &status, &pStorageAPI->metaFilter);
+        // Evaluate the full tag condition so an accurate result covers every tag predicate,
+        // including tag columns or operators that were not pushed down to the index.
+        code = doFilterTag(pTagCond, &metaArg, pUidList, &status, &pStorageAPI->metaFilter);
         if (code != 0 || status == SFLT_NOT_INDEX) {  // temporarily disable it for performance sake
           qDebug("failed to get tableIds from index, suid:%" PRIu64 ", uidListSize:%d", pScanNode->uid, (int32_t)taosArrayGetSize(pUidList));
         } else {

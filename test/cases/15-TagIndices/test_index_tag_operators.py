@@ -618,3 +618,76 @@ class TestTagIndexOperators:
         self._count("select count(*) from st where t7 >= 20 and t7 <= 40", 3)
         self._assert_tag_index("select count(*) from st where t7 in (10,30)", expected=False)
         self._assert_tag_index("select count(*) from st where t2 != 5", expected=False)
+
+    def test_exact_index_filter_accuracy(self):
+        """Exact and coarse tag index filter results stay correct after skipping tag recheck
+
+        1. Verify exact single-condition queries (equality, IN, range, string, nchar, bool, double
+           IN, empty result, NULL tags) return the right rows when the index result is exact
+        2. Verify mixed AND/OR/NOT, unindexed tag columns, LIKE/function fallbacks and tbname
+           conditions stay correct when the index result is coarse or not indexable
+        3. Verify out-of-range and mixed-type IN probes do not leak truncated candidates
+
+        Catalog:
+            - Index
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-28 Yihao Deng Add accurate/coarse tag index filter status regression (7256297029)
+
+        """
+        tdSql.execute(f"use {self.DB}")
+        self._count("select count(*) from st where t1 = 1", 1)
+        self._count("select count(*) from st where t1 = 99", 0)
+        self._count("select count(*) from st where t1 in (1,3,5)", 3)
+        self._count("select count(*) from st where t1 in (99,100)", 0)
+        self._count("select count(*) from st where t1 >= 2 and t1 <= 4", 3)
+
+        self._count("select count(*) from st where t3 = 'val3'", 1)
+        self._count("select count(*) from st where t3 in ('val1','val3')", 2)
+        self._count("select count(*) from st where t3 = 'missing'", 0)
+        self._count("select count(*) from st where t5 in ('nch1','nch3')", 2)
+        self._count("select count(*) from st where t6 in (1.5,3.5)", 2)
+        self._count("select count(*) from st where t6 in ('1.5','3.5')", 2)
+        self._count("select count(*) from st where t4 >= 200 and t4 <= 400", 3)
+        self._count("select count(*) from st where t2 = 1 and t4 = 100", 1)
+        self._count("select count(*) from st where t2 = 1 or t2 = 7", 2)
+        self._count("select count(*) from st where t2 in (1,3) or t2 in (6,7)", 4)
+        self._count("select count(*) from st where t2 in (1,3,5) and t3 = 'val3'", 1)
+
+        # Out-of-range probes must not match truncated candidates, and mixed string probes
+        # must keep scalar conversion semantics.
+        self._count("select count(*) from st where t2 in (4294967297)", 0)
+        self._count("select count(*) from st where t2 in (-4294967295)", 0)
+        self._count("select count(*) from st where t2 in (3,4294967297)", 1)
+        self._count("select count(*) from st where t2 in ('1','3')", 2)
+        self._count("select count(*) from st where t2 in (1,'3')", 2)
+
+        # Coarse or non-indexable branches must fall back to the exact tag filter.
+        self._count("select count(*) from st where t2 = 1 and t7 = 10", 1)
+        self._count("select count(*) from st where t2 = 1 and t7 = 999", 0)
+        self._count("select count(*) from st where t2 = 1 and t3 like 'val%'", 1)
+        self._count("select count(*) from st where t2 = 1 and abs(t7) >= 0", 1)
+        self._count("select count(*) from st where not (t2 = 1)", 7)
+        self._count("select count(*) from st where t2 = 1 or t3 like 'val%'", 8)
+        self._count("select count(*) from st where t2 is null", 2)
+        self._count("select count(*) from st where t2 is not null", 8)
+        self._count("select count(*) from st where t2 is null or t2 in (1,3,5)", 5)
+        self._count("select count(*) from st where t2 is null and t2 = 5", 0)
+        self._count("select count(*) from st where t2 >= 2 and t2 <= 4 and t3 = 'val3'", 1)
+        self._count("select count(*) from st where (t2 > 0 and t2 <= 2) or t2 = 7", 3)
+        self._count("select count(*) from st where (t2 = 1 and t2 = 2) or t2 = 4", 1)
+        self._count("select count(*) from st where t2 = 4 and (t3 like 'x%' or t7 = 999)", 0)
+        self._count("select count(*) from st where t2 = 1 and (t2 = 2 or t7 = 999)", 0)
+        self._count("select count(*) from st where t2 = 1 or not (t2 = 2)", 7)
+        self._count("select count(*) from (select * from st where t2 = 1)", 1)
+
+        # tbname predicates are not covered by the tag index result and must still be applied.
+        self._count("select count(*) from st where t2 = 1 and tbname = 'ct1'", 1)
+        self._count("select count(*) from st where t2 = 1 and tbname = 'ct2'", 0)
+        self._count("select count(*) from st where t1 = 1 and tbname = 'ct1'", 1)
