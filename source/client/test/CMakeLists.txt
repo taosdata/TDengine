@@ -34,6 +34,12 @@ add_test(
         NAME clientResultBlockTest
         COMMAND clientTest --gtest_filter=ResultBlockValidationTest.*:ClientDeleteReplayTest.*
 )
+if(TD_LINUX OR TD_WINDOWS)
+    add_test(
+            NAME clientCqRequestTest
+            COMMAND clientTest --gtest_filter=ClientCqRequestTest.*
+    )
+endif()
 add_test(NAME clientIpWhitelistTest COMMAND clientTest --gtest_filter=IpWhitelistTest.*)
 add_test(
         NAME clientSessionMetricTest
@@ -89,6 +95,15 @@ add_test(
         NAME tmqCommitCursorTest
         COMMAND tmqTest --gtest_filter=tmqCommitCursorTest.*
 )
+
+ADD_EXECUTABLE(tmqCqTest tmqCqTest.cpp)
+DEP_ext_gtest(tmqCqTest)
+TARGET_INCLUDE_DIRECTORIES(tmqCqTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc")
+TARGET_LINK_LIBRARIES(
+        tmqCqTest PRIVATE
+        os util common transport parser catalog scheduler function ${TAOS_NATIVE_LIB_STATIC} qcom
+)
+add_test(NAME tmqCqTest COMMAND tmqCqTest)
 
 ADD_EXECUTABLE(smlTest smlTest.cpp)
 DEP_ext_gtest(smlTest)

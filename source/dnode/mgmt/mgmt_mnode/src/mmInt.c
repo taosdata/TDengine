@@ -207,6 +207,11 @@ static int32_t mmSyncIsCatchUp(SMnodeMgmt *pMgmt) { return mndIsCatchUp(pMgmt->p
 
 static ESyncRole mmSyncGetRole(SMnodeMgmt *pMgmt) { return mndGetRole(pMgmt->pMnode); }
 
+static bool mmReadyForTest(void *mgmt) {
+  SMnodeMgmt *pMgmt = (SMnodeMgmt *)mgmt;
+  return pMgmt != NULL && mndReadyForTest(pMgmt->pMnode);
+}
+
 SMgmtFunc mmGetMgmtFunc() {
   SMgmtFunc mgmtFunc = {0};
   mgmtFunc.openFp = mmOpen;
@@ -219,6 +224,7 @@ SMgmtFunc mmGetMgmtFunc() {
   mgmtFunc.getHandlesFp = mmGetMsgHandles;
   mgmtFunc.isCatchUpFp = (NodeIsCatchUpFp)mmSyncIsCatchUp;
   mgmtFunc.nodeRoleFp = (NodeRole)mmSyncGetRole;
+  mgmtFunc.readyFp = mmReadyForTest;
 
   return mgmtFunc;
 }

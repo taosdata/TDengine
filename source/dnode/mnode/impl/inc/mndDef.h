@@ -173,6 +173,7 @@ typedef enum {
   TRN_CONFLICT_ROLE = 8,
   TRN_CONFLICT_XNODE_RDB = 9,
   TRN_CONFLICT_RELOAD_BATCH = 10,
+  TRN_CONFLICT_EXT_SOURCE = 11,
 } ETrnConflct;
 
 typedef enum {
@@ -242,6 +243,8 @@ typedef enum {
   CONSUMER_UPDATE_REC,      // discarded
   CONSUMER_UPDATE_SUB,      // update after subscribe req
   CONSUMER_INSERT_SUB,
+  CONSUMER_CQ_RECEIPT,
+  CONSUMER_CQ_UPDATE_SUB,
 } ECsmUpdateType;
 
 typedef struct {
@@ -1233,6 +1236,8 @@ typedef struct {
   SSchemaWrapper schema;
   int64_t        stbUid;
   char           stbName[TSDB_TABLE_FNAME_LEN];
+  int64_t        instanceId;
+  SCqDefinition* cqDefinition;
   SRWLatch       lock;        // lock must be at the end for topic update
 } SMqTopicObj;
 
@@ -1241,6 +1246,7 @@ typedef struct {
   char     cgroup[TSDB_CGROUP_LEN];
   char     clientId[TSDB_CLIENT_ID_LEN];
   char     user[TSDB_USER_LEN];
+  int32_t  accountId;
   char     fqdn[TSDB_FQDN_LEN];
   int8_t   updateType;  // used only for update
   int32_t  epoch;
@@ -1268,13 +1274,19 @@ typedef struct {
   int32_t resetOffsetCfg;
   int32_t sessionTimeoutMs;
   int32_t maxPollIntervalMs;
+  int64_t cqOpHighWater;
+  int64_t cqLatestOpId;
+  int64_t cqLatestRequestSeq;
+  int64_t cqLastPublishedOpId;
+  int64_t cqLastPublishedSeq;
+  int32_t cqLatestStage;
 } SMqConsumerObj;
 
 int32_t tNewSMqConsumerObj(int64_t consumerId, char* cgroup, int8_t updateType, char* topic, SCMSubscribeReq* subscribe,
                            SMqConsumerObj** ppConsumer);
 void    tClearSMqConsumerObj(SMqConsumerObj* pConsumer);
 void    tDeleteSMqConsumerObj(SMqConsumerObj* pConsumer);
-int32_t tEncodeSMqConsumerObj(void** buf, const SMqConsumerObj* pConsumer);
+int32_t tEncodeSMqConsumerObj(void** buf, const SMqConsumerObj* pConsumer, int8_t sver);
 void*   tDecodeSMqConsumerObj(const void* buf, const void* bufEnd, SMqConsumerObj* pConsumer, int8_t sver);
 
 typedef struct {
@@ -1715,7 +1727,7 @@ typedef struct {
 // ============================================================
 // External Source Object (SDB persistent object for federated query)
 // ============================================================
-#define EXT_SOURCE_VER_NUMBER   1    // SDB encoding version; increment when fields are added
+#define EXT_SOURCE_VER_NUMBER   2    // SDB encoding version; increment when fields are added
 #define EXT_SOURCE_RESERVE_SIZE 64   // reserved tail bytes for future fields
 
 typedef struct SExtSourceObj {
@@ -1731,6 +1743,8 @@ typedef struct SExtSourceObj {
   int64_t createdTime;
   int64_t updateTime;
   int64_t metaVersion;                          // incremented by REFRESH
+  int64_t sourceInstanceId;
+  SRWLatch lock;
 } SExtSourceObj;
 #ifdef __cplusplus
 }

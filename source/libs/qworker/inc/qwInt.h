@@ -184,6 +184,12 @@ typedef struct SQWSubQRes {
   SArray*  waitList;  // SArray<SQWWaitItem>
 } SQWSubQRes;
 
+typedef enum EQWCqFetchAction {
+  QW_CQ_FETCH_EXECUTE = 0,
+  QW_CQ_FETCH_REPLAY,
+  QW_CQ_FETCH_PENDING,
+} EQWCqFetchAction;
+
 typedef enum {
   QW_TASK_ACTIVATING = 0,
   QW_TASK_ACTIVE,
@@ -494,6 +500,22 @@ typedef struct SQWTaskCtx {
 
   int64_t    lastAckTs;
 
+  int8_t          cqMode;
+  int8_t          cqVersion;
+  int8_t          cqFetchRole;
+  int8_t          cqHasSequence;
+  int8_t          cqInFlight;
+  int8_t          cqInQuickFetch;
+  int64_t         cqStartupId;
+  uint64_t        cqExpectedSeq;
+  uint64_t        cqLastAcceptedSeq;
+  uint64_t        cqInFlightSeq;
+  uint64_t        cqCachedSeq;
+  void           *cqCachedRsp;
+  int32_t         cqCachedLen;
+  int8_t          cqCachedComplete;
+  SRpcHandleInfo  cqReplyConnInfo;
+
   void      *memPoolSession;
   SQWJobInfo *pJobInfo;
   SQWSubQRes  subQRes;
@@ -585,6 +607,7 @@ typedef struct SQWorker {
   SQWorkerCfg cfg;
   int8_t      nodeType;
   int32_t     nodeId;
+  int64_t     cqStartupId;
   void       *timer;
   tmr_h       hbTimer;
   SRWLatch    schLock;
@@ -1001,6 +1024,13 @@ void    qwFreeTaskHandleLocked(SQWTaskCtx *ctx);
 void    qwFreeSinkHandle(SQWTaskCtx *ctx);
 int32_t qwChkSaveSubQFetchRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, void* rsp, int32_t dataLen, int32_t code, bool queryEnd);
 int32_t qwCloneSubQRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, void** ppRes, int32_t* dataLen, bool* toFetch, SQWRspItem* pItem);
+int32_t qwCqFetchBegin(SQWTaskCtx *ctx, const SResFetchReq *req, const SRpcHandleInfo *conn,
+                       EQWCqFetchAction *action, void **ppRsp, int32_t *pDataLen);
+int32_t qwCqFetchComplete(SQWTaskCtx *ctx, uint64_t seq, void *rsp, int32_t dataLen, bool complete,
+                          void **ppRsp, int32_t *pDataLen, SRpcHandleInfo *pReplyConn);
+int32_t qwCqFetchAbort(SQWTaskCtx *ctx, uint64_t seq, SRpcHandleInfo *pReplyConn);
+void    qwCqFetchClearCache(SQWTaskCtx *ctx);
+int32_t qwHandleCqFetchError(SQWTaskCtx *ctx, SQWMsg *qwMsg, int32_t code, uint64_t seq);
 int32_t grantCheckQuery(uint32_t tsGrantVal, const SSubplan *pSubplan);
 
 #ifdef __cplusplus

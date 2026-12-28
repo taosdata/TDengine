@@ -25,6 +25,7 @@ extern "C" {
 #include "catalog.h"
 #include "query.h"
 #include "querynodes.h"
+#include "tcq.h"
 
 #define PAR_ERR_RET(c)                \
   do {                                \
@@ -84,6 +85,7 @@ typedef struct SParseQueryRes {
 
 typedef struct SParseSqlRes {
   SParseResType resType;
+  bool         cqSourceBinding;
   union {
     SParseSchemaRes schemaRes;
     SParseQueryRes  queryRes;
@@ -109,6 +111,7 @@ typedef struct SParseContext {
   void*            pTransporter;
   SEpSet           mgmtEpSet;
   const char*      pSql;    // sql string
+  const char*      pOriginalSql;
   size_t           sqlLen;  // length of the sql string
   char*            pMsg;    // extended error message if exists to help identifying the problem in sql statement.
   int32_t          msgLen;  // max length of the msg
@@ -119,6 +122,8 @@ typedef struct SParseContext {
   int64_t          userId;
   int64_t          effectiveUserId;
   bool             topicQuery;
+  struct SCqParseContext* pCqContext;
+  bool             cqSourceBinding;
   bool             parseOnly;
   bool             isSuperUser;
   bool             enableSysInfo;
@@ -196,6 +201,25 @@ typedef struct SParseContext {
   void* reloadViewParam;      // Borrowed by the synchronous legacy database lookup.
 } SParseContext;
 
+typedef enum ECqQueryMode {
+  CQ_QUERY_ANALYSE = 1,
+  CQ_QUERY_EXECUTE,
+} ECqQueryMode;
+
+typedef struct SCqParseContext {
+  ECqQueryMode mode;
+  int8_t precision;
+  bool fixedPrecision;
+  bool dynamicSourceExpansion;
+  SCqDefinition* pDefinition;
+  SHashObj* pTableSnapshots;
+  SHashObj* pExtSourceSnapshots;
+  SHashObj* pExtTableSnapshots;
+  int32_t parentBindingId;
+  int64_t windowStart;
+  int64_t windowEnd;
+} SCqParseContext;
+
 // Fill the connection info used by catalog requests from the parse context, including the txn-local
 // state the catalog needs to tell which tables the current txn has touched (see ctgIsMetaTouchedByTxn).
 static FORCE_INLINE void parseCxtToConnInfo(const SParseContext* pCxt, SRequestConnInfo* pConn) {
@@ -215,6 +239,21 @@ typedef struct SPureInsertParserCtx {
 } SPureInsertParserCtx;
 
 int32_t qParseSql(SParseContext* pCxt, SQuery** pQuery);
+typedef int32_t (*validateCqExternalBindingFn)(const SRealTableNode* table, const SParseContext* parseContext,
+                                               const SCqSourceBinding* binding, void* context);
+int32_t qValidateCqSourceBindings(const SCqDefinition* definition, const char* sql, const char* database,
+                                  int32_t accountId, int32_t parentBindingId,
+                                  validateCqExternalBindingFn validateExternal, void* context);
+#ifdef BUILD_TEST_SEAM
+void qCqTestSetStatementTimeNs(int64_t timestampNs);
+#endif
+int32_t qValidateCqExecutionLocalBinding(const SCqSourceBinding* binding, int8_t sourceKind, int64_t dbUid,
+                                         int64_t tableUid, int64_t suid, int8_t tableType,
+                                         const char* database, const char* table);
+int32_t qValidateCqExecutionExternalBinding(const SCqSourceBinding* binding, int64_t sourceInstanceId,
+                                            const char* sourceName, const char* database, const char* schema,
+                                            const char* table);
+
 struct SCMCreateStreamReq;
 int32_t qCompileStreamForReload(SParseContext* context, const struct SCMCreateStreamReq* original,
                                 struct SCMCreateStreamReq* result);
@@ -224,6 +263,7 @@ bool    qIsLiteralSql(const char* pStr);
 int32_t qPureParseInsert(SPureInsertParserCtx *pCtx, const char *pStr);
 
 bool    qIsInsertValuesSql(const char* pStr, size_t length);
+bool    qIsCreateTopicSql(const char* pSql);
 bool    qIsUpdateSetSql(const char* pStr, size_t length, SName* pTableName, int32_t acctId, const char* dbName,
                         char* msgBuf, int32_t msgBufLen, int* pCode);
 int32_t convertUpdateToInsert(const char* pSql, char** pNewSql, STableMeta* pTableMeta, SSHashObj* predicateCols,
@@ -346,6 +386,7 @@ typedef struct SParseMetaCache {
   SArray*   pDnodes;       // element is SDNodeAddr
   bool      dnodeRequired;
   bool      forceFetchViewMeta;
+  bool      cqSourceBinding;
   // Federated query ext source metadata (populated by collectMetaKey / putMetaDataToCache)
   SHashObj* pExtSources;      // key is sourceName (varchar), element is SMetaRes* -> SExtSourceInfo*
   SHashObj* pExtTableMetaReq; // key is ext-table composite key, element is SExtTableMetaReq

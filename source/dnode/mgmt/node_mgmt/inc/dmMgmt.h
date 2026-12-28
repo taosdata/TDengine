@@ -137,6 +137,7 @@ void    dmCleanupSyncClient(SDnode *pDnode);
 SMsgCb  dmGetMsgcb(SDnode *pDnode);
 int32_t dmInitMsgHandle(SDnode *pDnode);
 int32_t dmProcessNodeMsg(SMgmtWrapper *pWrapper, SRpcMsg *pMsg);
+bool    dmShouldRetryRpc(int32_t code, tmsg_t msgType);
 
 // dmMonitor.c
 void dmSendMonitorReport();

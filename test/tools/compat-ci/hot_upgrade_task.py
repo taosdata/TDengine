@@ -54,8 +54,19 @@ class HotUpgradeTask:
         version = re.match(r'(\d+\.\d+\.\d+\.\d+)', version).group(1)
         return version
 
+    @staticmethod
+    def _versionKey(version: str) -> tuple:
+        return tuple(int(part) for part in version.split('.'))
+
     def findBaseVersions(self, targetVersion: str) -> List[str]:
-        """Find matching base versions by first 3 digits."""
+        """Find strictly older released versions in the same patch group.
+
+        Rolling upgrade only applies within one major.minor.patch group and
+        needs a baseline that is older than the current build.  A package with
+        the same version string can be a pre-release/nightly build from a
+        different major line (for example 3.4.5.0 built before the 3.4.5 major
+        changes), so it is not a valid rolling baseline.
+        """
         parts = targetVersion.split('.')
         if len(parts) < 3:
             raise ValueError(f"Invalid version format: {targetVersion}")
@@ -63,16 +74,18 @@ class HotUpgradeTask:
         if not os.path.exists(self.greenVersionsPath):
             return []
 
+        targetKey = self._versionKey(targetVersion)
         matchedVersions = []
         for item in os.listdir(self.greenVersionsPath):
             itemPath = os.path.join(self.greenVersionsPath, item)
             if not os.path.isdir(itemPath):
                 continue
             if (re.fullmatch(r'[0-9]+(?:\.[0-9]+){3,}', item)
-                    and item.split('.')[:3] == parts[:3]):
+                    and item.split('.')[:3] == parts[:3]
+                    and self._versionKey(item) < targetKey):
                 matchedVersions.append(item)
 
-        matchedVersions.sort(key=lambda v: [int(x) for x in v.split('.')])
+        matchedVersions.sort(key=self._versionKey)
         return matchedVersions
 
     def prepareTargetVersion(self, buildDir: Optional[str] = None) -> str:

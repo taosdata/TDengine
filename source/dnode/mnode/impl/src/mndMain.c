@@ -27,6 +27,7 @@
 #include "mndSnapSend.h"
 #include "mndConfig.h"
 #include "mndConsumer.h"
+#include "mndCq.h"
 #include "mndDb.h"
 #include "mndDnode.h"
 #include "mndEncryptAlgr.h"
@@ -613,6 +614,7 @@ void mndDoArbTimerPullupTask(SMnode *pMnode, int64_t ms) {
 void mndDoTimerCheckStatus(SMnode *pMnode, int64_t ms) {
   if (ms % (tsStatusTimeoutMs) == 0) {
     mndCheckDnodeOffline(pMnode);
+    mndCqExpirePendingOps(pMnode);
   }
 }
 
@@ -903,6 +905,7 @@ static int32_t mndInitSteps(SMnode *pMnode) {
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-stream", mndInitStream, mndCleanupStream));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-instance", mndInitInstance, mndCleanupInstance));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-topic", mndInitTopic, mndCleanupTopic));
+  TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-cq", mndInitCq, mndCleanupCq));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-consumer", mndInitConsumer, mndCleanupConsumer));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-subscribe", mndInitSubscribe, mndCleanupSubscribe));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-vgroup", mndInitVgroup, mndCleanupVgroup));
@@ -1620,6 +1623,8 @@ void mndSetRestored(SMnode *pMnode, bool restored) {
 }
 
 bool mndGetRestored(SMnode *pMnode) { return pMnode->restored; }
+
+bool mndReadyForTest(SMnode *pMnode) { return pMnode != NULL && mndIsLeader(pMnode); }
 
 void mndSetStop(SMnode *pMnode) {
   mndStopStreamSchemaWork(pMnode);

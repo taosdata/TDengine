@@ -26,6 +26,11 @@ add_test(NAME tmysqltimeTest COMMAND tmysqltimeTest)
 # GoogleTest requires at least C++11
 SET(CMAKE_CXX_STANDARD 11)
 
+add_executable(cqDefinitionTest "cqDefinitionTest.cpp")
+DEP_ext_gtest(cqDefinitionTest)
+target_link_libraries(cqDefinitionTest PRIVATE common)
+add_test(NAME cqDefinitionTest COMMAND cqDefinitionTest)
+
 if(TD_LINUX)
     add_executable(commonTest "commonTests.cpp")
     DEP_ext_gtest(commonTest)
@@ -84,6 +89,11 @@ if(TD_WINDOWS)
         add_dependencies(timezoneTest ${_dll})
     endforeach()
 endif()
+
+add_executable(cqTest "cqTest.cpp")
+DEP_ext_gtest(cqTest)
+target_link_libraries(cqTest PRIVATE common)
+add_test(NAME cqTest COMMAND cqTest)
 
 # ttimeNaturalUnitsTest.cpp
 add_executable(ttimeNaturalUnitsTest "ttimeNaturalUnitsTest.cpp")
@@ -236,7 +246,7 @@ if(TD_LINUX)
         "../src/msg/xnode.c"
     )
     target_include_directories(tmsgTest PUBLIC "${TD_SOURCE_DIR}/include/common/")
-    target_link_libraries(tmsgTest PUBLIC os util)
+    target_link_libraries(tmsgTest PUBLIC os util common)
     add_test(
         NAME tmsgTest
         COMMAND tmsgTest

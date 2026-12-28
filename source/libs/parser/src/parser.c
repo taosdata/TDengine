@@ -587,6 +587,24 @@ int32_t convertUpdateToInsert(const char* pSql, char** pNewSql, STableMeta* pTab
   return code;
 }
 
+bool qIsCreateTopicSql(const char* pSql) {
+  const uint32_t prefix[] = {TK_CREATE, TK_TOPIC};
+  for (size_t index = 0; index < ARRAY_SIZE(prefix); ++index) {
+    uint32_t type = 0;
+    do {
+      uint32_t length = tGetToken(pSql, &type, NULL);
+      if (0 == length) {
+        return false;
+      }
+      pSql += length;
+    } while (TK_NK_SPACE == type || TK_NK_COMMENT == type);
+    if (prefix[index] != type) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool qIsCreateTbFromFileSql(const char* pStr, size_t length) {
   if (NULL == pStr) {
     return false;
@@ -662,6 +680,10 @@ static int32_t analyseSemantic(SParseContext* pCxt, SQuery* pQuery, SParseMetaCa
   }
 
   if (TSDB_CODE_SUCCESS == code && pQuery->placeholderNum > 0) {
+    if (QUERY_NODE_CREATE_TOPIC_STMT == nodeType(pQuery->pRoot) &&
+        NULL != ((SCreateTopicStmt*)pQuery->pRoot)->pCqOptions) {
+      return TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+    }
     TSWAP(pQuery->pPrepareRoot, pQuery->pRoot);
     return TSDB_CODE_SUCCESS;
   }
@@ -677,6 +699,10 @@ static int32_t analyseSemantic(SParseContext* pCxt, SQuery* pQuery, SParseMetaCa
 
 static int32_t parseSqlIntoAst(SParseContext* pCxt, SQuery** pQuery) {
   int32_t code = parse(pCxt, pQuery);
+  if (code == TSDB_CODE_SUCCESS && pCxt->pCqContext != NULL &&
+      pCxt->pCqContext->mode == CQ_QUERY_EXECUTE && pCxt->pCqContext->pDefinition != NULL) {
+    code = cqBindQuerySources(pCxt, (*pQuery)->pRoot, pCxt->pCqContext->parentBindingId);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = analyseSemantic(pCxt, *pQuery, NULL);
   }
@@ -1068,6 +1094,10 @@ static int32_t addColumnRangeReq(SParseContext* pCxt, SQuery* pQuery, struct SCa
 static int32_t parseQuerySyntax(SParseContext* pCxt, SQuery** pQuery, struct SCatalogReq* pCatalogReq) {
   SParseMetaCache metaCache = {0};
   int32_t         code = parseSqlSyntax(pCxt, pQuery, &metaCache);
+  if (code == TSDB_CODE_SUCCESS && pCxt->pCqContext != NULL &&
+      pCxt->pCqContext->mode == CQ_QUERY_EXECUTE && pCxt->pCqContext->pDefinition != NULL) {
+    code = cqBindQuerySources(pCxt, (*pQuery)->pRoot, pCxt->pCqContext->parentBindingId);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = buildCatalogReq(&metaCache, pCatalogReq);
   }

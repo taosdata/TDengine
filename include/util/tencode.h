@@ -335,17 +335,18 @@ static FORCE_INLINE int32_t tDecodeI16v(SDecoder* pCoder, int16_t* val) {
 static FORCE_INLINE int32_t tDecodeU32v(SDecoder* pCoder, uint32_t* val) {
   uint8_t  byte;
   uint32_t tval = 0;
-  for (int32_t i = 0;; i++) {
+  for (int32_t index = 0; index < 5; ++index) {
     TAOS_CHECK_RETURN(tDecodeU8(pCoder, &byte));
     // The fifth byte contains at most the four high bits of a uint32_t.
-    if (i == 4 && byte > 0x0f) {
+    if (index == 4 && byte > 0x0f) {
+      // Keep this header free of log dependencies: callers that need a diagnostic log it themselves.
       TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
     }
     if (byte < ENCODE_LIMIT) {
-      tval |= (((uint32_t)byte) << (7 * i));
+      tval |= (((uint32_t)byte) << (7 * index));
       break;
     } else {
-      tval |= ((((uint32_t)byte) & (ENCODE_LIMIT - 1)) << (7 * i));
+      tval |= ((((uint32_t)byte) & (ENCODE_LIMIT - 1)) << (7 * index));
     }
   }
 

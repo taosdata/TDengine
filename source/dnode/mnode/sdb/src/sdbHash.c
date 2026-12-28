@@ -128,6 +128,12 @@ const char *sdbTableName(ESdbType type) {
       return "txn_seq";
     case SDB_EXT_SOURCE:
       return "ext_source";
+    case SDB_CQ_TOPIC_STATE:
+      return "cq_topic_state";
+    case SDB_CQ_SUBSCRIBE_OP:
+      return "cq_subscribe_op";
+    case SDB_CQ_CONSUMER_IDENTITY:
+      return "cq_consumer_identity";
     default:
       return "undefine";
   }
@@ -260,8 +266,8 @@ static int32_t sdbUpdateRow(SSdb *pSdb, SHashObj *hash, SSdbRaw *pRaw, SSdbRow *
     return sdbInsertRow(pSdb, hash, pRaw, pNewRow, keySize);
   }
 
-  SSdbRow *pOldRow = *ppOldRow;
-  int32_t  oldStatus = pOldRow->status;
+  SSdbRow   *pOldRow = *ppOldRow;
+  ESdbStatus oldStatus = pOldRow->status;
   pOldRow->status = pRaw->status;
   sdbPrintOper(pSdb, pOldRow, "update");
 
@@ -270,25 +276,29 @@ static int32_t sdbUpdateRow(SSdb *pSdb, SHashObj *hash, SSdbRaw *pRaw, SSdbRow *
   if (updateFp != NULL) {
     code = (*updateFp)(pSdb, pOldRow->pObj, pNewRow->pObj);
   }
+  bool replaceRow = code == SDB_UPDATE_REPLACE_ROW;
   if (code == SDB_UPDATE_NOOP_ROW) {
     pOldRow->status = oldStatus;
     code = TSDB_CODE_SUCCESS;
-    sdbUnLock(pSdb, type);
-    sdbFreeRow(pSdb, pNewRow, false);
-  } else if (code == SDB_UPDATE_REPLACE_ROW) {
+  } else if (replaceRow) {
     code = TSDB_CODE_SUCCESS;
     // Readers with an SDB reference keep their immutable definition until they release it.
     pNewRow->status = pRaw->status;
     *ppOldRow = pNewRow;
     pOldRow->status = SDB_STATUS_DROPPED;
     (void)atomic_add_fetch_32(&pOldRow->refCount, 1);
-    sdbUnLock(pSdb, type);
+  } else if (code != TSDB_CODE_SUCCESS) {
+    pOldRow->status = oldStatus;
+    mError("row:%p, failed to update type:%s from status:%s to status:%s since %s", pOldRow, sdbTableName(type),
+           sdbStatusName(oldStatus), sdbStatusName(pRaw->status), tstrerror(code));
+  }
+  if (code == TSDB_CODE_SUCCESS) pSdb->tableVer[type]++;
+  sdbUnLock(pSdb, type);
+  if (replaceRow) {
     sdbCheckRow(pSdb, pOldRow);
   } else {
-    sdbUnLock(pSdb, type);
     sdbFreeRow(pSdb, pNewRow, false);
   }
-  pSdb->tableVer[type]++;
   return code;
 }
 
@@ -304,6 +314,15 @@ static int32_t sdbDeleteRow(SSdb *pSdb, SHashObj *hash, SSdbRaw *pRaw, SSdbRow *
     return terrno;
   }
   SSdbRow *pOldRow = *ppOldRow;
+  SdbDeleteGuardFp deleteGuardFp = pSdb->deleteGuardFps[type];
+  if (deleteGuardFp != NULL) {
+    int32_t code = (*deleteGuardFp)(pSdb, pOldRow->pObj, true);
+    if (code != 0) {
+      sdbUnLock(pSdb, type);
+      sdbFreeRow(pSdb, pRow, false);
+      return code;
+    }
+  }
   pOldRow->status = pRaw->status;
 
   (void)atomic_add_fetch_32(&pOldRow->refCount, 1);
@@ -333,6 +352,14 @@ static int32_t sdbDeleteRow(SSdb *pSdb, SHashObj *hash, SSdbRaw *pRaw, SSdbRow *
 }
 
 int32_t sdbWriteWithoutFree(SSdb *pSdb, SSdbRaw *pRaw) {
+  if (pSdb == NULL || pRaw == NULL || pRaw->type < 0 || pRaw->type >= SDB_MAX) {
+    return TSDB_CODE_SDB_INVALID_DATA_VER;
+  }
+  int32_t fileVersion = SDB_FILE_VERSION_INITIAL;
+  int32_t code = sdbClassifyRawFileVersion(pSdb, pRaw, &fileVersion);
+  if (code != 0) return code;
+  code = sdbRequireFileVersion(pSdb, fileVersion);
+  if (code != 0) return code;
   if (pRaw->type == SDB_CFG) {
     mTrace("sdb write cfg");
   }
@@ -346,7 +373,7 @@ int32_t sdbWriteWithoutFree(SSdb *pSdb, SSdbRaw *pRaw) {
   pRow->type = pRaw->type;
 
   int32_t keySize = sdbGetkeySize(pSdb, pRow->type, pRow->pObj);
-  int32_t code = TSDB_CODE_SDB_INVALID_ACTION_TYPE;
+  code = TSDB_CODE_SDB_INVALID_ACTION_TYPE;
 
   switch (pRaw->status) {
     case SDB_STATUS_CREATING:

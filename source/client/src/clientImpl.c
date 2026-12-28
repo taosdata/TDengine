@@ -29,6 +29,7 @@
 #include "scheduler.h"
 #include "tdatablock.h"
 #include "tdataformat.h"
+#include "tcq.h"
 
 /* The depth of fetches the client keeps in flight; declared to the server when the job starts so
  * the result pipeline can be sized to it. */
@@ -332,6 +333,123 @@ void freeQueryParam(SSyncQueryParam* param) {
   taosMemoryFree(param);
 }
 
+static int32_t parseSeekIntegerLiteral(const char* literal, int64_t* value) {
+  if (literal == NULL || value == NULL || !isdigit((unsigned char)literal[0])) {
+    return TSDB_CODE_TMQ_CQ_INVALID_TIME;
+  }
+  int64_t result = 0;
+  for (const char* cursor = literal; *cursor != '\0'; ++cursor) {
+    if (!isdigit((unsigned char)*cursor)) return TSDB_CODE_TMQ_CQ_INVALID_TIME;
+    int32_t digit = *cursor - '0';
+    if (result > (INT64_MAX - digit) / 10) return TSDB_CODE_TMQ_CQ_TIME_OVERFLOW;
+    result = result * 10 + digit;
+  }
+  *value = result;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t parseCqSeekTime(const SSeekTopicStmt* stmt, const SParseContext* parseContext,
+                               int32_t precision, int64_t* offset) {
+  if (stmt == NULL || parseContext == NULL || offset == NULL || stmt->pTime == NULL ||
+      nodeType(stmt->pTime) != QUERY_NODE_VALUE) {
+    return TSDB_CODE_TMQ_CQ_INVALID_TIME;
+  }
+  const SValueNode* value = (const SValueNode*)stmt->pTime;
+  SCqTimeInput input = {0};
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (IS_VAR_DATA_TYPE(value->node.resType.type)) {
+    input.type = CQ_TIME_INPUT_STRING;
+    input.string = value->literal;
+  } else {
+    input.type = CQ_TIME_INPUT_MILLISECONDS;
+    code = parseSeekIntegerLiteral(value->literal, &input.milliseconds);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return cqParseTimeInput(&input, precision, parseContext->timezone, offset);
+}
+
+static int32_t fetchCqDefinitionForSeek(SParseContext* parseContext, const char* topic,
+                                        SCqGetDefinitionRsp* response) {
+  SCqGetDefinitionReq request = {
+      .protocolVersion = CQ_PROTOCOL_VERSION,
+      .purpose = CQ_DEFINITION_FOR_MANAGEMENT,
+      .requiredCapabilities = CQ_CAPABILITY_DEFINITION | CQ_CAPABILITY_SEEK,
+  };
+  tstrncpy(request.topic, topic, sizeof(request.topic));
+  int32_t length = tSerializeSCqGetDefinitionReq(NULL, 0, &request);
+  if (length <= 0) return length < 0 ? length : TSDB_CODE_INVALID_MSG;
+  void* payload = rpcMallocCont(length);
+  if (payload == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+  if (tSerializeSCqGetDefinitionReq(payload, length, &request) != length) {
+    rpcFreeCont(payload);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  SEpSet epSet = parseContext->mgmtEpSet;
+  SRpcMsg rpc = {
+      .msgType = TDMT_MND_CQ_GET_DEFINITION,
+      .pCont = payload,
+      .contLen = length,
+  };
+  SRpcMsg rsp = {0};
+  int32_t code = rpcSendRecvWithTimeout(parseContext->pTransporter, &epSet, &rpc, &rsp, NULL, 10000);
+  if (code == 0) code = rsp.code;
+  if (code == 0) {
+    code = tDeserializeSCqGetDefinitionRsp(rsp.pCont, rsp.contLen, response);
+  }
+  rpcFreeCont(rsp.pCont);
+  return code;
+}
+
+int32_t buildCqSeekTopicCmd(SQuery* query, SParseContext* parseContext) {
+  SSeekTopicStmt* stmt = (SSeekTopicStmt*)query->pRoot;
+  char fullTopic[TSDB_TOPIC_FNAME_LEN] = {0};
+  (void)snprintf(fullTopic, sizeof(fullTopic), "%d.%s", parseContext->acctId, stmt->topicName);
+
+  SCqGetDefinitionRsp definition = {0};
+  int32_t code = fetchCqDefinitionForSeek(parseContext, fullTopic, &definition);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (definition.topicType != TOPIC_SUB_TYPE__CQ) {
+    tFreeSCqGetDefinitionRsp(&definition);
+    return TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+  }
+
+  SCqSeekReq request = {
+      .protocolVersion = CQ_PROTOCOL_VERSION,
+      .instanceId = definition.instanceId,
+      .precision = definition.definition.precision,
+  };
+  tstrncpy(request.topic, fullTopic, sizeof(request.topic));
+  code = parseCqSeekTime(stmt, parseContext, request.precision, &request.offset);
+  tFreeSCqGetDefinitionRsp(&definition);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  SCmdMsgInfo* cmd = taosMemoryCalloc(1, sizeof(*cmd));
+  if (cmd == NULL) return terrno;
+  cmd->epSet = parseContext->mgmtEpSet;
+  cmd->msgType = TDMT_MND_CQ_SEEK_TOPIC;
+  int32_t messageLen = tSerializeSCqSeekReq(NULL, 0, &request);
+  if (messageLen <= 0) {
+    taosMemoryFree(cmd);
+    return messageLen < 0 ? messageLen : TSDB_CODE_INVALID_MSG;
+  }
+  cmd->msgLen = messageLen;
+  cmd->pMsg = taosMemoryMalloc(cmd->msgLen);
+  if (cmd->pMsg == NULL) {
+    taosMemoryFree(cmd);
+    return terrno;
+  }
+  if (tSerializeSCqSeekReq(cmd->pMsg, cmd->msgLen, &request) != cmd->msgLen) {
+    taosMemoryFree(cmd->pMsg);
+    taosMemoryFree(cmd);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  query->pCmdMsg = cmd;
+  query->execMode = QUERY_EXEC_MODE_RPC;
+  query->haveResultSet = false;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t buildRequestImpl(uint64_t connId, const char* sql, int sqlLen, void* param, bool validateSql,
                                 SRequestObj** pRequest, int64_t reqid, int8_t stmtBindVersion,
                                 const char* originalSql) {
@@ -351,6 +469,17 @@ static int32_t buildRequestImpl(uint64_t connId, const char* sql, int sqlLen, vo
 
   (void)strntolower((*pRequest)->sqlstr, sql, (int32_t)sqlLen);
   (*pRequest)->sqlstr[sqlLen] = 0;
+  if (qIsCreateTopicSql((*pRequest)->sqlstr)) {
+    (*pRequest)->pOriginalSql = taosStrndup(sql, sqlLen);
+    if (NULL == (*pRequest)->pOriginalSql) {
+      code = terrno;
+      tscError("req:0x%" PRIx64 ", failed to preserve original topic SQL, code:%s", (*pRequest)->self, tstrerror(code));
+      destroyRequest(*pRequest);
+      *pRequest = NULL;
+      return code;
+    }
+    tscDebug("req:0x%" PRIx64 ", preserved original topic SQL, len:%d", (*pRequest)->self, sqlLen);
+  }
   (*pRequest)->sqlLen = sqlLen;
   (*pRequest)->sqlCharsetCxt = (*pRequest)->body.resInfo.charsetCxt;
   (*pRequest)->validateOnly = validateSql;
@@ -528,6 +657,7 @@ int32_t parseSql(SRequestObj* pRequest, bool topicQuery, SQuery** pQuery, SStmtC
       .db = pRequest->pDb,
       .topicQuery = topicQuery,
       .pSql = pRequest->sqlstr,
+      .pOriginalSql = pRequest->pOriginalSql,
       .sqlLen = pRequest->sqlLen,
       .pMsg = pRequest->msgBuf,
       .msgLen = ERROR_MSG_BUF_DEFAULT_SIZE,
@@ -2058,6 +2188,8 @@ static SCorrelationExecution initCorrelationExecution(const SRequestObj* pReques
   correlation.rootQueryId = pRequest->requestId;
   correlation.rootClientId = pRequest->pTscObj->connId;
   correlation.executionGeneration = pRequest->retry + 1;
+  correlation.cqMode = pRequest->cqExec != NULL ? CQ_QUERY_MODE_DISPATCH : CQ_QUERY_MODE_NONE;
+  correlation.cqVersion = pRequest->cqExec != NULL ? CQ_PROTOCOL_VERSION : 0;
 
   const char* pUser = NULL != pRequest->effectiveUser ? pRequest->effectiveUser : pRequest->pTscObj->user;
   const char* pDb = NULL != pRequest->pDb ? pRequest->pDb : pRequest->pTscObj->db;
@@ -2096,6 +2228,8 @@ int32_t scheduleQuery(SRequestObj* pRequest, SQueryPlan* pDag, SArray* pNodeList
          .pExecRes = &res,
          .source = pRequest->source,
          .secureDelete = pRequest->secureDelete,
+         .cqMode = pRequest->cqExec != NULL ? CQ_QUERY_MODE_DISPATCH : CQ_QUERY_MODE_NONE,
+         .cqVersion = pRequest->cqExec != NULL ? CQ_PROTOCOL_VERSION : 0,
          .pWorkerCb = getTaskPoolWorkerCb(),
          .firstDayOfWeek = pRequest->pTscObj->optionInfo.firstDayOfWeek,
          .txnId = pRequest->txnId,
@@ -4070,6 +4204,8 @@ static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaDat
              .pExecRes = NULL,
              .source = pRequest->source,
              .secureDelete = pRequest->secureDelete,
+             .cqMode = pRequest->cqExec != NULL ? CQ_QUERY_MODE_DISPATCH : CQ_QUERY_MODE_NONE,
+             .cqVersion = pRequest->cqExec != NULL ? CQ_PROTOCOL_VERSION : 0,
              .pWorkerCb = getTaskPoolWorkerCb(),
              .firstDayOfWeek = pRequest->pTscObj->optionInfo.firstDayOfWeek,
              .txnId = pRequest->txnId,
@@ -7429,6 +7565,18 @@ bool tscIsInRequestCallback(const SRequestObj* pRequest) {
   return pRequest != NULL && tscRequestCallbackRequest == pRequest;
 }
 
+bool clientRequestHasQueryCallback(SRequestObj* pRequest) {
+  return pRequest != NULL && atomic_load_ptr(&pRequest->body.queryFp) != NULL;
+}
+
+bool clientInvokeQueryCallbackOnce(SRequestObj* pRequest, int32_t code) {
+  if (pRequest == NULL) return false;
+  __taos_async_fn_t queryFp = (__taos_async_fn_t)atomic_exchange_ptr(&pRequest->body.queryFp, NULL);
+  if (queryFp == NULL) return false;
+  queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+  return true;
+}
+
 void doRequestCallback(SRequestObj* pRequest, int32_t code) {
   pRequest->inCallback = true;
   // The statement is done with the txn-local state: the next statement of the txn may run (before the user
@@ -7481,7 +7629,8 @@ void doRequestCallback(SRequestObj* pRequest, int32_t code) {
   tscDebug("QID:0x%" PRIx64 ", taos_query end, req:0x%" PRIx64 ", res:%p", pRequest->requestId, pRequest->self,
            pRequest);
 
-  if (pRequest->body.queryFp != NULL) {
+  __taos_async_fn_t queryFp = (__taos_async_fn_t)atomic_exchange_ptr(&pRequest->body.queryFp, NULL);
+  if (queryFp != NULL) {
     /*
      * Establish the callback context before handing control to user code, and clear
      * it after (DS 6.8). A public API the user calls from inside this callback then
@@ -7534,7 +7683,7 @@ void doRequestCallback(SRequestObj* pRequest, int32_t code) {
     wlrCallbackScopeBegin(pRequest->wlrAsyncCallId, &wlrScope);
     const SRequestObj* prevCallbackRequest = tscRequestCallbackRequest;
     tscRequestCallbackRequest = pRequest;
-    pRequest->body.queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+    queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
     tscRequestCallbackRequest = prevCallbackRequest;
     wlrCallbackScopeEnd(&wlrScope);
   }

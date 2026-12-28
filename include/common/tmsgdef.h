@@ -430,6 +430,10 @@
   TD_DEF_MSG_TYPE(TDMT_SCH_LINK_BROKEN, "link-broken", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_SCH_TASK_NOTIFY, "task-notify", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_SCH_TASK_RELEASE, "task-release", NULL, NULL)
+  // New SCH messages must be appended at the segment tail to keep existing message numbers stable.
+  TD_DEF_MSG_TYPE(TDMT_SCH_CQ_QUERY_CAPABILITY, "cq-query-capability", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_SCH_CQ_QUERY, "cq-query", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_SCH_CQ_FETCH, "cq-fetch", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_SCH_MSG)
 
 
@@ -602,6 +606,15 @@
   TD_DEF_MSG_TYPE(TDMT_MND_REBUILD_LAST_CACHE, "rebuild-last-cache", SRebuildLastCacheReq, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_KILL_LAST_CACHE, "kill-last-cache", SKillLastCacheReq, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_LAST_CACHE_TIMER, "last-cache-tmr", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_CAPABILITY, "cq-capability", SCqCapabilityReq, SCqCapabilityRsp)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_CREATE, "cq-create", SCqCreateReq, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_GET_DEFINITION, "cq-get-definition", SCqGetDefinitionReq, SCqGetDefinitionRsp)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_GET_SOURCE_BINDING, "cq-get-source-binding", SCqGetSourceBindingReq, SCqGetSourceBindingRsp)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_SUBSCRIBE_PREPARE, "cq-subscribe-prepare", SCqSubscribePrepareReq, SCqSubscribePrepareRsp)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_SUBSCRIBE_CONFIRM, "cq-subscribe-confirm", SCqSubscribeConfirmReq, SCqSubscribeConfirmRsp)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_SUBSCRIBE_STATUS, "cq-subscribe-status", SCqSubscribeStatusReq, SCqSubscribeStatusRsp)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_SUBSCRIBE_ABORT, "cq-subscribe-abort", SCqSubscribeAbortReq, SCqSubscribeAbortRsp)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_POSITION, "cq-position", SCqPositionReq, SCqPositionRsp)
   TD_CLOSE_MSG_SEG(TDMT_MND_EXT_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_XNODE_MSG)  //10 << 8
@@ -628,6 +641,11 @@
   TD_DEF_MSG_TYPE(TDMT_MND_XNODE_CONFIRM_CONTROLLER, "xnode-confirm-controller", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_EDIT_XNODE_TASK, "edit-xnode-task", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_MND_XNODE_MSG)
+
+  TD_NEW_MSG_SEG(TDMT_MND_CQ_MSG)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_COMMIT, "cq-commit", SCqCommitReq, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_CQ_SEEK_TOPIC, "cq-seek-topic", SCqSeekReq, NULL)
+  TD_CLOSE_MSG_SEG(TDMT_MND_CQ_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MAX_MSG)  // msg end mark
   TD_CLOSE_MSG_SEG(TDMT_MAX_MSG)

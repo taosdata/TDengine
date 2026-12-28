@@ -789,6 +789,41 @@ _err:
   return NULL;
 }
 
+SNode* createUnqualifiedColumnExpr(SAstCreateContext* pCxt, SToken* pColumnName) {
+  CHECK_PARSER_STATUS(pCxt);
+  ECqWindowParamKind kind = 0;
+  if ((pCxt->cqQuery || NULL != pCxt->pQueryCxt->pCqContext) && TK_NK_ID == pColumnName->type) {
+    if (pColumnName->n == sizeof("_cqstart") - 1 && 0 == strncasecmp(pColumnName->z, "_cqstart", pColumnName->n)) {
+      kind = CQ_WINDOW_PARAM_START;
+    } else if (pColumnName->n == sizeof("_cqend") - 1 && 0 == strncasecmp(pColumnName->z, "_cqend", pColumnName->n)) {
+      kind = CQ_WINDOW_PARAM_END;
+    }
+  }
+  if (0 == kind) {
+    return createRawExprNode(pCxt, pColumnName, createColumnNode(pCxt, NULL, pColumnName));
+  }
+
+  SCqWindowParamNode* pParam = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_CQ_WINDOW_PARAM, (SNode**)&pParam);
+  CHECK_MAKE_NODE(pParam);
+  pParam->kind = kind;
+  parserDebug("parsed continuous query window parameter, kind:%d", kind);
+  return createRawExprNode(pCxt, pColumnName, (SNode*)pParam);
+_err:
+  return NULL;
+}
+
+SNode* createCqLiteralNode(SAstCreateContext* pCxt, SToken* pToken) {
+  SNode* pNode = releaseRawExprNode(pCxt, createUnqualifiedColumnExpr(pCxt, pToken));
+  if (NULL != pNode && nodeType(pNode) != QUERY_NODE_CQ_WINDOW_PARAM) {
+    nodesDestroyNode(pNode);
+    pCxt->errCode = TSDB_CODE_PAR_SYNTAX_ERROR;
+    parserError("CQ literal requires an unqualified window marker");
+    return NULL;
+  }
+  return pNode;
+}
+
 /**
  * @param type: 1 with mask; 0 without mask
  */
@@ -9316,6 +9351,113 @@ _err:
   return NULL;
 }
 
+SNode* createCqTopicStmt(SAstCreateContext* pCxt, bool ignoreExists, SToken* pTopicName) {
+  SCreateTopicStmt* pStmt = (SCreateTopicStmt*)createCreateTopicStmtUseQuery(pCxt, ignoreExists, pTopicName, NULL, false);
+  CHECK_MAKE_NODE(pStmt);
+  pStmt->pCqOptions = taosMemoryCalloc(1, sizeof(*pStmt->pCqOptions));
+  CHECK_OUT_OF_MEM(pStmt->pCqOptions);
+  return (SNode*)pStmt;
+_err:
+  nodesDestroyNode((SNode*)pStmt);
+  return NULL;
+}
+
+SNode* setCqTopicOption(SAstCreateContext* pCxt, SNode* pNode, SCqTopicOption option) {
+  CHECK_PARSER_STATUS(pCxt);
+  SCqTopicOptions* pOptions = ((SCreateTopicStmt*)pNode)->pCqOptions;
+  SNode** ppValue = NULL;
+  switch (option.kind) {
+    case CQ_TOPIC_OPTION_TYPE:
+      ppValue = &pOptions->pType;
+      if (0 != strcasecmp(((SValueNode*)option.pValue)->literal, "cq")) {
+        pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
+                                              "Continuous query topic type must be cq");
+        goto _err;
+      }
+      break;
+    case CQ_TOPIC_OPTION_START:
+      ppValue = &pOptions->pStart;
+      break;
+    case CQ_TOPIC_OPTION_END:
+      ppValue = &pOptions->pEnd;
+      break;
+    case CQ_TOPIC_OPTION_INTERVAL:
+      ppValue = &pOptions->pInterval;
+      break;
+    case CQ_TOPIC_OPTION_DELAY:
+      ppValue = &pOptions->pDelay;
+      break;
+  }
+
+  if (NULL != *ppValue) {
+    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
+                                          "Duplicate continuous query topic option");
+    goto _err;
+  }
+  *ppValue = option.pValue;
+  return pNode;
+_err:
+  parserError("failed to parse continuous query topic option, kind:%d, code:%s", option.kind, tstrerror(pCxt->errCode));
+  nodesDestroyNode(option.pValue);
+  nodesDestroyNode(pNode);
+  return NULL;
+}
+
+SNode* beginCqTopicQuery(SAstCreateContext* pCxt, SNode* pNode, const SToken* pAs) {
+  CHECK_PARSER_STATUS(pCxt);
+  SCreateTopicStmt* pStmt = (SCreateTopicStmt*)pNode;
+  const SCqTopicOptions* pOptions = pStmt->pCqOptions;
+  if (NULL == pOptions->pType || NULL == pOptions->pStart || NULL == pOptions->pInterval || NULL == pOptions->pDelay) {
+    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
+                                          "Continuous query topic requires type, start, interval and delay");
+    goto _err;
+  }
+  const char* pStart = pAs->z + pAs->n;
+  while (isspace((unsigned char)*pStart)) {
+    ++pStart;
+  }
+  if (NULL == pCxt->pQueryCxt->pOriginalSql) {
+    pStmt->pQuerySql = taosStrdup(pStart);
+    CHECK_OUT_OF_MEM(pStmt->pQuerySql);
+  }
+  pCxt->cqQueryBodyPos = pStart - pCxt->pQueryCxt->pSql;
+  pCxt->cqQuery = true;
+  return pNode;
+_err:
+  parserError("failed to validate continuous query topic options, code:%s", tstrerror(pCxt->errCode));
+  nodesDestroyNode(pNode);
+  return NULL;
+}
+
+SNode* finishCqTopicStmt(SAstCreateContext* pCxt, SNode* pNode, SNode* pQuery) {
+  SCreateTopicStmt* pStmt = (SCreateTopicStmt*)pNode;
+  pCxt->cqQuery = false;
+  CHECK_PARSER_STATUS(pCxt);
+  const char* pOriginalSql = pCxt->pQueryCxt->pOriginalSql;
+  if (pCxt->statementEnd < pCxt->cqQueryBodyPos ||
+      (NULL != pOriginalSql && pCxt->statementEnd > pCxt->pQueryCxt->sqlLen)) {
+    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
+                                          "Invalid continuous query statement boundary");
+    goto _err;
+  }
+  size_t queryLen = pCxt->statementEnd - pCxt->cqQueryBodyPos;
+  if (NULL != pOriginalSql) {
+    pStmt->pQuerySql = taosStrndup(pOriginalSql + pCxt->cqQueryBodyPos, queryLen);
+    CHECK_OUT_OF_MEM(pStmt->pQuerySql);
+  } else {
+    pStmt->pQuerySql[queryLen] = '\0';
+  }
+  pStmt->pQuery = pQuery;
+  parserDebug("parsed continuous query topic, hasEnd:%d, queryLen:%" PRIzu, NULL != pStmt->pCqOptions->pEnd,
+              queryLen);
+  return pNode;
+_err:
+  parserError("failed to construct continuous query topic, code:%s", tstrerror(pCxt->errCode));
+  nodesDestroyNode(pQuery);
+  nodesDestroyNode(pNode);
+  return NULL;
+}
+
 SNode* createCreateTopicStmtUseDb(SAstCreateContext* pCxt, bool ignoreExists, SToken* pTopicName, SToken* pSubDbName,
                                   int8_t withMeta) {
   CHECK_PARSER_STATUS(pCxt);
@@ -9366,6 +9508,20 @@ SNode* createDropTopicStmt(SAstCreateContext* pCxt, bool ignoreNotExists, SToken
   pStmt->force = force;
   return (SNode*)pStmt;
 _err:
+  return NULL;
+}
+
+SNode* createSeekTopicStmt(SAstCreateContext* pCxt, SToken* pTopicName, SNode* pTime) {
+  CHECK_PARSER_STATUS(pCxt);
+  CHECK_NAME(checkTopicName(pCxt, pTopicName));
+  SSeekTopicStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_SEEK_TOPIC_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  COPY_STRING_FORM_ID_TOKEN(pStmt->topicName, pTopicName);
+  pStmt->pTime = pTime;
+  return (SNode*)pStmt;
+_err:
+  nodesDestroyNode(pTime);
   return NULL;
 }
 

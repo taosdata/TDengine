@@ -520,6 +520,13 @@ void qwFreeTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
 
   // NO need to release dataConnInfo
 
+  if (ctx->cqReplyConnInfo.handle != NULL) {
+    QW_TASK_DLOG("release pending CQ fetch reply, seq:%" PRIu64 ", refId:%" PRId64,
+                 ctx->cqInFlightSeq, ctx->cqReplyConnInfo.refId);
+    tmsgReleaseHandle(&ctx->cqReplyConnInfo, TAOS_CONN_SERVER, ctx->rspCode);
+    memset(&ctx->cqReplyConnInfo, 0, sizeof(ctx->cqReplyConnInfo));
+  }
+
   if (ctx->pPendingShardFetches != NULL) {
     taosArrayDestroy(ctx->pPendingShardFetches);
     ctx->pPendingShardFetches = NULL;
@@ -600,6 +607,8 @@ void qwFreeTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
   ctx->paraSubEndPoints = NULL;
   qReleaseParaTableListSnapshot(ctx->pParaTableList);
   ctx->pParaTableList = NULL;
+
+  qwCqFetchClearCache(ctx);
 
   taosArrayDestroy(ctx->tbInfo);
 

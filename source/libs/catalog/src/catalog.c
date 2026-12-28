@@ -2680,6 +2680,7 @@ static int32_t ctgGetCachedExtSourceInfo(SCatalog* pCtg, const char* sourceName,
   tstrncpy(pInfo->options, pEntry->source.options, sizeof(pInfo->options));
   pInfo->meta_version = pEntry->source.meta_version;
   pInfo->create_time  = pEntry->source.create_time;
+  pInfo->sourceInstanceId = pEntry->source.sourceInstanceId;
   code = extCapClone(&pEntry->capability, &pInfo->capability);
   CTG_UNLOCK(CTG_READ, &pEntry->entryLock);
 
@@ -2699,8 +2700,8 @@ int32_t catalogGetExtSourceInfo(SCatalog* pCtg, const char* sourceName, SExtSour
   CTG_API_LEAVE(ctgGetCachedExtSourceInfo(pCtg, sourceName, ppInfo));
 }
 
-int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
-                                    SExtSourceInfo** ppInfo) {
+static int32_t catalogSyncGetExtSourceInfoImpl(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
+                                              SExtSourceInfo** ppInfo, bool cqSourceBinding) {
   CTG_API_ENTER();
   int32_t code = 0;
   if (NULL == pCtg || NULL == pConn || NULL == sourceName || NULL == ppInfo) {
@@ -2712,14 +2713,14 @@ int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, con
   }
 
   // Try local cache first.
-  code = ctgGetCachedExtSourceInfo(pCtg, sourceName, ppInfo);
+  code = cqSourceBinding ? TSDB_CODE_SUCCESS : ctgGetCachedExtSourceInfo(pCtg, sourceName, ppInfo);
   if (TSDB_CODE_SUCCESS == code && NULL != *ppInfo) {
     CTG_API_LEAVE(TSDB_CODE_SUCCESS);
   }
 
   // Cache miss  -  sync fetch from mnode.
   SGetExtSourceRsp rsp = {0};
-  code = ctgGetExtSourceFromMnode(pCtg, pConn, sourceName, &rsp, NULL);
+  code = ctgGetExtSourceFromMnode(pCtg, pConn, sourceName, &rsp, NULL, cqSourceBinding);
   if (TSDB_CODE_SUCCESS != code) {
     if (TSDB_CODE_EXT_SOURCE_NOT_FOUND == code) {
       ctgDebug("catalogSyncGetExtSourceInfo: source '%s' not found", sourceName);
@@ -2749,6 +2750,7 @@ int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, con
   tstrncpy(pInfo->options, rsp.options, sizeof(pInfo->options));
   pInfo->meta_version = rsp.meta_version;
   pInfo->create_time  = rsp.create_time;
+  pInfo->sourceInstanceId = rsp.sourceInstanceId;
   code = extLoadSourceDialectDefaults(pInfo->type, pInfo->options, &pInfo->capability);
   if (TSDB_CODE_SUCCESS != code) {
     extCapDestroy(&pInfo->capability);
@@ -2758,6 +2760,16 @@ int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, con
 
   *ppInfo = pInfo;
   CTG_API_LEAVE(TSDB_CODE_SUCCESS);
+}
+
+int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
+                                    SExtSourceInfo** ppInfo) {
+  return catalogSyncGetExtSourceInfoImpl(pCtg, pConn, sourceName, ppInfo, false);
+}
+
+int32_t catalogSyncGetCqSourceBinding(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
+                                      SExtSourceInfo** ppInfo) {
+  return catalogSyncGetExtSourceInfoImpl(pCtg, pConn, sourceName, ppInfo, true);
 }
 int32_t catalogRemoveExtSource(SCatalog* pCtg, const char* sourceName) {
   CTG_API_ENTER();

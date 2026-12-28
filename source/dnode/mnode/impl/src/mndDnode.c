@@ -349,6 +349,7 @@ static int32_t mndInspectSdbRaw(SSdbRaw *raw, void *param) {
 int32_t mndInspectSdb(const char *path, bool encrypted, SArray *dnodes,
                       int64_t *index, int64_t *term, int32_t *transactions) {
   SSdb head = {0};
+  mndSetTransFileVersionClassifier(&head);
   SMndInspectSdb inspect = {.dnodes = dnodes};
   size_t         before = taosArrayGetSize(dnodes);
   int32_t code = sdbInspectFile(path, encrypted, &head, mndInspectSdbRaw, &inspect);
@@ -410,7 +411,10 @@ static int32_t mndRewriteSdbDnodeRaw(SSdbRaw *raw, void *param,
 int32_t mndRewriteSdbDnodes(const char *path, bool encrypted,
                             const SArray *pEndpoints, int32_t *rewritten) {
   SMndRewriteSdbDnodes rewrite = {.endpoints = pEndpoints};
-  int32_t code = sdbRewriteFile(path, encrypted, mndRewriteSdbDnodeRaw, &rewrite);
+  SSdb classifiers = {0};
+  mndSetTransFileVersionClassifier(&classifiers);
+  int32_t code = sdbRewriteFileWithClassifiers(path, encrypted, &classifiers,
+                                                mndRewriteSdbDnodeRaw, &rewrite);
   if (code == 0) *rewritten = rewrite.rewritten;
   return code;
 }

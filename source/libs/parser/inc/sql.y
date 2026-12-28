@@ -1702,6 +1702,30 @@ with_meta(A) ::= WITH META AS.                                                  
 with_meta(A) ::= ONLY META AS.                                                    { A = 2; }
 
 cmd ::= CREATE TOPIC not_exists_opt(A) topic_name(B) AS query_or_subquery(C).     { pCxt->pRootNode = createCreateTopicStmtUseQuery(pCxt, A, &B, C, false); }
+cmd ::= cq_topic_query_prefix(A) query_or_subquery(B).                            { pCxt->pRootNode = finishCqTopicStmt(pCxt, A, B); }
+
+cq_topic_head(A) ::= CREATE TOPIC not_exists_opt(B) topic_name(C) OPTIONS NK_LP.   { A = createCqTopicStmt(pCxt, B, &C); }
+cq_topic_options(A) ::= cq_topic_head(B) cq_topic_option(C).                       { A = setCqTopicOption(pCxt, B, C); }
+cq_topic_options(A) ::= cq_topic_options(B) NK_COMMA cq_topic_option(C).           { A = setCqTopicOption(pCxt, B, C); }
+cq_topic_query_prefix(A) ::= cq_topic_options(B) NK_RP AS(C).                      { A = beginCqTopicQuery(pCxt, B, &C); }
+
+%type cq_topic_option                                                            { SCqTopicOption }
+%destructor cq_topic_option                                                      { nodesDestroyNode($$.pValue); }
+cq_topic_option(A) ::= TYPE NK_LP NK_STRING(B) NK_RP.                             { A.kind = CQ_TOPIC_OPTION_TYPE; A.pValue = createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &B); }
+cq_topic_option(A) ::= START NK_LP cq_topic_time(B) NK_RP.                         { A.kind = CQ_TOPIC_OPTION_START; A.pValue = B; }
+cq_topic_option(A) ::= END NK_LP cq_topic_time(B) NK_RP.                           { A.kind = CQ_TOPIC_OPTION_END; A.pValue = B; }
+cq_topic_option(A) ::= INTERVAL NK_LP duration_literal_no_placeholder(B) NK_RP.   { A.kind = CQ_TOPIC_OPTION_INTERVAL; A.pValue = releaseRawExprNode(pCxt, B); }
+cq_topic_option(A) ::= NK_ID(B) NK_LP NK_INTEGER(C) NK_RP.                         {
+                                                                                    A.kind = CQ_TOPIC_OPTION_DELAY;
+                                                                                    if (B.n != sizeof("delay") - 1 || 0 != strncasecmp(B.z, "delay", B.n)) {
+                                                                                      pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR, "Unknown continuous query option");
+                                                                                      parserError("unknown continuous query topic option, code:%s", tstrerror(pCxt->errCode));
+                                                                                    }
+                                                                                    A.pValue = createValueNode(pCxt, TSDB_DATA_TYPE_BIGINT, &C);
+                                                                                  }
+cq_topic_time(A) ::= signed_integer(B).                                           { A = B; }
+cq_topic_time(A) ::= NK_STRING(B).                                                { A = createValueNode(pCxt, TSDB_DATA_TYPE_BINARY, &B); }
+
 cmd ::= CREATE TOPIC not_exists_opt(A) topic_name(B) with_meta(D)
   DATABASE db_name(C).                                                            { pCxt->pRootNode = createCreateTopicStmtUseDb(pCxt, A, &B, &C, D); }
 cmd ::= CREATE TOPIC not_exists_opt(A) topic_name(B) with_meta(E)
@@ -1709,6 +1733,7 @@ cmd ::= CREATE TOPIC not_exists_opt(A) topic_name(B) with_meta(E)
 
 cmd ::= RELOAD TOPIC exists_opt(A) topic_name(B) AS query_or_subquery(C).         { pCxt->pRootNode = createCreateTopicStmtUseQuery(pCxt, A, &B, C, true); }
 cmd ::= DROP TOPIC exists_opt(A) force_opt(C) topic_name(B).                             { pCxt->pRootNode = createDropTopicStmt(pCxt, A, &B, C); }
+cmd ::= SEEK TOPIC topic_name(B) OFFSET signed_literal(C).                               { pCxt->pRootNode = createSeekTopicStmt(pCxt, &B, C); }
 cmd ::= DROP CONSUMER GROUP exists_opt(A) force_opt(D) cgroup_name(B) ON topic_name(C).  { pCxt->pRootNode = createDropCGroupStmt(pCxt, A, &B, &C, D); }
 
 /************************************************ desc/describe *******************************************************/
@@ -2392,6 +2417,7 @@ signed_literal(A) ::= duration_literal(B).                                      
 signed_literal(A) ::= NULL(B).                                                    { A = createValueNode(pCxt, TSDB_DATA_TYPE_NULL, &B); }
 signed_literal(A) ::= literal_func(B).                                            { A = releaseRawExprNode(pCxt, B); }
 signed_literal(A) ::= NK_QUESTION(B).                                             { A = createPlaceholderValueNode(pCxt, &B); }
+signed_literal(A) ::= NK_ID(B).                                                   { A = createCqLiteralNode(pCxt, &B); }
 signed_literal(A) ::= binary_literal(B).                                          { A = createBinaryLiteralValueNode(pCxt, &B); }
 signed_literal(A) ::= NK_PLUS binary_literal(B).                                  { A = markUnaryPlusBinaryLiteral(createBinaryLiteralValueNode(pCxt, &B)); }
 signed_literal(A) ::= NK_MINUS binary_literal(B).                                 { A = markBinaryLiteralValue(createBinaryLiteralValueNode(pCxt, &B), VALUE_FLAG_BINARY_LITERAL_NUMERIC | VALUE_FLAG_BINARY_LITERAL_NEGATIVE); }
@@ -2414,6 +2440,8 @@ non_reserved_keyword(A) ::= ACCOUNTS(B).                                        
 non_reserved_keyword(A) ::= TABLES(B).                                            { A = B; }
 non_reserved_keyword(A) ::= USERS(B).                                             { A = B; }
 non_reserved_keyword(A) ::= SCORES(B).                                            { A = B; }
+// SEEK only starts a statement as `SEEK TOPIC ...`; in every other position it stays a usable name.
+non_reserved_keyword(A) ::= SEEK(B).                                              { A = B; }
 
 %type db_name                                                                     { SToken }
 %destructor db_name                                                               { }
@@ -2442,6 +2470,7 @@ column_name(A) ::= SOURCE(B).                                                   
 column_name(A) ::= SOURCES(B).                                                    { A = B; }
 column_name(A) ::= EXTERNAL(B).                                                   { A = B; }
 column_name(A) ::= REFRESH(B).                                                    { A = B; }
+column_name(A) ::= SEEK(B).                                                       { A = B; }
 
 %type function_name                                                               { SToken }
 %destructor function_name                                                         { }
@@ -2615,7 +2644,7 @@ expression(A) ::= expr_or_subquery(B) NK_RSHIFT expr_or_subquery(C).            
 expression_list(A) ::= expr_or_subquery(B).                                       { A = createNodeList(pCxt, releaseRawExprNode(pCxt, B)); }
 expression_list(A) ::= expression_list(B) NK_COMMA expr_or_subquery(C).           { A = addNodeToList(pCxt, B, releaseRawExprNode(pCxt, C)); }
 
-column_reference(A) ::= column_name(B).                                           { A = createRawExprNode(pCxt, &B, createColumnNode(pCxt, NULL, &B)); }
+column_reference(A) ::= column_name(B).                                           { A = createUnqualifiedColumnExpr(pCxt, &B); }
 column_reference(A) ::= table_name(B) NK_DOT column_name(C).                      { A = createRawExprNodeExt(pCxt, &B, &C, createColumnNode(pCxt, &B, &C)); }
 column_reference(A) ::= NK_PH(B) TBNAME NK_DOT column_name(C).                    {
                                                                                     SToken qualifier = {sizeof("%%tbname") - 1, TK_NK_ID, "%%tbname"};
@@ -3448,9 +3477,10 @@ state_window_opt(A) ::= EXTEND NK_LP extend_literal(B) NK_RP ZEROTH_STATE NK_LP 
 sliding_opt(A) ::= .                                                              { A = NULL; }
 sliding_opt(A) ::= SLIDING NK_LP interval_sliding_duration_literal(B) NK_RP.      { A = releaseRawExprNode(pCxt, B); }
 
-interval_sliding_duration_literal(A) ::= NK_VARIABLE(B).                          { A = createRawExprNode(pCxt, &B, createDurationValueNode(pCxt, &B)); }
-interval_sliding_duration_literal(A) ::= NK_STRING(B).                            { A = createRawExprNode(pCxt, &B, createDurationValueNode(pCxt, &B)); }
-interval_sliding_duration_literal(A) ::= NK_INTEGER(B).                           { A = createRawExprNode(pCxt, &B, createDurationValueNode(pCxt, &B)); }
+duration_literal_no_placeholder(A) ::= NK_VARIABLE(B).                            { A = createRawExprNode(pCxt, &B, createDurationValueNode(pCxt, &B)); }
+duration_literal_no_placeholder(A) ::= NK_STRING(B).                              { A = createRawExprNode(pCxt, &B, createDurationValueNode(pCxt, &B)); }
+duration_literal_no_placeholder(A) ::= NK_INTEGER(B).                             { A = createRawExprNode(pCxt, &B, createDurationValueNode(pCxt, &B)); }
+interval_sliding_duration_literal(A) ::= duration_literal_no_placeholder(B).       { A = B; }
 interval_sliding_duration_literal(A) ::= NK_QUESTION(B).                         { A = createRawExprNode(pCxt, &B, createDurationPlaceholderValueNode(pCxt, &B)); }
 
 

@@ -1156,6 +1156,10 @@ char* tmq_get_json_meta(TAOS_RES* res) {
   char*   string = NULL;
   RAW_LOG_START
   RAW_NULL_CHECK(res);
+  if (TD_RES_CQ(res)) {
+    terrno = TSDB_CODE_OPS_NOT_SUPPORT;
+    RAW_RETURN_CHECK(terrno);
+  }
   RAW_FALSE_CHECK(TD_RES_TMQ_META(res) || TD_RES_TMQ_METADATA(res) || TD_RES_TMQ_BATCH_META(res));
 
   SMqRspObj* rspObj = (SMqRspObj*)res;

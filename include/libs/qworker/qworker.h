@@ -97,6 +97,10 @@ typedef struct SQWMsg {
 
   int64_t txnId;
   int8_t firstDayOfWeek;
+  int8_t cqMode;
+  int8_t cqVersion;
+  int64_t cqStartupId;
+  int32_t cqOriginalMsgType;
   SQWMsgInfo     msgInfo;
   SRpcHandleInfo connInfo;
   SArray       **subEndPoints;
@@ -110,6 +114,19 @@ typedef struct SQWMsg {
 } SQWMsg;
 
 int32_t qWorkerInit(int8_t nodeType, int32_t nodeId, void **qWorkerMgmt, const SMsgCb *pMsgCb);
+
+int64_t qWorkerGetCqStartupId(void);
+int64_t qWorkerGetCqStartupIdFor(void *qWorkerMgmt);
+
+int32_t qWorkerGetCqCapability(void *qWorkerMgmt, int8_t nodeType, int32_t nodeId,
+                               uint64_t requiredCapabilities, SCqWorkerCapabilityRsp *response);
+
+int32_t qWorkerValidateCqQuery(void *qWorkerMgmt, const SSubQueryMsg *message);
+
+int32_t qWorkerValidateCqFetch(void *qWorkerMgmt, const SResFetchReq *message);
+
+int32_t qWorkerProcessCqCapabilityMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg,
+                                      int8_t nodeType, int32_t nodeId);
 
 int32_t qWorkerAbortPreprocessQueryMsg(void *qWorkerMgmt, SRpcMsg *pMsg);
 
@@ -153,6 +170,10 @@ int32_t qWorkerProcessLocalBlockFetch(void *pMgmt, uint64_t sId, uint64_t qId, u
                                       uint64_t outputShardVersion, uint64_t exchangeId,
                                       struct SOperatorParam *pParam, localFetchDeliveryFp deliverFp,
                                       void *deliverParam, void (*freeParam)(void *));
+
+int32_t qWorkerProcessLocalCqFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64_t cId, uint64_t tId,
+                                   int64_t rId, int32_t eId, const SResFetchReq *cqReq, void **pRsp,
+                                   SArray *explainRes);
 
 int32_t qWorkerDbgEnableDebug(char *option);
 

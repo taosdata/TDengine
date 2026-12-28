@@ -747,6 +747,16 @@ Below are the business error codes for each module.
 | 0x8000401B | Invalid TMQ commit cursor | The cursor is empty, truncated, unsupported, or malformed | Poll again and export a new cursor |
 | 0x8000401C | TMQ commit cursor target mismatch | The cursor topic, group, or vgroup does not match the current consumer assignment | Poll again from the current consumer and export a new cursor |
 | 0x8000401D | TMQ commit cursor belongs to an expired session | The cursor belongs to an old consumer or subscription generation | Wait for redelivery by the new consumer and submit a new cursor |
+| 0x8000401E | Continuous query completed | The continuous query has reached its specified end position. | Stop fetching this topic or adjust the continuous query time range. |
+| 0x8000401F | Continuous query context lost | The execution context for the current continuous query window was lost. | Follow continuous query recovery to execute the current window again. |
+| 0x80004020 | Continuous query consumer group occupied | The continuous query consumer group already has an active consumer. | Use another consumer group or wait for the existing consumer to leave. |
+| 0x80004021 | Continuous query consumer group does not exist | The specified continuous query consumer group does not exist. | Check the consumer group name and current subscription state. |
+| 0x80004022 | Invalid continuous query time  | The continuous query timestamp, time range, interval, or delay is invalid.            | Check the time parameters and database precision.                  |
+| 0x80004023 | Continuous query time overflow | A continuous query time conversion or window calculation exceeds the supported range. | Reduce the time parameters or adjust the database precision.       |
+| 0x80004024 | Continuous query operation is not supported | The current environment or configuration does not support the requested continuous query operation, such as string time input or calendar intervals on some platforms. | Use integer milliseconds and fixed intervals on the platform, or use an environment that supports the operation. |
+| 0x80004025 | Continuous query state is stale | The request contains a stale continuous query instance, consumer group, or initialization state. | Retrieve the current continuous query definition and consumer group state. |
+| 0x80004026 | Continuous query source precision changed | The current source timestamp precision differs from the precision captured when the continuous query was created. | Check source changes and recreate the continuous query topic with the current precision. |
+| 0x80004027 | Continuous query topics cannot be mixed with ordinary topics in one subscription | A subscription contains both continuous query topics and ordinary topics. | Subscribe continuous query topics and ordinary topics with separate subscriptions or consumer groups. |
 
 #### TDgpt
 

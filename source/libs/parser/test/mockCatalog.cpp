@@ -480,7 +480,13 @@ int32_t __catalogGetTableDistVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, con
 
 int32_t __catalogGetDBVgVersion(SCatalog* pCtg, const char* dbFName, int32_t* version, int64_t* dbId, int32_t* tableNum,
                                 int64_t* stateTs) {
-  return 0;
+  SDbInfo info = {};
+  int32_t code = g_mockCatalogService->catalogGetDBInfo(dbFName, &info);
+  if (version) *version = info.vgVer;
+  if (dbId) *dbId = info.dbId;
+  if (tableNum) *tableNum = 0;
+  if (stateTs) *stateTs = 0;
+  return code;
 }
 
 int32_t __catalogGetDBVgList(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName, SArray** pVgList) {
@@ -492,14 +498,12 @@ int32_t __catalogGetDBCfg(SCatalog* pCtg, SRequestConnInfo* pConn, const char* d
 }
 
 int32_t __catalogChkAuth(SCatalog* pCtg, SRequestConnInfo* pConn, SUserAuthInfo *pAuth, SUserAuthRes* pRes) {
-  pRes->pass[0] = true;
-  return 0;
+  return g_mockCatalogService->catalogCheckAuth(pAuth, pRes);
 }
 
 int32_t __catalogChkAuthFromCache(SCatalog* pCtg, SUserAuthInfo *pAuth, SUserAuthRes* pRes, SUserAuthRsp* pRsp) {
-  pRes->pass[0] = true;
   pRsp->exists = 1;
-  return 0;
+  return g_mockCatalogService->catalogCheckAuth(pAuth, pRes);
 }
 
 int32_t __catalogGetUdfInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* funcName, SFuncInfo* pInfo) {

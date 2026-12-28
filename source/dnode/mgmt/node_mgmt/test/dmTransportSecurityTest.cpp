@@ -280,6 +280,32 @@ TEST_F(DmTransportSecurityTest, InvalidMsgTypesAreRejectedBeforeHandlerLookup) {
   }
 }
 
+TEST(DmTransportCqRetryTest, CqExecutionNeverUsesTransportFallback) {
+  const int32_t retryCodes[] = {
+      TSDB_CODE_RPC_NETWORK_UNAVAIL,
+      TSDB_CODE_RPC_BROKEN_LINK,
+      TSDB_CODE_MNODE_NOT_FOUND,
+      TSDB_CODE_RPC_SOMENODE_NOT_CONNECTED,
+      TSDB_CODE_SYN_NOT_LEADER,
+      TSDB_CODE_SYN_RESTORING,
+      TSDB_CODE_VND_STOPPED,
+      TSDB_CODE_APP_IS_STARTING,
+      TSDB_CODE_APP_IS_STOPPING,
+  };
+  const tmsg_t cqTypes[] = {
+      TDMT_SCH_CQ_QUERY_CAPABILITY,
+      TDMT_SCH_CQ_QUERY,
+      TDMT_SCH_CQ_FETCH,
+  };
+  for (int32_t code : retryCodes) {
+    for (tmsg_t type : cqTypes) {
+      EXPECT_FALSE(dmShouldRetryRpc(code, type)) << "code=" << code << " type=" << type;
+    }
+  }
+
+  EXPECT_TRUE(dmShouldRetryRpc(TSDB_CODE_RPC_NETWORK_UNAVAIL, TDMT_MND_CQ_CREATE));
+}
+
 }  // namespace
 
 extern "C" {

@@ -29,6 +29,8 @@
 extern "C" {
 #endif
 
+struct SSdb;
+
 /* ------------------------ TYPES EXPOSED ------------------------ */
 typedef struct SMnode SMnode;
 typedef int32_t (*FMndXnodeWrite)(SMnode *pMnode, void *arg);
@@ -48,6 +50,7 @@ int32_t mndRestoreMapDnodeId(const SArray *pDnodes, int32_t sourceId);
 // a failure leaves `dnodes` as it was.
 int32_t mndInspectSdb(const char *path, bool encrypted, SArray *dnodes,
                       int64_t *index, int64_t *term, int32_t *transactions);
+void    mndSetTransFileVersionClassifier(struct SSdb *pSdb);
 int32_t mndInspectTxnSeq(const void *body, int32_t len, bool *safe);
 // Rewrites the dnode endpoints in the snapshot of a stopped instance, in place.
 // `pEndpoints` holds the new endpoint of every dnode. `rewritten` is written
@@ -110,6 +113,7 @@ void mndStopStreamReload(void);
 int32_t   mndIsCatchUp(SMnode *pMnode);
 ESyncRole mndGetRole(SMnode *pMnode);
 int64_t   mndGetTerm(SMnode *pMnode);
+bool      mndReadyForTest(SMnode *pMnode);
 
 int32_t mndGetArbToken(SMnode *pMnode, char *outToken);
 

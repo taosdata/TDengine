@@ -17,6 +17,7 @@
 
 #define _DEFAULT_SOURCE
 #include "mndSubscribe.h"
+#include "mndCq.h"
 #include "mndConsumer.h"
 #include "mndPrivilege.h"
 #include "mndShow.h"
@@ -30,6 +31,7 @@
 
 #define MND_SUBSCRIBE_VER_NUMBER   5
 #define MND_SUBSCRIBE_RESERVE_SIZE 64
+#define MND_CQ_SUB_SHOW_ITER_MAGIC UINT64_C(0x4351535542495445)
 
 //#define MND_CONSUMER_LOST_HB_CNT          6
 
@@ -43,8 +45,31 @@ static int32_t  mndSubActionUpdate(SSdb *pSdb, SMqSubscribeObj *pOldSub, SMqSubs
 static int32_t  mndProcessRebalanceReq(SRpcMsg *pMsg);
 static int32_t  mndProcessDropCgroupReq(SRpcMsg *pMsg);
 static int32_t  mndRetrieveSubscribe(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
-static void     mndCancelGetNextSubscribe(SMnode *pMnode, void *pIter);
+static void     mndCancelCqSubscriptionShowIter(SMnode *pMnode, void *pIter);
 static int32_t  mndCheckConsumer(SRpcMsg *pMsg, SHashObj *hash, SHashObj *rebSubKeyHash);
+
+typedef struct {
+  uint64_t magic;
+  void    *subIter;
+  void    *cqIter;
+  int64_t  cqResumeInstanceId;
+  int32_t  cqResumeGroupIndex;
+  int8_t   phase;
+} SMdCqSubscriptionShowIter;
+
+static SMdCqSubscriptionShowIter *mndAcquireCqSubscriptionShowIter(SShowObj *pShow) {
+  if (pShow == NULL) return NULL;
+  SMdCqSubscriptionShowIter *iter = (SMdCqSubscriptionShowIter *)pShow->pIter;
+  if (iter == NULL) {
+    iter = (SMdCqSubscriptionShowIter *)taosMemoryCalloc(1, sizeof(*iter));
+    if (iter == NULL) return NULL;
+    iter->magic = MND_CQ_SUB_SHOW_ITER_MAGIC;
+    pShow->pIter = iter;
+  } else if (iter->magic != MND_CQ_SUB_SHOW_ITER_MAGIC) {
+    return NULL;
+  }
+  return iter;
+}
 
 static int32_t compareInt32(const void *a, const void *b) {
   int32_t va = *(const int32_t *)a;
@@ -213,7 +238,7 @@ int32_t mndInitSubscribe(SMnode *pMnode) {
   mndSetMsgHandle(pMnode, TDMT_MND_TMQ_DROP_CGROUP_RSP, mndTransProcessRsp);
 
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_SUBSCRIPTIONS, mndRetrieveSubscribe);
-  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_SUBSCRIPTIONS, mndCancelGetNextSubscribe);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_SUBSCRIPTIONS, mndCancelCqSubscriptionShowIter);
 
   return sdbSetTable(pMnode->pSdb, table);
 }
@@ -946,7 +971,10 @@ static int32_t mndPersistRebResult(SMnode *pMnode, SRpcMsg *pMsg, const SMqRebOu
   char cgroup[TSDB_CGROUP_LEN] = {0};
   mndSplitSubscribeKey(pOutput->pSub->key, topic, cgroup, true);
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_DB_INSIDE, pMsg, "tmq-reb");
+  // Ordinary subscriptions only need per-subscription serialization. CQ subscriptions also share CQ
+  // state tables, so they keep the global conflict scope.
+  int32_t conflict = pOutput->pSub->subType == TOPIC_SUB_TYPE__CQ ? TRN_CONFLICT_GLOBAL : TRN_CONFLICT_DB_INSIDE;
+  pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, conflict, pMsg, "tmq-reb");
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) code = terrno;
@@ -1142,12 +1170,23 @@ static void checkForVgroupSplitOrTransform(SMnode *pMnode, SMqConsumerObj *pCons
   }
 }
 
+static bool isSessionOffLine(int32_t hbStatus, SMqConsumerObj *pConsumer) {
+  return hbStatus * tsMqRebalanceInterval * 1000 >= pConsumer->sessionTimeoutMs;
+}
+
 static int32_t checkOneConsumer(SMqConsumerObj *pConsumer, SMnode *pMnode, SRpcMsg *pMsg, SHashObj *rebSubHash,
                                 SHashObj *rebSubKeyHash) {
   int32_t code = 0;
   int32_t lino = 0;
+  bool cqLive = false;
+  bool cqPending = false;
+  bool cqActive = false;
+  bool consumerLocked = false;
   PRINT_LOG_START
+  MND_TMQ_RETURN_CHECK(
+      mndCqGetConsumerState(pMnode, pConsumer->consumerId, &cqLive, &cqPending, &cqActive));
   taosRLockLatch(&pConsumer->lock);
+  consumerLocked = true;
 
   int32_t hbStatus = atomic_add_fetch_32(&pConsumer->hbStatus, 1);
   int32_t pollStatus = atomic_add_fetch_32(&pConsumer->pollStatus, 1);
@@ -1158,10 +1197,27 @@ static int32_t checkOneConsumer(SMqConsumerObj *pConsumer, SMnode *pMnode, SRpcM
          pConsumer->consumerId, status, mndConsumerStatusName(status), pConsumer->subscribeTime, pConsumer->createTime,
          hbStatus, pollStatus);
 
+  if (cqPending) {
+    bool expired = cqActive ? mndConsumerIsOffLine(hbStatus, pollStatus, pConsumer)
+                            : isSessionOffLine(hbStatus, pConsumer);
+    if (!expired) {
+      taosRUnLockLatch(&pConsumer->lock);
+      return 0;
+    }
+    MND_TMQ_RETURN_CHECK(mndSendConsumerClearMsg(pMnode, pConsumer, &pMsg->info));
+    goto END;
+  }
+
   if (status == MQ_CONSUMER_STATUS_READY) {
     if (taosArrayGetSize(pConsumer->currentTopics) == 0) {  // unsubscribe or close
-      MND_TMQ_RETURN_CHECK(
-          mndSendConsumerMsg(pMnode, pConsumer->consumerId, TDMT_MND_TMQ_LOST_CONSUMER_CLEAR, &pMsg->info));
+      if (cqActive && mndConsumerIsOffLine(hbStatus, pollStatus, pConsumer)) {
+        MND_TMQ_RETURN_CHECK(mndSendConsumerClearMsg(pMnode, pConsumer, &pMsg->info));
+      } else if (cqLive && !isSessionOffLine(hbStatus, pConsumer)) {
+        taosRUnLockLatch(&pConsumer->lock);
+        return 0;
+      } else {
+        MND_TMQ_RETURN_CHECK(mndSendConsumerClearMsg(pMnode, pConsumer, &pMsg->info));
+      }
     } else if (mndConsumerIsOffLine(hbStatus, pollStatus, pConsumer)) {
       mInfo("tmq rebalance for consumer:0x%" PRIx64 " status:%d(%s), sub-time:%" PRId64 ", createTime:%" PRId64
             ", hb lost cnt:%d, or long time no poll cnt:%d",
@@ -1176,11 +1232,13 @@ static int32_t checkOneConsumer(SMqConsumerObj *pConsumer, SMnode *pMnode, SRpcM
     MND_TMQ_RETURN_CHECK(buildRebInfo(rebSubHash, pConsumer->rebRemovedTopics, 0, pConsumer));
   } else {
     MND_TMQ_RETURN_CHECK(
-        mndSendConsumerMsg(pMnode, pConsumer->consumerId, TDMT_MND_TMQ_LOST_CONSUMER_CLEAR, &pMsg->info));
+        mndSendConsumerClearMsg(pMnode, pConsumer, &pMsg->info));
   }
 
 END:
-  taosRUnLockLatch(&pConsumer->lock);
+  if (consumerLocked) {
+    taosRUnLockLatch(&pConsumer->lock);
+  }
   PRINT_LOG_END
   return code;
 }
@@ -1630,8 +1688,8 @@ END:
   return code;
 }
 
-static int32_t checkoutOneConsumer(STrans *pTrans, SMqConsumerObj *pConsumer, bool deleteConsumer, char *topicName,
-                                   char *cgroup) {
+static int32_t checkoutOneConsumer(SMnode *pMnode, STrans *pTrans, SMqConsumerObj *pConsumer,
+                                   bool deleteConsumer, char *topicName, char *cgroup) {
   int32_t         code = 0;
   int32_t         lino = 0;
   SMqConsumerObj *pConsumerNew = NULL;
@@ -1648,7 +1706,7 @@ static int32_t checkoutOneConsumer(STrans *pTrans, SMqConsumerObj *pConsumer, bo
   if (found1 || found2 || found3) {
     if (deleteConsumer) {
       MND_TMQ_RETURN_CHECK(tNewSMqConsumerObj(pConsumer->consumerId, pConsumer->cgroup, CONSUMER_CLEAR, NULL, NULL, &pConsumerNew));
-      MND_TMQ_RETURN_CHECK(mndSetConsumerDropLogs(pTrans, pConsumerNew));
+      MND_TMQ_RETURN_CHECK(mndSetConsumerDropLogs(pMnode, pTrans, pConsumerNew, pConsumer));
       tDeleteSMqConsumerObj(pConsumerNew);
       pConsumerNew = NULL;
     } else {
@@ -1679,7 +1737,7 @@ static int32_t mndCheckConsumerByGroup(SMnode *pMnode, STrans *pTrans, char *cgr
     if (pIter == NULL) {
       break;
     }
-    MND_TMQ_RETURN_CHECK(checkoutOneConsumer(pTrans, pConsumer, deleteConsumer, topic, cgroup));
+    MND_TMQ_RETURN_CHECK(checkoutOneConsumer(pMnode, pTrans, pConsumer, deleteConsumer, topic, cgroup));
     sdbRelease(pMnode->pSdb, pConsumer);
   }
 
@@ -1732,6 +1790,15 @@ static int32_t mndProcessDropCgroupReq(SRpcMsg *pMsg) {
 
   PRINT_LOG_START
   MND_TMQ_RETURN_CHECK(tDeserializeSMDropCgroupReq(pMsg->pCont, pMsg->contLen, &dropReq));
+  SMqTopicObj *dropTopic = NULL;
+  if (mndAcquireTopic(pMnode, dropReq.topic, &dropTopic) == 0) {
+    bool isCqTopic = dropTopic->subType == TOPIC_SUB_TYPE__CQ;
+    mndReleaseTopic(pMnode, dropTopic);
+    if (isCqTopic) {
+      TAOS_RETURN(mndCqDropGroup(pMsg, &dropReq));
+    }
+  }
+
   char key[TSDB_SUBSCRIBE_KEY_LEN] = {0};
   (void)snprintf(key, TSDB_SUBSCRIBE_KEY_LEN, "%s%s%s", dropReq.cgroup, TMQ_SEPARATOR, dropReq.topic);
   code = mndAcquireSubscribeByKey(pMnode, key, &pSub);
@@ -2108,6 +2175,196 @@ END:
   return code;
 }
 
+static const char *cqPrecisionName(int32_t precision) {
+  switch (precision) {
+    case TSDB_TIME_PRECISION_MILLI:
+      return TSDB_TIME_PRECISION_MILLI_STR;
+    case TSDB_TIME_PRECISION_MICRO:
+      return TSDB_TIME_PRECISION_MICRO_STR;
+    case TSDB_TIME_PRECISION_NANO:
+      return TSDB_TIME_PRECISION_NANO_STR;
+    default:
+      return NULL;
+  }
+}
+
+static int32_t buildCqSubscriptionResult(SSDataBlock *pBlock, int32_t *numOfRows, const char *topic,
+                                         const char *cgroup, int64_t instanceId, const SMqConsumerObj *consumer,
+                                         const SCqGroupState *group) {
+  if (pBlock == NULL || numOfRows == NULL || topic == NULL || cgroup == NULL || consumer == NULL || group == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t code = 0;
+  int32_t lino = 0;
+  int32_t cols = 0;
+  char topicStr[TSDB_TOPIC_FNAME_LEN + VARSTR_HEADER_SIZE] = {0};
+  char cgroupStr[TSDB_CGROUP_LEN + VARSTR_HEADER_SIZE] = {0};
+  STR_TO_VARSTR(topicStr, topic);
+  STR_TO_VARSTR(cgroupStr, cgroup);
+  SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+  MND_TMQ_NULL_CHECK(pColInfo);
+  MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, topicStr, false));
+
+  pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+  MND_TMQ_NULL_CHECK(pColInfo);
+  MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, cgroupStr, false));
+
+  int32_t vgId = 0;
+  pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+  MND_TMQ_NULL_CHECK(pColInfo);
+  MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)&vgId, false));
+
+  char consumerIdHex[TSDB_CONSUMER_ID_LEN + VARSTR_HEADER_SIZE] = {0};
+  (void)snprintf(varDataVal(consumerIdHex), TSDB_CONSUMER_ID_LEN, "0x%" PRIx64, consumer->consumerId);
+  varDataSetLen(consumerIdHex, strlen(varDataVal(consumerIdHex)));
+  pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+  MND_TMQ_NULL_CHECK(pColInfo);
+  MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, consumerIdHex, false));
+
+  char userStr[TSDB_USER_LEN + VARSTR_HEADER_SIZE] = {0};
+  STR_TO_VARSTR(userStr, consumer->user);
+  pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+  MND_TMQ_NULL_CHECK(pColInfo);
+  MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, userStr, consumer->user[0] == '\0'));
+
+  char fqdnStr[TSDB_FQDN_LEN + VARSTR_HEADER_SIZE] = {0};
+  STR_TO_VARSTR(fqdnStr, consumer->fqdn);
+  pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+  MND_TMQ_NULL_CHECK(pColInfo);
+  MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, fqdnStr, consumer->fqdn[0] == '\0'));
+
+  pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+  MND_TMQ_NULL_CHECK(pColInfo);
+  SCqHbReport report = {0};
+  bool hasReport = mndCqGetHeartbeatReport(instanceId, group->group, &report) == 0;
+  if (hasReport) {
+    const char *precision = cqPrecisionName(report.precision);
+    if (precision == NULL) {
+      colDataSetNULL(pColInfo, *numOfRows);
+    } else {
+      char offset[TSDB_OFFSET_LEN + VARSTR_HEADER_SIZE] = {0};
+      (void)snprintf(varDataVal(offset), TSDB_OFFSET_LEN, "cq:%" PRId64 "(%s)", report.readOffset, precision);
+      varDataSetLen(offset, strlen(varDataVal(offset)));
+      MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, offset, false));
+    }
+  } else {
+    colDataSetNULL(pColInfo, *numOfRows);
+  }
+
+  pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+  MND_TMQ_NULL_CHECK(pColInfo);
+  if (hasReport) {
+    MND_TMQ_RETURN_CHECK(colDataSetVal(pColInfo, *numOfRows, (const char *)&report.rows, false));
+  } else {
+    colDataSetNULL(pColInfo, *numOfRows);
+  }
+  ++(*numOfRows);
+
+END:
+  return code;
+}
+
+static int32_t retrieveCqSubscriptions(SRpcMsg *pReq, SMdCqSubscriptionShowIter *showIter, SUserObj *pOperUser,
+                                       bool showAll, SSDataBlock *pBlock, int32_t *numOfRows,
+                                       int32_t rowsCapacity) {
+  SMnode *pMnode = pReq->info.node;
+  SSdb *pSdb = pMnode->pSdb;
+  SCqTopicState *state = NULL;
+  SMqTopicObj *pTopic = NULL;
+  SMqConsumerObj *pConsumer = NULL;
+  bool stateLocked = false;
+  int32_t code = 0;
+  int32_t lino = 0;
+  PRINT_LOG_START
+
+  while (*numOfRows < rowsCapacity) {
+    bool    resumed = showIter->cqResumeInstanceId != 0;
+    int32_t groupStart = 0;
+    if (resumed) {
+      int64_t instanceId = showIter->cqResumeInstanceId;
+      state = sdbAcquire(pSdb, SDB_CQ_TOPIC_STATE, &instanceId);
+      if (state == NULL) {
+        showIter->cqResumeInstanceId = 0;
+        showIter->cqResumeGroupIndex = 0;
+        continue;
+      }
+      groupStart = showIter->cqResumeGroupIndex;
+    } else {
+      showIter->cqIter = sdbFetch(pSdb, SDB_CQ_TOPIC_STATE, showIter->cqIter, (void **)&state);
+      if (showIter->cqIter == NULL) {
+        showIter->phase = 2;
+        break;
+      }
+    }
+
+    if (state->revoked || mndAcquireTopic(pMnode, state->topic, &pTopic) != 0 ||
+        pTopic->subType != TOPIC_SUB_TYPE__CQ) {
+      if (resumed) {
+        showIter->cqResumeInstanceId = 0;
+        showIter->cqResumeGroupIndex = 0;
+      }
+      mndReleaseTopic(pMnode, pTopic);
+      pTopic = NULL;
+      sdbRelease(pSdb, state);
+      state = NULL;
+      continue;
+    }
+
+    taosRLockLatch(&state->lock);
+    stateLocked = true;
+    int32_t groupCount = (int32_t)taosArrayGetSize(state->groups);
+    if (groupStart < 0) groupStart = 0;
+    if (groupStart > groupCount) groupStart = groupCount;
+    for (int32_t index = groupStart; index < groupCount; ++index) {
+      const SCqGroupState *group = taosArrayGet(state->groups, index);
+      if (group == NULL || !group->active || group->consumerId == 0) continue;
+
+      pConsumer = sdbAcquire(pSdb, SDB_CONSUMER, &group->consumerId);
+      if (pConsumer == NULL) continue;
+      bool showSubscription =
+          showAll || strncmp(pConsumer->user, pOperUser->name, TSDB_USER_LEN) == 0 ||
+          mndCqCheckTopicPrivilege(pReq, pTopic, PRIV_SUBSCRIPTION_SHOW) == 0;
+      if (showSubscription) {
+        if (*numOfRows >= rowsCapacity) {
+          sdbRelease(pSdb, pConsumer);
+          pConsumer = NULL;
+          showIter->cqResumeInstanceId = state->instanceId;
+          showIter->cqResumeGroupIndex = index;
+          code = TSDB_CODE_SUCCESS;
+          taosRUnLockLatch(&state->lock);
+          stateLocked = false;
+          goto END;
+        }
+        MND_TMQ_RETURN_CHECK(blockDataEnsureCapacity(pBlock, *numOfRows + 1));
+        MND_TMQ_RETURN_CHECK(buildCqSubscriptionResult(pBlock, numOfRows, state->topic, group->group,
+                                                       state->instanceId, pConsumer, group));
+      }
+      sdbRelease(pSdb, pConsumer);
+      pConsumer = NULL;
+    }
+    showIter->cqResumeInstanceId = 0;
+    showIter->cqResumeGroupIndex = 0;
+    taosRUnLockLatch(&state->lock);
+    stateLocked = false;
+
+    mndReleaseTopic(pMnode, pTopic);
+    pTopic = NULL;
+    sdbRelease(pSdb, state);
+    state = NULL;
+  }
+
+END:
+  PRINT_LOG_END
+  if (stateLocked) {
+    taosRUnLockLatch(&state->lock);
+  }
+  mndReleaseTopic(pMnode, pTopic);
+  sdbRelease(pSdb, pConsumer);
+  sdbRelease(pSdb, state);
+  return code;
+}
+
 static int32_t retrieveSub(SRpcMsg *pReq, SShowObj *pShow, SMqSubscribeObj *pSub, SUserObj *pOperUser, bool showAll,
                            SSDataBlock *pBlock, int32_t *numOfRows, int32_t rowsCapacity) {
   int32_t        code = 0;
@@ -2205,31 +2462,38 @@ int32_t mndRetrieveSubscribe(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock
   showAll = (0 == mndCheckSysObjPrivilege(pMnode, pOperUser, RPC_MSG_TOKEN(pReq), PRIV_SUBSCRIPTION_SHOW,
                                           PRIV_OBJ_TOPIC, 0, objFName, "*"));
 
-  while (numOfRows < rowsCapacity) {
-    pShow->pIter = sdbFetch(pSdb, SDB_SUBSCRIBE, pShow->pIter, (void **)&pSub);
-    if (pShow->pIter == NULL) {
-      break;
+  SMdCqSubscriptionShowIter *showIter = mndAcquireCqSubscriptionShowIter(pShow);
+  MND_TMQ_NULL_CHECK(showIter);
+
+  if (showIter->phase == 0) {
+    while (numOfRows < rowsCapacity) {
+      showIter->subIter = sdbFetch(pSdb, SDB_SUBSCRIBE, showIter->subIter, (void **)&pSub);
+      if (showIter->subIter == NULL) {
+        showIter->phase = 1;
+        break;
+      }
+
+      MND_TMQ_RETURN_CHECK(retrieveSub(pReq, pShow, pSub, pOperUser, showAll, pBlock, &numOfRows, rowsCapacity));
+
+      sdbRelease(pSdb, pSub);
+      pSub = NULL;
     }
-
-    MND_TMQ_RETURN_CHECK(retrieveSub(pReq, pShow, pSub, pOperUser, showAll, pBlock, &numOfRows, rowsCapacity));
-
-    sdbRelease(pSdb, pSub);
-    pSub = NULL;
+  }
+  if (showIter->phase == 1 && numOfRows < rowsCapacity) {
+    MND_TMQ_RETURN_CHECK(
+        retrieveCqSubscriptions(pReq, showIter, pOperUser, showAll, pBlock, &numOfRows, rowsCapacity));
   }
   mDebug("mnd end show subscriptions");
+  pBlock->info.rows = numOfRows;
   pShow->numOfRows += numOfRows;
 
 END:
-  if (code != 0) {
-    if (pShow->pIter != NULL) {
-      sdbCancelFetch(pSdb, pShow->pIter);
-      pShow->pIter = NULL;
-    }
-  }
   sdbRelease(pSdb, pSub);
   mndReleaseUser(pMnode, pOperUser);
 
   if (code != 0) {
+    mndCancelCqSubscriptionShowIter(pMnode, pShow->pIter);
+    pShow->pIter = NULL;
     mError("mnd show subscriptions failed, msg:%s", tstrerror(code));
     TAOS_RETURN(code);
   } else {
@@ -2238,10 +2502,17 @@ END:
   }
 }
 
-void mndCancelGetNextSubscribe(SMnode *pMnode, void *pIter) {
-  if (pMnode == NULL) {
+static void mndCancelCqSubscriptionShowIter(SMnode *pMnode, void *pIter) {
+  if (pMnode == NULL || pIter == NULL) {
     return;
   }
   SSdb *pSdb = pMnode->pSdb;
-  sdbCancelFetchByType(pSdb, pIter, SDB_SUBSCRIBE);
+  SMdCqSubscriptionShowIter *showIter = (SMdCqSubscriptionShowIter *)pIter;
+  if (showIter->subIter != NULL) {
+    sdbCancelFetch(pSdb, showIter->subIter);
+  }
+  if (showIter->cqIter != NULL) {
+    sdbCancelFetch(pSdb, showIter->cqIter);
+  }
+  taosMemoryFree(showIter);
 }

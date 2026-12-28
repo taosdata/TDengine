@@ -40,6 +40,7 @@ void overlayDb(SDbObj *p, SJson *f);
 void overlayConfig(SConfigObj *p, SJson *f);
 void overlayCompact(SCompactObj *p, SJson *f);
 void overlayArbGroup(SArbGroup *p, SJson *f);
+int32_t mndValidateSdbRecords(SSdb *pSdb, SJson *records, int32_t *minimumFileVersion);
 
 #ifdef __cplusplus
 }

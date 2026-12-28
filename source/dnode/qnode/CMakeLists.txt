@@ -33,3 +33,30 @@ target_link_libraries(
     PRIVATE wal
     PRIVATE index
 )
+
+if(BUILD_TEST)
+  add_executable(qnodeTest test/qnodeTests.cpp)
+  DEP_ext_gtest(qnodeTest)
+  DEP_ext_cppstub(qnodeTest)
+  target_link_libraries(qnodeTest PRIVATE qnode qworker executor qcom planner nodes parser index)
+  target_include_directories(qnodeTest PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/inc"
+    "${TD_SOURCE_DIR}/include"
+    "${TD_SOURCE_DIR}/include/os"
+    "${TD_SOURCE_DIR}/include/util"
+    "${TD_SOURCE_DIR}/include/common"
+    "${TD_SOURCE_DIR}/include/libs/executor"
+    "${TD_SOURCE_DIR}/include/libs/qcom"
+    "${TD_SOURCE_DIR}/include/libs/planner"
+    "${TD_SOURCE_DIR}/include/libs/nodes"
+    "${TD_SOURCE_DIR}/include/libs/parser"
+    "${TD_SOURCE_DIR}/include/libs/function"
+    "${TD_SOURCE_DIR}/include/libs/scalar"
+    "${TD_SOURCE_DIR}/include/libs/wal"
+    "${TD_SOURCE_DIR}/include/libs/transport"
+    "${TD_SOURCE_DIR}/source/libs/qworker/inc"
+    "${TD_SOURCE_DIR}/source/util/inc"
+  )
+  target_compile_definitions(qnodeTest PRIVATE BUILD_TEST)
+  add_test(NAME qnodeTest COMMAND qnodeTest)
+endif()

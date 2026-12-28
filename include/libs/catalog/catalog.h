@@ -53,6 +53,7 @@ typedef struct SExtSourceInfo {
   int64_t meta_version;
   int64_t create_time;
   SExtSourceCapability capability;
+  int64_t sourceInstanceId;
 } SExtSourceInfo;
 
 typedef struct SCatalog SCatalog;
@@ -187,6 +188,7 @@ typedef struct SCatalogReq {
   bool    deferMissingVtableSources;  // Stream plans resolve the columns they consume at execution.
   bool    cloned;
   bool    forceFetchViewMeta;
+  bool    cqSourceBinding;
 } SCatalogReq;
 
 /*
@@ -636,6 +638,8 @@ int32_t catalogUpdateExtSourceCapability(SCatalog* pCtg, const char* sourceName,
 int32_t catalogGetExtSourceInfo(SCatalog* pCtg, const char* sourceName, SExtSourceInfo** ppInfo);
 int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
                                     SExtSourceInfo** ppInfo);
+int32_t catalogSyncGetCqSourceBinding(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
+                                      SExtSourceInfo** ppInfo);
 int32_t catalogGetExtTableMetaFromCache(SCatalog* pCtg, const char* sourceName, const char* dbName,
                                         const char* tableName, SExtTableMeta** ppMeta);
 int32_t catalogDemoteExtSourceCapability(SCatalog* pCtg, const char* sourceName,
