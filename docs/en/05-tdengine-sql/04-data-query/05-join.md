@@ -4,6 +4,8 @@ title: Join Queries
 
 ## Join Concepts
 
+Table aliases must be unique within each `FROM` clause. If you omit an alias, the table name serves as the alias. Use distinct aliases for self-joins and for joins between tables with the same name in different databases. A subquery can reuse a table alias from the outer query.
+
 ### Driving Table
 
 The table that drives the join query. In the Left Join series, the left table is the driving table, and in the Right Join series, the right table is the driving table.

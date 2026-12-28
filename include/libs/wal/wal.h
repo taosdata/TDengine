@@ -104,6 +104,11 @@ typedef struct {
   int64_t snapshotIndex;
   int64_t snapshotTerm;
   bool allowAlterConfirm;  // Only when vnode's persisted hashChange is false.
+  // Use only for offline validation: checks every index/log record, so runtime grows
+  // with WAL size and can be substantially higher than bounded inspection. Requires WAL
+  // metadata, validates optional keepVersion and required segment createTs/closeTs;
+  // missing WAL is reported as corruption. Do not enable on the normal startup path.
+  bool inspectAllRecords;
   int32_t (*checkReplay)(int32_t vgId, int16_t msgType, const void *body,
                          int32_t len, bool *safe);
 } SWalInspectOption;

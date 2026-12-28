@@ -297,6 +297,22 @@ split vgroup <vgroup_id>
 - Streams and subscriptions are not supported during the splitting process. After the split ends, historical WAL will be cleared.
 - During the split process, node crash restart fault tolerance is supported; however, node disk failure fault tolerance is not supported.
 
+### Offline Vgroup Split
+
+On a deployment with one dnode, you can split a vgroup after stopping `taosd`. This operation supports Linux, one mnode, one dnode, one disk, and a single-replica database. It does not support shared storage or encrypted data. The command rejects the operation if the cluster has unfinished transactions, streams, subscriptions, or other unsupported metadata.
+
+Before starting, back up the entire data directory and all related disk data, and verify that the backup can be restored. Ensure enough disk space for the original data, working copies, and split data.
+
+1. Stop writes, confirm that relevant transactions have completed, and record the vgroup ID.
+2. Run `FLUSH DATABASE <database_name>` and `FLUSH MNODE` online, then stop `taosd`. Keep writes stopped throughout.
+3. Back up the entire data directory and all related disk data, and verify that the backup can be restored.
+4. On the server, run `taosd --split vgroup <vgroup_id> -c <config_dir>`, using the configuration directory for that instance.
+5. After the command succeeds, start `taosd` and check the new vgroups and their data.
+
+If the command fails or is interrupted, do not retry or start `taosd` immediately. Manually restore the entire data directory and all related disk data from the complete backup taken before the operation, then start the service. An `.offline-split-in-progress` marker may remain in the data directory; do not remove only the marker or restore only part of the data. Automatic recovery from failure is not available in the current version.
+
+For error code `0x80000548`, after restoring the backup and starting `taosd`, stop all writes and successfully run `FLUSH DATABASE <database_name>`. Stop `taosd` again and take a new backup before retrying the split.
+
 ## Online Cluster Configuration Update
 
 Starting from version 3.1.1.0, TDengine Enterprise supports online hot updates of the very important dnode configuration parameter `supportVnodes`. This parameter, originally configured in the `taos.cfg` file, represents the maximum number of vnodes that the dnode can support. When a database is created, new vnodes are allocated, and when a database is deleted, its vnodes are destroyed.

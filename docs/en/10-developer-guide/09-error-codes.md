@@ -366,6 +366,7 @@ Below are the business error codes for each module.
 | 0x80000542 | Exceed max column id                               | ColumnId exceed max num of int16_t              | Check and correct the SQL statement                    |
 | 0x80000544 | Vnode is already closed                            | Vnode is already in closed state, cannot be closed again | Report issue   |
 | 0x80000545 | Vnode is not in closed state                       | Vnode is not in closed state, cannot perform the operation | Report issue |
+| 0x80000548 | Offline split WAL version mismatch                | WAL versions do not match the vnode commit version during offline vgroup split | Manually restore the complete backup taken before the operation and start taosd. Stop all writes, successfully execute `FLUSH DATABASE`, stop taosd again, and take a new backup before retrying the split |
 
 #### tsdb
 

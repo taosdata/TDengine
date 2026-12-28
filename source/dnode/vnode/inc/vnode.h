@@ -64,6 +64,13 @@ bool    vnodeShouldRemoveWal(SVnode *pVnode);
 int32_t vnodeAlterReplica(const char *path, SAlterVnodeReplicaReq *pReq, int32_t diskPrimary, STfs *pTfs);
 int32_t vnodeAlterHashRange(const char *srcPath, const char *dstPath, SAlterVnodeHashRangeReq *pReq,
                             int32_t diskPrimary, STfs *pTfs);
+// Require an empty transaction marker and WAL metadata before offline split.
+// Materialize accepts only relative paths in the form vnode/vnode<N> and its
+// disposable working copy must be discarded by the caller after any failure.
+int32_t vnodeOfflineSplitCheckWalFiles(const char *walDir);
+// Operates only on an exclusively owned disposable copy; discard the copy after any failure.
+int32_t vnodeOfflineSplitMaterialize(const char *srcPath, const char *dstPath, const SAlterVnodeHashRangeReq *req,
+                                     uint32_t expectedBegin, uint32_t expectedEnd, int32_t diskPrimary, STfs *tfs);
 int32_t vnodeRestoreVgroupId(const char *srcPath, const char *dstPath, int32_t srcVgId, int32_t dstVgId,
                              int32_t diskPrimary, STfs *pTfs);
 void    vnodeDestroy(int32_t vgId, const char *path, STfs *pTfs, int32_t nodeId);

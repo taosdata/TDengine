@@ -1324,6 +1324,63 @@ class TestJoinMixedNested:
         self.do_inherited_time_column()
         self.do_mixed_physical_algorithms()
 
+    def do_check_duplicate_table_alias(self):
+        err_not_unique = 0x2663
+        for alias2, alias3 in (("d1_spd", "d1_spd"), ("d1_spd", "D1_SPD"),
+                               ("`D1_SPD`", "`D1_SPD`")):
+            tdSql.error(
+                f"select d1_pres.ts, d1_pres.v, {alias2}.v, {alias3}.v "
+                "from a d1_pres "
+                f"join b {alias2} on d1_pres.ts = {alias2}.ts "
+                f"join c {alias3} on d1_pres.ts = {alias3}.ts "
+                "order by d1_pres.ts desc limit 50000",
+                expectedErrno=err_not_unique,
+            )
+
+        # Backtick-quoted aliases preserve case and return 3-table rows.
+        self.check_rows(
+            "select d1_pres.v, `d1_spd`.v, `D1_SPD`.v "
+            "from a d1_pres "
+            "join b `d1_spd` on d1_pres.ts = `d1_spd`.ts "
+            "join c `D1_SPD` on d1_pres.ts = `D1_SPD`.ts "
+            "order by d1_pres.ts",
+            [(0, 0, 0), (1, 1, 9), (2, 2, 19)],
+        )
+        # Valid 3-way self-join with distinct aliases and subquery scope reuse.
+        self.check_rows(
+            "select x.v, y.v, z.v from c x join c y on x.ts = y.ts "
+            "join c z on x.ts = z.ts order by x.ts",
+            [(0, 0, 0), (9, 9, 9), (19, 19, 19)],
+        )
+        self.check_rows(
+            "select a.v, b.v from a join (select ts, v from c a) b "
+            "on a.ts = b.ts order by a.ts",
+            [(0, 0), (1, 9), (2, 19)],
+        )
+        print("duplicate table/alias check ............... [ passed ]")
+
+    def test_join_duplicate_table_alias(self):
+        """Reject duplicate table aliases and verify case/scope boundaries
+
+        1. Reject duplicate aliases in Feishu 6544157146 3-table join pattern
+        2. Verify backtick case-distinct aliases return 3-table joined rows
+        3. Verify distinct aliases on self-joins and subquery scope reuse
+
+        Catalog:
+            - Query:Join
+
+        Since: v3.4.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: TD-36054
+
+        History:
+            - 2026-12-25 Tony Zhang Add duplicate table/alias join validation
+        """
+        self.prepare()
+        self.do_check_duplicate_table_alias()
+
 
 class TestJoinMixedNestedOrdinary:
     def setup_class(cls):

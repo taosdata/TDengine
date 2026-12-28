@@ -1307,8 +1307,17 @@ SSyncNode* syncNodeOpen(SSyncInfo* pSyncInfo, int32_t vnodeVersion, int32_t elec
 
   // init by SSyncInfo
   pSyncNode->vgId = pSyncInfo->vgId;
+  pSyncNode->strictOfflineReplay = pSyncInfo->strictOfflineReplay;
   pSyncNode->mountVgId = pSyncInfo->mountVgId;
   SSyncCfg* pCfg = &pSyncNode->raftCfg.cfg;
+  if (pSyncNode->strictOfflineReplay &&
+      (pCfg->totalReplicaNum != 1 || pCfg->replicaNum != 1 || pCfg->myIndex != 0 ||
+       pCfg->nodeInfo[0].nodeRole != TAOS_SYNC_ROLE_VOTER)) {
+    terrno = TSDB_CODE_SYN_INTERNAL_ERROR;
+    sError("vgId:%d, offline replay requires one voting replica: total:%d replica:%d selfIndex:%d role:%d",
+           pSyncNode->vgId, pCfg->totalReplicaNum, pCfg->replicaNum, pCfg->myIndex, pCfg->nodeInfo[0].nodeRole);
+    goto _error;
+  }
   bool      updated = false;
   sInfo("vgId:%d, start to open sync node, totalReplicaNum:%d replicaNum:%d selfIndex:%d", pSyncNode->vgId,
         pCfg->totalReplicaNum, pCfg->replicaNum, pCfg->myIndex);
@@ -1640,6 +1649,11 @@ static int32_t syncNodeRepairWalIfNeeded(SSyncNode* pSyncNode) {
   if (firstVer <= 0 || firstVer <= pSyncNode->commitIndex + 1) {
     return TSDB_CODE_SUCCESS;
   }
+  if (pSyncNode->strictOfflineReplay) {
+    sError("vgId:%d, offline replay rejected missing WAL entries: need ver:%" PRId64 ", firstVer:%" PRId64,
+           pSyncNode->vgId, pSyncNode->commitIndex + 1, firstVer);
+    return TSDB_CODE_WAL_LOG_INCOMPLETE;
+  }
   sWarn("vgId:%d, WAL lost replay entries: need ver:%" PRId64 " but WAL firstVer:%" PRId64
         ", treating as corruption, clearing WAL",
         pSyncNode->vgId, pSyncNode->commitIndex + 1, firstVer);
@@ -1673,6 +1687,9 @@ int32_t syncNodeRestore(SSyncNode* pSyncNode) {
     code = TSDB_CODE_WAL_LOG_INCOMPLETE;
     sWarn("vgId:%d, failed to restore sync node since %s. expected lastLogIndex:%" PRId64 ", lastVer:%" PRId64,
           pSyncNode->vgId, terrstr(), endIndex - 1, lastVer);
+    if (pSyncNode->strictOfflineReplay) {
+      return code;
+    }
     // TAOS_RETURN(code);
   }
 

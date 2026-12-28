@@ -248,6 +248,7 @@ typedef struct SSyncLogStore {
 
 typedef struct SSyncInfo {
   bool          isStandBy;
+  bool          strictOfflineReplay;
   ESyncStrategy snapshotStrategy;
   SyncGroupId   vgId;
   SyncGroupId   mountVgId;

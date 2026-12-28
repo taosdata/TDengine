@@ -86,6 +86,10 @@ int32_t tfsGetDisksAtLevel(STfs *pTfs, int32_t level);
  */
 int32_t tfsGetLevel(STfs *pTfs);
 
+static inline bool tfsIsSingleDiskLayout(STfs *pTfs) {
+  return pTfs != NULL && tfsGetLevel(pTfs) == 1 && tfsGetDisksAtLevel(pTfs, 0) == 1;
+}
+
 /**
  * @brief Allocate an existing available tier level from fs.
  *

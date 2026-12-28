@@ -20,6 +20,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <unistd.h>
 
 #include "gtest/gtest.h"
 
@@ -36,6 +38,131 @@ extern "C" {
 }
 
 SDmNotifyHandle dmNotifyHdl = {};
+
+extern "C" int32_t vnodeRenameVgroupId(const char*, const char*, int32_t, int32_t, int32_t, STfs*);
+
+TEST(VnodeRenameVgroup, RenamesLegacyDeleteAndCurrentFiles) {
+  char path[] = "/tmp/vnode-rename-XXXXXX";
+  ASSERT_NE(nullptr, mkdtemp(path));
+  struct DirectoryGuard {
+    const char* path;
+    ~DirectoryGuard() { taosRemoveDir(path); }
+  } directoryGuard{path};
+  std::string root(path);
+  ASSERT_EQ(0, mkdir((root + "/vnode").c_str(), 0700));
+  ASSERT_EQ(0, mkdir((root + "/vnode/vnode2").c_str(), 0700));
+  ASSERT_EQ(0, mkdir((root + "/vnode/vnode2/tsdb").c_str(), 0700));
+  { std::ofstream file(root + "/vnode/vnode2/tsdb/v2ver1.del"); file << "deleted"; }
+  { std::ofstream file(root + "/vnode/vnode2/tsdb/v2f1ver1.stt"); file << "data"; }
+  { std::ofstream file(root + "/vnode/vnode2/tsdb/v2.del"); file << "legacy"; }
+  { std::ofstream file(root + "/vnode/vnode2/tsdb/v2foo"); file << "suffix"; }
+  { std::ofstream file(root + "/vnode/vnode2/tsdb/v2"); file << "bare"; }
+  { std::ofstream file(root + "/vnode/vnode2/tsdb/v20f1ver1.stt"); file << "other"; }
+  SDiskCfg disk = {};
+  snprintf(disk.dir, sizeof(disk.dir), "%s", path);
+  disk.primary = 1;
+  STfs* tfs = nullptr;
+  ASSERT_EQ(0, tfsOpen(&disk, 1, &tfs));
+  struct TfsGuard {
+    STfs*& tfs;
+    ~TfsGuard() { if (tfs != nullptr) tfsClose(tfs); }
+  } tfsGuard{tfs};
+  std::string oversizedPath(TSDB_PATH_LEN, 'x');
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, vnodeRenameVgroupId(oversizedPath.c_str(), "vnode/vnode3", 2, 3, 0, tfs));
+  EXPECT_TRUE(taosCheckExistFile((root + "/vnode/vnode2/tsdb/v2ver1.del").c_str()));
+  EXPECT_EQ(0, vnodeRenameVgroupId("vnode/vnode2", "vnode/vnode3", 2, 3, 0, tfs));
+  EXPECT_TRUE(taosCheckExistFile((root + "/vnode/vnode3/tsdb/v3ver1.del").c_str()));
+  EXPECT_TRUE(taosCheckExistFile((root + "/vnode/vnode3/tsdb/v3f1ver1.stt").c_str()));
+  EXPECT_TRUE(taosCheckExistFile((root + "/vnode/vnode3/tsdb/v3.del").c_str()));
+  EXPECT_TRUE(taosCheckExistFile((root + "/vnode/vnode3/tsdb/v3foo").c_str()));
+  EXPECT_TRUE(taosCheckExistFile((root + "/vnode/vnode3/tsdb/v3").c_str()));
+  EXPECT_TRUE(taosCheckExistFile((root + "/vnode/vnode3/tsdb/v20f1ver1.stt").c_str()));
+  tfsClose(tfs);
+  tfs = nullptr;
+  EXPECT_EQ(0, unlink((root + "/vnode/vnode3/tsdb/v3ver1.del").c_str()));
+  EXPECT_EQ(0, unlink((root + "/vnode/vnode3/tsdb/v3f1ver1.stt").c_str()));
+  EXPECT_EQ(0, unlink((root + "/vnode/vnode3/tsdb/v3.del").c_str()));
+  EXPECT_EQ(0, unlink((root + "/vnode/vnode3/tsdb/v3foo").c_str()));
+  EXPECT_EQ(0, unlink((root + "/vnode/vnode3/tsdb/v3").c_str()));
+  EXPECT_EQ(0, unlink((root + "/vnode/vnode3/tsdb/v20f1ver1.stt").c_str()));
+  EXPECT_EQ(0, rmdir((root + "/vnode/vnode3/tsdb").c_str()));
+  EXPECT_EQ(0, rmdir((root + "/vnode/vnode3").c_str()));
+  EXPECT_EQ(0, rmdir((root + "/vnode").c_str()));
+  EXPECT_EQ(0, rmdir(path));
+}
+
+TEST(VnodeRenameVgroup, MultiDiskUsesSameFilenameMatching) {
+  char path[] = "/tmp/vnode-rename-multi-XXXXXX";
+  ASSERT_NE(nullptr, mkdtemp(path));
+  struct DirectoryGuard {
+    const char* path;
+    ~DirectoryGuard() { taosRemoveDir(path); }
+  } directoryGuard{path};
+  std::string root(path);
+  std::string primary = root + "/primary";
+  std::string secondary = root + "/secondary";
+  ASSERT_EQ(0, mkdir(primary.c_str(), 0700));
+  ASSERT_EQ(0, mkdir(secondary.c_str(), 0700));
+  ASSERT_EQ(0, mkdir((primary + "/vnode").c_str(), 0700));
+  ASSERT_EQ(0, mkdir((primary + "/vnode/vnode2").c_str(), 0700));
+  ASSERT_EQ(0, mkdir((primary + "/vnode/vnode2/tsdb").c_str(), 0700));
+  const char* names[] = {"v2ver1.del", "v2f1ver1.stt", "v2.del", "v2foo", "v2", "v20f1ver1.stt"};
+  for (const char* name : names) {
+    std::ofstream file(primary + "/vnode/vnode2/tsdb/" + name);
+    ASSERT_TRUE(file.good());
+    file << "data";
+  }
+  SDiskCfg disks[2] = {};
+  snprintf(disks[0].dir, sizeof(disks[0].dir), "%s", primary.c_str());
+  disks[0].primary = 1;
+  snprintf(disks[1].dir, sizeof(disks[1].dir), "%s", secondary.c_str());
+  STfs* tfs = nullptr;
+  ASSERT_EQ(0, tfsOpen(disks, 2, &tfs));
+  struct TfsGuard {
+    STfs* tfs;
+    ~TfsGuard() { tfsClose(tfs); }
+  } tfsGuard{tfs};
+  ASSERT_EQ(0, vnodeRenameVgroupId("vnode/vnode2", "vnode/vnode3", 2, 3, 0, tfs));
+  const char* expected[] = {"v3ver1.del", "v3f1ver1.stt", "v3.del", "v3foo", "v3", "v20f1ver1.stt"};
+  for (const char* name : expected) {
+    EXPECT_TRUE(taosCheckExistFile((primary + "/vnode/vnode3/tsdb/" + name).c_str())) << name;
+  }
+}
+
+TEST(VnodeOfflineSplitMaterialize, RejectsInvalidArguments) {
+  SAlterVnodeHashRangeReq req = {};
+  req.srcVgId = 2;
+  req.dstVgId = 3;
+  req.hashEnd = UINT32_MAX;
+  EXPECT_NE(0, vnodeOfflineSplitMaterialize(nullptr, "vnode/vnode3", &req, 0, UINT32_MAX, 0, nullptr));
+  EXPECT_NE(0, vnodeOfflineSplitMaterialize("vnode/vnode2", nullptr, &req, 0, UINT32_MAX, 0, nullptr));
+  EXPECT_NE(0, vnodeOfflineSplitMaterialize("vnode/vnode2", "vnode/vnode3", nullptr, 0, UINT32_MAX, 0, nullptr));
+}
+
+
+TEST(VnodeOfflineSplitWalFiles, RejectsMissingMetadataAndPendingTransaction) {
+  char path[] = "/tmp/vnode-wal-check-XXXXXX";
+  ASSERT_NE(nullptr, mkdtemp(path));
+  std::string directory(path);
+  std::string metadata = directory + "/meta-ver1";
+  std::string invalidMetadata = directory + "/meta-ver1invalid";
+  std::string pending = directory + "/txn.pending";
+  EXPECT_NE(0, vnodeOfflineSplitCheckWalFiles(path));
+  { std::ofstream file(invalidMetadata); }
+  { std::ofstream file(pending); }
+  EXPECT_NE(0, vnodeOfflineSplitCheckWalFiles(path));
+  EXPECT_EQ(0, unlink(invalidMetadata.c_str()));
+  EXPECT_EQ(0, unlink(pending.c_str()));
+  { std::ofstream file(metadata); }
+  EXPECT_NE(0, vnodeOfflineSplitCheckWalFiles(path));
+  std::ofstream{pending}.put('x');
+  EXPECT_NE(0, vnodeOfflineSplitCheckWalFiles(path));
+  { std::ofstream file(pending, std::ios::trunc); }
+  EXPECT_EQ(0, vnodeOfflineSplitCheckWalFiles(path));
+  EXPECT_EQ(0, unlink(pending.c_str()));
+  EXPECT_EQ(0, unlink(metadata.c_str()));
+  EXPECT_EQ(0, rmdir(path));
+}
 
 TEST(VnodeAlterReplicaValidation, OutOfRangeCountsRejectedBeforeAnyUse) {
   // path and tfs are NULL on purpose: validation must fire before either is touched

@@ -18,7 +18,8 @@
 /**
  * Unit tests for the sdb.json import field-overlay logic in mndDump.c
  * (FS "支持修改手动修改 sdb"), covering the pure per-type mapping helpers
- * without booting a full mnode. See mndDump.h for why these are exposed.
+ * without booting a full mnode. The header also declares production offline-split
+ * entry points used by dmMain; the test-only helpers are kept separate below.
  */
 
 #include <gtest/gtest.h>
@@ -29,6 +30,118 @@
 #include "sdb.h"
 #include "tbase64.h"
 #include "tjson.h"
+#include "mnode.h"
+#include "tglobal.h"
+
+TEST(mndOfflineSplit, isolatedDirectoryPreflight) {
+  const char *path = getenv("TD_OFFLINE_SPLIT_TEST_MNODE");
+  if (path == nullptr) GTEST_SKIP();
+  struct GlobalStateGuard {
+    bool savedSkip = tsSkipKeyCheckMode;
+    bool savedDisableStream = tsDisableStream;
+    int32_t savedEncryptStatus = tsEncryptKeysStatus;
+    ~GlobalStateGuard() {
+      tsSkipKeyCheckMode = savedSkip;
+      tsDisableStream = savedDisableStream;
+      tsEncryptKeysStatus = savedEncryptStatus;
+    }
+  } guard;
+  tsSkipKeyCheckMode = true;
+  tsEncryptKeysStatus = TSDB_ENCRYPT_KEY_STAT_NOT_EXIST;
+  SMndOfflineSplit *handle = nullptr;
+  SMndOfflineSplitPlan plan = {};
+  EXPECT_EQ(mndOfflineSplitPrepare(path, INT32_MAX, &handle, &plan), TSDB_CODE_MND_VGROUP_NOT_EXIST);
+  EXPECT_NE(mndOfflineSplitPrepare(path, 0, &handle, &plan), 0);
+  EXPECT_NE(mndOfflineSplitPrepare(path, -1, &handle, &plan), 0);
+  EXPECT_EQ(handle, nullptr);
+  ASSERT_EQ(mndOfflineSplitPrepare(path, 2, &handle, &plan), 0);
+  mndOfflineSplitClose(handle);
+  handle = nullptr;
+  ASSERT_EQ(mndOfflineSplitPrepare(path, 2, &handle, &plan), 0);
+  mndOfflineSplitClose(handle);
+}
+
+TEST(mndOfflineReplay, detectsMissingCommittedWal) {
+  EXPECT_EQ(mndValidateOfflineWalBoundary(10, 11, 15, 14), 0);
+  EXPECT_NE(mndValidateOfflineWalBoundary(10, 12, 15, 14), 0);
+  EXPECT_NE(mndValidateOfflineWalBoundary(10, 11, 13, 14), 0);
+  EXPECT_EQ(mndValidateOfflineWalBoundary(10, -1, -1, 10), 0);
+  EXPECT_NE(mndValidateOfflineWalBoundary(10, 12, 15, 10), 0);
+  EXPECT_NE(mndValidateOfflineWalBoundary(10, -1, -1, 11), 0);
+  EXPECT_NE(mndValidateOfflineWalBoundary(10, 0, 10, 11), 0);
+}
+
+TEST(mndOfflineReplay, requiresSnapshotToCoverWalVersions) {
+  EXPECT_EQ(mndValidateOfflineSnapshotBoundary(10, 10, 10, 10), 0);
+  EXPECT_EQ(mndValidateOfflineSnapshotBoundary(10, -1, -1, 10), 0);
+  EXPECT_NE(mndValidateOfflineSnapshotBoundary(10, 11, 10, 10), 0);
+  EXPECT_NE(mndValidateOfflineSnapshotBoundary(10, 10, 11, 10), 0);
+  EXPECT_NE(mndValidateOfflineSnapshotBoundary(10, 10, 10, 11), 0);
+}
+
+TEST(mndOfflineSplit, partitionsInclusiveHashRangeWithDistinctIds) {
+  SVgObj source = {};
+  source.vgId = 3;
+  source.replica = 1;
+  source.hashBegin = 0;
+  source.hashEnd = UINT32_MAX;
+  SVgObj left = {}, right = {};
+  ASSERT_EQ(mndBuildOfflineSplitVgroups(&source, 10, &left, &right), 0);
+  EXPECT_EQ(left.vgId, 10);
+  EXPECT_EQ(right.vgId, 11);
+  EXPECT_EQ(left.hashBegin, 0U);
+  EXPECT_EQ(left.hashEnd, 2147483647U);
+  EXPECT_EQ(right.hashBegin, 2147483648U);
+  EXPECT_EQ(right.hashEnd, UINT32_MAX);
+  source.hashBegin = source.hashEnd;
+  EXPECT_NE(mndBuildOfflineSplitVgroups(&source, 10, &left, &right), 0);
+  source.hashBegin = 0;
+  EXPECT_NE(mndBuildOfflineSplitVgroups(&source, INT32_MAX, &left, &right), 0);
+  source.replica = 2;
+  EXPECT_NE(mndBuildOfflineSplitVgroups(&source, 10, &left, &right), 0);
+}
+
+TEST(mndOfflineSplit, validatesDatabaseVgroupRanges) {
+  SDbObj db = {};
+  db.uid = 7;
+  strcpy(db.name, "1.test");
+  db.cfg.numOfVgroups = 2;
+  SVgObj groups[2] = {};
+  for (auto &group : groups) {
+    group.dbUid = db.uid;
+    strcpy(group.dbName, db.name);
+  }
+  groups[0].hashBegin = 0x80000000;
+  groups[0].hashEnd = UINT32_MAX;
+  groups[1].hashEnd = 0x7fffffff;
+  EXPECT_EQ(mndValidateOfflineVgroupRanges(&db, groups, 2), 0);
+  EXPECT_EQ(groups[0].hashBegin, 0x80000000U);
+  EXPECT_EQ(groups[1].hashBegin, 0U);
+  EXPECT_NE(mndValidateOfflineVgroupRanges(&db, groups, 1), 0);
+  groups[1].hashEnd--;
+  EXPECT_NE(mndValidateOfflineVgroupRanges(&db, groups, 2), 0);
+  groups[1].hashEnd += 2;
+  EXPECT_NE(mndValidateOfflineVgroupRanges(&db, groups, 2), 0);
+  groups[1].hashEnd--;
+  groups[0].dbUid++;
+  EXPECT_NE(mndValidateOfflineVgroupRanges(&db, groups, 2), 0);
+  groups[0].dbUid--;
+  groups[0].hashBegin = 0;
+  EXPECT_NE(mndValidateOfflineVgroupRanges(&db, groups, 2), 0);
+  groups[0].hashBegin = 0x80000000U;
+  groups[0].hashEnd = 0xfffffffeU;
+  EXPECT_NE(mndValidateOfflineVgroupRanges(&db, groups, 2), 0);
+}
+
+TEST(mndOfflineSplit, rejectsInvalidPrepareAndCommit) {
+  SMndOfflineSplit *handle = nullptr;
+  SMndOfflineSplitPlan plan = {};
+  EXPECT_NE(mndOfflineSplitPrepare(nullptr, 1, &handle, &plan), 0);
+  EXPECT_NE(mndOfflineSplitPrepare("unused", 0, &handle, &plan), 0);
+  EXPECT_NE(mndOfflineSplitCommit(nullptr), 0);
+  EXPECT_EQ(handle, nullptr);
+  mndOfflineSplitClose(nullptr);
+}
 
 static int32_t deleteCqState(SSdb *sdb, void *obj, bool callFunc) {
   (void)sdb;
