@@ -1638,7 +1638,7 @@ static int32_t reserveDbReqInCache(int32_t acctId, const char* pDb, SHashObj** p
       return terrno;
     }
   }
-  char    fullName[TSDB_TABLE_FNAME_LEN];
+  char    fullName[TSDB_DB_FNAME_LEN];
   int32_t len = snprintf(fullName, sizeof(fullName), "%d.%s", acctId, pDb);
   if (len < 0 || len >= (int32_t)sizeof(fullName)) {
     return TSDB_CODE_TSC_INVALID_DB_LENGTH;
