@@ -1338,6 +1338,44 @@ static int64_t taosDaysFromCivil(int64_t y, int32_t m, int32_t d) {
   return era * 146097 + doe - 719468;
 }
 
+/* Inverse of taosDaysFromCivil. */
+static void taosCivilFromDays(int64_t z, int64_t* y, int32_t* m, int32_t* d) {
+  z += 719468;
+  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  int64_t doe = z - era * 146097;                                   // [0, 146096]
+  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;  // [0, 399]
+  int64_t year = yoe + era * 400;
+  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);            // [0, 365]
+  int64_t mp = (5 * doy + 2) / 153;                                 // [0, 11]
+
+  *d = (int32_t)(doy - (153 * mp + 2) / 5 + 1);
+  *m = (int32_t)(mp + (mp < 10 ? 3 : -9));
+  *y = year + (*m <= 2);
+}
+
+/*
+ * Move pTm forward/backward by numOfDays whole calendar days.
+ *
+ * No range check is needed: numOfDays comes from taosIsCalendarDayDuration(),
+ * so |numOfDays| <= INT64_MAX / (86400 * 1000) ~ 1.1e11, and the civil day of
+ * a time_t is bounded by the same order, hence currentDay + numOfDays cannot
+ * leave int64 and the resulting year stays inside the int32 range of tm_year.
+ * Results that do not fit time_t/ticks are rejected further down by
+ * taosMktime() and convertSecondsToTicks().
+ */
+static void taosAddDaysToTm(struct tm* pTm, int64_t numOfDays) {
+  int64_t currentDay = taosDaysFromCivil(1900LL + pTm->tm_year, pTm->tm_mon + 1, pTm->tm_mday);
+
+  int64_t targetYear = 0;
+  int32_t targetMonth = 0;
+  int32_t targetDay = 0;
+  taosCivilFromDays(currentDay + numOfDays, &targetYear, &targetMonth, &targetDay);
+
+  pTm->tm_year = (int32_t)(targetYear - 1900);
+  pTm->tm_mon = targetMonth - 1;
+  pTm->tm_mday = targetDay;
+}
+
 static bool taosIsCalendarDayDuration(int64_t duration, char unit,
                                       int32_t precision, int64_t* pDays) {
   int64_t factor = TSDB_TICK_PER_SECOND(precision);
@@ -1389,7 +1427,7 @@ int64_t taosTimeAdd(int64_t t, int64_t duration, char unit, int32_t precision, t
       return t;
     }
 
-    tm.tm_mday += (int32_t)numOfDays;
+    taosAddDaysToTm(&tm, numOfDays);
     tm.tm_isdst = -1;
 
     tt = taosMktime(&tm, tz);
