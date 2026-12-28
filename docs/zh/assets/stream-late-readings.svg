@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh-CN" width="880" height="371" viewBox="0 0 880 371" role="img" aria-labelledby="title desc">
+  <title id="title">同一块电表补传的读数，会修改报表吗？</title>
+  <desc id="desc">水位容忍 10 秒，过期间隔 30 秒。三个补传示例分别保持旧值、修正旧值、进入正常计算。</desc>
+  <rect width="880" height="371" rx="8" fill="white"/>
+  <g font-family="'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif">
+    <text x="24" y="40" font-size="25" font-weight="700" text-anchor="start" fill="#203644">同一块电表补传的读数，会修改报表吗？</text>
+    <text x="24" y="74" font-size="16" font-weight="400" text-anchor="start" fill="#203644">到达顺序：先收到 10:01:00 的读数，等流处理到 10:00:50，再补传。</text>
+    <rect x="52" y="128" width="256" height="42" rx="0" fill="#e3e9ed"/>
+    <text x="180" y="155" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">已过期</text>
+    <rect x="308" y="128" width="384" height="42" rx="0" fill="#f8dfc5"/>
+    <text x="500" y="155" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">可自动重算</text>
+    <rect x="692" y="128" width="128" height="42" rx="0" fill="#cceae4"/>
+    <text x="756" y="155" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">尚待处理</text>
+    <line x1="308" y1="109" x2="308" y2="179" stroke="#718695" stroke-width="2" />
+    <text x="308" y="102" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">10:00:20</text>
+    <line x1="692" y1="109" x2="692" y2="179" stroke="#718695" stroke-width="2" />
+    <text x="692" y="102" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">10:00:50</text>
+    <line x1="820" y1="109" x2="820" y2="179" stroke="#718695" stroke-width="2" />
+    <text x="820" y="102" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">10:01:00</text>
+    <text x="308" y="205" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">过期边界（含）</text>
+    <text x="692" y="205" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">已处理到（含）</text>
+    <text x="820" y="205" font-size="15" font-weight="500" text-anchor="middle" fill="#203644">最新采样</text>
+    <text x="34" y="258" font-size="18" font-weight="600" text-anchor="start" fill="#203644">同样把读数从 1 A 改为 8 A</text>
+    <rect x="34" y="277" width="254" height="73" rx="5" fill="#e3e9ed"/>
+    <text x="161" y="306" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">10:00:20</text>
+    <text x="161" y="334" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">保留 1 A</text>
+    <rect x="316" y="277" width="254" height="73" rx="5" fill="#f8dfc5"/>
+    <text x="443" y="306" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">10:00:21</text>
+    <text x="443" y="334" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">重算为 8 A</text>
+    <rect x="598" y="277" width="254" height="73" rx="5" fill="#cceae4"/>
+    <text x="725" y="306" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">10:00:58</text>
+    <text x="725" y="334" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">正常计算为 8 A</text>
+  </g>
+</svg>

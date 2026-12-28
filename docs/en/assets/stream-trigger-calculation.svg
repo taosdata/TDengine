@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="760" height="432" viewBox="0 0 760 432" role="img" aria-labelledby="title desc">
+  <title id="title">A stop record triggers a calculation using meter readings</title>
+  <desc id="desc">Motor 1 stops at 14:05:00. The query includes its 6 A and 10 A readings from 14:00:00 until the stop and excludes the 0 A reading at 14:05:00. The stream can store the 8 A average, send it in a notification, or do both.</desc>
+  <style>
+    text { font-family: 'Noto Sans CJK SC', Arial, sans-serif; font-size: 21px; fill: #203644; text-anchor: middle; }
+    .heading { font-size: 22px; font-weight: 700; }
+    .time { font-weight: 700; fill: #205d9c; }
+    .input { font-weight: 700; fill: #116354; }
+    .excluded { font-size: 19px; fill: #884708; }
+    .average { font-size: 26px; font-weight: 700; }
+    path { fill: none; stroke-width: 3; stroke-linejoin: round; stroke-linecap: round; }
+  </style>
+  <rect width="760" height="432" rx="8" fill="white"/>
+  <text class="heading" x="168" y="32">Motor status table</text>
+  <text class="heading" x="544" y="32">Meter readings for motor 1</text>
+
+  <rect x="16" y="48" width="304" height="130" rx="9" fill="#d9e9f9"/>
+  <text x="168" y="100">Motor 1 stops</text>
+  <text class="time" x="168" y="142">14:05:00</text>
+  <rect x="344" y="48" width="400" height="83" rx="9" fill="#d2ece6"/>
+  <text x="426" y="80">14:00:00</text>
+  <text x="538" y="80">6 A</text>
+  <text x="426" y="118">14:03:00</text>
+  <text x="538" y="118">10 A</text>
+  <text class="input" x="635" y="99">Include</text>
+  <rect x="344" y="136" width="344" height="42" rx="8" fill="#f9e3c5"/>
+  <text x="426" y="165">14:05:00</text>
+  <text x="538" y="165">0 A</text>
+  <text class="excluded" x="635" y="165">Exclude</text>
+
+  <path d="M168 187 V236 M160 225 L168 236 176 225" stroke="#205d9c"/>
+  <text class="time" x="241" y="218">Triggers</text>
+  <path d="M716 138 V197 Q716 211 702 211 H551 Q537 211 537 225 V236 M529 225 L537 236 545 225" stroke="#117867"/>
+  <text class="input" x="437" y="218">Supplies data</text>
+
+  <rect x="16" y="246" width="728" height="86" rx="9" fill="#edf3f6"/>
+  <text x="380" y="278">Average current in the 5 minutes before motor 1 stopped</text>
+  <text class="average" x="380" y="316">(6 + 10) ÷ 2 = 8 A</text>
+
+  <path d="M190 340 V365 M182 354 L190 365 198 354 M570 340 V365 M562 354 L570 365 578 354" stroke="#536d7a"/>
+  <text x="380" y="361">Choose either or both</text>
+  <rect x="16" y="375" width="348" height="48" rx="9" fill="#edf3f6"/>
+  <text class="heading" x="190" y="407">Save to a table</text>
+  <rect x="396" y="375" width="348" height="48" rx="9" fill="#edf3f6"/>
+  <text class="heading" x="570" y="407">Send a notification</text>
+</svg>

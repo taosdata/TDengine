@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh-CN" width="960" height="418" viewBox="0 0 960 418" role="img" aria-labelledby="title desc">
+  <title id="title">连续两次电压越限，窗口从哪一秒开始？</title>
+  <desc id="desc">同一电表从零到四秒依次上报 253、248、252、255、249 V。默认产生零至一秒和二至四秒两个窗口。要求连续两次高于 250 V 时，只保留二至四秒这个窗口，到第三秒才能确认开窗。</desc>
+  <style>
+    text { font-family: "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif; fill: #192f3e; }
+    .h { font-size: 27px; font-weight: 700; }
+    .sub { font-size: 17px; fill: #405868; }
+    .tick { font-size: 17px; fill: #4a6070; }
+    .value { font-size: 19px; font-weight: 600; }
+    .label { font-size: 18px; font-weight: 600; }
+    .teal { fill: #006b60; }
+  </style>
+  <rect width="960" height="418" rx="8" fill="#ffffff"/>
+  <text x="28" y="41" class="h">连续两次电压越限，窗口从哪一秒开始？</text>
+  <text x="28" y="72" class="sub">同一块电表每秒采样一次。高于 250 V 时越限，回到 250 V 及以下时结束。</text>
+  <rect x="16" y="95" width="928" height="166" rx="8" fill="#f6f8fa"/>
+  <g stroke="#d2dce2" stroke-dasharray="3 5">
+    <path d="M207 132V353 M372 132V353 M537 132V353 M702 132V353 M867 132V353"/>
+  </g>
+  <g class="tick" text-anchor="middle">
+    <text x="207" y="121">+0 s</text><text x="372" y="121">+1 s</text>
+    <text x="537" y="121">+2 s</text><text x="702" y="121">+3 s</text><text x="867" y="121">+4 s</text>
+  </g>
+  <text x="32" y="121" class="tick">从 10:00 起</text>
+  <text x="32" y="169" class="label">采样电压</text>
+  <text x="32" y="212" class="tick">250 V 门限</text>
+  <path d="M168 205H909" stroke="#6b8090" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <g fill="#b04b14">
+    <circle cx="207" cy="178" r="6"/><circle cx="537" cy="187" r="6"/><circle cx="702" cy="160" r="6"/>
+  </g>
+  <g fill="#445d6d">
+    <circle cx="372" cy="223" r="6"/><circle cx="867" cy="214" r="6"/>
+  </g>
+  <g class="value" text-anchor="middle">
+    <text x="207" y="164">253 V</text><text x="372" y="249">248 V</text>
+    <text x="537" y="173">252 V</text><text x="702" y="146">255 V</text><text x="867" y="241">249 V</text>
+  </g>
+  <text x="32" y="300" class="label">越限即开窗</text>
+  <g fill="#e3ebf0" stroke="#627b8d" stroke-width="2">
+    <rect x="207" y="284" width="165" height="18" rx="3"/>
+    <rect x="537" y="284" width="330" height="18" rx="3"/>
+  </g>
+  <text x="32" y="356" class="label teal">连续两次才开窗</text>
+  <rect x="537" y="340" width="330" height="18" rx="3" fill="#bfe9df" stroke="#006b60" stroke-width="2"/>
+  <g stroke="#006b60" stroke-width="1.5" fill="none">
+    <path d="M537 359v14 M702 356v17 M867 359v14"/>
+  </g>
+  <path d="M702 341l8 8-8 8-8-8z" fill="#006b60"/>
+  <g text-anchor="middle" class="tick">
+    <text x="537" y="396">窗口起点</text><text x="702" y="396" class="teal">确认开窗</text><text x="867" y="396">窗口终点</text>
+  </g>
+</svg>

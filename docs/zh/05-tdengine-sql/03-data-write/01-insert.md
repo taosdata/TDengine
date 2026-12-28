@@ -358,7 +358,7 @@ FROM d1001;
 INSERT INTO d1002 ARCHIVE VALUES (NOW, 10.3, 219, 0.31);
 ```
 
-流计算如何处理归档写入，见 [归档写入](../../07-stream-processing/02-instructions.md#归档写入)。
+流计算如何处理归档写入，见 [归档写入](../../07-stream-processing/processing/history.md#archive-writes)。
 
 ## 向超级表写入
 

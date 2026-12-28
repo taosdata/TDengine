@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="880" height="433" viewBox="0 0 880 433" role="img" aria-labelledby="title desc">
+  <title id="title">What changes when you move a filter?</title>
+  <desc id="desc">The trigger filter removes closure evidence, the calculation filter changes the means, and the notification filter selects the message.</desc>
+  <rect width="880" height="433" rx="8" fill="white"/>
+  <g font-family="'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif">
+    <text x="24" y="40" font-size="25" font-weight="700" text-anchor="start" fill="#203644">What changes when you move a filter?</text>
+    <text x="24" y="76" font-size="16" font-weight="400" text-anchor="start" fill="#203644">Five samples from one meter, left to right. Each row is a separate configuration.</text>
+    <rect x="222" y="101" width="104" height="56" rx="5" fill="#f8dfc5"/>
+    <text x="274" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">253 V</text>
+    <text x="274" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">1 A</text>
+    <rect x="348" y="101" width="104" height="56" rx="5" fill="#e3e9ed"/>
+    <text x="400" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">248 V</text>
+    <text x="400" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">2 A</text>
+    <rect x="474" y="101" width="104" height="56" rx="5" fill="#f8dfc5"/>
+    <text x="526" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">252 V</text>
+    <text x="526" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">3 A</text>
+    <rect x="600" y="101" width="104" height="56" rx="5" fill="#f8dfc5"/>
+    <text x="652" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">255 V</text>
+    <text x="652" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">4 A</text>
+    <rect x="726" y="101" width="104" height="56" rx="5" fill="#e3e9ed"/>
+    <text x="778" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">249 V</text>
+    <text x="778" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">5 A</text>
+    <text x="26" y="135" font-size="17" font-weight="700" text-anchor="start" fill="#203644">Input</text>
+    <text x="26" y="204" font-size="17" font-weight="700" text-anchor="start" fill="#203644">PRE_FILTER</text>
+    <text x="26" y="228" font-size="15" font-weight="400" text-anchor="start" fill="#203644">voltage &gt; 250</text>
+    <circle cx="274" cy="204" r="6" fill="#006b60"/>
+    <line x1="395" y1="199" x2="405" y2="209" stroke="#718695" stroke-width="2" />
+    <line x1="395" y1="209" x2="405" y2="199" stroke="#718695" stroke-width="2" />
+    <circle cx="526" cy="204" r="6" fill="#006b60"/>
+    <circle cx="652" cy="204" r="6" fill="#006b60"/>
+    <line x1="773" y1="199" x2="783" y2="209" stroke="#718695" stroke-width="2" />
+    <line x1="773" y1="209" x2="783" y2="199" stroke="#718695" stroke-width="2" />
+    <text x="224" y="248" font-size="16" font-weight="400" text-anchor="start" fill="#203644">Both recovery rows are removed. Neither window closes.</text>
+    <line x1="24" y1="270" x2="856" y2="270" stroke="#dae3e8" stroke-width="2" />
+    <text x="26" y="308" font-size="17" font-weight="700" text-anchor="start" fill="#203644">Query WHERE</text>
+    <text x="26" y="331" font-size="15" font-weight="400" text-anchor="start" fill="#203644">voltage &gt; 250</text>
+    <rect x="222" y="286" width="230" height="45" rx="5" fill="#d4eae6"/>
+    <rect x="474" y="286" width="356" height="45" rx="5" fill="#d4eae6"/>
+    <text x="337" y="315" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">Mean 1 A</text>
+    <text x="652" y="315" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">Mean 3.5 A</text>
+    <line x1="24" y1="350" x2="856" y2="350" stroke="#dae3e8" stroke-width="2" />
+    <text x="26" y="389" font-size="17" font-weight="700" text-anchor="start" fill="#203644">NOTIFY … WHERE</text>
+    <text x="26" y="411" font-size="15" font-weight="400" text-anchor="start" fill="#203644">n &gt;= 3</text>
+    <rect x="222" y="366" width="230" height="48" rx="5" fill="#e3e9ed"/>
+    <rect x="474" y="366" width="356" height="48" rx="5" fill="#d4eae6"/>
+    <text x="337" y="396" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">2 rows: store</text>
+    <text x="652" y="396" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">3 rows: store and notify</text>
+  </g>
+</svg>

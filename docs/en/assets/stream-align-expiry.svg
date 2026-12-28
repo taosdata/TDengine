@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="760" height="265" viewBox="0 0 760 265" role="img" aria-labelledby="title desc">
+  <title id="title">How long does the previous voltage remain valid?</title>
+  <desc id="desc">A voltage of 220 V at zero seconds is still valid after two seconds. One millisecond later it expires.</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="265" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">PREV(2s) includes a voltage exactly two seconds old</text>
+  <rect x="20" y="54" width="217" height="149" rx="7" fill="#edf3f6"/>
+  <text x="128" y="84" text-anchor="middle" font-size="20" fill="#203644" font-weight="bold">0 s</text>
+  <rect x="273" y="54" width="217" height="149" rx="7" fill="#d2ece6"/>
+  <text x="381" y="84" text-anchor="middle" font-size="20" fill="#203644" font-weight="bold">2.000 s</text>
+  <rect x="521" y="54" width="217" height="149" rx="7" fill="#f9e3c5"/>
+  <text x="629" y="84" text-anchor="middle" font-size="20" fill="#203644" font-weight="bold">2.001 s</text>
+  <text x="128" y="121" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">Voltage 220 V</text>
+  <text x="128" y="162" text-anchor="middle" font-size="16" fill="#455f6e">No current yet</text>
+  <path d="M242 127L266 127m-7 -4.9L266 127l-7 4.9" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="381" y="121" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">Current 2 A</text>
+  <text x="381" y="152" text-anchor="middle" font-size="16" fill="#117867">Use 220 V</text>
+  <text x="381" y="184" text-anchor="middle" font-size="18" fill="#117867" font-weight="bold">220 × 2 = 440 W</text>
+  <path d="M495 127L515 127m-7 -4.9L515 127l-7 4.9" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="629" y="121" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">Current 3 A</text>
+  <text x="629" y="152" text-anchor="middle" font-size="16" fill="#9c5108">Voltage expired</text>
+  <text x="629" y="184" text-anchor="middle" font-size="17" fill="#9c5108" font-weight="bold">Skip in average</text>
+  <text x="380" y="241" text-anchor="middle" font-size="17" fill="#455f6e">Within this ten-second window, only the 2.000 s reading yields power.</text>
+</svg>

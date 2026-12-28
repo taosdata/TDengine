@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="760" height="270" viewBox="0 0 760 270" role="img" aria-labelledby="title desc">
+  <title id="title">10 秒窗口每 5 秒滑动一次</title>
+  <desc id="desc">时间窗口包含起点，排除终点。第 5 和第 7 秒的两条记录参与两次计算。</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="270" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">相邻窗口共用第 5 秒和第 7 秒的读数</text>
+  <text x="22" y="68" text-anchor="start" font-size="16" fill="#455f6e">电流</text>
+  <text x="144" y="68" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">2 A</text>
+  <path d="M144 78L144 214" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="280" y="68" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">4 A</text>
+  <path d="M280 78L280 214" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="348" y="68" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">6 A</text>
+  <path d="M348 78L348 214" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="450" y="68" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">20 A</text>
+  <path d="M450 78L450 214" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="620" y="68" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">100 A</text>
+  <path d="M620 78L620 214" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <path d="M110 86L630 86" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M110 82L110 90" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="110" y="110" text-anchor="middle" font-size="16" fill="#455f6e">0 s</text>
+  <path d="M144 82L144 90" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="144" y="110" text-anchor="middle" font-size="16" fill="#455f6e">1 s</text>
+  <path d="M280 82L280 90" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="280" y="110" text-anchor="middle" font-size="16" fill="#455f6e">5 s</text>
+  <path d="M348 82L348 90" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="348" y="110" text-anchor="middle" font-size="16" fill="#455f6e">7 s</text>
+  <path d="M450 82L450 90" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="450" y="110" text-anchor="middle" font-size="16" fill="#455f6e">10 s</text>
+  <path d="M620 82L620 90" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="620" y="110" text-anchor="middle" font-size="16" fill="#455f6e">15 s</text>
+  <text x="700" y="109" text-anchor="middle" font-size="16" fill="#455f6e" font-weight="bold">均值</text>
+  <text x="22" y="150" text-anchor="start" font-size="16" fill="#203644" font-weight="bold">窗口 1</text>
+  <rect x="110" y="125" width="340" height="38" rx="5" fill="#d2ece6"/>
+  <path d="M110 144L450 144" fill="none" stroke="#117867" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="450" cy="144" r="6" fill="white" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="144" cy="144" r="5" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="280" cy="144" r="5" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="348" cy="144" r="5" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <text x="700" y="151" text-anchor="middle" font-size="19" fill="#117867" font-weight="bold">4 A</text>
+  <text x="22" y="200" text-anchor="start" font-size="16" fill="#203644" font-weight="bold">窗口 2</text>
+  <rect x="280" y="175" width="340" height="38" rx="5" fill="#d9e9f9"/>
+  <path d="M280 194L620 194" fill="none" stroke="#205d9c" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="620" cy="194" r="6" fill="white" stroke="#205d9c" stroke-width="2.5"/>
+  <circle cx="280" cy="194" r="5" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <circle cx="348" cy="194" r="5" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <circle cx="450" cy="194" r="5" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <text x="700" y="201" text-anchor="middle" font-size="19" fill="#205d9c" font-weight="bold">10 A</text>
+  <circle cx="45" cy="242" r="5" fill="#455f6e" stroke="#455f6e" stroke-width="2.5"/>
+  <text x="61" y="248" text-anchor="start" font-size="16" fill="#455f6e">本窗使用的读数</text>
+  <circle cx="364" cy="242" r="6" fill="white" stroke="#455f6e" stroke-width="2.5"/>
+  <text x="381" y="248" text-anchor="start" font-size="16" fill="#455f6e">窗口终点，不包含该时刻的读数</text>
+</svg>

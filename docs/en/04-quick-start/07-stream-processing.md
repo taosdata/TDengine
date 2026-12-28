@@ -18,19 +18,19 @@ This chapter continues with the `test` database meter data written by `taosBench
 Compared with traditional stream processing, TDengine separates **trigger** from **compute**: the trigger decides when to compute; compute decides which data to use and where results go. They can share the same table or be separated by business need. The new stream processing capability is available from `v3.3.7.0`.
 
 - **Trigger modes**
-  Supports periodic (`PERIOD`), sliding (`SLIDING`), time-window (`INTERVAL`), session / state / event / count windows, and more. Triggers can be partitioned, and trigger data can be pre-filtered. See [Stream Syntax](../07-stream-processing/01-syntax.md).
+  Supports periodic (`PERIOD`), sliding (`SLIDING`), time-window (`INTERVAL`), session / state / event / count windows, and more. Triggers can be partitioned, and trigger data can be pre-filtered. See [Compare Trigger Types](../07-stream-processing/triggers/comparison.md).
 
 - **Compute and result output**
-  Compute supports common query statements; table functions (`TABLE(...)`) are not supported. Results can be written to an output table (`INTO`), sent as notifications (`NOTIFY`), or both. See [Stream Syntax](../07-stream-processing/01-syntax.md).
+  Compute supports common query statements, including time alignment for virtual tables. Results can be written to an output table (`INTO`), sent as notifications (`NOTIFY`), or both. See [Calculation Queries and Input Rows](../07-stream-processing/results/calculation.md).
 
 - **Control options**
-  Use `STREAM_OPTIONS` for history replay, out-of-order watermarks, max delay, low-latency compute, and more, balancing result freshness against resource load. See [Stream Syntax](../07-stream-processing/01-syntax.md).
+  Use `STREAM_OPTIONS` for history replay, out-of-order watermarks, max delay, low-latency compute, and more, balancing result freshness against resource load. See [Stream Options Index](../07-stream-processing/reference/stream-options.md).
 
 - **Operations and limits**
-  Stream tasks run on snodes. Covers high availability, permissions, manual recomputation, and atypical writes such as out-of-order / update / delete. See [Operations and Limits](../07-stream-processing/02-instructions.md).
+  Stream tasks run on snodes. Covers high availability, permissions, manual recomputation, and atypical writes such as out-of-order / update / delete. See [Operations and Limits](../07-stream-processing/operations/deployment.md).
 
 - **Deployment and design**
-  Deployment, configuration, design before creating streams, and typical examples. See [Deployment and Design](../07-stream-processing/03-best-practices.md).
+  Choose SQL by required results, event frequency and read scope. See the [Stream SQL Performance Guide](../07-stream-processing/performance.md).
 
 The rest of this chapter starts by creating an `INTERVAL` window stream.
 
@@ -56,7 +56,7 @@ SHOW DNODES;
 CREATE SNODE ON DNODE 1;
 ```
 
-For more snode deployment guidance, see [Operations and Limits](../07-stream-processing/02-instructions.md#deploy-an-snode).
+For more snode deployment guidance, see [Operations and Limits](../07-stream-processing/operations/deployment.md#deploy-an-snode).
 
 ## Prepare Sample Data
 
@@ -260,7 +260,7 @@ At the quick-start stage, keep these common adjustments in mind:
 This chapter covers only a minimal runnable stream example. For the full stream-processing capabilities, continue with:
 
 - [Stream Processing](../07-stream-processing/index.md): overview of stream processing, scenarios, trigger/compute separation, and capability extensions
-- [Stream Syntax](../07-stream-processing/01-syntax.md): `CREATE STREAM`, triggers, result output, control options, and notification syntax
-- [Operations and Limits](../07-stream-processing/02-instructions.md): snode, permissions, recomputation, out-of-order writes, and configuration
-- [Deployment and Design](../07-stream-processing/03-best-practices.md): deployment, configuration, design before creating streams, and typical examples
+- [Stream Syntax](../07-stream-processing/reference/create-stream.md): `CREATE STREAM`, triggers, result output, control options, and notification syntax
+- [Operations and Limits](../07-stream-processing/operations/deployment.md): snode, permissions, recomputation, out-of-order writes, and configuration
+- [Stream SQL Performance Guide](../07-stream-processing/performance.md) compares queries by window result, read scope and latency.
 - [Data Querying](./05-query-and-aggregate.md): window queries, aggregations, and interpreting results

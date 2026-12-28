@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="760" height="257" viewBox="0 0 760 257" role="img" aria-labelledby="title desc">
+  <title id="title">From one reading per second to a minute report</title>
+  <desc id="desc">Each of 1,000 meters sends one reading a second. A minute of data closes 1,000 windows and produces one average per meter. Backfill and corrections can add work.</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="257" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">One minute of work for 1,000 meters</text>
+  <rect x="18" y="52" width="160" height="104" rx="7" fill="#edf3f6"/>
+  <text x="98" y="78" text-anchor="middle" font-size="16" fill="#203644" font-weight="bold">Ingest</text>
+  <text x="98" y="111" text-anchor="middle" font-size="15" fill="#203644" font-weight="bold">60,000 readings</text>
+  <text x="98" y="137" text-anchor="middle" font-size="14" fill="#455f6e">1 per meter per second</text>
+  <path d="M182 104L201 104m-7 -4.9L201 104l-7 4.9" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="206" y="52" width="160" height="104" rx="7" fill="#d9e9f9"/>
+  <text x="286" y="78" text-anchor="middle" font-size="16" fill="#205d9c" font-weight="bold">Trigger by meter</text>
+  <text x="286" y="111" text-anchor="middle" font-size="15" fill="#203644" font-weight="bold">1,000 windows</text>
+  <text x="286" y="137" text-anchor="middle" font-size="14" fill="#455f6e">1 close per meter</text>
+  <path d="M370 104L389 104m-7 -4.9L389 104l-7 4.9" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="394" y="52" width="160" height="104" rx="7" fill="#d2ece6"/>
+  <text x="474" y="78" text-anchor="middle" font-size="16" fill="#117867" font-weight="bold">Average current</text>
+  <text x="474" y="111" text-anchor="middle" font-size="15" fill="#203644" font-weight="bold">60 readings each</text>
+  <text x="474" y="137" text-anchor="middle" font-size="14" fill="#455f6e">1 mean per window</text>
+  <path d="M558 104L577 104m-7 -4.9L577 104l-7 4.9" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="582" y="52" width="160" height="104" rx="7" fill="#f9e3c5"/>
+  <text x="662" y="78" text-anchor="middle" font-size="16" fill="#9c5108" font-weight="bold">Write the report</text>
+  <text x="662" y="111" text-anchor="middle" font-size="15" fill="#203644" font-weight="bold">1,000 rows</text>
+  <text x="662" y="137" text-anchor="middle" font-size="14" fill="#455f6e">1 row per meter</text>
+  <rect x="206" y="190" width="536" height="49" rx="7" fill="#edf3f6"/>
+  <path d="M286 190L286 163m-4.9 7L286 163l4.9 7" fill="none" stroke="#69818c" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M474 190L474 163m-4.9 7L474 163l4.9 7" fill="none" stroke="#69818c" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M662 190L662 163m-4.9 7L662 163l4.9 7" fill="none" stroke="#69818c" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="98" y="221" text-anchor="middle" font-size="17" fill="#455f6e" font-weight="bold">Extra work</text>
+  <text x="474" y="221" text-anchor="middle" font-size="17" fill="#203644">Backfill and corrections can revisit earlier readings</text>
+</svg>

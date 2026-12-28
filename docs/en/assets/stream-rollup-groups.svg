@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="760" height="328" viewBox="0 0 760 328" role="img" aria-labelledby="title desc">
+  <title id="title">Two meters and four groups</title>
+  <desc id="desc">Both the plant and the workshop use three readings from two meters. Each line uses its own readings.</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="328" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">ROLLUP BY location groups readings at each level</text>
+  <text x="20" y="83" text-anchor="start" font-size="17" fill="#455f6e" font-weight="bold">Plant</text>
+  <text x="20" y="165" text-anchor="start" font-size="17" fill="#455f6e" font-weight="bold">Workshop</text>
+  <text x="20" y="253" text-anchor="start" font-size="17" fill="#455f6e" font-weight="bold">Lines</text>
+  <rect x="243" y="51" width="358" height="54" rx="7" fill="#d2ece6"/>
+  <text x="263" y="84" text-anchor="start" font-size="18" fill="#203644" font-weight="bold">A</text>
+  <text x="579" y="84" text-anchor="end" font-size="17" fill="#117867" font-weight="bold">3 readings · 20 A</text>
+  <path d="M422 131L422 108m-4.9 7L422 108l4.9 7" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="217" y="134" width="410" height="54" rx="7" fill="#d2ece6"/>
+  <text x="237" y="167" text-anchor="start" font-size="18" fill="#203644" font-weight="bold">A.Shop1</text>
+  <text x="604" y="167" text-anchor="end" font-size="17" fill="#117867" font-weight="bold">(8 + 12 + 40) ÷ 3 = 20 A</text>
+  <path d="M253 225V207H585V225" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M422 207L422 191m-4.9 7L422 191l4.9 7" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="102" y="227" width="302" height="82" rx="7" fill="#d9e9f9"/>
+  <text x="253" y="256" text-anchor="middle" font-size="17" fill="#203644" font-weight="bold">A.Shop1.Line1</text>
+  <text x="253" y="289" text-anchor="middle" font-size="17" fill="#205d9c" font-weight="bold">d1 · (8 + 12) ÷ 2 = 10 A</text>
+  <rect x="435" y="227" width="302" height="82" rx="7" fill="#d9e9f9"/>
+  <text x="586" y="256" text-anchor="middle" font-size="17" fill="#203644" font-weight="bold">A.Shop1.Line2</text>
+  <text x="586" y="289" text-anchor="middle" font-size="17" fill="#205d9c" font-weight="bold">d2 · 40 A</text>
+</svg>

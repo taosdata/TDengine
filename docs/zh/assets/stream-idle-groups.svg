@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="760" height="255" viewBox="0 0 760 255" role="img" aria-labelledby="title desc">
+  <title id="title">每块电表单独判断空闲</title>
+  <desc id="desc">A 停报 40 秒，先空闲后恢复。B 每十秒上报一次，全程保持活跃。</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="255" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">IDLE_TIMEOUT(30s) 从每块电表最后一次上报开始计时</text>
+  <text x="135" y="69" text-anchor="middle" font-size="16" fill="#455f6e">0 s</text>
+  <path d="M135 77L135 204" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+  <text x="267" y="69" text-anchor="middle" font-size="16" fill="#455f6e">10 s</text>
+  <path d="M267 77L267 204" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+  <text x="399" y="69" text-anchor="middle" font-size="16" fill="#455f6e">20 s</text>
+  <path d="M399 77L399 204" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+  <text x="531" y="69" text-anchor="middle" font-size="16" fill="#455f6e">30 s</text>
+  <path d="M531 77L531 204" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+  <text x="663" y="69" text-anchor="middle" font-size="16" fill="#455f6e">40 s</text>
+  <path d="M663 77L663 204" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+  <text x="19" y="119" text-anchor="start" font-size="18" fill="#203644" font-weight="bold">电表 A</text>
+  <text x="19" y="200" text-anchor="start" font-size="18" fill="#203644" font-weight="bold">电表 B</text>
+  <path d="M135 113L531 113" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 5"/>
+  <path d="M531 113L663 113" fill="none" stroke="#9c5108" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="135" cy="113" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="663" cy="113" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <path d="M531 105l8 8-8 8-8-8Z" fill="none" stroke="#9c5108" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="478" y="129" width="106" height="32" rx="6" fill="#f9e3c5"/>
+  <text x="531" y="151" text-anchor="middle" font-size="17" fill="#9c5108" font-weight="bold">IDLE</text>
+  <rect x="605" y="129" width="116" height="32" rx="6" fill="#d2ece6"/>
+  <text x="663" y="151" text-anchor="middle" font-size="17" fill="#117867" font-weight="bold">RESUME</text>
+  <text x="332" y="104" text-anchor="middle" font-size="16" fill="#455f6e">连续 30 秒未上报</text>
+  <path d="M135 194L663 194" fill="none" stroke="#117867" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="135" cy="194" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="267" cy="194" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="399" cy="194" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="531" cy="194" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="663" cy="194" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="77" cy="230" r="5" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <text x="91" y="236" text-anchor="start" font-size="16" fill="#455f6e">收到读数</text>
+  <text x="490" y="236" text-anchor="middle" font-size="16" fill="#455f6e">B 的读数不会重置 A 的计时。</text>
+</svg>

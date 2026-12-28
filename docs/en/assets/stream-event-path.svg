@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="760" height="306" viewBox="0 0 760 306" role="img" aria-labelledby="title desc">
+  <title id="title">The condition path for 11 A</title>
+  <desc id="desc">At 11 A and 240 V the matching path is 0.1. After the ten-second requirement is met, the envelope, group and leaf each yield a row at close.</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="306" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">11 A for ten seconds at a steady 240 V</text>
+  <path d="M380 95V110H236V129" fill="none" stroke="#117867" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M380 110H620V129" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 5"/>
+  <path d="M236 175V198H127V217" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 5"/>
+  <path d="M236 175V198H360V217" fill="none" stroke="#117867" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="238" y="51" width="284" height="45" rx="6" fill="#d2ece6"/>
+  <text x="380" y="79" text-anchor="middle" font-size="18" fill="#117867" font-weight="bold">&quot;&quot;    Envelope</text>
+  <rect x="95" y="129" width="282" height="47" rx="6" fill="#d2ece6"/>
+  <text x="236" y="158" text-anchor="middle" font-size="18" fill="#117867" font-weight="bold">&quot;0&quot;    Current conditions</text>
+  <rect x="501" y="129" width="238" height="47" rx="6" fill="#edf3f6"/>
+  <text x="620" y="158" text-anchor="middle" font-size="17" fill="#455f6e">&quot;1&quot;    voltage &lt; 215</text>
+  <rect x="16" y="217" width="222" height="46" rx="6" fill="#edf3f6"/>
+  <text x="127" y="246" text-anchor="middle" font-size="17" fill="#455f6e">&quot;0.0&quot;    current ≥ 12</text>
+  <rect x="246" y="217" width="228" height="46" rx="6" fill="#d2ece6"/>
+  <text x="360" y="246" text-anchor="middle" font-size="17" fill="#117867" font-weight="bold">&quot;0.1&quot;    current ≥ 10</text>
+  <text x="127" y="289" text-anchor="middle" font-size="16" fill="#455f6e">No match</text>
+  <text x="360" y="289" text-anchor="middle" font-size="16" fill="#117867" font-weight="bold">Match</text>
+  <text x="620" y="200" text-anchor="middle" font-size="16" fill="#455f6e">No match</text>
+  <rect x="501" y="224" width="238" height="67" rx="7" fill="#d9e9f9"/>
+  <text x="620" y="250" text-anchor="middle" font-size="17" fill="#205d9c" font-weight="bold">3 rows at close</text>
+  <text x="620" y="276" text-anchor="middle" font-size="17" fill="#205d9c" font-weight="bold">&quot;&quot;,  &quot;0&quot;,  &quot;0.1&quot;</text>
+</svg>

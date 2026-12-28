@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="880" height="354" viewBox="0 0 880 354" role="img" aria-labelledby="title desc">
+  <title id="title">What happens to two incomplete count windows on recovery?</title>
+  <desc id="desc">Two high samples start two partial windows. Flushing closes them with sizes two and one.</desc>
+  <rect width="880" height="354" rx="8" fill="white"/>
+  <g font-family="'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif">
+    <text x="24" y="40" font-size="24" font-weight="700" text-anchor="start" fill="#203644">What happens to two incomplete count windows on recovery?</text>
+    <text x="24" y="74" font-size="16" font-weight="400" text-anchor="start" fill="#203644">One meter. Each sample starts a three-reading window within the current voltage state.</text>
+    <rect x="220" y="99" width="364" height="153" rx="5" fill="#f6e6d5"/>
+    <rect x="586" y="99" width="270" height="153" rx="5" fill="#e1eeeb"/>
+    <text x="308" y="133" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">+0 s   252 V</text>
+    <text x="510" y="133" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">+1 s   255 V</text>
+    <text x="720" y="133" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">+2 s   249 V</text>
+    <line x1="585" y1="92" x2="585" y2="260" stroke="#466672" stroke-width="2" stroke-dasharray="4 4" />
+    <text x="32" y="182" font-size="17" font-weight="600" text-anchor="start" fill="#203644">Starts at 0 s</text>
+    <text x="32" y="228" font-size="17" font-weight="600" text-anchor="start" fill="#203644">Starts at 1 s</text>
+    <line x1="308" y1="178" x2="510" y2="178" stroke="#91623a" stroke-width="2" stroke-dasharray="3" />
+    <circle cx="308" cy="178" r="7" fill="#a35a1b"/>
+    <circle cx="510" cy="178" r="7" fill="#a35a1b"/>
+    <circle cx="510" cy="224" r="7" fill="#a35a1b"/>
+    <text x="720" y="193" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">New state</text>
+    <text x="720" y="223" font-size="15" font-weight="400" text-anchor="middle" fill="#203644">Reading stays here</text>
+    <text x="32" y="295" font-size="17" font-weight="700" text-anchor="start" fill="#203644">Default close</text>
+    <text x="300" y="295" font-size="17" font-weight="400" text-anchor="start" fill="#203644">Neither window has three readings: 0 rows.</text>
+    <text x="32" y="330" font-size="16" font-weight="700" text-anchor="start" fill="#203644">FLUSH_ON_OUTER_CLOSE</text>
+    <text x="300" y="330" font-size="17" font-weight="400" text-anchor="start" fill="#203644">2 readings for the first window, 1 for the second: 2 rows.</text>
+  </g>
+</svg>

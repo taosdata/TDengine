@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="760" height="432" viewBox="0 0 760 432" role="img" aria-labelledby="title desc">
+  <title id="title">用停机记录触发对电表读数的计算</title>
+  <desc id="desc">1 号电机在 14:05:00 停机。读取同一台电机从 14:00:00 起到停机前的 6 A 和 10 A，排除停机时刻的 0 A。平均电流 8 A 可以写入结果表，也可以随通知发送，或两者同时进行。</desc>
+  <style>
+    text { font-family: 'Noto Sans CJK SC', Arial, sans-serif; font-size: 21px; fill: #203644; text-anchor: middle; }
+    .heading { font-size: 22px; font-weight: 700; }
+    .time { font-weight: 700; fill: #205d9c; }
+    .input { font-weight: 700; fill: #116354; }
+    .excluded { font-size: 19px; fill: #884708; }
+    .average { font-size: 26px; font-weight: 700; }
+    path { fill: none; stroke-width: 3; stroke-linejoin: round; stroke-linecap: round; }
+  </style>
+  <rect width="760" height="432" rx="8" fill="white"/>
+  <text class="heading" x="168" y="32">设备状态表</text>
+  <text class="heading" x="544" y="32">1 号电机的电表读数表</text>
+
+  <rect x="16" y="48" width="304" height="130" rx="9" fill="#d9e9f9"/>
+  <text x="168" y="100">1 号电机停机</text>
+  <text class="time" x="168" y="142">14:05:00</text>
+  <rect x="344" y="48" width="400" height="83" rx="9" fill="#d2ece6"/>
+  <text x="426" y="80">14:00:00</text>
+  <text x="538" y="80">6 A</text>
+  <text x="426" y="118">14:03:00</text>
+  <text x="538" y="118">10 A</text>
+  <text class="input" x="635" y="99">计入</text>
+  <rect x="344" y="136" width="344" height="42" rx="8" fill="#f9e3c5"/>
+  <text x="426" y="165">14:05:00</text>
+  <text x="538" y="165">0 A</text>
+  <text class="excluded" x="635" y="165">不计入</text>
+
+  <path d="M168 187 V236 M160 225 L168 236 176 225" stroke="#205d9c"/>
+  <text class="time" x="234" y="218">触发计算</text>
+  <path d="M716 138 V197 Q716 211 702 211 H551 Q537 211 537 225 V236 M529 225 L537 236 545 225" stroke="#117867"/>
+  <text class="input" x="464" y="218">提供读数</text>
+
+  <rect x="16" y="246" width="728" height="86" rx="9" fill="#edf3f6"/>
+  <text x="380" y="278">1 号电机停机前 5 分钟的平均电流</text>
+  <text class="average" x="380" y="316">(6 + 10) ÷ 2 = 8 A</text>
+
+  <path d="M190 340 V365 M182 354 L190 365 198 354 M570 340 V365 M562 354 L570 365 578 354" stroke="#536d7a"/>
+  <text x="380" y="361">可选一种，也可同时使用</text>
+  <rect x="16" y="375" width="348" height="48" rx="9" fill="#edf3f6"/>
+  <text class="heading" x="190" y="407">写入结果表</text>
+  <rect x="396" y="375" width="348" height="48" rx="9" fill="#edf3f6"/>
+  <text class="heading" x="570" y="407">发送通知</text>
+</svg>

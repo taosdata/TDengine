@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="900" height="311" viewBox="0 0 900 311" role="img" aria-labelledby="title desc">
+  <title id="title">两次采样之间的时间属于哪个状态？</title>
+  <desc id="desc">同一块电表在第 1 秒最后一次正常，第 4 秒首次越限。毫秒精度。</desc>
+  <style>text { font-family: 'Noto Sans CJK SC', Arial, sans-serif; fill: #203644; } .hint { fill: #455e6d; }</style>
+  <rect width="900" height="311" rx="8" fill="white"/>
+  <text x="24" y="38" font-size="25" text-anchor="start" font-weight="700">两次采样之间的时间属于哪个状态？</text>
+  <text x="24" y="72" font-size="17" text-anchor="start" font-weight="400">同一块电表在第 1 秒最后一次正常，第 4 秒首次越限。毫秒精度。</text>
+  <text x="24" y="146" font-size="18" text-anchor="start" font-weight="700">EXTEND(0)</text>
+  <rect x="180" y="127" width="140" height="26" rx="5" fill="#a3dacf"/>
+  <rect x="650" y="127" width="195" height="26" rx="5" fill="#f7c798"/>
+  <text x="248" y="146" font-size="15" text-anchor="middle" font-weight="400">正常</text>
+  <text x="757" y="146" font-size="15" text-anchor="middle" font-weight="400">越限</text>
+  <text x="480" y="172" font-size="14" text-anchor="middle" font-weight="400">留出空档</text>
+  <text x="24" y="208" font-size="18" text-anchor="start" font-weight="700">EXTEND(1)</text>
+  <rect x="180" y="189" width="469" height="26" rx="5" fill="#a3dacf"/>
+  <rect x="650" y="189" width="195" height="26" rx="5" fill="#f7c798"/>
+  <text x="248" y="208" font-size="15" text-anchor="middle" font-weight="400">正常</text>
+  <text x="757" y="208" font-size="15" text-anchor="middle" font-weight="400">越限</text>
+  <text x="480" y="234" font-size="14" text-anchor="middle" font-weight="400">旧状态到 3.999 s</text>
+  <text x="24" y="270" font-size="18" text-anchor="start" font-weight="700">EXTEND(2)</text>
+  <rect x="180" y="251" width="140" height="26" rx="5" fill="#a3dacf"/>
+  <rect x="321" y="251" width="524" height="26" rx="5" fill="#f7c798"/>
+  <text x="248" y="270" font-size="15" text-anchor="middle" font-weight="400">正常</text>
+  <text x="757" y="270" font-size="15" text-anchor="middle" font-weight="400">越限</text>
+  <text x="480" y="296" font-size="14" text-anchor="middle" font-weight="400">新状态从 1.001 s</text>
+  <path d="M320 112V277" fill="none" stroke="#728998" stroke-width="2" stroke-dasharray="4 4"/>
+  <text x="320" y="106" font-size="16" text-anchor="middle" font-weight="400">1.000 s</text>
+  <path d="M650 112V277" fill="none" stroke="#728998" stroke-width="2" stroke-dasharray="4 4"/>
+  <text x="650" y="106" font-size="16" text-anchor="middle" font-weight="400">4.000 s</text>
+</svg>

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="760" height="265" viewBox="0 0 760 265" role="img" aria-labelledby="title desc">
+  <title id="title">What changes with low-latency scheduling?</title>
+  <desc id="desc">Windows A, B and C close at the same times in both modes. The default may batch their work. Low-latency mode starts work as soon as possible after each close. The diagram is not to scale.</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="265" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">When does work start for three window closes?</text>
+  <text x="22" y="76" text-anchor="start" font-size="16" fill="#455f6e" font-weight="bold">Window closes</text>
+  <path d="M191 70L732 70m-7 -4.9L732 70l-7 4.9" fill="none" stroke="#69818c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M242 75L242 218" fill="none" stroke="#c1d3db" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+  <circle cx="242" cy="70" r="14" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <text x="242" y="76" text-anchor="middle" font-size="16" fill="white" font-weight="bold">A</text>
+  <path d="M397 75L397 218" fill="none" stroke="#c1d3db" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+  <circle cx="397" cy="70" r="14" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <text x="397" y="76" text-anchor="middle" font-size="16" fill="white" font-weight="bold">B</text>
+  <path d="M552 75L552 218" fill="none" stroke="#c1d3db" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+  <circle cx="552" cy="70" r="14" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <text x="552" y="76" text-anchor="middle" font-size="16" fill="white" font-weight="bold">C</text>
+  <text x="22" y="131" text-anchor="start" font-size="17" fill="#205d9c" font-weight="bold">Default</text>
+  <text x="22" y="200" text-anchor="start" font-size="17" fill="#117867" font-weight="bold">Low latency</text>
+  <circle cx="242" cy="125" r="3" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <circle cx="397" cy="125" r="3" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <circle cx="552" cy="125" r="3" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <path d="M248 125L587 125m-7 -4.9L587 125l-7 4.9" fill="none" stroke="#205d9c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="595" y="105" width="139" height="40" rx="6" fill="#d9e9f9"/>
+  <text x="664" y="131" text-anchor="middle" font-size="16" fill="#205d9c" font-weight="bold">Start A, B, C</text>
+  <rect x="331" y="94" width="130" height="26" rx="7" fill="white"/>
+  <text x="395" y="115" text-anchor="middle" font-size="15" fill="#455f6e">Wait to batch</text>
+  <circle cx="242" cy="194" r="3" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <path d="M248 194L267 194m-7 -4.9L267 194l-7 4.9" fill="none" stroke="#117867" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="274" y="174" width="99" height="40" rx="6" fill="#d2ece6"/>
+  <text x="323" y="200" text-anchor="middle" font-size="16" fill="#117867" font-weight="bold">Start A</text>
+  <circle cx="397" cy="194" r="3" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <path d="M403 194L422 194m-7 -4.9L422 194l-7 4.9" fill="none" stroke="#117867" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="429" y="174" width="99" height="40" rx="6" fill="#d2ece6"/>
+  <text x="478" y="200" text-anchor="middle" font-size="16" fill="#117867" font-weight="bold">Start B</text>
+  <circle cx="552" cy="194" r="3" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <path d="M558 194L577 194m-7 -4.9L577 194l-7 4.9" fill="none" stroke="#117867" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="584" y="174" width="99" height="40" rx="6" fill="#d2ece6"/>
+  <text x="633" y="200" text-anchor="middle" font-size="16" fill="#117867" font-weight="bold">Start C</text>
+  <text x="22" y="246" text-anchor="start" font-size="16" fill="#455f6e">The closing condition stays the same. Wait times are illustrative.</text>
+</svg>

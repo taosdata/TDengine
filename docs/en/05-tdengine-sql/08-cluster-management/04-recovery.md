@@ -30,7 +30,7 @@ KILL TRANSACTION trans_id;
 
 `trans_id` can be obtained through [`SHOW TRANSACTIONS`](../09-system-info/03-show.md#show-transactions).
 
-Before canceling a stream reload, check the transaction phase and the `killable` column. Use the parent transaction ID to cancel the entire batch. If a single-stream transaction is confirming recovery of the old trigger, this command can leave the stream stopped with the old plan. See [Reload a Stream Plan](../../07-stream-processing/01-syntax.md#reload-a-stream-plan).
+Before canceling a stream reload, check the transaction phase and the `killable` column. Use the parent transaction ID to cancel the entire batch. If a single-stream transaction is confirming recovery of the old trigger, this command can leave the stream stopped with the old plan. See [Reload a Stream Plan](../../07-stream-processing/operations/reload.md#cancel).
 
 ## Reset Client Cache
 

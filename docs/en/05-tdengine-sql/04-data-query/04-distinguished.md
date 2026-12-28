@@ -757,7 +757,7 @@ EVENT_WINDOW START WITH c1 > 0 END WITH c2 < 10 TRUE_FOR(5s, START(COUNT 2), END
 
 **Example with input data and a duration-based opening threshold**
 
-Using the `true_for_demo.sensor` table and seven input rows from the [stream TRUE_FOR configuration example](../../07-stream-processing/01-syntax.md#true_for-configuration-examples), run this query:
+Using the `true_for_demo.sensor` table and seven input rows from the [stream TRUE_FOR configuration example](../../07-stream-processing/triggers/event.md#true_for-configuration-examples), run this query:
 
 ```sql
 SELECT
