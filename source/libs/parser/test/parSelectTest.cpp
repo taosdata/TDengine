@@ -3412,4 +3412,63 @@ TEST_F(ParserSelectTest, FederatedMissingDatabaseOrSourceMessage) {
 #endif
 }
 
+TEST_F(ParserSelectTest, joinDuplicateTableAliasRejected) {
+  useDb("root", "test");
+  g_mockCatalogService
+      ->createTableBuilder("dup_db", "t1", TSDB_NORMAL_TABLE, 2)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .done();
+
+  // Feishu 6544157146 / TD-36054: table 2 and table 3 share alias d1_spd.
+  run("SELECT d1_pres.ts, d1_pres.c1, d1_spd.c1, d1_spd.c1 "
+      "FROM t1 d1_pres "
+      "JOIN st1s1 d1_spd ON d1_pres.ts = d1_spd.ts "
+      "JOIN st1s2 d1_spd ON d1_pres.ts = d1_spd.ts "
+      "ORDER BY d1_pres.ts DESC LIMIT 50000",
+      TSDB_CODE_PAR_NOT_UNIQUE_TABLE_ALIAS);
+  EXPECT_EQ(getLastMsg(), "Not unique table/alias: 'd1_spd'");
+
+  const char* rejectedQueries[] = {
+      // 2-table, 3-table (1st vs 3rd), and 4-table (2nd/3rd vs 4th) collisions
+      "SELECT a.ts FROM t1 a JOIN st1s1 a ON a.ts = a.ts",
+      "SELECT a.ts FROM t1 a JOIN st1s1 b ON a.ts = b.ts "
+      "JOIN st1s2 a ON a.ts = a.ts",
+      "SELECT a.ts FROM t1 a JOIN st1s1 b ON a.ts = b.ts "
+      "JOIN st1s2 c ON a.ts = c.ts JOIN t1 b ON a.ts = b.ts",
+      "SELECT a.ts FROM t1 a JOIN st1s1 b ON a.ts = b.ts "
+      "JOIN st1s2 c ON a.ts = c.ts JOIN t1 c ON a.ts = c.ts",
+      // Unaliased and cross-database same table name
+      "SELECT ts FROM t1 JOIN t1 ON t1.ts = t1.ts",
+      "SELECT t1.ts FROM t1 JOIN st1s1 ON t1.ts = st1s1.ts "
+      "JOIN st1s1 ON t1.ts = st1s1.ts",
+      "SELECT t1.ts FROM test.t1 JOIN dup_db.t1 ON t1.ts = t1.ts",
+      "SELECT a.ts FROM st1s1 a JOIN test.t1 ON a.ts = t1.ts "
+      "JOIN dup_db.t1 ON a.ts = t1.ts",
+      // Parenthesized nested join, comma join, and derived table conflict
+      "SELECT a.ts FROM t1 a "
+      "JOIN (st1s1 b JOIN st1s2 b ON b.ts = b.ts) ON a.ts = b.ts",
+      "SELECT a.ts FROM t1 a, st1s1 b, st1s2 b",
+      "SELECT a.ts FROM t1 a JOIN st1s1 b ON a.ts = b.ts "
+      "JOIN (SELECT ts, c1 FROM st1s2) b ON a.ts = b.ts",
+  };
+  for (const char* sql : rejectedQueries) {
+    run(sql, TSDB_CODE_PAR_NOT_UNIQUE_TABLE_ALIAS);
+  }
+
+  // Allowed: distinct aliases, cross-scope reuse, unaliased derived tables.
+  run("SELECT a.c1, b.c1, c.c1 FROM t1 a JOIN t1 b ON a.ts = b.ts "
+      "JOIN t1 c ON a.ts = c.ts");
+  run("SELECT a.c1, b.c1 FROM test.t1 a JOIN dup_db.t1 b ON a.ts = b.ts");
+  run("SELECT a.c1, b.c1 FROM t1 a "
+      "JOIN (SELECT ts, c1 FROM st1s1 a) b ON a.ts = b.ts");
+  run("SELECT a.c1, b.c1 FROM (SELECT ts, c1 FROM t1 x) a "
+      "JOIN (SELECT ts, c1 FROM st1s1 x) b ON a.ts = b.ts");
+  run("SELECT a.c1, (SELECT MAX(b.c1) FROM st1s2 b WHERE b.ts = a.ts) "
+      "FROM t1 a JOIN st1s1 b ON a.ts = b.ts");
+  run("SELECT COUNT(*) FROM (SELECT ts FROM t1) "
+      "CROSS JOIN (SELECT ts FROM st1s1)");
+}
+
 }  // namespace ParserTest

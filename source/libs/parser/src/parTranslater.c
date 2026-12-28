@@ -1027,14 +1027,11 @@ _return:
   return code;
 }
 
-static bool hasSameTableAlias(SArray* pTables) {
-  if (taosArrayGetSize(pTables) < 2) {
-    return false;
-  }
-  STableNode* pTable0 = taosArrayGetP(pTables, 0);
-  for (int32_t i = 1; i < taosArrayGetSize(pTables); ++i) {
-    STableNode* pTable = taosArrayGetP(pTables, i);
-    if (0 == strcmp(pTable0->tableAlias, pTable->tableAlias)) {
+static bool hasTableAlias(const SArray* pTables, const char* tableAlias) {
+  size_t nums = taosArrayGetSize(pTables);
+  for (size_t i = 0; i < nums; ++i) {
+    const STableNode* pTable = taosArrayGetP(pTables, i);
+    if (0 == strcmp(pTable->tableAlias, tableAlias)) {
       return true;
     }
   }
@@ -1045,13 +1042,15 @@ static int32_t addNamespace(STranslateContext* pCxt, void* pTable) {
   int32_t code = 0;
   size_t  currTotalLevel = taosArrayGetSize(pCxt->pNsLevel);
   if (currTotalLevel > pCxt->currLevel) {
-    SArray* pTables = taosArrayGetP(pCxt->pNsLevel, pCxt->currLevel);
+    SArray*     pTables = taosArrayGetP(pCxt->pNsLevel, pCxt->currLevel);
+    const char* tableAlias = ((const STableNode*)pTable)->tableAlias;
+    if (hasTableAlias(pTables, tableAlias)) {
+      return generateSyntaxErrMsgExt(
+          &pCxt->msgBuf, TSDB_CODE_PAR_NOT_UNIQUE_TABLE_ALIAS,
+          "Not unique table/alias: '%s'", tableAlias);
+    }
     if (NULL == taosArrayPush(pTables, &pTable)) {
       return terrno;
-    }
-    if (hasSameTableAlias(pTables)) {
-      return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_UNIQUE_TABLE_ALIAS,
-                                     "Not unique table/alias: '%s'", ((STableNode*)pTable)->tableAlias);
     }
   } else {
     do {
@@ -1063,11 +1062,6 @@ static int32_t addNamespace(STranslateContext* pCxt, void* pTable) {
         if (NULL == taosArrayPush(pTables, &pTable)) {
           taosArrayDestroy(pTables);
           return terrno;
-        }
-        if (hasSameTableAlias(pTables)) {
-          taosArrayDestroy(pTables);
-          return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_NOT_UNIQUE_TABLE_ALIAS,
-                                         "Not unique table/alias: '%s'", ((STableNode*)pTable)->tableAlias);
         }
       }
       if (NULL == taosArrayPush(pCxt->pNsLevel, &pTables)) {

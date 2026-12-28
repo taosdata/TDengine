@@ -58,6 +58,19 @@ int32_t mndInspectTxnSeq(const void *body, int32_t len, bool *safe);
 int32_t mndRewriteSdbDnodes(const char *path, bool encrypted,
                             const SArray *pEndpoints, int32_t *rewritten);
 
+typedef struct SMndOfflineSplit SMndOfflineSplit;
+typedef struct {
+  int32_t leftVgId;
+  int32_t rightVgId;
+  uint32_t hashBegin;
+  uint32_t hashMiddle;
+  uint32_t hashEnd;
+} SMndOfflineSplitPlan;
+int32_t mndOfflineSplitPrepare(const char *path, int32_t vgId, SMndOfflineSplit **handle,
+                               SMndOfflineSplitPlan *plan);
+int32_t mndOfflineSplitCommit(SMndOfflineSplit *handle);
+void mndOfflineSplitClose(SMndOfflineSplit *handle);
+
 typedef struct {
   int32_t  dnodeId;
   bool     deploy;
@@ -71,6 +84,7 @@ typedef struct {
   int64_t  lastIndex;
   int32_t  encrypted;  // 0: not encrypted, 1: encrypted
   FRunXnodeWrite runXnodeWrite;
+  bool     strictOfflineReplay;
 } SMnodeOpt;
 
 /* ------------------------ SMnode ------------------------ */

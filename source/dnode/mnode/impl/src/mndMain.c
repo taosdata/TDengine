@@ -1007,6 +1007,7 @@ static void mndSetOptions(SMnode *pMnode, const SMnodeOpt *pOption) {
   (void)memcpy(pMnode->syncMgmt.replicas, pOption->replicas, sizeof(pOption->replicas));
   (void)memcpy(pMnode->syncMgmt.nodeRoles, pOption->nodeRoles, sizeof(pOption->nodeRoles));
   pMnode->encrypted = pOption->encrypted;
+  pMnode->strictOfflineReplay = pOption->strictOfflineReplay;
 }
 
 SMnode *mndOpen(const char *path, const SMnodeOpt *pOption) {

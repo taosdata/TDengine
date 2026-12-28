@@ -27,6 +27,7 @@
 #include "mndSync.h"
 #include "mndVgroup.h"
 #include "mndArbGroup.h"
+#include "mmInt.h"
 #include "sdb.h"
 #include "tconfig.h"
 #include "tjson.h"
@@ -361,7 +362,7 @@ int32_t mndDumpSdb() {
   return 0;
 }
 
-static SMnode *mndPrepareMnode(const char *mnodePath) {
+static SMnode *mndPrepareMnodeImpl(const char *mnodePath, bool strictOfflineReplay) {
   int32_t code = 0;
   char    path[PATH_MAX * 2] = {0};
   if (mnodePath == NULL) {
@@ -386,7 +387,7 @@ static SMnode *mndPrepareMnode(const char *mnodePath) {
     return NULL;
   }
 
-  SMnodeOpt opt = {.msgCb = msgCb};
+  SMnodeOpt opt = {.msgCb = msgCb, .strictOfflineReplay = strictOfflineReplay};
   SMnode   *pMnode = mndOpen(mnodePath, &opt);
   if (pMnode != NULL) {
     for (int32_t i = 0; i < taosArrayGetSize(pMnode->pSteps); ++i) {
@@ -399,6 +400,71 @@ static SMnode *mndPrepareMnode(const char *mnodePath) {
   }
 
   return pMnode;
+}
+
+static SMnode *mndPrepareMnode(const char *mnodePath) { return mndPrepareMnodeImpl(mnodePath, false); }
+
+int32_t mndValidateOfflineSnapshotBoundary(int64_t apply, int64_t last, int64_t committed, int64_t walSnapshot) {
+  return last > apply || committed > apply || walSnapshot > apply ? TSDB_CODE_WAL_LOG_INCOMPLETE : 0;
+}
+
+typedef struct {
+  uint32_t begin;
+  uint32_t end;
+} SMndOfflineHashRange;
+
+static int32_t mndCompareOfflineHashRanges(const void *first, const void *second) {
+  const SMndOfflineHashRange *left = first;
+  const SMndOfflineHashRange *right = second;
+  return (left->begin > right->begin) - (left->begin < right->begin);
+}
+
+int32_t mndValidateOfflineVgroupRanges(const SDbObj *db, const SVgObj *groups, int32_t count) {
+  if (db == NULL || groups == NULL || count <= 0 || count != db->cfg.numOfVgroups) return TSDB_CODE_INVALID_CFG;
+  SArray *ranges = taosArrayInit(count, sizeof(SMndOfflineHashRange));
+  if (ranges == NULL) return terrno;
+  int32_t code = 0;
+  for (int32_t index = 0; index < count; ++index) {
+    const SVgObj *group = &groups[index];
+    if (group->dbUid != db->uid || strcmp(group->dbName, db->name) != 0 || group->hashBegin > group->hashEnd) {
+      code = TSDB_CODE_INVALID_CFG;
+      goto done;
+    }
+    SMndOfflineHashRange range = {.begin = group->hashBegin, .end = group->hashEnd};
+    if (taosArrayPush(ranges, &range) == NULL) {
+      code = terrno;
+      goto done;
+    }
+  }
+  taosArraySort(ranges, mndCompareOfflineHashRanges);
+  uint64_t next = 0;
+  for (int32_t index = 0; index < count; ++index) {
+    const SMndOfflineHashRange *range = taosArrayGet(ranges, index);
+    if (range->begin != next) {
+      code = TSDB_CODE_INVALID_CFG;
+      goto done;
+    }
+    next = (uint64_t)range->end + 1;
+  }
+  if (next != (uint64_t)UINT32_MAX + 1) code = TSDB_CODE_INVALID_CFG;
+done:
+  taosArrayDestroy(ranges);
+  return code;
+}
+
+int32_t mndBuildOfflineSplitVgroups(const SVgObj *source, int32_t firstId, SVgObj *left, SVgObj *right) {
+  if (source == NULL || left == NULL || right == NULL || source->replica != 1 ||
+      source->hashBegin >= source->hashEnd || firstId <= 0 || firstId >= INT32_MAX ||
+      source->vgId == firstId || source->vgId == firstId + 1) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *left = *source;
+  *right = *source;
+  left->vgId = firstId;
+  right->vgId = firstId + 1;
+  left->hashEnd = source->hashBegin + (source->hashEnd - source->hashBegin) / 2;
+  right->hashBegin = left->hashEnd + 1;
+  return 0;
 }
 
 typedef struct {
@@ -833,6 +899,179 @@ static void mndReplayMnodeWal(SMnode *pMnode) {
   // with the wal writes (sdbWriteFileForDump/walBeginSnapshot/walEndSnapshot) mndFlushMnode()
   // performs right after this returns.
   mndCleanupSync(pMnode);
+}
+
+struct SMndOfflineSplit {
+  SMnode *mnode;
+  SVgObj *source;
+  SDbObj *db;
+  SVgObj left;
+  SVgObj right;
+  bool attempted;
+  bool savedDisableStream;
+};
+
+void mndOfflineSplitClose(SMndOfflineSplit *handle) {
+  if (handle == NULL) return;
+  if (handle->mnode != NULL) {
+    if (handle->source != NULL) mndReleaseVgroup(handle->mnode, handle->source);
+    if (handle->db != NULL) mndReleaseDb(handle->mnode, handle->db);
+    mndClose(handle->mnode);
+  }
+  tsDisableStream = handle->savedDisableStream;
+  taosMemoryFree(handle);
+}
+
+int32_t mndOfflineSplitPrepare(const char *path, int32_t vgId, SMndOfflineSplit **out,
+                               SMndOfflineSplitPlan *plan) {
+  if (path == NULL || vgId <= 0 || out == NULL || plan == NULL) return TSDB_CODE_INVALID_PARA;
+  *out = NULL;
+  SMnodeOpt diskOptions = {0};
+  int32_t diskCode = mmReadFile(path, &diskOptions);
+  if (diskCode != 0) return diskCode;
+  if (diskOptions.encrypted) return TSDB_CODE_OPS_NOT_SUPPORT;
+  char snapshotPath[PATH_MAX * 2];
+  char walPath[PATH_MAX * 2];
+  int32_t snapshotLen = snprintf(snapshotPath, sizeof(snapshotPath), "%s%sdata%ssdb.data", path, TD_DIRSEP, TD_DIRSEP);
+  int32_t walLen = snprintf(walPath, sizeof(walPath), "%s%swal", path, TD_DIRSEP);
+  if (snapshotLen < 0 || snapshotLen >= sizeof(snapshotPath) || walLen < 0 || walLen >= sizeof(walPath)) {
+    return TSDB_CODE_OUT_OF_BUFFER;
+  }
+  SArray *dnodes = taosArrayInit(1, sizeof(SDnodeEp));
+  if (dnodes == NULL) return terrno;
+  int64_t snapshotIndex = -1, snapshotTerm = -1;
+  int32_t transactions = 0;
+  int32_t inspectCode = mndInspectSdb(snapshotPath, false, dnodes, &snapshotIndex, &snapshotTerm, &transactions);
+  taosArrayDestroy(dnodes);
+  if (inspectCode != 0) return inspectCode;
+  if (transactions != 0) return TSDB_CODE_OPS_NOT_SUPPORT;
+  SWalInspectOption inspect = {.path = walPath, .snapshotIndex = snapshotIndex, .snapshotTerm = snapshotTerm,
+                               .inspectAllRecords = true, .cfg.vgId = 1};
+  SWalInspectResult result = {0};
+  inspectCode = walInspect(&inspect, &result);
+  if (inspectCode != 0) return inspectCode;
+  inspectCode = mndValidateOfflineSnapshotBoundary(snapshotIndex, result.versions.lastVer,
+                                                    result.versions.commitVer, result.versions.snapshotVer);
+  if (inspectCode != 0) return inspectCode;
+  int32_t code = 0;
+  SMndOfflineSplit *handle = taosMemoryCalloc(1, sizeof(*handle));
+  if (handle == NULL) return terrno;
+  handle->savedDisableStream = tsDisableStream;
+  tsDisableStream = true;
+  handle->mnode = mndPrepareMnodeImpl(path, true);
+  if (handle->mnode == NULL) {
+    code = terrno;
+    goto fail;
+  }
+  SMnode *mnode = handle->mnode;
+  SSdb *sdb = mnode->pSdb;
+#if defined(USE_SHARED_STORAGE)
+  if (tsSsEnabled) { code = TSDB_CODE_OPS_NOT_SUPPORT; goto fail; }
+#endif
+  if (mndValidateOfflineSnapshotBoundary(sdb->applyIndex, walGetLastVer(mnode->pWal),
+                                         walGetCommittedVer(mnode->pWal), walGetSnapshotVer(mnode->pWal)) != 0) {
+    mError("offline split requires a current mnode snapshot, apply:%" PRId64 " last:%" PRId64
+           " committed:%" PRId64 " wal-snapshot:%" PRId64, sdb->applyIndex, walGetLastVer(mnode->pWal),
+           walGetCommittedVer(mnode->pWal), walGetSnapshotVer(mnode->pWal));
+    code = TSDB_CODE_WAL_LOG_INCOMPLETE;
+    goto fail;
+  }
+  ESdbType unsupported[] = {SDB_TRANS, SDB_TXN, SDB_TOPIC, SDB_OFFSET, SDB_SUBSCRIBE, SDB_CONSUMER, SDB_STREAM, SDB_STREAM_CK,
+                            SDB_STREAM_SEQ, SDB_COMPACT, SDB_COMPACT_DETAIL, SDB_RETENTION, SDB_RETENTION_DETAIL,
+                            SDB_SMA, SDB_RSMA, SDB_INSTANCE, SDB_MOUNT, SDB_MOUNT_LOG, SDB_SSMIGRATE,
+                            SDB_SCAN, SDB_SCAN_DETAIL, SDB_ARBGROUP};
+  if (sdbGetSize(sdb, SDB_DNODE) != 1 || sdbGetSize(sdb, SDB_MNODE) != 1) {
+    code = TSDB_CODE_OPS_NOT_SUPPORT;
+    goto fail;
+  }
+  for (size_t index = 0; index < sizeof(unsupported) / sizeof(unsupported[0]); ++index) {
+    if (sdbGetSize(sdb, unsupported[index]) != 0) {
+      mError("offline split does not support existing %s records", sdbTableName(unsupported[index]));
+      code = TSDB_CODE_OPS_NOT_SUPPORT;
+      goto fail;
+    }
+  }
+  handle->source = mndAcquireVgroup(mnode, vgId);
+  if (handle->source == NULL) { code = terrno; goto fail; }
+  SDnodeObj *dnode = NULL;
+  void *dnodeIter = sdbFetch(sdb, SDB_DNODE, NULL, (void **)&dnode);
+  if (dnodeIter == NULL || dnode == NULL || dnode->id != handle->source->vnodeGid[0].dnodeId) {
+    if (dnode != NULL) sdbRelease(sdb, dnode);
+    if (dnodeIter != NULL) sdbCancelFetch(sdb, dnodeIter);
+    code = TSDB_CODE_OPS_NOT_SUPPORT;
+    goto fail;
+  }
+  sdbRelease(sdb, dnode);
+  sdbCancelFetch(sdb, dnodeIter);
+  handle->db = mndAcquireDb(mnode, handle->source->dbName);
+  if (handle->db == NULL) { code = terrno; goto fail; }
+  if (handle->source->mountVgId != 0 || handle->source->isTsma || handle->db->cfg.replications != 1 ||
+      handle->source->dbUid != handle->db->uid ||
+      handle->db->cfg.withArbitrator || handle->db->vgVersion > INT32_MAX - 2 ||
+      handle->db->cfg.numOfVgroups == INT32_MAX || sdb->maxId[SDB_VGROUP] >= INT32_MAX - 1) {
+    code = TSDB_CODE_OPS_NOT_SUPPORT;
+    goto fail;
+  }
+  int64_t maxId = sdb->maxId[SDB_VGROUP];
+  SArray *dbVgroups = taosArrayInit(0, sizeof(SVgObj));
+  if (dbVgroups == NULL) { code = terrno; goto fail; }
+  void *iter = NULL;
+  for (;;) {
+    SVgObj *vg = NULL;
+    ESdbStatus status;
+    iter = sdbFetchAll(sdb, SDB_VGROUP, iter, (void **)&vg, &status, true);
+    if (iter == NULL) break;
+    if (vg->vgId > maxId) maxId = vg->vgId;
+    if (vg->dbUid == handle->db->uid || strcmp(vg->dbName, handle->db->name) == 0) {
+      if (status != SDB_STATUS_READY || taosArrayPush(dbVgroups, vg) == NULL) {
+        code = status != SDB_STATUS_READY ? TSDB_CODE_INVALID_CFG : terrno;
+        sdbRelease(sdb, vg);
+        sdbCancelFetch(sdb, iter);
+        break;
+      }
+    }
+    sdbRelease(sdb, vg);
+  }
+  int32_t vgroupCount = taosArrayGetSize(dbVgroups);
+  if (code == 0 && vgroupCount == 0) code = TSDB_CODE_INVALID_CFG;
+  if (code == 0) code = mndValidateOfflineVgroupRanges(handle->db, taosArrayGet(dbVgroups, 0), vgroupCount);
+  taosArrayDestroy(dbVgroups);
+  if (code != 0) goto fail;
+  if (maxId >= INT32_MAX - 1) { code = TSDB_CODE_OPS_NOT_SUPPORT; goto fail; }
+  int32_t nextId = (int32_t)(maxId + 1);
+  code = mndBuildOfflineSplitVgroups(handle->source, nextId, &handle->left, &handle->right);
+  if (code != 0) goto fail;
+  plan->leftVgId = handle->left.vgId;
+  plan->rightVgId = handle->right.vgId;
+  plan->hashBegin = handle->left.hashBegin;
+  plan->hashMiddle = handle->left.hashEnd;
+  plan->hashEnd = handle->right.hashEnd;
+  *out = handle;
+  return 0;
+fail:
+  mndOfflineSplitClose(handle);
+  return code != 0 ? code : TSDB_CODE_MND_RETURN_VALUE_NULL;
+}
+
+int32_t mndOfflineSplitCommit(SMndOfflineSplit *handle) {
+  if (handle == NULL || handle->attempted) return TSDB_CODE_INVALID_PARA;
+  handle->attempted = true;
+  SMnode *mnode = handle->mnode;
+  SDbObj db = *handle->db;
+  db.vgVersion += 2;
+  db.cfg.numOfVgroups++;
+  db.updateTime = taosGetTimestampMs();
+  int32_t code = mndRestoreWriteSdbObject(mnode, SDB_VGROUP, &handle->left, SDB_STATUS_READY);
+  if (code == 0) code = mndRestoreWriteSdbObject(mnode, SDB_VGROUP, &handle->right, SDB_STATUS_READY);
+  if (code == 0) code = mndRestoreWriteSdbObject(mnode, SDB_VGROUP, handle->source, SDB_STATUS_DROPPED);
+  if (code == 0) code = mndRestoreWriteSdbObject(mnode, SDB_DB, &db, SDB_STATUS_READY);
+  if (code == 0) code = sdbWriteFileForDump(mnode->pSdb, -1);
+  if (code == 0) code = taosFsyncDirectory(mnode->pSdb->currDir);
+  if (code == 0) code = taosFsyncDirectory(mnode->pSdb->tmpDir);
+  if (code == 0) code = walBeginSnapshot(mnode->pWal, mnode->pSdb->applyIndex, 0);
+  if (code == 0) code = walEndSnapshot(mnode->pWal, true);
+  if (code != 0) mError("offline split metadata commit failed since %s; restore the complete backup", tstrerror(code));
+  return code;
 }
 
 int32_t mndDeleteTrans() {

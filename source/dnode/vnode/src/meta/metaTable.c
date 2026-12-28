@@ -837,10 +837,11 @@ static int32_t metaFilterTableByHash(SMeta *pMeta, SArray *uidList) {
   void *pData = NULL, *pKey = NULL;
   int   nData = 0, nKey = 0;
 
-  while (1) {
+  while (tdbTbcIsValid(pCur)) {
     int32_t ret = tdbTbcNext(pCur, &pKey, &nKey, &pData, &nData);
     if (ret < 0) {
-      break;
+      code = ret;
+      goto end;
     }
 
     SMetaEntry me = {0};
@@ -849,7 +850,7 @@ static int32_t metaFilterTableByHash(SMeta *pMeta, SArray *uidList) {
     code = metaDecodeEntry(&dc, &me);
     if (code < 0) {
       tDecoderClear(&dc);
-      return code;
+      goto end;
     }
 
     if (me.type != TSDB_SUPER_TABLE) {
@@ -867,11 +868,12 @@ static int32_t metaFilterTableByHash(SMeta *pMeta, SArray *uidList) {
     }
     tDecoderClear(&dc);
   }
+end:
   tdbFree(pData);
   tdbFree(pKey);
   tdbTbcClose(pCur);
 
-  return 0;
+  return code;
 }
 
 int32_t metaTrimTables(SMeta *pMeta, int64_t version) {

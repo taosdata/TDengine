@@ -550,6 +550,16 @@ class TsdbMissingSchemaTest : public TsdbReaderResetTest {
   std::vector<std::string> logs_;
 };
 
+TEST_F(TsdbMissingSchemaTest, TrimTraversesSingleTableWithoutError) {
+  vnode_.config.hashBegin = 0;
+  vnode_.config.hashEnd = UINT32_MAX;
+  ASSERT_EQ(0, metaTrimTables(vnode_.pMeta, vnode_.state.committed));
+  SMetaReader reader = {};
+  _metaReaderInit(&reader, &vnode_, 0, nullptr, 0);
+  EXPECT_EQ(0, metaGetTableEntryByName(&reader, "schema_failure"));
+  metaReaderClear(&reader);
+}
+
 TEST_F(TsdbMissingSchemaTest, MemtableRowWithMissingHistoricalSchemaFailsWithDiagnostics) {
   // Control: a real version-1 memtable row is readable with latest schema 2.
   ASSERT_EQ(0, scanRow());

@@ -133,6 +133,8 @@ TEST_F(TfsTest, 01_Open_Close) {
   taosMulMkDir(root);
   (void)tfsOpen(&dCfg, 1, &pTfs);
   ASSERT_NE(pTfs, nullptr);
+  EXPECT_FALSE(tfsIsSingleDiskLayout(nullptr));
+  EXPECT_TRUE(tfsIsSingleDiskLayout(pTfs));
 
   tfsUpdateSize(pTfs);
   SDiskSize size = tfsGetSize(pTfs);
@@ -500,6 +502,7 @@ TEST_F(TfsTest, 05_MultiDisk) {
   dCfg[1].primary = 1;
   (void)tfsOpen(dCfg, 9, &pTfs);
   ASSERT_NE(pTfs, nullptr);
+  EXPECT_FALSE(tfsIsSingleDiskLayout(pTfs));
 
   tfsUpdateSize(pTfs);
   SDiskSize size = tfsGetSize(pTfs);

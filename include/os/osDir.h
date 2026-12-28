@@ -113,6 +113,24 @@ int32_t taosEnsurePrivateDirWithStage(const char *path, const char **stage);
 // real directory (not a link) owned by the effective UID; nested links are removed, never followed.
 int32_t taosRemovePrivateDir(const char *path);
 int32_t taosMkDir(const char *dirname);
+// Create a directory exclusively with private permissions; fails if the path already exists.
+int32_t taosMkDirExclusive(const char *dirname);
+// On POSIX, return true only for DT_REG, and false for DT_UNKNOWN; on Windows,
+// reject directory and reparse-point attributes. TD_ASTRA always returns false.
+// Unlike this function, taosDirEntryIsRegular accepts unknown entry types.
+bool    taosDirEntryIsKnownRegular(TdDirEntryPtr entry);
+// Copy an absolute source directory into a new absolute destination without following links.
+// Dot components, repeated separators and trailing separators are rejected. A newly created
+// destination is removed on failure where possible. At most 10 nested directories are supported.
+// Windows and TD_ASTRA are unsupported.
+int32_t taosCopyDirNoFollow(const char *source, const char *destination);
+// Rename a directory only when the destination does not already exist.
+int32_t taosRenameDirNoReplace(const char *source, const char *destination);
+// Flush an absolute directory or complete directory tree without following links. Tree flushing
+// supports at most 10 nested directories below the supplied root.
+// Windows and TD_ASTRA are unsupported.
+int32_t taosFsyncDirectory(const char *path);
+int32_t taosFsyncDirTreeNoFollow(const char *path);
 int32_t taosMulMkDir(const char *dirname);
 int32_t taosMulModeMkDir(const char *dirname, int mode, bool checkAccess);
 void    taosRemoveOldFiles(const char *dirname, int32_t keepDays);

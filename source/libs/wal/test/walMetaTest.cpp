@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 #include <atomic>
+#include <fstream>
 
 #include "walInt.h"
 #include "tglobal.h"
@@ -345,6 +346,136 @@ TEST_F(WalCleanEnv, write) {
   }
   code = walSaveMeta(pWal);
   ASSERT_EQ(code, 0);
+}
+
+TEST_F(WalCleanEnv, inspectRejectsCorruptionInsideSnapshot) {
+  struct EncryptStatusGuard {
+    int32_t saved = tsEncryptKeysStatus;
+    ~EncryptStatusGuard() { tsEncryptKeysStatus = saved; }
+  } guard;
+  tsEncryptKeysStatus = TSDB_ENCRYPT_KEY_STAT_NOT_EXIST;
+  for (int64_t index = 0; index < 30; ++index) {
+    ASSERT_EQ(walAppendLog(pWal, index, 1, syncMeta, (void*)ranStr, ranStrLen, 0, NULL), 0);
+  }
+  ASSERT_EQ(walCommit(pWal, 29), 0);
+  ASSERT_EQ(walSaveMeta(pWal), 0);
+  walClose(pWal);
+  pWal = NULL;
+  SWalInspectOption option = {};
+  option.path = pathName;
+  option.cfg.vgId = 1;
+  option.snapshotIndex = 29;
+  option.snapshotTerm = syncMeta.term;
+  option.inspectAllRecords = true;
+  SWalInspectResult result = {};
+  ASSERT_EQ(walInspect(&option, &result), 0);
+  std::string metaPath = std::string(pathName) + "/meta-ver2";
+  std::string meta;
+  {
+    std::ifstream input(metaPath, std::ios::binary);
+    ASSERT_TRUE(input.is_open());
+    meta.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+  }
+  size_t createTs = meta.find("\"createTs\"");
+  ASSERT_NE(createTs, std::string::npos);
+  size_t createValue = meta.find(':', createTs);
+  ASSERT_NE(createValue, std::string::npos);
+  size_t createEnd = meta.find_first_of(",}", createValue + 1);
+  ASSERT_NE(createEnd, std::string::npos);
+  std::string originalCreateValue = meta.substr(createValue + 1, createEnd - createValue - 1);
+  meta.replace(createValue + 1, createEnd - createValue - 1, "\"invalid\"");
+  {
+    std::ofstream output(metaPath, std::ios::binary | std::ios::trunc);
+    output.write(meta.data(), meta.size());
+  }
+  EXPECT_NE(walInspect(&option, &result), 0);
+  meta.replace(createValue + 1, std::string("\"invalid\"").size(), originalCreateValue);
+  {
+    std::ofstream output(metaPath, std::ios::binary | std::ios::trunc);
+    output.write(meta.data(), meta.size());
+  }
+  ASSERT_EQ(walInspect(&option, &result), 0);
+  std::string idxPath = std::string(pathName) + "/00000000000000000000.idx";
+  std::string logPath = std::string(pathName) + "/00000000000000000000.log";
+  for (int64_t slot : {int64_t{0}, int64_t{5}}) {
+    SWalIdxEntry original = {};
+    {
+      std::fstream idx(idxPath, std::ios::binary | std::ios::in | std::ios::out);
+      ASSERT_TRUE(idx.is_open());
+      idx.seekg(slot * sizeof(SWalIdxEntry));
+      idx.read(reinterpret_cast<char*>(&original), sizeof(original));
+      ASSERT_TRUE(idx.good());
+      SWalIdxEntry damaged = original;
+      ++damaged.offset;
+      idx.seekp(slot * sizeof(SWalIdxEntry));
+      idx.write(reinterpret_cast<const char*>(&damaged), sizeof(damaged));
+      ASSERT_TRUE(idx.good());
+    }
+    EXPECT_EQ(walInspect(&option, &result), TSDB_CODE_WAL_FILE_CORRUPTED);
+    {
+      std::fstream idx(idxPath, std::ios::binary | std::ios::in | std::ios::out);
+      ASSERT_TRUE(idx.is_open());
+      idx.seekp(slot * sizeof(SWalIdxEntry));
+      idx.write(reinterpret_cast<const char*>(&original), sizeof(original));
+      ASSERT_TRUE(idx.good());
+    }
+    ASSERT_EQ(walInspect(&option, &result), 0);
+  }
+  SWalIdxEntry middle = {};
+  {
+    std::ifstream idx(idxPath, std::ios::binary);
+    ASSERT_TRUE(idx.is_open());
+    idx.seekg(5 * sizeof(SWalIdxEntry));
+    idx.read(reinterpret_cast<char*>(&middle), sizeof(middle));
+    ASSERT_TRUE(idx.good());
+  }
+  for (int64_t offset : {middle.offset, middle.offset + (int64_t)sizeof(SWalCkHead)}) {
+    char original = 0;
+    {
+      std::fstream log(logPath, std::ios::binary | std::ios::in | std::ios::out);
+      ASSERT_TRUE(log.is_open());
+      log.seekg(offset);
+      log.read(&original, 1);
+      ASSERT_TRUE(log.good());
+      char damaged = original ^ 1;
+      log.seekp(offset);
+      log.write(&damaged, 1);
+    }
+    EXPECT_NE(walInspect(&option, &result), 0);
+    {
+      std::fstream log(logPath, std::ios::binary | std::ios::in | std::ios::out);
+      ASSERT_TRUE(log.is_open());
+      log.seekp(offset);
+      log.write(&original, 1);
+    }
+    ASSERT_EQ(walInspect(&option, &result), 0);
+  }
+  {
+    std::fstream idx(idxPath, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_TRUE(idx.is_open());
+    idx.seekp(5 * sizeof(SWalIdxEntry));
+    int64_t invalidVersion = 999;
+    idx.write(reinterpret_cast<const char*>(&invalidVersion), sizeof(invalidVersion));
+  }
+  EXPECT_NE(walInspect(&option, &result), 0);
+  SWalCfg cfg = {};
+  cfg.rollPeriod = -1;
+  cfg.segSize = -1;
+  cfg.level = TAOS_WAL_FSYNC;
+  pWal = walOpen(pathName, &cfg);
+  ASSERT_NE(pWal, nullptr);
+}
+
+TEST_F(WalCleanEnv, strictInspectionRejectsMissingWal) {
+  SWalInspectOption option = {};
+  option.path = TD_TMP_DIR_PATH "wal_inspect_absent";
+  option.snapshotIndex = 10;
+  option.snapshotTerm = 1;
+  option.inspectAllRecords = true;
+  taosRemoveDir(option.path);
+  SWalInspectResult result = {};
+  EXPECT_EQ(walInspect(&option, &result), TSDB_CODE_WAL_FILE_CORRUPTED);
+  taosRemoveDir(option.path);
 }
 
 TEST_F(WalCleanEnv, rollback) {

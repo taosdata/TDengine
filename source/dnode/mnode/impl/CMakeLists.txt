@@ -52,6 +52,7 @@ target_include_directories(
   "${TD_SOURCE_DIR}/include/dnode/mgmt"
   "${TD_SOURCE_DIR}/include/dnode/xnode"
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/inc"
+  PRIVATE "${TD_SOURCE_DIR}/source/dnode/mgmt/mgmt_mnode/inc"
   PUBLIC "${TD_SOURCE_DIR}/source/libs/totp/inc"
   "${TD_SOURCE_DIR}/include/libs/txnode/inc"
   PRIVATE "${TD_ENTERPRISE_DIR}/source/plugins/privilege/inc"

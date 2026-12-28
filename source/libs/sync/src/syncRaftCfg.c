@@ -186,6 +186,13 @@ static int32_t syncDecodeSyncCfg(const SJson *pJson, void *pObj) {
   SJson *nodeInfo = tjsonGetObjectItem(pJson, "nodeInfo");
   if (nodeInfo == NULL) return TSDB_CODE_INVALID_JSON_FORMAT;
   pCfg->totalReplicaNum = tjsonGetArraySize(nodeInfo);
+  if (pCfg->totalReplicaNum <= 0 || pCfg->totalReplicaNum > TSDB_MAX_REPLICA + TSDB_MAX_LEARNER_REPLICA ||
+      pCfg->replicaNum <= 0 || pCfg->replicaNum > pCfg->totalReplicaNum ||
+      pCfg->myIndex < 0 || pCfg->myIndex >= pCfg->totalReplicaNum) {
+    sError("invalid sync configuration: replicas:%d total:%d self:%d", pCfg->replicaNum,
+           pCfg->totalReplicaNum, pCfg->myIndex);
+    return TSDB_CODE_INVALID_JSON_FORMAT;
+  }
 
   for (int32_t i = 0; i < pCfg->totalReplicaNum; ++i) {
     SJson *info = tjsonGetArrayItem(nodeInfo, i);

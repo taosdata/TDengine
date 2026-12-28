@@ -413,6 +413,10 @@ static void mndRestoreOnlineState(SMnode *pMnode) {
 
 void mndRestoreFinish(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
   SMnode *pMnode = pFsm->data;
+  if (pMnode->strictOfflineReplay) {
+    mInfo("vgId:1, offline replay restored through index:%" PRId64, commitIdx);
+    return;
+  }
   if (!pMnode->walReplayOnly) {
     mndRestoreOnlineState(pMnode);
   }
@@ -452,6 +456,8 @@ int32_t mndProcessEnsureDefaultReq(SRpcMsg *pReq) {
 void mndAfterRestored(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
   SMnode *pMnode = pFsm->data;
   if (pMnode->walReplayOnly) return;
+
+  if (pMnode->strictOfflineReplay) return;
 
   if (!pMnode->deploy) {
     if (sdbAfterRestored(pMnode->pSdb) != 0) {
@@ -626,7 +632,24 @@ SSyncFSM *mndSyncMakeFsm(SMnode *pMnode) {
   return pFsm;
 }
 
+int32_t mndValidateOfflineWalBoundary(int64_t snapshot, int64_t first, int64_t last, int64_t committed) {
+  if (committed > snapshot && last < committed) return TSDB_CODE_WAL_LOG_INCOMPLETE;
+  if (last > snapshot && (first < 0 || first > snapshot + 1)) return TSDB_CODE_WAL_LOG_INCOMPLETE;
+  return 0;
+}
+
 int32_t mndInitSync(SMnode *pMnode) {
+  if (pMnode->strictOfflineReplay) {
+    int64_t first = walGetFirstVer(pMnode->pWal);
+    int64_t last = walGetLastVer(pMnode->pWal);
+    int64_t committed = walGetCommittedVer(pMnode->pWal);
+    int32_t code = mndValidateOfflineWalBoundary(pMnode->pSdb->applyIndex, first, last, committed);
+    if (code != 0) {
+      mError("offline replay WAL gap, snapshot:%" PRId64 " first:%" PRId64 " last:%" PRId64 " committed:%" PRId64,
+             pMnode->pSdb->applyIndex, first, last, committed);
+      return code;
+    }
+  }
   SSyncMgmt *pMgmt = &pMnode->syncMgmt;
   (void)taosThreadMutexInit(&pMgmt->lock, NULL);
   (void)taosThreadMutexLock(&pMgmt->lock);
@@ -641,6 +664,7 @@ int32_t mndInitSync(SMnode *pMnode) {
       .snapshotStrategy = SYNC_STRATEGY_STANDARD_SNAPSHOT,
       .batchSize = 1,
       .vgId = 1,
+      .strictOfflineReplay = pMnode->strictOfflineReplay,
       .pWal = pMnode->pWal,
       .msgcb = &pMnode->msgCb,
       .syncSendMSg = mndSyncSendMsg,
