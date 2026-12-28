@@ -9,7 +9,7 @@ TDengine 从 `v3.0.0.0` 开始对消息队列做了大幅优化和增强，以�
 
 ## 主题类型
 
-TDengine 使用 SQL 创建的主题共有 3 种类型，下面分别介绍。一个 TDengine 实例可创建的 topic 个数上限由 `tmqMaxTopicNum` 参数控制，默认值为 20，详见 [taosd 配置参数](../12-operations-and-tooling/03-components/01-taosd.md#tmqmaxtopicnum)。
+TDengine 使用 SQL 创建的主题共有 4 种类型：查询主题、超级表主题、数据库主题和连续查询主题。一个 TDengine 实例可创建的 topic 个数上限由 `tmqMaxTopicNum` 参数控制，默认值为 20，详见 [taosd 配置参数](../12-operations-and-tooling/03-components/01-taosd.md#tmqmaxtopicnum)。
 
 ### 查询主题
 
@@ -27,6 +27,8 @@ CREATE TOPIC [IF NOT EXISTS] topic_name AS subquery
 4. 不支持虚拟表的查询订阅。
 5. `subquery` 中的超级表、子表、普通表可以被删除。删除后，订阅数据为空；如果删除后重新创建同名表，订阅数据仍然为空，因为表 ID 已变化。如需订阅新建表的数据，可以通过 `RELOAD TOPIC` 重新加载 topic。
 
+**说明**：上述限制适用于普通查询主题。连续查询主题支持聚合、排序、`LIMIT`、子查询和虚拟表，详见 [连续查询订阅](./04-continuous-query.md)。
+
 假设需要订阅所有智能电表中电压值大于 200 的数据，且仅仅返回时间戳、电流、电压 3 个采集量（不返回相位），那么可以通过下面的 SQL 创建 `power_topic` 这个主题。
 
 ```sql
@@ -39,6 +41,29 @@ CREATE TOPIC power_topic
     FROM power.meters
     WHERE voltage > 200;
 ```
+
+### 连续查询主题
+
+连续查询（Continuous Query，CQ）主题通过反复执行查询按时间窗口消费数据，支持普通表、超级表、虚拟表及查询引擎支持的查询或子查询。创建时必须使用 `OPTIONS` 指定 `type('cq')`、`start`、`interval` 和 `delay`，`end` 可选：
+
+```sql
+CREATE TOPIC IF NOT EXISTS cq_meter_detail
+  OPTIONS (
+    type('cq'),
+    start(1640966400000),
+    interval(10s),
+    delay(2)
+  )
+  AS
+    SELECT
+      ts,
+      current,
+      voltage
+    FROM power.meters
+    WHERE ts >= _cqstart AND ts < _cqend;
+```
+
+`_cqstart` 和 `_cqend` 为当前窗口的起止参数，推荐使用左闭右开条件；CQ 不会自动改写查询 SQL。`delay` 为必填的非负整数秒，没有默认值。CQ 不读取订阅 WAL，消费位置使用查询级精度的时间戳。参数校验、窗口计算、提交与恢复、完成信号和 SHOW 展示规则见 [连续查询订阅](./04-continuous-query.md)。
 
 ### 超级表主题
 
@@ -99,6 +124,16 @@ RELOAD TOPIC [IF EXISTS] topic_name AS subquery;
 1. 该语法从 `v3.4.0.0` 开始支持，仅适用于查询主题，用于重新加载主题定义。它主要解决查询主题里变更列或 tag，以及 `SELECT *` 查询订阅时删除或增加列、tag 后输出结果不生效的问题。
 2. 需要变更订阅表结构的 schema 时，建议先停止消费，再变更表结构，然后执行 `RELOAD TOPIC`，接着重新开始订阅。
 
+## 设置主题消费位置（SEEK TOPIC）
+
+```sql
+SEEK TOPIC topic_name OFFSET time;
+```
+
+该语句仅适用于连续查询主题，用于由 mnode 持久化该 Topic 已有有效消费组的恢复位置。`time` 接受大于 0 的毫秒整数或字符串时间戳，按 Topic 的查询级精度转换；`SEEK TOPIC` 不修改 Topic 的 `start`、`end`、`interval`、`delay` 或查询定义。语句没有消费组参数，会作用于该 Topic 当前创建实例下全部已生效消费组；没有消费组时返回错误。它只改变保存位置，不通知已有消费者立即切换本地读取位置。
+
+修改位置前应先停止全部受影响消费者并等待提交排空，再执行 `SEEK TOPIC`，最后重建或重新订阅 consumer，使其从 mnode 重新初始化保存位置。完整的作用域、参数范围、原子性和操作步骤见 [连续查询订阅 · 通过 SQL 设置消费位置](./04-continuous-query.md)。
+
 ## 消费者
 
 ### 创建消费者
@@ -111,7 +146,7 @@ RELOAD TOPIC [IF EXISTS] topic_name AS subquery;
 SHOW CONSUMERS;
 ```
 
-显示当前数据库下所有消费者的信息，包括消费者的状态、创建时间等。更完整字段见性能数据表 [`PERF_CONSUMERS`](../05-tdengine-sql/09-system-info/02-perf.md#perf_consumers)。
+显示当前数据库下所有消费者的信息，包括消费者的状态、创建时间等。订阅连续查询主题的消费者也会出现在结果中；同一 consumer 的有效订阅集合不能同时包含连续查询主题和普通主题。更完整字段见性能数据表 [`PERF_CONSUMERS`](../05-tdengine-sql/09-system-info/02-perf.md#perf_consumers)。
 
 ### 删除消费组
 
@@ -129,7 +164,7 @@ DROP CONSUMER GROUP [IF EXISTS] [FORCE] cgroup_name ON topic_name;
 SHOW SUBSCRIPTIONS;
 ```
 
-显示 topic 在不同 vgroup 上的消费信息，可用于查看消费进度。更完整字段见元数据表 [`INS_SUBSCRIPTIONS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_subscriptions)。
+显示 topic 在不同 vgroup 上的消费信息，可用于查看消费进度。连续查询主题只有 `vgroup_id = 0` 的逻辑分区，`offset` 显示为 `cq:<时间戳>(<ms|us|ns>)`，详见 [连续查询订阅](./04-continuous-query.md)。更完整字段见元数据表 [`INS_SUBSCRIPTIONS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_subscriptions)。
 
 ### 订阅数据
 
