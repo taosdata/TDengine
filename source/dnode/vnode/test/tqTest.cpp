@@ -707,6 +707,118 @@ TEST(testCase, tqProcessSubscribeReqPropagatesHandleRestoreFailure) {
   EXPECT_EQ(0, taosHashGetSize(env.pTq()->pHandle));
 }
 
+TEST(testCase, tqProcessSubscribeReqFailsWhenHandleStaysExec) {
+  TqMetaTestEnv env;
+  ASSERT_EQ(0, taosMkDir(env.Path()));
+  ASSERT_EQ(TDB_CODE_SUCCESS, env.Open());
+
+  const char* subKey = "group:topic";
+  STqHandle   busyHandle = {};
+  tstrncpy(busyHandle.subKey, subKey, sizeof(busyHandle.subKey));
+  busyHandle.consumerId = 42;
+  busyHandle.execHandle.subType = TOPIC_SUB_TYPE__DB;
+  busyHandle.status = TMQ_HANDLE_STATUS_EXEC;
+  ASSERT_EQ(0, taosHashPut(env.pTq()->pHandle, subKey, strlen(subKey), &busyHandle, sizeof(busyHandle)));
+
+  SMqRebVgReq request = {};
+  request.leftForVer = SMQ_REB_VG_REQ_VERSION;
+  request.vgId = 2;
+  request.oldConsumerId = 42;
+  request.newConsumerId = 43;
+  request.subType = TOPIC_SUB_TYPE__DB;
+  tstrncpy(request.subKey, subKey, sizeof(request.subKey));
+
+  int32_t tlen = 0;
+  int32_t code = 0;
+  tEncodeSize(tEncodeSMqRebVgReq, &request, tlen, code);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+
+  std::vector<char> msg(tlen);
+  SEncoder          encoder = {};
+  tEncoderInit(&encoder, reinterpret_cast<uint8_t*>(msg.data()), tlen);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tEncodeSMqRebVgReq(&encoder, &request));
+  tEncoderClear(&encoder);
+
+  // the busy wait expires: the switch must not be reported as success
+  EXPECT_EQ(TSDB_CODE_VND_QUERY_BUSY, tqProcessSubscribeReq(env.pTq(), 0, msg.data(), tlen));
+
+  STqHandle* pHandle = (STqHandle*)taosHashGet(env.pTq()->pHandle, subKey, strlen(subKey));
+  ASSERT_NE(nullptr, pHandle);
+  EXPECT_EQ(42, pHandle->consumerId);
+}
+
+TEST(testCase, tqWriteSubscribeReportsBusyAndSwitchSucceedsAfterPollEnds) {
+  TqMetaTestEnv env;
+  ASSERT_EQ(0, taosMkDir(env.Path()));
+  ASSERT_EQ(TDB_CODE_SUCCESS, env.Open());
+
+  SVnode* pVnode = env.pTq()->pVnode;
+  ASSERT_EQ(0, taosThreadMutexInit(&pVnode->mutex, nullptr));
+  pVnode->pTq = env.pTq();
+  SWal wal = {};
+  pVnode->pWal = &wal;
+
+  const char* subKey = "group:topic";
+  STqHandle   busyHandle = {};
+  tstrncpy(busyHandle.subKey, subKey, sizeof(busyHandle.subKey));
+  busyHandle.consumerId = 42;
+  busyHandle.execHandle.subType = TOPIC_SUB_TYPE__DB;
+  busyHandle.status = TMQ_HANDLE_STATUS_EXEC;
+  ASSERT_EQ(0, taosHashPut(env.pTq()->pHandle, subKey, strlen(subKey), &busyHandle, sizeof(busyHandle)));
+
+  auto encodeSubscribeReq = []() {
+    SMqRebVgReq request = {};
+    request.leftForVer = SMQ_REB_VG_REQ_VERSION;
+    request.vgId = 2;
+    request.oldConsumerId = 42;
+    request.newConsumerId = 43;
+    request.subType = TOPIC_SUB_TYPE__DB;
+    tstrncpy(request.subKey, "group:topic", sizeof(request.subKey));
+
+    int32_t tlen = 0;
+    int32_t code = 0;
+    tEncodeSize(tEncodeSMqRebVgReq, &request, tlen, code);
+    EXPECT_EQ(TSDB_CODE_SUCCESS, code);
+
+    std::vector<char> payload(sizeof(SMsgHead) + tlen, 0);
+    SEncoder          encoder = {};
+    tEncoderInit(&encoder, reinterpret_cast<uint8_t*>(payload.data() + sizeof(SMsgHead)), tlen);
+    EXPECT_EQ(TSDB_CODE_SUCCESS, tEncodeSMqRebVgReq(&encoder, &request));
+    tEncoderClear(&encoder);
+    return payload;
+  };
+
+  std::vector<char> payload = encodeSubscribeReq();
+  SRpcMsg           msg = {};
+  msg.msgType = TDMT_VND_TMQ_SUBSCRIBE;
+  msg.pCont = payload.data();
+  msg.contLen = static_cast<int32_t>(payload.size());
+  msg.info.conn.applyIndex = 1;
+  msg.info.conn.applyTerm = 0;
+
+  SRpcMsg rsp = {};
+  terrno = 0;
+  EXPECT_EQ(TSDB_CODE_VND_QUERY_BUSY, vnodeProcessWriteMsg(pVnode, &msg, 1, &rsp));
+  // the single-replica fast path fills rsp.code from terrno, so it must not stay 0
+  EXPECT_EQ(TSDB_CODE_VND_QUERY_BUSY, terrno);
+
+  STqHandle* pHandle = (STqHandle*)taosHashGet(env.pTq()->pHandle, subKey, strlen(subKey));
+  ASSERT_NE(nullptr, pHandle);
+  EXPECT_EQ(42, pHandle->consumerId);
+
+  // poll finished: retrying the subscribe through the same write entry switches the consumer
+  pHandle->status = TMQ_HANDLE_STATUS_IDLE;
+  msg.info.conn.applyIndex = 2;
+  SRpcMsg rsp2 = {};
+  EXPECT_EQ(TSDB_CODE_SUCCESS, vnodeProcessWriteMsg(pVnode, &msg, 2, &rsp2));
+
+  pHandle = (STqHandle*)taosHashGet(env.pTq()->pHandle, subKey, strlen(subKey));
+  ASSERT_NE(nullptr, pHandle);
+  EXPECT_EQ(43, pHandle->consumerId);
+
+  (void)taosThreadMutexDestroy(&pVnode->mutex);
+}
+
 TEST(testCase, tqProcessSubscribeReqPropagatesHandleReadFailure) {
   TqMetaTestEnv env;
   ASSERT_EQ(0, taosMkDir(env.Path()));

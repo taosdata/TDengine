@@ -488,6 +488,7 @@ int32_t tqProcessSubscribeReq(STQ* pTq, int64_t sversion, char* msg, int32_t msg
     ret = tqMetaSaveHandle(pTq, req.subKey, &handle);
     taosWUnLockLatch(&pTq->lock);
   } else {
+    bool handled = false;
     int maxLoop = MAX_LOOP;
     while (maxLoop-- > 0) {
       taosWLockLatch(&pTq->lock);
@@ -535,7 +536,13 @@ int32_t tqProcessSubscribeReq(STQ* pTq, int64_t sversion, char* msg, int32_t msg
         ret = tqMetaSaveHandle(pTq, req.subKey, pHandle);
       }
       taosWUnLockLatch(&pTq->lock);
+      handled = true;
       break;
+    }
+    if (!handled) {
+      tqError("vgId:%d, topic:%s, subscribe failed since handle is still executing after %d ms, pHandle:%p",
+              pTq->pVnode->config.vgId, pHandle->subKey, MAX_LOOP * 10, pHandle);
+      ret = TSDB_CODE_VND_QUERY_BUSY;
     }
   }
 
@@ -544,5 +551,9 @@ end:
     taosMemoryFree(req.schema.pSchema);
   }
   tDecoderClear(&dc);
+  if (ret < 0) {
+    // the single-replica write fast path reports the rpc result from terrno instead of this return value
+    terrno = ret;
+  }
   return ret;
 }
