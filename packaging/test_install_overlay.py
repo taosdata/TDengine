@@ -18,6 +18,53 @@ def function(source, name):
 
 
 class OverlayInstallTests(unittest.TestCase):
+    def test_uninstall_plugins_follow_data_removal(self):
+        source = (HERE / "tools/remove.sh").read_text()
+        options = source[source.index('# main\n'):source.index('# Default path\n')]
+        prompt = source[source.index('if [ "$interactive_remove" == "yes" ]; then\n'):
+                        source.index('if [ "$osType" = "Darwin" ]; then\n')]
+        cleanup = source[source.index('if [ X$remove_flag == X"true" ]; then\n'):
+                         source.index('if [[ -e /etc/os-release ]]; then\n')]
+        script = '\n'.join((
+            'set -e', options,
+            'install_main_dir=$customDir\nosType=Darwin\nuser_mode=1\nPREFIX=taos',
+            'installDir=$install_main_dir\ndata_link_dir="$installDir/data"\nconfig_dir="$installDir/cfg"',
+            'bin_dir="$installDir/bin"\nconnector_dir="$installDir/connector"\ndriver_dir="$installDir/driver"',
+            'examples_dir="$installDir/examples"\ninclude_dir="$installDir/include"',
+            'plugins_dir="$installDir/plugins"\nshare_dir="$installDir/share"',
+            function(source, "batch_remove_paths_and_clean_dir"),
+            function(source, "remove_data_and_config"), function(source, "remove_install_dir"),
+            prompt, cleanup,
+        ))
+        confirmation = "I confirm that I would like to delete all data, log and configuration files"
+        cases = (
+            (("-e", "no"), "", True),
+            (("-e", "yes"), "", False),
+            ((), "n\n", True),
+            ((), "y\nwrong confirmation\n", True),
+            ((), f"y\n{confirmation}\n", False),
+        )
+        for args, response, preserve in cases:
+            with self.subTest(args=args, response=response), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / "install"
+                files = ("plugins/parsers/libhebeipower.so", "plugins/parsers/libcustom.so",
+                         "taosx/plugins/parsers/legacy.so", "cfg/retained", "data/vnode/retained", "log/taosd.log")
+                for relative in (*files, "bin/taosd"):
+                    path = root / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(relative)
+                result = subprocess.run(["bash", "-c", script, "rmtaos", "-d", str(root), *args],
+                                        input=response, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse((root / "bin").exists())
+                for relative in files:
+                    path = root / relative
+                    self.assertEqual(path.exists(), preserve, relative)
+                    if preserve:
+                        self.assertEqual(path.read_text(), relative)
+                if not args:
+                    self.assertIn("remove all the data, plugins, logs and configuration files?", result.stdout)
+
     def test_legacy_stream_warning_precedes_server_upgrade_changes(self):
         source = INSTALLER.read_text()
         start = source.index("vercomp() {\n")

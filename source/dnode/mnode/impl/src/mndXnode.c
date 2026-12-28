@@ -540,6 +540,9 @@ int32_t mndInitXnode(SMnode *pMnode) {
 /** tools section **/
 
 int32_t xnodeCheckPasswordFmt(const char *pwd) {
+  if (pwd == NULL) {
+    return TSDB_CODE_MND_INVALID_PASS_FORMAT;
+  }
   if (tsEnableAdvancedSecurity == 0 && strcmp(pwd, "taosdata") == 0) {
     return 0;
   }
@@ -1482,6 +1485,9 @@ static int32_t mndWriteXnodeCreate(SMnode *pMnode, void *arg) {
     int32_t code = mndCheckXnodeCredentialMatch(pMnode, create);
     if (code != 0) return code;
   } else if (create->user != NULL) {
+    if (create->pass == NULL) {
+      return TSDB_CODE_MND_INVALID_PASS_FORMAT;
+    }
     int32_t code = xnodeCheckPasswordFmt(create->pass);
     if (code != 0) return code;
   } else if (create->token.ptr == NULL) {
@@ -1638,12 +1644,22 @@ static int32_t mndUpdateXnodeUserPassToken(SMnode *pMnode, SRpcMsg *pReq, SMUpda
   upObj.updateTime = taosGetTimestampMs();
 
   if (pUpdate->user.ptr != NULL) {
+    if (pUpdate->user.len < 0 || pUpdate->user.len >= TSDB_USER_LEN) {
+      code = TSDB_CODE_MND_USER_NOT_AVAILABLE;
+      lino = __LINE__;
+      goto _OVER;
+    }
     upObj.userLen = pUpdate->user.len + 1;
     upObj.user = taosMemoryCalloc(1, upObj.userLen);
     TSDB_CHECK_NULL(upObj.user, code, lino, _OVER, terrno);
     (void)memcpy(upObj.user, pUpdate->user.ptr, pUpdate->user.len);
   }
   if (pUpdate->pass.ptr != NULL) {
+    if (pUpdate->pass.len < 0 || pUpdate->pass.len >= TSDB_USER_PASSWORD_LONGLEN) {
+      code = TSDB_CODE_MND_INVALID_PASS_FORMAT;
+      lino = __LINE__;
+      goto _OVER;
+    }
     upObj.passLen = pUpdate->pass.len + 1;
     upObj.pass = taosMemoryCalloc(1, upObj.passLen);
     TSDB_CHECK_NULL(upObj.pass, code, lino, _OVER, terrno);
@@ -2813,7 +2829,7 @@ void mndReleaseXnodeTask(SMnode *pMnode, SXnodeTaskObj *pObj) {
 
 static const char *getXTaskOptionByName(xTaskOptions *pOptions, const char *name) {
   if (pOptions == NULL || name == NULL) return NULL;
-  for (int32_t i = 0; i < pOptions->optionsNum; ++i) {
+  for (int32_t i = 0; i < TMIN(pOptions->optionsNum, TSDB_XNODE_TASK_OPTIONS_MAX_NUM); ++i) {
     CowStr option = pOptions->options[i];
     if (option.ptr != NULL && strncasecmp(option.ptr, name, strlen(name)) == 0 && option.ptr[strlen(name)] == '=') {
       return option.ptr + strlen(name) + 1;
@@ -11772,8 +11788,11 @@ int32_t mndStartXnoded(SMnode *pMnode, const char *user, const char *pass, const
   pOption.ep = epset.eps[0];
   // add user password
   if (user != NULL && pass != NULL) {
-    pOption.upLen = strlen(user) + strlen(pass) + 1;
-    snprintf(pOption.userPass, XNODE_USER_PASS_LEN, "%s:%s", user, pass);
+    int32_t written = snprintf(pOption.userPass, XNODE_USER_PASS_LEN, "%s:%s", user, pass);
+    if (written < 0) {
+      return TSDB_CODE_MND_XNODE_INVALID_MSG;
+    }
+    pOption.upLen = written >= XNODE_USER_PASS_LEN ? XNODE_USER_PASS_LEN - 1 : written;
   }
   // add token
   if (token != NULL) {

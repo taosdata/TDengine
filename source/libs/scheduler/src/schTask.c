@@ -406,6 +406,7 @@ static int32_t schFillExchangeOutputShardsImpl(SSchJob* pJob, SSchTask* pSrcTask
   if (0 == exchangeId) {
     exchangeId = 1;
   }
+  snapshot.fetchMsgType = pJob != NULL ? SCH_FETCH_MSG_TYPE(pJob, pSrcTask) : SCH_FETCH_TYPE(pSrcTask);
   SDownstreamSourceNode source = {.type = QUERY_NODE_DOWNSTREAM_SOURCE,
                                   .exchangeId = shardCount > 0 ? exchangeId : 0,
                                   .clientId = snapshot.clientId,
@@ -416,7 +417,13 @@ static int32_t schFillExchangeOutputShardsImpl(SSchJob* pJob, SSchTask* pSrcTask
                                   .addr = snapshot.addr,
                                   .fetchMsgType = snapshot.fetchMsgType,
                                   .localExec = localExec,
-                                  .allowFollowerRead = schTaskAllowFollowerRead(pJob, pSrcTask)};
+                                  .allowFollowerRead = schTaskAllowFollowerRead(pJob, pSrcTask),
+                                  .cqMode = pJob != NULL ? pJob->cqMode : CQ_QUERY_MODE_NONE,
+                                  .cqVersion = pJob != NULL ? pJob->cqVersion : 0,
+                                  .cqFetchRole = pJob != NULL && pJob->cqMode == CQ_QUERY_MODE_DISPATCH
+                                                     ? CQ_FETCH_ROLE_EXCHANGE
+                                                     : CQ_FETCH_ROLE_NONE,
+                                  .cqStartupId = pSrcTask->cqStartupId};
   pSources = taosArrayInit(TMAX(shardCount, 1), sizeof(SDownstreamSourceNode));
   if (NULL == pSources) {
     code = terrno;
@@ -820,6 +827,7 @@ int32_t schInitTask(SSchJob *pJob, SSchTask *pTask, SSubplan *pPlan, SSchLevel *
   pTask->level = pLevel;
   pTask->seriesId = pJob->seriesId;
   pTask->execId = -1;
+  pTask->cqFetchSeq = 1;
   pTask->failedExecId = -2;
   pTask->failedSeriesId = 0;
   pTask->timeoutUsec = SCH_DEFAULT_TASK_TIMEOUT_USEC;
@@ -865,6 +873,9 @@ int32_t schRecordTaskSucceedNode(SSchJob *pJob, SSchTask *pTask) {
   }
 
   pTask->succeedAddr = *pAddr;
+  if (pJob->fetchTask != NULL && pJob->cqMode == CQ_QUERY_MODE_DISPATCH) {
+    pJob->fetchTask->cqStartupId = pTask->cqStartupId;
+  }
   code = epsetToStr(&pAddr->epSet, buf, tListLen(buf));
   if (code == TSDB_CODE_SUCCESS) {
     SCH_TASK_DLOG("recode the success addr:%s", buf);
@@ -1751,6 +1762,13 @@ int32_t schMoveTaskToExecList(SSchJob *pJob, SSchTask *pTask, bool *moved) {
 int32_t schTaskCheckSetRetry(SSchJob *pJob, SSchTask *pTask, int32_t errCode, bool *needRetry) {
   int64_t now = taosGetTimestampMs();
   double  el = 0.0;
+  if (pJob->cqMode == CQ_QUERY_MODE_DISPATCH && atomic_load_8(&pJob->execDispatched) != 0) {
+    *needRetry = false;
+    pJob->noMoreRetry = true;
+    SCH_TASK_DLOG("CQ task retry rejected after dispatch, execId:%d, code:%s", pTask->execId,
+                  tstrerror(errCode));
+    return TSDB_CODE_SUCCESS;
+  }
   if (pTask->redirectCtx.startTs != 0) {
     el = (now - pTask->redirectCtx.startTs) / 1000.0;
   }
@@ -2502,7 +2520,18 @@ int32_t schLaunchRemoteTask(SSchJob *pJob, SSchTask *pTask) {
     SCH_ERR_RET(schEnsureHbConnection(pJob, pTask));
   }
 
-  SCH_RET(schBuildAndSendMsg(pJob, pTask, NULL, plan->msgType, NULL));
+  int32_t msgType = plan->msgType;
+  if (pJob->cqMode == CQ_QUERY_MODE_DISPATCH &&
+      (plan->msgType == TDMT_SCH_QUERY || plan->msgType == TDMT_SCH_MERGE_QUERY)) {
+    SQueryNodeAddr *addr = NULL;
+    SCH_ERR_RET(schGetTaskCurrentNodeAddr(pTask, pJob, &addr));
+    SCqWorkerCapabilityRsp capability = {0};
+    SCH_ERR_RET(schProbeCqCapability(pJob, pTask, addr, &capability));
+    pTask->cqStartupId = capability.startupId;
+    msgType = TDMT_SCH_CQ_QUERY;
+  }
+
+  SCH_RET(schBuildAndSendMsg(pJob, pTask, NULL, msgType, NULL));
 }
 
 int32_t schLaunchLocalTask(SSchJob *pJob, SSchTask *pTask) {
@@ -2527,6 +2556,19 @@ int32_t schLaunchLocalTask(SSchJob *pJob, SSchTask *pTask) {
   qwMsg.msgType = pTask->plan->msgType;
   qwMsg.connInfo.handle = pJob->conn.pTrans;
   qwMsg.pWorkerCb = pJob->pWorkerCb;
+  qwMsg.subEndPoints = NULL; // TODO
+  if (pJob->cqMode == CQ_QUERY_MODE_DISPATCH) {
+    SCqWorkerCapabilityRsp capability = {0};
+    SCH_ERR_JRET(qWorkerGetCqCapability(schMgmt.queryMgmt, CQ_WORKER_NODE_CLIENT, CLIENT_HANDLE,
+                                        CQ_CAPABILITY_QUERY_EXECUTION, &capability));
+    pTask->cqStartupId = capability.startupId;
+    qwMsg.msgType = TDMT_SCH_CQ_QUERY;
+    qwMsg.cqMode = CQ_QUERY_MODE_DISPATCH;
+    qwMsg.cqVersion = pJob->cqVersion;
+    qwMsg.cqStartupId = capability.startupId;
+    qwMsg.cqOriginalMsgType =
+        pTask->plan->msgType == TDMT_SCH_MERGE_QUERY ? TDMT_SCH_MERGE_QUERY : TDMT_SCH_QUERY;
+  }
 
   if (SCH_IS_EXPLAIN_JOB(pJob)) {
     explainRes = taosArrayInit(pJob->taskNum, sizeof(SExplainLocalRsp));
@@ -2958,7 +3000,8 @@ int32_t schExecRemoteFetch(SSchJob *pJob, SSchTask *pTask) {
   if (NULL != pSource) {
     pJob->fetchPendingSourceIdx = sourceIdx;
     pJob->fetchLegacySourceIdx = sourceIdx;
-    int32_t sendCode = schBuildAndSendMsg(pJob, pSource, &pSource->succeedAddr, SCH_FETCH_TYPE(pSource), NULL);
+    int32_t sendCode =
+        schBuildAndSendMsg(pJob, pSource, &pSource->succeedAddr, SCH_FETCH_MSG_TYPE(pJob, pSource), NULL);
     if (TSDB_CODE_SUCCESS != sendCode) {
       pJob->fetchPendingSourceIdx = -1;
       pJob->fetchLegacySourceIdx = -1;
@@ -2966,10 +3009,10 @@ int32_t schExecRemoteFetch(SSchJob *pJob, SSchTask *pTask) {
     }
     SCH_RET(sendCode);
   }
-  SCH_RET(schBuildAndSendMsg(pJob, pTask, &pJob->resNode, SCH_FETCH_TYPE(pTask), NULL));
+  SCH_RET(schBuildAndSendMsg(pJob, pTask, &pJob->resNode, SCH_FETCH_MSG_TYPE(pJob, pTask), NULL));
 }
 
-static int32_t schExecLocalFetch(SSchJob *pJob, SSchTask *pTask) {
+int32_t schExecLocalFetch(SSchJob *pJob, SSchTask *pTask) {
   void   *pRsp = NULL;
   int32_t code = 0;
   SArray *explainRes = NULL;
@@ -2994,8 +3037,29 @@ static int32_t schExecLocalFetch(SSchJob *pJob, SSchTask *pTask) {
     }
   }
 
-  SCH_ERR_JRET(qWorkerProcessLocalFetch(schMgmt.queryMgmt, pJob->seriesId, pJob->queryId, pTask->clientId, pTask->taskId,
-                                        pJob->refId, pTask->execId, shardId, shardVersion, 0, &pRsp, explainRes));
+  if (pJob->cqMode == CQ_QUERY_MODE_DISPATCH) {
+    SResFetchReq request = {
+        .sId = pTask->seriesId,
+        .queryId = pJob->queryId,
+        .clientId = pTask->clientId,
+        .taskId = pTask->taskId,
+        .execId = pTask->execId,
+        .reset = true,
+        .outputShardId = shardId,
+        .outputShardVersion = shardVersion,
+        .cqMode = CQ_QUERY_MODE_DISPATCH,
+        .cqVersion = pJob->cqVersion,
+        .cqStartupId = pTask->cqStartupId,
+        .cqFetchSeq = pTask->cqFetchSeq == 0 ? 1 : pTask->cqFetchSeq,
+        .cqFetchRole = taosArrayGetSize(pTask->parents) > 0 ? CQ_FETCH_ROLE_EXCHANGE : CQ_FETCH_ROLE_ROOT,
+    };
+    SCH_ERR_JRET(qWorkerProcessLocalCqFetch(schMgmt.queryMgmt, pJob->seriesId, pJob->queryId, pTask->clientId,
+                                           pTask->taskId, pJob->refId, pTask->execId, &request, &pRsp, explainRes));
+  } else {
+    SCH_ERR_JRET(qWorkerProcessLocalFetch(schMgmt.queryMgmt, pJob->seriesId, pJob->queryId, pTask->clientId,
+                                         pTask->taskId, pJob->refId, pTask->execId, shardId, shardVersion, 0, &pRsp,
+                                         explainRes));
+  }
 
   if (SCH_IS_EXPLAIN_JOB(pJob)) {
     SCH_ERR_RET(schHandleExplainRes(explainRes));

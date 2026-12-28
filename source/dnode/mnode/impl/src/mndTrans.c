@@ -257,6 +257,44 @@ static int32_t mndRetrieveTransDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBloc
 static void    mndCancelGetNextTransDetail(SMnode *pMnode, void *pIter);
 static int32_t tsMaxTransId = 0;
 
+static int32_t mndTransClassifyFileVersion(const SSdb *pConstSdb, const SSdbRaw *pRaw,
+                                           int32_t *fileVersion) {
+  if (pConstSdb == NULL || pRaw == NULL || fileVersion == NULL) return TSDB_CODE_INVALID_MSG;
+  SSdbRow *pRow = mndTransDecode((SSdbRaw *)pRaw);
+  if (pRow == NULL) return terrno;
+  STrans *pTrans = sdbGetRowObj(pRow);
+  int32_t version = SDB_FILE_VERSION_INITIAL;
+  int32_t code = 0;
+  SArray *actions[] = {pTrans->prepareActions, pTrans->redoActions, pTrans->undoActions,
+                       pTrans->commitActions};
+  for (int32_t arrayIndex = 0; code == 0 && arrayIndex < (int32_t)(sizeof(actions) / sizeof(actions[0]));
+       ++arrayIndex) {
+    for (int32_t actionIndex = 0; code == 0 && actionIndex < taosArrayGetSize(actions[arrayIndex]);
+         ++actionIndex) {
+      const STransAction *action = taosArrayGet(actions[arrayIndex], actionIndex);
+      if (action->actionType != TRANS_ACTION_RAW) continue;
+      if (action->pRaw == NULL || action->pRaw->type == SDB_TRANS) {
+        code = TSDB_CODE_INVALID_MSG;
+        break;
+      }
+      int32_t actionVersion = SDB_FILE_VERSION_INITIAL;
+      code = sdbClassifyRawFileVersion((SSdb *)pConstSdb, action->pRaw, &actionVersion);
+      if (actionVersion > version) version = actionVersion;
+    }
+  }
+  mndTransDropDataImpl(pTrans, false);
+  taosMemoryFree(pRow);
+  if (code != 0) return code;
+  *fileVersion = version;
+  return 0;
+}
+
+void mndSetTransFileVersionClassifier(SSdb *pSdb) {
+  if (pSdb != NULL) {
+    pSdb->classifyFileVersionFps[SDB_TRANS] = mndTransClassifyFileVersion;
+  }
+}
+
 int32_t mndInitTrans(SMnode *pMnode) {
   SSdbTable table = {
       .sdbType = SDB_TRANS,
@@ -266,6 +304,7 @@ int32_t mndInitTrans(SMnode *pMnode) {
       .insertFp = (SdbInsertFp)mndTransActionInsert,
       .updateFp = (SdbUpdateFp)mndTransActionUpdate,
       .deleteFp = (SdbDeleteFp)mndTransDelete,
+      .classifyFileVersionFp = mndTransClassifyFileVersion,
   };
 
   mndSetMsgHandle(pMnode, TDMT_MND_TRANS_TIMER, mndProcessTransTimer);
@@ -1874,6 +1913,14 @@ static bool mndCheckTransConflict(SMnode *pMnode, STrans *pNew) {
       }
     }
 
+    if (pNew->conflict == TRN_CONFLICT_EXT_SOURCE) {
+      if (pTrans->conflict == TRN_CONFLICT_GLOBAL || pTrans->conflict == TRN_CONFLICT_EXT_SOURCE) {
+        mndTransLogConflict(pNew, pTrans, true, &conflict);
+      } else {
+        mndTransLogConflict(pNew, pTrans, false, &conflict);
+      }
+    }
+
     sdbRelease(pMnode->pSdb, pTrans);
   }
 
@@ -2366,6 +2413,9 @@ static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
           memcpy(rpcCont, pTrans->rpcRsp, pTrans->rpcRspLen);
           rspMsg.pCont = rpcCont;
           rspMsg.contLen = pTrans->rpcRspLen;
+        } else if (pTrans->originRpcType == TDMT_MND_CQ_GET_SOURCE_BINDING) {
+          rspMsg.code = TSDB_CODE_OUT_OF_MEMORY;
+          mError("trans:%d, failed to allocate CQ source binding response", pTrans->id);
         }
       }
 

@@ -323,6 +323,8 @@ typedef struct SSchTask {
   SArray         *parents;         // the data destination tasks, get data from current task, element is SQueryTask*
   void           *handle;          // task send handle
   bool            registerdHb;     // registered in hb
+  int64_t         cqStartupId;     // Target qworker startup identity for CQ dispatch.
+  uint64_t        cqFetchSeq;      // Monotonic CQ result fetch sequence.
   SSchTimerParam  delayLaunchPar; 
 } SSchTask;
 
@@ -455,6 +457,13 @@ typedef struct SSchJob {
   SExecResult          execRes;
   void                *fetchRes;  // TODO free it or not
   bool                 fetched;
+  int8_t               cqFetchInvalidated;
+  int64_t              cqAcceptedSeq;
+  int64_t              cqDeliveredSeq;
+  // A transient failure of one batch is reported to the caller without stopping the job, so the
+  // next poll retries the same fetch sequence. The value is consumed by schDumpJobFetchRes().
+  int32_t              cqFetchRetryCode;
+  int8_t               cqCompletedAccepted;
   bool                 noMoreRetry;
   int64_t              resNumOfRows;  // from int32_t to int64_t
   // Objects touched by a bulk DDL, accumulated across per-vgroup responses. Surfaced via
@@ -516,6 +525,8 @@ typedef struct SSchJob {
   int32_t              phaseSeq;       // odd while a phase writer updates the pair
   int64_t              txnId;          // batch meta txn ID for same-txn visibility
   int8_t               firstDayOfWeek; /* 0-6, resolved by client before dispatch */
+  int8_t               cqMode;
+  int8_t               cqVersion;
   SCorrelationExecution correlation;
   SArray              *pCorrelationParamDefs;
   SArray              *pCorrelationParamValues;
@@ -636,6 +647,8 @@ static inline ESubQueryType schExchangeChildPreprocType(const SSchJob* job, cons
 #define SCH_TASK_NEED_FLOW_CTRL(_job, _task) \
   (SCH_IS_DATA_BIND_QRY_TASK(_task) && SCH_JOB_NEED_FLOW_CTRL(_job) && SCH_IS_LEVEL_UNFINISHED((_task)->level))
 #define SCH_FETCH_TYPE(_pSrcTask)      (SCH_IS_DATA_BIND_QRY_TASK(_pSrcTask) ? TDMT_SCH_FETCH : TDMT_SCH_MERGE_FETCH)
+#define SCH_FETCH_MSG_TYPE(_pJob, _pSrcTask) \
+  ((_pJob)->cqMode == CQ_QUERY_MODE_DISPATCH ? TDMT_SCH_CQ_FETCH : SCH_FETCH_TYPE(_pSrcTask))
 #define SCH_TASK_NEED_FETCH(_task)     ((_task)->plan->subplanType != SUBPLAN_TYPE_MODIFY)
 #define SCH_MULTI_LEVEL_LAUNCHED(_job) ((_job)->levelIdx != ((_job)->levelNum - 1))
 
@@ -719,6 +732,7 @@ void schSetJobType(SSchJob* pJob, ESubplanType type);
 
 #define SCH_JOB_ELOG(param, ...) qError("QID:0x%" PRIx64 ", SUBID:%d, SID:%" PRId64 ", " param, pJob->queryId, pJob->subJobId, pJob->seriesId, __VA_ARGS__)
 #define SCH_JOB_DLOG(param, ...) qDebug("QID:0x%" PRIx64 ", SUBID:%d, SID:%" PRId64 ", " param, pJob->queryId, pJob->subJobId, pJob->seriesId, __VA_ARGS__)
+void    schPostJobRes(SSchJob *pJob, SCH_OP_TYPE op);
 #define SCH_JOB_TLOG(param, ...) qTrace("QID:0x%" PRIx64 ", SUBID:%d, SID:%" PRId64 ", " param, pJob->queryId, pJob->subJobId, pJob->seriesId, __VA_ARGS__)
 
 #define SCH_TASK_ELOG(param, ...)                                                                                    \
@@ -850,6 +864,9 @@ int32_t  schLaunchTask(SSchJob *job, SSchTask *task);
 int32_t  schPrepareLocalTaskPlan(SSchJob *pJob, SSchTask *pTask);
 int32_t  schDelayLaunchTask(SSchJob *pJob, SSchTask *pTask);
 int32_t  schBuildAndSendMsg(SSchJob *job, SSchTask *task, SQueryNodeAddr *addr, int32_t msgType, void *param);
+int32_t  schProbeCqCapability(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
+                              SCqWorkerCapabilityRsp *response);
+bool     schCqJobMayRetry(SSchJob *pJob);
 int32_t  schBuildSubJobEndpoints(SSchTask *task, SArray** ppRes, SSchJob* target);
 int32_t  schAcquireJob(int64_t refId, SSchJob **ppJob);
 int32_t  schReleaseJob(int64_t refId);

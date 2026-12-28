@@ -508,6 +508,7 @@ int32_t ctgProcessRspMsg(void* out, int32_t reqType, char* msg, int32_t msgSize,
       }
       break;
     }
+    case TDMT_MND_CQ_GET_SOURCE_BINDING:
     case TDMT_MND_GET_EXT_SOURCE: {
       if (TSDB_CODE_SUCCESS != rspCode) {
         if (TSDB_CODE_EXT_SOURCE_NOT_FOUND == rspCode) {
@@ -2296,10 +2297,10 @@ int32_t ctgGetVSubtablesMetaFromVnode(SCatalog* pCtg, SRequestConnInfo* pConn, i
 // Federated query: fetch ext source info from mnode
 // -----------------------------------------------------------------------------
 int32_t ctgGetExtSourceFromMnode(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
-                                 SGetExtSourceRsp* out, SCtgTask* pTask) {
+                                 SGetExtSourceRsp* out, SCtgTask* pTask, bool cqSourceBinding) {
   char*   msg = NULL;
   int32_t msgLen = 0;
-  int32_t reqType = TDMT_MND_GET_EXT_SOURCE;
+  int32_t reqType = cqSourceBinding ? TDMT_MND_CQ_GET_SOURCE_BINDING : TDMT_MND_GET_EXT_SOURCE;
   void* (*mallocFp)(int64_t) = pTask ? (MallocType)taosMemMalloc : (MallocType)rpcMallocCont;
   void (*freeFp)(void*) = pTask ? taosMemFree : rpcFreeCont;
 
@@ -2345,7 +2346,7 @@ int32_t ctgGetExtSourceFromMnode(SCatalog* pCtg, SRequestConnInfo* pConn, const 
   }
 
   SRpcMsg rpcMsg = {
-      .msgType = TDMT_MND_GET_EXT_SOURCE,
+      .msgType = reqType,
       .pCont   = msg,
       .contLen = msgLen,
   };

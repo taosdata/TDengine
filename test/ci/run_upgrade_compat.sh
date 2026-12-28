@@ -283,8 +283,11 @@ fi
 
 echo "Available versions on server: $(echo "$ALL_VERSIONS" | tr '\n' ' ')"
 
-# Cold upgrade uses six fixed baselines. Hot upgrade uses the oldest available
-# version with the same major.minor.patch prefix as the current build.
+# Cold upgrade uses six fixed baselines. Hot upgrade only uses the oldest
+# strictly older version with the same major.minor.patch prefix as the current
+# build. A same-version green package is not a rolling baseline: a major-version
+# build such as 3.4.5.0 cannot roll against a pre-major nightly package with the
+# same version label.
 COLD_VERSIONS="3.3.6.0 3.3.8.0 3.4.0.0 3.4.1.0 3.4.2.1 3.4.3.0"
 VERSION_FILE="$REPO_DIR/cmake/version.cmake"
 CURRENT_VERSION=$(sed -nE \
@@ -296,7 +299,19 @@ if [ -z "$CURRENT_VERSION" ]; then
 fi
 CURRENT_PREFIX=$(echo "$CURRENT_VERSION" | cut -d. -f1-3)
 HOT_VERSION=$(printf '%s\n' "$ALL_VERSIONS" \
-    | awk -v prefix="${CURRENT_PREFIX}." 'index($0, prefix) == 1' \
+    | awk -v prefix="${CURRENT_PREFIX}." -v current="$CURRENT_VERSION" '
+        index($0, prefix) == 1 {
+          n = split($0, a, "."); m = split(current, b, ".");
+          max = (n > m ? n : m);
+          less = 0;
+          for (i = 1; i <= max; i++) {
+            ai = (i <= n ? a[i] : 0) + 0;
+            bi = (i <= m ? b[i] : 0) + 0;
+            if (ai < bi) { less = 1; break }
+            if (ai > bi) { break }
+          }
+          if (less) print
+        }' \
     | sort -V | head -1)
 REQUIRED_VERSIONS=$(
     {

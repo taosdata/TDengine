@@ -230,10 +230,13 @@ static void dmProcessRpcMsg(SDnode *pDnode, SRpcMsg *pRpc, SEpSet *pEpSet) {
     case TDMT_DND_SYSTABLE_RETRIEVE_RSP:
     case TDMT_SCH_QUERY_RSP:
     case TDMT_SCH_MERGE_QUERY_RSP:
+    case TDMT_SCH_CQ_QUERY_CAPABILITY_RSP:
+    case TDMT_SCH_CQ_QUERY_RSP:
     case TDMT_SCH_QUERY_CONTINUE_RSP:
     case TDMT_SCH_QUERY_HEARTBEAT_RSP:
     case TDMT_SCH_FETCH_RSP:
     case TDMT_SCH_MERGE_FETCH_RSP:
+    case TDMT_SCH_CQ_FETCH_RSP:
     case TDMT_SCH_CANCEL_TASK_RSP:
     case TDMT_SCH_DROP_TASK_RSP:
     case TDMT_SCH_EXPLAIN_RSP:
@@ -485,13 +488,16 @@ static inline void dmReleaseHandle(SRpcHandleInfo *pHandle, int8_t type, int32_t
   (void)rpcReleaseHandle(pHandle, type, status);
 }
 
-static bool rpcRfp(int32_t code, tmsg_t msgType) {
+bool dmShouldRetryRpc(int32_t code, tmsg_t msgType) {
   if (code == TSDB_CODE_RPC_NETWORK_UNAVAIL || code == TSDB_CODE_RPC_BROKEN_LINK || code == TSDB_CODE_MNODE_NOT_FOUND ||
       code == TSDB_CODE_RPC_SOMENODE_NOT_CONNECTED || code == TSDB_CODE_SYN_NOT_LEADER ||
       code == TSDB_CODE_SYN_RESTORING || code == TSDB_CODE_VND_STOPPED || code == TSDB_CODE_APP_IS_STARTING ||
       code == TSDB_CODE_APP_IS_STOPPING) {
-    if (msgType == TDMT_SCH_QUERY || msgType == TDMT_SCH_MERGE_QUERY || msgType == TDMT_SCH_FETCH ||
-        msgType == TDMT_SCH_MERGE_FETCH || msgType == TDMT_SCH_TASK_NOTIFY || msgType == TDMT_VND_DROP_TTL_TABLE) {
+    if (msgType == TDMT_SCH_QUERY || msgType == TDMT_SCH_MERGE_QUERY ||
+        msgType == TDMT_SCH_CQ_QUERY_CAPABILITY || msgType == TDMT_SCH_CQ_QUERY ||
+        msgType == TDMT_SCH_FETCH || msgType == TDMT_SCH_MERGE_FETCH ||
+        msgType == TDMT_SCH_CQ_FETCH || msgType == TDMT_SCH_TASK_NOTIFY ||
+        msgType == TDMT_VND_DROP_TTL_TABLE) {
       return false;
     }
     return true;
@@ -499,6 +505,9 @@ static bool rpcRfp(int32_t code, tmsg_t msgType) {
     return false;
   }
 }
+
+static bool rpcRfp(int32_t code, tmsg_t msgType) { return dmShouldRetryRpc(code, msgType); }
+
 static bool rpcNoDelayMsg(tmsg_t msgType) {
   if (msgType == TDMT_VND_FETCH_TTL_EXPIRED_TBS || msgType == TDMT_VND_QUERY_SSMIGRATE_PROGRESS ||
       msgType == TDMT_VND_QUERY_COMPACT_PROGRESS || msgType == TDMT_VND_DROP_TTL_TABLE ||

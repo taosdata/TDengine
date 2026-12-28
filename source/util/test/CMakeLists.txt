@@ -23,6 +23,19 @@
 INCLUDE_DIRECTORIES(${TD_SOURCE_DIR}/source/util/inc)
 INCLUDE_DIRECTORIES(${TD_SOURCE_DIR}/include/common)
 
+add_executable(tencodeBoundsTest "tencodeBoundsTest.cpp")
+DEP_ext_gtest(tencodeBoundsTest)
+# tencode.c/terror.c in libutil need taosMemFree/taosSort/taosThreadOnce from libos, while the
+# libos members extracted for them need uDebugFlag/taosPrintLog/taosConv* from libutil. A single
+# left-to-right GNU ld pass scans libutil before libos is complete, leaving those unresolved, so
+# rescan the os/util cycle as a group. ld64 and MSVC link.exe do not depend on archive order.
+if(TD_DARWIN OR TD_WINDOWS)
+  target_link_libraries(tencodeBoundsTest PRIVATE os util)
+else()
+  target_link_libraries(tencodeBoundsTest PRIVATE -Wl,--start-group os util -Wl,--end-group)
+endif()
+add_test(NAME tencodeBoundsTest COMMAND tencodeBoundsTest)
+
 add_executable(heapTest "heapTest.cpp")
 DEP_ext_gtest(heapTest)
 target_link_libraries(heapTest PRIVATE os util)

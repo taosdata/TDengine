@@ -692,6 +692,50 @@ static void td_tmq_commit_async_not_provided(tmq_t *tmq, const TAOS_RES *msg, tm
   terrno = tdNotProvided();
 }
 
+static int32_t td_tmq_get_commit_cursor_not_provided(tmq_t *tmq, const TAOS_RES *msg, void **cursor,
+                                                    int32_t *cursorLen) {
+  if (cursor != NULL) {
+    *cursor = NULL;
+  }
+  if (cursorLen != NULL) {
+    *cursorLen = 0;
+  }
+  terrno = tdNotProvided();
+  return -1;
+}
+
+static void td_tmq_free_commit_cursor_not_provided(void *cursor) {
+  terrno = tdNotProvided();
+}
+
+static int32_t td_tmq_commit_cursor_sync_not_provided(tmq_t *tmq, const void *cursor,
+                                                      int32_t cursorLen) {
+  terrno = tdNotProvided();
+  return -1;
+}
+
+static int32_t td_tmq_commit_cursor_async_not_provided(tmq_t *tmq, const void *cursor,
+                                                       int32_t cursorLen,
+                                                       tmq_commit_cb *cb, void *param) {
+  terrno = tdNotProvided();
+  return -1;
+}
+
+static int32_t td_tmq_commit_cursors_sync_not_provided(tmq_t *tmq, const void *const *cursors,
+                                                       const int32_t *cursorLens,
+                                                       int32_t cursorCount) {
+  terrno = tdNotProvided();
+  return -1;
+}
+
+static int32_t td_tmq_commit_cursors_async_not_provided(tmq_t *tmq, const void *const *cursors,
+                                                        const int32_t *cursorLens,
+                                                        int32_t cursorCount,
+                                                        tmq_commit_cb *cb, void *param) {
+  terrno = tdNotProvided();
+  return -1;
+}
+
 static int32_t td_tmq_commit_offset_sync_not_provided(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset) {
   terrno = tdNotProvided();
   return -1;
@@ -1019,6 +1063,25 @@ TAOS_RES *(*fp_tmq_consumer_poll)(tmq_t *tmq, int64_t timeout) = td_tmq_consumer
 int32_t (*fp_tmq_consumer_close)(tmq_t *tmq) = td_tmq_consumer_close_not_provided;
 int32_t (*fp_tmq_commit_sync)(tmq_t *tmq, const TAOS_RES *msg) = td_tmq_commit_sync_not_provided;
 void (*fp_tmq_commit_async)(tmq_t *tmq, const TAOS_RES *msg, tmq_commit_cb *cb, void *param) = td_tmq_commit_async_not_provided;
+int32_t (*fp_tmq_get_commit_cursor)(tmq_t *tmq, const TAOS_RES *msg, void **cursor,
+                                   int32_t *cursorLen) = td_tmq_get_commit_cursor_not_provided;
+void (*fp_tmq_free_commit_cursor)(void *cursor) = td_tmq_free_commit_cursor_not_provided;
+int32_t (*fp_tmq_commit_cursor_sync)(tmq_t *tmq, const void *cursor,
+                                    int32_t cursorLen) =
+    td_tmq_commit_cursor_sync_not_provided;
+int32_t (*fp_tmq_commit_cursor_async)(tmq_t *tmq, const void *cursor,
+                                     int32_t cursorLen,
+                                     tmq_commit_cb *cb, void *param) =
+    td_tmq_commit_cursor_async_not_provided;
+int32_t (*fp_tmq_commit_cursors_sync)(tmq_t *tmq, const void *const *cursors,
+                                     const int32_t *cursorLens,
+                                     int32_t cursorCount) =
+    td_tmq_commit_cursors_sync_not_provided;
+int32_t (*fp_tmq_commit_cursors_async)(tmq_t *tmq, const void *const *cursors,
+                                      const int32_t *cursorLens,
+                                      int32_t cursorCount,
+                                      tmq_commit_cb *cb, void *param) =
+    td_tmq_commit_cursors_async_not_provided;
 int32_t (*fp_tmq_commit_offset_sync)(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset) = td_tmq_commit_offset_sync_not_provided;
 void (*fp_tmq_commit_offset_async)(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset, tmq_commit_cb *cb,
                                    void *param) = td_tmq_commit_offset_async_not_provided;
@@ -1199,6 +1262,18 @@ const TdWrapperSlot tdWrapperSlots[] = {
     { "tmq_consumer_close", (void **)&fp_tmq_consumer_close, (void *)td_tmq_consumer_close_not_provided },
     { "tmq_commit_sync", (void **)&fp_tmq_commit_sync, (void *)td_tmq_commit_sync_not_provided },
     { "tmq_commit_async", (void **)&fp_tmq_commit_async, (void *)td_tmq_commit_async_not_provided },
+    { "tmq_get_commit_cursor", (void **)&fp_tmq_get_commit_cursor,
+      (void *)td_tmq_get_commit_cursor_not_provided },
+    { "tmq_free_commit_cursor", (void **)&fp_tmq_free_commit_cursor,
+      (void *)td_tmq_free_commit_cursor_not_provided },
+    { "tmq_commit_cursor_sync", (void **)&fp_tmq_commit_cursor_sync,
+      (void *)td_tmq_commit_cursor_sync_not_provided },
+    { "tmq_commit_cursor_async", (void **)&fp_tmq_commit_cursor_async,
+      (void *)td_tmq_commit_cursor_async_not_provided },
+    { "tmq_commit_cursors_sync", (void **)&fp_tmq_commit_cursors_sync,
+      (void *)td_tmq_commit_cursors_sync_not_provided },
+    { "tmq_commit_cursors_async", (void **)&fp_tmq_commit_cursors_async,
+      (void *)td_tmq_commit_cursors_async_not_provided },
     { "tmq_commit_offset_sync", (void **)&fp_tmq_commit_offset_sync, (void *)td_tmq_commit_offset_sync_not_provided },
     { "tmq_commit_offset_async", (void **)&fp_tmq_commit_offset_async, (void *)td_tmq_commit_offset_async_not_provided },
     { "tmq_get_topic_assignment", (void **)&fp_tmq_get_topic_assignment, (void *)td_tmq_get_topic_assignment_not_provided },

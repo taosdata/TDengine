@@ -95,7 +95,7 @@ If you are using Maven to manage your project, simply add the following dependen
 <TabItem label="Python" value="python">
 
 - **Pre-installation Preparation**
-  - Install Python. Recent versions of the taospy package require Python 3.6.2+. Earlier versions of the taospy package require Python 3.7+. The taos-ws-py package requires Python 3.7+. If Python is not already installed on your system, refer to [Python BeginnersGuide](https://wiki.python.org/moin/BeginnersGuide/Download) for installation.
+  - Install Python. `taospy` 2.9.0 requires Python 3.10 or later. `taos-ws-py` 0.7.2 requires Python 3.8 or later. If Python is not already installed on your system, refer to [Python BeginnersGuide](https://wiki.python.org/moin/BeginnersGuide/Download) for installation.
   - Install [pip](https://pypi.org/project/pip/). In most cases, the Python installation package comes with the pip tool; if not, refer to the [pip documentation](https://pip.pypa.io/en/stable/installation/) for installation.
   - If using a native connection, you also need to [install the client driver](#installing-the-client-driver-taosc). The client software package includes the TDengine client dynamic link library (libtaos.so or taos.dll) and TDengine CLI.
 

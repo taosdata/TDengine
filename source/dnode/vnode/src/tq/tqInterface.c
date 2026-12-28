@@ -36,6 +36,31 @@ static bool tqOffsetEqual(const STqOffset* pLeft, const STqOffset* pRight) {
          pLeft->val.version == pRight->val.version;
 }
 
+static int32_t tqSetCommittedOffsetLocked(STQ* pTq, STqOffset* pOffset) {
+  if (pTq == NULL || pOffset == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  tqDebug("set token checkpoint on vgId:%d subKey:%s type:%d",
+          TD_VID(pTq->pVnode), pOffset->subKey, pOffset->val.type);
+
+  void* saved = taosHashGet(pTq->pOffset, pOffset->subKey,
+                            strlen(pOffset->subKey));
+  if (saved != NULL &&
+      tOffsetEqual(&pOffset->val, &((STqOffset*)saved)->val)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t code =
+      taosHashPut(pTq->pOffset, pOffset->subKey, strlen(pOffset->subKey),
+                  pOffset, sizeof(STqOffset));
+  if (code == TSDB_CODE_SUCCESS &&
+      IS_VAR_DATA_TYPE(pOffset->val.primaryKey.type)) {
+    pOffset->val.primaryKey.pData = NULL;
+    pOffset->val.primaryKey.nData = 0;
+  }
+  return code;
+}
+
 bool vnodeIsReady(SVnode *pVnode) {
   return syncIsReadyForRead(pVnode->sync);
 }
@@ -115,6 +140,108 @@ end:
   return code;
 }
 
+int32_t tqProcessCursorCommitReq(STQ* pTq, int64_t sversion, char* msg,
+                                int32_t msgLen) {
+  (void)sversion;
+  if (pTq == NULL || msg == NULL || msgLen <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t vgId = TD_VID(pTq->pVnode);
+  SDecoder decoder = {0};
+  tDecoderInit(&decoder, (uint8_t*)msg, msgLen);
+  SMqCommitCursorReq req = {0};
+  bool lockHeld = false;
+  bool decoded = false;
+  int32_t code = tDecodeSMqCommitCursorReq(&decoder, &req);
+  bool reachedEnd = tDecodeIsEnd(&decoder);
+  tDecoderClear(&decoder);
+  if (code != TSDB_CODE_SUCCESS || !reachedEnd) {
+    code = TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID;
+    goto END;
+  }
+  decoded = true;
+
+  if (req.version != 1 || req.vgId != vgId || req.consumerId <= 0 ||
+      req.epoch < 0) {
+    code = TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID;
+    goto END;
+  }
+
+  char expectedSubKey[TSDB_SUBSCRIBE_KEY_LEN] = {0};
+  int32_t len = snprintf(expectedSubKey, sizeof(expectedSubKey), "%s%s%s",
+                         req.group, TMQ_SEPARATOR, req.topic);
+  if (len <= 0 || len >= (int32_t)sizeof(expectedSubKey) ||
+      strcmp(expectedSubKey, req.subKey) != 0) {
+    code = TSDB_CODE_TMQ_COMMIT_CURSOR_MISMATCH;
+    goto END;
+  }
+
+  STqHandle* handle = NULL;
+  taosWLockLatch(&pTq->lock);
+  lockHeld = true;
+  code = tqMetaGetHandle(pTq, req.subKey, &handle);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code == TSDB_CODE_MND_SUBSCRIBE_NOT_EXIST) {
+      code = TSDB_CODE_TMQ_COMMIT_CURSOR_MISMATCH;
+    }
+    goto END;
+  }
+  if (handle == NULL) {
+    code = terrno != TSDB_CODE_SUCCESS ? terrno
+                                      : TSDB_CODE_TSC_INTERNAL_ERROR;
+    goto END;
+  }
+
+  if (atomic_load_64(&handle->consumerId) != req.consumerId ||
+      atomic_load_32(&handle->epoch) != req.epoch) {
+    code = TSDB_CODE_TMQ_COMMIT_CURSOR_STALE;
+    goto END;
+  }
+  if (req.offset.type != TMQ_OFFSET__LOG &&
+      req.offset.type != TMQ_OFFSET__SNAPSHOT_DATA &&
+      req.offset.type != TMQ_OFFSET__SNAPSHOT_META) {
+    code = TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID;
+    goto END;
+  }
+  if (req.offset.type != TMQ_OFFSET__LOG &&
+      !tTqOffsetPrimaryKeyTypeValid(req.offset.primaryKey.type)) {
+    code = TSDB_CODE_TMQ_COMMIT_CURSOR_INVALID;
+    goto END;
+  }
+
+  STqOffset offset = {0};
+  offset.val = req.offset;
+  tstrncpy(offset.subKey, req.subKey, sizeof(offset.subKey));
+  code = tqSetCommittedOffsetLocked(pTq, &offset);
+  if (code == TSDB_CODE_SUCCESS &&
+      IS_VAR_DATA_TYPE(offset.val.primaryKey.type) &&
+      offset.val.primaryKey.pData == NULL) {
+    req.offset.primaryKey.pData = NULL;
+    req.offset.primaryKey.nData = 0;
+  }
+
+END:
+  if (lockHeld) {
+    taosWUnLockLatch(&pTq->lock);
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    tqDebug("tmq cursor commit applied, vgId:%d subkey:%s consumer:0x%" PRIx64 " epoch:%d offsetType:%d",
+            vgId, req.subKey, req.consumerId, req.epoch, req.offset.type);
+  } else if (!decoded) {
+    tqError("tmq cursor commit rejected, vgId:%d malformed request, msgLen:%d code:%s", vgId, msgLen,
+            tstrerror(code));
+  } else if (code == TSDB_CODE_TMQ_COMMIT_CURSOR_STALE || code == TSDB_CODE_TMQ_COMMIT_CURSOR_MISMATCH) {
+    tqWarn("tmq cursor commit rejected, vgId:%d subkey:%s consumer:0x%" PRIx64 " epoch:%d offsetType:%d code:%s",
+           vgId, req.subKey, req.consumerId, req.epoch, req.offset.type, tstrerror(code));
+  } else {
+    tqError("tmq cursor commit rejected, vgId:%d subkey:%s consumer:0x%" PRIx64 " epoch:%d offsetType:%d code:%s",
+            vgId, req.subKey, req.consumerId, req.epoch, req.offset.type, tstrerror(code));
+  }
+  tDeleteSMqCommitCursorReq(&req);
+  return code;
+}
+
 int32_t tqProcessPollReq(STQ* pTq, SRpcMsg* pMsg) {
   if (pTq == NULL || pMsg == NULL) {
     return TSDB_CODE_INVALID_PARA;
@@ -163,6 +290,19 @@ int32_t tqProcessPollReq(STQ* pTq, SRpcMsg* pMsg) {
 
     bool exec = tqIsHandleExec(pHandle);
     if (!exec) {
+      int32_t epoch = atomic_load_32(&pHandle->epoch);
+      if (epoch < reqEpoch) {
+        tqDebug("tmq poll: consumer:0x%" PRIx64 " epoch update from %d to %d by poll req", consumerId, epoch,
+                reqEpoch);
+        atomic_store_32(&pHandle->epoch, reqEpoch);
+        if (pTq->pExecStore != NULL) {
+          int32_t saveCode = tqMetaSaveHandle(pTq, req.subKey, pHandle);
+          if (saveCode != TSDB_CODE_SUCCESS) {
+            tqError("tmq poll: consumer:0x%" PRIx64 " vgId:%d subkey:%s failed to persist handle epoch:%d, code:%s",
+                    consumerId, vgId, req.subKey, reqEpoch, tstrerror(saveCode));
+          }
+        }
+      }
       tqSetHandleExec(pHandle);
       //      qSetTaskCode(pHandle->execHandle.task, TDB_CODE_SUCCESS);
       tqDebug("tmq poll: consumer:0x%" PRIx64 " vgId:%d, topic:%s, set handle exec, pHandle:%p", consumerId, vgId,
@@ -176,13 +316,6 @@ int32_t tqProcessPollReq(STQ* pTq, SRpcMsg* pMsg) {
             " vgId:%d, topic:%s, subscription is executing, wait for 10ms and retry, pHandle:%p",
             consumerId, vgId, req.subKey, pHandle);
     taosMsleep(10);
-  }
-
-  // 3. update the epoch value
-  if (pHandle->epoch < reqEpoch) {
-    tqDebug("tmq poll: consumer:0x%" PRIx64 " epoch update from %d to %d by poll req", consumerId, pHandle->epoch,
-            reqEpoch);
-    pHandle->epoch = reqEpoch;
   }
 
   char buf[TSDB_OFFSET_LEN] = {0};
@@ -488,6 +621,7 @@ int32_t tqProcessSubscribeReq(STQ* pTq, int64_t sversion, char* msg, int32_t msg
     ret = tqMetaSaveHandle(pTq, req.subKey, &handle);
     taosWUnLockLatch(&pTq->lock);
   } else {
+    bool handled = false;
     int maxLoop = MAX_LOOP;
     while (maxLoop-- > 0) {
       taosWLockLatch(&pTq->lock);
@@ -535,7 +669,13 @@ int32_t tqProcessSubscribeReq(STQ* pTq, int64_t sversion, char* msg, int32_t msg
         ret = tqMetaSaveHandle(pTq, req.subKey, pHandle);
       }
       taosWUnLockLatch(&pTq->lock);
+      handled = true;
       break;
+    }
+    if (!handled) {
+      tqError("vgId:%d, topic:%s, subscribe failed since handle is still executing after %d ms, pHandle:%p",
+              pTq->pVnode->config.vgId, pHandle->subKey, MAX_LOOP * 10, pHandle);
+      ret = TSDB_CODE_VND_QUERY_BUSY;
     }
   }
 
@@ -544,5 +684,9 @@ end:
     taosMemoryFree(req.schema.pSchema);
   }
   tDecoderClear(&dc);
+  if (ret < 0) {
+    // the single-replica write fast path reports the rpc result from terrno instead of this return value
+    terrno = ret;
+  }
   return ret;
 }

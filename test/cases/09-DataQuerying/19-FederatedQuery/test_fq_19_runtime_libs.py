@@ -562,6 +562,65 @@ class TestFq19RuntimeLibs(FederatedQueryVersionedMixin):
         assert "detect_leaks=1" not in env["LSAN_OPTIONS"].split(":")
         assert "detect_leaks=0" in env["LSAN_OPTIONS"].split(":")
 
+    def test_isolated_taosd_env_restores_leak_detection(self, monkeypatch, tmp_path):
+        """Restore LSan options when the isolated taosd copy is started directly.
+
+        Covers an unset, empty, and explicit TD_TAOSD_ASAN_OPTIONS value.
+
+        Since: v3.4.4.1
+
+        """
+        dnode_dir = tmp_path / "dnode1"
+        cfg_dir = dnode_dir / "cfg"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "taos.cfg").write_text("serverPort 6030\n")
+
+        class Dnode:
+            asan = True
+            index = 1
+            binPath = str(tmp_path / "taosd")
+            cfgDir = str(cfg_dir)
+            path = str(dnode_dir)
+
+        class FakeProc:
+            def poll(self):
+                return None
+
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        captured = {}
+
+        def fake_popen(args, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs["env"]
+            return FakeProc()
+
+        default_asan = (
+            "detect_odr_violation=0:malloc_context_size=10:quarantine_size_mb=64:detect_leaks=1"
+        )
+        monkeypatch.setenv("ASAN_OPTIONS", "detect_odr_violation=0:detect_leaks=0")
+        monkeypatch.setattr(tdDnodes, "dnodes", [Dnode()])
+        monkeypatch.setattr(tdDnodes, "stop", lambda index: None)
+        monkeypatch.setattr(subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(socket, "create_connection", lambda *a, **k: FakeConn())
+
+        for configured in (None, "", "detect_odr_violation=0:detect_leaks=1"):
+            if configured is None:
+                monkeypatch.delenv("TD_TAOSD_ASAN_OPTIONS", raising=False)
+            else:
+                monkeypatch.setenv("TD_TAOSD_ASAN_OPTIONS", configured)
+            captured.clear()
+
+            self._restart_taosd_with_isolated_copy()
+
+            assert captured["args"] == [Dnode.binPath, "-c", Dnode.cfgDir]
+            assert captured["env"]["ASAN_OPTIONS"] == (configured or default_asan)
+
     def test_missing_runtime_moves_normal_provider_libs(self, monkeypatch, tmp_path):
         """Restore normal provider libraries after a missing-runtime check.
 
@@ -1268,6 +1327,10 @@ class TestFq19RuntimeLibs(FederatedQueryVersionedMixin):
         # configuration so the missing-driver case is deterministic instead
         # of being skipped on hosts whose odbcinst.ini registers Oracle.
         engine_env = os.environ.copy()
+        if getattr(dnode, "asan", False):
+            engine_env["ASAN_OPTIONS"] = engine_env.get("TD_TAOSD_ASAN_OPTIONS") or (
+                "detect_odr_violation=0:malloc_context_size=10:quarantine_size_mb=64:detect_leaks=1"
+            )
         if isolate_odbc:
             odbc_dir = tempfile.mkdtemp(prefix="fq-odbc-isolated.")
             self._isolated_odbc_dir = odbc_dir

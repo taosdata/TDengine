@@ -18354,12 +18354,68 @@ _exit:
   return code;
 }
 
-void tDestroySMqHbReq(SMqHbReq *pReq) {
-  for (int i = 0; i < taosArrayGetSize(pReq->topics); i++) {
-    TopicOffsetRows *vgs = taosArrayGet(pReq->topics, i);
-    if (vgs) taosArrayDestroy(vgs->offsetRows);
+void tDestroyOffsetRows(SArray *pOffsetRows) {
+  if (pOffsetRows == NULL) {
+    return;
   }
-  taosArrayDestroy(pReq->topics);
+  int32_t sz = taosArrayGetSize(pOffsetRows);
+  for (int32_t i = 0; i < sz; ++i) {
+    OffsetRows *pRows = taosArrayGet(pOffsetRows, i);
+    if (pRows != NULL) {
+      tOffsetDestroy(&pRows->offset);
+    }
+  }
+  taosArrayDestroy(pOffsetRows);
+}
+
+int32_t tCloneOffsetRows(const SArray *pOffsetRows, SArray **ppDst) {
+  if (ppDst == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppDst = NULL;
+  if (pOffsetRows == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t sz = taosArrayGetSize(pOffsetRows);
+  SArray *pDst = taosArrayInit(sz, sizeof(OffsetRows));
+  if (pDst == NULL) {
+    return terrno;
+  }
+  for (int32_t i = 0; i < sz; ++i) {
+    const OffsetRows *pRow = taosArrayGet(pOffsetRows, i);
+    OffsetRows       *pNew = taosArrayReserve(pDst, 1);
+    if (pNew == NULL) {
+      int32_t code = terrno;
+      tDestroyOffsetRows(pDst);
+      return code;
+    }
+    if (pRow != NULL) {
+      pNew->vgId = pRow->vgId;
+      pNew->rows = pRow->rows;
+      pNew->ever = pRow->ever;
+      int32_t code = tOffsetCopyEx(&pNew->offset, &pRow->offset);
+      if (code != TSDB_CODE_SUCCESS) {
+        tDestroyOffsetRows(pDst);
+        return code;
+      }
+    }
+  }
+  *ppDst = pDst;
+  return TSDB_CODE_SUCCESS;
+}
+
+void tDestroySMqHbReq(SMqHbReq *pReq) {
+  if (pReq == NULL) {
+    return;
+  }
+  if (pReq->topics != NULL) {
+    for (int i = 0; i < taosArrayGetSize(pReq->topics); i++) {
+      TopicOffsetRows *vgs = taosArrayGet(pReq->topics, i);
+      if (vgs) tDestroyOffsetRows(vgs->offsetRows);
+    }
+    taosArrayDestroy(pReq->topics);
+  }
+  taosArrayDestroy(pReq->cqReports);
 }
 
 int32_t tSerializeSMqHbReq(void *buf, int32_t bufLen, SMqHbReq *pReq) {
@@ -18390,6 +18446,22 @@ int32_t tSerializeSMqHbReq(void *buf, int32_t bufLen, SMqHbReq *pReq) {
   }
 
   TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->pollFlag));
+  TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->cqVersion));
+  if (pReq->cqVersion != 0) {
+    int32_t reportCount = taosArrayGetSize(pReq->cqReports);
+    TAOS_CHECK_EXIT(tEncodeI32(&encoder, reportCount));
+    for (int32_t i = 0; i < reportCount; ++i) {
+      const SCqHbReport *report = taosArrayGet(pReq->cqReports, i);
+      TAOS_CHECK_EXIT(tEncodeCStr(&encoder, report->topic));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, report->instanceId));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, report->ownerEpoch));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, report->consumerId));
+      TAOS_CHECK_EXIT(tEncodeI32(&encoder, report->precision));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, report->readOffset));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, report->rows));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, report->reportSeq));
+    }
+  }
   tEndEncode(&encoder);
 
 _exit:
@@ -18441,6 +18513,36 @@ int32_t tDeserializeSMqHbReq(void *buf, int32_t bufLen, SMqHbReq *pReq) {
   }
   if (!tDecodeIsEnd(&decoder)) {
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->pollFlag));
+  }
+  if (!tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->cqVersion));
+    if (pReq->cqVersion != 0 && pReq->cqVersion != CQ_HEARTBEAT_VERSION) {
+      TAOS_CHECK_EXIT(TSDB_CODE_TMQ_CQ_NOT_SUPPORTED);
+    }
+    if (pReq->cqVersion == CQ_HEARTBEAT_VERSION) {
+      int32_t reportCount = 0;
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &reportCount));
+      if (reportCount < 0 || reportCount > (decoder.size - decoder.pos) / 48) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      if (reportCount > 0) {
+        pReq->cqReports = taosArrayInit(reportCount, sizeof(SCqHbReport));
+        if (pReq->cqReports == NULL) {
+          TAOS_CHECK_EXIT(terrno);
+        }
+        for (int32_t i = 0; i < reportCount; ++i) {
+          SCqHbReport *report = taosArrayReserve(pReq->cqReports, 1);
+          TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, report->topic));
+          TAOS_CHECK_EXIT(tDecodeI64(&decoder, &report->instanceId));
+          TAOS_CHECK_EXIT(tDecodeI64(&decoder, &report->ownerEpoch));
+          TAOS_CHECK_EXIT(tDecodeI64(&decoder, &report->consumerId));
+          TAOS_CHECK_EXIT(tDecodeI32(&decoder, &report->precision));
+          TAOS_CHECK_EXIT(tDecodeI64(&decoder, &report->readOffset));
+          TAOS_CHECK_EXIT(tDecodeI64(&decoder, &report->rows));
+          TAOS_CHECK_EXIT(tDecodeI64(&decoder, &report->reportSeq));
+        }
+      }
+    }
   }
   tEndDecode(&decoder);
 
@@ -18628,7 +18730,7 @@ _exit:
   return code;
 }
 
-static int32_t tEncodeCorrelationExecution(SEncoder* pEncoder, const SCorrelationExecution* pCtx) {
+static int32_t tEncodeCorrelationExecution(SEncoder* pEncoder, const SCorrelationExecution* pCtx, bool hasCq) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   TAOS_CHECK_EXIT(tEncodeU64(pEncoder, pCtx->rootExecutionId));
@@ -18646,6 +18748,10 @@ static int32_t tEncodeCorrelationExecution(SEncoder* pEncoder, const SCorrelatio
   TAOS_CHECK_EXIT(tEncodeCorrelationName(pEncoder, pCtx->dbFName, sizeof(pCtx->dbFName)));
   TAOS_CHECK_EXIT(tEncodeCorrelationName(pEncoder, pCtx->timezoneName, sizeof(pCtx->timezoneName)));
   TAOS_CHECK_EXIT(tEncodeCorrelationName(pEncoder, pCtx->charsetName, sizeof(pCtx->charsetName)));
+  if (hasCq) {
+    TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pCtx->cqMode));
+    TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pCtx->cqVersion));
+  }
 
 _exit:
   if (TSDB_CODE_SUCCESS != code) {
@@ -18654,7 +18760,7 @@ _exit:
   return code;
 }
 
-static int32_t tDecodeCorrelationExecution(SDecoder* pDecoder, SCorrelationExecution* pCtx) {
+static int32_t tDecodeCorrelationExecution(SDecoder* pDecoder, SCorrelationExecution* pCtx, bool hasCq) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   TAOS_CHECK_EXIT(tDecodeU64(pDecoder, &pCtx->rootExecutionId));
@@ -18672,6 +18778,13 @@ static int32_t tDecodeCorrelationExecution(SDecoder* pDecoder, SCorrelationExecu
   TAOS_CHECK_EXIT(tDecodeCorrelationName(pDecoder, pCtx->dbFName, sizeof(pCtx->dbFName)));
   TAOS_CHECK_EXIT(tDecodeCorrelationName(pDecoder, pCtx->timezoneName, sizeof(pCtx->timezoneName)));
   TAOS_CHECK_EXIT(tDecodeCorrelationName(pDecoder, pCtx->charsetName, sizeof(pCtx->charsetName)));
+  if (hasCq) {
+    TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &pCtx->cqMode));
+    TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &pCtx->cqVersion));
+  } else {
+    pCtx->cqMode = CQ_QUERY_MODE_NONE;
+    pCtx->cqVersion = 0;
+  }
 
 _exit:
   if (TSDB_CODE_SUCCESS != code) {
@@ -18793,12 +18906,31 @@ enum {
   SUB_QUERY_CORRELATION_FLAG_TIME_INIT = 4,
   SUB_QUERY_CORRELATION_FLAG_NODE_LIST = 8,
   SUB_QUERY_CORRELATION_FLAG_PARA_OUTPUT_SHARDS = 16,
+  SUB_QUERY_CORRELATION_FLAG_CQ_EXECUTION = 32,
 };
+
+static bool tHasCqQueryEnvelope(const SDecoder *pDecoder) {
+  const int32_t minSize = (int32_t)(sizeof(uint32_t) + sizeof(int8_t) + sizeof(int64_t) + sizeof(int32_t) +
+                                    sizeof(int32_t));
+  if (pDecoder == NULL || pDecoder->size - pDecoder->pos < minSize) return false;
+  uint32_t magic = 0;
+  memcpy(&magic, pDecoder->data + pDecoder->pos, sizeof(magic));
+  return magic == CQ_QUERY_FRAME_MAGIC;
+}
 
 int32_t tSerializeSSubQueryMsg(void *buf, int32_t bufLen, SSubQueryMsg *pReq) {
   int32_t code = 0;
   int32_t lino;
   int32_t headLen = sizeof(SMsgHead);
+  if (pReq->cqMode != CQ_QUERY_MODE_NONE) {
+    if (pReq->cqMode != CQ_QUERY_MODE_DISPATCH || pReq->cqVersion != CQ_PROTOCOL_VERSION ||
+        pReq->cqStartupId == 0 ||
+        (pReq->cqOriginalMsgType != TDMT_SCH_QUERY && pReq->cqOriginalMsgType != TDMT_SCH_MERGE_QUERY)) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+  } else if (pReq->cqVersion != 0 || pReq->cqStartupId != 0 || pReq->cqOriginalMsgType != 0) {
+    return TSDB_CODE_INVALID_MSG;
+  }
   if (buf != NULL) {
     buf = (char *)buf + headLen;
     bufLen -= headLen;
@@ -18845,10 +18977,19 @@ int32_t tSerializeSSubQueryMsg(void *buf, int32_t bufLen, SSubQueryMsg *pReq) {
   bool hasParaOutputShardsCapability = pReq->paraOutputShardsCapable;
   int32_t nodeCount = taosArrayGetSize(pReq->pCorrelationNodeList);
   bool hasNodeList = hasTemplates && nodeCount > 0;
+  bool hasCorrelationCq = hasCorrelation && pReq->correlation.cqMode != CQ_QUERY_MODE_NONE;
   if (hasCorrelation) {
     if (0 == pReq->correlation.rootQueryId || 0 == pReq->correlation.executionGeneration ||
         pReq->correlation.templateId < -1 ||
         TSDB_CODE_SUCCESS != tValidateCorrelationParams(pReq->pCorrelationParamDefs, pReq->pCorrelationParamValues)) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    if (hasCorrelationCq &&
+        (pReq->correlation.cqMode != CQ_QUERY_MODE_DISPATCH ||
+         pReq->correlation.cqVersion != CQ_PROTOCOL_VERSION)) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    if (!hasCorrelationCq && (pReq->correlation.cqVersion != 0)) {
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     }
   } else if (NULL != pReq->pCorrelationParamDefs || NULL != pReq->pCorrelationParamValues) {
@@ -18890,11 +19031,12 @@ int32_t tSerializeSSubQueryMsg(void *buf, int32_t bufLen, SSubQueryMsg *pReq) {
                    (hasTemplates ? SUB_QUERY_CORRELATION_FLAG_TEMPLATES : 0) |
                    (hasTimeInit ? SUB_QUERY_CORRELATION_FLAG_TIME_INIT : 0) |
                    (hasNodeList ? SUB_QUERY_CORRELATION_FLAG_NODE_LIST : 0) |
-                   (hasParaOutputShardsCapability ? SUB_QUERY_CORRELATION_FLAG_PARA_OUTPUT_SHARDS : 0);
+                   (hasParaOutputShardsCapability ? SUB_QUERY_CORRELATION_FLAG_PARA_OUTPUT_SHARDS : 0) |
+                   (hasCorrelationCq ? SUB_QUERY_CORRELATION_FLAG_CQ_EXECUTION : 0);
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, hasParaOutputShardsCapability ? SUB_QUERY_CORRELATION_TAIL_V2 : SUB_QUERY_CORRELATION_TAIL_V1));
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, flags));
     if (hasCorrelation) {
-      TAOS_CHECK_EXIT(tEncodeCorrelationExecution(&encoder, &pReq->correlation));
+      TAOS_CHECK_EXIT(tEncodeCorrelationExecution(&encoder, &pReq->correlation, hasCorrelationCq));
       TAOS_CHECK_EXIT(tEncodeCorrelationParams(&encoder, pReq->pCorrelationParamDefs, pReq->pCorrelationParamValues));
     }
     if (hasTemplates) {
@@ -18913,6 +19055,26 @@ int32_t tSerializeSSubQueryMsg(void *buf, int32_t bufLen, SSubQueryMsg *pReq) {
     }
     if (hasParaOutputShardsCapability) {
       TAOS_CHECK_EXIT(tEncodeBool(&encoder, true));
+    }
+  }
+  if (pReq->cqMode != CQ_QUERY_MODE_NONE) {
+    TAOS_CHECK_EXIT(tEncodeU32(&encoder, CQ_QUERY_FRAME_MAGIC));
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->cqVersion));
+    TAOS_CHECK_EXIT(tEncodeI64(&encoder, pReq->cqStartupId));
+    TAOS_CHECK_EXIT(tEncodeI32(&encoder, pReq->cqOriginalMsgType));
+    TAOS_CHECK_EXIT(tEncodeI32(&encoder, subEndpointNum));
+    for (int32_t i = 0; i < subEndpointNum; ++i) {
+      SDownstreamSourceNode *pSource = taosArrayGetP(pReq->subEndPoints, i);
+      if (pSource == NULL || pSource->cqMode != CQ_QUERY_MODE_DISPATCH ||
+          pSource->cqVersion != CQ_PROTOCOL_VERSION || pSource->cqStartupId == 0 ||
+          (pSource->cqFetchRole != CQ_FETCH_ROLE_ROOT &&
+           pSource->cqFetchRole != CQ_FETCH_ROLE_EXCHANGE)) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      TAOS_CHECK_EXIT(tEncodeI32(&encoder, i));
+      TAOS_CHECK_EXIT(tEncodeI8(&encoder, pSource->cqVersion));
+      TAOS_CHECK_EXIT(tEncodeI8(&encoder, pSource->cqFetchRole));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, pSource->cqStartupId));
     }
   }
   // Optional capability tail. Keep follower-read-only messages in the legacy
@@ -19085,13 +19247,9 @@ int32_t tDeserializeSSubQueryMsgExt(void *buf, int32_t bufLen, SSubQueryMsg *pRe
     pReq->txnId = 0;
   }
 
-  // The producer-index section is an int32 count plus 12 bytes per entry, so it is
-  // at least four bytes; the correlation tail is at least three (version + flags +
-  // payload); the capability tail is one or two bytes. Deciding by the remaining
-  // byte count avoids the "any byte left?" test, which cannot tell a one-byte
-  // capability tail apart from a truncated int32 producer count.
+  bool cqEnvelopePending = tHasCqQueryEnvelope(&decoder);
   uint32_t tailBytes = decoder.size - decoder.pos;
-  if (tailBytes >= 4) {
+  if (!cqEnvelopePending && tailBytes >= 4) {
     TAOS_CHECK_EXIT(tDecodeI32(&decoder, &producerNum));
     if (producerNum < 0 || producerNum > subEndpointNum) {
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
@@ -19138,27 +19296,39 @@ int32_t tDeserializeSSubQueryMsgExt(void *buf, int32_t bufLen, SSubQueryMsg *pRe
       pSource->producerQueryId = producerQueryId;
     }
   }
+  cqEnvelopePending = tHasCqQueryEnvelope(&decoder);
   tailBytes = decoder.size - decoder.pos;
-  if (tailBytes >= 3) {
+  if (!cqEnvelopePending && tailBytes >= 3) {
     int8_t version = 0;
     int8_t flags = 0;
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &version));
     TAOS_CHECK_EXIT(tDecodeI8(&decoder, &flags));
+    bool hasCorrelationCq = (flags & SUB_QUERY_CORRELATION_FLAG_CQ_EXECUTION) != 0;
     if ((version != SUB_QUERY_CORRELATION_TAIL_V1 && version != SUB_QUERY_CORRELATION_TAIL_V2) || flags <= 0 ||
         (flags & ~(SUB_QUERY_CORRELATION_FLAG_EXECUTION | SUB_QUERY_CORRELATION_FLAG_TEMPLATES |
                    SUB_QUERY_CORRELATION_FLAG_TIME_INIT | SUB_QUERY_CORRELATION_FLAG_NODE_LIST |
-                   SUB_QUERY_CORRELATION_FLAG_PARA_OUTPUT_SHARDS)) != 0 ||
+                   SUB_QUERY_CORRELATION_FLAG_PARA_OUTPUT_SHARDS |
+                   SUB_QUERY_CORRELATION_FLAG_CQ_EXECUTION)) != 0 ||
         ((flags & SUB_QUERY_CORRELATION_FLAG_TIME_INIT) && !(flags & SUB_QUERY_CORRELATION_FLAG_EXECUTION)) ||
         ((flags & SUB_QUERY_CORRELATION_FLAG_NODE_LIST) && !(flags & SUB_QUERY_CORRELATION_FLAG_TEMPLATES)) ||
+        ((flags & SUB_QUERY_CORRELATION_FLAG_CQ_EXECUTION) && !(flags & SUB_QUERY_CORRELATION_FLAG_EXECUTION)) ||
         (version == SUB_QUERY_CORRELATION_TAIL_V1 && (flags & SUB_QUERY_CORRELATION_FLAG_PARA_OUTPUT_SHARDS)) ||
         (version == SUB_QUERY_CORRELATION_TAIL_V2 && !(flags & SUB_QUERY_CORRELATION_FLAG_PARA_OUTPUT_SHARDS))) {
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     }
     if (flags & SUB_QUERY_CORRELATION_FLAG_EXECUTION) {
-      TAOS_CHECK_EXIT(tDecodeCorrelationExecution(&decoder, &pReq->correlation));
+      TAOS_CHECK_EXIT(tDecodeCorrelationExecution(&decoder, &pReq->correlation, hasCorrelationCq));
       if (0 == pReq->correlation.rootExecutionId || 0 == pReq->correlation.rootQueryId ||
           0 == pReq->correlation.executionGeneration ||
           pReq->correlation.templateId < -1) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      if (hasCorrelationCq) {
+        if (pReq->correlation.cqMode != CQ_QUERY_MODE_DISPATCH ||
+            pReq->correlation.cqVersion != CQ_PROTOCOL_VERSION) {
+          TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+        }
+      } else if (pReq->correlation.cqMode != CQ_QUERY_MODE_NONE || pReq->correlation.cqVersion != 0) {
         TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       }
       int32_t count = 0;
@@ -19236,6 +19406,51 @@ int32_t tDeserializeSSubQueryMsgExt(void *buf, int32_t bufLen, SSubQueryMsg *pRe
     if (flags & SUB_QUERY_CORRELATION_FLAG_PARA_OUTPUT_SHARDS) {
       TAOS_CHECK_EXIT(tDecodeBool(&decoder, &pReq->paraOutputShardsCapable));
     }
+  }
+  if (tHasCqQueryEnvelope(&decoder)) {
+    uint32_t magic = 0;
+    TAOS_CHECK_EXIT(tDecodeU32(&decoder, &magic));
+    if (magic != CQ_QUERY_FRAME_MAGIC) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->cqVersion));
+    TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->cqStartupId));
+    TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->cqOriginalMsgType));
+    if (pReq->cqVersion != CQ_PROTOCOL_VERSION || pReq->cqStartupId == 0 ||
+        (pReq->cqOriginalMsgType != TDMT_SCH_QUERY && pReq->cqOriginalMsgType != TDMT_SCH_MERGE_QUERY)) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    int32_t cqEndpointNum = 0;
+    TAOS_CHECK_EXIT(tDecodeI32(&decoder, &cqEndpointNum));
+    if (cqEndpointNum != subEndpointNum) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    for (int32_t i = 0; i < cqEndpointNum; ++i) {
+      int32_t index = -1;
+      int8_t  version = 0;
+      int8_t  role = 0;
+      int64_t startupId = 0;
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &index));
+      TAOS_CHECK_EXIT(tDecodeI8(&decoder, &version));
+      TAOS_CHECK_EXIT(tDecodeI8(&decoder, &role));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &startupId));
+      if (index != i || version != CQ_PROTOCOL_VERSION || startupId == 0 ||
+          (role != CQ_FETCH_ROLE_ROOT && role != CQ_FETCH_ROLE_EXCHANGE)) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      if (skipEndpoints) {
+        continue;
+      }
+      SDownstreamSourceNode *pSource = taosArrayGetP(pReq->subEndPoints, index);
+      if (pSource->cqMode != CQ_QUERY_MODE_NONE) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      pSource->cqMode = CQ_QUERY_MODE_DISPATCH;
+      pSource->cqVersion = version;
+      pSource->cqFetchRole = role;
+      pSource->cqStartupId = startupId;
+    }
+    pReq->cqMode = CQ_QUERY_MODE_DISPATCH;
   }
   tailBytes = decoder.size - decoder.pos;
   if (tailBytes == 3) {
@@ -20639,6 +20854,16 @@ static int32_t tEncodeSResFetchReq(void *buf, int32_t bufLen, SResFetchReq *pReq
            pReq->execId);
     return TSDB_CODE_INVALID_MSG;
   }
+  if (pReq->cqMode != CQ_QUERY_MODE_NONE) {
+    if (pReq->cqMode != CQ_QUERY_MODE_DISPATCH || pReq->cqVersion != CQ_PROTOCOL_VERSION ||
+        pReq->cqStartupId == 0 || pReq->cqFetchSeq == 0 ||
+        (pReq->cqFetchRole != CQ_FETCH_ROLE_ROOT && pReq->cqFetchRole != CQ_FETCH_ROLE_EXCHANGE)) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+  } else if (pReq->cqVersion != 0 || pReq->cqStartupId != 0 || pReq->cqFetchSeq != 0 ||
+             pReq->cqFetchRole != CQ_FETCH_ROLE_NONE) {
+    return TSDB_CODE_INVALID_MSG;
+  }
   if (pReq->reuseReader && !pReq->reset) {
     return TSDB_CODE_INVALID_MSG;
   }
@@ -20763,6 +20988,16 @@ static int32_t tEncodeSResFetchReq(void *buf, int32_t bufLen, SResFetchReq *pReq
     TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(&encoder, SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC,
                                                 SRES_FETCH_FOLLOWER_READ_FRAME_VERSION, 0));
     TAOS_CHECK_EXIT(tEncodeBool(&encoder, true));
+    tEndEncodeStreamTailFrame(&encoder);
+  }
+  if (pReq->cqMode != CQ_QUERY_MODE_NONE) {
+    TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(&encoder, SRES_FETCH_CQ_FRAME_MAGIC,
+                                                SRES_FETCH_CQ_FRAME_VERSION, 0));
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->cqMode));
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->cqVersion));
+    TAOS_CHECK_EXIT(tEncodeI64(&encoder, pReq->cqStartupId));
+    TAOS_CHECK_EXIT(tEncodeU64(&encoder, pReq->cqFetchSeq));
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->cqFetchRole));
     tEndEncodeStreamTailFrame(&encoder);
   }
 
@@ -20922,6 +21157,7 @@ static int32_t tDeserializeSResFetchReqImpl(void *buf, int32_t bufLen, SResFetch
     pReq->pStRtFuncInfo->externalWindowNeedsPrevRow = false;
   }
   bool followerReadSeen = false;
+  bool cqFetchSeen = false;
   bool derivativeLogSeen = false;
   while (!tDecodeIsEnd(&decoder)) {
     SStreamTailFrameDecoder frame = {0};
@@ -21033,6 +21269,40 @@ static int32_t tDeserializeSResFetchReqImpl(void *buf, int32_t bufLen, SResFetch
         code = tFinishDecodeStreamTailFrame(&frame, true);
       else {
         if (code == TSDB_CODE_SUCCESS) code = TSDB_CODE_INVALID_MSG;
+        tFinishDecodeStreamTailFrame(&frame, false);
+      }
+      TAOS_CHECK_EXIT(code);
+      continue;
+    }
+    if (frame.magic == SRES_FETCH_CQ_FRAME_MAGIC) {
+      if (cqFetchSeen || frame.version != SRES_FETCH_CQ_FRAME_VERSION || frame.flags != 0) {
+        code = TSDB_CODE_INVALID_MSG;
+        tFinishDecodeStreamTailFrame(&frame, false);
+        goto _exit;
+      }
+      cqFetchSeen = true;
+      code = tDecodeI8(&frame.payloadDecoder, &pReq->cqMode);
+      if (code == TSDB_CODE_SUCCESS) {
+        code = tDecodeI8(&frame.payloadDecoder, &pReq->cqVersion);
+      }
+      if (code == TSDB_CODE_SUCCESS) {
+        code = tDecodeI64(&frame.payloadDecoder, &pReq->cqStartupId);
+      }
+      if (code == TSDB_CODE_SUCCESS) {
+        code = tDecodeU64(&frame.payloadDecoder, &pReq->cqFetchSeq);
+      }
+      if (code == TSDB_CODE_SUCCESS) {
+        code = tDecodeI8(&frame.payloadDecoder, &pReq->cqFetchRole);
+      }
+      if (code == TSDB_CODE_SUCCESS &&
+          (pReq->cqMode != CQ_QUERY_MODE_DISPATCH || pReq->cqVersion != CQ_PROTOCOL_VERSION ||
+           pReq->cqStartupId == 0 || pReq->cqFetchSeq == 0 ||
+           (pReq->cqFetchRole != CQ_FETCH_ROLE_ROOT && pReq->cqFetchRole != CQ_FETCH_ROLE_EXCHANGE))) {
+        code = TSDB_CODE_INVALID_MSG;
+      }
+      if (code == TSDB_CODE_SUCCESS) {
+        code = tFinishDecodeStreamTailFrame(&frame, true);
+      } else {
         tFinishDecodeStreamTailFrame(&frame, false);
       }
       TAOS_CHECK_EXIT(code);
@@ -25401,7 +25671,7 @@ _exit:
   return code;
 }
 
-int32_t tDecodeSTqOffsetVal(SDecoder *pDecoder, STqOffsetVal *pOffsetVal) {
+static int32_t tDecodeSTqOffsetValImpl(SDecoder *pDecoder, STqOffsetVal *pOffsetVal, bool requireOffsetVersion) {
   int32_t code = 0;
   int32_t lino;
 
@@ -25410,6 +25680,9 @@ int32_t tDecodeSTqOffsetVal(SDecoder *pDecoder, STqOffsetVal *pOffsetVal) {
   if (pOffsetVal->type > 0) {
     offsetVersion = (pOffsetVal->type >> 4);
     pOffsetVal->type = pOffsetVal->type & 0x0F;
+    if (requireOffsetVersion && offsetVersion < TQ_OFFSET_VERSION) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
   }
   if (pOffsetVal->type == TMQ_OFFSET__SNAPSHOT_DATA || pOffsetVal->type == TMQ_OFFSET__SNAPSHOT_META) {
     TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &pOffsetVal->uid));
@@ -25430,6 +25703,35 @@ int32_t tDecodeSTqOffsetVal(SDecoder *pDecoder, STqOffsetVal *pOffsetVal) {
   }
 _exit:
   return code;
+}
+
+int32_t tDecodeSTqOffsetVal(SDecoder *pDecoder, STqOffsetVal *pOffsetVal) {
+  return tDecodeSTqOffsetValImpl(pDecoder, pOffsetVal, false);
+}
+
+bool tTqOffsetPrimaryKeyTypeValid(int8_t type) {
+  switch (type) {
+    case TSDB_DATA_TYPE_NULL:
+    case TSDB_DATA_TYPE_BOOL:
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+    case TSDB_DATA_TYPE_FLOAT:
+    case TSDB_DATA_TYPE_DOUBLE:
+    case TSDB_DATA_TYPE_TIMESTAMP:
+    case TSDB_DATA_TYPE_VARCHAR:
+    case TSDB_DATA_TYPE_VARBINARY:
+    case TSDB_DATA_TYPE_NCHAR:
+    case TSDB_DATA_TYPE_GEOMETRY:
+      return true;
+    default:
+      return false;
+  }
 }
 
 void tFormatOffset(char *buf, int32_t maxLen, const STqOffsetVal *pVal) {
@@ -25475,16 +25777,39 @@ bool tOffsetEqual(const STqOffsetVal *pLeft, const STqOffsetVal *pRight) {
   return false;
 }
 
-void tOffsetCopy(STqOffsetVal *pLeft, const STqOffsetVal *pRight) {
+int32_t tOffsetCopyEx(STqOffsetVal *pLeft, const STqOffsetVal *pRight) {
+  if (pLeft == NULL || pRight == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   tOffsetDestroy(pLeft);
   *pLeft = *pRight;
   if (IS_VAR_DATA_TYPE(pRight->primaryKey.type)) {
-    pLeft->primaryKey.pData = taosMemoryMalloc(pRight->primaryKey.nData);
-    if (pLeft->primaryKey.pData == NULL) {
-      uError("failed to allocate memory for offset");
-      return;
+    if (pRight->primaryKey.nData < 0 ||
+        (pRight->primaryKey.nData > 0 && pRight->primaryKey.pData == NULL)) {
+      (void)memset(pLeft, 0, sizeof(*pLeft));
+      return TSDB_CODE_INVALID_PARA;
     }
-    (void)memcpy(pLeft->primaryKey.pData, pRight->primaryKey.pData, pRight->primaryKey.nData);
+    if (pRight->primaryKey.nData > 0) {
+      pLeft->primaryKey.pData =
+          taosMemoryMalloc(pRight->primaryKey.nData);
+      if (pLeft->primaryKey.pData == NULL) {
+        uError("failed to allocate memory for offset");
+        (void)memset(pLeft, 0, sizeof(*pLeft));
+        return terrno;
+      }
+      (void)memcpy(pLeft->primaryKey.pData, pRight->primaryKey.pData,
+                   pRight->primaryKey.nData);
+    } else {
+      pLeft->primaryKey.pData = NULL;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+void tOffsetCopy(STqOffsetVal *pLeft, const STqOffsetVal *pRight) {
+  int32_t code = tOffsetCopyEx(pLeft, pRight);
+  if (code != TSDB_CODE_SUCCESS) {
+    uError("failed to copy offset, code:%s", tstrerror(code));
   }
 }
 
@@ -25525,6 +25850,45 @@ int32_t tDecodeMqVgOffset(SDecoder *pDecoder, SMqVgOffset *pOffset) {
   TAOS_CHECK_RETURN(tDecodeSTqOffset(pDecoder, &pOffset->offset));
   TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pOffset->consumerId));
   return 0;
+}
+
+int32_t tEncodeSMqCommitCursorReq(SEncoder *pEncoder,
+                                 const SMqCommitCursorReq *pReq) {
+  if (pEncoder == NULL || pReq == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pReq->version));
+  TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pReq->consumerId));
+  TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pReq->vgId));
+  TAOS_CHECK_RETURN(tEncodeI32(pEncoder, pReq->epoch));
+  TAOS_CHECK_RETURN(tEncodeCStr(pEncoder, pReq->group));
+  TAOS_CHECK_RETURN(tEncodeCStr(pEncoder, pReq->topic));
+  TAOS_CHECK_RETURN(tEncodeCStr(pEncoder, pReq->subKey));
+  TAOS_CHECK_RETURN(tEncodeSTqOffsetVal(pEncoder, &pReq->offset));
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tDecodeSMqCommitCursorReq(SDecoder *pDecoder,
+                                 SMqCommitCursorReq *pReq) {
+  if (pDecoder == NULL || pReq == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pReq->version));
+  TAOS_CHECK_RETURN(tDecodeI64(pDecoder, &pReq->consumerId));
+  TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pReq->vgId));
+  TAOS_CHECK_RETURN(tDecodeI32(pDecoder, &pReq->epoch));
+  TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pReq->group));
+  TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pReq->topic));
+  TAOS_CHECK_RETURN(tDecodeCStrTo(pDecoder, pReq->subKey));
+  TAOS_CHECK_RETURN(tDecodeSTqOffsetValImpl(pDecoder, &pReq->offset, true));
+  return TSDB_CODE_SUCCESS;
+}
+
+void tDeleteSMqCommitCursorReq(SMqCommitCursorReq *pReq) {
+  if (pReq == NULL) {
+    return;
+  }
+  tOffsetDestroy(&pReq->offset);
 }
 
 int32_t tEncodeSMqRebVgReq(SEncoder *pCoder, const SMqRebVgReq *pReq) {
@@ -29104,6 +29468,7 @@ int32_t tSerializeSGetExtSourceRsp(void *buf, int32_t bufLen, SGetExtSourceRsp *
   TAOS_CHECK_EXIT(tEncodeCStr(&encoder, pRsp->options));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->meta_version));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->create_time));
+  TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->sourceInstanceId));
   tEndEncode(&encoder);
 _exit:
   if (code) {
@@ -29116,6 +29481,10 @@ _exit:
 }
 
 int32_t tDeserializeSGetExtSourceRsp(void *buf, int32_t bufLen, SGetExtSourceRsp *pRsp) {
+  if (buf == NULL || bufLen <= 0 || pRsp == NULL) return TSDB_CODE_INVALID_PARA;
+  SGetExtSourceRsp temporary = {0};
+  SGetExtSourceRsp *destination = pRsp;
+  pRsp = &temporary;
   SDecoder decoder = {0};
   int32_t  code = 0;
   int32_t  lino;
@@ -29132,13 +29501,868 @@ int32_t tDeserializeSGetExtSourceRsp(void *buf, int32_t bufLen, SGetExtSourceRsp
   TAOS_CHECK_EXIT(tDecodeCStrTo(&decoder, pRsp->options));
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->meta_version));
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->create_time));
+  if (!tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->sourceInstanceId));
   tEndDecode(&decoder);
+  *destination = temporary;
 _exit:
   tDecoderClear(&decoder);
   return code;
 }
 
 void tFreeSGetExtSourceRsp(SGetExtSourceRsp *pRsp) { (void)pRsp; }
+
+static bool cqMessageTextValid(const char *text, size_t capacity, bool required) {
+  return text != NULL && (!required || text[0] != '\0') && memchr(text, '\0', capacity) != NULL;
+}
+
+static int32_t cqMessageReadText(SDecoder *decoder, char *destination, size_t capacity, char **allocated) {
+  uint8_t *bytes = NULL;
+  uint32_t length = 0;
+  TAOS_CHECK_RETURN(tDecodeBinary(decoder, &bytes, &length));
+  if (length == 0 || length > capacity || bytes[length - 1] != '\0' || memchr(bytes, '\0', length - 1) != NULL) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (allocated != NULL) {
+    *allocated = taosMemoryMalloc(length);
+    if (*allocated == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+    destination = *allocated;
+  }
+  memcpy(destination, bytes, length);
+  return 0;
+}
+
+static int32_t cqEncodeSubscribeTopics(SEncoder *encoder, const SArray *topics) {
+  int32_t count = taosArrayGetSize(topics);
+  if (count < 0 || count > CQ_MAX_SOURCE_BINDINGS) return TSDB_CODE_INVALID_MSG;
+  TAOS_CHECK_RETURN(tEncodeI32(encoder, count));
+  for (int32_t i = 0; i < count; ++i) {
+    const SCqSubscribeTopic *topic = taosArrayGet(topics, i);
+    if (!cqMessageTextValid(topic->topic, sizeof(topic->topic), true) ||
+        (topic->topicType != CQ_SUB_TOPIC_CQ && topic->topicType != CQ_SUB_TOPIC_ORDINARY) ||
+        (topic->topicType == CQ_SUB_TOPIC_CQ &&
+         (topic->instanceId <= 0 || topic->ownerEpoch < 0)) ||
+        (topic->topicType == CQ_SUB_TOPIC_ORDINARY &&
+         (topic->instanceId != 0 || topic->ownerEpoch != 0))) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+    TAOS_CHECK_RETURN(tEncodeI8(encoder, topic->topicType));
+    TAOS_CHECK_RETURN(tEncodeCStr(encoder, topic->topic));
+    TAOS_CHECK_RETURN(tEncodeI64(encoder, topic->instanceId));
+    TAOS_CHECK_RETURN(tEncodeI64(encoder, topic->ownerEpoch));
+  }
+  return 0;
+}
+
+static int32_t cqDecodeSubscribeTopics(SDecoder *decoder, SArray **topics) {
+  int32_t count = 0;
+  TAOS_CHECK_RETURN(tDecodeI32(decoder, &count));
+  if (count < 0 || count > CQ_MAX_SOURCE_BINDINGS) return TSDB_CODE_INVALID_MSG;
+  if (count == 0) return 0;
+  *topics = taosArrayInit(count, sizeof(SCqSubscribeTopic));
+  if (*topics == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+  for (int32_t i = 0; i < count; ++i) {
+    SCqSubscribeTopic topic = {0};
+    TAOS_CHECK_RETURN(tDecodeI8(decoder, &topic.topicType));
+    TAOS_CHECK_RETURN(cqMessageReadText(decoder, topic.topic, sizeof(topic.topic), NULL));
+    TAOS_CHECK_RETURN(tDecodeI64(decoder, &topic.instanceId));
+    TAOS_CHECK_RETURN(tDecodeI64(decoder, &topic.ownerEpoch));
+    if ((topic.topicType != CQ_SUB_TOPIC_CQ && topic.topicType != CQ_SUB_TOPIC_ORDINARY) ||
+        (topic.topicType == CQ_SUB_TOPIC_CQ && (topic.instanceId <= 0 || topic.ownerEpoch < 0)) ||
+        (topic.topicType == CQ_SUB_TOPIC_ORDINARY && (topic.instanceId != 0 || topic.ownerEpoch != 0))) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+    for (int32_t j = 0; j < i; ++j) {
+      const SCqSubscribeTopic *other = taosArrayGet(*topics, j);
+      if (strcmp(other->topic, topic.topic) == 0) return TSDB_CODE_INVALID_MSG;
+    }
+    if (taosArrayPush(*topics, &topic) == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+  }
+  return 0;
+}
+
+static void cqFreeSubscribeTopics(SArray *topics) { taosArrayDestroy(topics); }
+
+static int32_t cqCheckMessage(int32_t type, const void *message) {
+  if (message == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t version = 0;
+  if (type == TDMT_SCH_CQ_QUERY_CAPABILITY) {
+    version = ((const SCqWorkerCapabilityReq *)message)->protocolVersion;
+  } else {
+    memcpy(&version, message, sizeof(version));
+  }
+  if (version != CQ_PROTOCOL_VERSION) return TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+  uint64_t capabilities = 0;
+  switch (type) {
+    case TDMT_MND_CQ_CAPABILITY:
+      capabilities = ((const SCqCapabilityReq *)message)->requiredCapabilities;
+      break;
+    case TDMT_MND_CQ_CAPABILITY_RSP:
+      capabilities = ((const SCqCapabilityRsp *)message)->capabilities;
+      break;
+    case TDMT_SCH_CQ_QUERY_CAPABILITY: {
+      const SCqWorkerCapabilityReq *request = message;
+      if ((request->nodeType != CQ_WORKER_NODE_MNODE && request->nodeType != CQ_WORKER_NODE_QNODE &&
+           request->nodeType != CQ_WORKER_NODE_VNODE && request->nodeType != CQ_WORKER_NODE_CLIENT) ||
+          (request->nodeType == CQ_WORKER_NODE_VNODE && request->nodeId <= 0) ||
+          (request->nodeType == CQ_WORKER_NODE_QNODE && request->nodeId != QNODE_HANDLE) ||
+          (request->nodeType == CQ_WORKER_NODE_CLIENT && request->nodeId != CLIENT_HANDLE) ||
+          (request->nodeType == CQ_WORKER_NODE_MNODE && request->nodeId < 0)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      capabilities = request->requiredCapabilities;
+      break;
+    }
+    case TDMT_SCH_CQ_QUERY_CAPABILITY_RSP: {
+      const SCqWorkerCapabilityRsp *response = message;
+      if (response->startupId == 0 ||
+          (response->nodeType != CQ_WORKER_NODE_MNODE && response->nodeType != CQ_WORKER_NODE_QNODE &&
+           response->nodeType != CQ_WORKER_NODE_VNODE && response->nodeType != CQ_WORKER_NODE_CLIENT)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      capabilities = response->capabilities;
+      break;
+    }
+    case TDMT_MND_CQ_CREATE: {
+      const SCqCreateReq *request = message;
+      if (!cqMessageTextValid(request->topic, sizeof(request->topic), true) ||
+          (request->auditSql != NULL && !cqMessageTextValid(request->auditSql, CQ_MAX_SQL_TEXT_BYTES, true))) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      return cqValidateDefinitionStructure(&request->definition);
+    }
+    case TDMT_MND_CQ_GET_DEFINITION: {
+      const SCqGetDefinitionReq *request = message;
+      if (!cqMessageTextValid(request->topic, sizeof(request->topic), true) ||
+          (request->purpose != CQ_DEFINITION_FOR_SUBSCRIBE && request->purpose != CQ_DEFINITION_FOR_MANAGEMENT)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      capabilities = request->requiredCapabilities;
+      break;
+    }
+    case TDMT_MND_CQ_GET_DEFINITION_RSP: {
+      const SCqGetDefinitionRsp *response = message;
+      if (response->topicUid == 0) return TSDB_CODE_INVALID_MSG;
+      if (response->topicType == TOPIC_SUB_TYPE__CQ) {
+        if (response->instanceId == 0) return TSDB_CODE_INVALID_MSG;
+        return cqValidateDefinitionStructure(&response->definition);
+      }
+      if (response->topicType < TOPIC_SUB_TYPE__DB || response->topicType > TOPIC_SUB_TYPE__COLUMN ||
+          response->instanceId != 0 || response->definition.querySql != NULL ||
+          response->definition.sourceBindings != NULL || response->definition.databaseDependencies != NULL) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      break;
+    }
+    case TDMT_MND_CQ_GET_SOURCE_BINDING: {
+      const SCqGetSourceBindingReq *request = message;
+      if (!cqMessageTextValid(request->sourceName, sizeof(request->sourceName), true)) return TSDB_CODE_INVALID_MSG;
+      break;
+    }
+    case TDMT_MND_CQ_GET_SOURCE_BINDING_RSP: {
+      const SGetExtSourceRsp *source = &((const SCqGetSourceBindingRsp *)message)->source;
+      if (source->sourceInstanceId == 0 ||
+          !cqMessageTextValid(source->source_name, sizeof(source->source_name), true) ||
+          !cqMessageTextValid(source->host, sizeof(source->host), false) ||
+          !cqMessageTextValid(source->user, sizeof(source->user), false) ||
+          !cqMessageTextValid(source->password, sizeof(source->password), false) ||
+          !cqMessageTextValid(source->database, sizeof(source->database), false) ||
+          !cqMessageTextValid(source->schema_name, sizeof(source->schema_name), false) ||
+          !cqMessageTextValid(source->options, sizeof(source->options), false)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_PREPARE: {
+      const SCqSubscribePrepareReq *request = message;
+      if (request->consumerId == 0 || request->requestSeq <= 0 || request->oldSetVersion < 0 ||
+          request->newSetVersion <= request->oldSetVersion || request->expiresAtMs < 0 ||
+          request->sessionTimeoutMs <= 0 || request->maxPollIntervalMs <= 0 ||
+          !cqMessageTextValid(request->cgroup, sizeof(request->cgroup), true)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      return taosArrayGetSize(request->topics) <= CQ_MAX_SOURCE_BINDINGS ? 0 : TSDB_CODE_INVALID_MSG;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_PREPARE_RSP: {
+      const SCqSubscribePrepareRsp *response = message;
+      if (response->opId <= 0 ||
+          (response->stage != CQ_SUB_OP_PENDING && response->stage != CQ_SUB_OP_ACTIVE &&
+           response->stage != CQ_SUB_OP_ABORT) ||
+          taosArrayGetSize(response->topics) > CQ_MAX_SOURCE_BINDINGS) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_CONFIRM:
+    case TDMT_MND_CQ_SUBSCRIBE_STATUS:
+    case TDMT_MND_CQ_SUBSCRIBE_ABORT: {
+      const SCqSubscribeStatusReq *request = message;
+      if (request->consumerId == 0 || request->requestSeq <= 0) return TSDB_CODE_INVALID_MSG;
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_CONFIRM_RSP:
+    case TDMT_MND_CQ_SUBSCRIBE_STATUS_RSP:
+    case TDMT_MND_CQ_SUBSCRIBE_ABORT_RSP: {
+      const SCqSubscribeConfirmRsp *response = message;
+      if (response->consumerId == 0 || response->opId <= 0 || response->requestSeq <= 0 ||
+          (response->stage != CQ_SUB_OP_PENDING && response->stage != CQ_SUB_OP_ACTIVE &&
+           response->stage != CQ_SUB_OP_ABORT)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      break;
+    }
+    case TDMT_MND_CQ_POSITION: {
+      const SCqPositionReq *request = message;
+      if (request->consumerId == 0 || request->requestSeq <= 0 || request->initSeq <= 0 ||
+          request->instanceId <= 0 || request->ownerEpoch <= 0 ||
+          (request->purpose != CQ_POSITION_FOR_INITIALIZE && request->purpose != CQ_POSITION_FOR_COMMITTED) ||
+          !cqMessageTextValid(request->cgroup, sizeof(request->cgroup), true) ||
+          !cqMessageTextValid(request->topic, sizeof(request->topic), true)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      break;
+    }
+    case TDMT_MND_CQ_COMMIT: {
+      const SCqCommitReq *request = message;
+      if (request->consumerId == 0 || request->requestSeq <= 0 || request->instanceId <= 0 ||
+          request->ownerEpoch <= 0 || request->offset <= 0 ||
+          (request->precision != TSDB_TIME_PRECISION_MILLI &&
+           request->precision != TSDB_TIME_PRECISION_MICRO &&
+           request->precision != TSDB_TIME_PRECISION_NANO) ||
+          !cqMessageTextValid(request->cgroup, sizeof(request->cgroup), true) ||
+          !cqMessageTextValid(request->topic, sizeof(request->topic), true)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      break;
+    }
+    case TDMT_MND_CQ_SEEK_TOPIC: {
+      const SCqSeekReq *request = message;
+      if (request->instanceId <= 0 || request->offset <= 0 ||
+          (request->precision != TSDB_TIME_PRECISION_MILLI &&
+           request->precision != TSDB_TIME_PRECISION_MICRO &&
+           request->precision != TSDB_TIME_PRECISION_NANO) ||
+          !cqMessageTextValid(request->topic, sizeof(request->topic), true)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      break;
+    }
+    case TDMT_MND_CQ_POSITION_RSP: {
+      const SCqPositionRsp *response = message;
+      if (response->consumerId == 0 || response->requestSeq <= 0 || response->initSeq <= 0 ||
+          response->instanceId <= 0 || response->ownerEpoch <= 0 ||
+          (response->purpose != CQ_POSITION_FOR_INITIALIZE &&
+           response->purpose != CQ_POSITION_FOR_COMMITTED) ||
+          !cqMessageTextValid(response->topic, sizeof(response->topic), true) ||
+          !cqMessageTextValid(response->cgroup, sizeof(response->cgroup), true) ||
+          (response->hasSaved && response->savedOffset <= 0)) {
+        return TSDB_CODE_INVALID_MSG;
+      }
+      break;
+    }
+    default:
+      return TSDB_CODE_INVALID_PARA;
+  }
+  uint64_t known = CQ_CAPABILITY_DEFINITION | CQ_CAPABILITY_SOURCE_BINDING | CQ_CAPABILITY_PERSISTENT_CREATE |
+                   CQ_CAPABILITY_RELIABLE_FETCH | CQ_CAPABILITY_SUBSCRIPTION_OPERATIONS |
+                   CQ_CAPABILITY_POSITION | CQ_CAPABILITY_QUERY_EXECUTION | CQ_CAPABILITY_COMMIT |
+                   CQ_CAPABILITY_SEEK;
+  return (capabilities & ~known) == 0 ? 0 : TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+}
+
+static int32_t cqEncodeMessageBody(SEncoder *encoder, int32_t type, const void *message) {
+  TAOS_CHECK_RETURN(cqCheckMessage(type, message));
+  TAOS_CHECK_RETURN(tStartEncode(encoder));
+  TAOS_CHECK_RETURN(tEncodeI32(encoder, CQ_PROTOCOL_VERSION));
+  switch (type) {
+    case TDMT_MND_CQ_CAPABILITY:
+      TAOS_CHECK_RETURN(tEncodeU64(encoder, ((const SCqCapabilityReq *)message)->requiredCapabilities));
+      break;
+    case TDMT_MND_CQ_CAPABILITY_RSP:
+      TAOS_CHECK_RETURN(tEncodeU64(encoder, ((const SCqCapabilityRsp *)message)->capabilities));
+      break;
+    case TDMT_SCH_CQ_QUERY_CAPABILITY: {
+      const SCqWorkerCapabilityReq *request = message;
+      TAOS_CHECK_RETURN(tEncodeU64(encoder, request->requiredCapabilities));
+      TAOS_CHECK_RETURN(tEncodeI8(encoder, request->nodeType));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, request->nodeId));
+      break;
+    }
+    case TDMT_SCH_CQ_QUERY_CAPABILITY_RSP: {
+      const SCqWorkerCapabilityRsp *response = message;
+      TAOS_CHECK_RETURN(tEncodeU64(encoder, response->capabilities));
+      TAOS_CHECK_RETURN(tEncodeI8(encoder, response->nodeType));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, response->nodeId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->startupId));
+      break;
+    }
+    case TDMT_MND_CQ_CREATE: {
+      const SCqCreateReq *request = message;
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, request->topic));
+      TAOS_CHECK_RETURN(tEncodeBool(encoder, request->ifNotExists));
+      TAOS_CHECK_RETURN(tEncodeSCqDefinition(encoder, &request->definition));
+      TAOS_CHECK_RETURN(tEncodeBool(encoder, request->auditSql != NULL));
+      if (request->auditSql != NULL) TAOS_CHECK_RETURN(tEncodeCStr(encoder, request->auditSql));
+      break;
+    }
+    case TDMT_MND_CQ_GET_DEFINITION: {
+      const SCqGetDefinitionReq *request = message;
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, request->topic));
+      TAOS_CHECK_RETURN(tEncodeI8(encoder, request->purpose));
+      TAOS_CHECK_RETURN(tEncodeU64(encoder, request->requiredCapabilities));
+      break;
+    }
+    case TDMT_MND_CQ_GET_DEFINITION_RSP: {
+      const SCqGetDefinitionRsp *response = message;
+      TAOS_CHECK_RETURN(tEncodeI8(encoder, response->topicType));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->topicUid));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->instanceId));
+      if (response->topicType == TOPIC_SUB_TYPE__CQ) TAOS_CHECK_RETURN(tEncodeSCqDefinition(encoder, &response->definition));
+      break;
+    }
+    case TDMT_MND_CQ_GET_SOURCE_BINDING:
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, ((const SCqGetSourceBindingReq *)message)->sourceName));
+      break;
+    case TDMT_MND_CQ_GET_SOURCE_BINDING_RSP: {
+      SGetExtSourceRsp source = ((const SCqGetSourceBindingRsp *)message)->source;
+      int32_t length = tSerializeSGetExtSourceRsp(NULL, 0, &source);
+      if (length < 0) return length;
+      uint8_t *buffer = taosMemoryMalloc(length);
+      if (buffer == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+      int32_t code = tSerializeSGetExtSourceRsp(buffer, length, &source);
+      if (code >= 0) code = tEncodeBinary(encoder, buffer, length);
+      taosMemoryFree(buffer);
+      TAOS_CHECK_RETURN(code);
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_PREPARE: {
+      const SCqSubscribePrepareReq *request = message;
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->consumerId));
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, request->cgroup));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->requestSeq));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->oldSetVersion));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->newSetVersion));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->expiresAtMs));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, request->sessionTimeoutMs));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, request->maxPollIntervalMs));
+      TAOS_CHECK_RETURN(cqEncodeSubscribeTopics(encoder, request->topics));
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_PREPARE_RSP: {
+      const SCqSubscribePrepareRsp *response = message;
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->opId));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, response->stage));
+      TAOS_CHECK_RETURN(cqEncodeSubscribeTopics(encoder, response->topics));
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_CONFIRM: {
+      const SCqSubscribeConfirmReq *request = message;
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->consumerId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->opId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->requestSeq));
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_CONFIRM_RSP:
+    case TDMT_MND_CQ_SUBSCRIBE_STATUS_RSP:
+    case TDMT_MND_CQ_SUBSCRIBE_ABORT_RSP: {
+      const SCqSubscribeConfirmRsp *response = message;
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->consumerId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->opId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->requestSeq));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, response->stage));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->lastPublishedOpId));
+      TAOS_CHECK_RETURN(cqEncodeSubscribeTopics(encoder, response->topics));
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_STATUS:
+    case TDMT_MND_CQ_SUBSCRIBE_ABORT: {
+      const SCqSubscribeStatusReq *request = message;
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->consumerId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->requestSeq));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->opId));
+      break;
+    }
+    case TDMT_MND_CQ_POSITION: {
+      const SCqPositionReq *request = message;
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->consumerId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->requestSeq));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->initSeq));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->instanceId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->ownerEpoch));
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, request->cgroup));
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, request->topic));
+      TAOS_CHECK_RETURN(tEncodeI8(encoder, request->purpose));
+      break;
+    }
+    case TDMT_MND_CQ_POSITION_RSP: {
+      const SCqPositionRsp *response = message;
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->consumerId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->requestSeq));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->initSeq));
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, response->topic));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->instanceId));
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, response->cgroup));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->ownerEpoch));
+      TAOS_CHECK_RETURN(tEncodeI8(encoder, response->purpose));
+      TAOS_CHECK_RETURN(tEncodeBool(encoder, response->hasSaved));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->savedOffset));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, response->precision));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, response->stateVersion));
+      break;
+    }
+    case TDMT_MND_CQ_COMMIT: {
+      const SCqCommitReq *request = message;
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->consumerId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->requestSeq));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->instanceId));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->ownerEpoch));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, request->precision));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->offset));
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, request->cgroup));
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, request->topic));
+      break;
+    }
+    case TDMT_MND_CQ_SEEK_TOPIC: {
+      const SCqSeekReq *request = message;
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->instanceId));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, request->precision));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, request->offset));
+      TAOS_CHECK_RETURN(tEncodeCStr(encoder, request->topic));
+      break;
+    }
+    default:
+      return TSDB_CODE_INVALID_PARA;
+  }
+  tEndEncode(encoder);
+  return 0;
+}
+
+static int32_t cqSerializeMessage(void *buffer, int32_t length, int32_t type, const void *message) {
+  if (length < 0) return TSDB_CODE_INVALID_PARA;
+  SEncoder encoder = {0};
+  tEncoderInit(&encoder, buffer, length);
+  int32_t code = cqEncodeMessageBody(&encoder, type, message);
+  int32_t result = code == 0 ? (int32_t)encoder.pos : code;
+  tEncoderClear(&encoder);
+  if (code != 0) {
+    uError("%s failed, type:%d, code:%s", __func__, type, tstrerror(code));
+  } else {
+    uDebug("%s encoded type:%d, bytes:%d", __func__, type, result);
+  }
+  return result;
+}
+
+void tFreeSCqCreateReq(SCqCreateReq *request) {
+  if (request == NULL) return;
+  cqDestroyDefinition(&request->definition);
+  taosMemoryFreeClear(request->auditSql);
+}
+
+void tFreeSCqGetDefinitionRsp(SCqGetDefinitionRsp *response) {
+  if (response != NULL) cqDestroyDefinition(&response->definition);
+}
+
+static int32_t cqDeserializeMessage(void *buffer, int32_t length, int32_t type, void *message) {
+  if (buffer == NULL || length <= 0 || message == NULL) return TSDB_CODE_INVALID_PARA;
+  union {
+    SCqCapabilityReq capabilityReq;
+    SCqCapabilityRsp capabilityRsp;
+    SCqWorkerCapabilityReq workerCapabilityReq;
+    SCqWorkerCapabilityRsp workerCapabilityRsp;
+    SCqCreateReq createReq;
+    SCqGetDefinitionReq definitionReq;
+    SCqGetDefinitionRsp definitionRsp;
+    SCqGetSourceBindingReq bindingReq;
+    SCqGetSourceBindingRsp bindingRsp;
+    SCqSubscribePrepareReq prepareReq;
+    SCqSubscribePrepareRsp prepareRsp;
+    SCqSubscribeConfirmReq confirmReq;
+    SCqSubscribeConfirmRsp confirmRsp;
+    SCqSubscribeStatusReq statusReq;
+    SCqSubscribeStatusRsp statusRsp;
+    SCqSubscribeAbortReq abortReq;
+    SCqSubscribeAbortRsp abortRsp;
+    SCqPositionReq positionReq;
+    SCqPositionRsp positionRsp;
+    SCqCommitReq commitReq;
+    SCqSeekReq seekReq;
+  } temporary = {0};
+  SDecoder decoder = {0};
+  int32_t code = 0;
+  int32_t lino = 0;
+  int32_t version = 0;
+  size_t messageSize = 0;
+  tDecoderInit(&decoder, buffer, length);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeI32(&decoder, &version));
+  if (version != CQ_PROTOCOL_VERSION) {
+    code = TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+    goto _exit;
+  }
+  if (type == TDMT_SCH_CQ_QUERY_CAPABILITY) {
+    temporary.workerCapabilityReq.protocolVersion = version;
+  } else {
+    memcpy(&temporary, &version, sizeof(version));
+  }
+  switch (type) {
+    case TDMT_MND_CQ_CAPABILITY:
+      messageSize = sizeof(temporary.capabilityReq);
+      TAOS_CHECK_EXIT(tDecodeU64(&decoder, &temporary.capabilityReq.requiredCapabilities));
+      break;
+    case TDMT_MND_CQ_CAPABILITY_RSP:
+      messageSize = sizeof(temporary.capabilityRsp);
+      TAOS_CHECK_EXIT(tDecodeU64(&decoder, &temporary.capabilityRsp.capabilities));
+      break;
+    case TDMT_SCH_CQ_QUERY_CAPABILITY:
+      messageSize = sizeof(temporary.workerCapabilityReq);
+      TAOS_CHECK_EXIT(tDecodeU64(&decoder, &temporary.workerCapabilityReq.requiredCapabilities));
+      TAOS_CHECK_EXIT(tDecodeI8(&decoder, &temporary.workerCapabilityReq.nodeType));
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &temporary.workerCapabilityReq.nodeId));
+      break;
+    case TDMT_SCH_CQ_QUERY_CAPABILITY_RSP:
+      messageSize = sizeof(temporary.workerCapabilityRsp);
+      TAOS_CHECK_EXIT(tDecodeU64(&decoder, &temporary.workerCapabilityRsp.capabilities));
+      TAOS_CHECK_EXIT(tDecodeI8(&decoder, &temporary.workerCapabilityRsp.nodeType));
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &temporary.workerCapabilityRsp.nodeId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &temporary.workerCapabilityRsp.startupId));
+      break;
+    case TDMT_MND_CQ_CREATE: {
+      messageSize = sizeof(temporary.createReq);
+      SCqCreateReq *request = &temporary.createReq;
+      uint8_t ifNotExists = 0;
+      uint8_t hasAudit = 0;
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, request->topic, sizeof(request->topic), NULL));
+      TAOS_CHECK_EXIT(tDecodeU8(&decoder, &ifNotExists));
+      if (ifNotExists > 1) {
+        code = TSDB_CODE_INVALID_MSG;
+        goto _exit;
+      }
+      request->ifNotExists = ifNotExists != 0;
+      TAOS_CHECK_EXIT(tDecodeSCqDefinition(&decoder, &request->definition));
+      TAOS_CHECK_EXIT(tDecodeU8(&decoder, &hasAudit));
+      if (hasAudit > 1) {
+        code = TSDB_CODE_INVALID_MSG;
+        goto _exit;
+      }
+      if (hasAudit) TAOS_CHECK_EXIT(cqMessageReadText(&decoder, NULL, CQ_MAX_SQL_TEXT_BYTES, &request->auditSql));
+      break;
+    }
+    case TDMT_MND_CQ_GET_DEFINITION: {
+      messageSize = sizeof(temporary.definitionReq);
+      SCqGetDefinitionReq *request = &temporary.definitionReq;
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, request->topic, sizeof(request->topic), NULL));
+      TAOS_CHECK_EXIT(tDecodeI8(&decoder, &request->purpose));
+      TAOS_CHECK_EXIT(tDecodeU64(&decoder, &request->requiredCapabilities));
+      break;
+    }
+    case TDMT_MND_CQ_GET_DEFINITION_RSP: {
+      messageSize = sizeof(temporary.definitionRsp);
+      SCqGetDefinitionRsp *response = &temporary.definitionRsp;
+      TAOS_CHECK_EXIT(tDecodeI8(&decoder, &response->topicType));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->topicUid));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->instanceId));
+      if (response->topicType == TOPIC_SUB_TYPE__CQ) TAOS_CHECK_EXIT(tDecodeSCqDefinition(&decoder, &response->definition));
+      break;
+    }
+    case TDMT_MND_CQ_GET_SOURCE_BINDING:
+      messageSize = sizeof(temporary.bindingReq);
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, temporary.bindingReq.sourceName, sizeof(temporary.bindingReq.sourceName), NULL));
+      break;
+    case TDMT_MND_CQ_GET_SOURCE_BINDING_RSP: {
+      messageSize = sizeof(temporary.bindingRsp);
+      uint8_t *source = NULL;
+      uint32_t sourceLength = 0;
+      TAOS_CHECK_EXIT(tDecodeBinary(&decoder, &source, &sourceLength));
+      if (sourceLength > INT32_MAX) {
+        code = TSDB_CODE_INVALID_MSG;
+        goto _exit;
+      }
+      TAOS_CHECK_EXIT(tDeserializeSGetExtSourceRsp(source, sourceLength, &temporary.bindingRsp.source));
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_PREPARE: {
+      messageSize = sizeof(temporary.prepareReq);
+      SCqSubscribePrepareReq *request = &temporary.prepareReq;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->consumerId));
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, request->cgroup, sizeof(request->cgroup), NULL));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->requestSeq));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->oldSetVersion));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->newSetVersion));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->expiresAtMs));
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &request->sessionTimeoutMs));
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &request->maxPollIntervalMs));
+      TAOS_CHECK_EXIT(cqDecodeSubscribeTopics(&decoder, &request->topics));
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_PREPARE_RSP: {
+      messageSize = sizeof(temporary.prepareRsp);
+      SCqSubscribePrepareRsp *response = &temporary.prepareRsp;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->opId));
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &response->stage));
+      TAOS_CHECK_EXIT(cqDecodeSubscribeTopics(&decoder, &response->topics));
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_CONFIRM: {
+      messageSize = sizeof(temporary.confirmReq);
+      SCqSubscribeConfirmReq *request = &temporary.confirmReq;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->consumerId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->opId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->requestSeq));
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_CONFIRM_RSP:
+    case TDMT_MND_CQ_SUBSCRIBE_STATUS_RSP:
+    case TDMT_MND_CQ_SUBSCRIBE_ABORT_RSP: {
+      messageSize = sizeof(temporary.confirmRsp);
+      SCqSubscribeConfirmRsp *response = &temporary.confirmRsp;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->consumerId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->opId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->requestSeq));
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &response->stage));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->lastPublishedOpId));
+      TAOS_CHECK_EXIT(cqDecodeSubscribeTopics(&decoder, &response->topics));
+      break;
+    }
+    case TDMT_MND_CQ_SUBSCRIBE_STATUS:
+    case TDMT_MND_CQ_SUBSCRIBE_ABORT: {
+      messageSize = sizeof(temporary.statusReq);
+      SCqSubscribeStatusReq *request = &temporary.statusReq;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->consumerId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->requestSeq));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->opId));
+      break;
+    }
+    case TDMT_MND_CQ_POSITION: {
+      messageSize = sizeof(temporary.positionReq);
+      SCqPositionReq *request = &temporary.positionReq;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->consumerId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->requestSeq));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->initSeq));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->instanceId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->ownerEpoch));
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, request->cgroup, sizeof(request->cgroup), NULL));
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, request->topic, sizeof(request->topic), NULL));
+      TAOS_CHECK_EXIT(tDecodeI8(&decoder, &request->purpose));
+      break;
+    }
+    case TDMT_MND_CQ_POSITION_RSP: {
+      messageSize = sizeof(temporary.positionRsp);
+      SCqPositionRsp *response = &temporary.positionRsp;
+      uint8_t hasSaved = 0;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->consumerId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->requestSeq));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->initSeq));
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, response->topic, sizeof(response->topic), NULL));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->instanceId));
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, response->cgroup, sizeof(response->cgroup), NULL));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->ownerEpoch));
+      TAOS_CHECK_EXIT(tDecodeI8(&decoder, &response->purpose));
+      TAOS_CHECK_EXIT(tDecodeU8(&decoder, &hasSaved));
+      if (hasSaved > 1) {
+        code = TSDB_CODE_INVALID_MSG;
+        goto _exit;
+      }
+      response->hasSaved = hasSaved != 0;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->savedOffset));
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &response->precision));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &response->stateVersion));
+      break;
+    }
+    case TDMT_MND_CQ_COMMIT: {
+      messageSize = sizeof(temporary.commitReq);
+      SCqCommitReq *request = &temporary.commitReq;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->consumerId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->requestSeq));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->instanceId));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->ownerEpoch));
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &request->precision));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->offset));
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, request->cgroup, sizeof(request->cgroup), NULL));
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, request->topic, sizeof(request->topic), NULL));
+      break;
+    }
+    case TDMT_MND_CQ_SEEK_TOPIC: {
+      messageSize = sizeof(temporary.seekReq);
+      SCqSeekReq *request = &temporary.seekReq;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->instanceId));
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &request->precision));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &request->offset));
+      TAOS_CHECK_EXIT(cqMessageReadText(&decoder, request->topic, sizeof(request->topic), NULL));
+      break;
+    }
+    default:
+      code = TSDB_CODE_INVALID_PARA;
+      goto _exit;
+  }
+  TAOS_CHECK_EXIT(cqCheckMessage(type, &temporary));
+  if (!tDecodeIsEnd(&decoder)) {
+    code = TSDB_CODE_INVALID_MSG;
+    goto _exit;
+  }
+  tEndDecode(&decoder);
+  if (!tDecodeIsEnd(&decoder)) {
+    code = TSDB_CODE_INVALID_MSG;
+    goto _exit;
+  }
+  if (type == TDMT_MND_CQ_CREATE) tFreeSCqCreateReq(message);
+  if (type == TDMT_MND_CQ_GET_DEFINITION_RSP) tFreeSCqGetDefinitionRsp(message);
+  if (type == TDMT_MND_CQ_SUBSCRIBE_PREPARE) {
+    cqFreeSubscribeTopics(((SCqSubscribePrepareReq *)message)->topics);
+  }
+  if (type == TDMT_MND_CQ_SUBSCRIBE_PREPARE_RSP) {
+    cqFreeSubscribeTopics(((SCqSubscribePrepareRsp *)message)->topics);
+  }
+  memcpy(message, &temporary, messageSize);
+  memset(&temporary, 0, sizeof(temporary));
+  uDebug("%s decoded type:%d, bytes:%d", __func__, type, length);
+_exit:
+  if (type == TDMT_MND_CQ_CREATE) tFreeSCqCreateReq(&temporary.createReq);
+  if (type == TDMT_MND_CQ_GET_DEFINITION_RSP) tFreeSCqGetDefinitionRsp(&temporary.definitionRsp);
+  if (type == TDMT_MND_CQ_SUBSCRIBE_PREPARE) cqFreeSubscribeTopics(temporary.prepareReq.topics);
+  if (type == TDMT_MND_CQ_SUBSCRIBE_PREPARE_RSP) cqFreeSubscribeTopics(temporary.prepareRsp.topics);
+  if (type == TDMT_MND_CQ_SUBSCRIBE_CONFIRM_RSP || type == TDMT_MND_CQ_SUBSCRIBE_STATUS_RSP ||
+      type == TDMT_MND_CQ_SUBSCRIBE_ABORT_RSP) {
+    cqFreeSubscribeTopics(temporary.confirmRsp.topics);
+  }
+  tDecoderClear(&decoder);
+  if (code != 0) uError("%s failed, type:%d, code:%s", __func__, type, tstrerror(code));
+  return code;
+}
+
+int32_t tSerializeSCqCapabilityReq(void *buffer, int32_t length, const SCqCapabilityReq *request) {
+  return cqSerializeMessage(buffer, length, TDMT_MND_CQ_CAPABILITY, request);
+}
+int32_t tDeserializeSCqCapabilityReq(void *buffer, int32_t length, SCqCapabilityReq *request) {
+  return cqDeserializeMessage(buffer, length, TDMT_MND_CQ_CAPABILITY, request);
+}
+int32_t tSerializeSCqCapabilityRsp(void *buffer, int32_t length, const SCqCapabilityRsp *response) {
+  return cqSerializeMessage(buffer, length, TDMT_MND_CQ_CAPABILITY_RSP, response);
+}
+int32_t tDeserializeSCqCapabilityRsp(void *buffer, int32_t length, SCqCapabilityRsp *response) {
+  return cqDeserializeMessage(buffer, length, TDMT_MND_CQ_CAPABILITY_RSP, response);
+}
+int32_t tSerializeSCqWorkerCapabilityReq(void *buffer, int32_t length,
+                                         const SCqWorkerCapabilityReq *request) {
+  if (length < 0) return TSDB_CODE_INVALID_PARA;
+  int32_t bodyLen = cqSerializeMessage(NULL, 0, TDMT_SCH_CQ_QUERY_CAPABILITY, request);
+  if (bodyLen < 0) return bodyLen;
+  if (buffer == NULL) return bodyLen + (int32_t)sizeof(SMsgHead);
+  if (length < bodyLen + (int32_t)sizeof(SMsgHead)) return TSDB_CODE_INVALID_MSG_LEN;
+
+  SMsgHead *head = buffer;
+  head->vgId = htonl(request->header.vgId);
+  head->contLen = htonl(bodyLen + (int32_t)sizeof(SMsgHead));
+  int32_t code = cqSerializeMessage((char *)buffer + sizeof(SMsgHead), length - (int32_t)sizeof(SMsgHead),
+                                    TDMT_SCH_CQ_QUERY_CAPABILITY, request);
+  return code < 0 ? code : code + (int32_t)sizeof(SMsgHead);
+}
+int32_t tDeserializeSCqWorkerCapabilityReq(void *buffer, int32_t length,
+                                           SCqWorkerCapabilityReq *request) {
+  if (buffer == NULL || request == NULL || length < (int32_t)sizeof(SMsgHead)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  const SMsgHead *head = buffer;
+  int32_t headerLen = 0;
+  int32_t headerVgId = 0;
+  if ((int32_t)head->contLen == length) {
+    headerLen = (int32_t)head->contLen;
+    headerVgId = (int32_t)head->vgId;
+  } else if ((int32_t)ntohl(head->contLen) == length) {
+    headerLen = (int32_t)ntohl(head->contLen);
+    headerVgId = (int32_t)ntohl(head->vgId);
+  } else {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  int32_t code = cqDeserializeMessage((char *)buffer + sizeof(SMsgHead), length - (int32_t)sizeof(SMsgHead),
+                                      TDMT_SCH_CQ_QUERY_CAPABILITY, request);
+  if (code == TSDB_CODE_SUCCESS) {
+    request->header.vgId = headerVgId;
+    request->header.contLen = headerLen;
+  }
+  return code;
+}
+int32_t tSerializeSCqWorkerCapabilityRsp(void *buffer, int32_t length,
+                                         const SCqWorkerCapabilityRsp *response) {
+  return cqSerializeMessage(buffer, length, TDMT_SCH_CQ_QUERY_CAPABILITY_RSP, response);
+}
+int32_t tDeserializeSCqWorkerCapabilityRsp(void *buffer, int32_t length,
+                                           SCqWorkerCapabilityRsp *response) {
+  return cqDeserializeMessage(buffer, length, TDMT_SCH_CQ_QUERY_CAPABILITY_RSP, response);
+}
+int32_t tSerializeSCqCreateReq(void *buffer, int32_t length, const SCqCreateReq *request) {
+  return cqSerializeMessage(buffer, length, TDMT_MND_CQ_CREATE, request);
+}
+int32_t tDeserializeSCqCreateReq(void *buffer, int32_t length, SCqCreateReq *request) {
+  return cqDeserializeMessage(buffer, length, TDMT_MND_CQ_CREATE, request);
+}
+int32_t tSerializeSCqGetDefinitionReq(void *buffer, int32_t length, const SCqGetDefinitionReq *request) {
+  return cqSerializeMessage(buffer, length, TDMT_MND_CQ_GET_DEFINITION, request);
+}
+int32_t tDeserializeSCqGetDefinitionReq(void *buffer, int32_t length, SCqGetDefinitionReq *request) {
+  return cqDeserializeMessage(buffer, length, TDMT_MND_CQ_GET_DEFINITION, request);
+}
+int32_t tSerializeSCqGetDefinitionRsp(void *buffer, int32_t length, const SCqGetDefinitionRsp *response) {
+  return cqSerializeMessage(buffer, length, TDMT_MND_CQ_GET_DEFINITION_RSP, response);
+}
+int32_t tDeserializeSCqGetDefinitionRsp(void *buffer, int32_t length, SCqGetDefinitionRsp *response) {
+  return cqDeserializeMessage(buffer, length, TDMT_MND_CQ_GET_DEFINITION_RSP, response);
+}
+int32_t tSerializeSCqGetSourceBindingReq(void *buffer, int32_t length, const SCqGetSourceBindingReq *request) {
+  return cqSerializeMessage(buffer, length, TDMT_MND_CQ_GET_SOURCE_BINDING, request);
+}
+int32_t tDeserializeSCqGetSourceBindingReq(void *buffer, int32_t length, SCqGetSourceBindingReq *request) {
+  return cqDeserializeMessage(buffer, length, TDMT_MND_CQ_GET_SOURCE_BINDING, request);
+}
+int32_t tSerializeSCqGetSourceBindingRsp(void *buffer, int32_t length, const SCqGetSourceBindingRsp *response) {
+  return cqSerializeMessage(buffer, length, TDMT_MND_CQ_GET_SOURCE_BINDING_RSP, response);
+}
+int32_t tDeserializeSCqGetSourceBindingRsp(void *buffer, int32_t length, SCqGetSourceBindingRsp *response) {
+  return cqDeserializeMessage(buffer, length, TDMT_MND_CQ_GET_SOURCE_BINDING_RSP, response);
+}
+
+int32_t tSerializeSCqSubscribePrepareReq(void *buffer, int32_t length, const SCqSubscribePrepareReq *request) {
+  return cqSerializeMessage(buffer, length, TDMT_MND_CQ_SUBSCRIBE_PREPARE, request);
+}
+int32_t tDeserializeSCqSubscribePrepareReq(void *buffer, int32_t length, SCqSubscribePrepareReq *request) {
+  return cqDeserializeMessage(buffer, length, TDMT_MND_CQ_SUBSCRIBE_PREPARE, request);
+}
+void tFreeSCqSubscribePrepareReq(SCqSubscribePrepareReq *request) {
+  if (request != NULL) cqFreeSubscribeTopics(request->topics);
+  if (request != NULL) request->topics = NULL;
+}
+int32_t tSerializeSCqSubscribePrepareRsp(void *buffer, int32_t length, const SCqSubscribePrepareRsp *response) {
+  return cqSerializeMessage(buffer, length, TDMT_MND_CQ_SUBSCRIBE_PREPARE_RSP, response);
+}
+int32_t tDeserializeSCqSubscribePrepareRsp(void *buffer, int32_t length, SCqSubscribePrepareRsp *response) {
+  return cqDeserializeMessage(buffer, length, TDMT_MND_CQ_SUBSCRIBE_PREPARE_RSP, response);
+}
+void tFreeSCqSubscribePrepareRsp(SCqSubscribePrepareRsp *response) {
+  if (response != NULL) cqFreeSubscribeTopics(response->topics);
+  if (response != NULL) response->topics = NULL;
+}
+
+#define DEFINE_CQ_CODEC(fnName, msgType, type)                                                    \
+  int32_t tSerialize##fnName(void *buffer, int32_t length, const type *message) {                 \
+    return cqSerializeMessage(buffer, length, msgType, message);                                  \
+  }                                                                                                \
+  int32_t tDeserialize##fnName(void *buffer, int32_t length, type *message) {                      \
+    return cqDeserializeMessage(buffer, length, msgType, message);                                \
+  }
+
+DEFINE_CQ_CODEC(SCqSubscribeConfirmReq, TDMT_MND_CQ_SUBSCRIBE_CONFIRM, SCqSubscribeConfirmReq)
+DEFINE_CQ_CODEC(SCqSubscribeConfirmRsp, TDMT_MND_CQ_SUBSCRIBE_CONFIRM_RSP, SCqSubscribeConfirmRsp)
+void tFreeSCqSubscribeConfirmRsp(SCqSubscribeConfirmRsp *response) {
+  if (response != NULL) cqFreeSubscribeTopics(response->topics);
+  if (response != NULL) response->topics = NULL;
+}
+DEFINE_CQ_CODEC(SCqSubscribeStatusReq, TDMT_MND_CQ_SUBSCRIBE_STATUS, SCqSubscribeStatusReq)
+DEFINE_CQ_CODEC(SCqSubscribeStatusRsp, TDMT_MND_CQ_SUBSCRIBE_STATUS_RSP, SCqSubscribeStatusRsp)
+DEFINE_CQ_CODEC(SCqSubscribeAbortReq, TDMT_MND_CQ_SUBSCRIBE_ABORT, SCqSubscribeAbortReq)
+DEFINE_CQ_CODEC(SCqSubscribeAbortRsp, TDMT_MND_CQ_SUBSCRIBE_ABORT_RSP, SCqSubscribeAbortRsp)
+DEFINE_CQ_CODEC(SCqPositionReq, TDMT_MND_CQ_POSITION, SCqPositionReq)
+DEFINE_CQ_CODEC(SCqPositionRsp, TDMT_MND_CQ_POSITION_RSP, SCqPositionRsp)
+DEFINE_CQ_CODEC(SCqCommitReq, TDMT_MND_CQ_COMMIT, SCqCommitReq)
+DEFINE_CQ_CODEC(SCqSeekReq, TDMT_MND_CQ_SEEK_TOPIC, SCqSeekReq)
+
+#undef DEFINE_CQ_CODEC
 
 int32_t tSerializeSExtSourceHbRsp(void *buf, int32_t bufLen, SExtSourceHbRsp *pRsp) {
   SEncoder encoder = {0};
@@ -29167,6 +30391,13 @@ int32_t tSerializeSExtSourceHbRsp(void *buf, int32_t bufLen, SExtSourceHbRsp *pR
     TAOS_CHECK_GOTO(tEncodeI64(&encoder, pSrc->create_time), &lino, _OVER);
   }
 
+  TAOS_CHECK_GOTO(tEncodeI32(&encoder, CQ_PROTOCOL_VERSION), &lino, _OVER);
+  TAOS_CHECK_GOTO(tEncodeI32(&encoder, num), &lino, _OVER);
+  for (int32_t index = 0; index < num; ++index) {
+    SGetExtSourceRsp *source = taosArrayGet(pRsp->pSources, index);
+    TAOS_CHECK_GOTO(tEncodeI64(&encoder, source->sourceInstanceId), &lino, _OVER);
+  }
+
   tEndEncode(&encoder);
 _OVER:
   if (code) {
@@ -29179,6 +30410,10 @@ _OVER:
 }
 
 int32_t tDeserializeSExtSourceHbRsp(void *buf, int32_t bufLen, SExtSourceHbRsp *pRsp) {
+  if (buf == NULL || bufLen <= 0 || pRsp == NULL) return TSDB_CODE_INVALID_PARA;
+  SExtSourceHbRsp temporary = {0};
+  SExtSourceHbRsp *destination = pRsp;
+  pRsp = &temporary;
   SDecoder decoder = {0};
   tDecoderInit(&decoder, buf, bufLen);
   int32_t code = 0;
@@ -29189,8 +30424,12 @@ int32_t tDeserializeSExtSourceHbRsp(void *buf, int32_t bufLen, SExtSourceHbRsp *
 
   int32_t num = 0;
   TAOS_CHECK_GOTO(tDecodeI32(&decoder, &num), &lino, _OVER);
+  if (num < 0 || (uint32_t)num > (decoder.size - decoder.pos) / 35) {
+    code = TSDB_CODE_INVALID_MSG;
+    goto _OVER;
+  }
   if (num > 0) {
-    pRsp->pSources = taosArrayInit(num, sizeof(SGetExtSourceRsp));
+    pRsp->pSources = taosArrayInit(TMIN(num, 16), sizeof(SGetExtSourceRsp));
     if (pRsp->pSources == NULL) {
       code = TSDB_CODE_OUT_OF_MEMORY;
       goto _OVER;
@@ -29215,14 +30454,39 @@ int32_t tDeserializeSExtSourceHbRsp(void *buf, int32_t bufLen, SExtSourceHbRsp *
     }
   }
 
+  if (!tDecodeIsEnd(&decoder)) {
+    int32_t version = 0;
+    int32_t identityCount = 0;
+    TAOS_CHECK_GOTO(tDecodeI32(&decoder, &version), &lino, _OVER);
+    TAOS_CHECK_GOTO(tDecodeI32(&decoder, &identityCount), &lino, _OVER);
+    if (version != CQ_PROTOCOL_VERSION || identityCount != num ||
+        (uint32_t)num > (decoder.size - decoder.pos) / sizeof(int64_t)) {
+      code = TSDB_CODE_INVALID_MSG;
+      goto _OVER;
+    }
+    for (int32_t index = 0; index < num; ++index) {
+      SGetExtSourceRsp *source = taosArrayGet(pRsp->pSources, index);
+      TAOS_CHECK_GOTO(tDecodeI64(&decoder, &source->sourceInstanceId), &lino, _OVER);
+    }
+  }
+
   tEndDecode(&decoder);
+  taosArrayDestroy(destination->pSources);
+  *destination = temporary;
+  temporary.pSources = NULL;
+  uDebug("%s decoded sources:%d", __func__, num);
 _OVER:
+  if (code != 0) uError("%s failed, code:%s", __func__, tstrerror(code));
+  taosArrayDestroy(temporary.pSources);
   tDecoderClear(&decoder);
   TAOS_RETURN(code);
 }
 
 void tFreeSExtSourceHbRsp(SExtSourceHbRsp *pRsp) {
-  if (pRsp) taosArrayDestroy(pRsp->pSources);
+  if (pRsp) {
+    taosArrayDestroy(pRsp->pSources);
+    pRsp->pSources = NULL;
+  }
 }
 
 int32_t tAppendRecvTimeColumn(SSchema **ppCols, SColCmpr **ppCmpr, SExtSchema **ppExt, int32_t n) {

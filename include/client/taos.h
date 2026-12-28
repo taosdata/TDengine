@@ -489,6 +489,8 @@ typedef struct tmq_list_t tmq_list_t;
 
 typedef void(tmq_commit_cb(tmq_t *tmq, int32_t code, void *param));
 
+#define TMQ_COMMIT_CURSOR_MAX_LEN (1024 * 1024)
+
 typedef enum tmq_conf_res_t {
   TMQ_CONF_UNKNOWN = -2,
   TMQ_CONF_INVALID = -1,
@@ -529,6 +531,17 @@ DLL_EXPORT TAOS_RES *tmq_consumer_poll(tmq_t *tmq, int64_t timeout);
 DLL_EXPORT int32_t   tmq_consumer_close(tmq_t *tmq);
 DLL_EXPORT int32_t   tmq_commit_sync(tmq_t *tmq, const TAOS_RES *msg);  // Commit the msg's offset + 1
 DLL_EXPORT void      tmq_commit_async(tmq_t *tmq, const TAOS_RES *msg, tmq_commit_cb *cb, void *param);
+DLL_EXPORT int32_t   tmq_get_commit_cursor(tmq_t *tmq, const TAOS_RES *msg, void **cursor,
+                                          int32_t *cursorLen);
+DLL_EXPORT void      tmq_free_commit_cursor(void *cursor);
+DLL_EXPORT int32_t   tmq_commit_cursor_sync(tmq_t *tmq, const void *cursor, int32_t cursorLen);
+DLL_EXPORT int32_t   tmq_commit_cursor_async(tmq_t *tmq, const void *cursor, int32_t cursorLen,
+                                            tmq_commit_cb *cb, void *param);
+DLL_EXPORT int32_t   tmq_commit_cursors_sync(tmq_t *tmq, const void *const *cursors,
+                                             const int32_t *cursorLens, int32_t cursorCount);
+DLL_EXPORT int32_t   tmq_commit_cursors_async(tmq_t *tmq, const void *const *cursors,
+                                              const int32_t *cursorLens, int32_t cursorCount,
+                                              tmq_commit_cb *cb, void *param);
 DLL_EXPORT int32_t   tmq_commit_offset_sync(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset);
 DLL_EXPORT void      tmq_commit_offset_async(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset,
                                              tmq_commit_cb *cb, void *param);

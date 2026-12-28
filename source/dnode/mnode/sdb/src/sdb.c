@@ -29,6 +29,8 @@ SSdb *sdbInit(SSdbOpt *pOption) {
     mError("failed to init sdb since %s", terrstr());
     return NULL;
   }
+  (void)taosThreadMutexInit(&pSdb->filelock, NULL);
+  (void)taosThreadMutexInit(&pSdb->formatLock, NULL);
 
   char path[PATH_MAX + 100] = {0};
   snprintf(path, sizeof(path), "%s%sdata", pOption->path, TD_DIRSEP);
@@ -67,7 +69,10 @@ SSdb *sdbInit(SSdbOpt *pOption) {
   pSdb->commitConfig = -1;
   pSdb->pMnode = pOption->pMnode;
   pSdb->encrypted = false;
-  (void)taosThreadMutexInit(&pSdb->filelock, NULL);
+  pSdb->requiredFileVersion = SDB_FILE_VERSION_INITIAL;
+  pSdb->writtenFileVersion = SDB_FILE_VERSION_INITIAL;
+  pSdb->readFileVersion = 0;
+  pSdb->readFileTableCount = 0;
   mInfo("sdb init success");
   return pSdb;
 }
@@ -120,6 +125,7 @@ void sdbCleanup(SSdb *pSdb) {
   }
 
   (void)taosThreadMutexDestroy(&pSdb->filelock);
+  (void)taosThreadMutexDestroy(&pSdb->formatLock);
   taosMemoryFree(pSdb);
   mInfo("sdb is cleaned up");
 }
@@ -134,6 +140,7 @@ int32_t sdbSetTable(SSdb *pSdb, SSdbTable table) {
   pSdb->updateFps[sdbType] = table.updateFp;
   pSdb->dropFps[sdbType] = table.dropFp;
   pSdb->deleteFps[sdbType] = table.deleteFp;
+  pSdb->deleteGuardFps[sdbType] = table.deleteGuardFp;
   pSdb->deployFps[sdbType] = table.deployFp;
   pSdb->encodeFps[sdbType] = table.encodeFp;
   pSdb->decodeFps[sdbType] = table.decodeFp;
@@ -142,6 +149,7 @@ int32_t sdbSetTable(SSdb *pSdb, SSdbTable table) {
   pSdb->loadFilterFps[sdbType] = table.loadFilterFp;
   pSdb->validateFps[sdbType] = table.validateFp;
   pSdb->isUpgradedFps[sdbType] = table.isUpgradedFp;
+  pSdb->classifyFileVersionFps[sdbType] = table.classifyFileVersionFp;
 
   int32_t hashType = 0;
   if (keyType == SDB_KEY_INT32) {

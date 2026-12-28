@@ -18,7 +18,11 @@ import time
 
 
 class TestClusterArbitrator:
-    
+    # Enable full sync module debug logs (143) to help diagnose arbitrator/election issues.
+    updatecfgDict = {
+        "sDebugFlag": 143,
+    }
+
     def setup_class(cls):
         cls.db="test"
         cls.stb="meters"

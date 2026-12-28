@@ -218,6 +218,7 @@ typedef struct SFilterComUnit {
   int8_t   func;
   int8_t   rfunc;
   void    *charsetCxt;  // Borrowed process-cached context; never serialized or freed here. NULL uses the process default.
+  void    *regexMatcher;  // Owned SRegexMatcher for a constant MATCH/NMATCH pattern; released by filterFreeInfo.
 } SFilterComUnit;
 
 typedef struct SFilterPCtx {

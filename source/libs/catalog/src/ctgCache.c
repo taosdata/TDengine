@@ -5329,7 +5329,8 @@ static int32_t ctgBuildNewExtSourceHash(SArray* pSources, SHashObj** ppNewHash) 
 // CREATE, the DROP and the new CREATE to commit inside one millisecond, which
 // two separate commitlog transactions make impractical.
 static bool ctgExtSourceSameIdentity(const SGetExtSourceRsp* a, const SGetExtSourceRsp* b) {
-  return a->type == b->type && a->port == b->port && a->meta_version == b->meta_version &&
+  return a->sourceInstanceId == b->sourceInstanceId &&
+         a->type == b->type && a->port == b->port && a->meta_version == b->meta_version &&
          a->create_time == b->create_time && 0 == strcmp(a->host, b->host) &&
          0 == strcmp(a->user, b->user) && 0 == strcmp(a->database, b->database) &&
          0 == strcmp(a->schema_name, b->schema_name);

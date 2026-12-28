@@ -1079,6 +1079,9 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
   SNode*  pNode = NULL;
   int32_t code = 0;
   switch (type) {
+    case QUERY_NODE_CQ_WINDOW_PARAM:
+      code = makeNode(type, sizeof(SCqWindowParamNode), &pNode);
+      break;
     case QUERY_NODE_OUTER_REF:
       code = makeNode(type, sizeof(SOuterRefNode), &pNode);
       break;
@@ -1516,6 +1519,9 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
       break;
     case QUERY_NODE_DROP_TOPIC_STMT:
       code = makeNode(type, sizeof(SDropTopicStmt), &pNode);
+      break;
+    case QUERY_NODE_SEEK_TOPIC_STMT:
+      code = makeNode(type, sizeof(SSeekTopicStmt), &pNode);
       break;
     case QUERY_NODE_DROP_CGROUP_STMT:
       code = makeNode(type, sizeof(SDropCGroupStmt), &pNode);
@@ -2342,6 +2348,7 @@ void nodesDestroyNode(SNode* pNode) {
   }
 
   switch (nodeType(pNode)) {
+    case QUERY_NODE_CQ_WINDOW_PARAM:
     case QUERY_NODE_OUTER_REF:
     case QUERY_NODE_CORRELATION_PARAM:
       destroyExprNode((SExprNode*)pNode);
@@ -3081,12 +3088,27 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_CREATE_MNODE_STMT:        // no pointer field
     case QUERY_NODE_DROP_MNODE_STMT:          // no pointer field
       break;
-    case QUERY_NODE_CREATE_TOPIC_STMT:
-      nodesDestroyNode(((SCreateTopicStmt*)pNode)->pQuery);
-      nodesDestroyNode(((SCreateTopicStmt*)pNode)->pWhere);
+    case QUERY_NODE_CREATE_TOPIC_STMT: {
+      SCreateTopicStmt* pStmt = (SCreateTopicStmt*)pNode;
+      nodesDestroyNode(pStmt->pQuery);
+      nodesDestroyNode(pStmt->pWhere);
+      if (NULL != pStmt->pCqOptions) {
+        nodesDestroyNode(pStmt->pCqOptions->pType);
+        nodesDestroyNode(pStmt->pCqOptions->pStart);
+        nodesDestroyNode(pStmt->pCqOptions->pEnd);
+        nodesDestroyNode(pStmt->pCqOptions->pInterval);
+        nodesDestroyNode(pStmt->pCqOptions->pDelay);
+        taosMemoryFree(pStmt->pCqOptions);
+      }
+      taosMemoryFree(pStmt->pQuerySql);
       break;
+    }
     case QUERY_NODE_DROP_TOPIC_STMT:   // no pointer field
     case QUERY_NODE_DROP_CGROUP_STMT:  // no pointer field
+      break;
+    case QUERY_NODE_SEEK_TOPIC_STMT:
+      nodesDestroyNode(((SSeekTopicStmt*)pNode)->pTime);
+      break;
     case QUERY_NODE_ALTER_LOCAL_STMT:  // no pointer field
     case QUERY_NODE_SET_TIMEZONE_STMT:  // no pointer field
     case QUERY_NODE_SET_FIRST_DAY_OF_WEEK_STMT:  // no pointer field
@@ -5585,7 +5607,8 @@ bool nodesIsExprNode(const SNode* pNode) {
           QUERY_NODE_FUNCTION == type || QUERY_NODE_LOGIC_CONDITION == type || QUERY_NODE_CASE_WHEN == type ||
           QUERY_NODE_REMOTE_VALUE == type || QUERY_NODE_SELECT_STMT == type || QUERY_NODE_SET_OPERATOR == type ||
           QUERY_NODE_REMOTE_VALUE_LIST == type || QUERY_NODE_REMOTE_ROW == type || QUERY_NODE_REMOTE_ZERO_ROWS == type ||
-          QUERY_NODE_OUTER_REF == type || QUERY_NODE_CORRELATION_PARAM == type || QUERY_NODE_CORRELATED_SUBQUERY == type);
+          QUERY_NODE_OUTER_REF == type || QUERY_NODE_CORRELATION_PARAM == type || QUERY_NODE_CORRELATED_SUBQUERY == type ||
+          QUERY_NODE_CQ_WINDOW_PARAM == type);
 }
 
 static bool correlationDataTypeValid(const SDataType* pType) {

@@ -349,6 +349,25 @@ static int32_t startCompanion(bool xnode) {
   return xnodeMgmtStartXnoded(&node);
 }
 
+// Real txnodeMgmt.c path: an out-of-range credential length must be rejected
+// before any lifecycle state or worker resources are touched.
+static void checkXnodedRejectsInvalidCredentialLength(void) {
+  resetObservations("none");
+  SXnode node = {0};
+  node.dnodeId = 1;
+  node.clusterId = 1;
+  node.leaderTerm = 7;
+  int32_t invalidLengths[] = {-1, -100, XNODE_USER_PASS_LEN, XNODE_USER_PASS_LEN + 64};
+  for (size_t index = 0; index < sizeof(invalidLengths) / sizeof(invalidLengths[0]); ++index) {
+    node.upLen = invalidLengths[index];
+    REQUIRE(xnodeMgmtStartXnoded(&node) == TSDB_CODE_INVALID_MSG);
+    REQUIRE(!xnodedGlobal.isStarted);
+    REQUIRE(testLoopInitCalls == 0);
+    REQUIRE(testBarrierInitCalls == 0);
+    REQUIRE(testThreadCreateCalls == 0);
+  }
+}
+
 static void stopCompanion(bool xnode) {
   if (xnode) {
     xnodeMgmtStopXnoded();
@@ -569,6 +588,7 @@ int main(int argc, char **argv) {
   checkErrorMapping();
   testChildPath = argv[3];
   testStarter = uv_thread_self();
+  if (xnode) checkXnodedRejectsInvalidCredentialLength();
   char   temp[PATH_MAX];
   size_t tempSize = sizeof(temp);
   REQUIRE(uv_os_tmpdir(temp, &tempSize) == 0);

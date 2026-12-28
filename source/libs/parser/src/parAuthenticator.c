@@ -27,6 +27,7 @@ typedef struct SAuthCxt {
   bool             macNruGuaranteed;
   bool             macNwdGuaranteed;
   bool             allowExternalQuery;
+  bool             cqQuery;
   const STableNode* pStreamTriggerTable;
 } SAuthCxt;
 
@@ -657,6 +658,10 @@ static EDealRes authSelectImpl(SNode* pNode, void* pContext) {
     return TSDB_CODE_SUCCESS == pAuthCxt->errCode ? DEAL_RES_IGNORE_CHILD : DEAL_RES_ERROR;
   } else if (QUERY_NODE_TEMP_TABLE == nodeType(pNode)) {
     return authSubquery(pAuthCxt, ((STempTableNode*)pNode)->pSubquery);
+  } else if (pAuthCxt->cqQuery &&
+             (QUERY_NODE_SELECT_STMT == nodeType(pNode) || QUERY_NODE_SET_OPERATOR == nodeType(pNode))) {
+    pAuthCxt->errCode = authQuery(pAuthCxt, pNode);
+    return pAuthCxt->errCode == TSDB_CODE_SUCCESS ? DEAL_RES_IGNORE_CHILD : DEAL_RES_ERROR;
   }
   return DEAL_RES_CONTINUE;
 }
@@ -664,6 +669,9 @@ static EDealRes authSelectImpl(SNode* pNode, void* pContext) {
 static int32_t authSelect(SAuthCxt* pCxt, SSelectStmt* pSelect) {
   SSelectAuthCxt cxt = {.pAuthCxt = pCxt, .pSelect = pSelect};
   nodesWalkSelectStmt(pSelect, SQL_CLAUSE_FROM, authSelectImpl, &cxt);
+  if (pCxt->cqQuery && pCxt->errCode == TSDB_CODE_SUCCESS) {
+    nodesWalkExpr(pSelect->pRange, authSelectImpl, &cxt);
+  }
   return pCxt->errCode;
 }
 
@@ -671,6 +679,12 @@ static int32_t authSetOperator(SAuthCxt* pCxt, SSetOperator* pSetOper) {
   int32_t code = TSDB_CODE_SUCCESS;
   for (int32_t i = 0; i < setOperatorChildCount(pSetOper) && TSDB_CODE_SUCCESS == code; ++i) {
     code = authQuery(pCxt, setOperatorChildAt(pSetOper, i));
+  }
+  if (TSDB_CODE_SUCCESS == code && pCxt->cqQuery) {
+    SSelectStmt select = {0};
+    SSelectAuthCxt context = {.pAuthCxt = pCxt, .pSelect = &select};
+    nodesWalkExprs(pSetOper->pOrderByList, authSelectImpl, &context);
+    code = pCxt->errCode;
   }
   return code;
 }
@@ -1645,6 +1659,9 @@ int32_t authenticate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* 
   if (QUERY_NODE_EXPLAIN_STMT == nodeType(pAuthRoot)) {
     pAuthRoot = ((SExplainStmt*)pAuthRoot)->pQuery;
   }
+  bool cqCreate = QUERY_NODE_CREATE_TOPIC_STMT == nodeType(pAuthRoot) &&
+                  NULL != ((SCreateTopicStmt*)pAuthRoot)->pCqOptions;
+  if (cqCreate) pAuthRoot = ((SCreateTopicStmt*)pAuthRoot)->pQuery;
   SAuthCxt cxt = {
       .pParseCxt = pParseCxt,
       .pMetaCache = pMetaCache,
@@ -1653,6 +1670,7 @@ int32_t authenticate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* 
       .macNwdGuaranteed = (pParseCxt->minSecLevel == 0),
       .allowExternalQuery = QUERY_NODE_SELECT_STMT == nodeType(pAuthRoot) ||
                             QUERY_NODE_SET_OPERATOR == nodeType(pAuthRoot),
+      .cqQuery = cqCreate || pParseCxt->cqSourceBinding || NULL != pParseCxt->pCqContext,
   };
 #ifdef TD_ENTERPRISE
   if (pParseCxt->sodInitial) {
@@ -1672,5 +1690,25 @@ int32_t authenticate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* 
     }
   }
 #endif
+  if (cqCreate) {
+    return TSDB_CODE_SUCCESS;
+  }
   return authQuery(&cxt, pQuery->pRoot);
+}
+
+int32_t authenticateCqCreate(SParseContext* pParseCxt, const SCqDefinition* pDefinition, SParseMetaCache* pMetaCache) {
+  SAuthCxt context = {.pParseCxt = pParseCxt, .pMetaCache = pMetaCache,
+                      .macNruGuaranteed = pParseCxt->maxSecLevel >= SECURITY_LEVEL_TOP_SECRET,
+                      .macNwdGuaranteed = pParseCxt->minSecLevel == 0};
+  const char* pDb = "*";
+  if (pDefinition->ownerDb[0] != '\0') {
+    const char* pDot = strchr(pDefinition->ownerDb, '.');
+    if (NULL == pDot || pDot[1] == '\0') return TSDB_CODE_TMQ_CQ_STALE_STATE;
+    pDb = pDot + 1;
+  }
+  int32_t code = authObjPrivileges(&context, pDb, NULL, PRIV_TOPIC_CREATE, PRIV_OBJ_DB);
+  if (code != TSDB_CODE_SUCCESS) {
+    parserError("QID:0x%" PRIx64 " CQ create privilege denied, code:%s", pParseCxt->requestId, tstrerror(code));
+  }
+  return code;
 }

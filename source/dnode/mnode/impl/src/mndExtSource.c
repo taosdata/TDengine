@@ -30,6 +30,7 @@ int32_t mndInitExtSource(SMnode *pMnode) {
   mndSetMsgHandle(pMnode, TDMT_MND_DROP_EXT_SOURCE,    mndProcessDropExtSourceReq);
   mndSetMsgHandle(pMnode, TDMT_MND_REFRESH_EXT_SOURCE, mndProcessRefreshExtSourceReq);
   mndSetMsgHandle(pMnode, TDMT_MND_GET_EXT_SOURCE,     mndProcessGetExtSourceReq);
+  mndSetMsgHandle(pMnode, TDMT_MND_CQ_GET_SOURCE_BINDING, mndProcessCqGetSourceBindingReq);
 
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_EXT_SOURCES, mndRetrieveExtSources);
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_EXT_SOURCES, mndCancelGetNextExtSource);
@@ -44,6 +45,7 @@ int32_t mndInitExtSource(SMnode *pMnode) {
     .insertFp = (SdbInsertFp)mndExtSourceActionInsert,
     .updateFp = (SdbUpdateFp)mndExtSourceActionUpdate,
     .deleteFp = (SdbDeleteFp)mndExtSourceActionDelete,
+    .dropFp = (SdbDropFp)mndExtSourceActionDrop,
   };
   return sdbSetTable(pMnode->pSdb, table);
 #else
@@ -139,6 +141,15 @@ int32_t mndProcessGetExtSourceReq(SRpcMsg *pReq) {
 // ============================================================
 // System table retrieve
 // ============================================================
+
+int32_t mndProcessCqGetSourceBindingReq(SRpcMsg *pReq) {
+#ifndef TD_ENTERPRISE
+  mDebug("CQ source binding is unavailable in this build");
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+#else
+  return mndProcessCqGetSourceBindingReqImpl(pReq);
+#endif
+}
 
 int32_t mndRetrieveExtSources(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
 #ifndef TD_ENTERPRISE

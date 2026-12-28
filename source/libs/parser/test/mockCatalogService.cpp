@@ -63,11 +63,21 @@ class TableBuilder : public ITableBuilder {
     return *this;
   }
 
+  virtual TableBuilder& setVirtualSuperTable(bool hasInheritors) {
+    schema()->virtualStb = true;
+    schema()->hasInheritors = hasInheritors;
+    schema()->suid = schema()->uid;
+    return *this;
+  }
+
   virtual void done() { schema()->tableInfo.rowSize = rowsize_; }
 
   ITableBuilder& setVirtualSuperTable(bool enabled, bool hasInheritors) override {
     schema()->virtualStb = enabled;
     schema()->hasInheritors = hasInheritors;
+    if (enabled && schema()->tableType == TSDB_SUPER_TABLE) {
+      schema()->suid = schema()->uid;
+    }
     return *this;
   }
 
@@ -267,7 +277,7 @@ class MockCatalogServiceImpl {
                                    int32_t numOfTags) {
     builder_ = TableBuilder::createTableBuilder(tableType, numOfColumns, numOfTags);
     meta_[db][tbname] = builder_->table();
-    meta_[db][tbname]->schema->uid = getNextId();
+    meta_[db][tbname]->schema->uid = tableType == TSDB_SYSTEM_TABLE ? 0 : getNextId();
     return *(builder_.get());
   }
 
@@ -414,6 +424,42 @@ class MockCatalogServiceImpl {
     cfg.cacheLast = cacheLast;
     cfg.precision = precision;
     dbCfg_.insert(std::make_pair(db, cfg));
+    dbIds_.emplace(db, getNextId());
+  }
+
+  int32_t catalogGetDBInfo(const char* pDbFName, SDbInfo* pInfo) const {
+    const string name(pDbFName);
+    const string database = name.substr(name.find('.') + 1);
+    if (database == TSDB_INFORMATION_SCHEMA_DB || database == TSDB_PERFORMANCE_SCHEMA_DB) {
+      pInfo->dbId = 0;
+      return TSDB_CODE_SUCCESS;
+    }
+    auto found = dbIds_.find(database);
+    if (found == dbIds_.end()) return TSDB_CODE_SUCCESS;
+    pInfo->dbId = found->second;
+    pInfo->vgVer = 1;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  void denyPrivilege(EPrivType privilege, const string& table) {
+    deniedPrivilege_ = privilege;
+    deniedTable_ = table;
+  }
+
+  void clearDeniedPrivilege() { deniedPrivilege_ = -1; }
+
+  void createView(const string& db, const string& name, const string& sql) {
+    views_[db + "." + name] = std::make_pair(getNextId(), sql);
+  }
+
+  void setAuthCondition(SNode* condition) { authCondition_ = condition; }
+
+  int32_t catalogCheckAuth(const SUserAuthInfo* pAuth, SUserAuthRes* pRes) const {
+    pRes->pass[0] = deniedPrivilege_ < 0 || pAuth->privType != deniedPrivilege_ ||
+                   (!deniedTable_.empty() && deniedTable_ != pAuth->tbName.tname);
+    pRes->pass[1] = pRes->pass[0];
+    if (pAuth->privType == PRIV_TBL_SELECT) pRes->pCond[0] = authCondition_;
+    return TSDB_CODE_SUCCESS;
   }
 
  private:
@@ -702,6 +748,9 @@ class MockCatalogServiceImpl {
       for (int32_t i = 0; i < ndbs; ++i) {
         SMetaRes res = {0};
         res.pRes = taosMemoryCalloc(1, sizeof(SDbInfo));
+        if (res.pRes) {
+          res.code = catalogGetDBInfo((const char*)taosArrayGet(pDbInfoReq, i), (SDbInfo*)res.pRes);
+        }
         if (!res.pRes || (nullptr == taosArrayPush(*pDbInfoData, &res))) {
           MockCatalogService::destoryMetaRes(&res);
           taosArrayDestroyEx(*pDbInfoData, MockCatalogService::destoryMetaRes);
@@ -730,7 +779,7 @@ class MockCatalogServiceImpl {
           *pUserAuthData = nullptr;
           return TSDB_CODE_OUT_OF_MEMORY;
         }
-        ((SUserAuthRes*)res.pRes)->pass[0] = true;
+        catalogCheckAuth((SUserAuthInfo*)taosArrayGet(pUserAuthReq, i), (SUserAuthRes*)res.pRes);
         if (nullptr == taosArrayPush(*pUserAuthData, &res)) {
           MockCatalogService::destoryMetaRes(&res);
           taosArrayDestroyEx(*pUserAuthData, MockCatalogService::destoryMetaRes);
@@ -820,14 +869,33 @@ class MockCatalogServiceImpl {
       if (!*pViewMetaData) {
         return TSDB_CODE_OUT_OF_MEMORY;
       }
-      for (int32_t i = 0; i < nviews; ++i) {
-        SMetaRes res = {0};
-        res.pRes = nullptr;
-        res.code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
-        if (nullptr == taosArrayPush(*pViewMetaData, &res)) {
-          taosArrayDestroyEx(*pViewMetaData, MockCatalogService::destoryMetaRes);
-          *pViewMetaData = nullptr;
-          return TSDB_CODE_OUT_OF_MEMORY;
+      for (int32_t index = 0; index < nviews; ++index) {
+        auto* tables = (STablesReq*)taosArrayGet(pViewMetaReq, index);
+        for (int32_t tableIndex = 0; tableIndex < taosArrayGetSize(tables->pTables); ++tableIndex) {
+          const auto* name = (SName*)taosArrayGet(tables->pTables, tableIndex);
+          SMetaRes res = {};
+          res.code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+          auto found = views_.find(string(name->dbname) + "." + name->tname);
+          if (found != views_.end()) {
+            auto* view = (SViewMeta*)taosMemoryCalloc(1, sizeof(SViewMeta));
+            if (!view) return TSDB_CODE_OUT_OF_MEMORY;
+            view->viewId = found->second.first;
+            view->querySql = taosStrdup(found->second.second.c_str());
+            view->createUser = taosStrdup("view_owner");
+            view->numOfCols = 2;
+            view->pSchema = (SSchema*)taosMemoryCalloc(2, sizeof(SSchema));
+            view->pSchema[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+            view->pSchema[0].bytes = 8;
+            view->pSchema[0].colId = 1;
+            strcpy(view->pSchema[0].name, "ts");
+            view->pSchema[1].type = TSDB_DATA_TYPE_INT;
+            view->pSchema[1].bytes = 4;
+            view->pSchema[1].colId = 2;
+            strcpy(view->pSchema[1].name, "c1");
+            res.pRes = view;
+            res.code = 0;
+          }
+          if (nullptr == taosArrayPush(*pViewMetaData, &res)) return TSDB_CODE_OUT_OF_MEMORY;
         }
       }
     }
@@ -907,6 +975,11 @@ class MockCatalogServiceImpl {
   IndexMetaCache                index_;
   DnodeCache                    dnode_;
   DbCfgCache                    dbCfg_;
+  std::map<string, int64_t>      dbIds_;
+  int32_t                       deniedPrivilege_ = -1;
+  string                        deniedTable_;
+  SNode*                        authCondition_ = nullptr;
+  std::map<string, std::pair<uint64_t, string>> views_;
   bool                          havaCache_;
 
   // Federated-query EXT registries.
@@ -945,6 +1018,7 @@ class MockCatalogServiceImpl {
     tstrncpy(info->schema_name, schemaName.c_str(), TSDB_EXT_SOURCE_SCHEMA_LEN);
     tstrncpy(info->options, options.c_str(), TSDB_EXT_SOURCE_OPTIONS_LEN);
     info->meta_version = 1;
+    info->sourceInstanceId = getNextId();
     info->create_time = 0;
     // Keep parser-test ext capabilities aligned with production defaults.
     TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS == extCapInit(&info->capability));
@@ -1129,6 +1203,26 @@ void MockCatalogService::createDatabase(const string& db, bool rollup, int8_t ca
   impl_->createDatabase(db, rollup, cacheLast, precision);
 }
 
+int32_t MockCatalogService::catalogGetDBInfo(const char* pDbFName, SDbInfo* pInfo) const {
+  return impl_->catalogGetDBInfo(pDbFName, pInfo);
+}
+
+void MockCatalogService::denyPrivilege(EPrivType privilege, const string& table) {
+  impl_->denyPrivilege(privilege, table);
+}
+
+void MockCatalogService::clearDeniedPrivilege() { impl_->clearDeniedPrivilege(); }
+
+void MockCatalogService::createView(const string& db, const string& name, const string& sql) {
+  impl_->createView(db, name, sql);
+}
+
+void MockCatalogService::setAuthCondition(SNode* condition) { impl_->setAuthCondition(condition); }
+
+int32_t MockCatalogService::catalogCheckAuth(const SUserAuthInfo* pAuth, SUserAuthRes* pRes) const {
+  return impl_->catalogCheckAuth(pAuth, pRes);
+}
+
 int32_t MockCatalogService::catalogGetTableMeta(const SName* pTableName, STableMeta** pTableMeta,
                                                 bool onlyCache) const {
   return impl_->catalogGetTableMeta(pTableName, pTableMeta, onlyCache);
@@ -1251,7 +1345,15 @@ void MockCatalogService::destoryMetaData(SMetaData* pData) {
   taosArrayDestroyEx(pData->pTableCfg, destoryMetaRes);
   taosArrayDestroyEx(pData->pTableTag, destoryMetaArrayRes);
   taosArrayDestroyEx(pData->pDnodeList, destoryMetaArrayRes);
-  taosArrayDestroyEx(pData->pView, destoryMetaRes);
+  taosArrayDestroyEx(pData->pView, [](void* value) {
+    auto* view = (SViewMeta*)((SMetaRes*)value)->pRes;
+    if (view) {
+      taosMemoryFree(view->querySql);
+      taosMemoryFree(view->createUser);
+      taosMemoryFree(view->pSchema);
+      taosMemoryFree(view);
+    }
+  });
   taosArrayDestroyEx(pData->pExtSourceInfo, destoryMetaRes);
   taosArrayDestroyEx(pData->pExtTableMetaRsp, destoryExtTableMetaRes);
   taosArrayDestroyEx(pData->pTableTsmas, destoryMetaTableTSMAInfo);

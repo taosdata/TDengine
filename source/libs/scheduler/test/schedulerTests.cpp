@@ -44,6 +44,7 @@
 #include "os.h"
 
 #include "catalog.h"
+#include "qworker.h"
 #include "scheduler.h"
 #include "query.h"
 #include "tmsg.h"
@@ -65,6 +66,8 @@
 
 #include "schInt.h"
 #include "schPhase.h"
+
+extern "C" int32_t schDumpJobFetchRes(SSchJob *pJob, void **pData);
 #include "stub.h"
 #include "tref.h"
 
@@ -84,6 +87,9 @@ extern "C" int32_t schRecordTaskSucceedNode(SSchJob *pJob, SSchTask *pTask);
 extern "C" int32_t schDropTaskExecNode(SSchJob *pJob, SSchTask *pTask, void *handle, int32_t execId);
 extern "C" int32_t schPushTaskToExecList(SSchJob *pJob, SSchTask *pTask);
 extern "C" void schDropJobAllTasks(SSchJob *pJob);
+extern "C" bool    schCqJobMayRetry(SSchJob *pJob);
+extern "C" int32_t schLaunchLocalTask(SSchJob *pJob, SSchTask *pTask);
+extern "C" int32_t schExecLocalFetch(SSchJob *pJob, SSchTask *pTask);
 extern "C" int32_t schSetTaskCandidateAddrs(SSchJob *pJob, SSchTask *pTask);
 extern "C" int32_t schSetAddrsFromNodeList(SSchJob *pJob, SSchTask *pTask);
 extern "C" int32_t schNotifyTaskOnExecNode(SSchJob *pJob, SSchTask *pTask, ETaskNotifyType type);
@@ -3394,6 +3400,13 @@ int32_t dispatchTestSendCode = TSDB_CODE_SUCCESS;
 bool dispatchTestInlineCallback = false;
 int32_t dispatchTestSendCalls = 0;
 int32_t dispatchTestResponseCalls = 0;
+SCqWorkerCapabilityReq  dispatchTestProbeRequest = {};
+SCqWorkerCapabilityRsp  dispatchTestProbeResponse = {};
+int32_t                 dispatchTestProbeCalls = 0;
+SQWMsg                  dispatchTestLocalQueryMsg = {};
+int32_t                 dispatchTestLocalCalls = 0;
+SResFetchReq            dispatchTestLocalCqFetchReq = {};
+int32_t                 dispatchTestLocalCqFetchCalls = 0;
 
 int32_t dispatchTestCbBegin(SSchJob** job, SSchTask** task, uint64_t, int64_t, int32_t, uint64_t) {
   *job = dispatchTestJob;
@@ -3419,6 +3432,69 @@ int32_t dispatchTestSend(void*, SEpSet*, int64_t*, SMsgSendInfo* info, bool, voi
   destroySendMsgInfo(info);
   return dispatchTestSendCode;
 }
+
+int32_t dispatchTestProbe(void*, SEpSet*, SRpcMsg* request, SRpcMsg* response, int8_t*, int32_t) {
+  ++dispatchTestProbeCalls;
+  EXPECT_EQ(TSDB_CODE_SUCCESS,
+            tDeserializeSCqWorkerCapabilityReq(request->pCont, request->contLen,
+                                               &dispatchTestProbeRequest));
+  rpcFreeCont(request->pCont);
+  request->pCont = nullptr;
+
+  SCqWorkerCapabilityRsp capability = dispatchTestProbeResponse;
+  int32_t                 length = tSerializeSCqWorkerCapabilityRsp(nullptr, 0, &capability);
+  EXPECT_GT(length, 0);
+  void* body = rpcMallocCont(length);
+  EXPECT_NE(body, nullptr);
+  if (body != nullptr) {
+    EXPECT_EQ(length, tSerializeSCqWorkerCapabilityRsp(body, length, &capability));
+  }
+  *response = {
+      .msgType = TDMT_SCH_CQ_QUERY_CAPABILITY_RSP,
+      .pCont = body,
+      .contLen = body != nullptr ? length : 0,
+  };
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t dispatchTestLocalCapability(void*, int8_t nodeType, int32_t nodeId, uint64_t requiredCapabilities,
+                                    SCqWorkerCapabilityRsp* response) {
+  EXPECT_EQ(CQ_WORKER_NODE_CLIENT, nodeType);
+  EXPECT_EQ(CLIENT_HANDLE, nodeId);
+  EXPECT_EQ(CQ_CAPABILITY_QUERY_EXECUTION, requiredCapabilities);
+  *response = {
+      .protocolVersion = CQ_PROTOCOL_VERSION,
+      .capabilities = CQ_CAPABILITY_QUERY_EXECUTION,
+      .nodeType = nodeType,
+      .nodeId = nodeId,
+      .startupId = 999,
+  };
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t dispatchTestLocalQuery(void*, uint64_t, uint64_t, uint64_t, uint64_t, int64_t, int32_t, SQWMsg* qwMsg,
+                               SArray*) {
+  ++dispatchTestLocalCalls;
+  dispatchTestLocalQueryMsg = *qwMsg;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t dispatchTestLocalCqFetch(void*, uint64_t, uint64_t, uint64_t, uint64_t, int64_t, int32_t,
+                                 const SResFetchReq* request, void** response, SArray*) {
+  ++dispatchTestLocalCqFetchCalls;
+  dispatchTestLocalCqFetchReq = *request;
+  *response = taosMemoryCalloc(1, sizeof(SRetrieveTableRsp));
+  return *response == nullptr ? terrno : TSDB_CODE_SUCCESS;
+}
+
+int32_t dispatchTestLocalFetchRsp(SSchJob*, SSchTask*, char* msg, int32_t code) {
+  taosMemoryFree(msg);
+  return code;
+}
+
+int32_t dispatchTestTaskSuccess(SSchJob*, SSchTask*) { return TSDB_CODE_SUCCESS; }
+
+SQWMsg dispatchTestLocalQuerySnapshot() { return dispatchTestLocalQueryMsg; }
 }  // namespace
 
 TEST(schedulerTest, stmt_dispatch_tracks_accepted_work) {
@@ -3461,6 +3537,326 @@ TEST(schedulerTest, stmt_dispatch_tracks_accepted_work) {
   }
   dispatchTestJob = nullptr;
   dispatchTestTask = nullptr;
+}
+
+TEST(schedulerTest, cq_query_dispatch_tracks_accepted_work) {
+#ifndef LINUX
+  GTEST_SKIP() << "This scheduler dispatch test uses address stubs and runs only on Linux";
+#endif
+  Stub stub;
+  stub.set(asyncSendMsgToServerExt, dispatchTestSend);
+  stub.set(schProcessOnCbBegin, dispatchTestCbBegin);
+  stub.set(schHandleResponseMsg, dispatchTestResponse);
+  stub.set(schProcessOnCbEnd, dispatchTestCbEnd);
+
+  for (int mode = 0; mode < 3; ++mode) {
+    SSchJob job = {};
+    SSchTask task = {};
+    SSubplan plan = {};
+    plan.msgType = TDMT_SCH_QUERY;
+    task.plan = &plan;
+    dispatchTestJob = &job;
+    dispatchTestTask = &task;
+    dispatchTestSendCode = mode == 0 ? TSDB_CODE_OUT_OF_MEMORY : TSDB_CODE_SUCCESS;
+    dispatchTestInlineCallback = mode == 2;
+    dispatchTestSendCalls = 0;
+    dispatchTestResponseCalls = 0;
+    SSchTrans trans = {};
+    SQueryNodeAddr addr = {};
+    addr.nodeId = MNODE_HANDLE - 1;
+    void* message = taosMemoryCalloc(1, 1);
+    ASSERT_NE(message, nullptr);
+    EXPECT_EQ(schAsyncSendMsg(&job, &task, &trans, &addr, TDMT_SCH_CQ_QUERY, message, 1, false, nullptr),
+              dispatchTestSendCode);
+    EXPECT_EQ(dispatchTestSendCalls, 1) << "mode=" << mode;
+    EXPECT_EQ(dispatchTestResponseCalls, mode == 2 ? 1 : 0) << "mode=" << mode;
+    EXPECT_EQ(atomic_load_8(&job.execDispatched), mode == 0 ? 0 : 1) << "mode=" << mode;
+  }
+
+  dispatchTestJob = nullptr;
+  dispatchTestTask = nullptr;
+}
+
+TEST(schedulerTest, cq_query_and_fetch_responses_match_task_state) {
+  SSchJob job = {};
+  SSchTask task = {};
+
+  task.lastMsgType = TDMT_SCH_CQ_QUERY;
+  atomic_store_8((int8_t*)&task.status, JOB_TASK_STATUS_EXEC);
+  EXPECT_EQ(schValidateRspMsgType(&job, &task, TDMT_SCH_CQ_QUERY_RSP), TSDB_CODE_SUCCESS);
+
+  task.lastMsgType = TDMT_SCH_CQ_FETCH;
+  atomic_store_8((int8_t*)&task.status, JOB_TASK_STATUS_FETCH);
+  EXPECT_EQ(schValidateRspMsgType(&job, &task, TDMT_SCH_CQ_FETCH_RSP), TSDB_CODE_SUCCESS);
+}
+
+TEST(schedulerTest, cq_probe_targets_the_actual_candidate_startup) {
+#ifndef LINUX
+  GTEST_SKIP() << "This scheduler probe test uses address stubs and runs only on Linux";
+#endif
+  Stub stub;
+  stub.set(rpcSendRecvWithTimeout, dispatchTestProbe);
+
+  SSchJob job = {};
+  job.cqMode = CQ_QUERY_MODE_DISPATCH;
+  job.cqVersion = CQ_PROTOCOL_VERSION;
+  job.conn.pTrans = reinterpret_cast<void*>(0x1234);
+  SSchTask task = {};
+  dispatchTestProbeCalls = 0;
+
+  const int32_t nodeIds[] = {MNODE_HANDLE, QNODE_HANDLE, 77};
+  const int8_t nodeTypes[] = {CQ_WORKER_NODE_MNODE, CQ_WORKER_NODE_QNODE, CQ_WORKER_NODE_VNODE};
+  for (int32_t i = 0; i < 3; ++i) {
+    SQueryNodeAddr addr = {};
+    addr.nodeId = nodeIds[i];
+    addr.epSet.numOfEps = 1;
+    dispatchTestProbeResponse = {
+        .protocolVersion = CQ_PROTOCOL_VERSION,
+        .capabilities = CQ_CAPABILITY_QUERY_EXECUTION,
+        .nodeType = nodeTypes[i],
+        .nodeId = nodeIds[i],
+        .startupId = 100 + i,
+    };
+    SCqWorkerCapabilityRsp capability = {};
+    EXPECT_EQ(schProbeCqCapability(&job, &task, &addr, &capability), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(dispatchTestProbeRequest.nodeType, nodeTypes[i]);
+    EXPECT_EQ(dispatchTestProbeRequest.header.vgId, nodeIds[i]);
+    if (nodeTypes[i] == CQ_WORKER_NODE_MNODE) {
+      EXPECT_EQ(dispatchTestProbeRequest.nodeId, 0);
+    } else {
+      EXPECT_EQ(dispatchTestProbeRequest.nodeId, nodeIds[i]);
+    }
+    EXPECT_EQ(capability.startupId, 100 + i);
+    EXPECT_EQ(atomic_load_8(&job.execDispatched), 0);
+  }
+  EXPECT_EQ(dispatchTestProbeCalls, 3);
+
+  SQueryNodeAddr wrongAddr = {};
+  wrongAddr.nodeId = 77;
+  wrongAddr.epSet.numOfEps = 1;
+  dispatchTestProbeResponse = {
+      .protocolVersion = CQ_PROTOCOL_VERSION,
+      .capabilities = CQ_CAPABILITY_QUERY_EXECUTION,
+      .nodeType = CQ_WORKER_NODE_VNODE,
+      .nodeId = 78,
+      .startupId = 200,
+  };
+  SCqWorkerCapabilityRsp wrongCapability = {};
+  EXPECT_EQ(schProbeCqCapability(&job, &task, &wrongAddr, &wrongCapability), TSDB_CODE_TMQ_CQ_STALE_STATE);
+}
+
+TEST(schedulerTest, cq_job_retry_requires_no_accepted_dispatch) {
+  SSchJob job = {};
+  job.cqMode = CQ_QUERY_MODE_DISPATCH;
+  EXPECT_TRUE(schCqJobMayRetry(&job));
+  atomic_store_8(&job.execDispatched, 1);
+  EXPECT_FALSE(schCqJobMayRetry(&job));
+
+  job.cqMode = CQ_QUERY_MODE_NONE;
+  EXPECT_TRUE(schCqJobMayRetry(&job));
+}
+
+TEST(schedulerTest, cq_task_retry_stops_after_dispatch) {
+  SSchJob job = {};
+  SSchTask task = {};
+  job.cqMode = CQ_QUERY_MODE_DISPATCH;
+  task.lastMsgType = TDMT_SCH_CQ_QUERY;
+  task.maxRetryTimes = 10;
+  task.maxExecTimes = 10;
+  bool needRetry = true;
+  EXPECT_EQ(schTaskCheckSetRetry(&job, &task, TSDB_CODE_SCH_TIMEOUT_ERROR, &needRetry),
+            TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(needRetry);
+
+  atomic_store_8(&job.execDispatched, 1);
+  needRetry = true;
+  EXPECT_EQ(schTaskCheckSetRetry(&job, &task, TSDB_CODE_SCH_TIMEOUT_ERROR, &needRetry),
+            TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(needRetry);
+  EXPECT_TRUE(job.noMoreRetry);
+}
+
+TEST(schedulerTest, cq_local_execution_uses_client_capability_and_cq_mode) {
+#ifndef LINUX
+  GTEST_SKIP() << "This scheduler local execution test uses address stubs and runs only on Linux";
+#endif
+  Stub stub;
+  stub.set(qWorkerGetCqCapability, dispatchTestLocalCapability);
+  stub.set(qWorkerProcessLocalQuery, dispatchTestLocalQuery);
+  stub.set(schProcessOnTaskSuccess, dispatchTestTaskSuccess);
+
+  SSchJob job = {};
+  SSchTask task = {};
+  SSubplan plan = {};
+  plan.msgType = TDMT_SCH_QUERY;
+  task.plan = &plan;
+  job.cqMode = CQ_QUERY_MODE_DISPATCH;
+  job.cqVersion = CQ_PROTOCOL_VERSION;
+  job.attr.localExec = true;
+  job.attr.type = JOB_TYPE_QUERY;
+  dispatchTestJob = &job;
+  dispatchTestTask = &task;
+  dispatchTestLocalCalls = 0;
+  void* oldQueryMgmt = schMgmt.queryMgmt;
+  schMgmt.queryMgmt = reinterpret_cast<void*>(1);
+
+  EXPECT_EQ(schLaunchLocalTask(&job, &task), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(dispatchTestLocalCalls, 1);
+  SQWMsg capturedQuery = dispatchTestLocalQuerySnapshot();
+  EXPECT_EQ(capturedQuery.msgType, TDMT_SCH_CQ_QUERY);
+  EXPECT_EQ(capturedQuery.cqMode, CQ_QUERY_MODE_DISPATCH);
+  EXPECT_EQ(capturedQuery.cqVersion, CQ_PROTOCOL_VERSION);
+  EXPECT_EQ(capturedQuery.cqStartupId, 999);
+  EXPECT_EQ(capturedQuery.cqOriginalMsgType, TDMT_SCH_QUERY);
+  EXPECT_EQ(atomic_load_8(&job.execDispatched), 1);
+
+  schMgmt.queryMgmt = oldQueryMgmt;
+  dispatchTestJob = nullptr;
+  dispatchTestTask = nullptr;
+}
+
+TEST(schedulerTest, cq_local_fetch_uses_dedicated_sequence_api) {
+#ifndef LINUX
+  GTEST_SKIP() << "This scheduler local execution test uses address stubs and runs only on Linux";
+#endif
+  Stub stub;
+  stub.set(qWorkerProcessLocalCqFetch, dispatchTestLocalCqFetch);
+  stub.set(schProcessFetchRsp, dispatchTestLocalFetchRsp);
+
+  SSchJob job = {};
+  SSchTask task = {};
+  job.cqMode = CQ_QUERY_MODE_DISPATCH;
+  job.cqVersion = CQ_PROTOCOL_VERSION;
+  job.seriesId = 11;
+  job.queryId = 12;
+  job.refId = 13;
+  task.clientId = 14;
+  task.taskId = 15;
+  task.execId = 16;
+  task.cqStartupId = 17;
+  task.cqFetchSeq = 3;
+  dispatchTestLocalCqFetchCalls = 0;
+  void* oldQueryMgmt = schMgmt.queryMgmt;
+  schMgmt.queryMgmt = reinterpret_cast<void*>(1);
+
+  EXPECT_EQ(TSDB_CODE_SUCCESS, schExecLocalFetch(&job, &task));
+  EXPECT_EQ(1, dispatchTestLocalCqFetchCalls);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.sId, task.seriesId);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.queryId, job.queryId);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.clientId, task.clientId);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.taskId, task.taskId);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.execId, task.execId);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.cqMode, CQ_QUERY_MODE_DISPATCH);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.cqVersion, CQ_PROTOCOL_VERSION);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.cqStartupId, task.cqStartupId);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.cqFetchSeq, task.cqFetchSeq);
+  EXPECT_EQ(dispatchTestLocalCqFetchReq.cqFetchRole, CQ_FETCH_ROLE_ROOT);
+
+  schMgmt.queryMgmt = oldQueryMgmt;
+}
+
+TEST(schedulerTest, cq_fetch_sequence_advances_only_after_response_acceptance) {
+  SSchJob job = {};
+  SSchTask task = {};
+  job.cqMode = CQ_QUERY_MODE_DISPATCH;
+  task.cqFetchSeq = 1;
+
+  SRetrieveTableRsp *first =
+      static_cast<SRetrieveTableRsp *>(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)));
+  ASSERT_NE(nullptr, first);
+  first->completed = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schProcessFetchRsp(&job, &task, (char *)first, TSDB_CODE_SUCCESS, 0, 0));
+  EXPECT_EQ(2u, task.cqFetchSeq);
+
+  taosMemoryFreeClear(job.fetchRes);
+  SRetrieveTableRsp *second =
+      static_cast<SRetrieveTableRsp *>(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)));
+  ASSERT_NE(nullptr, second);
+  second->completed = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, schProcessFetchRsp(&job, &task, (char *)second, TSDB_CODE_SUCCESS, 0, 0));
+  EXPECT_EQ(2u, task.cqFetchSeq);
+  taosMemoryFreeClear(job.fetchRes);
+}
+
+TEST(schedulerTest, cq_remote_fetch_ignores_delayed_duplicate_batch) {
+  SSchJob job = {};
+  SSchTask task = {};
+  job.cqMode = CQ_QUERY_MODE_DISPATCH;
+  task.cqStartupId = 17;
+  task.cqFetchSeq = 1;
+  auto respond = [&](uint64_t seq) {
+    SDataBuf message = {};
+    message.msgType = TDMT_SCH_CQ_FETCH_RSP;
+    message.len = sizeof(SCqFetchRspFrame) + sizeof(SRetrieveTableRsp);
+    message.pData = static_cast<char*>(taosMemoryCalloc(1, message.len));
+    auto* frame = reinterpret_cast<SCqFetchRspFrame*>(message.pData);
+    frame->magic = CQ_FETCH_RSP_FRAME_MAGIC;
+    frame->version = CQ_FETCH_RSP_FRAME_VERSION;
+    frame->role = CQ_FETCH_ROLE_ROOT;
+    frame->startupId = task.cqStartupId;
+    frame->fetchSeq = seq;
+    frame->bodyLen = sizeof(SRetrieveTableRsp);
+    auto* body = reinterpret_cast<SRetrieveTableRsp*>(static_cast<char*>(message.pData) + sizeof(*frame));
+    body->numOfRows = htobe64(1);
+    return schProcessResponseMsg(&job, &task, &message, TSDB_CODE_SUCCESS);
+  };
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, respond(1));
+  ASSERT_EQ(2u, task.cqFetchSeq);
+  taosMemoryFreeClear(job.fetchRes);
+  job.earlyMainTasks = true;
+  task.outputPublished = 1;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, respond(1));
+  EXPECT_EQ(nullptr, job.fetchRes);
+  EXPECT_EQ(1, job.resNumOfRows);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, respond(2));
+  EXPECT_EQ(3u, task.cqFetchSeq);
+  EXPECT_EQ(2, job.resNumOfRows);
+  taosMemoryFreeClear(job.fetchRes);
+}
+
+TEST(schedulerTest, cq_missing_fetch_result_is_context_lost) {
+  SSchJob job = {};
+  void *data = reinterpret_cast<void *>(0x1);
+  job.cqMode = CQ_QUERY_MODE_DISPATCH;
+  EXPECT_EQ(TSDB_CODE_TMQ_CQ_CONTEXT_LOST, ::schDumpJobFetchRes(&job, &data));
+  EXPECT_EQ(nullptr, data);
+}
+
+TEST(schedulerTest, cq_transient_fetch_failure_keeps_job_and_sequence_for_retry) {
+  SSchJob job = {};
+  SSchTask task = {};
+  job.cqMode = CQ_QUERY_MODE_DISPATCH;
+  atomic_store_8(&job.execDispatched, 1);
+  task.cqStartupId = 17;
+  task.cqFetchSeq = 1;
+
+  SDataBuf message = {};
+  message.msgType = TDMT_SCH_CQ_FETCH_RSP;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, schProcessResponseMsg(&job, &task, &message, TSDB_CODE_RPC_TIMEOUT));
+
+  // FS 4.5: a batch level failure is not a context loss. The job, its target and the fetch
+  // sequence survive, so the next poll retries exactly this batch.
+  EXPECT_EQ(1u, task.cqFetchSeq);
+  EXPECT_EQ(0, atomic_load_8(&job.cqFetchInvalidated));
+  EXPECT_EQ(TSDB_CODE_RPC_TIMEOUT, job.cqFetchRetryCode);
+
+  // The caller gets the real error instead of a normal wait or a context lost state.
+  void *data = reinterpret_cast<void *>(0x1);
+  EXPECT_EQ(TSDB_CODE_RPC_TIMEOUT, ::schDumpJobFetchRes(&job, &data));
+  EXPECT_EQ(nullptr, data);
+  EXPECT_EQ(0, job.cqFetchRetryCode);
+  EXPECT_EQ(0, atomic_load_8(&job.cqFetchInvalidated));
+  EXPECT_EQ(1u, task.cqFetchSeq);
+
+  // The batch really is fetchable again: the same sequence is accepted and advances normally.
+  SRetrieveTableRsp *retried =
+      static_cast<SRetrieveTableRsp *>(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)));
+  ASSERT_NE(nullptr, retried);
+  retried->completed = 0;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, schProcessFetchRsp(&job, &task, (char *)retried, TSDB_CODE_SUCCESS, 0, 0));
+  EXPECT_EQ(2u, task.cqFetchSeq);
+  taosMemoryFreeClear(job.fetchRes);
 }
 
 TEST(schPhase, mainPhaseMapping) {
@@ -3676,7 +4072,6 @@ TEST(schPhase, seqlockSnapshotIsConsistent) {
 
 namespace {
 std::vector<int32_t> subqueryLaunches;
-extern "C" void schPostJobRes(SSchJob* job, int32_t op);
 std::vector<int32_t> subqueryDrops;
 std::vector<std::pair<__async_exec_fn_t, void*>> subqueryAsyncWork;
 SSchJob* subqueryParent = nullptr;

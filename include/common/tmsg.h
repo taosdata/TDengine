@@ -23,6 +23,7 @@
 #include "taoserror.h"
 #include "tarray.h"
 #include "tcoding.h"
+#include "tcq.h"
 #include "tcol.h"
 #include "tencode.h"
 #include "thash.h"
@@ -1015,6 +1016,7 @@ typedef enum ENodeType {
   QUERY_NODE_OPEN_VNODE_STMT,
   QUERY_NODE_DESCRIBE_STREAM_STMT,
   QUERY_NODE_RELOAD_STREAM_STMT,
+  QUERY_NODE_SEEK_TOPIC_STMT = 260,
 
   // show statement nodes
   // see 'sysTableShowAdapter', 'SYSTABLE_SHOW_TYPE_OFFSET'
@@ -1250,6 +1252,8 @@ typedef enum ENodeType {
   QUERY_NODE_UNDRAIN_XNODE_STMT,
   // Wire discriminator for binary-safe literal values, not an in-memory node type.
   QUERY_NODE_BINARY_LITERAL_VALUE_WIRE,
+  // CQ uses a distinct node ID after the upstream range.
+  QUERY_NODE_CQ_WINDOW_PARAM,
 } ENodeType;
 
 typedef struct {
@@ -3993,6 +3997,10 @@ typedef struct SDownstreamSourceNode {
   uint64_t       routeVersion;
   SParaRange     sourceRange;
   bool           allowFollowerRead;
+  int8_t         cqMode;
+  int8_t         cqVersion;
+  int8_t         cqFetchRole;
+  int64_t        cqStartupId;
   EBlockHandoffMode blockHandoff;  // how this source's blocks travel from producer to consumer
 } SDownstreamSourceNode;
 
@@ -6390,6 +6398,8 @@ typedef struct SCorrelationExecution {
   char     dbFName[TSDB_DB_FNAME_LEN];
   char     timezoneName[TD_TIMEZONE_LEN];
   char     charsetName[TD_LOCALE_LEN];
+  int8_t   cqMode;
+  int8_t   cqVersion;
 } SCorrelationExecution;
 
 /* Upper bound on the client-declared in-flight fetch depth. The client sizes its prefetch
@@ -6434,6 +6444,11 @@ typedef struct SSubQueryMsg {
   int32_t  fetchWindow;
   // Set only by the scheduler for a pure VNode scan eligible for replica execution.
   bool     allowFollowerRead;
+  // Dedicated CQ query envelope. Normal query messages leave these fields zero.
+  int8_t   cqMode;
+  int8_t   cqVersion;
+  int64_t  cqStartupId;
+  int32_t  cqOriginalMsgType;
   bool hasSubEndpoints;  // Decode-only, including when endpoint allocation is skipped.
 } SSubQueryMsg;
 
@@ -6784,6 +6799,12 @@ typedef struct {
   SStreamContextFrames*          pContextFrames;  // optional owned validated frame copy
   // Set only by the scheduler for a pure VNode scan eligible for replica execution.
   bool                           allowFollowerRead;
+  // Dedicated CQ fetch envelope. Reliability state is attached per fetch role.
+  int8_t                         cqMode;
+  int8_t                         cqVersion;
+  int64_t                        cqStartupId;
+  uint64_t                       cqFetchSeq;
+  int8_t                         cqFetchRole;
   // used for new-stream
 } SResFetchReq;
 
@@ -6794,6 +6815,8 @@ typedef struct {
 #define SRES_FETCH_FOLLOWER_READ_FRAME_VERSION 1
 #define SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC UINT32_C(0x5652434c)
 #define SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC   UINT32_C(0x46525244)
+#define SRES_FETCH_CQ_FRAME_VERSION             1
+#define SRES_FETCH_CQ_FRAME_MAGIC               UINT32_C(0x43514654)
 
 int32_t tSerializeSResFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, bool needStreamRtInfo, bool needStreamGrpInfo);
 int32_t tDeserializeSResFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq);
@@ -6938,6 +6961,7 @@ enum {
   TOPIC_SUB_TYPE__DB = 1,
   TOPIC_SUB_TYPE__TABLE,
   TOPIC_SUB_TYPE__COLUMN,
+  TOPIC_SUB_TYPE__CQ,
 };
 
 #define DEFAULT_MAX_POLL_INTERVAL  300000
@@ -6963,7 +6987,25 @@ void    tFreeSCMCreateTopicReq(SCMCreateTopicReq* pReq);
 
 typedef struct {
   int64_t consumerId;
-} SMqConsumerRecoverMsg, SMqConsumerClearMsg;
+} SMqConsumerRecoverMsg;
+
+typedef struct {
+  int64_t consumerId;
+  int64_t expectedCreateTime;
+  int64_t expectedSubscribeTime;
+  int64_t expectedCqOpHighWater;
+  int64_t expectedCqLatestOpId;
+  int64_t expectedCqLatestRequestSeq;
+  int64_t expectedCqLastPublishedOpId;
+  int64_t expectedCqLastPublishedSeq;
+  int32_t expectedStatus;
+  int32_t expectedEpoch;
+  int32_t expectedHbStatus;
+  int32_t expectedPollStatus;
+  int32_t expectedCurrentTopicCount;
+  uint64_t expectedCurrentTopicsHash;
+  int32_t expectedCqLatestStage;
+} SMqConsumerClearMsg;
 
 typedef struct {
   int64_t consumerId;
@@ -8117,7 +8159,9 @@ static FORCE_INLINE void tqOffsetResetToLog(STqOffsetVal* pOffsetVal, int64_t ve
 int32_t tEncodeSTqOffsetVal(SEncoder* pEncoder, const STqOffsetVal* pOffsetVal);
 int32_t tDecodeSTqOffsetVal(SDecoder* pDecoder, STqOffsetVal* pOffsetVal);
 void    tFormatOffset(char* buf, int32_t maxLen, const STqOffsetVal* pVal);
+bool    tTqOffsetPrimaryKeyTypeValid(int8_t type);
 bool    tOffsetEqual(const STqOffsetVal* pLeft, const STqOffsetVal* pRight);
+int32_t tOffsetCopyEx(STqOffsetVal* pLeft, const STqOffsetVal* pRight);
 void    tOffsetCopy(STqOffsetVal* pLeft, const STqOffsetVal* pRight);
 void    tOffsetDestroy(void* pVal);
 
@@ -8137,6 +8181,27 @@ typedef struct SMqVgOffset {
 
 int32_t tEncodeMqVgOffset(SEncoder* pEncoder, const SMqVgOffset* pOffset);
 int32_t tDecodeMqVgOffset(SDecoder* pDecoder, SMqVgOffset* pOffset);
+
+typedef struct {
+  int32_t      version;
+  int64_t      consumerId;
+  int32_t      vgId;
+  int32_t      epoch;
+  char         group[TSDB_CGROUP_LEN];
+  char         topic[TSDB_TOPIC_FNAME_LEN];
+  char         subKey[TSDB_SUBSCRIBE_KEY_LEN];
+  STqOffsetVal offset;
+} SMqCommitCursorReq;
+
+typedef struct {
+  int8_t reserved;
+} SMqCommitCursorRsp;
+
+int32_t tEncodeSMqCommitCursorReq(SEncoder* pEncoder,
+                                 const SMqCommitCursorReq* pReq);
+int32_t tDecodeSMqCommitCursorReq(SDecoder* pDecoder,
+                                 SMqCommitCursorReq* pReq);
+void    tDeleteSMqCommitCursorReq(SMqCommitCursorReq* pReq);
 
 typedef struct {
   char    name[TSDB_TABLE_FNAME_LEN];
@@ -8695,11 +8760,26 @@ typedef struct {
   SArray* offsetRows;
 } TopicOffsetRows;
 
+#define CQ_HEARTBEAT_VERSION 1
+
+typedef struct {
+  char    topic[TSDB_TOPIC_FNAME_LEN];
+  int64_t instanceId;
+  int64_t ownerEpoch;
+  int64_t consumerId;
+  int32_t precision;
+  int64_t readOffset;
+  int64_t rows;
+  int64_t reportSeq;
+} SCqHbReport;
+
 typedef struct {
   int64_t consumerId;
   int32_t epoch;
   SArray* topics;
   int8_t  pollFlag;
+  int8_t  cqVersion;
+  SArray* cqReports;  // SArray<SCqHbReport>
 } SMqHbReq;
 
 typedef struct {
@@ -8857,6 +8937,8 @@ int32_t tDeserializeSMqAskEpReq(void* buf, int32_t bufLen, SMqAskEpReq* pReq);
 int32_t tSerializeSMqHbReq(void* buf, int32_t bufLen, SMqHbReq* pReq);
 int32_t tDeserializeSMqHbReq(void* buf, int32_t bufLen, SMqHbReq* pReq);
 void    tDestroySMqHbReq(SMqHbReq* pReq);
+void    tDestroyOffsetRows(SArray* pOffsetRows);
+int32_t tCloneOffsetRows(const SArray* pOffsetRows, SArray** ppDst);
 
 int32_t tSerializeSMqHbRsp(void* buf, int32_t bufLen, SMqHbRsp* pRsp);
 int32_t tDeserializeSMqHbRsp(void* buf, int32_t bufLen, SMqHbRsp* pRsp);
@@ -9303,6 +9385,270 @@ int32_t tFreeSMountVnodeReq(SMountVnodeReq* pReq);
 
 #pragma pack(pop)
 
+enum {
+  CQ_CAPABILITY_DEFINITION = 1 << 0,
+  CQ_CAPABILITY_SOURCE_BINDING = 1 << 1,
+  CQ_CAPABILITY_PERSISTENT_CREATE = 1 << 2,
+  CQ_CAPABILITY_RELIABLE_FETCH = 1 << 3,
+  CQ_CAPABILITY_SUBSCRIPTION_OPERATIONS = 1 << 4,
+  CQ_CAPABILITY_POSITION = 1 << 5,
+  CQ_CAPABILITY_QUERY_EXECUTION = 1 << 6,
+  CQ_CAPABILITY_COMMIT = 1 << 7,
+  CQ_CAPABILITY_SEEK = 1 << 8,
+};
+
+typedef enum {
+  CQ_DEFINITION_FOR_SUBSCRIBE = 1,
+  CQ_DEFINITION_FOR_MANAGEMENT,
+} ECqDefinitionPurpose;
+
+typedef struct {
+  int32_t  protocolVersion;
+  uint64_t requiredCapabilities;
+} SCqCapabilityReq;
+
+typedef struct {
+  int32_t  protocolVersion;
+  uint64_t capabilities;
+} SCqCapabilityRsp;
+
+typedef struct {
+  SMsgHead header;
+  int32_t  protocolVersion;
+  uint64_t requiredCapabilities;
+  int8_t   nodeType;
+  int32_t  nodeId;
+} SCqWorkerCapabilityReq;
+
+typedef struct {
+  int32_t  protocolVersion;
+  uint64_t capabilities;
+  int8_t   nodeType;
+  int32_t  nodeId;
+  int64_t  startupId;
+} SCqWorkerCapabilityRsp;
+
+enum {
+  CQ_QUERY_MODE_NONE = 0,
+  CQ_QUERY_MODE_DISPATCH = 1,
+};
+
+enum {
+  CQ_WORKER_NODE_VNODE = 1,
+  CQ_WORKER_NODE_QNODE,
+  CQ_WORKER_NODE_SNODE,
+  CQ_WORKER_NODE_MNODE,
+  CQ_WORKER_NODE_CLIENT,
+};
+
+#define CQ_QUERY_FRAME_MAGIC UINT32_C(0x43515131)
+#define CQ_FETCH_RSP_FRAME_MAGIC UINT32_C(0x43514652)
+#define CQ_FETCH_RSP_FRAME_VERSION 1
+
+enum {
+  CQ_FETCH_ROLE_NONE = 0,
+  CQ_FETCH_ROLE_ROOT = 1,
+  CQ_FETCH_ROLE_EXCHANGE = 2,
+};
+
+typedef struct {
+  uint32_t magic;
+  uint16_t version;
+  uint8_t  role;
+  uint8_t  reserved;
+  int64_t  startupId;
+  uint64_t fetchSeq;
+  uint32_t bodyLen;
+  uint32_t reserved2;
+} SCqFetchRspFrame;
+
+typedef struct {
+  int32_t       protocolVersion;
+  char          topic[TSDB_TOPIC_FNAME_LEN];
+  bool          ifNotExists;
+  SCqDefinition definition;
+  char         *auditSql;
+} SCqCreateReq;
+
+typedef struct {
+  int32_t  protocolVersion;
+  char     topic[TSDB_TOPIC_FNAME_LEN];
+  int8_t   purpose;
+  uint64_t requiredCapabilities;
+} SCqGetDefinitionReq;
+
+typedef struct {
+  int32_t       protocolVersion;
+  int8_t        topicType;
+  int64_t       topicUid;
+  int64_t       instanceId;
+  SCqDefinition definition;
+} SCqGetDefinitionRsp;
+
+typedef struct {
+  int8_t  topicType;
+  char    topic[TSDB_TOPIC_FNAME_LEN];
+  int64_t instanceId;
+  int64_t ownerEpoch;
+} SCqSubscribeTopic;
+
+typedef enum {
+  CQ_SUB_TOPIC_CQ = 0,
+  CQ_SUB_TOPIC_ORDINARY,
+} ECqSubscribeTopicType;
+
+typedef enum {
+  CQ_SUB_OP_PENDING = 1,
+  CQ_SUB_OP_ACTIVE,
+  CQ_SUB_OP_ABORT,
+} ECqSubscribeStage;
+
+typedef struct {
+  int32_t protocolVersion;
+  int64_t consumerId;
+  char    cgroup[TSDB_CGROUP_LEN];
+  int64_t requestSeq;
+  int64_t oldSetVersion;
+  int64_t newSetVersion;
+  int64_t expiresAtMs;
+  int32_t sessionTimeoutMs;
+  int32_t maxPollIntervalMs;
+  SArray *topics;
+} SCqSubscribePrepareReq;
+
+typedef struct {
+  int32_t protocolVersion;
+  int64_t opId;
+  int32_t stage;
+  SArray *topics;
+} SCqSubscribePrepareRsp;
+
+typedef struct {
+  int32_t protocolVersion;
+  int64_t consumerId;
+  int64_t opId;
+  int64_t requestSeq;
+} SCqSubscribeConfirmReq;
+
+typedef struct {
+  int32_t protocolVersion;
+  int64_t consumerId;
+  int64_t opId;
+  int64_t requestSeq;
+  int32_t stage;
+  int64_t lastPublishedOpId;
+  SArray *topics;
+} SCqSubscribeConfirmRsp;
+
+typedef struct {
+  int32_t protocolVersion;
+  int64_t consumerId;
+  int64_t requestSeq;
+  int64_t opId;
+} SCqSubscribeStatusReq;
+
+typedef SCqSubscribeConfirmRsp SCqSubscribeStatusRsp;
+
+typedef SCqSubscribeStatusReq SCqSubscribeAbortReq;
+typedef SCqSubscribeConfirmRsp SCqSubscribeAbortRsp;
+
+typedef enum {
+  CQ_POSITION_FOR_INITIALIZE = 1,
+  CQ_POSITION_FOR_COMMITTED,
+} ECqPositionPurpose;
+
+typedef struct {
+  int32_t protocolVersion;
+  int64_t consumerId;
+  int64_t requestSeq;
+  int64_t initSeq;
+  int64_t instanceId;
+  int64_t ownerEpoch;
+  char    cgroup[TSDB_CGROUP_LEN];
+  char    topic[TSDB_TOPIC_FNAME_LEN];
+  int8_t  purpose;
+} SCqPositionReq;
+
+typedef struct {
+  int32_t protocolVersion;
+  int64_t consumerId;
+  int64_t requestSeq;
+  int64_t initSeq;
+  char    topic[TSDB_TOPIC_FNAME_LEN];
+  int64_t instanceId;
+  char    cgroup[TSDB_CGROUP_LEN];
+  int64_t ownerEpoch;
+  int8_t  purpose;
+  bool    hasSaved;
+  int64_t savedOffset;
+  int32_t precision;
+  int64_t stateVersion;
+} SCqPositionRsp;
+
+typedef struct {
+  int32_t protocolVersion;
+  int64_t consumerId;
+  int64_t requestSeq;
+  int64_t instanceId;
+  int64_t ownerEpoch;
+  int32_t precision;
+  int64_t offset;
+  char    cgroup[TSDB_CGROUP_LEN];
+  char    topic[TSDB_TOPIC_FNAME_LEN];
+} SCqCommitReq;
+
+typedef struct {
+  int32_t protocolVersion;
+  int64_t instanceId;
+  int32_t precision;
+  int64_t offset;
+  char    topic[TSDB_TOPIC_FNAME_LEN];
+} SCqSeekReq;
+
+int32_t tSerializeSCqCapabilityReq(void *buffer, int32_t length, const SCqCapabilityReq *request);
+int32_t tDeserializeSCqCapabilityReq(void *buffer, int32_t length, SCqCapabilityReq *request);
+int32_t tSerializeSCqCapabilityRsp(void *buffer, int32_t length, const SCqCapabilityRsp *response);
+int32_t tDeserializeSCqCapabilityRsp(void *buffer, int32_t length, SCqCapabilityRsp *response);
+int32_t tSerializeSCqWorkerCapabilityReq(void *buffer, int32_t length, const SCqWorkerCapabilityReq *request);
+int32_t tDeserializeSCqWorkerCapabilityReq(void *buffer, int32_t length, SCqWorkerCapabilityReq *request);
+int32_t tSerializeSCqWorkerCapabilityRsp(void *buffer, int32_t length, const SCqWorkerCapabilityRsp *response);
+int32_t tDeserializeSCqWorkerCapabilityRsp(void *buffer, int32_t length, SCqWorkerCapabilityRsp *response);
+int32_t tSerializeSCqCreateReq(void *buffer, int32_t length, const SCqCreateReq *request);
+int32_t tDeserializeSCqCreateReq(void *buffer, int32_t length, SCqCreateReq *request);
+void    tFreeSCqCreateReq(SCqCreateReq *request);
+int32_t tSerializeSCqGetDefinitionReq(void *buffer, int32_t length, const SCqGetDefinitionReq *request);
+int32_t tDeserializeSCqGetDefinitionReq(void *buffer, int32_t length, SCqGetDefinitionReq *request);
+int32_t tSerializeSCqGetDefinitionRsp(void *buffer, int32_t length, const SCqGetDefinitionRsp *response);
+int32_t tDeserializeSCqGetDefinitionRsp(void *buffer, int32_t length, SCqGetDefinitionRsp *response);
+void    tFreeSCqGetDefinitionRsp(SCqGetDefinitionRsp *response);
+int32_t tSerializeSCqSubscribePrepareReq(void *buffer, int32_t length, const SCqSubscribePrepareReq *request);
+int32_t tDeserializeSCqSubscribePrepareReq(void *buffer, int32_t length, SCqSubscribePrepareReq *request);
+void    tFreeSCqSubscribePrepareReq(SCqSubscribePrepareReq *request);
+int32_t tSerializeSCqSubscribePrepareRsp(void *buffer, int32_t length, const SCqSubscribePrepareRsp *response);
+int32_t tDeserializeSCqSubscribePrepareRsp(void *buffer, int32_t length, SCqSubscribePrepareRsp *response);
+void    tFreeSCqSubscribePrepareRsp(SCqSubscribePrepareRsp *response);
+int32_t tSerializeSCqSubscribeConfirmReq(void *buffer, int32_t length, const SCqSubscribeConfirmReq *request);
+int32_t tDeserializeSCqSubscribeConfirmReq(void *buffer, int32_t length, SCqSubscribeConfirmReq *request);
+int32_t tSerializeSCqSubscribeConfirmRsp(void *buffer, int32_t length, const SCqSubscribeConfirmRsp *response);
+int32_t tDeserializeSCqSubscribeConfirmRsp(void *buffer, int32_t length, SCqSubscribeConfirmRsp *response);
+void    tFreeSCqSubscribeConfirmRsp(SCqSubscribeConfirmRsp *response);
+int32_t tSerializeSCqSubscribeStatusReq(void *buffer, int32_t length, const SCqSubscribeStatusReq *request);
+int32_t tDeserializeSCqSubscribeStatusReq(void *buffer, int32_t length, SCqSubscribeStatusReq *request);
+int32_t tSerializeSCqSubscribeStatusRsp(void *buffer, int32_t length, const SCqSubscribeStatusRsp *response);
+int32_t tDeserializeSCqSubscribeStatusRsp(void *buffer, int32_t length, SCqSubscribeStatusRsp *response);
+int32_t tSerializeSCqSubscribeAbortReq(void *buffer, int32_t length, const SCqSubscribeAbortReq *request);
+int32_t tDeserializeSCqSubscribeAbortReq(void *buffer, int32_t length, SCqSubscribeAbortReq *request);
+int32_t tSerializeSCqSubscribeAbortRsp(void *buffer, int32_t length, const SCqSubscribeAbortRsp *response);
+int32_t tDeserializeSCqSubscribeAbortRsp(void *buffer, int32_t length, SCqSubscribeAbortRsp *response);
+int32_t tSerializeSCqPositionReq(void *buffer, int32_t length, const SCqPositionReq *request);
+int32_t tDeserializeSCqPositionReq(void *buffer, int32_t length, SCqPositionReq *request);
+int32_t tSerializeSCqPositionRsp(void *buffer, int32_t length, const SCqPositionRsp *response);
+int32_t tDeserializeSCqPositionRsp(void *buffer, int32_t length, SCqPositionRsp *response);
+int32_t tSerializeSCqCommitReq(void *buffer, int32_t length, const SCqCommitReq *request);
+int32_t tDeserializeSCqCommitReq(void *buffer, int32_t length, SCqCommitReq *request);
+int32_t tSerializeSCqSeekReq(void *buffer, int32_t length, const SCqSeekReq *request);
+int32_t tDeserializeSCqSeekReq(void *buffer, int32_t length, SCqSeekReq *request);
+
 typedef struct {
   char        db[TSDB_DB_FNAME_LEN];
   STimeWindow timeRange;
@@ -9460,11 +9806,27 @@ typedef struct SGetExtSourceRsp {
   char    options[TSDB_EXT_SOURCE_OPTIONS_LEN];
   int64_t meta_version;  // incremented on every ALTER/REFRESH
   int64_t create_time;
+  int64_t sourceInstanceId;
 } SGetExtSourceRsp;
 
 int32_t tSerializeSGetExtSourceRsp(void* buf, int32_t bufLen, SGetExtSourceRsp* pRsp);
 int32_t tDeserializeSGetExtSourceRsp(void* buf, int32_t bufLen, SGetExtSourceRsp* pRsp);
 void    tFreeSGetExtSourceRsp(SGetExtSourceRsp* pRsp);
+
+typedef struct {
+  int32_t protocolVersion;
+  char    sourceName[TSDB_EXT_SOURCE_NAME_LEN];
+} SCqGetSourceBindingReq;
+
+typedef struct {
+  int32_t          protocolVersion;
+  SGetExtSourceRsp source;
+} SCqGetSourceBindingRsp;
+
+int32_t tSerializeSCqGetSourceBindingReq(void *buffer, int32_t length, const SCqGetSourceBindingReq *request);
+int32_t tDeserializeSCqGetSourceBindingReq(void *buffer, int32_t length, SCqGetSourceBindingReq *request);
+int32_t tSerializeSCqGetSourceBindingRsp(void *buffer, int32_t length, const SCqGetSourceBindingRsp *response);
+int32_t tDeserializeSCqGetSourceBindingRsp(void *buffer, int32_t length, SCqGetSourceBindingRsp *response);
 
 // Heartbeat version struct for external sources (used by HEARTBEAT_KEY_EXTSOURCE)
 typedef struct SExtSourceVersion {

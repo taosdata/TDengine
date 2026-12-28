@@ -22,6 +22,8 @@
 #include "clientSession.h"
 #include "clientStmt.h"
 #include "clientStmt2.h"
+#include "clientTmqCqQuery.h"
+#include "clientTmqCqResult.h"
 #include "clientWlr.h"
 #include "functionMgt.h"
 #include "os.h"
@@ -404,6 +406,9 @@ void *taos_get_result_tz(TAOS_RES *res) {
   if (TD_RES_QUERY(res)) {
     SRequestObj *pRequest = (SRequestObj *)res;
     return pRequest->body.resInfo.timezone;
+  } else if (TD_RES_CQ(res)) {
+    SReqResultInfo *info = tscGetCurResInfo(res);
+    return info != NULL ? info->timezone : NULL;
   } else if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     SReqResultInfo *info = tmqGetCurResInfo(res);
     return info->timezone;
@@ -1697,8 +1702,20 @@ int taos_errno(TAOS_RES *res) {
     return terrno;
   }
 
+  if (TD_RES_CQ(res)) {
+    SCqRspObj *cq = (SCqRspObj *)res;
+    if (cq->code != TSDB_CODE_SUCCESS) {
+      return cq->code;
+    }
+    return cq->result != NULL ? taos_errno(cq->result) : cq->code;
+  }
+
   if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     return ((SMqRspObj *)res)->fetchCode;
+  }
+
+  if (!TD_RES_QUERY(res)) {
+    return terrno;
   }
 
   return ((SRequestObj *)res)->code;
@@ -1714,9 +1731,21 @@ const char *taos_errstr(TAOS_RES *res) {
     }
   }
 
+  if (TD_RES_CQ(res)) {
+    SCqRspObj *cq = (SCqRspObj *)res;
+    if (cq->code != TSDB_CODE_SUCCESS) {
+      return cq->errstr[0] != '\0' ? cq->errstr : tstrerror(cq->code);
+    }
+    return cq->result != NULL ? taos_errstr(cq->result) : "success";
+  }
+
   if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     int32_t code = ((SMqRspObj *)res)->fetchCode;
     return code == TSDB_CODE_SUCCESS ? "success" : tstrerror(code);
+  }
+
+  if (!TD_RES_QUERY(res)) {
+    return tstrerror(terrno);
   }
 
   SRequestObj *pRequest = (SRequestObj *)res;
@@ -1766,6 +1795,17 @@ void taos_free_result(TAOS_RES *res) {
     } else {
       wlrApiReturn(&wlrTok, NULL);
     }
+    return;
+  }
+
+  if (TD_RES_CQ(res)) {
+    tmqCqResultDestroy((SCqRspObj *)res);
+    return;
+  }
+
+  if (!TD_RES_QUERY(res) && !TD_RES_TMQ(res) && !TD_RES_TMQ_METADATA(res) && !TD_RES_TMQ_META(res) &&
+      !TD_RES_TMQ_BATCH_META(res) && !TD_RES_TMQ_RAW(res)) {
+    tscError("taos_free_result received unknown result type:%d", *(int8_t *)res);
     return;
   }
 
@@ -1824,6 +1864,9 @@ int taos_field_count(TAOS_RES *res) {
   }
 
   SReqResultInfo *pResInfo = tscGetCurResInfo(res);
+  if (pResInfo == NULL) {
+    return 0;
+  }
   return pResInfo->numOfCols;
 }
 
@@ -1835,6 +1878,9 @@ TAOS_FIELD *taos_fetch_fields(TAOS_RES *res) {
   }
 
   SReqResultInfo *pResInfo = tscGetCurResInfo(res);
+  if (pResInfo == NULL) {
+    return NULL;
+  }
   return pResInfo->userFields;
 }
 
@@ -1933,6 +1979,9 @@ TAOS_FIELD_E *taos_fetch_fields_e(TAOS_RES *res) {
     return NULL;
   }
   SReqResultInfo *pResInfo = tscGetCurResInfo(res);
+  if (pResInfo == NULL) {
+    return NULL;
+  }
   return pResInfo->fields;
 }
 
@@ -1963,6 +2012,29 @@ TAOS_ROW taos_fetch_row_impl(TAOS_RES *res) {
     }
 
     return doAsyncFetchRows(pRequest, true, true);
+  } else if (TD_RES_CQ(res)) {
+    if (tmqCqResultStopped(res)) {
+      terrno = TSDB_CODE_TSC_QUERY_KILLED;
+      return NULL;
+    }
+    SCqRspObj *cq = (SCqRspObj *)res;
+    if (cq->ownsResInfo) {
+      if (cq->resInfo.current >= cq->resInfo.numOfRows) {
+        terrno = TSDB_CODE_SUCCESS;
+        return NULL;
+      }
+      doSetOneRowPtr(&cq->resInfo);
+      TAOS_ROW row = cq->resInfo.row;
+      cq->resInfo.current++;
+      terrno = TSDB_CODE_SUCCESS;
+      return row;
+    }
+    TAOS_RES *delegate = tmqCqResultDelegate(res);
+    if (delegate == NULL) {
+      terrno = TSDB_CODE_TMQ_CQ_CONTEXT_LOST;
+      return NULL;
+    }
+    return taos_fetch_row_impl(delegate);
   } else if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     SMqRspObj      *msg = ((SMqRspObj *)res);
     SReqResultInfo *pResultInfo = tmqGetCurResInfo(res);
@@ -2134,6 +2206,9 @@ int *taos_fetch_lengths(TAOS_RES *res) {
   }
 
   SReqResultInfo *pResInfo = tscGetCurResInfo(res);
+  if (pResInfo == NULL) {
+    return NULL;
+  }
   return pResInfo->length;
 }
 
@@ -2148,6 +2223,10 @@ TAOS_ROW *taos_result_block(TAOS_RES *res) {
   }
 
   SReqResultInfo *pResInfo = tscGetCurResInfo(res);
+  if (pResInfo == NULL) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
   return &pResInfo->row;
 }
 
@@ -2211,6 +2290,19 @@ int taos_affected_rows(TAOS_RES *res) {
     return 0;
   }
 
+  if (TD_RES_CQ(res)) {
+    SCqRspObj *cq = (SCqRspObj *)res;
+    if (cq->ownsResInfo) {
+      return (int)cq->resInfo.numOfRows;
+    }
+    TAOS_RES *delegate = tmqCqResultDelegate(res);
+    return delegate != NULL ? taos_affected_rows(delegate) : 0;
+  }
+
+  if (!TD_RES_QUERY(res)) {
+    return 0;
+  }
+
   SRequestObj    *pRequest = (SRequestObj *)res;
   SReqResultInfo *pResInfo = &pRequest->body.resInfo;
   return (int)pResInfo->numOfRows;
@@ -2220,6 +2312,19 @@ int taos_affected_rows(TAOS_RES *res) {
 int64_t taos_affected_rows64(TAOS_RES *res) {
   if (res == NULL || TD_RES_TMQ_RAW(res) || TD_RES_TMQ(res) || TD_RES_TMQ_META(res) || TD_RES_TMQ_METADATA(res) ||
       TD_RES_TMQ_BATCH_META(res)) {
+    return 0;
+  }
+
+  if (TD_RES_CQ(res)) {
+    SCqRspObj *cq = (SCqRspObj *)res;
+    if (cq->ownsResInfo) {
+      return (int64_t)cq->resInfo.numOfRows;
+    }
+    TAOS_RES *delegate = tmqCqResultDelegate(res);
+    return delegate != NULL ? taos_affected_rows64(delegate) : 0;
+  }
+
+  if (!TD_RES_QUERY(res)) {
     return 0;
   }
 
@@ -2236,6 +2341,9 @@ int taos_result_precision(TAOS_RES *res) {
   if (TD_RES_QUERY(res)) {
     SRequestObj *pRequest = (SRequestObj *)res;
     return pRequest->body.resInfo.precision;
+  } else if (TD_RES_CQ(res)) {
+    SReqResultInfo *info = tscGetCurResInfo(res);
+    return info != NULL ? info->precision : TSDB_TIME_PRECISION_MILLI;
   } else if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     SReqResultInfo *info = tmqGetCurResInfo(res);
     return info->precision;
@@ -2304,8 +2412,24 @@ static int taos_select_db_impl(TAOS *taos, const char *db) {
 }
 
 void taos_stop_query(TAOS_RES *res) {
+  if (res != NULL && TD_RES_CQ(res)) {
+    SCqRspObj *cq = (SCqRspObj *)res;
+    if (cq->stopped == 0) {
+      cq->stopped = 1;
+      if (cq->result != NULL) {
+        taos_stop_query(cq->result);
+      }
+    }
+    return;
+  }
+
   if (res == NULL || TD_RES_TMQ_RAW(res) || TD_RES_TMQ(res) || TD_RES_TMQ_META(res) || TD_RES_TMQ_METADATA(res) ||
       TD_RES_TMQ_BATCH_META(res)) {
+    return;
+  }
+
+  if (!TD_RES_QUERY(res)) {
+    tscError("taos_stop_query received unknown result type:%d", *(int8_t *)res);
     return;
   }
 
@@ -2335,6 +2459,9 @@ bool taos_is_null(TAOS_RES *res, int32_t row, int32_t col) {
     return true;
   }
   SReqResultInfo *pResultInfo = tscGetCurResInfo(res);
+  if (pResultInfo == NULL) {
+    return true;
+  }
   if (col >= pResultInfo->numOfCols || col < 0 || row >= pResultInfo->numOfRows || row < 0) {
     return true;
   }
@@ -2470,6 +2597,31 @@ static int taos_fetch_block_s_impl(TAOS_RES *res, int *numOfRows, TAOS_ROW *rows
     (*rows) = pResultInfo->row;
     (*numOfRows) = pResultInfo->numOfRows;
     return pRequest->code;
+  } else if (TD_RES_CQ(res)) {
+    if (tmqCqResultStopped(res)) {
+      return terrno = TSDB_CODE_TSC_QUERY_KILLED;
+    }
+    SCqRspObj *cq = (SCqRspObj *)res;
+    if (cq->ownsResInfo) {
+      if (cq->resInfo.current >= cq->resInfo.numOfRows) {
+        (*rows) = NULL;
+        (*numOfRows) = 0;
+        terrno = TSDB_CODE_SUCCESS;
+        return TSDB_CODE_SUCCESS;
+      }
+      (*rows) = cq->resInfo.row;
+      (*numOfRows) = (int)cq->resInfo.numOfRows;
+      cq->resInfo.current = cq->resInfo.numOfRows;
+      terrno = TSDB_CODE_SUCCESS;
+      return TSDB_CODE_SUCCESS;
+    }
+    TAOS_RES *delegate = tmqCqResultDelegate(res);
+    if (delegate == NULL) {
+      return terrno = TSDB_CODE_TMQ_CQ_CONTEXT_LOST;
+    }
+    int32_t code = taos_fetch_block_s_impl(delegate, numOfRows, rows);
+    terrno = code;
+    return code;
   } else if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     SReqResultInfo *pResultInfo = NULL;
     int32_t         code = tmqGetNextResInfo(res, true, &pResultInfo);
@@ -2514,6 +2666,33 @@ static int taos_fetch_raw_block_impl(TAOS_RES *res, int *numOfRows, void **pData
     return 0;
   }
 
+  if (TD_RES_CQ(res)) {
+    if (tmqCqResultStopped(res)) {
+      return terrno = TSDB_CODE_TSC_QUERY_KILLED;
+    }
+    SCqRspObj *cq = (SCqRspObj *)res;
+    if (cq->ownsResInfo) {
+      if (cq->resInfo.current >= cq->resInfo.numOfRows) {
+        (*numOfRows) = 0;
+        (*pData) = NULL;
+        terrno = TSDB_CODE_SUCCESS;
+        return TSDB_CODE_SUCCESS;
+      }
+      (*numOfRows) = (int)cq->resInfo.numOfRows;
+      (*pData) = (void *)cq->resInfo.pData;
+      cq->resInfo.current = cq->resInfo.numOfRows;
+      terrno = TSDB_CODE_SUCCESS;
+      return TSDB_CODE_SUCCESS;
+    }
+    TAOS_RES *delegate = tmqCqResultDelegate(res);
+    if (delegate == NULL) {
+      return terrno = TSDB_CODE_TMQ_CQ_CONTEXT_LOST;
+    }
+    int32_t code = taos_fetch_raw_block_impl(delegate, numOfRows, pData);
+    terrno = code;
+    return code;
+  }
+
   if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     SReqResultInfo *pResultInfo = NULL;
     int32_t         code = tmqGetNextResInfo(res, false, &pResultInfo);
@@ -2526,6 +2705,11 @@ static int taos_fetch_raw_block_impl(TAOS_RES *res, int *numOfRows, void **pData
     (*numOfRows) = pResultInfo->numOfRows;
     (*pData) = (void *)pResultInfo->pData;
     return 0;
+  }
+
+  if (!TD_RES_QUERY(res)) {
+    tscError("taos_fetch_raw_block invalid res type:%d", *(int8_t *)res);
+    return TSDB_CODE_TMQ_INVALID_DATA;
   }
 
   SRequestObj *pRequest = (SRequestObj *)res;
@@ -2558,6 +2742,9 @@ int *taos_get_column_data_offset(TAOS_RES *res, int columnIndex) {
   }
 
   SReqResultInfo *pResInfo = tscGetCurResInfo(res);
+  if (pResInfo == NULL || pResInfo->userFields == NULL || pResInfo->pCol == NULL) {
+    return NULL;
+  }
   TAOS_FIELD     *pField = &pResInfo->userFields[columnIndex];
   if (!IS_VAR_DATA_TYPE(pField->type)) {
     return NULL;
@@ -2578,6 +2765,9 @@ int taos_is_null_by_column(TAOS_RES *res, int columnIndex, bool result[], int *r
   }
 
   SReqResultInfo *pResInfo = tscGetCurResInfo(res);
+  if (pResInfo == NULL || pResInfo->userFields == NULL || pResInfo->pCol == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   TAOS_FIELD     *pField = &pResInfo->userFields[columnIndex];
   SResultColumn  *pCol = &pResInfo->pCol[columnIndex];
 
@@ -2804,6 +2994,10 @@ static void doAsyncQueryFromAnalyse(SMetaData *pResultMeta, void *param, int32_t
 
   if (TSDB_CODE_SUCCESS == code) {
     code = qAnalyseSqlSemantic(pWrapper->pParseCtx, pWrapper->pCatalogReq, pResultMeta, pQuery);
+  }
+  if (TSDB_CODE_SUCCESS == code && pQuery != NULL && pQuery->pRoot != NULL &&
+      nodeType(pQuery->pRoot) == QUERY_NODE_SEEK_TOPIC_STMT) {
+    code = buildCqSeekTopicCmd(pQuery, pWrapper->pParseCtx);
   }
 
   stashFirstExtSourceNameFromCatalogReq(pRequest, pWrapper->pCatalogReq);
@@ -3148,7 +3342,9 @@ int32_t createParseContext(const SRequestObj *pRequest, SParseContext **pCxt, SS
                            .acctId = pTscObj->acctId,
                            .db = pRequest->pDb,
                            .topicQuery = false,
+                           .cqSourceBinding = pRequest->cqSourceBinding,
                            .pSql = pRequest->sqlstr,
+                           .pOriginalSql = pRequest->pOriginalSql,
                            .sqlLen = pRequest->sqlLen,
                            .pMsg = pRequest->msgBuf,
                            .msgLen = ERROR_MSG_BUF_DEFAULT_SIZE,
@@ -3187,6 +3383,14 @@ int32_t createParseContext(const SRequestObj *pRequest, SParseContext **pCxt, SS
   (*pCxt)->maxSecLevel = pTscObj->maxSecLevel;
   (*pCxt)->macMode = pTscObj->pAppInfo->serverCfg.macActive;
 
+  if (pRequest->cqExec != NULL) {
+    int32_t cqCode = tmqCqApplyParseContext(pRequest->cqExec, *pCxt);
+    if (cqCode != TSDB_CODE_SUCCESS) {
+      taosMemoryFreeClear(*pCxt);
+      return cqCode;
+    }
+  }
+
   // Inject active external source context so 1-seg table refs can be resolved after USE ext_source
   (void)taosThreadMutexLock(&((STscObj *)pTscObj)->mutex);
   // Snapshot the txn identity and the remaining budget under the same lock that the BEGIN
@@ -3208,9 +3412,11 @@ int32_t createParseContext(const SRequestObj *pRequest, SParseContext **pCxt, SS
   }
   (*pCxt)->pTxnTableMeta = pTscObj->pTxnTableMeta;
   (*pCxt)->pTxnSuidMap = pTscObj->pTxnSuidMap;
-  tstrncpy((*pCxt)->currentExtSource, pTscObj->extSource, sizeof((*pCxt)->currentExtSource));
-  tstrncpy((*pCxt)->currentExtNs1,    pTscObj->extNs1,    sizeof((*pCxt)->currentExtNs1));
-  tstrncpy((*pCxt)->currentExtNs2,    pTscObj->extNs2,    sizeof((*pCxt)->currentExtNs2));
+  if (pRequest->cqExec == NULL) {
+    tstrncpy((*pCxt)->currentExtSource, pTscObj->extSource, sizeof((*pCxt)->currentExtSource));
+    tstrncpy((*pCxt)->currentExtNs1, pTscObj->extNs1, sizeof((*pCxt)->currentExtNs1));
+    tstrncpy((*pCxt)->currentExtNs2, pTscObj->extNs2, sizeof((*pCxt)->currentExtNs2));
+  }
   (void)taosThreadMutexUnlock(&((STscObj *)pTscObj)->mutex);
   return txnHashCode;
 }
@@ -3324,7 +3530,8 @@ static void doAsyncExec(SRequestObj *pRequest, int32_t code) {
     qDestroyQuery(pRequest->pQuery);
     pRequest->pQuery = NULL;
 
-    if (NEED_CLIENT_HANDLE_ERROR(code) && pRequest->stmtBindVersion == 0) {
+    if (NEED_CLIENT_HANDLE_ERROR(code) && pRequest->stmtBindVersion == 0 &&
+        clientCqQueryMayRestart(pRequest)) {
       EClientMetaRefreshScope retryScope = clientGetMetaRefreshScope(code);
       tscDebug("req:0x%" PRIx64 ", client retry to handle the error, code:%d - %s, tryCount:%d, QID:0x%" PRIx64,
                pRequest->self, code, tstrerror(code), pRequest->retry, pRequest->requestId);
@@ -3399,6 +3606,11 @@ void taosAsyncExecLiteral(TAOS_STMT2 *stmt) {
   doAsyncExec(pStmt->exec.pRequest, pStmt->ctx.code);
 }
 
+bool clientCqQueryMayRestart(const SRequestObj* pRequest) {
+  return pRequest != NULL &&
+         (pRequest->cqExec == NULL || !pRequest->execDispatched);
+}
+
 void restartAsyncQuery(SRequestObj *pRequest, int32_t code) {
   tscInfo("restart request:%s p:%p", pRequest->sqlstr, pRequest);
   SRequestObj *pUserReq = pRequest;
@@ -3415,6 +3627,17 @@ void restartAsyncQuery(SRequestObj *pRequest, int32_t code) {
     }
   }
   bool hasSubRequest = pUserReq != pRequest || pRequest->relation.prevRefId != 0;
+  if (!clientCqQueryMayRestart(pUserReq)) {
+    tscInfo("CQ query restart rejected after dispatch, req:%s p:%p", pUserReq->sqlstr, pUserReq);
+    pUserReq->code = code;
+    if (hasSubRequest) {
+      (void)removeFromMostPrevReq(pRequest);
+    } else {
+      (void)releaseRequest(pUserReq->self);
+    }
+    returnToUser(pUserReq);
+    return;
+  }
   if (pUserReq) {
     destroyCtxInRequest(pUserReq);
     // Ext pushdown lifecycle has its own bounded attempt counter; reset generic
@@ -3509,6 +3732,21 @@ static void invokeSynchronousFetchCallback(__taos_async_fn_t fp, void *param, TA
   wlrCallbackScopeEnd(&scope);
 }
 
+// The async fetch callback receives the number of readable rows, not an error code. A CQ result owns a
+// local batch, so report its rows on the first call and zero once the batch was handed over, matching the
+// local-result convention in taosAsyncFetchImpl.
+static int32_t cqAsyncFetchRowCount(TAOS_RES *res) {
+  SReqResultInfo *info = tscGetCurResInfo(res);
+  if (info == NULL) return 0;
+  if (info->localResultFetched) {
+    info->numOfRows = 0;
+    info->current = 0;
+    return 0;
+  }
+  info->localResultFetched = true;
+  return (int32_t)info->numOfRows;
+}
+
 void taos_fetch_rows_a(TAOS_RES *res, __taos_async_fn_t fp, void *param) {
   uint64_t wlrResId = (res != NULL && TD_RES_QUERY(res)) ? ((SRequestObj *)res)->wlrResultId : 0;
   SWorkloadCallToken wlrTok = {0};
@@ -3532,6 +3770,10 @@ static int32_t taos_fetch_rows_a_impl(TAOS_RES *res, __taos_async_fn_t fp, void 
       wlrAsyncDone((SWorkloadCallToken *)wlrToken, &done);
     }
     return TSDB_CODE_INVALID_PARA;
+  }
+  if (TD_RES_CQ(res)) {
+    invokeSynchronousFetchCallback(fp, param, res, cqAsyncFetchRowCount(res), wlrToken->callId);
+    return TSDB_CODE_SUCCESS;
   }
   if (!TD_RES_QUERY(res)) {
     tscError("taos_fetch_rows_a res is NULL");
@@ -3626,6 +3868,10 @@ static int32_t taos_fetch_raw_block_a_impl(TAOS_RES *res, __taos_async_fn_t fp, 
     }
     return TSDB_CODE_INVALID_PARA;
   }
+  if (TD_RES_CQ(res)) {
+    invokeSynchronousFetchCallback(fp, param, res, cqAsyncFetchRowCount(res), wlrToken->callId);
+    return TSDB_CODE_SUCCESS;
+  }
   if (!TD_RES_QUERY(res)) {
     tscError("taos_fetch_raw_block_a res is NULL");
     if (wlrToken->recorded) {
@@ -3651,6 +3897,14 @@ const void *taos_get_raw_block(TAOS_RES *res) {
   if (res == NULL) {
     tscError("taos_get_raw_block invalid paras");
     return NULL;
+  }
+  if (TD_RES_CQ(res)) {
+    SCqRspObj *cq = (SCqRspObj *)res;
+    if (cq->ownsResInfo) {
+      return cq->resInfo.pData;
+    }
+    TAOS_RES *delegate = tmqCqResultDelegate(res);
+    return delegate != NULL ? taos_get_raw_block(delegate) : NULL;
   }
   if (!TD_RES_QUERY(res)) {
     tscError("taos_get_raw_block res is NULL");

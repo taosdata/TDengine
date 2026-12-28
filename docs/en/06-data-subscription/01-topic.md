@@ -9,7 +9,7 @@ Starting from TDengine `v3.0.0.0`, the message queue has been significantly opti
 
 ## Topic Types
 
-TDengine TSDB supports three types of topics created with SQL. The following sections describe each type. The maximum number of topics in a TDengine instance is controlled by `tmqMaxTopicNum` (default 20). See [taosd configuration parameters](../12-operations-and-tooling/03-components/01-taosd.md).
+TDengine TSDB supports four types of topics created with SQL: query topics, supertable topics, database topics, and continuous query topics. The maximum number of topics in a TDengine instance is controlled by `tmqMaxTopicNum` (default 20). See [taosd configuration parameters](../12-operations-and-tooling/03-components/01-taosd.md).
 
 ### Query Topics
 
@@ -27,6 +27,8 @@ This SQL subscribes to data with a `SELECT` statement (for example `SELECT *`, o
 4. Query subscription on virtual tables is not supported.
 5. Supertables, subtables, and normal tables in the subquery can be deleted. After deletion, subscribed data is empty. If a table with the same name is recreated, subscribed data remains empty because the table ID has changed. To subscribe to the new table, reload the topic with `RELOAD TOPIC`.
 
+**Note:** The limitations above apply to ordinary query topics. Continuous query topics support aggregation, sorting, `LIMIT`, subqueries, and virtual tables. See [Continuous Query Subscription](./04-continuous-query.md).
+
 For example, to subscribe to all smart-meter rows where voltage is greater than 200 and return only the timestamp, current, and voltage (not phase), create topic `power_topic` as follows:
 
 ```sql
@@ -39,6 +41,29 @@ CREATE TOPIC power_topic
     FROM power.meters
     WHERE voltage > 200;
 ```
+
+### Continuous Query Topics
+
+A continuous query (CQ) topic repeatedly executes a query over time windows. It supports normal tables, supertables, virtual tables, and queries or subqueries supported by the query engine. Creation must use `OPTIONS` to specify `type('cq')`, `start`, `interval`, and `delay`; `end` is optional:
+
+```sql
+CREATE TOPIC IF NOT EXISTS cq_meter_detail
+  OPTIONS (
+    type('cq'),
+    start(1640966400000),
+    interval(10s),
+    delay(2)
+  )
+  AS
+    SELECT
+      ts,
+      current,
+      voltage
+    FROM power.meters
+    WHERE ts >= _cqstart AND ts < _cqend;
+```
+
+`_cqstart` and `_cqend` are the current window bounds; using the left-closed, right-open condition is recommended, and CQ does not rewrite the query SQL. `delay` is a required non-negative integer number of seconds with no default. CQ does not read the subscription WAL, and consumption positions use query-level precision timestamps. For option validation, window calculations, commit and recovery, completion signals, and SHOW display rules, see [Continuous Query Subscription](./04-continuous-query.md).
 
 ### Supertable Topics
 
@@ -99,6 +124,16 @@ RELOAD TOPIC [IF EXISTS] topic_name AS subquery;
 1. Supported from `v3.4.0.0`, for query topics only. It reloads the topic definition—mainly when changing columns or tags in a query topic, or when `SELECT *` subscriptions do not pick up added/removed columns or tags.
 2. When you need to change the subscribed table schema, stop consumption first, change the schema, run `RELOAD TOPIC`, then resume subscription.
 
+## Set a Topic Consumption Position (SEEK TOPIC)
+
+```sql
+SEEK TOPIC topic_name OFFSET time;
+```
+
+This statement applies only to continuous query topics. It persists the recovery position for all valid consumer groups that already exist for the topic through mnode. `time` accepts a millisecond integer greater than 0 or a string timestamp, converted to the topic’s query-level precision. `SEEK TOPIC` does not change the topic’s `start`, `end`, `interval`, `delay`, or query definition. The statement has no consumer group parameter and targets all effective consumer groups of the current topic instance; it returns an error when no consumer group exists. It changes only the saved position and does not notify existing consumers to switch their local read position immediately.
+
+Before changing the position, stop all affected consumers and wait for commits to drain, run `SEEK TOPIC`, and then recreate or resubscribe the consumer so that it re-initializes the saved position from mnode. For the full scope, parameter ranges, atomicity, and operational steps, see [Continuous Query Subscription](./04-continuous-query.md).
+
 ## Consumers
 
 ### Create a Consumer
@@ -111,7 +146,7 @@ Consumers are usually created through TDengine TSDB client drivers or connector 
 SHOW CONSUMERS;
 ```
 
-Displays information about all consumers in the current database, including status and creation time. For the full field list, see the performance table [`PERF_CONSUMERS`](../05-tdengine-sql/09-system-info/02-perf.md#perf_consumers).
+Displays information about all consumers in the current database, including status and creation time. Consumers subscribed to continuous query topics are also included; a single consumer’s effective subscription set cannot mix continuous query topics and ordinary topics. For the full field list, see the performance table [`PERF_CONSUMERS`](../05-tdengine-sql/09-system-info/02-perf.md#perf_consumers).
 
 ### Delete a Consumer Group
 
@@ -129,7 +164,7 @@ DROP CONSUMER GROUP [IF EXISTS] [FORCE] cgroup_name ON topic_name;
 SHOW SUBSCRIPTIONS;
 ```
 
-Displays consumption of a topic across vgroups, useful for monitoring progress. For the full field list, see the metadata table [`INS_SUBSCRIPTIONS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_subscriptions).
+Displays consumption of a topic across vgroups, useful for monitoring progress. A continuous query topic has a single logical partition with `vgroup_id = 0`, and its `offset` is displayed as `cq:<timestamp>(<ms|us|ns>)`. See [Continuous Query Subscription](./04-continuous-query.md). For the full field list, see the metadata table [`INS_SUBSCRIPTIONS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_subscriptions).
 
 ### Subscribe to Data
 

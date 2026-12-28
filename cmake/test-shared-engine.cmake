@@ -116,6 +116,10 @@ set(TD_TEST_SHARED_ENGINE_WHOLE "${TD_TEST_SHARED_ENGINE_LIBS}")
 list(REMOVE_ITEM TD_TEST_SHARED_ENGINE_WHOLE common taosk)
 
 set(TD_TEST_SHARED_ENGINE_SKIP
+    # Uses -Wl,--wrap=taosThreadMutexDestroy; --wrap cannot rewrite the calls
+    # that already live inside libtaosd_shared.so, so it must keep the static
+    # linkage and run with the engine linked into the test binary.
+    tsdbCacheCloseTest
     # cppstub, but the stubbed function is called from inside the engine: the
     # patch misses the DSO's own call sites, so the stub silently does nothing
     # (streamNotifyTest expects gCurlWsSendCalls == 1 and gets 0).  They pass

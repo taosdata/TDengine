@@ -25,8 +25,10 @@
 #include <gtest/gtest.h>
 
 #include "mndDef.h"
+#include "mndCq.h"
 #include "mndDump.h"
 #include "sdb.h"
+#include "tbase64.h"
 #include "tjson.h"
 #include "mnode.h"
 #include "tglobal.h"
@@ -141,6 +143,19 @@ TEST(mndOfflineSplit, rejectsInvalidPrepareAndCommit) {
   mndOfflineSplitClose(nullptr);
 }
 
+static int32_t deleteCqState(SSdb *sdb, void *obj, bool callFunc) {
+  (void)sdb;
+  (void)callFunc;
+  mndCqDestroyState(static_cast<SCqTopicState *>(obj));
+  return 0;
+}
+
+static SSdbRow *rejectTransDecode(SSdbRaw *raw) {
+  (void)raw;
+  terrno = TSDB_CODE_INVALID_DATA_FMT;
+  return nullptr;
+}
+
 // sdbTypeFromName: every named sdb table round-trips through sdbTableName,
 // and an unrecognized name maps to SDB_MAX ("unknown" sentinel used by
 // mndImportRecord to reject a record).
@@ -174,6 +189,103 @@ TEST(mndDumpOverlay, isOverlayType_classification) {
   EXPECT_FALSE(isOverlayType(SDB_USER));
   EXPECT_FALSE(isOverlayType(SDB_TRANS));
   EXPECT_FALSE(isOverlayType(SDB_STB));
+}
+
+TEST(mndDumpOverlay, validatesCqStatePayloadBeforeResetAndPromotesVersion) {
+  SSdb sdb{};
+  sdb.decodeFps[SDB_CQ_TOPIC_STATE] = (SdbDecodeFp)mndCqStateActionDecode;
+  sdb.deleteFps[SDB_CQ_TOPIC_STATE] = deleteCqState;
+
+  SCqTopicState state{};
+  ASSERT_EQ(mndCqInitState(&state, 1234, "1.cq_json", 1234), 0);
+  SSdbRaw *raw = mndCqStateActionEncode(&state);
+  ASSERT_NE(raw, nullptr);
+  char *encoded = nullptr;
+  ASSERT_EQ(base64_encode(reinterpret_cast<const uint8_t *>(raw->pData), raw->dataLen, &encoded), 0);
+
+  SJson *records = tjsonCreateArray();
+  ASSERT_NE(records, nullptr);
+  SJson *record = tjsonCreateObject();
+  ASSERT_NE(record, nullptr);
+  char version[16] = {0};
+  snprintf(version, sizeof(version), "%d", raw->sver);
+  ASSERT_EQ(tjsonAddStringToObject(record, "type", sdbTableName(SDB_CQ_TOPIC_STATE)), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "status", "1"), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "sver", version), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "rawData", encoded), 0);
+  ASSERT_EQ(tjsonAddItemToArray(records, record), 0);
+  int32_t minimumVersion = SDB_FILE_VERSION_INITIAL;
+  EXPECT_EQ(mndValidateSdbRecords(&sdb, records, &minimumVersion), 0);
+  EXPECT_EQ(minimumVersion, SDB_FILE_VERSION_CURRENT);
+  tjsonDelete(records);
+  taosMemoryFree(encoded);
+  sdbFreeRaw(raw);
+  mndCqDestroyState(&state);
+}
+
+TEST(mndDumpOverlay, rejectsInvalidCqPayloadBeforeResetWithoutChangingState) {
+  SSdb sdb{};
+  sdb.decodeFps[SDB_CQ_TOPIC_STATE] = (SdbDecodeFp)mndCqStateActionDecode;
+  sdb.deleteFps[SDB_CQ_TOPIC_STATE] = deleteCqState;
+  sdb.applyIndex = 77;
+  sdb.maxId[SDB_CQ_TOPIC_STATE] = 88;
+  sdb.tableVer[SDB_BACKUP] = 99;
+
+  SJson *records = tjsonCreateArray();
+  ASSERT_NE(records, nullptr);
+  SJson *record = tjsonCreateObject();
+  ASSERT_NE(record, nullptr);
+  ASSERT_EQ(tjsonAddStringToObject(record, "type", sdbTableName(SDB_CQ_TOPIC_STATE)), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "status", "1"), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "sver", "1"), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "rawData", "YWJjZA=="), 0);
+  ASSERT_EQ(tjsonAddItemToArray(records, record), 0);
+
+  int32_t minimumVersion = SDB_FILE_VERSION_CURRENT;
+  EXPECT_NE(mndValidateSdbRecords(&sdb, records, &minimumVersion), 0);
+  EXPECT_EQ(sdb.applyIndex, 77);
+  EXPECT_EQ(sdb.maxId[SDB_CQ_TOPIC_STATE], 88);
+  EXPECT_EQ(sdb.tableVer[SDB_BACKUP], 99);
+  tjsonDelete(records);
+}
+
+TEST(mndDumpOverlay, rejectsNonOverlayDecodeFailureBeforeReset) {
+  SSdb sdb{};
+  sdb.decodeFps[SDB_TRANS] = rejectTransDecode;
+  sdb.applyIndex = 101;
+
+  SJson *records = tjsonCreateArray();
+  ASSERT_NE(records, nullptr);
+  SJson *record = tjsonCreateObject();
+  ASSERT_NE(record, nullptr);
+  ASSERT_EQ(tjsonAddStringToObject(record, "type", sdbTableName(SDB_TRANS)), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "status", "1"), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "sver", "1"), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "rawData", "YWJjZA=="), 0);
+  ASSERT_EQ(tjsonAddItemToArray(records, record), 0);
+
+  int32_t minimumVersion = SDB_FILE_VERSION_CURRENT;
+  EXPECT_EQ(mndValidateSdbRecords(&sdb, records, &minimumVersion), TSDB_CODE_INVALID_DATA_FMT);
+  EXPECT_EQ(sdb.applyIndex, 101);
+  tjsonDelete(records);
+}
+
+TEST(mndDumpOverlay, rejectsUnknownRecordTypeBeforeReset) {
+  SSdb sdb{};
+  SJson *records = tjsonCreateArray();
+  ASSERT_NE(records, nullptr);
+  SJson *record = tjsonCreateObject();
+  ASSERT_NE(record, nullptr);
+
+  ASSERT_EQ(tjsonAddStringToObject(record, "type", "no-such-sdb-type"), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "status", "1"), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "sver", "1"), 0);
+  ASSERT_EQ(tjsonAddStringToObject(record, "rawData", "YWJjZA=="), 0);
+  ASSERT_EQ(tjsonAddItemToArray(records, record), 0);
+  int32_t minimumVersion = SDB_FILE_VERSION_CURRENT;
+  EXPECT_EQ(mndValidateSdbRecords(&sdb, records, &minimumVersion),
+            TSDB_CODE_INVALID_JSON_FORMAT);
+  tjsonDelete(records);
 }
 
 TEST(mndDumpOverlay, overlayDnode_fqdnAndPort) {

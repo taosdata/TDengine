@@ -42,6 +42,9 @@ typedef struct SFetchRspHandleWrapper {
   int64_t  exchangeId;
   int32_t  sourceIndex;
   int64_t  seqId;
+  uint64_t cqFetchSeq;
+  int64_t  connId;
+  int32_t  refCount;
   uint64_t streamFetchId;
   bool     localBlockFetch;
   bool     timeAlignFetch;
@@ -125,16 +128,19 @@ _done:
 }
 #endif
 
-static void freeFetchContext(void* param) {
-  if (param == NULL) {
+static void releaseFetchContextRef(SFetchRspHandleWrapper* pWrapper) {
+  if (pWrapper == NULL) {
     return;
   }
-  if (!((SFetchRspHandleWrapper*)param)->traceLifecycle) {
-    taosAutoMemoryFree(param);
+  if (atomic_sub_fetch_32(&pWrapper->refCount, 1) != 0) {
     return;
   }
-  const SFetchRspHandleWrapper trace = *(SFetchRspHandleWrapper*)param;
-  taosAutoMemoryFree(param);
+  if (!pWrapper->traceLifecycle) {
+    taosAutoMemoryFree(pWrapper);
+    return;
+  }
+  const SFetchRspHandleWrapper trace = *pWrapper;
+  taosAutoMemoryFree(pWrapper);
   if (trace.traceLifecycle) {
     qDebug("QID:0x%" PRIx64 ", TID:0x%" PRIx64
            " fetch context released, exchangeId:%" PRId64
@@ -145,6 +151,10 @@ static void freeFetchContext(void* param) {
   }
 }
 
+static void freeFetchContext(void* param) {
+  releaseFetchContextRef((SFetchRspHandleWrapper*)param);
+}
+
 // vtable two-pass: cap the empty-rsp retry rounds so a wedged phase-2 rescan (remote
 // cquery stuck, sink never filled, never completed) fails with a clear error instead of
 // retrying forever. At the 50ms backoff cap this bounds the wait to ~30s.
@@ -153,6 +163,10 @@ static void freeFetchContext(void* param) {
 typedef struct SSourceDataInfo {
   int32_t             index;
   int64_t             seqId;
+  uint64_t            cqFetchSeq;
+  uint64_t            cqAcceptedSeq;
+  bool                cqFetchInFlight;
+  bool                cqResponseAccepted;
   uint64_t            streamFetchId;
   SRWLatch            lock;
   SRetrieveTableRsp*  pRsp;
@@ -297,6 +311,99 @@ int32_t getExchangeReaderSourceOpType(const SOperatorInfo* pOperator) {
 }
 
 static int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code);
+
+static bool exchangeCqResponseMatches(SExchangeInfo* pExchangeInfo, int32_t index,
+                                      const SFetchRspHandleWrapper* pWrapper) {
+  const SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, index);
+  const SSourceDataInfo*       pDataInfo = taosArrayGet(pExchangeInfo->pSourceDataInfo, index);
+  if (pSource == NULL || pDataInfo == NULL || pWrapper == NULL ||
+      pSource->cqMode != CQ_QUERY_MODE_DISPATCH) {
+    return true;
+  }
+  return pWrapper->seqId == atomic_load_64(&pExchangeInfo->seqId) &&
+         pWrapper->cqFetchSeq != 0 &&
+         pWrapper->cqFetchSeq == pDataInfo->cqFetchSeq &&
+         pDataInfo->cqFetchInFlight &&
+         !pDataInfo->cqResponseAccepted;
+}
+
+static int32_t exchangeDecodeCqFetchResponse(const void* payload, uint32_t len, int8_t expectedRole,
+                                             int64_t expectedStartupId, uint64_t expectedSeq, void** ppBody,
+                                             int32_t* pBodyLen) {
+  if (payload == NULL || ppBody == NULL || pBodyLen == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppBody = NULL;
+  *pBodyLen = 0;
+  if (len < sizeof(SCqFetchRspFrame)) {
+    return TSDB_CODE_QRY_INVALID_MSG;
+  }
+
+  const SCqFetchRspFrame* frame = payload;
+  uint32_t bodyLen = len - (uint32_t)sizeof(*frame);
+  if (frame->magic != CQ_FETCH_RSP_FRAME_MAGIC || frame->version != CQ_FETCH_RSP_FRAME_VERSION ||
+      frame->role != expectedRole || frame->startupId != expectedStartupId ||
+      frame->fetchSeq != expectedSeq || frame->bodyLen != bodyLen ||
+      bodyLen < sizeof(SRetrieveTableRsp)) {
+    qError("invalid CQ fetch response frame, role:%d/%d, startupId:%" PRId64 "/%" PRId64
+           ", seq:%" PRIu64 "/%" PRIu64 ", bodyLen:%u/%u",
+           frame->role, expectedRole, frame->startupId, expectedStartupId, frame->fetchSeq,
+           expectedSeq, frame->bodyLen, bodyLen);
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+
+  void* body = taosMemoryMalloc(bodyLen);
+  if (body == NULL) {
+    return terrno;
+  }
+  memcpy(body, (const char*)payload + sizeof(*frame), bodyLen);
+  *ppBody = body;
+  *pBodyLen = (int32_t)bodyLen;
+  return TSDB_CODE_SUCCESS;
+}
+
+static void exchangeReleaseFetchConnection(SExchangeInfo* pExchangeInfo, int32_t index,
+                                            SFetchRspHandleWrapper* pWrapper) {
+  if (pExchangeInfo == NULL || pWrapper == NULL) {
+    return;
+  }
+
+  int64_t connId = -1;
+  taosWLockLatch(&pExchangeInfo->streamFetchLock);
+  connId = pWrapper->connId;
+  if (connId > 0) {
+    pWrapper->connId = -1;
+    if (pExchangeInfo->pFetchRpcHandles != NULL && index >= 0 &&
+        index < (int32_t)taosArrayGetSize(pExchangeInfo->pFetchRpcHandles)) {
+      int64_t* pRpcHandle = taosArrayGet(pExchangeInfo->pFetchRpcHandles, index);
+      if (pRpcHandle != NULL && *pRpcHandle == connId) {
+        *pRpcHandle = -1;
+      }
+    }
+  }
+  taosWUnLockLatch(&pExchangeInfo->streamFetchLock);
+
+  if (connId > 0) {
+    int32_t code = asyncFreeConnById(pExchangeInfo->pTransporter, connId);
+    if (code != TSDB_CODE_SUCCESS) {
+      qDebug("failed to free rpc handle, code:%s, exchange:%p, connId:%" PRId64, tstrerror(code),
+             pExchangeInfo, connId);
+    }
+  }
+}
+
+static int32_t exchangeUpdateCqSourceResponse(SExchangeInfo* pExchangeInfo, int32_t index,
+                                               const SFetchRspHandleWrapper* pWrapper, int32_t code) {
+  SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, index);
+  SSourceDataInfo*       pDataInfo = taosArrayGet(pExchangeInfo->pSourceDataInfo, index);
+  if (pSource == NULL || pDataInfo == NULL || pWrapper == NULL ||
+      pSource->cqMode != CQ_QUERY_MODE_DISPATCH) {
+    return code;
+  }
+  pDataInfo->cqResponseAccepted = true;
+  pDataInfo->cqFetchInFlight = false;
+  return code;
+}
 
 // Vtable data-source fetch types. EX_SRC_TYPE_VSTB_SYS_SCAN is deliberately
 // excluded: it is the ins_vc_cols / requested-column meta read issued by the
@@ -2553,6 +2660,7 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
             ", dropped responses:%" PRId64 ", dropped rows:%" PRId64, pWrapper->seqId, pExchangeInfo, currSeqId,
             pExchangeInfo->droppedResponses, pExchangeInfo->droppedRows);
     }
+    exchangeReleaseFetchConnection(pExchangeInfo, pWrapper->sourceIndex, pWrapper);
     if (pWrapper->localBlockFetch) {
       discardLocalBlockFetchResponse(pMsg);
     } else {
@@ -2574,6 +2682,7 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
   if (index < 0 || (size_t)index >= fetchHandleNum || (size_t)index >= sourceInfoNum) {
     qWarn("%s ignore stale fetch rsp, idx:%d fetchHandles:%zu sourceInfos:%zu",
           pExchangeInfo->pTaskId, index, fetchHandleNum, sourceInfoNum);
+    exchangeReleaseFetchConnection(pExchangeInfo, index, pWrapper);
     if (pWrapper->localBlockFetch) {
       discardLocalBlockFetchResponse(pMsg);
     } else {
@@ -2584,20 +2693,11 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
     }
     return TSDB_CODE_SUCCESS;
-  }
-
-  int64_t* pRpcHandle = taosArrayGet(pExchangeInfo->pFetchRpcHandles, index);
-  if (pRpcHandle != NULL && *pRpcHandle > 0) {
-    /* An in-process fetch never took a connection, so there is none to give back. */
-    int32_t ret = asyncFreeConnById(pExchangeInfo->pTransporter, *pRpcHandle);
-    if (ret != 0) {
-      qDebug("failed to free rpc handle, code:%s, %p", tstrerror(ret), pExchangeInfo);
-    }
-    *pRpcHandle = -1;
   }
 
   SSourceDataInfo* pSourceDataInfo = taosArrayGet(pExchangeInfo->pSourceDataInfo, index);
   if (!pSourceDataInfo) {
+    exchangeReleaseFetchConnection(pExchangeInfo, index, pWrapper);
     if (pWrapper->localBlockFetch) {
       discardLocalBlockFetchResponse(pMsg);
     } else {
@@ -2608,6 +2708,40 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
     }
     return TSDB_CODE_SUCCESS;
+  }
+
+  taosWLockLatch(&pSourceDataInfo->lock);
+  if (!exchangeCqResponseMatches(pExchangeInfo, index, pWrapper)) {
+    exchangeReleaseFetchConnection(pExchangeInfo, index, pWrapper);
+    taosWUnLockLatch(&pSourceDataInfo->lock);
+    if (pWrapper->localBlockFetch) {
+      discardLocalBlockFetchResponse(pMsg);
+    } else {
+      releaseFetchPayload(&pMsg->pData, pMsg->rpcOwned);
+    }
+    code = taosReleaseRef(fetchObjRefPool, pWrapper->exchangeId);
+    if (code != TSDB_CODE_SUCCESS) {
+      qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+
+  exchangeReleaseFetchConnection(pExchangeInfo, index, pWrapper);
+
+  const SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, index);
+  if (code == TSDB_CODE_SUCCESS && pSource != NULL && pSource->cqMode == CQ_QUERY_MODE_DISPATCH &&
+      !pWrapper->localBlockFetch) {
+    void*   body = NULL;
+    int32_t bodyLen = 0;
+    code = exchangeDecodeCqFetchResponse(pMsg->pData, pMsg->len, pSource->cqFetchRole, pSource->cqStartupId,
+                                        pWrapper->cqFetchSeq, &body, &bodyLen);
+    if (code == TSDB_CODE_SUCCESS) {
+      taosMemoryFree(pMsg->pData);
+      pMsg->pData = body;
+      pMsg->len = (uint32_t)bodyLen;
+    } else {
+      taosMemoryFreeClear(pMsg->pData);
+    }
   }
 
   if (0 == code && NULL == pMsg->pData) {
@@ -2629,7 +2763,6 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
   int64_t dbgCpuA = dbgTrace ? optrGetThreadCpuUs() : 0;
   int64_t dbg2 = dbgTrace ? taosGetTimestampUs() : 0;
   int64_t dbgCpuB = dbgTrace ? optrGetThreadCpuUs() : 0;
-  taosWLockLatch(&pSourceDataInfo->lock);
   int64_t dbg3 = dbgTrace ? taosGetTimestampUs() : 0;
   if (pWrapper->timeAlignFetch) atomic_add_fetch_64(&pSourceDataInfo->timeAlignFetchCount, 1);
   // An error also completes this request and must carry its execution identity.
@@ -2676,6 +2809,7 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
     }
   }
 
+  code = exchangeUpdateCqSourceResponse(pExchangeInfo, index, pWrapper, code);
   tmemory_barrier();
   pSourceDataInfo->status = EX_SOURCE_DATA_READY;
   taosWUnLockLatch(&pSourceDataInfo->lock);
@@ -3541,6 +3675,8 @@ static int32_t doSendLocalBlockFetchRequest(SExchangeInfo* pExchangeInfo, SExecT
   pWrapper->exchangeId = pExchangeInfo->self;
   pWrapper->sourceIndex = sourceIndex;
   pWrapper->seqId = pExchangeInfo->seqId;
+  pWrapper->connId = -1;
+  pWrapper->refCount = 1;
   pWrapper->localBlockFetch = true;
   uint64_t queryId = pTaskInfo->pStreamRuntimeInfo == NULL && pSource->producerQueryId != 0
                          ? pSource->producerQueryId
@@ -3673,6 +3809,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
   int32_t          code = TSDB_CODE_SUCCESS;
   int32_t          lino = 0;
   SFetchRspHandleWrapper* pWrapper = NULL;
+  SDownstreamSourceNode* pSource = NULL;
   SSourceDataInfo* pDataInfo = taosArrayGet(pExchangeInfo->pSourceDataInfo, sourceIndex);
   QUERY_CHECK_NULL(pDataInfo, code, lino, _end, terrno);
 
@@ -3680,8 +3817,17 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     return TSDB_CODE_SUCCESS;
   }
 
-  SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, pDataInfo->index);
+  pSource = taosArrayGet(pExchangeInfo->pSources, pDataInfo->index);
   QUERY_CHECK_NULL(pSource, code, lino, _end, terrno);
+
+  if (pSource->cqMode == CQ_QUERY_MODE_DISPATCH && !pDataInfo->cqFetchInFlight) {
+    if (pDataInfo->cqResponseAccepted && pDataInfo->cqFetchSeq > pDataInfo->cqAcceptedSeq) {
+      pDataInfo->cqAcceptedSeq = pDataInfo->cqFetchSeq;
+      pDataInfo->cqResponseAccepted = false;
+    }
+    pDataInfo->cqFetchSeq = pDataInfo->cqAcceptedSeq + 1;
+    pDataInfo->cqFetchInFlight = true;
+  }
 
   SStreamRuntimeFuncInfo* pStream = GET_STM_RTINFO(pTaskInfo);
   if (!pExchangeInfo->readerDimensionBatch && pStream != NULL && pStream->isMultiGroupCalc &&
@@ -3705,6 +3851,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
   pWrapper->exchangeId = pExchangeInfo->self;
   pWrapper->sourceIndex = sourceIndex;
   pWrapper->seqId = pExchangeInfo->seqId;
+  pWrapper->cqFetchSeq = pDataInfo->cqFetchSeq;
+  pWrapper->connId = -1;
+  pWrapper->refCount = 1;
   pWrapper->localBlockFetch = isLocalBlockExchangeSource(pSource);
   pWrapper->timeAlignFetch = pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN && pTaskInfo->pStreamRuntimeInfo != NULL &&
                              BIT_FLAG_TEST_MASK(pTaskInfo->pStreamRuntimeInfo->funcInfo.addOptions,
@@ -3713,7 +3862,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
                          ? pSource->producerQueryId
                          : pTaskInfo->id.queryId;
 
-  if (pSource->localExec && !pWrapper->localBlockFetch) {
+  if (pSource->localExec && !pWrapper->localBlockFetch && pSource->cqMode != CQ_QUERY_MODE_DISPATCH) {
     // vtable two-pass phase-2 runs over the RPC fetch path only: the rescan directive
     // (DYN_TYPE_TWO_PASS_RESCAN) rides the fetch request msg, and the local-fetch entry
     // has no such channel -- it would re-read the drained sink and report the source
@@ -3795,6 +3944,13 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       goto _end;
     }
     req.allowFollowerRead = pSource->allowFollowerRead;
+    if (pSource->cqMode == CQ_QUERY_MODE_DISPATCH) {
+      req.cqMode = pSource->cqMode;
+      req.cqVersion = pSource->cqVersion;
+      req.cqStartupId = pSource->cqStartupId;
+      req.cqFetchSeq = pDataInfo->cqFetchSeq;
+      req.cqFetchRole = CQ_FETCH_ROLE_EXCHANGE;
+    }
     if (pTaskInfo->pStreamRuntimeInfo) {
       req.dynTbname = pExchangeInfo->dynTbname;
       req.execId = pTaskInfo->pStreamRuntimeInfo->execId;
@@ -4207,28 +4363,40 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
              pWrapper->seqId);
     }
 
-    int64_t transporterId = 0;
     void* poolHandle = NULL;
     pDataInfo->startTime = taosGetTimestampUs();
-    // The send API owns param, including synchronous failure cleanup.
-    pWrapper = NULL;
+    // Send API owns one reference, including synchronous failure cleanup. Keep our
+    // reference until the response handle is published to the exchange slot.
+    atomic_add_fetch_32(&pWrapper->refCount, 1);
     if (pExchangeInfo->streamFetchActive) {
       code = sendStreamFetchRequest(pExchangeInfo, pSource, pDataInfo, pMsgSendInfo, sourceIndex);
+      releaseFetchContextRef(pWrapper);
+      pWrapper = NULL;
       if (code == TSDB_CODE_SUCCESS && req.reset) streamTimeAlignRecordReset(pExchangeInfo, pDataInfo);
       QUERY_CHECK_CODE(code, lino, _end);
       return TSDB_CODE_SUCCESS;
     }
-    code = asyncSendMsgToServer(pExchangeInfo->pTransporter, &pSource->addr.epSet, &transporterId, pMsgSendInfo);
-    if (code == TSDB_CODE_SUCCESS && req.reset) streamTimeAlignRecordReset(pExchangeInfo, pDataInfo);
+    code = asyncSendMsgToServer(pExchangeInfo->pTransporter, &pSource->addr.epSet, &pWrapper->connId, pMsgSendInfo);
+    if (code == TSDB_CODE_SUCCESS) {
+      taosWLockLatch(&pExchangeInfo->streamFetchLock);
+      int64_t connId = pWrapper->connId;
+      if (connId > 0 && pExchangeInfo->pFetchRpcHandles != NULL && sourceIndex >= 0 &&
+          sourceIndex < (int32_t)taosArrayGetSize(pExchangeInfo->pFetchRpcHandles)) {
+        int64_t* pRpcHandle = taosArrayGet(pExchangeInfo->pFetchRpcHandles, sourceIndex);
+        if (pRpcHandle != NULL) *pRpcHandle = connId;
+      }
+      taosWUnLockLatch(&pExchangeInfo->streamFetchLock);
+      if (req.reset) streamTimeAlignRecordReset(pExchangeInfo, pDataInfo);
+    }
+    releaseFetchContextRef(pWrapper);
+    pWrapper = NULL;
     QUERY_CHECK_CODE(code, lino, _end);
-    int64_t* pRpcHandle = taosArrayGet(pExchangeInfo->pFetchRpcHandles, sourceIndex);
-    *pRpcHandle = transporterId;
   }
 
 _end:
   if (code != TSDB_CODE_SUCCESS) {
     if (pWrapper) {
-      taosMemoryFree(pWrapper);
+      releaseFetchContextRef(pWrapper);
     }
     // Teardown consistency only: no request is in flight once this function reports a
     // failure, so the source must not be left claiming one. Callers must not read this as
@@ -4239,6 +4407,10 @@ _end:
     if (pDataInfo != NULL) {
       (void)atomic_val_compare_exchange_32((int32_t volatile*)&pDataInfo->status, EX_SOURCE_DATA_STARTED,
                                            EX_SOURCE_DATA_NOT_READY);
+      if (pSource != NULL && pSource->cqMode == CQ_QUERY_MODE_DISPATCH) {
+        pDataInfo->cqFetchInFlight = false;
+        pDataInfo->cqResponseAccepted = false;
+      }
     }
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
@@ -5249,6 +5421,67 @@ typedef struct SExchangeMultiGroupTestOwner {
   bool                readerTestReady;
   bool                readerCallbackRegistered;
 } SExchangeMultiGroupTestOwner;
+
+int32_t exchangeTestStartCqFetch(void* owner, int32_t sourceIndex, uint64_t* fetchSeq) {
+  SExchangeMultiGroupTestOwner* pOwner = owner;
+  if (pOwner == NULL || fetchSeq == NULL) return TSDB_CODE_INVALID_PARA;
+  SSourceDataInfo* pDataInfo = taosArrayGet(pOwner->exchange.pSourceDataInfo, sourceIndex);
+  if (pDataInfo == NULL) return TSDB_CODE_INVALID_PARA;
+  if (pDataInfo->cqFetchInFlight) return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  if (pDataInfo->cqResponseAccepted && pDataInfo->cqFetchSeq > pDataInfo->cqAcceptedSeq) {
+    pDataInfo->cqAcceptedSeq = pDataInfo->cqFetchSeq;
+    pDataInfo->cqResponseAccepted = false;
+  }
+  pDataInfo->cqFetchSeq = pDataInfo->cqAcceptedSeq + 1;
+  pDataInfo->cqFetchInFlight = true;
+  *fetchSeq = pDataInfo->cqFetchSeq;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t exchangeTestMarkCqResponse(void* owner, int32_t sourceIndex, uint64_t fetchSeq, int32_t code) {
+  SExchangeMultiGroupTestOwner* pOwner = owner;
+  if (pOwner == NULL) return TSDB_CODE_INVALID_PARA;
+  SSourceDataInfo* pDataInfo = taosArrayGet(pOwner->exchange.pSourceDataInfo, sourceIndex);
+  if (pDataInfo == NULL) return TSDB_CODE_INVALID_PARA;
+  SFetchRspHandleWrapper wrapper = {
+      .sourceIndex = sourceIndex, .seqId = pOwner->exchange.seqId, .cqFetchSeq = fetchSeq};
+  if (!exchangeCqResponseMatches(&pOwner->exchange, sourceIndex, &wrapper)) {
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+  return exchangeUpdateCqSourceResponse(&pOwner->exchange, sourceIndex, &wrapper, code);
+}
+
+int32_t exchangeTestMarkCqResponseForEpoch(void* owner, int32_t sourceIndex, int64_t exchangeSeqId,
+                                            uint64_t fetchSeq, int32_t code) {
+  SExchangeMultiGroupTestOwner* pOwner = owner;
+  if (pOwner == NULL) return TSDB_CODE_INVALID_PARA;
+  SSourceDataInfo* pDataInfo = taosArrayGet(pOwner->exchange.pSourceDataInfo, sourceIndex);
+  if (pDataInfo == NULL) return TSDB_CODE_INVALID_PARA;
+  SFetchRspHandleWrapper wrapper = {
+      .sourceIndex = sourceIndex, .seqId = exchangeSeqId, .cqFetchSeq = fetchSeq};
+  if (!exchangeCqResponseMatches(&pOwner->exchange, sourceIndex, &wrapper)) {
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+  return exchangeUpdateCqSourceResponse(&pOwner->exchange, sourceIndex, &wrapper, code);
+}
+
+int32_t exchangeTestDecodeCqFetchResponse(const void* payload, uint32_t len, int8_t expectedRole,
+                                          int64_t expectedStartupId, uint64_t expectedSeq, void** ppBody,
+                                          int32_t* pBodyLen) {
+  return exchangeDecodeCqFetchResponse(payload, len, expectedRole, expectedStartupId, expectedSeq, ppBody,
+                                       pBodyLen);
+}
+
+void exchangeTestGetCqFetchState(void* owner, int32_t sourceIndex, uint64_t* fetchSeq,
+                                 uint64_t* acceptedSeq, bool* inFlight, bool* responseAccepted) {
+  SExchangeMultiGroupTestOwner* pOwner = owner;
+  SSourceDataInfo* pDataInfo = pOwner == NULL ? NULL : taosArrayGet(pOwner->exchange.pSourceDataInfo, sourceIndex);
+  if (pDataInfo == NULL) return;
+  if (fetchSeq != NULL) *fetchSeq = pDataInfo->cqFetchSeq;
+  if (acceptedSeq != NULL) *acceptedSeq = pDataInfo->cqAcceptedSeq;
+  if (inFlight != NULL) *inFlight = pDataInfo->cqFetchInFlight;
+  if (responseAccepted != NULL) *responseAccepted = pDataInfo->cqResponseAccepted;
+}
 
 void exchangeTestDestroyMultiGroupOwner(void* pParam);
 

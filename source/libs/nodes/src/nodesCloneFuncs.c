@@ -137,6 +137,12 @@ static int32_t exprNodeCopy(const SExprNode* pSrc, SExprNode* pDst) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t cqWindowParamNodeCopy(const SCqWindowParamNode* pSrc, SCqWindowParamNode* pDst) {
+  COPY_BASE_OBJECT_FIELD(node, exprNodeCopy);
+  COPY_SCALAR_FIELD(kind);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t outerRefNodeCopy(const SOuterRefNode* pSrc, SOuterRefNode* pDst) {
   COPY_BASE_OBJECT_FIELD(node, exprNodeCopy);
   COPY_SCALAR_FIELD(scopeId);
@@ -287,6 +293,41 @@ static int32_t columnOptionsCopy(const SColumnOptions* pSrc, SColumnOptions* pDs
   COPY_CHAR_ARRAY_FIELD(refColumn);
   CLONE_NODE_FIELD(pTagCond);
   CLONE_NODE_FIELD(pFilterCond);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t cqTopicOptionsCopy(const SCqTopicOptions* pSrc, SCqTopicOptions* pDst) {
+  CLONE_NODE_FIELD(pType);
+  CLONE_NODE_FIELD(pStart);
+  CLONE_NODE_FIELD(pEnd);
+  CLONE_NODE_FIELD(pInterval);
+  CLONE_NODE_FIELD(pDelay);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t createTopicCopy(const SCreateTopicStmt* pSrc, SCreateTopicStmt* pDst) {
+  COPY_CHAR_ARRAY_FIELD(topicName);
+  COPY_CHAR_ARRAY_FIELD(subDbName);
+  COPY_CHAR_ARRAY_FIELD(subSTbName);
+  COPY_SCALAR_FIELD(ignoreExists);
+  COPY_SCALAR_FIELD(withMeta);
+  COPY_SCALAR_FIELD(reload);
+  CLONE_NODE_FIELD(pQuery);
+  CLONE_NODE_FIELD(pWhere);
+  COPY_CHAR_POINT_FIELD(pQuerySql);
+  if (NULL == pSrc->pCqOptions) {
+    return TSDB_CODE_SUCCESS;
+  }
+  pDst->pCqOptions = taosMemoryCalloc(1, sizeof(*pDst->pCqOptions));
+  if (NULL == pDst->pCqOptions) {
+    return terrno;
+  }
+  return cqTopicOptionsCopy(pSrc->pCqOptions, pDst->pCqOptions);
+}
+
+static int32_t seekTopicCopy(const SSeekTopicStmt* pSrc, SSeekTopicStmt* pDst) {
+  COPY_CHAR_ARRAY_FIELD(topicName);
+  CLONE_NODE_FIELD(pTime);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -556,6 +597,7 @@ static SArray* functParamClone(const SArray* pSrc) {
 
 static int32_t realTableNodeCopy(const SRealTableNode* pSrc, SRealTableNode* pDst) {
   COPY_BASE_OBJECT_FIELD(table, tableNodeCopy);
+  COPY_SCALAR_FIELD(cqBindingId);
   CLONE_OBJECT_FIELD(pMeta, tableMetaClone);
   CLONE_OBJECT_FIELD(pVgroupList, vgroupsInfoClone);
   COPY_CHAR_ARRAY_FIELD(qualDbName);
@@ -1010,6 +1052,7 @@ static int32_t sqlNamedWindowCopy(const SNamedWindowNode* pSrc, SNamedWindowNode
 
 static int32_t virtualTableNodeCopy(const SVirtualTableNode * pSrc, SVirtualTableNode* pDst) {
   COPY_BASE_OBJECT_FIELD(table, tableNodeCopy);
+  COPY_SCALAR_FIELD(cqBindingId);
   COPY_SCALAR_FIELD(placeholderType);
   COPY_SCALAR_FIELD(hasFilterCond);
   COPY_SCALAR_FIELD(hasReferenceBinding);
@@ -2512,6 +2555,10 @@ static int32_t downstreamSourceCopy(const SDownstreamSourceNode* pSrc, SDownstre
   COPY_SCALAR_FIELD(routeVersion);
   COPY_OBJECT_FIELD(sourceRange, sizeof(SParaRange));
   COPY_SCALAR_FIELD(allowFollowerRead);
+  COPY_SCALAR_FIELD(cqMode);
+  COPY_SCALAR_FIELD(cqVersion);
+  COPY_SCALAR_FIELD(cqFetchRole);
+  COPY_SCALAR_FIELD(cqStartupId);
   COPY_SCALAR_FIELD(blockHandoff);
   return TSDB_CODE_SUCCESS;
 }
@@ -2886,6 +2933,9 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
   }
 
   switch (nodeType(pNode)) {
+    case QUERY_NODE_CQ_WINDOW_PARAM:
+      code = cqWindowParamNodeCopy((const SCqWindowParamNode*)pNode, (SCqWindowParamNode*)pDst);
+      break;
     case QUERY_NODE_OUTER_REF:
       code = outerRefNodeCopy((const SOuterRefNode*)pNode, (SOuterRefNode*)pDst);
       break;
@@ -2917,6 +2967,12 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
       break;
     case QUERY_NODE_COLUMN_OPTIONS:
       code = columnOptionsCopy((const SColumnOptions*)pNode, (SColumnOptions*)pDst);
+      break;
+    case QUERY_NODE_CREATE_TOPIC_STMT:
+      code = createTopicCopy((const SCreateTopicStmt*)pNode, (SCreateTopicStmt*)pDst);
+      break;
+    case QUERY_NODE_SEEK_TOPIC_STMT:
+      code = seekTopicCopy((const SSeekTopicStmt*)pNode, (SSeekTopicStmt*)pDst);
       break;
     case QUERY_NODE_CREATE_VIRTUAL_TABLE_STMT:
       code = createVtableCopy((const SCreateVTableStmt*)pNode, (SCreateVTableStmt*)pDst);

@@ -247,7 +247,7 @@ int32_t genericRspCallback(void* param, SDataBuf* pMsg, int32_t code) {
   }
   taosMemoryFree(pMsg->pEpSet);
   taosMemoryFree(pMsg->pData);
-  if (pRequest->body.queryFp != NULL) {
+  if (clientRequestHasQueryCallback(pRequest)) {
     doRequestCallback(pRequest, code);
   } else {
     if (tsem_post(&pRequest->body.rspSem) != 0) {
@@ -536,7 +536,7 @@ int32_t processUseDbRsp(void* param, SDataBuf* pMsg, int32_t code) {
     taosMemoryFree(pMsg->pEpSet);
     setErrno(pRequest, code);
 
-    if (pRequest->body.queryFp != NULL) {
+    if (clientRequestHasQueryCallback(pRequest)) {
       doRequestCallback(pRequest, pRequest->code);
 
     } else {
@@ -617,7 +617,7 @@ End:
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
+  if (clientRequestHasQueryCallback(pRequest)) {
     doRequestCallback(pRequest, pRequest->code);
   } else {
     if (tsem_post(&pRequest->body.rspSem) != 0) {
@@ -662,7 +662,7 @@ int32_t processCreateSTableRsp(void* param, SDataBuf* pMsg, int32_t code) {
   taosMemoryFree(pMsg->pEpSet);
   taosMemoryFree(pMsg->pData);
 
-  if (pRequest->body.queryFp != NULL) {
+  if (clientRequestHasQueryCallback(pRequest)) {
     SExecResult* pRes = &pRequest->body.resInfo.execRes;
 
     if (code == TSDB_CODE_SUCCESS) {
@@ -760,7 +760,7 @@ int32_t processDropDbRsp(void* param, SDataBuf* pMsg, int32_t code) {
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
+  if (clientRequestHasQueryCallback(pRequest)) {
     doRequestCallback(pRequest, code);
   } else {
     if (tsem_post(&pRequest->body.rspSem) != 0) {
@@ -802,7 +802,7 @@ int32_t processAlterStbRsp(void* param, SDataBuf* pMsg, int32_t code) {
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
+  if (clientRequestHasQueryCallback(pRequest)) {
     SExecResult* pRes = &pRequest->body.resInfo.execRes;
 
     if (code == TSDB_CODE_SUCCESS) {
@@ -1042,7 +1042,7 @@ int32_t processShowVariablesRsp(void* param, SDataBuf* pMsg, int32_t code) {
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
+  if (clientRequestHasQueryCallback(pRequest)) {
     doRequestCallback(pRequest, code);
   } else {
     if (tsem_post(&pRequest->body.rspSem) != 0) {
@@ -1201,8 +1201,8 @@ int32_t processCompactDbRsp(void* param, SDataBuf* pMsg, int32_t code) {
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
-    pRequest->body.queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+  if (clientRequestHasQueryCallback(pRequest)) {
+    clientInvokeQueryCallbackOnce(pRequest, code);
   } else {
     if (tsem_post(&pRequest->body.rspSem) != 0) {
       tscError("failed to post semaphore");
@@ -1360,8 +1360,8 @@ static int32_t processScanDbRsp(void* param, SDataBuf* pMsg, int32_t code) {
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
-    pRequest->body.queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+  if (clientRequestHasQueryCallback(pRequest)) {
+    clientInvokeQueryCallbackOnce(pRequest, code);
   } else {
     if (tsem_post(&pRequest->body.rspSem) != 0) {
       tscError("failed to post semaphore");
@@ -1394,8 +1394,8 @@ int32_t processTrimDbRsp(void* param, SDataBuf* pMsg, int32_t code) {
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
-    pRequest->body.queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+  if (clientRequestHasQueryCallback(pRequest)) {
+    clientInvokeQueryCallbackOnce(pRequest, code);
   } else {
     if (tsem_post(&pRequest->body.rspSem) != 0) {
       tscError("failed to post semaphore");
@@ -1549,8 +1549,8 @@ int32_t processCreateTokenRsp(void* param, SDataBuf* pMsg, int32_t code) {
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
-    pRequest->body.queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+  if (clientRequestHasQueryCallback(pRequest)) {
+    clientInvokeQueryCallbackOnce(pRequest, code);
   } else if (tsem_post(&pRequest->body.rspSem) != 0) {
     tscError("failed to post semaphore");
   }
@@ -1681,8 +1681,8 @@ int32_t processCreateTotpSecretRsp(void* param, SDataBuf* pMsg, int32_t code) {
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
-    pRequest->body.queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+  if (clientRequestHasQueryCallback(pRequest)) {
+    clientInvokeQueryCallbackOnce(pRequest, code);
   } else if (tsem_post(&pRequest->body.rspSem) != 0) {
     tscError("failed to post semaphore");
   }
@@ -1712,8 +1712,8 @@ int32_t processCreateXnodeTaskRsp(void* param, SDataBuf* pMsg, int32_t code) {
   }
   taosMemoryFree(pMsg->pEpSet);
 
-  if (pRequest->body.queryFp != NULL) {
-    pRequest->body.queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+  if (clientRequestHasQueryCallback(pRequest)) {
+    clientInvokeQueryCallbackOnce(pRequest, code);
   } else if (tsem_post(&pRequest->body.rspSem) != 0) {
     tscError("failed to post semaphore");
   }
@@ -1755,7 +1755,7 @@ static int32_t processBeginTxnRsp(void* param, SDataBuf* pMsg, int32_t code) {
           tFreeSMTransReq(&rsp);
           taosMemoryFree(pMsg->pEpSet);
           taosMemoryFree(pMsg->pData);
-          if (pRequest->body.queryFp != NULL) {
+          if (clientRequestHasQueryCallback(pRequest)) {
             doRequestCallback(pRequest, code);
           } else {
             if (tsem_post(&pRequest->body.rspSem) != 0) {
@@ -1789,7 +1789,7 @@ static int32_t processBeginTxnRsp(void* param, SDataBuf* pMsg, int32_t code) {
 
   taosMemoryFree(pMsg->pEpSet);
   taosMemoryFree(pMsg->pData);
-  if (pRequest->body.queryFp != NULL) {
+  if (clientRequestHasQueryCallback(pRequest)) {
     doRequestCallback(pRequest, code);
   } else {
     if (tsem_post(&pRequest->body.rspSem) != 0) {
@@ -1915,7 +1915,7 @@ static int32_t processTxnEndRsp(void* param, SDataBuf* pMsg, int32_t code, const
 
   taosMemoryFree(pMsg->pEpSet);
   taosMemoryFree(pMsg->pData);
-  if (pRequest->body.queryFp != NULL) {
+  if (clientRequestHasQueryCallback(pRequest)) {
     doRequestCallback(pRequest, code);
   } else {
     if (tsem_post(&pRequest->body.rspSem) != 0) {

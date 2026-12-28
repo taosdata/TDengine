@@ -664,6 +664,23 @@ static int32_t extractCondFromCountWindow(STranslateContext* pCxt, SCountWindowN
 static int32_t checkExternalWindowFillQueryType(STranslateContext* pCxt, SSelectStmt* pSelect);
 static int32_t translateExprList(STranslateContext* pCxt, SNodeList* pList);
 static int32_t setCurrLevelNsFromParent(STranslateContext* pSrc, STranslateContext* pDst);
+
+static EDealRes findCqRuntimeDependency(SNode* pNode, void* pContext) {
+  if (QUERY_NODE_CQ_WINDOW_PARAM == nodeType(pNode) || QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    *(bool*)pContext = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static bool cqRuntimeDependent(STranslateContext* pCxt, SNode* pNode) {
+  if (NULL == pCxt->pParseCxt->pCqContext || pCxt->pParseCxt->pCqContext->mode != CQ_QUERY_ANALYSE) {
+    return false;
+  }
+  bool depends = false;
+  nodesWalkExpr(pNode, findCqRuntimeDependency, &depends);
+  return depends;
+}
 static bool    getJoinContais(SNode* pNode);
 static uint8_t getStmtPrecision(SNode* pStmt);
 static SColumnNode* getWindowTimestampColumn(SNode* pWindow);
@@ -1478,6 +1495,14 @@ static int32_t txnRealignVchildMeta(const SParseContext* pParCxt, STableMeta** p
 static int32_t getTargetMetaRaw(SParseContext* pParCxt, SParseMetaCache* pMetaCache, const SName* pName,
                                 STableMeta** pMeta, bool couldBeView) {
   int32_t code = TSDB_CODE_SUCCESS;
+  char cqName[TSDB_TABLE_FNAME_LEN] = {0};
+  if (NULL != pParCxt->pCqContext && NULL != pParCxt->pCqContext->pTableSnapshots) {
+    PAR_ERR_RET(tNameExtractFullName(pName, cqName));
+    STableMeta** ppSnapshot = taosHashGet(pParCxt->pCqContext->pTableSnapshots, cqName, strlen(cqName));
+    if (NULL != ppSnapshot) {
+      return cloneTableMeta(*ppSnapshot, pMeta);
+    }
+  }
 
   // Batch meta txn: check same-txn cache first (has latest schema after CREATE/ALTER)
   if (pParCxt->txnId > 0 && pParCxt->pTxnTableMeta) {
@@ -1539,6 +1564,14 @@ static int32_t getTargetMetaRaw(SParseContext* pParCxt, SParseMetaCache* pMetaCa
   if (TSDB_CODE_SUCCESS != code && TSDB_CODE_PAR_TABLE_NOT_EXIST != code) {
     parserError("QID:0x%" PRIx64 ", catalogGetTableMeta error, code:%s, dbName:%s, tbName:%s", pParCxt->requestId,
                 tstrerror(code), pName->dbname, pName->tname);
+  }
+  if (TSDB_CODE_SUCCESS == code && '\0' != cqName[0] && NULL != *pMeta) {
+    STableMeta* pSnapshot = NULL;
+    code = cloneTableMeta(*pMeta, &pSnapshot);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = taosHashPut(pParCxt->pCqContext->pTableSnapshots, cqName, strlen(cqName), &pSnapshot, sizeof(pSnapshot));
+      if (TSDB_CODE_SUCCESS != code) queryFreeTableMeta(pSnapshot);
+    }
   }
   return code;
 }
@@ -6267,6 +6300,15 @@ _err:
   return code;
 }
 
+static EDealRes findCqTimestamp(SNode* pNode, void* pContext) {
+  if (QUERY_NODE_CQ_WINDOW_PARAM == nodeType(pNode) ||
+      (QUERY_NODE_VALUE == nodeType(pNode) && (((SValueNode*)pNode)->flag & VALUE_FLAG_CQ_WINDOW_TIME))) {
+    *(bool*)pContext = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
 int32_t createTimestampScaleNode(SNode* pExpr, int8_t precision,
                                  SNode** ppOut) {
   return createTimestampFunc(pExpr, precision, "__timestamp_scale", true,
@@ -6323,6 +6365,12 @@ static EDealRes visitTimestampKeyFilter(SNode* node, void* param) {
     return DEAL_RES_END;
   }
   return DEAL_RES_CONTINUE;
+}
+
+static bool hasCqTimestamp(SNode* pNode) {
+  bool found = false;
+  nodesWalkExpr(pNode, findCqTimestamp, &found);
+  return found;
 }
 
 static void rewriteTimestampKeyOrder(SNodeList* orders,
@@ -6596,7 +6644,7 @@ static int32_t insertTimestampScaleForOperator(STranslateContext* pCxt, SOperato
   // preserve the legacy handling for a value literal whose inferred TIMESTAMP
   // precision differs from the local expression (for example MAX(ts) > int64).
   bool queryHasExternal = queryHasExternalTable(pCxt->pCurrStmt);
-  if (!needsExplicitScaleLeft && !needsExplicitScaleRight && !queryHasExternal &&
+  if (!hasCqTimestamp((SNode*)pOp) && !needsExplicitScaleLeft && !needsExplicitScaleRight && !queryHasExternal &&
       ((QUERY_NODE_VALUE == nodeType(pOp->pLeft) && ((SValueNode*)pOp->pLeft)->placeholderNo <= 0) ||
        (QUERY_NODE_VALUE == nodeType(pOp->pRight) && ((SValueNode*)pOp->pRight)->placeholderNo <= 0))) {
     return TSDB_CODE_SUCCESS;
@@ -7137,7 +7185,8 @@ static int32_t getFuncInfo(STranslateContext* pCxt, SFunctionNode* pFunc) {
     }
   }
   int32_t code = fmGetFuncInfo(pFunc, pCxt->msgBuf.buf, pCxt->msgBuf.len);
-  if (code == TSDB_CODE_SUCCESS && fmIsMySqlTimeFunc(pFunc->funcType)) {
+  if (code == TSDB_CODE_SUCCESS && fmIsMySqlTimeFunc(pFunc->funcType) &&
+      (NULL == pCxt->pParseCxt->pCqContext || pCxt->pParseCxt->pCqContext->mode != CQ_QUERY_ANALYSE)) {
     bool currentTimeFunc = pFunc->funcType == FUNCTION_TYPE_MYSQL_CURDATE ||
                            pFunc->funcType == FUNCTION_TYPE_MYSQL_CURRENT_DATE ||
                            pFunc->funcType == FUNCTION_TYPE_MYSQL_CURTIME ||
@@ -9065,10 +9114,23 @@ static int32_t rewriteClientPseudoColumnFunc(STranslateContext* pCxt, SNode** pN
                                  ((SFunctionNode*)*pNode)->functionName, ((SFunctionNode*)*pNode)->funcType);
 }
 
+#ifdef BUILD_TEST_SEAM
+static int64_t cqTestStatementTimeNs = 0;
+void qCqTestSetStatementTimeNs(int64_t timestampNs) { cqTestStatementTimeNs = timestampNs; }
+#endif
+
 static int32_t rewriteStatementTimeFunc(STranslateContext* pCxt, SNode** pNode) {
   SFunctionNode* pFunc = (SFunctionNode*)*pNode;
   if (!pCxt->statementTimeSet) {
+#ifdef BUILD_TEST_SEAM
+    if (pCxt->pParseCxt->pCqContext != NULL &&
+        pCxt->pParseCxt->pCqContext->mode == CQ_QUERY_EXECUTE && cqTestStatementTimeNs > 0) {
+      pCxt->statementTimeNs = cqTestStatementTimeNs;
+    } else
+#endif
+    {
     pCxt->statementTimeNs = taosGetTimestamp(TSDB_TIME_PRECISION_NANO);
+    }
     pCxt->statementTimeSet = true;
   }
   int64_t value = scalarGetStatementTimestamp(pFunc, pCxt->statementTimeNs);
@@ -9078,7 +9140,8 @@ static int32_t rewriteStatementTimeFunc(STranslateContext* pCxt, SNode** pNode) 
 static int32_t translateFunctionImpl(STranslateContext* pCxt, SFunctionNode** pFunc) {
   if (FUNCTION_TYPE_NOW == (*pFunc)->funcType ||
       FUNCTION_TYPE_TODAY == (*pFunc)->funcType) {
-    if (pCxt->dual && inStreamCalcClause(pCxt)) {
+    if ((NULL != pCxt->pParseCxt->pCqContext && pCxt->pParseCxt->pCqContext->mode == CQ_QUERY_ANALYSE) ||
+        (pCxt->dual && inStreamCalcClause(pCxt))) {
       return TSDB_CODE_SUCCESS;
     }
     return rewriteStatementTimeFunc(pCxt, (SNode**)pFunc);
@@ -10219,6 +10282,34 @@ static EDealRes doTranslateExpr(SNode** pNode, void* pContext) {
   STranslateContext* pCxt = (STranslateContext*)pContext;
 
   switch (nodeType(*pNode)) {
+    case QUERY_NODE_CQ_WINDOW_PARAM: {
+      SCqParseContext* pCq = pCxt->pParseCxt->pCqContext;
+      if (NULL == pCq) {
+        pCxt->errCode = TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+        return DEAL_RES_ERROR;
+      }
+      SExprNode* pExpr = (SExprNode*)*pNode;
+      pExpr->resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+      pExpr->resType.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes;
+      pExpr->resType.precision = pCq->fixedPrecision ? pCq->precision :
+          getPrecisionFromCurrStmt(pCxt->pCurrStmt, TSDB_TIME_PRECISION_MILLI);
+      if (pCq->mode == CQ_QUERY_EXECUTE) {
+        SCqWindowParamNode* pParam = (SCqWindowParamNode*)*pNode;
+        int64_t value = pParam->kind == CQ_WINDOW_PARAM_START ? pCq->windowStart : pCq->windowEnd;
+        SValueNode* pValue = NULL;
+        int32_t code = nodesMakeValueNodeFromTimestamp(value, (SNode**)&pValue);
+        if (code != TSDB_CODE_SUCCESS) {
+          pCxt->errCode = code;
+          return DEAL_RES_ERROR;
+        }
+        pValue->node.resType.precision = pExpr->resType.precision;
+        pValue->flag |= VALUE_FLAG_CQ_WINDOW_TIME;
+        nodesDestroyNode(*pNode);
+        *pNode = (SNode*)pValue;
+        return translateValue(pCxt, pValue);
+      }
+      return DEAL_RES_CONTINUE;
+    }
     case QUERY_NODE_COLUMN:
       return translateColumn(pCxt, (SColumnNode**)pNode);
     case QUERY_NODE_VALUE:
@@ -13073,6 +13164,9 @@ _return:
 static int32_t makeVtableMetaScanTable(STranslateContext* pCxt, SRealTableNode** pScan) {
   int32_t code = TSDB_CODE_SUCCESS;
   bool    tmpAsync = pCxt->pParseCxt->async;
+  SCqParseContext* pCq = pCxt->pParseCxt->pCqContext;
+  bool savedExpansion = NULL != pCq && pCq->dynamicSourceExpansion;
+  if (NULL != pCq) pCq->dynamicSourceExpansion = true;
   pCxt->pParseCxt->async = false;
   pCxt->refTable = true;
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_REAL_TABLE, (SNode**)pScan));
@@ -13082,9 +13176,11 @@ static int32_t makeVtableMetaScanTable(STranslateContext* pCxt, SRealTableNode**
   PAR_ERR_JRET(translateTable(pCxt, (SNode**)pScan, false));
   pCxt->refTable = false;
   pCxt->pParseCxt->async = tmpAsync;
+  if (NULL != pCq) pCq->dynamicSourceExpansion = savedExpansion;
   return code;
 
 _return:
+  if (NULL != pCq) pCq->dynamicSourceExpansion = savedExpansion;
   parserError("make vtable meta table failed");
   return code;
 }
@@ -13664,6 +13760,7 @@ _return:
 }
 
 static void setTableNameByColRef(SRealTableNode* pTable, SColRef* pRef) {
+  pTable->numPathSegments = pRef->refDbName[0] == '\0' ? 1 : 2;
   tstrncpy(pTable->table.dbName, pRef->refDbName, sizeof(pTable->table.dbName));
   tstrncpy(pTable->table.tableName, pRef->refTableName, sizeof(pTable->table.tableName));
   tstrncpy(pTable->table.tableAlias, pRef->refTableName, sizeof(pTable->table.tableAlias));
@@ -13784,6 +13881,17 @@ static int32_t createExtTableRefNode(STranslateContext* pCxt, const SColRef* pCo
     }
   }
 
+  if (NULL != pCxt->pParseCxt->pCqContext) {
+    SRealTableNode reference = {0};
+    reference.table.node.type = QUERY_NODE_REAL_TABLE;
+    reference.numPathSegments = pColRef->refSchemaName[0] ? 4 : (pColRef->refDbName[0] ? 3 : 2);
+    tstrncpy(reference.table.dbName, pColRef->refSourceName, sizeof(reference.table.dbName));
+    tstrncpy(reference.table.tableName, pColRef->refTableName, sizeof(reference.table.tableName));
+    tstrncpy(reference.extSeg[0], pColRef->refSourceName, sizeof(reference.extSeg[0]));
+    tstrncpy(reference.extSeg[1], pColRef->refDbName, sizeof(reference.extSeg[1]));
+    tstrncpy(reference.extSeg[2], pColRef->refSchemaName, sizeof(reference.extSeg[2]));
+    PAR_ERR_JRET(cqRecordExternalSource(pCxt->pParseCxt, &reference, pExtInfo, pExtNode));
+  }
   *ppNode = (SNode*)pExtNode;
   freeExtSourceInfo(pExtInfo);
   return TSDB_CODE_SUCCESS;
@@ -14416,6 +14524,9 @@ static int32_t ensureExternalRefTable(STranslateContext* pCxt, SVirtualTableNode
   SNode*  pExtRefNode = NULL;
   bool    savedAsync = pCxt->pParseCxt->async;
   bool    savedRefTable = pCxt->refTable;
+  SCqParseContext* pCq = pCxt->pParseCxt->pCqContext;
+  int32_t savedParent = NULL == pCq ? 0 : pCq->parentBindingId;
+  bool savedExpansion = NULL != pCq && pCq->dynamicSourceExpansion;
 
   *ppExtTable = (SExtTableNode*)findExternalRefTable(pVTable, pColRef);
   if (NULL != *ppExtTable) {
@@ -14424,6 +14535,12 @@ static int32_t ensureExternalRefTable(STranslateContext* pCxt, SVirtualTableNode
 
   pCxt->pParseCxt->async = false;
   pCxt->refTable = true;
+  if (NULL != pCq) {
+    pCq->parentBindingId = pVTable->cqBindingId;
+    pCq->dynamicSourceExpansion = savedExpansion || pVTable->cqBindingId == 0;
+    parserDebug("QID:0x%" PRIx64 " CQ delayed virtual dependency, parent:%d, dynamic:%d",
+                pCxt->pParseCxt->requestId, pCq->parentBindingId, pCq->dynamicSourceExpansion);
+  }
   bool explicitReference = pColRef->bindingKind == VTABLE_BINDING_REFERENCE ||
       tVtableReferenceForColumn(&pVTable->pMeta->referenceExt, pColRef->id) != NULL;
   PAR_ERR_JRET(createExtTableRefNode(pCxt, pColRef, explicitReference, &pExtRefNode));
@@ -14434,6 +14551,10 @@ static int32_t ensureExternalRefTable(STranslateContext* pCxt, SVirtualTableNode
 _return:
   pCxt->pParseCxt->async = savedAsync;
   pCxt->refTable = savedRefTable;
+  if (NULL != pCq) {
+    pCq->parentBindingId = savedParent;
+    pCq->dynamicSourceExpansion = savedExpansion;
+  }
   nodesDestroyNode(pExtRefNode);
   return code;
 }
@@ -14549,6 +14670,7 @@ static int32_t translateVirtualTable(STranslateContext* pCxt, SNode** pTable, SN
   }
 
   PAR_ERR_JRET(nodesMakeNode(QUERY_NODE_VIRTUAL_TABLE, (SNode**)&pVTable));
+  pVTable->cqBindingId = pRealTable->cqBindingId;
   tstrncpy(pVTable->table.dbName, pRealTable->table.dbName, sizeof(pVTable->table.dbName));
   tstrncpy(pVTable->table.tableName, pRealTable->table.tableName, sizeof(pVTable->table.tableName));
   tstrncpy(pVTable->table.tableAlias, pRealTable->table.tableAlias, sizeof(pVTable->table.tableAlias));
@@ -14991,6 +15113,67 @@ static int32_t checkExtTableWriteReject(STranslateContext* pCxt) {
 }
 #endif
 
+static int32_t cqRecordLocalSource(STranslateContext* pCxt, SRealTableNode* pTable, const SName* pName) {
+  SCqParseContext* pCq = pCxt->pParseCxt->pCqContext;
+  if (NULL == pCq || pCq->dynamicSourceExpansion) return TSDB_CODE_SUCCESS;
+  if (pTable->cqBindingId == 0) {
+    if (pCq->mode == CQ_QUERY_EXECUTE) return TSDB_CODE_TMQ_CQ_STALE_STATE;
+    PAR_ERR_RET(cqBindQuerySources(pCxt->pParseCxt, (SNode*)pTable, pCq->parentBindingId));
+  }
+  SCqSourceBinding* pBinding = taosArrayGet(pCq->pDefinition->sourceBindings, pTable->cqBindingId - 1);
+  if (NULL == pBinding || NULL == pTable->pMeta) return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  int8_t sourceKind = pTable->pMeta->tableType == TSDB_VIEW_TABLE ? CQ_SOURCE_LOCAL_VIEW : CQ_SOURCE_LOCAL_TABLE;
+  int64_t tableUid = pTable->pMeta->uid;
+  int64_t suid = pTable->pMeta->suid;
+  int8_t tableType = pTable->pMeta->tableType;
+  char database[TSDB_DB_FNAME_LEN] = {0};
+  PAR_ERR_RET(tNameGetFullDbName(pName, database));
+  int64_t dbUid = 0;
+  bool systemDatabase = strcmp(pName->dbname, TSDB_INFORMATION_SCHEMA_DB) == 0 ||
+                        strcmp(pName->dbname, TSDB_PERFORMANCE_SCHEMA_DB) == 0;
+  if (systemDatabase || tableType == TSDB_SYSTEM_TABLE) {
+    if (!systemDatabase || tableType != TSDB_SYSTEM_TABLE || tableUid != 0 || suid != 0 ||
+        NULL == getSysTableMeta(pName->dbname, pName->tname)) {
+      parserError("QID:0x%" PRIx64 " CQ invalid system source identity, binding:%d, type:%d",
+                  pCxt->pParseCxt->requestId, pBinding->bindingId, tableType);
+      return TSDB_CODE_TMQ_CQ_STALE_STATE;
+    }
+    sourceKind = CQ_SOURCE_SYSTEM_TABLE;
+  } else {
+    int32_t version = 0;
+    int32_t tableCount = 0;
+    int64_t stateTime = 0;
+    PAR_ERR_RET(getDBVgVersion(pCxt, database, &version, &dbUid, &tableCount, &stateTime));
+    if (dbUid == 0 || tableUid == 0) return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+  if (pCq->mode == CQ_QUERY_EXECUTE) {
+    if (qValidateCqExecutionLocalBinding(pBinding, sourceKind, dbUid, tableUid, suid, tableType,
+                                         database, pName->tname) != 0) {
+      parserError("QID:0x%" PRIx64 " CQ execution local source identity changed, binding:%d",
+                  pCxt->pParseCxt->requestId, pBinding->bindingId);
+      return TSDB_CODE_TMQ_CQ_STALE_STATE;
+    }
+    parserDebug("QID:0x%" PRIx64 " CQ execution local source identity verified, binding:%d",
+                pCxt->pParseCxt->requestId, pBinding->bindingId);
+    return TSDB_CODE_SUCCESS;
+  }
+  pBinding->sourceKind = sourceKind;
+  PAR_ERR_RET(tNameGetFullDbName(pName, pBinding->database));
+  tstrncpy(pBinding->table, pName->tname, sizeof(pBinding->table));
+  pBinding->tableUid = tableUid;
+  pBinding->suid = suid;
+  pBinding->tableType = tableType;
+  pBinding->dbUid = dbUid;
+  if (sourceKind == CQ_SOURCE_SYSTEM_TABLE) {
+    parserDebug("QID:0x%" PRIx64 " CQ system source bound, binding:%d, database:%s, table:%s",
+                pCxt->pParseCxt->requestId, pBinding->bindingId, pBinding->database, pBinding->table);
+    return TSDB_CODE_SUCCESS;
+  }
+  parserDebug("QID:0x%" PRIx64 " CQ local source bound, binding:%d, dbUid:%" PRId64 ", tableUid:%" PRId64,
+              pCxt->pParseCxt->requestId, pBinding->bindingId, pBinding->dbUid, pBinding->tableUid);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t translateRealTable(STranslateContext* pCxt, SNode** pTable, bool inJoin, bool* pLocalVstExpanded) {
   SSelectStmt*    pCurrSmt = (SSelectStmt*)(pCxt->pCurrStmt);
   SRealTableNode* pRealTable = (SRealTableNode*)*pTable;
@@ -15292,13 +15475,19 @@ static int32_t translateRealTable(STranslateContext* pCxt, SNode** pTable, bool 
       goto _return;
     }
 
+    PAR_ERR_JRET(cqRecordLocalSource(pCxt, pRealTable, &name));
 #ifdef TD_ENTERPRISE
     if (TSDB_VIEW_TABLE == pRealTable->pMeta->tableType && (!pCurrSmt->tagScan || pCxt->pParseCxt->biMode)) {
       if (!pCxt->pMetaCache || !pCxt->pParseCxt->parseSqlFp) {
         return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_OPS_NOT_SUPPORT,
                                        "Cannot expand view %s.%s in this parsing context", name.dbname, name.tname);
       }
-      PAR_RET(translateView(pCxt, pTable, &name, inJoin));
+      SCqParseContext* pCq = pCxt->pParseCxt->pCqContext;
+      int32_t parentBindingId = NULL == pCq ? 0 : pCq->parentBindingId;
+      if (NULL != pCq) pCq->parentBindingId = pRealTable->cqBindingId;
+      code = translateView(pCxt, pTable, &name, inJoin);
+      if (NULL != pCq) pCq->parentBindingId = parentBindingId;
+      PAR_RET(code);
     }
     PAR_ERR_JRET(translateAudit(pCxt, pRealTable, &name));
 #endif
@@ -15327,9 +15516,13 @@ static int32_t translateRealTable(STranslateContext* pCxt, SNode** pTable, bool 
         // catalog lookups (meta/vgroup) while expanding and translating the leaf subqueries, then
         // restore the original mode. Mirrors setVSuperTableRefScanVgroupList's async toggle.
         bool savedAsync = pCxt->pParseCxt->async;
+        SCqParseContext* pCq = pCxt->pParseCxt->pCqContext;
+        bool savedExpansion = NULL != pCq && pCq->dynamicSourceExpansion;
+        if (NULL != pCq) pCq->dynamicSourceExpansion = true;
         pCxt->pParseCxt->async = false;
         code = rewriteNonLeafVstQuery(pCxt, pTable, pRealTable, inJoin);
         pCxt->pParseCxt->async = savedAsync;
+        if (NULL != pCq) pCq->dynamicSourceExpansion = savedExpansion;
         PAR_ERR_JRET(code);
         if (nodeType(*pTable) == QUERY_NODE_TEMP_TABLE) {
           if (pLocalVstExpanded) *pLocalVstExpanded = true;
@@ -15339,7 +15532,11 @@ static int32_t translateRealTable(STranslateContext* pCxt, SNode** pTable, bool 
       }
       bool savedAsync = pCxt->pParseCxt->async;
       pCxt->pParseCxt->async = false;
+      SCqParseContext* pCq = pCxt->pParseCxt->pCqContext;
+      int32_t parentBindingId = NULL == pCq ? 0 : pCq->parentBindingId;
+      if (NULL != pCq) pCq->parentBindingId = pRealTable->cqBindingId;
       code = translateVirtualTable(pCxt, pTable, &name);
+      if (NULL != pCq) pCq->parentBindingId = parentBindingId;
       pCxt->pParseCxt->async = savedAsync;
       PAR_RET(code);
     }
@@ -15561,7 +15758,8 @@ static int32_t translateTextTableCell(STranslateContext* pCxt, SNode** pCell, SD
     return DEAL_RES_ERROR == translateValueImpl(pCxt, (SValueNode*)*pCell, targetDt, false)
                ? pCxt->errCode : TSDB_CODE_SUCCESS;
   }
-  if (QUERY_NODE_FUNCTION != nodeType(*pCell)) {
+  if (QUERY_NODE_FUNCTION != nodeType(*pCell) &&
+      !(NULL != pCxt->pParseCxt->pCqContext && QUERY_NODE_CQ_WINDOW_PARAM == nodeType(*pCell))) {
     return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_WRONG_VALUE_TYPE,
                                    "TEXT values must be constants");
   }
@@ -15576,6 +15774,9 @@ static int32_t translateTextTableCell(STranslateContext* pCxt, SNode** pCell, SD
   pFunc->tz = pCxt->pParseCxt->timezone;
   tstrncpy(pFunc->tzName, pCxt->pParseCxt->timezoneName, TD_TIMEZONE_LEN);
   pFunc->charsetCxt = pCxt->pParseCxt->charsetCxt;
+  if (NULL != pCxt->pParseCxt->pCqContext && pCxt->pParseCxt->pCqContext->mode == CQ_QUERY_ANALYSE) {
+    return TSDB_CODE_SUCCESS;
+  }
   PAR_ERR_RET(scalarCalculateConstants(*pCell, pCell));
   if (QUERY_NODE_VALUE != nodeType(*pCell)) {
     return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_WRONG_VALUE_TYPE,
@@ -15771,7 +15972,22 @@ static int32_t translateTextTable(STranslateContext* pCxt, SNode** pTable) {
   pTextTable->table.precision = getPrecisionFromCurrStmt(pCxt->pCurrStmt, TSDB_TIME_PRECISION_MILLI);
 
   // 4. Build SSDataBlock binary from raw values (also sets isSortedByTs)
-  PAR_ERR_JRET(buildTextTableBlockBuf(pCxt, pTextTable));
+  if (NULL != pCxt->pParseCxt->pCqContext && pCxt->pParseCxt->pCqContext->mode == CQ_QUERY_ANALYSE) {
+    SNode* pRow = NULL;
+    FOREACH(pRow, pTextTable->pRows) {
+      SListCell* pDefinition = pTextTable->pColDefs->pHead;
+      SListCell* pCell = ((SNodeListNode*)pRow)->pNodeList->pHead;
+      while (NULL != pCell) {
+        PAR_ERR_JRET(translateTextTableCell(pCxt, &pCell->pNode, ((SColumnDefNode*)pDefinition->pNode)->dataType));
+        pCell = pCell->pNext;
+        pDefinition = pDefinition->pNext;
+      }
+    }
+    parserDebug("QID:0x%" PRIx64 " CQ TEXT materialization deferred, rows:%d", pCxt->pParseCxt->requestId,
+                pTextTable->rowCount);
+  } else {
+    PAR_ERR_JRET(buildTextTableBlockBuf(pCxt, pTextTable));
+  }
 
   // 5. Register namespace so columns can be resolved
   PAR_ERR_JRET(addNamespace(pCxt, pTextTable));
@@ -16284,7 +16500,10 @@ static int32_t translateFileTable(STranslateContext* pCxt, SNode** pTable) {
   pFile->table.precision = getPrecisionFromCurrStmt(pCxt->pCurrStmt, TSDB_TIME_PRECISION_MILLI);
 
   /* 5. Build SSDataBlock binary from CSV file */
-  if (pCxt->origStmtType != QUERY_NODE_DESCRIBE_STREAM_STMT) {
+  if (NULL != pCxt->pParseCxt->pCqContext && pCxt->pParseCxt->pCqContext->mode == CQ_QUERY_ANALYSE) {
+    parserDebug("QID:0x%" PRIx64 " CQ FILE materialization deferred, columns:%d", pCxt->pParseCxt->requestId,
+                pFile->colCount);
+  } else if (pCxt->origStmtType != QUERY_NODE_DESCRIBE_STREAM_STMT) {
     PAR_ERR_JRET(buildFileTableBlockBuf(pCxt, pFile));
   }
 
@@ -18093,6 +18312,10 @@ static int32_t convertFillValue(STranslateContext* pCxt, SDataType dt, SNodeList
   }
   SNode*  pCastFunc = NULL;
   int32_t code = createCastFunc(pCxt, pCell->pNode, dt, &pCastFunc);
+  if (TSDB_CODE_SUCCESS == code && cqRuntimeDependent(pCxt, pCell->pNode)) {
+    pCell->pNode = pCastFunc;
+    return TSDB_CODE_SUCCESS;
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = scalarCalculateConstants(pCastFunc, &pCell->pNode);
   }
@@ -19484,7 +19707,7 @@ static int32_t getQueryTimeRange(STranslateContext* pCxt, SNode** pWhere,
                                  STimeWindow* pTimeRange,
                                  SNode** pTimeRangeExpr, SNode* pFromTable,
                                  SNode* windowKey) {
-  if (NULL == *pWhere) {
+  if (NULL == *pWhere || cqRuntimeDependent(pCxt, *pWhere)) {
     TAOS_SET_OBJ_ALIGNED(pTimeRange, TSWINDOW_INITIALIZER);
     return TSDB_CODE_SUCCESS;
   }
@@ -21743,7 +21966,7 @@ static int32_t translateInterpFill(STranslateContext* pCxt, SSelectStmt* pSelect
   // For degraded timeline interp, RANGE clause has a non-primary timestamp col.
   // getQueryTimeRange returns TSWINDOW_INITIALIZER since filterPartitionCond won't
   // recognize it as primary key. Retry extraction directly from pRange.
-  if (TSDB_CODE_SUCCESS == code && NULL != pSelect->pRange) {
+  if (TSDB_CODE_SUCCESS == code && NULL != pSelect->pRange && !cqRuntimeDependent(pCxt, pSelect->pRange)) {
     if (TSWINDOW_IS_EQUAL(pFill->timeRange, TSWINDOW_INITIALIZER)) {
       SNode* pCondCopy = NULL;
       code = nodesCloneNode(pSelect->pRange, &pCondCopy);
@@ -21867,7 +22090,8 @@ static int32_t translateInterp(STranslateContext* pCxt, SSelectStmt* pSelect) {
     code = translateExpr(pCxt, &pSelect->pRange);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    pSelect->interpRangeParamDependent = queryTimeRangeDependsOnParam(pSelect->pRange, false);
+    pSelect->interpRangeParamDependent = queryTimeRangeDependsOnParam(pSelect->pRange, false) ||
+                                        cqRuntimeDependent(pCxt, pSelect->pRange);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = translateInterpEvery(pCxt, &pSelect->pEvery);
@@ -22446,7 +22670,8 @@ static int32_t translateWhere(STranslateContext* pCxt, SSelectStmt* pSelect) {
     markTrueOnlyWhereMembershipOps(pSelect->pWhere);
   }
   PAR_ERR_RET(translateExpr(pCxt, &pSelect->pWhere));
-  pSelect->timeRangeParamDependent = queryTimeRangeDependsOnParam(pSelect->pWhere, true);
+  pSelect->timeRangeParamDependent = queryTimeRangeDependsOnParam(pSelect->pWhere, true) ||
+                                   cqRuntimeDependent(pCxt, pSelect->pWhere);
   // JOIN bounds can use a different unit on each side. Wait for INTERVAL
   // to resolve its implicit timestamp before intersecting those bounds.
   if (!isJoinInterval(pSelect)) {
@@ -25637,6 +25862,13 @@ static int32_t fillCmdSql(STranslateContext* pCxt, int16_t msgType, void* pReq) 
   size_t      sqlLen = pCxt->pParseCxt->sqlLen;
 
   switch (msgType) {
+    case TDMT_MND_CQ_CREATE: {
+      SCqCreateReq* pCreate = pReq;
+      const char* pOriginal = pCxt->pParseCxt->pOriginalSql;
+      pCreate->auditSql = taosStrdup(NULL == pOriginal ? sql : pOriginal);
+      if (NULL == pCreate->auditSql) return terrno;
+      break;
+    }
     case TDMT_MND_CREATE_DB: {
       FILL_CMD_SQL(sql, sqlLen, pCmdReq, SCreateDbReq, pReq);
       break;
@@ -29630,6 +29862,16 @@ static int32_t checkCreateTopic(STranslateContext* pCxt, SCreateTopicStmt* pStmt
 }
 
 static int32_t translateCreateTopic(STranslateContext* pCxt, SCreateTopicStmt* pStmt) {
+  if (NULL != pStmt->pCqOptions) {
+    SCqCreateReq request = {0};
+    int32_t code = buildCqCreateRequest(pCxt, pStmt, &request);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = buildCmdMsg(pCxt, TDMT_MND_CQ_CREATE, (FSerializeFunc)tSerializeSCqCreateReq, &request);
+    }
+    tFreeSCqCreateReq(&request);
+    return code;
+  }
+
   SCMCreateTopicReq createReq = {0};
   int32_t           code = checkCreateTopic(pCxt, pStmt);
   if (TSDB_CODE_SUCCESS == code) {
@@ -40947,6 +41189,8 @@ static int32_t translateQuery(STranslateContext* pCxt, SNode* pNode) {
     case QUERY_NODE_DROP_TOPIC_STMT:
       code = translateDropTopic(pCxt, (SDropTopicStmt*)pNode);
       break;
+    case QUERY_NODE_SEEK_TOPIC_STMT:
+      break;
     case QUERY_NODE_DROP_CGROUP_STMT:
       code = translateDropCGroup(pCxt, (SDropCGroupStmt*)pNode);
       break;
@@ -45887,14 +46131,43 @@ int32_t getExternalSourceInfoImpl(SParseContext* pParseCxt, SParseMetaCache* pMe
                                  const char* sourceName, SExtSourceInfo** pExtInfo) {
   int32_t code = TSDB_CODE_SUCCESS;
   *pExtInfo = NULL;
+  SCqParseContext* pCq = pParseCxt->pCqContext;
+  if (NULL != pCq && NULL != pCq->pExtSourceSnapshots) {
+    SExtSourceInfo** ppSnapshot = taosHashGet(pCq->pExtSourceSnapshots, sourceName, strlen(sourceName));
+    if (NULL != ppSnapshot) {
+      *pExtInfo = extSourceInfoDup(*ppSnapshot);
+      return NULL == *pExtInfo ? terrno : TSDB_CODE_SUCCESS;
+    }
+  }
   if (pParseCxt->async) {
+    if (NULL != pCq && (NULL == pMetaCache || !pMetaCache->cqSourceBinding)) {
+      return TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+    }
     code = getExtSourceInfoFromCache(pMetaCache, sourceName, pExtInfo);
   } else {
     SRequestConnInfo conn = {.pTrans = pParseCxt->pTransporter,
                              .requestId = pParseCxt->requestId,
                              .requestObjRefId = pParseCxt->requestRid,
                              .mgmtEps = pParseCxt->mgmtEpSet};
-    code = catalogSyncGetExtSourceInfo(pParseCxt->pCatalog, &conn, sourceName, pExtInfo);
+    code = NULL == pCq ? catalogSyncGetExtSourceInfo(pParseCxt->pCatalog, &conn, sourceName, pExtInfo) :
+                        catalogSyncGetCqSourceBinding(pParseCxt->pCatalog, &conn, sourceName, pExtInfo);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pCq && NULL != *pExtInfo) {
+    if ((*pExtInfo)->sourceInstanceId == 0) {
+      code = TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+    } else {
+      SExtSourceInfo* pSnapshot = extSourceInfoDup(*pExtInfo);
+      if (NULL == pSnapshot) {
+        code = terrno;
+      } else {
+        code = taosHashPut(pCq->pExtSourceSnapshots, sourceName, strlen(sourceName), &pSnapshot, sizeof(pSnapshot));
+        if (TSDB_CODE_SUCCESS != code) freeExtSourceInfo(pSnapshot);
+      }
+    }
+    if (TSDB_CODE_SUCCESS != code) {
+      freeExtSourceInfo(*pExtInfo);
+      *pExtInfo = NULL;
+    }
   }
   if (TSDB_CODE_SUCCESS != code && TSDB_CODE_EXT_SOURCE_NOT_FOUND != code) {
     parserError("QID:0x%" PRIx64 ", getExternalSourceInfo error, code:%s, sourceName:%s", pParseCxt->requestId,

@@ -1406,6 +1406,10 @@ static int32_t vnodeProcessWriteMsgImpl(SVnode *pVnode, SRpcMsg *pMsg, int64_t v
       code = tqProcessOffsetCommitReq(pVnode->pTq, ver, pReq, len);
       TSDB_CHECK_CODE(code, lino, _err);
       break;
+    case TDMT_VND_TMQ_COMMIT_CURSOR:
+      code = tqProcessCursorCommitReq(pVnode->pTq, ver, pReq, len);
+      TSDB_CHECK_CODE(code, lino, _err);
+      break;
 #endif
     case TDMT_VND_ALTER_CONFIRM:
       needCommit = pVnode->config.hashChange;
@@ -1511,12 +1515,22 @@ _err:
 }
 
 int32_t vnodePreprocessQueryMsg(SVnode *pVnode, SRpcMsg *pMsg) {
-  if (TDMT_SCH_QUERY != pMsg->msgType && TDMT_SCH_MERGE_QUERY != pMsg->msgType) {
+  if (TDMT_SCH_QUERY != pMsg->msgType && TDMT_SCH_MERGE_QUERY != pMsg->msgType &&
+      TDMT_SCH_CQ_QUERY != pMsg->msgType) {
     return 0;
   }
 
   int32_t qType = 0;
-  return qWorkerPreprocessQueryMsg(pVnode->pQuery, pMsg, (TDMT_SCH_QUERY == pMsg->msgType), &qType);
+  bool    chkGrant = (TDMT_SCH_QUERY == pMsg->msgType);
+  if (TDMT_SCH_CQ_QUERY == pMsg->msgType) {
+    SSubQueryMsg queryMsg = {0};
+    if (tDeserializeSSubQueryMsg(pMsg->pCont, pMsg->contLen, &queryMsg) < 0) {
+      return TSDB_CODE_TMQ_CQ_STALE_STATE;
+    }
+    chkGrant = (TDMT_SCH_QUERY == queryMsg.cqOriginalMsgType);
+    tFreeSSubQueryMsg(&queryMsg);
+  }
+  return qWorkerPreprocessQueryMsg(pVnode->pQuery, pMsg, chkGrant, &qType);
 }
 
 static bool vnodeAllowFollowerRead(SVnode *pVnode, SRpcMsg *pMsg) {
@@ -1565,6 +1579,9 @@ int32_t vnodeProcessQueryMsg(SVnode *pVnode, SRpcMsg *pMsg, SQueueInfo *pInfo) {
   bool    redirected = false;
 
   switch (pMsg->msgType) {
+    case TDMT_SCH_CQ_QUERY_CAPABILITY:
+      return qWorkerProcessCqCapabilityMsg(pVnode, pVnode->pQuery, pMsg, CQ_WORKER_NODE_VNODE,
+                                           pVnode->config.vgId);
     case TDMT_SCH_QUERY:
       if (!syncIsReadyForRead(pVnode->sync) && !vnodeAllowFollowerRead(pVnode, pMsg)) {
         pMsg->code = (terrno) ? terrno : TSDB_CODE_SYN_NOT_LEADER;
@@ -1577,6 +1594,24 @@ int32_t vnodeProcessQueryMsg(SVnode *pVnode, SRpcMsg *pMsg, SQueueInfo *pInfo) {
       }
 
       return code;
+    case TDMT_SCH_CQ_QUERY: {
+      SSubQueryMsg queryMsg = {0};
+      if (tDeserializeSSubQueryMsg(pMsg->pCont, pMsg->contLen, &queryMsg) < 0) {
+        return TSDB_CODE_TMQ_CQ_STALE_STATE;
+      }
+      bool dataQuery = (TDMT_SCH_QUERY == queryMsg.cqOriginalMsgType);
+      tFreeSSubQueryMsg(&queryMsg);
+      if (dataQuery && !syncIsReadyForRead(pVnode->sync) && !vnodeAllowFollowerRead(pVnode, pMsg)) {
+        pMsg->code = (terrno) ? terrno : TSDB_CODE_SYN_NOT_LEADER;
+        redirected = true;
+      }
+      code = qWorkerProcessQueryMsg(&handle, pVnode->pQuery, pMsg, 0);
+      if (redirected && code == TSDB_CODE_SUCCESS) {
+        vnodeRedirectRpcMsg(pVnode, pMsg, pMsg->code);
+        return 0;
+      }
+      return code;
+    }
     case TDMT_SCH_MERGE_QUERY:
       return qWorkerProcessQueryMsg(&handle, pVnode->pQuery, pMsg, 0);
     case TDMT_SCH_QUERY_CONTINUE:
@@ -1657,14 +1692,16 @@ int32_t vnodeProcessFetchMsg(SVnode *pVnode, SRpcMsg *pMsg, SQueueInfo *pInfo) {
   const STraceId *trace = &pMsg->info.traceId;
   vDebug("vgId:%d, msg:%s, %p in fetch queue is processing, %" PRIx64 ":%" PRIx64, 
     pVnode->config.vgId, TMSG_INFO(pMsg->msgType), pMsg, TRACE_GET_ROOTID(trace), TRACE_GET_MSGID(trace));
-  if ((pMsg->msgType == TDMT_SCH_FETCH || pMsg->msgType == TDMT_VND_TABLE_META || pMsg->msgType == TDMT_VND_TABLE_CFG ||
+  if ((pMsg->msgType == TDMT_SCH_FETCH || pMsg->msgType == TDMT_SCH_CQ_FETCH ||
+       pMsg->msgType == TDMT_VND_TABLE_META || pMsg->msgType == TDMT_VND_TABLE_CFG ||
        pMsg->msgType == TDMT_VND_BATCH_META || pMsg->msgType == TDMT_VND_TABLE_NAME ||
        pMsg->msgType == TDMT_VND_VSUBTABLES_META || pMsg->msgType == TDMT_VND_VSTB_REF_DBS ||
        pMsg->msgType == TDMT_VND_CHECK_HAS_CTB ||
        pMsg->msgType == TDMT_VND_CHECK_STB_ALTER_NAME ||
       pMsg->msgType == TDMT_VND_VTB_TAG_COND) &&
       !syncIsReadyForRead(pVnode->sync) &&
-      !(pMsg->msgType == TDMT_SCH_FETCH && vnodeAllowFollowerFetch(pVnode, pMsg))) {
+      !((pMsg->msgType == TDMT_SCH_FETCH || pMsg->msgType == TDMT_SCH_CQ_FETCH) &&
+        vnodeAllowFollowerFetch(pVnode, pMsg))) {
     vnodeRedirectRpcMsg(pVnode, pMsg, terrno);
     return 0;
   }
@@ -1672,6 +1709,7 @@ int32_t vnodeProcessFetchMsg(SVnode *pVnode, SRpcMsg *pMsg, SQueueInfo *pInfo) {
   switch (pMsg->msgType) {
     case TDMT_SCH_FETCH:
     case TDMT_SCH_MERGE_FETCH:
+    case TDMT_SCH_CQ_FETCH:
       return qWorkerProcessFetchMsg(pVnode, pVnode->pQuery, pMsg, 0);
     case TDMT_SCH_FETCH_RSP:
       return qWorkerProcessRspMsg(pVnode, pVnode->pQuery, pMsg, NULL, 0);

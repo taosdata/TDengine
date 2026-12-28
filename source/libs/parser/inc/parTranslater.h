@@ -30,6 +30,10 @@ extern "C" {
 
 typedef struct SCorrelationSemanticContext SCorrelationSemanticContext;
 
+int32_t cqBindQuerySources(SParseContext* pParseCxt, SNode* pQuery, int32_t parentBindingId);
+int32_t cqRecordExternalSource(SParseContext* pParseCxt, SRealTableNode* pTable,
+                               const SExtSourceInfo* pSource, const SExtTableNode* pExternal);
+
 typedef struct STranslateContext {
   SParseContext*           pParseCxt;
   int32_t                  errCode;

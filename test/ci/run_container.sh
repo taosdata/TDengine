@@ -645,12 +645,13 @@ fi
 # standalone callers, which do not have a worker cleanup owner.
 _ci_remove_flag=--rm
 [[ "${CI_WORKER_MANAGED_CONTAINER:-0}" != 1 ]] || _ci_remove_flag=""
+_ci_min_reserved_mb=${CI_MIN_RESERVED_MEMORY_MB:-1024}
 
 echo "docker run \
     ${name_param:+$name_param }--privileged=true ${fq_oracle_shm} \
     $asan_env \
     $mock_env \
-    -e CI_MIN_RESERVED_MEMORY_MB=${CI_MIN_RESERVED_MEMORY_MB:-2048} \
+    -e CI_MIN_RESERVED_MEMORY_MB=${_ci_min_reserved_mb} \
     -v $REP_MOUNT_PARAM \
     ${REP_MOUNT_INTERNAL:+-v $REP_MOUNT_INTERNAL} \
     ${connector_args[@]+"${connector_args[@]}"} \
@@ -673,7 +674,7 @@ echo "[ci-timing] stage=docker-run event=start"
     $mock_env \
     -e CI_CONTAINER_EXIT_MARKER="$CONTAINER_TESTDIR/test/.ci-container-exit" \
     -e CI_TEST_COMMAND_EXIT_MARKER="$CONTAINER_TESTDIR/test/.ci-test-command-exit" \
-    -e "CI_MIN_RESERVED_MEMORY_MB=${CI_MIN_RESERVED_MEMORY_MB:-2048}" \
+    -e "CI_MIN_RESERVED_MEMORY_MB=${_ci_min_reserved_mb}" \
     -v $REP_MOUNT_PARAM \
     ${REP_MOUNT_INTERNAL:+-v $REP_MOUNT_INTERNAL} \
     ${connector_args[@]+"${connector_args[@]}"} \

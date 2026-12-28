@@ -157,6 +157,9 @@ int64_t tmq_position(tmq_t* tmq, const char* pTopicName, int32_t vgId) {
     tqErrorC("invalid tmq handle, null");
     return TSDB_CODE_INVALID_PARA;
   }
+  if (tmqCqIsTopic(tmq, pTopicName)) {
+    return tmqCqPosition(tmq, pTopicName, vgId);
+  }
 
   char tname[TSDB_TOPIC_FNAME_LEN] = {0};
   buildTopicFullName(tmq, pTopicName, tname);
@@ -222,6 +225,9 @@ int64_t tmq_committed(tmq_t* tmq, const char* pTopicName, int32_t vgId) {
   if (tmq == NULL || pTopicName == NULL) {
     tqErrorC("invalid tmq handle, null");
     return TSDB_CODE_INVALID_PARA;
+  }
+  if (tmqCqIsTopic(tmq, pTopicName)) {
+    return tmqCqCommitted(tmq, pTopicName, vgId);
   }
 
   char tname[TSDB_TOPIC_FNAME_LEN] = {0};
@@ -485,6 +491,9 @@ int32_t tmq_get_topic_assignment(tmq_t* tmq, const char* pTopicName, tmq_topic_a
     tqErrorC("invalid tmq handle, null");
     return TSDB_CODE_INVALID_PARA;
   }
+  if (tmqCqIsTopic(tmq, pTopicName)) {
+    return tmqCqGetAssignment(tmq, pTopicName, assignment, numOfAssignment);
+  }
   *numOfAssignment = 0;
   *assignment = NULL;
   SMqVgCommon* pCommon = NULL;
@@ -586,6 +595,9 @@ int32_t tmq_offset_seek(tmq_t* tmq, const char* pTopicName, int32_t vgId, int64_
   if (tmq == NULL || pTopicName == NULL) {
     tqErrorC("invalid tmq handle, null");
     return TSDB_CODE_INVALID_PARA;
+  }
+  if (tmqCqIsTopic(tmq, pTopicName)) {
+    return tmqCqSeek(tmq, pTopicName, vgId, offset);
   }
 
   char tname[TSDB_TOPIC_FNAME_LEN] = {0};

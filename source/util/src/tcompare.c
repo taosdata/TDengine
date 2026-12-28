@@ -2322,6 +2322,354 @@ int32_t taosCheckRegexValue(const void *value, int32_t type, void *charsetCxt) {
   return code;
 }
 
+struct SRegexMatcher {
+  bool    isEmpty;
+  int32_t opts;
+  void   *charsetCxt;
+#ifndef WINDOWS
+  SRegexPool **reference;
+  SRegexPool  *pool;
+#elif defined(USE_PCRE2)
+  pcre2_code *utfCode;
+#endif
+};
+
+#ifndef WINDOWS
+static int32_t regexMatcherExec(SRegexMatcher *matcher, const char *string, size_t count, regmatch_t *matches,
+                                int32_t flags) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  // Query kill is cooperative: executor longjmps only after this function
+  // returns. Defer pthread cancellation too, until locale, slot and the
+  // match call have all been restored.
+  code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
+  if (code != 0) return code;
+  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
+  if (code != 0) {
+    (void)taosThreadSetCancelType(previousType, NULL);
+    return code;
+  }
+  SRegexPool *pool = matcher->pool;
+  int32_t slot = -1;
+  (void)taosThreadMutexLock(&pool->mutex);
+  while (slot < 0) {
+    for (int32_t i = 0; i < pool->count; ++i) {
+      if (!pool->busy[i]) {
+        slot = i;
+        pool->busy[i] = true;
+        break;
+      }
+    }
+    if (slot < 0) {
+      code = taosThreadCondWait(&pool->available, &pool->mutex);
+      if (code != 0) break;
+    }
+  }
+  (void)taosThreadMutexUnlock(&pool->mutex);
+  if (slot >= 0) {
+    if (code == TSDB_CODE_SUCCESS) {
+      locale_t previous = uselocale(pool->locale);
+      if (previous == (locale_t)0) {
+        code = TAOS_SYSTEM_ERROR(ERRNO);
+        uError("failed to select regex matching locale, code:%d", code);
+      } else {
+        int32_t result = regexec(&pool->slots[slot], string, count, matches, flags);
+        (void)uselocale(previous);
+        if (result == REG_NOMATCH) code = 1;
+        else if (result != 0) code = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+      }
+    }
+    (void)taosThreadMutexLock(&pool->mutex);
+    pool->busy[slot] = false;
+    (void)taosThreadCondSignal(&pool->available);
+    (void)taosThreadMutexUnlock(&pool->mutex);
+  }
+  atomic_store_64(&pool->lastUsed, taosGetTimestampSec());
+  (void)taosThreadSetCancelState(previousCancel, NULL);
+  (void)taosThreadSetCancelType(previousType, NULL);
+  return code;
+}
+#else
+static int32_t winRegexMatcherExec(SRegexMatcher *matcher, const char *string, size_t count, regmatch_t *matches,
+                                   int32_t flags) {
+#ifndef USE_PCRE2
+  (void)matcher;
+  (void)string;
+  (void)count;
+  (void)matches;
+  (void)flags;
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+#else
+  if (matcher->utfCode == NULL) return TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+  int32_t result = TSDB_CODE_SUCCESS;
+  void   *utf8 = taosConvInit("UTF-8");
+  if (utf8 == NULL) return TSDB_CODE_CHARSET_CONVERT_ERROR;
+  char             *subject = NULL;
+  pcre2_match_data *data = NULL;
+  result = taosMbsToMbs(string, strlen(string), matcher->charsetCxt, utf8, &subject, NULL);
+  if (result != 0) goto _exit;
+  data = pcre2_match_data_create_from_pattern(matcher->utfCode, NULL);
+  if (data == NULL) {
+    result = TSDB_CODE_OUT_OF_MEMORY;
+    goto _exit;
+  }
+  result = pcre2_match(matcher->utfCode, (PCRE2_SPTR)subject, PCRE2_ZERO_TERMINATED, 0,
+                       flags & REG_NOTBOL ? PCRE2_NOTBOL : 0, data, NULL);
+  if (result == PCRE2_ERROR_NOMATCH) {
+    result = 1;
+    goto _exit;
+  }
+  if (result < 0) {
+    result = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+    goto _exit;
+  }
+  result = 0;
+  PCRE2_SIZE *offsets = pcre2_get_ovector_pointer(data);
+  uint32_t    groups = pcre2_get_ovector_count(data);
+  for (size_t i = 0; i < count; ++i) {
+    matches[i].rm_so = matches[i].rm_eo = -1;
+    if (i >= groups || offsets[2 * i] == PCRE2_UNSET) continue;
+    // Return byte offsets in the caller's encoding, not PCRE2's UTF-8 buffer.
+    for (int32_t end = 0; end < 2; ++end) {
+      int32_t bytes = 0;
+      size_t  characters = 0;
+      for (size_t j = 0; j < offsets[2 * i + end]; ++j) {
+        if (((unsigned char)subject[j] & 0xc0) != 0x80) ++characters;
+      }
+      result = taosMbsCharOffset(string, strlen(string), characters, matcher->charsetCxt, &bytes);
+      if (result != 0) goto _exit;
+      if (end == 0) matches[i].rm_so = bytes;
+      else matches[i].rm_eo = bytes;
+    }
+  }
+_exit:
+  if (data != NULL) pcre2_match_data_free(data);
+  taosMemoryFree(subject);
+  return result;
+#endif
+}
+#endif
+
+int32_t taosRegexMatcherAcquire(const char *pattern, int32_t opts, void *charsetCxt, SRegexMatcher **matcher) {
+  if (pattern == NULL || matcher == NULL) return TSDB_CODE_INVALID_PARA;
+  *matcher = NULL;
+  SRegexMatcher *m = taosMemoryCalloc(1, sizeof(*m));
+  if (m == NULL) return terrno;
+  m->isEmpty = pattern[0] == 0;
+  m->opts = opts;
+  m->charsetCxt = charsetCxt;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (m->isEmpty) {
+    *matcher = m;
+    return TSDB_CODE_SUCCESS;
+  }
+#ifdef WINDOWS
+#ifndef USE_PCRE2
+  code = TSDB_CODE_OPS_NOT_SUPPORT;
+#else
+  // Cached objects outlive the query whose memory pool happens to be active.
+  bool poolEnabled = false;
+  bool randomErrors = false;
+  (void)poolEnabled;
+  (void)randomErrors;
+  taosSaveDisableMemPoolUsage(poolEnabled, randomErrors);
+  void *utf8 = taosConvInit("UTF-8");
+  char *expression = NULL;
+  if (utf8 == NULL) {
+    code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+  } else if (taosMbsToMbs(pattern, strlen(pattern), charsetCxt, utf8, &expression, NULL) != 0) {
+    code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+  } else {
+    int32_t    errorCode = 0;
+    PCRE2_SIZE errorOffset = 0;
+    m->utfCode = pcre2_compile((PCRE2_SPTR)expression, PCRE2_ZERO_TERMINATED, winRegexOptions(opts), &errorCode,
+                               &errorOffset, NULL);
+    if (m->utfCode == NULL) {
+      PCRE2_UCHAR msg[256] = {0};
+      (void)pcre2_get_error_message(errorCode, msg, sizeof(msg));
+      uDebug("failed to compile regex pattern %s, reason:%s", pattern, (char *)msg);
+      code = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+    }
+  }
+  taosMemoryFree(expression);
+  taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
+#endif
+#else
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
+    if (code != TSDB_CODE_SUCCESS) {
+      (void)taosThreadSetCancelType(previousType, NULL);
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS) {
+    // Cached objects outlive the query whose memory pool happens to be active.
+    bool poolEnabled = false;
+    bool randomErrors = false;
+    (void)poolEnabled;
+    (void)randomErrors;
+    taosSaveDisableMemPoolUsage(poolEnabled, randomErrors);
+    code = regexPoolAcquire(pattern, regexCanonicalCharset(taosConvCharset(charsetCxt)), opts, &m->reference);
+    if (code == TSDB_CODE_SUCCESS) m->pool = *m->reference;
+    taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
+    (void)taosThreadSetCancelState(previousCancel, NULL);
+    (void)taosThreadSetCancelType(previousType, NULL);
+  }
+#endif
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(m);
+    return code;
+  }
+  *matcher = m;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t taosRegexMatcherAcquireValue(const void *value, int32_t type, int32_t opts, void *charsetCxt,
+                                     SRegexMatcher **matcher) {
+  if (matcher == NULL) return TSDB_CODE_INVALID_PARA;
+  *matcher = NULL;
+  char   *pattern = NULL;
+  int32_t code = regexValueToString(value, type, charsetCxt, &pattern);
+  if (code == TSDB_CODE_SUCCESS) code = taosRegexMatcherAcquire(pattern, opts, charsetCxt, matcher);
+  taosMemoryFree(pattern);
+  return code;
+}
+
+void taosRegexMatcherRelease(SRegexMatcher *matcher) {
+  if (matcher == NULL) return;
+#ifndef WINDOWS
+  bool    cancelProtected = false;
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  if (matcher->reference != NULL && matcher->pool != NULL && sRegexCache.poolHash != NULL) {
+    // Query kill is cooperative: executor longjmps only after this function
+    // returns. Defer pthread cancellation too, until the cached pool reference
+    // has been returned. Change type before state to close the queued-SIGCANCEL
+    // race on older glibc; disabling the state alone does not protect this
+    // critical section.
+    int32_t code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
+    if (code == 0) {
+      code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
+      if (code == 0) {
+        cancelProtected = true;
+      } else {
+        (void)taosThreadSetCancelType(previousType, NULL);
+      }
+    }
+    // Cached objects outlive the query whose memory pool happens to be active.
+    bool poolEnabled = false;
+    bool randomErrors = false;
+    (void)poolEnabled;
+    (void)randomErrors;
+    taosSaveDisableMemPoolUsage(poolEnabled, randomErrors);
+    atomic_store_64(&matcher->pool->lastUsed, taosGetTimestampSec());
+    taosHashRelease(sRegexCache.poolHash, matcher->reference);
+    matcher->reference = NULL;
+    matcher->pool = NULL;
+    taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
+  }
+#elif defined(USE_PCRE2)
+  if (matcher->utfCode != NULL) pcre2_code_free(matcher->utfCode);
+#endif
+  taosMemoryFree(matcher);
+#ifndef WINDOWS
+  if (cancelProtected) {
+    // A pending cancellation may take effect here, after all scoped state is gone.
+    (void)taosThreadSetCancelState(previousCancel, NULL);
+    (void)taosThreadSetCancelType(previousType, NULL);
+  }
+#endif
+}
+
+int32_t taosRegexMatcherCaptures(SRegexMatcher *matcher, const char *string, size_t count, regmatch_t *matches,
+                                 int32_t flags) {
+  if (matcher == NULL || string == NULL) return TSDB_CODE_INVALID_PARA;
+  if (count > 0 && matches == NULL) return TSDB_CODE_INVALID_PARA;
+  if (matcher->isEmpty) {
+    for (size_t i = 0; i < count; ++i) {
+      matches[i].rm_so = matches[i].rm_eo = i == 0 ? 0 : -1;
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+#ifdef WINDOWS
+  return winRegexMatcherExec(matcher, string, count, matches, flags);
+#else
+  if (matcher->pool == NULL) return TSDB_CODE_APP_ERROR;
+  return regexMatcherExec(matcher, string, count, matches, flags);
+#endif
+}
+
+int32_t taosRegexMatcherMatch(SRegexMatcher *matcher, const char *string) {
+  if (matcher == NULL || string == NULL) return TSDB_CODE_INVALID_PARA;
+  if (matcher->isEmpty) return 1;
+  return taosRegexMatcherCaptures(matcher, string, 0, NULL, 0);
+}
+
+int32_t taosRegexMatcherGroups(SRegexMatcher *matcher, const char *string, int32_t group, int32_t *start,
+                               int32_t *len) {
+  if (matcher == NULL || string == NULL) return TSDB_CODE_INVALID_PARA;
+  if (group < 0) {
+    if (matcher->isEmpty) return 1;
+    return taosRegexMatcherCaptures(matcher, string, 0, NULL, 0);
+  }
+  if (start == NULL || len == NULL) return TSDB_CODE_INVALID_PARA;
+  *start = -1;
+  *len = 0;
+  if (matcher->isEmpty) return 1;
+  size_t     count = (size_t)group + 1;
+  regmatch_t local[16];
+  regmatch_t *matches = count <= tListLen(local) ? local : taosMemoryCalloc(count, sizeof(*matches));
+  if (matches == NULL) return terrno;
+  int32_t code = taosRegexMatcherCaptures(matcher, string, count, matches, 0);
+  if (code == 0 && matches[group].rm_so >= 0) {
+    *start = matches[group].rm_so;
+    *len = matches[group].rm_eo - matches[group].rm_so;
+  }
+  if (matches != local) taosMemoryFree(matches);
+  return code;
+}
+
+int32_t taosRegexMatcherGroupCount(SRegexMatcher *matcher, int32_t *groups) {
+  if (matcher == NULL || groups == NULL) return TSDB_CODE_INVALID_PARA;
+  *groups = 0;
+  if (matcher->isEmpty) return TSDB_CODE_SUCCESS;
+#ifdef WINDOWS
+#ifndef USE_PCRE2
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+#else
+  if (matcher->utfCode == NULL) return TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+  uint32_t count = 0;
+  if (pcre2_pattern_info(matcher->utfCode, PCRE2_INFO_CAPTURECOUNT, &count) != 0) {
+    return TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+  }
+  *groups = (int32_t)count;
+  return TSDB_CODE_SUCCESS;
+#endif
+#else
+  if (matcher->pool != NULL && matcher->pool->compiled > 0) {
+    *groups = (int32_t)matcher->pool->slots[0].re_nsub;
+  }
+  return TSDB_CODE_SUCCESS;
+#endif
+}
+
+int32_t taosRegexMatcherCompareValue(SRegexMatcher *matcher, const void *value, int32_t type, void *charsetCxt,
+                                     int32_t *result) {
+  if (matcher == NULL || result == NULL) return TSDB_CODE_INVALID_PARA;
+  char   *string = NULL;
+  int32_t code = regexValueToString(value, type, charsetCxt, &string);
+  if (code == TSDB_CODE_SUCCESS) {
+    int32_t ret = taosRegexMatcherMatch(matcher, string);
+    if (ret == 0 || ret == 1) *result = ret;
+    else code = ret;
+  }
+  taosMemoryFree(string);
+  return code;
+}
+
 int32_t taosCompareRegexCharset(const void *left, int32_t leftType, const void *right, int32_t rightType,
                                void *charsetCxt, int32_t *result) {
   char *string = NULL;

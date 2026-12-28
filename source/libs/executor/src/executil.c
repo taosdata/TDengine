@@ -2297,16 +2297,6 @@ static int32_t filterTableInfoCompare(const void* a, const void* b) {
   return p1->uid < p2->uid ? -1 : 1;
 }
 
-static FilterCondType checkTagCond(SNode* cond) {
-  if (nodeType(cond) == QUERY_NODE_OPERATOR) {
-    return FILTER_NO_LOGIC;
-  }
-  if (nodeType(cond) == QUERY_NODE_LOGIC_CONDITION && ((SLogicConditionNode*)cond)->condType == LOGIC_COND_TYPE_AND) {
-    return FILTER_AND;
-  }
-  return FILTER_OTHER;
-}
-
 static int32_t doInWithAnd(SNode* cond, void* pVnode, SArray* list, SStorageAPI* pAPI, uint64_t suid, int64_t txnId) {
   if (nodeType(cond) != QUERY_NODE_LOGIC_CONDITION || ((SLogicConditionNode*)cond)->condType != LOGIC_COND_TYPE_AND) {
     return -1;
@@ -2949,6 +2939,14 @@ int32_t doFilterByTagCond(int64_t suid, SArray* pUidList, int64_t version, SNode
 
   terrno = TSDB_CODE_SUCCESS;
 
+  if (status == SFLT_ACCURATE_INDEX) {
+    // The tag index already returned the exact matching child table UIDs for pTagCond,
+    // so skip fetching each table's tags and re-evaluating the condition.
+    qDebug("skip tag filter because tag index result is accurate, suid:%" PRId64 ", tables:%d", suid,
+           (int32_t)taosArrayGetSize(pUidList));
+    return TSDB_CODE_SUCCESS;
+  }
+
   int32_t      lino = 0;
   int32_t      code = TSDB_CODE_SUCCESS;
   SArray*      pBlockList = NULL;
@@ -2975,12 +2973,14 @@ int32_t doFilterByTagCond(int64_t suid, SArray* pUidList, int64_t version, SNode
   } else {
     qDebug("pUidTagList size:%d", (int32_t)taosArrayGetSize(pUidTagList));
 
-    FilterCondType condType = checkTagCond(pTagCond);
-    if (((condType == FILTER_NO_LOGIC || condType == FILTER_AND) && status != SFLT_NOT_INDEX) || // (super table) use tagIndex and operator is and
-        (status == SFLT_NOT_INDEX && taosArrayGetSize(pUidTagList) > 0)) {                       // (child table with tagCond)
+    // A non-NOT_INDEX index result is a candidate superset for every logic shape:
+    // AND intersects supersets and OR unions supersets, so the scalar re-check over
+    // the candidate uids stays exact. ACCURATE already returned early above.
+    // The second clause keeps externally supplied candidates (e.g. child table tagCond).
+    if (status != SFLT_NOT_INDEX || taosArrayGetSize(pUidTagList) > 0) {
       code = pAPI->metaFn.getTableTagsByUidVersion(pVnode, suid, pUidTagList, version, txnId);
     } else {
-      taosArrayClearEx(pUidTagList, freeItem);       // clear tablelist if using tagIndex and or condition
+      taosArrayClearEx(pUidTagList, freeItem);  // no candidate uid: evaluate over all child tables
       code = pAPI->metaFn.getTableTags(pVnode, suid, pUidTagList, txnId);
     }
     if (code != TSDB_CODE_SUCCESS) {
@@ -3486,8 +3486,10 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
     // would keep matching stale TAG values. Until dependency-driven invalidation exists,
     // bypass the tag filter caches on both read and write for such conditions.
     bool bypassTagFilterCache = false;
+    bool isVirtualStable = false;
     if (hasTagCond && pStorageAPI->metaFn.isVirtualSuperTable != NULL) {
-      bypassTagFilterCache = pStorageAPI->metaFn.isVirtualSuperTable(pVnode, pScanNode->suid, txnId);
+      isVirtualStable = pStorageAPI->metaFn.isVirtualSuperTable(pVnode, pScanNode->suid, txnId);
+      bypassTagFilterCache = isVirtualStable;
       if (bypassTagFilterCache) {
         qDebug("suid:%" PRIu64 ", %s virtual stable tag condition bypasses tag filter cache", pScanNode->suid,
                idstr);
@@ -3634,19 +3636,27 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
       QUERY_CHECK_CODE(code, lino, end);
       qTrace("no tag filter, get all child tables, numOfTables:%d", (int32_t)taosArrayGetSize(pUidList));
     } else {
-      SIdxFltStatus status = SFLT_NOT_INDEX;
       bool refTagIndex = false;
-      if (bypassTagFilterCache && !isStream && pTaskInfo != NULL && pTaskInfo->execModel == OPTR_EXEC_MODEL_BATCH) {
-        nodesWalkExpr(pTagIndexCond, queryFilterHasRefTag, &refTagIndex);
-      }
-      if (pTagIndexCond && !refTagIndex) {
+      nodesWalkExpr(pTagCond, queryFilterHasRefTag, &refTagIndex);
+      // Pending batch-txn entries are already reflected in the tag index before COMMIT,
+      // so the index must not prune the table list for any session while a txn is open.
+      // doFilterByTagCond re-evaluates the condition with the caller's txn snapshot.
+      bool hasPendingTxn = pStorageAPI->metaFn.hasPendingTxnEntries != NULL &&
+                           pStorageAPI->metaFn.hasPendingTxnEntries(pVnode);
+      // A virtual super table may bind a ref TAG per child (`TAGS (... from db.tb.tag)`)
+      // while its table-level column nodes carry no hasRef flag, and the local tag index
+      // stores the ref TAG as NULL. Never let the local tag index prune virtual tables;
+      // doFilterByTagCond resolves the ref chains and evaluates the full condition.
+      if (pTagCond != NULL && pTagIndexCond && !refTagIndex && !isVirtualStable && !hasPendingTxn) {
         void* pIndex = pStorageAPI->metaFn.getInvertIndex(pVnode);
 
         SIndexMetaArg metaArg = {.metaEx = pVnode,
                                  .idx = pStorageAPI->metaFn.storeGetIndexInfo(pVnode),
                                  .ivtIdx = pIndex,
                                  .suid = pScanNode->uid};
-        code = doFilterTag(pTagIndexCond, &metaArg, pUidList, &status, &pStorageAPI->metaFilter);
+        // Evaluate the full tag condition so an accurate result covers every tag predicate,
+        // including tag columns or operators that were not pushed down to the index.
+        code = doFilterTag(pTagCond, &metaArg, pUidList, &status, &pStorageAPI->metaFilter);
         if (code != 0 || status == SFLT_NOT_INDEX) {  // temporarily disable it for performance sake
           qDebug("failed to get tableIds from index, suid:%" PRIu64 ", uidListSize:%d", pScanNode->uid, (int32_t)taosArrayGetSize(pUidList));
         } else {

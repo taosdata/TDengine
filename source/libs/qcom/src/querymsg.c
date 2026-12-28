@@ -1728,7 +1728,43 @@ int32_t queryProcessGetExtSourceRsp(void* output, char* msg, int32_t msgSize) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t queryBuildCqSourceBindingMsg(void* input, char** msg, int32_t msgSize, int32_t* msgLen,
+                                           void* (*mallocFp)(int64_t), void (*freeFp)(void*)) {
+  QUERY_PARAM_CHECK(input);
+  QUERY_PARAM_CHECK(msg);
+  QUERY_PARAM_CHECK(msgLen);
+  SCqGetSourceBindingReq request = {.protocolVersion = CQ_PROTOCOL_VERSION};
+  tstrncpy(request.sourceName, input, sizeof(request.sourceName));
+  int32_t length = tSerializeSCqGetSourceBindingReq(NULL, 0, &request);
+  if (length < 0) return length;
+  char* buffer = mallocFp(length);
+  if (NULL == buffer) return terrno;
+  int32_t code = tSerializeSCqGetSourceBindingReq(buffer, length, &request);
+  if (code < 0) {
+    if (NULL != freeFp) freeFp(buffer);
+    return code;
+  }
+  *msg = buffer;
+  *msgLen = length;
+  qDebug("CQ source binding request built, source:%s", request.sourceName);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t queryProcessCqSourceBindingRsp(void* output, char* msg, int32_t msgSize) {
+  if (NULL == output || NULL == msg || msgSize <= 0) return TSDB_CODE_TSC_INVALID_INPUT;
+  SCqGetSourceBindingRsp response = {0};
+  int32_t code = tDeserializeSCqGetSourceBindingRsp(msg, msgSize, &response);
+  if (TSDB_CODE_SUCCESS != code) {
+    qError("CQ source binding response rejected, code:%s", tstrerror(code));
+    return code;
+  }
+  *(SGetExtSourceRsp*)output = response.source;
+  return TSDB_CODE_SUCCESS;
+}
+
 static void initQueryMsgHandlers(void) {
+  queryBuildMsg[TMSG_INDEX(TDMT_MND_CQ_GET_SOURCE_BINDING)] = queryBuildCqSourceBindingMsg;
+  queryProcessMsgRsp[TMSG_INDEX(TDMT_MND_CQ_GET_SOURCE_BINDING)] = queryProcessCqSourceBindingRsp;
   queryBuildMsg[TMSG_INDEX(TDMT_VND_TABLE_META)] = queryBuildTableMetaReqMsg;
   queryBuildMsg[TMSG_INDEX(TDMT_VND_TABLE_NAME)] = queryBuildTableMetaReqMsg;
   queryBuildMsg[TMSG_INDEX(TDMT_MND_TABLE_META)] = queryBuildTableMetaReqMsg;

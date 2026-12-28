@@ -35,6 +35,8 @@ IF(NOT TD_DARWIN)
                 PRIVATE "${TD_SOURCE_DIR}/source/util/inc"
         )
         TARGET_COMPILE_DEFINITIONS(qworkerTest PRIVATE -DBUILD_TEST)
+        add_test(NAME qworkerTest COMMAND qworkerTest
+                 --gtest_filter=cqCapabilityTest.*:cqFetchTest.*)
         IF(TD_LINUX)
                 ADD_TEST(NAME qworkerSubqueryScopeTest COMMAND qworkerTest --gtest_filter=SubqueryScopeTest.*)
         ENDIF()

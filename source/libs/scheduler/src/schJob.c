@@ -25,6 +25,11 @@
 #include "tref.h"
 #include "trpc.h"
 
+bool schCqJobMayRetry(SSchJob *pJob) {
+  return pJob != NULL &&
+         (pJob->cqMode != CQ_QUERY_MODE_DISPATCH || atomic_load_8(&pJob->execDispatched) == 0);
+}
+
 static void schFreeCorrelationValues(SArray* pValues) {
   if (NULL == pValues) {
     return;
@@ -692,6 +697,25 @@ int32_t schDumpJobFetchRes(SSchJob *pJob, void **pData) {
   }
 
   if (NULL == *pData) {
+    if (pJob->cqMode == CQ_QUERY_MODE_DISPATCH) {
+      // FS 4.5: a batch level transient failure keeps the job, its target and the fetch sequence
+      // alive, so the caller gets the real error and the next poll retries the same batch instead
+      // of losing the dispatched context.
+      int32_t retryCode = atomic_load_32(&pJob->cqFetchRetryCode);
+      if (retryCode != TSDB_CODE_SUCCESS && !atomic_load_8(&pJob->cqFetchInvalidated)) {
+        atomic_store_32(&pJob->cqFetchRetryCode, TSDB_CODE_SUCCESS);
+        SCH_JOB_DLOG("CQ fetch batch failed transiently, job kept for retry, code:%s",
+                     tstrerror(retryCode));
+        code = retryCode;
+        goto _return;
+      }
+      atomic_store_8(&pJob->cqFetchInvalidated, 1);
+      qError("QID:0x%" PRIx64 ", SUBID:%d, SID:%" PRId64
+             ", CQ fetch result is missing; context lost and late responses are invalidated",
+             pJob->queryId, pJob->subJobId, pJob->seriesId);
+      code = TSDB_CODE_TMQ_CQ_CONTEXT_LOST;
+      goto _return;
+    }
     SRetrieveTableRsp *rsp = (SRetrieveTableRsp *)taosMemoryCalloc(1, sizeof(SRetrieveTableRsp));
     if (NULL == rsp) {
       SCH_JOB_ELOG("malloc SRetrieveTableRsp %d failed, code:%x", (int32_t)sizeof(SRetrieveTableRsp), terrno);
@@ -703,6 +727,10 @@ int32_t schDumpJobFetchRes(SSchJob *pJob, void **pData) {
     *pData = rsp;
     pJob->fetchResRpcOwned = 0;
     SCH_JOB_DLOG("empty res and set query complete, code:%x", code);
+  }
+
+  if (pJob->cqMode == CQ_QUERY_MODE_DISPATCH) {
+    atomic_store_64(&pJob->cqDeliveredSeq, atomic_load_64(&pJob->cqAcceptedSeq));
   }
 
   SCH_JOB_DLOG("fetch done, totalRows:%" PRId64, pJob->resNumOfRows);
@@ -2716,6 +2744,8 @@ int32_t schInitSubJob(SSchJob* pParent, SQueryPlan* pDag, int32_t subJobId, SSch
   pJob->attr.inlineTaskLaunch = pParent->attr.inlineTaskLaunch;
   pJob->conn = pParent->conn;
   pJob->firstDayOfWeek = pParent->firstDayOfWeek;
+  pJob->cqMode = pParent->cqMode;
+  pJob->cqVersion = pParent->cqVersion;
   
   // TODO COPY SQL
   /*
@@ -2839,6 +2869,8 @@ int32_t schInitJob(int64_t *pJobId, SSchedulerReq *pReq) {
   pJob->attr.inlineTaskLaunch = pReq->inlineTaskLaunch;
   pJob->conn = *pReq->pConn;
   pJob->firstDayOfWeek = pReq->firstDayOfWeek;
+  pJob->cqMode = pReq->cqMode;
+  pJob->cqVersion = pReq->cqVersion;
   
   if (pReq->sql) {
     pJob->sql = taosStrdup(pReq->sql);
@@ -3170,6 +3202,15 @@ int32_t schHandleJobRetry(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, int32_
   if (!schClaimJobRetry(pJob, pTask)) return TSDB_CODE_SCH_IGNORE_ERROR;
 
   int32_t code = schFailedTaskNeedRetry(pTask, pJob, rspCode);
+  if (!schCqJobMayRetry(pJob)) {
+    SCH_JOB_DLOG("CQ job retry rejected after dispatch, job:0x%" PRIx64 ", code:%s", pJob->queryId,
+                 tstrerror(rspCode));
+    SCH_UNLOCK_TASK(pTask);
+    code = schProcessOnTaskFailure(pJob, pTask, rspCode);
+    SCH_LOCK_TASK(pTask);
+    atomic_store_8(&pJob->inRetry, 0);
+    SCH_RET(code);
+  }
   SSchJob* pParent = SCH_PARENT_JOB(pJob);
   bool published = false;
   if (pParent->concurrentSubJobs && SCH_IS_SUBQ_JOB(pJob)) {

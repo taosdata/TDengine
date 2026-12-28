@@ -682,6 +682,7 @@ void ctgFreeMsgCtx(SCtgMsgCtx* pCtx) {
       taosMemoryFreeClear(pCtx->target);
       break;
     }
+    case TDMT_MND_CQ_GET_SOURCE_BINDING:
     case TDMT_MND_GET_EXT_SOURCE: {
       if (pCtx->out) {
         taosMemoryFreeClear(pCtx->out);

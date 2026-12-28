@@ -117,6 +117,12 @@ class MockCatalogService {
   int32_t catalogGetTableDistVgInfo(const SName* pTableName, SArray** pVgList) const;
   int32_t catalogGetDBVgList(const char* pDbFName, SArray** pVgList) const;
   int32_t catalogGetDBCfg(const char* pDbFName, SDbCfgInfo* pDbCfg) const;
+  int32_t catalogGetDBInfo(const char* pDbFName, SDbInfo* pInfo) const;
+  void denyPrivilege(EPrivType privilege, const std::string& table = "");
+  void clearDeniedPrivilege();
+  void createView(const std::string& db, const std::string& name, const std::string& sql);
+  void setAuthCondition(SNode* condition);
+  int32_t catalogCheckAuth(const SUserAuthInfo* pAuth, SUserAuthRes* pRes) const;
   int32_t catalogGetUdfInfo(const std::string& funcName, SFuncInfo* pInfo) const;
   int32_t catalogGetTableIndex(const SName* pTableName, SArray** pIndexes) const;
   int32_t catalogGetDnodeList(SArray** pDnodes) const;

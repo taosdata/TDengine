@@ -93,6 +93,8 @@ typedef struct SCorrelationTaskContext {
   const SArray*       pNodeList;         // SQueryNodeLoad candidates for nested jobs.
   void*               pWorkerCb;
   SMemPoolJob*        pMemPoolJob;
+  int8_t              cqMode;
+  int8_t              cqVersion;
 } SCorrelationTaskContext;
 
 typedef struct SCorrelationWaitHooks {

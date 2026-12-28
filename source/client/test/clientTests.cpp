@@ -44,6 +44,7 @@
 #include "tconv.h"
 #if defined(LINUX) || defined(WINDOWS)
 #include "stub.h"
+#include "cmdnodes.h"
 #endif
 
 // clang-format on
@@ -59,6 +60,10 @@
 namespace {
 
 #define nDup 10
+
+extern "C" bool clientTestRpcRfp(int32_t code, tmsg_t msgType);
+extern "C" bool clientTestRpcRetryOnOverload(int32_t code, tmsg_t msgType);
+extern "C" bool clientCqQueryMayRestart(const SRequestObj* request);
 
 struct TmqCloseTestContext {
   tmq_t   tmq = {0};
@@ -879,6 +884,155 @@ TEST(clientMetaRefresh, refreshScopeByError) {
 }
 
 #if defined(LINUX) || defined(WINDOWS)
+namespace {
+
+struct CqRequestContext {
+  SAppInstInfo app = {};
+  STscObj connection = {};
+  SRequestObj request = {};
+  SSyncQueryParam param = {};
+  char message[ERROR_MSG_BUF_DEFAULT_SIZE] = {};
+  bool mutexReady = false;
+  bool qnodeMutexReady = false;
+
+  ~CqRequestContext() {
+    if (mutexReady) {
+      EXPECT_EQ(taosThreadMutexDestroy(&connection.mutex), TSDB_CODE_SUCCESS);
+    }
+    if (qnodeMutexReady) {
+      EXPECT_EQ(taosThreadMutexDestroy(&app.qnodeMutex), TSDB_CODE_SUCCESS);
+    }
+    taosHashCleanup(connection.pRequests);
+    taosMemoryFree(request.sqlstr);
+    taosMemoryFree(request.pOriginalSql);
+  }
+};
+
+CqRequestContext* cqRequestContext = nullptr;
+
+int32_t createCqTestRequest(uint64_t, int32_t, int64_t, SRequestObj** request) {
+  *request = &cqRequestContext->request;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t getCqTestCatalog(uint64_t, SCatalog**) { return TSDB_CODE_SUCCESS; }
+int32_t createCqTestAllocator(int64_t, int32_t, int64_t*) { return TSDB_CODE_SUCCESS; }
+
+}  // namespace
+
+TEST(ClientCqRequestTest, preservesOriginalQueryText) {
+  ASSERT_EQ(taos_init(), TSDB_CODE_SUCCESS);
+  const char* ordinarySql = "INSERT INTO test.t1 VALUES (1)";
+  ASSERT_TRUE(qIsInsertValuesSql(ordinarySql, strlen(ordinarySql)));
+
+  Stub stub;
+  stub.set(createRequest, createCqTestRequest);
+  stub.set(catalogGetHandle, getCqTestCatalog);
+  stub.set(nodesCreateAllocator, createCqTestAllocator);
+
+  for (bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    CqRequestContext context;
+    context.connection.pAppInfo = &context.app;
+    strcpy(context.connection.user, "root");
+    strcpy(context.connection.optionInfo.timezoneName, "UTC");
+    context.connection.pRequests = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+    ASSERT_NE(context.connection.pRequests, nullptr);
+    ASSERT_EQ(taosThreadMutexInit(&context.connection.mutex, nullptr), TSDB_CODE_SUCCESS);
+    context.mutexReady = true;
+    ASSERT_EQ(taosThreadMutexInit(&context.app.qnodeMutex, nullptr), TSDB_CODE_SUCCESS);
+    context.qnodeMutexReady = true;
+    context.request.pTscObj = &context.connection;
+    context.request.body.interParam = &context.param;
+    context.request.msgBuf = context.message;
+    cqRequestContext = &context;
+
+    char sql[] =
+        "/* Header */ CREATE /* Gap */ TOPIC MyCq OPTIONS (TYPE('CQ'), START(1), INTERVAL(10m), DELAY(0)) "
+        "AS /* KeepCase ; */ SELECT _CQEND AS `A``B`, 'Keep;Case' /* TailCase */; SELECT 1";
+    SRequestObj* request = nullptr;
+    ASSERT_EQ(buildRequest(0, sql, strlen(sql), nullptr, false, &request, 0), TSDB_CODE_SUCCESS);
+    ASSERT_NE(request, nullptr);
+    EXPECT_NE(strstr(request->sqlstr, "/* keepcase ; */ select _cqend"), nullptr);
+    memset(sql, 0, sizeof(sql));
+
+    SQuery* query = nullptr;
+    SSqlCallbackWrapper* wrapper = nullptr;
+    if (async) {
+      EXPECT_EQ(prepareAndParseSqlSyntax(&wrapper, request, CLIENT_META_REFRESH_NONE), TSDB_CODE_SUCCESS)
+          << context.message;
+      query = request->pQuery;
+      SMetaData metadata = {};
+      metadata.pUser = taosArrayInit(1, sizeof(SMetaRes));
+      for (int32_t index = 0; index < taosArrayGetSize(wrapper->pCatalogReq->pUser); ++index) {
+        auto* auth = (SUserAuthRes*)taosMemoryCalloc(1, sizeof(SUserAuthRes));
+        ASSERT_NE(auth, nullptr);
+        auth->pass[0] = true;
+        SMetaRes entry = {};
+        entry.pRes = auth;
+        ASSERT_NE(taosArrayPush(metadata.pUser, &entry), nullptr);
+      }
+      EXPECT_EQ(qAnalyseSqlSemantic(wrapper->pParseCtx, wrapper->pCatalogReq, &metadata, query), TSDB_CODE_SUCCESS)
+          << context.message;
+      catalogFreeMetaData(&metadata);
+    } else {
+      EXPECT_EQ(parseSql(request, false, &query, nullptr), TSDB_CODE_SUCCESS) << context.message;
+    }
+    std::unique_ptr<SSqlCallbackWrapper, decltype(&destorySqlCallbackWrapper)> wrapperGuard(wrapper,
+                                                                                           destorySqlCallbackWrapper);
+    std::unique_ptr<SQuery, decltype(&qDestroyQuery)> queryGuard(query, qDestroyQuery);
+    ASSERT_NE(queryGuard, nullptr);
+    ASSERT_EQ(nodeType(query->pRoot), QUERY_NODE_CREATE_TOPIC_STMT);
+    EXPECT_STREQ(((const SCreateTopicStmt*)query->pRoot)->pQuerySql,
+                 "/* KeepCase ; */ SELECT _CQEND AS `A``B`, 'Keep;Case' /* TailCase */");
+    ASSERT_NE(query->pCmdMsg, nullptr);
+    EXPECT_EQ(query->msgType, TDMT_MND_CQ_CREATE);
+    SCqCreateReq decoded = {};
+    ASSERT_EQ(tDeserializeSCqCreateReq(query->pCmdMsg->pMsg, query->pCmdMsg->msgLen, &decoded), TSDB_CODE_SUCCESS);
+    EXPECT_STREQ(decoded.definition.querySql, ((const SCreateTopicStmt*)query->pRoot)->pQuerySql);
+    tFreeSCqCreateReq(&decoded);
+  }
+  EXPECT_TRUE(qIsInsertValuesSql(ordinarySql, strlen(ordinarySql)));
+}
+
+TEST(ClientCqTransportRetryTest, CqExecutionNeverRetriesWithoutCallerControl) {
+  const int32_t retryCodes[] = {
+      TSDB_CODE_RPC_NETWORK_UNAVAIL,
+      TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY,
+      TSDB_CODE_OUT_OF_RPC_MEMORY_QUEUE,
+      TSDB_CODE_SYN_WRITE_STALL,
+      TSDB_CODE_SYN_PROPOSE_NOT_READY,
+      TSDB_CODE_SYN_RESTORING,
+  };
+  const tmsg_t cqTypes[] = {
+      TDMT_SCH_CQ_QUERY_CAPABILITY,
+      TDMT_SCH_CQ_QUERY,
+      TDMT_SCH_CQ_FETCH,
+  };
+
+  for (int32_t code : retryCodes) {
+    for (tmsg_t type : cqTypes) {
+      EXPECT_FALSE(clientTestRpcRfp(code, type)) << "code=" << code << " type=" << type;
+    }
+  }
+  EXPECT_FALSE(clientTestRpcRetryOnOverload(TSDB_CODE_SYN_NEGOTIATION_WIN_FULL, TDMT_SCH_CQ_QUERY));
+  EXPECT_FALSE(clientTestRpcRetryOnOverload(TSDB_CODE_SYN_NEGOTIATION_WIN_FULL, TDMT_SCH_CQ_FETCH));
+  EXPECT_FALSE(clientTestRpcRfp(TSDB_CODE_SYN_NEGOTIATION_WIN_FULL, TDMT_SCH_CQ_QUERY));
+
+  EXPECT_TRUE(clientTestRpcRfp(TSDB_CODE_RPC_NETWORK_UNAVAIL, TDMT_MND_CQ_CREATE));
+  EXPECT_TRUE(clientTestRpcRetryOnOverload(TSDB_CODE_SYN_NEGOTIATION_WIN_FULL, TDMT_SCH_QUERY));
+}
+
+TEST(ClientCqTransportRetryTest, CqRestartRequiresNoAcceptedDispatch) {
+  SRequestObj request = {};
+  request.cqExec = reinterpret_cast<SCqQueryExecContext*>(1);
+  EXPECT_TRUE(clientCqQueryMayRestart(&request));
+  request.execDispatched = true;
+  EXPECT_FALSE(clientCqQueryMayRestart(&request));
+  request.cqExec = nullptr;
+  EXPECT_TRUE(clientCqQueryMayRestart(&request));
+}
+
 struct AsyncParseRetryContext {
   SRequestObj request = {};
   STscObj connection = {};

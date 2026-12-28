@@ -152,8 +152,10 @@ class CTestRuntimeTest(unittest.TestCase):
         for alive in (False, True):
             with self.subTest(alive=alive):
                 process = Mock(pid=123, info={"name": "taosd.exe"})
+                process.is_running.return_value = True
                 psutil = Mock()
                 psutil.Error = RuntimeError
+                psutil.NoSuchProcess = type("NoSuchProcess", (RuntimeError,), {})
                 psutil.process_iter.return_value = [process]
                 psutil.wait_procs.return_value = ([], [process]) if alive else ([process], [])
                 with patch.dict(sys.modules, psutil=psutil), \
@@ -163,6 +165,33 @@ class CTestRuntimeTest(unittest.TestCase):
                             ci.stop_process_images(("taosd",))
                     else:
                         ci.stop_process_images(("taosd",))
+
+    def test_taskkill_nonzero_ignores_processes_that_already_exited(self):
+        process = Mock(pid=123, info={"name": "taosd.exe"})
+        process.is_running.return_value = False
+        psutil = Mock()
+        psutil.Error = RuntimeError
+        psutil.NoSuchProcess = type("NoSuchProcess", (RuntimeError,), {})
+        psutil.process_iter.return_value = [process]
+        psutil.wait_procs.return_value = ([], [])
+        with patch.dict(sys.modules, psutil=psutil), \
+             patch.object(ci.subprocess, "run", return_value=subprocess.CompletedProcess([], 255, "already gone")):
+            ci.stop_process_images(("taosd",))
+
+        psutil.wait_procs.assert_called_once_with([], timeout=15)
+
+    def test_taskkill_nonzero_does_not_swallow_verification_errors(self):
+        process = Mock(pid=123, info={"name": "taosd.exe"})
+        process.is_running.return_value = True
+        psutil = Mock()
+        psutil.Error = RuntimeError
+        psutil.NoSuchProcess = type("NoSuchProcess", (RuntimeError,), {})
+        psutil.process_iter.return_value = [process]
+        psutil.wait_procs.side_effect = RuntimeError("inspection failed")
+        with patch.dict(sys.modules, psutil=psutil), \
+             patch.object(ci.subprocess, "run", return_value=subprocess.CompletedProcess([], 255, "already gone")):
+            with self.assertRaisesRegex(RuntimeError, "cannot verify taosd.exe cleanup: inspection failed"):
+                ci.stop_process_images(("taosd",))
 
     def test_readiness_requires_write_and_readback(self):
         replies = ["Create OK,", "Create OK,", "Insert OK,", "  42 |\nQuery OK, 1 row(s)", "Drop OK,"]
@@ -443,6 +472,61 @@ class SourceSyncTest(unittest.TestCase):
             self.assertEqual(mirror.returncode, 0, mirror.stderr)
             self.assertEqual(mirror.stdout.strip(), ci.CARGO_GIT_MIRRORS[0][0])
 
+    def test_require_command_prefers_gcc_from_existing_path(self):
+        environment = {"PATH": "visual-studio-tools"}
+        with patch.object(ci.shutil, "which", return_value=r"C:\existing\gcc.exe") as which:
+            ci.require_command("gcc", environment)
+
+        which.assert_called_once_with("gcc", path="visual-studio-tools")
+        self.assertEqual(environment["PATH"], "visual-studio-tools")
+
+    def test_require_command_adds_legacy_gcc_path_when_not_on_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            gcc = Path(temporary) / "mingw64" / "bin" / "gcc.exe"
+            gcc.parent.mkdir(parents=True)
+            gcc.write_bytes(b"")
+            environment = {"PATH": "visual-studio-tools"}
+            output = io.StringIO()
+            with patch.dict(os.environ, {"WIN_GCC": str(gcc)}), \
+                 patch.object(ci.shutil, "which", return_value=None), \
+                 redirect_stdout(output):
+                ci.require_command("gcc", environment)
+
+        self.assertEqual(
+            environment["PATH"],
+            f"{gcc.parent}{os.pathsep}visual-studio-tools",
+        )
+        self.assertIn(f"[windows-ci] using gcc: {gcc}", output.getvalue())
+
+    def test_build_requires_gcc_for_cgo_adapter(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            debug_dir = root / "debug"
+            source.mkdir()
+            environment = {"PATH": "visual-studio-tools"}
+            required = []
+
+            def require_command(name, env):
+                required.append(name)
+                if name == "gcc":
+                    raise RuntimeError("gcc required")
+
+            with patch.object(ci, "require_env"), \
+                 patch.object(ci, "sync_source"), \
+                 patch.object(ci, "prepare_external_build"), \
+                 patch.object(ci, "stop_processes"), \
+                 patch.object(ci, "remove_build_directory"), \
+                 patch.object(ci, "visual_studio_environment", return_value=environment), \
+                 patch.object(ci, "require_command", side_effect=require_command), \
+                 patch.object(ci, "install_go_toolchain"), \
+                 patch.object(ci, "ensure_rust_toolchain"), \
+                 patch.object(ci, "prefetch_cargo_dependencies"):
+                with self.assertRaisesRegex(RuntimeError, "gcc required"):
+                    ci.build(source, debug_dir, root / "artifacts")
+
+        self.assertEqual(required, ["cl", "cmake", "jom", "go", "cargo", "gcc"])
+
     def test_changing_shallow_runner_and_broken_workspace(self):
         with tempfile.TemporaryDirectory() as temporary, \
              patch.object(ci, "stop_build_processes"), patch.object(ci, "stop_processes"), \
@@ -615,6 +699,130 @@ class SourceSyncTest(unittest.TestCase):
         pytest.assert_not_called()
         stop.assert_not_called()
         collect.assert_called_once()
+
+
+class TestSystemRuntimeDllIsolation(unittest.TestCase):
+    def _runtime_dirs(self, root):
+        bin_dir = root / "debug" / "build" / "bin"
+        system_dir = root / "system32"
+        bin_dir.mkdir(parents=True)
+        system_dir.mkdir()
+        for name in ("taos.dll", "taosnative.dll", "pthreadVC3.dll", "taosws.dll"):
+            (bin_dir / name).write_text(f"built-{name}")
+        for name in ("taos.dll", "taosnative.dll", "pthreadVC3.dll"):
+            (system_dir / name).write_text(f"installed-{name}")
+        return bin_dir, system_dir, bin_dir / "taosws.dll"
+
+    def test_staging_restores_installed_dlls_and_removes_new_ones(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bin_dir, system_dir, taosws = self._runtime_dirs(root)
+            with ci.staged_system_runtime_dlls(bin_dir, system_dir, taosws):
+                for name in ("taos.dll", "taosnative.dll", "pthreadVC3.dll", "taosws.dll"):
+                    self.assertEqual((system_dir / name).read_text(), f"built-{name}")
+            for name in ("taos.dll", "taosnative.dll", "pthreadVC3.dll"):
+                self.assertEqual((system_dir / name).read_text(), f"installed-{name}")
+            self.assertFalse((system_dir / "taosws.dll").exists())
+
+    def test_staging_restores_installed_dlls_when_tests_fail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bin_dir, system_dir, taosws = self._runtime_dirs(root)
+            with self.assertRaisesRegex(RuntimeError, "pytest failed"):
+                with ci.staged_system_runtime_dlls(bin_dir, system_dir, taosws):
+                    raise RuntimeError("pytest failed")
+            for name in ("taos.dll", "taosnative.dll", "pthreadVC3.dll"):
+                self.assertEqual((system_dir / name).read_text(), f"installed-{name}")
+            self.assertFalse((system_dir / "taosws.dll").exists())
+
+
+class TestWindowsXnodeMockAndServiceStop(unittest.TestCase):
+    def test_xnode_mock_uses_visual_studio_and_cmake_built_openssl(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            ci_dir = root / "source" / "taos-community" / "test" / "ci"
+            ci_dir.mkdir(parents=True)
+            mock_source = ci_dir / "mock_xnoded.c"
+            mock_source.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            ssl_root = root / ".externals" / "install" / "ext_ssl" / ci.WINDOWS_CMAKE_BUILD_TYPE
+            (ssl_root / "include").mkdir(parents=True)
+            (ssl_root / "lib").mkdir()
+            crypto_library = ssl_root / "lib" / "libcrypto.lib"
+            crypto_library.write_bytes(b"")
+            environment = {"PATH": "visual-studio-tools"}
+            with patch.object(ci.shutil, "which", return_value=r"C:\VS\cl.exe"), \
+                 patch.object(ci, "run", return_value=SimpleNamespace(returncode=0)) as run:
+                target = ci.build_xnode_mock_binary(root, root / "debug", environment)
+
+        self.assertEqual(target, root / "debug" / "xnode-ci-mock" / "xnoded.exe")
+        command = run.call_args.args[0]
+        self.assertEqual(command[0], r"C:\VS\cl.exe")
+        self.assertIn("/std:c11", command)
+        self.assertIn("/MDd", command)
+        self.assertIn(str(mock_source), command)
+        self.assertIn(f"/I{ssl_root / 'include'}", command)
+        self.assertIn(str(crypto_library), command)
+        for library in ("ws2_32.lib", "advapi32.lib", "user32.lib", "crypt32.lib", "bcrypt.lib"):
+            self.assertIn(library, command)
+        self.assertIs(run.call_args.kwargs["env"], environment)
+
+    def test_stop_processes_stops_windows_services_before_taskkill(self):
+        events = []
+        with patch.object(ci, "stop_windows_service",
+                          side_effect=lambda name: events.append(("service", name))), \
+             patch.object(ci, "stop_process_images",
+                          side_effect=lambda names: events.append(("images", names))):
+            ci.stop_processes()
+
+        self.assertEqual(events[:2], [("service", "taosd"), ("service", "taosadapter")])
+        self.assertEqual(events[2][0], "images")
+        self.assertIn("taosd", events[2][1])
+
+    def test_stop_windows_service_waits_for_stopped_state(self):
+        running = SimpleNamespace(returncode=0, stdout="STATE              : 4  RUNNING")
+        stopped = SimpleNamespace(returncode=0, stdout="STATE              : 1  STOPPED")
+        with patch.object(ci.subprocess, "run", side_effect=[
+                running, SimpleNamespace(returncode=0, stdout=""), stopped]) as run:
+            ci.stop_windows_service("taosd", timeout=5)
+
+        self.assertEqual(
+            [call.args[0][:2] for call in run.call_args_list],
+            [["sc.exe", "queryex"], ["sc.exe", "stop"], ["sc.exe", "queryex"]],
+        )
+
+    def test_stop_windows_service_waits_for_process_exit_after_scm_stopped(self):
+        for still_alive in (False, True):
+            with self.subTest(still_alive=still_alive):
+                running = SimpleNamespace(
+                    returncode=0,
+                    stdout="STATE              : 4  RUNNING\n        PID                : 4321\n",
+                )
+                stopped = SimpleNamespace(
+                    returncode=0,
+                    stdout="STATE              : 1  STOPPED\n        PID                : 0\n",
+                )
+                process = Mock(pid=4321)
+                psutil = Mock()
+                psutil.Error = RuntimeError
+                psutil.NoSuchProcess = type("NoSuchProcess", (RuntimeError,), {})
+                psutil.Process.return_value = process
+                psutil.wait_procs.return_value = ([], [process]) if still_alive else ([process], [])
+                output = io.StringIO()
+                with patch.dict(sys.modules, psutil=psutil), \
+                     patch.object(ci.subprocess, "run", side_effect=[
+                         running, SimpleNamespace(returncode=0, stdout=""), stopped]), \
+                     redirect_stdout(output):
+                    ci.stop_windows_service("taosadapter", timeout=5)
+
+                psutil.Process.assert_called_once_with(4321)
+                args, kwargs = psutil.wait_procs.call_args
+                self.assertEqual(args, ([psutil.Process.return_value],))
+                self.assertGreater(kwargs["timeout"], 0)
+                self.assertLessEqual(kwargs["timeout"], 5)
+                if still_alive:
+                    self.assertIn("still exiting", output.getvalue())
+                else:
+                    self.assertNotIn("still exiting", output.getvalue())
 
 
 if __name__ == "__main__":

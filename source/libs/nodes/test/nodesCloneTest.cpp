@@ -2007,6 +2007,10 @@ TEST(NodesDownstreamSourceTest, optionalFlagsMessageRoundTrip) {
   pSource->execId = 4;
   pSource->localExec = true;
   pSource->allowFollowerRead = true;
+  pSource->cqMode = CQ_QUERY_MODE_DISPATCH;
+  pSource->cqVersion = CQ_PROTOCOL_VERSION;
+  pSource->cqFetchRole = CQ_FETCH_ROLE_EXCHANGE;
+  pSource->cqStartupId = 0x123456789LL;
 
   std::unique_ptr<char, void (*)(char*)> msg(nullptr, freeTestBuffer);
   int32_t msgLen = 0;
@@ -2020,6 +2024,20 @@ TEST(NodesDownstreamSourceTest, optionalFlagsMessageRoundTrip) {
   decoded.reset(pNew);
   ASSERT_TRUE(((SDownstreamSourceNode*)decoded.get())->localExec);
   ASSERT_TRUE(((SDownstreamSourceNode*)decoded.get())->allowFollowerRead);
+  EXPECT_EQ(((SDownstreamSourceNode*)decoded.get())->cqMode, CQ_QUERY_MODE_DISPATCH);
+  EXPECT_EQ(((SDownstreamSourceNode*)decoded.get())->cqVersion, CQ_PROTOCOL_VERSION);
+  EXPECT_EQ(((SDownstreamSourceNode*)decoded.get())->cqFetchRole, CQ_FETCH_ROLE_EXCHANGE);
+  EXPECT_EQ(((SDownstreamSourceNode*)decoded.get())->cqStartupId, 0x123456789LL);
+
+  std::unique_ptr<SNode, void (*)(SNode*)> cloned(nullptr, nodesDestroyNode);
+  pNew = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode(source.get(), &pNew));
+  cloned.reset(pNew);
+  SDownstreamSourceNode* pCloned = (SDownstreamSourceNode*)cloned.get();
+  EXPECT_EQ(pCloned->cqMode, CQ_QUERY_MODE_DISPATCH);
+  EXPECT_EQ(pCloned->cqVersion, CQ_PROTOCOL_VERSION);
+  EXPECT_EQ(pCloned->cqFetchRole, CQ_FETCH_ROLE_EXCHANGE);
+  EXPECT_EQ(pCloned->cqStartupId, 0x123456789LL);
 }
 
 TEST(NodesSubplanTest, delayFreeTaskCloneAndMessageRoundTrip) {

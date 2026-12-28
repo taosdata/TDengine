@@ -257,6 +257,7 @@ typedef struct SMnode {
   int64_t        timeWhiteVer;
   int64_t        xnodeRdbTargetVersion;
   int64_t        xnodeDrainRevision;
+  struct SCqSubscriptionIndex *cqSubscriptionIndex;
   int32_t        version;
   int32_t        encrypted;
   TdThreadMutex  lastCacheBuildLock;

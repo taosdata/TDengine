@@ -188,7 +188,26 @@ class TestRewriteEndpointPrecheck:
             raw = struct.pack("<bbbbI", 6, 4, 1, 0, len(payload)) + payload
             snapshot += raw + struct.pack("<I", self.crc32c(raw))
         if unfinished:
-            raw = struct.pack("<bbbbI", 0, 4, 1, 0, 0)
+            # Minimal decodable v1 SDB_TRANS raw with no actions, so the
+            # file-version classifier can inspect the transaction record.
+            table_fname_len = (11 + 65 + 1) + 193 + 1
+            payload = (
+                struct.pack("<i", 0)                  # transaction id
+                + bytes(6)                            # stage, policy, conflict, exec, oper, flags
+                + struct.pack("<h", 0)                # originRpcType
+                + struct.pack("<q", 0)                # createdTime
+                + bytes(table_fname_len * 2)          # dbname, stbname
+                + struct.pack("<i", 0)                # actionPos
+                + struct.pack("<iii", 0, 0, 0)        # redo/undo/commit action counts
+                + struct.pack("<iii", 0, 0, 0)        # startFunc, stopFunc, paramLen
+                + bytes(16)                           # opername
+                + struct.pack("<i", 0)                # arbGroupNum
+                + struct.pack("<i", 0)                # groupParallelNum
+                + struct.pack("<qqq", 0, 0, 0)        # reload versions
+                + struct.pack("<i", 0)                # reloadBatchAccounted
+                + bytes(7)                            # reserve
+            )
+            raw = struct.pack("<bbbbI", 0, 4, 1, 0, len(payload)) + payload
             snapshot += raw + struct.pack("<I", self.crc32c(raw))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(snapshot)

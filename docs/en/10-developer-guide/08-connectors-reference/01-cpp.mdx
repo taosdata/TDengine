@@ -1000,6 +1000,62 @@ Description:
     - cb: [Input] A pointer to a callback function, which will be called upon completion of the commit.
     - param: [Input] A user-defined parameter, which will be passed to cb in the callback function.
 
+- `int32_t tmq_get_commit_cursor(tmq_t *tmq, const TAOS_RES *msg, void **cursor, int32_t *cursorLen)`
+
+  - **Interface Description**: Exports a self-describing opaque commit cursor from a consumption result so the application can commit that result's checkpoint after freeing `TAOS_RES`. The cursor contains its topic, vgroup, group, session, and complete offset, and is valid only within the consumer session that exported it. A commit cursor is unrelated to the `td.connect.token` authentication token.
+    - tmq: [Input] Points to a valid tmq_t structure pointer, which represents a TMQ consumer object.
+    - msg: [Input] Points to a valid TMQ consumption result.
+    - cursor: [Output] Receives a cursor buffer allocated by libtaos. The caller must release it with `tmq_free_commit_cursor`.
+    - cursorLen: [Output] Receives the cursor length in bytes. The maximum is 1 MiB.
+  - **Return Value**: `0`: Success. Non-`0`: Failure; output parameters remain empty. The function `char *tmq_err2str(int32_t code)` can be called for more detailed error information.
+
+- `void tmq_free_commit_cursor(void *cursor)`
+
+  - **Interface Description**: Releases a commit cursor returned by `tmq_get_commit_cursor`.
+    - cursor: [Input] The cursor buffer returned by `tmq_get_commit_cursor`.
+
+- `int32_t tmq_commit_cursor_sync(tmq_t *tmq, const void *cursor, int32_t cursorLen)`
+
+  - **Interface Description**: Synchronously sets the checkpoint for the topic and vgroup encoded in a self-describing commit cursor. A commit can move the checkpoint forward or backward and does not change the active consumer poll position.
+    - tmq: [Input] Points to a valid tmq_t structure pointer, which represents a TMQ consumer object.
+    - cursor: [Input] The commit cursor buffer.
+    - cursorLen: [Input] The commit cursor length.
+  - **Return Value**: `0`: Success. Non-`0`: Failure, you can call the function `char *tmq_err2str(int32_t code)` to get more detailed error information.
+
+- `int32_t tmq_commit_cursor_async(tmq_t *tmq, const void *cursor, int32_t cursorLen, tmq_commit_cb *cb, void *param)`
+
+  - **Interface Description**: Asynchronously sets a checkpoint by using a self-describing commit cursor. A return value of `0` means the request was accepted and `cb` will be called exactly once. A non-zero return value means the request was not accepted and `cb` is not called.
+    - tmq: [Input] Points to a valid tmq_t structure pointer, which represents a TMQ consumer object.
+    - cursor: [Input] The commit cursor buffer. The caller may release it immediately after this function returns.
+    - cursorLen: [Input] The commit cursor length.
+    - cb: [Input] The callback invoked when the commit completes.
+    - param: [Input] A user-defined parameter passed to `cb`.
+  - **Return Value**: `0`: The request was accepted. Non-`0`: The request was not accepted and `cb` is not called. The function `char *tmq_err2str(int32_t code)` can be called for more detailed error information.
+  - After the consumer closes, sent requests report their RPC results and unsent requests report `TSDB_CODE_TMQ_CONSUMER_CLOSED`. The consumer handle remains valid for the duration of the callback.
+
+- `int32_t tmq_commit_cursors_sync(tmq_t *tmq, const void *const *cursors, const int32_t *cursorLens, int32_t cursorCount)`
+
+  - **Interface Description**: Synchronously commits a batch of self-describing commit cursors. Every cursor is validated before any network request. Results are aggregated in input order and the first non-zero error is returned.
+    - tmq: [Input] Points to a valid tmq_t structure pointer, which represents a TMQ consumer object.
+    - cursors: [Input] An array of commit cursor buffers.
+    - cursorLens: [Input] An array of cursor lengths.
+    - cursorCount: [Input] The number of cursors. It must be greater than `0`.
+  - **Return Value**: `0`: All cursors were committed successfully. Non-`0`: The first error in input order. The function `char *tmq_err2str(int32_t code)` can be called for more detailed error information.
+  - Each cursor request is sent independently. For concurrent commits to the same topic and vgroup, the checkpoint reflects the order in which the server applies them.
+
+- `int32_t tmq_commit_cursors_async(tmq_t *tmq, const void *const *cursors, const int32_t *cursorLens, int32_t cursorCount, tmq_commit_cb *cb, void *param)`
+
+  - **Interface Description**: Asynchronously commits a batch of self-describing commit cursors. A return value of `0` means the whole batch was accepted and `cb` will be called exactly once. If any cursor is invalid, the whole batch is rejected and `cb` is not called.
+    - tmq: [Input] Points to a valid tmq_t structure pointer, which represents a TMQ consumer object.
+    - cursors: [Input] An array of commit cursor buffers.
+    - cursorLens: [Input] An array of cursor lengths.
+    - cursorCount: [Input] The number of cursors. It must be greater than `0`.
+    - cb: [Input] The callback invoked when the whole batch completes.
+    - param: [Input] A user-defined parameter passed to `cb`.
+  - **Return Value**: `0`: The request was accepted. Non-`0`: The request was not accepted and `cb` is not called. The function `char *tmq_err2str(int32_t code)` can be called for more detailed error information.
+  - After the consumer closes, sent requests report their RPC results and unsent requests report `TSDB_CODE_TMQ_CONSUMER_CLOSED`. The consumer handle remains valid for the duration of the callback.
+  - Each cursor request is sent independently. The batch callback reports the first non-zero error in input order.
+
 - `int32_t tmq_commit_offset_sync(tmq_t *tmq, const char *pTopicName, int32_t vgId, int64_t offset)`
 
   - **Interface Description**: Synchronously commits the offset for a specific topic and vgroup of a TMQ consumer object.
@@ -1021,9 +1077,10 @@ Description:
 
   **Description**
 
-  - There are two types of commit interfaces, each type has synchronous and asynchronous interfaces:
+  - There are three types of commit interfaces, each type has synchronous and asynchronous interfaces:
   - First type: Commit based on message, submitting the progress in the message, if the message is NULL, submit the current progress of all vgroups consumed by the current consumer: tmq_commit_sync/tmq_commit_async
   - Second type: Commit based on the offset of a specific topic and a specific vgroup: tmq_commit_offset_sync/tmq_commit_offset_async
+  - Third type: Commit detached checkpoints by using self-describing commit cursors exported from results: tmq_commit_cursor_sync/tmq_commit_cursor_async and tmq_commit_cursors_sync/tmq_commit_cursors_async
 
 - `int64_t tmq_position(tmq_t *tmq, const char *pTopicName, int32_t vgId)`
 

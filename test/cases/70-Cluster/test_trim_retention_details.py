@@ -72,7 +72,9 @@ class TestTrimRetentionDetailsLeaderSwitch:
 
     def _start_new(self, dnode_path):
         # the version under test inherits LD_PRELOAD from pytest.sh, so it runs with asan when CI is an asan run;
-        # its stderr goes to sim/asan/dnodeN.asan, where checkAsan.sh collects the reports
+        # its stderr goes to sim/asan/dnodeN.asan, where checkAsan.sh collects the reports.
+        # pytest.sh globally disables LSan for the Python tree, so native taosd must
+        # restore it here or this case silently loses its leak reports.
         build = tdCom.getBuildPath()
         index = dnode_path.rstrip('/')[-1]
         err = '2>&1'
@@ -80,7 +82,11 @@ class TestTrimRetentionDetailsLeaderSwitch:
             asan_dir = f'{build}/../sim/asan'
             os.makedirs(asan_dir, exist_ok=True)
             err = f'2>{asan_dir}/dnode{index}.asan'
-        os.system(f'LD_LIBRARY_PATH={build}/build/lib {build}/build/bin/taosd -c {dnode_path}cfg/ > /dev/null {err} &')
+        asan_options = '${TD_TAOSD_ASAN_OPTIONS:-detect_odr_violation=0:malloc_context_size=10:quarantine_size_mb=64:detect_leaks=1}'
+        os.system(
+            f'ASAN_OPTIONS="{asan_options}" LD_LIBRARY_PATH={build}/build/lib '
+            f'{build}/build/bin/taosd -c {dnode_path}cfg/ > /dev/null {err} &'
+        )
 
     def _connect(self, ports, timeout=120):
         deadline = time.time() + timeout

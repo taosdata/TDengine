@@ -1012,7 +1012,7 @@ class TestFuncLast:
         tdSql.execute(f"create table test_last_row.tt (ts timestamp, c1 int, c2 bigint)")
         tdSql.execute(f"create table test_both.tt (ts timestamp, c1 int, c2 bigint)")
 
-        # 'none'
+        # 'none': caching disabled scans raw data
         tdSql.query("explain select last(c1), last_row(c2) from test_none.tt;")
         tdSql.checkData(0, 0, "-> Aggregate (functions=2 width=12 input_order=desc)")
         tdSql.checkData(1, 0, "   -> Table Scan on tt (columns=3 width=20 order=[asc|0 desc|1] mode=ts_order data_load=data)")
@@ -1022,19 +1022,15 @@ class TestFuncLast:
         tdSql.checkData(0, 0, "-> Aggregate (functions=2 width=12 input_order=desc)")
         tdSql.checkData(1, 0, "   -> Last Row Scan on tt (columns=3 width=20)")
 
-        # 'last_value'
+        # 'last_value': same last.db cache path as the other cache models
         tdSql.query("explain select last(c1), last_row(c2) from test_last_value.tt;")
-        tdSql.checkData(1, 0, "   -> Aggregate (functions=1 width=8 input_order=desc)")
-        tdSql.checkData(3, 0, "         -> Table Scan on tt (columns=2 width=16 order=[asc|0 desc|1] mode=ts_order data_load=data)")
-        tdSql.checkData(4, 0, "   -> Aggregate (functions=1 width=4 input_order=desc)")
-        tdSql.checkData(6, 0, "         -> Last Row Scan on tt (columns=2 width=12)")
+        tdSql.checkData(0, 0, "-> Aggregate (functions=2 width=12 input_order=desc)")
+        tdSql.checkData(1, 0, "   -> Last Row Scan on tt (columns=3 width=20)")
 
-        # 'last_row'
+        # 'last_row': same last.db cache path as the other cache models
         tdSql.query("explain select last(c1), last_row(c2) from test_last_row.tt;")
-        tdSql.checkData(1, 0, "   -> Aggregate (functions=1 width=4 input_order=desc)")
-        tdSql.checkData(3, 0, "         -> Table Scan on tt (columns=2 width=12 order=[asc|0 desc|1] mode=ts_order data_load=data)")
-        tdSql.checkData(4, 0, "   -> Aggregate (functions=1 width=8 input_order=desc)")
-        tdSql.checkData(6, 0, "         -> Last Row Scan on tt (columns=2 width=16)")
+        tdSql.checkData(0, 0, "-> Aggregate (functions=2 width=12 input_order=desc)")
+        tdSql.checkData(1, 0, "   -> Last Row Scan on tt (columns=3 width=20)")
 
     def test_last_row_binary_primary_key(self):
         """Return the same last row for cache and table scans on a composite key.

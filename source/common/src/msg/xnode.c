@@ -218,7 +218,9 @@ int32_t tDeserializeSMCreateXnodeReq(void *buf, int32_t bufLen, SMCreateXnodeReq
     TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->userLen));
-  if (pReq->userLen > 0) {
+  if (pReq->userLen > TSDB_USER_LEN) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  } else if (pReq->userLen > 0) {
     uint64_t binLen = 0;
     TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(&decoder, (void **)&pReq->user, &binLen));
     if (binLen != (uint64_t)pReq->userLen) {
@@ -228,13 +230,19 @@ int32_t tDeserializeSMCreateXnodeReq(void *buf, int32_t bufLen, SMCreateXnodeReq
     TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->passLen));
-  if (pReq->passLen > 0) {
+  if (pReq->passLen > TSDB_USER_PASSWORD_LONGLEN) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  } else if (pReq->passLen > 0) {
     uint64_t binLen = 0;
     TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(&decoder, (void **)&pReq->pass, &binLen));
     if (binLen != (uint64_t)pReq->passLen) {
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     }
   } else if (pReq->passLen < 0) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+  // user/pass credentials are always sent as a pair (or omitted together for token-only requests)
+  if ((pReq->user != NULL) != (pReq->pass != NULL)) {
     TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->passIsMd5));
@@ -445,6 +453,9 @@ int32_t xDeserializeTaskOptions(SDecoder *decoder, xTaskOptions *options) {
   TAOS_CHECK_EXIT(xDecodeCowStr(decoder, &options->trigger, true));
   TAOS_CHECK_EXIT(xDecodeCowStr(decoder, &options->health, true));
   TAOS_CHECK_EXIT(tDecodeI32(decoder, &options->optionsNum));
+  if (options->optionsNum < 0 || options->optionsNum > TSDB_XNODE_TASK_OPTIONS_MAX_NUM) {
+    TAOS_CHECK_EXIT(TSDB_CODE_MND_XNODE_INVALID_MSG);
+  }
   for (int i = 0; i < options->optionsNum && i < TSDB_XNODE_TASK_OPTIONS_MAX_NUM; i++) {
     TAOS_CHECK_EXIT(xDecodeCowStr(decoder, &options->options[i], true));
   }
@@ -904,6 +915,14 @@ int32_t tDeserializeSMUpdateXnodeReq(void *buf, int32_t bufLen, SMUpdateXnodeReq
   TAOS_CHECK_EXIT(xDecodeCowStr(&decoder, &pReq->token, true));
   TAOS_CHECK_EXIT(xDecodeCowStr(&decoder, &pReq->user, true));
   TAOS_CHECK_EXIT(xDecodeCowStr(&decoder, &pReq->pass, true));
+  // user/pass credentials are always sent as a pair (or omitted together for token-only requests)
+  if ((pReq->user.ptr != NULL) != (pReq->pass.ptr != NULL)) {
+    TAOS_CHECK_EXIT(TSDB_CODE_MND_XNODE_INVALID_MSG);
+  }
+  if (pReq->user.len < 0 || pReq->user.len >= TSDB_USER_LEN || pReq->pass.len < 0 ||
+      pReq->pass.len >= TSDB_USER_PASSWORD_LONGLEN) {
+    TAOS_CHECK_EXIT(TSDB_CODE_MND_XNODE_INVALID_MSG);
+  }
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &pReq->urlLen));
   if (pReq->urlLen > 0) {
     TAOS_CHECK_EXIT(tDecodeBinaryAlloc(&decoder, (void **)&pReq->url, NULL));

@@ -34,6 +34,7 @@ int32_t mndProcessAlterExtSourceReq(SRpcMsg *pReq);
 int32_t mndProcessDropExtSourceReq(SRpcMsg *pReq);
 int32_t mndProcessRefreshExtSourceReq(SRpcMsg *pReq);
 int32_t mndProcessGetExtSourceReq(SRpcMsg *pReq);
+int32_t mndProcessCqGetSourceBindingReq(SRpcMsg *pReq);
 
 // Community-visible: system table retrieve (returns 0 rows in community)
 int32_t mndRetrieveExtSources(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
@@ -46,6 +47,7 @@ SSdbRaw *mndExtSourceActionEncode(SExtSourceObj *pSource);
 SSdbRow *mndExtSourceActionDecode(SSdbRaw *pRaw);
 int32_t  mndExtSourceActionInsert(SSdb *pSdb, SExtSourceObj *pSource);
 int32_t  mndExtSourceActionDelete(SSdb *pSdb, SExtSourceObj *pSource);
+int32_t  mndExtSourceActionDrop(SSdb *pSdb, SExtSourceObj *pSource);
 int32_t  mndExtSourceActionUpdate(SSdb *pSdb, SExtSourceObj *pOld, SExtSourceObj *pNew);
 
 // Acquire/release helpers
@@ -58,6 +60,7 @@ int32_t mndProcessAlterExtSourceReqImpl(SAlterExtSourceReq *pAlterReq, SRpcMsg *
 int32_t mndProcessDropExtSourceReqImpl(SDropExtSourceReq *pDropReq, SRpcMsg *pReq);
 int32_t mndProcessRefreshExtSourceReqImpl(SRefreshExtSourceReq *pRefreshReq, SRpcMsg *pReq);
 int32_t mndProcessGetExtSourceReqImpl(SRpcMsg *pReq);
+int32_t mndProcessCqGetSourceBindingReqImpl(SRpcMsg *pReq);
 int32_t mndRetrieveExtSourcesImpl(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
 
 // Heartbeat validation: compare client's known globalVer against mnode's current

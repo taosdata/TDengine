@@ -322,6 +322,7 @@ static SKeyword keywordTable[] = {
     {"SECURITY_LEVEL",       TK_SECURITY_LEVEL},
     {"SECURITY_POLICIES",    TK_SECURITY_POLICIES},
     {"SELECT",               TK_SELECT},
+    {"SEEK",                 TK_SEEK},
     {"SEMI",                 TK_SEMI},
     {"SERVER_STATUS",        TK_SERVER_STATUS},
     {"SERVER_VERSION",       TK_SERVER_VERSION},
@@ -1126,8 +1127,10 @@ int32_t taosInitKeywordsTable() {
 }
 
 void taosCleanupKeywordsTable() {
+  taosWLockLatch(&keywordInitLock);
   void* m = atomic_load_ptr(&keywordHashTable);
   if (m != NULL && atomic_val_compare_exchange_ptr(&keywordHashTable, m, 0) == m) {
     taosHashCleanup(m);
   }
+  taosWUnLockLatch(&keywordInitLock);
 }

@@ -4064,6 +4064,15 @@ extern "C" void     *exchangeTestCreateMultiSourceOwner(bool staticQualified, bo
 extern "C" int32_t   exchangeTestAcceptFetchResponse(void *pOwner, const void *pRsp, int32_t rspLen);
 extern "C" int32_t   exchangeTestAcceptSourceFetchResponse(void *pOwner, int32_t sourceIndex, const void *pRsp,
                                                            int32_t rspLen);
+extern "C" int32_t   exchangeTestStartCqFetch(void *owner, int32_t sourceIndex, uint64_t *fetchSeq);
+extern "C" int32_t   exchangeTestMarkCqResponse(void *owner, int32_t sourceIndex, uint64_t fetchSeq, int32_t code);
+extern "C" int32_t   exchangeTestMarkCqResponseForEpoch(void *owner, int32_t sourceIndex, int64_t exchangeSeqId,
+                                                        uint64_t fetchSeq, int32_t code);
+extern "C" int32_t   exchangeTestDecodeCqFetchResponse(const void *payload, uint32_t len, int8_t expectedRole,
+                                                       int64_t expectedStartupId, uint64_t expectedSeq,
+                                                       void **ppBody, int32_t *pBodyLen);
+extern "C" void      exchangeTestGetCqFetchState(void *owner, int32_t sourceIndex, uint64_t *fetchSeq,
+                                                 uint64_t *acceptedSeq, bool *inFlight, bool *responseAccepted);
 extern "C" int32_t   exchangeTestPopMultiGroupResult(void *pOwner, SSDataBlock **ppBlock,
                                                      const SArray **ppPublishedLineage);
 extern "C" int32_t   exchangeTestLoadNextMultiGroupResult(void *pOwner, SSDataBlock **ppBlock);
@@ -36676,6 +36685,96 @@ TEST_F(StreamReaderFetchSendTest, PersistentSourceUsesSameIdUntilResetAndThinSiz
   EXPECT_EQ(Id(3, false), second);
   EXPECT_EQ(forwardingMessages[3]->msgInfo.len, thinLen);
   EXPECT_EQ(readerPrepareCalls, 2);
+}
+
+TEST_F(StreamReaderFetchSendTest, CqSourcesAdvanceIndependentSequencesAfterOwnedResponse) {
+  exchangeTestDestroyMultiGroupOwner(owner);
+  owner = exchangeTestCreateMultiSourceOwner(false, false, false, 2, nullptr, 0);
+  ASSERT_NE(owner, nullptr);
+
+  for (int32_t i = 0; i < 2; ++i) {
+    source.addr.nodeId = i + 1;
+    source.cqMode = CQ_QUERY_MODE_DISPATCH;
+    source.cqVersion = CQ_PROTOCOL_VERSION;
+    source.cqStartupId = 100 + i;
+    source.fetchMsgType = TDMT_SCH_CQ_FETCH;
+    ASSERT_EQ(exchangeTestSetReaderFetchSource(owner, i, &source), 0);
+  }
+
+  uint64_t first0 = 0;
+  uint64_t first1 = 0;
+  ASSERT_EQ(exchangeTestStartCqFetch(owner, 0, &first0), 0);
+  ASSERT_EQ(exchangeTestStartCqFetch(owner, 1, &first1), 0);
+  EXPECT_EQ(first0, 1);
+  EXPECT_EQ(first1, 1);
+  EXPECT_EQ(exchangeTestStartCqFetch(owner, 0, &first0), TSDB_CODE_TMQ_CQ_STALE_STATE);
+
+  EXPECT_EQ(exchangeTestMarkCqResponse(owner, 0, 2, 0), TSDB_CODE_TMQ_CQ_STALE_STATE);
+  EXPECT_EQ(exchangeTestMarkCqResponse(owner, 1, 1, 0), 0);
+  EXPECT_EQ(exchangeTestMarkCqResponse(owner, 1, 1, 0), TSDB_CODE_TMQ_CQ_STALE_STATE);
+
+  uint64_t fetchSeq = 0;
+  uint64_t acceptedSeq = 0;
+  bool     inFlight = false;
+  bool     accepted = false;
+  exchangeTestGetCqFetchState(owner, 0, &fetchSeq, &acceptedSeq, &inFlight, &accepted);
+  EXPECT_EQ(fetchSeq, 1);
+  EXPECT_EQ(acceptedSeq, 0);
+  EXPECT_TRUE(inFlight);
+  EXPECT_FALSE(accepted);
+
+  EXPECT_EQ(exchangeTestMarkCqResponseForEpoch(owner, 0, 99, 1, 0), TSDB_CODE_TMQ_CQ_STALE_STATE);
+  EXPECT_EQ(exchangeTestMarkCqResponse(owner, 0, 1, 0), 0);
+  exchangeTestGetCqFetchState(owner, 0, &fetchSeq, &acceptedSeq, &inFlight, &accepted);
+  EXPECT_TRUE(accepted);
+  EXPECT_FALSE(inFlight);
+
+  uint64_t second0 = 0;
+  uint64_t second1 = 0;
+  ASSERT_EQ(exchangeTestStartCqFetch(owner, 0, &second0), 0);
+  ASSERT_EQ(exchangeTestStartCqFetch(owner, 1, &second1), 0);
+  EXPECT_EQ(second0, 2);
+  EXPECT_EQ(second1, 2);
+  EXPECT_EQ(exchangeTestMarkCqResponse(owner, 0, 1, 0), TSDB_CODE_TMQ_CQ_STALE_STATE);
+  EXPECT_EQ(exchangeTestMarkCqResponse(owner, 1, 2, 0), 0);
+}
+
+TEST_F(StreamReaderFetchSendTest, CqFetchResponseFrameIsValidatedAndUnwrapped) {
+  const uint32_t payloadLen = sizeof(SRetrieveTableRsp) + 4;
+  const uint32_t frameLen = sizeof(SCqFetchRspFrame) + payloadLen;
+  auto *frame = static_cast<SCqFetchRspFrame *>(taosMemoryCalloc(1, frameLen));
+  ASSERT_NE(frame, nullptr);
+  frame->magic = CQ_FETCH_RSP_FRAME_MAGIC;
+  frame->version = CQ_FETCH_RSP_FRAME_VERSION;
+  frame->role = CQ_FETCH_ROLE_EXCHANGE;
+  frame->startupId = 41;
+  frame->fetchSeq = 7;
+  frame->bodyLen = payloadLen;
+  auto *body = reinterpret_cast<SRetrieveTableRsp *>(reinterpret_cast<char *>(frame) + sizeof(*frame));
+  body->completed = 1;
+  body->numOfRows = 3;
+
+  void *decoded = nullptr;
+  int32_t decodedLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            exchangeTestDecodeCqFetchResponse(frame, frameLen, CQ_FETCH_ROLE_EXCHANGE, 41, 7, &decoded,
+                                              &decodedLen));
+  ASSERT_NE(decoded, nullptr);
+  EXPECT_EQ(decodedLen, payloadLen);
+  EXPECT_EQ(1, static_cast<SRetrieveTableRsp *>(decoded)->completed);
+  EXPECT_EQ(3, static_cast<SRetrieveTableRsp *>(decoded)->numOfRows);
+
+  frame->fetchSeq++;
+  void *invalid = nullptr;
+  int32_t invalidLen = -1;
+  EXPECT_EQ(TSDB_CODE_TMQ_CQ_STALE_STATE,
+            exchangeTestDecodeCqFetchResponse(frame, frameLen, CQ_FETCH_ROLE_EXCHANGE, 41, 7, &invalid,
+                                              &invalidLen));
+  EXPECT_EQ(invalid, nullptr);
+  EXPECT_EQ(invalidLen, 0);
+
+  taosMemoryFree(decoded);
+  taosMemoryFree(frame);
 }
 
 TEST_F(StreamReaderFetchSendTest, NodeWithoutReadsSendsNoRpc) {

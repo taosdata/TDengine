@@ -3038,6 +3038,27 @@ int32_t vectorCompareIncludeVarTypes(SSclCompareCtx *pCtx) {
   bool chkFalse = !nullSafe && pCtx->pRight->remoteParam.hasRemoteParam && pCtx->isAny;
   bool hasNull = !nullSafe && pCtx->pRight->remoteParam.hasRemoteParam && pCtx->pRight->remoteParam.hasNull;
   int32_t nullSafeNullRows = 0;
+  int32_t        code = TSDB_CODE_SUCCESS;
+  SRegexMatcher *constMatcher = NULL;
+  bool           useConstMatcher = false;
+
+  if ((pCtx->optr == OP_TYPE_MATCH || pCtx->optr == OP_TYPE_NMATCH) && pCtx->pRight->numOfRows == 1) {
+    int32_t rType = GET_PARAM_TYPE(pCtx->pRight);
+    int32_t lType = GET_PARAM_TYPE(pCtx->pLeft);
+    // A non-JSON, non-NCHAR constant right operand is not rewritten per row by
+    // convertJsonValue(), so it can be compiled once for the whole batch.
+    if (IS_VAR_DATA_TYPE(rType) && IS_VAR_DATA_TYPE(lType) && rType != TSDB_DATA_TYPE_JSON &&
+        lType != TSDB_DATA_TYPE_JSON && rType != TSDB_DATA_TYPE_NCHAR &&
+        !colDataIsNull_s(pCtx->pRight->columnData, 0)) {
+      char *pRightFirst = colDataGetData(pCtx->pRight->columnData, 0);
+      code = taosRegexMatcherAcquireValue(pRightFirst, rType, 0, pCtx->pLeft->charsetCxt, &constMatcher);
+      if (code != TSDB_CODE_SUCCESS) {
+        terrno = code;
+        return code;
+      }
+      useConstMatcher = true;
+    }
+  }
 
   for (int32_t i = pCtx->startIndex; i < pCtx->endIndex; i++) {
     int32_t leftIndex = (i >= pCtx->pLeft->numOfRows) ? 0 : i;
@@ -3070,13 +3091,19 @@ int32_t vectorCompareIncludeVarTypes(SSclCompareCtx *pCtx) {
     if (regexLeftType == TSDB_DATA_TYPE_JSON) regexLeftType = (uint8_t)*pLeftData;
     if (regexRightType == TSDB_DATA_TYPE_JSON) regexRightType = (uint8_t)*pRightData;
 
-    SCL_ERR_RET(convertJsonValue(&pCtx->fp, pCtx->optr, GET_PARAM_TYPE(pCtx->pLeft), GET_PARAM_TYPE(pCtx->pRight),
-                                 &pLeftData, &pRightData, &leftOut, &rightOut, &isJsonnull, &freeLeft, &freeRight,
-                                 &result, pCtx->pLeft->charsetCxt));
+    code = convertJsonValue(&pCtx->fp, pCtx->optr, GET_PARAM_TYPE(pCtx->pLeft), GET_PARAM_TYPE(pCtx->pRight),
+                            &pLeftData, &pRightData, &leftOut, &rightOut, &isJsonnull, &freeLeft, &freeRight,
+                            &result, pCtx->pLeft->charsetCxt);
+    if (code != TSDB_CODE_SUCCESS) {
+      terrno = code;
+      break;
+    }
 
     if (isJsonnull) {
       sclError("doVectorCompareImpl: invalid json null value");
-      SCL_ERR_RET(TSDB_CODE_APP_ERROR);
+      code = TSDB_CODE_APP_ERROR;
+      terrno = code;
+      break;
     }
 
     if (!pLeftData || !pRightData) {
@@ -3086,18 +3113,29 @@ int32_t vectorCompareIncludeVarTypes(SSclCompareCtx *pCtx) {
       colDataSetInt8(pCtx->pOut->columnData, i, (int8_t *)&result);
     } else {
       if (pCtx->fp == NULL && pCtx->optr != OP_TYPE_MATCH && pCtx->optr != OP_TYPE_NMATCH) {
-        SCL_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
+        code = TSDB_CODE_QRY_INVALID_INPUT;
+        terrno = code;
+        break;
       }
       bool res;
       if (pCtx->optr == OP_TYPE_MATCH || pCtx->optr == OP_TYPE_NMATCH) {
         int32_t match = 1;
-        int32_t matchCode = taosCompareRegexCharset(pLeftData, freeLeft ? TSDB_DATA_TYPE_VARCHAR : regexLeftType,
-                                                   pRightData, freeRight ? TSDB_DATA_TYPE_VARCHAR : regexRightType,
+        int32_t matchCode;
+        if (useConstMatcher && !freeRight) {
+          matchCode = taosRegexMatcherCompareValue(constMatcher, pLeftData,
+                                                   freeLeft ? TSDB_DATA_TYPE_VARCHAR : regexLeftType,
                                                    pCtx->pLeft->charsetCxt, &match);
+        } else {
+          matchCode = taosCompareRegexCharset(pLeftData, freeLeft ? TSDB_DATA_TYPE_VARCHAR : regexLeftType,
+                                              pRightData, freeRight ? TSDB_DATA_TYPE_VARCHAR : regexRightType,
+                                              pCtx->pLeft->charsetCxt, &match);
+        }
         if (matchCode != TSDB_CODE_SUCCESS) {
           if (freeLeft) taosMemoryFree(pLeftData);
           if (freeRight) taosMemoryFree(pRightData);
-          return matchCode;
+          code = matchCode;
+          terrno = code;
+          break;
         }
         res = pCtx->optr == OP_TYPE_MATCH ? match == 0 : match != 0;
       } else
@@ -3126,7 +3164,8 @@ int32_t vectorCompareIncludeVarTypes(SSclCompareCtx *pCtx) {
   if (nullSafe) {
     sclDebug("null-safe compare var types completed, nullRows:%d qualified:%d", nullSafeNullRows, *pCtx->qualifiedNum);
   }
-  return TSDB_CODE_SUCCESS;
+  taosRegexMatcherRelease(constMatcher);
+  return code;
 }
 
 static int32_t vectorCompareTimestampPrecision(SScalarParam* pLeft, SScalarParam* pRight, SScalarParam* pOut,

@@ -238,6 +238,30 @@ IF(NOT TD_WINDOWS)
              PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
     )
 
+    # tsdbCacheCloseTest: shared-storage vnode close path. It wraps
+    # taosThreadMutexDestroy to verify bMutex/pgMutex are each destroyed once;
+    # the test case itself is compiled only when USE_SHARED_STORAGE is defined.
+    IF(TD_LINUX)
+        ADD_EXECUTABLE(tsdbCacheCloseTest tsdbCacheCloseTest.cpp)
+        DEP_ext_gtest(tsdbCacheCloseTest)
+        if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(tsdbCacheCloseTest PRIVATE -fpermissive -Wno-error)
+        endif()
+        target_link_options(tsdbCacheCloseTest PRIVATE -Wl,--wrap=taosThreadMutexDestroy)
+        TARGET_LINK_LIBRARIES(
+                 tsdbCacheCloseTest
+                 PUBLIC os util common vnode
+        )
+        TARGET_INCLUDE_DIRECTORIES(
+                 tsdbCacheCloseTest
+                 PUBLIC "${TD_SOURCE_DIR}/include/common"
+                 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../src/inc"
+                 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../src/tsdb"
+                 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+        )
+        add_test(NAME tsdbCacheCloseTest COMMAND tsdbCacheCloseTest)
+    ENDIF()
+
     ADD_EXECUTABLE(tsdbLastStoreTest tsdbLastStoreTest.cpp)
     DEP_ext_gtest(tsdbLastStoreTest)
     target_compile_definitions(tsdbLastStoreTest PRIVATE BUILD_TEST)

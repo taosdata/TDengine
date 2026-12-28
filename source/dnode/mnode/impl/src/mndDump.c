@@ -17,6 +17,7 @@
 
 #define _DEFAULT_SOURCE
 #include "mndCluster.h"
+#include "mndCq.h"
 #include "mndDb.h"
 #include "mndDnode.h"
 #include "mndDump.h"
@@ -244,6 +245,9 @@ void dumpHeader(SSdb *pSdb, SJson *json) {
   int32_t code = 0;
   int32_t lino = 0;
   TAOS_CHECK_GOTO(tjsonAddStringToObject(json, "sver", i642str(1)), &lino, _OVER);
+  TAOS_CHECK_GOTO(tjsonAddStringToObject(json, "snapshotFileVersion",
+                                         i642str(sdbGetRequiredFileVersion(pSdb))),
+                  &lino, _OVER);
   TAOS_CHECK_GOTO(tjsonAddStringToObject(json, "applyIndex", i642str(pSdb->applyIndex)), &lino, _OVER);
   TAOS_CHECK_GOTO(tjsonAddStringToObject(json, "applyTerm", i642str(pSdb->applyTerm)), &lino, _OVER);
   TAOS_CHECK_GOTO(tjsonAddStringToObject(json, "applyConfig", i642str(pSdb->applyConfig)), &lino, _OVER);
@@ -1209,6 +1213,107 @@ _over:
   return code;
 }
 
+static void applyOverlay(ESdbType type, void *pObj, SJson *fields);
+
+static int32_t mndValidateSdbRecord(SSdb *pSdb, SJson *rec, int32_t *minimumFileVersion) {
+  char typeName[TSDB_TABLE_NAME_LEN] = {0};
+  int32_t code = tjsonGetStringValue1(rec, "type", typeName, sizeof(typeName));
+  if (code != 0) return code;
+  ESdbType type = sdbTypeFromName(typeName);
+  if (type >= SDB_MAX) return TSDB_CODE_INVALID_JSON_FORMAT;
+
+  int64_t status = 0;
+  int64_t sver = 0;
+  tjsonGetNumberValue(rec, "status", status, code);
+  if (code != 0) return TSDB_CODE_INVALID_JSON_FORMAT;
+  tjsonGetNumberValue(rec, "sver", sver, code);
+  if (code != 0 || status < SDB_STATUS_INIT || status > SDB_STATUS_UPDATE || sver < 0 ||
+      sver > INT8_MAX) {
+    return TSDB_CODE_INVALID_JSON_FORMAT;
+  }
+
+  SJson *itemRaw = tjsonGetObjectItem(rec, "rawData");
+  const char *encoded = itemRaw != NULL ? cJSON_GetStringValue(itemRaw) : NULL;
+  size_t encodedLength = encoded != NULL ? strlen(encoded) : 0;
+  int64_t maximumBase64Length = ((int64_t)SDB_CQ_MAX_RAW_BYTES + 2) / 3 * 4 + 4;
+  if (encodedLength == 0 || encodedLength > maximumBase64Length) {
+    return TSDB_CODE_INVALID_JSON_FORMAT;
+  }
+
+  uint8_t *data = NULL;
+  int32_t dataLength = 0;
+  code = base64_decode(encoded, (int32_t)encodedLength, &dataLength, &data);
+  if (code != 0 || data == NULL || dataLength <= 0 || dataLength > SDB_CQ_MAX_RAW_BYTES) {
+    taosMemoryFree(data);
+    return TSDB_CODE_INVALID_JSON_FORMAT;
+  }
+
+  SSdbRaw *raw = sdbAllocRaw(type, (int8_t)sver, dataLength);
+  if (raw == NULL) {
+    taosMemoryFree(data);
+    return terrno;
+  }
+  memcpy(raw->pData, data, dataLength);
+  taosMemoryFree(data);
+  code = sdbSetRawStatus(raw, (ESdbStatus)status);
+  if (code == 0) {
+    int32_t version = SDB_FILE_VERSION_INITIAL;
+    code = sdbClassifyRawFileVersion(pSdb, raw, &version);
+    if (code == 0 && version > *minimumFileVersion) *minimumFileVersion = version;
+  }
+
+  SSdbRow *row = NULL;
+  SSdbRaw *replacement = NULL;
+  if (code == 0) {
+    if (pSdb->decodeFps[type] == NULL || (isOverlayType(type) && pSdb->encodeFps[type] == NULL)) {
+      mError("import validation: missing codec for type:%s", sdbTableName(type));
+      code = TSDB_CODE_INVALID_JSON_FORMAT;
+    } else {
+      row = pSdb->decodeFps[type](raw);
+      if (row == NULL) {
+        code = terrno != 0 ? terrno : TSDB_CODE_INVALID_DATA_FMT;
+        mError("import validation: failed to decode type:%s since %s", sdbTableName(type), tstrerror(code));
+      } else {
+        row->type = type;
+        if (isOverlayType(type)) {
+          SJson *fields = tjsonGetObjectItem(rec, "fields");
+          if (fields != NULL) applyOverlay(type, sdbGetRowObj(row), fields);
+          replacement = pSdb->encodeFps[type](sdbGetRowObj(row));
+          if (replacement == NULL) {
+            code = terrno != 0 ? terrno : TSDB_CODE_INVALID_DATA_FMT;
+          } else if ((code = sdbSetRawStatus(replacement, (ESdbStatus)status)) == 0) {
+            int32_t version = SDB_FILE_VERSION_INITIAL;
+            code = sdbClassifyRawFileVersion(pSdb, replacement, &version);
+            if (code == 0 && version > *minimumFileVersion) *minimumFileVersion = version;
+          }
+        }
+      }
+    }
+  }
+
+  if (row != NULL) sdbFreeRow(pSdb, row, false);
+  if (replacement != NULL) sdbFreeRaw(replacement);
+  sdbFreeRaw(raw);
+  return code;
+}
+
+int32_t mndValidateSdbRecords(SSdb *pSdb, SJson *records, int32_t *minimumFileVersion) {
+  if (pSdb == NULL || records == NULL || minimumFileVersion == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t count = tjsonGetArraySize(records);
+  if (count < 0) return TSDB_CODE_INVALID_JSON_FORMAT;
+  int32_t version = SDB_FILE_VERSION_INITIAL;
+  for (int32_t index = 0; index < count; ++index) {
+    SJson *record = tjsonGetArrayItem(records, index);
+    if (record == NULL) return TSDB_CODE_INVALID_JSON_FORMAT;
+    int32_t code = mndValidateSdbRecord(pSdb, record, &version);
+    if (code != 0) return code;
+  }
+  *minimumFileVersion = version;
+  return 0;
+}
+
 bool isOverlayType(ESdbType t) {
   // NOTE: kept in exact 1:1 sync with applyOverlay()'s switch below -- every type here must have
   // a corresponding overlayXxx()/case, and vice versa, or records would silently decode+re-encode
@@ -1450,6 +1555,13 @@ int32_t mndModifySdb(char *path) {
   (void)tjsonGetBigIntValue(pJson, "applyIndex", &applyIndex);
   (void)tjsonGetBigIntValue(pJson, "applyTerm", &applyTerm);
   (void)tjsonGetBigIntValue(pJson, "applyConfig", &applyConfig);
+  int64_t snapshotFileVersion = SDB_FILE_VERSION_INITIAL;
+  (void)tjsonGetBigIntValue(pJson, "snapshotFileVersion", &snapshotFileVersion);
+  if (snapshotFileVersion != SDB_FILE_VERSION_INITIAL &&
+      snapshotFileVersion != SDB_FILE_VERSION_CURRENT) {
+    code = TSDB_CODE_SDB_INVALID_DATA_VER;
+    goto _OVER;
+  }
 
   int64_t maxId[SDB_MAX];
   int64_t tableVer[SDB_MAX];
@@ -1466,10 +1578,24 @@ int32_t mndModifySdb(char *path) {
     if (tableVers != NULL) (void)tjsonGetBigIntValue(tableVers, n, &tableVer[t]);
   }
 
+  SJson *records = tjsonGetObjectItem(pJson, "records");
+  int32_t minimumFileVersion = SDB_FILE_VERSION_INITIAL;
+  code = mndValidateSdbRecords(pSdb, records, &minimumFileVersion);
+  if (code != 0) goto _OVER;
+  if (snapshotFileVersion > minimumFileVersion) minimumFileVersion = (int32_t)snapshotFileVersion;
+  if (minimumFileVersion == SDB_FILE_VERSION_INITIAL) {
+    for (int32_t t = SDB_FILE_V1_LAST_TABLE_INDEX; t < SDB_MAX; ++t) {
+      if (maxId[t] != 0 || tableVer[t] != 0) {
+        minimumFileVersion = SDB_FILE_VERSION_CURRENT;
+        break;
+      }
+    }
+  }
+  TAOS_CHECK_GOTO(sdbRequireFileVersion(pSdb, minimumFileVersion), &lino, _OVER);
+
   // reset: JSON becomes the full desired state; omitted records are dropped
   sdbResetData(pSdb);
 
-  SJson  *records = tjsonGetObjectItem(pJson, "records");
   int32_t n = tjsonGetArraySize(records);
   mInfo("import %d records from json", n);
 
@@ -1489,6 +1615,7 @@ int32_t mndModifySdb(char *path) {
       TAOS_CHECK_GOTO(mndImportRecord(pMnode, rec), &lino, _OVER);
     }
   }
+  TAOS_CHECK_GOTO(mndCqRebuildSubscriptionIndex(pMnode), &lino, _OVER);
 
   // restore header (sdbResetData zeroed these to -1/0)
   pSdb->applyIndex = applyIndex;

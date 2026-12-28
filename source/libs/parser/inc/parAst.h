@@ -46,6 +46,9 @@ typedef struct SAstCreateContext {
   // grammar and its legacy syntax errors. It does not alter the truthy marker
   // semantics themselves.
   bool                   hasXor;
+  size_t                 statementEnd;
+  size_t                 cqQueryBodyPos;
+  bool                   cqQuery;
 } SAstCreateContext;
 
 // Truthy boolean operand marker helpers used by SQL grammar actions (sql.y)
@@ -53,6 +56,19 @@ typedef struct SAstCreateContext {
 // in querynodes.h for the underlying field.
 bool   isRawExprNodeTruthyBool(const SNode* pNode);
 SNode* setRawExprNodeIsTruthyBool(SNode* pNode, bool isTruthyBool);
+
+typedef enum ECqTopicOptionKind {
+  CQ_TOPIC_OPTION_TYPE,
+  CQ_TOPIC_OPTION_START,
+  CQ_TOPIC_OPTION_END,
+  CQ_TOPIC_OPTION_INTERVAL,
+  CQ_TOPIC_OPTION_DELAY,
+} ECqTopicOptionKind;
+
+typedef struct SCqTopicOption {
+  ECqTopicOptionKind kind;
+  SNode*             pValue;
+} SCqTopicOption;
 
 typedef enum EStreamOptionType {
   STREAM_TRIGGER_OPTION_WATERMARK = 1,
@@ -217,6 +233,7 @@ SPrivSetArgs privArgsSet(SAstCreateContext* pCxt, int32_t type, SToken* t1, STok
 
 SNode*     createPlaceHolderColumnNode(SAstCreateContext* pCxt, SNode* pColId);
 SNode*     createColumnNode(SAstCreateContext* pCxt, SToken* pTableAlias, SToken* pColumnName);
+SNode*     createCqLiteralNode(SAstCreateContext* pCxt, SToken* pToken);
 SNode*     createColumnNodeExt(SAstCreateContext* pCxt, SToken* pTableAlias, SToken* pColumnName, int8_t type);
 SNode*     createValueNode(SAstCreateContext* pCxt, int32_t dataType, const SToken* pLiteral);
 SNode*     createBinaryLiteralValueNode(SAstCreateContext* pCxt, const SToken* pLiteral);
@@ -578,11 +595,17 @@ SNode* createRestoreComponentNodeStmt(SAstCreateContext* pCxt, ENodeType type, c
 SNode* createRestoreComponentNodeStmtWithVgId(SAstCreateContext* pCxt, ENodeType type, const SToken* pDnodeId,
                                               const SToken* pVgId);
 SNode* createCreateTopicStmtUseQuery(SAstCreateContext* pCxt, bool ignoreExists, SToken* pTopicName, SNode* pQuery, bool reload);
+SNode* createCqTopicStmt(SAstCreateContext* pCxt, bool ignoreExists, SToken* pTopicName);
+SNode* setCqTopicOption(SAstCreateContext* pCxt, SNode* pNode, SCqTopicOption option);
+SNode* beginCqTopicQuery(SAstCreateContext* pCxt, SNode* pNode, const SToken* pAs);
+SNode* finishCqTopicStmt(SAstCreateContext* pCxt, SNode* pNode, SNode* pQuery);
+SNode* createUnqualifiedColumnExpr(SAstCreateContext* pCxt, SToken* pColumnName);
 SNode* createCreateTopicStmtUseDb(SAstCreateContext* pCxt, bool ignoreExists, SToken* pTopicName, SToken* pSubDbName,
                                   int8_t withMeta);
 SNode* createCreateTopicStmtUseTable(SAstCreateContext* pCxt, bool ignoreExists, SToken* pTopicName, SNode* pRealTable,
                                      int8_t withMeta, SNode* pWhere);
 SNode* createDropTopicStmt(SAstCreateContext* pCxt, bool ignoreNotExists, SToken* pTopicName, bool force);
+SNode* createSeekTopicStmt(SAstCreateContext* pCxt, SToken* pTopicName, SNode* pTime);
 SNode* createDropCGroupStmt(SAstCreateContext* pCxt, bool ignoreNotExists, SToken* pCGroupId, SToken* pTopicName,
                             bool force);
 SNode* createAlterClusterStmt(SAstCreateContext* pCxt, const SToken* pConfig, const SToken* pValue);

@@ -614,6 +614,7 @@ This section summarizes the ODBC API by functionality. For a complete ODBC API r
   - **Support**: Supported
   - **Standard**: X/Open
   - **Function**: Returns information about tables stored in the current database of the data source
+  - **Virtual tables**: By default, `SQLTables` reports virtual basic tables, virtual supertables, and virtual subtables with `TABLE_TYPE` set to `TABLE`. BI mode (`CONN_MODE=1`) lists virtual basic tables and virtual supertables but hides all subtables, including virtual subtables.
 
 - API: SQLProcedures
   - **Support**: Not supported

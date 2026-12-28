@@ -30,6 +30,12 @@ extern "C" {
 // after every cancellation. Returns false on the first failed check.
 bool regexCancelAndReusePool(bool useRegex);
 
+// Test-only helper. Same cancellation probes as regexCancelAndReusePool, but the
+// worker loops over taosRegexMatcherAcquire/Match/Release so cancellation can
+// also land in the matcher handle lifecycle. Every iteration verifies both the
+// per-call API and the matcher handle API remain usable afterwards.
+bool regexCancelMatcherAndReusePool(bool useRegex);
+
 #ifdef __cplusplus
 }
 #endif

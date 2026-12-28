@@ -3871,6 +3871,10 @@ int32_t regexpExtractFunction(SScalarParam *pInput, int32_t inputNum, SScalarPar
   SColumnInfoData *pStrData   = pInput[0].columnData;
   SColumnInfoData *pPatData   = pInput[1].columnData;
   SColumnInfoData *pOutputData = pOutput->columnData;
+  SRegexMatcher   *matcher = NULL;
+  regmatch_t       localMatches[16];
+  regmatch_t      *matchBuf = localMatches;
+  regmatch_t      *heapMatches = NULL;
 
   if (numOfRows == 0) {
     pOutput->numOfRows = 0;
@@ -3956,13 +3960,22 @@ int32_t regexpExtractFunction(SScalarParam *pInput, int32_t inputNum, SScalarPar
     }
   }
 
-  // Validate the pattern once: it is constant, so a malformed pattern fails the
-  // statement before any row is visited. The per-row matching goes through the
-  // shared matcher below.
-  code = taosCheckRegexCharset(patStr, regexCharset);
-  if (code != 0) {
+  // Validate and compile the constant pattern once: a malformed pattern fails
+  // the statement before any row is visited, and every row reuses the matcher.
+  code = taosRegexMatcherAcquire(patStr, 0, regexCharset, &matcher);
+  if (code != TSDB_CODE_SUCCESS) {
     terrno = code;
     goto _exit;
+  }
+
+  size_t matchCount = (size_t)groupIdx + 1;
+  if (matchCount > tListLen(localMatches)) {
+    heapMatches = taosMemoryCalloc(matchCount, sizeof(*heapMatches));
+    if (heapMatches == NULL) {
+      code = terrno;
+      goto _exit;
+    }
+    matchBuf = heapMatches;
   }
 
   // Each output cell is a VarData value, and for var-length types info.bytes
@@ -4021,12 +4034,22 @@ int32_t regexpExtractFunction(SScalarParam *pInput, int32_t inputNum, SScalarPar
     }
     strNt[strMbsLen] = '\0';
 
-    // taosExecRegexGroupsCharset() keeps the code point semantics: on Windows the
-    // CRT engine counts bytes, so a group like '(.)' would return a single byte
-    // of a multi byte character and the UCS-4 conversion below would fail.
+    // The matcher keeps the code point semantics: on Windows the CRT engine counts
+    // bytes, so a group like '(.)' would return a single byte of a multi byte
+    // character and the UCS-4 conversion below would fail.
     int32_t matchStart = -1;
     int32_t matchLen   = 0;
-    int     ret        = taosExecRegexGroupsCharset(strNt, patStr, groupIdx, &matchStart, &matchLen, regexCharset);
+    int     ret        = 0;
+    if (patStr[0] == '\0') {
+      // Same as taosExecRegexGroupsCharset(): an empty pattern never matches.
+      ret = 1;
+    } else {
+      ret = taosRegexMatcherCaptures(matcher, strNt, matchCount, matchBuf, 0);
+      if (ret == 0 && matchBuf[groupIdx].rm_so >= 0) {
+        matchStart = matchBuf[groupIdx].rm_so;
+        matchLen   = matchBuf[groupIdx].rm_eo - matchBuf[groupIdx].rm_so;
+      }
+    }
     if (ret == 1 || (ret == 0 && matchStart < 0)) {
       // no match, or the requested capture group did not participate
       colDataSetNULL(pOutputData, i);
@@ -4093,6 +4116,8 @@ int32_t regexpExtractFunction(SScalarParam *pInput, int32_t inputNum, SScalarPar
   taosMemoryFree(strNt);
   taosMemoryFree(outBuf);
 _exit:
+  if (heapMatches != NULL) taosMemoryFree(heapMatches);
+  taosRegexMatcherRelease(matcher);
   if (needFreePat) taosMemoryFree(patStr);
   pOutput->numOfRows = numOfRows;
   return code;

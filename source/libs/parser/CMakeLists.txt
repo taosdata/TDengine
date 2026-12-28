@@ -19,6 +19,7 @@ set(PARSER_SRC
   src/parAstParser.c
   src/parAuthenticator.c
   src/parCalcConst.c
+  src/parCq.c
   src/parInsertSml.c
   src/parInsertSql.c
   src/parInsertStmt.c

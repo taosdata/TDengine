@@ -71,7 +71,12 @@ class TaosD:
             return []
 
         lib_dir = os.path.normpath(os.path.join(os.path.dirname(taosd_path), os.pardir, "lib"))
-        return [f'export LD_LIBRARY_PATH="{lib_dir}:$LD_LIBRARY_PATH"']
+        # pytest.sh 只关闭 Python 进程树的 LSan；所有 taosd 启动分支都恢复 LSan，
+        # 避免继承 ASAN_OPTIONS 中的 detect_leaks=0 而静默漏报。
+        return [
+            f'export LD_LIBRARY_PATH="{lib_dir}:$LD_LIBRARY_PATH"',
+            'export ASAN_OPTIONS="${TD_TAOSD_ASAN_OPTIONS:-detect_odr_violation=0:malloc_context_size=10:quarantine_size_mb=64:detect_leaks=1}"',
+        ]
 
     def _taosd_screen_cmd(self, taosd_path, config_dir, error_output=None):
         cmds = self._taosd_env_cmds(taosd_path)
@@ -79,7 +84,6 @@ class TaosD:
             cmds.extend([
                 'export LD_PRELOAD="$(realpath $(gcc -print-file-name=libasan.so)) '
                 '$(realpath $(gcc -print-file-name=libstdc++.so))"',
-                'export ASAN_OPTIONS="detect_odr_violation=0"',
                 f'{taosd_path} -c {config_dir} 2>{error_output}',
             ])
             return f"screen -d -m bash -c '{' && '.join(cmds)}'"
