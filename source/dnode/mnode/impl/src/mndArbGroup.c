@@ -245,16 +245,17 @@ static int32_t mndArbGroupActionDelete(SSdb *pSdb, SArbGroup *pGroup) {
 // (mndArbGroupActionUpdate) and exercised directly by unit tests.
 //
 // This MUST run unconditionally (i.e. even when the version check in mndArbGroupActionUpdate skips
-// the rest of the fields): REDISTRIBUTE VGROUP moves vnodes between dnodes, so
-// members[i].info.dnodeId must follow the new vgroup layout, otherwise vnode heartbeats no longer
-// match this arbgroup and "show arbgroups" keeps reporting the stale mapping.
+// the rest of the fields): REDISTRIBUTE VGROUP and DROP DNODE vnode migration move vnodes between
+// dnodes, so members[i].info.dnodeId must follow the new vgroup layout, otherwise vnode heartbeats
+// no longer match this arbgroup and "show arbgroups" keeps reporting the stale mapping.
 //
 // Only members[i].info.dnodeId is realigned here unconditionally. It is written solely by the
-// redistribute path, so an unconditional copy is safe even under a concurrent heartbeat that bumps
-// pOld->version. The assignedLeader fields are intentionally NOT touched here: they are also written
-// by the check-sync (mndArbGroupSetAssignedLeader) and reset (mndArbGroupResetAssignedLeader) paths,
-// so copying them unconditionally would let a stale commit log overwrite the live leader; they remain
-// updated only under the version gate in mndArbGroupActionUpdate.
+// vgroup-migration paths (redistribute / drop-dnode), so an unconditional copy is safe even under a
+// concurrent heartbeat that bumps pOld->version. The assignedLeader fields are intentionally NOT
+// touched here: they are also written by the check-sync (mndArbGroupSetAssignedLeader) and reset
+// (mndArbGroupResetAssignedLeader) paths, so copying them unconditionally would let a stale commit
+// log overwrite the live leader; they remain updated only under the version gate in
+// mndArbGroupActionUpdate.
 void mndArbGroupApplyDnodeRealign(SArbGroup *pOld, const SArbGroup *pNew) {
   for (int i = 0; i < TSDB_ARB_GROUP_MEMBER_NUM; i++) {
     pOld->members[i].info.dnodeId = pNew->members[i].info.dnodeId;
@@ -283,8 +284,8 @@ static int32_t mndArbGroupActionUpdate(SSdb *pSdb, SArbGroup *pOld, SArbGroup *p
   pOld->isSync = pNew->isSync;
   // assignedLeader is also written by the check-sync (mndArbGroupSetAssignedLeader) and reset
   // (mndArbGroupResetAssignedLeader) paths, so it stays under the version gate: an unconditional copy
-  // would let a stale commit log overwrite the live leader. The redistribute reset is carried down by
-  // mndSetUpdateArbGroupDnodeByVgObj via this normal versioned update.
+  // would let a stale commit log overwrite the live leader. The vgroup-migration reset is carried
+  // down by mndSetUpdateArbGroupDnodeByVgObj via this normal versioned update.
   pOld->assignedLeader.assignedDnodeId = pNew->assignedLeader.assignedDnodeId;
   tstrncpy(pOld->assignedLeader.token, pNew->assignedLeader.token, TSDB_ARB_TOKEN_SIZE);
   pOld->assignedLeader.assignAcked = pNew->assignedLeader.assignAcked;
@@ -1220,7 +1221,8 @@ int32_t mndArbGroupUpdateDnodeByVgObj(SArbGroup *pOld, SVgObj *pVgObj, SArbGroup
 
 // Transactional wrapper around mndArbGroupUpdateDnodeByVgObj: acquire the live arbgroup for
 // pVgObj->vgId, apply the dnode-mapping update, and append it as a commit log so the change
-// commits atomically with the caller's transaction (e.g. the redistribute vgroup transaction).
+// commits atomically with the caller's transaction (e.g. the redistribute vgroup transaction or
+// the drop-dnode vgroup migration transaction).
 // This keeps the arbgroup's member dnode mapping in sync after vnodes are migrated between
 // dnodes, so the arbitrator can still match vnode heartbeats.
 // No-op (returns 0) when replica != 2 or when no arbgroup exists for this vgId.

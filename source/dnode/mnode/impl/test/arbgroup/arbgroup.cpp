@@ -621,12 +621,142 @@ TEST_F(ArbgroupTest, 07_redistribute_realigns_arbgroup_dnode) {
   }
 }
 
+TEST_F(ArbgroupTest, 08_drop_dnode_realigns_arbgroup_dnode) {
+  const int32_t vgId = 5;
+
+  // Layout produced by mndSetMoveVgroupInfoToTrans on DROP DNODE (force and non-force branches
+  // share the same final layout): the replacement vnode is appended at index `replica`, then
+  // `replica--` and vnodeGid[vnIndex] = vnodeGid[replica] moves it into the removed dnode's slot.
+  // So dropping dnode 2 from {1,2} with replacement 3 yields {1,3} (vnIndex=1), and dropping
+  // dnode 1 with replacement 3 yields {3,2} (vnIndex=0).
+
+  SArbGroup old = {0};
+  old.vgId = vgId;
+  old.dbUid = 1234;
+  old.members[0].info.dnodeId = 1;
+  generateArbToken(1, vgId, old.members[0].state.token);
+  old.members[1].info.dnodeId = 2;
+  generateArbToken(2, vgId, old.members[1].state.token);
+  old.isSync = 1;
+  old.assignedLeader.assignedDnodeId = 1;
+  strncpy(old.assignedLeader.token, old.members[0].state.token, TSDB_ARB_TOKEN_SIZE);
+  old.version = 20;
+  taosThreadMutexInit(&old.mutex, NULL);
+  ScopedMutex guard(&old.mutex);
+
+  const std::string oldTok0 = old.members[0].state.token;
+  const std::string oldTok1 = old.members[1].state.token;
+
+  // --------------------------------------------------------------------------------
+  // Case A: drop follower dnode 2 (vnIndex=1), replacement dnode 3 -> layout {1,3}.
+  // Assigned leader (dnode 1) is still a member and must be preserved.
+  {
+    SVgObj vg = {0};
+    vg.vgId = vgId;
+    vg.replica = 2;
+    vg.vnodeGid[0].dnodeId = 1;
+    vg.vnodeGid[1].dnodeId = 3;
+
+    SArbGroup newGroup = {0};
+    ASSERT_EQ(mndArbGroupUpdateDnodeByVgObj(&old, &vg, &newGroup), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(newGroup.members[0].info.dnodeId, 1);
+    ASSERT_EQ(newGroup.members[1].info.dnodeId, 3);
+    ASSERT_EQ(newGroup.assignedLeader.assignedDnodeId, 1);
+
+    mndArbGroupApplyDnodeRealign(&old, &newGroup);
+    ASSERT_EQ(old.members[0].info.dnodeId, 1);
+    ASSERT_EQ(old.members[1].info.dnodeId, 3);
+    ASSERT_EQ(old.assignedLeader.assignedDnodeId, 1);
+    ASSERT_EQ(std::string(old.members[0].state.token), oldTok0);
+    ASSERT_EQ(std::string(old.members[1].state.token), oldTok1);
+
+    // Idempotent: repeating the same migration must be a no-op on the mapping and tokens.
+    SArbGroup again = {0};
+    ASSERT_EQ(mndArbGroupUpdateDnodeByVgObj(&old, &vg, &again), TSDB_CODE_SUCCESS);
+    mndArbGroupApplyDnodeRealign(&old, &again);
+    ASSERT_EQ(old.members[0].info.dnodeId, 1);
+    ASSERT_EQ(old.members[1].info.dnodeId, 3);
+    ASSERT_EQ(old.assignedLeader.assignedDnodeId, 1);
+    ASSERT_EQ(std::string(old.members[0].state.token), oldTok0);
+    ASSERT_EQ(std::string(old.members[1].state.token), oldTok1);
+  }
+
+  // Reset to the pre-drop layout where the assigned leader is the dnode being dropped.
+  old.members[0].info.dnodeId = 1;
+  old.members[1].info.dnodeId = 2;
+  old.assignedLeader.assignedDnodeId = 1;
+
+  // --------------------------------------------------------------------------------
+  // Case B: drop leader dnode 1 (vnIndex=0), replacement dnode 3 -> layout {3,2}.
+  // Assigned leader (dnode 1) is no longer a member and must be reset.
+  {
+    SVgObj vg = {0};
+    vg.vgId = vgId;
+    vg.replica = 2;
+    vg.vnodeGid[0].dnodeId = 3;
+    vg.vnodeGid[1].dnodeId = 2;
+
+    SArbGroup newGroup = {0};
+    ASSERT_EQ(mndArbGroupUpdateDnodeByVgObj(&old, &vg, &newGroup), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(newGroup.members[0].info.dnodeId, 3);
+    ASSERT_EQ(newGroup.members[1].info.dnodeId, 2);
+    ASSERT_EQ(newGroup.assignedLeader.assignedDnodeId, 0);
+    ASSERT_EQ(std::string(newGroup.assignedLeader.token).size(), 0);
+
+    mndArbGroupApplyDnodeRealign(&old, &newGroup);
+    ASSERT_EQ(old.members[0].info.dnodeId, 3);
+    ASSERT_EQ(old.members[1].info.dnodeId, 2);
+    ASSERT_EQ(std::string(old.members[0].state.token), oldTok0);
+    ASSERT_EQ(std::string(old.members[1].state.token), oldTok1);
+  }
+
+  // Reset to a layout where the assigned leader is the follower dnode being dropped.
+  old.members[0].info.dnodeId = 1;
+  old.members[1].info.dnodeId = 2;
+  old.assignedLeader.assignedDnodeId = 2;
+
+  // --------------------------------------------------------------------------------
+  // Case C: drop follower dnode 2 (vnIndex=1) while it is the assigned leader -> layout {1,3}.
+  // Assigned leader must be reset even though index 0 stays unchanged.
+  {
+    SVgObj vg = {0};
+    vg.vgId = vgId;
+    vg.replica = 2;
+    vg.vnodeGid[0].dnodeId = 1;
+    vg.vnodeGid[1].dnodeId = 3;
+
+    SArbGroup newGroup = {0};
+    ASSERT_EQ(mndArbGroupUpdateDnodeByVgObj(&old, &vg, &newGroup), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(newGroup.members[0].info.dnodeId, 1);
+    ASSERT_EQ(newGroup.members[1].info.dnodeId, 3);
+    ASSERT_EQ(newGroup.assignedLeader.assignedDnodeId, 0);
+
+    mndArbGroupApplyDnodeRealign(&old, &newGroup);
+    ASSERT_EQ(old.members[0].info.dnodeId, 1);
+    ASSERT_EQ(old.members[1].info.dnodeId, 3);
+    ASSERT_EQ(std::string(old.members[0].state.token), oldTok0);
+    ASSERT_EQ(std::string(old.members[1].state.token), oldTok1);
+  }
+
+  // --------------------------------------------------------------------------------
+  // Case D: post-drop single-replica layout must be rejected (arbgroups only exist for replica 2).
+  {
+    SVgObj vg = {0};
+    vg.vgId = vgId;
+    vg.replica = 1;
+    vg.vnodeGid[0].dnodeId = 1;
+
+    SArbGroup newGroup = {0};
+    ASSERT_EQ(mndArbGroupUpdateDnodeByVgObj(&old, &vg, &newGroup), TSDB_CODE_INVALID_PARA);
+  }
+}
+
 // Regression guard for "show arbgroups" db_name truncation: the retrieve used the 32-byte
 // arbitrator token size as the copy limit, so a database name longer than 32 characters was
 // silently clipped and databases could not be told apart by name. Drive the real registered
 // retrieve callback (the one behind "show arbgroups" / information_schema.ins_arbgroups) over an
 // SDB row pair (vgroup + arbgroup) and verify the complete name is reported.
-TEST_F(ArbgroupTest, 08_show_arbgroups_keeps_long_db_name) {
+TEST_F(ArbgroupTest, 09_show_arbgroups_keeps_long_db_name) {
   const char  *dbName = "arbgroups_db_name_longer_than_32_chars_0123456789";
   const size_t dbNameLen = std::strlen(dbName);
   ASSERT_GT(static_cast<int32_t>(dbNameLen), TSDB_ARB_TOKEN_SIZE);
