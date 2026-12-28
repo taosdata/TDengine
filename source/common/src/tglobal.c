@@ -155,6 +155,8 @@ int8_t  tsNeedTrim = 0;
 int32_t tsQueryMinConcurrentTaskNum = 1;
 int32_t tsQueryMaxConcurrentTaskNum = 0;
 int32_t tsQueryConcurrentTaskNum = 0;
+int32_t tsQueryParaMaxTaskCount = 64;
+int8_t  tsQueryParaAutoEnable = 0;
 int32_t tsQueryNoFetchTimeoutSec = 3600 * 5;
 
 int32_t tsNumOfRpcThreads = 1;
@@ -406,6 +408,12 @@ bool    tmqWriteCheckRef = false;
 
 // query
 int32_t tsQueryPolicy = 1;
+// Byte budget of a merged result block. 0 disables merging (blocks are encoded one by one).
+int32_t tsQueryResultMergeBytes = 0;
+// In-memory byte budget of one group-cache operator. Blocks beyond this budget spill to a temp
+// file; a zero budget spills every block, which turns the cache into a disk round trip.
+int64_t tsQueryGroupCacheSize = 64LL * 1024 * 1024;
+int32_t tsQueryResultCompress = 0;
 int32_t tsAuthMech = TSDB_AUTH_MECH_LEGACY;  // client auth: 0 auto / 1 scram / 2 legacy
 bool    tsQueryTbNotExistAsEmpty = false;
 int32_t tsQueryRspPolicy = 0;
@@ -431,6 +439,7 @@ int32_t tsQueryRsmaTolerance = 1000;  // the tolerance time (ms) to judge from w
 bool    tsQueryPlannerTrace = false;
 int32_t tsQueryNodeChunkSize = 32 * 1024;
 bool    tsQueryUseNodeAllocator = true;
+bool    tsQueryExplainOrdinal = false;
 bool    tsKeepColumnName = false;
 int32_t tsRedirectPeriod = 10;
 int32_t tsRedirectFactor = 2;
@@ -585,8 +594,11 @@ char    tsUdfdLdLibPath[512] = "";
 bool    tsDisableStream = false;
 int32_t tsStreamBufferSize = 0;       // MB
 int32_t tsStreamTriggerMaxPendingParams = 1 * 1024 * 1024;
+int32_t tsStreamTimeAlignCalcMaxWindows = 512;
+bool    tsStreamTimeAlignBatchExec = true;
 int32_t tsStreamTriggerMaxMetas = 32768;              // per realtime context; 0 = unlimited
 int32_t tsStreamTriggerMetaPoolIdleTtlMs = 10000;     // empty meta pool idle TTL before shrinking to min
+int32_t tsStreamRestartReplaySeconds = 86400;          // -1: disabled; >=0: WAL lookback seconds (default: 1 day)
 int64_t tsStreamBufferSizeBytes = 0;  // bytes
 bool    tsStreamPerfLogEnabled = false;
 bool    tsFilterScalarMode = false;
@@ -602,17 +614,6 @@ int32_t tsSsBlockCacheSize = 16;   // number of blocks
 int32_t tsSsPageCacheSize = 4096;  // number of pages
 int32_t tsSsUploadDelaySec = 60;
 
-// last cache rocksdb engine tuning
-// block cache size is not a separate parameter: it is derived per-vnode from
-// the database's CACHESIZE (pVnode->config.cacheLastSize), consistent with how
-// resource usage is estimated per-vnode at delivery time.
-int32_t tsLastCacheWriteBufferSize = 8;         // MB
-int32_t tsLastCacheMaxWriteBufferNumber = 2;
-int32_t tsLastCacheBackgroundThreads = 2;       // shared background thread pool
-int32_t tsLastCacheBloomFilterBits = 10;        // 0 = disabled
-int32_t tsLastCacheMaxOpenFiles = -1;           // -1 = unlimited
-char    tsLastCacheCompressionType[TSDB_LAST_CACHE_COMPRESSION_TYPE_LEN] = "none";
-char    tsLastCacheOptionsOverride[TSDB_LAST_CACHE_OPTIONS_OVERRIDE_LEN] = "";  // raw RocksDB options string, lowest priority
 int32_t tsQuerySsMigrateIntervalSec = 10;  // interval of query ssmigrate in all vgroups
 
 bool tsExperimental = true;
@@ -894,6 +895,17 @@ static int32_t taosAddClientCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "queryNodeChunkSize", tsQueryNodeChunkSize, 1024, 128 * 1024, CFG_SCOPE_CLIENT,
                                 CFG_DYN_CLIENT, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "queryUseNodeAllocator", tsQueryUseNodeAllocator, CFG_SCOPE_CLIENT, CFG_DYN_CLIENT,
+                               CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddBool(pCfg, "queryExplainOrdinal", tsQueryExplainOrdinal, CFG_SCOPE_CLIENT,
+                               CFG_DYN_CLIENT, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  /*
+   * The planner runs in the client process, so the parallel switches must be registered with the
+   * client config and copied into the globals by taosSetClientCfg() at startup -- registering the
+   * item alone leaves taos.cfg values visible to cfgDumpCfg() but invisible to the planner.
+   */
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "queryParaMaxTaskCount", tsQueryParaMaxTaskCount, 1, 1024, CFG_SCOPE_CLIENT,
+                                CFG_DYN_CLIENT, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddBool(pCfg, "queryParaAutoEnable", tsQueryParaAutoEnable, CFG_SCOPE_CLIENT, CFG_DYN_CLIENT,
                                CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "keepColumnName", tsKeepColumnName, CFG_SCOPE_CLIENT, CFG_DYN_CLIENT,
                                CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
@@ -1253,6 +1265,9 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
 
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "numOfMnodeReadThreads", tsNumOfMnodeReadThreads, 1, 1024, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "numOfVnodeQueryThreads", tsNumOfVnodeQueryThreads, 1, 1024, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "queryResultMergeBytes", tsQueryResultMergeBytes, 0, 64 * 1024 * 1024, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt64(pCfg, "queryGroupCacheSize", tsQueryGroupCacheSize, 0, INT64_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "queryResultCompress", tsQueryResultCompress, 0, 1, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "numOfVnodeFetchThreads", tsNumOfVnodeFetchThreads, 4, 1024, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
 
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "numOfVnodeRsmaThreads", tsNumOfVnodeRsmaThreads, 1, 1024, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
@@ -1376,9 +1391,17 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamBufferSize", tsStreamBufferSize, 128, INT32_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL,CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMaxPendingParams", tsStreamTriggerMaxPendingParams, 1, INT32_MAX,
                                CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTimeAlignCalcMaxWindows", tsStreamTimeAlignCalcMaxWindows, 1,
+                               INT32_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddBool(pCfg, "streamTimeAlignBatchExec", tsStreamTimeAlignBatchExec, CFG_SCOPE_SERVER,
+                               CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddBool(pCfg, "streamPerfLogEnabled", tsStreamPerfLogEnabled, CFG_SCOPE_SERVER, CFG_DYN_SERVER,
+                               CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMaxMetas", tsStreamTriggerMaxMetas, 0, INT32_MAX, CFG_SCOPE_SERVER,
                                CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMetaPoolIdleTtlMs", tsStreamTriggerMetaPoolIdleTtlMs, 0, 3600000,
+                               CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamRestartReplaySeconds", tsStreamRestartReplaySeconds, -1, INT32_MAX,
                                CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "ssEnabled", tsSsEnabled, 0, 2, CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
   // [Security-Fix item264] ssAccessString carries S3 accessKeyId/secretAccessKey credentials for
@@ -1390,13 +1413,6 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "ssPageCacheSize", tsSsPageCacheSize, 4, 1024 * 1024 * 1024, CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "ssUploadDelaySec", tsSsUploadDelaySec, 1, 60 * 60 * 24 * 30, CFG_SCOPE_SERVER, CFG_DYN_ENT_SERVER,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
 
-  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "sLastCacheWriteBufferSize", tsLastCacheWriteBufferSize, 1, 1024 * 1024, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
-  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "sLastCacheMaxWriteBufferNumber", tsLastCacheMaxWriteBufferNumber, 1, 64, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
-  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "sLastCacheBackgroundThreads", tsLastCacheBackgroundThreads, 1, 256, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
-  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "sLastCacheBloomFilterBits", tsLastCacheBloomFilterBits, 0, 32, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
-  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "sLastCacheMaxOpenFiles", tsLastCacheMaxOpenFiles, -1, 1024 * 1024, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
-  TAOS_CHECK_RETURN(cfgAddString(pCfg, "sLastCacheCompressionType", tsLastCacheCompressionType, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
-  TAOS_CHECK_RETURN(cfgAddString(pCfg, "sLastCacheOptionsOverride", tsLastCacheOptionsOverride, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_GLOBAL, CFG_PRIV_SYSTEM));
 
 
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "filterScalarMode", tsFilterScalarMode, CFG_SCOPE_SERVER, CFG_DYN_SERVER_LAZY,CFG_CATEGORY_LOCAL,CFG_PRIV_SYSTEM));
@@ -1920,6 +1936,15 @@ static int32_t taosSetClientCfg(SConfig *pCfg) {
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "queryUseNodeAllocator");
   tsQueryUseNodeAllocator = pItem->bval;
 
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "queryExplainOrdinal");
+  tsQueryExplainOrdinal = pItem->bval;
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "queryParaMaxTaskCount");
+  tsQueryParaMaxTaskCount = pItem->i32;
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "queryParaAutoEnable");
+  tsQueryParaAutoEnable = pItem->bval;
+
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "keepColumnName");
   tsKeepColumnName = pItem->bval;
 
@@ -2386,6 +2411,15 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "numOfVnodeQueryThreads");
   tsNumOfVnodeQueryThreads = pItem->i32;
 
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "queryResultMergeBytes");
+  tsQueryResultMergeBytes = pItem->i32;
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "queryGroupCacheSize");
+  tsQueryGroupCacheSize = pItem->i64;
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "queryResultCompress");
+  tsQueryResultCompress = pItem->i32;
+
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "numOfVnodeFetchThreads");
   tsNumOfVnodeFetchThreads = pItem->i32;
 
@@ -2734,11 +2768,23 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
   uDebug("stream trigger pending parameter high watermark configured, streamTriggerMaxPendingParams:%d",
          tsStreamTriggerMaxPendingParams);
 
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTimeAlignCalcMaxWindows");
+  atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, pItem->i32);
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTimeAlignBatchExec");
+  atomic_store_8((int8_t volatile*)&tsStreamTimeAlignBatchExec, pItem->bval);
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamPerfLogEnabled");
+  atomic_store_8((int8_t volatile*)&tsStreamPerfLogEnabled, pItem->bval);
+
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTriggerMaxMetas");
   atomic_store_32(&tsStreamTriggerMaxMetas, pItem->i32);
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTriggerMetaPoolIdleTtlMs");
   atomic_store_32(&tsStreamTriggerMetaPoolIdleTtlMs, pItem->i32);
+
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamRestartReplaySeconds");
+  tsStreamRestartReplaySeconds = pItem->i32;
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "numOfMnodeStreamMgmtThreads");
   tsNumOfMnodeStreamMgmtThreads = pItem->i32;
@@ -2790,29 +2836,6 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "ssUploadDelaySec");
   tsSsUploadDelaySec = pItem->i32;
 #endif
-
-  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "sLastCacheWriteBufferSize");
-  tsLastCacheWriteBufferSize = pItem->i32;
-
-  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "sLastCacheMaxWriteBufferNumber");
-  tsLastCacheMaxWriteBufferNumber = pItem->i32;
-
-  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "sLastCacheBackgroundThreads");
-  tsLastCacheBackgroundThreads = pItem->i32;
-
-  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "sLastCacheBloomFilterBits");
-  tsLastCacheBloomFilterBits = pItem->i32;
-
-  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "sLastCacheMaxOpenFiles");
-  tsLastCacheMaxOpenFiles = pItem->i32;
-
-  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "sLastCacheCompressionType");
-  TAOS_CHECK_RETURN(taosCheckCfgStrValueLen(pItem->name, pItem->str, sizeof(tsLastCacheCompressionType)));
-  tstrncpy(tsLastCacheCompressionType, pItem->str, sizeof(tsLastCacheCompressionType));
-
-  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "sLastCacheOptionsOverride");
-  TAOS_CHECK_RETURN(taosCheckCfgStrValueLen(pItem->name, pItem->str, sizeof(tsLastCacheOptionsOverride)));
-  tstrncpy(tsLastCacheOptionsOverride, pItem->str, sizeof(tsLastCacheOptionsOverride));
 
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "experimental");
   tsExperimental = pItem->bval;
@@ -3167,6 +3190,23 @@ int32_t cfgDeserialize(SArray *array, char *buf, bool isGlobal) {
     SConfigItem *pItem = (SConfigItem *)taosArrayGet(array, i);
     cJSON       *pJson = cJSON_GetObjectItem(configs, pItem->name);
     if (pJson == NULL) {
+      continue;
+    }
+    // A CFG_DTYPE_DIR item whose dynScope is CFG_DYN_NONE (logDir, configDir, scriptDir,
+    // tempDir, workloadRecordDir) is a boot-local filesystem path: it can never be changed
+    // via ALTER/SQL, so the only legitimate source for it at this boot is whatever taos.cfg,
+    // the environment, or the built-in default already resolved before this persisted
+    // snapshot is read. Restoring one from local.json here can only reintroduce a stale
+    // value from a previous boot - see TD-7203825675, where changing logDir in taos.cfg on
+    // Windows took effect for the actual log output (taosSetClientLogCfg had already
+    // expanded and applied the new path) but kept reporting the old path via
+    // ins_dnode_variables / SHOW DNODE VARIABLES, because this function ran afterwards and
+    // silently overwrote pItem->str with the value persisted from the earlier boot. This
+    // is narrowed to CFG_DTYPE_DIR (rather than every CFG_DYN_NONE item) because some
+    // CFG_DYN_NONE items of other dtypes (e.g. encryptAlgorithm, enableAuditDelete,
+    // clsLastSucTime) are deliberately set once via a privileged flow and must keep
+    // surviving restarts from this same persisted snapshot.
+    if (!isGlobal && pItem->dtype == CFG_DTYPE_DIR && pItem->dynScope == CFG_DYN_NONE) {
       continue;
     }
     if (strcasecmp(pItem->name, "dataDir") == 0) {
@@ -3673,19 +3713,6 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
     goto _exit;
   }
 
-  if (strcasecmp("sLastCacheCompressionType", name) == 0) {
-    TAOS_CHECK_GOTO(taosCheckCfgStrValueLen(pItem->name, pItem->str, sizeof(tsLastCacheCompressionType)), &lino, _exit);
-    tstrncpy(tsLastCacheCompressionType, pItem->str, sizeof(tsLastCacheCompressionType));
-    code = TSDB_CODE_SUCCESS;
-    goto _exit;
-  }
-  if (strcasecmp("sLastCacheOptionsOverride", name) == 0) {
-    TAOS_CHECK_GOTO(taosCheckCfgStrValueLen(pItem->name, pItem->str, sizeof(tsLastCacheOptionsOverride)), &lino, _exit);
-    tstrncpy(tsLastCacheOptionsOverride, pItem->str, sizeof(tsLastCacheOptionsOverride));
-    code = TSDB_CODE_SUCCESS;
-    goto _exit;
-  }
-
   if (strcasecmp(name, "dataDir") == 0) {
     code = TSDB_CODE_SUCCESS;
     goto _exit;
@@ -3766,6 +3793,34 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
   if (strcasecmp(name, "streamBufferSize") == 0) {
     tsStreamBufferSize = pItem->i32;
     atomic_store_64(&tsStreamBufferSizeBytes, tsStreamBufferSize * 1048576);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamRestartReplaySeconds") == 0) {
+    int32_t oldValue = atomic_load_32(&tsStreamRestartReplaySeconds);
+    atomic_store_32(&tsStreamRestartReplaySeconds, pItem->i32);
+    uInfo("%s set from %d to %d", name, oldValue, pItem->i32);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamTimeAlignCalcMaxWindows") == 0) {
+    int32_t oldValue = atomic_load_32(&tsStreamTimeAlignCalcMaxWindows);
+    atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, pItem->i32);
+    uInfo("%s set from %d to %d", name, oldValue, pItem->i32);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamTimeAlignBatchExec") == 0) {
+    bool oldValue = atomic_load_8((int8_t volatile*)&tsStreamTimeAlignBatchExec) != 0;
+    atomic_store_8((int8_t volatile*)&tsStreamTimeAlignBatchExec, pItem->bval);
+    uInfo("%s set from %d to %d", name, oldValue, pItem->bval);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamPerfLogEnabled") == 0) {
+    bool oldValue = atomic_load_8((int8_t volatile*)&tsStreamPerfLogEnabled) != 0;
+    atomic_store_8((int8_t volatile*)&tsStreamPerfLogEnabled, pItem->bval);
+    uInfo("%s set from %d to %d", name, oldValue, pItem->bval);
     goto _exit;
   }
 
@@ -3905,11 +3960,6 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
                                          {"ssBlockCacheSize", &tsSsBlockCacheSize},
                                          {"ssPageCacheSize", &tsSsPageCacheSize},
                                          {"ssUploadDelaySec", &tsSsUploadDelaySec},
-                                         {"sLastCacheWriteBufferSize", &tsLastCacheWriteBufferSize},
-                                         {"sLastCacheMaxWriteBufferNumber", &tsLastCacheMaxWriteBufferNumber},
-                                         {"sLastCacheBackgroundThreads", &tsLastCacheBackgroundThreads},
-                                         {"sLastCacheBloomFilterBits", &tsLastCacheBloomFilterBits},
-                                         {"sLastCacheMaxOpenFiles", &tsLastCacheMaxOpenFiles},
                                          {"mndLogRetention", &tsMndLogRetention},
                                          {"supportVnodes", &tsNumOfSupportVnodes},
                                          {"experimental", &tsExperimental},
@@ -4240,6 +4290,9 @@ static int32_t taosCfgDynamicOptionsForClient(SConfig *pCfg, const char *name) {
                                          {"queryPlannerTrace", &tsQueryPlannerTrace},
                                          {"queryNodeChunkSize", &tsQueryNodeChunkSize},
                                          {"queryUseNodeAllocator", &tsQueryUseNodeAllocator},
+                                         {"queryExplainOrdinal", &tsQueryExplainOrdinal},
+                                         {"queryParaMaxTaskCount", &tsQueryParaMaxTaskCount},
+                                         {"queryParaAutoEnable", &tsQueryParaAutoEnable},
                                          {"smlDot2Underline", &tsSmlDot2Underline},
                                          {"useAdapter", &tsUseAdapter},
                                          {"multiResultFunctionStarReturnTags", &tsMultiResultFunctionStarReturnTags},

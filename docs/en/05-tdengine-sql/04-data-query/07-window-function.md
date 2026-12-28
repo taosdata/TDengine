@@ -84,7 +84,9 @@ When no frame is specified explicitly, the default frame is determined by the fo
 |----------|---------------|
 | No `ORDER BY` | The entire partition (`ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`) |
 | With `ORDER BY`, aggregate-class window functions | `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (from the partition start to the current row and its peer rows) |
-| With `ORDER BY`, ranking/distribution/value-class window functions | These functions do not depend on a frame; they are computed over the ordered result of the entire partition |
+| With `ORDER BY`, `CSUM` | `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (also the only supported frame) |
+| With `ORDER BY`, `FIRST_VALUE` / `LAST_VALUE` / `NTH_VALUE` | The current implementation uses `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, without automatically including subsequent peer rows |
+| With `ORDER BY`, ranking/distribution functions and `LAG` / `LEAD` | These functions do not depend on a frame; they are computed over the ordered result of the entire partition |
 
 ### RANGE Frame Constraints
 

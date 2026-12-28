@@ -45,6 +45,17 @@ STREAM_MSG_STATIC_ASSERT(offsetof(SExtColTypeMapping, tdType) == 64, extMappingT
 STREAM_MSG_STATIC_ASSERT(offsetof(SExtColTypeMapping, tsPrecision) == 72, extMappingTsPrecOffsetAssert);
 STREAM_MSG_STATIC_ASSERT(offsetof(SExtColTypeMapping, colName) == 73, extMappingColNameOffsetAssert);
 
+// Defined with the notify-persistence frame helpers below; the response encoder above uses it.
+static int32_t tStreamNotifyPersistTaskAddOptions(const SStmTaskDeploy* pTask);
+
+static int32_t streamEncoderEnsureSize(const SEncoder* encoder, uint64_t bytes) {
+  if (bytes > (uint64_t)INT32_MAX || (uint64_t)encoder->pos > (uint64_t)INT32_MAX - bytes) {
+    terrno = TSDB_CODE_OUT_OF_BUFFER;
+    return TSDB_CODE_OUT_OF_BUFFER;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t tValidateSStreamRunnerFetchFrame(const SStreamRunnerFetchFrame* pFrame, int64_t rows) {
   if (pFrame == NULL || pFrame->baseGId == 0) return TSDB_CODE_INVALID_MSG;
 
@@ -1453,6 +1464,8 @@ _exit:
 #define STREAM_WIRE_ALIGNED_READER_DEPLOY INT32_C(0x41524452)
 #define STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY INT32_C(0x41545247)
 #define STREAM_WIRE_ALIGNED_RUNNER_DEPLOY  INT32_C(0x4152554E)
+// A peer that cannot enforce the checkpoint floor must reject this deployment before installing it.
+#define STREAM_WIRE_RELOADED_TRIGGER_DEPLOY INT32_C(0x52545247)
 
 static int32_t tEncodeStreamTaskHeader(SEncoder* pEncoder, const SStreamTask* pTask, int32_t wireType) {
   int32_t code = 0;
@@ -1487,18 +1500,17 @@ int32_t tEncodeStreamTask(SEncoder* pEncoder, const SStreamTask* pTask) {
   return tEncodeStreamTaskHeader(pEncoder, pTask, pTask->type);
 }
 
-static int32_t tDecodeStreamTaskHeader(SDecoder* pDecoder, SStreamTask* pTask, bool* alignedDeployment) {
+static int32_t tDecodeStreamTaskHeader(SDecoder* pDecoder, SStreamTask* pTask, int32_t* deploymentType) {
   int32_t code = 0;
   int32_t lino;
 
   int32_t wireType = 0;
   TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &wireType));
-  if (alignedDeployment) {
-    *alignedDeployment = wireType == STREAM_WIRE_ALIGNED_READER_DEPLOY ||
-                         wireType == STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY ||
-                         wireType == STREAM_WIRE_ALIGNED_RUNNER_DEPLOY;
+  if (deploymentType) {
+    *deploymentType = wireType;
     if (wireType == STREAM_WIRE_ALIGNED_READER_DEPLOY) wireType = STREAM_READER_TASK;
     if (wireType == STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY) wireType = STREAM_TRIGGER_TASK;
+    if (wireType == STREAM_WIRE_RELOADED_TRIGGER_DEPLOY) wireType = STREAM_TRIGGER_TASK;
     if (wireType == STREAM_WIRE_ALIGNED_RUNNER_DEPLOY) wireType = STREAM_RUNNER_TASK;
   }
   pTask->type = (EStreamTaskType)wireType;
@@ -2118,6 +2130,101 @@ static int32_t tDecodeReaderDeployEpoch(SStreamTailFrameDecoder* frame, int64_t*
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t tEncodeStreamRecalcProgress(SEncoder* encoder, const SArray* metrics) {
+  bool frameStarted = false;
+  for (size_t i = 0; i < taosArrayGetSize(metrics); ++i) {
+    const SStreamTaskMetricsEntry* entry = taosArrayGet(metrics, i);
+    const SArray* recalculates = entry->snapshot.pRecalculates;
+    for (size_t j = 0; j < taosArrayGetSize(recalculates); ++j) {
+      const SStreamRecalcSnapshot* recalc = taosArrayGet(recalculates, j);
+      if (recalc->progressTenths % STREAM_RECALC_PROGRESS_SCALE == 0) continue;
+      if (!frameStarted) {
+        TAOS_CHECK_RETURN(tStartEncodeStreamTailFrame(encoder, STREAM_HB_RECALC_PROGRESS_MAGIC, 1, 0));
+        frameStarted = true;
+      }
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, (int32_t)i));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, (int32_t)j));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, recalc->progressTenths));
+    }
+  }
+  if (frameStarted) tEndEncodeStreamTailFrame(encoder);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tDecodeStreamRecalcProgress(SStreamTailFrameDecoder* frame, SArray* metrics) {
+  if (frame->flags != 0) return TSDB_CODE_INVALID_MSG;
+  SDecoder* decoder = &frame->payloadDecoder;
+  while (!tDecodeIsEnd(decoder)) {
+    int32_t metricIndex = 0, recalcIndex = 0, progress = 0;
+    if (tDecodeI32(decoder, &metricIndex) || tDecodeI32(decoder, &recalcIndex) ||
+        tDecodeI32(decoder, &progress) || metricIndex < 0 || (size_t)metricIndex >= taosArrayGetSize(metrics) ||
+        recalcIndex < 0 || progress <= 0 || progress >= STREAM_RECALC_PROGRESS_FULL) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+    SStreamTaskMetricsEntry* entry = taosArrayGet(metrics, metricIndex);
+    if ((size_t)recalcIndex >= taosArrayGetSize(entry->snapshot.pRecalculates)) {
+      if (entry->decodeCode != TSDB_CODE_SUCCESS) continue;
+      return TSDB_CODE_INVALID_MSG;
+    }
+    SStreamRecalcSnapshot* recalc = taosArrayGet(entry->snapshot.pRecalculates, recalcIndex);
+    if (recalc->progressTenths != 0 || recalc->progressPct != progress / STREAM_RECALC_PROGRESS_SCALE ||
+        recalc->status == STREAM_RECALC_STATUS_PENDING || recalc->status == STREAM_RECALC_STATUS_FINISHED) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+    recalc->progressTenths = progress;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tEncodeStreamRecalcFinishTimes(SEncoder* encoder, const SArray* metrics) {
+  bool frameStarted = false;
+  for (size_t metricIndex = 0; metricIndex < taosArrayGetSize(metrics); ++metricIndex) {
+    const SStreamTaskMetricsEntry* entry = taosArrayGet(metrics, metricIndex);
+    const SArray* recalculates = entry->snapshot.pRecalculates;
+    for (size_t recalcIndex = 0; recalcIndex < taosArrayGetSize(recalculates); ++recalcIndex) {
+      const SStreamRecalcSnapshot* recalc = taosArrayGet(recalculates, recalcIndex);
+      if (recalc->finishTimeMs <= 0 ||
+          (recalc->status != STREAM_RECALC_STATUS_FINISHED && recalc->status != STREAM_RECALC_STATUS_FAILED)) {
+        continue;
+      }
+      if (!frameStarted) {
+        TAOS_CHECK_RETURN(tStartEncodeStreamTailFrame(encoder, STREAM_HB_RECALC_FINISH_TIME_MAGIC, 1, 0));
+        frameStarted = true;
+      }
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, (int32_t)metricIndex));
+      TAOS_CHECK_RETURN(tEncodeI32(encoder, (int32_t)recalcIndex));
+      TAOS_CHECK_RETURN(tEncodeI64(encoder, recalc->finishTimeMs));
+    }
+  }
+  if (frameStarted) tEndEncodeStreamTailFrame(encoder);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tDecodeStreamRecalcFinishTimes(SStreamTailFrameDecoder* frame, SArray* metrics) {
+  if (frame->flags != 0) return TSDB_CODE_INVALID_MSG;
+  SDecoder* decoder = &frame->payloadDecoder;
+  while (!tDecodeIsEnd(decoder)) {
+    int32_t metricIndex = 0;
+    int32_t recalcIndex = 0;
+    int64_t finishTimeMs = 0;
+    if (tDecodeI32(decoder, &metricIndex) || tDecodeI32(decoder, &recalcIndex) ||
+        tDecodeI64(decoder, &finishTimeMs) || metricIndex < 0 || (size_t)metricIndex >= taosArrayGetSize(metrics) ||
+        recalcIndex < 0 || finishTimeMs <= 0) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+    SStreamTaskMetricsEntry* entry = taosArrayGet(metrics, metricIndex);
+    if (entry->decodeCode != TSDB_CODE_SUCCESS) continue;
+    if ((size_t)recalcIndex >= taosArrayGetSize(entry->snapshot.pRecalculates)) return TSDB_CODE_INVALID_MSG;
+    SStreamRecalcSnapshot* recalc = taosArrayGet(entry->snapshot.pRecalculates, recalcIndex);
+    if (recalc->finishTimeMs != 0 ||
+        (recalc->status != STREAM_RECALC_STATUS_FINISHED && recalc->status != STREAM_RECALC_STATUS_FAILED)) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+    recalc->finishTimeMs = finishTimeMs;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t tEncodeStreamHbMsg(SEncoder* pEncoder, const SStreamHbMsg* pReq) {
   int32_t code = 0;
   int32_t lino;
@@ -2162,8 +2269,8 @@ int32_t tEncodeStreamHbMsg(SEncoder* pEncoder, const SStreamHbMsg* pReq) {
     TAOS_CHECK_EXIT(tEncodeCStr(pEncoder, pStatus->extraErrMsg));
   }
 
-  if (pReq->observabilityVersion != 0) {
-    if (pReq->observabilityVersion != STREAM_HB_OBSERVABILITY_VERSION_V1) {
+  if (pReq->observabilityVersion != 0 || pReq->supportsTriggerSourceCols) {
+    if (pReq->observabilityVersion != 0 && pReq->observabilityVersion != STREAM_HB_OBSERVABILITY_VERSION_V1) {
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     }
     int32_t tailLength = 0;
@@ -2187,6 +2294,12 @@ int32_t tEncodeStreamHbMsg(SEncoder* pEncoder, const SStreamHbMsg* pReq) {
     if (ackFrame) tEndEncodeStreamTailFrame(pEncoder);
     TAOS_CHECK_EXIT(tEncodeReaderRuntime(pEncoder, &pReq->readerRuntime));
     TAOS_CHECK_EXIT(tEncodeReaderDeployEpoch(pEncoder, pReq->readerDeployEpoch));
+    TAOS_CHECK_EXIT(tEncodeStreamRecalcProgress(pEncoder, pReq->pTaskMetrics));
+    TAOS_CHECK_EXIT(tEncodeStreamRecalcFinishTimes(pEncoder, pReq->pTaskMetrics));
+    if (pReq->supportsTriggerSourceCols) {
+      TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(pEncoder, STREAM_HB_TRIGGER_SOURCE_COLS_MAGIC, 1, 0));
+      tEndEncodeStreamTailFrame(pEncoder);
+    }
   }
 
   if (pEncoder->pos > INT32_MAX) {
@@ -2214,6 +2327,7 @@ int32_t tDecodeStreamHbMsg(SDecoder* pDecoder, SStreamHbMsg* pReq) {
   pReq->observabilityVersion = 0;
   pReq->readerDeployEpoch = 0;
   pReq->readerRuntime = (SStreamReaderRuntime){0};
+  pReq->supportsTriggerSourceCols = false;
   pReq->pTaskMetrics = NULL;
 
   TAOS_CHECK_EXIT(tStartDecode(pDecoder));
@@ -2355,6 +2469,14 @@ int32_t tDecodeStreamHbMsg(SDecoder* pDecoder, SStreamHbMsg* pReq) {
         code = tDecodeReaderRuntime(&frame, &pReq->readerRuntime);
       } else if (frame.magic == STREAM_HB_READER_DEPLOY_EPOCH_MAGIC && frame.version == 1) {
         code = tDecodeReaderDeployEpoch(&frame, &pReq->readerDeployEpoch);
+      } else if (frame.magic == STREAM_HB_RECALC_PROGRESS_MAGIC && frame.version == 1 &&
+                 pReq->observabilityVersion == STREAM_HB_OBSERVABILITY_VERSION_V1) {
+        code = tDecodeStreamRecalcProgress(&frame, pReq->pTaskMetrics);
+      } else if (frame.magic == STREAM_HB_RECALC_FINISH_TIME_MAGIC && frame.version == 1 &&
+                 pReq->observabilityVersion == STREAM_HB_OBSERVABILITY_VERSION_V1) {
+        code = tDecodeStreamRecalcFinishTimes(&frame, pReq->pTaskMetrics);
+      } else if (frame.magic == STREAM_HB_TRIGGER_SOURCE_COLS_MAGIC && frame.version == 1) {
+        pReq->supportsTriggerSourceCols = true;
       }
       (void)tFinishDecodeStreamTailFrame(&frame, false);
       TAOS_CHECK_EXIT(code);
@@ -2618,6 +2740,12 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
   if (pMsg->timeConfig.timezone[0] != '\0') {
     BIT_FLAG_SET_MASK(addOptions, STREAM_OPTION_TIME_CONFIG_PRESENT);
   }
+  if (pMsg->pCalcReadVgIds != NULL) {
+    BIT_FLAG_SET_MASK(addOptions, STREAM_OPTION_CALC_READ_VGROUPS);
+  }
+  if (pMsg->triggerSourceColIds != NULL && taosArrayGetSize(pMsg->triggerSourceColIds) > 0) {
+    BIT_FLAG_SET_MASK(addOptions, STREAM_OPTION_TRIGGER_SOURCE_COLS);
+  }
 
   TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pMsg->triggerType));
   TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pMsg->igDisorder));
@@ -2760,7 +2888,6 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
   TAOS_CHECK_EXIT(tEncodeBinary(pEncoder, pMsg->triggerScanPlan, triggerScanPlanLen));
   int32_t calcCacheScanPlanLen = (pMsg->calcCacheScanPlan == NULL) ? 0 : ((int32_t)strlen(pMsg->calcCacheScanPlan) + 1);
   TAOS_CHECK_EXIT(tEncodeBinary(pEncoder, pMsg->calcCacheScanPlan, calcCacheScanPlanLen));
-
   int32_t readerNum = taosArrayGetSize(pMsg->readerList);
   TAOS_CHECK_EXIT(tEncodeI32(pEncoder, readerNum));
   for (int32_t i = 0; i < readerNum; ++i) {
@@ -2792,6 +2919,21 @@ int32_t tEncodeSStreamTriggerDeployMsg(SEncoder* pEncoder, const SStreamTriggerD
     TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pMsg->trigger.stateWin.endTrueForType));
     TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pMsg->trigger.stateWin.endTrueForCount));
     TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pMsg->trigger.stateWin.endTrueForDuration));
+  }
+  if (pMsg->pCalcReadVgIds != NULL) {
+    int32_t vgCount = taosArrayGetSize(pMsg->pCalcReadVgIds);
+    TAOS_CHECK_EXIT(tEncodeI32(pEncoder, vgCount));
+    for (int32_t i = 0; i < vgCount; ++i) {
+      const int32_t* pVgId = taosArrayGet(pMsg->pCalcReadVgIds, i);
+      TAOS_CHECK_EXIT(tEncodeI32(pEncoder, *pVgId));
+    }
+  }
+  if (BIT_FLAG_TEST_MASK(addOptions, STREAM_OPTION_TRIGGER_SOURCE_COLS)) {
+    int32_t sourceColNum = taosArrayGetSize(pMsg->triggerSourceColIds);
+    TAOS_CHECK_EXIT(tEncodeI32(pEncoder, sourceColNum));
+    for (int32_t i = 0; i < sourceColNum; ++i) {
+      TAOS_CHECK_EXIT(tEncodeI16(pEncoder, *(col_id_t*)taosArrayGet(pMsg->triggerSourceColIds, i)));
+    }
   }
 
 _exit:
@@ -2928,6 +3070,8 @@ int32_t tEncodeSStmTaskDeploy(SEncoder* pEncoder, const SStmTaskDeploy* pTask) {
   int32_t wireType = pTask->task.type;
   if (wireType == STREAM_READER_TASK && isAlignedReaderDeployment(&pTask->msg.reader)) {
     wireType = STREAM_WIRE_ALIGNED_READER_DEPLOY;
+  } else if (wireType == STREAM_TRIGGER_TASK && pTask->msg.trigger.reloadCheckpointVersion > 0) {
+    wireType = STREAM_WIRE_RELOADED_TRIGGER_DEPLOY;
   } else if (wireType == STREAM_TRIGGER_TASK &&
              BIT_FLAG_TEST_MASK(pTask->msg.trigger.addOptions, STREAM_OPTION_TIME_ALIGN)) {
     wireType = STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY;
@@ -2941,6 +3085,9 @@ int32_t tEncodeSStmTaskDeploy(SEncoder* pEncoder, const SStmTaskDeploy* pTask) {
       break;
     case STREAM_TRIGGER_TASK:
       TAOS_CHECK_EXIT(tEncodeSStreamTriggerDeployMsg(pEncoder, &pTask->msg.trigger));
+      if (wireType == STREAM_WIRE_RELOADED_TRIGGER_DEPLOY) {
+        TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pTask->msg.trigger.reloadCheckpointVersion));
+      }
       break;
     case STREAM_RUNNER_TASK:
       TAOS_CHECK_EXIT(tEncodeSStreamRunnerDeployMsg(pEncoder, &pTask->msg.runner));
@@ -3028,6 +3175,42 @@ int32_t tEncodeSStreamTaskStart(SEncoder* pEncoder, const SStreamTaskStart* pTas
 
 _exit:
 
+  return code;
+}
+
+int32_t tSerializeStreamReloadProbe(void* buf, int32_t len, const SStreamReloadProbe* probe) {
+  SEncoder enc = {0};
+  tEncoderInit(&enc, buf, len);
+  int32_t code = tStartEncode(&enc);
+  if (!code) code = tEncodeI8(&enc, probe->mode);
+  if (!code) code = tEncodeI64(&enc, probe->streamId);
+  if (!code) code = tEncodeI64(&enc, probe->taskId);
+  if (!code) code = tEncodeI64(&enc, probe->seriousId);
+  if (!code) code = tEncodeI64(&enc, probe->operation);
+  if (!code) code = tEncodeI32(&enc, probe->transaction);
+  if (!code) code = tEncodeI32(&enc, probe->version);
+  if (!code) tEndEncode(&enc);
+  int32_t result = code ? code : enc.pos;
+  tEncoderClear(&enc);
+  return result;
+}
+
+int32_t tDeserializeStreamReloadProbe(const void* buf, int32_t len, SStreamReloadProbe* probe) {
+  SDecoder dec = {0};
+  if (!buf || len <= 0) return TSDB_CODE_INVALID_MSG;
+  tDecoderInit(&dec, (void*)buf, len);
+  int32_t code = tStartDecode(&dec);
+  if (!code) code = tDecodeI8(&dec, &probe->mode);
+  if (!code) code = tDecodeI64(&dec, &probe->streamId);
+  if (!code) code = tDecodeI64(&dec, &probe->taskId);
+  if (!code) code = tDecodeI64(&dec, &probe->seriousId);
+  if (!code) code = tDecodeI64(&dec, &probe->operation);
+  if (!code) code = tDecodeI32(&dec, &probe->transaction);
+  if (!code) code = tDecodeI32(&dec, &probe->version);
+  if (!code && (!tDecodeIsEnd(&dec) || !probe->streamId || !probe->taskId || probe->mode < STREAM_RELOAD_OBSERVE ||
+                probe->mode > STREAM_RELOAD_VERIFY_CANDIDATE_STOP))
+    code = TSDB_CODE_INVALID_MSG;
+  tDecoderClear(&dec);
   return code;
 }
 
@@ -3207,6 +3390,57 @@ int32_t tFinishDecodeStreamTailFrame(SStreamTailFrameDecoder* pFrame, bool requi
   const int32_t code =
       requirePayloadEnd && !tDecodeIsEnd(&pFrame->payloadDecoder) ? TSDB_CODE_INVALID_MSG : TSDB_CODE_SUCCESS;
   tDecoderClear(&pFrame->payloadDecoder);
+  return code;
+}
+
+// Collects the notification records the deploy tasks declared. The temp array only borrows the
+// target pointers: the frame encoder reads them and never takes ownership.
+static int32_t tEncodeStreamHbNotifyPersistFrame(SEncoder* pEncoder, const SMStreamHbRspMsg* pRsp) {
+  const int32_t streamNum = taosArrayGetSize(pRsp->deploy.streamList);
+  SArray*       pDeploys = NULL;
+  int32_t       code = TSDB_CODE_SUCCESS;
+
+  for (int32_t i = 0; i < streamNum; ++i) {
+    const SStmStreamDeploy* pStream = taosArrayGet(pRsp->deploy.streamList, i);
+    if (pStream == NULL) {
+      continue;
+    }
+    const int32_t runnerNum = taosArrayGetSize(pStream->runnerTasks);
+    for (int32_t j = 0; j <= runnerNum; ++j) {
+      const SStmTaskDeploy* pTask = (j == runnerNum) ? pStream->triggerTask : taosArrayGet(pStream->runnerTasks, j);
+      if (pTask == NULL) {
+        continue;
+      }
+      const bool required = BIT_FLAG_TEST_MASK(tStreamNotifyPersistTaskAddOptions(pTask), STREAM_OPTION_NOTIFY_PERSIST);
+      // A declared task without a target (or a target without the declaration) is a builder bug:
+      // sending it would let the receiver publish a task that can never persist.
+      if (required != (pTask->pNotifyTarget != NULL)) {
+        taosArrayDestroy(pDeploys);
+        return TSDB_CODE_INVALID_PARA;
+      }
+      if (!required) {
+        continue;
+      }
+      if (pDeploys == NULL && (pDeploys = taosArrayInit(4, sizeof(SStreamNotifyPersistDeploy))) == NULL) {
+        return terrno;
+      }
+      SStreamNotifyPersistDeploy deploy = {.key = {.streamId = pTask->task.streamId,
+                                                   .taskId = pTask->task.taskId,
+                                                   .seriousId = pTask->task.seriousId,
+                                                   .taskType = (int8_t)pTask->task.type},
+                                           .protocolVersion = STREAM_NOTIFY_PERSIST_VERSION};
+      deploy.target = *pTask->pNotifyTarget;
+      if (taosArrayPush(pDeploys, &deploy) == NULL) {
+        taosArrayDestroy(pDeploys);
+        return terrno;
+      }
+    }
+  }
+
+  if (pDeploys != NULL) {
+    code = tEncodeStreamNotifyPersistFrame(pEncoder, pDeploys);
+    taosArrayDestroy(pDeploys);
+  }
   return code;
 }
 
@@ -3503,6 +3737,50 @@ static const char *streamDeployCharset(const SStmStreamDeploy *stream) {
   return "";
 }
 
+#define STREAM_RECALC_NOTIFY_FRAME_MAGIC 0x52434E46  // RCNF
+
+static int32_t tEncodeStreamRecalcNotifications(SEncoder *pEncoder, const SMStreamHbRspMsg *pRsp) {
+  bool hasNotifications = false;
+  for (int32_t i = 0; i < taosArrayGetSize(pRsp->rsps.rspList); ++i) {
+    const SStreamMgmtRsp *pMgmt = taosArrayGet(pRsp->rsps.rspList, i);
+    if (pMgmt->header.msgType != STREAM_MSG_USER_RECALC) continue;
+    for (int32_t j = 0; j < taosArrayGetSize(pMgmt->cont.recalcList); ++j) {
+      const SStreamRecalcReq *pReq = taosArrayGet(pMgmt->cont.recalcList, j);
+      hasNotifications |= pReq->notifyHistory;
+    }
+  }
+  if (!hasNotifications) return TSDB_CODE_SUCCESS;
+
+  TAOS_CHECK_RETURN(tStartEncodeStreamTailFrame(pEncoder, STREAM_RECALC_NOTIFY_FRAME_MAGIC, 1, 0));
+  for (int32_t i = 0; i < taosArrayGetSize(pRsp->rsps.rspList); ++i) {
+    const SStreamMgmtRsp *pMgmt = taosArrayGet(pRsp->rsps.rspList, i);
+    if (pMgmt->header.msgType != STREAM_MSG_USER_RECALC) continue;
+    for (int32_t j = 0; j < taosArrayGetSize(pMgmt->cont.recalcList); ++j) {
+      const SStreamRecalcReq *pReq = taosArrayGet(pMgmt->cont.recalcList, j);
+      TAOS_CHECK_RETURN(tEncodeI8(pEncoder, pReq->notifyHistory));
+    }
+  }
+  tEndEncodeStreamTailFrame(pEncoder);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tDecodeStreamRecalcNotifications(SStreamTailFrameDecoder *pFrame, SMStreamHbRspMsg *pRsp) {
+  if (pFrame->version != 1 || pFrame->flags != 0) return TSDB_CODE_INVALID_MSG;
+
+  for (int32_t i = 0; i < taosArrayGetSize(pRsp->rsps.rspList); ++i) {
+    SStreamMgmtRsp *pMgmt = taosArrayGet(pRsp->rsps.rspList, i);
+    if (pMgmt->header.msgType != STREAM_MSG_USER_RECALC) continue;
+    for (int32_t j = 0; j < taosArrayGetSize(pMgmt->cont.recalcList); ++j) {
+      SStreamRecalcReq *pReq = taosArrayGet(pMgmt->cont.recalcList, j);
+      int8_t notifyHistory = 0;
+      TAOS_CHECK_RETURN(tDecodeI8(&pFrame->payloadDecoder, &notifyHistory));
+      if (notifyHistory != 0 && notifyHistory != 1) return TSDB_CODE_INVALID_MSG;
+      pReq->notifyHistory = notifyHistory;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t tEncodeStreamCharsets(SEncoder *encoder, const SMStreamHbRspMsg *rsp) {
   int32_t count = taosArrayGetSize(rsp->deploy.streamList);
   bool hasCharset = false;
@@ -3591,7 +3869,9 @@ int32_t tEncodeStreamHbRsp(SEncoder* pEncoder, const SMStreamHbRspMsg* pRsp) {
   TAOS_CHECK_EXIT(tEncodeStreamHbExtPrefilterAstFrame(pEncoder, pRsp));
   TAOS_CHECK_EXIT(tEncodeReaderRuntime(pEncoder, &pRsp->readerRuntime));
   TAOS_CHECK_EXIT(tEncodeReaderDeployEpoch(pEncoder, pRsp->readerDeployEpoch));
+  TAOS_CHECK_EXIT(tEncodeStreamHbNotifyPersistFrame(pEncoder, pRsp));
   TAOS_CHECK_EXIT(tEncodeStreamCharsets(pEncoder, pRsp));
+  TAOS_CHECK_EXIT(tEncodeStreamRecalcNotifications(pEncoder, pRsp));
 
 _exit:
 
@@ -3982,6 +4262,40 @@ int32_t tDecodeSStreamTriggerDeployMsg(SDecoder* pDecoder, SStreamTriggerDeployM
     TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pMsg->trigger.stateWin.endTrueForCount));
     TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &pMsg->trigger.stateWin.endTrueForDuration));
   }
+  if (BIT_FLAG_TEST_MASK(pMsg->addOptions, STREAM_OPTION_CALC_READ_VGROUPS)) {
+    BIT_FLAG_UNSET_MASK(pMsg->addOptions, STREAM_OPTION_CALC_READ_VGROUPS);
+    int32_t vgCount = 0;
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &vgCount));
+    if (vgCount < 0 || (uint32_t)vgCount > TD_CODER_REMAIN_CAPACITY(pDecoder) / sizeof(int32_t)) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    pMsg->pCalcReadVgIds = taosArrayInit(vgCount, sizeof(int32_t));
+    TSDB_CHECK_NULL(pMsg->pCalcReadVgIds, code, lino, _exit, terrno);
+    int32_t prevVgId = 0;
+    for (int32_t i = 0; i < vgCount; ++i) {
+      int32_t vgId = 0;
+      TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &vgId));
+      if (vgId <= prevVgId) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      TSDB_CHECK_NULL(taosArrayPush(pMsg->pCalcReadVgIds, &vgId), code, lino, _exit, terrno);
+      prevVgId = vgId;
+    }
+  }
+  if (BIT_FLAG_TEST_MASK(pMsg->addOptions, STREAM_OPTION_TRIGGER_SOURCE_COLS)) {
+    int32_t sourceColNum = 0;
+    TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &sourceColNum));
+    if (sourceColNum <= 0 || sourceColNum > TSDB_MAX_COLUMNS) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    pMsg->triggerSourceColIds = taosArrayInit(sourceColNum, sizeof(col_id_t));
+    TSDB_CHECK_NULL(pMsg->triggerSourceColIds, code, lino, _exit, terrno);
+    for (int32_t i = 0; i < sourceColNum; ++i) {
+      col_id_t colId = 0;
+      TAOS_CHECK_EXIT(tDecodeI16(pDecoder, &colId));
+      if (colId <= PRIMARYKEY_TIMESTAMP_COL_ID) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      TSDB_CHECK_NULL(taosArrayPush(pMsg->triggerSourceColIds, &colId), code, lino, _exit, terrno);
+    }
+    BIT_FLAG_UNSET_MASK(pMsg->addOptions, STREAM_OPTION_TRIGGER_SOURCE_COLS);
+  }
 
 _exit:
 
@@ -4169,22 +4483,29 @@ int32_t tDecodeSStmTaskDeploy(SDecoder* pDecoder, SStmTaskDeploy* pTask) {
   int32_t code = 0;
   int32_t lino;
 
-  bool alignedDeployment = false;
-  TAOS_CHECK_EXIT(tDecodeStreamTaskHeader(pDecoder, (SStreamTask*)&pTask->task, &alignedDeployment));
+  int32_t deploymentType = 0;
+  TAOS_CHECK_EXIT(tDecodeStreamTaskHeader(pDecoder, (SStreamTask*)&pTask->task, &deploymentType));
   switch (pTask->task.type) {
     case STREAM_READER_TASK:
       TAOS_CHECK_EXIT(tDecodeSStreamReaderDeployMsg(pDecoder, &pTask->msg.reader));
-      if (alignedDeployment && !isAlignedReaderDeployment(&pTask->msg.reader)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      if (deploymentType == STREAM_WIRE_ALIGNED_READER_DEPLOY && !isAlignedReaderDeployment(&pTask->msg.reader))
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       break;
     case STREAM_TRIGGER_TASK:
       TAOS_CHECK_EXIT(tDecodeSStreamTriggerDeployMsg(pDecoder, &pTask->msg.trigger));
-      if (alignedDeployment && !BIT_FLAG_TEST_MASK(pTask->msg.trigger.addOptions, STREAM_OPTION_TIME_ALIGN)) {
+      if (deploymentType == STREAM_WIRE_ALIGNED_TRIGGER_DEPLOY &&
+          !BIT_FLAG_TEST_MASK(pTask->msg.trigger.addOptions, STREAM_OPTION_TIME_ALIGN)) {
         TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      if (deploymentType == STREAM_WIRE_RELOADED_TRIGGER_DEPLOY) {
+        TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pTask->msg.trigger.reloadCheckpointVersion));
+        if (pTask->msg.trigger.reloadCheckpointVersion <= 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       }
       break;
     case STREAM_RUNNER_TASK:
       TAOS_CHECK_EXIT(tDecodeSStreamRunnerDeployMsg(pDecoder, &pTask->msg.runner));
-      if (alignedDeployment && !isAlignedRunnerDeployment(&pTask->msg.runner)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      if (deploymentType == STREAM_WIRE_ALIGNED_RUNNER_DEPLOY && !isAlignedRunnerDeployment(&pTask->msg.runner))
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       break;
     default:
       TAOS_CHECK_EXIT(TSDB_CODE_MND_STREAM_INTERNAL_ERROR);
@@ -4302,6 +4623,8 @@ _exit:
 int32_t tDecodeSStreamRecalcReq(SDecoder* pDecoder, SStreamRecalcReq* recalc) {
   int32_t code = 0;
   int32_t lino;
+
+  recalc->notifyHistory = false;
 
   TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &recalc->recalcId));
   TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &recalc->start));
@@ -4453,6 +4776,12 @@ int32_t tDecodeSStreamMgmtRsp(SDecoder* pDecoder, SStreamMgmtRsp* pRsp) {
   TAOS_CHECK_EXIT(tDecodeSStreamMgmtRspCont(pDecoder, pRsp->header.msgType, &pRsp->cont));
 
 _exit:
+  // The task in a management reply is a wire-compatibility snapshot; only the
+  // live task owns pMgmtReq, so drop any decoded copy on success and failure.
+  if (pRsp->task.pMgmtReq != NULL) {
+    tFreeSStreamMgmtReq(pRsp->task.pMgmtReq);
+    taosMemoryFreeClear(pRsp->task.pMgmtReq);
+  }
 
   return code;
 }
@@ -4552,6 +4881,8 @@ void tFreeSStreamTriggerDeployMsg(SStreamTriggerDeployMsg* pTrigger) {
 
   taosArrayDestroy(pTrigger->readerList);
   taosArrayDestroy(pTrigger->runnerList);
+  taosArrayDestroy(pTrigger->pCalcReadVgIds);
+  taosArrayDestroy(pTrigger->triggerSourceColIds);
   taosMemoryFree(pTrigger->streamName);
   tDestroyStreamWindowPlan(&pTrigger->pWindowPlan);
   tDestroyStreamTimeAlignSpec(&pTrigger->pTimeAlign);
@@ -4593,6 +4924,10 @@ void tFreeSStmTaskDeploy(void* param) {
   }
 
   SStmTaskDeploy* pTask = (SStmTaskDeploy*)param;
+  if (pTask->pNotifyTarget != NULL) {
+    streamNotifyPersistTargetClear(pTask->pNotifyTarget);
+    taosMemoryFreeClear(pTask->pNotifyTarget);
+  }
   switch (pTask->task.type)  {
     case STREAM_READER_TASK:
       tFreeSStreamReaderDeployMsg(&pTask->msg.reader);
@@ -4632,8 +4967,10 @@ void tFreeSStmStreamDeploy(void* param) {
   if (pDeploy->triggerTask) {
     taosArrayDestroy(pDeploy->triggerTask->msg.trigger.readerList);
     taosArrayDestroy(pDeploy->triggerTask->msg.trigger.runnerList);
+    taosArrayDestroy(pDeploy->triggerTask->msg.trigger.pCalcReadVgIds);
     tDestroyStreamWindowPlan(&pDeploy->triggerTask->msg.trigger.pWindowPlan);
     tDestroyStreamTimeAlignSpec(&pDeploy->triggerTask->msg.trigger.pTimeAlign);
+    taosArrayDestroy(pDeploy->triggerTask->msg.trigger.triggerSourceColIds);
     taosMemoryFree(pDeploy->triggerTask);
   }
 
@@ -4960,9 +5297,12 @@ int32_t tDecodeStreamHbRsp(SDecoder* pDecoder, SMStreamHbRspMsg* pRsp) {
   SArray* pTimeAlignEntries = NULL;
   bool    windowPlanFrameSeen = false;
   bool    charsetFrameSeen = false;
+  bool    recalcNotifyFrameSeen = false;
   bool    extPrefilterAstFrameSeen = false;
+  bool    notifyPersistFrameSeen = false;
   SArray* pWindowPlanEntries = NULL;
   SArray* pExtPrefilterAstEntries = NULL;
+  SArray* pNotifyPersistDeploys = NULL;
   pRsp->readerDeployEpoch = 0;
   pRsp->readerRuntime = (SStreamReaderRuntime){0};
 
@@ -5030,6 +5370,16 @@ int32_t tDecodeStreamHbRsp(SDecoder* pDecoder, SMStreamHbRspMsg* pRsp) {
       else
         tFinishDecodeStreamTailFrame(&frame, false);
       TAOS_CHECK_EXIT(code);
+    } else if (frame.magic == STREAM_RECALC_NOTIFY_FRAME_MAGIC) {
+      if (recalcNotifyFrameSeen) {
+        tFinishDecodeStreamTailFrame(&frame, false);
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      recalcNotifyFrameSeen = true;
+      code = tDecodeStreamRecalcNotifications(&frame, pRsp);
+      int32_t finishCode = tFinishDecodeStreamTailFrame(&frame, code == TSDB_CODE_SUCCESS);
+      TAOS_CHECK_EXIT(code);
+      TAOS_CHECK_EXIT(finishCode);
     } else if (frame.magic == STREAM_CHARSET_FRAME_MAGIC) {
       if (charsetFrameSeen) {
         tFinishDecodeStreamTailFrame(&frame, false);
@@ -5073,6 +5423,22 @@ int32_t tDecodeStreamHbRsp(SDecoder* pDecoder, SMStreamHbRspMsg* pRsp) {
       code = tDecodeReaderDeployEpoch(&frame, &pRsp->readerDeployEpoch);
       tFinishDecodeStreamTailFrame(&frame, false);
       TAOS_CHECK_EXIT(code);
+    } else if (frame.magic == STREAM_HB_NOTIFY_PERSIST_MAGIC) {
+      if (notifyPersistFrameSeen) {
+        tFinishDecodeStreamTailFrame(&frame, false);
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      if (frame.version != STREAM_NOTIFY_PERSIST_VERSION || frame.flags != 0) {
+        tFinishDecodeStreamTailFrame(&frame, false);
+        TAOS_CHECK_EXIT(TSDB_CODE_VERSION_NOT_COMPATIBLE);
+      }
+      notifyPersistFrameSeen = true;
+      code = tDecodeStreamNotifyPersistFrame(&frame, &pNotifyPersistDeploys);
+      if (code == TSDB_CODE_SUCCESS)
+        code = tFinishDecodeStreamTailFrame(&frame, true);
+      else
+        tFinishDecodeStreamTailFrame(&frame, false);
+      TAOS_CHECK_EXIT(code);
     } else {
       TAOS_CHECK_EXIT(tFinishDecodeStreamTailFrame(&frame, false));
     }
@@ -5080,6 +5446,9 @@ int32_t tDecodeStreamHbRsp(SDecoder* pDecoder, SMStreamHbRspMsg* pRsp) {
   TAOS_CHECK_EXIT(tBindStreamHbWindowPlans(pRsp, pWindowPlanEntries));
   TAOS_CHECK_EXIT(tBindStreamHbTimeAligns(pRsp, pTimeAlignEntries));
   TAOS_CHECK_EXIT(tBindStreamHbExtPrefilterAsts(pRsp, pExtPrefilterAstEntries));
+  // Notification records are decoded from their tail frame inside the loop above, then bound to
+  // their tasks. Nothing is published until the whole list is consistent.
+  TAOS_CHECK_EXIT(tBindStreamNotifyPersistDeploys(pRsp->deploy.streamList, pNotifyPersistDeploys));
 
   tEndDecode(pDecoder);
 
@@ -5087,6 +5456,7 @@ _exit:
   taosArrayDestroyEx(pWindowPlanEntries, tFreeStreamHbWindowPlanEntry);
   taosArrayDestroyEx(pTimeAlignEntries, tFreeStreamHbTimeAlignEntry);
   taosArrayDestroyEx(pExtPrefilterAstEntries, tFreeStreamHbExtPrefilterAstEntry);
+  taosArrayDestroyEx(pNotifyPersistDeploys, tFreeSStreamNotifyPersistDeploy);
   return code;
 }
 
@@ -5732,6 +6102,7 @@ void tFreeSCMCreateStreamReq(SCMCreateStreamReq *pReq) {
   pReq->calcDB = NULL;
   taosArrayDestroyP(pReq->pNotifyAddrUrls, NULL);
   pReq->pNotifyAddrUrls = NULL;
+  taosMemoryFreeClear(pReq->notifyDb);
 
   taosMemoryFreeClear(pReq->triggerFilterCols);
   taosMemoryFreeClear(pReq->triggerCols);
@@ -5778,6 +6149,8 @@ void tFreeSCMCreateStreamReq(SCMCreateStreamReq *pReq) {
   pReq->colCids = NULL;
   taosArrayDestroy(pReq->tagCids);
   pReq->tagCids = NULL;
+  taosArrayDestroy(pReq->triggerSourceColIds);
+  pReq->triggerSourceColIds = NULL;
 
   // Federated query: free extSpecs SArray (each spec owns triggerColumns +
   // prefilter heap). Pt A6 / P1 B6 will also free those inner allocations
@@ -5798,6 +6171,381 @@ void tFreeSCMCreateStreamReq(SCMCreateStreamReq *pReq) {
   tDestroyStreamTimeAlignSpec(&pReq->pTimeAlign);
 }
 
+int32_t streamNotifyPersistTargetValidate(const SStreamNotifyPersistTarget* pTarget,
+                                          bool                             requireIdentity) {
+  if (pTarget == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  const SStreamNotifyPersistConfig* pConfig = &pTarget->config;
+  if (!pConfig->enabled) {
+    // A disabled feature must not carry a sink: leaving stale members here would let a later
+    // clone/clear path observe a half-configured target.
+    bool hasIdentity = pConfig->dbFName != NULL || pTarget->dbUid != 0 || pTarget->stbUid != 0 ||
+                       pTarget->schemaVersion != 0 || pTarget->ctbUid != 0 || pTarget->ctbName[0] != '\0' ||
+                       pTarget->vgId != 0 || pTarget->pSchema != NULL;
+    return hasIdentity ? TSDB_CODE_INVALID_PARA : TSDB_CODE_SUCCESS;
+  }
+
+  if (pConfig->dbFName == NULL || pConfig->dbFName[0] == '\0') {
+    return TSDB_CODE_STREAM_NOTIFY_DB_INVALID;
+  }
+
+  if (!requireIdentity) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pTarget->dbUid <= 0 || pTarget->stbUid == 0 || pTarget->ctbUid == 0 ||
+      pTarget->schemaVersion <= 0 || pTarget->vgId <= 0 || pTarget->ctbName[0] == '\0' ||
+      pTarget->pSchema == NULL || pTarget->pSchema->nCols <= 0 || pTarget->pSchema->pSchema == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+void streamNotifyPersistTargetClear(SStreamNotifyPersistTarget* pTarget) {
+  if (pTarget == NULL) {
+    return;
+  }
+
+  taosMemoryFreeClear(pTarget->config.dbFName);
+  if (pTarget->pSchema != NULL) {
+    tDeleteSchemaWrapper(pTarget->pSchema);
+    pTarget->pSchema = NULL;
+  }
+  memset(pTarget, 0, sizeof(*pTarget));
+}
+
+int32_t streamNotifyPersistTargetBuildDeploy(const SCMCreateStreamReq* pCreate, const char* ctbName,
+                                             const SSchema* pCols, int32_t numOfCols,
+                                             SStreamNotifyPersistTarget* pTarget) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pCreate == NULL || pTarget == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  streamNotifyPersistTargetClear(pTarget);
+  if (!pCreate->notifyPersist) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pCreate->notifyDb == NULL || ctbName == NULL || ctbName[0] == '\0' || pCols == NULL || numOfCols <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  pTarget->config.enabled = 1;
+  pTarget->dbUid = pCreate->notifyDbUid;
+  pTarget->stbUid = pCreate->notifyStbSuid;
+  pTarget->schemaVersion = pCreate->notifyStbColVer > 0 ? pCreate->notifyStbColVer : pCreate->notifyStbSver;
+  pTarget->ctbUid = pCreate->notifyCtbUid;
+  pTarget->vgId = pCreate->notifyVgId;
+  tstrncpy(pTarget->ctbName, ctbName, sizeof(pTarget->ctbName));
+
+  pTarget->config.dbFName = taosStrdup(pCreate->notifyDb);
+  if (pTarget->config.dbFName == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+  }
+
+  if (code == TSDB_CODE_SUCCESS) {
+    pTarget->pSchema = taosMemoryCalloc(1, sizeof(SSchemaWrapper));
+    if (pTarget->pSchema == NULL) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+    } else {
+      pTarget->pSchema->pSchema = taosMemoryCalloc(numOfCols, sizeof(SSchema));
+      if (pTarget->pSchema->pSchema == NULL) {
+        code = TSDB_CODE_OUT_OF_MEMORY;
+      } else {
+        memcpy(pTarget->pSchema->pSchema, pCols, numOfCols * sizeof(SSchema));
+        pTarget->pSchema->nCols = numOfCols;
+        pTarget->pSchema->version = pTarget->schemaVersion;
+      }
+    }
+  }
+
+  // The identity is what makes the target addressable, so a partially assigned one is refused here
+  // instead of surfacing at the first flush.
+  if (code == TSDB_CODE_SUCCESS) {
+    code = streamNotifyPersistTargetValidate(pTarget, true);
+  }
+
+  if (code != TSDB_CODE_SUCCESS) {
+    streamNotifyPersistTargetClear(pTarget);
+  }
+  return code;
+}
+
+int32_t streamNotifyPersistTargetClone(const SStreamNotifyPersistTarget* pSrc,
+                                       SStreamNotifyPersistTarget*       pDst) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+
+  TSDB_CHECK_NULL(pDst, code, lino, _exit, TSDB_CODE_INVALID_PARA);
+  if (pSrc == NULL) {
+    streamNotifyPersistTargetClear(pDst);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pSrc == pDst) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  streamNotifyPersistTargetClear(pDst);
+
+  if (pSrc->pSchema != NULL && (pSrc->pSchema->pSchema == NULL || pSrc->pSchema->nCols <= 0)) {
+    // tCloneSSchemaWrapper signals this by returning NULL, which is indistinguishable from OOM;
+    // reject the malformed source up front so the caller gets an accurate code.
+    code = TSDB_CODE_INVALID_PARA;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+
+  pDst->config.enabled = pSrc->config.enabled;
+  pDst->dbUid = pSrc->dbUid;
+  pDst->stbUid = pSrc->stbUid;
+  pDst->schemaVersion = pSrc->schemaVersion;
+  pDst->ctbUid = pSrc->ctbUid;
+  pDst->vgId = pSrc->vgId;
+  tstrncpy(pDst->ctbName, pSrc->ctbName, sizeof(pDst->ctbName));
+
+  if (pSrc->config.dbFName != NULL) {
+    pDst->config.dbFName = taosStrdup(pSrc->config.dbFName);
+    TSDB_CHECK_NULL(pDst->config.dbFName, code, lino, _exit, TSDB_CODE_OUT_OF_MEMORY);
+  }
+
+  if (pSrc->pSchema != NULL) {
+    pDst->pSchema = tCloneSSchemaWrapper(pSrc->pSchema);
+    TSDB_CHECK_NULL(pDst->pSchema, code, lino, _exit, TSDB_CODE_OUT_OF_MEMORY);
+  }
+
+_exit:
+  if (code != TSDB_CODE_SUCCESS) {
+    streamNotifyPersistTargetClear(pDst);
+  }
+  return code;
+}
+
+void tFreeSStreamNotifyPersistDeploy(void* param) {
+  SStreamNotifyPersistDeploy* pDeploy = param;
+  if (pDeploy == NULL) {
+    return;
+  }
+  streamNotifyPersistTargetClear(&pDeploy->target);
+}
+
+static int32_t tEncodeStreamNotifyPersistTarget(SEncoder* pEncoder, const SStreamNotifyPersistTarget* pTarget) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+
+  TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pTarget->config.enabled));
+  TAOS_CHECK_EXIT(tEncodeCStr(pEncoder, pTarget->config.dbFName));
+  TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pTarget->dbUid));
+  TAOS_CHECK_EXIT(tEncodeU64(pEncoder, pTarget->stbUid));
+  TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pTarget->schemaVersion));
+  TAOS_CHECK_EXIT(tEncodeU64(pEncoder, pTarget->ctbUid));
+  TAOS_CHECK_EXIT(tEncodeCStr(pEncoder, pTarget->ctbName));
+  TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pTarget->vgId));
+  TAOS_CHECK_EXIT(tEncodeSSchemaWrapper(pEncoder, pTarget->pSchema));
+
+_exit:
+  return code;
+}
+
+static int32_t tDecodeStreamNotifyPersistTarget(SDecoder* pDecoder, SStreamNotifyPersistTarget* pTarget) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+
+  TAOS_CHECK_EXIT(tDecodeI8(pDecoder, &pTarget->config.enabled));
+  TAOS_CHECK_EXIT(tDecodeCStrAllocChecked(pDecoder, (void**)&pTarget->config.dbFName, NULL));
+  TAOS_CHECK_EXIT(tDecodeI64(pDecoder, &pTarget->dbUid));
+  TAOS_CHECK_EXIT(tDecodeU64(pDecoder, &pTarget->stbUid));
+  TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pTarget->schemaVersion));
+  TAOS_CHECK_EXIT(tDecodeU64(pDecoder, &pTarget->ctbUid));
+  TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, pTarget->ctbName));
+  TAOS_CHECK_EXIT(tDecodeI32(pDecoder, &pTarget->vgId));
+
+  pTarget->pSchema = taosMemoryCalloc(1, sizeof(SSchemaWrapper));
+  TSDB_CHECK_NULL(pTarget->pSchema, code, lino, _exit, TSDB_CODE_OUT_OF_MEMORY);
+  TAOS_CHECK_EXIT(tDecodeSSchemaWrapper(pDecoder, pTarget->pSchema));
+
+  code = streamNotifyPersistTargetValidate(pTarget, true);
+
+_exit:
+  return code;
+}
+
+int32_t tEncodeStreamNotifyPersistFrame(SEncoder* pEncoder, const SArray* pDeploys) {
+  int32_t       code = TSDB_CODE_SUCCESS;
+  int32_t       lino = 0;
+  const int32_t num = taosArrayGetSize(pDeploys);
+  if (num <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(pEncoder, STREAM_HB_NOTIFY_PERSIST_MAGIC, STREAM_NOTIFY_PERSIST_VERSION, 0));
+  TAOS_CHECK_EXIT(tEncodeI32(pEncoder, num));
+  for (int32_t i = 0; i < num; ++i) {
+    const SStreamNotifyPersistDeploy* pDeploy = taosArrayGet(pDeploys, i);
+    TAOS_CHECK_EXIT(streamNotifyPersistTargetValidate(&pDeploy->target, true));
+    TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pDeploy->key.streamId));
+    TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pDeploy->key.taskId));
+    TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pDeploy->key.seriousId));
+    TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pDeploy->key.taskType));
+    TAOS_CHECK_EXIT(tEncodeI16(pEncoder, pDeploy->protocolVersion));
+    TAOS_CHECK_EXIT(tEncodeStreamNotifyPersistTarget(pEncoder, &pDeploy->target));
+  }
+  tEndEncodeStreamTailFrame(pEncoder);
+
+_exit:
+  return code;
+}
+
+int32_t tDecodeStreamNotifyPersistFrame(SStreamTailFrameDecoder* pFrame, SArray** ppDeploys) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+
+  if (ppDeploys == NULL) return TSDB_CODE_INVALID_PARA;
+  *ppDeploys = NULL;
+  if (pFrame == NULL) return TSDB_CODE_INVALID_PARA;
+
+  const size_t minimumKeySize = 3 * sizeof(int64_t) + sizeof(int8_t) + sizeof(int16_t);
+  const size_t minimumTargetSize = 3 * sizeof(int64_t) + 2 * sizeof(int32_t) + 5 * sizeof(int8_t);
+  int32_t num = 0;
+  code = tDecodeI32(&pFrame->payloadDecoder, &num);
+  if (code != TSDB_CODE_SUCCESS || num <= 0 || num > INT32_MAX / (int32_t)sizeof(SStreamNotifyPersistDeploy) ||
+      (size_t)num > TD_CODER_REMAIN_CAPACITY(&pFrame->payloadDecoder) / (minimumKeySize + minimumTargetSize)) {
+    uDebug("invalid stream notify persist frame record count:%d, payload length:%u", num, pFrame->payloadLength);
+    code = TSDB_CODE_INVALID_MSG;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+
+  *ppDeploys = taosArrayInit(num, sizeof(SStreamNotifyPersistDeploy));
+  if (*ppDeploys == NULL) {
+    code = terrno;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+
+  for (int32_t i = 0; i < num; ++i) {
+    SStreamNotifyPersistDeploy deploy = {0};
+    code = tDecodeI64(&pFrame->payloadDecoder, &deploy.key.streamId);
+    if (code == TSDB_CODE_SUCCESS) code = tDecodeI64(&pFrame->payloadDecoder, &deploy.key.taskId);
+    if (code == TSDB_CODE_SUCCESS) code = tDecodeI64(&pFrame->payloadDecoder, &deploy.key.seriousId);
+    if (code == TSDB_CODE_SUCCESS) code = tDecodeI8(&pFrame->payloadDecoder, &deploy.key.taskType);
+    if (code == TSDB_CODE_SUCCESS) code = tDecodeI16(&pFrame->payloadDecoder, &deploy.protocolVersion);
+    if (code == TSDB_CODE_SUCCESS) code = tDecodeStreamNotifyPersistTarget(&pFrame->payloadDecoder, &deploy.target);
+    if (code != TSDB_CODE_SUCCESS) {
+      tFreeSStreamNotifyPersistDeploy(&deploy);
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    if (taosArrayPush(*ppDeploys, &deploy) == NULL) {
+      tFreeSStreamNotifyPersistDeploy(&deploy);
+      code = terrno;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+  }
+
+_exit:
+  if (code != TSDB_CODE_SUCCESS) {
+    taosArrayDestroyEx(*ppDeploys, tFreeSStreamNotifyPersistDeploy);
+    *ppDeploys = NULL;
+  }
+  return code;
+}
+
+static int32_t tStreamNotifyPersistTaskAddOptions(const SStmTaskDeploy* pTask) {
+  switch (pTask->task.type) {
+    case STREAM_TRIGGER_TASK:
+      return pTask->msg.trigger.addOptions;
+    case STREAM_RUNNER_TASK:
+      return pTask->msg.runner.addOptions;
+    default:
+      return 0;
+  }
+}
+
+typedef struct SStreamNotifyPersistBinding {
+  SStmTaskDeploy*                   task;
+  const SStreamNotifyPersistDeploy* record;
+  SStreamNotifyPersistTarget*       target;
+} SStreamNotifyPersistBinding;
+
+static int32_t tIndexStreamNotifyPersistTask(SHashObj* index, SStmTaskDeploy* task) {
+  if (task == NULL || !BIT_FLAG_TEST_MASK(tStreamNotifyPersistTaskAddOptions(task), STREAM_OPTION_NOTIFY_PERSIST)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (index == NULL) return TSDB_CODE_INVALID_MSG;
+
+  int64_t key[] = {task->task.streamId, task->task.taskId, task->task.seriousId, (int8_t)task->task.type};
+  SStreamNotifyPersistBinding binding = {.task = task};
+  int32_t code = taosHashPut(index, key, sizeof(key), &binding, sizeof(binding));
+  return code == TSDB_CODE_DUP_KEY ? TSDB_CODE_INVALID_MSG : code;
+}
+
+static void tFreeStreamNotifyPersistBinding(void* param) {
+  SStreamNotifyPersistBinding* binding = param;
+  streamNotifyPersistTargetClear(binding->target);
+  taosMemoryFree(binding->target);
+}
+
+int32_t tBindStreamNotifyPersistDeploys(const SArray* pStreamList, SArray* pDeploys) {
+  int32_t     code = TSDB_CODE_SUCCESS;
+  int32_t     lino = 0;
+  const int32_t deployNum = taosArrayGetSize(pDeploys);
+  const int32_t streamNum = taosArrayGetSize(pStreamList);
+  SHashObj*   index = NULL;
+  SStreamNotifyPersistBinding* binding = NULL;
+
+  if (deployNum > 0) {
+    index = taosHashInit(deployNum, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_NO_LOCK);
+    TSDB_CHECK_NULL(index, code, lino, _exit, terrno);
+    taosHashSetFreeFp(index, tFreeStreamNotifyPersistBinding);
+  }
+
+  for (int32_t i = 0; i < streamNum; ++i) {
+    SStmStreamDeploy* stream = taosArrayGet(pStreamList, i);
+    if (stream == NULL) continue;
+
+    for (int32_t j = 0; j < taosArrayGetSize(stream->runnerTasks); ++j) {
+      TAOS_CHECK_EXIT(tIndexStreamNotifyPersistTask(index, taosArrayGet(stream->runnerTasks, j)));
+    }
+    TAOS_CHECK_EXIT(tIndexStreamNotifyPersistTask(index, stream->triggerTask));
+  }
+
+  if (index == NULL) return TSDB_CODE_SUCCESS;
+  if (taosHashGetSize(index) != deployNum) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+
+  for (int32_t i = 0; i < deployNum; ++i) {
+    const SStreamNotifyPersistDeploy* record = taosArrayGet(pDeploys, i);
+    int64_t key[] = {record->key.streamId, record->key.taskId, record->key.seriousId, record->key.taskType};
+    SStreamNotifyPersistBinding* match = taosHashGet(index, key, sizeof(key));
+    if (match == NULL || match->record != NULL || record->protocolVersion != STREAM_NOTIFY_PERSIST_VERSION) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    match->record = record;
+  }
+
+  while ((binding = taosHashIterate(index, binding)) != NULL) {
+    binding->target = taosMemoryCalloc(1, sizeof(SStreamNotifyPersistTarget));
+    TSDB_CHECK_NULL(binding->target, code, lino, _exit, TSDB_CODE_OUT_OF_MEMORY);
+    TAOS_CHECK_EXIT(streamNotifyPersistTargetClone(&binding->record->target, binding->target));
+  }
+
+  while ((binding = taosHashIterate(index, binding)) != NULL) {
+    streamNotifyPersistTargetClear(binding->task->pNotifyTarget);
+    taosMemoryFree(binding->task->pNotifyTarget);
+    binding->task->pNotifyTarget = binding->target;
+    binding->target = NULL;
+  }
+
+_exit:
+  if (binding != NULL) taosHashCancelIterate(index, binding);
+  taosHashCleanup(index);
+  if (code != TSDB_CODE_SUCCESS) {
+    uDebug("failed to bind stream notify persist targets, records:%d, line:%d, error:%s",
+           deployNum, lino, tstrerror(code));
+  }
+  return code;
+}
+
 int32_t tCloneStreamCreateDeployPointers(SCMCreateStreamReq *pSrc, SCMCreateStreamReq** ppDst) {
   int32_t code = 0, lino = 0;
   if (NULL == pSrc) {
@@ -5813,6 +6561,11 @@ int32_t tCloneStreamCreateDeployPointers(SCMCreateStreamReq *pSrc, SCMCreateStre
   tstrncpy(pDst->charset, pSrc->charset, sizeof(pDst->charset));
 
   TAOS_CHECK_EXIT(tCloneStreamTimeAlignSpec(pSrc->pTimeAlign, &pDst->pTimeAlign));
+  if (pSrc->triggerSourceColIds != NULL) {
+    pDst->triggerSourceColIds = taosArrayDup(pSrc->triggerSourceColIds, NULL);
+    TSDB_CHECK_NULL(pDst->triggerSourceColIds, code, lino, _exit, terrno);
+  }
+
   if (pSrc->pWindowPlan != NULL) {
     TAOS_CHECK_EXIT(tCloneStreamWindowPlan(pSrc->pWindowPlan, &pDst->pWindowPlan));
   }
@@ -5843,6 +6596,11 @@ int32_t tCloneStreamCreateDeployPointers(SCMCreateStreamReq *pSrc, SCMCreateStre
       TSDB_CHECK_NULL(p, code, lino, _exit, terrno);
       TSDB_CHECK_NULL(taosArrayPush(pDst->pNotifyAddrUrls, &p), code, lino, _exit, terrno);
     }
+  }
+
+  if (pSrc->notifyDb) {
+    pDst->notifyDb = COPY_STR(pSrc->notifyDb);
+    TSDB_CHECK_NULL(pDst->notifyDb, code, lino, _exit, terrno);
   }
   
   if (pSrc->triggerFilterCols) {
@@ -6062,6 +6820,36 @@ _exit:
 }
 
 
+int32_t tSerializeSMReloadStreamReq(void *buf, int32_t len, const SMReloadStreamReq *req) {
+  SEncoder encoder = {0};
+  int32_t  code = 0;
+  int32_t  lino = 0;
+  tEncoderInit(&encoder, buf, len);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeCStr(&encoder, req->db));
+  TAOS_CHECK_EXIT(tEncodeCStr(&encoder, req->stream));
+  tEndEncode(&encoder);
+  code = encoder.pos;
+_exit:
+  tEncoderClear(&encoder);
+  return code;
+}
+
+int32_t tDeserializeSMReloadStreamReq(void *buf, int32_t len, SMReloadStreamReq *req) {
+  SDecoder decoder = {0};
+  int32_t  code = 0;
+  int32_t  lino = 0;
+  tDecoderInit(&decoder, buf, len);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, req->db, sizeof(req->db)));
+  TAOS_CHECK_EXIT(tDecodeCStrToFixed(&decoder, req->stream, sizeof(req->stream)));
+  if (!req->db[0]) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  tEndDecode(&decoder);
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
 int32_t tSerializeSMPauseStreamReq(void *buf, int32_t bufLen, const SMPauseStreamReq *pReq) {
   int32_t  code = 0;
   int32_t  lino;
@@ -6185,6 +6973,7 @@ int32_t tSerializeSMRecalcStreamReq(void *buf, int32_t bufLen, const SMRecalcStr
   TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->calcAll));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pReq->timeRange.skey));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pReq->timeRange.ekey));
+  if (pReq->notifyHistory) TAOS_CHECK_EXIT(tEncodeI8(&encoder, pReq->notifyHistory));
   tEndEncode(&encoder);
 
 _exit:
@@ -6215,6 +7004,11 @@ int32_t tDeserializeSMRecalcStreamReq(void *buf, int32_t bufLen, SMRecalcStreamR
   TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->calcAll));
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->timeRange.skey));
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pReq->timeRange.ekey));
+  pReq->notifyHistory = 0;
+  if (!tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &pReq->notifyHistory));
+    if (pReq->notifyHistory != 1 || !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   tEndDecode(&decoder);
 
 _exit:
@@ -6440,6 +7234,12 @@ void    tDestroySTriggerOrigTableInfoRsp(SSTriggerOrigTableInfoRsp* pRsp){
 }
 
 void tDestroySTriggerPullRequest(SSTriggerPullRequestUnion* pReq) {
+  if (pReq != NULL && pReq->base.type == STRIGGER_PULL_FIRST_TS) {
+    taosArrayDestroy(pReq->firstTsReq.uids);
+    pReq->firstTsReq.uids = NULL;
+    taosArrayDestroy(pReq->firstTsReq.recalcEnds);
+    pReq->firstTsReq.recalcEnds = NULL;
+  }
   if (pReq == NULL) return;
   if (pReq->base.type == STRIGGER_PULL_TSDB_META || pReq->base.type == STRIGGER_PULL_TSDB_META_NEXT) {
     taosArrayDestroy(pReq->tsdbMetaReq.uids);
@@ -6682,6 +7482,14 @@ static int32_t decodeWalProbes(SDecoder* dec, SArray** cells) {
   return 0;
 }
 
+enum {
+  STREAM_PULL_FLAG_TASK_NOT_READY = 1,
+  STREAM_PULL_FLAG_WINDOW_PRESENCE = 2,
+  STREAM_PULL_FLAG_RECALC_BOUNDS = 4,
+  STREAM_PULL_FLAG_RESTART_REPLAY = 8,
+  STREAM_PULL_FLAG_BATCH_PRESENCE_PAGES = 16,
+};
+
 int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTriggerPullRequest* pReq) {
   SEncoder encoder = {0};
   int32_t  code = TSDB_CODE_SUCCESS;
@@ -6735,7 +7543,14 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->gid));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->startTime));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRequest->ver));
-      if (pRequest->roundId) TAOS_CHECK_EXIT(tEncodeU64(&encoder, pRequest->roundId));
+      if (pRequest->roundId || pRequest->uids != NULL) TAOS_CHECK_EXIT(tEncodeU64(&encoder, pRequest->roundId));
+      if (pRequest->uids != NULL) {
+        int32_t count = taosArrayGetSize(pRequest->uids);
+        TAOS_CHECK_EXIT(tEncodeI32(&encoder, count));
+        for (int32_t index = 0; index < count; ++index) {
+          TAOS_CHECK_EXIT(tEncodeI64(&encoder, *(int64_t*)taosArrayGet(pRequest->uids, index)));
+        }
+      }
       break;
     }
     case STRIGGER_PULL_TSDB_META: {
@@ -7057,7 +7872,60 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
   }
   tEndEncode(&encoder);
   if (pReq->type != STRIGGER_PULL_TIME_ALIGN_BOUND) {
-    TAOS_CHECK_EXIT(tEncodeBool(&encoder, true));
+    uint8_t flags = STREAM_PULL_FLAG_TASK_NOT_READY;
+    if (pReq->type == STRIGGER_PULL_TSDB_META || pReq->type == STRIGGER_PULL_TSDB_META_NEXT) {
+      const SSTriggerTsdbMetaRequest* meta = (const SSTriggerTsdbMetaRequest*)pReq;
+      if (meta->withWindowPresence) flags |= STREAM_PULL_FLAG_WINDOW_PRESENCE;
+      if (meta->batchPresencePages) flags |= STREAM_PULL_FLAG_BATCH_PRESENCE_PAGES;
+    }
+    if (pReq->type == STRIGGER_PULL_FIRST_TS && ((const SSTriggerFirstTsRequest*)pReq)->withRecalcBounds) {
+      flags |= STREAM_PULL_FLAG_RECALC_BOUNDS;
+    }
+    bool encodeRestartReplay = false;
+    if (pReq->type == STRIGGER_PULL_WAL_META_NEW) {
+      const SSTriggerWalMetaNewRequest* meta = (const SSTriggerWalMetaNewRequest*)pReq;
+      encodeRestartReplay = meta->restartReplayLookup || meta->restartReplayEndVer > 0;
+    } else if (pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW) {
+      const SSTriggerWalMetaDataNewRequest* meta = (const SSTriggerWalMetaDataNewRequest*)pReq;
+      encodeRestartReplay = meta->restartReplayLookup || meta->restartReplayEndVer > 0;
+    }
+    if (encodeRestartReplay) {
+      const int64_t endVer =
+          pReq->type == STRIGGER_PULL_WAL_META_NEW
+              ? ((const SSTriggerWalMetaNewRequest*)pReq)->restartReplayEndVer
+              : ((const SSTriggerWalMetaDataNewRequest*)pReq)->restartReplayEndVer;
+      if (endVer <= 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      flags |= STREAM_PULL_FLAG_RESTART_REPLAY;
+    }
+    TAOS_CHECK_EXIT(tEncodeU8(&encoder, flags));
+    if (flags & STREAM_PULL_FLAG_RECALC_BOUNDS) {
+      const SSTriggerFirstTsRequest* first = (const SSTriggerFirstTsRequest*)pReq;
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, first->recalcBounds.skey));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, first->recalcBounds.ekey));
+      int32_t count = taosArrayGetSize(first->recalcEnds);
+      TAOS_CHECK_EXIT(tEncodeI32(&encoder, count));
+      for (int32_t index = 0; index < count; ++index) {
+        const TSKEY* end = taosArrayGet(first->recalcEnds, index);
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, *end));
+      }
+    }
+    if (flags & STREAM_PULL_FLAG_RESTART_REPLAY) {
+      const int64_t cutoffUs =
+          pReq->type == STRIGGER_PULL_WAL_META_NEW
+              ? ((const SSTriggerWalMetaNewRequest*)pReq)->restartReplayCutoffUs
+              : ((const SSTriggerWalMetaDataNewRequest*)pReq)->restartReplayCutoffUs;
+      const int64_t endVer =
+          pReq->type == STRIGGER_PULL_WAL_META_NEW
+              ? ((const SSTriggerWalMetaNewRequest*)pReq)->restartReplayEndVer
+              : ((const SSTriggerWalMetaDataNewRequest*)pReq)->restartReplayEndVer;
+      const bool lookup =
+          pReq->type == STRIGGER_PULL_WAL_META_NEW
+              ? ((const SSTriggerWalMetaNewRequest*)pReq)->restartReplayLookup
+              : ((const SSTriggerWalMetaDataNewRequest*)pReq)->restartReplayLookup;
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, cutoffUs));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, endVer));
+      TAOS_CHECK_EXIT(tEncodeBool(&encoder, lookup));
+    }
   }
 
 _exit:
@@ -7134,16 +8002,28 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
 
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &type));
   pBase->type = type;
+  if (type == STRIGGER_PULL_FIRST_TS) {
+    pReq->firstTsReq.uids = NULL;
+    pReq->firstTsReq.withRecalcBounds = false;
+    pReq->firstTsReq.recalcEnds = NULL;
+  }
   if (type == STRIGGER_PULL_TSDB_META || type == STRIGGER_PULL_TSDB_META_NEXT) {
     pReq->tsdbMetaReq.uids = NULL;
+    pReq->tsdbMetaReq.withWindowPresence = false;
   }
   if (type == STRIGGER_PULL_WAL_META_NEW) {
     pReq->walMetaNewReq.historyVersion = 0;
     pReq->walMetaNewReq.historyGroups = NULL;
+    pReq->walMetaNewReq.restartReplayCutoffUs = 0;
+    pReq->walMetaNewReq.restartReplayEndVer = 0;
+    pReq->walMetaNewReq.restartReplayLookup = false;
   }
   if (type == STRIGGER_PULL_WAL_META_DATA_NEW) {
     pReq->walMetaDataNewReq.historyVersion = 0;
     pReq->walMetaDataNewReq.historyGroups = NULL;
+    pReq->walMetaDataNewReq.restartReplayCutoffUs = 0;
+    pReq->walMetaDataNewReq.restartReplayEndVer = 0;
+    pReq->walMetaDataNewReq.restartReplayLookup = false;
   }
   if (type == STRIGGER_PULL_TIME_ALIGN_WAL_CHECK) pReq->walCheckReq.cells = NULL;
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pBase->streamId));
@@ -7214,6 +8094,20 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
       TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRequest->ver));
       pRequest->roundId = 0;
       if (!tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(tDecodeU64(&decoder, &pRequest->roundId));
+      if (!tDecodeIsEnd(&decoder)) {
+        int32_t count = 0;
+        TAOS_CHECK_EXIT(tDecodeI32(&decoder, &count));
+        if (count < 0 || count > (decoder.size - decoder.pos) / sizeof(int64_t)) {
+          TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+        }
+        pRequest->uids = taosArrayInit(count, sizeof(int64_t));
+        if (pRequest->uids == NULL) TAOS_CHECK_EXIT(terrno);
+        for (int32_t index = 0; index < count; ++index) {
+          int64_t uid = 0;
+          TAOS_CHECK_EXIT(tDecodeI64(&decoder, &uid));
+          if (taosArrayPush(pRequest->uids, &uid) == NULL) TAOS_CHECK_EXIT(terrno);
+        }
+      }
       break;
     }
     case STRIGGER_PULL_TSDB_META: {
@@ -7620,12 +8514,67 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
   tEndDecode(&decoder);
   if (type == STRIGGER_PULL_TIME_ALIGN_BOUND && !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   if (!tDecodeIsEnd(&decoder)) {
-    TAOS_CHECK_EXIT(tDecodeBool(&decoder, &pBase->supportsTaskNotReady));
+    uint8_t flags = 0;
+    TAOS_CHECK_EXIT(tDecodeU8(&decoder, &flags));
+    pBase->supportsTaskNotReady = (flags & STREAM_PULL_FLAG_TASK_NOT_READY) != 0;
+    if (type == STRIGGER_PULL_TSDB_META || type == STRIGGER_PULL_TSDB_META_NEXT) {
+      pReq->tsdbMetaReq.withWindowPresence = (flags & STREAM_PULL_FLAG_WINDOW_PRESENCE) != 0;
+      pReq->tsdbMetaReq.batchPresencePages = (flags & STREAM_PULL_FLAG_BATCH_PRESENCE_PAGES) != 0;
+    }
+    if (type == STRIGGER_PULL_FIRST_TS && (flags & STREAM_PULL_FLAG_RECALC_BOUNDS)) {
+      SSTriggerFirstTsRequest* first = &pReq->firstTsReq;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &first->recalcBounds.skey));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &first->recalcBounds.ekey));
+      if (first->roundId || first->recalcBounds.skey > first->recalcBounds.ekey) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      int32_t count = 0;
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &count));
+      if (count < 0 || count > STREAM_RECALC_MAX_BOUNDARY_ENDS ||
+          (size_t)count > TD_CODER_REMAIN_CAPACITY(&decoder) / sizeof(TSKEY)) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      if (count > 0) {
+        first->recalcEnds = taosArrayInit_s(sizeof(TSKEY), count);
+        if (first->recalcEnds == NULL) TAOS_CHECK_EXIT(terrno);
+        for (int32_t index = 0; index < count; ++index) {
+          TSKEY* end = taosArrayGet(first->recalcEnds, index);
+          TAOS_CHECK_EXIT(tDecodeI64(&decoder, end));
+          if (*end < first->recalcBounds.skey || *end >= first->recalcBounds.ekey ||
+              (index > 0 && end[-1] >= *end)) {
+            TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+          }
+        }
+      }
+      first->withRecalcBounds = true;
+    }
+    if (flags & STREAM_PULL_FLAG_RESTART_REPLAY) {
+      if (type != STRIGGER_PULL_WAL_META_NEW && type != STRIGGER_PULL_WAL_META_DATA_NEW) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      int64_t cutoffUs = 0;
+      int64_t endVer = 0;
+      bool    lookup = false;
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &cutoffUs));
+      TAOS_CHECK_EXIT(tDecodeI64(&decoder, &endVer));
+      TAOS_CHECK_EXIT(tDecodeBool(&decoder, &lookup));
+      if (endVer <= 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      if (type == STRIGGER_PULL_WAL_META_NEW) {
+        pReq->walMetaNewReq.restartReplayCutoffUs = cutoffUs;
+        pReq->walMetaNewReq.restartReplayEndVer = endVer;
+        pReq->walMetaNewReq.restartReplayLookup = lookup;
+      } else {
+        pReq->walMetaDataNewReq.restartReplayCutoffUs = cutoffUs;
+        pReq->walMetaDataNewReq.restartReplayEndVer = endVer;
+        pReq->walMetaDataNewReq.restartReplayLookup = lookup;
+      }
+    }
     if (!tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
 
 _exit:
-  if (code && (type == STRIGGER_PULL_WAL_META_NEW || type == STRIGGER_PULL_WAL_META_DATA_NEW)) {
+  if (code && (type == STRIGGER_PULL_WAL_META_NEW || type == STRIGGER_PULL_WAL_META_DATA_NEW ||
+               type == STRIGGER_PULL_FIRST_TS)) {
     tDestroySTriggerPullRequest(pReq);
   }
   if (code && type == STRIGGER_PULL_TIME_ALIGN_WAL_RANGE) {
@@ -7868,20 +8817,24 @@ int32_t tDecodeStreamRuntimePrevWindowFrame(SDecoder* pDecoder, SStreamRuntimeFu
 }
 
 static int32_t tSerializeSTriggerCalcParam(SEncoder* pEncoder, SArray* pParams, bool ignoreNotificationInfo, bool full) {
-  int32_t size = full ? taosArrayGetSize(pParams) : 0;
-  int32_t code = 0;
-  int32_t lino = 0;
+  const size_t   count = full ? taosArrayGetSize(pParams) : 0;
+  const uint32_t paramBytes = offsetof(SSTriggerCalcParam, notifyType);
+  int32_t        code = 0;
+  int32_t        lino = 0;
+  if (count > INT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
+  const int32_t size = (int32_t)count;
   TAOS_CHECK_EXIT(tEncodeI32(pEncoder, size));
+  if (ignoreNotificationInfo && pEncoder->data == NULL) {
+    const uint64_t bytes = (uint64_t)size * paramBytes;
+    if (bytes > UINT32_MAX - pEncoder->pos) return TSDB_CODE_OUT_OF_RANGE;
+    return tEncodeFixed(pEncoder, NULL, (uint32_t)bytes);
+  }
   for (int32_t i = 0; i < size; ++i) {
     SSTriggerCalcParam* param = taosArrayGet(pParams, i);
     if (param == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
-    int64_t plainFieldSize = offsetof(SSTriggerCalcParam, notifyType);
-    if (pEncoder->data) {
-      TAOS_MEMCPY(pEncoder->data + pEncoder->pos, param, plainFieldSize);
-    }
-    pEncoder->pos += plainFieldSize;
+    TAOS_CHECK_EXIT(tEncodeFixed(pEncoder, param, paramBytes));
 
     if (!ignoreNotificationInfo) {
       TAOS_CHECK_EXIT(tEncodeI32(pEncoder, param->notifyType));
@@ -8041,6 +8994,7 @@ static int32_t tSerializeStriggerGroupColVals(SEncoder* pEncoder, SArray* pGroup
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int32_t)));
   int32_t size = taosArrayGetSize(pGroupColVals);
   TAOS_CHECK_EXIT(tEncodeI32(pEncoder, size));
   for (int32_t i = 0; i < size; ++i) {
@@ -8048,22 +9002,29 @@ static int32_t tSerializeStriggerGroupColVals(SEncoder* pEncoder, SArray* pGroup
     if (pValue == NULL) {
       TAOS_CHECK_EXIT(terrno);
     }
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(bool)));
     TAOS_CHECK_EXIT(tEncodeBool(pEncoder, pValue->isNull));
     if (pValue->isNull) {
       continue;
     }
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(bool)));
     TAOS_CHECK_EXIT(tEncodeBool(pEncoder, pValue->isTbname));
     if (pValue->isTbname) {
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int64_t) + sizeof(int32_t)));
       TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pValue->uid));
       if (vgId != -1) {
         pValue->vgId = vgId;
       }
       TAOS_CHECK_EXIT(tEncodeI32(pEncoder, pValue->vgId));
     }
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int8_t)));
     TAOS_CHECK_EXIT(tEncodeI8(pEncoder, pValue->data.type));
     if (IS_VAR_DATA_TYPE(pValue->data.type) || pValue->data.type == TSDB_DATA_TYPE_DECIMAL) {
+      const uint64_t lenPrefixBytes = (sizeof(uint32_t) * (uint64_t)CHAR_BIT + 6) / 7;
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, lenPrefixBytes + pValue->data.nData));
       TAOS_CHECK_EXIT(tEncodeBinary(pEncoder, pValue->data.pData, pValue->data.nData));
     } else {
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int64_t)));
       TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pValue->data.val));
     }
   }
@@ -11269,6 +12230,12 @@ int32_t tSerializeSTriggerCalcRequest(void* buf, int32_t bufLen, const SSTrigger
     TAOS_CHECK_EXIT(tEncodeI32(&encoder, pCodecReq->vtableCompletedWins));
     tEndEncodeStreamTailFrame(&encoder);
   }
+  if (pCodecReq->countWindowSize > 0 && taosArrayGetSize(pCodecReq->params) > 1) {
+    TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(&encoder, STREAM_COUNT_WINDOW_DEF_FRAME_MAGIC,
+                                                STREAM_COUNT_WINDOW_DEF_FRAME_VERSION, 0));
+    TAOS_CHECK_EXIT(tEncodeI64(&encoder, pCodecReq->countWindowSize));
+    tEndEncodeStreamTailFrame(&encoder);
+  }
 
   tEndEncode(&encoder);
 
@@ -11434,10 +12401,12 @@ static int32_t tDeserializeSTriggerCalcRequestImpl(void* buf, int32_t bufLen, SS
   bool ancestorSeen = false;
   bool prevWindowSeen = false;
   bool vtableRetrySeen = false;
+  bool countWindowDefSeen = false;
   pReq->resultAdmission = (SStreamResultAdmission){0};
   bool derivativeLogSeen = false;
   pReq->derivativeLogEpoch = 0;
   pReq->vtableCompletedWins = 0;
+  pReq->countWindowSize = 0;
   while (!tDecodeIsEnd(&decoder)) {
     SStreamTailFrameDecoder frame = {0};
     const int32_t           frameStart = decoder.pos;
@@ -11512,6 +12481,22 @@ static int32_t tDeserializeSTriggerCalcRequestImpl(void* buf, int32_t bufLen, SS
       }
       vtableRetrySeen = true;
       code = tDecodeI32(&frame.payloadDecoder, &pReq->vtableCompletedWins);
+      if (code == TSDB_CODE_SUCCESS)
+        code = tFinishDecodeStreamTailFrame(&frame, true);
+      else
+        tFinishDecodeStreamTailFrame(&frame, false);
+      TAOS_CHECK_EXIT(code);
+      continue;
+    }
+    if (frame.magic == STREAM_COUNT_WINDOW_DEF_FRAME_MAGIC) {
+      if (countWindowDefSeen || frame.version != STREAM_COUNT_WINDOW_DEF_FRAME_VERSION || frame.flags != 0) {
+        code = TSDB_CODE_INVALID_MSG;
+        tFinishDecodeStreamTailFrame(&frame, false);
+        goto _exit;
+      }
+      countWindowDefSeen = true;
+      code = tDecodeI64(&frame.payloadDecoder, &pReq->countWindowSize);
+      if (code == TSDB_CODE_SUCCESS && pReq->countWindowSize <= 0) code = TSDB_CODE_INVALID_MSG;
       if (code == TSDB_CODE_SUCCESS)
         code = tFinishDecodeStreamTailFrame(&frame, true);
       else
@@ -12141,6 +13126,17 @@ void tDestroySStreamMsgVTableInfo(SStreamMsgVTableInfo *ptr) {
   ptr->infos = NULL;
 }
 
+static int32_t encodeStreamTsInfo(SEncoder* encoder, const SArray* info) {
+  int32_t size = taosArrayGetSize(info);
+  TAOS_CHECK_RETURN(tEncodeI32(encoder, size));
+  for (int32_t i = 0; i < size; ++i) {
+    const STsInfo* point = taosArrayGet(info, i);
+    TAOS_CHECK_RETURN(tEncodeI64(encoder, point->gId));
+    TAOS_CHECK_RETURN(tEncodeI64(encoder, point->ts));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t tSerializeSStreamTsResponse(void* buf, int32_t bufLen, const SStreamTsResponse* pRsp) {
   SEncoder encoder = {0};
   int32_t  code = TSDB_CODE_SUCCESS;
@@ -12151,12 +13147,17 @@ int32_t tSerializeSStreamTsResponse(void* buf, int32_t bufLen, const SStreamTsRe
   TAOS_CHECK_EXIT(tStartEncode(&encoder));
 
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->ver));
-  int32_t size = taosArrayGetSize(pRsp->tsInfo);
-  TAOS_CHECK_EXIT(tEncodeI32(&encoder, size));
-  for (int32_t i = 0; i < size; ++i) {
-    STsInfo* tsInfo = taosArrayGet(pRsp->tsInfo, i);
-    TAOS_CHECK_EXIT(tEncodeI64(&encoder, tsInfo->gId));
-    TAOS_CHECK_EXIT(tEncodeI64(&encoder, tsInfo->ts));
+  TAOS_CHECK_EXIT(encodeStreamTsInfo(&encoder, pRsp->tsInfo));
+  if (pRsp->withRecalcBounds) {
+    TAOS_CHECK_EXIT(encodeStreamTsInfo(&encoder, pRsp->recalcFirst));
+    int32_t count = taosArrayGetSize(pRsp->recalcLast);
+    TAOS_CHECK_EXIT(tEncodeI32(&encoder, count));
+    for (int32_t index = 0; index < count; ++index) {
+      const SStreamRecalcTail* tail = taosArrayGet(pRsp->recalcLast, index);
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, tail->point.gId));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, tail->point.ts));
+      TAOS_CHECK_EXIT(tEncodeI64(&encoder, tail->end));
+    }
   }
 
   if (pRsp->sourceId) TAOS_CHECK_EXIT(tEncodeU64(&encoder, pRsp->sourceId));
@@ -12172,7 +13173,25 @@ _exit:
   return tlen;
 }
 
-int32_t tDeserializeTimeAlignBoundRsp(void* buf, int32_t bufLen, void* pBlock, uint64_t* sourceId) {
+static int32_t decodeStreamTsInfo(SDecoder* decoder, SArray** info) {
+  int32_t size = 0;
+  TAOS_CHECK_RETURN(tDecodeI32(decoder, &size));
+  if (size < 0 || (uint32_t)size > (decoder->size - decoder->pos) / (2 * sizeof(int64_t))) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (size == 0) return TSDB_CODE_SUCCESS;
+  *info = taosArrayInit_s(sizeof(STsInfo), size);
+  if (*info == NULL) return terrno;
+  for (int32_t i = 0; i < size; ++i) {
+    STsInfo* point = taosArrayGet(*info, i);
+    TAOS_CHECK_RETURN(tDecodeI64(decoder, &point->gId));
+    TAOS_CHECK_RETURN(tDecodeI64(decoder, &point->ts));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t decodeStreamTsResponse(void* buf, int32_t bufLen, void* pBlock, uint64_t* sourceId,
+                                      SStreamTsResponse* bounds) {
   SDecoder decoder = {0};
   int32_t  code = TSDB_CODE_SUCCESS;
   int32_t  lino = 0;
@@ -12223,6 +13242,26 @@ int32_t tDeserializeTimeAlignBoundRsp(void* buf, int32_t bufLen, void* pBlock, u
     if (!id || !tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     *sourceId = id;
   }
+  if (bounds != NULL && !tDecodeIsEnd(&decoder)) {
+    TAOS_CHECK_EXIT(decodeStreamTsInfo(&decoder, &bounds->recalcFirst));
+    int32_t count = 0;
+    TAOS_CHECK_EXIT(tDecodeI32(&decoder, &count));
+    if (count < 0 || (size_t)count > TD_CODER_REMAIN_CAPACITY(&decoder) / (3 * sizeof(int64_t))) {
+      TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    }
+    if (count > 0) {
+      bounds->recalcLast = taosArrayInit_s(sizeof(SStreamRecalcTail), count);
+      if (bounds->recalcLast == NULL) TAOS_CHECK_EXIT(terrno);
+      for (int32_t index = 0; index < count; ++index) {
+        SStreamRecalcTail* tail = taosArrayGet(bounds->recalcLast, index);
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &tail->point.gId));
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &tail->point.ts));
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, &tail->end));
+      }
+    }
+    if (!tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+    bounds->withRecalcBounds = true;
+  }
   tEndDecode(&decoder);
 
 _exit:
@@ -12231,7 +13270,15 @@ _exit:
 }
 
 int32_t tDeserializeSStreamTsResponse(void* buf, int32_t bufLen, void* block) {
-  return tDeserializeTimeAlignBoundRsp(buf, bufLen, block, NULL);
+  return decodeStreamTsResponse(buf, bufLen, block, NULL, NULL);
+}
+
+int32_t tDeserializeTimeAlignBoundRsp(void* buf, int32_t bufLen, void* block, uint64_t* sourceId) {
+  return decodeStreamTsResponse(buf, bufLen, block, sourceId, NULL);
+}
+
+int32_t tDeserializeStreamFirstTsResponse(void* buf, int32_t bufLen, void* block, SStreamTsResponse* bounds) {
+  return decodeStreamTsResponse(buf, bufLen, block, NULL, bounds);
 }
 
 static int32_t encodeData(SEncoder* encoder, void* pBlock, SSHashObj* indexHash) {
@@ -12240,18 +13287,23 @@ static int32_t encodeData(SEncoder* encoder, void* pBlock, SSHashObj* indexHash)
   int32_t len = 0;
   if (encoder->data == NULL){
     len = blockGetEncodeSize(pBlock);
+    if (len < 0) {
+      TAOS_CHECK_EXIT(terrno);
+    }
   } else {
     len = blockEncode(pBlock, (char*)(encoder->data + encoder->pos), encoder->size - encoder->pos, blockDataGetNumOfCols(pBlock));
     if (len < 0) {
       TAOS_CHECK_EXIT(terrno);
     }
   }
-  encoder->pos += len;
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, (uint64_t)len));
+  encoder->pos += (uint32_t)len;
 
   if (indexHash == NULL) {
     goto _exit;
   } 
   
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, sizeof(uint32_t)));
   uint32_t pos = encoder->pos;
   encoder->pos += sizeof(uint32_t); // reserve space for tables
   int32_t tables = 0;
@@ -12267,6 +13319,8 @@ static int32_t encodeData(SEncoder* encoder, void* pBlock, SSHashObj* indexHash)
     if (uid == 0) {
       uid = *(int64_t*)(tSimpleHashGetKey(pe, NULL));
     }
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(
+        encoder, sizeof(int64_t) + sizeof(uint64_t) + 2 * sizeof(int32_t)));
     TAOS_CHECK_EXIT(tEncodeI64(encoder, uid));
     TAOS_CHECK_EXIT(tEncodeU64(encoder, pInfo->gId));
     TAOS_CHECK_EXIT(tEncodeI32(encoder, pInfo->startRowIdx));
@@ -12299,7 +13353,13 @@ int32_t tStreamWalNullMaskSlot(const SSDataBlock* block) {
   return last->info.colId == STREAM_WAL_NULL_MASK_COL_ID ? walMaskStart(end) : -1;
 }
 
-enum { WAL_DATA_WITH_PHYSICAL_TS = 2, WAL_DATA_WITH_MASKS = 3, WAL_DATA_WITH_MASKS_AND_TS = 4 };
+enum {
+  WAL_DATA_WITH_PHYSICAL_TS = 2,
+  WAL_DATA_WITH_MASKS = 3,
+  WAL_DATA_WITH_MASKS_AND_TS = 4,
+  WAL_DATA_HAS_REPLAY_START = 8,
+  WAL_DATA_BLOCK_MASK = WAL_DATA_HAS_REPLAY_START - 1,
+};
 
 static bool walPhysicalKeyColumnsValid(const SSDataBlock* block) {
   int32_t n = blockDataGetNumOfCols(block);
@@ -12311,18 +13371,30 @@ static bool walPhysicalKeyColumnsValid(const SSDataBlock* block) {
   return true;
 }
 
-static int32_t encodeBlock(SEncoder* encoder, void* block, SSHashObj* indexHash) {
+static int32_t encodeBlock(SEncoder* encoder, void* block, SSHashObj* indexHash, bool replayStartResolved,
+                           int64_t replayStartVer) {
   int32_t  code = TSDB_CODE_SUCCESS;
   int32_t  lino = 0;
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, sizeof(int8_t)));
   if (block != NULL && ((SSDataBlock*)block)->info.rows > 0) {
     int8_t flag = indexHash && tStreamWalPhysicalTsSlot(block) >= 0 ? WAL_DATA_WITH_PHYSICAL_TS : 1;
     if (flag == WAL_DATA_WITH_PHYSICAL_TS && !walPhysicalKeyColumnsValid(block)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     if (indexHash && tStreamWalNullMaskSlot(block) >= 0)
       flag = flag == WAL_DATA_WITH_PHYSICAL_TS ? WAL_DATA_WITH_MASKS_AND_TS : WAL_DATA_WITH_MASKS;
+    if (replayStartResolved) flag |= WAL_DATA_HAS_REPLAY_START;
     TAOS_CHECK_EXIT(tEncodeI8(encoder, flag));
+    if (replayStartResolved) {
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, sizeof(int64_t)));
+      TAOS_CHECK_EXIT(tEncodeI64(encoder, replayStartVer));
+    }
     TAOS_CHECK_EXIT(encodeData(encoder, block, indexHash));
   } else {
-    TAOS_CHECK_EXIT(tEncodeI8(encoder, 0));
+    int8_t flag = replayStartResolved ? WAL_DATA_HAS_REPLAY_START : 0;
+    TAOS_CHECK_EXIT(tEncodeI8(encoder, flag));
+    if (replayStartResolved) {
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(encoder, sizeof(int64_t)));
+      TAOS_CHECK_EXIT(tEncodeI64(encoder, replayStartVer));
+    }
   }
 
 _exit:
@@ -12334,9 +13406,11 @@ static int32_t encodeGroupInfos(SEncoder* pEncoder, const SArray* pGroupInfos) {
   int32_t lino = 0;
   int32_t size = pGroupInfos == NULL ? 0 : taosArrayGetSize(pGroupInfos);
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int32_t)));
   TAOS_CHECK_EXIT(tEncodeI32(pEncoder, size));
   for (int32_t i = 0; i < size; ++i) {
     SStreamGroupInfoWithId* pInfo = taosArrayGet(pGroupInfos, i);
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(pEncoder, sizeof(int64_t)));
     TAOS_CHECK_EXIT(tEncodeI64(pEncoder, pInfo->gid));
     TAOS_CHECK_EXIT(tSerializeStriggerGroupColVals(pEncoder, pInfo->gInfo, -1));
   }
@@ -12398,20 +13472,31 @@ int32_t tSerializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWal
 
   tEncoderInit(&encoder, buf, bufLen);
   TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
 
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->dataBlock, rsp->indexHash));
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->metaBlock, NULL));
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->deleteBlock, NULL));
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->tableBlock, NULL));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->dataBlock, rsp->indexHash, rsp->restartReplayResolved,
+                              rsp->replayStartVer));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->metaBlock, NULL, false, 0));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->deleteBlock, NULL, false, 0));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, rsp->tableBlock, NULL, false, 0));
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 2 * sizeof(int64_t)));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->ver));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->verTime));
-  if (rsp->groupInfos != NULL || rsp->checkedHistoryVersion > 0) {
+  // walScanIncomplete is a trailing int8. Emit empty groupInfos first when needed so a
+  // truncated optional tail of 1 byte cannot be mistaken for that flag.
+  if (rsp->groupInfos != NULL || rsp->checkedHistoryVersion > 0 || rsp->walScanIncomplete) {
     TAOS_CHECK_EXIT(encodeGroupInfos(&encoder, rsp->groupInfos));
   }
   if (rsp->checkedHistoryVersion > 0) {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int64_t)));
     TAOS_CHECK_EXIT(tEncodeI64(&encoder, rsp->checkedHistoryVersion));
   }
+  if (rsp->walScanIncomplete) {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t)));
+    TAOS_CHECK_EXIT(tEncodeI8(&encoder, 1));
+  }
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
   tEndEncode(&encoder);
 
 _exit:
@@ -12449,6 +13534,35 @@ _exit:
   return code;
 }
 
+int32_t tDecodeSStreamWalDataRestartReplay(const void* buf, int32_t bufLen, bool* pResolved,
+                                           int64_t* pReplayStartVer) {
+  if (buf == NULL || bufLen <= 0 || pResolved == NULL || pReplayStartVer == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SDecoder decoder = {0};
+  int32_t  code = TSDB_CODE_SUCCESS;
+  int32_t  lino = 0;
+  int8_t   dataMarker = 0;
+
+  *pResolved = false;
+  *pReplayStartVer = 0;
+  tDecoderInit(&decoder, (void*)buf, bufLen);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &dataMarker));
+  int32_t unknownFlags = (int32_t)dataMarker & ~(int32_t)(WAL_DATA_BLOCK_MASK | WAL_DATA_HAS_REPLAY_START);
+  TAOS_CHECK_EXIT(unknownFlags == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG);
+  *pResolved = (dataMarker & WAL_DATA_HAS_REPLAY_START) != 0;
+  if (*pResolved) {
+    TAOS_CHECK_EXIT(tDecodeI64(&decoder, pReplayStartVer));
+    if (*pReplayStartVer < 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+
+_exit:
+  tDecoderClear(&decoder);
+  return code;
+}
+
 int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWalNewRsp* pRsp, SArray* pSlices){
   SDecoder     decoder = {0};
   int32_t      code = TSDB_CODE_SUCCESS;
@@ -12457,12 +13571,23 @@ int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerW
 
   TAOS_CHECK_EXIT(buf != NULL && bufLen > 0 && pRsp != NULL ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_PARA);
   pRsp->checkedHistoryVersion = 0;
+  pRsp->walScanIncomplete = false;
+  pRsp->restartReplayResolved = false;
+  pRsp->replayStartVer = 0;
   tDecoderInit(&decoder, buf, bufLen);
   TAOS_CHECK_EXIT(tStartDecode(&decoder));
 
   // decode data block
-  int8_t hasData = false;
-  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &hasData));
+  int8_t dataMarker = 0;
+  TAOS_CHECK_EXIT(tDecodeI8(&decoder, &dataMarker));
+  int32_t unknownFlags =
+      (int32_t)dataMarker & ~(int32_t)(WAL_DATA_BLOCK_MASK | WAL_DATA_HAS_REPLAY_START);
+  TAOS_CHECK_EXIT(unknownFlags == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG);
+  pRsp->restartReplayResolved = (dataMarker & WAL_DATA_HAS_REPLAY_START) != 0;
+  if (pRsp->restartReplayResolved) {
+    TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->replayStartVer));
+  }
+  int8_t hasData = dataMarker & WAL_DATA_BLOCK_MASK;
   pBlock = pRsp->dataBlock;
   if (hasData) {
     TAOS_CHECK_EXIT(hasData >= 1 && hasData <= WAL_DATA_WITH_MASKS_AND_TS ? 0 : TSDB_CODE_INVALID_MSG);
@@ -12545,11 +13670,20 @@ int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerW
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->ver));
   TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->verTime));
   if (!tDecodeIsEnd(&decoder)) {
+    // A lone trailing byte is a truncated groupInfos count, not walScanIncomplete.
+    TAOS_CHECK_EXIT(decoder.size - decoder.pos > (uint32_t)sizeof(int8_t) ? TSDB_CODE_SUCCESS
+                                                                        : TSDB_CODE_INVALID_MSG);
     TAOS_CHECK_EXIT(decodeGroupInfos(&decoder, &pRsp->groupInfos));
   }
-  if (!tDecodeIsEnd(&decoder)) {
+  if (!tDecodeIsEnd(&decoder) && decoder.size - decoder.pos > (uint32_t)sizeof(int8_t)) {
     TAOS_CHECK_EXIT(tDecodeI64(&decoder, &pRsp->checkedHistoryVersion));
     if (pRsp->checkedHistoryVersion <= 0) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
+  if (!tDecodeIsEnd(&decoder)) {
+    int8_t incomplete = 0;
+    TAOS_CHECK_EXIT(tDecodeI8(&decoder, &incomplete));
+    TAOS_CHECK_EXIT((incomplete == 0 || incomplete == 1) ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG);
+    pRsp->walScanIncomplete = incomplete == 1;
   }
 
   TAOS_CHECK_EXIT(tDecodeIsEnd(&decoder) ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_MSG);
@@ -13040,7 +14174,10 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
 
   tEncoderInit(&encoder, buf, bufLen);
   TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(
+      &encoder, 2 * sizeof(int32_t) + sizeof(int64_t)));
   TAOS_CHECK_EXIT(tEncodeI32(&encoder, (int32_t)pRsp->pullType));
   TAOS_CHECK_EXIT(tEncodeI32(&encoder, pRsp->code));
   TAOS_CHECK_EXIT(tEncodeI64(&encoder, pRsp->deploymentGeneration));
@@ -13048,37 +14185,46 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
   /* pLastTsArr */
   int32_t nLastTs = (pRsp->pLastTsArr != NULL) ? (int32_t)taosArrayGetSize(pRsp->pLastTsArr) : 0;
   if (nLastTs > 0) {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t) + sizeof(int32_t)));
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, 1));
     TAOS_CHECK_EXIT(tEncodeI32(&encoder, nLastTs));
     for (int32_t i = 0; i < nLastTs; i++) {
       SExtLastTsInfo* p = taosArrayGet(pRsp->pLastTsArr, i);
+      TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 3 * sizeof(int64_t)));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, p->uid));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, p->gid));
       TAOS_CHECK_EXIT(tEncodeI64(&encoder, p->ts));
     }
   } else {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t)));
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, 0));
   }
 
   /* pMetaBlock */
-  TAOS_CHECK_EXIT(encodeBlock(&encoder, pRsp->pMetaBlock, NULL));
+  TAOS_CHECK_EXIT(encodeBlock(&encoder, pRsp->pMetaBlock, NULL, false, 0));
 
   /* pDataBlock + pIndexHash */
   if (pRsp->pDataBlock != NULL && pRsp->pDataBlock->info.rows > 0) {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t)));
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, 1));
     /* encode data block */
     int32_t len = 0;
     if (encoder.data == NULL) {
       len = blockGetEncodeSize(pRsp->pDataBlock);
+      if (len < 0) {
+        TAOS_CHECK_EXIT(terrno);
+      }
     } else {
       len = blockEncode(pRsp->pDataBlock, (char*)(encoder.data + encoder.pos),
                         encoder.size - encoder.pos,
                         (int32_t)blockDataGetNumOfCols(pRsp->pDataBlock));
       if (len < 0) TAOS_CHECK_EXIT(terrno);
     }
-    encoder.pos += len;
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, (uint64_t)len));
+    encoder.pos += (uint32_t)len;
     /* encode pIndexHash */
     int32_t nIdx = (pRsp->pIndexHash != NULL) ? tSimpleHashGetSize(pRsp->pIndexHash) : 0;
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int32_t)));
     TAOS_CHECK_EXIT(tEncodeI32(&encoder, nIdx));
     if (nIdx > 0) {
       int32_t iter = 0;
@@ -13086,6 +14232,7 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
       while (px != NULL) {
         int64_t*       uid = tSimpleHashGetKey(px, NULL);
         SExtIndexEntry* e  = (SExtIndexEntry*)px;
+        TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int64_t) + 2 * sizeof(int32_t)));
         TAOS_CHECK_EXIT(tEncodeI64(&encoder, *uid));
         TAOS_CHECK_EXIT(tEncodeI32(&encoder, e->startRow));
         TAOS_CHECK_EXIT(tEncodeI32(&encoder, e->rowCount));
@@ -13093,6 +14240,7 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
       }
     }
   } else {
+    TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(int8_t)));
     TAOS_CHECK_EXIT(tEncodeI8(&encoder, 0));
   }
 
@@ -13106,6 +14254,7 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
     for (int32_t col = 0; col < blockDataGetNumOfCols(block); ++col) {
       const SColumnInfoData* column = taosArrayGet(block->pDataBlock, col);
       if (column->info.type == TSDB_DATA_TYPE_TIMESTAMP) {
+        TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, sizeof(uint8_t)));
         TAOS_CHECK_EXIT(tEncodeU8(&encoder, column->info.precision));
       }
     }
@@ -13113,6 +14262,7 @@ int32_t tSerializeSSTriggerExtPullRsp(void* buf, int32_t bufLen, const SSTrigger
   // Keep the legacy TIMESTAMP precision trailer before optional extensions.
   TAOS_CHECK_EXIT(encodeGroupInfos(&encoder, pRsp->pGroupInfos));
 
+  TAOS_CHECK_EXIT(streamEncoderEnsureSize(&encoder, 0));
   tEndEncode(&encoder);
 
 _exit:

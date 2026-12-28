@@ -18,8 +18,8 @@ trigger_source: {[db_name.]table_name | TABLE(TIME_ALIGN(TABLE [db_name.]virtual
 
 trigger_type: {
     PERIOD(period_time[, offset_time])
-  | SLIDING(sliding_val[, offset_time]) 
-  | INTERVAL(interval_val[, interval_offset]) [SLIDING(sliding_val)]
+  | SLIDING(sliding_val[, offset_time][, col1[, ...]])
+  | INTERVAL(interval_val[, interval_offset][, col1[, ...]]) [SLIDING(sliding_val)]
   | SESSION(ts_col, session_val)
   | STATE_WINDOW(state_expr [, state_expr ...]) [EXTEND(extend_val)] [ZEROTH_STATE(zeroth_val [, zeroth_val ...])] [TRUE_FOR(true_for_expr)]
   | EVENT_WINDOW(START WITH start_condition END WITH end_condition) [TRUE_FOR(true_for_expr)]
@@ -75,7 +75,7 @@ stream_option: {WATERMARK(duration_time) | EXPIRED_TIME(exp_time) | IGNORE_DISOR
 config_item: {timezone = timezone_name | firstDayOfWeek = first_day_of_week}
 
 notification_definition:
-    NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])]
+    NOTIFY([url [, ...]]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])] [NOTIFY_PERSIST('db_name')]
 
 notify_option: NOTIFY_HISTORY
 
@@ -87,6 +87,8 @@ event_type: {WINDOW_OPEN | WINDOW_CLOSE | IDLE | RESUME}
 tag_definition:
     tag_name type_name AS expr
 ```
+
+An empty URL list (`NOTIFY()`) requires `NOTIFY_PERSIST('db_name')`.
 
 From `v3.4.3`, creating a stream writes the timezone and first day of week into the stream definition. `PERIOD`, `SLIDING`, and `INTERVAL` also extend support for day, week, month, quarter, and year. See [Timezone and Natural Time Units](../05-tdengine-sql/10-time/01-timezone.md#stream-time-configuration).
 
@@ -100,7 +102,7 @@ FROM TABLE(TIME_ALIGN(TABLE [db_name.]virtual_table [, output_raw] [, 'column_li
 
 The stream merges source timestamps for each virtual child, fills each configured column with its most recent non-NULL value, applies `PRE_FILTER`, then evaluates the window. A filtered row can supply the predecessor of a later row. `PREV(8s)` includes a value exactly eight seconds old. An expired value contributes NULL at the next input row. With `output_raw=FALSE` (the default), the configured input columns determine which source timestamps participate. With TRUE, all raw data columns contribute timestamps.
 
-The columns used for alignment, timestamps, grouping and filtering must resolve to local sources when the stream runs. You can recreate the stream if the source table or database of an unused column has been dropped. Trigger rules accept `PREV` and `PREV(duration)`. `NEXT` remains available in ordinary TIME_ALIGN queries. An aligned trigger rejects `%%trows` and the combination of `PERIOD` and `PRE_FILTER`. With `PERIOD` alone, the selected sources determine whether input arrived. In the calculation query, `%%tbname` refers to the actual table when the grouping permits it. Specify TIME_ALIGN and any calculation filter in that query to apply them there.
+The columns used for alignment, timestamps, grouping and filtering must resolve to local sources when the stream runs. You can recreate the stream if the source table or database of an unused column has been dropped. Trigger rules accept `PREV` and `PREV(duration)`; `NEXT` and `LINEAR` are not supported in stream `TIME_ALIGN`. Ordinary `TIME_ALIGN` queries still support `NEXT`, as well as `LINEAR` and `LINEAR(duration)`. An aligned trigger rejects `%%trows` and the combination of `PERIOD` and `PRE_FILTER`. With `PERIOD` alone, the selected sources determine whether input arrived. In the calculation query, `%%tbname` refers to the actual table when the grouping permits it. Specify TIME_ALIGN and any calculation filter in that query to apply them there.
 
 ### Trigger Methods in Stream Processing
 
@@ -139,7 +141,7 @@ Applicable scenarios: Situations requiring scheduled computation driven continuo
 ##### Sliding Trigger
 
 ```sql
-SLIDING(sliding_val[, offset_time])
+SLIDING(sliding_val[, offset_time][, col1[, ...]])
 ```
 
 A sliding trigger drives execution based on a fixed interval of event time for data written to the trigger table. It is not considered a window trigger. A trigger table must be specified. The trigger times and time offset rules are the same as for scheduled triggers, with the only difference being that the system time is replaced by event time.
@@ -148,6 +150,7 @@ Parameter definitions are as follows:
 
 - sliding_val: Required. The sliding duration based on event time.
 - offset_time: Optional. Shifts the sliding trigger time later from the alignment point. `AUTO` and negative values are not supported, and the offset must be strictly less than `sliding_val`. The rules match offsets of `INTERVAL` in query statements: when months are compared with days or other units, a month is estimated as 28 days.
+- `col1[, ...]`: Optional data columns of a virtual trigger table. Specify the column names after the duration and optional offset to [select the trigger data source by column](#select-trigger-data-source-by-column).
 
 Usage Notes:
 
@@ -160,7 +163,7 @@ Applicable scenarios: Situations where calculations need to be driven continuous
 ##### Time Window Trigger
 
 ```sql
-INTERVAL(interval_val[, interval_offset]) [SLIDING(sliding_val)]
+INTERVAL(interval_val[, interval_offset][, col1[, ...]]) [SLIDING(sliding_val)]
 ```
 
 A time window trigger refers to triggering based on incoming data written to the trigger table, using event time and a fixed window size that slides over time. The INTERVAL window must be specified. This is a type of window trigger, and a trigger table must be specified.
@@ -169,6 +172,7 @@ The starting point for a time window trigger is the beginning of the window. By 
 
 - interval_val: Required. The duration of the interval window.
 - interval_offset: Optional. Shifts the window start later from the alignment point. `AUTO` and negative values are not supported, and the offset must be strictly less than `interval_val`. The rules match offsets of `INTERVAL` in query statements: when months are compared with days or other units, a month is estimated as 28 days.
+- `col1[, ...]`: Optional data columns of a virtual trigger table. Specify the column names after the duration and optional offset of `INTERVAL` to [select the trigger data source by column](#select-trigger-data-source-by-column).
 - sliding_val: Optional. The sliding step based on event time. If omitted, the step equals the window width and adjacent windows do not overlap.
 
 Usage Notes:
@@ -180,6 +184,60 @@ Usage Notes:
 - When you write `INTERVAL(...) SLIDING(...)`, `SLIDING` can only take the sliding step. To shift the window start, put the offset in `INTERVAL`: `INTERVAL(interval_val, interval_offset) SLIDING(sliding_val)`.
 
 Applicable Scenarios: Suitable for event-time-based scheduled window calculations, such as generating hourly statistics for that hour, or calculating data within the last 5-minute window every hour.
+
+#### Select Trigger Data Source by Column
+
+Starting from `v3.4.5.0`, when you create a stream, you can specify one or more virtual table data columns in `INTERVAL` or standalone `SLIDING`, for example `INTERVAL(1h, 10m, current, voltage) SLIDING(5m)` or `SLIDING(5m, current)`. If you omit the column list, the existing trigger rules apply.
+
+- The trigger table must be a virtual supertable and must use `PARTITION BY tbname`. Column names must be ordinary data columns of the table; the primary timestamp column, tags, and expressions are not supported. Nested windows and external data sources do not support this column parameter.
+- Each virtual child table determines its driving tables from the references of the selected columns. When multiple columns reference the same entity table, writes to that table participate in trigger evaluation only once. If a write updates only other columns of a driving table, or writes `NULL` to the selected columns, that write still participates in trigger evaluation.
+- When data is written only to a non-driving table, the event time of that group does not advance, and no out-of-order recalculation is initiated for that write. The input time range of automatic history backfill is determined by the driving tables. Manual recalculation and `DELETE_RECALC` follow their own rules.
+- The column list only selects the trigger data source. The calculation query can still read the back-reference result columns in the virtual child table through `FROM %%tbname`.
+
+For example, the raw meter table `meter_raw` stores current, and the result child table `out_meter_v` of the stream stores the hourly average current. First create the result child table, then create the virtual child table that references these two entity tables.
+
+```sql
+CREATE DATABASE power;
+USE power;
+
+CREATE TABLE meter_raw (ts TIMESTAMP, current FLOAT);
+CREATE STABLE hourly_current (ts TIMESTAMP, avg_current DOUBLE)
+  TAGS (tag_tbname VARCHAR(270));
+CREATE TABLE out_meter_v
+  USING hourly_current
+  TAGS ('meter_v');
+
+CREATE STABLE meters_v (
+  ts                 TIMESTAMP,
+  current            FLOAT,
+  hourly_avg_current DOUBLE
+) TAGS (
+  device INT
+)
+  VIRTUAL 1;
+CREATE VTABLE meter_v (
+  current FROM power.meter_raw.current,
+  hourly_avg_current FROM power.out_meter_v.avg_current
+)
+  USING meters_v
+  TAGS (1);
+
+CREATE STREAM meter_hourly
+  INTERVAL(1h, current) SLIDING(1h)
+  FROM meters_v
+  PARTITION BY tbname
+  STREAM_OPTIONS(IGNORE_NODATA_TRIGGER)
+  INTO hourly_current
+    OUTPUT_SUBTABLE(CONCAT('out_', tbname))
+  AS
+    SELECT
+      _twend + 0s AS ts,
+      AVG(current) AS avg_current
+    FROM %%tbname
+    WHERE ts >= _twstart AND ts < _twend;
+```
+
+Writes to `meter_raw` advance the windows of the `meter_v` group. Results written by the stream to `out_meter_v` can be read from `meter_v.hourly_avg_current`. Because the result table and the driving table are separate, writing back results does not trigger that group again.
 
 ##### Session Window Trigger
 
@@ -647,7 +705,8 @@ Details are as follows:
 
 A computation task is the calculation executed by the stream after an event is triggered. It can be a common query statement (table functions `TABLE(...)` are not supported), and can operate on the trigger table or on other databases and tables. Computation tasks are highly flexible and should be carefully designed before creating the stream. Notes:
 
-- The first column in the query output will serve as the primary key column of the output table: The first column in the query output must be a valid primary key value (TIMESTAMP). If the column type does not match, an error will occur when creating the stream. If a NULL value appears during execution, the corresponding computation result will be discarded.
+- **Primary timestamp**. The first result column must be a `TIMESTAMP` with the same precision as the output database. A mismatch prevents stream creation for both automatically created and existing output tables. Rows with a `NULL` first column are discarded at runtime. For example, if an event-time window on a microsecond trigger table outputs `_twstart` first, the output database must also use microsecond precision.
+- **Other timestamp columns** retain the integer values from the calculation. Reads use the output database precision, so a unit mismatch changes the instant represented. To preserve the instant, use timestamp expressions that match the output database precision. See [Insert from a Query](../05-tdengine-sql/03-data-write/01-insert.md#insert-from-a-query).
 - Each trigger group’s computation results are written into the same output table (subtable or regular table) for that group: If the query also contains a GROUP BY clause, records with the same primary key in the grouped results will overwrite each other. If grouping is required, it is recommended to define a composite primary key for the output table.
 - **Table functions are not supported in computation tasks**: A `TABLE(...)` table function cannot be used in the `FROM` clause of a computation task.
 
@@ -663,7 +722,9 @@ Adding `WHERE 1 = 0` to this computation query gives zero rows. A condition that
 
 #### Placeholders
 
-When performing calculations, you may need to use contextual information from the trigger event. In SQL statements, these are represented as placeholders, which are replaced with constant values at execution time for each calculation. Placeholders include:
+When performing calculations, you may need to use contextual information from the trigger event. In SQL statements, these are represented as placeholders, which are replaced with constant values at execution time for each calculation.
+
+Event-time placeholders such as `_twstart`, `_twend`, and `_tcurrent_ts`, as well as the duration `_twduration`, use the precision of the trigger table. A virtual trigger table uses the precision of its own database. Referencing tables with other precisions in the calculation query does not change these units.
 
 | Trigger Type      | Placeholder      | Description                                                  |
 | ----------------- | ---------------- | ------------------------------------------------------------ |
@@ -721,6 +782,7 @@ Control options are used to manage trigger and computation behavior. Multiple op
 - DELETE_OUTPUT_TABLE ensures that when a subtable in the trigger table is deleted, its corresponding output subtable is also deleted. It applies only to streams grouped by subtable and does not apply to `PARTITION BY` tag grouping or `ROLLUP BY` rollup tag grouping. Default: If not specified, deleting a subtable does not delete its output subtable.
 - FILL_HISTORY[(start_time)] triggers historical data computation starting from start_time (event time). Default: If not specified, computation starts from the earliest record. If neither FILL_HISTORY nor FILL_HISTORY_FIRST is specified, historical computation is disabled. Cannot be used together with FILL_HISTORY_FIRST. Not supported in PERIOD (scheduled trigger) mode.
 - FILL_HISTORY_FIRST[(start_time)] triggers historical data computation with priority, starting from start_time (event time). Default: If not specified, computation starts from the earliest record. Suitable when historical data must be processed strictly in time order, and real-time computation should not begin until historical processing is complete. With effective state-window `START`/`END` thresholds, the entire task's historical state handoff must finish before real-time notifications begin, even when using FILL_HISTORY. Cannot be used together with FILL_HISTORY. Not supported in PERIOD (scheduled trigger) mode.
+  For single-level `INTERVAL` and `SLIDING` triggers, both backfill options use the last source timestamp in each group at startup, including rows rejected by `PRE_FILTER`. Backfill closes only windows that are due by that timestamp. Windows still open at the cutoff send no historical open notification. Explicit open calculations still run. When live data advances far enough to close a window that spans the cutoff, the calculation covers the entire window and excludes trigger rows before the specified backfill start.
   At the end of either backfill mode, an eligible non-nested EVENT window still open at the last historical sample closes at that sample. With `FILL_HISTORY`, if the first real-time close triggers recalculation of that window, its end can move. An output table keyed by `_twstart` can update the same row. Using `_twend` as the primary timestamp can produce a second row.
 - CALC_NOTIFY_ONLY sends computation results as notifications only, without saving them to the output table. Default: If not specified, results are saved to the output table.
 - LOW_LATENCY_CALC ensures low-latency computation or notification after each trigger. Processing starts immediately. This option guarantees the timeliness of real-time stream processing, but at the cost of lower efficiency and potentially higher resource usage. It is recommended only for workloads with strict real-time requirements. By default, if not specified, computation may be deferred and performed in batches to achieve better resource efficiency.
@@ -761,13 +823,15 @@ Event notifications are optional actions executed after a stream is triggered. N
 [notification_definition]
 
 notification_definition:
-  NOTIFY(url [, ...]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])]
+  NOTIFY([url [, ...]]) [ON (event_types)] [WHERE condition] [NOTIFY_OPTIONS(notify_option[|notify_option])] [NOTIFY_PERSIST('db_name')]
 
 event_types:
   event_type [|event_type]
 
 event_type: {WINDOW_OPEN | WINDOW_CLOSE | IDLE | RESUME}
 ```
+
+An empty URL list (`NOTIFY()`) requires `NOTIFY_PERSIST('db_name')`.
 
 Details:
 
@@ -782,6 +846,7 @@ Details:
 - [NOTIFY_OPTIONS(notify_option[|notify_option])]: Optional. Specifies notification behavior. The currently supported option is:
   - NOTIFY_HISTORY: Send notifications during historical computation. Default: not sent. A recalculated event window can send another `WINDOW_CLOSE` with the same `triggerId` and a revised `windowEnd`. Consumers tracking the final bounds should update the stored end for that ID.
   - `ON_FAILURE_PAUSE` is not currently supported; see [Rules and Limitations](./02-instructions.md#rules-and-limitations).
+- [NOTIFY_PERSIST('db_name')]: Optional. Persists notifications that match the condition to the fixed notification table in database `db_name`, so notifications can be queried later. `db_name` is mandatory and must be an existing database. Persisted timestamps use the target database's own `ms`, `us`, or `ns` precision. When persistence is enabled, an empty URL list is allowed (persist-only, no WebSocket connection). Without persistence, existing notification behavior is unchanged. See [Notification Persistence](#notification-persistence) for details.
 
 Notification URLs support both `ws://` and `wss://`. For `wss://`, the server certificate must be valid, trusted, and match the hostname in the URL. When connecting by IP address, the certificate must include that IP address in its Subject Alternative Name (SAN). Certificate validation does not affect plain `ws://` connections.
 
@@ -1019,9 +1084,25 @@ These fields apply only when eventType is IDLE or RESUME.
 
 The IDLE and RESUME events of the same idle cycle for a group share the same `triggerId`, allowing external systems to correlate the two events.
 
+#### Notification Persistence
+
+`NOTIFY_PERSIST('db_name')` persists event notifications to the notification database so they can be queried with SQL later, without requiring the receiver to be online.
+
+- The target database `db_name` must exist when the stream is created. Creating a stream does not create or alter the database. Persisted timestamps use the target database's own `ms`, `us`, or `ns` precision. If the database does not exist or the stream creator lacks `USE` permission on it, stream creation fails.
+- Persist-only: `NOTIFY()` with an empty URL list combined with `NOTIFY_PERSIST` only persists notifications and does not establish a WebSocket connection. `NOTIFY('')` (an empty-string URL) is invalid and is not the persist-only syntax. Without persistence, existing notification behavior is unchanged.
+- Each stream maps to one fixed-name child table in the notification database; the super table is always `stream_notifications`. You cannot customize the table name or alter the schema at runtime.
+- The notification table schema is fixed: columns are `ts` (`TIMESTAMP`), `messageId` (`VARCHAR(36)`, composite key), and `msg` (`BINARY(32768)`); tags are `stream_name` and `stream_id`. `msg` holds content equivalent to one `streams[]` element in the WebSocket payload, without repeating the outer `messageId`, `timestamp`, or `streams[]`.
+- `ts` is the node wall-clock captured just before the batch's first commit and stored using the target database's `ms`, `us`, or `ns` precision. It may repeat, move backward, or arrive late. Multiple rows in a batch may share the same `ts`, distinguished by different `messageId` values; there is no server-side commit watermark.
+- The complete UTF-8 encoding of one row's JSON must not exceed 32768 bytes (including `streamName`, key names, escapes, quotes, array brackets, and commas); larger payloads are split on event boundaries. If a single event with its minimal envelope still exceeds the limit, that event's persisted copy is dropped with `notify event too large to persist`; other events and the existing push continue.
+- Persistence does not require a result table: notification-only streams without `AS`, streams with `AS` and `CALC_NOTIFY_ONLY` that only persist notification results, and regular streams with `INTO` are all supported.
+- A persistence failure does not pause the stream. A successful WebSocket push does not mean the notification has been persisted; an empty query right after receiving a reminder does not prove loss. For querying and backfill, see [Best Practices](./03-best-practices.md#notification-persistence).
+- Streams that use `NOTIFY_PERSIST` do not support `RELOAD STREAM` or `RELOAD STREAMS IN`. See [Reload a Stream Plan](#reload-a-stream-plan).
+
 ## Preview Stream Output Columns
 
 Prefix a complete `CREATE STREAM` statement with `DESCRIBE` to inspect the calculation query's output columns before creating the stream. The preview reads only the metadata needed to compile the definition. It checks the current user's permissions and compatibility with an existing target table. If compilation fails, it returns the same compilation error as `CREATE STREAM`. To create the stream, process data, and send any configured notifications, run `CREATE STREAM` separately.
+
+With `NOTIFY_PERSIST`, the preview validates the format of the notification database name. The server checks whether the database exists and whether the current user has `USE` permission on it when you run `CREATE STREAM`.
 
 For a `FILE(...)` source, the preview uses the column declaration, which can contain up to 4096 columns. The CSV file is opened and its rows are checked when you run `CREATE STREAM`.
 
@@ -1050,6 +1131,14 @@ The result contains one row per visible output column in `SELECT` list order. In
 | `is_timestamp` | BOOL | `true` for every `TIMESTAMP` output column, regardless of its position. |
 
 You can preview a definition using an existing stream name. Even with `IF NOT EXISTS`, the preview fully validates the submitted definition.
+
+## Expired results for bound output subtables
+
+Stream writes to an output subtable that is bound in the current Runner can skip result rows older than the output database's `KEEP` boundary while retaining valid rows in the same submission. A submission containing only expired rows can complete without writing data. The first data batch is also eligible after `NODELAY_CREATE_SUBTABLE` creates and binds the subtable. Rows exactly at the boundary are retained. Server logs record the skipped and retained row counts, table UID, and cutoff.
+
+This behavior is limited to output vgroups with one replica and no learners, matching trigger-window, result-column, and database timestamp precision, row-format data, and full-column writes after the stream creates its output supertable. Filtering requires a verified child UID, parent supertable, and current schema version, with no pending metadata transactions in the vgroup. Explicit column mappings to existing output tables, normal output tables, initial automatic creation, the first binding after a Runner restart, conditional result admission, and tables with a hidden receive-time column retain their existing write behavior. Expired rows can still fail an entire submission in those cases.
+
+Filtering does not trim history, automatic recalculation, or manual recalculation scans. It does not suppress schema errors, malformed rows, duplicate keys, or timestamps above the supported maximum. It uses the output vgroup's applied configuration at admission; errors caused by subsequent clock advancement, configuration changes, or concurrent DDL still follow the existing write path. Mixed-version deployment is not supported; upgrade the participating nodes together before using this behavior.
 
 ## Delete a Stream
 
@@ -1125,6 +1214,64 @@ Notes:
 - If IF EXISTS is not specified and the stream does not exist, an error is returned; if the stream exists, the stream processing is stopped.
 - If IF EXISTS is specified and the stream does not exist, the operation returns success; if the stream exists, the stream processing is stopped.
 - The stop operation is persistent. The stream will not resume until the user explicitly restarts it.
+
+## Reload a Stream Plan
+
+```sql
+RELOAD STREAM db_name.stream_name;
+RELOAD STREAMS IN db_name;
+```
+
+Upgrading the server or stopping and restarting a stream leaves the existing plan in place. Use `RELOAD` to recompile the original stream SQL with the current optimizer. Both commands require the name of the database that owns the stream. You need permission to create streams in that database and the source and destination privileges required by the original definition.
+
+Reload preserves the stream ID, output table, subtable names, watermarks, and checkpoint progress. It skips completed `FILL_HISTORY` work. The new plan may produce different results. If historical processing is incomplete or its progress cannot be verified, let the original stream finish processing historical data and save a usable checkpoint before retrying.
+
+Before reloading, upgrade the client, all mnodes, and the primary and paired snodes that can run the stream's trigger. During a rolling upgrade, also wait until every mnode is upgraded before running `DROP SNODE` on a node that hosts streams. If a running stream's old trigger is outside its configured snode pair, reload copies the handoff checkpoint to both nodes and verifies its contents before stopping the old trigger. If the transfer or verification fails, the old stream keeps running. A later reload ignores provisional copies left by that attempt. The trigger can resume only if its checkpoint is at least as recent as the one accepted by `RELOAD` and contains recoverable progress. Streams with a `PERIOD` trigger cannot be reloaded because the trigger resumes on its wall-clock schedule without loading a checkpoint. Streams that use `NOTIFY_PERSIST` also cannot be reloaded. A single-stream reload returns `NOTIFY_PERSIST streams cannot be reloaded` and keeps the old plan. A database-wide reload still accepts the batch, and the mnode log records that stream as failed.
+
+For streams triggered by an external table, reload checks the source name, type, host and port, the remote database, schema and table, and the timestamp column before reusing the checkpoint. For InfluxDB sources, reload also checks the configured InfluxDB version (1.8 or 3) and any explicit 1.8 retention policy. When the source uses the remote default retention policy, reload cannot detect a change to that default.
+
+The precision of the first result column must match the output database precision. If they differ, recompilation fails and the stream keeps its previous plan. Reload leaves historical rows unchanged. If the previous plan converted other timestamp columns, check their units before reloading to avoid mixing units in a column.
+
+Reload checks the output table name and the original column mapping. If the stream definition contains an output table UID, the current table must also have that UID. For older streams with no recorded normal table UID and streams that automatically create a normal output table after stream creation, the first successful reload records the current table's UID. Until then, a normal table dropped and recreated with the same name and column mapping can pass validation.
+
+### Run a Reload
+
+- `RELOAD STREAM demo.s1;` waits for success or an error. For a running stream, the system checks the new trigger, freezes the old trigger, and retains the old tasks. The new trigger restores the required WAL and window state from the handoff checkpoint. It cannot write results, send notifications, or publish checkpoints until the reload commits and the mnode authorizes it to take over. Subsequent heartbeats retire the old tasks. If the switch fails, the system first tries to resume the frozen trigger. If that instance is gone, it attempts to restore the old plan from the checkpoint. For a stopped stream, reload only updates the plan. Run `START STREAM demo.s1;` to resume processing.
+- `RELOAD STREAMS IN demo;` reloads streams owned by the `demo` database one at a time. The command returns success without a result set as soon as the batch is accepted. An empty database returns success immediately. If a stream fails, the batch logs the error and moves on to the next stream.
+
+### Check Progress and Results
+
+Run the following statements in a separate connection. Replace `demo` and `s1` with your database and stream names.
+
+```sql
+SHOW TRANSACTIONS;
+
+SELECT stream_id, status, message
+FROM information_schema.ins_streams
+WHERE db_name = 'demo' AND stream_name = 's1';
+```
+
+Use `db`, `stable`, and `oper` in `SHOW TRANSACTIONS` to find the transaction and record its `id`. The batch parent has the operation name `reload-streams`. A single-stream operation may appear truncated as `reload-stream-p`. The parent's `last_action_info` shows progress and the current stream. For a single stream, it shows the handoff phase, wait reason, and elapsed time. While the transaction waits, the stream's `message` column can show the reload or rollback phase and wait reason. Neither the `Running` status nor `ins_stream_tasks.start_time` confirms that the new plan is active.
+
+- `waiting for outstanding WAL Reader reply` means a WAL read request is awaiting a response. `checkpoint WAL replay in progress` means the trigger is replaying WAL records required for checkpoint recovery. Recovery does not wait for the entire real-time backlog to clear.
+- If you see transaction retry code `0x3d3`, check `last_action_info` for checkpoint versions, the probe error code (`raw`), and the latest task error (`last task error`), when available. Use the transaction ID and stream ID to find related mnode log entries.
+
+For a batch, search the mnode logs by batch transaction ID. The `reload batch accepted` entry records the database and stream count. Each `reload stream succeeded` (INFO) or `reload stream failed` (ERROR) entry includes the qualified stream name, stream ID, and position in the batch. Failures include an error code and reason. The `reload batch summary` entry reports counts of successful, failed, and skipped streams and elapsed time. Save these results before log rotation removes them.
+
+### Cancel a Reload and Handle Rollback
+
+Pressing Ctrl+C or disconnecting leaves an accepted reload running on the server. Use a connection with the required privileges to run `SHOW TRANSACTIONS`. Check the transaction phase and confirm that `killable` is `yes`. Replace `trans_id` below with the numeric ID of the target transaction. After the server accepts the request, monitor the transaction until it finishes.
+
+```sql
+KILL TRANSACTION trans_id;
+```
+
+- **Cancel an online reload for one stream.** Target the single-stream transaction before the switch commits to request rollback. If the stream belongs to a batch, the batch continues with the remaining streams.
+- **Cancel the entire batch.** Target the parent transaction to stop scheduling streams and request cancellation of the current child transaction if it can still roll back. Committed plans remain in effect. The summary counts unscheduled streams as skipped.
+
+If a single-stream error includes `old plan recovery pending` or a batch log entry includes `rollback pending`, the server is still verifying recovery of the old plan. Conflicting operations on that stream remain blocked while the batch can proceed to the next stream.
+
+**Check the phase before repeating the command.** When a single-stream transaction is in `undoAction`, `last_action_info` shows `confirm old Trigger recovery`, and `killable` is `yes`, the same command requests a safe stop with the old plan. Target that single-stream transaction only if you can leave the stream stopped. After `safe stop requested` appears, the server must still confirm that the relevant triggers have exited and verify the checkpoint. Restore access to any unreachable nodes or unreadable checkpoints. Wait until the transaction disappears and the stream is `Stopped`. Resolve the recovery error, then run `START STREAM demo.s1;` to resume from the retained checkpoint.
 
 ## External Sources in Stream Processing
 

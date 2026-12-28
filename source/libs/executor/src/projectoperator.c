@@ -62,6 +62,9 @@ typedef struct SProjectOperatorInfo {
   SSDataBlock*            pAlignPendingIn;    // downstream block waiting for a phase flush
   int8_t                  alignPhase;
   bool                    alignPhaseValid;
+  // The clone root of a row-output join carries an identity projection only to own the exchange
+  // contract; passing the join's block straight through avoids copying every output row.
+  bool                    identityPassThrough;
 } SProjectOperatorInfo;
 
 typedef struct SIndefOperatorInfo {
@@ -85,7 +88,8 @@ static int32_t      projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlo
                                                      SqlFunctionCtx* pCtx, int32_t numOfOutput, SArray* pPseudoList,
                                                      const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
                                                      SExecTaskInfo* pTaskInfo, const SArray* pInputWinIdx,
-                                                     SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo);
+                                                     SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo,
+                                                     bool deferGroupKeys, const SArray* pSkipExprIdx);
 int32_t projectApplyOperator(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock, int32_t outputSlotId,
                              int64_t* numOfRows, bool createNewColModel, const void* pExtraParams,
                              const SScalarExtraInfo* pScalarExtra);
@@ -847,6 +851,107 @@ static int32_t resetProjectOperState(SOperatorInfo* pOper) {
   return code;
 }
 
+static const SSlotDescNode* projectFindSlotDesc(const SDataBlockDescNode* pDesc, int16_t slotId) {
+  if (NULL == pDesc || NULL == pDesc->pSlots) {
+    return NULL;
+  }
+  SNode* pNode = NULL;
+  FOREACH(pNode, pDesc->pSlots) {
+    const SSlotDescNode* pSlot = (const SSlotDescNode*)pNode;
+    if (pSlot->slotId == slotId) {
+      return pSlot;
+    }
+  }
+  return NULL;
+}
+
+static bool projectSlotMatchesExpr(const SSlotDescNode* pSlot, int32_t type, int32_t bytes, int32_t precision,
+                                   int32_t scale) {
+  return NULL != pSlot && pSlot->dataType.type == type && pSlot->dataType.bytes == bytes &&
+         pSlot->dataType.precision == precision && pSlot->dataType.scale == scale;
+}
+
+/*
+ * A row-output parallel join moves its exchange contract onto the projection above it; qworker
+ * clones the [projection -> join] fragment per left shard. When the projection only renames the
+ * join's columns slot-for-slot, copying every row through two blocks (the projection result and
+ * the merged final block) is pure overhead. Hand the join's block to the consumer unchanged.
+ * Only a pure COPY-shaped contract qualifies: a TRANSFER root would expect the returned block to
+ * belong to this operator's refill field, not to the join.
+ */
+static bool projectIsIdentityPassthrough(const SProjectPhysiNode* pNode, const SExprInfo* pExprInfo,
+                                         int32_t numOfCols, const SOperatorInfo* downstream,
+                                         const SExecTaskInfo* pTaskInfo) {
+  if (NULL == pNode || NULL == pExprInfo || NULL == downstream || NULL == downstream->pPhyNode ||
+      NULL == pTaskInfo) {
+    return false;
+  }
+  if (!pNode->node.paraPlan.para.enabled || PARA_EXEC_EXCHANGE != pNode->node.paraPlan.para.inputType ||
+      pNode->node.paraPlan.para.selfOutputValid) {
+    return false;
+  }
+  if (pNode->node.pConditions != NULL || pNode->node.pLimit != NULL || pNode->node.pSlimit != NULL ||
+      pNode->timeAlignProject || pNode->timeAlignOutputOrder) {
+    return false;
+  }
+  if (BLOCK_HANDOFF_COPY != pNode->node.blockHandoff || OPTR_EXEC_MODEL_STREAM == pTaskInfo->execModel) {
+    return false;
+  }
+  if (QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN == downstream->operatorType) {
+    const SHashJoinPhysiNode* pJoin = (const SHashJoinPhysiNode*)downstream->pPhyNode;
+    if (JOIN_TYPE_INNER != pJoin->joinType || JOIN_STYPE_NONE != pJoin->subType) {
+      return false;
+    }
+  }
+  const SDataBlockDescNode* pOutDesc = pNode->node.pOutputDataBlockDesc;
+  const SPhysiNode*         pChildPhy = (const SPhysiNode*)downstream->pPhyNode;
+  const SDataBlockDescNode* pInDesc = pChildPhy->pOutputDataBlockDesc;
+  if (NULL == pOutDesc || NULL == pInDesc || NULL == pOutDesc->pSlots || NULL == pInDesc->pSlots) {
+    return false;
+  }
+  int32_t outSlots = LIST_LENGTH(pOutDesc->pSlots);
+  int32_t inSlots = LIST_LENGTH(pInDesc->pSlots);
+  if (outSlots != inSlots || numOfCols != outSlots) {
+    return false;
+  }
+
+  for (int32_t k = 0; k < numOfCols; ++k) {
+    const SExprInfo* pExpr = &pExprInfo[k];
+    if (NULL == pExpr->pExpr || QUERY_NODE_COLUMN != pExpr->pExpr->nodeType || 1 != pExpr->base.numOfParams ||
+        NULL == pExpr->base.pParam || FUNC_PARAM_TYPE_COLUMN != pExpr->base.pParam[0].type ||
+        NULL == pExpr->base.pParam[0].pCol) {
+      return false;
+    }
+    const SColumn*    pSrc = pExpr->base.pParam[0].pCol;
+    const SResSchema* pDst = &pExpr->base.resSchema;
+    if (pSrc->slotId != pDst->slotId || pSrc->type != pDst->type || pSrc->bytes != pDst->bytes ||
+        pSrc->precision != pDst->precision || pSrc->scale != pDst->scale) {
+      return false;
+    }
+    if (!projectSlotMatchesExpr(projectFindSlotDesc(pOutDesc, pDst->slotId), pDst->type, pDst->bytes,
+                                pDst->precision, pDst->scale) ||
+        !projectSlotMatchesExpr(projectFindSlotDesc(pInDesc, pSrc->slotId), pSrc->type, pSrc->bytes,
+                                pSrc->precision, pSrc->scale)) {
+      return false;
+    }
+  }
+  // Every output slot must be covered exactly once (no duplicate expression targets).
+  SNode* pSlotNode = NULL;
+  FOREACH(pSlotNode, pOutDesc->pSlots) {
+    const SSlotDescNode* pSlot = (const SSlotDescNode*)pSlotNode;
+    int32_t              matches = 0;
+    for (int32_t k = 0; k < numOfCols; ++k) {
+      if (pExprInfo[k].base.resSchema.slotId == pSlot->slotId) {
+        matches += 1;
+      }
+    }
+    if (1 != matches) {
+      return false;
+    }
+  }
+  return true;
+}
+
 int32_t createProjectOperatorInfo(SOperatorInfo* downstream, SProjectPhysiNode* pProjPhyNode, SExecTaskInfo* pTaskInfo,
                                   SOperatorInfo** pOptrInfo) {
   QRY_PARAM_CHECK(pOptrInfo);
@@ -922,6 +1027,8 @@ int32_t createProjectOperatorInfo(SOperatorInfo* downstream, SProjectPhysiNode* 
   initBasicInfo(&pInfo->binfo, pResBlock);
   code = setFunctionResultOutput(pOperator, &pInfo->binfo, &pInfo->aggSup, MAIN_SCAN, numOfCols);
   TSDB_CHECK_CODE(code, lino, _error);
+  pInfo->identityPassThrough =
+      projectIsIdentityPassthrough(pProjPhyNode, pExprInfo, numOfCols, downstream, pTaskInfo);
 
   code = filterInitFromNode((SNode*)pProjPhyNode->node.pConditions, &pOperator->exprSupp.pFilterInfo, 0,
                             pTaskInfo->pStreamRuntimeInfo);
@@ -936,6 +1043,11 @@ int32_t createProjectOperatorInfo(SOperatorInfo* downstream, SProjectPhysiNode* 
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorStreamStateFn(pOperator, streamOperatorReleaseState, streamOperatorReloadState);
   setOperatorResetStateFn(pOperator, resetProjectOperState);
+  // Two blocks can be returned: binfo.pRes for the ordinary path and pFinalRes when the operator
+  // merges several downstream blocks into one output. Registering both is safe because a handoff
+  // can only ever own one of them at a time; the other is left untouched.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
+  optrRegisterResField(pOperator, &pInfo->pFinalRes);
 
   if (NULL != downstream) {
     code = appendDownstream(pOperator, &downstream, 1);
@@ -1032,7 +1144,8 @@ static int32_t doIngroupLimitOffset(SLimitInfo* pLimitInfo, uint64_t groupId, SS
 static bool projectExprIsFillFunc(const SExprInfo* pExpr) {
   if (pExpr == NULL || pExpr->pExpr == NULL || QUERY_NODE_FUNCTION != pExpr->pExpr->nodeType) return false;
   const char* name = pExpr->pExpr->_function.functionName;
-  return strcmp(name, "fill_forward") == 0 || strcmp(name, "fill_next") == 0;
+  return strcmp(name, "fill_forward") == 0 || strcmp(name, "fill_next") == 0 ||
+         strcmp(name, "fill_linear") == 0;
 }
 
 // TIME_ALIGN projection host: all non-fill projections are pass-through
@@ -1115,18 +1228,27 @@ static int32_t createProjectAlignHost(SProjectOperatorInfo* pInfo, SExprInfo* pE
     pCol->type.bytes = pExpr->base.resSchema.bytes;
     pCol->type.precision = pExpr->base.resSchema.precision;
     pCol->type.scale = pExpr->base.resSchema.scale;
-    pCol->method = (strcmp(pExpr->pExpr->_function.functionName, "fill_next") == 0) ? ALIGN_METHOD_NEXT
-                                                                                   : ALIGN_METHOD_PREV;
+    const char* funcName = pExpr->pExpr->_function.functionName;
+    bool        isLinear = strcmp(funcName, "fill_linear") == 0;
+    if (isLinear) {
+      pCol->method = ALIGN_METHOD_LINEAR;
+    } else if (strcmp(funcName, "fill_next") == 0) {
+      pCol->method = ALIGN_METHOD_NEXT;
+    } else {
+      pCol->method = ALIGN_METHOD_PREV;
+    }
     tstrncpy(pCol->name, pExpr->base.resSchema.name, TSDB_COL_NAME_LEN);
 
-    // Optional time-range parameter: the planner appended
-    // (ts, spanValue, spanUnit, tzName, mono) to the fill expression.
+    // Time-range parameter: the planner appended
+    // (ts, spanValue, spanUnit, tzName, mono) to the fill expression.  LINEAR
+    // always carries it (spanUnit 0 = no duration limit); for PREV/NEXT it is
+    // present only with a duration.
     if (pExpr->base.numOfParams == 6 && pExpr->base.pParam[1].type == FUNC_PARAM_TYPE_COLUMN &&
         pExpr->base.pParam[1].pCol != NULL && pExpr->base.pParam[2].type == FUNC_PARAM_TYPE_VALUE &&
         pExpr->base.pParam[3].type == FUNC_PARAM_TYPE_VALUE) {
-      pCol->hasSpan = true;
       pCol->spanValue = pExpr->base.pParam[2].param.i;
       pCol->spanUnit = (int8_t)pExpr->base.pParam[3].param.i;
+      pCol->hasSpan = isLinear ? (pCol->spanUnit != 0) : true;
 
       if (!spanFound) {
         spanFound = true;
@@ -1344,6 +1466,36 @@ int32_t doProjectOperation(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
   if (pProjectInfo->alignMode) {
     return doAlignProjectOperation(pOperator, pResBlock);
   }
+  if (pProjectInfo->identityPassThrough) {
+    *pResBlock = NULL;
+    detachOperatorRoutingParam(pOperator);
+    if (pOperator->numOfDownstream > 0 && pOperator->pDownstreamGetParams != NULL &&
+        pOperator->pDownstreamGetParams[0] != NULL) {
+      pOperator->pDownstreamGetParams[0]->reUse = true;
+    }
+    if (pOperator->status == OP_EXEC_DONE) {
+      return TSDB_CODE_SUCCESS;
+    }
+    while (true) {
+      SSDataBlock* pBlock = getNextBlockFromDownstream(pOperator, 0);
+      if (NULL == pBlock) {
+        setOperatorCompleted(pOperator);
+        return TSDB_CODE_SUCCESS;
+      }
+      if (pProjectInfo->inputIgnoreGroup) {
+        pBlock->info.id.groupId = 0;
+      }
+      if (pBlock->info.rows == 0) {
+        continue;
+      }
+      pBlock->info.dataLoad = 1;
+      if (pProjectInfo->outputIgnoreGroup) {
+        pBlock->info.id.groupId = 0;
+      }
+      *pResBlock = pBlock;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
   SOptrBasicInfo*       pInfo = &pProjectInfo->binfo;
   SExprSupp*            pSup = &pOperator->exprSupp;
   SSDataBlock*          pRes = pInfo->pRes;
@@ -1359,7 +1511,8 @@ int32_t doProjectOperation(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
   detachOperatorRoutingParam(pOperator);
   if (pOperator->numOfDownstream > 0 &&
       pOperator->pDownstreamGetParams != NULL &&
-      pOperator->pDownstreamGetParams[0] != NULL) {
+      pOperator->pDownstreamGetParams[0] != NULL &&
+      !isDetachedScanTimeRangeParam(pOperator->pDownstreamGetParams[0])) {
     pOperator->pDownstreamGetParams[0]->reUse = true;
   }
   blockDataCleanup(pFinalRes);
@@ -1535,7 +1688,7 @@ int32_t doProjectOperation(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
         code = projectApplyFunctionsWithLineage(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
                                                 pProjectInfo->pPseudoColInfo, GET_STM_RTINFO(pOperator->pTaskInfo),
                                                 false, true, pOperator->pTaskInfo, pProjectInfo->pInputWinIdx,
-                                                pProjectedWinIdx, pProjectInfo);
+                                                pProjectedWinIdx, pProjectInfo, false, NULL);
       } else {
         code = projectApplyFunctions(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
                                      pProjectInfo->pPseudoColInfo, GET_STM_RTINFO(pOperator->pTaskInfo),
@@ -1780,6 +1933,7 @@ static int32_t resetIndefinitOutputOperState(SOperatorInfo* pOper) {
     sizeof(int64_t) * 2 + POINTER_BYTES, pTaskInfo->id.str, NULL,
     &pTaskInfo->storageAPI.functionStore);
   if (code == 0){
+    checkIndefRowsFuncs(&pOper->exprSupp);
     code = setFunctionResultOutput(pOper, &pInfo->binfo, &pInfo->aggSup, MAIN_SCAN, pOper->exprSupp.numOfExprs);
   }
 
@@ -1849,6 +2003,7 @@ int32_t createIndefinitOutputOperatorInfo(SOperatorInfo* downstream, SPhysiNode*
                             NULL, &pTaskInfo->storageAPI.functionStore);
   TSDB_CHECK_CODE(code, lino, _error);
 
+  checkIndefRowsFuncs(pSup);
   code = setFunctionResultOutput(pOperator, &pInfo->binfo, &pInfo->aggSup, MAIN_SCAN, numOfExpr);
   TSDB_CHECK_CODE(code, lino, _error);
 
@@ -1867,6 +2022,9 @@ int32_t createIndefinitOutputOperatorInfo(SOperatorInfo* downstream, SPhysiNode*
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
                                          
   setOperatorResetStateFn(pOperator, resetIndefinitOutputOperState);
+  // doApplyIndefinitFunction refills binfo.pRes in place (blockDataCleanup on every call), so a
+  // handed-off block needs a replacement rather than a detach.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
   code = appendDownstream(pOperator, &downstream, 1);
   if (code != TSDB_CODE_SUCCESS) {
     goto _error;
@@ -1913,9 +2071,9 @@ static void doHandleDataBlock(SOperatorInfo* pOperator, SSDataBlock* pBlock, SOp
     T_LONG_JMP(pTaskInfo->env, code);
   }
 
-  code = projectApplyFunctions(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
-                               pIndefInfo->pPseudoColInfo, GET_STM_RTINFO(pOperator->pTaskInfo),
-                               pOperator->pTaskInfo);
+  code = projectApplyFunctionsWithLineage(pSup->pExprInfo, pInfo->pRes, pBlock, pSup->pCtx, pSup->numOfExprs,
+                                          pIndefInfo->pPseudoColInfo, GET_STM_RTINFO(pTaskInfo), false, true,
+                                          pTaskInfo, NULL, NULL, NULL, pSup->hasIndefRowsFunc, NULL);
   if (code != TSDB_CODE_SUCCESS) {
     T_LONG_JMP(pTaskInfo->env, code);
   }
@@ -2346,6 +2504,31 @@ int32_t projectApplyOperator(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock
   SColumnInfoData* pResColData = taosArrayGet(pResult->pDataBlock, outputSlotId);
   TSDB_CHECK_NULL(pResColData, code, lino, _exit, terrno);
 
+  if (pSrcBlock != NULL && pExtraParams == NULL && pScalarExtra == NULL &&
+      (pResult == pSrcBlock || pResult->info.rows == 0)) {
+    int32_t needRows = pResult == pSrcBlock ? (int32_t)pSrcBlock->info.rows
+                                            : (int32_t)(pResult->info.rows + pSrcBlock->info.rows);
+    if (needRows > 0 && pResult->info.capacity < needRows) {
+      code = blockDataEnsureCapacity(pResult, needRows);
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    bool    handled = false;
+    int32_t directCode =
+        scalarCalculateDirectColumn(pExpr->pExpr->_optrRoot.pRootNode, pSrcBlock, pResColData,
+                                    (int32_t)pSrcBlock->info.rows, &handled);
+    if (directCode != TSDB_CODE_SUCCESS) {
+      code = directCode;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    if (handled) {
+      if (numOfRows) {
+        *numOfRows = pSrcBlock->info.rows;
+      }
+      taosArrayDestroy(pBlockList);
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
   SColumnInfoData idata = {.info = pResColData->info, .hasNull = true};
   SScalarParam dest = {.columnData = &idata};
   SScalarExtraInfo extra = pScalarExtra ? *pScalarExtra : gTaskScalarExtra;
@@ -2404,6 +2587,29 @@ static int32_t projectApplyFunctionWithLineage(SqlFunctionCtx* pCtx, SqlFunction
     *numOfRows = pSrcBlock->info.rows;
 
     return code;
+  }
+
+  if (fmIsScalarFunc(pfCtx->functionId) && pSrcBlock != NULL && pExtraParams == NULL && pScalarExtra == NULL &&
+      (pResult == pSrcBlock || pResult->info.rows == 0)) {
+    int32_t needRows = pResult == pSrcBlock ? (int32_t)pSrcBlock->info.rows
+                                            : (int32_t)(pResult->info.rows + pSrcBlock->info.rows);
+    if (needRows > 0 && (int32_t)pResult->info.capacity < needRows) {
+      code = blockDataEnsureCapacity(pResult, needRows);
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    bool    handled = false;
+    int32_t directCode = scalarCalculateDirectColumn((SNode*)pExpr->pExpr->_function.pFunctNode, pSrcBlock,
+                                                     pResColData, (int32_t)pSrcBlock->info.rows, &handled);
+    if (directCode != TSDB_CODE_SUCCESS) {
+      code = directCode;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+    if (handled) {
+      if (numOfRows) {
+        *numOfRows = pSrcBlock->info.rows;
+      }
+      return TSDB_CODE_SUCCESS;
+    }
   }
 
   if (fmIsScalarFunc(pfCtx->functionId) || fmIsPlaceHolderFunc(pfCtx->functionId)) {
@@ -2543,11 +2749,60 @@ int32_t projectApplyFunction(SqlFunctionCtx* pCtx, SqlFunctionCtx* pfCtx, SExprI
                                          doSelectFunc, NULL, NULL);
 }
 
+static bool isIndefGroupKey(const SExprInfo* pExpr) {
+  if (pExpr->pExpr->nodeType != QUERY_NODE_FUNCTION) {
+    return false;
+  }
+  EFunctionType type = pExpr->pExpr->_function.functionType;
+  return type == FUNCTION_TYPE_GROUP_KEY || type == FUNCTION_TYPE_GROUP_CONST_VALUE;
+}
+
+// Each input block of the indefinite-row operator belongs to one group.
+// Repeat its keys for the rows actually emitted, including across block appends.
+static int32_t fillIndefGroupKeys(SExprInfo* pExprs, int32_t numOfExprs, SSDataBlock* pSrc, SSDataBlock* pDst,
+                                  int32_t rows) {
+  for (int32_t i = 0; i < numOfExprs; ++i) {
+    SExprInfo* pExpr = &pExprs[i];
+    if (!isIndefGroupKey(pExpr)) {
+      continue;
+    }
+    SColumnInfoData* pKey = taosArrayGet(pSrc->pDataBlock, pExpr->base.pParam[0].pCol->slotId);
+    SColumnInfoData* pOutput = taosArrayGet(pDst->pDataBlock, pExpr->base.resSchema.slotId);
+    if (pKey == NULL || pOutput == NULL || pSrc->info.rows == 0) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    if (colDataIsNull_s(pKey, 0)) {
+      colDataSetNItemsNull(pOutput, pDst->info.rows, rows);
+    } else {
+      int32_t code = colDataSetNItems(pOutput, pDst->info.rows, colDataGetData(pKey, 0), rows, 1, false);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool projectExprIndexInList(const SArray* pExprIdx, int32_t idx) {
+  if (NULL == pExprIdx) {
+    return false;
+  }
+  int32_t num = (int32_t)taosArrayGetSize(pExprIdx);
+  for (int32_t i = 0; i < num; ++i) {
+    int32_t* pItem = taosArrayGet(pExprIdx, i);
+    if (NULL != pItem && *pItem == idx) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock,
                                                 SqlFunctionCtx* pCtx, int32_t numOfOutput, SArray* pPseudoList,
                                                 const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
                                                 SExecTaskInfo* pTaskInfo, const SArray* pInputWinIdx,
-                                                SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo) {
+                                                SArray* pOutputWinIdx, SProjectOperatorInfo* pProjectInfo,
+                                                bool deferGroupKeys, const SArray* pSkipExprIdx) {
   int32_t lino = 0;
   int32_t code = TSDB_CODE_SUCCESS;
 
@@ -2614,8 +2869,12 @@ static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* p
   }
 
   int64_t numOfRows = 0;
+  bool hasDeferredGroupKeys = false;
 
   for (int32_t k = 0; k < numOfOutput; ++k) {
+    if (projectExprIndexInList(pSkipExprIdx, k)) {
+      continue;
+    }
     int32_t         outputSlotId = pExpr[k].base.resSchema.slotId;
     SqlFunctionCtx* pfCtx = &pCtx[k];
     switch (pExpr[k].pExpr->nodeType) {
@@ -2636,6 +2895,10 @@ static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* p
         break;
       } 
       case QUERY_NODE_FUNCTION: {
+        if (deferGroupKeys && isIndefGroupKey(&pExpr[k])) {
+          hasDeferredGroupKeys = true;
+          break;
+        }
         SNode* pFunction = (SNode*)pExpr[k].pExpr->_function.pFunctNode;
         const SScalarExtraInfo* pScalarExtra =
             NULL != pCorrelation && nodesExprHasCorrelation(pFunction) ? &scalarExtra : NULL;
@@ -2753,6 +3016,10 @@ static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* p
   }
 
   if (!createNewColModel) {
+    if (numOfRows == 0 && NULL != pSkipExprIdx && taosArrayGetSize(pSkipExprIdx) > 0 && NULL != pSrcBlock) {
+      // Every projection expression was deferred; the input rows are still emitted.
+      numOfRows = pSrcBlock->info.rows;
+    }
     if (numOfRows > INT32_MAX - pResult->info.rows) {
       code = TSDB_CODE_OUT_OF_RANGE;
       qError("project output rows overflow, currentRows:%" PRId64 ", appendRows:%" PRId64,
@@ -2760,6 +3027,9 @@ static int32_t projectApplyFunctionsWithLineage(SExprInfo* pExpr, SSDataBlock* p
       goto _exit;
     }
 
+    if (hasDeferredGroupKeys && numOfRows > 0) {
+      TAOS_CHECK_EXIT(fillIndefGroupKeys(pExpr, numOfOutput, pSrcBlock, pResult, (int32_t)numOfRows));
+    }
     pResult->info.rows += (int32_t)numOfRows;
   }
 
@@ -2786,16 +3056,17 @@ _exit:
 int32_t projectApplyFunctionsWithSelect(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock,
                                         SqlFunctionCtx* pCtx, int32_t numOfOutput, SArray* pPseudoList,
                                         const void* pExtraParams, bool doSelectFunc, bool hasIndefRowsFunc,
-                                        SExecTaskInfo* pTaskInfo) {
+                                        SExecTaskInfo* pTaskInfo, const SArray* pSkipExprIdx) {
   return projectApplyFunctionsWithLineage(pExpr, pResult, pSrcBlock, pCtx, numOfOutput, pPseudoList, pExtraParams,
-                                          doSelectFunc, hasIndefRowsFunc, pTaskInfo, NULL, NULL, NULL);
+                                          doSelectFunc, hasIndefRowsFunc, pTaskInfo, NULL, NULL, NULL, false,
+                                          pSkipExprIdx);
 }
 
 int32_t projectApplyFunctions(SExprInfo* pExpr, SSDataBlock* pResult, SSDataBlock* pSrcBlock, SqlFunctionCtx* pCtx,
                               int32_t numOfOutput, SArray* pPseudoList, const void* pExtraParams,
                               SExecTaskInfo* pTaskInfo) {
   return projectApplyFunctionsWithSelect(pExpr, pResult, pSrcBlock, pCtx, numOfOutput, pPseudoList, pExtraParams,
-                                         false, true, pTaskInfo);
+                                         false, true, pTaskInfo, NULL);
 }
 
 int32_t projectResolveStreamJoinFilter(SOperatorInfo* pOperator, SStreamJoinFilterSpec* pSpec, bool* pEligible) {
@@ -2866,7 +3137,7 @@ int32_t projectResolveStreamJoinFilter(SOperatorInfo* pOperator, SStreamJoinFilt
   switch (pDownstream->operatorType) {
     case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
       return projectResolveStreamJoinFilter(pDownstream, pSpec, pEligible);
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
       return extWinResolveStreamJoinFilter(pDownstream, pSpec, pEligible);
     default:
       return TSDB_CODE_SUCCESS;

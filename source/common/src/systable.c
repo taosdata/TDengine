@@ -241,6 +241,7 @@ static const SSysDbTableSchema streamRecalculateSchema[] = {
     {.name = "status", .bytes = 16 + VARSTR_HEADER_SIZE, .type = TSDB_DATA_TYPE_VARCHAR, .sysInfo = false},
     {.name = "request_time", .bytes = 8, .type = TSDB_DATA_TYPE_TIMESTAMP, .sysInfo = false},
     {.name = "message", .bytes = 256 + VARSTR_HEADER_SIZE, .type = TSDB_DATA_TYPE_VARCHAR, .sysInfo = false},
+    {.name = "finish_time", .bytes = 8, .type = TSDB_DATA_TYPE_TIMESTAMP, .sysInfo = false},
 };
 
 
@@ -551,6 +552,34 @@ static const SSysDbTableSchema userCompactsSchema[] = {
     {.name = "compact_id", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
     {.name = "db_name", .bytes = SYSTABLE_SCH_DB_NAME_LEN, .type = TSDB_DATA_TYPE_VARCHAR, .sysInfo = false},
     {.name = "start_time", .bytes = 8, .type = TSDB_DATA_TYPE_TIMESTAMP, .sysInfo = false},
+};
+
+static const SSysDbTableSchema lastCacheBuildsSchema[] = {
+    {.name = "job_id", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
+    {.name = "db_name", .bytes = SYSTABLE_SCH_DB_NAME_LEN, .type = TSDB_DATA_TYPE_VARCHAR, .sysInfo = false},
+    {.name = "source", .bytes = 16 + VARSTR_HEADER_SIZE, .type = TSDB_DATA_TYPE_VARCHAR, .sysInfo = false},
+    {.name = "status", .bytes = 16 + VARSTR_HEADER_SIZE, .type = TSDB_DATA_TYPE_VARCHAR, .sysInfo = false},
+    {.name = "progress(%)", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
+    {.name = "total_tables", .bytes = 8, .type = TSDB_DATA_TYPE_BIGINT, .sysInfo = false},
+    {.name = "done_tables", .bytes = 8, .type = TSDB_DATA_TYPE_BIGINT, .sysInfo = false},
+    {.name = "bytes_written", .bytes = 8, .type = TSDB_DATA_TYPE_BIGINT, .sysInfo = false},
+    {.name = "start_time", .bytes = 8, .type = TSDB_DATA_TYPE_TIMESTAMP, .sysInfo = false},
+    {.name = "remain_time(s)", .bytes = 8, .type = TSDB_DATA_TYPE_BIGINT, .sysInfo = false},
+    {.name = "error", .bytes = 128 + VARSTR_HEADER_SIZE, .type = TSDB_DATA_TYPE_VARCHAR, .sysInfo = false},
+};
+
+static const SSysDbTableSchema lastCacheBuildDetailsSchema[] = {
+    {.name = "job_id", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
+    {.name = "vg_id", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
+    {.name = "dnode_id", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
+    {.name = "status", .bytes = 16 + VARSTR_HEADER_SIZE, .type = TSDB_DATA_TYPE_VARCHAR, .sysInfo = false},
+    {.name = "progress(%)", .bytes = 4, .type = TSDB_DATA_TYPE_INT, .sysInfo = false},
+    {.name = "total_tables", .bytes = 8, .type = TSDB_DATA_TYPE_BIGINT, .sysInfo = false},
+    {.name = "done_tables", .bytes = 8, .type = TSDB_DATA_TYPE_BIGINT, .sysInfo = false},
+    {.name = "bytes_written", .bytes = 8, .type = TSDB_DATA_TYPE_BIGINT, .sysInfo = false},
+    {.name = "start_time", .bytes = 8, .type = TSDB_DATA_TYPE_TIMESTAMP, .sysInfo = false},
+    {.name = "remain_time(s)", .bytes = 8, .type = TSDB_DATA_TYPE_BIGINT, .sysInfo = false},
+    {.name = "error", .bytes = 128 + VARSTR_HEADER_SIZE, .type = TSDB_DATA_TYPE_VARCHAR, .sysInfo = false},
 };
 
 static const SSysDbTableSchema userBackupsSchema[] = {
@@ -975,6 +1004,8 @@ static const SSysTableMeta infosMeta[] = {
     {TSDB_INS_TABLE_VIEWS, userViewsSchema, tListLen(userViewsSchema), false, PRIV_CAT_BASIC},
     {TSDB_INS_TABLE_COMPACTS, userCompactsSchema, tListLen(userCompactsSchema), false, PRIV_CAT_BASIC},
     {TSDB_INS_TABLE_COMPACT_DETAILS, userCompactsDetailSchema, tListLen(userCompactsDetailSchema), false, PRIV_CAT_BASIC},
+    {TSDB_INS_TABLE_LAST_CACHE_BUILDS, lastCacheBuildsSchema, tListLen(lastCacheBuildsSchema), false, PRIV_CAT_BASIC},
+    {TSDB_INS_TABLE_LAST_CACHE_BUILD_DETAILS, lastCacheBuildDetailsSchema, tListLen(lastCacheBuildDetailsSchema), false, PRIV_CAT_BASIC},
     {TSDB_INS_TABLE_BACKUPS, userBackupsSchema, tListLen(userBackupsSchema), false, PRIV_CAT_BASIC},
     {TSDB_INS_TABLE_SSMIGRATES, userSsMigratesSchema, tListLen(userSsMigratesSchema), false, PRIV_CAT_BASIC},
     {TSDB_INS_TABLE_GRANTS_FULL, userGrantsFullSchema, tListLen(userGrantsFullSchema), true, PRIV_CAT_PRIVILEGED},
@@ -1194,8 +1225,7 @@ int32_t tValidateSRetrieveTableReq(const SRetrieveTableReq* pReq) {
   const bool isXnode = isTasks || isJobs || strcasecmp(pReq->tb, TSDB_INS_TABLE_XNODES) == 0 ||
                        strcasecmp(pReq->tb, TSDB_INS_TABLE_XNODE_AGENTS) == 0;
 
-  if (pReq->xnodeDsnOutputMode != XNODE_DSN_OUTPUT_DEFAULT &&
-      pReq->xnodeDsnOutputMode != XNODE_DSN_OUTPUT_ENCRYPTED) {
+  if (pReq->xnodeDsnOutputMode & ~(XNODE_DSN_OUTPUT_ENCRYPTED | XNODE_SHOW_CONTROL_VIEW)) {
     return TSDB_CODE_INVALID_MSG;
   }
   if (pReq->xnodeRetrieveFilterType != XNODE_RETRIEVE_FILTER_NONE &&
@@ -1218,7 +1248,8 @@ int32_t tValidateSRetrieveTableReq(const SRetrieveTableReq* pReq) {
                ? TSDB_CODE_SUCCESS
                : TSDB_CODE_INVALID_MSG;
   }
-  if (pReq->xnodeDsnOutputMode == XNODE_DSN_OUTPUT_ENCRYPTED && !isTasks && !isJobs) {
+  if (!isTasks && !isJobs && pReq->xnodeDsnOutputMode != XNODE_DSN_OUTPUT_DEFAULT &&
+      (pReq->xnodeDsnOutputMode != XNODE_SHOW_CONTROL_VIEW || strcasecmp(pReq->tb, TSDB_INS_TABLE_XNODES) != 0)) {
     return TSDB_CODE_INVALID_MSG;
   }
   if (isTasks && pReq->xnodeRetrieveFilterType != XNODE_RETRIEVE_FILTER_NONE &&
@@ -1233,4 +1264,38 @@ int32_t tValidateSRetrieveTableReq(const SRetrieveTableReq* pReq) {
     return TSDB_CODE_INVALID_MSG;
   }
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t getXnodeControlColumns(const char* tbName, const SSchema** columns) {
+  static const SSchema nodes[] = {
+      {.name = "is_draining", .type = TSDB_DATA_TYPE_BOOL, .bytes = 1, .colId = tListLen(xnodesSchema) + 1},
+  };
+  static const SSchema tasks[] = {
+      {.name = "execution_version", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTasksSchema) + 1},
+      {.name = "plan_size", .type = TSDB_DATA_TYPE_INT, .bytes = 4, .colId = tListLen(xnodeTasksSchema) + 2},
+      {.name = "view_revision", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTasksSchema) + 3},
+      {.name = "view_term", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTasksSchema) + 4},
+      {.name = "xnode_instance_id", .type = TSDB_DATA_TYPE_VARCHAR,
+       .bytes = TSDB_XNODE_INSTANCE_TEXT_LEN + VARSTR_HEADER_SIZE, .colId = tListLen(xnodeTasksSchema) + 5},
+  };
+  static const SSchema jobs[] = {
+      {.name = "execution_version", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTaskJobSchema) + 1},
+      {.name = "view_term", .type = TSDB_DATA_TYPE_BIGINT, .bytes = 8, .colId = tListLen(xnodeTaskJobSchema) + 2},
+      {.name = "xnode_instance_id", .type = TSDB_DATA_TYPE_VARCHAR,
+       .bytes = TSDB_XNODE_INSTANCE_TEXT_LEN + VARSTR_HEADER_SIZE, .colId = tListLen(xnodeTaskJobSchema) + 3},
+  };
+  if (strcmp(tbName, TSDB_INS_TABLE_XNODES) == 0) {
+    *columns = nodes;
+    return tListLen(nodes);
+  }
+  if (strcmp(tbName, TSDB_INS_TABLE_XNODE_TASKS) == 0) {
+    *columns = tasks;
+    return tListLen(tasks);
+  }
+  if (strcmp(tbName, TSDB_INS_TABLE_XNODE_JOBS) == 0) {
+    *columns = jobs;
+    return tListLen(jobs);
+  }
+  *columns = NULL;
+  return 0;
 }

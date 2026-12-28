@@ -3254,6 +3254,7 @@ static void releaseStreamReaderCalcInfo(void* p) {
   pInfo->pTaskInfo = NULL;
   nodesDestroyNode((SNode*)pInfo->tsConditions);
   filterFreeInfo(pInfo->pFilterInfo);
+  taosArrayDestroy(pInfo->fetchResults);
 
   stReaderClearDimensionBatch(pInfo);
   tDestroyStRtFuncInfo(&pInfo->rtInfo.funcInfo);
@@ -3484,7 +3485,7 @@ static SStreamTriggerReaderInfo* createStreamReaderInfoShared(void* pTask, const
   info->groupIdMap = qStreamCreateGroupValueMap(HASH_ENTRY_LOCK);
   STREAM_CHECK_NULL_GOTO(info->groupIdMap, terrno);
   info->streamTaskMap =
-      taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+      taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_ENTRY_LOCK);
   STREAM_CHECK_NULL_GOTO(info->streamTaskMap, terrno);
   taosHashSetFreeFp(info->streamTaskMap, releaseStreamTask);
   info->pTableMetaCacheTrigger =
@@ -3649,7 +3650,7 @@ static SStreamTriggerReaderInfo* createStreamReaderInfo(void* pTask, const SStre
   STREAM_CHECK_NULL_GOTO(sStreamReaderInfo->groupIdMap, terrno);
 
   sStreamReaderInfo->streamTaskMap =
-      taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+      taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_ENTRY_LOCK);
   STREAM_CHECK_NULL_GOTO(sStreamReaderInfo->streamTaskMap, terrno);
   taosHashSetFreeFp(sStreamReaderInfo->streamTaskMap, releaseStreamTask);
 
@@ -4839,6 +4840,7 @@ int32_t streamBuildFetchRsp(SArray* pResList, bool hasNext, void** data, size_t*
     SSDataBlock* pBlock = taosArrayGetP(pResList, i);
     if (pBlock == NULL || pBlock->info.rows == 0) continue;
     int32_t blockSize = blockGetInternalEncodeSize(pBlock);
+    STREAM_CHECK_CONDITION_GOTO(blockSize < 0, terrno);
     *((int32_t*)(dataBuf)) = blockSize;
     *((int32_t*)(dataBuf + INT_BYTES)) = blockSize;
     pRetrieve->numOfRows += pBlock->info.rows;

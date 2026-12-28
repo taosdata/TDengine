@@ -31,6 +31,7 @@
 extern "C" {
 #include "mmInt.h"
 #include "mndInt.h"
+#include "mndTrans.h"
 #include "streamReader.h"
 #include "tglobal.h"
 #include "tmsgcb.h"
@@ -74,6 +75,14 @@ TEST(MgmtMnodeXnodeDispatchTest, ControlCallsNeverShareTheWriteWorker) {
     ASSERT_NE(pHandle, nullptr) << "missing dispatch entry for message type " << msgType;
     EXPECT_EQ(pHandle->msgFp, (NodeMsgFp)mmPutMsgToXnodeCallQueue)
         << "xnode control call " << msgType << " must not run on mnode-write";
+  }
+
+  // Confirmation cannot wait behind XNode lifecycle calls, and soliciting
+  // peer votes must never block metadata writes.
+  for (tmsg_t msgType : {TDMT_MND_XNODE_CONFIRM_CONTROLLER, TDMT_MND_XNODE_CHECK_REPLICA}) {
+    SMgmtHandle *pHandle = findHandle(msgType);
+    ASSERT_NE(pHandle, nullptr);
+    EXPECT_EQ(pHandle->msgFp, (NodeMsgFp)mmPutMsgToReadQueue);
   }
 
   // Messages xnoded itself sends as SQL to persist job/task state. They only
@@ -286,6 +295,90 @@ class MgmtMnodeWorkerTest : public ::testing::Test {
   int32_t    savedQueryThreadsTotal_ = 0;
   int64_t    savedQueueMemoryAllowed_ = 0;
 };
+
+TEST_F(MgmtMnodeWorkerTest, XnodeWritesUseTheSingleWriteThreadAndReturnItsResult) {
+  struct WriteProbe {
+    SMnodeMgmt *mgmt;
+    int32_t calls;
+    bool onWriteThread;
+    int32_t nestedResult;
+  } probe = {&mgmt_, 0, false, 0};
+  auto run = [](SMnode *node, void *arg) -> int32_t {
+    auto *probe = static_cast<WriteProbe *>(arg);
+    auto *pool = static_cast<SQWorkerPool *>(probe->mgmt->writeWorker.pool);
+    ++probe->calls;
+    probe->onWriteThread = node == probe->mgmt->pMnode && pool->num == 1 &&
+                           taosThreadEqual(taosThreadSelf(), pool->workers[0].thread);
+    EXPECT_TRUE(mndWriteContextActive());
+    probe->nestedResult = mmRunXnodeWrite(probe->mgmt, [](SMnode *, void *) -> int32_t { return 0; }, nullptr);
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  };
+  EXPECT_EQ(mmRunXnodeWrite(&mgmt_, run, &probe), TSDB_CODE_MND_TRANS_CONFLICT);
+  EXPECT_TRUE(probe.onWriteThread);
+  EXPECT_EQ(probe.nestedResult, TSDB_CODE_INTERNAL_ERROR);
+  mgmt_.stopped = true;
+  EXPECT_EQ(mmRunXnodeWrite(&mgmt_, run, &probe), TSDB_CODE_MNODE_STOPPED);
+  EXPECT_EQ(probe.calls, 1);
+  EXPECT_EQ(mgmt_.refCount, 0);
+}
+
+TEST_F(MgmtMnodeWorkerTest, XnodeWritesRejectMultiWorkerPool) {
+  auto *pool = static_cast<SQWorkerPool *>(mgmt_.writeWorker.pool);
+  ASSERT_EQ(1, pool->max);
+  pool->max = 2;
+  int32_t code = mmRunXnodeWrite(&mgmt_, [](SMnode *, void *) -> int32_t { return 0; }, nullptr);
+  pool->max = 1;
+  EXPECT_EQ(TSDB_CODE_INTERNAL_ERROR, code);
+  EXPECT_EQ(0, mgmt_.refCount);
+  EXPECT_TRUE(taosQueueEmpty(mgmt_.xnodeWriteQueue));
+}
+
+TEST_F(MgmtMnodeWorkerTest, RejectedXnodeWriteReleasesReferenceAndAllowsRetry) {
+  int32_t calls = 0;
+  auto run = [](SMnode *, void *arg) -> int32_t {
+    ++*static_cast<int32_t *>(arg);
+    return TSDB_CODE_SUCCESS;
+  };
+  taosSetQueueMemoryCapacity(mgmt_.xnodeWriteQueue, 1);
+  EXPECT_EQ(TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY, mmRunXnodeWrite(&mgmt_, run, &calls));
+  EXPECT_EQ(0, mgmt_.refCount);
+  EXPECT_EQ(0, calls);
+  taosSetQueueMemoryCapacity(mgmt_.xnodeWriteQueue, 0);
+  EXPECT_EQ(TSDB_CODE_SUCCESS, mmRunXnodeWrite(&mgmt_, run, &calls));
+  EXPECT_EQ(1, calls);
+}
+
+TEST_F(MgmtMnodeWorkerTest, DiscardedXnodeWriteWakesCallerWithoutRunningCallback) {
+  auto *pool = static_cast<SQWorkerPool *>(mgmt_.writeWorker.pool);
+  taosRemoveFromQset(pool->qset, mgmt_.xnodeWriteQueue);
+  int32_t result = TSDB_CODE_SUCCESS;
+  bool    called = false;
+  std::thread caller([&] {
+    result = mmRunXnodeWrite(&mgmt_, [](SMnode *, void *arg) -> int32_t {
+      *static_cast<bool *>(arg) = true;
+      return TSDB_CODE_SUCCESS;
+    }, &called);
+  });
+
+  void *item = nullptr;
+  auto  deadline = std::chrono::steady_clock::now() + kWaitTimeout;
+  do {
+    taosReadQitem(mgmt_.xnodeWriteQueue, &item);
+    if (item != nullptr) break;
+    taosMsleep(1);
+  } while (std::chrono::steady_clock::now() < deadline);
+  EXPECT_NE(nullptr, item);
+  if (item != nullptr) {
+    taosFreeQueueItem(mgmt_.xnodeWriteQueue, item);
+  } else {
+    EXPECT_EQ(0, taosAddIntoQset(pool->qset, mgmt_.xnodeWriteQueue, &mgmt_));
+    taosQsetThreadResume(pool->qset);
+  }
+  caller.join();
+  EXPECT_FALSE(called);
+  EXPECT_EQ(TSDB_CODE_MNODE_STOPPED, result);
+  EXPECT_EQ(0, mgmt_.refCount);
+}
 
 TEST_F(MgmtMnodeWorkerTest, StoppingPrecheckRespondsAndFreesAcceptedPayload) {
   void* handle = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1001));
@@ -712,6 +805,9 @@ void seam_tSingleWorkerCleanup(SSingleWorker* pWorker) {
   {
     std::lock_guard<std::mutex> lock(gMutex);
     if (gMgmt != nullptr && pWorker == &gMgmt->writeWorker) {
+      EXPECT_EQ(nullptr, gMgmt->xnodeWriteQueue);
+      auto *pool = static_cast<SQWorkerPool *>(pWorker->pool);
+      if (pool != nullptr) EXPECT_EQ(1, taosGetQueueNumber(pool->qset));
       ++gCleanupSignals;
       gCv.notify_all();
     }

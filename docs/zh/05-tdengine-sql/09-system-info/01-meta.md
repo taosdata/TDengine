@@ -181,9 +181,9 @@ WHERE name = 'test';
 | 16  | `status`               | VARCHAR(10) | 数据库状态 |
 | 17  | `retentions`           | VARCHAR(60) | 数据的聚合周期和保存时长。关键字列，查询时需用反引号转义（如 `` `retentions` ``）。 |
 | 18  | `single_stable`        | BOOL        | 表示此数据库中是否只可以创建一个超级表。关键字列，查询时需用反引号转义（如 `` `single_stable` ``）。 |
-| 19  | `cachemodel`           | VARCHAR(11) | 表示是否在内存中缓存子表的最近数据。关键字列，查询时需用反引号转义（如 `` `cachemodel` ``）。 |
-| 20  | `cachesize`            | INT         | 表示每个 vnode 中用于缓存子表最近数据的内存大小。关键字列，查询时需用反引号转义（如 `` `cachesize` ``）。 |
-| 21  | `cacheshardbits`       | INT         | last 缓存（LRU cache）的分片位数。实际分片数为 `2^cacheshardbits`，-1 表示由系统根据 cachesize 自动推算。关键字列，查询时需用反引号转义（如 `` `cacheshardbits` ``）。 |
+| 19  | `cachemodel`           | VARCHAR(11) | 表示是否使用读缓存加速子表最近数据的查询。关键字列，查询时需用反引号转义（如 `` `cachemodel` ``）。 |
+| 20  | `cachesize`            | INT         | 兼容保留参数，不再分配读缓存内存。关键字列，查询时需用反引号转义（如 `` `cachesize` ``）。 |
+| 21  | `cacheshardbits`       | INT         | 兼容保留参数，不再影响读缓存或查询行为。关键字列，查询时需用反引号转义（如 `` `cacheshardbits` ``）。 |
 | 22  | `wal_level`            | TINYINT     | WAL 级别。关键字列，查询时需用反引号转义（如 `` `wal_level` ``）。 |
 | 23  | `wal_fsync_period`     | INT         | 数据落盘周期。关键字列，查询时需用反引号转义（如 `` `wal_fsync_period` ``）。 |
 | 24  | `wal_retention_period` | INT         | WAL 的保存时长，单位为秒。关键字列，查询时需用反引号转义（如 `` `wal_retention_period` ``）。 |
@@ -218,7 +218,7 @@ WHERE name = 'test';
 | 4   | `data1`      | BIGINT      | 一级存储上数据文件的大小，单位为 KB |
 | 5   | `data2`      | BIGINT      | 二级存储上数据文件的大小，单位为 KB |
 | 6   | `data3`      | BIGINT      | 三级存储上数据文件的大小，单位为 KB |
-| 7   | `cache_rdb`  | BIGINT      | last/last_row 文件的大小，单位为 KB |
+| 7   | `cache_rdb`  | BIGINT      | 读缓存占用的大小，单位为 KB |
 | 8   | `table_meta` | BIGINT      | meta 文件的大小，单位为 KB |
 | 9   | `ss`         | BIGINT      | 共享存储上占用的大小，单位为 KB |
 | 10  | `raw_data`   | BIGINT      | 预估的原始数据的大小，单位为 KB |
@@ -392,33 +392,45 @@ WHERE name = 'test';
 
 ## INS_LAST_CACHE_STATS
 
-按 `dnode` 与 `vgroup` 提供 last cache 底层 RocksDB 引擎的运行时状态，包括 block cache 容量与占用、memtable 大小、flush/compaction 积压情况、写入限速与 SST 文件统计等，用于观测与诊断 `CACHESIZE`、`sLastCacheWriteBufferSize` 等参数（见 [Databases](../02-ddl/01-database.md)、[配置参数作用域对照表](../../12-operations-and-tooling/03-components/10-config-scope.md)）的实际效果。SYSINFO 为 0 的用户不能查看此表。
+兼容保留表。旧版本用于展示 last cache 底层引擎的统计信息；当前版本该表仍可查询，但除 `dnode_id`、`vgroup_id`、`db_name`、`update_time` 外的统计列固定为 `0`。列定义保持不变，以免影响已有查询。SYSINFO 为 0 的用户不能查看此表。
+
+读缓存占用可通过 `INS_DISK_USAGE` 的 `cache_rdb` 列查看，重建任务状态见 [`INS_LAST_CACHE_BUILDS`](#ins_last_cache_builds) 与 [`INS_LAST_CACHE_BUILD_DETAILS`](#ins_last_cache_build_details)。
+
+## INS_LAST_CACHE_BUILDS
+
+按任务展示数据库级 `REBUILD DATABASE ... LAST CACHE` 的汇总进度。任务仅保存在 mnode 内存中，运行结束后自动删除，mnode 重启后清空。
 
 | #   | **列名** | **数据类型** | **说明** |
-| --- | ----------------------------------- | --------- | --- |
-| 1   | `dnode_id`                          | INT       | `dnode` ID |
-| 2   | `vgroup_id`                         | INT       | `vgroup` ID |
-| 3   | `db_name`                           | VARCHAR(32) | 数据库名称 |
-| 4   | `block_cache_capacity`              | BIGINT    | block cache 容量，单位字节；随 `CACHESIZE` 动态调整，无需重启或重新打开 `vnode` |
-| 5   | `block_cache_usage`                 | BIGINT    | block cache 当前占用，单位字节 |
-| 6   | `block_cache_pinned_usage`          | BIGINT    | block cache 中被固定（pinned）、不可淘汰部分的占用，单位字节 |
-| 7   | `estimate_table_readers_mem`        | BIGINT    | 用于 table reader（索引块、过滤器块等）估算占用的内存，单位字节 |
-| 8   | `cur_size_active_mem_table`         | BIGINT    | 当前活跃 memtable 大小，单位字节 |
-| 9   | `cur_size_all_mem_tables`           | BIGINT    | 全部 memtable（含只读）大小之和，单位字节 |
-| 10  | `num_immutable_mem_table`           | INT       | 只读（等待 flush）memtable 数量 |
-| 11  | `mem_table_flush_pending`           | BOOL      | 是否存在等待 flush 的 memtable |
-| 12  | `num_running_flushes`               | INT       | 正在进行的 flush 数量 |
-| 13  | `compaction_pending`                | BOOL      | 是否存在等待中的 compaction |
-| 14  | `num_running_compactions`           | INT       | 正在进行的 compaction 数量 |
-| 15  | `estimate_pending_compaction_bytes` | BIGINT    | 预计待 compaction 的数据量，单位字节 |
-| 16  | `is_write_stopped`                  | BOOL      | 写入是否已被 RocksDB 引擎暂停（写限速/写阻塞的极端情况） |
-| 17  | `actual_delayed_write_rate`         | BIGINT    | 当前实际写入限速速率，单位字节/秒；`0` 表示未限速 |
-| 18  | `num_files_at_level0`               | INT       | Level 0 层 SST 文件数量，持续增长通常意味着 compaction 落后于写入 |
-| 19  | `total_sst_files_size`              | BIGINT    | 全部 SST 文件大小之和，单位字节 |
-| 20  | `estimate_num_keys`                 | BIGINT    | 估算的 key 数量 |
-| 21  | `num_live_versions`                 | INT       | 存活的版本数量 |
-| 22  | `background_errors`                 | INT       | 后台（flush/compaction）累计错误数，非 0 表示存在异常，需要排查磁盘/系统状态 |
-| 23  | `update_time`                       | TIMESTAMP | 本行统计数据的采集时间 |
+| --- | ---------------- | ----------- | --- |
+| 1   | `job_id`         | INT         | 重建任务 ID |
+| 2   | `db_name`        | VARCHAR(32) | 数据库名称 |
+| 3   | `source`         | VARCHAR(16) | 数据来源：`auto`（存在旧读缓存时优先迁移，否则从原始数据计算） |
+| 4   | `status`         | VARCHAR(16) | 任务状态：`running`、`done`、`cancelled` 或 `failed` |
+| 5   | `progress(%)`    | INT         | 总体进度百分比 |
+| 6   | `total_tables`   | BIGINT      | 待处理子表总数 |
+| 7   | `done_tables`    | BIGINT      | 已处理子表数 |
+| 8   | `bytes_written`  | BIGINT      | 已写入临时文件的字节数 |
+| 9   | `start_time`     | TIMESTAMP   | 任务开始时间 |
+| 10  | `remain_time(s)` | BIGINT      | 预计剩余时间，单位秒 |
+| 11  | `error`          | VARCHAR(128)| 失败原因，成功时为空 |
+
+## INS_LAST_CACHE_BUILD_DETAILS
+
+按 `vgroup` 展示重建任务明细。字段含义与 [`INS_LAST_CACHE_BUILDS`](#ins_last_cache_builds) 类似，并额外包含 `vg_id` 与 `dnode_id`。
+
+| #   | **列名** | **数据类型** | **说明** |
+| --- | ---------------- | ----------- | --- |
+| 1   | `job_id`         | INT         | 重建任务 ID |
+| 2   | `vg_id`          | INT         | vgroup ID |
+| 3   | `dnode_id`       | INT         | vgroup leader 所在 dnode ID |
+| 4   | `status`         | VARCHAR(16) | 该 vgroup 的状态 |
+| 5   | `progress(%)`    | INT         | 该 vgroup 的进度百分比 |
+| 6   | `total_tables`   | BIGINT      | 该 vgroup 待处理子表数 |
+| 7   | `done_tables`    | BIGINT      | 该 vgroup 已处理子表数 |
+| 8   | `bytes_written`  | BIGINT      | 该 vgroup 已写入字节数 |
+| 9   | `start_time`     | TIMESTAMP   | 开始时间 |
+| 10  | `remain_time(s)` | BIGINT      | 预计剩余时间，单位秒 |
+| 11  | `error`          | VARCHAR(128)| 失败原因 |
 
 ## INS_MACHINES
 
@@ -709,6 +721,7 @@ WHERE name = 'test';
 | 7   | `status`      | VARCHAR(16)  | 重算状态：`Pending`、`Running`、`Finished` 或 `Failed` |
 | 8   | `request_time` | TIMESTAMP   | mnode 接受重算请求的时间 |
 | 9   | `message`     | VARCHAR(256) | 重算状态或错误信息 |
+| 10  | `finish_time` | TIMESTAMP    | 重算进入 `Finished` 或 `Failed` 的时间。未结束或结束时间不可用时返回 `NULL`。 |
 
 已结束的重算记录从 mnode 首次观察到终态开始保留 1 小时，每个流最多保留 100 条。`Pending` 和 `Running` 记录不受该数量上限影响。记录仅保存在内存中，不保证跨进程重启保留。
 
@@ -1023,8 +1036,8 @@ WHERE name = 'test';
 | 14  | `v4_status`            | VARCHAR(9)   | 第四个成员的状态 |
 | 15  | `v4_applied/committed` | VARCHAR(100) | 第四个成员的 applied/committed 位点 |
 | 16  | `is_ready`             | BOOL         | 是否就绪 |
-| 17  | `cacheload`            | BIGINT       | 缓存加载量 |
-| 18  | `cacheelements`        | INT          | 缓存元素个数 |
+| 17  | `cacheload`            | BIGINT       | 兼容保留字段，当前版本固定为 0 |
+| 18  | `cacheelements`        | INT          | 兼容保留字段，当前版本固定为 0 |
 | 19  | `tsma`                 | TINYINT      | 此 vgroup 是否专用于 Time-range-wise SMA，1: 是，0: 否 |
 | 20  | `mount_vgroup_id`      | INT          | 挂载对应的 `vgroup` ID |
 | 21  | `keep_version`         | BIGINT       | 此 vgroup 大于等于 keep_version 的 wal 日志不会被自动删除 |
@@ -1121,13 +1134,13 @@ WHERE name = 'test';
 
 ## INS_XNODES
 
-提供 Xnode 数据接入节点的地址、状态与创建/更新时间等信息。也可以使用 [`SHOW XNODES`](./03-show.md#show-xnodes) 查询。SYSINFO 为 0 的用户不能查看此表。
+提供 Xnode 数据接入节点的地址、状态与创建/更新时间等信息。[`SHOW XNODES`](./03-show.md#show-xnodes) 返回相同信息。SYSINFO 为 0 的用户不能查看此表。
 
 | #   | **列名** | **数据类型** | **说明** |
 | --- | ------------- | ------------ | --- |
 | 1   | `id`          | INT          | ID |
 | 2   | `url`         | VARCHAR(256) | URL |
-| 3   | `status`      | VARCHAR(16)  | 当前状态 |
+| 3   | `status`      | VARCHAR(16)  | 排空时为 `drain`；其他节点按当前连接显示 `online` 或 `offline`，无法确认时为 `unknown` |
 | 4   | `create_time` | TIMESTAMP    | 创建时间 |
 | 5   | `update_time` | TIMESTAMP    | 更新时间 |
 
@@ -1159,6 +1172,7 @@ WHERE name = 'test';
 | 7   | `reason`      | VARCHAR(1024) | 原因 |
 | 8   | `create_time` | TIMESTAMP     | 创建时间 |
 | 9   | `update_time` | TIMESTAMP     | 更新时间 |
+| 10  | `desired_state` | VARCHAR(16) | 用户请求的状态 |
 
 ## INS_XNODE_TASKS
 
@@ -1179,3 +1193,5 @@ WHERE name = 'test';
 | 11  | `labels`      | VARCHAR(4096) | 标签 |
 | 12  | `create_time` | TIMESTAMP     | 创建时间 |
 | 13  | `update_time` | TIMESTAMP     | 更新时间 |
+| 14  | `desired_state` | VARCHAR(16) | 用户请求的状态 |
+| 15  | `type`        | VARCHAR(16)  | 任务类型 |

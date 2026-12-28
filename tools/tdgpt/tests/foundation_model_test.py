@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from lib.tsfm.mgmt import executor, foundation_model, foundation_util, response_event
+from lib.tsfm.mgmt import executor, foundation_model, foundation_state, foundation_util, response_event
 from lib.tsfm.mgmt.foundation_models_db import (
     AsyncOperation,
     FoundationModel,
@@ -90,11 +90,11 @@ def no_installed_inventory():
 def no_cli_inflight_apply():
     """The resource task directory belongs to the machine, not to the test.
 
-    ``_cli_inflight_downloads`` reads it to learn what the CLI is applying, so a
-    task file left by a real download on this host would otherwise decide the
-    runtime state these tests assert on.
+    ``foundation_util.cli_inflight_downloads`` reads it to learn what the CLI is
+    applying, so a task file left by a real download on this host would otherwise
+    decide the runtime state these tests assert on.
     """
-    with patch.object(foundation_model, "_cli_inflight_downloads", return_value=[]):
+    with patch.object(foundation_util, "cli_inflight_downloads", return_value=[]):
         yield
 
 
@@ -410,7 +410,7 @@ class TestListAllTsfm:
         with patch.object(subprocess, "run", side_effect=[
             Mock(returncode=0, stdout=json.dumps({"resources": [target]})),
             Mock(returncode=0, stdout=json.dumps(inventory)),
-        ]), patch.object(foundation_model, "_cli_inflight_downloads", return_value=["tsfm_runtime"]):
+        ]), patch.object(foundation_util, "cli_inflight_downloads", return_value=["tsfm_runtime"]):
             body, code = foundation_model.list_all_tsfm(Mock(args={}, remote_addr="127.0.0.1"))
 
         assert code == 200
@@ -1333,7 +1333,7 @@ class TestDeferredDownloadStart:
         )
         assert (
             submit.call_args.kwargs["complete_async_operation_fn"]
-            is foundation_model._complete_async_operation
+            is foundation_state.complete_async_operation
         )
 
     def test_a_successful_start_is_still_the_outcome(self, reset_foundation_models):
@@ -1389,10 +1389,10 @@ class TestDeferralReasonContract:
     """
 
     def test_a_bytes_stream_is_decoded(self):
-        assert foundation_model._cli_reason(b"boom\n") == "boom"
+        assert foundation_util.cli_reason(b"boom\n") == "boom"
 
     def test_stdout_is_the_fallback_when_stderr_is_silent(self):
-        assert foundation_model._cli_reason(b"", "held by a download\n") == "held by a download"
+        assert foundation_util.cli_reason(b"", "held by a download\n") == "held by a download"
 
     def test_the_reason_reaches_the_row_as_text(self, reset_foundation_models):
         dao = reset_foundation_models
@@ -1422,7 +1422,7 @@ class TestDeferralReasonContract:
             model_name="moirai",
             status="queued",
         ))
-        proc = Mock(pid=4321, returncode=foundation_model._CLI_EXIT_TEMPFAIL)
+        proc = Mock(pid=4321, returncode=foundation_util.CLI_EXIT_TEMPFAIL)
         proc.communicate.return_value = (b"", b"another TDgpt resource operation is running\n")
 
         with patch.object(
@@ -1518,7 +1518,7 @@ class TestRunDownloadTaskCancellation:
         """Exit 75 means another resource operation holds the CLI lifecycle lock."""
         dao = reset_foundation_models
         task_id = self._make_queued_op(dao)
-        proc = Mock(returncode=foundation_model._CLI_EXIT_TEMPFAIL)
+        proc = Mock(returncode=foundation_util.CLI_EXIT_TEMPFAIL)
         proc.communicate.return_value = (
             b"",
             b"another TDgpt resource operation is running\n",
@@ -1546,7 +1546,7 @@ class TestRunDownloadTaskCancellation:
         """Every other exit code is the child's verdict, not a retry."""
         dao = reset_foundation_models
         task_id = self._make_queued_op(dao)
-        proc = Mock(returncode=foundation_model._CLI_EXIT_CONFLICT)
+        proc = Mock(returncode=foundation_util.CLI_EXIT_CONFLICT)
         proc.communicate.return_value = (b"", b"model is running\n")
 
         with patch.object(
@@ -2398,7 +2398,7 @@ class TestDeferPersistsItsDueTime:
 
         assert result["status"] == foundation_model.TaskStatus.FAILED.value
         assert "retry" in result["message"].lower()
-        assert update.call_count == foundation_model._STATE_UPDATE_ATTEMPTS
+        assert update.call_count == foundation_state.STATE_UPDATE_ATTEMPTS
 
     def test_a_failed_state_read_keeps_the_download_parameters(self, reset_foundation_models):
         """The payload drives the recovered run, so a read failure must not erase it.

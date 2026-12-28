@@ -92,6 +92,34 @@ models = {
         assert config.timeouts["service_startup"] == 180
         assert config.resource_dir == "C:/TDengine/taosanode/resource"
 
+    def test_config_honors_log_and_data_dirs(self, temp_dir):
+        """Test that runtime directories are loaded from the configuration file"""
+        from taosanode_service import Config
+
+        log_dir = os.path.join(temp_dir, "logs")
+        data_dir = os.path.join(temp_dir, "data")
+        config_file = os.path.join(temp_dir, "paths.config.py")
+        with open(config_file, 'w') as f:
+            f.write(f"log_dir = {log_dir!r}\ndata_dir = {data_dir!r}\n")
+
+        config = Config(config_file)
+        assert config.log_dir == log_dir
+        assert config.data_dir == data_dir
+        assert config.app_log == os.path.join(log_dir, "taosanode.app.log")
+
+    def test_config_derives_log_dir_from_app_log(self, temp_dir):
+        """Test that app_log alone isolates the service log directory"""
+        from taosanode_service import Config
+
+        app_log = os.path.join(temp_dir, "logs", "taosanode.app.log")
+        config_file = os.path.join(temp_dir, "app-log.config.py")
+        with open(config_file, 'w') as f:
+            f.write(f"app_log = {app_log!r}\n")
+
+        config = Config(config_file)
+        assert config.log_dir == os.path.dirname(app_log)
+        assert config.app_log == app_log
+
     def test_config_fallback_on_missing_file(self, temp_dir):
         """Test Config fallback when config file doesn't exist"""
         from taosanode_service import Config

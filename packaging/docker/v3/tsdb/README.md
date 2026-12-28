@@ -6,7 +6,7 @@ This project provides a Dockerized version of the TDengine TSDB application. It 
 
 ## Project Structure
 
-```
+```text
 source/taos-community/packaging/docker/v3/tsdb/
                               # Docker build files for TDengine TSDB v3.3.8.8+
 │── Dockerfile.base           # Dockerfile for the base image
@@ -26,7 +26,6 @@ source/taos-community/packaging/docker/v3/tsdb/
 - Download the TDengine TSDB Enterprise or TSDB OSS installation package to the `source/taos-community/packaging/docker/v3/tsdb` directory
   - [TDengine TSDB Enterprise Download](https://www.taosdata.com/download-center?product=TDengine+TSDB-Enterprise&version=3.3.8.8&platform=Docker&architecture=x64)
   - [TDengine TSDB OSS Download](https://www.taosdata.com/download-center?product=TDengine+TSDB-OSS&version=3.3.8.8&platform=Docker&architecture=x64)
-
 
 Enterprise builds for the 3.3.6 release line are supported from 3.3.6.67 onward.
 Installation packages support both `.tar.gz` and `.tar.xz`. Use a Linux package that matches the image architecture: `linux-x64` for `linux/amd64`, or `linux-arm64` for `linux/arm64`. Building the Enterprise base requires access to the Debian package repositories to install `openjdk-17-jre-headless` and its dependencies.
@@ -180,6 +179,10 @@ For password and upgrade behavior, this repository only distinguishes before and
 
 - Before `3.3.8.8`, if the root password had already been changed in an older image, you still need to follow the old-image behavior and create the `.docker-entrypoint-root-password-changed` marker file before restarting.
 - In `3.3.8.8` and later, you can provide the current password through `TAOS_ROOT_PASSWORD` or `TAOS_ROOT_PASSWORD_FILE`, and the container can be upgraded directly. However, if the root password was changed previously, make sure the deployment configuration still provides the current password before restarting the container, recreating the Pod, or upgrading the image. Otherwise, SQL-based health checks and other components that authenticate with the root account may fail.
+
+## Automatic node registration
+
+The entrypoint attempts to create the optional SNODE, QNODE, and XNODE during first deployment. If registration still fails after retries, the entrypoint logs a warning and continues startup. On an existing data volume, the entrypoint preserves the configured nodes. If you need a node that failed to register, or you enable taosX on an existing deployment, register the required node explicitly (for taosX, use `CREATE XNODE`).
 
 ## Other Deployment Methods
 

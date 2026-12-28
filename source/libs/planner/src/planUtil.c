@@ -508,6 +508,51 @@ int32_t planReplaceMergeWithSort(SScanLogicNode* pScan, bool* pReplaced) {
   return code;
 }
 
+/*
+ * A Sort between a super-table scan and a join is the join's ordered input, not an ORDER BY
+ * the user asked for. Auto mode demotes the table-merge scan to a plain scan whenever a Sort
+ * ancestor exists; for a join input that throws away the per-vnode ordering and forces the Sort
+ * to reorder everything. Keep the table-merge scan in that shape so the cross-vnode operator can
+ * merge the already ordered vnode streams instead of sorting them.
+ */
+static bool planScanSortFeedsJoin(const SScanLogicNode* pScan) {
+  const SLogicNode* p = NULL == pScan ? NULL : pScan->node.pParent;
+  bool sawSort = false;
+  for (; NULL != p; p = p->pParent) {
+    ENodeType type = nodeType((const SNode*)p);
+    if (QUERY_NODE_LOGIC_PLAN_SORT == type) {
+      sawSort = true;
+      continue;
+    }
+    if (QUERY_NODE_LOGIC_PLAN_PROJECT == type || QUERY_NODE_LOGIC_PLAN_PARTITION == type) {
+      continue;
+    }
+    /* Only a join that consumes ordered input turns this Sort into an order provider.  A user
+     * ORDER BY feeding a hash join still lets the scan demote and shard. */
+    return sawSort && QUERY_NODE_LOGIC_PLAN_JOIN == type &&
+           p->requireDataOrder >= DATA_ORDER_LEVEL_IN_GROUP;
+  }
+  return false;
+}
+
+/*
+ * The scan's order requirement comes from a join (a merge/asof/window join input), not from an
+ * ORDER BY.  Keep the table-merge scan in that shape: the stable split turns the per-vgroup merge
+ * scans into a Merge operator, which preserves the per-vnode timestamp order instead of sorting
+ * the merged stream from scratch.
+ */
+static bool planScanOrderRequesterIsJoin(const SScanLogicNode* pScan) {
+  const SLogicNode* p = NULL == pScan ? NULL : pScan->node.pParent;
+  for (; NULL != p; p = p->pParent) {
+    ENodeType type = nodeType((const SNode*)p);
+    if (QUERY_NODE_LOGIC_PLAN_PROJECT == type) {
+      continue;
+    }
+    return QUERY_NODE_LOGIC_PLAN_JOIN == type;
+  }
+  return false;
+}
+
 // Hint SMALLDATA_SCAN_SORT: decide whether a Sort already orders this scan's
 // output.  Walk up the parent chain; an explicit Sort (the ORDER BY case) is the
 // order source and no Sort needs to be inserted.  If an order-consuming operator
@@ -581,9 +626,20 @@ static int32_t adjustScanDataRequirement(SScanLogicNode* pScan, EDataOrderLevel 
     // the block still carries its own uid.
     if (pScan->smallDataScanSort) {
       if (planScanHasSortAncestor(pScan)) {
-        // ORDER BY case: a Sort already orders the scan output (Task 1 behavior).
-        // Leave a plain table scan; the Sort above provides global order.
-        pScan->scanType = SCAN_TYPE_TABLE;
+        if (planScanSortFeedsJoin(pScan)) {
+          /* A join's ordered input: keep the table-merge scan so the Sort above can merge the
+           * ordered vnode streams instead of re-sorting them. */
+          planPromoteScanToTableMerge(pScan, pScan->node.requireDataOrder, requirement);
+        } else {
+          // ORDER BY case: a Sort already orders the scan output (Task 1 behavior).
+          // Leave a plain table scan; the Sort above provides global order.
+          pScan->scanType = SCAN_TYPE_TABLE;
+        }
+      } else if (planScanOrderRequesterIsJoin(pScan)) {
+        // Merge/asof/window join input: the stable split turns the per-vgroup merge scans
+        // into a Merge operator, so keep the table merge scan and let it provide the order
+        // instead of sorting the merged vgroup streams from scratch.
+        planPromoteScanToTableMerge(pScan, pScan->node.requireDataOrder, requirement);
       } else {
         // Window/interval/session/state case: no Sort exists, the consumer expects
         // the merge scan to be the order source.  Demote to a plain table scan and
@@ -673,6 +729,39 @@ void planSetParentOrder(SLogicNode* pNode, EOrder order,
       pNode->outputTsOrder = order;
       break;
     case QUERY_NODE_LOGIC_PLAN_PARTITION: {
+      return;
+    }
+    case QUERY_NODE_LOGIC_PLAN_DYN_QUERY_CTRL: {
+      // The control node that wraps a virtual stable scan publishes the same concatenation, so
+      // it cannot claim the source's order either. Its other shapes (the stable hash join and
+      // virtual normal/child tables) keep the propagated order.
+      SDynQueryCtrlLogicNode* pDyn = (SDynQueryCtrlLogicNode*)pNode;
+      if (DYN_QTYPE_STB_HASH != pDyn->qType && pDyn->vtbScan.isSuperTable && !pDyn->dynTbname) {
+        pNode->outputTsOrder = TSDB_ORDER_NONE;
+        return;
+      }
+      pNode->outputTsOrder = order;
+      break;
+    }
+    case QUERY_NODE_LOGIC_PLAN_VIRTUAL_TABLE_SCAN: {
+      // A virtual stable concatenates its virtual children in child-list order. Each child is
+      // timestamp-ordered on its own, but their time ranges may overlap (the children are
+      // independent tables), so the concatenation is not globally ordered and must not inherit
+      // the order of the source scan below it. A virtual normal/child table reads one child, and
+      // a stream calc placeholder partitioned by tbname deploys its dynamic virtual scan per
+      // trigger child, so each group reads one ordered child.
+      int8_t tableType = ((SVirtualScanLogicNode*)pNode)->tableType;
+      if (TSDB_VIRTUAL_NORMAL_TABLE == tableType || TSDB_VIRTUAL_CHILD_TABLE == tableType) {
+        pNode->outputTsOrder = order;
+        break;
+      }
+      const SLogicNode* pParent = pNode->pParent;
+      if (NULL != pParent && QUERY_NODE_LOGIC_PLAN_DYN_QUERY_CTRL == nodeType((const SNode*)pParent) &&
+          ((const SDynQueryCtrlLogicNode*)pParent)->dynTbname) {
+        pNode->outputTsOrder = order;
+        break;
+      }
+      pNode->outputTsOrder = TSDB_ORDER_NONE;
       return;
     }
     default:
@@ -1087,11 +1176,26 @@ static SNodeList* stbGetPartKeys(SLogicNode* pNode) {
   }
 }
 
+bool isPartitionedGroupAgg(const SAggLogicNode* pAgg) {
+  if (!pAgg->pGroupKeys || LIST_LENGTH(pAgg->node.pChildren) != 1) {
+    return false;
+  }
+  SLogicNode* input = (SLogicNode*)nodesListGetNode(pAgg->node.pChildren, 0);
+  return stbGetPartKeys(input) != NULL ||
+         (nodeType(input) == QUERY_NODE_LOGIC_PLAN_SORT &&
+          ((SSortLogicNode*)input)->calcGroupId);
+}
+
 bool isPartTableAgg(SAggLogicNode* pAgg) {
   if (1 != LIST_LENGTH(pAgg->node.pChildren)) {
     return false;
   }
   if (NULL != pAgg->pGroupKeys) {
+    // A partition can span vgroups even if each inner group is one table.
+    if (pAgg->node.groupAction == GROUP_ACTION_KEEP &&
+        isPartitionedGroupAgg(pAgg) && !pAgg->isPartTb) {
+      return false;
+    }
     return (pAgg->isGroupTb || keysHasTbname(pAgg->pGroupKeys)) &&
            stbNotSystemScan((SLogicNode*)nodesListGetNode(pAgg->node.pChildren, 0));
   }
@@ -1193,6 +1297,32 @@ bool getSmallDataTsSortOptHint(SNodeList* pList) {
 }
 
 bool getSmallDataScanSortOptHint(SNodeList* pList) { return getOptHint(pList, HINT_SMALLDATA_SCAN_SORT); }
+
+bool getParaControlOptHint(SNodeList* pList) { return getOptHint(pList, HINT_PARA_CONTROL); }
+
+const SParaControlHint* getParaControlHintFromHintList(SNodeList* pList) {
+  if (NULL == pList) {
+    return NULL;
+  }
+  SNode* pNode = NULL;
+  FOREACH(pNode, pList) {
+    SHintNode* pHint = (SHintNode*)pNode;
+    if (HINT_PARA_CONTROL == pHint->option) {
+      return (const SParaControlHint*)pHint->value;
+    }
+  }
+  return NULL;
+}
+
+bool planParaControlHintSpecified(const SParaControlHint* pHint) {
+  return NULL != pHint && pHint->specified;
+}
+
+bool planParaControlHintEffective(const SParaControlHint* pHint) {
+  return planParaControlHintSpecified(pHint) && pHint->enabled &&
+         (PLAN_PARA_CONTROL_PARAM_NUM_LEGACY == pHint->paramNum ||
+          PLAN_PARA_CONTROL_PARAM_NUM == pHint->paramNum);
+}
 
 EJoinAlgorithm getJoinAlgoHint(SNodeList* pList) {
   if (!pList) return JOIN_ALGO_UNKNOWN;
@@ -1769,6 +1899,7 @@ static SPlanNullFacts planNullOperatorFacts(const SPlanNullContext* pCxt,
     case OP_TYPE_MULTI:
     case OP_TYPE_DIV:
     case OP_TYPE_REM:
+    case OP_TYPE_INT_DIV:
     case OP_TYPE_BIT_AND:
     case OP_TYPE_BIT_OR:
     case OP_TYPE_EQUAL:

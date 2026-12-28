@@ -18,7 +18,7 @@ explain verbose true select last(cast(_c0 as bigint)), x, y from vtable_order_li
 explain verbose true select last(_c0), x, y from vtable_order_limit.vn partition by tbname;
 explain verbose true select last(_c0), last(x), last(y) from vtable_order_limit.vn group by x;
 explain verbose true select last(_c0), x, y from vtable_order_limit.vn interval(1s);
-explain verbose true select last(_c0), x, y from vtable_order_limit.vn_last_us;
+explain verbose true select last(_c0), x, y from vt_last_us.vn_last_us;
 explain verbose true select 0 as idx, case when cast(to_char(_c0, 'dd') as bigint) = 1 then 1 else 0 end as val, last(_c0) as ts from vtable_order_limit.vn union all select 1 as idx, case when x <> 0 then y else null end as val, last(_c0) as ts from vtable_order_limit.vn union all select 2 as idx, case when x < 410 and x > 0 then x else 0 end as val, last(_c0) as ts from vtable_order_limit.vn union all select 3 as idx, greatest(x, y) as val, last(_c0) as ts from vtable_order_limit.vn;
 select cast(last(_c0) as bigint), x, y from vtable_order_limit.vn;
 select cast(last(_c0) as bigint), x, y from vtable_order_limit.vc0;
@@ -26,5 +26,5 @@ select cast(last(_c0) as bigint), x, y from vtable_order_limit.vn where ts < 175
 select cast(last(_c0) as bigint), x, y from vtable_order_limit.vn where x < 30 and y is not null;
 select cast(last(_c0) as bigint), x, y from vtable_order_limit.vc3;
 select cast(last(_c0) as bigint), last(x), last(y) from vtable_order_limit.vn;
-select cast(last(_c0) as bigint), x, y from vtable_order_limit.vn_last_us;
+select cast(last(_c0) as bigint), x, y from vt_last_us.vn_last_us;
 select 1 as idx, case when x <> 0 then y else null end as val, cast(last(_c0) as bigint) as ts from vtable_order_limit.vn;

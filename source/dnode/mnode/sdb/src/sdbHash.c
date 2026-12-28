@@ -261,6 +261,7 @@ static int32_t sdbUpdateRow(SSdb *pSdb, SHashObj *hash, SSdbRaw *pRaw, SSdbRow *
   }
 
   SSdbRow *pOldRow = *ppOldRow;
+  int32_t  oldStatus = pOldRow->status;
   pOldRow->status = pRaw->status;
   sdbPrintOper(pSdb, pOldRow, "update");
 
@@ -269,12 +270,25 @@ static int32_t sdbUpdateRow(SSdb *pSdb, SHashObj *hash, SSdbRaw *pRaw, SSdbRow *
   if (updateFp != NULL) {
     code = (*updateFp)(pSdb, pOldRow->pObj, pNewRow->pObj);
   }
-  sdbUnLock(pSdb, type);
-
-  // sdbUnLock(pSdb, type);
-  sdbFreeRow(pSdb, pNewRow, false);
-
-  pSdb->tableVer[pOldRow->type]++;
+  if (code == SDB_UPDATE_NOOP_ROW) {
+    pOldRow->status = oldStatus;
+    code = TSDB_CODE_SUCCESS;
+    sdbUnLock(pSdb, type);
+    sdbFreeRow(pSdb, pNewRow, false);
+  } else if (code == SDB_UPDATE_REPLACE_ROW) {
+    code = TSDB_CODE_SUCCESS;
+    // Readers with an SDB reference keep their immutable definition until they release it.
+    pNewRow->status = pRaw->status;
+    *ppOldRow = pNewRow;
+    pOldRow->status = SDB_STATUS_DROPPED;
+    (void)atomic_add_fetch_32(&pOldRow->refCount, 1);
+    sdbUnLock(pSdb, type);
+    sdbCheckRow(pSdb, pOldRow);
+  } else {
+    sdbUnLock(pSdb, type);
+    sdbFreeRow(pSdb, pNewRow, false);
+  }
+  pSdb->tableVer[type]++;
   return code;
 }
 
@@ -345,6 +359,11 @@ int32_t sdbWriteWithoutFree(SSdb *pSdb, SSdbRaw *pRaw) {
       break;
     case SDB_STATUS_DROPPED:
       code = sdbDeleteRow(pSdb, hash, pRaw, pRow, keySize);
+      break;
+    default:
+      // the decoded row is owned here until one of the branches above takes it over
+      sdbFreeRow(pSdb, pRow, false);
+      terrno = code;
       break;
   }
 

@@ -28,12 +28,15 @@
 #endif
 #include "query.h"
 #include "querytask.h"
+#include "streamTimeAlignBatch.h"
 #include "tdatablock.h"
 #include "thash.h"
 #include "tmsg.h"
 #include "tref.h"
 #include "trpc.h"
 #include "tuuid.h"
+#include "tglobal.h"
+#include "tmisce.h"
 
 typedef struct SFetchRspHandleWrapper {
   int64_t  exchangeId;
@@ -41,6 +44,7 @@ typedef struct SFetchRspHandleWrapper {
   int64_t  seqId;
   uint64_t streamFetchId;
   bool     localBlockFetch;
+  bool     timeAlignFetch;
   bool     traceLifecycle;
   uint64_t queryId;
   uint64_t taskId;
@@ -146,25 +150,23 @@ static void freeFetchContext(void* param) {
 // retrying forever. At the 50ms backoff cap this bounds the wait to ~30s.
 #define EX_TWO_PASS_MAX_RETRY_ROUNDS 600
 
-typedef struct SExchangeLocalBlockLease {
-  SSDataBlock* pBlock;
-  // Only a copied result-cache block is restored through taskHandle.
-  qTaskInfo_t  taskHandle;
-  int32_t      resultBlockIndex;
-  bool         blockIsBorrowed;
-} SExchangeLocalBlockLease;
-
 typedef struct SSourceDataInfo {
   int32_t             index;
   int64_t             seqId;
   uint64_t            streamFetchId;
   SRWLatch            lock;
   SRetrieveTableRsp*  pRsp;
-  SSDataBlock*        pBlock;
-  qTaskInfo_t         localTaskHandle;
-  int32_t             localResultBlockIndex;
-  bool                localBlockIsBorrowed;
+  /*
+   * Handed-over blocks waiting for the operator thread, in arrival order. One fetch response can
+   * carry a batch of them, exactly like the encoded path packs several blocks per response; the
+   * sink already caches the blocks, so the pull takes what is cached instead of paying one round
+   * trip per block. Each record carries the origin it must be returned to.
+   */
+  SArray*             pLocalBlocks;  // SArray<SLocalFetchBlock>
   int32_t             rspLen;
+  /* Non-zero when pRsp is the transport's message buffer (SDataBuf.rpcOwned): it must go back
+   * with rpcFreeCont, not with the ordinary allocator. */
+  int8_t              rspRpcOwned;
   uint64_t            totalRows;
   int64_t             startTime;
   int32_t             code;
@@ -180,14 +182,18 @@ typedef struct SSourceDataInfo {
   SArray*             batchOrgTbInfo; // SArray<SOrgTbInfo>
   SArray*             tagList;
   SArray*             sysScanReqs; // SArray<SSysTableScanVtbRefReq>
+  bool                streamVtableRootLookup;
   EExchangeSourceType type;
   bool                isNewParam;
+  /* Dynamic-shard fetch: the scan shard this source belongs to, -1 for a whole-stream fetch. */
+  int32_t             dynShardId;
   STimeWindow         window;
   uint64_t            groupid;
   uint64_t            readerFetchId;
   bool                fetchSent; // need reset
   bool                currentEogSeen;  // strict Runner fetch current-group barrier state
   uint64_t            currentEogGid;
+  uint64_t            lastBlockEpoch;  // newest outer group epoch this source has delivered
   bool                runnerEogBatch;
   SArray*             pRunnerEogs;  // owned tail, consumed only after returning the leading DATA
   int32_t             runnerEogIdx;
@@ -199,8 +205,19 @@ typedef struct SSourceDataInfo {
   int32_t             readerMode;
   bool                readerEof;    // may coexist with unread items
   uint64_t            fetchTimes;   // per-source fetch count
+  uint64_t            timeAlignFetchCount;  // completed responses, including errors
   int64_t             fetchCostUs;  // per-source total RPC round-trip (us)
 } SSourceDataInfo;
+
+static void recordSourceBlockEpoch(SSourceDataInfo* pDataInfo, const SSDataBlock* pBlock) {
+  if (NULL == pDataInfo || NULL == pBlock) {
+    return;
+  }
+  uint64_t epoch = pBlock->info.id.baseGId != 0 ? pBlock->info.id.baseGId : pBlock->info.id.groupId;
+  if (epoch > pDataInfo->lastBlockEpoch) {
+    pDataInfo->lastBlockEpoch = epoch;
+  }
+}
 
 typedef enum EExchangeFetchResultType {
   EXCHANGE_FETCH_RESULT_NONE = 0,
@@ -209,12 +226,62 @@ typedef enum EExchangeFetchResultType {
   EXCHANGE_FETCH_RESULT_EOF,
 } EExchangeFetchResultType;
 
+/* A fetch payload arrives either as an ordinary copy or, on the client side, as the transport's
+ * own receive buffer handed over with SDataBuf.rpcOwned. Each must go back to the allocator
+ * that produced it. */
+static void releaseFetchPayload(void** ppData, int8_t rpcOwned) {
+  if (ppData == NULL || *ppData == NULL) {
+    return;
+  }
+  if (rpcOwned) {
+    rpcFreeCont(*ppData);
+  } else {
+    taosMemoryFree(*ppData);
+  }
+  *ppData = NULL;
+}
+
 static void destroyExchangeOperatorInfo(void* param);
 static void freeBlock(void* pParam);
 static void freeSourceDataInfo(void* param);
 static void setAllSourcesCompleted(SOperatorInfo* pOperator);
 static void clearSourceResponse(SSourceDataInfo* pDataInfo);
 static void destroyExchangeMultiGroupResult(void* pParam);
+
+static void streamTimeAlignMetricAdd(uint64_t* pValue, uint64_t delta) {
+  *pValue = UINT64_MAX - *pValue < delta ? UINT64_MAX : *pValue + delta;
+}
+
+static SStreamTimeAlignRequestStats* streamTimeAlignSourceStats(SExchangeInfo* pExchange,
+                                                                const SSourceDataInfo* pDataInfo) {
+  if (pExchange == NULL || pExchange->pTaskInfo == NULL || pDataInfo == NULL ||
+      pDataInfo->type != EX_SRC_TYPE_VSTB_SCAN) {
+    return NULL;
+  }
+  SStreamRuntimeInfo* pRuntime = pExchange->pTaskInfo->pStreamRuntimeInfo;
+  if (pRuntime == NULL || !BIT_FLAG_TEST_MASK(pRuntime->funcInfo.addOptions, STREAM_OPTION_TIME_ALIGN)) return NULL;
+  return &pRuntime->timeAlignStats;
+}
+
+static void streamTimeAlignRecordReset(SExchangeInfo* pExchange, const SSourceDataInfo* pDataInfo) {
+  SStreamTimeAlignRequestStats* pStats = streamTimeAlignSourceStats(pExchange, pDataInfo);
+  if (pStats != NULL) streamTimeAlignMetricAdd(&pStats->sourceResetCount, 1);
+}
+
+static void streamTimeAlignFlushFetches(SExchangeInfo* pExchange, SSourceDataInfo* pDataInfo) {
+  SStreamTimeAlignRequestStats* pStats = streamTimeAlignSourceStats(pExchange, pDataInfo);
+  if (pStats == NULL) return;
+  uint64_t fetchCount = atomic_exchange_64(&pDataInfo->timeAlignFetchCount, 0);
+  streamTimeAlignMetricAdd(&pStats->sourceFetchCount, fetchCount);
+}
+
+static void streamTimeAlignRecordRows(SExchangeInfo* pExchange, SSourceDataInfo* pDataInfo, int64_t rows,
+                                      int32_t bytes) {
+  SStreamTimeAlignRequestStats* pStats = streamTimeAlignSourceStats(pExchange, pDataInfo);
+  if (pStats == NULL || rows < 0 || bytes < 0) return;
+  streamTimeAlignMetricAdd(&pStats->sourceRows, (uint64_t)rows);
+  streamTimeAlignMetricAdd(&pStats->sourceRspBytes, (uint64_t)bytes);
+}
 
 int32_t getExchangeReaderSourceOpType(const SOperatorInfo* pOperator) {
   if (pOperator == NULL || pOperator->operatorType != QUERY_NODE_PHYSICAL_PLAN_EXCHANGE || pOperator->info == NULL) {
@@ -353,56 +420,234 @@ static int32_t acceptReaderFetchResponse(SOperatorInfo* pOperator, SSourceDataIn
 static int32_t loadReaderGroupData(SOperatorInfo* pOperator);
 static int32_t adoptReaderBlockDescriptor(SSDataBlock* pBlock, const SSDataBlock* pTemplate);
 
-static int32_t releaseLocalExchangeBlock(SSDataBlock* pBlock, bool blockIsBorrowed, qTaskInfo_t taskHandle,
-                                         int32_t resultBlockIndex);
+/*
+ * A transferred local block is the producer's own result block, including any hidden reserve
+ * slots appended after the visible output columns (for example the primary timestamp a scan
+ * keeps for ordering). The exchange consumer is built from the exchange output descriptor, which
+ * carries only the visible output columns. When the layouts differ, copy the visible prefix into
+ * an exchange-owned block and return the producer block immediately; identical layouts keep the
+ * zero-copy handoff.
+ */
+static bool exchangeBlockMatchesOutput(const SSDataBlock* pBlock, const SSDataBlock* pOutput) {
+  if (pBlock == NULL || pOutput == NULL || pBlock->info.rowSize != pOutput->info.rowSize) {
+    return false;
+  }
+  int32_t blockCols = (int32_t)taosArrayGetSize(pBlock->pDataBlock);
+  int32_t outputCols = (int32_t)taosArrayGetSize(pOutput->pDataBlock);
+  if (blockCols != outputCols) {
+    return false;
+  }
+  for (int32_t i = 0; i < outputCols; ++i) {
+    const SColumnInfoData* pSrcCol = taosArrayGet(pBlock->pDataBlock, i);
+    const SColumnInfoData* pDstCol = taosArrayGet(pOutput->pDataBlock, i);
+    if (pSrcCol == NULL || pDstCol == NULL || pSrcCol->info.type != pDstCol->info.type ||
+        pSrcCol->info.bytes != pDstCol->info.bytes || pSrcCol->info.scale != pDstCol->info.scale ||
+        pSrcCol->info.precision != pDstCol->info.precision) {
+      return false;
+    }
+  }
+  return true;
+}
 
-static void discardLocalBlockFetchResponse(SDataBuf* pMsg, bool restoreDetachedBlock) {
+static int32_t projectLocalBlockToOutput(const SSDataBlock* pOutput, const SSDataBlock* pSrc, SSDataBlock** ppDst) {
+  *ppDst = NULL;
+  if (pOutput == NULL || pSrc == NULL || pSrc->info.rows <= 0) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  int32_t outputCols = (int32_t)taosArrayGetSize(pOutput->pDataBlock);
+  int32_t srcCols = (int32_t)taosArrayGetSize(pSrc->pDataBlock);
+  if (outputCols <= 0 || srcCols < outputCols) {
+    qError("local block has %d columns, exchange output requires %d, code:%s", srcCols, outputCols,
+           tstrerror(TSDB_CODE_QRY_INVALID_INPUT));
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  for (int32_t i = 0; i < outputCols; ++i) {
+    const SColumnInfoData* pSrcCol = taosArrayGet(pSrc->pDataBlock, i);
+    const SColumnInfoData* pDstCol = taosArrayGet(pOutput->pDataBlock, i);
+    if (pSrcCol == NULL || pDstCol == NULL || pSrcCol->info.type != pDstCol->info.type ||
+        pSrcCol->info.bytes != pDstCol->info.bytes || pSrcCol->info.scale != pDstCol->info.scale ||
+        pSrcCol->info.precision != pDstCol->info.precision) {
+      qError("local block column %d does not match exchange output schema, src type:%d bytes:%d, output type:%d bytes:%d, "
+             "code:%s", i, pSrcCol == NULL ? -1 : pSrcCol->info.type, pSrcCol == NULL ? -1 : pSrcCol->info.bytes,
+             pDstCol == NULL ? -1 : pDstCol->info.type, pDstCol == NULL ? -1 : pDstCol->info.bytes,
+             tstrerror(TSDB_CODE_QRY_INVALID_INPUT));
+      return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+  }
+  SSDataBlock* pDst = NULL;
+  int32_t code = createOneDataBlock(pOutput, false, &pDst);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  code = blockDataEnsureCapacity(pDst, (uint32_t)pSrc->info.rows);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = blockDataMergeNRows(pDst, pSrc, 0, (int32_t)pSrc->info.rows);
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(pDst);
+    return code;
+  }
+  pDst->info.id = pSrc->info.id;
+  pDst->info.window = pSrc->info.window;
+  pDst->info.dataLoad = pSrc->info.dataLoad;
+  pDst->info.scanFlag = pSrc->info.scanFlag;
+  pDst->info.scanPhase = pSrc->info.scanPhase;
+  pDst->info.blankFill = pSrc->info.blankFill;
+  pDst->info.smaSourceRows = pSrc->info.smaSourceRows;
+  pDst->info.version = pSrc->info.version;
+  pDst->info.childId = pSrc->info.childId;
+  pDst->info.calWin = pSrc->info.calWin;
+  pDst->info.watermark = pSrc->info.watermark;
+  TAOS_MEMCPY(pDst->info.parTbName, pSrc->info.parTbName, sizeof(pDst->info.parTbName));
+  *ppDst = pDst;
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * Check that a fetch response from a transferring producer is a well-formed frame.
+ *
+ * A transferred block travels inside an ordinary result frame -- the header the producer wrote, then
+ * the [compLen][rawLen] prefix, then the payload -- so this is the same frame the encoded path
+ * parses; only what the payload means differs, and that is known from the source's plan, not from
+ * the bytes.
+ *
+ * An empty frame is legitimate and means what it means everywhere else: the producer has nothing
+ * left to send. It carries no block, so it is not an error -- rejecting it would turn the ordinary
+ * end of a stream (or a query over a range with no data) into a protocol failure.
+ */
+static bool isLocalBlockFetchFrame(const void* pRspData, int32_t rspLen, SRetrieveTableRsp** ppHeader) {
+  if (pRspData == NULL || ppHeader == NULL || rspLen < (int32_t)sizeof(SRetrieveTableRsp)) {
+    return false;
+  }
+
+  SRetrieveTableRsp* pHeader = (SRetrieveTableRsp*)pRspData;
+  if (pHeader->numOfBlocks < 0 || pHeader->numOfRows < 0) {
+    return false;
+  }
+  if (pHeader->compLen != rspLen - (int32_t)sizeof(SRetrieveTableRsp)) {
+    return false;
+  }
+
+  *ppHeader = pHeader;
+  return true;
+}
+
+/* Pull one handed-over block unit out of the payload; advances *ppPayload. */
+static bool extractLocalBlockUnit(const char** ppPayload, const char* pPayloadEnd, SLocalFetchBlock* pOut) {
+  const char* pPayload = *ppPayload;
+  if (pPayloadEnd - pPayload < PAYLOAD_PREFIX_LEN + (int64_t)sizeof(SLocalFetchBlock)) {
+    return false;
+  }
+
+  int32_t unitLen = 0;
+  int32_t unitRawLen = 0;
+  memcpy(&unitLen, pPayload, sizeof(unitLen));
+  memcpy(&unitRawLen, pPayload + sizeof(unitLen), sizeof(unitRawLen));
+  if (unitLen != (int32_t)sizeof(SLocalFetchBlock) || unitRawLen != (int32_t)sizeof(SLocalFetchBlock)) {
+    return false;
+  }
+
+  memcpy(pOut, pPayload + PAYLOAD_PREFIX_LEN, sizeof(*pOut));
+  if (pOut->magic != LOCAL_FETCH_BLOCK_MAGIC || pOut->pBlock == NULL) {
+    return false;
+  }
+  *ppPayload = pPayload + PAYLOAD_PREFIX_LEN + sizeof(SLocalFetchBlock);
+  return true;
+}
+
+static void discardLocalBlockFetchResponse(SDataBuf* pMsg) {
   if (pMsg == NULL || pMsg->pData == NULL) {
     return;
   }
 
-  if (pMsg->len >= (int32_t)sizeof(SLocalFetchBlock)) {
-    SLocalFetchBlock* pLocal = (SLocalFetchBlock*)pMsg->pData;
-    if (pLocal->magic == LOCAL_FETCH_BLOCK_MAGIC) {
-      (void)releaseLocalExchangeBlock(pLocal->pBlock, pLocal->blockIsBorrowed,
-                                      restoreDetachedBlock ? pLocal->taskHandle : NULL,
-                                      restoreDetachedBlock ? pLocal->resultBlockIndex : -1);
-      pLocal->pBlock = NULL;
+  SRetrieveTableRsp* pHeader = NULL;
+  int32_t            returned = 0;
+  if (isLocalBlockFetchFrame(pMsg->pData, pMsg->len, &pHeader)) {
+    const char* pPayload = pHeader->data;
+    const char* pPayloadEnd = pHeader->data + pHeader->compLen;
+    for (int32_t i = 0; i < pHeader->numOfBlocks; ++i) {
+      SLocalFetchBlock local = {0};
+      if (!extractLocalBlockUnit(&pPayload, pPayloadEnd, &local)) {
+        break;
+      }
+      // The block was transferred to us and never published, so this exchange is its holder and
+      // gives it back to the task that produced it.
+      qReturnHandoffBlockByIds(&local.origin, local.pBlock);
+      ++returned;
     }
+    qDebug("discarding a fetched local response, blocks:%d(returned:%d), rows:%" PRId64 ", completed:%d, len:%d",
+          pHeader->numOfBlocks, returned, pHeader->numOfRows, pHeader->completed, pMsg->len);
   }
 
-  taosMemoryFreeClear(pMsg->pData);
+  releaseFetchPayload(&pMsg->pData, pMsg->rpcOwned);
 }
 
 static int32_t loadLocalBlockFetchResponse(SSourceDataInfo* pDataInfo, SDataBuf* pMsg) {
-  if (pDataInfo == NULL || pMsg == NULL || pMsg->pData == NULL || pMsg->len < (int32_t)sizeof(SLocalFetchBlock)) {
+  if (pDataInfo == NULL || pMsg == NULL || pMsg->pData == NULL) {
     return TSDB_CODE_QRY_INVALID_MSG;
   }
 
-  SLocalFetchBlock* pLocal = (SLocalFetchBlock*)pMsg->pData;
-  if (pLocal->magic != LOCAL_FETCH_BLOCK_MAGIC) {
+  SRetrieveTableRsp* pHeader = NULL;
+  if (!isLocalBlockFetchFrame(pMsg->pData, pMsg->len, &pHeader)) {
     return TSDB_CODE_QRY_INVALID_MSG;
   }
 
-  SRetrieveTableRsp* pRsp = taosMemoryCalloc(1, sizeof(SRetrieveTableRsp));
-  if (pRsp == NULL) {
-    (void)releaseLocalExchangeBlock(pLocal->pBlock, pLocal->blockIsBorrowed, pLocal->taskHandle,
-                                    pLocal->resultBlockIndex);
-    pLocal->pBlock = NULL;
-    return terrno;
+  const char* pPayload = pHeader->data;
+  const char* pPayloadEnd = pHeader->data + pHeader->compLen;
+  if (pHeader->compLen != pHeader->numOfBlocks * (int32_t)(PAYLOAD_PREFIX_LEN + sizeof(SLocalFetchBlock))) {
+    return TSDB_CODE_QRY_INVALID_MSG;
+  }
+  if (pHeader->numOfBlocks > 0 && pDataInfo->pLocalBlocks == NULL) {
+    pDataInfo->pLocalBlocks = taosArrayInit(pHeader->numOfBlocks, sizeof(SLocalFetchBlock));
+    if (NULL == pDataInfo->pLocalBlocks) {
+      return terrno;
+    }
   }
 
-  pDataInfo->pBlock = pLocal->pBlock;
-  pDataInfo->localTaskHandle = pLocal->taskHandle;
-  pDataInfo->localResultBlockIndex = pLocal->resultBlockIndex;
-  pDataInfo->localBlockIsBorrowed = pLocal->blockIsBorrowed;
-  pDataInfo->pRsp = pRsp;
-  pRsp->numOfRows = pDataInfo->pBlock ? pDataInfo->pBlock->info.rows : 0;
-  pRsp->numOfCols = pDataInfo->pBlock ? taosArrayGetSize(pDataInfo->pBlock->pDataBlock) : 0;
-  pRsp->numOfBlocks = pDataInfo->pBlock ? 1 : 0;
-  pRsp->completed = pLocal->queryEnd;
-  pDataInfo->rspLen = sizeof(SRetrieveTableRsp);
-  taosMemoryFreeClear(pMsg->pData);
+  /* Checked before this response is added: an exchange that still holds a previous response has
+   * lost track of what it consumed. */
+  if (pDataInfo->pRsp != NULL || (pDataInfo->pLocalBlocks != NULL && taosArrayGetSize(pDataInfo->pLocalBlocks) > 0)) {
+    qWarn("%s fetch response overwrites an unconsumed response, source:%d, prevRows:%" PRId64
+          ", prevBlocks:%d, pendingBlocks:%d",
+          pDataInfo->taskId == NULL ? "" : pDataInfo->taskId, pDataInfo->index,
+          pDataInfo->pRsp == NULL ? 0 : pDataInfo->pRsp->numOfRows,
+          pDataInfo->pRsp == NULL ? 0 : pDataInfo->pRsp->numOfBlocks,
+          pDataInfo->pLocalBlocks == NULL ? 0 : (int32_t)taosArrayGetSize(pDataInfo->pLocalBlocks));
+  }
+
+  /* A failure below leaves every block in the frame, where the caller's discard walk releases the
+   * whole payload. Entries already queued here point at those same blocks, so the queue is
+   * dropped without returning them, or they would go home twice. */
+  int64_t blockRows = 0;
+  for (int32_t i = 0; i < pHeader->numOfBlocks; ++i) {
+    SLocalFetchBlock local = {0};
+    if (!extractLocalBlockUnit(&pPayload, pPayloadEnd, &local)) {
+      taosArrayClear(pDataInfo->pLocalBlocks);
+      return TSDB_CODE_QRY_INVALID_MSG;
+    }
+    blockRows += local.pBlock->info.rows;
+    if (NULL == taosArrayPush(pDataInfo->pLocalBlocks, &local)) {
+      taosArrayClear(pDataInfo->pLocalBlocks);
+      return terrno;
+    }
+  }
+  if (pPayload != pPayloadEnd) {
+    taosArrayClear(pDataInfo->pLocalBlocks);
+    return TSDB_CODE_QRY_INVALID_MSG;
+  }
+  if (pHeader->numOfBlocks > 0 && pHeader->numOfRows != blockRows) {
+    qWarn("handed-over batch row count changed in flight, frameRows:%" PRId64 ", blockRows:%" PRId64
+          ", blocks:%d, source:%d",
+          pHeader->numOfRows, blockRows, pHeader->numOfBlocks, pDataInfo->index);
+  }
+
+  // The response buffer becomes the source's response, exactly as it does for an encoded fetch: the
+  // header is already normalized and everything downstream reads it as it reads any other. The
+  // blocks of this batch wait in pLocalBlocks in arrival order.
+  pDataInfo->pRsp = pHeader;
+  pDataInfo->rspLen = pMsg->len;
+  pDataInfo->rspRpcOwned = pMsg->rpcOwned;
+  pMsg->pData = NULL;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -411,6 +656,15 @@ static bool isVstbWinScan(SSourceDataInfo* pDataInfo) { return pDataInfo->type =
 static bool isVstbAggScan(SSourceDataInfo* pDataInfo) { return pDataInfo->type == EX_SRC_TYPE_VSTB_AGG_SCAN; }
 static bool isVstbTagScan(SSourceDataInfo* pDataInfo) { return pDataInfo->type == EX_SRC_TYPE_VSTB_TAG_SCAN; }
 static bool isStbJoinScan(SSourceDataInfo* pDataInfo) { return pDataInfo->type == EX_SRC_TYPE_STB_JOIN_SCAN; }
+
+/* A fetch that names one execution shard of its source task: the virtual-stable scans and the
+ * stable join's parameter-driven data scans. The DQC above them decides the shard id. */
+static bool isDynamicShardFetchSource(const SSourceDataInfo* pDataInfo) {
+  return NULL != pDataInfo &&
+         (EX_SRC_TYPE_VSTB_SCAN == pDataInfo->type || EX_SRC_TYPE_VSTB_SYS_SCAN == pDataInfo->type ||
+          EX_SRC_TYPE_STB_JOIN_SCAN == pDataInfo->type) &&
+         pDataInfo->dynShardId >= 0;
+}
 
 static bool isStrictRunnerFetchType(int8_t type) {
   return type == STREAM_RUNNER_FETCH_DATA || type == STREAM_RUNNER_FETCH_EOG || type == STREAM_RUNNER_FETCH_BATCH;
@@ -429,7 +683,7 @@ static bool isStrictMultiGroupRunnerSource(const SOperatorInfo* pOperator, int32
 
   const SExchangeInfo*         pExchangeInfo = pOperator->info;
   const SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, sourceIndex);
-  return pSource != NULL && DOWNSTREAM_SOURCE_FETCH_TYPE(pSource->fetchMsgType) == TDMT_STREAM_FETCH_FROM_RUNNER;
+  return pSource != NULL && pSource->fetchMsgType == TDMT_STREAM_FETCH_FROM_RUNNER;
 }
 
 static int32_t normalizeFetchResponseHeader(SRetrieveTableRsp* pRsp, int32_t rspLen) {
@@ -470,40 +724,21 @@ static int32_t getLocalFetchResponseLen(const void* pData, uint32_t* pRspLen) {
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t releaseLocalExchangeBlock(SSDataBlock* pBlock, bool blockIsBorrowed, qTaskInfo_t taskHandle,
-                                         int32_t resultBlockIndex) {
-  if (pBlock == NULL) {
-    return TSDB_CODE_SUCCESS;
-  }
-
-  if (blockIsBorrowed) {
-    blockDataRecycle(pBlock);
-    return TSDB_CODE_SUCCESS;
-  }
-
-  if (taskHandle != NULL && resultBlockIndex >= 0) {
-    int32_t code = qRestoreExecTaskResultBlock(taskHandle, resultBlockIndex, pBlock);
-    if (code == TSDB_CODE_SUCCESS) {
-      return code;
-    }
-
-    qError("failed to restore local exchange block:%p slot:%d code:%x - %s", pBlock, resultBlockIndex, code,
-           tstrerror(code));
-  }
-
-  blockDataDestroy(pBlock);
-  return TSDB_CODE_SUCCESS;
-}
-
 static void clearSourceResponse(SSourceDataInfo* pDataInfo) {
   if (pDataInfo == NULL) return;
-  taosMemoryFreeClear(pDataInfo->pRsp);
-  (void)releaseLocalExchangeBlock(pDataInfo->pBlock, pDataInfo->localBlockIsBorrowed,
-                                  pDataInfo->localTaskHandle, pDataInfo->localResultBlockIndex);
-  pDataInfo->pBlock = NULL;
-  pDataInfo->localTaskHandle = NULL;
-  pDataInfo->localResultBlockIndex = -1;
-  pDataInfo->localBlockIsBorrowed = false;
+  releaseFetchPayload((void**)&pDataInfo->pRsp, pDataInfo->rspRpcOwned);
+  pDataInfo->rspRpcOwned = 0;
+  // Blocks in the queue are transferred blocks the exchange still holds; releasing them means
+  // giving them back to the task that produced them.
+  if (pDataInfo->pLocalBlocks != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pDataInfo->pLocalBlocks); ++i) {
+      SLocalFetchBlock* pBlock = taosArrayGet(pDataInfo->pLocalBlocks, i);
+      if (pBlock != NULL) {
+        qReturnHandoffBlockByIds(&pBlock->origin, pBlock->pBlock);
+      }
+    }
+    taosArrayClear(pDataInfo->pLocalBlocks);
+  }
   pDataInfo->rspLen = 0;
 }
 
@@ -517,40 +752,49 @@ static int32_t findRecycledBlock(const SArray* pRecycledBlocks, const SSDataBloc
 }
 
 static bool isLocalBlockExchangeSource(const SDownstreamSourceNode* pSource) {
-  return NULL != pSource && pSource->localExec && (pSource->fetchMsgType & DOWNSTREAM_SOURCE_LOCAL_BLOCK_FLAG);
+  // The plan is the only thing that decides how a source's blocks travel. There is no "local
+  // execution" heuristic left: a source whose blocks are handed over says so, and one that does
+  // not is an ordinary fetch no matter where it runs.
+  return NULL != pSource && pSource->blockHandoff == BLOCK_HANDOFF_TRANSFER;
 }
 
-static bool isBorrowedLocalBlock(const SExchangeInfo* pExchangeInfo, const SSDataBlock* pBlock) {
-  if (pExchangeInfo->pLocalBlockLeases == NULL || pBlock == NULL) {
-    return false;
+static int32_t findTransferredBlockIndex(const SExchangeInfo* pExchangeInfo, const SSDataBlock* pBlock) {
+  if (pExchangeInfo == NULL || pExchangeInfo->pInFlight == NULL || pBlock == NULL) {
+    return -1;
   }
 
-  int32_t numOfLeases = taosArrayGetSize(pExchangeInfo->pLocalBlockLeases);
-  for (int32_t i = 0; i < numOfLeases; ++i) {
-    SExchangeLocalBlockLease* pLease = taosArrayGet(pExchangeInfo->pLocalBlockLeases, i);
-    if (pLease != NULL && pLease->blockIsBorrowed && pLease->pBlock == pBlock) {
-      return true;
+  int32_t numOfBlocks = taosArrayGetSize(pExchangeInfo->pInFlight);
+  for (int32_t i = 0; i < numOfBlocks; ++i) {
+    const SExchangeInFlightBlock* pEntry = taosArrayGet(pExchangeInfo->pInFlight, i);
+    if (pEntry != NULL && pEntry->pBlock == pBlock) {
+      return i;
     }
   }
 
-  return false;
+  return -1;
 }
 
-static const SExchangeLocalBlockLease* findLocalBlockLease(const SExchangeInfo* pExchangeInfo,
-                                                            const SSDataBlock* pBlock) {
-  if (pExchangeInfo == NULL || pExchangeInfo->pLocalBlockLeases == NULL || pBlock == NULL) {
-    return NULL;
+/*
+ * Release one block this exchange is holding.
+ *
+ * A block that arrived by transfer belongs to the task that produced it, and the in-flight entry is
+ * the only record of who that is, so it goes back there. Anything else was filled here (decoded from
+ * a fetch response) and is this exchange's own memory, so it is destroyed.
+ */
+static void releaseExchangeBlock(SExchangeInfo* pExchangeInfo, SSDataBlock* pBlock) {
+  if (pBlock == NULL) {
+    return;
   }
 
-  int32_t numOfLeases = taosArrayGetSize(pExchangeInfo->pLocalBlockLeases);
-  for (int32_t i = 0; i < numOfLeases; ++i) {
-    const SExchangeLocalBlockLease* pLease = taosArrayGet(pExchangeInfo->pLocalBlockLeases, i);
-    if (pLease != NULL && pLease->pBlock == pBlock) {
-      return pLease;
-    }
+  int32_t index = findTransferredBlockIndex(pExchangeInfo, pBlock);
+  if (index < 0) {
+    blockDataDestroy(pBlock);
+    return;
   }
 
-  return NULL;
+  SExchangeInFlightBlock* pEntry = taosArrayGet(pExchangeInfo->pInFlight, index);
+  qReturnHandoffBlockByIds(pEntry->hasOrigin ? &pEntry->origin : NULL, pBlock);
+  taosArrayRemove(pExchangeInfo->pInFlight, index);
 }
 
 static void clearExchangeBlockList(SExchangeInfo* pExchangeInfo, SArray* pBlocks) {
@@ -558,16 +802,12 @@ static void clearExchangeBlockList(SExchangeInfo* pExchangeInfo, SArray* pBlocks
     return;
   }
 
+  // Every block in these lists is held by the exchange, so every one of them is released here: back
+  // to its producer when it came in by transfer, destroyed when the exchange built it.
   int32_t numOfBlocks = taosArrayGetSize(pBlocks);
   for (int32_t i = 0; i < numOfBlocks; ++i) {
     SSDataBlock* pBlock = taosArrayGetP(pBlocks, i);
-    const SExchangeLocalBlockLease* pLease = findLocalBlockLease(pExchangeInfo, pBlock);
-    if (pLease != NULL) {
-      (void)releaseLocalExchangeBlock(pBlock, pLease->blockIsBorrowed, pLease->taskHandle,
-                                      pLease->resultBlockIndex);
-    } else {
-      blockDataDestroy(pBlock);
-    }
+    releaseExchangeBlock(pExchangeInfo, pBlock);
   }
   taosArrayClear(pBlocks);
 }
@@ -576,7 +816,9 @@ static SSDataBlock* popExchangeOwnedRecycledBlock(SExchangeInfo* pExchangeInfo) 
   int32_t numOfBlocks = taosArrayGetSize(pExchangeInfo->pRecycledBlocks);
   for (int32_t i = numOfBlocks - 1; i >= 0; --i) {
     SSDataBlock* pBlock = taosArrayGetP(pExchangeInfo->pRecycledBlocks, i);
-    if (isBorrowedLocalBlock(pExchangeInfo, pBlock)) {
+    // A transferred block carries the producer's layout; it can never stand in for a block this
+    // exchange fills itself.
+    if (findTransferredBlockIndex(pExchangeInfo, pBlock) >= 0) {
       continue;
     }
 
@@ -590,46 +832,39 @@ static SSDataBlock* popExchangeOwnedRecycledBlock(SExchangeInfo* pExchangeInfo) 
 static void destroyRecycledVtableBlocks(SExchangeInfo* pExchangeInfo) {
   for (int32_t i = taosArrayGetSize(pExchangeInfo->pRecycledBlocks) - 1; i >= 0; --i) {
     SSDataBlock* pBlock = taosArrayGetP(pExchangeInfo->pRecycledBlocks, i);
-    // Local leases must be returned through their original owner, including task result slots.
-    if (findLocalBlockLease(pExchangeInfo, pBlock) != NULL) continue;
+    // Transferred blocks must go back through their original owner, including task result slots.
+    if (findTransferredBlockIndex(pExchangeInfo, pBlock) >= 0) continue;
     taosArrayRemove(pExchangeInfo->pRecycledBlocks, i);
     blockDataDestroy(pBlock);
   }
 }
 
+/*
+ * Release every in-flight transferred block that the consumer has finished reading.
+ *
+ * A transferred block is in flight from the moment this exchange accepts it until it has been moved
+ * to pRecycledBlocks, which happens when the exchange hands out the next block. Up to that point the
+ * downstream consumer still reads it, so releasing it earlier would hand back live rows.
+ */
 static int32_t restoreRecycledLocalBlocks(SExchangeInfo* pExchangeInfo) {
-  if (NULL == pExchangeInfo->pLocalBlockLeases) {
+  if (NULL == pExchangeInfo->pInFlight) {
     return TSDB_CODE_SUCCESS;
   }
 
   int32_t i = 0;
-  while (i < taosArrayGetSize(pExchangeInfo->pLocalBlockLeases)) {
-    SExchangeLocalBlockLease* pLease = taosArrayGet(pExchangeInfo->pLocalBlockLeases, i);
-    if (NULL == pLease) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  while (i < taosArrayGetSize(pExchangeInfo->pInFlight)) {
+    SExchangeInFlightBlock* pEntry = taosArrayGet(pExchangeInfo->pInFlight, i);
+    if (NULL == pEntry || NULL == pEntry->pBlock) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
 
-    int32_t recycledIndex = findRecycledBlock(pExchangeInfo->pRecycledBlocks, pLease->pBlock);
+    int32_t recycledIndex = findRecycledBlock(pExchangeInfo->pRecycledBlocks, pEntry->pBlock);
     if (recycledIndex < 0) {
       ++i;
       continue;
     }
 
-    if (pLease->resultBlockIndex < 0) {
-      if (pLease->blockIsBorrowed) {
-        blockDataRecycle(pLease->pBlock);
-      } else {
-        blockDataDestroy(pLease->pBlock);
-      }
-    } else if (!pLease->blockIsBorrowed) {
-      int32_t code = qRestoreExecTaskResultBlock(pLease->taskHandle, pLease->resultBlockIndex, pLease->pBlock);
-      if (code != TSDB_CODE_SUCCESS) {
-        qError("failed to restore local exchange block:%p slot:%d code:%x - %s", pLease->pBlock,
-               pLease->resultBlockIndex, code, tstrerror(code));
-        return code;
-      }
-    }
-
     taosArrayRemove(pExchangeInfo->pRecycledBlocks, recycledIndex);
-    taosArrayRemove(pExchangeInfo->pLocalBlockLeases, i);
+    qReturnHandoffBlockByIds(pEntry->hasOrigin ? &pEntry->origin : NULL, pEntry->pBlock);
+    taosArrayRemove(pExchangeInfo->pInFlight, i);
   }
 
   return TSDB_CODE_SUCCESS;
@@ -693,8 +928,11 @@ static void clearExchangeResultState(SOperatorInfo* pOperator, SExchangeInfo* pE
   taosArrayClearEx(pExchangeInfo->pMultiGroupResultList, destroyExchangeMultiGroupResult);
   clearExchangeBlockList(pExchangeInfo, pExchangeInfo->pResultBlockList);
   clearExchangeBlockList(pExchangeInfo, pExchangeInfo->pRecycledBlocks);
-  if (NULL != pExchangeInfo->pLocalBlockLeases) {
-    taosArrayClear(pExchangeInfo->pLocalBlockLeases);
+  // Every in-flight block is also in one of the two lists just released, and releasing a block
+  // removes its entry, so nothing should be left. Clearing is bookkeeping for the case where an
+  // entry somehow outlived its block: its block is gone either way.
+  if (NULL != pExchangeInfo->pInFlight) {
+    taosArrayClear(pExchangeInfo->pInFlight);
   }
 }
 
@@ -863,7 +1101,8 @@ static int32_t popExchangeMultiGroupResult(SOperatorInfo* pOperator, SSDataBlock
   if (taosArrayGetSize(pExchangeInfo->pMultiGroupResultList) == 0) return TSDB_CODE_SUCCESS;
 
   // The previously returned block expires at the next getNext/pop. Batch DATA owns a fresh decoded block.
-  taosArrayClearEx(pExchangeInfo->pRecycledBlocks, freeBlock);
+  // Recycled blocks may include transferred ones, so each goes back to wherever it came from.
+  clearExchangeBlockList(pExchangeInfo, pExchangeInfo->pRecycledBlocks);
   SExchangeMultiGroupResult* pQueued = taosArrayGet(pExchangeInfo->pMultiGroupResultList, 0);
   if (pQueued == NULL || pQueued->pBlock == NULL) return TSDB_CODE_INVALID_MSG;
   SExchangeMultiGroupResult result = *pQueued;
@@ -996,8 +1235,16 @@ static void streamSequenciallyLoadRemoteData(SOperatorInfo* pOperator,
 
       int64_t currSeqId = atomic_load_64(&pExchangeInfo->seqId);
       if (pDataInfo->seqId != currSeqId) {
-        qDebug("%s seq rsp reqId %" PRId64 " mismatch with exchange %p curr seqId %" PRId64 ", ignore it", 
-            GET_TASKID(pTaskInfo), pDataInfo->seqId, pExchangeInfo, currSeqId);
+        if (pDataInfo->pRsp != NULL) {
+          pExchangeInfo->droppedRows += pDataInfo->pRsp->numOfRows;
+        }
+        ++pExchangeInfo->droppedResponses;
+        if (pExchangeInfo->droppedResponses <= 10 || pExchangeInfo->droppedResponses % 1000 == 0) {
+          qDebug("%s seq rsp reqId %" PRId64 " mismatch with exchange %p curr seqId %" PRId64
+                ", dropped responses:%" PRId64 ", dropped rows:%" PRId64,
+                GET_TASKID(pTaskInfo), pDataInfo->seqId, pExchangeInfo, currSeqId,
+                pExchangeInfo->droppedResponses, pExchangeInfo->droppedRows);
+        }
         clearSourceResponse(pDataInfo);
         continue;
       }
@@ -1005,6 +1252,7 @@ static void streamSequenciallyLoadRemoteData(SOperatorInfo* pOperator,
       break;
     }
 
+    streamTimeAlignFlushFetches(pExchangeInfo, pDataInfo);
     SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, pExchangeInfo->current);
     if (!pSource) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
@@ -1040,6 +1288,7 @@ static void streamSequenciallyLoadRemoteData(SOperatorInfo* pOperator,
         TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
       }
       updateLoadRemoteInfo(pLoadInfo, pRsp->numOfRows, pRsp->compLen, startTs, pOperator);
+      streamTimeAlignRecordRows(pExchangeInfo, pDataInfo, pRsp->numOfRows, pRsp->compLen);
       pDataInfo->totalRows += pRsp->numOfRows;
       pExchangeInfo->current++;
       clearSourceResponse(pDataInfo);
@@ -1048,6 +1297,10 @@ static void streamSequenciallyLoadRemoteData(SOperatorInfo* pOperator,
     }
 
     if (pRsp->numOfRows == 0) {
+      if (!pRsp->completed) {
+        qDebug("%s empty fetch response without completion, source:%d, shard:%d, blocks:%d, rowsOfSource:%" PRIu64,
+              GET_TASKID(pTaskInfo), pDataInfo->index, pSource->outputShardId, pRsp->numOfBlocks, pDataInfo->totalRows);
+      }
       qDebug("exhausted %p,%s vgId:%d, clientId:0x%" PRIx64 " taskID:0x%" PRIx64
              " execId:%d idx %d of total completed, rowsOfSource:%" PRIu64 ", totalRows:%" PRIu64 " try next", pDataInfo,
              GET_TASKID(pTaskInfo), pSource->addr.nodeId, pSource->clientId, pSource->taskId, pSource->execId,
@@ -1088,6 +1341,7 @@ static void streamSequenciallyLoadRemoteData(SOperatorInfo* pOperator,
     }
 
     updateLoadRemoteInfo(pLoadInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen, startTs, pOperator);
+    streamTimeAlignRecordRows(pExchangeInfo, pDataInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen);
     pDataInfo->totalRows += pRetrieveRsp->numOfRows;
 
     pExchangeInfo->current++;
@@ -1259,11 +1513,21 @@ static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeIn
 
       int64_t currSeqId = atomic_load_64(&pExchangeInfo->seqId);
       if (pDataInfo->seqId != currSeqId) {
-        qDebug("concurrent rsp reqId %" PRId64 " mismatch with exchange %p curr seqId %" PRId64 ", ignore it", pDataInfo->seqId, pExchangeInfo, currSeqId);
+        if (pDataInfo->pRsp != NULL) {
+          pExchangeInfo->droppedRows += pDataInfo->pRsp->numOfRows;
+        }
+        ++pExchangeInfo->droppedResponses;
+        if (pExchangeInfo->droppedResponses <= 10 || pExchangeInfo->droppedResponses % 1000 == 0) {
+          qDebug("%s concurrent rsp reqId %" PRId64 " mismatch with exchange %p curr seqId %" PRId64
+                ", dropped responses:%" PRId64 ", dropped rows:%" PRId64,
+                GET_TASKID(pTaskInfo), pDataInfo->seqId, pExchangeInfo, currSeqId,
+                pExchangeInfo->droppedResponses, pExchangeInfo->droppedRows);
+        }
         clearSourceResponse(pDataInfo);
         break;
       }
 
+      streamTimeAlignFlushFetches(pExchangeInfo, pDataInfo);
       if (pDataInfo->code != TSDB_CODE_SUCCESS) {
         code = pDataInfo->code;
         copySourceExtErrMsg(pTaskInfo, pDataInfo);
@@ -1282,6 +1546,11 @@ static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeIn
       }
       if (pRsp->numOfRows == 0) {
         // Legacy Stream Runner Fetch signals EOF with an empty response even without completed.
+        if (!pRsp->completed) {
+          qDebug("%s empty fetch response without completion, source:%d, shard:%d, blocks:%d, rowsOfSource:%" PRIu64,
+                GET_TASKID(pTaskInfo), pDataInfo->index, pSource->outputShardId, pRsp->numOfBlocks,
+                pDataInfo->totalRows);
+        }
         bool twoPassRetry = (pExchangeInfo->twoPassExchange && !pRsp->completed);
         if (twoPassRetry || (NULL != pDataInfo->pSrcUidList && !isVstbScan(pDataInfo))) {
           // two-pass exchange: phase-2 remote re-runs cquery async, the first fetch may return
@@ -1326,7 +1595,8 @@ static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeIn
           pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
           // Free the consumed empty rsp before resending: loadRemoteDataCallback overwrites
           // pDataInfo->pRsp without freeing the old one, so every retry round would leak it.
-          taosMemoryFreeClear(pDataInfo->pRsp);
+          releaseFetchPayload((void**)&pDataInfo->pRsp, pDataInfo->rspRpcOwned);
+          pDataInfo->rspRpcOwned = 0;
           code = isLocalBlockExchangeSource(pSource)
                      ? sendLocalBlockFetchDataRequest(pOperator, i)
                      : doSendFetchDataRequest(pExchangeInfo, pTaskInfo, i);
@@ -1351,6 +1621,7 @@ static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeIn
 
       SRetrieveTableRsp* pRetrieveRsp = pDataInfo->pRsp;
       updateLoadRemoteInfo(pLoadInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen, pDataInfo->startTime, pOperator);
+      streamTimeAlignRecordRows(pExchangeInfo, pDataInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen);
       pDataInfo->totalRows += pRetrieveRsp->numOfRows;
 
       if (pRsp->completed == 1) {
@@ -1393,6 +1664,7 @@ static void concurrentlyLoadRemoteDataImpl(SOperatorInfo* pOperator, SExchangeIn
     }
     if (complete1 == totalSources) {
       qDebug("all sources are completed, %s", GET_TASKID(pTaskInfo));
+      setAllSourcesCompleted(pOperator);
       return;
     }
   }
@@ -1509,10 +1781,14 @@ static int32_t processExchangeLoadedBlock(SOperatorInfo* pOperator, SSDataBlock*
     return TSDB_CODE_SUCCESS;
   }
 
+  int64_t inRows = blockDataGetNumOfRows(pBlock);
   code = doFilter(pBlock, pOperator->exprSupp.pFilterInfo, NULL, NULL);
   if (code != TSDB_CODE_SUCCESS) return code;
+  int64_t afterFilter = blockDataGetNumOfRows(pBlock);
+  pExchangeInfo->filteredRows += inRows - afterFilter;
 
-  if (blockDataGetNumOfRows(pBlock) == 0) {
+  if (afterFilter == 0) {
+    ++pExchangeInfo->zeroRowBlocks;
     qDebug("rows 0 block got, continue next load");
     *pContinue = true;
     return TSDB_CODE_SUCCESS;
@@ -1520,12 +1796,19 @@ static int32_t processExchangeLoadedBlock(SOperatorInfo* pOperator, SSDataBlock*
 
   SLimitInfo* pLimitInfo = &pExchangeInfo->limitInfo;
   if (hasLimitOffsetInfo(pLimitInfo)) {
+    if (!pExchangeInfo->limitLogged) {
+      pExchangeInfo->limitLogged = true;
+      qDebug("%s exchange applies a limit to fetched rows, rows:%" PRId64 ", limit:%" PRId64 ", slimit:%" PRId64,
+            GET_TASKID(pOperator->pTaskInfo), afterFilter, pLimitInfo->limit.limit, pLimitInfo->slimit.limit);
+    }
     int32_t status = handleLimitOffset(pOperator, pLimitInfo, pBlock, false);
     if (status == PROJECT_RETRIEVE_CONTINUE) {
       qDebug("limit retrieve continue");
+      pExchangeInfo->filteredRows += blockDataGetNumOfRows(pBlock);
       *pContinue = true;
     } else if (status == PROJECT_RETRIEVE_DONE) {
       if (pBlock->info.rows == 0) {
+        pExchangeInfo->filteredRows += afterFilter;
         setOperatorCompleted(pOperator);
       } else {
         *ppRes = pBlock;
@@ -1534,6 +1817,9 @@ static int32_t processExchangeLoadedBlock(SOperatorInfo* pOperator, SSDataBlock*
   } else {
     *ppRes = pBlock;
     qDebug("block with rows %" PRId64 " returned in exechange", pBlock->info.rows);
+  }
+  if (*ppRes != NULL) {
+    pExchangeInfo->emittedRows += (*ppRes)->info.rows;
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -1562,6 +1848,13 @@ static int32_t loadRemoteDataNext(SOperatorInfo* pOperator, SSDataBlock** ppRes)
   while (1) {
     SSDataBlock* pBlock = doLoadRemoteDataImpl(pOperator);
     if (pBlock == NULL) {
+      if (pOperator->status != OP_EXEC_DONE) {
+        qDebug("%s exchange returns NULL before all sources completed, status:%d, listBlocks:%d, loadRows:%" PRIu64
+              ", %s",
+              GET_TASKID(pTaskInfo), (int32_t)pOperator->status,
+              pExchangeInfo->pResultBlockList == NULL ? 0 : (int32_t)taosArrayGetSize(pExchangeInfo->pResultBlockList),
+              pExchangeInfo->loadInfo.totalRows, pTaskInfo->id.str);
+      }
       (*ppRes) = NULL;
       return code;
     }
@@ -1612,9 +1905,12 @@ static int32_t initDataSource(int32_t numOfSources, SExchangeInfo* pInfo, const 
     dataInfo.status = EX_SOURCE_DATA_NOT_READY;
     dataInfo.taskId = pInfo->pTaskId;
     dataInfo.index = i;
+    /* No fetch parameter has named a shard yet: read the source's whole stream until one does. */
+    dataInfo.dynShardId = -1;
     SSourceDataInfo* pDs = taosArrayPush(pInfo->pSourceDataInfo, &dataInfo);
     if (pDs == NULL) {
       taosArrayDestroyEx(pInfo->pSourceDataInfo, freeSourceDataInfo);
+      pInfo->pSourceDataInfo = NULL;
       return terrno;
     }
     qDebug("init source data info %d, pDs:%p, status:%d", i, pDs, pDs->status);
@@ -1623,12 +1919,51 @@ static int32_t initDataSource(int32_t numOfSources, SExchangeInfo* pInfo, const 
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t initExchangeOperator(SExchangePhysiNode* pExNode, SExchangeInfo* pInfo, const char* id) {
-  size_t numOfSources = LIST_LENGTH(pExNode->pSrcEndPoints);
+/*
+ * Whether this consumer owns the given source. A consumer of an exchange carries the ordinal
+ * range of the producer's published shards it was assigned; one consumer may own several of
+ * them, so the range, not a single shard id, is what decides. A degenerate range keeps the
+ * legacy exact-id reading for callers that only ever stamped one shard.
+ */
+static bool exchangeSourceOwnedByShard(const SExecTaskInfo* pTaskInfo, const SDownstreamSourceNode* pSource) {
+  int32_t begin = pTaskInfo->paraRange.range.ordinal.begin;
+  int32_t end = pTaskInfo->paraRange.range.ordinal.end;
+  if (end > begin) {
+    return pSource->outputShardId >= begin && pSource->outputShardId < end;
+  }
+  return pSource->outputShardId == pTaskInfo->inputShardId;
+}
 
-  if (numOfSources == 0) {
+static int32_t initExchangeOperator(SExchangePhysiNode* pExNode, SExchangeInfo* pInfo, const SExecTaskInfo* pTaskInfo,
+                                    const char* id) {
+  /*
+   * Only an exchange that names a parallel producer shard may be filtered by the consumer's
+   * input range: either it carries the producer contract, or the qworker armed the range filter
+   * on a contractless exchange when it cloned the fragment per published shard. A consumer
+   * fragment can also contain ordinary exchanges -- the stable join's table-scan feeds carry
+   * per-pair uid parameters -- and those publish one unsharded stream that every consumer must
+   * read in full. A broadcast exchange is the explicit form of that: it names a replay producer
+   * and every consumer reads all of its sources, each through its own cursor.
+   */
+  bool filterByInputShard = !pExNode->node.dynamicOp && !pExNode->broadcastSources &&
+                            pTaskInfo->paraRange.type == PARA_EXEC_EXCHANGE &&
+                            (pExNode->paraContract.para.enabled || pExNode->filterSourcesByShard);
+  size_t numOfSources = 0;
+  SNode* sourceNode = NULL;
+  FOREACH(sourceNode, pExNode->pSrcEndPoints) {
+    SDownstreamSourceNode* source = (SDownstreamSourceNode*)sourceNode;
+    if (!filterByInputShard || exchangeSourceOwnedByShard(pTaskInfo, source)) {
+      ++numOfSources;
+    }
+  }
+
+  if (numOfSources == 0 && !filterByInputShard) {
     qError("%s invalid number: %d of sources in exchange operator", id, (int32_t)numOfSources);
     return TSDB_CODE_INVALID_PARA;
+  }
+  if (numOfSources == 0) {
+    qDebug("%s exchange has no source for parallel input shard:%d, range:[%d,%d)", id, pTaskInfo->inputShardId,
+           pTaskInfo->paraRange.range.ordinal.begin, pTaskInfo->paraRange.range.ordinal.end);
   }
   pInfo->pFetchRpcHandles = taosArrayInit(numOfSources, sizeof(int64_t));
   if (!pInfo->pFetchRpcHandles) {
@@ -1653,29 +1988,35 @@ static int32_t initExchangeOperator(SExchangePhysiNode* pExNode, SExchangeInfo* 
     }
   }
 
+  int32_t    sourceIndex = 0;
   SListCell* pSrcEndPointCell =
       NULL != ((SNodeList*)pExNode->pSrcEndPoints) ? ((SNodeList*)pExNode->pSrcEndPoints)->pHead : NULL;
-  for (int32_t i = 0; i < numOfSources;
-       ++i, pSrcEndPointCell = (NULL != pSrcEndPointCell ? pSrcEndPointCell->pNext : NULL)) {
-    SDownstreamSourceNode* pNode = (SDownstreamSourceNode*)(NULL != pSrcEndPointCell ? pSrcEndPointCell->pNode : NULL);
+  for (; pSrcEndPointCell != NULL; pSrcEndPointCell = pSrcEndPointCell->pNext) {
+    SDownstreamSourceNode* pNode = (SDownstreamSourceNode*)pSrcEndPointCell->pNode;
     if (!pNode) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
       return terrno;
+    }
+    if (filterByInputShard && !exchangeSourceOwnedByShard(pTaskInfo, pNode)) {
+      continue;
     }
     void* tmp = taosArrayPush(pInfo->pSources, pNode);
     if (!tmp) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
       return terrno;
     }
-    SExchangeSrcIndex idx = {.srcIdx = i, .inUseIdx = -1};
-    qDebug("%s initExchange %p register source[%d] nodeId:%d taskId:0x%" PRIx64 " dynamicOp:%d",
-           id, pInfo, i, pNode->addr.nodeId, pNode->taskId, pExNode->node.dynamicOp);
+    SExchangeSrcIndex idx = {.srcIdx = sourceIndex, .inUseIdx = -1};
+    qDebug("%s initExchange %p register source[%d] nodeId:%d taskId:0x%" PRIx64
+           " paraId:%d inputShard:%d inputType:%d outputShard:%d outputVersion:%" PRIu64 " dynamicOp:%d",
+           id, pInfo, sourceIndex, pNode->addr.nodeId, pNode->taskId, pTaskInfo->paraId, pTaskInfo->inputShardId,
+           pTaskInfo->paraRange.type, pNode->outputShardId, pNode->outputShardVersion, pExNode->node.dynamicOp);
     int32_t           code =
         tSimpleHashPut(pInfo->pHashSources, &pNode->addr.nodeId, sizeof(pNode->addr.nodeId), &idx, sizeof(idx));
     if (pInfo->pHashSources && code != TSDB_CODE_SUCCESS) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
       return code;
     }
+    ++sourceIndex;
   }
 
   initLimitInfo(pExNode->node.pLimit, pExNode->node.pSlimit, &pInfo->limitInfo);
@@ -1722,6 +2063,7 @@ int32_t resetExchangeOperState(SOperatorInfo* pOper) {
       *handle = -1;
     }
     taosWLockLatch(&pDataInfo->lock);
+    streamTimeAlignFlushFetches(pInfo, pDataInfo);
     taosMemoryFreeClear(pDataInfo->decompBuf);
     pDataInfo->decompBufSize = 0;
     clearSourceResponse(pDataInfo);
@@ -1825,6 +2167,30 @@ static bool streamFetchSourcesEligible(const SExchangeInfo* exchange, const SExe
   return eligible;
 }
 
+static bool streamFetchPlanUsesAlignment(const SPhysiNode* plan) {
+  switch (nodeType(plan)) {
+    case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
+      if (((const SProjectPhysiNode*)plan)->timeAlignProject) return true;
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+      if (LIST_LENGTH(((const SVirtualScanPhysiNode*)plan)->pAlignCols) > 0) return true;
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN: {
+      const STableScanPhysiNode* scan = (const STableScanPhysiNode*)plan;
+      if (scan->alignSourceRange || scan->alignSeedMode) return true;
+      break;
+    }
+    default:
+      break;
+  }
+  SNode* child = NULL;
+  FOREACH(child, plan->pChildren) {
+    if (streamFetchPlanUsesAlignment((const SPhysiNode*)child)) return true;
+  }
+  return false;
+}
+
 int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNode, SExecTaskInfo* pTaskInfo,
                                    SOperatorInfo** pOptrInfo) {
   QRY_PARAM_CHECK(pOptrInfo);
@@ -1842,7 +2208,8 @@ int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNo
   pInfo->isExchange = true;
   pOperator->pPhyNode = pExNode;
   pInfo->dynamicOp = pExNode->node.dynamicOp;
-  code = initExchangeOperator(pExNode, pInfo, GET_TASKID(pTaskInfo));
+  pInfo->broadcastSources = pExNode->broadcastSources;
+  code = initExchangeOperator(pExNode, pInfo, pTaskInfo, GET_TASKID(pTaskInfo));
   QUERY_CHECK_CODE(code, lino, _error);
 
   code = tsem_init(&pInfo->ready, 0, 0);
@@ -1859,6 +2226,7 @@ int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNo
   code = qAppendTaskStopInfo(pTaskInfo, &stopInfo);
   QUERY_CHECK_CODE(code, lino, _error);
 
+  pInfo->pTaskInfo = pTaskInfo;
   pInfo->seqLoadData = pExNode->seqRecvData;
   pInfo->dynTbname = pExNode->dynTbname;
   pInfo->fastInterval = pExNode->fastInterval;
@@ -1867,6 +2235,9 @@ int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNo
   }
   pInfo->pTransporter = pTransporter;
   pInfo->streamFetchEligible = streamFetchSourcesEligible(pInfo, pTaskInfo);
+  const SSubplan* subplan = pTaskInfo->pSubplan;
+  pInfo->projectVtableFetchWindow = IS_STREAM_MODE(pTaskInfo) && subplan != NULL && subplan->pNode != NULL &&
+                                   !streamFetchPlanUsesAlignment(subplan->pNode);
 
   setOperatorInfo(pOperator, "ExchangeOperator", QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, false, OP_NOT_OPENED, pInfo,
                   pTaskInfo);
@@ -1931,6 +2302,14 @@ void freeSourceDataInfo(void* p) {
   SSourceDataInfo* pInfo = (SSourceDataInfo*)p;
   taosMemoryFreeClear(pInfo->decompBuf);
   clearSourceResponse(pInfo);
+  /* clearSourceResponse returns the blocks but keeps the queue; the queue itself belongs to this
+   * source and must be released with it. */
+  if (pInfo->pLocalBlocks != NULL) {
+    taosArrayDestroy(pInfo->pLocalBlocks);
+    pInfo->pLocalBlocks = NULL;
+  }
+  taosArrayDestroy(pInfo->sysScanReqs);
+  pInfo->sysScanReqs = NULL;
   clearReaderSourceState(pInfo);
   clearRunnerSourceState(pInfo);
   taosArrayDestroy(pInfo->sysScanReqs);
@@ -1944,13 +2323,78 @@ void doDestroyExchangeOperatorInfo(void* param) {
     return;
   }
   SExchangeInfo* pExInfo = (SExchangeInfo*)param;
-  const bool traceLifecycle = pExInfo->traceLifecycle;
+  const bool     traceLifecycle = pExInfo->traceLifecycle;
   const uint64_t queryId = pExInfo->lifecycleQueryId;
   const uint64_t taskId = pExInfo->lifecycleTaskId;
-  const int64_t exchangeId = pExInfo->self;
-  const int64_t blockId = pExInfo->lifecycleBlockId;
-  const int64_t fetches = atomic_load_64(&pExInfo->lifecycleFetchId);
-  int32_t cleanupCode = TSDB_CODE_SUCCESS;
+  const int64_t  exchangeId = pExInfo->self;
+  const int64_t  blockId = pExInfo->lifecycleBlockId;
+  const int64_t  fetches = atomic_load_64(&pExInfo->lifecycleFetchId);
+  int32_t        cleanupCode = TSDB_CODE_SUCCESS;
+
+  int32_t pendingSourceBlocks = 0;
+  int64_t pendingSourceRows = 0;
+  if (pExInfo->pSourceDataInfo != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pExInfo->pSourceDataInfo); ++i) {
+      SSourceDataInfo* pDataInfo = taosArrayGet(pExInfo->pSourceDataInfo, i);
+      int64_t          pendingBlockRows = 0;
+      if (pDataInfo != NULL && pDataInfo->pLocalBlocks != NULL) {
+        for (int32_t j = 0; j < (int32_t)taosArrayGetSize(pDataInfo->pLocalBlocks); ++j) {
+          SLocalFetchBlock* pBlock = taosArrayGet(pDataInfo->pLocalBlocks, j);
+          if (pBlock != NULL && pBlock->pBlock != NULL) {
+            ++pendingSourceBlocks;
+            pendingBlockRows += pBlock->pBlock->info.rows;
+          }
+        }
+        pendingSourceRows += pendingBlockRows;
+      }
+      if (pDataInfo != NULL) {
+        SDownstreamSourceNode* pSource = pExInfo->pSources == NULL
+                                             ? NULL
+                                             : taosArrayGet(pExInfo->pSources, i);
+        qDebug("exchange source detail, exchange:%p, source:%d, status:%d, totalRows:%" PRIu64
+              ", pendingRsp:%d, pendingRspRows:%" PRId64 ", pendingBlockRows:%" PRId64 ", shard:%d",
+              pExInfo, i, pDataInfo->status, pDataInfo->totalRows, pDataInfo->pRsp != NULL,
+              pDataInfo->pRsp == NULL ? 0 : pDataInfo->pRsp->numOfRows, pendingBlockRows,
+              pSource == NULL ? -1 : pSource->outputShardId);
+      }
+    }
+  }
+  int64_t inFlightRows = 0;
+  if (pExInfo->pInFlight != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pExInfo->pInFlight); ++i) {
+      SExchangeInFlightBlock* pEntry = taosArrayGet(pExInfo->pInFlight, i);
+      if (pEntry != NULL && pEntry->pBlock != NULL) {
+        inFlightRows += pEntry->pBlock->info.rows;
+      }
+    }
+  }
+  if (pExInfo->dbgCbCalls > 0) {
+    qDebug("callback-time exchange:%p, calls:%" PRId64 ", acquire:%" PRId64 "us, mid:%" PRId64
+          "us, midCpu:%" PRId64 "us, latch:%" PRId64 "us, parse:%" PRId64 "us, post:%" PRId64 "us",
+          pExInfo, pExInfo->dbgCbCalls, pExInfo->dbgCbAcquireUs, pExInfo->dbgCbMidUs,
+          pExInfo->dbgCbMidCpuUs, pExInfo->dbgCbLatchUs, pExInfo->dbgCbParseUs, pExInfo->dbgCbPostUs);
+  }
+  if (pendingSourceBlocks > 0 || inFlightRows > 0) {
+    qDebug("exchange destroyed with unread data, exchange:%p, loadRows:%" PRIu64 ", pendingSourceBlocks:%d"
+          ", pendingSourceRows:%" PRId64 ", inFlightRows:%" PRId64 ", emittedRows:%" PRId64
+          ", filteredRows:%" PRId64 ", zeroRowBlocks:%" PRId64 ", droppedResponses:%" PRId64
+          ", droppedRows:%" PRId64 ", fetchRequests:%" PRId64 ", fetchResponses:%" PRId64
+          ", emptyResponses:%" PRId64 ", hasLimit:%d",
+          pExInfo, pExInfo->loadInfo.totalRows, pendingSourceBlocks, pendingSourceRows, inFlightRows,
+          pExInfo->emittedRows, pExInfo->filteredRows, pExInfo->zeroRowBlocks, pExInfo->droppedResponses,
+          pExInfo->droppedRows, pExInfo->fetchRequests, pExInfo->fetchResponses, pExInfo->emptyResponses,
+          (int32_t)hasLimitOffsetInfo(&pExInfo->limitInfo));
+  } else {
+    qDebug("exchange destroyed, exchange:%p, loadRows:%" PRIu64 ", pendingSourceBlocks:%d, inFlightRows:%" PRId64
+          ", emittedRows:%" PRId64 ", filteredRows:%" PRId64 ", zeroRowBlocks:%" PRId64
+          ", droppedResponses:%" PRId64 ", droppedRows:%" PRId64 ", fetchRequests:%" PRId64
+          ", fetchResponses:%" PRId64 ", emptyResponses:%" PRId64 ", hasLimit:%d",
+          pExInfo, pExInfo->loadInfo.totalRows, pendingSourceBlocks, inFlightRows, pExInfo->emittedRows,
+          pExInfo->filteredRows, pExInfo->zeroRowBlocks, pExInfo->droppedResponses, pExInfo->droppedRows,
+          pExInfo->fetchRequests, pExInfo->fetchResponses, pExInfo->emptyResponses,
+          (int32_t)hasLimitOffsetInfo(&pExInfo->limitInfo));
+  }
+
   if (pExInfo->pFetchRpcHandles) {
     for (int32_t i = 0; i < pExInfo->pFetchRpcHandles->size; ++i) {
       int64_t* pRpcHandle = taosArrayGet(pExInfo->pFetchRpcHandles, i);
@@ -1966,12 +2410,30 @@ void doDestroyExchangeOperatorInfo(void* param) {
 
   taosArrayDestroy(pExInfo->pSources);
   taosArrayDestroyEx(pExInfo->pSourceDataInfo, freeSourceDataInfo);
+  /* The debug line below still asks for the source count; keep it from touching the freed
+   * array. */
+  pExInfo->pSourceDataInfo = NULL;
+
+  if (pExInfo->pResultBlockList != NULL && taosArrayGetSize(pExInfo->pResultBlockList) > 0) {
+    int32_t leftoverBlocks = 0;
+    int64_t leftoverRows = 0;
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pExInfo->pResultBlockList); ++i) {
+      SSDataBlock* pBlock = taosArrayGetP(pExInfo->pResultBlockList, i);
+      if (pBlock != NULL) {
+        ++leftoverBlocks;
+        leftoverRows += pBlock->info.rows;
+      }
+    }
+    qDebug("exchange destroyed with unconsumed blocks, exchange:%p, blocks:%d, rows:%" PRId64 ", sources:%d",
+          pExInfo, leftoverBlocks, leftoverRows,
+          pExInfo->pSourceDataInfo == NULL ? 0 : (int32_t)taosArrayGetSize(pExInfo->pSourceDataInfo));
+  }
 
   clearExchangeBlockList(pExInfo, pExInfo->pResultBlockList);
   clearExchangeBlockList(pExInfo, pExInfo->pRecycledBlocks);
   taosArrayDestroy(pExInfo->pResultBlockList);
   taosArrayDestroy(pExInfo->pRecycledBlocks);
-  taosArrayDestroy(pExInfo->pLocalBlockLeases);
+  taosArrayDestroy(pExInfo->pInFlight);
   taosArrayDestroyEx(pExInfo->pMultiGroupResultList, destroyExchangeMultiGroupResult);
   clearPublishedLineage(NULL, pExInfo);
 
@@ -2008,6 +2470,7 @@ static int32_t acceptStreamFetchResponse(SExchangeInfo* exchange, const SFetchRs
                               ? taosArrayGet(exchange->pSourceDataInfo, request->sourceIndex)
                               : NULL;
   if (data && data->streamFetchId == request->streamFetchId && data->status == EX_SOURCE_DATA_STARTED) {
+    if (request->timeAlignFetch) atomic_add_fetch_64(&data->timeAlignFetchCount, 1);
     int64_t* rpcHandle = taosArrayGet(exchange->pFetchRpcHandles, request->sourceIndex);
     handle = *rpcHandle;
     *rpcHandle = -1;
@@ -2019,6 +2482,7 @@ static int32_t acceptStreamFetchResponse(SExchangeInfo* exchange, const SFetchRs
       data->status = EX_SOURCE_DATA_READY;
       data->code = TSDB_CODE_SUCCESS;
       data->pRsp = msg->pData;
+      data->rspRpcOwned = msg->rpcOwned;
       msg->pData = NULL;
       data->rspLen = msg->len;
       data->fetchCostUs += taosGetTimestampUs() - data->startTime;
@@ -2037,7 +2501,7 @@ static int32_t acceptStreamFetchResponse(SExchangeInfo* exchange, const SFetchRs
   }
   taosWUnLockLatch(&exchange->streamFetchLock);
 
-  taosMemoryFreeClear(msg->pData);
+  releaseFetchPayload(&msg->pData, msg->rpcOwned);
   if (handle > 0) {
     int32_t releaseCode = asyncFreeConnById(exchange->pTransporter, handle);
     if (releaseCode != TSDB_CODE_SUCCESS) {
@@ -2054,14 +2518,17 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
   waitFetchRetryTestBarrier(pWrapper, pMsg, code);
   waitFetchTestBarrier(pWrapper);
 #endif
+  bool    dbgTrace = getenv("TSDB_TRACE_TASK_TIME") != NULL;
+  int64_t dbg0 = dbgTrace ? taosGetTimestampUs() : 0;
   taosMemoryFreeClear(pMsg->pEpSet);
   SExchangeInfo* pExchangeInfo = taosAcquireRef(fetchObjRefPool, pWrapper->exchangeId);
+  int64_t dbg1 = dbgTrace ? taosGetTimestampUs() : 0;
   if (pExchangeInfo == NULL) {
     qWarn("failed to acquire exchange operator, since it may have been released, %p", pExchangeInfo);
     if (pWrapper->localBlockFetch) {
-      discardLocalBlockFetchResponse(pMsg, false);
+      discardLocalBlockFetchResponse(pMsg);
     } else {
-      taosMemoryFreeClear(pMsg->pData);
+      releaseFetchPayload(&pMsg->pData, pMsg->rpcOwned);
     }
 #if defined(BUILD_TEST)
     traceFetchTestEvent(pWrapper, "fetch callback discarded");
@@ -2077,11 +2544,19 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
 
   int64_t currSeqId = atomic_load_64(&pExchangeInfo->seqId);
   if (pWrapper->seqId != currSeqId) {
-    qDebug("rsp reqId %" PRId64 " mismatch with exchange %p curr seqId %" PRId64 ", ignore it", pWrapper->seqId, pExchangeInfo, currSeqId);
+    if (pMsg->pData != NULL && pMsg->len >= (int32_t)sizeof(SRetrieveTableRsp)) {
+      pExchangeInfo->droppedRows += ((SRetrieveTableRsp*)pMsg->pData)->numOfRows;
+    }
+    ++pExchangeInfo->droppedResponses;
+    if (pExchangeInfo->droppedResponses <= 10 || pExchangeInfo->droppedResponses % 1000 == 0) {
+      qDebug("rsp reqId %" PRId64 " mismatch with exchange %p curr seqId %" PRId64
+            ", dropped responses:%" PRId64 ", dropped rows:%" PRId64, pWrapper->seqId, pExchangeInfo, currSeqId,
+            pExchangeInfo->droppedResponses, pExchangeInfo->droppedRows);
+    }
     if (pWrapper->localBlockFetch) {
-      discardLocalBlockFetchResponse(pMsg, true);
+      discardLocalBlockFetchResponse(pMsg);
     } else {
-      taosMemoryFreeClear(pMsg->pData);
+      releaseFetchPayload(&pMsg->pData, pMsg->rpcOwned);
     }
     code = taosReleaseRef(fetchObjRefPool, pWrapper->exchangeId);
     if (code != TSDB_CODE_SUCCESS) {
@@ -2100,9 +2575,9 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
     qWarn("%s ignore stale fetch rsp, idx:%d fetchHandles:%zu sourceInfos:%zu",
           pExchangeInfo->pTaskId, index, fetchHandleNum, sourceInfoNum);
     if (pWrapper->localBlockFetch) {
-      discardLocalBlockFetchResponse(pMsg, true);
+      discardLocalBlockFetchResponse(pMsg);
     } else {
-      taosMemoryFreeClear(pMsg->pData);
+      releaseFetchPayload(&pMsg->pData, pMsg->rpcOwned);
     }
     code = taosReleaseRef(fetchObjRefPool, pWrapper->exchangeId);
     if (code != TSDB_CODE_SUCCESS) {
@@ -2112,7 +2587,8 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
   }
 
   int64_t* pRpcHandle = taosArrayGet(pExchangeInfo->pFetchRpcHandles, index);
-  if (pRpcHandle != NULL) {
+  if (pRpcHandle != NULL && *pRpcHandle > 0) {
+    /* An in-process fetch never took a connection, so there is none to give back. */
     int32_t ret = asyncFreeConnById(pExchangeInfo->pTransporter, *pRpcHandle);
     if (ret != 0) {
       qDebug("failed to free rpc handle, code:%s, %p", tstrerror(ret), pExchangeInfo);
@@ -2123,9 +2599,9 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
   SSourceDataInfo* pSourceDataInfo = taosArrayGet(pExchangeInfo->pSourceDataInfo, index);
   if (!pSourceDataInfo) {
     if (pWrapper->localBlockFetch) {
-      discardLocalBlockFetchResponse(pMsg, true);
+      discardLocalBlockFetchResponse(pMsg);
     } else {
-      taosMemoryFreeClear(pMsg->pData);
+      releaseFetchPayload(&pMsg->pData, pMsg->rpcOwned);
     }
     code = taosReleaseRef(fetchObjRefPool, pWrapper->exchangeId);
     if (code != TSDB_CODE_SUCCESS) {
@@ -2137,22 +2613,38 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
   if (0 == code && NULL == pMsg->pData) {
     qError("invalid rsp msg, msgType:%d, len:%d", pMsg->msgType, pMsg->len);
     code = TSDB_CODE_QRY_INVALID_MSG;
-  } else if (code == TSDB_CODE_SUCCESS && !pWrapper->localBlockFetch) {
+  } else if (code == TSDB_CODE_SUCCESS) {
+    // Every fetch response carries the same header, a handed-over block included: the producer
+    // frames it like any other result, only the payload differs.
     code = normalizeFetchResponseHeader(pMsg->pData, pMsg->len);
+    if (code == TSDB_CODE_SUCCESS) {
+      ++pExchangeInfo->fetchResponses;
+      SRetrieveTableRsp* pHeader = (SRetrieveTableRsp*)pMsg->pData;
+      if (pHeader != NULL && pHeader->numOfRows == 0) {
+        ++pExchangeInfo->emptyResponses;
+      }
+    }
   }
 
+  int64_t dbgCpuA = dbgTrace ? optrGetThreadCpuUs() : 0;
+  int64_t dbg2 = dbgTrace ? taosGetTimestampUs() : 0;
+  int64_t dbgCpuB = dbgTrace ? optrGetThreadCpuUs() : 0;
   taosWLockLatch(&pSourceDataInfo->lock);
+  int64_t dbg3 = dbgTrace ? taosGetTimestampUs() : 0;
+  if (pWrapper->timeAlignFetch) atomic_add_fetch_64(&pSourceDataInfo->timeAlignFetchCount, 1);
   // An error also completes this request and must carry its execution identity.
   pSourceDataInfo->seqId = pWrapper->seqId;
   if (code == TSDB_CODE_SUCCESS && pWrapper->localBlockFetch) {
     code = loadLocalBlockFetchResponse(pSourceDataInfo, pMsg);
   }
+  int64_t dbg4 = dbgTrace ? taosGetTimestampUs() : 0;
   if (code == TSDB_CODE_SUCCESS) {
     pSourceDataInfo->fetchCostUs += taosGetTimestampUs() - pSourceDataInfo->startTime;
     pSourceDataInfo->fetchTimes++;
 
     if (!pWrapper->localBlockFetch) {
       pSourceDataInfo->pRsp = pMsg->pData;
+      pSourceDataInfo->rspRpcOwned = pMsg->rpcOwned;
       pSourceDataInfo->rspLen = pMsg->len;
     }
     pSourceDataInfo->code = TSDB_CODE_SUCCESS;
@@ -2164,10 +2656,10 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
     if (pWrapper->localBlockFetch) {
       // loadLocalBlockFetchResponse consumes the wrapper only on success. On
       // failure, discard it together with the transferred block when valid.
-      discardLocalBlockFetchResponse(pMsg, true);
+      discardLocalBlockFetchResponse(pMsg);
     } else {
       readFetchErrorDetail(pSourceDataInfo, pMsg);
-      taosMemoryFreeClear(pMsg->pData);
+      releaseFetchPayload(&pMsg->pData, pMsg->rpcOwned);
     }
     pSourceDataInfo->rspLen = 0;
     int32_t cvted = rpcCvtErrCode(code);
@@ -2187,13 +2679,23 @@ int32_t loadRemoteDataCallback(void* param, SDataBuf* pMsg, int32_t code) {
   tmemory_barrier();
   pSourceDataInfo->status = EX_SOURCE_DATA_READY;
   taosWUnLockLatch(&pSourceDataInfo->lock);
-  
+  int64_t dbg5 = dbgTrace ? taosGetTimestampUs() : 0;
+
   code = tsem_post(&pExchangeInfo->ready);
+  if (dbgTrace) {
+    int64_t dbg6 = taosGetTimestampUs();
+    ++pExchangeInfo->dbgCbCalls;
+    pExchangeInfo->dbgCbAcquireUs += dbg1 - dbg0;
+    pExchangeInfo->dbgCbMidUs += dbg2 - dbg1;
+    pExchangeInfo->dbgCbMidCpuUs += dbgCpuB - dbgCpuA;
+    pExchangeInfo->dbgCbLatchUs += dbg3 - dbg2;
+    pExchangeInfo->dbgCbParseUs += dbg4 - dbg3;
+    pExchangeInfo->dbgCbPostUs += dbg6 - dbg5;
+  }
   if (code != TSDB_CODE_SUCCESS) {
     qError("failed to invoke post when fetch rsp is ready, code:%s, %p", tstrerror(code), pExchangeInfo);
     return code;
   }
-
   code = taosReleaseRef(fetchObjRefPool, pWrapper->exchangeId);
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
@@ -2862,7 +3364,7 @@ static void setStreamFetchResetMode(SResFetchReq* pReq, bool* pFetchSent, const 
 }
 
 static int32_t serializeStreamFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, int32_t msgType,
-                                       bool needStreamRtInfo, bool needStreamGrpInfo) {
+                                       bool needStreamRtInfo, bool needStreamGrpInfo, bool projectVtableWindow) {
   const SStreamRuntimeFuncInfo* pInfo = pReq->pStRtFuncInfo;
   if (msgType == TDMT_STREAM_FETCH_FROM_RUNNER && !pReq->reset && pInfo != NULL && pInfo->isMultiGroupCalc) {
     // The runner retains the batch and nested context until EOF. Keep the grouped
@@ -2883,19 +3385,217 @@ static int32_t serializeStreamFetchReq(void* buf, int32_t bufLen, SResFetchReq* 
     request.pStRtFuncInfo = &continuation;
     return tSerializeSResFetchReq(buf, bufLen, &request, false, false);
   }
+  const SOperatorParam* op = pReq->pOpParam;
+  const STableScanOperatorParam* scan =
+      op != NULL && op->opType == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN ? op->value : NULL;
+  const bool timeAlignVtableContinuation =
+      msgType == TDMT_STREAM_FETCH && pInfo != NULL && !pInfo->isMultiGroupCalc && !pInfo->withExternalWindow &&
+      (pInfo->addOptions & STREAM_OPTION_TIME_ALIGN) && scan != NULL && scan->paramType == DYN_TYPE_SCAN_PARAM &&
+      scan->dynType == DYN_TYPE_VSTB_SINGLE_SCAN && !scan->isNewParam;
+  if (msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL && !pInfo->isMultiGroupCalc &&
+      !pReq->reset && (op == NULL || timeAlignVtableContinuation) && !pReq->phase2Rescan && !pReq->readerGroupMode &&
+      !pReq->readerDimensionBatch && pReq->readerFetchId == 0 && pReq->pContextFrames == NULL &&
+      pInfo->pContextPolicy == NULL && pInfo->pAncestorContext == NULL &&
+      !(pInfo->addOptions & STREAM_OPTION_NESTED_WINDOW_PLAN)) {
+    if (buf != NULL) {
+      qTrace("continued reader fetch, task:%" PRIu64 ", group:%" PRId64 ", window:%d", pReq->taskId,
+             pInfo->groupId, pInfo->curIdx);
+    }
+    return tSerializeSResFetchReq(buf, bufLen, pReq, false, needStreamGrpInfo);
+  }
+  const bool plainReaderProjection =
+      msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL && !pInfo->isMultiGroupCalc && op == NULL &&
+      !pReq->phase2Rescan && pInfo->pContextPolicy == NULL && pInfo->pAncestorContext == NULL &&
+      !(pInfo->addOptions & (STREAM_OPTION_TIME_ALIGN | STREAM_OPTION_NESTED_WINDOW_PLAN)) &&
+      taosArrayGetSize(pInfo->pStreamPesudoFuncVals) > 1;
+  const bool legacyVtableProjection =
+      msgType == TDMT_STREAM_FETCH && needStreamRtInfo && pInfo != NULL &&
+      pInfo->sessionId >= STREAM_TRIGGER_HISTORY_SESSIONID && pInfo->triggerType == STREAM_TRIGGER_SLIDING &&
+      !pInfo->isMultiGroupCalc && !pInfo->withExternalWindow && !pReq->phase2Rescan &&
+      pInfo->pContextPolicy == NULL && pInfo->pAncestorContext == NULL &&
+      !(pInfo->addOptions & (STREAM_OPTION_TIME_ALIGN | STREAM_OPTION_NESTED_WINDOW_PLAN)) &&
+      taosArrayGetSize(pInfo->pStreamPesudoFuncVals) > 1;
+  if (plainReaderProjection || legacyVtableProjection) {
+    if (plainReaderProjection || (op != NULL && op->opType == QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN) ||
+        (projectVtableWindow && ((op == NULL && !pReq->reset) ||
+         (scan != NULL && scan->paramType == DYN_TYPE_SCAN_PARAM && scan->dynType == DYN_TYPE_VSTB_SINGLE_SCAN)))) {
+      const int32_t windowCount = taosArrayGetSize(pInfo->pStreamPesudoFuncVals);
+      const int32_t firstIdx = pInfo->withExternalWindow ? 0 : pInfo->curIdx;
+      const int32_t lastIdx = pInfo->withExternalWindow ? windowCount - 1 : pInfo->curIdx;
+      if (firstIdx < 0 || lastIdx < firstIdx || lastIdx >= windowCount) return TSDB_CODE_INVALID_PARA;
+      const SSTriggerCalcParam* first = taosArrayGet(pInfo->pStreamPesudoFuncVals, firstIdx);
+      const SSTriggerCalcParam* last = taosArrayGet(pInfo->pStreamPesudoFuncVals, lastIdx);
+      if (first == NULL || last == NULL) return TSDB_CODE_INVALID_PARA;
+
+      // External-window Readers evaluate only the batch's first and last bounds.
+      // Other Readers need just the current window. These borrowed views are
+      // consumed synchronously by both the sizing and encoding passes.
+      SSTriggerCalcParam selected[2] = {0};
+      const int32_t selectedCount = firstIdx == lastIdx ? 1 : 2;
+      tCopySTriggerCalcParamValues(&selected[0], first);
+      if (selectedCount == 2) tCopySTriggerCalcParamValues(&selected[1], last);
+      SArray params = {
+          .size = selectedCount, .capacity = selectedCount, .elemSize = sizeof(selected[0]), .pData = selected};
+      SStreamRuntimeFuncInfo runtime = *pInfo;
+      runtime.pStreamPesudoFuncVals = &params;
+      runtime.curIdx = 0;
+      SResFetchReq request = *pReq;
+      request.pStRtFuncInfo = &runtime;
+      if (buf != NULL) {
+        qTrace("projected reader fetch, task:%" PRIu64 ", group:%" PRId64 ", window:%d, params:%d, reset:%d",
+               pReq->taskId, pInfo->groupId, pInfo->curIdx, selectedCount, pReq->reset);
+      }
+      return tSerializeSResFetchReq(buf, bufLen, &request, true, needStreamGrpInfo);
+    }
+  }
   return tSerializeSResFetchReq(buf, bufLen, pReq, needStreamRtInfo, needStreamGrpInfo);
 }
 
 #if defined(BUILD_TEST)
 int32_t exchangeTestSerializeStreamFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, int32_t msgType,
-                                            bool needStreamRtInfo, bool needStreamGrpInfo) {
-  return serializeStreamFetchReq(buf, bufLen, pReq, msgType, needStreamRtInfo, needStreamGrpInfo);
+                                            bool needStreamRtInfo, bool needStreamGrpInfo, const SPhysiNode* plan) {
+  return serializeStreamFetchReq(buf, bufLen, pReq, msgType, needStreamRtInfo, needStreamGrpInfo,
+                                 plan != NULL && !streamFetchPlanUsesAlignment(plan));
 }
 
 void exchangeTestSetStreamFetchResetMode(SResFetchReq* pReq, bool* pFetchSent, const SStreamRuntimeInfo* pRuntime) {
   setStreamFetchResetMode(pReq, pFetchSent, pRuntime);
 }
 #endif
+
+/*
+ * Whether a transferred block can actually stay a pointer.
+ *
+ * A handoff moves ownership, not bytes: the producer keeps the memory and the consumer reads it
+ * through the same address. That only holds when both tasks run in this taosd process, which the
+ * fetch response can prove -- the producer answers on the endpoint the plan pinned, and if that
+ * endpoint is not this process the reply would have to be serialized and the pointer would be
+ * meaningless. Failing here is deliberate: copying instead would silently turn a TRANSFER plan
+ * into a COPY plan.
+ */
+static bool isLocalBlockExchangePeer(const SDownstreamSourceNode* pSource) {
+  if (NULL == pSource || pSource->addr.epSet.numOfEps <= 0) {
+    return false;
+  }
+
+  const SEp* pEp = GET_ACTIVE_EP(&pSource->addr.epSet);
+  if (pEp->port != tsServerPort) {
+    return false;
+  }
+  if (0 == strcmp(pEp->fqdn, tsLocalFqdn)) {
+    return true;
+  }
+  // The scheduler may advertise this node by a different local name than the configured fqdn
+  // (a loopback address next to its hostname, for instance). Two names for one address still
+  // mean one process, so compare the resolved addresses before declaring the block lost.
+  uint32_t localIp = 0;
+  uint32_t peerIp = 0;
+  if (0 != taosGetIpv4FromFqdn(tsLocalFqdn, &localIp) || 0 != taosGetIpv4FromFqdn(pEp->fqdn, &peerIp)) {
+    return false;
+  }
+  return localIp == peerIp;
+}
+
+/* The producer delivers into the same callback a fetch response would arrive through; only the
+ * buffer allocator and the transport differ. */
+static void deliverLocalBlockResponse(void* param, void* pData, int32_t len, int32_t code) {
+  SDataBuf buf = {0};
+  buf.msgType = TDMT_SCH_MERGE_FETCH_RSP;
+  buf.pData = pData;
+  buf.len = (uint32_t)len;
+  (void)loadRemoteDataCallback(param, &buf, code);
+}
+
+/*
+ * One handed-over block, pulled in process. The producer answers inline when its sink already
+ * holds a block and otherwise parks the request and answers on the next put, so this call never
+ * waits for production and never runs the producer on this thread -- the two tasks keep running
+ * side by side, and what separates them is the sink's queue, not a connection.
+ */
+static int32_t doSendLocalBlockFetchRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTaskInfo,
+                                            int32_t sourceIndex) {
+  int32_t          code = TSDB_CODE_SUCCESS;
+  int32_t          lino = 0;
+  SFetchRspHandleWrapper* pWrapper = NULL;
+  SSourceDataInfo* pDataInfo = taosArrayGet(pExchangeInfo->pSourceDataInfo, sourceIndex);
+  QUERY_CHECK_NULL(pDataInfo, code, lino, _end, terrno);
+
+  if (EX_SOURCE_DATA_NOT_READY != pDataInfo->status) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, pDataInfo->index);
+  QUERY_CHECK_NULL(pSource, code, lino, _end, terrno);
+
+  if (pTaskInfo->localFetch.blockFp == NULL) {
+    /* No in-process entry in this execution context: the request still works over the connection,
+     * it just pays for the round trip. */
+    return doSendFetchDataRequest(pExchangeInfo, pTaskInfo, sourceIndex);
+  }
+
+  pDataInfo->status = EX_SOURCE_DATA_STARTED;
+  ++pExchangeInfo->fetchRequests;
+
+  pWrapper = taosMemoryCalloc(1, sizeof(SFetchRspHandleWrapper));
+  QUERY_CHECK_NULL(pWrapper, code, lino, _end, terrno);
+  pWrapper->exchangeId = pExchangeInfo->self;
+  pWrapper->sourceIndex = sourceIndex;
+  pWrapper->seqId = pExchangeInfo->seqId;
+  pWrapper->localBlockFetch = true;
+  uint64_t queryId = pTaskInfo->pStreamRuntimeInfo == NULL && pSource->producerQueryId != 0
+                         ? pSource->producerQueryId
+                         : pTaskInfo->id.queryId;
+
+  pDataInfo->startTime = taosGetTimestampUs();
+  /*
+   * Same shard addressing as the encoded fetch: a dynamic scan source is named by the shard id
+   * the decision assigned to it and by this exchange's own id. The source node carries placeholder
+   * values for both (0), and using them sends every bucket's fetch to one output shard under one
+   * consumer identity.
+   */
+  int32_t  localShardId = pSource->outputShardId;
+  uint64_t localExchangeId = pSource->exchangeId;
+  if (isDynamicShardFetchSource(pDataInfo)) {
+    localShardId = pDataInfo->dynShardId;
+    localExchangeId = pExchangeInfo->self;
+  }
+  /*
+   * The in-process fetch carries the same operator parameter the encoded fetch would: a dynamic
+   * scan shard gets its child table from this parameter and cannot run without it. The callee
+   * takes ownership of the parameter on every path (it consumes it or frees it).
+   */
+  SOperatorParam* pOpParam = NULL;
+  if (pDataInfo->pSrcUidList != NULL) {
+    code = buildTableScanOperatorParam(&pOpParam, pDataInfo->pSrcUidList, pDataInfo->srcOpType,
+                                       pDataInfo->tableSeq);
+    if (TSDB_CODE_SUCCESS != code) {
+      taosMemoryFree(pWrapper);
+      pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
+      return code;
+    }
+    taosArrayDestroy(pDataInfo->pSrcUidList);
+    pDataInfo->pSrcUidList = NULL;
+  }
+
+  /* A SUCCESS return moves the wrapper to the producer: it is released with the delivery, or when
+   * the request is dropped from the producer's queue. */
+  code = (*pTaskInfo->localFetch.blockFp)(pTaskInfo->localFetch.handle, pSource->sId, queryId,
+                                          pSource->clientId, pSource->taskId, 0, pSource->execId,
+                                          localShardId, pSource->outputShardVersion, localExchangeId,
+                                          pOpParam, deliverLocalBlockResponse, pWrapper, freeFetchContext);
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(pWrapper);
+    pWrapper = NULL;
+    pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
+    qError("%s in-process block fetch failed, source:%d, shard:%d, code:%s", GET_TASKID(pTaskInfo), sourceIndex,
+           pSource->outputShardId, tstrerror(code));
+  }
+  return code;
+
+_end:
+  qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  return code;
+}
 
 static int32_t sendLocalBlockFetchDataRequest(SOperatorInfo* pOperator, int32_t sourceIndex) {
   SExchangeInfo* pExchangeInfo = pOperator->info;
@@ -2905,15 +3605,34 @@ static int32_t sendLocalBlockFetchDataRequest(SOperatorInfo* pOperator, int32_t 
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
 
+  if (!isLocalBlockExchangePeer(pSource)) {
+    /*
+     * The producer runs on another node, where a block pointer means nothing. Fall back to the
+     * ordinary fetch: it serializes the handed-off block on demand. Rows and order are
+     * unchanged; only the local zero-copy shortcut is lost.
+     */
+    qDebug("%s source %d is planned for block transfer but its producer is remote, using the copying fetch",
+           GET_TASKID(pTaskInfo), sourceIndex);
+    return doSendFetchDataRequest(pExchangeInfo, pTaskInfo, sourceIndex);
+  }
+
   int32_t code = restoreRecycledLocalBlocks(pExchangeInfo);
   if (code != TSDB_CODE_SUCCESS) {
     return code;
   }
 
   recordOpExecBeforeDownstream(pOperator);
-  code = doSendFetchDataRequest(pExchangeInfo, pTaskInfo, sourceIndex);
+  code = doSendLocalBlockFetchRequest(pExchangeInfo, pTaskInfo, sourceIndex);
   SSourceDataInfo* pDataInfo = taosArrayGet(pExchangeInfo->pSourceDataInfo, sourceIndex);
-  size_t inputRows = pDataInfo != NULL && pDataInfo->pBlock != NULL ? pDataInfo->pBlock->info.rows : 0;
+  size_t inputRows = 0;
+  if (pDataInfo != NULL && pDataInfo->pLocalBlocks != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pDataInfo->pLocalBlocks); ++i) {
+      SLocalFetchBlock* pBlock = taosArrayGet(pDataInfo->pLocalBlocks, i);
+      if (pBlock != NULL && pBlock->pBlock != NULL) {
+        inputRows += (size_t)pBlock->pBlock->info.rows;
+      }
+    }
+  }
   recordOpExecAfterDownstream(pOperator, inputRows);
 
   return code;
@@ -2966,7 +3685,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
 
   SStreamRuntimeFuncInfo* pStream = GET_STM_RTINFO(pTaskInfo);
   if (!pExchangeInfo->readerDimensionBatch && pStream != NULL && pStream->isMultiGroupCalc &&
-      pStream->pGroupReadInfos != NULL && DOWNSTREAM_SOURCE_FETCH_TYPE(pSource->fetchMsgType) == TDMT_STREAM_FETCH &&
+      pStream->pGroupReadInfos != NULL && pSource->fetchMsgType == TDMT_STREAM_FETCH &&
       pDataInfo->readerFetchId == 0) {
     code = projectNodeGroupReadView(pStream, pSource->addr.nodeId);
     QUERY_CHECK_CODE(code, lino, _end);
@@ -2977,6 +3696,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
   }
 
   pDataInfo->status = EX_SOURCE_DATA_STARTED;
+  ++pExchangeInfo->fetchRequests;
 
   size_t totalSources = taosArrayGetSize(pExchangeInfo->pSources);
 
@@ -2986,6 +3706,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
   pWrapper->sourceIndex = sourceIndex;
   pWrapper->seqId = pExchangeInfo->seqId;
   pWrapper->localBlockFetch = isLocalBlockExchangeSource(pSource);
+  pWrapper->timeAlignFetch = pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN && pTaskInfo->pStreamRuntimeInfo != NULL &&
+                             BIT_FLAG_TEST_MASK(pTaskInfo->pStreamRuntimeInfo->funcInfo.addOptions,
+                                                STREAM_OPTION_TIME_ALIGN);
   uint64_t queryId = pTaskInfo->pStreamRuntimeInfo == NULL && pSource->producerQueryId != 0
                          ? pSource->producerQueryId
                          : pTaskInfo->id.queryId;
@@ -3005,8 +3728,17 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     }
     SDataBuf pBuf = {0};
     pDataInfo->startTime = taosGetTimestampUs();
+    int32_t  localShardId = pSource->outputShardId;
+    uint64_t localExchangeId = pExchangeInfo->broadcastSources ? pExchangeInfo->self
+                                                               : pSource->exchangeId;
+    if (isDynamicShardFetchSource(pDataInfo)) {
+      /* The local fetch honours the same shard addressing as the remote one. */
+      localShardId = pDataInfo->dynShardId;
+      localExchangeId = pExchangeInfo->self;
+    }
     code = (*pTaskInfo->localFetch.fp)(pTaskInfo->localFetch.handle, pSource->sId, queryId,
-                                       pSource->clientId, pSource->taskId, 0, pSource->execId, &pBuf.pData,
+                                       pSource->clientId, pSource->taskId, 0, pSource->execId,
+                                       localShardId, pSource->outputShardVersion, localExchangeId, &pBuf.pData,
                                        pTaskInfo->localFetch.explainRes);
     if (code == TSDB_CODE_SUCCESS && pBuf.pData != NULL) {
       code = getLocalFetchResponseLen(pBuf.pData, &pBuf.len);
@@ -3028,6 +3760,9 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     bool needStreamGrpInfo = false;
     SResFetchReq req = {0};
     SStreamRuntimeFuncInfo cacheRtInfo = {0};
+    SStreamRuntimeFuncInfo batchRt = {0};
+    SArray*                pBatchParams = NULL;
+    bool                   timeAlignBatchFetch = false;
     // The declaration is fixed for the Reader execution, including overall legacy fallback.
     req.readerGroupMode = pExchangeInfo->readerGroupRequested && pSource->fetchMsgType == TDMT_STREAM_FETCH;
     req.readerDimensionBatch = pExchangeInfo->readerDimensionBatch;
@@ -3038,13 +3773,50 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     req.taskId = pSource->taskId;
     req.queryId = queryId;
     req.execId = pSource->execId;
+    req.outputShardId = pSource->outputShardId;
+    // A non-zero exchange id is the whole shard-fetch contract: it names this exchange's
+    // cursor inside the producer's sink, and the shard id says which shard to read. A broadcast
+    // source is read by every consumer task cloned from the same plan, so the cursor must be
+    // named by this exchange instance, not by the shared plan source.
+    req.exchangeId = pExchangeInfo->broadcastSources ? (uint64_t)pExchangeInfo->self
+                                                     : pSource->exchangeId;
+    if (isDynamicShardFetchSource(pDataInfo)) {
+      /* The DQC named the scan shard of this child. The scan task materialises one execution
+       * shard per consumer, so the fetch must read that shard instead of the whole stream. */
+      req.outputShardId = pDataInfo->dynShardId;
+      req.exchangeId = pExchangeInfo->self;
+    }
+    if (req.outputShardId < 0) {
+      qError("%s invalid parallel fetch source:%p, sourceIndex:%d, dataIndex:%d, shard:%d, exchange:%" PRIu64
+             ", sourceTaskId:0x%" PRIx64 ", sourceClientId:0x%" PRIx64,
+             GET_TASKID(pTaskInfo), pSource, sourceIndex, pDataInfo->index, req.outputShardId, req.exchangeId,
+             pSource->taskId, pSource->clientId);
+      code = TSDB_CODE_INVALID_MSG;
+      goto _end;
+    }
     req.allowFollowerRead = pSource->allowFollowerRead;
     if (pTaskInfo->pStreamRuntimeInfo) {
       req.dynTbname = pExchangeInfo->dynTbname;
       req.execId = pTaskInfo->pStreamRuntimeInfo->execId;
       req.pStRtFuncInfo = pStream;
+      if (pTaskInfo->timeAlignBatchActive && pStream != NULL && pSource->fetchMsgType == TDMT_STREAM_FETCH &&
+          pDataInfo->type != EX_SRC_TYPE_VSTB_SCAN && pDataInfo->type != EX_SRC_TYPE_VSTB_TAG_SCAN &&
+          pDataInfo->type != EX_SRC_TYPE_VSTB_SYS_SCAN) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        qError("TIME_ALIGN batch unexpected source type:%d sourceIndex:%d fetchMsgType:%d", pDataInfo->type,
+               sourceIndex, pSource->fetchMsgType);
+        pTaskInfo->code = code;
+        pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
+        taosMemoryFree(pWrapper);
+        freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+        return code;
+      }
+      timeAlignBatchFetch =
+          pTaskInfo->timeAlignBatchActive && pDataInfo->isNewParam && pStream != NULL &&
+          !pStream->isMultiGroupCalc && pStream->pStreamPesudoFuncVals != NULL &&
+          pSource->fetchMsgType == TDMT_STREAM_FETCH && pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN;
 
-      int32_t fetchMsgType = DOWNSTREAM_SOURCE_FETCH_TYPE(pSource->fetchMsgType);
+      int32_t fetchMsgType = pSource->fetchMsgType;
       if (fetchMsgType == TDMT_STREAM_FETCH_FROM_RUNNER) {
         qDebug("%s stream fetch from runner, execId:%d, %p", GET_TASKID(pTaskInfo), req.execId, pTaskInfo->pStreamRuntimeInfo);
       } else if (fetchMsgType == TDMT_STREAM_FETCH_FROM_CACHE) {
@@ -3096,6 +3868,10 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
       }
 
       setStreamFetchResetMode(&req, &pDataInfo->fetchSent, pTaskInfo->pStreamRuntimeInfo);
+      if (pTaskInfo->timeAlignBatchActive && pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN &&
+          !pDataInfo->isNewParam) {
+        req.reset = false;
+      }
     }
 
     req.phase2Rescan = pExchangeInfo->phase2Rescan;
@@ -3167,6 +3943,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         break;
       }
       case EX_SRC_TYPE_VSTB_SYS_SCAN: {
+        req.dynTbname = pDataInfo->streamVtableRootLookup;
         if (pDataInfo->sysScanReqs) {
           code = buildSysTableScanOperatorParamForExchange(&req.pOpParam, pDataInfo->sysScanReqs);
           clearVtbScanDataInfo(pDataInfo);
@@ -3231,6 +4008,21 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         }
         break;
       }
+    }
+
+    bool dynamicShardFetch = isDynamicShardFetchSource(pDataInfo);
+    bool broadcastFetch = pExchangeInfo->broadcastSources && !dynamicShardFetch;
+    if (dynamicShardFetch ? (req.outputShardId < 0)
+                          : (req.outputShardId != pSource->outputShardId || req.outputShardId < 0 ||
+                             req.exchangeId != (broadcastFetch ? (uint64_t)pExchangeInfo->self
+                                                               : pSource->exchangeId))) {
+      qError("%s parallel fetch source changed while building request, source:%p, sourceIndex:%d, dataIndex:%d, "
+             "requestShard:%d, requestExchange:%" PRIu64 ", sourceShard:%d, sourceExchange:%" PRIu64
+             ", dynamic:%d",
+             GET_TASKID(pTaskInfo), pSource, sourceIndex, pDataInfo->index, req.outputShardId, req.exchangeId,
+             pSource->outputShardId, pSource->exchangeId, (int)dynamicShardFetch);
+      code = TSDB_CODE_INVALID_MSG;
+      goto _end;
     }
 
     int32_t msgSize = 0;
@@ -3314,7 +4106,21 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         return code;
       }
     } else {
-      msgSize = serializeStreamFetchReq(NULL, 0, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo);
+      const bool projectVtableWindow = pExchangeInfo->projectVtableFetchWindow && isVstbScan(pDataInfo);
+      if (timeAlignBatchFetch) {
+        code = streamTimeAlignBatchBuildFetchView(req.pStRtFuncInfo, &pTaskInfo->timeAlignBatchEnvelope, &pBatchParams,
+                                                  &batchRt);
+        if (code != TSDB_CODE_SUCCESS) {
+          pTaskInfo->code = code;
+          pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
+          taosMemoryFree(pWrapper);
+          freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+          return code;
+        }
+        req.pStRtFuncInfo = &batchRt;
+      }
+      msgSize = serializeStreamFetchReq(NULL, 0, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo,
+                                        projectVtableWindow);
       if (msgSize < 0) {
         pTaskInfo->code = msgSize;
         qError("%s failed to measure fetch msg size, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
@@ -3322,6 +4128,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+        streamTimeAlignBatchFreeFetchView(pBatchParams);
         return pTaskInfo->code;
       }
 
@@ -3333,10 +4140,12 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         pDataInfo->status = EX_SOURCE_DATA_NOT_READY;
         taosMemoryFree(pWrapper);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+        streamTimeAlignBatchFreeFetchView(pBatchParams);
         return pTaskInfo->code;
       }
 
-      msgSize = serializeStreamFetchReq(msg, msgSize, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo);
+      msgSize = serializeStreamFetchReq(msg, msgSize, &req, pSource->fetchMsgType, needStreamRtInfo, needStreamGrpInfo,
+                                        projectVtableWindow);
       if (msgSize < 0) {
         pTaskInfo->code = msgSize;
         qError("%s failed to serialize fetch msg, sourceIndex:%d, msgSize:%d, code:%s", GET_TASKID(pTaskInfo),
@@ -3345,16 +4154,19 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
         taosMemoryFree(pWrapper);
         taosMemoryFree(msg);
         freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+        streamTimeAlignBatchFreeFetchView(pBatchParams);
         return pTaskInfo->code;
       }
     }
 
     freeOperatorParam(req.pOpParam, OP_GET_PARAM);
+    streamTimeAlignBatchFreeFetchView(pBatchParams);
 
     qDebug("%s build fetch msg and send to vgId:%d, ep:%s, clientId:0x%" PRIx64 " taskId:0x%" PRIx64
-           ", seqId:%" PRId64 ", execId:%d, %p, %d/%" PRIzu,
+           ", seqId:%" PRId64 ", execId:%d, outputShard:%d exchange:%" PRIu64 ", %p, %d/%" PRIzu,
            GET_TASKID(pTaskInfo), pSource->addr.nodeId, pSource->addr.epSet.eps[0].fqdn, pSource->clientId,
-           pSource->taskId, pExchangeInfo->seqId, pSource->execId, pExchangeInfo, sourceIndex, totalSources);
+           pSource->taskId, pExchangeInfo->seqId, pSource->execId, req.outputShardId, req.exchangeId,
+           pExchangeInfo, sourceIndex, totalSources);
 
     // send the fetch remote task result reques
     SMsgSendInfo* pMsgSendInfo = taosMemoryCalloc(1, sizeof(SMsgSendInfo));
@@ -3371,7 +4183,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     pMsgSendInfo->paramFreeFp = freeFetchContext;
     pMsgSendInfo->msgInfo.pData = msg;
     pMsgSendInfo->msgInfo.len = msgSize;
-    pMsgSendInfo->msgType = DOWNSTREAM_SOURCE_FETCH_TYPE(pSource->fetchMsgType);
+    pMsgSendInfo->msgType = pSource->fetchMsgType;
     pMsgSendInfo->fp = loadRemoteDataCallback;
     pMsgSendInfo->requestId = pTaskInfo->id.queryId;
 
@@ -3402,10 +4214,12 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     pWrapper = NULL;
     if (pExchangeInfo->streamFetchActive) {
       code = sendStreamFetchRequest(pExchangeInfo, pSource, pDataInfo, pMsgSendInfo, sourceIndex);
+      if (code == TSDB_CODE_SUCCESS && req.reset) streamTimeAlignRecordReset(pExchangeInfo, pDataInfo);
       QUERY_CHECK_CODE(code, lino, _end);
       return TSDB_CODE_SUCCESS;
     }
     code = asyncSendMsgToServer(pExchangeInfo->pTransporter, &pSource->addr.epSet, &transporterId, pMsgSendInfo);
+    if (code == TSDB_CODE_SUCCESS && req.reset) streamTimeAlignRecordReset(pExchangeInfo, pDataInfo);
     QUERY_CHECK_CODE(code, lino, _end);
     int64_t* pRpcHandle = taosArrayGet(pExchangeInfo->pFetchRpcHandles, sourceIndex);
     *pRpcHandle = transporterId;
@@ -3638,6 +4452,62 @@ int32_t storeExchangeNotifyInfo(SOperatorInfo* pOperator) {
     return TSDB_CODE_INVALID_PARA;
   }
 
+  if (pBasic->srcOpType == QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN) {
+    if (NULL == pExchangeInfo->pSourceDataInfo) {
+      qWarn("%s, %s missing exchange source state", GET_TASKID(pTaskInfo),
+            __func__);
+      return TSDB_CODE_INVALID_PARA;
+    }
+
+    if (taosArrayGetSize(pExchangeInfo->pSourceDataInfo) != 1) {
+      qWarn("%s, %s requires one exchange source state, states:%d",
+            GET_TASKID(pTaskInfo), __func__,
+            (int32_t)taosArrayGetSize(pExchangeInfo->pSourceDataInfo));
+      return TSDB_CODE_INVALID_PARA;
+    }
+
+    SSourceDataInfo* pSourceData = taosArrayGet(pExchangeInfo->pSourceDataInfo, 0);
+    if (NULL == pSourceData) {
+      qWarn("%s, %s missing exchange source state", GET_TASKID(pTaskInfo),
+            __func__);
+      return TSDB_CODE_INVALID_PARA;
+    }
+
+    if (pExchangeInfo->notifyToSend) {
+      if (pSourceData->status == EX_SOURCE_DATA_EXHAUSTED) {
+        qDebug("%s Exchange skipped notify exchange:%p target:%s "
+               "outerEpoch:%" PRIu64 " phase:%d scanGroupId:%" PRIu64
+               " source:0 completed-pending",
+               GET_TASKID(pTaskInfo), pExchangeInfo,
+               interpNotifyTargetOpName(pExchangeInfo->notifySrcOpType),
+               pExchangeInfo->notifyGroupId,
+               pExchangeInfo->notifyPhase,
+               pExchangeInfo->notifyScanGroupId);
+        pExchangeInfo->notifyToSend = false;
+      } else {
+        qDebug("%s Exchange skipped notify exchange:%p target:%s "
+               "outerEpoch:%" PRIu64 " phase:%d scanGroupId:%" PRIu64
+               " source:0 superseded",
+               GET_TASKID(pTaskInfo), pExchangeInfo,
+               interpNotifyTargetOpName(pExchangeInfo->notifySrcOpType),
+               pExchangeInfo->notifyGroupId,
+               pExchangeInfo->notifyPhase,
+               pExchangeInfo->notifyScanGroupId);
+      }
+    }
+
+    if (pSourceData->status == EX_SOURCE_DATA_EXHAUSTED ||
+        (pBasic->groupid != 0 && pSourceData->lastBlockEpoch > pBasic->groupid)) {
+      qDebug("%s Exchange skipped notify exchange:%p target:%s "
+             "outerEpoch:%" PRIu64 " phase:%d scanGroupId:%" PRIu64
+             " source:0 completed",
+             GET_TASKID(pTaskInfo), pExchangeInfo,
+             interpNotifyTargetOpName(pBasic->srcOpType), pBasic->groupid,
+             pBasic->notifyPhase, pBasic->notifyScanGroupId);
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
   pExchangeInfo->notifyToSend = true;
   pExchangeInfo->notifySrcOpType = pBasic->srcOpType;
   pExchangeInfo->notifyGroupId = pBasic->groupid;
@@ -3852,38 +4722,53 @@ int32_t doExtractResultBlocks(SExchangeInfo* pExchangeInfo, SSourceDataInfo* pDa
   SRetrieveTableRsp* pRetrieveRsp = pDataInfo->pRsp;
   SSDataBlock*       pb = NULL;
 
-  if (pDataInfo->pBlock != NULL) {
-    pb = pDataInfo->pBlock;
-    bool blockIsBorrowed = pDataInfo->localBlockIsBorrowed;
-    qTaskInfo_t localTaskHandle = pDataInfo->localTaskHandle;
-    int32_t resultBlockIndex = pDataInfo->localResultBlockIndex;
-    pDataInfo->pBlock = NULL;
-    pDataInfo->localTaskHandle = NULL;
-    pDataInfo->localResultBlockIndex = -1;
-    if (taosArrayPush(pExchangeInfo->pResultBlockList, &pb) == NULL) {
-      (void)releaseLocalExchangeBlock(pb, blockIsBorrowed, localTaskHandle, resultBlockIndex);
-      return terrno;
-    }
-    if (blockIsBorrowed || NULL != localTaskHandle) {
-      if (NULL == pExchangeInfo->pLocalBlockLeases) {
-        pExchangeInfo->pLocalBlockLeases = taosArrayInit(4, sizeof(SExchangeLocalBlockLease));
-        if (NULL == pExchangeInfo->pLocalBlockLeases) {
-          taosArrayRemove(pExchangeInfo->pResultBlockList, taosArrayGetSize(pExchangeInfo->pResultBlockList) - 1);
-          (void)releaseLocalExchangeBlock(pb, blockIsBorrowed, localTaskHandle, resultBlockIndex);
-          return terrno;
-        }
-      }
-      SExchangeLocalBlockLease lease = {.pBlock = pb,
-                                        .taskHandle = localTaskHandle,
-                                        .resultBlockIndex = resultBlockIndex,
-                                        .blockIsBorrowed = blockIsBorrowed};
-      if (NULL == taosArrayPush(pExchangeInfo->pLocalBlockLeases, &lease)) {
-        taosArrayRemove(pExchangeInfo->pResultBlockList, taosArrayGetSize(pExchangeInfo->pResultBlockList) - 1);
-        (void)releaseLocalExchangeBlock(pb, blockIsBorrowed, localTaskHandle, resultBlockIndex);
+  if (pDataInfo->pLocalBlocks != NULL && taosArrayGetSize(pDataInfo->pLocalBlocks) > 0) {
+    // The exchange now holds every block of the batch and releases each one once the consumer
+    // stops reading it. The in-flight entry records who produced the block -- needed for the
+    // release -- and keeps the recycle pool from handing it out as scratch space for an encoded
+    // block. Records are moved in arrival order; a failure leaves the remaining ones queued for
+    // clearSourceResponse to give back.
+    if (NULL == pExchangeInfo->pInFlight) {
+      pExchangeInfo->pInFlight = taosArrayInit(4, sizeof(SExchangeInFlightBlock));
+      if (NULL == pExchangeInfo->pInFlight) {
         return terrno;
       }
     }
-    pDataInfo->localBlockIsBorrowed = false;
+
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pDataInfo->pLocalBlocks); ++i) {
+      SLocalFetchBlock* pLocal = taosArrayGet(pDataInfo->pLocalBlocks, i);
+      if (NULL == pLocal || NULL == pLocal->pBlock) {
+        continue;
+      }
+      pb = pLocal->pBlock;
+      recordSourceBlockEpoch(pDataInfo, pb);
+      if (!exchangeBlockMatchesOutput(pb, pExchangeInfo->pDummyBlock)) {
+        SSDataBlock* projected = NULL;
+        code = projectLocalBlockToOutput(pExchangeInfo->pDummyBlock, pb, &projected);
+        if (code != TSDB_CODE_SUCCESS) {
+          return code;
+        }
+        // The exchange now owns a copy; return the producer block to its pool right away.
+        qReturnHandoffBlockByIds(&pLocal->origin, pb);
+        pLocal->pBlock = NULL;
+        if (taosArrayPush(pExchangeInfo->pResultBlockList, &projected) == NULL) {
+          blockDataDestroy(projected);
+          return terrno;
+        }
+        continue;
+      }
+      SExchangeInFlightBlock entry = {.pBlock = pb, .hasOrigin = true, .origin = pLocal->origin};
+      if (NULL == taosArrayPush(pExchangeInfo->pInFlight, &entry)) {
+        return terrno;
+      }
+      if (taosArrayPush(pExchangeInfo->pResultBlockList, &pb) == NULL) {
+        taosArrayRemove(pExchangeInfo->pInFlight, taosArrayGetSize(pExchangeInfo->pInFlight) - 1);
+        return terrno;
+      }
+      // Ownership moved to the exchange; the queue must not give the block back a second time.
+      pLocal->pBlock = NULL;
+    }
+    taosArrayClear(pDataInfo->pLocalBlocks);
     return TSDB_CODE_SUCCESS;
   }
 
@@ -3956,6 +4841,7 @@ int32_t doExtractResultBlocks(SExchangeInfo* pExchangeInfo, SSourceDataInfo* pDa
       clearSourceResponse(pDataInfo);
       goto _end;
     }
+    recordSourceBlockEpoch(pDataInfo, pb);
     if (pExchangeInfo->fastInterval) {
       if (pDataInfo->index < 0) {
         qError("FAST_INTERVAL invalid exchange source index:%d", pDataInfo->index);
@@ -4299,9 +5185,11 @@ static int32_t loadReaderGroupData(SOperatorInfo* pOperator) {
       if (pData->seqId == atomic_load_64(&pInfo->seqId)) break;
       clearSourceResponse(pData);
     }
+    streamTimeAlignFlushFetches(pInfo, pData);
     if (pData->code != TSDB_CODE_SUCCESS) return pData->code;
     if (pData->pRsp == NULL) return TSDB_CODE_INVALID_MSG;
     updateLoadRemoteInfo(&pInfo->loadInfo, pData->pRsp->numOfRows, pData->pRsp->compLen, started, pOperator);
+    streamTimeAlignRecordRows(pInfo, pData, pData->pRsp->numOfRows, pData->pRsp->compLen);
     pData->totalRows += pData->pRsp->numOfRows;
     code = acceptReaderFetchResponse(pOperator, pData);
     if (code != TSDB_CODE_SUCCESS) return code;
@@ -4309,6 +5197,26 @@ static int32_t loadReaderGroupData(SOperatorInfo* pOperator) {
 }
 
 #if defined(BUILD_TEST)
+int32_t exchangeTestInitNotifySourceState(SExchangeInfo* pExchangeInfo) {
+  if (NULL == pExchangeInfo) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  pExchangeInfo->pSourceDataInfo = taosArrayInit(1, sizeof(SSourceDataInfo));
+  if (NULL == pExchangeInfo->pSourceDataInfo) {
+    return terrno;
+  }
+
+  SSourceDataInfo sourceData = {.index = 0, .status = EX_SOURCE_DATA_STARTED};
+  if (NULL == taosArrayPush(pExchangeInfo->pSourceDataInfo, &sourceData)) {
+    int32_t code = terrno;
+    taosArrayDestroy(pExchangeInfo->pSourceDataInfo);
+    pExchangeInfo->pSourceDataInfo = NULL;
+    return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 /* Borrow the execution and exercise the real sender without Reader teardown. */
 int32_t exchangeTestSendRunnerFetch(SExecTaskInfo* pTask, SDownstreamSourceNode* pSource, bool fetchSent) {
   SExchangeInfo   exchange = {0};
@@ -4361,10 +5269,10 @@ static void* exchangeTestCreateMultiSourceOwnerImpl(bool staticQualified, bool r
   pOwner->exchange.pSourceDataInfo = taosArrayInit(sourceCount, sizeof(SSourceDataInfo));
   pOwner->exchange.pResultBlockList = taosArrayInit(1, POINTER_BYTES);
   pOwner->exchange.pRecycledBlocks = taosArrayInit(1, POINTER_BYTES);
-  pOwner->exchange.pLocalBlockLeases = taosArrayInit(1, sizeof(SExchangeLocalBlockLease));
+  pOwner->exchange.pInFlight = taosArrayInit(1, sizeof(SExchangeInFlightBlock));
   if (pOwner->exchange.pSources == NULL || pOwner->exchange.pSourceDataInfo == NULL ||
       pOwner->exchange.pResultBlockList == NULL || pOwner->exchange.pRecycledBlocks == NULL ||
-      pOwner->exchange.pLocalBlockLeases == NULL ||
+      pOwner->exchange.pInFlight == NULL ||
       createDataBlock(&pOwner->exchange.pDummyBlock) != 0) {
     exchangeTestDestroyMultiGroupOwner(pOwner);
     return NULL;
@@ -4811,9 +5719,10 @@ void exchangeTestDestroyMultiGroupOwner(void* pParam) {
   taosArrayDestroy(pOwner->exchange.pMultiGroupResultList);
   taosArrayDestroy(pOwner->exchange.pResultBlockList);
   taosArrayDestroy(pOwner->exchange.pRecycledBlocks);
-  taosArrayDestroy(pOwner->exchange.pLocalBlockLeases);
+  taosArrayDestroy(pOwner->exchange.pInFlight);
   taosArrayDestroy(pOwner->exchange.pSources);
   taosArrayDestroyEx(pOwner->exchange.pSourceDataInfo, freeSourceDataInfo);
+  pOwner->exchange.pSourceDataInfo = NULL;
   blockDataDestroy(pOwner->exchange.pDummyBlock);
   taosMemoryFree(pOwner);
 }
@@ -4929,6 +5838,14 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
 
     SSourceDataInfo* pDataInfo = taosArrayGet(pExchangeInfo->pSourceDataInfo, pExchangeInfo->current);
     if (!pDataInfo) {
+      if (pExchangeInfo->dynamicOp && pExchangeInfo->seqLoadData &&
+          (pExchangeInfo->pSourceDataInfo == NULL || taosArrayGetSize(pExchangeInfo->pSourceDataInfo) == 0)) {
+        /* The dynamic parameter carried no source this exchange owns: the branch has no data
+         * for this batch and must report itself exhausted instead of failing the query. */
+        pExchangeInfo->current = totalSources;
+        setAllSourcesCompleted(pOperator);
+        return TSDB_CODE_SUCCESS;
+      }
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
       pTaskInfo->code = terrno;
       T_LONG_JMP(pTaskInfo->env, pTaskInfo->code);
@@ -4955,7 +5872,16 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
 
       int64_t currSeqId = atomic_load_64(&pExchangeInfo->seqId);
       if (pDataInfo->seqId != currSeqId) {
-        qDebug("seq rsp reqId %" PRId64 " mismatch with exchange %p curr seqId %" PRId64 ", ignore it", pDataInfo->seqId, pExchangeInfo, currSeqId);
+        if (pDataInfo->pRsp != NULL) {
+          pExchangeInfo->droppedRows += pDataInfo->pRsp->numOfRows;
+        }
+        ++pExchangeInfo->droppedResponses;
+        if (pExchangeInfo->droppedResponses <= 10 || pExchangeInfo->droppedResponses % 1000 == 0) {
+          qDebug("%s seq rsp reqId %" PRId64 " mismatch with exchange %p curr seqId %" PRId64
+                ", dropped responses:%" PRId64 ", dropped rows:%" PRId64,
+                GET_TASKID(pTaskInfo), pDataInfo->seqId, pExchangeInfo, currSeqId,
+                pExchangeInfo->droppedResponses, pExchangeInfo->droppedRows);
+        }
         clearSourceResponse(pDataInfo);
         continue;
       }
@@ -4963,6 +5889,7 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
       break;
     }
 
+    streamTimeAlignFlushFetches(pExchangeInfo, pDataInfo);
     if (pDataInfo->code != TSDB_CODE_SUCCESS) {
       qError("%s vgId:%d, clientId:0x%" PRIx64 " taskID:0x%" PRIx64 " execId:%d error happens, code:%s",
              GET_TASKID(pTaskInfo), pSource->addr.nodeId, pSource->clientId, pSource->taskId, pSource->execId,
@@ -4981,6 +5908,10 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
     }
 
     if (pRsp->numOfRows == 0) {
+      if (!pRsp->completed) {
+        qDebug("%s empty fetch response without completion, source:%d, shard:%d, blocks:%d, rowsOfSource:%" PRIu64,
+              GET_TASKID(pTaskInfo), pDataInfo->index, pSource->outputShardId, pRsp->numOfBlocks, pDataInfo->totalRows);
+      }
       qDebug("exhausted %p,%s vgId:%d, clientId:0x%" PRIx64 " taskID:0x%" PRIx64
              " execId:%d %d of total completed, rowsOfSource:%" PRIu64 ", totalRows:%" PRIu64 " try next", pDataInfo,
              GET_TASKID(pTaskInfo), pSource->addr.nodeId, pSource->clientId, pSource->taskId, pSource->execId,
@@ -5020,6 +5951,7 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
              pRetrieveRsp->numOfRows, pLoadInfo->totalRows, pLoadInfo->totalSize);
     }
     updateLoadRemoteInfo(pLoadInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen, startTs, pOperator);
+    streamTimeAlignRecordRows(pExchangeInfo, pDataInfo, pRetrieveRsp->numOfRows, pRetrieveRsp->compLen);
     pDataInfo->totalRows += pRetrieveRsp->numOfRows;
 
     clearSourceResponse(pDataInfo);
@@ -5114,6 +6046,7 @@ static int32_t loadSysScanReqsFromBasicParam(SSourceDataInfo* pDataInfo, SExchan
 
   taosArrayDestroy(pDataInfo->sysScanReqs);
   pDataInfo->sysScanReqs = NULL;
+  pDataInfo->streamVtableRootLookup = pBasicParam->streamVtableRootLookup;
 
   if (pBasicParam->sysScanReqs != NULL) {
     pDataInfo->sysScanReqs = taosArrayDup(pBasicParam->sysScanReqs, NULL);
@@ -5346,6 +6279,7 @@ int32_t addSingleExchangeSource(SOperatorInfo* pOperator,
       dataInfo.window = pBasicParam->window;
       dataInfo.groupid = 0;
       dataInfo.isNewParam = pBasicParam->isNewParam;
+      dataInfo.dynShardId = pBasicParam->outputShardId;
       dataInfo.tagList = NULL;
       dataInfo.orgTbInfo = taosMemoryMalloc(sizeof(SOrgTbInfo));
       QUERY_CHECK_NULL(dataInfo.orgTbInfo, code, lino, _return, terrno);
@@ -5376,6 +6310,7 @@ int32_t addSingleExchangeSource(SOperatorInfo* pOperator,
         dataInfo.window = pBasicParam->window;
         dataInfo.groupid = 0;
         dataInfo.isNewParam = pBasicParam->isNewParam;
+        dataInfo.dynShardId = pBasicParam->outputShardId;
         dataInfo.tagList = NULL;
         dataInfo.orgTbInfo = NULL;
         dataInfo.batchOrgTbInfo = NULL;
@@ -5403,6 +6338,7 @@ int32_t addSingleExchangeSource(SOperatorInfo* pOperator,
         pDataInfo->window = pBasicParam->window;
         pDataInfo->groupid = 0;
         pDataInfo->isNewParam = pBasicParam->isNewParam;
+        pDataInfo->dynShardId = pBasicParam->outputShardId;
         pDataInfo->tagList = NULL;
         pDataInfo->orgTbInfo = NULL;
         pDataInfo->batchOrgTbInfo = NULL;
@@ -5434,6 +6370,8 @@ int32_t addSingleExchangeSource(SOperatorInfo* pOperator,
         dataInfo.type = pBasicParam->type;
         dataInfo.srcOpType = pBasicParam->srcOpType;
         dataInfo.tableSeq = pBasicParam->tableSeq;
+        /* The DQC named the scan shard this fetch reads; -1 keeps the whole-stream fetch. */
+        dataInfo.dynShardId = pBasicParam->outputShardId;
 
         QUERY_CHECK_NULL(taosArrayPush(pExchangeInfo->pSourceDataInfo, &dataInfo), code, lino, _return, terrno);
 
@@ -5454,6 +6392,8 @@ int32_t addSingleExchangeSource(SOperatorInfo* pOperator,
         pDataInfo->type = pBasicParam->type;
         pDataInfo->srcOpType = pBasicParam->srcOpType;
         pDataInfo->tableSeq = pBasicParam->tableSeq;
+        /* The DQC named the scan shard this fetch reads; -1 keeps the whole-stream fetch. */
+        pDataInfo->dynShardId = pBasicParam->outputShardId;
       }
       break;
     }

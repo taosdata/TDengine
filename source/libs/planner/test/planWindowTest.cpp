@@ -76,3 +76,15 @@ TEST_F(PlanTest, sqlWindowOrderByAggregate) {
   run("SELECT count(1) OVER (ORDER BY sum(c1) DESC) FROM t1");
   ASSERT_TRUE(planNodeAppearsAbove("WindowFunc", "Agg"));
 }
+
+TEST_F(PlanTest, sqlWindowPrimaryKeyDescOuterAsc) {
+  useDb("root", "test");
+  // The window computation order is fixed by its own ORDER BY ts DESC. An
+  // outer ORDER BY ts ASC must keep a real Sort above the window instead of
+  // letting the primary-key sort optimization flip the scan under the window.
+  run("SELECT ts, row_number() OVER (ORDER BY ts DESC) FROM t1 ORDER BY ts");
+  ASSERT_TRUE(planNodeAppearsAbove("Sort", "WindowFunc"));
+  // Same direction: the outer Sort is redundant and can be eliminated.
+  run("SELECT ts, row_number() OVER (ORDER BY ts DESC) FROM t1 ORDER BY ts DESC");
+  ASSERT_FALSE(planNodeAppearsAbove("Sort", "WindowFunc"));
+}

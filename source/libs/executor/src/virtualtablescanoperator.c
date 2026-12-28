@@ -16,9 +16,11 @@
  */
 
 #include "executorInt.h"
+#include "alignstage.h"
 #include "filter.h"
 #include "operator.h"
 #include "querytask.h"
+#include "streamTimeAlignBatch.h"
 #include "tdatablock.h"
 #include "tcompare.h"
 #include "tmsg.h"
@@ -47,6 +49,7 @@ typedef struct SVirtualTableScanInfo {
   bool           alignHasNext;
   bool           alignHoldPublished;
   bool           alignHoldUnpublished;  // rows accumulated but not yet returned
+  SStreamTimeAlignBatchSlice batch;
   SArray*        pSortInfo;
   SSortHandle*   pSortHandle;
   int32_t        bufPageSize;
@@ -1200,6 +1203,13 @@ static void cleanupLoadNextCtx(SLoadNextCtx* pCtx) {
 
 static void markBorrowableLoadNextCtx(SArray* pCtxList) {
   int32_t numCtx = taosArrayGetSize(pCtxList);
+  if (numCtx <= 1) {
+    if (numCtx == 1) {
+      SLoadNextCtx* pCtx = taosArrayGetP(pCtxList, 0);
+      pCtx->canBorrowBlock = true;
+    }
+    return;
+  }
   for (int32_t i = 0; i < numCtx; ++i) {
     SLoadNextCtx* pCtx = *(SLoadNextCtx**)taosArrayGet(pCtxList, i);
     pCtx->canBorrowBlock = false;
@@ -2344,8 +2354,9 @@ _return:
 
 #ifdef BUILD_TEST_SEAM
 int32_t virtualScanTestMergeStableRows(SSortHandle* pSort, int32_t outputTsSlot, SSDataBlock* pOutput,
-                                       SArray* refGroups, bool switchChild) {
+                                       SArray* refGroups, bool switchChild, int32_t outputOrder) {
   SVirtualScanMergeOperatorInfo merge = {0};
+  merge.binfo.outputTsOrder = outputOrder;
   merge.virtualScanInfo.tsSlotId = outputTsSlot;
   int32_t code = buildRefSlotGroupsFromParam(&merge.virtualScanInfo, refGroups);
   if (code == TSDB_CODE_SUCCESS && switchChild) {
@@ -2549,6 +2560,19 @@ int32_t doVirtualTableMerge(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
     // A failed two-pass restart left pSortHandle NULL -- surface the sticky error instead
     // of silently reporting EOF (which would read as an empty PERCENTILE result).
     VTS_ERR_RET(pInfo->twoPassErr);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pOperator->pOperatorGetParam != NULL && pTaskInfo->pStreamRuntimeInfo != NULL) {
+    uint32_t outputCapacity = pDataBlock->info.capacity;
+    pDataBlock->info = pVirtualScanInfo->pInputBlock->info;
+    pDataBlock->info.capacity = outputCapacity;
+    VTS_ERR_RET(doGetVStableMergedBlockData(pInfo, pHandle, capacity, pDataBlock));
+    if (pDataBlock->info.rows > 0) {
+      qTrace("%s merged dynamic virtual table directly into output, rows:%" PRId64,
+             GET_TASKID(pTaskInfo), pDataBlock->info.rows);
+      *pResBlock = pDataBlock;
+    }
     return TSDB_CODE_SUCCESS;
   }
 
@@ -2901,6 +2925,111 @@ static bool isSingleRowTagBlockAllNull(SSDataBlock* pTagBlock) {
   return true;
 }
 
+static int32_t virtualTableFillOutputMetadata(SOperatorInfo* pOperator, SVirtualScanMergeOperatorInfo* pInfo,
+                                              SSDataBlock* pBlock) {
+  if (pBlock == NULL) return TSDB_CODE_INVALID_PARA;
+  SVirtualTableScanInfo* pVirtualScanInfo = &pInfo->virtualScanInfo;
+  if (pOperator->pOperatorGetParam != NULL) {
+    pBlock->info.id.uid = ((SVTableScanOperatorParam*)pOperator->pOperatorGetParam->value)->uid;
+  } else {
+    pBlock->info.id.uid = pVirtualScanInfo->vtableUid;
+  }
+
+  bool tagAllNull = isSingleRowTagBlockAllNull(pInfo->pSavedTagBlock);
+  bool needMetadataFill =
+      (pInfo->pSavedTagBlock != NULL && !tagAllNull) || pVirtualScanInfo->pSavedTagRefBlocks != NULL ||
+      pOperator->pOperatorGetParam != NULL || pVirtualScanInfo->pOwnedResolvedTags != NULL ||
+      pVirtualScanInfo->pConstRefResolvedTags != NULL;
+  if (!needMetadataFill) return TSDB_CODE_SUCCESS;
+  return doSetTagColumnData(pOperator, pVirtualScanInfo, pInfo->pSavedTagBlock, pBlock, pBlock->info.rows);
+}
+
+static int32_t virtualTableBatchFilterBlock(SOperatorInfo* pOperator, SVirtualScanMergeOperatorInfo* pInfo,
+                                            SSDataBlock* pBlock, bool windowDone, SSDataBlock** ppOut,
+                                            bool* pExit) {
+  SExecTaskInfo*         pTaskInfo = pOperator->pTaskInfo;
+  SVirtualTableScanInfo* pVirtualScanInfo = &pInfo->virtualScanInfo;
+  *ppOut = NULL;
+  *pExit = windowDone;
+  if (pBlock == NULL) return TSDB_CODE_SUCCESS;
+
+  if (pOperator->exprSupp.pFilterInfo != NULL) {
+    const char* filterTbName = NULL;
+    if (pOperator->pOperatorGetParam != NULL) {
+      SVTableScanOperatorParam* pParam = pOperator->pOperatorGetParam->value;
+      if (pParam != NULL && pParam->tbName[0] != '\0') filterTbName = pParam->tbName;
+    }
+    if (filterTbName == NULL && pVirtualScanInfo->vtableName[0] != '\0') {
+      filterTbName = pVirtualScanInfo->vtableName;
+    }
+    filterInfoSetTableCtx(pOperator->exprSupp.pFilterInfo, (void*)filterTbName);
+  }
+
+  int32_t code = doFilter(pBlock, pOperator->exprSupp.pFilterInfo, NULL, NULL);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  pInfo->limitReached = applyLimitOffset(&pInfo->limitInfo, pBlock, pTaskInfo);
+  if (pInfo->limitReached) {
+    releaseVirtualScanSources(pVirtualScanInfo);
+    pInfo->pSavedTuple = NULL;
+  }
+  if (pBlock->info.rows > 0) {
+    *ppOut = pBlock;
+    *pExit = true;
+  } else if (pInfo->limitReached) {
+    *pExit = true;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t virtualTableGetNextBatch(SOperatorInfo* pOperator, SVirtualScanMergeOperatorInfo* pInfo,
+                                        SSDataBlock** pResBlock) {
+  SExecTaskInfo*         pTaskInfo = pOperator->pTaskInfo;
+  SVirtualTableScanInfo* pVirtualScanInfo = &pInfo->virtualScanInfo;
+  *pResBlock = NULL;
+
+  while (true) {
+    SSDataBlock* pOut = NULL;
+    bool         windowDone = false;
+    int32_t      code = streamTimeAlignBatchSliceStep(&pVirtualScanInfo->batch, NULL, false,
+                                                      &pTaskInfo->timeAlignBatchWindow, &pOut, &windowDone);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (pOut != NULL || windowDone) {
+      bool exit = false;
+      code = virtualTableBatchFilterBlock(pOperator, pInfo, pOut, windowDone, pResBlock, &exit);
+      if (code != TSDB_CODE_SUCCESS || *pResBlock != NULL || exit) return code;
+      continue;
+    }
+
+    SSDataBlock* pMerged = NULL;
+    code = doVirtualTableMerge(pOperator, &pMerged);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (pMerged == NULL) {
+      code = streamTimeAlignBatchSliceStep(&pVirtualScanInfo->batch, NULL, true,
+                                           &pTaskInfo->timeAlignBatchWindow, &pOut, &windowDone);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      bool exit = false;
+      code = virtualTableBatchFilterBlock(pOperator, pInfo, pOut, windowDone, pResBlock, &exit);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      if (*pResBlock == NULL) setOperatorCompleted(pOperator);
+      return TSDB_CODE_SUCCESS;
+    }
+
+    code = virtualTableFillOutputMetadata(pOperator, pInfo, pMerged);
+    if (code == TSDB_CODE_SUCCESS) code = applyTimeAlign(pVirtualScanInfo, pOperator, pMerged);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = streamTimeAlignBatchSliceStep(&pVirtualScanInfo->batch, pMerged, false,
+                                           &pTaskInfo->timeAlignBatchWindow, &pOut, &windowDone);
+    }
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (pOut == NULL && !windowDone) continue;
+
+    bool exit = false;
+    code = virtualTableBatchFilterBlock(pOperator, pInfo, pOut, windowDone, pResBlock, &exit);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (*pResBlock != NULL || exit) return TSDB_CODE_SUCCESS;
+  }
+}
+
 int32_t virtualTableGetNext(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
   int32_t                        code = TSDB_CODE_SUCCESS;
   int32_t                        lino = 0;
@@ -2964,6 +3093,10 @@ int32_t virtualTableGetNext(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
   // resolver on every query (cached per operator instance), regardless of DynQueryCtrl.
   VTS_ERR_JRET(ensureRefTagsResolved(pOperator));
 
+  if (pTaskInfo->timeAlignBatchActive && !pVirtualScanInfo->alignHasNext) {
+    return virtualTableGetNextBatch(pOperator, pInfo, pResBlock);
+  }
+
   while (1) {
     bool fromStash = false;
     bool holdReady = false;
@@ -2994,27 +3127,7 @@ int32_t virtualTableGetNext(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
 
     if (!holdReady) {
       if (!fromStash) {
-        if (pOperator->pOperatorGetParam) {
-          uint64_t uid = ((SVTableScanOperatorParam*)pOperator->pOperatorGetParam->value)->uid;
-          (*pResBlock)->info.id.uid = uid;
-          qTrace("vtable scan uid:%" PRIu64, (*pResBlock)->info.id.uid);
-        } else {
-          (*pResBlock)->info.id.uid = pInfo->virtualScanInfo.vtableUid;
-          qTrace("vtable scan vtb uid:%" PRIu64, (*pResBlock)->info.id.uid);
-        }
-
-        // Dynamic vtable scans may need local metadata fill (resolved tags/tbname) even without a saved tag block.
-        bool tagAllNull = isSingleRowTagBlockAllNull(pInfo->pSavedTagBlock);
-        bool needMetadataFill =
-            (pInfo->pSavedTagBlock != NULL && !tagAllNull) ||
-            pVirtualScanInfo->pSavedTagRefBlocks != NULL ||
-            pOperator->pOperatorGetParam != NULL ||
-            pVirtualScanInfo->pOwnedResolvedTags != NULL ||
-            pVirtualScanInfo->pConstRefResolvedTags != NULL;
-        if (needMetadataFill) {
-          VTS_ERR_JRET(doSetTagColumnData(pOperator, pVirtualScanInfo, pInfo->pSavedTagBlock, (*pResBlock),
-                                          (*pResBlock)->info.rows));
-        }
+        VTS_ERR_JRET(virtualTableFillOutputMetadata(pOperator, pInfo, *pResBlock));
       }
 
       if (!pVirtualScanInfo->alignHasNext) {
@@ -3040,7 +3153,16 @@ int32_t virtualTableGetNext(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
             pVirtualScanInfo->alignHoldPhase = phase;
             pVirtualScanInfo->alignHoldUidValid = true;
           }
-          VTS_ERR_JRET(applyTimeAlignNext(pVirtualScanInfo, pOperator, *pResBlock));
+          int32_t alignCode = applyTimeAlignNext(pVirtualScanInfo, pOperator, *pResBlock);
+          // The stash is a private copy created at a series boundary; the
+          // merged rows are now in pAlignHold, so release the copy on both
+          // success and failure paths instead of leaking it when *pResBlock is
+          // overwritten below.
+          if (fromStash) {
+            blockDataDestroy(*pResBlock);
+            *pResBlock = NULL;
+          }
+          VTS_ERR_JRET(alignCode);
           if (timeAlignAnyPending(pVirtualScanInfo)) {
             // The held block has rows whose successor is still unknown; fetch
             // another merged block before publishing anything.
@@ -3099,6 +3221,68 @@ _return:
   T_LONG_JMP(pTaskInfo->env, code);
 }
 
+bool virtualScanTimeAlignBatchProbe(SOperatorInfo* pOperator, int32_t* pTsSlotId) {
+  if (pTsSlotId == NULL) return false;
+  *pTsSlotId = -1;
+  if (pOperator == NULL || pOperator->operatorType != QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN ||
+      pOperator->info == NULL || pOperator->pPhyNode == NULL) {
+    return false;
+  }
+  const SVirtualScanPhysiNode*   pNode = (const SVirtualScanPhysiNode*)pOperator->pPhyNode;
+  SVirtualScanMergeOperatorInfo* pMergeInfo = pOperator->info;
+  SVirtualTableScanInfo*         pInfo = &pMergeInfo->virtualScanInfo;
+  if (LIST_LENGTH(pNode->pAlignCols) == 0 || pNode->twoPassMode || pInfo->alignSup.numOfExprs == 0 ||
+      pInfo->alignHasNext || pInfo->tsSlotId < 0 || pMergeInfo->binfo.pRes == NULL ||
+      pInfo->tsSlotId >= taosArrayGetSize(pMergeInfo->binfo.pRes->pDataBlock) ||
+      pNode->scan.node.pLimit != NULL || pNode->scan.node.pSlimit != NULL ||
+      pNode->scan.node.inputTsOrder == ORDER_DESC || pNode->scan.node.outputTsOrder == ORDER_DESC) {
+    return false;
+  }
+  SNode* pNodeIt = NULL;
+  bool   allPrevWithSpan = LIST_LENGTH(pNode->pAlignCols) > 0;
+  FOREACH(pNodeIt, pNode->pAlignCols) {
+    if (nodeType(pNodeIt) != QUERY_NODE_COLUMN) return false;
+    const SColumnNode* pColumn = (const SColumnNode*)pNodeIt;
+    if (pColumn->alignMethod != ALIGN_METHOD_PREV) {
+      return false;
+    }
+    allPrevWithSpan = allPrevWithSpan && pColumn->alignHasSpan;
+  }
+  // With no open-ended PREV rule, continuation metadata lookup can resolve a
+  // recreated source without retaining the first packet's identity.
+  if (allPrevWithSpan) return false;
+  *pTsSlotId = pInfo->tsSlotId;
+  return true;
+}
+
+bool virtualScanTimeAlignBatchStopRequested(const SOperatorInfo* pOperator) {
+  if (pOperator == NULL || pOperator->operatorType != QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN ||
+      pOperator->info == NULL) {
+    return false;
+  }
+  const SVirtualScanMergeOperatorInfo* pInfo = pOperator->info;
+  return pInfo->virtualScanInfo.batch.stopAfterWindow;
+}
+
+bool virtualScanTimeAlignBatchHasCarry(const SOperatorInfo* pOperator) {
+  if (pOperator == NULL || pOperator->operatorType != QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN ||
+      pOperator->info == NULL) {
+    return false;
+  }
+  const SVirtualScanMergeOperatorInfo* pInfo = pOperator->info;
+  const SStreamTimeAlignBatchSlice* pBatch = &pInfo->virtualScanInfo.batch;
+  return pBatch->carryRow < pBatch->carryRows;
+}
+
+uint64_t virtualScanTimeAlignBatchCarryPeak(const SOperatorInfo* pOperator) {
+  if (pOperator == NULL || pOperator->operatorType != QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN ||
+      pOperator->info == NULL) {
+    return 0;
+  }
+  const SVirtualScanMergeOperatorInfo* pInfo = pOperator->info;
+  return pInfo->virtualScanInfo.batch.carryPeakBytes;
+}
+
 static void destroyTableScanBase(STableScanBase* pBase, TsdReader* pAPI) {
   cleanupQueryTableDataCond(&pBase->cond);
 
@@ -3132,6 +3316,7 @@ void destroyVirtualTableScanOperatorInfo(void* param) {
   pInfo->pAlignHold = NULL;
   blockDataDestroy(pInfo->pAlignStash);
   pInfo->pAlignStash = NULL;
+  streamTimeAlignBatchSliceDestroy(&pInfo->batch);
 
   tsortDestroySortHandle(pInfo->pSortHandle);
   pInfo->pSortHandle = NULL;
@@ -3249,6 +3434,7 @@ int32_t resetVirtualTableMergeOperState(SOperatorInfo* pOper) {
   pInfo->pAlignHold = NULL;
   blockDataDestroy(pInfo->pAlignStash);
   pInfo->pAlignStash = NULL;
+  streamTimeAlignBatchSliceReset(&pInfo->batch);
   pInfo->alignHoldUidValid = false;
   pInfo->alignHoldPublished = false;
   pInfo->alignHoldUnpublished = false;
@@ -3369,10 +3555,13 @@ static SNode* makeTimeAlignTinyIntValue(int8_t value) {
 
 // Append the optional time-range arguments of one align column:
 // (ts, spanValue, spanUnit, tzName, orderFlag).  orderFlag bit 0 marks
-// monotonic delivery and bit 1 descending timestamp order.
+// monotonic delivery and bit 1 descending timestamp order.  LINEAR always
+// carries these arguments (unit 0 means no duration limit) so it has a time
+// axis.
 static int32_t appendTimeAlignRangeParams(SFunctionNode* pFunc, const SColumnNode* pOut, int32_t tsSlotId,
                                           const char* tzName, bool desc) {
-  if (!pOut->alignHasSpan) return TSDB_CODE_SUCCESS;
+  bool linear = pOut->alignMethod == ALIGN_METHOD_LINEAR;
+  if (!pOut->alignHasSpan && !linear) return TSDB_CODE_SUCCESS;
   if (tsSlotId < 0) {
     qError("TIME_ALIGN: no timestamp slot for the time range of column '%s'", pOut->colName);
     return TSDB_CODE_VTABLE_SCAN_INTERNAL_ERROR;
@@ -3390,12 +3579,12 @@ static int32_t appendTimeAlignRangeParams(SFunctionNode* pFunc, const SColumnNod
   if (code != TSDB_CODE_SUCCESS) return code;
 
   SNode* pNode = NULL;
-  code = nodesMakeValueNodeFromInt64(pOut->alignSpanValue, &pNode);
+  code = nodesMakeValueNodeFromInt64(pOut->alignHasSpan ? pOut->alignSpanValue : 0, &pNode);
   if (code != TSDB_CODE_SUCCESS) return code;
   code = nodesListMakeStrictAppend(&pFunc->pParameterList, pNode);
   if (code != TSDB_CODE_SUCCESS) return code;
 
-  pNode = makeTimeAlignTinyIntValue(pOut->alignSpanUnit);
+  pNode = makeTimeAlignTinyIntValue(pOut->alignHasSpan ? pOut->alignSpanUnit : 0);
   if (pNode == NULL) return terrno;
   code = nodesListMakeStrictAppend(&pFunc->pParameterList, pNode);
   if (code != TSDB_CODE_SUCCESS) return code;
@@ -3427,13 +3616,21 @@ static int32_t createTimeAlignExprSupp(SVirtualTableScanInfo* pInfo, SNodeList* 
     if (QUERY_NODE_COLUMN != nodeType(pNode)) continue;
     SColumnNode* pOut = (SColumnNode*)pNode;
     // In a descending stream PREV maps to fill_next (pending rows resolve to
-    // the next smaller timestamp) and NEXT maps to fill_forward.
+    // the next smaller timestamp) and NEXT maps to fill_forward.  LINEAR is
+    // direction-symmetric, uses fill_linear and always defers pending rows.
     int8_t method = pOut->alignMethod;
-    if (desc) {
-      method = (method == ALIGN_METHOD_NEXT) ? ALIGN_METHOD_PREV : ALIGN_METHOD_NEXT;
-    }
-    if (method == ALIGN_METHOD_NEXT) {
+    const char* pFuncName = "fill_forward";
+    if (method == ALIGN_METHOD_LINEAR) {
       pInfo->alignHasNext = true;
+      pFuncName = "fill_linear";
+    } else {
+      if (desc) {
+        method = (method == ALIGN_METHOD_NEXT) ? ALIGN_METHOD_PREV : ALIGN_METHOD_NEXT;
+      }
+      if (method == ALIGN_METHOD_NEXT) {
+        pInfo->alignHasNext = true;
+      }
+      pFuncName = (method == ALIGN_METHOD_NEXT) ? "fill_next" : "fill_forward";
     }
 
     SColumnNode* pSrc = findTimeAlignScanCol(pScanCols, pOut->colId);
@@ -3458,8 +3655,7 @@ static int32_t createTimeAlignExprSupp(SVirtualTableScanInfo* pInfo, SNodeList* 
     code = nodesMakeNode(QUERY_NODE_FUNCTION, &pTarget->pExpr);
     if (code != TSDB_CODE_SUCCESS) return code;
     SFunctionNode* pFunc = (SFunctionNode*)pTarget->pExpr;
-    tstrncpy(pFunc->functionName, (method == ALIGN_METHOD_NEXT) ? "fill_next" : "fill_forward",
-             TSDB_FUNC_NAME_LEN);
+    tstrncpy(pFunc->functionName, pFuncName, TSDB_FUNC_NAME_LEN);
 
     SColumnNode* pParam = NULL;
     code = nodesCloneNode((SNode*)pSrc, (SNode**)&pParam);
@@ -3699,6 +3895,7 @@ int32_t createVirtualTableMergeOperatorInfo(SOperatorInfo** pDownstream, int32_t
   VTS_ERR_JRET(normalizeFederatedOutputTargets(pVirtualScanPhyNode->pTargets, pDownstream, numOfDownstream));
   VTS_ERR_JRET(extractColMap(pVirtualScanPhyNode->pTargets, &pVirtualScanInfo->dataSlotMap, &pVirtualScanInfo->tsSlotId,
                              &pVirtualScanInfo->tagBlockId, &pVirtualScanInfo->useOrgTsCol));
+  streamTimeAlignBatchSliceInit(&pVirtualScanInfo->batch, pVirtualScanInfo->tsSlotId);
   VTS_ERR_JRET(createTimeAlignExprSupp(
       pVirtualScanInfo, pVirtualScanPhyNode->scan.pScanCols, pVirtualScanPhyNode->pAlignCols,
       pVirtualScanPhyNode->pTargets, pVirtualScanInfo->tsSlotId, pVirtualScanPhyNode->timezoneName,
@@ -3733,6 +3930,8 @@ int32_t createVirtualTableMergeOperatorInfo(SOperatorInfo** pDownstream, int32_t
       createOperatorFpSet(openVirtualTableScanOperator, virtualTableGetNext, NULL, destroyVirtualTableScanOperatorInfo,
                           optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorResetStateFn(pOperator, resetVirtualTableMergeOperState);
+  // The virtual-table scan refills binfo.pRes in place, so a handed-off block needs a replacement.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
 
   if (NULL != pDownstream) {
     VTS_ERR_JRET(appendDownstream(pOperator, pDownstream, numOfDownstream));

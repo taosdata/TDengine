@@ -71,6 +71,8 @@ extern "C" {
 #define TSDB_INS_TABLE_COMPACT_DETAILS     "ins_compact_details"
 #define TSDB_INS_TABLE_SSMIGRATES          "ins_ssmigrates"
 #define TSDB_INS_TABLE_BACKUPS             "ins_backups"
+#define TSDB_INS_TABLE_LAST_CACHE_BUILDS        "ins_last_cache_builds"
+#define TSDB_INS_TABLE_LAST_CACHE_BUILD_DETAILS "ins_last_cache_build_details"
 #define TSDB_INS_TABLE_GRANTS_FULL         "ins_grants_full"
 #define TSDB_INS_TABLE_GRANTS_LOGS         "ins_grants_logs"
 #define TSDB_INS_TABLE_MACHINES            "ins_machines"
@@ -152,6 +154,8 @@ void getVisibleInfosTablesNum(bool sysInfo, size_t* size);
 bool invisibleColumn(bool sysInfo, int8_t tableType, int8_t flags);
 
 const SSysTableMeta* getSysTableMeta(const char* dbName, const char* tbName);
+struct SSchema;
+int32_t getXnodeControlColumns(const char* tbName, const struct SSchema** columns);
 
 #ifdef __cplusplus
 }

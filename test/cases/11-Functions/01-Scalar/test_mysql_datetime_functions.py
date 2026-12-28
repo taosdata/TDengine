@@ -91,6 +91,23 @@ class TestMysqlDatetimeFunctions:
             ("monthname('2024-02-29')", "February"),
             ("quarter('2024-02-29')", 1),
             ("second('12:34:56')", 56),
+            ("time_to_sec(NULL)", None),
+            ("time_to_sec('22:23:00')", 80580),
+            ("time_to_sec('00:39:38')", 2378),
+            ("time_to_sec('00:00:00')", 0),
+            ("time_to_sec('-22:23:00')", -80580),
+            ("time_to_sec('-00:39:38')", -2378),
+            ("time_to_sec('272:59:59')", 982799),
+            ("time_to_sec('-272:59:59')", -982799),
+            ("time_to_sec('838:59:59')", 3020399),
+            ("time_to_sec('-838:59:59')", -3020399),
+            ("time_to_sec('839:00:00')", 3020399),
+            ("time_to_sec('-839:00:00')", -3020399),
+            ("time_to_sec('2024-01-02 03:04:05')", 11045),
+            ("time_to_sec('2024-01-02')", 0),
+            ("time_to_sec('2024-01-02 03:04:05.999999')", 11045),
+            ("time_to_sec('01:00:00.999999')", 3600),
+            ("time_to_sec('12:34:56.789')", 45296),
             ("year('0000-01-01')", 0),
             ("year('0000-00-00')", 0),
             ("day('0000-00-00')", 0),
@@ -100,10 +117,21 @@ class TestMysqlDatetimeFunctions:
             ("to_days('0000-02-29')", None),
             ("to_days('0000-03-01')", 60),
             ("from_days(719528)", "1970-01-01"),
-            ("from_days(0)", "0000-00-00"),
-            ("from_days(-1)", "0000-00-00"),
-            ("from_days(1)", "0000-00-00"),
-            ("from_days(365)", "0000-00-00"),
+            ("from_days(0)", None),
+            ("from_days(-1)", None),
+            ("from_days(0.4)", None),
+            ("from_days(-0.4)", None),
+            ("from_days(0.6)", "0000-01-01"),
+            ("from_days(365.4)", "0000-12-31"),
+            ("from_days(365.6)", "0001-01-01"),
+            ("from_days(0.5)", "0000-01-01"),
+            ("from_days(364.5)", "0000-12-31"),
+            ("from_days(365.5)", "0001-01-01"),
+            ("from_days(-0.5)", None),
+            ("from_days(1)", "0000-01-01"),
+            ("from_days(59)", "0000-02-28"),
+            ("from_days(60)", "0000-03-01"),
+            ("from_days(365)", "0000-12-31"),
             ("from_days(366)", "0001-01-01"),
             ("to_seconds('0000-01-01')", 86400),
             ("to_days('9999-12-31')", 3652424),
@@ -229,6 +257,20 @@ class TestMysqlDatetimeFunctions:
         tdSql.query("select from_days(719528.9e0), from_days(719528.1e0)")
         tdSql.checkData(0, 0, "1970-01-02")
         tdSql.checkData(0, 1, "1970-01-01")
+
+        # All three values become 366.5 in DOUBLE, but only the last two round up.
+        tdSql.execute("create table from_days_decimal (ts timestamp, v decimal(18,15))")
+        tdSql.execute(
+            "insert into from_days_decimal values "
+            "('2024-01-01 00:00:00', '366.499999999999999') "
+            "('2024-01-01 00:00:01', '366.500000000000000') "
+            "('2024-01-01 00:00:02', '366.500000000000001')"
+        )
+        tdSql.query("select from_days(v) from from_days_decimal order by ts")
+        tdSql.checkRows(3)
+        tdSql.checkData(0, 0, "0001-01-01")
+        tdSql.checkData(1, 0, "0001-01-02")
+        tdSql.checkData(2, 0, "0001-01-02")
         print("from_days numeric bounds ............... [ passed ]")
 
     def do_extract(self):
@@ -686,6 +728,10 @@ class TestMysqlDatetimeFunctions:
             "minute('12:34:60')",
             "second('839:00:60')",
             "microsecond('not-a-time')",
+            "time_to_sec('25:61:61')",
+            "time_to_sec('12:60:00')",
+            "time_to_sec('12:34:60')",
+            "time_to_sec('not-a-time')",
             "str_to_date('2060-11-31', '%Y-%m-%d')",
             "str_to_date('2024-02-30', '%Y-%m-%d')",
             "str_to_date('2024-01-01 24:00:00', '%Y-%m-%d %H:%i:%s')",
@@ -764,6 +810,9 @@ class TestMysqlDatetimeFunctions:
             "select yearweek('2024-01-01', 8)",
             "select yearweek('2024-01-01', 4294967296)",
             "select yearweek('2024-01-01', cast(4294967296 as bigint))",
+            "select time_to_sec()",
+            "select time_to_sec('12:00:00', '13:00:00')",
+            "select time_to_sec(123456)",
         ):
             tdSql.error(sql)
         print("invalid signatures and types .......... [ passed ]")
@@ -949,6 +998,7 @@ class TestMysqlDatetimeFunctions:
         14. Cover text fraction rounding, date/time carry differences, TIME clipping and unchanged STR_TO_DATE precision.
         15. Cover TEXT current-time literals, statement-clock consistency and timezone-aware date casts.
         16. Cover ISO8601 formatting beyond year 3000 with UTC and named zones.
+        17. Cover TIME_TO_SEC with NULL, negative time, hours beyond 24, DATETIME input, fractional seconds and invalid arguments.
 
         Catalog:
             - Function:Scalar

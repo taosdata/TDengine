@@ -21,6 +21,50 @@ class TestEvent:
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
 
+    def do_shrinking_windows(self):
+        tdSql.execute("CREATE DATABASE event_rows VGROUPS 1")
+        tdSql.execute("USE event_rows")
+        tdSql.execute("CREATE TABLE events (ts TIMESTAMP, v INT, flag INT)")
+        tdSql.execute(
+            "INSERT INTO events VALUES "
+            "(1704067200000, 10, 1) (1704067200001, 20, 0) "
+            "(1704067200002, 30, 0) (1704067200003, 40, -1) "
+            "(1704067200004, 50, 1) (1704067200005, 60, -1) "
+            "(1704067200006, NULL, 1) (1704067200007, NULL, -1)"
+        )
+        for func, first in (("TOP", [20, 30, 40]), ("BOTTOM", [10, 20, 30])):
+            tdSql.query(
+                f"SELECT CAST(_wstart AS BIGINT), {func}(v, 3) FROM events "
+                "EVENT_WINDOW START WITH flag = 1 END WITH flag = -1"
+            )
+            tdSql.checkRows(6)
+            expected = [(1704067200000, v) for v in first]
+            expected += [(1704067200004, 50), (1704067200004, 60),
+                         (1704067200006, None)]
+            assert sorted(tdSql.queryResult) == expected
+        tdSql.execute("DROP DATABASE event_rows")
+        print("Event window result counts ................ [ passed ]")
+
+    def test_shrinking_windows(self):
+        """Event windows with decreasing TOP and BOTTOM result counts
+
+        Check three consecutive windows returning three values, two values
+        and a single NULL for an all-NULL window.
+
+        Catalog:
+            - Timeseries:EventWindow
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-15 Tony Zhang Added window row count regression
+        """
+        self.do_shrinking_windows()
+
     def test_event(self):
         """Event: basic test
 

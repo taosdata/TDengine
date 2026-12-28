@@ -23,9 +23,16 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +44,96 @@ import (
 	"github.com/taosdata/taoskeeper/infrastructure/config"
 	"github.com/taosdata/taoskeeper/util"
 )
+
+func TestTransferTokenExitStatus(t *testing.T) {
+	const childConfig = "TAOS_KEEPER_TEST_TRANSFER_CONFIG"
+	const childDrop = "TAOS_KEEPER_TEST_DROP"
+	if configPath := os.Getenv(childConfig); configPath != "" {
+		os.Args = []string{os.Args[0], "--config", configPath}
+		if os.Getenv(childDrop) == "true" {
+			os.Args = append(os.Args, "--drop", "old_taosd_metric_stables")
+		} else {
+			os.Args = append(os.Args, "--transfer", "old_taosd_metric",
+				"--fromTime", time.Now().Add(-time.Hour).Format(time.RFC3339))
+		}
+		Init()
+		t.Fatal("command mode should exit")
+	}
+
+	const token = "transfer-test-token"
+	for _, test := range []struct {
+		name     string
+		code     int
+		wantExit int
+		drop     bool
+		write    bool
+	}{
+		{name: "missing token", code: 0x0349, wantExit: 1},
+		{name: "expired token", code: 0x034D, wantExit: 1},
+		{name: "ordinary SQL error", code: 0x2600, wantExit: 0},
+		{name: "schemaless write rejected", write: true, wantExit: 1},
+		{name: "drop with expired token", code: 0x034D, drop: true, wantExit: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var writeCalls atomic.Int32
+			adapter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "Bearer "+token, r.Header.Get("Authorization"))
+				if test.write {
+					if r.URL.Path == "/influxdb/v1/write" {
+						writeCalls.Add(1)
+						http.Error(w, "credential rejected: "+token, http.StatusInternalServerError)
+						return
+					}
+					query, err := io.ReadAll(r.Body)
+					if assert.NoError(t, err) && strings.Contains(string(query), "from vgroups_info") {
+						fmt.Fprint(w, `{"code":0,"column_meta":[["cluster_id","VARCHAR",64],["vgroup_id","INT",4],["database_name","VARCHAR",64],["tables_num","INT",4],["ts","TIMESTAMP",8]],"data":[["cluster",1,"test",2,"2024-01-01T00:00:00.000Z"]],"rows":1}`)
+						return
+					}
+					fmt.Fprint(w, `{"code":0,"column_meta":[["affected_rows","INT",4]],"data":[],"rows":0}`)
+					return
+				}
+				fmt.Fprintf(w, `{"code":%d,"desc":"error for %s"}`, test.code, token)
+			}))
+			defer adapter.Close()
+			host, port, err := net.SplitHostPort(adapter.Listener.Addr().String())
+			require.NoError(t, err)
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, "keeper.toml")
+			settings := fmt.Sprintf("[tdengine]\nhost = %q\nport = %s\ntoken = %q\nusessl = false\n[log]\npath = %q\n", host, port, token, dir)
+			require.NoError(t, os.WriteFile(configPath, []byte(settings), 0600))
+
+			testBinary, err := os.Executable()
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, testBinary, "-test.run=^TestTransferTokenExitStatus$")
+			command.Env = append(os.Environ(), childConfig+"="+configPath,
+				fmt.Sprintf("%s=%t", childDrop, test.drop), "TAOS_KEEPER_TDENGINE_TOKEN="+token)
+			output, err := command.CombinedOutput()
+			require.NoError(t, ctx.Err())
+			if test.wantExit == 0 {
+				require.NoError(t, err, "%s", output)
+				require.Contains(t, string(output), "transfer all old taosd metric success!!")
+				return
+			}
+			var exitError *exec.ExitError
+			require.ErrorAs(t, err, &exitError, "%s", output)
+			require.Equal(t, test.wantExit, exitError.ExitCode(), "%s", output)
+			if test.drop {
+				require.Contains(t, string(output), "drop old taosd metric stables failed")
+				require.NotContains(t, string(output), "drop old taosd metric stables success!!")
+			} else {
+				require.Contains(t, string(output), "transfer old taosd metric failed")
+				require.NotContains(t, string(output), "transfer all old taosd metric success!!")
+			}
+			if test.write {
+				require.Positive(t, writeCalls.Load())
+				require.Contains(t, string(output), "unexpected status code 500")
+			}
+			require.NotContains(t, string(output), token)
+		})
+	}
+}
 
 func TestInit(t *testing.T) {
 	database := fmt.Sprintf("keeper_init_test_%d", time.Now().UnixNano())

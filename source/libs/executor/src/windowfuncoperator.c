@@ -491,10 +491,8 @@ int32_t winInputStoreAppendBlock(SWindowInputStore *pStore, SSDataBlock *pBlock)
       QUERY_CHECK_CODE(code, lino, _end);
     }
 
-    int32_t size =
-        blockDataGetSize(pPageBlock) + sizeof(int32_t) +
-        taosArrayGetSize(pPageBlock->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-    if (size > getBufPageSize(pStore->pPool->pBuf)) {
+    size_t size = blockDataGetBufSize(pPageBlock);
+    if (size == SIZE_MAX || size > (size_t)getBufPageSize(pStore->pPool->pBuf)) {
       winInputStoreRollbackPage(pStore, pPage, pageId);
       blockDataDestroy(pPageBlock);
       code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
@@ -2524,6 +2522,8 @@ int32_t createWindowFuncOperatorInfo(SOperatorInfo *downstream, SWindowFuncPhysi
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, winFuncNext, NULL, destroyWindowFuncOperatorInfo,
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorRowStateCleanupFn(pOperator, cleanupWindowFuncRowState);
+  // winFuncNext always returns binfo.pRes.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
 
   code = appendDownstream(pOperator, &downstream, 1);
   QUERY_CHECK_CODE(code, lino, _error);

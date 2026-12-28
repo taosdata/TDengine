@@ -18,6 +18,7 @@
 #define TAOS_MAP_T_H
 
 #include <pthread.h>
+#include "osThread.h"
 
 // Public
 #include "taos_map.h"
@@ -38,7 +39,7 @@ struct taos_map {
   size_t max_size;            /**< stores the current max_size */
   taos_linked_list_t *keys;   /**< linked list containing containing all keys present */
   taos_linked_list_t **addrs; /**< Sequence of linked lists. Each list contains nodes with the same index */
-  pthread_rwlock_t *rwlock;
+  TdThreadRwlock *rwlock;
   taos_map_node_free_value_fn free_value_fn;
 };
 

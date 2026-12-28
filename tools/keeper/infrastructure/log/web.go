@@ -16,6 +16,10 @@
 package log
 
 import (
+	"net/http"
+	"reflect"
+	"runtime"
+	"runtime/debug"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -33,14 +37,14 @@ func GinLog() gin.HandlerFunc {
 		logger := logger.WithFields(
 			logrus.Fields{config.ReqIDKey: qid},
 		)
-		statusCode := c.Writer.Status()
 
 		startTime := time.Now()
 		c.Next()
 		endTime := time.Now()
 		latencyTime := endTime.Sub(startTime)
 		reqMethod := c.Request.Method
-		reqUri := c.Request.RequestURI
+		reqUri := c.Request.URL.EscapedPath()
+		statusCode := c.Writer.Status()
 
 		clientIP := c.ClientIP()
 
@@ -52,19 +56,34 @@ func GinLog() gin.HandlerFunc {
 	}
 }
 
-type recoverLog struct {
-	logger logrus.FieldLogger
-}
-
-func (r *recoverLog) Write(p []byte) (n int, err error) {
-	r.logger.Errorln(string(p))
-	return len(p), nil
-}
-
 func GinRecoverLog() gin.HandlerFunc {
 	logger := GetLogger("WEB")
-	return func(c *gin.Context) {
-		writer := &recoverLog{logger: logger}
-		gin.RecoveryWithWriter(writer)(c)
+	// Gin's default recovery log can dump the raw request, including query credentials.
+	return gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, recovered any) {
+		panicLogger := logger
+		if reason := safePanicReason(recovered); reason != "" {
+			panicLogger = logger.WithField("panic_reason", reason)
+		}
+		panicLogger.Errorf("panic handling %s %s (type %T)\n%s", c.Request.Method, c.Request.URL.EscapedPath(), recovered, debug.Stack())
+		c.AbortWithStatus(http.StatusInternalServerError)
+	})
+}
+
+func safePanicReason(recovered any) string {
+	switch panicValue := recovered.(type) {
+	case *runtime.TypeAssertionError:
+		return "interface conversion failed"
+	case *runtime.PanicNilError:
+		return "panic called with nil argument"
+	case runtime.Error:
+		if reflect.TypeOf(panicValue).PkgPath() != "runtime" {
+			return ""
+		}
+		switch reason := panicValue.Error(); reason {
+		case "runtime error: invalid memory address or nil pointer dereference",
+			"runtime error: integer divide by zero":
+			return reason
+		}
 	}
+	return ""
 }

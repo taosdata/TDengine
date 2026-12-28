@@ -1843,8 +1843,8 @@ TEST(StreamWindowPlanTest, heartbeatPreservesSingleLayerGoldenBytes) {
 }
 
 static_assert(offsetof(SSTriggerCalcParam, notifyType) == 40, "SSTriggerCalcParam::notifyType offset changed");
-static_assert(sizeof(void*) != 8 || sizeof(SSTriggerCalcParam) == 112,
-              "SSTriggerCalcParam layout should use 112 bytes on 64-bit targets");
+static_assert(sizeof(void*) != 8 || sizeof(SSTriggerCalcParam) == 120,
+              "SSTriggerCalcParam layout should use 120 bytes on 64-bit targets");
 
 SStreamContextPolicyEntry makeContextPolicyEntry(int64_t gid, int32_t paramIndex, int8_t contextPolicy) {
   SStreamContextPolicyEntry entry = {};
@@ -5858,10 +5858,14 @@ TEST(StreamAlignVtbRefTest, BatchPreservesVirtualColumnsAndAcceptsLegacyRequests
       FetchRequestGuard decoded;
       int32_t           code = tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded.request);
       EXPECT_EQ(badCount ? TSDB_CODE_INVALID_MSG : TSDB_CODE_SUCCESS, code);
-      ASSERT_NE(nullptr, decoded.request.pOpParam);
-      auto* result = static_cast<SSysTableScanOperatorParam*>(decoded.request.pOpParam->value);
-      ASSERT_NE(nullptr, result);
+      /*
+       * The decoder releases the partial operator parameter when the frame fails validation,
+       * so pOpParam is only present for a successfully decoded request.
+       */
       if (code == 0) {
+        ASSERT_NE(nullptr, decoded.request.pOpParam);
+        auto* result = static_cast<SSysTableScanOperatorParam*>(decoded.request.pOpParam->value);
+        ASSERT_NE(nullptr, result);
         ASSERT_EQ(refs.elemSize, result->pVtbRefReqs->elemSize);
         for (int i = 0; i < 2; ++i) {
           const auto* req = static_cast<const SSysTableScanVtbRefReq*>(taosArrayGet(result->pVtbRefReqs, i));
@@ -5871,9 +5875,8 @@ TEST(StreamAlignVtbRefTest, BatchPreservesVirtualColumnsAndAcceptsLegacyRequests
           }
         }
       }
-      taosArrayDestroy(result->pVtbRefReqs);
-      taosMemoryFree(result);
-      taosMemoryFree(decoded.request.pOpParam);
+      /* The decoded request owns the operator parameter (and the ref array inside it);
+       * FetchRequestGuard destroys them when the iteration's request goes out of scope. */
     }
   }
 }
@@ -8256,6 +8259,42 @@ TEST_F(StreamWalDataCodecTest, EmptyResponseDoesNotRequireSchemaOrSlices) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSStreamWalDataResponse(bytes.data(), len, &response, nullptr));
   EXPECT_EQ(3, response.ver);
   EXPECT_EQ(4, response.verTime);
+}
+
+TEST_F(StreamWalDataCodecTest, IncompleteFlagRoundTripAndCorruptTailsAreRejected) {
+  SSTriggerWalNewRsp incomplete = {};
+  incomplete.ver = 11;
+  incomplete.verTime = 12;
+  incomplete.walScanIncomplete = true;
+  const int32_t incompleteLen = tSerializeSStreamWalDataResponse(nullptr, 0, &incomplete);
+  ASSERT_GT(incompleteLen, 0);
+  std::vector<char> incompleteBytes(incompleteLen);
+  ASSERT_EQ(incompleteLen, tSerializeSStreamWalDataResponse(incompleteBytes.data(), incompleteLen, &incomplete));
+  SSTriggerWalNewRsp decoded = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tDeserializeSStreamWalDataResponse(incompleteBytes.data(), incompleteLen, &decoded, nullptr));
+  EXPECT_TRUE(decoded.walScanIncomplete);
+  taosArrayDestroy(decoded.groupInfos);
+
+  SSTriggerWalNewRsp legacy = {};
+  legacy.ver = 21;
+  legacy.verTime = 22;
+  const int32_t legacyLen = tSerializeSStreamWalDataResponse(nullptr, 0, &legacy);
+  ASSERT_GT(legacyLen, 0);
+  std::vector<char> truncatedCount(legacyLen + 1);
+  ASSERT_EQ(legacyLen, tSerializeSStreamWalDataResponse(truncatedCount.data(), legacyLen, &legacy));
+  truncatedCount[legacyLen] = 0;
+  const int32_t truncatedPayloadLen = legacyLen + 1 - static_cast<int32_t>(sizeof(int32_t));
+  memcpy(truncatedCount.data(), &truncatedPayloadLen, sizeof(truncatedPayloadLen));
+  SSTriggerWalNewRsp truncatedDst = {};
+  EXPECT_NE(TSDB_CODE_SUCCESS,
+            tDeserializeSStreamWalDataResponse(truncatedCount.data(), truncatedCount.size(), &truncatedDst, nullptr));
+
+  std::vector<char> illegalFlag = incompleteBytes;
+  illegalFlag.back() = static_cast<char>(0xff);
+  SSTriggerWalNewRsp illegalDst = {};
+  EXPECT_NE(TSDB_CODE_SUCCESS,
+            tDeserializeSStreamWalDataResponse(illegalFlag.data(), illegalFlag.size(), &illegalDst, nullptr));
 }
 
 }  // namespace

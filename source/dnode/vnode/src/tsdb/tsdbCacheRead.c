@@ -213,6 +213,60 @@ _end:
   return code;
 }
 
+static STSchema* cloneCacheSchema(const STSchema* src) {
+  if (!src) return NULL;
+  int32_t len = (int32_t)(sizeof(STSchema) + sizeof(STColumn) * (size_t)src->numOfCols);
+  STSchema* dst = taosMemoryMalloc((size_t)len);
+  if (!dst) return NULL;
+  memcpy(dst, src, (size_t)len);
+  return dst;
+}
+
+static STSchema* schemaCacheLookup(STsdb* pTsdb, tb_uid_t keyUid, int32_t sver) {
+  STSchema* ret = NULL;
+  if (!pTsdb) return NULL;
+  (void)taosThreadRwlockRdlock(&pTsdb->schemaCacheLock);
+  for (int i = 0; i < 32; ++i) {
+    STSchemaCacheEntry* e = &pTsdb->schemaCache[i];
+    if (e->pSchema && e->uid == keyUid && e->sver == sver) {
+      ret = cloneCacheSchema(e->pSchema);
+      break;
+    }
+  }
+  (void)taosThreadRwlockUnlock(&pTsdb->schemaCacheLock);
+  return ret;
+}
+
+static void schemaCacheInsert(STsdb* pTsdb, tb_uid_t keyUid, int32_t sver, const STSchema* schema) {
+  if (!pTsdb || !schema) return;
+  STSchema* copy = cloneCacheSchema(schema);
+  if (!copy) return;
+  (void)taosThreadRwlockWrlock(&pTsdb->schemaCacheLock);
+  int32_t idx = pTsdb->schemaCacheNext & 31;
+  pTsdb->schemaCacheNext++;
+  for (int i = 0; i < 32; ++i) {
+    STSchemaCacheEntry* e = &pTsdb->schemaCache[i];
+    if (e->uid == keyUid && e->sver == sver) {
+      taosMemoryFreeClear(e->pSchema);
+      e->pSchema = copy;
+      copy = NULL;
+      break;
+    }
+    if (!e->pSchema) {
+      idx = i;
+      break;
+    }
+  }
+  if (copy) {
+    STSchemaCacheEntry* e = &pTsdb->schemaCache[idx];
+    taosMemoryFreeClear(e->pSchema);
+    e->uid = keyUid;
+    e->sver = sver;
+    e->pSchema = copy;
+  }
+  (void)taosThreadRwlockUnlock(&pTsdb->schemaCacheLock);
+}
+
 static int32_t setTableSchema(SCacheRowsReader* p, uint64_t suid, const char* idstr) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
@@ -223,24 +277,60 @@ static int32_t setTableSchema(SCacheRowsReader* p, uint64_t suid, const char* id
   numOfTables = p->numOfTables;
 
   if (suid != 0) {
-    code = metaGetTbTSchemaNotNull(p->pVnode->pMeta, suid, -1, 1, &p->pSchema);
-    if (TSDB_CODE_SUCCESS != code) {
-      tsdbWarn("stable:%" PRIu64 " has been dropped, failed to retrieve cached rows, %s", suid, idstr);
-      if (code == TSDB_CODE_NOT_FOUND) {
-        code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+    SMetaInfo info = {0};
+    bool      cacheOk = false;
+    if (metaGetInfo(p->pVnode->pMeta, suid, &info, NULL) == 0) {
+      STSchema* cached = schemaCacheLookup(p->pTsdb, suid, info.skmVer);
+      if (cached) {
+        p->pSchema = cached;
+        cacheOk = true;
       }
-      TSDB_CHECK_CODE(code, lino, _end);
+    }
+    if (!cacheOk) {
+      code = metaGetTbTSchemaNotNull(p->pVnode->pMeta, suid, -1, 1, &p->pSchema);
+      if (TSDB_CODE_SUCCESS != code) {
+        tsdbWarn("stable:%" PRIu64 " has been dropped, failed to retrieve cached rows, %s", suid, idstr);
+        if (code == TSDB_CODE_NOT_FOUND) {
+          code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+        }
+        TSDB_CHECK_CODE(code, lino, _end);
+      }
+      schemaCacheInsert(p->pTsdb, suid, info.skmVer, p->pSchema);
     }
   } else {
     for (int32_t i = 0; i < numOfTables; ++i) {
       uint64_t uid = p->pTableList[i].uid;
-      code = metaGetTbTSchemaMaybeNull(p->pVnode->pMeta, uid, -1, 1, &p->pSchema);
-      TSDB_CHECK_CODE(code, lino, _end);
-      if (p->pSchema != NULL) {
+      SMetaInfo info = {0};
+      bool      cacheOk = false;
+      uint64_t  owner = uid;
+      int32_t   sver = -1;
+      if (metaGetInfo(p->pVnode->pMeta, uid, &info, NULL) == 0) {
+        if (info.suid != 0) {
+          owner = info.suid;
+          SMetaInfo oinfo = {0};
+          if (metaGetInfo(p->pVnode->pMeta, owner, &oinfo, NULL) == 0) sver = oinfo.skmVer;
+        } else {
+          sver = info.skmVer;
+        }
+        if (sver >= 0) {
+          STSchema* cached = schemaCacheLookup(p->pTsdb, owner, sver);
+          if (cached) {
+            p->pSchema = cached;
+            cacheOk = true;
+          }
+        }
+      }
+      if (!cacheOk) {
+        code = metaGetTbTSchemaMaybeNull(p->pVnode->pMeta, uid, -1, 1, &p->pSchema);
+        TSDB_CHECK_CODE(code, lino, _end);
+        if (p->pSchema != NULL) {
+          if (sver >= 0) schemaCacheInsert(p->pTsdb, owner, sver, p->pSchema);
+          break;
+        }
+        tsdbWarn("table:%" PRIu64 " has been dropped, failed to retrieve cached rows, %s", uid, idstr);
+      } else {
         break;
       }
-
-      tsdbWarn("table:%" PRIu64 " has been dropped, failed to retrieve cached rows, %s", uid, idstr);
     }
 
     // all queried tables have been dropped already, return immediately.
@@ -271,6 +361,31 @@ int32_t tsdbReuseCacherowsReader(void* reader, void* pTableIdList, int32_t numOf
   destroySttBlockReader(pReader->pLDataIterArray, NULL);
   pReader->pLDataIterArray = taosArrayInit(4, POINTER_BYTES);
   TSDB_CHECK_NULL(pReader->pLDataIterArray, code, lino, _end, terrno);
+  pReader->pSttIterFileSet = NULL;
+  pReader->sttIterSuid = 0;
+  if (pReader->pFileReader) {
+    tsdbDataFileReaderClose(&pReader->pFileReader);
+    pReader->pFileReader = NULL;
+  }
+  pReader->pCurFileSet = NULL;
+  pReader->pBlkArray = NULL;
+
+  // The table list may have changed between reused queries (e.g. per-group
+  // reuse in a PARTITION BY scan), so the cached sorted uid list and the
+  // per-table tombstone cache must be discarded and rebuilt from the new list.
+  if (pReader->uidList) {
+    taosMemoryFree(pReader->uidList);
+    pReader->uidList = NULL;
+  }
+  if (pReader->pTableMap) {
+    void   *pe = NULL;
+    int32_t iter = 0;
+    while ((pe = tSimpleHashIterate(pReader->pTableMap, pe, &iter)) != NULL) {
+      STableLoadInfo *pInfo = *(STableLoadInfo **)pe;
+      taosArrayDestroy(pInfo->pTombData);
+      pInfo->pTombData = NULL;
+    }
+  }
 
 _end:
   if (code != TSDB_CODE_SUCCESS) {
@@ -486,6 +601,18 @@ int32_t tsdbRetrieveCacheRows(void* pReader, SSDataBlock* pResBlock, const int32
   (void)taosThreadMutexLock(&pr->readerMutex);
   code = tsdbTakeReadSnap2((STsdbReader*)pr, tsdbCacheQueryReseek, &pr->pReadSnap, pr->idstr);
   TSDB_CHECK_CODE(code, lino, _end);
+
+  pr->memMayHaveData = false;
+  if (pr->pReadSnap != NULL) {
+    if (pr->pReadSnap->pMem != NULL) {
+      taosRLockLatch(&pr->pReadSnap->pMem->latch);
+      pr->memMayHaveData = (pr->pReadSnap->pMem->nRow > 0 || pr->pReadSnap->pMem->nDel > 0);
+      taosRUnLockLatch(&pr->pReadSnap->pMem->latch);
+    }
+    if (!pr->memMayHaveData && pr->pReadSnap->pIMem != NULL) {
+      pr->memMayHaveData = (pr->pReadSnap->pIMem->nRow > 0 || pr->pReadSnap->pIMem->nDel > 0);
+    }
+  }
 
   int8_t ltype = (pr->type & CACHESCAN_RETRIEVE_LAST) >> 3;
 

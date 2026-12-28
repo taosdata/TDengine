@@ -589,6 +589,15 @@ static const char* jkCreateStreamReqNotifyEventTypes     = "notifyEventTypes";
 static const char* jkCreateStreamReqAddOptions           = "addOptions";
 static const char* jkCreateStreamReqNotifyHistory        = "notifyHistory";
 
+static const char* jkCreateStreamReqNotifyPersist        = "notifyPersist";
+static const char* jkCreateStreamReqNotifyDb             = "notifyDb";
+static const char* jkCreateStreamReqNotifyDbUid          = "notifyDbUid";
+static const char* jkCreateStreamReqNotifyStbSuid        = "notifyStbSuid";
+static const char* jkCreateStreamReqNotifyStbSver        = "notifyStbSver";
+static const char* jkCreateStreamReqNotifyStbColVer      = "notifyStbColVer";
+static const char* jkCreateStreamReqNotifyCtbUid         = "notifyCtbUid";
+static const char* jkCreateStreamReqNotifyVgId           = "notifyVgId";
+
 static const char* jkCreateStreamReqTriggerFilterCols    = "triggerFilterCols";
 static const char* jkCreateStreamReqTriggerCols          = "triggerCols";
 static const char* jkCreateStreamReqPartitionCols        = "partitionCols";
@@ -655,6 +664,7 @@ static const char* jkStreamWindowLayerInputEventEndSlotId = "eventEndSlotId";
 static const char* jkStreamWindowLayerInputConditionSlotIds = "conditionSlotIds";
 
 static const char* jkCreateStreamReqColCids = "colCids";
+static const char* jkCreateStreamReqTriggerSourceColIds = "triggerSourceColIds";
 static const char* jkCreateStreamReqTagCids = "tagCids";
 static const char* jkCreateStreamReqNodelayCreateSubtable = "nodelayCreateSubtable";
 static const char* jkCreateStreamReqTimeConfig = "TimeConfig";
@@ -708,7 +718,7 @@ static int32_t extSpecTagColToJson(const void* pObj, SJson* pJson) {
 }
 
 static int32_t jsonToExtSpecTagCol(const SJson* pJson, void* pObj) {
-  TAOS_CHECK_RETURN(tjsonGetStringValue(pJson, "value", (char*)pObj));
+  TAOS_CHECK_RETURN(tjsonGetStringValue1(pJson, "value", (char*)pObj, TSDB_COL_NAME_LEN));
   return TSDB_CODE_SUCCESS;
 }
 
@@ -786,14 +796,16 @@ static int32_t jsonToExtTriggerSpec(const SJson* pJson, void* pObj, int8_t defau
   if (pSpec == NULL) return terrno;
 
   int32_t code = TSDB_CODE_SUCCESS;
-  if ((code = tjsonGetStringValue(pJson, jkExtSpecSourceName, pSpec->sourceName)) != 0) goto _err;
+  if ((code = tjsonGetStringValue1(pJson, jkExtSpecSourceName, pSpec->sourceName,
+                                   sizeof(pSpec->sourceName))) != 0) goto _err;
   if ((code = tjsonGetTinyIntValue(pJson, jkExtSpecSourceType, &pSpec->sourceType)) != 0) goto _err;
-  if ((code = tjsonGetStringValue(pJson, jkExtSpecExtDb, pSpec->extDb)) != 0) goto _err;
+  if ((code = tjsonGetStringValue1(pJson, jkExtSpecExtDb, pSpec->extDb, sizeof(pSpec->extDb))) != 0) goto _err;
   /* extSchema is optional in the JSON (absent in streams created by older taosc);
    * tolerate missing key by ignoring TSDB_CODE_SUCCESS with empty result. */
-  if ((code = tjsonGetStringValue(pJson, jkExtSpecExtSchema, pSpec->extSchema)) != 0) goto _err;
-  if ((code = tjsonGetStringValue(pJson, jkExtSpecExtTable, pSpec->extTable)) != 0) goto _err;
-  if ((code = tjsonGetStringValue(pJson, jkExtSpecTsColumn, pSpec->tsColumn)) != 0) goto _err;
+  if ((code = tjsonGetStringValue1(pJson, jkExtSpecExtSchema, pSpec->extSchema,
+                                   sizeof(pSpec->extSchema))) != 0) goto _err;
+  if ((code = tjsonGetStringValue1(pJson, jkExtSpecExtTable, pSpec->extTable, sizeof(pSpec->extTable))) != 0) goto _err;
+  if ((code = tjsonGetStringValue1(pJson, jkExtSpecTsColumn, pSpec->tsColumn, sizeof(pSpec->tsColumn))) != 0) goto _err;
   pSpec->precision = defaultPrecision;
   if (tjsonGetObjectItem(pJson, jkExtSpecPrecision) != NULL) {
     if ((code = tjsonGetTinyIntValue(pJson, jkExtSpecPrecision, &pSpec->precision)) != 0) goto _err;
@@ -805,13 +817,13 @@ static int32_t jsonToExtTriggerSpec(const SJson* pJson, void* pObj, int8_t defau
                             &pSpec->triggerColumns, TSDB_COL_NAME_LEN)) != 0) {
     goto _err;
   }
-  if ((code = tjsonGetStringValue(pJson, jkExtSpecHost, pSpec->host)) != 0) goto _err;
+  if ((code = tjsonGetStringValue1(pJson, jkExtSpecHost, pSpec->host, sizeof(pSpec->host))) != 0) goto _err;
   {
     int32_t p32 = 0;
     if ((code = tjsonGetIntValue(pJson, jkExtSpecPort, &p32)) != 0) goto _err;
     pSpec->port = (uint16_t)p32;
   }
-  if ((code = tjsonGetStringValue(pJson, jkExtSpecUser, pSpec->user)) != 0) goto _err;
+  if ((code = tjsonGetStringValue1(pJson, jkExtSpecUser, pSpec->user, sizeof(pSpec->user))) != 0) goto _err;
   {
     int64_t v = 0;
     if ((code = tjsonGetBigIntValue(pJson, jkExtSpecConnCfgVersion, &v)) != 0) goto _err;
@@ -822,8 +834,8 @@ static int32_t jsonToExtTriggerSpec(const SJson* pJson, void* pObj, int8_t defau
    * (P1 B2), or refreshed by msmRefreshExtSpecPasswords on redeploy). */
   {
     char b64Buf[TSDB_EXT_SOURCE_ENC_PASSWORD_LEN * 2] = {0};
-    int32_t b64Code = tjsonGetStringValue(pJson, jkExtSpecEncryptedPassword, b64Buf);
-    if (b64Code == TSDB_CODE_SUCCESS && b64Buf[0] != '\0') {
+    if ((code = tjsonGetStringValue1(pJson, jkExtSpecEncryptedPassword, b64Buf, sizeof(b64Buf))) != 0) goto _err;
+    if (b64Buf[0] != '\0') {
       uint8_t* pRaw   = NULL;
       int32_t  rawLen = 0;
       if ((code = base64_decode(b64Buf, (int32_t)strlen(b64Buf), &rawLen, &pRaw)) != 0) {
@@ -841,14 +853,14 @@ static int32_t jsonToExtTriggerSpec(const SJson* pJson, void* pObj, int8_t defau
   }
   /* options: connection options JSON string (e.g. api_token, protocol).
    * Absent means no options were configured on the ext source. */
-  if ((code = tjsonGetStringValue(pJson, jkExtSpecOptions, pSpec->options)) != 0) goto _err;
+  if ((code = tjsonGetStringValue1(pJson, jkExtSpecOptions, pSpec->options, sizeof(pSpec->options))) != 0) goto _err;
 
   /* prefilter: optional calc reader WHERE fragment.  Absent on streams created
    * by older taosc or when no static WHERE was present in the calc query. */
   {
     char pfBuf[4096] = {0};
-    int32_t pfCode = tjsonGetStringValue(pJson, jkExtSpecPrefilter, pfBuf);
-    if (pfCode == TSDB_CODE_SUCCESS && pfBuf[0] != '\0') {
+    if ((code = tjsonGetStringValue1(pJson, jkExtSpecPrefilter, pfBuf, sizeof(pfBuf))) != 0) goto _err;
+    if (pfBuf[0] != '\0') {
       pSpec->prefilter    = tstrdup(pfBuf);
       if (pSpec->prefilter == NULL) { code = terrno; goto _err; }
     }
@@ -856,8 +868,8 @@ static int32_t jsonToExtTriggerSpec(const SJson* pJson, void* pObj, int8_t defau
   /* triggerPrefilter: optional trigger reader PRE_FILTER fragment. */
   {
     char pfBuf[4096] = {0};
-    int32_t pfCode = tjsonGetStringValue(pJson, jkExtSpecTriggerPrefilter, pfBuf);
-    if (pfCode == TSDB_CODE_SUCCESS && pfBuf[0] != '\0') {
+    if ((code = tjsonGetStringValue1(pJson, jkExtSpecTriggerPrefilter, pfBuf, sizeof(pfBuf))) != 0) goto _err;
+    if (pfBuf[0] != '\0') {
       pSpec->triggerPrefilter    = tstrdup(pfBuf);
       if (pSpec->triggerPrefilter == NULL) { code = terrno; goto _err; }
     }
@@ -1203,6 +1215,11 @@ static int32_t scmCreateStreamReqToJsonImpl(const void* pObj, void* pJson) {
     pReq->calcDB ? TARRAY_GET_ELEM(pReq->calcDB, 0) : NULL,
     pReq->calcDB ? pReq->calcDB->elemSize : 0,
     pReq->calcDB ? pReq->calcDB->size : 0));
+  TAOS_CHECK_RETURN(tjsonAddArray(
+    pJson, jkCreateStreamReqTriggerSourceColIds, int16ToJson,
+    pReq->triggerSourceColIds ? TARRAY_GET_ELEM(pReq->triggerSourceColIds, 0) : NULL,
+    pReq->triggerSourceColIds ? pReq->triggerSourceColIds->elemSize : sizeof(col_id_t),
+    pReq->triggerSourceColIds ? pReq->triggerSourceColIds->size : 0));
   if (NULL != pReq->triggerTblName) {
     TAOS_CHECK_RETURN(tjsonAddStringToObject(
       pJson, jkCreateStreamReqTriggerTblName, pReq->triggerTblName));
@@ -1247,6 +1264,28 @@ static int32_t scmCreateStreamReqToJsonImpl(const void* pObj, void* pJson) {
     pJson, jkCreateStreamReqAddOptions, pReq->addOptions));
   TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
     pJson, jkCreateStreamReqNotifyHistory, pReq->notifyHistory));
+
+  // notification persistence: only emitted when enabled so that requests created without the
+  // clause keep the exact legacy JSON body.
+  if (pReq->notifyPersist) {
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyPersist, pReq->notifyPersist));
+    if (NULL != pReq->notifyDb) {
+      TAOS_CHECK_RETURN(tjsonAddStringToObject(
+        pJson, jkCreateStreamReqNotifyDb, pReq->notifyDb));
+    }
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyDbUid, pReq->notifyDbUid));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyStbSuid, pReq->notifyStbSuid));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyStbSver, pReq->notifyStbSver));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, jkCreateStreamReqNotifyStbColVer, pReq->notifyStbColVer));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyCtbUid, pReq->notifyCtbUid));
+    TAOS_CHECK_RETURN(tjsonAddIntegerToObject(
+      pJson, jkCreateStreamReqNotifyVgId, pReq->notifyVgId));
+  }
 
   // out table part
   // trigger cols and partition cols
@@ -1465,6 +1504,10 @@ static int32_t scmCreateStreamReqToJsonImpl(const void* pObj, void* pJson) {
     }
   }
 
+  if (pReq->outTableUid) TAOS_CHECK_RETURN(tjsonAddIntegerToObject(pJson, "outTableUid", pReq->outTableUid));
+  if (pReq->parseDb[0]) {
+    TAOS_CHECK_RETURN(tjsonAddStringToObject(pJson, "ParseDb", pReq->parseDb));
+  }
   // Preserve legacy request bytes when no connection charset was persisted.
   if (pReq->charset[0] != 0) {
     return tjsonAddStringToObject(pJson, "Charset", pReq->charset);
@@ -1507,6 +1550,10 @@ _end:
 
 int32_t jsonToSCMCreateStreamReq(const void* pJson, void* pObj) {
   SCMCreateStreamReq* pReq = (SCMCreateStreamReq*)pObj;
+  if (tjsonGetObjectItem(pJson, "outTableUid")) TAOS_CHECK_RETURN(tjsonGetUBigIntValue(pJson, "outTableUid", &pReq->outTableUid));
+  if (tjsonGetObjectItem(pJson, "ParseDb") != NULL) {
+    TAOS_CHECK_RETURN(tjsonGetStringValue1(pJson, "ParseDb", pReq->parseDb, sizeof(pReq->parseDb)));
+  }
   if (tjsonGetObjectItem(pJson, "Charset") != NULL) {
     TAOS_CHECK_RETURN(tjsonGetStringValue1(pJson, "Charset", pReq->charset, sizeof(pReq->charset)));
     if (pReq->charset[0] != 0 && taosConvInit(pReq->charset) == NULL) return TSDB_CODE_CHARSET_CONVERT_ERROR;
@@ -1531,6 +1578,9 @@ int32_t jsonToSCMCreateStreamReq(const void* pJson, void* pObj) {
   TAOS_CHECK_RETURN(tjsonToTArray(
     pJson, jkCreateStreamReqCalcDB, jsonToString,
     &pReq->calcDB, POINTER_BYTES));
+  TAOS_CHECK_RETURN(tjsonToTArray(
+    pJson, jkCreateStreamReqTriggerSourceColIds, jsonToInt16,
+    &pReq->triggerSourceColIds, sizeof(col_id_t)));
   TAOS_CHECK_RETURN(tjsonDupStringValue(
     pJson, jkCreateStreamReqTriggerTblName, (char**)&pReq->triggerTblName));
   TAOS_CHECK_RETURN(tjsonDupStringValue(
@@ -1570,6 +1620,30 @@ int32_t jsonToSCMCreateStreamReq(const void* pJson, void* pObj) {
     pJson, jkCreateStreamReqAddOptions, &pReq->addOptions));
   TAOS_CHECK_RETURN(tjsonGetTinyIntValue(
     pJson, jkCreateStreamReqNotifyHistory, &pReq->notifyHistory));
+
+  // notification persistence: absent in JSON written by older clients, which must keep the
+  // feature disabled rather than fail deserialization.
+  if (NULL != tjsonGetObjectItem(pJson, jkCreateStreamReqNotifyPersist)) {
+    TAOS_CHECK_RETURN(tjsonGetTinyIntValue(
+      pJson, jkCreateStreamReqNotifyPersist, &pReq->notifyPersist));
+  }
+  if (pReq->notifyPersist) {
+    TAOS_CHECK_RETURN(tjsonDupStringValue(
+      pJson, jkCreateStreamReqNotifyDb, &pReq->notifyDb));
+    TAOS_CHECK_RETURN(tjsonGetBigIntValue(
+      pJson, jkCreateStreamReqNotifyDbUid, &pReq->notifyDbUid));
+    TAOS_CHECK_RETURN(tjsonGetUBigIntValue(
+      pJson, jkCreateStreamReqNotifyStbSuid, &pReq->notifyStbSuid));
+    TAOS_CHECK_RETURN(tjsonGetIntValue(
+      pJson, jkCreateStreamReqNotifyStbSver, &pReq->notifyStbSver));
+    if (tjsonGetObjectItem(pJson, jkCreateStreamReqNotifyStbColVer) != NULL) {
+      TAOS_CHECK_RETURN(tjsonGetIntValue(pJson, jkCreateStreamReqNotifyStbColVer, &pReq->notifyStbColVer));
+    }
+    TAOS_CHECK_RETURN(tjsonGetUBigIntValue(
+      pJson, jkCreateStreamReqNotifyCtbUid, &pReq->notifyCtbUid));
+    TAOS_CHECK_RETURN(tjsonGetIntValue(
+      pJson, jkCreateStreamReqNotifyVgId, &pReq->notifyVgId));
+  }
 
   TAOS_CHECK_RETURN(tjsonDupStringValue(
     pJson, jkCreateStreamReqTriggerFilterCols,

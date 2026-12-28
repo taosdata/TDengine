@@ -47,7 +47,7 @@ toc_max_heading_level: 4
 | metricsInterval | taosd | 写入诊断工具上传写入指标的间隔 |
 | metricsLevel | taosd | 写入诊断工具上传写入指标的级别 |
 | **查询相关** | | |
-| countAlwaysReturnValue | both | count/hyperloglog 函数在输入数据为空或者 NULL 的情况下是否返回值 |
+| countAlwaysReturnValue | both | count、hyperloglog、bit_and、bit_or、bit_xor 函数在输入数据为空或者 NULL 的情况下是否返回值 |
 | tagFilterCache | taosd | 是否缓存标签过滤结果 |
 | stableTagFilterCache | taosd | 流计算中，是否缓存标签等值条件的过滤结果，不会因为增删子表、更新标签值或修改超级表标签而失效 |
 | streamVcColsCache | taosd | 是否缓存虚拟超级表流式计算读取的列引用扫描结果 |
@@ -81,6 +81,8 @@ toc_max_heading_level: 4
 | compareAsStrInGreatest | taosc | 用于决定 greatest、least 函数的参数既有数值类型又有字符串类型时，比较类型的转换规则 |
 | ignoreNullInGreatest | taosc | 用于决定 greatest、least 函数是否跳过 NULL 参数 |
 | showFullCreateTableColumn | taosc | show create table 的返回值是否带 column 的压缩信息 |
+| queryParaMaxTaskCount | taosc | 单条查询的并行请求上限 |
+| queryParaAutoEnable | taosc | 是否开启查询自动并行 |
 | **区域相关** | | |
 | timezone | both | 时区 |
 | locale | both | 系统区位信息及编码格式 |
@@ -99,13 +101,13 @@ toc_max_heading_level: 4
 | ssPageCacheSize | taosd | 共享存储 page cache 缓存页数目 |
 | ssUploadDelaySec | taosd | data 文件持续多长时间不再变动后上传至共享存储 |
 | **缓存相关** | | |
-| sLastCacheWriteBufferSize | taosd | last cache 底层 RocksDB 引擎每个 memtable 的写缓冲区大小，单位 MB |
-| sLastCacheMaxWriteBufferNumber | taosd | last cache 底层 RocksDB 引擎允许同时存在的 memtable（写缓冲区）数量上限 |
-| sLastCacheBackgroundThreads | taosd | last cache 底层 RocksDB 引擎用于 flush 与 compaction 的后台线程数，每个 vnode 独立持有一个该大小的线程池 |
-| sLastCacheBloomFilterBits | taosd | last cache 底层 RocksDB 引擎每个 key 使用的布隆过滤器位数，用于减少 `last`/`last_row` 点查时的无效 SST 文件读取，0 表示关闭 |
-| sLastCacheMaxOpenFiles | taosd | last cache 底层 RocksDB 引擎允许同时打开的文件描述符数量上限，-1 表示不限制 |
-| sLastCacheCompressionType | taosd | last cache 底层 RocksDB 引擎的压缩算法 |
-| sLastCacheOptionsOverride | taosd | 以 RocksDB 原生配置字符串形式覆盖 last cache 引擎参数，优先级低于上述专用参数，供高级场景使用 |
+| sLastCacheWriteBufferSize | taosd | 已废弃，仅为兼容旧配置文件保留，配置后不生效 |
+| sLastCacheMaxWriteBufferNumber | taosd | 已废弃，仅为兼容旧配置文件保留，配置后不生效 |
+| sLastCacheBackgroundThreads | taosd | 已废弃，仅为兼容旧配置文件保留，配置后不生效 |
+| sLastCacheBloomFilterBits | taosd | 已废弃，仅为兼容旧配置文件保留，配置后不生效 |
+| sLastCacheMaxOpenFiles | taosd | 已废弃，仅为兼容旧配置文件保留，配置后不生效 |
+| sLastCacheCompressionType | taosd | 已废弃，仅为兼容旧配置文件保留，配置后不生效 |
+| sLastCacheOptionsOverride | taosd | 已废弃，仅为兼容旧配置文件保留，配置后不生效 |
 | **集群相关** | | |
 | supportVnodes | taosd | dnode 支持的最大 vnode 数目 |
 | numOfCommitThreads | taosd | 落盘线程的最大数量 |
@@ -176,7 +178,10 @@ toc_max_heading_level: 4
 | streamNotifyWorkerNum | taosd | 异步事件通知 worker 线程个数（每个 snode） |
 | streamNotifyBatchIntervalMs | taosd | 异步事件通知批处理的最大等待时间 |
 | streamNotifyParamPoolSize | taosd | 异步事件通知 pending 项对象池总容量上限（所有 stream 共享） |
-| streamTriggerMaxPendingParams | taosd | 流计算触发时允许积攒的待计算参数个数上限，达到后暂停积攒新参数 |
+| streamTriggerMaxPendingParams | taosd | 流计算触发时允许积攒的待计算参数个数软上限，达到后通常暂停积攒；`TIME_ALIGN` 的 `MAX_DELAY` 到期轮次原子接纳可暂时越限 |
+| `streamTimeAlignCalcMaxWindows` | taosd | 适用于触发计划使用 `TIME_ALIGN` 的非 `PERIOD` 计算请求（包括嵌套窗口触发计划），单个请求最多携带的窗口数，实际不超过协议上限 40960，默认 512 |
+| `streamTimeAlignBatchExec` | taosd | 控制是否在单个 Runner 请求内复用合格连续窗口的扫描与 PREV 状态，Trigger 与目标 Runner 均需开启，默认 1，设为 0 可关闭；仅影响新建立的共享窗口段 |
+| `streamPerfLogEnabled` | taosd | 控制 TIME_ALIGN 性能样本：顶层、单组、非仅通知且不使用外部窗口的 Runner 请求完成时记录 `time_align_request`，Trigger 按轮次记录 `time_align_admission`；不满足上述条件时不保证产生请求样本，默认 0 |
 | **日志相关** | | |
 | logDir | both | 日志文件目录，运行日志将写入该目录 |
 | minimalLogDirGB | both | 日志文件夹所在磁盘可用空间大小小于该值时，停止写日志 |

@@ -78,6 +78,10 @@ typedef struct SRaftId {
 
 typedef struct SRaftStore {
   SyncTerm      currentTerm;
+  // Lock-free snapshot of currentTerm. Written only while holding mutex by
+  // raftStoreOpen/raftStoreSetTerm/raftStoreNextTerm, read atomically by hot paths
+  // (peer heartbeat construction) that must not block on raft-store file I/O.
+  int64_t       cachedTerm;
   SRaftId       voteFor;
   TdThreadMutex mutex;
 } SRaftStore;

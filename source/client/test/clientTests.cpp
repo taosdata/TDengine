@@ -18,11 +18,18 @@
 // clang-format off
 
 #include "gtest/gtest.h"
+#include <atomic>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include "clientInt.h"
+#include "clientSession.h"
+#include "clientStmt.h"
+#include "clientStmt2.h"
+#include "cmdnodes.h"
 #include "clientRawBlockWrite.h"
 #include "clientTmq.h"
 #include "osSemaphore.h"
@@ -426,6 +433,11 @@ int main(int argc, char** argv) {
   numOfThreads = TMAX(numOfThreads, 1);
   (void)printf("the runing threads is:%d", numOfThreads);
 
+  const char* testConfigDir = std::getenv("TAOS_TEST_CONFIG_DIR");
+  if (testConfigDir != nullptr && testConfigDir[0] != '\0') {
+    taos_options(TSDB_OPTION_CONFIGDIR, testConfigDir);
+  }
+
   return RUN_ALL_TESTS();
 }
 
@@ -439,6 +451,7 @@ class IpWhitelistTest : public ::testing::Test {
   int                      calls = 0;
   int                      callbackCode = 0;
   std::vector<std::string> entries;
+  std::vector<uint64_t>    uintEntries;
 
   void SetUp() override {
     clientConnRefPool = taosOpenRef(1, [](void*) {});
@@ -470,7 +483,55 @@ class IpWhitelistTest : public ::testing::Test {
     for (int i = 0; i < count; ++i) test->entries.emplace_back(list[i]);
   }
 
+  static void recordV4(void* param, int code, TAOS* taos, int count, uint64_t* list) {
+    auto* test = static_cast<IpWhitelistTest*>(param);
+    ++test->calls;
+    test->callbackCode = code;
+    ASSERT_NE(taos, nullptr);
+    EXPECT_EQ(*static_cast<int64_t*>(taos), test->conn.id);
+    if (code != 0) {
+      EXPECT_EQ(taos_errno(nullptr), code);
+      EXPECT_STREQ(taos_errstr(nullptr), tstrerror(code));
+      EXPECT_EQ(count, 0);
+      EXPECT_EQ(list, nullptr);
+      return;
+    }
+    test->uintEntries.assign(list, list + count);
+  }
+
 #if defined(LINUX) || defined(WINDOWS)
+  void fetchV4WithReply(SDataBuf* reply, int32_t code) {
+    SMsgSendInfo* sent = nullptr;
+    app.pTransporter = &sent;
+    Stub stub;
+    stub.set(
+        asyncSendMsgToServer, +[](void* transport, SEpSet*, int64_t*, SMsgSendInfo* info) -> int32_t {
+          *static_cast<SMsgSendInfo**>(transport) = info;
+          return TSDB_CODE_SUCCESS;
+        });
+    taos_fetch_whitelist_a(&conn.id, recordV4, this);
+    ASSERT_NE(sent, nullptr);
+    EXPECT_EQ(calls, 0);
+    sent->fp(sent->param, reply, code);
+    destroySendMsgInfo(sent);
+  }
+
+  void fetchDateTimeWithReply(SDataBuf* reply, int32_t code) {
+    SMsgSendInfo* sent = nullptr;
+    app.pTransporter = &sent;
+    Stub stub;
+    stub.set(
+        asyncSendMsgToServer, +[](void* transport, SEpSet*, int64_t*, SMsgSendInfo* info) -> int32_t {
+          *static_cast<SMsgSendInfo**>(transport) = info;
+          return TSDB_CODE_SUCCESS;
+        });
+    taos_fetch_datetime_whitelist_a(&conn.id, record, this);
+    ASSERT_NE(sent, nullptr);
+    EXPECT_EQ(calls, 0);
+    sent->fp(sent->param, reply, code);
+    destroySendMsgInfo(sent);
+  }
+
   void fetchWithReply(SDataBuf* reply, int32_t code) {
     SMsgSendInfo* sent = nullptr;
     app.pTransporter = &sent;
@@ -554,6 +615,112 @@ TEST_F(IpWhitelistTest, ConversionFailureDiscardsPartialList) {
   fetchTwoRanges();
   EXPECT_EQ(calls, 1);
   EXPECT_EQ(callbackCode, TSDB_CODE_THIRDPARTY_ERROR);
+}
+
+TEST_F(IpWhitelistTest, V4SendFailureCompletesOnce) {
+  terrno = TSDB_CODE_SUCCESS;
+  taosClearErrMsg();
+  taos_fetch_whitelist_a(&conn.id, recordV4, this);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_TSC_INVALID_INPUT);
+}
+
+TEST_F(IpWhitelistTest, V4DecodeFailureCompletesOnce) {
+  Stub stub;
+  stub.set(
+      tDeserializeSGetUserIpWhiteListRsp,
+      +[](void*, int32_t, SGetUserIpWhiteListRsp*) -> int32_t { return TSDB_CODE_OUT_OF_MEMORY; });
+  SDataBuf reply{};
+  SET_ERROR_MSG("%s", "previous operation failed");
+  fetchV4WithReply(&reply, 0);
+  taosClearErrMsg();
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_OUT_OF_MEMORY);
+}
+
+TEST_F(IpWhitelistTest, V4TransportErrorCompletesOnce) {
+  SDataBuf reply{};
+  fetchV4WithReply(&reply, TSDB_CODE_RPC_BROKEN_LINK);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_RPC_BROKEN_LINK);
+}
+
+TEST_F(IpWhitelistTest, V4SuccessReturnsEntriesOnce) {
+  SIpV4Range ranges[2]{};
+  ranges[0].ip = 0x0a000001u;
+  ranges[0].mask = 16;
+  ranges[1].ip = 0xc0a80001u;
+  ranges[1].mask = 24;
+  SGetUserIpWhiteListRsp rsp{};
+  rsp.numWhiteLists = 2;
+  rsp.pWhiteLists = ranges;
+  const int32_t length = tSerializeSGetUserIpWhiteListRsp(nullptr, 0, &rsp);
+  ASSERT_GT(length, 0);
+  SDataBuf reply{};
+  reply.len = length;
+  reply.pData = taosMemoryMalloc(length);
+  ASSERT_NE(reply.pData, nullptr);
+  ASSERT_EQ(tSerializeSGetUserIpWhiteListRsp(reply.pData, length, &rsp), length);
+  fetchV4WithReply(&reply, 0);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_SUCCESS);
+  const std::vector<uint64_t> expected{((uint64_t)16 << 32) | 0x0a000001u,
+                                       ((uint64_t)24 << 32) | 0xc0a80001u};
+  EXPECT_EQ(uintEntries, expected);
+}
+
+TEST_F(IpWhitelistTest, DateTimeSendFailureCompletesOnce) {
+  terrno = TSDB_CODE_SUCCESS;
+  taosClearErrMsg();
+  taos_fetch_datetime_whitelist_a(&conn.id, record, this);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_TSC_INVALID_INPUT);
+}
+
+TEST_F(IpWhitelistTest, DateTimeDecodeFailureCompletesOnce) {
+  Stub stub;
+  stub.set(
+      tDeserializeSUserDateTimeWhiteList,
+      +[](void*, int32_t, SUserDateTimeWhiteList*) -> int32_t { return TSDB_CODE_OUT_OF_MEMORY; });
+  SDataBuf reply{};
+  SET_ERROR_MSG("%s", "previous operation failed");
+  fetchDateTimeWithReply(&reply, 0);
+  taosClearErrMsg();
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_OUT_OF_MEMORY);
+}
+
+TEST_F(IpWhitelistTest, DateTimeTransportErrorCompletesOnce) {
+  SDataBuf reply{};
+  fetchDateTimeWithReply(&reply, TSDB_CODE_RPC_BROKEN_LINK);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_RPC_BROKEN_LINK);
+}
+
+TEST_F(IpWhitelistTest, DateTimeSuccessReturnsEntriesOnce) {
+  SDateTimeWhiteListItem items[2]{};
+  items[0].absolute = false;
+  items[0].start = 86400 + 3600;
+  items[0].duration = 3600;
+  items[1].absolute = false;
+  items[1].neg = true;
+  items[1].start = 3600;
+  items[1].duration = 1800;
+  SUserDateTimeWhiteList rsp{};
+  rsp.numWhiteLists = 2;
+  rsp.pWhiteLists = items;
+  const int32_t length = tSerializeSUserDateTimeWhiteList(nullptr, 0, &rsp);
+  ASSERT_GT(length, 0);
+  SDataBuf reply{};
+  reply.len = length;
+  reply.pData = taosMemoryMalloc(length);
+  ASSERT_NE(reply.pData, nullptr);
+  ASSERT_EQ(tSerializeSUserDateTimeWhiteList(reply.pData, length, &rsp), length);
+  fetchDateTimeWithReply(&reply, 0);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(callbackCode, TSDB_CODE_SUCCESS);
+  const std::vector<std::string> expected{"+ MON 01:00 60", "- SUN 01:00 30"};
+  EXPECT_EQ(entries, expected);
 }
 #endif
 
@@ -815,6 +982,1348 @@ TEST(clientMetaRefresh, asyncInsertParseRoutingRetryIsBounded) {
   asyncParseRetry = nullptr;
 }
 
+#endif
+
+#if defined(LINUX) || defined(WINDOWS)
+static void resetSessMetricLimits(SSessMetric* pMetric) {
+  for (int32_t i = 0; i < SESSION_MAX_TYPE; ++i) {
+    atomic_store_64(&pMetric->limit[i], 0);
+  }
+}
+
+class SessionMetricLifecycleTest : public ::testing::Test {
+ protected:
+  int32_t      oldPool = -1;
+  bool         mgtInitedBefore = false;
+  SAppHbMgr    hbMgr{};
+  SAppInstInfo app{};
+  Stub         stub;
+
+  void SetUp() override {
+    ASSERT_EQ(taos_init(), 0);
+    // Session control is enabled via taos.cfg in some environments and not in
+    // others; enable it only for this test if it was not already enabled, and
+    // restore the prior global state in TearDown.
+    mgtInitedBefore = sessMgtIsInited() != 0;
+    if (!mgtInitedBefore) {
+      ASSERT_EQ(sessMgtInit(), 0);
+    }
+    oldPool = clientConnRefPool;
+    ASSERT_GT(oldPool, 0);
+    app.pAppHbMgr = &hbMgr;
+    stub.set(hbDeregisterConn, +[](STscObj*, SClientHbKey) {});
+    clientConnRefPool = taosOpenRef(8, destroyTscObj);
+    ASSERT_GT(clientConnRefPool, 0);
+  }
+
+  void TearDown() override {
+    if (clientConnRefPool > 0) taosCloseRef(clientConnRefPool);
+    clientConnRefPool = oldPool;
+    if (!mgtInitedBefore) {
+      sessMgtDestroy();
+    }
+  }
+
+  STscObj* createConn(const char* user) {
+    STscObj* pTsc = nullptr;
+    char     auth[TSDB_PASSWORD_LEN] = {0};
+    EXPECT_EQ(createTscObj(user, auth, nullptr, CONN_TYPE__QUERY, &app, &pTsc), 0);
+    EXPECT_NE(pTsc, nullptr);
+    return pTsc;
+  }
+};
+
+TEST_F(SessionMetricLifecycleTest, CloseKeepsMetricUntilLastReferenceReleased) {
+  int32_t baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConn("sess_metric_layout");
+  ASSERT_NE(pTsc, nullptr);
+
+  ASSERT_EQ(tscRefSessMetric(pTsc), 0);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  resetSessMetricLimits(pMetric);
+  atomic_store_64(&pMetric->limit[SESSION_MAX_CALL_VNODE_NUM], 8);
+  EXPECT_EQ(pMetric->refCnt, 1);
+
+  // Attaching an already attached metric must not add a reference.
+  ASSERT_EQ(tscRefSessMetric(pTsc), 0);
+  EXPECT_EQ(pMetric->refCnt, 1);
+
+  SSessParam inc = {};
+  inc.type = SESSION_PER_USER;
+  inc.value = 1;
+  inc.noCheck = 1;
+  ASSERT_EQ(tscUpdateSessMetric(pTsc, &inc), 0);
+  atomic_store_8(&pTsc->sessPerUserCounted, 1);
+
+  // An in-flight async request keeps the connection alive across taos_close().
+  ASSERT_EQ(taosAcquireRef(clientConnRefPool, pTsc->id), (void*)pTsc);
+
+  taos_close_internal(pTsc);
+
+  // taos_close() must leave pSessMetric valid for worker threads still running
+  // the request; the crash was a NULL pSessMetric dereferenced at +0x60.
+  EXPECT_EQ(pTsc->pSessMetric, pMetric);
+  EXPECT_EQ(pMetric->refCnt, 1);
+  EXPECT_EQ(pMetric->value[SESSION_PER_USER], 0);
+  EXPECT_EQ(sessMetricCheckValue((SSessMetric*)pTsc->pSessMetric, SESSION_MAX_CALL_VNODE_NUM, 8), 0);
+
+  // Releasing the request reference destroys the connection and its metric ref.
+  ASSERT_EQ(taosReleaseRef(clientConnRefPool, pTsc->id), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(pMetric->refCnt, 0);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_layout"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricLifecycleTest, CloseWithMultipleRequestsKeepsMetricUntilLastRelease) {
+  int32_t baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConn("sess_metric_multi");
+  ASSERT_NE(pTsc, nullptr);
+
+  ASSERT_EQ(tscRefSessMetric(pTsc), 0);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  resetSessMetricLimits(pMetric);
+  atomic_store_64(&pMetric->limit[SESSION_MAX_CALL_VNODE_NUM], 8);
+
+  ASSERT_EQ(taosAcquireRef(clientConnRefPool, pTsc->id), (void*)pTsc);
+  ASSERT_EQ(taosAcquireRef(clientConnRefPool, pTsc->id), (void*)pTsc);
+
+  taos_close_internal(pTsc);
+  EXPECT_EQ(pTsc->pSessMetric, pMetric);
+
+  ASSERT_EQ(taosReleaseRef(clientConnRefPool, pTsc->id), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(pMetric->refCnt, 1);
+  EXPECT_EQ(pTsc->pSessMetric, pMetric);
+  EXPECT_EQ(sessMetricCheckValue((SSessMetric*)pTsc->pSessMetric, SESSION_MAX_CALL_VNODE_NUM, 8), 0);
+
+  ASSERT_EQ(taosReleaseRef(clientConnRefPool, pTsc->id), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(pMetric->refCnt, 0);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_multi"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricLifecycleTest, CloseWhileWorkerUsesMetric) {
+  int32_t baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConn("sess_metric_worker");
+  ASSERT_NE(pTsc, nullptr);
+
+  ASSERT_EQ(tscRefSessMetric(pTsc), 0);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  resetSessMetricLimits(pMetric);
+  atomic_store_64(&pMetric->limit[SESSION_MAX_CALL_VNODE_NUM], 8);
+
+  std::atomic<bool>    workerReady{false};
+  std::atomic<bool>    closeDone{false};
+  std::atomic<int32_t> checkCode{-1};
+  std::thread          worker([&]() {
+    bool acquired = (taosAcquireRef(clientConnRefPool, pTsc->id) == (void*)pTsc);
+    workerReady.store(true);
+    while (!closeDone.load()) {
+      std::this_thread::yield();
+    }
+    if (acquired) {
+      // The metric must still be attached while the request holds the
+      // connection; a NULL defense in sessMetricCheckValue must not hide a
+      // regression that clears pSessMetric during taos_close().
+      EXPECT_EQ(pTsc->pSessMetric, pMetric);
+      // Model asyncExecSchQuery running on a task worker after taos_close().
+      checkCode.store(sessMetricCheckValue((SSessMetric*)pTsc->pSessMetric, SESSION_MAX_CALL_VNODE_NUM, 8));
+      EXPECT_EQ(taosReleaseRef(clientConnRefPool, pTsc->id), TSDB_CODE_SUCCESS);
+    }
+  });
+
+  while (!workerReady.load()) {
+    std::this_thread::yield();
+  }
+  taos_close_internal(pTsc);
+  closeDone.store(true);
+  worker.join();
+
+  EXPECT_EQ(checkCode.load(), 0);
+  EXPECT_EQ(pMetric->refCnt, 0);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_worker"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricLifecycleTest, CloseWithoutCountedConnectDoesNotDecrementPerUser) {
+  int32_t baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConn("sess_metric_reject");
+  ASSERT_NE(pTsc, nullptr);
+
+  ASSERT_EQ(tscRefSessMetric(pTsc), 0);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  resetSessMetricLimits(pMetric);
+
+  SSessParam inc = {};
+  inc.type = SESSION_PER_USER;
+  inc.value = 1;
+  inc.noCheck = 1;
+  for (int32_t i = 0; i < 3; ++i) {
+    ASSERT_EQ(tscUpdateSessMetric(pTsc, &inc), 0);
+  }
+  atomic_store_8(&pTsc->sessPerUserCounted, 0);
+
+  taos_close_internal(pTsc);
+
+  EXPECT_EQ(pMetric->value[SESSION_PER_USER], 3);
+  EXPECT_EQ(pMetric->refCnt, 0);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_reject"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricLifecycleTest, DestroyDetachesActiveMetricAndLastUnrefFrees) {
+  // Start from a clean session metric registry.
+  sessMgtDestroy();
+  ASSERT_EQ(sessMgtInit(), 0);
+  int32_t baseAlive = sessMetricAliveCount();
+
+  STscObj* pTsc = createConn("sess_metric_detach");
+  ASSERT_NE(pTsc, nullptr);
+  ASSERT_EQ(tscRefSessMetric(pTsc), 0);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  EXPECT_EQ(sessMetricRefCount(pMetric), 1);
+
+  // A lingering request keeps the connection alive across cleanup.
+  ASSERT_EQ(taosAcquireRef(clientConnRefPool, pTsc->id), (void*)pTsc);
+  taos_close_internal(pTsc);
+  EXPECT_EQ(sessMetricRefCount(pMetric), 1);
+
+  sessMgtDestroy();
+  EXPECT_TRUE(sessMetricIsDetached(pMetric));
+  EXPECT_EQ(sessMetricRefCount(pMetric), 1);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive + 1);
+
+  // The last connection reference release runs destroyTscObj ->
+  // tscUnrefSessMetric() with sessMgt.inited == 0 and frees the detached
+  // metric instead of skipping the unref.
+  ASSERT_EQ(taosReleaseRef(clientConnRefPool, pTsc->id), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+
+  // sessMgtInit() must rebuild the metric map after destroy.
+  ASSERT_EQ(sessMgtInit(), 0);
+  STscObj* pTsc2 = createConn("sess_metric_reinit");
+  ASSERT_NE(pTsc2, nullptr);
+  ASSERT_EQ(tscRefSessMetric(pTsc2), 0);
+  ASSERT_NE(pTsc2->pSessMetric, nullptr);
+  taos_close_internal(pTsc2);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_reinit"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricLifecycleTest, RemoveUserDetachesActiveMetricAndRebuildIsClean) {
+  sessMgtDestroy();
+  ASSERT_EQ(sessMgtInit(), 0);
+  int32_t baseAlive = sessMetricAliveCount();
+
+  STscObj* pTsc = createConn("sess_metric_remove");
+  ASSERT_NE(pTsc, nullptr);
+  ASSERT_EQ(tscRefSessMetric(pTsc), 0);
+  SSessMetric* pOld = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pOld, nullptr);
+  pOld->value[SESSION_PER_USER] = 7;
+  pOld->limit[SESSION_PER_USER] = 99;
+
+  // Removing a user with an active connection drops the map entry and marks
+  // the old metric detached instead of leaving it stale in the map.
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_remove"), 0);
+  EXPECT_TRUE(sessMetricIsDetached(pOld));
+  EXPECT_EQ(sessMetricRefCount(pOld), 1);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive + 1);
+
+  // Rebuilding the same user must return a fresh metric with clean state.
+  int32_t savedPerUserLimit = sessionPerUser;
+  sessionPerUser = 11;
+  STscObj* pTsc2 = createConn("sess_metric_remove");
+  int32_t  refCode2 = (pTsc2 != nullptr) ? tscRefSessMetric(pTsc2) : -1;
+  sessionPerUser = savedPerUserLimit;
+  ASSERT_NE(pTsc2, nullptr);
+  ASSERT_EQ(refCode2, 0);
+  SSessMetric* pNew = (SSessMetric*)pTsc2->pSessMetric;
+  ASSERT_NE(pNew, nullptr);
+  EXPECT_NE(pNew, pOld);
+  EXPECT_FALSE(sessMetricIsDetached(pNew));
+  EXPECT_EQ(pNew->value[SESSION_PER_USER], 0);
+  EXPECT_EQ(pNew->limit[SESSION_PER_USER], 11);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive + 2);
+
+  // Closing the old connection releases the last old reference and frees it.
+  taos_close_internal(pTsc);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive + 1);
+
+  // The new metric stays map-owned after close until remove completes.
+  taos_close_internal(pTsc2);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive + 1);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_remove"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricLifecycleTest, DestroyThenMapApisReturnSuccessWithoutCrash) {
+  sessMgtDestroy();
+  int32_t baseAlive = sessMetricAliveCount();
+  EXPECT_EQ(sessMgtUpdataLimit((char*)"sess_metric_destroyed", SESSION_PER_USER, 5), 0);
+  SSessParam para = {};
+  para.type = SESSION_PER_USER;
+  para.value = 1;
+  para.noCheck = 1;
+  EXPECT_EQ(sessMgtUpdateUserMetric((char*)"sess_metric_destroyed", &para), 0);
+  EXPECT_EQ(sessMgtRemoveUser((char*)"sess_metric_destroyed"), 0);
+  SSessMetric* pMetric = (SSessMetric*)0x1;
+  EXPECT_EQ(sessMgtGetOrCreateUserMetric((char*)"sess_metric_destroyed", &pMetric), 0);
+  EXPECT_EQ(pMetric, nullptr);
+
+  // Plain reinit makes the registry usable again without reinitializing the
+  // one-time lock.
+  ASSERT_EQ(sessMgtInit(), 0);
+  ASSERT_EQ(sessMgtUpdataLimit((char*)"sess_metric_destroyed", SESSION_PER_USER, 5), 0);
+  ASSERT_EQ(sessMgtUpdateUserMetric((char*)"sess_metric_destroyed", &para), 0);
+  ASSERT_EQ(sessMgtGetOrCreateUserMetric((char*)"sess_metric_destroyed", &pMetric), 0);
+  ASSERT_NE(pMetric, nullptr);
+  EXPECT_EQ(pMetric->limit[SESSION_PER_USER], 5);
+  EXPECT_EQ(pMetric->value[SESSION_PER_USER], 1);
+  EXPECT_EQ(sessMetricUnref(pMetric), 0);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_destroyed"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricLifecycleTest, ConcurrentInitDestroyAndMapApis) {
+  ASSERT_EQ(sessMgtInit(), 0);
+  std::atomic<int32_t> failures{0};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&failures, t]() {
+      char user[64];
+      snprintf(user, sizeof(user), "sess_metric_stress_%d", t);
+      SSessParam para = {};
+      para.type = SESSION_PER_USER;
+      para.value = 1;
+      para.noCheck = 1;
+      for (int i = 0; i < 300; ++i) {
+        if (sessMgtUpdataLimit(user, SESSION_PER_USER, 10) != 0) {
+          failures.fetch_add(1);
+        }
+        if (sessMgtUpdateUserMetric(user, &para) != 0) {
+          failures.fetch_add(1);
+        }
+        SSessMetric* p = nullptr;
+        if (sessMgtGetOrCreateUserMetric(user, &p) != 0) {
+          failures.fetch_add(1);
+        }
+        if (p != nullptr) {
+          (void)sessMetricUnref(p);
+        }
+        if (sessMgtRemoveUser(user) != 0) {
+          failures.fetch_add(1);
+        }
+      }
+    });
+  }
+  for (int i = 0; i < 150; ++i) {
+    sessMgtDestroy();
+    if (sessMgtInit() != 0) {
+      failures.fetch_add(1);
+    }
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+  sessMgtDestroy();
+  ASSERT_EQ(sessMgtInit(), 0);
+}
+
+TEST_F(SessionMetricLifecycleTest, GetOrCreateUserMetricReturnsReferencedMetric) {
+  sessMgtDestroy();
+  ASSERT_EQ(sessMgtInit(), 0);
+  int32_t baseAlive = sessMetricAliveCount();
+
+  SSessMetric* pMetric = nullptr;
+  ASSERT_EQ(sessMgtGetOrCreateUserMetric((char*)"sess_metric_get", &pMetric), 0);
+  ASSERT_NE(pMetric, nullptr);
+  EXPECT_EQ(sessMetricRefCount(pMetric), 1);
+  EXPECT_FALSE(sessMetricIsDetached(pMetric));
+
+  // The reference was taken under the map lock; removing the user now must
+  // detach rather than free the metric under the holder.
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_get"), 0);
+  EXPECT_TRUE(sessMetricIsDetached(pMetric));
+  EXPECT_EQ(sessMetricRefCount(pMetric), 1);
+  EXPECT_EQ(sessMetricUnref(pMetric), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+namespace {
+
+struct AsyncFailureProbe {
+  int callbacks = 0;
+  int code = 0;
+  int resNonNull = 0;
+};
+
+void asyncFailureProbeCb(void* param, TAOS_RES* res, int code) {
+  auto* probe = static_cast<AsyncFailureProbe*>(param);
+  ++probe->callbacks;
+  probe->code = code;
+  probe->resNonNull = (res != nullptr);
+}
+
+}  // namespace
+
+class SessionMetricPreflightTest : public ::testing::Test {
+ protected:
+  int32_t      oldConnPool = -1;
+  int32_t      oldReqPool = -1;
+  bool         mgtInitedBefore = false;
+  SAppHbMgr    hbMgr{};
+  SAppInstInfo app{};
+  Stub         stub;
+
+  void SetUp() override {
+    ASSERT_EQ(taos_init(), 0);
+    mgtInitedBefore = sessMgtIsInited() != 0;
+    if (!mgtInitedBefore) {
+      ASSERT_EQ(sessMgtInit(), 0);
+    }
+    oldConnPool = clientConnRefPool;
+    oldReqPool = clientReqRefPool;
+    ASSERT_GT(oldConnPool, 0);
+    ASSERT_GT(oldReqPool, 0);
+    app.pAppHbMgr = &hbMgr;
+    stub.set(hbDeregisterConn, +[](STscObj*, SClientHbKey) {});
+    clientConnRefPool = taosOpenRef(8, destroyTscObj);
+    clientReqRefPool = taosOpenRef(8, doDestroyRequest);
+    ASSERT_GT(clientConnRefPool, 0);
+    ASSERT_GT(clientReqRefPool, 0);
+  }
+
+  void TearDown() override {
+    if (clientReqRefPool > 0) taosCloseRef(clientReqRefPool);
+    if (clientConnRefPool > 0) taosCloseRef(clientConnRefPool);
+    clientReqRefPool = oldReqPool;
+    clientConnRefPool = oldConnPool;
+    if (!mgtInitedBefore) {
+      sessMgtDestroy();
+    }
+  }
+
+  STscObj* createConnWithMetric(const char* user) {
+    STscObj* pTsc = nullptr;
+    char     auth[TSDB_PASSWORD_LEN] = {0};
+    EXPECT_EQ(createTscObj(user, auth, nullptr, CONN_TYPE__QUERY, &app, &pTsc), 0);
+    if (pTsc != nullptr) {
+      EXPECT_EQ(tscRefSessMetric(pTsc), 0);
+      if (pTsc->pSessMetric != nullptr) {
+        // Deterministic baseline regardless of external taos.cfg session limits;
+        // each test overrides the limits it depends on.
+        resetSessMetricLimits((SSessMetric*)pTsc->pSessMetric);
+      }
+    }
+    return pTsc;
+  }
+
+  void verifyPreflightFailure(bool withReqid, const char* user) {
+    int32_t  baseAlive = sessMetricAliveCount();
+    STscObj* pTsc = createConnWithMetric(user);
+    ASSERT_NE(pTsc, nullptr);
+    SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+    ASSERT_NE(pMetric, nullptr);
+    // Force connCheckAndUpateMetric() to reject the request after buildRequest()
+    // has already registered it.
+    atomic_store_64(&pMetric->limit[SESSION_CONN_TIME], 0);
+    atomic_store_64(&pMetric->limit[SESSION_CONN_IDLE_TIME], 0);
+    atomic_store_64(&pMetric->limit[SESSION_MAX_CONCURRENCY], 1);
+    atomic_store_64(&pMetric->value[SESSION_MAX_CONCURRENCY], 2);
+
+    int32_t connRefsBefore = 0;
+    int32_t connRemovedBefore = 0;
+    ASSERT_EQ(taosQueryRefState(clientConnRefPool, pTsc->id, &connRefsBefore, &connRemovedBefore), 1);
+    EXPECT_EQ(connRefsBefore, 1);
+    EXPECT_EQ(connRemovedBefore, 0);
+    int32_t reqPoolCountBefore = 0;
+    ASSERT_EQ(taosGetRefSetCount(clientReqRefPool, &reqPoolCountBefore), 0);
+
+    AsyncFailureProbe probe;
+    if (withReqid) {
+      taosAsyncQueryImplWithReqid(nullptr, pTsc->id, "select 1", asyncFailureProbeCb, &probe, false, 0, false);
+    } else {
+      taosAsyncQueryImpl(pTsc->id, "select 1", asyncFailureProbeCb, &probe, false, 0, false);
+    }
+
+    EXPECT_EQ(probe.callbacks, 1);
+    EXPECT_EQ(probe.code, TSDB_CODE_TSC_SESS_MAX_CONCURRENCY_LIMIT);
+    EXPECT_EQ(probe.resNonNull, 0);
+
+    // The failed request must release its request-pool entry and connection
+    // reference, and return both counters to their prior values.
+    int32_t reqPoolCountAfter = 0;
+    ASSERT_EQ(taosGetRefSetCount(clientReqRefPool, &reqPoolCountAfter), 0);
+    EXPECT_EQ(reqPoolCountAfter, reqPoolCountBefore);
+    int32_t connRefsAfter = 0;
+    int32_t connRemovedAfter = 0;
+    ASSERT_EQ(taosQueryRefState(clientConnRefPool, pTsc->id, &connRefsAfter, &connRemovedAfter), 1);
+    EXPECT_EQ(connRefsAfter, 1);
+    EXPECT_EQ(connRemovedAfter, 0);
+    EXPECT_EQ(pTsc->numOfReqs, 0);
+    EXPECT_EQ(app.summary.currentRequests, 0);
+    EXPECT_EQ(taosHashGetSize(pTsc->pRequests), 0);
+    // Concurrency was never incremented, so cleanup must not decrement it.
+    EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 2);
+    EXPECT_EQ(sessMetricRefCount(pMetric), 1);
+
+    taos_close_internal(pTsc);
+    EXPECT_EQ(sessMetricRefCount(pMetric), 0);
+    ASSERT_EQ(sessMgtRemoveUser((char*)user), 0);
+    EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+  }
+};
+
+TEST_F(SessionMetricPreflightTest, AsyncQueryMetricCheckFailureCleansRequest) {
+  verifyPreflightFailure(false, "sess_metric_pf");
+}
+
+TEST_F(SessionMetricPreflightTest, AsyncQueryWithReqidMetricCheckFailureCleansRequest) {
+  verifyPreflightFailure(true, "sess_metric_pf_reqid");
+}
+TEST_F(SessionMetricPreflightTest, ConnCheckNotIncrementedWhenSessionControlDisabled) {
+  sessMgtDestroy();
+  STscObj* pTsc = createConnWithMetric("sess_cc_disabled");
+  ASSERT_NE(pTsc, nullptr);
+  EXPECT_EQ(pTsc->pSessMetric, nullptr);
+  bool incremented = true;
+  ASSERT_EQ(connCheckAndUpateMetric(pTsc->id, &incremented), 0);
+  EXPECT_FALSE(incremented);
+  EXPECT_EQ(pTsc->pSessMetric, nullptr);
+  taos_close_internal(pTsc);
+  ASSERT_EQ(sessMgtInit(), 0);
+}
+
+TEST_F(SessionMetricPreflightTest, ConnCheckReportsIncrementWhenEnabled) {
+  ASSERT_EQ(sessMgtInit(), 0);
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConnWithMetric("sess_cc_enabled");
+  ASSERT_NE(pTsc, nullptr);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  atomic_store_64(&pMetric->limit[SESSION_CONN_TIME], 0);
+  atomic_store_64(&pMetric->limit[SESSION_CONN_IDLE_TIME], 0);
+  atomic_store_64(&pMetric->limit[SESSION_MAX_CONCURRENCY], 0);
+
+  bool incremented = false;
+  ASSERT_EQ(connCheckAndUpateMetric(pTsc->id, &incremented), 0);
+  EXPECT_TRUE(incremented);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+
+  incremented = false;
+  ASSERT_EQ(connCheckAndUpateMetric(pTsc->id, &incremented), 0);
+  EXPECT_TRUE(incremented);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 2);
+
+  taos_close_internal(pTsc);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_cc_enabled"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST(SessionMetricNullTest, CheckValueWithNullMetricIsNoOp) {
+  EXPECT_EQ(sessMetricCheckValue(nullptr, SESSION_PER_USER, 4), 0);
+  EXPECT_EQ(sessMetricCheckValue(nullptr, SESSION_MAX_CALL_VNODE_NUM, 4), 0);
+}
+
+TEST_F(SessionMetricLifecycleTest, RepeatedCloseInternalRemovesBaseRefOnce) {
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConn("sess_metric_close_once");
+  ASSERT_NE(pTsc, nullptr);
+
+  ASSERT_EQ(tscRefSessMetric(pTsc), 0);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  resetSessMetricLimits(pMetric);
+  int64_t id = pTsc->id;
+
+  // Simulate an in-flight request or heartbeat holding a reference.
+  ASSERT_EQ(taosAcquireRef(clientConnRefPool, id), (void*)pTsc);
+
+  taos_close_internal(pTsc);
+  taos_close_internal(pTsc);
+
+  int32_t count = 0;
+  int32_t removed = 0;
+  ASSERT_EQ(taosQueryRefState(clientConnRefPool, id, &count, &removed), 2);
+  EXPECT_EQ(count, 1);
+  EXPECT_EQ(removed, 1);
+  EXPECT_EQ(pTsc->pSessMetric, pMetric);
+  EXPECT_EQ(sessMetricRefCount(pMetric), 1);
+
+  ASSERT_EQ(taosReleaseRef(clientConnRefPool, id), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(sessMetricRefCount(pMetric), 0);
+  EXPECT_EQ(taosQueryRefState(clientConnRefPool, id, &count, &removed), 0);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_close_once"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricLifecycleTest, ConcurrentCloseInternalRemovesBaseRefOnce) {
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConn("sess_metric_close_conc");
+  ASSERT_NE(pTsc, nullptr);
+
+  ASSERT_EQ(tscRefSessMetric(pTsc), 0);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  resetSessMetricLimits(pMetric);
+  int64_t id = pTsc->id;
+
+  ASSERT_EQ(taosAcquireRef(clientConnRefPool, id), (void*)pTsc);
+
+  std::atomic<bool> start{false};
+  std::thread       t1([&]() {
+    while (!start.load()) std::this_thread::yield();
+    taos_close_internal(pTsc);
+  });
+  std::thread       t2([&]() {
+    while (!start.load()) std::this_thread::yield();
+    taos_close_internal(pTsc);
+  });
+  start.store(true);
+  t1.join();
+  t2.join();
+
+  int32_t count = 0;
+  int32_t removed = 0;
+  ASSERT_EQ(taosQueryRefState(clientConnRefPool, id, &count, &removed), 2);
+  EXPECT_EQ(count, 1);
+  EXPECT_EQ(removed, 1);
+  EXPECT_EQ(sessMetricRefCount(pMetric), 1);
+
+  ASSERT_EQ(taosReleaseRef(clientConnRefPool, id), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(sessMetricRefCount(pMetric), 0);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_metric_close_conc"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricPreflightTest, RequestPreflightCountsOnceAndReleases) {
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConnWithMetric("sess_req_preflight_main");
+  ASSERT_NE(pTsc, nullptr);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  pMetric->limit[SESSION_CONN_TIME] = 0;
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 0;
+  pMetric->limit[SESSION_MAX_CONCURRENCY] = 0;
+
+  int64_t oldAccess = taosGetTimestampMs() - 5000;
+  atomic_store_64(&pTsc->sessInfo.lastAccessTime, oldAccess);
+
+  SRequestObj req = {};
+  req.pTscObj = pTsc;
+
+  int64_t before = taosGetTimestampMs();
+  ASSERT_EQ(clientRequestSessionPreflight(&req), 0);
+  EXPECT_TRUE(req.sessPreflightDone);
+  EXPECT_TRUE(req.sessConcurrencyCounted);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+  EXPECT_GE(atomic_load_64(&pTsc->sessInfo.lastAccessTime), before);
+
+  // A second preflight for the same top-level execution must be a no-op.
+  ASSERT_EQ(clientRequestSessionPreflight(&req), 0);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+
+  clientRequestSessionRelease(&req);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+  EXPECT_FALSE(req.sessPreflightDone);
+  EXPECT_FALSE(req.sessConcurrencyCounted);
+
+  // Releasing again must not decrement a second time.
+  clientRequestSessionRelease(&req);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+
+  taos_close_internal(pTsc);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_req_preflight_main"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricPreflightTest, SubRequestSkipsSessionPreflight) {
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConnWithMetric("sess_req_preflight_sub");
+  ASSERT_NE(pTsc, nullptr);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  pMetric->limit[SESSION_MAX_CONCURRENCY] = 0;
+
+  SRequestObj req = {};
+  req.pTscObj = pTsc;
+  req.isSubReq = true;
+
+  ASSERT_EQ(clientRequestSessionPreflight(&req), 0);
+  EXPECT_FALSE(req.sessPreflightDone);
+  EXPECT_FALSE(req.sessConcurrencyCounted);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+
+  clientRequestSessionRelease(&req);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+
+  taos_close_internal(pTsc);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_req_preflight_sub"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricPreflightTest, StmtReusePreflightsEveryExecution) {
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConnWithMetric("sess_req_pf_reuse");
+  ASSERT_NE(pTsc, nullptr);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  pMetric->limit[SESSION_CONN_TIME] = 0;
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 0;
+  pMetric->limit[SESSION_MAX_CONCURRENCY] = 0;
+
+  SRequestObj req = {};
+  req.pTscObj = pTsc;
+
+  // The same request object reused by STMT/STMT2 executions must reserve and
+  // release exactly once per execution without accumulating.
+  for (int32_t i = 0; i < 3; ++i) {
+    ASSERT_EQ(clientRequestSessionPreflight(&req), 0);
+    EXPECT_TRUE(req.sessPreflightDone);
+    EXPECT_TRUE(req.sessConcurrencyCounted);
+    EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+    clientRequestSessionRelease(&req);
+    EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+    EXPECT_FALSE(req.sessPreflightDone);
+    EXPECT_FALSE(req.sessConcurrencyCounted);
+  }
+
+  taos_close_internal(pTsc);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_req_pf_reuse"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricPreflightTest, RequestPreflightFailsOnConnTimeoutWithoutCount) {
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConnWithMetric("sess_req_pf_timeout");
+  ASSERT_NE(pTsc, nullptr);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+
+  int64_t old = taosGetTimestampMs() - 5000;
+  atomic_store_64(&pTsc->sessInfo.startTime, old);
+  atomic_store_64(&pTsc->sessInfo.lastAccessTime, old);
+  pMetric->limit[SESSION_CONN_TIME] = 1;
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 0;
+  pMetric->limit[SESSION_MAX_CONCURRENCY] = 0;
+
+  SRequestObj req = {};
+  req.pTscObj = pTsc;
+
+  EXPECT_EQ(clientRequestSessionPreflight(&req), TSDB_CODE_TSC_SESS_CONN_TIMEOUT);
+  EXPECT_FALSE(req.sessPreflightDone);
+  EXPECT_FALSE(req.sessConcurrencyCounted);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+
+  atomic_store_64(&pTsc->sessInfo.startTime, taosGetTimestampMs());
+  pMetric->limit[SESSION_CONN_TIME] = 0;
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 1;
+
+  EXPECT_EQ(clientRequestSessionPreflight(&req), TSDB_CODE_TSC_SESS_CONN_IDLE_TIMEOUT);
+  EXPECT_FALSE(req.sessPreflightDone);
+  EXPECT_FALSE(req.sessConcurrencyCounted);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+
+  atomic_store_64(&pTsc->sessInfo.lastAccessTime, taosGetTimestampMs());
+  ASSERT_EQ(clientRequestSessionPreflight(&req), 0);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+  clientRequestSessionRelease(&req);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+
+  taos_close_internal(pTsc);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_req_pf_timeout"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricPreflightTest, RequestPreflightFailsAtConcurrencyLimitWithoutCount) {
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConnWithMetric("sess_req_pf_limit");
+  ASSERT_NE(pTsc, nullptr);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  pMetric->limit[SESSION_CONN_TIME] = 0;
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 0;
+  pMetric->limit[SESSION_MAX_CONCURRENCY] = 1;
+
+  SRequestObj r1 = {};
+  SRequestObj r2 = {};
+  r1.pTscObj = pTsc;
+  r2.pTscObj = pTsc;
+
+  ASSERT_EQ(clientRequestSessionPreflight(&r1), 0);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+
+  EXPECT_EQ(clientRequestSessionPreflight(&r2), TSDB_CODE_TSC_SESS_MAX_CONCURRENCY_LIMIT);
+  EXPECT_FALSE(r2.sessPreflightDone);
+  EXPECT_FALSE(r2.sessConcurrencyCounted);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+
+  clientRequestSessionRelease(&r1);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+
+  ASSERT_EQ(clientRequestSessionPreflight(&r2), 0);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+  clientRequestSessionRelease(&r2);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+
+  taos_close_internal(pTsc);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_req_pf_limit"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricPreflightTest, RequestPreflightDisabledIsNoOp) {
+  sessMgtDestroy();
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConnWithMetric("sess_req_pf_disabled");
+  ASSERT_NE(pTsc, nullptr);
+  EXPECT_EQ(pTsc->pSessMetric, nullptr);
+
+  SRequestObj req = {};
+  req.pTscObj = pTsc;
+
+  ASSERT_EQ(clientRequestSessionPreflight(&req), 0);
+  EXPECT_TRUE(req.sessPreflightDone);
+  EXPECT_FALSE(req.sessConcurrencyCounted);
+  clientRequestSessionRelease(&req);
+  EXPECT_FALSE(req.sessPreflightDone);
+
+  taos_close_internal(pTsc);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+  ASSERT_EQ(sessMgtInit(), 0);
+}
+
+TEST_F(SessionMetricPreflightTest, UpdateConnAccessInfoInitializesStartTimeOnce) {
+  SConnAccessInfo info = {};
+  updateConnAccessInfo(&info);
+  int64_t start = atomic_load_64(&info.startTime);
+  int64_t last = atomic_load_64(&info.lastAccessTime);
+  EXPECT_GT(start, 0);
+  EXPECT_GE(last, start);
+
+  atomic_store_64(&info.startTime, 12345);
+  updateConnAccessInfo(&info);
+  EXPECT_EQ(atomic_load_64(&info.startTime), 12345);
+  EXPECT_GT(atomic_load_64(&info.lastAccessTime), 12345);
+
+  SConnAccessInfo concurrent = {};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&concurrent]() {
+      for (int i = 0; i < 1000; ++i) {
+        updateConnAccessInfo(&concurrent);
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+  int64_t cStart = atomic_load_64(&concurrent.startTime);
+  int64_t cLast = atomic_load_64(&concurrent.lastAccessTime);
+  EXPECT_GT(cStart, 0);
+  EXPECT_GE(cLast, cStart);
+}
+
+TEST_F(SessionMetricPreflightTest, UpdateConnAccessTimeKeepsMaxUnderOutOfOrderWrites) {
+  SConnAccessInfo info = {};
+  const int        kThreads = 4;
+  const int        kIters = 2000;
+  std::vector<std::thread> workers;
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&info, t, kIters]() {
+      for (int i = 0; i < kIters; ++i) {
+        // Stale timestamps are interleaved with the newest one in both orders.
+        int64_t newest = 1000000 + t;
+        int64_t stale = 100 + (i % 500) + t;
+        if ((i + t) % 2 == 0) {
+          updateConnAccessTime(&info, stale);
+          updateConnAccessTime(&info, newest);
+        } else {
+          updateConnAccessTime(&info, newest);
+          updateConnAccessTime(&info, stale);
+        }
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+  EXPECT_EQ(atomic_load_64(&info.lastAccessTime), 1000000 + kThreads - 1);
+  updateConnAccessTime(&info, 42);
+  EXPECT_EQ(atomic_load_64(&info.lastAccessTime), 1000000 + kThreads - 1);
+}
+
+TEST_F(SessionMetricPreflightTest, LaunchQueryImplRunsPreflightAndReleasesSlot) {
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConnWithMetric("sess_launch_qry_impl");
+  ASSERT_NE(pTsc, nullptr);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  pMetric->limit[SESSION_CONN_TIME] = 0;
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 0;
+  pMetric->limit[SESSION_MAX_CONCURRENCY] = 0;
+
+  int64_t oldAccess = taosGetTimestampMs() - 5000;
+  atomic_store_64(&pTsc->sessInfo.lastAccessTime, oldAccess);
+  int64_t before = taosGetTimestampMs();
+
+  SRequestObj req = {};
+  req.pTscObj = pTsc;
+  req.self = 0x1001;
+  req.resType = RES_TYPE__QUERY;
+  SQuery query = {};
+  query.execMode = QUERY_EXEC_MODE_EMPTY_RESULT;
+
+  launchQueryImpl(&req, &query, true, nullptr);
+  EXPECT_EQ(req.code, 0);
+  EXPECT_EQ(req.type, TSDB_SQL_RETRIEVE_EMPTY_RESULT);
+  EXPECT_GE(atomic_load_64(&pTsc->sessInfo.lastAccessTime), before);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+  EXPECT_FALSE(req.sessPreflightDone);
+  EXPECT_FALSE(req.sessConcurrencyCounted);
+
+  // Idle timeout is enforced by the preflight wired into launchQueryImpl().
+  atomic_store_64(&pTsc->sessInfo.lastAccessTime, oldAccess);
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 1;
+  SRequestObj reqIdle = {};
+  reqIdle.pTscObj = pTsc;
+  reqIdle.self = 0x1002;
+  reqIdle.resType = RES_TYPE__QUERY;
+  SQuery queryIdle = {};
+  queryIdle.execMode = QUERY_EXEC_MODE_EMPTY_RESULT;
+  launchQueryImpl(&reqIdle, &queryIdle, true, nullptr);
+  EXPECT_EQ(reqIdle.code, TSDB_CODE_TSC_SESS_CONN_IDLE_TIMEOUT);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+  EXPECT_FALSE(reqIdle.sessPreflightDone);
+  EXPECT_FALSE(reqIdle.sessConcurrencyCounted);
+
+  // Concurrency-limit failure leaves the metric untouched.
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 0;
+  atomic_store_64(&pTsc->sessInfo.lastAccessTime, taosGetTimestampMs());
+  pMetric->limit[SESSION_MAX_CONCURRENCY] = 1;
+  pMetric->value[SESSION_MAX_CONCURRENCY] = 1;
+  SRequestObj reqLimited = {};
+  reqLimited.pTscObj = pTsc;
+  reqLimited.self = 0x1003;
+  reqLimited.resType = RES_TYPE__QUERY;
+  SQuery queryLimited = {};
+  queryLimited.execMode = QUERY_EXEC_MODE_EMPTY_RESULT;
+  launchQueryImpl(&reqLimited, &queryLimited, true, nullptr);
+  EXPECT_EQ(reqLimited.code, TSDB_CODE_TSC_SESS_MAX_CONCURRENCY_LIMIT);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+  EXPECT_FALSE(reqLimited.sessPreflightDone);
+  EXPECT_FALSE(reqLimited.sessConcurrencyCounted);
+
+  taos_close_internal(pTsc);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_launch_qry_impl"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST_F(SessionMetricPreflightTest, LiteralCallbackReleasesPrepareAndExecSlots) {
+  int32_t  baseAlive = sessMetricAliveCount();
+  STscObj* pTsc = createConnWithMetric("sess_literal_cb");
+  ASSERT_NE(pTsc, nullptr);
+  SSessMetric* pMetric = (SSessMetric*)pTsc->pSessMetric;
+  ASSERT_NE(pMetric, nullptr);
+  pMetric->limit[SESSION_CONN_TIME] = 0;
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 0;
+  pMetric->limit[SESSION_MAX_CONCURRENCY] = 0;
+
+  STscStmt2 stmt = {};
+  ASSERT_EQ(tsem_init(&stmt.ctx.sem, 0, 0), 0);
+  stmt.ctx.sem_valid = 1;
+
+  SRequestObj req = {};
+  req.pTscObj = pTsc;
+  req.self = 0x2001;
+  req.resType = RES_TYPE__QUERY;
+
+  // Prepare round reserves a concurrency slot; the prepare callback must
+  // release it and keep the request for execution.
+  ASSERT_EQ(clientRequestSessionPreflight(&req), 0);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+  stmtLiteralCallback(&stmt, (TAOS_RES*)&req, TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsem_wait(&stmt.ctx.sem), 0);
+  EXPECT_EQ(stmt.exec.pRequest, &req);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+  EXPECT_FALSE(req.sessPreflightDone);
+  EXPECT_FALSE(req.sessConcurrencyCounted);
+
+  // Execute after idle timeout must be rejected by a fresh preflight.
+  atomic_store_64(&pTsc->sessInfo.lastAccessTime, taosGetTimestampMs() - 5000);
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 1;
+  EXPECT_EQ(clientRequestSessionPreflight(&req), TSDB_CODE_TSC_SESS_CONN_IDLE_TIMEOUT);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+  EXPECT_FALSE(req.sessPreflightDone);
+
+  // Execute runs preflight again, then the exec callback releases the slot.
+  pMetric->limit[SESSION_CONN_IDLE_TIME] = 0;
+  ASSERT_EQ(clientRequestSessionPreflight(&req), 0);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 1);
+  stmtLiteralCallback(&stmt, (TAOS_RES*)&req, TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsem_wait(&stmt.ctx.sem), 0);
+  EXPECT_EQ(pMetric->value[SESSION_MAX_CONCURRENCY], 0);
+  EXPECT_FALSE(req.sessPreflightDone);
+  EXPECT_FALSE(req.sessConcurrencyCounted);
+  EXPECT_EQ(stmt.ctx.has_result_set, 0);
+
+  ASSERT_EQ(tsem_destroy(&stmt.ctx.sem), 0);
+  taos_close_internal(pTsc);
+  ASSERT_EQ(sessMgtRemoveUser((char*)"sess_literal_cb"), 0);
+  EXPECT_EQ(sessMetricAliveCount(), baseAlive);
+}
+
+TEST(SessionMetricReservationTest, PerUserBoundaryAndGenericCheck) {
+  ASSERT_EQ(taos_init(), 0);
+  SSessMetric metric;
+  memset(&metric, 0, sizeof(metric));
+  metric.limit[SESSION_PER_USER] = 1;
+
+  EXPECT_EQ(sessMetricReserve(&metric, SESSION_PER_USER), 0);
+  EXPECT_EQ(metric.value[SESSION_PER_USER], 1);
+  EXPECT_EQ(sessMetricReserve(&metric, SESSION_PER_USER), TSDB_CODE_TSC_SESS_PER_USER_LIMIT);
+  EXPECT_EQ(metric.value[SESSION_PER_USER], 1);
+
+  SSessParam para = {};
+  para.type = SESSION_PER_USER;
+  para.value = 1;
+  para.noCheck = 0;
+  EXPECT_EQ(sessMetricUpdate(&metric, &para), TSDB_CODE_TSC_SESS_PER_USER_LIMIT);
+  EXPECT_EQ(metric.value[SESSION_PER_USER], 1);
+  metric.value[SESSION_PER_USER] = 0;
+  EXPECT_EQ(sessMetricUpdate(&metric, &para), 0);
+  EXPECT_EQ(metric.value[SESSION_PER_USER], 1);
+  EXPECT_EQ(sessMetricUpdate(&metric, &para), TSDB_CODE_TSC_SESS_PER_USER_LIMIT);
+  EXPECT_EQ(metric.value[SESSION_PER_USER], 1);
+
+  SSessMetric unlimited;
+  memset(&unlimited, 0, sizeof(unlimited));
+  unlimited.limit[SESSION_PER_USER] = 0;
+  for (int32_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(sessMetricReserve(&unlimited, SESSION_PER_USER), 0);
+  }
+  EXPECT_EQ(unlimited.value[SESSION_PER_USER], 4);
+}
+
+TEST(SessionMetricReservationTest, MaxConcurrencyBoundaryAndGenericCheck) {
+  ASSERT_EQ(taos_init(), 0);
+  SSessMetric one;
+  memset(&one, 0, sizeof(one));
+  one.limit[SESSION_MAX_CONCURRENCY] = 1;
+  EXPECT_EQ(sessMetricReserve(&one, SESSION_MAX_CONCURRENCY), 0);
+  EXPECT_EQ(one.value[SESSION_MAX_CONCURRENCY], 1);
+  EXPECT_EQ(sessMetricReserve(&one, SESSION_MAX_CONCURRENCY), TSDB_CODE_TSC_SESS_MAX_CONCURRENCY_LIMIT);
+  EXPECT_EQ(one.value[SESSION_MAX_CONCURRENCY], 1);
+
+  SSessMetric metric;
+  memset(&metric, 0, sizeof(metric));
+  metric.limit[SESSION_MAX_CONCURRENCY] = 2;
+
+  EXPECT_EQ(sessMetricReserve(&metric, SESSION_MAX_CONCURRENCY), 0);
+  EXPECT_EQ(sessMetricReserve(&metric, SESSION_MAX_CONCURRENCY), 0);
+  EXPECT_EQ(sessMetricReserve(&metric, SESSION_MAX_CONCURRENCY), TSDB_CODE_TSC_SESS_MAX_CONCURRENCY_LIMIT);
+  EXPECT_EQ(metric.value[SESSION_MAX_CONCURRENCY], 2);
+
+  SSessParam para = {};
+  para.type = SESSION_MAX_CONCURRENCY;
+  para.value = 1;
+  para.noCheck = 0;
+  EXPECT_EQ(sessMetricUpdate(&metric, &para), TSDB_CODE_TSC_SESS_MAX_CONCURRENCY_LIMIT);
+  EXPECT_EQ(metric.value[SESSION_MAX_CONCURRENCY], 2);
+  metric.value[SESSION_MAX_CONCURRENCY] = 1;
+  EXPECT_EQ(sessMetricUpdate(&metric, &para), 0);
+  EXPECT_EQ(metric.value[SESSION_MAX_CONCURRENCY], 2);
+  EXPECT_EQ(sessMetricUpdate(&metric, &para), TSDB_CODE_TSC_SESS_MAX_CONCURRENCY_LIMIT);
+
+  SSessMetric unlimited;
+  memset(&unlimited, 0, sizeof(unlimited));
+  unlimited.limit[SESSION_MAX_CONCURRENCY] = 0;
+  for (int32_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(sessMetricReserve(&unlimited, SESSION_MAX_CONCURRENCY), 0);
+  }
+  EXPECT_EQ(unlimited.value[SESSION_MAX_CONCURRENCY], 4);
+}
+
+static void runConcurrentReserve(ESessionType type, int32_t expectErr) {
+  SSessMetric metric;
+  memset(&metric, 0, sizeof(metric));
+  metric.limit[type] = 8;
+
+  const int                kThreads = 32;
+  std::atomic<int>         ready{0};
+  std::atomic<bool>        go{false};
+  std::atomic<int>         ok{0};
+  std::atomic<int>         limited{0};
+  std::atomic<int>         otherErr{0};
+  std::vector<std::thread> workers;
+  for (int i = 0; i < kThreads; ++i) {
+    workers.emplace_back([&]() {
+      ready.fetch_add(1);
+      while (!go.load()) std::this_thread::yield();
+      int32_t code = sessMetricReserve(&metric, type);
+      if (code == 0) {
+        ok.fetch_add(1);
+      } else if (code == expectErr) {
+        limited.fetch_add(1);
+      } else {
+        otherErr.fetch_add(1);
+      }
+    });
+  }
+  while (ready.load() < kThreads) std::this_thread::yield();
+  go.store(true);
+  for (auto& w : workers) w.join();
+
+  EXPECT_EQ(ok.load(), 8);
+  EXPECT_EQ(limited.load(), kThreads - 8);
+  EXPECT_EQ(otherErr.load(), 0);
+  EXPECT_EQ(atomic_load_64(&metric.value[type]), 8);
+}
+
+TEST(SessionMetricReservationTest, ConcurrentReserveAllowsExactlyLimit) {
+  ASSERT_EQ(taos_init(), 0);
+  runConcurrentReserve(SESSION_MAX_CONCURRENCY, TSDB_CODE_TSC_SESS_MAX_CONCURRENCY_LIMIT);
+  runConcurrentReserve(SESSION_PER_USER, TSDB_CODE_TSC_SESS_PER_USER_LIMIT);
+}
+
+TEST(SessionMetricReservationTest, VnodeCallCheckKeepsInclusiveLimit) {
+  ASSERT_EQ(taos_init(), 0);
+  SSessMetric metric;
+  memset(&metric, 0, sizeof(metric));
+  metric.limit[SESSION_MAX_CALL_VNODE_NUM] = 2;
+  EXPECT_EQ(sessMetricCheckValue(&metric, SESSION_MAX_CALL_VNODE_NUM, 0), 0);
+  EXPECT_EQ(sessMetricCheckValue(&metric, SESSION_MAX_CALL_VNODE_NUM, 2), 0);
+  EXPECT_EQ(sessMetricCheckValue(&metric, SESSION_MAX_CALL_VNODE_NUM, 3), TSDB_CODE_TSC_SESS_MAX_CALL_VNODE_LIMIT);
+  metric.limit[SESSION_MAX_CALL_VNODE_NUM] = 0;
+  EXPECT_EQ(sessMetricCheckValue(&metric, SESSION_MAX_CALL_VNODE_NUM, 1000), 0);
+}
+
+TEST(SessionVnodeModifyTest, TargetCountFromDataBlocksAndVgHash) {
+  ASSERT_EQ(taos_init(), 0);
+  EXPECT_EQ(clientVnodeModifyTargetCount(nullptr), 0);
+
+  SDeleteStmt deleteStmt;
+  memset(&deleteStmt, 0, sizeof(deleteStmt));
+  deleteStmt.type = QUERY_NODE_DELETE_STMT;
+  EXPECT_EQ(clientVnodeModifyTargetCount((const SNode*)&deleteStmt), 0);
+
+  SVnodeModifyOpStmt mod;
+  memset(&mod, 0, sizeof(mod));
+  mod.nodeType = QUERY_NODE_VNODE_MODIFY_STMT;
+  EXPECT_EQ(clientVnodeModifyTargetCount((const SNode*)&mod), 0);
+
+  SVgDataBlocks b1;
+  SVgDataBlocks b2;
+  memset(&b1, 0, sizeof(b1));
+  memset(&b2, 0, sizeof(b2));
+  b1.vg.vgId = 1;
+  b2.vg.vgId = 2;
+  SArray* blocks = taosArrayInit(4, POINTER_BYTES);
+  ASSERT_NE(blocks, nullptr);
+  SVgDataBlocks* pNull = nullptr;
+  SVgDataBlocks* p1 = &b1;
+  SVgDataBlocks* p2 = &b2;
+  ASSERT_NE(taosArrayPush(blocks, &pNull), nullptr);
+  ASSERT_NE(taosArrayPush(blocks, &p1), nullptr);
+  ASSERT_NE(taosArrayPush(blocks, &p2), nullptr);
+  mod.pDataBlocks = blocks;
+  EXPECT_EQ(clientVnodeModifyTargetCount((const SNode*)&mod), 2);
+
+  SHashObj* vgHash = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_NO_LOCK);
+  ASSERT_NE(vgHash, nullptr);
+  int32_t k1 = 1;
+  int32_t k2 = 2;
+  int32_t k3 = 3;
+  ASSERT_EQ(taosHashPut(vgHash, &k1, sizeof(k1), &k1, sizeof(k1)), 0);
+  ASSERT_EQ(taosHashPut(vgHash, &k2, sizeof(k2), &k2, sizeof(k2)), 0);
+  ASSERT_EQ(taosHashPut(vgHash, &k3, sizeof(k3), &k3, sizeof(k3)), 0);
+  mod.pDataBlocks = nullptr;
+  mod.pVgroupsHashObj = vgHash;
+  EXPECT_EQ(clientVnodeModifyTargetCount((const SNode*)&mod), 3);
+
+  taosArrayDestroy(blocks);
+  taosHashCleanup(vgHash);
+}
+
+TEST(SessionVnodeModifyTest, VnodeCheckUsesTargetCount) {
+  ASSERT_EQ(taos_init(), 0);
+  SVgDataBlocks blocksArr[3];
+  memset(blocksArr, 0, sizeof(blocksArr));
+  SArray* blocks = taosArrayInit(4, POINTER_BYTES);
+  ASSERT_NE(blocks, nullptr);
+  for (int32_t i = 0; i < 3; ++i) {
+    SVgDataBlocks* pVg = &blocksArr[i];
+    ASSERT_NE(taosArrayPush(blocks, &pVg), nullptr);
+  }
+  SVnodeModifyOpStmt mod;
+  memset(&mod, 0, sizeof(mod));
+  mod.nodeType = QUERY_NODE_VNODE_MODIFY_STMT;
+  mod.pDataBlocks = blocks;
+
+  int32_t targetNum = clientVnodeModifyTargetCount((const SNode*)&mod);
+  ASSERT_EQ(targetNum, 3);
+
+  SSessMetric metric;
+  memset(&metric, 0, sizeof(metric));
+  metric.limit[SESSION_MAX_CALL_VNODE_NUM] = 2;
+  EXPECT_EQ(sessMetricCheckValue(&metric, SESSION_MAX_CALL_VNODE_NUM, targetNum),
+            TSDB_CODE_TSC_SESS_MAX_CALL_VNODE_LIMIT);
+  metric.limit[SESSION_MAX_CALL_VNODE_NUM] = 3;
+  EXPECT_EQ(sessMetricCheckValue(&metric, SESSION_MAX_CALL_VNODE_NUM, targetNum), 0);
+
+  taosArrayDestroy(blocks);
+}
+
+TEST(SessionVnodeModifyTest, ExecVnodeNumSelectsModifyTargetsOrNodeList) {
+  ASSERT_EQ(taos_init(), 0);
+  EXPECT_EQ(clientExecVnodeNum(true, 0, nullptr), 0);
+  EXPECT_EQ(clientExecVnodeNum(true, 5, nullptr), 5);
+
+  SArray* nodes = taosArrayInit(4, POINTER_BYTES);
+  ASSERT_NE(nodes, nullptr);
+  void* dummy = (void*)0x1;
+  ASSERT_NE(taosArrayPush(nodes, &dummy), nullptr);
+  ASSERT_NE(taosArrayPush(nodes, &dummy), nullptr);
+  EXPECT_EQ(clientExecVnodeNum(true, 5, nodes), 5);
+  EXPECT_EQ(clientExecVnodeNum(false, 5, nodes), 2);
+  EXPECT_EQ(clientExecVnodeNum(false, 5, nullptr), 0);
+  taosArrayDestroy(nodes);
+}
+
+class TmqConnRefTest : public ::testing::Test {
+ protected:
+  int32_t      oldPool = -1;
+  SAppHbMgr    hbMgr{};
+  SAppInstInfo app{};
+  Stub         stub;
+
+  void SetUp() override {
+    ASSERT_EQ(taos_init(), 0);
+    oldPool = clientConnRefPool;
+    ASSERT_GT(oldPool, 0);
+    app.pAppHbMgr = &hbMgr;
+    stub.set(hbDeregisterConn, +[](STscObj*, SClientHbKey) {});
+    clientConnRefPool = taosOpenRef(8, destroyTscObj);
+    ASSERT_GT(clientConnRefPool, 0);
+  }
+
+  void TearDown() override {
+    if (clientConnRefPool > 0) taosCloseRef(clientConnRefPool);
+    clientConnRefPool = oldPool;
+  }
+
+  STscObj* createConn(const char* user) {
+    STscObj* pTsc = nullptr;
+    char     auth[TSDB_PASSWORD_LEN] = {0};
+    EXPECT_EQ(createTscObj(user, auth, nullptr, CONN_TYPE__TMQ, &app, &pTsc), 0);
+    EXPECT_NE(pTsc, nullptr);
+    return pTsc;
+  }
+
+  static tmq_t* makeBareTmq() {
+    tmq_t* pTmq = (tmq_t*)taosMemoryCalloc(1, sizeof(tmq_t));
+    if (pTmq == nullptr) return nullptr;
+    if (tsem2_init(&pTmq->rspSem, 0, 0) != 0) {
+      taosMemoryFree(pTmq);
+      return nullptr;
+    }
+    pTmq->clientTopics = taosArrayInit(0, sizeof(SMqClientTopic));
+    if (pTmq->clientTopics == nullptr) {
+      (void)tsem2_destroy(&pTmq->rspSem);
+      taosMemoryFree(pTmq);
+      return nullptr;
+    }
+    pTmq->consumerId = 0x7777;
+    return pTmq;
+  }
+};
+
+TEST_F(TmqConnRefTest, TmqFreeImplReleasesBaseAndExtraConnRef) {
+  STscObj* pTsc = createConn("tmq_conn_ref_free");
+  ASSERT_NE(pTsc, nullptr);
+  ASSERT_EQ(taosAcquireRef(clientConnRefPool, pTsc->id), (void*)pTsc);
+  int64_t id = pTsc->id;
+
+  tmq_t* pTmq = makeBareTmq();
+  ASSERT_NE(pTmq, nullptr);
+  pTmq->pTscObj = pTsc;
+  pTmq->connRefHeld = 1;
+  tmqFreeImpl(pTmq);
+
+  int32_t count = 0;
+  int32_t removed = 0;
+  EXPECT_EQ(taosQueryRefState(clientConnRefPool, id, &count, &removed), 0);
+  EXPECT_EQ(count, 0);
+  EXPECT_EQ(removed, 0);
+}
+
+TEST_F(TmqConnRefTest, TmqFreeImplWithoutHeldRefKeepsExternalRef) {
+  STscObj* pTsc = createConn("tmq_conn_ref_noheld");
+  ASSERT_NE(pTsc, nullptr);
+  ASSERT_EQ(taosAcquireRef(clientConnRefPool, pTsc->id), (void*)pTsc);
+  int64_t id = pTsc->id;
+
+  tmq_t* pTmq = makeBareTmq();
+  ASSERT_NE(pTmq, nullptr);
+  pTmq->pTscObj = pTsc;
+  pTmq->connRefHeld = 0;
+  tmqFreeImpl(pTmq);
+
+  int32_t count = 0;
+  int32_t removed = 0;
+  ASSERT_EQ(taosQueryRefState(clientConnRefPool, id, &count, &removed), 2);
+  EXPECT_EQ(count, 1);
+  EXPECT_EQ(removed, 1);
+  ASSERT_EQ(taosReleaseRef(clientConnRefPool, id), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taosQueryRefState(clientConnRefPool, id, &count, &removed), 0);
+}
+
+TEST_F(TmqConnRefTest, TmqFreeCreateFailureRemovesRefPoolEntryOnce) {
+  int32_t rsetId = taosOpenRef(8, tmqFreeImpl);
+  ASSERT_GT(rsetId, 0);
+  int32_t baseCount = 0;
+  ASSERT_EQ(taosGetRefSetCount(rsetId, &baseCount), 0);
+
+  STscObj* pTsc = createConn("tmq_conn_ref_pool");
+  ASSERT_NE(pTsc, nullptr);
+  ASSERT_EQ(taosAcquireRef(clientConnRefPool, pTsc->id), (void*)pTsc);
+  int64_t connId = pTsc->id;
+
+  tmq_t* pTmq = makeBareTmq();
+  ASSERT_NE(pTmq, nullptr);
+  pTmq->pTscObj = pTsc;
+  pTmq->connRefHeld = 1;
+  pTmq->refId = taosAddRef(rsetId, pTmq);
+  ASSERT_GT(pTmq->refId, 0);
+  int64_t refId = pTmq->refId;
+
+  tmqFreeCreateFailure(pTmq, rsetId);
+
+  int32_t afterCount = 0;
+  ASSERT_EQ(taosGetRefSetCount(rsetId, &afterCount), 0);
+  EXPECT_EQ(afterCount, baseCount);
+  int32_t count = 0;
+  int32_t removed = 0;
+  EXPECT_EQ(taosQueryRefState(rsetId, refId, &count, &removed), 0);
+  EXPECT_EQ(taosQueryRefState(clientConnRefPool, connId, &count, &removed), 0);
+  taosCloseRef(rsetId);
+}
+
+TEST_F(TmqConnRefTest, TmqFreeCreateFailureFallsBackWhenRefRemoveFails) {
+  tmq_t* pTmq = makeBareTmq();
+  ASSERT_NE(pTmq, nullptr);
+  pTmq->refId = 0;
+  tmqFreeCreateFailure(pTmq, -1);
+
+  int32_t rsetId = taosOpenRef(8, tmqFreeImpl);
+  ASSERT_GT(rsetId, 0);
+  pTmq = makeBareTmq();
+  ASSERT_NE(pTmq, nullptr);
+  pTmq->refId = 0x7fffffff;
+  tmqFreeCreateFailure(pTmq, rsetId);
+  taosCloseRef(rsetId);
+}
 #endif
 
 TEST(clientCase, connect_Test) {
@@ -2758,6 +4267,20 @@ class ResultBlockValidationTest : public ::testing::Test {
   std::vector<char> encoded_;
 };
 
+TEST_F(ResultBlockValidationTest, ReloadAcceptsAnEmptyResponse) {
+  SRequestObj req{};
+  req.type = TDMT_MND_RELOAD_STREAM;
+  ASSERT_EQ(0, tsem_init(&req.body.rspSem, 0, 0));
+  auto handler = getMsgRspHandle(req.type);
+  ASSERT_NE(handler, nullptr);
+  SDataBuf msg{};
+  EXPECT_EQ(handler(&req, &msg, 0), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(handler(&req, &msg, 0), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(handler(&req, &msg, TSDB_CODE_MND_NO_RIGHTS), TSDB_CODE_MND_NO_RIGHTS);
+  (void)tsem_destroy(&req.body.rspSem);
+}
+
 TEST_F(ResultBlockValidationTest, PreservesVariableValuesAcrossDifferentSchemaWidths) {
   for (int8_t type : {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARBINARY}) {
     for (int32_t fieldBytes : {8, 200}) {
@@ -2800,7 +4323,7 @@ TEST_F(ResultBlockValidationTest, AcceptsDecimalBlocksAfterStringConversion) {
       ASSERT_EQ(setResultDataPtr(&result_, true, false), TSDB_CODE_SUCCESS);
       EXPECT_EQ(result_.fields[0].bytes, 64);
       doSetOneRowPtr(&result_);
-      EXPECT_STREQ(static_cast<const char*>(result_.row[0]), "0");
+      EXPECT_STREQ(static_cast<const char*>(result_.row[0]), "0.00");
       EXPECT_EQ(result_.fields[0].precision, 10);
       EXPECT_EQ(result_.fields[0].scale, 2);
     }
@@ -2835,6 +4358,23 @@ TEST_F(ResultBlockValidationTest, UsesResultMetadataWhenDecimalBlockMetadataIsAb
     ASSERT_NO_FATAL_FAILURE(encode(type, schema.bytes, reinterpret_cast<const char*>(value), 0, 2));
     EXPECT_EQ(setResultDataPtr(&result_, true, false), TSDB_CODE_INVALID_MSG);
   }
+}
+
+TEST_F(ResultBlockValidationTest, UsesResultPrecisionWithoutExtendedSchema) {
+  SSchema schema = {};
+  schema.type = TSDB_DATA_TYPE_TIMESTAMP;
+  schema.bytes = sizeof(int64_t);
+  ASSERT_EQ(setResSchemaInfo(&result_, &schema, 1, nullptr, false),
+            TSDB_CODE_SUCCESS);
+  setResPrecision(&result_, TSDB_TIME_PRECISION_MICRO);
+  EXPECT_EQ(result_.fields[0].precision, TSDB_TIME_PRECISION_MICRO);
+
+  SExtSchema ext = {};
+  ext.typeMod = TSDB_TIME_PRECISION_MILLI;
+  ASSERT_EQ(setResSchemaInfo(&result_, &schema, 1, &ext, false),
+            TSDB_CODE_SUCCESS);
+  setResPrecision(&result_, TSDB_TIME_PRECISION_MICRO);
+  EXPECT_EQ(result_.fields[0].precision, TSDB_TIME_PRECISION_MILLI);
 }
 
 TEST_F(ResultBlockValidationTest, RejectsMalformedBlocksAndIncompatibleTypes) {

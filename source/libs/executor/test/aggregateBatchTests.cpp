@@ -428,6 +428,8 @@ TEST_F(AggregateBatchTest, NonCacheInputKeepsOneGroupPerBlock) {
   AggregateHarness harness;
   harness.SetSourceType(QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN);
   ASSERT_EQ(harness.Create(), 0);
+  // Non-root aggregate: only the root aggregate batches groups across a merge source.
+  harness.op()->pTaskInfo->pRoot = nullptr;
   for (int64_t group = 1; group <= 3; ++group) {
     ASSERT_EQ(harness.Add(group, {{group, false}}), 0);
   }

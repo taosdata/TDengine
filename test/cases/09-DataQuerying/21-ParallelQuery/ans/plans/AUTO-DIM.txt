@@ -1,0 +1,741 @@
+===== AUTO-DIM-DURATION-BLOCKS =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_group.t WHERE ts >= 1735689600000 AND ts < 1735761600000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1735761599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=2  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=2 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=3 input_wait=<T> output_wait=<T> input_rows=2  output_rows=2
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=40000.0(40000)  output_rows=2.0(2)
+            Parallel: maxExecutors=8 executors=2.0(2) inputDim=duration inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=20000 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735761599999]
+               Exec cost: compute=<T> create=<T> start=<T> times=101.0(101) input_wait=<T> output_wait=<T> input_rows=40000.0(40000)  output_rows=40000.0(40000)
+               I/O cost: total_blocks=200.0(200) file_load_blocks=0.0(0) stt_load_blocks=200.0(200) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=200.0(200)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=40000.0(40000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-DURATION-CAP-8 =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_cap.t WHERE ts >= 1735689600000 AND ts < 1735833600000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1735833599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=4  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=4 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=5 input_wait=<T> output_wait=<T> input_rows=4  output_rows=4
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=80000.0(80000)  output_rows=4.0(4)
+            Parallel: maxExecutors=8 executors=4.0(4) inputDim=duration inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=20000 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735833599999]
+               Exec cost: compute=<T> create=<T> start=<T> times=101.0(101) input_wait=<T> output_wait=<T> input_rows=80000.0(80000)  output_rows=80000.0(80000)
+               I/O cost: total_blocks=400.0(400) file_load_blocks=0.0(0) stt_load_blocks=400.0(400) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=400.0(400)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=80000.0(80000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-DURATION-SMALL =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_small.t WHERE ts >= 1735689600000 AND ts < 1735718400000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1735718399999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=5  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=5 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=6 input_wait=<T> output_wait=<T> input_rows=5  output_rows=5
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=5.0(5)
+            Parallel: maxExecutors=8 executors=5.0(5) inputDim=block_range inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=4400 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735718399999]
+               Exec cost: compute=<T> create=<T> start=<T> times=17.0(23) input_wait=<T> output_wait=<T> input_rows=74200.0(74200)  output_rows=16000.0(16000)
+               I/O cost: total_blocks=400.0(400) file_load_blocks=0.0(0) stt_load_blocks=400.0(400) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=400.0(400)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=80000.0(80000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-DURATION-ONE =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_one.t WHERE ts >= 1735689600000 AND ts < 1735693200000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1735693199999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=8 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=8  output_rows=8
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=30000.0(30000)  output_rows=8.0(8)
+            Parallel: maxExecutors=8 executors=8.0(8) inputDim=block_range inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=3600 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735693199999]
+               Exec cost: compute=<T> create=<T> start=<T> times=19.8(27) input_wait=<T> output_wait=<T> input_rows=229800.0(229800)  output_rows=30000.0(30000)
+               I/O cost: total_blocks=1200.0(1200) file_load_blocks=0.0(0) stt_load_blocks=1200.0(1200) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=1200.0(1200)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=240000.0(240000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-DURATION-SER =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_ser.t WHERE ts >= 1735689600000 AND ts < 1735693200000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1735693199999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=1 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=50  output_rows=1
+            Parallel: maxExecutors=8 executors=1.0(1) inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=50 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735693199999]
+               Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=50  output_rows=50
+               I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=1 mem_load_blocks=0 sma_load_blocks=0 composed_blocks=1
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=50
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-INTERVAL-TIME =====
+-- SQL: SELECT _wstart, COUNT(*) FROM pq_ad_time.t WHERE ts >= 1735689600000 AND ts < 1736553600000 INTERVAL(7m) SLIDING(7m)
+-- EXPLAIN VERBOSE TRUE
+-> Interval on Column ts (functions=2 width=16 input_order=asc output_order=asc)
+      Output: columns=2 width=16
+      Time Range: [1735689600000, 1736553599999]
+      Time Window: interval=7m offset=0a sliding=7m
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=no)
+         Output: columns=1 width=8
+         Time Range: [1735689600000, 1736553599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Merge Aligned Interval on Column  (cost=<C> rows=8 functions=2 width=16 input_order=asc output_order=asc)
+      Output: columns=2 width=16
+      Time Window: interval=7m offset=0a sliding=7m
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=1.1(2) input_wait=<T> output_wait=<T> input_rows=8.0(8)  output_rows=8.0(8)
+      Parallel: maxExecutors=8 executors=8.0(8) inputDim=exchange inputMethod=hash outputMode=keep_input outputDim=none
+   -> Sort input_order=asc output_order=asc  (cost=<C> rows=8 columns=2 width=16)
+         Sort Key:
+         Sort Method: quicksort  Buffers:4.00 Mb  loops:1
+         Output: columns=2 width=16
+         Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=8
+         Block Handoff: handoff=copy:0
+      -> Data Exchange 1:1 (cost=<C> rows=8 width=16)
+            Output: columns=2 width=16
+            Network: mode=concurrent fetch_times=1 fetch_rows=8 fetch_cost=<C>
+            Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=0  output_rows=8
+         -> Interval on Column ts (cost=<C> rows=8 functions=2 width=16 input_order=asc output_order=asc)
+               Output: columns=2 width=16
+               Time Range: [1735689600000, 1736553599999]
+               Time Window: interval=7m offset=0a sliding=7m
+               Merge ResBlocks: False
+               Exec cost: compute=<T> create=<T> start=<T> times=1.1(2) input_wait=<T> output_wait=<T> input_rows=8.0(8)  output_rows=8.0(8)
+               Parallel: maxExecutors=8 executors=8.0(8) inputDim=time inputMethod=range outputMode=range outputDim=column
+            -> Table Scan on t (cost=<C> rows=8 columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=no)
+                  Output: columns=1 width=8
+                  Time Range: [1735689600000, 1736553599999]
+                  Exec cost: compute=<T> create=<T> start=<T> times=2.0(9) input_wait=<T> output_wait=<T> input_rows=0.0(0)  output_rows=8.0(8)
+                  I/O cost: total_blocks=8.0(8) file_load_blocks=0.0(0) stt_load_blocks=8.0(8) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=8.0(8)
+                     file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                     check_rows=0.0(0) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+            Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-TIMELINE-SERIAL =====
+-- SQL: SELECT _wstart, MAVG(v, 3) FROM pq_ad_time.t WHERE ts >= 1735689600000 AND ts < 1736553600000 INTERVAL(7m) SLIDING(7m)
+-- EXPLAIN VERBOSE TRUE
+-> Interval on Column ts (functions=2 width=16 input_order=asc output_order=asc)
+      Output: columns=2 width=16
+      Time Range: [1735689600000, 1736553599999]
+      Time Window: interval=7m offset=0a sliding=7m
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1736553599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Interval on Column ts (cost=<C> rows=1584 functions=2 width=16 input_order=asc output_order=asc)
+      Output: columns=2 width=16
+      Time Range: [1735689600000, 1736553599999]
+      Time Window: interval=7m offset=0a sliding=7m
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=1600  output_rows=1584
+   -> Table Scan on t (cost=<C> rows=1600 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1736553599999]
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=1600  output_rows=1600
+         I/O cost: total_blocks=8 file_load_blocks=0 stt_load_blocks=8 mem_load_blocks=0 sma_load_blocks=0 composed_blocks=8
+            file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+            check_rows=1600
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-SERIAL-FILES =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_file_auto.t WHERE ts >= 1735689600000 AND ts < 1735693200000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1735693199999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=1 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=202  output_rows=1
+            Parallel: maxExecutors=8 executors=1.0(1) inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=202 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735693199999]
+               Exec cost: compute=<T> create=<T> start=<T> times=4 input_wait=<T> output_wait=<T> input_rows=200  output_rows=202
+               I/O cost: total_blocks=3 file_load_blocks=2 stt_load_blocks=1 mem_load_blocks=0 sma_load_blocks=2 composed_blocks=1
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=200
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-DURATION-UNBOUNDED =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_group.t
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [-9223372036854775808, 9223372036854775807]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=2  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=2 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=3 input_wait=<T> output_wait=<T> input_rows=2  output_rows=2
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=40000.0(40000)  output_rows=2.0(2)
+            Parallel: maxExecutors=8 executors=2.0(2) inputDim=duration inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=20000 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [-9223372036854775808, 9223372036854775807]
+               Exec cost: compute=<T> create=<T> start=<T> times=101.0(101) input_wait=<T> output_wait=<T> input_rows=40000.0(40000)  output_rows=40000.0(40000)
+               I/O cost: total_blocks=200.0(200) file_load_blocks=0.0(0) stt_load_blocks=200.0(200) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=200.0(200)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=40000.0(40000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-SUPER-UNBOUNDED =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_super.st WHERE g = 0
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on st (columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=3 width=16
+         Time Range: [-9223372036854775808, 9223372036854775807]
+         Tag Index Filter: conditions=(`pq_ad_super`.`st`.`g` = 0)
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=8 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=8  output_rows=8
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=8.0(8)
+            Parallel: maxExecutors=8 executors=8.0(8) inputDim=duration inputMethod=range outputMode=keep_input outputDim=table
+         -> Table Scan on st (cost=<C> rows=2000 columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=3 width=16
+               Time Range: [-9223372036854775808, 9223372036854775807]
+               Tag Index Filter: conditions=(`pq_ad_super`.`st`.`g` = 0)
+               Exec cost: compute=<T> create=<T> start=<T> times=11.0(11) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=16000.0(16000)
+               I/O cost: total_blocks=80.0(80) file_load_blocks=0.0(0) stt_load_blocks=80.0(80) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=80.0(80)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=16000.0(16000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-SUPER-SINGLE-INPUT =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_super.st WHERE g = 0 AND ts >= 1735689600000 AND ts < 1735718400000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on st (columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=3 width=16
+         Time Range: [1735689600000, 1735718399999]
+         Tag Index Filter: conditions=(`pq_ad_super`.`st`.`g` = 0)
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=8 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=8  output_rows=8
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=8.0(8)
+            Parallel: maxExecutors=8 executors=8.0(8) inputDim=duration inputMethod=range outputMode=keep_input outputDim=table
+         -> Table Scan on st (cost=<C> rows=2000 columns=2 pseudo_columns=1 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=3 width=16
+               Time Range: [1735689600000, 1735718399999]
+               Tag Index Filter: conditions=(`pq_ad_super`.`st`.`g` = 0)
+               Exec cost: compute=<T> create=<T> start=<T> times=11.0(11) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=16000.0(16000)
+               I/O cost: total_blocks=80.0(80) file_load_blocks=0.0(0) stt_load_blocks=80.0(80) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=80.0(80)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=16000.0(16000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-SUPER-TABLE =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_super.st WHERE ts >= 1735689600000 AND ts < 1735718400000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on st (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1735718399999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=1 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=0 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=1.1(2) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=1.0(1)
+            Parallel: maxExecutors=8 executors=8.0(8) inputDim=table inputMethod=range outputMode=keep_input outputDim=table
+         -> Table Scan on st (cost=<C> rows=16000 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735718399999]
+               Exec cost: compute=<T> create=<T> start=<T> times=11.0(81) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=16000.0(16000)
+               I/O cost: total_blocks=80.0(80) file_load_blocks=0.0(0) stt_load_blocks=80.0(80) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=80.0(80)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=16000.0(16000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-SUPER-ONE =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_super_one.st WHERE ts >= 1735689600000 AND ts < 1735693200000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on st (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1735693199999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=1 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=2  output_rows=1
+            Parallel: maxExecutors=8 executors=1.0(1) inputMethod=range outputMode=keep_input outputDim=table
+         -> Table Scan on st (cost=<C> rows=2 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735693199999]
+               Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=2  output_rows=2
+               I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=1 mem_load_blocks=0 sma_load_blocks=0 composed_blocks=1
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=2
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-DURATION-CAP-2 =====
+-- SQL: SELECT COUNT(*), SUM(v) FROM pq_ad_cap.t WHERE ts >= 1735689600000 AND ts < 1735833600000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+         Output: columns=2 width=12
+         Time Range: [1735689600000, 1735833599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=2  output_rows=1
+      Parallel: maxExecutors=2 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=2 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=3 input_wait=<T> output_wait=<T> input_rows=2  output_rows=2
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=80000.0(80000)  output_rows=2.0(2)
+            Parallel: maxExecutors=2 executors=2.0(2) inputDim=duration inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=40000 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735833599999]
+               Exec cost: compute=<T> create=<T> start=<T> times=201.0(201) input_wait=<T> output_wait=<T> input_rows=80000.0(80000)  output_rows=80000.0(80000)
+               I/O cost: total_blocks=400.0(400) file_load_blocks=0.0(0) stt_load_blocks=400.0(400) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=400.0(400)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=80000.0(80000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-HINT-GROUP =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, duration, range, false, none, concurrent, false, "aggregate(all, 8, duration, range)") */ COUNT(*), SUM(v) FROM pq_ad_group.t WHERE ts >= 1735689600000 AND ts < 1735761600000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=8 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=16)
+         Output: columns=2 width=16
+      -> Aggregate (functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=8 inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735761599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=2  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=2 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=3 input_wait=<T> output_wait=<T> input_rows=2  output_rows=2
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=40000.0(40000)  output_rows=2.0(2)
+            Parallel: maxExecutors=8 executors=2.0(2) inputDim=duration inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=20000 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735761599999]
+               Exec cost: compute=<T> create=<T> start=<T> times=101.0(101) input_wait=<T> output_wait=<T> input_rows=40000.0(40000)  output_rows=40000.0(40000)
+               I/O cost: total_blocks=200.0(200) file_load_blocks=0.0(0) stt_load_blocks=200.0(200) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=200.0(200)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=40000.0(40000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-HINT-CAP-MERGE =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 2, duration, range, false, none, concurrent, false, "aggregate(all, 2, duration, range)") */ COUNT(*), SUM(v) FROM pq_ad_cap.t WHERE ts >= 1735689600000 AND ts < 1735833600000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=2 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=16)
+         Output: columns=2 width=16
+      -> Aggregate (functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=2 inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735833599999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=2  output_rows=1
+      Parallel: maxExecutors=2 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=2 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=3 input_wait=<T> output_wait=<T> input_rows=2  output_rows=2
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=80000.0(80000)  output_rows=2.0(2)
+            Parallel: maxExecutors=2 executors=2.0(2) inputDim=duration inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on t (cost=<C> rows=40000 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735833599999]
+               Exec cost: compute=<T> create=<T> start=<T> times=201.0(201) input_wait=<T> output_wait=<T> input_rows=80000.0(80000)  output_rows=80000.0(80000)
+               I/O cost: total_blocks=400.0(400) file_load_blocks=0.0(0) stt_load_blocks=400.0(400) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=400.0(400)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=80000.0(80000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-HINT-SUPER-8 =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, duration, range, false, none, concurrent, false, "aggregate(all, 8, duration, range)") */ COUNT(*), SUM(v) FROM pq_ad_super.st WHERE ts >= 1735689600000 AND ts < 1735718400000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=8 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=16)
+         Output: columns=2 width=16
+      -> Aggregate (functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=8 inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on st (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735718399999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=8 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=8  output_rows=8
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=8.0(8)
+            Parallel: maxExecutors=8 executors=8.0(8) inputDim=duration inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on st (cost=<C> rows=2000 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735718399999]
+               Exec cost: compute=<T> create=<T> start=<T> times=11.0(11) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=16000.0(16000)
+               I/O cost: total_blocks=80.0(80) file_load_blocks=0.0(0) stt_load_blocks=80.0(80) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=80.0(80)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=16000.0(16000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-HINT-SUPER-16 =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 16, duration, range, false, none, concurrent, false, "aggregate(all, 16, duration, range)") */ COUNT(*), SUM(v) FROM pq_ad_super.st WHERE ts >= 1735689600000 AND ts < 1735718400000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=16 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=16)
+         Output: columns=2 width=16
+      -> Aggregate (functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=16 inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on st (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735718399999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=1
+      Parallel: maxExecutors=16 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=8 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=8  output_rows=8
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=8.0(8)
+            Parallel: maxExecutors=16 executors=8.0(8) inputDim=duration inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on st (cost=<C> rows=2000 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735718399999]
+               Exec cost: compute=<T> create=<T> start=<T> times=11.0(11) input_wait=<T> output_wait=<T> input_rows=16000.0(16000)  output_rows=16000.0(16000)
+               I/O cost: total_blocks=80.0(80) file_load_blocks=0.0(0) stt_load_blocks=80.0(80) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=80.0(80)
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=16000.0(16000) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-HINT-SUPER-ONE =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, duration, range, false, none, concurrent, false, "aggregate(all, 8, duration, range)") */ COUNT(*), SUM(v) FROM pq_ad_super_one.st WHERE ts >= 1735689600000 AND ts < 1735693200000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=8 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=16)
+         Output: columns=2 width=16
+      -> Aggregate (functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=8 inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on st (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735693199999]
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=1 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1  output_rows=1
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=2  output_rows=1
+            Parallel: maxExecutors=8 executors=1.0(1) inputMethod=range outputMode=keep_input outputDim=column
+         -> Table Scan on st (cost=<C> rows=2 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+               Output: columns=2 width=12
+               Time Range: [1735689600000, 1735693199999]
+               Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=2  output_rows=2
+               I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=1 mem_load_blocks=0 sma_load_blocks=0 composed_blocks=1
+                  file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+                  check_rows=2
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== AUTO-DIM-FILE-HINT =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 4, file_set, range, false, none, concurrent, false, "scan(all, 4, file_set, range)") */ COUNT(*), SUM(v) FROM pq_ad_file.t WHERE ts >= 1735689600000 AND ts < 1735718400000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+   -> Data Exchange 1:1 (width=12)
+         Output: columns=2 width=12
+      -> Table Scan on t (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+            Output: columns=2 width=12
+            Time Range: [1735689600000, 1735718399999]
+            Parallel: maxExecutors=4 inputMethod=range outputMode=keep_input outputDim=column
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=asc)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=1600  output_rows=1
+   -> Data Exchange 1:1 (cost=<C> rows=1600 width=12)
+         Output: columns=2 width=12
+         Network: mode=concurrent fetch_times=1 fetch_rows=400 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=0  output_rows=1600
+      -> Table Scan on t (cost=<C> rows=400 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)
+            Output: columns=2 width=12
+            Time Range: [1735689600000, 1735718399999]
+            Exec cost: compute=<T> create=<T> start=<T> times=3.0(3) input_wait=<T> output_wait=<T> input_rows=1600.0(1600)  output_rows=1600.0(1600)
+            I/O cost: total_blocks=8.0(8) file_load_blocks=0.0(0) stt_load_blocks=8.0(8) mem_load_blocks=0.0(0) sma_load_blocks=0.0(0) composed_blocks=8.0(8)
+               file_load_elapsed=<T> stt_load_elapsed=<T> mem_load_elapsed=<T> sma_load_elapsed=<T> composed_elapsed=<T>
+               check_rows=1600.0(1600) slowest_vgroup_id=<VG> slow_deviation=<T>% cost_ratio=<T> data_deviation=<T>%
+            Parallel: maxExecutors=4 executors=4.0(4) inputDim=file_set inputMethod=range outputMode=keep_input outputDim=column
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+

@@ -174,7 +174,7 @@ If you did not generate a key backup file before the upgrade, or the backup file
 
 TDengine supports transparent data encryption (Transparent Data Encryption, TDE): it encrypts static data files to reduce the risk of an attacker bypassing the database and reading sensitive information directly from the file system. Applications are unaware of encryption and require no business code changes. Built-in support includes Chinese commercial cryptography algorithms such as SM4 and AES in CBC mode.
 
-The symmetric algorithms available for databases are `SM4-CBC`, `AES-128-CBC`, and symmetric custom algorithms. For all built-in algorithms and their uses, see [Encryption Algorithm Management](#encrypt-algorithm-management).
+The symmetric algorithms available for databases are `SM4-CBC`, `AES-128-CBC`, and symmetric custom algorithms. See [Encryption Algorithm Management](#encrypt-algorithm-management).
 
 Starting with `v3.4.0.0`, an audit database requires that `ENCRYPT_ALGORITHM` is not `none`, see [Audit and Compliance · Creating an Audit Database](./07-audit-and-compliance.md).
 
@@ -422,78 +422,9 @@ Encrypted files may contain a plaintext identifier header `tdEncrypt` at the beg
 - Encrypted databases from historical versions can be migrated compatibly by specifying `DATA_KEY` and related options, depending on the actual upgrade notes.
 - After storage security is enabled, **do not roll back** to historical versions that do not support storage security.
 - The `v3.3`-era single-key flow such as `CREATE ENCRYPT_KEY` / `taosd -y` is retained only for compatibility understanding. New deployments should use `taosk`.
-- From `v3.5.0.0`, a node synchronizes its keys with dnode 1 on every startup (see [Cluster Key Sync at Startup](#key-sync-at-startup)). During a rolling upgrade, upgrade and restart dnode 1 first. Nodes running an older version do not recognize the new sync message and are not prevented from starting.
+- From `v3.4.5.0`, a node synchronizes its keys with dnode 1 on every startup (see [Cluster Key Sync at Startup](#key-sync-at-startup)). During a rolling upgrade, upgrade and restart dnode 1 first. Nodes running an older version do not recognize the new sync message and are not prevented from starting.
 
 ### 1.13 Encryption Algorithm Management {#encrypt-algorithm-management}
-
-The enterprise edition includes Chinese commercial cryptography algorithms and international-standard algorithms, covering symmetric encryption, digests, and asymmetric encryption, and supports plugging in custom algorithms as needed. Algorithms can be managed through the visual interface of taosExplorer or through SQL.
-
-#### 1.13.1 Built-in Algorithms
-
-| `id` | `algorithm_id` | Type | Standard | Key or digest length | Main use |
-|------|----------------|------|----------|----------------------|----------|
-| 1 | `SM4-CBC` | Symmetric | GB/T 32907-2016 | 128-bit key | Database, config, metadata, and user password encryption |
-| 2 | `AES-128-CBC` | Symmetric | FIPS 197 | 128-bit key | Database, config, and metadata encryption |
-| 7 | `AES-256-CBC` | Symmetric | FIPS 197 | 256-bit key | Database, config, and metadata encryption |
-| 3 | `SM3` | Digest | GB/T 32905-2016 | 256-bit digest | Encrypted file integrity verification, GM TLS |
-| 4 | `SHA-256` | Digest | FIPS 180-4 | 256-bit digest | Encrypted file integrity verification, TLS, SQL function `SHA2()` |
-| 5 | `SM2` | Asymmetric | GB/T 32918-2016 | 256-bit key | GM TLS certificates, key backup file encryption |
-| 6 | `RSA` | Asymmetric | RFC 8017 (PKCS #1) | 2048 bits or more | TLS certificates, key backup file encryption |
-
-Notes:
-
-- RSA is rejected when the key length is less than 2048 bits.
-- Built-in algorithms are maintained by the system and cannot be modified or deleted.
-
-#### 1.13.2 Algorithm Uses and Configuration
-
-| Use | Available algorithms | Configuration method |
-|-----|----------------------|----------------------|
-| Time-series data encryption | `SM4-CBC`, `AES-128-CBC`, or symmetric custom algorithms | Specify `ENCRYPT_ALGORITHM` when creating the database, see [1.14 Creating an Encrypted Database](#create-encrypted-database) below |
-| Config file / metadata encryption | `sm4`, `aes` | `taosk --set-cfg-algorithm`, `--set-meta-algorithm`, see [1.4 Generating Keys](#generate-keys) |
-| User password encryption at rest | `SM4` | Automatically enabled after `DATA_KEY` is generated, see [1.15 Encrypting User Passwords](#encrypt-user-passwords) below |
-| Transport encryption | SM2 certificates with SM4 / SM3 suites; RSA / ECC certificates with AES / SHA-256 suites | TLS parameters in `taos.cfg`, see [Full-Chain Transport Security · GM TLS](./02-full-trace-transport.md#gm-tls) |
-| SQL encrypt / decrypt / digest functions | SM4, AES, SM3, SHA-2 | `SM4_ENCRYPT`, `SM4_DECRYPT`, `AES_ENCRYPT`, `AES_DECRYPT`, `SM3`, `SHA2` functions, see [Built-in Functions](../05-tdengine-sql/04-data-query/03-function.md) |
-
-#### 1.13.3 Managing Encryption Algorithms via taosExplorer {#encrypt-algorithm-explorer}
-
-taosExplorer provides an **Encryption Algorithm** management page where you can view all algorithms and add and delete custom algorithms in the browser, without writing SQL.
-
-**Privileges required**
-
-- View the algorithm list: users whose `SYSINFO` attribute is `1`.
-- Add and delete custom algorithms: users with the `SYSSEC` role; when separation of powers is not enabled, `root`.
-
-**Viewing algorithms**
-
-1. Log in to taosExplorer, then in the left menu choose **System Management** > **Security** > **Encryption Algorithms**.
-2. The page lists all algorithms; the columns include **ID**, **Algorithm ID**, **Name**, **Type**, **Source**, **OpenSSL Name**, **Description**, and **Reference Count**. **Reference Count** indicates the number of databases currently using that algorithm.
-3. You can filter by **Type** (symmetric encryption, digest, asymmetric encryption) and **Source** (built-in, custom), and search by algorithm ID or name in the search box.
-4. Click a row to view algorithm details on the right, including the list of databases that reference that algorithm.
-
-**Adding a custom algorithm**
-
-1. First place the OpenSSL provider dynamic library that implements the custom algorithm in the path specified by `encryptExtDir`, then restart `taosd` on all dnodes so it is loaded, see [1.13.5 Integrating a Custom Algorithm](#integrating-custom-algorithms) below.
-2. On the **Encryption Algorithms** page click **+ Add Algorithm** and fill in the following fields.
-
-| Form field | Required | Description | Corresponding SQL clause |
-|------------|----------|-------------|--------------------------|
-| Algorithm ID | Yes | Globally unique; used in `ENCRYPT_ALGORITHM` when creating a database | `CREATE ENCRYPT_ALGR 'id'` |
-| Name | Yes | Algorithm name | `ALGR_NAME` |
-| Type | Yes | Symmetric (CBC mode), digest, or asymmetric encryption | `ALGR_TYPE` |
-| OpenSSL Name | Yes | Algorithm name registered in the provider | `OSSL_ALGR_NAME` |
-| Description | No | A description for identification | `DESC` |
-
-3. Click **Detect**; taosExplorer checks on each dnode whether the provider is loaded and whether the algorithm can be found by **OpenSSL Name**, and runs an encryption/decryption self-test for symmetric algorithms. The **Submit** button is enabled only after all dnodes pass detection.
-4. Click **Submit**; the algorithm appears in the list with **Source** as **Custom** and can then be used when creating a database.
-
-**Deleting a custom algorithm**
-
-Find the algorithm in the list, click **Delete**, and confirm. When **Reference Count** is greater than `0`, it cannot be deleted; the page lists the databases that reference the algorithm, so you must delete these databases first. Built-in algorithms do not show a **Delete** button.
-
-Adding and deleting operations are written to the audit log with operation names `createEncryptAlgr` and `dropEncryptAlgr`, see [Audit and Compliance](./07-audit-and-compliance.md).
-
-#### 1.13.4 Managing Encryption Algorithms via SQL
 
 View built-in and custom algorithms:
 
@@ -505,14 +436,9 @@ SHOW ENCRYPT_ALGORITHMS;
 Example output:
 
 ```text
-id | algorithm_id | name    | desc                     | type                        | source   | ossl_algr_name |
-====================================================================================================================
-1  | SM4-CBC      | SM4     | SM4 symmetric encryption | Symmetric Ciphers CBC mode  | build-in | SM4-CBC:SM4    |
-2  | AES-128-CBC  | AES     | AES symmetric encryption | Symmetric Ciphers CBC mode  | build-in | AES-128-CBC    |
-3  | SM3          | SM3     | SM3 digests              | Digests                     | build-in | SM3            |
-4  | SHA-256      | SHA-256 | SHA2 digests             | Digests                     | build-in | SHA-256        |
-5  | SM2          | SM2     | SM2 Asymmetric Cipher    | Asymmetric Ciphers          | build-in | SM2            |
-6  | RSA          | RSA     | RSA Asymmetric Cipher    | Asymmetric Ciphers          | build-in | RSA            |
+id | algorithm_id | name | desc                        | type                        | source   | ossl_algr_name |
+1  | SM4-CBC      | SM4  | SM4 symmetric encryption    | Symmetric Ciphers CBC mode  | build-in | SM4-CBC:SM4    |
+2  | AES-128-CBC  | AES  | AES symmetric encryption    | Symmetric Ciphers CBC mode  | build-in | AES-128-CBC    |
 ```
 
 | Field | Description |
@@ -524,13 +450,6 @@ id | algorithm_id | name    | desc                     | type                   
 | `source` | `built-in` / `customized` (the UI may also show `build-in`; use the query result) |
 | `ossl_algr_name` | Name in OpenSSL / the custom provider |
 
-View only one class of algorithm:
-
-```sql
-SELECT algorithm_id, name, `desc` FROM information_schema.ins_encrypt_algorithms
-WHERE type = 'Digests';
-```
-
 Add a custom algorithm:
 
 ```sql
@@ -538,7 +457,7 @@ CREATE ENCRYPT_ALGR 'vigenere' ALGR_NAME 'vigenere' DESC 'my custom algr'
   ALGR_TYPE 'Symmetric_Ciphers_CBC_mode' OSSL_ALGR_NAME 'vigenere';
 ```
 
-`ALGR_TYPE` takes one of `Symmetric_Ciphers_CBC_mode`, `Digests`, or `Asymmetric_Ciphers`. Currently only symmetric custom algorithms can be used with `ENCRYPT_ALGORITHM` when creating a database.
+Custom algorithms must be implemented as SO files following the OpenSSL provider interface and are loaded when `taosd` starts. `encryptExtDir` specifies the SO path; currently only one file can be loaded. One SO can contain multiple algorithms, each mapped through `OSSL_ALGR_NAME`. See [OpenSSL provider](https://docs.openssl.org/master/man7/provider/) and [OSSL_PROVIDER-default](https://docs.openssl.org/master/man7/OSSL_PROVIDER-default/).
 
 Delete a custom algorithm (must first have no references, for example after `DROP`ping the databases that use the algorithm):
 
@@ -547,20 +466,6 @@ DROP ENCRYPT_ALGR 'vigenere';
 ```
 
 Built-in algorithms cannot be deleted.
-
-#### 1.13.5 Integrating a Custom Algorithm {#integrating-custom-algorithms}
-
-A custom algorithm must be implemented as an OpenSSL provider dynamic library (`.so` on Linux, `.dll` on Windows), loaded by `taosd` at startup. The full flow is as follows:
-
-1. Implement the algorithm following the OpenSSL provider interface; see [OpenSSL provider](https://docs.openssl.org/master/man7/provider/) and [OSSL_PROVIDER-default](https://docs.openssl.org/master/man7/OSSL_PROVIDER-default/). One dynamic library can contain multiple algorithms, distinguished by `OSSL_ALGR_NAME`.
-2. Copy the dynamic library to the same path on all dnodes in the cluster, and specify that path with `encryptExtDir` in each dnode's `taos.cfg` (currently only a single file can be loaded).
-3. Restart `taosd` one by one so the library is loaded.
-4. Register the algorithm via taosExplorer or `CREATE ENCRYPT_ALGR`.
-5. Create a database with this algorithm, write and query a small amount of data, and confirm encryption and decryption work.
-
-:::warning
-Databases encrypted with a custom algorithm depend on that dynamic library on all dnodes. Before deleting or replacing the library or modifying `encryptExtDir`, confirm that no database references the algorithm; otherwise `taosd` cannot read the data of those databases.
-:::
 
 ### 1.14 Creating an Encrypted Database {#create-encrypted-database}
 
@@ -612,7 +517,7 @@ Key points for enabling:
 
 ### 1.17 Cluster Key Sync at Startup {#key-sync-at-startup}
 
-Starting from `v3.5.0.0`, an Enterprise Edition node that loads `taosk` keys synchronizes its keys with the cluster on every startup, before mnode, vnode, or any other module is opened. Previously only `keyVersion` was compared, so nodes that each ran `taosk` separately could end up with different keys under the same version and keep the cluster inconsistent indefinitely.
+Starting from `v3.4.5.0`, an Enterprise Edition node that loads `taosk` keys synchronizes its keys with the cluster on every startup, before mnode, vnode, or any other module is opened. Previously only `keyVersion` was compared, so nodes that each ran `taosk` separately could end up with different keys under the same version and keep the cluster inconsistent indefinitely.
 
 - **The authority is always dnode 1**, the node of `firstEp`. It does not change with mnode leader elections.
 - **Consistency is judged by fingerprint**: a SHA-256 digest over `SVR_KEY`, `DB_KEY`, `CFG_KEY`, `META_KEY`, `DATA_KEY`, the algorithm type, and `keyVersion`. Logs print only the first 8 hexadecimal characters of the fingerprint, never key material.
@@ -845,6 +750,5 @@ systemctl start taosd
 | Database / table DDL | [Database](../05-tdengine-sql/02-ddl/01-database.md), [Data Deletion](../05-tdengine-sql/03-data-write/02-delete.md) |
 | SHOW / system tables | [SHOW](../05-tdengine-sql/09-system-info/03-show.md), [Metadata Tables](../05-tdengine-sql/09-system-info/01-meta.md) |
 | taosd encryption-related parameters | [taosd](../12-operations-and-tooling/03-components/01-taosd.md) (`encryptAlgorithm`, `encryptScope`, `encryptExtDir`, `encryptPassAlgorithm`, `secureEraseMode`, etc.) |
-| GM TLS transport | [Full-Chain Transport Security · GM TLS](./02-full-trace-transport.md#gm-tls) |
 | Persistent reliability in the full chain | [Full-Chain High Reliability · TDE](./03-full-trace-reliability.md) |
 | Hardening checklist | [Security Hardening Recommendations](./08-security-hardening.md) |

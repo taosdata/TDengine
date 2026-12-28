@@ -105,6 +105,12 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_OPTION_OUTPUT_NEEDS_TRIGGER_VALUES   BIT_FLAG_MASK(9)
 #define STREAM_OPTION_PRECREATE_OUTPUT_ANALYZED     BIT_FLAG_MASK(10)
 #define STREAM_OPTION_OUTPUT_NEEDS_GROUP_VALUES     BIT_FLAG_MASK(11)
+#define STREAM_OPTION_TSMA                          BIT_FLAG_MASK(12)
+#define STREAM_OPTION_TRIGGER_SOURCE_COLS           BIT_FLAG_MASK(13)
+#define STREAM_OPTION_CALC_READ_VGROUPS             BIT_FLAG_MASK(14)
+// Set on a trigger/runner deploy entry that must carry a notification record in the heartbeat
+// response deploy extension. A set bit with no record rejects the whole response.
+#define STREAM_OPTION_NOTIFY_PERSIST                BIT_FLAG_MASK(15)
 #define STREAM_TIME_ALIGN_FRAME_MAGIC               UINT32_C(0x4e575441)
 #define STREAM_TIME_ALIGN_FRAME_VERSION             1
 #define STREAM_RESULT_ADMISSION_FRAME_MAGIC         UINT32_C(0x4e575241)
@@ -112,6 +118,11 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_RESULT_ADMISSION_TIMEOUT_MS          5000
 #define STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC    UINT32_C(0x4e575652)
 #define STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION  1
+#define STREAM_COUNT_WINDOW_DEF_FRAME_MAGIC         UINT32_C(0x4e574357)
+#define STREAM_COUNT_WINDOW_DEF_FRAME_VERSION       1
+// Negative marker that cannot collide with a WAL version. Empty WAL responses
+// append [marker, replayStartVer] only when restart replay was resolved.
+#define STREAM_WAL_EMPTY_REPLAY_MARKER INT64_MIN
 
 typedef enum EStreamRunnerFetchType {
   STREAM_RUNNER_FETCH_LEGACY = 0,
@@ -461,7 +472,68 @@ typedef struct {
   char    tsColumn[TSDB_COL_NAME_LEN];           // resolved ts column for this table
 } SStreamCalcScan;
 
-typedef struct {
+// NOTIFY_PERSIST configuration carried by the create-stream request and by the persisted
+// stream definition. enabled == 0 means the feature is off and dbFName must stay NULL.
+typedef struct SStreamNotifyPersistConfig {
+  int8_t enabled;
+  char*  dbFName;  // owned, normalized "<acctId>.<db>"
+} SStreamNotifyPersistConfig;
+
+// Resolved notification sink identity. dbUid/stbUid/schemaVersion/ctbUid/pSchema are assigned
+// once by mnode when the stream is created and must be reused verbatim on restore: rebinding by
+// name would silently redirect old rows into a replacement table.
+typedef struct SStreamNotifyPersistTarget {
+  SStreamNotifyPersistConfig config;
+  int64_t         dbUid;
+  uint64_t        stbUid;
+  int32_t         schemaVersion;
+  uint64_t        ctbUid;
+  char            ctbName[TSDB_TABLE_NAME_LEN];  // name of ctbUid at assignment time; diagnostics only
+  int32_t         vgId;                          // vgroup that owns ctbUid: the task writes straight to it
+  SSchemaWrapper* pSchema;  // owned; real column/tag colId, bytes and flags
+} SStreamNotifyPersistTarget;
+
+// Validates the config/target pair. Creation (requireIdentity == false) permits zero identities
+// because mnode has not assigned them yet; save/deploy and recovery require the full identity
+// and schema, so a restored stream cannot silently rebind to a same-named replacement table.
+int32_t streamNotifyPersistTargetValidate(const SStreamNotifyPersistTarget* pTarget,
+                                          bool                             requireIdentity);
+// Deep-copies pSrc into pDst. pDst is left as an empty (cleared) target on failure.
+int32_t streamNotifyPersistTargetClone(const SStreamNotifyPersistTarget* pSrc,
+                                       SStreamNotifyPersistTarget*       pDst);
+// Releases the owned members of pTarget and zeroes it. Safe on a NULL or cleared target.
+void streamNotifyPersistTargetClear(SStreamNotifyPersistTarget* pTarget);
+
+
+
+// Deploy-time identity of one task. A taskId or stream name alone cannot address a deploy:
+// only the (streamId, taskId, seriousId, type) tuple identifies one concrete task instance.
+typedef struct SStreamNotifyPersistTaskKey {
+  int64_t streamId;
+  int64_t taskId;
+  int64_t seriousId;
+  int8_t  taskType;  // EStreamTaskType
+} SStreamNotifyPersistTaskKey;
+
+// One notification record of the heartbeat-response deploy extension: which task owns it, the
+// protocol version it was written with, and the fully resolved sink it must write to.
+typedef struct SStreamNotifyPersistDeploy {
+  SStreamNotifyPersistTaskKey key;
+  int16_t                     protocolVersion;
+  SStreamNotifyPersistTarget  target;  // owned
+} SStreamNotifyPersistDeploy;
+
+void tFreeSStreamNotifyPersistDeploy(void* param);
+
+// Encodes the deploy extension as one length-bounded tail frame: magic, version, payload length
+// and a record array. Nothing is written when pDeploys is NULL or empty.
+int32_t tEncodeStreamNotifyPersistFrame(SEncoder* pEncoder, const SArray* pDeploys);
+// Binds every decoded record to exactly one task that declared the requirement. A task that
+// declared the requirement without a record, a duplicate record, a record for an undeclared or
+// unknown task, and a type mismatch all reject the whole deploy list.
+int32_t tBindStreamNotifyPersistDeploys(const SArray* pStreamList, SArray* pDeploys);
+
+typedef struct SCMCreateStreamReq {
   char*   name;         // full name
   int64_t streamId;
   char*   sql;
@@ -491,6 +563,19 @@ typedef struct {
   int32_t notifyEventTypes;
   int32_t addOptions;
   int8_t  notifyHistory;
+
+  // Notification persistence: the user database that receives the notification copies.
+  // notifyDb is the normalized "<acctId>.<db>" full name owned by this request; the object
+  // identity below is filled by mnode (client values are never trusted) and becomes required
+  // when the stream is restored or redeployed.
+  int8_t   notifyPersist;
+  char*    notifyDb;
+  int64_t  notifyDbUid;
+  uint64_t notifyStbSuid;
+  int32_t  notifyStbSver;
+  int32_t  notifyStbColVer;
+  uint64_t notifyCtbUid;
+  int32_t  notifyVgId;  // vgroup that owns notifyCtbUid, resolved by mnode in the create transaction
 
   void*          triggerFilterCols;     // nodelist of SColumnNode
   void*          triggerCols;           // nodelist of SColumnNode
@@ -571,6 +656,9 @@ typedef struct {
   // is SStreamObj.txnId.
   txn_id_t txnId;
 
+  // Virtual trigger columns whose referenced entities drive window input.
+  SArray* triggerSourceColIds;  // SArray<col_id_t>
+
   // batch-meta-txn (stream phase 2): 1 when the INTO target already exists, whatever
   // its type. Needed because outStbExists above is only set for an existing SUPER
   // table - translateStreamOutTable leaves it 0 for an existing NORMAL table - so it
@@ -581,7 +669,20 @@ typedef struct {
   // outside one. Encoded in the outer frame, same reasoning as txnId above.
   int8_t outTblExists;
   char charset[TD_CHARSET_LEN];
+  uint64_t outTableUid;  // Identity of an existing INTO target at compilation.
+  char parseDb[TSDB_DB_NAME_LEN];  // Original default database for unqualified references.
 } SCMCreateStreamReq;
+
+// Builds the deploy-time notification target from the values mnode assigned when the stream was
+// created. The row layout is passed in so the caller stays the single owner of the notify table
+// definition; the wrapper takes a copy, and its version is the schema version rows are encoded
+// with. ctbName is the name mnode gave the assigned child table, kept for diagnostics only: every
+// write addresses the table by uid and vgroup, never by name. A disabled feature builds an empty
+// target, and a feature enabled without its assigned identity is rejected instead of producing a
+// target that can never persist.
+int32_t streamNotifyPersistTargetBuildDeploy(const SCMCreateStreamReq* pCreate, const char* ctbName,
+                                             const SSchema* pCols, int32_t numOfCols,
+                                             SStreamNotifyPersistTarget* pTarget);
 
 typedef enum SStreamMsgType {
   STREAM_MSG_START,
@@ -608,6 +709,56 @@ typedef struct SStreamStartTaskMsg {
 
 int32_t tEncodeSStreamStartTaskMsg(SEncoder* pEncoder, const SStreamStartTaskMsg* pMsg);
 int32_t tDecodeSStreamStartTaskMsg(SDecoder* pDecoder, SStreamStartTaskMsg* pMsg);
+
+enum {
+  STREAM_RELOAD_OBSERVE = 1,
+  STREAM_RELOAD_ARM,
+  STREAM_RELOAD_CLOSED,
+  STREAM_RELOAD_RESTORED,
+  STREAM_RELOAD_DRAIN_CANDIDATE,
+  STREAM_RELOAD_VERIFY_START,
+  STREAM_RELOAD_THAW,
+  STREAM_RELOAD_VERIFY_STOP,
+  STREAM_RELOAD_PREPARE_TRIGGER,
+  STREAM_RELOAD_VALIDATE_CHECKPOINT,
+  STREAM_RELOAD_VERIFY_RECOVERY,
+  STREAM_RELOAD_VERIFY_CANDIDATE_STOP,
+};
+
+typedef enum {
+  STREAM_RELOAD_WAIT_UNKNOWN,
+  STREAM_RELOAD_WAIT_TASK,
+  STREAM_RELOAD_WAIT_CHECKPOINT,
+  STREAM_RELOAD_WAIT_VERSION,
+  STREAM_RELOAD_WAIT_RECOVERY,
+  STREAM_RELOAD_WAIT_FROZEN,
+  STREAM_RELOAD_WAIT_ACTIVE_WORK,
+  STREAM_RELOAD_WAIT_INSTANCE,
+  STREAM_RELOAD_WAIT_TASK_STATUS,
+  STREAM_RELOAD_WAIT_TASK_FAILED,
+  STREAM_RELOAD_WAIT_CHECKPOINT_FAILED,
+  STREAM_RELOAD_WAIT_RECOVERY_WAL,
+  STREAM_RELOAD_WAIT_RECOVERY_WINDOW,
+  STREAM_RELOAD_WAIT_WAL_REPLY,
+  STREAM_RELOAD_WAIT_EXT_REPLY,
+  STREAM_RELOAD_WAIT_GROUP_REPLY,
+  STREAM_RELOAD_WAIT_MGMT_REPLY,
+  STREAM_RELOAD_WAIT_CHECKPOINT_DRAIN,
+  STREAM_RELOAD_WAIT_TIME_ALIGN_SEED,
+} EStreamReloadWaitReason;
+
+typedef struct {
+  int64_t streamId;
+  int64_t taskId;
+  int64_t seriousId;
+  int64_t operation;
+  int32_t transaction;
+  int32_t version;
+  int8_t  mode;
+} SStreamReloadProbe;
+
+int32_t tSerializeStreamReloadProbe(void* buf, int32_t len, const SStreamReloadProbe* probe);
+int32_t tDeserializeStreamReloadProbe(const void* buf, int32_t len, SStreamReloadProbe* probe);
 
 typedef struct SStreamUndeployTaskMsg {
   SStreamMsg header;
@@ -979,6 +1130,13 @@ typedef struct SStreamTask {
   taskUndeplyCallback    undeployCb;
   
   int8_t          deployed;      // concurrent undeloy
+
+  // Fixed-target persistence for this task's notifications, NULL until the task's lifecycle opens
+  // it and again once it closes. Owned by the task, never by the notification call sites.
+  struct SStreamNotifyPersistContext* persistNotify;
+  // The sink persistNotify was opened with, NULL together with it. A task owns the pair for exactly
+  // as long as it is deployed.
+  void* notifySubmit;
   char charset[TD_CHARSET_LEN];  // Creator connection; transported in the heartbeat tail frame.
   void *charsetCxt;  // Runtime-only converter owned by the process converter cache.
 } SStreamTask;
@@ -1022,6 +1180,7 @@ typedef struct SStreamRecalcReq {
   int64_t recalcId;
   TSKEY   start;
   TSKEY   end;
+  bool    notifyHistory;
 } SStreamRecalcReq;
 
 typedef struct SSTriggerRecalcProgress {
@@ -1046,7 +1205,14 @@ typedef SStreamTask SStmTaskStatusMsg;
 #define STREAM_HB_OBSERVABILITY_VERSION_V1 1
 #define STREAM_HB_READER_DEPLOY_EPOCH_MAGIC UINT32_C(0x52444550)  // RDEP
 #define STREAM_HB_READER_RUNTIME_MAGIC      UINT32_C(0x5252554E)  // RRUN
+#define STREAM_HB_TRIGGER_SOURCE_COLS_MAGIC UINT32_C(0x5453434c)  // TSCL
 #define STREAM_HB_SCHEMA_ACK_MAGIC         UINT32_C(0x5341434B)  // SACK
+#define STREAM_HB_NOTIFY_PERSIST_MAGIC     UINT32_C(0x4E504453)  // NPDS
+#define STREAM_NOTIFY_PERSIST_VERSION      2
+#define STREAM_HB_RECALC_PROGRESS_MAGIC    UINT32_C(0x52435047)
+#define STREAM_HB_RECALC_FINISH_TIME_MAGIC UINT32_C(0x52434654)
+#define STREAM_RECALC_PROGRESS_SCALE       10
+#define STREAM_RECALC_PROGRESS_FULL        (100 * STREAM_RECALC_PROGRESS_SCALE)
 
 typedef enum EStreamTaskMetric {
   STREAM_METRIC_PHYSICAL_INPUT = 1ULL << 0,
@@ -1104,6 +1270,8 @@ typedef struct SStreamRecalcSnapshot {
   TSKEY               end;
   int32_t             progressPct;
   EStreamRecalcStatus status;
+  int32_t             progressTenths;
+  int64_t             finishTimeMs;
 } SStreamRecalcSnapshot;
 
 typedef struct SStreamTaskMetricsEntry {
@@ -1135,6 +1303,7 @@ typedef struct SStreamHbMsg {
   SArray* pTaskMetrics;  // SArray<SStreamTaskMetricsEntry>
   int64_t readerDeployEpoch;  // Nonzero when the target can discard a retired remote Reader deployment.
   SStreamReaderRuntime readerRuntime;
+  bool    supportsTriggerSourceCols;
 } SStreamHbMsg;
 
 int32_t tEncodeStreamHbMsg(SEncoder* pEncoder, const SStreamHbMsg* pReq);
@@ -1240,9 +1409,12 @@ typedef struct {
   SArray* runnerList;  // SArray<SStreamRunnerTarget>
 
   int32_t leaderSnodeId;
+  int32_t reloadCheckpointVersion;  // Positive only when this trigger must recover a reloaded stream.
   char*   streamName;
   int8_t  nodelayCreateSubtable;  // 1 = create sub-tables at stream create time; 0 = create on the fly during trigger
   SStreamTimeConfig timeConfig;
+  SArray* pCalcReadVgIds;
+  SArray* triggerSourceColIds;  // SArray<col_id_t>
 } SStreamTriggerDeployMsg;
 
 typedef struct SStreamRunnerDeployMsg {
@@ -1287,6 +1459,9 @@ typedef struct {
   SStreamTask          task;
   SStreamDeployTaskMsg msg;
   int64_t              colocatedReaderRuntime;  // Receiver-local snode role for a co-delivered legacy install.
+  // Notification sink bound from the heartbeat-response deploy extension. Owned; NULL for every
+  // task that did not declare the requirement, so the base task layout and encoding are unchanged.
+  struct SStreamNotifyPersistTarget* pNotifyTarget;
 } SStmTaskDeploy;
 
 typedef struct {
@@ -1301,6 +1476,8 @@ typedef struct {
 void tFreeSStmStreamDeploy(void* param);
 void tDeepFreeSStmStreamDeploy(void* param);
 void tFreeSStmTaskDeploy(void* param);
+int32_t tEncodeSStmTaskDeploy(SEncoder* encoder, const SStmTaskDeploy* task);
+int32_t tDecodeSStmTaskDeploy(SDecoder* decoder, SStmTaskDeploy* task);
 
 typedef struct {
   SArray* streamList;  // SArray<SStmStreamDeploy>
@@ -1447,6 +1624,10 @@ int32_t tStartEncodeStreamTailFrame(SEncoder* pEncoder, uint32_t magic, uint16_t
 void    tEndEncodeStreamTailFrame(SEncoder* pEncoder);
 int32_t tDecodeNextStreamTailFrame(SDecoder* pParent, SStreamTailFrameDecoder* pFrame);
 int32_t tFinishDecodeStreamTailFrame(SStreamTailFrameDecoder* pFrame, bool requirePayloadEnd);
+// Decodes the payload of an already-read deploy extension tail frame into *ppDeploys. The caller
+// has verified the frame magic/version/flags and finishes the frame (requirePayloadEnd=true) on
+// success, or releases it on failure. An over-long payload or a malformed record rejects the frame.
+int32_t tDecodeStreamNotifyPersistFrame(SStreamTailFrameDecoder* pFrame, SArray** ppDeploys);
 
 int32_t tStartEncodeStreamDefinition(SEncoder* encoder, const SCMCreateStreamReq* req);
 int32_t tStartDecodeStreamDefinition(SDecoder* decoder, bool* aligned);
@@ -1501,6 +1682,8 @@ typedef enum ESTriggerPullType {
 
 #define STREAM_TRIGGER_REALTIME_SESSIONID 1
 #define STREAM_TRIGGER_HISTORY_SESSIONID  2
+#define STREAM_TRIGGER_FIRST_RECALC_SESSIONID 3
+#define STREAM_TRIGGER_RECALC_SESSIONS 4
 
 typedef struct SSTriggerPullRequest {
   ESTriggerPullType type;
@@ -1585,7 +1768,13 @@ typedef struct SSTriggerFirstTsRequest {
   int64_t              startTime;
   int64_t              ver;
   uint64_t             roundId;
+  SArray*              uids;
+  bool                 withRecalcBounds;
+  STimeWindow          recalcBounds;
+  SArray*              recalcEnds;
 } SSTriggerFirstTsRequest;
+
+#define STREAM_RECALC_MAX_BOUNDARY_ENDS 256
 
 typedef struct SSTriggerTsdbMetaRequest {
   SSTriggerPullRequest base;
@@ -1597,7 +1786,13 @@ typedef struct SSTriggerTsdbMetaRequest {
   uint64_t             roundId;
   uint64_t             requestId;  // reused when retrying this metadata page
   SArray*              uids;
+  bool                 withWindowPresence;
+  bool                 batchPresencePages;
 } SSTriggerTsdbMetaRequest;
+
+#define STREAM_HISTORY_PRESENCE_PAGE_ROWS 64
+#define STREAM_HISTORY_PRESENCE_BATCH_ROWS 256
+#define STREAM_HISTORY_PRESENCE_TIMES_PER_ROW 4096
 
 typedef struct SSTriggerTsdbTsDataRequest {
   SSTriggerPullRequest base;
@@ -1647,6 +1842,9 @@ typedef struct SSTriggerWalMetaNewRequest {
   bool                 requireAllVersions;
   int64_t              historyVersion;
   SArray*              historyGroups;
+  int64_t              restartReplayCutoffUs;  // WAL ingest-time lower bound, microseconds
+  int64_t              restartReplayEndVer;    // checkpoint savedVer exclusive recovery bound
+  bool                 restartReplayLookup;    // resolve the start version from restartReplayCutoffUs
 } SSTriggerWalMetaNewRequest;
 
 typedef enum {
@@ -1669,6 +1867,14 @@ typedef enum {
 int32_t tStreamWalNullMaskSlot(const SSDataBlock* block);
 int32_t tStreamWalPhysicalTsSlot(const SSDataBlock* block);
 
+// An archive-only poll can look ahead across at most 16 complete 4 MiB pages.
+// The first cursor remains in the legacy empty response. Later cursors are optional.
+#define STREAM_WAL_ARCHIVE_MAX_PAGES 16
+typedef struct {
+  int32_t count;
+  int64_t cursors[STREAM_WAL_ARCHIVE_MAX_PAGES][2];  // next WAL version, ingest time in us
+} SStreamWalArchivePages;
+
 typedef struct SSTriggerWalNewRsp {
   SSHashObj*           indexHash;
   void*                dataBlock;
@@ -1679,6 +1885,9 @@ typedef struct SSTriggerWalNewRsp {
   int64_t              ver;
   int64_t              verTime;  // us
   int64_t              checkedHistoryVersion;
+  bool                 walScanIncomplete;  // archive skip budget exhausted; reader has not caught up
+  bool                 restartReplayResolved;
+  int64_t              replayStartVer;     // resolved restart replay boundary; 0 when unchanged or absent
 
   // The following fields are not serialized and only used by the reader task
   SSHashObj*           uidHash;
@@ -1687,6 +1896,7 @@ typedef struct SSTriggerWalNewRsp {
   bool                 isCalc;
   bool                 checkAlter;
   bool                 needReturn;
+  SStreamWalArchivePages* archivePages;  // local storage for the optional empty-page suffix
 } SSTriggerWalNewRsp;
 
 typedef struct SSTriggerWalDataNewRequest {
@@ -1705,6 +1915,9 @@ typedef struct SSTriggerWalMetaDataNewRequest {
   bool                 requireAllVersions;
   int64_t              historyVersion;
   SArray*              historyGroups;
+  int64_t              restartReplayCutoffUs;  // WAL ingest-time lower bound, microseconds
+  int64_t              restartReplayEndVer;    // exclusive recovery bound, 0 when absent
+  bool                 restartReplayLookup;    // resolve the start version from restartReplayCutoffUs
 } SSTriggerWalMetaDataNewRequest;
 
 typedef struct SSTriggerGroupColValueRequest {
@@ -2002,6 +2215,7 @@ typedef struct SSTriggerCalcParam {
   char*   eventConditionPath;   // _event_condition_path
   char*   extraNotifyContent;   // NULL if not available
   char*   resultNotifyContent;  // does not serialize
+  uint64_t notifyResultRows;
   SArray* pExternalWindowData;
 
   // Keep the legacy plain prefix unchanged; these values use a separate wire frame.
@@ -2084,6 +2298,8 @@ typedef struct SSTriggerCalcRequest {
 
   // The following fields are not serialized
   int32_t assembledParamCount;  // only used by the trigger task
+  int32_t historySourceReadUnits;
+  int32_t calcBatchLimit;       // TIME_ALIGN batch cap frozen when the Trigger acquires the request
 
   // The following fields are only used by the runner task
   bool    brandNew;   // no serialize
@@ -2102,6 +2318,12 @@ typedef struct SSTriggerCalcRequest {
   uint64_t progressStepId;        // no serialize
   uint64_t progressRequestToken;  // no serialize
   SStreamManualRecalcAttemptId manualAttempt;         // no serialize
+  int64_t firstCalcDispatchMonoUs;  // no serialize; first attempt of this admission round
+  int64_t lastCalcDispatchMonoUs;   // no serialize; excludes the final Runner execution interval
+  uint32_t calcAdmissionRejects;    // no serialize; INPUTQ_FULL responses for this round
+  int64_t timeAlignStartMonoUs;     // no serialize; set after the SNode writer slot is acquired
+  uint32_t calcAdmissionReportedRejects;  // no serialize; reject count already present in prior samples
+  int64_t countWindowSize;          // Trigger definition; serialized only when batch execution is enabled
 } SSTriggerCalcRequest;
 
 int32_t tSerializeSTriggerCalcRequest(void* buf, int32_t bufLen, const SSTriggerCalcRequest* pReq);
@@ -2146,6 +2368,8 @@ typedef enum ESTriggerCtrlType {
   STRIGGER_CTRL_READER_INFO = 6,
   STRIGGER_CTRL_READER_BOUND = 7,
   STRIGGER_CTRL_HISTORY_PULL_RETRY = 8,
+  STRIGGER_CTRL_HISTORY_WAKE = 9,
+  STRIGGER_CTRL_HISTORY_ALIGN_FALLBACK = 10,
 } ESTriggerCtrlType;
 
 typedef enum {
@@ -2284,6 +2508,11 @@ typedef struct STsInfo {
   int64_t  ts;
 } STsInfo;
 
+typedef struct SStreamRecalcTail {
+  STsInfo point;
+  TSKEY   end;
+} SStreamRecalcTail;
+
 typedef struct VTableInfo {
   int64_t        gId;      // group id
   int64_t        uid;      // table uid
@@ -2304,10 +2533,14 @@ typedef struct SStreamTsResponse {
   int64_t ver;
   SArray* tsInfo;  // SArray<STsInfo>
   uint64_t sourceId;  // Reader incarnation for TIME_ALIGN BOUND replies
+  bool withRecalcBounds;
+  SArray* recalcFirst;  // SArray<STsInfo>
+  SArray* recalcLast;   // SArray<SStreamRecalcTail>
 } SStreamTsResponse;
 
 int32_t tSerializeSStreamTsResponse(void* buf, int32_t bufLen, const SStreamTsResponse* pRsp);
 int32_t tDeserializeSStreamTsResponse(void* buf, int32_t bufLen, void *pBlock);
+int32_t tDeserializeStreamFirstTsResponse(void* buf, int32_t bufLen, void* block, SStreamTsResponse* bounds);
 int32_t tDeserializeTimeAlignBoundRsp(void* buf, int32_t bufLen, void* block, uint64_t* sourceId);
 
 typedef struct SStreamWalDataSlice {
@@ -2325,6 +2558,8 @@ typedef struct SStreamWalDataResponse {
 
 int32_t tSerializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWalNewRsp* metaBlock);
 int32_t tDeserializeSStreamWalDataResponse(void* buf, int32_t bufLen, SSTriggerWalNewRsp* pRsp, SArray* pSlices);
+int32_t tDecodeSStreamWalDataRestartReplay(const void* buf, int32_t bufLen, bool* pResolved,
+                                           int64_t* pReplayStartVer);
 
 typedef struct SStreamGroupValue {
   SValue        data;
@@ -2378,6 +2613,29 @@ typedef enum EWindowType {
   WINDOW_TYPE_EXTERNAL,
   WINDOW_TYPE_PERIOD
 } EWindowType;
+
+// Common checkpoint prefix versions read by both mnode admission and Trigger recovery.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_LAST_SCAN_VERSION    2
+// v3 stores EXT progress by reader task ID. v4 adds registry identity and generation.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_PROGRESS_VERSION 3
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_REGISTRY_VERSION 4
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_VERSION  5
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_UID_MAPPING_VERSION 6
+// v7 persists the LAST_TS_EXT bootstrap identities (uid -> reader gid). They are not derivable
+// after a restart: boundDetermined is restored as true when any EXT progress was persisted, which
+// permanently suppresses STRIGGER_PULL_LAST_TS_EXT, and the META map only holds uids that produced
+// new rows. Without them an external virtual-table calc loses every remote uid that has no fresh
+// row after the restart.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BOOTSTRAP_UID_VERSION 7
+// v15 stores the registry identity that owns every EXT binding record. A virtual table can be
+// referenced through more than one external registry entry (its columns may come from different
+// sources), and a zero-binding target's synthetic TRIGGER binding carries no column identity of
+// its own, so (virtualUid, virtualGid, kind) could only be resolved to the FIRST reference that
+// lists the virtual table: the recovered cutoff then landed on the wrong reader.
+#define STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_REGISTRY_VERSION 15
+#define STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION 19
+#define STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION   20
+#define STREAM_TRIGGER_CHECKPOINT_FORMAT_VERSION           STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION
 
 typedef struct {
   char name[TSDB_STREAM_FNAME_LEN];

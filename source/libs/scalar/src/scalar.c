@@ -35,8 +35,8 @@ threadlocal SScalarExtraInfo gTaskScalarExtra = {0};
 int32_t scalarGetOperatorParamNum(EOperatorType type) {
   if (OP_TYPE_IS_NULL == type || OP_TYPE_IS_NOT_NULL == type || OP_TYPE_IS_TRUE == type ||
       OP_TYPE_IS_NOT_TRUE == type || OP_TYPE_IS_FALSE == type || OP_TYPE_IS_NOT_FALSE == type ||
-      OP_TYPE_IS_UNKNOWN == type || OP_TYPE_IS_NOT_UNKNOWN == type || OP_TYPE_MINUS == type || OP_TYPE_EXISTS == type ||
-      OP_TYPE_NOT_EXISTS == type) {
+      OP_TYPE_IS_UNKNOWN == type || OP_TYPE_IS_NOT_UNKNOWN == type || OP_TYPE_MINUS == type ||
+      OP_TYPE_BIT_NOT == type || OP_TYPE_EXISTS == type || OP_TYPE_NOT_EXISTS == type) {
     return 1;
   }
 
@@ -44,6 +44,7 @@ int32_t scalarGetOperatorParamNum(EOperatorType type) {
 }
 
 int32_t sclConvertToTsValueNode(int8_t precision, SValueNode *valueNode) {
+  valueNode->node.resType.precision = precision;
   if (valueNode->isNull || valueNode->datum.p == NULL) {
     // NULL value node: update the result type to TIMESTAMP for type consistency
     // with non-null behavior, but skip datum conversion to avoid dereferencing
@@ -65,6 +66,7 @@ int32_t sclConvertToTsValueNode(int8_t precision, SValueNode *valueNode) {
 
   valueNode->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
   valueNode->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes;
+  valueNode->node.resType.precision = precision;
 
   return TSDB_CODE_SUCCESS;
 }
@@ -187,6 +189,83 @@ int32_t sclExtendResRows(SScalarParam *pDst, SScalarParam *pSrc, SArray *pBlockL
   return sclExtendResRowsRange(pDst, -1, -1, pSrc, pBlockList);
 }
 
+// Separate instantiations keep both the value width and the validity check constant in the dense loop.
+#define REDUCE_REMOTE_BOUNDS(ValueType, skipInvalid)                                        \
+  do {                                                                                      \
+    ValueType minVal, maxVal;                                                               \
+    memcpy(&minVal, initialMin, sizeof(minVal));                                             \
+    memcpy(&maxVal, initialMax, sizeof(maxVal));                                             \
+    for (uint32_t i = first; i < rows; ++i) {                                                \
+      if ((skipInvalid) && ((overflow && overflow[i]) || colDataIsNull(pRes, rows, i, NULL))) continue; \
+      ValueType value;                                                                      \
+      memcpy(&value, pRes->pData + (size_t)i * sizeof(value), sizeof(value));                 \
+      if (value < minVal) minVal = value;                                                   \
+      if (value > maxVal) maxVal = value;                                                   \
+    }                                                                                       \
+    memcpy(bounds->min, &minVal, sizeof(minVal));                                            \
+    memcpy(bounds->max, &maxVal, sizeof(maxVal));                                            \
+  } while (0)
+
+#define SCAN_REMOTE_BOUNDS(ValueType)       \
+  if (dense) {                              \
+    REDUCE_REMOTE_BOUNDS(ValueType, false); \
+  } else {                                  \
+    REDUCE_REMOTE_BOUNDS(ValueType, true);  \
+  }                                         \
+  break
+
+static void updateRemoteListBounds(SRemoteListBounds* bounds, const SColumnInfoData* pRes, uint32_t type,
+                                   uint32_t rows, const int8_t* overflow) {
+  bool dense = !overflow && !pRes->hasNull;
+  uint32_t first = 0;
+  if (!dense) {
+    while (first < rows && ((overflow && overflow[first]) || colDataIsNull(pRes, rows, first, NULL))) ++first;
+  }
+  if (first == rows) return;
+
+  const void* initialMin = bounds->min;
+  const void* initialMax = bounds->max;
+  if (bounds->type == TSDB_DATA_TYPE_NULL) {
+    initialMin = initialMax = colDataGetNumData(pRes, first);
+    ++first;
+  }
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:   SCAN_REMOTE_BOUNDS(int8_t);
+    case TSDB_DATA_TYPE_SMALLINT:  SCAN_REMOTE_BOUNDS(int16_t);
+    case TSDB_DATA_TYPE_INT:       SCAN_REMOTE_BOUNDS(int32_t);
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_TIMESTAMP:
+    case TSDB_DATA_TYPE_DECIMAL64: SCAN_REMOTE_BOUNDS(int64_t);
+    case TSDB_DATA_TYPE_UTINYINT:  SCAN_REMOTE_BOUNDS(uint8_t);
+    case TSDB_DATA_TYPE_USMALLINT: SCAN_REMOTE_BOUNDS(uint16_t);
+    case TSDB_DATA_TYPE_UINT:      SCAN_REMOTE_BOUNDS(uint32_t);
+    case TSDB_DATA_TYPE_UBIGINT:   SCAN_REMOTE_BOUNDS(uint64_t);
+#if defined(__SIZEOF_INT128__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // Decimal128 stores the low word first. Column storage need not be aligned for __int128.
+    case TSDB_DATA_TYPE_DECIMAL:   SCAN_REMOTE_BOUNDS(__int128);
+#endif
+    default: {
+      __compar_fn_t compare = getKeyComparFunc(type, TSDB_ORDER_ASC);
+      if (!compare) return;
+      const void* minVal = initialMin;
+      const void* maxVal = initialMax;
+      for (uint32_t i = first; i < rows; ++i) {
+        if ((overflow && overflow[i]) || colDataIsNull(pRes, rows, i, NULL)) continue;
+        const void* value = colDataGetNumData(pRes, i);
+        if (compare(value, minVal) < 0) minVal = value;
+        if (compare(value, maxVal) > 0) maxVal = value;
+      }
+      if (minVal != bounds->min) memcpy(bounds->min, minVal, tDataTypes[type].bytes);
+      if (maxVal != bounds->max) memcpy(bounds->max, maxVal, tDataTypes[type].bytes);
+      break;
+    }
+  }
+  bounds->type = type;
+}
+
+#undef SCAN_REMOTE_BOUNDS
+#undef REDUCE_REMOTE_BOUNDS
+
 // processType = 0 means all type. 1 means number, 2 means var, 3 means float, 4 means var&integer
 static int32_t scalarGenerateSetFromCol(void **data, SColumnInfoData *pCol, uint32_t type, STypeMod typeMod,
                                         int8_t processType, uint32_t rows, bool* hasNull, bool* hasNotNull,
@@ -248,7 +327,6 @@ static int32_t scalarGenerateSetFromCol(void **data, SColumnInfoData *pCol, uint
     pRes = out.columnData;
   }
 
-  __compar_fn_t compare = bounds ? getKeyComparFunc(type, TSDB_ORDER_ASC) : NULL;
   for (uint32_t i = 0; i < rows; ++i) {
     if (overflow && overflow[i]) {
       *droppedKey = true;
@@ -275,18 +353,8 @@ static int32_t scalarGenerateSetFromCol(void **data, SColumnInfoData *pCol, uint
 
     *hasNotNull = true;
     SCL_ERR_JRET(taosHashPut(pObj, buf, (size_t)len, NULL, 0));
-    if (compare) {
-      if (bounds->type == TSDB_DATA_TYPE_NULL) {
-        memcpy(bounds->min, buf, len);
-        memcpy(bounds->max, buf, len);
-        bounds->type = type;
-      } else if (compare(buf, bounds->min) < 0) {
-        memcpy(bounds->min, buf, len);
-      } else if (compare(buf, bounds->max) > 0) {
-        memcpy(bounds->max, buf, len);
-      }
-    }
   }
+  if (bounds && *hasNotNull) updateRemoteListBounds(bounds, pRes, type, rows, overflow);
 
   *data = pObj;
   pObj = NULL;
@@ -557,6 +625,10 @@ void sclFreeParamList(SScalarParam *param, int32_t paramNum) {
 }
 
 void sclDowngradeValueType(SValueNode *valueNode) {
+  if ((valueNode->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT)) &&
+      valueNode->node.resType.type == TSDB_DATA_TYPE_UBIGINT) {
+    return;
+  }
   switch (valueNode->node.resType.type) {
     case TSDB_DATA_TYPE_BIGINT: {
       int8_t i8 = valueNode->datum.i;
@@ -818,6 +890,46 @@ int32_t sclInitParam(SNode *node, SScalarParam *param, SScalarCtx *ctx, int32_t 
       }
       STypeMod typeMod = 0;
       SNode   *nodeItem = NULL;
+      if (ctx->type.binaryLiteralCompare) {
+        param->hashParam.pHashFilter = taosHashInit(256, MurmurHash3_32, true, false);
+        if (param->hashParam.pHashFilter == NULL) SCL_ERR_RET(terrno);
+        param->colAlloced = true;
+        param->hashParam.hasNull = nodeList->node.hasNull;
+        FOREACH(nodeItem, nodeList->pNodeList) {
+          SValueNode *valueNode = (SValueNode *)nodeItem;
+          if (valueNode->isNull || valueNode->node.resType.type == TSDB_DATA_TYPE_NULL) {
+            param->hashParam.hasNull = true;
+            continue;
+          }
+          char *key = NULL;
+          int32_t len = 0;
+          int32_t valueType = valueNode->node.resType.type;
+          const void *value = nodesGetValueFromNode(valueNode);
+          SScalarParam converted = {0};
+          if (type == TSDB_DATA_TYPE_NCHAR && valueType == TSDB_DATA_TYPE_VARCHAR) {
+            SDataType target = {.type = TSDB_DATA_TYPE_NCHAR,
+                                .bytes = valueNode->node.resType.bytes * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE};
+            SCL_ERR_RET(sclCreateColumnInfoData(&target, 1, &converted));
+            int8_t overflow = 0;
+            int32_t code = sclConvertValueToSclParam(valueNode, &converted, &overflow);
+            if (code != TSDB_CODE_SUCCESS || overflow) {
+              sclFreeParam(&converted);
+              SCL_ERR_RET(code != TSDB_CODE_SUCCESS ? code : TSDB_CODE_SCALAR_CONVERT_ERROR);
+            }
+            value = colDataGetData(converted.columnData, 0);
+            valueType = TSDB_DATA_TYPE_NCHAR;
+          }
+          int32_t code = sclBinaryCompareKey(value, valueType, &key, &len);
+          sclFreeParam(&converted);
+          if (code != TSDB_CODE_SUCCESS) SCL_ERR_RET(code);
+          code = taosHashPut(param->hashParam.pHashFilter, key, len, NULL, 0);
+          taosMemoryFree(key);
+          if (code != TSDB_CODE_SUCCESS) SCL_ERR_RET(code);
+        }
+        SCL_ERR_RET(taosHashPut(ctx->pRes, &node, POINTER_BYTES, param, sizeof(*param)));
+        param->colAlloced = false;
+        break;
+      }
       if (ctx->type.timestampKey && type == TSDB_DATA_TYPE_TIMESTAMP) {
         param->hashParam.pHashFilter = taosHashInit(256, MurmurHash3_32, true, false);
         if (NULL == param->hashParam.pHashFilter) return terrno;
@@ -1079,24 +1191,6 @@ int32_t sclInitParam(SNode *node, SScalarParam *param, SScalarCtx *ctx, int32_t 
       // Stamp generation so this hash is reused within the same runner invocation
       pRemote->streamGen = ctx->streamGen;
 
-      // Fix: when the hash was pre-built during SQL generation (via remoteNodeCopy) with a
-      // narrower integer key type than the actual runtime left-column type, rebuild it.
-      // E.g., subquery returns INT(4) but InfluxDB column is BIGINT(5) at runtime.
-      if (ctx->type.selfType != TSDB_DATA_TYPE_NULL && pRemote->pHashFilter != NULL &&
-          !pRemote->hashAllocated && ctx->type.selfType != pRemote->filterValueType &&
-          IS_INTEGER_TYPE(ctx->type.selfType) && IS_INTEGER_TYPE(pRemote->filterValueType)) {
-        int32_t convertType = vectorGetConvertType(ctx->type.selfType, pRemote->filterValueType);
-        if (convertType > 0 && convertType != pRemote->filterValueType) {
-          SHashObj *pNewHash =
-              sclRebuildIntHashToWiderType(pRemote->pHashFilter, pRemote->filterValueType, convertType);
-          if (pNewHash != NULL) {
-            pRemote->pHashFilter    = pNewHash;
-            pRemote->filterValueType = convertType;
-            pRemote->bounds.type = TSDB_DATA_TYPE_NULL;
-            pRemote->hashAllocated  = true;
-          }
-        }
-      }
 
       param->hashParam.hasHashParam = true;
       param->hashParam.hasValue = pRemote->hasValue;
@@ -1413,8 +1507,15 @@ int32_t scalarAssignPlaceHolderRes(SColumnInfoData* pResColData, int64_t offset,
       for (int32_t i = 0; i < taosArrayGetSize(pInfo->pStreamPartColVals); ++i) {
         SStreamGroupValue *pValue = taosArrayGet(pInfo->pStreamPartColVals, i);
         if (pValue != NULL && pValue->isTbname) {
-          *(VarDataLenT *)(buf) = pValue->data.nData;
-          (void)memcpy(((char *)(buf) + sizeof(VarDataLenT)), pValue->data.pData, pValue->data.nData);
+          if (pValue->data.nData > TSDB_TABLE_FNAME_LEN ||
+              (pValue->data.nData > 0 && pValue->data.pData == NULL)) {
+            sclError("invalid placeholder tbname data length: %u", pValue->data.nData);
+            return TSDB_CODE_INVALID_MSG;
+          }
+          *(VarDataLenT *)(buf) = (VarDataLenT)pValue->data.nData;
+          if (pValue->data.nData > 0) {
+            (void)memcpy(((char *)(buf) + sizeof(VarDataLenT)), pValue->data.pData, pValue->data.nData);
+          }
           break;
         }
       }
@@ -1628,6 +1729,7 @@ int32_t sclSetOperatorValueType(SOperatorNode *node, SScalarCtx *ctx) {
   ctx->type.timestampKey = (node->opType == OP_TYPE_IN || node->opType == OP_TYPE_NOT_IN) &&
                            0 != (node->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE);
   ctx->type.opResType = node->node.resType.type;
+  ctx->type.binaryLiteralCompare = 0 != (node->flag & OPERATOR_FLAG_BINARY_LITERAL_COMPARE);
   SCL_ERR_RET(sclGetNodeType(node->pLeft, ctx, &(ctx->type.selfType), &ctx->type.selfTypeMod));
   SCL_ERR_RET(sclGetNodeType(node->pRight, ctx, &(ctx->type.peerType), &ctx->type.peerTypeMod));
   SCL_RET(TSDB_CODE_SUCCESS);
@@ -1724,13 +1826,17 @@ static int32_t sclCompareCaseWhen(SNode *caseNode, SScalarParam *caseParam,
   SScalarParam *right = whenParam;
   int32_t       code = TSDB_CODE_SUCCESS;
 
-  if (caseNode != NULL && nodeType(caseNode) == QUERY_NODE_VALUE &&
+  bool caseLiteral = nodesIsByteBinaryLiteral(caseNode);
+  bool whenLiteral = nodesIsByteBinaryLiteral(whenNode);
+  comp->hashParam.binaryLiteralCompare = caseLiteral || whenLiteral;
+
+  if (!comp->hashParam.binaryLiteralCompare && caseNode != NULL && nodeType(caseNode) == QUERY_NODE_VALUE &&
       ((SValueNode *)caseNode)->node.resType.type ==
           TSDB_DATA_TYPE_VARCHAR &&
       GET_PARAM_TYPE(whenParam) == TSDB_DATA_TYPE_NCHAR) {
     SCL_ERR_JRET(sclConvertVarcharParamToNchar(caseParam, &caseNchar));
     left = &caseNchar;
-  } else if (whenNode != NULL && nodeType(whenNode) == QUERY_NODE_VALUE &&
+  } else if (!comp->hashParam.binaryLiteralCompare && whenNode != NULL && nodeType(whenNode) == QUERY_NODE_VALUE &&
              ((SValueNode *)whenNode)->node.resType.type ==
                  TSDB_DATA_TYPE_VARCHAR &&
              GET_PARAM_TYPE(caseParam) == TSDB_DATA_TYPE_NCHAR) {
@@ -1944,7 +2050,9 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
       pInputTypes[paramIndex] = (int8_t)inputType;
     }
     if (code == TSDB_CODE_SUCCESS) {
-      code = fmValidateFuncInputTypes(node->funcId, pInputTypes, paramNum);
+      int32_t typeCount = paramNum;
+      if (fmIsSampleM4(node) && node->hasPk) --typeCount;
+      code = fmValidateFuncInputTypes(node->funcId, pInputTypes, typeCount);
     }
     taosMemoryFree(pInputTypes);
     if (code != TSDB_CODE_SUCCESS) {
@@ -1999,6 +2107,24 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
       goto _return;
     }
 
+    if (ctx->hasWinInfo &&
+        (node->funcType == FUNCTION_TYPE_WSTART || node->funcType == FUNCTION_TYPE_WEND ||
+         node->funcType == FUNCTION_TYPE_WDURATION)) {
+      int64_t winValue = 0;
+      if (node->funcType == FUNCTION_TYPE_WSTART) {
+        winValue = ctx->winStartTs;
+      } else if (node->funcType == FUNCTION_TYPE_WEND) {
+        winValue = ctx->winEndTs;
+      } else {
+        winValue = ctx->winEndTs - ctx->winStartTs;
+      }
+      for (int32_t i = 0; i < rowNum; ++i) {
+        colDataSetInt64(output->columnData, i, &winValue);
+      }
+      output->numOfRows = rowNum;
+      goto _return;
+    }
+
     if (ctx->stream.pStreamRuntimeFuncInfo != NULL && isStatementTimeFunction(node->funcType)) {
       int64_t ts = scalarGetStatementTimestamp(node, ctx->stream.pStreamRuntimeFuncInfo->statementTimeNs);
       for (int32_t i = 0; i < rowNum; ++i) {
@@ -2023,6 +2149,59 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
 _return:
 
   sclFreeParamList(params, paramNum);
+  SCL_RET(code);
+}
+
+// Convert a string scalar value to a boolean using MySQL-style numeric parsing.
+// Only VARCHAR/VARBINARY/NCHAR are accepted: JSON/GEOMETRY/BLOB/MEDIUMBLOB are
+// binary structures for which numeric string parsing is meaningless, so callers
+// must keep those types on the GET_TYPED_DATA path.
+//
+// Variable-length payloads are NOT NUL-terminated in storage (colDataSetVal
+// copies exactly varDataLen bytes), so we always copy into a NUL-terminated
+// buffer before calling taosStr2Int64(). This mirrors vectorConvertFromVarData()
+// in sclvector.c, which does the same before invoking varToBool().
+//
+// Parameters:
+//   p          - raw variable-length data pointer (from colDataGetData)
+//   type       - string data type (VARCHAR/VARBINARY/NCHAR)
+//   charsetCxt - charset conversion context for NCHAR decoding
+//   value      - [out] true when the parsed number is non-zero, false otherwise
+static int32_t sclLogicVarToBool(char *p, int8_t type, void *charsetCxt, bool *value) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  char   *buf = NULL;
+
+  // NCHAR is stored as UCS-4 code points and needs conversion to the connection
+  // multibyte charset. taosUcs4ToMbs() caps its output at the input byte length
+  // (osString.c: outLen = ucs4_max_len), so len+1 is sufficient for the NUL
+  // terminator. For VARCHAR/VARBINARY we copy exactly len bytes plus a NUL.
+  int32_t len = varDataLen(p);
+  buf = taosMemoryMalloc((size_t)len + 1);
+  if (NULL == buf) {
+    sclError("sclLogicVarToBool: taosMemoryMalloc failed, len:%d", len);
+    SCL_ERR_RET(terrno);
+  }
+
+  if (TSDB_DATA_TYPE_NCHAR == type) {
+    int32_t mbsLen = taosUcs4ToMbs((TdUcs4 *)varDataVal(p), len, buf, charsetCxt);
+    if (mbsLen < 0) {
+      sclError("sclLogicVarToBool: taosUcs4ToMbs failed, len:%d", len);
+      SCL_ERR_JRET(TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR);
+    }
+    buf[mbsLen] = 0;
+  } else {
+    (void)memcpy(buf, varDataVal(p), len);
+    buf[len] = 0;
+  }
+
+  // MySQL truthiness: any non-zero numeric value is TRUE; non-numeric strings
+  // parse as 0 by taosStr2Int64, so they evaluate to FALSE.
+  int64_t num = taosStr2Int64(buf, NULL, 10);
+  *value = (0 != num);
+  sclDebug("sclLogicVarToBool: type:%d num:%" PRId64 " value:%d", type, num, (int32_t)*value);
+
+_return:
+  taosMemoryFreeClear(buf);
   SCL_RET(code);
 }
 
@@ -2085,9 +2264,17 @@ int32_t sclExecLogic(SLogicConditionNode *node, SScalarCtx *ctx, SScalarParam *o
         continue;
       }
       char   *p = colDataGetData(params[m].columnData, ind);
+      int8_t  dataType = params[m].columnData->info.type;
 
-      GET_TYPED_DATA(value, bool, params[m].columnData->info.type, p,
-                     typeGetTypeModFromColInfo(&params[m].columnData->info));
+      if (IS_STR_DATA_TYPE(dataType)) {
+        // String operands (VARCHAR/VARBINARY/NCHAR) use MySQL-style numeric
+        // truthiness. Binary var types (JSON/GEOMETRY/BLOB) stay on the
+        // length-based GET_TYPED_DATA path: '0'/'abc' -> false, '1'/'2' -> true.
+        SCL_ERR_JRET(sclLogicVarToBool(p, dataType, params[m].charsetCxt, &value));
+      } else {
+        GET_TYPED_DATA(value, bool, dataType, p,
+                       typeGetTypeModFromColInfo(&params[m].columnData->info));
+      }
 
       //sclInfo("logic row:%d param:%d value:%d", i, m, value);
 
@@ -2130,37 +2317,54 @@ _return:
   SCL_RET(code);
 }
 
-static int32_t sclGetFirstTsFromParam(SScalarParam* param, int64_t* ts,
-                                      bool* isNull) {
-  int32_t code = 0, lino = 0;
-  int64_t skey = 0;
-  char* buf = NULL;
-  
-  *isNull = colDataIsNull_s(param->columnData, 0);
-  if (*isNull) return TSDB_CODE_SUCCESS;
+// Reduce a timestamp comparison to an equivalent predicate on integer keys.
+// Test the domain first so neither scaling nor a strict endpoint can overflow.
+int32_t sclNormalizeTimestampBound(int8_t keyPrec, int8_t valuePrec,
+                                   SSclTimestampBound *bound) {
+  int64_t value = bound->value;
+  int32_t minCmp = 0;
+  int32_t maxCmp = 0;
+  SCL_ERR_RET(compareTimestampPrecision(INT64_MIN, keyPrec, value, valuePrec,
+                                        &minCmp));
+  SCL_ERR_RET(compareTimestampPrecision(INT64_MAX, keyPrec, value, valuePrec,
+                                        &maxCmp));
 
-  void* p = colDataGetData(param->columnData, 0);
-  if (IS_VAR_DATA_TYPE(param->columnData->info.type)){
-    buf = taosMemoryCalloc(1, varDataTLen(p));
-    if (buf != NULL){
-      memcpy(buf, varDataVal(p), varDataLen(p));
-      TAOS_CHECK_EXIT(taosParseTime(buf, &skey, strlen(buf), param->columnData->info.precision, param->tz));
-    } 
+  EOperatorType op = bound->op;
+  bool lower = op == OP_TYPE_GREATER_THAN || op == OP_TYPE_GREATER_EQUAL;
+  bool upper = op == OP_TYPE_LOWER_THAN || op == OP_TYPE_LOWER_EQUAL;
+  bool strict = op == OP_TYPE_GREATER_THAN || op == OP_TYPE_LOWER_THAN;
+  bound->kind = SCL_BOUND_VALUE;
+  if (lower) {
+    if (minCmp > 0 || (!strict && minCmp == 0)) bound->kind = SCL_BOUND_FULL;
+    if (maxCmp < 0 || (strict && maxCmp == 0)) bound->kind = SCL_BOUND_EMPTY;
+  } else if (upper) {
+    if (maxCmp < 0 || (!strict && maxCmp == 0)) bound->kind = SCL_BOUND_FULL;
+    if (minCmp > 0 || (strict && minCmp == 0)) bound->kind = SCL_BOUND_EMPTY;
+  } else if (op == OP_TYPE_EQUAL || op == OP_TYPE_NOT_EQUAL) {
+    if (minCmp > 0 || maxCmp < 0) {
+      bound->kind = op == OP_TYPE_EQUAL ? SCL_BOUND_EMPTY : SCL_BOUND_FULL;
+    }
   } else {
-    skey = *(int64_t*)p;
+    return TSDB_CODE_QRY_INVALID_INPUT;
   }
-  
-  *ts = skey;
+  if (bound->kind != SCL_BOUND_VALUE) return TSDB_CODE_SUCCESS;
 
-_exit:
-
-  taosMemoryFree(buf);
-
-  if (code) {
-    sclError("%s failed at line %d, error:%s", __FUNCTION__, lino, tstrerror(code));
+  SCL_ERR_RET(convertTimePrecisionChecked(value, valuePrec, keyPrec,
+                                          &bound->value));
+  // Truncation is toward zero, so compare again before rounding negative ticks.
+  int32_t cmp = 0;
+  SCL_ERR_RET(compareTimestampPrecision(bound->value, keyPrec, value,
+                                        valuePrec, &cmp));
+  if (lower) {
+    if (cmp < 0 || (strict && cmp == 0)) ++bound->value;
+    bound->op = OP_TYPE_GREATER_EQUAL;
+  } else if (upper) {
+    if (cmp > 0 || (strict && cmp == 0)) --bound->value;
+    bound->op = OP_TYPE_LOWER_EQUAL;
+  } else if (cmp != 0) {
+    bound->kind = op == OP_TYPE_EQUAL ? SCL_BOUND_EMPTY : SCL_BOUND_FULL;
   }
-
-  return code;
+  return TSDB_CODE_SUCCESS;
 }
 
 static bool sclIsPrimTimeStampCol(SNode *pNode) {
@@ -2188,111 +2392,28 @@ static bool sclIsStreamRangeReq(SOperatorNode *node) {
   return false;
 }
 
-static int32_t sclGetExprTSValue(SScalarCtx *ctx, SNode *pNode,
-                                 int64_t *tsValue, bool *isNull) {
-  int32_t code = TSDB_CODE_SUCCESS, lino = 0;
-  if (nodeType(pNode) == QUERY_NODE_OPERATOR || nodeType(pNode) == QUERY_NODE_FUNCTION) {
-    SScalarParam *res = (SScalarParam *)taosHashGet(ctx->pRes, (void *)&pNode, POINTER_BYTES);
-    if (res == NULL || res->columnData == NULL) {
-      sclError("no result for node, type:%d, node:%p", nodeType(pNode), pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    if (res->columnData->pData == NULL) {
-      sclError("invalid column data for ts range expr, type:%d, node:%p", res->columnData->info.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    if (res->columnData->info.type == TSDB_DATA_TYPE_TIMESTAMP) {
-      TAOS_CHECK_EXIT(sclGetFirstTsFromParam(res, tsValue, isNull));
-    } else {
-      sclError("invalid type for ts range expr, type:%d, node:%p", res->columnData->info.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-  } else if (nodeType(pNode) == QUERY_NODE_VALUE) {
-    SValueNode *valueNode = (SValueNode *)pNode;
-    *isNull = valueNode->isNull;
-    if (*isNull) return TSDB_CODE_SUCCESS;
-    if (IS_INTEGER_TYPE(valueNode->node.resType.type) || IS_TIMESTAMP_TYPE(valueNode->node.resType.type)) {
-      *tsValue = valueNode->datum.i;
-    } else {
-      sclError("invalid type for ts range expr, type:%d, node:%p", valueNode->node.resType.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-  } else {
-    sclError("invalid node type for ts range expr, type:%d, node:%p", nodeType(pNode), pNode);
-    return TSDB_CODE_QRY_INVALID_INPUT;
+static void sclMergeStreamBound(SStreamTSRangeParas *range,
+                                const SSclTimestampBound *bound, bool lower) {
+  if (bound->kind == SCL_BOUND_EMPTY) {
+    range->isNull = true;
+    return;
+  }
+  if (bound->kind == SCL_BOUND_FULL) {
+    if (!range->opType) range->opType = OP_TYPE_IS_NOT_NULL;
+    return;
   }
 
-_exit:
-
-  if (code) {
-    sclError("%s failed at line %d, error:%s", __FUNCTION__, lino, tstrerror(code));
+  // Keep the operator of the winning bound. At a tie the strict one wins,
+  // including when the first condition equals a sentinel.
+  bool tighter = lower ? bound->value > range->timeValue
+                       : bound->value < range->timeValue;
+  bool strict = bound->op == OP_TYPE_GREATER_THAN ||
+                bound->op == OP_TYPE_LOWER_THAN;
+  bool unset = !range->opType || range->opType == OP_TYPE_IS_NOT_NULL;
+  if (unset || tighter || (strict && bound->value == range->timeValue)) {
+    range->timeValue = bound->value;
+    range->opType = bound->op;
   }
-
-  return code;
-}
-
-static bool sclIsValidStreamRangeOpType(int32_t opType) {
-  return opType == OP_TYPE_GREATER_EQUAL || opType == OP_TYPE_GREATER_THAN || opType == OP_TYPE_LOWER_EQUAL ||
-         opType == OP_TYPE_LOWER_THAN;
-}
-
-static int32_t sclCalcStreamCurrWinTimeRange(SScalarCtx *ctx, SStreamTSRangeParas *streamTsRange,
-                                                SOperatorNode *node, SScalarParam *params) {
-  int32_t code = 0;
-  int64_t timeValue = 0;
-  bool    isNull = false;
-
-  if (sclIsPrimTimeStampCol(node->pRight)) {
-    code = sclGetExprTSValue(ctx, node->pLeft, &timeValue, &isNull);
-  } else if (sclIsPrimTimeStampCol(node->pLeft)) {
-    code = sclGetExprTSValue(ctx, node->pRight, &timeValue, &isNull);
-
-  } else {
-    sclError("invalid stream timerange start expr, opType:%d, nodeType left:%d, nodeType right:%d", node->opType,
-             nodeType(node->pLeft), nodeType(node->pRight));
-    return TSDB_CODE_STREAM_INTERNAL_ERROR;         
-  }
-
-  if (code != TSDB_CODE_SUCCESS) return code;
-  streamTsRange->isNull = streamTsRange->isNull || isNull;
-  if (streamTsRange->isNull) return TSDB_CODE_SUCCESS;
-
-  /*
-   * One bound (start or end) may be constrained by more than one condition, e.g.
-   * "ts >= _twstart and ts > now - 30d" for the start, or
-   * "ts <= _twend and ts < cast(_tlocaltime/1000 + 1h as timestamp)" for the end.
-   * The effective bound is the most restrictive one, and the inclusive/exclusive
-   * semantics MUST come from the condition that owns that bound: the caller turns
-   * opType into the final scan key (skey = value + 1 for '>', ekey = value + 1 for
-   * '<=', then 'ekey--'), so letting the *last evaluated* condition overwrite opType
-   * applies the +/-1 adjustment of an unrelated condition to the value of the binding
-   * one.  For a window trigger whose windows satisfy _twstart == _twend that silently
-   * turns the scan range into an empty interval (skey > ekey) and the stream never
-   * emits any row.
-   * Hence: keep the most restrictive value and take its operator; on a tie prefer the
-   * strict operator, because "ts > M" is stronger than "ts >= M" (same for '<' vs '<=').
-   * Exception: when opType has not been claimed by any condition yet (it starts at the
-   * zero-initialized value and the caller's sentinel bounds are INT64_MIN/INT64_MAX), a
-   * non-strict tie against the sentinel (e.g. "ts >= INT64_MIN") must still take
-   * ownership, otherwise the caller sees an unknown operator and fails with
-   * TSDB_CODE_STREAM_INTERNAL_ERROR.
-   */
-  if (node->opType == OP_TYPE_GREATER_EQUAL || node->opType == OP_TYPE_GREATER_THAN) {
-    bool isStrict = (node->opType == OP_TYPE_GREATER_THAN);
-    bool canTakeOver = isStrict || !sclIsValidStreamRangeOpType(streamTsRange->opType);
-    if (timeValue > streamTsRange->timeValue || (timeValue == streamTsRange->timeValue && canTakeOver)) {
-      streamTsRange->timeValue = timeValue;
-      streamTsRange->opType = node->opType;
-    }
-  } else {
-    bool isStrict = (node->opType == OP_TYPE_LOWER_THAN);
-    bool canTakeOver = isStrict || !sclIsValidStreamRangeOpType(streamTsRange->opType);
-    if (timeValue < streamTsRange->timeValue || (timeValue == streamTsRange->timeValue && canTakeOver)) {
-      streamTsRange->timeValue = timeValue;
-      streamTsRange->opType = node->opType;
-    }
-  }
-  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t sclCheckedTimestampAdd(TSKEY base, int64_t delta, TSKEY *pResult) {
@@ -2303,132 +2424,111 @@ static int32_t sclCheckedTimestampAdd(TSKEY base, int64_t delta, TSKEY *pResult)
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t sclCalcStreamExtWinsTimeRange(SScalarCtx *ctx, SOperatorNode *node) {
-  int32_t code = 0;
-  int64_t timeValue = 0;
-  SNode* pNode = NULL;
-  int64_t* pTsValList = NULL;
-  int32_t tsValRows = 0;
-  int32_t winNum = 0;
+static int32_t sclMergeExtBound(SExtWinTimeWindow *win,
+                                const SSclTimestampBound *bound, bool lower) {
+  enum { LOWER_SET = -1, UPPER_SET = -2, EMPTY_START = -3 };
+  // Anchor a missing start at the actual end. A MAX start would make the
+  // executor skip the whole block, including rows for later windows.
+  if (bound->kind == SCL_BOUND_EMPTY) {
+    if (lower) win->tw.skey = INT64_MIN + 1;
+    win->tw.ekey = win->tw.skey;
+    win->resWinIdx = lower ? EMPTY_START : UPPER_SET;
+    return TSDB_CODE_SUCCESS;
+  }
 
-  if (!ctx->stream.pStreamRuntimeFuncInfo || !ctx->stream.pStreamRuntimeFuncInfo->pStreamPesudoFuncVals) {
-    sclError("invalid stream runtime func info for ext window range calc");
+  // External windows consume [start, end).
+  int64_t key = bound->value;
+  if (bound->kind == SCL_BOUND_FULL) {
+    key = lower ? INT64_MIN : INT64_MAX;
+  } else if (bound->op == OP_TYPE_GREATER_THAN ||
+             bound->op == OP_TYPE_LOWER_EQUAL) {
+    SCL_ERR_RET(sclCheckedTimestampAdd(key, 1, &key));
+  }
+
+  if (win->resWinIdx == EMPTY_START) {
+    if (!lower) {
+      if (bound->kind != SCL_BOUND_FULL) {
+        win->tw.skey = key;
+        win->tw.ekey = key;
+      }
+      win->resWinIdx = UPPER_SET;
+    }
+  } else if (lower) {
+    if (win->resWinIdx == LOWER_SET) key = TMAX(key, win->tw.skey);
+    win->tw.skey = key;
+    win->resWinIdx = LOWER_SET;
+  } else {
+    if (win->resWinIdx == UPPER_SET) key = TMIN(key, win->tw.ekey);
+    win->tw.ekey = key;
+    win->resWinIdx = UPPER_SET;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t sclCalcStreamTimeRange(SScalarCtx *ctx, SOperatorNode *node,
+                                      SScalarParam *params) {
+  bool left = sclIsPrimTimeStampCol(node->pLeft);
+  SExprNode *key = (SExprNode *)(left ? node->pLeft : node->pRight);
+  SNode *expr = left ? node->pRight : node->pLeft;
+  SScalarParam *param = &params[left ? 1 : 0];
+  SColumnInfoData *data = param->columnData;
+  if (!data || !data->pData) return TSDB_CODE_QRY_INVALID_INPUT;
+  bool literal = nodeType(expr) == QUERY_NODE_VALUE;
+  if (!IS_TIMESTAMP_TYPE(data->info.type) &&
+      !(literal && IS_INTEGER_TYPE(data->info.type))) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
 
-  winNum = taosArrayGetSize(ctx->stream.pStreamRuntimeFuncInfo->pStreamPesudoFuncVals);
-  if (winNum <= 0) {
-    sclError("invalid ext window count:%d", winNum);
+  EOperatorType op = left ? node->opType
+                          : (EOperatorType)getAsofJoinReverseOp(node->opType);
+  bool lower = op == OP_TYPE_GREATER_THAN || op == OP_TYPE_GREATER_EQUAL;
+  int8_t keyPrec = key->resType.precision;
+  int8_t exprPrec = IS_TIMESTAMP_TYPE(data->info.type)
+                        ? ((SExprNode *)expr)->resType.precision
+                        : keyPrec;
+  const SStreamRuntimeFuncInfo *rt = ctx->stream.pStreamRuntimeFuncInfo;
+  bool autoStart = op == OP_TYPE_GREATER_THAN &&
+                   (node->flag & OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE);
+  if ((ctx->stream.pWins || autoStart) &&
+      (!rt || !rt->pStreamPesudoFuncVals)) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
-
-  if (sclIsPrimTimeStampCol(node->pRight)) {
-    pNode = node->pLeft;
-  } else if (sclIsPrimTimeStampCol(node->pLeft)) {
-    pNode = node->pRight;
-  } else {
-    sclError("invalid stream ext win timerange expr, opType:%d, nodeType left:%d, nodeType right:%d", node->opType,
-             nodeType(node->pLeft), nodeType(node->pRight));
-    return TSDB_CODE_STREAM_INTERNAL_ERROR;         
-  }
-
-  if (nodeType(pNode) == QUERY_NODE_VALUE) {
-    SValueNode* pVal = (SValueNode*)pNode;
-    if (!IS_INTEGER_TYPE(pVal->node.resType.type) && !IS_TIMESTAMP_TYPE(pVal->node.resType.type)) {
-      sclError("invalid value type for ts range expr, type:%d, node:%p", pVal->node.resType.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    timeValue = pVal->datum.i;
-    pTsValList = &timeValue;
-    tsValRows = 1;
-  } else {
-    SScalarParam *res = (SScalarParam *)taosHashGet(ctx->pRes, (void *)&pNode, POINTER_BYTES);
-    if (res == NULL || res->columnData == NULL) {
-      sclError("no result for node, type:%d, node:%p", nodeType(pNode), pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    if (res->columnData->pData == NULL) {
-      sclError("invalid column data for ts range expr, type:%d, node:%p", res->columnData->info.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-    if (res->columnData->info.type != TSDB_DATA_TYPE_TIMESTAMP) {
-      sclError("invalid type for ts range expr, type:%d, node:%p", res->columnData->info.type, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-
-    pTsValList = (int64_t*)res->columnData->pData;
-    tsValRows = res->numOfRows;
-    if (tsValRows != 1 && tsValRows != winNum) {
-      sclError("invalid ts range rows:%d, ext window count:%d, node:%p", tsValRows, winNum, pNode);
-      return TSDB_CODE_QRY_INVALID_INPUT;
-    }
-  }
-
-  if (1 == ctx->stream.extWinType) {
-    if (node->opType == OP_TYPE_GREATER_THAN) {
-      for (int32_t i = 0; i < winNum; ++i) {
-        int64_t             tsVal = pTsValList[(tsValRows == 1) ? 0 : i];
-        SSTriggerCalcParam *pParam = taosArrayGet(ctx->stream.pStreamRuntimeFuncInfo->pStreamPesudoFuncVals, i);
-        int64_t             skey = tsVal;
-        if (!((node->flag & OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE) && pParam->wstart == pParam->wend)) {
-          SCL_ERR_RET(sclCheckedTimestampAdd(tsVal, 1, &skey));
-        }
-        ctx->stream.pWins[i].tw.skey =
-            (-1 == ctx->stream.pWins[i].resWinIdx) ? TMAX(skey, ctx->stream.pWins[i].tw.skey) : skey;
-        ctx->stream.pWins[i].resWinIdx = -1;
-      }
-    } else if (node->opType == OP_TYPE_GREATER_EQUAL) {
-      for (int32_t i = 0; i < winNum; ++i) {
-        int64_t tsVal = pTsValList[(tsValRows == 1) ? 0 : i];
-        ctx->stream.pWins[i].tw.skey = (-1 == ctx->stream.pWins[i].resWinIdx) ? TMAX(tsVal, ctx->stream.pWins[i].tw.skey) : tsVal;
-        ctx->stream.pWins[i].resWinIdx = -1;
-      }
-    } else {
-      qError("invalid op type:%d in ext win range start expr", node->opType);
+  int32_t count = 1;
+  if (ctx->stream.pWins) {
+    count = taosArrayGetSize(rt->pStreamPesudoFuncVals);
+    if (ctx->stream.extWinType != (lower ? 1 : 2)) {
       return TSDB_CODE_STREAM_INTERNAL_ERROR;
     }
   }
+  if (count <= 0 || (param->numOfRows != 1 && param->numOfRows != count)) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
 
-  if (2 == ctx->stream.extWinType) {
-    //if (ctx->stream.pStreamRuntimeFuncInfo->triggerType != STREAM_TRIGGER_SLIDING) {
-      // consider triggerType and keep the ekey exclude
-      if (node->opType == OP_TYPE_LOWER_THAN) {
-        for (int32_t i = 0; i < winNum; ++i) {
-          int64_t tsVal = pTsValList[(tsValRows == 1) ? 0 : i];
-          ctx->stream.pWins[i].tw.ekey = (-2 == ctx->stream.pWins[i].resWinIdx) ? TMIN(tsVal, ctx->stream.pWins[i].tw.ekey) : tsVal;
-          ctx->stream.pWins[i].resWinIdx = -2;
-        }
-      } else if (node->opType == OP_TYPE_LOWER_EQUAL) {
-        for (int32_t i = 0; i < winNum; ++i) {
-          int64_t tsVal = pTsValList[(tsValRows == 1) ? 0 : i];
-          int64_t ekey = 0;
-          SCL_ERR_RET(sclCheckedTimestampAdd(tsVal, 1, &ekey));
-          ctx->stream.pWins[i].tw.ekey =
-              (-2 == ctx->stream.pWins[i].resWinIdx) ? TMIN(ekey, ctx->stream.pWins[i].tw.ekey) : ekey;
-          ctx->stream.pWins[i].resWinIdx = -2;
-        }
-      } else {
-        qError("invalid op type:%d in ext win range end expr", node->opType);
-        return TSDB_CODE_STREAM_INTERNAL_ERROR;
-      }
-    /*
+  for (int32_t i = 0; i < count; ++i) {
+    int32_t row = param->numOfRows == 1 ? 0 : i;
+    SSclTimestampBound bound = {.op = op};
+    if (colDataIsNull_s(data, row)) {
+      bound.kind = SCL_BOUND_EMPTY;
     } else {
-      if (node->opType == OP_TYPE_LOWER_THAN) {
-        for (int32_t i = 0; i < res->numOfRows; ++i) {
-          ctx->stream.pWins[i].tw.ekey = ((int64_t*)res->columnData->pData)[i];
-        }
-      } else if (node->opType == OP_TYPE_LOWER_EQUAL) {
-        for (int32_t i = 0; i < res->numOfRows; ++i) {
-          ctx->stream.pWins[i].tw.ekey = ((int64_t*)res->columnData->pData)[i] + 1;
-        }
-      } else {
-        qError("invalid op type:%d in ext win range end expr", node->opType);
-        return TSDB_CODE_STREAM_INTERNAL_ERROR;
+      bound.value = literal ? ((SValueNode *)expr)->datum.i
+                            : ((int64_t *)data->pData)[row];
+      if (autoStart) {
+        int32_t index = ctx->stream.pWins ? i : rt->curIdx;
+        SSTriggerCalcParam *win = taosArrayGet(rt->pStreamPesudoFuncVals,
+                                               index);
+        if (!win) return TSDB_CODE_QRY_INVALID_INPUT;
+        if (win->wstart == win->wend) bound.op = OP_TYPE_GREATER_EQUAL;
+      }
+      if (keyPrec != exprPrec) {
+        SCL_ERR_RET(sclNormalizeTimestampBound(keyPrec, exprPrec, &bound));
       }
     }
-    */
+    if (ctx->stream.pWins) {
+      SCL_ERR_RET(sclMergeExtBound(&ctx->stream.pWins[i], &bound, lower));
+    } else {
+      sclMergeStreamBound(ctx->stream.streamTsRange, &bound, lower);
+    }
   }
-  
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2468,6 +2568,10 @@ static int32_t sclCalcStreamExtWinOffset(SOperatorNode *node, SScalarParam *para
   SCL_ERR_RET(sclCreateColumnInfoData(&node->node.resType, rowNum, output));
   for (int32_t i = 0; i < rowNum; ++i) {
     int32_t sourceRow = params[0].numOfRows == 1 ? 0 : i;
+    if (colDataIsNull_s(params[0].columnData, sourceRow)) {
+      colDataSetNULL(output->columnData, i);
+      continue;
+    }
     TSKEY   base = ((TSKEY *)params[0].columnData->pData)[sourceRow];
     SCL_ERR_RET(sclCheckedTimestampAdd(base, delta, &((TSKEY *)output->columnData->pData)[i]));
   }
@@ -2480,7 +2584,7 @@ static int32_t sclCalcStreamExtWinOffset(SOperatorNode *node, SScalarParam *para
 // behavior remains unchanged.
 static int32_t sclConvertOpParamsNchar(SOperatorNode *node,
                                        SScalarParam *params, int32_t paramNum) {
-  if (!nodesIsComparisonOp(node) || paramNum < 2) {
+  if (!nodesIsComparisonOp(node) || paramNum < 2 || (node->flag & OPERATOR_FLAG_BINARY_LITERAL_COMPARE)) {
     return TSDB_CODE_SUCCESS;
   }
   if (node->pLeft && SCL_IS_VAR_VALUE_NODE(node->pLeft) && node->pRight &&
@@ -2494,6 +2598,136 @@ static int32_t sclConvertOpParamsNchar(SOperatorNode *node,
                                           &params[1]));
   }
   return TSDB_CODE_SUCCESS;
+}
+
+static bool sclIsJsonPathInWithValueList(const SOperatorNode *node) {
+  if (node == NULL || (node->opType != OP_TYPE_IN && node->opType != OP_TYPE_NOT_IN)) {
+    return false;
+  }
+  if (node->pLeft == NULL || nodeType(node->pLeft) != QUERY_NODE_OPERATOR) {
+    return false;
+  }
+  const SOperatorNode *pLeft = (const SOperatorNode *)node->pLeft;
+  if (pLeft->opType != OP_TYPE_JSON_GET_VALUE) {
+    return false;
+  }
+  if (node->pRight == NULL || nodeType(node->pRight) != QUERY_NODE_NODE_LIST) {
+    return false;
+  }
+  const SNodeListNode *pList = (const SNodeListNode *)node->pRight;
+  return pList->pNodeList != NULL && LIST_LENGTH(pList->pNodeList) > 0;
+}
+
+// JSON path values use a tagged JSON representation, which the generic IN hash
+// conversion cannot build. Evaluate the list as JSON equality comparisons so the
+// non-index (full scan) path still executes the condition correctly.
+static int32_t sclExecJsonPathIn(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *output) {
+  int32_t      code = TSDB_CODE_SUCCESS;
+  bool         isIn = (node->opType == OP_TYPE_IN);
+  SScalarParam left = {0};
+  uint8_t     *state = NULL;
+  int32_t      rowNum = 0;
+
+  if (node->flag & OPERATOR_FLAG_NEGATIVE_OP) {
+    isIn = !isIn;
+  }
+  SCL_ERR_JRET(sclInitParam(node->pLeft, &left, ctx, &rowNum));
+  if (left.columnData == NULL) {
+    code = TSDB_CODE_QRY_INVALID_INPUT;
+    goto _return;
+  }
+  rowNum = left.numOfRows;
+  SDataType boolType = {.type = TSDB_DATA_TYPE_BOOL, .bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes};
+  if (output->columnData == NULL) {
+    SCL_ERR_JRET(sclCreateColumnInfoData(&boolType, rowNum, output));
+  } else {
+    SCL_ERR_JRET(colInfoDataEnsureCapacity(output->columnData, rowNum, true));
+  }
+  output->numOfRows = rowNum;
+  output->numOfQualified = 0;
+  if (rowNum <= 0) {
+    goto _return;
+  }
+
+  state = taosMemoryCalloc(rowNum, sizeof(uint8_t));
+  if (state == NULL) {
+    code = terrno;
+    goto _return;
+  }
+
+  SNodeListNode *pList = (SNodeListNode *)node->pRight;
+  if (pList->node.hasNull) {
+    for (int32_t r = 0; r < rowNum; ++r) {
+      state[r] = 2;  // no match yet, null element present
+    }
+  }
+
+  SNode *item = NULL;
+  FOREACH(item, pList->pNodeList) {
+    if (item == NULL) {
+      continue;
+    }
+    if (SCL_IS_NULL_VALUE_NODE(item)) {
+      for (int32_t r = 0; r < rowNum; ++r) {
+        if (state[r] == 0) state[r] = 2;
+      }
+      continue;
+    }
+
+    SScalarParam right = {0};
+    SScalarParam cmp = {0};
+    int32_t      itemRows = 0;
+    int32_t      initCode = sclInitParam(item, &right, ctx, &itemRows);
+    if (initCode != TSDB_CODE_SUCCESS) {
+      sclFreeParam(&right);
+      code = initCode;
+      goto _return;
+    }
+    setTzCharset(&right, node->tz, node->charsetCxt);
+    initCode = sclCreateColumnInfoData(&boolType, rowNum, &cmp);
+    if (initCode != TSDB_CODE_SUCCESS) {
+      sclFreeParam(&right);
+      code = initCode;
+      goto _return;
+    }
+    initCode = vectorCompareImpl(&left, &right, &cmp, -1, -1, OP_TYPE_EQUAL);
+    if (initCode != TSDB_CODE_SUCCESS) {
+      sclFreeParam(&right);
+      sclFreeParam(&cmp);
+      code = initCode;
+      goto _return;
+    }
+    for (int32_t r = 0; r < rowNum; ++r) {
+      if (state[r] == 1) {
+        continue;
+      }
+      if (colDataIsNull_s(cmp.columnData, r)) {
+        if (state[r] == 0) state[r] = 2;
+      } else {
+        bool matched = *(bool *)colDataGetData(cmp.columnData, r);
+        if (matched) state[r] = 1;
+      }
+    }
+    sclFreeParam(&right);
+    sclFreeParam(&cmp);
+  }
+
+  for (int32_t r = 0; r < rowNum; ++r) {
+    if (state[r] == 2) {
+      colDataSetNULL(output->columnData, r);
+      continue;
+    }
+    bool val = (state[r] == 1) ? isIn : !isIn;
+    colDataSetInt8(output->columnData, r, (int8_t *)&val);
+    if (val) {
+      output->numOfQualified++;
+    }
+  }
+
+_return:
+  taosMemoryFree(state);
+  sclFreeParam(&left);
+  SCL_RET(code);
 }
 
 int32_t sclExecOperator(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *output) {
@@ -2511,16 +2745,16 @@ int32_t sclExecOperator(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *outp
     }
   }
 
+  if (sclIsJsonPathInWithValueList(node)) {
+    return sclExecJsonPathIn(node, ctx, output);
+  }
+
   SCL_ERR_JRET(sclInitOperatorParams(&params, node, ctx, &rowNum));
   SCL_ERR_JRET(sclConvertOpParamsNchar(node, params, paramNum));
   
-  if (ctx->stream.streamTsRange != NULL && sclIsStreamRangeReq(node)) {
-    code = sclCalcStreamCurrWinTimeRange(ctx, ctx->stream.streamTsRange, node, params);
-    goto _return;
-  }
-
-  if (ctx->stream.pWins && sclIsStreamRangeReq(node)) {
-    code = sclCalcStreamExtWinsTimeRange(ctx, node);
+  if ((ctx->stream.streamTsRange || ctx->stream.pWins) &&
+      sclIsStreamRangeReq(node)) {
+    code = sclCalcStreamTimeRange(ctx, node, params);
     goto _return;
   }
 
@@ -2549,6 +2783,7 @@ int32_t sclExecOperator(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *outp
 
   output->hashParam.isNegativeOp = node->flag & OPERATOR_FLAG_NEGATIVE_OP;
   output->hashParam.timestampCompare = 0 != (node->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE);
+  output->hashParam.binaryLiteralCompare = 0 != (node->flag & OPERATOR_FLAG_BINARY_LITERAL_COMPARE);
 
   terrno = TSDB_CODE_SUCCESS;
   SCL_ERR_JRET(OperatorFn(pLeft, pRight, output, TSDB_ORDER_ASC));
@@ -2692,6 +2927,7 @@ EDealRes sclRewriteNullInOptr(SNode **pNode, SScalarCtx *ctx, EOperatorType opTy
   }
 
   res->translate = true;
+  if (nodesExprHasBinaryLiteral(*pNode)) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
   res->node.resType = pExpr->resType;
   tstrncpy(res->node.aliasName, pExpr->aliasName, sizeof(res->node.aliasName));
   tstrncpy(res->node.userAlias, pExpr->userAlias, sizeof(res->node.userAlias));
@@ -2746,19 +2982,63 @@ static uint8_t sclGetOpValueNodeTsPrecision(SNode *pLeft, SNode *pRight) {
   return 0;
 }
 
+// A fallback precision must preserve every fractional digit that the finest
+// WHEN could distinguish. Otherwise no timestamp branch can match.
+static int32_t sclTimestampFractionDigits(const SValueNode *value) {
+  const char *data = varDataVal(value->datum.p);
+  int32_t size = varDataLen(value->datum.p);
+  bool wide = value->node.resType.type == TSDB_DATA_TYPE_NCHAR;
+  int32_t width = wide ? sizeof(TdUcs4) : 1;
+  int32_t digits = -1;
+  int32_t significant = 0;
+  for (int32_t i = 0; i + width <= size; i += width) {
+    TdUcs4 ch = (uint8_t)data[i];
+    if (wide) memcpy(&ch, data + i, sizeof(ch));
+    if (digits < 0) {
+      if (ch == '.') digits = 0;
+    } else {
+      if (ch < '0' || ch > '9' || digits == 9) break;
+      ++digits;
+      if (ch != '0') significant = digits;
+    }
+  }
+  return significant;
+}
+
 int32_t sclConvertCaseWhenValueNodeTs(SCaseWhenNode *node) {
   if (NULL == node->pCase) {
     return TSDB_CODE_SUCCESS;
   }
 
   if (SCL_IS_VAR_VALUE_NODE(node->pCase)) {
+    int8_t precision = -1;
+    int8_t coarsest = TSDB_TIME_PRECISION_NANO;
     SNode *pNode;
     FOREACH(pNode, node->pWhenThenList) {
       SExprNode *pExpr = (SExprNode *)((SWhenThenNode *)pNode)->pWhen;
-      if (TSDB_DATA_TYPE_TIMESTAMP == pExpr->resType.type) {
-        SCL_ERR_RET(sclConvertToTsValueNode(pExpr->resType.precision, (SValueNode *)node->pCase));
-        break;
+      if (IS_TIMESTAMP_TYPE(pExpr->resType.type)) {
+        precision = TMAX(precision, pExpr->resType.precision);
+        coarsest = TMIN(coarsest, pExpr->resType.precision);
       }
+    }
+    if (precision >= 0) {
+      SValueNode *value = (SValueNode *)node->pCase;
+      int32_t code = sclConvertToTsValueNode(precision, value);
+      if (coarsest == precision || code == TSDB_CODE_SUCCESS) return code;
+      if (code != TSDB_CODE_INVALID_TIMESTAMP &&
+          code != TSDB_CODE_INVALID_PARA) return code;
+      int32_t digits = sclTimestampFractionDigits(value);
+      digits = TMIN(digits, (precision + 1) * 3);
+      while (--precision >= coarsest) {
+        code = sclConvertToTsValueNode(precision, value);
+        if (code == TSDB_CODE_SUCCESS) {
+          value->isNull = digits > (precision + 1) * 3;
+          break;
+        }
+        if (code != TSDB_CODE_INVALID_TIMESTAMP &&
+            code != TSDB_CODE_INVALID_PARA) break;
+      }
+      return code;
     }
   } else if (TSDB_DATA_TYPE_TIMESTAMP == ((SExprNode *)node->pCase)->resType.type) {
     SNode *pNode;
@@ -2779,7 +3059,8 @@ EDealRes sclRewriteNonConstOperator(SNode **pNode, SScalarCtx *ctx) {
 
   if (node->pLeft && (QUERY_NODE_VALUE == nodeType(node->pLeft))) {
     SValueNode *valueNode = (SValueNode *)node->pLeft;
-    if (SCL_IS_NULL_VALUE_NODE(valueNode) && (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
+    if (SCL_IS_NULL_VALUE_NODE(valueNode) && 0 == valueNode->placeholderNo &&
+        (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
         (!sclContainsAggFuncNode(node->pRight)) && !SCL_IS_REMOTE_NODE(node->pRight)) {
       return sclRewriteNullInOptr(pNode, ctx, node->opType);
     }
@@ -2791,7 +3072,8 @@ EDealRes sclRewriteNonConstOperator(SNode **pNode, SScalarCtx *ctx) {
 
   if (node->pRight && (QUERY_NODE_VALUE == nodeType(node->pRight))) {
     SValueNode *valueNode = (SValueNode *)node->pRight;
-    if (SCL_IS_NULL_VALUE_NODE(valueNode) && (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
+    if (SCL_IS_NULL_VALUE_NODE(valueNode) && 0 == valueNode->placeholderNo &&
+        (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
         (!sclContainsAggFuncNode(node->pLeft)) && !SCL_IS_REMOTE_NODE(node->pLeft)) {
       return sclRewriteNullInOptr(pNode, ctx, node->opType);
     }
@@ -2856,6 +3138,8 @@ EDealRes sclRewriteFunction(SNode **pNode, SScalarCtx *ctx) {
     }
   }
 
+  // Function evaluation may consume its parameter nodes.
+  bool fromBinaryLiteral = nodesExprHasBinaryLiteral(*pNode);
   SScalarParam output = {0};
 
   ctx->code = sclExecFunction(node, ctx, &output);
@@ -2873,6 +3157,7 @@ EDealRes sclRewriteFunction(SNode **pNode, SScalarCtx *ctx) {
   }
 
   res->translate = true;
+  if (fromBinaryLiteral) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
 
   if (srcTable) {
     tstrncpy(res->node.srcTable, srcTable, TSDB_TABLE_NAME_LEN);
@@ -2971,6 +3256,7 @@ EDealRes sclRewriteLogic(SNode **pNode, SScalarCtx *ctx) {
     }
   }
 
+  bool fromBinaryLiteral = nodesExprHasBinaryLiteral(*pNode);
   SScalarParam output = {0};
   ctx->code = sclExecLogic(node, ctx, &output);
   if (ctx->code) {
@@ -2993,6 +3279,7 @@ EDealRes sclRewriteLogic(SNode **pNode, SScalarCtx *ctx) {
 
   res->node.resType = node->node.resType;
   res->translate = true;
+  if (fromBinaryLiteral) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
 
   tstrncpy(res->node.aliasName, node->node.aliasName, TSDB_COL_NAME_LEN);
   if (colDataIsNull_s(output.columnData, 0)) {
@@ -3039,6 +3326,7 @@ EDealRes sclRewriteOperator(SNode **pNode, SScalarCtx *ctx) {
     bool           firstNull = true;
     WHERE_EACH(tnode, listNode->pNodeList) {
       if (SCL_IS_NULL_VALUE_NODE(tnode)) {
+        if (nodesExprHasBinaryLiteral(tnode)) node->flag |= OPERATOR_FLAG_BINARY_LITERAL_RESULT;
         listNode->node.hasNull = true;        
         ERASE_NODE(listNode->pNodeList);
         continue;
@@ -3056,6 +3344,7 @@ EDealRes sclRewriteOperator(SNode **pNode, SScalarCtx *ctx) {
     return sclRewriteNonConstOperator(pNode, ctx);
   }
 
+  bool fromBinaryLiteral = nodesExprHasBinaryLiteral(*pNode);
   SScalarParam output = {0};
   ctx->code = sclExecOperator(node, ctx, &output);
   if (ctx->code) {
@@ -3079,6 +3368,7 @@ EDealRes sclRewriteOperator(SNode **pNode, SScalarCtx *ctx) {
   }
 
   res->translate = true;
+  if (fromBinaryLiteral) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
 
   if (srcTable) {
     tstrncpy(res->node.srcTable, srcTable, TSDB_TABLE_NAME_LEN);
@@ -3090,7 +3380,7 @@ EDealRes sclRewriteOperator(SNode **pNode, SScalarCtx *ctx) {
     res->node.resType = node->node.resType;
   } else {
     int32_t type = output.columnData->info.type;
-    if (IS_VAR_DATA_TYPE(type)) {  // todo refactor
+    if (IS_VAR_DATA_TYPE(type) || type == TSDB_DATA_TYPE_DECIMAL) {  // todo refactor
       res->datum.p = output.columnData->pData;
       output.columnData->pData = NULL;
     } else {
@@ -3135,6 +3425,7 @@ EDealRes sclRewriteCaseWhen(SNode **pNode, SScalarCtx *ctx) {
     }
   }
 
+  bool fromBinaryLiteral = nodesExprHasBinaryLiteral(*pNode);
   SScalarParam output = {0};
   ctx->code = sclExecCaseWhen(node, ctx, &output);
   if (ctx->code) {
@@ -3151,6 +3442,7 @@ EDealRes sclRewriteCaseWhen(SNode **pNode, SScalarCtx *ctx) {
   }
 
   res->translate = true;
+  if (fromBinaryLiteral) res->flag |= VALUE_FLAG_BINARY_LITERAL_RESULT;
 
   tstrncpy(res->node.aliasName, node->node.aliasName, TSDB_COL_NAME_LEN);
   res->node.resType = node->node.resType;
@@ -3159,7 +3451,10 @@ EDealRes sclRewriteCaseWhen(SNode **pNode, SScalarCtx *ctx) {
     res->node.resType = node->node.resType;
   } else {
     int32_t type = output.columnData->info.type;
-    if (IS_VAR_DATA_TYPE(type)) {  // todo refactor
+    if (type == TSDB_DATA_TYPE_DECIMAL) {
+      res->datum.p = output.columnData->pData;
+      output.columnData->pData = NULL;
+    } else if (IS_VAR_DATA_TYPE(type)) {
       if (IS_STR_DATA_BLOB(type)) {
         res->datum.p = taosMemoryCalloc(blobDataTLen(output.columnData->pData) + 1,
                                         sizeof(char));  // add \0 to the end for print json value
@@ -3793,6 +4088,28 @@ _return:
   return code;
 }
 
+// MySQL promotes arithmetic over integer operands to a 64-bit integer and keeps
+// the signedness: for `+`, `-` and `*` the result is unsigned when either operand
+// is unsigned, while `%` follows the dividend so that a negative dividend keeps a
+// signed result. BOOL counts as an integer operand there. Integer division is the
+// exception and is left on the existing DOUBLE path.
+static bool sclIsIntegerArithType(int32_t type) {
+  return IS_INTEGER_TYPE(type) || (TSDB_DATA_TYPE_BOOL == type);
+}
+
+static void sclSetIntegerArithResType(SOperatorNode *pOp, const SDataType *pLeft, const SDataType *pRight) {
+  bool isUnsigned = (pRight != NULL) && (IS_UNSIGNED_NUMERIC_TYPE(pRight->type));
+  if (OP_TYPE_REM == pOp->opType) {
+    // The remainder takes the sign of the dividend, so only the left operand
+    // decides the signedness. `-5 % 3` stays signed even when 3 is unsigned.
+    isUnsigned = IS_UNSIGNED_NUMERIC_TYPE(pLeft->type);
+  } else if (IS_UNSIGNED_NUMERIC_TYPE(pLeft->type)) {
+    isUnsigned = true;
+  }
+  pOp->node.resType.type = isUnsigned ? TSDB_DATA_TYPE_UBIGINT : TSDB_DATA_TYPE_BIGINT;
+  pOp->node.resType.bytes = tDataTypes[pOp->node.resType.type].bytes;
+}
+
 static int32_t sclGetMinusOperatorResType(SOperatorNode *pOp) {
   const SDataType *pDt = &((SExprNode *)(pOp->pLeft))->resType;
   if (!IS_MATHABLE_TYPE(pDt->type)) {
@@ -3801,6 +4118,11 @@ static int32_t sclGetMinusOperatorResType(SOperatorNode *pOp) {
 
   if (IS_DECIMAL_TYPE(pDt->type)) {
     pOp->node.resType = *pDt;
+  } else if (sclIsIntegerArithType(pDt->type)) {
+    // MySQL negates an integer as a signed 64-bit value, so negating an unsigned
+    // operand also yields a signed result.
+    pOp->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+    pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
   } else {
     pOp->node.resType.type = TSDB_DATA_TYPE_DOUBLE;
     pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_DOUBLE].bytes;
@@ -3824,13 +4146,21 @@ static int32_t sclGetMathOperatorResType(SOperatorNode *pOp) {
     return TSDB_CODE_TSC_INVALID_OPERATION;
   }
 
-  if (checkOperatorRestypeIsTimestamp(pOp->opType, ldt.type, rdt.type)) {
+  if (pOp->opType == OP_TYPE_INT_DIV) {
+    pOp->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+    pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+  } else if (checkOperatorRestypeIsTimestamp(pOp->opType, ldt.type, rdt.type)) {
     pOp->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
     pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes;
     pOp->node.resType.precision = sclGetOpValueNodeTsPrecision(pOp->pLeft, pOp->pRight);
   } else {
     if (hasDecimalType) {
       return decimalGetRetType(&ldt, &rdt, pOp->opType, &pOp->node.resType);
+    } else if (OP_TYPE_DIV != pOp->opType && sclIsIntegerArithType(ldt.type) && sclIsIntegerArithType(rdt.type)) {
+      // Integer arithmetic keeps 64-bit precision instead of rounding through
+      // DOUBLE; anything involving a float, a character type or NULL keeps the
+      // existing DOUBLE result.
+      sclSetIntegerArithResType(pOp, &ldt, &rdt);
     } else {
       pOp->node.resType.type = TSDB_DATA_TYPE_DOUBLE;
       pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_DOUBLE].bytes;
@@ -3910,18 +4240,97 @@ static int32_t sclGetJsonOperatorResType(SOperatorNode *pOp) {
   return TSDB_CODE_SUCCESS;
 }
 
+// Bit operators (&, |, ^, <<, >>, ~) follow MySQL 8.0: operands are evaluated
+// either as binary strings (VARBINARY/BLOB) or as unsigned 64-bit integers.
+// Numeric evaluation returns BIGINT UNSIGNED; binary evaluation returns a binary
+// string of the same length as the operands. DECIMAL is accepted as an exact-value
+// operand and converted with rounding, as MySQL does.
+#define SCL_IS_BIT_BINARY_TYPE(t) ((t) == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(t))
+#define SCL_IS_BIT_REJECTED_TYPE(t) ((t) == TSDB_DATA_TYPE_GEOMETRY)
+
+// Payload capacity of a binary operand. The declared width includes the operand's
+// own length header, which differs between VARBINARY (2 bytes) and BLOB (4 bytes).
+static int32_t sclBitBinaryPayloadBytes(const SDataType *pType) {
+  int32_t header = IS_STR_DATA_BLOB(pType->type) ? (int32_t)BLOBSTR_HEADER_SIZE : (int32_t)VARSTR_HEADER_SIZE;
+  int32_t payload = pType->bytes - header;
+  // Keep at least one payload byte so the produced column has a meaningful width.
+  return payload > 0 ? payload : 1;
+}
+
+static void sclSetBitwiseResType(SOperatorNode *pOp, const SDataType *pLeft, const SDataType *pRight) {
+  bool leftBinary = (pLeft != NULL) && SCL_IS_BIT_BINARY_TYPE(pLeft->type);
+  bool rightBinary = (pRight != NULL) && SCL_IS_BIT_BINARY_TYPE(pRight->type);
+  if (leftBinary || rightBinary) {
+    // MySQL returns a binary string whose capacity covers its operands, so a BLOB
+    // operand yields a BLOB result. This is required for correctness here as well:
+    // BLOB holds up to 16MB while VARBINARY stops at 64KB, and a VARBINARY result
+    // would silently truncate a larger BLOB value through its 2-byte length.
+    bool isBlob = ((pLeft != NULL) && IS_STR_DATA_BLOB(pLeft->type)) ||
+                  ((pRight != NULL) && IS_STR_DATA_BLOB(pRight->type));
+    int32_t header = isBlob ? (int32_t)BLOBSTR_HEADER_SIZE : (int32_t)VARSTR_HEADER_SIZE;
+    int32_t payload = 0;
+    if (leftBinary) {
+      payload = sclBitBinaryPayloadBytes(pLeft);
+    }
+    if (rightBinary) {
+      payload = TMAX(payload, sclBitBinaryPayloadBytes(pRight));
+    }
+    pOp->node.resType.type = isBlob ? TSDB_DATA_TYPE_BLOB : TSDB_DATA_TYPE_VARBINARY;
+    pOp->node.resType.bytes = header + payload;
+  } else {
+    pOp->node.resType.type = TSDB_DATA_TYPE_UBIGINT;
+    pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_UBIGINT].bytes;
+  }
+}
+
+// &, |, ^: both operands must be binary strings or both must be non-binary.
+// A NULL operand is compatible with either side and does not change the result
+// type selected by the other operand.
 static int32_t sclGetBitwiseOperatorResType(SOperatorNode *pOp) {
   if (!pOp->pLeft || !pOp->pRight) {
     return TSDB_CODE_TSC_INVALID_OPERATION;
   }
-  SDataType ldt = ((SExprNode *)(pOp->pLeft))->resType;
-  SDataType rdt = ((SExprNode *)(pOp->pRight))->resType;
-  if (TSDB_DATA_TYPE_VARBINARY == ldt.type || TSDB_DATA_TYPE_VARBINARY == rdt.type) {
+  const SDataType *pLeft = &((SExprNode *)(pOp->pLeft))->resType;
+  const SDataType *pRight = &((SExprNode *)(pOp->pRight))->resType;
+  if (SCL_IS_BIT_REJECTED_TYPE(pLeft->type) || SCL_IS_BIT_REJECTED_TYPE(pRight->type)) {
     return TSDB_CODE_TSC_INVALID_OPERATION;
   }
-  if (IS_DECIMAL_TYPE(ldt.type) || IS_DECIMAL_TYPE(rdt.type)) return TSDB_CODE_TSC_INVALID_OPERATION;
-  pOp->node.resType.type = TSDB_DATA_TYPE_BIGINT;
-  pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+  bool leftNull = (TSDB_DATA_TYPE_NULL == pLeft->type);
+  bool rightNull = (TSDB_DATA_TYPE_NULL == pRight->type);
+  // A binary string mixed with a non-binary, non-NULL operand has no defined
+  // conversion.
+  if (!leftNull && !rightNull && SCL_IS_BIT_BINARY_TYPE(pLeft->type) != SCL_IS_BIT_BINARY_TYPE(pRight->type)) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  sclSetBitwiseResType(pOp, pLeft, pRight);
+  return TSDB_CODE_SUCCESS;
+}
+
+// <<, >>: the bit argument may be a binary string, the shift count is numeric.
+static int32_t sclGetShiftOperatorResType(SOperatorNode *pOp) {
+  if (!pOp->pLeft || !pOp->pRight) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  const SDataType *pLeft = &((SExprNode *)(pOp->pLeft))->resType;
+  const SDataType *pRight = &((SExprNode *)(pOp->pRight))->resType;
+  if (SCL_IS_BIT_REJECTED_TYPE(pLeft->type) || SCL_IS_BIT_REJECTED_TYPE(pRight->type) ||
+      SCL_IS_BIT_BINARY_TYPE(pRight->type)) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  sclSetBitwiseResType(pOp, pLeft, NULL);
+  return TSDB_CODE_SUCCESS;
+}
+
+// ~: the operand may be a binary string.
+static int32_t sclGetUnaryBitwiseResType(SOperatorNode *pOp) {
+  if (!pOp->pLeft) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  const SDataType *pLeft = &((SExprNode *)(pOp->pLeft))->resType;
+  if (SCL_IS_BIT_REJECTED_TYPE(pLeft->type)) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  sclSetBitwiseResType(pOp, pLeft, NULL);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -3967,6 +4376,376 @@ int32_t scalarCalculate(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, SS
   return scalarCalculateInRange(pNode, pBlockList, pDst, -1, -1, pExtra);
 }
 
+static bool scalarDirectIsFixedNumeric(int32_t type) {
+  return type > TSDB_DATA_TYPE_NULL && type < TSDB_DATA_TYPE_MAX && !IS_VAR_DATA_TYPE(type) &&
+         type != TSDB_DATA_TYPE_JSON && tDataTypes[type].bytes > 0 && tDataTypes[type].bytes <= 8;
+}
+
+static void scalarDirectFillFixed(char *pData, int32_t numRows, const void *pValue, int32_t bytes) {
+  if (bytes == 8) {
+    uint64_t v = 0;
+    memcpy(&v, pValue, 8);
+    uint64_t *dst = (uint64_t *)pData;
+    for (int32_t i = 0; i < numRows; ++i) {
+      dst[i] = v;
+    }
+  } else if (bytes == 4) {
+    uint32_t v = 0;
+    memcpy(&v, pValue, 4);
+    uint32_t *dst = (uint32_t *)pData;
+    for (int32_t i = 0; i < numRows; ++i) {
+      dst[i] = v;
+    }
+  } else if (bytes == 2) {
+    uint16_t v = 0;
+    memcpy(&v, pValue, 2);
+    uint16_t *dst = (uint16_t *)pData;
+    for (int32_t i = 0; i < numRows; ++i) {
+      dst[i] = v;
+    }
+  } else if (bytes == 1) {
+    memset(pData, *(const uint8_t *)pValue, (size_t)numRows);
+  } else {
+    for (int32_t i = 0; i < numRows; ++i) {
+      memcpy(pData + (size_t)i * bytes, pValue, (size_t)bytes);
+    }
+  }
+}
+
+static bool scalarDirectAnyNull(const char *nullbitmap, int32_t numRows) {
+  if (nullbitmap == NULL) {
+    return false;
+  }
+  int32_t n = BitmapLen(numRows);
+  for (int32_t i = 0; i < n; ++i) {
+    if (nullbitmap[i] != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool scalarDirectBindColumn(SNode *pNode, SSDataBlock *pSrcBlock, int32_t numRows, SScalarParam *pParam,
+                                   SColumnInfoData **ppCol) {
+  if (nodeType(pNode) != QUERY_NODE_COLUMN) {
+    return false;
+  }
+  SColumnNode *pColNode = (SColumnNode *)pNode;
+  if (pColNode->slotId < 0 || pColNode->slotId >= (int32_t)taosArrayGetSize(pSrcBlock->pDataBlock)) {
+    return false;
+  }
+  SColumnInfoData *pCol = taosArrayGet(pSrcBlock->pDataBlock, pColNode->slotId);
+  if (pCol == NULL || pCol->pData == NULL || !scalarDirectIsFixedNumeric(pCol->info.type)) {
+    return false;
+  }
+  pParam->columnData = pCol;
+  pParam->numOfRows = numRows;
+  *ppCol = pCol;
+  return true;
+}
+
+static bool scalarDirectBindValue(SNode *pNode, SScalarParam *pParam, SColumnInfoData *pValCol, uint8_t *pBuf,
+                                  SColumnInfoData **ppCol) {
+  if (nodeType(pNode) != QUERY_NODE_VALUE) {
+    return false;
+  }
+  SValueNode *pVal = (SValueNode *)pNode;
+  int32_t     type = pVal->node.resType.type;
+  if (pVal->isNull || !scalarDirectIsFixedNumeric(type)) {
+    return false;
+  }
+  int32_t bytes = tDataTypes[type].bytes;
+  void   *vp = nodesGetValueFromNode(pVal);
+  if (vp == NULL) {
+    return false;
+  }
+  memset(pValCol, 0, sizeof(*pValCol));
+  pValCol->info.type = pVal->node.resType.type;
+  pValCol->info.precision = pVal->node.resType.precision;
+  pValCol->info.scale = pVal->node.resType.scale;
+  pValCol->info.bytes = bytes;
+  memset(pBuf, 0, 16);
+  memcpy(pBuf, vp, (size_t)bytes);
+  pValCol->pData = (char *)pBuf;
+  pValCol->hasNull = false;
+  pParam->columnData = pValCol;
+  pParam->numOfRows = 1;
+  *ppCol = pValCol;
+  return true;
+}
+
+/*
+ * Direct evaluation of CAST(<double column> <op> <numeric constant> AS BIGINT). The generic
+ * scalar path builds an intermediate column for the arithmetic node and then runs castFunction,
+ * which allocates three buffers per block and dispatches per row. For this shape the operation
+ * and the cast are constant across the block, so one loop reads the column, applies the double
+ * arithmetic and truncates to int64 exactly as castFunction does.
+ */
+/*
+ * A block column's hasNull flag is a conservative cache: decoded and merged blocks can carry
+ * hasNull even when every row of the block is non-NULL. Check the actual bitmap once per block so
+ * the direct loops can skip the per-row NULL probe when the block is clean.
+ */
+static bool scalarDirectColHasNull(const SColumnInfoData *pCol, int32_t numRows) {
+  if (!pCol->hasNull) {
+    return false;
+  }
+  if (IS_VAR_DATA_TYPE(pCol->info.type)) {
+    return true;
+  }
+  if (pCol->nullbitmap == NULL) {
+    return false;
+  }
+  const unsigned char *bm = (const unsigned char *)pCol->nullbitmap;
+  int32_t              fullBytes = numRows >> 3;
+  for (int32_t i = 0; i < fullBytes; ++i) {
+    if (bm[i] != 0) {
+      return true;
+    }
+  }
+  int32_t rem = numRows & 7;
+  if (rem != 0) {
+    unsigned char mask = (unsigned char)(0xFFu << (8 - rem));
+    if ((bm[fullBytes] & mask) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool scalarDirectCompileCast(SNode *pNode, SScalarDirectCastDesc *pDesc) {
+  if (pDesc == NULL) {
+    return false;
+  }
+  memset(pDesc, 0, sizeof(*pDesc));
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_FUNCTION) {
+    return false;
+  }
+  SFunctionNode *pFunc = (SFunctionNode *)pNode;
+  bool isCast = (fmGetFuncTypeFromId(pFunc->funcId) == FUNCTION_TYPE_CAST) ||
+                (pFunc->funcType == FUNCTION_TYPE_CAST);
+  if (!isCast || pFunc->pParameterList == NULL || LIST_LENGTH(pFunc->pParameterList) < 1 ||
+      pFunc->node.resType.type != TSDB_DATA_TYPE_BIGINT ||
+      pFunc->node.resType.bytes != tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes) {
+    return false;
+  }
+  SNode *pArg = nodesListGetNode(pFunc->pParameterList, 0);
+  if (pArg == NULL || nodeType(pArg) != QUERY_NODE_OPERATOR) {
+    return false;
+  }
+  SOperatorNode *pOp = (SOperatorNode *)pArg;
+  if (pOp->node.resType.type != TSDB_DATA_TYPE_DOUBLE ||
+      (pOp->opType != OP_TYPE_MULTI && pOp->opType != OP_TYPE_ADD && pOp->opType != OP_TYPE_SUB)) {
+    return false;
+  }
+  ENodeType leftType = nodeType(pOp->pLeft);
+  ENodeType rightType = nodeType(pOp->pRight);
+  bool      leftCol = (QUERY_NODE_COLUMN == leftType && QUERY_NODE_VALUE == rightType);
+  bool      rightCol = (QUERY_NODE_VALUE == leftType && QUERY_NODE_COLUMN == rightType);
+  if (!leftCol && !rightCol) {
+    return false;
+  }
+  SNode *pColNode = leftCol ? pOp->pLeft : pOp->pRight;
+  SNode *pValNode = leftCol ? pOp->pRight : pOp->pLeft;
+  if (nodeType(pColNode) != QUERY_NODE_COLUMN) {
+    return false;
+  }
+  SColumnNode *pColumnNode = (SColumnNode *)pColNode;
+  if (pColumnNode->slotId < 0) {
+    return false;
+  }
+  if (pColumnNode->node.resType.type != TSDB_DATA_TYPE_DOUBLE &&
+      pColumnNode->node.resType.type != 0) {
+    return false;
+  }
+  SValueNode *pVal = (SValueNode *)pValNode;
+  int32_t     valType = pVal->node.resType.type;
+  if (pVal->isNull || !scalarDirectIsFixedNumeric(valType) || IS_DECIMAL_TYPE(valType) ||
+      IS_STR_DATA_BLOB(valType)) {
+    return false;
+  }
+  void *vp = nodesGetValueFromNode(pVal);
+  if (vp == NULL) {
+    return false;
+  }
+  double constVal = 0;
+  GET_TYPED_DATA(constVal, double, valType, vp, 0);
+  pDesc->valid = true;
+  pDesc->srcSlot = pColumnNode->slotId;
+  pDesc->srcType = TSDB_DATA_TYPE_DOUBLE;
+  pDesc->opType = (int32_t)pOp->opType;
+  pDesc->colOnLeft = leftCol;
+  pDesc->constVal = constVal;
+  return true;
+}
+
+static int32_t scalarDirectCastColumn(SNode *pNode, SSDataBlock *pSrcBlock, SColumnInfoData *pDst, int32_t numRows,
+                                      bool *pHandled) {
+  SScalarDirectCastDesc desc;
+  if (!scalarDirectCompileCast(pNode, &desc) ||
+      pDst->info.type != TSDB_DATA_TYPE_BIGINT ||
+      pDst->info.bytes != tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes ||
+      desc.srcSlot >= (int32_t)taosArrayGetSize(pSrcBlock->pDataBlock)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SColumnInfoData *pCol = taosArrayGet(pSrcBlock->pDataBlock, desc.srcSlot);
+  if (pCol == NULL || pCol->pData == NULL || pCol->info.type != TSDB_DATA_TYPE_DOUBLE ||
+      pCol->info.bytes != (int32_t)sizeof(double)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  bool          colMayNull = scalarDirectColHasNull(pCol, numRows);
+  const double *pData = (const double *)pCol->pData;
+  int64_t      *pOut = (int64_t *)pDst->pData;
+  bool          colOnLeft = desc.colOnLeft;
+  double        constVal = desc.constVal;
+  EOperatorType op = (EOperatorType)desc.opType;
+
+  memset(pDst->nullbitmap, 0, BitmapLen(numRows));
+  pDst->hasNull = false;
+
+#define SCALAR_DIRECT_CAST_APPLY_OP(lv, rv) \
+  ((OP_TYPE_MULTI == op) ? ((lv) * (rv)) : ((OP_TYPE_ADD == op) ? ((lv) + (rv)) : ((lv) - (rv))))
+
+  if (!colMayNull) {
+    for (int32_t r = 0; r < numRows; ++r) {
+      double cv = pData[r];
+      double lv = colOnLeft ? cv : constVal;
+      double rv = colOnLeft ? constVal : cv;
+      pOut[r] = (int64_t)SCALAR_DIRECT_CAST_APPLY_OP(lv, rv);
+    }
+  } else {
+    for (int32_t r = 0; r < numRows; ++r) {
+      if (colDataIsNull_s(pCol, r)) {
+        colDataSetNULL(pDst, r);
+        continue;
+      }
+      double cv = pData[r];
+      double lv = colOnLeft ? cv : constVal;
+      double rv = colOnLeft ? constVal : cv;
+      pOut[r] = (int64_t)SCALAR_DIRECT_CAST_APPLY_OP(lv, rv);
+    }
+  }
+#undef SCALAR_DIRECT_CAST_APPLY_OP
+  pDst->reassigned = false;
+  *pHandled = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+/* Fast path for the common scalar expressions produced by projection and
+ * window pre-calculation: a binary arithmetic operator over columns/constants,
+ * or a constant assignment. It writes directly into the output column without
+ * building the per-node scalar result table.
+ */
+int32_t scalarCalculateDirectColumn(SNode *pNode, SSDataBlock *pSrcBlock, SColumnInfoData *pDst, int32_t numRows,
+                                    bool *pHandled) {
+  if (pHandled == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pHandled = false;
+  if (pNode == NULL || pSrcBlock == NULL || pDst == NULL || numRows <= 0 ||
+      !scalarDirectIsFixedNumeric(pDst->info.type) || pDst->pData == NULL || pDst->nullbitmap == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  ENodeType rootType = nodeType(pNode);
+  if (rootType != QUERY_NODE_OPERATOR && rootType != QUERY_NODE_FUNCTION) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (nodesExprHasCorrelation(pNode)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (rootType == QUERY_NODE_FUNCTION) {
+    return scalarDirectCastColumn(pNode, pSrcBlock, pDst, numRows, pHandled);
+  }
+  SOperatorNode *pOp = (SOperatorNode *)pNode;
+
+  if (OP_TYPE_ASSIGN == pOp->opType) {
+    if (nodeType(pOp->pLeft) != QUERY_NODE_LEFT_VALUE || nodeType(pOp->pRight) != QUERY_NODE_VALUE) {
+      return TSDB_CODE_SUCCESS;
+    }
+    SValueNode *pVal = (SValueNode *)pOp->pRight;
+    int32_t     type = pVal->node.resType.type;
+    if (pVal->isNull || !scalarDirectIsFixedNumeric(type) || pDst->info.type != type ||
+        pDst->info.bytes != tDataTypes[type].bytes) {
+      return TSDB_CODE_SUCCESS;
+    }
+    void *vp = nodesGetValueFromNode(pVal);
+    if (vp == NULL) {
+      return TSDB_CODE_SUCCESS;
+    }
+    memset(pDst->nullbitmap, 0, BitmapLen(numRows));
+    scalarDirectFillFixed(pDst->pData, numRows, vp, pDst->info.bytes);
+    pDst->hasNull = false;
+    pDst->reassigned = false;
+    *pHandled = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  switch (pOp->opType) {
+    case OP_TYPE_ADD:
+    case OP_TYPE_SUB:
+    case OP_TYPE_MULTI:
+    case OP_TYPE_DIV:
+    case OP_TYPE_INT_DIV:
+    case OP_TYPE_REM:
+      break;
+    default:
+      return TSDB_CODE_SUCCESS;
+  }
+
+  if (pDst->info.type != pOp->node.resType.type || pDst->info.bytes != tDataTypes[pDst->info.type].bytes) {
+    return TSDB_CODE_SUCCESS;
+  }
+  ENodeType leftType = nodeType(pOp->pLeft);
+  ENodeType rightType = nodeType(pOp->pRight);
+  bool      leftCol = (QUERY_NODE_COLUMN == leftType);
+  bool      rightCol = (QUERY_NODE_COLUMN == rightType);
+  bool      leftVal = (QUERY_NODE_VALUE == leftType);
+  bool      rightVal = (QUERY_NODE_VALUE == rightType);
+  // Constant-only expressions produce one result independent of the input rows; let the generic
+  // scalar path broadcast it instead of running a single-row operator over a numRows column.
+  if (!((leftCol && (rightCol || rightVal)) || (leftVal && rightCol))) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SScalarParam left = {0};
+  SScalarParam right = {0};
+  SColumnInfoData valCols[2] = {0};
+  uint8_t         valBufs[2][16] = {{0}};
+  SColumnInfoData *pLeftCol = NULL;
+  SColumnInfoData *pRightCol = NULL;
+  bool okLeft = leftCol ? scalarDirectBindColumn(pOp->pLeft, pSrcBlock, numRows, &left, &pLeftCol)
+                        : scalarDirectBindValue(pOp->pLeft, &left, &valCols[0], valBufs[0], &pLeftCol);
+  if (!okLeft) {
+    return TSDB_CODE_SUCCESS;
+  }
+  bool okRight = rightCol ? scalarDirectBindColumn(pOp->pRight, pSrcBlock, numRows, &right, &pRightCol)
+                          : scalarDirectBindValue(pOp->pRight, &right, &valCols[1], valBufs[1], &pRightCol);
+  if (!okRight) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pLeftCol == pDst || pRightCol == pDst) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  _bin_scalar_fn_t operatorFn = getBinScalarOperatorFn(pOp->opType);
+  if (operatorFn == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  memset(pDst->nullbitmap, 0, BitmapLen(numRows));
+  pDst->hasNull = false;
+  SScalarParam out = {.columnData = pDst, .numOfRows = numRows};
+  int32_t      code = operatorFn(&left, &right, &out, TSDB_ORDER_ASC);
+  if (code != TSDB_CODE_SUCCESS) {
+    *pHandled = true;
+    return code;
+  }
+  pDst->hasNull = scalarDirectAnyNull(pDst->nullbitmap, numRows);
+  pDst->reassigned = false;
+  *pHandled = true;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, int32_t rowStartIdx,
                                int32_t rowEndIdx, SScalarExtraInfo* pExtra) {
   if (NULL == pNode || (NULL == pBlockList && NULL == pExtra)) {
@@ -3989,6 +4768,9 @@ int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *p
     ctx.streamGen = pExtra->streamGen;
     ctx.pCorrelation = pExtra->pCorrelation;
     ctx.partitionEval = pExtra->partitionEval;
+    ctx.hasWinInfo = pExtra->hasWinInfo;
+    ctx.winStartTs = pExtra->winStartTs;
+    ctx.winEndTs = pExtra->winEndTs;
   }
 
   if (NULL != ctx.pCorrelation) {
@@ -4127,8 +4909,11 @@ _return:
 }
 
 int32_t scalarGetOperatorResultType(SOperatorNode *pOp) {
-  if (TSDB_DATA_TYPE_BLOB == ((SExprNode *)(pOp->pLeft))->resType.type ||
-      (NULL != pOp->pRight && TSDB_DATA_TYPE_BLOB == ((SExprNode *)(pOp->pRight))->resType.type)) {
+  // Bit operators support BLOB operands as binary strings, so the generic BLOB
+  // rejection only applies to the other operators.
+  if (!nodesIsBitwiseOp(pOp) &&
+      (TSDB_DATA_TYPE_BLOB == ((SExprNode *)(pOp->pLeft))->resType.type ||
+       (NULL != pOp->pRight && TSDB_DATA_TYPE_BLOB == ((SExprNode *)(pOp->pRight))->resType.type))) {
     sclError("blob type not supported for op: %s", operatorTypeStr(pOp->opType));
     return TSDB_CODE_BLOB_OP_NOT_SUPPORTED;
   }
@@ -4139,6 +4924,7 @@ int32_t scalarGetOperatorResultType(SOperatorNode *pOp) {
     case OP_TYPE_MULTI:
     case OP_TYPE_DIV:
     case OP_TYPE_REM:
+    case OP_TYPE_INT_DIV:
       return sclGetMathOperatorResType(pOp);
     case OP_TYPE_MINUS:
       return sclGetMinusOperatorResType(pOp);
@@ -4147,7 +4933,13 @@ int32_t scalarGetOperatorResultType(SOperatorNode *pOp) {
       break;
     case OP_TYPE_BIT_AND:
     case OP_TYPE_BIT_OR:
+    case OP_TYPE_BIT_XOR:
       return sclGetBitwiseOperatorResType(pOp);
+    case OP_TYPE_BIT_LSHIFT:
+    case OP_TYPE_BIT_RSHIFT:
+      return sclGetShiftOperatorResType(pOp);
+    case OP_TYPE_BIT_NOT:
+      return sclGetUnaryBitwiseResType(pOp);
     case OP_TYPE_GREATER_THAN:
     case OP_TYPE_GREATER_EQUAL:
     case OP_TYPE_LOWER_THAN:

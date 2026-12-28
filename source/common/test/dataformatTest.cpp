@@ -531,15 +531,15 @@ TEST(testCase, AllNormTest) {
 
   // ts timestamp,  c1 int,  c2 bigint,  c3 float,  c4 double,  c5 binary(10),  c6 nchar(10),  c7 tinyint,  c8 smallint,
   // c9 bool c10 tinyint unsigned, c11 smallint unsigned, c12 int unsigned, c13 bigint unsigned
-  char *data[14] = {
+  const char *data[14] = {
       "1653694220000", "10", "20", "10.1", "10.1", "binary10", "nchar10", "10", "10", "10", "10", "20", "30", "40"};
 
-  genTestData((const char **)&data, nCols, &pArray);
+  genTestData(data, nCols, &pArray);
 
   tdSTSRowNew(pArray, pTSchema, &row, TD_ROW_TP);
   debugPrintTSRow(row, pTSchema, __func__, __LINE__);
   tdSRowPrint(row, pTSchema, __func__);
-  checkTSRow((const char **)&data, row, pTSchema);
+  checkTSRow(data, row, pTSchema);
 
   taosMemoryFreeClear(row);
   taosArrayDestroy(pArray);
@@ -587,7 +587,8 @@ TEST(testCase, StreamWithoutDotInStbName2) {
 
 TEST(testCase, StreamWithLongStbName) {
   char     ctbName[TSDB_TABLE_NAME_LEN];
-  char    *stbName = "a_simle_stb_name";
+  char     stbNameBuf[] = "a_simle_stb_name";
+  char    *stbName = stbNameBuf;
   uint64_t groupId = UINT64_MAX;
 
   // test basic function
@@ -1199,6 +1200,46 @@ TEST_F(BoundedBlockDecoderTest, DecodesUnfilledVariableColumnAsNull) {
   }
 }
 
+TEST(BoundedBlockEncoderTest, EncodesPrunedColumnsAsNull) {
+  // A projection-pruned (noData) column has neither values nor a bitmap. The WAL response path
+  // serializes such a block as-is, so the encoder must write the missing bitmap itself instead
+  // of reading through NULL.
+  SSDataBlock* source = nullptr;
+  ASSERT_EQ(createDataBlock(&source), TSDB_CODE_SUCCESS);
+
+  SColumnInfoData fixed = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  fixed.info.noData = true;
+  SColumnInfoData variable = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 16, 2);
+  variable.info.noData = true;
+  ASSERT_EQ(blockDataAppendColInfo(source, &fixed), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(source, &variable), TSDB_CODE_SUCCESS);
+  source->info.rows = 3;
+  source->info.capacity = 3;
+
+  std::vector<char> payload(blockGetEncodeSize(source) + 32);
+  int32_t           len = blockEncode(source, payload.data(), payload.size(), 2);
+  ASSERT_GT(len, 0);
+  payload.resize(len);
+
+  SSDataBlock* decoded = nullptr;
+  ASSERT_EQ(createDataBlock(&decoded), TSDB_CODE_SUCCESS);
+  SColumnInfoData decodedFixed = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  SColumnInfoData decodedVariable = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 16, 2);
+  ASSERT_EQ(blockDataAppendColInfo(decoded, &decodedFixed), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataAppendColInfo(decoded, &decodedVariable), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(blockDecodeBounded(decoded, payload.data(), payload.size(), nullptr), TSDB_CODE_SUCCESS);
+  auto* fixedOut = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 0));
+  auto* varOut = static_cast<SColumnInfoData*>(taosArrayGet(decoded->pDataBlock, 1));
+  for (int32_t row = 0; row < 3; ++row) {
+    EXPECT_TRUE(colDataIsNull_s(fixedOut, row));
+    EXPECT_TRUE(colDataIsNull_s(varOut, row));
+  }
+
+  blockDataDestroy(source);
+  blockDataDestroy(decoded);
+}
+
 TEST_F(BoundedBlockDecoderTest, SelectsUnfilledVariableColumnAsNullWithReusedStorage) {
   std::vector<char> unfilled;
   encodeUnfilledVariableColumn(&unfilled);
@@ -1227,6 +1268,19 @@ TEST_F(BoundedBlockDecoderTest, SelectsTimestampRangeWithoutDecodingPastTheBlock
             TSDB_CODE_SUCCESS);
   EXPECT_EQ(end, encoded.data() + blockLen);
   EXPECT_EQ(decoded->info.rows, 0);
+
+  const size_t serializedSize = blockDataGetBufSize(decoded);
+  ASSERT_NE(SIZE_MAX, serializedSize);
+  EXPECT_EQ(sizeof(uint32_t) + 3 * (sizeof(int32_t) + 2 * sizeof(uint8_t)), serializedSize);
+  std::vector<char> serialized(serializedSize + 16, static_cast<char>(0x5A));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataToBuf(serialized.data(), decoded));
+  for (size_t i = serializedSize; i < serialized.size(); ++i) {
+    EXPECT_EQ(static_cast<char>(0x5A), serialized[i]);
+  }
+  int32_t variableLen = -1;
+  memcpy(&variableLen, serialized.data() + serializedSize - sizeof(variableLen), sizeof(variableLen));
+  EXPECT_EQ(0, variableLen);
+
   EXPECT_EQ(blockSpecialDecodeLaterPartBounded(decoded, encoded.data(), encoded.size(), -1, 10, 12, nullptr),
             TSDB_CODE_INVALID_MSG);
   EXPECT_EQ(blockSpecialDecodeLaterPartBounded(decoded, encoded.data(), encoded.size(), 1, 10, 12, nullptr),
@@ -2171,6 +2225,75 @@ TEST(testCase, secDecompressRejectsRawSizeMismatch) {
 
   info.cmprAlg = NO_COMPRESSION;
   EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_INVALID_PARA);
+}
+
+TEST(testCase, secDecompressRejectsInvalidDataType) {
+  // Regression: tDecompressData indexed tDataTypes[] / tDataCompress[] with the
+  // caller-supplied dataType without a range check, and the NOTYPE(0),
+  // DECIMAL(17) and DECIMAL64(21) entries carry a NULL decompress function. An
+  // out-of-range or unsupported type would read out of bounds or call a NULL
+  // function pointer, crashing taosd. The fix rejects them with
+  // TSDB_CODE_FILE_CORRUPTED before any decompression dispatch.
+  uint8_t       in[16] = {0};
+  uint8_t       out[64] = {0};
+  SCompressInfo info = {0};
+  info.originalSize = 8;
+  info.compressedSize = 8;
+  info.cmprAlg = ONE_STAGE_COMP;
+
+  info.dataType = TSDB_DATA_TYPE_MAX;  // == tDataTypes[] length → out of bounds
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  info.dataType = -1;  // negative type
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  info.dataType = TSDB_DATA_TYPE_NULL;  // NOTYPE: decompress function is NULL
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  info.dataType = TSDB_DATA_TYPE_DECIMAL;  // NULL decompress function
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  info.dataType = TSDB_DATA_TYPE_DECIMAL64;  // NULL decompress function
+  EXPECT_EQ(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+
+  // A valid type must pass the bounds check; the decompression itself may still
+  // fail, but never with the "corrupted type" code.
+  info.dataType = TSDB_DATA_TYPE_BIGINT;
+  EXPECT_NE(tDecompressData(in, &info, out, sizeof(out), NULL), TSDB_CODE_FILE_CORRUPTED);
+}
+
+TEST(testCase, secDecompressAcceptsDecimalDefaultCompression) {
+  // DECIMAL / DECIMAL64 have no legacy (tDataTypes) decoder but do have a
+  // new-codec (tDataCompress) decoder. Their default compression is L1 disabled
+  // + L2 zstd, which dispatches through tDataCompress[].decompFunc. A valid
+  // decimal column must round-trip instead of being rejected as FILE_CORRUPTED.
+  const int32_t types[] = {TSDB_DATA_TYPE_DECIMAL, TSDB_DATA_TYPE_DECIMAL64};
+  for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ti++) {
+    int32_t type = types[ti];
+    int32_t bytes = tDataTypes[type].bytes;
+    const int32_t kElems = 3;
+
+    uint8_t src[48] = {0};
+    for (int32_t i = 0; i < kElems; i++) {
+      src[i * bytes] = (uint8_t)(i + 1);  // little-endian values 1, 2, 3
+    }
+
+    uint8_t       compressed[512] = {0};
+    uint8_t       decoded[48] = {0};
+    SCompressInfo cinfo = {0};
+    cinfo.dataType = type;
+    // Default DECIMAL/DECIMAL64 column compression: L1 disabled + L2 zstd (see
+    // createDefaultColCmprByType in tcol.c).
+    uint32_t cmprAlg = 0;
+    SET_COMPRESS(L1_DISABLED, L2_ZSTD, L2_LVL_MEDIUM, cmprAlg);
+    cinfo.cmprAlg = cmprAlg;
+    cinfo.originalSize = kElems * bytes;
+
+    ASSERT_EQ(tCompressData(src, &cinfo, compressed, sizeof(compressed), NULL), 0) << "type=" << type;
+    ASSERT_GT(cinfo.compressedSize, 0) << "type=" << type;
+    EXPECT_EQ(tDecompressData(compressed, &cinfo, decoded, sizeof(decoded), NULL), 0) << "type=" << type;
+    EXPECT_EQ(memcmp(src, decoded, kElems * bytes), 0) << "type=" << type;
+  }
 }
 
 TEST(testCase, secValueColumnDecompressRejectsInvalidType) {

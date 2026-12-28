@@ -24,7 +24,7 @@ This page distinguishes runtime modes, platform prerequisites, and version condi
 | taosX service | Enterprise data task service; Windows/Linux according to the package | Xnode registration, plugins and dependencies, source/target permissions, and data verification |
 | taosX CLI | Separate purposes for `run`, `serve`, `privileges`, and `archive` | Use help for the target version. A service connector does not imply support for all CLI combinations |
 | taosX-Agent | Windows/Linux according to the package; connectors may have further restrictions | Same version as the connected taosX; plugins, source dependencies, and service identity ready |
-| Xnode DSN protection | Linux; not supported on Windows | Aligned component versions, shared keys, and coordinated maintenance restarts |
+| Xnode DSN protection | Linux; Windows Enterprise only, not supported in Windows Community | Aligned component versions, shared keys, and coordinated maintenance restarts |
 | OpenAPI JSON | taosX `/api-doc/openapi.json` | A readable JSON definition does not make every route a stable external contract; Swagger UI depends on build conditions |
 | Resource budgets | Independent budgets for taosX and taosX-Agent | Linux features such as cgroup and nice do not extend to Windows; soft budgets are not hard resource isolation |
 
@@ -49,7 +49,6 @@ These indexes locate guides; they are not cross-platform certification tables. C
 | PI | Windows collection host, PI AF Client 2018+, .NET Framework 4.8+; configure historical and real-time modes separately | [PI](../03-data-ingestion/06-industrial/03-pi/index.md) |
 | AVEVA, KingHistorian, pSpace | Corresponding plugins, source interfaces, and runtime limits; a PI environment is not a substitute | [Industrial Data Collection](../03-data-ingestion/06-industrial/index.md) |
 | MySQL, Oracle, PostgreSQL, SQL Server, MongoDB | Check source version, driver/client, field types, and read method; also check native dependencies for Oracle and other applicable sources | [Databases](../03-data-ingestion/05-databases/index.md) |
-| DM8 | Confirm matching delivery and actual entry points; provide configuration and verification under the applicable conditions, not as the main quick path | [Dameng DM8](../03-data-ingestion/05-databases/04-dm8.md) |
 | InfluxDB, OpenTSDB | Check actual source version, query interface, time, and field restrictions | [InfluxDB](../03-data-ingestion/05-databases/08-influxdb.md), [OpenTSDB](../03-data-ingestion/05-databases/09-opentsdb.md) |
 | CSV, ORC, Parquet | Check read formats, types, paths, and `taosx run`/graphical entry points separately. Export is not a general guarantee of an inverse import process | [File Import](../03-data-ingestion/07-files/index.md), [Publishing and Export](../05-publishing-and-export/index.md) |
 | Kepware, Neuron | Kepware can connect over OPC UA. The corresponding Neuron link goes through eKuiper to taosAdapter and is not a taosX connector | [Industrial Gateways](../03-data-ingestion/06-industrial/07-gateways.md) |
@@ -84,7 +83,6 @@ The table below preserves source versions from existing website compatibility st
 | CSV | Not distinguished by service version | Encoding, format, field types, paths, and execution method |
 | TDengine query | Original statement lists v2.4+, v3.0+ | Confirm the specific source/target version combination, legacy client libraries, schema, and time boundaries. Not universal interoperability among all later versions |
 | TDengine TMQ | Original statement lists v3.0+ | Check source subscription capabilities, snapshots, deletes, and target versions separately; not a cross-version support matrix. Disabling the delete option does not guarantee protection from target deletions; see [Delete propagation limits](../04-migration-and-sync/02-tmq-sync.md#tmq-delete-boundary) |
-| Dameng DM8 | Feature entry points and evaluation materials retained; delivery for the target version still requires confirmation | Do not treat it as the same support conclusion as confirmed sources. See [Dameng DM8](../03-data-ingestion/05-databases/04-dm8.md) |
 
 Source product version ranges, collection platforms, package delivery, and actual verification are four different dimensions. After obtaining support confirmation, record a complete combination using the method below. If version wording is ambiguous, clarify it first. Do not use guessed numbers for production selection.
 

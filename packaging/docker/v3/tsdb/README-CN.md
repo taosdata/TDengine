@@ -6,7 +6,7 @@
 
 ## 项目结构
 
-```
+```text
 source/taos-community/packaging/docker/v3/tsdb/
                               # TDengine TSDB 的 v3.3.8.8+ 的 Docker 构建文件
 │── Dockerfile.base           # 基础镜像的 Dockerfile
@@ -24,7 +24,6 @@ source/taos-community/packaging/docker/v3/tsdb/
 - 确保下载 TDengine TSDB Enterprise 或者 TSDB OSS 版本的安装包到 source/taos-community/packaging/docker/v3/tsdb 目录下
   - [TDengine TSDB Enterprise 下载](https://www.taosdata.com/download-center?product=TDengine+TSDB-Enterprise&version=3.3.8.8&platform=Docker&architecture=x64)
   - [TDengine TSDB OSS 下载](https://www.taosdata.com/download-center?product=TDengine+TSDB-OSS&version=3.3.8.8&platform=Docker&architecture=x64)
-
 
 支持 3.3.6.67 及以后的 3.3.6 企业版构建，安装包支持 `.tar.gz` 和 `.tar.xz`。安装包须与镜像架构匹配：`linux/amd64` 使用 `linux-x64` 包，`linux/arm64` 使用 `linux-arm64` 包。构建企业版基础镜像时需要访问 Debian 软件包仓库，以安装 `openjdk-17-jre-headless` 及其依赖。
 
@@ -172,7 +171,12 @@ docker run -d \
 - 对于 `3.3.8.8` 之前的旧版本，如果历史上已经修改过 root 密码，仍需按旧镜像的方式处理 `.docker-entrypoint-root-password-changed` 标记文件后再启动。
 - 对于 `3.3.8.8` 及以上版本，可以通过 `TAOS_ROOT_PASSWORD` 或 `TAOS_ROOT_PASSWORD_FILE` 提供当前实际密码，容器也可以直接升级；但如果之前修改过 root 密码，在重启容器、重建 Pod 或升级镜像之前，仍需确保部署配置中的密码与数据库实际密码一致，否则依赖 SQL 认证的健康检查以及其他使用 root 账号鉴权的组件可能会失败。
 
+## 自动注册节点
+
+入口脚本在首次部署时尝试创建可选的 SNODE、QNODE 和 XNODE。重试后注册仍失败时，脚本会记录告警并继续启动。使用已有数据卷启动时，入口脚本保留现有节点配置。如果需要补建注册失败的节点，或在已有部署上启用 taosX，请手动注册所需节点（taosX 使用 `CREATE XNODE`）。
+
 ## 其他部署方式
+
 更多部署方式可以参考 [TDengine Docker 部署](https://docs.taosdata.com/operation/deployment/#docker-%E9%83%A8%E7%BD%B2)。
 
 ## 镜像修改验证流程

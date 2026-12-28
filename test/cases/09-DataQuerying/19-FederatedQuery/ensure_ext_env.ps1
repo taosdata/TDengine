@@ -2331,11 +2331,120 @@ function Install-SqlServerEngine {
     }
 }
 
+function Invoke-SqlServerSqlCmd {
+    param(
+        [string]$SqlCmd,
+        [string[]]$Arguments,
+        [int]$TimeoutSec = 10
+    )
+    $outFile = Join-Path $env:TEMP ("fq-sqlcmd-{0}.out" -f [guid]::NewGuid().ToString('N'))
+    $errFile = Join-Path $env:TEMP ("fq-sqlcmd-{0}.err" -f [guid]::NewGuid().ToString('N'))
+    try {
+        $encodedArguments = @($Arguments | ForEach-Object {
+            $value = [string]$_
+            if ($value -match '[\s"]') {
+                '"' + ($value -replace '"', '\"') + '"'
+            } else {
+                $value
+            }
+        })
+        $proc = Start-Process -FilePath $SqlCmd `
+            -ArgumentList ($encodedArguments -join ' ') `
+            -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $null = $proc.Handle
+        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+            # A broken SQL Server login path can leave sqlcmd blocked well
+            # beyond its -l option.  Bound the probe and kill the full tree so
+            # a Windows runner slot cannot remain wedged in "canceling".
+            try {
+                & taskkill.exe /f /t /pid $proc.Id *> $null
+            } catch {
+                # The process may exit between WaitForExit and taskkill.
+            }
+            try {
+                [void]$proc.WaitForExit(5000)
+            } catch {
+                # The process object is no longer available.
+            }
+            return [pscustomobject]@{ ExitCode = 124; TimedOut = $true }
+        }
+        return [pscustomobject]@{ ExitCode = [int]$proc.ExitCode; TimedOut = $false }
+    } catch {
+        return [pscustomobject]@{ ExitCode = 125; TimedOut = $false }
+    } finally {
+        Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Test-SqlServerLogin {
     param([string]$SqlCmd, [string]$HostName, [int]$Port, [int]$TimeoutSec = 5)
-    $out = & $SqlCmd -S "$HostName,$Port" -U $SqlServerUser -P $SqlServerPass `
-                     -C -b -l $TimeoutSec -Q 'SELECT 1' 2>&1
-    return ($LASTEXITCODE -eq 0)
+    $result = Invoke-SqlServerSqlCmd -SqlCmd $SqlCmd -TimeoutSec ($TimeoutSec + 5) -Arguments @(
+        '-S', "$HostName,$Port",
+        '-U', $SqlServerUser,
+        '-P', $SqlServerPass,
+        '-C', '-b', '-l', [string]$TimeoutSec,
+        '-Q', 'SELECT 1'
+    )
+    return ($result.ExitCode -eq 0)
+}
+
+function Test-SqlServerIntegratedLogin {
+    param([string]$SqlCmd, [string]$HostName, [int]$Port, [int]$TimeoutSec = 5)
+    $result = Invoke-SqlServerSqlCmd -SqlCmd $SqlCmd -TimeoutSec ($TimeoutSec + 5) -Arguments @(
+        '-S', "$HostName,$Port",
+        '-E',
+        '-C', '-b', '-l', [string]$TimeoutSec,
+        '-Q', 'SELECT 1'
+    )
+    return ($result.ExitCode -eq 0)
+}
+
+function Set-SqlServerTestLoginPolicy {
+    param([string]$SqlCmd, [int]$Port)
+
+    # The negative authentication cases deliberately submit wrong passwords
+    # for SA.  A domain/Windows password policy can then lock SA, turning all
+    # later SQL Server cases into false environment failures.  This instance
+    # is local and disposable, so keep its test login enabled and exempt from
+    # lockout/expiration while still requiring the configured password.
+    $login = '[' + $SqlServerUser.Replace(']', ']]') + ']'
+    $policySql = "ALTER LOGIN $login WITH CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF; " +
+                 "ALTER LOGIN $login ENABLE;"
+
+    if (Test-SqlServerLogin $SqlCmd '127.0.0.1' $Port) {
+        $result = Invoke-SqlServerSqlCmd -SqlCmd $SqlCmd -TimeoutSec 15 -Arguments @(
+            '-S', "127.0.0.1,$Port",
+            '-U', $SqlServerUser,
+            '-P', $SqlServerPass,
+            '-C', '-b',
+            '-Q', $policySql
+        )
+        if ($result.ExitCode -eq 0) {
+            Info "SQL Server: test login $SqlServerUser is enabled with lockout disabled."
+            return $true
+        }
+    }
+
+    # A previous negative-auth case may already have locked the login.  The
+    # runner is LocalSystem and is provisioned as a SQL Server administrator,
+    # so integrated authentication can reset and unlock the disposable login.
+    if (Test-SqlServerIntegratedLogin $SqlCmd '127.0.0.1' $Port) {
+        $escapedPassword = $SqlServerPass.Replace("'", "''")
+        $repairSql = $policySql +
+                     " ALTER LOGIN $login WITH PASSWORD = N'$escapedPassword' UNLOCK;"
+        $result = Invoke-SqlServerSqlCmd -SqlCmd $SqlCmd -TimeoutSec 15 -Arguments @(
+            '-S', "127.0.0.1,$Port",
+            '-E', '-C', '-b',
+            '-Q', $repairSql
+        )
+        if (($result.ExitCode -eq 0) -and (Test-SqlServerLogin $SqlCmd '127.0.0.1' $Port)) {
+            Info "SQL Server: reset and unlocked test login $SqlServerUser."
+            return $true
+        }
+    }
+
+    return $false
 }
 
 function Reset-SqlServerEnv {
@@ -2344,8 +2453,17 @@ function Reset-SqlServerEnv {
     $sql = "DECLARE @sql NVARCHAR(MAX) = N''; " +
            "SELECT @sql += N'ALTER DATABASE [' + name + N'] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [' + name + N'];' " +
            "FROM sys.databases WHERE database_id > 4; EXEC sp_executesql @sql;"
-    & $SqlCmd -S "$HostName,$Port" -U $SqlServerUser -P $SqlServerPass `
-              -C -b -Q $sql 2>&1 | Out-Null
+    $result = Invoke-SqlServerSqlCmd -SqlCmd $SqlCmd -TimeoutSec 30 -Arguments @(
+        '-S', "$HostName,$Port",
+        '-U', $SqlServerUser,
+        '-P', $SqlServerPass,
+        '-C', '-b',
+        '-Q', $sql
+    )
+    if ($result.TimedOut) {
+        Warn "SQL Server @ ${HostName}:${Port}: database reset timed out."
+    }
+    return ($result.ExitCode -eq 0)
 }
 
 function Ensure-SqlServer {
@@ -2364,7 +2482,8 @@ function Ensure-SqlServer {
         if ($svc -and $svc.Status -ne 'Running') { Start-Service $svc.Name }
         $deadline = [DateTimeOffset]::UtcNow.AddSeconds(120)
         while ([DateTimeOffset]::UtcNow -lt $deadline) {
-            if (Test-SqlServerLogin $sqlcmd $SqlServerHost $port 3) {
+            if ((Test-PortOpen $port) -and
+                (Set-SqlServerTestLoginPolicy $sqlcmd $port)) {
                 Info "SQL Server ${Ver}: quick restart complete."
                 return
             }
@@ -2391,14 +2510,41 @@ function Ensure-SqlServer {
     # Recreate it (with the service account's ACL) if a cleanup removed it.
     Initialize-SqlServerDataDir $SqlServerInstance
 
-    if ((Test-PortOpen $port) -and (Test-SqlServerLogin $sqlcmd $SqlServerHost $port)) {
+    $portOpen = Test-PortOpen $port
+    if ($portOpen -and (Test-SqlServerLogin $sqlcmd $SqlServerHost $port)) {
+        if (-not (Set-SqlServerTestLoginPolicy $sqlcmd $port)) {
+            Err "SQL Server ${Ver}: cannot disable login lockout for test user $SqlServerUser."
+            $script:OverallOk = $false
+            return
+        }
         Info "SQL Server ${Ver}: already running at ${SqlServerHost}:${port}."
-        Reset-SqlServerEnv $sqlcmd $SqlServerHost $port
+        if (-not (Reset-SqlServerEnv $sqlcmd $SqlServerHost $port)) {
+            Err "SQL Server ${Ver}: could not reset test databases."
+            $script:OverallOk = $false
+        }
         return
     }
 
-    # Local instance: start it if installed, install it otherwise.
     $svc = Get-SqlServerInstanceService $SqlServerInstance
+    if ($portOpen -and $svc) {
+        # First try to repair an account already locked by a negative-auth
+        # case.  Restarting the service does not clear SQL Server's lockout.
+        if (Set-SqlServerTestLoginPolicy $sqlcmd $port) {
+            Info "SQL Server ${Ver}: repaired test login at ${SqlServerHost}:${port}."
+            if (-not (Reset-SqlServerEnv $sqlcmd $SqlServerHost $port)) {
+                Err "SQL Server ${Ver}: could not reset test databases."
+                $script:OverallOk = $false
+            }
+            return
+        }
+        # A listening socket only proves that sqlservr owns the port.  A hung
+        # login subsystem or a stale worker can leave the port open while every
+        # login fails.  Restart the instance before retrying the probe.
+        Warn "SQL Server ${Ver}: port $port is open but login failed; restarting $($svc.Name)."
+        Restart-Service $svc.Name -Force -ErrorAction SilentlyContinue
+    }
+
+    # Local instance: start it if installed, install it otherwise.
     if (-not $svc) {
         Install-SqlServerEngine $SqlServerInstance $port
         $svc = Get-SqlServerInstanceService $SqlServerInstance
@@ -2416,9 +2562,14 @@ function Ensure-SqlServer {
 
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds(120)
     while ([DateTimeOffset]::UtcNow -lt $deadline) {
-        if ((Test-PortOpen $port) -and (Test-SqlServerLogin $sqlcmd '127.0.0.1' $port 3)) {
-            Reset-SqlServerEnv $sqlcmd '127.0.0.1' $port
-            Info "SQL Server ${Ver}: ready."
+        if ((Test-PortOpen $port) -and
+            (Set-SqlServerTestLoginPolicy $sqlcmd $port)) {
+            if (-not (Reset-SqlServerEnv $sqlcmd '127.0.0.1' $port)) {
+                Err "SQL Server ${Ver}: could not reset test databases."
+                $script:OverallOk = $false
+            } else {
+                Info "SQL Server ${Ver}: ready."
+            }
             return
         }
         Start-Sleep -Seconds 2
@@ -3104,45 +3255,68 @@ function Install-OracleFree {
     [System.IO.File]::WriteAllLines($rsp, $lines, (New-Object System.Text.UTF8Encoding($false)))
 
     $log = Join-Path $BaseDir 'setup.log'
-    Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
     Info "Oracle ${Ver}: running setup.exe silently (this takes 20-60 minutes) ..."
     # InstallShield forwards one /v payload to MSI; repeated /v options lose
     # the response-file/log arguments and can exit after prerequisite setup.
     $setupArgs = '/s /v"RSP_FILE=' + $rsp + ' /L*v ' + $log + ' /qn"'
     $started = Get-Date
-    $proc = Start-Process -FilePath $setup -WorkingDirectory $media `
-        -ArgumentList $setupArgs -PassThru
 
     # setup.exe is only a launcher: poll the MSI log for the completion
-    # marker, which is written when the database creation has finished too.
+    # marker, which is written when the database creation has finished too. A
+    # fresh machine may need one launcher run just to install VC++ Runtime;
+    # that run exits successfully without starting the Oracle MSI, so rerun it.
     $deadline = (Get-Date).AddMinutes(90)
     $status = -1
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 10
-        if (Test-Path $log) {
-            $tail = Read-OracleLogTail $log
-            # MSI localizes the product-completion sentence on Chinese hosts.
-            # Match the numeric main-engine result after the launcher exits too.
-            if ($tail -match 'Installation success or error status:\s*(-?\d+)' -or
-                ($proc.HasExited -and $tail -match 'MSI \(s\).*MainEngineThread is returning (-?\d+)')) {
-                $status = [int]$Matches[1]
-                break
-            }
-            if ($tail -match 'MainEngineThread is returning ([1-9]\d*)') {
-                $status = [int]$Matches[1]
-                if ($status -notin @(1641, 3010)) {
-                    break
+    :startInstaller for ($attempt = 1; $attempt -le 2; $attempt++) {
+        Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+        if ($attempt -gt 1) {
+            Info "Oracle ${Ver}: prerequisite setup finished; starting the database installer again ..."
+        }
+        $proc = Start-Process -FilePath $setup -WorkingDirectory $media `
+            -ArgumentList $setupArgs -PassThru
+        $launcherExitedAt = $null
+
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 10
+            if (Test-Path $log) {
+                $tail = Read-OracleLogTail $log
+                # MSI localizes the product-completion sentence on Chinese
+                # hosts. Match the numeric main-engine result after the
+                # launcher exits too.
+                if ($tail -match 'Installation success or error status:\s*(-?\d+)' -or
+                    ($proc.HasExited -and $tail -match 'MSI \(s\).*MainEngineThread is returning (-?\d+)')) {
+                    $status = [int]$Matches[1]
+                    break startInstaller
                 }
-                $status = -1
+                if ($tail -match 'MainEngineThread is returning ([1-9]\d*)') {
+                    $status = [int]$Matches[1]
+                    if ($status -notin @(1641, 3010)) {
+                        break startInstaller
+                    }
+                    $status = -1
+                }
+                $launcherExitedAt = $null
+                continue
+            }
+
+            if ($proc.HasExited) {
+                if ($proc.ExitCode -notin @(0, 1641, 3010)) {
+                    throw "Oracle setup.exe exited with $($proc.ExitCode) and wrote no log at $log"
+                }
+                if ($null -eq $launcherExitedAt) {
+                    $launcherExitedAt = Get-Date
+                } elseif (((Get-Date) - $launcherExitedAt).TotalSeconds -ge 30) {
+                    if ($attempt -ge 2) {
+                        throw "Oracle setup.exe exited without starting the MSI installer; no log at $log"
+                    }
+                    continue startInstaller
+                }
+            } else {
+                $launcherExitedAt = $null
             }
         }
-        if ($proc.HasExited -and $proc.ExitCode -ne 0) {
-            # The launcher only fails early (bad arguments, missing media);
-            # the MSI state is still the authority, so keep waiting for the
-            # log until the deadline unless it is clearly absent.
-            if (-not (Test-Path $log)) {
-                throw "Oracle setup.exe exited with $($proc.ExitCode) and wrote no log at $log"
-            }
+        if ((Get-Date) -ge $deadline) {
+            break startInstaller
         }
     }
     # The response file carries the admin password in clear text.

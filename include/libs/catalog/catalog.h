@@ -132,6 +132,33 @@ typedef struct STablesReq {
   uint8_t autoCreate;  // 0x0 not auto create, 0x01 auto create
 } STablesReq;
 
+typedef struct {
+  SName   name;
+  uint8_t flags;  // TABLE_COLUMN_RANGE_FLAG_*
+  char    colName[TSDB_COL_NAME_LEN];
+  /*
+   * Set by the catalog when this job has already dispatched a sample request for the table.
+   * Several meta tasks of one job can race on the same table before any response refreshes the
+   * cache; the first dispatch carries the sample and the rest degrade to plain meta fetches,
+   * so the vnode sampler runs once per job instead of once per racing task.
+   */
+  bool    sampleRequested;
+} STableRangeReq;
+
+typedef struct {
+  bool    have;
+  bool    expired;
+  int8_t  type;
+  int16_t colId;
+  int64_t lo;
+  int64_t hi;
+  int64_t rows;
+  int64_t distinct;
+  int64_t sampledAtMs;
+} SCatalogColumnRange;
+
+#define CTG_COLUMN_RANGE_TTL_MS (60 * 1000)
+
 typedef struct SCatalogReq {
   SArray* pDbVgroup;      // element is db full name
   SArray* pDbCfg;         // element is db full name
@@ -151,6 +178,7 @@ typedef struct SCatalogReq {
   SArray* pVStbRefDbs;       // element is SName
   SArray* pExtSourceCheck;   // element is char[TSDB_TABLE_NAME_LEN]  -  Phase A: probe source by name
   SArray* pExtTableMeta;     // element is SExtTableMetaReq            -  Phase B: resolve ext table schema
+  SArray* pTableRanges;      // element is STableRangeReq; optional column-range sample per table
   bool    qNodeRequired;     // valid qnode
   bool    dNodeRequired;     // valid dnode
   bool    svrVerRequired;
@@ -160,6 +188,16 @@ typedef struct SCatalogReq {
   bool    cloned;
   bool    forceFetchViewMeta;
 } SCatalogReq;
+
+/*
+ * Cached column-range sample. One entry per (account, db, table, column); a miss or an expired
+ * entry makes the table-meta fetch carry the sample request, and a fresh entry is served without
+ * touching the server. The sample itself is the same [min, max] the value-range plan uses.
+ */
+int32_t catalogGetCachedColumnRange(SCatalog* pCtg, const SName* pName, const char* colName,
+                                    SCatalogColumnRange* pRange);
+int32_t catalogPutCachedColumnRange(SCatalog* pCtg, const SName* pName, const char* colName,
+                                    const STableColumnRangeRsp* pRsp);
 
 typedef struct SMetaRes {
   int32_t code;
@@ -275,6 +313,9 @@ int32_t catalogInit(SCatalogCfg* cfg);
  */
 int32_t catalogGetHandle(int64_t clusterId, SCatalog** catalogHandle);
 
+// Return the cluster's reusable stream compiler handle after synchronously clearing its metadata.
+int32_t catalogGetStreamReloadHandle(int64_t clusterId, SCatalog** catalogHandle);
+
 int32_t catalogGetDBVgVersion(SCatalog* pCtg, const char* dbFName, int32_t* version, int64_t* dbId, int32_t* tableNum, int64_t* stateTs);
 
 /**
@@ -355,6 +396,17 @@ int32_t catalogGetCachedTableVgMeta(SCatalog* pCtg, const SName* pTableName,    
  */
 int32_t catalogRefreshDBVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName);
 
+/**
+ * Refresh a system database's cached vgroup info only when mnode reports that
+ * the cached vgroup version is stale. Passes the cached version to mnode so an
+ * unchanged cluster does not rebuild or serialize the full vgroup list.
+ * @param pCtg (input, got with catalogGetHandle)
+ * @param pConn (input, rpc info)
+ * @param dbFName (input, db full name)
+ * @return error code
+ */
+int32_t catalogRefreshSysDbVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName);
+
 int32_t catalogChkTbMetaVersion(SCatalog* pCtg, SRequestConnInfo* pConn, SArray* pTables);
 
 /**
@@ -414,6 +466,9 @@ int32_t catalogGetTableHashVgroup(SCatalog* pCatalog, SRequestConnInfo* pConn, c
  * @return error code
  */
 int32_t catalogGetAllMeta(SCatalog* pCatalog, SRequestConnInfo* pConn, const SCatalogReq* pReq, SMetaData* pRsp);
+
+// Fetch the complete virtual-table reference graph on the calling thread.
+int32_t catalogGetVStbRefsSync(SCatalog* pCtg, SRequestConnInfo* pConn, const SCatalogReq* req, SArray** refs);
 
 int32_t catalogAsyncGetAllMeta(SCatalog* pCtg, SRequestConnInfo* pConn, const SCatalogReq* pReq, catalogCallback fp,
                                void* param, int64_t* jobId);

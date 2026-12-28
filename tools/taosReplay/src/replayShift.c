@@ -270,8 +270,20 @@ static bool shiftFormatTimestamp(const SShiftTs *ts, int64_t shiftUs, char *out,
 
   char fracBuf[16];
   fracBuf[0] = '\0';
-  if (ts->fracDigits > 0) {
+  if (ts->fracDigits > 0 || frac != 0) {
     int32_t digits = ts->fracDigits > 6 ? 6 : ts->fracDigits;
+    if (frac != 0) {
+      /* A fractional shift must not be dropped just because the recorded literal had
+       * no fraction; extend the output precision to the microseconds actually used. */
+      int32_t need = 6;
+      int64_t probe = frac;
+      while (need > 1 && probe % 10 == 0) {
+        probe /= 10;
+        --need;
+      }
+      if (ts->fracDigits == 0 && need < 3) need = 3;
+      if (need > digits) digits = need;
+    }
     int64_t scaled = frac;
     for (int32_t i = digits; i < 6; ++i) scaled /= 10;
     (void)snprintf(fracBuf, sizeof(fracBuf), ".%0*lld", digits, (long long)scaled);
@@ -421,8 +433,146 @@ int64_t replayRoundCycleUs(int64_t spanUs) {
   return (spanUs > 0 ? spanUs : 0) + REPLAY_ROUND_GAP_US;
 }
 
-int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t dataMinUs, int64_t spanUs, int32_t round) {
-  return startTimeUs - dataMinUs + (int64_t)round * replayRoundCycleUs(spanUs);
+int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t anchorUs, int64_t spanUs, int32_t round) {
+  /* anchorUs is the recorded instant that maps onto startTimeUs: usually the wall
+   * clock at the timeline origin, so every write keeps (data_ts - write_wall_ts). */
+  return startTimeUs - anchorUs + (int64_t)round * replayRoundCycleUs(spanUs);
+}
+
+bool replayParseAlignInterval(const char *text, int64_t *outUs) {
+  if (text == NULL || outUs == NULL) return false;
+  const char *p = text;
+  while (shiftIsSpace(*p)) ++p;
+  if (!shiftIsDigit(*p)) return false;
+  int64_t value = 0;
+  while (shiftIsDigit(*p)) {
+    int32_t digit = *p - '0';
+    if (value > (INT64_MAX - digit) / 10) return false;
+    value = value * 10 + digit;
+    ++p;
+  }
+  while (shiftIsSpace(*p)) ++p;
+  int64_t multiplier = SHIFT_US_PER_SEC;
+  if (*p != '\0') {
+    const char *unit = p;
+    while (*p != '\0' && !shiftIsSpace(*p)) ++p;
+    size_t unitLen = (size_t)(p - unit);
+    while (shiftIsSpace(*p)) ++p;
+    if (*p != '\0') return false;
+    if (unitLen == 2 && (unit[1] == 's' || unit[1] == 'S')) {
+      if (unit[0] == 'u' || unit[0] == 'U') {
+        multiplier = 1;
+      } else if (unit[0] == 'm' || unit[0] == 'M') {
+        multiplier = 1000;
+      } else {
+        return false;
+      }
+    } else if (unitLen == 1) {
+      if (unit[0] == 's' || unit[0] == 'S') {
+        multiplier = SHIFT_US_PER_SEC;
+      } else if (unit[0] == 'm' || unit[0] == 'M') {
+        multiplier = SHIFT_US_PER_SEC * 60;
+      } else if (unit[0] == 'h' || unit[0] == 'H') {
+        multiplier = SHIFT_US_PER_SEC * 3600;
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  if (value <= 0 || value > INT64_MAX / multiplier) return false;
+  *outUs = value * multiplier;
+  return true;
+}
+
+static int64_t shiftFloorMod(int64_t value, int64_t intervalUs) {
+  int64_t remainder = value % intervalUs;
+  if (remainder < 0) remainder += intervalUs;
+  return remainder;
+}
+
+int64_t replayAlignShiftUs(int64_t shiftUs, int64_t intervalUs) {
+  if (intervalUs <= 0) return shiftUs;
+  int64_t remainder = shiftFloorMod(shiftUs, intervalUs);
+  if (remainder == 0) return shiftUs;
+  if (remainder <= intervalUs / 2) return shiftUs - remainder;
+  if (shiftUs > INT64_MAX - (intervalUs - remainder)) return shiftUs - remainder;
+  return shiftUs + (intervalUs - remainder);
+}
+
+int64_t replayAlignShiftUpUs(int64_t shiftUs, int64_t intervalUs) {
+  if (intervalUs <= 0) return shiftUs;
+  int64_t remainder = shiftFloorMod(shiftUs, intervalUs);
+  if (remainder == 0) return shiftUs;
+  if (shiftUs > INT64_MAX - (intervalUs - remainder)) return INT64_MAX;
+  return shiftUs + (intervalUs - remainder);
+}
+
+int64_t replayAlignCycleUs(int64_t cycleUs, int64_t intervalUs) {
+  if (intervalUs <= 0) return cycleUs;
+  if (cycleUs <= 0) return intervalUs;
+  int64_t remainder = cycleUs % intervalUs;
+  if (remainder == 0) return cycleUs;
+  if (cycleUs > INT64_MAX - (intervalUs - remainder)) return INT64_MAX;
+  return cycleUs + (intervalUs - remainder);
+}
+
+bool replayCheckedAddI64(int64_t a, int64_t b, int64_t *out) {
+  if (out == NULL) return false;
+  if (b > 0 && a > INT64_MAX - b) return false;
+  if (b < 0 && a < INT64_MIN - b) return false;
+  *out = a + b;
+  return true;
+}
+
+bool replayCheckedSubI64(int64_t a, int64_t b, int64_t *out) {
+  if (out == NULL) return false;
+  if (b > 0 && a < INT64_MIN + b) return false;
+  if (b < 0 && a > INT64_MAX + b) return false;
+  *out = a - b;
+  return true;
+}
+
+bool replayCheckedMulI64(int64_t a, int64_t b, int64_t *out) {
+  if (out == NULL) return false;
+  if (a == 0 || b == 0) {
+    *out = 0;
+    return true;
+  }
+  if (a > 0) {
+    if (b > 0) {
+      if (a > INT64_MAX / b) return false;
+    } else if (b < INT64_MIN / a) {
+      return false;
+    }
+  } else {
+    if (b > 0) {
+      if (a < INT64_MIN / b) return false;
+    } else if (b < INT64_MAX / a) {
+      return false;
+    }
+  }
+  *out = a * b;
+  return true;
+}
+
+bool replayPlanAlignedStart(int64_t rawStartUs, int64_t anchorUs, int64_t intervalUs, bool isNow,
+                            int64_t *alignedStartUs, int64_t *alignedShiftUs,
+                            bool *waitForAlignedStart) {
+  if (alignedStartUs == NULL || alignedShiftUs == NULL) return false;
+  int64_t rawShiftUs = 0;
+  if (!replayCheckedSubI64(rawStartUs, anchorUs, &rawShiftUs)) return false;
+  int64_t alignedShiftUsValue = isNow ? replayAlignShiftUpUs(rawShiftUs, intervalUs)
+                                      : replayAlignShiftUs(rawShiftUs, intervalUs);
+  int64_t alignedStartUsValue = 0;
+  if (!replayCheckedAddI64(anchorUs, alignedShiftUsValue, &alignedStartUsValue)) return false;
+  *alignedStartUs = alignedStartUsValue;
+  *alignedShiftUs = alignedShiftUsValue;
+  if (waitForAlignedStart != NULL) {
+    *waitForAlignedStart = isNow && alignedStartUsValue > rawStartUs;
+  }
+  return true;
 }
 
 int64_t replayWallClockWaitUs(int64_t startTimeUs, int64_t cycleUs, int32_t round, int64_t nowUs) {

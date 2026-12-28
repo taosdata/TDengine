@@ -25,6 +25,8 @@
 #include "trpc.h"
 
 SCatalogMgmt gCtgMgmt = {0};
+static SRWLatch  catalogLifecycleLock;
+static uintptr_t catalogTimerGeneration;
 
 int32_t ctgGetDBVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName, SCtgDBCache** dbCache,
                        SDBVgInfo** pInfo, bool* exists) {
@@ -98,6 +100,54 @@ int32_t ctgRefreshDBVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* 
 
   CTG_ERR_RET(ctgUpdateVgroupEnqueue(pCtg, dbFName, DbOut.dbId, DbOut.dbVgroup, true));
 
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t ctgRefreshSysDbVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName) {
+  int32_t      code = 0;
+  SCtgDBCache* dbCache = NULL;
+
+  CTG_ERR_RET(ctgAcquireVgInfoFromCache(pCtg, dbFName, &dbCache));
+
+  SUseDbOutput     DbOut = {0};
+  SBuildUseDBInput input = {0};
+  tstrncpy(input.db, dbFName, tListLen(input.db));
+  input.vgVersion = CTG_DEFAULT_INVALID_VERSION;
+  input.numOfTable = 0;
+
+  if (NULL != dbCache) {
+    input.dbId = dbCache->dbId;
+    input.vgVersion = dbCache->vgCache.vgInfo->vgVersion;
+    ctgReleaseVgInfoToCache(pCtg, dbCache);
+  }
+
+  code = ctgGetDBVgInfoFromMnode(pCtg, pConn, &input, &DbOut, NULL);
+  if (code) {
+    CTG_ERR_RET(code);
+  }
+
+  if (NULL == DbOut.dbVgroup) {
+    return TSDB_CODE_CTG_INTERNAL_ERROR;
+  }
+
+  if (NULL == DbOut.dbVgroup->vgHash) {
+    if (DbOut.dbVgroup->vgVersion == input.vgVersion) {
+      // mnode returns no vgroup list when the cached version is current.
+      freeVgInfo(DbOut.dbVgroup);
+      return TSDB_CODE_SUCCESS;
+    }
+    // The version changed but the cluster now has no user vgroups (e.g. the
+    // last database was dropped). Allocate an empty hash so the stale cached
+    // list is replaced instead of being ignored as an unchanged response.
+    DbOut.dbVgroup->vgHash = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_ENTRY_LOCK);
+    if (NULL == DbOut.dbVgroup->vgHash) {
+      int32_t oom = terrno;
+      freeVgInfo(DbOut.dbVgroup);
+      return oom;
+    }
+  }
+
+  CTG_ERR_RET(ctgUpdateVgroupEnqueue(pCtg, dbFName, DbOut.dbId, DbOut.dbVgroup, true));
   return TSDB_CODE_SUCCESS;
 }
 
@@ -801,7 +851,8 @@ static void ctgResetCacheTimerImpl(void) {
     return;
   }
 
-  if (taosTmrReset(ctgProcessTimerEvent, CTG_DEFAULT_CACHE_MON_MSEC, NULL, gCtgMgmt.timer, &gCtgMgmt.cacheTimer)) {
+  if (taosTmrReset(ctgProcessTimerEvent, CTG_DEFAULT_CACHE_MON_MSEC, (void*)catalogTimerGeneration,
+                   gCtgMgmt.timer, &gCtgMgmt.cacheTimer)) {
     qError("reset catalog cache monitor timer error, timer stopped");
   }
 }
@@ -814,9 +865,12 @@ void ctgResetCacheTimer(void) {
 
 void ctgProcessTimerEvent(void *param, void *tmrId) {
   CTG_API_NENTER();
+  // Stopping a timer does not cancel callbacks already dispatched by an earlier initialization.
+  if (!gCtgMgmt.pCluster || (uintptr_t)param != catalogTimerGeneration) {
+    CTG_API_NLEAVE();
+  }
 
-  (void)ctgdShowCacheInfo();
-  (void)ctgdShowStatInfo();
+  ctgdShowCacheAndStatLocked();
 
   int32_t cacheMaxSize = atomic_load_32(&tsMetaCacheMaxSize);
   if (cacheMaxSize >= 0) {
@@ -827,7 +881,7 @@ void ctgProcessTimerEvent(void *param, void *tmrId) {
     qDebug("catalog cache size: %" PRIu64"B, maxCaseSize:%dMB, %s", cacheSize, cacheMaxSize, overflow ? "overflow" : "NO overflow");
 
     if (overflow) {
-      int32_t code = ctgClearCacheEnqueue(NULL, true, false, false, false);
+      int32_t code = ctgClearCacheEnqueue(NULL, true, false);
       if (code) {
         qError("clear cache enqueue failed, error:%s", tstrerror(code));
         ctgResetCacheTimerImpl();
@@ -917,12 +971,23 @@ _return:
 
 int32_t catalogInit(SCatalogCfg* cfg) {
   qInfo("catalog init");
+  int32_t   code = TSDB_CODE_SUCCESS;
+  bool      semReady = false;
+  SHashObj* clusters = NULL;
+  taosWLockLatch(&catalogLifecycleLock);
+  CTG_LOCK(CTG_WRITE, &gCtgMgmt.lock);
   if (gCtgMgmt.pCluster) {
+    CTG_UNLOCK(CTG_WRITE, &gCtgMgmt.lock);
+    taosWUnLockLatch(&catalogLifecycleLock);
     qError("catalog already initialized");
     CTG_ERR_RET(TSDB_CODE_CTG_INVALID_INPUT);
   }
 
-  TAOS_MEMSET(&gCtgMgmt, 0, sizeof(gCtgMgmt));
+  atomic_store_8((int8_t*)&gCtgMgmt.exit, false);
+  TAOS_MEMSET(&gCtgMgmt.cfg, 0, sizeof(gCtgMgmt.cfg));
+  TAOS_MEMSET(&gCtgMgmt.queue, 0, sizeof(gCtgMgmt.queue));
+  TAOS_MEMSET(&gCtgMgmt.statInfo, 0, sizeof(gCtgMgmt.statInfo));
+  gCtgMgmt.jobPool = -1;
 
   if (cfg) {
     TAOS_MEMCPY(&gCtgMgmt.cfg, cfg, sizeof(*cfg));
@@ -969,52 +1034,86 @@ int32_t catalogInit(SCatalogCfg* cfg) {
     gCtgMgmt.cfg.tsmaRentSec = CTG_DEFAULT_RENT_SECOND;
   }
 
-  gCtgMgmt.pCluster = taosHashInit(CTG_DEFAULT_CACHE_CLUSTER_NUMBER, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT),
-                                   false, HASH_ENTRY_LOCK);
-  if (NULL == gCtgMgmt.pCluster) {
+  clusters = taosHashInit(CTG_DEFAULT_CACHE_CLUSTER_NUMBER, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY),
+                          false, HASH_ENTRY_LOCK);
+  if (NULL == clusters) {
     qError("taosHashInit %d cluster cache failed", CTG_DEFAULT_CACHE_CLUSTER_NUMBER);
-    CTG_ERR_RET(TSDB_CODE_CTG_INTERNAL_ERROR);
+    code = TSDB_CODE_CTG_INTERNAL_ERROR;
+    goto fail;
   }
 
   if (tsem_init(&gCtgMgmt.queue.reqSem, 0, 0)) {
     qError("tsem_init failed, terror:%s", tstrerror(terrno));
-    CTG_ERR_RET(TSDB_CODE_CTG_SYS_ERROR);
+    code = TSDB_CODE_CTG_SYS_ERROR;
+    goto fail;
   }
+  semReady = true;
 
   gCtgMgmt.queue.head = taosMemoryCalloc(1, sizeof(SCtgQNode));
   if (NULL == gCtgMgmt.queue.head) {
     qError("calloc %d failed", (int32_t)sizeof(SCtgQNode));
-    CTG_ERR_RET(terrno);
+    code = terrno ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    goto fail;
   }
   gCtgMgmt.queue.tail = gCtgMgmt.queue.head;
 
   gCtgMgmt.jobPool = taosOpenRef(200, ctgFreeJob);
   if (gCtgMgmt.jobPool < 0) {
-    qError("taosOpenRef failed, error:%s", tstrerror(terrno));
-    CTG_ERR_RET(terrno);
+    code = gCtgMgmt.jobPool;
+    qError("taosOpenRef failed, error:%s", tstrerror(code));
+    goto fail;
   }
 
   gCtgMgmt.timer = taosTmrInit(0, 0, 0, "catalog");
   if (NULL == gCtgMgmt.timer) {
     qError("init timer failed, error:%s", tstrerror(terrno));
-    CTG_ERR_RET(terrno);
+    code = terrno ? terrno : TSDB_CODE_CTG_SYS_ERROR;
+    goto fail;
   }
 
-  gCtgMgmt.cacheTimer = taosTmrStart(ctgProcessTimerEvent, CTG_DEFAULT_CACHE_MON_MSEC, NULL, gCtgMgmt.timer);
+  ++catalogTimerGeneration;
+  gCtgMgmt.cacheTimer = taosTmrStart(ctgProcessTimerEvent, CTG_DEFAULT_CACHE_MON_MSEC,
+                                     (void*)catalogTimerGeneration, gCtgMgmt.timer);
   if (NULL == gCtgMgmt.cacheTimer) {
     qError("start cache timer failed");
-    CTG_ERR_RET(terrno);
+    code = terrno ? terrno : TSDB_CODE_CTG_SYS_ERROR;
+    goto fail;
   }
 
-  CTG_ERR_RET(ctgStartUpdateThread());
+  code = ctgStartUpdateThread();
+  if (code) goto fail;
 
+  // The hash is the readiness marker for both readers and synchronous cache queue requests.
+  atomic_store_ptr(&gCtgMgmt.pCluster, clusters);
+  CTG_UNLOCK(CTG_WRITE, &gCtgMgmt.lock);
   qInfo("catalog initialized, maxDb:%u, maxTbl:%u, dbRentSec:%u, stbRentSec:%u", gCtgMgmt.cfg.maxDBCacheNum,
         gCtgMgmt.cfg.maxTblCacheNum, gCtgMgmt.cfg.dbRentSec, gCtgMgmt.cfg.stbRentSec);
-
+  taosWUnLockLatch(&catalogLifecycleLock);
   return TSDB_CODE_SUCCESS;
+
+fail:
+  CTG_UNLOCK(CTG_WRITE, &gCtgMgmt.lock);
+  if (gCtgMgmt.cacheTimer && !taosTmrStopA(&gCtgMgmt.cacheTimer)) {
+    qDebug("catalog cache timer already expired during initialization cleanup");
+  }
+  if (gCtgMgmt.timer) {
+    taosTmrCleanUp(gCtgMgmt.timer);
+    gCtgMgmt.timer = NULL;
+  }
+  if (gCtgMgmt.jobPool >= 0) taosCloseRef(gCtgMgmt.jobPool);
+  gCtgMgmt.jobPool = -1;
+  taosMemoryFreeClear(gCtgMgmt.queue.head);
+  gCtgMgmt.queue.tail = NULL;
+  if (semReady) {
+    int32_t destroyCode = tsem_destroy(&gCtgMgmt.queue.reqSem);
+    if (destroyCode) qError("failed to destroy catalog queue semaphore: %s", tstrerror(destroyCode));
+  }
+  taosHashCleanup(clusters);
+  taosWUnLockLatch(&catalogLifecycleLock);
+  CTG_RET(code);
 }
 
-int32_t catalogGetHandle(int64_t clusterId, SCatalog** catalogHandle) {
+static int32_t ctgGetHandle(int64_t clusterId, bool forStreamReload, SCatalog** catalogHandle) {
   if (NULL == catalogHandle) {
     CTG_ERR_RET(TSDB_CODE_CTG_INVALID_INPUT);
   }
@@ -1029,8 +1128,10 @@ int32_t catalogGetHandle(int64_t clusterId, SCatalog** catalogHandle) {
   int32_t   code = 0;
   SCatalog* clusterCtg = NULL;
 
+  // The purpose is part of the local map key. Both handles use the real cluster ID for RPCs.
+  const int64_t key[] = {clusterId, forStreamReload};
   while (true) {
-    SCatalog** ctg = (SCatalog**)taosHashGet(gCtgMgmt.pCluster, (char*)&clusterId, sizeof(clusterId));
+    SCatalog** ctg = (SCatalog**)taosHashGet(gCtgMgmt.pCluster, key, sizeof(key));
 
     if (ctg && (*ctg)) {
       *catalogHandle = *ctg;
@@ -1077,7 +1178,7 @@ int32_t catalogGetHandle(int64_t clusterId, SCatalog** catalogHandle) {
     }
 #endif
 
-    code = taosHashPut(gCtgMgmt.pCluster, &clusterId, sizeof(clusterId), &clusterCtg, POINTER_BYTES);
+    code = taosHashPut(gCtgMgmt.pCluster, key, sizeof(key), &clusterCtg, POINTER_BYTES);
     if (code) {
       if (HASH_NODE_EXIST(code)) {
         ctgFreeHandleImpl(clusterCtg);
@@ -1104,6 +1205,21 @@ _return:
   ctgFreeHandleImpl(clusterCtg);
 
   CTG_API_LEAVE(code);
+}
+
+int32_t catalogGetHandle(int64_t clusterId, SCatalog** catalogHandle) {
+  return ctgGetHandle(clusterId, false, catalogHandle);
+}
+
+int32_t catalogGetStreamReloadHandle(int64_t clusterId, SCatalog** catalogHandle) {
+  if (!catalogHandle) return TSDB_CODE_CTG_INVALID_INPUT;
+  *catalogHandle = NULL;
+  SCatalog* handle = NULL;
+  CTG_ERR_RET(ctgGetHandle(clusterId, true, &handle));
+  // The worker drains earlier updates to this handle before clearing it for the next compilation.
+  CTG_ERR_RET(ctgClearCacheEnqueue(handle, false, true));
+  *catalogHandle = handle;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t catalogGetDBVgVersion(SCatalog* pCtg, const char* dbFName, int32_t* version, int64_t* dbId, int32_t* tableNum, int64_t* pStateTs) {
@@ -1372,14 +1488,14 @@ int32_t catalogGetTableMeta(SCatalog* pCtg, SRequestConnInfo* pConn, const SName
   CTG_API_LEAVE(ctgGetTbMeta(pCtg, pConn, &ctx, pTableMeta));
 }
 
+int32_t ctgGetCachedTbMeta(SCatalog* pCtg, const SName* pTableName, STableMeta** pTableMeta) {
+  SCtgTbMetaCtx ctx = {.pName = (SName*)pTableName, .flag = CTG_FLAG_UNKNOWN_STB | CTG_FLAG_ONLY_CACHE};
+  return ctgGetTbMeta(pCtg, NULL, &ctx, pTableMeta);
+}
+
 int32_t catalogGetCachedTableMeta(SCatalog* pCtg, const SName* pTableName, STableMeta** pTableMeta) {
   CTG_API_ENTER();
-
-  SCtgTbMetaCtx ctx = {0};
-  ctx.pName = (SName*)pTableName;
-  ctx.flag = CTG_FLAG_UNKNOWN_STB | CTG_FLAG_ONLY_CACHE;
-
-  CTG_API_LEAVE(ctgGetTbMeta(pCtg, NULL, &ctx, pTableMeta));
+  CTG_API_LEAVE(ctgGetCachedTbMeta(pCtg, pTableName, pTableMeta));
 }
 
 
@@ -1515,6 +1631,16 @@ int32_t catalogRefreshDBVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const ch
   }
 
   CTG_API_LEAVE(ctgRefreshDBVgInfo(pCtg, pConn, dbFName));
+}
+
+int32_t catalogRefreshSysDbVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName) {
+  CTG_API_ENTER();
+
+  if (NULL == pCtg || NULL == pConn || NULL == dbFName) {
+    CTG_API_LEAVE(TSDB_CODE_CTG_INVALID_INPUT);
+  }
+
+  CTG_API_LEAVE(ctgRefreshSysDbVgInfo(pCtg, pConn, dbFName));
 }
 
 int32_t catalogRefreshTableMeta(SCatalog* pCtg, SRequestConnInfo* pConn, const SName* pTableName, int32_t isSTable) {
@@ -1669,22 +1795,21 @@ int32_t catalogAsyncGetAllMeta(SCatalog* pCtg, SRequestConnInfo* pConn, const SC
   //  *jobId = pJob->refId;
 
 _return:
-
+  CTG_UNLOCK(CTG_READ, &gCtgMgmt.lock);
   if (pJob) {
-    int32_t code2 = taosReleaseRef(gCtgMgmt.jobPool, pJob->refId);
-    if (code2 != TSDB_CODE_SUCCESS) {
-      qError("release catalog job refId:%" PRId64 " failed, error:%s", pJob->refId, tstrerror(code2));
+    const int32_t pool = pJob->refPool;
+    const int64_t id = pJob->refId;
+    if (atomic_exchange_8(&pJob->inlineCallback, 0)) {
+      (void)ctgCallUserCb(pJob);
+      code = 0;  // The callback delivered the outcome.
+    } else if (code) {
+      int32_t removeCode = taosRemoveRef(pool, id);
+      if (removeCode) qError("catalog job:%" PRId64 " failed to remove reference: %s", id, tstrerror(removeCode));
     }
-
-    if (code) {
-      code2 = taosRemoveRef(gCtgMgmt.jobPool, pJob->refId);
-      if (code2 != TSDB_CODE_SUCCESS) {
-        qError("remove catalog job refId:%" PRId64 " failed, error:%s", pJob->refId, tstrerror(code2));
-      }
-    }
+    int32_t releaseCode = taosReleaseRef(pool, id);
+    if (releaseCode) qError("catalog job:%" PRId64 " failed to release reference: %s", id, tstrerror(releaseCode));
   }
-
-  CTG_API_LEAVE(code);
+  CTG_API_LEAVE_NOLOCK(code);
 }
 
 int32_t catalogGetQnodeList(SCatalog* pCtg, SRequestConnInfo* pConn, SArray* pQnodeList) {
@@ -2351,11 +2476,11 @@ int32_t catalogClearCache(void) {
 
   qInfo("start to clear catalog cache");
 
-  if (NULL == gCtgMgmt.pCluster) {
+  if (NULL == atomic_load_ptr(&gCtgMgmt.pCluster)) {
     CTG_API_LEAVE_NOLOCK(TSDB_CODE_SUCCESS);
   }
 
-  int32_t code = ctgClearCacheEnqueue(NULL, false, false, false, true);
+  int32_t code = ctgClearCacheEnqueue(NULL, false, true);
 
   qInfo("clear catalog cache end, code:%s", tstrerror(code));
 
@@ -2518,15 +2643,15 @@ int32_t catalogIsExtSource(SCatalog* pCtg, const char* sourceName, bool* pIsExtS
   CTG_API_LEAVE(code);
 }
 
-int32_t catalogGetExtSourceInfo(SCatalog* pCtg, const char* sourceName, SExtSourceInfo** ppInfo) {
-  CTG_API_ENTER();
+// The caller holds the catalog read lock. A pending cache clear blocks a second read acquisition.
+static int32_t ctgGetCachedExtSourceInfo(SCatalog* pCtg, const char* sourceName, SExtSourceInfo** ppInfo) {
   int32_t code = 0;
   if (NULL == pCtg || NULL == sourceName || NULL == ppInfo) {
-    CTG_API_LEAVE(TSDB_CODE_CTG_INVALID_INPUT);
+    CTG_RET(TSDB_CODE_CTG_INVALID_INPUT);
   }
   *ppInfo = NULL;
   if (!tsFederatedQueryEnable) {
-    CTG_API_LEAVE(TSDB_CODE_EXT_SOURCE_NOT_FOUND);
+    CTG_RET(TSDB_CODE_EXT_SOURCE_NOT_FOUND);
   }
 
   SHashObj*             pHash   = NULL;
@@ -2534,13 +2659,13 @@ int32_t catalogGetExtSourceInfo(SCatalog* pCtg, const char* sourceName, SExtSour
   SExtSourceCacheEntry* pEntry  = NULL;
   CTG_ERR_JRET(ctgAcquireExtSource(pCtg, sourceName, &pHash, &pHandle, &pEntry));
   if (NULL == pEntry) {
-    CTG_API_LEAVE(TSDB_CODE_EXT_SOURCE_NOT_FOUND);
+    CTG_RET(TSDB_CODE_EXT_SOURCE_NOT_FOUND);
   }
 
   SExtSourceInfo* pInfo = (SExtSourceInfo*)taosMemoryCalloc(1, sizeof(SExtSourceInfo));
   if (NULL == pInfo) {
     ctgReleaseExtSource(pCtg, pHash, pHandle);
-    CTG_API_LEAVE(terrno);
+    CTG_RET(terrno);
   }
 
   CTG_LOCK(CTG_READ, &pEntry->entryLock);
@@ -2561,12 +2686,17 @@ int32_t catalogGetExtSourceInfo(SCatalog* pCtg, const char* sourceName, SExtSour
   ctgReleaseExtSource(pCtg, pHash, pHandle);
   if (TSDB_CODE_SUCCESS != code) {
     taosMemoryFree(pInfo);
-    CTG_API_LEAVE(code);
+    CTG_RET(code);
   }
   *ppInfo = pInfo;
 
 _return:
-  CTG_API_LEAVE(code);
+  CTG_RET(code);
+}
+
+int32_t catalogGetExtSourceInfo(SCatalog* pCtg, const char* sourceName, SExtSourceInfo** ppInfo) {
+  CTG_API_ENTER();
+  CTG_API_LEAVE(ctgGetCachedExtSourceInfo(pCtg, sourceName, ppInfo));
 }
 
 int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
@@ -2582,7 +2712,7 @@ int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, con
   }
 
   // Try local cache first.
-  code = catalogGetExtSourceInfo(pCtg, sourceName, ppInfo);
+  code = ctgGetCachedExtSourceInfo(pCtg, sourceName, ppInfo);
   if (TSDB_CODE_SUCCESS == code && NULL != *ppInfo) {
     CTG_API_LEAVE(TSDB_CODE_SUCCESS);
   }
@@ -2879,17 +3009,15 @@ _return:
 }
 
 int32_t catalogRestoreExtSourceCapabilities(SCatalog* pCtg, const char* sourceName) {
-  CTG_API_ENTER();
-  if (NULL == pCtg || NULL == sourceName) {
-    CTG_API_LEAVE(TSDB_CODE_CTG_INVALID_INPUT);
-  }
-  CTG_API_LEAVE(catalogClearExtSourceDemotions(pCtg, sourceName));
+  return catalogClearExtSourceDemotions(pCtg, sourceName);
 }
 
 void catalogDestroy(void) {
   qInfo("start to destroy catalog");
 
+  taosWLockLatch(&catalogLifecycleLock);
   if (NULL == gCtgMgmt.pCluster || atomic_load_8((int8_t*)&gCtgMgmt.exit)) {
+    taosWUnLockLatch(&catalogLifecycleLock);
     return;
   }
 
@@ -2933,12 +3061,22 @@ void catalogDestroy(void) {
   CTG_UNLOCK(CTG_WRITE, &gCtgMgmt.lock);
 
   if (!taosCheckCurrentInDll()) {
-    (void)ctgClearCacheEnqueue(NULL, false, true, true, true);
+    // Seal the queue before waking the worker. Shutdown must succeed without allocating a cache operation.
+    CTG_LOCK(CTG_WRITE, &gCtgMgmt.queue.qlock);
+    atomic_store_8((int8_t*)&gCtgMgmt.queue.stopQueue, true);
+    int32_t wakeCode = tsem_post(&gCtgMgmt.queue.reqSem);
+    if (wakeCode) qError("failed to wake catalog worker at shutdown: %s", tstrerror(wakeCode));
+    CTG_UNLOCK(CTG_WRITE, &gCtgMgmt.queue.qlock);
     (void)taosThreadJoin(gCtgMgmt.updateThread, NULL);
+    int32_t destroyCode = tsem_destroy(&gCtgMgmt.queue.reqSem);
+    if (destroyCode) qError("failed to destroy catalog queue semaphore: %s", tstrerror(destroyCode));
+    taosCloseRef(gCtgMgmt.jobPool);
+    gCtgMgmt.jobPool = -1;
   }
 
   taosHashCleanup(gCtgMgmt.pCluster);
-  gCtgMgmt.pCluster = NULL;
+  atomic_store_ptr(&gCtgMgmt.pCluster, NULL);
+  taosWUnLockLatch(&catalogLifecycleLock);
 
   qInfo("catalog destroyed");
 }

@@ -31,6 +31,47 @@ typedef enum {
   XNODE_SHOW_OUTPUT_ENCRYPTED = 2,
 } EXnodeShowOutputMode;
 
+typedef enum {
+  XNODED_CREATE,
+  XNODED_CANCEL,
+  XNODED_DROP,
+  XNODED_DRAIN,
+  XNODED_UNDRAIN,
+  XNODED_STATUS,
+  XNODED_TARGET_CHECK,
+  XNODED_TASK_CHECK,
+  XNODED_TASK_START,
+  XNODED_TASK_STOP,
+  XNODED_TASK_DROP,
+  XNODED_TASK_CLEANUP,
+  XNODED_REBALANCE_MANUAL,
+  XNODED_REBALANCE_AUTO,
+  XNODED_AGENT_ADD,
+  XNODED_AGENT_DROP,
+  XNODED_OP_COUNT,
+  XNODED_TASK_PROPOSE,
+  XNODED_CONTROL_CHANGED,
+} EXnodedOp;
+
+typedef struct {
+  long        status;
+  bool        isJson;
+  const char *data;
+  size_t      dataLen;
+} SXnodedResponse;
+
+typedef struct {
+  int32_t xnodeId;
+  int32_t taskId;
+  int32_t jobId;
+  int32_t agentId;
+} SXnodedRequestTarget;
+
+int32_t mndXnodedRequest(EXnodedOp op, const char *url, SXnodedRequestTarget target, int64_t timeout, const char *body,
+                          SRpcMsg *pReq, SJson **ppJson);
+int32_t mndHandleXnodedResponse(EXnodedOp op, SXnodedRequestTarget target, const SXnodedResponse *pRsp, SRpcMsg *pReq,
+                                 SJson **ppJson);
+int32_t mndRunXnodeWrite(SMnode *pMnode, FMndXnodeWrite writeFp, void *arg);
 int32_t mndXnodeResolveShowMode(int32_t protection, int8_t requestMode, int8_t *effectiveMode);
 bool    mndXnodeShowFilterMatches(int8_t filterType, int64_t filterValue, int32_t taskId, int32_t jobTaskId);
 int32_t mndXnodeMaskDsnForShow(const char *dsn, int32_t dsnLen, char **masked, int32_t *maskedLen);
@@ -146,12 +187,19 @@ int32_t mndXnodeSixStarMerge(const SXnodeSixStarMergeInput *pInput, SXnodeSixSta
                              int32_t *pSixStarError);
 void    mndXnodeSixStarMergeOutputFree(SXnodeSixStarMergeOutput *pOutput);
 
-#define TSDB_XNODE_VER_NUMBER   1
+#define TSDB_XNODE_VER_NUMBER    1
+#define TSDB_XNODE_EXEC_VER      2
+#define XNODE_PLAN_UNSET         (-1)
 
 typedef enum {
   XNODE_TASK_TYPE_NORMAL = 0,
   XNODE_TASK_TYPE_REPLICA = 1,
 } EXnodeTaskType;
+
+typedef enum {
+  XNODE_TASK_CHECK_RDB_PENDING = -1,
+  XNODE_TASK_CHECK_CREATE_VALIDATED = -2,
+} EXnodeTaskCheckStage;
 
 int32_t mndXnodeCheckReservedReplicaParam(const char *dsn, int32_t len, const char **reservedParam);
 int32_t mndXnodeCheckTaskType(SMCreateXnodeTaskReq *pCreate, int8_t *type, const char **reservedParam);
@@ -160,7 +208,7 @@ int32_t mndXnodeValidateTaskUpdate(const SXnodeTaskObj *pOld, const SMUpdateXnod
 int32_t mndXnodeBuildHttpTaskBody(const SXnodeTaskObj *pObj, char **ppContStr);
 bool    mndXnodeTaskControllerRequest(SMnode *pMnode, const SRpcMsg *pReq);
 int32_t mndXnodePersistDeletionStatus(SMnode *pMnode, const SXnodeTaskObj *pObj, const char *status,
-                                       const char *reason);
+                                       const char *reason, int64_t version);
 
 /* Desired state of an XNode task/job persisted in mnode and exposed via
  * SHOW ... desired_state. Only STOPPED and RUNNING are valid storage values;
@@ -174,7 +222,9 @@ typedef enum {
 } EXnodeTaskDesiredState;
 
 int32_t mndInitXnode(SMnode* pMnode);
-int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson);
+int32_t mndInitXnodeNotifier(SMnode *node);
+void    mndCleanupXnodeNotifier(SMnode *node);
+void    mndXnodeCommitted(SMnode *node, const SArray *actions);
 void    mndCleanupXnode(SMnode* pMnode);
 void    mndRetrieveTasks(SMnode* pMnode, SArray* pFc, SArray* pAd);
 void    mndXnodeHandleBecomeLeader(SMnode* pMnode);

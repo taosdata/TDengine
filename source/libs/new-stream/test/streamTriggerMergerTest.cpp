@@ -403,13 +403,15 @@ class StreamHistoryTimestampUnionTest : public ::testing::Test {
     return block;
   }
 
-  void checkUnion(const std::vector<std::vector<int64_t>> &sources, const std::vector<int64_t> &expected) {
+  void checkUnion(const std::vector<std::vector<int64_t>> &sources, const std::vector<int64_t> &expected,
+                  bool windowPresenceOnly = false, size_t expectedFetches = 0, bool withWindowPresence = false) {
     task_.virScanTsOnly = true;
     merger_ = static_cast<SSTriggerVtableMerger *>(taosMemoryCalloc(1, sizeof(SSTriggerVtableMerger)));
     ASSERT_NE(nullptr, merger_);
     SSDataBlock *out = makeBlock({});
     SFilterInfo *filter = nullptr;
     ASSERT_EQ(0, stVtableMergerInit(merger_, &task_, &out, &filter, 1));
+    merger_->windowPresenceOnly = windowPresenceOnly;
     refs_ = taosArrayInit(sources.size(), sizeof(SSTriggerTableColRef));
     auto *tables = tSimpleHashInit(sources.size(), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
     ASSERT_NE(nullptr, tables);
@@ -425,6 +427,10 @@ class StreamHistoryTimestampUnionTest : public ::testing::Test {
       meta.skey = sources[i].front();
       meta.ekey = sources[i].back();
       meta.nrows = sources[i].size();
+      if (withWindowPresence) {
+        meta.pPresenceTimes = sources[i].data();
+        meta.presenceCount = sources[i].size();
+      }
       ASSERT_NE(nullptr, taosArrayPush(table.pMetas, &meta));
       ASSERT_EQ(0, tSimpleHashPut(tables, &table.tbUid, sizeof(table.tbUid), &table, sizeof(table)));
     }
@@ -455,7 +461,7 @@ class StreamHistoryTimestampUnionTest : public ::testing::Test {
         ASSERT_EQ(nullptr, input);
       }
     }
-    EXPECT_EQ(sources.size(), fetched);
+    EXPECT_EQ(windowPresenceOnly ? expectedFetches : sources.size(), fetched);
     EXPECT_EQ(expected, actual);
   }
 
@@ -468,6 +474,18 @@ class StreamHistoryTimestampUnionTest : public ::testing::Test {
 TEST_F(StreamHistoryTimestampUnionTest, PreservesRepeatedTicksAndDivergingTails) {
   checkUnion({{1, 2, 3, 3, 5, 8, 10}, {1, 2, 3, 4, 5, 8}, {2, 4, 6, 7, 8, 9}},
              {1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10});
+}
+
+TEST_F(StreamHistoryTimestampUnionTest, WindowPresenceUsesAllTimestampsFromTheFirstRead) {
+  checkUnion({{1, 2, 8}, {5, 6, 12}, {2, 15, 39}}, {1, 2, 5, 6, 8, 12, 15, 39}, true, 0, true);
+}
+
+TEST_F(StreamHistoryTimestampUnionTest, WindowPresenceClipsTimestampsToTheHistoryRange) {
+  checkUnion({{1, 5, 8, 12, 19}, {3, 9, 25}}, {5, 8, 9, 12}, true, 0, true);
+}
+
+TEST_F(StreamHistoryTimestampUnionTest, WindowPresenceFallsBackForLegacyMetadata) {
+  checkUnion({{1, 2, 8}, {1, 8}}, {1, 2, 8}, true, 1);
 }
 
 TEST_F(StreamHistoryTimestampUnionTest, SharedRunsCrossOutputBlockBoundary) {
@@ -608,6 +626,28 @@ class StreamHistoryFilteredMergerTest : public ::testing::Test {
   SArray                *matches_ = nullptr;
   SArray                *metas_ = nullptr;
 };
+
+TEST_F(StreamHistoryFilteredMergerTest, ResumeAfterCompleteVirtualTick) {
+  task_.useVirtualTime = true;
+  constexpr int32_t page = STREAM_RETURN_ROWS_NUM;
+  Prepare({2 * page + 1});
+  SSDataBlock *output = nullptr;
+  for (int32_t start : {1, page + 1}) {
+    ExpectFetch(start);
+    Bind(start, page, false);
+    ASSERT_EQ(0, stVtableMergerNextDataBlock(merger_, &output));
+    ASSERT_EQ(nullptr, output);
+    ASSERT_FALSE(IS_TRIGGER_VTABLE_MERGER_EMPTY(merger_));
+  }
+  ExpectFetch(2 * page + 1);
+  Bind(2 * page + 1, 1, true);
+  ASSERT_EQ(0, stVtableMergerNextDataBlock(merger_, &output));
+  ASSERT_NE(nullptr, output);
+  EXPECT_EQ(1, output->info.rows);
+  auto *original = static_cast<SSTriggerMetaData *>(taosArrayGet(metas_, 0));
+  EXPECT_EQ(1, original->skey);
+  EXPECT_EQ(2 * page + 1, original->ekey);
+}
 
 TEST_F(StreamHistoryFilteredMergerTest, MultipleRawBatchesShareOneMetadataInterval) {
   Prepare({6});
@@ -1597,3 +1637,21 @@ TEST_F(StreamAlignedMergerTest, FailedMiddleColumnCopyDoesNotPublishPartialRawSl
   blockDataDestroy(extracted);
 }
 }  // namespace
+
+TEST_F(StreamPeriodSnapshotSorterTest, RejectsSliceBeyondReusedWalBlockRows) {
+  SSDataBlock *block = nullptr;
+  ASSERT_EQ(0, createDataBlock(&block));
+  auto column = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1);
+  ASSERT_EQ(0, blockDataAppendColInfo(block, &column));
+  ASSERT_EQ(0, blockDataEnsureCapacity(block, 3));
+  block->info.rows = 3;
+  SSTriggerDataSlice slice = {};
+  slice.pDataBlock = block;
+  slice.endIdx = 6;
+  auto key = stTriggerReaderDataKey(STRIGGER_READER_KIND_INTERNAL, 7, 17);
+  STimeWindow range = {TSKEY_MIN, TSKEY_MAX};
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            stNewTimestampSorterSetData(sorter_, &key, 0, -1, &range, nullptr, &slice, false));
+  EXPECT_FALSE(sorter_->inUse);
+  blockDataDestroy(block);
+}

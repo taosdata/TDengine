@@ -29,6 +29,7 @@ extern "C" {
 #include "tdigest.h"
 #include "thistogram.h"
 #include "tpercentile.h"
+#include "tsimplehash.h"
 
 #define USE_ARRAYLIST
 
@@ -151,6 +152,15 @@ typedef struct SFillNextInfo {
   int32_t pendingHead;  // first unresolved entry (monotonic inputs only)
   SFillSpanInfo span;
 } SFillNextInfo;
+
+// LINEAR keeps the previous non-NULL endpoint and the output positions of the
+// NULL rows waiting between it and the next non-NULL endpoint.  Leaving
+// pPending non-empty tells the host that rows must be held before publishing.
+typedef struct SFillLinearAlignInfo {
+  SFillPrevValue anchor;  // previous non-NULL endpoint (nonnull marks presence)
+  SArray*        pPending;  // SArray<SFillNextPending>
+  SFillSpanInfo  span;
+} SFillLinearAlignInfo;
 
 typedef struct SOldMinMaxResInfo {
   bool      assign;  // assign the first value or not
@@ -584,9 +594,9 @@ typedef struct SModeItem {
 } SModeItem;
 
 typedef struct SModeInfo {
-  uint8_t   colType;
-  uint16_t  colBytes;
-  SHashObj* pHash;
+  uint8_t    colType;
+  uint16_t   colBytes;
+  SSHashObj* pHash;
 
   STuplePos nullTuplePos;
   bool      nullTupleSaved;

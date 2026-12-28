@@ -24,7 +24,7 @@ taosX 兼容性矩阵按运行方式、平台前提和数据方向给出依赖�
 | taosX 服务 | 企业版数据任务服务；Windows/Linux 依所用发行包 | Xnode 注册、插件和依赖、源目标权限和数据验收 |
 | taosX CLI | `run`、`serve`、`privileges`、`archive` 各自用途 | 使用目标版本帮助；某个服务连接器存在不表示同样支持全部命令行组合 |
 | taosX-Agent | Windows/Linux 依所用包，连接器可另有限制 | 与所连 taosX 相同版本，插件、源端依赖和服务身份就绪 |
-| Xnode DSN 保护 | Linux，Windows 不支持 | 相关组件统一版本、共享密钥、统一维护重启 |
+| Xnode DSN 保护 | Linux；Windows 仅企业版支持，社区版不支持 | 相关组件统一版本、共享密钥、统一维护重启 |
 | OpenAPI JSON | taosX `/api-doc/openapi.json` | JSON 定义可读不代表每条路由是稳定的外部约定；Swagger UI 受构建条件限制 |
 | 资源预算 | taosX、Agent 独立预算 | cgroup 和 nice 等 Linux 项不推广到 Windows；软预算不是硬资源隔离 |
 
@@ -49,7 +49,6 @@ taosX 兼容性矩阵按运行方式、平台前提和数据方向给出依赖�
 | PI | Windows 采集主机、PI AF Client 2018+、.NET Framework 4.8+，历史和实时分别配置 | [PI](../03-data-ingestion/06-industrial/03-pi/index.md) |
 | AVEVA、KingHistorian、pSpace | 依对应插件、源端接口和运行时限制，不能用 PI 环境代替 | [工业数据采集](../03-data-ingestion/06-industrial/index.md) |
 | MySQL、Oracle、PostgreSQL、SQL Server、MongoDB | 按源版本、驱动/客户端、字段类型和读取方式核对；Oracle 等另查原生依赖 | [数据库](../03-data-ingestion/05-databases/index.md) |
-| DM8 | 要确认配套交付和实际入口；按条件提供配置和验收，不用于主快速路径 | [达梦 DM8](../03-data-ingestion/05-databases/04-dm8.md) |
 | InfluxDB、OpenTSDB | 按实际源版本、查询接口、时间和字段限制核对 | [InfluxDB](../03-data-ingestion/05-databases/08-influxdb.md)、[OpenTSDB](../03-data-ingestion/05-databases/09-opentsdb.md) |
 | CSV、ORC、Parquet | 读取格式、类型、路径和 `taosx run`/图形入口分别核对；导出不是导入逆过程的统一保证 | [文件导入](../03-data-ingestion/07-files/index.md)、[发布与导出](../05-publishing-and-export/index.md) |
 | Kepware、Neuron | Kepware 可经 OPC UA 接入；Neuron 的对应链路经 eKuiper 到 taosAdapter，不属于 taosX 连接器 | [工业网关](../03-data-ingestion/06-industrial/07-gateways.md) |
@@ -84,7 +83,6 @@ taosX 兼容性矩阵按运行方式、平台前提和数据方向给出依赖�
 | CSV | 不以服务版本区分 | 编码、格式、字段类型、路径和执行方式 |
 | TDengine 查询 | 原说明列 v2.4+、v3.0+ | 具体源目标版本、旧版连接库、结构与时间边界，以迁移组合确认，不视为全部高版本互通 |
 | TDengine TMQ | 原说明列 v3.0+ | 源订阅能力、快照、删除和目标版本单独核对，不替代跨版本支持矩阵；关闭删除选项不能作为目标防删保证，见 [删除传播限制](../04-migration-and-sync/02-tmq-sync.md#tmq-delete-boundary) |
-| 达梦 DM8 | 保留功能入口与评估资料，目标版本交付还有待确认 | 不要和已确认来源混为同一支持结论，见 [达梦 DM8](../03-data-ingestion/05-databases/04-dm8.md) |
 
 源产品版本范围、采集平台、发行包交付和实际验收是四个不同维度。取得支持确认后，按下文的方法记录一个完整组合；如果版本文字存在歧义，先确认含义，不要把猜测得到的数字作为生产选型依据。
 

@@ -445,6 +445,9 @@ int32_t xDeserializeTaskOptions(SDecoder *decoder, xTaskOptions *options) {
   TAOS_CHECK_EXIT(xDecodeCowStr(decoder, &options->trigger, true));
   TAOS_CHECK_EXIT(xDecodeCowStr(decoder, &options->health, true));
   TAOS_CHECK_EXIT(tDecodeI32(decoder, &options->optionsNum));
+  if (options->optionsNum < 0 || options->optionsNum > TSDB_XNODE_TASK_OPTIONS_MAX_NUM) {
+    TAOS_CHECK_EXIT(TSDB_CODE_MND_XNODE_INVALID_MSG);
+  }
   for (int i = 0; i < options->optionsNum && i < TSDB_XNODE_TASK_OPTIONS_MAX_NUM; i++) {
     TAOS_CHECK_EXIT(xDecodeCowStr(decoder, &options->options[i], true));
   }
@@ -633,6 +636,16 @@ int32_t tDeserializeSMStopXnodeTaskReq(void *buf, int32_t bufLen, SMStopXnodeTas
 }
 void tFreeSMStopXnodeTaskReq(SMStopXnodeTaskReq *pReq) { tFreeSMStartXnodeTaskReq(pReq); }
 
+static int32_t xDecodeControl(SDecoder *decoder, CowStr *control) {
+  if (tDecodeIsEnd(decoder)) return TSDB_CODE_SUCCESS;
+  TAOS_CHECK_RETURN(xDecodeCowStr(decoder, control, true));
+  if (!tDecodeIsEnd(decoder) || control->len <= 0 || control->len > 128 ||
+      control->len != (int32_t)strlen(control->ptr)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t tSerializeSMUpdateXnodeTaskReq(void *buf, int32_t bufLen, SMUpdateXnodeTaskReq *pReq) {
   SEncoder encoder = {0};
   int32_t  code = 0;
@@ -654,6 +667,9 @@ int32_t tSerializeSMUpdateXnodeTaskReq(void *buf, int32_t bufLen, SMUpdateXnodeT
   TAOS_CHECK_EXIT(xEncodeCowStr(&encoder, &pReq->desiredState));
   TAOS_CHECK_EXIT(xEncodeCowStr(&encoder, &pReq->labels));
   TAOS_CHECK_EXIT(xEncodeCowStr(&encoder, &pReq->updateName));
+  if (pReq->control.ptr != NULL) {
+    TAOS_CHECK_EXIT(xEncodeCowStr(&encoder, &pReq->control));
+  }
   tEndEncode(&encoder);
 
 _exit:
@@ -687,6 +703,7 @@ int32_t tDeserializeSMUpdateXnodeTaskReq(void *buf, int32_t bufLen, SMUpdateXnod
   TAOS_CHECK_EXIT(xDecodeCowStr(&decoder, &pReq->desiredState, true));
   TAOS_CHECK_EXIT(xDecodeCowStr(&decoder, &pReq->labels, true));
   TAOS_CHECK_EXIT(xDecodeCowStr(&decoder, &pReq->updateName, true));
+  TAOS_CHECK_EXIT(xDecodeControl(&decoder, &pReq->control));
   tEndDecode(&decoder);
 
 _exit:
@@ -705,6 +722,7 @@ void tFreeSMUpdateXnodeTaskReq(SMUpdateXnodeTaskReq *pReq) {
   xFreeCowStr(&pReq->status);
   xFreeCowStr(&pReq->labels);
   xFreeCowStr(&pReq->updateName);
+  xFreeCowStr(&pReq->control);
   FREESQL();
 }
 
@@ -930,6 +948,9 @@ int32_t tSerializeSMCreateXnodeJobReq(void *buf, int32_t bufLen, SMCreateXnodeJo
   TAOS_CHECK_EXIT(xEncodeCowStr(&encoder, &pReq->desiredState));
   TAOS_CHECK_EXIT(xEncodeCowStr(&encoder, &pReq->config));
   TAOS_CHECK_EXIT(xEncodeCowStr(&encoder, &pReq->reason));
+  if (pReq->control.ptr != NULL) {
+    TAOS_CHECK_EXIT(xEncodeCowStr(&encoder, &pReq->control));
+  }
   tEndEncode(&encoder);
 
 _exit:
@@ -962,6 +983,7 @@ int32_t tDeserializeSMCreateXnodeJobReq(void *buf, int32_t bufLen, SMCreateXnode
     TAOS_CHECK_EXIT(TSDB_CODE_MND_XNODE_INVALID_MSG);
   }
   TAOS_CHECK_EXIT(xDecodeCowStr(&decoder, &pReq->reason, true));
+  TAOS_CHECK_EXIT(xDecodeControl(&decoder, &pReq->control));
   tEndDecode(&decoder);
 
 _exit:
@@ -973,6 +995,7 @@ _exit:
 }
 void tFreeSMCreateXnodeJobReq(SMCreateXnodeJobReq *pReq) {
   FREESQL();
+  xFreeCowStr(&pReq->control);
   xFreeCowStr(&pReq->config);
   xFreeCowStr(&pReq->reason);
   xFreeCowStr(&pReq->status);

@@ -31,6 +31,8 @@ extern "C" {
 
 /* ------------------------ TYPES EXPOSED ------------------------ */
 typedef struct SMnode SMnode;
+typedef int32_t (*FMndXnodeWrite)(SMnode *pMnode, void *arg);
+typedef int32_t (*FRunXnodeWrite)(void *mgmt, FMndXnodeWrite writeFp, void *arg);
 
 typedef struct {
   int32_t sourceId;
@@ -65,6 +67,7 @@ typedef struct {
   SMsgCb   msgCb;
   int64_t  lastIndex;
   int32_t  encrypted;  // 0: not encrypted, 1: encrypted
+  FRunXnodeWrite runXnodeWrite;
 } SMnodeOpt;
 
 /* ------------------------ SMnode ------------------------ */
@@ -102,6 +105,7 @@ int32_t mndGetEncryptedFlag(SMnode *pMnode);
  * @param pMnode The mnode object.
  */
 void mndStop(SMnode *pMnode);
+void mndStopStreamReload(void);
 
 int32_t   mndIsCatchUp(SMnode *pMnode);
 ESyncRole mndGetRole(SMnode *pMnode);
@@ -140,6 +144,7 @@ int64_t mndGetRoleTimeMs(SMnode *pMnode);
  * @return int32_t 0 for success, -1 for failure.
  */
 int32_t mndProcessRpcMsg(SRpcMsg *pMsg, SQueueInfo *pQueueInfo);
+int32_t mndTrackReloadUndo(SMnode *pMnode, int64_t msgId, bool pending);
 int32_t mndProcessSyncMsg(SRpcMsg *pMsg);
 int32_t mndPreProcessQueryMsg(SRpcMsg *pMsg, int32_t* qType);
 void    mndPostProcessQueryMsg(SRpcMsg *pMsg);

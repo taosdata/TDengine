@@ -233,6 +233,8 @@ void        dmGetMonitorSystemInfo(SMonSysInfo *pInfo);
 // dmFile.c
 int32_t dmReadFile(const char *path, const char *name, bool *pDeployed);
 int32_t dmReadFileJson(const char *path, const char *name, SJson **ppJson, bool* deployed);
+int32_t dmReadFileJsonWithEncrypted(const char *path, const char *name, SJson **ppJson, bool *deployed,
+                                    bool *encrypted);
 int32_t dmWriteFile(const char *path, const char *name, bool deployed);
 int32_t dmWriteFileWithEncrypted(const char *path, const char *name, bool deployed, bool encrypted);
 int32_t dmWriteFileJson(const char *path, const char *name, SJson *pJson);

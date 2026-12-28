@@ -52,6 +52,7 @@
 #define _DEFAULT_SOURCE
 #include "tcompression.h"
 #include "lz4.h"
+#include "lz4frame.h"
 #include "tlog.h"
 #include "ttypes.h"
 // #include "tmsg.h"
@@ -189,8 +190,39 @@ int32_t l2DecompressImpl_lz4(const char *const input, const int32_t compressedSi
     memcpy(output, input + 1, compressedSize - 1);
     return compressedSize - 1;
   } else if (input[0] == 2) {
-    uError("Invalid decompress string indicator:%d", input[0]);
-    return TSDB_CODE_THIRDPARTY_ERROR;
+    /* It is a streamed LZ4 frame */
+    LZ4F_dctx *dctx = NULL;
+    size_t     r = LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION);
+    if (LZ4F_isError(r)) {
+      uError("failed to create the LZ4 frame decompressor, code:%s", LZ4F_getErrorName(r));
+      return TSDB_CODE_THIRDPARTY_ERROR;
+    }
+    size_t srcPos = 1;
+    size_t dstPos = 0;
+    int32_t code = TSDB_CODE_SUCCESS;
+    while (srcPos < (size_t)compressedSize && dstPos < (size_t)outputSize) {
+      size_t dstSize = (size_t)outputSize - dstPos;
+      size_t srcSize = (size_t)compressedSize - srcPos;
+      size_t hint = LZ4F_decompress(dctx, output + dstPos, &dstSize, input + srcPos, &srcSize, NULL);
+      if (LZ4F_isError(hint)) {
+        uError("failed to decompress the LZ4 frame, code:%s", LZ4F_getErrorName(hint));
+        code = TSDB_CODE_THIRDPARTY_ERROR;
+        break;
+      }
+      srcPos += srcSize;
+      dstPos += dstSize;
+      if (hint == 0) {
+        break;
+      }
+      if (srcSize == 0 && dstSize == 0) {
+        break;
+      }
+    }
+    LZ4F_freeDecompressionContext(dctx);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    return (int32_t)dstPos;
   }
   return TSDB_CODE_THIRDPARTY_ERROR;
 }
@@ -944,6 +976,106 @@ int32_t tsCompressStringImp(const char *const input, int32_t inputSize, char *co
   return compressed_data_size + 1;
 }
 
+/* ----------------------------------------------LZ4 Frame (indicator 2)---------------------------------------------- */
+typedef struct {
+  LZ4F_cctx*          ctx;
+  LZ4F_preferences_t  prefs;
+  bool                begun;
+} SLz4FrameCompressor;
+
+int64_t tsCompressFrameBound(int64_t srcLen) {
+  if (srcLen <= 0) {
+    return 0;
+  }
+  LZ4F_preferences_t prefs = {0};
+  prefs.frameInfo.contentSize = (unsigned long long)srcLen;
+  return (int64_t)LZ4F_compressFrameBound((size_t)srcLen, &prefs);
+}
+
+void *tsCompressFrameCreate(int64_t contentSize) {
+  SLz4FrameCompressor *c = (SLz4FrameCompressor *)taosMemoryCalloc(1, sizeof(SLz4FrameCompressor));
+  if (c == NULL) {
+    return NULL;
+  }
+  c->prefs.frameInfo.contentSize = (unsigned long long)contentSize;
+  size_t r = LZ4F_createCompressionContext(&c->ctx, LZ4F_VERSION);
+  if (LZ4F_isError(r)) {
+    taosMemoryFree(c);
+    return NULL;
+  }
+  return c;
+}
+
+static int32_t tsCompressFrameBeginLocked(SLz4FrameCompressor *c, char *dst, int32_t dstCap) {
+  if (c->begun) {
+    return 0;
+  }
+  if (dst == NULL || dstCap <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  size_t r = LZ4F_compressBegin(c->ctx, dst, (size_t)dstCap, &c->prefs);
+  if (LZ4F_isError(r)) {
+    uError("failed to start the LZ4 frame, code:%s", LZ4F_getErrorName(r));
+    return TSDB_CODE_THIRDPARTY_ERROR;
+  }
+  c->begun = true;
+  return (int32_t)r;
+}
+
+int32_t tsCompressFrameUpdate(void *ctx, const char *src, int32_t len, char *dst, int32_t dstCap) {
+  SLz4FrameCompressor *c = (SLz4FrameCompressor *)ctx;
+  if (c == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t pos = tsCompressFrameBeginLocked(c, dst, dstCap);
+  if (pos < 0) {
+    return pos;
+  }
+  if (len <= 0) {
+    return pos;
+  }
+  if (dst == NULL || dstCap <= pos) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  size_t r = LZ4F_compressUpdate(c->ctx, dst + pos, (size_t)(dstCap - pos), src, (size_t)len, NULL);
+  if (LZ4F_isError(r)) {
+    uError("failed to compress the LZ4 frame, code:%s", LZ4F_getErrorName(r));
+    return TSDB_CODE_THIRDPARTY_ERROR;
+  }
+  return pos + (int32_t)r;
+}
+
+int32_t tsCompressFrameEnd(void *ctx, char *dst, int32_t dstCap) {
+  SLz4FrameCompressor *c = (SLz4FrameCompressor *)ctx;
+  if (c == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t pos = tsCompressFrameBeginLocked(c, dst, dstCap);
+  if (pos < 0) {
+    return pos;
+  }
+  if (dst == NULL || dstCap <= pos) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  size_t r = LZ4F_compressEnd(c->ctx, dst + pos, (size_t)(dstCap - pos), NULL);
+  if (LZ4F_isError(r)) {
+    uError("failed to finish the LZ4 frame, code:%s", LZ4F_getErrorName(r));
+    return TSDB_CODE_THIRDPARTY_ERROR;
+  }
+  return pos + (int32_t)r;
+}
+
+void tsCompressFrameDestroy(void *ctx) {
+  SLz4FrameCompressor *c = (SLz4FrameCompressor *)ctx;
+  if (c == NULL) {
+    return;
+  }
+  if (c->ctx != NULL) {
+    LZ4F_freeCompressionContext(c->ctx);
+  }
+  taosMemoryFree(c);
+}
+
 int32_t tsDecompressStringImp(const char *const input, int32_t compressedSize, char *const output, int32_t outputSize) {
   // compressedSize is the size of data after compression.
 
@@ -970,8 +1102,41 @@ int32_t tsDecompressStringImp(const char *const input, int32_t compressedSize, c
     memcpy(output, input + 1, compressedSize - 1);
     return compressedSize - 1;
   } else if (input[0] == 2) {
+    /* It is a streamed LZ4 frame */
+    LZ4F_dctx *dctx = NULL;
+    size_t     r = LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION);
+    if (LZ4F_isError(r)) {
+      uError("failed to create the LZ4 frame decompressor, code:%s", LZ4F_getErrorName(r));
+      return TSDB_CODE_THIRDPARTY_ERROR;
+    }
+    size_t  srcPos = 1;
+    size_t  dstPos = 0;
+    int32_t code = TSDB_CODE_SUCCESS;
+    while (srcPos < (size_t)compressedSize && dstPos < (size_t)outputSize) {
+      size_t dstSize = (size_t)outputSize - dstPos;
+      size_t srcSize = (size_t)compressedSize - srcPos;
+      size_t hint = LZ4F_decompress(dctx, output + dstPos, &dstSize, input + srcPos, &srcSize, NULL);
+      if (LZ4F_isError(hint)) {
+        uError("failed to decompress the LZ4 frame, code:%s", LZ4F_getErrorName(hint));
+        code = TSDB_CODE_THIRDPARTY_ERROR;
+        break;
+      }
+      srcPos += srcSize;
+      dstPos += dstSize;
+      if (hint == 0) {
+        break;
+      }
+      if (srcSize == 0 && dstSize == 0) {
+        break;
+      }
+    }
+    LZ4F_freeDecompressionContext(dctx);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    return (int32_t)dstPos;
+  } else {
     uError("Invalid decompress string indicator:%d", input[0]);
-    return TSDB_CODE_THIRDPARTY_ERROR;
   }
   return TSDB_CODE_THIRDPARTY_ERROR;
 }
@@ -1136,6 +1301,36 @@ int32_t tsDecompressTimestampImp(const char *const input, const int32_t ninput, 
     // so their total is also the span read from. Both counts are checked before either can reach a memcpy
     // length, and the span against ninput because the offset walks forward without an inherent bound.
     uint8_t flags = input[ipos++];
+    if (flags == 0) {
+      /*
+       * Both delta-of-deltas are zero: every value advances by the same delta. Consume a run
+       * of consecutive zero flag bytes at once and emit the arithmetic sequence directly.
+       */
+      int32_t run = 1;
+      int32_t nvals = 1;
+      if (nelements - opos >= 2) {
+        while ((int64_t)opos + (int64_t)(run + 1) * 2 <= nelements && ipos + run - 1 < ninput &&
+               input[ipos + run - 1] == 0) {
+          ++run;
+        }
+        ipos += run - 1;
+        nvals = run * 2;
+      }
+      if (opos == 0) {
+        prev_value = 0;
+        prev_delta = 0;
+      }
+      int64_t val = prev_value;
+      int64_t delta = prev_delta;
+      for (int32_t k = 0; k < nvals; ++k) {
+        val += delta;
+        ostream[opos + k] = val;
+      }
+      opos += nvals;
+      prev_value = val;
+      if (opos == nelements) return nelements * longBytes;
+      continue;
+    }
     int32_t nbytes1 = flags & INT8MASK(4);
     int32_t nbytes2 = (flags >> 4) & INT8MASK(4);
     if (nbytes1 > LONG_BYTES || nbytes2 > LONG_BYTES || nbytes1 + nbytes2 > ninput - ipos) {

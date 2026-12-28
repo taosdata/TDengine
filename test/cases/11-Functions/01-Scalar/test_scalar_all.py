@@ -176,8 +176,11 @@ class TestScalarFunction:
         tdSql.error("select date(1000, \"yyyy-mm-dd\")")    # don't support format
         tdSql.error("select date(1000, \"Asia/Shanghai\")") # don't support timezone
         tdSql.error("select date(current) from ts_4893.meters limit 1;")
-        tdSql.error("select date(100*100);")
-        tdSql.error("select date(100+100);")
+        # Arithmetic over integer operands now yields a 64-bit integer instead of
+        # DOUBLE, so `date(100*100)` is accepted like `date(1000)`; use float
+        # expressions here to keep covering the rejected non-integer input.
+        tdSql.error("select date(100*100.0);")
+        tdSql.error("select date(100+100.0);")
 
     def run_stddev_pop(self):
         self.run_normal_query_new("stddev")

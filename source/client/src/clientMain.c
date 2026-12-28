@@ -43,6 +43,7 @@
 #define CLIENT_CLEANUP_WAIT_TIMEOUT_MS 10000
 
 #ifdef TAOSD_INTEGRATED
+#include "dnode/mnode/mnode.h"
 extern void shellStopDaemon();
 #endif
 
@@ -608,6 +609,10 @@ void taos_cleanup(void) {
 
   hbMgrCleanUp();
 
+#ifdef TAOSD_INTEGRATED
+  // Remote RELOAD requests in the embedded daemon do not belong to clientReqRefPool.
+  mndStopStreamReload();
+#endif
   extConnectorModuleDestroy();
   catalogDestroy();
   schedulerDestroy();
@@ -1013,44 +1018,41 @@ typedef struct SFetchWhiteListInfo {
 } SFetchWhiteListInfo;
 
 int32_t fetchWhiteListCallbackFn(void *param, SDataBuf *pMsg, int32_t code) {
+  int32_t lino = 0;
+  int32_t numWhiteLists = 0;
+  uint64_t *pWhiteLists = NULL;
+
+  SGetUserIpWhiteListRsp wlRsp = {0};
+
   SFetchWhiteListInfo *pInfo = (SFetchWhiteListInfo *)param;
   TAOS                *taos = &pInfo->connId;
-  if (code != TSDB_CODE_SUCCESS) {
-    pInfo->userCbFn(pInfo->userParam, code, taos, 0, NULL);
-    taosMemoryFree(pMsg->pData);
-    taosMemoryFree(pMsg->pEpSet);
-    taosMemoryFree(pInfo);
-    return code;
-  }
 
-  SGetUserIpWhiteListRsp wlRsp;
-  if (TSDB_CODE_SUCCESS != tDeserializeSGetUserIpWhiteListRsp(pMsg->pData, pMsg->len, &wlRsp)) {
-    taosMemoryFree(pMsg->pData);
-    taosMemoryFree(pMsg->pEpSet);
-    taosMemoryFree(pInfo);
-    tFreeSGetUserIpWhiteListRsp(&wlRsp);
-    return terrno;
-  }
+  TAOS_CHECK_GOTO(code, &lino, _error);
+  TAOS_CHECK_GOTO(tDeserializeSGetUserIpWhiteListRsp(pMsg->pData, pMsg->len, &wlRsp), &lino, _error);
 
-  uint64_t *pWhiteLists = taosMemoryMalloc(wlRsp.numWhiteLists * sizeof(uint64_t));
+  pWhiteLists = taosMemoryMalloc(wlRsp.numWhiteLists * sizeof(uint64_t));
   if (pWhiteLists == NULL) {
-    taosMemoryFree(pMsg->pData);
-    taosMemoryFree(pMsg->pEpSet);
-    taosMemoryFree(pInfo);
-    tFreeSGetUserIpWhiteListRsp(&wlRsp);
-    return terrno;
+    code = terrno;
+    TAOS_CHECK_GOTO(code, &lino, _error);
   }
 
   for (int i = 0; i < wlRsp.numWhiteLists; ++i) {
-    pWhiteLists[i] = ((uint64_t)wlRsp.pWhiteLists[i].mask << 32) | wlRsp.pWhiteLists[i].ip;
+    pWhiteLists[numWhiteLists++] = ((uint64_t)wlRsp.pWhiteLists[i].mask << 32) | wlRsp.pWhiteLists[i].ip;
   }
 
-  pInfo->userCbFn(pInfo->userParam, code, taos, wlRsp.numWhiteLists, pWhiteLists);
-
-  taosMemoryFree(pWhiteLists);
+_error:
+  if (code == TSDB_CODE_SUCCESS) {
+    pInfo->userCbFn(pInfo->userParam, code, taos, numWhiteLists, pWhiteLists);
+  } else {
+    taosClearErrMsg();
+    terrno = code;
+    pInfo->userCbFn(pInfo->userParam, code, taos, 0, NULL);
+  }
+  if (pWhiteLists != NULL) {
+    taosMemoryFree(pWhiteLists);
+  }
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
-  taosMemoryFree(pInfo);
   tFreeSGetUserIpWhiteListRsp(&wlRsp);
   return code;
 }
@@ -1117,12 +1119,17 @@ void taos_fetch_whitelist_a(TAOS *taos, __taos_async_whitelist_fn_t fp, void *pa
   pSendInfo->requestId = generateRequestId();
   pSendInfo->requestObjRefId = 0;
   pSendInfo->param = pParam;
+  pSendInfo->paramFreeFp = taosAutoMemoryFree;
   pSendInfo->fp = fetchWhiteListCallbackFn;
   pSendInfo->msgType = TDMT_MND_GET_USER_IP_WHITELIST;
 
   SEpSet epSet = getEpSet_s(&pTsc->pAppInfo->mgmtEp);
-  if (TSDB_CODE_SUCCESS != asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo)) {
+  int32_t code = asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo);
+  if (code != TSDB_CODE_SUCCESS) {
     tscWarn("failed to async send msg to server");
+    taosClearErrMsg();
+    terrno = code;
+    fp(param, code, taos, 0, NULL);
   }
   releaseTscObj(connId);
   return;
@@ -1305,6 +1312,7 @@ typedef struct SFetchDateTimeWhiteListInfo {
 static const char *weekdays[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
 int32_t            fetchDateTimeWhiteListCallbackFn(void *param, SDataBuf *pMsg, int32_t code) {
   int32_t lino = 0;
+  int32_t numWhiteLists = 0;
   char  **pWhiteLists = NULL;
 
   SUserDateTimeWhiteList wlRsp = {0};
@@ -1312,13 +1320,8 @@ int32_t            fetchDateTimeWhiteListCallbackFn(void *param, SDataBuf *pMsg,
   SFetchDateTimeWhiteListInfo *pInfo = (SFetchDateTimeWhiteListInfo *)param;
   TAOS                        *taos = &pInfo->connId;
 
-  if (code != TSDB_CODE_SUCCESS) {
-    TAOS_CHECK_GOTO(code, &lino, _error);
-  }
-
-  if ((code = tDeserializeSUserDateTimeWhiteList(pMsg->pData, pMsg->len, &wlRsp)) != TSDB_CODE_SUCCESS) {
-    TAOS_CHECK_GOTO(code, &lino, _error);
-  }
+  TAOS_CHECK_GOTO(code, &lino, _error);
+  TAOS_CHECK_GOTO(tDeserializeSUserDateTimeWhiteList(pMsg->pData, pMsg->len, &wlRsp), &lino, _error);
 
   pWhiteLists = taosMemoryMalloc(wlRsp.numWhiteLists * sizeof(char *));
   if (pWhiteLists == NULL) {
@@ -1326,7 +1329,6 @@ int32_t            fetchDateTimeWhiteListCallbackFn(void *param, SDataBuf *pMsg,
     TAOS_CHECK_GOTO(code, &lino, _error);
   }
 
-  int32_t numWhiteLists = 0;
   for (int32_t i = 0; i < wlRsp.numWhiteLists; i++) {
     SDateTimeWhiteListItem *item = &wlRsp.pWhiteLists[i];
 
@@ -1359,9 +1361,12 @@ int32_t            fetchDateTimeWhiteListCallbackFn(void *param, SDataBuf *pMsg,
     pWhiteLists[numWhiteLists++] = p;
   }
 
-  pInfo->userCbFn(pInfo->userParam, code, taos, numWhiteLists, pWhiteLists);
 _error:
-  if (code != TSDB_CODE_SUCCESS) {
+  if (code == TSDB_CODE_SUCCESS) {
+    pInfo->userCbFn(pInfo->userParam, code, taos, numWhiteLists, pWhiteLists);
+  } else {
+    taosClearErrMsg();
+    terrno = code;
     pInfo->userCbFn(pInfo->userParam, code, taos, 0, NULL);
   }
   if (pWhiteLists != NULL) {
@@ -1372,7 +1377,6 @@ _error:
   }
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
-  taosMemoryFree(pInfo);
   tFreeSUserDateTimeWhiteList(&wlRsp);
   return code;
 }
@@ -1438,12 +1442,17 @@ void taos_fetch_datetime_whitelist_a(TAOS *taos, __taos_async_datetime_whitelist
   pSendInfo->requestId = generateRequestId();
   pSendInfo->requestObjRefId = 0;
   pSendInfo->param = pParam;
+  pSendInfo->paramFreeFp = taosAutoMemoryFree;
   pSendInfo->fp = fetchDateTimeWhiteListCallbackFn;
   pSendInfo->msgType = TDMT_MND_GET_USER_DATETIME_WHITELIST;
 
   SEpSet epSet = getEpSet_s(&pTsc->pAppInfo->mgmtEp);
-  if (TSDB_CODE_SUCCESS != asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo)) {
+  int32_t code = asyncSendMsgToServer(pTsc->pAppInfo->pTransporter, &epSet, NULL, pSendInfo);
+  if (code != TSDB_CODE_SUCCESS) {
     tscWarn("failed to async send msg to server");
+    taosClearErrMsg();
+    terrno = code;
+    fp(param, code, taos, 0, NULL);
   }
   releaseTscObj(connId);
   return;
@@ -1458,17 +1467,26 @@ void taos_close_internal(void *taos) {
   STscObj *pTscObj = (STscObj *)taos;
   tscDebug("conn:0x%" PRIx64 ", try to close connection, numOfReq:%d", pTscObj->id, pTscObj->numOfReqs);
 
-  SSessParam para = {.type = SESSION_PER_USER, .value = -1, .noCheck = 1};
+  if (atomic_val_compare_exchange_8(&pTscObj->sessPerUserCounted, 1, 0) == 1) {
+    SSessParam para = {.type = SESSION_PER_USER, .value = -1, .noCheck = 1};
 
-  code = tscUpdateSessMetric(pTscObj, &para);
-  if (code != TSDB_CODE_SUCCESS) {
-    tscWarn("conn:0x%" PRIx64 ", failed to update user:%s metric when close connection, code:%d", pTscObj->id,
-            pTscObj->user, code);
+    code = tscUpdateSessMetric(pTscObj, &para);
+    if (code != TSDB_CODE_SUCCESS) {
+      tscWarn("conn:0x%" PRIx64 ", failed to update user:%s metric when close connection, code:%d", pTscObj->id,
+              pTscObj->user, code);
+    }
   }
 
-  code = tscUnrefSessMetric(pTscObj);
-  if (TSDB_CODE_SUCCESS != taosRemoveRef(clientConnRefPool, pTscObj->id)) {
-    tscError("conn:0x%" PRIx64 ", failed to remove ref from conn pool", pTscObj->id);
+  // Outstanding async requests hold references to the connection and may still
+  // read pTscObj->pSessMetric from worker threads after taos_close() returns.
+  // Release the session metric reference in destroyTscObj(), when the last
+  // reference to the connection is gone.
+  // The base reference may be removed only once: a concurrent heartbeat kill or
+  // repeated close must not decrement a reference still held by another thread.
+  if (atomic_val_compare_exchange_8(&pTscObj->connBaseRefRemoved, 0, 1) == 0) {
+    if (TSDB_CODE_SUCCESS != taosRemoveRef(clientConnRefPool, pTscObj->id)) {
+      tscError("conn:0x%" PRIx64 ", failed to remove ref from conn pool", pTscObj->id);
+    }
   }
 }
 
@@ -1680,7 +1698,7 @@ int taos_errno(TAOS_RES *res) {
   }
 
   if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
-    return 0;
+    return ((SMqRspObj *)res)->fetchCode;
   }
 
   return ((SRequestObj *)res)->code;
@@ -1697,7 +1715,8 @@ const char *taos_errstr(TAOS_RES *res) {
   }
 
   if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
-    return "success";
+    int32_t code = ((SMqRspObj *)res)->fetchCode;
+    return code == TSDB_CODE_SUCCESS ? "success" : tstrerror(code);
   }
 
   SRequestObj *pRequest = (SRequestObj *)res;
@@ -1937,7 +1956,7 @@ TAOS_ROW taos_fetch_row_impl(TAOS_RES *res) {
       return NULL;
     }
 
-    if (pRequest->inCallback) {
+    if (tscIsInRequestCallback(pRequest)) {
       tscError("cannot call taos_fetch_row before query callback ends.");
       terrno = TSDB_CODE_TSC_INVALID_OPERATION;
       return NULL;
@@ -1946,28 +1965,18 @@ TAOS_ROW taos_fetch_row_impl(TAOS_RES *res) {
     return doAsyncFetchRows(pRequest, true, true);
   } else if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     SMqRspObj      *msg = ((SMqRspObj *)res);
-    SReqResultInfo *pResultInfo = NULL;
-    if (msg->resIter == -1) {
-      if (tmqGetNextResInfo(res, true, &pResultInfo) != 0) {
+    SReqResultInfo *pResultInfo = tmqGetCurResInfo(res);
+    if (msg->fetchCode != TSDB_CODE_SUCCESS || msg->resIter >= msg->dataRsp.blockNum) return NULL;
+    while (msg->resIter == -1 || pResultInfo->current >= pResultInfo->numOfRows) {
+      int32_t code = tmqGetNextResInfo(res, true, &pResultInfo);
+      if (code != TSDB_CODE_SUCCESS) {
+        if (msg->resIter < msg->dataRsp.blockNum) msg->fetchCode = code;
         return NULL;
       }
-    } else {
-      pResultInfo = tmqGetCurResInfo(res);
     }
-
-    if (pResultInfo->current < pResultInfo->numOfRows) {
-      doSetOneRowPtr(pResultInfo);
-      pResultInfo->current += 1;
-      return pResultInfo->row;
-    } else {
-      if (tmqGetNextResInfo(res, true, &pResultInfo) != 0) {
-        return NULL;
-      }
-
-      doSetOneRowPtr(pResultInfo);
-      pResultInfo->current += 1;
-      return pResultInfo->row;
-    }
+    doSetOneRowPtr(pResultInfo);
+    pResultInfo->current += 1;
+    return pResultInfo->row;
   } else if (TD_RES_TMQ_META(res) || TD_RES_TMQ_BATCH_META(res)) {
     return NULL;
   } else {
@@ -2854,6 +2863,7 @@ int32_t cloneCatalogReq(SCatalogReq **ppTarget, SCatalogReq *pSrc) {
     pTarget->cloned = true;
     pTarget->pExtSourceCheck = taosArrayDup(pSrc->pExtSourceCheck, NULL);
     pTarget->pExtTableMeta = taosArrayDup(pSrc->pExtTableMeta, NULL);
+    pTarget->pTableRanges = taosArrayDup(pSrc->pTableRanges, NULL);
 
     *ppTarget = pTarget;
   }
@@ -3153,6 +3163,7 @@ int32_t createParseContext(const SRequestObj *pRequest, SParseContext **pCxt, SS
                            .sodInitial = pTscObj->pAppInfo->serverCfg.sodInitial,
                            .async = true,
                            .svrVer = pTscObj->sVer,
+                           .streamTriggerSourceCols = pTscObj->streamTriggerSourceCols,
                            .nodeOffline = (pTscObj->pAppInfo->onlineDnodes < pTscObj->pAppInfo->totalDnodes),
                            .allocatorId = pRequest->allocatorRefId,
                            .parseSqlFp = clientParseSql,
@@ -3431,10 +3442,13 @@ typedef struct SAsyncFetchParam {
   void             *param;
   SWorkloadCallToken wlrToken;
   int64_t           startedNs;
+  int64_t           taskRefSelf;
+  int64_t           cbRefSelf;
 } SAsyncFetchParam;
 
 static void wlrAsyncFetchCallback(void *opaque, void *res, int32_t value) {
   SAsyncFetchParam *param = opaque;
+  int64_t           cbRefSelf = param->cbRefSelf;
   if (param->startedNs != 0 && param->pReq->metric.end != 0) {
     int64_t elapsed = (taosGetMonoTimestampNs() - param->startedNs) / 1000;
     if (elapsed > 0) {
@@ -3451,16 +3465,24 @@ static void wlrAsyncFetchCallback(void *opaque, void *res, int32_t value) {
   wlrCallbackScopeBegin(param->wlrToken.callId, &scope);
   param->fp(param->param, res, value);
   wlrCallbackScopeEnd(&scope);
+  if (cbRefSelf != 0) {
+    (void)releaseRequest(cbRefSelf);
+  }
   taosMemoryFree(param);
 }
 
 static int32_t doAsyncFetch(void *pParam) {
   SAsyncFetchParam *param = pParam;
+  SRequestObj      *pReq = param->pReq;
+  int64_t           taskRefSelf = param->taskRefSelf;
   /* taosAsyncFetchImpl owns completion through the callback even when dispatch
    * returns an error. Some scheduler failures invoke the callback synchronously
    * before returning that error, so this frame must never touch or free param after
    * the call. */
-  (void)taosAsyncFetchImpl(param->pReq, wlrAsyncFetchCallback, param);
+  (void)taosAsyncFetchImpl(pReq, wlrAsyncFetchCallback, param);
+  if (taskRefSelf != 0) {
+    (void)releaseRequest(taskRefSelf);
+  }
   return TSDB_CODE_SUCCESS;
 }
 
@@ -3540,16 +3562,39 @@ static int32_t taos_fetch_rows_a_impl(TAOS_RES *res, __taos_async_fn_t fp, void 
     return terrno;
   }
 
+  int64_t reqSelf = pRequest->self;
+  if (acquireRequest(reqSelf) == NULL) {
+    CLIENT_CLOSE_REQUEST_FETCH_IF_ENTERED(pRequest);
+    SWorkloadDoneArgs done = {.code = TSDB_CODE_REF_ID_REMOVED, .logicalResultId = pRequest->wlrResultId};
+    wlrAsyncDone((SWorkloadCallToken *)wlrToken, &done);
+    taosMemoryFree(pParam);
+    invokeSynchronousFetchCallback(fp, param, res, TSDB_CODE_REF_ID_REMOVED, wlrToken->callId);
+    return TSDB_CODE_REF_ID_REMOVED;
+  }
+  if (acquireRequest(reqSelf) == NULL) {
+    (void)releaseRequest(reqSelf);
+    CLIENT_CLOSE_REQUEST_FETCH_IF_ENTERED(pRequest);
+    SWorkloadDoneArgs done = {.code = TSDB_CODE_REF_ID_REMOVED, .logicalResultId = pRequest->wlrResultId};
+    wlrAsyncDone((SWorkloadCallToken *)wlrToken, &done);
+    taosMemoryFree(pParam);
+    invokeSynchronousFetchCallback(fp, param, res, TSDB_CODE_REF_ID_REMOVED, wlrToken->callId);
+    return TSDB_CODE_REF_ID_REMOVED;
+  }
+
   CLIENT_ENTER_REQUEST_FETCH_PHASE(pRequest);
   pParam->pReq = pRequest;
   pParam->startedNs = pRequest->metric.end != 0 ? taosGetMonoTimestampNs() : 0;
   pParam->fp = fp;
   pParam->param = param;
   pParam->wlrToken = *wlrToken;
+  pParam->taskRefSelf = reqSelf;
+  pParam->cbRefSelf = reqSelf;
   int32_t code = taosAsyncExec(doAsyncFetch, pParam, NULL);
   if (TSDB_CODE_SUCCESS != code) {
     SWorkloadDoneArgs done = {.code = code, .logicalResultId = pRequest->wlrResultId};
     wlrAsyncDone((SWorkloadCallToken *)wlrToken, &done);
+    (void)releaseRequest(reqSelf);
+    (void)releaseRequest(reqSelf);
     taosMemoryFree(pParam);
     invokeSynchronousFetchCallback(fp, param, res, code, wlrToken->callId);
     return code;

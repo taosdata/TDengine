@@ -16,6 +16,7 @@
  */
 
 #include "executorInt.h"
+#include "blockHandoff.h"
 #include "executor.h"
 #include "function.h"
 #include "filter.h"
@@ -37,6 +38,31 @@ static int32_t optrGetNextExtFnWithExecRecord(SOperatorInfo* pOperator,
                                               SSDataBlock** pResBlock);
 static int32_t optrResetStateFnWithExecRecord(SOperatorInfo* pParam);
 
+static int32_t createParaSliceTableRuntime(SExecTaskInfo* pTaskInfo, const SPhysiNode* pPhyNode,
+                                           SScanTableRuntime** ppRuntime) {
+  if (pTaskInfo == NULL || pPhyNode == NULL || ppRuntime == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppRuntime = NULL;
+  if (pTaskInfo->pScanSlices == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pPhyNode->pOutputDataBlockDesc == NULL) {
+    qError("%s missing physical scan data block descriptor, %s", __func__, GET_TASKID(pTaskInfo));
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+
+  int64_t scanNodeId = pPhyNode->pOutputDataBlockDesc->dataBlockId;
+  SScanTableListSlice* pScanSlice = taosHashGet(pTaskInfo->pScanSlices, &scanNodeId, sizeof(scanNodeId));
+  if (pScanSlice == NULL) {
+    qError("%s missing immutable scan slice, scanNodeId:%" PRId64 ", %s", __func__, scanNodeId,
+           GET_TASKID(pTaskInfo));
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  return qCreateScanTableRuntime(&pScanSlice->slice, ppRuntime);
+}
+
 SOperatorFpSet createOperatorFpSet(__optr_open_fn_t openFn, __optr_fn_t nextFn, __optr_fn_t cleanup,
                                    __optr_close_fn_t closeFn, __optr_reqBuf_fn_t reqBufFn, __optr_explain_fn_t explain,
                                    __optr_get_ext_fn_t nextExtFn, __optr_notify_fn_t notifyFn) {
@@ -55,6 +81,10 @@ SOperatorFpSet createOperatorFpSet(__optr_open_fn_t openFn, __optr_fn_t nextFn, 
       .reloadStreamStateFn = NULL,
       ._resetFn = NULL,
       .resetStateFn = NULL,
+      // Every operator starts without block-handoff capability. A constructor that supports it
+      // must call setOperatorRefillResultFn(); anything else fails loudly if the plan asks for
+      // TRANSFER, instead of silently degrading to a copy.
+      .refillResultFn = optrRefillUnsupported,
   };
 
   return fpSet;
@@ -343,6 +373,38 @@ int32_t stopTableScanOperator(SOperatorInfo* pOperator, const char* pIdStr, SSto
   return p.code;
 }
 
+/*
+ * Common tail for every operator the tree builder produces.
+ *
+ * Two things happen here, and both must happen for every operator, not just the ones whose
+ * constructor remembered to do them:
+ *
+ *   1. pPhyNode is published. Every framework-level decision (block handoff refill, result block
+ *      identity, explain output) reads it, so a constructor that forgets to set it silently
+ *      disables all of them.
+ *   2. The plan's block handoff decision is checked against the operator's actual capability. A
+ *      plan that says TRANSFER on an operator without a refill hook fails here, at construction
+ *      time, instead of corrupting memory later. There is no fallback.
+ */
+static int32_t optrAdoptPhyNode(SOperatorInfo* pOperator, SPhysiNode* pPhyNode, int16_t resultBlockId) {
+  if (pOperator == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  pOperator->pPhyNode = pPhyNode;
+  pOperator->resultDataBlockId = resultBlockId;
+
+  int32_t code = optrVerifyBlockHandoffSupport(pOperator, pPhyNode);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  if (pOperator->pBlockPool == NULL && pOperator->pTaskInfo != NULL) {
+    pOperator->pBlockPool = &pOperator->pTaskInfo->blockPool;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 // The child is the completed LEFT JOIN. A missing group already has a
 // typed NULL candidate. Only rows reaching this scalar call are checked.
 typedef struct {
@@ -451,11 +513,21 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         pTableScanNode->groupSort = true;
       }
 
-      STableListInfo* pTableListInfo = tableListCreate();
-      if (!pTableListInfo) {
-        pTaskInfo->code = terrno;
-        qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
-        return terrno;
+      SScanTableRuntime* pTableRuntime = NULL;
+      code = createParaSliceTableRuntime(pTaskInfo, pPhyNode, &pTableRuntime);
+      if (code != TSDB_CODE_SUCCESS) {
+        pTaskInfo->code = code;
+        return code;
+      }
+      STableListInfo* pTableListInfo = NULL == pTableRuntime ? NULL : pTableRuntime->pLegacy;
+      bool            tableListFromParaSlice = NULL != pTableRuntime;
+      if (pTableListInfo == NULL) {
+        pTableListInfo = tableListCreate();
+        if (!pTableListInfo) {
+          pTaskInfo->code = terrno;
+          qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
+          return terrno;
+        }
       }
 
       // Virtual stable scans should not resolve queried schema from local uid metadata here.
@@ -463,16 +535,25 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         code = initQueriedTableSchemaInfo(pHandle, &pTableScanNode->scan, dbname, pTaskInfo);
         if (code) {
           pTaskInfo->code = code;
-          tableListDestroy(pTableListInfo);
+          if (NULL != pTableRuntime) {
+            qDestroyScanTableRuntime(pTableRuntime);
+          } else {
+            tableListDestroy(pTableListInfo);
+          }
           return code;
         }
       }
 
       if (pTableScanNode->scan.node.dynamicOp) {
+        if (tableListFromParaSlice) {
+          qDestroyScanTableRuntime(pTableRuntime);
+          qError("%s does not support dynamic scan with immutable parallel slice, %s", __func__, idstr);
+          return TSDB_CODE_INVALID_PARA;
+        }
         pTaskInfo->dynamicTask = true;
         pTableListInfo->idInfo.suid = pTableScanNode->scan.suid;
         pTableListInfo->idInfo.tableType = pTableScanNode->scan.tableType;
-      } else {
+      } else if (!tableListFromParaSlice) {
         code = createScanTableListInfo(&pTableScanNode->scan, pTableScanNode->pGroupTags, pTableScanNode->groupSort,
                                        pHandle, pTableListInfo,
                                        operatorScanTagCond(&pTableScanNode->scan, pTagCond),
@@ -488,26 +569,47 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
       code = createTableScanOperatorInfo(pTableScanNode, pHandle, pTableListInfo, pTaskInfo, &pOperator);
       if (NULL == pOperator || code != 0) {
         pTaskInfo->code = code;
-        tableListDestroy(pTableListInfo);
+        if (NULL != pTableRuntime) {
+          qDestroyScanTableRuntime(pTableRuntime);
+        } else {
+          tableListDestroy(pTableListInfo);
+        }
         return code;
       }
 
       STableScanInfo* pScanInfo = pOperator->info;
+      pScanInfo->base.pTableRuntime = pTableRuntime;
+      pScanInfo->base.tableListFromParaSlice = tableListFromParaSlice;
       pTaskInfo->cost.pRecoder = &pScanInfo->base.readRecorder;
     } else if (QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN == type) {
       STableMergeScanPhysiNode* pTableScanNode = (STableMergeScanPhysiNode*)pPhyNode;
-      STableListInfo*           pTableListInfo = tableListCreate();
-      if (!pTableListInfo) {
-        pTaskInfo->code = terrno;
-        qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
-        return terrno;
+      SScanTableRuntime*        pTableRuntime = NULL;
+      code = createParaSliceTableRuntime(pTaskInfo, pPhyNode, &pTableRuntime);
+      if (code != TSDB_CODE_SUCCESS) {
+        pTaskInfo->code = code;
+        return code;
+      }
+      STableListInfo* pTableListInfo = NULL == pTableRuntime ? NULL : pTableRuntime->pLegacy;
+      bool            tableListFromParaSlice = NULL != pTableRuntime;
+      if (pTableListInfo == NULL) {
+        pTableListInfo = tableListCreate();
+        if (!pTableListInfo) {
+          pTaskInfo->code = terrno;
+          qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
+          return terrno;
+        }
       }
 
       if (pTableScanNode->scan.node.dynamicOp) {
+        if (tableListFromParaSlice) {
+          qDestroyScanTableRuntime(pTableRuntime);
+          qError("%s does not support dynamic merge scan with immutable parallel slice, %s", __func__, idstr);
+          return TSDB_CODE_INVALID_PARA;
+        }
         pTaskInfo->dynamicTask = true;
         pTableListInfo->idInfo.suid = pTableScanNode->scan.suid;
         pTableListInfo->idInfo.tableType = pTableScanNode->scan.tableType;
-      } else {
+      } else if (!tableListFromParaSlice) {
         code = createScanTableListInfo(&pTableScanNode->scan, pTableScanNode->pGroupTags, true, pHandle, pTableListInfo,
                                        operatorScanTagCond(&pTableScanNode->scan, pTagCond),
                                        operatorScanTagIndexCond(&pTableScanNode->scan, pTagIndexCond), pTaskInfo, NULL);
@@ -531,11 +633,17 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
       code = createTableMergeScanOperatorInfo(pTableScanNode, pHandle, pTableListInfo, pTaskInfo, &pOperator);
       if (NULL == pOperator || code != 0) {
         pTaskInfo->code = code;
-        tableListDestroy(pTableListInfo);
+        if (NULL != pTableRuntime) {
+          qDestroyScanTableRuntime(pTableRuntime);
+        } else {
+          tableListDestroy(pTableListInfo);
+        }
         return code;
       }
 
       STableMergeScanInfo* pScanInfo = pOperator->info;
+      pScanInfo->base.pTableRuntime = pTableRuntime;
+      pScanInfo->base.tableListFromParaSlice = tableListFromParaSlice;
       pTaskInfo->cost.pRecoder = &pScanInfo->base.readRecorder;
     } else if (QUERY_NODE_PHYSICAL_PLAN_EXCHANGE == type) {
       code = createExchangeOperatorInfo(pHandle ? pHandle->pMsgCb->clientRpc : NULL, (SExchangePhysiNode*)pPhyNode,
@@ -570,10 +678,13 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
       }
     } else if (QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN == type) {
       SSystemTableScanPhysiNode* pSysScanPhyNode = (SSystemTableScanPhysiNode*)pPhyNode;
+      SNode* pScanTagCond = operatorScanTagCond(&pSysScanPhyNode->scan, pTagCond);
+      SNode* pScanTagIndexCond = operatorScanTagIndexCond(&pSysScanPhyNode->scan, pTagIndexCond);
       if (pSysScanPhyNode->scan.node.dynamicOp) {
         pTaskInfo->dynamicTask = true;
       }
-      if (pSysScanPhyNode->scan.virtualStableScan) {
+      if (pSysScanPhyNode->scan.virtualStableScan &&
+          (!sysTableScanHasStreamRootUid(pHandle, &pSysScanPhyNode->scan) || pScanTagCond || pScanTagIndexCond)) {
         STableListInfo*           pTableListInfo = tableListCreate();
         if (!pTableListInfo) {
           pTaskInfo->code = terrno;
@@ -587,8 +698,7 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         bool savedDynamicOp = pSysScanPhyNode->scan.node.dynamicOp;
         pSysScanPhyNode->scan.node.dynamicOp = false;
         code = createScanTableListInfo((SScanPhysiNode*)pSysScanPhyNode, NULL, false, pHandle, pTableListInfo,
-                                       operatorScanTagCond(&pSysScanPhyNode->scan, pTagCond),
-                                       operatorScanTagIndexCond(&pSysScanPhyNode->scan, pTagIndexCond), pTaskInfo, NULL);
+                                       pScanTagCond, pScanTagIndexCond, pTaskInfo, NULL);
         pSysScanPhyNode->scan.node.dynamicOp = savedDynamicOp;
         if (code != TSDB_CODE_SUCCESS) {
           pTaskInfo->code = code;
@@ -614,7 +724,14 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
         // The ctb index only contains stored tags, not resolved tag-ref values.
         pTagScanPhyNode->onlyMetaCtbIdx = false;
       }
-      STableListInfo*    pTableListInfo = tableListCreate();
+      SScanTableRuntime* pTableRuntime = NULL;
+      code = createParaSliceTableRuntime(pTaskInfo, pPhyNode, &pTableRuntime);
+      if (code != TSDB_CODE_SUCCESS) {
+        pTaskInfo->code = code;
+        return code;
+      }
+      STableListInfo*    pTableListInfo = (NULL != pTableRuntime) ? pTableRuntime->pLegacy : tableListCreate();
+      bool               tableListFromParaSlice = (NULL != pTableRuntime);
       if (!pTableListInfo) {
         pTaskInfo->code = terrno;
         qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(terrno));
@@ -634,9 +751,14 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
 
       SNode* pScanTagCond = operatorScanTagCond(&pTagScanPhyNode->scan, pTagCond);
       SNode* pScanTagIndexCond = operatorScanTagIndexCond(&pTagScanPhyNode->scan, pTagIndexCond);
-      if (!pTagScanPhyNode->onlyMetaCtbIdx) {
-        code = createScanTableListInfo((SScanPhysiNode*)pTagScanPhyNode, NULL, false, pHandle, pTableListInfo,
-                                       pScanTagCond, pScanTagIndexCond, pTaskInfo, NULL);
+      if (tableListFromParaSlice) {
+        /* The catalog cursor has no table list to slice, so a sliced scan must use the
+         * table-list iteration path. */
+        pTagScanPhyNode->onlyMetaCtbIdx = false;
+      } else if (!pTagScanPhyNode->onlyMetaCtbIdx) {
+        code = createScanTableListInfo((SScanPhysiNode*)pTagScanPhyNode, pTagScanPhyNode->pGroupTags,
+                                       pTagScanPhyNode->groupSort, pHandle, pTableListInfo, pScanTagCond,
+                                       pScanTagIndexCond, pTaskInfo, NULL);
         if (code != TSDB_CODE_SUCCESS) {
           pTaskInfo->code = code;
           qError("failed to getTableList, code:%s", tstrerror(code));
@@ -655,9 +777,14 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
                                        pTaskInfo, &pOperator);
       if (code) {
         pTaskInfo->code = code;
-        tableListDestroy(pTableListInfo);
+        if (NULL != pTableRuntime) {
+          qDestroyScanTableRuntime(pTableRuntime);
+        } else {
+          tableListDestroy(pTableListInfo);
+        }
         return code;
       }
+      ((STagScanInfo*)pOperator->info)->pTableRuntime = pTableRuntime;
     } else if (QUERY_NODE_PHYSICAL_PLAN_TAG_REF_SOURCE == type) {
       STagRefSourcePhysiNode* pTagRefSourceNode = (STagRefSourcePhysiNode*)pPhyNode;
       SScanPhysiNode          sourceScan = {0};
@@ -810,6 +937,12 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
 
     if (pOperator != NULL) {  // todo moved away
       pOperator->resultDataBlockId = resultBlockId;
+      code = optrAdoptPhyNode(pOperator, pPhyNode, resultBlockId);
+      if (code != TSDB_CODE_SUCCESS) {
+        pTaskInfo->code = code;
+        destroyOperator(pOperator);
+        return code;
+      }
     }
 
     *pOptrInfo = pOperator;
@@ -829,11 +962,6 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
        ++i, pChildrenCell = (NULL != pChildrenCell ? pChildrenCell->pNext : NULL)) {
     SPhysiNode* pChildNode = (SPhysiNode*)(NULL != pChildrenCell ? pChildrenCell->pNode : NULL);
     pChildNode->pParent = pPhyNode;
-    // For external window parent, pre-initialize runtime from subquery before building children
-    if (QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW == type && i == 0) {
-      // best-effort pre-init; ignore errors here and let later construction handle them
-      (void)extWinPreInitFromSubquery(pPhyNode, pTaskInfo);
-    }
     code = createOperator(pChildNode, pTaskInfo, pHandle, pTagCond, pTagIndexCond, pUser, dbname, &ops[i], model);
     if (ops[i] == NULL || code != 0) {
       qError("%s failed at line %d, code:0x%x, error:%s, task:%s, "
@@ -950,8 +1078,15 @@ int32_t createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHand
   }
 
   taosMemoryFree(ops);
-  if (pOptr) {
-    pOptr->resultDataBlockId = resultBlockId;
+  if (code == TSDB_CODE_SUCCESS && pOptr != NULL) {
+    int32_t adoptCode = optrAdoptPhyNode(pOptr, pPhyNode, resultBlockId);
+    if (adoptCode != TSDB_CODE_SUCCESS) {
+      qError("adopt failed, type:%d, adoptCode:0x%x", (int)type, adoptCode);
+      pTaskInfo->code = adoptCode;
+      destroyOperator(pOptr);
+      *pOptrInfo = NULL;
+      return adoptCode;
+    }
   }
 
   *pOptrInfo = pOptr;
@@ -1053,6 +1188,20 @@ int32_t getOperatorExplainExecInfo(SOperatorInfo* operatorInfo, SArray* pExecInf
     pExplainInfo->inputWaitElapsed = operatorInfo->cost.inputWaitElapsed;
     pExplainInfo->outputWaitElapsed = operatorInfo->cost.outputWaitElapsed;
     pExplainInfo->inputRows = operatorInfo->cost.inputRows;
+  }
+
+  // Proof that the handoff path ran, not just that the plan asked for it. Reported for every
+  // operator so EXPLAIN ANALYZE of a split query can assert a non-zero count.
+  pExplainInfo->numOfBlockHandoffs = operatorInfo->numBlockHandoffs;
+
+  // Closes the loop. A handoff count alone says blocks left the operator; it cannot say whether
+  // they came back. Returns below handoffs is a leak; hits == 0 means the pool never served a
+  // block, so every round allocated a new one. Read from the pool the operator refills from, and
+  // only reported by the operator that actually handed blocks off -- the pool is task-scoped, so
+  // every other operator in the task would print the same numbers.
+  if (operatorInfo->pBlockPool != NULL && operatorInfo->numBlockHandoffs > 0) {
+    pExplainInfo->numOfBlockReturns = (uint64_t)atomic_load_64(&operatorInfo->pBlockPool->numPuts);
+    pExplainInfo->numOfBlockPoolHits = (uint64_t)atomic_load_64(&operatorInfo->pBlockPool->numHits);
   }
 
   if (operatorInfo->fpSet.getExplainFn) {
@@ -1201,11 +1350,19 @@ int32_t setOperatorParams(struct SOperatorInfo* pOperator, SOperatorParam* pInpu
   if (NULL == *pppDownstramParam) {
     *pppDownstramParam = taosMemoryCalloc(pOperator->numOfDownstream, POINTER_BYTES);
     if (NULL == *pppDownstramParam) {
-      return terrno;
+      int32_t code = terrno;
+      if (*ppParam == NULL && type == OP_GET_PARAM && isDetachedScanTimeRangeParam(pInput)) {
+        freeOperatorParam(pInput, type);
+      }
+      return code;
     }
   }
 
   if (NULL == *ppParam) {
+    if (pOperator->numOfDownstream <= 0 && type == OP_GET_PARAM && isDetachedScanTimeRangeParam(pInput)) {
+      freeOperatorParam(pInput, type);
+      return TSDB_CODE_SUCCESS;
+    }
     for (int32_t i = 0; i < pOperator->numOfDownstream; ++i) {
       (*pppDownstramParam)[i] = pInput;
     }
@@ -1440,7 +1597,9 @@ int32_t resetAggSup(SExprSupp* pExprSupp, SAggSupporter* pSup, SExecTaskInfo* pT
   bool       hasWindowOrGroup = pExprSupp->hasWindowOrGroup;
   cleanupExprSuppWithoutFilter(pExprSupp);
   pExprSupp->hasWindowOrGroup = hasWindowOrGroup;
+  EAggIndexMode mode = pSup->indexMode;
   cleanupAggSup(pSup);
+  pSup->indexMode = mode;
   code = createExprInfo(pNodeList, pGroupKeys, &pExprInfo, &num);
   QUERY_CHECK_CODE(code, lino, _error);
   code = initAggSup(pExprSupp, pSup, pExprInfo, num, keyBufSize, pKey, pState, pStore);
@@ -1649,7 +1808,7 @@ int32_t optrResolveStreamJoinFilter(SOperatorInfo* pProbe, SStreamJoinFilterSpec
   switch (pProbe->operatorType) {
     case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
       return projectResolveStreamJoinFilter(pProbe, pSpec, pEligible);
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
       return extWinResolveStreamJoinFilter(pProbe, pSpec, pEligible);
     default:
       return TSDB_CODE_SUCCESS;
@@ -1661,7 +1820,7 @@ int32_t optrInstallStreamJoinFilter(SOperatorInfo* pProbe, SStreamJoinFilter** p
   switch (pProbe->operatorType) {
     case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
       return projectInstallStreamJoinFilter(pProbe, ppFilter);
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
       return extWinInstallStreamJoinFilter(pProbe, ppFilter);
     default:
       return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;

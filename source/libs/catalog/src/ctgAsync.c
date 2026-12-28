@@ -25,6 +25,7 @@
 #include "tname.h"
 #include "tref.h"
 #include "trpc.h"
+#include "ttime.h"
 
 typedef struct SCtgViewTaskParam {
   bool    forceFetch;
@@ -38,6 +39,7 @@ typedef struct SCtgVStbLayerRef {
   char colName[TSDB_COL_NAME_LEN];
   char refSchemaName[TSDB_EXT_SOURCE_SCHEMA_LEN];  // external schema carried by external leaf refs (SQL Server)
   bool isTagRef;
+  int8_t hostPrecision;
 } SCtgVStbLayerRef;
 
 int32_t ctgHandleTaskEnd(SCtgTask* pTask, int32_t rspCode);
@@ -364,14 +366,18 @@ static void ctgDestroyVStbLayerReqs(SArray* pReqs) {
  */
 static int32_t ctgAddVStbLayerRef(SArray** ppRefs, col_id_t rootColId, const char* pDbName, const char* pTbName,
                                   const char* pColName, const char* pRefSourceName, const char* pRefSchemaName,
-                                  SHashObj* pDedup, SHashObj** ppRefDbs, SHashObj** ppRefExtSources, bool isTagRef) {
+                                  SHashObj* pDedup, SHashObj** ppRefDbs,
+                                  SHashObj** ppRefExtSources, bool isTagRef,
+                                  int8_t hostPrecision) {
   char             refKey[TSDB_EXT_SOURCE_NAME_LEN + TSDB_EXT_SOURCE_SCHEMA_LEN + TSDB_DB_NAME_LEN + TSDB_TABLE_NAME_LEN + TSDB_COL_NAME_LEN + 32] = {0};
   uint8_t          exists = 1;
   SCtgVStbLayerRef ref = {0};
   bool             isExternal = (NULL != pRefSourceName && '\0' != pRefSourceName[0]);
 
-  tsnprintf(refKey, sizeof(refKey), "%c%d.%s.%s.%s.%s.%s", isTagRef ? 'T' : 'C', rootColId,
-            pRefSourceName ? pRefSourceName : "", pRefSchemaName ? pRefSchemaName : "", pDbName, pTbName, pColName);
+  tsnprintf(refKey, sizeof(refKey), "%c%d.%d.%s.%s.%s.%s.%s",
+            isTagRef ? 'T' : 'C', rootColId, hostPrecision,
+            pRefSourceName ? pRefSourceName : "",
+            pRefSchemaName ? pRefSchemaName : "", pDbName, pTbName, pColName);
   if (NULL != taosHashGet(pDedup, refKey, strlen(refKey) + 1)) {
     return TSDB_CODE_SUCCESS;
   }
@@ -395,6 +401,7 @@ static int32_t ctgAddVStbLayerRef(SArray** ppRefs, col_id_t rootColId, const cha
 
   ref.rootColId = rootColId;
   ref.isTagRef = isTagRef;
+  ref.hostPrecision = hostPrecision;
   tstrncpy(ref.dbName, pDbName, sizeof(ref.dbName));
   tstrncpy(ref.tbName, pTbName, sizeof(ref.tbName));
   tstrncpy(ref.colName, pColName, sizeof(ref.colName));
@@ -506,7 +513,7 @@ static int32_t ctgSetResolvedVStbColRef(int32_t numOfColRefs, SRefColInfo* pColR
 static int32_t ctgSetReferenceRouting(SCtgJob* pJob, const SName* pName, STableMeta* pMeta) {
   if (pMeta->referenceExt.nReferences == 0) return TSDB_CODE_SUCCESS;
   SVgroupInfo group = {0};
-  CTG_ERR_RET(catalogGetTableHashVgroup(pJob->pCtg, &pJob->conn, pName, &group));
+  CTG_ERR_RET(ctgGetTbHashVgroup(pJob->pCtg, &pJob->conn, pName, &group, NULL));
   for (int32_t i = 0; i < pMeta->numOfColRefs; ++i) {
     SColRef* pRef = &pMeta->colRef[i];
     if (tVtableReferenceForColumn(&pMeta->referenceExt, pRef->id) == NULL) continue;
@@ -551,6 +558,7 @@ static int32_t ctgSetResolvedVStbLeafColRef(int32_t numOfColRefs, SRefColInfo* p
     }
 
     ctgSetResolvedReferenceBinding(&pColRefCols[i], pLeafMeta, pLeafColRef->id);
+    pColRefCols[i].leafPrecision = pLeafMeta->tableInfo.precision + 1;
     pColRefCols[i].hasFilterCond = pLeafColRef->filterCondLen > 0;
     if (NULL == pResolvedColRefs || pLeafColRef->filterCondLen == 0) {
       return TSDB_CODE_SUCCESS;
@@ -667,7 +675,7 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
         CTG_ERR_JRET(ctgAddVStbLayerRef(ppLayerRefs, pEntry->colId, vctRefStr(pTb, pEntry->dbOff),
                                         vctRefStr(pTb, pEntry->tbOff), vctRefStr(pTb, pEntry->colOff),
                                         vctRefStr(pTb, pEntry->srcOff), vctRefStr(pTb, pEntry->schemaOff), pDedup,
-                                        ppRefDbs, ppRefExtSources, false));
+                                        ppRefDbs, ppRefExtSources, false, -1));
         if (pNumOfColRefs && ppColRefCols) {
           // expand and merge through the colId-keyed array: the append helper
           // also OR-merges hasFilterCond on a colId hit, which must happen
@@ -684,7 +692,7 @@ static int32_t ctgBuildVStbFirstLayerRefs(SArray* pSubTablesList, SArray** ppLay
         CTG_ERR_JRET(ctgAddVStbLayerRef(ppLayerRefs, pEntry->colId, vctRefStr(pTb, pEntry->dbOff),
                                         vctRefStr(pTb, pEntry->tbOff), vctRefStr(pTb, pEntry->colOff),
                                         vctRefStr(pTb, pEntry->srcOff), vctRefStr(pTb, pEntry->schemaOff), pDedup,
-                                        ppRefDbs, ppRefExtSources, true));
+                                        ppRefDbs, ppRefExtSources, true, -1));
       }
 
       // Extract and merge tag ref info across all children, keyed by colId.
@@ -819,7 +827,7 @@ static int32_t ctgBuildVTableFirstLayerRefs(const STableMeta* pMeta, SArray** pp
 
       CTG_ERR_JRET(ctgAddVStbLayerRef(ppLayerRefs, pColRef->id, pColRef->refDbName, pColRef->refTableName,
                                       pColRef->refColName, pColRef->refSourceName, pColRef->refSchemaName, pDedup,
-                                      ppRefDbs, ppRefExtSources, false));
+                                      ppRefDbs, ppRefExtSources, false, -1));
       if ('\0' != pColRef->refSourceName[0]) {
         CTG_ERR_JRET(ctgSetResolvedVStbColRef(*pNumOfColRefs, *ppColRefCols, pColRef->id, pColRef->refDbName,
                                               pColRef->refTableName, pColRef->refColName,
@@ -838,7 +846,7 @@ static int32_t ctgBuildVTableFirstLayerRefs(const STableMeta* pMeta, SArray** pp
 
       CTG_ERR_JRET(ctgAddVStbLayerRef(ppLayerRefs, pTagRef->id, pTagRef->refDbName, pTagRef->refTableName,
                                       pTagRef->refColName, pTagRef->refSourceName, pTagRef->refSchemaName, pDedup,
-                                      ppRefDbs, ppRefExtSources, true));
+                                      ppRefDbs, ppRefExtSources, true, -1));
       if ('\0' != pTagRef->refSourceName[0]) {
         CTG_ERR_JRET(ctgSetResolvedVStbTagRef(*pNumOfTagRefs, *ppTagRefCols, pTagRef->id, pTagRef->refDbName,
                                               pTagRef->refTableName, pTagRef->refColName,
@@ -1089,12 +1097,14 @@ static bool ctgDeferMissingVStbSource(const SCtgJob* job, int32_t code) {
 
 /*
  * Resolve one layer of referenced tables into either referenced dbs or next-hop refs.
- * curLayer is the current layer number, starting from 1 for the first-hop table metas.
+ * pCtx holds the root precision and the first incompatible data reference.
  * pLayerRefs/pLayerReqs describe the current layer input, and pMetaRes is the batch-meta rsp.
  * ppFinalDbs accumulates all referenced dbs, while ppNextLayerRefs receives next-hop refs.
  * Return success on success, otherwise an error code.
  */
-static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray* pLayerRefs, SArray* pLayerReqs, SArray* pMetaRes,
+static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, SCtgVStbRefDbsCtx* pCtx,
+                                         SArray* pLayerRefs, SArray* pLayerReqs,
+                                         SArray* pMetaRes,
                                          SHashObj** ppFinalDbs, SHashObj** ppFinalExtSources, int32_t numOfColRefs,
                                          SRefColInfo* pColRefCols, SColRef* pResolvedColRefs,
                                          int32_t numOfTagRefs, SRefColInfo* pTagRefCols, SArray** ppNextLayerRefs) {
@@ -1174,7 +1184,8 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
         if (NULL != pTagRef) {
           CTG_ERR_JRET(ctgAddVStbLayerRef(ppNextLayerRefs, pRef->rootColId, pTagRef->refDbName, pTagRef->refTableName,
                                           pTagRef->refColName, pTagRef->refSourceName, pTagRef->refSchemaName,
-                                          pNextDedup, ppFinalDbs, ppFinalExtSources, true));
+                                          pNextDedup, ppFinalDbs,
+                                          ppFinalExtSources, true, -1));
           if ('\0' != pTagRef->refSourceName[0]) {
             CTG_ERR_JRET(ctgSetResolvedVStbTagRef(numOfTagRefs, pTagRefCols, pRef->rootColId, pTagRef->refDbName,
                                                   pTagRef->refTableName, pTagRef->refColName,
@@ -1189,6 +1200,18 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
                                               pRef->colName, NULL, pRef->refSchemaName));
       }
     } else {
+      int8_t src = (*ppMeta)->tableInfo.precision;
+      int8_t dst = pCtx->refLayer == 1 ? pCtx->pMeta->tableInfo.precision
+                                      : pRef->hostPrecision;
+      SVtbRefPrecisionError* err = &pCtx->precisionError;
+      if (!err->source[0] &&
+          !isTimePrecisionCompatible(src, dst, TS_PRECISION_NO_LOSS)) {
+        err->rootColId = pRef->rootColId;
+        err->src = src;
+        err->dst = dst;
+        tsnprintf(err->source, sizeof(err->source), "%s.%s.%s", pRef->dbName,
+                  pRef->tbName, pRef->colName);
+      }
       if (hasColRef((*ppMeta)->tableType)) {
         SColRef* pColRef = NULL;
 
@@ -1196,7 +1219,8 @@ static int32_t ctgBuildVStbNextLayerReqs(SCtgJob* pJob, int32_t curLayer, SArray
         if (NULL != pColRef) {
           CTG_ERR_JRET(ctgAddVStbLayerRef(ppNextLayerRefs, pRef->rootColId, pColRef->refDbName, pColRef->refTableName,
                                           pColRef->refColName, pColRef->refSourceName, pColRef->refSchemaName,
-                                          pNextDedup, ppFinalDbs, ppFinalExtSources, false));
+                                          pNextDedup, ppFinalDbs,
+                                          ppFinalExtSources, false, src));
           if ('\0' != pColRef->refSourceName[0]) {
             CTG_ERR_JRET(ctgSetResolvedVStbColRef(numOfColRefs, pColRefCols, pRef->rootColId, pColRef->refDbName,
                                                   pColRef->refTableName, pColRef->refColName,
@@ -1372,6 +1396,8 @@ static int32_t ctgFinalizeVStbRefDbsTask(SCtgTask* pTask) {
                               pCtx->pColRefCols, &pCtx->pResolvedColRefs, pCtx->numOfTagRefs,
                               pCtx->pTagRefCols);
   if (TSDB_CODE_SUCCESS == code) {
+    SVStbRefDbsRsp* rsp = taosArrayGet(pCtx->pResList, 0);
+    rsp->precisionError = pCtx->precisionError;
     TSWAP(pTask->res, pCtx->pResList);
   }
 
@@ -2365,6 +2391,7 @@ int32_t ctgInitJob(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob** job, const
   pJob->pCtg = pCtg;
   pJob->conn = *pConn;
   pJob->userParam = param;
+  pJob->pTableRanges = pReq->pTableRanges;
 
   pJob->tbMetaNum = tbMetaNum;
   pJob->tbHashNum = tbHashNum;
@@ -2554,13 +2581,14 @@ int32_t ctgInitJob(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob** job, const
     CTG_ERR_JRET(ctgInitTask(pJob, CTG_TASK_GET_EXT_SOURCE, sourceName, NULL));
   }
 
-  pJob->refId = taosAddRef(gCtgMgmt.jobPool, pJob);
+  pJob->refPool = gCtgMgmt.jobPool;
+  pJob->refId = taosAddRef(pJob->refPool, pJob);
   if (pJob->refId < 0) {
     ctgError("add job to ref failed, error:%s", tstrerror(terrno));
     CTG_ERR_JRET(terrno);
   }
 
-  void* p = taosAcquireRef(gCtgMgmt.jobPool, pJob->refId);
+  void* p = taosAcquireRef(pJob->refPool, pJob->refId);
   if (NULL == p) {
     ctgError("acquire job from ref failed, refId:%" PRId64 ", error:%s", pJob->refId, tstrerror(terrno));
     CTG_ERR_JRET(terrno);
@@ -2972,6 +3000,7 @@ int32_t ctgDumpVStbRefDbsRes(SCtgTask* pTask) {
   if (NULL == taosArrayPush(pJob->jobRes.pVStbRefDbs, &res)) {
     CTG_ERR_RET(terrno);
   }
+  pTask->res = NULL;  // jobRes owns this completed leaf from this point on.
 
   return TSDB_CODE_SUCCESS;
 }
@@ -3166,7 +3195,7 @@ int32_t ctgCallUserCb(void* param) {
   qDebug("QID:0x%" PRIx64 ", catalog end to call user cb", pJob->queryId);
 
   int64_t refId = pJob->refId;
-  int32_t code = taosRemoveRef(gCtgMgmt.jobPool, refId);
+  int32_t code = taosRemoveRef(pJob->refPool, refId);
   if (code) {
     qError("QID:0x%" PRIx64 ", job:0x%" PRIx64 ", remove catalog job from jobPool failed, error:%s", pJob->queryId, refId,
            tstrerror(code));
@@ -3230,12 +3259,9 @@ _return:
 
   ctgUpdateJobErrCode(pJob, rspCode);
 
-  int32_t newCode = taosAsyncExec(ctgCallUserCb, pJob, NULL);
-  if (TSDB_CODE_SUCCESS != newCode) {
-    (void)ctgCallUserCb(pJob);
-    if (TSDB_CODE_SUCCESS == code) {
-      code = newCode;
-    }
+  if (!pJob->syncBatches && taosAsyncExec(ctgCallUserCb, pJob, NULL) != 0) {
+    // The outer catalog entry will deliver this callback after releasing its read lock.
+    atomic_store_8(&pJob->inlineCallback, 1);
   }
 
   CTG_RET(code);
@@ -3245,6 +3271,87 @@ int32_t ctgHandleTaskEnd(SCtgTask* pTask, int32_t rspCode) {
   SCtgTaskReq tReq = ctgMakeTaskReq(pTask, -1);
 
   return ctgHandleTaskEndByReq(&tReq, rspCode);
+}
+
+/*
+ * The optional column-range frame follows the table-meta frame in the same response. Returns
+ * true and fills pRange when this task asked for a sample and the response carried one.
+ */
+static bool ctgParseColumnRangeRsp(SCtgTask* pTask, const SName* pName, const SDataBuf* pMsg,
+                                   SCtgColumnRange* pRange) {
+  if (NULL == pTask || NULL == pName || NULL == pMsg || NULL == pMsg->pData || NULL == pRange ||
+      pMsg->len < (int32_t)(2 * sizeof(int32_t))) {
+    return false;
+  }
+  SCatalog* pCtg = pTask->pJob->pCtg;
+  STableRangeReq* pReq = ctgFindTableRangeReq(pTask->pJob, pName);
+  int32_t frameLen = 0;
+  memcpy(&frameLen, pMsg->pData, sizeof(frameLen));
+  int32_t off = frameLen + (int32_t)sizeof(frameLen);
+  if (NULL == pReq) {
+    return false;
+  }
+  if (frameLen < 0 || off + (int32_t)sizeof(int32_t) > pMsg->len) {
+    return false;
+  }
+  STableColumnRangeRsp rsp = {0};
+  int32_t              dcode = tDeserializeSTableColumnRangeRsp((char*)pMsg->pData + off, pMsg->len - off, &rsp);
+  if (dcode != 0 || rsp.version != TABLE_COLUMN_RANGE_VERSION) {
+    return false;
+  }
+  memset(pRange, 0, sizeof(*pRange));
+  pRange->colId = rsp.colId;
+  pRange->type = rsp.type;
+  pRange->have = rsp.have != 0;
+  pRange->lo = rsp.lo;
+  pRange->hi = rsp.hi;
+  pRange->rows = rsp.rows;
+  pRange->distinct = rsp.distinct;
+  pRange->sampledAtMs = taosGetTimestampMs();
+  tstrncpy(pRange->colName, pReq->colName, sizeof(pRange->colName));
+  /* Store it right away: the response that carried it may trigger a follow-up fetch and return
+   * before the common cache-update step. A skipped sort-key sample on a non-super table is not
+   * a real observation, so it must not hide a later sampling request for another query. */
+  if (!((pReq->flags & (TABLE_COLUMN_RANGE_FLAG_SORT_KEY | TABLE_COLUMN_RANGE_FLAG_TIME_RANGE)) && !rsp.have)) {
+    (void)catalogPutCachedColumnRange(pCtg, pName, pReq->colName, &rsp);
+  }
+  return true;
+}
+
+/*
+ * A stable's schema comes from mnode while its data lives on the vnodes. When such a meta fetch
+ * asked for a sample, follow it with the same vnode table-meta request (carrying the sample) for
+ * one vgroup; the vnode response completes the task through the regular handler.
+ */
+static int32_t ctgFetchStableSampleFromVnode(SCtgTask* pTask, SCtgTaskReq* tReq, const SName* pName, int32_t flag,
+                                             bool* pLaunched) {
+  *pLaunched = false;
+  SCatalog* pCtg = pTask->pJob->pCtg;
+  STableRangeReq* pRangeReq = ctgFindTableRangeReq(pTask->pJob, pName);
+  if (NULL == pRangeReq || !CTG_FLAG_IS_STB(flag)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SCatalogColumnRange cached = {0};
+  if (catalogGetCachedColumnRange(pCtg, pName, pRangeReq->colName, &cached) == TSDB_CODE_SUCCESS && !cached.expired) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char dbFName[TSDB_DB_FNAME_LEN] = {0};
+  (void)tNameGetFullDbName(pName, dbFName);
+  SCtgDBCache* dbCache = NULL;
+  CTG_ERR_RET(ctgAcquireVgInfoFromCache(pCtg, dbFName, &dbCache));
+  if (NULL == dbCache) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SVgroupInfo vgInfo = {0};
+  int32_t     code = ctgGetVgInfoFromHashValue(pCtg, &pTask->pJob->conn.mgmtEps, dbCache->vgCache.vgInfo, pName, &vgInfo);
+  ctgReleaseVgInfoToCache(pCtg, dbCache);
+  CTG_ERR_RET(code);
+
+  *pLaunched = true;
+  return ctgGetTbMetaFromVnode(pCtg, &pTask->pJob->conn, pName, &vgInfo, NULL, tReq);
 }
 
 int32_t ctgHandleGetTbMetaRsp(SCtgTaskReq* tReq, int32_t reqType, const SDataBuf* pMsg, int32_t rspCode) {
@@ -3265,6 +3372,10 @@ int32_t ctgHandleGetTbMetaRsp(SCtgTaskReq* tReq, int32_t reqType, const SDataBuf
   }
 
   CTG_ERR_JRET(ctgProcessRspMsg(pMsgCtx->out, reqType, pMsg->pData, pMsg->len, rspCode, pMsgCtx->target));
+
+  SCtgColumnRange range = {0};
+  bool            hasRange = ctgParseColumnRangeRsp(pTask, pName, pMsg, &range);
+  (void)hasRange;
 
   switch (reqType) {
     case TDMT_MND_USE_DB: {
@@ -3557,6 +3668,10 @@ int32_t ctgHandleGetTbMetasRsp(SCtgTaskReq* tReq, int32_t reqType, const SDataBu
 
   CTG_ERR_JRET(ctgProcessRspMsg(pMsgCtx->out, reqType, pMsg->pData, pMsg->len, rspCode, pMsgCtx->target));
 
+  SCtgColumnRange range = {0};
+  bool            hasRange = ctgParseColumnRangeRsp(pTask, pName, pMsg, &range);
+  (void)hasRange;
+
   switch (reqType) {
     case TDMT_MND_USE_DB: {
       SUseDbOutput* pOut = (SUseDbOutput*)pMsgCtx->out;
@@ -3613,6 +3728,18 @@ int32_t ctgHandleGetTbMetasRsp(SCtgTaskReq* tReq, int32_t reqType, const SDataBu
         TSWAP(pMsgCtx->out, pMsgCtx->lastOut);
         STableMetaOutput* pLastOut = (STableMetaOutput*)pMsgCtx->out;
         TSWAP(pLastOut->tbMeta, pOut->tbMeta);
+      }
+
+      if (CTG_IS_META_TABLE(pOut->metaType) && NULL != pOut->tbMeta &&
+          TSDB_SUPER_TABLE == pOut->tbMeta->tableType && !pOut->tbMeta->virtualStb) {
+        bool    launched = false;
+        int32_t sampleCode = ctgFetchStableSampleFromVnode(pTask, tReq, pName, flag, &launched);
+        if (TSDB_CODE_SUCCESS != sampleCode) {
+          CTG_ERR_JRET(sampleCode);
+        }
+        if (launched) {
+          return TSDB_CODE_SUCCESS;
+        }
       }
 
       break;
@@ -5219,7 +5346,7 @@ int32_t ctgLaunchGetTbMetasTask(SCtgTask* pTask) {
 
     ctgDebug("QID:0x%" PRIx64 ", job:0x%" PRIx64 ", check tb metas in db:%s, tbNum:%d", pTask->pJob->queryId,
              pTask->pJob->refId, pReq->dbFName, (int32_t)taosArrayGetSize(pReq->pTables));
-    CTG_ERR_RET(ctgGetTbMetasFromCache(pCtg, pConn, pCtx, i, &fetchIdx, baseResIdx, pReq->pTables, autoCreate));
+    CTG_ERR_RET(ctgGetTbMetasFromCache(pCtg, pConn, pCtx, pTask->pJob, i, &fetchIdx, baseResIdx, pReq->pTables, autoCreate));
 
     baseResIdx += taosArrayGetSize(pReq->pTables);
   }
@@ -6447,10 +6574,13 @@ int32_t ctgGetVStbRefDbsCb(SCtgTaskReq* pReq) {
     case CTG_TASK_GET_DB_VGROUP: {
       SDBVgInfo* pDb = (SDBVgInfo*)pTask->subRes.res;
 
-      pCtx->pVgroups = taosArrayDup(pDb->vgArray, NULL);
-      if (NULL == pCtx->pVgroups) {
-        CTG_ERR_JRET(terrno);
+      if (NULL == pDb || NULL == pDb->vgHash) {
+        CTG_ERR_JRET(TSDB_CODE_CTG_INTERNAL_ERROR);
       }
+
+      // cloneDbVgInfo leaves vgArray unset. The parent owns it across subtasks.
+      CTG_ERR_JRET(ctgMakeVgArray(pDb, pCtx->pNames->dbname, false));
+      TSWAP(pCtx->pVgroups, pDb->vgArray);
       pCtx->clonedVgroups = true;
       break;
     }
@@ -6459,7 +6589,9 @@ int32_t ctgGetVStbRefDbsCb(SCtgTaskReq* pReq) {
       SArray* pNextLayerRefs = NULL;
 
       CTG_ERR_JRET(
-          ctgBuildVStbNextLayerReqs(pTask->pJob, pCtx->refLayer, pCtx->pLayerRefs, pCtx->pLayerReqs, pMetaRes, &pCtx->pFinalDbs,
+          ctgBuildVStbNextLayerReqs(pTask->pJob, pCtx, pCtx->pLayerRefs,
+                                    pCtx->pLayerReqs, pMetaRes,
+                                    &pCtx->pFinalDbs,
                                     &pCtx->pFinalExtSources, pCtx->numOfColRefs, pCtx->pColRefCols,
                                     pCtx->pResolvedColRefs, pCtx->numOfTagRefs, pCtx->pTagRefCols,
                                     &pNextLayerRefs));
@@ -7404,10 +7536,8 @@ int32_t ctgLaunchJob(SCtgJob* pJob) {
     qDebug("QID:0x%" PRIx64 ", job:0x%" PRIx64 ", catalog call user callback with rsp %s", pJob->queryId,
            pJob->refId, tstrerror(pJob->jobResCode));
 
-    int32_t cbCode = taosAsyncExec(ctgCallUserCb, pJob, NULL);
-    if (TSDB_CODE_SUCCESS != cbCode) {
-      (void)ctgCallUserCb(pJob);
-      CTG_ERR_RET(cbCode);
+    if (!pJob->syncBatches && taosAsyncExec(ctgCallUserCb, pJob, NULL) != 0) {
+      atomic_store_8(&pJob->inlineCallback, 1);
     }
 #if CTG_BATCH_FETCH
   } else {

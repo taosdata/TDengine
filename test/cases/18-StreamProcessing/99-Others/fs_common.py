@@ -72,10 +72,44 @@ def oracle_insert_all_sql(rows: list, render_ts, table: str = "src_t") -> str:
         + " SELECT 1 FROM DUAL")
 
 
+def drop_sink_dbs(us_db: str, ns_db: str) -> None:
+    try:
+        tdSql.execute(f"DROP DATABASE IF EXISTS {us_db}")
+    finally:
+        tdSql.execute(f"DROP DATABASE IF EXISTS {ns_db}")
+
+
+def create_sink_dbs(us_db: str, ns_db: str) -> None:
+    """Match relational sources at microseconds and InfluxDB at nanoseconds."""
+    drop_sink_dbs(us_db, ns_db)
+    try:
+        tdSql.execute(f"CREATE DATABASE {us_db} PRECISION 'us'")
+        tdSql.execute(f"CREATE DATABASE {ns_db} PRECISION 'ns'")
+    except Exception:
+        drop_sink_dbs(us_db, ns_db)
+        raise
+
+
+def check_sink_rows(db, sink, expected, cols, nano, where=""):
+    key = "CAST(ts AS BIGINT)" if nano else "ts"
+    if nano:
+        # Python datetime cannot represent a nanosecond difference.
+        expected = [
+            (int(ts.replace(microsecond=0).timestamp()) * 1_000_000_000
+             + ts.microsecond * 1_000, *values)
+            for ts, *values in expected
+        ]
+    res = tdSql.getResult(
+        f"SELECT {key}, {cols} FROM {db}.{sink}{where} ORDER BY ts"
+    )
+    tdSql.checkEqual(res, expected)
+
+
 def verify_sink_rows(db: str, stream: str, sink: str, expected: list, label: str,
-                     cols: str = "ts, cnt, avg_val", since_ms: int = None) -> None:
+                     cols: str = "cnt, avg_val", since_ms: int = None,
+                     nano: bool = False) -> None:
     """Wait for `sink` to close all `expected` windows, then assert the exact
-    rows (columns `cols`) in order.
+    rows (timestamp followed by columns `cols`) in order.
 
     `since_ms` restricts the comparison to the measured windows.  It is used by
     cases that established the reader bootstrap with a canary window placed
@@ -85,8 +119,7 @@ def verify_sink_rows(db: str, stream: str, sink: str, expected: list, label: str
     where = "" if since_ms is None else f" WHERE ts >= '{dt_str(since_ms)}'"
     wait_stream_window_closed(stream, db, sink,
                               expected_rows=len(expected), timeout=120, where=where)
-    res = tdSql.getResult(f"SELECT {cols} FROM {db}.{sink}{where} ORDER BY ts")
-    tdSql.checkEqual(res, expected)
+    check_sink_rows(db, sink, expected, cols, nano, where)
     tdLog.info(f"[{label}] verified {len(expected)} sink rows OK")
 
 
@@ -531,15 +564,12 @@ class FsSharedFixtureMixin:
 
         Returns the confirmed canary slot (ms), whose sink row is excluded from the
         caller's comparison with `since_ms`, or None when this source has no delete
-        path and the barrier therefore cannot undo its canary (InfluxDB): that leg
-        keeps the timing it had before Oracle was enabled and must not expect a
-        canary window.
+        path (InfluxDB). In that case, wait for reader deployment without
+        writing a probe that would affect full-table aggregates.
         """
         suffix = src_name[-1]
         if not self._can_delete_rows(suffix):
-            tdLog.info(
-                f"[{src_name}] no delete path for this source: the measured batch "
-                f"is written without a bootstrap barrier")
+            wait_ext_trigger_reader_running(stream)
             return None
 
         def insert_canary(ts_ms: int):

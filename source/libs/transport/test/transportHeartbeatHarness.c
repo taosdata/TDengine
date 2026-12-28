@@ -17,7 +17,173 @@
 
 // Compile the implementation in this test-only translation unit to use its private state without duplicating layouts.
 #ifndef TD_ASTRA_RPC
+#include "os.h"
+#include "trpc.h"
+
+static int32_t testCliFailThreadCreates = 0;
+static int32_t testCliThreadCreate(TdThread* tid, const TdThreadAttr* attr, void* (*start)(void*), void* arg);
+
+static int32_t g_testCliRpcFreeCalls = 0;
+static void*   g_testCliRpcFreeLast = NULL;
+void testCliRpcFreeContWrapper(void* cont);
+
+#define taosThreadCreate testCliThreadCreate
+#define rpcFreeCont testCliRpcFreeContWrapper
 #include "../src/transCli.c"
+#undef rpcFreeCont
+#undef taosThreadCreate
+
+void testCliRpcFreeContWrapper(void* cont) {
+  ++g_testCliRpcFreeCalls;
+  g_testCliRpcFreeLast = cont;
+  rpcFreeCont(cont);
+}
+
+static int32_t testCliThreadCreate(TdThread* tid, const TdThreadAttr* attr, void* (*start)(void*), void* arg) {
+  if (testCliFailThreadCreates > 0) {
+    --testCliFailThreadCreates;
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
+  return taosThreadCreate(tid, attr, start, arg);
+}
+
+// Returns 0 when a failed first worker creation leaves the pool unavailable and
+// cliCrcPoolSubmit reports "not submitted" instead of queueing to a dead pool.
+int32_t testCliCrcPoolSubmitAfterThreadCreateFailure(int32_t failCount) {
+  testCliFailThreadCreates = failCount;
+  g_crcOnce = (TdThreadOnce)PTHREAD_ONCE_INIT;
+  g_crcHead = NULL;
+  g_crcTail = NULL;
+  g_crcStop = 0;
+  g_crcWorkers = 0;
+  g_crcPoolReady = 0;
+  (void)taosThreadOnce(&g_crcOnce, cliCrcPoolInit);
+  if (g_crcPoolReady) {
+    return -1;
+  }
+  bool submitted = cliCrcPoolSubmit(NULL, NULL, NULL, NULL, 0, 0, 0);
+  if (submitted) {
+    return 2;
+  }
+  return g_crcWorkers == 0 ? 0 : 3;
+}
+
+typedef struct {
+  STrans   instance;
+  SCliThrd thread;
+  SCliConn conn;
+  int32_t  callbacks;
+  int32_t  lastCode;
+  void*    lastCont;
+  void*    freedCont;
+  int32_t  freeCalls;
+} SInlineCrcPeer;
+
+static void inlineCrcCallback(void* arg, SRpcMsg* msg, SEpSet* eps) {
+  SInlineCrcPeer* peer = arg;
+  ++peer->callbacks;
+  peer->lastCode = msg->code;
+  peer->lastCont = msg->pCont;
+}
+
+// Drives a fetch response through cliHandleResp() with the CRC pool unavailable so the inline
+// fallback verifies it, and asserts that a failed checksum releases the response buffer.
+int32_t testCliInlineCrcFailureReleasesResponse(int32_t* callbacks, int32_t* lastCode, int32_t* contNull,
+                                                int32_t* freeCalls, int32_t* freedExpected) {
+  if (testCliCrcPoolSubmitAfterThreadCreateFailure(1) != 0) {
+    return -1;
+  }
+
+  SInlineCrcPeer* peer = taosMemoryCalloc(1, sizeof(SInlineCrcPeer));
+  if (peer == NULL) {
+    return -2;
+  }
+  int32_t code = 0;
+  peer->instance.cfp = inlineCrcCallback;
+  peer->instance.parent = peer;
+  peer->thread.pInst = &peer->instance;
+  peer->conn.hostThrd = &peer->thread;
+  transQueueInit(&peer->conn.reqsToSend, NULL);
+  transQueueInit(&peer->conn.reqsSentOut, NULL);
+  peer->conn.pQTable = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  if (peer->conn.pQTable == NULL) {
+    code = terrno;
+    goto _exit;
+  }
+  code = transInitBuffer(&peer->conn.readBuf);
+  if (code != 0) {
+    goto _exit;
+  }
+  int64_t   qid = 7;
+  STransCtx context = {.st = 12345};
+  code = taosHashPut(peer->conn.pQTable, &qid, sizeof(qid), &context, sizeof(context));
+  if (code != 0) {
+    goto _exit;
+  }
+
+  SCliReq* req = taosMemoryCalloc(1, sizeof(*req));
+  if (req == NULL) {
+    code = terrno;
+    goto _exit;
+  }
+  req->seq = 100;
+  req->msg.msgType = TDMT_SCH_FETCH;
+  transQueuePush(&peer->conn.reqsSentOut, &req->q);
+
+  STransMsgHead head = {0};
+  head.version = TRANS_VER;
+  head.msgLen = htonl(sizeof(head));
+  head.seqNum = taosHton64(100);
+  head.msgType = TDMT_SCH_FETCH_RSP;
+  head.code = htonl(0);
+  head.magicNum = htonl(0xdeadbeefu);
+  code = transConnBufferAppend(&peer->conn.readBuf, (char*)&head, sizeof(head));
+  if (code != 0) {
+    goto _exit;
+  }
+  if (!transReadComplete(&peer->conn.readBuf)) {
+    code = TSDB_CODE_INVALID_MSG;
+    goto _exit;
+  }
+  void* expectedCont = peer->conn.readBuf.buf + sizeof(STransMsgHead);
+  g_testCliRpcFreeCalls = 0;
+  g_testCliRpcFreeLast = NULL;
+
+  cliHandleResp(&peer->conn);
+
+  *callbacks = peer->callbacks;
+  *lastCode = peer->lastCode;
+  *contNull = peer->lastCont == NULL ? 1 : 0;
+  *freeCalls = g_testCliRpcFreeCalls;
+  *freedExpected = g_testCliRpcFreeLast == expectedCont ? 1 : 0;
+
+_exit:
+  while (transQueueSize(&peer->conn.reqsSentOut) > 0) {
+    queue* item = transQueuePop(&peer->conn.reqsSentOut);
+    destroyReq(QUEUE_DATA(item, SCliReq, q));
+  }
+  transDestroyBuffer(&peer->conn.readBuf);
+  if (peer->conn.pQTable != NULL) {
+    taosHashCleanup(peer->conn.pQTable);
+  }
+  taosMemoryFree(peer);
+  return code;
+}
+
+int32_t sendOnStoppedNativeQueue(void* client, SEpSet* eps, SRpcMsg* req, SRpcMsg* rsp, int32_t* sendCode) {
+  STrans* inst = transInstAcquire(transGetInstMgt(), (int64_t)(intptr_t)client);
+  if (!inst) return TSDB_CODE_REF_INVALID_ID;
+  SCliThrd* thread = transGetWorkThrd(inst, 0);
+  if (thread) {
+    atomic_store_8(&thread->asyncPool->stop, 1);
+    *sendCode = rpcSendRecvWithTimeout(client, eps, req, rsp, NULL, 1000);
+    atomic_store_8(&thread->asyncPool->stop, 0);
+  }
+  transInstRelease((int64_t)(intptr_t)client);
+  return thread ? TSDB_CODE_SUCCESS : TSDB_CODE_INTERNAL_ERROR;
+}
+
 typedef struct {
   STrans   instance;
   SCliThrd thread;
@@ -294,6 +460,166 @@ static void heartbeatTestCallback(void* arg, SRpcMsg* msg, SEpSet* eps) {
   ++heartbeatCallbacks;
   heartbeatLastCode = msg->code;
   rpcFreeCont(msg->pCont);
+}
+
+static void keepTestTransport(void* transport) { (void)transport; }
+
+int32_t runAstraCheckpointWait(bool rejectSend, int32_t* waitCode, int32_t* pending, int32_t* lateBodyFrees) {
+  STrans             peer = {0};
+  STaosQueue*        queue = NULL;
+  MultiThreadQhandle queues = {.numOfThread = 1, .qhandle = &queue};
+  SRpcMsg            req = {.msgType = TDMT_STREAM_SYNC_CHECKPOINT}, rsp = {0};
+  SRpcMsg*           queued = NULL;
+  int32_t            savedInst = instMgt, savedSync = transSyncMsgMgt;
+  MultiThreadQhandle* savedQueue = multiQ[0];
+  int64_t            handle = 0;
+  int32_t            code = 0;
+
+  (void)taosThreadMutexInit(&peer.seqMutex, NULL);
+  instMgt = taosOpenRef(4, keepTestTransport);
+  transSyncMsgMgt = taosOpenRef(4, transDestroySyncMsg);
+  peer.seqTable = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  if (instMgt < 0 || transSyncMsgMgt < 0 || peer.seqTable == NULL) {
+    code = terrno;
+    goto end;
+  }
+  handle = taosAddRef(instMgt, &peer);
+  if (handle <= 0) {
+    code = terrno;
+    goto end;
+  }
+  code = taosOpenQueue(&queue);
+  if (code != 0) goto end;
+  multiQ[0] = &queues;
+  if (rejectSend) taosSetQueueMemoryCapacity(queue, 1);
+  req.contLen = 1;
+  req.pCont = rpcMallocCont(req.contLen);
+  if (req.pCont == NULL) {
+    code = terrno;
+    goto end;
+  }
+
+  *waitCode = transSendRecvWithTimeout((void*)(intptr_t)handle, NULL, &req, &rsp, NULL, 5);
+  *pending = taosHashGetSize(peer.seqTable);
+  *lateBodyFrees = 0;
+  taosReadQitem(queue, (void**)&queued);
+  if (rejectSend != (queued == NULL) || rsp.code != *waitCode) {
+    code = TSDB_CODE_INTERNAL_ERROR;
+    goto end;
+  }
+  if (queued != NULL) {
+    // Deliver the real queued request's reply after the waiter has returned.
+    SRpcMsg late = {.msgType = TDMT_STREAM_SYNC_CHECKPOINT_RSP, .info = queued->info, .contLen = 1};
+    late.pCont = rpcMallocCont(late.contLen);
+    if (late.pCont == NULL) {
+      code = terrno;
+      goto end;
+    }
+    heartbeatBodies[0] = late.pCont;
+    heartbeatBodyFrees = 0;
+    processAstraClientResponse(&peer, &late);
+    *lateBodyFrees = heartbeatBodyFrees;
+    rpcFreeCont(heartbeatBodies[0]);
+    heartbeatBodies[0] = NULL;
+  }
+end:
+  if (queued != NULL) {
+    rpcFreeCont(queued->pCont);
+    taosFreeQitem(queued);
+  }
+  if (queue != NULL) taosCloseQueue(queue);
+  if (handle > 0) (void)taosRemoveRef(instMgt, handle);
+  if (instMgt >= 0) taosCloseRef(instMgt);
+  if (transSyncMsgMgt >= 0) taosCloseRef(transSyncMsgMgt);
+  instMgt = savedInst;
+  transSyncMsgMgt = savedSync;
+  multiQ[0] = savedQueue;
+  taosHashCleanup(peer.seqTable);
+  (void)taosThreadMutexDestroy(&peer.seqMutex);
+  return code;
+}
+
+int32_t runAstraInterleavedCheckpointReplies(int32_t delivered[2], int32_t* secondWait, int32_t* discarded,
+                                            int32_t* asyncCallbacks) {
+  STrans        latest = {.cfp = heartbeatTestCallback};
+  STransMsg     responses[2] = {0};
+  tsem2_t       sems[2];
+  STransSyncMsg waits[2] = {0};
+  int64_t       refs[2] = {0};
+  int32_t       initialized = 0;
+  int32_t       saved = transSyncMsgMgt;
+  int64_t       seq = 100;
+  int32_t       requestType = TDMT_STREAM_SYNC_CHECKPOINT;
+  int32_t       code = 0;
+
+  (void)taosThreadMutexInit(&latest.seqMutex, NULL);
+  transSyncMsgMgt = taosOpenRef(4, keepTestTransport);
+  latest.seqTable = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  if (transSyncMsgMgt < 0 || latest.seqTable == NULL) {
+    code = terrno;
+    goto end;
+  }
+  // Two synchronous clients and an async client all used the same instance-local sequence.
+  code = taosHashPut(latest.seqTable, &seq, sizeof(seq), &requestType, sizeof(requestType));
+  if (code) goto end;
+  for (int32_t i = 0; i < 2; i++) {
+    code = tsem2_init(&sems[i], 0, 0);
+    if (code) goto end;
+    ++initialized;
+    waits[i] = (STransSyncMsg){.pRsp = &responses[i], .pSem = &sems[i], .seq = seq, .requestType = requestType};
+    refs[i] = taosAddRef(transSyncMsgMgt, &waits[i]);
+    if (refs[i] <= 0) {
+      code = terrno;
+      goto end;
+    }
+  }
+
+  heartbeatCallbacks = heartbeatBodyFrees = 0;
+  SRpcMsg mismatch = {.msgType = TDMT_STREAM_SYNC_CHECKPOINT_RSP, .code = -1};
+  mismatch.info.syncMsgRef = refs[0];
+  mismatch.info.seq = seq + 1;
+  processAstraClientResponse(NULL, &mismatch);
+  mismatch.info.seq = seq;
+  mismatch.msgType = TDMT_MND_STATUS_RSP;
+  processAstraClientResponse(NULL, &mismatch);
+
+  for (int32_t i = 0; i < 2; i++) {
+    SRpcMsg reply = {.msgType = TDMT_STREAM_SYNC_CHECKPOINT_RSP, .code = i + 1, .contLen = 1};
+    reply.info.syncMsgRef = refs[0];
+    reply.info.seq = seq;
+    reply.pCont = rpcMallocCont(1);
+    if (!reply.pCont) {
+      code = terrno;
+      goto end;
+    }
+    heartbeatBodies[i] = reply.pCont;
+    processAstraClientResponse(&latest, &reply);
+  }
+  SRpcMsg second = {.msgType = TDMT_STREAM_SYNC_CHECKPOINT_RSP, .code = 3};
+  second.info.seq = seq;
+  processAstraClientResponse(&latest, &second);  // Async response arrives between the two clients' replies.
+  second.info.syncMsgRef = refs[1];
+  processAstraClientResponse(NULL, &second);
+  for (int32_t i = 0; i < 2; i++) {
+    delivered[i] = responses[i].code;
+    code = tsem2_timewait(&sems[i], 5);
+    if (code) goto end;
+  }
+  *secondWait = tsem2_timewait(&sems[0], 5);
+  *discarded = heartbeatBodyFrees;
+  *asyncCallbacks = heartbeatCallbacks;
+
+end:
+  for (int32_t i = 0; i < initialized; i++) {
+    rpcFreeCont(heartbeatBodies[i]);
+    if (refs[i] > 0) (void)taosRemoveRef(transSyncMsgMgt, refs[i]);
+    (void)tsem2_destroy(&sems[i]);
+  }
+  if (transSyncMsgMgt >= 0) taosCloseRef(transSyncMsgMgt);
+  transSyncMsgMgt = saved;
+  taosHashCleanup(latest.seqTable);
+  (void)taosThreadMutexDestroy(&latest.seqMutex);
+  return code;
 }
 
 int32_t runAstraHeartbeatScenario(int32_t scenario, int32_t* callbacks, int32_t* pending, int32_t* lastCode,

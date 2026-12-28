@@ -19,6 +19,10 @@
 #include <pthread.h>
 #include "os.h"
 
+#if !defined(WINDOWS) && (defined(__APPLE__) || defined(_TD_DARWIN_64))
+#define TD_DARWIN_RWLOCK 1
+#endif
+
 int32_t taosThreadCreate(TdThread *tid, const TdThreadAttr *attr, void *(*start)(void *), void *arg) {
   OS_PARAM_CHECK(tid);
   OS_PARAM_CHECK(start);
@@ -624,14 +628,194 @@ int32_t taosWinThreadRwlockAttrSetKindNP(TdThreadRwlockAttr *attr, int32_t kind)
 }
 #endif
 
+#ifdef TD_DARWIN_RWLOCK
+/* Same algorithm as the Windows rwlock below, built on pthread mutex and
+ * condition variables. pthread_cond_wait reacquires gate before returning on
+ * every wakeup (including signals/spurious wakeups), so the caller rechecks
+ * the predicate and this never uses the Darwin psynch rwlock implementation.
+ * No logging here: a log call on asyncLog=0 writes the log file under a
+ * TdThreadRwlock, and a log call while gate is held would recurse. */
+static pthread_mutex_t tsDarwinRwlockInitMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int32_t taosDarwinRwlockInitObjects(TdThreadRwlock *rwlock) {
+  int32_t code = pthread_mutex_init(&rwlock->gate, NULL);
+  if (code != 0) {
+    return code;
+  }
+  code = pthread_cond_init(&rwlock->readerCv, NULL);
+  if (code != 0) {
+    (void)pthread_mutex_destroy(&rwlock->gate);
+    return code;
+  }
+  code = pthread_cond_init(&rwlock->writerCv, NULL);
+  if (code != 0) {
+    (void)pthread_cond_destroy(&rwlock->readerCv);
+    (void)pthread_mutex_destroy(&rwlock->gate);
+    return code;
+  }
+  return 0;
+}
+
+static int32_t taosDarwinRwlockEnsureInit(TdThreadRwlock *rwlock) {
+  if (atomic_load_32((int32_t volatile *)&rwlock->magic) == (int32_t)TD_DARWIN_RWLOCK_MAGIC) {
+    return 0;
+  }
+  int32_t code = pthread_mutex_lock(&tsDarwinRwlockInitMutex);
+  if (code != 0) {
+    return (terrno = TAOS_SYSTEM_ERROR(code));
+  }
+  if (atomic_load_32((int32_t volatile *)&rwlock->magic) != (int32_t)TD_DARWIN_RWLOCK_MAGIC) {
+    code = taosDarwinRwlockInitObjects(rwlock);
+    if (code != 0) {
+      (void)pthread_mutex_unlock(&tsDarwinRwlockInitMutex);
+      return (terrno = TAOS_SYSTEM_ERROR(code));
+    }
+    rwlock->state = 0;
+    rwlock->nWriterWait = 0;
+    rwlock->nReaderWait = 0;
+    rwlock->preferWriter = 0;
+    memset(&rwlock->owner, 0, sizeof(rwlock->owner));
+    /* Publish last so concurrent lazy initializers observe a ready lock. */
+    atomic_store_32((int32_t volatile *)&rwlock->magic, (int32_t)TD_DARWIN_RWLOCK_MAGIC);
+  }
+  (void)pthread_mutex_unlock(&tsDarwinRwlockInitMutex);
+  return 0;
+}
+
+static int32_t taosDarwinRwlockReaderBlocked(const TdThreadRwlock *rwlock) {
+  if (rwlock->state & TD_DARWIN_RWLOCK_WRITER_BIT) return 1;
+  if (rwlock->preferWriter && rwlock->nWriterWait > 0) return 1;
+  return 0;
+}
+
+static int32_t taosDarwinRwlockWait(pthread_cond_t *cv, pthread_mutex_t *gate) {
+  int32_t rc = pthread_cond_wait(cv, gate);
+  /* Gate is reacquired on EINTR as well; let the caller recheck the predicate. */
+  if (rc == 0 || rc == EINTR) return 0;
+  return (terrno = TAOS_SYSTEM_ERROR(rc));
+}
+
+static int32_t taosDarwinRwlockLockGate(TdThreadRwlock *rwlock) {
+  int32_t rc = pthread_mutex_lock(&rwlock->gate);
+  if (rc != 0) {
+    return (terrno = TAOS_SYSTEM_ERROR(rc));
+  }
+  return 0;
+}
+
+static void taosDarwinRwlockUnlockGate(TdThreadRwlock *rwlock) {
+  (void)pthread_mutex_unlock(&rwlock->gate);
+}
+
+/* Cancellation cleanup handlers run with gate reacquired by pthread_cond_wait. */
+static void taosDarwinRwlockReaderCancelCleanup(void *arg) {
+  TdThreadRwlock *rwlock = (TdThreadRwlock *)arg;
+  rwlock->nReaderWait -= 1;
+  taosDarwinRwlockUnlockGate(rwlock);
+}
+
+static void taosDarwinRwlockWriterCancelCleanup(void *arg) {
+  TdThreadRwlock *rwlock = (TdThreadRwlock *)arg;
+  rwlock->nWriterWait -= 1;
+  if (rwlock->nReaderWait > 0 && !taosDarwinRwlockReaderBlocked(rwlock)) {
+    (void)pthread_cond_broadcast(&rwlock->readerCv);
+  }
+  if (rwlock->state == 0 && rwlock->nWriterWait > 0) {
+    (void)pthread_cond_signal(&rwlock->writerCv);
+  }
+  taosDarwinRwlockUnlockGate(rwlock);
+}
+
+static int32_t taosDarwinRwlockRdlockWait(TdThreadRwlock *rwlock) {
+  int32_t code = 0;
+  rwlock->nReaderWait += 1;
+  pthread_cleanup_push(taosDarwinRwlockReaderCancelCleanup, rwlock);
+  while (taosDarwinRwlockReaderBlocked(rwlock)) {
+    code = taosDarwinRwlockWait(&rwlock->readerCv, &rwlock->gate);
+    if (code != 0) break;
+  }
+  rwlock->nReaderWait -= 1;
+  pthread_cleanup_pop(0);
+  return code;
+}
+
+static int32_t taosDarwinRwlockWrlockWait(TdThreadRwlock *rwlock) {
+  int32_t code = 0;
+  rwlock->nWriterWait += 1;
+  pthread_cleanup_push(taosDarwinRwlockWriterCancelCleanup, rwlock);
+  while (rwlock->state != 0) {
+    code = taosDarwinRwlockWait(&rwlock->writerCv, &rwlock->gate);
+    if (code != 0) break;
+  }
+  rwlock->nWriterWait -= 1;
+  pthread_cleanup_pop(0);
+  return code;
+}
+#endif
+
 int32_t taosThreadRwlockDestroy(TdThreadRwlock *rwlock) {
+  OS_PARAM_CHECK(rwlock);
 #ifdef __USE_WIN_THREAD
   /* SRWLOCK and CONDITION_VARIABLE have no destroy. Keep this a no-op so a
    * later Rdlock/Wrlock on a zeroed lock (extConnector) is still defined. */
-  OS_PARAM_CHECK(rwlock);
+  return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  /* A zeroed lock that never called Init/Wrlock has nothing to destroy.
+   * Serialize with lazy init. A busy lock (holders or waiters) returns 0 as a
+   * safe no-op to match glibc pthread_rwlock_destroy's return code, leaving
+   * primitives/magic intact so the lock stays usable. For an idle lock, clear
+   * magic so lazy-init entrants wait on tsDarwinRwlockInitMutex and
+   * re-initialize a fresh lock after memset. If a destroy step fails, roll back
+   * already destroyed condvars and restore magic so no half-destroyed MAGIC
+   * state is left behind. */
+  int32_t lockCode = pthread_mutex_lock(&tsDarwinRwlockInitMutex);
+  if (lockCode != 0) {
+    return (terrno = TAOS_SYSTEM_ERROR(lockCode));
+  }
+  int32_t code = 0;
+  if (atomic_load_32((int32_t volatile *)&rwlock->magic) == (int32_t)TD_DARWIN_RWLOCK_MAGIC) {
+    bool busy = false;
+    code = pthread_mutex_lock(&rwlock->gate);
+    if (code == 0) {
+      if (rwlock->state != 0 || rwlock->nWriterWait > 0 || rwlock->nReaderWait > 0) {
+        /* glibc returns 0 when destroying a held lock; keep primitives and
+         * magic intact so the lock stays usable (safe no-op). */
+        busy = true;
+      } else {
+        /* Block new lazy inits while the primitives are torn down. */
+        atomic_store_32((int32_t volatile *)&rwlock->magic, 0);
+      }
+      (void)pthread_mutex_unlock(&rwlock->gate);
+    }
+    if (!busy && code == 0) {
+      code = pthread_cond_destroy(&rwlock->readerCv);
+      if (code != 0) {
+        atomic_store_32((int32_t volatile *)&rwlock->magic, (int32_t)TD_DARWIN_RWLOCK_MAGIC);
+      } else {
+        code = pthread_cond_destroy(&rwlock->writerCv);
+        if (code != 0) {
+          (void)pthread_cond_init(&rwlock->readerCv, NULL);
+          atomic_store_32((int32_t volatile *)&rwlock->magic, (int32_t)TD_DARWIN_RWLOCK_MAGIC);
+        } else {
+          code = pthread_mutex_destroy(&rwlock->gate);
+          if (code != 0) {
+            (void)pthread_cond_init(&rwlock->writerCv, NULL);
+            (void)pthread_cond_init(&rwlock->readerCv, NULL);
+            atomic_store_32((int32_t volatile *)&rwlock->magic, (int32_t)TD_DARWIN_RWLOCK_MAGIC);
+          }
+        }
+      }
+    }
+    if (!busy && code == 0) {
+      memset(rwlock, 0, sizeof(*rwlock));
+    }
+  }
+  (void)pthread_mutex_unlock(&tsDarwinRwlockInitMutex);
+  if (code) {
+    return (terrno = TAOS_SYSTEM_ERROR(code));
+  }
   return 0;
 #else
-  OS_PARAM_CHECK(rwlock);
   int32_t code = pthread_rwlock_destroy(rwlock);
   if (code) {
     return (terrno = TAOS_SYSTEM_ERROR(code));
@@ -657,6 +841,56 @@ int32_t taosThreadRwlockInit(TdThreadRwlock *rwlock, const TdThreadRwlockAttr *a
   InitializeConditionVariable(&rwlock->writerCv);
   rwlock->preferWriter = preferWriter;
   return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  int32_t preferWriter = 0;
+  /* Read attr before the memset; callers may pass an attr embedded in rwlock. */
+  if (attr != NULL && *attr != 0) {
+    preferWriter = 1;
+  }
+  int32_t lockCode = pthread_mutex_lock(&tsDarwinRwlockInitMutex);
+  if (lockCode != 0) {
+    return (terrno = TAOS_SYSTEM_ERROR(lockCode));
+  }
+  if (atomic_load_32((int32_t volatile *)&rwlock->magic) == (int32_t)TD_DARWIN_RWLOCK_MAGIC) {
+    /* Match glibc's lenient repeat-init (returns 0 even while held): reset the
+     * logical state in place without recreating primitives. If waiters exist,
+     * keep their waiter counts so they unwind by themselves after wakeup and
+     * broadcast both condition variables to avoid sleeping on an old
+     * generation. Old holders unlocking after this are caller UB, as in glibc. */
+    int32_t gateCode = pthread_mutex_lock(&rwlock->gate);
+    if (gateCode != 0) {
+      (void)pthread_mutex_unlock(&tsDarwinRwlockInitMutex);
+      return (terrno = TAOS_SYSTEM_ERROR(gateCode));
+    }
+    bool busy = (rwlock->state != 0 || rwlock->nWriterWait > 0 || rwlock->nReaderWait > 0);
+    rwlock->state = 0;
+    rwlock->preferWriter = preferWriter;
+    memset(&rwlock->owner, 0, sizeof(rwlock->owner));
+    if (!busy) {
+      rwlock->nWriterWait = 0;
+      rwlock->nReaderWait = 0;
+    } else {
+      (void)pthread_cond_broadcast(&rwlock->readerCv);
+      (void)pthread_cond_broadcast(&rwlock->writerCv);
+    }
+    (void)pthread_mutex_unlock(&rwlock->gate);
+    (void)pthread_mutex_unlock(&tsDarwinRwlockInitMutex);
+    return 0;
+  }
+  memset(rwlock, 0, sizeof(*rwlock));
+  int32_t code = taosDarwinRwlockInitObjects(rwlock);
+  if (code != 0) {
+    (void)pthread_mutex_unlock(&tsDarwinRwlockInitMutex);
+    return (terrno = TAOS_SYSTEM_ERROR(code));
+  }
+  rwlock->state = 0;
+  rwlock->nWriterWait = 0;
+  rwlock->nReaderWait = 0;
+  rwlock->preferWriter = preferWriter;
+  memset(&rwlock->owner, 0, sizeof(rwlock->owner));
+  atomic_store_32((int32_t volatile *)&rwlock->magic, (int32_t)TD_DARWIN_RWLOCK_MAGIC);
+  (void)pthread_mutex_unlock(&tsDarwinRwlockInitMutex);
+  return 0;
 #else
   int32_t code = pthread_rwlock_init(rwlock, attr);
   if (code) {
@@ -680,6 +914,21 @@ int32_t taosThreadRwlockRdlock(TdThreadRwlock *rwlock) {
   }
   rwlock->state += 1;
   ReleaseSRWLockExclusive(&rwlock->gate);
+  return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  int32_t code = taosDarwinRwlockEnsureInit(rwlock);
+  if (code != 0) return code;
+  code = taosDarwinRwlockLockGate(rwlock);
+  if (code != 0) return code;
+  if (taosDarwinRwlockReaderBlocked(rwlock)) {
+    code = taosDarwinRwlockRdlockWait(rwlock);
+    if (code != 0) {
+      taosDarwinRwlockUnlockGate(rwlock);
+      return code;
+    }
+  }
+  rwlock->state += 1;
+  taosDarwinRwlockUnlockGate(rwlock);
   return 0;
 #else
   int32_t code = pthread_rwlock_rdlock(rwlock);
@@ -711,6 +960,18 @@ int32_t taosThreadRwlockTryRdlock(TdThreadRwlock *rwlock) {
   rwlock->state += 1;
   ReleaseSRWLockExclusive(&rwlock->gate);
   return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  int32_t code = taosDarwinRwlockEnsureInit(rwlock);
+  if (code != 0) return code;
+  code = taosDarwinRwlockLockGate(rwlock);
+  if (code != 0) return code;
+  if (taosDarwinRwlockReaderBlocked(rwlock)) {
+    taosDarwinRwlockUnlockGate(rwlock);
+    return (terrno = TAOS_SYSTEM_ERROR(EBUSY));
+  }
+  rwlock->state += 1;
+  taosDarwinRwlockUnlockGate(rwlock);
+  return 0;
 #else
   int32_t code = pthread_rwlock_tryrdlock(rwlock);
   if (code) {
@@ -732,6 +993,19 @@ int32_t taosThreadRwlockTryWrlock(TdThreadRwlock *rwlock) {
   }
   rwlock->state = TD_WIN_RWLOCK_WRITER_BIT;
   ReleaseSRWLockExclusive(&rwlock->gate);
+  return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  int32_t code = taosDarwinRwlockEnsureInit(rwlock);
+  if (code != 0) return code;
+  code = taosDarwinRwlockLockGate(rwlock);
+  if (code != 0) return code;
+  if (rwlock->state != 0) {
+    taosDarwinRwlockUnlockGate(rwlock);
+    return (terrno = TAOS_SYSTEM_ERROR(EBUSY));
+  }
+  rwlock->state = TD_DARWIN_RWLOCK_WRITER_BIT;
+  rwlock->owner = pthread_self();
+  taosDarwinRwlockUnlockGate(rwlock);
   return 0;
 #else
   int32_t code = pthread_rwlock_trywrlock(rwlock);
@@ -763,6 +1037,39 @@ int32_t taosThreadRwlockUnlock(TdThreadRwlock *rwlock) {
   }
   ReleaseSRWLockExclusive(&rwlock->gate);
   return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  if (atomic_load_32((int32_t volatile *)&rwlock->magic) != (int32_t)TD_DARWIN_RWLOCK_MAGIC) {
+    /* Never initialized: nothing is held, do not crash on unlock. */
+    return 0;
+  }
+  int32_t code = taosDarwinRwlockLockGate(rwlock);
+  if (code != 0) return code;
+  if (rwlock->state & TD_DARWIN_RWLOCK_WRITER_BIT) {
+    if (!pthread_equal(rwlock->owner, pthread_self())) {
+      taosDarwinRwlockUnlockGate(rwlock);
+      return (terrno = TAOS_SYSTEM_ERROR(EPERM));
+    }
+    rwlock->state &= ~TD_DARWIN_RWLOCK_WRITER_BIT;
+    memset(&rwlock->owner, 0, sizeof(rwlock->owner));
+  } else if ((rwlock->state & TD_DARWIN_RWLOCK_READER_MASK) > 0) {
+    /* Reader ownership is not tracked per thread; only the no-holder case
+     * is reported as EPERM below (same limitation as pthread read locks). */
+    rwlock->state -= 1;
+  } else {
+    /* Unlock without a holder: match Linux errno semantics instead of a
+     * silent 0. Zero-filled never-initialized locks returned above. */
+    taosDarwinRwlockUnlockGate(rwlock);
+    return (terrno = TAOS_SYSTEM_ERROR(EPERM));
+  }
+  /* Same reader-prefer wake logic as the Windows implementation. */
+  if (rwlock->nReaderWait > 0 && !taosDarwinRwlockReaderBlocked(rwlock)) {
+    (void)pthread_cond_broadcast(&rwlock->readerCv);
+  }
+  if (rwlock->state == 0 && rwlock->nWriterWait > 0) {
+    (void)pthread_cond_signal(&rwlock->writerCv);
+  }
+  taosDarwinRwlockUnlockGate(rwlock);
+  return 0;
 #else
   int32_t code = pthread_rwlock_unlock(rwlock);
   if (code) {
@@ -792,6 +1099,29 @@ int32_t taosThreadRwlockWrlock(TdThreadRwlock *rwlock) {
   rwlock->state |= TD_WIN_RWLOCK_WRITER_BIT;
   ReleaseSRWLockExclusive(&rwlock->gate);
   return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  int32_t code = taosDarwinRwlockEnsureInit(rwlock);
+  if (code != 0) return code;
+  code = taosDarwinRwlockLockGate(rwlock);
+  if (code != 0) return code;
+  if (rwlock->state != 0) {
+    code = taosDarwinRwlockWrlockWait(rwlock);
+    if (code != 0) {
+      /* Do not lose a wakeup when leaving the wait path on error. */
+      if (rwlock->nReaderWait > 0 && !taosDarwinRwlockReaderBlocked(rwlock)) {
+        (void)pthread_cond_broadcast(&rwlock->readerCv);
+      }
+      if (rwlock->state == 0 && rwlock->nWriterWait > 0) {
+        (void)pthread_cond_signal(&rwlock->writerCv);
+      }
+      taosDarwinRwlockUnlockGate(rwlock);
+      return code;
+    }
+  }
+  rwlock->state |= TD_DARWIN_RWLOCK_WRITER_BIT;
+  rwlock->owner = pthread_self();
+  taosDarwinRwlockUnlockGate(rwlock);
+  return 0;
 #else
   int32_t code = pthread_rwlock_wrlock(rwlock);
   if (code) {
@@ -803,6 +1133,9 @@ int32_t taosThreadRwlockWrlock(TdThreadRwlock *rwlock) {
 
 int32_t taosThreadRwlockAttrDestroy(TdThreadRwlockAttr *attr) {
 #ifdef __USE_WIN_THREAD
+  return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  OS_PARAM_CHECK(attr);
   return 0;
 #else
   OS_PARAM_CHECK(attr);
@@ -820,6 +1153,9 @@ int32_t taosThreadRwlockAttrGetPshared(const TdThreadRwlockAttr *attr, int32_t *
 #ifdef __USE_WIN_THREAD
   if (pshared) *pshared = PTHREAD_PROCESS_PRIVATE;
   return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  *pshared = PTHREAD_PROCESS_PRIVATE;
+  return 0;
 #else
   int32_t code = pthread_rwlockattr_getpshared(attr, pshared);
   if (code) {
@@ -831,6 +1167,11 @@ int32_t taosThreadRwlockAttrGetPshared(const TdThreadRwlockAttr *attr, int32_t *
 
 int32_t taosThreadRwlockAttrInit(TdThreadRwlockAttr *attr) {
 #ifdef __USE_WIN_THREAD
+  OS_PARAM_CHECK(attr);
+  /* Same default as pthread_rwlockattr_init: reader-prefer. */
+  *attr = 0;
+  return 0;
+#elif defined(TD_DARWIN_RWLOCK)
   OS_PARAM_CHECK(attr);
   /* Same default as pthread_rwlockattr_init: reader-prefer. */
   *attr = 0;
@@ -847,6 +1188,13 @@ int32_t taosThreadRwlockAttrInit(TdThreadRwlockAttr *attr) {
 
 int32_t taosThreadRwlockAttrSetPshared(TdThreadRwlockAttr *attr, int32_t pshared) {
 #ifdef __USE_WIN_THREAD
+  return 0;
+#elif defined(TD_DARWIN_RWLOCK)
+  OS_PARAM_CHECK(attr);
+  /* The Darwin implementation is always process-private. */
+  if (pshared != PTHREAD_PROCESS_PRIVATE) {
+    return (terrno = TSDB_CODE_INVALID_PARA);
+  }
   return 0;
 #else
   OS_PARAM_CHECK(attr);

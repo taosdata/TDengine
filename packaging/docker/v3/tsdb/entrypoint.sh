@@ -174,6 +174,10 @@ detect_node_role() {
 detect_initialization_status() {
     # Check if already initialized via data files (similar to MySQL checking datadir)
     export IS_INITIALIZED=0
+    # taosd writes its identity before SQL initialization can finish.
+    if [ -f "$DATA_DIR/.docker-root-pending" ]; then
+        return 0
+    fi
     if [ -f "$DATA_DIR/dnode/dnode.json" ] || [ -f "$DATA_DIR/dnode/mnodeEpSet.json" ]; then
         export IS_INITIALIZED=1
     fi
@@ -215,24 +219,22 @@ check_taosd_process() {
 wait_service_ready() {
     local host=${1:-$FIRST_EP_HOST}
     local port=${2:-$FIRST_EP_PORT}
-    local max_wait=${3:-120}
-    local password=${4:-"taosdata"}
+    local max_wait=${3:-120} output='' status remaining deadline
+    deadline=$((SECONDS + max_wait))
     log_info "Waiting for TDengine at $host:$port (max ${max_wait}s)..."
-    for i in $(seq 1 "$max_wait"); do
+    while (( (remaining = deadline - SECONDS) > 0 )); do
         check_managed_processes || return 1
-        set +e
-        local status
-        status=$(taos -h "$host" -P "$port" -p"$password"  --check 2>&1 | grep -oE '^[0-9]+:' | cut -d: -f1)
-        set -e
-        log_info "  Service check returned status: $status"
+        (( remaining <= 5 )) || remaining=5
+        output=$(timeout --kill-after=1s "${remaining}s" taos -h "$host" -P "$port" --check 2>&1) || true
+        status=$(printf '%s\n' "$output" | awk -F: '/^[0-9]+:/{print $1; exit}')
         if [ "$status" = "2" ]; then
             log_info "✓ Service ready"
             return 0
         fi
-        [ $((i % 10)) -eq 0 ] && log_info "  Still waiting... (${i}s)"
         sleep 1
     done
-    log_info "❌ Timeout waiting for service"
+    log_info "❌ Timeout waiting for service at $host:$port"
+    printf '%s\n' "${output:-No status response}" >&2
     return 1
 }
 
@@ -243,40 +245,42 @@ change_root_password() {
         log_info "ℹ️  Already initialized, skip password change"
         return 0
     fi
-    if [ "${TAOS_ROOT_PASSWORD}" = "taosdata" ]; then
-        log_info "ℹ️  Using default root password"
-        return 0
-    fi
-    log_info "→ Setting initial root password..."
-    set +e
-    taos -p"${TAOS_ROOT_PASSWORD}" -s 'SELECT 1' >/dev/null 2>&1
-    local check_new=$?
-    set -e
-    if [ $check_new -eq 0 ]; then
-        log_info "✓ Desired password already active"
-        return 0
-    fi
-    set +e
-    taos -ptaosdata -s 'SELECT 1' >/dev/null 2>&1
-    local check_default=$?
-    set -e
-    if [ $check_default -eq 0 ]; then
-        # Escape single quotes to prevent SQL injection
-        local password_escaped="${TAOS_ROOT_PASSWORD//\'/\'\\\'\'}"
-        set +e
-        taos -ptaosdata -s "ALTER USER root PASS '${password_escaped}'" >/dev/null 2>&1
-        local alter_result=$?
-        set -e
-        if [ $alter_result -eq 0 ]; then
-            log_info "✓ Root password initialized"
-            return 0
-        else
-            log_info "❌ Failed to set root password"
-            return 1
+    local max_wait=${1:-120} deadline remaining output password=taosdata
+    local endpoint="${FQDN}:${SERVER_PORT}"
+    local endpoint_escaped="${endpoint//\'/\'\\\'\'}"
+    local password_escaped="${TAOS_ROOT_PASSWORD//\'/\'\\\'\'}"
+    deadline=$((SECONDS + max_wait))
+    log_info "Waiting for local DNODE at $endpoint (max ${max_wait}s)..."
+    while (( (remaining = deadline - SECONDS) > 0 )); do
+        check_managed_processes || return 1
+        (( remaining <= 5 )) || remaining=5
+        output=$(timeout --kill-after=1s "${remaining}s" taos -h "$FQDN" -P "$SERVER_PORT" \
+            -p"$password" -s "SELECT id FROM information_schema.ins_dnodes WHERE endpoint = '$endpoint_escaped' AND status = 'ready';" 2>&1) || true
+        if grep -Eq '^Query OK, 1 row\(s\)' <<< "$output"; then
+            if [ "$password" = "$TAOS_ROOT_PASSWORD" ]; then
+                log_info "✓ Local DNODE ready and root password verified"
+                return 0
+            fi
+            remaining=$((deadline - SECONDS))
+            (( remaining > 0 )) || break
+            (( remaining <= 5 )) || remaining=5
+            if output=$(timeout --kill-after=1s "${remaining}s" taos -h "$FQDN" -P "$SERVER_PORT" \
+                -p"$password" -s "ALTER USER root PASS '$password_escaped';" 2>&1) &&
+                grep -Eq '^Query OK([,.]|$)' <<< "$output"; then
+                password=$TAOS_ROOT_PASSWORD
+                continue
+            fi
+            # If ALTER took effect despite a lost response, the next login
+            # with the default password will trigger verification with the new one.
+        elif [ "$password" != "$TAOS_ROOT_PASSWORD" ] &&
+            grep -Eqi 'authentication|invalid password|wrong password' <<< "$output"; then
+            password=$TAOS_ROOT_PASSWORD
+            continue
         fi
-    fi
-    log_info "⚠️  Cannot verify current password state; leaving unchanged"
-    return 0
+        sleep 1
+    done
+    log_info "❌ Timeout initializing local DNODE and root password at $endpoint"
+    return 1
 }
 
 run_init_scripts() {
@@ -333,53 +337,82 @@ run_init_scripts() {
     touch "$flag_file"
 }
 
+# Optional initialization runs in the background and is excluded from PIDS.
+initialize_node() {
+    trap - EXIT
+    local node=$1 node_deadline=$((SECONDS + 30)) output='' result
+    shift
+    while (( SECONDS < node_deadline )); do
+        if output=$("$@" 2>&1); then
+            [ -z "$output" ] || printf '%s\n' "$output"
+            return 0
+        else
+            result=$?
+        fi
+        [ "$result" -ne 2 ] || break
+        sleep 1
+    done
+    log_info "⚠️  $node initialization failed: ${output:-no response}; continuing without it"
+    return 0
+}
+
+node_cli() {
+    local remaining=$(( ${node_deadline:-$((SECONDS + 10))} - SECONDS ))
+    (( remaining > 0 )) || return 1
+    (( remaining <= 10 )) || remaining=10
+    timeout --kill-after=1s "${remaining}s" taos -p"${TAOS_ROOT_PASSWORD}" -h "$FIRST_EP_HOST" -P "$FIRST_EP_PORT" "$@"
+}
+
+ready_dnode_id() {
+    local query=$1 output
+    if ! output=$(node_cli -s "$query" 2>&1) || ! grep -q '^Query OK,' <<< "$output"; then
+        printf '%s\n' "${output:-DNODE query returned no response}" >&2
+        return 1
+    fi
+    printf '%s\n' "$output" | awk -F '|' '/^[[:space:]]*[0-9]+[[:space:]]*\|/ {gsub(/[[:space:]]/, "", $1); print $1; exit}'
+}
+
 # Bootstrap one query node only when the cluster has none. Preserve operator topology.
 create_qnode_if_needed() {
     local daemon_version
-    daemon_version=$(taosd -V 2>&1) || { echo 'Error: cannot detect TDengine edition' >&2; return 1; }
+    daemon_version=$(timeout --kill-after=1s 2s taosd -V 2>&1) || { echo 'Error: cannot detect TDengine edition' >&2; return 1; }
     if printf '%s\n' "$daemon_version" | grep -Eqi 'version:[[:space:]]+[^[:space:]]+\.community([[:space:]]|$)'; then
         log_info 'Community edition: skipping QNODE initialization'
         return 0
     fi
     if ! printf '%s\n' "$daemon_version" | grep -Eqi 'version:[[:space:]]+[^[:space:]]+\.enterprise([[:space:]]|$)'; then
         echo 'Error: cannot detect TDengine edition from taosd -V' >&2
+        return 2
+    fi
+    local output dnode_id
+    if ! output=$(node_cli -s 'SHOW QNODES;' 2>&1) || ! grep -Eq '^Query OK, [0-9]+ row\(s\)' <<< "$output"; then
+        printf 'Cannot read QNODE metadata: %s\n' "${output:-no response}" >&2
         return 1
     fi
-    local output dnodes dnode_id
-    output=$(qnode_cli -s 'SHOW QNODES;' 2>&1) || return 1
-    if ! printf '%s\n' "$output" | grep -Eq '[0-9]+ row\(s\)'; then
-        echo "Error: cannot read QNODE metadata" >&2
-        return 1
-    fi
-    if ! printf '%s\n' "$output" | grep -Eq '(^|[^0-9])0 row\(s\)'; then
+    if ! grep -Eq '^Query OK, 0 row\(s\)' <<< "$output"; then
         return 0
     fi
-    dnodes=$(qnode_cli -s "SELECT id FROM information_schema.ins_dnodes WHERE status = 'ready' ORDER BY id LIMIT 1;" 2>&1) || return 1
-    dnode_id=$(printf '%s\n' "$dnodes" | awk -F '|' '/^[[:space:]]*[0-9]+[[:space:]]*\|/ {gsub(/[[:space:]]/, "", $1); print $1; exit}')
+    dnode_id=$(ready_dnode_id "SELECT id FROM information_schema.ins_dnodes WHERE status = 'ready' ORDER BY id LIMIT 1;") || return 1
     case "$dnode_id" in ''|*[!0-9]*) echo "Error: no ready DNODE for QNODE" >&2; return 1 ;; esac
     # A concurrent bootstrap may have created it; the metadata check is authoritative.
-    qnode_cli -s "CREATE QNODE ON DNODE $dnode_id;" >/dev/null 2>&1 || :
-    output=$(qnode_cli -s 'SHOW QNODES;' 2>&1) || return 1
-    if ! printf '%s\n' "$output" | grep -Eq '(^|[^0-9])[1-9][0-9]* row\(s\)'; then
-        echo "Error: QNODE creation could not be verified" >&2
+    local creation
+    creation=$(node_cli -s "CREATE QNODE ON DNODE $dnode_id;" 2>&1) || true
+    if ! output=$(node_cli -s 'SHOW QNODES;' 2>&1) || ! grep -Eq '^Query OK, [1-9][0-9]* row\(s\)' <<< "$output"; then
+        printf 'QNODE creation could not be verified: %s\n%s\n' "$creation" "$output" >&2
         return 1
     fi
     echo "QNODE is available"
 }
 
-qnode_cli() {
-    taos -p"${TAOS_ROOT_PASSWORD}" -h "$FIRST_EP_HOST" -P "$FIRST_EP_PORT" "$@"
-}
-
 create_snode() {
-    log_info "→ Creating snode on dnode 1..."
-    set +e
-    local output
-    output=$(taos -p"${TAOS_ROOT_PASSWORD}" -h "$FIRST_EP_HOST" -P "$FIRST_EP_PORT" \
-        -s 'CREATE SNODE ON DNODE 1;' 2>&1)
-    local exit_code=$?
-    set -e
-    if [ $exit_code -eq 0 ]; then
+    local output dnode_id
+    dnode_id=$(ready_dnode_id "SELECT id FROM information_schema.ins_dnodes WHERE id = 1 AND status = 'ready';") || return 1
+    if [ "$dnode_id" != 1 ]; then
+        echo 'No ready DNODE 1 for SNODE' >&2
+        return 1
+    fi
+    output=$(node_cli -s 'CREATE SNODE ON DNODE 1;' 2>&1) || true
+    if printf '%s\n' "$output" | grep -q '^Create OK'; then
         log_info "✓ Snode created"
         return 0
     fi
@@ -387,21 +420,21 @@ create_snode() {
         log_info "✓ Snode already exists"
         return 0
     fi
-    log_info "⚠️  Snode creation failed (exit code: $exit_code)"
-    return 0
+    printf '%s\n' "${output:-SNODE creation produced no result}" >&2
+    return 1
 }
 
 xnode_exists() {
     local xnode_url="$1"
     local xnodes
     # Compare the complete URL; the CLI's default width truncates long FQDNs.
-    if xnodes=$(taos -w 1024 -p"${TAOS_ROOT_PASSWORD}" -h "$FIRST_EP_HOST" -P "$FIRST_EP_PORT" \
+    if xnodes=$(node_cli -w 1024 \
         -s "show xnodes where url='$xnode_url';" 2>&1); then
         :
     else
         return 2
     fi
-    if printf '%s\n' "$xnodes" | grep -qiF "DB error:"; then
+    if ! grep -Eq '^Query OK, [0-9]+ row\(s\)' <<< "$xnodes"; then
         return 2
     fi
     printf '%s\n' "$xnodes" | awk -F '|' -v target="$xnode_url" '
@@ -420,65 +453,42 @@ is_retryable_xnode_registration_error() {
         'DB error:.*\[0x(8000000B|80000019|80000020|80000021|80000023|80000024|80000130|800003D3|800003D5|800003D7|80000903|8000090C|80000911|80000914|80008009|80008016)\]'
 }
 
-retry_xnode_registration() {
-    local xnode_url="$1"
-    local output query_code
-    while true; do
-        if xnode_exists "$xnode_url"; then
-            log_info "✓ Xnode was registered."
-            return 0
-        else
-            query_code=$?
-        fi
-        if [ "$query_code" -ne 1 ]; then
-            sleep 5
-            continue
-        fi
-        output=$(taos -p"${TAOS_ROOT_PASSWORD}" -h "$FIRST_EP_HOST" -P "$FIRST_EP_PORT" \
-            -s "create xnode '$xnode_url' user root pass '${TAOS_ROOT_PASSWORD}';" 2>&1) || true
-        log_info "Background xnode registration returned: $output"
-        if printf '%s\n' "$output" | grep -qiF "DB error:"; then
-            if is_retryable_xnode_registration_error "$output"; then
-                log_info "⚠️  Xnode registration hit a temporary SQL error; background retry will continue."
-            else
-                log_info "❌ Xnode registration returned a non-retryable SQL error; background retry stopped."
-                return 1
-            fi
-        fi
-        sleep 5
-    done
-}
-
 create_xnode() {
-    local xnode_url="$FQDN:6055"
-    local output attempt query_code
+    local daemon_version grpc_address grpc_port xnode_url output query_code error_code
+    daemon_version=$(timeout --kill-after=1s 2s taosd -V 2>&1) || return 1
+    if printf '%s\n' "$daemon_version" | grep -Eq 'version:[[:space:]]+3\.3\.6\.'; then
+        log_info 'Skipping XNODE registration for TDengine 3.3.6'
+        return 0
+    fi
+
+    # TAOSX_GRPC can list multiple listeners with the same port.
+    grpc_address=${TAOSX_GRPC:-0.0.0.0:6055}
+    grpc_address=${grpc_address%%,*}
+    grpc_port=${grpc_address##*:}
+    xnode_url="$FQDN:$grpc_port"
     if xnode_exists "$xnode_url"; then
         log_info "✓ Xnode already exists."
         return 0
     else
         query_code=$?
     fi
-    log_info "→ Creating xnode for taosx with root taosdata."
-    for attempt in $(seq 1 5); do
-        output=$(taos -p"${TAOS_ROOT_PASSWORD}" -h "$FIRST_EP_HOST" -P "$FIRST_EP_PORT" \
-            -s "create xnode '$xnode_url' user root pass '${TAOS_ROOT_PASSWORD}';" 2>&1) || true
-        log_info "Xnode creation attempt $attempt/5 returned: $output"
-        if xnode_exists "$xnode_url"; then
-            log_info "✓ Xnode was created."
-            return 0
-        else
-            query_code=$?
-        fi
-        if [ "$attempt" -lt 5 ]; then
-            sleep 1
-        fi
-    done
-    if [ "$query_code" -eq 2 ]; then
-        log_info "⚠️  TDengine is temporarily unavailable; xnode registration will continue in the background."
-        retry_xnode_registration "$xnode_url" &
+    if [ "$query_code" -ne 1 ]; then
+        echo "Could not query XNODE metadata at $FIRST_EP_HOST:$FIRST_EP_PORT"
+        return 1
+    fi
+    # CREATE XNODE checks the advertised taosX endpoint from xnoded. A local
+    # TCP probe cannot verify that connection or the gRPC handshake.
+    local password_escaped="${TAOS_ROOT_PASSWORD//\'/\'\\\'\'}"
+    output=$(node_cli -s "CREATE XNODE '$xnode_url' USER root PASS '$password_escaped';" 2>&1) || true
+    if xnode_exists "$xnode_url"; then
+        log_info "✓ Xnode was created."
         return 0
     fi
-    log_info "❌ Xnode creation failed after 5 attempts."
+    error_code=$(printf '%s\n' "$output" | sed -nE 's/^DB error:.*\[(0x[[:xdigit:]]+)\].*/\1/p')
+    echo "XNODE registration at $xnode_url could not be verified${error_code:+ ($error_code)}"
+    if [ -n "$error_code" ] && ! is_retryable_xnode_registration_error "$output"; then
+        return 2
+    fi
     return 1
 }
 
@@ -546,19 +556,8 @@ start_components() {
         taosx serve &
         TAOSX_PID=$!
         PIDS="$PIDS $TAOSX_PID"
-        for i in $(seq 1 20); do
-            check_managed_processes || exit 1
-            nc -z localhost 6055 && break
-            sleep 0.5
-        done
-        # 3.3.6 includes taosX but predates SQL xnode registration.
-        # Inspect the installed daemon, not the image tag or package filename.
-        local daemon_version
-        daemon_version=$(taosd -V)
-        if printf '%s\n' "$daemon_version" | grep -Eq 'version:[[:space:]]+3\.3\.6\.'; then
-            log_info "Skipping xnode registration for TDengine 3.3.6"
-        else
-            create_xnode
+        if [ "$IS_INITIALIZED" -eq 0 ]; then
+            initialize_node XNODE create_xnode &
         fi
     fi
     if [ "$DISABLE_EXPLORER" = "0" ] && command -v taos-explorer >/dev/null 2>&1; then
@@ -595,77 +594,39 @@ set_taoskeeper_password() {
 }
 
 start_taosd() {
-    # ============================================
-    # Single Node Mode
-    # ============================================
-    if [ $IS_SINGLE_NODE -eq 1 ]; then
-        log_info "Scenario: Single node mode"
-        # First-time startup
-        if [ $IS_INITIALIZED -eq 0 ]; then
-            log_info "→ First-time initialization"
-            taosd &
-            TAOSD_PID=$!
-            PIDS="$PIDS $TAOSD_PID"
-            wait_service_ready "$FQDN" "$SERVER_PORT" || exit 1
-            change_root_password || exit 1
-            create_snode
-            run_init_scripts || exit 1  
-        # Restart
-        else
-            log_info "→ Restarting existing instance"
-            taosd &
-            TAOSD_PID=$!
-            PIDS="$PIDS $TAOSD_PID"
-            set_taoskeeper_password
-            # Already initialized, don't change password
-        fi
-    # ============================================
-    # Cluster Mode
-    # ============================================
-    else
-        log_info "Scenario: Cluster mode"
-        # Master node
-        if [ $IS_MASTER -eq 1 ]; then
-            log_info "→ Master node"
-            if [ $IS_INITIALIZED -eq 0 ]; then
-                log_info "  → First-time initialization"
-                taosd &
-                TAOSD_PID=$!
-                PIDS="$PIDS $TAOSD_PID"
-                wait_service_ready || exit 1
-                change_root_password || exit 1
-                create_snode
-                run_init_scripts || exit 1
-            else
-                log_info "  → Restarting"
-                taosd &
-                TAOSD_PID=$!
-                PIDS="$PIDS $TAOSD_PID"
-                set_taoskeeper_password
-            fi
-        # Secondary node
-        else
-            log_info "→ Secondary node"
-            if [ $IS_INITIALIZED -eq 0 ]; then
-                log_info "  → First-time initialization"
-                # Responsibility 2: Join cluster using master's password
-                log_info "    (using master's password to join cluster)"
-                taosd &
-                TAOSD_PID=$!
-                PIDS="$PIDS $TAOSD_PID"
-                wait_service_ready "$FIRST_EP_HOST" "$FIRST_EP_PORT" 120 "$TAOS_ROOT_PASSWORD" || exit 1
-                join_cluster || exit 1
-            else
-                log_info "  → Restarting"
-                taosd &
-                TAOSD_PID=$!
-                PIDS="$PIDS $TAOSD_PID"
-                set_taoskeeper_password
-            fi
-        fi
+    local primary=0 pending="$DATA_DIR/.docker-root-pending"
+    if [ "$IS_SINGLE_NODE" -eq 1 ] || [ "$IS_MASTER" -eq 1 ]; then
+        primary=1
     fi
-}
+    if [ "$IS_INITIALIZED" -eq 0 ] && [ "$primary" -eq 1 ]; then
+        mkdir -p "$DATA_DIR"
+        touch "$pending"
+    fi
+    taosd &
+    TAOSD_PID=$!
+    PIDS="$PIDS $TAOSD_PID"
+    if [ "$IS_INITIALIZED" -eq 1 ]; then
+        log_info "→ Restarting existing instance"
+        set_taoskeeper_password
+        return 0
+    fi
+    if [ "$primary" -eq 0 ]; then
+        wait_service_ready || exit 1
+        join_cluster || exit 1
+        return 0
+    fi
 
+    log_info "→ First-time initialization"
+    change_root_password || exit 1
+    rm -f "$pending"
+    # Give user SQL that creates streams the original first SNODE attempt.
+    # Any retries run alongside startup, outside service supervision.
+    if ! compgen -G "${INITDB_DIR}*.sql" >/dev/null || ! create_snode; then
+        initialize_node SNODE create_snode &
+    fi
+    initialize_node QNODE create_qnode_if_needed &
+    run_init_scripts || exit 1
+}
 
 main() {
     init_env_vars
@@ -683,8 +644,6 @@ main() {
     support_custom_commands "$@"
     if [ "$DISABLE_TAOSD" = "0" ]; then
         start_taosd
-        wait_service_ready "$FIRST_EP_HOST" "$FIRST_EP_PORT" 120 "$TAOS_ROOT_PASSWORD" || exit 1
-        create_qnode_if_needed || exit 1
     fi
     start_components
     if [ -z "$PIDS" ]; then

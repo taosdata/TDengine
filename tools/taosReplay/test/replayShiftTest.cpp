@@ -295,19 +295,159 @@ TEST(ReplayRounds, CycleIsSpanPlusOneMillisecond) {
   EXPECT_EQ(replayRoundCycleUs(4459805000LL), 4459805000LL + REPLAY_ROUND_GAP_US);
 }
 
-TEST(ReplayRounds, ShiftAnchorsFirstRoundAndAdvances) {
-  const int64_t start = INT64_C(1797350400000000); /* 2026-12-16 00:00:00+08:00 */
-  const int64_t dataMin = INT64_C(1796457600500000);
-  const int64_t span = INT64_C(4459805000);
-  /* Round 0 puts the earliest write exactly on the requested instant. */
-  EXPECT_EQ(dataMin + replayRoundShiftUs(start, dataMin, span, 0), start);
+TEST(ReplayRounds, ShiftAnchorsWallOriginAndAdvances) {
+  const int64_t start = INT64_C(1797350400000000);        /* 2026-12-16 00:00:00+08:00 */
+  const int64_t wallOrigin = INT64_C(1797216748977000);   /* recorded wall clock at origin */
+  const int64_t timelineSpan = INT64_C(8973899000);       /* recorded event span: 2h29m34s */
+  const int64_t shift0 = replayRoundShiftUs(start, wallOrigin, timelineSpan, 0);
+  /* The recorded timeline origin maps exactly onto the requested instant. */
+  EXPECT_EQ(wallOrigin + shift0, start);
+  /* A real-time sample and a 93-day-old backfilled sample written at the same moment
+   * keep the offsets they had relative to that write instant. */
+  const int64_t realtimeTs = wallOrigin + INT64_C(30000000); /* +30 s */
+  const int64_t backfillTs = wallOrigin - INT64_C(93) * kOneDayUs;
+  EXPECT_EQ(realtimeTs + shift0, start + INT64_C(30000000));
+  EXPECT_EQ(backfillTs + shift0, start - INT64_C(93) * kOneDayUs);
   /* Round r starts one full cycle after round r-1 starts. */
-  const int64_t cycle = replayRoundCycleUs(span);
-  EXPECT_EQ(dataMin + replayRoundShiftUs(start, dataMin, span, 1) - start, cycle);
-  EXPECT_EQ(dataMin + replayRoundShiftUs(start, dataMin, span, 2) - start, 2 * cycle);
-  /* Two rounds therefore cover [start, start+span] and [start+cycle, start+cycle+span]
-   * with no shared boundary instant. */
-  EXPECT_GT(start + cycle, start + span);
+  const int64_t cycle = replayRoundCycleUs(timelineSpan);
+  EXPECT_EQ(wallOrigin + replayRoundShiftUs(start, wallOrigin, timelineSpan, 1) - start, cycle);
+  EXPECT_EQ(wallOrigin + replayRoundShiftUs(start, wallOrigin, timelineSpan, 2) - start, 2 * cycle);
+  /* Two rounds therefore cover [start, start+timelineSpan] and
+   * [start+cycle, start+cycle+timelineSpan] with no shared boundary instant. */
+  EXPECT_GT(start + cycle, start + timelineSpan);
+}
+
+TEST(ReplayRounds, BackfillSpanCanOverlapAcrossRounds) {
+  const int64_t start = INT64_C(1797350400000000);
+  const int64_t wallOrigin = INT64_C(1797216748977000);
+  const int64_t timelineSpan = INT64_C(8973899000);
+  const int64_t cycle = replayRoundCycleUs(timelineSpan);
+  /* The timeline step only separates real-time data. A recording whose backfilled
+   * timestamps are spaced by exactly one round step can reuse a round-1 timestamp
+   * in round 2; keep the limitation documented in the user guide. */
+  const int64_t firstTs = wallOrigin - INT64_C(93) * kOneDayUs;
+  const int64_t secondTs = firstTs + cycle;
+  EXPECT_EQ(secondTs + replayRoundShiftUs(start, wallOrigin, timelineSpan, 0),
+            firstTs + replayRoundShiftUs(start, wallOrigin, timelineSpan, 1));
+}
+
+/* ---------------------------------------------------------- timestamp align */
+
+TEST(ReplayAlign, ParsesIntervalUnits) {
+  int64_t us = 0;
+  ASSERT_TRUE(replayParseAlignInterval("60s", &us));
+  EXPECT_EQ(us, INT64_C(60000000));
+  ASSERT_TRUE(replayParseAlignInterval("1m", &us));
+  EXPECT_EQ(us, INT64_C(60000000));
+  ASSERT_TRUE(replayParseAlignInterval("1h", &us));
+  EXPECT_EQ(us, INT64_C(3600000000));
+  ASSERT_TRUE(replayParseAlignInterval("250ms", &us));
+  EXPECT_EQ(us, INT64_C(250000));
+  ASSERT_TRUE(replayParseAlignInterval("100us", &us));
+  EXPECT_EQ(us, INT64_C(100));
+  ASSERT_TRUE(replayParseAlignInterval("60", &us));
+  EXPECT_EQ(us, INT64_C(60000000));
+  ASSERT_TRUE(replayParseAlignInterval(" 60 s ", &us));
+  EXPECT_EQ(us, INT64_C(60000000));
+
+  EXPECT_FALSE(replayParseAlignInterval("", &us));
+  EXPECT_FALSE(replayParseAlignInterval("0s", &us));
+  EXPECT_FALSE(replayParseAlignInterval("-60s", &us));
+  EXPECT_FALSE(replayParseAlignInterval("60x", &us));
+  EXPECT_FALSE(replayParseAlignInterval("1.5m", &us));
+}
+
+TEST(ReplayAlign, KeepsMinuteAlignedDataOnMinuteGrid) {
+  const int64_t interval = INT64_C(60000000);
+  const int64_t dataTs = (INT64_C(1797587353625258) / interval) * interval;
+  /* An arbitrary --start-time like "now" leaves an arbitrary shift remainder. */
+  const int64_t rawShift = INT64_C(3706201235258);
+  const int64_t aligned = replayAlignShiftUs(rawShift, interval);
+  EXPECT_EQ(aligned % interval, 0);
+  EXPECT_EQ((dataTs + aligned) % interval, 0);
+  EXPECT_EQ(replayAlignShiftUs(rawShift, 0), rawShift);
+
+  const int64_t negative = replayAlignShiftUs(-rawShift, interval);
+  EXPECT_EQ(negative % interval, 0);
+  EXPECT_EQ((dataTs + negative) % interval, 0);
+
+  /* --start-time now rounds forward so the round loop can wait for the aligned
+   * instant without moving the mapped data earlier than requested. */
+  const int64_t up = replayAlignShiftUpUs(rawShift, interval);
+  EXPECT_EQ(up % interval, 0);
+  EXPECT_GE(up, rawShift);
+  EXPECT_LT(up - rawShift, interval);
+  EXPECT_EQ(replayAlignShiftUpUs(interval * 3, interval), interval * 3);
+  EXPECT_EQ(replayAlignShiftUpUs(rawShift, 0), rawShift);
+
+  /* The round loop waits until this aligned start before round 1. */
+  const int64_t anchor = INT64_C(1797216748977077);
+  const int64_t rawStart = anchor + rawShift;
+  const int64_t alignedStart = anchor + replayAlignShiftUpUs(rawStart - anchor, interval);
+  EXPECT_EQ((alignedStart - anchor) % interval, 0);
+  EXPECT_GT(alignedStart, rawStart);
+  EXPECT_LT(alignedStart - rawStart, interval);
+  EXPECT_EQ(replayWallClockWaitUs(alignedStart, replayRoundCycleUs(INT64_C(8973899000)), 0, rawStart),
+            alignedStart - rawStart);
+}
+
+TEST(ReplayAlign, RoundsCycleUpAndAlignsEveryRound) {
+  const int64_t interval = INT64_C(60000000);
+  const int64_t timelineSpan = INT64_C(8973899000);
+  const int64_t rawCycle = replayRoundCycleUs(timelineSpan);
+  const int64_t alignedCycle = replayAlignCycleUs(rawCycle, interval);
+  EXPECT_GE(alignedCycle, rawCycle);
+  EXPECT_EQ(alignedCycle % interval, 0);
+  EXPECT_EQ(alignedCycle, INT64_C(9000000000));
+  EXPECT_EQ(replayAlignCycleUs(rawCycle, 0), rawCycle);
+
+  const int64_t base = replayAlignShiftUs(INT64_C(1234567), interval);
+  for (int32_t round = 0; round < 4; ++round) {
+    EXPECT_EQ((base + (int64_t)round * alignedCycle) % interval, 0);
+  }
+}
+
+TEST(ReplayAlign, MixedPrecisionLiteralsDoNotCollide) {
+  /* A 1.5s alignment shift must not truncate the second literal to the same value as
+   * the first one: the un-fractioned literal must grow fractional digits. */
+  const char *sql =
+      "insert into t values ('2026-12-16T12:00:00.500+08:00',1) "
+      "('2026-12-16T12:00:01+08:00',2)";
+  std::string shifted = shiftSql(sql, INT64_C(1500000));
+  EXPECT_NE(shifted.find("12:00:02.000+08:00"), std::string::npos) << shifted;
+  EXPECT_NE(shifted.find("12:00:02.500+08:00"), std::string::npos) << shifted;
+
+  const char *withOneDigit = "insert into t values ('2026-12-16T12:00:00.5+08:00',1)";
+  std::string widened = shiftSql(withOneDigit, INT64_C(1000001));
+  EXPECT_NE(widened.find("12:00:01.500001+08:00"), std::string::npos) << widened;
+}
+
+TEST(ReplayAlign, RejectsUnrepresentableAlignedRange) {
+  int64_t out = 0;
+  EXPECT_FALSE(replayCheckedAddI64(INT64_MAX, 1, &out));
+  EXPECT_FALSE(replayCheckedAddI64(INT64_MIN, -1, &out));
+  EXPECT_FALSE(replayCheckedSubI64(INT64_MIN, 1, &out));
+  EXPECT_FALSE(replayCheckedSubI64(INT64_MAX, -1, &out));
+  EXPECT_FALSE(replayCheckedMulI64(INT64_MAX, 2, &out));
+  EXPECT_FALSE(replayCheckedMulI64(INT64_MIN, -1, &out));
+  EXPECT_FALSE(replayCheckedMulI64(INT64_C(-4611686018427387905), 2, &out));
+  EXPECT_TRUE(replayCheckedMulI64(100000, 1000, &out));
+  EXPECT_EQ(out, INT64_C(100000000));
+
+  const int64_t anchor = INT64_C(1797216748977077);
+  const int64_t rawStart = anchor + INT64_C(123456789);
+  int64_t alignedStart = 0;
+  int64_t alignedShift = 0;
+  bool    wait = false;
+  ASSERT_TRUE(replayPlanAlignedStart(rawStart, anchor, INT64_C(60000000), true, &alignedStart,
+                                     &alignedShift, &wait));
+  EXPECT_TRUE(wait);
+  EXPECT_GT(alignedStart, rawStart);
+  EXPECT_EQ((alignedStart - anchor) % INT64_C(60000000), 0);
+  EXPECT_EQ(replayWallClockWaitUs(alignedStart, replayRoundCycleUs(INT64_C(8973899000)), 0, rawStart),
+            alignedStart - rawStart);
+  EXPECT_FALSE(replayPlanAlignedStart(rawStart, anchor, INT64_MAX, true, &alignedStart, &alignedShift,
+                                      &wait));
 }
 
 /* ------------------------------------------------------- session-wide probe */

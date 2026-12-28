@@ -1043,11 +1043,16 @@ func dataTypeFromTypeName(lexer yyLexer, name string) DataType {
 %left <token> OR
 %left <token> AND
 %left <token> UNION ALL MINUS EXCEPT INTERSECT
-%left <token> NK_BITAND NK_BITOR NK_LSHIFT NK_RSHIFT NK_PH
+%left <token> NK_PH
 %left <token> NK_LT NK_GT NK_LE NK_GE NK_EQ NK_NE LIKE MATCH NMATCH REGEXP CONTAINS BETWEEN IS IN
+%left <token> NK_BITOR
+%left <token> NK_BITAND
+%left <token> NK_LSHIFT NK_RSHIFT
 %left <token> NK_PLUS NK_MINUS
 %left <token> NK_STAR NK_SLASH NK_REM
+%left <token> NK_BITXOR
 %left <token> NK_CONCAT
+%right NK_BITNOT
 
 %right <token> NOT
 %left <token> NK_ARROW
@@ -5741,13 +5746,17 @@ expression:
   {
     $$ = $2
   }
-  | NK_PLUS expr_or_subquery
+  | NK_PLUS expr_or_subquery %prec NK_BITNOT
   {
     $$ = NewUnaryExpr(yylex, OP_TYPE_UPLUS, $2)
   }
-  | NK_MINUS expr_or_subquery
+  | NK_MINUS expr_or_subquery %prec NK_BITNOT
   {
     $$ = NewUnaryExpr(yylex, OP_TYPE_MINUS, $2)
+  }
+  | NK_BITNOT expr_or_subquery %prec NK_BITNOT
+  {
+    $$ = NewUnaryExpr(yylex, OP_TYPE_BIT_NOT, $2)
   }
   | expr_or_subquery NK_PLUS expr_or_subquery
   {
@@ -5776,6 +5785,18 @@ expression:
   | expr_or_subquery NK_BITOR expr_or_subquery
   {
     $$ = NewBinaryExpr(yylex, $1, OP_TYPE_BIT_OR, $3)
+  }
+  | expr_or_subquery NK_BITXOR expr_or_subquery
+  {
+    $$ = NewBinaryExpr(yylex, $1, OP_TYPE_BIT_XOR, $3)
+  }
+  | expr_or_subquery NK_LSHIFT expr_or_subquery
+  {
+    $$ = NewBinaryExpr(yylex, $1, OP_TYPE_BIT_LSHIFT, $3)
+  }
+  | expr_or_subquery NK_RSHIFT expr_or_subquery
+  {
+    $$ = NewBinaryExpr(yylex, $1, OP_TYPE_BIT_RSHIFT, $3)
   }
   | column_reference NK_ARROW NK_STRING
   {

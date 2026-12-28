@@ -46,7 +46,7 @@ class TestFsTsColumn(FederatedQueryTestMixin):
         cls.env.ensure_env()
         ensure_snode()
         tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'ms'")
+        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'us'")
 
     @classmethod
     def teardown_class(cls):

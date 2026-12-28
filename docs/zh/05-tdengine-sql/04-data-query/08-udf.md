@@ -35,10 +35,10 @@ CREATE [OR REPLACE] FUNCTION function_name
 
 **示例**
 
-`bit_and` 对两列整数逐行做按位与，返回 `INT`：
+`bitand` 对两列整数逐行做按位与，返回 `INT`：
 
 ```sql
-CREATE FUNCTION bit_and
+CREATE FUNCTION bitand
   AS '/home/taos/udf_example/libbitand.so'
   OUTPUTTYPE INT;
 ```
@@ -46,8 +46,8 @@ CREATE FUNCTION bit_and
 用 `OR REPLACE` 更新已有函数——将实现切换为 Python 版本并把返回类型扩展为 `BIGINT`：
 
 ```sql
-CREATE OR REPLACE FUNCTION bit_and
-  AS '/home/taos/udf_example/bit_and.py'
+CREATE OR REPLACE FUNCTION bitand
+  AS '/home/taos/udf_example/bitand.py'
   OUTPUTTYPE BIGINT
   LANGUAGE 'Python';
 ```
@@ -109,7 +109,7 @@ SHOW FUNCTIONS;
 taos> SHOW FUNCTIONS;
         name         |
 ======================
- bit_and             |
+ bitand              |
  l2norm              |
 Query OK, 2 row(s) in set
 ```
@@ -123,7 +123,7 @@ DROP FUNCTION function_name;
 - `function_name`：要删除的函数名，与 `CREATE` 时指定的名称一致。
 
 ```sql
-DROP FUNCTION bit_and;
+DROP FUNCTION bitand;
 DROP FUNCTION l2norm;
 ```
 
@@ -137,7 +137,7 @@ DROP FUNCTION l2norm;
 
 ```sql
 -- 对子表 d001 的 voltage 和 current 列逐行计算按位与
-SELECT ts, bit_and(voltage, CAST(current AS INT)) AS va_bits
+SELECT ts, bitand(voltage, CAST(current AS INT)) AS va_bits
 FROM power.d001
 ORDER BY ts
 LIMIT 5;
@@ -145,7 +145,7 @@ LIMIT 5;
 -- 在 WHERE 中使用 UDF 过滤
 SELECT ts, voltage, current
 FROM power.d001
-WHERE bit_and(voltage, 15) > 0
+WHERE bitand(voltage, 15) > 0
 ORDER BY ts
 LIMIT 5;
 ```

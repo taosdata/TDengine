@@ -722,6 +722,11 @@ TAOS_DEFINE_ERROR(TSDB_CODE_QRY_TWO_PASS_RESCAN_STALLED,  "Virtual table two-pas
 TAOS_DEFINE_ERROR(TSDB_CODE_QRY_INVALID_CORRELATION_NODE, "Invalid correlation node")
 TAOS_DEFINE_ERROR(TSDB_CODE_QRY_CORRELATION_CALL_LIMIT,   "Correlated subquery active call limit exceeded")
 TAOS_DEFINE_ERROR(TSDB_CODE_QRY_CORRELATION_BLOCK_LIMIT,  "Correlated subquery blocking call limit exceeded")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN,  "Invalid block handoff plan: mode not decided or inconsistent")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_UNSUPPORTED,   "Operator does not implement block handoff")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_LOCALITY_LOST, "Block handoff requires same-process execution")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_NOT_IN_STREAM, "Block handoff is not allowed in stream execution")
+TAOS_DEFINE_ERROR(TSDB_CODE_QRY_BLOCK_HANDOFF_PROTOCOL,      "Block handoff protocol mismatch")
 
 // grant
 TAOS_DEFINE_ERROR(TSDB_CODE_GRANT_EXPIRED,                "License expired")
@@ -897,6 +902,7 @@ TAOS_DEFINE_ERROR(TSDB_CODE_PAR_INCORRECT_NUM_OF_COL,      "Query block has inco
 TAOS_DEFINE_ERROR(TSDB_CODE_PAR_INCORRECT_TIMESTAMP_VAL,   "Incorrect TIMESTAMP value")
 TAOS_DEFINE_ERROR(TSDB_CODE_PAR_OFFSET_LESS_ZERO,          "soffset/offset cannot be less than 0")
 TAOS_DEFINE_ERROR(TSDB_CODE_PAR_LIMIT_LESS_ZERO,           "limit cannot be less than 0")
+TAOS_DEFINE_ERROR(TSDB_CODE_PAR_ARCHIVE_INSERT_TARGET,     "ARCHIVE only supports INSERT INTO SELECT into a single existing child table")
 TAOS_DEFINE_ERROR(TSDB_CODE_PAR_SLIMIT_LEAK_PARTITION_GROUP_BY,  "slimit/soffset are only available for PARTITION/GROUP BY query")
 TAOS_DEFINE_ERROR(TSDB_CODE_PAR_INVALID_TOPIC_QUERY,        "Invalid topic query")
 TAOS_DEFINE_ERROR(TSDB_CODE_PAR_INVALID_DROP_STABLE,        "Cannot drop super table in batch")
@@ -1199,6 +1205,9 @@ TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_EXT_READER_NO_LOCAL_INFO,    "External reader
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_EXT_HISTORY_NOT_SUPPORTED,   "FILL_HISTORY/FILL_HISTORY_FIRST is not supported for external (federated) trigger tables")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_EXT_TAG_INVALID,             "Influxdb tag value is too long")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_EXT_TS_PRECISION_NOT_SUPPORTED, "External timestamp primary key is finer than the microsecond stream cursor")
+TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_RECALC_NO_NOTIFY,        "Stream has no notification URL for historical recalculation")
+TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_NOTIFY_DB_INVALID,       "Invalid notification persist database in create stream clause")
+TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_NOTIFY_STB_INCOMPATIBLE, "Notification persist super table schema is incompatible with the running stream")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_ROLLUP_ILLEGAL_PATH,     "Stream rollup tag path is illegal")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_INVALID_ROLLUP,          "Invalid ROLLUP BY clause")
 
@@ -1348,6 +1357,8 @@ TAOS_DEFINE_ERROR(TSDB_CODE_MND_STREAM_INVALID_TIME_CONFIG, "Invalid stream time
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_TIMEZONE_LOAD_FAILED,    "Failed to load stream timezone")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_VTABLE_REDEPLOY_TIMEOUT, "Stream vtable redeploy timeout")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_TASK_NOT_READY,          "Stream task is not ready")
+TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH,
+                  "Stream source precision exceeds virtual table precision")
 
 // Xnode
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_ALREADY_EXIST,            "Xnode already exists")

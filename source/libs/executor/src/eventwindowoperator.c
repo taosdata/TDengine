@@ -215,6 +215,10 @@ int32_t createEventwindowOperatorInfo(SOperatorInfo* downstream, SPhysiNode* phy
 
   setOperatorResetStateFn(pOperator, resetEventWindowOperState);
   setOperatorRowStateCleanupFn(pOperator, cleanupEventWindowRowState);
+  // binfo.pRes is the ordinary output; in indef-rows mode the runtime's own block is what gets
+  // published, and it frees that block on the next call unless the field was detached first.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
+  optrRegisterDetachField(pOperator, &pInfo->indefRows.pReturnedBlock);
   code = appendDownstream(pOperator, &downstream, 1);
   if (code != TSDB_CODE_SUCCESS) {
     goto _error;
@@ -481,9 +485,7 @@ static int32_t emitOrDropEventWindowResult(SOperatorInfo* pOperator, SEventWindo
     pRes->info.rows += pInfo->pRow->numOfRows;
   }
 
-  cleanupResultRowFunctionState(pSup, pInfo->pRow);
-  pInfo->pRow->numOfRows = 0;
-  pInfo->pRow->nOrigRows = 0;
+  resetReusableWindowRow(pSup, pInfo->pRow);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -597,7 +599,7 @@ int32_t eventWindowAggImpl(SOperatorInfo* pOperator, SEventWindowOperatorInfo* p
     if (pInfo->indefRowsMode) {
       dropAllIndefRowsWindowStates(pOperator, &pInfo->indefRows);
     } else {
-      cleanupResultRowFunctionState(pSup, pInfo->pRow);
+      resetReusableWindowRow(pSup, pInfo->pRow);
     }
     pInfo->inWindow = false;
     pInfo->groupId = gid;
@@ -693,9 +695,8 @@ int32_t eventWindowAggImpl(SOperatorInfo* pOperator, SEventWindowOperatorInfo* p
             pRowSup->win.skey = pInfo->startCondFirstTs;
             if (!pInfo->indefRowsMode && pInfo->pRow != NULL) {
               // pRow already exists from a previous window: reset its agg state.
-              cleanupResultRowFunctionState(pSup, pInfo->pRow);
+              resetReusableWindowRow(pSup, pInfo->pRow);
               clearResultRowInitFlag(pSup->pCtx, pSup->numOfExprs);
-              pInfo->pRow->nOrigRows = 0;
             }
           }
           pInfo->startCondCount++;
@@ -721,9 +722,8 @@ int32_t eventWindowAggImpl(SOperatorInfo* pOperator, SEventWindowOperatorInfo* p
           // Start condition interrupted: reset streak and discard tentative agg.
           if (pInfo->startCondCount > 0) {
             if (!pInfo->indefRowsMode && pInfo->pRow != NULL) {
-              cleanupResultRowFunctionState(pSup, pInfo->pRow);
+              resetReusableWindowRow(pSup, pInfo->pRow);
               clearResultRowInitFlag(pSup->pCtx, pSup->numOfExprs);
-              pInfo->pRow->nOrigRows = 0;
             } else if (pInfo->indefRowsMode) {
               // Drop the tentative indefRows window state for the broken streak.
               SIndefRowsWindowState* pPendingState =

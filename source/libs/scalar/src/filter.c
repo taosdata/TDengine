@@ -5422,7 +5422,7 @@ EDealRes fltReviseRewriter(SNode **pNode, void *pContext) {
 
   if (QUERY_NODE_OPERATOR == nodeType(*pNode)) {
     SOperatorNode *node = (SOperatorNode *)*pNode;
-    if (node->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) {
+    if (node->flag & (OPERATOR_FLAG_TIMESTAMP_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_COMPARE)) {
       stat->scalarMode = true;
       if (QUERY_NODE_VALUE == nodeType(node->pLeft) && QUERY_NODE_COLUMN == nodeType(node->pRight)) {
         fltSwapComparisonOperands(node);
@@ -5639,69 +5639,25 @@ int32_t fltSclBuildRangePoints(SFltSclOperator *oper, SArray *points) {
       TSDB_DATA_TYPE_TIMESTAMP == oper->colNode->node.resType.type &&
       TSDB_DATA_TYPE_TIMESTAMP == oper->valNode->node.resType.type &&
       oper->colNode->node.resType.precision != oper->valNode->node.resType.precision) {
-    int32_t code = TSDB_CODE_SUCCESS;
-    int32_t minimumComparison = 0;
-    int32_t maximumComparison = 0;
     int8_t columnPrecision = oper->colNode->node.resType.precision;
     int8_t valuePrecision = oper->valNode->node.resType.precision;
-    int64_t timestamp = oper->valNode->datum.i;
-    FLT_ERR_RET(compareTimestampPrecision(INT64_MIN, columnPrecision, timestamp, valuePrecision, &minimumComparison));
-    FLT_ERR_RET(compareTimestampPrecision(INT64_MAX, columnPrecision, timestamp, valuePrecision, &maximumComparison));
-    bool full = false;
-    bool empty = false;
-    switch (oper->type) {
-      case OP_TYPE_GREATER_THAN:
-      case OP_TYPE_GREATER_EQUAL:
-        full = minimumComparison > 0 || (minimumComparison == 0 && oper->type == OP_TYPE_GREATER_EQUAL);
-        empty = maximumComparison < 0 || (maximumComparison == 0 && oper->type == OP_TYPE_GREATER_THAN);
-        break;
-      case OP_TYPE_LOWER_THAN:
-      case OP_TYPE_LOWER_EQUAL:
-        full = maximumComparison < 0 || (maximumComparison == 0 && oper->type == OP_TYPE_LOWER_EQUAL);
-        empty = minimumComparison > 0 || (minimumComparison == 0 && oper->type == OP_TYPE_LOWER_THAN);
-        break;
-      case OP_TYPE_EQUAL:
-      case OP_TYPE_NOT_EQUAL:
-        empty = minimumComparison > 0 || maximumComparison < 0;
-        if (oper->type == OP_TYPE_NOT_EQUAL) {
-          full = empty;
-          empty = false;
-        }
-        break;
-      default:
-        return TSDB_CODE_SUCCESS;
+    SSclTimestampBound bound = {.op = oper->type,
+                                .value = oper->valNode->datum.i};
+    FLT_ERR_RET(sclNormalizeTimestampBound(columnPrecision, valuePrecision,
+                                           &bound));
+    if (bound.kind == SCL_BOUND_EMPTY) return TSDB_CODE_SUCCESS;
+    SFltSclOperator normalized = *oper;
+    if (bound.kind == SCL_BOUND_FULL) {
+      normalized.type = OP_TYPE_IS_NOT_NULL;
+      normalized.valNode = NULL;
+      return fltSclBuildRangePoints(&normalized, points);
     }
     SValueNode normalizedValue = *oper->valNode;
-    SFltSclOperator normalized = *oper;
+    normalized.type = bound.op;
     normalized.valNode = &normalizedValue;
-    if (!full && !empty) {
-      FLT_ERR_RET(convertTimePrecisionChecked(timestamp, valuePrecision, columnPrecision, &normalizedValue.datum.i));
-      int32_t comparison = 0;
-      FLT_ERR_RET(compareTimestampPrecision(normalizedValue.datum.i, columnPrecision, timestamp, valuePrecision,
-                                            &comparison));
-      if (oper->type == OP_TYPE_EQUAL || oper->type == OP_TYPE_NOT_EQUAL) {
-        empty = comparison != 0 && oper->type == OP_TYPE_EQUAL;
-        full = comparison != 0 && oper->type == OP_TYPE_NOT_EQUAL;
-      } else if (oper->type == OP_TYPE_GREATER_THAN || oper->type == OP_TYPE_GREATER_EQUAL) {
-        if (comparison < 0 || (comparison == 0 && oper->type == OP_TYPE_GREATER_THAN)) ++normalizedValue.datum.i;
-        normalized.type = OP_TYPE_GREATER_EQUAL;
-      } else {
-        if (comparison > 0 || (comparison == 0 && oper->type == OP_TYPE_LOWER_THAN)) --normalizedValue.datum.i;
-        normalized.type = OP_TYPE_LOWER_EQUAL;
-      }
-    }
-    if (empty) return TSDB_CODE_SUCCESS;
-    if (full) {
-      SFltSclPoint start = {.start = true, .val = {.kind = FLT_SCL_DATUM_KIND_MIN,
-                                                .type = oper->colNode->node.resType}};
-      SFltSclPoint end = {.start = false, .val = {.kind = FLT_SCL_DATUM_KIND_MAX,
-                                               .type = oper->colNode->node.resType}};
-      if (NULL == taosArrayPush(points, &start) || NULL == taosArrayPush(points, &end)) return terrno;
-      return TSDB_CODE_SUCCESS;
-    }
+    normalizedValue.datum.i = bound.value;
     normalizedValue.node.resType.precision = columnPrecision;
-    code = fltSclBuildRangePoints(&normalized, points);
-    return code;
+    return fltSclBuildRangePoints(&normalized, points);
   }
   switch (oper->type) {
     case OP_TYPE_GREATER_THAN: {
@@ -5892,6 +5848,7 @@ static bool fltSclIsCollectableNode(SNode *pNode) {
   }
 
   SOperatorNode *pOper = (SOperatorNode *)pNode;
+  if (pOper->flag & OPERATOR_FLAG_BINARY_LITERAL_COMPARE) return false;
   if ((pOper->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) &&
       (QUERY_NODE_COLUMN != nodeType(pOper->pLeft) || QUERY_NODE_VALUE != nodeType(pOper->pRight) ||
        pOper->opType == OP_TYPE_IN || pOper->opType == OP_TYPE_NOT_IN)) return false;
@@ -6133,7 +6090,7 @@ done:
 }
 
 static int32_t fltRemoteLeafPoints(SOperatorNode *op, bool negate, SFltRemoteBuild *build, SFltSclRangeExpr *expr) {
-  if (op->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) return TSDB_CODE_SUCCESS;
+  if (op->flag & (OPERATOR_FLAG_TIMESTAMP_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_COMPARE)) return TSDB_CODE_SUCCESS;
   SColumnNode *col = (SColumnNode *)op->pLeft;
   SFltSclOperator range = {.colNode = col, .type = negate ? fltNegateCompare(op->opType) : op->opType};
   if (range.type == OP_TYPE_IS_NULL || range.type == OP_TYPE_IS_NOT_NULL) {

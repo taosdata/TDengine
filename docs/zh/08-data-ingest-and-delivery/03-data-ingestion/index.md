@@ -26,7 +26,7 @@ taosX 数据接入的连接器是指接入消息队列、数据库、工业网�
 - [通用接入流程](02-common-workflow.md)
 - [数据处理与建模](03-processing-and-modeling/index.md)：样例预览、消息解析、字段处理、目标映射和写入异常。
 - [消息队列](04-messages/index.md)：Kafka、Pulsar、MQTT、Sparkplug B。
-- [数据库](05-databases/index.md)：关系库、MongoDB、InfluxDB、OpenTSDB 及 DM8 版本边界。
+- [数据库](05-databases/index.md)：关系库、MongoDB、InfluxDB、OpenTSDB。
 - [工业数据采集](06-industrial/index.md)：OPC、PI、工业历史库，以及说明 taosX 职责边界的网关集成入口。
 - [文件导入](07-files/index.md)：CSV、ORC、Parquet。
 - [组合场景](08-scenarios/index.md)：历史与实时接续、业务切换。

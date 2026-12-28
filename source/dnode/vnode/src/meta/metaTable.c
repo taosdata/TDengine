@@ -214,6 +214,15 @@ int metaUpdateMetaRsp(tb_uid_t uid, char *tbName, SSchemaWrapper *pSchema, const
 
   memcpy(pMetaRsp->pSchemas, pSchema->pSchema, pSchema->nCols * sizeof(SSchema));
 
+  // RECORD_RECV_TIME: the hidden receive-time column (always last) is internal. Strip it from the response and
+  // tell the client through recordRecvTime that it exists. pSchemas/pSchemaExt keep their full size, only the
+  // reported column count shrinks, so callers filling pSchemaExt by colCmpr stay in bounds.
+  pMetaRsp->recordRecvTime = 0;
+  if (HAS_RECV_TIME_COL(pMetaRsp->pSchemas, pMetaRsp->numOfColumns)) {
+    pMetaRsp->numOfColumns--;
+    pMetaRsp->recordRecvTime = 1;
+  }
+
   return metaFillRspSchemaExt(pSchema, pExtSchemas, pMetaRsp->pSchemaExt);
 }
 

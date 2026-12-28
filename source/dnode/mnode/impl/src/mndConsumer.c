@@ -354,6 +354,7 @@ static int32_t mndProcessMqHbReq(SRpcMsg *pMsg) {
   int32_t         code = 0;
   int32_t         lino = 0;
   SMnode         *pMnode = pMsg->info.node;
+  int64_t         consumerId = 0;
   SMqHbReq        req = {0};
   SMqHbRsp        rsp = {0};
   SMqConsumerObj *pConsumer = NULL;
@@ -361,7 +362,7 @@ static int32_t mndProcessMqHbReq(SRpcMsg *pMsg) {
   PRINT_LOG_START
 
   MND_TMQ_RETURN_CHECK(tDeserializeSMqHbReq(pMsg->pCont, pMsg->contLen, &req));
-  int64_t consumerId = req.consumerId;
+  consumerId = req.consumerId;
   MND_TMQ_RETURN_CHECK(mndAcquireConsumer(pMnode, consumerId, &pConsumer));
   taosWLockLatch(&pConsumer->lock);
   code = validateConsumerOwner(pMsg, pConsumer);
@@ -394,7 +395,8 @@ END:
     // heartbeat repeats on every heartbeat interval, so keep the summary at debug level only.
     mDebug("%s rejected the requester at line:%d since:%s", __func__, lino, tstrerror(code));
   } else if (code == TSDB_CODE_MND_CONSUMER_NOT_EXIST) {
-    mWarn("%s failed at line:%d since:%s", __func__, lino, tstrerror(code));
+    const STraceId *trace = &pMsg->info.traceId;
+    mGDebug("consumer:0x%" PRIx64 " rejected heartbeat since %s", consumerId, tstrerror(code));
   } else if (code == 0) {
     mDebug("%s return success", __func__);
   } else {

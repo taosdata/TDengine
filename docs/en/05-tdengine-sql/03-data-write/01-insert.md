@@ -29,7 +29,7 @@ INSERT INTO
         VALUES (field1_value, ...) [(field1_value2, ...) ...] | FILE csv_file_path
     ...];
 
-INSERT INTO tb_name [(field1_name, ...)] subquery
+INSERT INTO tb_name [(field1_name, ...)] [ARCHIVE] subquery
 ```
 
 ### Supertable Syntax
@@ -53,10 +53,11 @@ INSERT INTO stb_name (tbname, field1_name, ...) subquery
 - `VALUES`: each pair of parentheses is one row. Commas between rows, and between tables, may be omitted. Allowed values are listed below.
 - `FILE`: reads a CSV file on the client machine. See [Insert from a File](#insert-from-a-file).
 - `subquery`: writes the result of a query. The query may be enclosed in parentheses. See [Insert from a Query](#insert-from-a-query).
+- `ARCHIVE`: when writing a query result into a single existing subtable, you can add `ARCHIVE` after the table name or column list and before the subquery. Real-time stream triggers ignore this write. `ARCHIVE` is case-insensitive. See [Archive Query Insert](#archive-query-insert).
 
 A value in `VALUES` may be:
 
-- A constant: a number (including hexadecimal `0x10` and binary `0b1010`), `TRUE` / `FALSE`, a single-quoted string, or `NULL`.
+- A constant: a number, a binary or hexadecimal literal such as `0b1010` or `0x10`, `TRUE` / `FALSE`, a single-quoted string, or `NULL`. Literals are interpreted according to the target type; see [Constants](../01-datatype.md#constants).
 - A time value: `NOW`, `TODAY`, a time string or a long-integer timestamp, or arithmetic with a time unit, such as `NOW + 1s` and `TODAY - 1d`.
 - A function: `TO_BASE64`, `FROM_BASE64`, `MD5`, `SHA`, `SHA1`, `SHA2`, `AES_ENCRYPT`, `AES_DECRYPT`, `SM4_ENCRYPT`, or `SM4_DECRYPT`. See [Functions](../04-data-query/03-function.md).
 
@@ -216,6 +217,12 @@ TAGS (2) FILE '/tmp/csvfile_21002.csv';
 
 `INSERT ... SELECT` writes the result of a query into an existing basic table or subtable, without exporting and importing the rows. The query may filter, compute expressions, aggregate, and use windows. Result columns are written into the target columns by position. The query may reference external tables from federated queries and write the results to a local table; all external source types are supported. However, an external table cannot be the write target.
 
+**The primary timestamp precision must match the target database.** For a `TIMESTAMP` expression mapped to the primary timestamp column, `INSERT ... SELECT` checks the result precision using the target column list. A higher or lower precision causes an error, even when all current values can be represented exactly at the target precision.
+
+For example, truncating the microsecond timestamps `12:00:00.123100` and `12:00:00.123900` to milliseconds would turn both into `12:00:00.123`. One row could overwrite the other if the timestamp were the only primary key. The statement therefore rejects these microsecond timestamps as primary keys in a millisecond database. Use a microsecond database to preserve both timestamps.
+
+**Other timestamp columns retain the raw integer values from the query without unit conversion.** Reads interpret these values at the target database precision. For example, the millisecond value `1767225600000` represents a time in 2026. The same integer in a microsecond database represents a time in 1970. To preserve the instant, make sure these timestamp expressions also match the target database precision.
+
 To copy a whole table, the result columns must be in the same order as the target table:
 
 ```sql
@@ -301,6 +308,56 @@ FROM tb1;
 ```
 
 To write a query result into a supertable, the first entry in the column list must be `tbname`. See [Insert into a Supertable](#insert-into-a-supertable).
+
+<Link id="archive-query-insert" />
+
+### Archive Query Insert {#archive-query-insert}
+
+When you backfill historical data into a subtable that is also receiving real-time writes, you can use `ARCHIVE` so that these rows do not enter the real-time increment of stream processing. `ARCHIVE` can be used only with `INSERT ... SELECT` into a single existing subtable. The table name may be written as `db_name.tb_name`. When the database name is omitted, the current database is used. A statement can contain only one `ARCHIVE` and can write only this one subtable. Column-list rules are the same as for a normal subtable query insert.
+
+```sql
+INSERT INTO d1002 ARCHIVE
+SELECT *
+FROM d1001;
+
+INSERT INTO d1002 (ts, current, phase) ARCHIVE
+SELECT
+  ts,
+  current,
+  phase
+FROM d1001;
+
+INSERT INTO power.d1002 ARCHIVE
+SELECT *
+FROM power.d1001;
+```
+
+An archive write is stored the same way as a normal query insert into the same subtable: after a successful write, the data can be queried immediately; overwrite and partial-column update on the same primary key still follow the existing merge rules; and checks such as privileges and the timestamp range are unchanged. An archive write does not create a new table. Query results and subscription messages do not return an archive flag.
+
+The following forms fail when they use `ARCHIVE`, and no data is written:
+
+- The target table is a basic table, a supertable, a virtual table, a system table, or an external table.
+- The statement writes through a supertable, or writes more than one table.
+- The statement uses `USING ... TAGS` to create a table automatically, whether or not the target subtable already exists.
+- The statement uses `VALUES`, `FILE`, STMT, STMT2, or schemaless writes.
+- The target subtable does not exist.
+
+```sql
+-- Basic table: fails
+INSERT INTO t_normal ARCHIVE
+SELECT *
+FROM d1001;
+
+-- Automatic table creation: fails
+INSERT INTO d1003 USING meters TAGS ('California.SanFrancisco', 2) ARCHIVE
+SELECT *
+FROM d1001;
+
+-- VALUES write: fails
+INSERT INTO d1002 ARCHIVE VALUES (NOW, 10.3, 219, 0.31);
+```
+
+For how stream processing handles archive writes, see [Archive Writes](../../07-stream-processing/02-instructions.md#archive-writes).
 
 ## Insert into a Supertable
 
@@ -391,7 +448,7 @@ INSERT INTO meters (tbname, location, groupId, ts, current, voltage, phase) FILE
 
 Every inserted row must contain a timestamp, and the timestamp cannot be `NULL`.
 
-A table keeps one row for each primary key. Without a composite primary key, the timestamp alone identifies the row. With a composite primary key, the timestamp and the second key column identify the row together. See [Tables](../02-ddl/02-table.md#create-table) for the composite primary key. To change existing rows by condition, or to compute a new value from the current value, use `UPDATE` in [Data Update](./04-update.md).
+A table keeps one row for each primary key. Without a composite primary key, the timestamp alone identifies the row. With a composite primary key, the timestamp and the second key column identify the row together. See [Tables](../02-ddl/02-table.md#create-table) for the composite primary key.
 
 Timestamp formats are affected differently by the database time precision. A string timestamp is not affected by the precision of its database. A long-integer timestamp is. For example, the Unix seconds of `2021-07-13 16:16:48` are `1626164208`. Write `1626164208000` for millisecond precision, `1626164208000000` for microsecond precision, and `1626164208000000000` for nanosecond precision.
 

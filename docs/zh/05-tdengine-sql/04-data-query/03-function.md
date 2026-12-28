@@ -17,6 +17,10 @@ toc_max_heading_level: 4
 
 3. **集合函数（Set）**：多行输入产出一行或多行结果（N → M，其中 M ≥ 1）。输出行数由函数语义、参数或数据决定；M=1 是退化情形（如 `TOP(col,1)`）。与聚合函数的区别是：聚合函数输出行数固定为 1，集合函数的 M 可以大于 1。与标量函数的区别是：集合函数每行结果可能依赖多行输入（如相邻行上下文），标量函数每行仅依赖当前行。
 
+### 窗口函数（Window Function）说明
+
+带 `OVER` 子句的窗口函数为每个输入行保留一行输出（N → N），可在分区和窗口帧内计算。部分既有聚合、选择和累积函数也支持这一用法，另有只能与 `OVER` 一起使用的专用窗口函数。本页的普通函数分类、嵌套与并列共存规则适用于不带 `OVER` 的调用；带 `OVER` 时的语法、执行顺序及限制见 [窗口函数](./07-window-function.md)。专用函数的条目见下文 [窗口函数](#窗口函数)。
+
 ### 表函数（Table Function）
 
 除上述三类用于表达式的函数外，函数还包含 **表函数**。表函数返回一个行集，作为查询表源使用；其参数（包括是否接收表）由具体函数定义，与标量、聚合、集合函数按行数关系的分类相互独立。
@@ -42,7 +46,7 @@ toc_max_heading_level: 4
 管道属性可出现在聚合和集合两类函数中：
 
 - **管道聚合函数**（N→1）：`FIRST`、`LAST`、`LAST_ROW`、`MAX`、`MIN`、`MODE`
-- **管道集合函数**（N→M）：`LAG`、`LEAD`、`FILL_FORWARD`、`CSUM`、`MAVG`、`STATECOUNT`、`STATEDURATION`、`DIFF`、`DERIVATIVE`、`TOP`、`BOTTOM`、`SAMPLE`、`TAIL`、`UNIQUE`、`COLS`
+- **管道集合函数**（N→M）：`LAG`、`LEAD`、`FILL_FORWARD`、`CSUM`、`MAVG`、`STATECOUNT`、`STATEDURATION`、`DIFF`、`DERIVATIVE`、`TOP`、`BOTTOM`、`SAMPLE`、`SAMPLE_M4`、`TAIL`、`UNIQUE`、`COLS`
 
 #### 核心特点
 
@@ -53,7 +57,7 @@ toc_max_heading_level: 4
 | 模式 | 描述 | 代表函数 |
 |------|------|---------|
 | **逐行变换型** | 按顺序逐行扫描输入，每行经函数计算后产生对应输出行；计算可依赖上下文（相邻行、累积状态、滑动窗口等），但输出行与输入行保持位置对应 | `LAG`、`LEAD`、`FILL_FORWARD`、`CSUM`、`MAVG`、`STATECOUNT`、`STATEDURATION`、`DIFF`、`DERIVATIVE` |
-| **子集选取型** | 从全量输入中按排序、随机、位置等条件挑选若干原始行输出；选出的每行仍是完整原始行，时间戳和列值均未改变 | `FIRST`、`LAST`、`LAST_ROW`、`MAX`、`MIN`、`MODE`、`TOP`、`BOTTOM`、`SAMPLE`、`TAIL`、`UNIQUE` |
+| **子集选取型** | 从全量输入中按排序、随机、位置等条件挑选若干原始行输出；选出的每行仍是完整原始行，时间戳和列值均未改变 | `FIRST`、`LAST`、`LAST_ROW`、`MAX`、`MIN`、`MODE`、`TOP`、`BOTTOM`、`SAMPLE`、`SAMPLE_M4`、`TAIL`、`UNIQUE` |
 
 #### 与其他函数共存时的运算顺序
 
@@ -130,7 +134,7 @@ FROM meters;
 
 ### 标量与管道函数共存时的唯一性约束
 
-存在管道函数的同时，如果 SELECT 子句中同时存在标量表达式时，从输入中 **选取特定子集** 的管道函数（FIRST、LAST、LAST_ROW、MAX、MIN、MODE、TOP、BOTTOM、SAMPLE、TAIL、UNIQUE）至多只能有 **一个**；对输入行进行 **逐行变换** 的管道集合函数（LAG、LEAD、FILL_FORWARD、CSUM、MAVG、STATECOUNT、STATEDURATION、DIFF、DERIVATIVE）不受此约束，但多个集合函数共存仍需满足输出行数相等要求。
+存在管道函数的同时，如果 SELECT 子句中同时存在标量表达式时，从输入中 **选取特定子集** 的管道函数（FIRST、LAST、LAST_ROW、MAX、MIN、MODE、TOP、BOTTOM、SAMPLE、SAMPLE_M4、TAIL、UNIQUE）至多只能有 **一个**（例外：多个 `SAMPLE_M4` 调用共享同一组原始行，可以与这些行的标量表达式并列）；对输入行进行 **逐行变换** 的管道集合函数（LAG、LEAD、FILL_FORWARD、CSUM、MAVG、STATECOUNT、STATEDURATION、DIFF、DERIVATIVE）不受此约束，但多个集合函数共存仍需满足输出行数相等要求。
 
 > - 合法：`SELECT abs(voltage), MAX(voltage) FROM meters` — 仅一个子集选取型管道函数，行上下文明确
 > - 非法：`SELECT abs(voltage), MAX(voltage), MIN(current) FROM meters` — 两个子集选取型管道函数，各自锚定不同行，标量行上下文不明确
@@ -235,11 +239,13 @@ Query OK, 1 row(s) in set
 
 ```sql
 ATAN(expr)
+ATAN(y, x)
+ATAN2(y, x)
 ```
 
 **函数分类**：标量函数。
 
-**功能说明**：获得指定字段的反正切结果。
+**功能说明**：单参数形式返回 `expr` 的反正切值。双参数形式返回 `y/x` 的反正切值，根据 `y` 和 `x` 的符号确定象限。结果以弧度表示；任一参数为 NULL 时返回 NULL。`x` 为 0 且 `y` 不为 0 时返回正或负 π/2，两个参数均为 0 时返回 0。
 
 **返回结果类型**：`DOUBLE`。
 
@@ -271,14 +277,11 @@ BIT_COUNT(expr)
 
 **功能说明**：返回 `expr` 二进制表示中值为 1 的位数（population count）。数值、时间与文本参数按 64 位整数计数，二进制参数按字节序列计数。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
-**返回结果类型**：`BIGINT`。数值、时间与文本参数的取值范围为 0～64；`VARBINARY`、`BLOB`、`MEDIUMBLOB` 参数的上限为 8 × 字节长度，可以超过 64。
+**返回结果类型**：`BIGINT`。数值、时间与文本参数的取值范围为 0～64；`VARBINARY`、`BLOB`、`MEDIUMBLOB` 参数的上限为 8 × 字节长度。
 
-**适用数据类型**
-
-- `expr`：TINYINT、SMALLINT、INT、BIGINT 及其无符号类型、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB、TIMESTAMP。
-- 不支持 JSON、GEOMETRY。
+**适用数据类型**：TINYINT、SMALLINT、INT、BIGINT 及其无符号类型、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、VARBINARY、BLOB、MEDIUMBLOB、TIMESTAMP。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
@@ -287,77 +290,59 @@ BIT_COUNT(expr)
 **使用说明**
 
 - 若 `expr` 为 NULL，返回 NULL。
-- 有符号整数按 64 位补码计数，例如 `BIT_COUNT(-1)` 返回 64，`BIT_COUNT(-2)` 返回 63。
+- 有符号整数按 64 位补码计数。
 - 无符号整数按 64 位零扩展计数。
 - BOOL 的 TRUE 视为 1，FALSE 视为 0。
-- FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0），再按 64 位补码计数；NaN、正负无穷以及四舍五入后超出 BIGINT 范围的值返回 NULL。例如 `BIT_COUNT(2.9)` 返回 2（2.9 舍入为 3，3 有 2 个置位），`BIT_COUNT(-2.9)` 返回 63（舍入为 -3）。
+- FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0），再按 64 位补码计数；NaN、正负无穷以及四舍五入后超出 BIGINT 范围的值返回 NULL。
 - VARCHAR、NCHAR 按十进制整数前缀解析：跳过前导空白，识别可选正负号，遇到非数字字符即结束；无法解析时返回 0，整数部分溢出时饱和到 BIGINT 边界，不产生告警。
-- VARBINARY、BLOB、MEDIUMBLOB 按原始字节逐位计数，不做数值解析和字符集转换；空串返回 0，结果可能超过 64。
-- TIMESTAMP 按连接时区格式化为 `YYYYMMDDHHMMSS` 十进制数值（MySQL 的 `+0` 数值上下文），小数秒四舍五入到秒，`.5` 及以上进位；再对该数值按 64 位补码计数。同一时间戳文本在不同时区会话下结果相同；同一 epoch 数值在不同时区会话下结果可能不同。
+- VARBINARY、BLOB、MEDIUMBLOB 按原始字节逐位计数，不做数值解析和字符集转换；空串返回 0。
+- TIMESTAMP 按连接时区格式化为 `YYYYMMDDHHMMSS` 十进制数值，小数秒四舍五入到秒；再对该数值按 64 位补码计数。
 
-**与 MySQL 8.0 的兼容性差异**
+### BIN
 
-- 返回类型：MySQL 文档描述为无符号 64 位整数，TDengine 返回 `BIGINT`，数值语义一致。
-- 浮点与定点参数：两端都四舍五入到最近的整数（半值远离 0），结果一致。
-- TIMESTAMP：两端都使用 `+0` 的 `YYYYMMDDHHMMSS` 数值上下文；MySQL `DATETIME` 支持公元 1000～9999 年，TDengine 的 `TIMESTAMP` 范围由引擎定义，超出范围的文本在 `CAST` 阶段报错。
-- 浮点特殊值与越界值：NaN、正负无穷以及四舍五入后超出 64 位整数范围的值在 TDengine 返回 NULL，MySQL 的结果随版本和转换规则变化。
-- 文本参数：TDengine 不产生逐行告警，整数部分溢出时饱和到有符号 64 位边界；MySQL 按无符号 64 位及其告警规则处理。
-- 二进制参数：两端都对二进制值逐位计数，结果都可能超过 64；TDengine 不支持 `b'...'` 位字面量，需要先 `CAST(... AS VARBINARY)`。
-- 其他类型：TDengine 在翻译期拒绝 JSON、GEOMETRY 参数。
+```sql
+BIN(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `expr` 按 64 位整数解释后的二进制字符串表示，等价于 MySQL 的 `CONV(expr,10,2)`。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`，最长 64 字符，无前导零。
+
+**适用数据类型**：TINYINT、SMALLINT、INT、BIGINT 及其无符号类型、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、TIMESTAMP。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若 `expr` 为 NULL，返回 NULL。
+- 有符号整数按 64 位补码输出，因此负数结果固定为 64 字符；无符号整数按 64 位零扩展，正数输出省略前导零。
+- BOOL 的 TRUE 视为 1，FALSE 视为 0。
+- FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0）；NaN、正负无穷以及超出 BIGINT 范围的值返回 NULL。
+- VARCHAR、NCHAR 按十进制整数前缀解析：跳过前导空白，识别可选正负号，遇到非数字字符即结束；无法解析时返回 0；整数部分溢出时饱和到 BIGINT 边界，不产生告警。
+- TIMESTAMP 按连接时区格式化为 `YYYYMMDDHHMMSS` 后再输出。
+- 不支持 `VARBINARY`、`BLOB`、`MEDIUMBLOB`、`JSON`、`GEOMETRY`。
 
 **示例**
 
 ```sql
-taos> select bit_count(29);
- bit_count(29) |
-================
-             4 |
-
-taos> select bit_count(0), bit_count(-1), bit_count(-2);
- bit_count(0) | bit_count(-1) | bit_count(-2) |
-==============================================
-            0 |            64 |            63 |
-
-taos> select bit_count(2.9), bit_count(2.5), bit_count(-2.9);
- bit_count(2.9) | bit_count(2.5) | bit_count(-2.9) |
-===================================================
-              2 |              2 |               63 |
-
-taos> select bit_count(cast(2.9 as decimal(5,1)));
- bit_count(cast(2.9 as decimal(5,1))) |
-=======================================
-                                     2 |
-
-taos> select bit_count(cast('ABCD' as varbinary));
- bit_count(cast('ABCD' as varbinary)) |
-=======================================
-                                     9 |
-
-taos> select bit_count(cast('2026-11-23 15:45:22' as timestamp));
- bit_count(cast('2026-11-23 15:45:22' as timestamp)) |
-======================================================
-                                                   20 |
-
-taos> select bit_count(cast(2.9 as double)), bit_count('12abc'), bit_count('abc');
- bit_count(cast(2.9 as double)) | bit_count('12abc') | bit_count('abc') |
-=========================================================================
-                              2 |                  2 |                0 |
-
-taos> select bit_count(null);
- bit_count(null) |
-==================
- NULL            |
-
-taos> select bit_count(1e308);
- bit_count(1e308) |
-===================
- NULL             |
+SELECT BIN(12);                                  -- '1100'
+SELECT BIN(0);                                   -- '0'
+SELECT BIN(-1);                                  -- 64 个 '1'
+SELECT BIN('12abc');                             -- '1100'
+SELECT BIN(CAST(18446744073709551615 AS BIGINT UNSIGNED)); -- 64 个 '1'
 ```
 
 ### CEIL
 
 ```sql
 CEIL(expr)
+CEILING(expr)
 ```
 
 **函数分类**：标量函数。
@@ -372,7 +357,7 @@ CEIL(expr)
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
-**使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
+**使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。`CEILING` 是 `CEIL` 的同义词，对包括 `NULL`、负数、精确值数值类型在内的所有输入，返回值和类型与 `CEIL` 完全一致。
 
 **示例**
 
@@ -546,6 +531,64 @@ taos> SELECT EXP(2);
 Query OK, 1 row(s) in set
 ```
 
+### FORMAT
+
+```sql
+FORMAT(X, D [, locale])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：将数值 `X` 四舍五入到 `D` 位小数，并按千分位分组格式化为字符串，形如 `#,###,###.##`。语义参照 [MySQL FORMAT](https://mysql.net.cn/doc/refman/8.0/en/string-functions.html#function_format)。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`。
+
+**适用数据类型**：`X` 为数值类型（整数、浮点）或 `DECIMAL`；`D` 为数值类型；`locale` 为字符串常量。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `X` 或 `D` 为 NULL 时返回 NULL。
+- `D` 为负数时按 0 处理，结果不含小数点及小数部分；`D` 为非整数时先四舍五入取整；`D` 大于 30 时按 30 处理。
+- `locale` 省略或为 NULL 时使用默认 `en_US`。
+- 目前支持的 `locale` 为 `en_US`（千分位符 `,`、小数点符 `.`）和 `de_DE`（千分位符 `.`、小数点符 `,`），两者均按每 3 位分组。
+- 指定不支持的 `locale` 时报错。
+- 负数的负号位于结果最前，千分位分组只作用于其绝对值部分。
+- `DECIMAL` 类型按精确十进制舍入，不经过浮点转换。
+
+**示例**
+
+```sql
+taos> SELECT FORMAT(12332.123456, 4);
+ format(12332.123456,4) |
+==========================
+            12,332.1235 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 0);
+ format(12332.2,0) |
+====================
+            12,332 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 2, 'de_DE');
+ format(12332.2,2,'de_DE') |
+============================
+                   12.332,20 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(NULL, 2);
+ format(null,2) |
+=================
+ NULL           |
+Query OK, 1 row(s) in set
+```
+
 ### FLOOR
 
 ```sql
@@ -680,6 +723,34 @@ LOG(expr1[, expr2])
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
 
+### LOG2
+
+```sql
+LOG2(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回数值表达式以 2 为底的对数。输入为 2 的整数次幂时返回精确的整数指数，与 MySQL 一致；例如，`LOG2(1024)` 返回 10，`LOG2(536870912)` 返回 29。结果可能与 `LOG(expr, 2)` 存在末位精度差异。输入为 NULL、零或负数时返回 NULL。
+
+**返回结果类型**：`DOUBLE`。
+
+**适用数据类型**：数值类型和 NULL。
+
+**适用于**：表和超级表。
+
+### LOG10
+
+```sql
+LOG10(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回数值表达式以 10 为底的对数，等价于 `LOG(expr, 10)`。输入为 NULL 或不大于零时返回 NULL。
+
+**返回结果类型**：`DOUBLE`。
+
 ### MOD
 
 ```sql
@@ -692,7 +763,7 @@ MOD(expr1, expr2)
 
 **版本**：`v3.3.3.0`
 
-**返回结果类型**：`DOUBLE`。
+**返回结果类型**：参数包含 `DECIMAL` 且另一参数为整数或 `DECIMAL` 时返回 `DECIMAL`，精度和标度遵循取余运算符的规则；与浮点数混合时返回 `DOUBLE`。`DECIMAL` 与 `NULL` 混合时返回 `NULL` 类型；其他情况返回 `DOUBLE`。
 
 **适用数据类型**：数值类型。
 
@@ -719,6 +790,181 @@ taos> SELECT MOD(1, 0);
          mod(1,0)          |
 ============================
  NULL                      |
+Query OK, 1 row(s) in set
+```
+
+### OCT
+
+```sql
+OCT(N)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `N` 的八进制字符串表示，等价于 MySQL 的 `CONV(N,10,8)`。`N` 按无符号 64 位整数处理。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`，最长 22 个字符。
+
+**适用数据类型**
+
+- `N`：TINYINT、SMALLINT、INT、BIGINT 及其无符号类型、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、TIMESTAMP。
+- 不支持 VARBINARY、BLOB、MEDIUMBLOB、JSON、GEOMETRY。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若 `N` 为 NULL，返回 NULL。
+- 结果不含前导零，`OCT(0)` 返回 `0`。
+- 有符号负数按 64 位补码回绕，结果不含负号。`CONV(N,10,8)` 的 `from_base` 为正，因此 `N` 按无符号处理。例如 `OCT(-1)` 返回 `1777777777777777777777`，`OCT(-2)` 返回 `1777777777777777777776`。
+- 无符号整数按 64 位零扩展。`OCT(18446744073709551615)` 返回 `1777777777777777777777`，即长度上界 22。
+- BOOL 的 TRUE 返回 `1`，FALSE 返回 `0`。
+- FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0），再按 64 位补码取八进制；NaN、正负无穷以及四舍五入后超出 BIGINT 范围的值返回 NULL。例如 `OCT(16.5)` 返回 `21`（16.5 舍入为 17），`OCT(-2.5)` 返回 `1777777777777777777775`（舍入为 -3）。
+- VARCHAR、NCHAR 按十进制整数前缀解析：跳过前导空白，识别可选正负号，遇到非数字字符即结束；无法解析时返回 0，整数部分溢出时饱和到 BIGINT 边界，不产生告警。例如 `OCT('20')` 返回 `24`。
+- TIMESTAMP 按连接时区格式化为 `YYYYMMDDHHMMSS` 十进制数值，小数秒四舍五入到秒，再取八进制。同一时间文本在各自会话时区下解析时，`OCT` 结果一致（该数值只由本地日期时间分量构成）；反之，同一时刻（相同 tick 值）在不同时区会话下会渲染出不同的数字。无法换算为公元 0～9999 年内本地日期时间的值返回 NULL。
+- 取整、补码与文本解析规则与 [BIT_COUNT](#bit_count) 完全一致。
+
+**与 MySQL 8.0 的兼容性差异**
+
+- 返回类型：MySQL 返回当前字符集下的字符串，TDengine 返回 `VARCHAR`。内容恒为 ASCII 八进制数字，无字符集歧义。
+- 二进制参数：MySQL 会把 `VARBINARY`、`BLOB` 按字符串到数值的规则解析后取八进制，TDengine 在翻译期直接拒绝。需要该行为时，`BLOB`、`MEDIUMBLOB` 可先显式 `CAST(... AS VARCHAR)`；`VARBINARY` 列和绑定参数不能作为 `CAST` 的输入，二进制和十六进制字面量除外。
+- 浮点特殊值与越界值：NaN、正负无穷以及四舍五入后超出 64 位整数范围的值在 TDengine 返回 NULL，MySQL 的结果随版本和转换规则变化。
+- 文本参数：TDengine 不产生逐行告警，整数部分溢出时饱和到有符号 64 位边界；MySQL 按无符号 64 位及其告警规则处理。
+- TIMESTAMP：两端都使用 `+0` 的 `YYYYMMDDHHMMSS` 数值上下文；MySQL `DATETIME` 支持公元 1000～9999 年，TDengine 的 `TIMESTAMP` 范围由引擎定义。无法解析的时间文本作字面量时在 `CAST` 阶段报错，作列值在运行期转换失败时按 0（epoch）处理而不报错，此时 `OCT` 返回该 0 值对应的八进制结果。
+- 结果长度上限：MySQL 规定字符串函数结果超过 `max_allowed_packet` 时返回 NULL，TDengine 无该变量，且 `OCT` 的结果上界恒为 22 字节，不会触发该路径。
+- 其他类型：TDengine 在翻译期拒绝 JSON、GEOMETRY 参数。
+
+**示例**
+
+```sql
+taos> SELECT OCT(12);
+ oct(12) |
+==========
+ 14      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(0), OCT(8), OCT(20), OCT(1024);
+ oct(0) | oct(8) | oct(20) | oct(1024) |
+========================================
+ 0      | 10     | 24      | 2000      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(-1), OCT(-2);
+ oct(-1)                | oct(-2)                |
+==================================================
+ 1777777777777777777777 | 1777777777777777777776 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(16.5), OCT(16.4), OCT(2.5), OCT(-2.5);
+ oct(16.5) | oct(16.4) | oct(2.5) | oct(-2.5)              |
+============================================================
+ 21        | 20        | 3        | 1777777777777777777775 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT('20'), OCT('12abc'), OCT('abc');
+ oct('20') | oct('12abc') | oct('abc') |
+========================================
+ 24        | 14           | 0          |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(CAST('2026-11-23 15:45:22' AS TIMESTAMP));
+ oct(cast('2026-11-23 15:45:22' as timestamp)) |
+================================================
+ 446655103061132                               |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(NULL), OCT(1e308);
+ oct(null) | oct(1e308) |
+=========================
+ NULL      | NULL       |
+Query OK, 1 row(s) in set
+```
+
+### CONV
+
+```sql
+CONV(N, from_base, to_base)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：将 `N` 从 `from_base` 进制转换为 `to_base` 进制并返回字符串结果。`N` 按 64 位精度解释，兼容 MySQL 8.0 `CONV()`。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`，最长 65 个字符（含符号时最多 64 位二进制数字加一个负号；不计 NUL 终止符）。
+
+**适用数据类型**
+
+- `N`：TINYINT、SMALLINT、INT、BIGINT 及其无符号类型、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、TIMESTAMP。
+- `from_base`、`to_base`：数值类型、BOOL、VARCHAR、NCHAR、DECIMAL。
+- 不支持 VARBINARY、BLOB、MEDIUMBLOB、JSON、GEOMETRY。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 任一参数（`N`、`from_base`、`to_base`）为 NULL 时返回 NULL。
+- 合法进制范围为 `[-36, -2]` 与 `[2, 36]`；`from_base` 或 `to_base` 超出范围时返回 NULL。
+- 非整数进制参数在合法性校验前向 0 截断。例如 `16.9` 截断为 `16`，`-2.9` 截断为 `-2`。
+- `from_base < 0` 时 `N` 按有符号数解释；`from_base > 0` 时 `N` 按无符号数解释（有符号负数按 64 位补码回绕）。
+- `to_base < 0` 时结果按有符号 64 位解释，负值输出 `-`（包括安全处理 `INT64_MIN`，例如 `CONV(-17,10,-18)` 返回 `-H`）；`to_base > 0` 时按无符号数格式化（例如 `CONV(-17,10,16)` 返回 `FFFFFFFFFFFFFFEF`）。
+- VARCHAR、NCHAR 类型的 `N` 按如下规则解析：跳过前导空白，识别可选 `+`/`-`，仅接受 `[0-9a-zA-Z]` 中数值小于 `abs(from_base)` 的字符，遇到首个非法字符即截断；若没有有效数字，值为 0。例如 `CONV('11Z1',16,10)` 返回 `17`，`CONV('Z11',16,10)` 返回 `0`。
+- FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0），再按 64 位补码转换；NaN、正负无穷以及四舍五入后超出 BIGINT 范围的值返回 NULL。
+- TIMESTAMP 按连接时区格式化为 `YYYYMMDDHHMMSS` 十进制数值，小数秒四舍五入到秒，再执行进制转换；无法换算为公元 0～9999 年内本地日期时间的值返回 NULL。
+- 运算按模 2^64 回绕；输出字符集为大写 `0-9A-Z`，结果不含前导零（`0` 除外）。
+- 取整、补码与 TIMESTAMP 转换规则与 [BIT_COUNT](#bit_count) 一致。
+
+**与 MySQL 8.0 的兼容性差异**
+
+- 返回类型：MySQL 返回当前字符集下的字符串，TDengine 返回 `VARCHAR`。内容恒为 ASCII 字符（`0-9A-Z` 及可选的 `-`），无字符集歧义。
+- 64 位精度：两端均按 64 位处理并按模 2^64 回绕，与 MySQL 8.0 语义一致。
+- 字符串参数：两端均在遇到首个对 `from_base` 无效的字符时截断解析，无有效数字时按 0 处理，与 MySQL 8.0 一致。TDengine 不产生逐行告警。
+- NULL 行为：两端在任一参数为 NULL 或进制非法时均返回 NULL。
+- 二进制参数：MySQL 会把 `VARBINARY`、`BLOB` 按字符串到数值的规则解析后转换，TDengine 在翻译期直接拒绝。需要该行为时，`BLOB`、`MEDIUMBLOB` 可先显式 `CAST(... AS VARCHAR)`；`VARBINARY` 列和绑定参数不能作为 `CAST` 的输入，二进制和十六进制字面量除外。
+- 浮点特殊值与越界值：NaN、正负无穷以及四舍五入后超出 64 位整数范围的值在 TDengine 返回 NULL，MySQL 的结果随版本和转换规则变化。
+- 数值型 `N`（含 FLOAT、DOUBLE、DECIMAL、TIMESTAMP）：MySQL 8.0 先将 `N` 转为字符串再按 `from_base` 解析文本（例如 `CONV(10.5,10,16)` 返回 `A`，TIMESTAMP 字符串在日期分隔符处截断）；TDengine 复用 `OCT/BIT_COUNT` 的数值归一化规则（半值远离 0 四舍五入、TIMESTAMP 转为 `YYYYMMDDHHMMSS` 数字上下文），因此 `CONV(10.5,10,16)` 返回 `B`。该差异为有意设计。MySQL `DATETIME` 支持公元 1000～9999 年，TDengine 的 `TIMESTAMP` 范围由引擎定义。
+- 字符串进制参数：TDengine 使用 `taosStr2Double`（strtod 风格，支持小数与指数形式）解析后向 0 截断；MySQL 使用 `val_int()` 的整数前缀解析，极端格式（如 `'1e2'`）结果可能不同。
+- 结果长度上限：MySQL 规定字符串函数结果超过 `max_allowed_packet` 时返回 NULL，TDengine 无该变量，且 `CONV` 的结果上界恒为 65 字节，不会触发该路径。
+- 其他类型：TDengine 在翻译期拒绝 JSON、GEOMETRY 参数。
+
+**示例**
+
+```sql
+taos> SELECT CONV('a',16,2);
+ conv('a',16,2) |
+================
+ 1010           |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('6E',18,8);
+ conv('6E',18,8) |
+=================
+ 172            |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV(-17,10,-18);
+ conv(-17,10,-18) |
+==================
+ -H               |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('11Z1',16,10);
+ conv('11Z1',16,10) |
+====================
+ 17                 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('10',37,10);
+ conv('10',37,10) |
+==================
+ NULL             |
 Query OK, 1 row(s) in set
 ```
 
@@ -761,11 +1007,14 @@ Query OK, 1 row(s) in set
 
 ```sql
 POW(expr1, expr2)
+POWER(expr1, expr2)
 ```
 
 **函数分类**：标量函数。
 
 **功能说明**：获得 expr1 的指数为 expr2 的幂。
+
+**同义词**：`POWER` 是 `POW` 的同义词，二者语义与返回结果完全一致。
 
 **返回结果类型**：`DOUBLE`。
 
@@ -878,7 +1127,7 @@ ROUND(expr[, digits])
 
 **功能说明**：获得指定字段的四舍五入的结果。
 
-**返回结果类型**：与指定字段的原始数据类型一致。
+**返回结果类型**：`DECIMAL64`/`DECIMAL` 输入返回 DECIMAL，整数类型返回 BIGINT，`FLOAT`/`DOUBLE` 输入返回 DOUBLE。DECIMAL 输入的精度与标度根据下述 `digits` 规则调整。
 
 **适用数据类型**
 
@@ -896,7 +1145,9 @@ ROUND(expr[, digits])
 - 若输入值是 INTEGER 类型，无论 `digits` 值为多少，都只会返回 INTEGER 类型，不会保留小数。
 - `digits` 大于零表示对小数位进行操作，四舍五入到 `digits` 位小数。若小数位数小于 `digits` 位，不进行四舍五入操作，直接返回。
 - `digits` 小于零表示丢掉小数位，并将数字四舍五入到小数点左侧 `digits` 位。若小数点左侧的位数小于 `digits`位，返回 0。
-- 由于暂未支持 DECIMAL 类型，所以该函数会用 DOUBLE 和 FLOAT 来表示包含小数的结果，但是 DOUBLE 和 FLOAT 是有精度上限的，当位数太多时使用该函数可能没有意义。
+- 支持 `DECIMAL64` 和 `DECIMAL` 类型。精确值采用四舍五入远离零的方式（例如 2.5 变为 3，-2.5 变为 -3），`FLOAT` 和 `DOUBLE` 输入仍遵循 C 库 `round()` 的行为。
+- 对于 DECIMAL 输入，设输入精度为 `p`、标度为 `s`，当 `digits` 为常量且需要保留的小数位更少时，结果标度调整为 `digits`（`digits` 为负时为 0），精度为：`digits` 非负时 `(p-s)+1+digits`，`digits` 为负时 `(p-s)+|digits|`。DECIMAL64 结果精度超过 18 时提升为 DECIMAL128。`digits` 非常量时复制输入的类型属性。舍入结果超出结果精度时返回 NULL。
+- `|digits|` 大于 30 时截断为 30。
 - 只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
 - `digits` 从 `v3.3.3.0` 开始支持。
 
@@ -1025,6 +1276,24 @@ TAN(expr)
 **适用于**：表和超级表。
 
 **使用说明**：只能与普通列，选择（Selection）、投影（Projection）函数一起使用，不能与聚合（Aggregation）函数一起使用。
+
+### COT
+
+```sql
+COT(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `expr` 的余切值，输入以弧度表示。输入为 `NULL` 时返回 `NULL`；输入为零时，查询返回超出范围错误。
+
+**返回结果类型**：`DOUBLE`。
+
+**适用数据类型**：数值类型，包括 `DECIMAL`。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
 
 ### TRUNCATE
 
@@ -1390,6 +1659,38 @@ taos> SELECT CONCAT_WS('-', '2026', '04', '22');
 Query OK, 1 row(s) in set
 ```
 
+### EXPORT_SET
+
+```sql
+EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：把 `bits` 的每一位展开为可读字符串。第 i 位（从 0 开始，0 为最低位）为 1 时输出 `on`，为 0 时输出 `off`，相邻输出项之间用 `separator` 连接。结果字符串从左到右依次对应从低位到高位，仅检查低 `number_of_bits` 位，最多 64 位。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`on`、`off`、`separator` 中存在 NCHAR 类型时为 `NCHAR`，否则为 `VARCHAR`。
+
+**适用数据类型**：
+
+- `bits`：整数类型（含有无符号类型）、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、NULL。
+- `on`、`off`：VARCHAR、NCHAR、NULL，可为空串。
+- `separator`：VARCHAR、NCHAR、NULL，可为空串或多字符，默认值为逗号 `,`。
+- `number_of_bits`：整数类型（含有无符号类型）、BOOL、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR、NULL，默认值为 64。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**：
+
+- `bits` 先转换为 64 位整数再按无符号位型解释，负数按 64 位补码处理，例如 `-1` 的低 64 位全为 1。字符串按十进制整数前缀解析，`'5'`、`'5.9'`、`'5abc'` 均得 5，无法解析时得 0；FLOAT、DOUBLE、DECIMAL 先四舍五入到最近的整数（恰好为半值时远离 0）。
+- `number_of_bits` 先转换为 64 位整数，再按无符号 64 位整数解释并裁剪到 64，0 返回空串，1 到 64 按该位数展开，大于 64、负整数（如 `-1`、`-4.9`）均按 64 处理。`number_of_bits` 可以是列或表达式，逐行生效。
+- `on`、`off`、`separator` 可以是空字符串；`on`、`off` 为空串时只输出分隔符，`separator` 为空串时各项直接拼接。
+- 任一参数为 NULL 时结果为 NULL。
+
 ### FIND_IN_SET
 
 ```sql
@@ -1728,6 +2029,226 @@ taos> SELECT REGEXP_IN_SET('XYZ', '[0-9]+,[a-z]+,[A-Z]+');
 Query OK, 1 row(s) in set
 ```
 
+### REGEXP_LIKE
+
+```sql
+REGEXP_LIKE(expr, pattern [, match_type])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：判断 `expr` 中是否存在匹配 `pattern` 的子串，存在返回 `TRUE`，否则返回 `FALSE`。等价于运算符 `expr RLIKE pattern`。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`BOOL`。
+
+**适用数据类型**：`expr`、`pattern`、`match_type`：VARCHAR、NCHAR。最小参数个数为 2，最大为 3。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `pattern` 不要求匹配整个字符串，需要整串匹配时自行加 `^` 与 `$`。
+- `pattern` 可以是常量，也可以是列或表达式；为列时逐行编译，某行取值不是合法正则时报 `TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR`。
+- `match_type` 必须是常量，取值见 [match_type](#match_type)。`match_type` 为空串等价于不传。
+- 任一参数为 `NULL`（包括 `match_type` 为 `NULL`）时返回 `NULL`。
+- 空模式 `''` 沿用 `MATCH` 的行为，即不匹配，返回 `FALSE`。
+- 默认区分大小写，与 `MATCH` 一致。需要不区分大小写时传 `'i'`。
+
+**示例**
+
+```sql
+taos> SELECT 'abc123' RLIKE '[0-9]+';
+ 'abc123' rlike '[0-9]+' |
+==========================
+ true                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_LIKE('Hello', 'hello');
+ regexp_like('Hello', 'hello') |
+================================
+ false                         |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_LIKE('Hello', 'hello', 'i');
+ regexp_like('Hello', 'hello', 'i') |
+=====================================
+ true                                |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_SUBSTR
+
+```sql
+REGEXP_SUBSTR(expr, pattern [, pos [, occurrence [, match_type]]])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：从 `expr` 的第 `pos` 个字符开始搜索，返回第 `occurrence` 次匹配 `pattern` 的子串。没有对应匹配时返回 `NULL`。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：与 `expr` 相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`expr`、`pattern`、`match_type`：VARCHAR、NCHAR；`pos`、`occurrence`：整数类型。最小参数个数为 2，最大为 5。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `pos` 从 `1` 开始，默认 `1`，按字符计数而不是字节。可搜索范围是 `1` 到“字符数 + 1”：`pos` 等于字符数 + 1 时只能产生末尾的零宽匹配，大于字符数 + 1 时返回 `NULL`。
+- `occurrence` 默认 `1`，必须大于等于 `1`。
+- `pattern` 与 `match_type` 必须是常量（字面量或预处理占位符），`pos` 与 `occurrence` 可以是列或表达式。
+- 零宽匹配返回空串而不是 `NULL`。
+- 任一参数为 `NULL` 时返回 `NULL`，包括可选参数被显式传入 `NULL`；省略可选参数则使用默认值。
+- `pos`、`occurrence` 只接受整数类型，传浮点、`DECIMAL` 或字符串报 `Invalid function para type`。越界报参数值错误。
+- 空模式 `''` 按零宽匹配处理，返回空串。
+- 位置按字符计数，`.`、`[^...]` 匹配完整的字符，不会截断多字节字符。
+
+**示例**
+
+```sql
+taos> SELECT REGEXP_SUBSTR('abc123def456', '[0-9]+');
+ regexp_substr('abc123def456', '[0-9]+') |
+==========================================
+ 123                                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_SUBSTR('abc123def456', '[0-9]+', 1, 2);
+ regexp_substr('abc123def456', '[0-9]+', 1, 2) |
+===============================================
+ 456                                           |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_SUBSTR('abc', '[0-9]+');
+ regexp_substr('abc', '[0-9]+') |
+=================================
+ NULL                           |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_INSTR
+
+```sql
+REGEXP_INSTR(expr, pattern [, pos [, occurrence [, return_option [, match_type]]]])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `expr` 中第 `occurrence` 次匹配 `pattern` 的字符位置，没有匹配时返回 `0`。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：`expr`、`pattern`、`match_type`：VARCHAR、NCHAR；`pos`、`occurrence`、`return_option`：整数类型。最小参数个数为 2，最大为 6。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 返回的位置相对于整个 `expr`，从 `1` 开始，按字符计数而不是字节，与 `pos` 无关。
+- `return_option` 为 `0`（默认）返回匹配的起始位置，为 `1` 返回匹配结束后的下一个位置；其他值报参数值错误。
+- `pos`、`occurrence`、`return_option`、`NULL` 与常量性的规则同 [REGEXP_SUBSTR](#regexp_substr)。
+- `pos` 等于字符数 + 1 时允许（与 PostgreSQL 一致），只能产生末尾的零宽匹配；大于字符数 + 1 时返回 `0`。MySQL 在此处报错，迁移时需注意。
+- 零宽匹配时 `return_option` 为 `0` 与 `1` 返回相同的位置。
+
+**示例**
+
+```sql
+taos> SELECT REGEXP_INSTR('abc123def456', '[0-9]+');
+ regexp_instr('abc123def456', '[0-9]+') |
+=========================================
+ 4                                      |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_INSTR('abc123def456', '[0-9]+', 1, 2, 1);
+ regexp_instr('abc123def456', '[0-9]+', 1, 2, 1) |
+==================================================
+ 13                                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_INSTR('你好 abc', 'abc');
+ regexp_instr('你好 abc', 'abc') |
+==================================
+ 4                               |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_REPLACE
+
+```sql
+REGEXP_REPLACE(expr, pattern, repl [, pos [, occurrence [, match_type]]])
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：把 `expr` 中匹配 `pattern` 的子串替换为 `repl`，返回替换后的字符串。没有匹配时原样返回 `expr`。
+
+**版本**：`v3.4.5.0`（同时支持 Hive 的三参数写法）
+
+**返回结果类型**：`expr`、`repl` 都是 VARCHAR 时为 VARCHAR，其中任一为 NCHAR 时为 NCHAR。
+
+**适用数据类型**：`expr`、`pattern`、`repl`、`match_type`：VARCHAR、NCHAR；`pos`、`occurrence`：整数类型。最小参数个数为 3，最大为 6。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 三参数形式 `REGEXP_REPLACE(str, pattern, repl)` 替换全部匹配，与 Hive 的 `regexp_replace` 写法与语义一致。
+- `occurrence` 默认 `0`，表示替换从 `pos` 起的全部匹配；大于 `0` 时只替换第几次匹配。`pos` 之前的内容原样保留。
+- `repl` 可以是列或表达式，可以是空串。`$0` 表示整个匹配，`$1`–`$9` 表示对应的捕获组；`\` 把紧随其后的一个字符按字面量处理，要输出字面量 `$` 写成 `\$`，要输出字面量 `\` 写成 `\\`（SQL 字符串里还要再按转义规则书写）。
+- `$` 后紧跟的不是数字（包括 `$` 位于末尾）时按字面量输出；`$` 后只取一位数字，`$10` 表示 `$1` 后面跟字面量 `0`；`repl` 末尾孤立的 `\` 按字面量输出；捕获组存在但本次未参与匹配时按空串替换。引用不存在的捕获组报参数值错误。
+- 替换后长度可能超过 `expr` 的声明长度，结果列宽度按结果类型的最大列长度预留；实际结果超过最大列长度时报 `Query buffer limit has reached`（`0x8000070B`），不截断。
+- 模式可以零宽匹配，`REGEXP_REPLACE('abc', 'x*', '-')` 返回 `-a-b-c-`。
+- 空模式 `''` 按零宽匹配处理。`REGEXP_REPLACE('abc', '', '-')` 返回 `-a-b-c-`，与 PostgreSQL 只替换首处不同。
+
+**示例**
+
+```sql
+taos> SELECT REGEXP_REPLACE('abc123def456', '[0-9]+', '#');
+ regexp_replace('abc123def456', '[0-9]+', '#') |
+================================================
+ abc#def#                                       |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_REPLACE('2026-12-18', '([0-9]+)-([0-9]+)-([0-9]+)', '$3/$2/$1');
+ regexp_replace('2026-12-18', '([0-9]+)-([0-9]+)-([0-9]+)', '$3/$2/$1') |
+=========================================================================
+ 18/12/2026                                                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_REPLACE('abc', 'x*', '-');
+ regexp_replace('abc', 'x*', '-') |
+===================================
+ -a-b-c-                          |
+Query OK, 1 row(s) in set
+```
+
+### match_type
+
+`REGEXP_LIKE`、`REGEXP_SUBSTR`、`REGEXP_INSTR`、`REGEXP_REPLACE` 的 `match_type` 参数是由下列字符组成的常量字符串，可以任意组合、重复。`c` 与 `i` 冲突时以最右侧的为准。只接受小写的 `c`、`i`、`m`、`n`、`u`，大写字母（如 `I`、`C`）与其他任何字符都报参数值错误。
+
+| 字符 | 含义 | 说明 |
+| --- | --- | --- |
+| `c` | 区分大小写 | 默认行为。 |
+| `i` | 不区分大小写 | 对 ASCII 字母以及所在字符集下的大小写字母生效。 |
+| `m` | 多行模式 | `^` 与 `$` 同时匹配每一行的行首与行尾，而不只是整个字符串的首尾。 |
+| `n` | `.` 可以匹配换行符 | 仅 Windows 生效，见下方平台说明。 |
+| `u` | 仅把 `\n` 视为行结束符 | 现有引擎本来就只识别 `\n`，此选项被接受但不改变结果。 |
+
+**平台说明**：Linux、macOS 使用 POSIX 扩展正则，默认 `.` 可以匹配换行符；指定 `m` 时 `.` 与取反字符集 `[^...]` 同时不再匹配换行符，且不能被 `n` 抵消，因此 `m` 与 `n` 同时指定时 `n` 不生效。Windows 使用 PCRE2，默认 `.` 不匹配换行符，`n` 使其匹配，`m` 只影响 `^`、`$`。需要跨平台一致的行为时，不要让 `.` 或 `[^...]` 跨越换行符，或保证 `expr` 不含换行符；不要使用 `[\s\S]`、`(.|\n)` 这类写法，POSIX 括号表达式中的 `\` 是普通字符。
+
 ### REPEAT
 
 ```sql
@@ -1856,8 +2377,8 @@ SUBSTRING/SUBSTR(expr FROM pos [FOR len])
 **适用数据类型**
 
 - `expr`：VARCHAR、NCHAR。
-- `pos`：整数类型。
-- `len`：整数类型。
+- `pos`：整数类型，非整数时截断取整。
+- `len`：整数类型，非整数时截断取整。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
@@ -2048,6 +2569,558 @@ taos> SELECT UPPER('tdengine');
 Query OK, 1 row(s) in set
 ```
 
+### SPACE
+
+```sql
+SPACE(N)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回由 `N` 个空格组成的字符串。
+
+**返回结果类型**：`VARCHAR`。
+
+**适用数据类型**：`N` 为整数类型，支持 TINYINT、SMALLINT、INT、BIGINT 及其无符号类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `N` 为 0 或负数时返回空串。
+- `N` 为 NULL 时返回 NULL。
+- 结果超过单列最大长度（65517 字节）时报错，不静默截断。
+- 如果已存在名为 `SPACE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LENGTH(SPACE(3));
+ length(space(3)) |
+===================
+                3 |
+Query OK, 1 row(s) in set
+```
+
+### REVERSE
+
+```sql
+REVERSE(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：按字符反转字符串，返回反转后的字符串。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR 类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回 NULL，空串返回空串。
+- 按字符（非字节）反转，多字节字符整体反转，不会产生乱码。
+- VARCHAR 的字符边界按连接字符集切分，与 `LEFT`、`RIGHT`、`LOCATE` 一致；输入含非法编码序列时报编码转换错误。
+- 如果已存在名为 `REVERSE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT REVERSE('abc');
+ reverse('abc') |
+=================
+ cba            |
+Query OK, 1 row(s) in set
+
+taos> SELECT REVERSE('太平洋');
+ reverse('太平洋') |
+====================
+ 洋平太             |
+Query OK, 1 row(s) in set
+```
+
+### QUOTE
+
+```sql
+QUOTE(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：用单引号包裹字符串，并转义特殊字符，使结果可直接用作 SQL 字符串字面量。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR 类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回不带引号的四个字符 `NULL`，这是 `QUOTE` 唯一不返回 NULL 值的 NULL 输入，与 MySQL 一致。
+- 空串返回两个单引号 `''`。
+- 转义规则：反斜杠 `\` 转为 `\\`，单引号 `'` 转为 `\'`，ASCII NUL（0x00）转为 `\0`，Control+Z（0x1A）转为 `\Z`；其他字符（含多字节字符）原样输出。
+- 转义按字符进行：VARCHAR 按连接字符集切分字符，多字节字符的 trail byte 即使与 `\`、`'` 的字节相同也不会被误转义。
+- VARCHAR 结果最坏为 `2 × 字节数 + 2` 字节，NCHAR 结果最坏为 `2 × 字符数 + 2` 个字符（NCHAR 每字符 4 字节、最多 16379 字符），超过单列最大长度时报错。
+- 如果已存在名为 `QUOTE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT QUOTE('it''s');
+ quote('it''s') |
+=================
+ 'it\'s'        |
+Query OK, 1 row(s) in set
+```
+
+### MID
+
+```sql
+MID(str, pos)
+MID(str, pos, len)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：`SUBSTRING(str, pos, len)` 的同义词，返回从位置 `pos` 开始、长度为 `len` 的子串。行为与 `SUBSTRING` 一致，`str` 同样可以是 BLOB 类型。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR、NCHAR 或 BLOB）。
+
+**适用数据类型**：`str` 为 VARCHAR、NCHAR 或 BLOB；`pos`、`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 行为与 `SUBSTRING` 一致：`pos` 从 1 开始，为负数时从末尾倒数；省略 `len` 时取到末尾。
+- 任一参数为 NULL 时返回 NULL。
+- 对 VARCHAR 与 NCHAR 输入，位置和长度按字符计，多字节字符不会被截断到半个字符。
+- 对 BLOB 输入，位置和长度按字节计，返回 BLOB 类型；BLOB 为 NULL 时返回 NULL，为空时返回空值。
+- BLOB 列上的 `MID` 表达式不能用于 `GROUP BY`，与 `SUBSTRING`、`SUBSTR` 相同。
+- 如果已存在名为 `MID` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT MID('Quadratically', 5, 6);
+ mid('Quadratically',5,6) |
+===========================
+ ratica                   |
+Query OK, 1 row(s) in set
+```
+
+### RPAD
+
+```sql
+RPAD(str, len, padstr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：用 `padstr` 在右侧填充 `str`，使结果长度为 `len` 个字符。
+
+**返回结果类型**：`str` 与 `padstr` 均为 VARCHAR 时返回 VARCHAR，否则返回 NCHAR（VARCHAR 一侧会转换为 NCHAR）。
+
+**适用数据类型**：`str`、`padstr` 为 VARCHAR 或 NCHAR；`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 超过 `len` 个字符时截断为 `len` 个字符，多字节字符不会截断到半个字符。
+- `len` 为 0 时返回空串；`len` 为负数时返回 NULL。
+- `padstr` 为空且需要填充时原样返回 `str`（与 MySQL 9.7 一致；MySQL 8.0.46 返回空串）；不需要填充（`str` 长度不小于 `len`）时只按 `len` 截断。
+- 任一参数为 NULL 时返回 NULL。
+- 结果超过单列最大长度时报错，不静默截断。
+- 如果已存在名为 `RPAD` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT RPAD('hi', 5, '?');
+ rpad('hi',5,'?') |
+===================
+ hi???            |
+Query OK, 1 row(s) in set
+```
+
+### LPAD
+
+```sql
+LPAD(str, len, padstr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：用 `padstr` 在左侧填充 `str`，使结果长度为 `len` 个字符。
+
+**返回结果类型**：`str` 与 `padstr` 均为 VARCHAR 时返回 VARCHAR，否则返回 NCHAR（VARCHAR 一侧会转换为 NCHAR）。
+
+**适用数据类型**：`str`、`padstr` 为 VARCHAR 或 NCHAR；`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 超过 `len` 个字符时截断为 `len` 个字符，多字节字符不会截断到半个字符。
+- `len` 为 0 时返回空串；`len` 为负数时返回 NULL。
+- `padstr` 为空且需要填充时原样返回 `str`（与 MySQL 9.7 一致；MySQL 8.0.46 返回空串）；不需要填充（`str` 长度不小于 `len`）时只按 `len` 截断。
+- 任一参数为 NULL 时返回 NULL。
+- 结果超过单列最大长度时报错，不静默截断。
+- 如果已存在名为 `LPAD` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LPAD('hi', 5, '?');
+ lpad('hi',5,'?') |
+===================
+ ???hi            |
+Query OK, 1 row(s) in set
+```
+
+### LOCATE
+
+```sql
+LOCATE(substr, str)
+LOCATE(substr, str, pos)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `substr` 在 `str` 中从 `pos` 开始首次出现的位置，位置从 1 开始；未找到返回 0。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：`substr`、`str` 为 VARCHAR 或 NCHAR；`pos` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 任一参数为 NULL 时返回 NULL。
+- `pos` 小于 1 时返回 0；`pos` 省略时等同于 1。
+- `substr` 为空串时：`1 ≤ pos ≤ 字符数 + 1` 返回 `pos`，`pos` 更大返回 0。
+- 位置按字符计，多字节字符按一个字符计算；比较区分大小写。
+- `substr` 与 `str` 类型不同时，`substr` 先转换为 `str` 的类型再比较，与 `POSITION` 一致；NCHAR 转 VARCHAR 时，若 `substr` 含连接字符集无法表示的字符，返回编码转换错误。
+- 不带 `pos` 的结果与 `POSITION(substr IN str)` 一致。
+- 如果已存在名为 `LOCATE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LOCATE('bar', 'foobarbar');
+ locate('bar','foobarbar') |
+============================
+                         4 |
+Query OK, 1 row(s) in set
+```
+
+### RIGHT
+
+```sql
+RIGHT(str, len)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `str` 最右侧 `len` 个字符。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR；`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `len` 为 0 或负数时返回空串。
+- `len` 大于字符数时返回整个字符串。
+- `str` 为 NULL 时返回 NULL。
+- 按字符计，多字节字符不会被截断到半个字符。
+- `RIGHT` 是 JOIN 关键字，作为函数名时必须写成 `RIGHT(str, len)` 形式，不能用作未转义的列名或表名。
+- 如果已存在名为 `RIGHT` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT RIGHT('foobarbar', 4);
+ right('foobarbar',4) |
+=======================
+ rbar                 |
+Query OK, 1 row(s) in set
+```
+
+### LEFT
+
+```sql
+LEFT(str, len)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `str` 最左侧 `len` 个字符。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR；`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `len` 为 0 或负数时返回空串。
+- `len` 大于字符数时返回整个字符串。
+- `str` 为 NULL 时返回 NULL。
+- 按字符计，多字节字符不会被截断到半个字符。
+- `LEFT` 是 JOIN 关键字，作为函数名时必须写成 `LEFT(str, len)` 形式，不能用作未转义的列名或表名。
+- 如果已存在名为 `LEFT` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LEFT('foobarbar', 5);
+ left('foobarbar',5) |
+======================
+ fooba               |
+Query OK, 1 row(s) in set
+```
+
+### UCASE
+
+```sql
+UCASE(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：`UPPER(str)` 的同义词，将字符串转换为全大写字母。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回 NULL。
+- 结果与 `UPPER(str)` 完全一致。
+- 如果已存在名为 `UCASE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT UCASE('Hello');
+ ucase('Hello') |
+=================
+ HELLO          |
+Query OK, 1 row(s) in set
+```
+
+### LCASE
+
+```sql
+LCASE(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：`LOWER(str)` 的同义词，将字符串转换为全小写字母。
+
+**返回结果类型**：与 `str` 的类型相同（VARCHAR 或 NCHAR）。
+
+**适用数据类型**：`str` 为 VARCHAR 或 NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回 NULL。
+- 结果与 `LOWER(str)` 完全一致。
+- 如果已存在名为 `LCASE` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT LCASE('Hello');
+ lcase('Hello') |
+=================
+ hello          |
+Query OK, 1 row(s) in set
+```
+
+### INSTR
+
+```sql
+INSTR(str, substr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `substr` 在 `str` 中首次出现的位置，位置从 1 开始；未找到返回 0。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：`str`、`substr` 为 VARCHAR 或 NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 任一参数为 NULL 时返回 NULL。
+- `substr` 为空串时返回 1。
+- 位置按字符计，多字节字符按一个字符计算；比较区分大小写。
+- `substr` 与 `str` 类型不同时，`substr` 先转换为 `str` 的类型再比较；NCHAR 转 VARCHAR 时，若 `substr` 含连接字符集无法表示的字符，返回编码转换错误。
+- 结果与 `POSITION(substr IN str)` 一致。
+- 如果已存在名为 `INSTR` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT INSTR('foobarbar', 'bar');
+ instr('foobarbar','bar') |
+===========================
+                        4 |
+Query OK, 1 row(s) in set
+```
+
+### INSERT
+
+```sql
+INSERT(str, pos, len, newstr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：将 `str` 从位置 `pos` 开始、长度为 `len` 的子串替换为 `newstr`。
+
+**返回结果类型**：`str` 与 `newstr` 均为 VARCHAR 时返回 VARCHAR，否则返回 NCHAR（VARCHAR 一侧转换为 NCHAR）。
+
+**适用数据类型**：`str`、`newstr` 为 VARCHAR 或 NCHAR；`pos`、`len` 为整数类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `pos` 从 1 开始；`pos` 小于 1 或大于字符串长度时原样返回 `str`。
+- `len` 超出剩余字符数时替换到字符串末尾；`len` 为 0 时直接在 `pos` 处插入 `newstr`。
+- 任一参数为 NULL 时返回 NULL。
+- 位置和长度按字符计，多字节字符不会被拆开。
+- 结果超过单列最大长度时报错。
+- `INSERT` 是关键字，作为函数名时必须写成 `INSERT(...)` 形式；`INSERT INTO` 语句不受影响。
+- 如果已存在名为 `INSERT` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT INSERT('Quadratic', 3, 4, 'What');
+ insert('Quadratic',3,4,'What') |
+=================================
+ QuWhattic                      |
+Query OK, 1 row(s) in set
+```
+
+### FIELD
+
+```sql
+FIELD(str, str1, str2, ...)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `str` 在后续参数列表中首次出现的位置，位置从 1 开始；未找到或 `str` 为 NULL 时返回 0。
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：所有参数支持数值、DECIMAL、VARCHAR、NCHAR 和 NULL 类型；参数个数为 2 至 64 个。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `str` 为 NULL 时返回 0；后续参数中的 NULL 不参与匹配。
+- 数值与数值（含无符号整数、DECIMAL）按精确值比较，不会丢失精度；字符串与数值混合时统一按 DOUBLE 比较（与 MySQL 一致），超过 2^53 的整数可能因舍入而被判为相等。
+- 字符串之间按字节精确比较，区分大小写和重音，相当于 MySQL 的 `_bin` 排序规则；VARCHAR 与 NCHAR 混合时先转换为 NCHAR 再比较。
+- 参数个数超过 64 时报参数个数错误。
+- 如果已存在名为 `FIELD` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT FIELD('Bb', 'Aa', 'Bb', 'Cc');
+ field('Bb','Aa','Bb','Cc') |
+=============================
+                          2 |
+Query OK, 1 row(s) in set
+```
+
+### ELT
+
+```sql
+ELT(N, str1, str2, ...)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回第 `N` 个字符串；`N` 小于 1 或大于字符串个数时返回 NULL。
+
+**返回结果类型**：VARCHAR 或 NCHAR；参数中同时含有 VARCHAR 与 NCHAR 时结果为 NCHAR。
+
+**适用数据类型**：`N` 为整数类型；`str1`、`str2` 等为 VARCHAR 或 NCHAR；参数个数为 2 至 64 个。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `N` 为 NULL、小于 1 或大于字符串个数时返回 NULL。
+- `N` 按行计算，可来自列或表达式。
+- 参数个数超过 64 时报参数个数错误。
+- 如果已存在名为 `ELT` 的 UDF，升级后将被内置函数遮蔽，请提前重命名。
+
+**示例**
+
+```sql
+taos> SELECT ELT(2, 'Aa', 'Bb', 'Cc');
+ elt(2,'Aa','Bb','Cc') |
+========================
+ Bb                    |
+Query OK, 1 row(s) in set
+```
+
 ## 数据安全与编解码
 
 数据安全与编解码函数均为 **标量函数**。
@@ -2155,6 +3228,81 @@ taos> SELECT FROM_BASE64("SGVsbG8sIHdvcmxkIQ==");
 Query OK, 1 row(s) in set
 ```
 
+#### HEX
+
+```sql
+HEX(N_or_S)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**: 返回数值或字符串参数的十六进制表示。数值参数按 `BIGINT` 解释，结果与 MySQL 的 `CONV(N,10,16)` 一致，负数输出 64 位补码；字符串参数按字节输出两位大写十六进制字符，NCHAR 先转换为 UTF-8 再编码。
+
+**返回结果类型**: VARCHAR
+
+**适用数据类型**
+
+- `N`: 数值类型和 DECIMAL。
+- `S`: VARCHAR、VARBINARY、NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若参数为 NULL，返回 NULL。
+- 空字符串返回空字符串。
+- FLOAT、DOUBLE、DECIMAL 参数先四舍五入（半数远离零）为 `BIGINT`；超出 `BIGINT` 范围的值（包括正负无穷）取 `BIGINT` 的最大值或最小值，NaN 返回 NULL。
+- 字符串参数编码后的结果超过 VARCHAR 最大长度时，该行返回 NULL。
+
+**示例**
+
+```sql
+taos> SELECT HEX(255), HEX(-1), HEX('abc'), HEX('汉'), HEX('');
+ hex(255) | hex(-1)           | hex('abc') | hex('汉') | hex('') |
+==========+====================+============+===========+=========
+ FF       | FFFFFFFFFFFFFFFF | 616263     | E6B189    |         |
+Query OK, 1 row(s) in set
+```
+
+#### UNHEX
+
+```sql
+UNHEX(str)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**: `HEX(str)` 的逆操作。每两位十六进制数字解释为一个字节，返回 VARBINARY，大小写十六进制数字均可。
+
+**返回结果类型**: VARBINARY
+
+**适用数据类型**
+
+- `str`: VARCHAR、VARBINARY、NCHAR。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 若 `str` 为 NULL，返回 NULL。
+- 当 `str` 位数为奇数或包含非十六进制字符时，返回 NULL。
+- 空字符串返回空 VARBINARY 值。
+- `UNHEX()` 不是 `HEX(N)` 的数值逆运算：它把十六进制数字解码为字节序列，不会还原出原来的数值。
+
+**示例**
+
+```sql
+taos> SELECT UNHEX('4D7953514C'), UNHEX('GG'), UNHEX('4D7953514'), UNHEX(HEX('abc'));
+ unhex('4D7953514C') | unhex('GG') | unhex('4D7953514') | unhex(hex('abc')) |
+=====================+=============+====================+====================
+ MySQL               | NULL        | NULL               | abc                |
+Query OK, 1 row(s) in set
+```
+
 ### 哈希函数
 
 #### CRC32
@@ -2180,7 +3328,7 @@ CRC32(expr)
 - 如果 expr 为 NULL，则返回 NULL。
 - 如果 expr 是空字符串，返回 0。
 - 如果 `expr` 是非字符串，则将其解释为字符串后进行计算。
-- 该函数是多字节安全的。
+- 函数按字符串的原始字节计算返回结果，对 `NCHAR` 类型，这意味着使用内部的 UCS-4LE 字节。
 
 **示例**
 
@@ -2630,7 +3778,7 @@ CAST(expr AS type_name)
 
 **返回结果类型**：CAST 中指定的类型（type_name)。
 
-**适用数据类型**：输入参数 expr 的类型可以是除 JSON 和 VARBINARY 外的所有类型。如果 type_name 为 VARBINARY，则 expr 只能是 VARCHAR 类型。
+**适用数据类型**：输入参数 expr 的类型可以是除 JSON 和 VARBINARY 外的所有类型；二进制和十六进制字面量是例外，可直接作为输入。如果 type_name 为 VARBINARY，则 expr 可以是 VARCHAR 或这两类字面量。VARBINARY 列和绑定参数仍不能作为输入。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
@@ -2639,6 +3787,7 @@ CAST(expr AS type_name)
 **使用说明**
 
 - 对于不能支持的类型转换会直接报错。
+- 二进制或十六进制字面量转数值时按大端无符号整数解释，超过 64 个有效位报 `0x0224`；转 `VARCHAR(n)` 时按连接字符集校验，非法字节报 `0x014B`；转 `NCHAR(n)` 时按连接字符集解码，非法字节报 `0x3251`。转 `VARBINARY(n)` 或 `BLOB` 时复制原始字节，超过目标长度报错。
 - 对于类型支持但某些值无法正确转换的情况，对应的转换后的值以转换函数输出为准。目前可能遇到的几种情况：
   - 字符串类型转换数值类型时可能出现的无效字符情况，例如 "a" 可能转为 0，但不会报错。
   - 转换到数值类型时，数值大于 type_name 可表示的范围时，则会溢出，但不会报错。
@@ -2920,6 +4069,55 @@ Query OK, 1 row(s) in set
 
 所有返回当前时间的函数，如 NOW、LOCALTIME、LOCALTIMESTAMP、TODAY、TIMEZONE、CURDATE、CURTIME、CURRENT_TIMESTAMP 和无参数的 UNIX_TIMESTAMP，在一条 SQL 语句中不论出现多少次都只会被计算一次，取同一个语句时刻（翻译时刻）。SYSDATE 是例外：它在执行期逐行读取时钟，同一语句内多次调用可能得到不同的值。
 
+### ADDTIME
+
+```sql
+ADDTIME(expr1, expr2)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：在日期时间或时间值 `expr1` 上加时间间隔 `expr2`。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`。日期时间结果为 `YYYY-MM-DD HH:MM:SS[.ffffff]`，纯时间结果为 `[-]HH:MM:SS[.ffffff]`。
+
+**适用数据类型**
+
+- `expr1`：TIMESTAMP 类型，日期时间、日期、时间格式的 VARCHAR、NCHAR 类型，或数值类型（见使用说明）。
+- `expr2`：时间格式的 VARCHAR、NCHAR 类型，或数值类型（见使用说明）。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `expr1` 为日期或日期时间时，结果为日期时间；`expr1` 为时间时，结果为时间，并限制在 `-838:59:59` 至 `838:59:59` 之间。
+- 任一参数为 NULL、无法解析或为无效日期时返回 NULL；结果年份超出 `0`～`9999` 同样返回 NULL。
+- 数值型 `expr2` 按 `[-]HHMMSS[.ffffff]` 解读，不是秒数：`10000` 为 `01:00:00`，`3600` 为 `00:36:00`，`130` 为 `00:01:30`。要加 3600 秒，请写 `'01:00:00'`。分钟部分或秒部分大于等于 `60` 的数字（如 `90`）返回 NULL。
+- 数值型 `expr1` 不超过 `8385959` 时按 `HHMMSS` 解读为时间；`YYYYMMDD`（如 `20240101`）解读为日期；`YYYYMMDDhhmmss`（如 `20240101120000`）解读为日期时间。
+- 文本型 `expr2` 支持缩写形式：`'1234'` 为 `00:12:34`，`'12:34'` 为 `12:34:00`。
+- 文本必须符合上述格式，格式不规范（如带多余字符、空格分隔的 `'12 34 56'`）时返回 NULL。
+- DOUBLE 类型只有约 15～16 位有效数字。数值字面量的有效数字超过 16 位时精度在进入函数前已经丢失，需要精确值时请写成字符串，如 `'20240101125959.9999995'`。
+- 计算基于当前连接时区下的日期和时间字段。TIMESTAMP 输入先转换为本地字段，结果是不再换回绝对时刻的本地文本。因此落在夏令时空档内的结果（如 `America/New_York` 的 `2024-03-10 02:30:00`）原样返回；回拨重叠段内的两个不同时刻可能得到相同的文本。
+- 带 `Z` 的文本按 UTC 解析，带偏移量的文本先确定其绝对时刻，再取本地字段。
+
+**示例**
+
+```sql
+taos> SELECT ADDTIME('2024-01-01 23:00:00', '02:30:00');
+ addtime('2024-01-01 23:00:00', '02:30:00') |
+=============================================
+ 2024-01-02 01:30:00                        |
+
+taos> SELECT ADDTIME('10:00:00', 3600);
+   addtime('10:00:00', 3600)    |
+=================================
+ 10:36:00                       |
+```
+
 ### CURDATE
 
 ```sql
@@ -3130,6 +4328,59 @@ taos> SELECT DATE('2000-01-01 12:00:00.000');
 Query OK, 1 row(s) in set
 ```
 
+### TIME
+
+```sql
+TIME(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：提取时间或日期时间表达式中的时间部分。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`。
+
+**适用数据类型**：表示时间戳的 TINYINT、SMALLINT、INT、BIGINT 及其无符号类型、TIMESTAMP 类型，或日期时间/时间格式的 VARCHAR、NCHAR 类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 返回格式为 `HH:MM:SS`；当小数秒部分不为 0 时返回 `HH:MM:SS.fraction`。
+- 小数秒最多保留 6 位（微秒），末尾 0 会省略。纳秒精度时间戳按微秒截断到 6 位显示。
+- 若 `expr` 为 NULL，返回 NULL。
+- 若 `expr` 为 VARCHAR、NCHAR 类型但无法解析为合法日期时间/时间字符串，返回 NULL。
+- 输入字符串携带时区时，该时区用于确定其对应的绝对时刻；未携带时区时，按连接级时区解析。时间部分按连接级时区计算并返回。
+- 不支持的参数类型会在规划/编译期报错。
+
+**示例**
+
+(注意：例中语句在 UTC+0800 时区执行，精度为毫秒)
+
+```sql
+taos> SELECT TIME('2020-01-01 12:34:56');
+ time('2020-01-01 12:34:56') |
+==============================
+ 12:34:56                    |
+Query OK, 1 row(s) in set
+
+taos> SELECT TIME('2020-01-01 12:34:56.123456');
+ time('2020-01-01 12:34:56.123456') |
+=====================================
+ 12:34:56.123456                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT TIME(NULL);
+ time(null) |
+=============
+ NULL       |
+Query OK, 1 row(s) in set
+```
+
 ### DATE_FORMAT
 
 ```sql
@@ -3262,6 +4513,279 @@ taos> SELECT datediff('2010-11-30 23:59:59', '2010-12-31');
  datediff('2010-11-30 23:59:59', '2010-12-31') |
 ================================================
                                            -31 |
+```
+
+### DATE_ADD
+
+```sql
+DATE_ADD(date, INTERVAL expr unit)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：按指定时间间隔单位给日期或日期时间加上间隔。支持的单值单位包括 `MICROSECOND`、`SECOND`、`MINUTE`、`HOUR`、`DAY`、`WEEK`、`MONTH`、`QUARTER`、`YEAR`；复合单位包括 `SECOND_MICROSECOND`、`MINUTE_MICROSECOND`、`MINUTE_SECOND`、`HOUR_MICROSECOND`、`HOUR_SECOND`、`HOUR_MINUTE`、`DAY_MICROSECOND`、`DAY_SECOND`、`DAY_MINUTE`、`DAY_HOUR`、`YEAR_MONTH`。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`date` 为 TIMESTAMP 时返回同精度 TIMESTAMP；为日期文本或 NULL 时返回 `VARCHAR(26)`。
+
+**适用数据类型**
+
+- `date`：TIMESTAMP，或日期/日期时间格式的 VARCHAR、NCHAR，也可为 NULL。
+- `expr`：整数、无符号整数、FLOAT、DOUBLE、DECIMAL、VARCHAR、NCHAR 或 NULL。
+
+**使用说明**
+
+- 仅支持 `INTERVAL expr unit` 形式，`unit` 必须是裸关键字（不加引号，大小写不敏感）。
+- 月末溢出取目标月最后一天；负间隔反向计算；`TIMESTAMP` 按连接时区墙钟时间计算。
+- 纯日期文本加 `YEAR`、`QUARTER`、`MONTH`、`WEEK`、`DAY`、`YEAR_MONTH` 返回 `YYYY-MM-DD`，其他情况返回 `YYYY-MM-DD HH:MM:SS[.ffffff]`。
+- 任一参数为 NULL、日期或间隔非法、结果越界时返回 NULL。
+
+**示例**
+
+```sql
+SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH);  -- 2024-02-29
+SELECT DATE_ADD('2024-01-01', INTERVAL '1 2' DAY_HOUR);  -- 2024-01-02 02:00:00
+```
+
+### DATE_SUB
+
+```sql
+DATE_SUB(date, INTERVAL expr unit)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：按指定时间间隔单位从日期或日期时间减去间隔，与 [DATE_ADD](#date_add) 共用 `INTERVAL` 语法和返回类型规则。
+
+**版本**：`v3.4.5.0`
+
+**适用数据类型**：同 [DATE_ADD](#date_add)。
+
+**使用说明**
+
+- 月末溢出、闰年、负间隔和结果边界规则与 [DATE_ADD](#date_add) 相同。
+- 任一参数为 NULL、日期或间隔非法、结果越界时返回 NULL。
+
+**示例**
+
+```sql
+SELECT DATE_SUB('2024-03-31', INTERVAL 1 MONTH);  -- 2024-02-29
+SELECT DATE_SUB('2024-01-01', INTERVAL -1 DAY);   -- 2024-01-02
+```
+
+### GET_FORMAT
+
+```sql
+GET_FORMAT(DATE|TIME|DATETIME|TIMESTAMP, format_name)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回与日期类型和区域名的组合对应的格式字符串，可与 [DATE_FORMAT](#date_format)、[STR_TO_DATE](#str_to_date) 和 [TIME_FORMAT](#time_format) 组合使用。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR(17)`。
+
+**适用数据类型**
+
+- 第一个参数必须是裸关键字 `DATE`、`TIME`、`DATETIME` 或 `TIMESTAMP`（`TIMESTAMP` 等价于 `DATETIME`）。
+- 第二个参数为 VARCHAR、NCHAR 或 NULL，取值 `USA`、`JIS`、`ISO`、`EUR`、`INTERNAL`，大小写不敏感。
+
+**使用说明**
+
+- 区域为 NULL 或不支持的取值时返回 NULL；第一个参数写成字符串、列或表达式时报语法错误。
+- `DATE` 的 `ISO` 与 `JIS` 均为 `%Y-%m-%d`，`DATETIME` 的 `USA` 与 `EUR` 均为 `%Y-%m-%d %H.%i.%s`。
+
+**示例**
+
+```sql
+SELECT GET_FORMAT(DATE, 'USA');  -- %m.%d.%Y
+SELECT DATE_FORMAT('2003-10-03', GET_FORMAT(DATE, 'EUR'));  -- 03.10.2003
+```
+
+### MAKEDATE
+
+```sql
+MAKEDATE(year, dayofyear)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：根据年份和一年中的第几天构造日期，返回连接时区下该日零点对应的时间戳。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`TIMESTAMP`。
+
+**适用数据类型**
+
+- `year`、`dayofyear`：整数、无符号整数、FLOAT、DOUBLE、DECIMAL 或 NULL。
+
+**使用说明**
+
+- `year` 有效范围为 `0`～`9999`；小于 100 时按两位年份映射（`00`～`69` 对应 2000～2069 年，`70`～`99` 对应 1970～1999 年）。
+- `dayofyear` 不大于 0 时返回 NULL；超过当年天数时自然进位到下一年；结果年份超出 `9999` 时返回 NULL。
+- 结果为连接时区下该日 `00:00:00` 对应的时间戳；结果精度与当前语句一致（有 `FROM` 时即数据库精度，无 `FROM` 时按缺省毫秒精度）。
+- 该日零点落在夏令时跳变产生的不存在区间时，取跳变后第一个有效时刻，例如在 `America/Sao_Paulo` 时区下 `MAKEDATE(2018, 308)` 对应 `2018-11-04 01:00:00`。
+- 结果超出 `TIMESTAMP` 可表示范围时返回 NULL，例如纳秒精度数据库中的 `MAKEDATE(9999, 365)`。
+
+**与 MySQL 8.0 的兼容性差异**
+
+- 返回类型：MySQL 返回 `DATE`；TDengine 没有独立的 `DATE` 类型，返回 `TIMESTAMP`（连接时区当日零点），客户端类型标识以及数值上下文（如 `+0`）与 MySQL 不一致。需要纯日期文本时，可配合 `DATE_FORMAT(MAKEDATE(...), '%Y-%m-%d')` 使用。
+- 时区与精度：MySQL `DATE` 不带时区，也不受时间戳精度限制；TDengine 的 `TIMESTAMP` 按连接时区解释和显示，精度和可表示范围由数据库精度决定。
+- 参数类型：TDengine 仅接受数值类型，文本参数在翻译阶段报参数类型错误；MySQL 会进行隐式字符串/数值转换。
+- 无效输入与越界：TDengine 返回 NULL，不产生逐行 warning；MySQL 的 warning 行为不模拟。
+
+**示例**
+
+```sql
+SELECT MAKEDATE(2011, 31);   -- 2011-01-31 00:00:00
+SELECT MAKEDATE(2011, 366);  -- 2012-01-01 00:00:00
+SELECT MAKEDATE(2024, 0);    -- NULL
+```
+
+### MAKETIME
+
+```sql
+MAKETIME(hour, minute, second)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：根据时、分、秒构造时间，返回以 `1970-01-01` 为基准日期、连接时区下对应的时间戳，秒可带小数部分。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`TIMESTAMP`。
+
+**适用数据类型**
+
+- `hour`、`minute`、`second`：整数、无符号整数、FLOAT、DOUBLE、DECIMAL 或 NULL。
+
+**使用说明**
+
+- `hour` 有效范围为 `0`～`23`，不允许负值或大于 23；`minute` 有效范围为 `0`～`59`；`second` 的整数部分有效范围为 `0`～`59`（输入 `60` 或更大视为越界）；越界返回 NULL。
+- 结果为连接时区下 `1970-01-01 hour:minute:second` 对应的时间戳；结果精度与当前语句一致（有 `FROM` 时即数据库精度，无 `FROM` 时按缺省毫秒精度）。
+- 小数秒四舍五入到微秒：保留前六位小数，第七位大于等于 5 时进位。进位后秒达到 `60` 时向分钟进位，分钟达到 `60` 时向小时进位；`23:59:59.9999995` 进位到次日，结果为 `1970-01-02 00:00:00`。例如 `MAKETIME(12, 15, 59.9999995)` 返回 `1970-01-01 12:16:00`。
+- 基准日期零点或该时间落在连接时区夏令时跳变产生的不存在区间时，取跳变后第一个有效时刻；显示结果随连接时区变化。
+
+**与 MySQL 8.0 的兼容性差异**
+
+- 返回类型与取值范围：MySQL 返回 `TIME`，支持负值和最大 `838:59:59` 的时长；TDengine 没有独立的 `TIME` 类型，返回 `TIMESTAMP`，以 `1970-01-01` 为基准日期并按连接时区解释，因此仅支持 `00:00:00`～`23:59:59.999999` 的输入，负小时和大于 23 的小时返回 NULL。需要 `HH:MM:SS` 文本时，可使用 `TIME_FORMAT(MAKETIME(...), '%H:%i:%s.%f')` 或 `DATE_FORMAT(MAKETIME(...), '%H:%i:%s')`。
+- 小数秒显示：`TIMESTAMP` 按数据库精度和客户端显示规则输出；MySQL 可能按输入的小数位数或 `TIME` 类型精度显示不同位数。
+- 参数类型：TDengine 仅接受数值类型，文本参数在翻译阶段报参数类型错误；MySQL 会进行隐式字符串/数值转换。
+- 越界与舍入：TDengine 越界返回 NULL，不产生逐行 warning；MySQL 会产生 warning。
+
+**示例**
+
+```sql
+SELECT MAKETIME(12, 15, 30.5);  -- 1970-01-01 12:15:30.500000
+SELECT MAKETIME(1, 2, 3);       -- 1970-01-01 01:02:03
+SELECT MAKETIME(24, 0, 0);      -- NULL
+```
+
+### SUBDATE
+
+```sql
+SUBDATE(date, INTERVAL expr unit)
+SUBDATE(date, days)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：`INTERVAL` 形式与 [DATE_SUB](#date_sub) 等价；`days` 形式按天减去指定天数，支持负数。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：同 [DATE_ADD](#date_add)。
+
+**适用数据类型**：`date` 与 `days`/`expr` 的规则同 [DATE_ADD](#date_add)。
+
+**使用说明**
+
+- `SUBDATE(date, days)` 等价于 `SUBDATE(date, INTERVAL days DAY)`；负 `days` 表示增加天数。
+- 其余 NULL、日期合法性、区间单位和输出格式规则同 [DATE_ADD](#date_add)。
+
+**示例**
+
+```sql
+SELECT SUBDATE('2024-03-01', 1);                  -- 2024-02-29
+SELECT SUBDATE('2024-03-01', -1);                 -- 2024-03-02
+SELECT SUBDATE('2024-03-31', INTERVAL 1 MONTH);   -- 2024-02-29
+```
+
+### TIME_FORMAT
+
+```sql
+TIME_FORMAT(time, format)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：类似 [DATE_FORMAT](#date_format)，按 `%` 格式符格式化时间值，仅支持时、分、秒、微秒相关格式符。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`，宽度按格式串估算。
+
+**适用数据类型**
+
+- `time`：TIMESTAMP，时间、日期或日期时间格式的 VARCHAR、NCHAR，或 NULL。
+- `format`：VARCHAR、NCHAR 或 NULL。
+
+**使用说明**
+
+- 支持的格式符：`%f`、`%H`、`%k`、`%h`、`%I`、`%l`、`%i`、`%p`、`%r`、`%S`、`%s`、`%T`、`%%`。
+- 小时可大于 23；`%h`、`%I`、`%l`、`%p`、`%r` 按 `hour % 24` 转换；负时间在最前面输出 `-`。
+- 日期格式符按时间值的零日期字段处理：`%Y` 输出 `0000`，`%y`、`%m`、`%d` 输出 `00`，`%c`、`%e` 输出 `0`；`%M`、`%b`、`%W`、`%a`、`%D`、`%j`、`%U`、`%u`、`%V`、`%v`、`%X`、`%x`、`%w` 使结果为 NULL。
+- 未知格式符输出字符本身；空格式串返回 NULL；任一参数为 NULL 返回 NULL。
+
+**示例**
+
+```sql
+SELECT TIME_FORMAT('12:34:56', '%H:%i:%s');  -- 12:34:56
+SELECT TIME_FORMAT('100:00:00', '%H %h %p'); -- 100 04 AM
+```
+
+### SEC_TO_TIME
+
+```sql
+SEC_TO_TIME(seconds)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：将秒数转换为 `[-]HH:MM:SS[.ffffff]` 格式的时间值，语义参考 [MySQL 8.0 SEC_TO_TIME](https://mysql.net.cn/doc/refman/8.0/en/date-and-time-functions.html#function_sec-to-time)。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`，内容最大宽度 17 字节（`-838:59:59.ffffff`）。
+
+**适用数据类型**
+
+- `seconds`：数值类型（整型、FLOAT、DOUBLE、DECIMAL）、VARCHAR、NCHAR 或 NULL。
+
+**使用说明**
+
+- 数值按十进制读取，文本按 MySQL 字符串转数值前缀规则读取（跳过前导空白和可选符号，忽略尾部多余字符）；无有效数字时返回 NULL。
+- 小数秒四舍五入（远离零）到 6 位微秒，进位可进入秒或分钟；结果为 0 时输出 `00:00:00`，不输出 `-00:00:00`。
+- 小时可大于 23，结果范围为 `-838:59:59`～`838:59:59`；舍入后超出范围时截断到同符号边界并清零微秒，不产生逐行 warning。
+- TDengine 无独立 `TIME` 类型，返回字符串；数值上下文（如 `SEC_TO_TIME(2378) + 0`）及客户端类型标识不要求与 MySQL 一致。
+- 结果与连接时区和数据库精度无关；任一参数为 NULL 或输入非法时返回 NULL。
+
+**示例**
+
+```sql
+SELECT SEC_TO_TIME(2378);                    -- 00:39:38
+SELECT SEC_TO_TIME(-2378);                   -- -00:39:38
+SELECT SEC_TO_TIME(86400);                   -- 24:00:00
+SELECT SEC_TO_TIME(2378.5);                  -- 00:39:38.500000
+SELECT SEC_TO_TIME(3020400);                 -- 838:59:59
+SELECT SEC_TO_TIME(NULL);                    -- NULL
+SELECT SEC_TO_TIME(' 2378abc');              -- 00:39:38
+SELECT TIME_FORMAT(SEC_TO_TIME(2378.5), '%H:%i:%s.%f');  -- 00:39:38.500000
 ```
 
 ### DAY
@@ -3525,7 +5049,7 @@ FROM_DAYS(N)
 - 日序号从公元 0 年起计算。
 - `N` 为小数时四舍五入到整数。
 - TDengine 没有独立的日期和时间类型，因此结果以 VARCHAR 文本返回，不能直接当作 TIMESTAMP 使用，但可作为其他函数的日期时间文本参数继续计算。
-- `N` 小于 `366` 时返回 `0000-00-00`；`366` 对应 `0001-01-01`；最大支持 `3652424`（`9999-12-31`），超过时返回 NULL。
+- `N` 为 `1`～`365` 时返回 `0000-01-01`～`0000-12-31`（年 0 按非闰年计算，与 MySQL 9.7.4 一致）；`366` 对应 `0001-01-01`；`N` 四舍五入后小于 `1` 时返回 NULL（如 `FROM_DAYS(0)`、`FROM_DAYS(-1)`、`FROM_DAYS(0.4)` 返回 NULL，`FROM_DAYS(0.5)` 按远离 0 取整返回 `0000-01-01`）；最大支持 `3652424`（`9999-12-31`），超过时返回 NULL。
 - 若 `N` 为 NULL，返回 NULL。
 
 **示例**
@@ -3539,7 +5063,7 @@ taos> SELECT from_days(730669);
 taos> SELECT from_days(365);
  from_days(365) |
 =================
- 0000-00-00     |
+ 0000-12-31     |
 ```
 
 ### FROM_UNIXTIME
@@ -3656,7 +5180,7 @@ LOCALTIME
 
 **功能说明**：[NOW](#now) 的同义词，返回当前连接时区的当前时间戳，可按 `fsp` 截断小数秒。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`TIMESTAMP`。
 
@@ -3883,7 +5407,7 @@ NOW
 
 **功能说明**：返回语句时刻（翻译时刻）的时间戳，可按 `fsp` 截断小数秒。
 
-**版本**：无参写法自早期版本支持；`fsp` 参数自 `v3.5.0.0` 起支持。
+**版本**：无参写法自早期版本支持；`fsp` 参数自 `v3.4.5.0` 起支持。
 
 **返回结果类型**：`TIMESTAMP`。
 
@@ -3919,6 +5443,96 @@ taos> SELECT NOW(), NOW(3), NOW(0);
              now()              |          now(3)          |          now(0)          |
 =========================================================================================
  2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.123000 | 2026-11-26 18:12:53.000000 |
+```
+
+### PERIOD_ADD
+
+```sql
+PERIOD_ADD(P, N)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：在期间 `P` 上加 `N` 个月，以 `YYYYMM` 格式返回新的期间。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**
+
+- `P`：`YYMM` 或 `YYYYMM` 格式的数值类型。
+- `N`：数值类型，可以为负数。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 两位年份 `00`～`69` 对应 2000～2069 年，`70`～`99` 对应 1970～1999 年。
+- `N` 不是整数时，按四舍五入（远离零方向）取整。
+- 任一参数为 NULL 时返回 NULL。
+- `P` 的月份部分不在 `01`～`12` 之间时，整条语句报错 `Invalid function para value`。
+- `P` 合法但结果无法表示时，该行返回 NULL，不使语句失败：结果的年份大于 9999（如 `PERIOD_ADD(999912, 1)`）、结果的月序号为负，或 `N` 取整后超出 INT32 范围。MySQL 在年份大于 9999 时返回 `1000001` 这样的值。
+- `P` 是期间而不是日期，不受时区影响。
+
+**示例**
+
+```sql
+taos> SELECT PERIOD_ADD(202401, 3);
+ period_add(202401, 3) |
+========================
+                202404 |
+
+taos> SELECT PERIOD_ADD(2412, 2);
+  period_add(2412, 2)  |
+========================
+                202502 |
+```
+
+### PERIOD_DIFF
+
+```sql
+PERIOD_DIFF(P1, P2)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回期间 `P1` 与 `P2` 相差的月数（`P1` - `P2`），结果可能为负。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**
+
+- `P1`：`YYMM` 或 `YYYYMM` 格式的数值类型。
+- `P2`：`YYMM` 或 `YYYYMM` 格式的数值类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 两位年份 `00`～`69` 对应 2000～2069 年，`70`～`99` 对应 1970～1999 年。
+- 任一参数为 NULL 时返回 NULL。
+- 任一期间的月份部分不在 `01`～`12` 之间时，整条语句报错 `Invalid function para value`。
+- 期间不是日期，不受时区影响。
+
+**示例**
+
+```sql
+taos> SELECT PERIOD_DIFF(202403, 202401);
+ period_diff(202403, 202401) |
+==============================
+                           2 |
+
+taos> SELECT PERIOD_DIFF(7001, 6912);
+ period_diff(7001, 6912) |
+==========================
+                   -1199 |
 ```
 
 ### QUARTER
@@ -4054,6 +5668,39 @@ taos> SELECT str_to_date('2021-11-31', '%Y-%m-%d');
  NULL                                  |
 ```
 
+### SUBTIME
+
+```sql
+SUBTIME(expr1, expr2)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：从日期时间或时间值 `expr1` 中减去时间间隔 `expr2`。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`。
+
+**适用数据类型**：与 [ADDTIME](#addtime) 相同。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `SUBTIME(expr1, expr2)` 等价于 `ADDTIME(expr1, -expr2)`。NULL、数值型 `expr2`（按 `HHMMSS` 解读，不是秒数）、缩写文本、范围限制、时区和夏令时的规则均与 [ADDTIME](#addtime) 相同。
+
+**示例**
+
+```sql
+taos> SELECT SUBTIME('2024-01-01 01:00:00', '02:30:00');
+ subtime('2024-01-01 01:00:00', '02:30:00') |
+=============================================
+ 2023-12-31 22:30:00                        |
+```
+
 ### SYSDATE
 
 ```sql
@@ -4064,7 +5711,7 @@ SYSDATE([fsp])
 
 **功能说明**：返回函数实际执行时刻的时间戳，可按 `fsp` 截断小数秒。与 [NOW](#now) 不同，它在执行期逐行读取时钟，同一语句内多次调用可能得到不同的值。
 
-**版本**：`v3.5.0.0`
+**版本**：`v3.4.5.0`
 
 **返回结果类型**：`TIMESTAMP`。
 
@@ -4152,6 +5799,99 @@ taos> SELECT TIMEDIFF(now, now - 1w, 1d);
 Query OK, 1 row(s) in set
 ```
 
+### TIMESTAMPADD
+
+```sql
+TIMESTAMPADD(unit, interval, expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：在日期或日期时间 `expr` 上加 `interval` 个 `unit` 单位。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`VARCHAR`。`expr` 为日期且 `unit` 为 `DAY`、`WEEK`、`MONTH`、`QUARTER`、`YEAR` 时，结果为 `YYYY-MM-DD`；其余情况为 `YYYY-MM-DD HH:MM:SS[.ffffff]`。
+
+**适用数据类型**
+
+- `unit`：不加引号的关键字：`MICROSECOND`、`SECOND`、`MINUTE`、`HOUR`、`DAY`、`WEEK`、`MONTH`、`QUARTER`、`YEAR`。也接受 `SQL_TSI_` 前缀（如 `SQL_TSI_DAY`），但不支持 `SQL_TSI_MICROSECOND`。带引号的单位（如 `'day'`）会被拒绝。
+- `interval`：数值类型，文本类型会被拒绝。
+- `expr`：TIMESTAMP 类型，或日期时间、日期格式的 VARCHAR、NCHAR 类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `interval` 不是整数时，按四舍五入（远离零方向）取整，`1.5` 取 `2`，`-1.5` 取 `-2`。
+- 结果的日在目标月份中不存在时，取该月最后一天。例如 `2024-01-31` 加 1 个月得到 `2024-02-29`。
+- 任一参数为 NULL、`expr` 无法解析或为无效日期、结果年份超出 `0`～`9999` 时返回 NULL。
+- 计算基于当前连接时区下的日期和时间字段。TIMESTAMP 输入先转换为本地字段，结果是不再换回绝对时刻的本地文本。落在夏令时空档内的结果（如 `America/New_York` 的 `2024-03-10 02:30:00`）原样返回。
+- 带 `Z` 的文本按 UTC 解析，带偏移量的文本先确定其绝对时刻，再取本地字段。
+
+**示例**
+
+```sql
+taos> SELECT TIMESTAMPADD(month, 1, '2024-01-31');
+ timestampadd(month, 1, '2024-01-31') |
+=======================================
+ 2024-02-29                           |
+
+taos> SELECT TIMESTAMPADD(hour, 36, '2024-01-01');
+ timestampadd(hour, 36, '2024-01-01') |
+=======================================
+ 2024-01-02 12:00:00                  |
+```
+
+### TIMESTAMPDIFF
+
+```sql
+TIMESTAMPDIFF(unit, expr1, expr2)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：以 `unit` 为单位，返回 `expr2` - `expr1` 的整数值，结果可能为负。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**
+
+- `unit`：不加引号的关键字：`MICROSECOND`、`SECOND`、`MINUTE`、`HOUR`、`DAY`、`WEEK`、`MONTH`、`QUARTER`、`YEAR`。也接受 `SQL_TSI_` 前缀（如 `SQL_TSI_HOUR`），但不支持 `SQL_TSI_MICROSECOND`。带引号的单位（如 `'day'`）会被拒绝。
+- `expr1`：TIMESTAMP 类型，或日期时间、日期格式的 VARCHAR、NCHAR 类型。
+- `expr2`：TIMESTAMP 类型，或日期时间、日期格式的 VARCHAR、NCHAR 类型。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 只统计完整的单位，余数向零截断。例如 `2024-01-01 12:00:00` 到 `2024-01-02 11:59:59` 为 0 天。
+- `MONTH`、`QUARTER`、`YEAR` 基于日历字段计算：`2024-01-31` 到 `2024-03-30` 为 1 个月，因为第二个月尚未满。
+- 只有日期的参数按 `00:00:00` 处理。
+- 任一参数为 NULL、无法解析或为无效日期（如 `2024-02-30`）时返回 NULL。
+- 差值基于当前连接时区下的日期和时间字段计算，而不是实际流逝的时间。跨夏令时切换时返回墙上时钟的差值。例如在 `America/New_York` 下，时刻 `2024-03-10T06:59:59Z` 与 `2024-03-10T07:00:00Z` 实际相差 1 秒，但本地时间分别为 `01:59:59` 和 `03:00:00`，以 `SECOND` 计的差为 `3601`。
+- 带 `Z` 的文本按 UTC 解析，带偏移量的文本先确定其绝对时刻，再取本地字段。
+
+**示例**
+
+```sql
+taos> SELECT TIMESTAMPDIFF(month, '2024-01-31', '2024-03-30');
+ timestampdiff(month, '2024-01-31', '2024-03-30') |
+===================================================
+                                                1 |
+
+taos> SELECT TIMESTAMPDIFF(day, '2024-01-01 12:00:00', '2024-01-02 11:59:59');
+ timestampdiff(day, '2024-01-01 12:00:00', '2024-01-02 11:59:59') |
+===================================================================
+                                                                0 |
+```
+
 ### TIMETRUNCATE
 
 ```sql
@@ -4171,8 +5911,8 @@ TIMETRUNCATE(expr, time_unit [, timezone_or_flag])
 **使用说明**
 
 - 支持的时间单位 time_unit 参见[时间单位](../01-datatype.md#时间单位)。
-- 返回的时间戳精度与当前 DATABASE 设置的时间精度一致。
-- 输入时间戳的精度由所查询表的精度确定，若未指定表，则精度为毫秒。
+- 按时间单位字面量截断 TIMESTAMP 表达式时，按输入表达式的精度计算，返回的时间戳保留该精度。
+- 字符串和整数输入使用查询精度。没有指定表时，使用毫秒精度。
 - 输入包含不符合时间日期格式的字符串则返回 NULL。
 - 第三个参数同时支持整数标志位与字符串时区。
   - 整数 `0`：按 UTC 时间轴的固定边界截断；例如 `1d` 对齐到 UTC 的 `00:00`，`1w` 对齐到 UTC 周边界，返回结果仍按当前连接时区显示。
@@ -4311,6 +6051,50 @@ taos> SELECT to_seconds('0000-01-01');
  to_seconds('0000-01-01') |
 ===========================
                     86400 |
+```
+
+### TIME_TO_SEC
+
+```sql
+TIME_TO_SEC(time)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回时间值转换后的秒数。
+
+**版本**：`v3.4.5.0`
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：TIMESTAMP 类型，或日期时间格式的 VARCHAR、NCHAR 类型。也支持 `[-]HH:MM:SS[.ffffff]` 和 `[-]D HH:MM:SS[.ffffff]` 格式的时间文本。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 对于日期时间输入，忽略日期部分。例如，`TIME_TO_SEC('2024-01-02 03:04:05')` 返回 `11045`。
+- 时间文本的小时部分可以大于 23。例如，`TIME_TO_SEC('272:59:59')` 返回 `982799`。
+- 负数时间文本返回负的秒数。例如，`TIME_TO_SEC('-22:23:00')` 返回 `-80580`。
+- 合法但超出 `-838:59:59` 到 `838:59:59` 范围的时间文本按原符号裁剪到边界，微秒置为 `0`。
+- 小数秒被舍弃，因为返回类型为 `BIGINT`（MySQL 8 返回保留小数部分的 `DECIMAL`）。例如，`TIME_TO_SEC('01:00:00.999999')` 返回 `3600`，而 MySQL 8 返回 `3600.999999`。
+- 分钟或秒大于 `59` 视为非法，返回 NULL，不裁剪。
+- 若 `time` 为 NULL 或非法，函数返回 NULL。
+
+**示例**
+
+```sql
+taos> SELECT time_to_sec('22:23:00');
+ time_to_sec('22:23:00') |
+==========================
+                   80580 |
+
+taos> SELECT time_to_sec('2024-01-02 03:04:05');
+ time_to_sec('2024-01-02 03:04:05') |
+=====================================
+                              11045 |
 ```
 
 ### TODAY
@@ -4638,7 +6422,8 @@ taos> SELECT yearweek('2021-01-01', 1);
 | 函数 | 类型 | 说明 |
 |------|------|------|
 | FIRST, LAST, LAST_ROW, MAX, MIN, MODE | **聚合函数**（N→1） | 选取并返回特定原始行（含时间戳） |
-| TOP, BOTTOM, SAMPLE, TAIL | **集合函数**（N→K） | 选取并返回 K 条原始行，K 由参数决定 |
+| TOP, BOTTOM, SAMPLE, TAIL | **集合函数**（N→K） | 按目标行数 K 选取原始行 |
+| SAMPLE_M4 | **集合函数**（N→M，不定） | 返回首末值、极值或指定条件选中的原始行 |
 | UNIQUE | **集合函数**（N→M，不定） | 返回所有唯一值行，行数取决于数据 |
 | COLS | **集合函数** | 第一参数必须为选择函数，输出选中行的附加列 |
 
@@ -4722,9 +6507,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 FIRST(expr)
+FIRST(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`FIRST` 返回帧内第一个非 `NULL` 值，并为每个输入行返回结果。取值顺序由窗口 `ORDER BY` 决定。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：返回有效时间线上最早一行中、该列的非 NULL 值。比较的是有效时间线，不是参数列本身。参数列即使是非主键 `TIMESTAMP`，也不会按该列的值排序。
 
@@ -4791,9 +6579,12 @@ LIMIT 1;
 
 ```sql
 LAST(expr)
+LAST(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`LAST` 返回帧内最后一个非 `NULL` 值，并为每个输入行返回结果。取值顺序由窗口 `ORDER BY` 决定。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：与 [FIRST](#first) 相同，但取有效时间线上最晚一行中该列的非 NULL 值。参数列不参与排序，也不等价于 `ORDER BY expr DESC LIMIT 1`。
 
@@ -4825,9 +6616,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 LAST_ROW(expr)
+LAST_ROW(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`LAST_ROW` 返回帧内最后一行的值，不忽略 `NULL`，并为每个输入行返回结果。取值顺序由窗口 `ORDER BY` 决定。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：返回表/超级表的最后一条记录。
 
@@ -4858,9 +6652,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 MAX(expr)
+MAX(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`MAX` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计表/超级表中某列的值最大值。
 
@@ -4888,9 +6685,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 MIN(expr)
+MIN(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`MIN` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计表/超级表中某列的值最小值。
 
@@ -4948,27 +6748,145 @@ SAMPLE(expr, k)
 
 **函数分类**：管道集合函数。
 
-**功能说明**：获取数据的 k 个采样值。参数 k 的合法输入范围是 1≤ k ≤ 1000。
+**功能说明**：`SAMPLE` 使用蓄水池采样，从每个分组或窗口中随机抽取最多 `k` 个非 NULL 值。要保留首末值和极值，请使用 [SAMPLE_M4](#sample_m4)。
+
+**参数说明**
+
+- `expr`：要采样的列或表达式。
+- `k`：采样数量，取 1 到 1000 之间的整数。非 NULL 值不足 `k` 个时，返回所有非 NULL 值。有输入但所有值均为 NULL 时，返回一行 NULL。
 
 **返回结果类型**：同原始数据类型。
 
-**适用数据类型**：全部类型字段。
+**适用数据类型**：除 BLOB 以外的类型。
 
 **嵌套子查询支持**：适用于内层查询和外层查询。
 
-**适用于**：表和超级表。
+**适用于**：普通表、子表、超级表、虚拟表、视图和联邦查询中的外部表。
 
 **示例**
 
+从电机测温表 `motor_temperature` 中随机抽取 3 条温度非 NULL 的记录，并按采集时间显示。如果只有 1 条或 2 条有效记录，就返回这些记录。
+
 ```sql
-taos> SELECT SAMPLE(current, 3) FROM power.d001;
-           ts            |   sample(current, 3)   |
-====================================================
- 2018-10-03 14:38:05.000 |                 10.200 |
- 2018-10-03 14:38:15.000 |                 10.300 |
- 2018-10-03 14:38:25.000 |                 10.400 |
+taos> SELECT
+        ts,
+        SAMPLE(temperature, 3) AS temp
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |
+========================================
+ 2026-12-01 10:02:00.000 |          24 |
+ 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:04:00.000 |          22 |
 Query OK, 3 row(s) in set
 ```
+
+每次随机采样的结果可能不同。
+
+### SAMPLE_M4
+
+```sql
+SAMPLE_M4(expr [, selectors [, preserve_when]])
+```
+
+**函数分类**：管道集合函数。
+
+**功能说明**：`SAMPLE_M4` 用于时间序列降采样。默认在每个分组或窗口中选出首个、末个、最小和最大非 NULL 值所在的原始行。例如，`SAMPLE_M4(temperature)` 可以保留首末温度、最低温和最高温。**同一原始行满足多项时只输出一次。**
+
+**参数说明**
+
+- `expr`：要采样的列或表达式。
+- `selectors`：可选，默认为 `'m4'`，等价于 `'first,last,min,max'`。也可从 `first`（时间最早）、`last`（时间最晚）、`min`（值最小）、`max`（值最大）中任选一项或多项，用英文逗号分隔并写在同一对单引号内。`'m4'` 不能与单项指标混写。选择器名称不区分大小写，忽略各项前后的空格、顺序和重复项。空项或未知名称会报错。例如，`SAMPLE_M4(temperature, 'min,max')` 只保留最低温和最高温所在行。并列极值取时间最早的一行。
+- `preserve_when`：接受一个布尔表达式，用于在降采样时额外保留一条满足指定条件的记录，例如一条异常记录。每个分组或窗口中，如果按 `selectors` 选出的行中已有满足条件的记录，就不再补选。否则，从表达式结果为 `TRUE` 的记录中补选主时间戳（`ts`）最小的一条，即使该行的 `expr` 为 NULL 也会保留。此参数可选，使用时必须显式指定 `selectors`，采用默认指标时填 `'m4'`。
+
+**返回结果类型**：同原始数据类型。
+
+**适用数据类型**：支持除 BLOB 类型以外的字段。使用默认选点方式、`min` 或 `max` 时，数据类型必须支持大小比较（不支持 GEOMETRY 和 JSON 类型）。
+
+**适用于**：普通表、子表、超级表、虚拟表、视图和联邦查询中的外部表。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+#### 使用说明
+
+下表列出一台电机的五条测温记录。温度单位为 °C，`quality = 0` 表示读数异常。
+
+| ts    | temperature | quality |
+| ----- | ----------- | ------- |
+| 10:00 | 20          | 1       |
+| 10:01 | 35          | 1       |
+| 10:02 | 24          | 0       |
+| 10:03 | 15          | 1       |
+| 10:04 | 22          | 1       |
+
+未指定 `ORDER BY` 时，`SAMPLE_M4` 不保证结果顺序。以下示例使用 `ORDER BY ts` 按采集时间升序显示结果。
+
+##### 用 M4 保留首末值和极值
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE_M4(temperature) AS temp
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |
+========================================
+ 2026-12-01 10:00:00.000 |          20 |
+ 2026-12-01 10:01:00.000 |          35 |
+ 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:04:00.000 |          22 |
+Query OK, 4 row(s) in set
+```
+
+10:00 和 10:04 分别是首点和末点，10:01 的温度最高（35 °C），10:03 的温度最低（15 °C）。仅凭这四行无法判断窗口中是否有异常记录。
+
+##### 降采样时保留异常记录
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE_M4(temperature, 'm4', quality = 0) AS temp,
+        quality
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |   quality   |
+======================================================
+ 2026-12-01 10:00:00.000 |          20 |           1 |
+ 2026-12-01 10:01:00.000 |          35 |           1 |
+ 2026-12-01 10:02:00.000 |          24 |           0 |
+ 2026-12-01 10:03:00.000 |          15 |           1 |
+ 2026-12-01 10:04:00.000 |          22 |           1 |
+Query OK, 5 row(s) in set
+```
+
+M4 选出的四条记录中没有异常记录。10:02 的记录满足 `quality = 0`，因此 `SAMPLE_M4` 额外保留了这条记录（24 °C），结果从四行增加到五行。
+
+##### 每小时分别降采样
+
+```sql
+taos> SELECT
+        _wstart,
+        ts,
+        SAMPLE_M4(temperature) AS temp
+      FROM motor_temperature
+      INTERVAL(1h)
+      ORDER BY ts;
+         _wstart         |           ts            |    temp     |
+==================================================================
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:00:00.000 |          20 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:01:00.000 |          35 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:04:00.000 |          22 |
+Query OK, 4 row(s) in set
+```
+
+这五条记录都在 10:00 至 11:00 的窗口内，因此四个入选点的 `_wstart` 都是 10:00，`ts` 显示各自的采集时间。下一个小时会重新选点。
+
+##### 主时间戳
+
+`SAMPLE_M4` 需要按时间选点或处理并列值，因此输入须提供有效的主时间戳。如果缺少有效的主时间戳，查询在执行前就会报错（`Valid primary timestamp required`）。此规则同样适用于视图、[外部表](06-federated-query.md#时间戳主键要求)、子查询和连接结果。窗口子查询可用 `_wstart` 作为时间线。
+
+主时间戳相同时，按复合主键的另一列确定先后。`last` 取键值较大的行，`first`、并列极值和按 `preserve_when` 补选的记录取键值较小的行。无法区分时，结果可能随输入顺序变化。
 
 ### TAIL
 
@@ -5133,9 +7051,12 @@ GROUP BY location;
 
 ```sql
 AVG(expr)
+AVG(expr) OVER(window_spec)
 ```
 
 **函数分类**：聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`AVG` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计指定字段的平均值。
 
@@ -5161,9 +7082,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 COUNT({* | expr})
+COUNT({* | expr}) OVER(window_spec)
 ```
 
 **函数分类**：聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`COUNT` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计指定字段的记录行数。
 
@@ -5193,6 +7117,78 @@ taos> SELECT COUNT(current) FROM power.meters;
              15 |
 Query OK, 1 row(s) in set
 ```
+
+#### BIT_AND
+
+```sql
+BIT_AND(expr)
+```
+
+**函数分类**：聚合函数。
+
+**功能说明**：对一组值逐位求按位与。
+
+**返回结果类型**：整型、`BOOL` 或 `NULL` 输入返回 `UBIGINT`（8 字节无符号整数）；`VARBINARY`、`BLOB`、`MEDIUMBLOB` 输入返回与输入相同的类型，长度等于输入长度。
+
+**适用数据类型**：`TINYINT`、`SMALLINT`、`INT`、`BIGINT`、`UTINYINT`、`USMALLINT`、`UINT`、`UBIGINT`、`BOOL`、`NULL`，以及 `VARBINARY`、`BLOB`、`MEDIUMBLOB`。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 整型与 `BOOL` 按 64 位无符号整数求值：有符号值先做符号扩展，`true` 转为 `1`，`false` 转为 `0`，结果取值范围为 `0` 到 `18446744073709551615`。
+- `VARBINARY`、`BLOB`、`MEDIUMBLOB` 按字节求值，结果长度等于输入长度；同一分组内所有非 NULL 输入必须等长，长度不同会返回错误。
+- NULL 行被跳过。组内没有非 NULL 值时，整型输入返回 64 位全 1，即 `18446744073709551615`，二进制输入返回 `NULL`。
+- 空输入是否输出结果行由配置参数 `countAlwaysReturnValue` 控制：默认值 `1` 时输出一行，与 `COUNT` 一致；设置为 `0` 时不输出结果行。
+- 不支持 `FLOAT`、`DOUBLE`、`DECIMAL` 和字符类型的隐式转换，需要先显式 `CAST`。
+
+#### BIT_OR
+
+```sql
+BIT_OR(expr)
+```
+
+**函数分类**：聚合函数。
+
+**功能说明**：对一组值逐位求按位或。
+
+**返回结果类型**：整型、`BOOL` 或 `NULL` 输入返回 `UBIGINT`（8 字节无符号整数）；`VARBINARY`、`BLOB`、`MEDIUMBLOB` 输入返回与输入相同的类型，长度等于输入长度。
+
+**适用数据类型**：`TINYINT`、`SMALLINT`、`INT`、`BIGINT`、`UTINYINT`、`USMALLINT`、`UINT`、`UBIGINT`、`BOOL`、`NULL`，以及 `VARBINARY`、`BLOB`、`MEDIUMBLOB`。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 整型与 `BOOL` 按 64 位无符号整数求值：有符号值先做符号扩展，`true` 转为 `1`，`false` 转为 `0`，结果取值范围为 `0` 到 `18446744073709551615`。
+- `VARBINARY`、`BLOB`、`MEDIUMBLOB` 按字节求值，结果长度等于输入长度；同一分组内所有非 NULL 输入必须等长，长度不同会返回错误。
+- NULL 行被跳过。组内没有非 NULL 值时，整型输入返回 0，二进制输入返回 `NULL`。
+- 空输入是否输出结果行由配置参数 `countAlwaysReturnValue` 控制：默认值 `1` 时输出一行，与 `COUNT` 一致；设置为 `0` 时不输出结果行。
+- 不支持 `FLOAT`、`DOUBLE`、`DECIMAL` 和字符类型的隐式转换，需要先显式 `CAST`。
+
+#### BIT_XOR
+
+```sql
+BIT_XOR(expr)
+```
+
+**函数分类**：聚合函数。
+
+**功能说明**：对一组值逐位求按位异或。
+
+**返回结果类型**：整型、`BOOL` 或 `NULL` 输入返回 `UBIGINT`（8 字节无符号整数）；`VARBINARY`、`BLOB`、`MEDIUMBLOB` 输入返回与输入相同的类型，长度等于输入长度。
+
+**适用数据类型**：`TINYINT`、`SMALLINT`、`INT`、`BIGINT`、`UTINYINT`、`USMALLINT`、`UINT`、`UBIGINT`、`BOOL`、`NULL`，以及 `VARBINARY`、`BLOB`、`MEDIUMBLOB`。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- 整型与 `BOOL` 按 64 位无符号整数求值：有符号值先做符号扩展，`true` 转为 `1`，`false` 转为 `0`，结果取值范围为 `0` 到 `18446744073709551615`。
+- `VARBINARY`、`BLOB`、`MEDIUMBLOB` 按字节求值，结果长度等于输入长度；同一分组内所有非 NULL 输入必须等长，长度不同会返回错误。
+- NULL 行被跳过。组内没有非 NULL 值时，整型输入返回 0，二进制输入返回 `NULL`。
+- 空输入是否输出结果行由配置参数 `countAlwaysReturnValue` 控制：默认值 `1` 时输出一行，与 `COUNT` 一致；设置为 `0` 时不输出结果行。
+- 不支持 `FLOAT`、`DOUBLE`、`DECIMAL` 和字符类型的隐式转换，需要先显式 `CAST`。
 
 #### LEASTSQUARES
 
@@ -5224,9 +7220,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 SUM(expr)
+SUM(expr) OVER(window_spec)
 ```
 
 **函数分类**：聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`SUM` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计表/超级表中某列的和。
 
@@ -5530,9 +7529,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 PERCENTILE(expr, p [, p1] ... )
+PERCENTILE(expr, p) OVER(window_spec)
 ```
 
 **函数分类**：聚合函数。
+
+**窗口用法**：带 `OVER(window_spec)` 时，`PERCENTILE` 对当前窗口帧求值，并为每个输入行返回结果。`window_spec` 的语法、默认帧和使用限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：统计表中某列的值百分比分位数。
 
@@ -5775,6 +7777,208 @@ taos> SELECT NVL2(NULL, 1, 2);
 Query OK, 1 row(s) in set
 ```
 
+## 窗口函数
+
+以下八个函数均为专用窗口函数，必须带 `OVER` 子句，并在窗口中指定 `ORDER BY`。`window_spec` 表示包含可选 `PARTITION BY`、必选 `ORDER BY` 及可选窗口帧的窗口规范；引用命名窗口时写作 `OVER window_name`。完整语法和使用限制见 [窗口函数](./07-window-function.md)。
+
+序号与分布函数忽略窗口帧，按整个分区计算；取值函数按当前窗口帧计算。取值函数未显式指定帧时，当前实现默认使用 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`，不会自动包含当前行之后的并列行（peer rows），因此 `LAST_VALUE` 默认返回当前行的值。要取整个分区的首尾值，可显式使用 `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`。
+
+### ROW_NUMBER
+
+```sql
+ROW_NUMBER() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的行号，从 `1` 开始连续递增。排序值相同的行仍分配不同的行号；需要稳定的行号时，应在窗口 `ORDER BY` 中添加能唯一确定行序的排序列。
+
+**返回结果类型**：`BIGINT`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  ROW_NUMBER() OVER(PARTITION BY groupid ORDER BY voltage, ts) AS row_number_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### RANK
+
+```sql
+RANK() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的名次，从 `1` 开始。窗口 `ORDER BY` 的全部排序值相同的行（peer rows）名次相同，后续名次跳过并列行占据的位置。例如，排序值为 `10、10、20` 时，名次为 `1、1、3`。
+
+**返回结果类型**：`BIGINT`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### DENSE_RANK
+
+```sql
+DENSE_RANK() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的连续名次，从 `1` 开始。窗口 `ORDER BY` 的全部排序值相同的行名次相同，后续名次连续、不跳号。例如，排序值为 `10、10、20` 时，名次为 `1、1、2`。
+
+**返回结果类型**：`BIGINT`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  DENSE_RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS dense_rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### PERCENT_RANK
+
+```sql
+PERCENT_RANK() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的相对名次，计算公式为 `(RANK() - 1) / (分区行数 - 1)`。分区只有一行时返回 `0`；并列行的结果相同。例如，排序值为 `10、10、20` 时，结果为 `0、0、1`。
+
+**返回结果类型**：`DOUBLE`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  PERCENT_RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS percent_rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### CUME_DIST
+
+```sql
+CUME_DIST() OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前行在分区内的累计分布，等于按窗口排序位于当前行之前以及与当前行并列的行数之和，除以分区总行数。并列行的结果相同；分区只有一行时返回 `1`。例如，排序值为 `10、10、20` 时，结果为 `2/3、2/3、1`。
+
+**返回结果类型**：`DOUBLE`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  CUME_DIST() OVER(PARTITION BY groupid ORDER BY voltage) AS cume_dist_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### FIRST_VALUE
+
+```sql
+FIRST_VALUE(expr) OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前窗口帧内第一行的 `expr` 值。目标行的值为 `NULL` 时返回 `NULL`，不跳过空值；窗口帧为空时也返回 `NULL`。取值顺序由窗口 `ORDER BY` 决定。
+
+**返回结果类型**：同 `expr`。
+
+与 `FIRST` 不同，`FIRST_VALUE` 不会跳过帧首行的 `NULL` 值。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  FIRST_VALUE(current) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS first_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
+### LAST_VALUE
+
+```sql
+LAST_VALUE(expr) OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前窗口帧内最后一行的 `expr` 值。目标行的值为 `NULL` 时返回 `NULL`，不跳过空值；窗口帧为空时也返回 `NULL`。取值顺序由窗口 `ORDER BY` 决定。
+
+**返回结果类型**：同 `expr`。
+
+与 `LAST` 不同，`LAST_VALUE` 不会跳过帧末行的 `NULL` 值。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  LAST_VALUE(current) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS last_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
+### NTH_VALUE
+
+```sql
+NTH_VALUE(expr, n) OVER(window_spec)
+```
+
+**函数分类**：窗口函数。
+
+**功能说明**：返回当前窗口帧内第 `n` 行的 `expr` 值，从帧首行开始按窗口排序计数。`n` 必须为大于等于 `1` 的整数常量。目标行的值为 `NULL`，或帧内不足 `n` 行时，返回 `NULL`。空值行也占据一个位置。
+
+**返回结果类型**：同 `expr`。
+
+**示例**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  NTH_VALUE(current, 2) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS nth_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
 ## 序列分析函数
 
 序列分析函数均为 **集合函数**，也均为 **管道函数**，按输入行序对序列进行逐行变换或滑动计算。
@@ -5785,9 +7989,12 @@ Query OK, 1 row(s) in set
 
 ```sql
 CSUM(expr)
+CSUM(expr) OVER(window_spec)
 ```
 
 **函数分类**：管道集合函数。
+
+**窗口用法**：`CSUM(expr) OVER(window_spec)` 必须在窗口中指定 `ORDER BY`，在每个窗口分区内独立累加。仅支持 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 帧；省略帧时自动使用该帧。`window_spec` 的完整语法和限制见 [窗口函数](./07-window-function.md)。以下说明适用于不带 `OVER` 的调用。
 
 **功能说明**：累加和（Cumulative sum），忽略 NULL 值。
 
@@ -5996,14 +8203,13 @@ LAG(expr, offset[, default_val])
 
 **使用说明**
 
-- `offset` 必须为大于 0 的整数。
+- `offset` 必须为大于 0 的整数。作为 SQL 标准窗口函数配合 `OVER` 子句使用时，`offset` 可以为 0，表示当前行，详见 [窗口函数](./07-window-function.md#取值类窗口函数)。
 - `default_val` 可选；当目标行不存在时返回该值，未指定时返回 `NULL`。
 - `default_val` 需要与 `expr` 类型兼容。
 - `LAG` 按输入结果集的行序计算；可以结合 `ORDER BY` 改变计算顺序。
 - 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，`LAG` 仍按输入行序取前第 `offset` 行。
 - 支持与 `_rowts`、`tbname`、标签列等一起查询，也支持在子查询和 `PARTITION BY` 场景中使用。
 - 与窗口一起使用时，`LAG` 仅在当前窗口内部按窗口内结果顺序计算，不会跨窗口继承上一窗口的状态。
-- `LAG` 也可以作为 SQL 标准窗口函数，配合 `OVER` 子句使用，此时参数规则略有不同（`offset` 可以为 0），详见[窗口函数](./07-window-function.md#取值类窗口函数)。
 
 **示例**
 
@@ -6035,14 +8241,13 @@ LEAD(expr, offset[, default_val])
 
 **使用说明**
 
-- `offset` 必须为大于 0 的整数。
+- `offset` 必须为大于 0 的整数。作为 SQL 标准窗口函数配合 `OVER` 子句使用时，`offset` 可以为 0，表示当前行，详见 [窗口函数](./07-window-function.md#取值类窗口函数)。
 - `default_val` 可选；当目标行不存在时返回该值，未指定时返回 `NULL`。
 - `default_val` 需要与 `expr` 类型兼容。
 - `LEAD` 按输入结果集的行序计算；可以结合 `ORDER BY` 改变计算顺序。
 - 当输入结果集中不存在任何 `TIMESTAMP` 类型列时，`LEAD` 仍按输入行序取后第 `offset` 行。
 - 支持与 `_rowts`、`tbname`、标签列等一起查询，也支持在子查询和 `PARTITION BY` 场景中使用。
 - 与窗口一起使用时，`LEAD` 仅在当前窗口内部按窗口内结果顺序计算，不会跨窗口读取下一窗口的数据。
-- `LEAD` 也可以作为 SQL 标准窗口函数，配合 `OVER` 子句使用，此时参数规则略有不同（`offset` 可以为 0），详见[窗口函数](./07-window-function.md#取值类窗口函数)。
 
 **示例**
 
@@ -6593,7 +8798,7 @@ column_def:
   column_name [':' [method]] [':' suffix]
 
 method:
-  (PREV | NEXT) ['(' duration ')']
+  (PREV | NEXT | LINEAR) ['(' duration ')']
 
 duration:
   non_negative_integer time_unit
@@ -6604,22 +8809,22 @@ time_unit:
 
 **函数分类**：表函数。
 
-**功能说明**：`TIME_ALIGN` 是一个表函数，用于对输入表（虚拟表、非虚拟表、视图）中指定的单个、多个或所有列进行空值填充，目前支持前向与后向填充，可选是否输出原始列，可选增加填值列名字后缀，可选限定插值原始值的时间距离范围。
+**功能说明**：`TIME_ALIGN` 是一个表函数，用于对输入表（虚拟表、非虚拟表、视图）中指定的单个、多个或所有列进行空值填充，支持前向（`PREV`）、后向（`NEXT`）和线性（`LINEAR`）插值，可选是否输出原始列，可选增加填值列名字后缀，可选限定插值原始值的时间距离范围。
 
-**版本**：`v3.4.3.12`。
+**版本**：`v3.4.3.12`；`LINEAR` 方法自 `v3.4.4.8` 起支持。
 
 **返回结果类型**：行集。
 
 **嵌套子查询支持**：可以作为子查询的 `FROM` 表源。
 
-**适用于**：普通表、子表、超级表、虚拟表、虚拟子表、虚拟超级表、外部表和视图。
+**适用于**：普通表、子表、超级表、虚拟表、虚拟子表、虚拟超级表、外部表和视图（`LINEAR` 不适用于视图和无主键外部表）。
 
 #### 参数说明
 
 | 参数 | 必选 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `table_name` | 是 | `[db_name.]table_name` | 无 | 输入表，直接写表名，可带数据库名或外部表引用路径。 |
-| `output_raw` | 否 | `TRUE` / `FALSE` | `FALSE` | 是否输出原始数据列。 |
+| `output_raw` | 否 | `TRUE` / `FALSE` | `FALSE` | 是否输出列定义引用的原始数据列。 |
 | `column_list` | 否 | 字符串 | `*:PREV:` | 列定义列表，多个列定义用 `;` 分隔。 |
 
 - 参数顺序固定为 `output_raw`、`column_list`。
@@ -6657,7 +8862,7 @@ column_def:
 | `col:PREV(duration)` | `PREV`，带时间范围 | 空 | `col:PREV(duration):` |
 | `col:METHOD(duration):suffix` | `METHOD`，带时间范围 | `suffix` | 同左 |
 
-- `METHOD` 只能是 `PREV` 或 `NEXT`，不区分大小写。
+- `METHOD` 可为 `PREV`、`NEXT` 或 `LINEAR`，不区分大小写；`LINEAR` 仅用于表输入，不支持视图输入和无主键外部表。
 - 省略方法时默认为 `PREV`，省略后缀时后缀为空。
 - 只想指定后缀时必须写 `::`，例如 `*::_a`；`*:_a` 会把 `_a` 当作方法名并报错。
 - `col` 可以是列名或 `*`。表输入中 `*` 展开全部数据列，不包含主键时间戳列和标签列；视图输入中 `*` 展开视图的全部输出列，包括时间戳列和标签列；外部表没有主键时按视图输入处理，`*` 展开外部表的全部输出列。`*` 可以重复出现，也可以与其他列定义并存。
@@ -6666,18 +8871,18 @@ column_def:
 - 列定义最多三段，第 4 段及以后报错。
 - 同一源列可以定义多次，但每个定义产生的输出列名必须唯一。
 - 表输入中，主键时间戳列和标签列不能作为插值列；视图输入中，所有输出列都可以作为插值列；外部表没有主键时按视图输入处理，所有输出列都可以作为插值列。
-- 表输入的输出列名不能与原始列（`output_raw=TRUE` 时）、标签列或主键时间戳列重名；视图输入和没有主键的外部表，输出列名不能与原始输出列重名（`output_raw=TRUE` 时）。
+- 表输入的输出列名不能与实际输出的原始列（`output_raw=TRUE` 时）、标签列或主键时间戳列重名；视图输入和没有主键的外部表，输出列名不能与实际输出的原始列重名（`output_raw=TRUE` 时）。
 
 #### 输出列
 
 表输入的输出列顺序如下：
 
 1. 主键时间戳列：始终输出且只输出一次，位于第一列；列名和类型与输入表一致，不参与插值，不加后缀。
-2. 原始列：`output_raw=TRUE` 时输出输入表的全部数据列，顺序与输入表一致；未在列定义中出现的列也输出，不改名、不加后缀。
+2. 原始列：`output_raw=TRUE` 时仅输出 `column_list` 引用的原始数据列，按输入表的列顺序排列，不改名、不加后缀；同一源列被多次引用时，原始列只输出一次。未被列定义引用的原始数据列不输出。
 3. 插值列：按列定义顺序输出；`*` 按输入表列顺序展开；同一源列可以产生多个插值列。
 4. 标签列：`output_raw=TRUE` 且输入为超级表时，在末尾输出标签列；输入为子表时不输出标签列。
 
-外部表没有主键时按视图输入处理：不强制输出时间戳列；`output_raw=TRUE` 时先输出外部表的全部列，再输出插值列；`output_raw=FALSE` 时只输出插值列。具体规则见下文“视图输入”。
+外部表没有主键时按视图输入处理：不强制输出时间戳列；`output_raw=TRUE` 时先按外部表列顺序输出列定义引用的原始列（去重），再输出插值列；`output_raw=FALSE` 时只输出插值列。具体规则见下文“视图输入”。
 
 表输入中的标签列不参与插值，也不能被列定义引用。无论 `output_raw` 取值如何，标签列都可以在表函数结果上按列名查询、过滤和分组；`output_raw=FALSE` 时 `SELECT *` 不包含表输入的标签列。超级表的 `tbname` 伪列可以用于分组（例如 `PARTITION BY tbname`）。
 
@@ -6687,6 +8892,8 @@ column_def:
 
 - `PREV`：取同序列中输入时间戳小于等于 t 且时间戳最大的非 `NULL` 值；没有候选时输出 `NULL`。
 - `NEXT`：取同序列中输入时间戳大于等于 t 且时间戳最小的非 `NULL` 值；没有候选时输出 `NULL`。
+- `LINEAR`：取同序列中当前行之前最近的非 `NULL` 值 `(t1, v1)` 和之后最近的非 `NULL` 值 `(t2, v2)`；两侧端点均存在、`t1 != t2` 且当前行时间戳 `t` 严格位于 `t1` 和 `t2` 之间时，按 `v = v1 + (v2 - v1) * (t - t1) / (t2 - t1)` 计算并输出；任一侧端点缺失（例如只有前驱或只有后继数据、序列无任何非 `NULL` 值）、当前行位于端点之外或退化区间时输出 `NULL`。
+- `LINEAR` 仅对数值类型（整型、无符号整型、浮点、`DECIMAL`/`DECIMAL64`）和 `TIMESTAMP` 数据列插值；`BOOL` 及变长、二进制、字符串、几何、`BLOB` 等类型不进行线性插值，当前行非 `NULL` 时原样输出，`NULL` 保持 `NULL`。输出列类型与源列一致。
 - 当前行该列本身有非 `NULL` 值时，直接输出该值，不进行插值。
 - 源列的 `NULL` 视为无值并跳过；`NULL` 行仍保留在输出行集中。
 - 插值按序列独立进行，不跨序列传播值。超级表按子表划分序列，虚拟超级表按虚拟子表划分序列，带标签的普通表按标签组合划分序列。
@@ -6694,18 +8901,20 @@ column_def:
 
 #### 时间范围参数
 
-方法后可以带一个可选的时间范围参数，写法为 `PREV(duration)` 或 `NEXT(duration)`。表输入按以下规则生效；视图输入和没有主键的外部表不生效，规则见下文“视图输入”。
+方法后可以带一个可选的时间范围参数，写法为 `PREV(duration)`、`NEXT(duration)` 或 `LINEAR(duration)`。表输入按以下规则生效；视图输入和没有主键的外部表不生效，规则见下文“视图输入”（这两类输入也不支持 `LINEAR`）。
 
 - `duration` 为非负整数加时间单位。单位支持 `b`（纳秒）、`u`（微秒）、`a`（毫秒）、`s`（秒）、`m`（分）、`h`（时）、`d`（天）、`w`（周）、`n`（月）、`q`（季）、`y`（年），不区分大小写。
 - 不支持负数、小数、复合时长和省略单位；例如 `PREV(8)`、`PREV(-8s)`、`PREV(1.5s)`、`PREV(8x)`、`PREV()`、`PREV(8s,1h)` 都报错。
-- `PREV(0s)` 和 `NEXT(0s)` 合法，只接受同一时间戳上的候选值。
+- `PREV(0s)`、`NEXT(0s)` 和 `LINEAR(0s)` 合法；`LINEAR(0s)` 下由于目标时间需严格位于两个端点之间，不会对 `NULL` 行产生插值结果，当前行非 `NULL` 值仍原样输出。
+- `LINEAR(duration)` 要求前驱距离 `t - t1` 和后继距离 `t2 - t` 均不超过 `duration`（闭区间，等于 `duration` 仍有效）；任一侧超出则输出 `NULL`，不使用更远候选顶替。日历单位 `n`、`q`、`y` 下，前驱侧以端点时间戳 `t1` 为基准，后继侧以当前行时间戳 `t` 为基准。
 - 省略括号表示不限制时间距离。
 - 时间范围只对需要插值的 `NULL` 行生效；当前行有非 `NULL` 值时直接输出该值。
 - 距离按闭区间判断：距离等于 `duration` 时仍使用该候选值。
 - 只考虑最近的候选值：如果最近候选超出范围，输出 `NULL`，不使用更远的候选值。
 - 固定单位 `b`、`u`、`a`、`s`、`m`、`h`、`d`、`w` 按输入时间轴的精度换算；单位小于时间轴精度时按精度取整，可能为 0。
 - 日历单位 `n`、`q`、`y` 按日历推进，`q` 按 3 个月计算；`PREV` 以候选值的时间戳为基准，`NEXT` 以当前行的时间戳为基准。
-- 每个列定义独立携带自己的时间范围；同一源列可以同时定义不同的方向和时间范围。
+- 查询结果的时间范围与插值允许时间范围独立：外层 `WHERE` 或查询时间范围不改变端点选取和 `duration` 判断。
+- 每个列定义独立携带自己的时间范围和插值方法；同一源列可以同时定义不同的方向、方法和时间范围。
 
 #### 行集
 
@@ -6715,30 +8924,29 @@ column_def:
 
 | 配置 | 参与行集的列 |
 | --- | --- |
-| `output_raw=TRUE` | 全部数据列；对虚拟表，是全部原始数据列对应源表时间戳的并集 |
-| `output_raw=FALSE` | 列定义引用的源列；同一源列重复定义只计一次 |
-| `output_raw=FALSE` 且列定义包含 `*` | 全部数据列，即输入表的完整行集 |
+| `output_raw=TRUE` 或 `FALSE` | 列定义引用的源列；同一源列重复定义只计一次。对虚拟表，是这些源列对应源表时间戳的并集 |
+| 列定义包含 `*` | 全部数据列，即输入表的完整行集 |
 
 - 普通表的所有数据列共享同一时间轴，`output_raw` 不改变行集。
-- 虚拟表的时间轴是所引用列的并集，`output_raw` 或列定义不同可能得到不同行数。
+- 虚拟表的时间轴是列定义所引用源列的时间戳并集；改变列定义可能改变行数，仅改变 `output_raw` 不改变行集或插值结果。
 - 列定义引用的列在输入表中没有数据时，输出为空集。
 - 默认参数下 `*` 覆盖全部数据列，因此默认输出完整行集。
 - 输出行顺序不保证按时间戳有序；需要稳定顺序时，使用 `ORDER BY`。
 
 #### 视图输入
 
-视图不区分列类型，所有输出列都可以作为插值列，包括 `TIMESTAMP` 列和标签列。`TIME_ALIGN` 按视图输出行序插值，不按时间戳或主键列重新排序。
+视图不区分列类型，所有输出列都可以作为插值列，包括 `TIMESTAMP` 列和标签列。`TIME_ALIGN` 按视图输出行序插值，不按时间戳或主键列重新排序。视图输入不支持 `LINEAR` 方法，使用 `LINEAR` 报错。
 
-外部表没有主键时与视图输入规则相同：不要求存在 `TIMESTAMP` 列，按外部扫描的输出行序插值，时间范围参数被忽略。
+外部表没有主键时与视图输入规则相同：不要求存在 `TIMESTAMP` 列，按外部扫描的输出行序插值，时间范围参数被忽略；这类输入也不支持 `LINEAR` 方法，使用 `LINEAR` 报错。
 
 - `PREV` 取当前输出行的前一行（跳过 `NULL`），`NEXT` 取后一行（跳过 `NULL`）。视图输出为时间戳降序时，也按该降序行序计算，不做方向补偿。
-- `output_raw=TRUE` 时，先按视图输出顺序输出视图的全部列（含标签列），再输出插值列。
+- `output_raw=TRUE` 时，先按视图输出顺序输出列定义引用的原始列（去重），再输出插值列；未被列定义引用的原始列不输出。
 - `output_raw=FALSE` 时，只输出列定义产生的插值列。`*` 展开视图的全部输出列（含时间戳列和标签列）；显式列定义只输出被引用的列。
 - 视图自身的过滤、`LIMIT`、`ORDER BY`、聚合和窗口先执行，`TIME_ALIGN` 在视图输出行上执行；视图的 `LIMIT` 会限制参与插值的行。
 - 视图声明了 `PARTITION BY` 或 `GROUP BY`，且视图自身没有 `ORDER BY` 或 `DISTINCT` 时，每个分组是独立的序列，`PREV` 和 `NEXT` 不跨分组取值。
 - 视图自身有 `ORDER BY` 或 `DISTINCT` 时，整个视图输出作为一个序列处理。
 - 没有分组的视图，整个输出作为一个序列处理。
-- 时间范围参数在视图输入上无效（忽略）。
+- 视图输入只支持 `PREV` 和 `NEXT`；时间范围参数对视图输入的 `PREV`/`NEXT` 无效（忽略）。
 
 #### 与查询子句的关系
 
@@ -6752,8 +8960,8 @@ column_def:
 
 #### 降序与复合主键
 
-- 表输入按时间戳降序查询时（例如 `ORDER BY ts DESC`），`PREV` 和 `NEXT` 的取值与升序查询一致，只有输出行顺序不同。
-- 表输入有复合主键时，升序扫描按“时间戳、复合主键”升序排列。对同一时间戳的多行，`PREV` 使用主键顺序更靠前的行，`NEXT` 使用更靠后的行；降序扫描时该顺序随之翻转，但仍保持上述时间语义。
+- 表输入按时间戳降序查询时（例如 `ORDER BY ts DESC`），`PREV`、`NEXT` 和 `LINEAR` 的取值与升序查询一致，只有输出行顺序不同。
+- 表输入有复合主键时，升序扫描按“时间戳、复合主键”升序排列。对同一时间戳的多行，`PREV` 使用主键顺序更靠前的行，`NEXT` 使用更靠后的行；降序扫描时该顺序随之翻转，但仍保持上述时间语义。`LINEAR` 同样要求目标行时间戳严格位于两个端点时间戳之间，同一时间戳上的多行不会互相插值。
 - 复合主键表的虚拟表引用受引擎限制，不能引用复合主键源。
 
 #### 支持范围与限制
@@ -6764,18 +8972,19 @@ column_def:
 - 虚拟表、虚拟子表、虚拟超级表。
 - 外部表。
 - 视图。
+- `LINEAR` 支持普通表、子表、超级表、虚拟表、虚拟子表、虚拟超级表以及有主键外部表；不支持视图和无主键外部表。
 
 限制：
 
 - 除按视图输入处理的外部表外，表输入必须有且只有一个主键时间戳列（使用复合主键时，主键中只能有一个时间戳列）。
-- 外部表没有主键时按视图输入处理：不要求存在 `TIMESTAMP` 列，按输出行序插值，时间范围参数被忽略；外部表有主键时按表输入处理。
-- 视图输入不区分列类型，也不要求存在 `TIMESTAMP` 列；时间范围参数被忽略。
+- 外部表没有主键时按视图输入处理：不要求存在 `TIMESTAMP` 列，按输出行序插值，时间范围参数被忽略，且不支持 `LINEAR`；外部表有主键时按表输入处理，支持 `PREV`、`NEXT` 和 `LINEAR`。
+- 视图输入不区分列类型，也不要求存在 `TIMESTAMP` 列；时间范围参数被忽略，且不支持 `LINEAR` 方法。
 - 系统表、流、主题不能作为输入。
 - 表输入中，标签列和主键时间戳列不能作为插值列；视图输入和没有主键的外部表中，所有输出列都可以作为插值列。
 - 虚拟表不能引用复合主键源，因此该类源只能通过普通表或超级表使用时间对齐。
-- 流触发源支持本地虚拟表上的 `PREV` 和 `PREV(duration)`。计算查询可独立指定 TIME_ALIGN。详见[建流语法](../../07-stream-processing/01-syntax.md)。
+- 流触发源支持本地虚拟表上的 `PREV` 和 `PREV(duration)`；计算查询可独立指定 `TIME_ALIGN`，但流计算中的 `TIME_ALIGN` 暂不支持 `LINEAR`（在流语句中使用 `LINEAR` 会报方法不支持错误），查询期支持 `LINEAR`。详见[建流语法](../../07-stream-processing/01-syntax.md)。
 - 不支持在 `INSERT INTO ... SELECT`、`CREATE TOPIC`、`CREATE VTABLE`、`ALTER VTABLE` 的列引用、`DELETE`、`CREATE TABLE ... AS` 等位置使用。
-- 默认列定义 `*:PREV:` 引用的列较多；需要减少扫描列时，应显式给出只包含所需列的列定义。
+- 默认列定义 `*:PREV:`（以及 `*:LINEAR:` 等 `*` 规则）引用的列较多；需要减少扫描列时，应显式给出只包含所需列的列定义。
 
 #### 权限
 
@@ -6855,6 +9064,33 @@ SELECT
   voltage_p
 FROM TABLE (TIME_ALIGN(meters, 'voltage:PREV:_p')) t
 ORDER BY ts DESC;
+
+-- 线性插值：按前后两个最近的非 NULL 值计算，可与 PREV/NEXT 混用；
+-- 首尾缺口或只有单侧数据时输出 NULL
+SELECT
+  ts,
+  current_l,
+  voltage_p
+FROM TABLE (TIME_ALIGN(meters, 'current:LINEAR:_l;voltage:PREV:_p')) t
+ORDER BY ts;
+
+-- LINEAR(duration)：前后两侧端点距离均不超过 10 秒才插值；
+-- 外层 WHERE 只过滤输出，不改变插值输入和端点选取
+SELECT
+  ts,
+  current_l
+FROM TABLE (TIME_ALIGN(meters, 'current:LINEAR(10s):_l')) t
+WHERE ts >= '2026-01-01 10:05:00'
+  AND ts <= '2026-01-01 10:08:00'
+ORDER BY ts;
+
+-- 同时输出原始列和线性插值列
+SELECT
+  ts,
+  current,
+  current_l
+FROM TABLE (TIME_ALIGN(meters, TRUE, 'current:LINEAR:_l')) t
+ORDER BY ts;
 ```
 
 ## 系统与元信息函数

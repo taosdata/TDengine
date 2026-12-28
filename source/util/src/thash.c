@@ -753,8 +753,7 @@ static void *taosHashReleaseNode(SHashObj *pHashObj, void *p, int *slot) {
       pNode = pNode->next;
     }
 
-    (void)atomic_sub_fetch_16(&pOld->refCount, 1);
-    if (pOld->refCount <= 0) {
+    if (atomic_sub_fetch_16(&pOld->refCount, 1) == 0) {
       if (prevNode) {
         prevNode->next = pOld->next;
       } else {

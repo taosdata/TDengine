@@ -37,33 +37,16 @@
 extern "C" {
 #endif
 
-/*
- * Value stored in pUidIndex: one entry per external-source "sub-table" (uid).
- * groupId is derived at init time from the PARTITION BY spec (DS section 6.2.7).
- * maxTs is the watermark: reader only fetches rows with ts > maxTs.
- */
-/*
- * One entry in pUidIndex.  groupId and maxTs are always present.
- * tagsetKey is only populated for InfluxDB sources; it holds the
- * "col1=val1|col2=val2|..." string used to reconstruct the tag-based
- * WHERE clause in per-uid queries. partitionValues caches the typed
- * PARTITION BY tuple evaluated during DISTINCT block initialization so
- * GROUP_COL_VALUE_PULL does not evaluate the same expressions again.
- * Empty string/NULL respectively for MySQL/PG.
- *
- * The key is stored in its ESCAPED form, and escaping spends one extra byte for
- * every '=', '|' and backslash in the tagset, so the storage has to cover the
- * worst case (2x) of the historical unescaped budget.  Sizing it to the
- * unescaped budget would silently drop any series whose tags are rich in those
- * separators.
- */
+// Escaping '=', '|' and backslash can double the raw tagset length.
 #define EXT_TAGSET_KEY_RAW_MAX 1024
 #define EXT_TAGSET_KEY_MAX     (EXT_TAGSET_KEY_RAW_MAX * 2 + 1)
 
 typedef struct SUidIndexEntry {
-  uint64_t groupId;
-  char     tagsetKey[EXT_TAGSET_KEY_MAX]; /* escaped "col1=val1|col2=val2|..."; empty for MySQL/PG */
-  SArray  *partitionValues; /* SArray<SStreamGroupValue>; owned */
+  uint64_t    groupId;
+  // Borrowed from pTagsetIndex until reset or close. NULL for no tags.
+  const char *tagsetKey;
+  // Owned PARTITION BY values cached for GROUP_COL_VALUE_PULL.
+  SArray     *partitionValues;
 } SUidIndexEntry;
 
 /*

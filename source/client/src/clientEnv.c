@@ -595,6 +595,10 @@ void destroyTscObj(void *pObj) {
   // pTxnSuidMap values are char[] copied inline by the hash  -  no per-entry free needed.
   taosHashCleanup(pTscObj->pTxnSuidMap);
   pTscObj->pTxnSuidMap = NULL;
+  // Release the per-connection session metric reference only when the last
+  // reference to the connection is gone, so in-flight requests can no longer
+  // read pTscObj->pSessMetric from worker threads.
+  (void)tscUnrefSessMetric(pTscObj);
   (void)taosThreadMutexDestroy(&pTscObj->mutex);
   taosMemoryFree(pTscObj);
 
@@ -722,6 +726,8 @@ int32_t createRequest(uint64_t connId, int32_t type, int64_t reqid, SRequestObj 
   }
   (*pRequest)->msgBufLen = ERROR_MSG_BUF_DEFAULT_SIZE;
   TSC_ERR_JRET(tsem_init(&(*pRequest)->body.rspSem, 0, 0));
+  TSC_ERR_JRET(tsem_init(&(*pRequest)->prefetchSem, 0, 0));
+  TSC_ERR_JRET(taosThreadMutexInit(&(*pRequest)->prefetchLock, NULL));
   TSC_ERR_JRET(registerRequest(*pRequest, pTscObj));
 
   return TSDB_CODE_SUCCESS;
@@ -880,7 +886,15 @@ void clientGetRequestPhaseSnapshot(SRequestObj *pReq, int32_t *pPhase, int64_t *
 }
 
 void doFreeReqResultInfo(SReqResultInfo *pResInfo) {
-  taosMemoryFreeClear(pResInfo->pRspMsg);
+  if (pResInfo->pRspMsg != NULL) {
+    if (pResInfo->pRspRpcOwned) {
+      rpcFreeCont((void*)pResInfo->pRspMsg);
+      pResInfo->pRspMsg = NULL;
+    } else {
+      taosMemoryFreeClear(pResInfo->pRspMsg);
+    }
+    pResInfo->pRspRpcOwned = 0;
+  }
   taosMemoryFreeClear(pResInfo->length);
   taosMemoryFreeClear(pResInfo->row);
   taosMemoryFreeClear(pResInfo->pCol);
@@ -982,6 +996,7 @@ void doDestroyRequest(void *p) {
 
   int64_t nextReqRefId = pRequest->relation.nextRefId;
 
+  tscPrefetchStop(pRequest);
   // safety net: a request that never got its callback must not keep its txn's statement slot
   tscTxnReleaseStmtSlot(pRequest);
 
@@ -999,11 +1014,17 @@ void doDestroyRequest(void *p) {
   if (TSDB_CODE_SUCCESS != tsem_destroy(&pRequest->body.rspSem)) {
     tscError("failed to destroy semaphore");
   }
+  if (TSDB_CODE_SUCCESS != tsem_destroy(&pRequest->prefetchSem)) {
+    tscError("failed to destroy prefetch semaphore");
+  }
+  (void)taosThreadMutexDestroy(&pRequest->prefetchLock);
 
-  SSessParam para = {.type = SESSION_MAX_CONCURRENCY, .value = -1, .noCheck = 1};
-  code = tscUpdateSessMetric(pRequest->pTscObj, &para);
-  if (TSDB_CODE_SUCCESS != code) {
-    tscError("failed to update session metric, code:%s", tstrerror(code));
+  if (pRequest->sessConcurrencyCounted) {
+    SSessParam para = {.type = SESSION_MAX_CONCURRENCY, .value = -1, .noCheck = 1};
+    code = tscUpdateSessMetric(pRequest->pTscObj, &para);
+    if (TSDB_CODE_SUCCESS != code) {
+      tscError("failed to update session metric, code:%s", tstrerror(code));
+    }
   }
 
   taosArrayDestroy(pRequest->tableList);
@@ -1050,6 +1071,7 @@ void destroyRequest(SRequestObj *pRequest) {
 
 void taosStopQueryImpl(SRequestObj *pRequest) {
   pRequest->killed = true;
+  tscPrefetchStop(pRequest);
 
   // It is not a query, no need to stop.
   if (NULL == pRequest->pQuery || QUERY_EXEC_MODE_SCHEDULE != pRequest->pQuery->execMode) {

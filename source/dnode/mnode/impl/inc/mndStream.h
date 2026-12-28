@@ -126,7 +126,19 @@ static const char* gMndStreamState[] = {"X", "W", "N"};
 typedef enum EStreamRawUpdateKind {
   MND_STREAM_RAW_UPDATE_FULL = 0,
   MND_STREAM_RAW_UPDATE_RECALC_PATCH = 1,
+  MND_STREAM_RAW_UPDATE_PLAN = 2,
+  MND_STREAM_RAW_HANDOFF_LIFECYCLE = 3,
+  MND_STREAM_RAW_HANDOFF_ROLLBACK = 4,
+  MND_STREAM_RAW_UPDATE_SNODE = 5,
+  // Old stream rows have no trailing update kind and carry the sNode owner.
+  MND_STREAM_RAW_LEGACY_FULL = 6,
+  MND_STREAM_RAW_UPDATE_LIFECYCLE = 7,
 } EStreamRawUpdateKind;
+
+typedef struct SStreamSnodeReassign {
+  char    name[TSDB_STREAM_FNAME_LEN];
+  int64_t streamId;
+} SStreamSnodeReassign;
 
 #define GOT_SNODE(_snodeId) ((_snodeId) != 0)
 #define STREAM_IS_RUNNING(_ss) ((_ss)->triggerTask && STREAM_STATUS_RUNNING == (_ss)->triggerTask->status)
@@ -304,6 +316,7 @@ typedef struct SStmRecalcRecord {
   int32_t               retryOrdinal;
   int32_t               errorCode;
   char                  errorText[MND_STREAM_RECALC_MESSAGE_LEN];
+  bool                  notifyHistory;
   bool                  typedStatusKnown;
   bool                  hidden;
   bool                  visible;
@@ -340,6 +353,7 @@ typedef struct SStmStatus {
   int64_t           deployTimes;
   int64_t           lastActionTs;
   int32_t           fatalError;
+  int32_t           lastReaderError;
   char*             extraErrMsg;
   // Remote-side detail of the last external-reader schema failure.  The stop
   // path publishes it as extraErrMsg so information_schema shows the external
@@ -426,6 +440,7 @@ typedef struct SStmVgroupStatus {
 
 typedef struct SStmTaskToDeployExt {
   volatile bool   deployed;
+  bool            payloadDisowned;  // true after ownership transfers to the live queue
   bool            ownsExtSpec;
 #ifdef TD_ENTERPRISE
   struct SStmExtSchema* remoteSchema;  // Pins the immutable retry spec while queued.
@@ -482,6 +497,7 @@ typedef struct SStmGrpCtx {
 
   int32_t           tidx;
   bool              runtimeExpired;  // A reader request resumed in another leadership epoch.
+  SArray**          ppRecalcRestoreLogs;  // Owned by the heartbeat handler.
 
   // status update
   int32_t          taskNum;
@@ -503,6 +519,7 @@ typedef struct SStmGrpCtx {
   
   SHashObj*        deployStm;
   SHashObj*        actionStm;
+  SArray*          deferredNotifyTargets;  // Released only after heartbeat response encoding.
 } SStmGrpCtx;
 
 typedef struct SStmThreadCtx {
@@ -543,7 +560,20 @@ typedef enum EStreamLifecycleAction {
   MND_STREAM_LIFECYCLE_START = 1,
   MND_STREAM_LIFECYCLE_STOP = 2,
   MND_STREAM_LIFECYCLE_DROP = 3,
+  MND_STREAM_LIFECYCLE_CREATE = 4,
 } EStreamLifecycleAction;
+
+// Streams whose task deployment must outlive the drop decision: their runtime teardown runs only
+// after the transaction commits, so a rollback leaves a stream that is still running.
+typedef struct SStreamDropBatchEntry {
+  int64_t streamId;
+  char    streamName[TSDB_STREAM_FNAME_LEN];
+} SStreamDropBatchEntry;
+
+typedef struct SStreamDropBatchTransParam {
+  int32_t              numOfStreams;
+  SStreamDropBatchEntry entries[];  // heap; owned by the transaction
+} SStreamDropBatchTransParam;
 
 typedef struct SStreamLifecycleTransParam {
   int64_t streamId;
@@ -584,6 +614,7 @@ typedef struct SStmRuntime {
   SStmThreadCtx*    tCtx;
 
   // ST
+  SHashObj*        reloadHolds;  // streamId => frozen task generation during online reload
   SHashObj*        streamMap;  // streamId => SStmStatus
   SHashObj*        taskMap;    // streamId + taskId => SStmTaskStatus*
   SHashObj*        vgroupMap;  // vgId => SStmVgroupStatus (only reader tasks)
@@ -625,6 +656,8 @@ int32_t  doCreateTrans(SMnode *pMnode, SStreamObj *pStream, SRpcMsg *pReq, ETrnC
                        const char *pMsg, STrans **pTrans1);
 int32_t  mndPersistTransLog(SStreamObj *pStream, STrans *pTrans, int32_t status);
 SSdbRaw *mndStreamActionEncode(SStreamObj *pStream);
+SSdbRaw *mndStreamEncodeTxnMarker(const SStreamObj *snapshot);
+int32_t mndStreamTransAppendTxnMarker(const SStreamObj *snapshot, STrans *trans);
 int32_t  mndValidateStreamTimeConfig(const SCMCreateStreamReq* pCreate);
 
 int32_t mndGetStreamObj(SMnode *pMnode, int64_t streamId, SStreamObj **pStream);
@@ -637,12 +670,40 @@ int32_t mndStreamSetStopStreamTasksActions(SMnode* pMnode, STrans *pTrans, uint6
 
 int32_t msmInitRuntimeInfo(SMnode *pMnode);
 int32_t mndStreamTransAppend(SStreamObj *pStream, STrans *pTrans, int32_t status);
+int32_t mndStreamTransAppendSnodeUpdate(SStreamObj *pStream, int32_t snodeId, STrans *pTrans);
+int32_t mndProcessStreamHandoff(SRpcMsg* rpc);
+void mndFormatReloadAction(const STrans *trans, char *buf, size_t capacity);
+void mndCancelReloadBatchChild(SMnode *mnode, STrans *parent);
+int32_t mndVerifyReloadProbe(SRpcMsg* rpc);
+int32_t mndGetReloadStepFailure(STrans* trans, bool* rollbackPending);
+int32_t mndBuildReloadStepFailure(int32_t error, bool rollbackPending, bool safeStopped, SRpcMsg* rsp);
+bool mndCanStopReloadRecovery(const STrans* trans);
+int32_t mndCheckReloadRecoveryStop(SMnode* mnode, const STrans* trans);
+int32_t mndApplyReloadRecoveryStop(SMnode* mnode, const STrans* trans);
+int32_t mndWriteReloadRecoveryStopped(SSdb* db, SStreamObj* stream);
+int32_t mndAppendStreamHandoffRow(SStreamObj* row, SCMCreateStreamReq* plan, uint64_t revision, int64_t operation,
+                                  int32_t floor, bool stop, int8_t kind, ETrnStage stage, STrans* trans);
+int32_t mndStreamTransAppendPlan(SStreamObj* stream, SCMCreateStreamReq* plan, int64_t operation, int32_t checkpointVersion, STrans* trans);
+int32_t mndStreamValidateDefinition(SMnode* mnode, SRpcMsg* rpc, SCMCreateStreamReq* plan);
+int32_t mndStreamGetExtTriggerSpec(const SCMCreateStreamReq* create, const SStreamExtTriggerSpec** trigger);
+int32_t mndStreamValidateReloadPlan(const SCMCreateStreamReq* old, const SCMCreateStreamReq* plan, char* message,
+                                    size_t capacity);
+int32_t mndStreamCheckReloadCheckpoint(SMnode* mnode, SStreamObj* stream, int32_t* version);
+int32_t mndAppendReloadTriggerPreparation(SMnode* mnode, const SStmTaskDeploy* task, STrans *trans);
+int32_t mndStreamCheckReloadDeployment(SMnode* mnode, SStreamObj* stream, SCMCreateStreamReq* plan, STrans *trans);
+int32_t mndProcessReloadStream(SRpcMsg* rpc);
+int32_t mndProcessReloadStreamStep(SRpcMsg* rpc);
+bool    mndReloadStepNeedsReceipt(SMnode *mnode, const STrans *child);
+void    mndLogReloadBatchSummary(const STrans* trans, int32_t accounted);
+void    mndLogReloadStepResult(const STrans* trans, const STransAction* action);
 int32_t mndStreamTransAppendLifecycleUpdate(SStreamObj* pStream, int8_t userStopped, int64_t updateTime,
                                             STrans* pTrans);
 int32_t mndStreamTransAppendRecalcUpdate(SStreamObj* pStream, uint64_t revision, SArray* pRequests, STrans* pTrans,
                                          int32_t status);
 int32_t mndStreamCreateTrans(SMnode *pMnode, SStreamObj *pStream, SRpcMsg *pReq, ETrnConflct conflict, const char *name, STrans **ppTrans);
 void    mndStreamLifecycleTransStopped(SMnode* pMnode, void* param, int32_t paramLen);
+void    mndStreamDropBatchTransStopped(SMnode* pMnode, void* param, int32_t paramLen);
+void    mndStreamCreateMarkerStopped(SMnode* pMnode, void* param, int32_t paramLen);
 // viewerTxnId: the requesting connection's txn (0 = none). Used to report pending_create /
 // pending_drop to the owning txn only; other connections see the real runtime status.
 int32_t mstSetStreamAttrResBlock(SMnode *pMnode, SStreamObj *pStream, SSDataBlock *pBlock, int32_t numOfRows,
@@ -677,7 +738,7 @@ void    mstClearTaskMetrics(SStmTaskStatus* pStatus);
 int64_t mstBumpTaskSeriousId(SStmTaskStatus* pStatus);
 int32_t mstCopyTriggerRuntimeStatus(SStmTaskStatus* pStatus, const SSTriggerRuntimeStatus* pTrigger);
 void    mstDestroySStmTaskStatus(void* param);
-void msmClearStreamToDeployMaps(SStreamHbMsg* pHb);
+void msmClearStreamToDeployMaps(SStreamHbMsg* pHb, SArray* deferredNotifyTargets);
 void msmCleanStreamGrpCtx(SStreamHbMsg* pHb);
 int32_t msmHandleStreamHbMsg(SMnode* pMnode, int64_t currTs, SStreamHbMsg* pHb, SRpcMsg *pReq, SRpcMsg* pRspMsg);
 void msmEncodeStreamHbRsp(int32_t code, SRpcHandleInfo *pRpcInfo, SMStreamHbRspMsg* pRsp, SRpcMsg* pMsg);
@@ -686,8 +747,20 @@ bool mndStreamActionDequeue(SStmActionQ* pQueue, SStmQNode **param);
 int32_t mstEnqueueAction(SStmActionQ* queue, const SStmQNode* action);
 void msmHandleBecomeLeader(SMnode *pMnode);
 void msmHandleBecomeNotLeader(SMnode *pMnode);
+typedef enum {
+  MST_RELOAD_RETAIN,
+  MST_RELOAD_REATTACH,
+  MST_RELOAD_RELEASE
+} EStmReloadAction;
+
+bool mndStreamReloadInProgress(SMnode* mnode, int64_t streamId);
+bool mndStreamOwnsFirstReloadFreeze(SMnode* mnode, const SStmTaskStatusMsg* task);
+int32_t msmSwitchReloadTasks(SMnode* mnode, SStreamObj* stream, const SStreamReloadProbe* probe,
+                             EStmReloadAction action);
+bool msmRetireReloadDeployment(SMnode* pMnode, int64_t streamId, const SStmTaskId* expected);
 void msmUndeployStream(SMnode* pMnode, int64_t streamId, char* streamName);
-int32_t msmRecalcStream(SMnode* pMnode, SStreamObj* pStream, const STimeWindow* pRange, const SRpcMsg* pReq);
+int32_t msmRecalcStream(SMnode* pMnode, SStreamObj* pStream, const STimeWindow* pRange, bool notifyHistory,
+                         const SRpcMsg* pReq);
 int32_t mstIsStreamDropped(SMnode *pMnode, int64_t streamId, bool* dropped);
 bool mstWaitLock(SRWLatch* pLock, bool readLock);
 #ifdef TD_ENTERPRISE
@@ -746,6 +819,29 @@ typedef struct {
 
 int32_t         msmGetTrigOReaderSize(SArray* pOReaders);
 SStmTaskStatus* msmNextTrigOReader(SArray* blocks, SStmOrigReaderIter* iter);
+
+// Stream notification object persistence (DS 6.5, FS 4). The notify super
+// table and child tables have one fixed identity and schema; create, write and
+// drop all derive it from these helpers.
+int32_t mndStreamNotifyCtbName(int64_t streamId, char* buf, int32_t bufLen);
+void    mndStreamNotifyBuildStbSchema(SSchema* pCols, SSchema* pTags);
+bool    mndStreamNotifySchemaCompatible(const SSchema* pCols, int32_t numOfCols, const SSchema* pTags,
+                                        int32_t numOfTags);
+int32_t mndStreamNotifyEnsureStb(SMnode* pMnode, STrans* pTrans, SDbObj* pDb, txn_id_t txnId, int64_t* pStbUid,
+                                int32_t* pTagVer, int32_t* pColVer, bool outputStbPending, bool* pStbCreated);
+int32_t mndStreamNotifyPrepareObjects(SMnode* pMnode, STrans* pTrans, SCMCreateStreamReq* pCreate, txn_id_t txnId,
+                                     bool outputStbPending, bool* pStbCreated);
+// Deploy-time sink identity of pStream: the super table/child table identity assigned at create
+// time plus the fixed row layout. *ppTarget is NULL when the feature is off; the caller frees it.
+int32_t mndStreamNotifyBuildDeployTarget(SStreamObj* pStream, SStreamNotifyPersistTarget** ppTarget);
+// Requires a current notification capability from every registered dnode.
+int32_t msmResolveNotifyDeployVgroup(SMnode* mnode, const SStreamNotifyPersistTarget* target, int64_t streamId,
+                                    int32_t* resolvedVgId);
+// Task teardown for one dropped stream. A stream that persists notifications must not be undeployed
+// before the drop commits, because a rollback cannot bring its tasks back; it is collected here and
+// terminated by the transaction stop callback instead.
+int32_t mndStreamDeferDropUndeploy(SMnode* pMnode, SStreamObj* pStream, SArray** ppBatch);
+int32_t mndStreamFlushDropUndeploy(STrans* pTrans, SArray** ppBatch);
 
 #ifdef __cplusplus
 }

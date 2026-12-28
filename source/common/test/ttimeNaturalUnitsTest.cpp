@@ -26,6 +26,19 @@ static_assert(PerformanceClock::is_steady, "Performance tests require a steady c
 constexpr int64_t kMaxMonthsAtMillisecondPrecision = 3509654504;
 constexpr int64_t kMaxYearsAtMillisecondPrecision = 292471208;
 
+TEST(TimePrecision, Compatibility) {
+  for (int8_t src = -1; src <= TSDB_MAX_PRECISION + 1; ++src) {
+    for (int8_t dst = -1; dst <= TSDB_MAX_PRECISION + 1; ++dst) {
+      bool valid = src >= 0 && dst >= 0 && src <= TSDB_MAX_PRECISION &&
+                   dst <= TSDB_MAX_PRECISION;
+      EXPECT_EQ(valid && src <= dst,
+                isTimePrecisionCompatible(src, dst, TS_PRECISION_NO_LOSS));
+      EXPECT_EQ(valid && src == dst,
+                isTimePrecisionCompatible(src, dst, TS_PRECISION_EXACT));
+    }
+  }
+}
+
 /**
  * Test suite for natural time unit boundary alignment
  *
@@ -391,6 +404,140 @@ TEST_F(TimeNaturalUnitsTest, TruncateWeekOffsetKeepsCalendarSlidingPhaseAcrossDs
   EXPECT_EQ(second, makeTimestampAt(2024, 3, 18, 0, 0, 0, ny));
   EXPECT_EQ(getNextTimeWindowStart(&interval, first, TSDB_ORDER_ASC), second);
   tzfree(ny);
+}
+
+TEST_F(TimeNaturalUnitsTest, TruncateNewYorkDayBeforeLocalEpoch) {
+  timezone_t ny = tzalloc("America/New_York");
+  ASSERT_NE(ny, nullptr);
+  for (int8_t precision : {TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO,
+                           TSDB_TIME_PRECISION_NANO}) {
+    SCOPED_TRACE(static_cast<int>(precision));
+    SInterval iv = {};
+    iv.timezone = ny;
+    iv.intervalUnit = iv.slidingUnit = 'd';
+    iv.precision = precision;
+    int64_t hour = 3600LL * TSDB_TICK_PER_SECOND(precision);
+    iv.interval = iv.sliding = 24 * hour;
+    auto midnight = [&](int y, int m, int d) {
+      return makeTimestampAt(y, m, d, 0, 0, 0, ny, precision);
+    };
+    auto check = [&](int64_t start, int64_t end) {
+      SCOPED_TRACE(start);
+      EXPECT_EQ(taosTimeTruncate(end - hour, &iv), start);
+      EXPECT_EQ(taosTimeTruncate(end - 1, &iv), start);
+      EXPECT_EQ(taosTimeTruncate(end, &iv), end);
+    };
+    check(midnight(1960, 1, 3), midnight(1960, 1, 4));
+    check(midnight(1969, 4, 27), midnight(1969, 4, 28));
+    check(midnight(1969, 10, 26), midnight(1969, 10, 27));
+    check(midnight(1969, 12, 31), midnight(1970, 1, 1));
+
+    iv.offset = 4 * hour;
+    iv.offsetUnit = 'h';
+    auto checkOffset = [&](int m, int d) {
+      int64_t ts = makeTimestampAt(1969, m, d, 23, 0, 0, ny, precision);
+      int64_t start = makeTimestampAt(1969, m, d, 4, 0, 0, ny, precision);
+      EXPECT_EQ(taosTimeTruncate(ts, &iv), start);
+    };
+    checkOffset(4, 27);
+    checkOffset(10, 26);
+  }
+  tzfree(ny);
+}
+
+TEST_F(TimeNaturalUnitsTest, TruncateShanghaiDaysAfterDstChanges) {
+  timezone_t sh = tzalloc("Asia/Shanghai");
+  ASSERT_NE(sh, nullptr);
+  SInterval iv = {};
+  iv.timezone = sh;
+  iv.intervalUnit = iv.slidingUnit = 'd';
+  for (int8_t precision : {TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO,
+                           TSDB_TIME_PRECISION_NANO}) {
+    SCOPED_TRACE(static_cast<int>(precision));
+    iv.precision = precision;
+    int64_t day = 86400LL * TSDB_TICK_PER_SECOND(precision);
+    iv.sliding = day;
+    auto check = [&](int m, int d) {
+      auto at = [&](int date, int hour) {
+        return makeTimestampAt(1986, m, date, hour, 0, 0, sh, precision);
+      };
+      iv.interval = day;
+      EXPECT_EQ(taosTimeTruncate(at(d + 1, 12), &iv), at(d + 1, 0));
+      EXPECT_EQ(taosTimeTruncate(at(d + 2, 0) - 1, &iv), at(d + 1, 0));
+      iv.interval = 3 * day;
+      EXPECT_EQ(taosTimeTruncate(at(d + 3, 12), &iv), at(d + 1, 0));
+    };
+    check(5, 4);
+    check(9, 14);
+    EXPECT_EQ(taosTimeTruncate(INT64_MIN + 1, &iv), INT64_MIN + 1);
+  }
+  tzfree(sh);
+}
+
+TEST_F(TimeNaturalUnitsTest, CalendarDayBoundariesAcrossTransitions) {
+  for (int8_t precision : {TSDB_TIME_PRECISION_MILLI, TSDB_TIME_PRECISION_MICRO,
+                           TSDB_TIME_PRECISION_NANO}) {
+    SCOPED_TRACE(static_cast<int>(precision));
+    SInterval iv = {};
+    iv.intervalUnit = iv.slidingUnit = 'd';
+    iv.precision = precision;
+    const int64_t factor = TSDB_TICK_PER_SECOND(precision);
+    const int64_t day = 86400 * factor;
+    iv.interval = iv.sliding = day;
+    auto check = [&](const char* zone, int64_t midnight, int64_t length) {
+      SCOPED_TRACE(zone);
+      timezone_t tz = tzalloc(zone);
+      ASSERT_NE(tz, nullptr);
+      iv.timezone = tz;
+      TSKEY start = midnight * factor;
+      TSKEY next = start + length * factor;
+      EXPECT_EQ(taosTimeTruncate(start - 1, &iv), start - day);
+      EXPECT_EQ(taosTimeTruncate(start, &iv), start);
+      EXPECT_EQ(taosTimeTruncate(next - 1, &iv), start);
+      EXPECT_EQ(taosTimeGetIntervalEnd(start, &iv), next - 1);
+      EXPECT_EQ(getNextTimeWindowStart(&iv, start, TSDB_ORDER_ASC), next);
+      EXPECT_EQ(getNextTimeWindowStart(&iv, next, TSDB_ORDER_DESC), start);
+      tzfree(tz);
+    };
+    // Gaps of 15 and 60 minutes, then a repeated hour within the same date.
+    check("Asia/Kathmandu", 504901800, 85500);
+    check("America/Havana", 9954000, 82800);
+    check("America/Havana", 1604203200, 90000);
+
+    // In St. John's the clock went back to yesterday at 00:01.
+    timezone_t tz = tzalloc("America/St_Johns");
+    ASSERT_NE(tz, nullptr);
+    iv.timezone = tz;
+    TSKEY second = 562131000 * factor;
+    TSKEY prior = second - 25 * 3600 * factor;
+    EXPECT_EQ(taosTimeTruncate(second - 3600 * factor, &iv), prior);
+    EXPECT_EQ(taosTimeTruncate(second, &iv), second);
+    EXPECT_EQ(taosTimeGetIntervalEnd(prior, &iv), second - 1);
+    tzfree(tz);
+
+    tz = tzalloc("Pacific/Apia");
+    ASSERT_NE(tz, nullptr);
+    iv.timezone = tz;
+    TSKEY dec31 = 1325239200 * factor;
+    EXPECT_EQ(getNextTimeWindowStart(&iv, dec31, TSDB_ORDER_DESC), dec31 - day);
+    EXPECT_EQ(taosTimeGetIntervalEnd(dec31 - day, &iv), dec31 - 1);
+    iv.interval = 3 * day;
+    EXPECT_EQ(taosTimeTruncate(dec31 + day, &iv), dec31);
+    EXPECT_EQ(taosTimeGetIntervalEnd(dec31, &iv), dec31 + 3 * day - 1);
+    iv.interval = iv.sliding = 2 * day;
+    EXPECT_EQ(taosTimeTruncate(dec31, &iv), dec31);
+    EXPECT_EQ(getNextTimeWindowStart(&iv, dec31, TSDB_ORDER_ASC), dec31 + day);
+    tzfree(tz);
+
+    tz = tzalloc("America/New_York");
+    ASSERT_NE(tz, nullptr);
+    iv.timezone = tz;
+    iv.interval = 3 * day;
+    iv.sliding = day;
+    TSKEY apr25 = -368823600LL * factor;
+    EXPECT_EQ(taosTimeTruncate(apr25 + day - 1, &iv), apr25 - 2 * day);
+    tzfree(tz);
+  }
 }
 
 TEST_F(TimeNaturalUnitsTest, TruncateWeekBeforeEpochUsesFloorPhase) {

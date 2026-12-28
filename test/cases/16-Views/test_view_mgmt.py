@@ -60,6 +60,7 @@ class TestViewMgmt:
         """
 
         self.prepare_data()
+        self.check_window_offset_view()
         tdLog.info(f"================== start view management tests")
         self.privilege_basic_view()
         self.privilege_nested_view()
@@ -179,6 +180,16 @@ class TestViewMgmt:
         tdSql.execute(
             f"insert into ctb34 using st3 tags(4) values('2023-10-16 09:10:14', 3, 110224, 1102240);"
         )
+
+    def check_window_offset_view(self):
+        window_view = (
+            "create view testa.v_offset as select a.f from "
+            "(testa.cta11 a join testa.cta12 b on a.ts=b.ts) "
+            "left window join testa.cta13 c window_offset(0s,{})"
+        )
+        tdSql.error(window_view.format("1u"), expectedErrno=0x2673)
+        tdSql.execute(window_view.format("1a"))
+        tdSql.execute("drop view testa.v_offset")
 
     def privilege_basic_view(self):
         tdSql.connect("root")

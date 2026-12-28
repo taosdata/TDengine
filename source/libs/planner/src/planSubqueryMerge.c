@@ -49,7 +49,7 @@ SUBQUERY_CHECK_LAYOUT(SLimitNode, 24);
 SUBQUERY_CHECK_LAYOUT(SNodeListNode, 376);
 SUBQUERY_CHECK_LAYOUT(SWhenThenNode, 384);
 SUBQUERY_CHECK_LAYOUT(SCaseWhenNode, 408);
-SUBQUERY_CHECK_LAYOUT(SIntervalWindowNode, 80);
+SUBQUERY_CHECK_LAYOUT(SIntervalWindowNode, 88);
 SUBQUERY_CHECK_LAYOUT(SSessionWindowNode, 24);
 SUBQUERY_CHECK_LAYOUT(SCountWindowNode, 40);
 SUBQUERY_CHECK_LAYOUT(SFillNode, 56);
@@ -265,6 +265,7 @@ static bool subqueryFunctionEqual(const SFunctionNode* a, const SFunctionNode* b
       fmIsVolatileFunc(b->funcId) || fmIsBlockDistFunc(a->funcId) || fmIsBlockDistFunc(b->funcId) ||
       fmIsDBUsageFunc(a->funcId) || fmIsDBUsageFunc(b->funcId) || fmIsPlaceHolderFunc(a->funcId) ||
       fmIsPlaceHolderFunc(b->funcId) || a->funcType == FUNCTION_TYPE_RAND || b->funcType == FUNCTION_TYPE_RAND ||
+      fmIsSampleM4(a) || fmIsSampleM4(b) ||
       a->funcType == FUNCTION_TYPE_SAMPLE || b->funcType == FUNCTION_TYPE_SAMPLE ||
       a->funcType == FUNCTION_TYPE_UDF || b->funcType == FUNCTION_TYPE_UDF ||
       a->pSrcFuncRef != NULL || b->pSrcFuncRef != NULL) {
@@ -345,6 +346,10 @@ static bool subqueryJoinEqual(const SJoinTableNode* a, const SJoinTableNode* b, 
   return true;
 }
 
+static bool subqueryIsMembershipType(ESubQueryType type) {
+  return type == E_SUB_QUERY_COLUMN || subqueryCanPreprocessColumn(type);
+}
+
 static bool subquerySelectEqual(const SSelectStmt* a, const SSelectStmt* b) {
   // Each SELECT owns its bindings. Never resolve a column in an enclosing scope.
   const SSubqueryCompareContext scope = {.pLeftFrom = a->pFromTable, .pRightFrom = b->pFromTable};
@@ -360,7 +365,7 @@ static bool subquerySelectEqual(const SSelectStmt* a, const SSelectStmt* b) {
   // Translation has lowered quantified membership to IN/NOT IN operators.
   // The original ANY/ALL spelling does not change the produced column set;
   // consumer compatibility is checked separately before this comparison.
-  if (a->subQType != E_SUB_QUERY_COLUMN) {
+  if (!subqueryIsMembershipType(a->subQType)) {
     SUBQUERY_COMPARE_SCALAR(quantify);
   }
   SUBQUERY_COMPARE_SCALAR(isDistinct);
@@ -459,7 +464,7 @@ static bool subquerySetOperatorEqual(const SSetOperator* a, const SSetOperator* 
   }
   SUBQUERY_COMPARE_SCALAR(opType);
   SUBQUERY_COMPARE_SCALAR(subQType);
-  if (a->subQType != E_SUB_QUERY_COLUMN) {
+  if (!subqueryIsMembershipType(a->subQType)) {
     SUBQUERY_COMPARE_SCALAR(quantify);
   }
   SUBQUERY_COMPARE_SCALAR(precision);
@@ -634,6 +639,7 @@ bool planSubqueryCanShare(const SNode* a, const SNode* b) {
   } else {
     return false;
   }
+  if (subqueryCanPreprocessColumn(subQType)) return subqueryNodeEqual(a, b, NULL);
   switch (subQType) {
     case E_SUB_QUERY_SCALAR:
     case E_SUB_QUERY_COLUMN:

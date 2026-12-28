@@ -80,6 +80,16 @@ int32_t spillDistinctSetCreate(SSpillDistinctSet** ppSet, int8_t type, int32_t v
 int32_t spillDistinctSetCreateWithBuf(SSpillDistinctSet** ppSet, int8_t type, int32_t valueBytes,
                                       int64_t memThreshold, bool perResultRow, const char* id,
                                       SDiskbasedBuf** ppSharedBuf);
+
+// COUNT(DISTINCT) passes the original column width here and adds only keys
+// from taosEncodeHashKey with prefixLen zero. Values of at least 16 bytes
+// compare by 128-bit digest, including during spill replay. Other aggregates
+// use the constructors above to deduplicate and replay exact input bytes.
+int32_t spillDistinctCountSetCreate(SSpillDistinctSet** ppSet, int8_t type,
+                                    int32_t valueBytes, int64_t memThreshold,
+                                    bool perResultRow,
+                                    SDiskbasedBuf** ppSharedBuf);
+
 // When ppSharedBuf is supplied, the caller owns the shared buffer and must destroy it only after
 // every set created with that pointer has been destroyed. Set destruction only releases its pages.
 void    spillDistinctSetDestroy(SSpillDistinctSet* pSet);

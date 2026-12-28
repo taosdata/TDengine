@@ -1,8 +1,3 @@
-# rocksdb
-if(TD_USE_ROCKSDB)
-    add_subdirectory(rocksdb)
-endif()
-
 # cos
 #if(BUILD_WITH_COS)
 #    add_subdirectory(cos)

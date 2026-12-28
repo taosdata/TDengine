@@ -36,7 +36,23 @@ typedef struct SOperatorValueType {
   STypeMod selfTypeMod;
   STypeMod peerTypeMod;
   bool     timestampKey;
+  bool     binaryLiteralCompare;
 } SOperatorValueType;
+
+typedef enum {
+  SCL_BOUND_VALUE,
+  SCL_BOUND_EMPTY,
+  SCL_BOUND_FULL,
+} ESclBoundKind;
+
+typedef struct {
+  EOperatorType op;
+  int64_t       value;
+  ESclBoundKind kind;
+} SSclTimestampBound;
+
+int32_t sclNormalizeTimestampBound(int8_t keyPrec, int8_t valuePrec,
+                                   SSclTimestampBound *bound);
 
 typedef struct SScalarStreamCtx {
   const SStreamRuntimeFuncInfo* pStreamRuntimeFuncInfo; // used for stream pesudo funcs, it contains the output values for pesudo-funcs
@@ -70,6 +86,10 @@ typedef struct SScalarCtx {
   int32_t            correlationStart;
   int32_t            correlationEnd;
   int64_t            correlationChargedBytes;  // memory reserved for correlation result vectors
+  // Window range for window pseudo columns (_wstart/_wend/_wduration).
+  bool               hasWinInfo;
+  int64_t            winStartTs;
+  int64_t            winEndTs;
 } SScalarCtx;
 
 #define SCL_DATA_TYPE_DUMMY_HASH 9000
@@ -185,6 +205,7 @@ int32_t sclConvertToTsValueNode(int8_t precision, SValueNode* valueNode);
 #define GET_PARAM_SCALE(_c)    ((_c)->columnData->info.scale)
 
 int32_t doVectorCompare(SSclCompareCtx* pCtx);
+int32_t sclBinaryCompareKey(const void* value, int32_t type, char** key, int32_t* length);
 int32_t vectorCompareImpl(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t startIndex,
                           int32_t numOfRows, int32_t optr);
 int32_t vectorCompare(SScalarParam* pLeft, SScalarParam* pRight, SScalarParam *pOut, int32_t _ord, int32_t optr);

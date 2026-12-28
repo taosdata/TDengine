@@ -697,7 +697,17 @@ class TestJoinMixedNested:
         assert "`q`.`time_key` Order:" in keys["Left"], plan
         print("preserved JOIN primary time ................ [ passed ]")
 
-    def do_hash_join_input_order(self):
+    def check_nested_join_plan(self, plan, expected_joins, sort_order):
+        joins = list(re.finditer(r"-> ([A-Za-z ]+ Join) \(.*\balgo=(\w+)", plan))
+        assert [join.groups() for join in joins] == expected_joins, plan
+        # Only a Sort between the outer Merge and the inner JOIN orders its output.
+        outer_input = plan[joins[0].end():joins[1].start()]
+        assert f"-> Sort input_order=unknown output_order={sort_order}" in outer_input, plan
+
+    def do_hash_join_input_order(self, key, key_type, algo):
+        tdSql.query(f"select {key} from b order by ts")
+        tdSql.checkRows(3)
+        assert tdSql.checkDataType(0, 0, key_type), (key, tdSql.getType(0))
         sql = (
             "q.v, c.v from (select /*+ HASH_JOIN() */ a.ts, a.v from "
             "(select * from a order by ts desc limit 10) a join "
@@ -706,13 +716,16 @@ class TestJoinMixedNested:
             "(select * from c order by ts desc limit 10) c on q.ts = c.ts"
         )
         expected = [(0, 0), (1, 9), (2, 19)]
-        for key, algo in (("2 - b.v", "Theta"), ("cast(2 - b.v as bigint)", "Hash")):
-            query = sql.format(key=key)
-            self.check_rows("select " + query, expected)
-            forced_merge = "select /*+ MERGE_JOIN() */ " + query
-            self.check_rows(forced_merge, expected)
-            tdSql.query("explain " + forced_merge)
-            assert any(f"algo={algo}" in row[0] for row in tdSql.queryResult), tdSql.queryResult
+        query = sql.format(key=key)
+        self.check_rows("select " + query, expected)
+        forced_merge = "select /*+ MERGE_JOIN() */ " + query
+        self.check_rows(forced_merge, expected)
+        tdSql.query("explain verbose true " + forced_merge)
+        plan = "\n".join(str(row[0]) for row in tdSql.queryResult)
+        tdLog.info(f"key={key}, type={key_type}, algo={algo}\n{forced_merge}\n{plan}")
+        self.check_nested_join_plan(
+            plan, [("Left Join", "Merge"), ("Inner Join", algo)], sort_order="desc"
+        )
         print("Hash JOIN input order ..................... [ passed ]")
 
     def do_hash_join_output_order(self):
@@ -937,7 +950,10 @@ class TestJoinMixedNested:
         finally:
             tdSql.execute(f"drop database if exists {db}")
 
-    def do_hash_join_stored_order(self):
+    def do_hash_join_stored_order(self, key, key_type, algo):
+        tdSql.query(f"select {key} from d order by ts")
+        tdSql.checkRows(3)
+        assert tdSql.checkDataType(0, 0, key_type), (key, tdSql.getType(0))
         sql = (
             "q.v, c.v from (select /*+ HASH_JOIN() */ a.ts, a.v "
             "from ((select * from a order by ts asc limit 10) a "
@@ -945,13 +961,18 @@ class TestJoinMixedNested:
             "join d on a.v = {key}) q left join c on q.ts = c.ts"
         )
         expected = [(0, 0), (1, 9), (2, 19)]
-        for key, algo in (("2 - d.v", "Theta"), ("cast(2 - d.v as bigint)", "Hash")):
-            query = sql.format(key=key)
-            self.check_rows("select " + query, expected)
-            forced_merge = "select /*+ MERGE_JOIN() */ " + query
-            self.check_rows(forced_merge, expected)
-            tdSql.query("explain " + forced_merge)
-            assert any(f"algo={algo}" in row[0] for row in tdSql.queryResult), tdSql.queryResult
+        query = sql.format(key=key)
+        self.check_rows("select " + query, expected)
+        forced_merge = "select /*+ MERGE_JOIN() */ " + query
+        self.check_rows(forced_merge, expected)
+        tdSql.query("explain verbose true " + forced_merge)
+        plan = "\n".join(str(row[0]) for row in tdSql.queryResult)
+        tdLog.info(f"key={key}, type={key_type}, algo={algo}\n{forced_merge}\n{plan}")
+        self.check_nested_join_plan(
+            plan,
+            [("Left Join", "Merge"), ("Inner Join", algo), ("Left ASOF Join", "Merge")],
+            sort_order="asc",
+        )
         print("Hash JOIN stored order .................... [ passed ]")
 
     def do_semi_matching_time_order(self, right):
@@ -1129,11 +1150,19 @@ class TestJoinMixedNested:
         assert "`q`.`preserved_time` Order:" in keys["Left"], plan
         print("SEMI JOIN nullable time ................... [ passed ]")
 
-    def test_hash_join_stored_order(self, join_regression_data):
-        """Reject stale ordering above a Hash JOIN
+    @pytest.mark.parametrize("key, key_type, algo", [
+        # Integer subtraction now returns BIGINT; DOUBLE retains Theta fallback.
+        pytest.param("2 - d.v", "BIGINT", "Hash", id="integer-hash"),
+        pytest.param("cast(2 - d.v as double)", "DOUBLE", "Theta", id="double-theta"),
+        pytest.param("cast(2 - d.v as bigint)", "BIGINT", "Hash", id="bigint-hash"),
+    ])
+    def test_hash_join_stored_order(self, join_regression_data, key, key_type, algo):
+        """Reject stale ordering above a Hash or Theta JOIN
 
-        1. Feed an ordered ASOF subtree into a non-time Hash JOIN
+        1. Feed an ordered ASOF subtree into a non-time Hash or Theta JOIN
         2. Join its unordered output to a bare scan without losing matches
+        3. Verify BIGINT arithmetic uses Hash and explicit DOUBLE falls back to Theta
+        4. Check the outer Merge, inner algorithm, ASOF Merge and ascending re-sort
 
         Catalog:
             - Query:Join
@@ -1146,8 +1175,9 @@ class TestJoinMixedNested:
 
         History:
             - 2026-09-23 Tony Zhang Cover the stored order fallback
+            - 2026-12-23 chenhaoran Verify the ASOF join type and ascending sort
         """
-        self.do_hash_join_stored_order()
+        self.do_hash_join_stored_order(key, key_type, algo)
 
     @pytest.mark.parametrize("right", [False, True])
     def test_semi_join_nullable_time(self, join_regression_data, right):
@@ -1197,11 +1227,19 @@ class TestJoinMixedNested:
         """
         self.do_preserved_join_primary_time(time_expr, expected)
 
-    def test_hash_join_input_order(self, join_regression_data):
-        """Preserve matches when sorted leaves feed an unordered Hash JOIN
+    @pytest.mark.parametrize("key, key_type, algo", [
+        # Integer subtraction now returns BIGINT; DOUBLE retains Theta fallback.
+        pytest.param("2 - b.v", "BIGINT", "Hash", id="integer-hash"),
+        pytest.param("cast(2 - b.v as double)", "DOUBLE", "Theta", id="double-theta"),
+        pytest.param("cast(2 - b.v as bigint)", "BIGINT", "Hash", id="bigint-hash"),
+    ])
+    def test_hash_join_input_order(self, join_regression_data, key, key_type, algo):
+        """Preserve matches when sorted leaves feed an unordered Hash or Theta JOIN
 
-        1. Permute timestamp order through a non-time Hash JOIN condition
+        1. Permute timestamp order through a non-time Hash or Theta JOIN condition
         2. Check default LEFT JOIN and explicit Merge against complete rows
+        3. Verify BIGINT arithmetic uses Hash and explicit DOUBLE falls back to Theta
+        4. Check the outer Merge, inner algorithm and descending re-sort
 
         Catalog:
             - Query:Join
@@ -1215,8 +1253,9 @@ class TestJoinMixedNested:
         History:
             - 2026-09-23 Tony Zhang Cover default JOIN over unordered Hash
               output
+            - 2026-12-23 chenhaoran Verify join types and descending sort
         """
-        self.do_hash_join_input_order()
+        self.do_hash_join_input_order(key, key_type, algo)
 
     def test_hash_join_does_not_claim_sorted_output(
         self, join_regression_data

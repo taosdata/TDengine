@@ -112,12 +112,19 @@ typedef struct {
   EReplayMode mode;
   const char *inputs[REPLAY_MAX_INPUTS];
   int32_t     inputCount;
+  /* Redirect target; defaults to localhost:6030 when no endpoint maps are given. */
   const char *targetHost;
   uint16_t    targetPort;
   const char *endpointMaps[REPLAY_MAX_MAPS];
   int32_t     endpointMapCount;
-  const char *creds[REPLAY_MAX_CREDS];
+  /* Credentials from -u/--user and -p/--password (defaults root/taosdata), or from
+   * TAOSREPLAY_USER_PASSWORD=user=password when neither option is given. When -u is
+   * given without -p, a matching environment entry supplies the password before the
+   * default taosdata fallback. */
+  const char *users[REPLAY_MAX_CREDS];
+  const char *passwords[REPLAY_MAX_CREDS];
   int32_t     credCount;
+  /* Report directory; defaults to the current directory (.). */
   const char *reportDir;
   /* export mode: "jsonl" (default) or "csv"; NULL output means stdout. */
   const char *exportFormat;
@@ -127,7 +134,9 @@ typedef struct {
   bool        allowIncomplete;
   /* Replay calls whose recorded async completion overlapped a later call on the same
    * thread, in recorded begin order. The overlap itself is not reproduced: the async
-   * APIs are reissued synchronously, so each call completes before the next begins. */
+   * APIs are reissued synchronously, so each call completes before the next begins.
+   * This is the default; --allow-sync-overlap clears it and restores the strict
+   * behaviour that refuses such a session. */
   bool        allowAsyncOverlap;
   bool        verbose;
   int32_t     unfinishedTimeoutSec;
@@ -139,15 +148,24 @@ typedef struct {
    *
    * A recorded write carries the instant it happened, so replaying the same session
    * twice writes the same primary keys and the second pass overwrites the first.
-   * --start-time rebases the recording instead of merely nudging it: the recorded
-   * absolute times are dropped and only the deltas between them survive.
+   * --start-time replays the recording on a shifted clock: the recorded wall clock
+   * at the timeline origin (wallOriginUs) maps to startTimeUs, so every write keeps
+   * the offset it had between its data timestamp and the wall clock when it was
+   * recorded (data_ts - write_wall_ts). Real-time samples therefore land near the
+   * replay clock while backfilled or out-of-order samples stay exactly as far behind
+   * the write instant as they were recorded.
    *
    * Round r (zero based) writes at
-   *   startTimeUs + (recorded_ts - dataMinUs) + r * (dataMaxUs - dataMinUs + 1ms)
-   * which is the single constant offset replayMain computes below. Because every
-   * recorded thread shares one timeline, that one offset also gives each thread its
-   * own anchor: the earliest write lands exactly on startTimeUs, and a thread whose
-   * first write is later by d starts at startTimeUs + d.
+   *   startTimeUs + (recorded_ts - wallOriginUs) + r * (timelineSpanUs + 1ms)
+   * where timelineSpanUs is the recorded timeline duration (the span pacing uses), so
+   * each round replays the recording back-to-back on the wall clock. When the
+   * recording carries no usable wall clock, --start-time falls back to anchoring the
+   * earliest written timestamp on startTimeUs and stepping by the written span.
+   *
+   * The timeline step keeps real-time data from colliding across rounds. Backfilled
+   * data whose timestamp span exceeds the recorded timeline can still land on a
+   * primary key written by an earlier round; use fewer rounds or a recording without
+   * such backfill when overwrite-free replays are required.
    */
   bool    haveStartTime;
   /* "now" is kept symbolic until the input is loaded, so the replay starts at the
@@ -156,6 +174,11 @@ typedef struct {
   /* Resolved start instant, microseconds since the epoch; meaningful only with
    * haveStartTime. */
   int64_t startTimeUs;
+  /* --align-timestamps interval in microseconds; 0 disables alignment. When set,
+   * the global replay shift and the per-round step are rounded to multiples of this
+   * interval, preserving the recorded timestamps' alignment (for example, a
+   * minute-aligned recording stays on :00.000 seconds). */
+  int64_t alignTimestampsUs;
   /* Rounds (>= 1): 24 by default with --start-time, otherwise 1. */
   int32_t repeat;
   /* Offset of the round currently executing; set by replayMain. 0 = as recorded. */
@@ -334,7 +357,15 @@ typedef struct {
   int64_t processStartWallNsBySession[REPLAY_MAX_INPUTS];
   int64_t processStartMonoNsBySession[REPLAY_MAX_INPUTS];
   uint32_t lastSegmentIndexBySession[REPLAY_MAX_INPUTS];
-  bool haveSegmentIndexBySession[REPLAY_MAX_INPUTS];
+  bool     haveSegmentIndexBySession[REPLAY_MAX_INPUTS];
+  /* Recorded wall clock at the normalized timeline origin, microseconds since the
+   * epoch, and whether any event (or the segment header fallback) carried a usable
+   * wall clock. */
+  int64_t wallOriginUs;
+  bool    haveWallOrigin;
+  /* Recorded timeline duration in microseconds (max normalized monoNs / 1000): the
+   * round step that replays the recording back-to-back on the wall clock. */
+  int64_t timelineSpanUs;
 } SReplaySession;
 #ifdef __cplusplus
 static_assert(sizeof(SReplaySession) <= 16 * 1024, "SReplaySession exceeds stack-safety budget");
@@ -417,13 +448,33 @@ bool replayFormatLocalTime(int64_t us, char *out, size_t outCap);
 bool replayResolveRepeat(bool haveStartTime, int32_t requested, int32_t *out);
 
 /*
- * Round stepping. cycle = recorded span + 1 ms, so the next round starts strictly after
- * the previous round's last write; a zero span still advances by 1 ms. shift(r) rebases
- * the recording onto startTimeUs and then advances r whole cycles, which is the single
- * constant offset the rewrite helpers apply.
+ * Round stepping. anchorUs is the recorded instant that maps onto startTimeUs
+ * (wallOriginUs when the recording carries a wall clock, otherwise the earliest
+ * written timestamp as a fallback) and spanUs is the recorded timeline length.
+ * cycle = span + 1 ms, so the next round starts strictly after the previous round
+ * ends; a zero span still advances by 1 ms. shift(r) = startTimeUs - anchorUs +
+ * r * cycle, the single constant offset the rewrite helpers apply.
  */
 int64_t replayRoundCycleUs(int64_t spanUs);
-int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t dataMinUs, int64_t spanUs, int32_t round);
+int64_t replayRoundShiftUs(int64_t startTimeUs, int64_t anchorUs, int64_t spanUs, int32_t round);
+/*
+ * Parse --align-timestamps: a positive integer with an optional unit suffix
+ * (us, ms, s, m, h; no suffix means seconds). Returns microseconds in *outUs.
+ */
+bool    replayParseAlignInterval(const char *text, int64_t *outUs);
+/* Round shiftUs to the nearest/next multiple of intervalUs and cycleUs up to the
+ * next multiple of intervalUs. All return the input unchanged when intervalUs <= 0. */
+int64_t replayAlignShiftUs(int64_t shiftUs, int64_t intervalUs);
+int64_t replayAlignShiftUpUs(int64_t shiftUs, int64_t intervalUs);
+int64_t replayAlignCycleUs(int64_t cycleUs, int64_t intervalUs);
+/* Checked arithmetic used before waiting or writing a shifted replay range. */
+bool    replayCheckedAddI64(int64_t a, int64_t b, int64_t *out);
+bool    replayCheckedSubI64(int64_t a, int64_t b, int64_t *out);
+bool    replayCheckedMulI64(int64_t a, int64_t b, int64_t *out);
+/* Compute the aligned start/shift for --align-timestamps, rejecting overflow. */
+bool replayPlanAlignedStart(int64_t rawStartUs, int64_t anchorUs, int64_t intervalUs, bool isNow,
+                            int64_t *alignedStartUs, int64_t *alignedShiftUs,
+                            bool *waitForAlignedStart);
 /* Microseconds the round loop still has to wait before round `round` may start,
  * so that the round does not begin ahead of the local clock and the offset does
  * not accumulate across rounds. 0 means "start now". Only used when the anchor

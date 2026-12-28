@@ -70,6 +70,12 @@ typedef union {
       dst = *(uint64_t *)val;                  \
   } while (0);
 
+// Types the IN path can convert with SIF_DATA_CONVERT or parse from strings.
+static FORCE_INLINE bool sifIsInNumericType(int8_t type) {
+  return IS_SIGNED_NUMERIC_TYPE(type) || IS_UNSIGNED_NUMERIC_TYPE(type) ||
+         type == TSDB_DATA_TYPE_DOUBLE;
+}
+
 typedef struct SIFParam {
   SHashObj *pFilter;
   SArray   *result;
@@ -81,6 +87,7 @@ typedef struct SIFParam {
   // hash entry keeps the sole ownership and sifFreeRes destroys them, so a
   // shared param must never be freed by its consumer
   bool          shared;
+  bool          isColumn;
   uint8_t       colValType;
   col_id_t      colId;
   int64_t       suid;  // add later
@@ -140,16 +147,99 @@ static FORCE_INLINE void sifFreeParam(SIFParam *param) {
   param->pFilter = NULL;
 }
 
+static FORCE_INLINE bool sifIsNullValueNode(const SValueNode *valueNode) {
+  return valueNode == NULL || valueNode->isNull ||
+         valueNode->node.resType.type == TSDB_DATA_TYPE_NULL;
+}
+
+static FORCE_INLINE int32_t sifSetNotIndex(SIFParam *output) {
+  output->status = SFLT_NOT_INDEX;
+  if (output->result != NULL) {
+    taosArrayClear(output->result);
+  }
+  return 0;
+}
+
+static void sifSortUniqueUids(SArray *uids) {
+  if (uids == NULL || taosArrayGetSize(uids) <= 1) {
+    return;
+  }
+  taosArraySort(uids, uidCompare);
+  taosArrayRemoveDuplicate(uids, uidCompare, NULL);
+}
+
+static int32_t sifAppendUids(SArray *dst, const SArray *src) {
+  if (src == NULL || taosArrayGetSize(src) == 0) {
+    return 0;
+  }
+  if (taosArrayAddAll(dst, src) == NULL) {
+    return terrno;
+  }
+  return 0;
+}
+
+static int32_t sifIntersectUids(SArray *dst, SArray *src) {
+  sifSortUniqueUids(dst);
+  sifSortUniqueUids(src);
+  size_t  nDst = taosArrayGetSize(dst);
+  size_t  nSrc = taosArrayGetSize(src);
+  SArray *res = taosArrayInit(nDst < nSrc ? nDst : nSrc, sizeof(uint64_t));
+  if (res == NULL) {
+    return terrno;
+  }
+  size_t i = 0, j = 0;
+  while (i < nDst && j < nSrc) {
+    uint64_t a = *(uint64_t *)taosArrayGet(dst, i);
+    uint64_t b = *(uint64_t *)taosArrayGet(src, j);
+    if (a < b) {
+      i++;
+    } else if (a > b) {
+      j++;
+    } else {
+      if (taosArrayPush(res, &a) == NULL) {
+        taosArrayDestroy(res);
+        return terrno;
+      }
+      i++;
+      j++;
+    }
+  }
+  taosArrayClear(dst);
+  int32_t code = sifAppendUids(dst, res);
+  taosArrayDestroy(res);
+  return code;
+}
+
+// "value op column" has the same meaning as "column flipped_op value". The current
+// executor only hands the tag index a column on the left, so normalize the mirrored
+// form here instead of forcing the caller to fall back to a full scan.
+static EOperatorType sifFlipCompareOp(EOperatorType op) {
+  switch (op) {
+    case OP_TYPE_GREATER_THAN:
+      return OP_TYPE_LOWER_THAN;
+    case OP_TYPE_GREATER_EQUAL:
+      return OP_TYPE_LOWER_EQUAL;
+    case OP_TYPE_LOWER_THAN:
+      return OP_TYPE_GREATER_THAN;
+    case OP_TYPE_LOWER_EQUAL:
+      return OP_TYPE_GREATER_EQUAL;
+    case OP_TYPE_EQUAL:
+      return OP_TYPE_EQUAL;
+    default:
+      return OP_TYPE_COMPARE_MAX_VALUE;
+  }
+}
+
 static FORCE_INLINE int32_t sifGetOperParamNum(EOperatorType ty) {
   if (OP_TYPE_IS_NULL == ty || OP_TYPE_IS_NOT_NULL == ty || OP_TYPE_IS_TRUE == ty || OP_TYPE_IS_NOT_TRUE == ty ||
       OP_TYPE_IS_FALSE == ty || OP_TYPE_IS_NOT_FALSE == ty || OP_TYPE_IS_UNKNOWN == ty ||
-      OP_TYPE_IS_NOT_UNKNOWN == ty || OP_TYPE_MINUS == ty) {
+      OP_TYPE_IS_NOT_UNKNOWN == ty || OP_TYPE_MINUS == ty || OP_TYPE_BIT_NOT == ty) {
     return 1;
   }
   return 2;
 }
 static FORCE_INLINE int32_t sifValidOp(EOperatorType ty) {
-  if ((ty >= OP_TYPE_ADD && ty <= OP_TYPE_BIT_OR) ||
+  if ((ty >= OP_TYPE_ADD && ty <= OP_TYPE_CALC_MAX) ||
       (ty == OP_TYPE_LIKE || ty == OP_TYPE_NOT_LIKE || ty == OP_TYPE_MATCH || ty == OP_TYPE_NMATCH)) {
     return TSDB_CODE_INVALID_PARA;
   }
@@ -164,24 +254,6 @@ static FORCE_INLINE int32_t sifValidColumn(SColumnNode *cn) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
   return TSDB_CODE_SUCCESS;
-}
-
-static FORCE_INLINE SIdxFltStatus sifMergeCond(ELogicConditionType type, SIdxFltStatus ls, SIdxFltStatus rs) {
-  // enh rule later
-  if (type == LOGIC_COND_TYPE_AND) {
-    if (ls == SFLT_NOT_INDEX || rs == SFLT_NOT_INDEX) {
-      if (ls == SFLT_NOT_INDEX)
-        return rs;
-      else
-        return ls;
-    }
-    return SFLT_COARSE_INDEX;
-  } else if (type == LOGIC_COND_TYPE_OR) {
-    return SFLT_COARSE_INDEX;
-  } else if (type == LOGIC_COND_TYPE_NOT) {
-    return SFLT_NOT_INDEX;
-  }
-  return SFLT_NOT_INDEX;
 }
 
 static FORCE_INLINE int32_t sifGetValueFromNode(SNode *node, char **value) {
@@ -227,9 +299,10 @@ static FORCE_INLINE int32_t sifGetValueFromNode(SNode *node, char **value) {
 
 // Structure to store value and type information in hash table for IN operations
 typedef struct SInFilterValue {
-  uint8_t valType;  // Data type of the value
-  int32_t valLen;   // Length of the value
-  char    data[0];  // Variable length data
+  uint8_t valType;    // Data type of the value
+  int32_t valLen;     // Length of the value
+  void   *charsetCxt; // borrowed client charset, used when converting to NCHAR
+  char    data[0];    // Variable length data
 } SInFilterValue;
 
 static int32_t sifVarcharToNchar(const char *varchar, void *charsetCxt,
@@ -261,8 +334,9 @@ static int32_t sifCreateHashFromNodeList(SNode *node, SHashObj **pFilter) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
 
-  // Create hash table with appropriate hash function for the node list type
-  uint32_t  type = nl->node.resType.type;
+  // Hash raw value bytes uniformly: a NODE_LIST does not carry a reliable resType and
+  // IN lists can mix numeric literal widths.
+  uint32_t  type = TSDB_DATA_TYPE_BINARY;
   SHashObj *pObj = taosHashInit(256, taosGetDefaultHashFunction(type), true, false);
   if (NULL == pObj) {
     indexError("taosHashInit failed, size:%d", 256);
@@ -273,6 +347,7 @@ static int32_t sifCreateHashFromNodeList(SNode *node, SHashObj **pFilter) {
 
   // Iterate through each node in the list
   SNode *nodeItem = NULL;
+  int32_t nonNullCount = 0;
   FOREACH(nodeItem, nl->pNodeList) {
     if (nodeType(nodeItem) != QUERY_NODE_VALUE) {
       indexError("Only value nodes are supported in node list");
@@ -281,9 +356,18 @@ static int32_t sifCreateHashFromNodeList(SNode *node, SHashObj **pFilter) {
     }
 
     SValueNode *valueNode = (SValueNode *)nodeItem;
-    char       *pData = nodesGetValueFromNode(valueNode);
     SDataType  *pType = &valueNode->node.resType;
-    int32_t     valLen = 0;
+    if (sifIsNullValueNode(valueNode)) {
+      // NULL never matches an equality probe; skip it and rely on the exact tag filter for the
+      // three-valued logic outcome. If every element is NULL the list is not indexable.
+      continue;
+    }
+    char *pData = nodesGetValueFromNode(valueNode);
+    if (pData == NULL) {
+      taosHashCleanup(pObj);
+      return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+    int32_t valLen = 0;
 
     // Calculate value length
     if (IS_VAR_DATA_TYPE(pType->type)) {
@@ -295,9 +379,14 @@ static int32_t sifCreateHashFromNodeList(SNode *node, SHashObj **pFilter) {
     } else {
       valLen = pType->bytes;
     }
+    if (valLen <= 0) {
+      taosHashCleanup(pObj);
+      return TSDB_CODE_QRY_INVALID_INPUT;
+    }
 
-    // Create extended value structure with type information
-    SInFilterValue *inValue = taosMemoryCalloc(1, sizeof(SInFilterValue) + valLen);
+    // Create extended value structure with type information. Keep one trailing NUL so string probes
+    // stay NUL-terminated even after the hash node copies the payload next to its key bytes.
+    SInFilterValue *inValue = taosMemoryCalloc(1, sizeof(SInFilterValue) + valLen + 1);
     if (inValue == NULL) {
       indexError("taosMemoryCalloc failed for SInFilterValue");
       taosHashCleanup(pObj);
@@ -306,18 +395,36 @@ static int32_t sifCreateHashFromNodeList(SNode *node, SHashObj **pFilter) {
 
     inValue->valType = pType->type;
     inValue->valLen = valLen;
+    inValue->charsetCxt = valueNode->charsetCxt;
     memcpy(inValue->data, pData, valLen);
+    inValue->data[valLen] = '\0';
 
-    // Add to hash table (duplicates will be automatically handled)
-    // Use the actual data as key, store the extended value structure as value
-    if (taosHashPut(pObj, pData, (size_t)valLen, inValue, sizeof(SInFilterValue) + valLen)) {
-      indexError("taosHashPut to set failed");
+    // Add to hash table (duplicates will be automatically handled). Include the value type in
+    // the key so differently typed literals with identical raw bytes (e.g. BIGINT 4611686018427387904
+    // and DOUBLE 2.0) do not overwrite each other's probe.
+    char *hashKey = taosMemoryMalloc((size_t)valLen + 1);
+    if (hashKey == NULL) {
       taosMemoryFree(inValue);
       taosHashCleanup(pObj);
       return terrno;
     }
+    hashKey[0] = (char)pType->type;
+    memcpy(hashKey + 1, pData, (size_t)valLen);
+    if (taosHashPut(pObj, hashKey, (size_t)valLen + 1, inValue, sizeof(SInFilterValue) + valLen + 1)) {
+      indexError("taosHashPut to set failed");
+      taosMemoryFree(hashKey);
+      taosMemoryFree(inValue);
+      taosHashCleanup(pObj);
+      return terrno;
+    }
+    taosMemoryFree(hashKey);
 
     taosMemoryFree(inValue);
+    nonNullCount++;
+  }
+  if (nonNullCount == 0) {
+    taosHashCleanup(pObj);
+    return TSDB_CODE_QRY_INVALID_INPUT;
   }
 
   *pFilter = pObj;
@@ -372,7 +479,7 @@ static int32_t sifInitParamValByCol(SNode *r, SNode *l, SIFParam *param, SIFCtx 
   param->status = SFLT_COARSE_INDEX;
   SColumnNode *cn = (SColumnNode *)r;
   SValueNode  *vn = (SValueNode *)l;
-  if (vn->typeData == TSDB_DATA_TYPE_NULL && (vn->literal == NULL || strlen(vn->literal) == 0)) {
+  if (sifIsNullValueNode(vn)) {
     param->status = SFLT_NOT_INDEX;
     return 0;
   }
@@ -427,7 +534,7 @@ static int32_t sifInitParam(SNode *node, SIFParam *param, SIFCtx *ctx) {
   switch (nodeType(node)) {
     case QUERY_NODE_VALUE: {
       SValueNode *vn = (SValueNode *)node;
-      if (vn->typeData == TSDB_DATA_TYPE_NULL && (vn->literal == NULL || strlen(vn->literal) == 0)) {
+      if (sifIsNullValueNode(vn)) {
         param->status = SFLT_NOT_INDEX;
         return 0;
       }
@@ -449,6 +556,7 @@ static int32_t sifInitParam(SNode *node, SIFParam *param, SIFCtx *ctx) {
       /*only support tag column*/
       SIF_ERR_RET(sifValidColumn(cn));
 
+      param->isColumn = true;
       param->colId = cn->colId;
       param->colValType = cn->node.resType.type;
       memcpy(param->dbName, cn->dbName, sizeof(cn->dbName));
@@ -466,8 +574,9 @@ static int32_t sifInitParam(SNode *node, SIFParam *param, SIFCtx *ctx) {
     case QUERY_NODE_LOGIC_CONDITION: {
       SIFParam *res = (SIFParam *)taosHashGet(ctx->pRes, &node, POINTER_BYTES);
       if (NULL == res) {
-        indexError("no result for node, type:%d, node:%p", nodeType(node), node);
-        SIF_ERR_RET(TSDB_CODE_APP_ERROR);
+        indexDebug("no result for node, type:%d, node:%p", nodeType(node), node);
+        param->status = SFLT_NOT_INDEX;
+        break;
       }
       *param = *res;
       // the ctx->pRes entry keeps the sole ownership of result/condValue/pFilter;
@@ -477,6 +586,8 @@ static int32_t sifInitParam(SNode *node, SIFParam *param, SIFCtx *ctx) {
       break;
     }
     default:
+      // Unsupported expression shapes (CASE WHEN, subquery nodes, ...) are not indexable.
+      param->status = SFLT_NOT_INDEX;
       break;
   }
   return TSDB_CODE_SUCCESS;
@@ -491,8 +602,11 @@ static int32_t sifInitOperParams(SIFParam **params, SOperatorNode *node, SIFCtx 
   }
 
   if (nParam == 2 && node->pRight != NULL && (nodeType(node->pRight)) != QUERY_NODE_VALUE) {
-    indexDebug("right node should be value, node:%p, type:%d", node->pRight, nodeType(node->pRight));
-    SIF_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
+    bool isInList = (node->opType == OP_TYPE_IN && nodeType(node->pRight) == QUERY_NODE_NODE_LIST);
+    if (!isInList) {
+      indexDebug("right node should be value, node:%p, type:%d", node->pRight, nodeType(node->pRight));
+      SIF_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
+    }
   }
 
   if (node->opType == OP_TYPE_JSON_GET_VALUE) {
@@ -517,6 +631,11 @@ static int32_t sifInitOperParams(SIFParam **params, SOperatorNode *node, SIFCtx 
       (((SOperatorNode *)(node->pLeft))->opType == OP_TYPE_JSON_GET_VALUE)) {
     SNode *interNode = (node->pLeft);
     SIF_ERR_JRET(sifInitJsonParam(interNode, &paramList[0], ctx));
+    // sifInitJsonParam does not initialize the API table; the JSON index search must go through the
+    // vnode callback so a concurrent "compact ... meta_only" cannot invalidate arg->ivtIdx mid-query.
+    if (ctx != NULL && ctx->pAPI != NULL) {
+      paramList[0].api = *ctx->pAPI;
+    }
     if (nParam > 1) {
       SIF_ERR_JRET(sifInitParam(node->pRight, &paramList[1], ctx));
     }
@@ -549,6 +668,7 @@ _return:
 }
 static int32_t sifInitParamList(SIFParam **params, SNodeList *nodeList, SIFCtx *ctx) {
   int32_t   code = 0;
+  int32_t   i = 0;
   SIFParam *tParams = taosMemoryCalloc(nodeList->length, sizeof(SIFParam));
   if (tParams == NULL) {
     indexError("failed to calloc, nodeList: %p", nodeList);
@@ -556,7 +676,7 @@ static int32_t sifInitParamList(SIFParam **params, SNodeList *nodeList, SIFCtx *
   }
 
   SListCell *cell = nodeList->pHead;
-  for (int32_t i = 0; i < nodeList->length; i++) {
+  for (i = 0; i < nodeList->length; i++) {
     if (NULL == cell || NULL == cell->pNode) {
       SIF_ERR_JRET(TSDB_CODE_QRY_INVALID_INPUT);
     }
@@ -567,12 +687,15 @@ static int32_t sifInitParamList(SIFParam **params, SNodeList *nodeList, SIFCtx *
   return TSDB_CODE_SUCCESS;
 
 _return:
+  for (int32_t j = 0; j < i; j++) {
+    sifFreeParam(&tParams[j]);
+  }
   taosMemoryFree(tParams);
   SIF_RET(code);
 }
 static int32_t sifExecFunction(SFunctionNode *node, SIFCtx *ctx, SIFParam *output) {
   indexDebug("index-filter does not support built-in functions");
-  return TSDB_CODE_QRY_INVALID_INPUT;
+  return sifSetNotIndex(output);
 }
 
 typedef int (*FilterFunc)(void *a, void *b, int16_t dtype);
@@ -788,14 +911,20 @@ static int32_t sifSetFltParam(SIFParam *left, SIFParam *right, SDataTypeBuf *typ
   return 0;
 }
 
+static FORCE_INLINE bool sifIsIndexStringType(int8_t type) {
+  return type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_BINARY ||
+         type == TSDB_DATA_TYPE_VARBINARY || type == TSDB_DATA_TYPE_NCHAR;
+}
+
 static int8_t sifShouldUseIndexBasedOnType(SIFParam *left, SIFParam *right) {
   // not compress
   if (left->colValType == TSDB_DATA_TYPE_FLOAT) return 0;
+  // Only a tag column on the left can bound an index scan (rejects constants,
+  // column-to-column comparisons and derived operands).
+  if (!left->isColumn || left->colId < 0) return 0;
 
-  // Column-to-column comparison cannot use index filter (e.g., tag1=tag2)
   // right->condValue is NULL when right operand is a column reference, not a value
   if (right->condValue == NULL) return 0;
-
 
   if (left->colValType == TSDB_DATA_TYPE_GEOMETRY || right->colValType == TSDB_DATA_TYPE_GEOMETRY ||
       left->colValType == TSDB_DATA_TYPE_JSON || right->colValType == TSDB_DATA_TYPE_JSON) {
@@ -803,13 +932,14 @@ static int8_t sifShouldUseIndexBasedOnType(SIFParam *left, SIFParam *right) {
   }
 
   if (IS_VAR_DATA_TYPE(left->colValType)) {
-    if (!IS_VAR_DATA_TYPE(right->colValType)) return 0;
+    // Only string types with matching encodings may probe a string tag index.
+    if (!sifIsIndexStringType(left->colValType) || !sifIsIndexStringType(right->colValType)) return 0;
     // NCHAR tag-index probes must be UCS-4. Actual execution converts string
     // constants before parameter initialization; hint-only walks do not.
-    if (left->colValType == TSDB_DATA_TYPE_NCHAR &&
-        right->colValType != TSDB_DATA_TYPE_NCHAR) {
-      return 0;
+    if (left->colValType == TSDB_DATA_TYPE_NCHAR) {
+      return right->colValType == TSDB_DATA_TYPE_NCHAR;
     }
+    if (right->colValType == TSDB_DATA_TYPE_NCHAR) return 0;
   } else if (IS_NUMERIC_TYPE(left->colValType)) {
     if (IS_SIGNED_NUMERIC_TYPE(left->colValType) && IS_SIGNED_NUMERIC_TYPE(right->colValType)) {
       if (left->colValType >= right->colValType) {
@@ -820,20 +950,28 @@ static int8_t sifShouldUseIndexBasedOnType(SIFParam *left, SIFParam *right) {
     } else {
       return 0;
     }
+  } else {
+    // BOOL/TIMESTAMP and other fixed-width tags pass raw bytes through, so require an exact type match.
+    if (left->colValType != right->colValType) return 0;
   }
   return 1;
 }
 
 // Function to check if all values in IN operation are compatible with column type for index usage
 static int8_t sifShouldUseIndexForInOperator(SIFParam *left, SIFParam *right) {
+  if (!left->isColumn || left->colId < 0) return 0;
+
   // Basic checks first
   if (left->colValType == TSDB_DATA_TYPE_FLOAT) return 0;
 
   if (left->colValType == TSDB_DATA_TYPE_GEOMETRY || left->colValType == TSDB_DATA_TYPE_JSON) {
     return 0;
   }
+  if (IS_NUMERIC_TYPE(left->colValType) && !sifIsInNumericType(left->colValType)) {
+    return 0;
+  }
 
-  if (right->pFilter == NULL) {
+  if (right->pFilter == NULL || taosHashGetSize(right->pFilter) == 0) {
     return 0;
   }
 
@@ -845,7 +983,8 @@ static int8_t sifShouldUseIndexForInOperator(SIFParam *left, SIFParam *right) {
     uint8_t         valueType = inValue->valType;
 
     // Check for unsupported types in values
-    if (valueType == TSDB_DATA_TYPE_GEOMETRY || valueType == TSDB_DATA_TYPE_JSON) {
+    if (valueType == TSDB_DATA_TYPE_GEOMETRY || valueType == TSDB_DATA_TYPE_JSON ||
+        valueType == TSDB_DATA_TYPE_NULL) {
       return 0;
     }
 
@@ -854,25 +993,32 @@ static int8_t sifShouldUseIndexForInOperator(SIFParam *left, SIFParam *right) {
       if (!IS_VAR_DATA_TYPE(valueType)) {
         return 0;  // Incompatible: column is var type but value is not
       }
-      // NCHAR tag-index probes must be UCS-4 (see
-      // sifShouldUseIndexBasedOnType).
-      if (left->colValType == TSDB_DATA_TYPE_NCHAR &&
-          valueType != TSDB_DATA_TYPE_NCHAR) {
+      if (!(left->colValType == TSDB_DATA_TYPE_VARCHAR || left->colValType == TSDB_DATA_TYPE_BINARY ||
+            left->colValType == TSDB_DATA_TYPE_VARBINARY || left->colValType == TSDB_DATA_TYPE_NCHAR)) {
+        return 0;
+      }
+      if (!(valueType == TSDB_DATA_TYPE_VARCHAR || valueType == TSDB_DATA_TYPE_BINARY ||
+            valueType == TSDB_DATA_TYPE_VARBINARY || valueType == TSDB_DATA_TYPE_NCHAR)) {
+        return 0;
+      }
+      // NCHAR tag-index probes must be UCS-4; VARCHAR list values are converted in sifDoIndex.
+      if (left->colValType == TSDB_DATA_TYPE_NCHAR) {
+        if (valueType != TSDB_DATA_TYPE_NCHAR && valueType != TSDB_DATA_TYPE_VARCHAR) {
+          return 0;
+        }
+      } else if (valueType == TSDB_DATA_TYPE_NCHAR) {
+        // A UCS-4 literal cannot be compared bytewise with a non-NCHAR tag index key.
         return 0;
       }
     } else if (IS_NUMERIC_TYPE(left->colValType)) {
-      // For IN operations, be more permissive with numeric type compatibility
-      // This addresses the issue where parser assigns different types to values in IN vs == operations
-      if (IS_NUMERIC_TYPE(valueType)) {
-        // Allow any numeric type conversion - the actual value range checking
-        // will be handled during execution if the value doesn't fit
-        return 1;
-      } else if (IS_VAR_DATA_TYPE(valueType)) {
-        // Allow string values for numeric columns (they can be converted during execution)
-        return 1;
-      } else {
-        return 0;  // Incompatible: column is numeric but value is neither numeric nor string
+      // Numeric values are converted by sifSetFltParam; byte-string values are parsed by sifStr2Num there.
+      if (!(sifIsInNumericType(valueType) || valueType == TSDB_DATA_TYPE_VARCHAR ||
+            valueType == TSDB_DATA_TYPE_BINARY || valueType == TSDB_DATA_TYPE_VARBINARY)) {
+        return 0;
       }
+    } else if (valueType != left->colValType) {
+      // BOOL/TIMESTAMP and other non-numeric columns require an exact type match.
+      return 0;
     }
 
     pIter = taosHashIterate(right->pFilter, pIter);
@@ -911,78 +1057,84 @@ static int32_t sifDoIndex(SIFParam *left, SIFParam *right, int8_t operType, SIFP
   int             ret = 0;
   SIndexMetaArg  *arg = &output->arg;
   EIndexQueryType qtype = 0;
-  SIF_ERR_RET(sifGetFuncFromSql(operType, &qtype));
+  if (sifGetFuncFromSql(operType, &qtype) != 0) {
+    return sifSetNotIndex(output);
+  }
+
   // Handle IN operator with multiple values
-  if (operType == OP_TYPE_IN && right->pFilter != NULL) {
-    // First check if all values in the IN operation are compatible with column type for index usage
-    int8_t useIndex = sifShouldUseIndexForInOperator(left, right);
-    if (!useIndex) {
-      output->status = SFLT_NOT_INDEX;
-      return TSDB_CODE_INVALID_PARA;
+  if (operType == OP_TYPE_IN) {
+    if (right == NULL || right->pFilter == NULL || !sifShouldUseIndexForInOperator(left, right)) {
+      return sifSetNotIndex(output);
     }
 
-    // For IN operator, we need to iterate through all values in the set
+    // For IN operator, do one equality probe per value; the result is the union of all probes.
     void *pIter = taosHashIterate(right->pFilter, NULL);
     while (pIter != NULL) {
+      SInFilterValue *inValue = (SInFilterValue *)pIter;
+      SIFParam        rightTmp = {0};
+      rightTmp.condValue = inValue->data;
+      rightTmp.colValType = inValue->valType;
+      rightTmp.charsetCxt = inValue->charsetCxt;
+      char *ncharVal = NULL;
+      if (left->colValType == TSDB_DATA_TYPE_NCHAR && inValue->valType == TSDB_DATA_TYPE_VARCHAR) {
+        if (sifVarcharToNchar(inValue->data, inValue->charsetCxt, &ncharVal) != 0) {
+          return sifSetNotIndex(output);
+        }
+        rightTmp.condValue = ncharVal;
+        rightTmp.colValType = TSDB_DATA_TYPE_NCHAR;
+      }
+
       SDataTypeBuf typedata;
       memset(&typedata, 0, sizeof(typedata));
-
-      // Get the stored value information
-      SInFilterValue *inValue = (SInFilterValue *)pIter;
-      void           *actualValue = inValue->data;
-
-      bool       reverse = false, equal = true;  // IN operator is essentially multiple equality checks
-      FilterFunc filterFunc = sifEqual;
 
       SMetaFltParam param = {.suid = arg->suid,
                              .cid = left->colId,
                              .type = left->colValType,
-                             .val = actualValue,
-                             .reverse = reverse,
-                             .equal = equal,
-                             .filterFunc = filterFunc};
+                             .val = rightTmp.condValue,
+                             .reverse = false,
+                             .equal = true,
+                             .filterFunc = sifEqual,
+                             .matchType = SMETA_FLT_MATCH_CMP};
 
-      SArray *tempResult = taosArrayInit(8, sizeof(uint64_t));
-      if (tempResult == NULL) {
-        return TSDB_CODE_OUT_OF_MEMORY;
+      if (sifSetFltParam(left, &rightTmp, &typedata, &param) != 0) {
+        taosMemoryFree(ncharVal);
+        return sifSetNotIndex(output);
       }
 
-      ret = left->api.metaFilterTableIds(arg->metaEx, &param, tempResult);
-      if (ret == 0) {
-        // Add results to output array
-        if (taosArrayAddAll(output->result, tempResult) == NULL) {
-          taosArrayDestroy(tempResult);
-          return TSDB_CODE_OUT_OF_MEMORY;
-        }
+      ret = left->api.metaFilterTableIds(arg->metaEx, &param, output->result);
+      taosMemoryFree(ncharVal);
+      if (ret != 0) {
+        return sifSetNotIndex(output);
       }
 
-      taosArrayDestroy(tempResult);
       pIter = taosHashIterate(right->pFilter, pIter);
     }
 
-    // Remove duplicates and sort
-    if (taosArrayGetSize(output->result) > 0) {
-      taosArraySort(output->result, uidCompare);
-      taosArrayRemoveDuplicate(output->result, uidCompare, NULL);
-    }
+    sifSortUniqueUids(output->result);
+    output->status = SFLT_COARSE_INDEX;
+    return 0;
+  }
 
-    return TSDB_CODE_SUCCESS;
+  if (right == NULL || right->condValue == NULL) {
+    return sifSetNotIndex(output);
   }
 
   if (left->colValType == TSDB_DATA_TYPE_JSON) {
     // Normalize string probes to the same UCS-4 representation as tag values.
-    SIF_ERR_RET(sifJsonNormalizeProbeVal(right));
+    if (sifJsonNormalizeProbeVal(right) != TSDB_CODE_SUCCESS) {
+      return sifSetNotIndex(output);
+    }
 
     SIndexTerm *tm = indexTermCreate(arg->suid, DEFAULT, right->colValType, left->colName, strlen(left->colName),
                                      right->condValue, IS_VAR_DATA_TYPE(right->colValType) ? varDataLen(right->condValue) : tDataTypes[right->colValType].bytes);
     if (tm == NULL) {
-      return TSDB_CODE_OUT_OF_MEMORY;
+      return terrno;
     }
 
     SIndexMultiTermQuery *mtm = indexMultiTermQueryCreate(MUST);
     if (mtm == NULL) {
       indexTermDestroy(tm);
-      return TSDB_CODE_OUT_OF_MEMORY;
+      return terrno;
     }
 
     if ((ret = indexMultiTermQueryAdd(mtm, tm, qtype)) != 0) {
@@ -998,41 +1150,67 @@ static int32_t sifDoIndex(SIFParam *left, SIFParam *right, int8_t operType, SIFP
       ret = indexJsonSearch(arg->ivtIdx, mtm, output->result);
     }
     indexMultiTermQueryDestroy(mtm);
-  } else {
-    int8_t useIndex = sifShouldUseIndexBasedOnType(left, right);
-    if (!useIndex) {
-      output->status = SFLT_NOT_INDEX;
-      return TSDB_CODE_INVALID_PARA;
+    if (ret != 0) {
+      return sifSetNotIndex(output);
     }
-
-    bool       reverse = false, equal = false;
-    FilterFunc filterFunc = sifGetFilterFunc(qtype, &reverse, &equal);
-
-    SMetaFltParam param = {.suid = arg->suid,
-                           .cid = left->colId,
-                           .type = left->colValType,
-                           .val = right->condValue,
-                           .reverse = reverse,
-                           .equal = equal,
-                           .filterFunc = filterFunc};
-
-    char buf[128] = {0};
-
-    SDataTypeBuf typedata;
-    memset(&typedata, 0, sizeof(typedata));
-
-    if (sifSetFltParam(left, right, &typedata, &param) != 0) {
-      output->status = SFLT_NOT_INDEX;
-      return TSDB_CODE_INVALID_PARA;
-    }
-
-    ret = left->api.metaFilterTableIds(arg->metaEx, &param, output->result);
-    if (ret == 0) {
-      taosArraySort(output->result, uidCompare);
-      taosArrayRemoveDuplicate(output->result, uidCompare, NULL);
-    }
+    sifSortUniqueUids(output->result);
+    output->status = SFLT_COARSE_INDEX;
+    return 0;
   }
-  return ret;
+
+  int8_t useIndex = sifShouldUseIndexBasedOnType(left, right);
+  if (!useIndex) {
+    return sifSetNotIndex(output);
+  }
+
+  bool       reverse = false, equal = false;
+  FilterFunc filterFunc = sifGetFilterFunc(qtype, &reverse, &equal);
+  if (filterFunc == NULL) {
+    return sifSetNotIndex(output);
+  }
+
+  SMetaFltParam param = {.suid = arg->suid,
+                         .cid = left->colId,
+                         .type = left->colValType,
+                         .val = right->condValue,
+                         .reverse = reverse,
+                         .equal = equal,
+                         .filterFunc = filterFunc,
+                         .matchType = SMETA_FLT_MATCH_CMP};
+
+  SDataTypeBuf typedata;
+  memset(&typedata, 0, sizeof(typedata));
+
+  if (sifSetFltParam(left, right, &typedata, &param) != 0) {
+    return sifSetNotIndex(output);
+  }
+
+  ret = left->api.metaFilterTableIds(arg->metaEx, &param, output->result);
+  if (ret != 0) {
+    return sifSetNotIndex(output);
+  }
+  sifSortUniqueUids(output->result);
+  output->status = SFLT_COARSE_INDEX;
+  return 0;
+}
+
+static int32_t sifDoNullIndex(SIFParam *left, bool isNull, SIFParam *output) {
+  SIndexMetaArg *arg = &output->arg;
+  SMetaFltParam  param = {.suid = arg->suid,
+                          .cid = left->colId,
+                          .type = left->colValType,
+                          .val = NULL,
+                          .reverse = false,
+                          .equal = false,
+                          .filterFunc = NULL,
+                          .matchType = isNull ? SMETA_FLT_MATCH_IS_NULL : SMETA_FLT_MATCH_IS_NOT_NULL};
+  int32_t        ret = left->api.metaFilterTableIds(arg->metaEx, &param, output->result);
+  if (ret != 0) {
+    return sifSetNotIndex(output);
+  }
+  sifSortUniqueUids(output->result);
+  output->status = SFLT_COARSE_INDEX;
+  return 0;
 }
 
 static FORCE_INLINE int32_t sifLessThanFunc(SIFParam *left, SIFParam *right, SIFParam *output) {
@@ -1164,89 +1342,195 @@ static FORCE_INLINE int32_t sifGetOperFn(int32_t funcId, sif_func_t *func, SIdxF
 }
 
 static int32_t sifExecOper(SOperatorNode *node, SIFCtx *ctx, SIFParam *output) {
-  int32_t code = TSDB_CODE_INVALID_PARA;
+  int32_t       code = 0;
+  SOperatorNode reversed = {0};
+  if (node == NULL || node->pLeft == NULL) {
+    return sifSetNotIndex(output);
+  }
+  // The inner JSON path operator is consumed directly by the outer comparison's parameter init.
+  if (node->opType == OP_TYPE_JSON_GET_VALUE) {
+    return sifSetNotIndex(output);
+  }
+
+  // Normalize "literal op column" into "column flipped_op literal".
+  if (node->pRight != NULL && nodeType(node->pLeft) == QUERY_NODE_VALUE &&
+      nodeType(node->pRight) == QUERY_NODE_COLUMN) {
+    EOperatorType flipped = sifFlipCompareOp(node->opType);
+    if (flipped == OP_TYPE_COMPARE_MAX_VALUE) {
+      return sifSetNotIndex(output);
+    }
+    reversed = *node;
+    reversed.opType = flipped;
+    reversed.pLeft = node->pRight;
+    reversed.pRight = node->pLeft;
+    node = &reversed;
+  }
+
   if (sifValidOp(node->opType) < 0) {
-    code = TSDB_CODE_QRY_INVALID_INPUT;
-    ctx->code = code;
-    output->status = SFLT_NOT_INDEX;
-    return code;
+    return sifSetNotIndex(output);
   }
 
   int32_t nParam = sifGetOperParamNum(node->opType);
-  if (nParam <= 1) {
-    output->status = SFLT_NOT_INDEX;
-    return code;
-  }
-  if (node->opType == OP_TYPE_JSON_GET_VALUE) {
-    return code;
+  bool    isNullOp = (node->opType == OP_TYPE_IS_NULL || node->opType == OP_TYPE_IS_NOT_NULL);
+  if (!isNullOp && nParam <= 1) {
+    return sifSetNotIndex(output);
   }
 
   SIFParam *params = NULL;
-  SIF_ERR_RET(sifInitOperParams(&params, node, ctx));
+  code = sifInitOperParams(&params, node, ctx);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code == TSDB_CODE_QRY_INVALID_INPUT || code == TSDB_CODE_INVALID_PARA) {
+      return sifSetNotIndex(output);
+    }
+    ctx->code = code;
+    return code;
+  }
 
-  if (params[0].status == SFLT_NOT_INDEX || (nParam > 1 && params[1].status == SFLT_NOT_INDEX)) {
-    output->status = SFLT_NOT_INDEX;
+  output->arg = ctx->arg;
+  if (isNullOp) {
+    if (params[0].status == SFLT_NOT_INDEX || !params[0].isColumn || params[0].colId < 0 ||
+        params[0].colValType == TSDB_DATA_TYPE_JSON || params[0].colValType == TSDB_DATA_TYPE_GEOMETRY) {
+      code = sifSetNotIndex(output);
+      goto _return;
+    }
+    if (ctx->noExec) {
+      output->status = SFLT_COARSE_INDEX;
+      goto _return;
+    }
+    code = sifDoNullIndex(&params[0], node->opType == OP_TYPE_IS_NULL, output);
     goto _return;
   }
 
-  // ugly code, refactor later
-  output->arg = ctx->arg;
-  sif_func_t operFn = sifNullFunc;
+  if (params[0].status == SFLT_NOT_INDEX ||
+      (nParam > 1 && (params[1].status == SFLT_NOT_INDEX))) {
+    code = sifSetNotIndex(output);
+    goto _return;
+  }
 
-  if (!ctx->noExec) {
+  sif_func_t   operFn = sifNullFunc;
+  SIdxFltStatus opStatus = SFLT_NOT_INDEX;
+  code = sifGetOperFn(node->opType, &operFn, &opStatus);
+  if (code != 0 || operFn == NULL || opStatus == SFLT_NOT_INDEX) {
+    code = sifSetNotIndex(output);
+    goto _return;
+  }
+
+  if (ctx->noExec) {
+    output->status = SFLT_COARSE_INDEX;
     code = 0;
-    SIF_ERR_JRET(sifGetOperFn(node->opType, &operFn, &output->status));
-    SIF_ERR_JRET(operFn(&params[0], nParam > 1 ? &params[1] : NULL, output));
-  } else {
-    // ugly code, refactor later
-    if (nParam > 1 && params[1].status == SFLT_NOT_INDEX) {
-      output->status = SFLT_NOT_INDEX;
-      goto _return;
-    }
-    code = 0;
-    SIF_ERR_JRET(sifGetOperFn(node->opType, &operFn, &output->status));
+    goto _return;
+  }
+
+  output->status = SFLT_COARSE_INDEX;
+  code = operFn(&params[0], nParam > 1 ? &params[1] : NULL, output);
+  if (code != 0) {
+    code = sifSetNotIndex(output);
   }
 _return:
   for (int i = 0; i < nParam; i++) sifFreeParam(&params[i]);
   taosMemoryFree(params);
-  if (code != 0) {
-    output->status = SFLT_NOT_INDEX;
-  } else {
-    output->status = SFLT_COARSE_INDEX;
-  }
   return code;
 }
 
 static int32_t sifExecLogic(SLogicConditionNode *node, SIFCtx *ctx, SIFParam *output) {
   if (NULL == node->pParameterList || node->pParameterList->length <= 0) {
-    indexError("invalid logic parameter list, list:%p, paramNum:%d", node->pParameterList,
-               node->pParameterList ? node->pParameterList->length : 0);
-    return TSDB_CODE_QRY_INVALID_INPUT;
+    indexWarn("invalid logic parameter list, list:%p, paramNum:%d", node->pParameterList,
+              node->pParameterList ? node->pParameterList->length : 0);
+    return sifSetNotIndex(output);
   }
 
   int32_t   code = TSDB_CODE_SUCCESS;
   SIFParam *params = NULL;
-  SIF_ERR_RET(sifInitParamList(&params, node->pParameterList, ctx));
+  code = sifInitParamList(&params, node->pParameterList, ctx);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code == TSDB_CODE_QRY_INVALID_INPUT || code == TSDB_CODE_INVALID_PARA) {
+      return sifSetNotIndex(output);
+    }
+    SIF_RET(code);
+  }
 
-  if (ctx->noExec == false) {
-    for (int32_t m = 0; m < node->pParameterList->length; m++) {
-      if (node->condType == LOGIC_COND_TYPE_AND) {
-        if (taosArrayAddAll(output->result, params[m].result) == NULL) return terrno;
-      } else if (node->condType == LOGIC_COND_TYPE_OR) {
-        if (taosArrayAddAll(output->result, params[m].result) == NULL) return terrno;
-      } else if (node->condType == LOGIC_COND_TYPE_NOT) {
+  if (!ctx->noExec) {
+    if (output->result != NULL) {
+      taosArrayClear(output->result);
+    }
+    if (node->condType == LOGIC_COND_TYPE_NOT) {
+      output->status = SFLT_NOT_INDEX;
+    } else if (node->condType == LOGIC_COND_TYPE_AND) {
+      bool hasIndex = false;
+      for (int32_t m = 0; m < node->pParameterList->length; m++) {
+        if (params[m].status == SFLT_NOT_INDEX || params[m].result == NULL) {
+          continue;
+        }
+        if (!hasIndex) {
+          code = sifAppendUids(output->result, params[m].result);
+          if (code != 0) goto _return;
+          hasIndex = true;
+        } else {
+          code = sifIntersectUids(output->result, params[m].result);
+          if (code != 0) goto _return;
+        }
       }
-      taosArraySort(output->result, uidCompare);
-      taosArrayRemoveDuplicate(output->result, uidCompare, NULL);
+      if (hasIndex) {
+        sifSortUniqueUids(output->result);
+        output->status = SFLT_COARSE_INDEX;
+      } else {
+        if (output->result != NULL) taosArrayClear(output->result);
+        output->status = SFLT_NOT_INDEX;
+      }
+    } else if (node->condType == LOGIC_COND_TYPE_OR) {
+      bool allIndex = true;
+      for (int32_t m = 0; m < node->pParameterList->length; m++) {
+        if (params[m].status == SFLT_NOT_INDEX || params[m].result == NULL) {
+          allIndex = false;
+          break;
+        }
+      }
+      if (!allIndex) {
+        if (output->result != NULL) taosArrayClear(output->result);
+        output->status = SFLT_NOT_INDEX;
+      } else {
+        for (int32_t m = 0; m < node->pParameterList->length; m++) {
+          code = sifAppendUids(output->result, params[m].result);
+          if (code != 0) goto _return;
+        }
+        sifSortUniqueUids(output->result);
+        output->status = SFLT_COARSE_INDEX;
+      }
+    } else {
+      if (output->result != NULL) taosArrayClear(output->result);
+      output->status = SFLT_NOT_INDEX;
     }
   } else {
-    for (int32_t m = 0; m < node->pParameterList->length; m++) {
-      output->status = sifMergeCond(node->condType, output->status, params[m].status);
+    if (node->condType == LOGIC_COND_TYPE_AND) {
+      bool hasIndexable = false;
+      for (int32_t m = 0; m < node->pParameterList->length; m++) {
+        if (params[m].status != SFLT_NOT_INDEX && params[m].result != NULL) {
+          hasIndexable = true;
+          break;
+        }
+      }
+      output->status = hasIndexable ? SFLT_COARSE_INDEX : SFLT_NOT_INDEX;
+    } else if (node->condType == LOGIC_COND_TYPE_OR) {
+      bool allIndexable = true;
+      for (int32_t m = 0; m < node->pParameterList->length; m++) {
+        if (params[m].status == SFLT_NOT_INDEX || params[m].result == NULL) {
+          allIndexable = false;
+          break;
+        }
+      }
+      output->status = allIndexable ? SFLT_COARSE_INDEX : SFLT_NOT_INDEX;
+    } else {
+      output->status = SFLT_NOT_INDEX;
     }
   }
 _return:
-  taosMemoryFree(params);
-  SIF_RET(code);
+  if (params != NULL) {
+    for (int32_t m = 0; m < node->pParameterList->length; m++) {
+      sifFreeParam(&params[m]);
+    }
+    taosMemoryFree(params);
+  }
+  return code;
 }
 
 static EDealRes sifWalkFunction(SNode *pNode, void *context) {
@@ -1254,7 +1538,7 @@ static EDealRes sifWalkFunction(SNode *pNode, void *context) {
   SFunctionNode *node = (SFunctionNode *)pNode;
   SIFParam       output = {.result = taosArrayInit(8, sizeof(uint64_t)), .status = SFLT_COARSE_INDEX};
   if (output.result == NULL) {
-    ctx->code = TSDB_CODE_OUT_OF_MEMORY;
+    ctx->code = terrno;
     return DEAL_RES_ERROR;
   }
   ctx->code = sifExecFunction(node, ctx, &output);
@@ -1264,7 +1548,8 @@ static EDealRes sifWalkFunction(SNode *pNode, void *context) {
   }
 
   if (taosHashPut(ctx->pRes, &pNode, POINTER_BYTES, &output, sizeof(output))) {
-    ctx->code = TSDB_CODE_OUT_OF_MEMORY;
+    sifFreeParam(&output);
+    ctx->code = terrno;
     return DEAL_RES_ERROR;
   }
   return DEAL_RES_CONTINUE;
@@ -1275,7 +1560,7 @@ static EDealRes sifWalkLogic(SNode *pNode, void *context) {
 
   SIFParam output = {.result = taosArrayInit(8, sizeof(uint64_t)), .status = SFLT_COARSE_INDEX};
   if (output.result == NULL) {
-    ctx->code = TSDB_CODE_OUT_OF_MEMORY;
+    ctx->code = terrno;
     return DEAL_RES_ERROR;
   }
 
@@ -1286,7 +1571,8 @@ static EDealRes sifWalkLogic(SNode *pNode, void *context) {
   }
 
   if (taosHashPut(ctx->pRes, &pNode, POINTER_BYTES, &output, sizeof(output))) {
-    ctx->code = TSDB_CODE_OUT_OF_MEMORY;
+    sifFreeParam(&output);
+    ctx->code = terrno;
     return DEAL_RES_ERROR;
   }
   return DEAL_RES_CONTINUE;
@@ -1296,7 +1582,7 @@ static EDealRes sifWalkOper(SNode *pNode, void *context) {
   SOperatorNode *node = (SOperatorNode *)pNode;
   SIFParam       output = {.result = taosArrayInit(8, sizeof(uint64_t)), .status = SFLT_COARSE_INDEX};
   if (output.result == NULL) {
-    ctx->code = TSDB_CODE_OUT_OF_MEMORY;
+    ctx->code = terrno;
     return DEAL_RES_ERROR;
   }
 
@@ -1306,7 +1592,8 @@ static EDealRes sifWalkOper(SNode *pNode, void *context) {
     return DEAL_RES_ERROR;
   }
   if (taosHashPut(ctx->pRes, &pNode, POINTER_BYTES, &output, sizeof(output))) {
-    ctx->code = TSDB_CODE_OUT_OF_MEMORY;
+    sifFreeParam(&output);
+    ctx->code = terrno;
     return DEAL_RES_ERROR;
   }
 
@@ -1331,9 +1618,20 @@ EDealRes sifCalcWalker(SNode *node, void *context) {
     return sifWalkOper(node, ctx);
   }
 
-  // indexError("invalid node type for index filter calculating, type:%d", nodeType(node));
-  ctx->code = TSDB_CODE_QRY_INVALID_INPUT;
-  return DEAL_RES_ERROR;
+  // Any other expression node (CASE WHEN, subquery nodes, ...) is not indexable. Record a
+  // NOT_INDEX result rather than aborting the whole tree, so sibling AND branches can still
+  // use the index.
+  SIFParam output = {.result = taosArrayInit(8, sizeof(uint64_t)), .status = SFLT_NOT_INDEX};
+  if (output.result == NULL) {
+    ctx->code = terrno;
+    return DEAL_RES_ERROR;
+  }
+  if (taosHashPut(ctx->pRes, &node, POINTER_BYTES, &output, sizeof(output))) {
+    sifFreeParam(&output);
+    ctx->code = terrno;
+    return DEAL_RES_ERROR;
+  }
+  return DEAL_RES_CONTINUE;
 }
 
 void sifFreeRes(SHashObj *res) {
@@ -1372,14 +1670,19 @@ static int32_t sifCalculate(SNode *pNode, SIFParam *pDst) {
     SIFParam *res = (SIFParam *)taosHashGet(ctx.pRes, (void *)&pNode, POINTER_BYTES);
     if (res == NULL) {
       indexError("no valid res in hash, node:(%p), type(%d)", (void *)&pNode, nodeType(pNode));
-      SIF_ERR_RET(TSDB_CODE_APP_ERROR);
-    }
-    if (res->result != NULL) {
-      if (taosArrayAddAll(pDst->result, res->result) == NULL) {
-        SIF_ERR_RET(TSDB_CODE_OUT_OF_MEMORY);
-      }
+      sifFreeRes(ctx.pRes);
+      terrno = TSDB_CODE_APP_ERROR;
+      return TSDB_CODE_APP_ERROR;
     }
     pDst->status = res->status;
+    if (res->status != SFLT_NOT_INDEX) {
+      code = sifAppendUids(pDst->result, res->result);
+      if (code != 0) {
+        sifFreeRes(ctx.pRes);
+        terrno = code;
+        return code;
+      }
+    }
 
     sifFreeParam(res);
     TAOS_UNUSED(taosHashRemove(ctx.pRes, (void *)&pNode, POINTER_BYTES));
@@ -1410,6 +1713,7 @@ static int32_t sifGetFltHint(SNode *pNode, SIdxFltStatus *status, SMetaDataFilte
   SIFParam *res = (SIFParam *)taosHashGet(ctx.pRes, (void *)&pNode, POINTER_BYTES);
   if (res == NULL) {
     indexError("no valid res in hash, node:(%p), type(%d)", (void *)&pNode, nodeType(pNode));
+    sifFreeRes(ctx.pRes);
     SIF_ERR_RET(TSDB_CODE_APP_ERROR);
   }
   *status = res->status;
@@ -1449,13 +1753,18 @@ int32_t doFilterTag(SNode *pFilterNode, SIndexMetaArg *metaArg, SArray *result, 
   }
   if (param.status == SFLT_NOT_INDEX) {
     *status = param.status;
+    // Never expose a partial candidate set from a fallback evaluation: callers that see
+    // SFLT_NOT_INDEX must scan all child tables instead.
+    sifFreeParam(&param);
+    return TSDB_CODE_SUCCESS;
   } else {
     *status = st;
   }
 
-  if (taosArrayAddAll(result, param.result) == NULL) {
+  int32_t appendCode = sifAppendUids(result, param.result);
+  if (appendCode != 0) {
     sifFreeParam(&param);
-    return TSDB_CODE_OUT_OF_MEMORY;
+    return appendCode;
   }
 
   sifFreeParam(&param);
