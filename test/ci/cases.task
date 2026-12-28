@@ -852,6 +852,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_datetime_functions_part3.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_time.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_datetime_functions_part4.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_convert_tz_functions.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_scalar_crypto.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_tz_config_display.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_timezone_dst_refresh.py
@@ -1866,4 +1867,3 @@
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplayCli
 100,,n,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplay
 100,,n,.,CASE_TIMEOUT=3600 env WLR_REPLAY_SCENARIO=idmp-e2e env WLR_REPLAY_TIMEOUT_SEC=3300 ./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplay
-

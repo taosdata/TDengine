@@ -6097,6 +6097,55 @@ taos> SELECT time_to_sec('2024-01-02 03:04:05');
                               11045 |
 ```
 
+### CONVERT_TZ
+
+```sql
+CONVERT_TZ(dt, from_tz, to_tz)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：将日期时间 `dt` 从时区 `from_tz` 转换到时区 `to_tz`，并以文本形式返回结果。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`VARCHAR`，格式为 `YYYY-MM-DD HH:MM:SS[.ffffff]`。
+
+**适用数据类型**：`dt` 接受 TIMESTAMP、VARCHAR、NCHAR 或 NULL；`from_tz` 和 `to_tz` 接受 VARCHAR、NCHAR 或 NULL。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表和超级表。
+
+**使用说明**
+
+- `dt` 被解释为 `from_tz` 时区下的墙钟日期时间；返回结果是 `to_tz` 时区下对应的墙钟日期时间。
+- `from_tz` 和 `to_tz` 同时支持固定偏移（如 `'+08:00'`、`'-05:00'`、`'+0800'`、`'-5'`）和 IANA 时区名（如 `'UTC'`、`'America/New_York'`、`'Asia/Shanghai'`）。
+- IANA 时区名依赖操作系统 `zoneinfo` 数据库（如 `/usr/share/zoneinfo`）。若部署机器缺失该数据库，IANA 名会按非法处理返回 NULL；固定偏移不受影响。
+- 若 `dt` 含小数秒，结果保留相同的小数部分；否则不输出 `.ffffff` 后缀。
+- 夏令时切换遵循 MySQL 8 语义：spring forward 跳过时，被跳过的墙钟按切换前偏移解释；fall back 重叠时，取第一次出现（DST 偏移）。
+- `year` 限定在 `[1000, 9999]` 范围内。若 `dt` 或转换结果超出该范围，函数返回 NULL。
+- 若 `dt`、`from_tz`、`to_tz` 任一为 NULL，或 `dt` 为非法日期时间文本，或 `from_tz` / `to_tz` 无法解析，函数返回 NULL。
+
+**示例**
+
+```sql
+taos> SELECT convert_tz('2023-01-01 00:00:00', '+00:00', '+08:00');
+ convert_tz('2023-01-01 00:00:00', '+00:00', '+08:00') |
+========================================================
+ 2023-01-01 08:00:00                                   |
+
+taos> SELECT convert_tz('2023-01-01 00:00:00', 'UTC', 'America/New_York');
+ convert_tz('2023-01-01 00:00:00', 'UTC', 'America/New_York') |
+===============================================================
+ 2022-12-31 19:00:00                                         |
+
+taos> SELECT convert_tz('2023-11-05 01:30:00', 'America/New_York', 'UTC');
+ convert_tz('2023-11-05 01:30:00', 'America/New_York', 'UTC') |
+==============================================================
+ 2023-11-05 05:30:00                                         |
+```
+
 ### TODAY
 
 ```sql

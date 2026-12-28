@@ -5701,6 +5701,55 @@ taos> SELECT time_to_sec('2024-01-02 03:04:05');
                               11045 |
 ```
 
+### CONVERT_TZ
+
+```sql
+CONVERT_TZ(dt, from_tz, to_tz)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Converts the datetime argument `dt` from time zone `from_tz` to time zone `to_tz` and returns the result as a text string.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`, in the format `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+
+**Applicable Data Types**: `dt` accepts TIMESTAMP, VARCHAR, NCHAR, or NULL. `from_tz` and `to_tz` accept VARCHAR, NCHAR, or NULL.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `dt` is interpreted as a wall-clock datetime in time zone `from_tz`; the result is the corresponding wall-clock datetime in time zone `to_tz`.
+- `from_tz` and `to_tz` accept fixed offsets such as `'+08:00'`, `'-05:00'`, `'+0800'`, or `'-5'`, as well as IANA time zone names such as `'UTC'`, `'America/New_York'`, or `'Asia/Shanghai'`.
+- IANA time zone names rely on the operating system `zoneinfo` database (e.g. `/usr/share/zoneinfo`). If the database is missing on the deployment host, IANA names are treated as invalid and return NULL; fixed offsets are unaffected.
+- If `dt` contains fractional seconds, the result preserves the same fractional part. Otherwise, no `.ffffff` suffix is output.
+- Daylight saving time transitions follow MySQL 8 semantics: during the spring-forward gap, the skipped wall-clock is interpreted using the offset before the switch; during the fall-back overlap, the first occurrence (DST offset) is used.
+- The year is restricted to the range `[1000, 9999]`. If `dt` or the converted result is outside this range, the function returns NULL.
+- If `dt`, `from_tz`, or `to_tz` is NULL, or if `dt` is an invalid datetime string, or if `from_tz` / `to_tz` cannot be resolved, the function returns NULL.
+
+**Example**:
+
+```sql
+taos> SELECT convert_tz('2023-01-01 00:00:00', '+00:00', '+08:00');
+ convert_tz('2023-01-01 00:00:00', '+00:00', '+08:00') |
+========================================================
+ 2023-01-01 08:00:00                                   |
+
+taos> SELECT convert_tz('2023-01-01 00:00:00', 'UTC', 'America/New_York');
+ convert_tz('2023-01-01 00:00:00', 'UTC', 'America/New_York') |
+===============================================================
+ 2022-12-31 19:00:00                                         |
+
+taos> SELECT convert_tz('2023-11-05 01:30:00', 'America/New_York', 'UTC');
+ convert_tz('2023-11-05 01:30:00', 'America/New_York', 'UTC') |
+==============================================================
+ 2023-11-05 05:30:00                                         |
+```
+
 ### TODAY
 
 ```sql
