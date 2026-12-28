@@ -54,6 +54,7 @@ typedef struct {
   int32_t     stmt2ColCount;
   int32_t     stmt2TagCount;
   bool        stmt2ShapeKnown;
+  bool        filterExcluded;
 } SReplayStmtEntry;
 
 /*
@@ -216,17 +217,31 @@ bool       replayLaneRetireResult(SReplayShared *sh, int32_t sessionIdx, uint64_
 TAOS_STMT  *replayLaneFindStmt(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId);
 TAOS_STMT  *replayLaneFindStmtWithConn(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
                                        uint64_t *connId);
+/* Returns the handle and its exclusion flag in one mapLock critical section. */
+TAOS_STMT  *replayLaneFindStmtWithState(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                        uint64_t *connId, bool *filterExcluded);
 void        replayLaneSetStmtShape(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
                                    int32_t colCount, bool known);
+void        replayLaneResetStmtPrepare(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                       bool filterExcluded);
 bool        replayLaneGetStmtShape(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
                                    int32_t *colCount);
+void        replayLaneSetStmtFilterExcluded(SReplayShared *sh, int32_t sessionIdx,
+                                            uint64_t recordedId, bool excluded);
 TAOS_STMT2 *replayLaneFindStmt2(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId);
 TAOS_STMT2 *replayLaneFindStmt2WithConn(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
                                         uint64_t *connId);
+/* Returns the handle and its exclusion flag in one mapLock critical section. */
+TAOS_STMT2 *replayLaneFindStmt2WithState(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                         uint64_t *connId, bool *filterExcluded);
 void        replayLaneSetStmt2Shape(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
                                     int32_t colCount, int32_t tagCount, bool known);
+void        replayLaneResetStmt2Prepare(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
+                                        bool filterExcluded);
 bool        replayLaneGetStmt2Shape(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,
                                     int32_t *colCount, int32_t *tagCount);
+void        replayLaneSetStmt2FilterExcluded(SReplayShared *sh, int32_t sessionIdx,
+                                             uint64_t recordedId, bool excluded);
 /* Returns false when the statement map is full; in that case the passed handles
  * are closed here and ownership is not taken. The caller must not close them again. */
 bool        replayLaneAddStmt(SReplayShared *sh, int32_t sessionIdx, uint64_t recordedId,

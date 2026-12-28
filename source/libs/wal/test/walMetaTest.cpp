@@ -122,8 +122,10 @@ class WalKeepEnv : public ::testing::Test {
   }
 
   void TearDown() override {
-    walClose(pWal);
-    pWal = NULL;
+    if (pWal != NULL) {
+      walClose(pWal);
+      pWal = NULL;
+    }
   }
 
   SWal*       pWal = NULL;
@@ -613,6 +615,139 @@ TEST_F(WalKeepEnv, walCheckAndRepairIdxFile) {
   pFileInfo->lastVer = 99;
   code = walCheckAndRepairIdx(pWal);
   ASSERT_EQ(code, 0);
+}
+
+// Zero the idx slot at slotOffset, keeping the file length unchanged. The handle is
+// always closed (even on failure) so an ASSERT on the result cannot leak it.
+static bool zeroIdxSlot(const char* idxName, int64_t slotOffset) {
+  TdFilePtr pIdx = taosOpenFile(idxName, TD_FILE_READ | TD_FILE_WRITE);
+  if (pIdx == NULL) return false;
+
+  SWalIdxEntry zero = {0};
+  if (taosLSeekFile(pIdx, slotOffset, SEEK_SET) != slotOffset) {
+    (void)taosCloseFile(&pIdx);
+    return false;
+  }
+  if (taosWriteFile(pIdx, &zero, sizeof(zero)) != (int64_t)sizeof(zero)) {
+    (void)taosCloseFile(&pIdx);
+    return false;
+  }
+  return taosCloseFile(&pIdx) == 0;
+}
+
+// Regression for the Windows mnode failover failure: a same-size idx file whose last
+// slot is a zero-filled hole (stale write position after walRollback, or a partially
+// flushed write) must be detected and rebuilt from the durable log on restart. Before
+// the fix the size check alone accepted it, so raftLogLastTerm() returned
+// SYNC_TERM_INVALID and the node refused every RequestVote.
+TEST_F(WalKeepEnv, repairIdxWhenTailSlotIsZeroed) {
+  walResetEnv();
+
+  const int n = 100;
+  for (int i = 0; i < n; ++i) {
+    char body[100];
+    snprintf(body, sizeof(body), "%s-%d", ranStr, i);
+    ASSERT_EQ(walAppendLog(pWal, i, 0, syncMeta, body, (int32_t)strlen(body), 0, NULL), 0);
+  }
+  ASSERT_EQ(walCommit(pWal, n - 1), 0);
+
+  int64_t firstVer = walGetCurFileFirstVer(pWal);
+  ASSERT_EQ(firstVer, 0);
+  char idxName[WAL_FILE_LEN];
+  walBuildIdxName(pWal, firstVer, idxName);
+
+  // Close the WAL so the idx file below is flushed and no longer held open; reopening
+  // then runs the restart-time repair pass. Use walClose directly (not TearDown) so a
+  // later ASSERT failure cannot leave the fixture for a second TearDown with pWal NULL.
+  walClose(pWal);
+  pWal = NULL;
+
+  // Keep the file length exactly as the recovery size check expects, but erase the slot
+  // raft reads for its last term. This is what a mispositioned/partially flushed write
+  // leaves behind on Windows.
+  //
+  // The idx file is a bare array of SWalIdxEntry (no header/alignment): the slot for
+  // ver v lives at (v - firstVer) * sizeof(SWalIdxEntry).
+  ASSERT_TRUE(zeroIdxSlot(idxName, (int64_t)(n - 1) * (int64_t)sizeof(SWalIdxEntry)));
+
+  SetUp();
+
+  ASSERT_EQ(pWal->vers.lastVer, (int64_t)(n - 1));
+
+  // The size check alone cannot tell a zeroed tail from a valid one, so the repair must
+  // have rebuilt the WHOLE idx file from offset 0, not just re-anchored the tail. Read
+  // the rebuilt slots directly and check the ones just before the zeroed tail too.
+  {
+    TdFilePtr pIdx = taosOpenFile(idxName, TD_FILE_READ);
+    ASSERT_NE(pIdx, nullptr);
+    SWalIdxEntry entries[3];
+    int64_t      slotOffset = (int64_t)(n - 3) * (int64_t)sizeof(SWalIdxEntry);
+    ASSERT_EQ(taosLSeekFile(pIdx, slotOffset, SEEK_SET), slotOffset);
+    ASSERT_EQ(taosReadFile(pIdx, entries, sizeof(entries)), (int64_t)sizeof(entries));
+    for (int32_t k = 0; k < 3; ++k) {
+      ASSERT_EQ(entries[k].ver, (int64_t)(n - 3 + k));
+      ASSERT_GT(entries[k].offset, 0);
+    }
+    ASSERT_EQ(taosCloseFile(&pIdx), 0);
+  }
+
+  SWalReader* pRead = walOpenReader(pWal, 0);
+  ASSERT_NE(pRead, nullptr);
+
+  ASSERT_EQ(walReadVer(pRead, n - 1), 0);
+  ASSERT_EQ(pRead->pHead->head.version, (int64_t)(n - 1));
+  char expected[100];
+  snprintf(expected, sizeof(expected), "%s-%d", ranStr, n - 1);
+  ASSERT_EQ(pRead->pHead->head.bodyLen, (int32_t)strlen(expected));
+  ASSERT_EQ(0, memcmp(pRead->pHead->head.body, expected, strlen(expected)));
+
+  walCloseReader(pRead);
+}
+
+// A raft log truncation followed by a re-append at the same index is routine during a
+// leader switch. The re-appended record and its idx slot must land at the truncated end,
+// not at the write handle's stale position (Windows TD_FILE_APPEND is pointer-based).
+TEST_F(WalKeepEnv, rollbackThenReappendKeepsIdxConsistent) {
+  walResetEnv();
+
+  const int n = 20;
+  for (int i = 0; i < n; ++i) {
+    char body[100];
+    snprintf(body, sizeof(body), "%s-%d", ranStr, i);
+    ASSERT_EQ(walAppendLog(pWal, i, 0, syncMeta, body, (int32_t)strlen(body), 0, NULL), 0);
+  }
+  ASSERT_EQ(walCommit(pWal, 9), 0);
+
+  // walRollback(pWal, ver) truncates to BEFORE ver: entries >= ver are discarded,
+  // so lastVer becomes ver - 1.
+  ASSERT_EQ(walRollback(pWal, 15), 0);
+  ASSERT_EQ(pWal->vers.lastVer, 14);
+
+  for (int i = 15; i < n; ++i) {
+    char body[100];
+    snprintf(body, sizeof(body), "%s-%d", ranStr, i);
+    ASSERT_EQ(walAppendLog(pWal, i, 0, syncMeta, body, (int32_t)strlen(body), 0, NULL), 0);
+  }
+  ASSERT_EQ(walCommit(pWal, n - 1), 0);
+
+  // Reopen so the restart-time idx consistency check runs against the on-disk state;
+  // this is the Windows failover path (commit/fsync, then recovery from the idx file).
+  walClose(pWal);
+  pWal = NULL;
+  SetUp();
+  ASSERT_EQ(pWal->vers.lastVer, (int64_t)(n - 1));
+
+  SWalReader* pRead = walOpenReader(pWal, 0);
+  ASSERT_NE(pRead, nullptr);
+  for (int i = 0; i < n; ++i) {
+    ASSERT_EQ(walReadVer(pRead, i), 0) << "index " << i;
+    ASSERT_EQ(pRead->pHead->head.version, (int64_t)i);
+    char expected[100];
+    snprintf(expected, sizeof(expected), "%s-%d", ranStr, i);
+    ASSERT_EQ(pRead->pHead->head.bodyLen, (int32_t)strlen(expected));
+    ASSERT_EQ(0, memcmp(pRead->pHead->head.body, expected, strlen(expected)));
+  }
+  walCloseReader(pRead);
 }
 
 TEST_F(WalKeepEnv, walRestoreFromSnapshot1) {

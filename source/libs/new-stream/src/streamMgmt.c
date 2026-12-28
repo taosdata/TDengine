@@ -534,6 +534,101 @@ _exit:
   taosHashRelease(pGrp, pStream);
 }
 
+/*
+ * A task can survive in a stream's per-type task list after its taskMap entry
+ * is gone (for example when a redeploy reuses the key while the previous
+ * incarnation is still draining). stmHbAddStreamStatus() reports every entry
+ * left in these lists, so the mnode keeps seeing a task of a stopped stream and
+ * keeps issuing undeploy; every request fails the taskMap lookup above and the
+ * task is never removed from the list - an endless undeploy/heartbeat loop that
+ * saturates stream task management and stalls unrelated streams.
+ *
+ * When an undeploy cannot find the task in taskMap, purge the matching entry
+ * from the stream list (by taskId + seriousId) through the regular removal
+ * path, so the next heartbeat stops advertising it.
+ */
+static void smPurgeStaleTaskListEntry(int64_t streamId, const SStreamTask* pTask) {
+  int32_t   gid = (int32_t)STREAM_GID(streamId);
+  SHashObj* pGrp = atomic_load_ptr(&gStreamMgmt.stmGrp[gid]);
+  if (pGrp == NULL) return;
+
+  SStreamInfo* pStream = taosHashAcquire(pGrp, &streamId, sizeof(streamId));
+  if (pStream == NULL) return;
+
+  SList*  pTaskList = NULL;
+  SArray* pRemoved = NULL;
+
+  /* Opportunistic cleanup: the deployment path can call undeploy while already
+   * holding this lock. Never block there - the mnode re-sends the undeploy on
+   * the next heartbeat, so a later attempt will purge the entry. */
+  if (taosWTryLockLatch(&pStream->lock) != 0) {
+    taosHashRelease(pGrp, pStream);
+    return;
+  }
+  switch (pTask->type) {
+    case STREAM_READER_TASK:
+    case STREAM_TRIGGER_TASK:
+    case STREAM_RUNNER_TASK: {
+      pTaskList = pTask->type == STREAM_READER_TASK
+                      ? pStream->readerList
+                      : (pTask->type == STREAM_TRIGGER_TASK ? pStream->triggerList : pStream->runnerList);
+      if (pTaskList != NULL) {
+        SListIter  iter = {0};
+        SListNode* listNode = NULL;
+        tdListInitIter(pTaskList, &iter, TD_LIST_FORWARD);
+        while ((listNode = tdListNext(&iter)) != NULL) {
+          SStreamTask* pListed = (SStreamTask*)listNode->data;
+          if (pListed->taskId != pTask->taskId || pListed->seriousId != pTask->seriousId) continue;
+
+          /* Only an entry that never entered the undeploy protocol is safe to
+           * remove here. A non-zero latch means readers hold the task or it is
+           * already in the deferred-undeploy path. entryLock alone is not
+           * enough: between removing the taskMap entry and the deferred
+           * undeploy completing, the latch can be 0 while undeployCb is already
+           * set. Freeing the list node in either window would pull the task,
+           * its stats and its info out from under an in-flight pull/undeploy
+           * handler - the crash seen under a mass stop. */
+          if (atomic_load_32(&pListed->entryLock) != 0 || pListed->undeployCb != NULL) {
+            ST_TASK_DLOG("stale task still locked or in undeploy path, defer purge, tidx:%d", pListed->taskIdx);
+            break;
+          }
+
+          if (pTask->type == STREAM_READER_TASK) {
+            pRemoved = taosArrayInit(1, POINTER_BYTES);
+            if (pRemoved != NULL && taosArrayPush(pRemoved, &pListed) == NULL) {
+              taosArrayDestroy(pRemoved);
+              pRemoved = NULL;
+            }
+          } else {
+            int64_t identity[2] = {pListed->taskId, pListed->seriousId};
+            pRemoved = taosArrayInit(1, sizeof(identity));
+            if (pRemoved != NULL && taosArrayPush(pRemoved, identity) == NULL) {
+              taosArrayDestroy(pRemoved);
+              pRemoved = NULL;
+            }
+          }
+          break;
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  if (pRemoved != NULL && taosArrayGetSize(pRemoved) > 0) {
+    ST_TASK_WLOG("stale task already absent from taskMap, removing it from the stream task list, tidx:%d",
+                 pTask->taskIdx);
+    smHandleRemovedTask(pStream, streamId, gid, pTask->type, pRemoved, pTaskList);
+  }
+  taosArrayDestroy(pRemoved);
+  taosWUnLockLatch(&pStream->lock);
+  /* smHandleRemovedTask may remove the last-task stream from the group hash.
+   * taosHashRemove only drops the hash's own reference; our acquire reference
+   * keeps pStream alive until this release. */
+  taosHashRelease(pGrp, pStream);
+}
+
 static int32_t smUndeployTaskImpl(SStreamTaskUndeploy* pUndeploy, bool rmFromVg, int64_t replyEpoch) {
   int64_t streamId = pUndeploy->task.streamId;
   int64_t key[2] = {streamId, pUndeploy->task.taskId};
@@ -556,7 +651,10 @@ static int32_t smUndeployTaskImpl(SStreamTaskUndeploy* pUndeploy, bool rmFromVg,
       }
       taosWUnLockLatch(&gStreamMgmt.hb.readerDeployLock);
     }
-    if (!ppTask) ST_TASK_WLOG("task no longer exists in taskMap while trying to undeploy it, tidx:%d", pTask->taskIdx);
+    if (!ppTask) {
+      ST_TASK_WLOG("task no longer exists in taskMap while trying to undeploy it, tidx:%d", pTask->taskIdx);
+      smPurgeStaleTaskListEntry(streamId, pTask);
+    }
     taosHashRelease(gStreamMgmt.taskMap, ppTask);
     return code;
   }
@@ -900,7 +998,11 @@ int32_t smHandleTaskMgmtRsp(SStreamMgmtRsp* pRsp) {
           taosMemoryFree(pReq);
         }
       }
-      STM_CHK_SET_ERROR_EXIT(stTriggerTaskExecute((SStreamTriggerTask*)pTask, &pRsp->header));
+      if (pRsp->header.msgType == STREAM_MSG_EXT_SOURCE_IDENTITY_INFO) {
+        STM_CHK_SET_ERROR_EXIT(stTriggerTaskExecute((SStreamTriggerTask*)pTask, &pRsp->header));
+      } else {
+        STM_CHK_SET_ERROR_EXIT(stTriggerTaskQueueReaderInfo((SStreamTriggerTask*)pTask, pRsp));
+      }
       break;
     }
     case STREAM_MSG_UPDATE_RUNNER:

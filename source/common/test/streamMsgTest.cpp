@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "streamMsg.h"
+#include "libs/nodes/querynodes.h"
 #include "tdatablock.h"
 #include "tjson.h"
 
@@ -53,6 +54,279 @@ struct TaosMemoryCleanup {
 };
 
 }  // namespace
+
+TEST(StreamMsgTest, HistoricalCalculationTagVersionIsOptionalAndPreservedOnContinuation) {
+  for (ESTriggerPullType type : {STRIGGER_PULL_TSDB_CALC_DATA, STRIGGER_PULL_TSDB_CALC_DATA_NEXT}) {
+    for (int64_t version : {int64_t{0}, int64_t{42}, int64_t{-1}, int64_t{43}}) {
+      SSTriggerPullRequestUnion src{};
+      src.base.type = type;
+      src.base.sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+      src.tsdbCalcDataReq.ver = 42;
+      src.tsdbCalcDataReq.historyTagVersion = version;
+      int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &src.base);
+      ASSERT_GT(length, 0);
+      std::vector<uint8_t> bytes(length);
+      ASSERT_EQ(length, tSerializeSTriggerPullRequest(bytes.data(), length, &src.base));
+      SSTriggerPullRequestUnion decoded{};
+      decoded.tsdbCalcDataReq.historyTagVersion = 123;
+      int32_t code = tDeserializeSTriggerPullRequest(bytes.data(), length, &decoded);
+      if (version < 0 || (version == 43 && type == STRIGGER_PULL_TSDB_CALC_DATA)) {
+        EXPECT_EQ(TSDB_CODE_INVALID_MSG, code);
+      } else {
+        ASSERT_EQ(0, code);
+        EXPECT_EQ(version, decoded.tsdbCalcDataReq.historyTagVersion);
+      }
+      tDestroySTriggerPullRequest(&decoded);
+    }
+  }
+}
+
+TEST(StreamMsgTest, HistoricalTriggerTagVersionIsOptionalAndPreservedOnContinuation) {
+  for (ESTriggerPullType type : {STRIGGER_PULL_TSDB_TS_DATA, STRIGGER_PULL_TSDB_TRIGGER_DATA,
+                               STRIGGER_PULL_TSDB_TRIGGER_DATA_NEXT}) {
+    for (int64_t version : {int64_t{0}, int64_t{42}, int64_t{-1}, int64_t{43}}) {
+      SSTriggerPullRequestUnion src = {};
+      src.base.type = type;
+      src.base.sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+      if (type == STRIGGER_PULL_TSDB_TS_DATA) {
+        src.tsdbTsDataReq.ver = 42;
+        src.tsdbTsDataReq.uid = 99;
+        src.tsdbTsDataReq.historyTagVersion = version;
+      } else {
+        src.tsdbTriggerDataReq.ver = 42;
+        src.tsdbTriggerDataReq.gid = 99;
+        src.tsdbTriggerDataReq.historyTagVersion = version;
+      }
+      int32_t len = tSerializeSTriggerPullRequest(nullptr, 0, &src.base);
+      ASSERT_GT(len, 0);
+      std::vector<uint8_t> bytes(len);
+      ASSERT_EQ(len, tSerializeSTriggerPullRequest(bytes.data(), len, &src.base));
+      SSTriggerPullRequestUnion dst = {};
+      if (type == STRIGGER_PULL_TSDB_TS_DATA) {
+        dst.tsdbTsDataReq.historyTagVersion = 123;
+      } else {
+        dst.tsdbTriggerDataReq.historyTagVersion = 123;
+      }
+      int32_t code = tDeserializeSTriggerPullRequest(bytes.data(), len, &dst);
+      if (version < 0 || (version == 43 && type != STRIGGER_PULL_TSDB_TRIGGER_DATA_NEXT)) {
+        EXPECT_EQ(TSDB_CODE_INVALID_MSG, code);
+      } else {
+        ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+        EXPECT_EQ(version, type == STRIGGER_PULL_TSDB_TS_DATA ? dst.tsdbTsDataReq.historyTagVersion
+                                                             : dst.tsdbTriggerDataReq.historyTagVersion);
+      }
+      tDestroySTriggerPullRequest(&dst);
+      // The trailing capability byte is optional on the wire, so dropping only that byte still decodes.
+      for (int32_t truncated = 0; truncated < len - 1; ++truncated) {
+        SSTriggerPullRequestUnion invalid = {};
+        EXPECT_NE(TSDB_CODE_SUCCESS, tDeserializeSTriggerPullRequest(bytes.data(), truncated, &invalid));
+        tDestroySTriggerPullRequest(&invalid);
+      }
+    }
+  }
+}
+
+TEST(StreamMsgTest, WalRecoveryHistoryMembersAreOptionalAndValidated) {
+  for (ESTriggerPullType type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+    SSTriggerPullRequestUnion src = {};
+    src.base.type = type;
+    int64_t* version = type == STRIGGER_PULL_WAL_META_NEW ? &src.walMetaNewReq.historyVersion
+                                                        : &src.walMetaDataNewReq.historyVersion;
+    SArray** groups = type == STRIGGER_PULL_WAL_META_NEW ? &src.walMetaNewReq.historyGroups
+                                                       : &src.walMetaDataNewReq.historyGroups;
+    bool* strict = type == STRIGGER_PULL_WAL_META_NEW ? &src.walMetaNewReq.requireAllVersions
+                                                    : &src.walMetaDataNewReq.requireAllVersions;
+    for (bool history : {false, true}) {
+      if (history) {
+        *version = 41;
+        *strict = true;
+        *groups = taosArrayInit(2, sizeof(int64_t));
+        ASSERT_NE(nullptr, *groups);
+        for (int64_t gid : {int64_t{0}, int64_t{123}}) ASSERT_NE(nullptr, taosArrayPush(*groups, &gid));
+      }
+      int32_t len = tSerializeSTriggerPullRequest(nullptr, 0, &src.base);
+      ASSERT_GT(len, 0);
+      std::vector<uint8_t> bytes(len);
+      ASSERT_EQ(len, tSerializeSTriggerPullRequest(bytes.data(), len, &src.base));
+      SSTriggerPullRequestUnion dst = {};
+      ASSERT_EQ(0, tDeserializeSTriggerPullRequest(bytes.data(), len, &dst));
+      EXPECT_EQ(*version, type == STRIGGER_PULL_WAL_META_NEW ? dst.walMetaNewReq.historyVersion
+                                                          : dst.walMetaDataNewReq.historyVersion);
+      SArray* decoded = type == STRIGGER_PULL_WAL_META_NEW ? dst.walMetaNewReq.historyGroups
+                                                         : dst.walMetaDataNewReq.historyGroups;
+      ASSERT_EQ(history ? 2 : 0, taosArrayGetSize(decoded));
+      if (history) EXPECT_EQ(123, *static_cast<int64_t*>(taosArrayGet(decoded, 1)));
+      tDestroySTriggerPullRequest(&dst);
+      // The trailing capability byte is optional on the wire, so dropping only that byte still decodes.
+      for (int32_t truncated = 0; truncated < len - 1; ++truncated) {
+        SSTriggerPullRequestUnion invalid = {};
+        EXPECT_NE(0, tDeserializeSTriggerPullRequest(bytes.data(), truncated, &invalid));
+        tDestroySTriggerPullRequest(&invalid);
+      }
+      if (history) {
+        SDecoder decoder = {};
+        tDecoderInit(&decoder, bytes.data(), len);
+        int32_t frameSize = 0;
+        ASSERT_EQ(0, tDecodeI32(&decoder, &frameSize));
+        const size_t frameEnd = decoder.pos + frameSize;
+        tDecoderClear(&decoder);
+        ASSERT_EQ(frameEnd + 1, bytes.size());
+        const size_t tailSize = 2 * sizeof(int64_t) + sizeof(int32_t);
+        ASSERT_GE(frameEnd, tailSize);
+        uint8_t* countField = bytes.data() + frameEnd - tailSize;
+        int32_t count = 0;
+        memcpy(&count, countField, sizeof(count));
+        ASSERT_EQ(2, count);
+        count = INT32_MAX;
+        memcpy(countField, &count, sizeof(count));
+        EXPECT_EQ(TSDB_CODE_INVALID_MSG, tDeserializeSTriggerPullRequest(bytes.data(), len, &dst));
+        tDestroySTriggerPullRequest(&dst);
+      }
+    }
+    *strict = false;
+    EXPECT_EQ(TSDB_CODE_INVALID_MSG, tSerializeSTriggerPullRequest(nullptr, 0, &src.base));
+    *strict = true;
+    *version = 0;
+    EXPECT_EQ(TSDB_CODE_INVALID_MSG, tSerializeSTriggerPullRequest(nullptr, 0, &src.base));
+    *version = -1;
+    EXPECT_EQ(TSDB_CODE_INVALID_MSG, tSerializeSTriggerPullRequest(nullptr, 0, &src.base));
+    tDestroySTriggerPullRequest(&src);
+  }
+}
+
+TEST(StreamMsgTest, WalDataRequestStrictReplayFlagIsOptional) {
+  for (ESTriggerPullType type : {STRIGGER_PULL_WAL_DATA_NEW, STRIGGER_PULL_WAL_CALC_DATA_NEW}) {
+    SSTriggerWalDataNewRequest src = {};
+    src.base.type = type;
+    src.versions = taosArrayInit(1, sizeof(int64_t));
+    src.ranges = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
+    ASSERT_NE(nullptr, src.versions);
+    ASSERT_NE(nullptr, src.ranges);
+    int64_t version = 42;
+    ASSERT_NE(nullptr, taosArrayPush(src.versions, &version));
+
+    for (bool strict : {false, true}) {
+      src.requireAllVersions = strict;
+      int32_t len = tSerializeSTriggerPullRequest(nullptr, 0, &src.base);
+      ASSERT_GT(len, 0);
+      std::vector<uint8_t> bytes(len);
+      ASSERT_EQ(len, tSerializeSTriggerPullRequest(bytes.data(), len, &src.base));
+      SSTriggerPullRequestUnion dst = {};
+      ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerPullRequest(bytes.data(), len, &dst));
+      EXPECT_EQ(strict, dst.walDataNewReq.requireAllVersions);
+      ASSERT_EQ(1, taosArrayGetSize(dst.walDataNewReq.versions));
+      EXPECT_EQ(version, *static_cast<int64_t*>(taosArrayGet(dst.walDataNewReq.versions, 0)));
+      tDestroySTriggerPullRequest(&dst);
+    }
+    taosArrayDestroy(src.versions);
+    tSimpleHashCleanup(src.ranges);
+  }
+}
+
+TEST(StreamMsgTest, WalMetaHistoryMembersRoundTrip) {
+  SSTriggerPullRequestUnion src = {};
+  src.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+  src.walMetaDataNewReq.requireAllVersions = true;
+  src.walMetaDataNewReq.lastVer = 100;
+  src.walMetaDataNewReq.historyVersion = 41;
+  src.walMetaDataNewReq.historyGroups = taosArrayInit(2, sizeof(int64_t));
+  ASSERT_NE(nullptr, src.walMetaDataNewReq.historyGroups);
+  for (int64_t gid : {0, 123}) ASSERT_NE(nullptr, taosArrayPush(src.walMetaDataNewReq.historyGroups, &gid));
+  int32_t len = tSerializeSTriggerPullRequest(nullptr, 0, &src.base);
+  ASSERT_GT(len, 0);
+  std::vector<uint8_t> bytes(len);
+  ASSERT_EQ(len, tSerializeSTriggerPullRequest(bytes.data(), len, &src.base));
+  SSTriggerPullRequestUnion dst = {};
+  ASSERT_EQ(0, tDeserializeSTriggerPullRequest(bytes.data(), len, &dst));
+  EXPECT_EQ(41, dst.walMetaDataNewReq.historyVersion);
+  ASSERT_EQ(2, taosArrayGetSize(dst.walMetaDataNewReq.historyGroups));
+  EXPECT_EQ(0, *static_cast<int64_t*>(taosArrayGet(dst.walMetaDataNewReq.historyGroups, 0)));
+  EXPECT_EQ(123, *static_cast<int64_t*>(taosArrayGet(dst.walMetaDataNewReq.historyGroups, 1)));
+  tDestroySTriggerPullRequest(&dst);
+  // The trailing capability byte is optional on the wire, so dropping only that byte still decodes.
+  for (int32_t truncated = len - 28; truncated < len - 1; ++truncated) {
+    SSTriggerPullRequestUnion invalid = {};
+    EXPECT_NE(0, tDeserializeSTriggerPullRequest(bytes.data(), truncated, &invalid));
+    tDestroySTriggerPullRequest(&invalid);
+  }
+  src.walMetaDataNewReq.requireAllVersions = false;
+  EXPECT_LT(tSerializeSTriggerPullRequest(nullptr, 0, &src.base), 0);
+  src.walMetaDataNewReq.requireAllVersions = true;
+  taosArrayClear(src.walMetaDataNewReq.historyGroups);
+  len = tSerializeSTriggerPullRequest(nullptr, 0, &src.base);
+  ASSERT_GT(len, 0);
+  bytes.resize(len);
+  ASSERT_EQ(len, tSerializeSTriggerPullRequest(bytes.data(), len, &src.base));
+  SSTriggerPullRequestUnion reused = {};
+  ASSERT_EQ(0, tDeserializeSTriggerPullRequest(bytes.data(), len, &reused));
+  EXPECT_EQ(src.walMetaDataNewReq.historyVersion, reused.walMetaDataNewReq.historyVersion);
+  EXPECT_EQ(0, taosArrayGetSize(reused.walMetaDataNewReq.historyGroups));
+  tDestroySTriggerPullRequest(&reused);
+  tDestroySTriggerPullRequest(&src);
+}
+
+TEST(StreamMsgTest, WalHistoryValidationAcknowledgmentIsOptional) {
+  for (int64_t version : {0, 41}) {
+    SSTriggerWalNewRsp src = {};
+    src.checkedHistoryVersion = version;
+    src.ver = 100;
+    int32_t len = tSerializeSStreamWalDataResponse(nullptr, 0, &src);
+    ASSERT_GT(len, 0);
+    std::vector<uint8_t> bytes(len);
+    ASSERT_EQ(len, tSerializeSStreamWalDataResponse(bytes.data(), len, &src));
+    SSTriggerWalNewRsp dst = {};
+    dst.checkedHistoryVersion = -1;
+    ASSERT_EQ(0, tDeserializeSStreamWalDataResponse(bytes.data(), len, &dst, nullptr));
+    EXPECT_EQ(version, dst.checkedHistoryVersion);
+    EXPECT_EQ(100, dst.ver);
+    taosArrayDestroy(dst.groupInfos);
+  }
+}
+
+TEST(StreamMsgTest, WalMetaRequestStrictReplayFlagIsOptional) {
+  for (ESTriggerPullType type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+    for (bool withGroupColVals : {false, true}) {
+      for (bool strict : {false, true}) {
+        SSTriggerPullRequestUnion src = {};
+        src.base.type = type;
+        if (type == STRIGGER_PULL_WAL_META_NEW) {
+          src.walMetaNewReq.lastVer = 42;
+          src.walMetaNewReq.ctime = INT64_MAX;
+          src.walMetaNewReq.withGroupColVals = withGroupColVals;
+          src.walMetaNewReq.requestId = withGroupColVals ? 91 : 0;
+          src.walMetaNewReq.requireAllVersions = strict;
+        } else {
+          src.walMetaDataNewReq.lastVer = 42;
+          src.walMetaDataNewReq.endVer = 77;
+          src.walMetaDataNewReq.withGroupColVals = withGroupColVals;
+          src.walMetaDataNewReq.requestId = withGroupColVals ? 91 : 0;
+          src.walMetaDataNewReq.requireAllVersions = strict;
+        }
+        int32_t len = tSerializeSTriggerPullRequest(nullptr, 0, &src.base);
+        ASSERT_GT(len, 0);
+        std::vector<uint8_t> bytes(len);
+        ASSERT_EQ(len, tSerializeSTriggerPullRequest(bytes.data(), len, &src.base));
+
+        SSTriggerPullRequestUnion dst = {};
+        ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerPullRequest(bytes.data(), len, &dst));
+        if (type == STRIGGER_PULL_WAL_META_NEW) {
+          EXPECT_EQ(42, dst.walMetaNewReq.lastVer);
+          EXPECT_EQ(INT64_MAX, dst.walMetaNewReq.ctime);
+          EXPECT_EQ(withGroupColVals, dst.walMetaNewReq.withGroupColVals);
+          EXPECT_EQ(withGroupColVals ? 91U : 0U, dst.walMetaNewReq.requestId);
+          EXPECT_EQ(strict, dst.walMetaNewReq.requireAllVersions);
+        } else {
+          EXPECT_EQ(42, dst.walMetaDataNewReq.lastVer);
+          EXPECT_EQ(77, dst.walMetaDataNewReq.endVer);
+          EXPECT_EQ(withGroupColVals, dst.walMetaDataNewReq.withGroupColVals);
+          EXPECT_EQ(withGroupColVals ? 91U : 0U, dst.walMetaDataNewReq.requestId);
+          EXPECT_EQ(strict, dst.walMetaDataNewReq.requireAllVersions);
+        }
+        tDestroySTriggerPullRequest(&dst);
+      }
+    }
+  }
+}
 
 namespace {
 class StreamTimeAlignWire : public ::testing::Test {
@@ -255,6 +529,34 @@ TEST_F(StreamTimeAlignWire, InvalidCreateJsonPreservesRpcConversionError) {
   std::unique_ptr<SCMCreateStreamReq, CreateStreamReqCleanup> guard(&dst);
   EXPECT_NE(0, tDeserializeSCMCreateStreamReq(bytes.data(), size, &dst));
   EXPECT_EQ(0, dst.txnId);
+}
+
+TEST_F(StreamTimeAlignWire, MetadataUidSelectionRoundTripsLegacyEmptyAndSelectedSources) {
+  for (bool aligned : {false, true}) {
+    for (int32_t count : {-1, 0, 2}) {
+      SSTriggerPullRequestUnion request = {};
+      request.base.type = STRIGGER_PULL_TSDB_META;
+      request.tsdbMetaReq.roundId = aligned ? 3 : 0;
+      request.tsdbMetaReq.requestId = aligned ? 4 : 0;
+      if (count >= 0) {
+        request.tsdbMetaReq.uids = taosArrayInit(2, sizeof(int64_t));
+        ASSERT_NE(nullptr, request.tsdbMetaReq.uids);
+        for (int64_t uid = 1; uid <= count; ++uid) ASSERT_NE(nullptr, taosArrayPush(request.tsdbMetaReq.uids, &uid));
+      }
+      int32_t size = tSerializeSTriggerPullRequest(nullptr, 0, &request.base);
+      ASSERT_GT(size, 0);
+      std::vector<char> bytes(size);
+      ASSERT_EQ(size, tSerializeSTriggerPullRequest(bytes.data(), size, &request.base));
+      SSTriggerPullRequestUnion decoded = {};
+      ASSERT_EQ(0, tDeserializeSTriggerPullRequest(bytes.data(), size, &decoded));
+      EXPECT_EQ(count >= 0, decoded.tsdbMetaReq.uids != nullptr);
+      EXPECT_EQ(count > 0 ? count : 0, taosArrayGetSize(decoded.tsdbMetaReq.uids));
+      EXPECT_EQ(request.tsdbMetaReq.roundId, decoded.tsdbMetaReq.roundId);
+      if (count > 0) EXPECT_EQ(2, *static_cast<int64_t*>(taosArrayGet(decoded.tsdbMetaReq.uids, 1)));
+      tDestroySTriggerPullRequest(&decoded);
+      tDestroySTriggerPullRequest(&request);
+    }
+  }
 }
 
 TEST_F(StreamTimeAlignWire, WideRowsetAndMultipleRulesPerSource) {
@@ -586,6 +888,84 @@ TEST(StreamMsgTest, OldCreateRequestJsonKeepsEmptyTimeConfig) {
   EXPECT_EQ(0, dst.timeConfig.firstDayOfWeek);
 }
 
+TEST(StreamMsgTest, StateTrueForRoleFieldsSurviveCreateRequestJson) {
+  SCMCreateStreamReq src = {0};
+  src.triggerType = WINDOW_TYPE_STATE;
+  src.trigger.stateWin.startTrueForType = TRUE_FOR_COUNT_ONLY;
+  src.trigger.stateWin.startTrueForCount = 2;
+  src.trigger.stateWin.endTrueForType = TRUE_FOR_DURATION_ONLY;
+  src.trigger.stateWin.endTrueForDuration = 30000;
+  char* json = nullptr;
+  int32_t len = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, scmCreateStreamReqToJson(&src, false, &json, &len));
+  std::unique_ptr<char, TaosMemoryCleanup> jsonGuard(json);
+  std::unique_ptr<SJson, decltype(&tjsonDelete)> rootGuard(tjsonParse(json), tjsonDelete);
+  ASSERT_NE(nullptr, rootGuard.get());
+  SCMCreateStreamReq dst = {0};
+  std::unique_ptr<SCMCreateStreamReq, CreateStreamReqCleanup> dstGuard(&dst);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(rootGuard.get(), &dst));
+  EXPECT_EQ(src.trigger.stateWin.startTrueForType, dst.trigger.stateWin.startTrueForType);
+  EXPECT_EQ(src.trigger.stateWin.startTrueForCount, dst.trigger.stateWin.startTrueForCount);
+  EXPECT_EQ(src.trigger.stateWin.endTrueForType, dst.trigger.stateWin.endTrueForType);
+  EXPECT_EQ(src.trigger.stateWin.endTrueForDuration, dst.trigger.stateWin.endTrueForDuration);
+
+  SJson* trigger = tjsonGetObjectItem(rootGuard.get(), "trigger");
+  ASSERT_NE(nullptr, trigger);
+  tjsonDeleteItemFromObject(trigger, "startTrueForType");
+  tjsonDeleteItemFromObject(trigger, "startTrueForCount");
+  tjsonDeleteItemFromObject(trigger, "startTrueForDuration");
+  tjsonDeleteItemFromObject(trigger, "endTrueForType");
+  tjsonDeleteItemFromObject(trigger, "endTrueForCount");
+  tjsonDeleteItemFromObject(trigger, "endTrueForDuration");
+  SCMCreateStreamReq legacy = {0};
+  std::unique_ptr<SCMCreateStreamReq, CreateStreamReqCleanup> legacyGuard(&legacy);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(rootGuard.get(), &legacy));
+  EXPECT_EQ(0, legacy.trigger.stateWin.startTrueForType);
+  EXPECT_EQ(0, legacy.trigger.stateWin.startTrueForCount);
+  EXPECT_EQ(0, legacy.trigger.stateWin.startTrueForDuration);
+  EXPECT_EQ(0, legacy.trigger.stateWin.endTrueForType);
+  EXPECT_EQ(0, legacy.trigger.stateWin.endTrueForCount);
+  EXPECT_EQ(0, legacy.trigger.stateWin.endTrueForDuration);
+}
+
+TEST(StreamMsgTest, StateTrueForRoleFieldsSurviveDeployMessage) {
+  SStreamTriggerDeployMsg src = {0};
+  std::unique_ptr<SStreamTriggerDeployMsg, TriggerDeployMsgCleanup> srcGuard(&src);
+  src.triggerType = WINDOW_TYPE_STATE;
+  src.streamName = taosStrdup("s");
+  ASSERT_NE(nullptr, src.streamName);
+  src.trigger.stateWin.startTrueForType = TRUE_FOR_COUNT_ONLY;
+  src.trigger.stateWin.startTrueForCount = 2;
+  src.trigger.stateWin.endTrueForType = TRUE_FOR_DURATION_ONLY;
+  src.trigger.stateWin.endTrueForDuration = 30000;
+
+  SEncoder sizeEncoder = {};
+  tEncoderInit(&sizeEncoder, nullptr, 0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tEncodeSStreamTriggerDeployMsg(&sizeEncoder, &src));
+  std::vector<uint8_t> bytes(sizeEncoder.pos, 0);
+  tEncoderClear(&sizeEncoder);
+  SEncoder encoder = {};
+  tEncoderInit(&encoder, bytes.data(), static_cast<int32_t>(bytes.size()));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tEncodeSStreamTriggerDeployMsg(&encoder, &src));
+  tEncoderClear(&encoder);
+
+  SStreamTriggerDeployMsg dst = {0};
+  std::unique_ptr<SStreamTriggerDeployMsg, TriggerDeployMsgCleanup> dstGuard(&dst);
+  SDecoder decoder = {};
+  tDecoderInit(&decoder, bytes.data(), static_cast<uint32_t>(bytes.size()));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDecodeSStreamTriggerDeployMsg(&decoder, &dst));
+  tDecoderClear(&decoder);
+  EXPECT_EQ(src.trigger.stateWin.startTrueForType, dst.trigger.stateWin.startTrueForType);
+  EXPECT_EQ(src.trigger.stateWin.startTrueForCount, dst.trigger.stateWin.startTrueForCount);
+  EXPECT_EQ(src.trigger.stateWin.endTrueForType, dst.trigger.stateWin.endTrueForType);
+  EXPECT_EQ(src.trigger.stateWin.endTrueForDuration, dst.trigger.stateWin.endTrueForDuration);
+
+  // Upgrade compatibility is provided by legacy persisted JSON and deployment
+  // regeneration. Truncating this standalone buffer does not model an embedded
+  // deployment in a heartbeat, which has additional fields after the trigger.
+
+}
+
 TEST(StreamMsgTest, CreateRequestTimeConfigRpcRoundTrip) {
   SCMCreateStreamReq src = {0};
   src.triggerType = WINDOW_TYPE_INTERVAL;
@@ -748,6 +1128,33 @@ TEST(StreamMsgTest, WalScopeIsOptionalAndVersionZeroIsBounded) {
       ASSERT_EQ(0, tDeserializeSTriggerPullRequest(wire.data(), len, &copy));
       EXPECT_EQ(round, copy.base.timeAlignWalRound);
       EXPECT_EQ(round ? 19U : 0U, copy.base.timeAlignWalRequest);
+      tDestroySTriggerPullRequest(&copy);
+    }
+  }
+}
+
+TEST(StreamMsgTest, WalReplayExtensionPreservesAlignmentScope) {
+  for (auto type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_DATA_NEW, STRIGGER_PULL_WAL_META_DATA_NEW,
+                    STRIGGER_PULL_WAL_CALC_DATA_NEW}) {
+    for (uint64_t round : {0U, 12U}) {
+      SSTriggerPullRequestUnion req = {};
+      req.base.type = type;
+      req.base.timeAlignWalRound = round;
+      req.base.timeAlignWalRequest = 19;
+      if (type == STRIGGER_PULL_WAL_META_NEW) req.walMetaNewReq.requireAllVersions = true;
+      else if (type == STRIGGER_PULL_WAL_META_DATA_NEW) req.walMetaDataNewReq.requireAllVersions = true;
+      else req.walDataNewReq.requireAllVersions = true;
+      int32_t len = tSerializeSTriggerPullRequest(nullptr, 0, &req.base);
+      ASSERT_GT(len, 0);
+      std::vector<char> wire(len);
+      ASSERT_EQ(len, tSerializeSTriggerPullRequest(wire.data(), len, &req.base));
+      SSTriggerPullRequestUnion copy = {};
+      ASSERT_EQ(0, tDeserializeSTriggerPullRequest(wire.data(), len, &copy));
+      EXPECT_EQ(round, copy.base.timeAlignWalRound);
+      EXPECT_EQ(round ? 19U : 0U, copy.base.timeAlignWalRequest);
+      if (type == STRIGGER_PULL_WAL_META_NEW) EXPECT_TRUE(copy.walMetaNewReq.requireAllVersions);
+      else if (type == STRIGGER_PULL_WAL_META_DATA_NEW) EXPECT_TRUE(copy.walMetaDataNewReq.requireAllVersions);
+      else EXPECT_TRUE(copy.walDataNewReq.requireAllVersions);
       tDestroySTriggerPullRequest(&copy);
     }
   }
@@ -1137,4 +1544,69 @@ TEST(StreamMsgTest, CreateRequestRejectsExplicitInvalidCharset) {
   dst = {};
   EXPECT_EQ(TSDB_CODE_SUCCESS, jsonToSCMCreateStreamReq(root.get(), &dst));
   EXPECT_STREQ("", dst.charset);
+}
+
+TEST(StreamMsgTest, TriggerCalcRequestCarriesVtableRetryProgress) {
+  SArray* params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(params, nullptr);
+  for (int32_t i = 0; i < 2; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = i * 1000;
+    param.wend = (i + 1) * 1000;
+    param.notifyType = 1;
+    ASSERT_NE(taosArrayPush(params, &param), nullptr);
+  }
+
+  SSTriggerCalcRequest src = {};
+  src.streamId = 1;
+  src.runnerTaskId = 2;
+  src.sessionId = 3;
+  src.triggerType = STREAM_TRIGGER_SLIDING;
+  src.gid = 4;
+  src.params = params;
+
+  const int32_t initialLen = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(initialLen, 0);
+  src.vtableCompletedWins = 1;
+  const int32_t progressLen = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(progressLen, initialLen);
+
+  std::vector<uint8_t> bytes(progressLen);
+  ASSERT_EQ(progressLen, tSerializeSTriggerCalcRequest(bytes.data(), progressLen, &src));
+  SSTriggerCalcRequest decoded = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcRequest(bytes.data(), progressLen, &decoded));
+  EXPECT_EQ(1, decoded.vtableCompletedWins);
+
+  src.vtableCompletedWins = 3;
+  EXPECT_LT(tSerializeSTriggerCalcRequest(nullptr, 0, &src), 0);
+  src.vtableCompletedWins = -1;
+  EXPECT_LT(tSerializeSTriggerCalcRequest(nullptr, 0, &src), 0);
+
+  tDestroySTriggerCalcRequest(&decoded);
+  tDestroySTriggerCalcRequest(&src);
+}
+
+TEST(StreamMsgTest, TriggerCalcResponseCarriesVtableRetryProgress) {
+  SSTriggerCalcResponse empty = {};
+  EXPECT_EQ(0, tSerializeSTriggerCalcResponse(nullptr, 0, &empty));
+  SSTriggerCalcResponse decoded = {};
+  decoded.vtableCompletedWins = 9;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcResponse(nullptr, 0, &decoded));
+  EXPECT_EQ(0, decoded.vtableCompletedWins);
+
+  SSTriggerCalcResponse src = {};
+  src.vtableCompletedWins = 7;
+  const int32_t         len = tSerializeSTriggerCalcResponse(nullptr, 0, &src);
+  ASSERT_GT(len, 0);
+  std::vector<uint8_t> bytes(len);
+  ASSERT_EQ(len, tSerializeSTriggerCalcResponse(bytes.data(), len, &src));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcResponse(bytes.data(), len, &decoded));
+  EXPECT_EQ(7, decoded.vtableCompletedWins);
+
+  EXPECT_NE(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcResponse(bytes.data(), len - 1, &decoded));
+  EXPECT_EQ(0, decoded.vtableCompletedWins);
+  src.vtableCompletedWins = -1;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tSerializeSTriggerCalcResponse(nullptr, 0, &src));
+  src.vtableCompletedWins = STREAM_CALC_REQ_MAX_WIN_NUM + 1;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tSerializeSTriggerCalcResponse(nullptr, 0, &src));
 }

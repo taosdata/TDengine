@@ -127,7 +127,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80000149 | Security level conflicts with user's role constraints | 指定的安全等级范围不满足用户角色的最低等级要求 | 调整安全等级以满足角色约束（如 SYSSEC 要求 min >= 4） |
 | 0x8000014A | Cannot enable MAC: preflight check failed | 持有安全策略权限的用户安全等级不足以激活 MAC | 先升级用户的 security_level 再启用 MAC |
 | 0x8000014B | Charset conversion failed | 输入内容无法在源字符集与目标字符集之间转换 | 检查字符集设置是否与输入编码一致 |
-| 0x8000014C | Charset conversion cache is full | 进程已达到缓存字符集转换上下文的数量上限 | 减少不同字符集的数量，或在活动转换完成后重启进程 |
+| 0x8000014C | Charset conversion cache is full | 旧版本中，同一进程使用第 11 种字符集时会返回此错误 | 如需使用超过 10 种字符集，请升级到支持 `charsetCacheSize` 的版本 |
 
 #### tsc
 
@@ -341,6 +341,10 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x8000040F | Snode already deployed                  | 已部署                                  | 确认操作是否正确   |
 | 0x80000410 | Snode not found                         | 内部错误                                | 上报 issue         |
 | 0x80000411 | Snode not deployed                      | 已部署                                  | 确认操作是否正确   |
+| 0x8000041A | Encryption keys are not confirmed by the cluster | 该节点没有 confirmed 密钥标记，不能作为密钥来源；或向其同步密钥被拒绝 | 检查节点 dnode/config/keysync.confirmed 是否存在且与密钥匹配，确认集群中存在权威节点 dnode 1 |
+| 0x8000041B | Encryption key sync timeout             | 启动密钥同步在 keySyncStartupTimeout 内未完成，且本地密钥从未被集群确认 | 确认 dnode 1（firstEp 所在节点）已启动且网络可达；必要时调大 keySyncStartupTimeout |
+| 0x8000041C | Local encryption keys do not match the confirmed fingerprint | 本地密钥文件被替换或篡改，且没有可达的权威源可纠正 | 从 `master.bin.bak.<时间戳>` / `derived.bin.bak.<时间戳>` 备份恢复密钥文件；如确认新密钥有效，删除 keysync.confirmed 后重启 |
+| 0x8000041D | Failed to back up encryption key files | 覆盖本地密钥前的备份失败，通常为磁盘空间不足或目录不可写 | 检查 dataDir/dnode/config 的磁盘空间和权限后重启；备份失败时不会覆盖原有密钥 |
 | 0x8000042D | Request does not match the local dnode | taos.cfg 中的 FQDN 或者 port 被错误修改 | 取消修改           |
 
 #### vnode
@@ -850,6 +854,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x8000701E | Invalid stream time configuration | 流任务时区或一周起始日缺失或无效 | 修正 `STREAM_OPTIONS(CONFIG(...))` 配置后重新创建流 |
 | 0x8000701F | Failed to load stream timezone | 执行节点无法加载流任务配置的时区 | 安装所需时区数据，或改用节点支持的 IANA 时区 |
 | 0x80007020 | Stream vtable redeploy timeout | 虚拟表运行期改绑触发的流重部署未在限期内完成 | 检查 mnode 部署日志，DROP 后重建该流 |
+| 0x80007021 | Stream task is not ready | 流式计算任务尚未完成虚拟表绑定，暂不能取数 | 通常会自动补发绑定后恢复；若持续出现，在运行该流的 snode 上检查 Trigger 日志中的绑定补发与退避记录，并在 vnode 日志中检查 SET_TABLE 的接收与安装结果 |
 | 0x80004100 | Stream task does not exist            | 流式计算任务不存在                    | 具体查看 server 端的错误日志       |
 | 0x80004118 | Stream rollup tag path is illegal     | ROLLUP BY 标签路径非法              | 检查并修正 rollup 标签路径         |
 | 0x80004119 | Invalid ROLLUP BY clause              | 流的 ROLLUP BY 子句非法             | 检查并修正建流语句                 |
@@ -900,6 +905,11 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80008029 | Invalid xnode task type                               | 创建任务时，`TYPE` 的值不是 `replica`（不区分大小写）               | 创建双活任务时使用 `WITH TYPE 'replica'`，创建普通任务时省略 `TYPE` |
 | 0x8000802A | Option not supported by replica xnode task            | 创建或修改双活任务时，使用了 `FROM DATABASE`、`FROM TOPIC`、`TO DATABASE`、`PARSER` 或 `VIA` | 通过 `FROM` 和 `TO` 指定源端和目标端 DSN，并移除不支持的选项      |
 | 0x8000802B | DSN parameter %s is reserved for replica xnode task   | 创建或修改普通任务时，源端 DSN 包含保留参数 `replica` 或 `msg.consume.excluded` | 移除普通任务源端 DSN 中的保留参数；需要双活任务时，使用 `WITH TYPE 'replica'` 创建 |
+| 0x8000802C | Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it | `CREATE XNODE` 传入的用户名/密码或 token 与集群已有的 XNode 凭证不一致 | 使用 `ALTER XNODE SET USER ... PASS ...` 或 `ALTER XNODE SET TOKEN ...` 更新凭证；详见[修改密码的影响与操作](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md) |
+| 0x8000802D | A relational target table can be written by one task only. | 另一个任务已使用同一张关系数据库目标表 | 选择其他目标表，或删除占用该目标表的任务 |
+| 0x8000802E | Xnode is busy, please retry later | 同一 Xnode 上正在执行启动、DRAIN 或 UNDRAIN 等生命周期操作 | 等待当前操作完成后重试 |
+| 0x8000802F | No xnode job matches the condition | `REBALANCE XNODE JOBS` 的过滤条件没有匹配到任何 Job，或系统中还没有 Job | 检查过滤条件；Job 尚未创建时先创建任务或 Job |
+| 0x80008030 | Xnode still has jobs | 执行 `UNDRAIN XNODE` 时节点仍有 Job | 删除或迁移这些 Job 后重试 `UNDRAIN XNODE` |
 
 #### 备份/恢复
 

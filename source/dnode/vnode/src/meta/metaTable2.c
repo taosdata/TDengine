@@ -1705,10 +1705,13 @@ int32_t metaMarkTableTxnStatus(SMeta *pMeta, int64_t uid, int64_t txnId, int8_t 
     return code;
   }
 
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   code = tdbTbUpsert(pMeta->pTbDb, &key, sizeof(key), newValue, encodeSize, pMeta->txn);
   taosMemoryFree(newValue);
   if (code == TSDB_CODE_SUCCESS && bumpVtableGen) {
-    metaBumpVtableGen(pMeta);
+    metaBumpVtableGenForEntry(pMeta, &entry);
+    metaDebug("vgId:%d, invalidated vc_cols metadata for uid:%" PRId64 ", type:%d, txnId:%" PRId64 ", status:%d",
+              TD_VID(pMeta->pVnode), uid, entry.type, txnId, txnStatus);
   }
   metaULock(pMeta);
   if (code) {
@@ -1930,6 +1933,7 @@ int32_t metaRollbackAlterTable(SMeta *pMeta, int64_t uid, int64_t prevVersion) {
     }
     metaReaderClear(&mr2);
   }
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   code = tdbTbUpsert(pMeta->pUidIdx, &uid, sizeof(uid), &uidVal, sizeof(uidVal), pMeta->txn);
   if (code) {
     metaULock(pMeta);
@@ -5129,6 +5133,10 @@ static int32_t metaGetChildUidsByTagCond(SMeta *pMeta, tb_uid_t suid, SNode *pTa
         .metaFilterCreateTime = metaFilterCreateTime,
         .metaFilterTableName = metaFilterTableName,
         .metaFilterTtl = metaFilterTtl,
+        // Search the JSON tag index under the meta read lock: the caller does not hold pMeta->lock here, and a
+        // concurrent "compact ... meta_only" could close and reopen pMeta->pTagIvtIdx, so the pointer taken above
+        // (metaArg.ivtIdx) must not be searched directly.
+        .metaJsonIndexSearch = metaJsonIndexSearch,
     };
 
     SIdxFltStatus idxStatus = SFLT_NOT_INDEX;
@@ -6916,7 +6924,7 @@ int32_t metaAddIndexToSuperTable(SMeta *pMeta, int64_t version, SVCreateStbReq *
     metaError("vgId:%d, %s failed at %s:%d since %s, uid:%" PRId64 " name:%s version:%" PRId64, TD_VID(pMeta->pVnode),
               __func__, __FILE__, __LINE__, tstrerror(code), pEntry->uid, pReq->name, version);
     metaFetchEntryFree(&pEntry);
-    TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+    TAOS_RETURN(code);
   } else {
     metaInfo("vgId:%d, table %s uid %" PRId64 " is updated, version:%" PRId64, TD_VID(pMeta->pVnode), pReq->name,
              pEntry->uid, version);

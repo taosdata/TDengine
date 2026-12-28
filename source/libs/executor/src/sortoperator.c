@@ -975,6 +975,7 @@ int32_t getGroupSortedBlockData(SSortHandle* pHandle, SSDataBlock* pDataBlock, i
                                 SGroupSortOperatorInfo* pInfo, SSDataBlock** pResBlock) {
   QRY_PARAM_CHECK(pResBlock);
 
+  int32_t lino = 0;
   blockDataCleanup(pDataBlock);
   int32_t code = blockDataEnsureCapacity(pDataBlock, capacity);
   if (code) {
@@ -1011,14 +1012,17 @@ int32_t getGroupSortedBlockData(SSortHandle* pHandle, SSDataBlock* pDataBlock, i
   while (1) {
     STupleHandle* pTupleHandle = NULL;
     code = tsortNextTuple(pHandle, &pTupleHandle);
-    if (pTupleHandle == NULL || code != 0) {
+    // A page-decode failure in the middle of a block must fail the query: the
+    // rows already copied would otherwise be returned as a complete block
+    // (the same swallow this MR fixed in tsort.c). Distinguish "read finished"
+    // (NULL tuple) from "read failed" (non-zero code).
+    TSDB_CHECK_CODE(code, lino, _error);
+    if (pTupleHandle == NULL) {
       break;
     }
 
     code = appendOneRowToDataBlock(p, pTupleHandle);
-    if (code) {
-      break;
-    }
+    QUERY_CHECK_CODE(code, lino, _error);
 
     if (p->info.rows >= capacity) {
       break;
@@ -1070,6 +1074,16 @@ int32_t getGroupSortedBlockData(SSortHandle* pHandle, SSDataBlock* pDataBlock, i
   }
 
   *pResBlock = (pDataBlock->info.rows > 0) ? pDataBlock : NULL;
+  return code;
+
+_error:
+  // Mirror the plain Sort path: a half-filled or mixed-buffer tuple block must
+  // not be reused, so drop it and fail the query instead of returning the rows
+  // decoded before the bad page.
+  blockDataDestroy(pInfo->pInterBlock);
+  pInfo->pInterBlock = NULL;
+  pInfo->swapColumnData = SORT_COLDATA_UNKNOWN;
+  qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   return code;
 }
 

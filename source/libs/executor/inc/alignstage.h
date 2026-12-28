@@ -55,6 +55,12 @@ int32_t alignStageCreate(SAlignStage** ppStage, const SAlignStageCol* pCols, int
 void    alignStageSetMaxHeldRows(SAlignStage* pStage, int64_t maxHeldRows);
 bool    alignStageHasNext(const SAlignStage* pStage);
 
+bool alignStageSeriesStarted(const SAlignStage* stage, uint64_t uid, int8_t phase);
+bool alignStageSeriesHasPending(const SAlignStage* stage, uint64_t uid);
+int32_t alignStageCollectPendingUids(const SAlignStage* stage, SArray* uids);
+int32_t alignStageSeedForward(SAlignStage* stage, uint64_t uid, int8_t phase, SSDataBlock* block);
+int32_t alignStageResolvePending(SAlignStage* stage, uint64_t uid, int8_t phase, SSDataBlock* block);
+
 // Feed one input block of the given series/phase.  The input block already
 // carries empty slots for every align output.  *ppReady receives the held block
 // once no NEXT column has an unresolved position, or NULL while rows are still

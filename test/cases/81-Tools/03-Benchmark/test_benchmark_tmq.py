@@ -20,6 +20,7 @@ import os
 import time
 import subprocess
 import threading
+import tempfile
 import signal
 import psutil
 
@@ -124,14 +125,56 @@ class TestBenchmarkTmq:
         self._rlist = self.benchmark(cmd, checkRun=False)
         tdLog.info(self._rlist)
 
+    def cancelBenchmark(self, command, start_delay=10, exit_timeout=60, cleanup_timeout=10):
+        # Signal only the benchmark started by this case and bound every wait.
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as output:
+            process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+            try:
+                time.sleep(start_delay)
+                if process.poll() is not None:
+                    raise AssertionError("taosBenchmark exited before cancellation was tested")
+                tdLog.info(f"send cancellation signal to taosBenchmark PID {process.pid}")
+                process.send_signal(signal.SIGINT)
+                try:
+                    process.wait(timeout=exit_timeout)
+                except subprocess.TimeoutExpired as error:
+                    raise AssertionError(
+                        f"taosBenchmark did not exit within {exit_timeout}s after cancellation"
+                    ) from error
+                output.seek(0)
+                self.checkListString(
+                    output.read().splitlines(), "Receive SIGINT or other signal, quit benchmark"
+                )
+            finally:
+                try:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=cleanup_timeout)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=cleanup_timeout)
+                finally:
+                    output.seek(0)
+                    tdLog.info(output.read())
+
     # run
     def do_tmq_cancel(self):
-        self._rlist = None 
         tdLog.info(f"start to excute {__file__}")
         tdSql.execute("drop topic if exists topic_benchmark_meters")
         self.dbInsert()
         tdLog.info(f"dbInsert finish！")   
 
+        if os.name != "nt":
+            self.cancelBenchmark([
+                etool.benchMarkFile(),
+                "-f",
+                f"{os.path.dirname(__file__)}/json/tmq_cancel.json",
+            ])
+            print("do tmq cancel ......................... [passed]")
+            return
+
+        self._rlist = None
         t1 = threading.Thread(target=self.dbTmqThread)
         t2 = threading.Thread(target=self.stopThread, args=(False,))
         t1.start()
@@ -155,6 +198,7 @@ class TestBenchmarkTmq:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

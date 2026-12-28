@@ -31,6 +31,7 @@
 #include "mndTrans.h"
 #include "mndUser.h"
 #include "tlogKeyOp.h"
+#include "tsimplehash.h"
 #include "tmisce.h"
 
 #define VGROUP_VER_COMPAT_MOUNT_KEEP_VER  2
@@ -157,6 +158,7 @@ SSdbRaw *mndVgroupActionEncode(SVgObj *pVgroup) {
   SDB_SET_INT64(pRaw, dataPos, pVgroup->keepVersion, _OVER)
   SDB_SET_INT64(pRaw, dataPos, pVgroup->keepVersionTime, _OVER)
   SDB_SET_INT8(pRaw, dataPos, pVgroup->snapRestoring, _OVER)
+  SDB_SET_INT32(pRaw, dataPos, pVgroup->initialVgId, _OVER)
   SDB_SET_RESERVE(pRaw, dataPos, VGROUP_RESERVE_SIZE, _OVER)
   SDB_SET_DATALEN(pRaw, dataPos, _OVER)
 
@@ -245,6 +247,9 @@ SSdbRow *mndVgroupActionDecode(SSdbRaw *pRaw) {
     SDB_GET_INT8(pRaw, dataPos, &pVgroup->snapRestoring, _OVER)
   } else {
     pVgroup->snapRestoring = 0;
+  }
+  if (dataPos + sizeof(int32_t) + VGROUP_RESERVE_SIZE <= pRaw->dataLen) {
+    SDB_GET_INT32(pRaw, dataPos, &pVgroup->initialVgId, _OVER)
   }
   if (dataPos + VGROUP_RESERVE_SIZE <= pRaw->dataLen) {
     SDB_GET_RESERVE(pRaw, dataPos, VGROUP_RESERVE_SIZE, _OVER)
@@ -874,7 +879,7 @@ static bool mndBuildDnodesArrayFp(SMnode *pMnode, void *pObj, void *p1, void *p2
   pDnode->numOfVnodes = mndGetVnodesNum(pMnode, pDnode->id);
   pDnode->memUsed = mndGetVnodesMemory(pMnode, pDnode->id);
 
-  mInfo("dnode:%d, vnodes:%d supportVnodes:%d isMnode:%d online:%d memory avail:%" PRId64 " used:%" PRId64, pDnode->id,
+  mDebug("dnode:%d, vnodes:%d supportVnodes:%d isMnode:%d online:%d memory avail:%" PRId64 " used:%" PRId64, pDnode->id,
         pDnode->numOfVnodes, pDnode->numOfSupportVnodes, isMnode, online, pDnode->memAvail, pDnode->memUsed);
 
   if (isMnode) {
@@ -1167,6 +1172,7 @@ int32_t mndAllocVgroup(SMnode *pMnode, SDbObj *pDb, SVgObj **ppVgroups, SArray *
   for (uint32_t v = 0; v < pDb->cfg.numOfVgroups; v++) {
     SVgObj *pVgroup = &pVgroups[v];
     pVgroup->vgId = maxVgId++;
+    pVgroup->initialVgId = pVgroup->vgId;
     pVgroup->createdTime = taosGetTimestampMs();
     pVgroup->updateTime = pVgroups->createdTime;
     pVgroup->version = 1;
@@ -1254,21 +1260,78 @@ SEpSet mndGetVgroupEpsetByIdWithStatus(SMnode *pMnode, int32_t vgId, int32_t *lo
   return epset;
 }
 
+// Column positions in vgroupsSchema / vnodesSchema (see systable.c).
+#define MND_VGROUPS_STATUS_COL_IDX(r)  (4 + 3 * (r))
+#define MND_VGROUPS_APPLIED_COL_IDX(r) (5 + 3 * (r))
+#define MND_VGROUPS_ISREADY_COL_IDX    15
+#define MND_VNODES_STATUS_COL_IDX      3
+#define MND_VNODES_ROLE_TIME_COL_IDX   4
+#define MND_VNODES_START_TIME_COL_IDX  5
+
+typedef struct {
+  SSHashObj *pMap;
+  int64_t    curMs;
+  int32_t    code;
+} SDnodeOnlineCtx;
+
+static bool mndDnodeOnlineFp(SMnode *pMnode, void *pObj, void *p1, void *p2, void *p3) {
+  SDnodeObj       *pDnode = pObj;
+  SDnodeOnlineCtx *pCtx = p1;
+
+  int8_t  online = mndIsDnodeOnlineReadOnly(pDnode, pCtx->curMs) ? 1 : 0;
+  int32_t code = tSimpleHashPut(pCtx->pMap, &pDnode->id, sizeof(pDnode->id), &online, sizeof(online));
+  if (code != 0) {
+    pCtx->code = code;
+    return false;
+  }
+  return true;
+}
+
+// Builds dnodeId -> online once per page, replacing one acquire/release pair
+// for every replica row of every vgroup / vnode row.
+static int32_t mndBuildDnodeOnlineHash(SMnode *pMnode, int64_t curMs, SSHashObj **ppMap) {
+  SSHashObj *pMap =
+      tSimpleHashInit(sdbGetSize(pMnode->pSdb, SDB_DNODE), taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  if (pMap == NULL) {
+    TAOS_RETURN(terrno);
+  }
+
+  SDnodeOnlineCtx ctx = {.pMap = pMap, .curMs = curMs, .code = 0};
+  int32_t         code = 0;
+  sdbTraverse(pMnode->pSdb, SDB_DNODE, mndDnodeOnlineFp, &ctx, &code, NULL);
+  if (ctx.code != 0 || code != 0) {
+    tSimpleHashCleanup(pMap);
+    TAOS_RETURN(ctx.code != 0 ? ctx.code : code);
+  }
+
+  *ppMap = pMap;
+  TAOS_RETURN(0);
+}
+
+// The dnodeId -> online map lives in pShow->pShowCache so it is built once and reused across
+// pages. Each show object serves exactly one table (ins_vgroups or ins_vnodes), so the two
+// retrieve functions never share a cache.
+static void mndFreeVgroupShowCache(void *p) {
+  tSimpleHashCleanup((SSHashObj *)p);
+}
+
 static int32_t mndRetrieveVgroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
-  SMnode   *pMnode = pReq->info.node;
-  SSdb     *pSdb = pMnode->pSdb;
-  int32_t   numOfRows = 0;
-  SVgObj   *pVgroup = NULL;
-  SDbObj   *pVgDb = NULL;
-  int32_t   cols = 0;
-  int64_t   curMs = taosGetTimestampMs();
-  int32_t   code = 0, lino = 0;
-  SDbObj   *pDb = NULL;
-  SUserObj *pUser = NULL;
-  SDbObj   *pIterDb = NULL;
-  char      objFName[TSDB_OBJ_FNAME_LEN + 1] = {0};
-  bool      showAll = false, showIter = false;
-  int64_t   dbUid = 0;
+  SMnode    *pMnode = pReq->info.node;
+  SSdb      *pSdb = pMnode->pSdb;
+  int32_t    numOfRows = 0;
+  SVgObj    *pVgroup = NULL;
+  SDbObj    *pVgDb = NULL;
+  int32_t    cols = 0;
+  int64_t    curMs = taosGetTimestampMs();
+  int32_t    code = 0, lino = 0;
+  SDbObj    *pDb = NULL;
+  SUserObj  *pUser = NULL;
+  SDbObj    *pIterDb = NULL;
+  char       objFName[TSDB_OBJ_FNAME_LEN + 1] = {0};
+  bool       showAll = false, showIter = false;
+  int64_t    dbUid = 0;
+  SSHashObj *pOnlineMap = NULL;
+  bool       onlineMapCached = false;
 
   mInfo("start to retrieve vgroups");
 
@@ -1278,6 +1341,26 @@ static int32_t mndRetrieveVgroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
     pDb = mndAcquireDb(pMnode, pShow->db);
     if (pDb == NULL) {
       goto _OVER;
+    }
+  }
+
+  bool needIsReady = mndShowColRequested(pShow, MND_VGROUPS_ISREADY_COL_IDX);
+  bool needOnline = needIsReady;
+  for (int32_t r = 0; r < 4; ++r) {
+    if (mndShowColRequested(pShow, MND_VGROUPS_STATUS_COL_IDX(r))) needOnline = true;
+  }
+  if (needOnline) {
+    pOnlineMap = (SSHashObj *)pShow->pShowCache;
+    onlineMapCached = (pOnlineMap != NULL);
+    if (pOnlineMap == NULL) {
+      code = mndBuildDnodeOnlineHash(pMnode, curMs, &pOnlineMap);
+      if (code != 0) {
+        mError("failed to build dnode online hash since %s", tstrerror(code));
+        goto _OVER;
+      }
+      pShow->pShowCache = pOnlineMap;
+      pShow->freeShowCache = mndFreeVgroupShowCache;
+      onlineMapCached = true;
     }
   }
 
@@ -1325,94 +1408,107 @@ static int32_t mndRetrieveVgroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
         int16_t dnodeId = (int16_t)pVgroup->vnodeGid[i].dnodeId;
         COL_DATA_SET_VAL_GOTO((const char *)&dnodeId, false, pVgroup, pShow->pIter, _OVER);
 
-        bool       exist = false;
-        bool       online = false;
-        SDnodeObj *pDnode = mndAcquireDnode(pMnode, pVgroup->vnodeGid[i].dnodeId);
-        if (pDnode != NULL) {
-          exist = true;
-          online = mndIsDnodeOnline(pDnode, curMs);
-          mndReleaseDnode(pMnode, pDnode);
-        }
-
-        char buf1[20] = {0};
-        char role[20] = "offline";
-        if (!exist) {
-          tstrncpy(role, "dropping", sizeof(role));
-        } else if (online) {
-          if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEADER ||
-              pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_ASSIGNED_LEADER) {
-            if (pVgroup->vnodeGid[i].syncRestore) {
-              isLeaderRestored = true;
+        bool needStatus = mndShowColRequested(pShow, MND_VGROUPS_STATUS_COL_IDX(i));
+        bool needApplied = mndShowColRequested(pShow, MND_VGROUPS_APPLIED_COL_IDX(i));
+        bool exist = false;
+        bool online = false;
+        if (needOnline) {
+          int8_t *pOnline =
+              tSimpleHashGet(pOnlineMap, &pVgroup->vnodeGid[i].dnodeId, sizeof(pVgroup->vnodeGid[i].dnodeId));
+          if (pOnline != NULL) {
+            exist = true;
+            online = (*pOnline != 0);
+          }
+          if (online) {
+            if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEADER ||
+                pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_ASSIGNED_LEADER) {
+              if (pVgroup->vnodeGid[i].syncRestore) {
+                isLeaderRestored = true;
+              }
+            } else if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_FOLLOWER) {
+              if (pVgroup->vnodeGid[i].syncRestore) {
+                hasFollowerRestored = true;
+              }
             }
-          } else if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_FOLLOWER) {
-            if (pVgroup->vnodeGid[i].syncRestore) {
-              hasFollowerRestored = true;
+            if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEADER ||
+                pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_ASSIGNED_LEADER) {
+              leaderState = pVgroup->vnodeGid[i].syncState;
             }
           }
-          if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEADER ||
-              pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_ASSIGNED_LEADER)
-            leaderState = pVgroup->vnodeGid[i].syncState;
-          snprintf(role, sizeof(role), "%s", syncStr(pVgroup->vnodeGid[i].syncState));
         }
-        STR_WITH_MAXSIZE_TO_VARSTR(buf1, role, pShow->pMeta->pSchemas[cols].bytes);
 
         pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-        COL_DATA_SET_VAL_GOTO((const char *)buf1, false, pVgroup, pShow->pIter, _OVER);
-
-        char applyStr[TSDB_SYNC_APPLY_COMMIT_LEN + 1] = {0};
-        char buf[TSDB_SYNC_APPLY_COMMIT_LEN + VARSTR_HEADER_SIZE + 1] = {0};
-
-        if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEARNER &&
-            (pVgroup->vnodeGid[i].snapSeq > 0 && pVgroup->vnodeGid[i].snapSeq < SYNC_SNAPSHOT_SEQ_END)) {
-          if (pDb != NULL) {
-            mInfo("db:%s, learner progress:%d", pDb->name, pVgroup->vnodeGid[i].learnerProgress);
-          } else {
-            mInfo("db:null, learner progress:%d", pVgroup->vnodeGid[i].learnerProgress);
+        if (needStatus) {
+          char buf1[20] = {0};
+          char role[20] = "offline";
+          if (!exist) {
+            tstrncpy(role, "dropping", sizeof(role));
+          } else if (online) {
+            snprintf(role, sizeof(role), "%s", syncStr(pVgroup->vnodeGid[i].syncState));
           }
-
-          snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64 "/%" PRId64 "(snap:%d)(learner:%d)",
-                   pVgroup->vnodeGid[i].syncAppliedIndex, pVgroup->vnodeGid[i].syncCommitIndex,
-                   pVgroup->vnodeGid[i].syncTotalIndex, pVgroup->vnodeGid[i].snapSeq,
-                   pVgroup->vnodeGid[i].learnerProgress);
-        } else if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEARNER) {
-          if (pDb != NULL) {
-            mInfo("db:%s, learner progress:%d", pDb->name, pVgroup->vnodeGid[i].learnerProgress);
-          } else {
-            mInfo("db:null, learner progress:%d", pVgroup->vnodeGid[i].learnerProgress);
-          }
-
-          snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64 "/%" PRId64 "(learner:%d)",
-                   pVgroup->vnodeGid[i].syncAppliedIndex, pVgroup->vnodeGid[i].syncCommitIndex,
-                   pVgroup->vnodeGid[i].syncTotalIndex, pVgroup->vnodeGid[i].learnerProgress);
-        } else if (pVgroup->vnodeGid[i].snapSeq > 0 && pVgroup->vnodeGid[i].snapSeq < SYNC_SNAPSHOT_SEQ_END) {
-          snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64 "(snap:%d)",
-                   pVgroup->vnodeGid[i].syncAppliedIndex, pVgroup->vnodeGid[i].syncCommitIndex,
-                   pVgroup->vnodeGid[i].snapSeq);
+          STR_WITH_MAXSIZE_TO_VARSTR(buf1, role, pShow->pMeta->pSchemas[cols - 1].bytes);
+          COL_DATA_SET_VAL_GOTO((const char *)buf1, false, pVgroup, pShow->pIter, _OVER);
         } else {
-          snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64, pVgroup->vnodeGid[i].syncAppliedIndex,
-                   pVgroup->vnodeGid[i].syncCommitIndex);
+          colDataSetNULL(pColInfo, numOfRows);
         }
-
-        // Append the snapshot transfer/rate suffix: (transferred/total,rate/s), shown only when a
-        // snapshot is in progress (snapTotalSize>0).
-        // Data volumes and rate are converted to human-readable units (B/KB/MB/GB/TB) so show vgroups
-        // can directly observe RAW/MEDIUM snapshot progress.
-        if (pVgroup->vnodeGid[i].snapTotalSize > 0) {
-          char transBuf[32] = {0};  // transferred amount (human-readable)
-          char totalBuf[32] = {0};  // snapshot total (human-readable)
-          char rateBuf[32] = {0};   // transfer rate (human-readable)/s
-          (void)mndBytesToHuman(pVgroup->vnodeGid[i].snapTransferredSize, transBuf, sizeof(transBuf));
-          (void)mndBytesToHuman(pVgroup->vnodeGid[i].snapTotalSize, totalBuf, sizeof(totalBuf));
-          (void)mndBytesToHuman((int64_t)pVgroup->vnodeGid[i].snapRate, rateBuf, sizeof(rateBuf));
-          int32_t curLen = (int32_t)strlen(applyStr);
-          // snprintf auto-truncates when remaining space is insufficient, avoiding overflow; applyStr was expanded to 160 in Task2
-          snprintf(applyStr + curLen, sizeof(applyStr) - curLen, "(%s/%s,%s/s)", transBuf, totalBuf, rateBuf);
-        }
-
-        STR_WITH_MAXSIZE_TO_VARSTR(buf, applyStr, pShow->pMeta->pSchemas[cols].bytes);
 
         pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-        COL_DATA_SET_VAL_GOTO((const char *)&buf, false, pVgroup, pShow->pIter, _OVER);
+        if (needApplied) {
+          char applyStr[TSDB_SYNC_APPLY_COMMIT_LEN + 1] = {0};
+          char buf[TSDB_SYNC_APPLY_COMMIT_LEN + VARSTR_HEADER_SIZE + 1] = {0};
+
+          if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEARNER &&
+              (pVgroup->vnodeGid[i].snapSeq > 0 && pVgroup->vnodeGid[i].snapSeq < SYNC_SNAPSHOT_SEQ_END)) {
+            if (pDb != NULL) {
+              mInfo("db:%s, learner progress:%d", pDb->name, pVgroup->vnodeGid[i].learnerProgress);
+            } else {
+              mInfo("db:null, learner progress:%d", pVgroup->vnodeGid[i].learnerProgress);
+            }
+
+            snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64 "/%" PRId64 "(snap:%d)(learner:%d)",
+                     pVgroup->vnodeGid[i].syncAppliedIndex, pVgroup->vnodeGid[i].syncCommitIndex,
+                     pVgroup->vnodeGid[i].syncTotalIndex, pVgroup->vnodeGid[i].snapSeq,
+                     pVgroup->vnodeGid[i].learnerProgress);
+          } else if (pVgroup->vnodeGid[i].syncState == TAOS_SYNC_STATE_LEARNER) {
+            if (pDb != NULL) {
+              mInfo("db:%s, learner progress:%d", pDb->name, pVgroup->vnodeGid[i].learnerProgress);
+            } else {
+              mInfo("db:null, learner progress:%d", pVgroup->vnodeGid[i].learnerProgress);
+            }
+
+            snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64 "/%" PRId64 "(learner:%d)",
+                     pVgroup->vnodeGid[i].syncAppliedIndex, pVgroup->vnodeGid[i].syncCommitIndex,
+                     pVgroup->vnodeGid[i].syncTotalIndex, pVgroup->vnodeGid[i].learnerProgress);
+          } else if (pVgroup->vnodeGid[i].snapSeq > 0 && pVgroup->vnodeGid[i].snapSeq < SYNC_SNAPSHOT_SEQ_END) {
+            snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64 "(snap:%d)",
+                     pVgroup->vnodeGid[i].syncAppliedIndex, pVgroup->vnodeGid[i].syncCommitIndex,
+                     pVgroup->vnodeGid[i].snapSeq);
+          } else {
+            snprintf(applyStr, sizeof(applyStr), "%" PRId64 "/%" PRId64, pVgroup->vnodeGid[i].syncAppliedIndex,
+                     pVgroup->vnodeGid[i].syncCommitIndex);
+          }
+
+          // Append the snapshot transfer/rate suffix: (transferred/total,rate/s), shown only when a
+          // snapshot is in progress (snapTotalSize>0).
+          // Data volumes and rate are converted to human-readable units (B/KB/MB/GB/TB) so show vgroups
+          // can directly observe RAW/MEDIUM snapshot progress.
+          if (pVgroup->vnodeGid[i].snapTotalSize > 0) {
+            char transBuf[32] = {0};  // transferred amount (human-readable)
+            char totalBuf[32] = {0};  // snapshot total (human-readable)
+            char rateBuf[32] = {0};   // transfer rate (human-readable)/s
+            (void)mndBytesToHuman(pVgroup->vnodeGid[i].snapTransferredSize, transBuf, sizeof(transBuf));
+            (void)mndBytesToHuman(pVgroup->vnodeGid[i].snapTotalSize, totalBuf, sizeof(totalBuf));
+            (void)mndBytesToHuman((int64_t)pVgroup->vnodeGid[i].snapRate, rateBuf, sizeof(rateBuf));
+            int32_t curLen = (int32_t)strlen(applyStr);
+            // snprintf auto-truncates when remaining space is insufficient, avoiding overflow; applyStr was expanded to 160 in Task2
+            snprintf(applyStr + curLen, sizeof(applyStr) - curLen, "(%s/%s,%s/s)", transBuf, totalBuf, rateBuf);
+          }
+
+          STR_WITH_MAXSIZE_TO_VARSTR(buf, applyStr, pShow->pMeta->pSchemas[cols - 1].bytes);
+          COL_DATA_SET_VAL_GOTO((const char *)&buf, false, pVgroup, pShow->pIter, _OVER);
+        } else {
+          colDataSetNULL(pColInfo, numOfRows);
+        }
       } else {
         colDataSetNULL(pColInfo, numOfRows);
         pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -1420,6 +1516,23 @@ static int32_t mndRetrieveVgroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
         pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
         colDataSetNULL(pColInfo, numOfRows);
       }
+    }
+
+    // Debug log: print one line per vgroup listing the syncState of each of its replicas, e.g.
+    // "vgId:2, replica:3, syncState:[dnodeId:1,syncState:leader, dnodeId:2,syncState:follower, dnodeId:3,syncState:follower]".
+    // The number of replicas varies (1..TSDB_MAX_REPLICA), so the buffer is filled incrementally
+    // and the loop stops early if the buffer is full.
+    {
+      char    stateBuf[256] = {0};  // accumulated "dnodeId:state" entries for this vgroup
+      int32_t stateLen = 0;         // current used length of stateBuf (may exceed size on truncation)
+      int32_t replicaNum = TMIN((int32_t)pVgroup->replica, TSDB_MAX_REPLICA);  // never index past vnodeGid[]
+      for (int32_t r = 0; r < replicaNum; ++r) {
+        stateLen += snprintf(stateBuf + stateLen, sizeof(stateBuf) - stateLen, "%sdnodeId:%d,syncState:%s", r > 0 ? ", " : "",
+                             (int32_t)pVgroup->vnodeGid[r].dnodeId, syncStr(pVgroup->vnodeGid[r].syncState));
+        // snprintf returns the would-be length, so stop once the buffer can no longer hold more entries
+        if (stateLen >= (int32_t)sizeof(stateBuf)) break;
+      }
+      mDebug("vgId:%d, replica:%d, syncState:[%s]", pVgroup->vgId, replicaNum, stateBuf);
     }
 
     if (pVgroup->replica >= 3) {
@@ -1434,7 +1547,11 @@ static int32_t mndRetrieveVgroups(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
       if (isLeaderRestored) isReady = true;
     }
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    COL_DATA_SET_VAL_GOTO((const char *)&isReady, false, pVgroup, pShow->pIter, _OVER);
+    if (needIsReady) {
+      COL_DATA_SET_VAL_GOTO((const char *)&isReady, false, pVgroup, pShow->pIter, _OVER);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     int64_t cacheUsage = (int64_t)pVgroup->cacheUsage;
@@ -1463,6 +1580,7 @@ _OVER:
   if (pDb != NULL) {
     mndReleaseDb(pMnode, pDb);
   }
+  if (!onlineMapCached) tSimpleHashCleanup(pOnlineMap);
   if (code != 0) {
     mError("failed to retrieve vgroup info at line %d since %s", lino, tstrerror(code));
     TAOS_RETURN(code);
@@ -1571,8 +1689,29 @@ static int32_t mndRetrieveVnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   char      objFName[TSDB_OBJ_FNAME_LEN + 1] = {0};
   bool      showAll = false, showIter = false;
   int64_t   dbUid = 0;
+  SSHashObj *pOnlineMap = NULL;
+  bool      onlineMapCached = false;
 
   MND_SHOW_CHECK_OBJ_PRIVILEGE_ALL(RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), PRIV_SHOW_VNODES, PRIV_OBJ_DB, 0, _OVER);
+
+  bool needStatus = mndShowColRequested(pShow, MND_VNODES_STATUS_COL_IDX);
+  bool needRoleTime = mndShowColRequested(pShow, MND_VNODES_ROLE_TIME_COL_IDX);
+  bool needStartTime = mndShowColRequested(pShow, MND_VNODES_START_TIME_COL_IDX);
+  bool needOnline = needStatus || needRoleTime || needStartTime;
+  if (needOnline) {
+    pOnlineMap = (SSHashObj *)pShow->pShowCache;
+    onlineMapCached = (pOnlineMap != NULL);
+    if (pOnlineMap == NULL) {
+      code = mndBuildDnodeOnlineHash(pMnode, curMs, &pOnlineMap);
+      if (code != 0) {
+        mError("failed to build dnode online hash since %s", tstrerror(code));
+        goto _OVER;
+      }
+      pShow->pShowCache = pOnlineMap;
+      pShow->freeShowCache = mndFreeVgroupShowCache;
+      onlineMapCached = true;
+    }
+  }
 
   while (numOfRows < rows - TSDB_MAX_REPLICA) {
     pShow->pIter = sdbFetch(pSdb, SDB_VGROUP, pShow->pIter, (void **)&pVgroup);
@@ -1601,28 +1740,45 @@ static int32_t mndRetrieveVnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       COL_DATA_SET_VAL_GOTO((const char *)b1, false, pVgroup, pShow->pIter, _OVER);
 
-      // dnode is online?
-      SDnodeObj *pDnode = mndAcquireDnode(pMnode, pGid->dnodeId);
-      if (pDnode == NULL) {
-        mError("failed to acquire dnode. dnodeId:%d", pGid->dnodeId);
-        break;
+      // dnode is online? resolved from the per-page map instead of acquire/release per row.
+      bool isDnodeOnline = false;
+      if (needOnline) {
+        int8_t *pOnline = tSimpleHashGet(pOnlineMap, &pGid->dnodeId, sizeof(pGid->dnodeId));
+        if (pOnline == NULL) {
+          // The map is a page-1 snapshot: a dnode that became ready or was added
+          // after it is absent. Never drop the row; report it as offline, which
+          // is what the old per-row acquire did on a miss.
+          isDnodeOnline = false;
+        } else {
+          isDnodeOnline = (*pOnline != 0);
+        }
       }
-      bool isDnodeOnline = mndIsDnodeOnline(pDnode, curMs);
-      sdbRelease(pSdb, pDnode);
 
       char       buf[20] = {0};
       ESyncState syncState = (isDnodeOnline) ? pGid->syncState : TAOS_SYNC_STATE_OFFLINE;
       STR_TO_VARSTR(buf, syncStr(syncState));
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      COL_DATA_SET_VAL_GOTO((const char *)buf, false, pVgroup, pShow->pIter, _OVER);
+      if (needStatus) {
+        COL_DATA_SET_VAL_GOTO((const char *)buf, false, pVgroup, pShow->pIter, _OVER);
+      } else {
+        colDataSetNULL(pColInfo, numOfRows);
+      }
 
       int64_t roleTimeMs = (isDnodeOnline) ? pGid->roleTimeMs : 0;
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      COL_DATA_SET_VAL_GOTO((const char *)&roleTimeMs, false, pVgroup, pShow->pIter, _OVER);
+      if (needRoleTime) {
+        COL_DATA_SET_VAL_GOTO((const char *)&roleTimeMs, false, pVgroup, pShow->pIter, _OVER);
+      } else {
+        colDataSetNULL(pColInfo, numOfRows);
+      }
 
       int64_t startTimeMs = (isDnodeOnline) ? pGid->startTimeMs : 0;
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      COL_DATA_SET_VAL_GOTO((const char *)&startTimeMs, false, pVgroup, pShow->pIter, _OVER);
+      if (needStartTime) {
+        COL_DATA_SET_VAL_GOTO((const char *)&startTimeMs, false, pVgroup, pShow->pIter, _OVER);
+      } else {
+        colDataSetNULL(pColInfo, numOfRows);
+      }
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       COL_DATA_SET_VAL_GOTO((const char *)&pGid->syncRestore, false, pVgroup, pShow->pIter, _OVER);
@@ -1652,6 +1808,7 @@ static int32_t mndRetrieveVnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
 _OVER:
   if (pUser) mndReleaseUser(pMnode, pUser);
   if (pDb) mndReleaseDb(pMnode, pDb);
+  if (!onlineMapCached) tSimpleHashCleanup(pOnlineMap);
   if (code != 0) {
     mError("failed to retrieve vnode info at line %d since %s", lino, tstrerror(code));
     return code;
@@ -3796,6 +3953,8 @@ int32_t mndSplitVgroup(SMnode *pMnode, SRpcMsg *pReq, SDbObj *pDb, SVgObj *pVgro
 
   SVgObj newVg1 = {0};
   memcpy(&newVg1, pVgroup, sizeof(SVgObj));
+  // Preserve known ancestry; for a legacy parent record the split relation now.
+  if (newVg1.initialVgId == 0) newVg1.initialVgId = pVgroup->vgId;
   mInfo(KEYOP("split-vgroup", "STEP") "vgId:%d, vgroup info before split, replica:%d hashBegin:%u hashEnd:%u",
         newVg1.vgId, newVg1.replica, newVg1.hashBegin, newVg1.hashEnd);
   for (int32_t i = 0; i < newVg1.replica; ++i) {
@@ -4118,7 +4277,7 @@ static int32_t mndBalanceVgroup(SMnode *pMnode, SRpcMsg *pReq, SArray *pArray) {
     taosArraySort(pArray, (__compar_fn_t)mndCompareDnodeVnodes);
     for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
       SDnodeObj *pDnode = taosArrayGet(pArray, i);
-      mInfo("dnode:%d, equivalent vnodes:%d others:%d support:%d, score:%f", pDnode->id, pDnode->numOfVnodes,
+      mDebug("dnode:%d, equivalent vnodes:%d others:%d support:%d, score:%f", pDnode->id, pDnode->numOfVnodes,
             pDnode->numOfSupportVnodes, pDnode->numOfOtherNodes, mndGetDnodeScore(pDnode, 0, 1));
     }
 
@@ -4254,7 +4413,7 @@ static void *mndBuildCompactVnodeReq(SMnode *pMnode, SDbObj *pDb, SVgObj *pVgrou
   compactReq.triggerType = triggerType;
   tstrncpy(compactReq.db, pDb->name, TSDB_DB_FNAME_LEN);
 
-  mInfo("vgId:%d, build compact vnode config req", pVgroup->vgId);
+  mDebug("vgId:%d, build compact vnode config req", pVgroup->vgId);
   int32_t contLen = tSerializeSCompactVnodeReq(NULL, 0, &compactReq);
   if (contLen < 0) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;

@@ -572,6 +572,7 @@ typedef struct SCtgJob {
   int32_t          tsmaNum;  // currently, only 1 is possible
   int32_t          tbNameNum;
   int32_t          vstbRefDbNum;
+  bool             deferMissingVtableSources;
   int32_t          extSourceCheckNum;  // federated query Phase A: number of ext sources to probe
   SArray*          pExtTableMetaReqs;  // federated query Phase B: SArray<SExtTableMetaReq>* (borrowed from pReq)
 } SCtgJob;

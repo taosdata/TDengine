@@ -2867,6 +2867,7 @@ static int32_t dynAppendExprTS(SDynSQL* s, const SNode* pExpr, const SNode* pOth
 static int32_t dynAppendRemoteListLiteral(SDynSQL* s, const SRemoteValueListNode* pRemote,
                                           const void* pKey, size_t keyLen, void* charsetCxt,
                                           EExtSQLDialect dialect, int8_t tsPrecision) {
+  if (pRemote->flag & VALUELIST_FLAG_TIMESTAMP_KEY) return TSDB_CODE_EXT_SYNTAX_UNSUPPORTED;
   switch (pRemote->filterValueType) {
     case TSDB_DATA_TYPE_BOOL:
       if (EXT_SQL_DIALECT_SQLSERVER == dialect) {

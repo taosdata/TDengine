@@ -8,7 +8,7 @@ TDgpt includes a deep learning model for anomaly detection that is built with an
 The sample model and its adapter are not loaded by default. To use them:
 
 1. Download the files from [sample-ad-autoencoder](https://github.com/taosdata/TDengine/tree/main/tools/tdgpt/model/sample-ad-autoencoder/) to `/var/lib/taos/taosanode/model/sample-ad-autoencoder/`.
-2. Copy the sample adapter [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/taosanalytics/misc/autoencoder.py) to `taosanalytics/algo/ad/`.
+2. Copy the sample adapter [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/misc/autoencoder.py) to `taosanalytics/algo/ad/`.
 3. Restart taosanode and run `UPDATE ALL ANODES`.
 
 For details, see [Add Machine Learning Models to TDgpt](../../01-tdgpt/06-dev/02-ml/index.md).

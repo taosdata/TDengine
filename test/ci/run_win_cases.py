@@ -24,6 +24,7 @@ import sys
 import zipfile
 import signal
 from datetime import datetime
+from pathlib import Path
 
 from windows_case_utils import (
     is_excluded_command, parse_case_line, pytest_command_args, pytest_log_name,
@@ -281,12 +282,27 @@ def _force_kill_process(pid, proc_name=None):
 
 
 def zip_dir(dir_path, zip_path):
+    def raise_scan_error(error):
+        raise error
+
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-        for root, dirs, files in os.walk(dir_path):
+        for root, dirs, files in os.walk(dir_path, onerror=raise_scan_error):
             for file in files:
                 abs_path = os.path.join(root, file)
                 rel_path = os.path.relpath(abs_path, dir_path)
                 zipf.write(abs_path, rel_path)
+
+
+def publish_logs(log_dir, partial_result):
+    archive = log_dir.with_suffix(".zip")
+    partial = archive.with_suffix(".zip.part")
+    zip_dir(log_dir, partial)
+    partial.replace(archive)
+    partial_result.replace(partial_result.with_suffix(""))
+    try:
+        shutil.rmtree(log_dir)
+    except OSError as error:
+        logger.warning("Cannot remove archived logs in %s: %s", log_dir, error)
 
 
 def preserve_case_server_logs(work_dir, destination):
@@ -295,7 +311,7 @@ def preserve_case_server_logs(work_dir, destination):
     if not os.path.isdir(source_root):
         return
     for node in os.listdir(source_root):
-        if not (node.startswith("dnode") and node[5:].isdigit()):
+        if node != "psim" and not (node.startswith("dnode") and node[5:].isdigit()):
             continue
         for section in ("cfg", "log"):
             source = os.path.join(source_root, node, section)
@@ -383,13 +399,13 @@ def process_pytest_file(
     commit_id = get_git_commit_id()
     start_time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_prefix = f"log_{commit_id}_{start_time_str}"
-    result_file = f"result_{commit_id}_{start_time_str}.txt"
+    log_path = Path(log_path).resolve()
+    log_path.mkdir(parents=True, exist_ok=True)
+    result_file = log_path / f"result_{commit_id}_{start_time_str}.txt.part"
 
     # 创建日志目录
-    log_dir = log_prefix
-    if os.path.exists(log_dir):
-        shutil.rmtree(log_dir)
-    os.makedirs(log_dir, exist_ok=True)
+    log_dir = log_path / log_prefix
+    log_dir.mkdir()
 
     # 定义清理函数（失败时抛出异常，终止测试）
     def cleanup_environment(phase="", evidence_dir=None):
@@ -681,11 +697,7 @@ def process_pytest_file(
             for cmd in failed_case_list:
                 rf.write(f"{cmd}\n")
 
-    if not os.path.exists(log_path):
-        os.makedirs(log_path, exist_ok=True)
-    zip_dir(log_dir, f"{log_prefix}.zip")
-    shutil.move(f"{log_prefix}.zip", os.path.join(log_path, f"{log_prefix}.zip"))
-    shutil.move(result_file, os.path.join(log_path, result_file))
+    publish_logs(log_dir, result_file)
 
 
 if __name__ == "__main__":

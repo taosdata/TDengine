@@ -687,6 +687,7 @@ class TestBatchMetaTxnClusterBasic:
 
         Since: v3.3.6.0
         Labels: common,ci
+
         Jira: TD-XXXXX
         """
         # Wait for MNode leader election before starting tests.

@@ -588,6 +588,10 @@ TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_NO_MACHINE_CODE,        "Dnode cannot get mach
 TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_NO_ENCRYPT_KEY,         "no encryption key exists")
 TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_INVALID_ENCRYPT_CONFIG, "invalid encryption configuration")
 TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_INVALID_ENCRYPTKEY,     "invalid encryption key")
+TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_KEY_NOT_CONFIRMED,      "encryption keys are not confirmed by the cluster")
+TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_KEY_SYNC_TIMEOUT,       "encryption key sync timeout")
+TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_KEY_FILE_TAMPERED,      "local encryption keys do not match the confirmed fingerprint")
+TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_KEY_BACKUP_FAILED,      "failed to back up encryption key files")
 TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_ENCRYPTKEY_CHANGED,     "encryption key was changed")
 TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_INVALID_ENCRYPT_KLEN,   "Invalid encryption key length")
 TAOS_DEFINE_ERROR(TSDB_CODE_DNODE_INVALID_STATUS_INTERVAL,"statusInterval does not match")
@@ -1343,6 +1347,7 @@ TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_VTB_TAG_CHANGED,         "Stream vtable parti
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_STREAM_INVALID_TIME_CONFIG, "Invalid stream time configuration")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_TIMEZONE_LOAD_FAILED,    "Failed to load stream timezone")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_VTABLE_REDEPLOY_TIMEOUT, "Stream vtable redeploy timeout")
+TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_TASK_NOT_READY,          "Stream task is not ready")
 
 // Xnode
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_ALREADY_EXIST,            "Xnode already exists")
@@ -1359,6 +1364,10 @@ TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER,  "Xnode is already
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_INVALID_TASK_TYPE,       "Invalid xnode task type")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_REPLICA_TASK_OPTION,     "Option not supported by replica xnode task")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_REPLICA_PARAM_RESERVED,  "DSN parameter is reserved for replica xnode task")
+TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_RDB_TARGET_CONFLICT,      "A relational target table can be written by one task only.")
+TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_BUSY,                     "Xnode is busy, please retry later")
+TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_NO_MATCHED_JOB,           "No xnode job matches the condition")
+TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_HAS_JOBS,                 "Xnode still has jobs")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR,          "Xnode request action response not success code")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_NEED_USER_PASS,           "Xnode first-time setup requires username and password")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_USER_PASS_NOT_EXIST,      "Xnode username or password error when setup")
@@ -1381,6 +1390,7 @@ TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_NO_PRIV,                  "No privilege to
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_TASK_NO_PRIV,             "No privilege to access xnode task")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_DSN_PROTECTION_FAILED,    "Xnode DSN protection failed")
 TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_DSN_CONNECTION_CHANGED,   "Connection info changed, please re-enter the password and other sensitive values")
+TAOS_DEFINE_ERROR(TSDB_CODE_MND_XNODE_CREDENTIAL_MISMATCH,      "Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it")
 
 
 #ifdef TAOS_ERROR_C

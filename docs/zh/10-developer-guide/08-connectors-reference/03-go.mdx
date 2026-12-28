@@ -33,6 +33,7 @@ import RequestId from "./resources/_request_id.mdx";
 
 | driver-go 版本 | 主要变化                                       | TDengine 版本 |
 |--------------|--------------------------------------------|------------------|
+| v3.9.0       | REST 连接支持配置空闲连接超时 `idleConnTimeout`；修复 TMQ 消费数据缓冲区未释放；REST 非 200 响应返回带错误码的 TDengine 错误；适配 BLOB 单值 16 MB 上限 | -                |
 | v3.8.2       | WebSocket 连接支持 taosAdapter 高可用         | -                |
 | v3.8.1       | WebSocket 连接支持 `skipVerify` 跳过 TLS 证书校验       | -                |
 | v3.8.0       | 引入 `ws/unified` 统一 WebSocket 接口；支持多节点 DSN、自动重连和故障切换；`ws/stmt`、`ws/schemaless` 自该版本起标记为废弃 | -                |

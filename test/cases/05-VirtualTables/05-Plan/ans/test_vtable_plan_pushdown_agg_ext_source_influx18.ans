@@ -225,10 +225,10 @@ QUERY_PLAN |
                    InfluxDB version=1.8 RP=(runtime) |
                    Output: columns=3 width=20 |
                    Source: <host>:<port> user=<user> |
-          -> Data Exchange 2:1 (width=804) |
-                Output: columns=10 width=804 |
-             -> System Table Scan on ins_virtual_child_columns (columns=10 width=804) |
-                   Output: columns=10 width=804 |
+          -> Data Exchange 2:1 (width=805) |
+                Output: columns=11 width=805 |
+             -> System Table Scan on ins_virtual_child_columns (columns=11 width=805) |
+                   Output: columns=11 width=805 |
 
 taos> explain analyze verbose true select cast(ts as bigint),local_v,remote_v from vt_pushdown_agg.vst_influx18 order by ts asc limit 1 offset 1;
 QUERY_PLAN |
@@ -257,9 +257,9 @@ QUERY_PLAN |
                    Batch: sourceName=vt_pushdown_agg_influx18_src, batchTables=1, batchMode=true |
                    Remote SQL: SELECT "time", "v" FROM "vt_pushdown_agg_ext"."autogen"."remote_values" ORDER BY time ASC LIMIT 2 |
                    Remote rows=2, blocks=1, elapsed=<time> |
-          -> Data Exchange 2:1 ( width=804) |
-                Output: columns=10 width=804 |
-             -> System Table Scan on ins_virtual_child_columns ( columns=10 width=804) |
-                   Output: columns=10 width=804 |
+          -> Data Exchange 2:1 ( width=805) |
+                Output: columns=11 width=805 |
+             -> System Table Scan on ins_virtual_child_columns ( columns=11 width=805) |
+                   Output: columns=11 width=805 |
  |
  |

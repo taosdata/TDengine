@@ -405,6 +405,79 @@ _return:
   SCL_RET(code);
 }
 
+int32_t scalarConvertValueToColumn(SValueNode *pValue, int32_t colType, STypeMod typeMod,
+                                   void **ppBuf, int32_t *pLen) {
+  if (pValue == NULL || ppBuf == NULL || pLen == NULL) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  *ppBuf = NULL;
+  *pLen = 0;
+  if (pValue->isNull || pValue->placeholderNo >= 1 || IS_VAL_UNSET(pValue->flag)) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+
+  const void *src = nodesGetValueFromNode(pValue);
+  if (src == NULL) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  uint8_t precision = (uint8_t)pValue->node.resType.precision;
+  uint8_t scale = (uint8_t)pValue->node.resType.scale;
+  if (typeMod != 0) {
+    extractTypeFromTypeMod(colType, typeMod, &precision, &scale, NULL);
+  }
+  bool decimalConvert = IS_DECIMAL_TYPE(colType) &&
+                        (precision != pValue->node.resType.precision || scale != pValue->node.resType.scale);
+  if (pValue->node.resType.type == colType && !decimalConvert) {
+    int32_t bytes = IS_VAR_DATA_TYPE(colType) ? (int32_t)varDataTLen((const char *)src) : tDataTypes[colType].bytes;
+    void   *buf = taosMemoryMalloc(bytes);
+    if (buf == NULL) {
+      return terrno;
+    }
+    memcpy(buf, src, bytes);
+    *ppBuf = buf;
+    *pLen = bytes;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (decimalConvert && colType == TSDB_DATA_TYPE_DECIMAL64) {
+    // vectorConvertSingleColImpl has no DECIMAL64 output case.
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+
+  SScalarParam out = {.numOfRows = 1};
+  out.columnData = taosMemoryCalloc(1, sizeof(SColumnInfoData));
+  if (out.columnData == NULL) {
+    return terrno;
+  }
+
+  out.columnData->info.type = colType;
+  out.columnData->info.precision = precision;
+  out.columnData->info.scale = scale;
+  if (!IS_VAR_DATA_TYPE(colType)) {
+    out.columnData->info.bytes = tDataTypes[colType].bytes;
+  }
+
+  int8_t  overflow = 0;
+  int32_t code = sclConvertValueToSclParam(pValue, &out, &overflow);
+  if (code == TSDB_CODE_SUCCESS && !overflow && out.columnData->pData != NULL) {
+    int32_t bytes = IS_VAR_DATA_TYPE(colType) ? (int32_t)varDataTLen((const char *)out.columnData->pData)
+                                              : tDataTypes[colType].bytes;
+    void *buf = taosMemoryMalloc(bytes);
+    if (buf == NULL) {
+      code = terrno;
+    } else {
+      memcpy(buf, out.columnData->pData, bytes);
+      *ppBuf = buf;
+      *pLen = bytes;
+    }
+  } else if (code == TSDB_CODE_SUCCESS) {
+    code = TSDB_CODE_QRY_INVALID_INPUT;
+  }
+
+  colDataDestroy(out.columnData);
+  taosMemoryFreeClear(out.columnData);
+  return code;
+}
+
 void sclFreeRes(SHashObj *res) {
   SScalarParam *p = NULL;
   void         *pIter = taosHashIterate(res, NULL);
@@ -612,6 +685,29 @@ static SHashObj *sclRebuildIntHashToWiderType(SHashObj *pSrc, int32_t srcType, i
 
 int32_t scalarBuildRemoteListHash(char* idStr, SRemoteValueListNode* pRemote, SColumnInfoData* pCol, int64_t rows) {
   int32_t  code = 0;
+  if ((pRemote->flag & VALUELIST_FLAG_TIMESTAMP_KEY) &&
+      (rows == 0 || (NULL != pCol && pCol->info.type == TSDB_DATA_TYPE_TIMESTAMP))) {
+    if (NULL == pRemote->pHashFilter) {
+      pRemote->pHashFilter = taosHashInit(256, MurmurHash3_32, true, false);
+      if (NULL == pRemote->pHashFilter) return terrno;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      if (colDataIsNull_s(pCol, row)) {
+        pRemote->hasNull = true;
+        continue;
+      }
+      STimestampKey key = {0};
+      int64_t timestamp = 0;
+      TAOS_MEMCPY(&timestamp, colDataGetData(pCol, row), sizeof(timestamp));
+      SCL_ERR_RET(makeTimestampKey(timestamp, pCol->info.precision, &key));
+      SCL_ERR_RET(taosHashPut(pRemote->pHashFilter, &key, sizeof(key), NULL, 0));
+      pRemote->hasNotNull = true;
+    }
+    pRemote->hashAllocated = true;
+    pRemote->filterValueType = TSDB_DATA_TYPE_TIMESTAMP;
+    pRemote->bounds.type = TSDB_DATA_TYPE_NULL;
+    return TSDB_CODE_SUCCESS;
+  }
   int32_t  type = (pRemote->targetType != pRemote->node.resType.type) ? vectorGetConvertType(pRemote->targetType, pRemote->node.resType.type) : pRemote->targetType;
   if (type < 0) {
     sclError("%s %s: conversion between %d and %d is not supported", idStr, __func__, pRemote->targetType, pRemote->node.resType.type);
@@ -722,6 +818,27 @@ int32_t sclInitParam(SNode *node, SScalarParam *param, SScalarCtx *ctx, int32_t 
       }
       STypeMod typeMod = 0;
       SNode   *nodeItem = NULL;
+      if (ctx->type.timestampKey && type == TSDB_DATA_TYPE_TIMESTAMP) {
+        param->hashParam.pHashFilter = taosHashInit(256, MurmurHash3_32, true, false);
+        if (NULL == param->hashParam.pHashFilter) return terrno;
+        param->colAlloced = true;
+        param->hashParam.timestampKey = true;
+        param->hashParam.filterValueType = TSDB_DATA_TYPE_TIMESTAMP;
+        FOREACH(nodeItem, nodeList->pNodeList) {
+          SValueNode* valueNode = (SValueNode*)nodeItem;
+          if (valueNode->isNull || valueNode->node.resType.type == TSDB_DATA_TYPE_NULL) {
+            param->hashParam.hasNull = true;
+            continue;
+          }
+          STimestampKey key = {0};
+          SCL_ERR_RET(makeTimestampKey(valueNode->datum.i, valueNode->node.resType.precision, &key));
+          SCL_ERR_RET(taosHashPut(param->hashParam.pHashFilter, &key, sizeof(key), NULL, 0));
+          param->hashParam.hasNotNull = true;
+        }
+        SCL_ERR_RET(taosHashPut(ctx->pRes, &node, POINTER_BYTES, param, sizeof(*param)));
+        param->colAlloced = false;
+        break;
+      }
       FOREACH(nodeItem, nodeList->pNodeList) {
         SValueNode *valueNode = (SValueNode *)nodeItem;
         // A VARCHAR element probed against an NCHAR expression keeps the set
@@ -884,6 +1001,7 @@ int32_t sclInitParam(SNode *node, SScalarParam *param, SScalarCtx *ctx, int32_t 
     }
     case QUERY_NODE_REMOTE_VALUE_LIST: {
       SRemoteValueListNode* pRemote = (SRemoteValueListNode*)node;
+      param->hashParam.timestampKey = 0 != (pRemote->flag & VALUELIST_FLAG_TIMESTAMP_KEY);
       // In stream mode, the IN-list must be re-evaluated when the runner
       // generation changes (new trigger event / new group).  Within the same
       // runner invocation, reuse the cached hash to avoid thousands of
@@ -1507,6 +1625,8 @@ int32_t sclGetNodeType(SNode *pNode, SScalarCtx *ctx, int32_t *type, STypeMod *p
 }
 
 int32_t sclSetOperatorValueType(SOperatorNode *node, SScalarCtx *ctx) {
+  ctx->type.timestampKey = (node->opType == OP_TYPE_IN || node->opType == OP_TYPE_NOT_IN) &&
+                           0 != (node->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE);
   ctx->type.opResType = node->node.resType.type;
   SCL_ERR_RET(sclGetNodeType(node->pLeft, ctx, &(ctx->type.selfType), &ctx->type.selfTypeMod));
   SCL_ERR_RET(sclGetNodeType(node->pRight, ctx, &(ctx->type.peerType), &ctx->type.peerTypeMod));
@@ -1618,6 +1738,9 @@ static int32_t sclCompareCaseWhen(SNode *caseNode, SScalarParam *caseParam,
     right = &whenNchar;
   }
 
+  comp->hashParam.timestampCompare = GET_PARAM_TYPE(left) == TSDB_DATA_TYPE_TIMESTAMP &&
+                                    GET_PARAM_TYPE(right) == TSDB_DATA_TYPE_TIMESTAMP &&
+                                    left->columnData->info.precision != right->columnData->info.precision;
   code = vectorCompareImpl(left, right, comp, startIndex, numOfRows,
                            OP_TYPE_EQUAL);
 
@@ -1625,6 +1748,22 @@ _return:
   sclFreeParam(&caseNchar);
   sclFreeParam(&whenNchar);
   SCL_RET(code);
+}
+
+static int32_t sclSetCaseWhenResult(SScalarParam *output, SScalarParam *input, int32_t row) {
+  int32_t inputRow = input->numOfRows == 1 ? 0 : row;
+  bool isNull = colDataIsNull_s(input->columnData, inputRow);
+  char *data = isNull ? NULL : colDataGetData(input->columnData, inputRow);
+  int64_t timestamp = 0;
+  if (!isNull && GET_PARAM_TYPE(input) == TSDB_DATA_TYPE_TIMESTAMP &&
+      GET_PARAM_TYPE(output) == TSDB_DATA_TYPE_TIMESTAMP &&
+      input->columnData->info.precision != output->columnData->info.precision) {
+    TAOS_MEMCPY(&timestamp, data, sizeof(timestamp));
+    SCL_ERR_RET(convertTimePrecisionChecked(timestamp, input->columnData->info.precision,
+                                            output->columnData->info.precision, &timestamp));
+    data = (char *)&timestamp;
+  }
+  return colDataSetVal(output->columnData, row, data, isNull);
 }
 
 int32_t sclWalkCaseWhenList(SScalarCtx *ctx, SNodeList *pList,
@@ -1655,9 +1794,7 @@ int32_t sclWalkCaseWhenList(SScalarCtx *ctx, SNodeList *pList,
 
     bool *equal = (bool *)colDataGetData(pComp->columnData, rowIdx);
     if (*equal) {
-      bool  isNull = colDataIsNull_s(pThen->columnData, (pThen->numOfRows > 1 ? rowIdx : 0));
-      char *pData = isNull ? NULL : colDataGetData(pThen->columnData, (pThen->numOfRows > 1 ? rowIdx : 0));
-      SCL_ERR_JRET(colDataSetVal(output->columnData, rowIdx, pData, isNull));
+      SCL_ERR_JRET(sclSetCaseWhenResult(output, pThen, rowIdx));
 
       if (0 == rowIdx && 1 == pCase->numOfRows && 1 == pWhen->numOfRows && 1 == pThen->numOfRows && totalRows > 1) {
         SCL_ERR_JRET(sclExtendResRows(output, output, ctx->pBlockList));
@@ -1673,9 +1810,7 @@ int32_t sclWalkCaseWhenList(SScalarCtx *ctx, SNodeList *pList,
   }
 
   if (pElse) {
-    bool  isNull = colDataIsNull_s(pElse->columnData, (pElse->numOfRows > 1 ? rowIdx : 0));
-    char *pData = isNull ? NULL : colDataGetData(pElse->columnData, (pElse->numOfRows > 1 ? rowIdx : 0));
-    SCL_ERR_JRET(colDataSetVal(output->columnData, rowIdx, pData, isNull));
+    SCL_ERR_JRET(sclSetCaseWhenResult(output, pElse, rowIdx));
 
     if (0 == rowIdx && 1 == pCase->numOfRows && 1 == pElse->numOfRows && totalRows > 1) {
       SCL_ERR_JRET(sclExtendResRows(output, output, ctx->pBlockList));
@@ -1720,9 +1855,7 @@ int32_t sclWalkWhenList(SScalarCtx *ctx, SNodeList *pList, struct SListCell *pCe
     bool *whenValue = (bool *)colDataGetData(pWhen->columnData, (pWhen->numOfRows > 1 ? rowIdx : 0));
 
     if (*whenValue) {
-      bool  isNull = colDataIsNull_s(pThen->columnData, (pThen->numOfRows > 1 ? rowIdx : 0));
-      char *pData = isNull ? NULL : colDataGetData(pThen->columnData, (pThen->numOfRows > 1 ? rowIdx : 0));
-      SCL_ERR_JRET(colDataSetVal(output->columnData, rowIdx, pData, isNull));
+      SCL_ERR_JRET(sclSetCaseWhenResult(output, pThen, rowIdx));
 
       if (preSingle && 0 == rowIdx && 1 == pWhen->numOfRows && 1 == pThen->numOfRows && totalRows > 1) {
         SCL_ERR_JRET(sclExtendResRows(output, output, ctx->pBlockList));
@@ -1738,9 +1871,7 @@ int32_t sclWalkWhenList(SScalarCtx *ctx, SNodeList *pList, struct SListCell *pCe
   }
 
   if (pElse) {
-    bool  isNull = colDataIsNull_s(pElse->columnData, (pElse->numOfRows > 1 ? rowIdx : 0));
-    char *pData = isNull ? NULL : colDataGetData(pElse->columnData, (pElse->numOfRows > 1 ? rowIdx : 0));
-    SCL_ERR_JRET(colDataSetVal(output->columnData, rowIdx, pData, isNull));
+    SCL_ERR_JRET(sclSetCaseWhenResult(output, pElse, rowIdx));
 
     if (preSingle && 0 == rowIdx && 1 == pElse->numOfRows && totalRows > 1) {
       SCL_ERR_JRET(sclExtendResRows(output, output, ctx->pBlockList));
@@ -1763,6 +1894,27 @@ _return:
   taosMemoryFree(pWhen);
   taosMemoryFree(pThen);
   SCL_RET(code);
+}
+
+static bool isStatementTimeFunction(int32_t type) { return type == FUNCTION_TYPE_NOW || type == FUNCTION_TYPE_TODAY; }
+
+int64_t scalarGetStatementTimestamp(const SFunctionNode *pFunc, int64_t statementTimeNs) {
+  int32_t precision = pFunc->node.resType.precision;
+  int64_t value = convertTimePrecision(statementTimeNs, TSDB_TIME_PRECISION_NANO, precision);
+  if (pFunc->funcType == FUNCTION_TYPE_TODAY) {
+    int64_t day = convertTimePrecision(MILLISECOND_PER_DAY, TSDB_TIME_PRECISION_MILLI, precision);
+    return taosTimeTruncateIANA(value, day, 0, precision, pFunc->tz);
+  }
+  // An explicit fractional precision precedes the hidden database precision.
+  if (LIST_LENGTH(pFunc->pParameterList) == 2) {
+    const SNode *arg = nodesListGetNode(pFunc->pParameterList, 0);
+    int32_t      fsp = nodeType(arg) == QUERY_NODE_VALUE ? (int32_t)((const SValueNode *)arg)->datum.i : 0;
+    int32_t      digits = TSDB_TIME_PRECISION_MILLI == precision ? 3 : (TSDB_TIME_PRECISION_MICRO == precision ? 6 : 9);
+    int64_t      quantum = 1;
+    for (int32_t i = fsp; i < digits; ++i) quantum *= 10;
+    value -= value % quantum;
+  }
+  return value;
 }
 
 int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *output) {
@@ -1814,6 +1966,16 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
     params[0].firstDayOfWeek = node->firstDayOfWeek;
   }
 
+  const SScalarPartitionEval *partition = ctx->partitionEval;
+  if (rowNum == 0 || (node->funcType != FUNCTION_TYPE_RAND && node->funcType != FUNCTION_TYPE_SYSDATE &&
+                      node->funcType != FUNCTION_TYPE_SLEEP && node->funcType != FUNCTION_TYPE_UDF)) {
+    partition = NULL;
+  }
+  if (partition && partition->replay) {
+    code = partition->replay(partition->context, node, params, paramNum, output);
+    if (code || output->columnData) goto _return;
+  }
+
   if (fmIsUserDefinedFunc(node->funcId)) {
     code = callUdfScalarFunc(node->functionName, params, paramNum, output);
     if (code != 0) {
@@ -1837,6 +1999,14 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
       goto _return;
     }
 
+    if (ctx->stream.pStreamRuntimeFuncInfo != NULL && isStatementTimeFunction(node->funcType)) {
+      int64_t ts = scalarGetStatementTimestamp(node, ctx->stream.pStreamRuntimeFuncInfo->statementTimeNs);
+      for (int32_t i = 0; i < rowNum; ++i) {
+        colDataSetInt64(output->columnData, i, &ts);
+      }
+      output->numOfRows = rowNum;
+      goto _return;
+    }
     if (node->funcType == FUNCTION_TYPE_STREAM_DERIVATIVE_FACTOR) {
       params[0].param = (void*)ctx->stream.pStreamRuntimeFuncInfo;
     }
@@ -1845,6 +2015,9 @@ int32_t sclExecFunction(SFunctionNode *node, SScalarCtx *ctx, SScalarParam *outp
       sclError("scalar function exec failed, funcId:%d, code:%s", node->funcId, tstrerror(code));
       SCL_ERR_JRET(code);
     }
+  }
+  if (partition && partition->capture) {
+    code = partition->capture(partition->context, node, params, paramNum, output);
   }
 
 _return:
@@ -2375,6 +2548,7 @@ int32_t sclExecOperator(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *outp
   SScalarParam *pRight = paramNum > 1 ? &params[1] : NULL;
 
   output->hashParam.isNegativeOp = node->flag & OPERATOR_FLAG_NEGATIVE_OP;
+  output->hashParam.timestampCompare = 0 != (node->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE);
 
   terrno = TSDB_CODE_SUCCESS;
   SCL_ERR_JRET(OperatorFn(pLeft, pRight, output, TSDB_ORDER_ASC));
@@ -2446,9 +2620,7 @@ int32_t sclExecCaseWhen(SCaseWhenNode *node, SScalarCtx *ctx, SScalarParam *outp
     for (int32_t i = 0; i < rowNum; ++i) {
       bool *equal = (bool *)colDataGetData(comp.columnData, (comp.numOfRows > 1 ? i : 0));
       if (*equal) {
-        SCL_ERR_JRET(colDataSetVal(output->columnData, i,
-                                   colDataGetData(pThen->columnData, (pThen->numOfRows > 1 ? i : 0)),
-                                   colDataIsNull_s(pThen->columnData, (pThen->numOfRows > 1 ? i : 0))));
+        SCL_ERR_JRET(sclSetCaseWhenResult(output, pThen, i));
         if (0 == i && 1 == pCase->numOfRows && 1 == pWhen->numOfRows && 1 == pThen->numOfRows && rowNum > 1) {
           SCL_ERR_JRET(sclExtendResRows(output, output, ctx->pBlockList));
           break;
@@ -2467,11 +2639,7 @@ int32_t sclExecCaseWhen(SCaseWhenNode *node, SScalarCtx *ctx, SScalarParam *outp
     for (int32_t i = 0; i < rowNum; ++i) {
       bool *whenValue = (bool *)colDataGetData(pWhen->columnData, (pWhen->numOfRows > 1 ? i : 0));
       if (*whenValue) {
-        if (colDataIsNull_s(pThen->columnData, (pThen->numOfRows > 1 ? i : 0))) {
-          SCL_ERR_JRET(colDataSetVal(output->columnData, i,  NULL, true));
-        } else {
-          SCL_ERR_JRET(colDataSetVal(output->columnData, i,  colDataGetData(pThen->columnData, (pThen->numOfRows > 1 ? i : 0)), false));
-        }
+        SCL_ERR_JRET(sclSetCaseWhenResult(output, pThen, i));
         if (0 == i && 1 == pWhen->numOfRows && 1 == pThen->numOfRows && rowNum > 1) {
           SCL_ERR_JRET(sclExtendResRows(output, output, ctx->pBlockList));
           break;
@@ -2672,7 +2840,7 @@ EDealRes sclRewriteFunction(SNode **pNode, SScalarCtx *ctx) {
   SFunctionNode *node = (SFunctionNode *)*pNode;
   SNode         *tnode = NULL;
   if ((!ctx->dual && (!fmIsScalarFunc(node->funcId) || fmIsUserDefinedFunc(node->funcId))) ||
-      fmIsVolatileFunc(node->funcId)) {
+      fmIsVolatileFunc(node->funcId) || fmIsPlaceHolderFunc(node->funcId) || isStatementTimeFunction(node->funcType)) {
     return DEAL_RES_CONTINUE;
   }
 
@@ -3820,6 +3988,7 @@ int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *p
     gTaskScalarExtra.isTaskKilled = pExtra->isTaskKilled;
     ctx.streamGen = pExtra->streamGen;
     ctx.pCorrelation = pExtra->pCorrelation;
+    ctx.partitionEval = pExtra->partitionEval;
   }
 
   if (NULL != ctx.pCorrelation) {

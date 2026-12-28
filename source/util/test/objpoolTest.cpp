@@ -109,6 +109,71 @@ TEST(objpoolTest, shrink_empty_pool_validates_capacity) {
   taosObjPoolDestroy(&pool);
 }
 
+TEST(objpoolTest, reserved_pool_grows_without_moving_storage) {
+  SObjPool pool = {};
+  SObjList list = {};
+  ASSERT_EQ(taosObjPoolInitReserved(&pool, 4, 1024, sizeof(int32_t)),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&list, &pool), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(pool.capacity, 4);
+  EXPECT_EQ(pool.dataCapacity, 1024);
+  void *data = pool.pData;
+
+  for (int32_t value = 0; value < 1000; ++value) {
+    ASSERT_EQ(taosObjListAppend(&list, &value), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(pool.pData, data);
+  }
+  EXPECT_EQ(pool.size, 1000);
+  EXPECT_EQ(pool.capacity, 1000);
+  EXPECT_EQ(pool.dataCapacity, 1024);
+  EXPECT_EQ(pool.freeHeadIdx, TOBJPOOL_INVALID_IDX);
+
+  ASSERT_EQ(taosObjPoolEnsureCap(&pool, 1100), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(pool.freeHeadIdx, 1000);
+  EXPECT_GE(pool.capacity, 1100);
+  EXPECT_EQ(pool.dataCapacity, pool.capacity);
+
+  for (int32_t value = 1000; value < 1100; ++value) {
+    ASSERT_EQ(taosObjListAppend(&list, &value), TSDB_CODE_SUCCESS);
+  }
+  EXPECT_EQ(pool.size, 1100);
+
+  for (int32_t value = 0; value < 1100; ++value) {
+    int32_t *actual = static_cast<int32_t *>(taosObjListGetHead(&list));
+    ASSERT_NE(actual, nullptr);
+    EXPECT_EQ(*actual, value);
+    taosObjListPopHead(&list);
+  }
+  EXPECT_EQ(pool.size, 0);
+  taosObjPoolDestroy(&pool);
+}
+
+TEST(objpoolTest, shrink_empty_large_pool_replaces_backing_cleanly) {
+  SObjPool pool = {};
+  SObjList list = {};
+  ASSERT_EQ(taosObjPoolInit(&pool, 65536, sizeof(int64_t)), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(taosObjListInit(&list, &pool), TSDB_CODE_SUCCESS);
+  for (int64_t value = 0; value < 65536; ++value) {
+    ASSERT_EQ(taosObjListAppend(&list, &value), TSDB_CODE_SUCCESS);
+  }
+  taosObjListClear(&list);
+  ASSERT_EQ(taosObjPoolShrinkEmpty(&pool, 1024), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(pool.capacity, 1024);
+  EXPECT_EQ(pool.size, 0);
+  for (int64_t value = 0; value < 2048; ++value) {
+    ASSERT_EQ(taosObjListAppend(&list, &value), TSDB_CODE_SUCCESS);
+  }
+  EXPECT_GE(pool.capacity, 2048);
+  for (int64_t value = 0; value < 2048; ++value) {
+    int64_t *head = static_cast<int64_t *>(taosObjListGetHead(&list));
+    ASSERT_NE(head, nullptr);
+    EXPECT_EQ(*head, value);
+    taosObjListPopHead(&list);
+  }
+  EXPECT_EQ(pool.size, 0);
+  taosObjPoolDestroy(&pool);
+}
+
 TEST(objpoolTest, objpool_basic_test) {
   int32_t code = TSDB_CODE_SUCCESS;
 

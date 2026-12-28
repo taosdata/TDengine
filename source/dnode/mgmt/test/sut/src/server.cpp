@@ -22,14 +22,17 @@ void* serverLoop(void* param) {
   cfgInit(&tsCfg);
 
   if (dmInit() != 0) {
+    server->exited.store(true);
     return NULL;
   }
 
   if (dmRun() != 0) {
+    server->exited.store(true);
     return NULL;
   }
 
   dmCleanup();
+  server->exited.store(true);
   return NULL;
 }
 
@@ -37,12 +40,22 @@ bool TestServer::Start() {
   tstrncpy(tsVersionName, "trial", strlen("trial"));
   tsSkipKeyCheckMode = true;
   running = false;
+  exited.store(false);
   TdThreadAttr thAttr;
   taosThreadAttrInit(&thAttr);
   taosThreadAttrSetDetachState(&thAttr, PTHREAD_CREATE_JOINABLE);
-  taosThreadCreate(&threadId, &thAttr, serverLoop, this);
+  int32_t code = taosThreadCreate(&threadId, &thAttr, serverLoop, this);
   taosThreadAttrDestroy(&thAttr);
+  if (code != 0) {
+    return false;
+  }
+  started = true;
   while (!dmReadyForTest()) {
+    if (exited.load()) {
+      taosThreadJoin(threadId, NULL);
+      started = false;
+      return false;
+    }
     taosMsleep(500);
   }
   running = true;
@@ -50,6 +63,11 @@ bool TestServer::Start() {
 }
 
 void TestServer::Stop() {
+  if (!started) {
+    return;
+  }
   dmStop();
   taosThreadJoin(threadId, NULL);
+  started = false;
+  running = false;
 }

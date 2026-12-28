@@ -11838,16 +11838,16 @@ taos> select 'E011_missing_order_nth_value' as cid, nth_value(v, 1) over(partiti
 DB error: Unknown error [0x800026B7]
 taos> select 'E041_undefined_window' as cid, avg(v) over missing as w from rows_t;
 
-DB error: Unknown error [0x800026B8]
+DB error: Referenced window name is not defined [0x800026B8]
 taos> select 'E041_duplicate_window' as cid, avg(v) over win as w from rows_t window win as (order by ts), win as (order by v);
 
 DB error: Unknown error [0x800026B9]
 taos> select 'E042_inner_window_scope' as cid, avg_v from (select avg(v) over win as avg_v from rows_t) t window win as (order by avg_v);
 
-DB error: Unknown error [0x800026B8]
+DB error: Referenced window name is not defined [0x800026B8]
 taos> select 'E042_outer_window_scope' as cid, avg(v) over win as w from (select v from rows_t window win as (order by ts)) t;
 
-DB error: Unknown error [0x800026B8]
+DB error: Referenced window name is not defined [0x800026B8]
 taos> select 'E043_extend_named_window' as cid, avg(v) over(win order by ts) as w from rows_t window win as (partition by dev);
 
 DB error: syntax error near "win order by ts) as w from rows_t window win as (partition by dev);" [0x80002600]

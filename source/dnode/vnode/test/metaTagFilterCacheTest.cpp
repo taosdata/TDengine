@@ -17,6 +17,7 @@
 #include <array>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "stub.h"
 #include "tdTestSeam.h"
+#include "streamReader.h"
 
 namespace {
 
@@ -37,6 +39,7 @@ using tdtestseam::seamSlot;
 
 
 extern "C" {
+#include "functionMgt.h"
 #include "meta.h"
 #include "tcommon.h"
 #include "tdataformat.h"
@@ -48,12 +51,26 @@ extern "C" {
 }
 
 SDmNotifyHandle dmNotifyHdl = {};
+extern "C" int32_t vnodeTestQueueChangedGroupRefresh(SStreamTriggerReaderInfo* reader, SArray* tables);
+extern "C" int32_t vnodeTestAppendWalGroupRefresh(SStreamTriggerReaderInfo* reader, SArray** infos,
+                                                 int32_t* consumed, bool requireAllVersions);
+extern "C" int32_t vnodeTestReadHistoryTagEntry(SMetaReader* reader, int64_t version, tb_uid_t uid);
+extern "C" int32_t vnodeTestCacheHistoryTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version);
+extern "C" int32_t vnodeTestValidateStateHistoryMembers(SStreamTriggerReaderInfo* reader, int64_t version,
+                                                       const SArray* groups, int64_t sessionId);
 
 namespace {
 const void* failUidAppend = nullptr;
 bool        uidAppendFailed = false;
 int32_t     cursorNextBeforeFailure = -1;
 bool        failCursorSeek = false;
+int32_t     versionCursorSeeks = 0;
+int32_t     versionCursorReads = 0;
+int32_t     versionCursorMoves = 0;
+int32_t     versionReadFailureAt = -1;
+int32_t     versionMoveFailureAt = -1;
+int32_t     versionMoveError = TSDB_CODE_OUT_OF_MEMORY;
+int32_t     versionSeekFailureAt = -1;
 bool        failCursorAdjust = false;
 bool        forceSuccessorResume = false;
 bool        forcedSuccessorResume = false;
@@ -91,6 +108,8 @@ extern "C" int32_t seamTdbTbcNext(TBC* cursor, void** key, int32_t* keyLen, void
 }
 
 extern "C" int32_t seamTdbTbcMoveTo(TBC* cursor, const void* key, int32_t keyLen, int32_t* comparison) {
+  ++versionCursorSeeks;
+  if (versionCursorSeeks == versionSeekFailureAt) return TSDB_CODE_OUT_OF_MEMORY;
   if (failCursorSeek) {
     failCursorSeek = false;
     return TSDB_CODE_OUT_OF_MEMORY;
@@ -119,6 +138,16 @@ extern "C" int32_t seamTdbTbcMoveToNext(TBC* cursor) {
   return bypassSeam(gTdSeam_tdbTbcMoveToNext, [&] { return tdbTbcMoveToNext(cursor); });
 }
 
+extern "C" int32_t seamTdbTbcMoveToPrev(TBC* cursor) {
+  if (++versionCursorMoves == versionMoveFailureAt) return versionMoveError;
+  return bypassSeam(gTdSeam_tdbTbcMoveToPrev, [&] { return tdbTbcMoveToPrev(cursor); });
+}
+
+extern "C" int32_t seamTdbTbcGet(TBC* cursor, const void** key, int* keyLen, const void** value, int* valueLen) {
+  if (++versionCursorReads == versionReadFailureAt) return TSDB_CODE_OUT_OF_MEMORY;
+  return bypassSeam(gTdSeam_tdbTbcGet, [&] { return tdbTbcGet(cursor, key, keyLen, value, valueLen); });
+}
+
 namespace {
 
 using ArrayOwner = std::unique_ptr<SArray, decltype(&taosArrayDestroy)>;
@@ -133,6 +162,9 @@ void destroyVersionTagList(SArray* tags) {
 }
 
 constexpr tb_uid_t    kSuid = 700001;
+constexpr tb_uid_t    kVstSuidA = 710001;
+constexpr tb_uid_t    kVstSuidB = 710002;
+constexpr tb_uid_t    kVcUidA = 720001;
 constexpr col_id_t    kTagId = 100;
 constexpr int64_t     kTxnId = 42;
 const uint8_t         kCondition[] = "100";
@@ -229,6 +261,8 @@ class MetaTagFilterCacheTest : public ::testing::Test {
     *seamSlot(gTdSeam_tdbTbcNext, "gTdSeam_tdbTbcNext") = reinterpret_cast<void*>(&seamTdbTbcNext);
     *seamSlot(gTdSeam_tdbTbcMoveTo, "gTdSeam_tdbTbcMoveTo") = reinterpret_cast<void*>(&seamTdbTbcMoveTo);
     *seamSlot(gTdSeam_tdbTbcMoveToNext, "gTdSeam_tdbTbcMoveToNext") = reinterpret_cast<void*>(&seamTdbTbcMoveToNext);
+    *seamSlot(gTdSeam_tdbTbcMoveToPrev, "gTdSeam_tdbTbcMoveToPrev") = reinterpret_cast<void*>(&seamTdbTbcMoveToPrev);
+    *seamSlot(gTdSeam_tdbTbcGet, "gTdSeam_tdbTbcGet") = reinterpret_cast<void*>(&seamTdbTbcGet);
   }
 
   void TearDown() override {
@@ -236,6 +270,11 @@ class MetaTagFilterCacheTest : public ::testing::Test {
     *seamSlot(gTdSeam_tdbTbcNext, "gTdSeam_tdbTbcNext") = nullptr;
     *seamSlot(gTdSeam_tdbTbcMoveTo, "gTdSeam_tdbTbcMoveTo") = nullptr;
     *seamSlot(gTdSeam_tdbTbcMoveToNext, "gTdSeam_tdbTbcMoveToNext") = nullptr;
+    *seamSlot(gTdSeam_tdbTbcMoveToPrev, "gTdSeam_tdbTbcMoveToPrev") = nullptr;
+    *seamSlot(gTdSeam_tdbTbcGet, "gTdSeam_tdbTbcGet") = nullptr;
+    *seamSlot(gTdSeam_metaULock, "gTdSeam_metaULock") = nullptr;
+    versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+    versionReadFailureAt = versionMoveFailureAt = versionSeekFailureAt = -1;
     onMetaUnlock = nullptr;
     failUidAppend = nullptr;
     cursorNextBeforeFailure = -1;
@@ -313,6 +352,63 @@ class MetaTagFilterCacheTest : public ::testing::Test {
     return metaHandleEntry2(vnode_.pMeta, &child);
   }
 
+  int32_t createVirtualStb(tb_uid_t suid, const char* name) {
+    SSchema rows[2] = {};
+    rows[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+    rows[0].colId = 1;
+    rows[0].bytes = sizeof(int64_t);
+    tstrncpy(rows[0].name, "ts", sizeof(rows[0].name));
+    rows[1].type = TSDB_DATA_TYPE_INT;
+    rows[1].colId = 2;
+    rows[1].bytes = sizeof(int32_t);
+    tstrncpy(rows[1].name, "v", sizeof(rows[1].name));
+    SColCmpr compression[2] = {};
+    for (int i = 0; i < 2; ++i) {
+      compression[i].id = rows[i].colId;
+      compression[i].alg = createDefaultColCmprByType(rows[i].type);
+    }
+    SVCreateStbReq request = {};
+    request.name = const_cast<char*>(name);
+    request.suid = suid;
+    request.virtualStb = 1;
+    request.colCmpred = 1;
+    request.schemaRow.nCols = 2;
+    request.schemaRow.pSchema = rows;
+    request.schemaTag.nCols = 1;
+    request.schemaTag.pSchema = &tagSchema_;
+    request.colCmpr.nCols = 2;
+    request.colCmpr.pColCmpr = compression;
+    return metaCreateSuperTable(vnode_.pMeta, ++version_, &request);
+  }
+
+  int32_t putVirtualChild(tb_uid_t uid, tb_uid_t suid, int32_t value) {
+    STagVal tag = {};
+    tag.cid = kTagId;
+    tag.type = TSDB_DATA_TYPE_INT;
+    tag.i64 = value;
+    ArrayOwner values(taosArrayInit(1, sizeof(STagVal)), taosArrayDestroy);
+    if (values == nullptr) return terrno;
+    if (taosArrayPush(values.get(), &tag) == nullptr) return terrno;
+    STag*   raw = nullptr;
+    int32_t code = tTagNew(values.get(), 0, 0, &raw);
+    TagOwner tags(raw, tTagFree);
+    if (code != 0) return code;
+    const std::string name = "vc" + std::to_string(uid);
+    SColRef           columnRef = {};
+    columnRef.id = 2;
+    SMetaEntry        child = {};
+    child.version = ++version_;
+    child.type = TSDB_VIRTUAL_CHILD_TABLE;
+    child.uid = uid;
+    child.name = const_cast<char*>(name.c_str());
+    child.ctbEntry.suid = suid;
+    child.ctbEntry.pTags = reinterpret_cast<uint8_t*>(tags.get());
+    child.colRef.nCols = 1;
+    child.colRef.pColRef = &columnRef;
+    child.txnStatus = META_TXN_NORMAL;
+    return metaHandleEntry2(vnode_.pMeta, &child);
+  }
+
   CacheResult lookup(int32_t value, bool warmup = false) { return lookup(tagKey(value), warmup); }
 
   CacheResult lookup(const std::array<uint8_t, 16>& key, bool warmup = false) {
@@ -368,6 +464,293 @@ class MetaTagFilterCacheTest : public ::testing::Test {
   Stub       stub_;
   char       directory_[64] = "/tmp/tsdb-tag-cache-XXXXXX";
 };
+
+TEST(StreamWalGroupRefresh, PreservesUnpartitionedGroupWithoutValues) {
+  for (bool requireAllVersions : {false, true}) {
+    SStreamTriggerReaderInfo reader = {};
+    reader.pendingGroupColRefresh = taosArrayInit(1, sizeof(int64_t));
+    ASSERT_NE(nullptr, reader.pendingGroupColRefresh);
+    int64_t gid = 0;
+    ASSERT_NE(nullptr, taosArrayPush(reader.pendingGroupColRefresh, &gid));
+    SArray* infos = nullptr;
+    int32_t consumed = 0;
+    ASSERT_EQ(0, vnodeTestAppendWalGroupRefresh(&reader, &infos, &consumed, requireAllVersions));
+    EXPECT_EQ(1, consumed);
+    ASSERT_EQ(requireAllVersions ? 1 : 0, taosArrayGetSize(infos));
+    if (requireAllVersions) {
+      const auto* info = static_cast<const SStreamGroupInfoWithId*>(taosArrayGet(infos, 0));
+      EXPECT_EQ(0, info->gid);
+      EXPECT_EQ(nullptr, info->gInfo);
+    }
+    taosArrayDestroy(infos);
+    taosArrayDestroy(reader.pendingGroupColRefresh);
+  }
+}
+
+TEST(StreamWalGroupRefresh, FixedChildIgnoresSiblingButKeepsOwnUnpartitionedRefresh) {
+  for (int32_t tableType : {TD_CHILD_TABLE, TD_SUPER_TABLE}) {
+    SStreamTriggerReaderInfo reader = {};
+    reader.tableType = tableType;
+    reader.suid = 100;
+    reader.uid = 101;
+    reader.pendingGroupColRefresh = taosArrayInit(1, sizeof(int64_t));
+    SArray* tables = taosArrayInit(1, sizeof(STableKeyInfo));
+    ASSERT_NE(nullptr, reader.pendingGroupColRefresh);
+    ASSERT_NE(nullptr, tables);
+    STableKeyInfo table = {};
+    table.uid = 102;
+    table.groupId = 0;
+    ASSERT_NE(nullptr, taosArrayPush(tables, &table));
+    ASSERT_EQ(0, vnodeTestQueueChangedGroupRefresh(&reader, tables));
+    EXPECT_EQ(tableType == TD_CHILD_TABLE ? 0 : 1, taosArrayGetSize(reader.pendingGroupColRefresh));
+    taosArrayClear(tables);
+    taosArrayClear(reader.pendingGroupColRefresh);
+    table.uid = reader.uid;
+    ASSERT_NE(nullptr, taosArrayPush(tables, &table));
+    ASSERT_EQ(0, vnodeTestQueueChangedGroupRefresh(&reader, tables));
+    SArray* infos = nullptr;
+    int32_t consumed = 0;
+    ASSERT_EQ(0, vnodeTestAppendWalGroupRefresh(&reader, &infos, &consumed, true));
+    ASSERT_EQ(1, consumed);
+    ASSERT_EQ(1, taosArrayGetSize(infos));
+    EXPECT_EQ(0, static_cast<const SStreamGroupInfoWithId*>(taosArrayGet(infos, 0))->gid);
+    taosArrayDestroy(infos);
+    taosArrayDestroy(tables);
+    taosArrayDestroy(reader.pendingGroupColRefresh);
+  }
+}
+
+TEST_F(MetaTagFilterCacheTest, TableEntryGenerationTracksMetadataMutations) {
+  constexpr tb_uid_t uid = 800001;
+  int64_t generation = atomic_load_64(&vnode_.pMeta->tableEntryGen);
+  ASSERT_EQ(0, putChild(uid, 10));
+  EXPECT_GT(atomic_load_64(&vnode_.pMeta->tableEntryGen), generation);
+  generation = atomic_load_64(&vnode_.pMeta->tableEntryGen);
+  ASSERT_EQ(0, putChild(uid, 20));
+  EXPECT_GT(atomic_load_64(&vnode_.pMeta->tableEntryGen), generation);
+  generation = atomic_load_64(&vnode_.pMeta->tableEntryGen);
+  SMetaInfo entry = {};
+  ASSERT_EQ(0, metaGetInfo(vnode_.pMeta, uid, &entry, nullptr));
+  ++vnode_.state.applied;
+  EXPECT_EQ(generation, atomic_load_64(&vnode_.pMeta->tableEntryGen));
+  ASSERT_EQ(0, dropChild(uid));
+  EXPECT_GT(atomic_load_64(&vnode_.pMeta->tableEntryGen), generation);
+  ASSERT_EQ(0, putPendingChild(uid + 1, 30));
+  generation = atomic_load_64(&vnode_.pMeta->tableEntryGen);
+  ASSERT_EQ(0, commitPendingChildren());
+  EXPECT_GT(atomic_load_64(&vnode_.pMeta->tableEntryGen), generation);
+}
+
+// Virtual-table metadata changes are attributed to the virtual super table they
+// belong to, so rebuilding one element template no longer invalidates the cached
+// vc_cols scans of the other templates living in the same vnode.
+TEST_F(MetaTagFilterCacheTest, VtableGenerationIsScopedToTheChangedSuperTable) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  SMeta*        pMeta = vnode_.pMeta;
+  EXPECT_EQ(0, taosHashGetSize(pMeta->vtableSuidGen));
+  const int64_t vnodeGen = metaGetVtableGen(pMeta);
+  EXPECT_EQ(0, metaGetRegisteredVtableSuidGenFromVnode(&vnode_, kVstSuidA));
+  EXPECT_EQ(0, taosHashGetSize(pMeta->vtableSuidGen));
+  const int64_t changedBefore = metaGetVtableSuidGen(pMeta, kVstSuidA);
+  const int64_t otherBefore = metaGetVtableSuidGen(pMeta, kVstSuidB);
+  ASSERT_GT(changedBefore, 0);
+  ASSERT_GT(otherBefore, 0);
+  EXPECT_EQ(vnodeGen, changedBefore);
+  EXPECT_EQ(vnodeGen, otherBefore);
+  EXPECT_EQ(vnodeGen, metaGetVtableGen(pMeta));
+
+  metaBumpVtableSuidGen(pMeta, kVstSuidA);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, kVstSuidA), changedBefore);
+  EXPECT_EQ(otherBefore, metaGetVtableSuidGen(pMeta, kVstSuidB));
+
+  // A change that cannot be tied to one super table still invalidates every suid.
+  metaBumpVtableGen(pMeta);
+  EXPECT_GT(metaGetRegisteredVtableSuidGenFromVnode(&vnode_, kVstSuidB), otherBefore);
+}
+
+// The attribution rule itself: a vnode-wide bump is only used when the changed entry cannot be
+// tied to one virtual super table. A virtual child drop tombstone carries no suid, so it has to
+// fall back to the floor and invalidate every super table.
+TEST_F(MetaTagFilterCacheTest, VtableGenAttributionFollowsTheEntryType) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  SMeta*        pMeta = vnode_.pMeta;
+  const int64_t changed = kVstSuidA;
+  const int64_t other = kVstSuidB;
+  const int64_t changedBefore = metaGetVtableSuidGen(pMeta, changed);
+  const int64_t otherBefore = metaGetVtableSuidGen(pMeta, other);
+
+  SMetaEntry child = {};
+  child.type = TSDB_VIRTUAL_CHILD_TABLE;
+  child.uid = 800101;
+  child.ctbEntry.suid = changed;
+  metaBumpVtableGenForEntry(pMeta, &child);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, changed), changedBefore);
+  EXPECT_EQ(otherBefore, metaGetVtableSuidGen(pMeta, other));
+
+  SMetaEntry vst = {};
+  vst.type = TSDB_SUPER_TABLE;
+  vst.uid = other;
+  TABLE_SET_VIRTUAL(vst.flags);
+  metaBumpVtableGenForEntry(pMeta, &vst);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, other), otherBefore);
+
+  // A virtual normal table can be referenced from other super tables: unattributable, so the floor moves.
+  const int64_t afterVst = metaGetVtableSuidGen(pMeta, changed);
+  SMetaEntry    vnodeTable = {};
+  vnodeTable.type = TSDB_VIRTUAL_NORMAL_TABLE;
+  vnodeTable.uid = 800102;
+  metaBumpVtableGenForEntry(pMeta, &vnodeTable);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, changed), afterVst);
+
+  SMetaEntry tombstone = {};
+  tombstone.type = -TSDB_VIRTUAL_CHILD_TABLE;
+  tombstone.uid = 800101;
+  const int64_t afterNormal = metaGetVtableSuidGen(pMeta, changed);
+  metaBumpVtableGenForEntry(pMeta, &tombstone);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, other), afterNormal);
+}
+
+// Dropping a virtual child invalidates only its own super table: the drop tombstone has no suid,
+// so metaHandleVirtualChildTableDrop has to attribute the bump from the entries it fetched.
+TEST_F(MetaTagFilterCacheTest, VirtualChildDropInvalidatesOnlyItsSuperTable) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  ASSERT_EQ(0, putVirtualChild(kVcUidA, kVstSuidA, 11));
+
+  const int64_t genA = metaGetVtableSuidGen(vnode_.pMeta, kVstSuidA);
+  const int64_t genB = metaGetVtableSuidGen(vnode_.pMeta, kVstSuidB);
+
+  SMetaEntry drop = {};
+  drop.version = ++version_;
+  drop.type = -TSDB_VIRTUAL_CHILD_TABLE;
+  drop.uid = kVcUidA;
+  ASSERT_EQ(0, metaHandleEntry2(vnode_.pMeta, &drop));
+
+  EXPECT_GT(metaGetVtableSuidGen(vnode_.pMeta, kVstSuidA), genA);
+  EXPECT_EQ(genB, metaGetVtableSuidGen(vnode_.pMeta, kVstSuidB));
+}
+
+TEST_F(MetaTagFilterCacheTest, InlineCommitOfVirtualChildDropKeepsOtherSuperTableGeneration) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  ASSERT_EQ(0, putVirtualChild(kVcUidA, kVstSuidA, 11));
+  ASSERT_EQ(0, vnodeTxnEnsureEntry(&vnode_, kTxnId, version_ + 1));
+
+  SMeta* pMeta = vnode_.pMeta;
+  std::string name = "vc" + std::to_string(kVcUidA);
+  SVDropTbReq drop = {};
+  drop.name = &name[0];
+  drop.uid = kVcUidA;
+  drop.suid = kVstSuidA;
+  drop.txnId = kTxnId;
+  drop.isVirtual = true;
+  ASSERT_EQ(0, metaDropTable2(pMeta, ++version_, &drop));
+  ASSERT_EQ(0, vnodeTxnTrackTable(&vnode_, kTxnId, kVcUidA));
+  const int64_t genA = metaGetVtableSuidGen(pMeta, kVstSuidA);
+  const int64_t genB = metaGetVtableSuidGen(pMeta, kVstSuidB);
+
+  atomic_store_8(&vnode_.vacuumRunning, 1);
+  const int32_t code = commitPendingChildren();
+  atomic_store_8(&vnode_.vacuumRunning, 0);
+  EXPECT_EQ(0, code);
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, kVstSuidA), genA);
+  EXPECT_EQ(genB, metaGetVtableSuidGen(pMeta, kVstSuidB));
+}
+
+TEST_F(MetaTagFilterCacheTest, VirtualChildTxnStatusInvalidatesOnlyItsSuperTable) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  ASSERT_EQ(0, putVirtualChild(kVcUidA, kVstSuidA, 11));
+  const int64_t originalVersion = version_;
+  ASSERT_EQ(0, putVirtualChild(kVcUidA, kVstSuidA, 12));
+
+  SMeta* pMeta = vnode_.pMeta;
+  const int64_t genA = metaGetVtableSuidGen(pMeta, kVstSuidA);
+  const int64_t genB = metaGetVtableSuidGen(pMeta, kVstSuidB);
+  ASSERT_EQ(0, metaMarkTableTxnStatus(pMeta, kVcUidA, kTxnId, META_TXN_PRE_ALTER, originalVersion));
+  const int64_t preparedGenA = metaGetVtableSuidGen(pMeta, kVstSuidA);
+  EXPECT_GT(preparedGenA, genA);
+  EXPECT_EQ(genB, metaGetVtableSuidGen(pMeta, kVstSuidB));
+
+  ASSERT_EQ(0, metaMarkTableTxnStatus(pMeta, kVcUidA, 0, META_TXN_NORMAL, -1));
+  EXPECT_GT(metaGetVtableSuidGen(pMeta, kVstSuidA), preparedGenA);
+  EXPECT_EQ(genB, metaGetVtableSuidGen(pMeta, kVstSuidB));
+}
+
+TEST_F(MetaTagFilterCacheTest, VirtualSuperTableDropReclaimsGenerationAndCache) {
+  ASSERT_EQ(0, createVirtualStb(kVstSuidA, "vst_a"));
+  ASSERT_EQ(0, createVirtualStb(kVstSuidB, "vst_b"));
+  SMeta* pMeta = vnode_.pMeta;
+  SStorageAPI storageApi = {};
+  initStorageAPI(&storageApi);
+  const auto getRegisteredGeneration = storageApi.metaFn.getRegisteredVtableSuidGen;
+  ASSERT_NE(nullptr, storageApi.metaFn.getVtableSuidGen);
+  ASSERT_NE(nullptr, storageApi.metaFn.getVtableGenForAll);
+  ASSERT_NE(nullptr, getRegisteredGeneration);
+  const int64_t genA = storageApi.metaFn.getVtableSuidGen(&vnode_, kVstSuidA);
+  const int64_t genB = storageApi.metaFn.getVtableSuidGen(&vnode_, kVstSuidB);
+  const int64_t floor = storageApi.metaFn.getVtableGenForAll(&vnode_);
+  const uint64_t fp[2] = {1, 2};
+  auto unref = stStreamVcColsCacheUnref;
+  std::unique_ptr<SStreamVcColsCache, decltype(unref)> pinned(
+      stStreamVcColsCacheAcquireChecked(TD_VID(&vnode_), kVstSuidA, fp, genA, floor, &vnode_, getRegisteredGeneration),
+      unref);
+  std::unique_ptr<SStreamVcColsCache, decltype(unref)> other(
+      stStreamVcColsCacheAcquireChecked(TD_VID(&vnode_), kVstSuidB, fp, genB, floor, &vnode_, getRegisteredGeneration),
+      unref);
+  ASSERT_NE(pinned, nullptr);
+  ASSERT_NE(other, nullptr);
+  auto* empty = taosArrayInit(1, POINTER_BYTES);
+  ASSERT_NE(empty, nullptr);
+  stStreamVcColsCacheCommit(pinned.get(), empty, stStreamVcColsCacheGetGeneration(pinned.get()), 0);
+  ASSERT_TRUE(stStreamVcColsCacheIsValid(pinned.get()));
+
+  SMetaEntry drop = {};
+  drop.version = ++version_;
+  drop.type = -TSDB_SUPER_TABLE;
+  drop.uid = kVstSuidA;
+  ASSERT_EQ(0, metaHandleEntry2(pMeta, &drop));
+  EXPECT_FALSE(stStreamVcColsCacheIsValid(pinned.get()));
+  EXPECT_EQ(1, taosHashGetSize(pMeta->vtableSuidGen));
+  EXPECT_EQ(0, getRegisteredGeneration(&vnode_, kVstSuidA));
+  EXPECT_EQ(0, metaGetVtableSuidGen(pMeta, kVstSuidA));
+  EXPECT_EQ(genB, metaGetVtableSuidGen(pMeta, kVstSuidB));
+  metaBumpVtableSuidGen(pMeta, kVstSuidA);
+  EXPECT_EQ(1, taosHashGetSize(pMeta->vtableSuidGen));
+  void*& readLockSeam = *seamSlot(gTdSeam_metaRLock, "gTdSeam_metaRLock");
+  void* const savedReadLockSeam = readLockSeam;
+  readLockSeam = reinterpret_cast<void*>(+[](SMeta* meta) {
+    ADD_FAILURE() << "Cache generation revalidation acquired the metadata read lock";
+    bypassSeam(*seamSlot(gTdSeam_metaRLock, "gTdSeam_metaRLock"), [&] {
+      metaRLock(meta);
+      return 0;
+    });
+  });
+  std::unique_ptr<SStreamVcColsCache, decltype(unref)> stale(
+      stStreamVcColsCacheAcquireChecked(TD_VID(&vnode_), kVstSuidA, fp, genA, floor, &vnode_, getRegisteredGeneration),
+      unref);
+  readLockSeam = savedReadLockSeam;
+  EXPECT_EQ(stale, nullptr);
+  std::unique_ptr<SStreamVcColsCache, decltype(unref)> surviving(
+      stStreamVcColsCacheAcquireChecked(TD_VID(&vnode_), kVstSuidB, fp, genB, floor, &vnode_, getRegisteredGeneration),
+      unref);
+  EXPECT_EQ(other.get(), surviving.get());
+  stStreamVcColsCacheCleanupVg(TD_VID(&vnode_));
+}
+
+TEST_F(MetaTagFilterCacheTest, LazyTransactionCommitInvalidatesHistoryValidationGeneration) {
+  for (int32_t index = 0; index <= TSDB_TXN_INLINE_THRESHOLD; ++index) {
+    ASSERT_EQ(0, putPendingChild(800001 + index, index));
+  }
+  int64_t generation = metaGetVtableGen(vnode_.pMeta);
+  atomic_store_8(&vnode_.vacuumRunning, 1);
+  int32_t code = commitPendingChildren();
+  atomic_store_8(&vnode_.vacuumRunning, 0);
+  ASSERT_EQ(0, code);
+  EXPECT_GT(metaGetVtableGen(vnode_.pMeta), generation);
+}
 
 TEST_F(MetaTagFilterCacheTest, TableNameLookupPreservesUidIndexAllocationFailure) {
   constexpr uint64_t uid = 800001;
@@ -487,6 +870,956 @@ TEST_F(MetaTagFilterCacheTest, VersionedReaderFallsBackWithoutReadingFutureTags)
   }
   EXPECT_EQ(TSDB_CODE_PAR_TABLE_NOT_EXIST,
             metaReaderGetTableEntryByVersionUid(&reader, oldVersion - 1, uid));
+}
+
+TEST_F(MetaTagFilterCacheTest, HistoryVersionsShareFallbackScanAcrossTables) {
+  constexpr tb_uid_t firstUid = 800001;
+  for (int32_t count : {257, 1025, 4097}) {
+    SCOPED_TRACE(count);
+    std::vector<int64_t> expectedVersions;
+    std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> versions(
+        taosHashInit(count, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK), taosHashCleanup);
+    ASSERT_NE(nullptr, versions);
+    for (int32_t table = 0; table < count; ++table) {
+      tb_uid_t uid = firstUid + table;
+      ASSERT_EQ(0, putChild(uid, table + 10));
+      expectedVersions.push_back(version_);
+      int64_t unresolved = -1;
+      ASSERT_EQ(0, taosHashPut(versions.get(), &uid, sizeof(uid), &unresolved, sizeof(unresolved)));
+    }
+    const int64_t historyVersion = ++version_;
+    for (int32_t table = 0; table < count; ++table) {
+      ASSERT_EQ(0, putChild(firstUid + table, table + 10000));
+    }
+    versionCursorSeeks = 0;
+    versionCursorReads = 0;
+    versionCursorMoves = 0;
+    ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+    EXPECT_LE(versionCursorSeeks, count / 127 + 2);
+    EXPECT_GT(versionCursorSeeks, 1);
+    EXPECT_LE(versionCursorReads, count + count / 127 + 3);
+    EXPECT_LE(versionCursorMoves, count + count / 127 + 3);
+    SMetaReader reader = {};
+    metaReaderDoInit(&reader, vnode_.pMeta, META_READER_NOLOCK, 0);
+    std::unique_ptr<SMetaReader, decltype(&metaReaderClear)> cleanup(&reader, metaReaderClear);
+    failCursorSeek = true;
+    for (int32_t table = 0; table < count; ++table) {
+      tb_uid_t uid = firstUid + table;
+      const auto* resolved = static_cast<const int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid)));
+      ASSERT_NE(nullptr, resolved);
+      ASSERT_EQ(expectedVersions[table], *resolved);
+      ASSERT_EQ(0, metaReaderGetTableEntryByVersionUid(&reader, *resolved, uid));
+      expectIntTagValue(reader.me.ctbEntry.pTags, table + 10);
+    }
+    EXPECT_TRUE(failCursorSeek);
+    failCursorSeek = false;
+  }
+}
+
+TEST_F(MetaTagFilterCacheTest, HistoryVersionsKeepExactHitsAndPropagateSeekFailures) {
+  constexpr tb_uid_t uid = 800001;
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t originalVersion = version_;
+  const int64_t historyVersion = ++version_;
+  ASSERT_EQ(0, putChild(uid, 2));
+  std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> versions(
+      taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK), taosHashCleanup);
+  ASSERT_NE(nullptr, versions);
+  int64_t unresolved = -1;
+  ASSERT_EQ(0, taosHashPut(versions.get(), &uid, sizeof(uid), &unresolved, sizeof(unresolved)));
+  failCursorSeek = true;
+  ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, originalVersion, versions.get()));
+  EXPECT_TRUE(failCursorSeek);
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+  EXPECT_FALSE(failCursorSeek);
+  ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+  EXPECT_EQ(originalVersion, *static_cast<int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid))));
+  EXPECT_EQ(TSDB_CODE_PAR_TABLE_NOT_EXIST, metaGetTableVersions(vnode_.pMeta, originalVersion - 1, versions.get()));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, metaGetTableVersions(vnode_.pMeta, -1, versions.get()));
+}
+
+TEST_F(MetaTagFilterCacheTest, HistoryVersionsSeparateRequestsKeepHistoricalValues) {
+  constexpr tb_uid_t firstUid = 800001;
+  for (int32_t count : {33, 129, 257}) {
+    SCOPED_TRACE(count);
+    std::vector<int64_t> expected;
+    for (int32_t table = 0; table < count; ++table) {
+      ASSERT_EQ(0, putChild(firstUid + table, table));
+      expected.push_back(version_);
+    }
+    const int64_t historyVersion = ++version_;
+    for (int32_t table = 0; table < count; ++table) ASSERT_EQ(0, putChild(firstUid + table, -1));
+    versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+    for (int32_t table = 0; table < count; ++table) {
+      std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> versions(
+          taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK), taosHashCleanup);
+      ASSERT_NE(nullptr, versions);
+      tb_uid_t uid = firstUid + table;
+      int64_t unresolved = -1;
+      ASSERT_EQ(0, taosHashPut(versions.get(), &uid, sizeof(uid), &unresolved, sizeof(unresolved)));
+      ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+      EXPECT_EQ(expected[table], *static_cast<int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid))));
+    }
+    printf("history tags separate requests: tables=%d reads=%d moves=%d seeks=%d\n",
+           count, versionCursorReads, versionCursorMoves, versionCursorSeeks);
+  }
+}
+
+class StateHistoryTagReaderTest : public MetaTagFilterCacheTest {
+ protected:
+  void SetUp() override {
+    MetaTagFilterCacheTest::SetUp();
+    reader_.pTask = &task_;
+    reader_.pVnode = &vnode_;
+    ASSERT_EQ(0, initStreamTableListInfo(&reader_.tableList, UIDMAP_SINGLE));
+  }
+
+  void TearDown() override {
+    taosHashCleanup(reader_.pStateHistoryTagVersions);
+    taosHashCleanup(reader_.pWalTagVersions);
+    taosHashCleanup(reader_.pStateHistoryValidation);
+    taosArrayDestroy(reader_.pStateHistoryGroups);
+    qStreamDestroyTableInfo(&reader_.tableList);
+    MetaTagFilterCacheTest::TearDown();
+  }
+
+  void addTable(tb_uid_t uid) { ASSERT_EQ(0, qStreamSetTableList(&reader_.tableList, uid, uid)); }
+
+  int32_t cacheHistoryTags(tb_uid_t uid, int64_t version) {
+    initStorageAPI(&reader_.storageApi);
+    tExprNode expression = {};
+    expression._function.functionId = fmGetFuncId("tbname");
+    expression._function.functionType = FUNCTION_TYPE_TBNAME;
+    SExprInfo tag = {};
+    tag.pExpr = &expression;
+    tag.base.resSchema.type = TSDB_DATA_TYPE_VARCHAR;
+    tag.base.resSchema.bytes = 64;
+    reader_.pExprInfoTriggerTag = &tag;
+    reader_.numOfExprTriggerTag = 1;
+    int32_t code = vnodeTestCacheHistoryTags(&reader_, uid, version);
+    reader_.pExprInfoTriggerTag = nullptr;
+    reader_.numOfExprTriggerTag = 0;
+    return code;
+  }
+
+  SStreamTriggerReaderInfo reader_ = {};
+  SStreamReaderTask task_ = {};
+};
+
+TEST_F(StateHistoryTagReaderTest, WalVersionsShareScanAcrossDifferentDataVersions) {
+  constexpr tb_uid_t firstUid = 800001;
+  for (int32_t count : {257, 1025, 4097}) {
+    SCOPED_TRACE(count);
+    taosHashCleanup(reader_.pWalTagVersions);
+    reader_.pWalTagVersions = nullptr;
+    qStreamClearTableInfo(&reader_.tableList);
+    std::vector<int64_t> original;
+    std::vector<int64_t> dataVersions;
+    std::vector<int64_t> changed;
+    for (int32_t table = 0; table < count; ++table) {
+      ASSERT_EQ(0, putChild(firstUid + table, table));
+      original.push_back(version_);
+      addTable(firstUid + table);
+    }
+    const int64_t floor = version_;
+    for (int32_t table = 0; table < count; ++table) dataVersions.push_back(++version_);
+    const int64_t batchVersion = version_ + 1;
+    for (int32_t table = 0; table < count; ++table) {
+      version_ = batchVersion - 1;
+      ASSERT_EQ(0, putChild(firstUid + table, table + 1));
+      changed.push_back(version_);
+    }
+    ++version_;
+    for (int32_t table = 0; table < count; ++table) ASSERT_EQ(0, putChild(firstUid + table, table + 2));
+    vnode_.state.applied = version_;
+    versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+    for (int32_t table = count - 1; table >= 0; --table) {
+      int64_t resolved = -1;
+      ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, dataVersions[table], floor, firstUid + table, &resolved));
+      EXPECT_EQ(original[table], resolved);
+      ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, changed[table] + 1, floor, firstUid + table, &resolved));
+      EXPECT_EQ(changed[table], resolved);
+    }
+    EXPECT_LE(versionCursorReads, 3 * count + (3 * count + 126) / 127 + 2);
+    int64_t versionBytes = 0;
+    auto** versions = static_cast<SArray**>(taosHashIterate(reader_.pWalTagVersions, nullptr));
+    while (versions != nullptr) {
+      versionBytes += sizeof(SArray) + (*versions)->capacity * (*versions)->elemSize;
+      versions = static_cast<SArray**>(taosHashIterate(reader_.pWalTagVersions, versions));
+    }
+    EXPECT_EQ(versionBytes, reader_.walTagVersionDataBytes);
+    EXPECT_LE(versionCursorSeeks, (3 * count + 126) / 127 + 1);
+    int32_t reads = versionCursorReads;
+    for (int32_t table = 0; table < count; ++table) {
+      int64_t resolved = -1;
+      ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, dataVersions[table], floor, firstUid + table, &resolved));
+      EXPECT_EQ(original[table], resolved);
+    }
+    EXPECT_EQ(reads, versionCursorReads);
+  }
+}
+
+TEST_F(StateHistoryTagReaderTest, WalVersionCacheDoesNotPublishAnUnappliedBatchHorizon) {
+  constexpr tb_uid_t uid = 800001;
+  addTable(uid);
+  addTable(uid + 1);
+  ASSERT_EQ(0, putChild(uid, 1));
+  ASSERT_EQ(0, putChild(uid + 1, 2));
+  int64_t dataVersion = ++version_;
+  vnode_.state.applied = dataVersion;
+  ASSERT_EQ(0, putChild(uid, 3));
+  int64_t batchVersion = version_;
+  int64_t resolved = -1;
+  ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, dataVersion, dataVersion, uid, &resolved));
+  EXPECT_EQ(dataVersion, reader_.walTagMaxVersion);
+  version_ = batchVersion - 1;
+  ASSERT_EQ(0, putChild(uid + 1, 4));
+  vnode_.state.applied = batchVersion;
+  ASSERT_EQ(0, putChild(uid + 1, 5));
+  ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, batchVersion, dataVersion, uid + 1, &resolved));
+  EXPECT_EQ(batchVersion, resolved);
+  EXPECT_EQ(batchVersion, reader_.walTagMaxVersion);
+}
+
+TEST_F(StateHistoryTagReaderTest, WalVersionRefreshFailurePreservesCacheAndRetentionBaseline) {
+  constexpr tb_uid_t uid = 800001;
+  addTable(uid);
+  ASSERT_EQ(0, putChild(uid, 1));
+  int64_t original = version_;
+  int64_t firstData = ++version_;
+  ASSERT_EQ(0, putChild(uid, 2));
+  int64_t second = version_;
+  vnode_.state.applied = version_;
+  int64_t resolved = -1;
+  ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, firstData, firstData, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+  SHashObj* saved = reader_.pWalTagVersions;
+  int64_t secondData = ++version_;
+  ASSERT_EQ(0, putChild(uid, 3));
+  vnode_.state.applied = version_;
+  failCursorSeek = true;
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY,
+            vnodeGetWalTagVersion(&vnode_, &reader_, secondData, secondData, uid, &resolved));
+  EXPECT_EQ(saved, reader_.pWalTagVersions);
+  ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, secondData, secondData, uid, &resolved));
+  EXPECT_EQ(second, resolved);
+  EXPECT_EQ(secondData, reader_.walTagMinVersion);
+  auto** history = static_cast<SArray**>(taosHashGet(reader_.pWalTagVersions, &uid, sizeof(uid)));
+  ASSERT_NE(nullptr, history);
+  EXPECT_EQ(2, taosArrayGetSize(*history));
+  ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, firstData, firstData, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+}
+
+TEST_F(StateHistoryTagReaderTest, WalVersionMissingMembersAndErrorsDoNotPublishPartialCache) {
+  constexpr tb_uid_t uid = 800001;
+  addTable(uid);
+  addTable(uid + 1);
+  ASSERT_EQ(0, putChild(uid, 1));
+  int64_t original = version_;
+  int64_t dataVersion = ++version_;
+  ASSERT_EQ(0, putChild(uid, 2));
+  vnode_.state.applied = version_;
+  for (int32_t failure : {0, 1}) {
+    versionCursorReads = versionCursorMoves = 0;
+    versionReadFailureAt = failure == 0 ? 2 : -1;
+    versionMoveFailureAt = failure == 1 ? 2 : -1;
+    int64_t resolved = -1;
+    EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY,
+              vnodeGetWalTagVersion(&vnode_, &reader_, dataVersion, dataVersion, uid, &resolved));
+    EXPECT_EQ(nullptr, reader_.pWalTagVersions);
+  }
+  versionReadFailureAt = versionMoveFailureAt = -1;
+  int64_t resolved = -1;
+  ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, dataVersion, dataVersion, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+  EXPECT_EQ(TSDB_CODE_PAR_TABLE_NOT_EXIST,
+            vnodeGetWalTagVersion(&vnode_, &reader_, dataVersion, dataVersion, uid + 1, &resolved));
+  EXPECT_EQ(TSDB_CODE_PAR_TABLE_NOT_EXIST,
+            vnodeGetWalTagVersion(&vnode_, &reader_, original - 1, 0, uid, &resolved));
+}
+
+TEST_F(StateHistoryTagReaderTest, WalVersionsDiscardRolledBackPhysicalVersion) {
+  constexpr tb_uid_t uid = 800001;
+  addTable(uid);
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t original = version_;
+  const int64_t earlyData = ++version_;
+  ASSERT_EQ(0, putChild(uid, 2));
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  const int64_t dataVersion = ++version_;
+  vnode_.state.applied = dataVersion;
+  int64_t resolved = -1;
+  ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, earlyData, earlyData, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+  ASSERT_EQ(0, metaRollbackAlterTable(vnode_.pMeta, uid, original));
+  ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, dataVersion, earlyData, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+  ASSERT_EQ(0, putChild(uid, 3));
+  vnode_.state.applied = version_;
+  ASSERT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, dataVersion, earlyData, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+}
+
+TEST_F(StateHistoryTagReaderTest, HistoryVersionsDiscardRolledBackPreloadedVersion) {
+  constexpr tb_uid_t firstUid = 800001;
+  constexpr tb_uid_t alteredUid = 800002;
+  addTable(firstUid);
+  addTable(alteredUid);
+  ASSERT_EQ(0, putChild(firstUid, 1));
+  ASSERT_EQ(0, putChild(alteredUid, 1));
+  const int64_t original = version_;
+  ASSERT_EQ(0, putChild(alteredUid, 2));
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, alteredUid, kTxnId, META_TXN_PRE_ALTER, original));
+  const int64_t historyVersion = ++version_;
+  vnode_.state.applied = historyVersion;
+  int64_t resolved = -1;
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, firstUid, &resolved));
+  ASSERT_EQ(0, metaRollbackAlterTable(vnode_.pMeta, alteredUid, original));
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, alteredUid, &resolved));
+  EXPECT_EQ(original, resolved);
+}
+
+TEST_F(StateHistoryTagReaderTest, HistoryVersionBuildRetriesConcurrentMetadataChange) {
+  constexpr tb_uid_t uid = 800001;
+  addTable(uid);
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t original = version_;
+  const int64_t historyVersion = ++version_;
+  onMetaUnlock = [&] { ASSERT_EQ(0, putChild(uid, 2)); };
+  stub_.set(metaULock, unlockMetaThenMutate);
+  int64_t resolved = -1;
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+  EXPECT_EQ(atomic_load_64(&vnode_.pMeta->tableEntryGen), reader_.stateHistoryTagGeneration);
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+}
+
+TEST_F(StateHistoryTagReaderTest, HistoryVersionBuildFallsBackDuringContinuousMetadataChanges) {
+  constexpr tb_uid_t uid = 800001;
+  addTable(uid);
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t original = version_;
+  const int64_t historyVersion = ++version_;
+  int32_t changes = 0;
+  std::function<void()> changeUnrelatedTable = [&] {
+    ASSERT_EQ(0, putChild(uid + 1, ++changes));
+    if (changes < 8) onMetaUnlock = changeUnrelatedTable;
+  };
+  onMetaUnlock = changeUnrelatedTable;
+  stub_.set(metaULock, unlockMetaThenMutate);
+  int64_t resolved = -1;
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+  EXPECT_LE(changes, 3);
+  EXPECT_EQ(nullptr, reader_.pStateHistoryTagVersions);
+  onMetaUnlock = nullptr;
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, uid, &resolved));
+  EXPECT_EQ(original, resolved);
+  EXPECT_EQ(atomic_load_64(&vnode_.pMeta->tableEntryGen), reader_.stateHistoryTagGeneration);
+}
+
+TEST_F(StateHistoryTagReaderTest, HistoryFallbackPreservesPendingPhysicalVersionAndCursorError) {
+  constexpr tb_uid_t uid = 800001;
+  addTable(uid);
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t original = version_;
+  ASSERT_EQ(0, putChild(uid, 2));
+  const int64_t pending = version_;
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  const int64_t historyVersion = ++version_;
+  ASSERT_EQ(0, putChild(uid, 3));
+  for (bool failFallback : {false, true}) {
+    int32_t changes = 0;
+    std::function<void()> mutate = [&] {
+      ASSERT_EQ(0, putChild(uid + 1, ++changes));
+      if (failFallback && changes == 4) failCursorSeek = true;
+      if (changes < 8) onMetaUnlock = mutate;
+    };
+    onMetaUnlock = mutate;
+    stub_.set(metaULock, unlockMetaThenMutate);
+    int64_t resolved = -1;
+    EXPECT_EQ(failFallback ? TSDB_CODE_OUT_OF_MEMORY : 0,
+              vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, uid, &resolved));
+    if (!failFallback) EXPECT_EQ(pending, resolved);
+    EXPECT_EQ(6, changes);
+    EXPECT_EQ(nullptr, reader_.pStateHistoryTagVersions);
+    onMetaUnlock = nullptr;
+  }
+}
+
+TEST_F(StateHistoryTagReaderTest, StrictHistoryReadSurvivesRollbackCleanupAndIntermediateVersions) {
+  constexpr tb_uid_t uid = 800001;
+  addTable(uid);
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t original = version_;
+  ASSERT_EQ(0, putChild(uid, 2));
+  const int64_t intermediate = version_;
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, putChild(uid, 3));
+  const int64_t selected = version_;
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, metaRollbackAlterTable(vnode_.pMeta, uid, original));
+  for (bool laterAlter : {false, true}) {
+    if (laterAlter) ASSERT_EQ(0, putChild(uid, 4));
+    ASSERT_EQ(0, cacheHistoryTags(uid, laterAlter ? intermediate : selected));
+    SMetaReader reader = {};
+    metaReaderDoInit(&reader, vnode_.pMeta, META_READER_LOCK, 0);
+    std::unique_ptr<SMetaReader, decltype(&metaReaderClear)> cleanup(&reader, metaReaderClear);
+    ASSERT_EQ(0, vnodeTestReadHistoryTagEntry(&reader, laterAlter ? intermediate : selected, uid));
+    EXPECT_EQ(original, reader.me.version);
+    expectIntTagValue(reader.me.ctbEntry.pTags, 1);
+  }
+}
+
+TEST_F(StateHistoryTagReaderTest, HistoryTagCacheUsesBaselineTransactionVisibility) {
+  constexpr tb_uid_t uid = 800001;
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t original = version_;
+  ASSERT_EQ(0, putChild(uid, 2));
+  const int64_t physical = version_;
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  for (int8_t status : {TXN_META_NONE, TXN_META_COMMITTED, TXN_META_ROLLEDBACK}) {
+    SCOPED_TRACE(status);
+    STxnMetaVal value = {};
+    value.status = status;
+    ASSERT_EQ(0, metaTxnMetaUpsert(vnode_.pMeta, kTxnId, &value));
+    ASSERT_EQ(0, taosHashPut(vnode_.pTxnMetaCache, &kTxnId, sizeof(kTxnId), &status, sizeof(status)));
+    ASSERT_EQ(0, cacheHistoryTags(uid, physical));
+    SMetaReader reader = {};
+    metaReaderDoInit(&reader, vnode_.pMeta, META_READER_LOCK, 0);
+    std::unique_ptr<SMetaReader, decltype(&metaReaderClear)> cleanup(&reader, metaReaderClear);
+    ASSERT_EQ(0, metaReaderGetTableEntryByVersionUid(&reader, physical, uid));
+    const int64_t baselineVersion = reader.me.version;
+    ASSERT_EQ(0, vnodeTestReadHistoryTagEntry(&reader, physical, uid));
+    EXPECT_EQ(baselineVersion, reader.me.version);
+    expectIntTagValue(reader.me.ctbEntry.pTags, status == TXN_META_COMMITTED ? 2 : 1);
+  }
+  ASSERT_EQ(0, metaRollbackAlterTable(vnode_.pMeta, uid, original));
+  ASSERT_EQ(0, metaTxnIdxDelete(vnode_.pMeta, uid));
+  ASSERT_EQ(0, metaTxnMetaDelete(vnode_.pMeta, kTxnId));
+  ASSERT_EQ(0, taosHashRemove(vnode_.pTxnMetaCache, &kTxnId, sizeof(kTxnId)));
+  EXPECT_EQ(0, cacheHistoryTags(uid, physical));
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, cacheHistoryTags(uid, original - 1));
+  ASSERT_EQ(0, dropChild(uid));
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, cacheHistoryTags(uid, physical));
+}
+
+TEST_F(StateHistoryTagReaderTest, HistoryTagCacheRejectsCommittedParentDropBeforeChildCleanup) {
+  constexpr tb_uid_t uid = 800001;
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t physical = version_;
+  ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, kSuid, kTxnId, META_TXN_PRE_DROP, -1));
+  vnode_.txnPendingCount = 1;
+  for (int8_t status : {TXN_META_NONE, TXN_META_ROLLEDBACK, TXN_META_COMMITTED}) {
+    SCOPED_TRACE(status);
+    STxnMetaVal value = {};
+    value.status = status;
+    ASSERT_EQ(0, metaTxnMetaUpsert(vnode_.pMeta, kTxnId, &value));
+    ASSERT_EQ(0, taosHashPut(vnode_.pTxnMetaCache, &kTxnId, sizeof(kTxnId), &status, sizeof(status)));
+    EXPECT_EQ(status == TXN_META_COMMITTED ? TSDB_CODE_WAL_LOG_NOT_EXIST : 0,
+              cacheHistoryTags(uid, physical));
+  }
+}
+
+TEST_F(StateHistoryTagReaderTest, HistoryMemberValidationRejectsCommittedParentDropWithoutTags) {
+  constexpr tb_uid_t uid = 800001;
+  ASSERT_EQ(0, putChild(uid, 1));
+  addTable(uid);
+  reader_.tableList.version = 1;
+  initStorageAPI(&reader_.storageApi);
+  std::unique_ptr<SArray, decltype(&taosArrayDestroy)> groups(taosArrayInit(1, sizeof(int64_t)), taosArrayDestroy);
+  ASSERT_NE(nullptr, groups);
+  ASSERT_NE(nullptr, taosArrayPush(groups.get(), &uid));
+  ASSERT_EQ(0, vnodeTestValidateStateHistoryMembers(&reader_, version_, groups.get(), 1));
+  ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, kSuid, kTxnId, META_TXN_PRE_DROP, -1));
+  vnode_.txnPendingCount = 1;
+  for (int8_t status : {TXN_META_NONE, TXN_META_ROLLEDBACK, TXN_META_COMMITTED}) {
+    SCOPED_TRACE(status);
+    STxnMetaVal value = {};
+    value.status = status;
+    ASSERT_EQ(0, metaTxnMetaUpsert(vnode_.pMeta, kTxnId, &value));
+    ASSERT_EQ(0, taosHashPut(vnode_.pTxnMetaCache, &kTxnId, sizeof(kTxnId), &status, sizeof(status)));
+    atomic_add_fetch_64(&vnode_.pMeta->tableEntryGen, 1);
+    EXPECT_EQ(status == TXN_META_COMMITTED ? TSDB_CODE_WAL_LOG_NOT_EXIST : 0,
+              vnodeTestValidateStateHistoryMembers(&reader_, version_, nullptr, 1));
+  }
+}
+
+TEST_F(StateHistoryTagReaderTest, FailedCursorMoveDoesNotPublishMissingVersions) {
+  constexpr tb_uid_t uid = 800001;
+  addTable(uid);
+  addTable(uid + 1);
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t dataVersion = ++version_;
+  ASSERT_EQ(0, putChild(uid, 2));
+  vnode_.state.applied = version_;
+  versionMoveError = TSDB_CODE_FAILED;
+  versionCursorMoves = 0;
+  versionMoveFailureAt = 1;
+  int64_t resolved = -1;
+  EXPECT_EQ(TSDB_CODE_FAILED, vnodeGetWalTagVersion(&vnode_, &reader_, dataVersion, dataVersion, uid, &resolved));
+  EXPECT_EQ(nullptr, reader_.pWalTagVersions);
+  versionMoveError = TSDB_CODE_OUT_OF_MEMORY;
+  versionMoveFailureAt = -1;
+  EXPECT_EQ(0, vnodeGetWalTagVersion(&vnode_, &reader_, dataVersion, dataVersion, uid, &resolved));
+}
+
+TEST_F(StateHistoryTagReaderTest, FirstRequestsShareScanAndRebuildAfterReaderRecreation) {
+  constexpr tb_uid_t firstUid = 800001;
+  for (int32_t count : {129, 257, 1025, 4097}) {
+    SCOPED_TRACE(count);
+    taosHashCleanup(reader_.pStateHistoryTagVersions);
+    reader_.pStateHistoryTagVersions = nullptr;
+    qStreamClearTableInfo(&reader_.tableList);
+    std::vector<int64_t> expected;
+    for (int32_t table = 0; table < count; ++table) {
+      ASSERT_EQ(0, putChild(firstUid + table, table));
+      expected.push_back(version_);
+      addTable(firstUid + table);
+    }
+    const int64_t historyVersion = ++version_;
+    for (int32_t table = 0; table < count; ++table) ASSERT_EQ(0, putChild(firstUid + table, -1));
+    for (int32_t rebuild = 0; rebuild < 2; ++rebuild) {
+      taosHashCleanup(reader_.pStateHistoryTagVersions);
+      reader_.pStateHistoryTagVersions = nullptr;
+      versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+      for (int32_t table = count - 1; table >= 0; --table) {
+        int64_t resolved = -1;
+        ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, firstUid + table, &resolved));
+        EXPECT_EQ(expected[table], resolved);
+      }
+      EXPECT_LE(versionCursorReads, count + count / 127 + 3);
+      EXPECT_LE(versionCursorMoves, count + count / 127 + 3);
+      EXPECT_EQ(count, taosHashGetSize(reader_.pStateHistoryTagVersions));
+      printf("history reader: tables=%d rebuild=%d reads=%d moves=%d seeks=%d\n",
+             count, rebuild, versionCursorReads, versionCursorMoves, versionCursorSeeks);
+      const int32_t reads = versionCursorReads;
+      const int32_t moves = versionCursorMoves;
+      failCursorSeek = true;
+      for (int32_t table = 0; table < count; ++table) {
+        int64_t resolved = -1;
+        ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, firstUid + table, &resolved));
+        EXPECT_EQ(expected[table], resolved);
+      }
+      EXPECT_EQ(reads, versionCursorReads);
+      EXPECT_EQ(moves, versionCursorMoves);
+      EXPECT_TRUE(failCursorSeek);
+      failCursorSeek = false;
+    }
+  }
+}
+
+TEST_F(StateHistoryTagReaderTest, FailedWarmupRetriesAndVersionSwitchPublishesAtomically) {
+  constexpr tb_uid_t firstUid = 800001;
+  constexpr int32_t count = 257;
+  std::vector<int64_t> original;
+  std::vector<int64_t> updated;
+  for (int32_t table = 0; table < count; ++table) {
+    ASSERT_EQ(0, putChild(firstUid + table, table));
+    original.push_back(version_);
+    addTable(firstUid + table);
+  }
+  const int64_t oldHistory = ++version_;
+  for (int32_t table = 0; table < count; ++table) {
+    ASSERT_EQ(0, putChild(firstUid + table, table + 1000));
+    updated.push_back(version_);
+  }
+  const int64_t newHistory = ++version_;
+  for (int32_t table = 0; table < count; ++table) ASSERT_EQ(0, putChild(firstUid + table, -1));
+  for (int32_t failure = 0; failure < 3; ++failure) {
+    versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+    versionReadFailureAt = failure == 0 ? 140 : -1;
+    versionMoveFailureAt = failure == 1 ? 140 : -1;
+    versionSeekFailureAt = failure == 2 ? 2 : -1;
+    int64_t resolved = -1;
+    EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY,
+              vnodeGetStateHistoryTagVersion(&vnode_, &reader_, oldHistory, firstUid, &resolved));
+    EXPECT_EQ(nullptr, reader_.pStateHistoryTagVersions);
+    versionReadFailureAt = versionMoveFailureAt = versionSeekFailureAt = -1;
+    ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, oldHistory, firstUid, &resolved));
+    EXPECT_EQ(original[0], resolved);
+    taosHashCleanup(reader_.pStateHistoryTagVersions);
+    reader_.pStateHistoryTagVersions = nullptr;
+  }
+  int64_t resolved = -1;
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, oldHistory, firstUid, &resolved));
+  SHashObj* originalCache = reader_.pStateHistoryTagVersions;
+  failCursorSeek = true;
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY,
+            vnodeGetStateHistoryTagVersion(&vnode_, &reader_, newHistory, firstUid, &resolved));
+  EXPECT_EQ(originalCache, reader_.pStateHistoryTagVersions);
+  EXPECT_EQ(oldHistory, reader_.stateHistoryTagVersion);
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, oldHistory, firstUid, &resolved));
+  EXPECT_EQ(original[0], resolved);
+  for (int32_t table = 0; table < count; ++table) {
+    ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, newHistory, firstUid + table, &resolved));
+    EXPECT_EQ(updated[table], resolved);
+  }
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, oldHistory, firstUid, &resolved));
+  EXPECT_EQ(original[0], resolved);
+}
+
+TEST_F(StateHistoryTagReaderTest, UnrelatedMissingTablesAndMembershipChangesStayIsolated) {
+  constexpr tb_uid_t validUid = 800001;
+  constexpr tb_uid_t droppedUid = 800002;
+  constexpr tb_uid_t absentUid = 800003;
+  constexpr tb_uid_t futureUid = 800004;
+  constexpr tb_uid_t addedUid = 800005;
+  ASSERT_EQ(0, putChild(validUid, 1));
+  const int64_t validVersion = version_;
+  ASSERT_EQ(0, putChild(droppedUid, 2));
+  ASSERT_EQ(0, putChild(addedUid, 3));
+  const int64_t addedVersion = version_;
+  const int64_t historyVersion = ++version_;
+  ASSERT_EQ(0, putChild(futureUid, 4));
+  ASSERT_EQ(0, dropChild(droppedUid));
+  ASSERT_EQ(0, putChild(validUid, 10));
+  ASSERT_EQ(0, putChild(addedUid, 30));
+  for (tb_uid_t uid : {validUid, droppedUid, absentUid, futureUid}) addTable(uid);
+  int64_t resolved = -1;
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, validUid, &resolved));
+  EXPECT_EQ(validVersion, resolved);
+  for (tb_uid_t uid : {droppedUid, absentUid, futureUid}) {
+    EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST,
+              vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, uid, &resolved));
+  }
+  addTable(addedUid);
+  ASSERT_EQ(0, qStreamRemoveTableList(&reader_.tableList, absentUid));
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, addedUid, &resolved));
+  EXPECT_EQ(addedVersion, resolved);
+  const int64_t* absentVersion = static_cast<const int64_t*>(
+      taosHashGet(reader_.pStateHistoryTagVersions, &absentUid, sizeof(absentUid)));
+  ASSERT_NE(nullptr, absentVersion);
+  EXPECT_LT(*absentVersion, 0);
+  ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, validUid, &resolved));
+  EXPECT_EQ(validVersion, resolved);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            vnodeGetStateHistoryTagVersion(&vnode_, &reader_, -1, validUid, &resolved));
+}
+
+TEST_F(StateHistoryTagReaderTest, RemovedHistoryMembersShareFirstRequestScan) {
+  constexpr tb_uid_t firstUid = 800001;
+  constexpr int32_t count = 257;
+  std::vector<int64_t> expected;
+  for (int32_t table = 0; table < count; ++table) {
+    ASSERT_EQ(0, putChild(firstUid + table, table));
+    expected.push_back(version_);
+    addTable(firstUid + table);
+  }
+  reader_.tableList.version = 1;
+  const int64_t historyVersion = ++version_;
+  for (int32_t table = 0; table < count; ++table) {
+    ASSERT_EQ(0, putChild(firstUid + table, -1));
+    ASSERT_EQ(0, qStreamRemoveTableListAtVersion(&reader_.tableList, firstUid + table, version_));
+    if (table % 2 == 0) {
+      addTable(firstUid + table);
+      auto* added = static_cast<SStreamTableKeyInfo*>(
+          taosArrayGetP(reader_.tableList.pTableList, taosArrayGetSize(reader_.tableList.pTableList) - 1));
+      added->addedVersion = version_;
+    }
+  }
+  versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+  for (int32_t table = 0; table < count; ++table) {
+    STableKeyInfo* members = nullptr;
+    int32_t size = 0;
+    ASSERT_EQ(0, qStreamGetHistoryTableList(&reader_, firstUid + table, historyVersion, &members, &size));
+    ASSERT_EQ(1, size);
+    ASSERT_EQ(firstUid + table, members[0].uid);
+    taosMemoryFree(members);
+    int64_t resolved = -1;
+    ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, firstUid + table, &resolved));
+    EXPECT_EQ(expected[table], resolved);
+  }
+  EXPECT_EQ(count, taosHashGetSize(reader_.pStateHistoryTagVersions));
+  EXPECT_LE(versionCursorReads, count + count / 127 + 3);
+  EXPECT_LE(versionCursorSeeks, count / 127 + 2);
+}
+
+TEST_F(StateHistoryTagReaderTest, ConcurrentFirstRequestsPublishOneCache) {
+  constexpr tb_uid_t firstUid = 800001;
+  constexpr int32_t count = 257;
+  std::vector<int64_t> expected;
+  for (int32_t table = 0; table < count; ++table) {
+    ASSERT_EQ(0, putChild(firstUid + table, table));
+    expected.push_back(version_);
+    addTable(firstUid + table);
+  }
+  const int64_t historyVersion = ++version_;
+  for (int32_t table = 0; table < count; ++table) ASSERT_EQ(0, putChild(firstUid + table, -1));
+  versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+  auto readTables = [&](bool reverse) {
+    for (int32_t step = 0; step < count; ++step) {
+      int32_t table = reverse ? count - step - 1 : step;
+      int64_t resolved = -1;
+      EXPECT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, firstUid + table, &resolved));
+      EXPECT_EQ(expected[table], resolved);
+    }
+  };
+  auto reverse = std::async(std::launch::async, readTables, true);
+  readTables(false);
+  reverse.get();
+  EXPECT_LE(versionCursorReads, count + count / 127 + 3);
+  EXPECT_LE(versionCursorSeeks, count / 127 + 2);
+}
+
+TEST_F(StateHistoryTagReaderTest, CachedVersionsKeepPendingTransactionVisibility) {
+  constexpr tb_uid_t alteredUid = 800001;
+  constexpr tb_uid_t createdUid = 800002;
+  ASSERT_EQ(0, putChild(alteredUid, 1));
+  const int64_t originalVersion = version_;
+  ASSERT_EQ(0, vnodeTxnEnsureEntry(&vnode_, kTxnId, version_ + 1));
+  ASSERT_EQ(0, putChild(alteredUid, 2));
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, alteredUid, kTxnId, META_TXN_PRE_ALTER, originalVersion));
+  ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, alteredUid, kTxnId, META_TXN_PRE_ALTER, originalVersion));
+  ASSERT_EQ(0, vnodeTxnTrackTable(&vnode_, kTxnId, alteredUid));
+  ASSERT_EQ(0, putPendingChild(createdUid, 3));
+  const int64_t historyVersion = ++version_;
+  addTable(alteredUid);
+  addTable(createdUid);
+  for (tb_uid_t uid : {alteredUid, createdUid}) {
+    for (int64_t txnId : {int64_t{0}, kTxnId, int64_t{99}}) {
+      int64_t resolved = -1;
+      ASSERT_EQ(0, vnodeGetStateHistoryTagVersion(&vnode_, &reader_, historyVersion, uid, &resolved));
+      SMetaReader metaReader = {};
+      metaReaderDoInit(&metaReader, vnode_.pMeta, META_READER_LOCK, txnId);
+      std::unique_ptr<SMetaReader, decltype(&metaReaderClear)> cleanup(&metaReader, metaReaderClear);
+      int32_t code = metaReaderGetTableEntryByVersionUid(&metaReader, resolved, uid);
+      if (uid == createdUid && txnId != kTxnId) {
+        EXPECT_EQ(TSDB_CODE_PAR_TABLE_NOT_EXIST, code);
+      } else {
+        ASSERT_EQ(0, code);
+        expectIntTagValue(metaReader.me.ctbEntry.pTags, uid == createdUid ? 3 : (txnId == kTxnId ? 2 : 1));
+      }
+    }
+  }
+}
+
+TEST_F(MetaTagFilterCacheTest, HistoryVersionsMixExactLatestAndSharedVersionBoundaries) {
+  constexpr tb_uid_t firstUid = 800001;
+  for (int32_t count : {127, 128, 129, 257}) {
+    SCOPED_TRACE(count);
+    std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> versions(
+        taosHashInit(count, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK), taosHashCleanup);
+    ASSERT_NE(nullptr, versions);
+    const int64_t batchVersion = version_ + 1;
+    for (int32_t table = 0; table < count; ++table) {
+      version_ = batchVersion - 1;
+      tb_uid_t uid = firstUid + table;
+      ASSERT_EQ(0, putChild(uid, table));
+      int64_t unresolved = -1;
+      ASSERT_EQ(0, taosHashPut(versions.get(), &uid, sizeof(uid), &unresolved, sizeof(unresolved)));
+    }
+    const int64_t historyVersion = ++version_;
+    version_ = historyVersion - 1;
+    ASSERT_EQ(0, putChild(firstUid, 999));
+    for (int32_t table = 0; table < count - 1; ++table) {
+      ASSERT_EQ(0, putChild(firstUid + table, -100));
+    }
+    versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+    ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+    EXPECT_LE(versionCursorReads, count + count / 127 + 4);
+    for (int32_t table = 0; table < count; ++table) {
+      tb_uid_t uid = firstUid + table;
+      const auto* resolved = static_cast<int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid)));
+      ASSERT_NE(nullptr, resolved);
+      EXPECT_EQ(table == 0 ? historyVersion : batchVersion, *resolved);
+      SMetaReader reader = {};
+      metaReaderDoInit(&reader, vnode_.pMeta, META_READER_LOCK, 0);
+      std::unique_ptr<SMetaReader, decltype(&metaReaderClear)> cleanup(&reader, metaReaderClear);
+      ASSERT_EQ(0, metaReaderGetTableEntryByVersionUid(&reader, *resolved, uid));
+      expectIntTagValue(reader.me.ctbEntry.pTags, table == 0 ? 999 : table);
+    }
+  }
+}
+
+TEST_F(MetaTagFilterCacheTest, HistoryVersionsHandleEmptyMissingAndDroppedTables) {
+  std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> versions(
+      taosHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK), taosHashCleanup);
+  ASSERT_NE(nullptr, versions);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, metaGetTableVersions(vnode_.pMeta, version_, nullptr));
+  failCursorSeek = true;
+  EXPECT_EQ(0, metaGetTableVersions(vnode_.pMeta, version_, versions.get()));
+  EXPECT_TRUE(failCursorSeek);
+  failCursorSeek = false;
+  constexpr tb_uid_t uid = 800001;
+  int64_t unresolved = -1;
+  ASSERT_EQ(0, taosHashPut(versions.get(), &uid, sizeof(uid), &unresolved, sizeof(unresolved)));
+  EXPECT_EQ(TSDB_CODE_PAR_TABLE_NOT_EXIST, metaGetTableVersions(vnode_.pMeta, version_, versions.get()));
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t historyVersion = version_;
+  ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+  EXPECT_EQ(historyVersion, *static_cast<int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid))));
+  ASSERT_EQ(0, dropChild(uid));
+  EXPECT_EQ(TSDB_CODE_PAR_TABLE_NOT_EXIST, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+  ASSERT_EQ(0, taosThreadRwlockTryWrlock(&vnode_.pMeta->lock));
+  EXPECT_EQ(0, taosThreadRwlockUnlock(&vnode_.pMeta->lock));
+}
+
+TEST_F(MetaTagFilterCacheTest, HistoryVersionsResolvedEntryKeepsTransactionVisibility) {
+  constexpr tb_uid_t uid = 800001;
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t originalVersion = version_;
+  ASSERT_EQ(0, vnodeTxnEnsureEntry(&vnode_, kTxnId, version_ + 1));
+  ASSERT_EQ(0, putChild(uid, 2));
+  const int64_t dirtyVersion = version_;
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, originalVersion));
+  ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, originalVersion));
+  ASSERT_EQ(0, vnodeTxnTrackTable(&vnode_, kTxnId, uid));
+  std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> versions(
+      taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK), taosHashCleanup);
+  ASSERT_NE(nullptr, versions);
+  int64_t unresolved = -1;
+  ASSERT_EQ(0, taosHashPut(versions.get(), &uid, sizeof(uid), &unresolved, sizeof(unresolved)));
+  for (int64_t requested : {originalVersion, dirtyVersion, dirtyVersion + 1}) {
+    ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, requested, versions.get()));
+    const int64_t resolved = *static_cast<int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid)));
+    EXPECT_EQ((std::min)(requested, dirtyVersion), resolved);
+    for (int64_t txnId : {int64_t{0}, kTxnId, int64_t{99}}) {
+      SMetaReader reader = {};
+      metaReaderDoInit(&reader, vnode_.pMeta, META_READER_LOCK, txnId);
+      std::unique_ptr<SMetaReader, decltype(&metaReaderClear)> cleanup(&reader, metaReaderClear);
+      ASSERT_EQ(0, metaReaderGetTableEntryByVersionUid(&reader, resolved, uid));
+      expectIntTagValue(reader.me.ctbEntry.pTags, requested >= dirtyVersion && txnId == kTxnId ? 2 : 1);
+    }
+  }
+}
+
+TEST_F(MetaTagFilterCacheTest, HistoryVersionsResumeAfterBoundaryEntryRemoval) {
+  constexpr tb_uid_t firstUid = 800001;
+  constexpr int32_t count = 257;
+  std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> versions(
+      taosHashInit(count, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK), taosHashCleanup);
+  ASSERT_NE(nullptr, versions);
+  const int64_t batchVersion = version_ + 1;
+  for (int32_t table = 0; table < count; ++table) {
+    version_ = batchVersion - 1;
+    tb_uid_t uid = firstUid + table;
+    ASSERT_EQ(0, putChild(uid, table));
+    int64_t unresolved = -1;
+    ASSERT_EQ(0, taosHashPut(versions.get(), &uid, sizeof(uid), &unresolved, sizeof(unresolved)));
+  }
+  const int64_t historyVersion = ++version_;
+  for (int32_t table = 0; table < count; ++table) ASSERT_EQ(0, putChild(firstUid + table, -1));
+  bool removed = false;
+  STbDbKey boundary = {};
+  boundary.version = batchVersion;
+  boundary.uid = firstUid + count - 127;
+  versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+  std::function<void()> removeBetweenSlices;
+  removeBetweenSlices = [&] {
+    if (versionCursorSeeks == 0) {
+      onMetaUnlock = removeBetweenSlices;
+      return;
+    }
+    removed = true;
+    EXPECT_EQ(128, versionCursorReads);
+    metaWLock(vnode_.pMeta);
+    int32_t code = tdbTbDelete(vnode_.pMeta->pTbDb, &boundary, sizeof(boundary), vnode_.pMeta->txn);
+    metaULock(vnode_.pMeta);
+    ASSERT_EQ(0, code);
+  };
+  onMetaUnlock = removeBetweenSlices;
+  *seamSlot(gTdSeam_metaULock, "gTdSeam_metaULock") = reinterpret_cast<void*>(&unlockMetaThenMutate);
+  ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+  EXPECT_TRUE(removed);
+  EXPECT_LE(versionCursorReads, count + count / 127 + 4);
+  for (int32_t table = 0; table < count; ++table) {
+    tb_uid_t uid = firstUid + table;
+    EXPECT_EQ(batchVersion, *static_cast<int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid))));
+  }
+}
+
+TEST_F(MetaTagFilterCacheTest, HistoryVersionsBoundScanWithInterleavedUnrelatedVersions) {
+  constexpr tb_uid_t firstUid = 800001;
+  constexpr int32_t count = 129;
+  for (int32_t noise : {1, 4, 16}) {
+    SCOPED_TRACE(noise);
+    std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> versions(
+        taosHashInit(count, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK), taosHashCleanup);
+    ASSERT_NE(nullptr, versions);
+    std::vector<int64_t> expected;
+    for (int32_t table = 0; table < count; ++table) {
+      tb_uid_t uid = firstUid + table;
+      ASSERT_EQ(0, putChild(uid, -1));
+      ASSERT_EQ(0, putChild(uid, table));
+      expected.push_back(version_);
+      for (int32_t update = 0; update < noise; ++update) {
+        ASSERT_EQ(0, putChild(firstUid + count + table, update));
+      }
+      int64_t unresolved = -1;
+      ASSERT_EQ(0, taosHashPut(versions.get(), &uid, sizeof(uid), &unresolved, sizeof(unresolved)));
+    }
+    const int64_t historyVersion = ++version_;
+    for (int32_t table = 0; table < count; ++table) ASSERT_EQ(0, putChild(firstUid + table, -2));
+    versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+    const int64_t started = taosGetTimestampUs();
+    ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+    const int32_t records = count * (noise + 2);
+    EXPECT_LE(versionCursorReads, records + records / 127 + 3);
+    EXPECT_GE(versionCursorReads, count * (noise + 1));
+    printf("history tags: tables=%d noise=%d reads=%d moves=%d seeks=%d elapsed_us=%" PRId64 "\n",
+           count, noise, versionCursorReads, versionCursorMoves, versionCursorSeeks, taosGetTimestampUs() - started);
+    for (int32_t table = 0; table < count; ++table) {
+      tb_uid_t uid = firstUid + table;
+      EXPECT_EQ(expected[table], *static_cast<int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid))));
+    }
+  }
+}
+
+TEST_F(MetaTagFilterCacheTest, HistoryVersionsReleaseLockForUpdatesAndRetryPartialFailures) {
+  constexpr tb_uid_t firstUid = 800001;
+  constexpr int32_t count = 257;
+  std::unique_ptr<SHashObj, decltype(&taosHashCleanup)> versions(
+      taosHashInit(count, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK), taosHashCleanup);
+  ASSERT_NE(nullptr, versions);
+  std::vector<int64_t> expected;
+  for (int32_t table = 0; table < count; ++table) {
+    tb_uid_t uid = firstUid + table;
+    ASSERT_EQ(0, putChild(uid, table));
+    expected.push_back(version_);
+    int64_t unresolved = -1;
+    ASSERT_EQ(0, taosHashPut(versions.get(), &uid, sizeof(uid), &unresolved, sizeof(unresolved)));
+  }
+  const int64_t historyVersion = ++version_;
+  for (int32_t table = 0; table < count; ++table) ASSERT_EQ(0, putChild(firstUid + table, -1));
+  for (int32_t failure : {0, 1, 2}) {
+    SCOPED_TRACE(failure);
+    versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+    versionReadFailureAt = failure == 0 ? 140 : -1;
+    versionMoveFailureAt = failure == 1 ? 140 : -1;
+    versionSeekFailureAt = failure == 2 ? 2 : -1;
+    EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+    versionReadFailureAt = versionMoveFailureAt = versionSeekFailureAt = -1;
+    EXPECT_EQ(0, taosThreadRwlockTryWrlock(&vnode_.pMeta->lock));
+    EXPECT_EQ(0, taosThreadRwlockUnlock(&vnode_.pMeta->lock));
+    ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+    for (int32_t table = 0; table < count; ++table) {
+      tb_uid_t uid = firstUid + table;
+      EXPECT_EQ(expected[table], *static_cast<int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid))));
+    }
+  }
+  bool updated = false;
+  versionCursorSeeks = versionCursorReads = versionCursorMoves = 0;
+  std::function<void()> updateBetweenSlices;
+  updateBetweenSlices = [&] {
+    if (versionCursorSeeks == 0) {
+      onMetaUnlock = updateBetweenSlices;
+      return;
+    }
+    updated = true;
+    ASSERT_EQ(0, putChild(firstUid, 12345));
+  };
+  onMetaUnlock = updateBetweenSlices;
+  *seamSlot(gTdSeam_metaULock, "gTdSeam_metaULock") = reinterpret_cast<void*>(&unlockMetaThenMutate);
+  ASSERT_EQ(0, metaGetTableVersions(vnode_.pMeta, historyVersion, versions.get()));
+  EXPECT_TRUE(updated);
+  for (int32_t table = 0; table < count; ++table) {
+    tb_uid_t uid = firstUid + table;
+    EXPECT_EQ(expected[table], *static_cast<int64_t*>(taosHashGet(versions.get(), &uid, sizeof(uid))));
+  }
 }
 
 TEST_F(MetaTagFilterCacheTest, VersionedReaderExactHitKeepsPendingCreateVisibility) {
@@ -1347,6 +2680,68 @@ TEST_F(MetaTagFilterCacheTest, InlineRollbackDropsStableTagCacheOfUndoneTagChang
   EXPECT_FALSE(dropped.acquired);
   expectHit(1, {uid}, true);
   expectHit(2, {});
+}
+
+TEST_F(MetaTagFilterCacheTest, StrictHistoryTagReadSurvivesInlineRollbackAndRejectsDeletedMember) {
+  constexpr uint64_t uid = 800001;
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t original = version_;
+  ASSERT_EQ(0, vnodeTxnEnsureEntry(&vnode_, kTxnId, version_ + 1));
+  ASSERT_EQ(0, putChild(uid, 2));
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, putChild(uid, 3));
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, vnodeTxnTrackTable(&vnode_, kTxnId, uid));
+  ASSERT_EQ(0, rollbackTxn(&vnode_, &version_));
+  const int64_t horizon = ++version_;
+  ASSERT_EQ(0, putChild(uid, 4));
+  {
+    SMetaReader reader = {};
+    metaReaderDoInit(&reader, vnode_.pMeta, META_READER_LOCK, 0);
+    std::unique_ptr<SMetaReader, decltype(&metaReaderClear)> cleanup(&reader, metaReaderClear);
+    ASSERT_EQ(0, vnodeTestReadHistoryTagEntry(&reader, horizon, uid));
+    EXPECT_EQ(original, reader.me.version);
+    expectIntTagValue(reader.me.ctbEntry.pTags, 1);
+  }
+  ASSERT_EQ(0, dropChild(uid));
+  SMetaReader reader = {};
+  metaReaderDoInit(&reader, vnode_.pMeta, META_READER_LOCK, 0);
+  std::unique_ptr<SMetaReader, decltype(&metaReaderClear)> cleanup(&reader, metaReaderClear);
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, vnodeTestReadHistoryTagEntry(&reader, horizon, uid));
+}
+
+TEST_F(MetaTagFilterCacheTest, CommitVacuumKeepsBaselineTagVisibility) {
+  constexpr uint64_t uid = 800001;
+  ASSERT_EQ(0, putChild(uid, 1));
+  const int64_t original = version_;
+  ASSERT_EQ(0, vnodeTxnEnsureEntry(&vnode_, kTxnId, version_ + 1));
+  ASSERT_EQ(0, putChild(uid, 2));
+  const int64_t intermediate = version_;
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  const int64_t horizon = ++version_;
+  ASSERT_EQ(0, putChild(uid, 3));
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, vnodeTxnTrackTable(&vnode_, kTxnId, uid));
+  for (uint64_t child = uid + 1; child <= uid + 128; ++child) ASSERT_EQ(0, putPendingChild(child, 0));
+  vnode_.vacuumRunning = 1;
+  ASSERT_EQ(0, commitPendingChildren());
+  for (bool vacuumed : {false, true}) {
+    if (vacuumed) ASSERT_EQ(129, vnodeTxnVacuumBatch(&vnode_, 256));
+    SMetaReader reader = {};
+    metaReaderDoInit(&reader, vnode_.pMeta, META_READER_LOCK, 0);
+    std::unique_ptr<SMetaReader, decltype(&metaReaderClear)> cleanup(&reader, metaReaderClear);
+    ASSERT_EQ(0, metaReaderGetTableEntryByVersionUid(&reader, horizon, uid));
+    const int64_t baselineVersion = reader.me.version;
+    const int32_t expectedTag = vacuumed ? 1 : 2;
+    EXPECT_EQ(vacuumed ? original : intermediate, baselineVersion);
+    expectIntTagValue(reader.me.ctbEntry.pTags, expectedTag);
+    ASSERT_EQ(0, vnodeTestReadHistoryTagEntry(&reader, horizon, uid));
+    EXPECT_EQ(baselineVersion, reader.me.version);
+    expectIntTagValue(reader.me.ctbEntry.pTags, expectedTag);
+  }
+  vnode_.vacuumRunning = 0;
 }
 
 TEST_F(MetaTagFilterCacheTest, LazyFinalizeDropsEveryStableTagCacheAtOnce) {

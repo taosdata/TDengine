@@ -1954,7 +1954,7 @@ static int32_t mndRetrieveStream(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
       }
     }
 
-    code = mstSetStreamAttrResBlock(pMnode, pStream, pBlock, numOfRows, pShow->txnId);
+    code = mstSetStreamAttrResBlockEx(pMnode, pStream, pBlock, numOfRows, pShow->txnId, pShow);
     if (code == 0) {
       numOfRows++;
     }
@@ -1989,7 +1989,7 @@ static int32_t mndRetrieveStreamTask(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
       break;
     }
 
-    code = mstSetStreamTasksResBlock(pStream, pBlock, &numOfRows, rowsCapacity);
+    code = mstSetStreamTasksResBlockEx(pStream, pBlock, &numOfRows, rowsCapacity, pShow);
     sdbRelease(pSdb, pStream);
     if (code != TSDB_CODE_SUCCESS) return code;
   }
@@ -2016,7 +2016,7 @@ static int32_t mndRetrieveStreamRecalculates(SRpcMsg *pReq, SShowObj *pShow, SSD
       break;
     }
 
-    code = mstSetStreamRecalculatesResBlock(pStream, pBlock, &numOfRows, rowsCapacity);
+    code = mstSetStreamRecalculatesResBlock(pStream, pBlock, &numOfRows, rowsCapacity, pShow);
 
     sdbRelease(pSdb, pStream);
   }

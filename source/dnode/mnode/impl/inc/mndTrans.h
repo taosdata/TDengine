@@ -76,6 +76,9 @@ void    mndCleanupTrans(SMnode *pMnode);
 STrans *mndAcquireTrans(SMnode *pMnode, int32_t transId);
 void    mndReleaseTrans(SMnode *pMnode, STrans *pTrans);
 
+// NOTE: mndTransCreate (and the following prepare/execute calls) MUST be called on the mnode write thread only.
+// From any other thread, post a message to the mnode write queue and create the trans in its handler.
+// See the comment at the definition in mndTrans.c for details.
 STrans *mndTransCreate(SMnode *pMnode, ETrnPolicy policy, ETrnConflct conflict, const SRpcMsg *pReq,
                        const char *opername);
 void    mndTransDrop(STrans *pTrans);

@@ -23,18 +23,18 @@ class TestEventHistoryNotify:
     @pytest.mark.parametrize(
         "virtual,closed,true_for,notify_history,calculate,expected",
         [
-            (False, False, "", True, False, ["WINDOW_OPEN"]),
-            (True, False, "", True, False, ["WINDOW_OPEN"]),
+            (False, False, "", True, False, ["WINDOW_OPEN", "WINDOW_CLOSE"]),
+            (True, False, "", True, False, ["WINDOW_OPEN", "WINDOW_CLOSE"]),
             (False, True, "", True, False, ["WINDOW_OPEN", "WINDOW_CLOSE"]),
             (True, True, "", True, False, ["WINDOW_OPEN", "WINDOW_CLOSE"]),
-            (False, False, "true_for(10s)", True, False, ["WINDOW_OPEN"]),
-            (True, False, "true_for(10s)", True, False, ["WINDOW_OPEN"]),
+            (False, False, "true_for(10s)", True, False, ["WINDOW_OPEN", "WINDOW_CLOSE"]),
+            (True, False, "true_for(10s)", True, False, ["WINDOW_OPEN", "WINDOW_CLOSE"]),
             (False, True, "true_for(10s)", True, False, ["WINDOW_OPEN", "WINDOW_CLOSE"]),
             (True, True, "true_for(10s)", True, False, ["WINDOW_OPEN", "WINDOW_CLOSE"]),
             (True, False, "true_for(30m)", True, False, []),
             (True, True, "true_for(31m)", True, False, []),
             (True, False, "true_for(10s)", False, False, []),
-            (True, False, "true_for(10s)", True, True, ["WINDOW_OPEN"]),
+            (True, False, "true_for(10s)", True, True, ["WINDOW_OPEN", "WINDOW_CLOSE"]),
         ],
     )
     def test_history_open_does_not_wait_for_close(
@@ -126,14 +126,13 @@ class TestEventHistoryNotify:
                         break
                     time.sleep(0.2)
                 tdSql.checkData(0, 0, 100)
-            events = self._wait_events(path, expected)
+            events = self._wait_events(path, expected, open_calc=calculate)
             tdLog.info(f"virtual={virtual}, closed={closed}, true_for={true_for}: {[e.raw for e in events]}")
             assert [e.eventType for e in events] == expected
             assert all(e.windowStart == 1789196760000 for e in events)
             if expected:
                 assert events[0].raw["triggerCondition"]["fieldValues"]["熔体温度"] == values[0]
-            if closed and expected:
-                assert events[1].windowEnd == 1789198560000
+                assert events[1].windowEnd == (1789198560000 if closed else 1789198500000)
                 assert events[0].triggerId == events[1].triggerId
             if calculate:
                 tdSql.query("select cast(ts as bigint), cnt from history_notify_vt.result")
@@ -147,15 +146,15 @@ class TestEventHistoryNotify:
                 )
                 # Recalculation reopens the historical window. Its notifications can
                 # interleave with the realtime window, but each window closes after OPEN.
-                history, reopened, full_close, live_open, live_close = self._wait_events(
-                    path, ["WINDOW_OPEN", "WINDOW_OPEN", "WINDOW_CLOSE", "WINDOW_OPEN", "WINDOW_CLOSE"],
+                history, tail_close, reopened, full_close, live_open, live_close = self._wait_events(
+                    path, ["WINDOW_OPEN", "WINDOW_CLOSE"] * 3,
                     by_window=True,
                 )
                 assert history.windowStart == reopened.windowStart == full_close.windowStart == 1789196760000
                 assert live_open.windowStart == live_close.windowStart == 1789198560000
                 assert full_close.windowEnd == live_close.windowEnd == 1789198620000
                 assert history.triggerId and live_open.triggerId
-                assert history.triggerId == reopened.triggerId == full_close.triggerId
+                assert history.triggerId == tail_close.triggerId == reopened.triggerId == full_close.triggerId
                 assert live_open.triggerId == live_close.triggerId != history.triggerId
         finally:
             tdStream.dropAllStreamsAndDbs()
@@ -269,12 +268,15 @@ class TestEventHistoryNotify:
             "select cast(ts as bigint), cnt from result", [[base + 60000, 24]], retry=30,
         )
 
-    def _wait_events(self, path, expected, *, by_window=False):
+    def _wait_events(self, path, expected, *, by_window=False, open_calc=False):
         deadline = time.monotonic() + 60
         stable_since = None
         events = []
         while time.monotonic() < deadline:
             events = list(NotifyLog(path).events()) if os.path.exists(path) else []
+            if open_calc:
+                # The runner sends the calculated OPEN independently of the trigger's EOF CLOSE.
+                events.sort(key=lambda event: event.eventType != "WINDOW_OPEN")
             if by_window:
                 events.sort(key=lambda event: event.windowStart)
             observed = [event.eventType for event in events]

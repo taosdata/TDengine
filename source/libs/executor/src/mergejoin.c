@@ -563,7 +563,12 @@ static bool mLeftJoinRetrieve(SOperatorInfo* pOperator, SMJoinOperatorInfo* pJoi
         MJ_ERR_RET(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
       }
 
-      if (MJOIN_BUILD_BLK_OOR(pCtx->ascTs, pProbeCol->pData, pJoin->probe->blkRowIdx, pBuildCol->pData, pJoin->build->blk->info.rows)) {
+      if (pCtx->jLimit >= 0 &&
+          colDataIsNull_s(pProbeCol, pJoin->probe->blkRowIdx)) {
+        break;
+      }
+      if (pJoin->probe->timePrecision == pJoin->build->timePrecision &&
+          MJOIN_BUILD_BLK_OOR(pCtx->ascTs, pProbeCol->pData, pJoin->probe->blkRowIdx, pBuildCol->pData, pJoin->build->blk->info.rows)) {
         pJoin->build->blkRowIdx = pJoin->build->blk->info.rows;
         buildGot = false;
         continue;
@@ -586,6 +591,21 @@ static FORCE_INLINE int32_t mLeftJoinHandleGrpRemains(SMJoinMergeCtx* pCtx) {
   }
   
   return mJoinNonEqCart((SMJoinCommonCtx*)pCtx, &pCtx->probeNEqGrp, true, false);
+}
+
+static int32_t mLeftJoinEmitNullTimeRows(SMJoinMergeCtx* pCtx,
+                                         SColumnInfoData* pCol) {
+  SMJoinTableCtx* pProbe = pCtx->pJoin->probe;
+  SMJoinGrpRows* pRows = &pCtx->probeNEqGrp;
+  pRows->blk = pProbe->blk;
+  pRows->beginIdx = pProbe->blkRowIdx;
+  pRows->readIdx = pRows->beginIdx;
+  do {
+    ++pProbe->blkRowIdx;
+  } while (!MJOIN_PROBE_TB_ROWS_DONE(pProbe) &&
+           colDataIsNull_s(pCol, pProbe->blkRowIdx));
+  pRows->endIdx = pProbe->blkRowIdx - 1;
+  return mJoinNonEqCart((SMJoinCommonCtx*)pCtx, pRows, true, false);
 }
 
 SSDataBlock* mLeftJoinDo(struct SOperatorInfo* pOperator) {
@@ -625,45 +645,44 @@ SSDataBlock* mLeftJoinDo(struct SOperatorInfo* pOperator) {
     }
 
     MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);
-    MJOIN_GET_TB_COL_TS(pProbeCol, probeTs, pJoin->probe);
-    
-    if (probeTs == pCtx->lastEqTs) {
-      MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, true));
-      if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
-        return pCtx->finBlk;
-      }
-
-      if (MJOIN_PROBE_TB_ROWS_DONE(pJoin->probe)) {
-        continue;
-      } else {
-        MJOIN_GET_TB_CUR_TS(pProbeCol, probeTs, pJoin->probe);
-      }
+    pProbeCol = taosArrayGet(pJoin->probe->blk->pDataBlock,
+                            pJoin->probe->primCtx.targetSlotId);
+    if (NULL == pProbeCol) {
+      code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      goto _return;
     }
 
-    while (!MJOIN_PROBE_TB_ROWS_DONE(pJoin->probe) && !MJOIN_BUILD_TB_ROWS_DONE(pJoin->build)) {
-      if (probeTs == buildTs) {
-        pCtx->lastEqTs = probeTs;
-        MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, false));
-        if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
-          return pCtx->finBlk;
-        }
-
-        MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);
-        MJOIN_GET_TB_COL_TS(pProbeCol, probeTs, pJoin->probe);
-      } else if (PROBE_TS_NMATCH(pCtx->ascTs, probeTs, buildTs)) {
-        MJ_ERR_JRET(mJoinProcessLowerGrp(pCtx, pJoin->probe, pProbeCol, &probeTs, &buildTs));
-        if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
-          return pCtx->finBlk;
-        }
+    while (!MJOIN_PROBE_TB_ROWS_DONE(pJoin->probe)) {
+      if (pCtx->jLimit >= 0 &&
+          colDataIsNull_s(pProbeCol, pJoin->probe->blkRowIdx)) {
+        MJ_ERR_JRET(mLeftJoinEmitNullTimeRows(pCtx, pProbeCol));
       } else {
-        while (++pJoin->build->blkRowIdx < pJoin->build->blk->info.rows) {
-          MJOIN_GET_TB_CUR_TS(pBuildCol, buildTs, pJoin->build);
-          if (PROBE_TS_NREACH(pCtx->ascTs, probeTs, buildTs)) {
-            continue;
-          }
-          
+        MJOIN_GET_TB_CUR_TS(pProbeCol, probeTs, pJoin->probe);
+        if (pCtx->lastEqTsValid && probeTs == pCtx->lastEqTs) {
+          MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, true));
+        } else if (MJOIN_BUILD_TB_ROWS_DONE(pJoin->build)) {
           break;
+        } else {
+          int32_t comparison = 0;
+          MJ_ERR_JRET(mJoinCompareTimeKeys(pJoin, probeTs, buildTs, &comparison));
+          if (comparison == 0) {
+            MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, false));
+            MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);
+          } else if (PROBE_TS_NMATCH(pCtx->ascTs, comparison, 0)) {
+            MJ_ERR_JRET(mJoinProcessLowerGrp(pCtx, pJoin->probe, pProbeCol,
+                                             &probeTs, &buildTs));
+          } else {
+            while (++pJoin->build->blkRowIdx < pJoin->build->blk->info.rows) {
+              MJOIN_GET_TB_CUR_TS(pBuildCol, buildTs, pJoin->build);
+              MJ_ERR_JRET(mJoinCompareTimeKeys(pJoin, probeTs, buildTs, &comparison));
+              if (!PROBE_TS_NREACH(pCtx->ascTs, comparison, 0)) break;
+            }
+          }
         }
+      }
+
+      if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
+        return pCtx->finBlk;
       }
     }
 
@@ -699,7 +718,7 @@ void mLeftJoinGroupReset(SMJoinOperatorInfo* pJoin) {
   pCtx->lastProbeGrp = false;
   pCtx->hashCan = false;
   pCtx->midRemains = false;
-  pCtx->lastEqTs = INT64_MIN;
+  pCtx->lastEqTsValid = false;
 
   mJoinResetGroupTableCtx(pJoin->probe);
   mJoinResetGroupTableCtx(pJoin->build);    
@@ -906,7 +925,7 @@ SSDataBlock* mInnerJoinDo(struct SOperatorInfo* pOperator) {
     MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);
     MJOIN_GET_TB_COL_TS(pProbeCol, probeTs, pJoin->probe);
     
-    if (probeTs == pCtx->lastEqTs) {
+    if (pCtx->lastEqTsValid && probeTs == pCtx->lastEqTs) {
       MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, true));
       if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
         return pCtx->finBlk;
@@ -924,7 +943,6 @@ SSDataBlock* mInnerJoinDo(struct SOperatorInfo* pOperator) {
 
     do {
       if (probeTs == buildTs) {
-        pCtx->lastEqTs = probeTs;
         MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, false));
         if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
           return pCtx->finBlk;
@@ -1269,7 +1287,7 @@ SSDataBlock* mFullJoinDo(struct SOperatorInfo* pOperator) {
     MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);
     MJOIN_GET_TB_COL_TS(pProbeCol, probeTs, pJoin->probe);
     
-    if (probeTs == pCtx->lastEqTs) {
+    if (pCtx->lastEqTsValid && probeTs == pCtx->lastEqTs) {
       MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, true));
       if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
         return pCtx->finBlk;
@@ -1291,7 +1309,6 @@ SSDataBlock* mFullJoinDo(struct SOperatorInfo* pOperator) {
 
     while (!FJOIN_PROBE_TB_ROWS_DONE(pJoin->probe) && !MJOIN_BUILD_TB_ROWS_DONE(pJoin->build)) {
       if (probeTs == buildTs) {
-        pCtx->lastEqTs = probeTs;
         MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, false));
         if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
           return pCtx->finBlk;
@@ -1636,7 +1653,7 @@ SSDataBlock* mSemiJoinDo(struct SOperatorInfo* pOperator) {
     MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);
     MJOIN_GET_TB_COL_TS(pProbeCol, probeTs, pJoin->probe);
     
-    if (probeTs == pCtx->lastEqTs) {
+    if (pCtx->lastEqTsValid && probeTs == pCtx->lastEqTs) {
       MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, true));
       if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
         return pCtx->finBlk;
@@ -1654,7 +1671,6 @@ SSDataBlock* mSemiJoinDo(struct SOperatorInfo* pOperator) {
 
     do {
       if (probeTs == buildTs) {
-        pCtx->lastEqTs = probeTs;
         MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, false));
         if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
           return pCtx->finBlk;
@@ -1928,7 +1944,7 @@ SSDataBlock* mAntiJoinDo(struct SOperatorInfo* pOperator) {
     MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);
     MJOIN_GET_TB_COL_TS(pProbeCol, probeTs, pJoin->probe);
     
-    if (probeTs == pCtx->lastEqTs) {
+    if (pCtx->lastEqTsValid && probeTs == pCtx->lastEqTs) {
       MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, true));
       if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
         return pCtx->finBlk;
@@ -1943,7 +1959,6 @@ SSDataBlock* mAntiJoinDo(struct SOperatorInfo* pOperator) {
 
     while (!MJOIN_PROBE_TB_ROWS_DONE(pJoin->probe) && !MJOIN_BUILD_TB_ROWS_DONE(pJoin->build)) {
       if (probeTs == buildTs) {
-        pCtx->lastEqTs = probeTs;
         MJ_ERR_JRET(mJoinProcessEqualGrp(pCtx, probeTs, false));
         if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
           return pCtx->finBlk;
@@ -2030,6 +2045,10 @@ int32_t mAsofBackwardAddRowsToCache(SMJoinWindowCtx* pCtx, SMJoinGrpRows* pGrp, 
 int32_t mAsofBackwardAddEqRowsToCache(struct SOperatorInfo* pOperator, SMJoinWindowCtx* pCtx, SMJoinTableCtx* pTable, int64_t timestamp) {
   int64_t eqRowsNum = 0;
   SMJoinGrpRows grp;
+  if (pCtx->pJoin->probe->timePrecision != pTable->timePrecision) {
+    MJ_ERR_RET(convertTimePrecisionChecked(timestamp, pCtx->pJoin->probe->timePrecision,
+                                            pTable->timePrecision, &timestamp));
+  }
 
   do {
       grp.blk = pTable->blk;
@@ -2212,7 +2231,9 @@ int32_t mAsofBackwardHandleClosedGrp(SMJoinWindowCtx* pCtx, SMJoinOperatorInfo* 
   
   while (++pJoin->probe->blkRowIdx < pJoin->probe->blk->info.rows) {
     MJOIN_GET_TB_CUR_TS(pCol, *probeTs, pJoin->probe);
-    if (PROBE_TS_NMATCH(pCtx->ascTs, *probeTs, *buildTs)) {
+    int32_t comparison = 0;
+    MJ_ERR_RET(mJoinCompareTimeKeys(pJoin, *probeTs, *buildTs, &comparison));
+    if (PROBE_TS_NMATCH(pCtx->ascTs, comparison, 0)) {
       pCtx->probeGrp.endIdx = pJoin->probe->blkRowIdx;
       continue;
     }
@@ -2232,7 +2253,9 @@ int32_t mAsofBackwardHandleUnclosedGrp(SMJoinWindowCtx* pCtx, SMJoinOperatorInfo
   
   while (++pJoin->build->blkRowIdx < pJoin->build->blk->info.rows) {
     MJOIN_GET_TB_CUR_TS(pCol, *buildTs, pJoin->build);
-    if (PROBE_TS_NREACH(pCtx->ascTs, *probeTs, *buildTs)) {
+    int32_t comparison = 0;
+    MJ_ERR_RET(mJoinCompareTimeKeys(pJoin, *probeTs, *buildTs, &comparison));
+    if (PROBE_TS_NREACH(pCtx->ascTs, comparison, 0)) {
       pCtx->buildGrp.endIdx = pJoin->build->blkRowIdx;
       continue;
     }
@@ -2325,7 +2348,7 @@ SSDataBlock* mAsofBackwardJoinDo(struct SOperatorInfo* pOperator) {
     MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);
     MJOIN_GET_TB_COL_TS(pProbeCol, probeTs, pJoin->probe);
     
-    if (probeTs == pCtx->lastTs) {
+    if (pCtx->lastAsofEqTsValid && probeTs == pCtx->lastTs) {
       MJ_ERR_JRET(mAsofBackwardProcessEqualGrp(pCtx, probeTs, true));
       if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
         return pCtx->finBlk;
@@ -2345,8 +2368,11 @@ SSDataBlock* mAsofBackwardJoinDo(struct SOperatorInfo* pOperator) {
     }
 
     while (!MJOIN_PROBE_TB_ROWS_DONE(pJoin->probe) && !MJOIN_BUILD_TB_ROWS_DONE(pJoin->build)) {
-      if (probeTs == buildTs) {
+      int32_t comparison = 0;
+      MJ_ERR_JRET(mJoinCompareTimeKeys(pJoin, probeTs, buildTs, &comparison));
+      if (comparison == 0) {
         pCtx->lastTs = probeTs;
+        pCtx->lastAsofEqTsValid = true;
         MJ_ERR_JRET(mAsofBackwardProcessEqualGrp(pCtx, probeTs, false));
         if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
           return pCtx->finBlk;
@@ -2357,7 +2383,7 @@ SSDataBlock* mAsofBackwardJoinDo(struct SOperatorInfo* pOperator) {
         continue;
       }
 
-      if (PROBE_TS_NMATCH(pCtx->ascTs, probeTs, buildTs)) {
+      if (PROBE_TS_NMATCH(pCtx->ascTs, comparison, 0)) {
         MJ_ERR_JRET(mAsofBackwardHandleClosedGrp(pCtx, pJoin, pProbeCol, &probeTs, &buildTs));
       } else {
         MJ_ERR_JRET(mAsofBackwardHandleUnclosedGrp(pCtx, pJoin, pBuildCol, &probeTs, &buildTs));
@@ -2567,6 +2593,10 @@ int32_t mAsofForwardSkipAllEqRows(SMJoinWindowCtx* pCtx, int64_t timestamp) {
   SMJoinWinCache* cache = &pCtx->cache;
   SMJoinTableCtx* pTable = pCtx->pJoin->build;
   bool wholeBlk = false;
+  if (pCtx->pJoin->probe->timePrecision != pTable->timePrecision) {
+    MJ_ERR_RET(convertTimePrecisionChecked(timestamp, pCtx->pJoin->probe->timePrecision,
+                                            pTable->timePrecision, &timestamp));
+  }
 
   do {
     do {
@@ -2630,7 +2660,9 @@ int32_t mAsofForwardHandleProbeGrp(SMJoinWindowCtx* pCtx, SMJoinOperatorInfo* pJ
   
   while (++pJoin->probe->blkRowIdx < pJoin->probe->blk->info.rows) {
     MJOIN_GET_TB_CUR_TS(pCol, *probeTs, pJoin->probe);
-    if (PROBE_TS_NMATCH(pCtx->ascTs, *probeTs, *buildTs)) {
+    int32_t comparison = 0;
+    MJ_ERR_RET(mJoinCompareTimeKeys(pJoin, *probeTs, *buildTs, &comparison));
+    if (PROBE_TS_NMATCH(pCtx->ascTs, comparison, 0)) {
       pCtx->probeGrp.endIdx = pJoin->probe->blkRowIdx;
       continue;
     }
@@ -2642,16 +2674,19 @@ int32_t mAsofForwardHandleProbeGrp(SMJoinWindowCtx* pCtx, SMJoinOperatorInfo* pJ
 }
 
 int32_t mAsofForwardSkipBuildGrp(SMJoinWindowCtx* pCtx, SMJoinOperatorInfo* pJoin, SColumnInfoData** pCol,  int64_t* probeTs, int64_t* buildTs) {
+  int32_t comparison = 0;
   do {
     MJOIN_GET_TB_CUR_TS(*pCol, *buildTs, pJoin->build);
-    if (!PROBE_TS_NREACH(pCtx->ascTs, *probeTs, *buildTs)) {
+    MJ_ERR_RET(mJoinCompareTimeKeys(pJoin, *probeTs, *buildTs, &comparison));
+    if (!PROBE_TS_NREACH(pCtx->ascTs, comparison, 0)) {
       break;
     }
 
     pCtx->cache.rowNum--;
     while (++pJoin->build->blkRowIdx < pJoin->build->blk->info.rows) {
       MJOIN_GET_TB_CUR_TS(*pCol, *buildTs, pJoin->build);
-      if (PROBE_TS_NREACH(pCtx->ascTs, *probeTs, *buildTs)) {
+      MJ_ERR_RET(mJoinCompareTimeKeys(pJoin, *probeTs, *buildTs, &comparison));
+      if (PROBE_TS_NREACH(pCtx->ascTs, comparison, 0)) {
         pCtx->cache.rowNum--;
         continue;
       }
@@ -2696,7 +2731,12 @@ static int32_t mAsofForwardRetrieve(SOperatorInfo* pOperator, SMJoinOperatorInfo
         MJ_ERR_RET(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
       }
 
-      if (MJOIN_BUILD_BLK_OOR(pCtx->ascTs, pProbeCol->pData, pJoin->probe->blkRowIdx, pBuildCol->pData, pJoin->build->blk->info.rows)) {
+      int32_t comparison = 0;
+      MJ_ERR_RET(mJoinCompareTimeKeys(pJoin,
+                                      ((int64_t*)pProbeCol->pData)[pJoin->probe->blkRowIdx],
+                                      ((int64_t*)pBuildCol->pData)[pJoin->build->blk->info.rows - 1],
+                                      &comparison));
+      if (PROBE_TS_NREACH(pCtx->ascTs, comparison, 0)) {
         pJoin->build->blkRowIdx = pJoin->build->blk->info.rows;
         MJOIN_POP_TB_BLK(&pCtx->cache);
         buildGot = false;
@@ -2762,7 +2802,7 @@ SSDataBlock* mAsofForwardJoinDo(struct SOperatorInfo* pOperator) {
     MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);
     MJOIN_GET_TB_COL_TS(pProbeCol, probeTs, pJoin->probe);
     
-    if (probeTs == pCtx->lastTs) {
+    if (pCtx->lastAsofEqTsValid && probeTs == pCtx->lastTs) {
       MJ_ERR_JRET(mAsofForwardProcessEqualGrp(pCtx, probeTs, true));
       if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
         return pCtx->finBlk;
@@ -2776,8 +2816,11 @@ SSDataBlock* mAsofForwardJoinDo(struct SOperatorInfo* pOperator) {
     }
 
     while (!MJOIN_PROBE_TB_ROWS_DONE(pJoin->probe) && !MJOIN_BUILD_TB_ROWS_DONE(pJoin->build)) {
-      if (probeTs == buildTs) {
+      int32_t comparison = 0;
+      MJ_ERR_JRET(mJoinCompareTimeKeys(pJoin, probeTs, buildTs, &comparison));
+      if (comparison == 0) {
         pCtx->lastTs = probeTs;
+        pCtx->lastAsofEqTsValid = true;
         MJ_ERR_JRET(mAsofForwardProcessEqualGrp(pCtx, probeTs, false));
         if (mJoinBlkReachThreshold(pJoin, pCtx->finBlk->info.rows)) {
           return pCtx->finBlk;
@@ -2788,7 +2831,7 @@ SSDataBlock* mAsofForwardJoinDo(struct SOperatorInfo* pOperator) {
         continue;
       }
 
-      if (PROBE_TS_NMATCH(pCtx->ascTs, probeTs, buildTs)) {
+      if (PROBE_TS_NMATCH(pCtx->ascTs, comparison, 0)) {
         MJ_ERR_JRET(mAsofForwardHandleProbeGrp(pCtx, pJoin, pProbeCol, &probeTs, &buildTs));
         MJOIN_GET_TB_COL_TS(pBuildCol, buildTs, pJoin->build);        
       } else {
@@ -2832,7 +2875,7 @@ void mAsofJoinGroupReset(SMJoinOperatorInfo* pJoin) {
   pWin->lastEqGrp = false;
   pWin->lastProbeGrp = false;
   pWin->eqPostDone = false;
-  pWin->lastTs = INT64_MIN;
+  pWin->lastAsofEqTsValid = false;
 
   mWinJoinResetWindowCache(pWin, pCache);
 
@@ -3614,6 +3657,7 @@ int32_t mJoinInitWindowCtx(SMJoinOperatorInfo* pJoin, SSortMergeJoinPhysiNode* p
   pCtx->pJoin = pJoin;
   pCtx->lastTs = INT64_MIN;
   pCtx->hasWindow = false;
+  pCtx->lastAsofEqTsValid = false;
   pCtx->seqWinGrp = pJoinNode->seqWinGroup;
   if (pCtx->seqWinGrp) {
     pJoin->outGrpId = 1;
@@ -3692,7 +3736,7 @@ int32_t mJoinInitMergeCtx(SMJoinOperatorInfo* pJoin, SSortMergeJoinPhysiNode* pJ
   SMJoinMergeCtx* pCtx = &pJoin->ctx.mergeCtx;
 
   pCtx->pJoin = pJoin;
-  pCtx->lastEqTs = INT64_MIN;
+  pCtx->lastEqTsValid = false;
   pCtx->hashCan = pJoin->probe->keyNum > 0;
 
   if (JOIN_STYPE_ASOF == pJoinNode->subType || JOIN_STYPE_WIN == pJoinNode->subType) {
@@ -3774,4 +3818,3 @@ int32_t mJoinInitMergeCtx(SMJoinOperatorInfo* pJoin, SSortMergeJoinPhysiNode* pJ
   
   return TSDB_CODE_SUCCESS;
 }
-

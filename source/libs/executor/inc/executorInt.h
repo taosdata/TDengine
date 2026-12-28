@@ -268,6 +268,14 @@ typedef struct SExchangeInfo {
   SArray*    pSourceDataInfo;
   tsem_t     ready;
   void*      pTransporter;
+  SRWLatch   streamFetchLock;
+  uint64_t   streamFetchId;
+  int32_t    streamFetchPending;
+  int32_t    streamFetchStopCode;  // Async stop survives the Runner clearing the task error before reset.
+  bool       streamFetchEligible;
+  bool       streamFetchActive;
+  bool       streamFetchWaiting;
+  bool       streamFetchDiscardResults;  // The terminal consumer will not read more blocks from this round.
 
   // SArray<SSDataBlock*>, result block list, used to keep the multi-block that
   // passed by downstream operator
@@ -360,7 +368,7 @@ typedef struct SFederatedScanOperatorInfo {
   SSDataBlock*              pFetchedBlock;      // owned block returned by extConnectorFetchBlock
   char                      remoteSql[TSDB_SHOW_SQL_LEN];  // actual SQL sent to the remote source
   char                      influxRp[TSDB_EXT_INFLUX_RP_LEN]; // active scan namespace; never changes the plan
-  char                      extErrMsg[512];     // formatted remote error message
+  char                      extErrMsg[TSDB_EXT_ERR_MSG_LEN];  // formatted remote error message
   // Per-table context cache for VStb multi-table dispatch
   SHashObj*                 pTableCtxMap;       // key: source/db/table/filter hashes, value: SFedScanTableCtx
   char                      activeTableKey[FED_SCAN_TABLE_KEY_LEN];
@@ -405,6 +413,7 @@ typedef struct SFederatedScanOperatorInfo {
 
 struct SOperatorInfo;
 
+int32_t fedScanVstbTsIndex(const SFederatedScanOperatorInfo* pInfo);
 int32_t fedScanValidateReferenceTimestamp(SFederatedScanOperatorInfo* pInfo,
                                           const SColumnInfoData* pTs, int32_t row);
 int32_t fedScanAppendTimestampOrder(char* sql, int32_t capacity, int32_t* pOffset,
@@ -488,6 +497,13 @@ int32_t closeTableScanReader(STableScanBase* pBase);
 
 typedef struct SAlignStage SAlignStage;
 
+typedef struct SVtableReaderState {
+  STimeWindow window;
+  int32_t     scanTimes;
+  int8_t      scanFlag;
+  int8_t      order;
+} SVtableReaderState;
+
 typedef struct STableScanInfo {
   STableScanBase  base;
   SScanInfo       scanInfo;
@@ -518,6 +534,10 @@ typedef struct STableScanInfo {
   // for virtual super table scan
   SSDataBlock*    pOrgBlock;
   SSDataBlock*    pVstbOutputBlock;
+  SSDataBlock*    pBoundaryBlock;
+  SHashObj*       pVtbAlignSeedStates;  // source name (stream) or uid (ordinary query) -> SAlignSourceState
+  char            activeAlignSource[TSDB_TABLE_NAME_LEN];  // current seeded stream source
+  uint8_t         staticSeedPhase;
   SHashObj*       pVtableReaderLimits;  // source uid -> SLimitInfo for interleaved readers
   bool            ignoreTag;
   bool            virtualStableScan;
@@ -525,13 +545,20 @@ typedef struct STableScanInfo {
   uint8_t         srcPrecision;        // source DB precision for virtual table scan; UINT8_MAX = unknown
   uint8_t         outputTsPrecision;  // cross-precision: convert TIMESTAMP cols to this precision at scan output; UINT8_MAX = no conversion
   SHashObj*       readerCache;
+  SHashObj*       pVtableReaderStates;  // source uid -> physical window and scan progress of the cached reader
+  uint64_t        activeVtableReaderUid;  // source uid whose progress is currently reflected in this operator
   bool            newReader;
   SArray*         pBlockColMap;
   SSHashObj*      pVstbSchemaSlots;
+  // Cross-precision VTB_AGG source scans merge physical rows that map to the
+  // same virtual timestamp before partial aggregation. Keep the final merged
+  // group until the next block or reader EOF.
+  SSDataBlock*    pVtickCarry;
   // for virtual super table batch scan
   int32_t         lastBatchIdx;
   int32_t         currentBatchIdx;
   STimeWindow     lastTimeWindow;
+  TSKEY*          lastSampleTs;  // last non-NULL per source column after stream timestamp conversion
   SArray*         lastColArray;
   SArray*         lastBlockColArray;
   SArray*         pBatchColMap;  // SArray<SOrgTbInfo>
@@ -545,6 +572,8 @@ typedef struct STableScanInfo {
   SSDataBlock*    pAlignPendingIn;  // input block waiting for a phase-switch flush
   int8_t          alignPhase;
   bool            alignPhaseValid;
+  bool            alignAfterSeeded;
+  int8_t          alignOrder;
 } STableScanInfo;
 
 typedef enum ESubTableInputType {
@@ -897,6 +926,24 @@ typedef struct SStateWindowOperatorInfo {
   struct SOperatorInfo* pOperator;
   bool                  cleanGroupResInfo;
   STrueForInfo          trueForInfo;
+  STrueForInfo          startTrueForInfo;
+  STrueForInfo          endTrueForInfo;
+  SStateWinPendingRows  pendingRows;
+  SStateWinTrueForMachine trueForMachine;
+  SStateWinKeyRegistry trueForKeys;
+  SColumnInfoData**      trueForColumns;
+  SArray*               trueForSettled;
+  SArray*               trueForStateColumns;
+  uint64_t              trueForGroupId;
+  bool                  trueForHasGroup;
+  bool                  trueForHasPrevSegment;
+  uint64_t              trueForPrevSegmentEndPos;
+  TSKEY                 trueForPrevSegmentTs;
+  uint64_t              trueForCommittedEndPos;
+  uint64_t              trueForCommittedStartPos;
+  TSKEY                 trueForCommittedStartTs;
+  TSKEY                 trueForCommittedLastTs;
+  bool                  trueForHasCommittedPrefix;
   EStateWinExtendOption extendOption;
 } SStateWindowOperatorInfo;
 

@@ -48,6 +48,11 @@ message(STATUS "Support directory:   " ${TD_SUPPORT_DIR})
 message(STATUS "Contrib directory:   " ${TD_CONTRIB_DIR})
 
 include(cmake/preinclude.cmake)
+# Must run before platform.cmake: a stale BUILD_VER_*TYPE cache entry is dropped
+# there, and the detection has to happen afterwards to recreate both the normal
+# variable and the arch flags (see cmake/build-ver-overrides.cmake).
+include(cmake/build-ver-overrides.cmake)
+TD_MIGRATE_BUILD_VER_CACHE()
 include(cmake/platform.cmake)
 include(cmake/enterprise.cmake)
 include(cmake/options.cmake)

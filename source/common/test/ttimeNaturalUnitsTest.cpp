@@ -772,6 +772,8 @@ TEST_F(TimeNaturalUnitsTest, TimeAddLargeDayCountOverflowReturnsInput) {
   const int64_t dayMs = 24LL * 60LL * 60LL * 1000LL;
   const int64_t duration = (INT64_MAX / dayMs) * dayMs;
 
+  // The day count still fits in int64; the shifted wall clock leaves the range
+  // that time_t/ticks can hold, so taosTimeAdd must fall back to the input.
   EXPECT_EQ(taosTimeAdd(base, duration, 'd', TSDB_TIME_PRECISION_MILLI, utc), base);
 
   tzfree(utc);

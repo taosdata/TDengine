@@ -168,7 +168,20 @@ typedef struct SMTbCursor {
   int64_t     txnId;  // batch meta txn: same-txn visibility bypass
   int32_t     typeMask;  // 0 = no pre-filter; bit(ETableType) keeps wanted types, others are
                          // skipped via a cheap header-only decode in metaTbCursorNext
+  bool        hasSuidFilter;  // 1 = return only child tables of suidFilter; classified from
+                              // uid.idx before reading table.db
+  tb_uid_t    suidFilter;
+  // Optional caller veto for child entries, evaluated from uid.idx (uid + parent
+  // suid) BEFORE the child's table.db record is read. Return true to skip the
+  // child without any metadata lookup. arg is owned by the caller.
+  bool (*entryFilter)(void* arg, tb_uid_t uid, tb_uid_t suid);
+  void* entryFilterArg;
 } SMTbCursor;
+
+// SMetaEntry.flags bit marking a virtual table entry (the same bit as
+// TABLE_VIRTUAL in the vnode layer, duplicated here so executor-side consumers
+// do not depend on vnode headers).
+#define META_ENTRY_FLAG_VIRTUAL ((int8_t)0x4)
 
 typedef struct SMCtbCursor {
   struct SMeta* pMeta;
@@ -468,6 +481,14 @@ typedef struct SStoreMeta {
   // vnode-wide virtual-table metadata generation counter, bumped on every virtual
   // table entry create/update/drop. Used by the vc_cols scan cache to detect staleness.
   int64_t (*getVtableGen)(void* pVnode);
+  // Per virtual super table generation. Preferred over getVtableGen: a change to
+  // one super table no longer invalidates the cached scans of the others in the
+  // same vnode. Falls back to the vnode-wide counter when the change cannot be
+  // attributed to a single super table. Zero means the table cannot be cached.
+  int64_t (*getVtableSuidGen)(void* pVnode, int64_t suid);
+  // Lookup only, safe under the vc_cols registry lock. Zero means unregistered.
+  int64_t (*getRegisteredVtableSuidGen)(void* pVnode, int64_t suid);
+  int64_t (*getVtableGenForAll)(void* pVnode);
   void (*getBasicInfo)(void* pVnode, const char** dbname, int32_t* vgId, SVnodeTableNums* pNums);
   // true when this vnode's [hashBegin, hashEnd] can own tbName under the
   // table-placement hash; false means the meta name lookup can be skipped
@@ -475,6 +496,11 @@ typedef struct SStoreMeta {
   int8_t (*getSecurityLevel)(void* pVnode);
   int32_t (*getDBSize)(void* pVnode, SDbSizeStatisInfo* pInfo);
   int32_t (*getLastCacheStats)(void* pVnode, SLastCacheStats* pStats);
+  // Lightweight probe used when only the identity columns (dnode_id, vgroup_id,
+  // db_name) are projected: reports whether this vnode has a last cache and, if
+  // so, the owning dnode id. Skips the RocksDB property reads of
+  // getLastCacheStats. Returns TSDB_CODE_INVALID_PARA when there is no cache.
+  int32_t (*getLastCacheStatsBasic)(void* pVnode, int32_t* pDnodeId);
 
   SMCtbCursor* (*openCtbCursor)(void* pVnode, tb_uid_t uid, int lock, int64_t txnId);
   int32_t (*resumeCtbCursor)(SMCtbCursor* pCtbCur, int8_t first);

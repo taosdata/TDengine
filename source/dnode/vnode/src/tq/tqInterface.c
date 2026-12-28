@@ -217,6 +217,9 @@ int32_t tqProcessVgCommittedInfoReq(STQ* pTq, SRpcMsg* pMsg) {
   tDecoderInit(&decoder, (uint8_t*)data, len);
   if (tDecodeMqVgOffset(&decoder, &vgOffset) < 0) {
     tDecoderClear(&decoder);
+    // the offset decoder may have allocated the variable-length primary key before failing on a
+    // later field (e.g. subKey), release it like the success paths do
+    tOffsetDestroy(&vgOffset.offset.val);
     terrno = TSDB_CODE_OUT_OF_MEMORY;
     return terrno;
   }
@@ -319,6 +322,12 @@ int32_t tqProcessVgWalInfoReq(STQ* pTq, SRpcMsg* pMsg) {
     code = tqMetaGetOffset(pTq, req.subKey, &offset);
     if (code == 0) {
       if (offset.val.type != TMQ_OFFSET__LOG) {
+        if (reqOffset.type == TMQ_OFFSET__RESET_LATEST &&
+            (offset.val.type == TMQ_OFFSET__SNAPSHOT_DATA || offset.val.type == TMQ_OFFSET__SNAPSHOT_META)) {
+          dataRsp.rspOffset.version = -1;
+          tDeleteSTqOffset(&offset);
+          goto SEND;
+        }
         tqError("consumer:0x%" PRIx64 " vgId:%d subkey:%s, no valid wal info", consumerId, vgId, req.subKey);
         tDeleteSTqOffset(&offset);
         code = TSDB_CODE_INVALID_PARA;
@@ -345,6 +354,7 @@ int32_t tqProcessVgWalInfoReq(STQ* pTq, SRpcMsg* pMsg) {
     goto END;
   }
 
+SEND:
   code = tqDoSendDataRsp(&pMsg->info, &dataRsp, req.epoch, req.consumerId, TMQ_MSG_TYPE__WALINFO_RSP, sver, ever);
 
 END:

@@ -60,6 +60,18 @@ def wide_n2(i):
 class TestVtableWideSourceCol:
     """Wide source column (varchar(2048), 1200-byte values) read through varchar(4) virtual columns."""
 
+    _sm4_supported = None
+
+    @classmethod
+    def _is_sm4_supported(cls):
+        if cls._sm4_supported is None:
+            try:
+                tdSql.cursor.execute("select to_base64(sm4_encrypt('a', 'mykeystring'))")
+                cls._sm4_supported = True
+            except Exception:
+                cls._sm4_supported = False
+        return cls._sm4_supported
+
     @classmethod
     def setup_class(cls):
         tdLog.info("=== setup: wide source column env ===")
@@ -809,24 +821,32 @@ class TestVtableWideSourceCol:
         """
         i = 9
         key = "mykeystring"
+        sm4_supported = self._is_sm4_supported()
+
         tdSql.query(f"select aes_decrypt(aes_encrypt(v1, '{key}'), '{key}') from {DB}.vtb_wide where ts = {TS0 + i};")
         tdSql.checkRows(1)
         tdSql.checkData(0, 0, wide_v1(i))
 
-        tdSql.query(f"select sm4_decrypt(sm4_encrypt(v1, '{key}'), '{key}') from {DB}.vtb_wide where ts = {TS0 + i};")
-        tdSql.checkRows(1)
-        tdSql.checkData(0, 0, wide_v1(i))
+        if sm4_supported:
+            tdSql.query(f"select sm4_decrypt(sm4_encrypt(v1, '{key}'), '{key}') from {DB}.vtb_wide where ts = {TS0 + i};")
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, wide_v1(i))
 
-        tdSql.query(f"select case when sm4_decrypt(sm4_encrypt(n1, '{key}'), '{key}') = n1 then 1 else 0 end "
-                    f"from {DB}.vtb_wide where ts = {TS0 + i};")
-        tdSql.checkRows(1)
-        tdSql.checkData(0, 0, 1)
+            tdSql.query(f"select case when sm4_decrypt(sm4_encrypt(n1, '{key}'), '{key}') = n1 then 1 else 0 end "
+                        f"from {DB}.vtb_wide where ts = {TS0 + i};")
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, 1)
 
-        tdSql.query(f"select length(aes_encrypt(v1, '{key}')), length(sm4_encrypt(v1, '{key}')) "
-                    f"from {DB}.vtb_wide where ts = {TS0 + i};")
-        tdSql.checkRows(1)
-        lens = [tdSql.getData(0, c) for c in range(2)]
-        assert all(n > 1024 for n in lens), f"ciphertext truncated: {lens}"
+        if sm4_supported:
+            tdSql.query(f"select length(aes_encrypt(v1, '{key}')), length(sm4_encrypt(v1, '{key}')) "
+                        f"from {DB}.vtb_wide where ts = {TS0 + i};")
+            tdSql.checkRows(1)
+            lens = [tdSql.getData(0, c) for c in range(2)]
+            assert all(n > 1024 for n in lens), f"ciphertext truncated: {lens}"
+        else:
+            tdSql.query(f"select length(aes_encrypt(v1, '{key}')) from {DB}.vtb_wide where ts = {TS0 + i};")
+            tdSql.checkRows(1)
+            assert tdSql.getData(0, 0) > 1024
 
     def test_regexp_extract_wide_nchar(self):
         """regexp_extract over wide nchar/varchar virtual columns grows the match buffer.
@@ -1154,6 +1174,57 @@ class TestVtableWideSourceCol:
         tdSql.query(f"select count(*) from (select v1 from {DB}.vtb_wide union all select v1 from {DB}.vtb_wide2);")
         tdSql.checkRows(1)
         tdSql.checkData(0, 0, ROWS + ROWS_B)
+
+    def test_distributed_last_all_null_wide_column(self):
+        """LAST over an all-NULL wide VARCHAR must return NULL, not an error.
+
+        Two vgroups each contribute a row. LAST(n) makes the partial aggregate
+        emit a result, while LAST(v) has no non-NULL sample. Finalizing the NULL
+        state must not reject the declared VARCHAR(65500) state width.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.4.4.0
+
+        Labels: virtual, query, aggregate, wide, ci
+        """
+        stable = "null_wide_st"
+        tdSql.execute(f"drop stable if exists {DB}.{stable};")
+        tdSql.execute(
+            f"create stable {DB}.{stable} "
+            "(ts timestamp, v varchar(65500), n int) tags (g int);"
+        )
+        for i in range(4):
+            tdSql.execute(
+                f"create table {DB}.nw{i} using {DB}.{stable} tags ({i});"
+            )
+        tdSql.query(
+            "select table_name, vgroup_id from information_schema.ins_tables "
+            f"where db_name='{DB}' and stable_name='{stable}' "
+            "order by vgroup_id, table_name;"
+        )
+        by_vgroup = {}
+        for row in range(tdSql.getRows()):
+            by_vgroup.setdefault(tdSql.getData(row, 1), []).append(
+                tdSql.getData(row, 0)
+            )
+        assert len(by_vgroup) >= 2, by_vgroup
+        gids = sorted(by_vgroup)
+        first = by_vgroup[gids[0]][0]
+        second = by_vgroup[gids[1]][0]
+        tdSql.execute(f"insert into {DB}.{first} values ({TS0}, NULL, 1);")
+        tdSql.execute(
+            f"insert into {DB}.{second} values ({TS0 + 1000}, NULL, 7);"
+        )
+
+        tdSql.query(
+            f"select last(v), last(n) from {DB}.{stable} where n > 0;"
+        )
+        tdSql.checkRows(1)
+        assert tdSql.getData(0, 0) is None
+        tdSql.checkData(0, 1, 7)
+        tdSql.execute(f"drop stable if exists {DB}.{stable};")
 
     @classmethod
     def teardown_class(cls):

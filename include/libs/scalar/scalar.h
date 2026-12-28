@@ -65,6 +65,15 @@ typedef struct SCorrelationEvalContext {
   int32_t (*recordStats)(void* pContext, int32_t templateId, bool called, int64_t elapsedUs);
 } SCorrelationEvalContext;
 
+// Hooks run after arguments are prepared. Replay fills output on a hit, capture records a successful native call.
+typedef struct SScalarPartitionEval {
+  void *context;
+  int32_t (*replay)(void *context, const SFunctionNode *node, const SScalarParam *input, int32_t inputNum,
+                    SScalarParam *output);
+  int32_t (*capture)(void *context, const SFunctionNode *node, const SScalarParam *input, int32_t inputNum,
+                     const SScalarParam *output);
+} SScalarPartitionEval;
+
 typedef struct SScalarExtraInfo {
   void*              pStreamInfo;
   void*              pStreamRange;
@@ -75,8 +84,10 @@ typedef struct SScalarExtraInfo {
   void*              pTaskInfo;    // opaque task handle for kill check
   sclIsTaskKilled    isTaskKilled; // points to executor's isTaskKilled()
   const SCorrelationEvalContext*  pCorrelation;
+  const SScalarPartitionEval     *partitionEval;
 } SScalarExtraInfo;
 
+int64_t scalarGetStatementTimestamp(const SFunctionNode *pFunc, int64_t statementTimeNs);
 int32_t scalarGetOperatorResultType(SOperatorNode *pOp);
 int32_t scalarGetCompOperatorResultType(SOperatorNode *pOp);
 
@@ -97,10 +108,16 @@ pDst need to freed in caller
 */
 int32_t scalarCalculate(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, SScalarExtraInfo* pExtra);
 int32_t scalarCalculateInRange(SNode *pNode, SArray *pBlockList, SScalarParam *pDst, int32_t rowStartIdx, int32_t rowEndIdx, SScalarExtraInfo* pExtra);
+int32_t sclCreateColumnInfoData(SDataType *pType, int32_t numOfRows, SScalarParam *pParam);
 void    sclFreeParam(SScalarParam* param);
 int32_t scalarAssignPlaceHolderRes(SColumnInfoData* pResColData, int64_t offset, int64_t rows, int16_t funcId, const void* pExtraParams, SNode* pParamNode);
 int32_t scalarGetOperatorParamNum(EOperatorType type);
 int32_t scalarGenerateSetFromList(void **data, void *pNode, uint32_t type, STypeMod typeMod, int8_t processType);
+// Convert a literal to colType and return a malloc'd buffer in block representation
+// (var-length values keep their length prefix). The caller frees *ppBuf. NULL,
+// placeholder and overflow values are rejected.
+int32_t scalarConvertValueToColumn(SValueNode *pValue, int32_t colType, STypeMod typeMod,
+                                   void **ppBuf, int32_t *pLen);
 
 int32_t  vectorGetConvertType(int32_t type1, int32_t type2);
 int32_t  vectorConvertSingleColImpl(const SScalarParam *pIn, SScalarParam *pOut, int8_t *overflow, int32_t startIndex,
@@ -136,6 +153,8 @@ int32_t modFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
 int32_t signFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t degreesFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t radiansFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+// Returns RAND's signed 32-bit seed, or INT64_MIN when no seed is supplied.
+int64_t scalarRandSeed(const SScalarParam *input, int32_t row);
 int32_t randFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t sleepFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t greatestFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
@@ -144,6 +163,7 @@ int32_t leastFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOut
 /* String functions */
 int32_t lengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t charLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t bitLengthFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t concatWsFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t lowerFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
@@ -205,6 +225,7 @@ int32_t weekFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutp
 int32_t weekofyearFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t dateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t mysqlTimeFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t sysdateFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 
 bool getTimePseudoFuncEnv(struct SFunctionNode *pFunc, SFuncExecEnv *pEnv);
 bool getMarkPseudoFuncEnv(SFunctionNode *UNUSED_PARAM(pFunc), SFuncExecEnv *pEnv);
@@ -255,6 +276,7 @@ int32_t streamPseudoScalarFunction(SScalarParam *pInput, int32_t inputNum, SScal
 
 int32_t streamCalcCurrWinTimeRange(STimeRangeNode *node, void *pStRtFuncInfo, STimeWindow *pWinRange,
                                    bool *winRangeValid, int32_t type);
+int32_t streamCalcClosedWinTimeRange(STimeRangeNode *node, void *runtime, STimeWindow *window);
 int32_t scalarCalculateExtWinsTimeRange(STimeRangeNode *pNode, const void *pExtraParam, SExtWinTimeWindow *pWins);
 
 int32_t timestampScaleFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);

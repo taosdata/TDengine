@@ -19,6 +19,7 @@ Pytest configuration and shared fixtures for TDGPT tests
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from unittest import mock
@@ -132,3 +133,35 @@ def taosanode_service(mock_config, process_manager):
 def model_service(mock_config, process_manager):
     """Create a ModelService instance"""
     return ModelService(mock_config, process_manager)
+
+
+def _generate_self_signed_cert(cert_path: str, key_path: str):
+    """Generate a self-signed certificate and key for testing"""
+    try:
+        subprocess.run([
+            'openssl', 'req', '-x509', '-newkey', 'rsa:2048',
+            '-keyout', key_path, '-out', cert_path,
+            '-days', '1', '-nodes',
+            '-subj', '/CN=localhost'
+        ], check=True, capture_output=True, timeout=10)
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as e:
+        # A truncated PEM only fails later as an opaque SSLError, so skip with the real cause.
+        pytest.skip(f"cannot generate a TLS test certificate with openssl: {e}")
+
+
+@pytest.fixture
+def tls_cert_files(temp_dir):
+    """Generate TLS certificate and key files for testing"""
+    certs_dir = os.path.join(temp_dir, 'certs')
+    os.makedirs(certs_dir, exist_ok=True)
+
+    cert_path = os.path.join(certs_dir, 'server.crt')
+    key_path = os.path.join(certs_dir, 'server.key')
+
+    _generate_self_signed_cert(cert_path, key_path)
+
+    return {
+        'cert_file': cert_path,
+        'key_file': key_path,
+        'cert_dir': certs_dir
+    }

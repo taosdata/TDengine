@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 #include "streamMsg.h"
+#include "tlist.h"
 #include "tlog.h"
 #include "executor.h"
 
@@ -160,6 +161,14 @@ typedef enum sinkHandleInitState {
 typedef struct SStreamRunnerGroupedContinuation SStreamRunnerGroupedContinuation;
 typedef struct SStreamRunnerResultState         SStreamRunnerResultState;
 
+typedef struct SStreamRunnerFetchAbort {
+  int64_t streamId;
+  int64_t taskId;
+  int64_t seriousId;
+  int32_t execId;
+  TD_DLIST_NODE(SStreamRunnerFetchAbort);
+} SStreamRunnerFetchAbort;
+
 // Owned by one local calculation. The snode serializes execution and timer wakes until completion.
 typedef struct SStreamResultWait {
   void   *runnerState;
@@ -183,10 +192,17 @@ typedef struct SStreamRunnerTaskExecution {
   SStreamRunnerResultState         *pResultState;
   int64_t            outputMemoryBytes;
   int64_t            executorMemoryBytes;
+  // Guarded by execMgr.lock (the recycle path also holds stateLock). Both
+  // fields must be zero/false in the slot template: a newly appended slot must
+  // not be mistaken for an idle, previously built executor.
+  int64_t            idleSinceMonoUs;  // 0 while running/never built; set when returned to the free list
+  bool               everBuilt;        // executor was built before, so the next build is a post-recycle rebuild
   int64_t            memorySnapshotAtMonoUs;
   bool               outputMemoryValid;
   bool               executorMemoryValid;
   bool               memorySnapshotPublished;
+  bool               fetchAbortPending;  // Guarded by execMgr.lock while the slot is live.
+  SStreamRunnerFetchAbort fetchAbort;
   SStreamResultAdmission            resultAdmission;
 } SStreamRunnerTaskExecution;
 

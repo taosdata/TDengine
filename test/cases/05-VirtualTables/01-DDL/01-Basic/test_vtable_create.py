@@ -641,6 +641,7 @@ class TestVtableCreate:
         History:
             - 2025-3-15 Jing Sima Created
             - 2025-5-6 Huo Hong Migrated to new test framework
+            - 2026-12-14 Joey Sima Check the error code and message for a primary timestamp reference
 
         """
         # 1. create virtual child table using non-virtual super table
@@ -695,7 +696,9 @@ class TestVtableCreate:
                     "ts timestamp FROM vtb_org_normal_0.ts, "
                     "u_tinyint_col tinyint unsigned from vtb_org_normal_0.u_tinyint_col, "
                     "u_smallint_col smallint unsigned from vtb_org_normal_1.u_smallint_col, "
-                    "u_int_col int unsigned)")
+                    "u_int_col int unsigned)",
+                    expectedErrno=0x6202,
+                    expectErrInfo="Virtual table primary timestamp column should not have a ref column")
 
         # 6. data source column does not exist
         # 6.1 child table

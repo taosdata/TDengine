@@ -206,6 +206,8 @@ static SKeyword keywordTable[] = {
     {"LIMIT",                TK_LIMIT},
     {"LINEAR",               TK_LINEAR},
     {"LOCAL",                TK_LOCAL},
+    {"LOCALTIME",            TK_LOCALTIME},
+    {"LOCALTIMESTAMP",       TK_LOCALTIMESTAMP},
     {"LOCK",                 TK_LOCK},
     {"LOW_LATENCY_CALC",     TK_LOW_LATENCY_CALC},
     {"MASK",                 TK_MASK},
@@ -389,6 +391,7 @@ static SKeyword keywordTable[] = {
     {"TTL",                  TK_TTL},
     {"UNION",                TK_UNION},
     {"UNBOUNDED",            TK_UNBOUNDED},
+    {"UNDRAIN",              TK_UNDRAIN},
     {"UNLIMITED",            TK_UNLIMITED},
     {"UNLOCK",               TK_UNLOCK},
     {"UNSAFE",               TK_UNSAFE},
@@ -553,17 +556,31 @@ static SKeyword keywordTable[] = {
 };
 // clang-format on
 
-static const char isIdChar[] = {
-    /* x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 xA xB xC xD xE xF */
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* 0x */
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* 1x */
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* 2x */
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, /* 3x */
-    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, /* 4x */
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, /* 5x */
-    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, /* 6x */
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, /* 7x */
+// Character classes of the ASCII range, packed into one table so a single load answers both
+// questions. Bit 0 marks a character that may appear in an identifier or a keyword, bit 1 marks a
+// duration-unit suffix used by tokens such as 1u / 2s / 3m / 9y / 1q.
+//
+// The table covers 0x00..0x7F only. Every caller either tests the 0x80 bit first or passes a byte
+// already known to be ASCII, so a non-ASCII byte must never reach the lookup.
+#define TOKEN_CHAR_ID       0x01
+#define TOKEN_CHAR_TIMEUNIT 0x02
+
+static const uint8_t tokenCharClass[] = {
+    /*x0    x1    x2    x3    x4    x5    x6    x7    x8    x9    xA    xB    xC    xD    xE    xF */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* 0x */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* 1x */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* 2x */
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* 3x */
+    0x00, 0x03, 0x03, 0x01, 0x03, 0x01, 0x01, 0x01, 0x03, 0x01, 0x01, 0x01, 0x01, 0x03, 0x03, 0x01, /* 4x */
+    0x01, 0x03, 0x01, 0x03, 0x01, 0x03, 0x01, 0x03, 0x01, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, /* 5x */
+    0x00, 0x03, 0x03, 0x01, 0x03, 0x01, 0x01, 0x01, 0x03, 0x01, 0x01, 0x01, 0x01, 0x03, 0x03, 0x01, /* 6x */
+    0x01, 0x03, 0x01, 0x03, 0x01, 0x03, 0x01, 0x03, 0x01, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, /* 7x */
 };
+
+static FORCE_INLINE bool isIdChar(char c) { return (tokenCharClass[(uint8_t)c] & TOKEN_CHAR_ID) != 0; }
+static FORCE_INLINE bool isTimeUnitChar(char c) { return (tokenCharClass[(uint8_t)c] & TOKEN_CHAR_TIMEUNIT) != 0; }
+// isDigitChar should be a little faster than `isdigit` from ctype.h.
+static FORCE_INLINE bool isDigitChar(char c) { return ((unsigned)(c) - '0') < 10; }
 
 static void* keywordHashTable = NULL;
 
@@ -792,14 +809,14 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
        * .123
        * .123e4
        */
-      if (isdigit(z[1])) {
-        for (i = 2; isdigit(z[i]); i++) {
+      if (isDigitChar(z[1])) {
+        for (i = 2; isDigitChar(z[i]); i++) {
         }
 
         if ((z[i] == 'e' || z[i] == 'E') &&
-            (isdigit(z[i + 1]) || ((z[i + 1] == '+' || z[i + 1] == '-') && isdigit(z[i + 2])))) {
+            (isDigitChar(z[i + 1]) || ((z[i + 1] == '+' || z[i + 1] == '-') && isDigitChar(z[i + 2])))) {
           i += 2;
-          while (isdigit(z[i])) {
+          while (isDigitChar(z[i])) {
             i++;
           }
         }
@@ -815,7 +832,7 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
     case '0': {
       char next = z[1];
 
-      if (next == 'b') {  // bin number
+      if (next == 'b' || next == 'B') {  // bin number
         *tokenId = TK_NK_BIN;
         for (i = 2; (z[i] == '0' || z[i] == '1'); ++i) {
         }
@@ -825,7 +842,7 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
         }
 
         return i;
-      } else if (next == 'x') {  // hex number
+      } else if (next == 'x' || next == 'X') {  // hex number
         *tokenId = TK_NK_HEX;
         for (i = 2; isxdigit(z[i]) != 0; ++i) {
         }
@@ -847,24 +864,19 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
     case '8':
     case '9': {
       *tokenId = TK_NK_INTEGER;
-      for (i = 1; isdigit(z[i]); i++) {
+      for (i = 1; isDigitChar(z[i]); i++) {
       }
 
-      /* here is the 1u/1a/2s/3m/9y/1q */
-      if ((z[i] == 'b' || z[i] == 'u' || z[i] == 'a' || z[i] == 's' || z[i] == 'm' || z[i] == 'h' || z[i] == 'd' ||
-           z[i] == 'n' || z[i] == 'y' || z[i] == 'w' || z[i] == 'B' || z[i] == 'U' || z[i] == 'A' || z[i] == 'S' ||
-           z[i] == 'M' || z[i] == 'H' || z[i] == 'D' || z[i] == 'N' || z[i] == 'Y' || z[i] == 'W' ||
-           z[i] == 'q' || z[i] == 'Q') &&
-          (isIdChar[(uint8_t)z[i + 1]] == 0)) {
+      if (((z[i] & 0x80) == 0) && isTimeUnitChar(z[i]) && ((z[i + 1] & 0x80) == 0) && !isIdChar(z[i + 1])) {
         *tokenId = TK_NK_VARIABLE;
         i += 1;
         return i;
       }
 
       int32_t seg = 1;
-      while (z[i] == '.' && isdigit(z[i + 1])) {
+      while (z[i] == '.' && isDigitChar(z[i + 1])) {
         i += 2;
-        while (isdigit(z[i])) {
+        while (isDigitChar(z[i])) {
           i++;
         }
         *tokenId = TK_NK_FLOAT;
@@ -884,9 +896,9 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
         i++;
       }
       if ((z[i] == 'e' || z[i] == 'E') &&
-          (isdigit(z[i + 1]) || ((z[i + 1] == '+' || z[i + 1] == '-') && isdigit(z[i + 2])))) {
+          (isDigitChar(z[i + 1]) || ((z[i + 1] == '+' || z[i + 1] == '-') && isDigitChar(z[i + 2])))) {
         i += 2;
-        while (isdigit(z[i])) {
+        while (isDigitChar(z[i])) {
           i++;
         }
         *tokenId = TK_NK_FLOAT;
@@ -909,7 +921,7 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
           // utf-8 characters
           // currently, we support using utf-8 characters only in alias
           hasNonAsciiChars = true;
-        } else if (isIdChar[(uint8_t)z[i]]) {
+        } else if (isIdChar(z[i])) {
         } else {
           break;
         }
@@ -926,14 +938,14 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
       return i;
     }
     default: {
-      if ((*z & 0x80) == 0 && !isIdChar[(uint8_t)*z]) {
+      if ((*z & 0x80) == 0 && !isIdChar(*z)) {
         break;
       }
       bool hasNonAsciiChars = false;
       for (i = 1;; i++) {
         if ((z[i] & 0x80) != 0) {
           hasNonAsciiChars = true;
-        } else if (isIdChar[(uint8_t)z[i]]) {
+        } else if (isIdChar(z[i])) {
         } else {
           break;
         }
@@ -961,42 +973,23 @@ SToken tStrGetToken(const char* str, int32_t* i, bool isPrevOptr, bool* pIgnoreC
   }
 
   // IGNORE TK_NK_SPACE, TK_NK_COMMA, and specified tokens
-  while (1) {
-    *i += t0.n;
-
-    int32_t numOfComma = 0;
-    char    t = str[*i];
-    while (t == ' ' || t == '\n' || t == '\r' || t == '\t' || t == '\f' || t == '\b' || t == ',') {
-      if (t == ',' && (++numOfComma > 1)) {  // comma only allowed once
+  int32_t numOfComma = 0;
+  *i += t0.n;
+  char    t = str[*i];
+  while (memchr(" \n\r\t\f\b,", (unsigned char)t, sizeof(" \n\r\t\f\b,") - 1) != NULL) {
+    if (t == ',') {
+      if (++numOfComma > 1) {  // comma only allowed once
         t0.n = 0;
         return t0;
       }
-
-      if (NULL != pIgnoreComma && t == ',') {
+      if (NULL != pIgnoreComma) {
         *pIgnoreComma = true;
       }
-
-      t = str[++(*i)];
     }
 
-    t0.n = tGetToken(&str[*i], &t0.type, NULL);
-    break;
-
-    // not support user specfied ignored symbol list
-#if 0
-    bool ignore = false;
-    for (uint32_t k = 0; k < numOfIgnoreToken; k++) {
-      if (t0.type == ignoreTokenTypes[k]) {
-        ignore = true;
-        break;
-      }
-    }
-
-    if (!ignore) {
-      break;
-    }
-#endif
+    t = str[++(*i)];
   }
+  t0.n = tGetToken(&str[*i], &t0.type, NULL);
 
   if (t0.type == TK_NK_SEMI) {
     t0.n = 0;

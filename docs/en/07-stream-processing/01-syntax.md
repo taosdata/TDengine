@@ -100,7 +100,7 @@ FROM TABLE(TIME_ALIGN(TABLE [db_name.]virtual_table [, output_raw] [, 'column_li
 
 The stream merges source timestamps for each virtual child, fills each configured column with its most recent non-NULL value, applies `PRE_FILTER`, then evaluates the window. A filtered row can supply the predecessor of a later row. `PREV(8s)` includes a value exactly eight seconds old. An expired value contributes NULL at the next input row. With `output_raw=FALSE` (the default), the configured input columns determine which source timestamps participate. With TRUE, all raw data columns contribute timestamps.
 
-All referenced sources must be local. Trigger rules accept `PREV` and `PREV(duration)`. `NEXT` remains available in ordinary TIME_ALIGN queries. An aligned trigger rejects `%%trows` and the combination of `PERIOD` and `PRE_FILTER`. With `PERIOD` alone, the selected sources determine whether input arrived. In the calculation query, `%%tbname` refers to the actual table when the grouping permits it. Specify TIME_ALIGN and any calculation filter in that query to apply them there.
+The columns used for alignment, timestamps, grouping and filtering must resolve to local sources when the stream runs. You can recreate the stream if the source table or database of an unused column has been dropped. Trigger rules accept `PREV` and `PREV(duration)`. `NEXT` remains available in ordinary TIME_ALIGN queries. An aligned trigger rejects `%%trows` and the combination of `PERIOD` and `PRE_FILTER`. With `PERIOD` alone, the selected sources determine whether input arrived. In the calculation query, `%%tbname` refers to the actual table when the grouping permits it. Specify TIME_ALIGN and any calculation filter in that query to apply them there.
 
 ### Trigger Methods in Stream Processing
 
@@ -272,6 +272,24 @@ The stream above cuts a new window whenever either `s1` or `s2` changes. Zero-st
 
 Applicable Scenarios: Suitable for use cases where computations and/or notifications need to be driven by state windows.
 
+State windows support `TRUE_FOR(START(COUNT 2), END(COUNT 3))`: two consecutive complete rows with the same state qualify a candidate window, and three consecutive valid rows departing from the old state confirm its closure. The split is traced back to the start of the final uninterrupted departure. If the old state returns before confirmation, the excursion rows return to that window with their original values. `TRUE_FOR(5s)` still filters by the duration of the whole window.
+
+`START` and `END` can be configured independently. Each accepts a duration, `COUNT`, duration `AND COUNT`, or duration `OR COUNT`; zero disables the corresponding constraint. An all-NULL key interrupts an unconfirmed streak. A partial key supplies departure evidence only through conflicting known columns and supplies no opening evidence. State projections and `ZEROTH_STATE` use the confirmed representative state, while aggregates use original row values. End of input and `MAX_DELAY` do not force confirmation; they expose only the prefix whose row ownership is determined.
+
+Duration thresholds require reported rows as evidence. If a device reports only changes `A → B → A`, B may last several minutes, but only the first B row provides evidence of departure from A. Time passing alone cannot confirm `END(30s)`; add periodic rows with the same state or choose a rule suited to the data.
+
+State `START`/`END` thresholds do not accept tag references. Stream processing supports these roles only in single-level state windows. Neither leaf nor non-leaf layers of nested windows accept explicit state `START`/`END`, including zero thresholds.
+
+When `TRUE_FOR(START(...))` or `TRUE_FOR(END(...))` has an effective threshold, state expressions and `PRE_FILTER` must be replayable. Non-deterministic functions such as `RAND`, current-time functions, and user-defined functions are rejected so checkpoint recovery evaluates the same rows and state. Zero thresholds, such as `START(COUNT 0)` or `START(0s OR COUNT 2)`, do not impose this restriction.
+
+```sql
+CREATE STREAM s_state_debounce
+  STATE_WINDOW(status) TRUE_FOR(START(COUNT 2), END(COUNT 3))
+  FROM temp_tb_1
+  INTO state_debounce_out
+  AS SELECT _twstart AS ts, _twend AS te, COUNT(*) AS cnt FROM %%trows;
+```
+
 ##### Event Window Trigger
 
 ```sql
@@ -291,7 +309,7 @@ An event window trigger partitions the incoming data of the trigger table into w
   - **Open-condition streak threshold (`start(limit_expr)`)**: The `START WITH` expression must be continuously satisfied for the duration or row count specified by `limit_expr` before the window opens. `_twstart` is the timestamp of the first row in that streak, and the rows used to confirm opening are included in the window. A row that fails the start condition resets both the duration and row count.
   - **Close-condition streak threshold (`end(limit_expr)`)**: The `END WITH` expression must be continuously satisfied for the duration or row count specified by `limit_expr` before the window closes. `_twend` is the timestamp of the first row in that streak. That row is included in the window; subsequent rows used to confirm closing are excluded. A row that fails the end condition resets both the duration and row count, and the window remains open.
 
-  Where `duration_time` is a positive time value. Supported time units are listed in [Time Units](../05-tdengine-sql/01-datatype.md#time-units) (milliseconds through weeks only). Examples: `TRUE_FOR(10m)`, `TRUE_FOR(COUNT 100)`, `TRUE_FOR(start(COUNT 2))`, `TRUE_FOR(end(3s))`, `TRUE_FOR(5s, start(COUNT 2), end(COUNT 3))`. `start(...)` and `end(...)` are only supported for single-condition `EVENT_WINDOW`.
+  Where `duration_time` is a positive time value. Supported time units are listed in [Time Units](../05-tdengine-sql/01-datatype.md#time-units) (milliseconds through weeks only). Examples: `TRUE_FOR(10m)`, `TRUE_FOR(COUNT 100)`, `TRUE_FOR(start(COUNT 2))`, `TRUE_FOR(end(3s))`, `TRUE_FOR(5s, start(COUNT 2), end(COUNT 3))`. For event windows, `start(...)` and `end(...)` require a single opening condition. Single-level `STATE_WINDOW` also supports these roles, with the semantics described under state window triggers.
 
 ```sql
 CREATE STREAM s_tag_event
@@ -333,7 +351,7 @@ The window-level filter and the limits inside `START(...)` and `END(...)` all su
 - Duration is measured using the timestamps of the data evaluated by the window, not elapsed system time. For example, if the first matching row is timestamped `10:00:00`, a later matching row timestamped at least `10:01:00` is needed to satisfy `START(1m)`. Without new data, waiting 1 minute does not confirm opening.
 - Consecutive rows must all satisfy the corresponding condition; a fixed sampling interval is not required. An interruption resets both duration and row count, which restart at the next matching row.
 - If `START(...)` or `END(...)` is omitted, the first row satisfying the corresponding condition opens or closes the window. Omitting the window-level `limit_expr` adds no filter on the whole window's duration or row count. Commas separate the three parameters; they do not mean logical `OR`.
-- `START(...)` / `END(...)` do not apply to `STATE_WINDOW` or to start event trees with multiple conditions described in the next section. A single Boolean start expression containing `AND` / `OR` is still a single start condition.
+- `START(...)` / `END(...)` apply to single-level `STATE_WINDOW` and single-condition `EVENT_WINDOW`. They do not support start event trees with multiple conditions described in the next section or nested state windows. A single Boolean start expression containing `AND` / `OR` is still a single start condition.
 
 This temperature alarm confirms opening after the temperature stays at or above 80 for at least 1 minute, confirms closing after 2 consecutive rows below 80, and outputs statistics only on closing:
 
@@ -633,6 +651,16 @@ A computation task is the calculation executed by the stream after an event is t
 - Each trigger group’s computation results are written into the same output table (subtable or regular table) for that group: If the query also contains a GROUP BY clause, records with the same primary key in the grouped results will overwrite each other. If grouping is required, it is recommended to define a composite primary key for the output table.
 - **Table functions are not supported in computation tasks**: A `TABLE(...)` table function cannot be used in the `FROM` clause of a computation task.
 
+A computation query can omit `FROM` when it uses only constants and placeholders available for the trigger. For example, suppose `src` has a timestamp column `ts` and a state column `phase`. The stream below uses `FROM src` to detect state changes. Each time a state window closes, the computation query returns one row with the window start time and the integer `1`, regardless of how many source rows the window contains.
+
+```sql
+CREATE STREAM phase_marker STATE_WINDOW(phase) FROM src
+  STREAM_OPTIONS(EVENT_TYPE(WINDOW_CLOSE)) INTO phase_events
+  AS SELECT _twstart + 0s AS output_timestamp, CAST(1 AS INT) AS flag;
+```
+
+Adding `WHERE 1 = 0` to this computation query gives zero rows. A condition that references a source column, such as `WHERE ts > _twstart`, requires a `FROM` clause in the computation query. Stream computation queries that omit `FROM` do not support `CLIENT_VERSION()`, `CURRENT_USER()`, `SERVER_STATUS()`, `SERVER_VERSION()`, or `DATABASE()`.
+
 #### Placeholders
 
 When performing calculations, you may need to use contextual information from the trigger event. In SQL statements, these are represented as placeholders, which are replaced with constant values at execution time for each calculation. Placeholders include:
@@ -692,13 +720,14 @@ Control options are used to manage trigger and computation behavior. Multiple op
 - DELETE_RECALC specifies that data deletions in the trigger table (including when a child table is dropped) should trigger automatic recomputation. This can only be set if the trigger type supports automatic recomputation for deletions. By default, deletions are ignored. This is only needed when data deletions in the trigger table may affect computation results. For count windows, only windows whose sliding step is 1, such as `COUNT_WINDOW(1)` and `COUNT_WINDOW(n, 1)`, support this option. Count windows whose sliding step is not 1 do not support it.
 - DELETE_OUTPUT_TABLE ensures that when a subtable in the trigger table is deleted, its corresponding output subtable is also deleted. It applies only to streams grouped by subtable and does not apply to `PARTITION BY` tag grouping or `ROLLUP BY` rollup tag grouping. Default: If not specified, deleting a subtable does not delete its output subtable.
 - FILL_HISTORY[(start_time)] triggers historical data computation starting from start_time (event time). Default: If not specified, computation starts from the earliest record. If neither FILL_HISTORY nor FILL_HISTORY_FIRST is specified, historical computation is disabled. Cannot be used together with FILL_HISTORY_FIRST. Not supported in PERIOD (scheduled trigger) mode.
-- FILL_HISTORY_FIRST[(start_time)] triggers historical data computation with priority, starting from start_time (event time). Default: If not specified, computation starts from the earliest record. Suitable when historical data must be processed strictly in time order, and real-time computation should not begin until historical processing is complete. Cannot be used together with FILL_HISTORY. Not supported in PERIOD (scheduled trigger) mode.
+- FILL_HISTORY_FIRST[(start_time)] triggers historical data computation with priority, starting from start_time (event time). Default: If not specified, computation starts from the earliest record. Suitable when historical data must be processed strictly in time order, and real-time computation should not begin until historical processing is complete. With effective state-window `START`/`END` thresholds, the entire task's historical state handoff must finish before real-time notifications begin, even when using FILL_HISTORY. Cannot be used together with FILL_HISTORY. Not supported in PERIOD (scheduled trigger) mode.
+  At the end of either backfill mode, an eligible non-nested EVENT window still open at the last historical sample closes at that sample. With `FILL_HISTORY`, if the first real-time close triggers recalculation of that window, its end can move. An output table keyed by `_twstart` can update the same row. Using `_twend` as the primary timestamp can produce a second row.
 - CALC_NOTIFY_ONLY sends computation results as notifications only, without saving them to the output table. Default: If not specified, results are saved to the output table.
 - LOW_LATENCY_CALC ensures low-latency computation or notification after each trigger. Processing starts immediately. This option guarantees the timeliness of real-time stream processing, but at the cost of lower efficiency and potentially higher resource usage. It is recommended only for workloads with strict real-time requirements. By default, if not specified, computation may be deferred and performed in batches to achieve better resource efficiency.
-- PRE_FILTER(expr) specifies data filtering on the trigger table before evaluation. Only rows that meet the condition will be considered for triggering. The expr can include columns, tags, constants, and scalar or logical operations. Example: `col1 > 0` ensures that only rows where col1 is positive will be evaluated. Default: If not specified, no pre-filtering is applied.
+- PRE_FILTER(expr) specifies data filtering on the trigger table before evaluation. Only rows that meet the condition will be considered for triggering. The expr can include columns, tags, constants, and scalar or logical operations. A subquery in this expression raises a compilation error. Example: `col1 > 0` ensures that only rows where col1 is positive will be evaluated. Default: If not specified, no pre-filtering is applied.
 - FORCE_OUTPUT forces an output row even when a trigger produces no computation result. In this case, all columns except constants (including constant-treated columns) will be set to NULL. More fill strategies will be added in future releases.
 - MAX_DELAY(delay_time) defines the maximum waiting time (processing time) before a window is forcibly triggered if it has not yet closed. Starting from the time a window opens, a trigger will be generated at every interval of delay_time if the window remains open. Non-window triggers automatically ignore this option. If a TRUE_FOR condition is specified and its duration is greater than MAX_DELAY, the MAX_DELAY setting still applies even if the window ultimately does not satisfy the TRUE_FOR condition. delay_time may be a time literal or a duration tag column name. For literals, supported units are seconds (s), minutes (m), hours (h), days (d). Minimum value: 3 seconds, with an accuracy tolerance of about 1 second. If computation time exceeds delay_time, intermediate MAX_DELAY triggers are skipped. Note: WATERMARK is evaluated before window determination. This may cause cases where MAX_DELAY is set but no trigger occurs, because the window never actually opened.
-- **TRUE_FOR / MAX_DELAY with tag columns**: In window triggers, `TRUE_FOR` (including `start(...)`, `end(...)`, and `AND`/`OR` combinations) may use supertable tag column names instead of `duration_time` or `COUNT n`; `MAX_DELAY` may reference a duration tag the same way. Duration tags accept strings (e.g. `'3s'`) or integers in the database's time precision (`ms`, `us`, or `ns`); count tags must be positive integers. Referenced tags must appear in `PARTITION BY` unless it contains `tbname`. When `PARTITION BY` contains `tbname`, omitted threshold tags are added internally and support `SET TAG` updates; explicitly partitioned tags still reject `SET TAG`. An invalid or null tag value is logged as an error and treated as 0, so processing for that group continues without affecting other groups. Local `TRUE_FOR` on start-event-tree leaves and nested `WINDOW(...)` triggers do not support tag thresholds.
+- **TRUE_FOR / MAX_DELAY with tag columns**: In window triggers, `TRUE_FOR` (including event-window `start(...)` and `end(...)` and `AND`/`OR` combinations) may use supertable tag column names instead of `duration_time` or `COUNT n`; state-window `START`/`END` thresholds do not accept tags. `MAX_DELAY` may reference a duration tag the same way. Duration tags accept strings (e.g. `'3s'`) or integers in the database's time precision (`ms`, `us`, or `ns`); count tags must be positive integers. Referenced tags must appear in `PARTITION BY` unless it contains `tbname`. When `PARTITION BY` contains `tbname`, omitted threshold tags are added internally and support `SET TAG` updates; explicitly partitioned tags still reject `SET TAG`. An invalid or null tag value is logged as an error and treated as 0, so processing for that group continues without affecting other groups. Local `TRUE_FOR` on start-event-tree leaves and nested `WINDOW(...)` triggers do not support tag thresholds.
 - EVENT_TYPE(event_types) specifies the types of events that can trigger a window. Multiple types may be selected. Default: WINDOW_CLOSE. Not applicable for sliding triggers without INTERVAL or for periodic (PERIOD) triggers (automatically ignored). Options:
   - WINDOW_OPEN: Window start event.
   - WINDOW_CLOSE: Window close event.
@@ -751,7 +780,7 @@ Details:
   - For `PERIOD` and plain `SLIDING` triggers, the notification payload uses `ON_TIME` as its `eventType`. `ON_TIME` is a payload value and cannot be specified in the `ON (...)` list.
 - [WHERE condition]: Filters notification content by computation result row, retaining only rows for which the condition is `TRUE`. Rows for which it is `FALSE` or `NULL` are excluded. If no result rows from a computation match, no result notification is sent for that computation. The condition may reference only columns or expressions output by the computation query (including aliases defined in `SELECT`) and constants. It cannot directly reference source columns that the query does not output. A stream using this condition must include an `AS subquery` computation statement.
 - [NOTIFY_OPTIONS(notify_option[|notify_option])]: Optional. Specifies notification behavior. The currently supported option is:
-  - NOTIFY_HISTORY: Send notifications during historical computation. Default: not sent.
+  - NOTIFY_HISTORY: Send notifications during historical computation. Default: not sent. A recalculated event window can send another `WINDOW_CLOSE` with the same `triggerId` and a revised `windowEnd`. Consumers tracking the final bounds should update the stored end for that ID.
   - `ON_FAILURE_PAUSE` is not currently supported; see [Rules and Limitations](./02-instructions.md#rules-and-limitations).
 
 Notification URLs support both `ws://` and `wss://`. For `wss://`, the server certificate must be valid, trusted, and match the hostname in the URL. When connecting by IP address, the certificate must include that IP address in its Subject Alternative Name (SAN). Certificate validation does not affect plain `ws://` connections.
@@ -989,6 +1018,38 @@ These fields apply only when eventType is IDLE or RESUME.
   - idleDurationMs: Long integer. The total duration from idle start to resume in milliseconds, calculated using the monotonic clock.
 
 The IDLE and RESUME events of the same idle cycle for a group share the same `triggerId`, allowing external systems to correlate the two events.
+
+## Preview Stream Output Columns
+
+Prefix a complete `CREATE STREAM` statement with `DESCRIBE` to inspect the calculation query's output columns before creating the stream. The preview reads only the metadata needed to compile the definition. It checks the current user's permissions and compatibility with an existing target table. If compilation fails, it returns the same compilation error as `CREATE STREAM`. To create the stream, process data, and send any configured notifications, run `CREATE STREAM` separately.
+
+For a `FILE(...)` source, the preview uses the column declaration, which can contain up to 4096 columns. The CSV file is opened and its rows are checked when you run `CREATE STREAM`.
+
+For example, suppose database `db` uses millisecond precision and contains the source table `src(ts TIMESTAMP, v INT)`. The following statement previews the window start and row count for each minute, with `db.dst` as the proposed target table.
+
+```sql
+DESCRIBE CREATE STREAM db.s INTERVAL(1m) SLIDING(1m) FROM db.src
+INTO db.dst (ts, samples)
+AS SELECT _twstart AS window_start, COUNT(*) AS sample_count FROM %%trows;
+```
+
+| field | type | length | precision | scale | is_timestamp |
+| --- | --- | --- | --- | --- | --- |
+| window_start | TIMESTAMP | 8 | 3 | NULL | true |
+| sample_count | BIGINT | 8 | NULL | NULL | false |
+
+The result contains one row per visible output column in `SELECT` list order. In the example, `field` contains the query aliases `window_start` and `sample_count`. The `INTO` names `ts` and `samples` identify the target columns. A valid notification-only stream that omits the `AS` query returns zero rows with the same six fields.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `field` | VARCHAR | Query alias or output column name inferred by the engine. |
+| `type` | VARCHAR | SQL base type name, such as `TIMESTAMP` or `DECIMAL`. |
+| `length` | INT | Uses the same units as table `DESCRIBE`. Fixed-width types use bytes, `VARCHAR` and `VARBINARY` use the maximum content length in bytes, and `NCHAR` uses characters. |
+| `precision` | INT | Total digits `p` for `DECIMAL(p,s)`. For timestamps, the number of fractional second digits is 3, 6, or 9 for millisecond, microsecond, or nanosecond precision. Other types return `NULL`. |
+| `scale` | INT | Fractional digits `s` for `DECIMAL(p,s)`, including 0. Other types return `NULL`. |
+| `is_timestamp` | BOOL | `true` for every `TIMESTAMP` output column, regardless of its position. |
+
+You can preview a definition using an existing stream name. Even with `IF NOT EXISTS`, the preview fully validates the submitted definition.
 
 ## Delete a Stream
 

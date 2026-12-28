@@ -165,5 +165,17 @@ int main(int argc, char *argv[]) {
   int32_t ret = shellExecute(argc, argv);
   shellAutoExit();
 
+  // Release the client environment here, while its worker threads are still
+  // alive.  Returning from main is not enough: taos_cleanup is registered with
+  // atexit *inside the client DLL*, so on Windows it runs during
+  // DLL_PROCESS_DETACH, after ExitProcess has already terminated the client's
+  // background threads (heartbeat, async logger, ...).  A thread killed while
+  // holding the log file rwlock in taosWriteFile leaves that lock held forever,
+  // and the cleanup's own first log line then blocks on it - the "taos -c cfg
+  // -f file never returns" hang of a one-shot run.  Interactive mode has always
+  // avoided this by calling taos_cleanup() from shellExit(); do the same on the
+  // batch path.  The detach-time atexit invocation is a no-op afterwards
+  // because beginAsyncWorkShutdown() only succeeds once.
+  taos_cleanup();
   return ret;
 }

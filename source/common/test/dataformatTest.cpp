@@ -2482,11 +2482,12 @@ TEST(testCase, secRowValidateKvColumnLookupAndBlob) {
 
 TEST(testCase, RawBlockNcharValidationIgnoresProcessCharset) {
   struct CharsetGuard {
-    void *previous = tsCharsetCxt;
-    ~CharsetGuard() { tsCharsetCxt = previous; }
+    void *previous = atomic_load_ptr(&tsCharsetCxt);
+    ~CharsetGuard() { atomic_store_ptr(&tsCharsetCxt, previous); }
   } guard;
-  tsCharsetCxt = taosConvInit("GBK");
-  ASSERT_NE(nullptr, tsCharsetCxt);
+  void *charset = taosConvInit("GBK");
+  ASSERT_NE(nullptr, charset);
+  atomic_store_ptr(&tsCharsetCxt, charset);
   for (uint32_t cp : {0x1f600U, 0xd800U, 0x110000U}) {
     SColData col = {};
     tColDataInit(&col, 1, TSDB_DATA_TYPE_NCHAR, 0);

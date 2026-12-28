@@ -1,0 +1,9 @@
+{
+  "label": "OPC UA",
+  "position": 0,
+  "collapsed": true,
+  "link": {
+    "type": "doc",
+    "id": "index"
+  }
+}

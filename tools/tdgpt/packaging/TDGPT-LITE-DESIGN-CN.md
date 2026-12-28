@@ -713,6 +713,8 @@ taosanodectl model status [<model_name|all>]
 
 模型启动的默认 readiness 期限由 `taosanode.config.py` 中的 `timeouts["model_startup"]` 控制，默认值为 300 秒。该值是模型进程创建后到端口就绪的总期限，不是单次 TCP 连接超时；单次 TCP 探测仍为 1 秒。模型进程若在期限内提前退出，启动立即失败并输出模型日志路径及日志尾部。`model start --timeout` 仅覆盖本次命令，不修改配置文件。
 
+`taosanodectl -V` / `--version` 保留软件版本 banner，并在下一行输出 `Commit: <完整源码 SHA>`。Linux 和 Windows 的 Full/Lite 产品打包脚本从实际源码目录读取 Git HEAD，将其写入程序目录 `lib/taosanalytics/build-info.json`；Docker 安装同一代码包时沿用该记录。命令只读取包内版本声明和构建元数据，不导入算法依赖，也不在安装机器上运行 Git。使用不含 Git 信息的源码归档构建时，打包器告警并记录 `unknown`；元数据缺失、损坏或 SHA 不合法时，命令仍显示软件版本，commit 显示 `unknown`。SHA 标识打包源码的 HEAD，不包含未提交修改；正式发版应使用可追溯的干净源码提交。该元数据随程序升级替换，不存入保留用户配置的 `cfg` 目录，也不代表主 venv、TSFM runtime 或模型权重的版本。
+
 `resource check` 只比较发布清单和本地状态，不下载或修改资源，并输出模型标识、模型版本、digest、归档大小、状态和备注；它用于展示可下载模型列表。`resource apply` 按发布清单同步下载并显式安装或升级资源。`resource import` 导入本地包。`resource list` 不访问远端，输出本机已安装模型的上述元数据、部署时间、安装状态、服务状态、PID 和端口，并合并当前下载/导入任务的状态和进度。资源不存在或校验失败时返回非零，并保留当前可用版本。
 
 对外展示时，`resource check` 的资源状态使用 `missing`、`installed`、`outdated`、`downloading` 和 `failed`；`resource list` 的服务状态使用 `running`、`stopped`，任务进行中可显示 `downloading`、`verifying` 或 `importing`。`check` 表示“发布清单中有什么以及本机是否满足”，`list` 表示“本机现在有什么以及正在做什么”，二者都不会隐式下载资源。
@@ -798,6 +800,10 @@ taosanodectl resource check --format json
 
 已完成任务的显式回滚还要求当前环境摘要仍与该任务目标一致；已自动回滚的任务再恢复时，当前环境必须仍匹配原环境摘要。通过原有 import/apply 等入口独立安装其他环境后，旧任务恢复会拒绝，不能覆盖后装版本。中断任务允许正式环境缺失或不完整，以支持半切换恢复。回滚时若正式路径已经完整匹配旧环境摘要，直接复用旧环境并恢复原运行模型，不再复制整份快照；只有环境确实需要恢复时才复制。历史 `interrupted` 下载记录不作为永久升级阻塞项，正在执行的任务和实际资源操作仍受状态检查与生命周期锁保护。恢复请求若直接完成准备阶段清理，返回 HTTP 200 及终态；只有真正排队的恢复任务返回 HTTP 202。
 
+自动失败回滚恢复升级开始时运行的模型；用户对已完成升级主动调用 recover 时，改为恢复发起回滚时正在运行的模型。后者在停止模型前持久化为 `recovery_running_models`，回滚中断后的重试复用该集合（包括空集合），避免意外重启已由用户停止的模型或遗漏升级后新启动的模型。已经成功回滚的任务重复 recover 返回原终态，不再次停止模型；当前环境摘要仍须匹配旧环境，以拒绝过期恢复。
+
+历史快照由管理员显式清理，不自动按时间删除。`taosanodectl resource snapshots` 查询任务快照路径、大小、状态、是否仍可恢复及保护原因；`taosanodectl resource snapshots-cleanup` 默认仅预览，增加 `--apply` 才执行删除。对应接口为 GET `/api/v1/foundation-models/runtime/snapshots` 和 POST `/api/v1/foundation-models/runtime/snapshots/cleanup`，POST `{}` 预览、`{"apply":true}` 执行。查询与清理均使用生命周期锁，存在未解决的维护任务时拒绝执行。仅清理已被后续任务取代、状态为 completed 且备份完成的快照；最新任务、失败或中断任务、未完成备份全部保留。删除前校验快照必须位于该任务固定的 `.tsfm-rollback-<task-id>` 路径且不是符号链接，任务记录保留并记录删除时间。未登记目录、正式 runtime、下载缓存和模型权重不属于此清理范围。
+
 #### 10.4.3 Python 配套升级、配置兼容与验收边界
 
 TSFM manifest 中的 `python_version` 保留构建时的完整版本用于追溯。运行时允许相同 major/minor 且不低于构建版本的正式补丁版本，例如 `3.12.12 → 3.12.16`；不同 major/minor、补丁降级、非正式版本、解释器不存在或执行失败均拒绝。平台、架构、导入完成标记及依赖锁摘要检查不变。此规则只判断解释器版本，不证明任意未来补丁或所有依赖均已通过验收。TSFM 依赖升级与基础 Python 升级分别登记 release、manifest、依赖锁和验证记录。
@@ -810,7 +816,7 @@ TSFM manifest 中的 `python_version` 保留构建时的完整版本用于追溯
 
 已有实例需要显式更新 TSFM 时，沿用 `resource check/apply/import` 与 10.4 的托管升级入口。离线可在停止模型 worker 后执行 `taosanodectl resource import --package <对应平台归档> --expected-sha256 <清单摘要> --replace`，再执行 `resource verify tsfm_runtime` 并验收模型。在线下载仅由管理员明确执行相关下载/升级命令触发；Docker 启动和普通安装不会因本次补丁版本兼容修复自动下载、迁移或替换 TSFM。跨 minor 或基础 Python 变化的回滚需要保留匹配的旧 Python、主程序、主 venv 和资源状态，单独保留旧 TSFM 包不足以恢复整套环境。
 
-完整依赖兼容性、各受支持模型的推理、Linux x64/arm64 与 Windows x64 安装，以及 Docker 卷持久化行为，属于正式发布前的测试验收；还应覆盖相同摘要重复请求、并发启停、错误摘要、Python 版本不匹配、停止超时、升级和回滚中断、服务重启及旧版本恢复。PyArrow/glibc 等依赖兼容性是独立发布门禁，升级接口通过回归不代表新制品已通过发布验收，也不代表基础 Python 已支持在线升级。
+完整依赖兼容性、各受支持模型的推理、Linux x64/arm64 与 Windows x64 安装，以及 Docker 卷持久化行为，属于正式发布前的测试验收；正式发布前必须使用交付的共享 TSFM runtime 对六个官方模型（`chronos`、`moirai`、`moment`、`tdtsfm`、`timemoe`、`timesfm`）逐个执行真实 `model start`，确认进程和端口就绪并完成实际推理，不得只验证函数注册、mock `Popen` 或 Flask 测试客户端。还应覆盖相同摘要重复请求、并发启停、错误摘要、Python 版本不匹配、停止超时、升级和回滚中断、服务重启及旧版本恢复。PyArrow/glibc 等依赖兼容性是独立发布门禁，升级接口通过回归不代表新制品已通过发布验收，也不代表基础 Python 已支持在线升级。
 
 ## 11. 实施阶段
 

@@ -398,6 +398,13 @@ typedef struct SFunctParam {
   int32_t  type;
   SColumn* pCol;
   SVariant param;
+  // Copied from SValueNode. A fixed parameter (e.g. top's K, percentile's pct) is not a
+  // data column and must not be materialized for row-based processing.
+  bool notReserved;
+  // Type modifiers of a literal parameter; a materialized constant column needs them
+  // (e.g. decimal scale, timestamp precision).
+  int8_t scale;
+  int8_t precision;
 } SFunctParam;
 
 // the structure for sql function in select clause
@@ -530,6 +537,14 @@ int32_t taosGenCrashJsonMsg(int signum, char** pMsg, int64_t clusterId, int64_t 
 #define SHOW_VAR_PRIV_ALL (SHOW_VAR_PRIV_SYSTEM | SHOW_VAR_PRIV_SECURITY | SHOW_VAR_PRIV_AUDIT | SHOW_VAR_PRIV_DEBUG)
 
 int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask);
+
+// colMaskSet is 0 when the caller needs every column; otherwise bit (colId - 1) of colMask
+// marks a column that must be built. The helper compares the block column index `col`
+// against the mask bit directly, so callers must pass startCol = firstColId - 1 (the only
+// current masked caller, ins_dnode_variables, satisfies this with startCol = 1). Unrequested
+// columns are emitted as NULL, keeping the row count and the remaining columns unchanged.
+int32_t dumpConfToDataBlockEx(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask,
+                              bool colMaskSet, const uint8_t* colMask);
 
 #define TSMA_RES_STB_POSTFIX          "_tsma_res_stb_"
 #define MD5_OUTPUT_LEN                32

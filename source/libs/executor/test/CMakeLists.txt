@@ -232,3 +232,36 @@ TARGET_INCLUDE_DIRECTORIES(
         PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
 )
 add_test(NAME vtbScanRedeployTests COMMAND vtbScanRedeployTests)
+
+ADD_EXECUTABLE(vtbRefCachePolicyTests vtbRefCachePolicyTests.cpp)
+DEP_ext_gtest(vtbRefCachePolicyTests)
+if(BUILD_TEST)
+        target_compile_definitions(vtbRefCachePolicyTests PRIVATE BUILD_TEST)
+endif()
+TARGET_LINK_LIBRARIES(
+        vtbRefCachePolicyTests
+        PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+        vtbRefCachePolicyTests
+        PUBLIC "${TD_SOURCE_DIR}/include/common"
+        PRIVATE "${TD_SOURCE_DIR}/include/util"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
+add_test(NAME vtbRefCachePolicyTests COMMAND vtbRefCachePolicyTests)
+
+ADD_EXECUTABLE(sysTableCondTests sysTableCondTests.cpp)
+DEP_ext_gtest(sysTableCondTests)
+if(BUILD_TEST)
+        target_compile_definitions(sysTableCondTests PRIVATE BUILD_TEST)
+endif()
+TARGET_LINK_LIBRARIES(
+        sysTableCondTests
+        PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+        sysTableCondTests
+        PUBLIC "${TD_SOURCE_DIR}/include/common"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
+add_test(NAME sysTableCondTests COMMAND sysTableCondTests)
