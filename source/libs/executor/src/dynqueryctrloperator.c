@@ -3999,10 +3999,7 @@ static int32_t buildDbVgInfoMap(SOperatorInfo* pOperator, SMsgCb* pMsgCb, SName*
   // dataInserter/virtualtag for this request. Fall back to the plan endpoint
   // only when the executor context is unavailable.
   SEpSet mnodeEpSet = pScanResInfo->vtbScan.epSet;
-  SEpSet currentEpSet = {0};
-  if (getCurrentMnodeEpset(&currentEpSet) == TSDB_CODE_SUCCESS && currentEpSet.numOfEps > 0) {
-    mnodeEpSet = currentEpSet;
-  }
+  execPreferCurrentMnodeEpset(&mnodeEpSet);
 
   code = dynVtbRpcSend(pMsgCb->clientRpc, &mnodeEpSet, pMsgSendInfo, pCtx);
   QUERY_CHECK_CODE(code, lino, _return);
@@ -8150,6 +8147,7 @@ static int32_t initVtbScanInfo(SDynQueryCtrlOperatorInfo* pInfo, SMsgCb* pMsgCb,
   pInfo->vtbScan.uid = pPhyciNode->vtbScan.uid;
   pInfo->vtbScan.suid = pPhyciNode->vtbScan.suid;
   pInfo->vtbScan.epSet = pPhyciNode->vtbScan.mgmtEpSet;
+  execPreferCurrentMnodeEpset(&pInfo->vtbScan.epSet);
   pInfo->vtbScan.acctId = pPhyciNode->vtbScan.accountId;
   pInfo->vtbScan.dstPrecision = pPhyciNode->node.pOutputDataBlockDesc != NULL
                                     ? pPhyciNode->node.pOutputDataBlockDesc->precision

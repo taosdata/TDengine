@@ -749,13 +749,16 @@ static int32_t ensureRefTagsResolved(SOperatorInfo* pOperator) {
     return TSDB_CODE_INVALID_PARA;
   }
 
+  SEpSet mnodeEpSet = pPhy->mgmtEpSet;
+  execPreferCurrentMnodeEpset(&mnodeEpSet);
+
   SRefChainCtx ctx = {0};
   ctx.vnode = pVScan->base.readHandle.vnode;
   ctx.pAPI = &pTaskInfo->storageAPI;  // task-level API; the scan-local readHandle.api may be unset
   ctx.accountId = pPhy->scan.tableName.acctId;
   ctx.txnId = pTaskInfo->txnId;
   ctx.clientRpc = pTaskInfo->pMsgCb->clientRpc;
-  ctx.pMnodeEpSet = &pPhy->mgmtEpSet;
+  ctx.pMnodeEpSet = &mnodeEpSet;
   ctx.reqId = pTaskInfo->id.queryId;
   ctx.pTaskInfo = pTaskInfo;
   // per-instance RPC caches: without them every const-ref tag re-fetches its source

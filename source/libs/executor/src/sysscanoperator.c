@@ -11314,6 +11314,14 @@ static void sysTableScanSetRetrieveCols(SSysTableScanInfo* pInfo) {
   pInfo->req.colMaskSet = 1;
 }
 
+// System tables served by a dnode instead of an MNode. The same classification selects the RPC
+// target and decides whether the scan keeps the plan endpoint, so keep both uses on this
+// predicate.
+static bool sysTableTargetsDnode(const char* name) {
+  return strcasecmp(name, TSDB_INS_TABLE_DNODE_VARIABLES) == 0 ||
+         strcasecmp(name, TSDB_INS_TABLE_CPU_ALLOCATION) == 0;
+}
+
 static SSDataBlock* sysTableScanFromMNode(SOperatorInfo* pOperator, SSysTableScanInfo* pInfo, const char* name,
                                           SExecTaskInfo* pTaskInfo) {
   int32_t code = TSDB_CODE_SUCCESS;
@@ -11356,10 +11364,7 @@ static SSDataBlock* sysTableScanFromMNode(SOperatorInfo* pOperator, SSysTableSca
       return NULL;
     }
 
-    int32_t msgType =
-        (strcasecmp(name, TSDB_INS_TABLE_DNODE_VARIABLES) == 0 || strcasecmp(name, TSDB_INS_TABLE_CPU_ALLOCATION) == 0)
-            ? TDMT_DND_SYSTABLE_RETRIEVE
-            : TDMT_MND_SYSTABLE_RETRIEVE;
+    int32_t msgType = sysTableTargetsDnode(name) ? TDMT_DND_SYSTABLE_RETRIEVE : TDMT_MND_SYSTABLE_RETRIEVE;
 
     // Allocate a lightweight wrapper that holds only the ref ID; the callback
     // frees it via paramFreeFp = taosAutoMemoryFree after the callback returns.
@@ -11737,6 +11742,14 @@ int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNo
       goto _error;
     }
     pInfo->self = refId;
+  }
+
+  // The plan endpoint is a client-side snapshot. In a single-node deployment reached through a
+  // public/NAT entry it holds the client's entry address, which the server cannot reach from
+  // itself, so the MNode RPCs below use this node's current MNode endpoints instead. Dnode-bound
+  // system tables (TDMT_DND_SYSTABLE_RETRIEVE) keep the endpoint the planner selected for them.
+  if (!sysTableTargetsDnode(name)) {
+    execPreferCurrentMnodeEpset(&pInfo->epSet);
   }
 
   pInfo->pSubTableListInfo = pTableListInfo;
@@ -12709,3 +12722,10 @@ _exit:
   taosArrayDestroy(pIdList);
   return code;
 }
+
+#if defined(BUILD_TEST)
+SEpSet* sysTableScanTestGetEpSet(SOperatorInfo* pOperator) {
+  SSysTableScanInfo* pInfo = NULL != pOperator ? (SSysTableScanInfo*)pOperator->info : NULL;
+  return NULL != pInfo ? &pInfo->epSet : NULL;
+}
+#endif
