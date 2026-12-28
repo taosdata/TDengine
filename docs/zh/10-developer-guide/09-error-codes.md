@@ -748,6 +748,16 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x8000401B | Invalid TMQ commit cursor                    | commit cursor 为空、截断、版本不支持或内部字段非法                                  | 重新 poll 并导出新的 commit cursor |
 | 0x8000401C | TMQ commit cursor target mismatch            | commit cursor 的 topic、group 或 vgroup 与当前 consumer assignment 不一致           | 从当前 consumer 重新 poll 并导出新 cursor |
 | 0x8000401D | TMQ commit cursor belongs to an expired session | commit cursor 来自旧 consumer、旧订阅或重平衡前代次                               | 等待新 consumer 重新分发后重新提交 cursor |
+| 0x8000401E | Continuous query completed | 连续查询已到达指定结束位置 | 停止拉取该 Topic，或调整连续查询的时间范围 |
+| 0x8000401F | Continuous query context lost | 当前连续查询窗口的执行上下文已丢失 | 按连续查询恢复流程重新执行当前窗口 |
+| 0x80004020 | Continuous query consumer group occupied | 连续查询消费组已有有效消费者 | 使用其他消费组，或等待原消费者退出 |
+| 0x80004021 | Continuous query consumer group does not exist | 指定的连续查询消费组不存在 | 检查消费组名称及当前订阅状态 |
+| 0x80004022 | Invalid continuous query time               | 连续查询的时间戳、时间范围、间隔或延迟无效 | 检查时间参数及数据库的时间精度 |
+| 0x80004023 | Continuous query time overflow              | 连续查询的时间换算或窗口计算超出可表示范围 | 缩小时间参数或调整时间精度 |
+| 0x80004024 | Continuous query operation is not supported  | 当前环境或配置不支持所请求的连续查询操作，例如平台不支持字符串时间输入或日历间隔 | 在该平台上使用整数毫秒及固定间隔，或者改用支持该操作的环境 |
+| 0x80004025 | Continuous query state is stale | 请求携带的连续查询实例、消费组或初始化状态已过期 | 重新获取当前连续查询定义及消费组状态 |
+| 0x80004026 | Continuous query source precision changed | 连续查询来源的当前时间精度与创建时固化的精度不一致 | 检查来源变更，并按当前精度重新创建连续查询 Topic |
+| 0x80004027 | Continuous query topics cannot be mixed with ordinary topics in one subscription | 同一订阅中同时包含连续查询 Topic 和普通 Topic | 分别使用不同的订阅或消费者组订阅连续查询 Topic 和普通 Topic |
 
 #### 审计
 

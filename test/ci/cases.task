@@ -1192,6 +1192,12 @@
 ,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/03-MQTT/test_mqtt_qos.py
 ,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/03-MQTT/test_mqtt_special.py
 ,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/03-MQTT/test_mqtt_rb.py
+## CQ
+,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/test_cq_compatibility.py
+,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/test_cq_lifecycle.py
+,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/test_cq_progress.py
+,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/test_cq_query.py
+,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/test_cq_seek_sql.py
 # 18-StreamProcessing
 ## 01-Snode
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/01-Snode/test_snode_mgmt_basic.py -N 8

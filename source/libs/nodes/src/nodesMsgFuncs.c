@@ -2647,6 +2647,10 @@ enum {
   DOWNSTREAM_SOURCE_CODE_PRODUCER_QUERY_ID,
   DOWNSTREAM_SOURCE_CODE_LOCAL_EXEC,
   DOWNSTREAM_SOURCE_CODE_FOLLOWER_READ,
+  DOWNSTREAM_SOURCE_CODE_CQ_MODE,
+  DOWNSTREAM_SOURCE_CODE_CQ_VERSION,
+  DOWNSTREAM_SOURCE_CODE_CQ_FETCH_ROLE,
+  DOWNSTREAM_SOURCE_CODE_CQ_STARTUP_ID,
   DOWNSTREAM_SOURCE_CODE_BLOCK_HANDOFF,
 };
 
@@ -2718,6 +2722,18 @@ static int32_t downstreamSourceNodeToMsg(const void* pObj, STlvEncoder* pEncoder
   }
   if (TSDB_CODE_SUCCESS == code && pNode->allowFollowerRead) {
     code = tlvEncodeBool(pEncoder, DOWNSTREAM_SOURCE_CODE_FOLLOWER_READ, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->cqMode != CQ_QUERY_MODE_NONE) {
+    code = tlvEncodeI8(pEncoder, DOWNSTREAM_SOURCE_CODE_CQ_MODE, pNode->cqMode);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->cqVersion != 0) {
+    code = tlvEncodeI8(pEncoder, DOWNSTREAM_SOURCE_CODE_CQ_VERSION, pNode->cqVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->cqFetchRole != CQ_FETCH_ROLE_NONE) {
+    code = tlvEncodeI8(pEncoder, DOWNSTREAM_SOURCE_CODE_CQ_FETCH_ROLE, pNode->cqFetchRole);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->cqStartupId != 0) {
+    code = tlvEncodeI64(pEncoder, DOWNSTREAM_SOURCE_CODE_CQ_STARTUP_ID, pNode->cqStartupId);
   }
   // Written unconditionally, for the same reason as the physi node field: the decoder starts from
   // UNSET, so omitting COPY would make a decided source look undecided. A receiver built before
@@ -2808,6 +2824,18 @@ static int32_t msgToDownstreamSourceNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case DOWNSTREAM_SOURCE_CODE_FOLLOWER_READ:
         code = tlvDecodeBool(pTlv, &pNode->allowFollowerRead);
+        break;
+      case DOWNSTREAM_SOURCE_CODE_CQ_MODE:
+        code = tlvDecodeI8(pTlv, &pNode->cqMode);
+        break;
+      case DOWNSTREAM_SOURCE_CODE_CQ_VERSION:
+        code = tlvDecodeI8(pTlv, &pNode->cqVersion);
+        break;
+      case DOWNSTREAM_SOURCE_CODE_CQ_FETCH_ROLE:
+        code = tlvDecodeI8(pTlv, &pNode->cqFetchRole);
+        break;
+      case DOWNSTREAM_SOURCE_CODE_CQ_STARTUP_ID:
+        code = tlvDecodeI64(pTlv, &pNode->cqStartupId);
         break;
       case DOWNSTREAM_SOURCE_CODE_BLOCK_HANDOFF:
         code = tlvDecodeEnum(pTlv, &pNode->blockHandoff, sizeof(pNode->blockHandoff));

@@ -1149,16 +1149,26 @@ typedef struct SRestoreComponentNodeStmt {
   int32_t   parallel;
 } SRestoreComponentNodeStmt;
 
+typedef struct SCqTopicOptions {
+  SNode* pType;
+  SNode* pStart;
+  SNode* pEnd;
+  SNode* pInterval;
+  SNode* pDelay;
+} SCqTopicOptions;
+
 typedef struct SCreateTopicStmt {
-  ENodeType type;
-  char      topicName[TSDB_TOPIC_NAME_LEN];
-  char      subDbName[TSDB_DB_NAME_LEN];
-  char      subSTbName[TSDB_TABLE_NAME_LEN];
-  bool      ignoreExists;
-  int8_t    withMeta;
-  SNode*    pQuery;
-  SNode*    pWhere;
-  bool      reload;
+  ENodeType        type;
+  char             topicName[TSDB_TOPIC_NAME_LEN];
+  char             subDbName[TSDB_DB_NAME_LEN];
+  char             subSTbName[TSDB_TABLE_NAME_LEN];
+  bool             ignoreExists;
+  int8_t           withMeta;
+  SNode*           pQuery;
+  SNode*           pWhere;
+  bool             reload;
+  SCqTopicOptions* pCqOptions;
+  char*            pQuerySql;
 } SCreateTopicStmt;
 
 typedef struct SDropTopicStmt {
@@ -1175,6 +1185,12 @@ typedef struct SDropCGroupStmt {
   bool      ignoreNotExists;
   bool      force;
 } SDropCGroupStmt;
+
+typedef struct SSeekTopicStmt {
+  ENodeType type;
+  char      topicName[TSDB_TOPIC_NAME_LEN];
+  SNode*    pTime;
+} SSeekTopicStmt;
 
 typedef struct SAlterClusterStmt {
   ENodeType type;

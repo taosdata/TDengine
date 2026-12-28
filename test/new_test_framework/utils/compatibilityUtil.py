@@ -150,11 +150,12 @@ class CompatibilityBase:
     #
     # Same rule as tools/cicd tsdb-test-pipeline's hot stage in
     # source/taos-community/test/ci/run_upgrade_compat.sh: the LOWEST published
-    # version that shares the first three segments with the running build.
-    # Rolling upgrade only makes sense inside one major.minor.patch group -
-    # the client/server handshake compares exactly those three segments - and a
-    # freshly bumped group has no package until it is released.  Callers turn a
-    # None result into a skip, the same way test-compat-upgrade records
+    # version that shares the first three segments with the running build and
+    # is strictly older than it.  Rolling upgrade only makes sense inside one
+    # major.minor.patch group - the client/server handshake compares exactly
+    # those three segments - and a same-version pre-release package from a
+    # different major line is not a rolling baseline.  Callers turn a None
+    # result into a skip, the same way test-compat-upgrade records
     # "No rolling upgrade test needed" instead of failing.
     # ------------------------------------------------------------------
 
@@ -194,20 +195,28 @@ class CompatibilityBase:
         """Baseline version for a rolling upgrade, or None when none is usable.
 
         Args:
-            current_version: the running server version; only the first three
-                segments matter.
+            current_version: the running server version; the first three
+                segments select the patch group and the first four compare
+                versions.
 
         Returns:
-            The lowest published version in the same patch group, or None when
-            the group has no published package yet (caller skips) or no
-            enterprise downloader is available.
+            The lowest published version in the same patch group that is
+            strictly older than current_version, or None when the group has no
+            such package yet (caller skips) or no enterprise downloader is
+            available.
         """
         if _downloader is None:
             return None
         group = self._patchGroup(current_version)
+
+        def _version_key(version):
+            return tuple(int(part) for part in version.split(".")[:4])
+
+        currentKey = _version_key(current_version)
         candidates = [version for version in getattr(_downloader, "supported_versions", [])
-                      if self._patchGroup(version) == group]
-        candidates.sort(key=lambda version: [int(part) for part in version.split(".")])
+                      if self._patchGroup(version) == group
+                      and _version_key(version) < currentKey]
+        candidates.sort(key=_version_key)
         for version in candidates:
             if self._baselinePackagePublished(version):
                 tdLog.info(f"rolling upgrade baseline for {current_version}: {version}")

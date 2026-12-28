@@ -50,6 +50,7 @@ enum {
   RES_TYPE__TMQ_METADATA,
   RES_TYPE__TMQ_BATCH_META,
   RES_TYPE__TMQ_RAWDATA,
+  RES_TYPE__CQ,
 };
 
 #define SHOW_VARIABLES_RESULT_COLS       6
@@ -66,6 +67,7 @@ enum {
 #define TD_RES_TMQ_META(res)       (*(int8_t*)(res) == RES_TYPE__TMQ_META)
 #define TD_RES_TMQ_METADATA(res)   (*(int8_t*)(res) == RES_TYPE__TMQ_METADATA)
 #define TD_RES_TMQ_BATCH_META(res) (*(int8_t*)(res) == RES_TYPE__TMQ_BATCH_META)
+#define TD_RES_CQ(res)             (*(int8_t*)(res) == RES_TYPE__CQ)
 
 #define TSC_MAX_SUBPLAN_CAPACITY_NUM 1000
 
@@ -399,6 +401,28 @@ typedef struct {
   };
 } SMqRspObj;
 
+typedef struct SCqRspObj {
+  int8_t   resType;
+  int8_t   stopped;
+  int8_t   hasResultCommitOffset;
+  int8_t   consumerRefHeld;
+  int32_t  code;
+  char     errstr[ERROR_MSG_BUF_DEFAULT_SIZE];
+  char     topic[TSDB_TOPIC_FNAME_LEN];
+  char     db[TSDB_DB_FNAME_LEN];
+  int32_t  vgId;
+  int64_t  windowStart;
+  int64_t  windowEnd;
+  int64_t  resultCommitOffset;
+  int64_t  queryGeneration;
+  int64_t  instanceId;
+  int64_t  ownerEpoch;
+  int64_t  consumerRefId;
+  int8_t   ownsResInfo;
+  SReqResultInfo resInfo;
+  TAOS_RES* result;
+} SCqRspObj;
+
 typedef struct SReqRelInfo {
   uint64_t userRefId;
   uint64_t prevRefId;
@@ -448,6 +472,7 @@ typedef struct SRequestObj {
   char*                pDb;     // current database string
   char*                sqlOriginal;  // Unmodified SQL bytes for logs.
   char*                sqlstr;  // sql string
+  char*                pOriginalSql;
   void*                sqlCharsetCxt;  // encoding of sqlstr, independent of result/session changes
   int32_t              sqlLen;
   int64_t              self;
@@ -465,6 +490,7 @@ typedef struct SRequestObj {
   bool                 stableQuery;   // todo refactor
   bool                 validateOnly;  // todo refactor
   bool                 parseOnly;
+  bool                 cqSourceBinding;
   bool                 killed;
   bool                 inRetry;
   bool                 queryReqCounted;
@@ -547,6 +573,7 @@ typedef struct SRequestObj {
   int32_t              extPushdownAttemptCount;
   SExtCapSessionOverlay extSessionOverlay;
   uint32_t             extPoolRetry;  // pool-exhaustion retry count (client-side delayed retry)
+  struct SCqQueryExecContext* cqExec;
   bool                 explainCalibDone;  // EXPLAIN result already scanned for cost samples
   uint64_t             planFingerprint;   // logical plan shape of this request's plan
   uint64_t             planDataEpoch;     // metadata epoch the plan was built from
@@ -611,8 +638,15 @@ static FORCE_INLINE SReqResultInfo* tmqGetCurResInfo(TAOS_RES* res) {
 int32_t                             tmqGetNextResInfo(TAOS_RES* res, bool convertUcs4, SReqResultInfo** pResInfo);
 
 static FORCE_INLINE SReqResultInfo* tscGetCurResInfo(TAOS_RES* res) {
+  if (res == NULL) return NULL;
   if (TD_RES_QUERY(res)) return &(((SRequestObj*)res)->body.resInfo);
-  return tmqGetCurResInfo(res);
+  if (TD_RES_CQ(res)) {
+    SCqRspObj* cq = (SCqRspObj*)res;
+    if (cq->ownsResInfo) return &cq->resInfo;
+    return cq->result != NULL && TD_RES_QUERY(cq->result) ? &((SRequestObj*)cq->result)->body.resInfo : NULL;
+  }
+  if (TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) return tmqGetCurResInfo(res);
+  return NULL;
 }
 
 extern SAppInfo appInfo;
@@ -691,6 +725,7 @@ int32_t sqlSecurityCheckASTLevel(SRequestObj* pRequest, SQuery* pQuery);
 
 int32_t buildRequest(uint64_t connId, const char* sql, int sqlLen, void* param, bool validateSql,
                      SRequestObj** pRequest, int64_t reqid);
+int32_t buildCqSeekTopicCmd(SQuery* query, SParseContext* parseContext);
 int32_t buildStmtRequest(uint64_t connId, const char* sql, int sqlLen, const char* originalSql,
                          SRequestObj** pRequest, int64_t reqid);
 int32_t buildStmtBindRequest(uint64_t connId, const char* sql, int sqlLen,
@@ -760,6 +795,7 @@ void    destorySqlCallbackWrapper(SSqlCallbackWrapper* pWrapper);
 void    handleQueryAnslyseRes(SSqlCallbackWrapper* pWrapper, SMetaData* pResultMeta, int32_t code);
 void    handleExtSourceError(SRequestObj* pRequest, int32_t code);
 void    restartAsyncQuery(SRequestObj* pRequest, int32_t code);
+bool    clientCqQueryMayRestart(const SRequestObj* pRequest);
 void    destroyCtxInRequest(SRequestObj* pRequest);
 int32_t buildPreviousRequest(SRequestObj* pRequest, const char* sql, SRequestObj** pNewRequest);
 int32_t clientRequestSessionPreflight(SRequestObj* pRequest);
@@ -771,6 +807,8 @@ int32_t prepareAndParseSqlSyntax(SSqlCallbackWrapper** ppWrapper, SRequestObj* p
 void    returnToUser(SRequestObj* pRequest);
 void    stopAllQueries(SRequestObj* pRequest);
 void    doRequestCallback(SRequestObj* pRequest, int32_t code);
+bool    clientRequestHasQueryCallback(SRequestObj* pRequest);
+bool    clientInvokeQueryCallbackOnce(SRequestObj* pRequest, int32_t code);
 void    freeQueryParam(SSyncQueryParam* param);
 
 void    updateConnAccessInfo(SConnAccessInfo* pInfo);

@@ -115,7 +115,14 @@ void qwReleaseFetchRspPayload(SQWTaskCtx *ctx, void *msg) {
   for (int32_t i = 0; i < numOfBlocks; ++i) {
     SLocalFetchBlock local = {0};
     memcpy(&local, pPayload + PAYLOAD_PREFIX_LEN, sizeof(local));
-    dsReleaseOutputData(ctx->sinkHandle, &local);
+    if (local.origin.qId == 0 && local.origin.cId == 0 && local.origin.tId == 0 &&
+        local.origin.eId == 0) {
+      if (local.pBlock != NULL) {
+        blockDataDestroy(local.pBlock);
+      }
+    } else {
+      dsReleaseOutputData(ctx->sinkHandle, &local);
+    }
     pPayload += unitLen;
   }
 }
@@ -681,22 +688,51 @@ int32_t qwBuildAndSendFetchRspEx(SQWTaskCtx *ctx, int32_t rspType, SRpcHandleInf
     dataLength = extErrLen;
   }
 
+  int32_t bodyLen = sizeof(SRetrieveTableRsp) + dataLength;
+  int32_t segTotal = 0;
+  bool    hasSegs = pSegOut != NULL && pSegOut->pSegs != NULL && pSegOut->numSegs > 0;
+  if (hasSegs) {
+    for (int32_t i = 0; i < pSegOut->numSegs; ++i) {
+      segTotal += pSegOut->pSegs[i].len;
+    }
+  }
+  int32_t prefixLen = bodyLen - segTotal;
+  int8_t  compressed = ((SRetrieveTableRsp *)pRsp)->compressed;
+  bool    cqFramed = ctx != NULL && ctx->cqMode == CQ_QUERY_MODE_DISPATCH &&
+                     rspType == TDMT_SCH_CQ_FETCH_RSP;
+  if (cqFramed) {
+    int32_t frameLen = (int32_t)sizeof(SCqFetchRspFrame) + prefixLen;
+    SCqFetchRspFrame *frame = (SCqFetchRspFrame *)rpcMallocCont(frameLen);
+    if (frame == NULL) {
+      // The response still belongs to the caller, which releases it on error.
+      QW_RET(terrno);
+    }
+    memset(frame, 0, sizeof(*frame));
+    frame->magic = CQ_FETCH_RSP_FRAME_MAGIC;
+    frame->version = CQ_FETCH_RSP_FRAME_VERSION;
+    frame->role = ctx->cqFetchRole;
+    frame->startupId = ctx->cqStartupId;
+    frame->fetchSeq = ctx->cqCachedSeq != 0
+                          ? ctx->cqCachedSeq
+                          : ctx->cqInFlightSeq != 0 ? ctx->cqInFlightSeq : ctx->cqExpectedSeq;
+    frame->bodyLen = (uint32_t)bodyLen;
+    memcpy((char *)frame + sizeof(*frame), pRsp, prefixLen);
+    rpcFreeCont(pRsp);
+    pRsp = frame;
+  }
+
   SRpcMsg rpcRsp = {
       .msgType = rspType,
       .pCont = pRsp,
-      .contLen = sizeof(SRetrieveTableRsp) + dataLength,
+      .contLen = cqFramed ? (int32_t)sizeof(SCqFetchRspFrame) + prefixLen : bodyLen,
       .code = code,
       .info = *pConn,
   };
 
-  if (pSegOut != NULL && pSegOut->pSegs != NULL && pSegOut->numSegs > 0) {
+  if (hasSegs) {
     // The payload lives in several pieces. Only the frame prefix stays in the contiguous message;
     // the transport appends the pieces on the wire and releases the owner once the write is done.
-    int64_t segTotal = 0;
-    for (int32_t i = 0; i < pSegOut->numSegs; ++i) {
-      segTotal += pSegOut->pSegs[i].len;
-    }
-    rpcRsp.contLen = sizeof(SRetrieveTableRsp) + dataLength - (int32_t)segTotal;
+    rpcRsp.contLen = cqFramed ? (int32_t)sizeof(SCqFetchRspFrame) + prefixLen : prefixLen;
 
     SRpcSeg*     pSegs = taosMemoryMalloc(sizeof(SRpcSeg) * pSegOut->numSegs);
     SQWSegOwner* owner = taosMemoryCalloc(1, sizeof(SQWSegOwner));
@@ -731,11 +767,15 @@ int32_t qwBuildAndSendFetchRspEx(SQWTaskCtx *ctx, int32_t rspType, SRpcHandleInf
     }
   }
 
-  rpcRsp.info.compressed = ((SRetrieveTableRsp*)pRsp)->compressed;
-  if (getenv("TSDB_FETCH_LAT") != NULL) {
-    qDebug("PSR ts=%" PRId64 " rows=%" PRId64 " msgId=%" PRId64, (int64_t)taosGetTimestampUs(),
-          (int64_t)be64toh(((SRetrieveTableRsp*)pRsp)->numOfRows),
-          (int64_t)rpcRsp.info.traceId.msgId);
+  if (cqFramed) {
+    rpcRsp.info.compressed = compressed;
+  } else {
+    rpcRsp.info.compressed = ((SRetrieveTableRsp*)pRsp)->compressed;
+    if (getenv("TSDB_FETCH_LAT") != NULL) {
+      qDebug("PSR ts=%" PRId64 " rows=%" PRId64 " msgId=%" PRId64, (int64_t)taosGetTimestampUs(),
+            (int64_t)be64toh(((SRetrieveTableRsp*)pRsp)->numOfRows),
+            (int64_t)rpcRsp.info.traceId.msgId);
+    }
   }
   tmsgSendRsp(&rpcRsp);
 
@@ -977,6 +1017,14 @@ int32_t qWorkerPreprocessQueryMsg(void *qWorkerMgmt, SRpcMsg *pMsg, bool chkGran
     QW_ELOG("tDeserializeSSubQueryMsg failed, contLen:%d", pMsg->contLen);
     QW_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
   }
+  if ((pMsg->msgType == TDMT_SCH_CQ_QUERY) != (msg.cqMode == CQ_QUERY_MODE_DISPATCH)) {
+    tFreeSSubQueryMsg(&msg);
+    QW_ERR_RET(TSDB_CODE_TMQ_CQ_STALE_STATE);
+  }
+  if ((code = qWorkerValidateCqQuery(mgmt, &msg)) != TSDB_CODE_SUCCESS) {
+    tFreeSSubQueryMsg(&msg);
+    QW_ERR_RET(code);
+  }
 
   if (chkGrant) {
     if ((!TEST_SHOW_REWRITE_MASK(msg.msgMask))) {
@@ -1019,6 +1067,10 @@ int32_t qWorkerPreprocessQueryMsg(void *qWorkerMgmt, SRpcMsg *pMsg, bool chkGran
   qwMsg.pCorrelationNodeList = msg.pCorrelationNodeList;
   qwMsg.txnId = msg.txnId;
   qwMsg.firstDayOfWeek = msg.firstDayOfWeek;
+  qwMsg.cqMode = msg.cqMode;
+  qwMsg.cqVersion = msg.cqVersion;
+  qwMsg.cqStartupId = msg.cqStartupId;
+  qwMsg.cqOriginalMsgType = msg.cqOriginalMsgType;
   qwMsg.msgInfo.paraOutputShardsCapable = msg.paraOutputShardsCapable;
   qwMsg.msgInfo.paraPreprocessEnabled = msg.paraPreprocessEnabled;
   qwMsg.msgInfo.fetchWindow = msg.fetchWindow;
@@ -1046,6 +1098,15 @@ int32_t qWorkerAbortPreprocessQueryMsg(void *qWorkerMgmt, SRpcMsg *pMsg) {
   if (tDeserializeSSubQueryMsgExt(pMsg->pCont, pMsg->contLen, &msg, TSDB_SUBQ_DEC_SKIP_ALL) < 0) {
     QW_ELOG("tDeserializeSSubQueryMsg failed, contLen:%d", pMsg->contLen);
     QW_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
+  }
+  if ((pMsg->msgType == TDMT_SCH_CQ_QUERY) != (msg.cqMode == CQ_QUERY_MODE_DISPATCH)) {
+    tFreeSSubQueryMsg(&msg);
+    QW_ERR_RET(TSDB_CODE_TMQ_CQ_STALE_STATE);
+  }
+  code = qWorkerValidateCqQuery(mgmt, &msg);
+  if (code != TSDB_CODE_SUCCESS) {
+    tFreeSSubQueryMsg(&msg);
+    QW_ERR_RET(code);
   }
 
   uint64_t sId = msg.sId;
@@ -1080,6 +1141,15 @@ int32_t qWorkerProcessQueryMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int
     QW_ELOG("tDeserializeSSubQueryMsg failed, contLen:%d", pMsg->contLen);
     QW_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
   }
+  if ((pMsg->msgType == TDMT_SCH_CQ_QUERY) != (msg.cqMode == CQ_QUERY_MODE_DISPATCH)) {
+    tFreeSSubQueryMsg(&msg);
+    QW_ERR_RET(TSDB_CODE_TMQ_CQ_STALE_STATE);
+  }
+  code = qWorkerValidateCqQuery(mgmt, &msg);
+  if (code != TSDB_CODE_SUCCESS) {
+    tFreeSSubQueryMsg(&msg);
+    QW_ERR_RET(code);
+  }
 
   uint64_t sId = msg.sId;
   uint64_t qId = msg.queryId;
@@ -1099,6 +1169,10 @@ int32_t qWorkerProcessQueryMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int
   qwMsg.pCorrelationNodeList = msg.pCorrelationNodeList;
   qwMsg.txnId = msg.txnId;
   qwMsg.firstDayOfWeek = msg.firstDayOfWeek;
+  qwMsg.cqMode = msg.cqMode;
+  qwMsg.cqVersion = msg.cqVersion;
+  qwMsg.cqStartupId = msg.cqStartupId;
+  qwMsg.cqOriginalMsgType = msg.cqOriginalMsgType;
   qwMsg.msgInfo.explain = msg.explain;
   qwMsg.msgInfo.taskType = msg.taskType;
   qwMsg.msgInfo.needFetch = msg.needFetch;
@@ -1186,6 +1260,15 @@ int32_t qWorkerProcessFetchMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int
     QW_ELOG("tDeserializeSResFetchReq %d failed", pMsg->contLen);
     QW_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
   }
+  if ((pMsg->msgType == TDMT_SCH_CQ_FETCH) != (req.cqMode == CQ_QUERY_MODE_DISPATCH)) {
+    tDestroySResFetchReq(&req);
+    QW_ERR_RET(TSDB_CODE_TMQ_CQ_STALE_STATE);
+  }
+  int32_t validateCode = qWorkerValidateCqFetch(mgmt, &req);
+  if (validateCode != TSDB_CODE_SUCCESS) {
+    tDestroySResFetchReq(&req);
+    QW_ERR_RET(validateCode);
+  }
 
   uint64_t sId = req.sId;
   uint64_t qId = req.queryId;
@@ -1252,6 +1335,70 @@ int32_t qWorkerProcessRspMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, SEpSe
   qProcessRspMsg(NULL, pMsg, pEpSet);
   pMsg->pCont = NULL;
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t qWorkerProcessCqCapabilityMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg,
+                                      int8_t nodeType, int32_t nodeId) {
+  (void)node;
+  if (qWorkerMgmt == NULL || pMsg == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SQWorker *mgmt = qWorkerMgmt;
+
+  SCqWorkerCapabilityReq request = {0};
+  int32_t code = tDeserializeSCqWorkerCapabilityReq(pMsg->pCont, pMsg->contLen, &request);
+  if (code != TSDB_CODE_SUCCESS) {
+    QW_ELOG("failed to decode CQ capability request, len:%d, code:%s", pMsg->contLen, tstrerror(code));
+  }
+  if (code == TSDB_CODE_SUCCESS &&
+      (request.nodeType != nodeType ||
+       (request.nodeId != 0 && request.nodeId != nodeId))) {
+    QW_ELOG("CQ capability target mismatch, request type:%d id:%d, local type:%d id:%d", request.nodeType,
+            request.nodeId, nodeType, nodeId);
+    code = TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+
+  SCqWorkerCapabilityRsp response = {0};
+  if (code == TSDB_CODE_SUCCESS) {
+    code = qWorkerGetCqCapability(qWorkerMgmt, nodeType, nodeId, request.requiredCapabilities, &response);
+    if (code != TSDB_CODE_SUCCESS) {
+      QW_ELOG("failed to build CQ capability, code:%s", tstrerror(code));
+    }
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    response.protocolVersion = CQ_PROTOCOL_VERSION;
+    response.nodeType = nodeType;
+    response.nodeId = nodeId;
+    response.startupId = qWorkerGetCqStartupIdFor(qWorkerMgmt);
+    response.capabilities = 0;
+  }
+
+  int32_t rspLen = tSerializeSCqWorkerCapabilityRsp(NULL, 0, &response);
+  void   *rspBody = NULL;
+  if (rspLen > 0) {
+    rspBody = rpcMallocCont(rspLen);
+    if (rspBody == NULL) {
+      rspLen = terrno;
+    } else {
+      rspLen = tSerializeSCqWorkerCapabilityRsp(rspBody, rspLen, &response);
+      if (rspLen < 0) {
+        rpcFreeCont(rspBody);
+        rspBody = NULL;
+      }
+    }
+  }
+
+  SRpcMsg rsp = {
+      .msgType = pMsg->msgType + 1,
+      .pCont = rspBody,
+      .contLen = rspLen > 0 ? rspLen : 0,
+      .code = code,
+      .info = pMsg->info,
+  };
+  tmsgSendRsp(&rsp);
+  QW_DLOG("CQ capability probed, nodeType:%d, nodeId:%d, startupId:%" PRId64 ", code:%s",
+          nodeType, nodeId, response.startupId, tstrerror(code));
+  return TSDB_CODE_ACTION_IN_PROGRESS;
 }
 
 #if 0

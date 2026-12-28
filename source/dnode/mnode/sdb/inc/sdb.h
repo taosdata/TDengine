@@ -125,6 +125,7 @@ typedef int32_t (*SdbUpdateFp)(SSdb *pSdb, void *pSrcObj, void *pDstObj);
 // Called after a row is logically dropped from SDB, before its ref-counted storage is freed.
 typedef int32_t (*SdbDropFp)(SSdb *pSdb, void *pObj);
 typedef int32_t (*SdbDeleteFp)(SSdb *pSdb, void *pObj, bool callFunc);
+typedef int32_t (*SdbDeleteGuardFp)(SSdb *pSdb, void *pObj, bool callFunc);
 typedef int32_t (*SdbDeployFp)(SMnode *pMnode);
 typedef int32_t (*SdbAfterRestoredFp)(SMnode *pMnode);
 // Load filter, called while sdb.data is read. phase 1: once per record before it is loaded, return 1 to skip (not
@@ -138,12 +139,39 @@ typedef SSdbRaw *(*SdbEncodeFp)(void *pObj);
 typedef bool (*sdbTraverseFp)(SMnode *pMnode, void *pObj, void *p1, void *p2, void *p3);
 typedef int32_t (*SdbUpgradeFp)(SMnode *pMnode, int32_t version);
 typedef bool (*SdbIsUpgradedFp)(SMnode *pMnode);
+typedef int32_t (*SdbClassifyFileVersionFp)(const SSdb *pSdb, const SSdbRaw *pRaw, int32_t *fileVersion);
+
+#define SDB_FILE_VERSION_INITIAL      1
+#define SDB_FILE_VERSION_CURRENT      2
+#define SDB_FILE_V1_HEADER_SIZE       928
+#define SDB_FILE_V1_TABLE_COUNT       56
+#define SDB_FILE_V1_LAST_TABLE_INDEX  55
+#define SDB_FILE_V2_HEADER_FIXED_SIZE 64
+#define SDB_FILE_V2_ENTRY_SIZE        16
+#define SDB_FILE_MAX_TABLE_COUNT      128
+#define SDB_FILE_MAX_HEADER_SIZE \
+  (SDB_FILE_V2_HEADER_FIXED_SIZE + SDB_FILE_MAX_TABLE_COUNT * SDB_FILE_V2_ENTRY_SIZE)
+
+typedef struct SSdbFileHeader {
+  int32_t fileVersion;
+  int32_t headerLength;
+  int32_t tableCount;
+  int64_t applyIndex;
+  int64_t applyTerm;
+  int64_t applyConfig;
+  int64_t maxId[SDB_FILE_MAX_TABLE_COUNT];
+  int64_t tableVer[SDB_FILE_MAX_TABLE_COUNT];
+} SSdbFileHeader;
 
 typedef enum {
   SDB_KEY_BINARY = 1,
   SDB_KEY_INT32 = 2,
   SDB_KEY_INT64 = 3,
 } EKeyType;
+
+#define SDB_CQ_MAX_RAW_BYTES \
+  ((int64_t)2 * CQ_MAX_SQL_TEXT_BYTES + \
+   (int64_t)CQ_MAX_SOURCE_BINDINGS * (sizeof(SCqSourceBinding) + sizeof(SCqDatabaseDependency) + 128) + 1024 * 1024)
 
 typedef enum {
   SDB_STATUS_INIT = 0,
@@ -209,7 +237,10 @@ typedef enum {
   SDB_TXN_SEQ = 51,
   SDB_EXT_SOURCE = 52,  // federated query: external data source metadata
   SDB_BACKUP = 53,      // cluster-level backup records (SHOW BACKUPS history)
-  SDB_MAX = 54
+  SDB_CQ_TOPIC_STATE = 54,
+  SDB_CQ_SUBSCRIBE_OP = 55,
+  SDB_CQ_CONSUMER_IDENTITY = 56,
+  SDB_MAX = 57
 } ESdbType;
 
 typedef struct SSdbRaw {
@@ -257,6 +288,7 @@ typedef struct SSdb {
   SdbUpdateFp        updateFps[SDB_MAX];
   SdbDropFp          dropFps[SDB_MAX];
   SdbDeleteFp        deleteFps[SDB_MAX];
+  SdbDeleteGuardFp   deleteGuardFps[SDB_MAX];
   SdbDeployFp        deployFps[SDB_MAX];
   SdbAfterRestoredFp afterRestoredFps[SDB_MAX];
   SdbLoadFilterFp    loadFilterFps[SDB_MAX];
@@ -265,7 +297,13 @@ typedef struct SSdb {
   SdbValidateFp      validateFps[SDB_MAX];
   SdbUpgradeFp       upgradeFps[SDB_MAX];
   SdbIsUpgradedFp    isUpgradedFps[SDB_MAX];
+  SdbClassifyFileVersionFp classifyFileVersionFps[SDB_MAX];
   TdThreadMutex      filelock;
+  TdThreadMutex      formatLock;
+  int32_t            requiredFileVersion;
+  int32_t            writtenFileVersion;
+  int32_t            readFileVersion;
+  int32_t            readFileTableCount;
   bool               encrypted;
   int64_t            loadSkipped;  // per sdbReadFile call: records skipped in phase 1 + dropped in phase 2 of load filters
 } SSdb;
@@ -288,9 +326,11 @@ typedef struct {
   SdbUpdateFp        updateFp;
   SdbDropFp          dropFp;
   SdbDeleteFp        deleteFp;
+  SdbDeleteGuardFp   deleteGuardFp;
   SdbValidateFp      validateFp;
   SdbUpgradeFp       upgradeFp;
   SdbIsUpgradedFp    isUpgradedFp;
+  SdbClassifyFileVersionFp classifyFileVersionFp;
 } SSdbTable;
 
 typedef struct SSdbOpt {
@@ -363,12 +403,24 @@ int32_t sdbReadFile(SSdb *pSdb);
 // Visits a persisted snapshot without opening an SDB or migrating its files.
 int32_t sdbInspectFile(const char *path, bool encrypted, SSdb *pHead,
                        int32_t (*visit)(SSdbRaw *, void *), void *param);
+int32_t sdbValidateFile(const char *path, bool encrypted, SSdb *pClassifiers);
 typedef int32_t (*SdbRewriteFp)(SSdbRaw *pRaw, void *param, SSdbRaw **ppOut);
+typedef int32_t (*SdbSnapshotMetaCopyFp)(void *param);
 // Rewrites a persisted snapshot in place. The callback receives each decrypted
 // row and may modify its payload in place, or decode its object, modify it and
 // re-encode it into *ppOut (owned by the callee). The header is copied as read.
 int32_t sdbRewriteFile(const char *path, bool encrypted, SdbRewriteFp rewrite,
                        void *param);
+int32_t sdbRewriteFileWithClassifiers(const char *path, bool encrypted, SSdb *pClassifiers,
+                                      SdbRewriteFp rewrite, void *param);
+int32_t sdbParseFileHeader(const uint8_t *buffer, int64_t length, SSdbFileHeader *header);
+int32_t sdbSerializeFileHeader(const SSdbFileHeader *header, uint8_t *buffer, int64_t capacity,
+                               int64_t *length);
+int32_t sdbValidateRawTypeForHeader(const SSdbFileHeader *header, int32_t type);
+int32_t sdbClassifyRawFileVersion(SSdb *pSdb, const SSdbRaw *pRaw, int32_t *fileVersion);
+int32_t sdbRequireFileVersion(SSdb *pSdb, int32_t fileVersion);
+int32_t sdbGetRequiredFileVersion(SSdb *pSdb);
+int32_t sdbGetWrittenFileVersion(SSdb *pSdb);
 
 /**
  * @brief Reset sdb, clearing all in-memory rows and header state.
@@ -537,6 +589,8 @@ void    *sdbGetRowObj(SSdbRow *pRow);
 void     sdbFreeRow(SSdb *pSdb, SSdbRow *pRow, bool callFunc);
 
 int32_t sdbStartRead(SSdb *pSdb, SSdbIter **ppIter, int64_t *index, int64_t *term, int64_t *config);
+int32_t sdbStartReadWithMetaCopy(SSdb *pSdb, SSdbIter **ppIter, int64_t *index, int64_t *term,
+                                 int64_t *config, SdbSnapshotMetaCopyFp copyMeta, void *param);
 void    sdbStopRead(SSdb *pSdb, SSdbIter *pIter);
 int32_t sdbDoRead(SSdb *pSdb, SSdbIter *pIter, void **ppBuf, int32_t *len);
 

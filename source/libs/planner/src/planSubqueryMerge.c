@@ -36,7 +36,7 @@ SUBQUERY_CHECK_LAYOUT(SColumnNode, 1408);
 SUBQUERY_CHECK_LAYOUT(SValueNode, 432);
 SUBQUERY_CHECK_LAYOUT(SFunctionNode, 640);
 SUBQUERY_CHECK_LAYOUT(STableNode, 824);
-SUBQUERY_CHECK_LAYOUT(SRealTableNode, 1184);
+SUBQUERY_CHECK_LAYOUT(SRealTableNode, 1192);
 SUBQUERY_CHECK_LAYOUT(STempTableNode, 856);
 SUBQUERY_CHECK_LAYOUT(SJoinTableNode, 896);
 SUBQUERY_CHECK_LAYOUT(SSelectStmt, 840);
@@ -304,6 +304,7 @@ static bool subqueryTableEqual(const STableNode* a, const STableNode* b) {
 }
 
 static bool subqueryRealTableEqual(const SRealTableNode* a, const SRealTableNode* b) {
+  SUBQUERY_COMPARE_SCALAR(cqBindingId);
   // External/stream sources and TSMA alternatives need their own sharing rules.
   if (a->pExtTableNode != NULL || b->pExtTableNode != NULL || a->placeholderType != SP_NONE ||
       b->placeholderType != SP_NONE || taosArrayGetSize(a->pTsmas) > 0 || taosArrayGetSize(b->pTsmas) > 0 ||

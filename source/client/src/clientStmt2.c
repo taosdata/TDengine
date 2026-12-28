@@ -5170,6 +5170,7 @@ static int32_t createParseContext(const SRequestObj* pRequest, SParseContext** p
                            .db = pRequest->pDb,
                            .topicQuery = false,
                            .pSql = pRequest->sqlstr,
+                           .pOriginalSql = pRequest->pOriginalSql,
                            .sqlLen = pRequest->sqlLen,
                            .pMsg = pRequest->msgBuf,
                            .msgLen = ERROR_MSG_BUF_DEFAULT_SIZE,
@@ -5367,6 +5368,13 @@ static int stmtExecLiteral2(TAOS_STMT2* stmt, int *affected_rows, const SWorkloa
     atomic_store_64(&pStmt->exec.pRequest->metric.start, taosGetTimestampUs());
     pStmt->exec.pRequest->metric.end = 0;
     pStmt->exec.pRequest->metric.fetchWaitUs = 0;
+  }
+
+  // The prepare round-trip consumed the one-shot query callback, so re-arm it for execute on the reused
+  // request; otherwise the response only posts rspSem and this caller waits on ctx.sem forever.
+  if (pStmt->exec.pRequest != NULL) {
+    pStmt->exec.pRequest->body.queryFp = stmtLiteralCallback;
+    ((SSyncQueryParam*)pStmt->exec.pRequest->body.interParam)->userParam = pStmt;
   }
 
   // NOTE: triggering execution logic of a prepared literal sql statement

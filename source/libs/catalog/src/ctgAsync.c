@@ -2414,6 +2414,7 @@ int32_t ctgInitJob(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob** job, const
   pJob->vstbRefDbNum = vstbRefDbsNum;
   pJob->deferMissingVtableSources = pReq->deferMissingVtableSources;
   pJob->extSourceCheckNum = extSourceCheckNum;
+  pJob->cqSourceBinding = pReq->cqSourceBinding;
   pJob->pExtTableMetaReqs = pReq->pExtTableMeta;  // borrowed reference
 
 #if CTG_BATCH_FETCH
@@ -6759,7 +6760,9 @@ int32_t ctgLaunchGetExtSourceTask(SCtgTask* pTask) {
   SHashObj*             pHash   = NULL;
   void*                 pHandle = NULL;
   SExtSourceCacheEntry* pEntry  = NULL;
-  CTG_ERR_RET(ctgAcquireExtSource(pCtg, pCtx->sourceName, &pHash, &pHandle, &pEntry));
+  if (!pJob->cqSourceBinding) {
+    CTG_ERR_RET(ctgAcquireExtSource(pCtg, pCtx->sourceName, &pHash, &pHandle, &pEntry));
+  }
   if (pEntry) {
     // Cache hit: copy fields under read lock so they cannot be torn by
     // a concurrent ctgOpUpdateExtSource / ctgOpUpdateExtCap on the write thread.
@@ -6781,6 +6784,7 @@ int32_t ctgLaunchGetExtSourceTask(SCtgTask* pTask) {
     tstrncpy(pInfo->options, pEntry->source.options, sizeof(pInfo->options));
     pInfo->meta_version = pEntry->source.meta_version;
     pInfo->create_time  = pEntry->source.create_time;
+    pInfo->sourceInstanceId = pEntry->source.sourceInstanceId;
     int32_t cloneCode = extCapClone(&pEntry->capability, &pInfo->capability);
     if (TSDB_CODE_SUCCESS != cloneCode) {
       CTG_UNLOCK(CTG_READ, &pEntry->entryLock);
@@ -6813,7 +6817,7 @@ int32_t ctgLaunchGetExtSourceTask(SCtgTask* pTask) {
   }
 
   // Cache miss: fetch from mnode
-  CTG_ERR_RET(ctgGetExtSourceFromMnode(pCtg, pConn, pCtx->sourceName, NULL, pTask));
+  CTG_ERR_RET(ctgGetExtSourceFromMnode(pCtg, pConn, pCtx->sourceName, NULL, pTask, pJob->cqSourceBinding));
   return TSDB_CODE_SUCCESS;
 }
 
@@ -6861,6 +6865,7 @@ int32_t ctgHandleGetExtSourceRsp(SCtgTaskReq* tReq, int32_t reqType, const SData
   tstrncpy(pInfo->options, pRsp->options, sizeof(pInfo->options));
   pInfo->meta_version = pRsp->meta_version;
   pInfo->create_time  = pRsp->create_time;
+  pInfo->sourceInstanceId = pRsp->sourceInstanceId;
   code = extLoadSourceDialectDefaults(pInfo->type, pInfo->options, &pInfo->capability);
   if (TSDB_CODE_SUCCESS != code) {
     taosMemoryFree(pInfo);
@@ -6956,7 +6961,7 @@ int32_t ctgFetchExtTableMetas(SCtgJob* pJob) {
     tstrncpy(dbKey, pReq->rawMidSegs[0], TSDB_DB_NAME_LEN);
     tstrncpy(dbKey + TSDB_DB_NAME_LEN + 1, pReq->rawMidSegs[1], TSDB_DB_NAME_LEN);
     bool cacheHit = false;
-    {
+    if (!pJob->cqSourceBinding) {
       SHashObj*             pSrcHash   = NULL;
       void*                 pSrcHandle = NULL;
       SExtSourceCacheEntry* pSrc       = NULL;

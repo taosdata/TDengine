@@ -91,9 +91,11 @@ void Testbase::Cleanup() {
   // after the server has stopped and dmCleanup has closed its log files.
   // Passed() is process-wide: conservatively retain fixtures if any suite in
   // this test binary fails, including when more suites are added in the future.
-  if (::testing::UnitTest::GetInstance()->Passed()) {
+  if (::testing::UnitTest::GetInstance()->Passed() && !retainDataOnSuccess) {
     taosRemoveDir(dataPath);
     dataPath[0] = 0;
+  } else if (::testing::UnitTest::GetInstance()->Passed()) {
+    fprintf(stderr, "retaining test fixture for recovery: %s\n", dataPath);
   } else {
     fprintf(stderr, "retaining failed test fixture: %s\n", dataPath);
   }

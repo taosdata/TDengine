@@ -72,7 +72,8 @@ int32_t qndGetLoad(SQnode *pQnode, SQnodeLoad *pLoad) {
 
 int32_t qndPreprocessQueryMsg(SQnode *pQnode, SRpcMsg *pMsg) {
   int32_t qType = 0;
-  if (TDMT_SCH_QUERY != pMsg->msgType && TDMT_SCH_MERGE_QUERY != pMsg->msgType) {
+  if (TDMT_SCH_QUERY != pMsg->msgType && TDMT_SCH_MERGE_QUERY != pMsg->msgType &&
+      TDMT_SCH_CQ_QUERY != pMsg->msgType) {
     return 0;
   }
 
@@ -91,8 +92,12 @@ int32_t qndProcessQueryMsg(SQnode *pQnode, SQueueInfo *pInfo, SRpcMsg *pMsg) {
     pQnode->qndId, TMSG_INFO(pMsg->msgType), pMsg, TRACE_GET_ROOTID(trace), TRACE_GET_MSGID(trace));
 
   switch (pMsg->msgType) {
+    case TDMT_SCH_CQ_QUERY_CAPABILITY:
+      return qWorkerProcessCqCapabilityMsg(pQnode, pQnode->pQuery, pMsg, CQ_WORKER_NODE_QNODE,
+                                           pQnode->qndId);
     case TDMT_SCH_QUERY:
     case TDMT_SCH_MERGE_QUERY:
+    case TDMT_SCH_CQ_QUERY:
       code = qWorkerProcessQueryMsg(&handle, pQnode->pQuery, pMsg, ts);
       break;
     case TDMT_SCH_QUERY_CONTINUE:
@@ -100,6 +105,7 @@ int32_t qndProcessQueryMsg(SQnode *pQnode, SQueueInfo *pInfo, SRpcMsg *pMsg) {
       break;
     case TDMT_SCH_FETCH:
     case TDMT_SCH_MERGE_FETCH:
+    case TDMT_SCH_CQ_FETCH:
       code = qWorkerProcessFetchMsg(pQnode, pQnode->pQuery, pMsg, ts);
       break;
     case TDMT_SCH_CANCEL_TASK:

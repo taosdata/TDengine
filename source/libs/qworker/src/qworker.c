@@ -131,8 +131,58 @@ SQWorkerMgmt gQwMgmt = {
 TdThreadOnce gQueryPoolInit = PTHREAD_ONCE_INIT;
 SQueryMgmt   gQueryMgmt = {0};
 
+static TdThreadOnce gCqStartupIdOnce = PTHREAD_ONCE_INIT;
+static int64_t      gCqStartupId = 0;
+static int64_t      gCqStartupSeq = 0;
+
 static int32_t qwDecodeCorrelationTemplates(const SQWMsg* pMsg, SNodeListNode** ppTemplates);
 static int32_t qwDecodeCorrelationTimeInit(const SQWMsg* pMsg, SNode** ppNode);
+
+static void qwInitCqStartupId(void) {
+  uint64_t timestamp = (uint64_t)taosGetTimestampUs();
+  uint64_t pid = (uint64_t)(uint32_t)taosGetPId();
+  uint64_t id = timestamp ^ (pid << 32);
+  gCqStartupId = (int64_t)(id & INT64_MAX);
+  if (gCqStartupId == 0) {
+    gCqStartupId = 1;
+  }
+}
+
+int64_t qWorkerGetCqStartupId(void) {
+  (void)taosThreadOnce(&gCqStartupIdOnce, qwInitCqStartupId);
+  return gCqStartupId;
+}
+
+static int64_t qwNewCqStartupId(void) {
+  uint64_t timestamp = (uint64_t)taosGetTimestampUs();
+  uint64_t pid = (uint64_t)(uint32_t)taosGetPId();
+  uint64_t seq = (uint64_t)atomic_add_fetch_64(&gCqStartupSeq, 1);
+  uint64_t id = timestamp ^ (pid << 32) ^ (seq << 17);
+  int64_t result = (int64_t)(id & INT64_MAX);
+  return result == 0 ? 1 : result;
+}
+
+int64_t qWorkerGetCqStartupIdFor(void *qWorkerMgmt) {
+  SQWorker *mgmt = qWorkerMgmt;
+  return mgmt == NULL ? 0 : mgmt->cqStartupId;
+}
+
+static int32_t qwCqNodeType(int8_t nodeType) {
+  switch (nodeType) {
+    case NODE_TYPE_VNODE:
+      return CQ_WORKER_NODE_VNODE;
+    case NODE_TYPE_QNODE:
+      return CQ_WORKER_NODE_QNODE;
+    case NODE_TYPE_SNODE:
+      return CQ_WORKER_NODE_SNODE;
+    case NODE_TYPE_MNODE:
+      return CQ_WORKER_NODE_MNODE;
+    case NODE_TYPE_CLIENT:
+      return CQ_WORKER_NODE_CLIENT;
+    default:
+      return 0;
+  }
+}
 
 /* Diagnostic sequence for the per-fetch response build phases (TSDB_FETCH_LAT). */
 static int64_t  g_fetchSeq = 0;
@@ -158,6 +208,186 @@ static int32_t qwGetParaWorkerCount(const SQWorker* mgmt) {
       qError("%s invalid node type:%d", __func__, mgmt->nodeType);
       return 0;
   }
+}
+
+static void qwCqReplaceReplyConn(SQWTaskCtx* ctx, const SRpcHandleInfo* conn) {
+  if (ctx == NULL || conn == NULL) {
+    return;
+  }
+  if (ctx->cqReplyConnInfo.handle != NULL &&
+      (ctx->cqReplyConnInfo.handle != conn->handle || ctx->cqReplyConnInfo.refId != conn->refId)) {
+    tmsgReleaseHandle(&ctx->cqReplyConnInfo, TAOS_CONN_SERVER, 0);
+  }
+  ctx->cqReplyConnInfo = *conn;
+}
+
+int32_t qWorkerGetCqCapability(void *qWorkerMgmt, int8_t nodeType, int32_t nodeId,
+                               uint64_t requiredCapabilities, SCqWorkerCapabilityRsp *response) {
+  if (qWorkerMgmt == NULL || response == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SQWorker *mgmt = qWorkerMgmt;
+  bool validNodeId = (nodeType == CQ_WORKER_NODE_VNODE && nodeId > 0) ||
+                     (nodeType == CQ_WORKER_NODE_MNODE && nodeId > 0) ||
+                     (nodeType == CQ_WORKER_NODE_QNODE && nodeId == QNODE_HANDLE) ||
+                     (nodeType == CQ_WORKER_NODE_CLIENT && nodeId == CLIENT_HANDLE);
+  if (qwCqNodeType(mgmt->nodeType) != nodeType || !validNodeId) {
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+
+  const uint64_t capabilities = CQ_CAPABILITY_QUERY_EXECUTION;
+  if ((requiredCapabilities & ~capabilities) != 0) {
+    return TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+  }
+
+  *response = (SCqWorkerCapabilityRsp){
+      .protocolVersion = CQ_PROTOCOL_VERSION,
+      .capabilities = capabilities,
+      .nodeType = nodeType,
+      .nodeId = nodeId,
+      .startupId = mgmt->cqStartupId,
+  };
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qWorkerValidateCqQuery(void *qWorkerMgmt, const SSubQueryMsg *message) {
+  if (message == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (message->cqMode == CQ_QUERY_MODE_NONE) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (qWorkerMgmt == NULL || message->cqMode != CQ_QUERY_MODE_DISPATCH ||
+      message->cqVersion != CQ_PROTOCOL_VERSION || message->cqStartupId == 0 ||
+      (message->cqOriginalMsgType != TDMT_SCH_QUERY &&
+       message->cqOriginalMsgType != TDMT_SCH_MERGE_QUERY) ||
+      message->cqStartupId != ((SQWorker *)qWorkerMgmt)->cqStartupId) {
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qWorkerValidateCqFetch(void *qWorkerMgmt, const SResFetchReq *message) {
+  if (message == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (message->cqMode == CQ_QUERY_MODE_NONE) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (qWorkerMgmt == NULL || message->cqMode != CQ_QUERY_MODE_DISPATCH ||
+      message->cqVersion != CQ_PROTOCOL_VERSION || message->cqStartupId == 0 ||
+      message->cqFetchSeq == 0 ||
+      (message->cqFetchRole != CQ_FETCH_ROLE_ROOT &&
+       message->cqFetchRole != CQ_FETCH_ROLE_EXCHANGE) ||
+      message->cqStartupId != ((SQWorker *)qWorkerMgmt)->cqStartupId) {
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t qwCloneCqResponse(SQWTaskCtx *ctx, const void *rsp, int32_t dataLen, void **ppRsp) {
+  if (rsp == NULL || dataLen < 0 || ppRsp == NULL) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  *ppRsp = NULL;
+
+  if (ctx->localBlockSink) {
+    if (dataLen < (int32_t)sizeof(SRetrieveTableRsp)) {
+      return TSDB_CODE_QRY_INVALID_MSG;
+    }
+    const SRetrieveTableRsp* pSrc = (const SRetrieveTableRsp*)rsp;
+    int32_t compLen = (int32_t)ntohl((uint32_t)pSrc->compLen);
+    int32_t payloadLen = (int32_t)ntohl((uint32_t)pSrc->payloadLen);
+    int32_t nBlocks = (int32_t)ntohl((uint32_t)pSrc->numOfBlocks);
+    const int64_t unitLen = PAYLOAD_PREFIX_LEN + (int64_t)sizeof(SLocalFetchBlock);
+    if (compLen != dataLen || payloadLen != compLen || compLen < 0 || nBlocks < 0 ||
+        (int64_t)compLen != unitLen * nBlocks) {
+      return TSDB_CODE_QRY_INVALID_MSG;
+    }
+    int32_t totalLen = (int32_t)sizeof(SRetrieveTableRsp) + dataLen;
+    void *pClone = ctx->localExec ? taosMemoryMalloc(totalLen) : rpcMallocCont(totalLen);
+    if (pClone == NULL) {
+      return terrno;
+    }
+    memcpy(pClone, rsp, totalLen);
+    const char* pSrcUnit = pSrc->data;
+    char* pDstUnit = ((SRetrieveTableRsp*)pClone)->data;
+    for (int32_t i = 0; i < nBlocks; ++i) {
+      SLocalFetchBlock local = {0};
+      memcpy(&local, pSrcUnit + PAYLOAD_PREFIX_LEN, sizeof(local));
+      if (local.magic == LOCAL_FETCH_BLOCK_MAGIC && local.pBlock != NULL) {
+        SSDataBlock* pCopy = NULL;
+        int32_t code = createOneDataBlock(local.pBlock, true, &pCopy);
+        if (code != TSDB_CODE_SUCCESS) {
+          char* pPrev = ((SRetrieveTableRsp*)pClone)->data;
+          for (int32_t j = 0; j < i; ++j) {
+            SLocalFetchBlock prev = {0};
+            memcpy(&prev, pPrev + PAYLOAD_PREFIX_LEN, sizeof(prev));
+            if (prev.pBlock != NULL) {
+              blockDataDestroy(prev.pBlock);
+            }
+            pPrev += unitLen;
+          }
+          if (ctx->localExec) {
+            taosMemoryFree(pClone);
+          } else {
+            rpcFreeCont(pClone);
+          }
+          return code;
+        }
+        local.pBlock = pCopy;
+        /* A clone is not part of the producer's handoff pool; mark its origin empty so release
+         * destroys it instead of returning it to the producer task. */
+        memset(&local.origin, 0, sizeof(local.origin));
+        memcpy(pDstUnit + PAYLOAD_PREFIX_LEN, &local, sizeof(local));
+      }
+      pSrcUnit += unitLen;
+      pDstUnit += unitLen;
+    }
+    *ppRsp = pClone;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (dataLen > INT32_MAX - (int32_t)sizeof(SRetrieveTableRsp)) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  int32_t totalLen = (int32_t)sizeof(SRetrieveTableRsp) + dataLen;
+  void   *pClone = ctx->localExec ? taosMemoryMalloc(totalLen) : rpcMallocCont(totalLen);
+  if (pClone == NULL) {
+    return terrno;
+  }
+  memcpy(pClone, rsp, totalLen);
+  *ppRsp = pClone;
+  return TSDB_CODE_SUCCESS;
+}
+
+void qwCqFetchClearCache(SQWTaskCtx *ctx) {
+  if (ctx == NULL) {
+    return;
+  }
+  qwFreeFetchRsp(ctx, ctx->cqCachedRsp);
+  ctx->cqCachedRsp = NULL;
+  ctx->cqCachedLen = 0;
+  ctx->cqCachedSeq = 0;
+  ctx->cqCachedComplete = false;
+}
+
+static int32_t qwCqValidateFetchContext(const SQWTaskCtx *ctx, const SResFetchReq *req, int8_t role,
+                                        bool *pRoleInitialized) {
+  if (ctx == NULL || req == NULL || pRoleInitialized == NULL ||
+      ctx->cqMode != CQ_QUERY_MODE_DISPATCH || ctx->cqVersion != CQ_PROTOCOL_VERSION ||
+      ctx->cqStartupId == 0 || ctx->cqStartupId != req->cqStartupId) {
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+
+  *pRoleInitialized = false;
+  if (ctx->cqFetchRole == CQ_FETCH_ROLE_NONE) {
+    *pRoleInitialized = true;
+  } else if (ctx->cqFetchRole != role) {
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 /*
@@ -805,6 +1035,192 @@ int32_t qwResizeParaAdmission(SQWorker* mgmt, uint64_t queryId, int32_t oldCount
            ", requested:%d, granted:%d", queryId, newCount, *pGranted);
   }
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwCqFetchBegin(SQWTaskCtx *ctx, const SResFetchReq *req, const SRpcHandleInfo *conn,
+                       EQWCqFetchAction *action, void **ppRsp, int32_t *pDataLen) {
+  if (ctx == NULL || req == NULL || conn == NULL || action == NULL || ppRsp == NULL ||
+      pDataLen == NULL || req->cqFetchSeq == 0) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  *action = QW_CQ_FETCH_EXECUTE;
+  *ppRsp = NULL;
+  *pDataLen = 0;
+
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  bool roleInitialized = false;
+  int32_t code = qwCqValidateFetchContext(ctx, req, req->cqFetchRole, &roleInitialized);
+  if (code != TSDB_CODE_SUCCESS) {
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return code;
+  }
+  if (QW_EVENT_PROCESSED(ctx, QW_EVENT_DROP) || QW_EVENT_RECEIVED(ctx, QW_EVENT_DROP) ||
+      ctx->rspCode != TSDB_CODE_SUCCESS) {
+    code = ctx->rspCode != TSDB_CODE_SUCCESS ? ctx->rspCode : TSDB_CODE_QRY_TASK_STATUS_ERROR;
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return code;
+  }
+  if (roleInitialized) {
+    ctx->cqFetchRole = req->cqFetchRole;
+  }
+
+  uint64_t seq = req->cqFetchSeq;
+  if (ctx->cqCachedRsp != NULL) {
+    if (seq == ctx->cqCachedSeq) {
+      code = qwCloneCqResponse(ctx, ctx->cqCachedRsp, ctx->cqCachedLen, ppRsp);
+      if (code == TSDB_CODE_SUCCESS) {
+        *pDataLen = ctx->cqCachedLen;
+        *action = QW_CQ_FETCH_REPLAY;
+      }
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      return code;
+    }
+
+    if (ctx->cqCachedComplete) {
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      return TSDB_CODE_TMQ_CQ_CONTEXT_LOST;
+    }
+
+    if (seq == ctx->cqCachedSeq + 1) {
+      ctx->cqLastAcceptedSeq = ctx->cqCachedSeq;
+      qwCqFetchClearCache(ctx);
+      ctx->cqExpectedSeq = seq;
+    } else if (seq < ctx->cqCachedSeq) {
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      return TSDB_CODE_TMQ_CQ_CONTEXT_LOST;
+    } else {
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      return TSDB_CODE_TMQ_CQ_STALE_STATE;
+    }
+  }
+
+  if (ctx->cqInFlight) {
+    if (ctx->cqInFlightSeq == seq) {
+      qwCqReplaceReplyConn(ctx, conn);
+      *action = QW_CQ_FETCH_PENDING;
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      return TSDB_CODE_SUCCESS;
+    }
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+
+  if (!ctx->cqHasSequence) {
+    if (seq != 1) {
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      return seq < 1 ? TSDB_CODE_TMQ_CQ_CONTEXT_LOST : TSDB_CODE_TMQ_CQ_STALE_STATE;
+    }
+    ctx->cqHasSequence = true;
+    ctx->cqExpectedSeq = 1;
+  }
+  if (seq != ctx->cqExpectedSeq) {
+    code = seq < ctx->cqExpectedSeq ? TSDB_CODE_TMQ_CQ_CONTEXT_LOST : TSDB_CODE_TMQ_CQ_STALE_STATE;
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return code;
+  }
+
+  ctx->cqInFlight = true;
+  ctx->cqInFlightSeq = seq;
+  qwCqReplaceReplyConn(ctx, conn);
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwCqFetchComplete(SQWTaskCtx *ctx, uint64_t seq, void *rsp, int32_t dataLen, bool complete,
+                          void **ppRsp, int32_t *pDataLen, SRpcHandleInfo *pReplyConn) {
+  if (ctx == NULL || rsp == NULL || dataLen < 0 || ppRsp == NULL || pDataLen == NULL ||
+      pReplyConn == NULL) {
+    qwFreeFetchRsp(ctx, rsp);
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  *ppRsp = NULL;
+  *pDataLen = 0;
+
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  if (!ctx->cqInFlight || ctx->cqInFlightSeq != seq) {
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    qwFreeFetchRsp(ctx, rsp);
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+
+  int32_t code = qwCloneCqResponse(ctx, rsp, dataLen, ppRsp);
+  if (code != TSDB_CODE_SUCCESS) {
+    // The data sink has already advanced past this block, so dropping it here would leave this sequence with
+    // nothing to replay. Keep the result as the cache of the sequence and report only this send as failed.
+    ctx->cqInFlight = false;
+    ctx->cqInFlightSeq = 0;
+    ctx->cqInQuickFetch = false;
+    memset(&ctx->cqReplyConnInfo, 0, sizeof(ctx->cqReplyConnInfo));
+    qwCqFetchClearCache(ctx);
+    ctx->cqCachedRsp = rsp;
+    ctx->cqCachedLen = dataLen;
+    ctx->cqCachedSeq = seq;
+    ctx->cqCachedComplete = complete;
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return code;
+  }
+
+  *pReplyConn = ctx->cqReplyConnInfo;
+  ctx->cqInFlight = false;
+  ctx->cqInFlightSeq = 0;
+  ctx->cqInQuickFetch = false;
+  memset(&ctx->cqReplyConnInfo, 0, sizeof(ctx->cqReplyConnInfo));
+
+  qwCqFetchClearCache(ctx);
+  ctx->cqCachedRsp = rsp;
+  ctx->cqCachedLen = dataLen;
+  ctx->cqCachedSeq = seq;
+  ctx->cqCachedComplete = complete;
+  *pDataLen = dataLen;
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwCqFetchAbort(SQWTaskCtx *ctx, uint64_t seq, SRpcHandleInfo *pReplyConn) {
+  if (ctx == NULL || pReplyConn == NULL) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  if (!ctx->cqInFlight || ctx->cqInFlightSeq != seq) {
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+  *pReplyConn = ctx->cqReplyConnInfo;
+  ctx->cqInFlight = false;
+  ctx->cqInFlightSeq = 0;
+  ctx->cqInQuickFetch = false;
+  memset(&ctx->cqReplyConnInfo, 0, sizeof(ctx->cqReplyConnInfo));
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwHandleCqFetchError(SQWTaskCtx *ctx, SQWMsg *qwMsg, int32_t code, uint64_t seq) {
+  if (ctx == NULL || qwMsg == NULL || ctx->cqMode != CQ_QUERY_MODE_DISPATCH) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+
+  if (seq == 0) {
+    seq = ctx->cqInFlightSeq;
+  }
+  SRpcHandleInfo replyConn = {0};
+  int32_t        abortCode = qwCqFetchAbort(ctx, seq, &replyConn);
+  if (abortCode != TSDB_CODE_SUCCESS) {
+    qError("failed to abort CQ fetch, seq:%" PRIu64 ", code:%s",
+           seq, tstrerror(abortCode));
+    return abortCode;
+  }
+
+  qwMsg->connInfo = replyConn;
+  int32_t sendCode =
+      qwBuildAndSendFetchRsp(ctx, ctx->fetchMsgType + 1, &qwMsg->connInfo, NULL, 0, code);
+  if (sendCode != TSDB_CODE_SUCCESS) {
+    qError("CQ fetch error rsp send failed, handle:%p, code:%s",
+           qwMsg->connInfo.handle, tstrerror(sendCode));
+  } else {
+    qDebug("CQ fetch error rsp sent, handle:%p, code:%s",
+           qwMsg->connInfo.handle, tstrerror(code));
+  }
+  return sendCode;
 }
 
 static void qwFreeParaCtx(void* param) {
@@ -9586,7 +10002,7 @@ int32_t qwGetQueryResFromSink(QW_FPARAMS_DEF, SQWTaskCtx *ctx, int32_t outputSha
   // contiguous copy path (their frames can carry many blocks). A subquery task can sit at level 0
   // too, but its response is fetched by another task over RPC, not by the client, and that
   // consumer cannot assemble segments: it would see the zero-filled gaps instead of the payload.
-  output.wantSegments = (ctx->level == 0) && !ctx->subQuery;
+  output.wantSegments = (ctx->level == 0) && !ctx->subQuery && ctx->cqMode != CQ_QUERY_MODE_DISPATCH;
   /* When the sink holds every queued result as a sealed block, the payload travels as zero-copy
    * pieces and the response buffer only needs room for the header and the payload prefix. A
    * full-size buffer per response costs milliseconds in the allocator and is never read. */
@@ -9855,6 +10271,8 @@ int32_t qwQuickRspFetchReq(QW_FPARAMS_DEF, SQWMsg *qwMsg, int32_t queryCode) {
 
   SQWTaskCtx *ctx = NULL;
   bool        quickFetch = false;
+  bool        cqQuickFetch = false;
+  uint64_t    cqQuickSeq = 0;
   // Keep the execution error when no fetch is waiting for the quick response. QW_ERR_RET
   // (rather than QW_ERR_JRET) does not overwrite code on acquire success.
   int32_t     code = queryCode;
@@ -9864,11 +10282,18 @@ int32_t qwQuickRspFetchReq(QW_FPARAMS_DEF, SQWMsg *qwMsg, int32_t queryCode) {
     SQWParaSetUpdate update = {.version = qwMsg->paraSetVersion,
                                 .pNewInputShards = qwMsg->pNewInputShards,
                                 .pRetireParaIds = qwMsg->pRetireParaIds};
-    QW_ERR_JRET(qwApplyParaSetUpdate(QW_FPARAMS(), ctx, &update));
-    goto _return;
+    QW_ERR_JRET(qwApplyParaSetUpdate(QW_FPARAMS(), ctx, &update));    goto _return;
   }
 
   QW_LOCK(QW_WRITE, &ctx->lock);
+  if (ctx->cqMode == CQ_QUERY_MODE_DISPATCH) {
+    if (!ctx->cqInFlight) {
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      goto _return;
+    }
+    cqQuickFetch = true;
+    cqQuickSeq = ctx->cqInFlightSeq;
+  }
   if (!QW_EVENT_RECEIVED(ctx, QW_EVENT_FETCH)) {
     QW_UNLOCK(QW_WRITE, &ctx->lock);
     goto _return;
@@ -9892,6 +10317,16 @@ int32_t qwQuickRspFetchReq(QW_FPARAMS_DEF, SQWMsg *qwMsg, int32_t queryCode) {
     dataLen = 0;
   }
 
+  if (cqQuickFetch && code != TSDB_CODE_SUCCESS) {
+    SRpcHandleInfo replyConn = {0};
+    (void)qwCqFetchAbort(ctx, cqQuickSeq, &replyConn);
+    qwMsg->connInfo = replyConn;
+    ctx->dataConnInfo = replyConn;
+    QW_SET_EVENT_PROCESSED(ctx, QW_EVENT_FETCH);
+    QW_ERR_JRET(qwBuildAndSendFetchRsp(ctx, ctx->fetchMsgType + 1, &qwMsg->connInfo, NULL, 0, code));
+    goto _return;
+  }
+
   if (NULL == rsp && TSDB_CODE_SUCCESS == code) {
     /* The sink may hold rows in a not-yet-sealed builder. The producer yielded on the waiting
      * fetch, so nobody will add more rows or seal the stream until it is resumed. */
@@ -9908,6 +10343,25 @@ int32_t qwQuickRspFetchReq(QW_FPARAMS_DEF, SQWMsg *qwMsg, int32_t queryCode) {
     qwBuildFetchRsp(rsp, &sOutput, dataLen, rawLen, qComplete);
     if (qComplete) {
       atomic_store_8((int8_t *)&ctx->queryEnd, true);
+    }
+
+    if (cqQuickFetch) {
+      void         *sendRsp = NULL;
+      int32_t       sendLen = 0;
+      SRpcHandleInfo replyConn = {0};
+      int32_t       cqCode =
+          qwCqFetchComplete(ctx, cqQuickSeq, rsp, dataLen, qComplete, &sendRsp, &sendLen, &replyConn);
+      rsp = NULL;
+      dataLen = 0;
+      qwMsg->connInfo = replyConn;
+      ctx->dataConnInfo = replyConn;
+      if (cqCode != TSDB_CODE_SUCCESS) {
+        int32_t sendCode = qwHandleCqFetchError(ctx, qwMsg, cqCode, cqQuickSeq);
+        code = sendCode == TSDB_CODE_SUCCESS ? cqCode : sendCode;
+        goto _return;
+      }
+      rsp = sendRsp;
+      dataLen = sendLen;
     }
   }
 
@@ -10572,6 +11026,9 @@ int32_t qwPreprocessQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
 
   ctx->subQuery = TEST_SUBQUERY_MASK(qwMsg->msgMask);
   ctx->subQType = qwMsg->subQType;
+  ctx->cqMode = qwMsg->cqMode;
+  ctx->cqVersion = qwMsg->cqVersion;
+  ctx->cqStartupId = qwMsg->cqStartupId;
   if (NULL != qwMsg->pCorrelation) {
     ctx->correlation = *qwMsg->pCorrelation;
   }
@@ -10802,6 +11259,8 @@ static int32_t qwCreateCorrelationTaskSession(QW_FPARAMS_DEF, SQWMsg* pMsg, SQWT
       .pNodeList = pMsg->pCorrelationNodeList,
       .pWorkerCb = pReadHandle->pWorkerCb,
       .pMemPoolJob = NULL != pCtx->pJobInfo ? pCtx->pJobInfo->memInfo : NULL,
+      .cqMode = pCorrelation->cqMode,
+      .cqVersion = pCorrelation->cqVersion,
   };
   tstrncpy(context.user, pCorrelation->user, sizeof(context.user));
   tstrncpy(context.db, pCorrelation->dbFName, sizeof(context.db));
@@ -11075,6 +11534,9 @@ int32_t qwProcessQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg, char *sql) {
   ctx->growRId = rId;
   ctx->growEId = eId;
   ctx->queryMsgType = qwMsg->msgType;
+  ctx->cqMode = qwMsg->cqMode;
+  ctx->cqVersion = qwMsg->cqVersion;
+  ctx->cqStartupId = qwMsg->cqStartupId;
   ctx->localExec = false;
   hasSubjobEndpoints = qwMsg->subEndPoints != NULL && *qwMsg->subEndPoints != NULL &&
                        taosArrayGetSize(*qwMsg->subEndPoints) > 0;
@@ -12012,13 +12474,13 @@ int32_t qwProcessCQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
   int32_t       rawLen = 0;
   bool          queryStop = false;
   bool          qComplete = false;
+  uint64_t      cqErrorSeq = 0;
   // The para this handler claimed, and whether it holds one execution reference on it. Held for
   // exactly as long as this handler may touch the para's executor, so a concurrent retire (which
   // detaches the executor as soon as no reference is held) cannot free it under a running query.
   SQWParaCtx*   claimedPara = NULL;
   bool          executionRefHeld = false;
-  bool          fetchSvcHeld = false;
-  bool          queryStarted = false;
+  bool          fetchSvcHeld = false;  bool          queryStarted = false;
 
   do {
     ctx = NULL;
@@ -12238,16 +12700,36 @@ int32_t qwProcessCQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
       }
 
       qwMsg->connInfo = ctx->dataConnInfo;
+      if (ctx->cqMode == CQ_QUERY_MODE_DISPATCH) {
+        uint64_t       seq = ctx->cqInFlightSeq;
+        cqErrorSeq = seq;
+        void          *sendRsp = NULL;
+        int32_t        sendLen = 0;
+        SRpcHandleInfo replyConn = {0};
+        int32_t        cqCode =
+            qwCqFetchComplete(ctx, seq, rsp, dataLen, qComplete, &sendRsp, &sendLen, &replyConn);
+        rsp = NULL;
+        dataLen = 0;
+        qwMsg->connInfo = replyConn;
+        ctx->dataConnInfo = replyConn;
+        if (cqCode != TSDB_CODE_SUCCESS) {
+          code = cqCode;
+          goto _return;
+        }
+        rsp = sendRsp;
+        dataLen = sendLen;
+      }
       QW_SET_EVENT_PROCESSED(ctx, QW_EVENT_FETCH);
 
-      if (QW_IS_SUBQ(ctx)) {
+      if (ctx->cqMode != CQ_QUERY_MODE_DISPATCH && QW_IS_SUBQ(ctx)) {
         int32_t tcode = qwChkSaveSubQFetchRsp(QW_FPARAMS(), ctx, rsp, dataLen, code, ctx->queryEnd);
         if (TSDB_CODE_SUCCESS == code && tcode) {
           code = tcode;
         }
       }
 
-      QW_ERR_JRET(qwBuildAndSendFetchRspEx(ctx, ctx->fetchMsgType + 1, &qwMsg->connInfo, rsp, dataLen, code, &sOutput));
+      QW_ERR_JRET(qwBuildAndSendFetchRspEx(ctx, ctx->fetchMsgType + 1, &qwMsg->connInfo, rsp, dataLen, code,
+                                           ctx->cqMode == CQ_QUERY_MODE_DISPATCH ? NULL : &sOutput));
       rsp = NULL;
 
       QW_TASK_DLOG("fetch rsp send, handle:%p, code:%x - %s, dataLen:%d", qwMsg->connInfo.handle, code,
@@ -12286,20 +12768,24 @@ int32_t qwProcessCQuery(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
     rsp = NULL;
 
     if (code && QW_EVENT_RECEIVED(ctx, QW_EVENT_FETCH)) {
-      QW_SET_EVENT_PROCESSED(ctx, QW_EVENT_FETCH);
-
-      if (QW_IS_SUBQ(ctx)) {
-        int32_t tcode = qwChkSaveSubQFetchRsp(QW_FPARAMS(), ctx, NULL, 0, code, true);
-      }
-
-      qwMsg->connInfo = ctx->dataConnInfo;
-      int32_t fetchCode = qwBuildAndSendFetchRsp(ctx, ctx->fetchMsgType + 1, &qwMsg->connInfo, NULL, 0, code);
-      if (TSDB_CODE_SUCCESS != fetchCode) {
-        QW_TASK_ELOG("fetch rsp send fail, handle:%p, code:%x - %s, dataLen:%d", qwMsg->connInfo.handle, fetchCode,
-                     tstrerror(fetchCode), 0);
+      if (ctx->cqMode == CQ_QUERY_MODE_DISPATCH) {
+        (void)qwHandleCqFetchError(ctx, qwMsg, code, cqErrorSeq);
       } else {
-        QW_TASK_DLOG("fetch rsp send, handle:%p, code:%x - %s, dataLen:%d", qwMsg->connInfo.handle, fetchCode,
-                     tstrerror(fetchCode), 0);
+        QW_SET_EVENT_PROCESSED(ctx, QW_EVENT_FETCH);
+
+        if (QW_IS_SUBQ(ctx)) {
+          int32_t tcode = qwChkSaveSubQFetchRsp(QW_FPARAMS(), ctx, NULL, 0, code, true);
+        }
+
+        qwMsg->connInfo = ctx->dataConnInfo;
+        int32_t fetchCode = qwBuildAndSendFetchRsp(ctx, ctx->fetchMsgType + 1, &qwMsg->connInfo, NULL, 0, code);
+        if (TSDB_CODE_SUCCESS != fetchCode) {
+          QW_TASK_ELOG("fetch rsp send fail, handle:%p, code:%x - %s, dataLen:%d", qwMsg->connInfo.handle, fetchCode,
+                       tstrerror(fetchCode), 0);
+        } else {
+          QW_TASK_DLOG("fetch rsp send, handle:%p, code:%x - %s, dataLen:%d", qwMsg->connInfo.handle, fetchCode,
+                       tstrerror(fetchCode), 0);
+        }
       }
       /* Pipelined fetches queued behind the failed one fail with it. */
       (void)qwFailPendingClientFetches(QW_FPARAMS(), ctx, code, false);
@@ -12411,6 +12897,11 @@ int32_t qwProcessFetch(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
   SOutputData   sOutput = {0};
   SQWPhaseInput input = {0};
   bool toFetch = false;
+  bool qComplete = false;
+  const SResFetchReq *cqReq = qwMsg->req;
+  bool                cqFetch = cqReq != NULL && cqReq->cqMode != CQ_QUERY_MODE_NONE;
+  bool                cqFetchStarted = false;
+  uint64_t            cqFetchSeq = cqFetch ? cqReq->cqFetchSeq : 0;
   // Set when a dispatched sub-handler already answered this fetch inside (e.g. the
   // two-pass duplicate-fetch path) -- the common response path below must stay silent.
   bool fetchRspSent = false;
@@ -12419,11 +12910,52 @@ int32_t qwProcessFetch(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
   bool fetchSvcHeld = false;
   bool handlerRefHeld = false;
 
+  if (cqFetch) {
+    QW_ERR_JRET(qwAcquireTaskCtx(QW_FPARAMS(), &ctx));
+    EQWCqFetchAction action = QW_CQ_FETCH_EXECUTE;
+    code = qwCqFetchBegin(ctx, cqReq, &qwMsg->connInfo, &action, &rsp, &dataLen);
+    if (code != TSDB_CODE_SUCCESS) {
+      int32_t result = code;
+      ctx->fetchMsgType = qwMsg->msgType;
+      ctx->dataConnInfo = qwMsg->connInfo;
+      if (ctx->cqFetchRole == CQ_FETCH_ROLE_NONE) ctx->cqFetchRole = cqReq->cqFetchRole;
+      if (ctx->cqCachedSeq == 0 && ctx->cqInFlightSeq == 0 && ctx->cqExpectedSeq == 0) {
+        ctx->cqExpectedSeq = cqReq->cqFetchSeq;
+      }
+      int32_t sendCode =
+          qwBuildAndSendFetchRsp(ctx, qwMsg->msgType + 1, &qwMsg->connInfo, NULL, 0, code);
+      if (sendCode != TSDB_CODE_SUCCESS) {
+        result = sendCode;
+      }
+      qwReleaseTaskCtx(mgmt, ctx);
+      ctx = NULL;
+      return result;
+    }
+    if (action == QW_CQ_FETCH_PENDING) {
+      qwReleaseTaskCtx(mgmt, ctx);
+      ctx = NULL;
+      return TSDB_CODE_SUCCESS;
+    }
+    if (action == QW_CQ_FETCH_REPLAY) {
+      ctx->fetchMsgType = qwMsg->msgType;
+      ctx->dataConnInfo = qwMsg->connInfo;
+      code = qwBuildAndSendFetchRsp(ctx, qwMsg->msgType + 1, &qwMsg->connInfo, rsp, dataLen, TSDB_CODE_SUCCESS);
+      rsp = NULL;
+      qwReleaseTaskCtx(mgmt, ctx);
+      ctx = NULL;
+      QW_RET(code);
+    }
+    cqFetchStarted = true;
+    qwReleaseTaskCtx(mgmt, ctx);
+    ctx = NULL;
+  }
+
+
   {
     int32_t phaseCode = qwHandlePrePhaseEvents(QW_FPARAMS(), QW_PHASE_PRE_FETCH, &input, NULL);
     if (phaseCode == TSDB_CODE_QW_MSG_ERROR) {
       SResFetchReq* pEndReq2 = (SResFetchReq*)qwMsg->req;
-      if (pEndReq2 != NULL && pEndReq2->outputShardId == 0 && pEndReq2->exchangeId == 0) {
+      if (!cqFetch && pEndReq2 != NULL && pEndReq2->outputShardId == 0 && pEndReq2->exchangeId == 0) {
         SRetrieveTableRsp* pEndRsp = (SRetrieveTableRsp*)rpcMallocCont(sizeof(SRetrieveTableRsp));
         if (pEndRsp != NULL) {
           memset(pEndRsp, 0, sizeof(*pEndRsp));
@@ -12665,13 +13197,31 @@ int32_t qwProcessFetch(QW_FPARAMS_DEF, SQWMsg *qwMsg) {
       QW_SET_EVENT_RECEIVED(ctx, QW_EVENT_FETCH);
     }
   } else {
-    bool qComplete = (DS_BUF_EMPTY == sOutput.bufStatus && sOutput.queryEnd);
+    qComplete = (DS_BUF_EMPTY == sOutput.bufStatus && sOutput.queryEnd);
 
     qwBuildFetchRsp(rsp, &sOutput, dataLen, rawDataLen, qComplete);
     if (qComplete) {
       if (!shardFetch) {
         atomic_store_8((int8_t *)&ctx->queryEnd, true);
       }
+    }
+  }
+
+  if (cqFetch && rsp != NULL) {
+    void         *sendRsp = NULL;
+    int32_t       sendLen = 0;
+    SRpcHandleInfo replyConn = {0};
+    int32_t       cqCode = qwCqFetchComplete(ctx, cqFetchSeq, rsp, dataLen, qComplete, &sendRsp, &sendLen,
+                                             &replyConn);
+    rsp = NULL;
+    dataLen = 0;
+    qwMsg->connInfo = replyConn;
+    ctx->dataConnInfo = replyConn;
+    if (cqCode == TSDB_CODE_SUCCESS) {
+      rsp = sendRsp;
+      dataLen = sendLen;
+    } else {
+      code = cqCode;
     }
   }
 
@@ -12730,8 +13280,19 @@ _return:
     qwMsg->msg = NULL;
   }
 
-  int32_t fetchCode = code;
-  input.code = code;
+  if (cqFetchStarted && code != TSDB_CODE_SUCCESS) {
+    SQWTaskCtx *abortCtx = NULL;
+    if (qwAcquireTaskCtx(QW_FPARAMS(), &abortCtx) == TSDB_CODE_SUCCESS) {
+      SRpcHandleInfo replyConn = {0};
+      if (qwCqFetchAbort(abortCtx, cqFetchSeq, &replyConn) == TSDB_CODE_SUCCESS) {
+        qwMsg->connInfo = replyConn;
+        abortCtx->dataConnInfo = replyConn;
+      }
+      qwReleaseTaskCtx(mgmt, abortCtx);
+    }
+  }
+
+  int32_t fetchCode = code;  input.code = code;
   code = qwHandlePostPhaseEvents(QW_FPARAMS(), QW_PHASE_POST_FETCH, &input, NULL);
 
   if (code) {
@@ -13519,6 +14080,7 @@ int32_t qWorkerInit(int8_t nodeType, int32_t nodeId, void **qWorkerMgmt, const S
   mgmt->cfg.maxSchedulerNum = QW_DEFAULT_SCHEDULER_NUMBER;
   mgmt->cfg.maxTaskNum = QW_DEFAULT_TASK_NUMBER;
   mgmt->cfg.maxSchTaskNum = QW_DEFAULT_SCH_TASK_NUMBER;
+  mgmt->cqStartupId = qwNewCqStartupId();
 
   mgmt->schHash = taosHashInit(mgmt->cfg.maxSchedulerNum, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT), false,
                                HASH_ENTRY_LOCK);
@@ -13666,6 +14228,16 @@ int32_t qWorkerProcessLocalQuery(void *pMgmt, uint64_t sId, uint64_t qId, uint64
   DataSinkHandle sinkHandle = NULL;
   SReadHandle    rHandle = {0};
 
+  if (qwMsg->cqMode != CQ_QUERY_MODE_NONE) {
+    SSubQueryMsg cqQuery = {
+        .cqMode = qwMsg->cqMode,
+        .cqVersion = qwMsg->cqVersion,
+        .cqStartupId = qwMsg->cqStartupId,
+        .cqOriginalMsgType = qwMsg->cqOriginalMsgType,
+    };
+    QW_ERR_JRET(qWorkerValidateCqQuery(mgmt, &cqQuery));
+  }
+
   QW_ERR_JRET(qwAddTaskCtx(QW_FPARAMS()));
   QW_ERR_JRET(qwAddTaskStatus(QW_FPARAMS(), JOB_TASK_STATUS_INIT));
 
@@ -13676,6 +14248,9 @@ int32_t qWorkerProcessLocalQuery(void *pMgmt, uint64_t sId, uint64_t qId, uint64
   ctx->explain = qwMsg->msgInfo.explain;
   ctx->needFetch = qwMsg->msgInfo.needFetch;
   ctx->queryMsgType = qwMsg->msgType;
+  ctx->cqMode = qwMsg->cqMode;
+  ctx->cqVersion = qwMsg->cqVersion;
+  ctx->cqStartupId = qwMsg->cqStartupId;
   ctx->localExec = true;
   ctx->subQType = qwMsg->subQType;
   ctx->explainRes = explainRes;
@@ -13813,10 +14388,10 @@ static int32_t qwFindLocalFetchWorker(QW_FPARAMS_DEF, SQWorker **pWorker, bool *
   return QW_CTX_NOT_EXISTS_ERR_CODE(mgmt);
 }
 
-int32_t qWorkerProcessLocalFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64_t cId, uint64_t tId, int64_t rId,
-                                 int32_t eId, int32_t outputShardId, uint64_t outputShardVersion,
-                                 uint64_t exchangeId, void **pRsp, SArray *explainRes) {
-  SQWorker   *mgmt = (SQWorker *)pMgmt;
+static int32_t qwProcessLocalFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64_t cId, uint64_t tId,
+                                   int64_t rId, int32_t eId, const SResFetchReq *cqReq, int32_t outputShardId,
+                                   uint64_t outputShardVersion, uint64_t exchangeId, void **pRsp,
+                                   SArray *explainRes) {  SQWorker   *mgmt = (SQWorker *)pMgmt;
   int32_t     code = 0;
   int32_t     dataLen = 0;
   int32_t     rawLen = 0;
@@ -13825,32 +14400,66 @@ int32_t qWorkerProcessLocalFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64
   bool        queryStop = false;
   bool        waitForPara = false;
   bool        workerRefHeld = false;
+  bool        prePhaseCalled = false;
+  bool        cqFetchStarted = false;
+  uint64_t    cqFetchSeq = 0;
 
   SQWPhaseInput input = {0};
 
   QW_ERR_JRET(qwFindLocalFetchWorker(QW_FPARAMS(), &mgmt, &workerRefHeld));
-  int32_t phaseCode = qwHandlePrePhaseEvents(QW_FPARAMS(), QW_PHASE_PRE_FETCH, &input, NULL);
-  if (TSDB_CODE_QW_MSG_ERROR == phaseCode) {
-    /* The query has already ended; a pipelined/prefetch fetch can still arrive. Answer it with
-     * an end marker like the RPC fetch path does instead of failing the local job. */
-    SRetrieveTableRsp* pEnd = (SRetrieveTableRsp*)taosMemoryCalloc(1, sizeof(SRetrieveTableRsp));
-    if (NULL != pEnd) {
-      pEnd->completed = 1;
-    } else {
-      code = terrno;
+  if (cqReq != NULL) {
+    QW_ERR_JRET(qwAcquireTaskCtx(QW_FPARAMS(), &ctx));
+    cqFetchSeq = cqReq->cqFetchSeq;
+    QW_ERR_JRET(qWorkerValidateCqFetch(mgmt, cqReq));
+    EQWCqFetchAction action = QW_CQ_FETCH_EXECUTE;
+    int32_t          replayLen = 0;
+    SRpcHandleInfo   localConn = {0};
+    QW_ERR_JRET(qwCqFetchBegin(ctx, cqReq, &localConn, &action, &rsp, &replayLen));
+    if (action == QW_CQ_FETCH_REPLAY) {
+      dataLen = replayLen;
+      goto _return;
     }
-    *pRsp = pEnd;
-    if (workerRefHeld) {
-      (void)qwRelease(mgmt->refId);
+    if (action == QW_CQ_FETCH_PENDING) {
+      code = TSDB_CODE_TMQ_CQ_STALE_STATE;
+      goto _return;
     }
-    QW_RET(code);
+    cqFetchStarted = true;
   }
-  QW_ERR_JRET(phaseCode);
-  QW_ERR_JRET(qwAcquireTaskCtx(QW_FPARAMS(), &ctx));
+
+  {
+    prePhaseCalled = true;
+    int32_t phaseCode = qwHandlePrePhaseEvents(QW_FPARAMS(), QW_PHASE_PRE_FETCH, &input, NULL);
+    if (TSDB_CODE_QW_MSG_ERROR == phaseCode) {
+      if (cqReq != NULL) {
+        QW_ERR_JRET(phaseCode);
+      }
+      /* The query has already ended; a pipelined/prefetch fetch can still arrive. Answer it with
+       * an end marker like the RPC fetch path does instead of failing the local job. */
+      SRetrieveTableRsp* pEnd = (SRetrieveTableRsp*)taosMemoryCalloc(1, sizeof(SRetrieveTableRsp));
+      if (NULL != pEnd) {
+        pEnd->completed = 1;
+      } else {
+        code = terrno;
+      }
+      *pRsp = pEnd;
+      if (workerRefHeld) {
+        (void)qwRelease(mgmt->refId);
+      }
+      QW_RET(code);
+    }
+    QW_ERR_JRET(phaseCode);
+  }
+
+  if (cqReq == NULL) {
+    QW_ERR_JRET(qwAcquireTaskCtx(QW_FPARAMS(), &ctx));
+  }
+  if (cqReq == NULL && ctx->cqMode == CQ_QUERY_MODE_DISPATCH) {
+    QW_TASK_ELOG("%s", "CQ local fetch is unsupported; use the dedicated CQ_FETCH path");
+    QW_ERR_JRET(TSDB_CODE_TMQ_CQ_NOT_SUPPORTED);
+  }
   bool shardFetch = false;
   QW_ERR_JRET(qwValidateOutputShardFetch(QW_FPARAMS(), ctx, &outputShardId, &exchangeId, &outputShardVersion,
                                          &shardFetch));
-
   ctx->fetchMsgType = TDMT_SCH_MERGE_FETCH;
   ctx->explainRes = explainRes;
 
@@ -13905,17 +14514,35 @@ int32_t qWorkerProcessLocalFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64
         }
       }
 
+      if (cqFetchStarted) {
+        void         *sendRsp = NULL;
+        int32_t       sendLen = 0;
+        SRpcHandleInfo localConn = {0};
+        code = qwCqFetchComplete(ctx, cqFetchSeq, rsp, dataLen, qComplete, &sendRsp, &sendLen, &localConn);
+        rsp = NULL;
+        dataLen = 0;
+        if (code == TSDB_CODE_SUCCESS) {
+          rsp = sendRsp;
+          dataLen = sendLen;
+        }
+      }
+
       break;
     }
   }
 
 _return:
 
-  qwSetLocalFetchWaiting(ctx, false);
-  *pRsp = rsp;
+  if (code != TSDB_CODE_SUCCESS && cqFetchStarted) {
+    SRpcHandleInfo localConn = {0};
+    (void)qwCqFetchAbort(ctx, cqFetchSeq, &localConn);
+  }
+  qwSetLocalFetchWaiting(ctx, false);  *pRsp = rsp;
 
-  input.code = code;
-  code = qwHandlePostPhaseEvents(QW_FPARAMS(), QW_PHASE_POST_FETCH, &input, NULL);
+  if (prePhaseCalled) {
+    input.code = code;
+    code = qwHandlePostPhaseEvents(QW_FPARAMS(), QW_PHASE_POST_FETCH, &input, NULL);
+  }
 
   if (workerRefHeld) {
     (void)qwRelease(mgmt->refId);
@@ -14479,6 +15106,23 @@ _return:
   }
 
   QW_RET(code);
+}
+
+int32_t qWorkerProcessLocalFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64_t cId, uint64_t tId, int64_t rId,
+                                 int32_t eId, int32_t outputShardId, uint64_t outputShardVersion,
+                                 uint64_t exchangeId, void **pRsp, SArray *explainRes) {
+  return qwProcessLocalFetch(pMgmt, sId, qId, cId, tId, rId, eId, NULL, outputShardId, outputShardVersion,
+                             exchangeId, pRsp, explainRes);
+}
+
+int32_t qWorkerProcessLocalCqFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64_t cId, uint64_t tId,
+                                   int64_t rId, int32_t eId, const SResFetchReq *cqReq, void **pRsp,
+                                   SArray *explainRes) {
+  if (cqReq == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  return qwProcessLocalFetch(pMgmt, sId, qId, cId, tId, rId, eId, cqReq, cqReq->outputShardId,
+                             cqReq->outputShardVersion, cqReq->exchangeId, pRsp, explainRes);
 }
 
 void qWorkerRetireJob(uint64_t jobId, uint64_t clientId, int32_t errCode) {

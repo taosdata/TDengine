@@ -577,4 +577,12 @@ void dmReportStartup(const char *pName, const char *pDesc) {
 
 int64_t dmGetClusterId() { return globalDnode.data.clusterId; }
 
-bool dmReadyForTest() { return dmInstance()->data.dnodeVer > 0; }
+bool dmReadyForTest() {
+  SDnode *pDnode = dmInstance();
+  if (pDnode->data.dnodeVer <= 0 || pDnode->status != DND_STAT_RUNNING) return false;
+  SMgmtWrapper *pWrapper = dmAcquireWrapper(pDnode, MNODE);
+  if (pWrapper == NULL) return false;
+  bool ready = pWrapper->func.readyFp == NULL || pWrapper->func.readyFp(pWrapper->pMgmt);
+  dmReleaseWrapper(pWrapper);
+  return ready;
+}

@@ -42,16 +42,20 @@ class HotUpgradeVersionTests(unittest.TestCase):
                 "3.4.3", "3.4.3.2.", "3.4.3.2..1014"):
             (self.root / name).mkdir()
         (self.root / "3.4.3.1").write_text("not a directory")
-        self.assertEqual(self.task.findBaseVersions("3.4.3.0"), ["3.4.3.0"])
+        self.assertEqual(self.task.findBaseVersions("3.4.3.1"), ["3.4.3.0"])
 
     def test_keeps_numeric_suffixes_and_oldest_baseline(self):
         for name in (
                 "3.4.3.10", "3.4.3.2.1014", "3.4.3.2", "3.4.3.0.0928",
                 "3.4.3.0", "3.4.30.0", "3.4.2.0"):
             (self.root / name).mkdir()
-        self.assertEqual(self.task.findBaseVersions("3.4.3.0"), [
+        self.assertEqual(self.task.findBaseVersions("3.4.3.11"), [
             "3.4.3.0", "3.4.3.0.0928", "3.4.3.2", "3.4.3.2.1014",
             "3.4.3.10"])
+
+    def test_same_version_package_is_not_a_rolling_baseline(self):
+        (self.root / "3.4.5.0").mkdir()
+        self.assertEqual(self.task.findBaseVersions("3.4.5.0"), [])
 
     def test_missing_cache_returns_no_versions(self):
         self.task.greenVersionsPath = str(self.root / "missing")

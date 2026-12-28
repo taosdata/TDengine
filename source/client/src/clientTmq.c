@@ -270,6 +270,77 @@ static void buildVgHeartbeatData(tmq_t* tmq, SMqHbReq* req) {
   tmqRUnlock(tmq);
 }
 
+static void buildCqHeartbeatData(tmq_t* tmq, SMqHbReq* req) {
+  if (tmq == NULL || req == NULL || tmq->cqState == NULL) return;
+  if (atomic_load_8(&tmq->cqClosing) != 0) return;
+
+  if (tmq->cqOpLockReady) {
+    if (taosThreadMutexTryLock(&tmq->cqOpLock) != 0) {
+      tqDebugC("consumer:0x%" PRIx64 " skip CQ heartbeat report while subscription operation is active",
+               tmq->consumerId);
+      return;
+    }
+  }
+  if (atomic_load_8(&tmq->cqClosing) != 0 || tmq->cqState->topics == NULL) {
+    if (tmq->cqOpLockReady) {
+      (void)taosThreadMutexUnlock(&tmq->cqOpLock);
+    }
+    return;
+  }
+
+  int32_t topicCount = taosArrayGetSize(tmq->cqState->topics);
+  req->cqReports = taosArrayInit(topicCount, sizeof(SCqHbReport));
+  if (req->cqReports == NULL) {
+    tqWarnC("consumer:0x%" PRIx64 " failed to allocate CQ heartbeat reports", tmq->consumerId);
+    if (tmq->cqOpLockReady) {
+      (void)taosThreadMutexUnlock(&tmq->cqOpLock);
+    }
+    return;
+  }
+
+  for (int32_t index = 0; index < topicCount; ++index) {
+    SCqClientTopic* topic = taosArrayGet(tmq->cqState->topics, index);
+    if (topic == NULL || topic->topicType != TOPIC_SUB_TYPE__CQ || topic->instanceId <= 0 ||
+        topic->ownerEpoch <= 0 ||
+        (topic->initState != CQ_TOPIC_INIT__READY && topic->initState != CQ_TOPIC_INIT__COMPLETE) ||
+        topic->readOffset <= 0 || topic->precision < TSDB_TIME_PRECISION_MILLI ||
+        topic->precision > TSDB_TIME_PRECISION_NANO) {
+      continue;
+    }
+    if (topic->reportSeq == INT64_MAX) {
+      tqWarnC("consumer:0x%" PRIx64 " topic:%s CQ heartbeat report sequence overflow", tmq->consumerId,
+              topic->topic);
+      continue;
+    }
+
+    SCqHbReport* report = taosArrayReserve(req->cqReports, 1);
+    if (report == NULL) {
+      tqWarnC("consumer:0x%" PRIx64 " failed to reserve CQ heartbeat report", tmq->consumerId);
+      continue;
+    }
+    tstrncpy(report->topic, topic->topic, sizeof(report->topic));
+    report->instanceId = topic->instanceId;
+    report->ownerEpoch = topic->ownerEpoch;
+    report->consumerId = tmq->consumerId;
+    report->precision = topic->precision;
+    report->readOffset = topic->readOffset;
+    report->rows = topic->reportRows;
+    report->reportSeq = ++topic->reportSeq;
+    req->cqVersion = CQ_HEARTBEAT_VERSION;
+    tqDebugC("consumer:0x%" PRIx64 " report CQ topic:%s instance:%" PRId64 " owner:%" PRId64
+             " offset:%" PRId64 " rows:%" PRId64 " reportSeq:%" PRId64,
+             tmq->consumerId, report->topic, report->instanceId, report->ownerEpoch, report->readOffset,
+             report->rows, report->reportSeq);
+  }
+  if (tmq->cqOpLockReady) {
+    (void)taosThreadMutexUnlock(&tmq->cqOpLock);
+  }
+}
+
+#ifdef BUILD_TEST_SEAM
+void tmqCqTestBuildHeartbeat(tmq_t* tmq, SMqHbReq* request) { buildCqHeartbeatData(tmq, request); }
+#endif
+
 void tmqSendHbReq(void* param, void* tmrId) {
   int64_t refId = (int64_t)param;
 
@@ -292,6 +363,7 @@ void tmqSendHbReq(void* param, void* tmrId) {
     goto END;
   }
   buildVgHeartbeatData(tmq, &req);
+  buildCqHeartbeatData(tmq, &req);
 
   int32_t tlen = tSerializeSMqHbReq(NULL, 0, &req);
   if (tlen < 0) {
@@ -768,12 +840,14 @@ int32_t tmqSubscribeCb(void* param, SDataBuf* pMsg, int32_t code) {
 
 int32_t tmq_subscription(tmq_t* tmq, tmq_list_t** topics) {
   if (tmq == NULL) return TSDB_CODE_INVALID_PARA;
+  if (!tmq->cqOpLockReady) return TSDB_CODE_TSC_INTERNAL_ERROR;
   if (*topics == NULL) {
     *topics = tmq_list_new();
     if (*topics == NULL) {
       return terrno;
     }
   }
+  (void)taosThreadMutexLock(&tmq->cqOpLock);
   tmqRlock(tmq);
   for (int i = 0; i < taosArrayGetSize(tmq->clientTopics); i++) {
     SMqClientTopic* topic = taosArrayGet(tmq->clientTopics, i);
@@ -791,8 +865,10 @@ int32_t tmq_subscription(tmq_t* tmq, tmq_list_t** topics) {
       continue;
     }
   }
+  int32_t code = tmqCqAppendSubscription(tmq, *topics);
   tmqRUnlock(tmq);
-  return 0;
+  (void)taosThreadMutexUnlock(&tmq->cqOpLock);
+  return code;
 }
 
 void tmqFreeImpl(void* handle) {
@@ -813,16 +889,6 @@ void tmqFreeImpl(void* handle) {
     tqErrorC("failed to destroy sem in free tmq");
   }
 
-  taosArrayDestroyEx(tmq->clientTopics, freeClientTopic);
-  if (tmq->pTscObj != NULL) {
-    int64_t connId = tmq->pTscObj->id;
-    taos_close_internal(tmq->pTscObj);
-    if (tmq->connRefHeld) {
-      releaseTscObj(connId);
-      tmq->connRefHeld = 0;
-    }
-  }
-
   if (tmq->commitTimer) {
     if (!taosTmrStopA(&tmq->commitTimer)) {
       tqErrorC("failed to stop commit timer");
@@ -837,6 +903,22 @@ void tmqFreeImpl(void* handle) {
     if (!taosTmrStopA(&tmq->hbLiveTimer)) {
       tqErrorC("failed to stop hb timer");
     }
+  }
+
+  taosArrayDestroyEx(tmq->clientTopics, freeClientTopic);
+  tmqCqDestroy(tmq);
+  if (tmq->pTscObj != NULL) {
+    int64_t connId = tmq->pTscObj->id;
+    taos_close_internal(tmq->pTscObj);
+    if (tmq->connRefHeld) {
+      releaseTscObj(connId);
+      tmq->connRefHeld = 0;
+    }
+  }
+
+  if (tmq->cqOpLockReady) {
+    (void)taosThreadMutexDestroy(&tmq->cqOpLock);
+    tmq->cqOpLockReady = 0;
   }
   taosMemoryFree(tmq);
 
@@ -995,6 +1077,12 @@ tmq_t* tmq_consumer_new(tmq_conf_t* conf, char* errstr, int32_t errstrLen) {
     pTmq->autoCommit = false;
   }
   taosInitRWLatch(&pTmq->lock);
+  if (taosThreadMutexInit(&pTmq->cqOpLock, NULL) != 0) {
+    tqErrorC("consumer:0x%" PRIx64 " init CQ operation lock failed", pTmq->consumerId);
+    SET_ERROR_MSG_TMQ("init CQ operation lock failed")
+    goto _failed;
+  }
+  pTmq->cqOpLockReady = 1;
 
   // assign consumerId
   pTmq->consumerId = tGenIdPI64();
@@ -1090,8 +1178,30 @@ int32_t syncAskEp(tmq_t* pTmq) {
   return code;
 }
 
-int32_t tmq_subscribe(tmq_t* tmq, const tmq_list_t* topic_list) {
+static int32_t tmqSubscribeImpl(tmq_t* tmq, const tmq_list_t* topic_list) {
   if (tmq == NULL || topic_list == NULL) return TSDB_CODE_INVALID_PARA;
+  bool cqHandled = false;
+  int32_t cqCode = tmqCqTrySubscribe(tmq, topic_list, &cqHandled);
+  if (cqHandled) {
+    if (cqCode == 0) {
+      if (tmqCqHasOrdinaryActive(tmq)) {
+        int32_t askCode = syncAskEp(tmq);
+        if (askCode != 0) {
+          tqWarnC("consumer:0x%" PRIx64 " activated CQ subscription but ordinary endpoints are not ready, code:%s",
+                  tmq->consumerId, tstrerror(askCode));
+        }
+      } else {
+        SArray* emptyTopics = taosArrayInit(0, sizeof(SMqClientTopic));
+        if (emptyTopics != NULL) {
+          tmqWlock(tmq);
+          taosArrayDestroyEx(tmq->clientTopics, freeClientTopic);
+          tmq->clientTopics = emptyTopics;
+          tmqWUnlock(tmq);
+        }
+      }
+    }
+    return cqCode;
+  }
   const SArray*   container = &topic_list->container;
   int32_t         sz = taosArrayGetSize(container);
   void*           buf = NULL;
@@ -1241,6 +1351,123 @@ int32_t tmq_subscribe(tmq_t* tmq, const tmq_list_t* topic_list) {
   END:
   taosArrayDestroyP(req.topicNames, NULL);
   return code;
+}
+
+int32_t tmq_subscribe(tmq_t* tmq, const tmq_list_t* topic_list) {
+  if (tmq == NULL || topic_list == NULL) return TSDB_CODE_INVALID_PARA;
+  tmq_t* acquired = taosAcquireRef(tmqMgmt.rsetId, tmq->refId);
+  if (acquired == NULL) return TSDB_CODE_TMQ_CONSUMER_CLOSED;
+  if (!acquired->cqOpLockReady) {
+    TAOS_UNUSED(taosReleaseRef(tmqMgmt.rsetId, acquired->refId));
+    return TSDB_CODE_TSC_INTERNAL_ERROR;
+  }
+
+  (void)taosThreadMutexLock(&acquired->cqOpLock);
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (atomic_load_8(&acquired->cqClosing) != 0) {
+    code = TSDB_CODE_TMQ_CONSUMER_CLOSED;
+  } else {
+    code = tmqSubscribeImpl(acquired, topic_list);
+  }
+  (void)taosThreadMutexUnlock(&acquired->cqOpLock);
+  TAOS_UNUSED(taosReleaseRef(tmqMgmt.rsetId, acquired->refId));
+  return code;
+}
+
+static bool cqTopicsNeedEp(const SArray* topics) {
+  if (topics == NULL) return false;
+  for (int32_t i = 0; i < taosArrayGetSize(topics); ++i) {
+    const SCqClientTopic* topic = (const SCqClientTopic*)taosArrayGet(topics, i);
+    if (topic != NULL && topic->topicType != TOPIC_SUB_TYPE__CQ) return true;
+  }
+  return false;
+}
+
+static bool cqTopicsNeedCommit(tmq_t* tmq, const SArray* topics) {
+  return tmq != NULL && tmq->autoCommit && topics != NULL && taosArrayGetSize(topics) > 0;
+}
+
+static tmr_h cqStartTimer(tmq_t* tmq, int8_t timerType) {
+#ifdef BUILD_TEST_SEAM
+  if (tmq->cqTimerTestMode) {
+    if ((tmq->cqTimerFailMask & timerType) != 0) return NULL;
+    if (timerType == TMQ_CQ_TIMER__EP) {
+      ++tmq->cqEpTimerStartCount;
+      return (tmr_h)(uintptr_t)TMQ_CQ_TIMER__EP;
+    }
+    ++tmq->cqCommitTimerStartCount;
+    return (tmr_h)(uintptr_t)TMQ_CQ_TIMER__COMMIT;
+  }
+#endif
+  if (timerType == TMQ_CQ_TIMER__EP) {
+    return taosTmrStart(tmqAssignAskEpTask, DEFAULT_ASKEP_INTERVAL, (void*)(tmq->refId), tmqMgmt.timer);
+  }
+  return taosTmrStart(tmqAssignDelayedCommitTask, tmq->autoCommitInterval, (void*)(tmq->refId), tmqMgmt.timer);
+}
+
+static void cqStopTimer(tmq_t* tmq, tmr_h* timer, int8_t timerType) {
+  if (tmq == NULL || timer == NULL || *timer == NULL) return;
+#ifdef BUILD_TEST_SEAM
+  if (tmq->cqTimerTestMode) {
+    if (timerType == TMQ_CQ_TIMER__EP) {
+      ++tmq->cqEpTimerStopCount;
+    } else {
+      ++tmq->cqCommitTimerStopCount;
+    }
+    *timer = NULL;
+    return;
+  }
+#endif
+  TAOS_UNUSED(taosTmrStopA(timer));
+}
+
+int32_t tmqCqStartRuntime(tmq_t* tmq, const SArray* targetTopics) {
+  if (tmq == NULL) return TSDB_CODE_INVALID_PARA;
+  bool needEp = cqTopicsNeedEp(targetTopics);
+  bool needCommit = cqTopicsNeedCommit(tmq, targetTopics);
+  bool startedEp = false;
+
+  if (needEp && tmq->epTimer == NULL) {
+    tmq->epTimer = cqStartTimer(tmq, TMQ_CQ_TIMER__EP);
+    if (tmq->epTimer == NULL) return TSDB_CODE_TSC_INTERNAL_ERROR;
+    startedEp = true;
+  }
+  if (needCommit && tmq->commitTimer == NULL) {
+    tmq->commitTimer = cqStartTimer(tmq, TMQ_CQ_TIMER__COMMIT);
+    if (tmq->commitTimer == NULL) {
+      if (startedEp) cqStopTimer(tmq, &tmq->epTimer, TMQ_CQ_TIMER__EP);
+      return TSDB_CODE_TSC_INTERNAL_ERROR;
+    }
+  }
+  return 0;
+}
+
+void tmqCqReconcileRuntime(tmq_t* tmq, const SArray* activeTopics) {
+  if (tmq == NULL) return;
+  if (!cqTopicsNeedEp(activeTopics)) {
+    cqStopTimer(tmq, &tmq->epTimer, TMQ_CQ_TIMER__EP);
+  }
+  if (!cqTopicsNeedCommit(tmq, activeTopics)) {
+    cqStopTimer(tmq, &tmq->commitTimer, TMQ_CQ_TIMER__COMMIT);
+  }
+}
+
+// Before the first CQ set is installed the active runtime belongs to the ordinary subscription. Restoring it
+// after a failed CQ attempt must not stop the endpoint refresh or the auto-commit timer of that subscription.
+void tmqCqReconcileRuntimeToOrdinary(tmq_t* tmq) {
+  if (tmq == NULL) return;
+  bool hasOrdinary = tmq->clientTopics != NULL && taosArrayGetSize(tmq->clientTopics) > 0;
+  if (!hasOrdinary) {
+    cqStopTimer(tmq, &tmq->epTimer, TMQ_CQ_TIMER__EP);
+    cqStopTimer(tmq, &tmq->commitTimer, TMQ_CQ_TIMER__COMMIT);
+    return;
+  }
+  if (tmq->epTimer == NULL) {
+    tmq->epTimer = cqStartTimer(tmq, TMQ_CQ_TIMER__EP);
+  }
+  if (tmq->autoCommit && tmq->commitTimer == NULL) {
+    tmq->commitTimer = cqStartTimer(tmq, TMQ_CQ_TIMER__COMMIT);
+  }
 }
 
 void getVgInfo(tmq_t* tmq, char* topicName, int32_t vgId, SMqClientVg** pVg) {
@@ -1613,9 +1840,15 @@ static int32_t tmqPollImpl(tmq_t* tmq) {
   int32_t code = atomic_load_32(&tmq->tokenCode);
   if (code == TSDB_CODE_MND_TOKEN_NOT_EXIST || code == TSDB_CODE_MND_TOKEN_DISABLED || code == TSDB_CODE_MND_TOKEN_EXPIRED){
     goto end;
-  } else {
-    code = 0;
   }
+  // A heartbeat reporting the consumer as retired while a CQ set is active means the server already released
+  // the assignment: stop delivering from it instead of using the stale set. Heartbeats sent before the first
+  // CQ set is installed must not trigger this, otherwise a pre-subscribe response would close a live consumer.
+  if (code == TSDB_CODE_MND_CONSUMER_NOT_EXIST && tmqCqIsEnabled(tmq)) {
+    atomic_store_8(&tmq->status, TMQ_CONSUMER_STATUS__CLOSED);
+    goto end;
+  }
+  code = 0;
 
   if (atomic_load_8(&tmq->status) == TMQ_CONSUMER_STATUS__CLOSED){
     code = TSDB_CODE_MND_CONSUMER_NOT_EXIST;
@@ -1988,12 +2221,6 @@ static void printResult(TAOS_RES* res) {
   taosMemoryFree(pRspObj);
 }
 
-static int64_t getElapsedTime(int64_t startTime) {
-  int64_t currentTime = taosGetTimestampMs();
-  int64_t elapsedTime = currentTime - startTime;
-  return elapsedTime;
-}
-
 TAOS_RES* tmq_consumer_poll(tmq_t* tmq, int64_t timeout) {
   int32_t lino = 0;
   int32_t code = 0;
@@ -2001,6 +2228,7 @@ TAOS_RES* tmq_consumer_poll(tmq_t* tmq, int64_t timeout) {
   TSDB_CHECK_NULL(tmq, code, lino, END, TSDB_CODE_INVALID_PARA);
 
   int64_t startTime = taosGetTimestampMs();
+  int64_t monoStartTime = tmqCqMonoTimestampMs();
 
   tqDebugC("%s consumer:0x%" PRIx64 " start to poll at %" PRId64 ", timeout:%" PRId64, __func__, tmq->consumerId, startTime, timeout);
   TSDB_CHECK_CONDITION(atomic_load_8(&tmq->status) != TMQ_CONSUMER_STATUS__INIT, code, lino, END, TSDB_CODE_TMQ_INVALID_STATUS);
@@ -2027,13 +2255,53 @@ TAOS_RES* tmq_consumer_poll(tmq_t* tmq, int64_t timeout) {
     code = tmqPollImpl(tmq);
     TSDB_CHECK_CODE(code, lino, END);
 
+    int64_t remainingMs = -1;
     if (timeout >= 0) {
-      int64_t elapsedTime = getElapsedTime(startTime);
-      TSDB_CHECK_CONDITION(elapsedTime < timeout && elapsedTime >= 0, code, lino, END, 0);
-      int64_t remaining = timeout - elapsedTime;  
+      remainingMs = tmqCqRemainingBudgetMs(monoStartTime, timeout, tmqCqMonoTimestampMs());
+      if (timeout > 0 && remainingMs == 0) {
+        code = TSDB_CODE_SUCCESS;
+        goto END;
+      }
+    }
+
+    TAOS_RES* cqResult = NULL;
+    bool      cqProgressed = false;
+    code = tmqCqPollStep(tmq, remainingMs, &cqProgressed, &cqResult);
+    if (cqResult != NULL) {
+      tqDebugC("%s consumer:0x%" PRIx64 " end to poll, return CQ result:%p", __func__, tmq->consumerId,
+               cqResult);
+      return cqResult;
+    }
+    if (code == TSDB_CODE_TMQ_CQ_COMPLETE && !tmqCqHasOrdinaryActive(tmq)) {
+      tqDebugC("%s consumer:0x%" PRIx64 " all effective CQ topics completed", __func__, tmq->consumerId);
+      terrno = code;
+      return NULL;
+    }
+    if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_TMQ_CQ_COMPLETE) {
+      TSDB_CHECK_CODE(code, lino, END);
+    }
+
+    if (timeout == 0) {
+      code = TSDB_CODE_SUCCESS;
+      goto END;
+    }
+
+    if (timeout >= 0) {
+      remainingMs = tmqCqRemainingBudgetMs(monoStartTime, timeout, tmqCqMonoTimestampMs());
+      if (remainingMs == 0) {
+        code = TSDB_CODE_SUCCESS;
+        goto END;
+      }
+      if (cqProgressed) {
+        continue;
+      }
+      int64_t remaining = remainingMs;
       int64_t waitMs = (remaining < EMPTY_BLOCK_POLL_IDLE_DURATION) ? remaining : EMPTY_BLOCK_POLL_IDLE_DURATION;  
       (void)tsem2_timewait(&tmq->rspSem, waitMs);  
     } else {
+      if (cqProgressed) {
+        continue;
+      }
       (void)tsem2_timewait(&tmq->rspSem, 1000);
     }
   }
@@ -2071,19 +2339,25 @@ static void displayConsumeStatistics(tmq_t* pTmq) {
   tqInfoC("consumer:0x%" PRIx64 " rows dist end", pTmq->consumerId);
 }
 
-int32_t tmq_unsubscribe(tmq_t* tmq) {
+static int32_t tmqUnsubscribeImpl(tmq_t* tmq) {
   if (tmq == NULL) return TSDB_CODE_INVALID_PARA;
   int32_t code = 0;
   int8_t status = atomic_load_8(&tmq->status);
   tqInfoC("consumer:0x%" PRIx64 " start to unsubscribe consumer, status:%d", tmq->consumerId, status);
 
   displayConsumeStatistics(tmq);
-  if (status != TMQ_CONSUMER_STATUS__READY) {
+  bool hasCqOperation = tmq->cqState != NULL && (tmq->cqState->everUsed || tmq->cqState->pendingOp != NULL);
+  if (status == TMQ_CONSUMER_STATUS__CLOSED ||
+      (status != TMQ_CONSUMER_STATUS__READY && !hasCqOperation)) {
     tqInfoC("consumer:0x%" PRIx64 " status:%d, not in ready state, no need unsubscribe", tmq->consumerId, status);
     goto END;
   }
-  if (tmq->autoCommit) {
-    code = tmq_commit_sync(tmq, NULL);
+  if (tmq->cqState != NULL && tmq->cqState->pendingOp != NULL) {
+    code = tmqCqCancelPending(tmq);
+    if (code != 0) goto END;
+  }
+  if (status == TMQ_CONSUMER_STATUS__READY && tmq->autoCommit) {
+    code = tmqCommitAllSyncLocked(tmq);
     if (code != 0) {
       goto END;
     }
@@ -2095,7 +2369,7 @@ int32_t tmq_unsubscribe(tmq_t* tmq) {
     code = terrno;
     goto END;
   }
-  code = tmq_subscribe(tmq, lst);
+  code = tmqSubscribeImpl(tmq, lst);
   tmq_list_destroy(lst);
   tmqClearUnhandleMsg(tmq);
   atomic_store_32(&tmq->epoch, 0);
@@ -2104,6 +2378,24 @@ int32_t tmq_unsubscribe(tmq_t* tmq) {
   }
 
   END:
+  return code;
+}
+
+int32_t tmq_unsubscribe(tmq_t* tmq) {
+  if (tmq == NULL) return TSDB_CODE_INVALID_PARA;
+  tmq_t* acquired = taosAcquireRef(tmqMgmt.rsetId, tmq->refId);
+  if (acquired == NULL) return TSDB_CODE_TMQ_CONSUMER_CLOSED;
+  if (!acquired->cqOpLockReady) {
+    TAOS_UNUSED(taosReleaseRef(tmqMgmt.rsetId, acquired->refId));
+    return TSDB_CODE_TSC_INTERNAL_ERROR;
+  }
+
+  (void)taosThreadMutexLock(&acquired->cqOpLock);
+  int32_t code = atomic_load_8(&acquired->cqClosing) != 0
+                     ? TSDB_CODE_TMQ_CONSUMER_CLOSED
+                     : tmqUnsubscribeImpl(acquired);
+  (void)taosThreadMutexUnlock(&acquired->cqOpLock);
+  TAOS_UNUSED(taosReleaseRef(tmqMgmt.rsetId, acquired->refId));
   return code;
 }
 
@@ -2145,7 +2437,20 @@ int32_t tmqConsumerCloseImpl(tmq_t* tmq, SMqMgmt* pMgmt,
 }
 
 int32_t tmq_consumer_close(tmq_t* tmq) {
-  return tmqConsumerCloseImpl(tmq, &tmqMgmt, tmq_unsubscribe);
+  if (tmq == NULL) return TSDB_CODE_INVALID_PARA;
+  tmq_t* acquired = taosAcquireRef(tmqMgmt.rsetId, tmq->refId);
+  if (acquired == NULL) return TSDB_CODE_TMQ_CONSUMER_CLOSED;
+  if (!acquired->cqOpLockReady) {
+    TAOS_UNUSED(taosReleaseRef(tmqMgmt.rsetId, acquired->refId));
+    return TSDB_CODE_TSC_INTERNAL_ERROR;
+  }
+
+  (void)taosThreadMutexLock(&acquired->cqOpLock);
+  atomic_store_8(&acquired->cqClosing, 1);
+  int32_t code = tmqConsumerCloseImpl(acquired, &tmqMgmt, tmqUnsubscribeImpl);
+  (void)taosThreadMutexUnlock(&acquired->cqOpLock);
+  TAOS_UNUSED(taosReleaseRef(tmqMgmt.rsetId, acquired->refId));
+  return code;
 }
 
 const char* tmq_err2str(int32_t err) {
@@ -2177,6 +2482,8 @@ tmq_res_t tmq_get_res_type(TAOS_RES* res) {
     return TMQ_RES_TABLE_META;
   } else if (TD_RES_TMQ_RAW(res)) {
     return TMQ_RES_RAWDATA;
+  } else if (TD_RES_CQ(res)) {
+    return TMQ_RES_DATA;
   } else {
     return TMQ_RES_INVALID;
   }
@@ -2185,6 +2492,10 @@ tmq_res_t tmq_get_res_type(TAOS_RES* res) {
 const char* tmq_get_topic_name(TAOS_RES* res) {
   if (res == NULL) {
     return NULL;
+  }
+  if (TD_RES_CQ(res)) {
+    char* tmp = strchr(((SCqRspObj*)res)->topic, '.');
+    return tmp == NULL ? NULL : tmp + 1;
   }
   if (TD_RES_TMQ_RAW(res) || TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res) ||
       TD_RES_TMQ_META(res) || TD_RES_TMQ_BATCH_META(res)) {
@@ -2203,6 +2514,12 @@ const char* tmq_get_db_name(TAOS_RES* res) {
     return NULL;
   }
 
+  if (TD_RES_CQ(res)) {
+    SCqRspObj* cq = (SCqRspObj*)res;
+    char* tmp = strchr(cq->db, '.');
+    return tmp == NULL ? (cq->db[0] == '\0' ? NULL : cq->db) : tmp + 1;
+  }
+
   if (TD_RES_TMQ_RAW(res) || TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res) ||
       TD_RES_TMQ_BATCH_META(res) || TD_RES_TMQ_META(res)) {
     char* tmp = strchr(((SMqRspObj*)res)->db, '.');
@@ -2219,6 +2536,9 @@ int32_t tmq_get_vgroup_id(TAOS_RES* res) {
   if (res == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
+  if (TD_RES_CQ(res)) {
+    return 0;
+  }
   if (TD_RES_TMQ_RAW(res) || TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res) ||
       TD_RES_TMQ_BATCH_META(res) || TD_RES_TMQ_META(res)) {
     return ((SMqRspObj*)res)->vgId;
@@ -2230,6 +2550,9 @@ int32_t tmq_get_vgroup_id(TAOS_RES* res) {
 int64_t tmq_get_vgroup_offset(TAOS_RES* res) {
   if (res == NULL) {
     return TSDB_CODE_INVALID_PARA;
+  }
+  if (TD_RES_CQ(res)) {
+    return ((SCqRspObj*)res)->windowStart;
   }
   if (TD_RES_TMQ_RAW(res) || TD_RES_TMQ(res) || TD_RES_TMQ_METADATA(res)) {
     SMqRspObj* pRspObj = (SMqRspObj*)res;

@@ -50,12 +50,14 @@ if(TD_ENTERPRISE AND UNIX AND NOT APPLE)
 endif()
 
 if(UNIX AND NOT APPLE)
-    # catalog.c/ctgAsync.c/ctgCache.c reference extLoadDialectDefaults from
-    # libextconnector.a, which precedes libcatalog.a in the static-library
-    # cycle (extconnector -> nodes -> planner -> catalog). GNU ld may scan the
-    # last libcatalog.a occurrence after the last libextconnector.a occurrence,
-    # leaving the symbol unresolved. Force extraction for catalog consumers.
-    target_link_options(catalog INTERFACE "LINKER:--undefined=extLoadDialectDefaults")
+    # catalog.c/ctgAsync.c/ctgCache.c reference extLoadDialectDefaults and
+    # extFormatErrorDetail from libextconnector.a, which precedes libcatalog.a
+    # in the static-library cycle (extconnector -> nodes -> planner -> catalog).
+    # GNU ld may scan the last libcatalog.a occurrence after the last
+    # libextconnector.a occurrence, leaving the symbols unresolved. Force
+    # extraction for catalog consumers.
+    target_link_options(catalog INTERFACE "LINKER:--undefined=extLoadDialectDefaults"
+                                        "LINKER:--undefined=extFormatErrorDetail")
 endif()
 
 if(BUILD_TEST AND NOT TD_WINDOWS)

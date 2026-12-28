@@ -18,6 +18,7 @@
 #include "dmInt.h"
 #include "libs/sm4/sm4.h"
 #include "mnode.h"
+#include "sdb.h"
 #include "tencrypt.h"
 #include "tsdb.h"
 #include "tversion.h"
@@ -1355,6 +1356,53 @@ _exit:
   return code;
 }
 
+static int32_t dmRestoreReadEncryptedFlag(const char *path, bool *encrypted) {
+  int64_t size = 0;
+  if (taosStatFile(path, &size, NULL, NULL) < 0 || size <= 0 ||
+      size > 16LL * 1024 * 1024) {
+    return TSDB_CODE_FILE_CORRUPTED;
+  }
+  char *content = taosMemoryMalloc(size + 1);
+  if (content == NULL) return terrno;
+  TdFilePtr file = taosOpenFile(path, TD_FILE_READ | TD_FILE_CLOEXEC);
+  if (file == NULL) {
+    taosMemoryFree(content);
+    return terrno;
+  }
+  int64_t readLen = taosReadFile(file, content, size);
+  int32_t closeCode = taosCloseFile(&file);
+  if (readLen != size || closeCode != 0) {
+    taosMemoryFree(content);
+    return closeCode != 0 ? closeCode : TSDB_CODE_FILE_CORRUPTED;
+  }
+  content[size] = '\0';
+  SJson *json = tjsonParse(content);
+  taosMemoryFree(content);
+  if (json == NULL) return TSDB_CODE_INVALID_JSON_FORMAT;
+  SJson *item = tjsonGetObjectItem(json, "encrypted");
+  int32_t value = 0;
+  int32_t code = 0;
+  if (item == NULL) {
+    code = TSDB_CODE_INVALID_JSON_FORMAT;
+  } else {
+    tjsonGetInt32ValueFromDouble(json, "encrypted", value, code);
+    if (value != 0 && value != 1) code = TSDB_CODE_INVALID_JSON_FORMAT;
+  }
+  tjsonDelete(json);
+  if (code == 0) *encrypted = value != 0;
+  return code;
+}
+
+static int32_t dmRestoreValidateSdbCandidate(const char *path, bool encrypted) {
+  SSdb classifiers = {0};
+  mndSetTransFileVersionClassifier(&classifiers);
+  int32_t code = sdbValidateFile(path, encrypted, &classifiers);
+  if (code != 0) {
+    mError("restore candidate sdb file:%s validation failed:%s", path, tstrerror(code));
+  }
+  return code;
+}
+
 static int32_t dmRestoreMnode(const SDmRestoreOption *pOpt, const char *backupDir, const SJson *pManifest,
                               int32_t dnodeId, const SArray *pDnodes) {
   static const char *paths[] = {"data/sdb.data", "mnode.json", "sync/raft_config.json", "sync/raft_store.json"};
@@ -1376,18 +1424,47 @@ static int32_t dmRestoreMnode(const SDmRestoreOption *pOpt, const char *backupDi
     return code;
   }
 
-  for (int32_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+  enum { DM_RESTORE_MNODE_FILE_COUNT = 4 };
+  char candidates[DM_RESTORE_MNODE_FILE_COUNT][PATH_MAX];
+  char destinations[DM_RESTORE_MNODE_FILE_COUNT][PATH_MAX];
+  memset(candidates, 0, sizeof(candidates));
+  memset(destinations, 0, sizeof(destinations));
+  for (int32_t i = 0; i < DM_RESTORE_MNODE_FILE_COUNT; ++i) {
     char source[PATH_MAX] = {0};
     snprintf(source, sizeof(source), "%s%smnode%s%s", backupDir, TD_DIRSEP, TD_DIRSEP, paths[i]);
-    snprintf(path, sizeof(path), "%s%smnode%s%s", tsDataDir, TD_DIRSEP, TD_DIRSEP, paths[i]);
-    if (taosCheckExistFile(path) && (code = taosRemoveFile(path)) != 0) {
-      return code;
+    snprintf(destinations[i], sizeof(destinations[i]), "%s%smnode%s%s", tsDataDir, TD_DIRSEP,
+             TD_DIRSEP, paths[i]);
+    snprintf(candidates[i], sizeof(candidates[i]), "%s.restore-candidate", destinations[i]);
+    if (taosCheckExistFile(candidates[i]) && (code = taosRemoveFile(candidates[i])) != 0) {
+      goto _cleanup_candidates;
     }
-    code = dmRestoreCopyBackupFile(source, path, pOpt->hasPassword ? pOpt->password : NULL);
-    if (code != TSDB_CODE_SUCCESS) {
-      return code;
-    }
+    code = dmRestoreCopyBackupFile(source, candidates[i],
+                                   pOpt->hasPassword ? pOpt->password : NULL);
+    if (code != TSDB_CODE_SUCCESS) goto _cleanup_candidates;
   }
+
+  bool encrypted = false;
+  code = dmRestoreReadEncryptedFlag(candidates[1], &encrypted);
+  if (code == 0) code = dmRestoreValidateSdbCandidate(candidates[0], encrypted);
+  if (code != 0) goto _cleanup_candidates;
+
+  for (int32_t i = 0; i < DM_RESTORE_MNODE_FILE_COUNT; ++i) {
+    if (taosCheckExistFile(destinations[i]) &&
+        (code = taosRemoveFile(destinations[i])) != 0) {
+      goto _cleanup_candidates;
+    }
+    code = taosRenameFile(candidates[i], destinations[i]);
+    if (code != 0) goto _cleanup_candidates;
+  }
+  goto _restore_next;
+
+_cleanup_candidates:
+  for (int32_t i = 0; i < DM_RESTORE_MNODE_FILE_COUNT; ++i) {
+    (void)taosRemoveFile(candidates[i]);
+  }
+  return code;
+
+_restore_next:
 
   if ((code = dmRestoreAdjustMnodeSyncConfig(dnodeId, pDnodes)) != 0) {
     return code;

@@ -308,6 +308,10 @@ void asyncCommitFromResult(tmq_t* tmq, const TAOS_RES* pRes, tmq_commit_cb* pCom
     code = TSDB_CODE_INVALID_PARA;
     goto end;
   }
+  if (TD_RES_CQ(pRes)) {
+    tmqCqCommitResultAsync(tmq, pRes, pCommitFp, userParam);
+    return;
+  }
 
   if (TD_RES_TMQ(pRes) || TD_RES_TMQ_RAW(pRes) || TD_RES_TMQ_META(pRes) ||
       TD_RES_TMQ_METADATA(pRes) || TD_RES_TMQ_BATCH_META(pRes)) {
@@ -373,7 +377,7 @@ static int32_t innerCommitAll(tmq_t* tmq, SMqCommitCbParamSet* pParamSet){
 // ============================================================
 // async commit all offsets
 // ============================================================
-void asyncCommitAllOffsets(tmq_t* tmq, tmq_commit_cb* pCommitFp, void* userParam) {
+static void asyncCommitNormalAllOffsets(tmq_t* tmq, tmq_commit_cb* pCommitFp, void* userParam) {
   if (tmq == NULL) {
     return;
   }
@@ -398,6 +402,112 @@ void asyncCommitAllOffsets(tmq_t* tmq, tmq_commit_cb* pCommitFp, void* userParam
     tqErrorC("consumer:0x%" PRIx64 " commit rsp count down failed, code:%s", tmq->consumerId, tstrerror(code));
   }
   return;
+}
+
+typedef struct {
+  tmq_t*         tmq;
+  int64_t        refId;
+  tmq_commit_cb* cb;
+  void*          userParam;
+  SArray*        cqRequests;
+  int32_t        cqIndex;
+  int32_t        refs;
+  int32_t        code;
+  bool           cqLockHeld;
+} SCqMixedCommitCtx;
+
+static void mixedCommitFinish(SCqMixedCommitCtx* context) {
+  if (context == NULL || atomic_sub_fetch_32(&context->refs, 1) != 0) return;
+  if (context->cb != NULL) {
+    context->cb(context->tmq, atomic_load_32(&context->code), context->userParam);
+  }
+  if (context->refId > 0) {
+    TAOS_UNUSED(taosReleaseRef(tmqMgmt.rsetId, context->refId));
+  }
+  taosArrayDestroy(context->cqRequests);
+  taosMemoryFree(context);
+}
+
+static void mixedCommitCqNext(SCqMixedCommitCtx* context);
+
+static void mixedCommitCqCb(tmq_t* tmq, int32_t code, void* param) {
+  (void)tmq;
+  SCqMixedCommitCtx* context = param;
+  if (context == NULL) return;
+  if (code != TSDB_CODE_SUCCESS) {
+    (void)atomic_val_compare_exchange_32(&context->code, TSDB_CODE_SUCCESS, code);
+  }
+  ++context->cqIndex;
+  mixedCommitCqNext(context);
+}
+
+static void mixedCommitCqNext(SCqMixedCommitCtx* context) {
+  if (context == NULL) return;
+  if (context->cqIndex >= taosArrayGetSize(context->cqRequests)) {
+    mixedCommitFinish(context);
+    return;
+  }
+  const SCqCommitReq* request = taosArrayGet(context->cqRequests, context->cqIndex);
+  tmqCqCommitRequestAsyncLocked(context->tmq, request, mixedCommitCqCb, context,
+                                 context->cqLockHeld);
+}
+
+static void mixedCommitNormalCb(tmq_t* tmq, int32_t code, void* param) {
+  (void)tmq;
+  SCqMixedCommitCtx* context = param;
+  if (context == NULL) return;
+  if (code != TSDB_CODE_SUCCESS) {
+    (void)atomic_val_compare_exchange_32(&context->code, TSDB_CODE_SUCCESS, code);
+  }
+  mixedCommitFinish(context);
+}
+
+static void asyncCommitAllOffsetsImpl(tmq_t* tmq, tmq_commit_cb* pCommitFp, void* userParam,
+                                      bool cqLockHeld) {
+  if (tmq == NULL) return;
+
+  SArray* cqRequests = NULL;
+  int32_t code = tmqCqCollectCommitRequestsLocked(tmq, &cqRequests, cqLockHeld);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (pCommitFp != NULL) pCommitFp(tmq, code, userParam);
+    return;
+  }
+  if (taosArrayGetSize(cqRequests) == 0) {
+    taosArrayDestroy(cqRequests);
+    asyncCommitNormalAllOffsets(tmq, pCommitFp, userParam);
+    return;
+  }
+
+  SCqMixedCommitCtx* context = taosMemoryCalloc(1, sizeof(*context));
+  if (context == NULL) {
+    taosArrayDestroy(cqRequests);
+    if (pCommitFp != NULL) pCommitFp(tmq, terrno, userParam);
+    return;
+  }
+  context->tmq = tmq;
+  context->refId = tmq->refId;
+  if (context->refId > 0) {
+    context->tmq = taosAcquireRef(tmqMgmt.rsetId, context->refId);
+    if (context->tmq == NULL) {
+      taosArrayDestroy(cqRequests);
+      taosMemoryFree(context);
+      if (pCommitFp != NULL) pCommitFp(tmq, TSDB_CODE_TMQ_CONSUMER_CLOSED, userParam);
+      return;
+    }
+  }
+  context->cb = pCommitFp;
+  context->userParam = userParam;
+  context->cqRequests = cqRequests;
+  context->refs = 2;
+  context->code = TSDB_CODE_SUCCESS;
+  context->cqLockHeld = cqLockHeld;
+
+  mixedCommitCqNext(context);
+  asyncCommitNormalAllOffsets(tmq, mixedCommitNormalCb, context);
+}
+
+void asyncCommitAllOffsets(tmq_t* tmq, tmq_commit_cb* pCommitFp, void* userParam) {
+  asyncCommitAllOffsetsImpl(tmq, pCommitFp, userParam, false);
 }
 
 // ============================================================
@@ -433,7 +543,7 @@ void tmq_commit_async(tmq_t* tmq, const TAOS_RES* pRes, tmq_commit_cb* cb, void*
   }
 }
 
-int32_t tmq_commit_sync(tmq_t* tmq, const TAOS_RES* pRes) {
+static int32_t tmqCommitSyncImpl(tmq_t* tmq, const TAOS_RES* pRes, bool cqLockHeld) {
   if (tmq == NULL) {
     tqErrorC("invalid tmq handle, null");
     return TSDB_CODE_INVALID_PARA;
@@ -456,7 +566,7 @@ int32_t tmq_commit_sync(tmq_t* tmq, const TAOS_RES* pRes) {
   pInfo->code = 0;
 
   if (pRes == NULL) {
-    asyncCommitAllOffsets(tmq, commitCallBackFn, pInfo);
+    asyncCommitAllOffsetsImpl(tmq, commitCallBackFn, pInfo, cqLockHeld);
   } else {
     asyncCommitFromResult(tmq, pRes, commitCallBackFn, pInfo);
   }
@@ -473,6 +583,14 @@ int32_t tmq_commit_sync(tmq_t* tmq, const TAOS_RES* pRes) {
 
   tqDebugC("consumer:0x%" PRIx64 " sync res commit done, code:%s", tmq->consumerId, tstrerror(code));
   return code;
+}
+
+int32_t tmq_commit_sync(tmq_t* tmq, const TAOS_RES* pRes) {
+  return tmqCommitSyncImpl(tmq, pRes, false);
+}
+
+int32_t tmqCommitAllSyncLocked(tmq_t* tmq) {
+  return tmqCommitSyncImpl(tmq, NULL, true);
 }
 
 // wal range will be ok after calling tmq_get_topic_assignment or poll interface
@@ -506,6 +624,9 @@ int32_t tmq_commit_offset_sync(tmq_t* tmq, const char* pTopicName, int32_t vgId,
   if (tmq == NULL || pTopicName == NULL) {
     tqErrorC("invalid tmq handle, null");
     return TSDB_CODE_INVALID_PARA;
+  }
+  if (tmqCqIsTopic(tmq, pTopicName)) {
+    return tmqCqCommitOffsetSync(tmq, pTopicName, vgId, offset);
   }
 
   char tname[TSDB_TOPIC_FNAME_LEN] = {0};
@@ -569,6 +690,10 @@ void tmq_commit_offset_async(tmq_t* tmq, const char* pTopicName, int32_t vgId, i
     tqErrorC("invalid tmq handle, null");
     code = TSDB_CODE_INVALID_PARA;
     goto end;
+  }
+  if (tmqCqIsTopic(tmq, pTopicName)) {
+    tmqCqCommitOffsetAsync(tmq, pTopicName, vgId, offset, cb, param);
+    return;
   }
 
   char tname[TSDB_TOPIC_FNAME_LEN] = {0};

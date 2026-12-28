@@ -27,6 +27,7 @@ extern "C" {
 extern SHashObj* topicsToReload;
 int32_t mndInitTopic(SMnode *pMnode);
 void    mndCleanupTopic(SMnode *pMnode);
+void    mndDestroyTopic(SMqTopicObj *topic);
 
 int32_t      mndAcquireTopic(SMnode *pMnode, const char *topicName, SMqTopicObj **pTopic);
 void         mndReleaseTopic(SMnode *pMnode, SMqTopicObj *pTopic);
@@ -36,6 +37,7 @@ void         mndTopicGetShowName(const char* fullTopic, char* topic);
 bool         checkTopic(SArray *topics, char *topicName);
 
 int32_t mndGetNumOfTopics(SMnode *pMnode, char *dbName, int32_t *pNumOfTopics);
+SSdbRaw *mndTopicActionEncode(SMqTopicObj *topic);
 
 #ifdef __cplusplus
 }

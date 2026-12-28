@@ -575,6 +575,7 @@ SExtSourceInfo* extSourceInfoDup(const SExtSourceInfo* pInfo) {
   tstrncpy(pDup->schema_name, pInfo->schema_name, sizeof(pDup->schema_name));
   tstrncpy(pDup->options, pInfo->options, sizeof(pDup->options));
   pDup->meta_version = pInfo->meta_version;
+  pDup->sourceInstanceId = pInfo->sourceInstanceId;
   pDup->create_time = pInfo->create_time;
 
   int32_t code = extCapClone(&pInfo->capability, &pDup->capability);
@@ -1285,6 +1286,7 @@ static int32_t buildUdfReq(SHashObj* pUdfHash, SArray** pUdf) {
 }
 
 int32_t buildCatalogReq(SParseMetaCache* pMetaCache, SCatalogReq* pCatalogReq) {
+  pCatalogReq->cqSourceBinding = pMetaCache->cqSourceBinding;
   pCatalogReq->deferMissingVtableSources = pMetaCache->deferMissingVtableSources;
   int32_t code = buildTableReqFromDb(pMetaCache->pTableMeta, &pCatalogReq->pTableMeta);
   if (TSDB_CODE_SUCCESS == code) {
@@ -1493,6 +1495,11 @@ static int32_t buildExtTableMetaKey(const char* sourceName,
                                     const char* tableName, char* buf, int32_t bufLen);
 
 int32_t putMetaDataToCache(const SCatalogReq* pCatalogReq, SMetaData* pMetaData, SParseMetaCache* pMetaCache) {
+  if (pMetaCache->cqSourceBinding && !pCatalogReq->cqSourceBinding) {
+    parserError("CQ metadata cannot merge an ordinary source-binding response");
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
+  pMetaCache->cqSourceBinding = pCatalogReq->cqSourceBinding;
   int32_t code = putDbTableDataToCache(pCatalogReq->pTableMeta, pMetaData->pTableMeta, &pMetaCache->pTableMeta);
   if (TSDB_CODE_SUCCESS == code) {
     code = putDbDataToCache(pCatalogReq->pDbVgroup, pMetaData->pDbVgroup, &pMetaCache->pDbVgroup);

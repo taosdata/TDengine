@@ -51,6 +51,8 @@ int32_t continueCreateTbFromFile(SParseContext* pCxt, SQuery** pQuery);
 int32_t parse(SParseContext* pParseCxt, SQuery** pQuery);
 // collectMetaKey is declared in parser.h (included above)
 int32_t authenticate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMetaCache);
+int32_t authenticateCqCreate(SParseContext* pParseCxt, const SCqDefinition* pDefinition, SParseMetaCache* pMetaCache);
+int32_t buildCqCreateRequest(STranslateContext* pCxt, SCreateTopicStmt* pStmt, SCqCreateReq* pRequest);
 int32_t translate(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMetaCache);
 int32_t extractResultSchema(const SNode* pRoot, int32_t* numOfCols, SSchema** pSchema, SExtSchema** pExtSchema);
 int32_t calculateConstant(SParseContext* pParseCxt, SQuery* pQuery,

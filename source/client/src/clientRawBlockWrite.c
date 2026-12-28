@@ -2208,6 +2208,11 @@ int32_t tmq_get_raw(TAOS_RES* res, tmq_raw_data* raw) {
     uError("invalid parameter in %s", __func__);
     return TSDB_CODE_INVALID_PARA;
   }
+  if (TD_RES_CQ(res)) {
+    *raw = (tmq_raw_data){0};
+    terrno = TSDB_CODE_OPS_NOT_SUPPORT;
+    return terrno;
+  }
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   RAW_LOG_START

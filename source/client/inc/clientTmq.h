@@ -78,6 +78,12 @@ extern "C" {
 // ============================================================
 // opaque struct definitions (originally in clientTmq.c)
 // ============================================================
+typedef struct SCqClientCqState SCqClientCqState;
+typedef struct SCqClientCommitOp SCqClientCommitOp;
+typedef struct SCqFetchOutcome SCqFetchOutcome;
+typedef struct SCqWindowExec SCqWindowExec;
+struct SCqRspObj;
+
 struct tmq_list_t {
   SArray container;
 };
@@ -138,6 +144,9 @@ struct tmq_t {
 
   // status
   SRWLatch lock;
+  TdThreadMutex cqOpLock;
+  int8_t   cqOpLockReady;
+  int8_t   cqClosing;
   int8_t   status;
   int8_t   creatorRefRemoved;
   int32_t  epoch;
@@ -154,9 +163,18 @@ struct tmq_t {
   STscObj*    pTscObj;       // connection
   int8_t      connRefHeld;   // 1 if tmq holds a reference to pTscObj in clientConnRefPool
   SArray*     clientTopics;  // SArray<SMqClientTopic>
+  SCqClientCqState* cqState;
   STaosQueue* mqueue;        // queue of rsp
   STaosQueue* delayedTask;  // delayed task queue for heartbeat and auto commit
   tsem2_t     rspSem;
+#ifdef BUILD_TEST_SEAM
+  int8_t  cqTimerTestMode;
+  int8_t  cqTimerFailMask;
+  int32_t cqEpTimerStartCount;
+  int32_t cqEpTimerStopCount;
+  int32_t cqCommitTimerStartCount;
+  int32_t cqCommitTimerStopCount;
+#endif
 
   // token
   int32_t tokenCode;
@@ -184,10 +202,48 @@ static FORCE_INLINE const char* tmqMsgTypeName(int8_t type) {
 }
 
 int32_t tmqValidateRawDataBlock(const void* data, uint32_t dataLen);
+int32_t tmqCqTrySubscribe(tmq_t* tmq, const tmq_list_t* topicList, bool* handled);
+int32_t tmqCqUnsubscribe(tmq_t* tmq);
+int32_t tmqCqCancelPending(tmq_t* tmq);
+int32_t tmqCqAppendSubscription(tmq_t* tmq, tmq_list_t* topics);
+int32_t tmqCqInitializeAll(tmq_t* tmq);
+bool    tmqCqTopicReady(tmq_t* tmq, const char* topic);
+bool    tmqCqIsEnabled(tmq_t* tmq);
+bool    tmqCqHasOrdinaryActive(tmq_t* tmq);
+int64_t tmqCqWallclockMs(void);
+int64_t tmqCqMonoTimestampMs(void);
+int64_t tmqCqRemainingBudgetMs(int64_t startMonoMs, int64_t timeoutMs, int64_t nowMonoMs);
+int32_t tmqCqPollStep(tmq_t* tmq, int64_t remainingMs, bool* progressed, TAOS_RES** result);
+bool    tmqCqIsTopic(tmq_t* tmq, const char* topic);
+int32_t tmqCqSeek(tmq_t* tmq, const char* topic, int32_t vgId, int64_t offset);
+int64_t tmqCqPosition(tmq_t* tmq, const char* topic, int32_t vgId);
+int64_t tmqCqCommitted(tmq_t* tmq, const char* topic, int32_t vgId);
+int32_t tmqCqGetAssignment(tmq_t* tmq, const char* topic, tmq_topic_assignment** assignment,
+                           int32_t* numOfAssignment);
+int32_t tmqCqCommitOffsetSync(tmq_t* tmq, const char* topic, int32_t vgId, int64_t offset);
+void    tmqCqCommitOffsetAsync(tmq_t* tmq, const char* topic, int32_t vgId, int64_t offset,
+                               tmq_commit_cb* cb, void* userParam);
+void    tmqCqCommitResultAsync(tmq_t* tmq, const TAOS_RES* result, tmq_commit_cb* cb, void* userParam);
+int32_t tmqCqCollectCommitRequests(tmq_t* tmq, SArray** requests);
+int32_t tmqCqCollectCommitRequestsLocked(tmq_t* tmq, SArray** requests, bool lockHeld);
+void    tmqCqCommitRequestAsync(tmq_t* tmq, const SCqCommitReq* request, tmq_commit_cb* cb,
+                                void* userParam);
+void    tmqCqCommitRequestAsyncLocked(tmq_t* tmq, const SCqCommitReq* request, tmq_commit_cb* cb,
+                                      void* userParam, bool cqLockHeld);
+int32_t tmqCommitAllSyncLocked(tmq_t* tmq);
+int32_t tmqCqStartRuntime(tmq_t* tmq, const SArray* targetTopics);
+void    tmqCqReconcileRuntime(tmq_t* tmq, const SArray* activeTopics);
+void    tmqCqReconcileRuntimeToOrdinary(tmq_t* tmq);
+void    tmqCqDestroy(tmq_t* tmq);
 
 enum {
   TMQ_DELAYED_TASK__ASK_EP = 1,
   TMQ_DELAYED_TASK__COMMIT,
+};
+
+enum {
+  TMQ_CQ_TIMER__EP = 0x1,
+  TMQ_CQ_TIMER__COMMIT = 0x2,
 };
 
 // ============================================================
@@ -246,6 +302,101 @@ typedef struct {
   SArray*        vgs;  // SArray<SMqClientVg>
   int8_t         noPrivilege;
 } SMqClientTopic;
+
+typedef struct {
+  char    topic[TSDB_TOPIC_FNAME_LEN];
+  int8_t  topicType;
+  int64_t instanceId;
+  int64_t ownerEpoch;
+  int32_t precision;
+  int64_t startOffset;
+  int8_t  hasEnd;
+  int64_t endOffset;
+  int8_t  initState;
+  int64_t initSeq;
+  int64_t initRequestSeq;
+  int64_t readOffset;
+  int8_t  knownCommitted;
+  int64_t committedOffset;
+  int8_t  canCommit;
+  int64_t commitOffset;
+  int64_t commitAckSeq;
+  int64_t lastCommitSeq;
+  int64_t queryGeneration;
+  int64_t reportSeq;
+  int64_t reportRows;
+  int32_t pollError;
+  int8_t  hasActiveWindow;
+  SCqWindow activeWindow;
+  SCqWindowExec* windowExec;
+  // A fetched batch waits here until the next block or the end of the window tells whether the
+  // window is complete, so the delivered result can carry a committable position.
+  struct SCqRspObj* heldResult;
+  int64_t           heldWindowEnd;
+  SCqDefinition* definition;
+} SCqClientTopic;
+
+enum {
+  CQ_TOPIC_INIT__NONE = 0,
+  CQ_TOPIC_INIT__WAIT,
+  CQ_TOPIC_INIT__READY,
+  CQ_TOPIC_INIT__COMPLETE,
+};
+
+typedef struct {
+  int64_t requestSeq;
+  int64_t opId;
+  int64_t oldSetVersion;
+  int64_t newSetVersion;
+  int64_t expiresAtMs;
+  int64_t lastPublishedOpId;
+  int32_t stage;
+  int8_t  confirmRequested;
+  SArray* newTopics;
+  SArray* resultTopics;
+  SArray* installTopics;
+} SCqClientSubscribeOp;
+
+struct SCqClientCqState {
+  int8_t  everUsed;
+  int8_t  identityUsed;
+  int8_t  capabilityKnown;
+  uint64_t capabilities;
+  int64_t activeSetVersion;
+  int32_t pollCursor;
+  SArray* topics;
+  SCqClientSubscribeOp* pendingOp;
+  SCqClientCommitOp* commitHead;
+  SCqClientCommitOp* commitTail;
+  int8_t              commitSending;
+};
+
+#ifdef BUILD_TEST_SEAM
+typedef int32_t (*FtmqCqTestRpc)(tmq_t* tmq, tmsg_t msgType, const void* payload, int32_t len,
+                                 void** response, int32_t* responseLen, bool* serverResponded,
+                                 void* context);
+typedef int32_t (*FtmqCqTestResolveTopic)(const char* topic, SCqClientTopic* output, void* context);
+typedef int32_t (*FtmqCqTestOutcome)(tmq_t* tmq, const SCqClientTopic* topic, int64_t windowStart,
+                                     int64_t windowEnd, int64_t queryGeneration,
+                                     SCqFetchOutcome* outcome, void* context);
+void                  tmqCqTestSetRpcHook(FtmqCqTestRpc hook, void* context);
+void                  tmqCqTestClearRpcHook(void);
+void                  tmqCqTestSetResolveHook(FtmqCqTestResolveTopic hook, void* context);
+void                  tmqCqTestClearResolveHook(void);
+void                  tmqCqTestSetOutcomeHook(FtmqCqTestOutcome hook, void* context);
+void                  tmqCqTestClearOutcomeHook(void);
+void                  tmqCqTestSetWallclockMs(int64_t wallclockMs);
+void                  tmqCqTestSetMonoTimestampMs(int64_t monoMs);
+void                  tmqCqTestClearClockOverrides(void);
+int32_t               tmqCqTestCreatePending(tmq_t* tmq, const SCqClientTopic* topics, int32_t count);
+int32_t               tmqCqTestDrive(tmq_t* tmq);
+int32_t               tmqCqTestInstallActive(tmq_t* tmq);
+int32_t               tmqCqTestInitialize(tmq_t* tmq);
+int32_t               tmqCqTestApplyPosition(tmq_t* tmq, const SCqPositionRsp* response);
+SCqClientSubscribeOp* tmqCqTestGetPending(tmq_t* tmq);
+SCqClientTopic*       tmqCqTestFindTopic(tmq_t* tmq, const char* topic);
+void                  tmqCqTestBuildHeartbeat(tmq_t* tmq, SMqHbReq* request);
+#endif
 
 typedef struct {
   int32_t         vgId;

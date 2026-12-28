@@ -103,7 +103,12 @@ oracle_client_module_pat="[/(](libclntsh|libclntshcore|libnnz|libociei|libsqora|
 # they are third-party plumbing too, exactly like the Instant Client modules.
 odbc_manager_module_pat="[/(](libodbc|libodbcinst)[^/]*\\.so"
 third_party_module_pat="[/(](libcrypto|libssl)\\.so|${oracle_client_module_pat}|${odbc_manager_module_pat}"
-plumbing_pat="asan_malloc_linux|__interceptor_|__pthread_once|${allocator_pat}|${third_party_module_pat}|${openssl_internal_pat}|${libpq_openssl_internal_pat}"
+# ASan is preloaded into the pytest interpreter, so LSan also sees the
+# interpreter's own shutdown allocations (plus numpy/pandas extension caches).
+# A block is ignored only when every frame is sanitizer/libpython/numpy/pandas
+# plumbing; any TDengine source or unknown frame still counts as a leak.
+python_stack_pat="libpython[^/()]*\\.so|/site-packages/(numpy|pandas)/|PyThread_allocate_lock|PyUnicode_|_PyObject_NewVar|_PyCode_New|_PyEval_|PyEval_EvalCode|_PyAST_Compile|NpyString_"
+plumbing_pat="asan_malloc_linux|__interceptor_|__pthread_once|${allocator_pat}|${third_party_module_pat}|${openssl_internal_pat}|${libpq_openssl_internal_pat}|${python_stack_pat}"
 
 # ---------- 2. 一次性读出内容，避免多次 cat ----------
 asan=$(cat "${LOG_DIR}"/*.asan)

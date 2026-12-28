@@ -69,6 +69,16 @@ typedef struct SExprNode {
   int32_t   bindExprID;
 } SExprNode;
 
+typedef enum ECqWindowParamKind {
+  CQ_WINDOW_PARAM_START = 1,
+  CQ_WINDOW_PARAM_END,
+} ECqWindowParamKind;
+
+typedef struct SCqWindowParamNode {
+  SExprNode          node;
+  ECqWindowParamKind kind;
+} SCqWindowParamNode;
+
 typedef enum EColumnType {
   COLUMN_TYPE_COLUMN = 1,
   COLUMN_TYPE_TAG,
@@ -174,6 +184,7 @@ typedef struct STargetNode {
 // because a bare string compared with DATE/TIMESTAMP goes through
 // NLS_TIMESTAMP_FORMAT (ORA-01843 on a database with another NLS setting).
 #define VALUE_FLAG_STORED_TS_TEXT (1 << 8)
+#define VALUE_FLAG_CQ_WINDOW_TIME (1 << 9)
 #define VALUE_FLAG_DEFERRED_QSTART    (1 << 5)
 #define VALUE_FLAG_DEFERRED_QEND      (1 << 6)
 #define VALUE_FLAG_DEFERRED_QDURATION (1 << 7)
@@ -649,6 +660,7 @@ typedef struct STsmaTargetCTbInfo {
 
 typedef struct SRealTableNode {
   STableNode         table;  // QUERY_NODE_REAL_TABLE
+  int32_t            cqBindingId;
   struct STableMeta* pMeta;
   SVgroupsInfo*      pVgroupList;
   char               qualDbName[TSDB_DB_NAME_LEN];  // SHOW qualDbName.TABLES
@@ -750,6 +762,7 @@ typedef struct SAlignOutCol {
 
 typedef struct SVirtualTableNode {
   STableNode         table;  // QUERY_NODE_VIRTUAL_TABLE
+  int32_t            cqBindingId;
   struct STableMeta* pMeta;
   SVgroupsInfo*      pVgroupList;
   SNodeList*         refTables;

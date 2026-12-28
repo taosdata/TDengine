@@ -22,7 +22,8 @@
 
 int32_t mndPreProcessQueryMsg(SRpcMsg *pMsg, int32_t* qType) {
   SMnode *pMnode = pMsg->info.node;
-  if (TDMT_SCH_QUERY != pMsg->msgType && TDMT_SCH_MERGE_QUERY != pMsg->msgType) {
+  if (TDMT_SCH_QUERY != pMsg->msgType && TDMT_SCH_MERGE_QUERY != pMsg->msgType &&
+      TDMT_SCH_CQ_QUERY != pMsg->msgType) {
     return 0;
   }
 
@@ -30,7 +31,10 @@ int32_t mndPreProcessQueryMsg(SRpcMsg *pMsg, int32_t* qType) {
 }
 
 void mndPostProcessQueryMsg(SRpcMsg *pMsg) {
-  if (TDMT_SCH_QUERY != pMsg->msgType && TDMT_SCH_MERGE_QUERY != pMsg->msgType) return;
+  if (TDMT_SCH_QUERY != pMsg->msgType && TDMT_SCH_MERGE_QUERY != pMsg->msgType &&
+      TDMT_SCH_CQ_QUERY != pMsg->msgType) {
+    return;
+  }
   SMnode *pMnode = pMsg->info.node;
   (void)qWorkerAbortPreprocessQueryMsg(pMnode->pQuery, pMsg);
 }
@@ -44,8 +48,12 @@ int32_t mndProcessQueryMsg(SRpcMsg *pMsg, SQueueInfo *pInfo) {
 
   mTrace("msg:%p, in query queue is processing", pMsg);
   switch (pMsg->msgType) {
+    case TDMT_SCH_CQ_QUERY_CAPABILITY:
+      return qWorkerProcessCqCapabilityMsg(pMnode, pMnode->pQuery, pMsg, CQ_WORKER_NODE_MNODE,
+                                           pMnode->selfDnodeId);
     case TDMT_SCH_QUERY:
     case TDMT_SCH_MERGE_QUERY:
+    case TDMT_SCH_CQ_QUERY:
       code = qWorkerProcessQueryMsg(&handle, pMnode->pQuery, pMsg, 0);
       break;
     case TDMT_SCH_QUERY_CONTINUE:
@@ -53,6 +61,7 @@ int32_t mndProcessQueryMsg(SRpcMsg *pMsg, SQueueInfo *pInfo) {
       break;
     case TDMT_SCH_FETCH:
     case TDMT_SCH_MERGE_FETCH:
+    case TDMT_SCH_CQ_FETCH:
       code = qWorkerProcessFetchMsg(pMnode, pMnode->pQuery, pMsg, 0);
       break;
     case TDMT_SCH_DROP_TASK:
@@ -195,8 +204,11 @@ int32_t mndInitQuery(SMnode *pMnode) {
   mndSetMsgHandleExt(pMnode, TDMT_SCH_QUERY, mndProcessQueryMsg);
   mndSetMsgHandleExt(pMnode, TDMT_SCH_MERGE_QUERY, mndProcessQueryMsg);
   mndSetMsgHandleExt(pMnode, TDMT_SCH_QUERY_CONTINUE, mndProcessQueryMsg);
+  mndSetMsgHandleExt(pMnode, TDMT_SCH_CQ_QUERY_CAPABILITY, mndProcessQueryMsg);
+  mndSetMsgHandleExt(pMnode, TDMT_SCH_CQ_QUERY, mndProcessQueryMsg);
   mndSetMsgHandleExt(pMnode, TDMT_SCH_FETCH, mndProcessQueryMsg);
   mndSetMsgHandleExt(pMnode, TDMT_SCH_MERGE_FETCH, mndProcessQueryMsg);
+  mndSetMsgHandleExt(pMnode, TDMT_SCH_CQ_FETCH, mndProcessQueryMsg);
   mndSetMsgHandleExt(pMnode, TDMT_SCH_TASK_NOTIFY, mndProcessQueryMsg);
   mndSetMsgHandleExt(pMnode, TDMT_SCH_DROP_TASK, mndProcessQueryMsg);
   mndSetMsgHandleExt(pMnode, TDMT_SCH_QUERY_HEARTBEAT, mndProcessQueryMsg);

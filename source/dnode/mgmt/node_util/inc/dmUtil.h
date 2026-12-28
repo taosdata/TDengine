@@ -204,6 +204,7 @@ typedef int32_t (*NodeRequireFp)(const SMgmtInputOpt *pInput, bool *required);
 typedef SArray *(*NodeGetHandlesFp)();  // array of SMgmtHandle
 typedef bool (*NodeIsCatchUpFp)(void *pMgmt);
 typedef bool (*NodeRole)(void *pMgmt);
+typedef bool (*NodeReadyFp)(void *pMgmt);
 
 typedef struct {
   NodeOpenFp       openFp;
@@ -216,6 +217,7 @@ typedef struct {
   NodeGetHandlesFp getHandlesFp;
   NodeIsCatchUpFp  isCatchUpFp;
   NodeRole         nodeRoleFp;
+  NodeReadyFp      readyFp;
 } SMgmtFunc;
 
 typedef struct {

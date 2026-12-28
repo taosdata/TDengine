@@ -592,6 +592,7 @@ typedef struct SCtgJob {
   int32_t          vstbRefDbNum;
   bool             deferMissingVtableSources;
   int32_t          extSourceCheckNum;  // federated query Phase A: number of ext sources to probe
+  bool             cqSourceBinding;
   SArray*          pExtTableMetaReqs;  // federated query Phase B: SArray<SExtTableMetaReq>* (borrowed from pReq)
 } SCtgJob;
 
@@ -1519,7 +1520,7 @@ int32_t ctgUpdateExtTableMetaEnqueue(SCatalog* pCtg, const char* sourceName, con
 int32_t ctgUpdateExtCapEnqueue(SCatalog* pCtg, const char* sourceName, const SExtSourceCapability* pCap,
                                int64_t capFetchedAt, bool syncOp);
 int32_t ctgGetExtSourceFromMnode(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
-                                 SGetExtSourceRsp* out, SCtgTask* pTask);
+                                 SGetExtSourceRsp* out, SCtgTask* pTask, bool cqSourceBinding);
 int32_t ctgFetchExtTableMetas(SCtgJob* pJob);
 #if defined(BUILD_TEST)
 void    ctgTestResetDropTsmaForTbEnqueueState(void);

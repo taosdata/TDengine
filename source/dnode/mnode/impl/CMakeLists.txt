@@ -14,6 +14,8 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 aux_source_directory(src MNODE_SRC)
+list(APPEND MNODE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/mndCqSubscription.c")
+list(APPEND MNODE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/mndCqSubscribe.c")
 
 if(TD_PRIVILEGE)
   ADD_DEFINITIONS(-D_PRIVILEGE)

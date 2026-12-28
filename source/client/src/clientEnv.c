@@ -21,6 +21,7 @@
 #include "extConnector.h"
 #include "clientLog.h"
 #include "clientMonitor.h"
+#include "clientTmqCqQuery.h"
 #include "clientWlr.h"
 #include "functionMgt.h"
 #include "os.h"
@@ -391,6 +392,10 @@ void closeTransporter(SAppInstInfo *pAppInfo) {
 }
 
 static bool clientRpcRfp(int32_t code, tmsg_t msgType) {
+  if (msgType == TDMT_SCH_CQ_QUERY_CAPABILITY || msgType == TDMT_SCH_CQ_QUERY ||
+      msgType == TDMT_SCH_CQ_FETCH) {
+    return false;
+  }
   if (NEED_REDIRECT_ERROR(code)) {
     if (msgType == TDMT_SCH_QUERY || msgType == TDMT_SCH_MERGE_QUERY || msgType == TDMT_SCH_FETCH ||
         msgType == TDMT_SCH_MERGE_FETCH || msgType == TDMT_SCH_QUERY_HEARTBEAT || msgType == TDMT_SCH_DROP_TASK ||
@@ -417,9 +422,21 @@ static bool clientRpcTfp(int32_t code, tmsg_t msgType) {
 }
 
 static bool clientRpcRetryOnOverload(int32_t code, tmsg_t msgType) {
+  if (msgType == TDMT_SCH_CQ_QUERY_CAPABILITY || msgType == TDMT_SCH_CQ_QUERY ||
+      msgType == TDMT_SCH_CQ_FETCH) {
+    return false;
+  }
   if (code == TSDB_CODE_SYN_NEGOTIATION_WIN_FULL) return true;
   return false;
 }
+
+#if defined(BUILD_TEST) || defined(BUILD_TEST_SEAM)
+bool clientTestRpcRfp(int32_t code, tmsg_t msgType) { return clientRpcRfp(code, msgType); }
+
+bool clientTestRpcRetryOnOverload(int32_t code, tmsg_t msgType) {
+  return clientRpcRetryOnOverload(code, msgType);
+}
+#endif
 
 // TODO refactor
 int32_t openTransporter(const char *user, const char *auth, int32_t numOfThread, void **pDnodeConn) {
@@ -1045,6 +1062,7 @@ void doDestroyRequest(void *p) {
   taosMemoryFree(pRequest->body.interParam);
 
   qDestroyQuery(pRequest->pQuery);
+  tmqCqDestroyQueryContext(&pRequest->cqExec);
 
   // `pRequest->parseMeta` may be filled during stmt parsing and must be released
   // when the request object is destroyed, otherwise LeakSanitizer will report
@@ -1057,6 +1075,7 @@ void doDestroyRequest(void *p) {
   taosMemoryFreeClear(pRequest->effectiveUser);
   taosMemoryFreeClear(pRequest->sqlOriginal);
   taosMemoryFreeClear(pRequest->sqlstr);
+  taosMemoryFreeClear(pRequest->pOriginalSql);
   taosMemoryFree(pRequest);
   tscTrace("QID:0x%" PRIx64 ", end destroy request, res:%p", reqId, pRequest);
   destroyNextReq(nextReqRefId);

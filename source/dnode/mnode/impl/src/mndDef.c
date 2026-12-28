@@ -459,7 +459,7 @@ void tDeleteSMqConsumerObj(SMqConsumerObj *pConsumer) {
   taosMemoryFree(pConsumer);
 }
 
-int32_t tEncodeSMqConsumerObj(void **buf, const SMqConsumerObj *pConsumer) {
+int32_t tEncodeSMqConsumerObj(void **buf, const SMqConsumerObj *pConsumer, int8_t sver) {
   int32_t tlen = 0;
   int32_t sz;
   tlen += taosEncodeFixedI64(buf, pConsumer->consumerId);
@@ -529,7 +529,16 @@ int32_t tEncodeSMqConsumerObj(void **buf, const SMqConsumerObj *pConsumer) {
   tlen += taosEncodeFixedI32(buf, pConsumer->maxPollIntervalMs);
   tlen += taosEncodeFixedI32(buf, pConsumer->sessionTimeoutMs);
   tlen += taosEncodeString(buf, pConsumer->user);
+  if (sver >= 6) tlen += taosEncodeFixedI32(buf, pConsumer->accountId);
   tlen += taosEncodeString(buf, pConsumer->fqdn);
+  if (sver >= 5) {
+    tlen += taosEncodeFixedI64(buf, pConsumer->cqOpHighWater);
+    tlen += taosEncodeFixedI64(buf, pConsumer->cqLatestOpId);
+    tlen += taosEncodeFixedI64(buf, pConsumer->cqLatestRequestSeq);
+    tlen += taosEncodeFixedI64(buf, pConsumer->cqLastPublishedOpId);
+    tlen += taosEncodeFixedI64(buf, pConsumer->cqLastPublishedSeq);
+    tlen += taosEncodeFixedI32(buf, pConsumer->cqLatestStage);
+  }
   return tlen;
 }
 
@@ -641,11 +650,29 @@ void *tDecodeSMqConsumerObj(const void *buf, const void *bufEnd, SMqConsumerObj 
     if (buf == NULL) goto END;
     buf = tDecodeStrToSafe(buf, bufEnd, pConsumer->user, (int32_t)sizeof(pConsumer->user));
     if (buf == NULL) goto END;
+    if (sver >= 6) {
+      buf = tDecodeI32Safe(buf, bufEnd, &pConsumer->accountId);
+      if (buf == NULL) goto END;
+    }
     buf = tDecodeStrToSafe(buf, bufEnd, pConsumer->fqdn, (int32_t)sizeof(pConsumer->fqdn));
     if (buf == NULL) goto END;
   } else {
     pConsumer->maxPollIntervalMs = DEFAULT_MAX_POLL_INTERVAL;
     pConsumer->sessionTimeoutMs = DEFAULT_SESSION_TIMEOUT;
+  }
+  if (sver >= 5) {
+    buf = tDecodeI64Safe(buf, bufEnd, &pConsumer->cqOpHighWater);
+    if (buf == NULL) goto END;
+    buf = tDecodeI64Safe(buf, bufEnd, &pConsumer->cqLatestOpId);
+    if (buf == NULL) goto END;
+    buf = tDecodeI64Safe(buf, bufEnd, &pConsumer->cqLatestRequestSeq);
+    if (buf == NULL) goto END;
+    buf = tDecodeI64Safe(buf, bufEnd, &pConsumer->cqLastPublishedOpId);
+    if (buf == NULL) goto END;
+    buf = tDecodeI64Safe(buf, bufEnd, &pConsumer->cqLastPublishedSeq);
+    if (buf == NULL) goto END;
+    buf = tDecodeI32Safe(buf, bufEnd, &pConsumer->cqLatestStage);
+    if (buf == NULL) goto END;
   }
 
   return (void *)buf;

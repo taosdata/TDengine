@@ -42,11 +42,16 @@ class Testbase {
   void     ClientRestart();
   SRpcMsg* SendReq(tmsg_t msgType, void* pCont, int32_t contLen);
   void     InitLog(const char* path);
+  // Keep the fixture data directory after a passing Cleanup so a follow-up
+  // CTest fixture (e.g. independent recovery tests) can restart against the
+  // persisted mnode state.
+  void     RetainDataOnSuccess() { retainDataOnSuccess = true; }
 
  private:
   TestServer server;
   TestClient client;
   int32_t    connId;
+  bool       retainDataOnSuccess = false;
   char       dataPath[PATH_MAX] = {0};
 
  public:

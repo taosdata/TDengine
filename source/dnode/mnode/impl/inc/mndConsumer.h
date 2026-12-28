@@ -32,7 +32,7 @@ enum {
 
 int32_t mndInitConsumer(SMnode *pMnode);
 void    mndCleanupConsumer(SMnode *pMnode);
-int32_t mndSendConsumerMsg(SMnode *pMnode, int64_t consumerId, uint16_t msgType, SRpcHandleInfo *info);
+int32_t mndSendConsumerClearMsg(SMnode *pMnode, SMqConsumerObj *consumer, SRpcHandleInfo *info);
 
 int32_t mndAcquireConsumer(SMnode *pMnode, int64_t consumerId, SMqConsumerObj **pConsumer);
 void    mndReleaseConsumer(SMnode *pMnode, SMqConsumerObj *pConsumer);
@@ -41,7 +41,17 @@ SSdbRaw *mndConsumerActionEncode(SMqConsumerObj *pConsumer);
 SSdbRow *mndConsumerActionDecode(SSdbRaw *pRaw);
 
 int32_t mndSetConsumerCommitLogs(STrans *pTrans, SMqConsumerObj *pConsumer);
-int32_t mndSetConsumerDropLogs(STrans *pTrans, SMqConsumerObj *pConsumer);
+int32_t mndSetConsumerDropLogs(SMnode *pMnode, STrans *pTrans, SMqConsumerObj *pDropConsumer,
+                               const SMqConsumerObj *pCurrentConsumer);
+int32_t mndSetConsumerDropLogsForCqGroup(SMnode *pMnode, STrans *pTrans, SMqConsumerObj *pDropConsumer,
+                                         const SMqConsumerObj *pCurrentConsumer, const char *topic,
+                                         const char *group);
+int32_t mndSetConsumerDropLogsForCqTopic(SMnode *pMnode, STrans *pTrans, SMqConsumerObj *pDropConsumer,
+                                         const SMqConsumerObj *pCurrentConsumer, const char *topic);
+uint64_t mndConsumerTopicsHash(const SArray *topics);
+int32_t mndBuildCqConsumerUpdate(SRpcMsg *pMsg, SMqConsumerObj *pConsumer, SCMSubscribeReq *subscribe,
+                                 SMqConsumerObj **ppConsumerNew);
+int32_t mndProcessConsumerClearMsg(SRpcMsg *pMsg);
 
 const char *mndConsumerStatusName(int status);
 

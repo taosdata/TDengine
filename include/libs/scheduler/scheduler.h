@@ -77,6 +77,8 @@ typedef struct SSchedulerReq {
   void**             pFetchRes;
   int8_t             source;
   int8_t             secureDelete;
+  int8_t             cqMode;
+  int8_t             cqVersion;
   void*              pWorkerCb;
   int8_t             firstDayOfWeek; /* 0-6, resolved by client before dispatch */
   SCorrelationExecution correlation;

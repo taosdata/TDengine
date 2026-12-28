@@ -102,6 +102,7 @@ int32_t parse(SParseContext* pParseCxt, SQuery** pQuery) {
   while (1) {
     SToken t0 = {0};
     if (cxt.pQueryCxt->pSql[i] == 0) {
+      cxt.statementEnd = i;
       cxt.lookaheadPos = cxt.trailingTriviaPos >= 0 ? cxt.trailingTriviaPos : pParseCxt->sqlLen;
       Parse(pParser, 0, t0, &cxt);
       goto abort_parse;
@@ -125,6 +126,7 @@ int32_t parse(SParseContext* pParseCxt, SQuery** pQuery) {
         break;
       }
       case TK_NK_SEMI: {
+        cxt.statementEnd = i - t0.n;
         cxt.lookaheadPos = cxt.trailingTriviaPos >= 0 ? cxt.trailingTriviaPos : i - (int32_t)t0.n;
         Parse(pParser, 0, t0, &cxt);
         goto abort_parse;
@@ -258,6 +260,13 @@ static int32_t collectMetaKeyFromVirtualTableReferencing(SCollectMetaKeyCxt* pCx
 static int32_t collectMetaKeyFromRealTableImpl(SCollectMetaKeyCxt* pCxt, const char* pDb, const char* pTable,
                                                EPrivType privType, EPrivObjType objType) {
   int32_t code = reserveTableMetaInCache(pCxt->pParseCxt->acctId, pDb, pTable, pCxt->pMetaCache);
+  if (TSDB_CODE_SUCCESS == code && pCxt->pMetaCache->cqSourceBinding) {
+    code = reserveDbVgVersionInCache(pCxt->pParseCxt->acctId, pDb, pCxt->pMetaCache);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = reserveUserAuthInCache(pCxt->pParseCxt->acctId, pCxt->pParseCxt->pUser, pDb, NULL,
+                                    PRIV_TOPIC_CREATE, PRIV_OBJ_DB, pCxt->pMetaCache);
+    }
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = reserveUserAuthInCache(pCxt->pParseCxt->acctId, pCxt->pParseCxt->pUser, pDb, NULL, PRIV_DB_USE, PRIV_OBJ_DB,
                                   pCxt->pMetaCache);
@@ -1480,7 +1489,12 @@ static int32_t collectMetaKeyFromDropIndex(SCollectMetaKeyCxt* pCxt, SDropIndexS
 
 static int32_t collectMetaKeyFromCreateTopic(SCollectMetaKeyCxt* pCxt, SCreateTopicStmt* pStmt) {
   int32_t code = 0;
-  if (NULL != pStmt->pQuery) {
+  if (NULL != pStmt->pCqOptions) {
+    pCxt->pMetaCache->cqSourceBinding = true;
+    code = reserveUserAuthInCache(pCxt->pParseCxt->acctId, pCxt->pParseCxt->pUser, "*", NULL,
+                                  PRIV_TOPIC_CREATE, PRIV_OBJ_DB, pCxt->pMetaCache);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pStmt->pQuery) {
     code = collectMetaKeyFromQuery(pCxt, pStmt->pQuery);
   }
   if (NULL != pStmt->pWhere) {
@@ -2812,6 +2826,8 @@ static int32_t collectMetaKeyFromQuery(SCollectMetaKeyCxt* pCxt, SNode* pStmt) {
     case QUERY_NODE_CREATE_TOPIC_STMT:
       code = collectMetaKeyFromCreateTopic(pCxt, (SCreateTopicStmt*)pStmt);
       break;
+    case QUERY_NODE_SEEK_TOPIC_STMT:
+      break;
     case QUERY_NODE_EXPLAIN_STMT:
       code = collectMetaKeyFromExplain(pCxt, (SExplainStmt*)pStmt);
       break;
@@ -3255,6 +3271,7 @@ static int32_t collectMetaKeyFromQuery(SCollectMetaKeyCxt* pCxt, SNode* pStmt) {
 }
 
 int32_t collectMetaKey(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMetaCache) {
+  pMetaCache->cqSourceBinding = pParseCxt->cqSourceBinding || NULL != pParseCxt->pCqContext;
   SCollectMetaKeyCxt cxt = {.pParseCxt = pParseCxt, .pMetaCache = pMetaCache, .pStmt = pQuery->pRoot};
   return collectMetaKeyFromQuery(&cxt, pQuery->pRoot);
 }

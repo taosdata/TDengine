@@ -23,6 +23,7 @@
 #include "mndMnode.h"
 #include "mndPrivilege.h"
 #include "mndShow.h"
+#include "mndCq.h"
 #include "mndStb.h"
 #include "mndSubscribe.h"
 #include "mndTrans.h"
@@ -35,7 +36,8 @@
 #include "tcoding.h"  // ZIGZAGD used by the bounded topic-row decoders below
 
 #define MND_TOPIC_VER_SUPPORT_OWNER 4
-#define MND_TOPIC_VER_NUMBER        MND_TOPIC_VER_SUPPORT_OWNER
+#define MND_TOPIC_VER_SUPPORT_CQ    5
+#define MND_TOPIC_VER_NUMBER        MND_TOPIC_VER_SUPPORT_CQ
 #define MND_TOPIC_RESERVE_SIZE      64
 
 SHashObj *topicsToReload = NULL;
@@ -53,6 +55,22 @@ static int32_t mndRetrieveTopic(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
 static void    mndCancelGetNextTopic(SMnode *pMnode, void *pIter);
 static int32_t processAst(SMqTopicObj *topicObj, const char *ast);
 
+static int32_t mndTopicClassifyFileVersion(const SSdb *pSdb, const SSdbRaw *pRaw,
+                                           int32_t *fileVersion) {
+  (void)pSdb;
+  if (pRaw == NULL || pRaw->pData == NULL || pRaw->dataLen < 0 || fileVersion == NULL) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  int32_t offset = TSDB_TOPIC_FNAME_LEN + TSDB_DB_FNAME_LEN + TSDB_USER_LEN +
+                   3 * (int32_t)sizeof(int64_t) + (int32_t)sizeof(int64_t) +
+                   (int32_t)sizeof(int32_t);
+  if (offset + (int32_t)sizeof(int8_t) > pRaw->dataLen) return TSDB_CODE_INVALID_MSG;
+  int8_t subtype = 0;
+  memcpy(&subtype, pRaw->pData + offset, sizeof(subtype));
+  *fileVersion = subtype == TOPIC_SUB_TYPE__CQ ? SDB_FILE_VERSION_CURRENT : SDB_FILE_VERSION_INITIAL;
+  return 0;
+}
+
 int32_t mndInitTopic(SMnode *pMnode) {
   SSdbTable table = {
       .sdbType = SDB_TOPIC,
@@ -62,6 +80,7 @@ int32_t mndInitTopic(SMnode *pMnode) {
       .insertFp = (SdbInsertFp)mndTopicActionInsert,
       .updateFp = (SdbUpdateFp)mndTopicActionUpdate,
       .deleteFp = (SdbDeleteFp)mndTopicActionDelete,
+      .classifyFileVersionFp = mndTopicClassifyFileVersion,
   };
 
   if (pMnode == NULL) {
@@ -77,6 +96,33 @@ int32_t mndInitTopic(SMnode *pMnode) {
 }
 
 void mndCleanupTopic(SMnode *pMnode) {}
+
+void mndDestroyTopic(SMqTopicObj *topic) {
+  if (topic == NULL) return;
+  taosMemoryFreeClear(topic->sql);
+  taosMemoryFreeClear(topic->physicalPlan);
+  taosMemoryFreeClear(topic->schema.pSchema);
+  if (topic->cqDefinition != NULL) {
+    cqDestroyDefinition(topic->cqDefinition);
+    taosMemoryFreeClear(topic->cqDefinition);
+  }
+}
+
+static int32_t mndTopicValidateCq(const SMqTopicObj *topic) {
+  if (memchr(topic->name, '\0', sizeof(topic->name)) == NULL ||
+      memchr(topic->db, '\0', sizeof(topic->db)) == NULL ||
+      memchr(topic->createUser, '\0', sizeof(topic->createUser)) == NULL ||
+      memchr(topic->stbName, '\0', sizeof(topic->stbName)) == NULL) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (topic->subType == TOPIC_SUB_TYPE__CQ) {
+    if (topic->instanceId == 0 || topic->uid == 0 || topic->cqDefinition == NULL) {
+      return TSDB_CODE_TMQ_CQ_STALE_STATE;
+    }
+    return cqValidateDefinitionStructure(topic->cqDefinition);
+  }
+  return topic->instanceId == 0 && topic->cqDefinition == NULL ? 0 : TSDB_CODE_TMQ_CQ_STALE_STATE;
+}
 
 void mndTopicGetShowName(const char *fullTopic, char *topic) {
   if (fullTopic == NULL) {
@@ -97,6 +143,22 @@ SSdbRaw *mndTopicActionEncode(SMqTopicObj *pTopic) {
   int32_t lino = 0;
   terrno = TSDB_CODE_OUT_OF_MEMORY;
 
+  code = mndTopicValidateCq(pTopic);
+  if (code != 0 || pTopic->sqlLen < 0 || pTopic->sqlLen > CQ_MAX_SQL_TEXT_BYTES ||
+      (pTopic->sqlLen > 0 && pTopic->sql == NULL)) {
+    terrno = code != 0 ? code : TSDB_CODE_INVALID_MSG;
+    return NULL;
+  }
+
+  int32_t cqLength = 0;
+  if (pTopic->cqDefinition != NULL) {
+    cqLength = tSerializeSCqDefinition(NULL, 0, pTopic->cqDefinition);
+    if (cqLength <= 0) {
+      terrno = cqLength < 0 ? cqLength : TSDB_CODE_INVALID_MSG;
+      return NULL;
+    }
+  }
+
   void *  swBuf = NULL;
   int32_t physicalPlanLen = 0;
   if (pTopic->physicalPlan) {
@@ -108,8 +170,14 @@ SSdbRaw *mndTopicActionEncode(SMqTopicObj *pTopic) {
     schemaLen = taosEncodeSSchemaWrapper(NULL, &pTopic->schema);
   }
 
-  int32_t  size = sizeof(SMqTopicObj) + physicalPlanLen + pTopic->sqlLen + schemaLen + MND_TOPIC_RESERVE_SIZE;
-  SSdbRaw *pRaw = sdbAllocRaw(SDB_TOPIC, MND_TOPIC_VER_NUMBER, size);
+  int64_t size = (int64_t)sizeof(SMqTopicObj) + physicalPlanLen + pTopic->sqlLen + schemaLen +
+                 MND_TOPIC_RESERVE_SIZE + cqLength;
+  if (size > INT32_MAX - (int32_t)sizeof(SSdbRaw) ||
+      (pTopic->subType == TOPIC_SUB_TYPE__CQ && size > SDB_CQ_MAX_RAW_BYTES)) {
+    terrno = TSDB_CODE_OUT_OF_RANGE;
+    return NULL;
+  }
+  SSdbRaw *pRaw = sdbAllocRaw(SDB_TOPIC, MND_TOPIC_VER_NUMBER, (int32_t)size);
   if (pRaw == NULL) {
     goto TOPIC_ENCODE_OVER;
   }
@@ -147,6 +215,16 @@ SSdbRaw *mndTopicActionEncode(SMqTopicObj *pTopic) {
     SDB_SET_BINARY(pRaw, dataPos, swBuf, schemaLen, TOPIC_ENCODE_OVER);
   }
   SDB_SET_INT64(pRaw, dataPos, pTopic->ownerId, TOPIC_ENCODE_OVER); // since ver 4
+  SDB_SET_INT64(pRaw, dataPos, pTopic->instanceId, TOPIC_ENCODE_OVER);
+  SDB_SET_INT32(pRaw, dataPos, cqLength, TOPIC_ENCODE_OVER);
+  if (cqLength > 0) {
+    int32_t encoded = tSerializeSCqDefinition(pRaw->pData + dataPos, cqLength, pTopic->cqDefinition);
+    if (encoded != cqLength) {
+      terrno = encoded < 0 ? encoded : TSDB_CODE_INVALID_MSG;
+      goto TOPIC_ENCODE_OVER;
+    }
+    dataPos += cqLength;
+  }
   SDB_SET_RESERVE(pRaw, dataPos, MND_TOPIC_RESERVE_SIZE, TOPIC_ENCODE_OVER);
   SDB_SET_DATALEN(pRaw, dataPos, TOPIC_ENCODE_OVER);
 
@@ -180,7 +258,7 @@ TOPIC_ENCODE_OVER:
 // configured maxSQLLength, whose documented maximum is 64MB). Capping it here prevents a
 // crafted/truncated raw from requesting a near-INT32_MAX allocation in mndTopicActionDecode
 // before the SDB_GET_BINARY length check runs (resource-exhaustion DoS, security finding "item 240").
-#define TMQ_TOPIC_SQL_MAX_LEN (64 * 1024 * 1024)
+#define TMQ_TOPIC_SQL_MAX_LEN CQ_MAX_SQL_TEXT_BYTES
 #define MQ_TOPIC_NEED(buf, bufEnd, n) ((const uint8_t *)(buf) + (n) <= (const uint8_t *)(bufEnd))
 
 static const void *tTopicDecodeVarintU(const void *buf, const void *bufEnd, uint64_t *pVal) {
@@ -283,7 +361,10 @@ TOPIC_SCHEMA_DECODE_ERR:
 }
 
 SSdbRow *mndTopicActionDecode(SSdbRaw *pRaw) {
-  if (pRaw == NULL) return NULL;
+  if (pRaw == NULL || pRaw->type != SDB_TOPIC || pRaw->dataLen <= 0) {
+    terrno = TSDB_CODE_INVALID_MSG;
+    return NULL;
+  }
   int32_t code = 0;
   int32_t lino = 0;
   terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -320,6 +401,10 @@ SSdbRow *mndTopicActionDecode(SSdbRaw *pRaw) {
   SDB_GET_INT32(pRaw, dataPos, &pTopic->version, TOPIC_DECODE_OVER);
   SDB_GET_INT8(pRaw, dataPos, &pTopic->subType, TOPIC_DECODE_OVER);
   SDB_GET_INT8(pRaw, dataPos, &pTopic->withMeta, TOPIC_DECODE_OVER);
+  if (sver < MND_TOPIC_VER_SUPPORT_CQ && pTopic->subType == TOPIC_SUB_TYPE__CQ) {
+    terrno = TSDB_CODE_SDB_INVALID_DATA_VER;
+    goto TOPIC_DECODE_OVER;
+  }
 
   SDB_GET_INT64(pRaw, dataPos, &pTopic->stbUid, TOPIC_DECODE_OVER);
   if (sver >= 3) {
@@ -333,7 +418,11 @@ SSdbRow *mndTopicActionDecode(SSdbRaw *pRaw) {
   // Also reject an absurdly large positive sqlLen: otherwise the taosMemoryCalloc below
   // would attempt a near-INT32_MAX allocation before SDB_GET_BINARY's length check runs,
   // enabling a memory-exhaustion DoS.
-  if (pTopic->sqlLen < 0 || pTopic->sqlLen > TMQ_TOPIC_SQL_MAX_LEN) goto TOPIC_DECODE_OVER;
+  if (pTopic->sqlLen < 0 || pTopic->sqlLen > TMQ_TOPIC_SQL_MAX_LEN ||
+      pTopic->sqlLen > pRaw->dataLen - dataPos) {
+    terrno = TSDB_CODE_INVALID_MSG;
+    goto TOPIC_DECODE_OVER;
+  }
   pTopic->sql = taosMemoryCalloc((size_t)pTopic->sqlLen + 1, sizeof(char));
   if (pTopic->sql == NULL) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -361,8 +450,12 @@ SSdbRow *mndTopicActionDecode(SSdbRaw *pRaw) {
     }
   } else {
     SDB_GET_INT32(pRaw, dataPos, &len, TOPIC_DECODE_OVER);
+    if (len < 0 || len > pRaw->dataLen - dataPos) {
+      terrno = TSDB_CODE_INVALID_MSG;
+      goto TOPIC_DECODE_OVER;
+    }
     if (len) {
-      pTopic->physicalPlan = taosMemoryCalloc(len, sizeof(char));
+      pTopic->physicalPlan = taosMemoryCalloc((size_t)len + 1, sizeof(char));
       if (pTopic->physicalPlan == NULL) {
         terrno = TSDB_CODE_OUT_OF_MEMORY;
         goto TOPIC_DECODE_OVER;
@@ -373,6 +466,10 @@ SSdbRow *mndTopicActionDecode(SSdbRaw *pRaw) {
     }
 
     SDB_GET_INT32(pRaw, dataPos, &len, TOPIC_DECODE_OVER);
+    if (len < 0 || len > pRaw->dataLen - dataPos) {
+      terrno = TSDB_CODE_INVALID_MSG;
+      goto TOPIC_DECODE_OVER;
+    }
     if (len) {
       buf = taosMemoryMalloc(len);
       if (buf == NULL) {
@@ -391,15 +488,39 @@ SSdbRow *mndTopicActionDecode(SSdbRaw *pRaw) {
     SDB_GET_INT64(pRaw, dataPos, &pTopic->ownerId, TOPIC_DECODE_OVER);
   }
 
+  if (sver >= MND_TOPIC_VER_SUPPORT_CQ) {
+    SDB_GET_INT64(pRaw, dataPos, &pTopic->instanceId, TOPIC_DECODE_OVER);
+    SDB_GET_INT32(pRaw, dataPos, &len, TOPIC_DECODE_OVER);
+    if (len < 0 || len > pRaw->dataLen - dataPos - MND_TOPIC_RESERVE_SIZE) {
+      terrno = TSDB_CODE_INVALID_MSG;
+      goto TOPIC_DECODE_OVER;
+    }
+    if (len > 0) {
+      pTopic->cqDefinition = taosMemoryCalloc(1, sizeof(SCqDefinition));
+      if (pTopic->cqDefinition == NULL) {
+        terrno = TSDB_CODE_OUT_OF_MEMORY;
+        goto TOPIC_DECODE_OVER;
+      }
+      terrno = tDeserializeSCqDefinition(pRaw->pData + dataPos, len, pTopic->cqDefinition);
+      if (terrno != 0) goto TOPIC_DECODE_OVER;
+      dataPos += len;
+    }
+  }
+
   SDB_GET_RESERVE(pRaw, dataPos, MND_TOPIC_RESERVE_SIZE, TOPIC_DECODE_OVER);
-  terrno = TSDB_CODE_SUCCESS;
+  terrno = mndTopicValidateCq(pTopic);
+  if (terrno == 0 && sver >= MND_TOPIC_VER_SUPPORT_CQ && dataPos != pRaw->dataLen) {
+    terrno = TSDB_CODE_INVALID_MSG;
+  }
 
 TOPIC_DECODE_OVER:
   taosMemoryFreeClear(buf);
   taosMemoryFreeClear(ast);
 
   if (terrno != TSDB_CODE_SUCCESS) {
-    mError("topic:%s, failed to decode from raw:%p since %s", pTopic == NULL ? "null" : pTopic->name, pRaw, terrstr());
+    mError("topic:%.*s, failed to decode from raw:%p since %s", TSDB_TOPIC_FNAME_LEN,
+           pTopic == NULL ? "null" : pTopic->name, pRaw, terrstr());
+    mndDestroyTopic(pTopic);
     taosMemoryFreeClear(pRow);
     return NULL;
   }
@@ -410,15 +531,26 @@ TOPIC_DECODE_OVER:
 
 static int32_t mndTopicActionInsert(SSdb *pSdb, SMqTopicObj *pTopic) {
   mDebug("topic:%s perform insert action", pTopic != NULL ? pTopic->name : "null");
+  if (pTopic != NULL && pTopic->subType == TOPIC_SUB_TYPE__CQ) {
+    SCqTopicState *state = sdbAcquire(pSdb, SDB_CQ_TOPIC_STATE, &pTopic->instanceId);
+    if (state != NULL) {
+      taosRLockLatch(&state->lock);
+      bool revoked = state->revoked;
+      taosRUnLockLatch(&state->lock);
+      sdbRelease(pSdb, state);
+      if (revoked) {
+        mDebug("CQ topic:%s rejected revoked instance:%" PRId64, pTopic->name, pTopic->instanceId);
+        return TSDB_CODE_TMQ_CQ_STALE_STATE;
+      }
+    }
+  }
   return 0;
 }
 
 static int32_t mndTopicActionDelete(SSdb *pSdb, SMqTopicObj *pTopic) {
   if (pTopic == NULL) return 0;
   mDebug("%p topic:%s perform delete action", pTopic, pTopic->name);
-  taosMemoryFreeClear(pTopic->sql);
-  taosMemoryFreeClear(pTopic->physicalPlan);
-  if (pTopic->schema.nCols) taosMemoryFreeClear(pTopic->schema.pSchema);
+  mndDestroyTopic(pTopic);
   return 0;
 }
 
@@ -426,6 +558,13 @@ static int32_t mndTopicActionUpdate(SSdb *pSdb, SMqTopicObj *pOldTopic, SMqTopic
   if (pOldTopic == NULL || pNewTopic == NULL) return 0;
   mDebug("topic:%s perform update action", pOldTopic->name);
   taosWLockLatch(&pOldTopic->lock);
+  if ((pOldTopic->subType == TOPIC_SUB_TYPE__CQ || pNewTopic->subType == TOPIC_SUB_TYPE__CQ) &&
+      (pOldTopic->subType != pNewTopic->subType || pOldTopic->instanceId != pNewTopic->instanceId ||
+       pOldTopic->uid != pNewTopic->uid || pNewTopic->version < pOldTopic->version)) {
+    taosWUnLockLatch(&pOldTopic->lock);
+    mDebug("CQ topic:%s rejected stale definition update", pOldTopic->name);
+    return TSDB_CODE_TMQ_CQ_STALE_STATE;
+  }
   SMqTopicObj tmpTopic = *pOldTopic;
   (void)memcpy(pOldTopic, pNewTopic, offsetof(SMqTopicObj, lock));
   *pNewTopic = tmpTopic;
@@ -461,6 +600,9 @@ static int32_t mndCheckCreateTopicReq(SCMCreateTopicReq *pCreate) {
     if (pCreate->subStbName[0] == 0) return TSDB_CODE_MND_INVALID_TOPIC;
   } else if (pCreate->subType == TOPIC_SUB_TYPE__DB) {
     if (pCreate->subDbName[0] == 0) return TSDB_CODE_MND_INVALID_TOPIC;
+  } else {
+    mDebug("topic:%s legacy create rejected type:%d", pCreate->name, pCreate->subType);
+    return TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
   }
 
   return 0;
@@ -741,6 +883,12 @@ static int32_t reloadTopic(SRpcMsg *pReq, SCMCreateTopicReq *createTopicReq) {
     }
   }
 
+  if (pTopic->subType == TOPIC_SUB_TYPE__CQ) {
+    code = TSDB_CODE_TMQ_CQ_NOT_SUPPORTED;
+    mDebug("CQ topic:%s rejected legacy reload", pTopic->name);
+    goto END;
+  }
+
   pDb = mndAcquireDb(pMnode, createTopicReq->subDbName);
   MND_TMQ_NULL_CHECK(pDb);
 
@@ -851,7 +999,8 @@ bool checkTopic(SArray *topics, char *topicName) {
   return false;
 }
 
-static int32_t checkConsumer(STrans *pTrans, SMqConsumerObj *pConsumer, bool deleteConsumer, char *topicName) {
+static int32_t checkConsumer(SMnode *pMnode, STrans *pTrans, SMqConsumerObj *pConsumer,
+                             bool deleteConsumer, char *topicName) {
   int32_t         code = 0;
   int32_t         lino = 0;
   SMqConsumerObj *pConsumerNew = NULL;
@@ -863,7 +1012,7 @@ static int32_t checkConsumer(STrans *pTrans, SMqConsumerObj *pConsumer, bool del
   if (found1 || found2 || found3) {
     if (deleteConsumer) {
       MND_TMQ_RETURN_CHECK(tNewSMqConsumerObj(pConsumer->consumerId, pConsumer->cgroup, CONSUMER_CLEAR, NULL, NULL, &pConsumerNew));
-      MND_TMQ_RETURN_CHECK(mndSetConsumerDropLogs(pTrans, pConsumerNew));
+      MND_TMQ_RETURN_CHECK(mndSetConsumerDropLogs(pMnode, pTrans, pConsumerNew, pConsumer));
       tDeleteSMqConsumerObj(pConsumerNew);
       pConsumerNew = NULL;
     } else {
@@ -896,7 +1045,7 @@ static int32_t mndCheckConsumerByTopic(SMnode *pMnode, STrans *pTrans, char *top
       break;
     }
 
-    MND_TMQ_RETURN_CHECK(checkConsumer(pTrans, pConsumer, deleteConsumer, topicName));
+    MND_TMQ_RETURN_CHECK(checkConsumer(pMnode, pTrans, pConsumer, deleteConsumer, topicName));
     sdbRelease(pSdb, pConsumer);
   }
 
@@ -931,9 +1080,15 @@ static int32_t mndProcessDropTopicReq(SRpcMsg *pReq) {
     }
     goto END;
   }
+  if (pTopic->subType == TOPIC_SUB_TYPE__CQ) {
+    mndReleaseTopic(pMnode, pTopic);
+    pTopic = NULL;
+    code = mndCqDropTopic(pReq, &dropReq);
+    goto END;
+  }
   taosRLockLatch(&pTopic->lock);
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_DB, pReq, "drop-topic");
+  pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_GLOBAL, pReq, "drop-topic");
   MND_TMQ_NULL_CHECK(pTrans);
 
   mndTransSetDbName(pTrans, pTopic->db, NULL);
@@ -998,7 +1153,7 @@ int32_t mndGetNumOfTopics(SMnode *pMnode, char *dbName, int32_t *pNumOfTopics) {
       break;
     }
     taosRLockLatch(&pTopic->lock);
-    if (pTopic->dbUid == pDb->uid) {
+    if (pTopic->subType != TOPIC_SUB_TYPE__CQ && pTopic->dbUid == pDb->uid) {
       numOfTopics++;
     }
     taosRUnLockLatch(&pTopic->lock);
@@ -1247,6 +1402,12 @@ bool mndTopicExistsForDb(SMnode *pMnode, SDbObj *pDb) {
 
     taosRLockLatch(&pTopic->lock);
     bool found = pTopic->dbUid == pDb->uid;
+    if (pTopic->subType == TOPIC_SUB_TYPE__CQ && pTopic->cqDefinition != NULL) {
+      for (int32_t index = 0; !found && index < taosArrayGetSize(pTopic->cqDefinition->databaseDependencies); ++index) {
+        const SCqDatabaseDependency *dependency = taosArrayGet(pTopic->cqDefinition->databaseDependencies, index);
+        found = dependency->dbUid == pDb->uid;
+      }
+    }
     taosRUnLockLatch(&pTopic->lock);
 
     if (found) {

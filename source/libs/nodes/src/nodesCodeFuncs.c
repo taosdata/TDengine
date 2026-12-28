@@ -87,6 +87,8 @@ static int32_t jsonToName(const SJson* pJson, void* pObj);
 
 const char* nodesNodeName(ENodeType type) {
   switch (type) {
+    case QUERY_NODE_CQ_WINDOW_PARAM:
+      return "CqWindowParam";
     case QUERY_NODE_OUTER_REF:
       return "OuterRef";
     case QUERY_NODE_CORRELATION_PARAM:
@@ -337,6 +339,8 @@ const char* nodesNodeName(ENodeType type) {
       return "CreateTopicStmt";
     case QUERY_NODE_DROP_TOPIC_STMT:
       return "DropTopicStmt";
+    case QUERY_NODE_SEEK_TOPIC_STMT:
+      return "SeekTopicStmt";
     case QUERY_NODE_DROP_CGROUP_STMT:
       return "DropConsumerGroupStmt";
     case QUERY_NODE_ALTER_LOCAL_STMT:
@@ -9570,6 +9574,38 @@ static int32_t jsonToExprNode(const SJson* pJson, void* pObj) {
   return code;
 }
 
+static const char* jkCqWindowParamKind = "Kind";
+static const char* jkCqWindowParamAsAlias = "AsAlias";
+
+static int32_t cqWindowParamToJson(const void* pObj, SJson* pJson) {
+  const SCqWindowParamNode* pNode = pObj;
+  int32_t code = exprNodeToJson(&pNode->node, pJson);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddIntegerToObject(pJson, jkCqWindowParamKind, pNode->kind);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddBoolToObject(pJson, jkCqWindowParamAsAlias, pNode->node.asAlias);
+  }
+  return code;
+}
+
+static int32_t jsonToCqWindowParam(const SJson* pJson, void* pObj) {
+  SCqWindowParamNode* pNode = pObj;
+  int32_t kind = 0;
+  int32_t code = tjsonGetIntValue(pJson, jkCqWindowParamKind, &kind);
+  if (TSDB_CODE_SUCCESS == code && CQ_WINDOW_PARAM_START != kind && CQ_WINDOW_PARAM_END != kind) {
+    return TSDB_CODE_INVALID_JSON_FORMAT;
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    pNode->kind = kind;
+    code = jsonToExprNode(pJson, &pNode->node);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkCqWindowParamAsAlias, &pNode->node.asAlias);
+  }
+  return code;
+}
+
 static const char* jkColumnTableId = "TableId";
 static const char* jkColumnTableType = "TableType";
 static const char* jkColumnColId = "ColId";
@@ -10795,6 +10831,9 @@ static int32_t realTableNodeToJson(const void* pObj, SJson* pJson) {
   const SRealTableNode* pNode = (const SRealTableNode*)pObj;
 
   int32_t code = tableNodeToJson(pObj, pJson);
+  if (TSDB_CODE_SUCCESS == code && pNode->cqBindingId != 0) {
+    code = tjsonAddIntegerToObject(pJson, "CqBindingId", pNode->cqBindingId);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkRealTableMetaSize, TABLE_META_FULL_SIZE(pNode->pMeta));
   }
@@ -10815,6 +10854,9 @@ static int32_t jsonToRealTableNode(const SJson* pJson, void* pObj) {
 
   int32_t objSize = 0;
   int32_t code = jsonToTableNode(pJson, pObj);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetIntValue(pJson, "CqBindingId", &pNode->cqBindingId);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetIntValue(pJson, jkRealTableMetaSize, &objSize);
   }
@@ -10947,6 +10989,9 @@ static int32_t virtualTableNodeToJson(const void* pObj, SJson* pJson) {
   const SVirtualTableNode* pNode = (const SVirtualTableNode*)pObj;
 
   int32_t code = tableNodeToJson(pObj, pJson);
+  if (TSDB_CODE_SUCCESS == code && pNode->cqBindingId != 0) {
+    code = tjsonAddIntegerToObject(pJson, "CqBindingId", pNode->cqBindingId);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkVirtualTableMetaSize, TABLE_META_FULL_SIZE(pNode->pMeta));
   }
@@ -10980,6 +11025,9 @@ static int32_t jsonToVirtualTableNode(const SJson* pJson, void* pObj) {
 
   int32_t objSize = 0;
   int32_t code = jsonToTableNode(pJson, pObj);
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, "CqBindingId")) {
+    code = tjsonGetIntValue(pJson, "CqBindingId", &pNode->cqBindingId);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetIntValue(pJson, jkVirtualTableMetaSize, &objSize);
   }
@@ -14559,8 +14607,57 @@ static int32_t jsonToRestoreVnodeStmt(const SJson* pJson, void* pObj) {
 
 static const char* jkCreateTopicStmtTopicName = "TopicName";
 static const char* jkCreateTopicStmtSubscribeDbName = "SubscribeDbName";
+static const char* jkCreateTopicStmtSubscribeStbName = "SubscribeStbName";
 static const char* jkCreateTopicStmtIgnoreExists = "IgnoreExists";
 static const char* jkCreateTopicStmtQuery = "Query";
+static const char* jkCreateTopicStmtWhere = "Where";
+static const char* jkCreateTopicStmtWithMeta = "WithMeta";
+static const char* jkCreateTopicStmtReload = "Reload";
+static const char* jkCreateTopicStmtCqOptions = "CqOptions";
+static const char* jkCreateTopicStmtQuerySql = "QuerySql";
+
+static int32_t cqTopicOptionsToJson(const void* pObj, SJson* pJson) {
+  const SCqTopicOptions* pOptions = pObj;
+  int32_t code = tjsonAddObject(pJson, "Type", nodeToJson, pOptions->pType);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddObject(pJson, "Start", nodeToJson, pOptions->pStart);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddObject(pJson, "End", nodeToJson, pOptions->pEnd);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddObject(pJson, "Interval", nodeToJson, pOptions->pInterval);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddObject(pJson, "Delay", nodeToJson, pOptions->pDelay);
+  }
+  return code;
+}
+
+static int32_t jsonToCqTopicOptions(const SJson* pJson, void* pObj) {
+  SCqTopicOptions* pOptions = pObj;
+  int32_t code = jsonToNodeObject(pJson, "Type", &pOptions->pType);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeObject(pJson, "Start", &pOptions->pStart);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeObject(pJson, "End", &pOptions->pEnd);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeObject(pJson, "Interval", &pOptions->pInterval);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeObject(pJson, "Delay", &pOptions->pDelay);
+  }
+  if (TSDB_CODE_SUCCESS == code &&
+      (NULL == pOptions->pType || NULL == pOptions->pStart || NULL == pOptions->pInterval || NULL == pOptions->pDelay ||
+       QUERY_NODE_VALUE != nodeType(pOptions->pType) || QUERY_NODE_VALUE != nodeType(pOptions->pStart) ||
+       (NULL != pOptions->pEnd && QUERY_NODE_VALUE != nodeType(pOptions->pEnd)) ||
+       QUERY_NODE_VALUE != nodeType(pOptions->pInterval) || QUERY_NODE_VALUE != nodeType(pOptions->pDelay))) {
+    return TSDB_CODE_INVALID_JSON_FORMAT;
+  }
+  return code;
+}
 
 static int32_t createTopicStmtToJson(const void* pObj, SJson* pJson) {
   const SCreateTopicStmt* pNode = (const SCreateTopicStmt*)pObj;
@@ -14574,6 +14671,24 @@ static int32_t createTopicStmtToJson(const void* pObj, SJson* pJson) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddObject(pJson, jkCreateTopicStmtQuery, nodeToJson, pNode->pQuery);
+  }
+  if (TSDB_CODE_SUCCESS == code && '\0' != pNode->subSTbName[0]) {
+    code = tjsonAddStringToObject(pJson, jkCreateTopicStmtSubscribeStbName, pNode->subSTbName);
+  }
+  if (TSDB_CODE_SUCCESS == code && 0 != pNode->withMeta) {
+    code = tjsonAddIntegerToObject(pJson, jkCreateTopicStmtWithMeta, pNode->withMeta);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->reload) {
+    code = tjsonAddBoolToObject(pJson, jkCreateTopicStmtReload, pNode->reload);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddObject(pJson, jkCreateTopicStmtWhere, nodeToJson, pNode->pWhere);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pNode->pCqOptions) {
+    code = tjsonAddObject(pJson, jkCreateTopicStmtCqOptions, cqTopicOptionsToJson, pNode->pCqOptions);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pNode->pQuerySql) {
+    code = tjsonAddStringToObject(pJson, jkCreateTopicStmtQuerySql, pNode->pQuerySql);
   }
 
   return code;
@@ -14591,6 +14706,32 @@ static int32_t jsonToCreateTopicStmt(const SJson* pJson, void* pObj) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = jsonToNodeObject(pJson, jkCreateTopicStmtQuery, &pNode->pQuery);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != tjsonGetObjectItem(pJson, jkCreateTopicStmtSubscribeStbName)) {
+    code = tjsonGetStringValue1(pJson, jkCreateTopicStmtSubscribeStbName, pNode->subSTbName, sizeof(pNode->subSTbName));
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetTinyIntValue(pJson, jkCreateTopicStmtWithMeta, &pNode->withMeta);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonGetBoolValue(pJson, jkCreateTopicStmtReload, &pNode->reload);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeObject(pJson, jkCreateTopicStmtWhere, &pNode->pWhere);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonMakeObject(pJson, jkCreateTopicStmtCqOptions, jsonToCqTopicOptions, (void**)&pNode->pCqOptions,
+                           sizeof(SCqTopicOptions));
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pNode->pCqOptions) {
+    const char* pSql = tjsonGetStringPointer(pJson, jkCreateTopicStmtQuerySql);
+    if (NULL == pSql || '\0' == pSql[0] || NULL == pNode->pQuery) {
+      return TSDB_CODE_INVALID_JSON_FORMAT;
+    }
+    pNode->pQuerySql = taosStrdup(pSql);
+    if (NULL == pNode->pQuerySql) {
+      return terrno;
+    }
   }
 
   return code;
@@ -14618,6 +14759,28 @@ static int32_t jsonToDropTopicStmt(const SJson* pJson, void* pObj) {
     code = tjsonGetBoolValue(pJson, jkDropTopicStmtIgnoreNotExists, &pNode->ignoreNotExists);
   }
 
+  return code;
+}
+
+static const char* jkSeekTopicStmtTopicName = "TopicName";
+static const char* jkSeekTopicStmtTime = "Time";
+
+static int32_t seekTopicStmtToJson(const void* pObj, SJson* pJson) {
+  const SSeekTopicStmt* pNode = (const SSeekTopicStmt*)pObj;
+  int32_t code = tjsonAddStringToObject(pJson, jkSeekTopicStmtTopicName, pNode->topicName);
+  if (TSDB_CODE_SUCCESS == code && pNode->pTime != NULL) {
+    code = tjsonAddObject(pJson, jkSeekTopicStmtTime, nodeToJson, pNode->pTime);
+  }
+  return code;
+}
+
+static int32_t jsonToSeekTopicStmt(const SJson* pJson, void* pObj) {
+  SSeekTopicStmt* pNode = (SSeekTopicStmt*)pObj;
+  int32_t code =
+      tjsonGetStringValue1(pJson, jkSeekTopicStmtTopicName, pNode->topicName, sizeof(pNode->topicName));
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeObject(pJson, jkSeekTopicStmtTime, &pNode->pTime);
+  }
   return code;
 }
 
@@ -16508,6 +16671,8 @@ static int32_t jsonToCorrelationNode(const SJson* pJson, void* pObj) {
 
 static int32_t specificNodeToJson(const void* pObj, SJson* pJson) {
   switch (nodeType(pObj)) {
+    case QUERY_NODE_CQ_WINDOW_PARAM:
+      return cqWindowParamToJson(pObj, pJson);
     case QUERY_NODE_OUTER_REF:
     case QUERY_NODE_CORRELATION_PARAM:
     case QUERY_NODE_CORRELATION_PARAM_BINDING:
@@ -16742,6 +16907,8 @@ static int32_t specificNodeToJson(const void* pObj, SJson* pJson) {
       return createTopicStmtToJson(pObj, pJson);
     case QUERY_NODE_DROP_TOPIC_STMT:
       return dropTopicStmtToJson(pObj, pJson);
+    case QUERY_NODE_SEEK_TOPIC_STMT:
+      return seekTopicStmtToJson(pObj, pJson);
     case QUERY_NODE_DROP_CGROUP_STMT:
       return dropConsumerGroupStmtToJson(pObj, pJson);
     case QUERY_NODE_ALTER_LOCAL_STMT:
@@ -17098,6 +17265,8 @@ static int32_t specificNodeToJson(const void* pObj, SJson* pJson) {
 
 static int32_t jsonToSpecificNode(const SJson* pJson, void* pObj) {
   switch (nodeType(pObj)) {
+    case QUERY_NODE_CQ_WINDOW_PARAM:
+      return jsonToCqWindowParam(pJson, pObj);
     case QUERY_NODE_OUTER_REF:
     case QUERY_NODE_CORRELATION_PARAM:
     case QUERY_NODE_CORRELATION_PARAM_BINDING:
@@ -17320,6 +17489,8 @@ static int32_t jsonToSpecificNode(const SJson* pJson, void* pObj) {
       return jsonToCreateTopicStmt(pJson, pObj);
     case QUERY_NODE_DROP_TOPIC_STMT:
       return jsonToDropTopicStmt(pJson, pObj);
+    case QUERY_NODE_SEEK_TOPIC_STMT:
+      return jsonToSeekTopicStmt(pJson, pObj);
     case QUERY_NODE_DROP_CGROUP_STMT:
       return jsonToDropConsumerGroupStmt(pJson, pObj);
     case QUERY_NODE_ALTER_LOCAL_STMT:
