@@ -10071,8 +10071,9 @@ TEST(ScalarFunctionTest, vectorMatchConstantPatternReusesMatcher) {
   }
 
   {
-    // NCHAR left is converted per row inside convertJsonValue; the constant
-    // VARCHAR pattern must still be matched with the converted value.
+    // For non-JSON operands convertJsonValue() returns before rewriting either
+    // side, so the constant VARCHAR pattern is compiled once and the NCHAR left
+    // value is converted per row by taosRegexMatcherCompareValue().
     const TdUcs4 row0[] = {'a', '1', 'b'};
     const TdUcs4 row1[] = {'x', 'y'};
     const char  *values[] = {(const char *)row0, (const char *)row1};
@@ -10092,5 +10093,71 @@ TEST(ScalarFunctionTest, vectorMatchConstantPatternReusesMatcher) {
     taosMemoryFree(pLeft.columnData);
     colDataDestroy(pRight.columnData);
     taosMemoryFree(pRight.columnData);
+  }
+}
+
+TEST(ScalarFunctionTest, vectorMatchNcharConstantPatternReusesMatcher) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  CharsetCxtGuard guard(utf8);
+  const TdUcs4    pattern[] = {'d', 'e', 'v', '-', '[', '0', '-', '9', ']', '+'};
+
+  // Releases the test's column data on every exit path, including ASSERT
+  // failures.
+  struct ParamCleanup {
+    SScalarParam *param;
+    ~ParamCleanup() {
+      if (param->columnData != nullptr) {
+        colDataDestroy(param->columnData);
+        taosMemoryFree(param->columnData);
+        param->columnData = nullptr;
+      }
+    }
+  };
+
+  {
+    // VARCHAR column with a constant NCHAR pattern.
+    const char   *values[] = {"dev-1", "dev-x", "prod-2", "dev-30"};
+    const int32_t lengths[] = {5, 5, 6, 6};
+    SScalarParam  pLeft = {}, pRight = {}, pOut = {};
+    ParamCleanup  outCleanup{&pOut}, rightCleanup{&pRight}, leftCleanup{&pLeft};
+    scltMakeRawStringRows(&pLeft, TSDB_DATA_TYPE_VARCHAR, values, lengths, 4);
+    pLeft.charsetCxt = utf8;
+    scltMakeRawStringParam(&pRight, TSDB_DATA_TYPE_NCHAR, pattern, (int32_t)sizeof(pattern));
+    pRight.charsetCxt = utf8;
+    pOut = scltMakeFixedOutput(TSDB_DATA_TYPE_BOOL, sizeof(bool), 4);
+    int32_t acquireBefore = taosRegexMatcherTestAcquireCount();
+    int32_t liveBefore = taosRegexMatcherTestLiveCount();
+    ASSERT_EQ(vectorCompare(&pLeft, &pRight, &pOut, 0, OP_TYPE_MATCH), TSDB_CODE_SUCCESS);
+    const int8_t expected[] = {1, 0, 0, 1};
+    for (int32_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(*(int8_t *)colDataGetData(pOut.columnData, i), expected[i]) << "row=" << i;
+    }
+    // One handle for the whole batch, released before vectorCompare returns.
+    // A degraded per-row compile would also match, but would acquire per row.
+    EXPECT_EQ(taosRegexMatcherTestAcquireCount(), acquireBefore + 1);
+    EXPECT_EQ(taosRegexMatcherTestLiveCount(), liveBefore);
+  }
+
+  {
+    // NCHAR column with a constant NCHAR pattern.
+    const TdUcs4  row0[] = {'d', 'e', 'v', '-', '1'};
+    const TdUcs4  row1[] = {'x'};
+    const char   *values[] = {(const char *)row0, (const char *)row1};
+    const int32_t lengths[] = {(int32_t)sizeof(row0), (int32_t)sizeof(row1)};
+    SScalarParam  pLeft = {}, pRight = {}, pOut = {};
+    ParamCleanup  outCleanup{&pOut}, rightCleanup{&pRight}, leftCleanup{&pLeft};
+    scltMakeRawStringRows(&pLeft, TSDB_DATA_TYPE_NCHAR, values, lengths, 2);
+    pLeft.charsetCxt = utf8;
+    scltMakeRawStringParam(&pRight, TSDB_DATA_TYPE_NCHAR, pattern, (int32_t)sizeof(pattern));
+    pRight.charsetCxt = utf8;
+    pOut = scltMakeFixedOutput(TSDB_DATA_TYPE_BOOL, sizeof(bool), 2);
+    int32_t acquireBefore = taosRegexMatcherTestAcquireCount();
+    int32_t liveBefore = taosRegexMatcherTestLiveCount();
+    ASSERT_EQ(vectorCompare(&pLeft, &pRight, &pOut, 0, OP_TYPE_MATCH), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(*(int8_t *)colDataGetData(pOut.columnData, 0), 1);
+    EXPECT_EQ(*(int8_t *)colDataGetData(pOut.columnData, 1), 0);
+    EXPECT_EQ(taosRegexMatcherTestAcquireCount(), acquireBefore + 1);
+    EXPECT_EQ(taosRegexMatcherTestLiveCount(), liveBefore);
   }
 }

@@ -3007,11 +3007,12 @@ int32_t vectorCompareIncludeVarTypes(SSclCompareCtx *pCtx) {
   if ((pCtx->optr == OP_TYPE_MATCH || pCtx->optr == OP_TYPE_NMATCH) && pCtx->pRight->numOfRows == 1) {
     int32_t rType = GET_PARAM_TYPE(pCtx->pRight);
     int32_t lType = GET_PARAM_TYPE(pCtx->pLeft);
-    // A non-JSON, non-NCHAR constant right operand is not rewritten per row by
-    // convertJsonValue(), so it can be compiled once for the whole batch.
+    // When neither side is JSON, convertJsonValue() returns before rewriting
+    // either operand, so a constant non-JSON right operand (VARCHAR or NCHAR)
+    // can be compiled once for the whole batch. NCHAR patterns are converted to
+    // the connection charset inside taosRegexMatcherAcquireValue.
     if (IS_VAR_DATA_TYPE(rType) && IS_VAR_DATA_TYPE(lType) && rType != TSDB_DATA_TYPE_JSON &&
-        lType != TSDB_DATA_TYPE_JSON && rType != TSDB_DATA_TYPE_NCHAR &&
-        !colDataIsNull_s(pCtx->pRight->columnData, 0)) {
+        lType != TSDB_DATA_TYPE_JSON && !colDataIsNull_s(pCtx->pRight->columnData, 0)) {
       char *pRightFirst = colDataGetData(pCtx->pRight->columnData, 0);
       code = taosRegexMatcherAcquireValue(pRightFirst, rType, 0, pCtx->pLeft->charsetCxt, &constMatcher);
       if (code != TSDB_CODE_SUCCESS) {

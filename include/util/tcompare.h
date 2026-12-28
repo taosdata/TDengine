@@ -35,6 +35,9 @@ extern "C" {
 #define TD_REGEX_ICASE     0x01  // match_type contains 'i'
 #define TD_REGEX_MULTILINE 0x02  // match_type contains 'm'
 #define TD_REGEX_DOTALL    0x04  // match_type contains 'n'
+// Upper bound on the capture group index accepted by taosRegexMatcherGroups.
+// Matches the REGEXP_EXTRACT group index limit (REGEXP_EXTRACT_MAX_GROUP_IDX).
+#define TSDB_REGEX_MAX_GROUP_IDX 512
 
 #define FLT_COMPAR_TOL_FACTOR    4
 #define FLT_EQUAL(_x, _y)        (fabs((_x) - (_y)) <= (FLT_COMPAR_TOL_FACTOR * FLT_EPSILON))
@@ -117,6 +120,10 @@ int32_t taosCompareRegexCharset(const void *left, int32_t leftType, const void *
 // Match returns 1 (no match), Captures yields a zero-width match, Groups
 // returns 1 and GroupCount reports 0. NULL matcher or string is rejected with
 // TSDB_CODE_INVALID_PARA.
+// The handle (and its pool reference) belongs to the caller until Release.
+// Unlike a single acquire/match/release call, it stays held across calls, so
+// callers on cancellable threads must release it before any cancellation point
+// or arrange cleanup for the published handle.
 typedef struct SRegexMatcher SRegexMatcher;
 int32_t taosRegexMatcherAcquire(const char *pattern, int32_t opts, void *charsetCxt, SRegexMatcher **matcher);
 // Same as taosRegexMatcherAcquire for a MATCH value (varData/BLOB/NCHAR).
@@ -133,6 +140,22 @@ int32_t taosRegexMatcherGroupCount(SRegexMatcher *matcher, int32_t *groups);
 // *result is 0 for a match or 1 for no match.
 int32_t taosRegexMatcherCompareValue(SRegexMatcher *matcher, const void *value, int32_t type,
                                      void *charsetCxt, int32_t *result);
+
+#ifdef BUILD_TEST_SEAM
+// Test-only: number of live SRegexMatcher handles. Cancellation and error-path
+// tests use it to verify every acquired handle and pool reference is released.
+int32_t taosRegexMatcherTestLiveCount(void);
+// Test-only: monotonic count of successful taosRegexMatcherAcquire calls.
+// Lets a test prove a constant pattern was compiled once and reused across
+// rows (acquire count grows by one, not once per row), or that an earlier
+// filter unit really acquired a handle before a later unit failed.
+int32_t taosRegexMatcherTestAcquireCount(void);
+// Test-only: invoked inside taosRegexMatcherAcquire after the handle is
+// published to the caller and before the thread cancellation guard is
+// restored. Lets a test verify that a pending asynchronous cancellation cannot
+// lose an acquired handle.
+void taosRegexMatcherTestSetBeforeCancelRestoreHook(void (*hook)(void *), void *arg);
+#endif
 
 int32_t wcsPatternMatch(const TdUcs4 *pattern, size_t psize, const TdUcs4 *str, size_t ssize, const SPatternCompareInfo *pInfo);
 

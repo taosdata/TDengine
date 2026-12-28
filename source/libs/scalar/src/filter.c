@@ -3367,6 +3367,8 @@ int32_t filterGenerateComInfo(SFilterInfo *info) {
     info->cunits[i].charsetCxt = unit->charsetCxt;
     // MATCH/NMATCH patterns are constant for the filter lifetime. Compile the
     // pattern once here so row loops only match and never touch the regex pool.
+    // Note this also rejects an invalid pattern during filter initialization
+    // instead of on the first evaluated row; see match_filter_rejects_invalid_pattern_at_init.
     if ((info->cunits[i].optr == OP_TYPE_MATCH || info->cunits[i].optr == OP_TYPE_NMATCH) &&
         info->cunits[i].rfunc < 0 && info->cunits[i].valData != NULL) {
       FLT_ERR_RET(taosRegexMatcherAcquireValue(info->cunits[i].valData, info->cunits[i].dataType, 0,

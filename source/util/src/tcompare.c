@@ -1556,6 +1556,7 @@ static int regexCflags(int32_t opts) {
 static int32_t regexPoolAcquire(const char *pattern, const char *charset, int32_t opts, SRegexPool ***reference) {
   // Key: charset NUL pattern when opts == 0 (unchanged); charset NUL optsChar NUL pattern otherwise.
   // A pattern never contains NUL, so the two forms cannot collide.
+  *reference = NULL;
   size_t charsetLen = strlen(charset) + 1;
   size_t patternLen = strlen(pattern);
   size_t optsLen = opts != 0 ? 2 : 0;
@@ -1618,25 +1619,107 @@ static int32_t regexPoolAcquire(const char *pattern, const char *charset, int32_
         (void)uselocale(previous);
       }
     }
+    bool poolInCache = false;
+    bool poolFreedByRemove = false;
     if (code == TSDB_CODE_SUCCESS) {
       pool->lastUsed = taosGetTimestampSec();
       code = regexEvictPool();
       if (code == 0) {
         code = taosHashPut(sRegexCache.poolHash, key, keyLen, &pool, sizeof(pool));
-        if (code == 0) ++sRegexCache.poolCount;
+        if (code == 0) {
+          ++sRegexCache.poolCount;
+          poolInCache = true;
+          *reference = taosHashAcquire(sRegexCache.poolHash, key, keyLen);
+          if (*reference == NULL) {
+            // The entry was inserted with the cache's own reference. Roll it
+            // back instead of returning an error while leaving a pool in the
+            // cache that no caller can use. taosHashRemove runs the free
+            // callback, which releases the pool.
+            if (taosHashRemove(sRegexCache.poolHash, key, keyLen) == 0) {
+              --sRegexCache.poolCount;
+              poolInCache = false;
+              poolFreedByRemove = true;
+            }
+            code = TSDB_CODE_APP_ERROR;
+          }
+        }
       }
     }
-    if (code != TSDB_CODE_SUCCESS) {
+    if (code != TSDB_CODE_SUCCESS && !poolInCache && !poolFreedByRemove) {
       regexPoolFree(&pool);
-    } else {
-      *reference = taosHashAcquire(sRegexCache.poolHash, key, keyLen);
-      if (*reference == NULL) code = TSDB_CODE_APP_ERROR;
     }
   }
 _done:
   (void)taosThreadMutexUnlock(&sRegexCache.poolLock);
   taosMemoryFree(key);
   return code;
+}
+
+// Borrow one compiled slot from a held pool reference, run the match and
+// return the slot. Shared by the per-call API and the session matcher so the
+// slot/locale/cancel handling cannot drift between them.
+static int32_t regexPoolMatch(SRegexPool *pool, const char *string, size_t count, regmatch_t *matches, int32_t flags) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t slot = -1;
+  (void)taosThreadMutexLock(&pool->mutex);
+  while (slot < 0) {
+    for (int32_t i = 0; i < pool->count; ++i) {
+      if (!pool->busy[i]) {
+        slot = i;
+        pool->busy[i] = true;
+        break;
+      }
+    }
+    if (slot < 0) {
+      code = taosThreadCondWait(&pool->available, &pool->mutex);
+      if (code != 0) break;
+    }
+  }
+  (void)taosThreadMutexUnlock(&pool->mutex);
+  if (slot >= 0) {
+    if (code == TSDB_CODE_SUCCESS) {
+      locale_t previous = uselocale(pool->locale);
+      if (previous == (locale_t)0) {
+        code = TAOS_SYSTEM_ERROR(ERRNO);
+        uError("failed to select regex matching locale, code:%d", code);
+      } else {
+        int32_t result = regexec(&pool->slots[slot], string, count, matches, flags);
+        (void)uselocale(previous);
+        if (result == REG_NOMATCH)
+          code = 1;
+        else if (result != 0)
+          code = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+      }
+    }
+    (void)taosThreadMutexLock(&pool->mutex);
+    pool->busy[slot] = false;
+    (void)taosThreadCondSignal(&pool->available);
+    (void)taosThreadMutexUnlock(&pool->mutex);
+  }
+  atomic_store_64(&pool->lastUsed, taosGetTimestampSec());
+  return code;
+}
+
+// Query kill is cooperative: executor longjmps only after the call returns.
+// Defer pthread cancellation too, so asynchronous cancellation cannot land
+// inside an allocation or while a pool slot/locale/hash reference is held.
+// Change type before state to close the queued-SIGCANCEL race on older glibc;
+// disabling the state alone does not protect the critical section.
+static int32_t regexCancelGuardEnter(int32_t *previousType, int32_t *previousCancel) {
+  int32_t code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, previousType);
+  if (code != 0) return code;
+  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, previousCancel);
+  if (code != 0) {
+    (void)taosThreadSetCancelType(*previousType, NULL);
+  }
+  return code;
+}
+
+// Restore state while still deferred, then restore type. A pending async
+// cancellation can only take effect after all scoped resources are released.
+static void regexCancelGuardLeave(int32_t previousType, int32_t previousCancel) {
+  (void)taosThreadSetCancelState(previousCancel, NULL);
+  (void)taosThreadSetCancelType(previousType, NULL);
 }
 #endif
 
@@ -1653,16 +1736,8 @@ int32_t taosCheckRegexLocale(void *charsetCxt) {
 #else
   int32_t previousCancel = 0;
   int32_t previousType = 0;
-  // Older glibc SIGCANCEL handlers can deliver an already queued asynchronous
-  // cancellation after cancellation has been disabled. Switch type first,
-  // before taking locks or changing the thread locale.
-  int32_t code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
+  int32_t code = regexCancelGuardEnter(&previousType, &previousCancel);
   if (code != TSDB_CODE_SUCCESS) return code;
-  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
-  if (code != TSDB_CODE_SUCCESS) {
-    (void)taosThreadSetCancelType(previousType, NULL);
-    return code;
-  }
 
   // Discovery can read directories or a subprocess pipe, and the cached
   // locale must outlive the query requesting it.
@@ -1678,8 +1753,7 @@ int32_t taosCheckRegexLocale(void *charsetCxt) {
     (void)taosThreadMutexUnlock(&sRegexCache.poolLock);
   }
   taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
-  (void)taosThreadSetCancelState(previousCancel, NULL);
-  (void)taosThreadSetCancelType(previousType, NULL);
+  regexCancelGuardLeave(previousType, previousCancel);
   return code;
 #endif
 }
@@ -1781,11 +1855,17 @@ void DestroyRegexCache() {
   taosHashCleanup(sRegexCache.regexHash);
   sRegexCache.regexHash = NULL;
 #ifndef WINDOWS
+  // Shutdown-only: callers must stop new lookups and release every
+  // SRegexMatcher before this runs. taosRegexMatcherRelease only reads
+  // sRegexCache.poolHash as a teardown-order guard, so poolLock serializes
+  // pool creation/eviction here but does not make concurrent release safe.
+  (void)taosThreadMutexLock(&sRegexCache.poolLock);
   taosHashCleanup(sRegexCache.poolHash);
   sRegexCache.poolHash = NULL;
   sRegexCache.poolCount = 0;
   taosHashCleanup(sRegexCache.localeHash);
   sRegexCache.localeHash = NULL;
+  (void)taosThreadMutexUnlock(&sRegexCache.poolLock);
 #endif
   taosTmrCleanUp(sRegexCache.regexCacheTmr);
   sRegexCache.regexCacheTmr = NULL;
@@ -2029,42 +2109,42 @@ static pcre2_code *winRegexCompile(const char *pPattern, int32_t opts) {
   return *slot;
 }
 
-#endif
-
-#ifdef WINDOWS
-static int32_t winRegexCharsetImpl(const char *string, const char *pattern, size_t count,
-                               regmatch_t *matches, int32_t flags, int32_t opts, void *charsetCxt) {
-#ifndef USE_PCRE2
-  return TSDB_CODE_OPS_NOT_SUPPORT;
-#else
-  if (string == NULL || pattern == NULL || (count > 0 && matches == NULL)) return TSDB_CODE_INVALID_PARA;
-  void *utf8 = taosConvInit("UTF-8");
+// Execute an already compiled PCRE2 pattern. Shared by the per-call API and
+// the session matcher so offset mapping and error codes stay identical.
+static int32_t winRegexExecCompiled(pcre2_code *compiled, const char *string, void *charsetCxt, size_t count,
+                                    regmatch_t *matches, int32_t flags) {
+  int32_t result = TSDB_CODE_SUCCESS;
+  void   *utf8 = taosConvInit("UTF-8");
   if (utf8 == NULL) return TSDB_CODE_CHARSET_CONVERT_ERROR;
-  char *subject = NULL;
-  char *expression = NULL;
+  char             *subject = NULL;
   pcre2_match_data *data = NULL;
-  int32_t result = taosMbsToMbs(string, strlen(string), charsetCxt, utf8, &subject, NULL);
+  result = taosMbsToMbs(string, strlen(string), charsetCxt, utf8, &subject, NULL);
   if (result != 0) goto _exit;
-  result = taosMbsToMbs(pattern, strlen(pattern), charsetCxt, utf8, &expression, NULL);
-  if (result != 0) goto _exit;
-  pcre2_code *compiled = winRegexCompile(expression, opts);
-  if (compiled == NULL) { result = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR; goto _exit; }
   data = pcre2_match_data_create_from_pattern(compiled, NULL);
-  if (data == NULL) { result = TSDB_CODE_OUT_OF_MEMORY; goto _exit; }
+  if (data == NULL) {
+    result = TSDB_CODE_OUT_OF_MEMORY;
+    goto _exit;
+  }
   result = pcre2_match(compiled, (PCRE2_SPTR)subject, PCRE2_ZERO_TERMINATED, 0,
                        flags & REG_NOTBOL ? PCRE2_NOTBOL : 0, data, NULL);
-  if (result == PCRE2_ERROR_NOMATCH) { result = 1; goto _exit; }
-  if (result < 0) { result = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR; goto _exit; }
+  if (result == PCRE2_ERROR_NOMATCH) {
+    result = 1;
+    goto _exit;
+  }
+  if (result < 0) {
+    result = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+    goto _exit;
+  }
   result = 0;
   PCRE2_SIZE *offsets = pcre2_get_ovector_pointer(data);
-  uint32_t groups = pcre2_get_ovector_count(data);
+  uint32_t    groups = pcre2_get_ovector_count(data);
   for (size_t i = 0; i < count; ++i) {
     matches[i].rm_so = matches[i].rm_eo = -1;
     if (i >= groups || offsets[2 * i] == PCRE2_UNSET) continue;
     // Return byte offsets in the caller's encoding, not PCRE2's UTF-8 buffer.
     for (int32_t end = 0; end < 2; ++end) {
       int32_t bytes = 0;
-      size_t characters = 0;
+      size_t  characters = 0;
       for (size_t j = 0; j < offsets[2 * i + end]; ++j) {
         if (((unsigned char)subject[j] & 0xc0) != 0x80) ++characters;
       }
@@ -2077,6 +2157,30 @@ static int32_t winRegexCharsetImpl(const char *string, const char *pattern, size
 _exit:
   if (data != NULL) pcre2_match_data_free(data);
   taosMemoryFree(subject);
+  return result;
+}
+
+#endif
+
+#ifdef WINDOWS
+static int32_t winRegexCharsetImpl(const char *string, const char *pattern, size_t count, regmatch_t *matches,
+                                   int32_t flags, int32_t opts, void *charsetCxt) {
+#ifndef USE_PCRE2
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+#else
+  if (string == NULL || pattern == NULL || (count > 0 && matches == NULL)) return TSDB_CODE_INVALID_PARA;
+  void *utf8 = taosConvInit("UTF-8");
+  if (utf8 == NULL) return TSDB_CODE_CHARSET_CONVERT_ERROR;
+  char   *expression = NULL;
+  int32_t result = taosMbsToMbs(pattern, strlen(pattern), charsetCxt, utf8, &expression, NULL);
+  if (result == 0) {
+    pcre2_code *compiled = winRegexCompile(expression, opts);
+    if (compiled == NULL) {
+      result = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+    } else {
+      result = winRegexExecCompiled(compiled, string, charsetCxt, count, matches, flags);
+    }
+  }
   taosMemoryFree(expression);
   return result;
 #endif
@@ -2109,18 +2213,8 @@ int32_t taosExecRegexCapturesOptsCharset(const char *string, const char *pattern
     }
     return TSDB_CODE_SUCCESS;
   }
-  // Query kill is cooperative: executor longjmps only after this function
-  // returns. Defer pthread cancellation too, until locale, slot and hash
-  // reference have all been restored. No callbacks run while locale is changed.
-  // Change type before state to close the queued-SIGCANCEL race on older
-  // glibc; disabling the state alone does not protect this critical section.
-  code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
+  code = regexCancelGuardEnter(&previousType, &previousCancel);
   if (code != 0) return code;
-  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
-  if (code != 0) {
-    (void)taosThreadSetCancelType(previousType, NULL);
-    return code;
-  }
   // Cached objects outlive the query whose memory pool happens to be active.
   bool poolEnabled = false;
   bool randomErrors = false;
@@ -2130,47 +2224,11 @@ int32_t taosExecRegexCapturesOptsCharset(const char *string, const char *pattern
   SRegexPool **reference = NULL;
   code = regexPoolAcquire(pattern, regexCanonicalCharset(taosConvCharset(charsetCxt)), opts, &reference);
   if (code == TSDB_CODE_SUCCESS) {
-    SRegexPool *pool = *reference;
-    int32_t slot = -1;
-    (void)taosThreadMutexLock(&pool->mutex);
-    while (slot < 0) {
-      for (int32_t i = 0; i < pool->count; ++i) {
-        if (!pool->busy[i]) { slot = i; pool->busy[i] = true; break; }
-      }
-      if (slot < 0) {
-        code = taosThreadCondWait(&pool->available, &pool->mutex);
-        if (code != 0) break;
-      }
-    }
-    (void)taosThreadMutexUnlock(&pool->mutex);
-    if (slot >= 0) {
-      if (code == TSDB_CODE_SUCCESS) {
-        locale_t previous = uselocale(pool->locale);
-        if (previous == (locale_t)0) {
-          code = TAOS_SYSTEM_ERROR(ERRNO);
-          uError("failed to select regex matching locale, code:%d", code);
-        } else {
-          int32_t result = regexec(&pool->slots[slot], string, count, matches, flags);
-          (void)uselocale(previous);
-          if (result == REG_NOMATCH) code = 1;
-          else if (result != 0) code = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
-
-        }
-      }
-      (void)taosThreadMutexLock(&pool->mutex);
-      pool->busy[slot] = false;
-      (void)taosThreadCondSignal(&pool->available);
-      (void)taosThreadMutexUnlock(&pool->mutex);
-    }
-    atomic_store_64(&pool->lastUsed, taosGetTimestampSec());
+    code = regexPoolMatch(*reference, string, count, matches, flags);
     taosHashRelease(sRegexCache.poolHash, reference);
   }
-  // A pending cancellation may take effect here, after all scoped state is gone.
   taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
-  // Restore state while still deferred, then restore type. A pending async
-  // cancellation can only take effect after all resources have been returned.
-  (void)taosThreadSetCancelState(previousCancel, NULL);
-  (void)taosThreadSetCancelType(previousType, NULL);
+  regexCancelGuardLeave(previousType, previousCancel);
   return code;
 #endif
 }
@@ -2193,16 +2251,36 @@ int32_t taosExecRegexGroupsCharset(const char *string, const char *pattern, int3
   *start = -1;
   *len = 0;
   if (*pattern == 0) return 1;
-  size_t count = (size_t)group + 1;
+  if (group > TSDB_REGEX_MAX_GROUP_IDX) return TSDB_CODE_INVALID_PARA;
+  size_t      count = (size_t)group + 1;
   regmatch_t local[16];
-  regmatch_t *matches = count <= tListLen(local) ? local : taosMemoryCalloc(count, sizeof(*matches));
-  if (matches == NULL) return terrno;
-  int32_t code = taosExecRegexCapturesCharset(string, pattern, count, matches, 0, charsetCxt);
+  regmatch_t *matches = local;
+  regmatch_t *heapMatches = NULL;
+  int32_t     code = TSDB_CODE_SUCCESS;
+#ifndef WINDOWS
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  code = regexCancelGuardEnter(&previousType, &previousCancel);
+  if (code != 0) return code;
+#endif
+  if (count > tListLen(local)) {
+    heapMatches = taosMemoryCalloc(count, sizeof(*heapMatches));
+    if (heapMatches == NULL) {
+      code = terrno;
+      goto _done;
+    }
+    matches = heapMatches;
+  }
+  code = taosExecRegexCapturesCharset(string, pattern, count, matches, 0, charsetCxt);
   if (code == 0 && matches[group].rm_so >= 0) {
     *start = matches[group].rm_so;
     *len = matches[group].rm_eo - matches[group].rm_so;
   }
-  if (matches != local) taosMemoryFree(matches);
+_done:
+  taosMemoryFree(heapMatches);
+#ifndef WINDOWS
+  regexCancelGuardLeave(previousType, previousCancel);
+#endif
   return code;
 }
 
@@ -2263,13 +2341,8 @@ int32_t taosExecRegexGroupCount(const char *pattern, int32_t opts, void *charset
   int32_t code = 0;
   int32_t previousCancel = 0;
   int32_t previousType = 0;
-  code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
+  code = regexCancelGuardEnter(&previousType, &previousCancel);
   if (code != 0) return code;
-  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
-  if (code != 0) {
-    (void)taosThreadSetCancelType(previousType, NULL);
-    return code;
-  }
   bool poolEnabled = false;
   bool randomErrors = false;
   (void)poolEnabled;
@@ -2286,8 +2359,7 @@ int32_t taosExecRegexGroupCount(const char *pattern, int32_t opts, void *charset
     taosHashRelease(sRegexCache.poolHash, reference);
   }
   taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
-  (void)taosThreadSetCancelState(previousCancel, NULL);
-  (void)taosThreadSetCancelType(previousType, NULL);
+  regexCancelGuardLeave(previousType, previousCancel);
   return code;
 #endif
 }
@@ -2315,10 +2387,20 @@ static int32_t regexValueToString(const void *value, int32_t type, void *charset
 }
 
 int32_t taosCheckRegexValue(const void *value, int32_t type, void *charsetCxt) {
-  char *pattern = NULL;
-  int32_t code = regexValueToString(value, type, charsetCxt, &pattern);
+  char   *pattern = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+#ifndef WINDOWS
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  code = regexCancelGuardEnter(&previousType, &previousCancel);
+  if (code != 0) return code;
+#endif
+  code = regexValueToString(value, type, charsetCxt, &pattern);
   if (code == 0) code = taosCheckRegexCharset(pattern, charsetCxt);
   taosMemoryFree(pattern);
+#ifndef WINDOWS
+  regexCancelGuardLeave(previousType, previousCancel);
+#endif
   return code;
 }
 
@@ -2337,57 +2419,12 @@ struct SRegexMatcher {
 #ifndef WINDOWS
 static int32_t regexMatcherExec(SRegexMatcher *matcher, const char *string, size_t count, regmatch_t *matches,
                                 int32_t flags) {
-  int32_t code = TSDB_CODE_SUCCESS;
   int32_t previousCancel = 0;
   int32_t previousType = 0;
-  // Query kill is cooperative: executor longjmps only after this function
-  // returns. Defer pthread cancellation too, until locale, slot and the
-  // match call have all been restored.
-  code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
+  int32_t code = regexCancelGuardEnter(&previousType, &previousCancel);
   if (code != 0) return code;
-  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
-  if (code != 0) {
-    (void)taosThreadSetCancelType(previousType, NULL);
-    return code;
-  }
-  SRegexPool *pool = matcher->pool;
-  int32_t slot = -1;
-  (void)taosThreadMutexLock(&pool->mutex);
-  while (slot < 0) {
-    for (int32_t i = 0; i < pool->count; ++i) {
-      if (!pool->busy[i]) {
-        slot = i;
-        pool->busy[i] = true;
-        break;
-      }
-    }
-    if (slot < 0) {
-      code = taosThreadCondWait(&pool->available, &pool->mutex);
-      if (code != 0) break;
-    }
-  }
-  (void)taosThreadMutexUnlock(&pool->mutex);
-  if (slot >= 0) {
-    if (code == TSDB_CODE_SUCCESS) {
-      locale_t previous = uselocale(pool->locale);
-      if (previous == (locale_t)0) {
-        code = TAOS_SYSTEM_ERROR(ERRNO);
-        uError("failed to select regex matching locale, code:%d", code);
-      } else {
-        int32_t result = regexec(&pool->slots[slot], string, count, matches, flags);
-        (void)uselocale(previous);
-        if (result == REG_NOMATCH) code = 1;
-        else if (result != 0) code = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
-      }
-    }
-    (void)taosThreadMutexLock(&pool->mutex);
-    pool->busy[slot] = false;
-    (void)taosThreadCondSignal(&pool->available);
-    (void)taosThreadMutexUnlock(&pool->mutex);
-  }
-  atomic_store_64(&pool->lastUsed, taosGetTimestampSec());
-  (void)taosThreadSetCancelState(previousCancel, NULL);
-  (void)taosThreadSetCancelType(previousType, NULL);
+  code = regexPoolMatch(matcher->pool, string, count, matches, flags);
+  regexCancelGuardLeave(previousType, previousCancel);
   return code;
 }
 #else
@@ -2402,67 +2439,49 @@ static int32_t winRegexMatcherExec(SRegexMatcher *matcher, const char *string, s
   return TSDB_CODE_OPS_NOT_SUPPORT;
 #else
   if (matcher->utfCode == NULL) return TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
-  int32_t result = TSDB_CODE_SUCCESS;
-  void   *utf8 = taosConvInit("UTF-8");
-  if (utf8 == NULL) return TSDB_CODE_CHARSET_CONVERT_ERROR;
-  char             *subject = NULL;
-  pcre2_match_data *data = NULL;
-  result = taosMbsToMbs(string, strlen(string), matcher->charsetCxt, utf8, &subject, NULL);
-  if (result != 0) goto _exit;
-  data = pcre2_match_data_create_from_pattern(matcher->utfCode, NULL);
-  if (data == NULL) {
-    result = TSDB_CODE_OUT_OF_MEMORY;
-    goto _exit;
-  }
-  result = pcre2_match(matcher->utfCode, (PCRE2_SPTR)subject, PCRE2_ZERO_TERMINATED, 0,
-                       flags & REG_NOTBOL ? PCRE2_NOTBOL : 0, data, NULL);
-  if (result == PCRE2_ERROR_NOMATCH) {
-    result = 1;
-    goto _exit;
-  }
-  if (result < 0) {
-    result = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
-    goto _exit;
-  }
-  result = 0;
-  PCRE2_SIZE *offsets = pcre2_get_ovector_pointer(data);
-  uint32_t    groups = pcre2_get_ovector_count(data);
-  for (size_t i = 0; i < count; ++i) {
-    matches[i].rm_so = matches[i].rm_eo = -1;
-    if (i >= groups || offsets[2 * i] == PCRE2_UNSET) continue;
-    // Return byte offsets in the caller's encoding, not PCRE2's UTF-8 buffer.
-    for (int32_t end = 0; end < 2; ++end) {
-      int32_t bytes = 0;
-      size_t  characters = 0;
-      for (size_t j = 0; j < offsets[2 * i + end]; ++j) {
-        if (((unsigned char)subject[j] & 0xc0) != 0x80) ++characters;
-      }
-      result = taosMbsCharOffset(string, strlen(string), characters, matcher->charsetCxt, &bytes);
-      if (result != 0) goto _exit;
-      if (end == 0) matches[i].rm_so = bytes;
-      else matches[i].rm_eo = bytes;
-    }
-  }
-_exit:
-  if (data != NULL) pcre2_match_data_free(data);
-  taosMemoryFree(subject);
-  return result;
+  return winRegexExecCompiled(matcher->utfCode, string, matcher->charsetCxt, count, matches, flags);
 #endif
+}
+#endif
+
+#ifdef BUILD_TEST_SEAM
+static int32_t sRegexMatcherLiveCount;
+static int32_t sRegexMatcherAcquireCount;
+static void (*sRegexMatcherTestBeforeCancelRestore)(void *) = NULL;
+static void *sRegexMatcherTestBeforeCancelRestoreArg = NULL;
+
+int32_t taosRegexMatcherTestLiveCount(void) { return atomic_load_32(&sRegexMatcherLiveCount); }
+int32_t taosRegexMatcherTestAcquireCount(void) { return atomic_load_32(&sRegexMatcherAcquireCount); }
+
+void taosRegexMatcherTestSetBeforeCancelRestoreHook(void (*hook)(void *), void *arg) {
+  sRegexMatcherTestBeforeCancelRestore = hook;
+  sRegexMatcherTestBeforeCancelRestoreArg = arg;
 }
 #endif
 
 int32_t taosRegexMatcherAcquire(const char *pattern, int32_t opts, void *charsetCxt, SRegexMatcher **matcher) {
   if (pattern == NULL || matcher == NULL) return TSDB_CODE_INVALID_PARA;
   *matcher = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+#ifndef WINDOWS
+  // Protect the whole acquisition, including the handle allocation and the
+  // error-path free, so asynchronous cancellation cannot land inside the
+  // allocator or lose the pool reference.
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  code = regexCancelGuardEnter(&previousType, &previousCancel);
+  if (code != 0) return code;
+#endif
   SRegexMatcher *m = taosMemoryCalloc(1, sizeof(*m));
-  if (m == NULL) return terrno;
+  if (m == NULL) {
+    code = terrno;
+    goto _done;
+  }
   m->isEmpty = pattern[0] == 0;
   m->opts = opts;
   m->charsetCxt = charsetCxt;
-  int32_t code = TSDB_CODE_SUCCESS;
   if (m->isEmpty) {
-    *matcher = m;
-    return TSDB_CODE_SUCCESS;
+    goto _publish;
   }
 #ifdef WINDOWS
 #ifndef USE_PCRE2
@@ -2496,16 +2515,7 @@ int32_t taosRegexMatcherAcquire(const char *pattern, int32_t opts, void *charset
   taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
 #endif
 #else
-  int32_t previousCancel = 0;
-  int32_t previousType = 0;
-  code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
-  if (code == TSDB_CODE_SUCCESS) {
-    code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
-    if (code != TSDB_CODE_SUCCESS) {
-      (void)taosThreadSetCancelType(previousType, NULL);
-    }
-  }
-  if (code == TSDB_CODE_SUCCESS) {
+  {
     // Cached objects outlive the query whose memory pool happens to be active.
     bool poolEnabled = false;
     bool randomErrors = false;
@@ -2515,51 +2525,72 @@ int32_t taosRegexMatcherAcquire(const char *pattern, int32_t opts, void *charset
     code = regexPoolAcquire(pattern, regexCanonicalCharset(taosConvCharset(charsetCxt)), opts, &m->reference);
     if (code == TSDB_CODE_SUCCESS) m->pool = *m->reference;
     taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
-    (void)taosThreadSetCancelState(previousCancel, NULL);
-    (void)taosThreadSetCancelType(previousType, NULL);
   }
 #endif
-  if (code != TSDB_CODE_SUCCESS) {
-    taosMemoryFree(m);
-    return code;
-  }
+  if (code != TSDB_CODE_SUCCESS) goto _done;
+_publish:
   *matcher = m;
-  return TSDB_CODE_SUCCESS;
+#ifdef BUILD_TEST_SEAM
+  (void)atomic_add_fetch_32(&sRegexMatcherLiveCount, 1);
+  (void)atomic_add_fetch_32(&sRegexMatcherAcquireCount, 1);
+#endif
+  m = NULL;  // ownership passed to the caller
+#ifndef WINDOWS
+#ifdef BUILD_TEST_SEAM
+  if (sRegexMatcherTestBeforeCancelRestore != NULL) {
+    sRegexMatcherTestBeforeCancelRestore(sRegexMatcherTestBeforeCancelRestoreArg);
+  }
+#endif
+#endif
+_done:
+  if (m != NULL) {
+    // Still cancellation-protected: a pending async cancellation must not land
+    // inside this free or lose the handle.
+    taosMemoryFree(m);
+  }
+#ifndef WINDOWS
+  // Restore cancellation only after the handle is published (or freed).
+  regexCancelGuardLeave(previousType, previousCancel);
+#endif
+  return code;
 }
 
 int32_t taosRegexMatcherAcquireValue(const void *value, int32_t type, int32_t opts, void *charsetCxt,
                                      SRegexMatcher **matcher) {
   if (matcher == NULL) return TSDB_CODE_INVALID_PARA;
   *matcher = NULL;
-  char   *pattern = NULL;
-  int32_t code = regexValueToString(value, type, charsetCxt, &pattern);
+#ifndef WINDOWS
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  int32_t code = regexCancelGuardEnter(&previousType, &previousCancel);
+  if (code != 0) return code;
+#else
+  int32_t code = TSDB_CODE_SUCCESS;
+#endif
+  char *pattern = NULL;
+  code = regexValueToString(value, type, charsetCxt, &pattern);
   if (code == TSDB_CODE_SUCCESS) code = taosRegexMatcherAcquire(pattern, opts, charsetCxt, matcher);
   taosMemoryFree(pattern);
+#ifndef WINDOWS
+  regexCancelGuardLeave(previousType, previousCancel);
+#endif
   return code;
 }
 
 void taosRegexMatcherRelease(SRegexMatcher *matcher) {
   if (matcher == NULL) return;
 #ifndef WINDOWS
-  bool    cancelProtected = false;
   int32_t previousCancel = 0;
   int32_t previousType = 0;
+  // Best-effort protection. pthread_setcanceltype/state only fail for invalid
+  // arguments, which this code never passes; if they ever do fail, keep
+  // releasing anyway. Leaking the handle and pool reference would be worse
+  // than the residual cancellation window.
+  bool cancelProtected = regexCancelGuardEnter(&previousType, &previousCancel) == 0;
+  // Cached objects outlive the query whose memory pool happens to be active.
+  // The poolHash NULL check is a teardown-order guard, not a synchronization
+  // protocol: DestroyRegexCache requires all matchers to be released first.
   if (matcher->reference != NULL && matcher->pool != NULL && sRegexCache.poolHash != NULL) {
-    // Query kill is cooperative: executor longjmps only after this function
-    // returns. Defer pthread cancellation too, until the cached pool reference
-    // has been returned. Change type before state to close the queued-SIGCANCEL
-    // race on older glibc; disabling the state alone does not protect this
-    // critical section.
-    int32_t code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
-    if (code == 0) {
-      code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
-      if (code == 0) {
-        cancelProtected = true;
-      } else {
-        (void)taosThreadSetCancelType(previousType, NULL);
-      }
-    }
-    // Cached objects outlive the query whose memory pool happens to be active.
     bool poolEnabled = false;
     bool randomErrors = false;
     (void)poolEnabled;
@@ -2571,16 +2602,22 @@ void taosRegexMatcherRelease(SRegexMatcher *matcher) {
     matcher->pool = NULL;
     taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
   }
-#elif defined(USE_PCRE2)
+  taosMemoryFree(matcher);
+#ifdef BUILD_TEST_SEAM
+  (void)atomic_sub_fetch_32(&sRegexMatcherLiveCount, 1);
+#endif
+  if (cancelProtected) {
+    // A pending cancellation may take effect here, after all scoped state is gone.
+    regexCancelGuardLeave(previousType, previousCancel);
+  }
+#else
+#if defined(USE_PCRE2)
   if (matcher->utfCode != NULL) pcre2_code_free(matcher->utfCode);
 #endif
   taosMemoryFree(matcher);
-#ifndef WINDOWS
-  if (cancelProtected) {
-    // A pending cancellation may take effect here, after all scoped state is gone.
-    (void)taosThreadSetCancelState(previousCancel, NULL);
-    (void)taosThreadSetCancelType(previousType, NULL);
-  }
+#ifdef BUILD_TEST_SEAM
+  (void)atomic_sub_fetch_32(&sRegexMatcherLiveCount, 1);
+#endif
 #endif
 }
 
@@ -2619,16 +2656,36 @@ int32_t taosRegexMatcherGroups(SRegexMatcher *matcher, const char *string, int32
   *start = -1;
   *len = 0;
   if (matcher->isEmpty) return 1;
-  size_t     count = (size_t)group + 1;
-  regmatch_t local[16];
-  regmatch_t *matches = count <= tListLen(local) ? local : taosMemoryCalloc(count, sizeof(*matches));
-  if (matches == NULL) return terrno;
-  int32_t code = taosRegexMatcherCaptures(matcher, string, count, matches, 0);
+  if (group > TSDB_REGEX_MAX_GROUP_IDX) return TSDB_CODE_INVALID_PARA;
+  size_t      count = (size_t)group + 1;
+  regmatch_t  local[16];
+  regmatch_t *matches = local;
+  regmatch_t *heapMatches = NULL;
+  int32_t     code = TSDB_CODE_SUCCESS;
+#ifndef WINDOWS
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  code = regexCancelGuardEnter(&previousType, &previousCancel);
+  if (code != 0) return code;
+#endif
+  if (count > tListLen(local)) {
+    heapMatches = taosMemoryCalloc(count, sizeof(*heapMatches));
+    if (heapMatches == NULL) {
+      code = terrno;
+      goto _done;
+    }
+    matches = heapMatches;
+  }
+  code = taosRegexMatcherCaptures(matcher, string, count, matches, 0);
   if (code == 0 && matches[group].rm_so >= 0) {
     *start = matches[group].rm_so;
     *len = matches[group].rm_eo - matches[group].rm_so;
   }
-  if (matches != local) taosMemoryFree(matches);
+_done:
+  taosMemoryFree(heapMatches);
+#ifndef WINDOWS
+  regexCancelGuardLeave(previousType, previousCancel);
+#endif
   return code;
 }
 
@@ -2660,21 +2717,38 @@ int32_t taosRegexMatcherCompareValue(SRegexMatcher *matcher, const void *value, 
                                      int32_t *result) {
   if (matcher == NULL || result == NULL) return TSDB_CODE_INVALID_PARA;
   char   *string = NULL;
-  int32_t code = regexValueToString(value, type, charsetCxt, &string);
+  int32_t code = TSDB_CODE_SUCCESS;
+#ifndef WINDOWS
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  code = regexCancelGuardEnter(&previousType, &previousCancel);
+  if (code != 0) return code;
+#endif
+  code = regexValueToString(value, type, charsetCxt, &string);
   if (code == TSDB_CODE_SUCCESS) {
     int32_t ret = taosRegexMatcherMatch(matcher, string);
     if (ret == 0 || ret == 1) *result = ret;
     else code = ret;
   }
   taosMemoryFree(string);
+#ifndef WINDOWS
+  regexCancelGuardLeave(previousType, previousCancel);
+#endif
   return code;
 }
 
 int32_t taosCompareRegexCharset(const void *left, int32_t leftType, const void *right, int32_t rightType,
                                void *charsetCxt, int32_t *result) {
-  char *string = NULL;
-  char *pattern = NULL;
-  int32_t code = regexValueToString(left, leftType, charsetCxt, &string);
+  char   *string = NULL;
+  char   *pattern = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+#ifndef WINDOWS
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  code = regexCancelGuardEnter(&previousType, &previousCancel);
+  if (code != 0) return code;
+#endif
+  code = regexValueToString(left, leftType, charsetCxt, &string);
   if (code == TSDB_CODE_SUCCESS) code = regexValueToString(right, rightType, charsetCxt, &pattern);
   if (code == TSDB_CODE_SUCCESS) {
     int32_t ret = taosExecRegexMatchCharset(string, pattern, charsetCxt);
@@ -2683,6 +2757,9 @@ int32_t taosCompareRegexCharset(const void *left, int32_t leftType, const void *
   }
   taosMemoryFree(string);
   taosMemoryFree(pattern);
+#ifndef WINDOWS
+  regexCancelGuardLeave(previousType, previousCancel);
+#endif
   return code;
 }
 

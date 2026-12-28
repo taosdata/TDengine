@@ -380,6 +380,18 @@ TEST(testCase, regexCacheTest6) {
   printf("'%s' and '%s' take place by turn(per %d count) regex(new) %d times:%" PRIu64 " us.\n", s1, s2, count, times, t3 - t2);
 }
 */
+// Releases a matcher held in the slot on every exit path, so an early
+// ASSERT_* return cannot leak the handle into later live-count checks.
+struct RegexMatcherSlotGuard {
+  SRegexMatcher **slot;
+  ~RegexMatcherSlotGuard() {
+    if (*slot != nullptr) {
+      taosRegexMatcherRelease(*slot);
+      *slot = nullptr;
+    }
+  }
+};
+
 #ifndef WINDOWS
 class RegexCharsetTest : public testing::Test {
  protected:
@@ -835,4 +847,94 @@ TEST_F(RegexCharsetTest, regexMatcherSurvivesEvictionAndPoolResize) {
   taosRegexMatcherRelease(other);
   taosRegexMatcherRelease(held);
 }
+
+struct RegexAcquireCancelProbe {
+  void          *charset;
+  SRegexMatcher *held;
+  int32_t        publishedAtHook;
+  int32_t        returnedFromAcquire;
+  int32_t        cancelCode;
+};
+
+// Clears the engine-wide hook even when a gtest assertion returns early, so no
+// later test observes a hook pointing at a discarded stack probe.
+struct RegexCancelHookGuard {
+  ~RegexCancelHookGuard() { taosRegexMatcherTestSetBeforeCancelRestoreHook(nullptr, nullptr); }
+};
+
+static void regexAcquireCancelHook(void *arg) {
+  RegexAcquireCancelProbe *probe = (RegexAcquireCancelProbe *)arg;
+  probe->publishedAtHook = probe->held != nullptr;
+  probe->cancelCode = taosThreadCancel(taosThreadSelf());
+}
+
+static void *regexAcquireCancelWorker(void *arg) {
+  RegexAcquireCancelProbe *probe = (RegexAcquireCancelProbe *)arg;
+  int32_t                  code = taosThreadSetCancelType(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr);
+  if (code != 0) {
+    probe->publishedAtHook = -1;
+    return nullptr;
+  }
+  // Acquire publishes into probe->held; the hook cancels the thread just before
+  // the cancellation guard is restored. glibc delivers the pending asynchronous
+  // cancellation while restoring the cancel type inside Acquire; platforms such
+  // as Darwin only act at the next cancellation point, so make one explicit.
+  (void)taosRegexMatcherAcquire("^cancel-[0-9]+$", 0, probe->charset, &probe->held);
+  taosThreadTestCancel();
+  probe->returnedFromAcquire = 1;
+  return nullptr;
+}
+
+TEST_F(RegexCharsetTest, regexMatcherPublishesBeforeCancelRestore) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  int32_t                 liveBefore = taosRegexMatcherTestLiveCount();
+  RegexAcquireCancelProbe probe = {utf8, nullptr, 0, 0, 0};
+  RegexMatcherSlotGuard   heldGuard{&probe.held};
+  RegexCancelHookGuard    hookGuard;
+  taosRegexMatcherTestSetBeforeCancelRestoreHook(regexAcquireCancelHook, &probe);
+  TdThread worker;
+  int32_t  createCode = taosThreadCreate(&worker, nullptr, regexAcquireCancelWorker, &probe);
+  int32_t  joinCode = 0;
+  if (createCode == 0) joinCode = taosThreadJoin(worker, nullptr);
+  taosRegexMatcherTestSetBeforeCancelRestoreHook(nullptr, nullptr);
+  ASSERT_EQ(createCode, 0);
+  ASSERT_EQ(joinCode, 0);
+  EXPECT_EQ(probe.cancelCode, 0);
+  EXPECT_EQ(probe.publishedAtHook, 1);
+  EXPECT_EQ(probe.returnedFromAcquire, 0);
+  ASSERT_NE(probe.held, nullptr);
+  // The caller owns the already published handle after cancellation.
+  EXPECT_EQ(taosRegexMatcherMatch(probe.held, "cancel-7"), 0);
+  taosRegexMatcherRelease(probe.held);
+  probe.held = nullptr;
+  EXPECT_EQ(taosRegexMatcherTestLiveCount(), liveBefore);
+}
 #endif
+
+TEST(regexMatcherTest, regexMatcherGroupIndexLimit) {
+  void *utf8 = taosConvInit("UTF-8");
+  ASSERT_NE(utf8, nullptr);
+  SRegexMatcher         *matcher = nullptr;
+  RegexMatcherSlotGuard  matcherGuard{&matcher};
+  ASSERT_EQ(taosRegexMatcherAcquire("(a)", 0, utf8, &matcher), TSDB_CODE_SUCCESS);
+  ASSERT_NE(matcher, nullptr);
+  int32_t start = 7, len = 9;
+  EXPECT_EQ(taosRegexMatcherGroups(matcher, "a", TSDB_REGEX_MAX_GROUP_IDX + 1, &start, &len), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(start, -1);
+  EXPECT_EQ(len, 0);
+  // The boundary index is accepted and matches the per-call API semantics.
+  int32_t gotStart = -5, gotLen = -5;
+  int32_t gotCode = taosRegexMatcherGroups(matcher, "a", TSDB_REGEX_MAX_GROUP_IDX, &gotStart, &gotLen);
+  int32_t refStart = -5, refLen = -5;
+  int32_t refCode = taosExecRegexGroupsCharset("a", "(a)", TSDB_REGEX_MAX_GROUP_IDX, &refStart, &refLen, utf8);
+  EXPECT_EQ(gotCode, refCode);
+  EXPECT_EQ(gotStart, refStart);
+  EXPECT_EQ(gotLen, refLen);
+
+  int32_t        liveBefore = taosRegexMatcherTestLiveCount();
+  SRegexMatcher *badMatcher = nullptr;
+  EXPECT_NE(taosRegexMatcherAcquire("[", 0, utf8, &badMatcher), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(badMatcher, nullptr);
+  EXPECT_EQ(taosRegexMatcherTestLiveCount(), liveBefore);
+}
